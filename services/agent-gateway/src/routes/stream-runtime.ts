@@ -1429,6 +1429,19 @@ export async function resumeAnsweredQuestionRequest(input: {
     return;
   }
 
+  // 纵深防御：陈旧答复（该轮已不是会话的最新用户轮）不驱动模型。
+  //
+  // 注意这里**不能**直接 return —— 「迟到回答」的既定语义是「写入答案留痕、但不重放
+  // 已翻篇的兄弟调用、也不跑模型」（见下方 `hasTurnContinuationAfterPause` 分支与
+  // `question-resume-pending-gate.test.ts` 的迟到回答用例）。直接跳过会让用户两小时后
+  // 提交的答案在历史里彻底消失。真正要防的是「驱动模型」，那一步已由该分支拦下。
+  //
+  // 落库走 `appendSessionMessageV2({ replaceExisting: true })` 时，行会被搬到会话末尾
+  // （先按 `(session_id, client_request_id, role)` 删除、再以当前最大 seq 插入）。这
+  // **不会污染模型视图**：`message-to-model-messages.ts` 的 tool 结果按 `toolCallId`
+  // 归并到所属 assistant 消息并去重，旧轮的 pending part 先占位成「被中断」，迟到的
+  // 那条不会再被 emit。因此不需要额外守卫，只需保证不跑模型。
+
   let resumeResult: { pendingInteraction: boolean; statusCode: number };
   try {
     // 回答替代提问锚点的执行结果；迟到回答只入库，不重放已经翻篇的兄弟调用。

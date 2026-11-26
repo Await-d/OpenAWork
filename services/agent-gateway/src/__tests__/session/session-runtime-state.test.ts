@@ -10,11 +10,13 @@ const mocks = vi.hoisted(() => ({
   clearSessionRuntimeThreadIfPresent: vi.fn(),
   getAnyInFlightStreamRequestForSession: vi.fn(),
   hasFreshSessionRuntimeThread: vi.fn(),
+  sqliteAll: vi.fn(),
   sqliteGet: vi.fn(),
   sqliteRun: vi.fn(),
 }));
 
 vi.mock('../../infra/db.js', () => ({
+  sqliteAll: mocks.sqliteAll,
   sqliteGet: mocks.sqliteGet,
   sqliteRun: mocks.sqliteRun,
 }));

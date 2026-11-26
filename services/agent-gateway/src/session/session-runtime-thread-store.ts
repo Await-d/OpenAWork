@@ -1,7 +1,24 @@
 import { sqliteGet, sqliteRun } from '../infra/db.js';
 
-export const SESSION_RUNTIME_THREAD_HEARTBEAT_MS = 5_000;
-export const SESSION_RUNTIME_THREAD_STALE_AFTER_MS = 20_000;
+/**
+ * 运行时线程心跳间隔。
+ *
+ * 为什么是 15s 而不是 5s：每一条心跳都是一次 `UPDATE session_runtime_threads`，而网关是
+ * bun 单进程 + 同步 `bun:sqlite`。5s 的间隔意味着**每个运行中的会话每分钟 12 次写事务**，
+ * 与 agent 回合的 run-event 写抢同一把 WAL 写锁——5 个并发会话就是每分钟 60 次纯心跳写。
+ * 心跳只需要「证明进程还活着」，15s 的粒度对判定没有任何损失。
+ */
+export const SESSION_RUNTIME_THREAD_HEARTBEAT_MS = 15_000;
+
+/**
+ * 心跳超过该时长未更新，即视为「线程已死」（`hasFreshSessionRuntimeThread` 返回 false）。
+ *
+ * 与心跳的比例刻意保持 3:1 —— 容忍连续丢失 3 次心跳，比原先 5s/20s 的 4:1 略紧但绝对时长
+ * 更长（45s vs 20s），因此**不会**因为一次 GC / 一次慢 SQL 就把活跃会话误判成无活跃信号
+ * 而重置为 idle。代价是「进程被 SIGKILL 后卡在 running」的兜底恢复从 20s 延后到 45s
+ * （`handoff/runner/watcher.ts` 与 team remediation 都读这个常量），属于可接受的兜底延迟。
+ */
+export const SESSION_RUNTIME_THREAD_STALE_AFTER_MS = 45_000;
 
 interface SessionRuntimeThreadRow {
   client_request_id: string;

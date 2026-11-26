@@ -29,10 +29,36 @@
  */
 
 /**
- * 同时跟踪的会话数上限（LRU）。超限时淘汰最久未写入的会话 —— 该会话下次 prune
+ * 同时跟踪的"会话桶"上限（LRU）。超限时淘汰最久未写入的桶 —— 该桶下次 prune
  * 重新播种即可，只多一次分组查询，不影响正确性。
+ *
+ * 注意单位是桶不是会话：`session_run_events` 与 `session_entry` 是两张表、两套
+ * 独立的 scope 集合，各自占一个桶（见 `ScopeRecencyNamespace`）。
  */
 const MAX_TRACKED_SESSIONS = 512;
+
+/**
+ * scope 次序索引的命名空间。
+ *
+ * 为什么必须有它：`session_run_events` 与 `session_entry` 各自按
+ * `(session_id, client_request_id)` 分段，但**两边的 scope 集合并不相等**——
+ * 失败的 run 会清掉 run-events 行、`translateRunEventToSessionEvent` 对多数事件
+ * 类型返回 null（不写 session_entry），于是同一个会话在两张表里的 scope 列表
+ * 可以完全不同。
+ *
+ * 共用一个桶会出错：先查 A 表时把次序「播种」成 A 的 scope 集（甚至可能是空集），
+ * B 表随后的 prune 就会拿着 A 的次序去算溢出量 —— 当 A 为空时 B 被永久误判为
+ * "0 个 scope"，再也不会淘汰。写路径因为会持续调用 `noteScopeWrite` 补充而看不出来，
+ * 周期性 janitor 这种"只读一遍"的调用方式会直接命中。
+ */
+export type ScopeRecencyNamespace = 'run-events' | 'session-entry';
+
+const DEFAULT_SCOPE_RECENCY_NAMESPACE: ScopeRecencyNamespace = 'run-events';
+
+/** 桶键：命名空间与会话 id 用 `\u0000` 分隔（会话 id 里不会出现该字符）。 */
+function buildBucketKey(namespace: ScopeRecencyNamespace, sessionId: string): string {
+  return `${namespace}\u0000${sessionId}`;
+}
 
 /**
  * 单次 prune 最多淘汰的 scope 段数。用于给「历史遗留大户」的追平删除封顶：
@@ -57,16 +83,16 @@ interface TrackedSessionScopes {
 const trackedScopes = new Map<string, TrackedSessionScopes>();
 let touchCounter = 0;
 
-function touchSession(sessionId: string): TrackedSessionScopes {
-  const existing = trackedScopes.get(sessionId);
+function touchSession(bucketKey: string): TrackedSessionScopes {
+  const existing = trackedScopes.get(bucketKey);
   if (existing) {
-    // 重新插入以把该会话推到 LRU 队尾（Map 保持插入序）。
-    trackedScopes.delete(sessionId);
-    trackedScopes.set(sessionId, existing);
+    // 重新插入以把该桶推到 LRU 队尾（Map 保持插入序）。
+    trackedScopes.delete(bucketKey);
+    trackedScopes.set(bucketKey, existing);
     return existing;
   }
   const created: TrackedSessionScopes = { touchedAt: new Map(), seeded: false };
-  trackedScopes.set(sessionId, created);
+  trackedScopes.set(bucketKey, created);
   if (trackedScopes.size > MAX_TRACKED_SESSIONS) {
     const oldest = trackedScopes.keys().next();
     if (!oldest.done) trackedScopes.delete(oldest.value);
@@ -79,9 +105,13 @@ function touchSession(sessionId: string): TrackedSessionScopes {
  * `scopeId` 为空（无 `client_request_id` 的 legacy 行）时直接忽略 —— 这类行
  * 从不参与裁剪。
  */
-export function noteScopeWrite(sessionId: string, scopeId: string | null | undefined): void {
+export function noteScopeWrite(
+  sessionId: string,
+  scopeId: string | null | undefined,
+  namespace: ScopeRecencyNamespace = DEFAULT_SCOPE_RECENCY_NAMESPACE,
+): void {
   if (!scopeId) return;
-  const entry = touchSession(sessionId);
+  const entry = touchSession(buildBucketKey(namespace, sessionId));
   entry.touchedAt.set(scopeId, ++touchCounter);
 }
 
@@ -96,11 +126,13 @@ export function planScopeEviction(
   sessionId: string,
   maxScopes: number,
   loadScopesFromDb: () => string[],
+  namespace: ScopeRecencyNamespace = DEFAULT_SCOPE_RECENCY_NAMESPACE,
 ): string[] {
   if (!Number.isFinite(maxScopes) || maxScopes <= 0) return [];
   const limit = Math.floor(maxScopes);
+  const bucketKey = buildBucketKey(namespace, sessionId);
 
-  let entry = trackedScopes.get(sessionId);
+  let entry = trackedScopes.get(bucketKey);
   if (!entry || !entry.seeded) {
     // 播种以 DB 为唯一真相：DB 返回的快照包含此刻已落库的全部 scope（含本次
     // 判定前刚写入的那些），因此可以整表替换内存次序，不需要合并。
@@ -112,10 +144,10 @@ export function planScopeEviction(
       if (scopeId) seeded.set(scopeId, ++touchCounter);
     }
     entry = { touchedAt: seeded, seeded: true };
-    trackedScopes.set(sessionId, entry);
+    trackedScopes.set(bucketKey, entry);
     if (trackedScopes.size > MAX_TRACKED_SESSIONS) {
       const oldest = trackedScopes.keys().next();
-      if (!oldest.done && oldest.value !== sessionId) trackedScopes.delete(oldest.value);
+      if (!oldest.done && oldest.value !== bucketKey) trackedScopes.delete(oldest.value);
     }
   }
 
@@ -129,8 +161,12 @@ export function planScopeEviction(
 }
 
 /** 删除成功后提交：把已淘汰的 scope 从内存次序中摘掉，避免重复删除。 */
-export function commitScopeEviction(sessionId: string, scopeIds: readonly string[]): void {
-  const entry = trackedScopes.get(sessionId);
+export function commitScopeEviction(
+  sessionId: string,
+  scopeIds: readonly string[],
+  namespace: ScopeRecencyNamespace = DEFAULT_SCOPE_RECENCY_NAMESPACE,
+): void {
+  const entry = trackedScopes.get(buildBucketKey(namespace, sessionId));
   if (!entry) return;
   for (const scopeId of scopeIds) {
     entry.touchedAt.delete(scopeId);
@@ -138,8 +174,11 @@ export function commitScopeEviction(sessionId: string, scopeIds: readonly string
 }
 
 /** 会话被删除后释放其内存条目（可选调用；LRU 也会兜底回收）。 */
-export function forgetScopeRecency(sessionId: string): void {
-  trackedScopes.delete(sessionId);
+export function forgetScopeRecency(
+  sessionId: string,
+  namespace: ScopeRecencyNamespace = DEFAULT_SCOPE_RECENCY_NAMESPACE,
+): void {
+  trackedScopes.delete(buildBucketKey(namespace, sessionId));
 }
 
 /** Test-only: 清空索引，模拟进程重启（迫使下次 prune 走播种路径）。 */

@@ -3,7 +3,6 @@ import { connectDb, closeDb, migrate, sqliteRun, sqliteAll, sqliteGet } from '..
 import {
   RUN_EVENT_MAX_BYTES,
   RUN_EVENT_PAGE_MAX_BYTES,
-  RunEventSizeError,
 } from '../../session/run-event-size-budget.js';
 import {
   __resetSessionRunEventBatchingForTesting,
@@ -73,16 +72,72 @@ describe('bounded run event replay', () => {
     });
   });
 
-  it('uses the latest-event index without a temporary sort for both NULL and normal seq', () => {
-    for (const nullSeq of [true, false]) {
-      const plan = sqliteAll<{ detail: string }>(
-        `EXPLAIN QUERY PLAN SELECT id, seq FROM session_run_events
-        WHERE session_id = ? AND client_request_id = ? AND seq IS ${nullSeq ? '' : 'NOT '}NULL
-        ORDER BY ${nullSeq ? '' : 'seq DESC, '}COALESCE(occurred_at_ms, 0) DESC, id DESC LIMIT 128`,
-        ['replay-session', 'request'],
-      );
-      expect(plan.map((row) => row.detail).join('\n')).not.toContain('TEMP B-TREE');
-    }
+  it('uses the request-scoped index without a temporary sort for the seq branch', () => {
+    const plan = sqliteAll<{ detail: string }>(
+      `EXPLAIN QUERY PLAN SELECT id, seq FROM session_run_events
+        WHERE session_id = ? AND client_request_id = ? AND seq IS NOT NULL
+        ORDER BY seq DESC, id DESC LIMIT 128`,
+      ['replay-session', 'request'],
+    );
+    const detail = plan.map((row) => row.detail).join('\n');
+    expect(detail).toContain('idx_session_run_events_request_seq');
+    expect(detail).not.toContain('TEMP B-TREE');
+  });
+
+  it('reclaims the redundant request_latest expression index', () => {
+    // 历史遗留：(session_id, client_request_id, seq DESC, COALESCE(occurred_at_ms,0) DESC,
+    // id DESC) 与 request_seq 前缀完全重叠，且 seq 唯一时后两键无选择作用。
+    // 现在由 `getLatestRequestRunEvent` 走 (seq DESC, id DESC)，该索引已删除。
+    const indexes = sqliteAll<{ name: string }>('PRAGMA index_list(session_run_events)').map(
+      (row) => row.name,
+    );
+    expect(indexes).toContain('idx_session_run_events_request_seq');
+    expect(indexes).toContain('idx_session_run_events_session_id');
+    expect(indexes).not.toContain('idx_session_run_events_request_latest');
+  });
+
+  it('converges a legacy three-column request index to four columns', async () => {
+    // 模拟老库：同名索引已存在且只有 3 列 → `CREATE INDEX IF NOT EXISTS` 是 no-op，
+    // 必须靠显式列集合比对才会重建。这是升级路径上最容易漏的一步。
+    sqliteRun('DROP INDEX IF EXISTS idx_session_run_events_request_seq');
+    sqliteRun(
+      'CREATE INDEX idx_session_run_events_request_seq ON session_run_events(session_id, client_request_id, seq)',
+    );
+    expect(
+      sqliteAll<{ name: string }>('PRAGMA index_info(idx_session_run_events_request_seq)').map(
+        (row) => row.name,
+      ),
+    ).toEqual(['session_id', 'client_request_id', 'seq']);
+
+    await migrate();
+
+    expect(
+      sqliteAll<{ name: string }>('PRAGMA index_info(idx_session_run_events_request_seq)').map(
+        (row) => row.name,
+      ),
+    ).toEqual(['session_id', 'client_request_id', 'seq', 'id']);
+  });
+
+  it('keeps the request-scoped index at four columns across repeated migrations', async () => {
+    // 老库的三列版必须被收敛成四列版，且重复 migrate 幂等（不能每次 DROP+CREATE）。
+    await migrate();
+    const columns = sqliteAll<{ name: string }>(
+      'PRAGMA index_info(idx_session_run_events_request_seq)',
+    ).map((row) => row.name);
+    expect(columns).toEqual(['session_id', 'client_request_id', 'seq', 'id']);
+  });
+
+  it('orders the latest event by (seq, id) — occurred_at_ms no longer participates', async () => {
+    // 锁死语义变更：旧排序是 (seq DESC, occurred_at_ms DESC, id DESC)，新排序是
+    // (seq DESC, id DESC)。故意让 occurred_at_ms 与 seq 相反，两种排序会给出不同答案。
+    seed(1);
+    seed(2);
+    sqliteRun('UPDATE session_run_events SET occurred_at_ms = 9000000 WHERE seq = 1');
+    sqliteRun('UPDATE session_run_events SET occurred_at_ms = 1000 WHERE seq = 2');
+
+    expect(await getLatestRequestRunEvent('replay-session', 'request')).toMatchObject({
+      delta: '2',
+    });
   });
 
   it('splits large pages by UTF-8 bytes while retaining every event', () => {
@@ -109,7 +164,7 @@ describe('bounded run event replay', () => {
     expect(cursors).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
   });
 
-  it('does not skip an oversized row or destroy its stored payload', () => {
+  it('skips an oversized row, keeps replaying after it, and never destroys its payload', () => {
     seed(1);
     seed(2);
     seed(3);
@@ -119,10 +174,16 @@ describe('bounded run event replay', () => {
       sessionId: 'replay-session',
       clientRequestId: 'request',
     });
+    // 第一页在超大行之前就返回（nextCursor 停在 1，more 仍为 true）。
     const first = read(0);
     expect(first.nextCursor).toBe(1);
     expect(first.more).toBe(true);
-    expect(() => read(first.nextCursor)).toThrow(RunEventSizeError);
+    // 关键：越过超大行时必须**跳过并继续**，而不是抛错终止整条重放——
+    // 抛错会让该请求之后的每一次 attach 都卡在同一条上（只能靠刷新绕开）。
+    const second = read(first.nextCursor);
+    expect(second.events.map((entry) => entry.cursor)).toEqual([3]);
+    expect(second.more).toBe(false);
+    // 「跳过」≠「删除」：原始 payload 必须原样保留在库里。
     expect(
       sqliteGet<{ payload_json: string }>(
         'SELECT payload_json FROM session_run_events WHERE seq = 2',

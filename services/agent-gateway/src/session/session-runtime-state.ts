@@ -1,10 +1,12 @@
 import type { RunEvent, SessionContextRecord } from '@openAwork/shared';
-import { sqliteGet, sqliteRun } from '../infra/db.js';
+import { sqliteAll, sqliteGet, sqliteRun } from '../infra/db.js';
 import type { SqliteBindableValue } from '../infra/sqlite-bind-params.js';
+import { buildSqlitePlaceholders, chunkSqliteBindValues } from '../infra/sqlite-batch.js';
 import { getAnyInFlightStreamRequestForSession } from '../routes/stream-cancellation.js';
 import {
   clearSessionRuntimeThreadIfPresent,
   hasFreshSessionRuntimeThread,
+  SESSION_RUNTIME_THREAD_STALE_AFTER_MS,
 } from './session-runtime-thread-store.js';
 
 export type PersistedSessionStateStatus = 'idle' | 'paused' | 'running';
@@ -394,5 +396,221 @@ export function reconcileSessionStateStatus(input: {
     status: 'idle',
     wasReset: true,
     sessionRowChanged: true,
+  };
+}
+
+/**
+ * 批量对账的输入行。`stateStatus` 由调用方在列表 SELECT 里一并读出——正是本次
+ * 请求即将返回给客户端的那一行的持久值，因此不需要再为每条会话重查一次
+ * `SELECT state_status`。
+ */
+export interface SessionRuntimeBatchCandidate {
+  readonly sessionId: string;
+  readonly stateStatus: string;
+}
+
+export interface SessionRuntimeStateBatchResult {
+  /** 本次真正 UPDATE 过 `sessions` 行的会话（调用方据此决定要不要重查这几行）。 */
+  readonly changedSessionIds: readonly string[];
+  /**
+   * 需要调用方接着走 `reconcileResumedTaskChildSession` 的会话 —— 对应单会话版的
+   * `wasReset: true` 分支。正常运行时这里应当是空的（无活跃信号 + 无待办 + 持久态
+   * 仍非 idle 属于异常残留），所以逐个 `await` 的代价可以忽略。
+   */
+  readonly resetSessionIds: readonly string[];
+}
+
+function collectRuntimeThreadPresence(input: {
+  nowMs: number;
+  sessionIds: readonly string[];
+  userId: string;
+}): { readonly existing: ReadonlySet<string>; readonly fresh: ReadonlySet<string> } {
+  const existing = new Set<string>();
+  const fresh = new Set<string>();
+  const freshAfterMs = input.nowMs - SESSION_RUNTIME_THREAD_STALE_AFTER_MS;
+  for (const batch of chunkSqliteBindValues(input.sessionIds)) {
+    const placeholders = buildSqlitePlaceholders(batch.length, ', ');
+    const rows = sqliteAll<{ heartbeat_at_ms: number; session_id: string }>(
+      `SELECT session_id, heartbeat_at_ms
+         FROM session_runtime_threads
+        WHERE user_id = ? AND session_id IN (${placeholders})`,
+      [input.userId, ...batch],
+    );
+    for (const row of rows) {
+      existing.add(row.session_id);
+      if (row.heartbeat_at_ms >= freshAfterMs) {
+        fresh.add(row.session_id);
+      }
+    }
+  }
+  return { existing, fresh };
+}
+
+/** 与 `hasPendingSessionInteraction` 同口径（含 `deciding`），但用一次 GROUP BY 覆盖整批。 */
+function collectPendingInteractionSessionIds(input: {
+  sessionIds: readonly string[];
+}): ReadonlySet<string> {
+  const pending = new Set<string>();
+  for (const table of ['permission_requests', 'question_requests'] as const) {
+    for (const batch of chunkSqliteBindValues(input.sessionIds)) {
+      const placeholders = buildSqlitePlaceholders(batch.length, ', ');
+      const rows = sqliteAll<{ session_id: string }>(
+        `SELECT DISTINCT session_id FROM ${table}
+          WHERE session_id IN (${placeholders}) AND status IN ('pending', 'deciding')`,
+        batch,
+      );
+      for (const row of rows) {
+        pending.add(row.session_id);
+      }
+    }
+  }
+  return pending;
+}
+
+function applyBatchStateStatusUpdate(input: {
+  sessionIds: readonly string[];
+  status: PersistedSessionStateStatus;
+  userId: string;
+}): void {
+  for (const batch of chunkSqliteBindValues(input.sessionIds)) {
+    const placeholders = buildSqlitePlaceholders(batch.length, ', ');
+    sqliteRun(
+      `UPDATE sessions
+          SET state_status = ?, updated_at = datetime('now')
+        WHERE user_id = ? AND id IN (${placeholders})`,
+      [input.status, input.userId, ...batch],
+    );
+  }
+}
+
+function deleteRuntimeThreadsInBatch(input: {
+  sessionIds: readonly string[];
+  userId: string;
+}): void {
+  for (const batch of chunkSqliteBindValues(input.sessionIds)) {
+    const placeholders = buildSqlitePlaceholders(batch.length, ', ');
+    sqliteRun(
+      `DELETE FROM session_runtime_threads WHERE user_id = ? AND session_id IN (${placeholders})`,
+      [input.userId, ...batch],
+    );
+  }
+}
+
+/**
+ * 批量版的会话运行时对账。
+ *
+ * 为什么必须批量：单会话版 `reconcileSessionStateStatus` 对每条会话要跑 4~5 条同步
+ * SQL（读 `state_status`、读新鲜心跳、两条 pending COUNT、可能的守卫 DELETE / UPDATE）。
+ * `/sessions` 列表按 `limit=100` 常态化轮询，`Promise.all(sessions.map(...))` 在
+ * **同步** `bun:sqlite` 上并不会并行，等价于 300~500 次串行同步往返全压在事件循环上
+ * —— 会话越多越慢，正是「5 个以上就卡」的乘数之一。
+ *
+ * 这里把三段**读**压成固定的 3+2 次查询（心跳一次、两张交互表各一次，超 900 绑定
+ * 参数时按 `chunkSqliteBindValues` 分片），再在内存里复刻单会话版的判定树，最后只对
+ * **确实变化**的行做批量 UPDATE。绝大多数会话在一轮里什么都不变，写事务数量趋近 0。
+ *
+ * 语义等价性（与 `reconcileSessionStateStatus` 逐分支对齐）：
+ *  - 有活跃信号 → 待办优先判 `paused`，否则 `idle` 升 `running`、其余保持；
+ *  - 无活跃信号 → 先清残留 thread 行（守卫式，仅清实际存在的）；
+ *    有待办 → `paused`；持久态已 `idle` → 不动；否则重置为 `idle` 并回报 `resetSessionIds`。
+ *
+ * **不做僵尸 `deciding` 回收**：批量读路径的调用方必须先用
+ * `releaseStaleDecidingSessionRecordsForUser` 一次性覆盖该用户全部会话（`/sessions`
+ * 列表本就在调用前做了这一步）。在这里逐会话回收会把一次列表请求重新变回 N×2 个写事务。
+ */
+export function reconcileSessionStateStatusBatch(input: {
+  nowMs?: number;
+  sessions: readonly SessionRuntimeBatchCandidate[];
+  userId: string;
+}): SessionRuntimeStateBatchResult {
+  if (input.sessions.length === 0) {
+    return { changedSessionIds: [], resetSessionIds: [] };
+  }
+
+  const nowMs = input.nowMs ?? Date.now();
+  const sessionIds = input.sessions.map((session) => session.sessionId);
+  const threads = collectRuntimeThreadPresence({ nowMs, sessionIds, userId: input.userId });
+  const pendingSessionIds = collectPendingInteractionSessionIds({ sessionIds });
+
+  const toIdleSessionIds: string[] = [];
+  const toPausedSessionIds: string[] = [];
+  const toRunningSessionIds: string[] = [];
+  const clearThreadSessionIds: string[] = [];
+
+  for (const session of input.sessions) {
+    const previousStatus = normalizePersistedSessionStateStatus(session.stateStatus);
+    const hasLiveSignal =
+      getAnyInFlightStreamRequestForSession({
+        sessionId: session.sessionId,
+        userId: input.userId,
+      }) !== undefined || threads.fresh.has(session.sessionId);
+    const hasPending = pendingSessionIds.has(session.sessionId);
+
+    if (hasLiveSignal) {
+      // 与 `resolveLiveSessionStateStatus` 同义：待办优先判 paused，否则 idle 升 running，
+      // 其余保持原状。保持原状时**必须跳过**，否则会给已经 running 的会话白发一条
+      // UPDATE —— 那正是单会话版靠 `changed` 判断消掉的写放大。
+      const desiredStatus = hasPending
+        ? 'paused'
+        : previousStatus === 'idle'
+          ? 'running'
+          : previousStatus;
+      if (desiredStatus === previousStatus) {
+        continue;
+      }
+      if (desiredStatus === 'paused') {
+        toPausedSessionIds.push(session.sessionId);
+      } else {
+        toRunningSessionIds.push(session.sessionId);
+      }
+      continue;
+    }
+
+    if (threads.existing.has(session.sessionId)) {
+      clearThreadSessionIds.push(session.sessionId);
+    }
+
+    if (hasPending) {
+      if (previousStatus !== 'paused') {
+        toPausedSessionIds.push(session.sessionId);
+      }
+      continue;
+    }
+
+    if (previousStatus === 'idle') {
+      continue;
+    }
+
+    toIdleSessionIds.push(session.sessionId);
+  }
+
+  if (clearThreadSessionIds.length > 0) {
+    deleteRuntimeThreadsInBatch({ sessionIds: clearThreadSessionIds, userId: input.userId });
+  }
+  if (toRunningSessionIds.length > 0) {
+    applyBatchStateStatusUpdate({
+      sessionIds: toRunningSessionIds,
+      status: 'running',
+      userId: input.userId,
+    });
+  }
+  if (toPausedSessionIds.length > 0) {
+    applyBatchStateStatusUpdate({
+      sessionIds: toPausedSessionIds,
+      status: 'paused',
+      userId: input.userId,
+    });
+  }
+  if (toIdleSessionIds.length > 0) {
+    applyBatchStateStatusUpdate({
+      sessionIds: toIdleSessionIds,
+      status: 'idle',
+      userId: input.userId,
+    });
+  }
+
+  return {
+    changedSessionIds: [...toRunningSessionIds, ...toPausedSessionIds, ...toIdleSessionIds],
+    resetSessionIds: [...toIdleSessionIds],
   };
 }

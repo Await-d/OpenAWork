@@ -23,6 +23,14 @@ export const STREAM_ERROR_MESSAGES = {
   inputImageMissingSource: 'input_image 必须提供 artifactId、fileId 或 imageUrl 其中之一。',
   requestReplayFailed: '请求重放失败。',
   sessionAlreadyRunning: '当前会话已有请求正在运行。',
+  /**
+   * 会话挂着未消解的待审批 / 待回答时，新的用户轮被拒绝。
+   *
+   * 文案必须**明确指向「请先处理」**而不是「稍后重试」：这条消息没有被发送，也不在队列里
+   * （客户端在 `paused` 时会先把它入队，只有绕过客户端的入口才会走到这里）。说成「稍后重试」
+   * 会让用户反复点发送，而每次都会被同一条 pending 交互挡回来。
+   */
+  sessionPendingInteraction: '会话正在等待你的回答或审批，请先处理后再发送消息。',
   teamModelBindingUnavailable: '团队会话绑定的模型当前不可用，请在团队模板或会话中重新绑定模型。',
 } as const;
 

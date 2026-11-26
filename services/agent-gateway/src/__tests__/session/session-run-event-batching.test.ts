@@ -247,3 +247,129 @@ describe('session run event batching', () => {
     ]);
   });
 });
+
+/**
+ * delta 合并（阶段 5）的集成约束。
+ *
+ * 纯函数本身由 `run-event-delta-merge.test.ts` 覆盖；这里只锁「接线」上的两条
+ * 硬不变量——它们是这套改动里唯一可能悄悄错的地方：
+ *
+ * 1. **落库的 seq 集合 == 广播的 seq 集合**。`delivered` 是广播的唯一来源，若
+ *    广播发原始碎片而写库发合并帧，客户端实时看到的 seq 就与回放拿到的对不上，
+ *    表现为「重连后重复渲染一段」。这里直接比对两边的 seq 集合。
+ * 2. **合并后仍能完整重建**。`listSessionRunEventsByRequestAfterSeq` 必须返回
+ *    可累加成原文的帧序列。
+ */
+describe('session run event delta 合并', () => {
+  function toolDelta(toolCallId: string, inputDelta: string): RunEvent {
+    return {
+      type: 'tool_call_delta',
+      toolCallId,
+      toolName: 'bash',
+      inputDelta,
+      occurredAt: Date.now(),
+    };
+  }
+
+  function thinkDelta(delta: string): RunEvent {
+    return { type: 'thinking_delta', delta, occurredAt: Date.now() };
+  }
+
+  it('连续 tool_call_delta 落库行数显著少于入队条数', () => {
+    const chunks = 60;
+    for (let index = 0; index < chunks; index += 1) {
+      sessionRunEvents.queueSessionRunEvent(SESSION_ID, toolDelta('call-merge', `{"k${index}":`), {
+        clientRequestId: CLIENT_REQUEST_ID,
+      });
+    }
+    sessionRunEvents.flushSessionRunEventQueue(SESSION_ID);
+
+    const rows = readStoredRows();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.event_type).toBe('tool_call_delta');
+
+    const payload = JSON.parse(rows[0]!.payload_json) as {
+      inputDelta: string;
+      mergedCount?: number;
+    };
+    expect(payload.mergedCount).toBe(chunks);
+    expect(payload.inputDelta).toBe(
+      Array.from({ length: chunks }, (_, index) => `{"k${index}":`).join(''),
+    );
+  });
+
+  it('落库的 seq 集合与广播的 seq 集合完全一致', () => {
+    const broadcastSeqs: number[] = [];
+    unsubscribeHandlers.push(
+      sessionRunEvents.subscribeSessionRunEvents(SESSION_ID, (_event, meta) => {
+        if (typeof meta?.seq === 'number') broadcastSeqs.push(meta.seq);
+      }),
+    );
+
+    for (let index = 0; index < 30; index += 1) {
+      sessionRunEvents.queueSessionRunEvent(SESSION_ID, toolDelta('call-x', String(index)), {
+        clientRequestId: CLIENT_REQUEST_ID,
+      });
+    }
+    sessionRunEvents.flushSessionRunEventQueue(SESSION_ID);
+
+    const storedSeqs = readStoredRows().map((row) => row.seq);
+    expect(storedSeqs).toHaveLength(1);
+    // 广播只发合并后的那一帧，seq 与落库一致
+    expect(broadcastSeqs).toEqual(storedSeqs);
+  });
+
+  it('thinking_delta 与 tool_call_delta 各自合并，互不串味', () => {
+    for (let index = 0; index < 5; index += 1) {
+      sessionRunEvents.queueSessionRunEvent(SESSION_ID, thinkDelta(`t${index}`), {
+        clientRequestId: CLIENT_REQUEST_ID,
+      });
+    }
+    for (let index = 0; index < 5; index += 1) {
+      sessionRunEvents.queueSessionRunEvent(SESSION_ID, toolDelta('call-mix', `i${index}`), {
+        clientRequestId: CLIENT_REQUEST_ID,
+      });
+    }
+    sessionRunEvents.flushSessionRunEventQueue(SESSION_ID);
+
+    const rows = readStoredRows();
+    expect(rows.map((row) => row.event_type)).toEqual(['thinking_delta', 'tool_call_delta']);
+
+    const thinking = JSON.parse(rows[0]!.payload_json) as { delta: string };
+    const tool = JSON.parse(rows[1]!.payload_json) as { inputDelta: string };
+    expect(thinking.delta).toBe('t0t1t2t3t4');
+    expect(tool.inputDelta).toBe('i0i1i2i3i4');
+  });
+
+  it('text_delta 不参与合并，保持逐条落库', () => {
+    for (let index = 0; index < 5; index += 1) {
+      sessionRunEvents.queueSessionRunEvent(SESSION_ID, textDelta(`c${index}`), {
+        clientRequestId: CLIENT_REQUEST_ID,
+      });
+    }
+    sessionRunEvents.flushSessionRunEventQueue(SESSION_ID);
+
+    expect(readStoredRows()).toHaveLength(5);
+  });
+
+  it('合并后按 seq 增量读取仍能还原完整文本', () => {
+    const expected = Array.from({ length: 40 }, (_, index) => `p${index}`).join('');
+    for (let index = 0; index < 40; index += 1) {
+      sessionRunEvents.queueSessionRunEvent(SESSION_ID, toolDelta('call-replay', `p${index}`), {
+        clientRequestId: CLIENT_REQUEST_ID,
+      });
+    }
+    sessionRunEvents.flushSessionRunEventQueue(SESSION_ID);
+
+    // 从游标 0 开始增量读，模拟客户端重连
+    const replayed = sessionRunEvents.listSessionRunEventsByRequestAfterSeq({
+      sessionId: SESSION_ID,
+      clientRequestId: CLIENT_REQUEST_ID,
+      afterSeq: 0,
+    });
+    const text = replayed
+      .map(({ event }) => (event.type === 'tool_call_delta' ? event.inputDelta : ''))
+      .join('');
+    expect(text).toBe(expected);
+  });
+});

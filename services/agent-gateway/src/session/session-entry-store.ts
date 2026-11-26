@@ -9,7 +9,13 @@
  */
 
 import type { RunEvent, StreamChunk } from '@openAwork/shared';
-import { sqliteAll, sqliteGet, sqliteRun, sqliteTransaction } from '../infra/db.js';
+import {
+  sqliteAll,
+  sqliteGet,
+  sqliteRun,
+  sqliteRunWithChanges,
+  sqliteTransaction,
+} from '../infra/db.js';
 import { getSessionOwnerUserId } from '../infra/session-owner-cache.js';
 import { isSqliteMalformedError } from '../infra/sqlite-error-utils.js';
 import {
@@ -111,27 +117,32 @@ function loadSessionEntryScopesNewestFirst(sessionId: string): string[] {
   return rows.map((row) => row.client_request_id);
 }
 
-function pruneSessionEntryScopes(sessionId: string, maxScopes: number): void {
+function pruneSessionEntryScopes(sessionId: string, maxScopes: number): number {
   // Keep the `maxScopes` most recently written scopes (order tracked in memory,
-  // seeded from the DB on first use after a restart); delete every older
+  // seeded from the DB on first use after a restart), delete every older
   // scope's rows wholesale. Scope = distinct non-null client_request_id.
   //
   // Same rewrite as session-run-events: the old `NOT IN (... GROUP BY ...)`
   // shape re-scanned the whole session on every prune (this store checks every
   // 200 inserts, so it fired constantly on long sessions).
-  const evicted = planScopeEviction(sessionId, maxScopes, () =>
-    loadSessionEntryScopesNewestFirst(sessionId),
+  const evicted = planScopeEviction(
+    sessionId,
+    maxScopes,
+    () => loadSessionEntryScopesNewestFirst(sessionId),
+    'session-entry',
   );
-  if (evicted.length === 0) return;
+  if (evicted.length === 0) return 0;
+  let deletedRows = 0;
   sqliteTransaction(() => {
     for (const scopeId of evicted) {
-      sqliteRun(`DELETE FROM session_entry WHERE session_id = ? AND client_request_id = ?`, [
-        sessionId,
-        scopeId,
-      ]);
+      deletedRows += sqliteRunWithChanges(
+        `DELETE FROM session_entry WHERE session_id = ? AND client_request_id = ?`,
+        [sessionId, scopeId],
+      );
     }
   });
-  commitScopeEviction(sessionId, evicted);
+  commitScopeEviction(sessionId, evicted, 'session-entry');
+  return deletedRows;
 }
 
 function maybePruneSessionEntries(sessionId: string): void {
@@ -178,6 +189,21 @@ export function __setSessionEntryRetentionForTesting(
       : SESSION_ENTRY_PRUNE_CHECK_INTERVAL;
   sessionEntryInsertsSincePrune = 0;
   sessionEntryStoreDisabled = false;
+}
+
+/**
+ * 存量回收入口，供 `session-retention-janitor.ts` 的周期性 sweep 使用。
+ *
+ * 与 `session-run-events.ts` 的同名入口成对：`session_entry` 与
+ * `session_run_events` 是同一份逐 delta 数据的双写（`persistRunEventRow` 里的
+ * Phase 2.2 mirror），两边的 retention 缺口也完全一样——只在写路径上触发，
+ * 于是静默会话永不收缩。返回真实删除行数供 sweep 记账。
+ */
+export function pruneSessionEntriesForJanitor(sessionId: string): number {
+  if (sessionEntryStoreDisabled) return 0;
+  const limit = resolveSessionEntryRetention();
+  if (limit <= 0) return 0;
+  return pruneSessionEntryScopes(sessionId, limit);
 }
 
 /**
@@ -401,7 +427,9 @@ function insertSessionEventRow(
   }
 
   // Feed the in-memory scope recency index (see scope-recency-index.ts).
-  noteScopeWrite(input.sessionId, input.clientRequestId);
+  // `session-entry` namespace: the entry table's scope set differs from
+  // session_run_events, so the two must not share a recency bucket.
+  noteScopeWrite(input.sessionId, input.clientRequestId, 'session-entry');
 
   return event;
 }
@@ -477,7 +505,7 @@ export function deleteSessionEventsByRequestScope(input: {
   );
   // No rows left for this scope: drop it from the recency index so it stops
   // occupying one of the retained scope slots.
-  commitScopeEviction(input.sessionId, [input.clientRequestId]);
+  commitScopeEviction(input.sessionId, [input.clientRequestId], 'session-entry');
 }
 
 // ─── RunEvent → SessionEvent translator ───

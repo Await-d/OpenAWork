@@ -43,8 +43,16 @@ import {
 const ADMIN_EMAIL = globalThis.process?.env['ADMIN_EMAIL'] ?? 'admin@openAwork.local';
 const ADMIN_PASSWORD = globalThis.process?.env['ADMIN_PASSWORD'] ?? 'admin123456';
 
+/**
+ * 只在 users 表为空时播种默认管理员。
+ *
+ * 不能按 `ADMIN_EMAIL` 判存在性：登录账号允许用户在「设置 → 安全与权限」里自助
+ * 修改（`/auth/change-account`），按邮箱判定会让每次重启都凭空补一个
+ * `ADMIN_EMAIL` + 默认弱口令的账号 —— 既违背用户意图，也把默认密码重新暴露到
+ * 网络里。种子只在「完全没有用户」时生效，语义与「首次启动初始化」一致。
+ */
 async function seedDefaultAdmin(): Promise<void> {
-  const existing = sqliteGet('SELECT id FROM users WHERE email = ? LIMIT 1', [ADMIN_EMAIL]);
+  const existing = sqliteGet('SELECT id FROM users LIMIT 1');
   if (existing) return;
   const id = randomUUID();
   const password_hash = hashPassword(ADMIN_PASSWORD);
@@ -63,6 +71,7 @@ import { localSkillsRoutes } from './routes/local-skills.js';
 import { systemSkillsRoutes } from './routes/system-skills.js';
 import { capabilitiesRoutes } from './routes/capabilities.js';
 import { sessionsRoutes } from './routes/sessions.js';
+import { diagnosticsRoutes } from './routes/diagnostics.js';
 import { permissionsRoutes } from './routes/permissions.js';
 import { questionsRoutes } from './routes/questions.js';
 import { sessionDialogueModeRoutes } from './routes/session-dialogue-mode.js';
@@ -247,6 +256,7 @@ const errorHandlerControls = registerErrorHandler(app);
 await app.register(requestWorkflowPlugin);
 await app.register(authPlugin);
 await app.register(sessionsRoutes);
+await app.register(diagnosticsRoutes);
 await app.register(permissionsRoutes);
 await app.register(questionsRoutes);
 await app.register(sessionDialogueModeRoutes);
@@ -827,6 +837,20 @@ try {
       skipped: recovery.skipped,
       woken: recovery.woken,
     });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    bootLogger.fail(step, message);
+  }
+
+  // 会话细粒度事件表的「存量」回收：`session_run_events` / `session_entry` 的
+  // per-session retention 只挂在写路径上（会话刚被写入时才跑），静默会话会永久
+  // 保留历史 delta。这里注册一个低频 sweep（启动后延迟 5min、每 6h 一轮），
+  // 只处理静默且不在飞的会话，失败只告警、不影响启动。
+  step = bootLogger.start('gateway.retention-janitor');
+  try {
+    const { startSessionRetentionJanitor } = await import('./session/session-retention-janitor.js');
+    startSessionRetentionJanitor();
+    bootLogger.succeed(step);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     bootLogger.fail(step, message);

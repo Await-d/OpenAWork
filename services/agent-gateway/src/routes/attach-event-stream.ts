@@ -1,5 +1,6 @@
 import { setImmediate as yieldToLoop } from 'node:timers/promises';
 import type { FastifyReply, FastifyRequest } from 'fastify';
+import { logGatewayWarn } from '../infra/gateway-logger.js';
 import type { RunEventReplayReader, ReplayEvent } from '../session/session-run-event-replay.js';
 import { assertRunEventSize, RunEventSizeError } from '../session/run-event-size-budget.js';
 
@@ -37,7 +38,6 @@ export async function runAttachEventStream(input: {
   let cancelDrain: (() => void) | undefined;
   let pendingBytes = 0;
   let heartbeatPending = false;
-  let sizeFailure: RunEventSizeError | undefined;
   const pending = new Map<number, { event: ReplayEvent; frame: string; bytes: number }>();
 
   const finish = (why: string) => {
@@ -100,7 +100,7 @@ export async function runAttachEventStream(input: {
   };
 
   const enqueue = (event: ReplayEvent) => {
-    if (closed || sizeFailure || event.cursor <= lastCursor || pending.has(event.cursor)) return;
+    if (closed || event.cursor <= lastCursor || pending.has(event.cursor)) return;
     try {
       assertRunEventSize(event.event);
       const frame = input.encode(event);
@@ -113,17 +113,39 @@ export async function runAttachEventStream(input: {
       pendingBytes += bytes;
       wake?.();
     } catch (error) {
+      // 单条事件超传输预算（`RUN_EVENT_MAX_BYTES`）：**跳过它，不能让一条坏事件
+      // 终止整条流**。历史行为是置 `sizeFailure` 并结束连接，于是该轮之后的所有
+      // 输出全部丢失（客户端只看到 `ATTACH_EVENT_TOO_LARGE` 后静默）。
+      //
+      // 典型来源：带截图 base64 附件的 `tool_result`。原始内容仍在 message_v2 /
+      // 消息历史里，刷新可见；这里丢掉的是「实时通道里的那一条」。
       if (error instanceof RunEventSizeError) {
-        sizeFailure = error;
-        wake?.();
-      } else finish('encode_failed');
+        logGatewayWarn('[attach] 跳过超出传输预算的实时事件', {
+          cursor: event.cursor,
+          type: event.event.type,
+        });
+        return;
+      }
+      finish('encode_failed');
     }
   };
 
   const deliver = async (event: ReplayEvent, frame?: string): Promise<boolean> => {
     if (closed) return false;
     if (event.cursor <= lastCursor) return true;
-    if (!frame) assertRunEventSize(event.event);
+    if (!frame) {
+      try {
+        assertRunEventSize(event.event);
+      } catch {
+        // 同上：跳过单条超限事件，游标照推（调用方在写成功后推），继续下一跳。
+        logGatewayWarn('[attach] 跳过超出传输预算的重放事件', {
+          cursor: event.cursor,
+          type: event.event.type,
+        });
+        lastCursor = event.cursor;
+        return true;
+      }
+    }
     if (!(await write(frame ?? input.encode(event)))) return false;
     lastCursor = event.cursor;
     if (input.endsStream?.(event)) finish('terminal_event');
@@ -139,7 +161,6 @@ export async function runAttachEventStream(input: {
       if (input.initialFrames) await write(input.initialFrames);
       let cursor = input.after;
       while (!closed) {
-        if (sizeFailure) throw sizeFailure;
         const page = readPage(cursor);
         for (const event of page.events) {
           if (!(await deliver(event))) break;
@@ -164,13 +185,12 @@ export async function runAttachEventStream(input: {
         }, 10_000);
       }
       while (!closed) {
-        if (pending.size === 0 && !heartbeatPending && !sizeFailure) {
+        if (pending.size === 0 && !heartbeatPending) {
           await new Promise<void>((resolve) => {
             wake = resolve;
           });
           wake = undefined;
         }
-        if (sizeFailure) throw sizeFailure;
         if (heartbeatPending && !closed) {
           heartbeatPending = false;
           await write(': keepalive\n\n');
@@ -186,15 +206,8 @@ export async function runAttachEventStream(input: {
         if (batch.length > 0) await yieldToLoop();
       }
     }
-  } catch (error) {
-    if (error instanceof RunEventSizeError && !closed) {
-      unsubscribe?.();
-      unsubscribe = undefined;
-      await write(
-        `data: ${JSON.stringify({ type: 'error', code: 'ATTACH_EVENT_TOO_LARGE', message: error.message })}\n\n`,
-      );
-      finish('event_too_large');
-    } else finish('replay_failed');
+  } catch {
+    finish('replay_failed');
   } finally {
     finish('stream_finished');
   }

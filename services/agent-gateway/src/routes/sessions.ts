@@ -19,6 +19,16 @@ import { ApiError } from '../infra/error-response.js';
 import { parseBody, parseQuery } from '../infra/parse-request.js';
 import { WORKSPACE_ROOT, sqliteAll, sqliteGet, sqliteRun } from '../infra/db.js';
 import { buildSqlitePlaceholders, chunkSqliteBindValues } from '../infra/sqlite-batch.js';
+import { startEndpointProfile } from '../infra/endpoint-profile.js';
+import {
+  isSessionRunQueued,
+  readSessionRunConcurrencySnapshot,
+} from '../session/session-run-concurrency.js';
+import {
+  buildSessionListEtag,
+  matchesIfNoneMatch,
+  readSessionListRevision,
+} from '../session/session-list-etag.js';
 import { filterVisibleSessionMessages } from '../session/session-message-store.js';
 import {
   collectDescendantSessionIds,
@@ -96,7 +106,10 @@ import {
   getAnyInFlightStreamRequestForSession,
   stopSessionStreamsForDeletion,
 } from './stream-cancellation.js';
-import { reconcileSessionRuntime } from '../session/session-runtime-reconciler.js';
+import {
+  reconcileSessionRuntime,
+  reconcileSessionRuntimesInBatch,
+} from '../session/session-runtime-reconciler.js';
 import { createSessionDeletionCleanupWorker } from '../session/session-deletion-cleanup.js';
 import { loadSessionDeletionTree } from '../session/session-deletion-tree.js';
 import { deleteSessionTree } from '../session/session-tree-delete.js';
@@ -1675,9 +1688,53 @@ async function reconcileSessionRuntimeRowsForResponse(
   userId: string,
   options?: { releaseStaleDeciding?: boolean },
 ): Promise<SessionRow[]> {
-  return Promise.all(
-    sessions.map((session) => reconcileSessionRuntimeForResponse(session, userId, options)),
+  if (sessions.length === 0) {
+    return sessions;
+  }
+
+  // 单会话版的 `releaseStaleDeciding` 默认 true（每条会话 2 次探测）。批量版刻意不做
+  // 单会话回收，因此未显式传 false 时先做一次**按用户**的批量释放：范围是当前批次的
+  // 超集（语义只强不弱），但只花 2 次探测。用节流版是因为这些调用点里的
+  // `/status` / `/recovery` 在会话活跃期间会 1.8–3s 轮询一次。
+  if (options?.releaseStaleDeciding !== false) {
+    releaseStaleDecidingSessionRecordsForUserThrottled(userId);
+  }
+
+  const outcome = await reconcileSessionRuntimesInBatch({ rows: sessions, userId });
+  if (outcome.changedSessionIds.size === 0) {
+    // 绝大多数请求走到这里：没有会话状态需要修正，列表行原样返回。
+    return sessions;
+  }
+
+  const refreshedById = new Map(
+    loadSessionRowsByIds([...outcome.changedSessionIds], userId).map((row) => [row.id, row]),
   );
+  return sessions.map((session) => {
+    const refreshed = refreshedById.get(session.id);
+    // 用展开合并而不是整体替换：重查只取状态读模型的列，调用方传进来的行可能
+    // 还带着别处读出的字段，不能因为一次状态刷新把它们抹掉。
+    return refreshed ? { ...session, ...refreshed } : session;
+  });
+}
+
+/**
+ * 按 id 批量重查会话行（只取状态读模型需要的列，不读 `messages_json`）。
+ *
+ * 批量对账只回报**确实被改写**的会话，正常一轮里这个集合很小；这里按 id 批量取回，
+ * 避免「逐条重查」把批量省下的往返又还回去。
+ */
+function loadSessionRowsByIds(sessionIds: readonly string[], userId: string): SessionRow[] {
+  if (sessionIds.length === 0) {
+    return [];
+  }
+  const columns = buildSafeSessionSelectColumns({ includeMessages: false });
+  return chunkSqliteBindValues(sessionIds).flatMap((batchSessionIds) => {
+    const placeholders = buildSqlitePlaceholders(batchSessionIds.length, ', ');
+    return sqliteAll<SessionRow>(
+      `SELECT ${columns} FROM sessions WHERE user_id = ? AND id IN (${placeholders})`,
+      [userId, ...batchSessionIds],
+    );
+  });
 }
 
 function mapRecoveryPermissionRequestRow(row: RecoveryPermissionRequestRow) {
@@ -1832,6 +1889,14 @@ async function buildSessionStatusReadModel(input: { session: SessionRow; userId:
     workflowRuntime: buildWorkflowRuntimeState(
       sanitizeSessionMetadataJson(input.session.metadata_json),
     ),
+    // 执行槽位排队状态：`selfQueued` 是**本会话**是否在等槽位（由并发闸门精确登记，
+    // 不是启发式推断）；其余字段是全局水位，供前端显示「前面还有多少」。
+    // 与 `activeStream` 互补：排队中 `activeStream` 为 null（心跳尚未起），所以
+    // 只看它会把「排队」误认为「空闲」。
+    runQueue: {
+      selfQueued: isSessionRunQueued(sessionId),
+      ...readSessionRunConcurrencySnapshot(),
+    },
   };
 }
 
@@ -2187,6 +2252,11 @@ export async function sessionsRoutes(app: FastifyInstance): Promise<void> {
     { onRequest: [requireAuth] },
     async (request: FastifyRequest, reply: FastifyReply) => {
       const { step } = startRequestWorkflow(request, 'session.list');
+      // 分段画像：侧栏以 `limit=100` 常态化轮询本端点，它是「会话数一多就卡」的
+      // 首要嫌疑点。四段计时（列表 SQL / 逐会话运行时对账 / 文件变更摘要 / 序列化）
+      // 加响应体字节数，才能把「慢在哪一步」从体感变成数字。
+      // 只有成功返回的请求进入画像；失败请求由 `request_workflow_logs` 记录。
+      const profile = startEndpointProfile('session.list');
       const user = request.user as JwtPayload;
       const query = parseQuery(
         z.object({
@@ -2212,6 +2282,33 @@ export async function sessionsRoutes(app: FastifyInstance): Promise<void> {
 
       const { limit, offset, path, includeDescendants, excludeTeam, sshConnectionId } = query;
 
+      // ── 条件请求：未变化直接 304 ──────────────────────────────────────────
+      // 侧栏以 `limit=100` 每 30s 轮询本端点，而成本几乎全在下面那段「读 N 行 +
+      // 逐会话运行时对账 + 文件变更摘要 + 序列化」。绝大多数轮询结果与上次完全一样。
+      // 版本号由 `gateway_revisions` 的 sessions 触发器维护（见 session-list-etag.ts）。
+      //
+      // 304 分支**跳过** `releaseStaleDecidingSessionRecordsForUser`：僵尸 deciding 的
+      // 回收由其它入口承担（pending 列表接口、`/status` 的节流版、启动对账），而它本来
+      // 只在用户打开该会话时才有可见影响。
+      const listEtag = buildSessionListEtag({
+        revision: readSessionListRevision(),
+        userId: user.sub,
+      });
+      reply.header('etag', listEtag);
+      // `no-cache` = 允许客户端回传 If-None-Match 做重校验（≠ 不缓存）；
+      // `private` 防止中间代理按用户维度串号。
+      reply.header('cache-control', 'private, no-cache');
+      const ifNoneMatchHeader =
+        typeof request.headers['if-none-match'] === 'string'
+          ? request.headers['if-none-match']
+          : undefined;
+      if (matchesIfNoneMatch(ifNoneMatchHeader, listEtag)) {
+        profile.count('notModified', 1);
+        profile.finish();
+        step.succeed(undefined, { notModified: true });
+        return reply.code(304).send();
+      }
+
       // team 会话通过三种标识之一识别：
       //   1. role_layer 列有值（reception/pm1/pm2/executor/reviewer）
       //   2. team_parent_session_id 列有值（team 子会话）
@@ -2219,7 +2316,11 @@ export async function sessionsRoutes(app: FastifyInstance): Promise<void> {
       // 当 excludeTeam=true 时，在 SQL 层面完整过滤，避免 team 会话占用 limit 配额。
       // 旧数据库可能缺少 role_layer / team_parent_session_id 列，此时退化为只用
       // metadata_json 过滤（第三种标识），不会因列缺失而崩溃。
-      const safeSessionCols = buildSafeSessionSelectColumns();
+      // `messages_json` 是历史遗留的大字段（导入会话可含数百 KB），而**没有任何消费方**
+      // 读它：Web / 桌面 / 移动端与 shared-ui 全量搜索 `messages_json` 零命中，网关也
+      // 从未把它映射成 `messages`。列表固定 `limit=100` 且被侧栏常态轮询，投影整列
+      // 等于每次刷新都读 + 序列化 + 下发最多几十 MB 的死数据。状态读模型只需要其余列。
+      const safeSessionCols = buildSafeSessionSelectColumns({ includeMessages: false });
       const hasRoleLayerColumn = safeSessionCols.includes('role_layer');
       const hasTeamParentColumn = safeSessionCols.includes('team_parent_session_id');
       const teamFilter = excludeTeam
@@ -2230,15 +2331,18 @@ export async function sessionsRoutes(app: FastifyInstance): Promise<void> {
       // set first, filter, and only then apply pagination — otherwise the
       // SQL LIMIT/OFFSET windows would exclude valid matches that happen
       // to fall outside the top-20 most-recently-updated rows.
-      const baseRows = path
-        ? sqliteAll<SessionRow>(
-            `SELECT ${safeSessionCols} FROM sessions WHERE user_id = ?${teamFilter} ORDER BY updated_at DESC`,
-            [user.sub],
-          )
-        : sqliteAll<SessionRow>(
-            `SELECT ${safeSessionCols} FROM sessions WHERE user_id = ?${teamFilter} ORDER BY updated_at DESC LIMIT ? OFFSET ?`,
-            [user.sub, limit, offset],
-          );
+      const baseRows = profile.measure('list-query', () =>
+        path
+          ? sqliteAll<SessionRow>(
+              `SELECT ${safeSessionCols} FROM sessions WHERE user_id = ?${teamFilter} ORDER BY updated_at DESC`,
+              [user.sub],
+            )
+          : sqliteAll<SessionRow>(
+              `SELECT ${safeSessionCols} FROM sessions WHERE user_id = ?${teamFilter} ORDER BY updated_at DESC LIMIT ? OFFSET ?`,
+              [user.sub, limit, offset],
+            ),
+      );
+      profile.count('rows', baseRows.length);
 
       const sanitized = baseRows.map((session) => ({
         ...session,
@@ -2258,22 +2362,32 @@ export async function sessionsRoutes(app: FastifyInstance): Promise<void> {
       // 才能让状态真正自愈。回收范围是本批次的超集（该用户全部会话），语义只更强。
       releaseStaleDecidingSessionRecordsForUser(user.sub);
 
-      const reconciledSessions = await reconcileSessionRuntimeRowsForResponse(filtered, user.sub, {
-        releaseStaleDeciding: false,
-      });
-      const fileChangesSummaries = buildSessionFileChangesSummaries({
-        sessionIds: reconciledSessions.map((session) => session.id),
-        userId: user.sub,
-      });
+      // 逐会话对账是同步 SQL 的 N 次串行往返（better-sqlite3 / bun:sqlite 无并发），
+      // 单独计时才能看出它是否随会话数线性膨胀。
+      const reconciledSessions = await profile.measureAsync('reconcile', () =>
+        reconcileSessionRuntimeRowsForResponse(filtered, user.sub, {
+          releaseStaleDeciding: false,
+        }),
+      );
+      const fileChangesSummaries = profile.measure('file-changes', () =>
+        buildSessionFileChangesSummaries({
+          sessionIds: reconciledSessions.map((session) => session.id),
+          userId: user.sub,
+        }),
+      );
       const sessions = reconciledSessions.map((session) => ({
         ...session,
         fileChangesSummary: fileChangesSummaries.get(session.id),
       }));
+      // 显式序列化一次：既能拿到真实响应字节数，也避免 Fastify 再序列化一遍。
+      const body = profile.measure('serialize', () => JSON.stringify({ sessions }));
+      profile.count('responseBytes', Buffer.byteLength(body));
+      profile.finish();
       step.succeed(undefined, {
         count: sessions.length,
         ...(path ? { pathFiltered: true, includeDescendants } : {}),
       });
-      return reply.send({ sessions });
+      return reply.type('application/json; charset=utf-8').send(body);
     },
   );
 

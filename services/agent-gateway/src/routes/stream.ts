@@ -36,6 +36,11 @@ import {
 } from '../compaction/auto-compaction-trigger.js';
 import { persistStreamUserMessage } from '../session/stream-session-title.js';
 import {
+  restoreConsumedSteeringMessage,
+  takeComposerQueueSteeringMessage,
+  type ComposerQueueSteeringMessage,
+} from '../session/composer-queue-steering.js';
+import {
   detectThinkingLanguageHintFromText,
   ORCHESTRATOR_AGENT_IDS,
 } from './stream-system-prompts.js';
@@ -133,6 +138,12 @@ import {
 } from './stream-cancellation.js';
 import { listSessionTodos } from '../tools/todo-tools.js';
 import { isGatewayInternalRequestKey } from '../handoff/store/handoff-store.js';
+import {
+  acquireSessionRunSlot,
+  readSessionRunConcurrencySnapshot,
+  type SessionRunSlotLease,
+} from '../session/session-run-concurrency.js';
+import { resolveSessionRunPriority } from '../session/session-run-priority.js';
 import { noteManualSessionInteraction } from '../task/task-wake-budget.js';
 import {
   noteManualSessionInteractionForComposerQueue,
@@ -198,7 +209,10 @@ import {
   touchSessionRuntimeThread,
   upsertSessionRuntimeThread,
 } from '../session/session-runtime-thread-store.js';
-import { resolveSessionInteractionStateUpdate } from '../session/session-runtime-state.js';
+import {
+  hasPendingSessionInteraction,
+  resolveSessionInteractionStateUpdate,
+} from '../session/session-runtime-state.js';
 import { persistMonthlyUsageRecord } from '../session/usage-records-store.js';
 import {
   DEFAULT_UPSTREAM_RETRY_MAX_RETRIES,
@@ -233,6 +247,7 @@ import {
 } from '../handoff/runner/team-stream-control.js';
 import { toStreamStopReason } from './stream-types.js';
 import type { HandleStreamResult } from './stream-types.js';
+import { takeoverInFlightStream } from './stream-takeover.js';
 
 type PersistedSessionStateStatus = 'idle' | 'running' | 'paused';
 
@@ -676,6 +691,87 @@ export function buildStreamUserContent(input: {
       ...(part.mimeType ? { mimeType: part.mimeType } : {}),
     })) as InputImageContent[]),
   ];
+}
+
+/**
+ * 在当前工具调用边界插入一条「立刻发送」的待发消息。
+ *
+ * 调用点唯一：回合循环里 `executeToolCalls` 返回之后、`hasPendingPermission` 判定之前。
+ * 此刻本轮的 `tool_result` 已全部落库、下一轮 `runModelRound` 尚未读取历史，因此落一条
+ * user 消息既不会破坏 `tool_use ↔ tool_result` 配对，又能在同一回合内被模型看到。
+ * 取舍与不变量见 `session/composer-queue-steering.ts` 的文件头。
+ *
+ * 三段各自的失败处理刻意不同：
+ * - **取条目失败**（判定阶段的 SQLite 异常）→ 跳过本次，绝不回填：什么都没出队。
+ * - **落库失败** → 回填条目（保留 `steering` 意图），否则这条消息会凭空消失。
+ * - **广播失败** → 只记日志：消息已经在历史里，客户端下一次快照就能看到；把它回填会
+ *   变成「历史里已有、队列里还有」的重复。
+ */
+export function applyComposerQueueSteeringInsertion(input: {
+  eventSequence: { value: number };
+  route: ModelRouteConfig;
+  runId: string;
+  sessionId: string;
+  userId: string;
+  writeChunk: (chunk: RunEvent) => void;
+}): void {
+  let message: ComposerQueueSteeringMessage | null;
+  try {
+    message = takeComposerQueueSteeringMessage({
+      sessionId: input.sessionId,
+      userId: input.userId,
+    });
+  } catch (error) {
+    logGatewayWarn('待发队列立刻发送：取条目失败，本次跳过', {
+      sessionId: input.sessionId,
+      ...describeError(error),
+    });
+    return;
+  }
+  if (!message) {
+    return;
+  }
+  const consumed = message;
+
+  let messageId: string;
+  try {
+    messageId = persistStreamUserMessage({
+      clientRequestId: consumed.itemId,
+      content: buildStreamUserContent({
+        inputParts: consumed.inputParts,
+        message: consumed.text,
+      }),
+      message: consumed.text,
+      route: input.route,
+      sessionId: input.sessionId,
+      userId: input.userId,
+    });
+  } catch (error) {
+    restoreConsumedSteeringMessage(consumed, { sessionId: input.sessionId });
+    logGatewayWarn('待发队列立刻发送：落库失败，已回填队列', {
+      itemId: consumed.itemId,
+      sessionId: input.sessionId,
+      ...describeError(error),
+    });
+    return;
+  }
+
+  try {
+    input.writeChunk({
+      type: 'user_message',
+      messageId,
+      queueItemId: consumed.itemId,
+      text: consumed.text,
+      ...createRunEventMeta(input.runId, input.eventSequence),
+    });
+  } catch (error) {
+    logGatewayWarn('待发队列立刻发送：广播插入事件失败（消息已落库）', {
+      itemId: consumed.itemId,
+      messageId,
+      sessionId: input.sessionId,
+      ...describeError(error),
+    });
+  }
 }
 
 export function resolveStreamRequestUpstreamRetry(input: {
@@ -1659,41 +1755,49 @@ export async function handleStreamRequest(input: {
     requestData: input.requestData,
     userId: input.user.sub,
   });
-  let reservation = reserveInFlightStreamRequest({
+  const reservation = reserveInFlightStreamRequest({
     clientRequestId: requestData.clientRequestId,
     sessionId: input.sessionId,
     userId: input.user.sub,
   });
-  while (!reservation.owner) {
-    await reservation.execution.catch(() => undefined);
+  if (!reservation.owner) {
+    // 同一 `clientRequestId` 已经在别的连接上跑（典型：WS 在长工具执行期间断开，
+    // 客户端用同一 id 回退到 `/stream/sse`）。
+    //
+    // 这里**必须接管实时事件**，不能 `await reservation.execution` 等整轮跑完再重放：
+    // 那个写法会让「工具执行中的几分钟」在客户端完全静默（只有 10s 一次的心跳），
+    // 界面停在「命令执行中」，用户只能整页刷新才能看到后续。接管语义见
+    // `stream-takeover.ts` 的文件头说明。
     clearStaleReplayRequestArtifacts({
       clientRequestId: requestData.clientRequestId,
       sessionId: input.sessionId,
       userId: input.user.sub,
     });
-    const replayStopReason = replayPersistedAssistantResponse({
+    return await takeoverInFlightStream({
+      afterSeq: requestData.afterSeq,
       clientRequestId: requestData.clientRequestId,
+      execution: reservation.execution,
       runId: randomUUID(),
       sessionId: input.sessionId,
+      ...(input.signal ? { signal: input.signal } : {}),
       userId: input.user.sub,
       writeChunk: input.writeChunk,
-      afterSeq: requestData.afterSeq,
-    });
-    if (replayStopReason) {
-      return { statusCode: 200, stopReason: replayStopReason };
-    }
-    reservation = reserveInFlightStreamRequest({
-      clientRequestId: requestData.clientRequestId,
-      sessionId: input.sessionId,
-      userId: input.user.sub,
     });
   }
+  // 全局并发闸门的槽位租约（`reservation.owner === false` 时为 null）。
+  // 必须在 `clearReservation` 之前声明：它会在每条退出路径上被释放。
+  let runSlot: SessionRunSlotLease | null = null;
   const clearReservation = (): void => {
     clearInFlightStreamRequest({
       clientRequestId: requestData.clientRequestId,
       execution: reservation.execution,
       sessionId: input.sessionId,
     });
+    // 先释放单飞锁再交还并发槽位：drain 唤醒的下一个请求要靠这张注册表判断
+    // 「会话是不是仍在跑」（`scheduleComposerQueueAutoRun` 同理），顺序颠倒会让
+    // 它看到自己。release 幂等，多条退出路径重复调用无副作用。
+    runSlot?.release();
+    runSlot = null;
   };
   const finishReservation = (result: HandleStreamResult): HandleStreamResult => {
     reservation.resolve(result);
@@ -1716,6 +1820,56 @@ export async function handleStreamRequest(input: {
   const runId = randomUUID();
   const wl = new WorkflowLogger();
   const ctx = createRequestContext(input.method, input.path, input.headers, input.ip);
+
+  // ── 全局并发闸门 ─────────────────────────────────────────────────
+  // 同一时间最多 N 个**后台** agent 回合在跑（默认 4，`OPENAWORK_SESSION_MAX_CONCURRENT`
+  // 可调），其余在这里排队。为什么需要：网关是 bun 单进程 + 同步 `bun:sqlite`，
+  // N 个回合并行时彼此的 run-event 写入与工具状态回写会在事件循环上排队，结果
+  // 是「大家都变慢」而不是「大家都能跑完」。
+  //
+  // `reservation.owner === false` 是同 clientRequestId 的单飞复用（它 await 的是
+  // 别人已建立的 execution），不应该再占一个槽。
+  //
+  // 谁受约束：**只有后台**（cron / 渠道入站 / 子代理唤醒 / handoff / 待发队列自动续跑）。
+  // 用户交互（非网关内部请求）**默认直接开跑、不进队列**——`acquireSessionRunSlot` 对它
+  // 返回不记账的租约。旧行为（交互也排队、但优先于 background）用
+  // `OPENAWORK_SESSION_CONCURRENCY_LIMITS_INTERACTIVE=1` 恢复；连后台也不限流用
+  // `OPENAWORK_DISABLE_SESSION_RUN_CONCURRENCY=1`。
+  //
+  // 后台之所以必须留闸门：它**会自己累积**（子代理完成唤醒父会话、父会话再派生子代理；
+  // 定时任务到点齐发），没有上界，而 `bun:sqlite` 的写入是同步的，累积起来会把整个
+  // 事件循环拖死——那一次卡顿影响的是**所有人**，包括正在打字的用户。
+  if (reservation.owner) {
+    const acquiredRunSlot = await acquireSessionRunSlot({
+      // 优先级判定唯一收口在 `resolveSessionRunPriority`：团队的
+      // `team-inbound:user_input:` 虽是网关生成的内部键，但它是「用户正在打字」，
+      // 必须按 interactive 放行，否则用户在主对话里点击发送也会被挂上「排队中」。
+      priority: resolveSessionRunPriority(requestData.clientRequestId),
+      // 登记会话 id：排队期间 `/status` 靠它精确区分「在等槽位」与「刚启动」，
+      // 否则前端只能显示「运行中但无输出」，用户无法分辨卡死还是排队。
+      sessionId: input.sessionId,
+    });
+    if (acquiredRunSlot === null) {
+      // 队列满：不排队、直接拒绝。继续排队只会让内存与延迟无界增长，而用户
+      // 至少能立刻知道「现在忙」而不是无限等待。
+      const concurrency = readSessionRunConcurrencySnapshot();
+      const queued = concurrency.queuedInteractive + concurrency.queuedBackground;
+      wl.flush(ctx, 429);
+      input.writeChunk(
+        createStreamErrorChunk(
+          'SESSION_CONCURRENCY_QUEUE_FULL',
+          `当前并发已满（运行中 ${concurrency.active}/${concurrency.limit}，排队 ${queued}），请稍后重试。`,
+          runId,
+        ),
+      );
+      return finishReservation({
+        statusCode: 429,
+        errorSummary: '并发队列已满（SESSION_CONCURRENCY_QUEUE_FULL）',
+      });
+    }
+    runSlot = acquiredRunSlot;
+  }
+
   // 用户**真实**交互重置「连续自动唤醒」计数；网关内部请求（唤醒、回流、handoff 等）不重置，
   // 否则唤醒自身会把计数清零，上限永远触发不了。判定与标题守卫共用同一内部键注册表。
   //
@@ -1974,6 +2128,60 @@ export async function handleStreamRequest(input: {
   if (replayStopReason) {
     wl.flush(ctx, 200);
     return finishReservation({ statusCode: 200, stopReason: replayStopReason });
+  }
+
+  // 会话挂着未消解的待审批 / 待回答时，**新的用户轮不得开跑**。
+  //
+  // 修复前这里没有任何门禁：`paused` 只是一个持久化状态，网关照样写用户消息、调模型。
+  // 于是「提问卡还在等回答」（前端继续渲染 pending 面板）与「助手已经继续往下执行」同时
+  // 发生——用户看到的就是「没等我回答就跑了」，而那条提问直到 TTL 或用户点选才消失。
+  //
+  // 交互未消解时新消息应当留在待发队列里（客户端在 `paused` 时把 Enter / 发送键改成入队
+  // 并落库），由交互消解后的回合收尾触发 drain（`scheduleComposerQueueAutoRun`）。这里
+  // 兜住**绕过客户端的入口**（其它端 / 脚本 / 内部调用），保证「未回答 = 不执行」这条
+  // 不变量不依赖客户端行为。
+  //
+  // 位置刻意在重放之后：客户端重连时带同一 `clientRequestId` 请求重放，期望拿到已落库的
+  // 收尾事件（其中就可能包含促成这次暂停的 `done: tool_permission`），不能因为会话正停
+  // 在那里就把重放打回 409。
+  //
+  // 续跑不受影响：答复 / 批准在进入本函数之前已把对应交互置为终态，此判定为 false；只有
+  // **还有别的** pending 时才继续暂停（与 `stream-runtime.ts` 的续跑口径一致）。
+  if (hasPendingSessionInteraction(input.sessionId)) {
+    logGatewayWarn('[stream] 待交互未消解，拒绝开新轮', {
+      sessionId: input.sessionId,
+      clientRequestId: requestData.clientRequestId,
+      transport: input.transport,
+    });
+    writeAuditLog({
+      sessionId: input.sessionId,
+      category: 'route',
+      sourceName: 'SESSION_PENDING_INTERACTION',
+      requestId: requestData.clientRequestId,
+      output: {
+        message: STREAM_ERROR_MESSAGES.sessionPendingInteraction,
+        code: 'SESSION_PENDING_INTERACTION',
+      },
+    });
+    setPersistedSessionStateStatus({
+      sessionId: input.sessionId,
+      status: 'paused',
+      userId: input.user.sub,
+    });
+    input.writeChunk(
+      createStreamErrorChunk(
+        'SESSION_PENDING_INTERACTION',
+        STREAM_ERROR_MESSAGES.sessionPendingInteraction,
+        runId,
+      ),
+    );
+    wl.flush(ctx, 409);
+    return finishReservation({
+      statusCode: 409,
+      stopReason: 'tool_permission',
+      errorSummary: STREAM_ERROR_MESSAGES.sessionPendingInteraction,
+      errorCode: 'SESSION_PENDING_INTERACTION',
+    });
   }
 
   if (
@@ -2878,6 +3086,22 @@ export async function handleStreamRequest(input: {
               userId: input.user.sub,
             }) ?? undefined,
         });
+
+        // ── 待发队列「立刻发送」：在当前工具调用边界插入一条用户消息 ──────────
+        // 位置是本模块唯一的合法插入点（见 `applyComposerQueueSteeringInsertion`）：
+        // 本轮 tool_result 已全部落库，下一轮 `runModelRound` 尚未读历史。
+        // 等待审批时**不插**——历史里挂着未回填的 tool_result，插入会破坏
+        // `tool_use ↔ tool_result` 配对；条目留在队列，等续跑后的下一个边界。
+        if (!toolCallsResult.hasPendingPermission) {
+          applyComposerQueueSteeringInsertion({
+            eventSequence,
+            route,
+            runId,
+            sessionId: input.sessionId,
+            userId: input.user.sub,
+            writeChunk: emitChunk,
+          });
+        }
 
         if (toolCallsResult.hasPendingPermission) {
           console.log(

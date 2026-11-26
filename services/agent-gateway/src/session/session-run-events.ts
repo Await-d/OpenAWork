@@ -4,6 +4,7 @@ import {
   sqliteAll,
   sqliteGet,
   sqliteRun,
+  sqliteRunWithChanges,
   sqliteRunWithRowId,
   sqliteTransaction,
 } from '../infra/db.js';
@@ -14,6 +15,11 @@ import { isSqliteMalformedError } from '../infra/sqlite-error-utils.js';
 import { getSessionOwnerUserId } from '../infra/session-owner-cache.js';
 import { logGatewayError, logGatewayWarn } from '../infra/gateway-logger.js';
 import { commitScopeEviction, noteScopeWrite, planScopeEviction } from './scope-recency-index.js';
+import {
+  buildSessionRunEventInsertStatement,
+  resolveSessionRunEventColumnPresence,
+} from './session-run-event-columns.js';
+import { mergeAdjacentRunEventDeltas } from './run-event-delta-merge.js';
 
 type RunEventHandler = (event: RunEvent, meta?: PublishRunEventMeta) => void;
 
@@ -125,7 +131,7 @@ function loadRunEventScopesNewestFirst(sessionId: string): string[] {
   return rows.map((row) => row.client_request_id);
 }
 
-function pruneSessionRunEventScopes(sessionId: string, maxScopes: number): void {
+function pruneSessionRunEventScopes(sessionId: string, maxScopes: number): number {
   // Keep the `maxScopes` most recently written scopes (order tracked in memory,
   // seeded from the DB on first use after a restart), delete every older
   // scope's rows wholesale. Scope = distinct non-null client_request_id.
@@ -137,16 +143,18 @@ function pruneSessionRunEventScopes(sessionId: string, maxScopes: number): void 
   const evicted = planScopeEviction(sessionId, maxScopes, () =>
     loadRunEventScopesNewestFirst(sessionId),
   );
-  if (evicted.length === 0) return;
+  if (evicted.length === 0) return 0;
+  let deletedRows = 0;
   sqliteTransaction(() => {
     for (const scopeId of evicted) {
-      sqliteRun(`DELETE FROM session_run_events WHERE session_id = ? AND client_request_id = ?`, [
-        sessionId,
-        scopeId,
-      ]);
+      deletedRows += sqliteRunWithChanges(
+        `DELETE FROM session_run_events WHERE session_id = ? AND client_request_id = ?`,
+        [sessionId, scopeId],
+      );
     }
   });
   commitScopeEviction(sessionId, evicted);
+  return deletedRows;
 }
 
 function maybePruneSessionRunEvents(sessionId: string): void {
@@ -205,6 +213,28 @@ export function __setSessionRunEventRetentionForTesting(
   sessionRunEventInsertsSincePrune = 0;
   sessionRunEventLastPruneAtMs = 0;
   sessionRunEventStoreDisabled = false;
+}
+
+/**
+ * 存量回收入口，供 `session-retention-janitor.ts` 的周期性 sweep 使用。
+ *
+ * 为什么不复用 `maybePruneSessionRunEvents`：那个入口挂在**写路径**上，只对「刚被
+ * 写入的会话」生效，于是一个不再被发消息的会话永远不收缩（参照库里 86% 的行集中在
+ * 单个会话、攒到 149 个 scope，而上限是 50，正是这个缺口）。
+ *
+ * 语义与写路径 prune 完全一致：整段淘汰最旧的 scope，保留最新的 N 段。差别只有两点：
+ * 1. 不依赖「该会话刚被写入」，可对静默会话直接调用；
+ * 2. 返回真实删除行数，供 sweep 记账（日志 + 测试断言）。
+ *
+ * 单次淘汰段数仍受 `planScopeEviction` 的封顶（`MAX_EVICTIONS_PER_PRUNE`）约束，
+ * 因此这里天生是「跨轮收敛」而不是「一口气删几十万行」——后者会把事件循环钉住，
+ * 正是 `scope-recency-index.ts` 记录过的 2.2s 阻塞事故。
+ */
+export function pruneSessionRunEventsForJanitor(sessionId: string): number {
+  if (sessionRunEventStoreDisabled) return 0;
+  const limit = resolveSessionRunEventRetention();
+  if (limit <= 0) return 0;
+  return pruneSessionRunEventScopes(sessionId, limit);
 }
 
 // ─── Streaming write batching ───
@@ -384,10 +414,20 @@ function flushPendingRunEventQueue(key: string): void {
   sweepRunEventSeqCursors();
   if (queued.length === 0) return;
 
+  // 落库前把「相邻且同合并键」的 delta 合成一帧（`tool_call_delta` 62% +
+  // `thinking_delta` 32% 的行数来源）。三条硬约束见 run-event-delta-merge.ts：
+  //   - 只合并相邻同键，中间夹别的事件就断开（累加顺序不变）；
+  //   - 帧占组内第一条的 seq（客户端游标按值比较，跳号安全）；
+  //   - 不碰 `text_delta`（首个 token 时间观测点）。
+  //
+  // **写库与广播必须用同一份合并结果**：`delivered` 是广播的唯一来源，若广播
+  // 仍发原始碎片，客户端实时看到的 seq 就会与回放拿到的帧 seq 对不上。
+  const items = mergeAdjacentRunEventDeltas(queued);
+
   const delivered: SequencedRunEvent[] = [];
   try {
     sqliteTransaction(() => {
-      for (const item of queued) {
+      for (const item of items) {
         // `seq` was reserved at enqueue time so the client cursor and the
         // persisted row agree; persistRunEventRow picks it up from meta.
         const persisted = persistRunEventRow(item.sessionId, item.event, {
@@ -414,6 +454,7 @@ function flushPendingRunEventQueue(key: string): void {
       error: error instanceof Error ? error.message : String(error),
       key,
       queued: queued.length,
+      merged: items.length,
     });
     return;
   }
@@ -477,22 +518,21 @@ function persistRunEventRow(
     // chunks never reserve a seq that a synchronous write already used.
     noteRunEventSeq(sessionId, meta.clientRequestId, seq);
   }
-  const rowId = sqliteRunWithRowId(
-    `INSERT INTO session_run_events
-     (session_id, user_id, client_request_id, seq, event_type, event_id, run_id, occurred_at_ms, payload_json, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))`,
-    [
-      sessionId,
-      userId,
-      meta?.clientRequestId ?? null,
-      seq,
-      event.type,
-      event.eventId ?? null,
-      runId,
-      occurredAt,
-      JSON.stringify(event),
-    ],
-  );
+  // INSERT 的列清单按当前 schema 裁剪：`user_id` / `created_at` / `event_id` /
+  // `run_id` 四列只写不读，删列后必须从 INSERT 里省掉，否则报 no column named。
+  // 见 session-run-event-columns.ts（一次性探测 + 缓存）。
+  const columnPresence = resolveSessionRunEventColumnPresence();
+  const rowId = sqliteRunWithRowId(buildSessionRunEventInsertStatement(columnPresence), [
+    sessionId,
+    ...(columnPresence.user_id ? [userId] : []),
+    meta?.clientRequestId ?? null,
+    seq,
+    event.type,
+    ...(columnPresence.event_id ? [event.eventId ?? null] : []),
+    ...(columnPresence.run_id ? [runId] : []),
+    occurredAt,
+    JSON.stringify(event),
+  ]);
   // Feed the in-memory scope recency index (see scope-recency-index.ts): pruning
   // then evicts by scope id instead of re-scanning the whole session.
   noteScopeWrite(sessionId, meta?.clientRequestId);
