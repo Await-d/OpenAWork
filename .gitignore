@@ -68,6 +68,9 @@ services/agent-gateway/data/
 # TypeScript 增量构建缓存
 *.tsbuildinfo
 
+# 构建记录（每次 vite build 追加一条，本机排查用，不入库）
+.builds/
+
 # 临时文件
 file.txt
 .claude/
@@ -84,3 +87,10 @@ deploy/
 
 # 本机 Command Code 工作目录（会话状态、taste 等，仅本机使用）
 .commandcode
+
+# harness 的比对截图（capture / verify 脚本产出，供本机视觉复核，不入库）
+# 只忽略截图子树：脚本自身与设计提案 html 仍然入库，避免 4MB 级二进制进入历史。
+apps/web/harness/shots/
+apps/web/harness/design-proposals/shots/
+apps/web/harness/diff-block-artifacts/
+apps/web/harness/snapshot-sync-artifacts/

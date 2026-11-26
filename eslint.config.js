@@ -220,6 +220,10 @@ export default [
         clearInterval: 'readonly',
         URL: 'readonly',
         URLSearchParams: 'readonly',
+        // 测量耗时必须用单调时钟（见 services/agent-gateway/AGENTS.md 的
+        // 「SQL 慢语句探针用单调时钟」）：墙上时钟会被系统时间调整影响。
+        // 这是 Node 全局，不是浏览器专有，脚本里用它是对的。
+        performance: 'readonly',
       },
     },
   },

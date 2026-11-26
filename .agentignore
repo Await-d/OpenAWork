@@ -1,0 +1,23 @@
+# Agent 精确读写的额外拒绝清单。
+#
+# 语义：`.gitignore` 只表达「不进版本库」，不承担访问控制；本文件是**显式 agent 策略**，
+# 命中后 read / write / edit / multi_edit / patch / 删除 / 重命名 全部拒绝（与内置敏感
+# 模式同权），搜索与文件树同样不展示。详见 packages/agent-core/src/filesystem/ignore.ts。
+#
+# 注意：不要把 `.openAwork/` 整目录写进这里——工具落盘产物
+# （`.openAwork/tool-output/bash_*.txt`）依赖内置豁免才能被 read_tool_output 读回，
+# 全目录忽略会让超限输出的取回通道失效。
+
+# 本地部署脚本与配置：可能含 JWT_SECRET 等密钥，仅本机使用（对应 .gitignore 的同名条目）。
+# 前导 `/` 锚定的**加载根**（`WORKSPACE_ROOT`，默认由 cwd 向上发现到仓库根），不是会话工作区根。
+# `.gitignore` 里的 `deploy/` 是宽匹配，但访问控制不该因为将来某个子项目里出现
+# `deploy/` 示例目录就被一并拒掉。
+/deploy/
+
+# 团队工作区例外：部署模板（deploy/docker-compose.deploy.yml）推荐把团队工作区放在
+# `deploy/workspaces/<项目名>`。若不放行这条子树，`/deploy/` 会把整个工作区（含源码与
+# 测试）判成受保护路径：read / write / edit / list 全拒，搜索与文件树也不可见，团队
+# Agent 只能靠 bash 绕过访问控制落盘（2026-11-25 排障：单次会话 40+ 条 Access denied）。
+# 只放行 workspaces 子树；`deploy/` 其余内容（compose / data / 密钥）仍然拒绝。
+# 内置敏感模式（`.env`、`*.pem`、`*.db` 等）不受本例外影响，在工作区内仍然硬拒绝。
+!/deploy/workspaces/
