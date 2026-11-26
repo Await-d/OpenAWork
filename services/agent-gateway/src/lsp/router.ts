@@ -1,7 +1,8 @@
+import { isAbsolute, resolve } from 'node:path';
 import type { WebSocket } from '@fastify/websocket';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { WorkflowLogger } from '@openAwork/logger';
-import { LSPManager } from '@openAwork/lsp-client';
+import { isPathInside, LSPManager } from '@openAwork/lsp-client';
 import { z } from 'zod';
 import { requireAuth } from '../infra/auth.js';
 import { getRequestWorkflow, startRequestWorkflow } from '../runtime/request-workflow.js';
@@ -48,7 +49,22 @@ function lspEventsIdleTimeoutMs(): number {
 const touchSchema = z.object({
   path: z.string().min(1),
   waitForDiagnostics: z.boolean().optional().default(false),
+  /**
+   * 项目根。给定后校验 `path` 必须落在其内，防止客户端把另一个项目的文件
+   * `touch` 进当前会话的语言服务。此前该字段只存在于 schema、从未被读取。
+   */
   projectRoot: z.string().optional(),
+});
+
+/**
+ * `/lsp/diagnostics` 的查询条件。
+ *
+ * `workspaceRoot` 是**必须显式传**的收窄条件：不带它时返回的是网关进程见过的
+ * 全部项目（不同仓库、同仓库不同子包）的诊断，因为 `LSPManager` 是进程级单例、
+ * 其 `clients` 按文件所在最近 `package.json` 分根且永不淘汰。
+ */
+const diagnosticsQuerySchema = z.object({
+  workspaceRoot: z.string().min(1).optional(),
 });
 
 export async function lspRoutes(app: FastifyInstance): Promise<void> {
@@ -77,10 +93,27 @@ export async function lspRoutes(app: FastifyInstance): Promise<void> {
     { onRequest: [requireAuth] },
     async (request: FastifyRequest, reply: FastifyReply) => {
       const { step, child } = startRequestWorkflow(request, 'lsp.diagnostics');
+      const parseStep = child('parse-query');
+      const parsedQuery = diagnosticsQuerySchema.safeParse(request.query ?? {});
+      if (!parsedQuery.success) {
+        parseStep.fail('invalid query');
+        step.fail('invalid query');
+        return reply.status(400).send({ error: 'Invalid query', issues: parsedQuery.error.issues });
+      }
+      const { workspaceRoot } = parsedQuery.data;
+      if (workspaceRoot !== undefined && !isAbsolute(workspaceRoot)) {
+        // 相对路径在网关进程里没有确定含义（cwd 是 sidecar 起点的偶然值），拒绝
+        // 比按 cwd 默默解析安全——后者会把范围算错却看上去正常。
+        parseStep.fail('workspaceRoot must be absolute');
+        step.fail('workspaceRoot must be absolute');
+        return reply.status(400).send({ error: 'workspaceRoot must be an absolute path' });
+      }
+      parseStep.succeed();
       const fetchStep = child('fetch');
-      const diagnostics = await lspManager.diagnostics();
-      fetchStep.succeed(undefined, { files: Array.isArray(diagnostics) ? diagnostics.length : 0 });
-      step.succeed(undefined, { files: Array.isArray(diagnostics) ? diagnostics.length : 0 });
+      const diagnostics = await lspManager.diagnostics({ workspaceRoot });
+      const fileCount = Object.keys(diagnostics).length;
+      fetchStep.succeed(undefined, { files: fileCount });
+      step.succeed(undefined, { files: fileCount });
       return reply.send({ diagnostics });
     },
   );
@@ -99,6 +132,17 @@ export async function lspRoutes(app: FastifyInstance): Promise<void> {
         return reply.status(400).send({ error: 'Invalid input', issues: body.error.issues });
       }
       parseStep.succeed();
+
+      const { projectRoot } = body.data;
+      if (projectRoot !== undefined) {
+        // 两个路径都必须是绝对路径，否则「是否在项目内」无从判定。
+        if (!isAbsolute(projectRoot) || !isAbsolute(body.data.path)) {
+          return reply.status(400).send({ error: 'projectRoot and path must be absolute paths' });
+        }
+        if (!isPathInside(resolve(body.data.path), resolve(projectRoot))) {
+          return reply.status(400).send({ error: 'path is outside projectRoot' });
+        }
+      }
 
       const invokeStep = child('invoke', undefined, {
         waitForDiagnostics: body.data.waitForDiagnostics,

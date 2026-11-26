@@ -7,7 +7,13 @@ import {
   type WorkflowStep,
 } from '@openAwork/logger';
 import { persistRequestWorkflowLog } from './request-workflow-log-store.js';
+import {
+  decideRequestWorkflowLogPersistence,
+  resolveRequestWorkflowLogMode,
+  resolveRequestWorkflowLogSlowThresholdMs,
+} from './request-workflow-log-sampling.js';
 import { attachRequestDiagnostics } from '../infra/request-diagnostics.js';
+import { readRequestQueryPath } from './request-query-path.js';
 
 type WorkflowFields = Record<string, string | number | boolean>;
 
@@ -54,6 +60,13 @@ export type RequestWorkflowScope<TRoot extends string> = {
 
 type StoredRequestWorkflow = ActiveRequestWorkflow & {
   cleanup?: () => void;
+  /**
+   * 请求开始时刻（`performance.now()`，单调时钟）。
+   *
+   * 采样判定要的是「本请求在事件循环里待了多久」，用 `Date.now()` 会被系统时间调整
+   * 影响，且会消耗测试里对 `Date.now` 的 mock 队列（见 agent-gateway 的测量约定）。
+   */
+  startedAtPerfMs: number;
   workflowLogFlushed: boolean;
 };
 
@@ -194,12 +207,24 @@ function flushRequestWorkflow(request: FastifyRequest, statusCode: number, messa
     typeof (request as { user?: { sub?: unknown } }).user?.sub === 'string'
       ? ((request as { user?: { sub?: string } }).user?.sub ?? null)
       : null;
-  persistRequestWorkflowLog({
-    context: workflow.workflowContext,
-    steps: [workflow.workflowRequestStep],
+
+  // 是否落库由采样策略决定（默认：失败 + 慢请求必须留，其余不写）。
+  // 为什么不能无条件写：每个 HTTP 请求一次 INSERT，连只读轮询也各自带一次 SQLite
+  // 写事务，在同步 `bun:sqlite` 下会与会话的 run-event 写抢同一把 WAL 写锁。
+  const decision = decideRequestWorkflowLogPersistence({
+    durationMs: Math.max(0, performance.now() - workflow.startedAtPerfMs),
+    mode: resolveRequestWorkflowLogMode(),
+    slowThresholdMs: resolveRequestWorkflowLogSlowThresholdMs(),
     statusCode,
-    userId,
   });
+  if (decision.persist) {
+    persistRequestWorkflowLog({
+      context: workflow.workflowContext,
+      steps: [workflow.workflowRequestStep],
+      statusCode,
+      userId,
+    });
+  }
 
   workflow.workflowLogger.flush(workflow.workflowContext, statusCode);
   workflow.workflowLogFlushed = true;
@@ -220,9 +245,13 @@ const requestWorkflowPluginImpl: FastifyPluginAsync = async (app): Promise<void>
       request.ip,
       diagnostics.requestId,
     );
+    // 「GET /workspace/file → 404」必须能看出是哪个文件；只对文件预览端点
+    // 补记 `path`（白名单，不记整串 query，避免 token / OAuth code 落库）。
+    const queryPath = readRequestQueryPath(request.url);
     const workflowRequestStep = workflowLogger.start('request.handle', undefined, {
       method: request.method,
       path: resolveRequestPath(request.url),
+      ...(queryPath === undefined ? {} : { queryPath }),
     });
     const socket = request.raw.socket;
     let handleSocketTimeout: (() => void) | null = null;
@@ -245,6 +274,7 @@ const requestWorkflowPluginImpl: FastifyPluginAsync = async (app): Promise<void>
       workflowLogger,
       workflowContext,
       workflowRequestStep,
+      startedAtPerfMs: performance.now(),
       workflowLogFlushed: false,
     });
 

@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { buildChannelToolParameters } from '../../tools/channel-tool-parameters.js';
 import { buildGatewayToolDefinitions } from '../../tools/tool-definitions.js';
+import { renderToolSignature } from '../../tools/tool-folding.js';
 import { TOOL_PARAMETER_BUILDERS, buildToolParameters } from '../../tools/tool-parameters/index.js';
 
 const TOOL_PARAMETERS_DIR = join(
@@ -56,6 +57,19 @@ describe('tool-parameters 注册表', () => {
     for (const { label } of entries) {
       expect(buildToolParameters(label), `${label} 未被任何工具族解析`).toBeDefined();
     }
+  });
+
+  it('二选一必填的工具必须在折叠目录里声明 anyOf（look_at 回归）', () => {
+    // 只写 `required: []` 时目录会渲染成 `look_at(file_path?: ..., image_data?: ...)`，
+    // 模型看到全可选就空参调用，直到运行期 superRefine 才被拒（2026-11-25 排障）。
+    const parameters = buildToolParameters('look_at');
+    expect(parameters?.anyOf).toEqual([
+      { type: 'object', required: ['file_path'] },
+      { type: 'object', required: ['image_data'] },
+    ]);
+    expect(renderToolSignature('look_at', parameters)).toContain(
+      '[必填其一: file_path | image_data]',
+    );
   });
 
   it('除已知例外外,渠道以外的模型可见工具都解析到显式参数 schema', () => {

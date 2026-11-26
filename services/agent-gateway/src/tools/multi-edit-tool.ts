@@ -23,6 +23,7 @@ import {
 } from './edit-replacers.js';
 import { formatFileAfterWrite } from './post-write-formatter.js';
 import { hasReadEvidenceForPath } from './edit-tools.js';
+import { formatReadEvidenceMissingMessage } from '../session/session-file-reads.js';
 import {
   assertRegularFileIfExists,
   assertSessionWorkspacePath,
@@ -66,7 +67,12 @@ const multiEditOutputSchema = z.object({
 
 function assertEditableWorkspacePath(sessionId: string, filePath: string): string {
   const safePath = assertSessionWorkspacePath({ path: filePath, sessionId });
-  if (defaultIgnoreManager.shouldIgnore(safePath)) {
+  // 精确访问（读 / 写）用 `shouldProtect`：`.gitignore` 只表达「不进版本库」，
+  // 不构成读写禁止。这里若用 `shouldIgnore`，`temp/` / `dist/` 下的文件会被
+  // `write` 放行、却被 `multi_edit` 拒绝（同一文件两个工具互相矛盾），
+  // 官方推荐的「写脚本到 temp/ 再单行执行」补救路径同样会断掉。内置敏感模式
+  // （`.env` / `*.db` / `node_modules/**` / `.git/**` 等）仍硬拒绝。
+  if (defaultIgnoreManager.shouldProtect(safePath)) {
     throw new Error(formatAgentIgnoreDenial('file', safePath));
   }
   return safePath;
@@ -105,7 +111,7 @@ export function createMultiEditTool(
       }
 
       if (!hasReadEvidenceForPath(sessionId, safePath)) {
-        throw new Error(`You must read file "${safePath}" before editing it`);
+        throw new Error(formatReadEvidenceMissingMessage(safePath));
       }
 
       const originalContent = currentContent;
@@ -163,7 +169,11 @@ export function createMultiEditTool(
       }
 
       const diagnostics = await getPostWriteDiagnostics([safePath]);
-      const projDiags = await getProjectWideDiagnostics(true, [safePath]);
+      const projDiags = await getProjectWideDiagnostics(
+        true,
+        [safePath],
+        getSessionWorkspaceRoot(sessionId) ?? undefined,
+      );
 
       return {
         before: originalContent,

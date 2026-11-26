@@ -1,7 +1,6 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
-import { requireAuth, type JwtPayload } from '../infra/auth.js';
-import { sqliteGet } from '../infra/db.js';
+import { isPrimaryAdminUser, requireAuth, type JwtPayload } from '../infra/auth.js';
 import { parseBody } from '../infra/parse-request.js';
 import {
   messageMaxCharsSchema,
@@ -11,9 +10,12 @@ import {
 
 const updateSchema = z.object({ maxChars: messageMaxCharsSchema }).strict();
 
+/**
+ * 管理员判定按 user id，不能按 `email === ADMIN_EMAIL`：登录账号可被自助修改
+ * （`/auth/change-account`），按邮箱判定会让改过账号的管理员失去这条入口。
+ */
 function canEditMessageLimits(userId: string): boolean {
-  const user = sqliteGet<{ email: string }>('SELECT email FROM users WHERE id = ?', [userId]);
-  return user?.email === (process.env['ADMIN_EMAIL'] ?? 'admin@openAwork.local');
+  return isPrimaryAdminUser(userId);
 }
 
 export async function registerSettingsMessageLimitsRoutes(app: FastifyInstance): Promise<void> {

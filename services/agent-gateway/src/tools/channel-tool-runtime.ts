@@ -103,7 +103,9 @@ export async function readChannelMedia(input: {
     access: 'read',
   });
   await ensureIgnoreRulesLoadedForPath(safePath);
-  if (defaultIgnoreManager.shouldIgnore(safePath)) {
+  // 精确读单个文件（用户显式指定的出站媒体）用 shouldProtect：.gitignore 只表达
+  // 「不进版本库」，不构成读写禁止。内置敏感模式仍硬拒绝。
+  if (defaultIgnoreManager.shouldProtect(safePath)) {
     throw new Error(formatAgentIgnoreDenial('file', safePath));
   }
   return { buffer: await fsp.readFile(safePath), fileName: basename(safePath) };

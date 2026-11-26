@@ -41,11 +41,15 @@ describe('runSessionRenameTool', () => {
     const result = runSessionRenameTool('s1', 'u1', { title: '  新标题  ' });
 
     expect(result).toEqual({ ok: true, sessionID: 's1', title: '新标题' });
-    expect(mocks.sqliteRun).toHaveBeenCalledWith(expect.stringContaining('UPDATE sessions'), [
-      '新标题',
-      's1',
-      'u1',
-    ]);
+
+    // 重命名会同时把标题来源标记为 manual（模型 / 启发式不再覆盖），
+    // 因此参数里多了合并后的 metadata。
+    const [sql, params] = mocks.sqliteRun.mock.calls[0] ?? [];
+    expect(sql).toContain('UPDATE sessions');
+    expect(params?.[0]).toBe('新标题');
+    expect(JSON.parse(String(params?.[1]))).toEqual({ titleSource: 'manual' });
+    expect(params?.[2]).toBe('s1');
+    expect(params?.[3]).toBe('u1');
   });
 
   it('显式指定 sessionID 且该会话归属当前用户时重命名目标会话', () => {

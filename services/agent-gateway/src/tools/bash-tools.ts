@@ -141,12 +141,18 @@ const DISALLOWED_PATTERNS: ReadonlyArray<{
   message: string;
   /** Skip this check entirely on PowerShell (semantics differ from bash). */
   powerShellExempt?: boolean;
-  /** Only inspect expandable text for POSIX command substitution. */
-  commandSubstitution?: boolean;
+  /**
+   * 只检查「可展开文本」：POSIX 下单引号内是字面量（`printf 'sudo'` 不会执行 sudo，
+   * `printf '$HOME'` 也不会展开），因此先屏蔽单引号内容再匹配，避免把写入文件 /
+   * 测试数据的字符串当成真实调用。PowerShell 下不做屏蔽（语义不同）。
+   */
+  expandableOnly?: boolean;
 }> = [
   {
     pattern: /(?:^|\s)sudo(?:\s|$)/,
     message: 'sudo is not allowed in bash commands.',
+    // 单引号内的 `sudo` 是字面量（例如 printf 写测试文件内容），不构成执行。
+    expandableOnly: true,
   },
   {
     pattern: /(?:^|\s)(?:PATH|LD_[A-Z_]+|DYLD_[A-Z_]+)=/,
@@ -156,12 +162,12 @@ const DISALLOWED_PATTERNS: ReadonlyArray<{
     pattern: /`/,
     message: 'Backtick command substitution is not allowed.',
     powerShellExempt: true,
-    commandSubstitution: true,
+    expandableOnly: true,
   },
   {
     pattern: /\$\(/,
     message: 'Command substitution `$(...)` is not allowed.',
-    commandSubstitution: true,
+    expandableOnly: true,
   },
   {
     pattern: /[\r\n]/,
@@ -181,7 +187,7 @@ export function assertSafeShellCommand(command: string, options: ShellSafetyOpti
     !options.isPowerShell &&
     (options.shellName === undefined || /^(?:ba|da|a|z|k)?sh(?:\.exe)?$/.test(options.shellName));
   const expandableCommand = hasPosixQuoting ? maskShellSingleQuotedText(command) : command;
-  for (const { pattern, message, powerShellExempt, commandSubstitution } of DISALLOWED_PATTERNS) {
+  for (const { pattern, message, powerShellExempt, expandableOnly } of DISALLOWED_PATTERNS) {
     if (options.isPowerShell && powerShellExempt) {
       continue;
     }
@@ -192,7 +198,7 @@ export function assertSafeShellCommand(command: string, options: ShellSafetyOpti
     ) {
       continue;
     }
-    if (pattern.test(commandSubstitution ? expandableCommand : command)) throw new Error(message);
+    if (pattern.test(expandableOnly ? expandableCommand : command)) throw new Error(message);
   }
 }
 
@@ -201,7 +207,9 @@ export function assertSafeShellCommand(command: string, options: ShellSafetyOpti
  * Track double quotes and escapes so an escaped apostrophe cannot hide a
  * later substitution. Expansions, special quotes and array subscripts have
  * additional shell-dependent rules; keep the raw checks for those contexts.
- * Keep all other text intact; the other deny-list checks still use raw input.
+ * Keep all other text intact; the deny-list checks that need real execution rows
+ * (`sudo` / command substitution) read the masked text above, while the rest keep
+ * using raw input.
  */
 function maskShellSingleQuotedText(command: string): string {
   let quote: 'single' | 'double' | undefined;
@@ -309,6 +317,29 @@ const bashOutputSchema = z.object({
   kind: z.enum(['exit', 'timeout', 'aborted', 'spawn_error']),
   output: z.string(),
   truncated: z.boolean(),
+  /**
+   * 退出码 1 属于「正常语义」（grep / rg / git grep 未匹配、diff 有差异）时为 true。
+   *
+   * 刻意**不**改动 `isError`：把退出码 1 判成成功会掩盖真实失败。这个字段只承担
+   * 「可解释性」——模型侧照旧收到 `<bash_metadata>` 提示，排障包（
+   * `apps/web/src/pages/settings/devtools/devtools-troubleshoot-bundle.ts` 的
+   * `classifyIssue`）凭它把这类记录与真失败分开，不再计入「需人工判断」。
+   */
+  benignExit: z.boolean().optional(),
+  /**
+   * 终止子进程的信号（`SIGTERM` / `SIGKILL` / `SIGINT`…）。
+   *
+   * 与 `benignExit` 同一思路：把「命令为什么没跑完」做成**结构化字段**，供排障包
+   * （`apps/web/src/pages/settings/devtools/devtools-troubleshoot-bundle.ts` 的
+   * `classifyIssue`）判定，而不是让下游去解析 `<bash_metadata>` 文案。
+   *
+   * 为什么必须单独给字段：超时 / abort 分别以 `kind: 'timeout' | 'aborted'` 结算，
+   * 但**进程组外部的 SIGTERM**（`killTerminal` 的兜底 `process.kill(-pid, 'SIGTERM')`、
+   * 会话停止、关闭终端）走的是 `close` 事件先到的那条路径——`kind` 仍是 `'exit'`、
+   * `exitCode` 是 `128 + signalNumber`（SIGTERM → 143），只看 `kind` 区分不出
+   * 「被中途打断」与「正常退出」，这类记录会被排障面板计入「需人工判断」。
+   */
+  signal: z.string().optional(),
   outputPath: z.string().optional(),
   terminalId: z.string().optional(),
   // FileDiffContent (declared in @openAwork/shared) has many optional fields
@@ -1011,12 +1042,16 @@ export async function runBashCommand(
   if (packageManagerHint) {
     metadataLines.push(packageManagerHint);
   }
-  const benignExitHint = buildBenignExitHint({
+  // 同一份判定喂两个出口：模型可见的 `<bash_metadata>` 提示，以及结构化的
+  // `benignExit` 字段。两处各写一份判定迟早会错位（有提示没字段 / 有字段没提示）。
+  const benignExitInput: BenignExitInput = {
     command: input.command,
     exitCode: outcome.code,
     kind: outcome.kind,
     isPowerShell: shellChoice.isPowerShell,
-  });
+  };
+  const benignExit = isBenignExitOne(benignExitInput);
+  const benignExitHint = benignExit ? buildBenignExitHint(benignExitInput) : null;
   if (benignExitHint) {
     metadataLines.push(benignExitHint);
   } else {
@@ -1070,6 +1105,8 @@ export async function runBashCommand(
     kind: outcome.kind,
     output: finalOutput,
     truncated: truncated.truncated,
+    ...(benignExit ? { benignExit: true } : {}),
+    ...(outcome.signal ? { signal: outcome.signal } : {}),
     ...(trackingTerminalId ? { terminalId: trackingTerminalId } : {}),
     ...(truncated.outputPath ? { outputPath: truncated.outputPath } : {}),
     ...(diffs && diffs.length > 0 ? { diffs } : {}),
@@ -1306,31 +1343,44 @@ const SUPPRESSED_STDERR_REDIRECT =
 const BENIGN_EXIT_ONE_COMMANDS = /(?:^|[;&|]\s*)(?:grep|rg|git\s+grep|diff|cmp)\b/u;
 const GIT_DIFF_EXIT_FLAGS = /(?:^|[;&|]\s*)git\s+diff\b[^;&|]*\s--(?:exit-code|quiet)\b/u;
 
+/** 「退出码 1 = 正常语义」判定的入参。 */
+export interface BenignExitInput {
+  command: string;
+  exitCode: number;
+  kind: BashExecutionResult['kind'];
+  /** 当前 shell 是否为 PowerShell；为 true 时退出码 1 不具“未匹配”语义。 */
+  isPowerShell?: boolean;
+}
+
 /**
- * 为 `grep` / `rg` / `git grep` / `diff` / `cmp` 的退出码 1 追加解释。
+ * 退出码 1 是否属于「未匹配 / 存在差异」这种正常语义。
  *
- * 这里只补模型可见的 `<bash_metadata>`，不改变 `isError`：把退出码 1
- * 直接判成成功会掩盖真实失败，保守做法是先消除“工具误报”的误导。
+ * 与 {@link buildBenignExitHint} 共用同一判定：提示只写给模型看，排障包读的是
+ * 结构化字段 `BashExecutionResult.benignExit`。
  *
  * PowerShell 下必须整条跳过：`grep` / `diff` / `cmp` 都不是内置命令，命令
  * 不存在同样以 1 退出。此时再说“通常表示未匹配，不是执行失败”，会和同一段
  * metadata 里 `detectMissingUnixTool` 的“找不到命令 grep”直接矛盾，把模型
  * 推向“grep 跑了但没匹配”的错误结论（2026-10-21 排障里连续踩了 8 次）。
  */
-export function buildBenignExitHint(input: {
-  command: string;
-  exitCode: number;
-  kind: BashExecutionResult['kind'];
-  /** 当前 shell 是否为 PowerShell；为 true 时退出码 1 不具“未匹配”语义。 */
-  isPowerShell?: boolean;
-}): string | null {
+export function isBenignExitOne(input: BenignExitInput): boolean {
   if (input.kind !== 'exit' || input.exitCode !== 1) {
-    return null;
+    return false;
   }
   if (input.isPowerShell) {
-    return null;
+    return false;
   }
-  if (!BENIGN_EXIT_ONE_COMMANDS.test(input.command) && !GIT_DIFF_EXIT_FLAGS.test(input.command)) {
+  return BENIGN_EXIT_ONE_COMMANDS.test(input.command) || GIT_DIFF_EXIT_FLAGS.test(input.command);
+}
+
+/**
+ * 为 `grep` / `rg` / `git grep` / `diff` / `cmp` 的退出码 1 追加解释。
+ *
+ * 这里只补模型可见的 `<bash_metadata>`，不改变 `isError`：把退出码 1
+ * 直接判成成功会掩盖真实失败，保守做法是先消除“工具误报”的误导。
+ */
+export function buildBenignExitHint(input: BenignExitInput): string | null {
+  if (!isBenignExitOne(input)) {
     return null;
   }
   return [

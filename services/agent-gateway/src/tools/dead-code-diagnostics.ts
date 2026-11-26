@@ -73,6 +73,12 @@ export interface CollectDeadCodeOptions {
    * have to spin up real language servers.
    */
   fetchDiagnostics?: () => Promise<Record<string, DiagnosticLike[]>>;
+  /**
+   * 只统计该目录之下的文件。**应始终传入**：`LSPManager` 是进程级单例，
+   * 不传时会把本进程见过的其它项目（别的仓库 / monorepo 其它子包）的死代码
+   * 标记一并列为本会话的候选。
+   */
+  workspaceRoot?: string;
 }
 
 /**
@@ -95,7 +101,9 @@ export async function collectDeadCodeDiagnostics(
 ): Promise<DeadCodeCandidate[]> {
   const allowedCodes = options.allowedCodes ?? DEFAULT_DEAD_CODE_CODES;
   const maxCandidates = options.maxCandidates ?? DEFAULT_MAX_CANDIDATES;
-  const fetchDiagnostics = options.fetchDiagnostics ?? lspManager.diagnostics.bind(lspManager);
+  const fetchDiagnostics =
+    options.fetchDiagnostics ??
+    (() => lspManager.diagnostics({ workspaceRoot: options.workspaceRoot }));
 
   let raw: Record<string, DiagnosticLike[]>;
   try {

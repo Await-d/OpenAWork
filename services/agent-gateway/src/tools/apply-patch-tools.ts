@@ -64,7 +64,10 @@ function describeError(error: unknown): string {
 
 function assertPatchPath(path: string, sessionId: string): string {
   const safePath = assertSessionWorkspacePath({ path, sessionId });
-  if (defaultIgnoreManager.shouldIgnore(safePath)) {
+  // 精确访问用 `shouldProtect`：`.gitignore` 只表达「不进版本库」，不构成读写
+  // 禁止。用 `shouldIgnore` 会让 `patch` 与 `write` / `edit` 对同一路径给出相反
+  // 结论（`temp/`、`dist/` 下文件可写却不可打补丁）。内置敏感模式仍硬拒绝。
+  if (defaultIgnoreManager.shouldProtect(safePath)) {
     throw new Error(formatAgentIgnoreDenial('file', safePath));
   }
   return safePath;

@@ -39,6 +39,7 @@ import {
 } from '@openAwork/agent-core';
 import { sqliteAll, sqliteGet } from '../infra/db.js';
 import { parseSessionMetadataJson } from '../session/session-workspace-metadata.js';
+import { formatReadEvidenceMissingMessage } from '../session/session-file-reads.js';
 import { peekSshService } from '../ssh/ssh-service.js';
 import {
   DEFAULT_BASH_TIMEOUT_MS,
@@ -1128,7 +1129,7 @@ async function executeRemoteEdit(
   }
 
   if (!hasRemoteReadEvidence(context, sessionId, remotePath)) {
-    throw new Error(`You must read file "${remotePath}" before editing it`);
+    throw new Error(formatReadEvidenceMissingMessage(remotePath));
   }
 
   const ending = detectLineEnding(loaded.content);
@@ -1182,7 +1183,7 @@ async function executeRemoteMultiEdit(
     throw new Error(`File not found: ${remotePath}`);
   }
   if (!hasRemoteReadEvidence(context, sessionId, remotePath)) {
-    throw new Error(`You must read file "${remotePath}" before editing it`);
+    throw new Error(formatReadEvidenceMissingMessage(remotePath));
   }
 
   const originalContent = loaded.content;

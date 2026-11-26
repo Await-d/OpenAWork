@@ -133,3 +133,14 @@ function hasLegacyAuditRead(sessionId: string, filePath: string): boolean {
     return false;
   }
 }
+
+/**
+ * 「缺少 read 证据」的统一错误文案。
+ *
+ * 必须点名**只有 `read` 工具**才算证据：模型经常用 grep / sed / bash 看过内容就直接
+ * edit，然后反复撞这条错误（2026-11-25 排障：单次排障包里 8 条 `must read`）。
+ * 只说 "read the file" 会被理解成「看过就行」，补一句口径能省掉一轮无效重试。
+ */
+export function formatReadEvidenceMissingMessage(filePath: string): string {
+  return `You must read file "${filePath}" before editing it（只有 \`read\` 工具的成功返回才算已读；grep / sed / bash 的输出不算）。`;
+}

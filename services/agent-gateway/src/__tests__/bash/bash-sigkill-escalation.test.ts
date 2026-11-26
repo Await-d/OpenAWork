@@ -149,4 +149,37 @@ describe.skipIf(process.platform === 'win32')('bash SIGKILL escalation', () => {
     await vi.advanceTimersByTimeAsync(3_000);
     expect(child.killSignals).toEqual(['SIGTERM']);
   });
+
+  /**
+   * `killTerminal` 的兜底 `process.kill(-pid, 'SIGTERM')`、会话停止、关闭终端
+   * 都可能让子进程在 abort 结算之前就被 SIGTERM 打死：此时 `close` 先到，
+   * 结算成 `kind: 'exit'` + `128 + 15 = 143`，与「正常退出」在 `kind` 上不可区分。
+   * 排障包靠结构化 `signal` 字段把这类记录归为中断，而不是产品缺陷。
+   */
+  it('外部 SIGTERM 终止时保留结构化 signal 与 143 退出码', async () => {
+    const child = new FakeChild();
+    spawnMock.mockReturnValue(child);
+
+    const promise = runBashCommand(
+      {
+        command: 'bun run test:unit',
+        description: 'externally terminated command',
+        timeout: 60_000,
+      },
+      {
+        preflight: {
+          cwd: workdir,
+          shellChoice: { shell: '/bin/bash', isPowerShell: false, name: 'bash' },
+        },
+      },
+    );
+
+    await waitForSpawn();
+    child.emit('close', null, 'SIGTERM');
+
+    const result = await promise;
+    expect(result.kind).toBe('exit');
+    expect(result.exitCode).toBe(143);
+    expect(result.signal).toBe('SIGTERM');
+  });
 });

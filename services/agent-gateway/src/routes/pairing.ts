@@ -2,8 +2,13 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import QRCode from 'qrcode';
 import { PairingManagerImpl } from '@openAwork/pairing';
 import { z } from 'zod';
-import { hasValidDesktopAuthToken, issueTokenPair, type JwtPayload } from '../infra/auth.js';
-import { sqliteGet } from '../infra/db.js';
+import {
+  hasValidDesktopAuthToken,
+  isPrimaryAdminUser,
+  issueTokenPair,
+  resolvePrimaryAdminUser,
+  type JwtPayload,
+} from '../infra/auth.js';
 
 const pairingRequestSchema = z.object({
   token: z.string().min(1),
@@ -11,8 +16,6 @@ const pairingRequestSchema = z.object({
   platform: z.enum(['ios', 'android', 'web']).optional(),
 });
 import { parseBody } from '../infra/parse-request.js';
-
-const ADMIN_EMAIL = globalThis.process?.env['ADMIN_EMAIL'] ?? 'admin@openAwork.local';
 
 type PairingRouteErrorCode =
   'invalid_pairing_token' | 'default_admin_not_found' | 'pairing_qr_forbidden';
@@ -42,7 +45,9 @@ async function canGeneratePairingQr(request: FastifyRequest): Promise<boolean> {
   try {
     await request.jwtVerify();
     const payload = request.user as JwtPayload;
-    return payload.email === ADMIN_EMAIL;
+    // 账号可被自助修改（`/auth/change-account`），权限必须按 user id 判定：
+    // 用 `email === ADMIN_EMAIL` 时改完账号配对二维码会恒 403。
+    return isPrimaryAdminUser(payload.sub);
   } catch (_error) {
     return false;
   }
@@ -77,10 +82,7 @@ export async function pairingRoutes(app: FastifyInstance): Promise<void> {
       return reply.status(401).send(pairingRouteErrorPayload('invalid_pairing_token'));
     }
 
-    const user = sqliteGet<{ id: string; email: string }>(
-      'SELECT id, email FROM users WHERE email = ? LIMIT 1',
-      [ADMIN_EMAIL],
-    );
+    const user = resolvePrimaryAdminUser();
     if (!user) {
       return reply.status(404).send(pairingRouteErrorPayload('default_admin_not_found'));
     }

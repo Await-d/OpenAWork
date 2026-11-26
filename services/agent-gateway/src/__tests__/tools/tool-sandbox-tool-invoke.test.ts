@@ -3,7 +3,8 @@
  *   1. allowlist 内的折叠工具被解包并按真实工具执行；
  *   2. allowlist 之外的工具直接拒绝（不降级放行）；
  *   3. 会话内已禁用的内层工具（clarify 模式下的 bash）拒绝；
- *   4. 嵌套 tool_invoke / tool_search 拒绝。
+ *   4. 嵌套 tool_invoke / tool_search 拒绝；
+ *   5. 审计行记的是内层工具名（而不是呈报名 tool_invoke）且与内层参数配对。
  *
  * 权限语义靠「解包早于权限阶梯」结构性保证：解包后请求以内层工具名走
  * `ensurePermissionForTool`，deny/ask/审批与直接调用完全一致。
@@ -125,5 +126,30 @@ describe('tool-sandbox · tool_invoke 解包与门控', () => {
       expect(result.isError).toBe(true);
       expect(String(result.output)).toContain('不能嵌套');
     }
+  });
+
+  it('内层工具的参数校验失败按内层工具名记账', async () => {
+    // 修复前审计写成「呈报名 tool_invoke + 内层参数 {}」，排障面板因此显示
+    // 「工具 tool_invoke / 输入 {} / 输出 工具 "look_at" 参数校验失败」。
+    mocks.metadataJson = JSON.stringify({
+      workingDirectory: TEST_WORKSPACE,
+      toolInvokeAllowlist: ['look_at'],
+    });
+
+    const result = await executeTool(
+      'tool_invoke',
+      { tool: 'look_at', arguments: {} },
+      'invoke-look-at',
+    );
+
+    expect(result.isError).toBe(true);
+    expect(String(result.output)).toContain('参数校验失败');
+
+    const auditInsert = mocks.sqliteRunMock.mock.calls.find(([sql]) =>
+      String(sql).includes('INSERT INTO audit_logs'),
+    );
+    expect(auditInsert, '应当写入一条审计行').toBeDefined();
+    // 参数顺序：session_id, tool_name, request_id, input_json, output_json, ...
+    expect(auditInsert?.[1]?.[1]).toBe('look_at');
   });
 });

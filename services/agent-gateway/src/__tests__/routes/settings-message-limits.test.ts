@@ -84,7 +84,7 @@ describe('全局消息字符上限', () => {
     });
   });
 
-  it('权限按数据库邮箱判断，伪造或过期 JWT 邮箱不提权', async () => {
+  it('权限按数据库身份判断，伪造或过期 JWT 邮箱不提权', async () => {
     for (const sub of ['member', 'missing']) {
       expect(
         (
@@ -108,6 +108,9 @@ describe('全局消息字符上限', () => {
       ).statusCode,
     ).toBe(200);
     db.sqliteRun('UPDATE users SET email = ? WHERE id = ?', ['changed@test.local', 'admin']);
+    // 管理员身份按 user id 判定（`isPrimaryAdminUser`）：登录账号可被自助修改
+    // （`/auth/change-account`），按 email === ADMIN_EMAIL 判定会让改过账号的管理员
+    // 直接掉权——配对二维码、消息上限、SSH 主机凭据会一起失效。
     expect(
       (
         await app.inject({
@@ -117,7 +120,7 @@ describe('全局消息字符上限', () => {
           payload: { maxChars: 2048 },
         })
       ).statusCode,
-    ).toBe(403);
+    ).toBe(200);
   });
 
   it.each([1023, 200001, 1024.5, '2048', null])('拒绝无效配置 %j', async (maxChars) => {

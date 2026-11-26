@@ -10,6 +10,7 @@
  */
 
 import { realpath } from 'node:fs/promises';
+import { isAbsolute, resolve } from 'node:path';
 import type { ToolCallRequest, ToolCallResult, ToolDefinition } from '@openAwork/agent-core';
 import { lspDiagnosticsTool, lspTouchTool } from '@openAwork/agent-core';
 import { lspManager } from '../../lsp/router.js';
@@ -34,18 +35,37 @@ import {
   type SandboxExecutionContext,
 } from './session-context.js';
 
+/**
+ * 把工具传入的 `filePath` 归一成绝对路径。相对路径靠 `workspaceRoot` 解析；
+ * 两者都不足时返回 `null`，由调用方退化到历史的后缀匹配。
+ */
+function toAbsoluteDiagnosticPath(filePath: string, workspaceRoot?: string): string | null {
+  if (isAbsolute(filePath)) {
+    return resolve(filePath);
+  }
+  return workspaceRoot ? resolve(workspaceRoot, filePath) : null;
+}
+
 export const gatewayLspDiagnosticsTool: ToolDefinition<
   typeof lspDiagnosticsTool.inputSchema,
   typeof lspDiagnosticsTool.outputSchema
 > = {
   ...lspDiagnosticsTool,
   execute: async (input) => {
-    const diagnostics = (await lspManager.diagnostics()) as Record<string, unknown[]>;
+    const workspaceRoot = input.workspaceRoot;
+    const diagnostics = (await lspManager.diagnostics({ workspaceRoot })) as Record<
+      string,
+      unknown[]
+    >;
     const requestedFilePath = input.filePath;
 
     if (typeof requestedFilePath === 'string' && requestedFilePath.length > 0) {
-      const filePath = requestedFilePath ?? '';
-      const key = Object.keys(diagnostics).find((entry) => entry.endsWith(filePath));
+      // 精确匹配，不再用 `endsWith`：后者会让 `src/index.ts` 命中另一个项目里的
+      // 同名文件，这与“只返回本工作区”的语义直接矛盾。
+      const absolute = toAbsoluteDiagnosticPath(requestedFilePath, workspaceRoot);
+      const key = Object.keys(diagnostics).find((entry) =>
+        absolute ? resolve(entry) === absolute : entry.endsWith(requestedFilePath),
+      );
       return key ? { [key]: diagnostics[key]! } : {};
     }
 

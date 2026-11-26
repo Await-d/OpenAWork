@@ -25,13 +25,16 @@ const ERROR_SEVERITIES = new Set(['error', 'Error', 'ERROR', '1']);
  *
  * @param errorsOnly - When true, only return error-severity diagnostics (default: true)
  * @param excludeFiles - Files to exclude from results (e.g., already reported via getPostWriteDiagnostics)
+ * @param workspaceRoot - 只统计该目录之下的文件。**应始终传入**：不传时会把网关
+ *   进程里其它项目（别的仓库 / monorepo 其它子包）的错误当成本次改动引入的项目级问题。
  */
 export async function getProjectWideDiagnostics(
   errorsOnly = true,
   excludeFiles: string[] = [],
+  workspaceRoot?: string,
 ): Promise<ProjectDiagnostic[]> {
   try {
-    const allDiagnostics = await lspManager.diagnostics();
+    const allDiagnostics = await lspManager.diagnostics({ workspaceRoot });
     const excludeSet = new Set(excludeFiles);
     const result: ProjectDiagnostic[] = [];
 

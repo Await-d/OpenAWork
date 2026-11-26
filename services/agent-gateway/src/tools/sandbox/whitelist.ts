@@ -9,7 +9,7 @@
  */
 
 import type { ToolCallRequest } from '@openAwork/agent-core';
-import { lspTouchTool, PERMISSION_CATEGORIES } from '@openAwork/agent-core';
+import { lspDiagnosticsTool, lspTouchTool, PERMISSION_CATEGORIES } from '@openAwork/agent-core';
 import { agentManageToolDefinition } from '../../agent/agent-admin-tools.js';
 import { scheduleManageToolDefinition } from '../../cron/schedule-admin-tools.js';
 import { mcpManageServersToolDefinition } from '../../mcp/mcp-admin-tools.js';
@@ -31,6 +31,7 @@ import { teamWorkspaceManageToolDefinition } from '../../team/team-workspace-adm
 import {
   assertSessionWorkingDirectory,
   assertSessionWorkspacePath,
+  getSessionWorkspaceResolution,
 } from '../../workspace/workspace-safety.js';
 import { astGrepReplaceToolDefinition, astGrepSearchToolDefinition } from '../ast-grep-tools.js';
 import { CHANNEL_TOOL_DEFINITIONS } from '../channel-tools.js';
@@ -91,6 +92,26 @@ export function normalizeWorkspaceManagedRawInput(
   sessionId: string,
   request: ToolCallRequest,
 ): ToolCallRequest | null {
+  // `lsp_diagnostics` 默认只看当前会话工作区：`LSPManager` 是进程级单例，
+  // `clients` 里同时躺着本进程见过的所有项目（不同仓库 + monorepo 各子包）的语言
+  // 服务，不注入收窄条件时模型会拿到别的项目的错误并误判成自己的改动引入的。
+  if (request.toolName === lspDiagnosticsTool.name) {
+    const parsed = lspDiagnosticsTool.inputSchema.safeParse(request.rawInput);
+    if (!parsed.success) {
+      return null;
+    }
+    // 显式给出 workspaceRoot 时尊重调用方（例如故意查看另一个已挂载项目）。
+    if (parsed.data.workspaceRoot !== undefined) {
+      return null;
+    }
+    const resolution = getSessionWorkspaceResolution(sessionId);
+    // SSH 远端工作区在本地文件系统上没有对应路径：注入它会把本地诊断整体过滤掉。
+    if (!resolution || resolution.remote) {
+      return null;
+    }
+    return { ...request, rawInput: { ...parsed.data, workspaceRoot: resolution.path } };
+  }
+
   if (request.toolName === lspTouchTool.name) {
     const parsed = lspTouchTool.inputSchema.safeParse(request.rawInput);
     if (!parsed.success) {

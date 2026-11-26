@@ -4,7 +4,10 @@ import { defaultIgnoreManager } from '@openAwork/agent-core';
 import { formatAgentIgnoreDenial } from '../workspace/agentignore-denial.js';
 import { z } from 'zod';
 import { buildFileDiff, fileDiffSchema } from './file-diff-format.js';
-import { hasFileReadEvidence } from '../session/session-file-reads.js';
+import {
+  formatReadEvidenceMissingMessage,
+  hasFileReadEvidence,
+} from '../session/session-file-reads.js';
 import { lspManager } from '../lsp/router.js';
 import { getPostWriteDiagnostics, postWriteDiagnosticSchema } from './lsp-tools.js';
 import { captureBeforeWriteBackup } from '../session/session-file-backup-store.js';
@@ -139,7 +142,11 @@ export function createEditTool(
         }
         await touchEditedFile(safePath);
         const diagnostics = await getPostWriteDiagnostics([safePath]);
-        const projDiags = await getProjectWideDiagnostics(true, [safePath]);
+        const projDiags = await getProjectWideDiagnostics(
+          true,
+          [safePath],
+          getSessionWorkspaceRoot(sessionId) ?? undefined,
+        );
         return {
           before: currentContent,
           after: input.newString,
@@ -165,7 +172,7 @@ export function createEditTool(
       }
 
       if (!hasReadEvidenceForPath(sessionId, safePath)) {
-        throw new Error(`You must read file "${safePath}" before editing it`);
+        throw new Error(formatReadEvidenceMissingMessage(safePath));
       }
 
       // Use fuzzy replacer chain (ported from opencode) to handle minor whitespace,
@@ -205,7 +212,11 @@ export function createEditTool(
       }
       await touchEditedFile(safePath);
       const diagnostics = await getPostWriteDiagnostics([safePath]);
-      const projDiags = await getProjectWideDiagnostics(true, [safePath]);
+      const projDiags = await getProjectWideDiagnostics(
+        true,
+        [safePath],
+        getSessionWorkspaceRoot(sessionId) ?? undefined,
+      );
 
       return {
         before: currentContent,

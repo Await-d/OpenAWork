@@ -49,6 +49,7 @@ const {
   buildShellCompatibilityHint,
   buildSuppressedStderrHint,
   deriveBashDescription,
+  isBenignExitOne,
   resolveShellChoiceForPlatform,
   resolveSignalExitCode,
   runBashCommand,
@@ -302,6 +303,28 @@ describe('bash-tools', () => {
         /Command substitution/,
       );
     });
+
+    it.each([
+      "printf '%s\\n' 'sudo rm -rf /' 'git status'",
+      "printf '%s' 'run: sudo apt install -y curl'",
+      "echo 'sudo' 'ls'",
+      // 引号紧邻 `sudo` 时正则 `(?:^|\s)sudo(?:\s|$)` 本来就不匹配：它是 echo 的
+      // 参数，不会执行。这条锁住「不因收紧守卫而误伤」。
+      'echo "sudo ls"',
+    ])('单引号内的 sudo 是字面量，不拦截：%s', (command) => {
+      // 典型场景：模型用 printf 把测试数据（含 `sudo` 字样的预期输出/用例名）
+      // 写进文件。单引号内不会执行，按执行拦截会逼它改成 heredoc，再撞多行守卫。
+      expect(() => assertSafeShellCommand(command, { isPowerShell: false })).not.toThrow();
+    });
+
+    it.each(['sudo ls', 'echo hi; sudo ls', 'echo hi && sudo rm -rf /'])(
+      '真实 sudo 调用仍拒绝：%s',
+      (command) => {
+        expect(() => assertSafeShellCommand(command, { isPowerShell: false })).toThrow(
+          /sudo is not allowed/,
+        );
+      },
+    );
   });
 
   describe('description template', () => {
@@ -718,6 +741,71 @@ describe('bash-tools', () => {
       expect(
         buildBenignExitHint({ command: 'grep foo big.log', exitCode: 1, kind: 'spawn_error' }),
       ).toBeNull();
+    });
+
+    it('与 isBenignExitOne 判定逐案等价（有提示必有标记）', () => {
+      // 提示只给模型看，`benignExit` 只给排障包看。两者若各写一份判定，
+      // 迟早出现「有提示没字段」或反之——这里按同一组样本锁定等价关系。
+      const samples = [
+        { command: 'grep -q foo file.txt', exitCode: 1, kind: 'exit' as const },
+        { command: 'rg foo src', exitCode: 1, kind: 'exit' as const },
+        { command: 'git diff --exit-code', exitCode: 1, kind: 'exit' as const },
+        { command: 'git diff --stat', exitCode: 1, kind: 'exit' as const },
+        { command: 'grep foo file', exitCode: 2, kind: 'exit' as const },
+        { command: 'grep foo big.log', exitCode: 1, kind: 'timeout' as const },
+      ];
+      for (const sample of samples) {
+        expect(isBenignExitOne(sample)).toBe(buildBenignExitHint(sample) !== null);
+      }
+      expect(
+        isBenignExitOne({
+          command: 'grep -rn foo .',
+          exitCode: 1,
+          kind: 'exit',
+          isPowerShell: true,
+        }),
+      ).toBe(false);
+    });
+  });
+
+  describe('benignExit 结构化字段', () => {
+    it.skipIf(process.platform === 'win32')(
+      'grep 无匹配（退出码 1）标记 benignExit，模型可见提示不变',
+      async () => {
+        const result = await runBashCommand({
+          command: 'grep -q __openawork_no_such_pattern__ /dev/null',
+          description: '验证良性退出码标记',
+          workdir,
+        });
+
+        expect(result.kind).toBe('exit');
+        expect(result.exitCode).toBe(1);
+        expect(result.benignExit).toBe(true);
+        // 字段只服务排障包，<bash_metadata> 提示照旧给模型。
+        expect(result.output).toContain('未匹配');
+      },
+    );
+
+    it.skipIf(process.platform === 'win32')('退出码非 1 的 grep 失败不带 benignExit', async () => {
+      const result = await runBashCommand({
+        command: 'grep --definitely-not-a-flag x /dev/null',
+        description: '验证失败不带良性标记',
+        workdir,
+      });
+
+      expect(result.exitCode).toBeGreaterThan(1);
+      expect(result.benignExit).toBeUndefined();
+    });
+
+    it.skipIf(process.platform === 'win32')('成功退出不带 benignExit', async () => {
+      const result = await runBashCommand({
+        command: 'echo root | grep -q root',
+        description: '验证成功退出不带标记',
+        workdir,
+      });
+
+      expect(result.exitCode).toBe(0);
+      expect(result.benignExit).toBeUndefined();
     });
   });
 

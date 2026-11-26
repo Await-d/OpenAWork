@@ -35,12 +35,13 @@ export function buildMediaDesktopParameters(name: string): ToolParameters | unde
         properties: {
           file_path: {
             type: 'string',
-            description: '要检视的本地文件的工作区绝对路径。file_path 与 image_data 只允许传其一。',
+            description:
+              '要检视的本地文件的工作区绝对路径。file_path 与 image_data **必须且只能提供一个**。',
           },
           image_data: {
             type: 'string',
             description:
-              'Base64 图片字节、data:URL，或 HTTP/HTTPS 远程图片 URL。file_path 与 image_data 只允许传其一。',
+              'Base64 图片字节、data:URL，或 HTTP/HTTPS 远程图片 URL。file_path 与 image_data **必须且只能提供一个**。',
           },
           goal: {
             type: 'string',
@@ -53,6 +54,14 @@ export function buildMediaDesktopParameters(name: string): ToolParameters | unde
           },
         },
         required: [],
+        // 二选一必填（对齐 `codegraph_node` 的 `symbol | file`）：只写 `required: []`
+        // 会让折叠目录渲染成 `look_at(file_path?: ..., image_data?: ...)`，模型看到
+        // 全可选就会传 `{}`，直到运行期 superRefine 才被拒（2026-11-25 排障）。
+        // 顶级 anyOf 让 `renderToolSignature` 追加「[必填其一: ...]」。
+        anyOf: [
+          { type: 'object', required: ['file_path'] },
+          { type: 'object', required: ['image_data'] },
+        ],
         additionalProperties: false,
       };
     case 'generate_image':

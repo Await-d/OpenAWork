@@ -533,7 +533,7 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
       pathStep.succeed();
       if (!checkUserWorkspaceAccess(request, reply, safePath)) return;
       await ensureIgnoreRulesLoadedForPath(safePath);
-      if (defaultIgnoreManager.shouldIgnore(safePath)) {
+      if (defaultIgnoreManager.shouldProtect(safePath)) {
         step.fail('ignored path');
         return reply.status(403).send({
           valid: false,
@@ -1120,7 +1120,7 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
       // `/workspace/files/index-version` 的回退口径一致。
       if (!usesDefaultWorkspace && !checkUserWorkspaceAccess(request, reply, safePath)) return;
       await ensureIgnoreRulesLoadedForPath(safePath);
-      if (defaultIgnoreManager.shouldIgnore(safePath)) {
+      if (defaultIgnoreManager.shouldProtect(safePath)) {
         step.fail('ignored path');
         return reply.status(403).send({ error: WORKSPACE_ERROR_MESSAGES.forbiddenByIgnoreRules });
       }
@@ -1288,7 +1288,7 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
       // 回退默认工作区时不做 per-user allowlist 检查（与文本端点同口径）。
       if (!usesDefaultWorkspace && !checkUserWorkspaceAccess(request, reply, safePath)) return;
       await ensureIgnoreRulesLoadedForPath(safePath);
-      if (defaultIgnoreManager.shouldIgnore(safePath)) {
+      if (defaultIgnoreManager.shouldProtect(safePath)) {
         step.fail('ignored path');
         return reply.status(403).send({ error: WORKSPACE_ERROR_MESSAGES.forbiddenByIgnoreRules });
       }
@@ -1397,6 +1397,13 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
       // 回退默认工作区时不做 per-user allowlist 检查（与 file 读端点同口径）。
       if (!usesDefaultWorkspace && !checkUserWorkspaceAccess(request, reply, safePath)) return;
 
+      // 写语义用 shouldProtect：与读端点同口径——.gitignore 只表达「不进版本库」，
+      // 不构成写禁止；内置敏感模式（.env / *.db / .git 等）仍硬拒绝。
+      // 此前写端点完全没有 ignore 校验，等于直连 API 就能覆写 .env。
+      if (defaultIgnoreManager.shouldProtect(safePath)) {
+        step.fail('ignored path');
+        return reply.status(403).send({ error: WORKSPACE_ERROR_MESSAGES.forbiddenByIgnoreRules });
+      }
       const writeStep = child('write');
       try {
         await fsp.writeFile(safePath, parsed.content, 'utf8');
@@ -1464,6 +1471,14 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
       // 回退默认工作区时不做 per-user allowlist 检查（与 file 读端点同口径）。
       if (!usesDefaultWorkspace && !checkUserWorkspaceAccess(request, reply, safePath)) return;
 
+      await ensureIgnoreRulesLoadedForPath(safePath);
+      // 写语义用 shouldProtect：与读端点同口径——.gitignore 只表达「不进版本库」，
+      // 不构成写禁止；内置敏感模式（.env / *.db / .git 等）仍硬拒绝。
+      // 此前写端点完全没有 ignore 校验，等于直连 API 就能覆写 .env。
+      if (defaultIgnoreManager.shouldProtect(safePath)) {
+        step.fail('ignored path');
+        return reply.status(403).send({ error: WORKSPACE_ERROR_MESSAGES.forbiddenByIgnoreRules });
+      }
       const parentPath = resolve(join(safePath, '..'));
       const parentStep = child('parent-directory');
       try {
@@ -1566,6 +1581,14 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
       // 回退默认工作区时不做 per-user allowlist 检查（与 file 读端点同口径）。
       if (!usesDefaultWorkspace && !checkUserWorkspaceAccess(request, reply, safePath)) return;
 
+      await ensureIgnoreRulesLoadedForPath(safePath);
+      // 写语义用 shouldProtect：与读端点同口径——.gitignore 只表达「不进版本库」，
+      // 不构成写禁止；内置敏感模式（.env / *.db / .git 等）仍硬拒绝。
+      // 此前写端点完全没有 ignore 校验，等于直连 API 就能覆写 .env。
+      if (defaultIgnoreManager.shouldProtect(safePath)) {
+        step.fail('ignored path');
+        return reply.status(403).send({ error: WORKSPACE_ERROR_MESSAGES.forbiddenByIgnoreRules });
+      }
       const mkdirStep = child('mkdir');
       try {
         await fsp.mkdir(safePath);
@@ -1662,7 +1685,7 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
       // 回退默认工作区时不做 per-user allowlist 检查（与读端点同口径）。
       if (!usesDefaultWorkspace && !checkUserWorkspaceAccess(request, reply, safePath)) return;
       await ensureIgnoreRulesLoadedForPath(safePath);
-      if (defaultIgnoreManager.shouldIgnore(safePath)) {
+      if (defaultIgnoreManager.shouldProtect(safePath)) {
         step.fail('ignored path');
         return reply.status(403).send({ error: WORKSPACE_ERROR_MESSAGES.forbiddenByIgnoreRules });
       }
@@ -1777,8 +1800,8 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
       await ensureIgnoreRulesLoadedForPath(safeOldPath);
       await ensureIgnoreRulesLoadedForPath(safeNewPath);
       if (
-        defaultIgnoreManager.shouldIgnore(safeOldPath) ||
-        defaultIgnoreManager.shouldIgnore(safeNewPath)
+        defaultIgnoreManager.shouldProtect(safeOldPath) ||
+        defaultIgnoreManager.shouldProtect(safeNewPath)
       ) {
         step.fail('ignored path');
         return reply.status(403).send({ error: WORKSPACE_ERROR_MESSAGES.forbiddenByIgnoreRules });
@@ -1888,7 +1911,7 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
           error: WORKSPACE_ERROR_MESSAGES.invalidReviewFilePath,
         });
       }
-      if (defaultIgnoreManager.shouldIgnore(join(safePath, relativeFilePath))) {
+      if (defaultIgnoreManager.shouldProtect(join(safePath, relativeFilePath))) {
         step.fail('ignored path');
         return reply.status(403).send({
           diff: '',
@@ -1935,7 +1958,7 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
           error: WORKSPACE_ERROR_MESSAGES.invalidReviewFilePath,
         });
       }
-      if (defaultIgnoreManager.shouldIgnore(join(safePath, relativeFilePath))) {
+      if (defaultIgnoreManager.shouldProtect(join(safePath, relativeFilePath))) {
         step.fail('ignored path');
         return reply.status(403).send({
           ok: false,

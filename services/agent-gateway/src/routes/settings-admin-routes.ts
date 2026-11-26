@@ -17,6 +17,7 @@ import {
   clearRequestWorkflowLogs,
   listRequestWorkflowLogs,
 } from '../runtime/request-workflow-log-store.js';
+import { describeRequestWorkflowLogPolicy } from '../runtime/request-workflow-log-sampling.js';
 import { WORKSPACE_ROOT } from '../infra/db.js';
 import {
   PLUGIN_SETTINGS_KEY,
@@ -409,7 +410,9 @@ export async function registerSettingsAdminRoutes(app: FastifyInstance): Promise
       mapStep.succeed(undefined, { logs: logs.length });
       step.succeed(undefined, { logs: logs.length });
 
-      return reply.send({ logs });
+      // 一并下发当前落库策略：默认只留「失败」与「慢请求」两类，若不在响应里说明，
+      // 用户会以为「开发者日志里看不到我刚做的操作 = 功能坏了」。
+      return reply.send({ logs, workflowLogPolicy: describeRequestWorkflowLogPolicy() });
     },
   );
 

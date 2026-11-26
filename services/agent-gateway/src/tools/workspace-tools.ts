@@ -349,6 +349,59 @@ async function assertFile(path: string): Promise<Stats> {
   return stat;
 }
 
+/**
+ * 新建文件前的父目录准备：**缺哪级补哪级**，而不是要求调用方先手动建整条目录链。
+ *
+ * 为什么必须在这里补：`write` 对外承诺「不存在则创建」，但原先只 `fsp.stat(parentPath)`
+ * 探测父目录——父目录不存在时这个 stat 会把裸 errno 冒泡给上层错误面板
+ * （`ENOENT: no such file or directory, stat '<父目录>'`）。对模型来说它既没说清是
+ * **父目录**缺失、也没给出补救动作，只能靠猜着再调一次 `workspace_create_directory`；
+ * 对用户来说则是一条「创建文件失败」的系统错误，而工具描述明明写着会自动创建。
+ *
+ * `mkdir recursive` 对已存在目录是幂等的；父路径被**文件**占位时 Node 抛
+ * `EEXIST` / `ENOTDIR`，这时必须报「父目录不合法」而不是继续往下写。
+ */
+async function ensureParentDirectoryForCreate(parentPath: string): Promise<void> {
+  try {
+    await fsp.mkdir(parentPath, { recursive: true });
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'EEXIST' || code === 'ENOTDIR') {
+      throw new Error(`Parent directory is invalid: ${parentPath}`);
+    }
+
+    throw error;
+  }
+
+  // `mkdir recursive` 成功即保证父目录存在；这里的复核只兜竞态（创建后被删除）与
+  // 平台差异。stat 自身的失败一律归一成同一句话——helper 必须**没有**裸 errno 出口，
+  // 否则「父目录问题」在极端时序下又会退回 `ENOENT: ... stat '<父目录>'`。
+  const parentStat = await fsp.stat(parentPath).catch(() => null);
+  if (!parentStat?.isDirectory()) {
+    throw new Error(`Parent directory is invalid: ${parentPath}`);
+  }
+}
+
+/**
+ * 建目录前的父目录校验：`workspace_create_directory` 的语义是「仅当父目录已存在」。
+ *
+ * 语义保持严格，但错误必须可读——裸 `ENOENT` 对模型没有任何可操作性。
+ */
+async function assertExistingParentDirectory(parentPath: string): Promise<void> {
+  const parentStat = await fsp.stat(parentPath).catch((error: unknown) => {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      // 不在这里自动建目录：`workspace_create_directory` 的既有语义就是「父目录须存在」，
+      // 擅自递归创建会让「建错路径」变成静默落盘。但错误必须指向可操作的下一步。
+      throw new Error(`Parent directory does not exist: ${parentPath}. 请先创建其上级目录。`);
+    }
+
+    throw error;
+  });
+  if (!parentStat.isDirectory()) {
+    throw new Error(`Parent directory is invalid: ${parentPath}`);
+  }
+}
+
 async function readDirectoryListing(path: string): Promise<string> {
   const entries = await fsp.readdir(path, { withFileTypes: true });
   return entries
@@ -969,7 +1022,10 @@ export async function executeWorkspaceReviewDiff(
   await assertDirectory(safePath);
   const relativeFilePath = resolveWorkspaceReviewFilePath(safePath, input.filePath);
   const absoluteFilePath = join(safePath, relativeFilePath);
-  if (defaultIgnoreManager.shouldIgnore(absoluteFilePath)) {
+  // 精确访问单文件用 `shouldProtect`：`.gitignore` 只表达「不进版本库」，
+  // 不构成读写禁止（`temp/` / `dist/` 下的文件必须可读可写，否则官方推荐的
+  // 「写脚本到 temp/ 再单行执行」补救路径没有落点）。内置敏感模式仍硬拒绝。
+  if (defaultIgnoreManager.shouldProtect(absoluteFilePath)) {
     throw new Error(formatAgentIgnoreDenial('file', absoluteFilePath));
   }
 
@@ -1055,7 +1111,12 @@ export async function executeWriteTool(
   const safePath = assertWritableWorkspacePath(pickPathInput(input), 'file', options?.sessionId);
   await ensureIgnoreRulesLoadedForPath(safePath);
   const stat = await fsp.stat(safePath).catch((error: unknown) => {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+    const code = (error as NodeJS.ErrnoException).code;
+    // `ENOTDIR` 表示路径中间某一级是**文件**，目标文件必然不存在——同样交给创建分支
+    // 去报「父目录不合法」。留在这里冒泡的话，错误面板只能显示
+    // `ENOTDIR: not a directory, stat '<完整目标路径>'`，既看不出是哪一级被文件占位，
+    // 也没有任何可操作信息。
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
       return null;
     }
 
@@ -1086,10 +1147,7 @@ export async function executeWorkspaceCreateFile(
   const safePath = assertWritableWorkspacePath(input.path, 'file', sessionId);
   await ensureIgnoreRulesLoadedForPath(safePath);
   const parentPath = resolve(join(safePath, '..'));
-  const parentStat = await fsp.stat(parentPath);
-  if (!parentStat.isDirectory()) {
-    throw new Error(`Parent directory is invalid: ${parentPath}`);
-  }
+  await ensureParentDirectoryForCreate(parentPath);
 
   const handle = await fsp.open(safePath, 'wx');
   try {
@@ -1119,10 +1177,7 @@ export async function executeWorkspaceCreateDirectory(
   const safePath = assertWritableWorkspacePath(input.path, 'directory', sessionId);
   await ensureIgnoreRulesLoadedForPath(safePath);
   const parentPath = resolve(join(safePath, '..'));
-  const parentStat = await fsp.stat(parentPath);
-  if (!parentStat.isDirectory()) {
-    throw new Error(`Parent directory is invalid: ${parentPath}`);
-  }
+  await assertExistingParentDirectory(parentPath);
 
   await fsp.mkdir(safePath);
   return {
@@ -1168,7 +1223,8 @@ export async function executeWorkspaceReviewRevert(
   await assertDirectory(safePath);
   const relativeFilePath = resolveWorkspaceReviewFilePath(safePath, input.filePath);
   const absoluteFilePath = join(safePath, relativeFilePath);
-  if (defaultIgnoreManager.shouldIgnore(absoluteFilePath)) {
+  // 与 review diff 同口径：精确访问单文件用 shouldProtect（跳过 .gitignore）。
+  if (defaultIgnoreManager.shouldProtect(absoluteFilePath)) {
     throw new Error(formatAgentIgnoreDenial('file', absoluteFilePath));
   }
 

@@ -220,6 +220,9 @@ describe('submit_execution_result', () => {
 
     expect(result.ok).toBe(false);
     expect(result.errorCode).toBe('owned-paths-violation');
+    // 消息必须给出「允许的路径」清单与扩权指引：只说越界了哪几个时，模型往往会再猜一次。
+    expect(String(result.message)).toContain('允许的路径：src/auth');
+    expect(String(result.message)).toContain('请求 PM 扩大 ownedPaths');
   });
 
   it('ownedPaths 不应因后缀碰撞误放行', async () => {
@@ -248,6 +251,38 @@ describe('submit_execution_result', () => {
 
     expect(result.ok).toBe(false);
     expect(result.errorCode).toBe('owned-paths-violation');
+  });
+
+  it('taskId 不匹配时消息带上当前任务目标并禁止沿用历史 ID', async () => {
+    seedRunningHandoff({
+      id: 'h-exec-taskid',
+      toSessionId: SESSION_ID,
+      toRoleLayer: 'executor',
+      payload: {
+        goal: '实现登录',
+        taskMarkers: { taskId: 'T005' },
+        ownedPaths: ['src/auth'],
+      },
+    });
+
+    const result = await builtin.invokeInstruction({
+      ctx: { callerLayer: 'executor', sessionId: SESSION_ID, userId: USER_ID },
+      instructionName: 'submit_execution_result',
+      rawArgs: {
+        taskId: 'T001',
+        status: 'completed',
+        changedFiles: ['src/auth/login.ts'],
+        checklist: [{ id: 'AC-001', status: 'pass', evidence: 'x' }],
+        summary: '提交错任务',
+      },
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.errorCode).toBe('task-id-mismatch');
+    // 只报「期望 X 实际 Y」时模型经常再猜一次；goal 能直接暴露「提交的是另一个任务」。
+    expect(String(result.message)).toContain('期望 T005');
+    expect(String(result.message)).toContain('当前任务：实现登录');
+    expect(String(result.message)).toContain('不要沿用历史任务的 ID');
   });
 
   it('status=blocked 时写入 failed 子状态并保留 blockedReason', async () => {

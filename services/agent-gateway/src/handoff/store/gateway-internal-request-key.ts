@@ -26,7 +26,11 @@
  *   - `command:` / `command-card:` / `loop:` / `ulw-verify:` / `permission:` ——
  *     斜杠命令运行、命令卡片、命令循环、ULW 验证与权限兜底键；
  *   - `team-inbound:` / `start-work:` / `workflow-plan:` —— 团队反向消息、start-work
- *     子任务幂等键与工作流计划标签；
+ *     子任务幂等键与工作流计划标签。
+ *     **注意**：`team-inbound:user_input:` 虽然是内部键，但并发闸门把它当 interactive
+ *     （用户真的在团队会话里打字，见 `session/session-run-priority.ts`）。不要为了「让它
+ *     不排队」把这条前缀从这里删掉——本函数还负责回合回退归属、唤醒预算重置与标题守卫，
+ *     删前缀会把这些语义一并改掉；要调并发优先级请改那个收口函数；
  *   - `restore-apply:` / `restore-apply-` / `file-revert-` —— 会话恢复应用与文件回滚键；
  *   - `cron-` —— 计划任务触发的后台运行。
  *

@@ -286,6 +286,32 @@ export async function closeDb(): Promise<void> {
   }
 }
 
+/**
+ * 把老库的三列版 `idx_session_run_events_request_seq` 收敛成四列版（末尾补 `id`）。
+ *
+ * 为什么不能只改那条 `CREATE INDEX IF NOT EXISTS`：同名索引已存在时它是 **no-op**，
+ * 老库会永远停在 `(session_id, client_request_id, seq)`，`ORDER BY seq DESC, id DESC`
+ * 就仍然需要一次临时排序。故必须显式比对列集合再重建。
+ *
+ * 成本：`CREATE INDEX` 在 468 万行级表上是**同步**阻塞的一次性重建（与本仓其它索引
+ * 迁移同性质），只在老库首次升级时发生一次。重建窗口内 `MAX(seq)` 退化为全表扫描，
+ * 但本迁移跑在 `app.listen` 之前，此时没有活跃流。
+ */
+function migrateSessionRunEventRequestSeqIndex(): void {
+  const columns = sqliteAll<{ name: string }>(
+    'PRAGMA index_info(idx_session_run_events_request_seq)',
+  ).map((row) => row.name);
+  // 全新库（上方刚建成四列）或已收敛的库：无需动作。
+  // `columns.length === 0` 覆盖「索引不存在」——此时上方的 CREATE 已经建好。
+  if (columns.length === 0 || columns.includes('id')) {
+    return;
+  }
+  db.exec('DROP INDEX IF EXISTS idx_session_run_events_request_seq');
+  db.exec(
+    'CREATE INDEX IF NOT EXISTS idx_session_run_events_request_seq ON session_run_events(session_id, client_request_id, seq, id)',
+  );
+}
+
 export async function migrate(): Promise<void> {
   migrateMessageLimits(db);
   // 清理记录必须独立于 sessions 的级联，在会话删除提交后继续存在。
@@ -629,15 +655,23 @@ export async function migrate(): Promise<void> {
   //     below lets SQLite satisfy it with an index seek instead of a scan.
   //   - replay / afterSeq reads filter on the same tuple, and
   //     `listRecentSessionRunEventsWithMeta` walks (session_id, id).
+  //
+  // 末列 `id` 让 `ORDER BY seq DESC, id DESC`（取最新事件 / 尾部窗口）完全由
+  // 索引满足。`seq` 在 scope 内由 `MAX(seq)+1` 保证基本唯一，因此补这一列
+  // 不放宽也不收紧任何语义，只是把倒序扫描的临时排序去掉。
   db.exec(
-    'CREATE INDEX IF NOT EXISTS idx_session_run_events_request_seq ON session_run_events(session_id, client_request_id, seq)',
+    'CREATE INDEX IF NOT EXISTS idx_session_run_events_request_seq ON session_run_events(session_id, client_request_id, seq, id)',
   );
   db.exec(
     'CREATE INDEX IF NOT EXISTS idx_session_run_events_session_id ON session_run_events(session_id, id)',
   );
-  db.exec(
-    'CREATE INDEX IF NOT EXISTS idx_session_run_events_request_latest ON session_run_events(session_id, client_request_id, seq DESC, COALESCE(occurred_at_ms, 0) DESC, id DESC)',
-  );
+  // 历史包袱回收：`idx_session_run_events_request_latest` 是
+  // (session_id, client_request_id, seq DESC, COALESCE(occurred_at_ms,0) DESC, id DESC)
+  // 的表达式索引，前两列与上面的复合索引完全重叠，自身却占掉约 14% 的库体积
+  // （参照库实测 232 MB / 126 万行）。它唯一的消费者 `getLatestRequestRunEvent`
+  // 已改为按 (seq DESC, id DESC) 走 `request_seq`，故这里显式删除。
+  db.exec('DROP INDEX IF EXISTS idx_session_run_events_request_latest');
+  migrateSessionRunEventRequestSeqIndex();
 
   db.exec(`
     CREATE TABLE IF NOT EXISTS session_runtime_threads (
@@ -791,6 +825,13 @@ export async function migrate(): Promise<void> {
   // 早期版本建好，CREATE TABLE IF NOT EXISTS 不会再补列。
   ensureColumn('session_composer_queue', 'claimed_by', 'TEXT');
   ensureColumn('session_composer_queue', 'claimed_until', 'INTEGER');
+  // 投递语义（「立刻发送」）：
+  //   - `queued`（默认）：等当前回合结束后按 FIFO 发出，即既有行为；
+  //   - `steering`：在当前回合的**下一个工具调用边界**把这条消息插入对话历史，
+  //     模型在同一回合内就能看到它并调整方向（见 `session/composer-queue-steering.ts`）。
+  // 用 TEXT 而不是布尔列：将来若要加「打断当前回合」之类的第三档语义，不必再改表。
+  // 已存在的行按 default 回填 `queued`，与改动前的行为逐字一致。
+  ensureColumn('session_composer_queue', 'delivery_mode', "TEXT NOT NULL DEFAULT 'queued'");
   db.exec(
     'CREATE INDEX IF NOT EXISTS idx_composer_queue_claim ON session_composer_queue(session_id, claimed_until)',
   );
@@ -1833,6 +1874,58 @@ export async function migrate(): Promise<void> {
   db.exec(
     'CREATE INDEX IF NOT EXISTS idx_sessions_user_updated ON sessions(user_id, updated_at DESC)',
   );
+
+  // ─── 会话列表版本号（供 `/sessions` 的 ETag / 304 条件请求使用）──────────────
+  //
+  // 为什么需要它：侧栏以 `limit=100` 每 30s 轮询 `/sessions`，而该端点对每一行都要做
+  // 运行时对账（同步 SQLite）。绝大多数轮询的结果与上一次完全相同，却没有办法告诉
+  // 客户端「别拉了」。
+  //
+  // 为什么用触发器而不是 `MAX(updated_at)`：`updated_at` 是**秒级**的
+  // （`datetime('now')`）。同一秒内对同一条会话做两次修改时 `MAX(updated_at)` 不变，
+  // 基于它的 ETag 会永久漏掉第二次修改（典型：一轮里 running → paused 连续切换）。
+  // 触发器维护的是**单调递增计数**，任何 `INSERT` / `UPDATE` / `DELETE` 都精确加一，
+  // 不受时间精度影响。
+  //
+  // 为什么不改写入路径：触发器是 SQLite 内建机制，所有既有写路径（stream 的状态回写、
+  // reconcile 批量对账、title/metadata 更新、删除）自动覆盖，无需逐点接入——逐点接入
+  // 必然会漏，而漏掉的那条路径就是「列表永远拿不到 304 或永远拿到过期的 304」。
+  //
+  // 成本：每次 `sessions` 写入多一条同事务内的 `UPDATE`（主键点更新）。而空闲期
+  // **没有任何写入**（reconcile 只在状态真的变化时才写），因此 304 命中率极高。
+  //
+  // 有意不覆盖的部分：响应里的 `fileChangesSummary` 来自 `session_file_diffs` /
+  // `session_snapshots`。回合进行中这两个表会持续新增，但此时前端主要靠 SSE 更新，
+  // 且回合收尾必然回写 `sessions.state_status`（触发 revision 递增），列表会在那一刻
+  // 收敛。把 diff 表也纳入会让「会话在跑」期间几乎每次轮询都命中不了 304，得不偿失。
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS gateway_revisions (
+      name TEXT PRIMARY KEY,
+      revision INTEGER NOT NULL DEFAULT 0
+    )
+  `);
+  db.exec(`INSERT OR IGNORE INTO gateway_revisions (name, revision) VALUES ('sessions', 0)`);
+  db.exec(`
+    CREATE TRIGGER IF NOT EXISTS trg_sessions_revision_insert
+    AFTER INSERT ON sessions
+    BEGIN
+      UPDATE gateway_revisions SET revision = revision + 1 WHERE name = 'sessions';
+    END
+  `);
+  db.exec(`
+    CREATE TRIGGER IF NOT EXISTS trg_sessions_revision_update
+    AFTER UPDATE ON sessions
+    BEGIN
+      UPDATE gateway_revisions SET revision = revision + 1 WHERE name = 'sessions';
+    END
+  `);
+  db.exec(`
+    CREATE TRIGGER IF NOT EXISTS trg_sessions_revision_delete
+    AFTER DELETE ON sessions
+    BEGIN
+      UPDATE gateway_revisions SET revision = revision + 1 WHERE name = 'sessions';
+    END
+  `);
 
   db.exec(`
     CREATE TABLE IF NOT EXISTS team_role_session_instances (

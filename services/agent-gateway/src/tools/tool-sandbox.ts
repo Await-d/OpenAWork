@@ -762,6 +762,13 @@ export class ToolSandbox {
       ? { ...request, toolName: legacyRewrite.toolName, rawInput: legacyRewrite.rawInput }
       : request;
 
+    // 审计 / 排障面板里的工具名必须是「实际执行」的工具名，而不是模型可见的呈报名。
+    // `tool_invoke` 解包后若仍记 `request.toolName`，折叠工具的每次失败都会落进
+    // `tool_invoke` 一个桶，而且与 `input`（解包后的内层参数）错配 —— 排障面板会显示
+    // 「工具 tool_invoke / 输入 {} / 输出 工具 "look_at" 参数校验失败」。
+    // 呈报名仍随 result 返回（`result.toolName = request.toolName`），前端工具卡依赖它。
+    let auditToolName = incomingRequest.toolName;
+
     // `tool_invoke` 解包（对齐参考库在 `execute` 内调用折叠工具的执行形状）：
     // 在最早的可用点把请求替换为**内层工具**，让后续的名称归一 / 静态白名单 /
     // 会话启用 / 插件 hook / 权限阶梯 / 执行全部按内层工具走与直接调用完全相同的
@@ -786,7 +793,7 @@ export class ToolSandbox {
       writeAuditLog({
         sessionId,
         category: 'tool',
-        sourceName: request.toolName,
+        sourceName: auditToolName,
         requestId: request.toolCallId,
         input: request.rawInput,
         output: result.output,
@@ -803,6 +810,7 @@ export class ToolSandbox {
             rawInput: invokeDecision.rawInput,
           }
         : incomingRequest;
+    auditToolName = invokeRequest.toolName;
 
     const dispatchedRequest = dispatchClaudeCodeTool(
       invokeRequest.toolName,
@@ -823,9 +831,9 @@ export class ToolSandbox {
       writeAuditLog({
         sessionId,
         category: 'tool',
-        sourceName: request.toolName,
+        sourceName: auditToolName,
         requestId: request.toolCallId,
-        input: request.rawInput,
+        input: invokeRequest.rawInput,
         output: result.output,
         isError: result.isError ?? false,
         durationMs: result.durationMs ?? null,
@@ -838,6 +846,7 @@ export class ToolSandbox {
       toolName: dispatchedRequest.normalized.canonicalName,
       rawInput: dispatchedRequest.normalized.normalizedFields,
     };
+    auditToolName = normalizedRequest.toolName;
 
     // Flat MCP tools (PR-C) are dynamic — their names are constructed
     // at request time from `(serverId, toolName)` pairs that the gateway
@@ -867,16 +876,16 @@ export class ToolSandbox {
       const result: ToolCallResult = {
         toolCallId: request.toolCallId,
         toolName: request.toolName,
-        output: `Tool "${request.toolName}" is not allowed`,
+        output: `Tool "${auditToolName}" is not allowed`,
         isError: true,
         durationMs: 0,
       };
       writeAuditLog({
         sessionId,
         category: 'tool',
-        sourceName: request.toolName,
+        sourceName: auditToolName,
         requestId: request.toolCallId,
-        input: request.rawInput,
+        input: normalizedRequest.rawInput,
         output: result.output,
         isError: result.isError ?? false,
         durationMs: result.durationMs ?? null,
@@ -897,16 +906,16 @@ export class ToolSandbox {
       const result: ToolCallResult = {
         toolCallId: request.toolCallId,
         toolName: request.toolName,
-        output: `Tool "${request.toolName}" is not enabled for this session`,
+        output: `Tool "${auditToolName}" is not enabled for this session`,
         isError: true,
         durationMs: 0,
       };
       writeAuditLog({
         sessionId,
         category: 'tool',
-        sourceName: request.toolName,
+        sourceName: auditToolName,
         requestId: request.toolCallId,
-        input: request.rawInput,
+        input: normalizedRequest.rawInput,
         output: result.output,
         isError: result.isError ?? false,
         durationMs: result.durationMs ?? null,
@@ -915,6 +924,7 @@ export class ToolSandbox {
     }
 
     const effectiveRequest = await applyToolExecuteBeforeHook(sessionId, normalizedRequest);
+    auditToolName = effectiveRequest.toolName;
 
     if (effectiveRequest.toolName === desktopControlToolDefinition.name) {
       const userId = getSessionOwnerUserId(sessionId);
@@ -932,7 +942,7 @@ export class ToolSandbox {
         writeAuditLog({
           sessionId,
           category: 'tool',
-          sourceName: request.toolName,
+          sourceName: auditToolName,
           requestId: request.toolCallId,
           input: effectiveRequest.rawInput,
           output: result.output,
@@ -961,7 +971,7 @@ export class ToolSandbox {
         writeAuditLog({
           sessionId,
           category: 'tool',
-          sourceName: request.toolName,
+          sourceName: auditToolName,
           requestId: request.toolCallId,
           input: effectiveRequest.rawInput,
           output: result.output,
@@ -991,7 +1001,7 @@ export class ToolSandbox {
         writeAuditLog({
           sessionId,
           category: 'tool',
-          sourceName: request.toolName,
+          sourceName: auditToolName,
           requestId: request.toolCallId,
           input: effectiveRequest.rawInput,
           output: result.output,
@@ -1024,7 +1034,7 @@ export class ToolSandbox {
       writeAuditLog({
         sessionId,
         category: 'tool',
-        sourceName: request.toolName,
+        sourceName: auditToolName,
         requestId: request.toolCallId,
         input: effectiveRequest.rawInput,
         output: result.output,
@@ -1045,7 +1055,7 @@ export class ToolSandbox {
       writeAuditLog({
         sessionId,
         category: 'tool',
-        sourceName: request.toolName,
+        sourceName: auditToolName,
         requestId: request.toolCallId,
         input: effectiveRequest.rawInput,
         output: result.output,
@@ -1072,7 +1082,7 @@ export class ToolSandbox {
       writeAuditLog({
         sessionId,
         category: 'tool',
-        sourceName: request.toolName,
+        sourceName: auditToolName,
         requestId: request.toolCallId,
         input: effectiveRequest.rawInput,
         output: result.output,
@@ -1113,7 +1123,7 @@ export class ToolSandbox {
           writeAuditLog({
             sessionId,
             category: 'tool',
-            sourceName: request.toolName,
+            sourceName: auditToolName,
             requestId: request.toolCallId,
             input: effectiveRequest.rawInput,
             output: result.output,
@@ -1141,7 +1151,7 @@ export class ToolSandbox {
         writeAuditLog({
           sessionId,
           category: 'tool',
-          sourceName: request.toolName,
+          sourceName: auditToolName,
           requestId: request.toolCallId,
           input: effectiveRequest.rawInput,
           output: result.output,
@@ -1170,7 +1180,7 @@ export class ToolSandbox {
       writeAuditLog({
         sessionId,
         category: 'tool',
-        sourceName: request.toolName,
+        sourceName: auditToolName,
         requestId: request.toolCallId,
         input: effectiveRequest.rawInput,
         output: result.output,
@@ -1195,7 +1205,7 @@ export class ToolSandbox {
       writeAuditLog({
         sessionId,
         category: 'tool',
-        sourceName: request.toolName,
+        sourceName: auditToolName,
         requestId: request.toolCallId,
         input: effectiveRequest.rawInput,
         output: result.output,
@@ -1206,6 +1216,9 @@ export class ToolSandbox {
       return result;
     }
 
+    // 兜底计时起点：handler 分支普遍硬编码 `durationMs: 0`，直接采信会让排障包把
+    // 真正跑了数十秒才失败的调用显示成 0ms（与通用执行分支的 `||` 兜底同口径）。
+    const managedStartAt = Date.now();
     const toolPartOwnerUserId = getSessionOwnerUserId(sessionId);
     if (toolPartOwnerUserId) {
       transitionToolToRunning({
@@ -1230,13 +1243,13 @@ export class ToolSandbox {
       writeAuditLog({
         sessionId,
         category: 'tool',
-        sourceName: request.toolName,
+        sourceName: auditToolName,
         requestId: request.toolCallId,
         input: effectiveRequest.rawInput,
         output: gatewayManagedResult.output,
         isError: gatewayManagedResult.isError ?? false,
         pendingInteraction: Boolean(gatewayManagedResult.pendingPermissionRequestId),
-        durationMs: gatewayManagedResult.durationMs ?? null,
+        durationMs: gatewayManagedResult.durationMs || Date.now() - managedStartAt,
       });
       if (permissionState.kind === 'approved' && permissionState.decision === 'once') {
         consumeOncePermission(permissionState.requestId);
@@ -1297,7 +1310,7 @@ export class ToolSandbox {
     writeAuditLog({
       sessionId,
       category: 'tool',
-      sourceName: request.toolName,
+      sourceName: auditToolName,
       requestId: request.toolCallId,
       input: effectiveRequest.rawInput,
       output: result.output,

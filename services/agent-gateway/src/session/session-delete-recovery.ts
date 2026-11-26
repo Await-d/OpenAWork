@@ -78,7 +78,11 @@ export function deleteSessionsWithMalformedRecovery(
     // inserts for the next 30s otherwise.
     for (const { sessionId } of sessions) {
       invalidateSessionOwnerCache(sessionId);
+      // 两个 scope 次序桶：run-events 与 session-entry 各自独立（见
+      // scope-recency-index 的 ScopeRecencyNamespace）。只清一个会留下另一侧的
+      // 陈旧次序，同 id 的会话被重建后会拿到旧次序。
       forgetScopeRecency(sessionId);
+      forgetScopeRecency(sessionId, 'session-entry');
     }
   } catch (error) {
     if (transactionStarted) {
