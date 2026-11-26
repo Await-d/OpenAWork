@@ -7,6 +7,7 @@ import { buildFileDiff, fileDiffSchema } from './file-diff-format.js';
 import {
   formatReadEvidenceMissingMessage,
   hasFileReadEvidence,
+  isReadBeforeEditEnforced,
 } from '../session/session-file-reads.js';
 import { lspManager } from '../lsp/router.js';
 import { getPostWriteDiagnostics, postWriteDiagnosticSchema } from './lsp-tools.js';
@@ -171,7 +172,11 @@ export function createEditTool(
         throw new Error(`File not found: ${safePath}`);
       }
 
-      if (!hasReadEvidenceForPath(sessionId, safePath)) {
+      // 「先读后改」强校验默认**关闭**（见 `session-file-reads.ts` 的
+      // `isReadBeforeEditEnforced`），需要时用 `OPENAWORK_ENABLE_READ_BEFORE_EDIT=1` 恢复。
+      // 放开不损失安全性：下面的替换基于刚读到的 `currentContent`，`oldString` 匹配
+      // 不上会直接报错并提示去读；工作区边界 / `.agentignore` / 写入前备份均不受影响。
+      if (isReadBeforeEditEnforced() && !hasReadEvidenceForPath(sessionId, safePath)) {
         throw new Error(formatReadEvidenceMissingMessage(safePath));
       }
 

@@ -179,6 +179,7 @@ describe('tool-sandbox 会话权限阶梯（permissionMode / yoloMode）', () =>
 
   afterEach(() => {
     vi.clearAllMocks();
+    vi.unstubAllEnvs();
     rmSync(TEST_WORKSPACE, { recursive: true, force: true });
   });
 
@@ -238,15 +239,7 @@ describe('tool-sandbox 会话权限阶梯（permissionMode / yoloMode）', () =>
     const targetPath = join(TEST_WORKSPACE, 'auto-edit-multi.txt');
     writeFileSync(targetPath, 'alpha beta\n', 'utf8');
 
-    // multi_edit 现在要求先 read（与 edit / 远程 multi_edit 对齐）。沙箱审计
-    // 写入在测试里是 no-op（sqliteRunMock），所以直接给证据查询喂一条匹配的
-    // read 审计行，保持本用例聚焦在权限档位语义上。
-    mocks.sqliteAllMock.mockReturnValueOnce([
-      {
-        input_json: JSON.stringify({ path: targetPath }),
-        output_json: null,
-      },
-    ]);
+    // 「先读后改」强校验默认关闭，无需预置 read 证据；本用例聚焦权限档位语义。
 
     const result = await createDefaultSandbox().execute(
       {
@@ -268,7 +261,7 @@ describe('tool-sandbox 会话权限阶梯（permissionMode / yoloMode）', () =>
     expect(permissionInsertParams()).toBeUndefined();
   });
 
-  it('multi_edit 未读先改时拒绝并提示先读文件', async () => {
+  it('multi_edit 未读先改默认放行（「先读后改」校验已放开）', async () => {
     mocks.metadataJson = JSON.stringify({
       permissionMode: 'auto-edit',
       workingDirectory: TEST_WORKSPACE,
@@ -288,6 +281,34 @@ describe('tool-sandbox 会话权限阶梯（permissionMode / yoloMode）', () =>
       new AbortController().signal,
       'session-unread-multi',
       executionContext('req-unread-multi'),
+    );
+
+    // 不再要求本会话先 read 过该文件；替换仍基于现读内容，oldString 匹配不上才会报错。
+    expect(result.isError).toBe(false);
+    expect(readFileSync(targetPath, 'utf8')).toBe('gamma beta\n');
+  });
+
+  it('OPENAWORK_ENABLE_READ_BEFORE_EDIT=1 时 multi_edit 未读先改仍被拒绝', async () => {
+    vi.stubEnv('OPENAWORK_ENABLE_READ_BEFORE_EDIT', '1');
+    mocks.metadataJson = JSON.stringify({
+      permissionMode: 'auto-edit',
+      workingDirectory: TEST_WORKSPACE,
+    });
+    const targetPath = join(TEST_WORKSPACE, 'unread-multi-enforced.txt');
+    writeFileSync(targetPath, 'alpha beta\n', 'utf8');
+
+    const result = await createDefaultSandbox().execute(
+      {
+        toolCallId: 'call-unread-multi-enforced',
+        toolName: 'multi_edit',
+        rawInput: {
+          filePath: targetPath,
+          edits: [{ oldString: 'alpha', newString: 'gamma' }],
+        },
+      },
+      new AbortController().signal,
+      'session-unread-multi-enforced',
+      executionContext('req-unread-multi-enforced'),
     );
 
     expect(result.isError).toBe(true);

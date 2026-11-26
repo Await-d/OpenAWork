@@ -10,6 +10,10 @@
  * 现在改为专用表精确记账：`read` 成功后 upsert，编辑前按 `(session, path)` 精确查。
  * `audit_logs` 仍保留为**旧会话兜底**——升级前读过的文件没有本表记录，不能让
  * 升级本身制造一次「所有文件都要重读」的回归。
+ *
+ * **这条校验现在默认不生效**（放开）：强制入口全部收口到 `isReadBeforeEditEnforced()`，
+ * 只有显式设 `OPENAWORK_ENABLE_READ_BEFORE_EDIT=1` 才启用。记账与查询本身保留——
+ * 它们仍是「模型是否读过这个文件」的可用证据，取消强制不等于要把证据一起删掉。
  */
 import { sqliteAll, sqliteRun } from '../infra/db.js';
 import { logGatewayWarn } from '../infra/gateway-logger.js';
@@ -135,7 +139,31 @@ function hasLegacyAuditRead(sessionId: string, filePath: string): boolean {
 }
 
 /**
- * 「缺少 read 证据」的统一错误文案。
+ * 「先读后改」强校验的总开关。
+ *
+ * **默认关闭**：`edit` / `multi_edit` / 远程 `edit` 不再要求本会话先 `read` 过目标文件。
+ *
+ * 关掉不等于失去保护：三处替换都在各自的 `execute` 里**现读当前内容**再匹配 `oldString`，
+ * 匹配不上就报错（`EDIT_ERROR_RECOVERY_SUFFIX` 会提示立刻去读），所以放开只放宽了
+ * 「模型必须先读一遍」这条纪律约束，不会让改动落到错误内容上。真正不可省的是读证据
+ * 之外的三件事：工作区边界校验、`.agentignore` 保护、写入前的备份。
+ *
+ * 历史动机（保留强校验时仍然有效）：`read` 被工作区边界 / 权限配置挡住时，先前这条
+ * 前置条件**永远无法满足**，同一个文件会被反复拒绝且提示只写「先读」，掩盖了真正的
+ * 拒绝原因（读不到 ≠ 没读过）。默认关闭即为此。
+ *
+ * 恢复强校验：`OPENAWORK_ENABLE_READ_BEFORE_EDIT=1`（口径同
+ * `OPENAWORK_ENABLE_SESSION_MEMORY_EXTRACTION`：默认关、显式开）。
+ */
+export function isReadBeforeEditEnforced(): boolean {
+  const raw = globalThis.process?.env?.['OPENAWORK_ENABLE_READ_BEFORE_EDIT'];
+  if (typeof raw !== 'string') return false;
+  const normalized = raw.trim().toLowerCase();
+  return normalized === '1' || normalized === 'true' || normalized === 'yes';
+}
+
+/**
+ * 「缺少 read 证据」的统一错误文案（仅在 `isReadBeforeEditEnforced()` 为真时使用）。
  *
  * 必须点名**只有 `read` 工具**才算证据：模型经常用 grep / sed / bash 看过内容就直接
  * edit，然后反复撞这条错误（2026-11-25 排障：单次排障包里 8 条 `must read`）。

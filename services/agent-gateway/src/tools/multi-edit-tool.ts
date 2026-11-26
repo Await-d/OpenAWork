@@ -23,7 +23,10 @@ import {
 } from './edit-replacers.js';
 import { formatFileAfterWrite } from './post-write-formatter.js';
 import { hasReadEvidenceForPath } from './edit-tools.js';
-import { formatReadEvidenceMissingMessage } from '../session/session-file-reads.js';
+import {
+  formatReadEvidenceMissingMessage,
+  isReadBeforeEditEnforced,
+} from '../session/session-file-reads.js';
 import {
   assertRegularFileIfExists,
   assertSessionWorkspacePath,
@@ -110,7 +113,10 @@ export function createMultiEditTool(
         throw error;
       }
 
-      if (!hasReadEvidenceForPath(sessionId, safePath)) {
+      // 「先读后改」强校验默认**关闭**（见 `session-file-reads.ts` 的
+      // `isReadBeforeEditEnforced`），需要时用 `OPENAWORK_ENABLE_READ_BEFORE_EDIT=1` 恢复。
+      // 与 `edit` 同口径：替换基于刚读到的 `currentContent`，匹配不上会报错。
+      if (isReadBeforeEditEnforced() && !hasReadEvidenceForPath(sessionId, safePath)) {
         throw new Error(formatReadEvidenceMissingMessage(safePath));
       }
 

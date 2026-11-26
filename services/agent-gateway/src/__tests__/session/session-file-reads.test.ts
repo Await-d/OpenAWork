@@ -1,7 +1,8 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { closeDb, connectDb, migrate, sqliteAll, sqliteRun } from '../../infra/db.js';
 import {
   hasFileReadEvidence,
+  isReadBeforeEditEnforced,
   recordFileRead,
   recordFileReadFromToolOutput,
 } from '../../session/session-file-reads.js';
@@ -156,5 +157,31 @@ describe('recordFileReadFromToolOutput：从 read 输出取归一化路径', () 
 
     expect(hasFileReadEvidence(SESSION_ID, 'plain text')).toBe(false);
     expect(hasFileReadEvidence(SESSION_ID, '/repo/src/x.ts')).toBe(false);
+  });
+});
+
+describe('isReadBeforeEditEnforced：默认放行，显式开启才强制先读', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it('未设 / 空串 / 0 / 其他值一律不强制', () => {
+    expect(isReadBeforeEditEnforced()).toBe(false);
+
+    vi.stubEnv('OPENAWORK_ENABLE_READ_BEFORE_EDIT', '');
+    expect(isReadBeforeEditEnforced()).toBe(false);
+
+    vi.stubEnv('OPENAWORK_ENABLE_READ_BEFORE_EDIT', '0');
+    expect(isReadBeforeEditEnforced()).toBe(false);
+
+    vi.stubEnv('OPENAWORK_ENABLE_READ_BEFORE_EDIT', 'off');
+    expect(isReadBeforeEditEnforced()).toBe(false);
+  });
+
+  it('1 / true / yes（大小写与前后空格不敏感）开启强制', () => {
+    for (const raw of ['1', 'true', 'TRUE', ' yes ']) {
+      vi.stubEnv('OPENAWORK_ENABLE_READ_BEFORE_EDIT', raw);
+      expect(isReadBeforeEditEnforced()).toBe(true);
+    }
   });
 });

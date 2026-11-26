@@ -860,6 +860,9 @@ export async function migrate(): Promise<void> {
   // 于是「读过 → 跑了几十次工具 → 回来编辑」必然误报 `You must read file`。
   // 改为专用表精确记账：read 成功即 upsert，编辑前按 (session, path) 精确查；
   // `audit_logs` 仍作为升级前旧会话的兜底证据（见 session-file-reads.ts）。
+  // 2026-11-26 起这道强制校验**默认关闭**（`OPENAWORK_ENABLE_READ_BEFORE_EDIT=1`
+  // 才恢复）：表与记账保留为可用证据，但不再阻断编辑——`read` 被工作区边界挡住时
+  // 该前置条件永远无法满足，只会把真正的拒绝原因埋掉。
   db.exec(`
     CREATE TABLE IF NOT EXISTS session_file_reads (
       session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
