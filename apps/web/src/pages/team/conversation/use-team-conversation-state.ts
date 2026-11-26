@@ -47,6 +47,7 @@ import { useStaleRunningResync } from '../../../components/conversation-runtime/
 import { usePageActivation } from '../../../components/common/routing/CachedRouteOutlet.js';
 import { createSessionsClient } from '@openAwork/web-client';
 import { toast } from '../../../components/common/feedback/ToastNotification.js';
+import { useTeamComposerDraft } from './use-team-composer-draft.js';
 import { useTeamConversationProviders } from './use-team-conversation-state-providers.js';
 import { useTeamConversationSnapshot } from './use-team-conversation-state-snapshot.js';
 import { useTeamConversationStreaming } from './use-team-conversation-state-streaming.js';
@@ -141,7 +142,9 @@ export function useTeamConversationState(
   });
 
   // ─── composer ─────────────────────────────────────────────────────
-  const [input, setInput] = useState('');
+  // 草稿按会话缓存：对话视图按 `key={sessionId}` 挂载，纯 `useState('')` 会让
+  // 切会话（含「回到接待」）把用户打了一半的需求静默清掉。
+  const { input, setInput } = useTeamComposerDraft(sessionId);
 
   // ─── 模型 + 设置 ──────────────────────────────────────────────────
   // team 端保留 provider / model 与模型思考等级；dialogueMode / yoloMode /
