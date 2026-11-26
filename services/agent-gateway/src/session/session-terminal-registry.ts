@@ -170,6 +170,62 @@ interface LiveTerminalState {
 const liveTerminals = new Map<string, LiveTerminalState>();
 
 /**
+ * 已结束终端的回放缓存。
+ *
+ * `markTerminalExited` 会把状态从 `liveTerminals` 摘掉（避免内存泄漏），但两类场景
+ * 仍需要「退出前的输出」：① 用户在历史里重新打开一个已结束的终端；② 对已结束终端
+ * 做原地重启（`reopenTerminal`）——重启后同一个 terminalId 上的历史回放必须还在，
+ * 否则一重启就只剩 8KB 的 `output_tail`。
+ *
+ * 容量双闸：条数上限 `RETAINED_SNAPSHOT_MAX_COUNT`、总字节上限
+ * `RETAINED_SNAPSHOT_MAX_BYTES`，都按插入顺序淘汰最旧的一条。`ring` 的 chunk 引用
+ * 直接共享（Buffer 写入后不可变，只 push 新块），因此这里不会真的复制 512KB。
+ */
+const RETAINED_SNAPSHOT_MAX_COUNT = 50;
+const RETAINED_SNAPSHOT_MAX_BYTES = 8 * 1024 * 1024;
+
+interface RetainedSnapshot {
+  ring: ByteChunkBuffer;
+  tail: ByteChunkBuffer;
+  totalBytes: number;
+}
+
+const retainedSnapshots = new Map<string, RetainedSnapshot>();
+
+function cloneByteChunkBuffer(source: ByteChunkBuffer): ByteChunkBuffer {
+  return { chunks: [...source.chunks], bytes: source.bytes };
+}
+
+/** 用持久化的 `output_tail` 给回放缓冲做种（跨网关重启后进程内 ring 已丢失）。 */
+function seedByteChunkBufferFromText(text: string): ByteChunkBuffer {
+  const buf = Buffer.from(text, 'utf-8');
+  return { chunks: buf.length > 0 ? [buf] : [], bytes: buf.length };
+}
+
+/** 把退出终端的回放缓冲转存到有界缓存里（超出容量按插入顺序淘汰最旧项）。 */
+function retainFinalSnapshot(terminalId: string, state: LiveTerminalState): void {
+  retainedSnapshots.delete(terminalId);
+  retainedSnapshots.set(terminalId, {
+    ring: cloneByteChunkBuffer(state.ring),
+    tail: cloneByteChunkBuffer(state.tail),
+    totalBytes: state.totalBytes,
+  });
+  while (retainedSnapshots.size > RETAINED_SNAPSHOT_MAX_COUNT) {
+    const oldest = retainedSnapshots.keys().next();
+    if (oldest.done) break;
+    retainedSnapshots.delete(oldest.value);
+  }
+  let retainedBytes = 0;
+  for (const entry of retainedSnapshots.values()) retainedBytes += entry.ring.bytes;
+  while (retainedBytes > RETAINED_SNAPSHOT_MAX_BYTES && retainedSnapshots.size > 1) {
+    const oldest = retainedSnapshots.keys().next();
+    if (oldest.done) break;
+    retainedBytes -= retainedSnapshots.get(oldest.value)?.ring.bytes ?? 0;
+    retainedSnapshots.delete(oldest.value);
+  }
+}
+
+/**
  * One synchronously-dispatched output chunk on the low-latency branch.
  * `seq`/`outputBytesTotal` are `state.totalBytes` after this delta was
  * appended — the exact same cursor the throttled `terminal_output` RunEvent
@@ -667,11 +723,21 @@ export function getTerminalOutputSnapshot(
   terminalId: string,
 ): { seq: number; data: string; outputBytesTotal: number } | null {
   const state = liveTerminals.get(terminalId);
-  if (!state) return null;
+  if (state) {
+    return {
+      seq: state.totalBytes,
+      data: byteChunkText(state.ring),
+      outputBytesTotal: state.totalBytes,
+    };
+  }
+  // 已结束终端：回放缓存里仍留着退出前的 ring（见 `retainedSnapshots`）。
+  // 缓存已被淘汰时返回 null，路由层回落到持久化的 `outputTail`。
+  const retained = retainedSnapshots.get(terminalId);
+  if (!retained) return null;
   return {
-    seq: state.totalBytes,
-    data: byteChunkText(state.ring),
-    outputBytesTotal: state.totalBytes,
+    seq: retained.totalBytes,
+    data: byteChunkText(retained.ring),
+    outputBytesTotal: retained.totalBytes,
   };
 }
 
@@ -737,6 +803,9 @@ export function markTerminalExited(input: MarkTerminalExitedInput): void {
       state.trailingTimer = null;
     }
     state.pendingDelta = '';
+    // 退出前把回放缓冲转存到有界缓存：已结束终端被重新打开 / 原地重启时
+    // 仍要能回放完整历史（见 `retainedSnapshots` 的注释）。
+    retainFinalSnapshot(input.terminalId, state);
     // Keep the entry in liveTerminals for one tick so a late
     // appendTerminalOutput from spawnAndCollect drains as a no-op.
     setImmediate(() => liveTerminals.delete(input.terminalId));
@@ -855,6 +924,110 @@ export function getTerminal(terminalId: string, userId: string): SessionTerminal
     outputBytesTotal: Math.max(record.outputBytesTotal, state.totalBytes),
     outputTail: byteChunkText(state.tail) || record.outputTail,
   };
+}
+
+export type ReopenTerminalError =
+  'terminal_not_found' | 'terminal_running' | 'terminal_not_reopenable';
+
+export interface ReopenTerminalInput {
+  terminalId: string;
+  userId: string;
+  /** 新进程的控制器：killTerminal() 仍需能打断重启后的进程。 */
+  abortController?: AbortController;
+}
+
+export interface ReopenTerminalResult {
+  ok: boolean;
+  error?: ReopenTerminalError;
+  record?: SessionTerminalRecord;
+}
+
+/**
+ * 把一个**已结束**的持久终端原地重开：同一 terminalId 改回 `running`，
+ * 输出回放缓冲（`retainedSnapshots`）接续给新 state，`started_at` 保持不变。
+ *
+ * 调用方（`restartPersistentTerminal`）负责真正起进程；本函数只做状态与回放
+ * 缓冲的交接，因此「状态回 running」与「首块新输出」之间的窗口会丢极少量输出 ——
+ * 与新建终端时 `registerTerminal` 先于首块输出属同一类边界。
+ *
+ * 拒绝的两类：行不存在（terminal_not_found）；仍在运行的终端
+ * （terminal_running —— 必须先 kill / close 再重启，避免误杀活进程）。
+ */
+export function reopenTerminal(input: ReopenTerminalInput): ReopenTerminalResult {
+  const row = sqliteGet<SessionTerminalRow>(
+    'SELECT * FROM session_terminals WHERE terminal_id = ? AND user_id = ?',
+    [input.terminalId, input.userId],
+  );
+  if (!row) return { ok: false, error: 'terminal_not_found' };
+  const status = row.status as SessionTerminalStatus;
+  const live = liveTerminals.get(input.terminalId);
+  if ((live !== undefined && !live.closed) || !isTerminalClosed(status)) {
+    return { ok: false, error: 'terminal_running' };
+  }
+  if (row.kind !== 'foreground' || status === 'tmux-killed') {
+    return { ok: false, error: 'terminal_not_reopenable' };
+  }
+
+  const retained = retainedSnapshots.get(input.terminalId);
+  const now = Date.now();
+  sqliteRun(
+    `UPDATE session_terminals
+        SET status = 'running', exit_code = NULL, ended_at_ms = NULL,
+            last_activity_ms = ?, pid = NULL
+      WHERE terminal_id = ? AND user_id = ?`,
+    [now, input.terminalId, input.userId],
+  );
+
+  const state: LiveTerminalState = {
+    ...(input.abortController ? { abortController: input.abortController } : {}),
+    sessionId: row.session_id,
+    ...(row.client_request_id ? { clientRequestId: row.client_request_id } : {}),
+    // 历史字节数继续沿用：seq 保持单调，重连时的增量去重不会把旧内容当新输出。
+    lastEmitMs: now,
+    lastEmittedBytes: retained?.totalBytes ?? row.output_bytes_total,
+    pendingDelta: '',
+    totalBytes: retained?.totalBytes ?? row.output_bytes_total,
+    lastCumulativeText: '',
+    pendingPersist: false,
+    // 跨网关重启（`stale`）时进程内 ring 已随内存丢失，用持久化的 `output_tail`
+    // 做种，至少能回放最后 8KB；否则重启后屏幕会是全空。
+    ring: retained
+      ? cloneByteChunkBuffer(retained.ring)
+      : seedByteChunkBufferFromText(row.output_tail),
+    tail: retained
+      ? cloneByteChunkBuffer(retained.tail)
+      : seedByteChunkBufferFromText(row.output_tail),
+    trailingTimer: null,
+    closed: false,
+  };
+  liveTerminals.set(input.terminalId, state);
+  retainedSnapshots.delete(input.terminalId);
+
+  const record = rowToRecord({
+    ...row,
+    status: 'running',
+    exit_code: null,
+    ended_at_ms: null,
+    last_activity_ms: now,
+    pid: null,
+  });
+
+  const startedChunk: StreamTerminalStartedChunk = {
+    type: 'terminal_started',
+    terminalId: input.terminalId,
+    sessionId: row.session_id,
+    toolName: row.tool_name,
+    kind: row.kind,
+    command: row.command,
+    ...(row.description ? { description: row.description } : {}),
+    cwd: row.cwd,
+    startedAtMs: row.started_at_ms,
+    ...(row.client_request_id ? { clientRequestId: row.client_request_id } : {}),
+    occurredAt: now,
+  };
+  emitRunEvent(row.session_id, row.client_request_id ?? undefined, startedChunk);
+
+  return { ok: true, record };
 }
 
 export interface KillTerminalResult {
@@ -982,8 +1155,10 @@ export function deleteTerminalRecord(input: { terminalId: string; userId: string
     input.userId,
   ]);
   // The row is gone, so no further output will be produced — release any
-  // low-latency subscribers that outlived the teardown.
+  // low-latency subscribers that outlived the teardown, and drop the retained
+  // replay buffer（已删除的终端不该继续占着 512KB 内存）。
   clearImmediateOutputListeners(input.terminalId);
+  retainedSnapshots.delete(input.terminalId);
   return { found: true, deleted: true, refusedRunning: false };
 }
 
@@ -1015,11 +1190,17 @@ export function __resetSessionTerminalsForTest(): void {
   }
   liveTerminals.clear();
   immediateOutputListeners.clear();
+  retainedSnapshots.clear();
   try {
     sqliteRun('DELETE FROM session_terminals');
   } catch {
     /* DB not initialized — ignore for unit tests that mock sqlite. */
   }
+}
+
+/** Test hook — 模拟「网关重启后进程内回放缓存为空」，用于覆盖 `stale` 做种路径。 */
+export function __clearRetainedSnapshotsForTest(): void {
+  retainedSnapshots.clear();
 }
 
 /** Test hook — exposes the in-memory map size. */

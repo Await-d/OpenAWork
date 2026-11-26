@@ -30,6 +30,7 @@ import {
   enqueueComposerQueueItem,
   listComposerQueueItems,
   removeComposerQueueItem,
+  setComposerQueueItemDeliveryMode,
 } from '../../session/composer-queue-store.js';
 import {
   buildPendingNotificationSnapshot,
@@ -585,5 +586,37 @@ describe('队首阻塞提醒（composer_queue_blocked）', () => {
     reconcileActionableNotifications(OWNER_ID);
 
     expect(notificationStatusOf('notif-permission-gone')).toBe('expired');
+  });
+});
+
+describe('「立刻发送」条目的消费优先级', () => {
+  it('队首是普通排队、它后面有 steering 时，优先消费 steering', () => {
+    enqueue({ enqueuedAt: 1, itemId: 'queued-head', text: '普通排队' });
+    enqueue({ enqueuedAt: 2, itemId: 'steer-later', text: '立刻发送' });
+    setComposerQueueItemDeliveryMode({
+      deliveryMode: 'steering',
+      itemId: 'steer-later',
+      sessionId: SESSION_ID,
+      userId: OWNER_ID,
+    });
+
+    const task = takeComposerQueueAutoRun({ sessionId: SESSION_ID, userId: OWNER_ID });
+
+    // 会话空闲时没有「下一个工具边界」可等，立刻发送必须由 drain 直接起一轮；
+    // 若这里仍按 FIFO 只取队首，用户点了 ↑ 却要等前面那条先发完才轮到它。
+    expect(task?.clientRequestId).toBe('steer-later');
+    // 普通条目仍在队列里，位置不变。
+    expect(
+      listComposerQueueItems({ sessionId: SESSION_ID, userId: OWNER_ID }).map((item) => item.id),
+    ).toEqual(['queued-head']);
+  });
+
+  it('没有 steering 条目时仍按 FIFO 消费队首', () => {
+    enqueue({ enqueuedAt: 1, itemId: 'first', text: '第一条' });
+    enqueue({ enqueuedAt: 2, itemId: 'second', text: '第二条' });
+
+    const task = takeComposerQueueAutoRun({ sessionId: SESSION_ID, userId: OWNER_ID });
+
+    expect(task?.clientRequestId).toBe('first');
   });
 });

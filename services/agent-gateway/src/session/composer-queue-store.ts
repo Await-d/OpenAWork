@@ -42,8 +42,24 @@ export interface ComposerQueueAttachment {
   type: 'audio' | 'file' | 'image' | 'video';
 }
 
+/**
+ * 队列条目的投递语义。
+ *
+ * - `queued`（默认）：等当前回合结束后按 FIFO 发出，即既有行为；
+ * - `steering`：**立刻发送**——在会话正在跑时，于当前回合的**下一个工具调用边界**
+ *   把这条消息插进对话历史，模型在同一回合内就能读到它并调整方向（见
+ *   `composer-queue-steering.ts`）。会话空闲时它等价于「马上发这一条」，优先于
+ *   队列里的其它条目。
+ */
+export type ComposerQueueDeliveryMode = 'queued' | 'steering';
+
 export interface ComposerQueueItem {
   attachmentItems: ComposerQueueAttachment[];
+  /**
+   * 投递语义。缺省视为 `queued`：旧行（该列尚未存在的历史数据）与旧客户端
+   * 都按既有「排队等空闲」路径处理。
+   */
+  deliveryMode: ComposerQueueDeliveryMode;
   enqueuedAt: number;
   id: string;
   requiresAttachmentRebind: boolean;
@@ -52,10 +68,16 @@ export interface ComposerQueueItem {
 
 interface ComposerQueueRow {
   attachment_items_json: string;
+  delivery_mode: string | null;
   enqueued_at: number;
   id: string;
   requires_attachment_rebind: number;
   text: string;
+}
+
+/** 把库里的原始字符串收敛成封闭枚举，脏值一律按 `queued` 处理。 */
+function normalizeDeliveryMode(value: string | null): ComposerQueueDeliveryMode {
+  return value === 'steering' ? 'steering' : 'queued';
 }
 
 /** 单条队列消息的文本长度上限——与前端输入框的实际上限同量级，防止单行塞爆库。 */
@@ -115,6 +137,7 @@ function parseAttachmentItems(raw: string): ComposerQueueAttachment[] {
 function toComposerQueueItem(row: ComposerQueueRow): ComposerQueueItem {
   return {
     attachmentItems: parseAttachmentItems(row.attachment_items_json),
+    deliveryMode: normalizeDeliveryMode(row.delivery_mode),
     enqueuedAt: row.enqueued_at,
     id: row.id,
     requiresAttachmentRebind: row.requires_attachment_rebind === 1,
@@ -133,7 +156,7 @@ export function listComposerQueueItems(input: {
   userId: string;
 }): ComposerQueueItem[] {
   const rows = sqliteAll<ComposerQueueRow>(
-    `SELECT id, text, attachment_items_json, requires_attachment_rebind, enqueued_at
+    `SELECT id, text, attachment_items_json, requires_attachment_rebind, enqueued_at, delivery_mode
        FROM session_composer_queue
       WHERE session_id = ? AND user_id = ?
       ORDER BY enqueued_at ASC, rowid ASC`,
@@ -160,7 +183,7 @@ export function enqueueComposerQueueItem(input: {
 }): { created: boolean; item: ComposerQueueItem } {
   const attachmentItems = input.attachmentItems.slice(0, COMPOSER_QUEUE_ATTACHMENT_MAX_COUNT);
   const existing = sqliteGet<ComposerQueueRow>(
-    `SELECT id, text, attachment_items_json, requires_attachment_rebind, enqueued_at
+    `SELECT id, text, attachment_items_json, requires_attachment_rebind, enqueued_at, delivery_mode
        FROM session_composer_queue
       WHERE id = ? AND session_id = ? AND user_id = ?
       LIMIT 1`,
@@ -172,8 +195,8 @@ export function enqueueComposerQueueItem(input: {
 
   sqliteRun(
     `INSERT INTO session_composer_queue
-       (id, session_id, user_id, text, attachment_items_json, requires_attachment_rebind, enqueued_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?)
+       (id, session_id, user_id, text, attachment_items_json, requires_attachment_rebind, enqueued_at, delivery_mode)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(id) DO NOTHING`,
     [
       input.itemId,
@@ -183,13 +206,16 @@ export function enqueueComposerQueueItem(input: {
       JSON.stringify(attachmentItems),
       input.requiresAttachmentRebind ? 1 : 0,
       input.enqueuedAt,
+      // 入队一律以 `queued` 起步：`steering` 是用户在面板上显式点「立刻发送」才设的
+      // 一次性意图，不随入队参数传递（重试 / 双标签页写入不会把它卷回来）。
+      'queued',
     ],
   );
 
   // 以 `created` 表达「本次是否真新建」：ON CONFLICT 命中时回读既有行，
   // 让调用方拿到的是库里的权威内容而非本次提交的入参。
   const persisted = sqliteGet<ComposerQueueRow>(
-    `SELECT id, text, attachment_items_json, requires_attachment_rebind, enqueued_at
+    `SELECT id, text, attachment_items_json, requires_attachment_rebind, enqueued_at, delivery_mode
        FROM session_composer_queue
       WHERE id = ? LIMIT 1`,
     [input.itemId],
@@ -201,6 +227,7 @@ export function enqueueComposerQueueItem(input: {
       created: true,
       item: {
         attachmentItems,
+        deliveryMode: 'queued',
         enqueuedAt: input.enqueuedAt,
         id: input.itemId,
         requiresAttachmentRebind: input.requiresAttachmentRebind,
@@ -218,7 +245,7 @@ export function getComposerQueueItem(input: {
   userId: string;
 }): ComposerQueueItem | null {
   const row = sqliteGet<ComposerQueueRow>(
-    `SELECT id, text, attachment_items_json, requires_attachment_rebind, enqueued_at
+    `SELECT id, text, attachment_items_json, requires_attachment_rebind, enqueued_at, delivery_mode
        FROM session_composer_queue
       WHERE id = ? AND session_id = ? AND user_id = ?
       LIMIT 1`,
@@ -263,6 +290,60 @@ export function updateComposerQueueItemAttachments(input: {
     ],
   );
   return { ...existing, attachmentItems, requiresAttachmentRebind };
+}
+
+/**
+ * 设置一条待发消息的投递语义（「立刻发送」/ 改回排队）。
+ *
+ * 只动 `delivery_mode` 一列：文本、附件、入队时间与 claim 租约全部不受影响。刻意**不动**
+ * 入队时间——`steering` 条目的优先级由语义本身表达，不靠把它伪装成刚入队（否则用户
+ * 连点两次会打乱同一会话里多条 steering 的相对顺序）。
+ *
+ * 条目不存在（已被消费 / 移出）时返回 null，路由据此回 404；调用方不应把它当成失败重试。
+ */
+export function setComposerQueueItemDeliveryMode(input: {
+  deliveryMode: ComposerQueueDeliveryMode;
+  itemId: string;
+  sessionId: string;
+  userId: string;
+}): ComposerQueueItem | null {
+  const existing = getComposerQueueItem(input);
+  if (!existing) {
+    return null;
+  }
+  if (existing.deliveryMode === input.deliveryMode) {
+    // 幂等：重复点击同一状态不产生写入，也就不产生额外的行变化事件。
+    return existing;
+  }
+  sqliteRun(
+    `UPDATE session_composer_queue
+        SET delivery_mode = ?
+      WHERE id = ? AND session_id = ? AND user_id = ?`,
+    [input.deliveryMode, input.itemId, input.sessionId, input.userId],
+  );
+  return { ...existing, deliveryMode: input.deliveryMode };
+}
+
+/**
+ * 列出某会话里所有「立刻发送」条目（按入队时间升序）。
+ *
+ * 面向回合内插入：它**不看 FIFO 位置**——`steering` 是用户显式表达的「插话」意图，
+ * 不应被前面排队的普通条目挡住。这与 `takeComposerQueueAutoRun` 的「只消费队首」
+ * 不矛盾：后者服务于回合结束后的 FIFO 消费，两者不会在同一时刻竞争（回合内 vs
+ * 回合收尾）。多条 steering 之间仍按入队顺序，先排的先插，避免用户看到次序颠倒。
+ */
+export function listComposerQueueSteeringItems(input: {
+  sessionId: string;
+  userId: string;
+}): ComposerQueueItem[] {
+  const rows = sqliteAll<ComposerQueueRow>(
+    `SELECT id, text, attachment_items_json, requires_attachment_rebind, enqueued_at, delivery_mode
+       FROM session_composer_queue
+      WHERE session_id = ? AND user_id = ? AND delivery_mode = 'steering'
+      ORDER BY enqueued_at ASC, rowid ASC`,
+    [input.sessionId, input.userId],
+  );
+  return rows.map(toComposerQueueItem);
 }
 
 /** 移除单条待发消息（移出队列 / 恢复回输入框）。返回是否确实删掉了行。 */

@@ -29,7 +29,10 @@ import { ApiError } from '../infra/error-response.js';
 import { parseBody, parseParams } from '../infra/parse-request.js';
 import { startRequestWorkflow } from '../runtime/request-workflow.js';
 import { purgeComposerQueueAttachments } from '../session/composer-queue-artifact-purge.js';
-import { syncComposerQueueBlockedNotification } from '../session/composer-queue-auto-run.js';
+import {
+  scheduleComposerQueueAutoRun,
+  syncComposerQueueBlockedNotification,
+} from '../session/composer-queue-auto-run.js';
 import { getAnyInFlightStreamRequestForSession } from './stream-cancellation.js';
 import {
   claimComposerQueueItem,
@@ -43,6 +46,7 @@ import {
   listComposerQueueItems,
   releaseComposerQueueItem,
   removeComposerQueueItem,
+  setComposerQueueItemDeliveryMode,
   updateComposerQueueItemAttachments,
   type ComposerQueueAttachment,
   type ComposerQueueItem,
@@ -115,6 +119,17 @@ const updateAttachmentsBodySchema = z.object({
 });
 
 /**
+ * 投递语义的请求体。
+ *
+ * 只接受两档：`queued`（排队等空闲）与 `steering`（下一步立刻发送）。刻意不做
+ * 「打断当前回合」的第三档——那会在用户没预期的情况下丢弃已完成的工作，需要单独的
+ * 确认交互，不属于这条路由的语义。
+ */
+const updateDeliveryBodySchema = z.object({
+  deliveryMode: z.enum(['queued', 'steering']),
+});
+
+/**
  * 校验会话归属。返回 false 时调用方一律 404。
  *
  * 队列表自身也带 `user_id` 过滤，这里是路由层的第一道闸——与
@@ -137,6 +152,11 @@ function toAttachmentPayload(attachments: ComposerQueueAttachment[]): unknown[] 
 function toItemPayload(item: ComposerQueueItem): Record<string, unknown> {
   return {
     attachmentItems: toAttachmentPayload(item.attachmentItems),
+    /**
+     * 投递语义。客户端据此区分「排队等空闲」与「下一步立刻发送」，
+     * 旧客户端忽略该字段时行为与改动前一致（一样当排队）。
+     */
+    deliveryMode: item.deliveryMode,
     enqueuedAt: item.enqueuedAt,
     id: item.id,
     requiresAttachmentRebind: item.requiresAttachmentRebind,
@@ -236,6 +256,58 @@ export async function registerSessionComposerQueueRoutes(app: FastifyInstance): 
       syncComposerQueueBlockedNotification({ sessionId, userId: user.sub });
       step.succeed(undefined, { updated: true });
       return reply.send({ ok: true, updated: true, item: toItemPayload(item) });
+    },
+  );
+
+  /**
+   * 设置一条待发消息的投递语义（「立刻发送」/ 改回排队）。
+   *
+   * `steering` 的行为见 `session/composer-queue-steering.ts`：会话在跑时，下一个
+   * 工具调用边界就把这条消息插进对话历史。会话空闲时**没有「下一个边界」可等**，
+   * 因此这里直接触发一次消费（`scheduleComposerQueueAutoRun` 会优先挑 steering
+   * 条目）——否则条目会一直挂在队列里，等用户下次在这个会话发言才轮到它，
+   * 那就不叫「立刻」了。
+   *
+   * 只改一列、不改 `enqueued_at`：多条 steering 之间仍按用户操作顺序插入。
+   */
+  app.patch(
+    '/sessions/:sessionId/composer-queue/:itemId/delivery',
+    { onRequest: [requireAuth] },
+    async (request: FastifyRequest, reply: FastifyReply) => {
+      const user = request.user as JwtPayload;
+      const { itemId, sessionId } = parseParams(queueItemParamsSchema, request.params);
+      const { step } = startRequestWorkflow(
+        request,
+        'session.composer_queue.update_delivery',
+        undefined,
+        { itemId, sessionId },
+      );
+      const body = parseBody(updateDeliveryBodySchema, request.body);
+
+      assertSessionOwnership(sessionId, user.sub);
+      const item = setComposerQueueItemDeliveryMode({
+        deliveryMode: body.deliveryMode,
+        itemId,
+        sessionId,
+        userId: user.sub,
+      });
+      if (!item) {
+        step.succeed(undefined, { updated: false });
+        return reply.status(404).send({ ok: false, error: '目标待发条目不存在。' });
+      }
+
+      if (item.deliveryMode === 'steering') {
+        if (!getAnyInFlightStreamRequestForSession({ sessionId, userId: user.sub })) {
+          // fire-and-forget：这里属于 HTTP 响应路径，等一整轮会把这条 PATCH 拖住。
+          scheduleComposerQueueAutoRun({ sessionId, userId: user.sub });
+        }
+      } else {
+        // 改回排队 → 原来的「可插」结论作废，重算阻塞提醒（可能是附件类问题）。
+        syncComposerQueueBlockedNotification({ sessionId, userId: user.sub });
+      }
+
+      step.succeed(undefined, { deliveryMode: item.deliveryMode });
+      return reply.send({ ok: true, item: toItemPayload(item) });
     },
   );
 

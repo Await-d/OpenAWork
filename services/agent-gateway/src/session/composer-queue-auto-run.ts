@@ -14,8 +14,10 @@
  *
  * ## 关键不变量
  *
- * 1. **只消费队首**：队首不可自动消费时整队停住，不越过它去发后面的条目——否则用户看到的
- *    顺序会与他排队的顺序不一致。
+ * 1. **只消费队首**（「立刻发送」除外）：队首不可自动消费时整队停住，不越过它去发后面的
+ *    条目——否则用户看到的顺序会与他排队的顺序不一致。`deliveryMode === 'steering'`
+ *    的条目是用户显式指定的「现在就发」，优先于 FIFO 位置；多条 steering 之间仍按
+ *    入队顺序。
  * 2. **出队即互斥**：`take` 是同步段（读队列 → 可消费性判定 → claim → 删除），JS 单线程下
  *    天然串行；后到的触发点读到的队列已不含该条目，因此不需要额外的进程内锁。
  * 3. **先删后起轮 + 失败幂等回填**：不要持 claim 跑完整轮。`COMPOSER_QUEUE_CLAIM_LEASE_MS`
@@ -316,7 +318,11 @@ export function takeComposerQueueAutoRun(input: {
   }
 
   const items = listComposerQueueItems(input);
-  const head = items[0];
+  // 「立刻发送」条目优先。用户对它们表达的是「这条现在就发」，因此不受 FIFO 位置约束
+  // ——否则「队首是普通排队条目、后面那条是我刚按了立刻发送的」就永远轮不到。
+  // 回合内插入点会先消费 steering 条目（见 `composer-queue-steering.ts`），这里只在
+  // 「会话已空闲 / 没有下一个工具边界」时生效。
+  const head = items.find((item) => item.deliveryMode === 'steering') ?? items[0];
   if (!head) {
     // 队列空了：若此前挂过一条阻塞提醒（例如队首被另一端的客户端消费掉、没走 HTTP 路由的
     // 收口路径），这里兜底收口。无阻塞项时 UPDATE 命中 0 行，不会广播。
@@ -537,13 +543,16 @@ export function syncComposerQueueBlockedNotification(input: {
 }): void {
   try {
     const items = listComposerQueueItems(input);
-    const head = items[0];
+    const head = items.find((item) => item.deliveryMode === 'steering') ?? items[0];
     const payload = head ? resolveAutoRunPayload(head) : null;
     syncQueueBlockedNotification({
       // `ok` / `skipped` 都意味着「队首此刻没有值得提醒的阻塞」，一律收口：
       // 这条路径由用户主动改动队列触发，队首已换人，旧提醒不再指向任何在卡的东西。
       blockedReason: payload?.kind === 'blocked' ? payload.reason : null,
-      queuePositionLabel: buildQueuePositionLabel({ position: 1, total: items.length }),
+      queuePositionLabel: buildQueuePositionLabel({
+        position: head ? items.indexOf(head) + 1 : 1,
+        total: items.length,
+      }),
       sessionId: input.sessionId,
       userId: input.userId,
     });

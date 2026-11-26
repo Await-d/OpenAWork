@@ -22,9 +22,11 @@
 
 import { StringDecoder } from 'node:string_decoder';
 import {
+  getTerminal,
   getTerminalOutputSnapshot,
   markTerminalExited,
   registerTerminal,
+  reopenTerminal,
   setTerminalPid,
   appendTerminalOutputDelta,
   type SessionTerminalRecord,
@@ -172,6 +174,13 @@ export interface SpawnPersistentTerminalInput {
    * shell. Clients must never supply a shell path, argv or env.
    */
   shellProfileId?: string;
+  /**
+   * 内部字段：在**已有**终端行上原地重启（同一 terminalId）。
+   *
+   * 只有 `restartPersistentTerminal` 会设置它；路由层永远不直接传，
+   * 因为「哪些行可重启」的判定（kind / 状态 / SSH 通道）必须留在服务端。
+   */
+  reopenTerminalId?: string;
 }
 
 export interface SpawnPersistentTerminalResult {
@@ -299,28 +308,36 @@ export function spawnPersistentTerminal(
         ? '(交互终端)'
         : '(持久终端)';
 
-  const record = registerTerminal({
-    sessionId: input.sessionId,
-    userId: input.userId,
-    toolName: input.toolName ?? (input.source === 'user' ? 'quick_terminal' : 'bash'),
-    kind: 'foreground',
-    command: labelCommand,
-    ...(input.description ? { description: input.description } : {}),
-    cwd: input.cwd,
-    initialStatus: 'running',
-    abortController,
-    metadata: {
-      persistent: true,
-      source: input.source,
-      shell,
-      ...(resolvedShell.shellProfileId ? { shellProfileId: resolvedShell.shellProfileId } : {}),
-      backend: spawnedProcess.backend,
-      // SSH channels report `pty` (a real remote PTY) even when the local
-      // probe degraded to pipes, so the per-process backend is the honest
-      // source for interactivity.
-      interactive: spawnedProcess.backend === 'pty',
-    },
-  });
+  const record =
+    input.reopenTerminalId !== undefined
+      ? reopenExistingOrThrow(input.reopenTerminalId, input.userId, abortController, spawnedProcess)
+      : registerTerminal({
+          sessionId: input.sessionId,
+          userId: input.userId,
+          toolName: input.toolName ?? (input.source === 'user' ? 'quick_terminal' : 'bash'),
+          kind: 'foreground',
+          command: labelCommand,
+          ...(input.description ? { description: input.description } : {}),
+          cwd: input.cwd,
+          initialStatus: 'running',
+          abortController,
+          metadata: {
+            persistent: true,
+            source: input.source,
+            shell,
+            ...(resolvedShell.shellProfileId
+              ? { shellProfileId: resolvedShell.shellProfileId }
+              : {}),
+            backend: spawnedProcess.backend,
+            // SSH channels report `pty` (a real remote PTY) even when the local
+            // probe degraded to pipes, so the per-process backend is the honest
+            // source for interactivity.
+            interactive: spawnedProcess.backend === 'pty',
+            // 本地 vs SSH 通道：SSH 终端的 channel 随连接生命周期存在，进程消失后
+            // 无法原地重启（需要重新走 openTerminal），据此在重启入口拒绝。
+            transport: input.processFactory ? 'ssh' : 'local',
+          },
+        });
 
   entry = {
     terminalId: record.terminalId,
@@ -409,6 +426,106 @@ export function closePersistentTerminal(terminalId: string): ClosePersistentTerm
   entry.process.close();
   entry.process.kill();
   return { ok: true };
+}
+
+/**
+ * 原地重启的注册侧收尾：把行改回 running 并接续回放缓冲。
+ *
+ * 失败时把刚 spawn 的进程杀掉再抛 —— 否则一个「状态没改成功但进程已起来」的
+ * 孤儿 shell 会一直挂在会话上（用户既看不到它，也关不掉）。
+ */
+function reopenExistingOrThrow(
+  terminalId: string,
+  userId: string,
+  abortController: AbortController,
+  spawnedProcess: TerminalProcess,
+): SessionTerminalRecord {
+  const reopened = reopenTerminal({ terminalId, userId, abortController });
+  if (!reopened.ok || reopened.record === undefined) {
+    try {
+      spawnedProcess.kill();
+    } catch (_error) {
+      // 进程可能已经在 spawn 阶段自行退出，kill 失败无需处理。
+    }
+    throw new Error(
+      `Failed to reopen terminal '${terminalId}': ${reopened.error ?? 'unknown_error'}`,
+    );
+  }
+  return reopened.record;
+}
+
+export type RestartPersistentTerminalError =
+  'terminal_not_found' | 'terminal_running' | 'terminal_not_restartable' | 'restart_failed';
+
+export interface RestartPersistentTerminalInput {
+  sessionId: string;
+  userId: string;
+  terminalId: string;
+}
+
+export interface RestartPersistentTerminalResult {
+  ok: boolean;
+  error?: RestartPersistentTerminalError;
+  message?: string;
+  terminal?: SessionTerminalRecord;
+}
+
+/**
+ * 原地重启一个**已结束**的持久终端（同一 terminalId、同一份回放缓冲）。
+ *
+ * 语义边界：
+ *   - 进程仍在跑 → 拒绝（`terminal_running`）。重启是「把已结束的标签救回来」，
+ *     不是「热替换活进程」；活进程请用 kill/close。
+ *   - 非 `foreground`（agent 的一次性命令、tmux 伪终端）→ 拒绝
+ *     （`terminal_not_restartable`）：它们没有可继续的 shell。
+ *   - SSH 通道（`metadata.transport === 'ssh'`）→ 拒绝：channel 已随连接消失，
+ *     重建要走 `spawnSessionTerminal` 的 SSH 分支，不能在这里直接起本地 shell。
+ *   - 终端行不存在 / 不属于该用户 → `terminal_not_found`。
+ */
+export function restartPersistentTerminal(
+  input: RestartPersistentTerminalInput,
+): RestartPersistentTerminalResult {
+  const live = persistentByTerminalId.get(input.terminalId);
+  if (live !== undefined && !live.closed) {
+    return { ok: false, error: 'terminal_running' };
+  }
+
+  const record = getTerminal(input.terminalId, input.userId);
+  if (!record || record.sessionId !== input.sessionId) {
+    return { ok: false, error: 'terminal_not_found' };
+  }
+  // `transport` 是本轮新增字段；在此之前创建的 SSH 终端行没有它，因此再用
+  // `metadata.shell === '(remote default)'` 兜底（`spawnSessionTerminal` 的 SSH
+  // 分支就是用这个占位 shell 注册的）——否则会静默把远程终端「重启」成本地 shell。
+  const isSshTerminal =
+    record.metadata['transport'] === 'ssh' || record.metadata['shell'] === '(remote default)';
+  if (record.metadata['persistent'] !== true || isSshTerminal) {
+    return { ok: false, error: 'terminal_not_restartable' };
+  }
+
+  const source = record.metadata['source'] === 'agent' ? 'agent' : 'user';
+  const shellProfileId =
+    typeof record.metadata['shellProfileId'] === 'string'
+      ? record.metadata['shellProfileId']
+      : undefined;
+
+  try {
+    const result = spawnPersistentTerminal({
+      sessionId: record.sessionId,
+      userId: input.userId,
+      cwd: record.cwd,
+      source,
+      ...(shellProfileId !== undefined ? { shellProfileId } : {}),
+      reopenTerminalId: input.terminalId,
+    });
+    return { ok: true, terminal: result.terminal };
+  } catch (error) {
+    return {
+      ok: false,
+      error: 'restart_failed',
+      message: error instanceof Error ? error.message : String(error),
+    };
+  }
 }
 
 /** Test hook — kills every persistent process. */

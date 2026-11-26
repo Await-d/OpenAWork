@@ -27,6 +27,7 @@ import { resumeAnsweredQuestionRequest } from './stream-runtime.js';
 import { logGatewayWarn } from '../infra/gateway-logger.js';
 import { parseApprovedPermissionResumePayload } from '../permission/permission-contract.js';
 import { markQuestionNotificationsActedByRequestIds } from '../session/notification-store.js';
+import { scheduleComposerQueueAutoRun } from '../session/composer-queue-auto-run.js';
 
 const replyQuestionSchema = z.object({
   requestId: z.string().min(1),
@@ -411,6 +412,21 @@ export async function questionsRoutes(app: FastifyInstance): Promise<void> {
         sessionId,
         userId: user.sub,
       });
+
+      // 交互消解后必须尝试消费待发队列。
+      //
+      // 会话处于 `paused` 期间用户追加的消息都留在队列里（前端在 paused 时把 Enter /
+      // 发送键改成入队）。drain 的常规触发点是「回合收尾」——回答会续跑、自然有收尾；
+      // 但**跳过（dismissed）与无 resume payload 的答复不会续跑**，没有收尾就没人消费
+      // 队列，那些消息会一直积压到用户下次手动发送。
+      //
+      // 续跑分支刻意不调：`resumeAnsweredQuestionRequest` 是 void 启动的，此刻它的
+      // in-flight 还没注册，drain 会把「就要继续跑」误判成「会话空闲」并抢先起一轮，
+      // 与续跑撞成 SESSION_ALREADY_RUNNING（消息会被回填，但顺序被打乱）。
+      const willResumeAfterAnswer = body.status === 'answered' && resumePayload !== null;
+      if (!willResumeAfterAnswer) {
+        scheduleComposerQueueAutoRun({ sessionId, userId: user.sub });
+      }
 
       step.succeed(undefined, { requestId: body.requestId, status: body.status });
       return reply.send({

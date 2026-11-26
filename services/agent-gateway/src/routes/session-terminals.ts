@@ -28,6 +28,7 @@ import {
   closePersistentTerminal,
   isPersistentTerminal,
   resizeTerminal,
+  restartPersistentTerminal,
   writeStdinToTerminal,
 } from '../session/persistent-terminals.js';
 import { detectTerminalBackend, type TerminalBackendKind } from '../session/pty-backend.js';
@@ -61,13 +62,16 @@ type SessionTerminalErrorCode =
   | 'session_not_found'
   | 'terminal_not_found'
   | 'terminal_running'
+  | 'terminal_already_running'
+  | 'terminal_not_restartable'
   | 'spawn_failed'
+  | 'restart_failed'
   | 'terminal_not_persistent'
   | 'invalid_body'
   | 'invalid_shell_profile';
 
 const SESSION_TERMINAL_ERROR_MESSAGES: Record<
-  Exclude<SessionTerminalErrorCode, 'spawn_failed'>,
+  Exclude<SessionTerminalErrorCode, 'spawn_failed' | 'restart_failed'>,
   string
 > = {
   invalid_body: '请求体参数无效。',
@@ -76,6 +80,8 @@ const SESSION_TERMINAL_ERROR_MESSAGES: Record<
   terminal_not_found: '目标终端不存在。',
   terminal_not_persistent: '该终端是 agent 的一次性命令，不支持继续输入。',
   terminal_running: '终端仍在运行，请先终止后再删除记录。',
+  terminal_already_running: '终端仍在运行，无需重启。',
+  terminal_not_restartable: '该终端不支持原地重启（一次性命令、tmux 或 SSH 通道）。',
   unauthorized: '未授权或登录已失效。',
 };
 
@@ -83,10 +89,15 @@ function terminalErrorPayload(
   code: SessionTerminalErrorCode,
   message?: string,
 ): { error: SessionTerminalErrorCode; message: string } {
-  if (code === 'spawn_failed') {
+  if (code === 'spawn_failed' || code === 'restart_failed') {
     return {
       error: code,
-      message: message && message.trim().length > 0 ? message : '创建终端失败。',
+      message:
+        message && message.trim().length > 0
+          ? message
+          : code === 'spawn_failed'
+            ? '创建终端失败。'
+            : '重启终端失败。',
     };
   }
   return {
@@ -594,6 +605,50 @@ export async function sessionTerminalsRoutes(app: FastifyInstance): Promise<void
         killTerminal({ terminalId, userId: user.sub });
       }
       return reply.send({ ok: true });
+    },
+  );
+
+  /**
+   * POST /sessions/:sessionId/terminals/:terminalId/restart
+   *
+   * 原地重启一个**已结束**的持久终端：terminalId 不变，行状态回到 `running`，
+   * 退出前的回放缓冲继续保留。已结束的终端不再自动从面板消失（那是「程序挂了
+   * 终端也没了」的旧行为），用户在这里手动把它救回来。
+   *
+   * 拒绝语义（详见 `restartPersistentTerminal`）：活着的终端 409
+   * `terminal_already_running`；一次性命令 / tmux / SSH 通道 409
+   * `terminal_not_restartable`。
+   */
+  app.post(
+    '/sessions/:sessionId/terminals/:terminalId/restart',
+    { onRequest: [requireAuth] },
+    async (request: FastifyRequest, reply: FastifyReply) => {
+      const user = request.user as JwtPayload | undefined;
+      if (!user?.sub) return reply.code(401).send(terminalErrorPayload('unauthorized'));
+      const { sessionId, terminalId } = request.params as {
+        sessionId: string;
+        terminalId: string;
+      };
+      if (!ensureSessionOwnedByUser(sessionId, user.sub)) {
+        return reply.code(404).send(terminalErrorPayload('session_not_found'));
+      }
+      const result = restartPersistentTerminal({ sessionId, userId: user.sub, terminalId });
+      if (!result.ok) {
+        if (result.error === 'terminal_not_found') {
+          return reply.code(404).send(terminalErrorPayload('terminal_not_found'));
+        }
+        if (result.error === 'terminal_running') {
+          return reply.code(409).send(terminalErrorPayload('terminal_already_running'));
+        }
+        if (result.error === 'terminal_not_restartable') {
+          return reply.code(409).send(terminalErrorPayload('terminal_not_restartable'));
+        }
+        return reply.code(500).send(terminalErrorPayload('restart_failed', result.message ?? ''));
+      }
+      if (result.terminal === undefined) {
+        return reply.code(500).send(terminalErrorPayload('restart_failed', ''));
+      }
+      return reply.send({ terminal: toPublicTerminal(result.terminal) });
     },
   );
 

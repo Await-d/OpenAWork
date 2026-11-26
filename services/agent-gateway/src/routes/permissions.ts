@@ -27,6 +27,7 @@ import {
 } from '../session/session-permission-events.js';
 import { publishSessionRunEvent } from '../session/session-run-events.js';
 import { markPermissionNotificationsActedByRequestIds } from '../session/notification-store.js';
+import { scheduleComposerQueueAutoRun } from '../session/composer-queue-auto-run.js';
 import { startRequestWorkflow } from '../runtime/request-workflow.js';
 import { setPersistedSessionStateStatus } from './stream.js';
 import {
@@ -686,6 +687,22 @@ export async function permissionsRoutes(app: FastifyInstance): Promise<void> {
         status: body.decision === 'reject' && !continueOnDeny ? 'idle' : 'running',
         userId: user.sub,
       });
+
+      // 交互消解后尝试消费待发队列（用户 paused 期间追加的消息留在队列里）。
+      //
+      // drain 的常规触发点是「回合收尾」——批准 / continue-on-deny 会续跑，自然有收尾；
+      // 但**拒绝且未开启 continue-on-deny** 不续跑，没有收尾就没人消费队列。
+      //
+      // 续跑分支刻意不调：此刻续跑的 in-flight 尚未注册，drain 会把「就要继续跑」误判成
+      // 「会话空闲」而抢先起一轮队列消息，与续跑撞成 SESSION_ALREADY_RUNNING（消息会被回填，
+      // 但顺序被打乱）。
+      const willResumeAfterDecision =
+        body.decision === 'reject'
+          ? Boolean(continueOnDeny && resumePayload)
+          : Boolean(resumePayload);
+      if (!willResumeAfterDecision) {
+        scheduleComposerQueueAutoRun({ sessionId, userId: user.sub });
+      }
 
       if (body.decision !== 'reject' && resumePayload) {
         // 收窄在闭包里会丢失，提取成局部常量。
