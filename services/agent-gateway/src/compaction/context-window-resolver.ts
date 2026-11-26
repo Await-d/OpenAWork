@@ -43,16 +43,50 @@ const TOKEN_LIMIT_PATTERNS = [
   /input.*?(\d[\d,]*).*?exceeds.*?maximum.*?(\d[\d,]*)/i,
 ];
 
-const TOKEN_LIMIT_KEYWORDS = [
+/**
+ * 各 Provider / 中转对「输入超过上下文上限」的实际措辞。
+ *
+ * 这张表是「能不能救回来」的判据：压缩请求自己超限、或上游报溢出时，只有
+ * 命中这些措辞才会走文本转录重试 / 本地快速投影。此前只覆盖 OpenAI 系文案，
+ * Anthropic（`input length and max_tokens exceed context limit`）、Gemini
+ * （`exceeds the maximum number of tokens`）、DashScope（`Range of input length`）
+ * 与中文中转全部漏判 —— 漏判 = 一点退路都没有。
+ */
+export const CONTEXT_OVERFLOW_PHRASES = [
   'prompt is too long',
-  'is too long',
+  'input is too long',
+  'input length and max_tokens exceed context limit',
+  'exceed context limit',
+  'exceeds the maximum number of tokens',
+  'maximum number of tokens allowed',
+  'range of input length',
+  'reduce the length of the messages',
+  'context window exceeded',
   'context_length_exceeded',
+  'maximum context length',
+  'too many tokens',
+  '输入过长',
+  '上下文长度超',
+] as const;
+
+/** 文本是否表示「输入超过上下文上限」。用于 PTL 重试与溢出解析的统一判定。 */
+export function isContextOverflowErrorText(text: string): boolean {
+  if (!text) return false;
+  const lower = text.toLowerCase();
+  return CONTEXT_OVERFLOW_PHRASES.some((phrase) => lower.includes(phrase.toLowerCase()));
+}
+
+/**
+ * 宽口径关键词（含 `max_tokens` / `context length` 这类弱信号），仅用于
+ * `parseContextLimitError` 的「可能是溢出」预筛；判断「要不要为 PTL 重试」
+ * 请用窄口径的 `isContextOverflowErrorText`。
+ */
+const TOKEN_LIMIT_KEYWORDS = [
+  ...CONTEXT_OVERFLOW_PHRASES,
+  'is too long',
   'max_tokens',
   'token limit',
   'context length',
-  'too many tokens',
-  'input is too long',
-  'maximum context length',
 ];
 
 function parseNumber(raw: string): number {

@@ -23,6 +23,7 @@ vi.mock('../../v2-runtime/upstream/index.js', () => ({
 
 import {
   generateSessionTitleLlm,
+  TITLE_LLM_MAX_INPUT_CHARS,
   TITLE_LLM_MAX_OUTPUT_TOKENS,
 } from '../../session/session-title-llm.js';
 
@@ -47,26 +48,36 @@ function createRoute(overrides?: {
 }
 
 /**
- * 有状态的假会话行：写入后的 title / metadata 对后续读取可见，
- * 避免无状态 mock 下「写后状态」不可见。
+ * 有状态的假会话行：写入后的 title / metadata 对后续读取可见。
+ *
+ * 需要模拟 `json_set` 的效果（标题写入会同步落 `titleSource`），
+ * 否则无法断言「启发式标题可被模型标题覆盖」这一核心语义。
  */
-function installSessionState(initial?: { title?: string; icon?: string }): {
-  title: string;
-  metadata_json: string | null;
-} {
-  const state: { title: string; metadata_json: string | null } = {
-    title: initial?.title ?? '',
-    metadata_json: initial?.icon ? JSON.stringify({ icon: initial.icon }) : null,
-  };
-  mocks.sqliteGet.mockImplementation(() => ({ ...state }));
+function installSessionState(initial?: {
+  title?: string;
+  titleSource?: 'heuristic' | 'llm' | 'manual';
+  icon?: string;
+}): { title: string; metadata: Record<string, unknown> } {
+  const metadata: Record<string, unknown> = {};
+  if (initial?.titleSource) metadata['titleSource'] = initial.titleSource;
+  if (initial?.icon) metadata['icon'] = initial.icon;
+
+  const state = { title: initial?.title ?? '', metadata };
+  mocks.sqliteGet.mockImplementation(() => ({
+    title: state.title,
+    metadata_json: Object.keys(metadata).length > 0 ? JSON.stringify(metadata) : null,
+  }));
   mocks.sqliteRun.mockImplementation((sql: unknown, params: unknown) => {
     if (typeof sql !== 'string') return;
     const values = Array.isArray(params) ? params : [];
     if (sql.includes('SET title =')) {
       state.title = String(values[0] ?? '');
+      const source = /'\$\.titleSource',\s*'(\w+)'/.exec(sql)?.[1];
+      if (source) metadata['titleSource'] = source;
     }
-    if (sql.includes('SET metadata_json =')) {
-      state.metadata_json = String(values[0] ?? '');
+    if (sql.includes("'$.icon'")) {
+      const icon = values[0];
+      if (typeof icon === 'string') metadata['icon'] = icon;
     }
   });
   return state;
@@ -100,11 +111,40 @@ describe('generateSessionTitleLlm', () => {
     expect(mocks.sqliteRun).not.toHaveBeenCalled();
   });
 
-  it('calls LLM and saves only icon when title exists but icon is missing', async () => {
-    mocks.sqliteGet.mockReturnValue({ title: '启发式标题', metadata_json: null });
+  // 回归：启发式标题只是占位，模型标题必须能把它换掉。
+  // 旧实现只看「标题是否为空」，而启发式标题在同一事务里先落库，
+  // 导致模型结果被静默丢弃、用户只能看到被硬截断的占位标题。
+  it('overwrites a heuristic title with the model result', async () => {
+    const state = installSessionState({
+      title: '看一下待发队列在多端并发',
+      titleSource: 'heuristic',
+    });
     mocks.runUpstreamGenerate.mockReturnValue(
       Effect.succeed({
-        text: '启发式标题\n🔧',
+        text: '待发队列重复发送排查\n🔁',
+        inputTokens: 10,
+        outputTokens: 5,
+        finishReason: 'stop',
+      }),
+    );
+
+    await generateSessionTitleLlm({
+      route: createRoute(),
+      userMessage: '帮我看一下待发队列在多端并发时为什么会重复发送',
+      sessionId: 'session-heuristic',
+      userId: 'user-1',
+    });
+
+    expect(state.title).toBe('待发队列重复发送排查');
+    expect(state.metadata['titleSource']).toBe('llm');
+    expect(state.metadata['icon']).toBe('🔁');
+  });
+
+  it('never overwrites a manually renamed title', async () => {
+    const state = installSessionState({ title: '我自己的名字', titleSource: 'manual' });
+    mocks.runUpstreamGenerate.mockReturnValue(
+      Effect.succeed({
+        text: '模型想改的名字\n🔧',
         inputTokens: 10,
         outputTokens: 5,
         finishReason: 'stop',
@@ -114,26 +154,18 @@ describe('generateSessionTitleLlm', () => {
     await generateSessionTitleLlm({
       route: createRoute(),
       userMessage: '帮我修复标题',
-      sessionId: 'session-icon-only',
+      sessionId: 'session-manual',
       userId: 'user-1',
     });
 
-    expect(mocks.runUpstreamGenerate).toHaveBeenCalledTimes(1);
-    // Title update should NOT be called (title already exists)
-    const titleUpdateCall = mocks.sqliteRun.mock.calls.find(
-      (call: unknown[]) =>
-        typeof call[0] === 'string' && call[0].includes("COALESCE(TRIM(title), '') = ''"),
-    );
-    expect(titleUpdateCall).toBeUndefined();
-    // Icon update SHOULD be called
-    const iconUpdateCall = mocks.sqliteRun.mock.calls.find(
-      (call: unknown[]) => typeof call[0] === 'string' && call[0].includes('metadata_json'),
-    );
-    expect(iconUpdateCall).toBeDefined();
+    expect(state.title).toBe('我自己的名字');
+    expect(state.metadata['titleSource']).toBe('manual');
+    // 图标缺失时仍应补齐，人工命名只锁标题，不锁图标。
+    expect(state.metadata['icon']).toBe('🔧');
   });
 
   it('calls upstream and updates the session title when title is empty', async () => {
-    mocks.sqliteGet.mockReturnValue({ title: '' });
+    const state = installSessionState();
     mocks.runUpstreamGenerate.mockReturnValue(
       Effect.succeed({
         text: '升级后的标题',
@@ -151,10 +183,8 @@ describe('generateSessionTitleLlm', () => {
     });
 
     expect(mocks.runUpstreamGenerate).toHaveBeenCalledTimes(1);
-    expect(mocks.sqliteRun).toHaveBeenCalledWith(
-      expect.stringContaining("AND COALESCE(TRIM(title), '') = ''"),
-      ['升级后的标题', 'session-2', 'user-2'],
-    );
+    expect(state.title).toBe('升级后的标题');
+    expect(state.metadata['titleSource']).toBe('llm');
   });
 
   it("forwards the route's upstreamProtocol to runUpstreamGenerate", async () => {
@@ -230,5 +260,35 @@ describe('generateSessionTitleLlm', () => {
       { maxOutputTokens?: number } | undefined;
     expect(TITLE_LLM_MAX_OUTPUT_TOKENS).toBeGreaterThanOrEqual(256);
     expect(callArgs?.maxOutputTokens).toBe(TITLE_LLM_MAX_OUTPUT_TOKENS);
+  });
+
+  // 回归：用户一次性贴一堆问题（带背景、代码、日志）时消息可能上万字，
+  // 整段送上上游既可能撞上下文限制，也会把模型注意力带到铺垫上。
+  it('truncates an oversized user message before sending it upstream', async () => {
+    installSessionState();
+    mocks.runUpstreamGenerate.mockReturnValue(
+      Effect.succeed({
+        text: '多问题排查\n🧩',
+        inputTokens: 10,
+        outputTokens: 5,
+        finishReason: 'stop',
+      }),
+    );
+
+    const longMessage = '这一行是很长的背景铺垫与问题列表。'.repeat(400);
+    expect(longMessage.length).toBeGreaterThan(TITLE_LLM_MAX_INPUT_CHARS);
+
+    await generateSessionTitleLlm({
+      route: createRoute(),
+      userMessage: longMessage,
+      sessionId: 'session-long-input',
+      userId: 'user-1',
+    });
+
+    const callArgs = mocks.runUpstreamGenerate.mock.calls[0]?.[0] as
+      { messages?: Array<{ content?: string }> } | undefined;
+    const content = callArgs?.messages?.[0]?.content ?? '';
+    expect(content).toContain('消息过长');
+    expect(content.length).toBeLessThan(TITLE_LLM_MAX_INPUT_CHARS + 100);
   });
 });

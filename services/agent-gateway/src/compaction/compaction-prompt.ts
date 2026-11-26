@@ -7,8 +7,10 @@
  * compaction stability.
  *
  * Key design decisions:
- * - Uses <analysis> as a drafting scratchpad (stripped before injection)
  * - 9 structured sections matching Claude Code's prompt quality
+ * - No `<analysis>` drafting scratchpad: it is stripped before injection, so
+ *   asking for it only doubles output tokens and latency (the compaction call
+ *   has a hard 120s budget). `stripAnalysisBlock` is kept for legacy output.
  * - Anchor-update mode: when previousSummary exists, the model merges
  *   new facts into the existing summary instead of re-summarizing from
  *   scratch (prevents detail loss across multiple compaction rounds)
@@ -56,24 +58,14 @@ export const COMPACTION_SYSTEM_PROMPT = `你是一个针对编程会话的上下
 
 // ─── Output Template ─────────────────────────────────────────────────────────
 
-const DETAILED_ANALYSIS_INSTRUCTION = `在提供最终摘要之前，请在 <analysis> 标签中组织你的思路，确保覆盖所有必要的要点。在分析过程中：
-
-1. 按时间顺序分析对话的每个部分。对每个部分彻底识别：
-   - 用户的明确请求和意图
-   - 你处理用户请求的方法
-   - 关键决策、技术概念和代码模式
-   - 具体细节如：
-     - 文件名
-     - 完整代码片段
-     - 函数签名
-     - 文件编辑
-   - 遇到的错误以及如何修复
-   - 特别注意用户的具体反馈，尤其是用户要求你做不同事情的地方
-2. 仔细检查技术准确性和完整性，彻底处理每个必需元素。`;
-
-const COMPACTION_OUTPUT_TEMPLATE = `${DETAILED_ANALYSIS_INSTRUCTION}
-
-你的摘要应包含以下章节：
+/**
+ * 输出模板：九段结构化摘要。
+ *
+ * **不要求 `<analysis>` 草稿段**：那段内容在落库前会被 `stripAnalysisBlock`
+ * 整段丢弃，写它等于把输出 token 与延迟白白翻倍；压缩调用已有 120s 总时限，
+ * 慢 relay 上这段草稿正是超时的直接推手。信息密度靠九段本身保证，不靠草稿。
+ */
+const COMPACTION_OUTPUT_TEMPLATE = `你的摘要应包含以下章节：
 
 1. 主要请求与意图：详细捕获用户的所有明确请求和意图
 2. 关键技术概念：列出讨论的所有重要技术概念、技术和框架
@@ -85,11 +77,7 @@ const COMPACTION_OUTPUT_TEMPLATE = `${DETAILED_ANALYSIS_INSTRUCTION}
 8. 当前工作：精确描述在此摘要请求之前正在进行的工作，特别关注最近的用户和助手消息。包含文件名和代码片段
 9. 下一步（可选）：列出与最近工作相关的下一步。重要：确保此步骤直接符合用户最近的明确请求。如果上一个任务已结束，只列出明确符合用户请求的下一步。包含最近对话的直接引用，显示你正在处理的确切任务和停止的位置
 
-输出格式示例：
-
-<analysis>
-[你的思考过程，确保所有要点都被彻底准确地覆盖]
-</analysis>
+输出格式：直接按下面的结构输出，不要写任何分析草稿、前言或结尾说明：
 
 <summary>
 1. 主要请求与意图：

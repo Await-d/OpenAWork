@@ -7,6 +7,7 @@ const mocks = vi.hoisted(() => ({
   aggressiveTruncateToolOutputs: vi.fn(),
   executeSessionCompaction: vi.fn(),
   getCompactionProviderConfig: vi.fn(),
+  getFastProviderConfig: vi.fn(async () => null),
   isAutoCompactCircuitBreakerTripped: vi.fn(),
   listSessionMessagesV2: vi.fn(),
   parseContextLimitError: vi.fn(),
@@ -56,6 +57,7 @@ vi.mock('../../provider/model-router.js', () => ({
 
 vi.mock('../../provider/provider-config.js', () => ({
   getCompactionProviderConfig: mocks.getCompactionProviderConfig,
+  getFastProviderConfig: mocks.getFastProviderConfig,
 }));
 
 vi.mock('../../session/session-compaction.js', () => ({

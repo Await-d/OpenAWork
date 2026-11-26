@@ -11,6 +11,7 @@ import {
   stripAnalysisBlock,
 } from './compaction-prompt.js';
 import { microcompactMessages } from './microcompact.js';
+import { isContextOverflowErrorText } from './context-window-resolver.js';
 
 /**
  * Filter out system messages from the conversation history before sending
@@ -20,6 +21,133 @@ import { microcompactMessages } from './microcompact.js';
  */
 function filterSystemMessages(messages: UnifiedMessage[]): UnifiedMessage[] {
   return messages.filter((msg) => msg.role !== 'system');
+}
+
+/**
+ * 压缩调用自己的预算。
+ *
+ * 压缩请求天然是整条链路里最大的一次请求：它读的正是接近窗口上限的历史。
+ * 此前这里把「待摘要的全部消息」原样发出，并把 `max_tokens` 直接设为主模型的
+ * `route.maxTokens` —— 输入 + 输出相加经常超过窗口，于是**压缩自己先 PTL**，
+ * 用户看到的就是「自动压缩未完成」。这里给压缩调用一套独立预算：
+ *
+ *   - 输出上限收敛到 `COMPACTION_SUMMARY_MAX_OUTPUT_TOKENS`，且不超过窗口的 15%；
+ *   - 输入端按 `窗口 × 0.6 − 输出 − 提示词预留` 分批，超预算就 map-reduce。
+ */
+export interface CompactionCallBudget {
+  /** 单批输入允许的 token 估算上限。 */
+  readonly inputTokens: number;
+  /** 向上游声明的输出上限。 */
+  readonly outputTokens: number;
+}
+
+const DEFAULT_COMPACTION_CONTEXT_WINDOW = 128_000;
+const COMPACTION_SUMMARY_MAX_OUTPUT_TOKENS = 8_000;
+const COMPACTION_INPUT_BUDGET_RATIO = 0.6;
+const COMPACTION_PROMPT_RESERVE_TOKENS = 2_000;
+const MIN_COMPACTION_INPUT_BUDGET_TOKENS = 4_000;
+const MAX_TRANSIENT_RETRIES = 2;
+const DEFAULT_RETRY_BASE_DELAY_MS = 500;
+const MAX_RETRY_DELAY_MS = 8_000;
+const ESTIMATED_IMAGE_TOKENS = 1_000;
+
+function positiveInteger(value: number | undefined): number | undefined {
+  return value !== undefined && Number.isFinite(value) && value > 0 ? Math.trunc(value) : undefined;
+}
+
+function positiveNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0
+    ? Math.trunc(value)
+    : undefined;
+}
+
+/** 与主链路 `estimateMessageTokens` 同口径：约 4 字符 / token。 */
+export function estimateUnifiedMessageTokens(
+  message: UnifiedMessage,
+  toolContentCap?: number,
+): number {
+  let chars = 0;
+  if (message.role === 'tool') {
+    chars += message.toolCallId.length;
+    const content =
+      toolContentCap === undefined ? message.content : message.content.slice(0, toolContentCap);
+    chars += content.length;
+  } else if (message.role === 'assistant') {
+    chars += (message.content ?? '').length;
+    for (const call of message.toolCalls ?? []) {
+      chars += call.id.length + call.name.length + call.arguments.length;
+    }
+  } else if (message.role === 'user') {
+    chars += message.content.length;
+    // 内联图片不按字符计：固定折算，避免一张图被算成几百 token。
+    chars += (message.images?.length ?? 0) * ESTIMATED_IMAGE_TOKENS * 4;
+  } else {
+    // system / synthetic：纯文本，没有内联图片。
+    chars += message.content.length;
+  }
+  return Math.ceil(chars / 4) + 4;
+}
+
+export function resolveCompactionCallBudget(route: {
+  readonly contextWindow?: number;
+  readonly contextWindowOverride?: number;
+  readonly maxTokens?: number;
+}): CompactionCallBudget {
+  const window =
+    positiveInteger(route.contextWindowOverride) ??
+    positiveInteger(route.contextWindow) ??
+    DEFAULT_COMPACTION_CONTEXT_WINDOW;
+  const configuredOutput = positiveInteger(route.maxTokens) ?? COMPACTION_SUMMARY_MAX_OUTPUT_TOKENS;
+  const outputTokens = Math.max(
+    256,
+    Math.min(
+      configuredOutput,
+      COMPACTION_SUMMARY_MAX_OUTPUT_TOKENS,
+      Math.max(1_024, Math.floor(window * 0.15)),
+    ),
+  );
+  const inputTokens = Math.max(
+    // 下限本身不得大于窗口的一半：小窗口模型（如 2K）若按 4K 下限切批，
+    // 每一批单独就超窗口，切批只会白烧请求。
+    Math.min(MIN_COMPACTION_INPUT_BUDGET_TOKENS, Math.floor(window * 0.5)),
+    Math.floor(window * COMPACTION_INPUT_BUDGET_RATIO) -
+      outputTokens -
+      COMPACTION_PROMPT_RESERVE_TOKENS,
+  );
+  return { inputTokens, outputTokens };
+}
+
+/**
+ * 按预算把历史切成有序批次（贪心，不拆单条消息）。
+ *
+ * 切分点选在「下一批的第一个消息」处，因此每批内部仍保持原有的角色顺序；
+ * 单条消息本身超预算时独占一批（宁可超一点也不能丢内容）。
+ */
+export function splitConversationForCompaction(
+  messages: UnifiedMessage[],
+  inputTokenBudget: number,
+): UnifiedMessage[][] {
+  if (messages.length === 0) return [[]];
+  const budget = Math.max(1, inputTokenBudget);
+  const chunks: UnifiedMessage[][] = [];
+  let current: UnifiedMessage[] = [];
+  let currentTokens = 0;
+  for (const message of messages) {
+    const tokens = estimateUnifiedMessageTokens(message, 2_000);
+    // 绝不在 tool 结果前切批：那样下一批会以 `role: 'tool'` 开头，而上游
+    // （Anthropic / Gemini）要求 tool_result 紧跟对应的 tool_use，孤儿结果直接
+    // 400 —— 压缩最不该在这种地方失败（PTL 重试路径专门为被截断的配对写过
+    // 文本转录兜底）。宁可让这一批略微超预算，也不能拆散调用与结果。
+    if (current.length > 0 && currentTokens + tokens > budget && message.role !== 'tool') {
+      chunks.push(current);
+      current = [];
+      currentTokens = 0;
+    }
+    current.push(message);
+    currentTokens += tokens;
+  }
+  if (current.length > 0) chunks.push(current);
+  return chunks.length > 0 ? chunks : [[]];
 }
 
 function projectToolMessages(messages: UnifiedMessage[], maxChars = 2_000): UnifiedMessage[] {
@@ -78,13 +206,75 @@ export interface CompactionLlmResult {
   outputTokens: number;
 }
 
-const PTL_ERROR_PATTERNS = [
-  'context_length_exceeded',
-  'maximum context length',
-  'too many tokens',
-  'prompt is too long',
-  'input is too long',
+const TRANSIENT_MESSAGE_PATTERNS = [
+  /rate limit/i,
+  /too many requests/i,
+  /\b429\b/,
+  /overloaded/i,
+  /internal server error/i,
+  /bad gateway/i,
+  /service unavailable/i,
+  /gateway timeout/i,
+  /fetch failed/i,
+  /socket hang up/i,
+  /ECONNRESET/i,
+  /ECONNREFUSED/i,
+  /ETIMEDOUT/i,
+  /EAI_AGAIN/i,
 ];
+
+/**
+ * 瞬时失败判定：优先读上游错误自带的结构化信号（`retryable` / `status`）。
+ *
+ * `runUpstreamGenerate` 自己不重试（显式契约：由调用方决定），所以压缩层是
+ * 429 / 5xx / 连接阶段失败唯一的兜底点。取消与超时不在此列——它们重试只会
+ * 重复计费，且用户已经明确不要这一次。
+ */
+function isRetryableTransientError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  if (error.name === 'AbortError') return false;
+  const structured = error as { retryable?: unknown; status?: unknown; statusCode?: unknown };
+  if (structured.retryable === true) return true;
+  const status = positiveNumber(structured.status) ?? positiveNumber(structured.statusCode);
+  if (status !== undefined) return status === 429 || (status >= 500 && status <= 599);
+  return TRANSIENT_MESSAGE_PATTERNS.some((pattern) => pattern.test(error.message));
+}
+
+function resolveRetryBaseDelayMs(): number {
+  const raw = process.env['OPENAWORK_COMPACTION_RETRY_BASE_MS']?.trim() ?? '';
+  const parsed = /^\d+$/.test(raw) ? Number(raw) : NaN;
+  return Number.isSafeInteger(parsed) && parsed >= 0 && parsed <= 60_000
+    ? parsed
+    : DEFAULT_RETRY_BASE_DELAY_MS;
+}
+
+function resolveRetryDelayMs(error: unknown, attempt: number): number {
+  const base = resolveRetryBaseDelayMs();
+  const exponential = Math.min(base * 2 ** attempt, MAX_RETRY_DELAY_MS);
+  const retryAfter = positiveNumber(
+    (error as { retryAfterMs?: unknown } | undefined)?.retryAfterMs,
+  );
+  return retryAfter === undefined ? exponential : Math.min(retryAfter, MAX_RETRY_DELAY_MS);
+}
+
+function waitForRetry(delayMs: number, signal: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    if (signal.aborted) {
+      reject(new CompactionAbortError());
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, delayMs);
+    timer.unref?.();
+    function onAbort() {
+      clearTimeout(timer);
+      reject(new CompactionAbortError());
+    }
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
 
 /** Total budget, including preprocessing, plugins and the one permitted PTL retry. */
 const COMPACTION_LLM_TIMEOUT_MS = 120_000;
@@ -111,10 +301,54 @@ interface CompactionBudget {
   remainingMs: () => number;
 }
 
+/**
+ * 压缩请求自己撞上「输入过长」的判定。
+ *
+ * 覆盖各家文案（OpenAI / Anthropic / Gemini / DashScope / 常见中转），并把
+ * HTTP 413 也算进来——中转把超限报成 413 时，文本转录重试往往就是唯一出路。
+ */
 function isPtlError(error: unknown): boolean {
   if (!(error instanceof Error) || error.name === 'AbortError') return false;
-  const message = error.message.toLowerCase();
-  return PTL_ERROR_PATTERNS.some((pattern) => message.includes(pattern));
+  if (isContextOverflowErrorText(error.message)) return true;
+  const status =
+    positiveNumber((error as { status?: unknown }).status) ??
+    positiveNumber((error as { statusCode?: unknown }).statusCode);
+  return status === 413;
+}
+
+/**
+ * 跑单批摘要：先按 PTL 做一次文本转录重试，再对瞬时失败做有界指数退避。
+ *
+ * 两层重试的顺序不可颠倒 —— PTL 是「请求本身太大」，换成文本转录才可能成功；
+ * 429/5xx 是「这次没成功但可以再问」，两者混在一起重试只会浪费预算。
+ */
+async function runCompactionChunk(
+  input: CompactionLlmInput,
+  budget: CompactionBudget,
+  callBudget: CompactionCallBudget,
+): Promise<CompactionLlmResult> {
+  let transientAttempt = 0;
+  for (;;) {
+    try {
+      try {
+        return await callCompactionLlmOnce(input, budget, callBudget);
+      } catch (error: unknown) {
+        budget.remainingMs();
+        if (isPtlError(error)) {
+          return await callCompactionLlmOnce(input, budget, callBudget, true);
+        }
+        throw error;
+      }
+    } catch (error: unknown) {
+      budget.remainingMs();
+      if (!isRetryableTransientError(error) || transientAttempt >= MAX_TRANSIENT_RETRIES) {
+        throw error;
+      }
+      await waitForRetry(resolveRetryDelayMs(error, transientAttempt), budget.signal);
+      budget.remainingMs();
+      transientAttempt += 1;
+    }
+  }
 }
 
 export async function callCompactionLlm(input: CompactionLlmInput): Promise<CompactionLlmResult> {
@@ -151,16 +385,31 @@ export async function callCompactionLlm(input: CompactionLlmInput): Promise<Comp
   // Attach handlers before starting work; late rejection is consumed by the race.
   const work = Promise.resolve().then(async () => {
     remainingMs();
-    try {
-      return await callCompactionLlmOnce(input, budget);
-    } catch (error: unknown) {
+    const callBudget = resolveCompactionCallBudget(input.route);
+    const chunks = splitConversationForCompaction(
+      filterSystemMessages(input.conversationMessages),
+      callBudget.inputTokens,
+    );
+    // map-reduce：从头到尾逐批摘要，每批把上一批摘要当锚点。最后一批即最终摘要，
+    // 因此「最早的需求」和「最新的状态」都在同一份摘要里，不会因为分批而丢头部。
+    let previousSummary = input.previousSummary;
+    let summary = '';
+    let inputTokens = 0;
+    let outputTokens = 0;
+    for (const chunk of chunks) {
       remainingMs();
-      // Only PTL is retryable; timeout/cancellation must never duplicate billing.
-      if (isPtlError(error)) {
-        return callCompactionLlmOnce(input, budget, true);
-      }
-      throw error;
+      const result = await runCompactionChunk(
+        { ...input, conversationMessages: chunk, ...(previousSummary ? { previousSummary } : {}) },
+        budget,
+        callBudget,
+      );
+      summary = result.summary;
+      previousSummary = result.summary;
+      inputTokens += result.inputTokens;
+      outputTokens += result.outputTokens;
     }
+    if (!summary) throw new Error('Compaction LLM returned empty summary');
+    return { summary, inputTokens, outputTokens };
   });
   try {
     const result = await Promise.race([stopPromise, work]);
@@ -175,6 +424,7 @@ export async function callCompactionLlm(input: CompactionLlmInput): Promise<Comp
 async function callCompactionLlmOnce(
   input: CompactionLlmInput,
   budget: CompactionBudget,
+  callBudget: CompactionCallBudget,
   textualRetry = false,
 ): Promise<CompactionLlmResult> {
   budget.remainingMs();
@@ -222,7 +472,9 @@ async function callCompactionLlmOnce(
       ...(input.sessionId ? { sessionId: input.sessionId } : {}),
       system: COMPACTION_SYSTEM_PROMPT,
       messages,
-      maxOutputTokens: input.route.maxTokens,
+      // 输出上限必须收敛：直接透传主模型的 `maxTokens` 会让「输入 + 输出」顶穿窗口，
+      // 压缩请求自己先 PTL。这里改用压缩调用自己的预算。
+      maxOutputTokens: callBudget.outputTokens,
       ...(input.route.contextWindow ? { contextWindowTokens: input.route.contextWindow } : {}),
       ...(input.route.contextWindowOverride
         ? { contextWindowOverrideTokens: input.route.contextWindowOverride }

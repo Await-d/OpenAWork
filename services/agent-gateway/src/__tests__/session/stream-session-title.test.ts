@@ -7,7 +7,7 @@ const mocks = vi.hoisted(() => ({
   appendSessionMessage: vi.fn(),
   generateSessionTitleLlm: vi.fn(),
   getSessionMessageByRequestId: vi.fn(),
-  isFirstUserMessage: vi.fn(() => false),
+  shouldRefreshSessionTitle: vi.fn(() => false),
   maybeAutoTitle: vi.fn(),
   sqliteGet: vi.fn(() => ({ metadata_json: '{}' })),
 }));
@@ -27,7 +27,7 @@ vi.mock('../../session/session-title.js', () => ({
 
 vi.mock('../../session/session-title-llm.js', () => ({
   generateSessionTitleLlm: mocks.generateSessionTitleLlm,
-  isFirstUserMessage: mocks.isFirstUserMessage,
+  shouldRefreshSessionTitle: mocks.shouldRefreshSessionTitle,
 }));
 
 vi.mock('../../infra/storage-paths.js', () => ({
@@ -108,7 +108,7 @@ describe('persistStreamUserMessage', () => {
     mocks.appendSessionMessage.mockReturnValue({ id: 'msg-persisted-user' });
     mocks.generateSessionTitleLlm.mockClear();
     mocks.getSessionMessageByRequestId.mockReset();
-    mocks.isFirstUserMessage.mockReturnValue(false);
+    mocks.shouldRefreshSessionTitle.mockReturnValue(false);
     mocks.maybeAutoTitle.mockClear();
     mocks.sqliteGet.mockClear();
   });
@@ -356,7 +356,7 @@ describe('persistStreamUserMessage', () => {
   // 不能依赖全局 fast / inline 选型——fast 未配置或上游不可用时会话图标会静默缺失。
   it('标题 / 图标生成使用会话主路由，不注入额外路由', () => {
     mocks.getSessionMessageByRequestId.mockReturnValue(null);
-    mocks.isFirstUserMessage.mockReturnValue(true);
+    mocks.shouldRefreshSessionTitle.mockReturnValue(true);
     const route = createChatRoute();
 
     persistStreamUserMessage({
@@ -377,7 +377,7 @@ describe('persistStreamUserMessage', () => {
   // （`task:<parent>:child:<childSessionId>`，与 buildDelegatedChildClientRequestId 同源）。
   it('task 子代理会话用自身运行键时生成标题 / 图标', () => {
     mocks.getSessionMessageByRequestId.mockReturnValue(null);
-    mocks.isFirstUserMessage.mockReturnValue(true);
+    mocks.shouldRefreshSessionTitle.mockReturnValue(true);
     mocks.sqliteGet.mockReturnValueOnce({
       metadata_json: JSON.stringify({ createdByTool: 'task', parentSessionId: 'parent-1' }),
     });
@@ -402,7 +402,7 @@ describe('persistStreamUserMessage', () => {
 
   it('task 子代理会话收到父侧通知键时仍跳过生成', () => {
     mocks.getSessionMessageByRequestId.mockReturnValue(null);
-    mocks.isFirstUserMessage.mockReturnValue(true);
+    mocks.shouldRefreshSessionTitle.mockReturnValue(true);
     mocks.sqliteGet.mockReturnValueOnce({
       metadata_json: JSON.stringify({ createdByTool: 'task', parentSessionId: 'parent-1' }),
     });
@@ -420,7 +420,7 @@ describe('persistStreamUserMessage', () => {
 
   it('普通会话收到网关内部键时跳过生成', () => {
     mocks.getSessionMessageByRequestId.mockReturnValue(null);
-    mocks.isFirstUserMessage.mockReturnValue(true);
+    mocks.shouldRefreshSessionTitle.mockReturnValue(true);
 
     persistStreamUserMessage({
       clientRequestId: 'cron-job-123-00000000-0000-4000-8000-000000000000',

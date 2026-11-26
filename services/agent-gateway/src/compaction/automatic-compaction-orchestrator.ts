@@ -1,6 +1,6 @@
 import type { CompactionSettings } from './compaction-policy.js';
 import type { ModelRouteConfig } from '../provider/model-router.js';
-import type { StreamCompactionChunk } from '@openAwork/shared';
+import type { StreamCompactionChunk, Message } from '@openAwork/shared';
 import {
   executeSessionCompaction,
   isAutoCompactCircuitBreakerTripped,
@@ -13,7 +13,7 @@ import {
   resolveEffectiveContextWindow,
 } from './context-window-resolver.js';
 import { resolveCompactionRoute } from '../provider/model-router.js';
-import { getCompactionProviderConfig } from '../provider/provider-config.js';
+import { getCompactionProviderConfig, getFastProviderConfig } from '../provider/provider-config.js';
 import { sqliteGet } from '../infra/db.js';
 import { listSessionMessagesV2 } from '../message/message-v2-adapter.js';
 import { publishSessionRunEvent } from '../session/session-run-events.js';
@@ -28,6 +28,7 @@ import {
   DEFAULT_AUTOMATIC_PRESERVE_RECENT_TOKENS,
   DEFAULT_AUTOMATIC_TAIL_TURNS,
   boundPreserveTokens,
+  estimateMessageTokens,
 } from './compaction-tail-budget.js';
 import { persistCompactionProjection } from './compaction-projection.js';
 import { logGatewayWarn } from '../infra/gateway-logger.js';
@@ -154,9 +155,23 @@ async function resolveCompactionRouteForUser(
     parseStoredJson(providerRow?.value),
     parseStoredJson(selectionRow?.value),
   );
-  return compactionProviderConfig
-    ? resolveCompactionRoute(compactionProviderConfig.provider, compactionProviderConfig.modelId)
-    : fallbackRoute;
+  if (compactionProviderConfig) {
+    return resolveCompactionRoute(
+      compactionProviderConfig.provider,
+      compactionProviderConfig.modelId,
+    );
+  }
+  // 未配置专职压缩模型时优先用 fast 通道：压缩读的正是接近窗口上限的历史，
+  // 而 120s 总时限 + 大 prompt 恰恰最容易被主模型/主渠道撞穿。`fast` 本就是
+  // 为辅助调用准备的通道，压缩属于同一类负载。
+  const fastProviderConfig = await getFastProviderConfig(
+    parseStoredJson(providerRow?.value),
+    parseStoredJson(selectionRow?.value),
+  );
+  if (fastProviderConfig) {
+    return resolveCompactionRoute(fastProviderConfig.provider, fastProviderConfig.modelId);
+  }
+  return fallbackRoute;
 }
 
 function publishStarted(
@@ -248,6 +263,78 @@ function publishCompleted(
   );
 }
 
+interface ToolOutputRecoveryInput {
+  readonly context: AutoCompactionContext;
+  readonly round: number;
+  readonly cause: CompactionCause;
+  readonly messages: Message[];
+  readonly currentTokens: number;
+  readonly maxTokens: number;
+  readonly targetRatio?: number;
+}
+
+/**
+ * 工具输出激进截断的共用实现（零 LLM 恢复）。
+ *
+ * 溢出恢复与「预防性压缩失败后的降级」走的都是同一条路：把最大的工具输出换成
+ * 占位符，把上下文拉回可用区间。返回新的 metadataJson；没截到东西则返回 null，
+ * 让调用方继续往下走。
+ */
+async function persistToolOutputRecovery(input: ToolOutputRecoveryInput): Promise<string | null> {
+  input.context.signal.throwIfAborted();
+  const targetRatio = input.targetRatio;
+  const truncationConfig =
+    targetRatio !== undefined && Number.isFinite(targetRatio) && targetRatio > 0 && targetRatio < 1
+      ? { ...AGGRESSIVE_TRUNCATION_CONFIG, targetTokenRatio: targetRatio }
+      : AGGRESSIVE_TRUNCATION_CONFIG;
+  const truncationResult = aggressiveTruncateToolOutputs(
+    input.messages,
+    input.currentTokens,
+    input.maxTokens,
+    truncationConfig,
+  );
+  if (
+    !truncationResult.success ||
+    !truncationResult.sufficient ||
+    truncationResult.truncatedCount <= 0
+  ) {
+    return null;
+  }
+  try {
+    publishStarted(input.context, input.round, input.cause, RUNTIME_REPLACE_STRATEGY);
+    input.context.signal.throwIfAborted();
+    const persisted = persistCompactionProjection({
+      clientRequestId: input.context.clientRequestId,
+      kind: 'tool_output',
+      metadataJson: input.context.metadataJson,
+      originalMessages: input.messages,
+      projectedMessages: truncationResult.messages,
+      round: input.round,
+      sessionId: input.context.sessionId,
+      truncatedCount: truncationResult.truncatedCount,
+      userId: input.context.userId,
+    });
+    publishCompleted(
+      input.context,
+      input.round,
+      input.cause,
+      `上下文超限，已持久化 ${truncationResult.truncatedCount} 个大型工具输出的快速投影。`,
+      {
+        compactedMessages: truncationResult.truncatedCount,
+        representedMessages: input.messages.length,
+        historyTokenEstimate: persisted.historyTokenEstimate,
+      },
+      `tool-output-${persisted.signature ?? Date.now()}`,
+    );
+    return persisted.metadataJson;
+  } catch (error: unknown) {
+    if (error instanceof Error && error.name === 'AbortError') throw error;
+    input.context.signal.throwIfAborted();
+    logGatewayWarn('tool output projection failed, falling through', error);
+    return null;
+  }
+}
+
 async function runProactive(input: ProactiveCompactionInput): Promise<ProactiveCompactionResult> {
   input.signal.throwIfAborted();
   const effectiveContextWindow = resolveEffectiveContextWindow(
@@ -270,6 +357,32 @@ async function runProactive(input: ProactiveCompactionInput): Promise<ProactiveC
   ) {
     return { triggered: false, metadataJson: input.metadataJson };
   }
+
+  const tryLocalDowngrade = async (): Promise<ProactiveCompactionResult | null> => {
+    const messages = listSessionMessagesV2({
+      sessionId: input.sessionId,
+      userId: input.userId,
+      statuses: ['final'],
+    });
+    const estimatedTokens = messages.reduce(
+      (total, message) => total + estimateMessageTokens(message),
+      0,
+    );
+    // 只有真顶到窗口才动手：还有余量时截断工具输出是白白丢信息。
+    if (estimatedTokens < effectiveContextWindow) return null;
+    const metadataJson = await persistToolOutputRecovery({
+      context: input,
+      round: input.round,
+      cause: 'proactive_near_overflow',
+      messages,
+      currentTokens: Math.max(estimatedTokens, input.lastRoundUsage.inputTokens),
+      maxTokens: effectiveContextWindow,
+      ...(input.route.autoCompactTargetRatio !== undefined
+        ? { targetRatio: input.route.autoCompactTargetRatio }
+        : {}),
+    });
+    return metadataJson ? { triggered: true, metadataJson } : null;
+  };
 
   try {
     const compactionRoute = await resolveCompactionRouteForUser(input.userId, input.route);
@@ -313,6 +426,9 @@ async function runProactive(input: ProactiveCompactionInput): Promise<ProactiveC
         'proactive_near_overflow',
         compactionResult.llmErrorMessage,
       );
+      // 失败后立即降到零 LLM 降级，不再空等 30~300s 冷却。
+      const downgraded = await tryLocalDowngrade();
+      if (downgraded) return downgraded;
       return { triggered: false, metadataJson: compactionResult.metadataJson };
     }
     if (
@@ -339,6 +455,8 @@ async function runProactive(input: ProactiveCompactionInput): Promise<ProactiveC
     input.signal.throwIfAborted();
     publishFailed(input, input.round, 'proactive_near_overflow', error);
     logGatewayWarn('proactive compaction failed', error);
+    const downgraded = await tryLocalDowngrade();
+    if (downgraded) return downgraded;
     return { triggered: false, metadataJson: input.metadataJson };
   }
 }
@@ -353,8 +471,13 @@ async function runOverflow(input: OverflowCompactionInput): Promise<OverflowComp
     input.route.contextWindowOverride,
   );
   let discoveredLimit: { currentTokens: number; maxTokens: number } | undefined;
+  // 「上游报了类型不明的溢出错」也算信号：文案可能抽不出 token 数，但仍然是溢出。
+  let contextLimitRecognized = false;
   if (roundResult.stopReason === 'error' && roundResult.upstreamError) {
     const parsed = parseContextLimitError(roundResult.upstreamError);
+    if (parsed) {
+      contextLimitRecognized = true;
+    }
     if (parsed && parsed.maxTokens > 0) {
       discoveredLimit = { currentTokens: parsed.currentTokens, maxTokens: parsed.maxTokens };
       recordDiscoveredContextWindow(
@@ -391,10 +514,41 @@ async function runOverflow(input: OverflowCompactionInput): Promise<OverflowComp
   });
   const cause = roundResult.usage ? 'usage_overflow' : 'provider_overflow';
 
-  if (discoveredLimit && discoveredLimit.currentTokens > discoveredLimit.maxTokens) {
-    const tokenGap = discoveredLimit.currentTokens - discoveredLimit.maxTokens;
-    const reactiveResult = reactiveCompactByTokenGap(allMessages, tokenGap);
-    if (reactiveResult?.recovered && reactiveResult.tokensFreed >= tokenGap) {
+  // 本地兜底不得依赖「上游报错能被解析出数字」：中转/非 OpenAI 系渠道经常抽不出
+  // token 数，此前会让第①②级（快速投影 / 工具输出截断）整体跳过，直接落到最重的
+  // LLM 摘要（它读的正是刚溢出过的全量历史，最不可能成功）—— 这就是「压缩很容易
+  // 失败」的主路径。这里改成「解析值 → 本轮 usage → 本地估算」三级兜底。
+  const estimatedHistoryTokens = allMessages.reduce(
+    (total, message) => total + estimateMessageTokens(message),
+    0,
+  );
+  const overflowTokenGap = (() => {
+    if (discoveredLimit && discoveredLimit.currentTokens > discoveredLimit.maxTokens) {
+      return discoveredLimit.currentTokens - discoveredLimit.maxTokens;
+    }
+    if (typeof effectiveContextWindow !== 'number') return undefined;
+    const currentTokens =
+      roundResult.usage && roundResult.usage.totalTokens > 0
+        ? roundResult.usage.totalTokens
+        : estimatedHistoryTokens;
+    return currentTokens > effectiveContextWindow ? currentTokens - effectiveContextWindow : 0;
+  })();
+
+  const persistReactiveProjection = async (
+    allowEstimatedGap: boolean,
+  ): Promise<OverflowCompactionResult | null> => {
+    if (!discoveredLimit && !allowEstimatedGap) return null;
+    if (!discoveredLimit && overflowTokenGap === undefined && !contextLimitRecognized) {
+      return null;
+    }
+    // gap 未知时交给 `reactiveCompactByTokenGap` 自己的「丢 20% 组」兜底分支。
+    const reactiveGap =
+      overflowTokenGap !== undefined && overflowTokenGap > 0 ? overflowTokenGap : undefined;
+    const reactiveResult = reactiveCompactByTokenGap(allMessages, reactiveGap);
+    if (
+      reactiveResult?.recovered &&
+      (overflowTokenGap === undefined || reactiveResult.tokensFreed >= overflowTokenGap)
+    ) {
       try {
         const remainingIds = new Set(reactiveResult.remainingMessages.map((message) => message.id));
         const droppedMessages = allMessages.filter((message) => !remainingIds.has(message.id));
@@ -430,59 +584,43 @@ async function runOverflow(input: OverflowCompactionInput): Promise<OverflowComp
         logGatewayWarn('reactive compaction projection failed, falling through', error);
       }
     }
-  }
+    return null;
+  };
 
-  if (discoveredLimit && discoveredLimit.currentTokens > 0) {
-    const truncationConfig =
-      input.route.autoCompactTargetRatio !== undefined &&
-      Number.isFinite(input.route.autoCompactTargetRatio) &&
-      input.route.autoCompactTargetRatio > 0 &&
-      input.route.autoCompactTargetRatio < 1
-        ? {
-            ...AGGRESSIVE_TRUNCATION_CONFIG,
-            targetTokenRatio: input.route.autoCompactTargetRatio,
-          }
-        : AGGRESSIVE_TRUNCATION_CONFIG;
-    const truncationResult = aggressiveTruncateToolOutputs(
-      allMessages,
-      discoveredLimit.currentTokens,
-      discoveredLimit.maxTokens,
-      truncationConfig,
-    );
-    if (truncationResult.success && truncationResult.sufficient) {
-      try {
-        publishStarted(input, input.round, cause, RUNTIME_REPLACE_STRATEGY);
-        input.signal.throwIfAborted();
-        const persisted = persistCompactionProjection({
-          clientRequestId: input.clientRequestId,
-          kind: 'tool_output',
-          metadataJson: input.metadataJson,
-          originalMessages: allMessages,
-          projectedMessages: truncationResult.messages,
-          round: input.round,
-          sessionId: input.sessionId,
-          truncatedCount: truncationResult.truncatedCount,
-          userId: input.userId,
-        });
-        publishCompleted(
-          input,
-          input.round,
-          cause,
-          `上下文超限，已持久化 ${truncationResult.truncatedCount} 个大型工具输出的快速投影。`,
-          {
-            compactedMessages: truncationResult.truncatedCount,
-            representedMessages: allMessages.length,
-            historyTokenEstimate: persisted.historyTokenEstimate,
-          },
-          `tool-output-${persisted.signature ?? Date.now()}`,
-        );
-        return { triggered: true, recovered: true, metadataJson: persisted.metadataJson };
-      } catch (error: unknown) {
-        if (error instanceof Error && error.name === 'AbortError') throw error;
-        input.signal.throwIfAborted();
-        logGatewayWarn('tool output projection failed, falling through', error);
-      }
+  const persistToolOutputProjection = async (
+    allowEstimatedGap: boolean,
+  ): Promise<OverflowCompactionResult | null> => {
+    if (!discoveredLimit && !allowEstimatedGap) return null;
+    const currentTokens = discoveredLimit
+      ? discoveredLimit.currentTokens
+      : typeof effectiveContextWindow === 'number'
+        ? Math.max(estimatedHistoryTokens, roundResult.usage?.totalTokens ?? 0)
+        : undefined;
+    const maxTokens = discoveredLimit?.maxTokens ?? effectiveContextWindow;
+    if (currentTokens === undefined || typeof maxTokens !== 'number' || currentTokens <= 0) {
+      return null;
     }
+    const metadataJson = await persistToolOutputRecovery({
+      context: input,
+      round: input.round,
+      cause,
+      messages: allMessages,
+      currentTokens,
+      maxTokens,
+      ...(input.route.autoCompactTargetRatio !== undefined
+        ? { targetRatio: input.route.autoCompactTargetRatio }
+        : {}),
+    });
+    return metadataJson ? { triggered: true, recovered: true, metadataJson } : null;
+  };
+
+  if (discoveredLimit && discoveredLimit.currentTokens > discoveredLimit.maxTokens) {
+    const confirmedReactive = await persistReactiveProjection(false);
+    if (confirmedReactive) return confirmedReactive;
+  }
+  if (discoveredLimit && discoveredLimit.currentTokens > 0) {
+    const confirmedToolOutput = await persistToolOutputProjection(false);
+    if (confirmedToolOutput) return confirmedToolOutput;
   }
 
   try {
@@ -495,6 +633,10 @@ async function runOverflow(input: OverflowCompactionInput): Promise<OverflowComp
       metadataJson: input.metadataJson,
       requestKind: 'session_memory',
       round: input.round,
+      // 压完仍超限就必须让位给下一级：否则下一轮又溢出、又“成功”，空转到轮次上限。
+      ...(typeof effectiveContextWindow === 'number'
+        ? { autoCompactThreshold: effectiveContextWindow }
+        : {}),
     });
     input.signal.throwIfAborted();
     if (smResult?.success) {
@@ -518,6 +660,15 @@ async function runOverflow(input: OverflowCompactionInput): Promise<OverflowComp
     if (error instanceof Error && error.name === 'AbortError') throw error;
     input.signal.throwIfAborted();
     logGatewayWarn('session memory compaction failed, falling through', error);
+  }
+
+  // 没有可解析的数字证据时，才在这一层用估算 gap 兜底：确认溢出的路径仍保持
+  // reactive → aggressive → session-memory → full 的既定顺序。
+  if (!discoveredLimit) {
+    const estimatedReactive = await persistReactiveProjection(true);
+    if (estimatedReactive) return estimatedReactive;
+    const estimatedToolOutput = await persistToolOutputProjection(true);
+    if (estimatedToolOutput) return estimatedToolOutput;
   }
 
   if (isAutoCompactCircuitBreakerTripped(input.metadataJson)) {

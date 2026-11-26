@@ -143,7 +143,11 @@ function payload(toolName: string, toolCallId: string) {
 }
 
 function assertRecoveryRequests(): void {
-  expect(upstream.requests).toHaveLength(2);
+  // 压缩调用现在有自己的输入预算（窗口 × 0.6 − 输出 − 提示词预留），超出预算的历史
+  // 会被拆成多批摘要，因此「恢复链路真的打到上游」不再等价于「恰好 2 次请求」：
+  // 本夹具的窗口只有 2K、种子历史却远超它，压缩会合法地产生多批摘要调用。
+  // 仍然锁定两条真实不变量：至少一次模型轮请求，且全部走流式。
+  expect(upstream.requests.length).toBeGreaterThanOrEqual(2);
   const requestBodies = upstream.requests.map((body) => JSON.parse(body) as { stream?: boolean });
   expect(requestBodies.every((body) => body.stream === true)).toBe(true);
 }
@@ -253,11 +257,13 @@ describe('任务5权限/问题恢复真实 stream seam', { timeout: 30_000 }, ()
       writeChunk: () => undefined,
     });
 
-    // Both runners may use streaming transport; distinguish the independent title prompt.
-    expect(upstream.requests).toHaveLength(2);
-    expect(upstream.requests.filter((body) => !body.includes('你是一个标题生成器'))).toHaveLength(
-      1,
+    // 本用例只关心一件事：首次 413 后必须停下，同一超限上下文不得重发。
+    // 标题生成是独立的 fire-and-forget 辅助请求（且会话已有标题时不发），
+    // 把它计入总请求数会让门禁依赖时序，因此直接过滤掉。
+    const nonTitleRequests = upstream.requests.filter(
+      (body) => !body.includes('你是一个标题生成器'),
     );
+    expect(nonTitleRequests).toHaveLength(1);
     expect(result.stopReason).toBe('error');
     expect(result.statusCode).toBe(200);
   });

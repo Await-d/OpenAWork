@@ -2,73 +2,92 @@ import type { ModelRouteConfig } from '../provider/model-router.js';
 import { Effect } from 'effect';
 import { sqliteGet, sqliteRun } from '../infra/db.js';
 import { runUpstreamGenerate } from '../v2-runtime/upstream/index.js';
-import { parseSessionMetadataJson } from './session-workspace-metadata.js';
+import {
+  SESSION_TITLE_MAX_CJK_CHARS,
+  SESSION_TITLE_MAX_LATIN_CHARS,
+  readSessionTitleSnapshot,
+  truncateSessionTitle,
+} from './session-title.js';
 import { logGatewayWarn } from '../infra/gateway-logger.js';
 
-const TITLE_SYSTEM_PROMPT = `你是一个标题生成器。你输出一个会话标题和一个 emoji 图标，仅此而已。
+/**
+ * 标题 / 图标生成的提示词。
+ *
+ * 设计要点是「可区分」而不是「极短」：旧版把标题限制在 4–12 个字符，
+ * 中文勉强够用、英文只够两个词，模型只能吐出「分析」「优化」这类泛词，
+ * 一屏会话看上去全都一样。这里的约束改成「动作 + 对象 + 关键限定词」，
+ * 并明确禁止只写元词。
+ */
+const TITLE_SYSTEM_PROMPT = `你是一个会话命名器。你输出一个会话标题和一个 emoji 图标，仅此而已。
 
 <task>
-生成一个简短标题，帮助用户之后能找回这段会话，并选一个最能代表会话主题的单个 emoji。
+用户在会话列表里会看到很多条会话。你的任务是给这段会话起一个「之后能一眼认出来」的名字，
+并选一个最能代表主题的单个 emoji。
 
-严格遵守 <rules> 中的所有规则。
-阅读 <examples> 以了解什么是合格的标题。
 输出必须**正好两行**：
-- 第 1 行：标题（4–12 个字符，严格限制，自己仔细数）
-- 第 2 行：一个最能代表主题的单个 emoji 字符
-- 不要加任何解释
+- 第 1 行：标题
+- 第 2 行：一个最能代表主题的单个 emoji
+- 不要加任何解释、编号或 markdown
 </task>
 
 <rules>
-- 必须与用户消息使用相同的语言（用户用中文就输出中文标题，用英文就输出英文标题）
-- 标题必须语法正确、读起来自然，不要拼凑词汇
-- 标题里绝不出现工具名（如 "read tool"、"bash tool"、"edit tool"）
-- 聚焦用户之后想要找回时的主题或问题
-- 措辞多样化，避免每次都以同样的词（例如 "Analyzing"、"分析"）开头
-- 用户提到文件时，聚焦"用户想对文件做什么"，而非"用户分享了文件"
-- 保持原样：技术术语、数字、文件名、HTTP 状态码
-- 移除：the、this、my、a、an、"这个"、"我的" 之类的冗词
-- 绝不假设技术栈
-- 不要调用任何工具
-- 绝不回答问题本身，只为会话生成标题
-- 生成标题时，标题里不要出现"总结"/"生成"/"summarizing"/"generating" 这类元描述
-- 绝不拒绝生成，也不要抱怨输入内容
-- 即使输入极少，也要输出有意义的标题
-- 如果用户消息是很短或对话性的（如 "hello"、"lol"、"你好"、"在吗"）：
-  → 生成反映用户语气/意图的标题（例如 "打招呼"、"闲聊"、"简短问候"、"Greeting"、"Quick check-in" 等）
+- 标题语言必须与用户消息一致（中文消息 → 中文标题；英文消息 → 英文标题）
+- 长度预算：中文不超过 ${SESSION_TITLE_MAX_CJK_CHARS} 个字；英文不超过 ${SESSION_TITLE_MAX_LATIN_CHARS} 个字符
+- 标题要能回答「用户在这条会话里想让谁做什么」，写成「动作 + 对象 + 关键限定词」
+- 必须包含能让这条会话与其他会话区分开的那个关键限定词（模块名、文件名、功能名、错误码、平台名）
+- 优先保留：技术术语、数字、文件名、接口路径、HTTP 状态码、错误信息原文
+- 禁止只写「分析」「优化」「修复」「问题」「讨论」「帮忙」这类不承载主题的元词；它们可以作为谓语，但不能独占标题
+- 禁止出现工具名（read / bash / edit / grep 等），禁止描述「AI 正在做什么」
+- 禁止出现「总结」「生成」「命名」「summarizing」「generating」这类元描述
+- 用户消息可能很长（带背景铺垫、多个问题、代码或日志）：只提炼任务主题，不要照抄开头那段
+- 用户一条消息里提多个问题时：同属一个主题就概括成一句；互不相关时取最关键的一项，
+  并在标题末尾补「等N项」（如「待发队列重复发送 等3项」），不要只复述第一条，也不要罗列全部
+- 禁止把「请帮我处理下面几个问题」这类引导句当成标题内容
+- 不要复述用户的整句话，要提炼；不要臆测技术栈
+- 用自然短语，不要用「A 与 B」式的关键词罗列，也不要在标题里放标点堆砌
+- 用户提到文件时，写「对文件做了什么」，不要写「用户上传了文件」
+- 不要调用任何工具，不要回答问题本身
+- 即使用户消息很短，也要给出有意义的标题：
+  - 纯问候 / 寒暄（「你好」「在吗」「lol」）→ 如实描述语气，如「打招呼」「简短问候」「Greeting」
+  - 只有一个报错或一段日志 → 用其中的关键标识作为主题
 </rules>
 
 <examples>
-"debug 500 errors in production" →
-调试生产500错误
-🐛
+"请帮我修复会话标题自动生成时被硬截断导致语义丢失的问题" →
+会话标题截断修复
+🏷️
 
-"refactor user service" →
-重构用户服务
-🔧
+"帮我看一下待发队列在多端并发时为什么会重复发送" →
+待发队列重复发送排查
+🔁
 
-"why is app.js failing" →
-app.js故障排查
-🔍
-
-"implement rate limiting" →
-实现限流
-⚡
-
-"how do I connect postgres to my API" →
-Postgres连API
-🗄️
-
-"best practices for React hooks" →
-React Hooks实践
-⚛️
-
-"@src/auth.ts can you add refresh token support" →
-刷新Token支持
+"@src/auth.ts 加上 refresh token 支持" →
+auth.ts 刷新 Token 支持
 🔑
 
+"debug 500 errors in production when the gateway restarts" →
+Gateway 重启后 500 排查
+🐛
+
+"can you refactor the session composer queue claim logic to avoid duplicate sends" →
+Composer 队列租约重构
+🔧
+
+"how do I connect postgres to my API" →
+Postgres 接入 API
+🗄️
+
+"best practices for React hooks dependency arrays" →
+React Hooks 依赖数组取舍
+⚛️
+
 "@App.tsx add dark mode toggle" →
-添加暗色模式
+App.tsx 暗色模式开关
 🌙
+
+"你好" →
+打招呼
+👋
 </examples>`;
 
 export interface TitleLlmInput {
@@ -95,10 +114,43 @@ export interface TitleLlmInput {
  */
 export const TITLE_LLM_MAX_OUTPUT_TOKENS = 2048;
 
+/**
+ * 标题生成的输入预算。
+ *
+ * 「一次性提一堆问题」的消息很容易上万字（含背景、代码、日志），
+ * 整段送上去既可能撞上游上下文限制、也会把模型注意力带到铺垫上。
+ * 命名只需要主题，因此先截断再送；截断位置不影响已抽取的前半部分主题。
+ */
+export const TITLE_LLM_MAX_INPUT_CHARS = 6000;
+
+/**
+ * 允许重新命名的用户回合上限。
+ *
+ * 首条消息可能只是「你好」「继续」，此时任何命名都没有信息量。
+ * 允许在最初几轮内重试，一旦拿到 LLM 标题（`titleSource = 'llm'`）或用户手改
+ * （`manual`）就立即停止，因此最多产生 3 次上游调用，不会随会话变长反复烧钱。
+ */
+export const SESSION_TITLE_REFRESH_MAX_USER_TURNS = 3;
+
+/**
+ * 当前会话是否还需要（还可以）生成标题。
+ *
+ * 判定口径与写入时的守卫必须一致：标题为空或以 `heuristic` 为来源才算「待命名」，
+ * 人工命名是终态。
+ */
+export function shouldRefreshSessionTitle(sessionId: string, userId: string): boolean {
+  const userTurns = countUserTurns(sessionId, userId);
+  if (userTurns < 1 || userTurns > SESSION_TITLE_REFRESH_MAX_USER_TURNS) return false;
+
+  const snapshot = readSessionTitleSnapshot(sessionId, userId);
+  return snapshot.title.trim() === '' || snapshot.titleSource === 'heuristic';
+}
+
 export async function generateSessionTitleLlm(input: TitleLlmInput): Promise<void> {
-  const { titleEmpty, iconEmpty } = getSessionTitleAndIconState(input.sessionId, input.userId);
-  // Skip only when both title and icon are already set
-  if (!titleEmpty && !iconEmpty) {
+  const snapshot = readSessionTitleSnapshot(input.sessionId, input.userId);
+  const canReplaceTitle = snapshot.title.trim() === '' || snapshot.titleSource === 'heuristic';
+  // 标题与图标都已就位才完全跳过；只要有一项缺失就值得问一次模型。
+  if (!canReplaceTitle && !snapshot.iconEmpty) {
     return;
   }
 
@@ -110,14 +162,11 @@ export async function generateSessionTitleLlm(input: TitleLlmInput): Promise<voi
 
     const { title, emoji } = parseTitleLlmOutput(rawOutput);
 
-    if (titleEmpty && title && title.length >= 4) {
-      sqliteRun(
-        "UPDATE sessions SET title = ?, updated_at = datetime('now') WHERE id = ? AND user_id = ? AND COALESCE(TRIM(title), '') = ''",
-        [title, input.sessionId, input.userId],
-      );
+    if (canReplaceTitle && title) {
+      writeGeneratedTitle({ sessionId: input.sessionId, userId: input.userId, title });
     }
 
-    if (iconEmpty && emoji) {
+    if (snapshot.iconEmpty && emoji) {
       saveSessionIcon(input.sessionId, input.userId, emoji);
     }
   } catch (error: unknown) {
@@ -126,8 +175,10 @@ export async function generateSessionTitleLlm(input: TitleLlmInput): Promise<voi
 }
 
 /**
- * 解析标题模型输出：第一行标题（截断到 12 字符），第二行必须是单个合法 emoji。
+ * 解析标题模型输出：第一行标题，第二行必须是单个合法 emoji。
+ *
  * 两行性质固定，仅按序取值，避免标题 / emoji 顺序颠倒时错位写入。
+ * 标题超出预算时按语义边界收敛（不切碎单词），而不是 `substring` 硬切。
  */
 function parseTitleLlmOutput(rawOutput: string): { title?: string; emoji?: string } {
   const lines = rawOutput
@@ -139,12 +190,59 @@ function parseTitleLlmOutput(rawOutput: string): { title?: string; emoji?: strin
     return {};
   }
 
-  const titleLine = lines[0]!;
+  const titleLine = normalizeTitleLine(lines[0]!);
   const emojiLine = lines.length >= 2 ? lines[1] : undefined;
   return {
-    title: titleLine.length > 12 ? titleLine.substring(0, 12) : titleLine,
+    ...(titleLine ? { title: titleLine } : {}),
     ...(emojiLine && isValidEmoji(emojiLine) ? { emoji: emojiLine } : {}),
   };
+}
+
+/** 去掉模型偶尔带出的序号 / 项目符号 / 引号，再收敛到长度预算。 */
+function normalizeTitleLine(line: string): string {
+  const cleaned = line
+    .replace(/^[-*#>+\s]+/, '')
+    .replace(/^\d+[.)、]\s*/, '')
+    .replace(/^["'“”「」『』`]+/, '')
+    .replace(/["'“”「」『』`]+$/, '')
+    .trim();
+  if (!cleaned) return '';
+  return truncateSessionTitle(cleaned);
+}
+
+/**
+ * 写入模型命名的标题。
+ *
+ * SQL 里带双重守卫：标题仍为空、或仍是启发式占位。这样即使模型响应期间
+ * 用户已经手动改了标题（`titleSource = 'manual'`），也不会把它覆盖掉。
+ * `json_set` 只在原 JSON 合法时原地更新，避免把坏元数据变成异常。
+ */
+function writeGeneratedTitle(input: { sessionId: string; userId: string; title: string }): void {
+  sqliteRun(
+    `UPDATE sessions
+        SET title = ?,
+            metadata_json = CASE
+              WHEN json_valid(metadata_json) THEN json_set(metadata_json, '$.titleSource', 'llm')
+              ELSE json_object('titleSource', 'llm')
+            END,
+            updated_at = datetime('now')
+      WHERE id = ? AND user_id = ?
+        AND (COALESCE(TRIM(title), '') = ''
+             OR (json_valid(metadata_json)
+                 AND json_extract(metadata_json, '$.titleSource') = 'heuristic'))`,
+    [input.title, input.sessionId, input.userId],
+  );
+}
+
+/**
+ * 将标题模型的输入收敛到可接受长度。
+ *
+ * 截断而不是拒绝：前 6000 字符已足够提炼主题，尾部段落只增加上游失败概率。
+ */
+function clampTitleInput(userMessage: string): string {
+  const text = userMessage.trim();
+  if (text.length <= TITLE_LLM_MAX_INPUT_CHARS) return text;
+  return `${text.slice(0, TITLE_LLM_MAX_INPUT_CHARS)}\n…（消息过长，以下省略）`;
 }
 
 async function callTitleLlm(
@@ -175,7 +273,7 @@ async function callTitleLlm(
         messages: [
           {
             role: 'user',
-            content: `请为下面这段会话生成标题：\n${userMessage}`,
+            content: `请为下面这段会话生成标题：\n${clampTitleInput(userMessage)}`,
           },
         ],
         maxOutputTokens: TITLE_LLM_MAX_OUTPUT_TOKENS,
@@ -211,53 +309,36 @@ function isValidEmoji(text: string): boolean {
 
 function saveSessionIcon(sessionId: string, userId: string, icon: string): void {
   try {
-    const row = sqliteGet<{ metadata_json: string }>(
-      'SELECT metadata_json FROM sessions WHERE id = ? AND user_id = ?',
-      [sessionId, userId],
+    // 用 `json_set` 单条写入而不是读-改-写：避免覆盖同期间其它字段的更新，
+    // 也避免把「读到的旧快照」整体写回。
+    sqliteRun(
+      `UPDATE sessions
+          SET metadata_json = CASE
+                WHEN json_valid(metadata_json) THEN json_set(metadata_json, '$.icon', ?)
+                ELSE json_object('icon', ?)
+              END
+        WHERE id = ? AND user_id = ?
+          AND COALESCE(json_extract(metadata_json, '$.icon'), '') = ''`,
+      [icon, icon, sessionId, userId],
     );
-    const metadata = row ? parseSessionMetadataJson(row.metadata_json) : {};
-    metadata['icon'] = icon;
-    sqliteRun('UPDATE sessions SET metadata_json = ? WHERE id = ? AND user_id = ?', [
-      JSON.stringify(metadata),
-      sessionId,
-      userId,
-    ]);
   } catch (error: unknown) {
     logGatewayWarn('Failed to save session icon:', error);
   }
 }
 
-export function isFirstUserMessage(sessionId: string, userId: string): boolean {
-  const count =
+function countUserTurns(sessionId: string, userId: string): number {
+  return (
     sqliteGet<{ count: number }>(
       "SELECT COUNT(1) AS count FROM message_v2 WHERE session_id = ? AND user_id = ? AND json_extract(data, '$.role') = 'user'",
       [sessionId, userId],
-    )?.count ?? 0;
-  return count === 1;
+    )?.count ?? 0
+  );
 }
 
-function getSessionTitleAndIconState(
-  sessionId: string,
-  userId: string,
-): { titleEmpty: boolean; iconEmpty: boolean } {
-  const row = sqliteGet<{ title: string | null; metadata_json: string | null }>(
-    'SELECT title, metadata_json FROM sessions WHERE id = ? AND user_id = ?',
-    [sessionId, userId],
-  );
-  const titleEmpty = !row?.title || row.title.trim() === '';
-  let iconEmpty = true;
-  if (row?.metadata_json) {
-    try {
-      const meta = JSON.parse(row.metadata_json) as Record<string, unknown>;
-      const icon = meta['icon'];
-      iconEmpty = !icon || typeof icon !== 'string' || icon.trim().length === 0;
-    } catch {
-      iconEmpty = true;
-    }
-  }
-  return { titleEmpty, iconEmpty };
+export function isFirstUserMessage(sessionId: string, userId: string): boolean {
+  return countUserTurns(sessionId, userId) === 1;
 }
 
 export function isSessionTitleEmpty(sessionId: string, userId: string): boolean {
-  return getSessionTitleAndIconState(sessionId, userId).titleEmpty;
+  return readSessionTitleSnapshot(sessionId, userId).title.trim() === '';
 }

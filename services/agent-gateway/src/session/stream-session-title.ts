@@ -6,7 +6,7 @@ import type { MessageContent } from '@openAwork/shared';
 import { resolveSessionInputImage } from '../message/input-image-resolver.js';
 import { maybeAutoTitle } from './session-title.js';
 import type { ModelRouteConfig } from '../provider/model-router.js';
-import { generateSessionTitleLlm, isFirstUserMessage } from './session-title-llm.js';
+import { generateSessionTitleLlm, shouldRefreshSessionTitle } from './session-title-llm.js';
 import { sqliteGet, sqliteTransaction } from '../infra/db.js';
 import { parseSessionMetadataJson } from './session-workspace-metadata.js';
 import { isGatewayInternalRequestKey } from '../handoff/store/handoff-store.js';
@@ -177,12 +177,16 @@ export function persistStreamUserMessage(input: PersistStreamUserMessageInput): 
   // 唯一例外是 task 子代理会话自身的运行键（`task:<parent>:child:<childSessionId>`）——
   // 子代理同样生成图标；父侧 task-* 通知键（task-job / task-reminder /
   // task-parent-decision / task-auto-resume）仍按内部键跳过。
+  //
+  // 触发条件是「标题仍待命名」而不是「这是第一条消息」：首条消息常常只是
+  // 「你好」「继续」，按条数判定会让标题永久停在无信息量的占位值上。
+  // `shouldRefreshSessionTitle` 自带回合上限与来源判定，拿到模型标题或用户手改后即停止。
   const isInternalRequestKey = isGatewayInternalRequestKey(input.clientRequestId);
   const isTaskChildRun =
     isTaskCreatedSession && isDelegatedChildClientRequestId(input.clientRequestId);
   if (
     input.route &&
-    isFirstUserMessage(input.sessionId, input.userId) &&
+    shouldRefreshSessionTitle(input.sessionId, input.userId) &&
     (!isInternalRequestKey || isTaskChildRun)
   ) {
     void generateSessionTitleLlm({

@@ -12,6 +12,7 @@ const mocks = vi.hoisted(() => ({
   resolveEffectiveContextWindow: vi.fn(),
   isAutoCompactCircuitBreakerTripped: vi.fn(),
   getCompactionProviderConfig: vi.fn(),
+  getFastProviderConfig: vi.fn(),
   resolveCompactionRoute: vi.fn(),
   sqliteGet: vi.fn(),
   recordDiscoveredContextWindow: vi.fn(),
@@ -52,6 +53,7 @@ vi.mock('../../compaction/compaction-projection.js', () => ({
 vi.mock('../../infra/db.js', () => ({ sqliteGet: mocks.sqliteGet }));
 vi.mock('../../provider/provider-config.js', () => ({
   getCompactionProviderConfig: mocks.getCompactionProviderConfig,
+  getFastProviderConfig: mocks.getFastProviderConfig,
 }));
 vi.mock('../../provider/model-router.js', () => ({
   resolveCompactionRoute: mocks.resolveCompactionRoute,
@@ -94,6 +96,7 @@ beforeEach(() => {
   mocks.isAutoCompactCircuitBreakerTripped.mockReturnValue(false);
   mocks.listSessionMessagesV2.mockReturnValue([message('u1', 'user'), message('a1', 'assistant')]);
   mocks.getCompactionProviderConfig.mockResolvedValue(null);
+  mocks.getFastProviderConfig.mockResolvedValue(null);
   mocks.executeSessionCompaction.mockResolvedValue({
     durableSummary: { newlySummarizedMessages: 1, totalRepresentedMessages: 1, signature: 'sig' },
     metadataJson: '{"compacted":true}',
