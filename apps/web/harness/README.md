@@ -136,6 +136,38 @@ NODE_PATH=packages/browser-automation/node_modules \
   围栏块则让位给消息级折叠（`MessageFoldContext`），短正文仍保留自带的「展开思考」。
   这两条分别由 harness 的"思考内代码块 / 思考围栏归属"与 `fold-policy.test.tsx` 守卫。
 
+## 「思考过程」折叠行单行验收（`reasoning-notice-one-line`）
+
+对应 `src/components/chat/session/ChatPageSections.tsx` 的 `HiddenReasoningNotice`
+（关闭「显示 AI 的思考过程」后的折叠占位行）。
+
+该行必须与工具行同构：**一行**内既有标题「思考过程」，也有思考内容的最新一句。
+此前它只有标题本身，夹在一串工具行之间像凭空多了一条空行。
+
+| 项           | 说明                                                                                                   |
+| ------------ | ------------------------------------------------------------------------------------------------------ |
+| 单行高度     | 整行高度 ≤ 26px（2px 上下内距 + 12px × 1.5 行高），长内容不得折成两行                                  |
+| 真实截断     | 超长一句 `scrollWidth > clientWidth`，且计算样式为 `nowrap` + `ellipsis` + `hidden`                    |
+| 文本不裁剪   | 预览文本本身不被 JS 裁切（`title` 悬停可看完整一句），截断只发生在渲染层                               |
+| 不撑破内容列 | 行的右缘不越过内容列右缘；标题左缘与内容列左缘对齐（靠 `margin-left: -6px` 抵消自身 padding）          |
+| 最新一句     | 多行思考取**最后一个非空行**（流式期间跟着最新思考走），空行不算                                       |
+| 展开 / 收起  | 折叠态无正文容器；点击后正文出现、标题行不再重复预览、高度上限 `min(60vh, 480px)` 且块内滚动；再点收起 |
+| 主题链       | 行颜色由主题 token 解析（非透明），token 缺失时不会静默退化成继承色                                    |
+
+### 运行
+
+```bash
+# 同样需要 Vite dev server 已在 127.0.0.1:5173 运行
+NODE_PATH=packages/browser-automation/node_modules \
+  bun apps/web/harness/verify-reasoning-notice-one-line.ts
+```
+
+### 为什么需要它
+
+- **jsdom 没有布局引擎**：`scrollWidth` / `clientWidth` 恒为 0，任何「单测通过」都无法证明
+  省略号真的生效；少一个 `min-width: 0` 就会让 `white-space: nowrap` 把内容列撑出视口。
+- 与工具行**同一行高节奏**（12px / 2px 内距）是这条改动的全部目的，只能靠真实排版量出来。
+
 ## 对话 finalize 自动贴底验收（`scroll-finalize`）
 
 对应 `components/conversation-runtime/scroll/use-scroll-manager.ts` 与
@@ -179,6 +211,45 @@ NODE_PATH=packages/browser-automation/node_modules \
   之后才跳到最新（慢机 / 后台标签页下更久）。开屏贴底必须由 layout effect 的同步首帧
   在第一帧绘制前完成（`prePaintDistance` 断言），并由 ResizeObserver 的
   `layoutOnly` 对账兜住打开后的迟到增长。
+
+## team 角色窗口墙验收（`team-card-wall`）
+
+对应 `pages/team/conversation/extras/TeamMultiLayerCardWall.tsx` 与
+`conversation/TeamConversationLayerSidePanel.tsx` 在 480 / 760 / 1030 三档面板宽下的真实排版，
+外加一个 `dual` 用例复刻 1920 视口下的「主对话 + 角色窗口墙」宽度分配。
+
+| 项            | 说明                                                                                        |
+| ------------- | ------------------------------------------------------------------------------------------- |
+| 标题不裁切    | 「角色窗口墙」完整可见（`flex` 子项默认可收缩，右侧提示一长就会裁字，历史显示成「角色门」） |
+| 无横向溢出    | 面板与每张卡片 `scrollWidth <= clientWidth`                                                 |
+| 卡高不参差    | 折叠态 / 展开态同排卡片高度差值 ≤ 32px（底栏与终态条各占一行，属既有形态差异）              |
+| 展开态贴底    | 消息区 `scrollHeight - scrollTop - clientHeight <= 2`（「展开卡片看不到最新消息」的守卫）   |
+| dual 宽度分配 | 主对话区占双栏总宽 ≥ 50%（历史实现 `clamp(360px, 55%, 640px)` 在宽屏下只剩 38%，主次颠倒）  |
+
+### 运行
+
+```bash
+# 需 Vite dev server 已在 127.0.0.1:5173 运行
+NODE_PATH=packages/browser-automation/node_modules \
+  bun apps/web/harness/verify-team-card-wall.ts
+```
+
+截图写到 `/tmp/opencode/team-card-wall-*.png`。
+
+### 为什么需要它
+
+- **jsdom 没有布局引擎**：标题被挤裁、卡片右侧死空白、双栏比例失衡都只在真实排版里可见。
+- **滚动容器的选择器不能用 style 字符串**：React 会把 `overflowX` + `overflowY` 合成
+  `overflow: hidden auto` 简写，`div[style*="overflow-y"]` 会匹配到 0 个元素 ——
+  首次运行就把「已贴底」误判成「贴底失效」。组件因此提供
+  `data-testid="team-card-message-body"` 作为稳定锚点。
+- **贴底要追「迟到增长」**：正文走 `MarkdownMessageContent`，高亮 / 表格 / 图片在提交之后才补齐；
+  两段 rAF 量到的是骨架高度，`scrollTop` 会落小、内容撑高后视口停在中间。
+  `useStickToBottom` 因此额外挂 `MutationObserver`。
+  ⚠️ 分工要看清：本 harness 的 `[展开]` 用例守的是「展开后被贴到底」（展开这个动作本身会
+  触发贴底），**不**能证明 MutationObserver 有效——harness 的夹具是同步渲染的纯文本，
+  没有迟到增长。那条路径由 `extras/use-stick-to-bottom.test.ts` 的
+  「内容迟到增长（mutation）后仍贴底」用例直接构造 mutation 守卫。
 
 ## 后台任务面板验收（`background-task-panel`）
 
@@ -620,6 +691,52 @@ NODE_PATH=packages/browser-automation/node_modules \
 - **375 下长文案换行**：`加载完整内容（省略 19827 字符）` 在窄视口必须折行而不是撑破
   卡片，只有真实排版能判定。
 
+## 变更块 / 行内差异验收（`diff-block`）
+
+工具卡里的 diff 展示不是把 `-` / `+` 行原样铺出来，而是**重新表达**：一段连续的删除 +
+新增聚成「一处变更」，先给一句话摘要，再在行内标出到底改了哪几个词。这一层的行为
+（块头何时出现、块内顺序、行内片段与语法着色如何共存）在 jsdom 里只能断言 DOM 结构，
+块头是否真的多出一行噪声、分隔线是否真的生效，只有真实排版能判定。
+
+> 与 `diff-collapse`（大文件折叠）、`diff-split-overflow`（双栏不串栏）分工不同：
+> 那两个守「渲染多少」，本项守「渲染成什么形状」。
+
+| 项                 | 说明                                                                                      |
+| ------------------ | ----------------------------------------------------------------------------------------- |
+| 单行替换不出块头   | `1 删 1 增` 不出现 `[data-diff-block-header]`（按两侧总和判会误中，块头只是复述下面两行） |
+| 多行改写出现块头   | 单行 import 拆成多行 → 恰好 1 个块头，文案含 `−1` / `+4` / `第 2–5 行`                    |
+| 块内先删后增       | 块内行序为 `removed, added×4`，不再逐行交替                                               |
+| 位移行归为上下文   | 未变化的 `import type …` 必须是 `context`（贪心配对会把它误报成删除）                     |
+| 整段重写计数       | 前三行全改 → 块头 `−3 +3`                                                                 |
+| 行内片段真实       | 新增行的改写片段拼接结果含 `1 + rate`，且**不含**行尾 `;`                                 |
+| 删除行无虚构片段   | 与新增行等价的删除行不标任何改写片段（分号未被误标）                                      |
+| 语法着色保留       | 被改的行仍存在 `span[class*="hljs-"]`（片段不吞掉着色）                                   |
+| 双栏同样有行内差异 | `viewMode="split"` 走的是另一条取数路径，不得单独退化成整行标色                           |
+| 行号 gutter 分隔线 | `minimal` 下旧行号列 `border-right: 1px solid` 实时生效                                   |
+| 无横向溢出         | 整页 `scrollWidth <= clientWidth`（375 下不撑破）                                         |
+
+### 运行
+
+```bash
+# 前置：Vite dev server 已运行；脚本默认连 5174，dev server 在 5173 时用环境变量覆盖
+DIFF_BLOCK_BASE_URL=http://127.0.0.1:5173 \
+NODE_PATH=packages/browser-automation/node_modules \
+  bun apps/web/harness/verify-diff-block.ts
+```
+
+截图写到 `apps/web/harness/diff-block-artifacts/<mode>-<width>.png`。
+
+### 为什么需要它
+
+- **块头的价值随行数变化**：单行替换加摘要只是复述，多行重写才需要「这段被整体换掉」
+  的预告。阈值口径错了不会报错，只会让每次小改动都多一行噪声——只有把两种场景并排放在
+  真实页面上才看得出来。
+- **两个维度会互相盖掉**：语法着色与词级差异都是「给字符串上色」，实现上若二选一，
+  被改的行（恰恰最需要看结构的那几行）就退化成纯文本。断言必须同时检查 `hljs-` 类名
+  与 `background` 内联样式，缺一不可。
+- **`viewMode="auto"` 有两条取数路径**：窄屏走 unified 编排、宽屏走 split。只测其中一条
+  会让另一半静默失去行内差异。
+
 ## 用户消息超长正文折叠验收（`user-message-fold`）
 
 用户消息是 `white-space: pre-wrap` 的纯文本，长度不受任何约束——粘一段日志 / 源码进来
@@ -687,3 +804,48 @@ NODE_PATH=packages/browser-automation/node_modules \
   放进 `.dispatch-inset` 就降到 4.42，必须按真实父级链合成背景后判定。
 - **暗/亮两套 token 是两份取值**：单测不解析 CSS 变量，主题切换后的对比度回归只能
   靠真实引擎。
+
+## 会话切换同步提示验收（`snapshot-sync-bar`）
+
+会话切换命中视图缓存后，`ChatSnapshotSyncBar` 会在「最新快照尚未返回」的窗口里显示
+「正在获取最新内容…」；同一场景下 `ChatScrollBottomButton` 会把底部入口文案换成
+「N 条新消息」。本节在 375 / 768 / 1280 三视口下验收两者的真实布局、样式解析与交互。
+
+提示条是 **composer 上方状态栈**里的文档流块（与 `ChatStreamErrorBar` /
+`SessionRunStateBar` 同级），不再浮在消息区顶部；因此本节还要验证「占布局」与
+「与邻居同一套形态」这两面。harness 入口把真实的 `SessionRunStateBar` 一同渲染在
+它下方，卡片宽度 / 左右边界 / 圆角直接与邻居对比。
+
+| 项           | 说明                                                                                                  |
+| ------------ | ----------------------------------------------------------------------------------------------------- |
+| 延迟显形     | 提示条 200ms 后才展开；`waitForFunction` 成功即证明延迟路径可走通（jsdom 单测覆盖「未到时间不收起」） |
+| 文档流语义   | `position` 为 `static` / `relative` —— 一旦退回绝对定位，就会重新盖住消息而不是推开 composer          |
+| 层间不重叠   | 提示条矩形落在「消息区下沿」与「composer 上沿」之间，横向落在列容器与视口内                           |
+| **高度过渡** | 展开压缩消息区约条高、收起后复原（差 ≤ 1.5px），composer 全程贴底不动——只测一侧会漏掉「收起没还回去」 |
+| 样式解析     | 卡片层（`[data-part="card"]`）背景 / 边框的 `color-mix(…)` 计算值为具体色值，边框宽度非 0             |
+| **形态对齐** | 卡片宽度 ≤ 860，且与下方运行状态条的左右边界 / 宽度 / 圆角一致——退回「满宽贴边条」会在这里报错        |
+| 文案撑破     | `nowrap` + 省略号兜底下 `scrollWidth - clientWidth <= 1`，窄视口不会横向溢出                          |
+| 底部入口文案 | 定位 / 流式新内容 / 「7 条新消息」三种状态文案正确，且在窄容器内不溢出                                |
+
+### 运行
+
+```bash
+# 前置：Vite dev server 已在 127.0.0.1:5173 运行
+NODE_PATH=packages/browser-automation/node_modules \
+  bun apps/web/harness/verify-snapshot-sync-bar.ts
+```
+
+截图产物在 `snapshot-sync-artifacts/`。
+
+### 为什么需要它
+
+- **`color-mix()` 在 jsdom 里算不出值**：单测只能证明「写了这条样式」，
+  证明不了真实引擎把它解析成了具体色值（变量未定义时会静默回落成透明/继承色）。
+- **`nowrap` 文案是 375 视口的典型溢出源**：省略号兜底只有真实布局能证明生效。
+- **高度过渡的两个方向都必须测**：展开压下去、收起没还回去，会让消息区在一次会话切换后
+  永久短一条高度（滚动视口与 latest 边缘判定都跟着偏），而单测（jsdom 不做布局）完全发现不了。
+- **`position` 退回 `absolute` 不会报错**：一旦如此，提示条会重新盖住消息区顶部并吃掉点击，
+  只有真实引擎的位置/矩形能暴露。
+- **横向几何只有真实布局能给**：卡片是不是「860 上限 + 居中」、与邻居卡片有没有对齐，
+  靠内联样式的字符串断言不出来（写了 `maxWidth` 不等于实际就这么宽，父链的 padding /
+  `width: 100%` 都参与计算），只能量 `getBoundingClientRect()`。
