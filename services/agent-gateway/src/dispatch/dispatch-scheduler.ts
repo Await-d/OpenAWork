@@ -1,15 +1,25 @@
 import { logGatewayWarn } from '../infra/gateway-logger.js';
 import { DispatchModelUnavailable, generateDispatchResult } from './dispatch-generation.js';
+import { notifyDispatchSettled } from './dispatch-notification.js';
 import {
   claimDispatchJob,
-  finishDispatchJob,
   recoverDispatchJobs,
+  settleDispatchAttempt,
   type DispatchJob,
   type DispatchOutcome,
 } from './dispatch-queue.js';
 
+/**
+ * 派工默认开启；需要停用时显式设 `OPENAWORK_ENABLE_DISPATCH=0`（也接受 `false` / `off`）。
+ *
+ * 早期版本是「默认关闭、设 `=1` 才开」，但那会让功能在页面上表现为
+ * 一个只有「当前网关未启用派工」的空页——创建入口整个被隐藏，用户既用不了
+ * 也不知道该改什么。开关仍然保留（运维需要能停），但默认值改为开启。
+ */
 export function isDispatchEnabled(): boolean {
-  return process.env['OPENAWORK_ENABLE_DISPATCH'] === '1';
+  const raw = process.env['OPENAWORK_ENABLE_DISPATCH'];
+  if (raw === undefined || raw.trim() === '') return true;
+  return !['0', 'false', 'off'].includes(raw.trim().toLowerCase());
 }
 
 export class DispatchScheduler {
@@ -79,8 +89,11 @@ export class DispatchScheduler {
   private flushSettlements(): void {
     for (const [id, settlement] of this.settlements) {
       try {
-        finishDispatchJob(settlement.job, settlement.outcome);
+        // 结算返回「批次是否刚进入终态」：一次 5 项派工会结算 5 次，
+        // 只在最后一次翻转边沿播报，避免逐项刷屏。见 dispatch-queue.ts。
+        const settled = settleDispatchAttempt(settlement.job, settlement.outcome);
         this.settlements.delete(id);
+        if (settled) notifyDispatchSettled(settlement.job.owner, settlement.job.dispatchId);
       } catch {
         if (!settlement.warned) {
           settlement.warned = true;

@@ -746,7 +746,11 @@ registerInstruction({
       return {
         ok: false,
         errorCode: 'task-id-mismatch',
-        message: `taskId 不匹配：期望 ${expectedTaskId}，实际 ${args.taskId}`,
+        message: formatTaskIdMismatchMessage({
+          expectedTaskId,
+          actualTaskId: args.taskId,
+          goal: readGoalFromPayload(payload),
+        }),
       };
     }
 
@@ -765,7 +769,7 @@ registerInstruction({
       return {
         ok: false,
         errorCode: 'owned-paths-violation',
-        message: `changedFiles 超出 ownedPaths：${outOfScope.slice(0, 5).join(', ')}`,
+        message: formatOwnedPathsViolationMessage(outOfScope, ownedPaths),
         data: { outOfScope },
       };
     }
@@ -918,7 +922,11 @@ registerInstruction({
       return {
         ok: false,
         errorCode: 'task-id-mismatch',
-        message: `taskId 不匹配：期望 ${expectedTaskId}，实际 ${args.taskId}`,
+        message: formatTaskIdMismatchMessage({
+          expectedTaskId,
+          actualTaskId: args.taskId,
+          goal: readGoalFromPayload(payload),
+        }),
       };
     }
 
@@ -1074,6 +1082,58 @@ function readOwnedPathsFromPayload(payload: Record<string, unknown> | null): str
   const raw = payload['ownedPaths'];
   if (!Array.isArray(raw)) return [];
   return raw.filter((item): item is string => typeof item === 'string' && item.trim().length > 0);
+}
+
+/** payload.goal 在错误消息里的展示上限：模型只需认出「不是这个任务」。 */
+const TASK_GOAL_PREVIEW_CHARS = 80;
+
+function readGoalFromPayload(payload: Record<string, unknown> | null): string | null {
+  if (!payload) return null;
+  const goal = payload['goal'];
+  if (typeof goal !== 'string') return null;
+  const trimmed = goal.trim();
+  if (trimmed.length === 0) return null;
+  return trimmed.length > TASK_GOAL_PREVIEW_CHARS
+    ? `${trimmed.slice(0, TASK_GOAL_PREVIEW_CHARS - 3)}...`
+    : trimmed;
+}
+
+/**
+ * `taskId 不匹配` 的统一消息。
+ *
+ * 只报「期望 X 实际 Y」时模型经常再猜一次；带上当前任务目标（payload.goal）能直接
+ * 看出自己提交的是**另一个任务**，而不是 ID 写错了（2026-11-25 排障：模型把 T001 的
+ * 完整结果提交到了期望 T005 的节点上）。
+ */
+function formatTaskIdMismatchMessage(input: {
+  expectedTaskId: string;
+  actualTaskId: string;
+  goal: string | null;
+}): string {
+  const goalHint = input.goal ? `（当前任务：${input.goal}）` : '';
+  return `taskId 不匹配：期望 ${input.expectedTaskId}${goalHint}，实际 ${input.actualTaskId}。请使用当前任务节点给出的 taskId，不要沿用历史任务的 ID。`;
+}
+
+/** 路径清单预览：最多 N 个，超出给总数。 */
+function formatPathPreview(paths: readonly string[], limit: number): string {
+  if (paths.length === 0) return '（未配置）';
+  const head = paths.slice(0, limit).join(', ');
+  return paths.length > limit ? `${head} 等 ${paths.length} 个` : head;
+}
+
+/**
+ * `changedFiles 超出 ownedPaths` 的消息：同时给出越界清单与允许清单。
+ * 只说「越界了哪几个」时模型往往再猜一次路径；把允许清单摆出来才能一次改对。
+ */
+function formatOwnedPathsViolationMessage(
+  outOfScope: readonly string[],
+  ownedPaths: readonly string[],
+): string {
+  return [
+    `changedFiles 超出 ownedPaths：${formatPathPreview(outOfScope, 5)}。`,
+    `允许的路径：${formatPathPreview(ownedPaths, 20)}。`,
+    '若确需修改其它文件，请在 summary 里说明原因并请求 PM 扩大 ownedPaths。',
+  ].join(' ');
 }
 
 // ─── 注册多层共享指令 ───────────────────────────────────────────────────────

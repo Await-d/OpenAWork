@@ -37,7 +37,7 @@ interface DispatchRow extends DispatchDraftInput {
 const ATTEMPT_COLUMNS = `id, thread_id AS threadId, number, kind, status, question, result,
   error, stop_requested AS stopRequested, created_at AS createdAt, finished_at AS finishedAt`;
 const ROW_COLUMNS = `id, title, provider_id AS providerId, model_id AS modelId, revision,
-  confirmed_at AS confirmedAt, updated_at AS updatedAt`;
+  origin_session_id AS originSessionId, confirmed_at AS confirmedAt, updated_at AS updatedAt`;
 
 export function getDispatchRow(owner: string, id: string): DispatchRow {
   const row = sqliteGet<DispatchRow>(
@@ -67,7 +67,7 @@ function summarize(
         ? 'running'
         : statuses.includes('queued')
           ? 'queued'
-          : succeeded === statuses.length
+          : statuses.length > 0 && succeeded === statuses.length
             ? 'succeeded'
             : succeeded > 0
               ? 'partial'
@@ -97,6 +97,8 @@ export function getDispatch(owner: string, id: string): DispatchDetail {
     ...summarize(row),
     request: row.request,
     excerpt: row.excerpt,
+    // 回传来源会话：客户端据此知道该派工该在哪条时间线里出现（独立页面发起的派工无值）。
+    originSessionId: row.originSessionId,
     revision: row.revision,
     selection: { providerId: row.providerId, modelId: row.modelId },
     draftItems: row.confirmedAt === null ? readDraft(row).items : [],
@@ -146,9 +148,16 @@ export function createDispatch(
 ): DispatchDetail {
   const id = randomUUID();
   const now = Date.now();
+  // 来源会话必须属于调用者本人：否则可以把卡片锚进别人的时间线。
+  // 校验失败按 404（与派工路由「未拥有会话一律 404」的既有约定一致，不泄露存在性）。
+  const originSessionId = input.originSessionId ?? null;
+  if (originSessionId !== null && !ownsSession(originSessionId, owner)) {
+    throw ApiError.notFound('会话不存在。');
+  }
   sqliteRun(
     `INSERT INTO dispatches (id, owner_user_id, title, request, excerpt, provider_id,
-    model_id, draft_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    model_id, draft_json, origin_session_id, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       id,
       owner,
@@ -158,11 +167,27 @@ export function createDispatch(
       selection.providerId,
       selection.modelId,
       JSON.stringify(plan.items),
+      originSessionId,
       now,
       now,
     ],
   );
   return getDispatch(owner, id);
+}
+
+/**
+ * 会话归属校验。
+ *
+ * 与 `routes/questions.ts` / `routes/permissions.ts` 里的同名局部函数同源
+ * （那两处是各自文件内的私有副本，未导出；此处不复制它们的清洗逻辑，
+ * 只保留「本人 + 存在」这一条判定）。
+ */
+function ownsSession(sessionId: string, userId: string): boolean {
+  const session = sqliteGet<{ id: string }>(
+    'SELECT id FROM sessions WHERE id = ? AND user_id = ? LIMIT 1',
+    [sessionId, userId],
+  );
+  return session !== undefined;
 }
 
 function readDraft(row: DispatchRow): { title: string; items: DispatchItemDraft[] } {
@@ -185,9 +210,15 @@ export function editDispatch(owner: string, id: string, edit: DispatchDraftEdit)
 }
 
 function ensureQueueCapacity(owner: string, incoming: number): void {
-  const counts = sqliteGet<{ total: number; owned: number | null }>(
-    `SELECT COUNT(*) AS total,
-    SUM(d.owner_user_id = ?) AS owned FROM dispatch_attempts a
+  // 两个额度分开数，不用 `SUM(d.owner_user_id = ?)`：那是 SQLite 把布尔表达式
+  // 求值成 0/1 的方言行为，换成 Postgres（布尔不能 SUM）会直接报错；而且
+  // 「无活跃行」时 `SUM` 返回 NULL 而非 0，要靠 `?? 0` 兜、兜漏一次就是 `null + n`。
+  // 两条 `COUNT(*)` 都是标准 SQL，空集天然返回 0。
+  const counts = sqliteGet<{ total: number; owned: number }>(
+    `SELECT
+      COUNT(*) AS total,
+      COUNT(CASE WHEN d.owner_user_id = ? THEN 1 END) AS owned
+    FROM dispatch_attempts a
     JOIN dispatch_items i ON i.id = a.item_id JOIN dispatches d ON d.id = i.dispatch_id
     WHERE a.status IN ('queued', 'running')`,
     [owner],
@@ -227,6 +258,51 @@ export function confirmDispatch(owner: string, id: string, revision: number): Di
       id,
     ]);
     return getDispatch(owner, id);
+  });
+}
+
+/**
+ * 取消某个来源会话下所有未终态的派工（queued / running）。
+ *
+ * **必须与会话删除在同一事务内调用**（`session-tree-delete.ts`）。理由是
+ * `dispatches.origin_session_id` 只是普通 TEXT 列、**没有外键**，删会话不会级联
+ * 删派工——不主动收口的话，会话没了、卡片没了，调度器仍会认领这些 attempt 并把
+ * 内容送进上游计价。所以这里不做「等清理队列重试」：清理队列处理的是磁盘文件，
+ * 可延迟；派工是数据库状态，延迟只意味着继续烧钱。
+ *
+ * 返回需要中断的在途 attempt id。调用方拿它去 `scheduler.cancel()` 打断真实上游请求——
+ * 只把行置成 `cancelled` 不会停掉已发出的 fetch，那仍是「界面已取消、token 继续烧」。
+ *
+ * `running` 行置 `cancelled` 而非 `interrupted`：这是**用户显式删除**导致的终止，
+ * 与网关重启的意外中断语义不同（`recoverDispatchJobs` 才是 `interrupted`）。
+ */
+export function cancelDispatchesForSessions(sessionIds: readonly string[]): string[] {
+  if (sessionIds.length === 0) return [];
+  const placeholders = sessionIds.map(() => '?').join(', ');
+  return sqliteTransaction(() => {
+    const active = sqliteAll<Pick<DispatchAttempt, 'id' | 'status'>>(
+      `SELECT a.id, a.status FROM dispatch_attempts a
+      JOIN dispatch_items i ON i.id = a.item_id
+      JOIN dispatches d ON d.id = i.dispatch_id
+      WHERE d.origin_session_id IN (${placeholders}) AND a.status IN ('queued', 'running')`,
+      [...sessionIds],
+    );
+    if (active.length === 0) return [];
+    const now = Date.now();
+    const ids = active.map(({ id }) => id);
+    const attemptPlaceholders = ids.map(() => '?').join(', ');
+    sqliteRun(
+      `UPDATE dispatch_attempts SET status = 'cancelled', stop_requested = 1, finished_at = ?
+      WHERE id IN (${attemptPlaceholders}) AND status IN ('queued', 'running')`,
+      [now, ...ids],
+    );
+    // 与 actOnDispatch 的取消一致：受影响的派工单要推进 updated_at，
+    // 否则列表按 created_at 排序看不出来，但详情页的「最近更新」会滞后。
+    sqliteRun(`UPDATE dispatches SET updated_at = ? WHERE origin_session_id IN (${placeholders})`, [
+      now,
+      ...sessionIds,
+    ]);
+    return active.filter(({ status }) => status === 'running').map(({ id }) => id);
   });
 }
 

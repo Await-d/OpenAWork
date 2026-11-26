@@ -2,7 +2,7 @@ import Fastify, { type FastifyInstance } from 'fastify';
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 import type { DispatchDetail, DispatchList } from '@openAwork/shared';
 import authPlugin from '../../infra/auth.js';
-import { connectDb, migrate, sqliteRun } from '../../infra/db.js';
+import { connectDb, migrate, sqliteGet, sqliteRun } from '../../infra/db.js';
 import { registerErrorHandler } from '../../infra/error-handler.js';
 import requestWorkflowPlugin from '../../runtime/request-workflow.js';
 import { registerDispatchRoutes } from '../../routes/dispatches.js';
@@ -13,10 +13,13 @@ import {
   readDispatchHistory,
 } from '../../dispatch/dispatch-queue.js';
 import { getDispatch } from '../../dispatch/dispatch-store.js';
+import { findMessageV2 } from '../../message/message-v2-adapter.js';
 
 const root = '/dispatch-assistant';
 const owner = 'u-dispatch-test';
 const other = 'u-dispatch-other';
+const anchorSession = 's-dispatch-anchor';
+const otherAnchorSession = 's-dispatch-anchor-other';
 const items = [
   { title: '摘要', objective: '概括内容', acceptance: '给出三点', role: 'summarize' as const },
   { title: '要点', objective: '提取日期', acceptance: '保留来源措辞', role: 'extract' as const },
@@ -68,6 +71,7 @@ afterEach(async () => {
   await scheduler.stop();
   pending.clear();
   sqliteRun('DELETE FROM dispatches WHERE owner_user_id IN (?, ?)', [owner, other]);
+  sqliteRun('DELETE FROM sessions WHERE id IN (?, ?)', [anchorSession, otherAnchorSession]);
 });
 
 afterAll(async () => app?.close());
@@ -284,4 +288,80 @@ it('后台更新较早记录时，继续翻页仍能找到它', async () => {
   } finally {
     clock.mockRestore();
   }
+});
+
+it('带来源会话建单时写入唯一锚点，并回传来源会话', async () => {
+  sqliteRun("INSERT INTO sessions (id, user_id, title) VALUES (?, ?, '锚点会话')", [
+    anchorSession,
+    owner,
+  ]);
+  const response = await send('POST', `${root}/drafts`, {
+    request: '概括会议纪要',
+    excerpt: '会议于周三召开。',
+    originSessionId: anchorSession,
+  });
+  expect(response.statusCode).toBe(200);
+  const detail = response.json<DispatchDetail>();
+  expect(detail.originSessionId).toBe(anchorSession);
+
+  const anchor = findMessageV2({
+    sessionId: anchorSession,
+    userId: owner,
+    predicate: (message) => message.info.id === `dispatch:${detail.id}`,
+  });
+  expect(anchor?.info.role).toBe('synthetic');
+  // metadata 走 unknown 断言：MessageInfo 是联合类型，只有 synthetic 成员带 metadata 字段。
+  // 来源是 dispatch 而非 subagent/cron——它不在 SyntheticNoticeSource 白名单内，
+  // notice 收集器因此不会认领这条消息（否则同一条消息会被渲染两次）。
+  const anchorInfo: unknown = anchor?.info;
+  expect(anchorInfo).toMatchObject({
+    metadata: { source: 'dispatch', dispatchId: detail.id },
+  });
+
+  // 同会话再建一单：锚点按 dispatch id 各自独立，不会复用或覆盖前一条。
+  const second = (
+    await send('POST', `${root}/drafts`, {
+      request: '再整理一次',
+      excerpt: '',
+      originSessionId: anchorSession,
+    })
+  ).json<DispatchDetail>();
+  expect(second.id).not.toBe(detail.id);
+  expect(
+    findMessageV2({
+      sessionId: anchorSession,
+      userId: owner,
+      predicate: (message) => message.info.id === `dispatch:${second.id}`,
+    })?.info.id,
+  ).toBe(`dispatch:${second.id}`);
+  expect(
+    findMessageV2({
+      sessionId: anchorSession,
+      userId: owner,
+      predicate: (message) => message.info.id === `dispatch:${detail.id}`,
+    })?.info.id,
+  ).toBe(`dispatch:${detail.id}`);
+});
+
+it('来源会话不属于本人时按 404 拒绝，且不落库', async () => {
+  sqliteRun("INSERT INTO sessions (id, user_id, title) VALUES (?, ?, '他人会话')", [
+    otherAnchorSession,
+    other,
+  ]);
+  const response = await send('POST', `${root}/drafts`, {
+    request: '越权锚点',
+    excerpt: '',
+    originSessionId: otherAnchorSession,
+  });
+  expect(response.statusCode).toBe(404);
+  expect(
+    sqliteGet('SELECT id FROM dispatches WHERE origin_session_id = ?', [otherAnchorSession]),
+  ).toBeUndefined();
+  expect(
+    findMessageV2({
+      sessionId: otherAnchorSession,
+      userId: other,
+      predicate: () => true,
+    }),
+  ).toBeUndefined();
 });

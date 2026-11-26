@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { requireAuth, type JwtPayload } from '../infra/auth.js';
 import { ApiError } from '../infra/error-response.js';
 import { parseBody, parseParams, parseQuery } from '../infra/parse-request.js';
+import { injectDispatchAnchor } from '../dispatch/dispatch-anchor.js';
 import {
   dispatchAttemptRef,
   dispatchConfirm,
@@ -103,7 +104,10 @@ export async function registerDispatchRoutes(
       const { selection, plan: draft } = await plan(owner, input, controller.signal);
       controller.signal.throwIfAborted();
       requireEnabled();
-      return createDispatch(owner, input, selection, draft);
+      const created = createDispatch(owner, input, selection, draft);
+      // 锚点建单之后：只在带 originSessionId 时生效，失败只告警不走回滚（见 dispatch-anchor.ts）。
+      injectDispatchAnchor(owner, created);
+      return created;
     } finally {
       reply.raw.off('close', abort);
       planningOwners.delete(owner);

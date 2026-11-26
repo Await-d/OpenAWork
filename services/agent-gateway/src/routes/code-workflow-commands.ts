@@ -5,6 +5,7 @@ import {
   collectDeadCodeDiagnostics,
   formatDeadCodeCandidates,
 } from '../tools/dead-code-diagnostics.js';
+import { getSessionWorkingDirectory } from '../workspace/workspace-safety.js';
 import {
   parseCommandArgs,
   parseRefactorScope,
@@ -120,7 +121,11 @@ export async function executeRemoveDeadcodeCommand(params: {
   // carries the evidence the LLM is supposed to delete from. Failures
   // fall back to an empty list — the executor still creates the task
   // so the user can manually scope the work.
-  const deadCodeCandidates = await collectDeadCodeDiagnostics().catch(() => []);
+  const deadCodeCandidates = await collectDeadCodeDiagnostics({
+    // 不限定工作区时，本进程见过的其它项目（如同时开着的另一个仓库）的
+    // 死代码标记会被当成本会话的清理候选。
+    workspaceRoot: getSessionWorkingDirectory(params.sessionId) ?? undefined,
+  }).catch(() => []);
   const task = taskManager.addTask(params.graph, {
     title: '死代码清理',
     description: `基于 LSP/AST 证据移除已死代码：${target}`,

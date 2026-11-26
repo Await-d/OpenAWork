@@ -64,4 +64,23 @@ export function migrateDispatches(db: {
   db.exec(`CREATE INDEX IF NOT EXISTS idx_dispatches_owner_created
     ON dispatches(owner_user_id, created_at DESC, id DESC);
     DROP INDEX IF EXISTS idx_dispatches_owner_recent;`);
+
+  // 会话锚点：记录派工是从哪个会话发起的，供结果回写时间线时定位。
+  // nullable —— 存量派工（从独立页面发起）没有来源会话，属合法状态；
+  // 不 unique —— 同一会话可以多次派工。
+  const sessionColumn = db.prepare('PRAGMA table_info(dispatches)').all() as { name: string }[];
+  if (!sessionColumn.some(({ name }) => name === 'origin_session_id')) {
+    db.exec('SAVEPOINT dispatch_origin_session');
+    try {
+      db.exec('ALTER TABLE dispatches ADD COLUMN origin_session_id TEXT;');
+      db.exec('RELEASE dispatch_origin_session');
+    } catch (error) {
+      db.exec('ROLLBACK TO dispatch_origin_session; RELEASE dispatch_origin_session;');
+      throw error;
+    }
+  }
+  // 部分索引：只覆盖真正带锚点的行，避免给存量 NULL 行建无效索引项。
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_dispatches_origin_session
+    ON dispatches(origin_session_id, created_at DESC)
+    WHERE origin_session_id IS NOT NULL;`);
 }

@@ -1,4 +1,4 @@
-import type { SubagentNoticeMetadata } from '@openAwork/shared';
+import type { SyntheticMessageMetadata } from '@openAwork/shared';
 import { appendSessionMessageV2, findMessageV2 } from '../message/message-v2-adapter.js';
 
 /**
@@ -20,7 +20,16 @@ export interface InjectSyntheticSessionMessageInput {
   text: string;
   /** 通知短标签；`failed` 状态允许为空（客户端强制可见）。 */
   description?: string;
-  metadata: SubagentNoticeMetadata;
+  /**
+   * 结构化元数据。联合类型覆盖两类语义完全不同的合成消息：
+   *   - `SubagentNoticeMetadata`（`source: 'subagent' | 'cron'`）→ 渲染为通知行；
+   *   - `DispatchAnchorMetadata`（`source: 'dispatch'`）→ 渲染为派工计划卡。
+   *
+   * 注意 `'dispatch'` **不在** `SyntheticNoticeSource` 白名单内，因此 `parseSyntheticNotice`
+   * 不会认领它（否则同一条消息会被通知行与卡片各渲染一次）。调用方传参时必须
+   * 自行保证 `source` 与正文形态一致。
+   */
+  metadata: SyntheticMessageMetadata;
 }
 
 export interface InjectSyntheticSessionMessageResult {

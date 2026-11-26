@@ -54,13 +54,27 @@ export function readDispatchHistory(
 }
 
 export function finishDispatchJob(job: DispatchJob, outcome: DispatchOutcome): void {
-  sqliteTransaction(() => {
+  settleDispatchAttempt(job, outcome);
+}
+
+/**
+ * 结算一次执行，并返回该派工单是否**在本次调用中刚刚**进入终态。
+ *
+ * 返回 `true` 仅当「结算前还有活跃 attempt、结算后没有」——用于让调用方在
+ * 批次真正跑完的那一刻发一次通知。靠这个翻转边沿而不是「每次结算都发」，
+ * 是因为一个 5 项派工会有 5 次结算，逐次通知等于刷屏。
+ *
+ * 注意它**不是**「批次成功」的判据：全部失败也会返回 `true`。
+ * 具体状态由调用方用 `summarize` 口径重新读取（`dispatch-store` 的 `getDispatch`）。
+ */
+export function settleDispatchAttempt(job: DispatchJob, outcome: DispatchOutcome): boolean {
+  return sqliteTransaction(() => {
     const row = sqliteGet<{ stop: number }>(
       `SELECT stop_requested AS stop
       FROM dispatch_attempts WHERE id = ? AND status = 'running'`,
       [job.id],
     );
-    if (!row) return;
+    if (!row) return false;
     const status = row.stop ? 'cancelled' : 'result' in outcome ? 'succeeded' : 'failed';
     const result =
       !row.stop && 'result' in outcome ? outcome.result.slice(0, DISPATCH_MAX_RESULT_CHARS) : null;
@@ -72,6 +86,14 @@ export function finishDispatchJob(job: DispatchJob, outcome: DispatchOutcome): v
       [status, result, error, now, job.id],
     );
     touchDispatch(job.dispatchId, now);
+    // 结算后同一事务内复查：此刻已无 queued/running 即「刚进入终态」。
+    const remaining = sqliteGet<{ n: number }>(
+      `SELECT COUNT(*) AS n FROM dispatch_attempts a
+      JOIN dispatch_items i ON i.id = a.item_id
+      WHERE i.dispatch_id = ? AND a.status IN ('queued', 'running')`,
+      [job.dispatchId],
+    );
+    return (remaining?.n ?? 0) === 0;
   });
 }
 
