@@ -193,7 +193,6 @@ flowchart TB
 
     subgraph Services["services/*"]
         Gateway["services/agent-gateway<br/>Fastify"]
-        DotnetGateway["services/agent-gateway-dotnet<br/>.NET track"]
     end
 
     AppWeb --> SharedUI
@@ -220,7 +219,6 @@ flowchart TB
     WebClient --> Shared
     SharedUI --> Shared
 
-    DotnetGateway -. alternative implementation .-> Gateway
 ```
 
 ## Platform and Service Layers
@@ -239,12 +237,8 @@ flowchart TB
   - suited for mobile access to sessions, connection flows, and lighter workspace interactions
 
 - **`services/agent-gateway`**
-  - the default backend used by root scripts and Docker
+  - the only gateway used by root scripts and Docker
   - built with Fastify for API, WebSocket, SSE, auth, sessions, skills, workflows, channels, and artifacts
-
-- **`services/agent-gateway-dotnet`**
-  - a parallel .NET gateway solution maintained in the repository
-  - useful when exploring backend evolution or sidecar publishing paths
 
 ## Core Package Layers
 
@@ -342,8 +336,7 @@ OpenAWork/
 │   ├── artifacts/            # Artifact support
 │   └── ...
 ├── services/
-│   ├── agent-gateway/        # Default gateway
-│   └── agent-gateway-dotnet/ # .NET gateway track
+│   └── agent-gateway/        # the only gateway (Fastify)
 ├── docs/                     # Supporting docs
 ├── scripts/                  # Build and version scripts
 ├── AGENTS.md                 # Project knowledge base and conventions

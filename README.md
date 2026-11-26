@@ -193,7 +193,6 @@ flowchart TB
 
     subgraph Services["services/*"]
         Gateway["services/agent-gateway<br/>Fastify"]
-        DotnetGateway["services/agent-gateway-dotnet<br/>.NET 方案"]
     end
 
     AppWeb --> SharedUI
@@ -220,7 +219,6 @@ flowchart TB
     WebClient --> Shared
     SharedUI --> Shared
 
-    DotnetGateway -. 替代实现 .-> Gateway
 ```
 
 ### 多端与服务关系
@@ -239,12 +237,8 @@ flowchart TB
   - 更适合移动场景下查看会话、连接设备、进入轻量工作流
 
 - **`services/agent-gateway`**
-  - 当前仓库根脚本与 Docker 默认使用的网关实现
+  - 当前仓库根脚本与 Docker 使用的唯一网关实现
   - 基于 Fastify，负责 API、WebSocket、SSE、认证、会话、技能、工作流、频道、产物等后端能力
-
-- **`services/agent-gateway-dotnet`**
-  - 仓库中同时维护了一套 .NET 网关解决方案
-  - 适合关注后端演进、sidecar 发布与替代实现时查看
 
 ### 核心包分层
 
@@ -344,8 +338,7 @@ OpenAWork/
 │   ├── artifacts/            # 产物能力
 │   └── ...
 ├── services/
-│   ├── agent-gateway/        # 当前默认网关
-│   └── agent-gateway-dotnet/ # .NET 版网关方案
+│   └── agent-gateway/        # 唯一网关（Fastify）
 ├── docs/                     # 辅助文档
 ├── scripts/                  # 构建与版本脚本
 ├── AGENTS.md                 # 项目知识库 / 开发约定
