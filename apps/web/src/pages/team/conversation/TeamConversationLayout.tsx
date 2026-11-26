@@ -215,6 +215,10 @@ export interface TeamConversationLayoutProps {
   pendingQuestionsCount: number;
   stopCapability: 'none' | 'precise' | 'best_effort' | 'observe_only';
   onOpenRecovery?: () => void;
+  /** 会话状态疑似卡住（running 无活跃流 / paused 无待办）时展示「重新同步」。 */
+  staleRunningResync?: boolean;
+  /** 「重新同步」点击回调（网关 stop-active 权威收敛 + 重载快照）。 */
+  onStaleRunningResync?: () => void;
 
   // ─── 滚动 ──────────────────────────────────────────────────────────
   scrollRegionRef: RefObject<HTMLDivElement | null>;
@@ -430,6 +434,11 @@ function buildComposerFeatures(
     mentions: true,
     agentSwitch: ex.agentSwitch ?? false,
     queuedMessages: true,
+    // 「立刻发送」要求宿主能把网关插入的 user 消息渲染出来。team 虽然复用同一个
+    // `useConversationStream.handleEvent`（因此会跑到 `user_message` 分支），但 team 的
+    // snapshot / 分组渲染路径没有针对「运行中被插入一条 user 消息」做过验证，先只保留
+    // 排队语义；接入时把这里改成 true 即可（无需改网关）。
+    queuedMessageSteering: false,
   };
 }
 
@@ -480,6 +489,8 @@ export function TeamConversationLayout(props: TeamConversationLayoutProps): Reac
     pendingQuestionsCount,
     stopCapability,
     onOpenRecovery,
+    staleRunningResync,
+    onStaleRunningResync,
 
     scrollRegionRef,
     contentColumnRef,
@@ -810,6 +821,8 @@ export function TeamConversationLayout(props: TeamConversationLayoutProps): Reac
           onOpenRecovery={onOpenRecovery}
           pendingPermissionsCount={pendingPermissions.length}
           pendingQuestionsCount={pendingQuestionsCount}
+          staleRunning={staleRunningResync}
+          onResync={onStaleRunningResync}
           status={remoteSessionBusyState}
           stopCapability={stopCapability}
         />

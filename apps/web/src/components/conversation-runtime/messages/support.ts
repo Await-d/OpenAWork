@@ -92,3 +92,7 @@ export {
   toSharedMessageSnapshot,
 } from './snapshot-reconciliation.js';
 export { replaceOrAppendStreamedAssistantMessage } from './streaming-message-merge.js';
+export {
+  isAssistantReplyMessage,
+  resolveLatestAssistantReplyId,
+} from './latest-assistant-reply.js';

@@ -81,8 +81,13 @@ export interface GatewayClient {
   /**
    * 幂等掐断本地 WS / SSE 传输，不通知网关停止 run。
    * 用于会话切换等纯客户端生命周期收尾（用户主动停止请用 `stopStream`）。
+   *
+   * 传 `onlySessionId` 时**只关属于该会话的传输**：当前传输已被别的会话接管时
+   * 什么都不做（不关连接、不推进世代号）。收尾动作必须带这个作用域——否则
+   * 「上一会话的 attach 传输清理」会把**刚建好的新会话首轮流**一起掐掉，而首轮
+   * 消息此时可能还没发出去，界面就永远停在「等待接收」。
    */
-  closeTransports: () => void;
+  closeTransports: (options?: { onlySessionId?: string }) => void;
   /**
    * 清掉本地缓存的「当前活跃流」快照。
    *
@@ -100,6 +105,8 @@ export const STREAM_CLIENT_ERROR_MESSAGES = {
   attachInvalidPayload: '实时流数据解析失败。',
   sseInvalidPayload: 'SSE 数据解析失败。',
   wsInvalidPayload: 'WebSocket 数据解析失败。',
+  /** 请求在发出去之前就被更新的世代接管：这是「没发出」，不是「跑失败」。 */
+  streamNotSent: '本次消息没有发出，请重新发送。',
 } as const;
 
 /**
@@ -163,6 +170,8 @@ export function formatGatewayStreamErrorMessage(
         return 'SSE 连接异常。';
       case 'WS_ERROR':
         return 'WebSocket 连接异常。';
+      case 'STREAM_NOT_SENT':
+        return STREAM_CLIENT_ERROR_MESSAGES.streamNotSent;
       default:
         return code;
     }
@@ -688,19 +697,34 @@ export function useGatewayClient(token: string | null): GatewayClient {
    * 不需要 attach 的会话时旧 EventSource 会永久泄漏，并继续触发
    * `requestSessionListRefresh()` 造成「幽灵 /sessions」。
    */
-  const closeTransports = useCallback(() => {
-    streamGenerationRef.current += 1;
-    localStreamSendRef.current = null;
-    attachControllerRef.current?.abort();
-    attachControllerRef.current = null;
-    streamProbeCleanupRef.current?.();
-    streamProbeCleanupRef.current = null;
-    clearSseRetryTimer();
-    wsRef.current?.close();
-    sseRef.current?.close();
-    wsRef.current = null;
-    sseRef.current = null;
-  }, [clearSseRetryTimer]);
+  const closeTransports = useCallback(
+    (options?: { onlySessionId?: string }) => {
+      const onlySessionId = options?.onlySessionId;
+      if (onlySessionId !== undefined) {
+        // 作用域化收尾：只关「确实属于该会话」的传输。
+        //
+        // `activeRequestRef` 是**同步真相**（不受 React 提交时机影响），因此这里能
+        // 可靠区分「要收尾的旧会话传输」与「别的会话刚开的新流」。判定为已属于
+        // 别的会话时直接返回：既不关连接也不推进世代号，避免把一条尚未 dispatch
+        // 的消息静默作废（消息没发出去 + 界面永久等待 + 服务端零记录）。
+        // 归属未知（快照为空）时保持原行为：一律关闭，宁可多关不留泄漏。
+        const ownerSessionId = activeRequestRef.current?.sessionId ?? null;
+        if (ownerSessionId !== null && ownerSessionId !== onlySessionId) return;
+      }
+      streamGenerationRef.current += 1;
+      localStreamSendRef.current = null;
+      attachControllerRef.current?.abort();
+      attachControllerRef.current = null;
+      streamProbeCleanupRef.current?.();
+      streamProbeCleanupRef.current = null;
+      clearSseRetryTimer();
+      wsRef.current?.close();
+      sseRef.current?.close();
+      wsRef.current = null;
+      sseRef.current = null;
+    },
+    [clearSseRetryTimer],
+  );
 
   useEffect(() => () => closeTransports(), [closeTransports]);
 
@@ -929,6 +953,34 @@ export function useGatewayClient(token: string | null): GatewayClient {
       };
       localStreamSendRef.current = localSend;
 
+      /**
+       * 「请求在发出去之前就被更新的世代接管」的兜底。
+       *
+       * payload 只在 `ws.onopen` 里发。若在 `new WebSocket()` → `onopen` 之间世代号
+       * 被推进（`closeTransports()`，典型来源是上一个会话 attach 传输的收尾），旧实现
+       * 在 onopen / startSse 里静默 `return`：消息没发出去、`settled` 仍为 false、界面
+       * 永远停在「等待接收」，而网关连一条用户消息都没有（刷新后对话是空的）。
+       * 「没发出去」是必须让用户知道的状态，不能静默吞掉。
+       *
+       * 只在 `localSend.dispatched === false` 时上报：已发出的请求由新世代（attach /
+       * 重放）负责续接，冒充错误会把正常接管显示成失败。这里也不做 `cleanup()`——
+       * 传输与活跃流快照此刻可能已归新世代，不能反手清掉。
+       */
+      const failUndispatchedRequest = (): boolean => {
+        if (settled || localSend.dispatched) return false;
+        if (streamGenerationRef.current === streamGeneration) return false;
+        // 用户已主动停止：走停止收尾，不额外报错。
+        if (stopRequestedRef.current) return false;
+        settled = true;
+        stopLivenessProbe();
+        callbacks.onError(
+          'STREAM_NOT_SENT',
+          STREAM_CLIENT_ERROR_MESSAGES.streamNotSent,
+          `stream generation ${streamGeneration} superseded by ${streamGenerationRef.current} before dispatch`,
+        );
+        return true;
+      };
+
       const dispatchChunk = createGatewayChunkDispatcher({
         callbacks,
         deliveredEventIds,
@@ -988,7 +1040,7 @@ export function useGatewayClient(token: string | null): GatewayClient {
       };
 
       const startSse = () => {
-        if (fallbackStarted || settled || streamGenerationRef.current !== streamGeneration) {
+        if (fallbackStarted || settled) {
           console.log(
             '[STREAM] startSse skipped: fallback=',
             fallbackStarted,
@@ -999,6 +1051,22 @@ export function useGatewayClient(token: string | null): GatewayClient {
             'current=',
             streamGenerationRef.current,
           );
+          return;
+        }
+        if (streamGenerationRef.current !== streamGeneration) {
+          console.log(
+            '[STREAM] startSse skipped: fallback=',
+            fallbackStarted,
+            'settled=',
+            settled,
+            'gen=',
+            streamGeneration,
+            'current=',
+            streamGenerationRef.current,
+          );
+          // 世代号已变：要么请求已发出（交给新世代续接），要么根本没发出。
+          // 后者必须显式结算成错误，不能静默放弃回退。
+          failUndispatchedRequest();
           return;
         }
         if (stopRequestedRef.current) {
@@ -1152,7 +1220,16 @@ export function useGatewayClient(token: string | null): GatewayClient {
         wsRef.current = ws;
 
         ws.onopen = () => {
-          if (settled || fallbackStarted || streamGenerationRef.current !== streamGeneration) {
+          if (settled || fallbackStarted) {
+            return;
+          }
+          if (failUndispatchedRequest()) {
+            // 这条 socket 已无人认领：关闭，别留孤儿连接。
+            try {
+              ws.close();
+            } catch {
+              /* already closing/closed */
+            }
             return;
           }
           ws.send(
@@ -1253,7 +1330,11 @@ export function useGatewayClient(token: string | null): GatewayClient {
           ws.close();
           if (streamGenerationRef.current === streamGeneration) {
             startSse();
+            return;
           }
+          // 握手失败 + 世代号已变：onclose 也会命中同一判定，这里显式兜一次，
+          // 避免部分浏览器在 CONNECTING 阶段 close 时不派发 onclose。
+          failUndispatchedRequest();
         };
 
         ws.onclose = () => {
@@ -1267,7 +1348,13 @@ export function useGatewayClient(token: string | null): GatewayClient {
             'stopReq=',
             stopRequestedRef.current,
           );
-          if (settled || streamGenerationRef.current !== streamGeneration) {
+          if (settled) {
+            return;
+          }
+          // 世代号已变：本流要么已发出（新世代负责续接），要么就此被丢弃。
+          // 后者必须显式报错，否则界面会一直停在「等待接收」。
+          if (streamGenerationRef.current !== streamGeneration) {
+            failUndispatchedRequest();
             return;
           }
           stopLivenessProbe();

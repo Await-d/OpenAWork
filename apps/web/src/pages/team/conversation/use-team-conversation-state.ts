@@ -30,7 +30,7 @@
  * - `docs/chat-conversation-reuse-plan.md` v1.5 D5 决策
  * - `docs/team-architecture-l1-3-streaming-handoff-spec.md` §1.3
  */
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { UpstreamStreamSummary } from '@openAwork/shared';
 import type {
   ChatMessagePart,
@@ -43,6 +43,10 @@ import { usePrefersReducedMotion } from '../../../hooks/ui/usePrefersReducedMoti
 import { useScrollManager } from '../../../components/conversation-runtime/scroll/use-scroll-manager.js';
 import { useStreamReveal } from '../../../components/conversation-runtime/reveal/use-stream-reveal.js';
 import { useCoalescedStreamSetters } from '../../../components/conversation-runtime/stream/use-coalesced-stream-setters.js';
+import { useStaleRunningResync } from '../../../components/conversation-runtime/session/use-stale-running-resync.js';
+import { usePageActivation } from '../../../components/common/routing/CachedRouteOutlet.js';
+import { createSessionsClient } from '@openAwork/web-client';
+import { toast } from '../../../components/common/feedback/ToastNotification.js';
 import { useTeamConversationProviders } from './use-team-conversation-state-providers.js';
 import { useTeamConversationSnapshot } from './use-team-conversation-state-snapshot.js';
 import { useTeamConversationStreaming } from './use-team-conversation-state-streaming.js';
@@ -187,6 +191,7 @@ export function useTeamConversationState(
     messages,
     setMessages,
     subagentNotices,
+    dispatchAnchors,
     childSessions,
     setChildSessions,
     sessionStateStatus,
@@ -209,6 +214,7 @@ export function useTeamConversationState(
     isLoadingEarlier,
     reload,
     loadEarlierMessagesWithAnchor,
+    recoveryActiveStream,
   } = useTeamConversationSnapshot({
     sessionId,
     gatewayUrl,
@@ -259,6 +265,35 @@ export function useTeamConversationState(
     if (sessionStateStatus === 'paused') return 'paused';
     return null;
   }, [sessionStateStatus]);
+
+  // ─── 状态疑似卡住时的恢复入口（与 chat 端共用同一套协议 hook） ─────────
+  // team 会话的轮次常由后台成员 / 其他端驱动，所以「是否还有活跃流」必须读
+  // `/recovery` 的 `activeStream` 快照，不能用本端 `streaming` 代替。
+  const isPageActive = usePageActivation();
+
+  const handleStaleRunningResync = useCallback(async () => {
+    if (!sessionId || !token) {
+      return;
+    }
+    try {
+      // 无活跃流时该端点是纯状态修复（stopAnyInFlight + cancelPending + reconcile），
+      // 把残留的 running / paused 收敛回 idle；有活跃流时等价于整会话停止。
+      await createSessionsClient(gatewayUrl).stopActiveStream(token, sessionId);
+    } catch (error) {
+      toast(error instanceof Error ? error.message : '重新同步失败', 'error');
+      return;
+    }
+    await reload();
+  }, [gatewayUrl, reload, sessionId, token]);
+
+  const staleRunningResync = useStaleRunningResync({
+    hasActiveStream: recoveryActiveStream !== null,
+    isPageActive,
+    onResync: handleStaleRunningResync,
+    pendingInteractionCount: pendingPermissions.length + pendingQuestions.length,
+    sessionId,
+    status: remoteSessionBusyState,
+  });
 
   const visibleStreaming = useMemo(() => {
     return streaming || streamingSegments.length > 0 || streamBuffer.length > 0;
@@ -370,6 +405,7 @@ export function useTeamConversationState(
   return {
     messages,
     subagentNotices,
+    dispatchAnchors,
     setMessages,
     streaming,
     stoppingStream,
@@ -424,6 +460,9 @@ export function useTeamConversationState(
     remoteSessionBusyState,
     visibleStreaming,
     hiddenMessageCount,
+
+    staleRunningResync: staleRunningResync.stale,
+    onStaleRunningResync: staleRunningResync.resync,
 
     reload,
     loadEarlierMessages: loadEarlierMessagesWithAnchor,

@@ -18,6 +18,7 @@ import {
   UserAvatar,
 } from '../model-picker/chat-provider-display.js';
 import { MessageHoverActions } from '../message/message-hover-actions.js';
+import { getCopyableMessageText } from '../../conversation-runtime/messages/copyable-message-text.js';
 import { useRelativeTime } from './use-relative-time.js';
 
 type MessageMetaTone = 'default' | 'accent' | 'danger';
@@ -489,7 +490,9 @@ export const MessageRow = React.memo(function MessageRow({
           data-status={message.status ?? 'completed'}
         >
           {!isCompactionMessage(message) && (
-            <MessageHoverActions getCopyText={() => message.content} />
+            /* 复制的内容必须与用户看到的一致：assistant 消息的 `message.content` 是内部
+               `assistant_trace` 序列化串，直接复制会把工具入参/输出与推理块一并丢进剪贴板。 */
+            <MessageHoverActions getCopyText={() => getCopyableMessageText(message)} />
           )}
           <div className="chat-message-content" data-role={message.role} style={sharedUiThemeVars}>
             {renderContent(message)}

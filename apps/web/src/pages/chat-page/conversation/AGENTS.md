@@ -62,6 +62,26 @@ chat-page/conversation/
   同时低估。离屏（无节点）的组仍走签名门禁（其实测值可能已过期）。失效逻辑只在内容**收缩**或状态迁移时
   丢弃实测值；估算封顶是给离屏组兜底的，不要为了"流式很长"就把门禁整体去掉。
 
+## composer 上方状态栈（状态类提示的唯一落点）
+
+- 状态类提示统一排在 **composer 上方**，顺序按「越靠近 composer 越需要用户动作」：
+  `ChatSnapshotSyncBar`（数据新鲜度）→ `SessionRunQueueBar`（等执行槽位）→
+  `ChatStreamErrorBar`（流错误）→ `SessionRunStateBar`（运行态）→ `afterMessages` →
+  `InlineQuestionPanel`（待回答）→ composer。
+  新加同类提示请插进这条栈，不要再往消息区顶部叠浮层——用户不该在两处分别找状态。
+- **形态只有一个来源**（`components/conversation-runtime/views/status-stack-tone.ts`）：
+  卡片几何（860 上限宽度 + 居中 + `--radius-md` + `4px 8px` 内边距）与语义色
+  （`accent` / `warning`）均从 `STATUS_STACK_CARD_STYLE` / `STATUS_STACK_TONES` 取；
+  纯状态条（无动作）直接用 `StatusStackBar`（延迟显形 + 高度过渡 + 左对齐圆点与文案）。
+  **禁止**再为某一条单独写 `borderTop` + 满宽贴边条：宽屏下它会与邻居（居中卡片）
+  并排成两套视觉语言——快照同步条曾经就是这个形态，是真发生过的缺陷。
+- **不要**把这类提示改回 `position: absolute` 盖在消息区上：占布局的代价由**消息区**承担
+  （滚动区 `flex: 1`、composer 贴底不动），`useScrollManager` 的滚动区 ResizeObserver 已在
+  `layoutOnly` 路径上对账并 `autoFollowLatest()` 贴底；改回浮层会重新盖住消息顶部并吃掉点击。
+- 需要「延迟显形 + 可高度过渡」的提示（如 `ChatSnapshotSyncBar`）用「外层常驻 + `height: 0`
+  收起 + `aria-hidden`」而不是条件挂载：条件挂载要么无法过渡（初始高度已到位），要么需要
+  额外的「挂载后一帧再展开」时序状态机。**文案**仍要随展开写入（live region 的初始内容不播报）。
+
 ## 依赖约束（关键）
 
 - ❌ **禁止** import `pages/team/**`（team 是平级产品，不互引）

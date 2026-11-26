@@ -281,6 +281,38 @@ describe('TeamConversationLayout', () => {
     expect(screen.queryByTestId('chat-remote-stream-placeholder')).toBeNull();
   });
 
+  it('staleRunningResync 时状态条展示「重新同步」并透传点击回调', () => {
+    const onStaleRunningResync = vi.fn();
+    render(
+      <TeamConversationLayout
+        {...createLayoutProps({
+          remoteSessionBusyState: 'running',
+          staleRunningResync: true,
+          onStaleRunningResync,
+        })}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: '重新同步' }));
+    expect(onStaleRunningResync).toHaveBeenCalledTimes(1);
+  });
+
+  it('未 stale 时不展示「重新同步」（状态条本身仍渲染）', () => {
+    render(
+      <TeamConversationLayout
+        {...createLayoutProps({
+          remoteSessionBusyState: 'paused',
+          onStaleRunningResync: vi.fn(),
+        })}
+      />,
+    );
+
+    // paused 相位不在去重范围内，状态条稳定渲染 —— 以此证明「没有按钮」不是
+    // 「什么都没渲染」的平凡通过（与 chat 侧同一条不变量）。
+    expect(screen.getByTestId('chat-session-runtime-status')).not.toBeNull();
+    expect(screen.queryByRole('button', { name: '重新同步' })).toBeNull();
+  });
+
   it('team 不渲染审批方式档位控件（composerExtras.permissionMode = false）', () => {
     render(<TeamConversationLayout {...createLayoutProps()} />);
 

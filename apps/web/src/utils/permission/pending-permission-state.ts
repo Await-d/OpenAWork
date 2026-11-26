@@ -35,9 +35,16 @@ export function toSessionPendingPermissionState(
   return toSessionPendingPermissionStateFromRequest(findFirstPendingPermission(pendingPermissions));
 }
 
-// Single source of truth for "this tool output means waiting for approval".
-// Duplicated marker lists drifted between the batch card and the copied-tool
-// card before; both now import from here.
+/**
+ * 「这条工具输出代表正在等待用户响应」的判定。
+ *
+ * 已知问题（收口待做，需逐条核验消费者用例后再动）：这份关键词表用 `includes` 全串匹配，
+ * 有两个硬伤——① 真失败 `Failed to create permission request: invalid scope` 含
+ * `permission request` 字样，会被误判成「正在等待审批」而不标红；② 分不出交互类型。
+ * 正确方向是委托 `@openAwork/shared-ui` 的 `isPendingInteractionNoticeOutput`（按网关
+ * 已知文案结构精确匹配），但该函数目前不覆盖本表里“等待权限/审批/回答/确认：…”这类
+ * 本地化形态，直接替换会打破 `copied-tool-card` 与批次卡的历史会话判定。
+ */
 export const PENDING_PERMISSION_OUTPUT_MARKERS = [
   'waiting for approval',
   'requires approval',

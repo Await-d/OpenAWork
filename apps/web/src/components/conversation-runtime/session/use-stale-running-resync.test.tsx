@@ -43,6 +43,7 @@ describe('useStaleRunningResync', () => {
     const { hook } = renderStaleHook({
       hasActiveStream: false,
       isPageActive: true,
+      pendingInteractionCount: 0,
       onResync: vi.fn(),
       sessionId: 's1',
       status: 'running',
@@ -65,6 +66,7 @@ describe('useStaleRunningResync', () => {
     const { hook, rerenderWith } = renderStaleHook({
       hasActiveStream: false,
       isPageActive: true,
+      pendingInteractionCount: 0,
       onResync: vi.fn(),
       sessionId: 's1',
       status: 'running',
@@ -81,10 +83,11 @@ describe('useStaleRunningResync', () => {
     expect(hook.result.current.stale).toBe(false);
   });
 
-  it('paused 是等待用户交互的正常态，不参与判定', () => {
+  it('paused 且有亟待处理交互时是正常等待态，不参与判定', () => {
     const { hook } = renderStaleHook({
       hasActiveStream: false,
       isPageActive: true,
+      pendingInteractionCount: 1,
       onResync: vi.fn(),
       sessionId: 's1',
       status: 'paused',
@@ -96,10 +99,29 @@ describe('useStaleRunningResync', () => {
     expect(hook.result.current.stale).toBe(false);
   });
 
+  it('paused 且无待办交互（状态残留）超过阈值后依然给出恢复入口', () => {
+    const { hook } = renderStaleHook({
+      hasActiveStream: false,
+      isPageActive: true,
+      pendingInteractionCount: 0,
+      onResync: vi.fn(),
+      sessionId: 's1',
+      status: 'paused',
+    });
+
+    expect(hook.result.current.stale).toBe(false);
+
+    act(() => {
+      vi.advanceTimersByTime(61_000);
+    });
+    expect(hook.result.current.stale).toBe(true);
+  });
+
   it('页面切后台时不累计计时', () => {
     const { hook, rerenderWith } = renderStaleHook({
       hasActiveStream: false,
       isPageActive: true,
+      pendingInteractionCount: 0,
       onResync: vi.fn(),
       sessionId: 's1',
       status: 'running',
@@ -124,6 +146,7 @@ describe('useStaleRunningResync', () => {
     const { hook } = renderStaleHook({
       hasActiveStream: false,
       isPageActive: true,
+      pendingInteractionCount: 0,
       onResync,
       sessionId: 's1',
       status: 'running',
@@ -151,6 +174,7 @@ describe('useStaleRunningResync', () => {
     const { hook, rerenderWith } = renderStaleHook({
       hasActiveStream: false,
       isPageActive: true,
+      pendingInteractionCount: 0,
       onResync: vi.fn(),
       sessionId: 's1',
       status: 'running',

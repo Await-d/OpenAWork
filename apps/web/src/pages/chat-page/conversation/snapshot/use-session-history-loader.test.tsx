@@ -35,6 +35,7 @@ function renderHistory() {
           view.current.sessionId === id && view.current.epoch === epoch,
         setMessages,
         setSubagentNotices: setNotices,
+        setDispatchAnchors: () => undefined,
         setServerTotalTurnCount,
       });
       return { ...loader, messages, notices };

@@ -6,6 +6,7 @@ import type { QueuedComposerPreview } from './queued-composer-state.js';
 function createPreview(overrides: Partial<QueuedComposerPreview> = {}): QueuedComposerPreview {
   return {
     attachmentCount: 0,
+    deliveryMode: 'queued',
     id: 'queue-1',
     label: '跑通类型检查',
     requiresAttachmentRebind: false,

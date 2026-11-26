@@ -1,6 +1,7 @@
 import type { SessionStateStatus } from '../session/session-runtime.js';
 import type { UpstreamStreamSummary } from '@openAwork/shared';
-import { formatChatUpstreamSummaryLabel } from './upstream-summary-label.js';
+import { STATUS_STACK_CARD_STYLE, STATUS_STACK_TONES } from './status-stack-tone.js';
+import type { StatusStackToneStyle } from './status-stack-tone.js';
 
 type StopCapability = 'none' | 'precise' | 'best_effort' | 'observe_only';
 
@@ -8,30 +9,13 @@ type StopCapability = 'none' | 'precise' | 'best_effort' | 'observe_only';
 type SessionRunStatePhase =
   'awaiting_permission' | 'awaiting_question' | 'continuing' | 'resuming' | 'running' | 'paused';
 
-interface SessionRunStateTone {
-  dotColor: string;
-  panelBackground: string;
-  panelBorder: string;
-}
-
-interface SessionRunStateMeta extends SessionRunStateTone {
+/**
+ * 色调与卡片几何统一取自 `status-stack-tone.ts`：状态栈里的快照同步 / 排队 / 流错误
+ * 四条提示共用同一份取值，本组件不再自带一份（此前是各自定义，形态与配色会悄悄漂移）。
+ */
+interface SessionRunStateMeta extends StatusStackToneStyle {
   badge: string;
-  description: string;
 }
-
-/** 警示色调：待审批 / 待回答 / 恢复中 / paused 共用，避免样式对象散落多处。 */
-const WARNING_TONE: SessionRunStateTone = {
-  dotColor: 'var(--warning)',
-  panelBackground: 'color-mix(in srgb, var(--warning) 8%, var(--bg-overlay))',
-  panelBorder: '1px solid color-mix(in srgb, var(--warning) 26%, var(--border-default))',
-};
-
-/** 强调色调：继续中 / running 共用（与既有 running 样式逐字节一致）。 */
-const ACCENT_TONE: SessionRunStateTone = {
-  dotColor: 'var(--accent)',
-  panelBackground: 'color-mix(in oklch, var(--bg-overlay) 86%, var(--accent) 14%)',
-  panelBorder: '1px solid color-mix(in oklch, var(--accent) 30%, var(--border-default))',
-};
 
 /**
  * 把「待办交互 / 重连 / 权限续跑 / 服务端状态」收敛成唯一相位。
@@ -72,55 +56,29 @@ function resolveSessionRunStatePhase({
   return status;
 }
 
-/** 相位 → 文案 / 色调的唯一纯函数映射；调用方不得复制分支内样式对象。 */
+/** 相位 → 徽标文案 / 色调的唯一纯函数映射；调用方不得复制分支内样式对象。 */
 function getSessionRunStateMeta(phase: SessionRunStatePhase): SessionRunStateMeta {
   if (phase === 'awaiting_permission') {
-    return {
-      badge: '等待审批',
-      description:
-        '有一项授权等待你批准或拒绝，处理后会继续本次回答。等待期间可以直接继续发送消息，审批结果会排队生效。',
-      ...WARNING_TONE,
-    };
+    return { badge: '等待审批', ...STATUS_STACK_TONES.warning };
   }
 
   if (phase === 'awaiting_question') {
-    return {
-      badge: '等待回答',
-      description:
-        '有一个问题等待你回答，回答后会继续本次回答。等待期间可以直接继续发送消息，回答结果会排队生效。',
-      ...WARNING_TONE,
-    };
+    return { badge: '等待回答', ...STATUS_STACK_TONES.warning };
   }
 
   if (phase === 'continuing') {
-    return {
-      badge: '继续中',
-      description: '已处理授权，助手正在继续本次回答并同步最新输出。',
-      ...ACCENT_TONE,
-    };
+    return { badge: '继续中', ...STATUS_STACK_TONES.accent };
   }
 
   if (phase === 'resuming') {
-    return {
-      badge: '恢复中',
-      description: '实时连接中断，正在重新接入并同步最新输出。',
-      ...WARNING_TONE,
-    };
+    return { badge: '恢复中', ...STATUS_STACK_TONES.warning };
   }
 
   if (phase === 'paused') {
-    return {
-      badge: '等待处理',
-      description: '当前会话已暂停，处理权限或问题后会继续同步最新结果。',
-      ...WARNING_TONE,
-    };
+    return { badge: '等待处理', ...STATUS_STACK_TONES.warning };
   }
 
-  return {
-    badge: '持续运行中',
-    description: '你切回当前会话后，页面会继续自动同步最新消息和状态。',
-    ...ACCENT_TONE,
-  };
+  return { badge: '持续运行中', ...STATUS_STACK_TONES.accent };
 }
 
 function getStopCapabilityCopy(capability: StopCapability): {
@@ -179,38 +137,6 @@ function getStopCapabilityTone(capability: StopCapability): {
   };
 }
 
-function StatusBadge({
-  background,
-  border,
-  color,
-  label,
-}: {
-  background: string;
-  border: string;
-  color: string;
-  label: string;
-}) {
-  return (
-    <span
-      style={{
-        display: 'inline-flex',
-        alignItems: 'center',
-        height: 20,
-        padding: '0 7px',
-        borderRadius: 999,
-        fontSize: 10,
-        fontWeight: 600,
-        color,
-        border,
-        background,
-        flexShrink: 0,
-      }}
-    >
-      {label}
-    </span>
-  );
-}
-
 export function SessionRunStateBar({
   checkpointCount = 0,
   latestCompaction = null,
@@ -220,8 +146,10 @@ export function SessionRunStateBar({
   pendingQuestionsCount = 0,
   reconnecting = false,
   /**
-   * running 且持续无活跃流（疑似网关侧把会话卡在 running）时为 true；相位为
-   * running 类时展示「重新同步」按钮，让用户主动收敛而非无限禁用发送。
+   * 会话状态疑似卡住时为 true（`status` 为 running；或 paused 但已无待办交互），且持续
+   * 无活跃流超过阈值；此时渲染「重新同步」按钮，让用户主动收敛而非无限禁用发送。
+   * paused 分支的前提是调用方已排除「有待办交互」的正常等待态——判据见
+   * `useStaleRunningResync` 的 `pendingInteractionCount`。
    */
   staleRunning = false,
   status,
@@ -282,12 +210,16 @@ export function SessionRunStateBar({
   }
   if (pendingPermissionsCount > 0) counterParts.push(`审批 ${pendingPermissionsCount}`);
   if (pendingQuestionsCount > 0) counterParts.push(`问题 ${pendingQuestionsCount}`);
-  const upstreamSummaryLabel = formatChatUpstreamSummaryLabel(latestUpstreamSummary);
 
-  // running 相位且无检查点 / 压缩 / 上游流摘要等附加信息时,状态条只剩「会话持续运行中」
-  // 这类与 composer 内联提示完全重复的内容,直接不渲染以免重复提示。staleRunning 是
-  // 例外:此时状态条承载唯一的恢复入口(「重新同步」按钮),必须渲染。
-  if (phase === 'running' && !staleRunning && counterParts.length === 0 && !upstreamSummaryLabel) {
+  // running 相位且无检查点 / 压缩等附加信息时,状态条只剩「会话持续运行中」这类与
+  // composer 内联提示完全重复的内容,直接不渲染以免重复提示。staleRunning 是例外:
+  // 此时状态条承载唯一的恢复入口(「重新同步」按钮),必须渲染。
+  //
+  // `latestUpstreamSummary` **不参与**这里的渲染判定:它是上游流的诊断计数(文本 /
+  // 思考 / 工具 delta 数 + sawDone),只用于解析相位(`tool_permission` → 「继续中」)。
+  // 把它当作「值得展示的附加信息」会让一条旧回合的 done 摘要把状态条常驻在界面上,
+  // 与真实的运行状态混排,读起来就是「跑完了却还在运行中」。诊断数据不再进用户界面。
+  if (phase === 'running' && !staleRunning && counterParts.length === 0) {
     return null;
   }
 
@@ -301,17 +233,10 @@ export function SessionRunStateBar({
     >
       <div
         style={{
-          maxWidth: 860,
-          margin: '0 auto',
-          width: '100%',
-          display: 'flex',
-          alignItems: 'center',
+          ...STATUS_STACK_CARD_STYLE,
           justifyContent: 'space-between',
-          gap: 8,
-          borderRadius: 8,
-          padding: '4px 8px',
-          background: meta.panelBackground,
-          border: meta.panelBorder,
+          background: meta.background,
+          border: meta.border,
         }}
       >
         <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flex: 1 }}>
@@ -361,18 +286,6 @@ export function SessionRunStateBar({
               · {counterParts.join(' / ')}
             </span>
           )}
-          {upstreamSummaryLabel && (
-            <span
-              style={{
-                fontSize: 10,
-                color: 'var(--fg-muted)',
-                whiteSpace: 'nowrap',
-              }}
-              title={upstreamSummaryLabel}
-            >
-              · {upstreamSummaryLabel}
-            </span>
-          )}
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexShrink: 0 }}>
           {staleRunning && onResync ? (
@@ -414,20 +327,6 @@ export function SessionRunStateBar({
               恢复策略
             </button>
           ) : null}
-          <StatusBadge
-            background={
-              status === 'paused'
-                ? 'color-mix(in srgb, var(--warning) 12%, transparent)'
-                : 'color-mix(in oklch, var(--accent) 10%, transparent)'
-            }
-            border={
-              status === 'paused'
-                ? '1px solid color-mix(in srgb, var(--warning) 28%, var(--border-default))'
-                : '1px solid color-mix(in oklch, var(--accent) 22%, var(--border-default))'
-            }
-            color={status === 'paused' ? 'var(--warning)' : 'var(--accent)'}
-            label={meta.badge}
-          />
         </div>
       </div>
     </div>

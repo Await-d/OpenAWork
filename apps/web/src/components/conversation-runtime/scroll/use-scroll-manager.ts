@@ -741,6 +741,33 @@ export function useScrollManager(
     if (messagesLength > 0) autoFollowLatest();
   }, [autoFollowLatest, messagesLength]);
 
+  const previousStreamViewRef = useRef({ sessionKey, visibleStreaming });
+  useEffect(() => {
+    const previous = previousStreamViewRef.current;
+    if (previous.sessionKey !== sessionKey) {
+      // 切换提交可能仍带着旧会话的流状态；下一次清空不算新会话的定稿。
+      previousStreamViewRef.current = { sessionKey, visibleStreaming: false };
+      return;
+    }
+    previousStreamViewRef.current = { sessionKey, visibleStreaming };
+    if (!previous.visibleStreaming || visibleStreaming || !isFollowEngaged()) return;
+
+    // 滚动条拖拽可能已改变位置，但 scroll 事件或它的 rAF 对账尚未执行。
+    const region = scrollRegionRef.current;
+    if (region) reconcileFollowState(region);
+    if (!isFollowEngaged()) return;
+
+    // 定稿可只替换消息对象，不改变消息总数，仍需结算一次最新落点。
+    return forceFollowToLatest('auto');
+  }, [
+    forceFollowToLatest,
+    isFollowEngaged,
+    reconcileFollowState,
+    scrollRegionRef,
+    sessionKey,
+    visibleStreaming,
+  ]);
+
   useEffect(() => {
     if (typeof ResizeObserver === 'undefined') return;
     const contentColumn = contentColumnRef.current;

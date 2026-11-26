@@ -74,6 +74,8 @@
 .terminal-panel-collapsed-rail__label {
   align-items: center;
   display: inline-flex;
+  /* 标签不参与压缩：窄窗口下要让位的是右侧状态文字，不是「终端」这个入口名。 */
+  flex-shrink: 0;
   font-size: 11px;
   font-weight: 650;
   gap: var(--spacing-1);
@@ -90,7 +92,13 @@
 
 .terminal-panel-collapsed-rail__status {
   color: var(--fg-subtle);
-  flex-shrink: 0;
+  /* 允许收缩 + 省略号：host 很长（IP:端口）时不能撑破本条，
+     也不能溢出到右侧把构建角标压住。 */
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: 10px;
   font-weight: 600;
   line-height: 1.2;
@@ -98,6 +106,15 @@
 
 .terminal-panel-collapsed-rail:hover .terminal-panel-collapsed-rail__status {
   color: var(--fg-muted);
+}
+
+/* 本折叠条贴底且右端显示「Gateway ready · <host>」，与全局构建角标（fixed 在视口右下角）
+   占同一块像素。**只能垂直避让，不能水平让位**：本条实际宽度可能只有 ~250px（侧停靠面板），
+   而角标完整形态约 210px，横向无论留多少 padding 都容纳不下，只会把状态文字挤成空白。
+   所以用 :has() 把角标整体抬到本条上方（36px 条高 + 8px 间距）；浏览器基线
+   （Chrome 111 / Safari 16.2 / Firefox 121）均已支持 :has()。 */
+body:has(.terminal-panel-collapsed-rail) {
+  --build-badge-bottom: calc(36px + 8px);
 }
 
 /* 移动端（< 768px，与 useMobileViewport 断点一致）：底部固定 48px 的

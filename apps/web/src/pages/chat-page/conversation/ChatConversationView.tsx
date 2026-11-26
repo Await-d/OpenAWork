@@ -36,6 +36,7 @@ import type {
   ImageGenerationPartialImage,
   PendingPermissionRequest,
   PendingQuestionRequest,
+  SessionRunQueueState,
 } from '@openAwork/web-client';
 import type { ModelReasoningOption } from '@openAwork/shared-ui';
 import { useDisplayPreferencesStore } from '../../../stores/settings/display-preferences.js';
@@ -48,6 +49,8 @@ import type {
 import { ChatSearchOverlay } from '../../../components/chat/search/chat-search-overlay.js';
 import type { useChatSearch } from '../../../components/chat/search/chat-search-overlay.js';
 import { ChatSessionSkeleton } from '../../../components/chat/session/chat-session-skeleton.js';
+import { ChatSnapshotSyncBar } from '../../../components/chat/session/chat-snapshot-sync-bar.js';
+import { SessionRunQueueBar } from '../../../components/chat/session/session-run-queue-bar.js';
 import { InlineQuestionPanel } from '../../../components/chat/misc/InlineQuestionPanel.js';
 import { UnifiedComposer } from '../../../components/chat/composer/UnifiedComposer.js';
 import type {
@@ -177,8 +180,8 @@ export interface ChatConversationViewProps {
   /** 客户端是否正在重新接入（attach 重试待触发）；透传给 SessionRunStateBar。 */
   reconnecting?: boolean;
   /**
-   * running 且持续拿不到活跃流（网关侧 resume 早期失败把会话卡住）时为 true，
-   * SessionRunStateBar 会展示「重新同步」按钮，避免发送键被无限禁用。
+   * 会话状态疑似卡住时为 true（running 且无活跃流，或 paused 但已无待办交互），
+   * SessionRunStateBar 会展示「重新同步」按钮，避免发送键被无限禁用 / 只能整页刷新。
    */
   staleRunningResync?: boolean;
   /** 「重新同步」点击回调（网关 stop-active 权威收敛 + 刷新本地快照）。 */
@@ -238,6 +241,14 @@ export interface ChatConversationViewProps {
    * backoff is in flight (e.g. "自动重连中 · 约 1.5s 后重试…").
    */
   streamRetryProgress?: string | null;
+  /**
+   * agent 回合的执行槽位排队状态（`/status` 的 `runQueue`）。
+   *
+   * 可缺省：旧网关不返回该字段。`selfQueued` 为真时在 composer 上方状态栈展示
+   * `SessionRunQueueBar`——排队期间 `activeStream` 为 null，没有任何其他信号能告诉
+   * 用户「在等槽位而不是卡死」。
+   */
+  sessionRunQueue?: SessionRunQueueState | null;
   /** SessionRunStateBar 字段。 */
   checkpointCount: number;
   latestCompaction?: {
@@ -264,6 +275,20 @@ export interface ChatConversationViewProps {
   onScroll: (event: React.UIEvent<HTMLDivElement>) => void;
   showScrollToBottom: boolean;
   hasPendingFollowContent: boolean;
+  /**
+   * 会话切换命中视图缓存后、「最新快照尚未返回」的窗口。
+   *
+   * 此时缓存消息已上屏（不是加载中），内容可能已过期；叠一条轻量提示条明示
+   * 「正在获取最新内容」。缺省 false（无缓存 / 首次打开走骨架屏，不需要它）。
+   */
+  snapshotSyncPending?: boolean;
+  /**
+   * 快照并入后未被看到的新消息条数。
+   *
+   * `> 0` 时底部入口改文案为「N 条新消息」，把「你离开期间新增的内容」显式
+   * 标出来，而不是让内容默默长在视口下方。缺省 0。
+   */
+  pendingSnapshotNewMessageCount?: number;
   onScrollToBottom: (behavior: 'smooth' | 'auto', target: 'latest-edge' | 'center') => void;
   /** 编辑器分屏打开时调整 padding。 */
   editorMode: boolean;
@@ -473,6 +498,7 @@ function buildComposerFeatures(
     mentions: true,
     agentSwitch: ex.agentSwitch ?? false,
     queuedMessages: true,
+    queuedMessageSteering: true,
     permissionMode: ex.permissionMode ?? false,
   };
 }
@@ -527,6 +553,7 @@ export function ChatConversationView(props: ChatConversationViewProps): React.Re
     onDismissStreamError,
     onRetryStreamError,
     streamRetryProgress,
+    sessionRunQueue,
     checkpointCount,
     latestCompaction,
     pendingQuestionsCount,
@@ -540,6 +567,8 @@ export function ChatConversationView(props: ChatConversationViewProps): React.Re
     onScroll,
     showScrollToBottom,
     hasPendingFollowContent,
+    snapshotSyncPending = false,
+    pendingSnapshotNewMessageCount = 0,
     onScrollToBottom,
     editorMode,
     compact,
@@ -905,11 +934,24 @@ export function ChatConversationView(props: ChatConversationViewProps): React.Re
             <ChatScrollBottomButton
               streaming={streaming}
               hasPendingFollowContent={hasPendingFollowContent}
+              pendingNewMessageCount={pendingSnapshotNewMessageCount}
               onScrollToBottom={() => onScrollToBottom('smooth', 'latest-edge')}
             />
           )}
         </div>
       </div>
+
+      {/*
+        composer 上方状态栈：快照同步（数据新鲜度）→ 排队（等执行槽位）→ 流错误 →
+        运行状态 → 待回答面板 → composer。顺序按「越靠近 composer 越需要用户动作」排，
+        同步 / 排队是纯状态、无动作，因此放最外侧（最贴近消息区）。
+
+        形态统一由 `status-stack-tone.ts` 的卡片几何与色板决定（快照同步 / 排队走
+        `StatusStackBar`）——不要再给某一条单独写满宽贴边条，那会与邻居形成两套视觉语言。
+      */}
+      <ChatSnapshotSyncBar pending={snapshotSyncPending} />
+
+      <SessionRunQueueBar runQueue={sessionRunQueue} />
 
       <ChatStreamErrorBar
         streamError={streamError}

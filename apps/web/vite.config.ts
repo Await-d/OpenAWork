@@ -193,7 +193,8 @@ export default defineConfig({
   // 让 React 的入口文件选中 cjs 的 development 产物（不压缩 + 完整报错 + 组件栈）。
   ...(useDevReact ? { define: { 'process.env.NODE_ENV': JSON.stringify('development') } } : {}),
   plugins: [
-    versionPlugin(),
+    // app 标识会写进 .builds/build-history.jsonl，用于区分 web / desktop 两条构建链路
+    versionPlugin({ app: 'web' }),
     fileIconAssetsPlugin({ packageDir: materialIconThemeDir }),
     react({
       // React Compiler（1.0 stable）：自动插入 useMemo / useCallback / React.memo。

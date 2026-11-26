@@ -15,9 +15,16 @@
  * 后台标签页被浏览器节流、或者后端重启都会让本地 map 永远停在旧状态——
  * 表现就是"终端早就结束了，面板里还显示运行中"。为此这里额外维护一个
  * 低频兜底轮询，把服务端快照对齐回本地：
- *   - 有活跃终端时 5s 一次，纯空闲时 20s 一次；
+ *   - 有活跃终端时 10s 一次，纯空闲时 20s 一次（均带 ±20% 抖动）；
  *   - 页面不可见（`document.hidden`）时完全暂停，切回前台立刻对齐一次；
  *   - 失败按 2 的幂退避，最长 20s，成功后立即复位。
+ *
+ * 门控（`syncEnabled`）：
+ * 上述所有**主动请求**（首次水合 + 兜底轮询 + 回前台对齐）都只在消费这些数据的面板
+ * 确实可见时才有意义 —— 判定收在 `pages/chat-page/layout/terminal-sync-visibility.ts`。
+ * `syncEnabled: false` 时本 hook 退化为「纯事件驱动」：只有 `applyRunEvent` 生效，
+ * 一次网关请求都不发。开关的切换（面板打开）会立即触发一次水合，所以面板里看到的
+ * 数据始终是被对齐过的。
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -105,12 +112,21 @@ interface UseSessionTerminalsOptions {
   currentSessionId: string | null;
   gatewayUrl: string;
   token: string | null;
+  /**
+   * 是否允许主动请求（首次水合 + 兜底轮询 + 回前台对齐）。
+   *
+   * 默认 `true`（保持既有语义：调用方自己决定要不要采集）。宿主应传入
+   * 「终端 / 后台任务面板是否可见」——见 `resolveTerminalsSyncEnabled`。
+   * 传 `false` 时不发任何列表请求，只保留 chat 流事件驱动的本地更新；
+   * 从 `false` 变 `true` 会立刻补一次水合。
+   */
+  syncEnabled?: boolean;
 }
 
 /**
  * 浅比较两个终端行，用于**跳过无变化的重渲染**。
  *
- * 列表接口是轮询接口（活跃期每 5s 一次）。如果每次都用服务端新解析出来的对象
+ * 列表接口是轮询接口（活跃期每 10s 一次，且只在面板可见时才跑）。如果每次都用服务端新解析出来的对象
  * 替换本地 map，`terminalsById` 引用必变 → `sortedTerminals` 重算 → 终端面板
  * 整棵子树重渲染，而每张卡片还内嵌一个把 `outputTail` 全文塞进去的 `<pre>`，
  * 单次重渲染的 DOM 文本量可达几百 KB。数据没变时复用旧对象引用即可让 React
@@ -232,7 +248,7 @@ async function runTerminalsActionOnce(ctx: {
 export function useSessionTerminals(
   options: UseSessionTerminalsOptions,
 ): UseSessionTerminalsResult {
-  const { currentSessionId, gatewayUrl, token } = options;
+  const { currentSessionId, gatewayUrl, token, syncEnabled = true } = options;
   /**
    * 令牌走 ref，不进这些 effect 的依赖：JWT 轮换会改变 `token` 的值，若让它触发
    * 身份 effect，终端 map 会被清空（`setTerminalsById({})`）并在重新拉取完成前
@@ -397,6 +413,12 @@ export function useSessionTerminals(
     [currentSessionId, gatewayUrl],
   );
 
+  // 身份变化（切会话 / 换网关 / 登出）：只清空本地快照。
+  //
+  // 首次水合由下面的门控 effect 负责（它随 `syncEnabled` 的开关重跑）。
+  // 清空**只**随身份变化发生 —— `syncEnabled` 的开关（面板收起 / 展开）绝不能
+  // 顺带清空：收起面板时清空会让顶栏 chip 的运行中计数瞬间归零，展开时清空则让
+  // 面板先闪一帧空列表。两者由下面的门控 effect 单独处理。
   useEffect(() => {
     // Reset on session switch — never show terminals from a different chat.
     setTerminalsById({});
@@ -404,20 +426,26 @@ export function useSessionTerminals(
     setPendingKills(new Set());
     setLastSyncedAtMs(null);
     failureCountRef.current = 0;
-
-    if (!currentSessionId || !hasToken) {
-      setLoading(false);
-      setSyncing(false);
-      return;
-    }
-
-    void runSync('initial');
+    setLoading(false);
+    setSyncing(false);
 
     return () => {
       inflightController.current?.abort();
       inflightController.current = null;
     };
-  }, [currentSessionId, gatewayUrl, hasToken, runSync]);
+  }, [currentSessionId, gatewayUrl, hasToken]);
+
+  /**
+   * 门控水合：会话就绪 **且** 消费方可见时拉一次。
+   *
+   * 从 `syncEnabled: false` → `true`（用户展开终端面板、切到「后台任务」tab）时
+   * 这个 effect 会重新执行，因此面板一打开就立刻拿到被对齐过的快照；隐藏期间
+   * 完全不发请求（详见文件头「门控」一节）。
+   */
+  useEffect(() => {
+    if (!currentSessionId || !hasToken || !syncEnabled) return;
+    void runSync('initial');
+  }, [currentSessionId, gatewayUrl, hasToken, runSync, syncEnabled]);
 
   // `reload()` 只负责重新拉取，**不**重置本地快照。
   //
@@ -435,8 +463,11 @@ export function useSessionTerminals(
   }, [reloadNonce, currentSessionId, hasToken, runSync]);
 
   // 兜底 reconcile 循环。延迟同时承担两个职责：常态轮询周期 + 失败退避。
+  //
+  // `syncEnabled === false`（面板不可见）时**不重臂**：整个循环就此停住，直到
+  // 面板再次打开由门控水合 effect 重新拉起。
   useEffect(() => {
-    if (!currentSessionId || !hasToken) return;
+    if (!currentSessionId || !hasToken || !syncEnabled) return;
 
     const baseDelay = hasActiveTerminals
       ? ACTIVE_RECONCILE_INTERVAL_MS
@@ -457,11 +488,12 @@ export function useSessionTerminals(
     }, delay);
 
     return () => window.clearTimeout(timer);
-  }, [currentSessionId, hasToken, hasActiveTerminals, runSync, syncTick]);
+  }, [currentSessionId, hasToken, syncEnabled, hasActiveTerminals, runSync, syncTick]);
 
   // 回到前台时立刻对齐一次，避免用户看到离开期间积压的过期状态。
+  // 面板不可见时不装监听：`syncEnabled` 转 true 时会由门控水合 effect 对齐。
   useEffect(() => {
-    if (!currentSessionId || !hasToken) return;
+    if (!currentSessionId || !hasToken || !syncEnabled) return;
     const onVisibilityChange = (): void => {
       if (typeof document !== 'undefined' && document.hidden) return;
       void runSync('silent');
@@ -477,7 +509,7 @@ export function useSessionTerminals(
       document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('focus', onVisibilityChange);
     };
-  }, [currentSessionId, hasToken, runSync]);
+  }, [currentSessionId, hasToken, syncEnabled, runSync]);
 
   const applyRunEvent = useCallback(
     (event: RunEvent) => {

@@ -44,6 +44,8 @@ import {
   isWorkspaceGroupCollapsed,
   resolveWorkspaceGroupDisplayName,
 } from '../../../utils/session/session-grouping.js';
+import { SessionOlderToggle } from './SessionOlderToggle.js';
+import { useSessionRecencyTrim } from './use-session-recency-trim.js';
 
 const sessionIconBtnStyle: React.CSSProperties = {
   display: 'flex',
@@ -574,6 +576,13 @@ export function SessionSidebar({
     ).filter((group) => group.sessions.length > 0);
   }, [contentMatchedSessionIds, groupedSessionTrees, sessionSearch, sessionTreeGroups]);
 
+  // 每个工作区默认只渲染「昨天到今天」活跃过的会话，更早的收进组底部按钮。
+  // 搜索态关闭窗口：搜索是主动找某条会话的行为，历史会话被藏起来就会搜不到。
+  const { trimGroup, loadOlder } = useSessionRecencyTrim({
+    disabled: sessionSearch.trim().length > 0,
+    refreshToken: sessions,
+  });
+
   return (
     <>
       <div
@@ -805,6 +814,9 @@ export function SessionSidebar({
             const groupBodyId = `session-group-${encodeURIComponent(groupKey)}`;
             const actualSessionCount = sessionCountByWorkspace.get(groupKey) ?? 0;
             const groupDisplayName = resolveWorkspaceGroupDisplayName(group, resolveWorkspaceName);
+            // 组标题计数仍取全量（`group.sessions.length`）：被收起的会话依然属于
+            // 这个工作区，把计数改成「可见条数」会让用户以为会话丢了。
+            const recencyTrim = trimGroup(groupKey, group.roots);
             return (
               <div
                 key={groupKey}
@@ -968,7 +980,7 @@ export function SessionSidebar({
                     gap: 1,
                   }}
                 >
-                  {group.roots.map((node) => (
+                  {recencyTrim.roots.map((node) => (
                     <SessionSidebarSessionRow
                       key={node.session.id}
                       activeSessionId={sessionId}
@@ -1010,6 +1022,13 @@ export function SessionSidebar({
                         ? '暂无会话，可在此工作区中新建一个会话。'
                         : '当前筛选条件下暂无匹配会话。'}
                     </div>
+                  )}
+                  {recencyTrim.nextBatchSize > 0 && (
+                    <SessionOlderToggle
+                      nextBatchSize={recencyTrim.nextBatchSize}
+                      hiddenCount={recencyTrim.hiddenCount}
+                      onLoadOlder={() => loadOlder(groupKey)}
+                    />
                   )}
                 </div>
               </div>

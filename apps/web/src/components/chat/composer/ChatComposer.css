@@ -1079,9 +1079,3 @@
     animation: none;
   }
 }
-.composer-queue-limit-warning {
-  flex-basis: 100%;
-  margin: 0;
-  color: var(--contrast);
-  font-size: var(--font-size-sm, 12px);
-}

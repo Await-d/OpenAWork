@@ -100,6 +100,7 @@ import { ExpandableOutput } from '../shared/expandable-output.js';
 import { extractTextFromOutput } from '../shared/extract-text.js';
 import { useToolExpandDefault } from '../../../../stores/settings/use-tool-expand-default.js';
 import { stripToolOutputTruncationDeep } from '@openAwork/shared';
+import { isPendingInteractionNoticeOutput } from '@openAwork/shared-ui';
 
 /**
  * 解析「看起来像 JSON」的工具输出。
@@ -229,7 +230,7 @@ function renderToolOutputBody({
 }): ReactNode {
   // 失败态优先：结构化失败卡**早于**所有业务预览——失败时业务预览要么渲染不出
   // （形状对不上），要么把「为什么失败」埋进一坨 JSON。放行规则见 `shouldRenderFailureCard`。
-  if (shouldRenderFailureCard(rawOutput, isError, rawToolName)) {
+  if (shouldRenderFailureCard(rawOutput, isError)) {
     return <ToolFailurePreview output={rawOutput} isError />;
   }
   // MCP 通道（扁平 `mcp__<server>__<tool>` / legacy `mcp_call`）先归一化成内置工具名，
@@ -633,11 +634,13 @@ function renderToolOutputBody({
  * 2. **能解析出文件变更 / 整文件快照的**——diff 卡自带成功 / 失败结论与 before/after，
  *    信息量高于失败卡（失败卡会把 diff 折叠进「原始输出」）。
  */
-function shouldRenderFailureCard(output: unknown, isError: boolean, toolName: string): boolean {
+function shouldRenderFailureCard(output: unknown, isError: boolean): boolean {
   if (!isError) return false;
-  // `question` 族的 `is_error` 语义不是失败：`Question request … has been created. Ask the
-  // user to answer it…` 是正常流程提示，渲染成红色失败卡会让用户以为提问失败了。
-  if (toolName === 'question' || toolName === 'askuserquestion') return false;
+  // 交互类工具（提问 / 计划确认 / 工具审批）的 `is_error` 语义不是失败：`Question request … has
+  // been created. Ask the user to answer it…`、`Tool "x" requires approval …` 都是正常流程提示，
+  // 渲染成红色失败卡会让用户以为提交流程挂了。判据按**文案**而非工具名，因此这些工具因入参
+  // schema 校验失败而真出错时仍会渲染失败卡。
+  if (isPendingInteractionNoticeOutput(output)) return false;
   if (isBashFailureEnvelope(output)) return false;
   if (parseFileChangeResult(output)) return false;
   if (buildFileSnapshotChangeResult(output, output)) return false;

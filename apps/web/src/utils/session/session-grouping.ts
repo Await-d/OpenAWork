@@ -334,9 +334,7 @@ export function filterSessionTreeGroupsByMatcher<TSession extends SessionWithWor
   matches: (session: TSession) => boolean,
 ): WorkspaceSessionTreeGroup<TSession>[] {
   return groups.map((group) => {
-    const roots = group.roots
-      .map((node) => filterSessionTreeNode(node, matches))
-      .filter((node): node is WorkspaceSessionTreeNode<TSession> => node !== null);
+    const roots = filterSessionTreeRootsByMatcher(group.roots, matches);
 
     return {
       ...group,
@@ -344,6 +342,47 @@ export function filterSessionTreeGroupsByMatcher<TSession extends SessionWithWor
       sessions: flattenSessionTreeNodes(roots).map((node) => node.session),
     };
   });
+}
+
+/**
+ * 按匹配函数过滤一组会话树根节点：保留命中的节点**及其祖先链**。
+ *
+ * 祖先链必须保留：子会话命中而父会话未命中时，把子会话提为根节点会让它
+ * 脱离所属的父会话（用户看不到层级），因此命中判定只在「是否保留该节点」上生效，
+ * 父节点只要还有保留的后代就一起留下。
+ *
+ * 与 {@link filterSessionTreeGroupsByMatcher} 同源，供「只需要裁剪某一组渲染树」
+ * （如侧栏最近活跃窗口）的调用方复用，避免各自重写一遍递归。
+ */
+export function filterSessionTreeRootsByMatcher<TSession extends SessionWithWorkspaceLike>(
+  roots: readonly WorkspaceSessionTreeNode<TSession>[],
+  matches: (session: TSession) => boolean,
+): WorkspaceSessionTreeNode<TSession>[] {
+  return roots
+    .map((node) => filterSessionTreeNode(node, matches))
+    .filter((node): node is WorkspaceSessionTreeNode<TSession> => node !== null);
+}
+
+/**
+ * 把会话树按前序展平成节点列表（父在子前）。会话数量统计、可见性判定共用。
+ */
+export function flattenSessionTreeNodes<TSession extends SessionWithWorkspaceLike>(
+  roots: readonly WorkspaceSessionTreeNode<TSession>[],
+): WorkspaceSessionTreeNode<TSession>[] {
+  const flattened: WorkspaceSessionTreeNode<TSession>[] = [];
+
+  const visit = (node: WorkspaceSessionTreeNode<TSession>) => {
+    flattened.push(node);
+    for (const child of node.children) {
+      visit(child);
+    }
+  };
+
+  for (const root of roots) {
+    visit(root);
+  }
+
+  return flattened;
 }
 
 function buildWorkspaceSessionTree<TSession extends SessionWithWorkspaceLike>(
@@ -400,25 +439,6 @@ function filterSessionTreeNode<TSession extends SessionWithWorkspaceLike>(
     session: node.session,
     children: filteredChildren,
   };
-}
-
-function flattenSessionTreeNodes<TSession extends SessionWithWorkspaceLike>(
-  roots: WorkspaceSessionTreeNode<TSession>[],
-): WorkspaceSessionTreeNode<TSession>[] {
-  const flattened: WorkspaceSessionTreeNode<TSession>[] = [];
-
-  const visit = (node: WorkspaceSessionTreeNode<TSession>) => {
-    flattened.push(node);
-    for (const child of node.children) {
-      visit(child);
-    }
-  };
-
-  for (const root of roots) {
-    visit(root);
-  }
-
-  return flattened;
 }
 
 function matchesSessionQuery<TSession extends SessionWithWorkspaceLike>(

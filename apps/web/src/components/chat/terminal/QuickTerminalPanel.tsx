@@ -33,6 +33,8 @@ import {
 import {
   closeTerminal,
   createSessionTerminal,
+  deleteSessionTerminal,
+  restartSessionTerminal,
   writeTerminalStdin,
   type SessionTerminalView,
   type ShellProfileOption,
@@ -96,6 +98,10 @@ interface QuickTerminalPanelProps {
   loading: boolean;
   onReload: () => void;
   onRenameTerminal?: (terminalId: string, name: string | null) => Promise<void>;
+  /**
+   * 已废弃：终端结束**不再**自动从面板消失（条目保留以便原地重启）。
+   * 字段保留只为兼容既有宿主传参，面板层不再消费；需要移除条目请让用户显式关闭。
+   */
   onDismissTerminal?: (terminalId: string) => void;
   /** 🗑 真终止（强制结束进程）；缺省时 🗑 禁用并提示未接入。 */
   onKillTerminal?: (terminalId: string) => Promise<void>;
@@ -124,6 +130,20 @@ interface QuickTerminalPanelProps {
 }
 
 const ACTIVE_STATUSES: ReadonlySet<string> = new Set(['running', 'idle', 'tmux-spawned']);
+
+/**
+ * 已结束但**仍保留在面板上**的状态：都属于「不是用户主动关闭」的终结。
+ *
+ * `killed` / `tmux-killed` / `aborted` 刻意不在此列 —— 它们表示用户显式终止
+ * （或停止会话连带终止），语义就是「关掉它」；若也保留，关闭动作会在下一轮
+ * 归一化里被重新渲染出来（表现为「点关闭没反应」）。
+ */
+const RETAINED_CLOSED_STATUSES: ReadonlySet<string> = new Set([
+  'exited',
+  'timeout',
+  'spawn_error',
+  'stale',
+]);
 
 /** 与 CSS 的 `@media (max-width: 767px)` 约定一致：<768px 只允许上下拆分。 */
 const NARROW_VIEWPORT_QUERY = '(max-width: 767px)';
@@ -218,7 +238,6 @@ export function QuickTerminalPanel(props: QuickTerminalPanelProps) {
     loading,
     onReload,
     onRenameTerminal,
-    onDismissTerminal,
     onKillTerminal,
     shellProfiles,
     maximized: maximizedProp,
@@ -266,25 +285,38 @@ export function QuickTerminalPanel(props: QuickTerminalPanelProps) {
       ? '视口不足 768px，侧停靠会把工作台挤到无法使用'
       : null;
 
-  // Show only currently-live terminals as tabs; closed ones live in the
-  // top-bar history popover (SessionTerminalsPanel) where the user can
-  // delete them.
-  //
   // 显示顺序 = `startedAtMs` 升序（旧 → 新，新建的终端追加在**右侧**）：与 VS Code
   // 一致，也与分屏树的 `insertTerminalIntoPane`（缺省追加到末尾）同一条口径。
   // 上游 `useSessionTerminals` 是「最新在前」（历史单 tab 条时代的排序），直接拿来
   // 渲染会让新建终端插到最左边（且分屏物化后顺序翻转）—— 这是「新建 tab 位置不对」
   // 的根因，显示层统一按创建时间排序。
-  const activeTerminals = useMemo(
+  /**
+   * 面板可见集合 = 活终端 + **已结束的持久前台终端**。
+   *
+   * 已结束的终端不再自动消失：程序异常退出 / shell 退出后，条目留在原位置（状态与
+   * 最后一段输出都在），用户可点「重启终端」在同一标签里救回（原地重启，见
+   * `restartTerminalById`）。agent 的一次性命令（kind !== 'foreground'）仍只在历史
+   * 面板里出现——它们没有可继续的 shell，留在 tab 条上只会变成不可操作的空壳。
+   */
+  const visibleTerminals = useMemo(
     () =>
       terminals
-        .filter((t) => ACTIVE_STATUSES.has(t.status))
+        .filter(
+          (t) =>
+            ACTIVE_STATUSES.has(t.status) ||
+            (t.kind === 'foreground' && RETAINED_CLOSED_STATUSES.has(t.status)),
+        )
         .sort((a, b) => a.startedAtMs - b.startedAtMs),
     [terminals],
   );
+  /**
+   * 布局归一化的「保留集合」：传 `visibleTerminals` 而不是仅活终端，否则已结束的
+   * 终端会在下一次 `normalizeLayout` 时被当作死引用从分屏树里摘掉（条目还是会消失）。
+   * 真正的「已删除」行不会出现在 `terminals` 里，所以这里用可见集合仍是安全上界。
+   */
   const liveTerminalIds = useMemo(
-    () => new Set(activeTerminals.map((t) => t.terminalId)),
-    [activeTerminals],
+    () => new Set(visibleTerminals.map((t) => t.terminalId)),
+    [visibleTerminals],
   );
 
   // 会话切换的第一帧上游还是空快照、`loading` 也尚未翻真；归一化只在渲染路径
@@ -315,6 +347,11 @@ export function QuickTerminalPanel(props: QuickTerminalPanelProps) {
    * 必须在挂载之外存活，非 active tab 才能显示同一个名字。
    */
   const [terminalTitles, setTerminalTitles] = useState<Record<string, string>>({});
+  /**
+   * 每个终端的「重挂令牌」：原地重启成功后 +1，`useTerminalSession` 据此重建
+   * xterm 与输出流并重放网关保留的退出前输出。不持久化（跨刷新无意义）。
+   */
+  const [restartTokens, setRestartTokens] = useState<Record<string, number>>({});
 
   // Reset the user's tab pick when the session or workspace changes —
   // a stale id from a different session would silently fall through to
@@ -328,16 +365,16 @@ export function QuickTerminalPanel(props: QuickTerminalPanelProps) {
 
   // 隐式 pane（无分屏）的 active 解析：用户显式点选 > workspace 持久化 > 最新一个。
   const implicitActiveId = useMemo(() => {
-    if (pendingActive && activeTerminals.some((t) => t.terminalId === pendingActive)) {
+    if (pendingActive && visibleTerminals.some((t) => t.terminalId === pendingActive)) {
       return pendingActive;
     }
-    if (persistedActiveId && activeTerminals.some((t) => t.terminalId === persistedActiveId)) {
+    if (persistedActiveId && visibleTerminals.some((t) => t.terminalId === persistedActiveId)) {
       return persistedActiveId;
     }
     // 显示顺序是「旧 → 新」，缺省激活**最新**的那个（与历史行为一致：新建的终端
     // 拿到焦点；位置由排序决定，不受这里影响）。
-    return activeTerminals.at(-1)?.terminalId ?? null;
-  }, [pendingActive, persistedActiveId, activeTerminals]);
+    return visibleTerminals.at(-1)?.terminalId ?? null;
+  }, [pendingActive, persistedActiveId, visibleTerminals]);
 
   // Persist the resolved active id so a refresh restores the same tab.
   useEffect(() => {
@@ -394,15 +431,15 @@ export function QuickTerminalPanel(props: QuickTerminalPanelProps) {
   /**
    * 宿主组托管的「树外终端」：存活但不在布局树里（例如 agent 新起的终端），由
    * `TerminalSplitView` 渲染成 DFS 首个 pane tab 条的**末尾** tab。顺序即可见顺序
-   * （`activeTerminals` 已是旧 → 新）。
+   * （`visibleTerminals` 已是旧 → 新）。
    */
   const hostedTerminalIds = useMemo(() => {
     if (layout === null) return [] as string[];
     const inTree = layoutTerminalIds(layout);
-    return activeTerminals
+    return visibleTerminals
       .filter((terminal) => !inTree.has(terminal.terminalId))
       .map((terminal) => terminal.terminalId);
-  }, [layout, activeTerminals]);
+  }, [layout, visibleTerminals]);
 
   /**
    * 把宿主组的树外终端按可见顺序并入树（一次落盘的物化）。
@@ -571,7 +608,7 @@ export function QuickTerminalPanel(props: QuickTerminalPanelProps) {
     if (layout === null) {
       if (target.kind !== 'tab-strip') {
         if (target.kind !== 'pane-edge' || target.paneId !== IMPLICIT_PANE_ID) return;
-        const edgeIds = activeTerminals.map((terminal) => terminal.terminalId);
+        const edgeIds = visibleTerminals.map((terminal) => terminal.terminalId);
         // 源组只剩一个终端时拆出去会让它变空（禁止空 pane 不变量），保持拒绝语义。
         if (edgeIds.length < 2 || !edgeIds.includes(terminalId)) return;
         // 隐式 pane 尚未物化：先按当前全部终端建组（保留原 active），再交给纯函数层
@@ -589,7 +626,7 @@ export function QuickTerminalPanel(props: QuickTerminalPanelProps) {
         return;
       }
       if (tabStripPaneId === undefined) return;
-      const ids = activeTerminals.map((terminal) => terminal.terminalId);
+      const ids = visibleTerminals.map((terminal) => terminal.terminalId);
       if (!ids.includes(terminalId)) return;
       const without = ids.filter((id) => id !== terminalId);
       // index 语义 = **移除被拖终端之后**的槽位（与 refineTabIndex / withTerminalAt 同口径）。
@@ -643,7 +680,7 @@ export function QuickTerminalPanel(props: QuickTerminalPanelProps) {
     const pane = findPane(materialized, paneId);
     if (pane === null) return;
     const owned = new Set(pane.terminalIds);
-    const otherIds = activeTerminals
+    const otherIds = visibleTerminals
       .map((terminal) => terminal.terminalId)
       .filter((terminalId) => !owned.has(terminalId));
     if (otherIds.length === 0) return;
@@ -656,15 +693,29 @@ export function QuickTerminalPanel(props: QuickTerminalPanelProps) {
 
   // 批量关闭：逐个调用既有的 close 接口（持久终端走 close、非持久回退 kill），
   // 全量结束后才 reload 一次，避免 N 次 reload 造成列表抖动。
+  /**
+   * 关闭一个终端：活终端走 `/close`（优雅收尾并置 killed）；**已结束**的终端没有
+   * 进程可关 —— 对它来说「关闭」的语义是丢弃这条记录，否则下一轮归一化会把仍在
+   * 保留集合里的行重新渲染出来（表现为「关闭按钮点了没反应」）。
+   */
+  const closeOrDiscardTerminal = async (terminalId: string): Promise<void> => {
+    if (!sessionId || !token) return;
+    const target = terminals.find((terminal) => terminal.terminalId === terminalId);
+    const alreadyClosed = target !== undefined && !ACTIVE_STATUSES.has(target.status);
+    if (alreadyClosed) {
+      await deleteSessionTerminal({ gatewayUrl, sessionId, terminalId, token });
+      return;
+    }
+    await closeTerminal({ gatewayUrl, sessionId, terminalId, token });
+  };
+
   const closeTerminalsByIds = async (
     terminalIds: readonly string[],
     resetActive: boolean,
   ): Promise<void> => {
     if (!sessionId || !token || terminalIds.length === 0) return;
     await Promise.all(
-      terminalIds.map((terminalId) =>
-        closeTerminal({ gatewayUrl, sessionId, terminalId, token }).catch(() => undefined),
-      ),
+      terminalIds.map((terminalId) => closeOrDiscardTerminal(terminalId).catch(() => undefined)),
     );
     if (resetActive) {
       setActiveIdForWs(workspacePath, null);
@@ -680,7 +731,7 @@ export function QuickTerminalPanel(props: QuickTerminalPanelProps) {
   const closeSingleTerminal = async (terminalId: string): Promise<void> => {
     if (!sessionId || !token) return;
     try {
-      await closeTerminal({ gatewayUrl, sessionId, terminalId, token });
+      await closeOrDiscardTerminal(terminalId);
     } catch {
       // 关闭失败不阻塞 UI：随后的 onReload 会以服务端快照为准。
     }
@@ -698,6 +749,31 @@ export function QuickTerminalPanel(props: QuickTerminalPanelProps) {
   const renameTerminalById = (terminalId: string, name: string | null): void => {
     if (!onRenameTerminal) return;
     void onRenameTerminal(terminalId, name);
+  };
+
+  /**
+   * 原地重启一个已结束的持久终端（同一 terminalId）。
+   *
+   * 网关侧把行状态改回 running 并接续回放缓冲；前端在这里只做两件事：换重挂令牌
+   * （让 xterm / 流重建并回放历史）+ 把焦点切到该终端。**不**自动重开 —— 用户点了
+   * 才重开，这也是「只保留状态」这条产品语义的落点。
+   */
+  const restartTerminalById = (terminalId: string): void => {
+    if (!sessionId || !token) return;
+    void runQuickTerminalActionOnce({
+      setBusy: setBusyPaneId,
+      busyValue: `restart:${terminalId}`,
+      setError: setCreateError,
+      run: async () => {
+        await restartSessionTerminal({ gatewayUrl, sessionId, terminalId, token });
+        setRestartTokens((previous) => ({
+          ...previous,
+          [terminalId]: (previous[terminalId] ?? 0) + 1,
+        }));
+        setPendingActive(terminalId);
+        onReload();
+      },
+    });
   };
 
   // 清屏复用既有 stdin 能力：`\x0c` 是 Ctrl+L，仓库把它的语义定义为 shell 清屏
@@ -720,29 +796,9 @@ export function QuickTerminalPanel(props: QuickTerminalPanelProps) {
       });
   };
 
-  // ─── Auto-dismiss terminated terminals from tab bar ───
-  // When a terminal exits, give a brief visual cue then remove it from
-  // the active tab list so it doesn't clutter the UI.
-  const prevTerminalsRef = useRef<SessionTerminalView[]>([]);
-  useEffect(() => {
-    const prev = prevTerminalsRef.current;
-    prevTerminalsRef.current = terminals;
-    if (!onDismissTerminal) return;
-    // Find terminals that just transitioned from active to closed
-    for (const term of terminals) {
-      if (ACTIVE_STATUSES.has(term.status)) continue;
-      const wasPreviouslyActive = prev.some(
-        (p) => p.terminalId === term.terminalId && ACTIVE_STATUSES.has(p.status),
-      );
-      if (wasPreviouslyActive) {
-        // Brief delay so the user sees the status change before removal
-        const tid = term.terminalId;
-        setTimeout(() => {
-          onDismissTerminal(tid);
-        }, 1500);
-      }
-    }
-  }, [terminals, onDismissTerminal]);
+  // 退出**不再**自动摘除条目：终端结束后保持可见（状态 + 最后输出），由用户决定
+  // 是「关闭」还是「重启」。旧实现在 1.5s 后调用 `onDismissTerminal` 把 tab 摘掉，
+  // 表现正是「程序挂了，终端也没了」。
 
   // Drag-resize handle. We track movement via mousemove on window and
   // translate it into a height delta from the bottom of the viewport.
@@ -841,11 +897,12 @@ export function QuickTerminalPanel(props: QuickTerminalPanelProps) {
     },
     closeAllTerminals: () => {
       void closeTerminalsByIds(
-        activeTerminals.map((terminal) => terminal.terminalId),
+        visibleTerminals.map((terminal) => terminal.terminalId),
         true,
       );
     },
     renameTerminal: renameTerminalById,
+    restartTerminal: restartTerminalById,
     clearTerminal,
     setRatio: (splitId, ratio) => {
       // T-11：拖拽松手才走到这里（拖拽中只改本地瞬态比例，不落盘）。
@@ -861,7 +918,7 @@ export function QuickTerminalPanel(props: QuickTerminalPanelProps) {
     paneCount,
     maxPanes: MAX_PANES,
     preferredSplitDirection,
-    totalTerminalCount: activeTerminals.length,
+    totalTerminalCount: visibleTerminals.length,
     shellProfiles: shellProfiles ?? [],
     busyPaneId,
     tabDrag,
@@ -882,6 +939,7 @@ export function QuickTerminalPanel(props: QuickTerminalPanelProps) {
       onWriteError: setWriteError,
       terminalTitles: terminalTitleMap,
       onTerminalTitleChange: handleTerminalTitleChange,
+      restartToken: (terminalId) => restartTokens[terminalId] ?? 0,
     },
     actions: paneActions,
   };
@@ -978,7 +1036,7 @@ export function QuickTerminalPanel(props: QuickTerminalPanelProps) {
             <TerminalLayoutContext value={layoutContextValue}>
               <TerminalSplitView
                 layout={layout}
-                terminals={activeTerminals}
+                terminals={visibleTerminals}
                 implicitActiveTerminalId={implicitActiveId}
               />
             </TerminalLayoutContext>

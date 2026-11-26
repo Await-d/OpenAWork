@@ -41,6 +41,7 @@ import { OfficePreview } from '../../office-preview/OfficePreview.js';
 import { ChartPreview } from './ChartPreview.js';
 import { CopyButton } from './CopyButton.js';
 import { CsvPreview } from './CsvPreview.js';
+import { HtmlPreviewFrame } from './HtmlPreviewFrame.js';
 import { PreviewToolbar, ZoomControls } from './PreviewToolbar.js';
 import { TextPreview } from './TextPreview.js';
 import { usePreviewZoom } from './use-preview-zoom.js';
@@ -54,7 +55,16 @@ import '../../office-preview/office-preview.css';
  * 即可同时获得右键与键盘（菜单键 / Shift+F10）呼出的菜单，菜单项与锚点计算
  * 都收敛在那个宿主里，避免每个预览面各写一份。
  */
-export function FilePreviewPane({ content, path }: { content: string; path: string }) {
+export function FilePreviewPane({
+  content,
+  path,
+  workspaceRoot = null,
+}: {
+  content: string;
+  path: string;
+  /** 会话绑定的工作区根；html 预览据它解析同目录相对引用。 */
+  workspaceRoot?: string | null;
+}) {
   const previewKind = getFilePreviewKind(path);
 
   if (!previewKind) {
@@ -192,26 +202,33 @@ export function FilePreviewPane({ content, path }: { content: string; path: stri
         overflow: 'hidden',
       }}
     >
-      <iframe
-        data-testid="file-editor-preview-frame"
-        title={getPreviewTitle(previewKind)}
-        sandbox={getPreviewSandbox(previewKind)}
-        referrerPolicy="no-referrer"
-        loading="lazy"
-        srcDoc={buildPreviewDocument(previewKind, content)}
-        style={{
-          flex: 1,
-          minHeight: 320,
-          width: '100%',
-          border: '1px solid var(--border-subtle)',
-          borderRadius: 14,
-          // 沙箱 srcdoc 不继承宿主 CSS 变量：iframe 元素本身也用字面浅色纸底，
-          // 避免暗色主题下「近黑底 + 初始黑字」。
-          background: '#ffffff',
-          display: 'block',
-          boxShadow: '0 18px 36px var(--bg-base)',
-        }}
-      />
+      {previewKind === 'html' ? (
+        // html 预览需要先读同目录资源（脚本 / 样式 / 图片），交给
+        // HtmlPreviewFrame 处理；css / js 预览是「把这段代码跑一下」，
+        // 不存在外部引用，仍用下面的直接 srcDoc 路径。
+        <HtmlPreviewFrame path={path} content={content} workspaceRoot={workspaceRoot} />
+      ) : (
+        <iframe
+          data-testid="file-editor-preview-frame"
+          title={getPreviewTitle(previewKind)}
+          sandbox={getPreviewSandbox(previewKind)}
+          referrerPolicy="no-referrer"
+          loading="lazy"
+          srcDoc={buildPreviewDocument(previewKind, content)}
+          style={{
+            flex: 1,
+            minHeight: 320,
+            width: '100%',
+            border: '1px solid var(--border-subtle)',
+            borderRadius: 14,
+            // 沙箱 srcdoc 不继承宿主 CSS 变量：iframe 元素本身也用字面浅色纸底，
+            // 避免暗色主题下「近黑底 + 初始黑字」。
+            background: '#ffffff',
+            display: 'block',
+            boxShadow: '0 18px 36px var(--bg-base)',
+          }}
+        />
+      )}
     </div>
   );
 }

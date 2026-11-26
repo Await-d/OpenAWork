@@ -10,19 +10,49 @@ import { readAssistantTracePayload } from './trace-codec.js';
  *
  * Primary: uses part IDs for matching (opencode pattern).
  * Fallback: uses tool-call overlap, text-prefix, or reasoning-prefix heuristics.
+ *
+ * **位置不变量（仅收尾路径，`placeAtTurnTail: true`）**：定稿消息必须是它所在回合的
+ * 最后一条消息。回合内随时会插入 assistant 形式的事件卡（权限申请、工具结果、
+ * 压缩标记等），它们排在被匹配的正文轮之后；若定稿消息原地替换在事件卡之前，
+ * 它就不再是「最新消息」——
+ *   - `latestAssistantMessageId` 会指向事件卡，最新回复被当成历史消息折叠
+ *     （`CollapsibleAssistantContent`），高度骤降后浏览器把 `scrollTop` 钳上去，
+ *     视口停在历史位置、自动跟随被挂起；
+ *   - 「回到底部」只能回到那条事件卡（列表结尾停在更早的问答）。
+ * 这正是「实时对话结束后跳到历史、刷新后又正常」的来源：服务端顺序里定稿回复
+ * 本来就是回合最后一条。见 `placeMessageAtTurnTail`。
+ *
+ * **轮次提交（`commitStreamingRound`）不得传这个开关**：轮边界上把某一轮搬到回合
+ * 末尾会打乱已提交轮次的时间顺序，那条路径必须保留「原位替换」语义。
  */
+export interface ReplaceOrAppendStreamedMessageOptions {
+  /**
+   * 把结果消息落到它所在回合的末尾（下一条用户消息之前）。
+   *
+   * 只有收尾（`finalizeStreamMessage`）需要：回合内可能残留排在正文轮之后的
+   * 事件卡，定稿消息留在卡片之前就不再是「最新消息」。
+   */
+  readonly placeAtTurnTail?: boolean;
+}
+
 export function replaceOrAppendStreamedAssistantMessage(
   previousMessages: ChatMessage[],
   onDoneMessage: ChatMessage,
   streamToolCallIds: ReadonlySet<string>,
+  options?: ReplaceOrAppendStreamedMessageOptions,
 ): ChatMessage[] {
+  const placeAtTurnTail = (messages: ChatMessage[]): ChatMessage[] =>
+    options?.placeAtTurnTail === true
+      ? placeMessageAtTurnTail(messages, onDoneMessage.id)
+      : messages;
+
   const exactIndex = previousMessages.findIndex((message) => message.id === onDoneMessage.id);
   if (exactIndex >= 0) {
-    return [
+    return placeAtTurnTail([
       ...previousMessages.slice(0, exactIndex),
       onDoneMessage,
       ...previousMessages.slice(exactIndex + 1),
-    ];
+    ]);
   }
 
   // Scan the most recent assistant messages (not just the very last one)
@@ -40,14 +70,20 @@ export function replaceOrAppendStreamedAssistantMessage(
 
     // Primary: check for overlapping part IDs (deterministic, no heuristics).
     if (hasOverlappingPartIds(msg.parts, onDoneMessage.parts)) {
-      return [...previousMessages.slice(0, i), onDoneMessage, ...previousMessages.slice(i + 1)];
+      return placeMessageAtTurnTail(
+        [...previousMessages.slice(0, i), onDoneMessage, ...previousMessages.slice(i + 1)],
+        onDoneMessage.id,
+      );
     }
 
     // Fallback: heuristic checks for messages without parts.
     const existingTrace = readAssistantTracePayload(msg);
     if (!existingTrace) {
       if (msg.content.trim() === onDoneMessage.content.trim() && onDoneMessage.content.trim()) {
-        return [...previousMessages.slice(0, i), onDoneMessage, ...previousMessages.slice(i + 1)];
+        return placeMessageAtTurnTail(
+          [...previousMessages.slice(0, i), onDoneMessage, ...previousMessages.slice(i + 1)],
+          onDoneMessage.id,
+        );
       }
       continue;
     }
@@ -58,7 +94,10 @@ export function replaceOrAppendStreamedAssistantMessage(
         existingTrace.toolCalls.map((tc) => tc.toolCallId).filter(Boolean),
       );
       if ([...streamToolCallIds].some((id) => existingIds.has(id))) {
-        return [...previousMessages.slice(0, i), onDoneMessage, ...previousMessages.slice(i + 1)];
+        return placeMessageAtTurnTail(
+          [...previousMessages.slice(0, i), onDoneMessage, ...previousMessages.slice(i + 1)],
+          onDoneMessage.id,
+        );
       }
     }
 
@@ -72,7 +111,10 @@ export function replaceOrAppendStreamedAssistantMessage(
         onDoneText.length >= existingText.length &&
         onDoneText.startsWith(existingText)
       ) {
-        return [...previousMessages.slice(0, i), onDoneMessage, ...previousMessages.slice(i + 1)];
+        return placeMessageAtTurnTail(
+          [...previousMessages.slice(0, i), onDoneMessage, ...previousMessages.slice(i + 1)],
+          onDoneMessage.id,
+        );
       }
 
       // Reasoning block prefix match.
@@ -83,7 +125,10 @@ export function replaceOrAppendStreamedAssistantMessage(
         onDoneReasoning.length >= existingReasoning.length &&
         onDoneReasoning.startsWith(existingReasoning)
       ) {
-        return [...previousMessages.slice(0, i), onDoneMessage, ...previousMessages.slice(i + 1)];
+        return placeMessageAtTurnTail(
+          [...previousMessages.slice(0, i), onDoneMessage, ...previousMessages.slice(i + 1)],
+          onDoneMessage.id,
+        );
       }
     }
 
@@ -91,7 +136,10 @@ export function replaceOrAppendStreamedAssistantMessage(
     // the race between finalizeStreamMessage (local ID) and a subsequent
     // reload that already replaced the message with the server version.
     if (areSnapshotMessagesEquivalent(msg, onDoneMessage)) {
-      return [...previousMessages.slice(0, i), onDoneMessage, ...previousMessages.slice(i + 1)];
+      return placeMessageAtTurnTail(
+        [...previousMessages.slice(0, i), onDoneMessage, ...previousMessages.slice(i + 1)],
+        onDoneMessage.id,
+      );
     }
 
     if (traceMessagesChecked >= maxTraceMessagesToCheck) break;
@@ -110,5 +158,33 @@ export function replaceOrAppendStreamedAssistantMessage(
     }
   }
 
-  return deduplicated;
+  return placeMessageAtTurnTail(deduplicated, onDoneMessage.id);
+}
+
+/**
+ * 把指定消息移到**它所在回合的末尾**（下一条用户消息之前；回合还没结束就是数组末尾）。
+ *
+ * 回合内可能有排在正文轮之后的事件卡（权限 / 工具结果 / 压缩标记），它们以
+ * assistant 消息形式插入。定稿消息若原地留在这些卡片之前，就不再是「最新消息」，
+ * 会连带触发折叠与滚动跟随挂起（见 `replaceOrAppendStreamedAssistantMessage` 的
+ * 位置不变量）。已经在末尾时原样返回，保证重复调用幂等。
+ */
+function placeMessageAtTurnTail(messages: ChatMessage[], messageId: string): ChatMessage[] {
+  const index = messages.findIndex((message) => message.id === messageId);
+  if (index < 0) return messages;
+
+  let turnEnd = messages.length;
+  for (let cursor = index + 1; cursor < messages.length; cursor += 1) {
+    if (messages[cursor]?.role === 'user') {
+      turnEnd = cursor;
+      break;
+    }
+  }
+  if (index === turnEnd - 1) return messages;
+
+  const next = [...messages];
+  const [entry] = next.splice(index, 1);
+  if (entry === undefined) return messages;
+  next.splice(turnEnd - 1, 0, entry);
+  return next;
 }

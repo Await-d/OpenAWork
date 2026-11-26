@@ -10,8 +10,8 @@ afterEach(() => {
 });
 
 describe('SessionRunStateBar', () => {
-  it('在运行状态中展示最近上游流摘要', () => {
-    render(
+  it('上游流诊断摘要不进入用户界面：仅 running + 摘要时不渲染状态条', () => {
+    const { container } = render(
       <SessionRunStateBar
         status="running"
         latestUpstreamSummary={{
@@ -26,7 +26,10 @@ describe('SessionRunStateBar', () => {
       />,
     );
 
-    expect(screen.getByText(/流摘要 文本 6 \/ 思考 2 \/ 工具 1 \/ done/)).toBeTruthy();
+    // 「流摘要 文本 / 思考 / 工具 / done」是诊断计数，不得作为渲染理由：
+    // 它曾让一条旧回合的 done 摘要把状态条常驻在界面上，读起来像「跑完了还在运行中」。
+    expect(container.firstChild).toBeNull();
+    expect(screen.queryByText(/流摘要/)).toBeNull();
   });
 
   it('纯 running 且无附加信息时不渲染状态条(避免与 composer 提示重复)', () => {
@@ -110,22 +113,12 @@ describe('SessionRunStateBar', () => {
   });
 
   it('未 stale 或缺少回调时不展示「重新同步」按钮', () => {
-    const { unmount } = render(
-      <SessionRunStateBar
-        status="running"
-        onResync={() => undefined}
-        latestUpstreamSummary={{
-          stopReason: 'end_turn',
-          textDeltaCount: 1,
-          reasoningDeltaCount: 0,
-          toolCallDeltaCount: 0,
-          sawDone: true,
-          sawError: false,
-          stalled: false,
-        }}
-      />,
-    );
+    // 必须让状态条**真的渲染**才能证明「按钮受 stale 控制」：running + 无附加信息
+    // 会被去重逻辑整块隐藏，断言会退化成「什么都没渲染」的平凡通过。paused 相位
+    // 不在去重范围内，是稳定可渲染的状态。
+    const { unmount } = render(<SessionRunStateBar status="paused" onResync={() => undefined} />);
 
+    expect(screen.getByTestId('chat-session-runtime-status')).toBeTruthy();
     expect(screen.queryByRole('button', { name: '重新同步' })).toBeNull();
     unmount();
 

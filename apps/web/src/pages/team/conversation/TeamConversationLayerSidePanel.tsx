@@ -1,6 +1,7 @@
 import type { CSSProperties, RefObject } from 'react';
 import type { PendingPermissionRequest } from '@openAwork/web-client';
 import { LatestAssistantMessageContext } from '../../../components/chat/message/collapsible-assistant-content.js';
+import { isAssistantReplyMessage } from '../../../components/conversation-runtime/messages/support.js';
 import type { ResolveInlinePermissionActionsFn } from '../../../components/chat/session/ChatPageSections.js';
 import { TeamMultiLayerCardWall } from './extras/TeamMultiLayerCardWall.js';
 import { resolveRawListOrdering, TeamMultiLayerFeed } from './extras/TeamMultiLayerFeed.js';
@@ -64,8 +65,10 @@ function findLatestFinalizedAssistantId(layers: LayerMessages[]): string | null 
   for (let index = ordered.length - 1; index >= 0; index -= 1) {
     const item = ordered[index];
     if (!item) continue;
-    if (item.message.role !== 'assistant') continue;
     if (item.message.status === 'streaming') continue;
+    // 跳过 assistant 事件卡（权限 / 工具结果 / 压缩 / 审计）：它们不是回复正文，
+    // 夺走「最新」身份会让真正的回复被折叠（与主视图同口径，单一来源）。
+    if (!isAssistantReplyMessage(item.message)) continue;
     return item.message.id;
   }
   return null;

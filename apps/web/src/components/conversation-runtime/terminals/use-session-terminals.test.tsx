@@ -549,3 +549,106 @@ describe('useSessionTerminals reload 快照连续性（D-1 回归）', () => {
     );
   });
 });
+
+/**
+ * 只统计**终端列表**请求（`GET /sessions/:id/terminals`）。
+ *
+ * 同一个 fetch stub 还要承接宿主级的 `/terminals/shell-profiles`，那条不受本门控
+ * 约束（与会话无关、只在挂载时取一次），不能拿它算「有没有发列表请求」。
+ */
+function terminalListCallCount(calls: readonly unknown[][]): number {
+  return calls.filter((call) => String(call[0]).includes(`/sessions/${SESSION_ID}/terminals`))
+    .length;
+}
+
+/**
+ * 同步门控：`syncEnabled === false` 表示消费这些数据的面板（底部终端抽屉、右栏
+ * 终端 / 后台任务、fusion 停靠侧栏）都不可见 —— 此时不得发出任何列表请求，
+ * 只保留 chat 流事件驱动的本地状态。
+ */
+describe('useSessionTerminals 同步门控', () => {
+  it('syncEnabled=false 时不发列表请求，但仍接收 terminal_* 事件', async () => {
+    const fetchMock = vi.fn(async () => jsonResponse({ terminals: [makeServerRow()] }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { result } = renderHook(() =>
+      useSessionTerminals({
+        currentSessionId: SESSION_ID,
+        gatewayUrl: GATEWAY,
+        token: TOKEN,
+        syncEnabled: false,
+      }),
+    );
+
+    // 首次水合与兜底轮询都不该发生：给足两个轮询周期的窗口再断言。
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(terminalListCallCount(fetchMock.mock.calls)).toBe(0);
+    expect(result.current.terminals).toHaveLength(0);
+    expect(result.current.loading).toBe(false);
+
+    // 事件驱动这条路径必须完好：agent 跑命令时顶栏 chip 的意义就在这里。
+    act(() => {
+      result.current.applyRunEvent({
+        type: 'terminal_started',
+        terminalId: 'term_gated',
+        sessionId: SESSION_ID,
+        toolName: 'bash',
+        kind: 'foreground',
+        command: 'npm run dev',
+        cwd: '/tmp',
+        startedAtMs: Date.now(),
+      });
+    });
+    expect(result.current.runningCount).toBe(1);
+    expect(result.current.terminals[0]?.terminalId).toBe('term_gated');
+  });
+
+  it('门控从 false 转 true（面板展开）时立即补一次水合', async () => {
+    const fetchMock = vi.fn(async () => jsonResponse({ terminals: [makeServerRow()] }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { rerender } = renderHook(
+      (props: { syncEnabled: boolean }) =>
+        useSessionTerminals({
+          currentSessionId: SESSION_ID,
+          gatewayUrl: GATEWAY,
+          token: TOKEN,
+          syncEnabled: props.syncEnabled,
+        }),
+      { initialProps: { syncEnabled: false } },
+    );
+
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(terminalListCallCount(fetchMock.mock.calls)).toBe(0);
+
+    rerender({ syncEnabled: true });
+    await waitFor(() => expect(terminalListCallCount(fetchMock.mock.calls)).toBe(1));
+  });
+
+  it('门控转回 false 后不再响应回前台对齐', async () => {
+    const fetchMock = vi.fn(async () => jsonResponse({ terminals: [] }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { result, rerender } = renderHook(
+      (props: { syncEnabled: boolean }) =>
+        useSessionTerminals({
+          currentSessionId: SESSION_ID,
+          gatewayUrl: GATEWAY,
+          token: TOKEN,
+          syncEnabled: props.syncEnabled,
+        }),
+      { initialProps: { syncEnabled: true } },
+    );
+
+    await waitFor(() => expect(result.current.lastSyncedAtMs).not.toBeNull());
+    const callsWhileVisible = terminalListCallCount(fetchMock.mock.calls);
+
+    rerender({ syncEnabled: false });
+    await act(async () => {
+      document.dispatchEvent(new Event('visibilitychange'));
+      window.dispatchEvent(new Event('focus'));
+    });
+
+    expect(terminalListCallCount(fetchMock.mock.calls)).toBe(callsWhileVisible);
+  });
+});

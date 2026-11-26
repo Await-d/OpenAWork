@@ -1,4 +1,5 @@
 import type { InputImageContent, RunEvent, SubagentNotice } from '@openAwork/shared';
+import type { ChatRenderDispatchGroup } from '../../../components/chat/message/chat-message-group-list.js';
 import type {
   InboundMessageType,
   InboundPayloadByType,
@@ -60,6 +61,8 @@ export interface TeamConversationState {
   // ─── 消息 + 流式 ──────────────────────────────────────────────────
   messages: ChatMessage[]; /** 子代理完成通知（`role: 'synthetic'`），与 `messages` 同源解析但走独立通道。 */
   subagentNotices: SubagentNotice[];
+  /** 派工锚点卡（与 chat 侧同口径，从原始消息行派生；状态由卡片自行轮询）。 */
+  dispatchAnchors: ChatRenderDispatchGroup[];
   setMessages: React.Dispatch<React.SetStateAction<ChatMessage[]>>;
   streaming: boolean;
   stoppingStream: boolean;
@@ -167,6 +170,13 @@ export interface TeamConversationState {
   visibleStreaming: boolean;
   /** 仍未拉到前端的更早用户回合数。 */
   hiddenMessageCount: number;
+  /**
+   * 状态疑似卡住（running 且无活跃流；或 paused 但已无待办交互）持续超过阈值。
+   * 为 true 时状态条展示「重新同步」入口，与 chat 端同一判据。
+   */
+  staleRunningResync: boolean;
+  /** 点击「重新同步」：网关 stop-active 权威收敛 + 重载当前快照。 */
+  onStaleRunningResync: () => void;
 
   // ─── 操作 ────────────────────────────────────────────────────────
   /** 重新加载当前 session 的快照（消息列表 + pending 状态）。 */

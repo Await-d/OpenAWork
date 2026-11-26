@@ -654,3 +654,26 @@ describe('segmentsFromRecoverySnapshot', () => {
     expect(segments[0]!.type).toBe('text');
   });
 });
+
+describe('applyToolResultToStreamingSegment · 占位段的工具名', () => {
+  it('占位段使用事件携带的真实工具名（续跑场景不会再有 tool_call_delta 补齐）', () => {
+    const segments = applyToolResultToStreamingSegment([], {
+      toolCallId: 'call-resume-1',
+      toolName: 'AskUserQuestion',
+      isError: false,
+      output: 'question text="方案 A"',
+      status: 'completed',
+    });
+    expect(segments).toHaveLength(1);
+    expect(segments[0]).toMatchObject({
+      type: 'tool',
+      toolCallId: 'call-resume-1',
+      toolName: 'AskUserQuestion',
+    });
+  });
+
+  it('未携带 toolName 时保持既有回退值 tool', () => {
+    const segments = applyToolResultToStreamingSegment([], { toolCallId: 'call-plain-1' });
+    expect(segments[0]).toMatchObject({ type: 'tool', toolName: 'tool' });
+  });
+});

@@ -563,3 +563,67 @@ describe('useConversationStream 错误码分级', () => {
     expect(setStreamError).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('useConversationStream · 续跑时的占位段裁决', () => {
+  /**
+   * 提问回答 / 审批通过这类**续跑**里，`tool_result` 的 `toolCallId` 属于上一轮。
+   * 它的归属是那条已提交的 assistant 消息（由 `applyToolResultToLocalAssistantMessages`
+   * 就地覆盖成答案）；此刻若再往当前流的 segments 插一条占位段，界面上就会出现
+   * 两条同 `toolCallId` 的条目。这条用例锁住「历史已有 ⇒ 不再插占位」。
+   */
+  it('tool_result 已有历史归属时不再往当前流插占位段', () => {
+    const { result, messages } = renderStream({
+      getMessages: () => messages.current,
+    });
+
+    messages.current = [
+      {
+        id: 'assistant-1',
+        role: 'assistant',
+        content: '',
+        parts: [
+          {
+            id: 'call-history-1',
+            type: 'tool',
+            toolCallId: 'call-history-1',
+            toolName: 'AskUserQuestion',
+            input: {},
+          },
+        ],
+      } as ChatMessage,
+    ];
+
+    act(() => {
+      result.current.handleEvent({
+        type: 'tool_result',
+        clientRequestId: 'req-1',
+        eventId: 'evt-1',
+        isError: false,
+        output: 'question text="方案 A"',
+        toolCallId: 'call-history-1',
+        toolName: 'AskUserQuestion',
+      } as RunEvent);
+    });
+
+    expect(result.current.getCurrentSegments().filter((part) => part.type === 'tool')).toHaveLength(
+      0,
+    );
+  });
+
+  /**
+   * attach / 重连时 `tool_result` 可能先于 `tool_call_delta` 到达，历史里还没有该
+   * `toolCallId` 的归属 —— 此时必须插占位段（真实名称靠事件携带的 `toolName`），
+   * 否则这条工具调用会整个从界面上消失。
+   */
+  it('历史里没有该 toolCallId 时仍插占位段，并带上事件里的真实工具名', () => {
+    const { result } = renderStream({ getMessages: () => [] });
+
+    act(() => {
+      result.current.handleEvent(toolResult);
+    });
+
+    const toolParts = result.current.getCurrentSegments().filter((part) => part.type === 'tool');
+    expect(toolParts).toHaveLength(1);
+    expect(toolParts[0]).toMatchObject({ toolName: toolResult.toolName });
+  });
+});

@@ -9,6 +9,7 @@
 import type { CSSProperties } from 'react';
 import { canConfigureThinkingForModel } from '@openAwork/shared-ui';
 import type { ChatMessage } from '../../../components/conversation-runtime/messages/support.js';
+import { isAssistantReplyMessage } from '../../../components/conversation-runtime/messages/support.js';
 import type {
   ChatSettingsModel,
   ChatSettingsProvider,
@@ -113,8 +114,10 @@ export function findTeamLatestFinalizedAssistantId(messages: ChatMessage[]): str
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const m = messages[i];
     if (!m) continue;
-    if (m.role !== 'assistant') continue;
     if (m.status === 'streaming') continue;
+    // 跳过 assistant 事件卡（权限 / 工具结果 / 压缩 / 审计）：它们不是回复正文，
+    // 夺走「最新」身份会让真正的回复被折叠（与 chat 侧同口径，单一来源）。
+    if (!isAssistantReplyMessage(m)) continue;
     return m.id;
   }
   return null;
@@ -169,10 +172,38 @@ export const TEAM_CONVERSATION_SOLO_MAIN_PANEL_STYLE: CSSProperties = {
   overflow: 'hidden',
 };
 
+/**
+ * dual 模式下主对话区占容器宽度的比例。
+ *
+ * 与侧栏 `TeamConversationLayerSidePanel` 的 `flex: 1 1 45%` 配对使用：
+ * 两边基准相加恰好 100%，比例才稳定。
+ */
+export const TEAM_CONVERSATION_DUAL_MAIN_FLEX_BASIS = '55%';
+
+/**
+ * dual 模式主对话区的**最小**可用宽度。
+ *
+ * 低于这个宽度时消息气泡与 composer 会被压到不可用（顶部 chrome 的按钮组
+ * 也开始互相挤压）。窄容器（< ~900px）由 `isNarrowLayout` 强制回到 single，
+ * 所以这里不会再被真正触发，仅作兜底。
+ */
+export const TEAM_CONVERSATION_DUAL_MAIN_MIN_WIDTH = 360;
+
+/**
+ * 主对话区宽度。
+ *
+ * ⚠️ 这里**不能**给主对话区设 px 上限（历史实现是 `clamp(360px, 55%, 640px)`）。
+ * 上限会让「55%」在宽屏下退化成「640px」：1920 视口下容器约 1670px，
+ * 主对话只有 640px（38%），而侧栏吃掉 1036px（62%）——主次完全颠倒。
+ * 用户真正在打字、读回复的地方被挤成一条窄带，角色窗口墙无论几张卡片都占满剩余宽度。
+ *
+ * 宽度分配的正确口径是「按比例」，只在窄容器上设下限兜底：
+ * 主对话 `flex-basis: 55%` + 侧栏 `flex-basis: 45%`，两者都不设上限。
+ */
 export function resolveTeamConversationMainPanelStyle(viewMode: ViewMode): CSSProperties {
   return {
-    flex: viewMode === 'dual' ? '0 0 clamp(360px, 55%, 640px)' : '1 1 100%',
-    minWidth: 0,
+    flex: viewMode === 'dual' ? `1 1 ${TEAM_CONVERSATION_DUAL_MAIN_FLEX_BASIS}` : '1 1 100%',
+    minWidth: viewMode === 'dual' ? TEAM_CONVERSATION_DUAL_MAIN_MIN_WIDTH : 0,
     minHeight: 0,
     display: 'flex',
     flexDirection: 'column',

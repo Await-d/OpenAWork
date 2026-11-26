@@ -21,6 +21,7 @@ const api = vi.hoisted(() => ({
   closeTerminal: vi.fn(),
   writeTerminalStdin: vi.fn(),
   killSessionTerminal: vi.fn(),
+  restartSessionTerminal: vi.fn(),
 }));
 
 vi.mock('../../conversation-runtime/terminals/terminals-api.js', () => ({
@@ -28,6 +29,7 @@ vi.mock('../../conversation-runtime/terminals/terminals-api.js', () => ({
   closeTerminal: api.closeTerminal,
   writeTerminalStdin: api.writeTerminalStdin,
   killSessionTerminal: api.killSessionTerminal,
+  restartSessionTerminal: api.restartSessionTerminal,
 }));
 
 vi.mock('./InteractiveTerminalView.js', () => ({
@@ -946,5 +948,43 @@ describe('终端面板停靠（left / right）', () => {
     expect(useUIStateStore.getState().terminalPanelPosition).toBe('bottom');
     expect(useUIStateStore.getState().terminalPanelMaximized).toBe(false);
     expect(useUIStateStore.getState().reviewPanelOpened).toBe(false);
+  });
+});
+
+/**
+ * 程序异常退出后的终端生命周期：条目**不再**自动消失，用户可原地重启。
+ *
+ * 旧行为是 1.5s 后 `onDismissTerminal` 把 tab 摘掉（表现就是「程序挂了，终端也没了」）。
+ */
+describe('已结束终端的保留与原地重启', () => {
+  beforeEach(() => {
+    api.restartSessionTerminal.mockReset();
+  });
+
+  it('已结束的持久终端仍留在 tab 条上', async () => {
+    renderPanel([
+      makeTerminal({ terminalId: 'term-dead', status: 'exited', exitCode: 1 }),
+      makeTerminal({ terminalId: 'term-live', status: 'running', startedAtMs: 1_700_000_001_000 }),
+    ]);
+
+    expect(await screen.findByTestId('terminal-tab-term-dead')).toBeTruthy();
+    expect(await screen.findByTestId('terminal-tab-term-live')).toBeTruthy();
+  });
+
+  it('⋯ →「重启终端」对该 terminalId 发起原地重启', async () => {
+    api.restartSessionTerminal.mockResolvedValue({ terminal: makeTerminal({ status: 'running' }) });
+    renderPanel([makeTerminal({ terminalId: 'term-dead', status: 'exited' })]);
+
+    fireEvent.click(await screen.findByTestId('terminal-tab-actions-more'));
+    fireEvent.click(await screen.findByText('重启终端'));
+
+    await waitFor(() => {
+      expect(api.restartSessionTerminal).toHaveBeenCalledWith({
+        gatewayUrl: 'https://gateway.test',
+        sessionId: 'session-1',
+        terminalId: 'term-dead',
+        token: 'token-1',
+      });
+    });
   });
 });

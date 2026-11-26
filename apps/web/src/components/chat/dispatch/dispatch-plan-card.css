@@ -1,0 +1,316 @@
+/**
+ * 派工计划卡样式。
+ *
+ * 约束（来自项目 UI 规范）：
+ * - 颜色只走 `--*` token，不硬编码色值
+ * - 间距只用 4/8/12/16/20/24/32 token 阶梯
+ * - 状态不只靠颜色传达：左侧色条 + 标记字符 + 文字标签三重表达
+ */
+
+.dispatch-plan {
+  display: grid;
+  border: 1px solid var(--border-emphasis);
+  border-radius: var(--radius-xl, 16px);
+  background: var(--bg-raised);
+  overflow: hidden;
+  max-width: 100%;
+}
+
+.dispatch-plan__head {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-2, 8px);
+  padding: var(--spacing-3, 12px) var(--spacing-4, 16px);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.dispatch-plan__title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--fg-strong);
+  letter-spacing: -0.01em;
+}
+
+.dispatch-plan__count {
+  color: var(--fg-muted);
+  font-size: 12.5px;
+}
+
+.dispatch-plan__spacer {
+  margin-left: auto;
+}
+
+.dispatch-plan__status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 9px;
+  border-radius: var(--radius-pill, 9999px);
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  /* 文字始终用强对比前景，语义色只落在圆点上——小字用主题色不达 WCAG AA */
+  color: var(--fg-strong);
+}
+
+.dispatch-plan__status::before {
+  content: '';
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--dispatch-tone, currentColor);
+}
+
+.dispatch-plan__status[data-tone='wait'] {
+  background: var(--bg-surface);
+  --dispatch-tone: var(--fg-subtle);
+}
+
+.dispatch-plan__status[data-tone='run'] {
+  background: var(--contrast-muted, rgba(160, 107, 255, 0.16));
+  --dispatch-tone: var(--contrast);
+}
+
+.dispatch-plan__status[data-tone='done'] {
+  background: var(--success-muted, rgba(61, 220, 151, 0.14));
+  --dispatch-tone: var(--success);
+}
+
+.dispatch-plan__status[data-tone='alert'] {
+  background: var(--complement-muted, rgba(255, 111, 156, 0.14));
+  --dispatch-tone: var(--complement);
+}
+
+.dispatch-plan__steps {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.dispatch-plan__step {
+  position: relative;
+  display: grid;
+  grid-template-columns: 22px minmax(0, 1fr);
+  gap: var(--spacing-3, 12px);
+  padding: var(--spacing-3, 12px) var(--spacing-4, 16px);
+  border-top: 1px solid var(--border-subtle);
+}
+
+.dispatch-plan__step:first-child {
+  border-top: 0;
+}
+
+/* 左侧色条承担状态语义 */
+.dispatch-plan__step::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: transparent;
+}
+
+.dispatch-plan__step[data-state='done']::before {
+  background: var(--success);
+  opacity: 0.5;
+}
+
+.dispatch-plan__step[data-state='run']::before {
+  background: var(--contrast);
+}
+
+/* 「排队中」不是「正在干活」：不抢 run 的色相，改用中性灰色轨 */
+.dispatch-plan__step[data-state='wait']::before {
+  background: var(--border-strong);
+}
+
+.dispatch-plan__step[data-state='alert']::before {
+  background: var(--complement);
+}
+
+.dispatch-plan__mark {
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  margin-top: 1px;
+  border-radius: 50%;
+  border: 1.5px solid var(--border-strong);
+  /* 标记字符是 11px 小字：主题色当文字色在亮色主题下只有 2.79～4.21，
+     达不到 WCAG AA。因此文字统一用强对比前景，语义色改由边框 + 底色承担。 */
+  color: var(--fg-default);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.dispatch-plan__step[data-state='done'] .dispatch-plan__mark {
+  border-color: var(--success);
+  background: var(--success-muted, rgba(61, 220, 151, 0.14));
+  color: var(--fg-strong);
+}
+
+.dispatch-plan__step[data-state='run'] .dispatch-plan__mark {
+  border-color: var(--contrast);
+  background: var(--contrast-muted, rgba(160, 107, 255, 0.16));
+  color: var(--fg-strong);
+}
+
+.dispatch-plan__step[data-state='alert'] .dispatch-plan__mark {
+  border-color: var(--complement);
+  background: var(--complement-muted, rgba(255, 111, 156, 0.14));
+  color: var(--fg-strong);
+}
+
+.dispatch-plan__body {
+  min-width: 0;
+  display: grid;
+  gap: var(--spacing-1, 4px);
+}
+
+.dispatch-plan__step-head {
+  display: flex;
+  align-items: baseline;
+  gap: var(--spacing-2, 8px);
+  flex-wrap: wrap;
+}
+
+.dispatch-plan__step-title {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--fg-strong);
+}
+
+.dispatch-plan__step-state {
+  /* 固定在行尾、不随标题长度漂移，便于纵向扫读 */
+  flex: 0 0 auto;
+  margin-left: var(--spacing-1, 4px);
+  color: var(--fg-muted);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.dispatch-plan__step-state[data-state='done'] {
+  color: var(--fg-default);
+}
+
+/* 追问常驻会成为「表格第三列」，默认降权、hover 才完全显形 */
+.dispatch-plan__follow {
+  margin-left: auto;
+  border: 0;
+  background: none;
+  padding: 2px 6px;
+  border-radius: var(--radius-sm, 6px);
+  color: var(--fg-muted);
+  font-size: 12px;
+  cursor: pointer;
+  opacity: 0.55;
+  transition:
+    opacity 120ms ease,
+    color 120ms ease;
+}
+
+.dispatch-plan__step:hover .dispatch-plan__follow,
+.dispatch-plan__follow:focus-visible {
+  opacity: 1;
+  color: var(--fg-strong);
+}
+
+.dispatch-plan__step-desc {
+  margin: 0;
+  color: var(--fg-muted);
+  font-size: 12.5px;
+}
+
+/* 结果用引用式（左竖线、无背景），避免被误读成另一个人的气泡 */
+.dispatch-plan__result {
+  margin: var(--spacing-1, 4px) 0 0;
+  padding-left: var(--spacing-3, 12px);
+  border-left: 2px solid var(--border-strong);
+  color: var(--fg-default);
+  font-size: 13px;
+  line-height: 1.65;
+  white-space: pre-line;
+}
+
+.dispatch-plan__foot {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-2, 8px);
+  padding: var(--spacing-3, 12px) var(--spacing-4, 16px);
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-overlay);
+}
+
+.dispatch-plan__note {
+  color: var(--fg-muted);
+  font-size: 12px;
+}
+
+.dispatch-plan__link {
+  border: 0;
+  background: none;
+  padding: 2px 6px;
+  border-radius: var(--radius-sm, 6px);
+  color: var(--fg-muted);
+  font-size: 12.5px;
+  cursor: pointer;
+  text-decoration: underline;
+  text-decoration-color: var(--border-strong);
+  text-underline-offset: 3px;
+}
+
+.dispatch-plan__link:hover {
+  color: var(--fg-strong);
+}
+
+@media (max-width: 640px) {
+  .dispatch-plan__step-head {
+    /* 窄屏把追问换到下一行，避免挤压标题 */
+    row-gap: var(--spacing-1, 4px);
+  }
+
+  .dispatch-plan__follow {
+    margin-left: 0;
+    padding-left: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dispatch-plan__follow {
+    transition: none;
+  }
+}
+
+/* ── 时间线锚点容器 ─────────────────────────────────────────────────────────
+   锚点本身不画边框、不复用卡片视觉：它只是把卡片放进消息列，左对齐由外层
+   `.chat-message-avatar-frame` 占位负责（与 notice 行同一套骨架）。
+   因此这里只处理「卡片与上下文的呼吸」以及两种非就绪态。 */
+.dispatch-anchor {
+  display: flex;
+  flex-direction: column;
+  padding: 4px 0 8px;
+}
+
+.dispatch-anchor__hint {
+  /* 小字必须用语义前景色：主题色当文字色在亮色主题下达不到 WCAG AA。 */
+  color: var(--fg-muted);
+  font-size: 12px;
+  line-height: 1.6;
+  margin: 0;
+}
+
+.dispatch-anchor[data-state='loading'] {
+  /* 加载态不画骨架条：高度已由内联 minHeight 占住，再叠动画只会让
+     滚动中的时间线持续重绘（虚拟化下每个挂载的锚点都会动）。 */
+  justify-content: center;
+}
+
+.dispatch-anchor[data-state='unavailable'] {
+  justify-content: center;
+  border-left: 2px solid var(--border-default);
+  padding-left: 12px;
+}

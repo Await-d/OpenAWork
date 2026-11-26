@@ -40,6 +40,8 @@ interface InteractiveTerminalViewProps {
    * 由 pane 提供：本组件只负责把它与剪贴板项拼在一起（见 useTerminalSession）。
    */
   menuItems?: TerminalContextMenuItem[];
+  /** 原地重启令牌：变化即重建 xterm 与输出流（见 `useTerminalSession`）。 */
+  restartToken?: number;
 }
 
 export function InteractiveTerminalView({
@@ -51,6 +53,7 @@ export function InteractiveTerminalView({
   onWriteError,
   onTitleChange,
   menuItems,
+  restartToken,
 }: InteractiveTerminalViewProps) {
   const session = useTerminalSession({
     gatewayUrl,
@@ -61,6 +64,7 @@ export function InteractiveTerminalView({
     onWriteError,
     onTitleChange,
     menuItems,
+    restartToken,
   });
 
   // containerRef 刻意先取出再用，不要「简化」回 `ref={session.containerRef}`。

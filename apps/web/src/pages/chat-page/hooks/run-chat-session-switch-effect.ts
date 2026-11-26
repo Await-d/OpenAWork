@@ -35,6 +35,7 @@ import {
 import { resolveModelSelectionSourceFromMetadata } from '.././conversation/settings/model-selection-source.js';
 import type { ModelSelectionSource } from '.././conversation/settings/model-selection-source.js';
 import {
+  resolveSnapshotSyncUnseenCount,
   shouldPreserveActiveLocalStream,
   shouldPreserveFreshBootstrapStream,
 } from '.././conversation/snapshot/session-reload-transition.js';
@@ -88,6 +89,13 @@ export interface ChatSessionSwitchDeps {
   readonly forceFollowToLatest: (behavior?: ScrollBehavior) => () => void;
   readonly gatewayUrl: string;
   readonly isCurrentSessionView: (targetSessionId: string, expectedEpoch: number) => boolean;
+  /**
+   * 当前是否处于「跟随贴底」状态（滚动管理器的 `isFollowEngaged`）。
+   *
+   * 快照并入时用它决定两种完全不同的处理：跟随中 → 平滑贴到最新；已离开底部
+   * → 保持阅读位置、只在底部入口上标出「N 条新消息」。
+   */
+  readonly isFollowEngaged: () => boolean;
   readonly lastPersistedSessionMetadataSnapshotRef: RefObject<string | null>;
   readonly latestUpstreamSummary: UpstreamStreamSummary | null;
   readonly messagesRef: MutableRefObject<ChatMessage[]>;
@@ -116,6 +124,14 @@ export interface ChatSessionSwitchDeps {
   readonly setCurrentSessionId: Dispatch<SetStateAction<string | null>>;
   readonly setDialogueMode: Dispatch<SetStateAction<DialogueMode>>;
   readonly setIsSessionLoading: Dispatch<SetStateAction<boolean>>;
+  /**
+   * 缓存已渲染、最新快照尚未到达的窗口（提示条）。
+   *
+   * 只由本 effect 维护：缓存分支置 true，`/recovery` 应用 / 失败后置 false。
+   */
+  readonly setIsSnapshotSyncPending: Dispatch<SetStateAction<boolean>>;
+  /** 快照并入后未被看到的新消息条数（底部入口文案）。 */
+  readonly setPendingSnapshotNewMessageCount: Dispatch<SetStateAction<number>>;
   readonly setIsSessionSnapshotReady: Dispatch<SetStateAction<boolean>>;
   readonly setManualAgentId: Dispatch<SetStateAction<string>>;
   readonly setMessageRatings: Dispatch<SetStateAction<Record<string, SessionMessageRatingRecord>>>;
@@ -186,6 +202,7 @@ export function runChatSessionSwitchEffect(deps: ChatSessionSwitchDeps): (() => 
     forceFollowToLatest,
     gatewayUrl,
     isCurrentSessionView,
+    isFollowEngaged,
     lastPersistedSessionMetadataSnapshotRef,
     latestUpstreamSummary,
     messagesRef,
@@ -211,6 +228,8 @@ export function runChatSessionSwitchEffect(deps: ChatSessionSwitchDeps): (() => 
     setCurrentSessionId,
     setDialogueMode,
     setIsSessionLoading,
+    setIsSnapshotSyncPending,
+    setPendingSnapshotNewMessageCount,
     setIsSessionSnapshotReady,
     setManualAgentId,
     setMessageRatings,
@@ -318,6 +337,8 @@ export function runChatSessionSwitchEffect(deps: ChatSessionSwitchDeps): (() => 
       setCurrentSessionId(null);
       setSelectedChildSessionId(null);
       setIsSessionLoading(false);
+      setIsSnapshotSyncPending(false);
+      setPendingSnapshotNewMessageCount(0);
       setMessages([]);
       setVisibleMessageCount(DEFAULT_VISIBLE_MESSAGE_COUNT);
       setServerTotalTurnCount(null);
@@ -418,6 +439,9 @@ export function runChatSessionSwitchEffect(deps: ChatSessionSwitchDeps): (() => 
     setSelectedChildSessionId(null);
     pendingBootstrapSessionRef.current = null;
     setIsSessionLoading(false);
+    // 新会话没有「旧缓存视图」这回事，禁止残留上一个会话的同步态 / 新消息计数。
+    setIsSnapshotSyncPending(false);
+    setPendingSnapshotNewMessageCount(0);
     setIsSessionSnapshotReady(true);
     clearSessionMetadataDirty();
     setSessionModesHydrated(true);
@@ -497,11 +521,16 @@ export function runChatSessionSwitchEffect(deps: ChatSessionSwitchDeps): (() => 
     sessionRestoredFromCacheRef.current = true;
     const cachedMessages = cachedView.messages;
     const wasAtLatest = cachedView.distanceFromBottom <= CHAT_LATEST_RESTORE_TOLERANCE_PX;
+    // 缓存已上屏但内容可能已过时：置同步态，让 UI 明说「正在获取最新内容」而非
+    // 让用户把旧数据当成最新。`/recovery` 应用 / 失败后由下方统一撤下。
+    setIsSnapshotSyncPending(true);
     startSessionSwitchTransition(() => {
       setMessages(cachedMessages);
       // 缓存视图不携带通知：先清掉上一个会话的通知，避免串会话；随后
       // recovery 响应会把本会话的通知补上（窗口内子集）。
       setSubagentNotices([]);
+      // 上一个会话残留的「N 条新消息」不得带到本会话。
+      setPendingSnapshotNewMessageCount(0);
       setVisibleMessageCount(DEFAULT_VISIBLE_MESSAGE_COUNT);
       setIsSessionLoading(false);
     });
@@ -529,6 +558,9 @@ export function runChatSessionSwitchEffect(deps: ChatSessionSwitchDeps): (() => 
     });
   } else {
     sessionRestoredFromCacheRef.current = false;
+    // 无缓存 ⇒ 走骨架屏，加载态已由 `isSessionLoading` 表达，不再叠同步提示条。
+    setIsSnapshotSyncPending(false);
+    setPendingSnapshotNewMessageCount(0);
     startSessionSwitchTransition(() => {
       setIsSessionLoading(true);
       // 如果是同一个会话且对话已完成，不清空消息列表
@@ -626,15 +658,37 @@ export function runChatSessionSwitchEffect(deps: ChatSessionSwitchDeps): (() => 
           return;
         }
 
+        // 并入前的两个判定必须在 transition **之外**读：
+        // - `isFollowEngaged` 读滚动管理器当前状态，提交后视口已随新内容变化；
+        // - `messagesRef.current` 是缓存视图的条数，提交后就是并入结果了。
+        const followingBeforeApply = isFollowEngaged();
+        const previousMessagesBeforeApply = messagesRef.current;
+        // 与下面 setMessages 的写入严格同源：只有非流式才会替换 / 合流消息。
+        // （流式期间 stream 是权威，快照不覆盖消息，也不需要提示「新消息」。）
+        const nextMessagesForApply = streamingRef.current
+          ? null
+          : cachedView
+            ? reconcileSnapshotChatMessages(
+                previousMessagesBeforeApply,
+                prepared.normalizedMessages,
+              )
+            : prepared.normalizedMessages;
+        // 缓存视图 + 用户正在读历史：新增内容不会进入视口，用底部入口显式标出条数，
+        // 而不是让内容静默长在下面（用户以为「没更新」）。
+        setPendingSnapshotNewMessageCount(
+          resolveSnapshotSyncUnseenCount({
+            restoredFromCache: cachedView !== null,
+            previousCount: previousMessagesBeforeApply.length,
+            nextCount: nextMessagesForApply?.length ?? previousMessagesBeforeApply.length,
+            following: followingBeforeApply,
+          }),
+        );
+        // 快照已到（无论是否合并出差异）：同步态必须收口，否则提示条会一直挂着。
+        setIsSnapshotSyncPending(false);
+
         startSessionSwitchTransition(() => {
-          if (streamingRef.current) {
-            // While streaming, don't replace messages — the stream is authoritative
-          } else if (cachedView) {
-            setMessages((previous) =>
-              reconcileSnapshotChatMessages(previous, prepared.normalizedMessages),
-            );
-          } else {
-            setMessages(prepared.normalizedMessages);
+          if (nextMessagesForApply !== null) {
+            setMessages(nextMessagesForApply);
           }
           setMessageRatings(prepared.messageRatings);
           // When the previous in-flight streaming snapshot was just replayed from
@@ -733,6 +787,19 @@ export function runChatSessionSwitchEffect(deps: ChatSessionSwitchDeps): (() => 
           }
           setShowSkeletonAfterDelay(false);
         });
+
+        // 跟随中的用户：内容已并入，平滑贴到最新——不是瞬移。rAF 在 transition
+        // 提交后的下一帧执行，此时新内容已进入布局；若用户在这期间手动滚走
+        // （`isFollowEngaged` 转 false），必须尊重，不再把他拽回底部。
+        if (followingBeforeApply && nextMessagesForApply !== null) {
+          requestAnimationFrame(() => {
+            if (cancelled || !isCurrentSessionView(requestedSessionId, sessionViewEpoch)) {
+              return;
+            }
+            if (!isFollowEngaged()) return;
+            forceFollowToLatest('smooth');
+          });
+        }
       };
 
       if (prepared.normalizedMessages.length > SESSION_SWITCH_DEFER_THRESHOLD) {
@@ -756,6 +823,8 @@ export function runChatSessionSwitchEffect(deps: ChatSessionSwitchDeps): (() => 
       setRightPanelState(createInitialChatRightPanelState());
       setSessionStateStatus(null);
       setRecoveryActiveStream(null);
+      // 恢复失败也必须收口同步态：否则「正在获取最新内容」会永久挂着。
+      setIsSnapshotSyncPending(false);
       setIsSessionSnapshotReady(false);
       clearSessionMetadataDirty();
       setSessionModesHydrated(true);

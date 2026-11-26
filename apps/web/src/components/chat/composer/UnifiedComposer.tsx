@@ -47,6 +47,15 @@ export interface UnifiedComposerFeatures {
   mentions?: boolean;
   agentSwitch?: boolean;
   queuedMessages?: boolean;
+  /**
+   * 队列面板的「立刻发送」入口。
+   *
+   * **必须由宿主显式开启**：该动作会让网关在当前回合的工具调用边界插一条 user 消息，
+   * 客户端要能把它渲染成用户气泡（`use-conversation-stream` 的 `user_message` 分支）。
+   * team 端走的是另一套流处理（`use-team-conversation-state`），尚未接这个事件——
+   * 若在那里放开按钮，用户点完只会看到「模型在回应一句自己没见过的消息」。
+   */
+  queuedMessageSteering?: boolean;
   /** 输入框内的工具调用审批方式档位选择器；team 会话关闭。 */
   permissionMode?: boolean;
 }
@@ -220,6 +229,8 @@ const DEFAULT_FEATURES: Required<UnifiedComposerFeatures> = {
   mentions: true,
   agentSwitch: true,
   queuedMessages: true,
+  // 默认关闭：立刻发送要求宿主接了 `user_message` 事件，未显式开启就不该出现按钮。
+  queuedMessageSteering: false,
   permissionMode: true,
 };
 
@@ -461,6 +472,7 @@ export function UnifiedComposer(props: UnifiedComposerProps) {
     removeAttachment,
     enqueueComposerMessage,
     removeQueuedComposerMessage,
+    requestQueuedMessageSteering,
     restoreQueuedComposerMessage,
     handleKeyDown,
     handleInputChange,
@@ -654,6 +666,14 @@ export function UnifiedComposer(props: UnifiedComposerProps) {
         }
         onRemoveQueuedMessage={removeQueuedComposerMessage}
         onRestoreQueuedMessage={restoreQueuedComposerMessage}
+        onSteerQueuedMessage={
+          features.queuedMessageSteering ? (id) => void requestQueuedMessageSteering(id) : undefined
+        }
+        steerDisabledHint={
+          sessionBusyState === 'paused'
+            ? '会话正在等待你的审批 / 回答，处理完后会在下一个步骤发出'
+            : undefined
+        }
         onSend={(overrideText) => void sendMessage(overrideText)}
         onStop={() => void onStop()}
         onRequestFiles={() => fileInputRef.current?.click()}

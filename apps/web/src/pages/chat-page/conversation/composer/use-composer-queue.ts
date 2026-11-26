@@ -178,6 +178,9 @@ export function useComposerQueue(opts: ComposerQueueOptions): ComposerQueueRetur
           sizeBytes,
           type,
         })),
+        // 入队一律以「排队」起步：「立刻发送」是用户在队列面板上显式点的动作
+        // （见 `requestQueuedMessageSteering`），不随 Enter 入队自动带上。
+        deliveryMode: 'queued',
         files: [...attachedFiles],
         id: createRandomUuid(),
         requiresAttachmentRebind,

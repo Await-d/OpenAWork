@@ -33,6 +33,57 @@ export function notifyQueuedMessageSendRejected(payload: RejectedQueuedMessage):
   );
 }
 
+const QUEUED_MESSAGE_STEERING_APPLIED_EVENT = 'openAwork:queued-message-steering-applied';
+
+export interface SteeringAppliedQueuedMessage {
+  /** 已由网关插进对话的队列条目 id。 */
+  itemId: string;
+  sessionId: string;
+}
+
+/**
+ * 「立刻发送」真正落到对话里了。
+ *
+ * 网关在工具调用边界把条目写成 user 消息后广播 `user_message` 事件；流层负责把它渲染
+ * 成用户气泡，同时用这个总线通知队列持方把本地条目摘掉——否则面板会一直显示一条
+ * 「还没有发出去」的待发行，而服务端早已出队。
+ *
+ * 沿用 CustomEvent 总线而非回调穿透（与同文件的「发送被拒」一致）：发送方（流层）与
+ * 队列持方（composer hook）互不依赖，监听方不在线时事件自然丢弃——服务端已出队，
+ * 下一次水合就会收敛。
+ */
+export function notifyQueuedMessageSteeringApplied(payload: SteeringAppliedQueuedMessage): void {
+  if (typeof window === 'undefined') {
+    return;
+  }
+  window.dispatchEvent(
+    new CustomEvent<SteeringAppliedQueuedMessage>(QUEUED_MESSAGE_STEERING_APPLIED_EVENT, {
+      detail: payload,
+    }),
+  );
+}
+
+export function onQueuedMessageSteeringApplied(
+  listener: (payload: SteeringAppliedQueuedMessage) => void,
+): () => void {
+  if (typeof window === 'undefined') {
+    return () => undefined;
+  }
+
+  const handler = (event: Event): void => {
+    const detail = (event as CustomEvent<SteeringAppliedQueuedMessage | null>).detail;
+    if (!detail || typeof detail.itemId !== 'string' || detail.itemId.length === 0) {
+      return;
+    }
+    listener(detail);
+  };
+
+  window.addEventListener(QUEUED_MESSAGE_STEERING_APPLIED_EVENT, handler);
+  return () => {
+    window.removeEventListener(QUEUED_MESSAGE_STEERING_APPLIED_EVENT, handler);
+  };
+}
+
 export function onQueuedMessageSendRejected(
   listener: (payload: RejectedQueuedMessage) => void,
 ): () => void {

@@ -22,7 +22,10 @@ import {
 } from '../../../pages/chat-page/conversation/composer/queued-composer-file-store.js';
 import { useComposerQueueBackend } from '../../../pages/chat-page/conversation/composer/use-composer-queue-backend.js';
 import type { ComposerQueueBatchClaim, ComposerQueueClaimResult } from '@openAwork/web-client';
-import { onQueuedMessageSendRejected } from '../../../utils/chat/composer-queue-events.js';
+import {
+  onQueuedMessageSendRejected,
+  onQueuedMessageSteeringApplied,
+} from '../../../utils/chat/composer-queue-events.js';
 import type {
   ComposerMenuState,
   WorkspaceFileMentionItem,
@@ -360,6 +363,7 @@ export function useUnifiedComposerState(opts: UseUnifiedComposerStateOptions) {
     hydrate: hydrateQueueFromBackend,
     releaseClaim: releaseQueueClaimOnBackend,
     remove: removeQueueItemFromBackend,
+    setDeliveryMode: setQueueDeliveryModeOnBackend,
     updateQueuedAttachments: updateQueuedAttachmentsOnBackend,
     uploadQueuedAttachments,
   } = useComposerQueueBackend({ gatewayUrl, sessionId, token });
@@ -523,6 +527,7 @@ export function useUnifiedComposerState(opts: UseUnifiedComposerStateOptions) {
       // 否则用户看到「已排队」，一刷新就没了，而文本已被 clearComposerDraft 清空。
       const persisted = await enqueueOnBackend({
         attachmentItems: queuedItem.attachmentItems,
+        deliveryMode: queuedItem.deliveryMode,
         enqueuedAt: Date.now(),
         id: queuedItem.id,
         requiresAttachmentRebind: queuedItem.requiresAttachmentRebind,
@@ -591,6 +596,40 @@ export function useUnifiedComposerState(opts: UseUnifiedComposerStateOptions) {
     [restoreQueuedComposerMessageDirect, removeQueueItemFromBackend],
   );
 
+  /**
+   * 「立刻发送」：把一条待发消息切成 `steering`，交给网关处理。
+   *
+   * 会话正在跑时，网关在本回合的**下一个工具调用边界**把它插进对话历史，模型在同一
+   * 回合内就能读到；会话空闲时网关直接起一轮。两种情况下客户端都**不发送**这条消息
+   * ——发送权在网关手里，客户端再去 claim + send 只会与网关抢同一条条目（结果要么发
+   * 两次、要么一次都发不出）。这里只调网关 + 按结论收敛本地展示。
+   *
+   * 三态处理（对应 backend `setDeliveryMode`）：
+   * - `updated`：本地条目改成 steering，面板显示「下一步发送」；
+   * - `missing`：网关侧已不在队列（刚被插进对话 / 别处移出）→ 本地同步删掉；
+   * - `failed`：**什么都不改**并报错。乐观改成 steering 会给出「已经在插队」的假象，
+   *   而网关根本没收到。
+   */
+  const requestQueuedMessageSteering = useCallback(
+    async (messageId: string) => {
+      const outcome = await setQueueDeliveryModeOnBackend(messageId, 'steering');
+      if (outcome === 'failed') {
+        setStreamError('「立刻发送」没能同步到网关，消息仍在待发队列里，请稍后重试。');
+        return;
+      }
+      if (outcome === 'missing') {
+        setQueuedComposerMessages((previous) => previous.filter((item) => item.id !== messageId));
+        return;
+      }
+      setQueuedComposerMessages((previous) =>
+        previous.map((item) =>
+          item.id === messageId ? { ...item, deliveryMode: 'steering' } : item,
+        ),
+      );
+    },
+    [setQueueDeliveryModeOnBackend, setQueuedComposerMessages, setStreamError],
+  );
+
   useEffect(() => {
     if (
       !pendingInputHistoryScope ||
@@ -628,6 +667,15 @@ export function useUnifiedComposerState(opts: UseUnifiedComposerStateOptions) {
   const [submitPending, setSubmitPending] = useState(false);
   const sendMessage = useCallback(
     async (overrideText?: string): Promise<boolean> => {
+      // 会话停在「等待回答 / 等待审批」时，发送键不是「开新一轮」的入口。
+      //
+      // 那条待交互还没被消解：网关会拒绝本轮（SESSION_PENDING_INTERACTION），而提问卡
+      // 会继续亮着——就是用户看到的「界面说在等回答，助手却已经继续往下跑了」。此刻
+      // 该做的是把文字排进待发队列，等交互消解（或本轮结束）后由 drain 自动发出。
+      // 入队自身会落库并清空草稿，直接把它的结果当本步结果返回。
+      if (sessionBusyState === 'paused') {
+        return enqueueComposerMessage(overrideText);
+      }
       const submittedText = overrideText ?? input;
       if (submittedText.length > messageMaxChars) return false;
       const submittedDraftRevision = composerDraftRevisionRef.current;
@@ -685,8 +733,10 @@ export function useUnifiedComposerState(opts: UseUnifiedComposerStateOptions) {
       effectiveAgentId,
       imageModelLabel,
       clearComposerDraft,
+      enqueueComposerMessage,
       onSubmit,
       recordSubmittedInputHistory,
+      sessionBusyState,
     ],
   );
 
@@ -943,10 +993,12 @@ export function useUnifiedComposerState(opts: UseUnifiedComposerStateOptions) {
       streaming ||
       stoppingStream ||
       canStopSession ||
-      // 只在 `running` 时停冲：那时网关持有单飞锁，硬发必被拒成
-      // SESSION_ALREADY_RUNNING。`paused`（等待审批 / 等待回答）时锁已释放，队列应正常
-      // 发出——否则用户在等待交互期间追加的消息会一直积压到交互解除，观感就是「发不出去」。
-      sessionBusyState === 'running' ||
+      // `running` 与 `paused` 都必须停冲：
+      // - `running`：网关持有单飞锁，硬发必被拒成 SESSION_ALREADY_RUNNING；
+      // - `paused`：会话挂着未消解的待回答 / 待审批，硬发会撞 SESSION_PENDING_INTERACTION
+      //   （修复前这里刻意放过 paused，结果就是「提问卡还挂着、助手已经继续往下跑」）。
+      // 交互消解后的消费由网关侧 drain 接手（回合收尾 / 答复路由），不需要客户端抢发。
+      sessionBusyState !== null ||
       queuedComposerScope === null ||
       queueFlushInFlightScopesRef.current.has(queuedComposerScope)
     ) {
@@ -1089,6 +1141,8 @@ export function useUnifiedComposerState(opts: UseUnifiedComposerStateOptions) {
       void (async () => {
         const restored = await enqueueOnBackend({
           attachmentItems: payload.attachmentItems,
+          // 回流条目回到「排队」语义：用户当初按的是普通 Enter，不是「立刻发送」。
+          deliveryMode: 'queued',
           enqueuedAt: Date.now(),
           id: payload.itemId,
           requiresAttachmentRebind: false,
@@ -1104,6 +1158,7 @@ export function useUnifiedComposerState(opts: UseUnifiedComposerStateOptions) {
                 ...previous,
                 {
                   attachmentItems: payload.attachmentItems,
+                  deliveryMode: 'queued',
                   files: payload.files,
                   id: payload.itemId,
                   requiresAttachmentRebind: false,
@@ -1114,6 +1169,19 @@ export function useUnifiedComposerState(opts: UseUnifiedComposerStateOptions) {
       })();
     });
   }, [enqueueOnBackend, sessionId, setQueuedComposerMessages]);
+
+  // 「立刻发送」已落到对话里：网关出队后不会再发它，本地必须同步摘掉这条待发行，
+  // 否则面板会一直显示一条「永远不会发出」的消息（服务端队列里其实已经没有了）。
+  useEffect(() => {
+    return onQueuedMessageSteeringApplied((payload) => {
+      if (payload.sessionId.length > 0 && payload.sessionId !== sessionId) {
+        return;
+      }
+      setQueuedComposerMessages((previous) =>
+        previous.filter((item) => item.id !== payload.itemId),
+      );
+    });
+  }, [sessionId, setQueuedComposerMessages]);
 
   // 卸载时清掉退避定时器，避免对已卸载组件 setState。
   useEffect(
@@ -1190,6 +1258,7 @@ export function useUnifiedComposerState(opts: UseUnifiedComposerStateOptions) {
     clearComposerDraft,
     enqueueComposerMessage,
     removeQueuedComposerMessage,
+    requestQueuedMessageSteering,
     restoreQueuedComposerMessage,
 
     // Callbacks

@@ -896,3 +896,78 @@ describe('终止该终端：归属门禁 + 确认 + 反馈', () => {
     expect(screen.getByTestId('terminal-ports-kill-confirm')).toBeTruthy();
   });
 });
+
+describe('端口表横向滚轮', () => {
+  /**
+   * jsdom 不实现布局：`scrollWidth` / `clientWidth` / `scrollHeight` / `clientHeight` 恒为 0、
+   * `scrollLeft` 只读。替换成可读写的自有属性，才能断言「溢出判定」与「横向位移」。
+   */
+  function defineScrollMetrics(
+    element: HTMLElement,
+    metrics: {
+      scrollWidth: number;
+      clientWidth: number;
+      scrollHeight: number;
+      clientHeight: number;
+    },
+  ): () => number {
+    let scrollLeft = 0;
+    Object.defineProperty(element, 'scrollWidth', {
+      configurable: true,
+      value: metrics.scrollWidth,
+    });
+    Object.defineProperty(element, 'clientWidth', {
+      configurable: true,
+      value: metrics.clientWidth,
+    });
+    Object.defineProperty(element, 'scrollHeight', {
+      configurable: true,
+      value: metrics.scrollHeight,
+    });
+    Object.defineProperty(element, 'clientHeight', {
+      configurable: true,
+      value: metrics.clientHeight,
+    });
+    Object.defineProperty(element, 'scrollLeft', {
+      configurable: true,
+      get: () => scrollLeft,
+      set: (next: number) => {
+        scrollLeft = next;
+      },
+    });
+    return () => scrollLeft;
+  }
+
+  it('窄面板横向溢出时滚轮横向滚动；纵向还能滚时让给原生纵向', async () => {
+    portsClient.list.mockResolvedValue(
+      makeSnapshot({
+        ports: [
+          makePort({ port: 3000 }),
+          makePort({ port: 5173, processName: 'vite', bindAddress: '0.0.0.0' }),
+        ],
+      }),
+    );
+    renderPanel();
+
+    const scroll = await screen.findByTestId('terminal-ports-scroll');
+
+    // 1) 横向溢出 + 纵向已到底：纵向增量搬去横向。
+    const readScrollLeft = defineScrollMetrics(scroll, {
+      scrollWidth: 900,
+      clientWidth: 300,
+      scrollHeight: 300,
+      clientHeight: 300,
+    });
+    expect(fireEvent.wheel(scroll, { deltaY: 90 })).toBe(false);
+    expect(readScrollLeft()).toBe(90);
+
+    // 2) 纵向还有内容可滚：放行原生纵向滚动，不抢滚轮。
+    defineScrollMetrics(scroll, {
+      scrollWidth: 900,
+      clientWidth: 300,
+      scrollHeight: 900,
+      clientHeight: 300,
+    });
+    expect(fireEvent.wheel(scroll, { deltaY: 90 })).toBe(true);
+  });
+});

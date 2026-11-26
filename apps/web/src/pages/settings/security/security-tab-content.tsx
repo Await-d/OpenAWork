@@ -15,6 +15,7 @@ import type {
 import type { DevtoolsSourceState, SettingsDiagnosticRecord } from '../state/settings-types.js';
 import { groupDiagnosticsByFile } from '../state/settings-derived.js';
 import { BP, SS, ST, UV } from '../shared/settings-section-styles.js';
+import { AccountNameSection } from './account-name-section.js';
 import { AccountPasswordSection } from './account-password-section.js';
 import { NotificationPreferencePanel } from './notification-preference-panel.js';
 import { useTelemetry } from '../../../hooks/use-telemetry.js';
@@ -48,6 +49,7 @@ export function SecurityTabContent({
 
   return (
     <>
+      <AccountNameSection />
       <AccountPasswordSection />
       <NotificationPreferencePanel />
       <section style={SS}>

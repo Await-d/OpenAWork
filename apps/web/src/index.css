@@ -1605,6 +1605,10 @@ textarea {
   --rail-expanded: 0;
   --layout-padding: 4px 4px 6px;
   --content-max-width: 900px;
+  /* 右下角构建角标（版本号 · 构建码 · 仓库入口）的贴底距离。
+     默认 8px；页面出现贴底状态条时由该条的样式表覆盖（见 TerminalPanel.css 的
+     `body:has(.terminal-panel-collapsed-rail)`）——两者同处右下角一行，不避让就叠字。 */
+  --build-badge-bottom: 8px;
 }
 
 @media (min-width: 1440px) {
@@ -2336,10 +2340,6 @@ textarea {
     transform: translateX(0);
   }
 }
-.composer-queue-pill {
-  animation: composer-queue-enter 220ms ease-out;
-}
-
 @keyframes composer-breathe {
   0%,
   100% {
@@ -2377,73 +2377,164 @@ textarea {
   background: color-mix(in oklch, var(--bg-raised) 70%, transparent);
 }
 
+/* 待发队列面板：折叠头 + 每行「立刻发送 / 编辑 / 移除」。
+   面板贴在 composer 上方、参与布局（不用浮层），消息区自己承担纵向空间。 */
 .composer-queue {
   display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  flex-wrap: wrap;
-  padding: 0 2px;
+  flex-direction: column;
+  gap: var(--spacing-1, 4px);
+  padding: 2px 2px 0;
+  min-width: 0;
 }
-.composer-queue-label {
+.composer-queue-header {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  align-self: flex-start;
+  max-width: 100%;
+  padding: 2px 6px 2px 2px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--aux);
+  font: inherit;
   font-size: 10px;
   font-weight: 700;
   letter-spacing: 0.04em;
-  color: var(--aux);
-  white-space: nowrap;
-  padding-top: 4px;
+  cursor: pointer;
+  transition:
+    background 140ms ease,
+    color 140ms ease;
 }
-.composer-queue-items {
+.composer-queue-header:hover {
+  background: color-mix(in oklch, var(--aux) 12%, transparent);
+  color: var(--fg-default);
+}
+.composer-queue-header:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.composer-queue-chevron {
+  flex-shrink: 0;
+  transition: transform 160ms ease;
+}
+.composer-queue[data-expanded='true'] .composer-queue-chevron {
+  transform: rotate(180deg);
+}
+.composer-queue-label {
+  white-space: nowrap;
+}
+.composer-queue-limit-warning {
+  margin: 0;
+  padding: 0 4px;
+  color: var(--contrast);
+  font-size: var(--font-size-sm, 12px);
+}
+.composer-queue-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  max-height: 132px;
+  overflow-y: auto;
+}
+.composer-queue-item {
   display: flex;
   align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-.composer-queue-pill {
-  display: inline-flex;
-  align-items: center;
-  max-width: 100%;
-  gap: 6px;
-  padding: 3px 8px;
-  border-radius: var(--radius-pill);
-  border: 1px solid color-mix(in oklch, var(--accent) 18%, var(--border-default));
-  background: var(--bg-overlay);
-  color: var(--fg-default);
+  gap: 8px;
   min-width: 0;
-  animation: composer-queue-enter 220ms ease-out;
+  padding: 4px 6px 4px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  color: var(--fg-default);
+  animation: composer-queue-enter 180ms ease-out;
 }
-.composer-queue-pill.next {
-  background: color-mix(in oklch, var(--accent) 10%, transparent);
-  color: var(--accent);
+.composer-queue-item:hover {
+  background: var(--bg-overlay);
+  border-color: color-mix(in oklch, var(--accent) 14%, var(--border-default));
 }
-.composer-queue-pill.warning {
+.composer-queue-item.steering {
+  border-color: color-mix(in oklch, var(--accent) 32%, var(--border-default));
+  background: color-mix(in oklch, var(--accent) 8%, transparent);
+}
+.composer-queue-item.warning {
   border-color: color-mix(in srgb, var(--warning) 28%, var(--border-default));
-  background: color-mix(in srgb, var(--warning) 12%, transparent);
-  color: var(--warning);
+  background: color-mix(in srgb, var(--warning) 10%, transparent);
 }
-.composer-queue-text {
-  font-size: 10px;
+.composer-queue-item-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 11.5px;
   font-weight: 600;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  max-width: 280px;
 }
-.composer-queue-action,
-.composer-queue-remove {
-  border: none;
-  background: transparent;
-  color: inherit;
-  cursor: pointer;
-  padding: 0;
-  line-height: 1;
+.composer-queue-badge {
   flex-shrink: 0;
-}
-.composer-queue-action {
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  border: 1px solid color-mix(in oklch, var(--accent) 35%, transparent);
+  color: var(--accent);
   font-size: 10px;
   font-weight: 700;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
 }
-.composer-queue-remove {
-  font-size: 11px;
+.composer-queue-badge.warn {
+  border-color: color-mix(in srgb, var(--warning) 40%, transparent);
+  color: var(--warning);
+}
+.composer-queue-item-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+  opacity: 0.55;
+  transition: opacity 140ms ease;
+}
+.composer-queue-item:hover .composer-queue-item-actions,
+.composer-queue-item:focus-within .composer-queue-item-actions {
+  opacity: 1;
+}
+.composer-queue-icon-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--fg-muted);
+  cursor: pointer;
+  transition:
+    background 140ms ease,
+    color 140ms ease;
+}
+.composer-queue-icon-button:hover {
+  background: color-mix(in oklch, var(--accent) 14%, transparent);
+  color: var(--accent);
+}
+.composer-queue-icon-button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+/* 暂不可用（会话等待审批/回答）：保留可见与 hover 提示，但不接受点击。 */
+.composer-queue-icon-button.unavailable {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.composer-queue-icon-button.unavailable:hover {
+  background: transparent;
+  color: var(--fg-muted);
+}
+.composer-queue-icon-button.danger:hover {
+  background: color-mix(in srgb, var(--contrast) 16%, transparent);
+  color: var(--contrast);
 }
 
 .composer-toolbar {
@@ -4780,4 +4871,59 @@ body.theme-transitioning *::after {
 /* 通用: 亮色下所有 danger 背景降低饱和度 */
 [data-mode='light'] [data-status='failed'] {
   --danger: #c94060;
+}
+
+/* ── 右下角构建码角标（build-code-badge.tsx） ──
+   定位必须留在 CSS 而不是内联：`bottom` 要能被「存在贴底状态条」的规则覆盖
+   （`--build-badge-bottom`，见 TerminalPanel.css），内联值会把它压死。
+   静态态也必须留在 CSS 里：内联的 background/color 优先级高于本类的 :hover，
+   一旦写成内联，hover 反馈就再也不会出现。 */
+.build-code-badge {
+  position: fixed;
+  right: 8px;
+  bottom: var(--build-badge-bottom);
+  z-index: 10;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 10px;
+  color: var(--fg-muted);
+  /* 容器自身不接收指针事件：它是 fixed 在右下角的悬浮层，若吃事件会拦截其下方
+     同类浮层（实测拦截了终端「滚动到底部」按钮的真实鼠标点击）。
+     交互子元素（构建码、GitHub 链接）各自恢复 auto。 */
+  pointer-events: none;
+}
+
+.build-code-badge__chip {
+  pointer-events: auto;
+  margin: 0;
+  padding: 1px 4px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--fg-muted);
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 10px;
+  line-height: 1.2;
+  letter-spacing: 0.01em;
+  cursor: pointer;
+  transition:
+    color 120ms ease,
+    background 120ms ease;
+}
+
+.build-code-badge__chip:hover {
+  color: var(--accent);
+  background: color-mix(in oklch, var(--accent) 12%, transparent);
+}
+
+.build-code-badge__chip[data-copied='true'] {
+  color: var(--accent);
+  background: color-mix(in oklch, var(--accent) 18%, transparent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .build-code-badge__chip {
+    transition: none;
+  }
 }

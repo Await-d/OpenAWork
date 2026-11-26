@@ -211,13 +211,14 @@ const RESIZE_SCRIPT = `<script>
 })();
 <\/script>`;
 
-function isFullHtmlDocument(code: string): boolean {
+/** 内容是否是一整份 HTML 文档（而非可嵌进纸面骨架的片段）。 */
+export function isFullHtmlDocument(code: string): boolean {
   const trimmed = code.trimStart().slice(0, 200).toLowerCase();
   return trimmed.startsWith('<!doctype') || trimmed.startsWith('<html');
 }
 
-function buildFullPagePreview(code: string): string {
-  const safe = stripActivePreviewContent(code);
+function buildFullPagePreview(code: string, allowScripts: boolean): string {
+  const safe = stripActivePreviewContent(code, { allowScripts });
   const baseTag = '<base href="about:srcdoc" target="_blank">';
 
   if (/<head[\s>]/iu.test(safe)) {
@@ -235,12 +236,35 @@ function buildFullPagePreview(code: string): string {
 <body>${safe}${RESIZE_SCRIPT}</body></html>`;
 }
 
-export function buildPreviewDocument(previewKind: FilePreviewKind, code: string): string {
+/** `buildPreviewDocument` 的行为开关。 */
+export interface BuildPreviewDocumentOptions {
+  /**
+   * 是否允许预览内容里的脚本执行，默认 `false`。
+   *
+   * 只有 HTML / SVG 预览受此开关约束（`javascript` 预览本来就是「运行这段脚本」，
+   * 它的隔离由 sandbox 负责）。默认关闭是因为调用方里存在「未经用户确认就渲染」
+   * 的入口（对话内代码块）；用户显式打开的文件编辑器 / 产物预览则应传 `true`。
+   *
+   * 无论取值如何，`meta refresh` 都会被剥离（见 `stripActivePreviewContent`）。
+   */
+  readonly allowScripts?: boolean;
+}
+
+export function buildPreviewDocument(
+  previewKind: FilePreviewKind,
+  code: string,
+  options: BuildPreviewDocumentOptions = {},
+): string {
+  const allowScripts = options.allowScripts === true;
+
   if (previewKind === 'html' && isFullHtmlDocument(code)) {
-    return buildFullPagePreview(code);
+    return buildFullPagePreview(code, allowScripts);
   }
 
-  const safeCode = previewKind === 'html' ? stripActivePreviewContent(code) : code;
+  const safeCode =
+    previewKind === 'html' || previewKind === 'svg'
+      ? stripActivePreviewContent(code, { allowScripts })
+      : code;
   const previewBody =
     previewKind === 'css'
       ? buildCssPreviewBody()
@@ -252,7 +276,19 @@ export function buildPreviewDocument(previewKind: FilePreviewKind, code: string)
       ? `<style>
 ${escapeForStyleTag(code)}
       </style>`
-      : '';
+      : previewKind === 'svg'
+        ? `<style>
+      body {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+      svg {
+        max-width: 100%;
+        max-height: 100%;
+      }
+    </style>`
+        : '';
   const previewScript =
     previewKind === 'javascript'
       ? `<script>

@@ -479,6 +479,7 @@ export function TeamConversationView({
   const groupedMessageEntries = useTeamRenderGroups({
     messages: state.messages,
     subagentNotices: state.subagentNotices,
+    dispatchAnchors: state.dispatchAnchors,
     roleLayer: state.roleLayer,
     resolveInlinePermissionActions,
     // 磁盘型附件按会话取流：把本视图的会话带进渲染层。
@@ -738,6 +739,8 @@ export function TeamConversationView({
               visibleStreaming={state.visibleStreaming}
               showSessionSwitchSkeleton={state.isSessionLoading}
               remoteSessionBusyState={state.remoteSessionBusyState}
+              staleRunningResync={state.staleRunningResync}
+              onStaleRunningResync={state.onStaleRunningResync}
               pendingPermissions={state.pendingPermissions}
               resolveInlinePermissionActions={resolveInlinePermissionActions}
               providerCatalog={providerCatalog}

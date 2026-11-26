@@ -27,6 +27,28 @@ export const TEAM_CONVERSATION_LOAD_MORE_TURN_INCREMENT = 50;
  */
 export const TEAM_RECOVERY_RUN_EVENT_LIMIT = 200;
 
+/** 团队会话快照的常规轮询间隔（会话 running / paused、本端没有在收当前会话 token 时）。 */
+export const TEAM_CONVERSATION_POLL_INTERVAL_MS = 2_500;
+
+/**
+ * 「本端正在收当前会话的 SSE token」期间使用的降频间隔。
+ *
+ * 为什么不能像历史实现那样直接跳过轮询：multi-attach / startStream 只把当前会话的
+ * `text_delta` 逐 token 交给流层，**子会话（各层级角色）的工具调用、消息边界、终态
+ * 都不走那条通道**。一旦跳过轮询，只要当前会话还在流式（团队协作里几乎全程），
+ * 各层级卡片的数据就停在最后一次快照上 —— 现象是「主对话在动、层级卡片不动」，
+ * 用户只能刷新页面。降频而不停摆，是两条数据源之间的最小妥协。
+ */
+export const TEAM_CONVERSATION_ACTIVE_POLL_INTERVAL_MS = 5_000;
+
+/**
+ * 子会话收到「内容类但非正文」事件（工具调用 / 工具结果 / 进度）后，合并刷新快照的窗口。
+ *
+ * 这类事件一条回合里可能上百条，逐条 `reload()` 会把 `/recovery` 打成热点；
+ * 但完全不刷新又会让层级卡片停在旧内容上（工具调用与消息边界只有快照里才有）。
+ */
+export const TEAM_CHILD_SESSION_REFRESH_DEBOUNCE_MS = 600;
+
 export function computeTeamConversationRecoveryRetryDelay(attempt: number): number {
   return computeExponentialRetryDelay({
     attempt,

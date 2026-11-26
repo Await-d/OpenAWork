@@ -69,6 +69,7 @@ function makeActions(): TerminalPaneActions {
     clearTerminal: vi.fn(),
     setRatio: vi.fn(),
     moveTerminalByDrop: vi.fn(),
+    restartTerminal: vi.fn(),
   };
 }
 
@@ -141,6 +142,7 @@ function renderHarness(options: HarnessOptions) {
         onWriteError: vi.fn(),
         terminalTitles: new Map(),
         onTerminalTitleChange: vi.fn(),
+        restartToken: () => 0,
       },
       actions,
     };

@@ -292,6 +292,7 @@ const TEST_FEATURES = {
   mentions: false,
   agentSwitch: false,
   queuedMessages: true,
+  queuedMessageSteering: false,
   permissionMode: false,
 } satisfies Required<UnifiedComposerFeatures>;
 
@@ -1156,6 +1157,51 @@ describe('useUnifiedComposerState', () => {
     // B 的每条消息只发送一次，未因 A 结算而被重复启动
     expect(onSubmit).toHaveBeenCalledTimes(2);
     expect(onSubmit.mock.calls.filter((call) => call[0]?.text === 'B 在途消息')).toHaveLength(1);
+  });
+
+  it('会话暂停（等待回答 / 审批）时，发送键改为入队而不是开新一轮', async () => {
+    const onSubmit = vi.fn(async () => true);
+    const view = render(
+      <UnifiedComposerStateHarness
+        initialInput="等回答之后再问"
+        sessionId="session-1"
+        sessionBusyState="paused"
+        onSubmit={onSubmit}
+      />,
+    );
+
+    fireEvent.click(view.getByText('send'));
+
+    // `paused` 不是「空闲」：直接开跑会撞 SESSION_PENDING_INTERACTION，而且旧提问卡
+    // 还挂在界面上——那正是「界面说在等你回答、助手却已经继续往下跑」。
+    await waitFor(() => {
+      expect(backendQueue('session-1')).toHaveLength(1);
+    });
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(view.getByTestId('queue-count').textContent).toBe('1');
+  });
+
+  it('会话暂停时待发队列不抢发，等交互消解后由网关 drain 接手', async () => {
+    const onSubmit = vi.fn(async () => true);
+    const view = render(
+      <UnifiedComposerStateHarness
+        initialInput="排队等回答"
+        sessionId="session-1"
+        sessionBusyState="paused"
+        onSubmit={onSubmit}
+      />,
+    );
+
+    fireEvent.click(view.getByText('queue'));
+    await waitFor(() => {
+      expect(backendQueue('session-1')).toHaveLength(1);
+    });
+
+    // 暂停期间客户端不 claim、不发：交互消解后的消费由网关侧的 drain 完成
+    // （回合收尾 / 答复路由），客户端抢发只会撞同一条待交互门禁。
+    await flushRejection();
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(fakeQueue.claimCalls).toHaveLength(0);
   });
 
   it('会话仍在运行时,待发消息不发送——等网关宣告空闲再发', async () => {

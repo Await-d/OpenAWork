@@ -137,7 +137,23 @@ export function runAttachReconnect(
    */
   const settleAsEnded = () => {
     cancelAttachRetry();
-    attachAttemptedSessionRef.current = sid;
+    /**
+     * 刻意**不**把该会话标记成「本会话已 attach 过」。
+     *
+     * `attachAttemptedSessionRef` 是 `runSessionAttachEffect` 用来避免同一会话重复
+     * 发起 attach 的去重标记（`proceed` 分支见到它等于 currentSessionId 就直接 return）。
+     * 写死成 sid 意味着：只要这里判错一次，**本次组件生命周期内该会话再也不会自动
+     * attach**——而这里能拿到的唯一证据只是「网关此刻说没有活跃流」，它可能来自
+     * 运行线程心跳被判 stale（45s 无心跳窗口中，工具执行 / 事件循环阻塞都可能造成），
+     * 也可能来自一次瞬时查询失败。误判的代价是界面停在 idle 且**无法自愈**，只能整页
+     * 刷新。
+     *
+     * 置回 null 不会引起立即重挂：下面已把 `sessionStateStatus` 收成 idle 并清掉属于
+     * 本会话的活跃流快照，`shouldAttemptAttachToSession` 因此返回 false；等网关重新
+     * 报 running（下一次快照刷新 / 会话重新打开）时才重新评估。也就是说「结束」的
+     * 判定仍然生效，只是不再不可逆。
+     */
+    attachAttemptedSessionRef.current = null;
     attachAttemptWindowRef.current = { count: 0, sessionId: sid, startedAt: Date.now() };
     attachProgressRef.current = createInitialAttachProgressState();
     // 只清属于本会话的快照：gateway client 是组件级单例，若快照已经被别的会话

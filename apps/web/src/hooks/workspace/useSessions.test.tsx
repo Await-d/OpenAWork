@@ -19,7 +19,11 @@ import { HttpError, SESSIONS_LIST_PAGE_LIMIT } from '@openAwork/web-client';
 import { useSessions } from './useSessions.js';
 import { useAuthStore } from '../../stores/auth/auth.js';
 import { useUIStateStore } from '../../stores/ui/uiState.js';
-import { refreshSessionListsNow } from '../../utils/session/session-list-events.js';
+import {
+  publishSessionCreated,
+  refreshSessionListsNow,
+  requestSessionListRefresh,
+} from '../../utils/session/session-list-events.js';
 
 const sessionsClientMocks = vi.hoisted(() => ({
   create: vi.fn(async () => ({ id: 'created-session' })),
@@ -647,5 +651,99 @@ describe('useSessions — 并发同参请求合并(在途单飞)', () => {
 
     expect(resolvers).toHaveLength(1);
     expect(sessionsClientMocks.list).toHaveBeenCalledTimes(1);
+  });
+});
+
+/**
+ * 回归：新建会话在侧栏里的可见时延。
+ *
+ * 旧路径只靠「创建后广播一次刷新 → 等 `GET /sessions` 回包」把会话塞进列表。
+ * 在会话多、库大的环境里该往返很慢（列表要对每条会话做 runtime reconcile，
+ * 加上同参在途单飞可能把刷新并进一条**创建之前**就发出的请求），用户看到的就是
+ * 「发出首条消息后侧栏里没有这个会话，要等几秒」。这两条用例分别锁住
+ * 「本地即时插入」与「刷新不得复用过期的在途请求」。
+ */
+describe('useSessions — 新建会话的列表可见性', () => {
+  it('创建通告到达即插入列表顶部，不等 /sessions 回包', async () => {
+    sessionsClientMocks.list.mockResolvedValue([
+      { id: 'session-old', title: '旧会话', updated_at: '2026-01-01T00:00:00.000Z' },
+    ]);
+
+    const { result } = renderUseSessions('/chat/session-old');
+    await waitFor(() => expect(result.current.sessions).toHaveLength(1));
+
+    // 之后的列表请求永远挂起：证明插入不依赖这次网络往返。
+    sessionsClientMocks.list.mockImplementation(() => new Promise<unknown[]>(() => undefined));
+
+    act(() => {
+      publishSessionCreated({
+        id: 'session-new',
+        metadata_json: JSON.stringify({ workingDirectory: '/ws/new' }),
+        title: null,
+        updated_at: '2026-02-01T00:00:00.000Z',
+      });
+    });
+
+    expect(result.current.sessions.map((session) => session.id)).toEqual([
+      'session-new',
+      'session-old',
+    ]);
+    // 新会话还没有标题，由服务端后续补；这里必须保留 null（而不是空串）。
+    expect(result.current.sessions[0]?.title).toBeNull();
+    expect(result.current.sessions[0]?.metadata_json).toContain('/ws/new');
+  });
+
+  it('同一会话的重复通告不产生重复条目', async () => {
+    sessionsClientMocks.list.mockResolvedValue([]);
+
+    const { result } = renderUseSessions('/chat');
+    await waitFor(() => expect(result.current.isLoadingSessions).toBe(false));
+
+    act(() => {
+      publishSessionCreated({ id: 'session-new', title: null });
+      publishSessionCreated({ id: 'session-new', title: null });
+    });
+
+    expect(result.current.sessions.map((session) => session.id)).toEqual(['session-new']);
+  });
+
+  it('创建后的刷新不复用创建前发出的在途 /sessions 请求', async () => {
+    const resolvers: Array<(value: unknown[]) => void> = [];
+    sessionsClientMocks.list.mockImplementation(
+      () =>
+        new Promise<unknown[]>((resolve) => {
+          resolvers.push(resolve);
+        }),
+    );
+
+    const { result } = renderUseSessions('/chat/session-old');
+    // 首次请求（发起于「创建」之前）仍在途。
+    await waitFor(() => expect(resolvers).toHaveLength(1));
+
+    // 会话已落库 → 广播刷新：必须另起一次请求，而不是复用上面那条旧快照。
+    act(() => {
+      requestSessionListRefresh();
+    });
+    await waitFor(() => expect(resolvers).toHaveLength(2));
+
+    await act(async () => {
+      resolvers[1]?.([
+        { id: 'session-new', title: '新会话', updated_at: '2026-02-01T00:00:00.000Z' },
+      ]);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await waitFor(() =>
+      expect(result.current.sessions.map((session) => session.id)).toEqual(['session-new']),
+    );
+
+    // 创建前那条请求晚到，返回的是不含新会话的旧快照：不得覆盖权威结果。
+    await act(async () => {
+      resolvers[0]?.([
+        { id: 'session-old', title: '旧会话', updated_at: '2026-01-01T00:00:00.000Z' },
+      ]);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(result.current.sessions.map((session) => session.id)).toEqual(['session-new']);
   });
 });

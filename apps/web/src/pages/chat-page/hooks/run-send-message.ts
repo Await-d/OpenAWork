@@ -6,6 +6,11 @@
  */
 
 import { createStreamDeltaBatch } from './stream-delta-batch.js';
+import {
+  confirmFinalRoundPersisted,
+  hasRenderableRoundContent,
+  shouldRequestFinalRoundConfirmation,
+} from './final-round-confirmation.js';
 import { createStreamFrameController } from '../../../components/conversation-runtime/stream/stream-frame-controller.js';
 import type { StreamFrameHandle } from '../../../components/conversation-runtime/stream/stream-frame-controller.js';
 import { toast } from '../../../components/common/feedback/ToastNotification.js';
@@ -182,6 +187,8 @@ export interface SendMessageDeps {
       | {
           expectedSessionViewEpoch?: number | undefined;
           messageLimit?: number | undefined;
+          /** 观察服务端视图；收尾确认用（见 `final-round-confirmation`）。 */
+          onSnapshot?: ((messages: ChatMessage[]) => void) | undefined;
           replaceMessages?: boolean | undefined;
           signal?: AbortSignal | undefined;
           since?: number | undefined;
@@ -1320,6 +1327,29 @@ export async function runSendMessage(
         finalAccumulatedText.trim().length > 0 ||
         accumulatedThinking.trim().length > 0 ||
         toolCallIds.size > 0;
+      // 本轮（而不是整个请求）有没有可渲染内容，以及该不该走“向服务端确认”。
+      //
+      // 口径差异很关键：上一轮跑过工具时请求级 `toolCallIds` 恒非空，拿它判会把
+      // 「本轮正文一个 delta 都没收到」误判成有内容，然后写出一条**空**助手消息：
+      // 渲染成零高度、抹掉真实回复可能到达的位置，而 `done` 早于服务端落库，收尾
+      // 快照又可能错过 —— 之后没有任何路径再对账，界面就停在上一轮的工具卡片上，
+      // 只能刷新。判空口径与 reason 排除统一收在 `shouldRequestFinalRoundConfirmation`。
+      const needsFinalRoundConfirmation = shouldRequestFinalRoundConfirmation({
+        stopReason: String(resolvedStopReason),
+        wasCancelled,
+        roundHasRenderableContent: hasRenderableRoundContent({
+          accumulatedSegments: accumulatedSegments.length,
+          accumulatedText: finalAccumulatedText,
+          accumulatedThinking,
+          liveToolCallCount: liveToolCalls.size,
+        }),
+      });
+      if (needsFinalRoundConfirmation) {
+        logger.warn(
+          'stream finished without final round content',
+          `session=${sid} request=${streamClientRequestId ?? '--'} round=${currentRoundIndex}`,
+        );
+      }
       // Preserve cancelled / error as first-class message statuses so the
       // message meta row can show "已停止" / "错误" without depending on a
       // display preference the user may have turned off.
@@ -1328,7 +1358,9 @@ export async function runSendMessage(
         : resolvedStopReason === 'error'
           ? 'error'
           : 'completed';
-      if (hasRenderableAssistantReply || !wasCancelled) {
+      if (needsFinalRoundConfirmation) {
+        // 空终轮不定稿：不写空的助手消息，改为下面向服务端有界确认。
+      } else if (hasRenderableAssistantReply || !wasCancelled) {
         const msgId = currentAssistantStreamMessageIdRef.current ?? makeOrderedMessageId();
         const finalized = finalizeStreamMessage({
           accumulatedSegments,
@@ -1390,13 +1422,34 @@ export async function runSendMessage(
         });
       });
       resetStreamState();
-      // 流式完成后延迟快照恢复，给服务器足够时间持久化消息。
-      // 使用较短的延迟（800ms）避免用户感知到不一致，同时确保服务器已完成持久化。
-      window.setTimeout(() => {
-        void loadCurrentSessionSnapshot(sid, {
-          messageLimit: INITIAL_TURN_LIMIT,
-        }).catch(() => undefined);
-      }, 800);
+      if (needsFinalRoundConfirmation && streamClientRequestId) {
+        // 空终轮：按退避向服务端确认这一轮是否已落库（见 `final-round-confirmation`）。
+        // 这条同时取代下面那次一次性快照 —— 它的第一档就是 800ms。
+        //
+        // `!streamingRef.current` 是硬约束，不能省：确认链最多跟 7.8s，而
+        // `loadCurrentSessionSnapshot` 内部对 `setSessionStateStatus` 这类状态写**没有**
+        // streaming 守卫（只有 messages 合并有）。用户在这段窗口里发了下一条消息时，
+        // 旧回合的快照回来会把 `running` 覆盖成 `idle`（下一轮起手刚置的）—— composer
+        // 会误以为空闲。新流一起就停手：它自己会把一切刷新。
+        void confirmFinalRoundPersisted({
+          clientRequestId: streamClientRequestId,
+          isStillCurrent: () => activeSessionRef.current === sid && !streamingRef.current,
+          loadSnapshot: (onSnapshot) =>
+            loadCurrentSessionSnapshot(sid, {
+              messageLimit: INITIAL_TURN_LIMIT,
+              onSnapshot,
+            }),
+        });
+      } else {
+        // 正常收尾，或拿不到请求 id（确认链的条件同为空，会直接返回）——两种情形都必须
+        // 保留这次快照：它同时负责用量 / 子会话 / 右栏刷新。收尾后「零刷新」是不可接受的退化。
+        // 延迟 800ms 避免用户感知到不一致，同时确保服务器已完成持久化。
+        window.setTimeout(() => {
+          void loadCurrentSessionSnapshot(sid, {
+            messageLimit: INITIAL_TURN_LIMIT,
+          }).catch(() => undefined);
+        }, 800);
+      }
       requestSessionListRefresh();
     },
     onError: (code: string, message?: string, technicalDetail?: string) => {

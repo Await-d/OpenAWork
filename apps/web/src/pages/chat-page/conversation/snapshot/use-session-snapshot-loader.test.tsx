@@ -87,8 +87,10 @@ function createSetters() {
     setSessionTasks: vi.fn(),
     setSessionTodos: vi.fn(),
     setSubagentNotices: vi.fn(),
+    setDispatchAnchors: vi.fn(),
     setWorkflowRuntime: vi.fn(),
     setRecoveryActiveStream: vi.fn(),
+    setSessionRunQueue: vi.fn(),
   };
 }
 

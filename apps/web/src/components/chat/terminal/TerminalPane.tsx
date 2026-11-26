@@ -686,6 +686,9 @@ export function TerminalPane({ paneId, terminals, activeTerminalId }: TerminalPa
             if (activeTerminal !== null) actions.killTerminal(activeTerminal.terminalId);
           }}
           onRequestRename={requestRenameActive}
+          onRequestRestart={() => {
+            if (activeTerminal !== null) actions.restartTerminal(activeTerminal.terminalId);
+          }}
           onRequestClear={() => {
             if (activeTerminal !== null) actions.clearTerminal(activeTerminal);
           }}
@@ -709,6 +712,7 @@ export function TerminalPane({ paneId, terminals, activeTerminalId }: TerminalPa
             sessionId={view.sessionId}
             terminal={activeTerminal}
             inputEnabled={view.inputEnabled(activeTerminal)}
+            restartToken={view.restartToken(activeTerminal.terminalId)}
             onWriteError={view.onWriteError}
             onTitleChange={(title) => view.onTerminalTitleChange(activeTerminal.terminalId, title)}
             menuItems={paneMenuItems}

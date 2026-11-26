@@ -4,6 +4,7 @@ import type { SessionPendingPermissionState } from '../permission/pending-permis
 export type { SessionPendingPermissionState } from '../permission/pending-permission-state.js';
 
 const SESSION_LIST_REFRESH_EVENT = 'openAwork:sessions-refresh';
+const SESSION_CREATED_EVENT = 'openAwork:session-created';
 const CURRENT_SESSION_REFRESH_EVENT = 'openAwork:current-session-refresh';
 const SESSION_PENDING_PERMISSION_EVENT = 'openAwork:session-pending-permission';
 const SESSION_PENDING_QUESTION_EVENT = 'openAwork:session-pending-question';
@@ -37,8 +38,22 @@ function publishPendingInteractionSnapshot(next: SessionPendingInteractionSnapsh
   }
 }
 
+/**
+ * 刷新请求的上下文。
+ *
+ * `requestedAtMs` 是**刷新被发起的时刻**（`performance.now()`，同页面内单调），
+ * 取数方必须保证拿到的快照不早于它 —— 否则「写完立刻刷新」会命中一条在写入之前
+ * 就发出的在途请求，把旧快照当成刷新结果（典型现象：新建会话后侧栏迟迟不出现
+ * 该会话，要等下一拍兜底刷新）。
+ */
+export interface SessionListRefreshContext {
+  requestedAtMs: number;
+}
+
 /** 会话列表刷新监听器：允许返回 Promise，调用方（轮询控制器）可据此等待本轮落定。 */
-export type SessionListRefreshListener = () => void | Promise<void>;
+export type SessionListRefreshListener = (
+  context: SessionListRefreshContext,
+) => void | Promise<void>;
 
 const refreshListeners = new Set<SessionListRefreshListener>();
 
@@ -50,9 +65,14 @@ export function requestSessionListRefresh(): void {
   }
 
   refreshScheduled = true;
+  const requestedAtMs = performance.now();
   queueMicrotask(() => {
     refreshScheduled = false;
-    window.dispatchEvent(new Event(SESSION_LIST_REFRESH_EVENT));
+    window.dispatchEvent(
+      new CustomEvent<SessionListRefreshContext>(SESSION_LIST_REFRESH_EVENT, {
+        detail: { requestedAtMs },
+      }),
+    );
   });
 }
 
@@ -68,9 +88,10 @@ export function refreshSessionListsNow(): Promise<void> {
   if (refreshInFlight) {
     return refreshInFlight;
   }
+  const context: SessionListRefreshContext = { requestedAtMs: performance.now() };
   const pending = Array.from(refreshListeners, (listener) => {
     try {
-      return Promise.resolve(listener());
+      return Promise.resolve(listener(context));
     } catch (error) {
       logger.warn('Session list refresh listener threw synchronously', error);
       return Promise.resolve();
@@ -91,8 +112,13 @@ export function subscribeSessionListRefresh(onRefresh: SessionListRefreshListene
 
   refreshListeners.add(onRefresh);
 
-  const handleRefresh = () => {
-    void onRefresh();
+  const handleRefresh = (event: Event) => {
+    const detail = (event as CustomEvent<Partial<SessionListRefreshContext>> | undefined)?.detail;
+    // 手写派发的旧事件（或测试里的裸 Event）不带 detail：退回「此刻」最保守，
+    // 等于禁止复用任何已发出的在途请求。
+    const requestedAtMs =
+      typeof detail?.requestedAtMs === 'number' ? detail.requestedAtMs : performance.now();
+    void onRefresh({ requestedAtMs });
   };
 
   window.addEventListener(SESSION_LIST_REFRESH_EVENT, handleRefresh);
@@ -100,6 +126,61 @@ export function subscribeSessionListRefresh(onRefresh: SessionListRefreshListene
     refreshListeners.delete(onRefresh);
     window.removeEventListener(SESSION_LIST_REFRESH_EVENT, handleRefresh);
   };
+}
+
+/**
+ * 会话创建的本地通告（乐观插入）。
+ *
+ * 为什么要它：会话创建成功后侧栏只靠 `requestSessionListRefresh()` 拉一次
+ * `GET /sessions` 才看见新会话。该往返在会话多的库上可能要数秒（列表要对每条
+ * 会话做 runtime reconcile），「发出首条消息后列表里没有这个会话」正是这段时间。
+ * 创建接口已经返回了会话 id 与最终 metadata，本地据此先插一条摘要，界面零延迟；
+ * 随后的刷新仍然照常进行，回来的是权威快照，会覆盖这条本地条目。
+ */
+export interface SessionCreatedSummary {
+  id: string;
+  metadata_json?: string;
+  state_status?: SessionRunState;
+  title?: string | null;
+  /** 服务端同款 UTC ISO（带 `Z`）；缺省时由取数方补「此刻」。 */
+  updated_at?: string;
+}
+
+export function publishSessionCreated(summary: SessionCreatedSummary): void {
+  // 本函数在发送路径上：契约被破坏（id 非字符串）时只能静默跳过，
+  // 绝不能把「列表没刷新」升级成「发消息失败」。
+  if (
+    typeof window === 'undefined' ||
+    typeof summary.id !== 'string' ||
+    summary.id.trim().length === 0
+  ) {
+    return;
+  }
+
+  window.dispatchEvent(
+    new CustomEvent<SessionCreatedSummary>(SESSION_CREATED_EVENT, { detail: summary }),
+  );
+}
+
+export function subscribeSessionCreated(
+  onCreated: (summary: SessionCreatedSummary) => void,
+): () => void {
+  if (typeof window === 'undefined') {
+    return () => undefined;
+  }
+
+  const handleCreated = (event: Event) => {
+    const detail = (event as CustomEvent<Partial<SessionCreatedSummary>> | undefined)?.detail;
+    const id = typeof detail?.id === 'string' ? detail.id : '';
+    if (id.trim().length === 0) {
+      return;
+    }
+
+    onCreated({ ...detail, id });
+  };
+
+  window.addEventListener(SESSION_CREATED_EVENT, handleCreated);
+  return () => window.removeEventListener(SESSION_CREATED_EVENT, handleCreated);
 }
 
 export function requestCurrentSessionRefresh(sessionId: string): void {

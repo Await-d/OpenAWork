@@ -46,19 +46,205 @@ function codeBlock(value: unknown): string {
 }
 
 /**
- * 构建「排障上下文」Markdown：一次性汇总环境信息、数据源状态、全部诊断记录、
- * 全部错误日志与 Worker 异常，便于直接粘贴给 AI 或同事排查。
+ * 问题性质。
  *
- * 诊断与日志的 `input` / `output` 会先经 `redactSecrets` 脱敏（密钥名、headers
- * 子树、带凭据的 URL），网关地址经 `redactUrl` 处理——排障包会被外发，不得携带凭据。
- *
- * 纯函数（无 React / 无 IO），单测覆盖格式稳定性。
+ * 「待排查问题合计」把所有 `is_error` 记录一视同仁，于是一份真实排障包里
+ * 41 项中有 39 项是「模型参数被守卫拦下」「用户按了中止」「网络对端断开」，
+ * 真正的产品缺陷（2 项）被淹掉。分类不改合计口径，只是把可判定的噪音
+ * 单独标出，让读者先看 `other`。
  */
+export type IssueCategory = 'user-abort' | 'tool-guard' | 'benign-exit' | 'transport' | 'other';
+
+export interface IssueBreakdown {
+  /** 需人工判断（默认类别，含 Worker 异常）。 */
+  other: number;
+  /** 工具守卫拒绝：模型给出的参数违反工具契约，不是产品缺陷。 */
+  toolGuard: number;
+  /**
+   * 退出码语义正常：bash 的退出码 1 实为「未匹配 / 存在差异」（`grep` / `rg` /
+   * `git grep` / `diff` / `cmp` / `git diff --exit-code`），也可能是 `| head`
+   * 截断管道造成的 SIGPIPE。
+   *
+   * 判据是 bash 工具自己写入的结构化字段 `output.benignExit`（
+   * `tools/bash-tools.ts` 的 `isBenignExitOne`），不靠文案猜测。
+   */
+  benignExit: number;
+  /** 网络中断 / 超时。 */
+  transport: number;
+  /** 用户主动中止。 */
+  userAbort: number;
+}
+
 export interface IssueCountSummary {
   /** 去重后的待排查问题合计（诊断记录 + 错误日志 + Worker 异常）。 */
   total: number;
   /** 错误日志中与诊断记录指向同一事件的条数。 */
   duplicatedLogs: number;
+  /** 同口径的性质拆分，各项之和等于 `total`。 */
+  breakdown: IssueBreakdown;
+}
+
+/**
+ * 工具守卫的拒绝文案前缀。
+ *
+ * 这些是网关侧逐字硬编码的错误（`tools/bash-tools.ts`、`tools/edit-tools.ts`、
+ * `tools/multi-edit-tool.ts`、`tools/sandbox/context.ts`），匹配它们等于读取产品
+ * 自己的契约，而不是猜测语义：它们都表示「模型给的参数被守卫生效拦下」。
+ *
+ * 网关若改了措辞，这里会退化成 `other` —— 宁可多报，也不能把真缺陷误藏进
+ * 「可忽略」。`Edit #` 覆盖 `edit` / `multi_edit` 的逐条校验失败
+ * （oldString 不存在、newString 与原文相同）。
+ */
+const TOOL_GUARD_MESSAGE_PREFIXES: readonly string[] = [
+  'You must read file',
+  'Edit #',
+  'Command substitution',
+  'Backtick command substitution',
+  'Workdir is outside current session workspace',
+  '目标路径超出当前工作区范围',
+  'sudo is not allowed',
+];
+
+/**
+ * 网络层中断标记，出现在 bash 工具的 `output` 文本里。
+ *
+ * 只认**传输错误的完整句式**，不认裸标识符：
+ *
+ * - `Get "https://…": EOF` 是 Go 标准库的形态，冒号前缀是它区别于 heredoc 提示 /
+ *   被读取源码里 "EOF" 字样的关键；
+ * - `ECONNRESET` / `ETIMEDOUT` **刻意不收**：它们是普通常量名，一条 `grep ECONNRESET
+ *   src/net.ts` 的失败回显就会命中，把真缺陷误归进「可忽略」。
+ *
+ * 分类的目的是让读者先看 `other`；少分几条网络错误（它们仍留在 other 里）远比把
+ * 真缺陷藏进「可忽略」可接受。
+ *
+ * 不加 `g` 标志：模块级常量带 `g` 时 `RegExp.test` 会因 `lastIndex` 残留而漏判。
+ */
+const TRANSPORT_OUTPUT_MARKERS: readonly RegExp[] = [
+  /:\s*EOF\b/,
+  /\bunexpected EOF\b/,
+  /\bsocket hang up\b/,
+];
+
+/** 读取工具输出里的字符串字段（`kind` / `output` 等），非字符串一律视为缺失。 */
+function readOutputField(output: unknown, field: string): string | null {
+  if (output === null || typeof output !== 'object') return null;
+  const value = (output as Record<string, unknown>)[field];
+  return typeof value === 'string' ? value : null;
+}
+
+/**
+ * 读取工具输出里的布尔标记。
+ *
+ * 只认 `=== true`：字符串 `'true'` 一律不算——审计表的 `output_json` 是写入方
+ * 用 Zod 序列化后的 JSON，布尔不会变成字符串；放宽到真值判断只会把旧数据里
+ * 偶然出现的同名字段误判成新语义。
+ */
+function readOutputFlag(output: unknown, field: string): boolean {
+  if (output === null || typeof output !== 'object') return false;
+  return (output as Record<string, unknown>)[field] === true;
+}
+
+/** 读取工具输出里的数值字段（`exitCode` 等）；非有限数值一律视为缺失。 */
+function readOutputNumber(output: unknown, field: string): number | null {
+  if (output === null || typeof output !== 'object') return null;
+  const value = (output as Record<string, unknown>)[field];
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+/**
+ * 会「打断」命令的信号。
+ *
+ * 刻意**不收 SIGKILL（137）**：OOM killer 与 `kill -9` 都可能是真实的环境故障，
+ * 归进「可忽略」等于把真问题藏起来。宁可让它们留在 `other`。
+ */
+const INTERRUPT_SIGNALS: readonly string[] = ['SIGINT', 'SIGTERM'];
+
+/** 上述信号对应的 shell 退出码（`128 + signalNumber`）。 */
+const INTERRUPT_EXIT_CODES: readonly number[] = [130, 143];
+
+/**
+ * 判定「命令是被信号打断的」。
+ *
+ * 为什么不只看 `kind: 'aborted'`：`killTerminal` 的兜底 `process.kill(-pid, 'SIGTERM')`、
+ * 会话停止、关闭终端这些路径会让子进程的 `close` 先于 abort 结算到达，最终
+ * 结算成 `kind: 'exit'` + `exitCode: 143`（SIGTERM），与「正常退出」在 `kind` 上
+ * 无法区分。这类记录此前全部落进「需人工判断」，把排障面板的噪音顶得很高。
+ *
+ * 两条判据都来自网关的结构化输出，不解析 `<bash_metadata>` 文案：
+ * - `signal` 字段（`tools/bash-tools.ts` 已随 bash 结果一并落库，新数据）；
+ * - 存量数据没有该字段，退化为 shell 约定的 `128 + signalNumber`。
+ */
+function isInterruptedBySignal(output: unknown): boolean {
+  const signal = readOutputField(output, 'signal');
+  if (signal !== null) return INTERRUPT_SIGNALS.includes(signal);
+  const exitCode = readOutputNumber(output, 'exitCode');
+  return exitCode !== null && INTERRUPT_EXIT_CODES.includes(exitCode);
+}
+
+/**
+ * 判定一条记录的性质。
+ *
+ * 只认结构化信号与网关硬编码文案：`kind: 'aborted'` 由 bash 工具在用户中止时
+ * 写入，`kind: 'timeout'` 由超时路径写入，两者都不是猜测。判定不出来一律归
+ * `other`，保证分类只会「少分」不会「误藏」。
+ */
+function classifyIssue(record: { message: string; output?: unknown }): IssueCategory {
+  const kind = readOutputField(record.output, 'kind');
+  if (kind === 'aborted') return 'user-abort';
+  // 被 SIGTERM / SIGINT 打断时 `kind` 可能仍是 `exit`（close 先于 abort 结算），
+  // 必须在这一步拦住，否则会漏进「需人工判断」。
+  if (isInterruptedBySignal(record.output)) return 'user-abort';
+  if (kind === 'timeout') return 'transport';
+
+  // 退出码语义正常的退出，必须在传输标记之前判：`grep ': EOF'` 这类命令的
+  // 自身输出会命中 `TRANSPORT_OUTPUT_MARKERS`，若先跑错误标记就会被错归成
+  // 网络中断。`benignExit` 来自命令与退出码本身，是更强的结构信号。
+  if (readOutputFlag(record.output, 'benignExit')) return 'benign-exit';
+
+  if (TOOL_GUARD_MESSAGE_PREFIXES.some((prefix) => record.message.startsWith(prefix))) {
+    return 'tool-guard';
+  }
+
+  const toolOutput = readOutputField(record.output, 'output') ?? '';
+  if (TRANSPORT_OUTPUT_MARKERS.some((marker) => marker.test(toolOutput))) return 'transport';
+
+  return 'other';
+}
+
+function toBreakdownKey(category: IssueCategory): keyof IssueBreakdown {
+  if (category === 'user-abort') return 'userAbort';
+  if (category === 'tool-guard') return 'toolGuard';
+  if (category === 'benign-exit') return 'benignExit';
+  if (category === 'transport') return 'transport';
+  return 'other';
+}
+
+/**
+ * 概览里的性质拆分。
+ *
+ * 只在确有可忽略项时输出：全为 0 时多列几行只是新噪音。「需人工判断」固定排
+ * 第一行——读者要的是这个数字，其余各行是它被虚高的原因。
+ */
+function buildIssueBreakdownLines(breakdown: IssueBreakdown): string[] {
+  const ignorable =
+    breakdown.toolGuard + breakdown.benignExit + breakdown.transport + breakdown.userAbort;
+  if (ignorable === 0) return [];
+
+  const lines = [`  - 需人工判断：${breakdown.other} 项`];
+  if (breakdown.toolGuard > 0) {
+    lines.push(`  - 工具守卫拒绝（模型参数不合工具契约）：${breakdown.toolGuard} 项`);
+  }
+  if (breakdown.benignExit > 0) {
+    lines.push(`  - 退出码语义正常（未匹配 / 有差异，非失败）：${breakdown.benignExit} 项`);
+  }
+  if (breakdown.transport > 0) {
+    lines.push(`  - 网络 / 超时：${breakdown.transport} 项`);
+  }
+  if (breakdown.userAbort > 0) {
+    lines.push(`  - 用户主动中止：${breakdown.userAbort} 项`);
+  }
+  return lines;
 }
 
 /**
@@ -111,24 +297,27 @@ export function summarizeIssues(input: {
   errorLogs: readonly SettingsDevLogRecord[];
   workers: readonly WorkerEntry[];
 }): IssueCountSummary {
-  const seen = new Set<string>();
-  let anonymous = 0;
+  // 身份 → 性质。用 Map 而非 Set，是为了让分类与去重共用同一份「保留哪些条目」的事实，
+  // 避免两套判定漂移出「分类之和 ≠ 合计」。
+  const categoriesByIdentity = new Map<string, IssueCategory>();
+  const bareCategories: IssueCategory[] = [];
 
   for (const diagnostic of input.diagnostics) {
     const identity = issueIdentity(diagnostic);
-    if (identity === null) anonymous += 1;
-    else seen.add(identity);
+    const category = classifyIssue(diagnostic);
+    if (identity === null) bareCategories.push(category);
+    else categoriesByIdentity.set(identity, category);
   }
 
   let duplicatedLogs = 0;
   for (const log of input.errorLogs) {
     const identity = issueIdentity(log);
     if (identity === null) {
-      anonymous += 1;
+      bareCategories.push(classifyIssue(log));
       continue;
     }
-    if (seen.has(identity)) duplicatedLogs += 1;
-    else seen.add(identity);
+    if (categoriesByIdentity.has(identity)) duplicatedLogs += 1;
+    else categoriesByIdentity.set(identity, classifyIssue(log));
   }
 
   const errors = [
@@ -151,13 +340,37 @@ export function summarizeIssues(input: {
     }
   }
   for (const requestId of batchWrappers) {
-    if (!retainedBatches.has(requestId)) seen.delete(`request:${requestId}`);
+    if (!retainedBatches.has(requestId)) categoriesByIdentity.delete(`request:${requestId}`);
   }
 
   const errorWorkers = input.workers.filter((worker) => worker.status === 'error').length;
-  return { total: seen.size + anonymous + errorWorkers, duplicatedLogs };
+  const breakdown: IssueBreakdown = {
+    other: errorWorkers,
+    toolGuard: 0,
+    benignExit: 0,
+    transport: 0,
+    userAbort: 0,
+  };
+  for (const category of [...categoriesByIdentity.values(), ...bareCategories]) {
+    breakdown[toBreakdownKey(category)] += 1;
+  }
+
+  return {
+    total: categoriesByIdentity.size + bareCategories.length + errorWorkers,
+    duplicatedLogs,
+    breakdown,
+  };
 }
 
+/**
+ * 构建「排障上下文」Markdown：一次性汇总环境信息、数据源状态、全部诊断记录、
+ * 全部错误日志与 Worker 异常，便于直接粘贴给 AI 或同事排查。
+ *
+ * 诊断与日志的 `input` / `output` 会先经 `redactSecrets` 脱敏（密钥名、headers
+ * 子树、带凭据的 URL），网关地址经 `redactUrl` 处理——排障包会被外发，不得携带凭据。
+ *
+ * 纯函数（无 React / 无 IO），单测覆盖格式稳定性。
+ */
 export function buildTroubleshootBundleMarkdown(input: TroubleshootBundleInput): string {
   const errorWorkers = input.workers.filter((worker) => worker.status === 'error');
   const failedSources = (
@@ -193,6 +406,7 @@ export function buildTroubleshootBundleMarkdown(input: TroubleshootBundleInput):
     `- **待排查问题合计：${issueSummary.total} 项**${
       issueSummary.duplicatedLogs > 0 ? '（已按 requestId 跨数据源去重）' : ''
     }`,
+    ...buildIssueBreakdownLines(issueSummary.breakdown),
     '',
     '## 数据源状态',
     '',

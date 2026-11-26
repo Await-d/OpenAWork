@@ -1,4 +1,5 @@
 import type { AttachmentItem } from '@openAwork/shared-ui';
+import type { ComposerQueueDeliveryMode } from '@openAwork/web-client';
 
 /**
  * 待发队列条目的附件条目。
@@ -13,6 +14,12 @@ export interface QueuedComposerAttachment extends AttachmentItem {
 
 export interface PersistedQueuedComposerMessage {
   attachmentItems: QueuedComposerAttachment[];
+  /**
+   * 投递语义：`queued` = 等当前回合结束再发；`steering` = 「立刻发送」——
+   * 会话在跑时由网关在下一个工具调用边界插进对话。
+   * 旧网关不返回该字段，缺省按 `queued` 处理。
+   */
+  deliveryMode: ComposerQueueDeliveryMode;
   enqueuedAt: number;
   id: string;
   requiresAttachmentRebind: boolean;
@@ -21,6 +28,7 @@ export interface PersistedQueuedComposerMessage {
 
 export interface QueuedComposerMessage {
   attachmentItems: QueuedComposerAttachment[];
+  deliveryMode: ComposerQueueDeliveryMode;
   files: File[];
   id: string;
   requiresAttachmentRebind: boolean;
@@ -30,6 +38,8 @@ export interface QueuedComposerMessage {
 export interface QueuedComposerPreview {
   /** 附件数量，供对话流内的待发气泡单独展示（`label` 把它揉进了摘要文本）。 */
   attachmentCount: number;
+  /** 投递语义，供气泡与队列面板区分「等本轮结束」与「下一步立刻发送」。 */
+  deliveryMode: ComposerQueueDeliveryMode;
   id: string;
   label: string;
   requiresAttachmentRebind: boolean;
@@ -94,6 +104,7 @@ export function createQueuedComposerPreview(
 
   return {
     attachmentCount: item.attachmentItems.length,
+    deliveryMode: item.deliveryMode,
     id: item.id,
     label: summary.label,
     requiresAttachmentRebind: item.requiresAttachmentRebind,
@@ -107,6 +118,7 @@ export function hydrateQueuedComposerMessage(
 ): QueuedComposerMessage {
   return {
     attachmentItems: item.attachmentItems.map((attachment) => ({ ...attachment })),
+    deliveryMode: item.deliveryMode,
     files: [],
     id: item.id,
     requiresAttachmentRebind: item.requiresAttachmentRebind,
@@ -119,6 +131,7 @@ export function toPersistedQueuedComposerMessage(
 ): PersistedQueuedComposerMessage {
   return {
     attachmentItems: item.attachmentItems.map((attachment) => ({ ...attachment })),
+    deliveryMode: item.deliveryMode,
     enqueuedAt: Date.now(),
     id: item.id,
     requiresAttachmentRebind: item.requiresAttachmentRebind,

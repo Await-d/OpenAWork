@@ -18,6 +18,26 @@ import {
 import { readRoleInstanceDisplayName } from './team-conversation-view-helpers.js';
 import type { TeamConversationState } from './use-team-conversation-state.js';
 
+/**
+ * 把生命周期快照摊成 `LayerMessages` 的三个字段。
+ *
+ * ⚠️ 这段接线是终态卡片（已完成 / 已失败 / 已取消）的**唯一**数据入口。
+ * 判定逻辑（handoff 优先、归属只看 `toSessionId`、只有最近一条终态才算结束）
+ * 全在 `team-layer-messages.ts` 的纯函数里；这里只负责把结果挂到条目上。
+ * 漏挂等于终态功能整段失效：卡片永远显示「已就绪」，`endedInstanceCount` 恒为 0。
+ */
+function lifecycleFields(snapshot: {
+  lifecycle: LayerMessages['lifecycle'];
+  endedAt: number | null;
+  failureReason: string | null;
+}): Pick<LayerMessages, 'lifecycle' | 'endedAt' | 'failureReason'> {
+  return {
+    lifecycle: snapshot.lifecycle,
+    endedAt: snapshot.endedAt,
+    failureReason: snapshot.failureReason,
+  };
+}
+
 export function buildTeamConversationMultiLayerMessages(input: {
   childSessions: TeamConversationState['childSessions'];
   handoffs: Iterable<HandoffEntry>;
@@ -82,6 +102,7 @@ export function buildTeamConversationMultiLayerMessages(input: {
     sourceLayer: currentSourceLayer,
     sourceDisplayName: currentSourceDisplayName,
     streamingMessage,
+    ...lifecycleFields(readLifecycle(input.sessionId)),
   });
 
   // soloMode 下不包含子 session，只展示当前角色自身的消息
@@ -100,6 +121,7 @@ export function buildTeamConversationMultiLayerMessages(input: {
         displayName: child.displayName ?? childNode?.displayName ?? null,
         sourceLayer: parentNode?.roleLayer ?? currentLayer,
         sourceDisplayName: parentNode?.displayName ?? currentDisplayName,
+        ...lifecycleFields(readLifecycle(child.id)),
       });
     }
   }

@@ -362,6 +362,29 @@
   background: var(--accent);
 }
 
+/* 已结束但被保留在 tab 条上的终端：6px 状态点（warning 语义色）+ 弱化标签。
+   点本身 `aria-hidden`（状态语义走 label 的 title / aria-label），与「运行中」的
+   accent 规则线区分开 —— 否则已结束的 tab 会被读成还活着。 */
+.terminal-tab__status {
+  flex: 0 0 auto;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--warning);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--warning) 14%, transparent);
+}
+
+.terminal-tab[data-status='closed'] {
+  color: var(--fg-muted);
+}
+
+/* 激活但已结束：顶部 accent 规则线保留（它表示「当前查看」），标签本身退到
+   fg-strong —— accent 文字会被读成「在运行」，与已结束的事实冲突。 */
+.terminal-tab[data-status='closed'][data-active='true'] .terminal-tab__label,
+.terminal-tab[data-status='closed'][data-active='true']:hover .terminal-tab__label {
+  color: var(--fg-strong);
+}
+
 .terminal-tab__label {
   display: block;
   max-width: 160px;

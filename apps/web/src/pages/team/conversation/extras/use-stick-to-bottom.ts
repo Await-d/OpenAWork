@@ -89,5 +89,42 @@ export function useStickToBottom<T extends HTMLElement>(
     };
   }, [enabled, ref, signature]);
 
+  /**
+   * 内容**迟到增长**的兜底：只靠上面两段 rAF 会在真实渲染链路上失手。
+   *
+   * 卡片正文走 `MarkdownMessageContent`，代码块高亮 / 表格 / 图片都是提交之后再
+   * 异步补上的。两段 rAF 量到的是「骨架高度」，`scrollTop` 因此落在一个偏小的
+   * 位置；等内容真正撑高，视口就停在中间——用户看到的是被截断的旧内容，
+   * 表现为「展开卡片看不到最新消息 / 必须手动往下滚」。
+   *
+   * 这里用 MutationObserver 盯住内容变化，在下一帧再贴一次底。它只在
+   * `pinnedRef` 为真（用户没有上滚离开）时才写 `scrollTop`，
+   * 所以不会把正在读历史的用户拽回底部。
+   */
+  useEffect(() => {
+    // 折叠态不滚动：既没有可滚动区，也不该按帧响应 mutation（折叠卡只显示一行，
+    // 但流式期间那一行每个 token 都在变）。
+    if (!enabled) return undefined;
+    const element = ref.current;
+    if (!element) return undefined;
+    if (typeof MutationObserver === 'undefined') return undefined;
+
+    let frame: number | null = null;
+    const observer = new MutationObserver(() => {
+      if (frame !== null) return;
+      frame = requestAnimationFrame(() => {
+        frame = null;
+        if (!pinnedRef.current) return;
+        element.scrollTop = element.scrollHeight;
+      });
+    });
+    observer.observe(element, { childList: true, characterData: true, subtree: true });
+
+    return () => {
+      observer.disconnect();
+      if (frame !== null) cancelAnimationFrame(frame);
+    };
+  }, [enabled, ref]);
+
   return { pinned, pinToBottom };
 }

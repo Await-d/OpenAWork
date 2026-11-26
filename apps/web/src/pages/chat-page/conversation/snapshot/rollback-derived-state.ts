@@ -17,6 +17,7 @@
 
 import type { SubagentNotice } from '@openAwork/shared';
 import type { RollbackReceipt, Session, SessionTask } from '@openAwork/web-client';
+import type { ChatRenderDispatchGroup } from '../../../../components/chat/message/chat-message-group-list.js';
 
 /** 与网关 `tool-sandbox.ts` 的 `TASK_PARENT_TOOL_REQUEST_ID_KEY` 必须一致。 */
 export const TASK_PARENT_TOOL_REQUEST_ID_KEY = 'taskParentToolRequestId';
@@ -45,6 +46,12 @@ export interface RollbackDerivedStateInput {
   > | null;
   childSessions: readonly Session[];
   subagentNotices: readonly SubagentNotice[];
+  /**
+   * 派工锚点卡。与通知同口径：锚点是本回合建单时注入的 synthetic 消息，
+   * 回合被作废后网关会删掉它，但前端做的是**本地裁剪**（不重载快照），
+   * 不清理就会留下指向已删消息的卡片。
+   */
+  dispatchAnchors?: readonly ChatRenderDispatchGroup[];
   sessionTasks: readonly SessionTask[];
 }
 
@@ -54,6 +61,7 @@ export interface RollbackDerivedStateResult {
   removedChildSessionIds: readonly string[];
   sessionTasks: SessionTask[];
   subagentNotices: SubagentNotice[];
+  dispatchAnchors: ChatRenderDispatchGroup[];
 }
 
 /**
@@ -70,6 +78,7 @@ export function resolveRollbackDerivedState(
       removedChildSessionIds: [],
       sessionTasks: [...input.sessionTasks],
       subagentNotices: [...input.subagentNotices],
+      dispatchAnchors: [...(input.dispatchAnchors ?? [])],
     };
   }
 
@@ -103,5 +112,9 @@ export function resolveRollbackDerivedState(
     removedChildSessionIds,
     sessionTasks,
     subagentNotices,
+    // 与通知同一作废窗口：卡片出现在被回退的回合里就说明它属于那次作废的交互。
+    dispatchAnchors: (input.dispatchAnchors ?? []).filter(
+      (anchor) => anchor.createdAt < cutoffTimeMs || anchor.createdAt >= tombstoneAtMs,
+    ),
   };
 }

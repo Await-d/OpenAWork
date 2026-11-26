@@ -23,7 +23,10 @@ export interface ComposerCallbacksOptions {
   stopCapability: string;
   streaming: boolean;
   canStopCurrentSessionStream: boolean;
-  /** 会话占用态；只有 `running` 会被当作「执行权被占用」而降级 Enter 为排队。 */
+  /**
+   * 会话占用态。`running`（执行权被占用）与 `paused`（挂着未消解的待回答 / 待审批）
+   * 都会把裸 Enter 降级为排队：前者硬发会撞单飞锁，后者硬发会撞待交互门禁。
+   */
   remoteSessionBusyState: 'running' | 'paused' | null;
   stopActiveMessage: () => void;
   enqueueComposerMessage: () => Promise<boolean>;
@@ -224,11 +227,15 @@ export function useComposerCallbacks(opts: ComposerCallbacksOptions): ComposerCa
     // 带修饰键的 Enter（如 Cmd/Ctrl+Enter）由输入框层处理为「追加排队」，
     // 这里不拦截，避免被降级成普通发送。
     //
-    // 只有 `running` 才把 Enter 降级为排队。`paused` 时网关并不持有单飞锁，按普通
-    // 发送处理即可；否则用户在等待审批时敲 Enter 只会静默入队，看起来像「发不出去」。
+    // 两种「占用」都必须把 Enter 降级为排队，缺一不可：
+    // - `running`：网关持有单飞锁，硬发必被拒成 SESSION_ALREADY_RUNNING；
+    // - `paused`：会话挂着未消解的待回答 / 待审批，硬发会撞 SESSION_PENDING_INTERACTION；
+    //   更要紧的是那条提问卡会继续亮着（界面仍说「在等你回答」），而新一轮已经跑起来——
+    //   这正是「没等用户回答就继续往下执行」的观感来源。用户此刻敲的文字应当排进待发
+    //   队列，等交互消解（或本轮结束）后由 drain 自动发出。
     const isPlainEnter = e.key === 'Enter' && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey;
     if (
-      (streaming || canStopCurrentSessionStream || remoteSessionBusyState === 'running') &&
+      (streaming || canStopCurrentSessionStream || remoteSessionBusyState !== null) &&
       isPlainEnter
     ) {
       e.preventDefault();

@@ -28,9 +28,10 @@ export function QueuedSendBubbles({ items }: { items: QueuedComposerPreview[] })
   return (
     <div data-testid="chat-queued-send-bubbles" style={PANEL_STYLE}>
       <div style={HINT_STYLE}>
-        {items.length === 1
-          ? '已收到 1 条待发消息，将在当前回复结束后发送'
-          : `已收到 ${items.length} 条待发消息，将在当前回复结束后依次发送`}
+        {buildQueueHint(
+          items.length,
+          items.filter((item) => item.deliveryMode === 'steering').length,
+        )}
       </div>
       {items.map((item) => (
         <QueuedSendBubble key={item.id} item={item} />
@@ -39,13 +40,34 @@ export function QueuedSendBubbles({ items }: { items: QueuedComposerPreview[] })
   );
 }
 
+/**
+ * 尾部气泡的说明文案。
+ *
+ * 三种情况必须分开说：全部排队（等整轮结束）、全部「立刻发送」（等当前步骤结束）、
+ * 混合。写成一个函数而不是嵌套三元，是因为文案里同时含「总数」与「立刻发送条数」，
+ * 嵌套三元很快就会出现两句话各自取错变量的情况。
+ */
+function buildQueueHint(total: number, steering: number): string {
+  if (steering === 0) {
+    return total === 1
+      ? '已收到 1 条待发消息，将在当前回复结束后发送'
+      : `已收到 ${total} 条待发消息，将在当前回复结束后依次发送`;
+  }
+  if (steering === total) {
+    return total === 1
+      ? '这条消息已设为立刻发送，将在当前步骤结束后发出'
+      : `${total} 条消息已设为立刻发送，将在当前步骤结束后依次发出`;
+  }
+  return `已收到 ${total} 条待发消息，其中 ${steering} 条将在当前步骤结束后立刻发出`;
+}
+
 function QueuedSendBubble({ item }: { item: QueuedComposerPreview }) {
   const text = item.text.trim();
 
   return (
     <div style={BUBBLE_STYLE}>
       <div style={META_ROW_STYLE}>
-        <span style={BADGE_STYLE}>待发</span>
+        <span style={BADGE_STYLE}>{item.deliveryMode === 'steering' ? '立刻发送' : '待发'}</span>
         {item.attachmentCount > 0 ? (
           <span style={META_TEXT_STYLE}>
             {formatQueuedAttachmentCountLabel(item.attachmentCount)}

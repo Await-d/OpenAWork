@@ -227,6 +227,25 @@ export async function closeTerminal(params: CloseTerminalParams): Promise<{ ok: 
   );
 }
 
+export interface RestartSessionTerminalParams extends CloseTerminalParams {}
+
+/**
+ * 原地重启一个**已结束**的持久终端（同一 terminalId）。
+ *
+ * 网关会拒绝仍在运行的终端（409），也会拒绝一次性命令 / tmux / SSH 通道；
+ * 成功后该行状态回到 `running`，退出前的回放缓冲继续保留。
+ */
+export async function restartSessionTerminal(
+  params: RestartSessionTerminalParams,
+): Promise<{ terminal: SessionTerminalView }> {
+  return createSessionTerminalsClient(params.gatewayUrl).restart(
+    params.token,
+    params.sessionId,
+    params.terminalId,
+    { signal: params.signal },
+  );
+}
+
 /**
  * Lifecycle of the per-terminal SSE connection. `reconnecting` is
  * surfaced by the native EventSource retry path (server restart, network

@@ -182,7 +182,18 @@ describe('真实工具卡文件变更结果', () => {
       <ToolOutputPreview
         toolName="mcp__lsp__rename"
         output={{
-          content: [{ type: 'text', text: JSON.stringify({ ...output, truncated: true }) }],
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                success: true,
+                // 截断标记必须落在快照文本里：解析层只认 `…[truncated, N chars omitted]`
+                // 文本标记（见 `readTruncation`）；信封层的布尔 `truncated` 不参与判定，
+                // 因为真实瘦身产物就是前者（`slimMessagesForRecovery` 裁剪后留标记）。
+                files: [{ ...output.files[0], before: `${before}…[truncated, 400 chars omitted]` }],
+              }),
+            },
+          ],
         }}
       />,
     );

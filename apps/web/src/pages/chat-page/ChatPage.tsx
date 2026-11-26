@@ -1,8 +1,9 @@
 import { SubagentProgressProvider } from '../../components/chat/subagent-progress.js';
 import type { InputImageContent, SubagentNotice, WorkflowRuntimeState } from '@openAwork/shared';
 import type { AttachmentItem } from '@openAwork/shared-ui';
-import type { Session, SessionTask } from '@openAwork/web-client';
+import type { Session, SessionRunQueueState, SessionTask } from '@openAwork/web-client';
 import {
+  createDispatchesClient,
   createQuestionsClient,
   createSessionsClient,
   createSshClient,
@@ -107,6 +108,8 @@ import { useBackgroundTaskPanel } from './panels/use-background-task-panel.js';
 
 import { applyContextWindowOverride } from '../../components/conversation-runtime/messages/context-usage.js';
 import { collectSubagentNotices } from '../../components/conversation-runtime/messages/subagent-notices.js';
+import { subscribeStartDispatch } from '../../utils/session/dispatch-events.js';
+import type { ChatRenderDispatchGroup } from '../../components/chat/message/chat-message-group-list.js';
 
 import { type SessionTodoItem } from '../../components/conversation-runtime/session/session-runtime.js';
 
@@ -123,6 +126,7 @@ import {
   UserHistoryJumpList,
 } from './history/user-history-jump-list.js';
 import {
+  isAssistantReplyMessage,
   MENTION_SEARCH_LIMIT,
   reconcileSnapshotChatMessages,
   type WorkspaceFileMentionItem,
@@ -176,7 +180,7 @@ import {
 import { useSessionSidebarRunState } from './conversation/snapshot/use-session-sidebar-run-state.js';
 import { useSessionSnapshotLoader } from './conversation/snapshot/use-session-snapshot-loader.js';
 import { useSessionHistoryLoader } from './conversation/snapshot/use-session-history-loader.js';
-import { useStaleRunningResync } from './conversation/snapshot/use-stale-running-resync.js';
+import { useStaleRunningResync } from '../../components/conversation-runtime/session/use-stale-running-resync.js';
 
 import { useStreamAttachRetry } from '../../components/conversation-runtime/attach/use-stream-attach-retry.js';
 import { normalizeChatThinkingState } from './conversation/settings/resolve-chat-thinking-request.js';
@@ -206,6 +210,7 @@ import { useFusionChatLayout } from './layout/use-fusion-chat-layout.js';
 import { useFusionDockedPanelViewport } from './layout/use-fusion-docked-panel-viewport.js';
 import { useMobileViewport } from './layout/use-mobile-viewport.js';
 import { resolveClassicConversationLayoutState } from './layout/conversation-layout-state.js';
+import { resolveTerminalsSyncEnabled } from './layout/terminal-sync-visibility.js';
 import { FusionMobileBottomPanel } from './panels/FusionMobileBottomPanel.js';
 import { useFusionWorkspaceBrowserSurface } from './panels/use-fusion-workspace-browser-surface.js';
 import { useOpenFusionBrowserPreview } from './hooks/use-fusion-browser-preview.js';
@@ -246,6 +251,43 @@ async function runProviderCatalogRefreshOnce(ctx: {
 
 // 会话级挡位的叠加逻辑已下沉到 `conversation-runtime/messages/context-usage.ts`
 // 的 `applyContextWindowOverride`（chat / team 共用同一份，避免口径分叉）。
+
+/**
+ * 从对话里发起一次派工。
+ *
+ * 必须留在模块级：函数内含 `try/catch`，写进组件会让整个 ChatPage 退出
+ * React Compiler 优化（`try` 内的条件分支属编译器能力缺口）。
+ *
+ * `originSessionId` 是本函数存在的意义：建单成功后网关会往该会话注入一条锚点
+ * 消息，计划卡因此出现在**当前对话**里，而不是只能去总览页看。
+ */
+async function runStartDispatchOnce(ctx: {
+  gatewayUrl: string;
+  token: string | null;
+  sessionId: string | null;
+  request: string;
+  onSettled: (message: string, tone: 'success' | 'error') => void;
+}): Promise<void> {
+  if (!ctx.token || !ctx.sessionId) {
+    ctx.onSettled('先在某个会话里发起派工。', 'error');
+    return;
+  }
+  const request = ctx.request.trim();
+  if (request.length === 0) {
+    ctx.onSettled('先在输入框里写下要派工的需求。', 'error');
+    return;
+  }
+  try {
+    const detail = await createDispatchesClient(ctx.gatewayUrl).createDraft(ctx.token, {
+      request,
+      excerpt: '',
+      originSessionId: ctx.sessionId,
+    });
+    ctx.onSettled(`已拆成 ${detail.draftItems.length} 件事，确认后开始并行执行。`, 'success');
+  } catch (error) {
+    ctx.onSettled(error instanceof Error ? error.message : '派工创建失败。', 'error');
+  }
+}
 
 export default function ChatPage() {
   const routeParams = useParams<{ sessionId: string }>();
@@ -299,6 +341,7 @@ export default function ChatPage() {
     isCurrentSessionRequest,
     isCurrentSessionView,
     isSessionLoading,
+    isSnapshotSyncPending,
     lastAnchorMessageIdRef,
     lastAttachAttemptTimestampRef,
     lastParentTaskSyncMarkerRef,
@@ -315,6 +358,7 @@ export default function ChatPage() {
     pendingPermissions,
     pendingQuestions,
     pendingSessionNormalizeTimeoutRef,
+    pendingSnapshotNewMessageCount,
     pendingStreamRevealFrameRef,
     permissionMode,
     previousRouteSessionIdRef,
@@ -350,6 +394,7 @@ export default function ChatPage() {
     setHasPendingFollowContent,
     setInput,
     setIsSessionLoading,
+    setIsSnapshotSyncPending,
     setLatestUpstreamSummary,
     setManualAgentId,
     setMessageRatings,
@@ -358,6 +403,7 @@ export default function ChatPage() {
     setPendingMessageScroll,
     setPendingPermissions,
     setPendingQuestions,
+    setPendingSnapshotNewMessageCount,
     setPermissionMode,
     setProviders,
     setProvidersRefreshing,
@@ -442,6 +488,13 @@ export default function ChatPage() {
    * 插入消息群组之间（`ChatRenderGroup` 的 `subagent-notice` 变体）。
    */
   const [subagentNotices, setSubagentNotices] = useState<SubagentNotice[]>([]);
+  /**
+   * 派工锚点卡群组。
+   *
+   * 与 `subagentNotices` 并列：两者都是从前端**原始消息行**派生、无法从
+   * `ChatMessage[]` 重建的叠加层（synthetic 行在归一化时被丢弃）。
+   */
+  const [dispatchAnchors, setDispatchAnchors] = useState<ChatRenderDispatchGroup[]>([]);
   const [sessionTodos, setSessionTodos] = useState<SessionTodoItem[]>([]);
   // 待办控制器：在 ChatPage 创建一份，让 ChatTopBar 内嵌 todo slot 与
   // SessionConversationView 内的浮层共享展开状态、避免双份 state。
@@ -818,10 +871,31 @@ export default function ChatPage() {
     messageCount: messages.length,
     token,
   });
+  /**
+   * 终端列表是**轮询接口**（`GET /sessions/:id/terminals?limit=50`，活跃 10s / 空闲 20s）。
+   * 消费它的面板（底部终端抽屉、右栏终端 / 后台任务、fusion 停靠侧栏的 background）
+   * 绝大多数会话都不会打开，因此只在它们**确实可见**时才拉取与轮询；隐藏期间只靠
+   * chat 流的 `terminal_*` 事件驱动本地状态，顶栏 chip 的运行中计数照样实时。
+   * 判定口径收在 `resolveTerminalsSyncEnabled`（唯一裁决处）。
+   */
+  const terminalsSyncEnabled = resolveTerminalsSyncEnabled({
+    terminalPanelOpened,
+    isFusionLayout,
+    reviewPanelOpened,
+    canDockSidePanel: canDockFusionSidePanel,
+    isNarrowViewport,
+    editorMode,
+    editorFullScreen,
+    hasSession: currentSessionId !== null,
+    sidePanelActiveTab,
+    rightOpen,
+    rightTab,
+  });
   const sessionTerminals = useSessionTerminals({
     currentSessionId,
     gatewayUrl,
     token,
+    syncEnabled: terminalsSyncEnabled,
   });
   /**
    * 「后台任务」面板模型：把当前会话的子代理任务与终端行归一为统一列表
@@ -1038,6 +1112,30 @@ export default function ChatPage() {
     setLastChatPath(location.pathname);
   }, [location.pathname, setLastChatPath]);
 
+  /**
+   * `/dispatch` 快捷项 → 用输入框当前内容建单，并锚定到当前会话。
+   *
+   * 请求文本通过 ref 读，而不是放进 effect 依赖：输入框每敲一个字都会变，
+   * 进了依赖就是每键重绑一次监听，收益为零。
+   */
+  const dispatchRequestRef = useRef('');
+  useEffect(() => {
+    writeRefCurrent(dispatchRequestRef, input);
+  }, [input]);
+  useEffect(
+    () =>
+      subscribeStartDispatch(() => {
+        void runStartDispatchOnce({
+          gatewayUrl,
+          token,
+          sessionId: currentSessionId,
+          request: dispatchRequestRef.current,
+          onSettled: (message, tone) => toast(message, tone, 3200),
+        });
+      }),
+    [currentSessionId, gatewayUrl, token],
+  );
+
   // 预览宿主（EditorBrowserWorkspace / BuiltInBrowser）是 keep-alive 的，切会话只切
   // hidden 不卸载。视图状态若也不回收，旧会话的页面就会永久停在面板上且无法关闭。
   // 用 ref 守卫只回收「真实切换」的那一次：首屏挂载（刷新后恢复上次预览）不动。
@@ -1125,13 +1223,12 @@ export default function ChatPage() {
     //
     // 「从会话 A 切到新会话 B 并立刻发第一条消息」这条路径上，`setCurrentSessionId(B)`
     // 与 `client.stream(B)` 落在同一个 microtask 里，而 React 的 passive effect 是
-    // macrotask——于是 `stream()` 先建立、`closeTransports()` 后执行，会把刚开的流
-    // 当场掐断（`activeRequestRef` / `streaming` 都不回滚），表现为「新建 / 分支会话
-    // 丢消息 + 一直转圈」。此时在途传输的 sessionId 已经是 B，不能关。
-    if (client.getActiveStreamSessionId() !== previousSessionId) {
-      return;
-    }
-    client.closeTransports();
+    // macrotask——于是 `stream()` 先建立、收尾动作后执行，会把刚开的流当场掐断
+    // （`activeRequestRef` / `streaming` 都不回滚），表现为「新建 / 分支会话丢消息 +
+    // 一直转圈」。作用域化收尾在 client 内部按 `activeRequestRef`（同步真相）判归属，
+    // 传输已属于别的会话时不动手；这里不再叠一层读 React state 的守卫（那层会比
+    // `stream()` 的同步写入晚一帧，正是它挡不住这条竞态）。
+    client.closeTransports({ onlySessionId: previousSessionId });
   }, [client, currentSessionId]);
   const taskToolRuntimeLookup = useMemo(
     () => buildTaskToolRuntimeLookup(childSessions, sessionTasks),
@@ -1188,7 +1285,7 @@ export default function ChatPage() {
   });
   const userHistoryJumpItems = useMemo(() => buildUserHistoryJumpItems(messages), [messages]);
   /**
-   * Latest non-streaming assistant message id. `CollapsibleAssistantContent`
+   * Latest non-streaming assistant **reply** id. `CollapsibleAssistantContent`
    * skips its auto-fold for this exact message so the most recent reply
    * stays fully visible — long replies usually carry the answer to the
    * just-asked question and folding them hides the punchline. Older long
@@ -1197,13 +1294,18 @@ export default function ChatPage() {
    * Streaming messages are skipped because their fold wrapper is already
    * disabled (the streaming branch in AssistantRichContentBody bypasses
    * CollapsibleAssistantContent entirely).
+   *
+   * Assistant 事件卡（权限 / 工具结果 / 压缩 / 审计）同样必须跳过：它们不是回复正文，
+   * 一旦夺走「最新」名额，真正的回复就会被折叠成历史样式，高度骤降后浏览器把
+   * `scrollTop` 钳上去 → 视口停在历史位置、自动跟随被挂起（「结束后跳到历史」）。
+   * 判定单一来源：`isAssistantReplyMessage`。
    */
   const latestAssistantMessageId = useMemo(() => {
     for (let i = messages.length - 1; i >= 0; i -= 1) {
       const m = messages[i];
       if (!m) continue;
-      if (m.role !== 'assistant') continue;
       if (m.status === 'streaming') continue;
+      if (!isAssistantReplyMessage(m)) continue;
       return m.id;
     }
     return null;
@@ -1405,6 +1507,12 @@ export default function ChatPage() {
     markSessionMetadataDirty();
   }, [markSessionMetadataDirty, sessionId, sessionModesHydrated]);
 
+  // agent 回合的执行槽位排队状态（`/status` 的 `runQueue`）。
+  // 由 `useSessionSnapshotLoader` 的 3s 轻量轮询写入，只驱动 composer 上方的
+  // `SessionRunQueueBar`。不往 `chat-stream-state` 加：那是一条 40+ 字段的解构链，
+  // 为一个纯提示项改四层属于过度侵入。
+  const [sessionRunQueue, setSessionRunQueue] = useState<SessionRunQueueState | null>(null);
+
   const { loadSessionRuntimeSnapshot, syncRecoveredStreamSnapshot, loadCurrentSessionSnapshot } =
     useSessionSnapshotLoader(
       gatewayUrl,
@@ -1422,11 +1530,13 @@ export default function ChatPage() {
         setPendingPermissions,
         setPendingQuestions,
         setSessionStateStatus,
+        setSessionRunQueue,
         setRecoveryActiveStream,
         setLatestUpstreamSummary,
         setRecoveredStreamSnapshot,
         setIsSessionSnapshotReady,
         setSubagentNotices,
+        setDispatchAnchors,
       },
     );
 
@@ -1440,6 +1550,7 @@ export default function ChatPage() {
     isCurrentSessionView,
     setMessages,
     setSubagentNotices,
+    setDispatchAnchors,
     setServerTotalTurnCount,
   });
   const ensureMessageVisible = useEnsureMessageVisible({
@@ -1692,6 +1803,7 @@ export default function ChatPage() {
       forceFollowToLatest,
       gatewayUrl,
       isCurrentSessionView,
+      isFollowEngaged,
       lastPersistedSessionMetadataSnapshotRef,
       latestUpstreamSummary,
       messagesRef,
@@ -1718,12 +1830,14 @@ export default function ChatPage() {
       setCurrentSessionId,
       setDialogueMode,
       setIsSessionLoading,
+      setIsSnapshotSyncPending,
       setIsSessionSnapshotReady,
       setManualAgentId,
       setMessageRatings,
       setMessages,
       setPendingPermissions,
       setPendingQuestions,
+      setPendingSnapshotNewMessageCount,
       setPermissionMode,
       setReasoningEffort,
       setContextWindowOverride: setSessionContextWindowOverride,
@@ -1809,17 +1923,25 @@ export default function ChatPage() {
     token,
   });
 
-  // 「running 但持续无活跃流」检测与恢复入口（"批准后卡住"的客户端兜底）：
+  // 「状态疑似卡住但无活跃流」检测与恢复入口（"批准后卡住"的客户端兜底）：
   // 网关侧 resume 早期失败若未把会话状态收敛回 idle，会话会永远停在 running 却
   // 没有活跃流——attach 重试全部落空、发送键被无限禁用。超过阈值后状态条展示
   // 「重新同步」：stop-active 权威收敛（无活跃流时是纯状态修复，语义安全）+
   // 刷新本地快照。
   //
+  // 覆盖两种形态：① running 且无活跃流（应为 idle）；② paused 且会话级待办为 0
+  // （交互已在别端 / 自动裁决消化，但 state_status 仍是 paused——这种形态下会话
+  // 既不会自己收敛，也不会被 attach 逻辑修正）。**paused + 有待办**是正常等待态，
+  // 由 useStaleRunningResync 的 pendingInteractionCount 排除，不会亮按钮。
+  //
   // 已知取舍：stop-active 的既有语义是「整会话停止」——会连带作废该会话全部
-  // 待审批 / 待回答。只有「running + 无活跃流持续 60s+」这一矛盾形态（网关正确
-  // 时应为 paused）才会亮按钮，此时那些待办本就卡在不可操作的界面上；网关修复
-  // （stream-runtime.ts 的 convergeSessionStateAfterFailedResume）上线后该形态
-  // 不再产生，此处仅纵深防御。
+  // 待审批 / 待回答。形态 ① 下那些待办本就卡在不可操作的界面上；形态 ② 下会话级
+  // 待办已为 0，无可作废对象。网关修复（stream-runtime.ts 的
+  // convergeSessionStateAfterFailedResume、session-runtime-state.ts 的
+  // reconcileSessionStateStatus）上线后这两种形态都不再产生，此处仅纵深防御。
+  // 另注：/status 的待办列表只取 `status = 'pending'`，而后端 paused 判定把
+  // `deciding` 也算未处理——差异只存在于毫秒级裁决窗口与「僵尸 deciding」，
+  // 后者恰好需要这个兜底来清理。
   const handleStaleRunningResync = useCallback(async () => {
     if (!currentSessionId || !token) {
       return;
@@ -1837,6 +1959,9 @@ export default function ChatPage() {
     hasActiveStream: recoveryActiveStream !== null,
     isPageActive,
     onResync: handleStaleRunningResync,
+    // 会话级待办数：paused + 有待办是「等待审批 / 等待回答」的正常态，不能亮恢复入口；
+    // paused + 待办为 0 只可能是状态残留（交互已在别端 / 自动裁决消化），需要兜底。
+    pendingInteractionCount: pendingPermissions.length + pendingQuestions.length,
     sessionId: currentSessionId,
     status: remoteSessionBusyState,
   });
@@ -1893,6 +2018,14 @@ export default function ChatPage() {
     messagesLength: messages.length,
     sessionRestoredFromCacheRef,
   });
+
+  // 「N 条新消息」入口的收口：用户回到列表底部（跟随恢复）后清零。
+  // 只在 `showScrollToBottom` 转 false 时清：它由滚动管理器按「是否离开底部」裁决，
+  // 比在点击回调里清更可靠——用户也可能是自己滚回去的。
+  useEffect(() => {
+    if (showScrollToBottom) return;
+    setPendingSnapshotNewMessageCount((previous) => (previous === 0 ? previous : 0));
+  }, [showScrollToBottom, setPendingSnapshotNewMessageCount]);
 
   const {
     handleCopyMessage,
@@ -2310,6 +2443,8 @@ export default function ChatPage() {
     setSessionTasks,
     setSubagentNotices,
     subagentNotices,
+    setDispatchAnchors,
+    dispatchAnchors,
   });
 
   const { handleRetryInCurrentSession, handleEditResendInCurrentSession, handleRetryInNewSession } =
@@ -2773,6 +2908,7 @@ export default function ChatPage() {
     // 并让音视频引用静默降级为文件卡片。
     sessionId: currentSessionId,
     subagentNotices,
+    dispatchAnchors,
     pendingPermissions,
     modelPrices,
     activeProviderId: effectiveProviderId,
@@ -3102,6 +3238,7 @@ export default function ChatPage() {
     onDismissStreamError: () => setStreamError(null),
     onRetryStreamError: handleRetryLastFailedTurn,
     streamRetryProgress: attachRetryProgress,
+    sessionRunQueue,
     checkpointCount: compactions.length,
     pendingQuestionsCount: pendingQuestions.length,
     stopCapability,
@@ -3117,6 +3254,8 @@ export default function ChatPage() {
     onScroll: handleScroll,
     showScrollToBottom,
     hasPendingFollowContent,
+    snapshotSyncPending: isSnapshotSyncPending,
+    pendingSnapshotNewMessageCount,
     onScrollToBottom: (behavior, target) => scrollToBottom(behavior, target),
     editorMode,
     sessionTodos,

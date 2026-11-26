@@ -20,8 +20,10 @@ import {
 } from '../../utils/session/session-grouping.js';
 import { resolveNewSessionWorkspace } from '../../utils/session/new-session-workspace.js';
 import {
+  subscribeSessionCreated,
   subscribeSessionListRefresh,
   subscribeSessionRunState,
+  type SessionCreatedSummary,
   type SessionRunState,
 } from '../../utils/session/session-list-events.js';
 import {
@@ -117,7 +119,13 @@ const SESSION_LIST_TRANSIENT_FAILURE_MAX_ELAPSED_MS = 5_000;
  */
 type SessionListSnapshot = Awaited<ReturnType<SessionsClient['list']>>;
 
-const inFlightSessionLists = new Map<string, Promise<SessionListSnapshot>>();
+interface InFlightSessionList {
+  promise: Promise<SessionListSnapshot>;
+  /** 该请求真正发出的时刻（`performance.now()`，同页面内单调）。 */
+  startedAtMs: number;
+}
+
+const inFlightSessionLists = new Map<string, InFlightSessionList>();
 
 function resolveSessionListRequestKey(
   gatewayUrl: string,
@@ -140,19 +148,33 @@ function resolveSessionListRequestKey(
 function loadSessionListSingleFlight(
   key: string,
   load: () => Promise<SessionListSnapshot>,
+  options?: { minStartedAtMs?: number },
 ): Promise<SessionListSnapshot> {
   const existing = inFlightSessionLists.get(key);
-  if (existing) {
-    return existing;
+  // 只有「在本次请求意图之后才发出」的在途请求才能被复用。
+  //
+  // 合并同参在途请求的本意是「多个实例同时刷新只发一次 HTTP」，这些请求
+  // 天然是同一次刷新意图的产物，彼此可互换。但写入（新建 / 删除 / 重命名）
+  // 之后的刷新**不能**并入一条在写入之前就发出的请求 —— 那条请求读到的
+  // 是旧快照，合并它等于把「刚创建但列表里没有」的窗口从一次往返延长到
+  // 下一次兜底刷新（用户看到的正是「发出首条消息后侧栏里没有这个会话」）。
+  const minStartedAtMs = options?.minStartedAtMs ?? 0;
+  if (existing && existing.startedAtMs >= minStartedAtMs) {
+    return existing.promise;
   }
 
-  const pending = load().finally(() => {
-    if (inFlightSessionLists.get(key) === pending) {
+  const startedAtMs = performance.now();
+  const entry: InFlightSessionList = {
+    startedAtMs,
+    promise: load(),
+  };
+  entry.promise = entry.promise.finally(() => {
+    if (inFlightSessionLists.get(key) === entry) {
       inFlightSessionLists.delete(key);
     }
   });
-  inFlightSessionLists.set(key, pending);
-  return pending;
+  inFlightSessionLists.set(key, entry);
+  return entry.promise;
 }
 
 /**
@@ -358,7 +380,7 @@ export function useSessions() {
   }, [parentSessionCacheScope]);
 
   const fetchSessions = useCallback(
-    async (options?: { silent?: boolean }) => {
+    async (options?: { silent?: boolean; minSnapshotAtMs?: number }) => {
       if (!accessToken) {
         setIsLoadingSessions(false);
         return;
@@ -397,6 +419,10 @@ export function useSessions() {
           const listedSessions = (await loadSessionListSingleFlight(
             resolveSessionListRequestKey(gatewayUrl, token, listOptions),
             () => createSessionsClient(gatewayUrl).list(token, listOptions),
+            // 刷新语义要求快照不早于本次刷新意图：见单飞函数里的注释。
+            options?.minSnapshotAtMs === undefined
+              ? {}
+              : { minStartedAtMs: options.minSnapshotAtMs },
           )) as unknown as Session[];
           const hydratedSessions = await hydrateMissingParentSessions(
             listedSessions,
@@ -743,8 +769,26 @@ export function useSessions() {
   }, [fetchSessions]);
 
   useEffect(() => {
-    return subscribeSessionListRefresh(() => fetchSessions({ silent: true }));
+    return subscribeSessionListRefresh(({ requestedAtMs }) =>
+      fetchSessions({ silent: true, minSnapshotAtMs: requestedAtMs }),
+    );
   }, [fetchSessions]);
+
+  /**
+   * 新建会话的本地即时插入。
+   *
+   * 侧栏「发出首条消息后要等几秒才出现这个会话」的根源是只靠 `GET /sessions`
+   * 回包（库大时列表要对每条会话做 runtime reconcile，单次往返可达数秒）。
+   * 创建接口成功即说明会话已落库，本地先插一条摘要，界面零延迟；随后的
+   * 权威刷新照常进行，并用服务端数据覆盖这一条。
+   */
+  useEffect(() => {
+    return subscribeSessionCreated((created) => {
+      setSessions((previous) =>
+        mergeCreatedSession(previous, created, runStateOverridesRef.current),
+      );
+    });
+  }, []);
 
   useEffect(() => {
     return subscribeSessionRunState((sessionId, state) => {
@@ -964,6 +1008,38 @@ function applySessionRunStateOverrides(
   });
 
   return hasChanges ? nextSessions : sessions;
+}
+
+/**
+ * 把「本地刚刚创建成功」的会话摘要并入列表，让他立即出现在侧栏。
+ *
+ * 只在本地还没有这条时插入（已存在则保持服务端数据，避免把刚回的标题 / 状态
+ * 覆盖回本地值）。`updated_at` 缺省取本地此刻的 UTC ISO，与服务端 `datetime('now')`
+ * 落库的时间同语义，保证它在「按最近更新排序」里排首位。
+ *
+ * 工作区路径过滤（`sessionListPathFilterEnabled`）开启时这里不做二次判定：
+ * 新建会话的工作区是从当前视图继承的（见 `resolveNewSessionWorkspace`），
+ * 在本地重现一套包含 descendants / ssh 维度的过滤只会把语义分叉成两份；
+ * 紧接着的权威刷新会把它收敛到正确结果。
+ */
+function mergeCreatedSession(
+  previous: Session[],
+  created: SessionCreatedSummary,
+  runStateOverrides: Map<string, SessionRunState>,
+): Session[] {
+  if (previous.some((session) => session.id === created.id)) {
+    return previous;
+  }
+
+  const createdSession: Session = {
+    id: created.id,
+    title: created.title ?? null,
+    updated_at: created.updated_at ?? new Date().toISOString(),
+    state_status: created.state_status ?? 'idle',
+    ...(created.metadata_json ? { metadata_json: created.metadata_json } : {}),
+  };
+
+  return applySessionRunStateOverrides([createdSession, ...previous], runStateOverrides);
 }
 
 /**

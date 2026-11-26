@@ -96,13 +96,22 @@ vi.mock('../../../routes/preloadable-route-modules.js', () => ({
   preloadRouteModuleByPath: fusionSidebarMocks.preloadRouteModuleByPath,
 }));
 
+/**
+ * 测试会话的「最后活跃时间」。
+ *
+ * 必须取当前时刻：侧栏默认只渲染昨天到今天活跃过的会话，写死的历史日期会让
+ * 会话行被收进「显示更早的会话」按钮后面。整份 fixture 共用同一个时间值，
+ * 使同一分组内的时间排序退化回稳定的标题排序（与原固定字面量的行为一致）。
+ */
+const FIXTURE_UPDATED_AT = new Date().toISOString();
+
 function createSession(id: string, title: string, workspacePath: string): Session {
   return {
     id,
     metadata_json: JSON.stringify({ workingDirectory: workspacePath }),
     state_status: 'idle',
     title,
-    updated_at: '2026-07-07T08:00:00.000Z',
+    updated_at: FIXTURE_UPDATED_AT,
   };
 }
 

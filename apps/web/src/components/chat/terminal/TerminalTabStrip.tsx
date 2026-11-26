@@ -17,6 +17,7 @@ import {
 } from 'react';
 import { isImeComposingKeyboardEvent } from '@openAwork/shared-ui';
 import type { SessionTerminalView } from '../../conversation-runtime/terminals/terminals-api.js';
+import { useHorizontalWheelScroll } from '../../../hooks/use-horizontal-wheel-scroll.js';
 import { CloseIcon } from './TerminalIcons.js';
 
 /**
@@ -54,6 +55,20 @@ export function terminalTabLabel(
   }
   return `终端 ${index + 1}`;
 }
+
+/**
+ * 已结束、但仍留在 tab 条上的状态（与 `QuickTerminalPanel` 的保留集合同源）。
+ *
+ * 为什么需要视觉标识：这些条目是被**刻意保留**下来供「原地重启」的，但 shell 已经
+ * 不在，用户敲键盘不会有任何反应。只靠内容区的「[终端已结束]」提示太晚 —— 必须在
+ * tab 上一眼可辨，否则会被读成「终端卡住了」。
+ */
+const CLOSED_TAB_STATUSES: ReadonlySet<string> = new Set([
+  'exited',
+  'timeout',
+  'spawn_error',
+  'stale',
+]);
 
 /**
  * T-12 tab 拖拽绑定（由 `TerminalPane` 注入）。
@@ -123,6 +138,9 @@ export function TerminalTabStrip({
   onClose,
 }: TerminalTabStripProps) {
   const renameInputRef = useRef<HTMLInputElement | null>(null);
+  // tab 条是单行横向滚动容器：终端一多就只剩横向滚动条，而鼠标滚轮只产生纵向增量，
+  // 不接管的话用户只能去拖那条 35px 高、细到几乎点不中的滚动条。
+  const { attachRef: attachTabListRef } = useHorizontalWheelScroll<HTMLDivElement>();
 
   useEffect(() => {
     if (renamingId === null) return;
@@ -135,6 +153,7 @@ export function TerminalTabStrip({
   return (
     <div
       className="terminal-tab-strip__list"
+      ref={attachTabListRef}
       data-testid="terminal-tab-strip"
       data-pane-id={paneId}
       data-drop-strip={drag?.dropOnStrip ? 'true' : undefined}
@@ -146,11 +165,13 @@ export function TerminalTabStrip({
           const isActive = term.terminalId === activeId;
           const label = terminalTabLabel(term, index, terminalTitles?.get(term.terminalId));
           const isRenaming = renamingId === term.terminalId;
+          const isClosed = CLOSED_TAB_STATUSES.has(term.status);
           return (
             <div
               key={term.terminalId}
               className="terminal-tab"
               data-active={isActive ? 'true' : 'false'}
+              data-status={isClosed ? 'closed' : undefined}
               data-testid={`terminal-tab-${term.terminalId}`}
               data-terminal-id={term.terminalId}
               data-dragging={drag?.draggingTerminalId === term.terminalId ? 'true' : undefined}
@@ -214,6 +235,13 @@ export function TerminalTabStrip({
                     }
               }
             >
+              {isClosed ? (
+                <span
+                  className="terminal-tab__status"
+                  data-testid={`terminal-tab-status-${term.terminalId}`}
+                  aria-hidden="true"
+                />
+              ) : null}
               {isRenaming ? (
                 <input
                   ref={renameInputRef}
@@ -236,7 +264,10 @@ export function TerminalTabStrip({
                   type="button"
                   className="terminal-tab__label"
                   aria-current={isActive ? 'true' : undefined}
-                  title={`${term.command} · ${term.cwd}\n双击重命名 · 拖拽可移动 / 拆分`}
+                  aria-label={isClosed ? `${label}（已结束，可重启）` : undefined}
+                  title={`${term.command} · ${term.cwd}\n${
+                    isClosed ? '已结束（可重启）· ' : ''
+                  }双击重命名 · 拖拽可移动 / 拆分`}
                 >
                   {label}
                 </button>

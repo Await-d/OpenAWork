@@ -73,6 +73,7 @@ function makeActions(): TerminalPaneActions {
     clearTerminal: vi.fn(),
     setRatio: vi.fn(),
     moveTerminalByDrop: vi.fn(),
+    restartTerminal: vi.fn(),
   };
 }
 
@@ -128,6 +129,7 @@ function renderSplit(props: HarnessProps) {
             onWriteError: vi.fn(),
             terminalTitles,
             onTerminalTitleChange: vi.fn(),
+            restartToken: () => 0,
           },
           actions,
         } satisfies TerminalLayoutContextValue

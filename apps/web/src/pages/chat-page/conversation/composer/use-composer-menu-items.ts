@@ -9,6 +9,7 @@ import {
   type MentionItem,
 } from '../../../../components/conversation-runtime/messages/support.js';
 import { buildComposerSlashItems } from './composer-slash-items.js';
+import { requestStartDispatch } from '../../../../utils/session/dispatch-events.js';
 
 export interface ComposerMenuItemsDeps {
   composerMenu: ComposerMenuState;
@@ -37,6 +38,20 @@ export function useComposerMenuItems(deps: ComposerMenuItemsDeps): ComposerMenuI
 
     // Add client-side utility commands
     const clientItems: SlashCommandItem[] = [
+      {
+        id: 'client:dispatch',
+        kind: 'slash',
+        source: 'command',
+        type: 'action',
+        label: '/dispatch',
+        // 用输入框当前内容作为派工目标；跨多个 Agent 并行执行。
+        description: '把当前这段需求派给多个 Agent 并行执行',
+        badgeLabel: '快捷',
+        insertText: '',
+        onSelect: async () => {
+          requestStartDispatch();
+        },
+      },
       {
         id: 'client:templates',
         kind: 'slash',

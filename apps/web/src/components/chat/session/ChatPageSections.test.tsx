@@ -58,19 +58,29 @@ describe('renderChatMessageContentWithOptions', () => {
     expect(screen.queryByText('已完成')).toBeNull();
     expect(screen.queryByText(/[▶▼]/)).toBeNull();
     expect(screen.queryByText('生成中')).toBeNull();
-    expect(screen.queryByText('先判断入口，再确认渲染分支。')).toBeNull();
+    // 折叠态只有「一行」：标题 + 思考内容的最新一句（正文容器还不存在）
+    expect(document.querySelector('.assistant-reasoning-notice-preview')?.textContent).toBe(
+      '先判断入口，再确认渲染分支。',
+    );
+    expect(document.querySelector('.assistant-reasoning-body')).toBeNull();
 
     fireEvent.click(button);
 
     expect(button.getAttribute('aria-expanded')).toBe('true');
     expect(await screen.findByText('先判断入口，再确认渲染分支。')).not.toBeNull();
+    // 展开后正文接管，同一句话不再在标题行重复一次
+    expect(document.querySelector('.assistant-reasoning-notice-preview')).toBeNull();
+    expect(document.querySelector('.assistant-reasoning-body')).not.toBeNull();
     expect(screen.queryByText('已完成')).toBeNull();
     expect(screen.queryByText(/[▶▼]/)).toBeNull();
 
     fireEvent.click(button);
 
     expect(button.getAttribute('aria-expanded')).toBe('false');
-    expect(screen.queryByText('先判断入口，再确认渲染分支。')).toBeNull();
+    expect(document.querySelector('.assistant-reasoning-notice-preview')?.textContent).toBe(
+      '先判断入口，再确认渲染分支。',
+    );
+    expect(document.querySelector('.assistant-reasoning-body')).toBeNull();
   });
 
   it('team 模式隐藏推理时不展示 chat 专属占位提示', () => {

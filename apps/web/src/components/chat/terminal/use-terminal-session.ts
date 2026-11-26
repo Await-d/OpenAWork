@@ -62,6 +62,14 @@ export interface UseTerminalSessionParams {
    * 面板语义不进本 hook：这里只负责把它拼在剪贴板项之前。
    */
   menuItems?: TerminalContextMenuItem[];
+  /**
+   * 原地重启令牌：变化即重建 xterm / 输出流。
+   *
+   * 已结束的终端由用户点「重启终端」救回（同一 terminalId），此时 `terminal` 对象
+   * 的身份不变、状态变回 running，仅靠 props 无法触发 effect 重跑 —— 这个计数器是
+   * 唯一的重挂信号。重建后网关快照会带回退出前的输出（`retainedSnapshots`）。
+   */
+  restartToken?: number;
 }
 
 export interface TerminalSessionState {
@@ -136,6 +144,7 @@ export function useTerminalSession({
   onWriteError,
   onTitleChange,
   menuItems,
+  restartToken = 0,
 }: UseTerminalSessionParams): TerminalSessionState {
   const terminalId = terminal.terminalId;
   const terminalSessionId = terminal.sessionId;
@@ -193,6 +202,18 @@ export function useTerminalSession({
     resizeSupportedRef.current = resizeSupported;
     interactiveRef.current = terminal.interactive === true;
   });
+
+  /**
+   * 重启（同 terminalId 重建）时丢弃上一进程遗留的未发送输入。
+   *
+   * `pendingInputRef` 是**跨 effect 实例保留**的（WS 断线窗口的按键缓冲），而清空逻辑
+   * 只在「收到退出事件」的 `handleExit` 里执行 —— 用户点重启走的是重挂路径，不会经过
+   * 它，缓冲会被补发到新 shell（新提示符后突然多出一条旧命令）。这里与那处清理同源。
+   */
+  useEffect(() => {
+    if (restartToken === 0) return;
+    pendingInputRef.current = { terminalId, data: '' };
+  }, [restartToken, terminalId]);
 
   const [searchOpen, setSearchOpen] = useState(false);
   const [streamStatus, setStreamStatus] = useState<TerminalStreamStatus>('connecting');
@@ -790,7 +811,7 @@ export function useTerminalSession({
       setSelection('');
     };
     // 依赖里用 `hasToken` 而不是 `token`：令牌轮换不应触发终端重建（见 tokenRef 注释）。
-  }, [gatewayUrl, hasToken, sessionId, terminalId, terminalSessionId]);
+  }, [gatewayUrl, hasToken, sessionId, terminalId, terminalSessionId, restartToken]);
 
   /**
    * `terminal.interactive` 可能在挂载后才从「未知」变为已知：由 `terminal_started`

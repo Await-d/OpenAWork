@@ -56,6 +56,9 @@ team/conversation/
   - 归属只能用 `handoff.toSessionId` —— 回落 `sessionId` 会把上游接待层根会话误标成已取消；
   - 一个实例可能有多条 handoff（回收重试），只有最近一条是终态才算结束。
     两条规则都在 `team-layer-messages.ts` 的纯函数里，改动前先看它的注释。
+  - ⚠️ **装配层必须把 lifecycle 挂上去**：`buildTeamConversationMultiLayerMessages` 的
+    `lifecycleFields(...)` 是终态卡片的唯一数据入口，漏挂则整段功能静默失效
+    （卡片永远「已就绪」、`endedInstanceCount` 恒 0）。由 `team-conversation-view-multi-layer.test.ts` 守卫。
 - **权限条放在消息区之外**：折叠态消息区只有约 3 行高且 `overflow: hidden`，权限条塞进消息流
   会被直接裁掉；权限请求是必须被看见、必须被处置的。
 - **权限按 `sessionId` 归位**：网关恢复接口返回整棵子树的待处理权限，不过滤就会在每张卡片上
@@ -63,6 +66,48 @@ team/conversation/
 - **`onOpenSession` 由外壳注入**：卡片墙不猜「打开完整会话」意味着什么。外壳（TeamPageV2）
   实现为打开底部 `LayerConversationDrawer` 并聚焦该实例，刻意**不**切 `selectedTeamId` ——
   角色实例是子会话，通常不在 `workspaceGroups` 里，切过去会破坏整页 runtime 的作用域不变式。
+- **消息区带 `data-testid="team-card-message-body"`，不要删**：真实浏览器验收靠它定位滚动容器。
+  React 会把 `overflowX` + `overflowY` 合成 `overflow: hidden auto` 简写，harness 里用
+  `div[style*="overflow-y"]` 匹配会拿到 0 个元素 —— 曾因此把「已贴底」误判成「贴底失效」。
+- **贴底必须能追上「迟到增长」**：`useStickToBottom` 的两段 rAF 只覆盖「本轮提交完成」，
+  而卡片正文走 `MarkdownMessageContent`（代码块高亮 / 表格 / 图片是提交之后异步补的）。
+  只靠 rAF 时 `scrollTop` 会落在一个偏小值上，内容撑高后视口停在中间 ——
+  用户看到被截断的旧内容，表现为「展开卡片看不到最新消息」。
+  因此额外挂 `MutationObserver`（下一帧再贴一次底，仍受 `pinnedRef` 门控）。
+  回归分工：**「迟到增长」由 `extras/use-stick-to-bottom.test.ts` 直接构造 mutation 守卫**
+  （harness 的夹具是同步渲染的纯文本，没有迟到增长，它只能证明「展开后被贴到底」）。
+
+## 实时性：子会话（各层级）的消息怎么追上
+
+- **子会话不享受「当前会话」那条流**：主会话的 `startStream` / `attach` 只推当前会话的
+  `text_delta`。各层级角色的输出走 multi-attach SSE（`stores/team/use-multi-session-attach.ts`，
+  按 `useLayerStore` 里 running 的节点建连，**并发上限 3**），没连上的走快照轮询兜底。
+- **子会话 handler 不做层级白名单**：`role_layer` 合法值是
+  `user / reception / pm1 / pm2 / executor / tester / reviewer`。历史实现只放行
+  pm1/pm2/executor/reviewer，于是 `tester` 与 `user` 层的实时输出被静默丢弃。
+  `childSessions` 本身已只含子会话，不需要再按层级筛。
+- **`done` / 终态 error 必须清理流式占位**：`text_delta` 累积出的那条 `streaming:<sessionId>`
+  只在本地存在。丢掉 `done` 会让卡片一直显示「正在生成」+ 半截文本，直到某次快照覆盖它。
+  现在终态分支先本地摘掉占位、再拉一次权威快照。
+- **非正文内容事件按窗口合并刷新**：`tool_call_delta` / `tool_result` / `tool_progress` 不在客户端
+  重建（正文只有快照里才有），但完全不刷新会让卡片停在旧内容上。
+  走 `TEAM_CHILD_SESSION_REFRESH_DEBOUNCE_MS`（600ms）合并成一次 `reload()`。
+- **轮询在流式期间降频而不是停摆**：`use-team-conversation-state-snapshot.ts` 的轮询在
+  `multiAttachActive && streaming` 时用 `TEAM_CONVERSATION_ACTIVE_POLL_INTERVAL_MS`（5s）而不是
+  直接跳过。跳过会让「主对话在动、层级卡片不动」——只要当前会话在流式（团队协作里几乎全程），
+  子会话落库的工具调用与消息边界就永远回不来，用户只能刷新页面。
+
+## dual 布局的宽度口径
+
+- **主对话区按比例分配，禁止 px 上限**：`resolveTeamConversationMainPanelStyle('dual')`
+  返回 `flex: 1 1 55%`（+ `minWidth: 360` 兜底），侧栏 `flex: 1 1 45%`。
+  历史实现是 `clamp(360px, 55%, 640px)` —— 1920 视口下容器约 1670px，主对话只剩 640px（38%），
+  侧栏吃掉 62%，**主次颠倒**：用户真正在打字、读回复的地方被挤成一条窄带，
+  角色窗口墙无论几张卡片都占满剩余宽度。回归：`team-conversation-view-helpers.test.ts`
+  与 `harness/verify-team-card-wall.ts` 的 `[dual]` 用例（断言主对话 ≥ 50%）。
+- **并排单元格与卡片共用上限**：`COMPACT_CELL_STYLE` 的 `maxWidth` 必须等于
+  `CARD_MAX_WIDTH`，两者不一致时卡片会在单元格里左对齐、右侧留一条死空白
+  （实测 1030px 面板下每格留 57px）；剩余空间交给 `COMPACT_ROW_STYLE` 的 `space-between`。
 
 ## 合并 feed（TeamMultiLayerFeed）的排序与渲染口径
 

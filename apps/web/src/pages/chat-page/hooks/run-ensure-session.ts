@@ -13,7 +13,10 @@ import type {
   SavedChatDefaults,
   SavedChatImageDefaults,
 } from '../../../utils/chat/chat-session-defaults.js';
-import { requestSessionListRefresh } from '../../../utils/session/session-list-events.js';
+import {
+  publishSessionCreated,
+  requestSessionListRefresh,
+} from '../../../utils/session/session-list-events.js';
 import { createSessionMetadataSnapshot } from '.././conversation/render/chat-page-utils.js';
 import { resolveModelSelectionSourceFromMetadata } from '.././conversation/settings/model-selection-source.js';
 import type { ModelSelectionSource } from '.././conversation/settings/model-selection-source.js';
@@ -256,6 +259,20 @@ export async function runEnsureSession(deps: EnsureSessionDeps): Promise<Ensured
   setCurrentSessionId(session.id);
   clearSessionMetadataDirty();
   setSessionModesHydrated(true);
+  // 先本地插入摘要，再请求权威刷新。
+  //
+  // 侧栏只靠刷新回包看见新会话时，在会话多 / 库大的环境里要等一次慢往返
+  // （列表对每条会话做 runtime reconcile）—— 用户看到的就是「发出首条消息后
+  // 侧栏里迟迟没有这个会话」。创建接口已返回会话 id，据此先插一条摘要，
+  // 随后的刷新会用服务端数据覆盖它（顺序不能反：刷新若先落地，本地插入会把
+  // 权威结果换成摘要）。
+  publishSessionCreated({
+    id: session.id,
+    metadata_json: JSON.stringify(resolvedMetadata),
+    state_status: 'idle',
+    title: null,
+    updated_at: new Date().toISOString(),
+  });
   requestSessionListRefresh();
   // 草稿「转正」：会话已落库，移除草稿标签，由真实会话标签接替。
   useUIStateStore.getState().closeDraftTabs();

@@ -206,6 +206,38 @@
   box-shadow: 0 0 0 4px var(--accent-muted);
 }
 
+/* ─── 「显示更早的会话」按钮（分组列表底部） ───────────────────────────── */
+
+/*
+ * 弱化处理：它是会话列表的「翻页」入口，视觉权重必须低于任何一条会话行，
+ * 否则用户在列表里第一眼看到的是按钮而不是会话。hover / focus 才提到
+ * 与正文同级的对比度。
+ */
+.sidebar-older-toggle {
+  border: none;
+  background: transparent;
+  color: var(--fg-muted);
+  cursor: pointer;
+  transition:
+    background 120ms ease-out,
+    color 120ms ease-out;
+}
+
+.sidebar-older-toggle:hover {
+  background: color-mix(in srgb, var(--fg-muted) 10%, transparent);
+  color: var(--fg-strong);
+}
+
+.sidebar-older-toggle:active {
+  background: color-mix(in srgb, var(--fg-muted) 16%, transparent);
+}
+
+.sidebar-older-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+  box-shadow: 0 0 0 4px var(--accent-muted);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .sidebar-skeleton-row {
     animation: none;

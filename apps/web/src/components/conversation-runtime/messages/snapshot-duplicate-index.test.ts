@@ -5,6 +5,7 @@ import {
   areStronglyIdenticalMessages,
 } from './message-equivalence.js';
 import { SnapshotDuplicateIndex } from './snapshot-duplicate-index.js';
+import { createAssistantTraceContent } from './trace-codec.js';
 
 function message(id: string, overrides: Partial<ChatMessage> = {}): ChatMessage {
   return { id, role: 'assistant', content: '相同正文', createdAt: 1000, ...overrides };
@@ -98,5 +99,28 @@ describe('SnapshotDuplicateIndex', () => {
 
     expect(index.find(message('next'), output)).toBe(-1);
     expect(contentReads).toBe(0);
+  });
+
+  it('跨 ID 且 content 因工具状态不同而不同时，仍按正文折叠', () => {
+    // 真实场景：`compareSnapshotMessages` 明确为「同一回答的本地终稿 vs 服务端快照」
+    // 开了按正文比较的分支 —— 两者的 content JSON 会因工具状态不同而不同。
+    // reconciled 的常见顺序是快照消息在前、未匹配的本地副本追加在后。
+    const server: ChatMessage = message('server', {
+      content: createAssistantTraceContent({ text: '最终回答', toolCalls: [] }),
+      createdAt: 1000,
+    });
+    const output = [server];
+    const index = new SnapshotDuplicateIndex(new Set(['server']));
+    index.register(0, server);
+
+    const local: ChatMessage = message('local', {
+      content: createAssistantTraceContent({
+        text: '最终回答',
+        toolCalls: [{ toolName: 'bash', input: { command: 'ls' }, output: 'a.txt' }],
+      }),
+      createdAt: 1000,
+    });
+
+    expect(index.find(local, output)).toBe(0);
   });
 });

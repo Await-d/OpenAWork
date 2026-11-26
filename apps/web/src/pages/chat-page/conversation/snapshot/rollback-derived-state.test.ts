@@ -167,4 +167,40 @@ describe('resolveRollbackDerivedState', () => {
     });
     expect(result.childSessions.map((session) => session.id)).toEqual(['child-bad-metadata']);
   });
+
+  it('派工锚点按同一作废窗口裁剪，窗口外保留', () => {
+    const anchor = (dispatchId: string, createdAt: number) => ({
+      kind: 'dispatch-card' as const,
+      key: `dispatch:${dispatchId}`,
+      createdAt,
+      dispatchId,
+      itemCount: 2,
+    });
+    const result = resolveRollbackDerivedState({
+      receipt: RECEIPT,
+      childSessions: [],
+      sessionTasks: [],
+      subagentNotices: [],
+      dispatchAnchors: [
+        anchor('before-window', RECEIPT.cutoffTimeMs - 1),
+        anchor('inside-window', RECEIPT.cutoffTimeMs),
+        anchor('after-window', RECEIPT.tombstoneAtMs),
+      ],
+    });
+    // 锚点是本回合建单时注入的消息，回合被作废后必须跟着消失——判据与通知同口径。
+    expect(result.dispatchAnchors.map((each) => each.dispatchId)).toEqual([
+      'before-window',
+      'after-window',
+    ]);
+  });
+
+  it('未传派工锚点时按空集处理（旧调用方向后兼容）', () => {
+    const result = resolveRollbackDerivedState({
+      receipt: RECEIPT,
+      childSessions: [],
+      sessionTasks: [],
+      subagentNotices: [],
+    });
+    expect(result.dispatchAnchors).toEqual([]);
+  });
 });

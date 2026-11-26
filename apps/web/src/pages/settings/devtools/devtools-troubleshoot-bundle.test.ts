@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { buildTroubleshootBundleMarkdown } from './devtools-troubleshoot-bundle.js';
+import {
+  buildTroubleshootBundleMarkdown,
+  summarizeIssues,
+} from './devtools-troubleshoot-bundle.js';
 import type { TroubleshootBundleInput } from './devtools-troubleshoot-bundle.js';
 import { createInitialDevtoolsSourceStates } from '../state/settings-derived.js';
 
@@ -284,5 +287,270 @@ describe('buildTroubleshootBundleMarkdown', () => {
     expect(markdown).toContain('响应异常 \\| 重试中');
     expect(markdown).toContain('ECONNREFUSED 端口 3000');
     expect(markdown).toContain('| 失败 |');
+  });
+
+  it('按性质拆分待排查项：工具守卫、用户中止、网络中断与需人工判断', () => {
+    const markdown = buildTroubleshootBundleMarkdown(
+      baseInput({
+        diagnostics: [
+          {
+            filePath: 'multi_edit',
+            message: 'You must read file "/repo/a.ts" before editing it',
+            severity: 'error',
+            requestId: 'req-guard',
+            toolName: 'multi_edit',
+          },
+          {
+            filePath: 'bash',
+            message: 'Tool error: bash',
+            severity: 'error',
+            requestId: 'req-abort',
+            toolName: 'bash',
+            output: { kind: 'aborted', exitCode: 130 },
+          },
+          {
+            filePath: 'bash',
+            message: 'Tool error: bash',
+            severity: 'error',
+            requestId: 'req-timeout',
+            toolName: 'bash',
+            output: { kind: 'timeout', exitCode: 124 },
+          },
+          {
+            filePath: 'bash',
+            message: 'Tool error: bash',
+            severity: 'error',
+            requestId: 'req-eof',
+            toolName: 'bash',
+            output: {
+              kind: 'exit',
+              exitCode: 1,
+              output: 'failed to get runs: Get "https://api.github.com/x": EOF',
+            },
+          },
+          {
+            filePath: 'bash',
+            message: 'Tool error: bash',
+            severity: 'error',
+            requestId: 'req-real',
+            toolName: 'bash',
+            output: { kind: 'exit', exitCode: 1, output: 'eslint error: await-thenable' },
+          },
+        ],
+      }),
+    );
+
+    expect(markdown).toContain('**待排查问题合计：5 项**');
+    expect(markdown).toContain('  - 需人工判断：1 项');
+    expect(markdown).toContain('  - 工具守卫拒绝（模型参数不合工具契约）：1 项');
+    expect(markdown).toContain('  - 网络 / 超时：2 项');
+    expect(markdown).toContain('  - 用户主动中止：1 项');
+  });
+
+  it('无可忽略项时不输出性质拆分（避免把概览撑成新噪音源）', () => {
+    const markdown = buildTroubleshootBundleMarkdown(
+      baseInput({
+        diagnostics: [
+          {
+            filePath: 'services/agent-gateway/src/routes/artifacts.ts',
+            message: 'Unexpected `await` of a non-Promise (non-"Thenable") value',
+            severity: 'error',
+            requestId: 'req-real-only',
+            toolName: 'bash',
+          },
+        ],
+      }),
+    );
+
+    expect(markdown).toContain('**待排查问题合计：1 项**');
+    expect(markdown).not.toContain('需人工判断');
+  });
+});
+
+describe('summarizeIssues 性质拆分', () => {
+  it('各项之和恒等于合计，且 batch 包装错误被剔除时不计入', () => {
+    const summary = summarizeIssues({
+      diagnostics: [
+        {
+          filePath: 'bash',
+          message: 'Command substitution `$(...)` is not allowed.',
+          severity: 'error',
+          requestId: 'call_guard',
+        },
+        {
+          filePath: 'bash',
+          message: 'Tool error: bash',
+          severity: 'error',
+          requestId: 'call_abort',
+          output: { kind: 'aborted' },
+        },
+        {
+          filePath: 'bash',
+          message: 'Tool error: batch',
+          severity: 'error',
+          requestId: 'call_batch',
+          toolName: 'batch',
+          output: { results: [{ isError: true }, { isError: false }], total: 2 },
+        },
+        {
+          filePath: 'bash',
+          message: '子调用失败',
+          severity: 'error',
+          requestId: 'call_batch:0',
+        },
+      ],
+      // 与诊断记录同一条事件：应计入重复数，不得再算一项。
+      errorLogs: [
+        { level: 'error', message: '同一条守卫错误', timestamp: 0, requestId: 'call_guard' },
+      ],
+      workers: [{ id: 'w-1', name: 'worker', status: 'error' }],
+    });
+
+    const { other, toolGuard, benignExit, transport, userAbort } = summary.breakdown;
+    expect(other + toolGuard + benignExit + transport + userAbort).toBe(summary.total);
+    // 守卫 1、中止 1、子调用 1、Worker 异常 1；batch 包装被剔除，同条日志去重。
+    expect(toolGuard).toBe(1);
+    expect(userAbort).toBe(1);
+    expect(transport).toBe(0);
+    expect(other).toBe(2);
+    expect(summary.total).toBe(4);
+    expect(summary.duplicatedLogs).toBe(1);
+  });
+
+  it('传输标记只认句式：heredoc 的 EOF 与源码里的错误码常量不得误判', () => {
+    const summary = summarizeIssues({
+      diagnostics: [
+        {
+          filePath: 'bash',
+          message: 'Tool error: bash',
+          severity: 'error',
+          requestId: 'req-heredoc',
+          output: { kind: 'exit', exitCode: 1, output: 'heredoc 必须以 EOF 结尾（第 12 行）' },
+        },
+        {
+          // 命令回显里出现错误码常量，说明模型 grep 了源码后被 exit 1 打断，
+          // 不是网络中断——归 transport 会把一条真问题藏进「可忽略」。
+          filePath: 'bash',
+          message: 'Tool error: bash',
+          severity: 'error',
+          requestId: 'req-source-echo',
+          output: { kind: 'exit', exitCode: 1, output: 'grep -n "ECONNRESET" src/net.ts' },
+        },
+        {
+          // 真正的 Go 传输错误形态，必须仍被识别。
+          filePath: 'bash',
+          message: 'Tool error: bash',
+          severity: 'error',
+          requestId: 'req-real-eof',
+          output: {
+            kind: 'exit',
+            exitCode: 1,
+            output: 'failed to get runs: Get "https://api.github.com/x": EOF',
+          },
+        },
+      ],
+      errorLogs: [],
+      workers: [],
+    });
+
+    expect(summary.breakdown.transport).toBe(1);
+    expect(summary.breakdown.other).toBe(2);
+  });
+
+  it('bash 的 benignExit 标记归入「退出码语义正常」，且优先于传输标记', () => {
+    const summary = summarizeIssues({
+      diagnostics: [
+        {
+          filePath: 'bash',
+          message: 'Tool error: bash',
+          severity: 'error',
+          requestId: 'req-grep-no-match',
+          // 真实形态：typecheck 通过但 `| head` 截断管道 / grep 无匹配 → exit 1。
+          output: {
+            kind: 'exit',
+            exitCode: 1,
+            benignExit: true,
+            output:
+              '=== 错误数 ===\n0\n\n<bash_metadata>\n命令退出码为 1；…未匹配…\n</bash_metadata>',
+          },
+        },
+        {
+          // 命令自身输出里带 `: EOF` 的 grep：结构字段优先，不能被错归成网络中断。
+          filePath: 'bash',
+          message: 'Tool error: bash',
+          severity: 'error',
+          requestId: 'req-grep-eof-literal',
+          output: {
+            kind: 'exit',
+            exitCode: 1,
+            benignExit: true,
+            output: 'grep -n ": EOF" notes.md',
+          },
+        },
+        {
+          // 字符串 'true' 不认：只接受真正的布尔，避免旧数据里同名字段被误判。
+          filePath: 'bash',
+          message: 'Tool error: bash',
+          severity: 'error',
+          requestId: 'req-string-flag',
+          output: { kind: 'exit', exitCode: 1, benignExit: 'true' },
+        },
+      ],
+      errorLogs: [],
+      workers: [],
+    });
+
+    expect(summary.breakdown.benignExit).toBe(2);
+    expect(summary.breakdown.transport).toBe(0);
+    expect(summary.breakdown.other).toBe(1);
+  });
+
+  it('被 SIGTERM / SIGINT 打断的命令归入用户中止，SIGKILL 不得被当成可忽略', () => {
+    const summary = summarizeIssues({
+      diagnostics: [
+        {
+          // 新数据：bash 工具会写入结构化 `signal` 字段。
+          filePath: 'bash',
+          message: 'Tool error: bash',
+          severity: 'error',
+          requestId: 'req-sigterm',
+          toolName: 'bash',
+          output: { kind: 'exit', exitCode: 143, signal: 'SIGTERM' },
+        },
+        {
+          // 存量数据没有 `signal` 字段，退化为 `128 + signalNumber`。
+          // close 先于 abort 结算时 kind 仍是 'exit'，不能只认 kind='aborted'。
+          filePath: 'bash',
+          message: 'Tool error: bash',
+          severity: 'error',
+          requestId: 'req-legacy-sigterm',
+          toolName: 'bash',
+          output: { kind: 'exit', exitCode: 143 },
+        },
+        {
+          filePath: 'bash',
+          message: 'Tool error: bash',
+          severity: 'error',
+          requestId: 'req-sigint-legacy',
+          toolName: 'bash',
+          output: { kind: 'exit', exitCode: 130 },
+        },
+        {
+          // SIGKILL 可能是 OOM killer 或 kill -9：属环境故障，必须留在需人工判断。
+          filePath: 'bash',
+          message: 'Tool error: bash',
+          severity: 'error',
+          requestId: 'req-sigkill',
+          toolName: 'bash',
+          output: { kind: 'exit', exitCode: 137, signal: 'SIGKILL' },
+        },
+      ],
+      errorLogs: [],
+      workers: [],
+    });
+
+    expect(summary.breakdown.userAbort).toBe(3);
+    expect(summary.breakdown.other).toBe(1);
+    expect(summary.total).toBe(4);
   });
 });

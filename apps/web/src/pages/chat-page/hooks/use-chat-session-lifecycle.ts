@@ -6,6 +6,8 @@
  * - `messages` / `messageRatings` 及其 ref 镜像
  * - 分页状态（`visibleMessageCount` / `serverTotalTurnCount`）
  * - 加载态（`isSessionLoading` / `sessionReloadNonce`）
+ * - 快照同步态（`isSnapshotSyncPending`）与快照并入后的新消息计数
+ *   （`pendingSnapshotNewMessageCount`）
  * - 流式追随状态（`hasPendingFollowContent`）
  * - 8 个 ref（active/loaded/epoch/view/route bookkeeping）
  * - 嵌入式依赖：`useWorkspace`、`useSessionViewCache`、`useSessionViewGuard`
@@ -71,6 +73,21 @@ export interface ChatSessionLifecycle {
   setHasPendingFollowContent: React.Dispatch<React.SetStateAction<boolean>>;
   isSessionLoading: boolean;
   setIsSessionLoading: React.Dispatch<React.SetStateAction<boolean>>;
+  /**
+   * 会话切换命中视图缓存后、「最新快照尚未返回」的窗口。
+   *
+   * 与 `isSessionLoading` 严格区分：此期间缓存消息已经渲染（不是加载中），只是内容
+   * 可能已过期。UI 用它显式告知「正在获取最新内容」，而不是留白或骨架屏。
+   */
+  isSnapshotSyncPending: boolean;
+  setIsSnapshotSyncPending: React.Dispatch<React.SetStateAction<boolean>>;
+  /**
+   * 快照并入后新增、但当时不在底部而未被看到的消息条数。
+   *
+   * 0 表示无待看新内容。用户滚回底部（或点击底部的「N 条新消息」入口）后清零。
+   */
+  pendingSnapshotNewMessageCount: number;
+  setPendingSnapshotNewMessageCount: React.Dispatch<React.SetStateAction<number>>;
   visibleMessageCount: number;
   setVisibleMessageCount: React.Dispatch<React.SetStateAction<number>>;
   serverTotalTurnCount: number | null;
@@ -132,6 +149,8 @@ export function useChatSessionLifecycle(
   const [sessionReloadNonce, setSessionReloadNonce] = useState(0);
   const [hasPendingFollowContent, setHasPendingFollowContent] = useState(false);
   const [isSessionLoading, setIsSessionLoading] = useState(false);
+  const [isSnapshotSyncPending, setIsSnapshotSyncPending] = useState(false);
+  const [pendingSnapshotNewMessageCount, setPendingSnapshotNewMessageCount] = useState(0);
   const [visibleMessageCount, setVisibleMessageCount] = useState(defaultVisibleMessageCount);
   const [serverTotalTurnCount, setServerTotalTurnCount] = useState<number | null>(null);
 
@@ -243,6 +262,10 @@ export function useChatSessionLifecycle(
     setHasPendingFollowContent,
     isSessionLoading,
     setIsSessionLoading,
+    isSnapshotSyncPending,
+    setIsSnapshotSyncPending,
+    pendingSnapshotNewMessageCount,
+    setPendingSnapshotNewMessageCount,
     visibleMessageCount,
     setVisibleMessageCount,
     serverTotalTurnCount,

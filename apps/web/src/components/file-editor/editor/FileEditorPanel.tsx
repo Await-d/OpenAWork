@@ -813,7 +813,11 @@ export function FileEditorPanel({
                 testId="file-editor-preview-host"
                 onOpen={handlePreviewContextMenu}
               >
-                <FilePreviewPane path={activeFile.path} content={activeFile.content} />
+                <FilePreviewPane
+                  path={activeFile.path}
+                  content={activeFile.content}
+                  workspaceRoot={workspacePath}
+                />
               </ContentContextMenuHost>
             ) : (
               <div

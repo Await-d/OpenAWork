@@ -26,6 +26,7 @@ import {
   buildSubagentNoticeGroups,
   mergeNoticeGroupsIntoRenderGroups,
 } from '../../../../components/conversation-runtime/messages/subagent-notice-groups.js';
+import type { ChatRenderDispatchGroup } from '../../../../components/chat/message/chat-message-group-list.js';
 import type { SubagentNotice } from '@openAwork/shared';
 import {
   buildChatContextUsageSnapshot,
@@ -409,6 +410,8 @@ export interface ChatRenderDataInput {
    */
   sessionId?: string | null;
   subagentNotices?: SubagentNotice[];
+  /** 派工锚点卡群组（从原始消息行的 `metadata.source === 'dispatch'` 派生）。 */
+  dispatchAnchors?: ChatRenderDispatchGroup[];
   taskToolRuntimeLookup: TaskToolRuntimeLookup | undefined;
   visibleMessageCount?: number;
   serverTotalTurnCount?: number | null;
@@ -590,6 +593,7 @@ export function useChatRenderData(input: ChatRenderDataInput): ChatRenderDataRet
     selectedChildSessionId,
     sessionId,
     subagentNotices,
+    dispatchAnchors,
     taskToolRuntimeLookup,
     visibleMessageCount,
     serverTotalTurnCount,
@@ -1119,13 +1123,18 @@ export function useChatRenderData(input: ChatRenderDataInput): ChatRenderDataRet
 
     return mergeNoticeGroupsIntoRenderGroups({
       messageGroups,
-      noticeGroups: buildSubagentNoticeGroups(subagentNotices ?? []),
+      // 叠加层按时间混排：通知行与派工锚点段共用同一套插入算法。
+      noticeGroups: [
+        ...buildSubagentNoticeGroups(subagentNotices ?? []),
+        ...(dispatchAnchors ?? []),
+      ],
     });
   }, [
     handleCopyMessageGroup,
     historicalRenderedMessageEntries,
     renderFrameCaches,
     subagentNotices,
+    dispatchAnchors,
   ]);
 
   const groupedMessageEntries = useMemo<ChatRenderGroup[]>(() => {
@@ -1169,7 +1178,10 @@ export function useChatRenderData(input: ChatRenderDataInput): ChatRenderDataRet
 
     return mergeNoticeGroupsIntoRenderGroups({
       messageGroups,
-      noticeGroups: buildSubagentNoticeGroups(subagentNotices ?? []),
+      noticeGroups: [
+        ...buildSubagentNoticeGroups(subagentNotices ?? []),
+        ...(dispatchAnchors ?? []),
+      ],
     });
   }, [
     activeStreamClientRequestId,
@@ -1180,6 +1192,7 @@ export function useChatRenderData(input: ChatRenderDataInput): ChatRenderDataRet
     renderFrameCaches,
     streamingRenderedMessageEntry,
     subagentNotices,
+    dispatchAnchors,
   ]);
 
   const firstVisibleMessageId = useMemo(() => {

@@ -33,7 +33,10 @@ import {
   looksLikeAssistantErrorContent,
 } from '../assistant/assistant-error-content.js';
 import { AssistantEventRow } from '../assistant/assistant-event-row.js';
-import { shouldStreamLocalReasoningBlock } from '../assistant/assistant-reasoning-block.helpers.js';
+import {
+  resolveReasoningPreviewLine,
+  shouldStreamLocalReasoningBlock,
+} from '../assistant/assistant-reasoning-block.helpers.js';
 import { AssistantReasoningBlock } from '../assistant/assistant-reasoning-block.js';
 import { createReasoningExpandedBodyStyle } from '../assistant/reasoning-window.js';
 import { CollapsibleAssistantContent } from '../message/collapsible-assistant-content.js';
@@ -949,37 +952,28 @@ function HiddenReasoningNotice({
   expanded: boolean;
 }) {
   const label = total > 1 ? `思考过程 ${index + 1}` : '思考过程';
+  // 折叠态与工具行同构：**一行**里既有标题也有信息。此前只有「思考过程」四个字
+  // 独占一行，夹在工具行之间像一条空行（用户口径）。右侧补的是思考内容的
+  // 「最新一句」——收起时也能看出模型想到哪儿了，而不是必须点开。
+  // 展开态不再重复这句预览：正文就在下面，重复一遍等于同一句话出现两次。
+  const previewLine = expanded ? '' : resolveReasoningPreviewLine(content);
 
   return (
-    <div style={{ marginBottom: 6 }}>
+    <div className="assistant-reasoning-notice-wrap">
       <button
         type="button"
         onClick={onToggle}
         aria-label={label}
         aria-expanded={expanded}
-        style={{
-          all: 'unset',
-          display: 'inline-flex',
-          alignItems: 'center',
-          gap: 8,
-          maxWidth: '100%',
-          padding: '6px 10px',
-          borderRadius: 8,
-          color: 'var(--fg-muted)',
-          fontSize: 11,
-          lineHeight: 1.5,
-          cursor: 'pointer',
-          transition: 'background 140ms ease, color 140ms ease',
-        }}
-        onMouseEnter={(e) => {
-          e.currentTarget.style.background = 'var(--bg-overlay)';
-        }}
-        onMouseLeave={(e) => {
-          e.currentTarget.style.background = 'transparent';
-        }}
+        className="assistant-reasoning-notice"
       >
-        <span style={{ fontWeight: 600, color: 'var(--fg-default)' }}>{label}</span>
-        {streaming && <span>生成中</span>}
+        <span className="assistant-reasoning-notice-label">{label}</span>
+        {previewLine.length > 0 && (
+          <span className="assistant-reasoning-notice-preview" title={previewLine}>
+            {previewLine}
+          </span>
+        )}
+        {streaming && <span className="assistant-reasoning-notice-status">生成中</span>}
       </button>
       {expanded && content && (
         <div

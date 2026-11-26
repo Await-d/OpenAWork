@@ -515,15 +515,16 @@ function DesktopGatewayOnboarding({ onComplete }: Props) {
             </div>
             <div className="onboarding-form-field">
               <label className="onboarding-form-label" htmlFor="onboarding-remote-email">
-                管理员邮箱
+                管理员账号
               </label>
               <input
                 id="onboarding-remote-email"
                 className="onboarding-input"
-                type="email"
+                type="text"
                 value={remoteEmail}
                 onChange={(event) => setRemoteEmail(event.target.value)}
                 autoComplete="username"
+                spellCheck={false}
                 placeholder={DESKTOP_DEFAULT_EMAIL}
               />
             </div>
@@ -923,7 +924,7 @@ function BrowserOnboardingLoginForm({
     const url = normalizeGatewayUrl(urlInput);
     try {
       const data = await login(url, email, password);
-      onAuthenticated(data, email);
+      onAuthenticated(data, email.trim().toLowerCase());
       return null;
     } catch (err) {
       return err instanceof Error ? err.message : '网络错误 — Gateway 是否正在运行？';
@@ -941,17 +942,18 @@ function BrowserOnboardingLoginForm({
       )}
       <div className="onboarding-form-field">
         <label className="onboarding-form-label" htmlFor="browser-onboarding-email">
-          邮箱
+          账号
         </label>
         <input
           id="browser-onboarding-email"
           className="onboarding-input"
-          type="email"
+          type="text"
           value={email}
           onChange={(e) => setEmail(e.target.value)}
           required
-          autoComplete="email"
-          placeholder="your@email.com"
+          autoComplete="username"
+          spellCheck={false}
+          placeholder="邮箱或用户名"
         />
       </div>
       <div className="onboarding-form-field">

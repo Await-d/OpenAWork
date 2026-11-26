@@ -23,6 +23,20 @@ import { buildSplitDirectionItems } from './terminal-pane-menu.js';
 /** 与面板其它位置一致：这些状态下的持久终端可以接收 stdin。 */
 const WRITABLE_STATUSES = new Set(['running', 'idle', 'tmux-spawned']);
 
+/**
+ * 可以原地重启的状态：终端行已终结（进程不在了），但仍有回放缓冲与 shell 配置，
+ * 重启即「同一标签里重建 shell」。`tmux-*` 不在其中 —— tmux 伪终端由
+ * interactive_bash 管理，重建要走它自己的生命周期。
+ */
+const RESTARTABLE_STATUSES = new Set([
+  'exited',
+  'aborted',
+  'timeout',
+  'spawn_error',
+  'killed',
+  'stale',
+]);
+
 /** 桌面上两种方向都可用；窄屏由调用方传 `['column']` 覆盖。 */
 const DEFAULT_SPLIT_MENU_DIRECTIONS: readonly TerminalSplitDirection[] = ['row', 'column'];
 
@@ -44,6 +58,10 @@ export interface TerminalTabActionsProps {
   /** 存在即禁用 🗑，文案即原因。 */
   killDisabledReason?: string;
   onRequestRename: () => void;
+  /** ⋯ →「重启终端」：已结束的持久终端原地重建 shell；缺省时该项禁用。 */
+  onRequestRestart?: () => void;
+  /** 存在即禁用「重启终端」，文案即原因。 */
+  restartDisabledReason?: string;
   onRequestClear: () => void;
   onRequestCloseOthers: () => void;
   onRequestCloseAll: () => void;
@@ -78,6 +96,8 @@ export function TerminalTabActions({
   onRequestKill,
   killDisabledReason,
   onRequestRename,
+  onRequestRestart,
+  restartDisabledReason,
   onRequestClear,
   onRequestCloseOthers,
   onRequestCloseAll,
@@ -112,6 +132,17 @@ export function TerminalTabActions({
 
   // 清屏走既有 stdin 能力（`\x0c` = Ctrl+L，仓库定义为 shell 清屏语义），
   // 只有可交互的持久终端才接受 stdin，其余状态下禁用该项。
+  const restartDisabled =
+    onRequestRestart === undefined ||
+    activeTerminal === null ||
+    restartDisabledReason !== undefined ||
+    activeTerminal.kind !== 'foreground' ||
+    !RESTARTABLE_STATUSES.has(activeTerminal.status);
+  const restartTitle = restartDisabled
+    ? (restartDisabledReason ??
+      (activeTerminal === null ? '没有可重启的终端' : '只有已结束的持久终端可以重启'))
+    : '重启该终端（同一标签内重建 Shell，保留之前的输出）';
+
   const canClear =
     activeTerminal !== null &&
     activeTerminal.kind === 'foreground' &&
@@ -138,6 +169,13 @@ export function TerminalTabActions({
       title: '重命名当前终端',
       disabled: activeTerminal === null,
       onSelect: onRequestRename,
+    },
+    {
+      id: 'restart',
+      label: '重启终端',
+      title: restartTitle,
+      disabled: restartDisabled,
+      onSelect: onRequestRestart ?? (() => undefined),
     },
     {
       id: 'clear',

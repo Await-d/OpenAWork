@@ -198,7 +198,7 @@ export default function OnboardingWizard({ onComplete }: Props) {
 
     try {
       const tokenPair = await apiLogin(url, email, password);
-      await completeDesktopOnboarding(url, 'remote', port, tokenPair, email);
+      await completeDesktopOnboarding(url, 'remote', port, tokenPair, email.trim().toLowerCase());
     } catch (error: unknown) {
       setLoginError(error instanceof Error ? error.message : '无法连接远程网关');
     }
@@ -225,7 +225,7 @@ export default function OnboardingWizard({ onComplete }: Props) {
     const url = normalizeGatewayUrl(urlInput);
     try {
       const data = await apiLogin(url, email, password);
-      setAuth(data.accessToken, email, data.refreshToken, data.expiresIn);
+      setAuth(data.accessToken, email.trim().toLowerCase(), data.refreshToken, data.expiresIn);
       localStorage.setItem('onboarded', '1');
       if (mode) {
         writeDesktopGatewayMode(mode);
@@ -399,12 +399,13 @@ export default function OnboardingWizard({ onComplete }: Props) {
               />
             </label>
             <label style={labelStyle}>
-              管理员邮箱
+              管理员账号
               <input
-                type="email"
+                type="text"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 autoComplete="username"
+                spellCheck={false}
                 placeholder={DESKTOP_DEFAULT_EMAIL}
                 style={inputStyle}
               />
@@ -486,13 +487,14 @@ export default function OnboardingWizard({ onComplete }: Props) {
               </div>
             ) : null}
             <label style={labelStyle}>
-              邮箱
+              账号
               <input
-                type="email"
+                type="text"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 required
-                autoComplete="email"
+                autoComplete="username"
+                spellCheck={false}
                 style={inputStyle}
               />
             </label>

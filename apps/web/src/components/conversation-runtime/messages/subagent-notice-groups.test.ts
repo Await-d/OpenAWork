@@ -53,13 +53,18 @@ function multiEntryGroup(
   };
 }
 
-/** 把群组序列压缩成「组内条目 / 通知」的可读序列，便于断言拆组位置。 */
+/** 把群组序列压缩成「组内条目 / 通知 / 派工卡」的可读序列，便于断言拆组位置。 */
 function flatten(groups: ChatRenderGroup[]): string[] {
-  return groups.flatMap((group) =>
-    group.kind === 'subagent-notice'
-      ? [`notice:${group.notice.id}`]
-      : group.entries.map((groupEntry) => `msg:${groupEntry.message.id}`),
-  );
+  return groups.flatMap((group) => {
+    if (group.kind === 'subagent-notice') {
+      return [`notice:${group.notice.id}`];
+    }
+    // 派工锚点卡不携带条目（内容由前端轮询），用其 id 参与序列断言。
+    if (group.kind === 'dispatch-card') {
+      return [`dispatch:${group.dispatchId}`];
+    }
+    return group.entries.map((groupEntry) => `msg:${groupEntry.message.id}`);
+  });
 }
 
 describe('buildSubagentNoticeGroups', () => {

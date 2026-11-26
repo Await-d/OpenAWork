@@ -24,6 +24,7 @@ import {
   type ComposerQueueBatchClaim,
   type ComposerQueueClaimResult,
   type ComposerQueueClient,
+  type ComposerQueueDeliveryMode,
   type ComposerQueueItem,
 } from '@openAwork/web-client';
 import {
@@ -90,6 +91,19 @@ export interface ComposerQueueBackend {
   hydrate: (isCancelled?: () => boolean) => Promise<PersistedQueuedComposerMessage[] | null>;
   enqueue: (item: PersistedQueuedComposerMessage) => Promise<boolean>;
   remove: (itemId: string) => Promise<boolean>;
+  /**
+   * 设置条目投递语义（「立刻发送」/ 改回排队）。
+   *
+   * 语义与三态：
+   * - `updated`：网关已改（会话在跑 → 下一步插入；空闲 → 已直接起轮）；
+   * - `missing`：条目已不在队列（已被网关消费 / 别处移出），调用方应同步掉本地副本；
+   * - `failed`：没问成（网络之类），保留本地原状并提示，**不要**在失败后乐观改成
+   *   steering——那会给用户一个“已经在插队”的假象，而网关根本没收到。
+   */
+  setDeliveryMode: (
+    itemId: string,
+    deliveryMode: ComposerQueueDeliveryMode,
+  ) => Promise<'failed' | 'missing' | 'updated'>;
   /**
    * 认领一条待发消息的发送权（多端互斥 + 会话空闲校验，两者同源于网关）。
    *
@@ -163,6 +177,7 @@ export interface ComposerQueueBackend {
 function toPersistedItem(item: ComposerQueueItem): PersistedQueuedComposerMessage {
   return {
     attachmentItems: item.attachmentItems.map((attachment) => ({ ...attachment })),
+    deliveryMode: item.deliveryMode,
     enqueuedAt: item.enqueuedAt,
     id: item.id,
     requiresAttachmentRebind: false,
@@ -322,6 +337,34 @@ export function useComposerQueueBackend(
       return target.client.claimMany(target.activeToken, target.activeSessionId, itemIds, {
         clientId: clientIdRef.current as string,
       });
+    },
+    [resolveTarget],
+  );
+
+  const setDeliveryMode = useCallback(
+    async (
+      itemId: string,
+      deliveryMode: ComposerQueueDeliveryMode,
+    ): Promise<'failed' | 'missing' | 'updated'> => {
+      const target = resolveTarget();
+      if (!target) {
+        return 'failed';
+      }
+      // 客户端不参与发送：网关会自己把这条消息插进当前回合（或空闲时直接起轮）。
+      // 所以这里只问网关要结论，拿到 `item` 后也不再去 claim——那会与网关抢条目。
+      let item: Awaited<ReturnType<typeof target.client.setDeliveryMode>> | undefined;
+      try {
+        item = await target.client.setDeliveryMode(
+          target.activeToken,
+          target.activeSessionId,
+          itemId,
+          deliveryMode,
+        );
+      } catch (error) {
+        logger.warn('待发队列投递语义设置失败', error);
+        return 'failed';
+      }
+      return item ? 'updated' : 'missing';
     },
     [resolveTarget],
   );
@@ -521,6 +564,7 @@ export function useComposerQueueBackend(
     hydrate,
     releaseClaim,
     remove,
+    setDeliveryMode,
     updateQueuedAttachments,
     uploadQueuedAttachments,
   };

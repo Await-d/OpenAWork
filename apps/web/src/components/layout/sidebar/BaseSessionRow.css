@@ -14,6 +14,56 @@
   outline-offset: -2px;
 }
 
+/*
+ * 置顶标识：标题前的小图钉。
+ * 置顶会话在组内的位置会随排序变化，光靠「排在前面」无法判断，所以必须常驻可见。
+ * 图钉只占 11px 且用强调色，不额外占用行内交互区域。
+ */
+.base-session-row__pin {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  margin-inline: -2px -1px;
+  color: var(--accent);
+  opacity: 0.92;
+}
+
+/* 行内操作 / 时间槽位通用的环形 spinner（删除中、行级忙碌态） */
+.session-row-spinner {
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+  border: 1.5px solid color-mix(in srgb, currentColor 22%, transparent);
+  border-top-color: currentColor;
+  border-radius: 50%;
+  animation: base-session-row-spin 0.7s linear infinite;
+}
+
+@keyframes base-session-row-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* 减少动效偏好：旋转改为低频呼吸，避免持续旋转带来的不适 */
+@media (prefers-reduced-motion: reduce) {
+  .session-row-spinner {
+    animation: base-session-row-fade 1.4s ease-in-out infinite;
+  }
+
+  @keyframes base-session-row-fade {
+    0%,
+    100% {
+      opacity: 1;
+    }
+    50% {
+      opacity: 0.35;
+    }
+  }
+}
+
 /* 搜索命中高亮片段 */
 .session-title-match {
   background: var(--accent-muted);

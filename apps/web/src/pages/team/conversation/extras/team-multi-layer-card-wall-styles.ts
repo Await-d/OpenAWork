@@ -1,5 +1,6 @@
 import type { CSSProperties } from 'react';
 import {
+  CARD_MAX_WIDTH,
   CARD_WIDTH,
   COLLAPSED_BODY_HEIGHT,
   EXPANDED_BODY_HEIGHT,
@@ -25,6 +26,13 @@ export const HEADER_STYLE: CSSProperties = {
   flexShrink: 0,
 };
 
+/**
+ * 标题行：标题不可压缩，提示可换行。
+ *
+ * `flex` 子项默认可收缩，右侧提示一长就把标题压到只剩两三个字宽 ——
+ * 浏览器不会给裸文本加省略号，而是直接裁字（「角色窗口墙」显示成「角色门」）。
+ * 因此标题必须 `flexShrink: 0` + `nowrap`，让步的是提示。
+ */
 export const HEADER_TITLE_STYLE: CSSProperties = {
   display: 'flex',
   alignItems: 'baseline',
@@ -33,15 +41,19 @@ export const HEADER_TITLE_STYLE: CSSProperties = {
 };
 
 export const HEADER_NAME_STYLE: CSSProperties = {
+  flexShrink: 0,
+  whiteSpace: 'nowrap',
   fontSize: 13,
   fontWeight: 700,
   color: 'var(--fg-strong)',
 };
 
 export const HEADER_HINT_STYLE: CSSProperties = {
+  minWidth: 0,
   fontSize: 10,
   color: 'var(--fg-muted)',
   lineHeight: 1.4,
+  textAlign: 'right',
 };
 
 export const METRIC_ROW_STYLE: CSSProperties = {
@@ -97,10 +109,16 @@ export const LANE_STYLE: CSSProperties = {
   alignItems: 'stretch',
 };
 
-/** 紧凑层级的并排行：接待层 + 规划层各占一半宽（见 COMPACT_LANE_LAYERS）。 */
+/**
+ * 紧凑层级的并排行：接待层 + 规划层各占一半宽（见 COMPACT_LANE_LAYERS）。
+ *
+ * `space-between` 把「单元格封顶后剩下的横向空间」摊成列间距，避免整行右侧
+ * 挂着一条几十像素的死空白；只有一格时它退化为贴左，与整行泳道视觉一致。
+ */
 export const COMPACT_ROW_STYLE: CSSProperties = {
   display: 'flex',
   alignItems: 'flex-start',
+  justifyContent: 'space-between',
   gap: 8,
   // 窄面板（半宽放不下 ~190px）时自动折回上下两行，不把卡片挤扁。
   flexWrap: 'wrap',
@@ -110,9 +128,14 @@ export const COMPACT_ROW_STYLE: CSSProperties = {
  * 并排单元格。basis 取基准卡宽 —— 也就是「两半各自都要放得下一张同宽的卡片」
  * 才并排：面板不够宽时自动折回上下两行（整行满宽）。这样全墙卡片宽度一致，
  * 不会出现上半屏 280px、下半屏 560px 的两种卡型。
+ *
+ * `maxWidth` 必须与 `CARD_MAX_WIDTH` 对齐：单元格比卡片宽时，卡片会在单元格里
+ * 左对齐、右侧留一条谁也解释不清的死空白（实测 1030px 面板下每格留 57px）。
+ * 两者的上限交给 `COMPACT_ROW_STYLE` 的 `space-between` 吸收成列间距。
  */
 export const COMPACT_CELL_STYLE: CSSProperties = {
   flex: `1 1 ${String(CARD_WIDTH)}px`,
+  maxWidth: CARD_MAX_WIDTH,
   minWidth: 0,
 };
 

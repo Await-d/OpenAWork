@@ -350,6 +350,34 @@ describe('MarkdownMessageContent static preview fences', () => {
     }
   });
 
+  it('html 代码块默认不执行脚本，点「运行脚本」之后才放行', () => {
+    const content = ['```html', '<script>window.__ran = 1;</script>', '```'].join('\n');
+    const { container } = render(<MarkdownMessageContent content={content} />);
+
+    const before = container.querySelector('[data-testid="chat-markdown-html-preview"]');
+    expect(before).toBeTruthy();
+    // 对话内是「模型刚吐出来的内容」，未确认前不能执行。
+    expect(before?.getAttribute('srcdoc') ?? '').not.toContain('window.__ran');
+
+    const runButton = container.querySelector('[data-testid="chat-markdown-preview-run-scripts"]');
+    expect(runButton).toBeTruthy();
+    fireEvent.click(runButton as Element);
+
+    const after = container.querySelector('[data-testid="chat-markdown-html-preview"]');
+    expect(after?.getAttribute('srcdoc') ?? '').toContain('window.__ran');
+    expect(
+      container.querySelector('[data-testid="chat-markdown-preview-run-scripts"]')?.textContent,
+    ).toBe('脚本已启用');
+  });
+
+  it('没有可执行内容的 html 不显示「运行脚本」按钮', () => {
+    const content = ['```html', '<div>纯结构</div>', '```'].join('\n');
+    const { container } = render(<MarkdownMessageContent content={content} />);
+
+    expect(container.querySelector('[data-testid="chat-markdown-html-preview"]')).toBeTruthy();
+    expect(container.querySelector('[data-testid="chat-markdown-preview-run-scripts"]')).toBeNull();
+  });
+
   it('```xml 不默认预览，保持源码视图', () => {
     const content = ['```xml', '<project></project>', '```'].join('\n');
     const { container } = render(<MarkdownMessageContent content={content} />);

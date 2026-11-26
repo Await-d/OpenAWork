@@ -111,6 +111,10 @@ export function finalizeStreamMessage(
         status,
       },
       toolCallIds,
+      // 收尾专用：回合内可能残留排在正文轮之后的事件卡（权限 / 工具结果 / 压缩），
+      // 定稿消息必须落到回合末尾，否则它不再是「最新消息」（被折叠 + 滚动跟随挂起）。
+      // 轮次提交（`commitStreamingRound`）不传该开关，保持原位替换语义。
+      { placeAtTurnTail: true },
     ),
   );
 

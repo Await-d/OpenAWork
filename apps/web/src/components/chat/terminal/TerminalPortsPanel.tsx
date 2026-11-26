@@ -97,6 +97,7 @@ import {
   tunnelTargetHost,
 } from './terminal-ports-tunnel.js';
 import { PORTS_AGE_TICK_MS, useTerminalPortsFeed } from './use-terminal-ports-feed.js';
+import { useHorizontalWheelScroll } from '../../../hooks/use-horizontal-wheel-scroll.js';
 import './terminal-panel.css';
 
 export interface TerminalPortsPanelProps {
@@ -709,6 +710,12 @@ function PortKillConfirm({
 
 export function TerminalPortsPanel({ gatewayUrl, token }: TerminalPortsPanelProps) {
   const { state, retry, refresh, paused, togglePaused } = useTerminalPortsFeed(gatewayUrl, token);
+  // 端口表是双轴滚动区：窄侧停靠（280px）下「进程 / 绑定地址」列会横向溢出，而鼠标
+  // 滚轮只产生纵向增量，用户只能去拖底部那条细滚动条。`respectVerticalScroll` 保证
+  // 「纵向还有内容可滚时」依旧让滚轮竖着翻表，只有纵向到头才把增量搬到横向。
+  const { attachRef: attachScrollRef } = useHorizontalWheelScroll<HTMLDivElement>({
+    respectVerticalScroll: true,
+  });
   const [query, setQuery] = useState('');
   const [copyFeedback, setCopyFeedback] = useState<CopyFeedback | null>(null);
   const [killTarget, setKillTarget] = useState<ListeningPortView | null>(null);
@@ -942,7 +949,11 @@ export function TerminalPortsPanel({ gatewayUrl, token }: TerminalPortsPanelProp
           {killNotice.message}
         </p>
       ) : null}
-      <div className="terminal-ports__scroll">
+      <div
+        className="terminal-ports__scroll"
+        ref={attachScrollRef}
+        data-testid="terminal-ports-scroll"
+      >
         {visiblePorts.length === 0 ? (
           <PortsFilterEmpty query={query} onClear={() => setQuery('')} />
         ) : (

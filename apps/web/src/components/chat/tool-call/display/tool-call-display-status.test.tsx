@@ -67,6 +67,38 @@ describe('真实 ToolCallDisplay 名称与状态', () => {
     expect(container.textContent).not.toMatch(/已执行了|已搜索了/);
   });
 
+  it('提问流程提示的 isError 走「等待回答」，不误报执行失败', () => {
+    // 网关创建待回答提问后返回 `isError: true` 的流程提示——那是控制流信号
+    // （会话转 paused 等用户响应），不是失败。这条用例锁住「状态标签」与
+    // 「正文不渲染失败卡」两个可观察行为，缺任一处用户都会以为提交流程挂了。
+    const { container } = render(
+      <ToolCallDisplay
+        toolName="AskUserQuestion"
+        input={{ questions: [{ question: '继续吗？' }] }}
+        output="Question request q-1 has been created. Ask the user to answer it, then resume the session."
+        status="completed"
+        isError
+      />,
+    );
+    expect(screen.getByText('等待回答')).toBeTruthy();
+    expect(screen.queryByText('执行失败')).toBeNull();
+    expect(container.querySelector('.tool-failure-card')).toBeNull();
+  });
+
+  it('提问入参校验失败是真失败，仍显示执行失败', () => {
+    render(
+      <ToolCallDisplay
+        toolName="AskUserQuestion"
+        input={{ questions: [] }}
+        output='Tool input validation failed for "question": questions: Required'
+        status="completed"
+        isError
+      />,
+    );
+    expect(screen.getByText('执行失败')).toBeTruthy();
+    expect(screen.queryByText('等待回答')).toBeNull();
+  });
+
   it('没有显式状态时仍按真实 resolver 从输出推断完成，否则执行中', () => {
     const { rerender } = render(<ToolCallDisplay toolName="tool" input={{ query: 'keyword' }} />);
     expect(screen.getByText('执行中…')).toBeTruthy();

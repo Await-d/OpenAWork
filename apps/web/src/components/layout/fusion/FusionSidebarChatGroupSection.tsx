@@ -30,6 +30,8 @@ import WorkspaceGroupMenu from '../workspace/WorkspaceGroupMenu.js';
 import { WorkspaceRenameDialog } from '../workspace/WorkspaceRenameDialog.js';
 import { WorkspaceSshBadge } from '../workspace/WorkspaceSshBadge.js';
 import { countRunningSessions, type FusionChatGroupRow } from './fusion-sidebar-session-groups.js';
+import { SessionOlderToggle } from '../sidebar/SessionOlderToggle.js';
+import { useSessionRecencyTrim } from '../sidebar/use-session-recency-trim.js';
 import { toast } from '../../common/feedback/ToastNotification.js';
 
 /** 会话行共享回调：由主组件一次性构造，避免逐行透传。 */
@@ -93,6 +95,12 @@ export function FusionSidebarChatGroupSection({
     sshConnectionId: string | null;
     defaultName: string;
   } | null>(null);
+  // 每个工作区默认只渲染「昨天到今天」活跃过的会话，更早的收进组底部按钮。
+  // 搜索态关闭窗口：搜索是主动找某条会话的行为，历史会话被藏起来就会搜不到。
+  const { trimGroup, loadOlder } = useSessionRecencyTrim({
+    disabled: isSearching,
+    refreshToken: groups,
+  });
 
   return (
     <>
@@ -106,6 +114,9 @@ export function FusionSidebarChatGroupSection({
         const groupBodyId = `fusion-session-group-${encodeURIComponent(groupKey)}`;
         const runningCount = countRunningSessions(group.roots);
         const groupDisplayName = resolveWorkspaceGroupDisplayName(group, resolveWorkspaceName);
+        // 组标题计数仍取全量（`group.sessionCount`）：被收起的会话依然属于
+        // 这个工作区，把计数改成「可见条数」会让用户以为会话丢了。
+        const recencyTrim = trimGroup(groupKey, group.roots);
 
         return (
           <div
@@ -281,7 +292,7 @@ export function FusionSidebarChatGroupSection({
                 gap: 1,
               }}
             >
-              {group.roots.map((node) => (
+              {recencyTrim.roots.map((node) => (
                 <SessionSidebarSessionRow
                   key={node.session.id}
                   activeSessionId={rowHandlers.activeSessionId ?? undefined}
@@ -305,6 +316,13 @@ export function FusionSidebarChatGroupSection({
                   startRename={rowHandlers.startRename}
                 />
               ))}
+              {recencyTrim.nextBatchSize > 0 && (
+                <SessionOlderToggle
+                  nextBatchSize={recencyTrim.nextBatchSize}
+                  hiddenCount={recencyTrim.hiddenCount}
+                  onLoadOlder={() => loadOlder(groupKey)}
+                />
+              )}
             </div>
           </div>
         );

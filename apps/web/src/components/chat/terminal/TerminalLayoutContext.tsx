@@ -79,6 +79,12 @@ export interface TerminalPaneActions {
   /** ⋯：关闭全部终端。 */
   closeAllTerminals(): void;
   renameTerminal(terminalId: string, name: string | null): void;
+  /**
+   * ⋯ / 历史面板：原地重启一个**已结束**的持久终端（同一 terminalId）。
+   * 网关会把行状态改回 running 并保留退出前的回放缓冲；前端随后换一个重挂令牌，
+   * 让 xterm 与输出流重建并重放历史。
+   */
+  restartTerminal(terminalId: string): void;
   /** ⋯：向 active 终端写入 Ctrl+L（仅持久前台终端可用）。 */
   clearTerminal(terminal: SessionTerminalView): void;
   /** T-11：分隔条拖拽松手 / 键盘调整时提交比例（**唯一**落盘入口）。 */
@@ -110,6 +116,11 @@ export interface TerminalViewEnvironment {
   terminalTitles: ReadonlyMap<string, string>;
   /** xterm 标题上报入口；空串 / null = 清空该终端的缓存标题。 */
   onTerminalTitleChange(terminalId: string, title: string | null): void;
+  /**
+   * 终端重挂令牌：重启成功后递增，`useTerminalSession` 据此重建 xterm 与输出流
+   * （随后网关快照会回放退出前的输出）。缺省 0 表示「从未重启过」。
+   */
+  restartToken(terminalId: string): number;
 }
 
 export interface TerminalLayoutContextValue {

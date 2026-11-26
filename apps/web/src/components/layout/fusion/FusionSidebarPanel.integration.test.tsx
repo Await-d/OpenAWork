@@ -27,7 +27,9 @@ function createSession(id: string, title: string, workspacePath: string): Sessio
     metadata_json: JSON.stringify({ workingDirectory: workspacePath }),
     state_status: 'idle',
     title,
-    updated_at: '2026-07-07T08:00:00.000Z',
+    // 必须是「刚活跃过」的时间：侧栏默认只渲染昨天到今天的会话，
+    // 写死的历史日期会让会话行被窗口收进「显示更早的会话」按钮后面。
+    updated_at: new Date().toISOString(),
   };
 }
 
@@ -387,6 +389,85 @@ describe('FusionSidebar 展开 Panel', () => {
 
     const toggle = document.querySelector(`[aria-controls="${bodyId}"]`);
     expect(toggle?.getAttribute('aria-expanded')).toBe('true');
+  });
+
+  it('默认只渲染昨天到今天的会话，更早的会话收进按钮后按批放出', () => {
+    const recent = createSession('recent', 'Recent session', OPENAWORK_PATH);
+    const olderSessions = Array.from({ length: 12 }, (_value, index) => ({
+      ...createSession(`older-${index}`, `Older session ${index}`, OPENAWORK_PATH),
+      // 3 天前起逐条更早：全部落在「昨天到今天」窗口之外。
+      updated_at: new Date(Date.now() - (3 + index) * 86_400_000).toISOString(),
+    }));
+    const allSessions = [recent, ...olderSessions];
+
+    setFusionSidebarChatGroups(
+      [
+        {
+          groupKey: getWorkspaceGroupKey(OPENAWORK_PATH),
+          sessions: allSessions,
+          workspaceLabel: 'OpenAWork',
+          workspacePath: OPENAWORK_PATH,
+        },
+      ],
+      [
+        {
+          groupKey: getWorkspaceGroupKey(OPENAWORK_PATH),
+          roots: allSessions.map((session) => ({ children: [], session })),
+          sessions: allSessions,
+          workspaceLabel: 'OpenAWork',
+          workspacePath: OPENAWORK_PATH,
+        },
+      ],
+    );
+
+    renderFusionSidebar('/chat/open-session');
+
+    // 默认不渲染任何历史会话。
+    expect(screen.queryByRole('button', { name: 'Older session 0' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Recent session' })).not.toBeNull();
+
+    // 点一次只放出 10 条（不是一次性铺满 12 条）。
+    fireEvent.click(screen.getByRole('button', { name: /显示更早的 10 条会话/ }));
+    expect(screen.getByRole('button', { name: 'Older session 0' })).not.toBeNull();
+    expect(screen.getByRole('button', { name: 'Older session 9' })).not.toBeNull();
+    expect(screen.queryByRole('button', { name: 'Older session 10' })).toBeNull();
+
+    // 再点一次放完剩余 2 条，按钮随之消失。
+    fireEvent.click(screen.getByRole('button', { name: /显示更早的 2 条会话/ }));
+    expect(screen.getByRole('button', { name: 'Older session 11' })).not.toBeNull();
+    expect(screen.queryByRole('button', { name: /显示更早的/ })).toBeNull();
+  });
+
+  it('搜索态不受时间窗口限制，历史会话也能被搜到', () => {
+    const oldSession = {
+      ...createSession('old-session', 'Ancient plan', OPENAWORK_PATH),
+      updated_at: new Date(Date.now() - 40 * 86_400_000).toISOString(),
+    };
+
+    setFusionSidebarChatGroups(
+      [
+        {
+          groupKey: getWorkspaceGroupKey(OPENAWORK_PATH),
+          sessions: [oldSession],
+          workspaceLabel: 'OpenAWork',
+          workspacePath: OPENAWORK_PATH,
+        },
+      ],
+      [
+        {
+          groupKey: getWorkspaceGroupKey(OPENAWORK_PATH),
+          roots: [{ children: [], session: oldSession }],
+          sessions: [oldSession],
+          workspaceLabel: 'OpenAWork',
+          workspacePath: OPENAWORK_PATH,
+        },
+      ],
+      { sessionSearch: 'ancient' },
+    );
+
+    renderFusionSidebar('/chat/open-session');
+
+    expect(screen.getByRole('button', { name: 'Ancient plan' })).not.toBeNull();
   });
 
   it('拖拽侧栏手柄调整宽度并持久化到 store', () => {

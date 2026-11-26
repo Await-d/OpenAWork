@@ -10,7 +10,8 @@ const __dirname = dirname(__filename);
 
 export default defineConfig(({ mode }) => ({
   plugins: [
-    versionPlugin(),
+    // app 标识会写进 .builds/build-history.jsonl，用于区分 web / desktop 两条构建链路
+    versionPlugin({ app: 'desktop' }),
     react({
       // React Compiler（1.0 stable）：与 apps/web 保持一致。
       // 桌面端通过相对导入复用 web 页面，必须同步启用以保证编译产物行为一致。

@@ -1,10 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { RunEvent, SubagentNotice } from '@openAwork/shared';
 import { collectSubagentNotices } from '../../../components/conversation-runtime/messages/subagent-notices.js';
+import { collectDispatchAnchorGroups } from '../../../components/conversation-runtime/messages/dispatch-anchor-groups.js';
+import type { ChatRenderDispatchGroup } from '../../../components/chat/message/chat-message-group-list.js';
 import {
   createSessionsClient,
   type PendingPermissionRequest,
   type PendingQuestionRequest,
+  type SessionActiveStream,
 } from '@openAwork/web-client';
 import type {
   ChatMessage,
@@ -39,8 +42,10 @@ import {
   formatTeamConversationRecoveryLoadError,
   isSessionBusyForSidebar,
   resolveSessionSidebarRunState,
+  TEAM_CONVERSATION_ACTIVE_POLL_INTERVAL_MS,
   TEAM_CONVERSATION_INITIAL_TURN_LIMIT,
   TEAM_CONVERSATION_LOAD_MORE_TURN_INCREMENT,
+  TEAM_CONVERSATION_POLL_INTERVAL_MS,
   TEAM_RECOVERY_RUN_EVENT_LIMIT,
   toTeamRoleLayer,
 } from './team-conversation-load-policy.js';
@@ -75,6 +80,8 @@ export interface UseTeamConversationSnapshotResult {
   setMessages: React.Dispatch<React.SetStateAction<ChatMessage[]>>;
   /** 子代理完成通知（`role: 'synthetic'`），与 `messages` 同源解析但走独立通道。 */
   subagentNotices: SubagentNotice[];
+  /** 派工锚点卡（与 chat 侧同口径，从原始消息行派生）。 */
+  dispatchAnchors: ChatRenderDispatchGroup[];
   childSessions: Array<{ id: string; role_layer?: string | null; messages: ChatMessage[] }>;
   setChildSessions: React.Dispatch<
     React.SetStateAction<Array<{ id: string; role_layer?: string | null; messages: ChatMessage[] }>>
@@ -97,6 +104,14 @@ export interface UseTeamConversationSnapshotResult {
   sessionMetadata: Record<string, unknown> | null;
   serverTotalTurnCount: number | null;
   isLoadingEarlier: boolean;
+  /**
+   * 会话级活跃流快照（来自 `/recovery` 的 `activeStream`）。
+   *
+   * 供「状态疑似卡住」的客户端兜底判断「本会话是否仍在跑」——不能拿本端
+   * `streaming` 代替：team 会话的轮次常由后台成员 / 其他端驱动，本端没有 attach 时
+   * `streaming` 恒为 false，会误亮「重新同步」。
+   */
+  recoveryActiveStream: SessionActiveStream | null;
   reload: () => Promise<void>;
   loadEarlierMessagesWithAnchor: () => Promise<void>;
 }
@@ -183,6 +198,8 @@ export function useTeamConversationSnapshot(
    * 与 `messages` 同源解析；通知不进 transcript，由渲染层按时间位置插入消息群组之间。
    */
   const [subagentNotices, setSubagentNotices] = useState<SubagentNotice[]>([]);
+  /** 派工锚点卡（与 chat 侧同口径：从原始消息行的 `metadata.source === 'dispatch'` 派生）。 */
+  const [dispatchAnchors, setDispatchAnchors] = useState<ChatRenderDispatchGroup[]>([]);
   const [childSessions, setChildSessions] = useState<
     Array<{ id: string; role_layer?: string | null; messages: ChatMessage[] }>
   >([]);
@@ -193,6 +210,9 @@ export function useTeamConversationSnapshot(
   const [sessionTodos, _setSessionTodos] = useState<SessionTodoItem[]>([]);
   const [pendingPermissions, setPendingPermissions] = useState<PendingPermissionRequest[]>([]);
   const [pendingQuestions, setPendingQuestions] = useState<PendingQuestionRequest[]>([]);
+  const [recoveryActiveStream, setRecoveryActiveStream] = useState<SessionActiveStream | null>(
+    null,
+  );
   const [runEvents, setRunEvents] = useState<RunEvent[]>([]);
   const [roleLayer, setRoleLayer] = useState<string | null>(null);
   const [substate, setSubstate] = useState<string | null>(null);
@@ -350,6 +370,8 @@ export function useTeamConversationSnapshot(
       }
 
       const recovery = result.recovery;
+      // 活跃流快照：会话状态与「是否真的在跑」是两个维度，兜底判定需要后者。
+      setRecoveryActiveStream(recovery.activeStream ?? null);
 
       const normalized = normalizeChatMessages(recovery.session?.messages ?? []);
       // 多路 SSE 只提供增量 token，服务端快照始终是权威真相：multi-attach 活跃时
@@ -359,6 +381,7 @@ export function useTeamConversationSnapshot(
         setMessages((previous) => reconcileSnapshotChatMessages(previous, normalized));
       }
       setSubagentNotices(collectSubagentNotices(recovery.session?.messages ?? []));
+      setDispatchAnchors(collectDispatchAnchorGroups(recovery.session?.messages ?? []));
 
       setChildSessions(
         recovery.children.map((child) => {
@@ -456,6 +479,7 @@ export function useTeamConversationSnapshot(
     sessionId,
     setActiveModelId,
     setActiveProviderId,
+    setRecoveryActiveStream,
     streamingRef,
     token,
   ]);
@@ -635,25 +659,31 @@ export function useTeamConversationSnapshot(
 
   // ─── 高频 polling：当 session 处于 running 状态时自动刷新 ──────────
   // e/f/g 层用 runSessionInBackground 跑 stream 时，消息实时写入 DB。
-  // 前端通过每 2.5s reload 一次来"准实时"看到新消息。
+  // 前端通过定时 reload 来"准实时"看到新消息。
   // 当 session 回到 idle/completed 时停止 polling。
-  // **多路 SSE 活跃时跳过轮询**：multi-attach store 的 SSE 连接已提供
-  // 逐 token 实时流式，无需再靠轮询拉消息。仅在 multi-attach 未连接时
-  // 回退到轮询。P0-2 fix: `multiAttachActive` 在依赖数组中，断开时自动重建轮询。
+  // **paused 也算活跃**：暂停期间 pending 交互（含他端裁决）与 `activeStream` 都会变，
+  // 不轮询就无法区分「真的在等用户处理」与「paused 残留」——陈旧数据会让
+  // `useStaleRunningResync` 的 `pendingInteractionCount` 误报。
+  // **多路 SSE 活跃时降频而不是停摆**（P0-3 fix）：multi-attach / startStream 只把
+  // 当前会话的 text_delta 逐 token 交给流层，子会话（各层级角色）的工具调用、
+  // 消息边界、终态都不走那条通道。历史实现在「multiAttachActive && streaming」时
+  // 直接 `return undefined` 跳过轮询，于是只要当前会话还在流式（团队协作里几乎全程），
+  // 各层级卡片就永远停在上一次快照上 —— 用户只能刷新页面才看得到最新内容。
+  // 现在保留轮询、只把间隔放宽到 `TEAM_CONVERSATION_ACTIVE_POLL_INTERVAL_MS`。
   useEffect(() => {
     if (!sessionId || !enabled) return undefined;
-    if (sessionStateStatus !== 'running') return undefined;
-    // 多路 SSE 已连接时跳过轮询，但**仅限它当前确实在推送内容**（streaming 为 true）。
-    // 连接是常驻的：流结束或流尚未注册的空窗里 SSE 不会再送任何事件，若此时仍然
-    // 跳过轮询，消息就会永久停更直到刷新页面。effect 会在两个依赖变化时重新执行。
-    if (multiAttachActive && streaming) return undefined;
+    if (sessionStateStatus !== 'running' && sessionStateStatus !== 'paused') return undefined;
+    const intervalMs =
+      multiAttachActive && streaming
+        ? TEAM_CONVERSATION_ACTIVE_POLL_INTERVAL_MS
+        : TEAM_CONVERSATION_POLL_INTERVAL_MS;
     // 使用 visibility check：只在 tab 可见时 poll
     let active = true;
     const interval = setInterval(() => {
       if (!active) return;
       if (typeof document !== 'undefined' && document.hidden) return;
       void reload();
-    }, 2500);
+    }, intervalMs);
     return () => {
       active = false;
       clearInterval(interval);
@@ -741,6 +771,7 @@ export function useTeamConversationSnapshot(
     messages,
     setMessages,
     subagentNotices,
+    dispatchAnchors,
     childSessions,
     setChildSessions,
     sessionStateStatus,
@@ -761,6 +792,7 @@ export function useTeamConversationSnapshot(
     sessionMetadata,
     serverTotalTurnCount,
     isLoadingEarlier,
+    recoveryActiveStream,
     reload,
     loadEarlierMessagesWithAnchor,
   };

@@ -55,6 +55,10 @@ export {
   resolveToolVisualStatus,
   ToolGlyph,
 } from '../../../../../packages/shared-ui/src/tools/tool-visual-meta.js';
+
+// 交互类工具（提问 / 计划确认 / 工具审批）「等待用户响应」流程提示的识别是纯函数
+// （只依赖入参文案）：转发真实实现，避免工具状态与失败卡接管判定在测试里与真实口径漂移。
+export { isPendingInteractionNoticeOutput } from '../../../../../packages/shared-ui/src/tools/pending-interaction-notice.js';
 export type { DiffToken } from '../../../../../packages/shared-ui/src/tools/UnifiedCodeDiff.js';
 
 // 思考档位权重与排序是纯常量 / 纯函数(无副作用):转发真实实现,
@@ -93,3 +97,7 @@ export { parseJsonObjectTolerant } from '../../../../../packages/shared-ui/src/t
 // IME 组合态判定是纯函数（只依赖入参，无副作用）：转发真实实现，
 // 避免 composer 的键盘接线测试与真实判定口径（keyCode 229 / isComposing）漂移。
 export { isImeComposingKeyboardEvent } from '../../../../../packages/shared-ui/src/utils/ime-composition.js';
+
+// 剪贴板封装是纯函数（只依赖 DOM API，无副作用）：转发真实实现，让
+// 「非安全上下文没有 navigator.clipboard」时的 execCommand 回退分支能被真实覆盖。
+export { copyTextToClipboard } from '../../../../../packages/shared-ui/src/utils/copy-text-to-clipboard.js';

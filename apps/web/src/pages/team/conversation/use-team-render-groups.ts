@@ -2,6 +2,7 @@ import { useMemo } from 'react';
 import type { SubagentNotice } from '@openAwork/shared';
 import type {
   ChatRenderAction,
+  ChatRenderDispatchGroup,
   ChatRenderGroup,
 } from '../../../components/chat/message/chat-message-group-list.js';
 import type { ResolveInlinePermissionActionsFn } from '../../../components/chat/session/ChatPageSections.js';
@@ -30,6 +31,8 @@ export interface UseTeamRenderGroupsInput {
   streamBuffer: string;
   streamingSegments: ChatMessagePart[];
   subagentNotices?: SubagentNotice[];
+  /** 派工锚点卡（与 chat 侧同口径，从原始消息行派生）。 */
+  dispatchAnchors?: ChatRenderDispatchGroup[];
   /** 该层消息所属会话 id：附件是磁盘型产物、按会话取流。 */
   sessionId?: string;
   visibleStreaming: boolean;
@@ -55,6 +58,7 @@ export function useTeamRenderGroups(input: UseTeamRenderGroupsInput): ChatRender
     streamBuffer,
     streamingSegments,
     subagentNotices,
+    dispatchAnchors,
     sessionId,
     visibleStreaming,
   } = input;
@@ -104,7 +108,11 @@ export function useTeamRenderGroups(input: UseTeamRenderGroupsInput): ChatRender
         : appendRenderEntryToMessageGroups(historicalGroups, streamingEntry);
     return mergeNoticeGroupsIntoRenderGroups({
       messageGroups,
-      noticeGroups: buildSubagentNoticeGroups(subagentNotices ?? []),
+      // 叠加层按时间混排：通知行与派工锚点段共用同一套插入算法。
+      noticeGroups: [
+        ...buildSubagentNoticeGroups(subagentNotices ?? []),
+        ...(dispatchAnchors ?? []),
+      ],
     });
-  }, [historicalGroups, streamingEntry, subagentNotices]);
+  }, [historicalGroups, streamingEntry, subagentNotices, dispatchAnchors]);
 }

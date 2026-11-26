@@ -85,8 +85,17 @@ export async function copyTextToClipboard(text: string): Promise<void> {
     navigator.clipboard &&
     typeof navigator.clipboard.writeText === 'function'
   ) {
-    await navigator.clipboard.writeText(text);
-    return;
+    try {
+      await navigator.clipboard.writeText(text);
+      return;
+    } catch (error) {
+      // Async Clipboard API 存在 ≠ 可用：文档失焦、用户拒绝过剪贴板权限、
+      // 站点被 Permissions-Policy 限制都会让它 reject。旧实现在这里直接
+      // 把异常抛给调用方，而调用方普遍 `.catch(() => undefined)`，结果就是
+      // 「点了复制什么都没有」——既没写入也没提示。回落 execCommand 后
+      // 多数场景仍能写入；真失败时调用方会拿到异常并展示失败态。
+      console.warn('[clipboard] navigator.clipboard 写入失败，回退 execCommand', error);
+    }
   }
 
   copyWithHiddenTextArea(text);

@@ -12,6 +12,10 @@
  *
  * 回溯遇到用户消息立即停止，且最多检查 5 条 trace 消息。后者保证多轮
  * 工具回合中，最终消息不会错误覆盖更早一轮的完整消息。
+ *
+ * `placeAtTurnTail: true` 是**收尾专用**开关：回合内可能残留事件卡（权限 / 工具结果 /
+ * 压缩），定稿消息必须落到回合末尾，否则不再是最新消息（被折叠 + 滚动跟随挂起）。
+ * 轮次提交（`commitStreamingRound`）不传该开关，保持原位替换语义。
  */
 import { describe, expect, it } from 'vitest';
 import { replaceOrAppendStreamedAssistantMessage } from './streaming-message-merge.js';
@@ -31,7 +35,7 @@ function toolPart(toolCallId: string, status: 'running' | 'completed'): ChatTool
 }
 
 describe('replaceOrAppendStreamedAssistantMessage', () => {
-  it('相同消息 ID 时原位替换并保留前后消息顺序', () => {
+  it('相同消息 ID 时原位替换，并落到回合末尾（事件卡之后）', () => {
     const user: ChatMessage = { id: 'u-1', role: 'user', content: '问题' };
     const placeholder: ChatMessage = {
       id: 'stream-1',
@@ -61,12 +65,52 @@ describe('replaceOrAppendStreamedAssistantMessage', () => {
       [user, placeholder, eventCard],
       completed,
       new Set(),
+      { placeAtTurnTail: true },
     );
 
-    expect(next.map((message) => message.id)).toEqual(['u-1', 'stream-1', 'card-1']);
-    expect(next[1]).toBe(completed);
+    // 定稿回复必须留在回合末尾：否则它不再是「最新消息」，会被当成历史折叠、
+    // 视口也会跟着事件卡走（「结束后跳到历史」）。
+    expect(next.map((message) => message.id)).toEqual(['u-1', 'card-1', 'stream-1']);
+    expect(next[2]).toBe(completed);
     expect(next[0]).toBe(user);
-    expect(next[2]).toBe(eventCard);
+    expect(next[1]).toBe(eventCard);
+  });
+
+  it('未开启 placeAtTurnTail（轮次提交）时保持原位替换，不搬动轮次', () => {
+    const user: ChatMessage = { id: 'u-1', role: 'user', content: '问题' };
+    const round: ChatMessage = {
+      id: 'round-1',
+      role: 'assistant',
+      content: '第一轮',
+      status: 'completed',
+    };
+    const eventCard: ChatMessage = {
+      id: 'card-1',
+      role: 'assistant',
+      content: createAssistantEventCardContent({
+        kind: 'tool',
+        title: '工具执行',
+        message: '完成',
+        status: 'success',
+      }),
+      status: 'completed',
+    };
+    const recommittedRound: ChatMessage = {
+      id: 'round-1',
+      role: 'assistant',
+      content: '第一轮（含工具输出）',
+      status: 'completed',
+    };
+
+    const next = replaceOrAppendStreamedAssistantMessage(
+      [user, round, eventCard],
+      recommittedRound,
+      new Set(),
+    );
+
+    // 轮提交必须原位替换：搬到回合末尾会打乱已提交轮次的时间顺序。
+    expect(next.map((message) => message.id)).toEqual(['u-1', 'round-1', 'card-1']);
+    expect(next[1]).toBe(recommittedRound);
   });
 
   it('分片 ID 重叠时只替换当前轮，不覆盖更早的独立轮次', () => {
@@ -323,5 +367,49 @@ describe('replaceOrAppendStreamedAssistantMessage', () => {
     expect(first).toHaveLength(1);
     expect(second).toHaveLength(1);
     expect(second[0]).toBe(onDone);
+  });
+
+  it('回合内事件卡排在末尾时，定稿消息仍必须是当前回合最后一条', () => {
+    const user: ChatMessage = { id: 'u-1', role: 'user', content: '问题' };
+    const toolRound: ChatMessage = {
+      id: 'round-1',
+      role: 'assistant',
+      content: createAssistantTraceContent({
+        text: '',
+        toolCalls: [{ toolCallId: 'tc-1', toolName: 'Bash', input: {} }],
+      }),
+      parts: [toolPart('tc-1', 'completed')],
+      status: 'completed',
+    };
+    // 权限 / 工具结果等事件卡以 assistant 消息形式插在回合内，且排在工具轮之后。
+    const eventCard: ChatMessage = {
+      id: 'card-1',
+      role: 'assistant',
+      content: createAssistantEventCardContent({
+        kind: 'tool',
+        title: '工具执行',
+        message: '完成',
+        status: 'success',
+      }),
+      status: 'completed',
+    };
+    const onDone: ChatMessage = {
+      id: 'final',
+      role: 'assistant',
+      content: createAssistantTraceContent({ text: '最终回答', toolCalls: [] }),
+      parts: [{ id: 'final:text', type: 'text', text: '最终回答' }],
+      status: 'completed',
+    };
+
+    const next = replaceOrAppendStreamedAssistantMessage(
+      [user, toolRound, eventCard],
+      onDone,
+      new Set(['tc-1']),
+      { placeAtTurnTail: true },
+    );
+
+    // 定稿内容被替换到工具轮位置后，事件卡仍排在它后面——「最新回复」不再是最后一条。
+    expect(next[next.length - 1]!.id).toBe('final');
+    expect(next.map((message) => message.id)).toEqual(['u-1', 'card-1', 'final']);
   });
 });

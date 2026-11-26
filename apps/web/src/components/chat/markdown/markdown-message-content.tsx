@@ -28,10 +28,8 @@ import {
 } from './markdown-image.js';
 import { extractMarkdownImageUrls } from './markdown-image-urls.js';
 import { tryOpenLinkPreview } from '../../../utils/preview/link-preview.js';
-import {
-  PREVIEW_SANDBOX,
-  stripActivePreviewContent,
-} from '../../../utils/file/sanitize-preview-html.js';
+import { PREVIEW_SANDBOX } from '../../../utils/file/sanitize-preview-html.js';
+import { buildPreviewDocument } from '../../../utils/file/file-preview.js';
 import { tokenizePathsInText } from '../tool-call/shared/tokenize-paths.js';
 import { normalizeAssistantMarkdown } from './normalize-markdown.js';
 import { MermaidPreviewCodeBlock } from './mermaid-preview-code-block.js';
@@ -740,201 +738,14 @@ export function normalizeTableCellAlign(textAlign: string | undefined): TableCel
   return 'left';
 }
 
-const RESIZE_SCRIPT = `<script>
-(function () {
-  function postHeight() {
-    var h = document.documentElement.scrollHeight;
-    if (h > 0) {
-      parent.postMessage({ type: '${PREVIEW_RESIZE_MSG_TYPE}', height: h }, '*');
-    }
-  }
-
-  postHeight();
-
-  if (typeof ResizeObserver !== 'undefined') {
-    new ResizeObserver(postHeight).observe(document.body);
-  }
-
-  window.addEventListener('load', postHeight);
-
-  if (typeof MutationObserver !== 'undefined') {
-    new MutationObserver(postHeight).observe(document.body, {
-      childList: true,
-      subtree: true,
-      attributes: true,
-    });
-  }
-})();
-</script>`;
-
-function buildFullPagePreview(code: string): string {
-  const safe = stripActivePreviewContent(code);
-  const baseTag = '<base href="about:srcdoc" target="_blank">';
-
-  if (/<head[\s>]/iu.test(safe)) {
-    const withBase = safe.replace(/(<head[^>]*>)/iu, `$1\n    ${baseTag}`);
-    return withBase.replace(/<\/body\s*>/iu, `${RESIZE_SCRIPT}\n</body>`);
-  }
-
-  if (/<html[\s>]/iu.test(safe)) {
-    const withHead = safe.replace(/(<html[^>]*>)/iu, `$1\n<head>${baseTag}</head>`);
-    return withHead.replace(/<\/body\s*>/iu, `${RESIZE_SCRIPT}\n</body>`);
-  }
-
-  return `<!DOCTYPE html>
-<html><head>${baseTag}</head>
-<body>${safe}${RESIZE_SCRIPT}</body></html>`;
-}
-
-function buildPreviewDocument(previewKind: StaticPreviewKind, code: string): string {
-  if (previewKind === 'html' && isFullHtmlDocument(code)) {
-    return buildFullPagePreview(code);
-  }
-
-  const safeCode =
-    previewKind === 'html' || previewKind === 'svg' ? stripActivePreviewContent(code) : code;
-  const previewBody =
-    previewKind === 'css'
-      ? buildCssPreviewBody()
-      : previewKind === 'javascript'
-        ? buildJavascriptPreviewBody()
-        : safeCode;
-  const previewHead =
-    previewKind === 'css'
-      ? `<style>
-${escapeForStyleTag(code)}
-      </style>`
-      : previewKind === 'svg'
-        ? `<style>
-      body {
-        display: flex;
-        align-items: center;
-        justify-content: center;
-      }
-      svg {
-        max-width: 100%;
-        max-height: 100%;
-      }
-    </style>`
-        : '';
-  const previewScript =
-    previewKind === 'javascript'
-      ? `<script>
-      (function () {
-        const report = function (message) {
-          const errorBox = document.getElementById('preview-errors');
-          if (!errorBox) {
-            return;
-          }
-
-          errorBox.hidden = false;
-          errorBox.textContent = message;
-        };
-
-        window.addEventListener('error', function (event) {
-          report('脚本执行失败：' + (event.message || '未知错误'));
-        });
-
-        try {
-${escapeForInlineScript(code)}
-        } catch (error) {
-          report('脚本执行失败：' + (error && error.message ? error.message : String(error)));
-        }
-      })();
-      </script>`
-      : '';
-
-  return `<!DOCTYPE html>
-<html lang="zh-CN">
-  <head>
-    <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <base href="about:srcdoc" target="_blank">
-    <style>
-      :root {
-        color-scheme: light;
-      }
-
-      * {
-        box-sizing: border-box;
-      }
-
-      html,
-      body {
-        margin: 0;
-        min-height: 100%;
-        background: var(--bg-raised);
-        color: var(--fg-strong);
-      }
-
-      body {
-        padding: 12px;
-        font-family: 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
-      }
-    </style>
-    ${previewHead}
-  </head>
-  <body>
-${previewBody}
-    ${previewScript}
-    ${RESIZE_SCRIPT}
-  </body>
-</html>`;
-}
-
-function escapeForStyleTag(code: string): string {
-  return code.replace(/<\/style/giu, '<\\/style');
-}
-
-function escapeForInlineScript(code: string): string {
-  return code.replace(/<\/script/giu, '<\\/script');
-}
-
-function buildCssPreviewBody(): string {
-  return `<main class="oa-css-preview-shell">
-  <section class="oa-css-preview-hero">
-    <span class="oa-css-preview-kicker">CSS Preview</span>
-    <h1>前端样式效果预览</h1>
-    <p>当前展示的是一组固定示例元素，方便直接观察颜色、层次、圆角、阴影与排版变化。</p>
-    <div class="oa-css-preview-actions">
-      <button class="demo-button" type="button">主按钮</button>
-      <a class="demo-link" href="https://example.com">辅助链接</a>
-    </div>
-  </section>
-  <section class="oa-css-preview-grid">
-    <article class="oa-css-preview-card demo-card">
-      <strong>统计卡片</strong>
-      <p>支持观察容器、标题、正文与 badge 的样式组合。</p>
-      <span class="oa-css-preview-badge">新增能力</span>
-    </article>
-    <article class="oa-css-preview-card demo-card">
-      <label class="oa-css-preview-field demo-field">
-        <span>搜索输入</span>
-        <input class="demo-input" type="text" placeholder="输入关键字" />
-      </label>
-      <ul>
-        <li>列表项 A</li>
-        <li>列表项 B</li>
-        <li>列表项 C</li>
-      </ul>
-    </article>
-  </section>
-</main>`;
-}
-
-function buildJavascriptPreviewBody(): string {
-  return `<main class="oa-js-preview-shell demo-shell">
-  <section class="oa-js-preview-stage demo-card">
-    <span class="oa-js-preview-kicker">JavaScript Preview</span>
-    <h1 id="preview-title">脚本预览基座</h1>
-    <p id="preview-copy">这里是隔离沙箱中的演示 DOM，可供脚本直接操作。</p>
-    <div class="oa-js-preview-actions">
-      <button id="preview-button" class="demo-button" type="button">主按钮</button>
-      <span id="preview-badge" class="oa-css-preview-badge">待运行</span>
-    </div>
-    <pre id="preview-errors" hidden></pre>
-  </section>
-</main>`;
+/**
+ * 内容里是否存在会被 `allowScripts: false` 剥离的执行入口。
+ *
+ * 只有存在时才有必要给用户「运行脚本」按钮：纯粹的结构 + 样式预览本来就没有
+ * 可执行内容，多一个按钮只会让人以为还有别的开关没点开。
+ */
+function hasActiveScriptContent(code: string): boolean {
+  return /<script\b/iu.test(code) || /\son[a-z][a-z0-9:-]*\s*=/iu.test(code);
 }
 
 function getPreviewBadgeLabel(previewKind: StaticPreviewKind): string {
@@ -1160,6 +971,14 @@ function StaticPreviewCodeBlock({
   const externalUrls = useMemo(() => extractExternalUrls(copyableCode), [copyableCode]);
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const [frameHeight, setFrameHeight] = useState(CHAT_PREVIEW_MIN_HEIGHT);
+  // 对话内预览默认**不**执行脚本：这些代码块是模型刚吐出来的内容，未经用户
+  // 确认就运行等于让模型输出直接在本机执行。按钮只在其内容确实含脚本时出现。
+  const [scriptsEnabled, setScriptsEnabled] = useState(false);
+  const canRunScripts = previewKind === 'html' && hasActiveScriptContent(copyableCode);
+  const previewDocument = useMemo(
+    () => buildPreviewDocument(previewKind, copyableCode, { allowScripts: scriptsEnabled }),
+    [previewKind, copyableCode, scriptsEnabled],
+  );
 
   const handleMessage = useCallback((event: MessageEvent) => {
     if (
@@ -1225,6 +1044,28 @@ function StaticPreviewCodeBlock({
           >
             {previewOpen ? '返回代码' : '查看预览'}
           </button>
+          {canRunScripts && (
+            <button
+              type="button"
+              data-testid="chat-markdown-preview-run-scripts"
+              className="chat-markdown-code-copy"
+              aria-pressed={scriptsEnabled}
+              title="在沙箱 iframe 中执行这段 HTML 里的脚本"
+              onClick={() => setScriptsEnabled(true)}
+              style={
+                scriptsEnabled
+                  ? {
+                      background: 'color-mix(in oklch, var(--accent) 16%, var(--bg-overlay) 84%)',
+                      borderColor:
+                        'color-mix(in oklch, var(--accent) 30%, var(--border-default) 70%)',
+                      color: 'var(--accent)',
+                    }
+                  : undefined
+              }
+            >
+              {scriptsEnabled ? '脚本已启用' : '运行脚本'}
+            </button>
+          )}
           <button
             type="button"
             data-testid="chat-markdown-code-copy"
@@ -1265,7 +1106,7 @@ function StaticPreviewCodeBlock({
             sandbox={getPreviewSandbox(previewKind)}
             referrerPolicy="no-referrer"
             loading="lazy"
-            srcDoc={buildPreviewDocument(previewKind, copyableCode)}
+            srcDoc={previewDocument}
             style={{
               minHeight: CHAT_PREVIEW_MIN_HEIGHT,
               height: frameHeight,

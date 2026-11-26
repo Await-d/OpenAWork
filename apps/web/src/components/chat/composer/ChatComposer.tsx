@@ -15,6 +15,7 @@ import type {
 import { detectThinkKeyword } from '../../conversation-runtime/reveal/think-keyword-detector.js';
 import type { SavedChatImageDefaults } from '../../../utils/chat/chat-session-defaults.js';
 import type { ImageGenerationPartialImage } from '@openAwork/web-client';
+import type { ComposerQueueDeliveryMode } from '@openAwork/web-client';
 import type { ChatImageGenerationReferenceArtifact } from '../image/ChatImageGenerationControls.js';
 import { ChatComposerMenu } from './ChatComposerMenu.js';
 import { ChatComposerOptimize } from './ChatComposerOptimize.js';
@@ -105,6 +106,12 @@ interface ChatComposerProps {
   attachmentFilesById?: ReadonlyMap<string, File>;
   attachmentItems: AttachmentItem[];
   queuedMessages?: Array<{
+    /**
+     * 投递语义：`steering` = 网关会在当前回合的下一个工具调用边界把它插进对话。
+     * 缺省表示按普通排队展示。
+     */
+    deliveryMode?: ComposerQueueDeliveryMode;
+    exceedsMessageLimit?: boolean;
     id: string;
     label: string;
     requiresAttachmentRebind?: boolean;
@@ -142,6 +149,10 @@ interface ChatComposerProps {
   onQueueMessage?: (overrideText?: string) => void | Promise<void>;
   onRemoveQueuedMessage: (id: string) => void;
   onRestoreQueuedMessage?: (id: string) => void;
+  /** 立刻发送：交给网关插进当前回合（缺省时不渲染该操作）。 */
+  onSteerQueuedMessage?: (id: string) => void;
+  /** 「立刻发送」此刻不可用的原因（会话等待审批 / 回答时给出）。 */
+  steerDisabledHint?: string;
   /** 当前网关配置的单条消息字符上限。 */
   messageMaxChars?: number;
   /** 传入 overrideText 时以该文本发送，用于合并折叠的粘贴内容。 */
@@ -263,6 +274,8 @@ export function ChatComposer({
   onQueueMessage,
   onRemoveQueuedMessage,
   onRestoreQueuedMessage,
+  onSteerQueuedMessage,
+  steerDisabledHint,
   messageMaxChars,
   onSend,
   onStop,
@@ -770,6 +783,8 @@ export function ChatComposer({
               queuedMessages={queuedMessages}
               onRemoveQueuedMessage={onRemoveQueuedMessage}
               onRestoreQueuedMessage={onRestoreQueuedMessage}
+              onSteerQueuedMessage={onSteerQueuedMessage}
+              steerDisabledHint={steerDisabledHint}
             />
 
             {/* 表面（背景 / 渐变 / 毛玻璃）统一由 .composer-shell 承载，

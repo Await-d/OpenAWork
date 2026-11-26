@@ -4,6 +4,7 @@ import type {
   Session,
   SessionActiveStream,
   SessionMessageRatingRecord,
+  SessionRunQueueState,
   SessionStatusReadModel,
   SessionTask,
   PendingPermissionRequest,
@@ -19,6 +20,8 @@ import { createSessionsClient } from '@openAwork/web-client';
 import type { ChatRightPanelState } from '../../state/chat-stream-state.js';
 import { reconcileSnapshotChatMessages } from '../../../../components/conversation-runtime/messages/support.js';
 import { collectSubagentNotices } from '../../../../components/conversation-runtime/messages/subagent-notices.js';
+import { collectDispatchAnchorGroups } from '../../../../components/conversation-runtime/messages/dispatch-anchor-groups.js';
+import type { ChatRenderDispatchGroup } from '../../../../components/chat/message/chat-message-group-list.js';
 import type { SubagentNotice } from '@openAwork/shared';
 import {
   prepareSessionRecoveryState,
@@ -77,6 +80,18 @@ export interface SessionSnapshotLoaderSetters {
       PendingQuestionRequest[] | ((prev: PendingQuestionRequest[]) => PendingQuestionRequest[]),
   ) => void;
   setSessionStateStatus: (value: SessionStateStatus | null) => void;
+  /**
+   * 执行槽位排队状态（`/status` 的 `runQueue`）。
+   *
+   * 与 `setRecoveryActiveStream` 同一套「值等则沿用旧引用」语义：本 loader 每 3s 跑一拍，
+   * 无条件写新对象会让 ChatPage 每拍重渲染。
+   */
+  setSessionRunQueue: (
+    value:
+      | SessionRunQueueState
+      | null
+      | ((prev: SessionRunQueueState | null) => SessionRunQueueState | null),
+  ) => void;
   setRecoveryActiveStream: (
     value:
       | SessionActiveStream
@@ -98,6 +113,14 @@ export interface SessionSnapshotLoaderSetters {
    * 因此通知同样是**窗口内子集**——与转录可见范围一致，属预期。
    */
   setSubagentNotices: (value: SubagentNotice[]) => void;
+  /**
+   * 派工锚点卡群组。
+   *
+   * 必须在**首屏**这里就写入：`prepared.normalizedMessages` 是已归一化的
+   * `ChatMessage[]`，`role: 'synthetic'` 的锚点行在这一步就被丢弃了；
+   * 只在翻页路径收集会让卡片必须滚到历史页才出现。
+   */
+  setDispatchAnchors: (value: ChatRenderDispatchGroup[]) => void;
 }
 
 export interface SessionSnapshotLoaderReturn {
@@ -123,6 +146,16 @@ export interface SessionSnapshotLoaderReturn {
        */
       incrementalRunEvents?: boolean;
       messageLimit?: number;
+      /**
+       * 观察**服务端视图**（归一化后、尚未与本地合流）的钩子。
+       *
+       * 存在的唯一理由：收尾后要判断「这一轮的终轮助手消息服务端是否已落库」。
+       * 合流结果区分不了「服务端带来了」与「本地本来就有」——本地那条恰恰可能就是
+       * 空壳（见 `final-round-confirmation`），所以必须看服务端那一份。
+       *
+       * 钩子只能观察，不得改写数组；抛错会中断本次加载（调用方自行保证不抛）。
+       */
+      onSnapshot?: (messages: ChatMessage[]) => void;
       replaceMessages?: boolean;
       signal?: AbortSignal;
       since?: number;
@@ -149,9 +182,11 @@ export function useSessionSnapshotLoader(
     setPendingPermissions,
     setPendingQuestions,
     setSessionStateStatus,
+    setSessionRunQueue,
     setRecoveryActiveStream,
     setLatestUpstreamSummary,
     setSubagentNotices,
+    setDispatchAnchors,
     setRecoveredStreamSnapshot,
     setIsSessionSnapshotReady,
   } = setters;
@@ -227,6 +262,7 @@ export function useSessionSnapshotLoader(
         preserveEqualList(previous, pendingInteractions.pendingQuestions),
       );
       setRecoveryActiveStream((previous) => preserveEqualValue(previous, status.activeStream));
+      setSessionRunQueue((previous) => preserveEqualValue(previous, status.runQueue ?? null));
       setWorkflowRuntime((previous) => preserveEqualValue(previous, status.workflowRuntime));
     },
     [
@@ -294,6 +330,7 @@ export function useSessionSnapshotLoader(
          */
         incrementalRunEvents?: boolean;
         messageLimit?: number;
+        onSnapshot?: (messages: ChatMessage[]) => void;
         replaceMessages?: boolean;
         signal?: AbortSignal;
         since?: number;
@@ -362,6 +399,13 @@ export function useSessionSnapshotLoader(
       }
 
       const prepared = prepareSessionRecoveryState(recovery);
+      // 服务端视图的观察钩子（见类型注释：收尾确认专用）。放在合流之前、transition
+      // 之外：调用方要的是「服务端此刻到底有没有这一轮」，与本地状态和提交时机无关。
+      options?.onSnapshot?.(prepared.normalizedMessages);
+      // 锚点从**原始**快照行收集：`normalizedMessages` 不含 synthetic 行。
+      // 放在 transition 外是故意的——它只是一次数组替换，不参与消息合并，
+      // 跟着 transition 延迟反而会让卡片比消息晚一拍出现。
+      setDispatchAnchors(collectDispatchAnchorGroups(recovery.session.messages));
       // Mark recovery-driven state syncs as a transition so React can split
       // the commit across frames and yield to higher-priority work (input,
       // SSE `message` handler). Without this, a fresh recovery payload of

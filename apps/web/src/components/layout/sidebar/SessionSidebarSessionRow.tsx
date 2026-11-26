@@ -121,6 +121,7 @@ export function SessionSidebarSessionRow({
         icon: DeleteIcon,
         onClick: () => void quickDeleteSession(session.id),
         disabled: deleting,
+        loading: deleting,
         danger: true,
       },
     ],
@@ -141,30 +142,11 @@ export function SessionSidebarSessionRow({
         background: isActive
           ? 'color-mix(in oklch, var(--accent) 15%, transparent)'
           : 'transparent',
-        color: isActive
-          ? 'var(--accent)'
-          : isPinned(session.id)
-            ? 'var(--accent)'
-            : 'var(--fg-muted)',
+        color: isActive ? 'var(--accent)' : 'var(--fg-muted)',
         transition: 'background 120ms ease',
       }}
     >
-      {isPinned(session.id) ? (
-        <svg
-          width="13"
-          height="13"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="2"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          aria-hidden="true"
-        >
-          <line x1="12" y1="17" x2="12" y2="22" />
-          <path d="M5 17H19V15L17 9V4H18V2H6V4H7V9L5 15V17Z" />
-        </svg>
-      ) : sessionIcon ? (
+      {sessionIcon ? (
         <span aria-hidden="true" style={{ fontSize: 14, lineHeight: 1 }}>
           {sessionIcon}
         </span>
@@ -332,6 +314,8 @@ export function SessionSidebarSessionRow({
         leadingSlot={leadingSlot}
         meta={metaNode}
         actions={actions}
+        pinned={isPinned(session.id)}
+        busy={deleting}
         hideMetaOnHover={true}
         onSelect={openChatSession}
         onContextMenu={(event, id) => {

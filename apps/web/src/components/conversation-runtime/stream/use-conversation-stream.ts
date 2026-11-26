@@ -71,6 +71,7 @@ import {
   upsertPermissionEventMessage,
 } from '../messages/support.js';
 import { makeOrderedMessageId } from '../messages/ordered-id.js';
+import { notifyQueuedMessageSteeringApplied } from '../../../utils/chat/composer-queue-events.js';
 import type { SessionStateStatus } from '../session/session-runtime.js';
 
 /** Chat-only events that this hook does NOT handle directly. The consumer
@@ -139,6 +140,16 @@ export interface ConversationStreamConfig {
   onStreamError?: (code: string, message?: string) => void;
   /** Optional hook called when a terminal upstream summary arrives. */
   onUpstreamSummary?: (summary: UpstreamStreamSummary) => void;
+  /**
+   * 已提交消息的快照读取器。
+   *
+   * `tool_result` 有两种来源：① attach / 重连时 result 先于 `tool_call_delta` 到达，
+   * 该 `toolCallId` 在历史里还没有归属，必须往当前流的 segments 插占位段等补齐；
+   * ② 续跑（提问回答 / 审批通过）时该 `toolCallId` 属于**上一轮**，历史里已有归属，
+   * 由 `applyToolResultToLocalAssistantMessages` 就地覆盖，此时再插占位会并存两条。
+   * 两者只能靠「历史里有没有」区分，故需要这份快照；未提供时退回 ① 的行为。
+   */
+  getMessages?: () => ChatMessage[];
 }
 
 export interface ConversationStreamHandlers {
@@ -621,20 +632,40 @@ export function useConversationStream(
           status: 'completed',
           toolName: event.toolName,
         });
-        acc.segments = applyToolResultToStreamingSegment(acc.segments, {
-          toolCallId: event.toolCallId,
-          output: event.output,
-          isError: hasPendingPermission ? false : event.isError,
-          status: hasPendingPermission ? 'paused' : event.isError ? 'failed' : 'completed',
-          ...(event.attachments && event.attachments.length > 0
-            ? { attachments: event.attachments }
-            : {}),
-          ...(hasPendingPermission && event.pendingPermissionRequestId
-            ? { pendingPermissionRequestId: event.pendingPermissionRequestId }
-            : {}),
-          ...(event.resumedAfterApproval ? { resumedAfterApproval: true } : {}),
-        });
-        setters.setStreamingSegments(acc.segments);
+        // 该 `toolCallId` 若已在**已提交**的 assistant 消息里（续跑：提问回答 / 审批
+        // 通过），它的归属就是那条历史消息，由下面的
+        // `applyToolResultToLocalAssistantMessages` 就地覆盖成答案；此处若再插占位段，
+        // 界面上会出现两条同 `toolCallId` 的条目（一条历史、一条当前流）。
+        // 只有历史里没有时（attach / 重连）才需要占位等 `tool_call_delta` 补齐。
+        // 探测口径与 `permission-merge.ts` 的预筛一致：有 parts 看 parts，旧格式看 content。
+        const alreadyCommitted = (configRef.current.getMessages?.() ?? []).some(
+          (message) =>
+            message.role === 'assistant' &&
+            (message.parts && message.parts.length > 0
+              ? message.parts.some(
+                  (part) => part.type === 'tool' && part.toolCallId === event.toolCallId,
+                )
+              : message.content.includes(event.toolCallId)),
+        );
+        if (!alreadyCommitted) {
+          acc.segments = applyToolResultToStreamingSegment(acc.segments, {
+            toolCallId: event.toolCallId,
+            // 续跑（提问回答 / 审批通过）不会再有该 toolCallId 的 tool_call_delta，
+            // 占位段必须自带真实工具名，否则会永久显示成「工具调用」。
+            toolName: event.toolName,
+            output: event.output,
+            isError: hasPendingPermission ? false : event.isError,
+            status: hasPendingPermission ? 'paused' : event.isError ? 'failed' : 'completed',
+            ...(event.attachments && event.attachments.length > 0
+              ? { attachments: event.attachments }
+              : {}),
+            ...(hasPendingPermission && event.pendingPermissionRequestId
+              ? { pendingPermissionRequestId: event.pendingPermissionRequestId }
+              : {}),
+            ...(event.resumedAfterApproval ? { resumedAfterApproval: true } : {}),
+          });
+          setters.setStreamingSegments(acc.segments);
+        }
         // Also reflect the tool result in any already-committed assistant
         // message (multi-round streams).
         setters.setMessages((prev) => applyToolResultToLocalAssistantMessages(prev, event));
@@ -698,6 +729,37 @@ export function useConversationStream(
       // ─── question_replied ─────────────────────────────────────────
       if (event.type === 'question_replied') {
         setters.setSessionStateStatus(event.status === 'answered' ? 'running' : 'idle');
+        return;
+      }
+
+      // ─── user_message（待发队列「立刻发送」插入的用户消息）──────────
+      // 网关在本回合的工具调用边界把这条消息写进历史并立即广播；客户端必须把它渲染成
+      // 普通用户气泡，否则用户会看到「模型在回应一句我从没见过的话」。
+      // 幂等：`messageId` 就是 message_v2 主键，快照先到时就已有同 id，直接跳过。
+      if (event.type === 'user_message') {
+        setters.setMessages((prev) =>
+          prev.some((message) => message.id === event.messageId)
+            ? prev
+            : [
+                ...prev,
+                {
+                  id: event.messageId,
+                  role: 'user',
+                  content: event.text,
+                  rawContent:
+                    event.text.length > 0 ? [{ type: 'text' as const, text: event.text }] : [],
+                  createdAt: event.occurredAt ?? Date.now(),
+                  tokenEstimate: estimateTokenCount(event.text),
+                  status: 'completed',
+                },
+              ],
+        );
+        if (event.queueItemId) {
+          notifyQueuedMessageSteeringApplied({
+            itemId: event.queueItemId,
+            sessionId: configRef.current.sessionId ?? '',
+          });
+        }
         return;
       }
 

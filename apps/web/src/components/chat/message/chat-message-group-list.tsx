@@ -1,9 +1,16 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useSubagentProgress } from '../subagent-progress.js';
 import type { SubagentNotice } from '@openAwork/shared';
+import {
+  DispatchAnchorCard,
+  estimateDispatchCardHeight,
+} from '../dispatch/dispatch-anchor-card.js';
 import { SubagentNoticeRow } from '@openAwork/shared-ui';
 import type { ChatMessage, ChatUsageDetails } from '../../conversation-runtime/messages/support.js';
-import { readAssistantTracePayload } from '../../conversation-runtime/messages/support.js';
+import {
+  isAssistantReplyMessage,
+  readAssistantTracePayload,
+} from '../../conversation-runtime/messages/support.js';
 import { CHAT_SCROLL_BOTTOM_SPACER_HEIGHT } from '../../conversation-runtime/scroll/scroll-constants.js';
 import {
   InlinePermissionQuickBar,
@@ -70,7 +77,17 @@ export interface ChatRenderNoticeGroup {
   notice: SubagentNotice;
 }
 
-export type ChatRenderGroup = ChatRenderMessageGroup | ChatRenderNoticeGroup;
+export interface ChatRenderDispatchGroup {
+  kind: 'dispatch-card';
+  /** 与消息组同一时间轴，用于按位置排序。 */
+  createdAt: number;
+  key: string;
+  dispatchId: string;
+  itemCount: number;
+}
+
+export type ChatRenderGroup =
+  ChatRenderMessageGroup | ChatRenderNoticeGroup | ChatRenderDispatchGroup;
 
 export interface ChatProviderDescriptor {
   id: string;
@@ -170,8 +187,12 @@ export function ChatMessageGroupList({
   const dividerLabels = useMemo(() => computeDividerLabels(groups), [groups]);
 
   /**
-   * 「仅最新一条消息展示统计信息」的判定基准：倒序找最后一个 assistant 组的
-   * 最后一条 entry（同一组内可能有多条 assistant 消息，只有末尾那条是最新）。
+   * 「仅最新一条消息展示统计信息」的判定基准：倒序找最后一个 assistant 组里
+   * 最后一条**真正的回复**（同一组内可能有多条消息，只有末尾那条是最新）。
+   *
+   * 必须跳过 assistant 事件卡（权限 / 工具结果 / 压缩 / 审计）：它们不是回复正文，
+   * 一旦夺走「最新」身份，真正的回复就会被当成历史折叠（高度骤降 ⇒ 滚动钳位 ⇒ 视口
+   * 停在历史位置、跟随挂起）。判定单一来源：`isAssistantReplyMessage`。
    *
    * 在列表顶层算一次而不是在每行内算：虚拟化与非虚拟化两条分支共用同一结果，
    * MessageRow 也不必再订阅列表结构。groups 引用变化才重算，倒序扫描通常
@@ -181,8 +202,10 @@ export function ChatMessageGroupList({
     for (let groupIndex = groups.length - 1; groupIndex >= 0; groupIndex -= 1) {
       const group = groups[groupIndex];
       if (!group || group.kind !== 'messages' || group.role !== 'assistant') continue;
-      const lastEntry = group.entries[group.entries.length - 1];
-      if (lastEntry) return lastEntry.message.id;
+      for (let entryIndex = group.entries.length - 1; entryIndex >= 0; entryIndex -= 1) {
+        const entry = group.entries[entryIndex];
+        if (entry && isAssistantReplyMessage(entry.message)) return entry.message.id;
+      }
     }
     return null;
   }, [groups]);
@@ -257,7 +280,7 @@ function computeDividerLabels(groups: ChatRenderGroup[]): Array<string | null> {
 }
 
 function readGroupTimestamp(group: ChatRenderGroup): number | null {
-  if (group.kind === 'subagent-notice') {
+  if (group.kind === 'subagent-notice' || group.kind === 'dispatch-card') {
     return group.createdAt;
   }
   const first = group.entries[0]?.message;
@@ -662,6 +685,31 @@ const ChatGroupBlock = React.memo(function ChatGroupBlock({
     );
   }
 
+  if (group.kind === 'dispatch-card') {
+    return (
+      <div
+        className="chat-message-group"
+        data-chat-group-root="true"
+        data-group-key={group.key}
+        data-role="synthetic"
+      >
+        {timeDividerLabel ? <TimeDividerRow label={timeDividerLabel} /> : null}
+        {/* 与通知行同一套列骨架（占位头像 + 同一条 flex gap）：卡片要和相邻消息的
+            **内容列**左对齐，窄屏下 gap 收窄也自动跟随。
+            用普通 `chat-message-row` 而不是 `--notice` 修饰符：卡片有自己的纵向
+            呼吸（`dispatch-plan` 的边框与内边距），不该继承紧凑通知行的行高约束。 */}
+        <div className="chat-message-row" data-role="synthetic">
+          <div className="chat-message-avatar-frame" aria-hidden="true">
+            <div className="chat-message-avatar-spacer" />
+          </div>
+          <div className="chat-message-main">
+            <DispatchAnchorCard dispatchId={group.dispatchId} itemCount={group.itemCount} />
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div
       className="chat-message-group"
@@ -777,6 +825,10 @@ function readGroupContentMetrics(group: ChatRenderGroup): GroupContentMetrics {
   if (group.kind === 'subagent-notice') {
     // 通知行是固定高度的单行，内容权重只用于高度估算的兜底。
     metrics = { contentWeight: 0, statuses: group.notice.state };
+  } else if (group.kind === 'dispatch-card') {
+    // 卡片内容由 `DispatchAnchorCard` 自己轮询，本层看不到 item 列表；
+    // 只按锚点记录的事项数给一个内容权重兜底（仅影响高度估算）。
+    metrics = { contentWeight: group.itemCount * 16, statuses: '' };
   } else {
     let contentWeight = 0;
     const statuses: string[] = [];
@@ -805,6 +857,11 @@ function getGroupLayoutSignature(group: ChatRenderGroup): string {
   let signature: string;
   if (group.kind === 'subagent-notice') {
     signature = `notice:${group.notice.id}:${group.notice.state}:${group.notice.description}`;
+  } else if (group.kind === 'dispatch-card') {
+    // **刻意不含运行状态**：签名一变就会触发虚拟化重算与重排，而状态每 2s
+    // 随轮询变化一次。状态只影响卡片内部高度，由 ResizeObserver 实测纠偏；
+    // 把它写进签名等于让整个时间线每 2s 重排一次。
+    signature = `dispatch:${group.dispatchId}:${group.itemCount}`;
   } else {
     signature = group.entries
       .map((entry) => {
@@ -863,6 +920,11 @@ function estimateGroupHeight(group: ChatRenderGroup): number {
   if (group.kind === 'subagent-notice') {
     // 单行紧凑通知：行高 16px + 上下各 8px padding + 8px 兜底。
     return 16 + 8 + 8 + 8;
+  }
+
+  if (group.kind === 'dispatch-card') {
+    // 首帧估高；挂载后由 ResizeObserver 实测覆盖。
+    return estimateDispatchCardHeight(group.itemCount);
   }
 
   let estimatedContentHeight = 0;

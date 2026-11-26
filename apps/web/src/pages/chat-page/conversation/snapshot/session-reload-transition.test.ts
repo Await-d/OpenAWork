@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  resolveSnapshotSyncUnseenCount,
   shouldPreserveActiveLocalStream,
   shouldPreserveFreshBootstrapStream,
 } from './session-reload-transition.js';
@@ -88,5 +89,51 @@ describe('shouldPreserveActiveLocalStream', () => {
         requestedSessionId: 'session-2',
       }),
     ).toBe(false);
+  });
+});
+
+describe('resolveSnapshotSyncUnseenCount', () => {
+  it('缓存视图 + 用户不在底部 → 提示新增条数', () => {
+    expect(
+      resolveSnapshotSyncUnseenCount({
+        following: false,
+        nextCount: 14,
+        previousCount: 10,
+        restoredFromCache: true,
+      }),
+    ).toBe(4);
+  });
+
+  it('用户仍在底部时不需要入口（内容会平滑进入视口）', () => {
+    expect(
+      resolveSnapshotSyncUnseenCount({
+        following: true,
+        nextCount: 14,
+        previousCount: 10,
+        restoredFromCache: true,
+      }),
+    ).toBe(0);
+  });
+
+  it('非缓存路径不提示：骨架屏已经表达过加载中', () => {
+    expect(
+      resolveSnapshotSyncUnseenCount({
+        following: false,
+        nextCount: 14,
+        previousCount: 0,
+        restoredFromCache: false,
+      }),
+    ).toBe(0);
+  });
+
+  it('快照反而更少时钳成 0，不渲染「负数条新消息」', () => {
+    expect(
+      resolveSnapshotSyncUnseenCount({
+        following: false,
+        nextCount: 6,
+        previousCount: 10,
+        restoredFromCache: true,
+      }),
+    ).toBe(0);
   });
 });

@@ -131,4 +131,42 @@ describe('useSessionViewCache', () => {
 
     expect(result.current.restore('session-1')?.distanceFromBottom).toBe(0);
   });
+
+  it('条目数超上限时淘汰最旧的会话视图', () => {
+    const { result } = renderHook(() => useSessionViewCache());
+
+    // 上限是 4：连续存入 6 个会话后，最早的两个应当被挤掉。
+    for (let index = 0; index < 6; index += 1) {
+      result.current.save(`session-${index}`, [MESSAGE_FIXTURE], null);
+    }
+
+    expect(result.current.restore('session-0')).toBeNull();
+    expect(result.current.restore('session-1')).toBeNull();
+    expect(result.current.restore('session-2')).not.toBeNull();
+    expect(result.current.restore('session-5')).not.toBeNull();
+  });
+
+  it('消息总条数超预算时淘汰最旧条目（长会话先被挤掉）', () => {
+    const { result } = renderHook(() => useSessionViewCache());
+    // 每条会话 1500 条：两条就已超过 4000 条预算，必须淘汰最旧的那条。
+    const longSession = Array.from({ length: 1500 }, (_, index) => ({
+      ...MESSAGE_FIXTURE,
+      id: `m-${index}`,
+    }));
+
+    result.current.save('long-a', longSession, null);
+    result.current.save('long-b', longSession, null);
+    result.current.save('long-c', longSession, null);
+
+    // 淘汰后只剩最新两条的一部分（预算 4000 → 最多容纳两条 1500 条）。
+    expect(result.current.restore('long-a')).toBeNull();
+    expect(result.current.restore('long-c')).not.toBeNull();
+    // 当前会话永不被自己挤掉：即使单条就超预算，也保留它。
+    const oversize = Array.from({ length: 5000 }, (_, index) => ({
+      ...MESSAGE_FIXTURE,
+      id: `big-${index}`,
+    }));
+    result.current.save('huge', oversize, null);
+    expect(result.current.restore('huge')).not.toBeNull();
+  });
 });

@@ -300,6 +300,15 @@ export function applyToolResultToStreamingSegment(
   segments: ChatMessagePart[],
   toolResult: {
     toolCallId: string;
+    /**
+     * 真实工具名。占位段靠它显示正确名称。
+     *
+     * 占位段原本硬编码 `tool` 并依赖「匹配的 `tool_call_delta` 到达时补齐」，
+     * 该假设只在 attach / 断线重连（result 先于 delta）成立。**续跑场景下该
+     * `toolCallId` 的 tool_call 属于上一轮，永远不会再有 delta**，于是占位段
+     * 会永久显示成「工具调用」而不是真实工具名（如 `AskUserQuestion`）。
+     */
+    toolName?: string;
     output?: unknown;
     isError?: boolean;
     status?: 'running' | 'paused' | 'completed' | 'failed';
@@ -318,7 +327,7 @@ export function applyToolResultToStreamingSegment(
       id: toolResult.toolCallId,
       type: 'tool',
       toolCallId: toolResult.toolCallId,
-      toolName: 'tool',
+      toolName: toolResult.toolName ?? 'tool',
       input: {},
       ...(toolResult.output !== undefined ? { output: toolResult.output } : {}),
       ...(toolResult.isError !== undefined ? { isError: toolResult.isError } : {}),

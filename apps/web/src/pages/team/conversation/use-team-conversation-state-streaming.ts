@@ -30,7 +30,10 @@ import { resolveChatThinkingRequest } from '../../chat-page/conversation/setting
 import { useConversationStream } from '../../../components/conversation-runtime/stream/use-conversation-stream.js';
 import { makeOrderedMessageId } from '../../../components/conversation-runtime/messages/ordered-id.js';
 import { estimateTokenCount } from '../../../components/conversation-runtime/messages/support.js';
-import { toTeamRoleLayer } from './team-conversation-load-policy.js';
+import {
+  TEAM_CHILD_SESSION_REFRESH_DEBOUNCE_MS,
+  toTeamRoleLayer,
+} from './team-conversation-load-policy.js';
 import type { TeamConversationState } from './team-conversation-state-contract.js';
 
 export interface UseTeamConversationStreamingOptions {
@@ -289,6 +292,10 @@ export function useTeamConversationStreaming(
     {
       sessionId,
       requestStartedAt,
+      // 本 hook 只收到 `setMessages`、没有 messages 快照，因此暂不提供 `getMessages`：
+      // 未提供时流层退回「插占位 + 等 tool_call_delta 补齐」的既有行为（无回归）。
+      // chat 侧已接线；待本层能读到 messages 后补齐，否则 team 会话续跑仍会出现
+      // 与历史条目并存的占位段。
       onChatOnlyEvent: (event) => onChatOnlyEventRef.current?.(event),
       onStreamDone: () => {
         // Mirror finalized assistant message back through reload so the
@@ -749,28 +756,55 @@ export function useTeamConversationStreaming(
     setActiveStreamFirstTokenLatencyMs,
   ]);
 
-  // ─── 子 session 流式：为 childSessions 中 running 的子 session 注册 handler ──
+  // ─── 子 session 流式：为 childSessions 里的每个子 session 注册 handler ──
   // multi-attach SSE 会为所有 running session 建立连接并接收 RunEvent，
-  // 但默认只有当前聚焦 session 注册了 handler。子 session (executor/reviewer)
-  // 的流式 token 事件会被 multi-attach-store 接收但无 handler 消费，被丢弃。
-  // 这里为每个 running 子 session 注册一个简化的 handler，将 text_delta
-  // 累积到 childSessions 对应项的流式消息中，实现子 session 的实时流式展示。
+  // 但默认只有当前聚焦 session 注册了 handler。子 session 的流式 token 事件会被
+  // multi-attach-store 接收但无 handler 消费，被丢弃。
+  //
+  // 三条口径（改这里之前先读完）：
+  //   1. **不做层级白名单**。子会话的 role_layer 取值是 `user / reception / pm1 /
+  //      pm2 / executor / tester / reviewer`，历史实现只放行 pm1/pm2/executor/reviewer，
+  //      于是 tester 层与 user 层的实时输出会被静默丢弃。`childSessions` 本身已经
+  //      只含子会话（不含当前会话），不需要再按层级筛一遍。
+  //   2. **text_delta 逐 token 累积**（唯一在客户端本地合并的事件类型），
+  //      其余事件不在这里拼装 —— 它们的正文只有快照里才有。
+  //   3. **终态必须清理流式占位**。历史实现只处理 text_delta，`done` 被直接丢掉，
+  //      于是流结束后那条 `streaming:<id>` 消息永远留在卡片里，卡片一直显示
+  //      「正在生成」+ 半截文本，直到某次快照覆盖它。
   const childStreamBuffersRef = useRef<Map<string, string>>(new Map());
+  const childRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /** 最新一份 childSessions —— handler 注册只跟签名变，但遍历时要用最新数据。 */
+  const childSessionsRef = useRef(childSessions);
+  useEffect(() => {
+    childSessionsRef.current = childSessions;
+  }, [childSessions]);
+
+  // id + 层级的签名：层级的首次快照可能是 null（metadata 晚于 sessions 行落库），
+  // 只按 id 判定会让 handler 集合一直停在旧值上。
+  const childSessionSignature = childSessions
+    .map((child) => `${child.id}:${child.role_layer ?? ''}`)
+    .join(',');
 
   useEffect(() => {
-    // 找出所有可能是 running 的子 session（executor/reviewer/pm1/pm2 层级）
-    const runningChildren = childSessions.filter(
-      (child) =>
-        child.role_layer === 'executor' ||
-        child.role_layer === 'reviewer' ||
-        child.role_layer === 'pm1' ||
-        child.role_layer === 'pm2',
-    );
-    if (runningChildren.length === 0) return undefined;
+    const children = childSessionsRef.current;
+    if (children.length === 0) return undefined;
+
+    /**
+     * 合并刷新：工具调用 / 工具结果 / 进度都不在客户端重建，只标脏。
+     * 逐条 reload 会把 `/recovery` 打成热点，完全不刷新又会让卡片停在旧内容上 ——
+     * 所以按 `TEAM_CHILD_SESSION_REFRESH_DEBOUNCE_MS` 窗口合并成一次快照拉取。
+     */
+    const scheduleChildRefresh = () => {
+      if (childRefreshTimerRef.current) return;
+      childRefreshTimerRef.current = setTimeout(() => {
+        childRefreshTimerRef.current = null;
+        void reloadRef.current();
+      }, TEAM_CHILD_SESSION_REFRESH_DEBOUNCE_MS);
+    };
 
     const unregisters: Array<() => void> = [];
 
-    for (const child of runningChildren) {
+    for (const child of children) {
       const childSessionId = child.id;
       const streamingMsgId = `streaming:${childSessionId}`;
 
@@ -817,6 +851,28 @@ export function useTeamConversationStreaming(
               };
             }),
           );
+          return;
+        }
+
+        // 本轮已结束：先本地摘掉流式占位（卡片立刻停止「正在生成」），
+        // 再拉一次权威快照，让正式消息与终态标识补上来。
+        // `isMultiAttachTerminalEvent` 已排除流内非终态错误，语义与主会话一致。
+        if (isMultiAttachTerminalEvent(event)) {
+          childStreamBuffersRef.current.delete(childSessionId);
+          setChildSessions((prev) =>
+            prev.map((cs) =>
+              cs.id === childSessionId
+                ? { ...cs, messages: cs.messages.filter((m) => m.id !== streamingMsgId) }
+                : cs,
+            ),
+          );
+          scheduleChildRefresh();
+          return;
+        }
+
+        // 其他内容事件（工具调用 / 工具结果 / 进度）：卡片要跟着走。
+        if (isMultiAttachContentEvent(event)) {
+          scheduleChildRefresh();
         }
       };
 
@@ -831,7 +887,25 @@ export function useTeamConversationStreaming(
         unregister();
       }
     };
-  }, [childSessions.length, childSessions.map((c) => c.id).join(',')]);
+    // `childSessions` 每次快照都是新数组，直接入依赖会不停重建 handler。这里只依赖
+    // id + 层级的签名，遍历取 ref 里的最新值。
+    //
+    // ⚠️ 合并刷新的计时器**不在这里清**：子会话集合变化会重建本 effect，顺手清掉
+    // 待触发的刷新等于把那一次（可能正是「子会话刚跑完」的那一次）丢掉。
+    // 它的生命周期跟组件绑定，见下面的卸载清理。
+  }, [childSessionSignature, setChildSessions]);
+
+  // 卸载即收口：丢掉未触发的合并刷新与残留的流式缓冲。
+  useEffect(
+    () => () => {
+      if (childRefreshTimerRef.current) {
+        clearTimeout(childRefreshTimerRef.current);
+        childRefreshTimerRef.current = null;
+      }
+      childStreamBuffersRef.current.clear();
+    },
+    [],
+  );
 
   // 同上：去手写 memo 包装。
   const replyPermission: TeamConversationState['replyPermission'] = async (

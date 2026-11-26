@@ -721,6 +721,8 @@ export function useChatConversationState(
     {
       sessionId,
       requestStartedAt,
+      // 让流层能判断 tool_result 是否已有历史归属（续跑时不该再插占位段）。
+      getMessages: () => messages,
       onChatOnlyEvent: (event) => onChatOnlyEventRef.current?.(event),
       onStreamDone: () => {
         // Mirror finalized assistant message back through reload so the

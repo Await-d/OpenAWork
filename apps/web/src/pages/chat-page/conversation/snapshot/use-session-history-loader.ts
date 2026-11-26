@@ -4,6 +4,8 @@ import type { SubagentNotice } from '@openAwork/shared';
 import { createSessionsClient } from '@openAwork/web-client';
 import type { ChatMessage } from '../../../../components/conversation-runtime/messages/support.js';
 import { collectSubagentNotices } from '../../../../components/conversation-runtime/messages/subagent-notices.js';
+import { collectDispatchAnchorGroups } from '../../../../components/conversation-runtime/messages/dispatch-anchor-groups.js';
+import type { ChatRenderDispatchGroup } from '../../../../components/chat/message/chat-message-group-list.js';
 import {
   createSessionHistoryPager,
   prependHistoricalMessages,
@@ -20,6 +22,7 @@ interface SessionHistoryLoaderOptions {
   isCurrentSessionView: (sessionId: string, epoch: number) => boolean;
   setMessages: Dispatch<SetStateAction<ChatMessage[]>>;
   setSubagentNotices: Dispatch<SetStateAction<SubagentNotice[]>>;
+  setDispatchAnchors: Dispatch<SetStateAction<ChatRenderDispatchGroup[]>>;
   setServerTotalTurnCount: (value: number | null) => void;
 }
 
@@ -34,6 +37,7 @@ export function useSessionHistoryLoader(options: SessionHistoryLoaderOptions) {
     isCurrentSessionView,
     setMessages,
     setSubagentNotices,
+    setDispatchAnchors,
     setServerTotalTurnCount,
   } = options;
   const pagerRef = useRef<{
@@ -91,6 +95,17 @@ export function useSessionHistoryLoader(options: SessionHistoryLoaderOptions) {
                 return older.length > 0 ? [...older, ...previous] : previous;
               });
             }
+            // 派工锚点与通知同源（同一批 raw 里按 `metadata.source` 分流），
+            // 翻页时同样向前合并：锚点卡的位置由消息自身时间戳决定。
+            const anchors = collectDispatchAnchorGroups(rawMessages);
+            if (anchors.length > 0) {
+              setDispatchAnchors((previous) => {
+                if (!isCurrent()) return previous;
+                const keys = new Set(previous.map((anchor) => anchor.key));
+                const older = anchors.filter((anchor) => !keys.has(anchor.key));
+                return older.length > 0 ? [...older, ...previous] : previous;
+              });
+            }
             setHistoryState({ sessionId, epoch, more });
             if (!more) setServerTotalTurnCount(null);
           },
@@ -112,6 +127,7 @@ export function useSessionHistoryLoader(options: SessionHistoryLoaderOptions) {
       setMessages,
       setServerTotalTurnCount,
       setSubagentNotices,
+      setDispatchAnchors,
       token,
     ],
   );

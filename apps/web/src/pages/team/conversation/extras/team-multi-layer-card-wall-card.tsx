@@ -342,7 +342,17 @@ export function LayerRoleCard({
         </div>
       ) : null}
 
-      <div ref={scrollRef} style={expanded ? EXPANDED_BODY_STYLE : COLLAPSED_BODY_STYLE}>
+      {/*
+        消息区。`data-testid` 是给真实浏览器验收用的稳定锚点：React 会把
+        `overflowX` + `overflowY` 合成 `overflow: hidden auto` 简写，
+        harness 里靠 style 字符串匹配会拿不到这个容器（曾因此误判「贴底失效」）。
+      */}
+      <div
+        ref={scrollRef}
+        data-testid="team-card-message-body"
+        data-expanded={expanded ? 'true' : 'false'}
+        style={expanded ? EXPANDED_BODY_STYLE : COLLAPSED_BODY_STYLE}
+      >
         {hiddenCount > 0 ? <div style={OMITTED_STYLE}>更早 {hiddenCount} 条已折叠</div> : null}
 
         {expanded ? (

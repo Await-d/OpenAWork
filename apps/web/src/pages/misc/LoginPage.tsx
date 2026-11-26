@@ -115,7 +115,9 @@ export default function LoginPage({ theme, onToggleTheme }: LoginPageProps = {})
             }
           }
           const data = await login(resolvedUrl, email, password);
-          setAuth(data.accessToken, email, data.refreshToken, data.expiresIn);
+          // 服务端会把账号规范化（trim + lowercase）后落库，本地也按同一口径存，
+          // 否则设置页显示的是用户原样输入（可能含空格/大写），与真实账号不一致。
+          setAuth(data.accessToken, email.trim().toLowerCase(), data.refreshToken, data.expiresIn);
           void preloadRouteModuleByPath('/chat');
           void navigate('/chat', { replace: true });
           return null;
@@ -307,19 +309,20 @@ export default function LoginPage({ theme, onToggleTheme }: LoginPageProps = {})
 
               <div className="login-field">
                 <label className="login-label" htmlFor="login-email">
-                  邮箱
+                  账号
                 </label>
                 <div className="login-input-wrapper">
                   <MailIcon />
                   <input
                     id="login-email"
                     className="login-input login-input--icon"
-                    type="email"
+                    type="text"
                     value={email}
                     onChange={(e) => setEmail(e.target.value)}
                     required
-                    autoComplete="email"
-                    placeholder="your@email.com"
+                    autoComplete="username"
+                    spellCheck={false}
+                    placeholder="邮箱或用户名"
                   />
                 </div>
               </div>

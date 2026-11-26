@@ -114,6 +114,12 @@ export interface BaseSessionRowAction {
   onClick: () => void;
   disabled?: boolean;
   danger?: boolean;
+  /**
+   * 该操作正在执行（如删除请求进行中）。
+   * 用环形 spinner 替换图标，并标记 `aria-busy`，让用户点下去立刻看到反馈，
+   * 而不是只有按钮变灰、等接口返回才发生变化。
+   */
+  loading?: boolean;
 }
 
 export interface BaseSessionRowProps {
@@ -182,6 +188,18 @@ export interface BaseSessionRowProps {
    * 影响内边距、行间距、meta 行最小高度。
    */
   density?: BaseSessionRowDensity;
+  /**
+   * 置顶态：标题前渲染一枚小图钉，行底色换成淡强调色。
+   * 置顶只改变排序、不改变分组结构，所以必须给出行内标识——
+   * 否则用户只能靠「这条排在前面」去猜，排序一变就完全看不出来。
+   */
+  pinned?: boolean;
+  /**
+   * 行级忙碌态（如删除请求进行中）：整体降透明、时间槽位换成环形 spinner。
+   * 与 `actions[].loading` 互补——右键菜单触发时行内操作按钮并不可见，
+   * 只靠按钮 spinner 会看不到任何反馈。
+   */
+  busy?: boolean;
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -213,15 +231,16 @@ function SessionActionButton({ action, compact = false, visible }: SessionAction
       tabIndex={visible ? 0 : -1}
       disabled={action.disabled}
       title={action.title}
+      aria-busy={action.loading ? 'true' : undefined}
       style={{
         ...ACTION_BTN_STYLE,
         ...(compact ? { width: 18, height: 16, borderRadius: 4 } : {}),
         color: action.danger ? 'var(--danger)' : ACTION_BTN_STYLE.color,
-        opacity: action.disabled ? 0.45 : 1,
-        cursor: action.disabled ? 'wait' : 'pointer',
+        opacity: action.loading ? 1 : action.disabled ? 0.45 : 1,
+        cursor: action.loading ? 'progress' : action.disabled ? 'wait' : 'pointer',
       }}
     >
-      {action.icon}
+      {action.loading ? <span className="session-row-spinner" aria-hidden="true" /> : action.icon}
     </button>
   );
 }
@@ -255,6 +274,8 @@ export function BaseSessionRow({
   onRenameCommit,
   titleSlot,
   density = 'cozy',
+  pinned = false,
+  busy = false,
 }: BaseSessionRowProps) {
   const tokens = DENSITY[density];
   const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -331,6 +352,8 @@ export function BaseSessionRow({
       className="base-session-row"
       data-session-id={sessionId}
       data-session-state={dataState}
+      data-pinned={pinned ? 'true' : undefined}
+      data-busy={busy ? 'true' : undefined}
       onClick={handleClick}
       onKeyDown={handleKeyDown}
       onContextMenu={(event) => {
@@ -374,24 +397,36 @@ export function BaseSessionRow({
         border: '1px solid transparent',
         cursor: 'pointer',
         transition:
-          'background 160ms cubic-bezier(0.4, 0, 0.2, 1), border-color 160ms ease, box-shadow 160ms ease, transform 160ms ease',
+          'background 160ms cubic-bezier(0.4, 0, 0.2, 1), border-color 160ms ease, box-shadow 160ms ease, transform 160ms ease, opacity 160ms ease',
         position: 'relative',
+        // 态优先级：active > hovered > pinned > 默认。置顶只给淡强调底色，
+        // 不抢选中态的主视觉，也不额外加左侧色条（与 active/hover 的现有区分方式保持一致）。
         background: active
           ? 'color-mix(in srgb, var(--accent) 12%, var(--bg-overlay))'
           : hovered
             ? 'color-mix(in srgb, var(--fg-muted) 5%, transparent)'
+            : pinned
+              ? 'color-mix(in srgb, var(--accent) 7%, transparent)'
+              : 'transparent',
+        borderColor: active
+          ? 'color-mix(in srgb, var(--accent) 28%, transparent)'
+          : pinned
+            ? 'color-mix(in srgb, var(--accent) 15%, transparent)'
             : 'transparent',
-        borderColor: active ? 'color-mix(in srgb, var(--accent) 28%, transparent)' : 'transparent',
         boxShadow: active
           ? '0 1px 6px color-mix(in srgb, var(--accent) 14%, transparent)'
           : hovered
             ? 'var(--shadow-sm)'
             : 'none',
         transform: hovered && !active ? 'translateY(-1px)' : 'translateY(0)',
+        opacity: busy ? 0.55 : 1,
       }}
       title={title}
       aria-current={active ? 'true' : undefined}
-      aria-label={ariaLabel ?? title}
+      aria-busy={busy ? 'true' : undefined}
+      // 行自身是 role=button：带 aria-label 时子元素的 aria-label 不会被读屏播报，
+      // 因此置顶信息必须并进行名，否则读屏用户拿不到这个状态。
+      aria-label={ariaLabel ?? (pinned ? `${title}（已置顶）` : title)}
     >
       {/* Head row: icon + title (+ meta inline in compact) + time */}
       <div
@@ -404,6 +439,11 @@ export function BaseSessionRow({
       >
         {leadingSlot}
         {icon}
+        {pinned && (
+          <span className="base-session-row__pin" role="img" aria-label="已置顶" title="已置顶">
+            {PinIcon}
+          </span>
+        )}
         <div
           style={{
             flex: 1,
@@ -484,7 +524,7 @@ export function BaseSessionRow({
           右侧槽位：时间与 hover 操作共用同一格（grid 叠放），
           槽位宽度取二者较大值 —— 既不会压住标题，也不会因 hover 导致行内宽度抖动。
         */}
-        {(timeLabel || (inlineMeta && hasActions)) && (
+        {(busy || timeLabel || (inlineMeta && hasActions)) && (
           <div
             style={{
               flexShrink: 0,
@@ -496,18 +536,28 @@ export function BaseSessionRow({
               height: 18,
             }}
           >
-            {timeLabel && (
+            {busy ? (
+              // 忙碌时时间被 spinner 顶替：删除请求进行中也要有可见反馈，
+              // 否则用户点完只能干等接口返回。
               <span
-                style={{
-                  ...TIME_STYLE,
-                  gridArea: 'slot',
-                  opacity: inlineMeta && showActions ? 0 : 1,
-                  transition: 'opacity 120ms ease-out',
-                }}
-                title={timeTitle}
-              >
-                {timeLabel}
-              </span>
+                className="session-row-spinner"
+                style={{ gridArea: 'slot' }}
+                aria-hidden="true"
+              />
+            ) : (
+              timeLabel && (
+                <span
+                  style={{
+                    ...TIME_STYLE,
+                    gridArea: 'slot',
+                    opacity: inlineMeta && showActions ? 0 : 1,
+                    transition: 'opacity 120ms ease-out',
+                  }}
+                  title={timeTitle}
+                >
+                  {timeLabel}
+                </span>
+              )
             )}
             {inlineMeta && hasActions && (
               <div
@@ -591,6 +641,23 @@ export function BaseSessionRow({
 }
 
 // ─── Shared Icons ────────────────────────────────────────────────────────────
+
+export const PinIcon = (
+  <svg
+    width="11"
+    height="11"
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="2.2"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+  >
+    <line x1="12" y1="17" x2="12" y2="22" />
+    <path d="M5 17H19V15L17 9V4H18V2H6V4H7V9L5 15V17Z" />
+  </svg>
+);
 
 export const RenameIcon = (
   <svg

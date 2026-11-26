@@ -12,6 +12,13 @@
  * 语义安全；阈值（60s）覆盖 attach 重试（8 次指数退避）的正常上限，正常续跑不会
  * 误触发。
  *
+ * **`paused` 也同样需要兜底**：除了「真的在等用户处理」，`paused` 也可能是残留——
+ * 交互已被别端裁决 / 自动裁决，但 `permission_requests`、`question_requests` 已无
+ * pending，而 `sessions.state_status` 仍停在 paused。这种形态下会话既不会自己收敛，
+ * 也不会因为「无活跃流」而被 attach 逻辑修正，用户只能整页刷新。区分依据是**会话级
+ * 待办数**（`pendingInteractionCount`）：只有当它为 0 且无活跃流时，`paused` 才算候选；
+ * 有待办时一律视为正常等待，绝不展示恢复入口。
+ *
  * 实现要点：计时与复位必须住在**同一个** effect 里。拆成两个 effect 时，后声明的
  * 「会话切换复位」effect 会在同一提交里把计时 effect 刚写入的起点清成 null，interval
  * 回调从此永远读不到起点——stale 永远不会置 true（回归测试覆盖）。
@@ -19,7 +26,12 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 
-/** running 且持续无活跃流的判定阈值。 */
+/**
+ * 「状态疑似卡住且持续无活跃流」的判定阈值。
+ *
+ * 覆盖 running（应为 idle）与 paused 无待办（应为 idle）两种异常形态；60s 覆盖
+ * attach 重试（8 次指数退避）的正常上限，正常续跑不会误触发。
+ */
 export const STALE_RUNNING_THRESHOLD_MS = 60_000;
 
 const STALE_RUNNING_TICK_MS = 1_000;
@@ -34,10 +46,20 @@ export interface UseStaleRunningResyncOptions {
   hasActiveStream: boolean;
   /** 页面是否可见；不可见时不累计计时（回到前台重新起算）。 */
   isPageActive: boolean;
+  /**
+   * 会话级待办交互数（待审批 + 待回答）。
+   *
+   * `paused` 的两种来源靠它区分：> 0 = 真的在等用户处理（正常态，不判定）；
+   * 0 = 可能是残留 paused（异常态，需要兜底入口）。
+   */
+  pendingInteractionCount: number;
   /** 「重新同步」动作：收敛服务端状态并刷新本地快照。 */
   onResync: () => Promise<void> | void;
   sessionId: string | null;
-  /** 远端会话忙状态；仅 running 参与判定（paused 是等待用户交互的正常态）。 */
+  /**
+   * 远端会话忙状态。`running` 一律参与判定；`paused` 仅在无待办交互时参与
+   * （见 `pendingInteractionCount`），避免把「等待审批 / 等待回答」误判为卡住。
+   */
   status: 'running' | 'paused' | null | undefined;
 }
 
@@ -67,12 +89,17 @@ async function runResyncOnce(ctx: {
 }
 
 export function useStaleRunningResync(options: UseStaleRunningResyncOptions): StaleRunningResync {
-  const { hasActiveStream, isPageActive, onResync, sessionId, status } = options;
+  const { hasActiveStream, isPageActive, onResync, pendingInteractionCount, sessionId, status } =
+    options;
   const [stale, setStale] = useState(false);
   const staleSinceRef = useRef<StaleRunningEntry | null>(null);
   const resyncingRef = useRef(false);
 
-  const isCandidate = isPageActive && status === 'running' && !hasActiveStream;
+  // paused + 有待办交互是正常等待态（用户还没批准 / 还没回答），不能亮恢复入口；
+  // paused + 待办为 0 则只可能是状态残留，与 running 同等对待。
+  const isStaleCandidateStatus =
+    status === 'running' || (status === 'paused' && pendingInteractionCount === 0);
+  const isCandidate = isPageActive && isStaleCandidateStatus && !hasActiveStream;
 
   // 计时 + 全部复位路径合并且仅此一个 effect：
   //   - 候选态中断（活跃流出现 / 状态变化 / 页面切后台）→ 清空起点、stale 归位；

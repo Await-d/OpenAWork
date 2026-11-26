@@ -18,9 +18,11 @@ import type { SessionTerminalStatus } from '@openAwork/shared';
 import type { SessionTerminalView } from '../../conversation-runtime/terminals/terminals-api.js';
 import {
   closeTerminal,
+  restartSessionTerminal,
   deleteSessionTerminal,
 } from '../../conversation-runtime/terminals/terminals-api.js';
 import { InteractiveTerminalView } from './InteractiveTerminalView.js';
+import { useHorizontalWheelScroll } from '../../../hooks/use-horizontal-wheel-scroll.js';
 import {
   TerminalListNoMatch,
   TerminalListToolbar,
@@ -193,6 +195,7 @@ function TerminalRow({
   pendingKill,
   onKill,
   onDelete,
+  onRestart,
   gatewayUrl,
   token,
   sessionId,
@@ -202,12 +205,15 @@ function TerminalRow({
   pendingKill: boolean;
   onKill: () => void;
   onDelete: (() => Promise<void>) | null;
+  /** 已结束的持久终端：原地重启（同一 terminalId，保留回放缓冲）。 */
+  onRestart?: (() => Promise<void>) | null;
   gatewayUrl: string;
   token: string | null;
   sessionId: string | null;
   onClose: (terminalId: string) => Promise<void>;
 }) {
   const [expanded, setExpanded] = useState(false);
+  const [restartError, setRestartError] = useState<string | null>(null);
   const isActive = ACTIVE_STATUSES.has(terminal.status);
   // Persistent terminals (kind 'foreground' from spawnPersistentTerminal)
   // can be typed into. We can't query the metadata flag from the public
@@ -267,6 +273,31 @@ function TerminalRow({
         >
           {expanded ? '收起' : '详情'}
         </button>
+        {onRestart ? (
+          <button
+            type="button"
+            title="在同一终端里重建 Shell（保留退出前的输出）"
+            onClick={() => {
+              setRestartError(null);
+              onRestart()
+                .then(() => setRestartError(null))
+                .catch((error: unknown) => {
+                  setRestartError(error instanceof Error ? error.message : String(error));
+                });
+            }}
+            style={{
+              fontSize: 11,
+              border: '1px solid color-mix(in srgb, var(--accent) 45%, transparent)',
+              background: 'color-mix(in srgb, var(--accent) 12%, transparent)',
+              color: 'var(--accent)',
+              padding: '3px 8px',
+              borderRadius: 5,
+              cursor: 'pointer',
+            }}
+          >
+            重启
+          </button>
+        ) : null}
         {isActive ? (
           <button
             type="button"
@@ -333,6 +364,11 @@ function TerminalRow({
         ) : null}
         {terminal.exitCode !== undefined ? <span>exit {terminal.exitCode}</span> : null}
       </div>
+      {restartError ? (
+        <span role="alert" style={{ fontSize: 11, color: 'var(--danger)' }}>
+          {restartError}
+        </span>
+      ) : null}
       {expanded ? (
         <div
           style={{
@@ -489,6 +525,11 @@ export function SessionTerminalsPanel({
 }: SessionTerminalsPanelProps) {
   // ── 能力：状态筛选 + 关键字过滤 + 批量处置 ─────────────────────────
   const filter = useSessionTerminalFilter();
+  // 列表是双轴滚动区（窄弹层 / 长命令），横向溢出时鼠标滚轮只产生纵向增量，用户只能
+  // 去拖那条细滚动条。`respectVerticalScroll` 保证纵向还有内容可滚时依旧竖着翻列表。
+  const { attachRef: attachListRef } = useHorizontalWheelScroll<HTMLUListElement>({
+    respectVerticalScroll: true,
+  });
   const [batchBusy, setBatchBusy] = useState(false);
   // 同步时间需要随时间推移刷新（否则"12 秒前"会一直停在打开那一刻）。
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -739,6 +780,8 @@ export function SessionTerminalsPanel({
           />
         </div>
         <ul
+          ref={attachListRef}
+          data-testid="session-terminals-list"
           style={{
             margin: 0,
             padding: 0,
@@ -808,6 +851,19 @@ export function SessionTerminalsPanel({
                   key={terminal.terminalId}
                   terminal={terminal}
                   pendingKill={false}
+                  onRestart={
+                    sessionId && token && terminal.kind === 'foreground'
+                      ? async () => {
+                          await restartSessionTerminal({
+                            gatewayUrl,
+                            sessionId,
+                            terminalId: terminal.terminalId,
+                            token,
+                          });
+                          onReload();
+                        }
+                      : null
+                  }
                   onKill={() => {
                     void onKillTerminal(terminal.terminalId);
                   }}

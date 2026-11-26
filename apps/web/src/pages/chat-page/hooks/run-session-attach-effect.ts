@@ -281,7 +281,15 @@ export function runSessionAttachEffect(deps: SessionAttachDeps): (() => void) | 
       return;
     }
     attachOwnerSessionIdRef.current = null;
-    client.closeTransports();
+    // 收尾必须**限定作用域**：只关仍属于这个旧会话的传输。
+    //
+    // 不带作用域时这里会一把掐掉全部连接。而本 cleanup 的触发时机包含「发送首条
+    // 消息导致的 effect 重跑」——那一刻 `activateSessionView(新会话)` 已经把视图
+    // 会话换掉，但新会话的 WebSocket 可能还停在 CONNECTING（payload 要等 onopen
+    // 才发）。于是刚建好的新会话首条消息被当场作废：消息没发出去、界面一直转圈、
+    // 网关连一条用户消息都没有（刷新后对话是空的）——正是「新建会话首条消息发不
+    // 出去、刷新后重发才好」的来源。
+    client.closeTransports({ onlySessionId: ownerSessionId });
   };
 
   /**

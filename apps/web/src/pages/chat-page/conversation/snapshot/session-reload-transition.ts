@@ -50,3 +50,39 @@ export function shouldPreserveFreshBootstrapStream(input: FreshBootstrapStreamIn
     input.requestedSessionId === input.activeSessionId
   );
 }
+
+export interface SnapshotSyncUnseenCountInput {
+  /** 本次切换是否命中视图缓存（只有缓存视图才存在「看到的是旧数据」）。 */
+  readonly restoredFromCache: boolean;
+  /** 应用快照前本地已有的消息数（即缓存视图的消息数）。 */
+  readonly previousCount: number;
+  /** 快照并入后的消息数。 */
+  readonly nextCount: number;
+  /**
+   * 应用快照的那一刻用户是否处于跟随（贴底）状态。
+   *
+   * 跟随中会平滑贴到最新，新增内容必然进入视口，不需要「N 条新消息」入口；
+   * 只有已离开底部的用户才需要把新增量显式标出来。
+   */
+  readonly following: boolean;
+}
+
+/**
+ * 快照并入后需要提示「有 N 条新消息」的条数（0 表示不提示）。
+ *
+ * 三个前提缺一不可：
+ * 1. 本次是缓存恢复 —— 非缓存路径走骨架屏，「缓存是旧数据」这个问题不存在；
+ * 2. 用户当时不在底部 —— 在底部会自动跟随，再叠一个入口只是噪声；
+ * 3. 消息数确实增长 —— 契约只增不减，若快照反而更少（服务端窗口更窄）
+ *    不得提示「负数条新消息」。
+ *
+ * 计数只是粗粒度的「新增条数」：`reconcileSnapshotChatMessages` 会按 id /
+ * 内容等价合流，用长度差近似用户尚未看到的尾部量。它的唯一用途是入口文案，
+ * 不参与任何状态裁决，因此不需要精确到「哪几条」。
+ */
+export function resolveSnapshotSyncUnseenCount(input: SnapshotSyncUnseenCountInput): number {
+  if (!input.restoredFromCache || input.following) {
+    return 0;
+  }
+  return Math.max(0, input.nextCount - input.previousCount);
+}

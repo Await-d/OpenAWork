@@ -1,10 +1,19 @@
 import type { SubagentNotice } from '@openAwork/shared';
 import type {
+  ChatRenderDispatchGroup,
   ChatRenderEntry,
   ChatRenderGroup,
   ChatRenderMessageGroup,
   ChatRenderNoticeGroup,
 } from '../../chat/message/chat-message-group-list.js';
+
+/**
+ * 可与消息组按时间混合的**叠加层**群组。
+ *
+ * 两者形状不同（通知行自带正文，派工卡只带 `dispatchId` 由前端轮询），但共享
+ * 同一套插入算法：都只有 `createdAt` + 稳定 `key`，都不进入 `ChatMessage[]`。
+ */
+export type ChatOverlayGroup = ChatRenderNoticeGroup | ChatRenderDispatchGroup;
 
 /**
  * 子代理通知 → 渲染群组。
@@ -38,7 +47,9 @@ function readEntryTimestamp(entry: ChatRenderEntry | undefined): number | null {
 }
 
 function readGroupTimestamp(group: ChatRenderGroup): number | null {
-  if (group.kind === 'subagent-notice') {
+  // 叠加层（通知行 / 派工锚点）都自带归一后的 `createdAt`；只有消息组需要从
+  // 首条目的原始时间戳推导。
+  if (group.kind !== 'messages') {
     return group.createdAt;
   }
   return readEntryTimestamp(group.entries[0]);
@@ -102,7 +113,7 @@ function makeMessageGroupSegment(
  */
 function emitMessageGroupWithNotices(
   group: ChatRenderMessageGroup,
-  notices: ChatRenderNoticeGroup[],
+  notices: ChatOverlayGroup[],
   startIndex: number,
   merged: ChatRenderGroup[],
 ): number {
@@ -160,7 +171,8 @@ function emitMessageGroupWithNotices(
  */
 export function mergeNoticeGroupsIntoRenderGroups(input: {
   messageGroups: ChatRenderGroup[];
-  noticeGroups: ChatRenderNoticeGroup[];
+  /** 叠加层：子代理通知行 + 派工锚点卡，共用同一套按时间插入的算法。 */
+  noticeGroups: ChatOverlayGroup[];
 }): ChatRenderGroup[] {
   if (input.noticeGroups.length === 0) {
     return input.messageGroups;
@@ -191,7 +203,7 @@ export function mergeNoticeGroupsIntoRenderGroups(input: {
       }
     }
 
-    if (group.kind === 'subagent-notice') {
+    if (group.kind !== 'messages') {
       merged.push(group);
       continue;
     }

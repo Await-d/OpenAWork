@@ -233,4 +233,81 @@ describe('tab 右键 / 键盘菜单入口', () => {
 
     expect(onTabContextMenu).not.toHaveBeenCalled();
   });
+  it('已结束的终端带状态点与「已结束，可重启」说明', () => {
+    renderStrip({
+      terminals: [makeTerminal({ terminalId: 'dead', status: 'exited' })],
+      activeId: 'dead',
+    });
+
+    const tab = screen.getByTestId('terminal-tab-dead');
+    expect(tab.getAttribute('data-status')).toBe('closed');
+    expect(screen.getByTestId('terminal-tab-status-dead')).toBeTruthy();
+    // 状态下沉到可访问名称里：读屏不依赖视觉点。
+    expect(screen.getByRole('button', { name: /已结束，可重启/ })).toBeTruthy();
+  });
+
+  it('运行中的终端不显示状态点', () => {
+    renderStrip({
+      terminals: [makeTerminal({ terminalId: 'live', status: 'running' })],
+      activeId: 'live',
+    });
+
+    const tab = screen.getByTestId('terminal-tab-live');
+    expect(tab.getAttribute('data-status')).toBeNull();
+    expect(tab.querySelector('.terminal-tab__status')).toBeNull();
+  });
+});
+
+/**
+ * jsdom 不实现布局：`scrollWidth` / `clientWidth` 恒为 0、`scrollLeft` 只读。
+ * 替换成可读写的自有属性，才能断言「是否判定为横向溢出」与「实际横向位移」。
+ */
+function defineScrollMetrics(element: HTMLElement, overflow: boolean): () => number {
+  let scrollLeft = 0;
+
+  Object.defineProperty(element, 'scrollWidth', {
+    configurable: true,
+    value: overflow ? 900 : 300,
+  });
+  Object.defineProperty(element, 'clientWidth', { configurable: true, value: 300 });
+  Object.defineProperty(element, 'scrollLeft', {
+    configurable: true,
+    get: () => scrollLeft,
+    set: (next: number) => {
+      scrollLeft = next;
+    },
+  });
+
+  return () => scrollLeft;
+}
+
+describe('TerminalTabStrip 横向滚轮', () => {
+  it('终端多到横向溢出时，纵向滚轮被翻译成 tab 条的横向滚动', () => {
+    renderStrip({
+      terminals: [
+        makeTerminal({ terminalId: 'a' }),
+        makeTerminal({ terminalId: 'b' }),
+        makeTerminal({ terminalId: 'c' }),
+      ],
+      activeId: 'a',
+    });
+    const strip = screen.getByTestId('terminal-tab-strip');
+    const readScrollLeft = defineScrollMetrics(strip, true);
+
+    const notPrevented = fireEvent.wheel(strip, { deltaY: 120 });
+
+    expect(notPrevented).toBe(false);
+    expect(readScrollLeft()).toBe(120);
+  });
+
+  it('没有横向溢出时不抢原生滚轮（整页仍可正常滚动）', () => {
+    renderStrip();
+    const strip = screen.getByTestId('terminal-tab-strip');
+    const readScrollLeft = defineScrollMetrics(strip, false);
+
+    const notPrevented = fireEvent.wheel(strip, { deltaY: 120 });
+
+    expect(notPrevented).toBe(true);
+    expect(readScrollLeft()).toBe(0);
+  });
 });

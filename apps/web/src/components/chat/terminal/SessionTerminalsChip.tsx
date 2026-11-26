@@ -35,6 +35,16 @@ export function SessionTerminalsChip(props: SessionTerminalsChipProps) {
 
   const handleClose = useCallback(() => setOpen(false), []);
 
+  /**
+   * popover 打开时才需要终端列表：宿主在「面板不可见」时不轮询
+   * `/terminals`（见 `resolveTerminalsSyncEnabled`），所以这里显式补一次刷新，
+   * 否则点开会先看到一份空列表。
+   */
+  const handleToggle = useCallback(() => {
+    if (!open) props.onReload();
+    setOpen(!open);
+  }, [open, props.onReload]);
+
   // Close the popover on Escape.
   useEffect(() => {
     if (!open) return;
@@ -56,7 +66,7 @@ export function SessionTerminalsChip(props: SessionTerminalsChipProps) {
         aria-haspopup="dialog"
         aria-expanded={open}
         aria-label={`会话终端：${props.runningCount} 个运行中`}
-        onClick={() => setOpen((prev) => !prev)}
+        onClick={handleToggle}
         title={
           props.runningCount > 0
             ? `${props.runningCount} 个终端正在运行 · 点击查看`

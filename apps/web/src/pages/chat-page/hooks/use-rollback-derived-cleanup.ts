@@ -5,6 +5,7 @@ import type { SubagentNotice } from '@openAwork/shared';
 import type { RollbackReceipt, Session, SessionTask } from '@openAwork/web-client';
 
 import { resolveRollbackDerivedState } from '../conversation/snapshot/rollback-derived-state.js';
+import type { ChatRenderDispatchGroup } from '../../../components/chat/message/chat-message-group-list.js';
 
 type UseRollbackDerivedCleanupDeps = {
   readonly childSessions: Session[];
@@ -14,6 +15,8 @@ type UseRollbackDerivedCleanupDeps = {
   readonly setSessionTasks: Dispatch<SetStateAction<SessionTask[]>>;
   readonly setSubagentNotices: Dispatch<SetStateAction<SubagentNotice[]>>;
   readonly subagentNotices: SubagentNotice[];
+  readonly setDispatchAnchors: Dispatch<SetStateAction<ChatRenderDispatchGroup[]>>;
+  readonly dispatchAnchors: ChatRenderDispatchGroup[];
 };
 
 /**
@@ -30,6 +33,8 @@ export function useRollbackDerivedCleanup(deps: UseRollbackDerivedCleanupDeps) {
     setSessionTasks,
     setSubagentNotices,
     subagentNotices,
+    setDispatchAnchors,
+    dispatchAnchors,
   } = deps;
 
   return useCallback(
@@ -38,18 +43,21 @@ export function useRollbackDerivedCleanup(deps: UseRollbackDerivedCleanupDeps) {
         receipt,
         childSessions,
         subagentNotices,
+        dispatchAnchors,
         sessionTasks,
       });
       const changed =
         next.childSessions.length !== childSessions.length ||
         next.sessionTasks.length !== sessionTasks.length ||
-        next.subagentNotices.length !== subagentNotices.length;
+        next.subagentNotices.length !== subagentNotices.length ||
+        next.dispatchAnchors.length !== dispatchAnchors.length;
       if (!changed) {
         return;
       }
       setChildSessions(next.childSessions);
       setSessionTasks(next.sessionTasks);
       setSubagentNotices(next.subagentNotices);
+      setDispatchAnchors(next.dispatchAnchors);
       setSelectedChildSessionId((previous) =>
         previous && next.removedChildSessionIds.includes(previous) ? null : previous,
       );
@@ -62,6 +70,8 @@ export function useRollbackDerivedCleanup(deps: UseRollbackDerivedCleanupDeps) {
       setSessionTasks,
       setSubagentNotices,
       subagentNotices,
+      setDispatchAnchors,
+      dispatchAnchors,
     ],
   );
 }

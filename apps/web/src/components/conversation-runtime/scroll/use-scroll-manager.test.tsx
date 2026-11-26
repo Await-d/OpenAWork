@@ -683,6 +683,81 @@ describe('useScrollManager', () => {
     expect(harness.getScrollTop()).toBe(900);
   });
 
+  it('流式收尾替换消息但总数不变时仍结算到最新位置', () => {
+    const harness = createScrollHarness();
+    setupEngagedAtBottom(harness);
+    const { manager, setEffects } = renderManager(harness, {
+      messagesLength: 3,
+      visibleStreaming: true,
+      visibleStreamBufferLength: 8,
+    });
+    harness.enableManualFrames();
+    harness.flushAnimationFrame();
+
+    // 定稿改变了内容高度，但消息总数不变，且 ResizeObserver 尚未回调。
+    harness.setAnchorContentTop(980);
+    harness.setAnchorContentBottom(1100);
+    harness.setScrollHeight(1100);
+    setEffects({ visibleStreaming: false, visibleStreamBufferLength: 0 });
+    harness.flushAnimationFrame();
+
+    expect(manager().isFollowEngaged()).toBe(true);
+    expect(harness.getScrollTop()).toBe(700);
+  });
+
+  it('用户在流式期间翻看历史时，收尾结算不强制拉回最新位置', () => {
+    const harness = createScrollHarness();
+    setupEngagedAtBottom(harness);
+    const { manager, setEffects } = renderManager(harness, {
+      messagesLength: 3,
+      visibleStreaming: true,
+      visibleStreamBufferLength: 8,
+    });
+    harness.enableManualFrames();
+    harness.flushAnimationFrame();
+
+    act(() => {
+      harness.dispatchWheelOnRegion(-120);
+    });
+    harness.setScrollTop(520);
+    act(() => {
+      manager().handleScroll(harness.scrollEvent());
+    });
+    expect(manager().isFollowEngaged()).toBe(false);
+
+    setEffects({ visibleStreaming: false, visibleStreamBufferLength: 0 });
+
+    expect(manager().isFollowEngaged()).toBe(false);
+    expect(harness.getScrollTop()).toBe(520);
+    expect(harness.scrollTo).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])(
+    '滚动位置尚未判定时收尾也保留历史位置（已收到 scroll=%s）',
+    (receivedScroll) => {
+      const harness = createScrollHarness();
+      setupEngagedAtBottom(harness);
+      const { manager, setEffects } = renderManager(harness, {
+        visibleStreaming: true,
+        visibleStreamBufferLength: 8,
+      });
+      harness.enableManualFrames();
+      harness.setScrollTop(400);
+      if (receivedScroll) {
+        act(() => manager().handleScroll(harness.scrollEvent()));
+      }
+
+      setEffects({ visibleStreaming: false, visibleStreamBufferLength: 0 });
+      harness.flushAnimationFrame();
+      harness.flushAnimationFrame();
+
+      expect(harness.getScrollTop()).toBe(400);
+      expect(manager().isFollowEngaged()).toBe(false);
+      expect(harness.getShowScrollToBottom()).toBe(true);
+      expect(harness.scrollTo).not.toHaveBeenCalled();
+    },
+  );
+
   it('浏览器钳位落在真正底部后成为新的跟随基线', () => {
     const harness = createScrollHarness();
     setupEngagedAtBottom(harness);
