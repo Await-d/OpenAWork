@@ -440,6 +440,36 @@ export interface SessionStatusReadModel {
   tasks: SessionTask[];
   todoLanes: SessionTodoLanes;
   workflowRuntime: WorkflowRuntimeState;
+  /**
+   * agent 回合并发排队状态（网关侧的全局并发闸门）。
+   *
+   * `selfQueued` 是**本会话**是否在等执行槽位——由网关精确登记，不是启发式推断。
+   * 它与 `activeStream` 互补：排队中 `activeStream` 为 `null`（runtime 心跳尚未启动），
+   * 所以只看 `activeStream` 会把「排队」误认为「空闲」，用户就会看到「点了发送没反应」。
+   * 旧网关不返回该字段（`undefined`），消费方必须容忍。
+   */
+  runQueue?: SessionRunQueueState | null;
+}
+
+/** 与网关 `SessionRunConcurrencySnapshot` 同形（跨包不复用服务端类型）。 */
+export interface SessionRunQueueState {
+  /** 本会话是否正在等执行槽位。 */
+  selfQueued: boolean;
+  /** 全局运行中的 agent 回合数。 */
+  active: number;
+  /** 全局并发上限。 */
+  limit: number;
+  /** 全局排队中的交互请求数（含本会话）。 */
+  queuedInteractive: number;
+  /** 全局排队中的后台请求数（cron / 渠道 / 子代理唤醒等）。 */
+  queuedBackground: number;
+  /** 排队长度上限。 */
+  queueLimit?: number;
+  /**
+   * 交互回合是否也受闸门约束。默认 `false`：用户自己会话里的回合直接开跑，
+   * `selfQueued` 恒为 false（旧网关不返回该字段，按 `false` 理解）。
+   */
+  interactiveGated?: boolean;
 }
 
 export interface SessionTask {
@@ -488,6 +518,37 @@ export interface DeleteSessionErrorData {
  * 调用方**不可**据此认定「未出现 = 已删除」（例如据此清理本地折叠状态）。
  */
 export const SESSIONS_LIST_PAGE_LIMIT = 100;
+
+/**
+ * 会话列表的 ETag 缓存（按请求 URL 归档，上限封顶防无界增长）。
+ *
+ * 为什么要它：侧栏每 30s 轮询一次 `/sessions`，而网关会返回 `ETag`；未变化时回 304
+ * 且**不跑**对账与序列化。客户端必须把上次的 etag 与结果留在手里才能享受到这个收益。
+ *
+ * 为什么缓存键里不带 token：ETag 本身已经含用户维度哈希（服务端生成），换账号后旧
+ * etag 一定不命中、服务端会正常回 200，因此不需要也不应该把 token 拼进键（那会让每次
+ * token 刷新都丢掉缓存）。
+ */
+const SESSION_LIST_ETAG_CACHE_MAX_ENTRIES = 8;
+const sessionListEtagCache = new Map<string, { etag: string; sessions: Session[] }>();
+
+function rememberSessionListEtag(requestUrl: string, etag: string, sessions: Session[]): void {
+  if (
+    !sessionListEtagCache.has(requestUrl) &&
+    sessionListEtagCache.size >= SESSION_LIST_ETAG_CACHE_MAX_ENTRIES
+  ) {
+    const oldest = sessionListEtagCache.keys().next();
+    if (oldest.done !== true) {
+      sessionListEtagCache.delete(oldest.value);
+    }
+  }
+  sessionListEtagCache.set(requestUrl, { etag, sessions });
+}
+
+/** 仅供测试：清空 ETag 缓存。 */
+export function __resetSessionListEtagCacheForTesting(): void {
+  sessionListEtagCache.clear();
+}
 
 /**
  * Optional filters that the gateway `/sessions` route honours
@@ -919,9 +980,20 @@ async function performSessionRequest<
   actionLabel: string;
   parseJson?: boolean;
   request: () => Promise<Response>;
+  /**
+   * 304 Not Modified 时的返回值（条件请求用）。
+   *
+   * 为什么需要它：`res.ok` 对 304 为 `false`（304 不在 2xx 区间），通用分支会把它
+   * 当成错误抛出。条件请求的调用方用这个回调声明「304 是成功的一种」，避免为了
+   * 一个端点把整个错误口径改掉。缺省时 304 仍按非 2xx 报错（既有调用方行为不变）。
+   */
+  onNotModified?: () => T;
 }): Promise<T> {
   try {
     const res = await input.request();
+    if (res.status === 304 && input.onNotModified) {
+      return input.onNotModified();
+    }
     if (!res.ok) {
       const data = await readJsonErrorData<TError>(res);
       throw new HttpError(
@@ -1155,13 +1227,31 @@ export function createSessionsClient(gatewayUrl: string): SessionsClient {
       if (options?.excludeTeam) {
         params.set('excludeTeam', 'true');
       }
+      const requestUrl = `${gatewayUrl}/sessions?${params.toString()}`;
+      // 条件请求：上次拿到过 ETag 就回传 `If-None-Match`。服务端未变化时回 304，
+      // 连「读 N 行 + 逐会话对账 + 序列化」都跳过。
+      const cached = sessionListEtagCache.get(requestUrl);
+      const capture: { response: Response | null } = { response: null };
       const data = await performSessionRequest<{ sessions?: Session[] }>({
         actionLabel: '读取会话列表',
-        request: () =>
-          fetchWithTimeout(`${gatewayUrl}/sessions?${params.toString()}`, {
-            headers: authHeader(token),
-          }),
+        // 304 = 服务端确认「你手里那份仍有效」：直接回上次结果（**同一数组引用**，
+        // 调用方的 setState 会因 Object.is 相等而自动跳过重渲染）。
+        onNotModified: () => ({ sessions: cached?.sessions ?? [] }),
+        request: async () => {
+          const response = await fetchWithTimeout(requestUrl, {
+            headers: {
+              ...authHeader(token),
+              ...(cached === undefined ? {} : { 'if-none-match': cached.etag }),
+            },
+          });
+          capture.response = response;
+          return response;
+        },
       });
+      const etag = capture.response?.headers.get('etag') ?? null;
+      if (etag !== null && etag.length > 0) {
+        rememberSessionListEtag(requestUrl, etag, data.sessions ?? []);
+      }
       return data.sessions ?? [];
     },
 

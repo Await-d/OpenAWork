@@ -35,11 +35,22 @@ export interface ComposerQueueAttachment {
 
 export interface ComposerQueueItem {
   attachmentItems: ComposerQueueAttachment[];
+  /**
+   * 投递语义：
+   * - `queued`（默认）：等当前回合跑完再发（既有行为）；
+   * - `steering`：**立刻发送**——会话在跑时于下一个工具调用边界插进对话，
+   *   空闲时直接起一轮。
+   * 旧网关不返回该字段，缺省按 `queued` 处理。
+   */
+  deliveryMode: ComposerQueueDeliveryMode;
   enqueuedAt: number;
   id: string;
   requiresAttachmentRebind: boolean;
   text: string;
 }
+
+/** 与网关 `ComposerQueueDeliveryMode` 对齐的封闭枚举。 */
+export type ComposerQueueDeliveryMode = 'queued' | 'steering';
 
 export interface EnqueueComposerQueueInput {
   attachmentItems: ComposerQueueAttachment[];
@@ -138,6 +149,22 @@ export interface ComposerQueueClient {
     options?: { signal?: AbortSignal },
   ): Promise<boolean>;
   /**
+   * 设置条目投递语义（「立刻发送」/ 改回排队）。
+   *
+   * 会话正在跑时，网关会在下一个工具调用边界把这条消息插进对话；会话空闲时网关会
+   * 直接起一轮。两种情况都不需要客户端参与发送，因此调用方拿到 `item` 后只需更新本地
+   * 队列展示，不要再去 claim + 发送（那会与网关抢同一条条目）。
+   *
+   * 404（条目已被消费 / 移出）是**正常结果**，返回 `null` 而不是抛错。
+   */
+  setDeliveryMode(
+    token: string,
+    sessionId: string,
+    itemId: string,
+    deliveryMode: ComposerQueueDeliveryMode,
+    options?: { signal?: AbortSignal },
+  ): Promise<ComposerQueueItem | null>;
+  /**
    * 回填附件跨端引用（附件副本上传成功后调用）。
    *
    * 条目在两步之间可能已被消费 / 移出，网关对此回 404——本方法**不抛错**而是返回
@@ -160,6 +187,7 @@ const ACTION_CLAIM = '获取待发消息发送权';
 const ACTION_CLAIM_MANY = '批量获取待发消息发送权';
 const ACTION_RELEASE = '交还待发消息发送权';
 const ACTION_UPDATE_ATTACHMENTS = '回填待发队列附件引用';
+const ACTION_SET_DELIVERY_MODE = '设置待发消息的发送时机';
 
 function authHeader(token: string): { Authorization: string } {
   return { Authorization: `Bearer ${token}` };
@@ -259,6 +287,7 @@ function toComposerQueueItem(value: unknown): ComposerQueueItem | null {
   const enqueuedAt = candidate.enqueuedAt;
   return {
     attachmentItems,
+    deliveryMode: candidate.deliveryMode === 'steering' ? 'steering' : 'queued',
     enqueuedAt: typeof enqueuedAt === 'number' && Number.isFinite(enqueuedAt) ? enqueuedAt : 0,
     id: candidate.id,
     requiresAttachmentRebind: candidate.requiresAttachmentRebind === true,
@@ -422,6 +451,35 @@ export function createComposerQueueClient(gatewayUrl: string): ComposerQueueClie
         return payload?.removed === true;
       } catch (error) {
         throw normalizeError(ACTION_REMOVE, error);
+      }
+    },
+
+    async setDeliveryMode(token, sessionId, itemId, deliveryMode, options) {
+      try {
+        const response = await fetchWithTimeout(
+          `${base(sessionId)}/${encodeURIComponent(itemId)}/delivery`,
+          {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json', ...authHeader(token) },
+            body: JSON.stringify({ deliveryMode }),
+            signal: options?.signal,
+          },
+        );
+        // 404 是「条目已不在队列」（已被网关插进对话 / 用户移出）的正常结果：
+        // 按 null 交给调用方按「已消失」收敛，不要当成失败去重试。
+        if (response.status === 404) {
+          return null;
+        }
+        const payload = (await readJsonOrThrow(response, ACTION_SET_DELIVERY_MODE)) as {
+          item?: unknown;
+        } | null;
+        const item = toComposerQueueItem(payload?.item);
+        if (!item) {
+          throw new Error(`${ACTION_SET_DELIVERY_MODE}失败：网关未返回可识别的队列条目。`);
+        }
+        return item;
+      } catch (error) {
+        throw normalizeError(ACTION_SET_DELIVERY_MODE, error);
       }
     },
 

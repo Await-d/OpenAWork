@@ -1,4 +1,5 @@
 import { color } from '../tokens.js';
+import { isPendingInteractionNoticeOutput } from './pending-interaction-notice.js';
 import type { StatusMeta, ToolCardStatus, ToolKind } from './tool-call-card-shared.js';
 import { isSubagentToolName } from './subagent-tool-names.js';
 
@@ -150,7 +151,11 @@ export function resolveToolVisualStatus(input: {
   status?: string;
 }): ToolVisualStatus {
   if (input.isError === true) {
-    return 'failed';
+    // 交互类工具（提问 / 计划确认 / 工具审批）的 `isError` 是「控制流信号」而非失败：
+    // 它们先落一条流程提示、把会话转入 paused 等用户响应。按文案精确豁免，让状态落到
+    // `paused`，标签由 `resolveStatusLabel` 给出「等待回答 / 等待确认 / 等待权限」。
+    // 入参 schema 校验失败等真失败不匹配该文案，仍走 `failed`。
+    return isPendingInteractionNoticeOutput(input.output) ? 'paused' : 'failed';
   }
 
   switch ((input.status ?? '').trim().toLowerCase()) {

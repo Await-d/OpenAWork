@@ -140,6 +140,44 @@ export async function changePassword(
   }
 }
 
+const CHANGE_ACCOUNT_TIMEOUT_MS = 20_000;
+
+export interface AccountChangeResult extends TokenPair {
+  /** 服务端规范化（trim + lowercase）后的当前账号。 */
+  email: string;
+}
+
+/**
+ * 修改当前登录账号（服务端 `users.email` 列，同时接受邮箱与用户名）。
+ *
+ * 与改密相同：需要当前密码，成功后服务端作废该账号全部 refresh token 并补发一对
+ * 新令牌。调用方**必须**用返回值覆盖本地登录态（`accessToken` / `refreshToken` /
+ * `email`），否则界面上的账号仍是旧值，access token 过期后也无法刷新。
+ */
+export async function changeAccount(
+  gatewayUrl: string,
+  accessToken: string,
+  currentPassword: string,
+  newAccount: string,
+  timeoutMs = CHANGE_ACCOUNT_TIMEOUT_MS,
+): Promise<AccountChangeResult> {
+  try {
+    const res = await fetchWithTimeout(`${gatewayUrl}/auth/change-account`, {
+      method: 'POST',
+      headers: jsonAuthHeaders(accessToken),
+      body: JSON.stringify({ currentPassword, newAccount }),
+      timeoutMs,
+    });
+    if (!res.ok) {
+      const err = await readAuthError(res);
+      throw new Error(extractJsonErrorMessage(err) ?? '修改账号失败。');
+    }
+    return res.json() as Promise<AccountChangeResult>;
+  } catch (error) {
+    throw normalizeAuthError('修改账号', error);
+  }
+}
+
 /**
  * Best-effort server-side token revocation. Unlike `login` / `refreshAccessToken`
  * this NEVER throws and NEVER hangs: sign-out must always proceed locally (the

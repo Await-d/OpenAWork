@@ -1,12 +1,14 @@
 import { exec } from 'node:child_process';
 import { findServerForFile, findServersForFile, ALL_SERVERS, whichSync } from './server.js';
 import { createLSPClient } from './client.js';
+import { isPathInside } from './diagnostics-scope.js';
 import type {
   LSPServerInfo,
   LSPClientInfo,
   LSPServerStatus,
   LSPMissingServer,
   DiagnosticSummary,
+  DiagnosticsQuery,
   LSPManagerOptions,
 } from './types.js';
 import type { Diagnostic } from 'vscode-languageserver-types';
@@ -164,10 +166,13 @@ export class LSPManager {
     }
   }
 
-  async diagnostics(): Promise<Record<string, DiagnosticSummary[]>> {
+  async diagnostics(query: DiagnosticsQuery = {}): Promise<Record<string, DiagnosticSummary[]>> {
     const result: Record<string, DiagnosticSummary[]> = {};
     for (const client of this.clients) {
       for (const [filePath, diags] of client.diagnostics) {
+        // `clients` 是**进程级**的：不同项目、同项目不同子包都会各自留一份 server，
+        // 且没有淘汰。不带工作区条件时这里返回的是「本进程见过的所有项目的诊断」。
+        if (query.workspaceRoot && !isPathInside(filePath, query.workspaceRoot)) continue;
         const next = diags.map((d) => ({
           severity: SEVERITY_MAP[d.severity ?? 1] ?? 'error',
           line: d.range.start.line + 1,
@@ -421,6 +426,7 @@ export {
   findServersForFile,
 } from './server.js';
 export { createLSPClient } from './client.js';
+export { isPathInside, filterDiagnosticsByWorkspace } from './diagnostics-scope.js';
 export { getLanguageId, LANGUAGE_EXTENSIONS } from './language.js';
 export type {
   LSPServerInfo,
@@ -429,6 +435,7 @@ export type {
   LSPServerStatus,
   LSPMissingServer,
   DiagnosticSummary,
+  DiagnosticsQuery,
   RootFunction,
   LSPManagerOptions,
 } from './types.js';

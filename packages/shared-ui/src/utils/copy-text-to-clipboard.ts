@@ -6,7 +6,9 @@
  * `TypeError: Cannot read properties of undefined`，并顺着 React 事件派发把页面打崩。
  * Tauri WebView 的部分版本同样没有该 API。
  *
- * 因此不可用时回落 `execCommand('copy')` + 隐藏 textarea。
+ * 因此不可用时回落 `execCommand('copy')` + 隐藏 textarea。**API 存在但写入被拒**
+ * （文档失焦、用户拒绝过剪贴板权限、站点被 Permissions-Policy 限制）同样必须回落：
+ * 只判断 `navigator.clipboard` 是否存在，会让这类环境里的复制彻底失效。
  *
  * `apps/web` 的 `layout/file-tree/file-tree-actions.ts` 里另有一份等价实现：
  * apps 与 shared-ui 不能互相依赖内部模块，故各自保留一份，语义需保持一致。
@@ -21,8 +23,12 @@ export async function copyTextToClipboard(text: string): Promise<void> {
     navigator.clipboard &&
     typeof navigator.clipboard.writeText === 'function'
   ) {
-    await navigator.clipboard.writeText(text);
-    return;
+    try {
+      await navigator.clipboard.writeText(text);
+      return;
+    } catch (error) {
+      console.warn('[clipboard] navigator.clipboard 写入失败，回退 execCommand', error);
+    }
   }
 
   copyWithHiddenTextArea(text);

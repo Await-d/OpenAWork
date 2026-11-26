@@ -26,4 +26,27 @@ describe('tool visual meta', () => {
     expect(resolveToolStatusMeta('paused', 'ExitPlanMode').label).toBe('等待确认');
     expect(resolveToolStatusMeta('paused', 'bash').label).toBe('等待权限');
   });
+
+  it('maps pending-interaction notices to paused instead of failed', () => {
+    const questionNotice =
+      'Question request b4c2ae33-7d28-4fe7-bfd5-11fe3af547bf has been created. Ask the user to answer it, then resume the session.';
+    expect(resolveToolVisualStatus({ isError: true, output: questionNotice })).toBe('paused');
+    expect(resolveToolStatusMeta('paused', 'AskUserQuestion').label).toBe('等待回答');
+
+    const approvalNotice =
+      'Tool "bash" requires approval before it can run. Permission request r-1 has been created. Ask the user to approve it, then retry.';
+    expect(resolveToolVisualStatus({ isError: true, output: approvalNotice })).toBe('paused');
+    expect(resolveToolStatusMeta('paused', 'bash').label).toBe('等待权限');
+  });
+
+  it('keeps real failures red even for the question tool', () => {
+    // 入参 schema 校验失败：同样是 is_error，但文案不是流程提示 ⇒ 仍为 failed。
+    expect(
+      resolveToolVisualStatus({
+        isError: true,
+        output: 'Tool input validation failed for "question": questions: Required',
+      }),
+    ).toBe('failed');
+    expect(resolveToolVisualStatus({ isError: true })).toBe('failed');
+  });
 });

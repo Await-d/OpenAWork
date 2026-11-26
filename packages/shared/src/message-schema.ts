@@ -53,6 +53,30 @@ export type SubagentNoticeMetadata = {
   state?: SubagentNoticeState;
 };
 
+/**
+ * Anchor contract for `role: 'synthetic'` messages that pin an interactive
+ * card into the timeline (currently: dispatch plan cards).
+ *
+ * 与 `SubagentNoticeMetadata` **刻意不共用** `source` 枚举：
+ *
+ * - `isNoticeSource` 是白名单（只认 `'subagent' | 'cron'`），`'dispatch'` 天然落在
+ *   白名单外 → notice 收集器不会抓走锚点，同一条消息不会被渲染两次；
+ * - 若把 `'dispatch'` 塞进 `SyntheticNoticeSource`，`parseSyntheticNotice` 就会认领它，
+ *   结果 notice 行与卡片各渲染一次。
+ *
+ * 客户端必须按 `source === 'dispatch'` 分流到卡片渲染器，绝不当作通知行。
+ */
+export type DispatchAnchorMetadata = {
+  source: 'dispatch';
+  /** 锚点指向的派工 id；卡片状态一律由客户端凭它轮询，消息本身不随状态变化。 */
+  dispatchId: string;
+  /** 锚点生成时的事项数量，供折叠态估算高度；展开后以实时数据为准。 */
+  itemCount: number;
+};
+
+/** 网关合成消息可携带的全部元数据类型。 */
+export type SyntheticMessageMetadata = SubagentNoticeMetadata | DispatchAnchorMetadata;
+
 export interface TextContent {
   type: 'text';
   text: string;

@@ -34,6 +34,7 @@ export {
   ToolGlyph,
 } from './tools/tool-visual-meta.js';
 export type { ToolIconKey, ToolVisualStatus } from './tools/tool-visual-meta.js';
+export { isPendingInteractionNoticeOutput } from './tools/pending-interaction-notice.js';
 export { PlanPanel } from './agent/PlanPanel.js';
 export type { PlanPanelProps, PlanTask } from './agent/PlanPanel.js';
 export { WorkflowModeToggle } from './workflow/WorkflowModeToggle.js';

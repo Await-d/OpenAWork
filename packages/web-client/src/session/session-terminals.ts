@@ -95,6 +95,16 @@ export interface SessionTerminalsClient {
     terminalId: string,
     options?: { signal?: AbortSignal },
   ): Promise<{ ok: boolean }>;
+  /**
+   * 原地重启一个**已结束**的持久终端：terminalId 不变，退出前的输出仍在同一标签里。
+   * 仍在运行的终端会被网关 409 拒绝（`terminal_already_running`）。
+   */
+  restart(
+    token: string,
+    sessionId: string,
+    terminalId: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<{ terminal: SessionTerminalView }>;
 }
 
 interface SessionTerminalErrorData {
@@ -124,6 +134,17 @@ function buildSessionTerminalActionErrorMessage(
   }
   if (data?.error === 'terminal_not_persistent') {
     return '该终端是一次性命令，不支持继续输入。';
+  }
+  if (data?.error === 'terminal_already_running') {
+    return '终端仍在运行，无需重启。';
+  }
+  if (data?.error === 'terminal_not_restartable') {
+    return '该终端不支持原地重启（一次性命令、tmux 或 SSH 通道）。';
+  }
+  if (data?.error === 'restart_failed') {
+    return typeof data.message === 'string' && data.message.length > 0
+      ? `重启终端失败：${data.message}`
+      : '重启终端失败。';
   }
   if (data?.error === 'invalid_body') {
     return `请求参数无效，无法${actionLabel}。`;
@@ -327,6 +348,19 @@ export function createSessionTerminalsClient(baseUrl: string): SessionTerminalsC
         request: () =>
           fetchWithTimeout(
             `${baseUrl}/sessions/${encodeURIComponent(sessionId)}/terminals/${encodeURIComponent(terminalId)}/close`,
+            init,
+          ),
+      });
+    },
+
+    async restart(token, sessionId, terminalId, options) {
+      const init: RequestInit = { method: 'POST', headers: authHeader(token) };
+      if (options?.signal) init.signal = options.signal;
+      return performSessionTerminalRequest<{ terminal: SessionTerminalView }>({
+        actionLabel: '重启终端',
+        request: () =>
+          fetchWithTimeout(
+            `${baseUrl}/sessions/${encodeURIComponent(sessionId)}/terminals/${encodeURIComponent(terminalId)}/restart`,
             init,
           ),
       });

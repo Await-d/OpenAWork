@@ -1,23 +1,33 @@
+import { isAbsolute, resolve } from 'node:path';
 import { z } from 'zod';
 import type { ToolDefinition } from './tool-contract.js';
 
 export const lspDiagnosticsTool: ToolDefinition<
-  z.ZodObject<{ filePath: z.ZodOptional<z.ZodString> }>,
+  z.ZodObject<{
+    filePath: z.ZodOptional<z.ZodString>;
+    workspaceRoot: z.ZodOptional<z.ZodString>;
+  }>,
   z.ZodRecord<z.ZodString, z.ZodArray<z.ZodUnknown>>
 > = {
   name: 'lsp_diagnostics',
   description:
-    '获取 LSP 诊断（错误、警告）：可针对单个文件或全部打开的文件。返回 filePath → 诊断数组的映射。',
+    '获取 LSP 诊断（错误、警告）：可针对单个文件或全部打开的文件。返回 filePath → 诊断数组的映射。' +
+    'workspaceRoot 把结果收窄到指定工作区——网关的 LSP 实例是进程级的，可能同时持有多个项目的语言服务。',
   inputSchema: z.object({
     filePath: z.string().optional(),
+    workspaceRoot: z.string().optional(),
   }),
   outputSchema: z.record(z.string(), z.array(z.unknown())),
   timeout: 10_000,
   execute: async (input, _signal) => {
     const gatewayUrl = globalThis.process?.env['GATEWAY_URL'] ?? 'http://localhost:3000';
     const token = globalThis.process?.env['GATEWAY_TOKEN'] ?? '';
+    const url = new URL(`${gatewayUrl}/lsp/diagnostics`);
+    if (input.workspaceRoot && input.workspaceRoot.length > 0) {
+      url.searchParams.set('workspaceRoot', input.workspaceRoot);
+    }
 
-    const res = await fetch(`${gatewayUrl}/lsp/diagnostics`, {
+    const res = await fetch(url, {
       headers: token ? { Authorization: `Bearer ${token}` } : {},
       signal: _signal,
     });
@@ -28,7 +38,17 @@ export const lspDiagnosticsTool: ToolDefinition<
     const all = data.diagnostics;
 
     if (input.filePath) {
-      const key = Object.keys(all).find((k) => k.endsWith(input.filePath!));
+      const requested = input.filePath;
+      // 精确匹配：相对路径靠 workspaceRoot 归一。历史实现的 `endsWith` 会命中
+      // 另一个项目里的同名文件。
+      const absolute = isAbsolute(requested)
+        ? resolve(requested)
+        : input.workspaceRoot
+          ? resolve(input.workspaceRoot, requested)
+          : null;
+      const key = Object.keys(all).find((k) =>
+        absolute ? resolve(k) === absolute : k.endsWith(requested),
+      );
       return key ? { [key]: all[key]! } : {};
     }
 

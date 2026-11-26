@@ -438,3 +438,40 @@ describe('shouldProtect：精确读写边界不受 .gitignore 影响', () => {
     expect(manager.shouldProtect(join(root, '.env.example.bak'))).toBe(true);
   });
 });
+
+/**
+ * 团队工作区落在 `deploy/workspaces/<项目>`（`deploy/docker-compose.deploy.yml` 的推荐布局）
+ * 时，根 `.agentignore` 的 `/deploy/` 会把整个工作区判成受保护路径：read / write / edit /
+ * list 全拒，搜索与文件树也不可见，Agent 只能靠 bash 绕过访问控制落盘（2026-11-25 排障：
+ * 单次会话 40+ 条 Access denied）。`!/deploy/workspaces/` 必须同时覆盖读写与搜索两条判定。
+ */
+describe('团队工作区位于 deploy/ 下时的负向例外', () => {
+  it('例外同时放行读写与搜索，且只覆盖 workspaces 子树', async () => {
+    const manager = await createManager({
+      gitignore: ['deploy/'],
+      agentignore: ['/deploy/', '!/deploy/workspaces/'],
+    });
+    const workspaceFile = join(root, 'deploy', 'workspaces', 'vulnerability', 'src', 'a.ts');
+
+    // 读写（shouldProtect）与搜索（shouldIgnore）都必须放行：只修一侧会出现
+    // 「read 能读、grep 却搜不到」或反之，模型仍然无法完成工作。
+    expect(manager.shouldProtect(workspaceFile)).toBe(false);
+    expect(manager.shouldIgnore(workspaceFile)).toBe(false);
+
+    // 例外不得外溢：deploy 的其余内容仍然拒绝。
+    expect(manager.shouldProtect(join(root, 'deploy', 'docker-compose.deploy.yml'))).toBe(true);
+    expect(manager.shouldProtect(join(root, 'deploy', 'data', 'notes.txt'))).toBe(true);
+    // 前缀相近的目录不能被 `/deploy/workspaces/` 顺带放行。
+    expect(manager.shouldProtect(join(root, 'deploy', 'workspaces-old', 'secrets.txt'))).toBe(true);
+  });
+
+  it('负向例外不解除内置敏感模式（工作区里的 .env / *.pem 仍硬拒绝）', async () => {
+    const manager = await createManager({
+      agentignore: ['/deploy/', '!/deploy/workspaces/'],
+    });
+    const workspace = join(root, 'deploy', 'workspaces', 'vulnerability');
+
+    expect(manager.shouldProtect(join(workspace, '.env'))).toBe(true);
+    expect(manager.shouldProtect(join(workspace, 'certs', 'server.pem'))).toBe(true);
+  });
+});

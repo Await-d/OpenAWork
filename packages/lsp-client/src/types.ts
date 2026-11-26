@@ -84,6 +84,20 @@ export interface LSPMissingServer {
   installed: boolean;
 }
 
+/**
+ * `LSPManager.diagnostics()` 的查询条件。
+ *
+ * `workspaceRoot` 把返回结果收窄到某个工作区。manager 是**进程级单例**：它按
+ * 被操作文件所在的最近 `package.json` 分别 spawn 语言服务，`clients` 里会同时
+ * 躺着多个项目（不同仓库、或同仓库不同子包）的 server，且没有任何淘汰机制。
+ * 不带这个条件时，查询到的就是「本进程见过的所有项目的诊断」——别的仓库的错误
+ * 会被当成当前工作区的问题。
+ */
+export interface DiagnosticsQuery {
+  /** 只返回位于该目录（含子目录）之下的文件诊断，绝对路径。省略表示不过滤。 */
+  workspaceRoot?: string;
+}
+
 export interface DiagnosticSummary {
   severity: 'error' | 'warning' | 'information' | 'hint';
   line: number;

@@ -18,12 +18,13 @@ export type {
 } from './session/client-errors.js';
 export {
   AuthRequestRejectedError,
+  changeAccount,
   changePassword,
   login,
   refreshAccessToken,
   logout,
 } from './gateway/auth.js';
-export type { TokenPair } from './gateway/auth.js';
+export type { AccountChangeResult, TokenPair } from './gateway/auth.js';
 export { getPairingQr, loginWithDesktopDefault, loginWithPairingToken } from './gateway/pairing.js';
 export type { PairingQrResponse } from './gateway/pairing.js';
 export type {
@@ -262,6 +263,7 @@ export type {
   ComposerQueueClaimRejectionReason,
   ComposerQueueClaimResult,
   ComposerQueueClient,
+  ComposerQueueDeliveryMode,
   ComposerQueueItem,
   EnqueueComposerQueueInput,
   EnqueueComposerQueueResult,
@@ -282,6 +284,7 @@ export type {
   RollbackReceipt,
   Session,
   SessionActiveStream,
+  SessionRunQueueState,
   SessionBackupRestorePreviewResult,
   SessionFileBackupTarget,
   SessionFileChangesProjection,

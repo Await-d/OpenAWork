@@ -85,7 +85,13 @@ describe('UnifiedCodeDiff revealFirstChange', () => {
     expect(anchors).toHaveLength(1);
     const anchor = anchors[0];
     expect(anchor?.textContent).toContain('const c = 3;');
-    expect(anchor?.previousElementSibling?.textContent).toContain('const b = 2;');
+    // 变更块头插在块首行之前，所以「锚点上方还有上下文行」不能只看紧邻的兄弟节点。
+    const siblings = Array.from(anchor?.parentElement?.children ?? []);
+    const contextIndex = siblings.findIndex((element) =>
+      element.textContent?.includes('const b = 2;'),
+    );
+    expect(contextIndex).toBeGreaterThanOrEqual(0);
+    expect(contextIndex).toBeLessThan(siblings.indexOf(anchor as Element));
     expect(anchor?.parentElement?.parentElement?.scrollTop).toBe(ANCHOR_TOP - ANCHOR_PADDING);
   });
 

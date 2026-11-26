@@ -127,8 +127,10 @@ export type {
   MessageContent,
   MessageRole,
   ModifiedFilesSummaryContent,
+  DispatchAnchorMetadata,
   SubagentNoticeMetadata,
   SubagentNoticeState,
+  SyntheticMessageMetadata,
   TextContent,
   ToolCallContent,
   ToolCallObservabilityAnnotation,
@@ -1241,6 +1243,14 @@ export interface StreamThinkingChunk {
   eventId?: string;
   runId?: string;
   occurredAt?: number;
+  /**
+   * 本帧在落库前合并了多少条原始 delta（缺省 / 1 表示未合并）。
+   *
+   * 网关在同一 flush 批次内把 **相邻且同合并键** 的 `thinking_delta` /
+   * `tool_call_delta` 合成一帧以减行数；消费侧仍按 `previous + delta` 累加，
+   * 该字段仅用于审计与合并率观测，不要拿它做渲染判断。
+   */
+  mergedCount?: number;
 }
 
 export interface StreamThinkingEndChunk {
@@ -1291,6 +1301,14 @@ export interface StreamToolCallChunk {
   eventId?: string;
   runId?: string;
   occurredAt?: number;
+  /**
+   * 本帧在落库前合并了多少条原始 delta（缺省 / 1 表示未合并）。
+   *
+   * 与 `StreamThinkingChunk.mergedCount` 同义：网关在同一 flush 批次内把相邻且
+   * 同 `toolCallId` 的片段合成一帧以减行数；消费侧仍按 `previous + inputDelta`
+   * 累加，该字段仅用于审计与合并率观测。
+   */
+  mergedCount?: number;
   /**
    * Provider-attached metadata forwarded from the AI SDK
    * `tool-call.providerMetadata`. The OpenAI Responses API in particular
@@ -1707,6 +1725,29 @@ export interface StreamTerminalExitedChunk {
   runId?: string;
 }
 
+/**
+ * 一条用户消息在**运行途中**被插入会话历史（待发队列的「立刻发送」）。
+ *
+ * 语义与正常发送的用户轮不同：它不开启新的 run，而是在当前回合的下一个
+ * 工具调用边界插进 `message_v2`，由下一轮 `runModelRound` 重新读取历史时
+ * 一并带给模型（见 `services/agent-gateway/src/session/composer-queue-steering.ts`）。
+ *
+ * 客户端必须把它渲染成一条普通用户气泡（`messageId` 与落库主键一致，因此后续
+ * snapshot 水合不会产生第二条）；`queueItemId` 用于把对应待发条目从队列里摘掉——
+ * 网关此刻已出队，客户端不做这件事就会一直显示一条「永远不会发出」的待发气泡。
+ */
+export interface StreamUserMessageChunk {
+  type: 'user_message';
+  /** 新落库的 user 消息 id（等于 `message_v2` 主键，供客户端去重）。 */
+  messageId: string;
+  text: string;
+  /** 来源待发队列条目 id；正常发送的用户轮不会带该字段。 */
+  queueItemId?: string;
+  eventId?: string;
+  runId?: string;
+  occurredAt?: number;
+}
+
 export type StreamChunk =
   | StreamTextChunk
   | StreamThinkingStartChunk
@@ -1734,7 +1775,8 @@ export type RunEvent =
   | StreamToolProgressChunk
   | StreamTerminalStartedChunk
   | StreamTerminalOutputChunk
-  | StreamTerminalExitedChunk;
+  | StreamTerminalExitedChunk
+  | StreamUserMessageChunk;
 
 export interface RunEventCursor {
   clientRequestId: string;
