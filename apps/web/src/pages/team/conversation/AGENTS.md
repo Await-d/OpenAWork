@@ -132,13 +132,41 @@ team/conversation/
 ## 依赖约束（关键）
 
 - ❌ **禁止** import `pages/chat-page/**`（chat 是平级产品，不互引）
-  - **历史例外**（260518 解耦方案落地时的过渡状态，**新代码不应引入新跨引**）：
-    - `TeamConversationLayout.tsx` import：
-      - `pages/chat-page/conversation/render/image-edit-reference-artifacts`（type-only：`ImageEditReferenceArtifact`，chat-only image edit feature 的 type，team 端永远传 null）
-      - `pages/chat-page/conversation/views/history-edit-dialog`（chat-only 对话框，team 端传 `historyEditPrompt={null}` 不会渲染内容）
-      - `pages/chat-page/conversation/views/retry-mode-dialog`（chat-only 对话框，team 端传 `retryPrompt={null}` 不会渲染内容）
+  - **历史例外：现存 5 条，全在运行路径上，没有一条是死代码**（2026-11-28 实测清点）
 
-    这 3 处剩余跨引都是 chat-only feature 的对话框 / 类型实体，不是协议工具。team 端永远传 null，运行时无影响。后续 audit 时若 Layout 做更彻底的改造（拆分能力开关或彻底 fork 副本），可以彻底剥离。
+    | #   | 跨引                                                                                 | 文件:行                                                              | team 端真实用途                                                                                   |
+    | --- | ------------------------------------------------------------------------------------ | -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+    | 1   | `pages/chat-page/conversation/views/history-edit-dialog` → `HistoryEditInlineEditor` | `TeamConversationLayout.tsx:59`                                      | 「编辑重发」原位编辑器（见下 §1）                                                                 |
+    | 2   | `pages/chat-page/conversation/views/retry-mode-dialog` → `RetryModeDialog`           | `TeamConversationLayout.tsx:60`                                      | 「重试」弹窗（见下 §1）                                                                           |
+    | 3   | `pages/chat-page/conversation/composer/prepare-standard-chat-send-input`             | `TeamConversationView.tsx:34`（用点 `:356`）                         | **提交主路径**：组装标准发送入参（附件 / 图片 / 文本规整），`dispatchTeamText` 之前必过           |
+    | 4   | `pages/chat-page/conversation/settings/resolve-chat-thinking-request`                | `use-team-conversation-state-streaming.ts:29`（用点 `:199`、`:354`） | 把 thinkingEnabled / reasoningEffort 归一成请求参数，两条起流路径共用                             |
+    | 5   | `pages/chat-page/mode/dialogue-mode` → `DialogueMode`                                | `TeamConversationLayout.tsx:48`                                      | type-only；`dialogueMode` prop 与 `welcomeScreen.onSelectMode` 的类型来源（team 恒传 `"coding"`） |
+
+    **§1 两个对话框不是 chat 遗留物，禁止随 chat 重构一并清理**——删了等于掐掉 team 的编辑重发 / 重试：
+
+    | 环节       | 位置                                                                                                                                                                               |
+    | ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+    | 状态源     | `team-conversation-view-composer-actions.ts:171`（`historyEditPrompt`）/ `:172`（`retryPrompt`），都是 `useState<T \| null>(null)`                                                 |
+    | 置非空     | 同文件 `:376`（user 消息「编辑重试」→ `setHistoryEditPrompt`）/ `:392`（assistant 消息「重试」→ `setRetryPrompt`），入口在 `useTeamConversationViewEntryActions.buildEntryActions` |
+    | 透传       | `TeamConversationView.tsx:798` / `:802`                                                                                                                                            |
+    | 渲染       | `TeamConversationLayout.tsx:596`（`groupsWithHistoryEdit` 内联编辑器）/ `:669`（`<RetryModeDialog open={retryPrompt !== null}>`）                                                  |
+    | 落库副作用 | 弹窗回调 → `truncateAndResend` → `sessionsClient.truncateMessages`（同文件 `:181`）                                                                                                |
+
+    两个弹窗的「分支」动作是**可选 prop**（`onCreateBranchFromHistoryEdit` / `onRetryBranch`），
+    `TeamConversationView` 刻意不传 ⇒ 分支按钮在 team 端不渲染。这是**能力裁剪**，不是「整个对话框不渲染」。
+    旧版文档把这条能力裁剪错写成了「对话框不会渲染」，结论反了：`historyEditPrompt` / `retryPrompt`
+    由 `useState` 持有，用户点消息动作就会置非空，对话框如实渲染。
+
+    已消除的跨引：`pages/chat-page/conversation/render/image-edit-reference-artifacts` 的 type 跨引**已不存在**。
+    team 侧只剩字符串 prop `selectedImageEditReferenceArtifactId`（`TeamConversationLayout.tsx:291`、`:893`），
+    由 `TeamConversationView.tsx:815` 传 `null` —— 普通 prop，不构成模块依赖，别把它当跨引再登记回来。
+
+    **这份清单由机器守卫**：`conversation/team-chat-page-cross-imports.test.ts` 扫描 `pages/team/**`
+    的 `pages/chat-page/**` import，断言「实际集合 == 上表 5 条」且上表 5 条路径都还出现在本文件里。
+    新增 / 删除跨引而不改本段，测试会红——这条守卫存在的理由就是本段曾漂移（登记 3 条，实际 5 条）。
+
+    彻底剥离的前提是先有 team 自己的实现（尤其是 #3 提交主路径），属跨目录决策，
+    见 `.agentdocs/workflow/team-backlog.md` 的「需要人工决策」。
 
   - **已下沉的协议工具（不再跨引）**：
     - `groupChatRenderEntries` → `components/conversation-runtime/messages/group-render-entries.ts`

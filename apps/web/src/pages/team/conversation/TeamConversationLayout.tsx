@@ -88,7 +88,14 @@ export interface ConversationComposerExtras {
   voice?: boolean;
 }
 
-/** 历史编辑提示。chat 用 truncate 重发，team 暂不支持（Phase 2a 只读模式）。 */
+/**
+ * 历史编辑提示。team 端由 `useTeamConversationViewComposerActions` 持有
+ * （`team-conversation-view-composer-actions.ts:171`），点 user 消息的「编辑重试」置非空，
+ * 在下方消息列表里原位渲染 `HistoryEditInlineEditor`；回调落到 `truncateAndResend`
+ * （`sessionsClient.truncateMessages` 真实截断后重发）。
+ * 注意：team 只支持「当前会话重发 / 追加到末尾」，分支入口 `onCreateBranchFromHistoryEdit`
+ * 刻意不接线（见 conversation/AGENTS.md 的跨引段）。
+ */
 export interface HistoryEditPromptInput {
   text: string;
   messageId: string;
