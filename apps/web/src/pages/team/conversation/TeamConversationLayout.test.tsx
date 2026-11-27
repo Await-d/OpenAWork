@@ -324,4 +324,13 @@ describe('TeamConversationLayout', () => {
 
     expect(screen.queryByTitle('语音输入')).toBeNull();
   });
+
+  it('无接收身份时连 footer slot 的外层 wrapper 都不渲染', () => {
+    // 回归守卫：ChatComposer 用 `{composerFooterSlot && <div className="chat-composer__footer-slot">}`
+    // 判断，而 JSX 元素恒为真值。若 Layout 无条件传 <TeamComposerRecipientBar />（组件内部返回 null），
+    // wrapper 仍会被渲染，凭空多出 `padding-bottom: var(--spacing-2)` 的死空白。
+    const { container } = render(<TeamConversationLayout {...createLayoutProps()} />);
+
+    expect(container.querySelector('.chat-composer__footer-slot')).toBeNull();
+  });
 });
