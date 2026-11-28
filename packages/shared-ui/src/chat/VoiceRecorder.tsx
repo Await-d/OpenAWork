@@ -7,6 +7,15 @@ export interface VoiceRecorderProps {
   isTranscribing?: boolean;
   autoConfirm?: boolean;
   style?: CSSProperties;
+  /**
+   * 收起整个语音面板。
+   *
+   * 语音面板由宿主（输入框）控制显隐，而面板内部唯一显眼的按钮是「开始 / 停止录音」——
+   * 用户想关掉面板时会误点它，结果只是重新触发一次录音（权限被拒时就是反复弹同一条
+   * 红色错误），于是体感上「打开了就关不掉」。宿主传入该回调后，面板右上角会出现显式
+   * 的关闭入口；点击时先丢弃本地录音资源，再交回宿主收起面板。
+   */
+  onClose?: () => void;
 }
 
 interface BrowserSpeechRecognitionAlternative {
@@ -60,6 +69,47 @@ const BAR_HEIGHTS = [3, 6, 10, 7, 4, 8, 5, 9, 6, 4] as const;
 
 /** `MediaRecorder` 未给出mime 时的兜底容器，与 Chromium 主路径一致。 */
 const DEFAULT_RECORDING_MIME = 'audio/webm';
+
+/**
+ * 面板内「关闭」按钮的样式。
+ *
+ * 该组件其余控件走内联样式（历史原因），但内联样式无法表达 `:hover` /
+ * `:focus-visible`，而项目规范要求交互元素三态齐全，因此这两个新增按钮
+ * 单独走一份注入样式，不触碰既有控件。
+ */
+const VOICE_RECORDER_DISMISS_CSS = `
+.voice-recorder-dismiss {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  /*
+   * 24×24 是 WCAG 2.5.8 的可点击尺寸下限。关闭面板是这个面板里仅有的
+   * 「退出」入口，热区小于此值时触控 / 手抖都容易点空，用户会重新回到
+   * 「关不掉」的体感（图标本身仍保持 12px，视觉上不会变重）。
+   */
+  width: 24px;
+  height: 24px;
+  margin-left: auto;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--fg-muted);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 150ms ease, color 150ms ease;
+}
+.voice-recorder-dismiss:hover {
+  background: var(--bg-hover);
+  color: var(--fg-default);
+}
+.voice-recorder-dismiss:focus-visible {
+  /* 与 DESIGN-TOKENS.md 的统一 focus ring 一致（外轮廓 + 内层软光）。 */
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 4px var(--accent-subtle);
+}
+`;
 
 export function resolveSpeechRecognitionConstructor(
   host: SpeechRecognitionHost | null | undefined,
@@ -132,6 +182,35 @@ function resolveSpeechLocale(): string {
   return locale?.replace('_', '-') || 'zh-CN';
 }
 
+/**
+ * 当前页面是否处于非安全上下文（`http://<内网 IP>` 等）。
+ *
+ * 浏览器在非安全上下文下会直接禁用 `getUserMedia` 与 `SpeechRecognition`：
+ * Chromium 上 `navigator.mediaDevices` 恒为 `undefined`，走转写链路则一律回
+ * `not-allowed`。逐个 API 试过去只会让用户反复看到「权限被拒绝」，误以为授权
+ * 没给够，因此入口处要优先把这个可执行的原因说出来。
+ */
+function isInsecureContext(): boolean {
+  return typeof window !== 'undefined' && window.isSecureContext === false;
+}
+
+/**
+ * 麦克风权限的三态 + 「查不到」。
+ *
+ * `unknown` 不是「没权限」，而是**查询能力不可用**（Safari 不提供
+ * `microphone` 描述符、非安全上下文、或实现差异）。此时必须退回「点击时才申请」
+ * 的老路径，绝不能据此禁用入口。
+ */
+export type MicrophonePermissionState = 'granted' | 'denied' | 'prompt' | 'unknown';
+
+const PERMISSION_DENIED_HINT =
+  '麦克风权限已被拒绝。请点浏览器地址栏左侧的站点图标，把「麦克风」改为允许后重试。';
+
+/** 把 Permissions API 的原始 state 归一化；任何意外值都视为 unknown。 */
+export function normalizeMicrophonePermissionState(raw: unknown): MicrophonePermissionState {
+  return raw === 'granted' || raw === 'denied' || raw === 'prompt' ? raw : 'unknown';
+}
+
 function toVoiceRecognitionResults(
   results: BrowserSpeechRecognitionResultList,
 ): VoiceRecognitionResultLike[] {
@@ -160,12 +239,20 @@ export function VoiceRecorder({
   isTranscribing,
   autoConfirm = false,
   style,
+  onClose,
 }: VoiceRecorderProps) {
   const [recording, setRecording] = useState(false);
   const [starting, setStarting] = useState(false);
   const [seconds, setSeconds] = useState(0);
   const [transcript, setTranscript] = useState('');
   const [micError, setMicError] = useState<string | null>(null);
+  /**
+   * 麦克风权限状态（面板打开时探测，不申请）。
+   *
+   * 初始为 `unknown`：查询是异步的，且在 Safari / 非安全上下文下根本查不到。
+   * `unknown` 绝不参与禁用判定，否则那些浏览器会直接变成「语音入口永远不可用」。
+   */
+  const [permissionState, setPermissionState] = useState<MicrophonePermissionState>('unknown');
   const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
   const mediaRef = useRef<MediaRecorder | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
@@ -174,6 +261,25 @@ export function VoiceRecorder({
   const transcriptRef = useRef('');
   const finalTranscriptRef = useRef('');
   const recognitionErroredRef = useRef(false);
+  /**
+   * `starting` 的同步镜像。
+   *
+   * `start()` 的并发守卫如果只读 state 快照，同一批处理内的两次触发（触控双击、
+   * 连按回车）读到的都是旧的 `starting === false`，会并发起两次 `getUserMedia`；
+   * 第二个 `MediaRecorder` 覆盖 `mediaRef`，第一个的音轨从此无人回收——麦克风
+   * 指示灯常亮，而代码里已经没有任何引用能停掉它。按钮的 `disabled` 要等下一次
+   * 渲染才生效，挡不住这条竞态，必须用 ref 做同步互斥。
+   */
+  const startingRef = useRef(false);
+  /**
+   * 已卸载标记。
+   *
+   * `getUserMedia` 是异步的：面板被收起（组件卸载）时它可能还挂在权限弹窗上。
+   * 卸载清理拿不到还没 resolve 的 `MediaStream`，等它 resolve 后代码会继续
+   * `new MediaRecorder(stream).start()` —— 于是面板已经消失、麦克风却在持续录音，
+   * 且没有任何后续逻辑会停掉它。这里用标记在 await 之后立即收口。
+   */
+  const disposedRef = useRef(false);
 
   const recognitionConstructor = useMemo(() => {
     if (typeof window === 'undefined') {
@@ -197,11 +303,41 @@ export function VoiceRecorder({
     typeof navigator.mediaDevices?.getUserMedia === 'function';
   /** 入口可用条件：能转写或能录音，任一成立即可。 */
   const recordingAvailable = recognitionSupported || canCaptureAudio;
+  /**
+   * 入口整体不可用时的原因。
+   *
+   * **非安全上下文优先**：它既会让 `navigator.mediaDevices` 消失、也会让
+   * `SpeechRecognition` 一律回 `not-allowed`，而此时「当前浏览器不支持」这句
+   * 话是错的——同一个浏览器换 `https` 就能用。把不可逆的环境问题说成浏览器能力
+   * 不足，会让用户去换浏览器而不是换访问方式。
+   */
   const unsupportedMessage = recordingAvailable
     ? null
-    : captureRequested
-      ? '当前浏览器不支持录音，请改用键盘输入。'
-      : '当前浏览器不支持语音转写，请改用键盘输入。';
+    : isInsecureContext()
+      ? '当前页面不是安全上下文（需 HTTPS 或 localhost 访问），浏览器已禁用麦克风与语音识别。'
+      : captureRequested
+        ? '当前浏览器不支持录音，请改用键盘输入。'
+        : '当前浏览器不支持语音转写，请改用键盘输入。';
+
+  /**
+   * 权限被拒的常驻提示。
+   *
+   * 这是**前置**告知：用户不必先点一下、吃到一条红色错误才知道。言语里带上了
+   * 「去哪儿改」（地址栏站点图标），否则用户只会重复点击。
+   */
+  const permissionHint = permissionState === 'denied' ? PERMISSION_DENIED_HINT : null;
+
+  /** 阻塞性说明：环境不可用 > 权限被拒。两者都与「操作提示」不同层。 */
+  const blockingMessage = unsupportedMessage ?? permissionHint;
+
+  /**
+   * 录音键的禁用条件。
+   *
+   * `denied` 是**永久**状态（Chrome 不会重弹权限框），置灰比让用户点出
+   * `NotAllowedError` 更诚实；`permissionState` 变回 `granted` / `prompt`
+   * （用户改了站点设置）时自动恢复可点。
+   */
+  const recordButtonDisabled = !recordingAvailable || starting || permissionState === 'denied';
 
   const clearTimer = useCallback(() => {
     if (timerRef.current) {
@@ -227,6 +363,35 @@ export function VoiceRecorder({
     }
   }, []);
 
+  /**
+   * 丢弃当前录音（不产出音频）。
+   *
+   * 与 `stopMediaCapture` 的区别：那条路径会走 `recorder.onstop` 产出音频并作为
+   * 附件回填给宿主，用于「用户主动停止录制」；这里是「面板被收起」的语义，等于
+   * 取消，不该凭空多出一个录音附件。因此先摘回调再停止，并直接停掉音轨。
+   */
+  const discardMediaCapture = useCallback(() => {
+    const recorder = mediaRef.current;
+    mediaRef.current = null;
+    if (recorder) {
+      recorder.ondataavailable = null;
+      recorder.onstop = null;
+      if (recorder.state !== 'inactive') {
+        recorder.stop();
+      }
+    }
+
+    const stream = mediaStreamRef.current;
+    if (stream) {
+      stream.getTracks().forEach((track) => {
+        track.stop();
+      });
+      mediaStreamRef.current = null;
+    }
+
+    chunksRef.current = [];
+  }, []);
+
   const disposeRecognition = useCallback((mode: 'abort' | 'none') => {
     const recognition = recognitionRef.current;
     if (!recognition) {
@@ -249,15 +414,81 @@ export function VoiceRecorder({
   }, [transcript]);
 
   useEffect(() => {
+    disposedRef.current = false;
     return () => {
+      disposedRef.current = true;
       clearTimer();
-      stopMediaCapture();
+      // 必须用「丢弃」而不是 `stopMediaCapture`：收起面板有两条路径——面板内的 ×
+      // 走 `handleClose`，工具栏的麦克风按钮直接让宿主卸载本组件。两条都是「取消」，
+      // 若卸载走 `stopMediaCapture`，`recorder.onstop` 会产出一段半截录音并作为
+      // 附件回填给宿主，同一个动作两种结果。
+      discardMediaCapture();
       disposeRecognition('abort');
     };
-  }, [clearTimer, disposeRecognition, stopMediaCapture]);
+  }, [clearTimer, discardMediaCapture, disposeRecognition]);
+
+  /**
+   * 面板打开时**只读**探测麦克风权限，不发起申请。
+   *
+   * 两个必须守住的边界：
+   *
+   * 1. **不能在这里调 `getUserMedia` 代申请**——它要求用户手势，无手势调用会被
+   *    浏览器直接判为拒绝；而且用户只是看一眼面板就被弹权限框也说不通。
+   * 2. **不能把 `unknown` 当成「没权限」**——Safari 不提供 `microphone` 描述符
+   *    （`query` 会 reject），非安全上下文也拿不到；那些环境必须维持原有
+   *    「点击时才申请」的行为。
+   *
+   * 探测的收益：`denied` 是永久状态，不先告诉用户就只会在每次点击时重复弹同一条
+   * 「权限被拒绝」——这正是本组件要收口的那个体感。
+   */
+  useEffect(() => {
+    if (!recordingAvailable || typeof navigator === 'undefined') {
+      return undefined;
+    }
+    const permissions = navigator.permissions;
+    if (!permissions || typeof permissions.query !== 'function') {
+      return undefined;
+    }
+
+    let cancelled = false;
+    let status: PermissionStatus | null = null;
+    const apply = (raw: unknown) => {
+      if (!cancelled) {
+        setPermissionState(normalizeMicrophonePermissionState(raw));
+      }
+    };
+    const onChange = () => {
+      if (status) {
+        apply(status.state);
+      }
+    };
+
+    void permissions
+      .query({ name: 'microphone' })
+      .then((next) => {
+        if (cancelled) {
+          return;
+        }
+        status = next;
+        apply(next.state);
+        // 用户在地址栏站点设置里改完权限后要当场恢复，不必关掉面板重开。
+        next.addEventListener('change', onChange);
+      })
+      .catch(() => {
+        // Safari / 非安全上下文不提供 microphone 查询：保持 unknown，
+        // 退回「点击才申请」路径。
+        apply('unknown');
+      });
+
+    return () => {
+      cancelled = true;
+      status?.removeEventListener('change', onChange);
+    };
+  }, [recordingAvailable]);
 
   /** 进入录音态并启动计时。转写与纯录音两条链路共用。 */
   const beginRecordingUi = useCallback(() => {
+    startingRef.current = false;
     setStarting(false);
     setRecording(true);
     clearTimer();
@@ -266,15 +497,44 @@ export function VoiceRecorder({
     }, 1000);
   }, [clearTimer]);
 
-  /** 退出录音态并清理计时。两条链路共用，重复调用无害。 */
+  /**
+   * 退出「启动中 / 录音中」并清理计时。两条链路共用，重复调用无害。
+   *
+   * `startingRef` 与 `starting` 必须同进同退——漏同步就会让 `start()` 的
+   * 并发守卫失效（见 `startingRef` 注释）。所有收尾路径都走这里，避免散落的
+   * `setStarting(false)` 漏改。
+   */
   const endRecordingUi = useCallback(() => {
+    startingRef.current = false;
     setStarting(false);
     setRecording(false);
     clearTimer();
   }, [clearTimer]);
 
   const start = useCallback(async () => {
-    if (!recordingAvailable || starting || recording) {
+    if (!recordingAvailable || startingRef.current || recording) {
+      return;
+    }
+
+    /**
+     * 非安全上下文（`http://<内网 IP>` 等）下浏览器会直接禁用麦克风与语音识别，
+     * 逐个 API 试过去只会让用户反复看到同一条「权限被拒绝」，误以为授权没给够。
+     * 这里提前给出可执行的原因，而不是让用户对着错误条反复重试。
+     */
+    if (isInsecureContext()) {
+      setMicError('当前页面不是安全上下文，浏览器已禁用麦克风：请改用 HTTPS 或 localhost 访问');
+      endRecordingUi();
+      return;
+    }
+
+    /**
+     * 第二道防线：按钮在 `denied` 时已经是禁用态，这里再拦一次。
+     *
+     * 调下去必然得到 `NotAllowedError`（Chrome 连权限弹框都不再弹），只是又一条
+     * 同义错误；直接给指引比白跑一次 API 更有用。
+     */
+    if (permissionState === 'denied') {
+      setMicError(PERMISSION_DENIED_HINT);
       return;
     }
 
@@ -284,6 +544,7 @@ export function VoiceRecorder({
     finalTranscriptRef.current = '';
     recognitionErroredRef.current = false;
     setSeconds(0);
+    startingRef.current = true;
     setStarting(true);
 
     // ─── 1. 录音链路（可选）：产出音频 blob，交给调用方落库 ───
@@ -293,7 +554,15 @@ export function VoiceRecorder({
         recorderStream = await navigator.mediaDevices.getUserMedia({ audio: true });
       } catch (error) {
         setMicError(resolveMediaAccessErrorMessage(error));
-        setStarting(false);
+        endRecordingUi();
+        return;
+      }
+
+      // 权限弹窗期间面板可能已被收起：组件已卸载时直接停流，不再建录音器。
+      if (disposedRef.current) {
+        recorderStream.getTracks().forEach((track) => {
+          track.stop();
+        });
         return;
       }
 
@@ -330,7 +599,7 @@ export function VoiceRecorder({
       if (mediaRef.current) {
         beginRecordingUi();
       } else {
-        setStarting(false);
+        endRecordingUi();
       }
       return;
     }
@@ -383,11 +652,9 @@ export function VoiceRecorder({
     try {
       recognition.start();
     } catch (error) {
-      clearTimer();
       stopMediaCapture();
       disposeRecognition('none');
-      setStarting(false);
-      setRecording(false);
+      endRecordingUi();
       setMicError(resolveMediaAccessErrorMessage(error));
     }
   }, [
@@ -399,10 +666,10 @@ export function VoiceRecorder({
     endRecordingUi,
     onRecordingComplete,
     onTranscript,
+    permissionState,
     recognitionConstructor,
     recording,
     recordingAvailable,
-    starting,
     stopMediaCapture,
   ]);
 
@@ -426,6 +693,19 @@ export function VoiceRecorder({
     void start();
   }, [recording, start, stop]);
 
+  /** 收起面板：先丢弃本地资源与错误态，再把显隐交回宿主。 */
+  const handleClose = useCallback(() => {
+    endRecordingUi();
+    discardMediaCapture();
+    disposeRecognition('abort');
+    setTranscript('');
+    transcriptRef.current = '';
+    finalTranscriptRef.current = '';
+    setMicError(null);
+    setSeconds(0);
+    onClose?.();
+  }, [discardMediaCapture, disposeRecognition, endRecordingUi, onClose]);
+
   const fmt = useCallback(
     (value: number) =>
       `${String(Math.floor(value / 60)).padStart(2, '0')}:${String(value % 60).padStart(2, '0')}`,
@@ -440,19 +720,23 @@ export function VoiceRecorder({
    */
   const showTranscriptPanel =
     recognitionSupported && (busy || Boolean(isTranscribing) || hasTranscript);
-  const hintText = unsupportedMessage
-    ? unsupportedMessage
-    : starting
+  /**
+   * 当前状态的操作提示。
+   *
+   * 入口整体不可用时由 `unsupportedMessage` 单独承载原因（渲染处二者互斥），
+   * 这里不再重复分支，避免让人误以为有两个渲染点。
+   */
+  const hintText = starting
+    ? recognitionSupported
+      ? '正在启动语音识别…'
+      : '正在启动录音…'
+    : recording
       ? recognitionSupported
-        ? '正在启动语音识别…'
-        : '正在启动录音…'
-      : recording
-        ? recognitionSupported
-          ? '正在识别语音…'
-          : '正在录音，停止后音频将作为附件加入输入框'
-        : hasTranscript
-          ? '识别完成，确认后将文本填入输入框'
-          : '点击开始语音输入';
+        ? '正在识别语音…'
+        : '正在录音，停止后音频将作为附件加入输入框'
+      : hasTranscript
+        ? '识别完成，确认后将文本填入输入框'
+        : '点击开始语音输入';
 
   return (
     <div
@@ -463,6 +747,7 @@ export function VoiceRecorder({
         ...style,
       }}
     >
+      <style>{VOICE_RECORDER_DISMISS_CSS}</style>
       <div
         style={{
           display: 'flex',
@@ -473,14 +758,15 @@ export function VoiceRecorder({
         <button
           type="button"
           onClick={toggle}
-          disabled={!recordingAvailable || starting}
+          disabled={recordButtonDisabled}
           aria-label={busy ? '停止语音输入' : '开始语音输入'}
+          title={permissionHint ?? undefined}
           style={{
             width: 26,
             height: 26,
             borderRadius: 8,
             border: '1px solid var(--border-subtle)',
-            cursor: !recordingAvailable || starting ? 'not-allowed' : 'pointer',
+            cursor: recordButtonDisabled ? 'not-allowed' : 'pointer',
             background: busy
               ? 'color-mix(in oklch, var(--danger) 12%, transparent)'
               : 'var(--bg-overlay)',
@@ -489,7 +775,7 @@ export function VoiceRecorder({
             alignItems: 'center',
             justifyContent: 'center',
             flexShrink: 0,
-            opacity: !recordingAvailable ? 0.45 : 1,
+            opacity: recordButtonDisabled ? 0.45 : 1,
             transition: 'opacity 150ms ease, background 150ms ease, color 150ms ease',
           }}
         >
@@ -575,23 +861,42 @@ export function VoiceRecorder({
             REC
           </span>
         )}
+
+        {onClose && (
+          <button
+            type="button"
+            onClick={handleClose}
+            className="voice-recorder-dismiss"
+            aria-label="关闭语音输入"
+            title="关闭语音输入"
+          >
+            <svg
+              aria-hidden="true"
+              width="12"
+              height="12"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+            >
+              <line x1="6" y1="6" x2="18" y2="18" />
+              <line x1="18" y1="6" x2="6" y2="18" />
+            </svg>
+          </button>
+        )}
       </div>
 
-      <div
-        style={{
-          fontSize: 10,
-          color: unsupportedMessage ? 'var(--fg-muted)' : 'var(--fg-muted)',
-          lineHeight: 1.4,
-        }}
-      >
-        {hintText}
-      </div>
+      {/* 阻塞原因（环境不可用 / 权限被拒）由下方说明块统一承载，此处不再重复。 */}
+      {!blockingMessage && (
+        <div style={{ fontSize: 10, color: 'var(--fg-muted)', lineHeight: 1.4 }}>{hintText}</div>
+      )}
 
-      {unsupportedMessage && (
+      {blockingMessage && (
         <div
           style={{
             fontSize: 10,
-            color: 'var(--fg-muted)',
+            color: 'color-mix(in oklch, var(--danger) 70%, var(--fg-muted) 30%)',
             background: 'var(--bg-overlay)',
             border: '1px solid var(--border-subtle)',
             borderRadius: 6,
@@ -599,13 +904,16 @@ export function VoiceRecorder({
             lineHeight: 1.5,
           }}
         >
-          浏览器未提供 Speech Recognition / MediaRecorder API，当前仅支持键盘输入。
+          {blockingMessage}
         </div>
       )}
 
       {micError && (
         <div
           style={{
+            display: 'flex',
+            alignItems: 'flex-start',
+            gap: 4,
             fontSize: 10,
             color: 'color-mix(in oklch, var(--danger) 80%, white 20%)',
             background: 'color-mix(in oklch, var(--danger) 8%, transparent)',
@@ -615,7 +923,29 @@ export function VoiceRecorder({
             lineHeight: 1.5,
           }}
         >
-          {micError}
+          <span style={{ flex: 1 }}>{micError}</span>
+          <button
+            type="button"
+            onClick={() => setMicError(null)}
+            className="voice-recorder-dismiss"
+            aria-label="关闭错误提示"
+            title="关闭错误提示"
+            style={{ width: 20, height: 20, color: 'inherit', marginLeft: 0 }}
+          >
+            <svg
+              aria-hidden="true"
+              width="10"
+              height="10"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2.5"
+              strokeLinecap="round"
+            >
+              <line x1="6" y1="6" x2="18" y2="18" />
+              <line x1="18" y1="6" x2="6" y2="18" />
+            </svg>
+          </button>
         </div>
       )}
 

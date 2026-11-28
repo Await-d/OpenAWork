@@ -57,9 +57,10 @@ export {
    * 会把定时任务结果投递（`source: 'cron'`）静默丢弃。
    */
   parseSubagentNotice,
+  stripSubagentTruncationMarker,
   SUBAGENT_NOTICE_DEFAULT_AGENT,
 } from './subagent-notice.js';
-export type { SubagentNotice } from './subagent-notice.js';
+export type { SubagentNotice, SubagentNoticeTruncation } from './subagent-notice.js';
 export {
   hasSubagentResultBlocks,
   isStructuredSubagentResult,
@@ -1182,6 +1183,22 @@ export type PermissionRequestStatus = 'pending' | 'approved' | 'rejected';
  */
 export type SessionPermissionMode = 'ask' | 'auto-edit' | 'yolo';
 
+/**
+ * 单条语句的放宽候选。
+ *
+ * 一条命令可能由多条语句组成（`cd /a && dotnet build b | grep c`）。审批候选是
+ * **语句内**前缀，因此需要保留「哪条模式属于哪条语句」的分组信息，弹窗才能把
+ * 「同子命令 / 同类指令」两档逐段展示。
+ */
+export interface PermissionAlwaysGroup {
+  /** 该段原文。 */
+  statement: string;
+  /** 同子命令档：该段最具体的可用前缀。 */
+  partial: string;
+  /** 同类指令档：该段的首命令名通配。 */
+  base: string;
+}
+
 export interface PermissionRequestBase {
   requestId: string;
   toolName: string;
@@ -1198,6 +1215,14 @@ export interface PermissionRequestBase {
    * exactly what the broad approval covers before clicking through.
    */
   always?: string[];
+  /**
+   * `always` 的逐段分组（仅 bash 类工具有）。
+   *
+   * `always` 是扁平聚合（去重后供匹配层与旧消费方使用）；本字段让 UI 能把
+   * 「同子命令 / 同类指令」按语句分别渲染 —— 多语句命令逐段列出，而不是把它们
+   * 混成一个看不懂的长列表。缺省表示该请求不区分语句（MCP / 文件类）。
+   */
+  alwaysGroups?: PermissionAlwaysGroup[];
 }
 
 export interface PendingPermissionRequest extends PermissionRequestBase {
@@ -1677,6 +1702,25 @@ export interface SessionTerminalSummary {
    * select a profile.
    */
   shell?: { id: string; label: string };
+  /**
+   * 谁创建了这个终端（加法扩展，缺省视为 `'agent'`）。
+   *
+   * - `'user'`：用户在终端面板里手动新建（`toolName === 'quick_terminal'`），
+   *   可输入、可重启，是用户「自己的」终端；
+   * - `'agent'`：agent 工具调用产生的终端（bash / 后台任务 / tmux）。
+   *
+   * 前端据此决定排序优先级、分组归属与视觉标识。缺失时按 `'agent'` 处理：
+   * 旧网关不会下发该字段，把用户终端误判成 agent 终端只是排序降级，
+   * 反过来（把 agent 终端标成「我的终端」）会误导用户。
+   */
+  source?: 'agent' | 'user';
+  /**
+   * 是否常驻终端（可输入 / 可原地重启）。加法扩展，`true` 才下发。
+   *
+   * 来源是 `session_terminals.metadata_json.persistent`；agent 的一次性命令
+   * 不写该标记，因此缺失即「不可交互」。
+   */
+  persistent?: boolean;
 }
 
 export interface StreamTerminalStartedChunk {
@@ -1691,6 +1735,15 @@ export interface StreamTerminalStartedChunk {
   startedAtMs: number;
   clientRequestId?: string;
   toolCallId?: string;
+  /**
+   * 归属与常驻标记，与 `SessionTerminalSummary` 同名同义。
+   *
+   * 事件必须自带：客户端会先按 `terminal_started` 在本地建行（列表刷新要等下一拍
+   * 轮询），缺这两个字段时「用户刚点＋建的终端」会被判成 agent 终端——排序被顶到
+   * 后面、分组折叠起来，用户以为没创建成功。
+   */
+  source?: 'agent' | 'user';
+  persistent?: boolean;
   eventId?: string;
   runId?: string;
   occurredAt?: number;

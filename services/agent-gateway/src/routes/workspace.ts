@@ -49,6 +49,7 @@ import {
   type SshRemoteExecutionContext,
 } from '../tools/ssh-remote-execution.js';
 import { searchSshWorkspaceFileIndex } from '../workspace/ssh-workspace-file-index.js';
+import { WORKSPACE_BROWSABLE_IGNORED_DIRS } from '../workspace/workspace-ignored-dirs.js';
 import {
   classifySshPreviewError,
   contentTypeForPath,
@@ -139,7 +140,6 @@ const WORKSPACE_ERROR_MESSAGES = {
   previewBusy: '大文件预览请求过多或等待超时，请稍后重试。',
 } as const;
 
-const IGNORED = new Set(['node_modules', '.git', 'dist', '.next', '__pycache__', '.DS_Store']);
 const MAX_ENTRIES = 500;
 const MAX_DEPTH = 4;
 /**
@@ -361,7 +361,7 @@ async function readTree(
   const nodes: FileTreeNode[] = [];
 
   for (const entry of entries) {
-    if (IGNORED.has(entry.name)) continue;
+    if (WORKSPACE_BROWSABLE_IGNORED_DIRS.has(entry.name)) continue;
     if (counter.count >= MAX_ENTRIES) break;
 
     const fullPath = join(dirPath, entry.name);

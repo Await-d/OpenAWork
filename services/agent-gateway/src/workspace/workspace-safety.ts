@@ -56,6 +56,36 @@ export function resolveWorkspaceRootForPath(path: string | null | undefined): st
 }
 
 /**
+ * 把「调用方显式指定的工作区根」解析成允许写入权限配置的根。
+ *
+ * 与 `resolveWorkspaceRootForPath` 的区别是**不做静默回退**：显式传了一个不在
+ * `WORKSPACE_ROOTS` 里的路径时要报错，而不是悄悄写回默认根。静默回退正是
+ * 「设置页改了半天规则，会话里完全没变」这类问题的成因——写入方与读取方各自
+ * 以为自己用的是同一个根。
+ *
+ * 要求**精确等于**某个允许根（不是「位于其下」）：会话侧
+ * `resolveWorkspaceRootForPath` 会把子目录也提升到根，若这里接受子目录，两侧又会
+ * 分叉成 `<root>/sub/.openawork.permissions.json` 与 `<root>/.openawork.permissions.json`。
+ */
+export function resolveExplicitWorkspaceRoot(
+  input: string | null | undefined,
+): { ok: true; root: string; explicit: boolean } | { ok: false; reason: string } {
+  const trimmed = (input ?? '').trim();
+  if (!trimmed) {
+    return { ok: true, root: WORKSPACE_ROOT, explicit: false };
+  }
+  const normalized = resolve(trimmed);
+  const matched = WORKSPACE_ROOTS.some((root) => resolve(root) === normalized);
+  if (!matched) {
+    return {
+      ok: false,
+      reason: `工作区根 ${normalized} 不在网关允许的工作区列表内（WORKSPACE_ROOTS）。`,
+    };
+  }
+  return { ok: true, root: normalized, explicit: true };
+}
+
+/**
  * 会话工作目录 + 其「语义来源」。
  *
  * `remote` 为 true 表示提供该路径的会话绑定了 SSH 连接，因此 `path` 是**远端主机
@@ -528,6 +558,41 @@ export function validateSessionWorkspacePath(input: {
     safePath,
     workingDirectory,
   };
+}
+
+/**
+ * 把工具入参里的路径解析成**绝对路径**，解析口径与 `assertSessionWorkspacePath` 一致：
+ *
+ * 1. 未绑定会话的盘符根 / 占位路径先改写为桌面默认目录（`rewriteUnboundPlaceholderPath`）；
+ * 2. 相对路径按会话工作目录解析；未绑定的 chat 会话回退到默认工作区
+ *    （`resolveUnboundSessionWorkspaceFallback`，与工具执行根同一口径）。
+ *
+ * 返回 `null` 表示解析不出允许的绝对路径（越界 / 白名单拒绝 / 没有可用基准）。
+ *
+ * **为什么必须单独暴露**：`validateSessionWorkspacePath` 只接受绝对路径
+ * （`validateWorkspacePath` 对相对路径一律返回 null），而 `tool-sandbox.ts` 的
+ * FILE_TOOLS 前置闸早于 `normalizeWorkspaceManagedRawInput` 执行。缺了这一步解析，
+ * 模型传 `grep path="services/x"` 会被判成 `forbidden-path` 并回报
+ * `Forbidden workspace path: services/x`，而同一个会话里 `bash grep services/x`
+ * 却能成功——报错还把它说成权限问题，模型只会朝「权限不足」的方向反复重试
+ * （2026-11-27 排障 #4/#5）。
+ *
+ * 改动 `assertSessionWorkspacePath` 的解析顺序时，必须同步本函数：两处口径一旦分叉，
+ * 闸放行 / 拒绝的判定就会与真正的执行入口不一致。
+ */
+export function resolveSessionScopedInputPath(sessionId: string, path: string): string | null {
+  const workingDirectory =
+    getSessionWorkingDirectory(sessionId) ?? resolveImplicitChannelWorkspaceBoundary(sessionId);
+  const rewrittenPath = rewriteUnboundPlaceholderPath(sessionId, path);
+  if (isWorkspaceAbsolutePath(rewrittenPath)) {
+    return rewrittenPath;
+  }
+  // 相对路径的解析基准必须与**工具执行根**同口径（`routes/stream.ts`：
+  // `workingDirectory ?? resolveUnboundSessionWorkspaceFallback()`）。
+  return resolveWorkspaceEntryPath(
+    rewrittenPath,
+    workingDirectory ?? resolveUnboundSessionWorkspaceFallback(),
+  );
 }
 
 export function assertSessionWorkspacePath(input: {

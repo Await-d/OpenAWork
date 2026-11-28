@@ -261,7 +261,17 @@ export interface SettingsClient {
   ): Promise<ChannelTroubleshootingReport>;
   clearChannelTroubleshooting(token: string): Promise<ChannelTroubleshootingClearResult>;
   // Permission rules / decisions
-  getPermissionRules(token: string, options?: { signal?: AbortSignal }): Promise<unknown>;
+  /**
+   * 读取某个工作区的权限规则。
+   *
+   * `workspaceRoot` 必须与会话侧解析出的工作区根一致（多根部署下的对齐点）；
+   * 省略时服务端用进程级默认根，等同旧行为。
+   */
+  getPermissionRules(
+    token: string,
+    options?: { signal?: AbortSignal; workspaceRoot?: string | null },
+  ): Promise<unknown>;
+  /** 写入某个工作区的权限规则（`payload.workspaceRoot` 同 `getPermissionRules`）。 */
   putPermissionRules(token: string, payload: unknown): Promise<void>;
   getPermissionDecisions(token: string, options?: { signal?: AbortSignal }): Promise<unknown>;
   // Plugins (image generation 等)
@@ -866,7 +876,9 @@ export function createSettingsClient(baseUrl: string): SettingsClient {
     },
 
     async getPermissionRules(token, options) {
-      const response = await fetchWithTimeout(`${baseUrl}/settings/permission-rules`, {
+      const workspaceRoot = options?.workspaceRoot?.trim() ?? '';
+      const query = workspaceRoot ? `?workspaceRoot=${encodeURIComponent(workspaceRoot)}` : '';
+      const response = await fetchWithTimeout(`${baseUrl}/settings/permission-rules${query}`, {
         headers: authHeader(token),
         signal: options?.signal,
       });

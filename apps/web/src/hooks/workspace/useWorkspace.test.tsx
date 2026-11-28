@@ -444,6 +444,111 @@ describe('useWorkspace', () => {
     expect(url).toContain('workspaceRoot=%2Fhome%2Fawait%2Fprojects%2Fdemo');
   });
 
+  it('SSH 会话 warp 到本地工作区后 fetchFile 不再下发 sessionId', async () => {
+    // 回归（2026-11-27 排障 #8-#50）：会话绑了 SSH、但当前浏览根已被 warp 到本地
+    // 工作区（sshConnectionId 回落 null）时，旧实现仍无条件带 sessionId → 网关按
+    // 远端解析 → 把本地绝对路径当远端路径去开 SFTP（远端 baseDir==='/' 时还能通过
+    // 根校验），于是同一个连接上 40+ 次 /workspace/file 500。
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/sessions/session-remote/workspace')) {
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.includes('/sessions/session-remote')) {
+        return new Response(
+          JSON.stringify({
+            session: {
+              id: 'session-remote',
+              metadata_json: JSON.stringify({
+                workingDirectory: '/remote/repo',
+                sshConnectionId: 'conn-1',
+              }),
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.includes('/workspace/file')) {
+        return new Response(JSON.stringify({ content: 'local', truncated: false }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { result } = renderHook(() => useWorkspace('session-remote'));
+
+    await waitFor(() => {
+      expect(result.current.sshConnectionId).toBe('conn-1');
+    });
+
+    await act(async () => {
+      await result.current.setWorkspace('/workspace/local');
+    });
+    expect(result.current.sshConnectionId).toBeNull();
+
+    await act(async () => {
+      await result.current.fetchFile('/workspace/local/a.ts');
+    });
+
+    const fileCall = fetchMock.mock.calls.find(([input]) =>
+      String(input).includes('/workspace/file'),
+    );
+    const url = String(fileCall?.[0]);
+    expect(url).toContain('workspaceRoot=%2Fworkspace%2Flocal');
+    expect(url).not.toContain('sessionId=');
+  });
+
+  it('SSH 会话尚未水合（无工作区根）时仍下发 sessionId', async () => {
+    // 反方向锁：判据不得收紧成「按会话一刀切」。工作区根为空时（会话刚打开、
+    // store 还没水合）丢掉身份会让 SSH 会话读到**网关本机**的同名文件 ——
+    // 那是静默的数据错误，比多一次明确报错严重得多。
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/sessions/session-remote')) {
+        return new Response(
+          JSON.stringify({
+            session: {
+              id: 'session-remote',
+              metadata_json: JSON.stringify({ sshConnectionId: 'conn-1' }),
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.includes('/files/index-version')) {
+        return new Response(JSON.stringify({ root: '' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.includes('/workspace/file')) {
+        return new Response(JSON.stringify({ content: 'remote', truncated: false }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { result } = renderHook(() => useWorkspace('session-remote'));
+
+    await act(async () => {
+      await result.current.fetchFile('src/app.ts');
+    });
+
+    const fileCall = fetchMock.mock.calls.find(([input]) =>
+      String(input).includes('/workspace/file'),
+    );
+    expect(String(fileCall?.[0])).toContain('sessionId=session-remote');
+  });
+
   it('fetchTree 显式传入的 readOptions 优先于会话默认值', async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = typeof input === 'string' ? input : input.toString();

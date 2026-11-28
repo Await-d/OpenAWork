@@ -19,6 +19,7 @@ import type {
   ProviderCatalogUiEntry,
 } from '@openAwork/shared-ui';
 import { hydrateProviderCatalogUi } from '@openAwork/shared-ui';
+import { useUIStateStore } from '../../../stores/ui/uiState.js';
 import type {
   ChannelSettingsEntry,
   ChannelTypeDescriptor,
@@ -105,6 +106,15 @@ export function useSettingsData({
   const [permissionRules, setPermissionRules] = useState<PermissionRuleEntry[]>([]);
   const [permissionCategories, setPermissionCategories] = useState<PermissionCategoryMeta[]>([]);
   const [permissionRulesSaving, setPermissionRulesSaving] = useState(false);
+  /**
+   * 权限规则面板绑定的工作区根（与权限阶梯的 `getSessionWorkspaceRoot` 同口径）。
+   *
+   * 只在**本地**工作区时传：SSH 工作区的 `selectedWorkspacePath` 是远端主机上的
+   * 绝对路径，拿它当本地根会落到网关的默认根，反而制造一次静默错位。
+   */
+  const selectedWorkspacePath = useUIStateStore((state) => state.selectedWorkspacePath);
+  const selectedSshConnectionId = useUIStateStore((state) => state.selectedSshConnectionId);
+  const permissionRulesWorkspaceRoot = selectedSshConnectionId ? null : selectedWorkspacePath;
   const [priceModels, setPriceModels] = useState<ModelPriceEntry[]>([]);
   const [priceModelsError, setPriceModelsError] = useState<string | null>(null);
   const [channels, setChannels] = useState<ChannelSettingsEntry[]>([]);
@@ -204,7 +214,7 @@ export function useSettingsData({
         logger.error('failed to load usage breakdown', error);
       });
     void settingsClient
-      .getPermissionRules(token)
+      .getPermissionRules(token, { workspaceRoot: permissionRulesWorkspaceRoot })
       .then((d) => {
         const typed = d as {
           rules: PermissionRuleEntry[];
@@ -298,6 +308,8 @@ export function useSettingsData({
     loadUpstreamRetrySettings,
     loadSshConnections,
     loadWorkers,
+    // 工作区切换后权限规则面板必须重新指向新根，否则面板显示的是上一个工作区的规则。
+    permissionRulesWorkspaceRoot,
     token,
   ]);
 
@@ -309,7 +321,10 @@ export function useSettingsData({
       return;
     }
     void createSettingsClient(gatewayUrl)
-      .putPermissionRules(token, { rules })
+      .putPermissionRules(token, {
+        rules,
+        ...(permissionRulesWorkspaceRoot ? { workspaceRoot: permissionRulesWorkspaceRoot } : {}),
+      })
       .catch((error: unknown) => {
         logger.error('failed to save permission rules', error);
       })

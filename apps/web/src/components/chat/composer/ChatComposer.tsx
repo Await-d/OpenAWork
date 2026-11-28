@@ -52,6 +52,26 @@ function combinePastedText(pastedText: string, input: string): string {
   return `${pastedText}\n\n${input}`;
 }
 
+// 独立的词法作用域：Agent 按钮不能经 ChatComposer 的共享闭包串到
+// 更早渲染的排队或编辑回调，否则会保留已切走会话的消息。
+function useComposerAgentCycle(
+  agentCycleList: readonly string[],
+  effectiveAgentId: string,
+  onChangeManualAgentId: (id: string) => void,
+  onClearManualAgentId: () => void,
+) {
+  return useCallback(() => {
+    if (agentCycleList.length <= 1) return;
+    const currentIdx = agentCycleList.indexOf(effectiveAgentId);
+    const nextId = agentCycleList[(currentIdx + 1) % agentCycleList.length] ?? '__default__';
+    if (nextId === '__default__') {
+      onClearManualAgentId();
+    } else {
+      onChangeManualAgentId(nextId);
+    }
+  }, [agentCycleList, effectiveAgentId, onChangeManualAgentId, onClearManualAgentId]);
+}
+
 interface ChatComposerProps {
   variant: 'home' | 'session';
   editorMode?: boolean;
@@ -139,6 +159,15 @@ interface ChatComposerProps {
   onApplyComposerSelection: (item: SlashCommandItem | MentionItem) => void | Promise<void>;
   onComposerHover: (index: number) => void;
   onToggleVoice: () => void;
+  /**
+   * 显式收起语音面板（面板内的 × 走这里）。
+   *
+   * 与 `onToggleVoice` 分开是必要的：那个是工具栏按钮的开关语义，用它实现「关闭」
+   * 依赖「面板渲染中 ⇒ showVoice === true」这一隐式不变量。一旦该不变量被打破
+   * （宿主在别处渲染、或状态已被并发改动），「关闭」会变成「关掉又打开」。
+   * 未提供时回落到 `onToggleVoice` 以兼容既有调用方。
+   */
+  onCloseVoice?: () => void;
   onVoiceTranscript: (text: string) => void;
   /**
    * 录音完成回调。把 blob 交给调用方转成附件落库（与图片附件同一条管线），
@@ -269,6 +298,7 @@ export function ChatComposer({
   onApplyComposerSelection,
   onComposerHover,
   onToggleVoice,
+  onCloseVoice,
   onVoiceTranscript,
   onVoiceRecordingComplete,
   onQueueMessage,
@@ -377,22 +407,11 @@ export function ChatComposer({
   if (showStopAction) composerShortcutParts.push('Escape');
   const composerKeyboardShortcuts = composerShortcutParts.join(' ') || undefined;
 
-  const advanceAgentSelection = useCallback(
-    (direction: 'next' | 'previous' = 'next') => {
-      if (agentCycleList.length <= 1) return;
-      const currentIdx = agentCycleList.indexOf(effectiveAgentId);
-      const nextIdx =
-        direction === 'previous'
-          ? (currentIdx - 1 + agentCycleList.length) % agentCycleList.length
-          : (currentIdx + 1) % agentCycleList.length;
-      const nextId = agentCycleList[nextIdx] ?? '__default__';
-      if (nextId === '__default__') {
-        onClearManualAgentId();
-      } else {
-        onChangeManualAgentId(nextId);
-      }
-    },
-    [agentCycleList, effectiveAgentId, onChangeManualAgentId, onClearManualAgentId],
+  const advanceAgentSelection = useComposerAgentCycle(
+    agentCycleList,
+    effectiveAgentId,
+    onChangeManualAgentId,
+    onClearManualAgentId,
   );
 
   // 粘贴大文本时自动折叠成内联卡片，文本不进入 textarea，用户可直接继续输入
@@ -747,6 +766,7 @@ export function ChatComposer({
                 <VoiceRecorder
                   onTranscript={onVoiceTranscript}
                   onRecordingComplete={onVoiceRecordingComplete}
+                  onClose={onCloseVoice ?? onToggleVoice}
                   autoConfirm
                   style={{ marginBottom: 0 }}
                 />
@@ -841,6 +861,9 @@ export function ChatComposer({
                 onRetryOptimize={optimizeError?.retryable ? runOptimizePrompt : undefined}
                 onEvaluateCandidate={onEvaluatePrompt ? handleEvaluateCandidate : undefined}
                 evaluatingCandidateId={evaluateLoading ? evaluateTarget || null : null}
+                // 评估结果一旦产出就接管正文区（两者内容都高，并排会把彼此挤爆）。
+                evaluateHasResult={evaluateResult !== null}
+                onExitEvaluate={closeEvaluate}
                 evaluatePanel={
                   <ChatComposerEvaluate
                     sourceText={evaluateTarget}
@@ -878,7 +901,7 @@ export function ChatComposer({
                     ? {
                         label: currentAgentLabel,
                         overridden: hasAgentOverride,
-                        onCycle: () => advanceAgentSelection(),
+                        onCycle: advanceAgentSelection,
                       }
                     : undefined
                 }

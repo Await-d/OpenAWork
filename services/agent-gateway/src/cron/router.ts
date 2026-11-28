@@ -109,9 +109,20 @@ const jobPatchSchema = scheduledTaskUpdateInputSchema.refine(
   validScheduleExpression,
   scheduleExpressionCheck,
 );
+/**
+ * 鉴权载荷的运行时解析：**只取 `sub`**。
+ *
+ * 这里刻意不校验 `email`，更不得写成 `z.string().email()`：`users.email` 是历史
+ * 列名，语义已放宽为「邮箱或用户名」（见 `infra/auth.ts` 的 `accountSchema`）。
+ * 用户自助改账号（`POST /auth/change-account`）之后签发的令牌里，`email` 就是一个
+ * 普通用户名（如 `await`）——按邮箱形态校验会当场抛 ZodError，被全局错误兜底成
+ * 500「服务器内部错误。」，`/cron/jobs` 整页打不开，且前端拿不到任何可定位信息。
+ *
+ * 本文件全部调用点只用 `sub`（用户归属判定 / `user_id` 写入），`email` 不参与任何
+ * 逻辑，因此不该成为拒绝请求的理由；同时 `requireAuth` 已保证 `sub` 对应的用户存在。
+ */
 const authUserSchema = z.object({
   sub: z.string().min(1),
-  email: z.string().email(),
 });
 
 type CronRouteErrorCode = 'cron_job_not_found' | 'invalid_cron_job' | 'cron_job_busy';

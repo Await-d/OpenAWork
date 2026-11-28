@@ -5,6 +5,11 @@ import { useUIStateStore } from '../../stores/ui/uiState.js';
 import type { SessionTab } from '../../stores/ui/uiState.js';
 import { readPersistedActiveStreamSessionId } from '../gateway/useGatewayClient.js';
 import {
+  applyRunStateOverrides,
+  applyRunStateOverrideToSession,
+  pruneStaleRunStateOverrides,
+} from './session-run-state-overrides.js';
+import {
   createSessionsClient,
   withTokenRefresh,
   HttpError,
@@ -447,28 +452,17 @@ export function useSessions() {
             retainSubagentCollapsed([...liveParentSessionIds]);
           }
 
-          for (const session of hydratedSessions) {
-            const overrideState = runStateOverridesRef.current.get(session.id);
-            if (!overrideState) {
-              continue;
-            }
-
-            if (session.state_status === overrideState) {
-              runStateOverridesRef.current.delete(session.id);
-              continue;
-            }
-
-            if (
-              session.state_status === 'idle' &&
-              overrideState !== 'idle' &&
-              session.id !== activeStreamSessionId
-            ) {
-              runStateOverridesRef.current.delete(session.id);
-            }
-          }
+          // 剪除过期的本地运行态覆盖。规则（含「服务端在跑、本地记着已停」这一
+          // 方向）收在 `pruneStaleRunStateOverrides`，那里解释了为什么漏掉反方向
+          // 会让活跃会话在列表里长期显示成「已停止」。
+          pruneStaleRunStateOverrides({
+            sessions: hydratedSessions,
+            overrides: runStateOverridesRef.current,
+            activeStreamSessionId,
+          });
 
           const nonTeamSessions = hydratedSessions.filter((session) => !isTeamSession(session));
-          return applySessionRunStateOverrides(nonTeamSessions, runStateOverridesRef.current);
+          return applyRunStateOverrides(nonTeamSessions, runStateOverridesRef.current);
         });
 
       // 瞬时传输失败重试：见 SESSION_LIST_TRANSIENT_RETRY_DELAYS_MS 的常量注释。
@@ -802,9 +796,9 @@ export function useSessions() {
         });
       }
 
-      setSessions((previous) =>
-        applySessionRunStateOverrides(previous, runStateOverridesRef.current),
-      );
+      // 只改这一个会话：整 map 重放会让别的会话留下的陈旧覆盖在每次事件时被
+      // 重新压一遍（见 `applyRunStateOverrideToSession` 的注释）。
+      setSessions((previous) => applyRunStateOverrideToSession(previous, sessionId, state));
     });
   }, []);
 
@@ -989,27 +983,6 @@ function normalizeSessionSummary(
   };
 }
 
-function applySessionRunStateOverrides(
-  sessions: Session[],
-  runStateOverrides: Map<string, SessionRunState>,
-): Session[] {
-  let hasChanges = false;
-  const nextSessions = sessions.map((session) => {
-    const overrideState = runStateOverrides.get(session.id);
-    if (!overrideState || session.state_status === overrideState) {
-      return session;
-    }
-
-    hasChanges = true;
-    return {
-      ...session,
-      state_status: overrideState,
-    };
-  });
-
-  return hasChanges ? nextSessions : sessions;
-}
-
 /**
  * 把「本地刚刚创建成功」的会话摘要并入列表，让他立即出现在侧栏。
  *
@@ -1039,7 +1012,7 @@ function mergeCreatedSession(
     ...(created.metadata_json ? { metadata_json: created.metadata_json } : {}),
   };
 
-  return applySessionRunStateOverrides([createdSession, ...previous], runStateOverrides);
+  return applyRunStateOverrides([createdSession, ...previous], runStateOverrides);
 }
 
 /**

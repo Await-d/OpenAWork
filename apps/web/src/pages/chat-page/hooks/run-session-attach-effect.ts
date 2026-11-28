@@ -76,10 +76,12 @@ import {
   applySessionChildRuntimeEvent,
   applyTaskUpdateRuntimeEvent,
 } from '.././conversation/render/apply-session-runtime-event.js';
+import { applyStreamUserMessage } from '.././conversation/render/apply-stream-user-message.js';
 import {
   applyStreamToolProgress,
   applyStreamToolResult,
 } from '.././conversation/render/apply-stream-tool-event.js';
+import { buildAssistantTraceToolCalls } from '.././conversation/render/build-assistant-trace-tool-calls.js';
 import { buildStreamAssistantTrace } from '.././conversation/render/build-stream-assistant-trace.js';
 import { isImmediatelyRenderableStructuredContent } from '.././conversation/render/chat-page-utils.js';
 import type { LiveToolCallState } from '.././conversation/render/chat-page-utils.js';
@@ -582,49 +584,8 @@ export function runSessionAttachEffect(deps: SessionAttachDeps): (() => void) | 
   const liveToolCalls = new Map<string, LiveToolCallState>();
   let attachStreamTerminalized = false;
   let toolPanelRevealed = false;
-  const buildAttachToolCalls = (): AssistantTraceToolCall[] => {
-    return Array.from(liveToolCalls.values()).map((toolCallState) => {
-      const hasPendingPermission = hasActivePendingPermissionRequest({
-        isError: toolCallState.isError,
-        pendingPermissionRequestId: toolCallState.pendingPermissionRequestId,
-        resumedAfterApproval: toolCallState.resumedAfterApproval,
-        status: toolCallState.status,
-      });
-      const status: 'running' | 'paused' | 'completed' | 'failed' =
-        toolCallState.status === 'error'
-          ? 'failed'
-          : toolCallState.status === 'paused'
-            ? 'paused'
-            : toolCallState.status === 'completed'
-              ? 'completed'
-              : 'running';
-
-      const durationMs =
-        toolCallState.completedAt && toolCallState.createdAt
-          ? toolCallState.completedAt - toolCallState.createdAt
-          : undefined;
-
-      return {
-        kind: resolveAssistantCapabilityKind(toolCallState.toolName),
-        toolCallId: toolCallState.toolCallId,
-        toolName: toolCallState.toolName,
-        input: {
-          ...parseToolCallInputText(toolCallState.inputText),
-          ...(toolCallState.batchProgress ? { _batchProgress: toolCallState.batchProgress } : {}),
-        },
-        output: toolCallState.output,
-        isError: toolCallState.isError,
-        ...(hasPendingPermission
-          ? {
-              pendingPermissionRequestId: toolCallState.pendingPermissionRequestId,
-            }
-          : {}),
-        resumedAfterApproval: toolCallState.resumedAfterApproval,
-        status,
-        ...(durationMs !== undefined ? { durationMs } : {}),
-      } satisfies AssistantTraceToolCall;
-    });
-  };
+  const buildAttachToolCalls = (): AssistantTraceToolCall[] =>
+    buildAssistantTraceToolCalls({ resolveAssistantCapabilityKind, toolCalls: liveToolCalls });
   const buildAttachTraceMessage = (
     messageId: string,
     textContent: string,
@@ -643,7 +604,12 @@ export function runSessionAttachEffect(deps: SessionAttachDeps): (() => void) | 
   // Mirror the main stream handler's round-boundary commit logic so attach
   // (session-recovery) keeps the same per-round assistant-message structure
   // the gateway persists.
-  const closeCurrentAttachRoundIntoMessage = (timestamp: number) => {
+  /**
+   * 把当前累积轮落成一条历史消息。
+   *
+   * @returns 提交时使用的轮次号；本轮没有可提交内容时返回 `null`。
+   */
+  const closeCurrentAttachRoundIntoMessage = (timestamp: number): number | null => {
     // Cancel pending RAF before resetting thinking buffers below.
     cancelThinkingFlush();
     cancelSegmentsFlush();
@@ -679,7 +645,7 @@ export function runSessionAttachEffect(deps: SessionAttachDeps): (() => void) | 
       streamRevealVisibleRef,
       timestamp,
     });
-    if (!committed) return;
+    if (!committed) return null;
     accumulated = committed.accumulated;
     accumulatedThinking = committed.accumulatedThinking;
     accumulatedThinkingBlocks = committed.accumulatedThinkingBlocks;
@@ -688,6 +654,7 @@ export function runSessionAttachEffect(deps: SessionAttachDeps): (() => void) | 
     liveToolCalls.clear();
     firstTokenLatencyAttached = committed.firstTokenLatencyAttached;
     currentRoundStartedAt = committed.currentRoundStartedAt;
+    return commitRoundIndex;
   };
 
   /** attach 链路上与主链路等价的网关驱动轮次边界（见 `closeRoundIfGatewayAdvanced`）。 */
@@ -706,10 +673,15 @@ export function runSessionAttachEffect(deps: SessionAttachDeps): (() => void) | 
       return;
     }
     const boundaryAt = Date.now();
-    closeCurrentAttachRoundIntoMessage(boundaryAt);
+    // 必须用**实际提交**的轮次号推进，而不是推进 `currentRoundIndex`：
+    // `closeCurrentAttachRoundIntoMessage` 内部走 `resolveCommitRoundIndex()`
+    // 从已落库消息反推（恢复快照的 `usage.round` 可能是若干轮之前的旧值），
+    // 提交号可能大于 `currentRoundIndex`。按后者推进会让下一轮取到历史里
+    // **已存在**的号，那条消息随即在去重时被当成同一回合顶掉。
+    const committedRoundIndex = closeCurrentAttachRoundIntoMessage(boundaryAt);
     setActiveStreamRoundStartedAt(boundaryAt);
     currentRoundIndex = resolveNextRoundIndex({
-      currentRoundIndex,
+      currentRoundIndex: committedRoundIndex ?? currentRoundIndex,
       lastCompletedRound: lastCompletedRoundIndex,
     });
   };
@@ -886,6 +858,14 @@ export function runSessionAttachEffect(deps: SessionAttachDeps): (() => void) | 
         }
         noteAttachActivity();
         ensureAttachStateInitialized();
+
+        if (event.type === 'user_message') {
+          // 与 `run-send-message.ts` 同一口径：attach 期间网关也可能插入 steering
+          // 消息（回合仍在跑，只是本端重连上来了）。不处理就既不渲染气泡、
+          // 也不摘本地队列条目。
+          applyStreamUserMessage({ event, sessionId: sid, setMessages });
+          return;
+        }
 
         if (event.type === 'upstream_route') {
           latestUpstreamRoute = {
@@ -1098,10 +1078,22 @@ export function runSessionAttachEffect(deps: SessionAttachDeps): (() => void) | 
               );
             },
             onQuestionAsked: (questionEvent) => {
-              // 与 `onPermissionAsked` 对称：提问是「流暂停等输入」，不清流式状态。
-              // `resetStreamState()` 会清空正在输出的内容、并把
+              // 不能调 `resetStreamState()`：它会清空正在输出的内容、并把
               // `recoveryActiveStream` / 助手消息 id 一并抹掉——回答后重启的输出
               // 因此接不回来（表现为「提问一出现就断流」），同一轮还会被拆成两条消息。
+              //
+              // 但**必须把这一轮落成历史消息**：暂停后网关不再续写这一轮（续跑是
+              // 下一轮），而 `recoverActiveAssistantStream` 在 `paused &&
+              // !hasActiveStream` 时返回 null——气泡一旦消失，正文与工具卡就整段
+              // 没了，只能等下一拍快照带回来（用户看到的就是「提交回答后正文消失，
+              // 几秒后才恢复」）。
+              const committedQuestionRound = closeCurrentAttachRoundIntoMessage(Date.now());
+              if (committedQuestionRound !== null) {
+                currentRoundIndex = resolveNextRoundIndex({
+                  currentRoundIndex: committedQuestionRound,
+                  lastCompletedRound: lastCompletedRoundIndex,
+                });
+              }
               setSessionStateStatus('paused');
               void loadPendingQuestionForSession(sid, questionEvent.requestId);
             },
@@ -1257,8 +1249,10 @@ export function runSessionAttachEffect(deps: SessionAttachDeps): (() => void) | 
           requestSessionListRefresh();
           return;
         }
-        // question_asked already called resetStreamState(), so an unexpected onDone
-        // would create a duplicate assistant message with a fresh ID. Bail out.
+        // `onQuestionAsked` 已把这一轮落成历史消息（并推进了轮次号），这里再走一遍
+        // 提交只会用**新铸的消息 id** 再落一条同内容的副本。Bail out。
+        // （注意：不能改成 `resetStreamState()` —— 它会抹掉 `recoveredStreamSnapshot`
+        // 与助手消息 id，回答后重启的输出就接不回来了。）
         if (pausedForQuestion) {
           streamingRef.current = false;
           setStreaming(false);

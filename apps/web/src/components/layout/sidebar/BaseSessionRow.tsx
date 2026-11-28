@@ -29,6 +29,12 @@ import React, {
   type ReactNode,
 } from 'react';
 import { isImeComposingKeyboardEvent } from '@openAwork/shared-ui';
+import {
+  formatSessionTime,
+  formatSessionTimeTitle,
+  type SessionTimeInput,
+} from '../../../utils/session/format-session-time.js';
+import { useSessionRowClock } from './use-session-row-clock.js';
 import './BaseSessionRow.css';
 
 /** 触屏长按判定：按住 500ms 且位移不超过 8px 视为长按。 */
@@ -131,6 +137,15 @@ export interface BaseSessionRowProps {
   timeLabel?: string;
   /** 时间 tooltip */
   timeTitle?: string;
+  /**
+   * 时间原值（`updated_at` 等）。提供时**优先于** `timeLabel` / `timeTitle`：
+   * 文案由组件内部按本地时钟重算，所以「刚刚 / N分钟前」会随真实时间推进，
+   * 而不是冻在「下一次列表刷新引起的重渲染」上（列表刷新在快照语义相等时
+   * 会保留旧数组引用，根本不会触发重渲染）。
+   *
+   * 只传 `timeLabel` 是给「外部已格式化好、不需要动」的调用方保留的入口。
+   */
+  timeValue?: SessionTimeInput;
   /** 是否选中态 */
   active?: boolean;
   /** 是否 hover 态 */
@@ -252,6 +267,7 @@ export function BaseSessionRow({
   title,
   timeLabel,
   timeTitle,
+  timeValue,
   active = false,
   hovered = false,
   icon,
@@ -278,6 +294,13 @@ export function BaseSessionRow({
   busy = false,
 }: BaseSessionRowProps) {
   const tokens = DENSITY[density];
+  // 时间文案必须由本组件自己算：`timeLabel` 是渲染期一次性求值的字符串，
+  // 而这一行的数据可能很久不变（列表刷新在语义相等时保留旧引用 ⇒ 不重渲染），
+  // 于是「刚刚」会一直停在「刚刚」。时钟按时档位推进，只在文案真会变时才唤醒。
+  const clockNow = useSessionRowClock(timeValue);
+  const displayTimeLabel =
+    timeValue === undefined ? timeLabel : formatSessionTime(timeValue, clockNow);
+  const displayTimeTitle = timeValue === undefined ? timeTitle : formatSessionTimeTitle(timeValue);
   const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const longPressTriggeredRef = useRef(false);
   const longPressStartRef = useRef<{ x: number; y: number } | null>(null);
@@ -524,7 +547,7 @@ export function BaseSessionRow({
           右侧槽位：时间与 hover 操作共用同一格（grid 叠放），
           槽位宽度取二者较大值 —— 既不会压住标题，也不会因 hover 导致行内宽度抖动。
         */}
-        {(busy || timeLabel || (inlineMeta && hasActions)) && (
+        {(busy || displayTimeLabel || (inlineMeta && hasActions)) && (
           <div
             style={{
               flexShrink: 0,
@@ -545,7 +568,7 @@ export function BaseSessionRow({
                 aria-hidden="true"
               />
             ) : (
-              timeLabel && (
+              displayTimeLabel && (
                 <span
                   style={{
                     ...TIME_STYLE,
@@ -553,9 +576,9 @@ export function BaseSessionRow({
                     opacity: inlineMeta && showActions ? 0 : 1,
                     transition: 'opacity 120ms ease-out',
                   }}
-                  title={timeTitle}
+                  title={displayTimeTitle}
                 >
-                  {timeLabel}
+                  {displayTimeLabel}
                 </span>
               )
             )}

@@ -54,6 +54,7 @@ import { buildFileDiff } from '../tools/file-diff-format.js';
 import { registerSessionSharedReadRoutes } from './session-shared-read-routes.js';
 import { registerSessionClientErrorRoutes } from './session-client-error-routes.js';
 import { registerSessionComposerInputHistoryRoutes } from './session-composer-input-history.js';
+import { registerSessionTurnRoutes } from './session-turns.js';
 import { registerSessionComposerQueueRoutes } from './session-composer-queue.js';
 import { buildSessionTaskProjection, type SessionTaskResponse } from './session-task-projection.js';
 import { resolveTaskGraphProjectRoot } from '../task/task-graph-root.js';
@@ -2417,6 +2418,7 @@ export async function sessionsRoutes(app: FastifyInstance): Promise<void> {
   await registerSessionClientErrorRoutes(app);
   await registerSessionComposerQueueRoutes(app);
   await registerSessionComposerInputHistoryRoutes(app);
+  await registerSessionTurnRoutes(app);
 
   app.get(
     '/sessions/:sessionId/message-ratings',

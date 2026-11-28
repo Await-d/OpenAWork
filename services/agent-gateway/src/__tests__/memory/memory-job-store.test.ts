@@ -361,6 +361,7 @@ describe('memory-job-store · 维护水位与报告', () => {
         checked: 3,
         proposalsCreated: 1,
         expiredProposals: 0,
+        autoApplied: 0,
         duplicates: 0,
         conflicts: 0,
         transient: 0,

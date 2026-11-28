@@ -5,7 +5,7 @@ import type { MobileSubagentNotice, MobileSubagentNoticeState } from '../chat/ch
 import { colors } from '../theme/colors';
 import { radii } from '../theme/radii';
 import { spacing } from '../theme/spacing';
-import { textPresets } from '../theme/typography';
+import { fontWeight, textPresets } from '../theme/typography';
 import { MobileSubagentResultCard } from './SubagentResultCard';
 
 interface NoticeStatePresentation {
@@ -51,6 +51,10 @@ function buildNoticeAccessibilityLabel(notice: MobileSubagentNotice): string {
  * `<results>` 结构化块（files / findings / answer / next_steps / uncertainties）；
  * 无结构化块时退化为纯正文段。原始 XML 标签不再直接暴露给用户。
  * `failed` 即使没有描述也强制可见——可见性由 `parseMobileSubagentNotice` 裁决。
+ *
+ * 正文被网关截断时（`notice.truncated`），末尾追加一行截断提示：网关写进正文的
+ * 方括号标记（含裸 UUID）已在 `parseSyntheticNotice` 剥离，这里只说明「内容不完整」
+ * 并在可跳转时给出「查看完整内容」入口（与 Web / 桌面端同一语义）。
  */
 export function SubagentNoticeRow({
   notice,
@@ -82,11 +86,34 @@ export function SubagentNoticeRow({
 
   const card = <MobileSubagentResultCard sections={resultSections} />;
 
+  // 截断提示与标题行同一跳转契约：有目标会话 id 且宿主提供了回调才可点。
+  const truncationTargetId = notice.truncated
+    ? (notice.truncated.sessionId ?? targetSessionId)
+    : undefined;
+  const truncation = notice.truncated ? (
+    <View style={styles.truncation}>
+      <View style={styles.truncationBar} />
+      <Text style={styles.truncationLabel}>内容过长，已截断</Text>
+      {truncationTargetId && onOpenChild ? (
+        <Pressable
+          accessibilityHint="打开子会话"
+          accessibilityRole="button"
+          hitSlop={spacing[2]}
+          style={({ pressed }) => [styles.truncationAction, pressed && styles.pressed]}
+          onPress={() => onOpenChild(truncationTargetId)}
+        >
+          <Text style={styles.truncationActionText}>查看完整内容 →</Text>
+        </Pressable>
+      ) : null}
+    </View>
+  ) : null;
+
   if (!interactive) {
     return (
       <View style={[styles.base, grouped ? styles.grouped : styles.spaced]}>
         {heading}
         {card}
+        {truncation}
       </View>
     );
   }
@@ -107,6 +134,7 @@ export function SubagentNoticeRow({
         {heading}
       </Pressable>
       {card}
+      {truncation}
     </View>
   );
 }
@@ -158,4 +186,33 @@ const styles = StyleSheet.create({
   agent: { fontWeight: '600' },
   state: { fontWeight: '600' },
   description: { color: colors.textSubtle, fontWeight: '500' },
+  truncation: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: spacing[1],
+    marginTop: spacing[2],
+    paddingHorizontal: spacing[0.5],
+  },
+  truncationBar: {
+    width: 3,
+    height: 12,
+    borderRadius: radii.xs,
+    backgroundColor: colors.warning,
+  },
+  truncationLabel: {
+    ...textPresets.label,
+    fontWeight: fontWeight.medium,
+    color: colors.textMuted,
+  },
+  truncationAction: {
+    borderRadius: radii.xs,
+    paddingHorizontal: spacing[0.5],
+    paddingVertical: spacing[0.5],
+  },
+  truncationActionText: {
+    ...textPresets.label,
+    fontWeight: fontWeight.semibold,
+    color: colors.accent,
+  },
 });

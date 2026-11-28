@@ -27,8 +27,14 @@ import {
   resolveWorkspaceGroupDisplayName,
 } from '../../../utils/session/session-grouping.js';
 import WorkspaceGroupMenu from '../workspace/WorkspaceGroupMenu.js';
+import { WorkspaceDeleteConfirmDialog } from '../workspace/WorkspaceDeleteConfirmDialog.js';
 import { WorkspaceRenameDialog } from '../workspace/WorkspaceRenameDialog.js';
 import { WorkspaceSshBadge } from '../workspace/WorkspaceSshBadge.js';
+import {
+  isUnboundWorkspaceGroup,
+  type WorkspaceGroupDeletionTarget,
+} from '../workspace/workspace-group-deletion.js';
+import type { WorkspaceGroupPathEditTarget } from '../workspace/workspace-group-path-edit.js';
 import { countRunningSessions, type FusionChatGroupRow } from './fusion-sidebar-session-groups.js';
 import { SessionOlderToggle } from '../sidebar/SessionOlderToggle.js';
 import { useSessionRecencyTrim } from '../sidebar/use-session-recency-trim.js';
@@ -71,6 +77,27 @@ export interface FusionSidebarChatGroupSectionProps {
    */
   onCreateSession: (workspacePath: string | null, sshConnectionId: string | null) => void;
   rowHandlers: FusionChatSessionRowHandlers;
+  /**
+   * 各分组下的**全部**会话 id（跨搜索态的全量）。
+   *
+   * 删除工作区必须用这份而不是当前渲染的 `group.roots`：搜索态下 `roots` 只剩命中项，
+   * 拿它当删除目标会得到「只删了搜到的几条、工作区却没了」的半成品。
+   */
+  workspaceSessionIdsByGroupKey: ReadonlyMap<string, readonly string[]>;
+  /** 当前等待确认的删除目标；非空时展示确认弹窗。 */
+  pendingWorkspaceDeletion: WorkspaceGroupDeletionTarget | null;
+  /** 确认后是否正在删除（弹窗按钮转「删除中…」并屏蔽双提交）。 */
+  workspaceDeletionSubmitting: boolean;
+  onRequestWorkspaceDeletion: (target: WorkspaceGroupDeletionTarget) => void;
+  /**
+   * 请求「编辑工作区路径」：改路径并迁移组内全部会话。
+   *
+   * 与删除同一口径，目标必须取 `workspaceSessionIdsByGroupKey` 的全量 id——搜索态下
+   * `roots` 只剩命中项，用它当迁移目标会把未命中的会话留在旧路径。
+   */
+  onRequestWorkspacePathEdit: (target: WorkspaceGroupPathEditTarget) => void;
+  onCancelWorkspaceDeletion: () => void;
+  onConfirmWorkspaceDeletion: () => void;
 }
 
 export function FusionSidebarChatGroupSection({
@@ -80,6 +107,13 @@ export function FusionSidebarChatGroupSection({
   toggleGroupCollapsed,
   onCreateSession,
   rowHandlers,
+  workspaceSessionIdsByGroupKey,
+  pendingWorkspaceDeletion,
+  workspaceDeletionSubmitting,
+  onRequestWorkspaceDeletion,
+  onRequestWorkspacePathEdit,
+  onCancelWorkspaceDeletion,
+  onConfirmWorkspaceDeletion,
 }: FusionSidebarChatGroupSectionProps) {
   const resolveWorkspaceName = useWorkspaceDisplayName();
   const sshConnections = useSshConnectionLabels(
@@ -332,7 +366,12 @@ export function FusionSidebarChatGroupSection({
           <WorkspaceGroupMenu
             workspacePath={workspaceMenuTarget.group.workspacePath}
             workspaceLabel={workspaceMenuTarget.group.workspaceLabel}
-            sessionCount={workspaceMenuTarget.group.sessionCount}
+            // 计数取未过滤的全量：搜索态下 `group.sessionCount` 只是命中数，用它当删除
+            // 文案会出现「说删 2 个、实际删 5 个」的落差。
+            sessionCount={
+              workspaceSessionIdsByGroupKey.get(workspaceMenuTarget.group.key)?.length ??
+              workspaceMenuTarget.group.sessionCount
+            }
             x={workspaceMenuTarget.x}
             y={workspaceMenuTarget.y}
             isCollapsed={isWorkspaceGroupCollapsed(
@@ -340,8 +379,12 @@ export function FusionSidebarChatGroupSection({
               workspaceMenuTarget.group.workspacePath,
               workspaceMenuTarget.group.sshConnectionId,
             )}
-            // 融合侧栏不提供工作区删除入口（删除由会话管理页承载），
-            // 因此不传 canDelete / onDelete。
+            // 删除入口必须有的两个条件：分组关联了工作区（可摘除），或组内还有会话
+            // （只能删会话）。两者都不满足时没有可删的东西，菜单项直接不展示。
+            canDelete={
+              workspaceMenuTarget.group.workspacePath !== null ||
+              (workspaceSessionIdsByGroupKey.get(workspaceMenuTarget.group.key)?.length ?? 0) > 0
+            }
             hasCustomName={
               readWorkspaceAlias(
                 workspaceMenuTarget.group.workspacePath,
@@ -356,6 +399,29 @@ export function FusionSidebarChatGroupSection({
               )
             }
             onToggleCollapse={() => toggleGroupCollapsed(workspaceMenuTarget.group.key)}
+            onDelete={() => {
+              const target = workspaceMenuTarget.group;
+              onRequestWorkspaceDeletion({
+                groupKey: target.key,
+                workspacePath: target.workspacePath,
+                workspaceLabel: target.workspaceLabel,
+                sessionIds: workspaceSessionIdsByGroupKey.get(target.key) ?? [],
+                sshConnectionId: target.sshConnectionId,
+              });
+            }}
+            onEditPath={() => {
+              const target = workspaceMenuTarget.group;
+              if (target.workspacePath === null) {
+                return;
+              }
+              onRequestWorkspacePathEdit({
+                groupKey: target.key,
+                workspacePath: target.workspacePath,
+                workspaceLabel: target.workspaceLabel,
+                sessionIds: workspaceSessionIdsByGroupKey.get(target.key) ?? [],
+                sshConnectionId: target.sshConnectionId,
+              });
+            }}
             onRename={() => {
               const workspacePath = workspaceMenuTarget.group.workspacePath;
               if (!workspacePath) {
@@ -386,6 +452,19 @@ export function FusionSidebarChatGroupSection({
           toast(alias ? '工作区已重命名' : '已恢复默认名称', 'success');
         }}
       />
+      {pendingWorkspaceDeletion &&
+        createPortal(
+          <WorkspaceDeleteConfirmDialog
+            open
+            workspaceLabel={pendingWorkspaceDeletion.workspaceLabel}
+            sessionCount={pendingWorkspaceDeletion.sessionIds.length}
+            isUnboundGroup={isUnboundWorkspaceGroup(pendingWorkspaceDeletion)}
+            deleting={workspaceDeletionSubmitting}
+            onCancel={onCancelWorkspaceDeletion}
+            onConfirm={onConfirmWorkspaceDeletion}
+          />,
+          document.body,
+        )}
     </>
   );
 }

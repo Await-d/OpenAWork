@@ -272,6 +272,7 @@ export type {
 export {
   createSessionsClient,
   createMultiAttachStream,
+  isNoopRollbackReceipt,
   SESSIONS_LIST_PAGE_LIMIT,
 } from './session/sessions.js';
 export { getSessionWorkflowRuntime } from './session/workflow-runtime.js';
@@ -332,6 +333,8 @@ export type {
   SessionTruncateMessagesResult,
   SessionTurnDiffFileSummary,
   SessionTurnDiffReadModel,
+  SessionTurnsPage,
+  SessionTurnSummaryRecord,
   SessionsClient,
   SessionsListOptions,
   StopChildrenResult,
@@ -606,6 +609,7 @@ export { createMemoriesClient } from './infra/memories.js';
 export type {
   DecideProposalInput,
   DecideProposalResult,
+  ListMemoriesQuery,
   ListMemoryRulesQuery,
   ListProposalsQuery,
   ListRevisionsQuery,
@@ -616,8 +620,11 @@ export type {
   MemoryConfirmationKind,
   MemoryEntry,
   MemoryLifecycle,
+  MemoryMaintenanceReport,
+  MemoryPage,
   MemoryProposal,
   MemoryProposalAction,
+  MemoryProposalCountStatus,
   MemoryProposalOrigin,
   MemoryProposalPayload,
   MemoryProposalRelation,

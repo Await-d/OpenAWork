@@ -5,7 +5,7 @@
  * `model`，只负责 classic 专属的 `topBar` / `compact` 插槽，不再重复公共 prop 列表。
  *
  * - 布局：共用 `ChatConversationView`，`compact` 固定为 false（经典常规外壳）。
- * - 顶栏：`ChatTopBar`（density=normal、编辑器 / 浏览器入口）+ 多选工具条 + 工作流条。
+ * - 顶栏：`ChatTopBar`（density=normal、编辑器 / 浏览器入口）+ 多选工具条。
  *
  * 行为、样式、`data-*` 语义与拆分前完全一致——纯结构搬移。
  */
@@ -21,7 +21,6 @@ import {
   exportMessages,
 } from '../../../components/chat/message/message-export.js';
 import { toast } from '../../../components/common/feedback/ToastNotification.js';
-import { WorkflowRuntimeStatusStrip } from '../panels/WorkflowRuntimeStatusStrip.js';
 import { ChatConversationView } from '../conversation/ChatConversationView.js';
 import type { ChatConversationViewModel } from '../conversation/use-chat-conversation-view-props.js';
 
@@ -150,10 +149,6 @@ export function ClassicChatRegion({ model }: ClassicChatRegionProps): ReactEleme
               onCancel={() => chrome.multiSelect.disableMultiSelect()}
             />
           )}
-          <WorkflowRuntimeStatusStrip
-            runtime={chrome.workflowRuntime}
-            tasks={chrome.sessionTasks}
-          />
         </>
       }
     />

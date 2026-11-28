@@ -30,6 +30,10 @@ import {
   type NotificationChangedEvent,
 } from '../session/notification-events-bus.js';
 import {
+  subscribeToSessionStateEvents,
+  type SessionStateChangedEvent,
+} from '../session/session-state-events-bus.js';
+import {
   buildPendingNotificationSnapshot,
   reconcileActionableNotifications,
 } from '../session/notification-store.js';
@@ -122,7 +126,31 @@ export async function notificationEventsRoutes(app: FastifyInstance): Promise<vo
         if (event.userId !== userId) return;
         sendOrClose(safeSend(socket, event), 'SEND_FAILED');
       });
-      unsubscribe = stopSubscribing;
+
+      /**
+       * 会话运行态变化，复用同一条连接。
+       *
+       * 为什么挂在这里而不是新开一条通道：客户端已经为 `Fuse` 维护了一条带鉴权、
+       * 心跳、应用层 pong、退避重连与引用计数的长连接（`stores/notification-events`）。
+       * 另起一条就要把这套全部重写一遍，而且两条连接的存活状态会互相分叉。
+       *
+       * 投递失败**不得**关掉整条通道：`notification.changed` 掉了会让铃铛不灵，
+       * 而 `session.state.changed` 掉了只是退回 15s 轮询（`sendSnapshot` / 心跳
+       * 对账仍会把它拉回来）。
+       */
+      const stopSessionStateSubscribing = subscribeToSessionStateEvents(
+        (event: SessionStateChangedEvent) => {
+          if (event.userId !== userId) return;
+          if (!safeSend(socket, event)) {
+            logGatewayWarn(`[notification-events] 会话状态事件投递失败（user=${userId}）`);
+          }
+        },
+      );
+
+      unsubscribe = () => {
+        stopSubscribing();
+        stopSessionStateSubscribing();
+      };
 
       heartbeat = setInterval(() => {
         if (closed) return;

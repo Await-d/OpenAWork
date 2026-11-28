@@ -44,6 +44,42 @@ export interface UseWorkspacePickerSourcesOptions {
   /** 选中 SSH 远端目录后的落地收口；抛错时弹窗保持打开。 */
   readonly onSelectSsh: (selection: SshWorkspaceSelection) => Promise<void> | void;
   /**
+   * 「新建工作空间」入口（`openLocal('create')`）在本地来源下的落地收口。
+   *
+   * **必须与 {@link onSelectLocal} 分开**：`onSelectLocal` 的语义是「把当前会话
+   * 切到这个工作区」（ChatPage 会 PATCH 会话工作区绑定），而复用它会让「新建一个
+   * 工作区」顺手把创建前活跃的会话搬进刚建好的空目录——未绑定工作区的会话不受
+   * 服务端「首次绑定后不可变」锁保护，会被直接改写归属。创建动作只应登记工作区 /
+   * 更新全局选中值；会话归属由用户显式选择工作区或会话迁移动作改变。
+   *
+   * 缺省时回退到 {@link onSelectLocal}，供本来就只做「登记 + 选中」的调用方
+   * （经典侧栏 / 融合侧栏）沿用原行为。
+   */
+  readonly onCreateLocal?: (path: string) => Promise<void> | void;
+  /**
+   * 「新建工作空间」入口在 SSH 来源下的落地收口；语义与 {@link onCreateLocal} 一致。
+   * 缺省时回退到 {@link onSelectSsh}。
+   */
+  readonly onCreateSsh?: (selection: SshWorkspaceSelection) => Promise<void> | void;
+  /**
+   * 「编辑工作区路径」入口（`openLocal('edit', { initialPath })`）在本地来源下的落地收口。
+   *
+   * 与 {@link onCreateLocal} 同属「只登记、不进绑定链」的语义，但用途不同：create 是
+   * 新建一个工作区，edit 是**给已有工作区改路径**（调用方负责把组内会话迁过去并替换
+   * 登记）。缺省时回退到 `onSelectLocal`，调用方未接入该能力时行为与改动前一致。
+   */
+  readonly onEditLocal?: (path: string) => Promise<void> | void;
+  /** 「编辑工作区路径」入口在 SSH 来源下的落地收口；缺省回退 `onSelectSsh`。 */
+  readonly onEditSsh?: (selection: SshWorkspaceSelection) => Promise<void> | void;
+  /**
+   * 弹窗关闭（取消 / 选择完成）时通知调用方。
+   *
+   * 「编辑工作区路径」用它清理「待选目标」：用户打开选择器后直接取消时，目标若
+   * 残留在调用方 state 里，下一次普通选目录会被误判成编辑。注意它在**选择成功之后**
+   * 也会触发，因此回调实现只能清「待选目标」，不能把已进入确认弹窗的编辑一并取消。
+   */
+  readonly onDismiss?: () => void;
+  /**
    * 本地来源的数据源覆盖。
    *
    * 默认走 `buildWorkspacePickerDataSource`。ChatPage 已经通过 `useWorkspace`
@@ -65,10 +101,19 @@ export interface UseWorkspacePickerSourcesOptions {
 export interface UseWorkspacePickerSourcesResult {
   readonly isOpen: boolean;
   readonly source: WorkspacePickerSource;
-  /** 打开本地来源；`create` 表示直接展开「新建文件夹」表单。 */
-  readonly openLocal: (mode?: 'browse' | 'create') => void;
-  /** 直接以SSH 来源打开（并懒加载连接列表）。 */
-  readonly openSsh: () => void;
+  /**
+   * 打开本地来源。
+   *
+   * - `browse`：普通选目录；
+   * - `create`：直接展开「新建文件夹」表单（新建工作区）；
+   * - `edit`：编辑已有工作区路径，`options.initialPath` 指定从哪个目录开始浏览。
+   */
+  readonly openLocal: (
+    mode?: 'browse' | 'create' | 'edit',
+    options?: { initialPath?: string },
+  ) => void;
+  /** 以 SSH 来源打开（并懒加载连接列表）；`edit` 表示编辑远端工作区路径。 */
+  readonly openSsh: (mode?: 'browse' | 'edit', options?: { initialPath?: string }) => void;
   readonly close: () => void;
   /** 从本地来源切到 SSH 来源（弹窗内「使用 SSH 远端目录」按钮）。 */
   readonly switchToSsh: () => void;
@@ -111,12 +156,29 @@ export function useWorkspacePickerSources({
   initialSource = 'local',
   onSelectLocal,
   onSelectSsh,
+  onCreateLocal,
+  onCreateSsh,
+  onEditLocal,
+  onEditSsh,
+  onDismiss,
   localSource,
   sshSource,
 }: UseWorkspacePickerSourcesOptions): UseWorkspacePickerSourcesResult {
   const [isOpen, setIsOpen] = useState(false);
   const [source, setSource] = useState<WorkspacePickerSource>(initialSource);
-  const [createMode, setCreateMode] = useState(false);
+  /**
+   * 本次打开弹窗的用途。合并成一个枚举而不是两个布尔：create 与 edit 互斥，
+   * 两个独立布尔迟早会出现「又 create 又 edit」的非法组合，落到 onSelect 分流就是
+   * 一次误迁移。
+   */
+  const [pickerMode, setPickerMode] = useState<'browse' | 'create' | 'edit'>('browse');
+  /**
+   * 本次打开时的初始目录覆盖。
+   *
+   * `initialPath` 是 hook 的静态入参（通常是「当前选中工作区」），而编辑某个**非当前**
+   * 分组时需要从该分组自己的路径开始浏览；不覆盖就会让用户在一个不相干的目录里找路径。
+   */
+  const [openInitialPath, setOpenInitialPath] = useState<string | null>(null);
   const [sshConnections, setSshConnections] = useState<SshPickerConnection[]>([]);
   const [sshConnectionsLoading, setSshConnectionsLoading] = useState(false);
 
@@ -150,34 +212,44 @@ export function useWorkspacePickerSources({
     });
   }, [gatewayUrl, token]);
 
-  const openLocal = useCallback((mode: 'browse' | 'create' = 'browse'): void => {
-    setCreateMode(mode === 'create');
-    setSource('local');
-    setIsOpen(true);
-  }, []);
+  const openLocal = useCallback(
+    (mode: 'browse' | 'create' | 'edit' = 'browse', options?: { initialPath?: string }): void => {
+      setPickerMode(mode);
+      setOpenInitialPath(options?.initialPath ?? null);
+      setSource('local');
+      setIsOpen(true);
+    },
+    [],
+  );
 
   const switchToSsh = useCallback((): void => {
     setSource('ssh');
     void loadSshConnections();
   }, [loadSshConnections]);
 
-  const openSsh = useCallback((): void => {
-    setCreateMode(false);
-    setSource('ssh');
-    setIsOpen(true);
-    void loadSshConnections();
-  }, [loadSshConnections]);
+  const openSsh = useCallback(
+    (mode: 'browse' | 'edit' = 'browse', options?: { initialPath?: string }): void => {
+      setPickerMode(mode);
+      setOpenInitialPath(options?.initialPath ?? null);
+      setSource('ssh');
+      setIsOpen(true);
+      void loadSshConnections();
+    },
+    [loadSshConnections],
+  );
 
   const switchToLocal = useCallback((): void => {
     setSource('local');
   }, []);
 
-  /** 统一关闭：来源复位，避免下次打开停在 SSH 模式。 */
+  /** 统一关闭：模式 / 来源 / 路径覆盖全部复位，避免下次打开沿用上一次的用途。 */
   const close = useCallback((): void => {
     setIsOpen(false);
     setSource(initialSource);
-    setCreateMode(false);
-  }, [initialSource]);
+    setPickerMode('browse');
+    setOpenInitialPath(null);
+    onDismiss?.();
+  }, [initialSource, onDismiss]);
 
   /**
    * 新建 SSH 连接：入库后尽力自动握手一次，让用户立刻能浏览远端目录。
@@ -301,8 +373,16 @@ export function useWorkspacePickerSources({
       isOpen: isOpen && source === 'local',
       onClose: close,
       onSelect: async (path: string) => {
+        // 三种用途各走各的收口：create = 新建工作区（只登记），edit = 改已有工作区
+        // 路径（调用方负责迁移会话），browse = 选择并绑定到当前会话。
         // 落地收口抛错时不在此关闭：弹窗要保持打开才能把错误展示给用户。
-        await onSelectLocal(path);
+        const selectHandler =
+          pickerMode === 'edit' && onEditLocal
+            ? onEditLocal
+            : pickerMode === 'create' && onCreateLocal
+              ? onCreateLocal
+              : onSelectLocal;
+        await selectHandler(path);
         close();
       },
       fetchRootPath: defaultLocalDataSource.fetchRootPath,
@@ -311,17 +391,20 @@ export function useWorkspacePickerSources({
       createDirectory: localSource?.createDirectory ?? defaultLocalDataSource.createDirectory,
       validatePath: localSource?.validatePath ?? defaultLocalDataSource.validatePath,
       loading: localSource?.loading,
-      initialPath,
-      initialCreateMode: createMode,
+      initialPath: openInitialPath ?? initialPath,
+      initialCreateMode: pickerMode === 'create',
       onSwitchToSshSource: switchToSsh,
     }),
     [
       close,
-      createMode,
+      openInitialPath,
+      pickerMode,
       defaultLocalDataSource,
       initialPath,
       isOpen,
       localSource,
+      onCreateLocal,
+      onEditLocal,
       onSelectLocal,
       source,
       switchToSsh,
@@ -334,8 +417,18 @@ export function useWorkspacePickerSources({
       onClose: close,
       connections: sshConnections,
       loadingConnections: sshConnectionsLoading,
+      // 从「新建工作空间」入口切到 SSH 来源时，同样直接展开新建远端文件夹表单，
+      // 并让确认动作走「只登记、不改会话绑定」的创建收口。
+      initialCreateMode: pickerMode === 'create',
+      initialPath: openInitialPath ?? undefined,
       onSelect: async (selection: SshWorkspaceSelection) => {
-        await onSelectSsh(selection);
+        const selectHandler =
+          pickerMode === 'edit' && onEditSsh
+            ? onEditSsh
+            : pickerMode === 'create' && onCreateSsh
+              ? onCreateSsh
+              : onSelectSsh;
+        await selectHandler(selection);
         close();
       },
       fetchTree: sshSource?.fetchTree ?? fetchSshTree,
@@ -348,6 +441,8 @@ export function useWorkspacePickerSources({
     }),
     [
       close,
+      openInitialPath,
+      pickerMode,
       createSshConnection,
       createSshDirectory,
       fetchSshTree,
@@ -355,6 +450,8 @@ export function useWorkspacePickerSources({
       isOpen,
       // onSelectSsh：编译器把它推断为依赖（"Inferred different dependency than source"，
       // 见 apps/web/AGENTS.md ②）。
+      onCreateSsh,
+      onEditSsh,
       onSelectSsh,
       source,
       sshConnections,

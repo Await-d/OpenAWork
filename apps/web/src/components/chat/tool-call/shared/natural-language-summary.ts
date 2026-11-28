@@ -7,6 +7,8 @@
  */
 
 import { parseDirectoryListing } from './directory-listing.js';
+import { extractQuestionAnswers } from './question-answer-view.js';
+import { parseToolSearchOutput } from './tool-search-view.js';
 
 /**
  * 后台任务读数的任务信息。
@@ -194,6 +196,19 @@ export function naturalLanguageSummary(
     return state ? `${base}（${state}）` : base;
   }
   if (n === 'background_cancel') return '已取消了后台任务';
+  // 后台 bash 终端族（`run_bash_in_background` 起的那条链路）。
+  //
+  // 这一族和上面的 `background_*` 是**两套东西**，名字相近极易被合并成一句，但对象不同：
+  // `background_*` 操作的是子代理任务，`bash_*` 操作的是持久终端进程。文案必须区分开，
+  // 否则「已读取了后台输出」到底是读子代理还是读终端，用户分不出。
+  // 它们原本全部落到通用回退，界面上直接就是「已执行了 run_bash_in_background」。
+  //
+  // `run_bash_in_background` 固定写成「已运行了后台命令」而不是「已在后台运行了命令」：
+  // `toolCallSummary` 靠 `/^(?:已)?(运行)了?/` 把完成态改写成进行态，前面多一个「在」字
+  // 会让那个正则匹配不到，运行中就会显示成自相矛盾的「已在后台运行了命令」。
+  if (n === 'run_bash_in_background') return '已运行了后台命令';
+  if (n === 'bash_output') return '已读取了后台终端输出';
+  if (n === 'bash_kill') return '已终止了后台终端';
   if (n === 'desktop_automation' || n === 'desktop_control') {
     // 动作名是这条调用里信息量最大的部分（点击 / 截图 / 读取控制台…），带上它比
     // 统一的「已执行了桌面操作」更有辨识度；缺省时保持旧文案。
@@ -259,7 +274,18 @@ export function naturalLanguageSummary(
   // `tool_invoke` 只会在**解包失败**时到达前端（成功时网关已把它换成内层工具名），
   // 但即便那样，标题也该是中文而不是「已执行了 tool_invoke」。
   if (n === 'tool_invoke') return '调用了折叠工具';
-  if (n === 'tool_search') return '已搜索了折叠工具';
+  if (n === 'tool_search') {
+    // 搜索词是这条调用里信息量最大的部分（与 read / list 带路径同一取舍）。
+    // 无匹配时摘要直接说「没有匹配」——否则用户得点开才知道这一搜是空的。
+    const view = parseToolSearchOutput(output);
+    const rawQuery = typeof input.query === 'string' ? input.query.trim() : '';
+    const fallbackQuery = view?.kind === 'empty' ? (view.query ?? '') : '';
+    const query = rawQuery.length > 0 ? rawQuery : fallbackQuery;
+    if (view?.kind === 'empty') {
+      return query ? `折叠工具里没有匹配「${query}」` : '折叠工具里没有匹配';
+    }
+    return query ? `已搜索了折叠工具「${query}」` : '已搜索了折叠工具';
+  }
 
   // ── Codegraph / git_bash ──
   // 这两个能力各有「内置名」与「MCP 扁平名」两条通道（`codegraph_search` 与
@@ -273,6 +299,13 @@ export function naturalLanguageSummary(
       : '已检测了 Git Bash 环境';
   }
   if (n === 'extract_media_info') return '已读取了媒体信息';
+  // 媒体生成 / 转换族：原本全部落到通用回退（「已执行了 convert_media」）。
+  // 这几个工具有自己的展开卡片，但**摘要仍由这里出**——卡片再精致也拦不住标题裸着英文名。
+  if (n === 'generate_image') return '已生成了图片';
+  // TTS（文本转语音）：「语音」比「音频」更贴实际产出。
+  if (n === 'generate_audio') return '已生成了语音';
+  if (n === 'convert_media') return '已转换了媒体格式';
+  if (n === 'extract_video_frame') return '已提取了视频画面';
   if (n === 'computer_use') return '已执行了电脑操作';
 
   // ── MCP / Skill ──
@@ -307,7 +340,12 @@ export function naturalLanguageSummary(
   if (n === 'question' || n === 'askuserquestion') {
     const questions = input.questions;
     const count = Array.isArray(questions) ? questions.length : 0;
-    return count > 0 ? `已向用户提问（${count} 题）` : '已向用户提问';
+    // 结算后 output 是 `问题="答案"` 的行集合（`formatAnsweredQuestionOutput` 是网关
+    // 唯一产出点），所以「能解析出问答对」= 用户已经答了。历史回看时必须区分
+    // 「已回答」与「仍在等待」，否则同一句话在两种状态下长得一样。
+    const answered = extractQuestionAnswers(output) !== null;
+    if (count === 0) return answered ? '用户已回答提问' : '已向用户提问';
+    return answered ? `用户已回答（${count} 题）` : `已向用户提问（${count} 题）`;
   }
 
   // ── 待办 ──
@@ -327,9 +365,15 @@ export function naturalLanguageSummary(
   if (n === 'task_get') return '已获取了任务';
   if (n === 'task_list') return '已列举了任务';
   if (n === 'task_update') return '已更新了任务';
+  // 委派类。它有自己的 Task 卡（展开体由 `task-*` 视图渲染），但**折叠行标题仍出自这里**——
+  // 「走专用卡片」不等于「标题不用管」，曾经因此把「已执行了 subagent」直接摊给用户。
+  // 术语与 `ADMIN_TOOL_SUBJECTS.agent_manage` 的「子代理」保持一致。
+  if (n === 'subagent') return '已委派了子代理';
 
   // ── 会话信息 ──
   if (n === 'session_info') return '已获取了会话信息';
+  // 只读查询单条权限请求（不批准、不续跑），与上面的会话自查同属「查询」语义。
+  if (n === 'permission_get') return '已查询了权限请求';
 
   // ── LSP ──
   // 会话标题 / 工作目录变更：输出是 `{ ok, ... }` 确认对象，摘要给一句动作即可。
@@ -344,9 +388,6 @@ export function naturalLanguageSummary(
   // ── 仓库 ──
   if (n === 'repo_clone') return '已克隆了仓库';
   if (n === 'repo_overview') return '已概览了仓库';
-
-  // ── 取消后台 ──
-  if (n === 'background_cancel') return '已取消了后台任务';
 
   // ── 批量 ──
   if (n === 'batch') {

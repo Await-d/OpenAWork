@@ -4,6 +4,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { MemoryProposal } from '@openAwork/web-client';
 import { MemoryProposalsPanel } from './memory-proposals-panel.js';
+import { REVISION_PAGE_SIZE } from './memory-revisions-panel.js';
 import type { MemoryProposalsPanelProps } from './memory-proposals-panel.js';
 
 afterEach(() => {
@@ -42,6 +43,8 @@ function createProps(
     pendingCount: 0,
     listStatus: 'loaded',
     listError: null,
+    statusFilter: 'pending',
+    onStatusFilterChange: vi.fn(),
     feedback: { status: 'idle', message: null },
     onClearFeedback: vi.fn(),
     onRefresh: vi.fn(async () => {}),
@@ -153,7 +156,11 @@ describe('MemoryProposalsPanel', () => {
 
     fireEvent.click(screen.getByRole('button', { name: '查看历史版本' }));
     await waitFor(() => {
-      expect(listRevisions).toHaveBeenCalledWith('rule-99');
+      // 历史已改为分页拉取：第一页固定 offset 0、limit 为页大小。
+      expect(listRevisions).toHaveBeenCalledWith(
+        'rule-99',
+        expect.objectContaining({ limit: REVISION_PAGE_SIZE, offset: 0 }),
+      );
     });
   });
 
@@ -292,5 +299,48 @@ describe('MemoryProposalsPanel', () => {
 
     expect(approveButton.disabled).toBe(false);
     expect(rejectButton.disabled).toBe(false);
+  });
+
+  it('默认停在「待确认」页签，切到「候选池」时回调新筛选且空态文案不同', () => {
+    const onStatusFilterChange = vi.fn();
+    render(<MemoryProposalsPanel {...createProps({ pendingCount: 2, onStatusFilterChange })} />);
+
+    // 默认页签：「待确认（N）」带计数，且不展示候选池说明。
+    const pendingTab = screen.getByRole('tab', { name: '待确认（2）' });
+    expect(pendingTab.getAttribute('aria-selected')).toBe('true');
+    expect(screen.queryByText(/不会被推送提醒/)).toBeNull();
+    expect(screen.getByText('暂无待确认')).toBeTruthy();
+
+    // 页签现在带全量计数：用正则匹配，避免「候选池（0）」把精确名匹配打死。
+    fireEvent.click(screen.getByRole('tab', { name: /候选池/ }));
+    expect(onStatusFilterChange).toHaveBeenCalledWith('deferred');
+  });
+
+  it('候选池页签：一行说明 + 候选池专属空态，确认按钮仍可用', () => {
+    const decide = vi.fn(async () => ({ ok: true }));
+    const deferredProposal: MemoryProposal = { ...PROPOSAL, status: 'deferred' };
+    render(
+      <MemoryProposalsPanel
+        {...createProps({
+          statusFilter: 'deferred',
+          proposals: [],
+          decide,
+        })}
+      />,
+    );
+    expect(screen.getByText(/不会被推送提醒/)).toBeTruthy();
+    expect(screen.getByText('候选池暂无候选')).toBeTruthy();
+    expect(screen.queryByText('暂无待确认')).toBeNull();
+
+    cleanup();
+    render(
+      <MemoryProposalsPanel
+        {...createProps({ statusFilter: 'deferred', proposals: [deferredProposal], decide })}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: '接受' }));
+    return waitFor(() => {
+      expect(decide).toHaveBeenCalledWith('proposal-1', { decision: 'approve' });
+    });
   });
 });

@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { UNBOUND_WORKSPACE_LABEL } from '../../../utils/session/session-grouping.js';
 import { useOpenPathInSystem } from '../file-tree/use-open-path-in-system.js';
+import { formatWorkspaceGroupDeleteLabel } from './workspace-group-deletion.js';
+import { formatWorkspaceGroupPathEditLabel } from './workspace-group-path-edit.js';
 
 const PlusIcon = () => (
   <svg
@@ -118,6 +119,13 @@ export interface WorkspaceGroupMenuProps {
   onDelete?: () => void;
   /** 触发重命名工作区（仅改展示名）；未传或无工作区时不展示该入口。 */
   onRename?: () => void;
+  /**
+   * 触发「编辑工作区路径」（改路径并迁移组内会话）。
+   *
+   * 与 `onRename` 严格区分：重命名只改**展示名**（存 localStorage 别名），不碰任何
+   * 会话；编辑路径会改写组内会话的工作区绑定，必须走确认弹窗。未传时不展示该入口。
+   */
+  onEditPath?: () => void;
   /** 工作区是否已设置自定义名称：用于把菜单项文案区分为「重命名 / 清除名称」。 */
   hasCustomName?: boolean;
 }
@@ -145,6 +153,7 @@ function MenuItem({
   onClick,
   disabled,
   title,
+  danger,
 }: {
   label: string;
   icon: React.ReactNode;
@@ -152,6 +161,8 @@ function MenuItem({
   disabled?: boolean;
   /** hover 提示；主要用于解释「为什么这一项是禁用的」。 */
   title?: string;
+  /** 破坏性操作（删除）：用 danger 色与常规项区分，避免误点。 */
+  danger?: boolean;
 }) {
   const [hovered, setHovered] = useState(false);
   return (
@@ -172,7 +183,7 @@ function MenuItem({
         padding: '6px 12px',
         border: 'none',
         background: hovered && !disabled ? 'var(--bg-overlay)' : 'transparent',
-        color: disabled ? 'var(--fg-muted)' : 'var(--fg-strong)',
+        color: disabled ? 'var(--fg-muted)' : danger ? 'var(--danger)' : 'var(--fg-strong)',
         fontSize: 12,
         textAlign: 'left',
         cursor: disabled ? 'default' : 'pointer',
@@ -210,16 +221,18 @@ export default function WorkspaceGroupMenu({
   onToggleCollapse,
   onDelete,
   onRename,
+  onEditPath,
   hasCustomName = false,
 }: WorkspaceGroupMenuProps) {
   const menuRef = useRef<HTMLDivElement | null>(null);
   const { canOpen: canOpenSystem, unavailableReason, openInSystem } = useOpenPathInSystem();
-  const deleteLabel =
-    sessionCount > 0
-      ? workspacePath === null
-        ? `删除${UNBOUND_WORKSPACE_LABEL}会话（${sessionCount} 个）`
-        : `删除工作区及 ${sessionCount} 个会话`
-      : `移除工作区 ${workspaceLabel}`;
+  // 文案与删除语义共用 `workspace-group-deletion` 的唯一实现：有会话是「连同会话删」，
+  // 没会话才是「移除工作区」，未绑定分组没有工作区可摘。
+  const deleteLabel = formatWorkspaceGroupDeleteLabel({
+    workspacePath,
+    workspaceLabel,
+    sessionCount,
+  });
 
   // 关菜单策略：全局监听器（capture phase mousedown）。
   // 不用 fullscreen overlay 按钮——它会拦截二次右键，导致菜单只能弹一次。
@@ -302,12 +315,25 @@ export default function WorkspaceGroupMenu({
             }}
           />
         )}
+        {onEditPath && (
+          <MenuItem
+            label={formatWorkspaceGroupPathEditLabel({ workspacePath, sessionCount })}
+            icon={<FolderIcon />}
+            disabled={workspacePath === null}
+            title={workspacePath === null ? '当前分组没有关联工作区目录' : undefined}
+            onClick={() => {
+              onEditPath();
+              onClose();
+            }}
+          />
+        )}
         {canDelete && onDelete && (
           <>
             <hr style={sepStyle} />
             <MenuItem
               label={deleteLabel}
               icon={<TrashIcon />}
+              danger
               onClick={() => {
                 onDelete();
                 onClose();

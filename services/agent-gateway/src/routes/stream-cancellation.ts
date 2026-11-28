@@ -263,6 +263,56 @@ export async function stopAllInFlightStreamRequestsForSession(input: {
   return stoppedCount;
 }
 
+/**
+ * 中止**全部**在飞流并等待收敛 —— 网关关闭专用。
+ *
+ * 与 `stopSessionStreamsForDeletion` 的差别只在过滤口径：那个按
+ * `sessionIds` + `userId` 收敛（删除一棵会话树），这里不设过滤——关闭时
+ * 所有会话都必须停。
+ *
+ * 为什么关闭流程必须有这一步：`app.close()` 只等 Fastify 管理的 in-flight
+ * **HTTP 请求**，而 `runSessionInBackground`（子代理唤醒 / cron / 待发队列续跑 /
+ * task 父代理决策）是内存里的 fire-and-forget Promise，不受 `app.close()` 约束。
+ * 少了这一步，`onClose` 走到 `closeDb()` 之后它们仍在写库，下一次写入必然抛
+ * `Database has closed`（2026-11-27 现场：4 个会话在同一 2 秒窗口全部报该错误）。
+ *
+ * 有界等待：卡死的回合不能把关闭流程永远挂住。超时后由调用方决定是否继续关闭，
+ * 返回值里的 `stillRunning` 就是「没收敛的数量」，用于告警。
+ *
+ * 不传 `reason`：`StreamCancelHint` 是与客户端共享的契约词表，为关闭流程新增取值会
+ * 牵动前端文案分支；关闭期客户端连接本身也在断，`user_aborted` 的默认语义足够。
+ */
+export async function abortAllInFlightStreamRequests(input: {
+  timeoutMs: number;
+}): Promise<{ aborted: number; stillRunning: number }> {
+  const now = Date.now();
+  const entries = [...inFlightStreamRequests.values()].filter(
+    (entry) => !isExpiredStreamRequest(entry, now),
+  );
+  if (entries.length === 0) return { aborted: 0, stillRunning: 0 };
+
+  const pending = new Set(entries);
+  const settled = Promise.all(
+    entries.map(async (entry) => {
+      entry.abortController.abort();
+      await entry.execution.catch(() => undefined);
+      pending.delete(entry);
+    }),
+  );
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      settled,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, input.timeoutMs);
+      }),
+    ]);
+    return { aborted: entries.length - pending.size, stillRunning: pending.size };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** 发出整棵树的取消信号，共用一个等待预算。超时不释放仍在使用的运行锁。 */
 export async function stopSessionStreamsForDeletion(input: {
   sessionIds: ReadonlySet<string>;

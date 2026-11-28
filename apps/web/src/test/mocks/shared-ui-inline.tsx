@@ -154,114 +154,16 @@ export function PermissionPrompt(props: PermissionPromptProps): ReactElement {
   );
 }
 
-const NAMESPACE_PATTERN_SEGMENT = /^(?:\*|[A-Za-z0-9._-]+)$/;
-
-function parseNamespaceLikeSegments(value: string): string[] | null {
-  const trimmed = value.trim();
-  if (trimmed.length === 0 || /\s/.test(trimmed) || !trimmed.includes(':')) {
-    return null;
-  }
-
-  const segments = trimmed.split(':');
-  if (segments.length < 2) {
-    return null;
-  }
-
-  return segments.every((segment) => NAMESPACE_PATTERN_SEGMENT.test(segment)) ? segments : null;
-}
-
-function deriveNamespaceLikeAlwaysPatterns(scope: string): string[] {
-  const segments = parseNamespaceLikeSegments(scope);
-  if (!segments) {
-    return [];
-  }
-
-  const patterns = new Set<string>();
-  for (let keepCount = segments.length - 1; keepCount >= 1; keepCount -= 1) {
-    patterns.add(`${segments.slice(0, keepCount).join(':')}:*`);
-  }
-
-  patterns.delete(scope.trim());
-  return [...patterns];
-}
-
-function countPatternSpecificity(pattern: string): number {
-  const namespaceSegments = parseNamespaceLikeSegments(pattern);
-  if (!namespaceSegments) {
-    return 1;
-  }
-
-  let meaningfulCount = namespaceSegments.length;
-  while (meaningfulCount > 0 && namespaceSegments[meaningfulCount - 1] === '*') {
-    meaningfulCount -= 1;
-  }
-  return meaningfulCount;
-}
-
-export function categorizeAlwaysPatterns(
-  _previewAction: string | undefined,
-  scope: string,
-  always: string[] | undefined,
-): AlwaysScopeLevel[] {
-  const fallbackPatterns = deriveNamespaceLikeAlwaysPatterns(scope);
-  const seenPatterns = new Set<string>([scope]);
-  const uniqueAlways = new Map<string, number>();
-
-  for (const pattern of [...(always ?? []), ...fallbackPatterns]) {
-    if (pattern.trim().length === 0 || seenPatterns.has(pattern)) continue;
-    seenPatterns.add(pattern);
-    uniqueAlways.set(
-      pattern,
-      Math.max(uniqueAlways.get(pattern) ?? 0, countPatternSpecificity(pattern)),
-    );
-  }
-
-  const sortedPatterns = [...uniqueAlways.entries()]
-    .sort((left, right) => {
-      if (right[1] !== left[1]) {
-        return right[1] - left[1];
-      }
-      return right[0].length - left[0].length;
-    })
-    .map(([pattern]) => pattern);
-
-  return [
-    {
-      label: '仅本次指令',
-      description: '只覆盖当前命令，不会扩大到其它参数或子命令。',
-      pattern: scope,
-      category: 'full',
-    },
-    {
-      label: '同子命令',
-      description:
-        sortedPatterns.length >= 1
-          ? '覆盖网关提供的相同子命令模式。'
-          : '当前没有可用的同子命令规则，选择后仍只覆盖当前命令。',
-      pattern: sortedPatterns.length >= 1 ? sortedPatterns[0]! : scope,
-      category: 'partial',
-    },
-    {
-      label: '同类指令',
-      description:
-        sortedPatterns.length >= 2
-          ? '覆盖网关提供的同类指令模式。'
-          : '当前没有可用的同类指令规则，选择后仍只覆盖当前命令。',
-      pattern: sortedPatterns.length >= 2 ? sortedPatterns[sortedPatterns.length - 1]! : scope,
-      category: 'base',
-    },
-  ];
-}
-
-export function resolveAlwaysScopeSelection(
-  previewAction: string | undefined,
-  scope: string,
-  always: string[] | undefined,
-  selectedCategory?: AlwaysScopeLevel['category'],
-): { levels: AlwaysScopeLevel[]; selectedLevel: AlwaysScopeLevel | undefined } {
-  const levels = categorizeAlwaysPatterns(previewAction, scope, always);
-  const selectedLevel =
-    (selectedCategory ? levels.find((level) => level.category === selectedCategory) : undefined) ??
-    levels[levels.length - 1];
-  return { levels, selectedLevel };
-}
+// 权限档位提取是**纯函数**（无副作用，只依赖字符串与数组）：必须转发真实实现。
+//
+// 这里曾留着一份手写副本，结果与真实实现漂移了两次：先是缺 bash fallback
+// （推导不出 `ls *`），后来又不做档位去重与「最宽有效档」默认（仍按三档 + 最后一档），
+// 于是 web 侧依赖档位的测试其实在验证一个已经不存在的实现。
+// mock 只应该替身有副作用 / 依赖重的组件，纯逻辑一律转发。
+export {
+  categorizeAlwaysPatterns,
+  describeScopeLevelsUnavailable,
+  resolveAlwaysScopeSelection,
+  resolveScopeLevelPatterns,
+  selectAvailableScopeLevels,
+} from '../../../../../packages/shared-ui/src/permissions/PermissionPrompt.js';

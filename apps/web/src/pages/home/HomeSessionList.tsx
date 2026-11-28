@@ -2,12 +2,12 @@ import { useMemo, useRef } from 'react';
 import type { ReactNode } from 'react';
 import { useStickyHeaderOpacity } from './hooks/useStickyHeaderOpacity.js';
 import {
-  formatRelativeTime,
   getSessionTitle,
   getWorkspaceName,
   getWorkingDirectory,
   groupSessionsByTime,
 } from './utils/session-grouping.js';
+import { HomeRelativeTime } from './HomeRelativeTime.js';
 import type { HomeSessionLike } from './utils/session-grouping.js';
 
 interface HomeSessionListProps<TSession extends HomeSessionLike> {
@@ -93,7 +93,7 @@ export function HomeSessionList<TSession extends HomeSessionLike>({
                         <span className="home-session-title">{getSessionTitle(session)}</span>
                         <span className="home-session-meta">
                           {getWorkspaceName(workspacePath)} ·{' '}
-                          {formatRelativeTime(session.updated_at)}
+                          <HomeRelativeTime value={session.updated_at} />
                         </span>
                       </span>
                       <span

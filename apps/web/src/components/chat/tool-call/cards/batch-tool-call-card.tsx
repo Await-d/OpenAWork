@@ -16,7 +16,13 @@ import { looksLikePendingPermissionOutput } from '../../../../utils/permission/p
 export interface BatchSubResultLike {
   index: number;
   tool: string;
-  status: 'running' | 'completed' | 'error' | 'skipped';
+  /**
+   * `pending` = 子调用撞审批、正在等用户点批准。网关会**落盘**这个状态；
+   * 在此之前落盘只有 `isError`，前端只能靠文案嗅探
+   * （见 `isPendingPermissionSubResult`）猜出来 —— 这正是「刷新后待审批的
+   * 子行显示成失败」的根因。旧历史数据仍走那段嗅探。
+   */
+  status: 'running' | 'completed' | 'error' | 'skipped' | 'pending';
   output?: unknown;
   /**
    * Live, growing stdout snapshot for streaming sub-tools (bash). Mirrors
@@ -32,6 +38,9 @@ export interface BatchSubResultLike {
 export type BatchSubVisualState = 'running' | 'completed' | 'failed' | 'pending' | 'skipped';
 
 function isPendingPermissionSubResult(result: BatchSubResultLike): boolean {
+  // 落盘的 `status` 是权威来源：网关会为「撞审批挂起」的子调用写
+  // `status: 'pending'`。旧历史数据没有该字段，回退到文案嗅探。
+  if (result.status === 'pending') return true;
   return result.isError === true && looksLikePendingPermissionOutput(result.output);
 }
 
@@ -311,7 +320,8 @@ export function BatchToolCallCard({
             reportedStatus === 'running' ||
             reportedStatus === 'completed' ||
             reportedStatus === 'error' ||
-            reportedStatus === 'skipped'
+            reportedStatus === 'skipped' ||
+            reportedStatus === 'pending'
               ? reportedStatus
               : errFlag
                 ? 'error'

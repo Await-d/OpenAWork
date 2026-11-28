@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
-import { cleanup, render } from '@testing-library/react';
-import { afterEach, describe, expect, it } from 'vitest';
+import { act, cleanup, render } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   BaseSessionRow,
   DeleteIcon,
@@ -86,5 +86,46 @@ describe('BaseSessionRow 忙碌态与删除 loading', () => {
     expect(row?.getAttribute('aria-busy')).toBe('true');
     expect(container.querySelector('.session-row-spinner')).not.toBeNull();
     expect(queryByText('12:30')).toBeNull();
+  });
+});
+
+describe('BaseSessionRow 时间文案', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('timeValue：相对文案随本地时钟推进，而不是冻结在「刚刚」', () => {
+    const base = new Date(2026, 0, 5, 12, 0, 0, 0).getTime();
+    vi.useFakeTimers();
+    vi.setSystemTime(base);
+
+    const { queryByText } = renderRow({ timeValue: base - 5_000 });
+    expect(queryByText('刚刚')).not.toBeNull();
+
+    // 这一行的数据一整天都不会变（列表刷新在语义相等时保留旧引用 ⇒ 不重渲染），
+    // 时间文案必须自己推进，否则会永远停在「刚刚」。
+    act(() => {
+      vi.advanceTimersByTime(60_000);
+    });
+
+    expect(queryByText('1分钟前')).not.toBeNull();
+    expect(queryByText('刚刚')).toBeNull();
+  });
+
+  it('timeValue 优先于外部传入的 timeLabel', () => {
+    const base = new Date(2026, 0, 5, 12, 0, 0, 0).getTime();
+    vi.useFakeTimers();
+    vi.setSystemTime(base);
+
+    const { queryByText } = renderRow({ timeValue: base - 45_000, timeLabel: '99:99' });
+
+    expect(queryByText('99:99')).toBeNull();
+    expect(queryByText('刚刚')).not.toBeNull();
+  });
+
+  it('未提供 timeValue 时沿用外部已格式化的 timeLabel', () => {
+    const { container } = renderRow({ timeLabel: '10:00' });
+
+    expect(container.textContent).toContain('10:00');
   });
 });

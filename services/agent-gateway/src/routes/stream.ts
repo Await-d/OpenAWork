@@ -19,8 +19,10 @@ import {
   readCompactionSettings,
 } from '../compaction/compaction-policy.js';
 import { sqliteGet, sqliteRun } from '../infra/db.js';
+import { publishSessionStateChangedEvent } from '../session/session-state-events-bus.js';
 import { writeAuditLog } from '../infra/audit-log.js';
 import { describeError, logGatewayError, logGatewayWarn } from '../infra/gateway-logger.js';
+import { isGatewayShuttingDown } from '../infra/gateway-lifecycle.js';
 import {
   modelRequestSchema,
   type ModelRouteConfig,
@@ -251,15 +253,48 @@ import { takeoverInFlightStream } from './stream-takeover.js';
 
 type PersistedSessionStateStatus = 'idle' | 'running' | 'paused';
 
+/**
+ * 写入会话运行态（**唯一**入口，25+ 个调用点都走这里）。
+ *
+ * 写入后按「状态是否真的变化」广播 `session.state.changed`：客户端据此在 1 秒内
+ * 刷新侧栏状态，不必等 15s 的兜底轮询。
+ *
+ * 为什么必须新增这条推送：待发队列 auto-run、定时任务、渠道消息、子代理唤醒
+ * **都在网关侧起轮**，客户端没有任何别的渠道能知道「这个会话又开始跑了」——
+ * 修好客户端本地覆盖（`pruneStaleRunStateOverrides`）只保证它最终会自愈，
+ * 感知延迟仍然是一整拍轮询。
+ *
+ * **必须去重**：本函数每轮被调用多次（起流 / 每个工具边界 / 收尾 / 审批暂停），
+ * 无条件下发会把通道刷成噪声。读旧值走 `sessions` 主键（微秒级），比多一次
+ * 主键查询更划算。
+ */
 export function setPersistedSessionStateStatus(input: {
   sessionId: string;
   status: PersistedSessionStateStatus;
   userId: string;
 }): void {
+  const previous = sqliteGet<{ state_status: string | null }>(
+    'SELECT state_status FROM sessions WHERE id = ? AND user_id = ?',
+    [input.sessionId, input.userId],
+  );
+
   sqliteRun(
     "UPDATE sessions SET state_status = ?, updated_at = datetime('now') WHERE id = ? AND user_id = ?",
     [input.status, input.sessionId, input.userId],
   );
+
+  // 会话不存在（凭据不符 / 已删除）时不广播：UPDATE 本来也没生效。
+  if (!previous || previous.state_status === input.status) {
+    return;
+  }
+
+  publishSessionStateChangedEvent({
+    sessionId: input.sessionId,
+    stateStatus: input.status,
+    timestamp: Date.now(),
+    type: 'session.state.changed',
+    userId: input.userId,
+  });
 }
 
 export async function buildWorkspaceContext(
@@ -3248,6 +3283,19 @@ export async function handleStreamRequest(input: {
     }
 
     const streamErrorDetail = describeError(err);
+    // 网关正在关闭：这一轮的失败源是**我们自己**（abort 在飞流 / 拆子系统 /
+    // closeDb），不是用户需要知道的业务错误。这里的落库还会二次失败
+    // （`Database has closed` → 见 `persistFailedRoundMessage` 的同类说明），
+    // 而推送出去只会造出一条永远无法被消费的假错误，并覆盖真实原因。
+    // 只记 warn，把原始错误原样抛给调用方（其多为 fire-and-forget，自行吞掉）。
+    if (isGatewayShuttingDown()) {
+      logGatewayWarn('[stream] 网关关闭中，跳过错误落库与推送', {
+        sessionId: input.sessionId,
+        clientRequestId: requestData.clientRequestId,
+        ...streamErrorDetail,
+      });
+      throw err;
+    }
     // 全流最致命的错误分支：原实现是 console.log（不进结构化日志、无法按级别过滤）
     // 且只保留 message，堆栈丢失后几乎无法定位。现改为 error 级并保留堆栈。
     logGatewayError(`[stream] 流式执行失败：${streamErrorDetail.errorMessage}`, {

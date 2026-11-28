@@ -142,4 +142,30 @@ describe('websearch 免密钥引擎插槽', () => {
       globalThis.fetch = originalFetch;
     }
   });
+
+  /**
+   * 顺序敏感：本用例会为 `duckduckgo` 注册宿主引擎，而注册表在文件内共享，
+   * 因此**必须放在最后** —— 其后的用例若依赖 duckduckgo 的内置实现会被污染。
+   *
+   * 「未注册时回退内置实现」由 `web-search.test.ts` 的 duckduckgo 用例覆盖
+   * （那些用例所在模块的注册表为空）：内置实现打的是 Instant Answer API，
+   * 只回百科摘要与相关主题，不是网页搜索。
+   */
+  it('duckduckgo 存在宿主引擎时优先走真搜索，并把 maxResults 透传下去', async () => {
+    const hosted = vi.fn<WebSearchProviderExecutor>(
+      async () => '1. 网页结果\n   摘要\n   https://example.com/ddg-web',
+    );
+    registerWebSearchProvider('duckduckgo', hosted);
+
+    const out = await webSearchTool.execute(
+      { query: 'HttpClient.Timeout', provider: 'duckduckgo', maxResults: 6 },
+      new AbortController().signal,
+    );
+
+    expect(out).toContain('https://example.com/ddg-web');
+    expect(hosted).toHaveBeenCalledTimes(1);
+    const [query, config] = hosted.mock.calls[0]!;
+    expect(query).toBe('HttpClient.Timeout');
+    expect(config.maxResults).toBe(6);
+  });
 });

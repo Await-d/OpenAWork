@@ -1,5 +1,6 @@
-import type { InteractionRecord, RunEvent } from '@openAwork/shared';
+import type { InteractionRecord, PermissionAlwaysGroup, RunEvent } from '@openAwork/shared';
 import {
+  parsePermissionAlwaysGroups,
   parsePermissionAlwaysJson,
   type PermissionDecision,
   type PermissionRequestStatus,
@@ -24,6 +25,8 @@ interface PermissionRequestEventRow {
 
 export function createPermissionAskedEvent(input: {
   always?: string[];
+  /** 逐段分组（仅 bash 类工具有）：供弹窗按语句分别展示「同子命令 / 同类指令」。 */
+  alwaysGroups?: PermissionAlwaysGroup[];
   occurredAt?: number;
   previewAction?: string;
   reason: string;
@@ -41,6 +44,9 @@ export function createPermissionAskedEvent(input: {
     riskLevel: input.riskLevel,
     ...(input.previewAction ? { previewAction: input.previewAction } : {}),
     ...(input.always && input.always.length > 0 ? { always: input.always } : {}),
+    ...(input.alwaysGroups && input.alwaysGroups.length > 0
+      ? { alwaysGroups: input.alwaysGroups }
+      : {}),
     eventId: `permission:${input.requestId}:asked`,
     runId: `permission:${input.requestId}`,
     occurredAt: input.occurredAt ?? Date.now(),
@@ -109,6 +115,9 @@ export function listSessionPermissionRunEvents(sessionId: string): RunEvent[] {
 
   return rows.flatMap((row) => {
     const alwaysPatterns = parsePermissionAlwaysJson(row.always_json);
+    // 逐段分组必须跟着重放一起下发：历史会话重开时弹窗要重建三档，
+    // 少了分组就退回扇平推导，多语句命令会退化成只能按完整命令授权。
+    const alwaysGroups = parsePermissionAlwaysGroups(row.always_json);
     const events: RunEvent[] = [
       createPermissionAskedEvent({
         requestId: row.id,
@@ -118,6 +127,7 @@ export function listSessionPermissionRunEvents(sessionId: string): RunEvent[] {
         riskLevel: row.risk_level,
         previewAction: row.preview_action ?? undefined,
         ...(alwaysPatterns.length > 0 ? { always: alwaysPatterns } : {}),
+        ...(alwaysGroups.length > 0 ? { alwaysGroups } : {}),
         occurredAt: normalizeTimestamp(row.created_at),
       }),
     ];

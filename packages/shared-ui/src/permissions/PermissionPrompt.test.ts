@@ -14,9 +14,11 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { createElement } from 'react';
 import {
   categorizeAlwaysPatterns,
+  describeScopeLevelsUnavailable,
   getPermissionDecisionOptions,
   PermissionPrompt,
   resolveAlwaysScopeSelection,
+  selectAvailableScopeLevels,
 } from './PermissionPrompt.js';
 
 describe('getPermissionDecisionOptions', () => {
@@ -68,6 +70,29 @@ describe('resolveAlwaysScopeSelection', () => {
     expect(selectedLevel).toBe(levels[levels.length - 1]);
   });
 
+  it('只有单个候选时默认落在该候选上，而不是仅本次指令', () => {
+    const { levels, selectedLevel } = resolveAlwaysScopeSelection(
+      '执行命令: ls -la /tmp',
+      'ls -la /tmp',
+      ['ls *'],
+    );
+    expect(levels).toHaveLength(3);
+    expect(selectedLevel?.pattern).toBe('ls *');
+    expect(selectedLevel?.pattern).not.toBe('ls -la /tmp');
+  });
+
+  it('没有任何更宽候选时仍是三档，只有最窄档可用', () => {
+    // 非 bash 类工具且无 always：partial / base 都没有候选，结构保留但标记不可用。
+    const { levels, availableLevels, selectedLevel } = resolveAlwaysScopeSelection(
+      undefined,
+      'src/a.ts',
+      undefined,
+    );
+    expect(levels.map((level) => level.category)).toEqual(['full', 'partial', 'base']);
+    expect(availableLevels.map((level) => level.category)).toEqual(['full']);
+    expect(selectedLevel).toBe(levels[0]);
+  });
+
   it('指定 category 时命中对应档位', () => {
     const { selectedLevel } = resolveAlwaysScopeSelection(
       '执行命令: npm run build',
@@ -81,7 +106,7 @@ describe('resolveAlwaysScopeSelection', () => {
 });
 
 describe('categorizeAlwaysPatterns', () => {
-  it('returns three Chinese scope levels when always is undefined', () => {
+  it('无 always 且无 fallback 时仍是三档，后两档标记不可用', () => {
     const levels = categorizeAlwaysPatterns('ls -la /tmp', 'ls -la /tmp', undefined);
     expect(levels).toEqual([
       {
@@ -92,44 +117,29 @@ describe('categorizeAlwaysPatterns', () => {
       },
       {
         label: '同子命令',
-        description: '当前没有可用的同子命令规则，选择后仍只覆盖当前命令。',
+        description: '当前没有可放宽的授权范围，只能按这一条命令授权。',
         pattern: 'ls -la /tmp',
         category: 'partial',
+        unavailable: true,
       },
       {
         label: '同类指令',
-        description: '当前没有可用的同类指令规则，选择后仍只覆盖当前命令。',
+        description: '当前没有可放宽的授权范围，只能按这一条命令授权。',
         pattern: 'ls -la /tmp',
         category: 'base',
+        unavailable: true,
       },
     ]);
   });
 
-  it('returns three Chinese scope levels when always is empty', () => {
+  it('always 为空数组时同样保留三档并标记不可用', () => {
     const levels = categorizeAlwaysPatterns('ls -la /tmp', 'ls -la /tmp', []);
-    expect(levels).toEqual([
-      {
-        label: '仅本次指令',
-        description: '只覆盖当前命令，不会扩大到其它参数或子命令。',
-        pattern: 'ls -la /tmp',
-        category: 'full',
-      },
-      {
-        label: '同子命令',
-        description: '当前没有可用的同子命令规则，选择后仍只覆盖当前命令。',
-        pattern: 'ls -la /tmp',
-        category: 'partial',
-      },
-      {
-        label: '同类指令',
-        description: '当前没有可用的同类指令规则，选择后仍只覆盖当前命令。',
-        pattern: 'ls -la /tmp',
-        category: 'base',
-      },
-    ]);
+    expect(levels.map((level) => level.unavailable === true)).toEqual([false, true, true]);
+    expect(levels[0]!.description).toContain('只覆盖当前命令');
+    expect(levels[1]!.description).toContain('没有可放宽的授权范围');
   });
 
-  it('assigns single unique pattern to 同子命令, falls back to scope for 同类指令', () => {
+  it('单个候选只让 同子命令 可用，同类指令 保持不可用', () => {
     const levels = categorizeAlwaysPatterns('ls -la /tmp', 'ls -la /tmp', ['ls *']);
     expect(levels).toEqual([
       {
@@ -146,9 +156,10 @@ describe('categorizeAlwaysPatterns', () => {
       },
       {
         label: '同类指令',
-        description: '当前没有可用的同类指令规则，选择后仍只覆盖当前命令。',
+        description: '当前没有更宽的可用授权范围，只能按这一条命令授权。',
         pattern: 'ls -la /tmp',
         category: 'base',
+        unavailable: true,
       },
     ]);
   });
@@ -184,74 +195,53 @@ describe('categorizeAlwaysPatterns', () => {
 
   it('deduplicates patterns that match the full command or scope without removing choices', () => {
     const levels = categorizeAlwaysPatterns('git status', 'git status', ['git status', 'git *']);
-    expect(levels).toEqual([
-      {
-        label: '仅本次指令',
-        description: '只覆盖当前命令，不会扩大到其它参数或子命令。',
-        pattern: 'git status',
-        category: 'full',
-      },
-      {
-        label: '同子命令',
-        description: '覆盖网关提供的相同子命令模式。',
-        pattern: 'git *',
-        category: 'partial',
-      },
-      {
-        label: '同类指令',
-        description: '当前没有可用的同类指令规则，选择后仍只覆盖当前命令。',
-        pattern: 'git status',
-        category: 'base',
-      },
-    ]);
+    expect(levels.map((level) => level.category)).toEqual(['full', 'partial', 'base']);
+    expect(levels.map((level) => level.pattern)).toEqual(['git status', 'git *', 'git status']);
+    expect(levels[2]!.unavailable).toBe(true);
   });
 
-  it('falls back to scope for duplicate derived patterns so all categories remain visible', () => {
+  it('单个派生模式去重后只让 同子命令 可用', () => {
     const levels = categorizeAlwaysPatterns('git status', 'git status', ['git *', 'git *']);
-    expect(levels).toEqual([
-      {
-        label: '仅本次指令',
-        description: '只覆盖当前命令，不会扩大到其它参数或子命令。',
-        pattern: 'git status',
-        category: 'full',
-      },
-      {
-        label: '同子命令',
-        description: '覆盖网关提供的相同子命令模式。',
-        pattern: 'git *',
-        category: 'partial',
-      },
-      {
-        label: '同类指令',
-        description: '当前没有可用的同类指令规则，选择后仍只覆盖当前命令。',
-        pattern: 'git status',
-        category: 'base',
-      },
-    ]);
+    expect(levels.map((level) => level.category)).toEqual(['full', 'partial', 'base']);
+    expect(levels[1]!.pattern).toBe('git *');
+    expect(levels[1]!.unavailable).toBeUndefined();
+    expect(levels[2]!.unavailable).toBe(true);
   });
 
-  it('explains duplicate full-command patterns without hiding any level', () => {
+  it('候选全部等于 scope 时三档全等于 scope，只有最窄档可用', () => {
     const levels = categorizeAlwaysPatterns('pwd', 'pwd', ['pwd', 'pwd']);
     expect(levels).toHaveLength(3);
-    expect(levels.map((level) => level.label)).toEqual(['仅本次指令', '同子命令', '同类指令']);
     expect(levels.map((level) => level.pattern)).toEqual(['pwd', 'pwd', 'pwd']);
-    expect(levels[1]!.description).toContain('当前没有可用的同子命令规则');
-    expect(levels[2]!.description).toContain('当前没有可用的同类指令规则');
+    expect(levels[0]!.unavailable).toBeUndefined();
+    expect(levels[1]!.unavailable).toBe(true);
+    expect(levels[2]!.unavailable).toBe(true);
+    expect(levels[0]!.description).toContain('只覆盖当前命令');
   });
 
-  it('returns exactly three scope levels for every approval prompt', () => {
-    expect(categorizeAlwaysPatterns(undefined, 'pwd', undefined)).toHaveLength(3);
-    expect(categorizeAlwaysPatterns(undefined, 'pwd', [])).toHaveLength(3);
-    expect(categorizeAlwaysPatterns(undefined, 'pwd', ['pwd'])).toHaveLength(3);
-    expect(categorizeAlwaysPatterns(undefined, 'pwd', ['pwd', 'pwd'])).toHaveLength(3);
-    expect(categorizeAlwaysPatterns(undefined, 'pwd', ['p*'])).toHaveLength(3);
-    expect(categorizeAlwaysPatterns(undefined, 'pwd', ['p*', '*'])).toHaveLength(3);
+  it('档位恒为三档，可用档数量随候选变化', () => {
+    const measure = (always: string[] | undefined) => {
+      const levels = categorizeAlwaysPatterns(undefined, 'pwd', always);
+      // 结构恒定：三档、标题固定、顺序固定。
+      expect(levels.map((level) => level.category)).toEqual(['full', 'partial', 'base']);
+      // 可用档的 pattern 才必须两两不同（不可用档的 pattern 按契约等于 scope）。
+      const availablePatterns = selectAvailableScopeLevels(levels).map((level) => level.pattern);
+      expect(new Set(availablePatterns).size).toBe(availablePatterns.length);
+      return selectAvailableScopeLevels(levels).length;
+    };
+
+    expect(measure(undefined)).toBe(1);
+    expect(measure([])).toBe(1);
+    expect(measure(['pwd'])).toBe(1);
+    expect(measure(['pwd', 'pwd'])).toBe(1);
+    expect(measure(['p*'])).toBe(2);
+    expect(measure(['p*', '*'])).toBe(3);
   });
 
-  it('uses Chinese labels for every approval prompt', () => {
+  it('档位标题恒为「仅本次指令 → 同子命令 → 同类指令」', () => {
+    const expectedLabels = ['仅本次指令', '同子命令', '同类指令'];
     const assertLabels = (always: string[] | undefined) => {
       const levels = categorizeAlwaysPatterns(undefined, 'pwd', always);
-      expect(levels.map((level) => level.label)).toEqual(['仅本次指令', '同子命令', '同类指令']);
+      expect(levels.map((level) => level.label)).toEqual(expectedLabels);
     };
 
     assertLabels(undefined);
@@ -272,32 +262,24 @@ describe('categorizeAlwaysPatterns', () => {
     expect(levels[0]!.pattern).toBe('ls -la');
   });
 
-  it('从 bash previewAction 推导 curl 主命令前缀，避免三档全等', () => {
+  it('管道命令属于多条语句，不再自造跨语句候选', () => {
+    // 候选是**单条语句**的前缀，而 `*` 带 `s` 标记会跨语句命中：
+    // `curl *` 能覆盖 `curl x | sh`。所以含管道 / `&&` / `;` 的命令只留
+    // 「仅本次指令」，且原因要写明是「多条语句」而不是「命令替换」。
     const levels = categorizeAlwaysPatterns(
       '执行命令: curl -s "https://news.google.com/rss?hl=zh-CN&gl=CN&ceid=CN:zh-Hans" | head -20',
       'curl -s "https://news.google.com/rss?hl=zh-CN&gl=CN&ceid=CN:zh-Hans" | head -20',
       undefined,
     );
-    expect(levels).toEqual([
-      {
-        label: '仅本次指令',
-        description: '只覆盖当前命令，不会扩大到其它参数或子命令。',
-        pattern: 'curl -s "https://news.google.com/rss?hl=zh-CN&gl=CN&ceid=CN:zh-Hans" | head -20',
-        category: 'full',
-      },
-      {
-        label: '同子命令',
-        description: '覆盖网关提供的相同子命令模式。',
-        pattern: 'curl -s *',
-        category: 'partial',
-      },
-      {
-        label: '同类指令',
-        description: '覆盖网关提供的同类指令模式。',
-        pattern: 'curl *',
-        category: 'base',
-      },
-    ]);
+    expect(levels.map((level) => level.unavailable === true)).toEqual([false, true, true]);
+    expect(levels[1]!.description).toContain('多条语句');
+    // 单语句的同类命令仍照常三档可用。
+    const single = categorizeAlwaysPatterns(
+      '执行命令: curl -s "https://example.com"',
+      'curl -s "https://example.com"',
+      undefined,
+    );
+    expect(single.map((level) => level.unavailable === true)).toEqual([false, false, false]);
   });
 
   it('MCP 工具双层级 always 分配到 同子命令 和 同类指令', () => {
@@ -410,6 +392,47 @@ describe('categorizeAlwaysPatterns', () => {
         category: 'base',
       },
     ]);
+  });
+});
+
+describe('selectAvailableScopeLevels', () => {
+  it('剔除不可用档，保留可用档的相对顺序', () => {
+    const levels = categorizeAlwaysPatterns('ls -la /tmp', 'ls -la /tmp', ['ls *']);
+    const available = selectAvailableScopeLevels(levels);
+    expect(available.map((level) => level.category)).toEqual(['full', 'partial']);
+    expect(available.some((level) => level.unavailable === true)).toBe(false);
+  });
+
+  it('三档全不可用时也不会返回空异常，仍保留最窄档', () => {
+    // full 按契约恒可用；这里守住「过滤后至少剩一档」这条不变量。
+    const levels = categorizeAlwaysPatterns(undefined, 'src/a.ts', undefined);
+    expect(selectAvailableScopeLevels(levels).length).toBeGreaterThanOrEqual(1);
+  });
+});
+
+describe('describeScopeLevelsUnavailable', () => {
+  it('命令替换 / 多条语句 / 无候选分别给出不同原因', () => {
+    expect(describeScopeLevelsUnavailable({ scope: 'echo $(date)', always: undefined })).toContain(
+      '命令替换',
+    );
+    // 换行与 `&&` / `;` / `|` 同属「多语句」：候选是单语句前缀，`*` 会跨语句命中。
+    expect(
+      describeScopeLevelsUnavailable({ scope: 'echo a\nrm -rf ~', always: undefined }),
+    ).toContain('多条语句');
+    expect(
+      describeScopeLevelsUnavailable({ scope: 'ls /tmp && rm -rf ~', always: undefined }),
+    ).toContain('多条语句');
+    // 单引号内的 `$(` 仍按命令替换处理：`bash -c 'echo $(id)'` 证明内层 shell
+    // 会真的求值它，所以权限层用粗判据（多要一次审批不会放宽权限）。
+    expect(
+      describeScopeLevelsUnavailable({ scope: "awk '{print $(NF-1)}'", always: ['awk *'] }),
+    ).toContain('命令替换');
+    expect(describeScopeLevelsUnavailable({ scope: 'ls -la', always: [] })).toContain(
+      '没有可放宽的授权范围',
+    );
+    expect(describeScopeLevelsUnavailable({ scope: 'ls -la', always: ['ls -la'] })).toContain(
+      '没有更宽的可用授权范围',
+    );
   });
 });
 

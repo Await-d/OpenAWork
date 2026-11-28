@@ -519,14 +519,35 @@ function spawnPipe(input: SpawnTerminalProcessInput): TerminalProcess {
   };
 }
 
+/**
+ * `TerminalProcess.kill()` 之后补 SIGKILL 的延迟。
+ *
+ * 为什么不是 3 秒：交互式 shell **会忽略 SIGTERM** —— 实测 `bash -i` 在 PTY 里收到
+ * 进程组 SIGTERM 后 5 秒仍然存活（前台 `sleep` 也一起忽略），只有 SIGKILL 能结束它。
+ * 旧值 3 秒意味着用户点「关闭 / 终止」后要干等三秒，观感就是「按了没反应」。
+ *
+ * 500ms 足够让遵守 SIGTERM 的程序（vim / htop 会保存状态）走完退出路径。
+ */
+const TERMINAL_SIGKILL_DELAY_MS = 500;
+
 function scheduleSigkill(pid: number | undefined, processGroup = false): void {
   if (pid === undefined || process.platform === 'win32') return;
   const timer = setTimeout(() => {
+    // 进程组优先，失败回退单 pid：`record.pid` 可能是网关重启前的旧值，
+    // 那时它已不是组长，负 pid 会抛 ESRCH —— 只试负 pid 就等于放弃兜底。
+    if (processGroup) {
+      try {
+        process.kill(-pid, 'SIGKILL');
+        return;
+      } catch {
+        /* 不是进程组组长，回退单 pid */
+      }
+    }
     try {
-      process.kill(processGroup ? -pid : pid, 'SIGKILL');
+      process.kill(pid, 'SIGKILL');
     } catch {
       /* process already gone */
     }
-  }, 3_000);
+  }, TERMINAL_SIGKILL_DELAY_MS);
   timer.unref();
 }

@@ -26,9 +26,13 @@ import type {} from '../../mcp/mcp-server-authorization.js';
 import { parseFlatMcpToolName } from '../../mcp/mcp-tool-naming.js';
 import {
   approvalCoversScope,
+  type ApprovalScopeMatchOptions,
   type PermissionApprovalCandidateRow,
 } from '../../permission/permission-approval-match.js';
-import { resolvePermissionRequestTimeoutMs } from '../../permission/permission-contract.js';
+import {
+  encodePermissionAlwaysPayload,
+  resolvePermissionRequestTimeoutMs,
+} from '../../permission/permission-contract.js';
 import { findMatchingPermissionGrant } from '../../permission/permission-grants-store.js';
 import {
   evaluatePermissionRules,
@@ -58,6 +62,8 @@ import {
   getSessionWorkspaceRoot,
   hasWorkspacePermanentPermission,
 } from '../../workspace/workspace-safety.js';
+import { requestNeedsFreshHumanApproval } from '../bash-dynamic-evaluation-policy.js';
+import { hasDecomposableApprovalScope } from '../bash-arity.js';
 import { buildPermissionRequestContext } from './context.js';
 import {
   getSessionMetadata,
@@ -80,13 +86,14 @@ function findApprovedPermission(
   sessionId: string,
   toolName: string,
   scope: string,
+  options: ApprovalScopeMatchOptions = {},
 ): PermissionApprovalRow | null {
   const userId = getSessionOwnerUserId(sessionId);
   // User-scoped durable permanent grants first: these survive the granting
   // session (unlike the session-owned `permission_requests` rows below), so a
   // brand-new session of the same user is still auto-approved.
   if (userId) {
-    const grant = findMatchingPermissionGrant(userId, toolName, scope);
+    const grant = findMatchingPermissionGrant(userId, toolName, scope, options);
     if (grant) {
       return { id: grant.id, decision: 'permanent' };
     }
@@ -109,7 +116,7 @@ function findApprovedPermission(
     [toolName, sessionId, userId],
   );
   for (const row of candidates) {
-    if (approvalCoversScope(row, scope)) {
+    if (approvalCoversScope(row, scope, options)) {
       return { id: row.id, decision: row.decision };
     }
   }
@@ -147,7 +154,7 @@ function findApprovedPermission(
       [toolName, parentSessionId],
     );
     for (const row of parentCandidates) {
-      if (approvalCoversScope(row, scope)) {
+      if (approvalCoversScope(row, scope, options)) {
         return { id: row.id, decision: row.decision };
       }
     }
@@ -259,7 +266,8 @@ function createPendingPermissionRequest(
       context.previewAction,
       payload ? JSON.stringify(payload) : null,
       expiresAt,
-      JSON.stringify(context.always),
+      // bash 逐段候选编码为 `{ flat, groups }`；其它工具仍写裸数组（零行为变化）。
+      encodePermissionAlwaysPayload(context),
     ],
   );
   publishSessionRunEvent(
@@ -272,6 +280,9 @@ function createPendingPermissionRequest(
       riskLevel: context.riskLevel,
       previewAction: context.previewAction,
       ...(context.always && context.always.length > 0 ? { always: context.always } : {}),
+      ...(context.alwaysGroups && context.alwaysGroups.length > 0
+        ? { alwaysGroups: context.alwaysGroups }
+        : {}),
     }),
     payload ? { clientRequestId: payload.clientRequestId } : undefined,
   );
@@ -454,6 +465,25 @@ export async function ensurePermissionForTool(
   // share a single approval and don't prompt the user repeatedly.
   const category = resolveEffectivePermissionCategory(request.toolName);
 
+  /**
+   * 命令替换（`$()` / 反引号）命令必须逐次人工审批。
+   *
+   * 这类命令的权限作用域锚定在字面命令串上（`echo $(rm -rf ~)` 的 scope 就是
+   * 那串字面量，而 arity 模式是 `echo *`），因此任何「不看完整命令就能放行」的
+   * 分支都会把「允许一个前缀」变成「允许任意子命令」：作用域规则、已保存的通配
+   * 批准、工作区永久权限、yolo 快捷分支、渠道策略、team 后台免审批——全部跳过，
+   * 只落在文件末尾的 ask 分支。
+   *
+   * 批准后的续跑（`/permissions` 回写 → `replayBlockedToolCalls` → `sandbox.execute`
+   * 会**重新走本函数**）靠 `findApprovedPermission` 的精确 scope 匹配放行，
+   * 因此不会自锁；一次批准只覆盖那一条完整命令（`once` 用后即被
+   * `consumeOncePermission` 消费）。
+   */
+  const requiresFreshHumanApproval = requestNeedsFreshHumanApproval(
+    request.toolName,
+    request.rawInput,
+  );
+
   // deny-only 后置裁决（permission.evaluate）的公共输入；各分支只补 scope / decision。
   const evaluationBase = {
     sessionId,
@@ -569,7 +599,7 @@ export async function ensurePermissionForTool(
     context.scope,
     scopedWorkspaceRules,
   );
-  if (scopedAction === 'allow') {
+  if (scopedAction === 'allow' && !requiresFreshHumanApproval) {
     const state = await gatePermissionDecision(
       { ...evaluationBase, scope: context.scope, decision: 'allow' },
       {
@@ -601,7 +631,11 @@ export async function ensurePermissionForTool(
   const hasExplicitScopedRule = scopedWorkspaceRules.some((rule) =>
     wildcardMatch(category, rule.permission),
   );
-  if (context.approvalDefault === 'allow' && !hasExplicitScopedRule) {
+  if (
+    context.approvalDefault === 'allow' &&
+    !hasExplicitScopedRule &&
+    !requiresFreshHumanApproval
+  ) {
     const state = await gatePermissionDecision(
       { ...evaluationBase, scope: context.scope, decision: 'allow' },
       { kind: 'not_needed' },
@@ -624,10 +658,11 @@ export async function ensurePermissionForTool(
   const permissionMode = resolveSessionPermissionMode(sessionMetadata);
   const sessionRoleContext = getSessionRoleContext(sessionId);
   if (
-    permissionMode === 'yolo' ||
-    isBackgroundAutoApprovedTeamSession(sessionRoleContext) ||
-    isUnattendedSessionDelegationAutoApproved(sessionMetadata, category) ||
-    isReceptionReadOnlyToolAutoApproved(sessionRoleContext, request.toolName)
+    !requiresFreshHumanApproval &&
+    (permissionMode === 'yolo' ||
+      isBackgroundAutoApprovedTeamSession(sessionRoleContext) ||
+      isUnattendedSessionDelegationAutoApproved(sessionMetadata, category) ||
+      isReceptionReadOnlyToolAutoApproved(sessionRoleContext, request.toolName))
   ) {
     const state = await gatePermissionDecision(
       { ...evaluationBase, scope: context.scope, decision: 'allow' },
@@ -668,7 +703,10 @@ export async function ensurePermissionForTool(
     );
   }
 
-  if (shouldAutoApproveToolForSessionMetadata(request.toolName, sessionMetadata)) {
+  if (
+    !requiresFreshHumanApproval &&
+    shouldAutoApproveToolForSessionMetadata(request.toolName, sessionMetadata)
+  ) {
     const state = await gatePermissionDecision(
       { ...evaluationBase, scope: context.scope, decision: 'allow' },
       {
@@ -684,7 +722,11 @@ export async function ensurePermissionForTool(
     );
   }
 
-  if (workspaceRoot && hasWorkspacePermanentPermission(sessionId, category, context.scope)) {
+  if (
+    !requiresFreshHumanApproval &&
+    workspaceRoot &&
+    hasWorkspacePermanentPermission(sessionId, category, context.scope)
+  ) {
     const state = await gatePermissionDecision(
       { ...evaluationBase, scope: context.scope, decision: 'allow' },
       {
@@ -715,7 +757,27 @@ export async function ensurePermissionForTool(
         }
       : undefined;
 
-  const approved = findApprovedPermission(sessionId, category, context.scope);
+  const approved = findApprovedPermission(
+    sessionId,
+    category,
+    context.scope,
+    // 动态求值命令只认「用户刚好批准了这条完整命令」，不接受任何通配命中；
+    // 否则 `echo *`（或历史遗留的 `bash: *` 永久授权）会把任意 `$()` 子命令
+    // 一并放行。精确匹配本身不会自锁——批准后续跑正是命中的那一行。
+    // 动态求值命令的**放宽**靠逐段候选保证，不能整体禁用通配：只有当命令替换
+    // 无法静态拆解（括号 / 反引号未闭合、嵌套超过层数上限）时才退回「只认完整命令」。
+    //
+    // 能拆解时，内层命令已作为独立段进入候选（`buildBashApprovalPatternGroups`），
+    // `scopeCoveredByPatterns` 会要求**每一段**都命中。于是 `echo *` 单独存在
+    // 不再能覆盖 `echo $(rm -rf ~)`：内层段 `rm -rf ~` 没有任何已批准 pattern 命中，
+    // 整条重新询问。反过来，用户若真的批准过 `rm *`，那本来就是他授权过的范围。
+    //
+    // 仍然必须保留 `requiresFreshHumanApproval` 本身（含 `$()` 一律不得被 yolo /
+    // auto-edit 等快捷档跳过），这里只是**批准之后**是否允许放宽的开关。
+    requiresFreshHumanApproval && !hasDecomposableApprovalScope(context.scope)
+      ? { exactOnly: true }
+      : {},
+  );
   if (approved) {
     const state = await gatePermissionDecision(
       { ...evaluationBase, scope: context.scope, decision: 'allow' },

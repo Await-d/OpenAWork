@@ -1045,7 +1045,7 @@ export function ChatHistoryTabContent(props: {
                           }}
                         >
                           {approvalActions.scopeLevels &&
-                            approvalActions.scopeLevels.length > 0 &&
+                            approvalActions.scopeLevels.length > 1 &&
                             approvalActions.onSelectScopeLevel && (
                               <div
                                 style={{

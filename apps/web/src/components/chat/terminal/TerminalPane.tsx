@@ -713,6 +713,7 @@ export function TerminalPane({ paneId, terminals, activeTerminalId }: TerminalPa
             terminal={activeTerminal}
             inputEnabled={view.inputEnabled(activeTerminal)}
             restartToken={view.restartToken(activeTerminal.terminalId)}
+            onRebuildInteractive={actions.restartTerminal}
             onWriteError={view.onWriteError}
             onTitleChange={(title) => view.onTerminalTitleChange(activeTerminal.terminalId, title)}
             menuItems={paneMenuItems}

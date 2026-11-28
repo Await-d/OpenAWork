@@ -10,6 +10,7 @@
 
 import {
   useEffect,
+  useMemo,
   useRef,
   useState,
   type CSSProperties,
@@ -56,6 +57,11 @@ import { useScrollActiveSessionIntoView } from '../sidebar/use-scroll-active-ses
 import { useSessionContentSearch } from '../sidebar/use-session-content-search.js';
 import { buildFusionChatGroups } from './fusion-sidebar-session-groups.js';
 import { useSidebarTeamActions } from '../sidebar/use-sidebar-team-actions.js';
+import { useWorkspaceGroupDeletion } from '../workspace/use-workspace-group-deletion.js';
+import { useWorkspaceGroupPathEdit } from '../workspace/use-workspace-group-path-edit.js';
+import { WorkspacePathEditDialog } from '../workspace/WorkspacePathEditDialog.js';
+import { migrateSessionWorkspaceToPath } from '../workspace/workspace-group-path-edit.js';
+import { requestSessionListRefresh } from '../../../utils/session/session-list-events.js';
 import '../sidebar/sidebar-interactions.css';
 
 export interface FusionSidebarProps {
@@ -289,6 +295,8 @@ export function FusionSidebar({
   const setLeftSidebarOpen = useUIStateStore((state) => state.setLeftSidebarOpen);
   const selectedWorkspacePath = useUIStateStore((s) => s.selectedWorkspacePath);
   const addSavedWorkspace = useUIStateStore((s) => s.addSavedWorkspace);
+  const replaceSavedWorkspace = useUIStateStore((s) => s.replaceSavedWorkspace);
+  const removeSavedWorkspace = useUIStateStore((s) => s.removeSavedWorkspace);
   const setSelectedWorkspacePath = useUIStateStore((s) => s.setSelectedWorkspacePath);
   const setFileTreeRootPath = useUIStateStore((s) => s.setFileTreeRootPath);
   const fileTreeRootPath = useUIStateStore((s) => s.fileTreeRootPath);
@@ -296,7 +304,14 @@ export function FusionSidebar({
   const triggerTeamNewWorkspace = useUIStateStore((s) => s.triggerTeamNewWorkspace);
   const triggerTeamNewSession = useUIStateStore((s) => s.triggerTeamNewSession);
   const togglePinSession = useUIStateStore((s) => s.togglePinSession);
-  const isPinned = useUIStateStore((s) => s.isPinned);
+  // 订阅数组而不是 store 上的 `isPinned`：后者是固定引用的闭包，selector 结果
+  // 永远不变（Zustand 按 Object.is 比较），置顶后不会重渲染——行上的图标要刷新
+  // 页面才出现。重建闭包并让引用随数组变化，memo 的行组件才会更新。
+  const pinnedSessions = useUIStateStore((s) => s.pinnedSessions);
+  const isPinned = useMemo(() => {
+    const pinned = new Set(pinnedSessions);
+    return (sessionId: string) => pinned.has(sessionId);
+  }, [pinnedSessions]);
 
   const [teamSearch, setTeamSearch] = useState('');
   const [peekWorkspacePath, setPeekWorkspacePath] = useState<string | null>(null);
@@ -371,22 +386,35 @@ export function FusionSidebar({
   };
 
   /**
-   * 工作区选择弹窗：本地 + SSH 双来源，与 ChatPage 的绑定入口能力一致。
-   * 侧栏不消费弹窗自身状态，只需把「选中后怎么落地」交给上面的两个收口。
+   * 「新建工作空间」入口在 SSH 来源下的落地：只登记远端工作区身份并设为全局选中，
+   * **不改写当前会话的 SSH / 工作区绑定**。
+   *
+   * 与 `handleSelectSshWorkspace` 的区别只有一条：那个入口的语义是「把当前会话切到
+   * 这个远端工作区」，而新建工作区只是创造一个可供后续会话使用的工作区，不应把
+   * 创建前活跃的会话搬过去。
    */
-  const {
-    openLocal: openWorkspacePicker,
-    close: closeWorkspacePicker,
-    localPickerProps,
-    sshPickerProps,
-  } = useWorkspacePickerSources({
-    gatewayUrl,
-    token: accessToken,
-    initialPath: fileTreeRootPath ?? selectedWorkspacePath ?? undefined,
-    initialSshConnectionId: selectedSshConnectionId,
-    onSelectLocal: handleSelectWorkspace,
-    onSelectSsh: handleSelectSshWorkspace,
-  });
+  const handleCreateSshWorkspace = async (selection: SshWorkspaceSelection): Promise<void> => {
+    const path = selection.path.trim();
+    if (!path) {
+      return;
+    }
+
+    addSavedWorkspace({ workspacePath: path, sshConnectionId: selection.connectionId });
+    setSelectedWorkspacePath(path);
+    setSelectedSshConnectionId(selection.connectionId);
+    setFileTreeRootPath(null);
+    if (compactViewport) {
+      setLeftSidebarOpen(false);
+    }
+  };
+
+  /**
+   * 工作区选择弹窗：本地 + SSH 双来源，与 ChatPage 的绑定入口能力一致。
+   * 侧栏不消费弹窗自身状态，只需把「选中后怎么落地」交给上面的收口。
+   *
+   * 接线位置在 `useSessions` 之后：编辑路径的落地收口需要 `fetchSessions` 刷新列表，
+   * 而 hook 的返回值又要交给 picker（避免在 hooks 之间形成声明顺序环）。
+   */
 
   const preloadRoute = (path: string) => {
     void preloadRouteModuleByPath(path);
@@ -398,6 +426,7 @@ export function FusionSidebar({
     groupedSessionTrees,
     sessionTreeGroups,
     sessionCountByWorkspace,
+    workspaceSessionIdsByGroupKey,
     isLoadingSessions,
     sessionsError,
     fetchSessions,
@@ -419,6 +448,79 @@ export function FusionSidebar({
     exportSessionAsMarkdown,
     exportSessionAsJson,
   } = useSessions();
+
+  // 侧栏「删除工作区」：逐条删除会话（静默）+ 全部成功后才摘除已保存工作区。
+  // 逐条删除必须静默：批量场景下逐条弹 toast 会刷满屏幕，结果由 hook 汇总成一条。
+  // 不包 `useCallback`：本文件已约定交给 React Compiler 自动 memo（见上方注释）。
+  const deleteChatSessionSilently = (sessionId: string) =>
+    quickDeleteSession(sessionId, { suppressToast: true });
+  const {
+    pendingWorkspaceDeletion,
+    isWorkspaceGroupDeleting,
+    requestWorkspaceGroupDeletion,
+    cancelWorkspaceGroupDeletion,
+    confirmWorkspaceGroupDeletion,
+  } = useWorkspaceGroupDeletion({
+    deleteSession: deleteChatSessionSilently,
+    removeWorkspace: removeSavedWorkspace,
+  });
+
+  /**
+   * 「编辑工作区路径」控制器：选目录 → （有会话时）确认 → 逐条迁移 → 替换登记。
+   * 放在 `useSessions` 之后：收尾需要用 `fetchSessions` 刷新列表。
+   */
+  const {
+    pendingWorkspacePathEdit,
+    isWorkspaceGroupPathEditing,
+    beginWorkspacePathEdit,
+    cancelWorkspacePathEdit,
+    pickWorkspacePath,
+    confirmWorkspacePathEdit,
+    cancelPendingWorkspacePathEdit,
+  } = useWorkspaceGroupPathEdit({
+    migrateSession: (sessionId, target, nextPath) =>
+      migrateSessionWorkspaceToPath({
+        gatewayUrl,
+        token: accessToken,
+        sessionId,
+        sshConnectionId: target.sshConnectionId,
+        nextPath,
+      }),
+    replaceWorkspace: (from, to) => replaceSavedWorkspace({ from, to }),
+    onCompleted: () => {
+      void fetchSessions();
+      requestSessionListRefresh();
+    },
+  });
+
+  /**
+   * 工作区选择弹窗：本地 + SSH 双来源，与 ChatPage 的绑定入口能力一致。
+   *
+   * 三种用途各走各的收口：普通选择（绑定当前会话）/ 新建工作区（只登记）/
+   * 编辑路径（迁移会话并替换登记）。picker 本身不判断用途，由 `openLocal` 的
+   * mode 决定，见 `useWorkspacePickerSources`。
+   */
+  const {
+    openLocal: openWorkspacePicker,
+    openSsh: openSshWorkspacePicker,
+    localPickerProps,
+    sshPickerProps,
+  } = useWorkspacePickerSources({
+    gatewayUrl,
+    token: accessToken,
+    initialPath: fileTreeRootPath ?? selectedWorkspacePath ?? undefined,
+    initialSshConnectionId: selectedSshConnectionId,
+    onSelectLocal: handleSelectWorkspace,
+    onSelectSsh: handleSelectSshWorkspace,
+    // 新建入口（头部 ＋ / 底部「新建工作空间」）只登记工作区，不改会话绑定。
+    onCreateLocal: handleSelectWorkspace,
+    onCreateSsh: handleCreateSshWorkspace,
+    // 编辑路径入口：调用方负责把组内会话迁过去并替换登记。
+    onEditLocal: (path) => pickWorkspacePath(path),
+    onEditSsh: (selection) => pickWorkspacePath(selection.path),
+    // 选择器被取消 / 关闭时清掉待选目标：否则下一次普通选目录会被误判成编辑。
+    onDismiss: cancelWorkspacePathEdit,
+  });
 
   const {
     workspaceGroups: teamWorkspaceGroups,
@@ -1033,6 +1135,26 @@ export function FusionSidebar({
                   void newSession(workspacePath, sshConnectionId)
                 }
                 rowHandlers={chatRowHandlers}
+                workspaceSessionIdsByGroupKey={workspaceSessionIdsByGroupKey}
+                pendingWorkspaceDeletion={pendingWorkspaceDeletion}
+                workspaceDeletionSubmitting={
+                  pendingWorkspaceDeletion
+                    ? isWorkspaceGroupDeleting(pendingWorkspaceDeletion.groupKey)
+                    : false
+                }
+                onRequestWorkspaceDeletion={requestWorkspaceGroupDeletion}
+                onRequestWorkspacePathEdit={(target) => {
+                  beginWorkspacePathEdit(target);
+                  // 分组属于远端时用 SSH 选择器（远端路径不受本地 roots 校验），
+                  // 否则用本地目录选择器；两者都从当前路径开始浏览。
+                  if (target.sshConnectionId) {
+                    openSshWorkspacePicker('edit', { initialPath: target.workspacePath });
+                  } else {
+                    openWorkspacePicker('edit', { initialPath: target.workspacePath });
+                  }
+                }}
+                onCancelWorkspaceDeletion={cancelWorkspaceGroupDeletion}
+                onConfirmWorkspaceDeletion={confirmWorkspaceGroupDeletion}
               />
             </>
           )}
@@ -1182,6 +1304,22 @@ export function FusionSidebar({
         </>,
         document.body,
       )}
+
+      {/* 编辑工作区路径确认弹窗：展示旧 → 新路径与将迁移的会话数 */}
+      {pendingWorkspacePathEdit &&
+        createPortal(
+          <WorkspacePathEditDialog
+            open
+            workspaceLabel={pendingWorkspacePathEdit.target.workspaceLabel}
+            fromPath={pendingWorkspacePathEdit.target.workspacePath}
+            toPath={pendingWorkspacePathEdit.nextPath}
+            sessionCount={pendingWorkspacePathEdit.target.sessionIds.length}
+            migrating={isWorkspaceGroupPathEditing(pendingWorkspacePathEdit.target.groupKey)}
+            onCancel={cancelPendingWorkspacePathEdit}
+            onConfirm={confirmWorkspacePathEdit}
+          />,
+          document.body,
+        )}
 
       {/* Chat 会话右键菜单 Portal */}
       {chatContextMenu &&

@@ -5,15 +5,22 @@
  * 判定矩阵的重点是「不该接管的一律放行」——Ctrl+C（中断）、Ctrl+V（原生
  * 粘贴）、无选中时的 Ctrl+Shift+C 都必须把事件交还 xterm / 浏览器，
  * 否则会打断用户最常用的操作。
+ *
+ * 剪贴板这一节的重点是**读与写不对称**：写有 `execCommand` 兜底，读没有，
+ * 所以「读不到」时 `Ctrl/⌘+Shift+V` 必须放行（浏览器原生粘贴是唯一通道），
+ * 而不是拦下来报一句环境错误。
  */
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  CLIPBOARD_READ_UNAVAILABLE_HINT,
+  canReadClipboardText,
   createTerminalCustomKeyHandler,
   readClipboardText,
   resolveTerminalShortcut,
   writeClipboardText,
   type TerminalKeyEventLike,
+  type TerminalShortcutContext,
 } from './terminal-key-handlers.js';
 
 function keyEvent(overrides: Partial<TerminalKeyEventLike> = {}): TerminalKeyEventLike {
@@ -28,9 +35,17 @@ function keyEvent(overrides: Partial<TerminalKeyEventLike> = {}): TerminalKeyEve
   };
 }
 
+/** 安全上下文（HTTPS / localhost）：Clipboard API 可用。 */
+function context(overrides: Partial<TerminalShortcutContext> = {}): TerminalShortcutContext {
+  return { hasSelection: false, canReadClipboard: true, ...overrides };
+}
+
+/** 非安全上下文（http + 内网 IP / 域名）：`navigator.clipboard` 不存在。 */
+const noClipboard = { canReadClipboard: false } as const;
+
 describe('resolveTerminalShortcut', () => {
-  const withSelection = { hasSelection: true };
-  const withoutSelection = { hasSelection: false };
+  const withSelection = context({ hasSelection: true });
+  const withoutSelection = context({ hasSelection: false });
 
   it('Ctrl+Shift+C 命中复制，⌘+Shift+C 同样命中', () => {
     expect(
@@ -63,6 +78,28 @@ describe('resolveTerminalShortcut', () => {
         withoutSelection,
       ),
     ).toBe('paste');
+  });
+
+  it('读不到剪贴板时 Ctrl/⌘+Shift+V 放行，让浏览器原生粘贴顶上', () => {
+    // 关键回归：非安全上下文（http + 内网 IP）里 `navigator.clipboard` 不存在，
+    // 而 `execCommand('paste')` 已被浏览器移除 —— 此时拦下 Ctrl+Shift+V 等于把
+    // 唯一能粘的路径也堵死，用户只会看到「当前环境不支持读取剪贴板」。
+    const noRead = context({ ...noClipboard });
+    expect(
+      resolveTerminalShortcut(keyEvent({ key: 'V', ctrlKey: true, shiftKey: true }), noRead),
+    ).toBeNull();
+    expect(
+      resolveTerminalShortcut(keyEvent({ key: 'v', metaKey: true, shiftKey: true }), noRead),
+    ).toBeNull();
+  });
+
+  it('读不到剪贴板不影响的复制判定（写有 execCommand 兜底）', () => {
+    expect(
+      resolveTerminalShortcut(
+        keyEvent({ key: 'C', ctrlKey: true, shiftKey: true }),
+        context({ hasSelection: true, ...noClipboard }),
+      ),
+    ).toBe('copy');
   });
 
   it('Ctrl/⌘+F 命中搜索，Ctrl/⌘+K 清缓冲，Ctrl/⌘+L 交 shell 清屏', () => {
@@ -124,6 +161,18 @@ describe('createTerminalCustomKeyHandler', () => {
     };
   }
 
+  /** 让 `canReadClipboardText()` 返回 true（jsdom 默认没有 Clipboard API）。 */
+  function stubClipboardApi(): void {
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { readText: vi.fn(async () => ''), writeText: vi.fn(async () => undefined) },
+      configurable: true,
+    });
+  }
+
+  afterEach(() => {
+    Reflect.deleteProperty(navigator, 'clipboard');
+  });
+
   it('复制命中时阻止默认行为并回传选中文本', () => {
     const deps = createDeps('echo hi');
     const handler = createTerminalCustomKeyHandler(deps);
@@ -155,6 +204,7 @@ describe('createTerminalCustomKeyHandler', () => {
   });
 
   it('粘贴 / 搜索 / 清缓冲 / shell 清屏各自触发对应副作用', () => {
+    stubClipboardApi();
     const deps = createDeps();
     const handler = createTerminalCustomKeyHandler(deps);
 
@@ -169,6 +219,23 @@ describe('createTerminalCustomKeyHandler', () => {
     expect(deps.openSearch).toHaveBeenCalledTimes(1);
     expect(deps.clearBuffer).toHaveBeenCalledTimes(1);
     expect(deps.sendShellClear).toHaveBeenCalledTimes(1);
+  });
+
+  it('读不到剪贴板时不拦截 Ctrl+Shift+V（交还浏览器原生粘贴）', () => {
+    // 现场缺陷回归：拦截后 `readClipboardText` 抛「当前环境不支持读取剪贴板」，
+    // 而浏览器原生粘贴本该在这类环境下正常工作。
+    const deps = createDeps();
+    const handler = createTerminalCustomKeyHandler(deps);
+    const event = new KeyboardEvent('keydown', {
+      key: 'V',
+      ctrlKey: true,
+      shiftKey: true,
+      cancelable: true,
+    });
+
+    expect(handler(event)).toBe(true);
+    expect(event.defaultPrevented).toBe(false);
+    expect(deps.requestPaste).not.toHaveBeenCalled();
   });
 
   it('⌘+Backspace 触发「删到行首」并阻止默认行为', () => {
@@ -199,6 +266,7 @@ describe('createTerminalCustomKeyHandler', () => {
 describe('clipboard helpers', () => {
   afterEach(() => {
     Reflect.deleteProperty(navigator, 'clipboard');
+    Reflect.deleteProperty(document, 'execCommand');
   });
 
   it('读取与写入都转发给 navigator.clipboard', async () => {
@@ -214,10 +282,31 @@ describe('clipboard helpers', () => {
     expect(writeText).toHaveBeenCalledWith('copied text');
   });
 
-  it('剪贴板不可用时给出明确错误（用于 UI 提示）', async () => {
+  it('能力探测只认 readText 是否存在', () => {
+    Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true });
+    expect(canReadClipboardText()).toBe(false);
+
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { readText: vi.fn(async () => '') },
+      configurable: true,
+    });
+    expect(canReadClipboardText()).toBe(true);
+  });
+
+  it('读不到剪贴板时给出可执行指引，而不是一句「环境不支持」', async () => {
     Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true });
 
-    await expect(readClipboardText()).rejects.toThrow('当前环境不支持读取剪贴板');
-    await expect(writeClipboardText('x')).rejects.toThrow('当前环境不支持写入剪贴板');
+    await expect(readClipboardText()).rejects.toThrow(CLIPBOARD_READ_UNAVAILABLE_HINT);
+    // 指引里必须点名 Ctrl+V —— 那是这类环境里唯一可用的粘贴路径。
+    expect(CLIPBOARD_READ_UNAVAILABLE_HINT).toContain('Ctrl+V');
+  });
+
+  it('写入在无 Clipboard API 时回落 execCommand，复制功能不被环境废掉', async () => {
+    Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true });
+    const execCommand = vi.fn(() => true);
+    Object.defineProperty(document, 'execCommand', { configurable: true, value: execCommand });
+
+    await expect(writeClipboardText('copied text')).resolves.toBeUndefined();
+    expect(execCommand).toHaveBeenCalledWith('copy');
   });
 });

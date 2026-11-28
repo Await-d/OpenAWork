@@ -58,7 +58,7 @@ describe('useSessionListRevalidation', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it('enabled=true：挂载不立刻取数，之后每 30s 且仅一拍', async () => {
+  it('enabled=true：挂载不立刻取数，之后按周期且每次仅一拍', async () => {
     renderHook(() => useSessionListRevalidation(true));
 
     await flush();

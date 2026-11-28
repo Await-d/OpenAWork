@@ -1,10 +1,10 @@
 import { HomeCommandIcon, type HomeCommandIconName } from './HomeCommandIcon.js';
 import {
-  formatRelativeTime,
   getSessionTitle,
   getWorkspaceName,
   getWorkingDirectory,
 } from './utils/session-grouping.js';
+import { HomeRelativeTime } from './HomeRelativeTime.js';
 import type { HomeSessionLike } from './utils/session-grouping.js';
 
 interface HomeDashboardPanelProps<TSession extends HomeSessionLike> {
@@ -158,7 +158,8 @@ export function HomeDashboardPanel<TSession extends HomeSessionLike>({
                     <span className="home-agenda-copy">
                       <strong>{getSessionTitle(session)}</strong>
                       <small>
-                        {getWorkspaceName(workspacePath)} · {formatRelativeTime(session.updated_at)}
+                        {getWorkspaceName(workspacePath)} ·{' '}
+                        <HomeRelativeTime value={session.updated_at} />
                       </small>
                     </span>
                     <span

@@ -53,6 +53,9 @@ export function shouldShowRunEventInTranscript(event: RunEvent): boolean {
     event.type !== 'question_replied' &&
     event.type !== 'session_child' &&
     event.type !== 'task_update' &&
+    // 「立刻发送」插入的用户消息由流层自己渲染成用户气泡（`applyStreamUserMessage`），
+    // 绝不能落到这里被当成助手事件卡——它既不是助手产出，重复渲染还会出现两条。
+    event.type !== 'user_message' &&
     event.type !== 'tool_search'
   );
 }

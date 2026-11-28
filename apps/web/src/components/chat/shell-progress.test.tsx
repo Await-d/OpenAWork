@@ -130,8 +130,12 @@ describe('后台命令渐进挂载', () => {
       </ShellProgressProvider>,
     );
     expect(document.body.textContent).not.toContain('hidden-old-output');
-    expect(document.body.textContent).not.toContain('bash_output');
-    expect(document.body.textContent).toContain('bash_kill');
+    // 锚点必须是**卡片文案**而不是工具英文名：折叠行标题按契约是中文
+    // （`natural-language-summary.ts` 的 `bash_output` → 「已读取了后台终端输出」、
+    // `bash_kill` → 「已终止了后台终端」，见 AGENTS「折叠行标题必须中文」）。
+    // 用英文名当锚点会让 `not.toContain('bash_output')` 恒成立——即使卡片被错误保留也测不出来。
+    expect(document.body.textContent).not.toContain('已读取了后台终端输出');
+    expect(document.body.textContent).toContain('已终止了后台终端');
     expect(document.body.textContent).toContain('foreground-output');
   });
   it('主卡片、侧栏和内联工具同步 5→10→12，父会话切换重置；子代理独立', () => {

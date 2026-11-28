@@ -143,14 +143,10 @@ interface SearchResultItem {
 }
 
 interface DuckDuckGoResponse {
-  Abstract: string;
-  AbstractURL: string;
-  AbstractSource: string;
-  RelatedTopics: Array<{
-    Text?: string;
-    FirstURL?: string;
-    Topics?: Array<{ Text?: string; FirstURL?: string }>;
-  }>;
+  Abstract?: unknown;
+  AbstractURL?: unknown;
+  AbstractSource?: unknown;
+  RelatedTopics?: unknown;
 }
 
 function formatResults(query: string, results: SearchResultItem[], maxResults: number): string {
@@ -166,6 +162,40 @@ function formatResults(query: string, results: SearchResultItem[], maxResults: n
 
 function getString(value: unknown): string {
   return typeof value === 'string' ? value : '';
+}
+
+/** 把任意响应体渲染成一句可读描述，用于「不是 JSON 对象」的诊断文案。 */
+function describeWireValue(raw: unknown): string {
+  if (raw === null) return 'null';
+  if (Array.isArray(raw)) return 'array';
+  if (typeof raw === 'string') {
+    const preview = raw.slice(0, 60).replace(/\s+/g, ' ').trim();
+    return preview ? `string ("${preview}")` : 'empty string';
+  }
+  return typeof raw;
+}
+
+/**
+ * 把响应体收敛成普通 JSON 对象。
+ *
+ * 免密钥上游（典型是 `api.duckduckgo.com`：无结果时回 202 + `content-type:
+ * application/x-javascript`，`Response.ok` 仍为 true）在网络中间层拦截或降级时，
+ * 会返回一个**合法 JSON 但语义为空**的 body——字面量 `null`、数组、空串。旧实现
+ * 直接 `(await res.json()) as X` 后取字段，`null` 会炸成
+ * `null is not an object (evaluating 'data.Abstract')`：模型拿不到任何可操作信息，
+ * 排查也只能落到「websearch 崩了」（2026-11-27 排障命中的就是这条路径）。
+ *
+ * 因此「不是对象」必须在这里显式转成可诊断错误，而不是让 TypeError 冒到工具边界。
+ */
+function asJsonObject<T extends object>(raw: unknown, provider: WebSearchProvider): T {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    throw new Error(
+      `${provider} 返回了非预期的响应体（期望 JSON 对象，实际是 ${describeWireValue(raw)}）。` +
+        '常见原因是请求被网络代理 / 中间层拦截，或该提供商临时降级。' +
+        '请重试一次；若持续失败，改用其它提供商（如 tavily / exa / serper），或检查宿主网络。',
+    );
+  }
+  return raw as T;
 }
 
 function normalizeResults(items: SearchResultItem[], maxResults: number): SearchResultItem[] {
@@ -193,19 +223,23 @@ async function duckduckgoSearch(
   const res = await fetch(url.toString(), { signal });
   if (!res.ok) throw new Error(`DuckDuckGo API error: ${res.status}`);
 
-  const data = (await res.json()) as DuckDuckGoResponse;
+  const data = asJsonObject<DuckDuckGoResponse>(await res.json(), 'duckduckgo');
 
   const results: SearchResultItem[] = [];
 
-  if (data.Abstract) {
+  const abstract = getString(data.Abstract);
+  if (abstract) {
     results.push({
-      title: data.AbstractSource || 'DuckDuckGo',
-      snippet: data.Abstract,
-      url: data.AbstractURL || '',
+      title: getString(data.AbstractSource) || 'DuckDuckGo',
+      snippet: abstract,
+      url: getString(data.AbstractURL),
     });
   }
 
-  for (const topic of data.RelatedTopics) {
+  // `RelatedTopics` 缺失或不是数组时不得进入 `for...of`：那会抛出
+  // `undefined is not iterable`，与上一条同为不可诊断的 TypeError。
+  const relatedTopics = Array.isArray(data.RelatedTopics) ? data.RelatedTopics : [];
+  for (const topic of relatedTopics) {
     if (results.length >= maxResults) break;
     if (topic.Text && topic.FirstURL) {
       const dashIdx = topic.Text.indexOf(' - ');
@@ -247,7 +281,10 @@ async function tavilySearch(
   });
   if (!res.ok) throw new Error(`Tavily API error: ${res.status}`);
 
-  const data = (await res.json()) as { results?: Array<Record<string, unknown>> };
+  const data = asJsonObject<{ results?: Array<Record<string, unknown>> }>(
+    await res.json(),
+    'tavily',
+  );
   const results = normalizeResults(
     (data.results ?? []).map((item) => ({
       title: getString(item.title),
@@ -280,7 +317,7 @@ async function exaSearch(
   });
   if (!res.ok) throw new Error(`Exa API error: ${res.status}`);
 
-  const data = (await res.json()) as { results?: Array<Record<string, unknown>> };
+  const data = asJsonObject<{ results?: Array<Record<string, unknown>> }>(await res.json(), 'exa');
   const results = normalizeResults(
     (data.results ?? []).map((item) => ({
       title: getString(item.title),
@@ -313,9 +350,9 @@ async function serperSearch(
   });
   if (!res.ok) throw new Error(`Serper API error: ${res.status}`);
 
-  const data = (await res.json()) as {
+  const data = asJsonObject<{
     organic?: Array<Record<string, unknown>>;
-  };
+  }>(await res.json(), 'serper');
   const results = normalizeResults(
     (data.organic ?? []).map((item) => ({
       title: getString(item.title),
@@ -341,9 +378,9 @@ async function searxngSearch(
   const res = await fetch(url.toString(), { signal });
   if (!res.ok) throw new Error(`SearXNG API error: ${res.status}`);
 
-  const data = (await res.json()) as {
+  const data = asJsonObject<{
     results?: Array<Record<string, unknown>>;
-  };
+  }>(await res.json(), 'searxng');
   const results = normalizeResults(
     (data.results ?? []).map((item) => ({
       title: getString(item.title),
@@ -376,7 +413,7 @@ async function bochaSearch(
   });
   if (!res.ok) throw new Error(`Bocha API error: ${res.status}`);
 
-  const data = (await res.json()) as {
+  const data = asJsonObject<{
     data?: {
       webPages?: {
         value?: Array<Record<string, unknown>>;
@@ -384,7 +421,7 @@ async function bochaSearch(
       results?: Array<Record<string, unknown>>;
     };
     results?: Array<Record<string, unknown>>;
-  };
+  }>(await res.json(), 'bocha');
   const rawResults = data.data?.results ?? data.data?.webPages?.value ?? data.results ?? [];
   const results = normalizeResults(
     rawResults.map((item) => ({
@@ -415,11 +452,11 @@ async function zhipuSearch(
   });
   if (!res.ok) throw new Error(`Zhipu API error: ${res.status}`);
 
-  const data = (await res.json()) as {
+  const data = asJsonObject<{
     data?: Array<Record<string, unknown>>;
     search_result?: Array<Record<string, unknown>>;
     results?: Array<Record<string, unknown>>;
-  };
+  }>(await res.json(), 'zhipu');
   const rawResults = data.search_result ?? data.data ?? data.results ?? [];
   const results = normalizeResults(
     rawResults.map((item) => ({
@@ -451,7 +488,7 @@ async function googleSearch(
   const res = await fetch(url.toString(), { signal });
   if (!res.ok) throw new Error(`Google API error: ${res.status}`);
 
-  const data = (await res.json()) as { items?: Array<Record<string, unknown>> };
+  const data = asJsonObject<{ items?: Array<Record<string, unknown>> }>(await res.json(), 'google');
   const results = normalizeResults(
     (data.items ?? []).map((item) => ({
       title: getString(item.title),
@@ -489,9 +526,9 @@ async function bingSearch(
   });
   if (!res.ok) throw new Error(`Bing API error: ${res.status}`);
 
-  const data = (await res.json()) as {
+  const data = asJsonObject<{
     webPages?: { value?: Array<Record<string, unknown>> };
-  };
+  }>(await res.json(), 'bing');
   const results = normalizeResults(
     (data.webPages?.value ?? []).map((item) => ({
       title: getString(item.name),
@@ -509,8 +546,17 @@ async function searchWithConfig(
   signal: AbortSignal,
 ): Promise<string> {
   switch (config.provider) {
-    case 'duckduckgo':
+    case 'duckduckgo': {
+      // 宿主（网关）注册了真搜索引擎时优先使用它。内置 `duckduckgoSearch`
+      // 打的是 `api.duckduckgo.com` 的 **Instant Answer API** —— 只回百科摘要
+      // 与「相关主题」，不是网页搜索，技术长尾查询几乎必然空结果；网关侧注册的
+      // `open-websearch` duckduckgo 引擎（HTML 抓取）才是真正的网页搜索。
+      // 与 `bing` 的区别：`bing` 是「无 Key 才回退到抓取」，这里没有 Key 可配，
+      // 因此「注册了就用注册的」；未注册时（agent-core 独立使用 / 单测）保持内置实现。
+      const hosted = externalProviderExecutors.get('duckduckgo');
+      if (hosted) return hosted(query, config, signal);
       return duckduckgoSearch(query, config.maxResults ?? 5, signal);
+    }
     case 'tavily':
       return tavilySearch(query, config, signal);
     case 'exa':

@@ -88,6 +88,13 @@ async function openEditForm(): Promise<void> {
 }
 
 describe('SshWorkspacePickerModal', () => {
+  it('initialCreateMode 打开时直接展开新建远端文件夹表单（新建工作区入口）', async () => {
+    renderModal({ initialCreateMode: true });
+
+    // 表单不必等目录浏览完成：入口语义就是「打开即新建」，与本地弹窗一致。
+    expect(await screen.findByLabelText('远端文件夹名称')).toBeTruthy();
+  });
+
   it('未提供 onCreateConnection 时不渲染新建连接入口', async () => {
     const fetchTree = vi.fn(async () => []);
     renderModal({ fetchTree });

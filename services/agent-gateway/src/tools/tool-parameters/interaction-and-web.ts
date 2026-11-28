@@ -63,6 +63,11 @@ export function buildInteractionAndWebParameters(name: string): ToolParameters |
         additionalProperties: false,
       };
     case 'AskUserQuestion':
+      // 与 `question-tools.ts` 的 `questionItemSchema` / `questionOptionSchema`
+      // 逐字段对齐：`nodeId` / `round`（澄清轮次）与 `recommended`（选项推荐徽标）
+      // 都是本地 question 工具的正式契约，适配层也已透传，暴露 schema 不能再漏。
+      // 顶层的 `annotations` 已移除：它从未被任何代码消费，留着只会诱使模型把
+      // 注解内容当成 `questions` 数组元素一起塞进来（2026-11-27 现场）。
       return {
         type: 'object',
         properties: {
@@ -78,6 +83,15 @@ export function buildInteractionAndWebParameters(name: string): ToolParameters |
                   description:
                     '是否允许多选。用户需要圈定多项（如「选择要清理的项目」「选择要包含的模块」）时必须设为 true；否则题目只会渲染成单选。仅单选题留空或设 false。',
                 },
+                nodeId: {
+                  type: 'string',
+                  description: '关联的澄清树节点 id（非澄清场景省略）。',
+                },
+                round: {
+                  type: 'integer',
+                  minimum: 0,
+                  description: '关联的澄清轮次（非澄清场景省略）。',
+                },
                 options: {
                   type: 'array',
                   items: {
@@ -86,6 +100,10 @@ export function buildInteractionAndWebParameters(name: string): ToolParameters |
                       label: { type: 'string' },
                       description: { type: 'string' },
                       preview: { type: 'string' },
+                      recommended: {
+                        type: 'boolean',
+                        description: '标记推荐答案；每题最多一个。',
+                      },
                     },
                     required: ['label', 'description'],
                     additionalProperties: false,
@@ -95,10 +113,6 @@ export function buildInteractionAndWebParameters(name: string): ToolParameters |
               required: ['question', 'header', 'options'],
               additionalProperties: false,
             },
-          },
-          annotations: {
-            type: 'object',
-            description: '询问流程的可选元数据或 UI 标注',
           },
         },
         required: ['questions'],

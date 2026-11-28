@@ -15,8 +15,17 @@
 import { useEffect } from 'react';
 import { refreshSessionListsNow } from '../../../utils/session/session-list-events.js';
 
-/** 后台重新验证周期（仅标签页可见时运行）。 */
-export const SESSION_LIST_REVALIDATE_INTERVAL_MS = 30_000;
+/**
+ * 后台重新验证周期（仅标签页可见时运行）。
+ *
+ * **不要再往 15s 以下调**：这一拍触发的是 `GET /sessions`，它要对每条会话做
+ * runtime reconcile（`useSessions` 的取数路径），会话多 / 库大时单次往返本来就可能
+ * 到秒级。周期再短，本拍刚落定下一拍就到点，等于把「兜底新鲜度」变成持续占用的
+ * 常驻请求——用户感知不到任何收益（真正需要即时的路径是本地流事件、页内动作
+ * `requestSessionListRefresh`、以及 visibilitychange / focus / online 的补拍，
+ * 它们都不受这个常量影响）。调慢则是安全的，代价只是「别的端改了会话」要更久才可见。
+ */
+export const SESSION_LIST_REVALIDATE_INTERVAL_MS = 15_000;
 
 function isDocumentVisible(): boolean {
   return typeof document === 'undefined' || document.visibilityState !== 'hidden';

@@ -13,6 +13,7 @@ import type {
   MemoryRevisionOrigin,
   MemoryScopeType,
 } from '@openAwork/web-client';
+import type { MemoryMaintenanceReport } from './memory-types.js';
 
 /** 提议动作中文标签。 */
 export const PROPOSAL_ACTION_LABELS: Record<MemoryProposalAction, string> = {
@@ -100,6 +101,44 @@ export function summarizeProposals(
     }
   }
   return { total: proposals.length, pending, duplicates, conflicts };
+}
+
+/** 「低风险整理自动应用」的能力名（与设置页同名开关的文案保持一字不差）。 */
+export const AUTO_APPLY_CAPABILITY_LABEL = '低风险整理自动应用';
+
+/** 报告里的计数：非数字 / 负数 / NaN 一律按 0 处理，避免旧报告缺字段时渲染出 `undefined`。 */
+function toReportCount(value: number | undefined): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+    return 0;
+  }
+  return Math.floor(value);
+}
+
+/**
+ * 「自动应用条数」那一行的文案；`null` 表示不该渲染这一行。
+ *
+ * 三条判定：
+ * ① `autoApplied` 缺失（历史报告没有这个字段）或为 0 时不渲染——为 0 时不打扰；
+ * ② 文案必须说清 `autoApplied` 是 `proposalsCreated` 的**子集**（提议确实被创建了，
+ *    只是随后立即被自动提交），所以优先用「整理产出 N 条提议，其中 M 条…」的句式，
+ *    禁止写成「另外 M 条」（那会让人以为是待确认之外的额外产出，与事实相反）；
+ * ③ 拿不到 `proposalsCreated`（老报告可能有 `autoApplied` 却没这个字段）时退化成
+ *    自洽的单句，不留悬空的「其中」。
+ */
+export function describeAutoAppliedLine(
+  report: MemoryMaintenanceReport | null | undefined,
+): string | null {
+  const autoApplied = toReportCount(report?.autoApplied);
+  if (autoApplied === 0) {
+    return null;
+  }
+  const created = toReportCount(report?.proposalsCreated);
+  // 脏数据兜底：自动应用条数不可能超过本次创建的提议数，否则句子自相矛盾。
+  const shown = created > 0 ? Math.min(autoApplied, created) : autoApplied;
+  const tail = `条已按「${AUTO_APPLY_CAPABILITY_LABEL}」直接生效（可在记忆历史中回滚）`;
+  return created > 0
+    ? `整理产出 ${String(created)} 条提议，其中 ${String(shown)} ${tail}`
+    : `本次整理有 ${String(shown)} ${tail}`;
 }
 
 const RELATIVE_UNITS: ReadonlyArray<{ limitMs: number; divisorMs: number; unit: string }> = [

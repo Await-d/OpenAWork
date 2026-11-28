@@ -31,6 +31,15 @@ vi.mock('../../mcp/open-websearch-services.js', () => ({
   loadOpenWebSearchGithubReadmeService: async () => ({ execute: async () => null }),
 }));
 
+// 同理，本文件也不验证「免密钥引擎选型」——那由
+// `__tests__/tools/websearch-keyless-providers.test.ts` 覆盖。宿主一旦注册了
+// duckduckgo 引擎，`searchWithConfig` 就会改走抓取服务而不是
+// `api.duckduckgo.com`，下面所有「是否命中 duckduckgo.com」的断言都会失真。
+// 关掉注册，让 duckduckgo 保持 agent-core 的内置实现。
+vi.mock('../../tools/websearch-keyless-providers.js', () => ({
+  registerKeylessWebSearchProviders: () => {},
+}));
+
 interface FetchPlanEntry {
   match: (url: string) => boolean;
   status?: number;

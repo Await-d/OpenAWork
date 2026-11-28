@@ -48,6 +48,7 @@
 import { randomUUID } from 'node:crypto';
 import type { InputImageContent } from '@openAwork/shared';
 import { describeError, logGatewayInfo, logGatewayWarn } from '../infra/gateway-logger.js';
+import { isGatewayShuttingDown } from '../infra/gateway-lifecycle.js';
 import { MESSAGE_HARD_MAX_CHARS } from '../infra/message-limits-store.js';
 import { getAnyInFlightStreamRequestForSession } from '../routes/stream-cancellation.js';
 import {
@@ -486,6 +487,11 @@ export function scheduleComposerQueueAutoRun(
   input: { sessionId: string; userId: string; now?: number },
   deps: { startRun?: StartQueuedRun } = {},
 ): void {
+  // 网关关闭中：不起新的一轮。此刻队列判定仍要读库（可能已 `closeDb()`），
+  // 起轮也会撞上正在被中止的在飞请求。关闭期的正确语义是「停在这里」——
+  // 条目留在库里，下次启动后的用户交互会自然消费它们（队列以服务端为真相源）。
+  if (isGatewayShuttingDown()) return;
+
   let task: ComposerQueueAutoRunTask | null;
   try {
     task = takeComposerQueueAutoRun(input);

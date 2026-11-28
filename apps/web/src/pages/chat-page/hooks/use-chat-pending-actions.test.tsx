@@ -406,7 +406,11 @@ describe('useChatPendingActions — handleInlinePermissionDecision', () => {
     const body = JSON.parse(String(firstCall?.[1].body)) as {
       alwaysOverride?: string[];
     };
-    expect(body.alwaysOverride).toEqual(['npm run *']);
+    // 「同子命令」档取的是**最具体的中间档**：真实实现会先从 scope 推导出
+    // `npm run build -- *`（去掉末位参数、保留 `--` 之前的部分），比网关的
+    // `npm run *` 更精确，因此排在 partial。旧 mock 缺这段 bash fallback，
+    // 这条断言过去锁的是 mock 的行为而不是真实算法。
+    expect(body.alwaysOverride).toEqual(['npm run build -- *']);
   });
 
   it('MCP 请求缺少 always 时，默认仍会提交推导出的同类指令范围', async () => {

@@ -79,6 +79,8 @@ export const memorySettingsSchema = z.object({
   autoWriteMinConfidence: z.number().min(0).max(1),
   reviewLowConfidence: z.boolean(),
   semanticMaintenance: z.boolean().optional().default(false),
+  /** 低风险整理自动应用（默认关闭；开启后仅 merge / archive 免确认）。 */
+  autoApplySafeMaintenance: z.boolean().optional().default(false),
 });
 
 // ---------------------------------------------------------------------------
@@ -207,6 +209,7 @@ export const DEFAULT_MEMORY_SETTINGS = {
   autoWriteMinConfidence: 0.65,
   reviewLowConfidence: true,
   semanticMaintenance: false,
+  autoApplySafeMaintenance: false,
 } as const;
 
 export const MEMORY_SETTINGS_KEY = 'memory_settings' as const;

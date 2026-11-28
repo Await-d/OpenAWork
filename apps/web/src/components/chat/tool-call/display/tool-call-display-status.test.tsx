@@ -152,10 +152,13 @@ describe('真实 ToolCallDisplay 名称与状态', () => {
 
     const root = container.firstElementChild;
     expect(root?.getAttribute('data-tool-status')).toBe('completed');
-    expect(container.textContent).toContain('AskUserQuestion');
+    // 展示名是中文「提问」：英文驼峰 `AskUserQuestion` 不得摊给用户。
+    expect(container.textContent).toContain('提问');
+    expect(container.textContent).not.toContain('AskUserQuestion');
+    expect(container.textContent).toContain('用户已回答');
 
     // 展开后可回看问答记录（`question-answer-preview` 的行卡形态）。
-    fireEvent.click(screen.getByRole('button', { name: /AskUserQuestion/ }));
+    fireEvent.click(screen.getByRole('button', { name: /提问/ }));
     expect(screen.getByText('用哪种方案?')).toBeTruthy();
     expect(screen.getByText('方案 A')).toBeTruthy();
   });

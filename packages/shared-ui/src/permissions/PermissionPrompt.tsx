@@ -1,6 +1,10 @@
 import { color } from '../tokens.js';
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
-import type { PermissionDecision, PermissionRiskLevel } from '@openAwork/shared';
+import type {
+  PermissionAlwaysGroup,
+  PermissionDecision,
+  PermissionRiskLevel,
+} from '@openAwork/shared';
 import { isImeComposingNativeEvent } from '../utils/ime-composition.js';
 
 export type { PermissionDecision } from '@openAwork/shared';
@@ -42,8 +46,26 @@ export interface AlwaysScopeLevel {
   description: string;
   /** The pattern string for this level. */
   pattern: string;
+  /**
+   * 本档实际要保存的**全部** pattern。
+   *
+   * 单语句命令恒为一条（省略该字段，消费方回退 `[pattern]`）；多语句命令
+   * （`cd /a && dotnet build b`）逐段放宽时每段各一条，必须**整组**提交：
+   * 网关的逐段校验要求每一段都命中所保存的某个 pattern，少存一段就等于
+   * 「批准了但下次还要重批」。
+   */
+  patterns?: string[];
   /** Category identifier: 'full' | 'partial' | 'base'. */
   category: 'full' | 'partial' | 'base';
+  /**
+   * 仅当这一档**不可用**时存在且为 `true`（省略 = 可用）。
+   *
+   * 网关没有提供该宽度的候选时（例如含 `$()` 的命令只允许精确匹配）这一档必须置灰：
+   * 三档结构保留（用户能看出「本来有这三档」），但不能点，点了也不应提交。
+   * 用可选字段而不是 `available: boolean`，是为了让可用档对象保持原形状，
+   * 消费方（含测试）不必为「多一个恒为 true 的字段」而全体改断言。
+   */
+  unavailable?: true;
 }
 
 const BASH_PREVIEW_PREFIXES = ['执行命令:', '执行 tmux 命令:'] as const;
@@ -129,8 +151,76 @@ function readPrimaryCommandTokens(tokens: string[]): string[] {
   return primary;
 }
 
+/**
+ * 命令替换（`$()` / 反引号）判定。
+ *
+ * 与网关 `tools/bash-arity.ts` 的 `containsCommandSubstitution` 同一口径——
+ * shared-ui 不依赖网关服务包，所以只能各留一份；**改一处必须改另一处**。
+ *
+ * **故意不区分引号**（粗判据），理由见网关侧同名函数：`bash -c 'echo $(id)'`
+ * 里外层单引号不展开，但 `bash -c` 会把它当脚本再解析一遍并真的执行。
+ * 代价是 `awk '{print $(NF-1)}'` 这类语法也被判成命令替换、只能精确授权，
+ * 这是有意的取舍（多要一次审批不会放宽权限，反过来才会）。
+ */
+function containsCommandSubstitution(command: string): boolean {
+  return command.includes('$(') || command.includes('`');
+}
+
+/**
+ * 命令是否包含**顶层**语句分隔符（`;` / `&&` / `||` / `|` / `&` / 换行）。
+ *
+ * 与网关 `tools/bash-arity.ts` 的 `splitShellStatements` 同一口径（引号内的不算，
+ * `2>&1` / `&>` 这类重定向也不算）。判据只需回答「是不是多语句」，不必真的切分。
+ */
+function containsShellStatementSeparator(command: string): boolean {
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  for (let index = 0; index < command.length; index += 1) {
+    const ch = command[index]!;
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\' && !inSingle) {
+      escaped = true;
+      continue;
+    }
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      continue;
+    }
+    if (inSingle || inDouble) continue;
+
+    if (ch === '\n' || ch === '\r' || ch === ';' || ch === '|') return true;
+    if (ch === '&') {
+      const previous = command[index - 1];
+      const next = command[index + 1];
+      // `2>&1` / `<&` / `&>file` 是重定向，不是语句边界。
+      if (previous === '>' || previous === '<' || next === '>') continue;
+      return true;
+    }
+  }
+  return false;
+}
+
 function deriveBashLikeAlwaysPatterns(previewAction: string | undefined, scope: string): string[] {
   if (!isBashLikePreviewAction(previewAction)) {
+    return [];
+  }
+
+  // 与网关 `bash-arity.ts` 的 `containsDynamicShellEvaluation` 同一口径：含命令
+  // 替换或**多条语句**的命令，网关故意不下发任何 always 候选。
+  //
+  // 原因不是保守，而是审批模式是**单条语句**的前缀（`cd *`）而 `wildcardMatch`
+  // 的 `*` 带 `s` 标记、会跨语句命中：`cd *` 能覆盖 `cd x && rm -rf ~`。前端若在
+  // 这里凭 scope 自造 `echo *` / `cd *` 并作为 alwaysOverride 提交，就等于绕开
+  // 网关的安全策略，把它持久化成永久规则。
+  if (containsCommandSubstitution(scope) || containsShellStatementSeparator(scope)) {
     return [];
   }
 
@@ -257,22 +347,110 @@ function resolveAlwaysCandidates(
 }
 
 /**
- * Categorize the `always` patterns + previewAction/scope into three levels:
- * - Full command: the complete command (most specific, narrowest approval)
- * - Partial: intermediate pattern (moderate breadth)
- * - Base: the broadest pattern (widest approval)
+ * 档位实际要保存的 pattern 列表。
  *
- * Always returns the three visible approval levels. When the gateway does not
- * provide enough distinct broader patterns, the missing levels safely fall back
- * to `scope` so choosing them never persists `previewAction` or an invented
- * broad pattern.
+ * 单语句命令（无 `patterns`）回退成 `[pattern]`，与改动前完全一致；多语句命令
+ * 返回逐段的整组 pattern。**所有提交点都必须走本函数**——直接取 `level.pattern`
+ * 只会保存第一段，很长一段时间里表现为「批准了同类指令，下次还问」。
+ */
+export function resolveScopeLevelPatterns(level: AlwaysScopeLevel | undefined): string[] {
+  if (!level) return [];
+  if (level.patterns && level.patterns.length > 0) return level.patterns;
+  return level.pattern ? [level.pattern] : [];
+}
+
+/**
+ * 把网关下发的逐段分组整理成「每档的 pattern 集合」。
+ *
+ * 返回 `null` 表示没有可用的分组信息（旧网关 / 非 bash 工具 / 含命令替换），
+ * 调用方应回退到原来的扁平 `always` 推导，行为与改动前一致。
+ */
+function collectGroupedPatterns(
+  alwaysGroups: PermissionAlwaysGroup[] | undefined,
+  scope: string,
+): { partial: string[]; base: string[] } | null {
+  if (!alwaysGroups || alwaysGroups.length === 0) return null;
+  const partial: string[] = [];
+  const base: string[] = [];
+  for (const group of alwaysGroups) {
+    if (group.partial && group.partial !== scope && !partial.includes(group.partial)) {
+      partial.push(group.partial);
+    }
+    if (group.base && group.base !== scope && !base.includes(group.base)) {
+      base.push(group.base);
+    }
+  }
+  if (partial.length === 0) return null;
+  return { partial, base };
+}
+
+/**
+ * 把 `always` 候选 + previewAction/scope 归成**固定三档**授权范围：
+ * - full：完整命令（最窄，恒可用）
+ * - partial：中间档（同子命令）
+ * - base：最宽档（同类指令）
+ *
+ * **三档始终返回**，没有候选的档用 `unavailable: true` 标记而不是从数组里删掉：
+ * 用户看到的是「本来有这三档，但这条命令只允许最窄那档」，而不是三个一模一样的
+ * 卡片，也不是「选项莫名消失了」。
+ *
+ * 缺档时 `pattern` 仍填 `scope`（保持结构稳定，提交侧不会用到它——UI 不允许选中）；
+ * 真正的宽度差异只由 `unavailable` 表达。
  */
 export function categorizeAlwaysPatterns(
   previewAction: string | undefined,
   scope: string,
   always: string[] | undefined,
+  alwaysGroups?: PermissionAlwaysGroup[],
 ): AlwaysScopeLevel[] {
   const fullCommand = scope;
+  const unavailableReason = describeScopeLevelsUnavailable({ scope, always });
+
+  // 逐段分组优先：多语句命令每一段各有自己的 partial/base，档位对应整组 pattern。
+  // 没有分组信息（旧网关 / 非 bash / 含命令替换）时继续走下面的扁平推导。
+  const grouped = collectGroupedPatterns(alwaysGroups, fullCommand);
+  if (grouped) {
+    const partialPatterns = grouped.partial;
+    // base 与 partial 完全相同（例如单段 `cd /a` 两档都是 `cd *`）时没有更宽的含义，
+    // 标成不可用而不是渲染成两张一模一样的卡片。
+    const baseSharesPartial =
+      grouped.base.length === partialPatterns.length &&
+      grouped.base.every((pattern) => partialPatterns.includes(pattern));
+    const basePatterns = baseSharesPartial ? [] : grouped.base;
+
+    return [
+      {
+        label: '仅本次指令',
+        description: '只覆盖当前命令，不会扩大到其它参数或子命令。',
+        pattern: fullCommand,
+        category: 'full',
+      },
+      {
+        label: '同子命令',
+        description:
+          partialPatterns.length > 1
+            ? `每条语句各放宽一步（共 ${partialPatterns.length} 条）。`
+            : '覆盖网关提供的相同子命令模式。',
+        pattern: partialPatterns[0]!,
+        ...(partialPatterns.length > 1 ? { patterns: partialPatterns } : {}),
+        category: 'partial',
+      },
+      {
+        label: '同类指令',
+        description:
+          basePatterns.length === 0
+            ? '这条命令没有更宽的同类范围（每段都只有命令名本身）。'
+            : basePatterns.length > 1
+              ? `每条语句各放宽到命令名（共 ${basePatterns.length} 条）。`
+              : '覆盖网关提供的同类指令模式。',
+        pattern: basePatterns[0] ?? fullCommand,
+        ...(basePatterns.length > 1 ? { patterns: basePatterns } : {}),
+        category: 'base',
+        ...(basePatterns.length === 0 ? { unavailable: true as const } : {}),
+      },
+    ];
+  }
+
   const seenPatterns = new Set<string>([fullCommand]);
   const uniqueAlways: string[] = [];
   const alwaysCandidates = resolveAlwaysCandidates(previewAction, scope, always);
@@ -285,8 +463,6 @@ export function categorizeAlwaysPatterns(
 
   const hasPartialPattern = uniqueAlways.length >= 1;
   const hasBasePattern = uniqueAlways.length >= 2;
-  const partialPattern = hasPartialPattern ? uniqueAlways[0]! : fullCommand;
-  const basePattern = hasBasePattern ? uniqueAlways[uniqueAlways.length - 1]! : fullCommand;
 
   return [
     {
@@ -297,39 +473,114 @@ export function categorizeAlwaysPatterns(
     },
     {
       label: '同子命令',
-      description: hasPartialPattern
-        ? '覆盖网关提供的相同子命令模式。'
-        : '当前没有可用的同子命令规则，选择后仍只覆盖当前命令。',
-      pattern: partialPattern,
+      description: hasPartialPattern ? '覆盖网关提供的相同子命令模式。' : unavailableReason,
+      pattern: hasPartialPattern ? uniqueAlways[0]! : fullCommand,
       category: 'partial',
+      ...(hasPartialPattern ? {} : { unavailable: true as const }),
     },
     {
       label: '同类指令',
-      description: hasBasePattern
-        ? '覆盖网关提供的同类指令模式。'
-        : '当前没有可用的同类指令规则，选择后仍只覆盖当前命令。',
-      pattern: basePattern,
+      description: hasBasePattern ? '覆盖网关提供的同类指令模式。' : unavailableReason,
+      pattern: hasBasePattern ? uniqueAlways[uniqueAlways.length - 1]! : fullCommand,
       category: 'base',
+      ...(hasBasePattern ? {} : { unavailable: true as const }),
     },
   ];
 }
 
 /**
+ * 权限弹窗里「无法放宽授权」的原因文案。
+ *
+ * 只在 `categorizeAlwaysPatterns` 返回单档（= 只有完整命令一种合法宽度）时展示：
+ * 不解释原因的话，用户会以为提取算法坏了，而不是「这条命令按策略只允许一种范围」。
+ *
+ * **措辞不可退回「每次执行都要单独批准」**：含命令替换的命令走 `exactOnly`
+ * （`permission-approval-match.ts`），但 `row.scope === scope` 的精确匹配是**先命中**
+ * 的，`resolveAlwaysPatterns` 也不会丢弃 `pattern === scope`。因此「永久允许」
+ * 会把这条完整命令存进 `permission_grants`，**一字不差的同一条命令下次直接放行**。
+ * 说成「每次都要重批」是事实错误，会把用户导向「点了也没用」的错误结论。
+ */
+export function describeScopeLevelsUnavailable(input: {
+  scope: string;
+  always: string[] | undefined;
+}): string {
+  const tail = '只能按完整命令授权：相同命令会直接放行，命令有改动则重新询问。';
+  if (containsCommandSubstitution(input.scope)) {
+    return `含命令替换（$() / 反引号），${tail}`;
+  }
+  if (containsShellStatementSeparator(input.scope)) {
+    return `含多条语句 / 管道（&&、||、;、|），${tail}`;
+  }
+  if (!input.always || input.always.length === 0) {
+    return '当前没有可放宽的授权范围，只能按这一条命令授权。';
+  }
+  return '当前没有更宽的可用授权范围，只能按这一条命令授权。';
+}
+
+/**
+ * 只保留**可用**档位（剔除 `unavailable` 标记项）。
+ *
+ * 三档结构是为「让用户看出这条命令本来有哪几个宽度」而保留的，但那条信息只该
+ * 出现在完整弹窗（`PermissionPrompt` 用置灰卡片解释原因）。任何**紧凑 / 批量**
+ * 视觉列表（通知中心、内联快捷条、右栏审批区）都必须先过本函数，理由有两条，
+ * 且都会造成可见的错误：
+ *
+ * 1. 不可用档的 `pattern` 按契约填的是 `scope`，与 full 档**完全相同**。这些
+ *    列表的选中判定普遍是 `selectedCategory === level.category ||
+ *    selectedScopePattern === level.pattern`（pattern 那条是为了跨请求恢复选择
+ *    对象时仍能高亮），于是只要当前选中的是 full 档，不可用档也会一起高亮。
+ * 2. 它们渲染出来就是可点按钮，点下去提交的 pattern 与「仅本次指令」一模一样
+ *    —— 用户以为放宽了范围，实际静默降级成单命令授权。
+ */
+export function selectAvailableScopeLevels(levels: AlwaysScopeLevel[]): AlwaysScopeLevel[] {
+  return levels.filter((level) => level.unavailable !== true);
+}
+
+/**
+ * 默认选中档位下标：**最宽的有效档**（跳过 pattern 与 scope 完全相同的档）。
+ *
+ * 三档都等于 scope 时（网关没有任何更宽候选）退回第一档——此时选哪一档结果
+ * 都一样，但至少不会让人误以为默认已放宽。UI 的初始选中与
+ * `resolveAlwaysScopeSelection` 共用本函数，避免两处默认口径分叉。
+ */
+function resolveWidestEffectiveLevelIndex(levels: AlwaysScopeLevel[], scope: string): number {
+  for (let index = levels.length - 1; index >= 0; index -= 1) {
+    const level = levels[index];
+    // 不可用档与「本身等于 scope」的档都不能当默认：前者不可选，后者不是放宽。
+    if (!level || level.unavailable === true) continue;
+    if (level.pattern !== scope) return index;
+  }
+  return 0;
+}
+
+/**
  * Effective "always" scope level: the user-picked category when present,
- * otherwise the broadest level (last). Single implementation shared by all
- * permission surfaces so the default selection cannot drift between them.
+ * otherwise the **widest effective** level (skipping levels that still equal
+ * `scope`). Single implementation shared by all permission surfaces so the
+ * default selection cannot drift between them.
+ *
+ * 默认不能简单取 `levels[levels.length - 1]`：`categorizeAlwaysPatterns` 在
+ * 网关没有任何更宽候选时会返回三档全等于 `scope`，此时「最宽档」并不是放宽，
+ * 只是同一串命令换个名字。
  */
 export function resolveAlwaysScopeSelection(
   previewAction: string | undefined,
   scope: string,
   always: string[] | undefined,
   selectedCategory?: AlwaysScopeLevel['category'],
-): { levels: AlwaysScopeLevel[]; selectedLevel: AlwaysScopeLevel | undefined } {
-  const levels = categorizeAlwaysPatterns(previewAction, scope, always);
+  alwaysGroups?: PermissionAlwaysGroup[],
+): {
+  levels: AlwaysScopeLevel[];
+  availableLevels: AlwaysScopeLevel[];
+  selectedLevel: AlwaysScopeLevel | undefined;
+} {
+  const levels = categorizeAlwaysPatterns(previewAction, scope, always, alwaysGroups);
   const selectedLevel =
     (selectedCategory ? levels.find((level) => level.category === selectedCategory) : undefined) ??
-    levels[levels.length - 1];
-  return { levels, selectedLevel };
+    levels[resolveWidestEffectiveLevelIndex(levels, scope)];
+  // `levels` 保留完整三档（完整弹窗要展示置灰说明位）；
+  // 紧凑列表直接消费 `availableLevels`，别再各自过滤——漏一处就是静默降级按钮。
+  return { levels, availableLevels: selectAvailableScopeLevels(levels), selectedLevel };
 }
 
 export interface PermissionPromptProps {
@@ -345,6 +596,14 @@ export interface PermissionPromptProps {
    * user understands the widening effect of picking session/permanent.
    */
   always?: string[];
+  /**
+   * 网关下发的**逐段**候选（仅 bash 类工具有）。
+   *
+   * 多语句命令（`cd /a && dotnet build b`）的 `always` 是整组扁平聚合，无法看出
+   * 「哪条 pattern 对应哪一段」；本字段保留分组，三档才能按「每段各放宽一步」渲染。
+   * 缺省时回退到 `always` 的扁平推导，与非 bash 工具行为一致。
+   */
+  alwaysGroups?: PermissionAlwaysGroup[];
   pendingDecision?: PermissionDecision | null;
   errorMessage?: string;
   onDecide: (
@@ -394,6 +653,7 @@ export function PermissionPrompt({
   riskLevel,
   previewAction,
   always,
+  alwaysGroups,
   pendingDecision = null,
   errorMessage,
   onDecide,
@@ -410,9 +670,34 @@ export function PermissionPrompt({
   const isSubmitting = activeDecision !== null;
 
   // Categorize always patterns into selectable scope levels
-  const scopeLevels = categorizeAlwaysPatterns(previewAction, scope, always);
-  const [selectedLevelIndex, setSelectedLevelIndex] = useState(scopeLevels.length - 1);
+  const scopeLevels = categorizeAlwaysPatterns(previewAction, scope, always, alwaysGroups);
+  // 初始选中「最宽的有效档」，与 `resolveAlwaysScopeSelection` 同一口径——
+  // 两处默认值一旦分叉，弹窗里高亮的档位与实际提交的 alwaysOverride 就会不一致。
+  const [selectedLevelIndex, setSelectedLevelIndex] = useState(() =>
+    resolveWidestEffectiveLevelIndex(scopeLevels, scope),
+  );
   const selectedScopeLevel = scopeLevels[selectedLevelIndex] ?? scopeLevels[scopeLevels.length - 1];
+
+  // 无任何更宽可用档（只有完整命令）时，按钮 hint 里的「同类命令」不成立：
+  // 实际作用域就是**完全相同的这一条命令**（`exactOnly` 仍允许 `row.scope === scope`
+  // 精确命中）。不改的话，用户会以为「本会话允许」能覆盖别的 curl 参数组合。
+  const hasWiderAvailable = scopeLevels.some(
+    (level) => level.category !== 'full' && level.unavailable !== true,
+  );
+  const effectiveDecisionOptions = hasWiderAvailable
+    ? decisionOptions
+    : decisionOptions.map((option) => {
+        if (option.decision === 'session') {
+          return { ...option, hint: '本会话内再遇到完全相同的这条命令时自动放行。' };
+        }
+        if (option.decision === 'permanent') {
+          return {
+            ...option,
+            hint: '写入工作区配置；后续会话遇到完全相同的这条命令时自动放行。',
+          };
+        }
+        return option;
+      });
 
   const containerRef = useRef<HTMLDivElement | null>(null);
 
@@ -610,89 +895,119 @@ export function PermissionPrompt({
         </code>
       </PromptSection>
 
-      {scopeLevels.length > 1 && (
-        <PromptSection label={'审批范围（选择后\u201c本会话/永久允许\u201d将覆盖该模式）'}>
-          <div
-            style={{
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 4,
-              borderRadius: 8,
-              overflow: 'hidden',
-            }}
-          >
-            {scopeLevels.map((level, index) => {
-              const isSelected = index === selectedLevelIndex;
-              return (
-                <button
-                  key={level.category}
-                  type="button"
-                  disabled={isSubmitting}
-                  onClick={() => {
-                    setSelectedLevelIndex(index);
-                    onScopeLevelChange?.(level);
-                  }}
+      <PromptSection label={'审批范围（选择后\u201c本会话/永久允许\u201d将覆盖该模式）'}>
+        <div
+          style={{
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 4,
+            borderRadius: 8,
+            overflow: 'hidden',
+          }}
+        >
+          {scopeLevels.map((level, index) => {
+            const isUnavailable = level.unavailable === true;
+            // 不可用档既不参与高亮也不可点：它是「这条命令没有这个宽度」的说明位。
+            // 若允许它被选中，提交上去的 pattern 与「仅本次」完全相同，等于静默降级。
+            const isSelected = !isUnavailable && index === selectedLevelIndex;
+            const isDisabled = isSubmitting || isUnavailable;
+            return (
+              <button
+                key={level.category}
+                type="button"
+                disabled={isDisabled}
+                aria-disabled={isDisabled}
+                onClick={() => {
+                  if (isUnavailable) return;
+                  setSelectedLevelIndex(index);
+                  onScopeLevelChange?.(level);
+                }}
+                style={{
+                  appearance: 'none',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 2,
+                  padding: '8px 10px',
+                  borderRadius: 6,
+                  border: isSelected
+                    ? '1px solid var(--border-default, hsla(215, 18%, 50%, 0.12))'
+                    : '1px solid rgba(148,163,184,0.15)',
+                  background: isSelected ? 'var(--bg-raised)' : 'var(--bg-overlay)',
+                  boxShadow: isSelected ? 'var(--shadow-md)' : 'none',
+                  cursor: isDisabled ? 'not-allowed' : 'pointer',
+                  opacity: isUnavailable ? 0.5 : isSubmitting ? 0.7 : 1,
+                  textAlign: 'left',
+                  transition:
+                    'border-color 120ms ease, background 120ms ease, box-shadow 120ms ease',
+                }}
+              >
+                <span
                   style={{
-                    appearance: 'none',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: 2,
-                    padding: '8px 10px',
-                    borderRadius: 6,
-                    border: isSelected
-                      ? '1px solid var(--border-default, hsla(215, 18%, 50%, 0.12))'
-                      : '1px solid rgba(148,163,184,0.15)',
-                    background: isSelected ? 'var(--bg-raised)' : 'var(--bg-overlay)',
-                    boxShadow: isSelected ? 'var(--shadow-md)' : 'none',
-                    cursor: isSubmitting ? 'not-allowed' : 'pointer',
-                    opacity: isSubmitting ? 0.7 : 1,
-                    textAlign: 'left',
-                    transition:
-                      'border-color 120ms ease, background 120ms ease, box-shadow 120ms ease',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 6,
+                    fontSize: 10,
+                    fontWeight: 700,
+                    color: isSelected ? 'var(--accent)' : 'var(--fg-muted)',
+                    letterSpacing: 0.3,
                   }}
                 >
-                  <span
-                    style={{
-                      fontSize: 10,
-                      fontWeight: 700,
-                      color: isSelected ? 'var(--accent)' : 'var(--fg-muted)',
-                      letterSpacing: 0.3,
-                    }}
-                  >
-                    {level.label}
-                  </span>
-                  <span
-                    style={{
-                      fontSize: 11,
-                      color: 'var(--fg-muted)',
-                      lineHeight: 1.45,
-                    }}
-                  >
-                    {level.description}
-                  </span>
-                  <code
-                    style={{
-                      display: 'block',
-                      fontFamily: 'var(--font-mono, monospace)',
-                      fontSize: 11,
-                      color: isSelected ? 'var(--accent)' : 'var(--fg-muted)',
-                      wordBreak: 'break-all',
-                      whiteSpace: 'pre-wrap',
-                      lineHeight: 1.4,
-                      maxHeight: 60,
-                      overflowY: 'auto',
-                      scrollbarWidth: 'thin',
-                      scrollbarColor: 'rgba(148,163,184,0.25) transparent',
-                    }}
-                  >
-                    {level.pattern}
-                  </code>
-                </button>
-              );
-            })}
-          </div>
-        </PromptSection>
-      )}
+                  {level.label}
+                  {isUnavailable ? (
+                    <span
+                      style={{
+                        fontWeight: 600,
+                        fontSize: 9,
+                        padding: '1px 5px',
+                        borderRadius: 999,
+                        background: 'color-mix(in srgb, var(--fg-muted) 12%, transparent)',
+                        color: 'var(--fg-muted)',
+                        letterSpacing: 0,
+                      }}
+                    >
+                      不可用
+                    </span>
+                  ) : null}
+                </span>
+                <span
+                  style={{
+                    fontSize: 11,
+                    color: 'var(--fg-muted)',
+                    lineHeight: 1.45,
+                  }}
+                >
+                  {level.description}
+                </span>
+                <code
+                  style={{
+                    display: 'block',
+                    fontFamily: 'var(--font-mono, monospace)',
+                    fontSize: 11,
+                    color: isSelected ? 'var(--accent)' : 'var(--fg-muted)',
+                    wordBreak: 'break-all',
+                    whiteSpace: 'pre-wrap',
+                    lineHeight: 1.4,
+                    maxHeight: 60,
+                    overflowY: 'auto',
+                    scrollbarWidth: 'thin',
+                    scrollbarColor: 'rgba(148,163,184,0.25) transparent',
+                  }}
+                >
+                  {isUnavailable
+                    ? '—'
+                    : level.patterns && level.patterns.length > 1
+                      ? level.patterns.map((pattern) => (
+                          <span key={pattern} style={{ display: 'block' }}>
+                            {pattern}
+                          </span>
+                        ))
+                      : level.pattern}
+                </code>
+              </button>
+            );
+          })}
+        </div>
+      </PromptSection>
 
       {(isSubmitting || errorMessage) && (
         <div
@@ -718,7 +1033,7 @@ export function PermissionPrompt({
       )}
 
       <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 2 }}>
-        {decisionOptions.map((option) => {
+        {effectiveDecisionOptions.map((option) => {
           const isActive = pendingDecision === option.decision;
           const isPrimary = option.tone === 'primary';
           return (

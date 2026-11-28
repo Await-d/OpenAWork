@@ -90,7 +90,6 @@ export function areStronglyIdenticalMessages(left: ChatMessage, right: ChatMessa
   ) {
     return true;
   }
-
   return false;
 }
 
@@ -111,6 +110,11 @@ export function areLogicalMessageDuplicates(left: ChatMessage, right: ChatMessag
  * text ID, reasoning ID). Used to detect equivalent messages across different
  * message IDs — e.g. the client and server may assign different message IDs
  * to the same logical turn.
+ *
+ * tool 分片这一项是可靠的：它的 `id` 两侧同源，都是上游 `toolCallId`
+ * （实时 `upsertStreamingToolSegment`、快照 `partsFromAssistantTrace` /
+ * `partsFromOrderedAssistantContent`）。`text` / `reasoning` 分片的 id 绑消息 id，
+ * 跨消息必然不同，因此这里实际生效的只有 tool 分片。
  */
 export function hasOverlappingPartIds(
   a: ChatMessagePart[] | undefined,

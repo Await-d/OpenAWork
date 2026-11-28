@@ -202,7 +202,14 @@ export function useLayoutShared(
   const navigateToHome = uiState.navigateToHome;
   const pinnedSessions = uiState.pinnedSessions;
   const togglePinSession = uiState.togglePinSession;
-  const isPinned = uiState.isPinned;
+  // 不能直接取 `uiState.isPinned`：它是 store 创建时定义一次的闭包，引用**永不变化**。
+  // 而 `SessionSidebarSessionRow` 是按 props 浅比较的 memo 组件——函数引用不变就会
+  // bail out，即使本 hook 重渲染了，行上的置顶图标也不会更新。
+  // 现场表现：「置顶后立刻排到前面（排序读的是数组），但图标要刷新页面才出现」。
+  const isPinned = useMemo(() => {
+    const pinned = new Set(pinnedSessions);
+    return (sessionId: string) => pinned.has(sessionId);
+  }, [pinnedSessions]);
 
   const navigate = useNavigate();
   const location = useLocation();

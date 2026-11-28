@@ -39,6 +39,7 @@ import {
   type SessionTerminalView,
   type ShellProfileOption,
 } from '../../conversation-runtime/terminals/terminals-api.js';
+import { isUserTerminal } from '../../conversation-runtime/terminals/terminal-ownership.js';
 import {
   insertTerminalIntoPane,
   moveTerminal as applyMoveTerminal,
@@ -306,7 +307,16 @@ export function QuickTerminalPanel(props: QuickTerminalPanelProps) {
             ACTIVE_STATUSES.has(t.status) ||
             (t.kind === 'foreground' && RETAINED_CLOSED_STATUSES.has(t.status)),
         )
-        .sort((a, b) => a.startedAtMs - b.startedAtMs),
+        // 用户终端在前、组内按创建时间正序（旧 → 新，新 tab 加在右侧）。
+        // 不能退回 `.sort((a, b) => a.startedAtMs - b.startedAtMs)`：那会把
+        // `useSessionTerminals` 已经分好的归属顺序重新抹平，用户终端又涣散到
+        // agent 终端中间。
+        .sort((a, b) => {
+          const aUser = isUserTerminal(a) ? 1 : 0;
+          const bUser = isUserTerminal(b) ? 1 : 0;
+          if (aUser !== bUser) return bUser - aUser;
+          return a.startedAtMs - b.startedAtMs;
+        }),
     [terminals],
   );
   /**

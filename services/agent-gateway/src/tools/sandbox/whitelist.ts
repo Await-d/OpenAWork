@@ -75,17 +75,117 @@ import {
   WORKSPACE_TOOL_NAMES,
 } from '../workspace-tools.js';
 
+interface ToolInputValidationIssue {
+  path: (string | number)[];
+  message: string;
+}
+
+/**
+ * 单条错误串最多渲染的独立分组数。数组元素成批校验失败时（例如 20 个非法元素
+ * × 3 个必填字段）会产出 60+ 条 issue，逐条拼接能把错误串撑到数 KB —— 模型
+ * 拿到的是一堵墙，反而看不出真正的问题。分组 + 上限后错误串稳定在百字节量级。
+ */
+const MAX_VALIDATION_ISSUE_GROUPS = 12;
+/** 非连续索引列表最多列出的下标个数。 */
+const MAX_LISTED_ISSUE_INDEXES = 6;
+
+const ISSUE_INDEX_PLACEHOLDER = '{i}';
+
+function normalizeIssuePathKey(issue: ToolInputValidationIssue): string {
+  return issue.path.map((segment) => (typeof segment === 'number' ? '*' : segment)).join('.');
+}
+
+function issueGroupKey(issue: ToolInputValidationIssue): string {
+  return `${normalizeIssuePathKey(issue)}\u0000${issue.message}`;
+}
+
+function numericSegments(path: (string | number)[]): number[] {
+  return path.filter((segment): segment is number => typeof segment === 'number');
+}
+
+/**
+ * 把同一字段上的一串索引压成 `9-28`（连续）或 `9,11,13`（离散）。
+ * 连续区间是模型最需要的形态：它一眼就能看出「从第 10 项开始全错」。
+ */
+function formatIssueIndexList(indexes: readonly number[]): string {
+  const first = indexes[0];
+  if (first === undefined) return '';
+  const last = indexes[indexes.length - 1] ?? first;
+  if (indexes.length === 1) return String(first);
+
+  const strictlyAscending = indexes.every((value, index) => {
+    const previous = indexes[index - 1];
+    return previous === undefined || value > previous;
+  });
+  if (strictlyAscending && last - first === indexes.length - 1) {
+    return `${first}-${last}`;
+  }
+
+  const head = indexes.slice(0, MAX_LISTED_ISSUE_INDEXES).join(',');
+  return indexes.length > MAX_LISTED_ISSUE_INDEXES ? `${head},…` : head;
+}
+
+function formatIssueLine(issue: ToolInputValidationIssue): string {
+  if (issue.path.length === 0) return issue.message;
+  return `${issue.path.join('.')}: ${issue.message}`;
+}
+
+/**
+ * 聚合并渲染 zod 校验错误。
+ *
+ * 聚合只对「路径里恰好一个数字段」的组生效（`questions.9.header` →
+ * `questions.9-28.header: Required（20 项）`）。多数字段的路径（如
+ * `questions.9.options.0.label`）合并区间会丢语义，仍逐条渲染，由总量上限兜底。
+ */
+function formatValidationIssues(issues: ReadonlyArray<ToolInputValidationIssue>): string {
+  if (issues.length === 0) return '';
+
+  const groups = new Map<string, ToolInputValidationIssue[]>();
+  for (const issue of issues) {
+    const key = issueGroupKey(issue);
+    const bucket = groups.get(key);
+    if (bucket) bucket.push(issue);
+    else groups.set(key, [issue]);
+  }
+
+  const lines: string[] = [];
+  for (const group of groups.values()) {
+    const first = group[0];
+    if (first === undefined) continue;
+
+    const indexes = numericSegments(first.path);
+    if (group.length === 1 || indexes.length !== 1) {
+      for (const issue of group) lines.push(formatIssueLine(issue));
+      continue;
+    }
+
+    const sortedIndexes = group
+      .map((issue) => numericSegments(issue.path)[0])
+      .filter((segment): segment is number => segment !== undefined)
+      .sort((left, right) => left - right);
+    const template = first.path
+      .map((segment) => (typeof segment === 'number' ? ISSUE_INDEX_PLACEHOLDER : segment))
+      .join('.');
+    lines.push(
+      `${template.replace(ISSUE_INDEX_PLACEHOLDER, formatIssueIndexList(sortedIndexes))}: ${
+        first.message
+      }（${group.length} 项）`,
+    );
+  }
+
+  if (lines.length <= MAX_VALIDATION_ISSUE_GROUPS) return lines.join('; ');
+  const kept = lines.slice(0, MAX_VALIDATION_ISSUE_GROUPS);
+  return `${kept.join('; ')}；另有 ${lines.length - MAX_VALIDATION_ISSUE_GROUPS} 条校验错误`;
+}
+
 export function formatToolInputValidationOutput(
   toolName: string,
-  issues: ReadonlyArray<{ path: (string | number)[]; message: string }>,
+  issues: ReadonlyArray<ToolInputValidationIssue>,
 ): string {
-  const details = issues
-    .map((issue) => {
-      const path = issue.path.length > 0 ? issue.path.join('.') : null;
-      return path ? `${path}: ${issue.message}` : issue.message;
-    })
-    .join('; ');
-  return `工具 "${toolName}" 参数校验失败：${details}`;
+  const details = formatValidationIssues(issues);
+  return details.length > 0
+    ? `工具 "${toolName}" 参数校验失败：${details}`
+    : `工具 "${toolName}" 参数校验失败：参数不合法`;
 }
 
 export function normalizeWorkspaceManagedRawInput(

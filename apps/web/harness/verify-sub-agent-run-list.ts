@@ -26,6 +26,11 @@ type Locator = import('playwright').Locator;
 const URL = 'http://127.0.0.1:5173/harness/sub-agent-run-list.html';
 const VIEWPORTS = [375, 768, 1280] as const;
 const HOST_HEIGHT = 360;
+// 顶部让位高度：来自 `components/conversation-runtime/views/pinned-question-bar.css` 的
+// `--chat-pinned-question-height`（本页没有定义该变量，走组件内的 34px fallback）。
+// 固定提问条是 `left:0 right:0` + z-index 19 的全宽顶部浮层，本列表 z-index 只有 10，
+// 不让位就会把表头（含折叠按钮）压住 —— 所以展开态高度是「宿主高 - 让位高」。
+const PINNED_BAR_HEIGHT = 34;
 // 折叠后高度 = 上下 padding(12+12) + 表头按钮（padding 4+6 + 徽标行高 14）≈ 48。
 // 阈值留出字体 / 缩放余量，同时足以区分「收缩了」与「没收缩」。
 const COLLAPSED_MAX_HEIGHT = 90;
@@ -63,6 +68,8 @@ async function readListState(section: Locator) {
       sectionHeight: rect.height,
       sectionWidth: rect.width,
       sectionRight: rect.right,
+      // 相对宿主（`.host`，position:relative）的偏移：必须 ≥ 固定条高度。
+      sectionTop: el.offsetTop,
     };
   });
 }
@@ -99,9 +106,14 @@ try {
       String(expandedState.listDisplay),
     );
     check(
-      `${tag} 展开时容器占满宿主高度`,
-      Math.abs(expandedState.sectionHeight - HOST_HEIGHT) <= 1,
+      `${tag} 展开时容器占满宿主剩余高度（顶部让位 ${PINNED_BAR_HEIGHT}px）`,
+      Math.abs(expandedState.sectionHeight - (HOST_HEIGHT - PINNED_BAR_HEIGHT)) <= 1,
       String(expandedState.sectionHeight),
+    );
+    check(
+      `${tag} 容器从固定提问条下方起算（表头不被压住）`,
+      expandedState.sectionTop >= PINNED_BAR_HEIGHT - 0.5,
+      String(expandedState.sectionTop),
     );
     check(
       `${tag} 展开时卡片可见`,
@@ -168,8 +180,8 @@ try {
       String(reExpandedState.expanded),
     );
     check(
-      `${tag} 再次展开容器恢复宿主高度`,
-      Math.abs(reExpandedState.sectionHeight - HOST_HEIGHT) <= 1,
+      `${tag} 再次展开容器恢复宿主剩余高度`,
+      Math.abs(reExpandedState.sectionHeight - (HOST_HEIGHT - PINNED_BAR_HEIGHT)) <= 1,
       String(reExpandedState.sectionHeight),
     );
     check(
@@ -242,11 +254,27 @@ try {
   );
 
   await reloadedToggle.click();
-  await page.waitForTimeout(200);
-  const storedCollapsed = await page.evaluate(() =>
-    window.localStorage.getItem('chat.subagentRunList.collapsed'),
+  // 折叠态已从裸 localStorage（`chat.subagentRunList.collapsed`）迁进 zustand `uiState`
+  // （键 `openAwork-ui-state`，按会话分桶，写入经 200ms 节流适配器）。断言必须跟着迁移，
+  // 否则这里永远读到 null —— 表现为「功能正常、验收红灯」的假失败。
+  await page.waitForTimeout(400);
+  const persistedCollapsedBuckets = await page.evaluate(() => {
+    const raw = window.localStorage.getItem('openAwork-ui-state');
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw) as {
+        state?: { collapsedSubagentRunListBySession?: Record<string, boolean> };
+      };
+      return parsed.state?.collapsedSubagentRunListBySession ?? {};
+    } catch {
+      return null;
+    }
+  });
+  check(
+    '展开后不留下折叠记忆（删桶键而非写 false）',
+    persistedCollapsedBuckets !== null && persistedCollapsedBuckets['__default__'] !== true,
+    JSON.stringify(persistedCollapsedBuckets),
   );
-  check('展开后写回未折叠状态', storedCollapsed === '0', String(storedCollapsed));
 } finally {
   await browser.close();
 }

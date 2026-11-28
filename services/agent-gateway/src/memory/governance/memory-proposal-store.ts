@@ -47,6 +47,21 @@ export interface CreateMemoryProposalInput {
   provenance?: MemorySourceProvenance | null;
   targetMemoryId?: string | null;
   expectedRevision?: number | null;
+  /**
+   * 产生该提议的会话。chat 页面的内联确认卡按此精确取「这次对话触发的提议」——
+   * 只按 scope 过滤会把同用户其它会话的待确认一起拉进来，用户看到的是「我没在
+   * 这个对话里说过这个」。渠道 / 维护任务 / 团队初始化没有会话，保持 null。
+   */
+  sourceSessionId?: string | null;
+  /**
+   * 落库状态，缺省 `pending`（待确认）。
+   *
+   * `deferred` = 候选池：来自非交互来源（渠道会话 / 定时任务 / 任务子会话 / 交接子会话）
+   * 的候选不主动打扰用户——不进角标、不进通知、不出现在对话内联卡里，只能由用户在设置页
+   * 主动翻看。用户在其中点「接受」时由确认路由先提拔成 `pending` 再走同一条提交路径
+   * （见 `promoteDeferredMemoryProposal`）。
+   */
+  status?: 'pending' | 'deferred';
   now?: Date;
 }
 
@@ -73,6 +88,7 @@ interface MemoryProposalRow {
   origin: string;
   confidence: number | null;
   source_json: string | null;
+  source_session_id: string | null;
   dedupe_key: string | null;
   status: string;
   multi_item: number;
@@ -139,6 +155,7 @@ function rowToProposal(row: MemoryProposalRow): MemoryProposal {
     reason: row.reason,
     origin: row.origin as MemoryProposalOrigin,
     confidence: row.confidence,
+    sourceSessionId: row.source_session_id ?? null,
     status: row.status as MemoryProposalStatus,
     createdAt: row.created_at,
     expiresAt: row.expires_at,
@@ -275,15 +292,43 @@ export function createMemoryProposal(input: CreateMemoryProposalInput): CreateMe
   const expiresAt = memoryProposalExpiry(now);
   const id = randomUUID();
   const createdAt = now.toISOString();
+  const status = input.status ?? 'pending';
 
-  // 去重表达为「唯一索引 + INSERT OR IGNORE」：只有 pending 行参与去重（部分唯一索引
-  // `idx_memory_proposals_pending_dedupe`）。冲突即说明已有同内容待确认提议，回读返回。
+  // 待确认（pending）的去重表达为「唯一索引 + INSERT OR IGNORE」：部分唯一索引
+  // `idx_memory_proposals_pending_dedupe` 只覆盖 `status = 'pending'`，冲突即说明已有同内容
+  // 待确认提议，回读返回。**pending 路径保持原样**——「候选池里已有一条、待确认里又出现同
+  // 内容」仍然允许（两者面向不同的处置路径）。
+  //
+  // 候选池（deferred）另走下面的「读后判重」：渠道会话每轮抽一次、定时任务每跑一次抽一次，
+  // 同一事实会在候选池里堆成 N 行（旧行为），而 `deferred` 不在这条唯一索引的覆盖范围内。
+  // 之所以不用「再加一条 `status = 'deferred'` 的部分唯一索引」：
+  //
+  //   1. 那是**建索引迁移**。已上线的库里 `memory_proposals` 几乎必然堆着同 `dedupe_key` 的
+  //      deferred 行（正是本 bug 的产出物），`CREATE UNIQUE INDEX` 会在迁移阶段直接失败，必须先
+  //      设计「保留哪一条、删掉其余」的回填方案，风险与收益完全不匹配；
+  //   2. 读后判重在这里没有竞态窗口：`bun:sqlite` 是同步 API、网关是单进程，读与写之间不存在
+  //      `await`，不会插进第二个调用方的同类写入。
+  //
+  // 后续可选（follow-up，非必须）：存量 deferred 行被自然消化干净后，把这段换成
+  // `deferred` 部分唯一索引 + `INSERT OR IGNORE`，语义等价且少一次读。
+  if (status === 'deferred') {
+    const existing = findOpenProposalByDedupeKey(input.userId, dedupeKey);
+    if (existing) {
+      return {
+        outcome: 'duplicate',
+        proposal: existing,
+        detail: '候选池或待确认中已有同内容提议',
+      };
+    }
+  }
+
   const changes = sqliteRunWithChanges(
     `INSERT OR IGNORE INTO memory_proposals (
        id, user_id, action, scope_type, scope_id, target_memory_id, expected_revision,
-       payload_json, payload_digest, reason, origin, confidence, source_json, dedupe_key,
+       payload_json, payload_digest, reason, origin, confidence, source_json,
+       source_session_id, dedupe_key,
        status, multi_item, created_at, expires_at, revision, notified_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, 1, NULL)`,
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 1, NULL)`,
     [
       id,
       input.userId,
@@ -298,7 +343,9 @@ export function createMemoryProposal(input: CreateMemoryProposalInput): CreateMe
       input.origin,
       input.confidence ?? null,
       input.provenance ? JSON.stringify(input.provenance) : null,
+      input.sourceSessionId ?? null,
       dedupeKey,
+      status,
       createdAt,
       expiresAt,
     ],
@@ -330,6 +377,28 @@ function findPendingProposalByDedupeKey(
   return row ? rowToProposal(row) : undefined;
 }
 
+/**
+ * 找「仍未处置」的同内容提议（`pending` 或 `deferred`）。
+ *
+ * 只给候选池（`deferred`）的创建路径用：两者对用户是同一件事的两种呈现——`pending` 是
+ * 「已摆到待确认里等你点」，`deferred` 是「先收着，你想看再看」。任一存在就说明这份内容
+ * 已经有一行在库里，再落一行同样是重复。**方向刻意不对称**：`pending` 的创建路径仍只与
+ * `pending` 相撞（部分唯一索引的语义），所以「候选池里已有一条、用户主动抽取又建一条待
+ * 确认」依然允许——那是用户显式动作，不该被静默吞掉。
+ */
+function findOpenProposalByDedupeKey(
+  userId: string,
+  dedupeKey: string,
+): MemoryProposal | undefined {
+  const row = sqliteGet<MemoryProposalRow>(
+    `SELECT * FROM memory_proposals
+     WHERE user_id = ? AND dedupe_key = ? AND status IN ('pending', 'deferred')
+     ORDER BY created_at DESC LIMIT 1`,
+    [userId, dedupeKey],
+  );
+  return row ? rowToProposal(row) : undefined;
+}
+
 export function getMemoryProposal(userId: string, proposalId: string): MemoryProposal | undefined {
   const row = sqliteGet<MemoryProposalRow>(
     'SELECT * FROM memory_proposals WHERE id = ? AND user_id = ? LIMIT 1',
@@ -338,11 +407,54 @@ export function getMemoryProposal(userId: string, proposalId: string): MemoryPro
   return row ? rowToProposal(row) : undefined;
 }
 
+/**
+ * 把候选池里的提议提拔为待确认（`deferred` → `pending`）。
+ *
+ * 用途只有一处：用户**主动**在设置页的候选池里点接受 / 拒绝时，先把它挪进待确认，再由
+ * 同一条提交路径消费。这样提交器（`commitMemoryProposal` / `rejectMemoryProposal`）的
+ * 「只消费 pending」不变量完全不用放宽——候选池的「不打扰」与提交器的「只认 pending」
+ * 两个约束因此可以同时成立。
+ *
+ * **提拔即续期**（与状态翻转在同一条 UPDATE 里）：候选池按设计就是**长期留存**的数据
+ *（`expireStaleMemoryProposals` 刻意不碰 `deferred`，见其注释），用户可能隔很久才回来确认。
+ * 若只翻状态不续期，`expires_at` 仍是创建时的 7 天 TTL，紧接着的授权门
+ * `canConfirmMemoryProposal` 会以「已过期」回 403——而那一行此时**已经被改成 `pending`**：
+ * 用户凭空得到一条自己没申请过的待确认（从候选池消失、又冒到「待确认」里），且点不动。
+ * 语义上提拔就等于「此刻重新发起一次确认」，因此续期到 `now + TTL`，而不是把过期说成无权。
+ *
+ * `UPDATE OR IGNORE`：提拔可能撞上部分唯一索引 `idx_memory_proposals_pending_dedupe`
+ * （待确认里已存在同 `dedupe_key` 的行）。撞索引时整条 UPDATE 被跳过、本行保持 `deferred`
+ * 且不抛错（`expires_at` 也不会被改），函数返回 `null`，由调用方回 409 让用户去「待确认」
+ * 里处理那条已有的。
+ */
+export function promoteDeferredMemoryProposal(
+  userId: string,
+  proposalId: string,
+  now: Date = new Date(),
+): MemoryProposal | null {
+  // 续期与翻转必须原子：分两步会留下「已 pending、却仍是旧 expires_at」的中间态，正好落进
+  // 上面那个 403 陷阱。
+  const expiresAt = memoryProposalExpiry(now);
+  sqliteRunWithChanges(
+    `UPDATE OR IGNORE memory_proposals SET status = 'pending', expires_at = ?
+     WHERE id = ? AND user_id = ? AND status = 'deferred'`,
+    [expiresAt, proposalId, userId],
+  );
+  // 回读在 UPDATE 之后：授权门要判的就是**提拔后**这一行（pending + 新 expires_at）。
+  const current = getMemoryProposal(userId, proposalId);
+  if (!current || current.status === 'deferred') {
+    return null;
+  }
+  return current;
+}
+
 export function listMemoryProposals(
   userId: string,
   filter?: {
     status?: readonly MemoryProposalStatus[];
     scope?: MemoryScope;
+    /** 只取「由该会话触发」的提议（chat 内联确认卡）。 */
+    sessionId?: string;
     limit?: number;
     offset?: number;
   },
@@ -357,6 +469,10 @@ export function listMemoryProposals(
     conditions.push('scope_type = ?', 'scope_id = ?');
     params.push(filter.scope.type, filter.scope.id);
   }
+  if (filter?.sessionId) {
+    conditions.push('source_session_id = ?');
+    params.push(filter.sessionId);
+  }
   const limit = filter?.limit ?? 100;
   const offset = filter?.offset ?? 0;
   const rows = sqliteAll<MemoryProposalRow>(
@@ -366,13 +482,23 @@ export function listMemoryProposals(
   return rows.map(rowToProposal);
 }
 
-/** 待确认提议数（用于界面上「N 条待确认」角标与通知节流）。 */
-export function countPendingMemoryProposals(userId: string): number {
+/**
+ * 按状态统计提议数（`user_id` + `status` 两个条件，与 `listMemoryProposals` 同一口径）。
+ *
+ * 之所以泛化而不是各写一份 SQL：设置页的页签角标与「已显示 N / 共 M 条」必须与列表的
+ * 过滤条件完全一致，两处各写一份 `WHERE` 是最容易悄悄走偏的地方。
+ */
+export function countMemoryProposalsByStatus(userId: string, status: MemoryProposalStatus): number {
   const row = sqliteGet<{ count: number }>(
-    "SELECT COUNT(*) AS count FROM memory_proposals WHERE user_id = ? AND status = 'pending'",
-    [userId],
+    'SELECT COUNT(*) AS count FROM memory_proposals WHERE user_id = ? AND status = ?',
+    [userId, status],
   );
   return row?.count ?? 0;
+}
+
+/** 待确认提议数（用于界面上「N 条待确认」角标与通知节流）。 */
+export function countPendingMemoryProposals(userId: string): number {
+  return countMemoryProposalsByStatus(userId, 'pending');
 }
 
 /**

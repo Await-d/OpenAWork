@@ -6,10 +6,6 @@ import {
   isSourceManagedSessionMetadata,
 } from '../../../utils/session/session-metadata.js';
 import type { WorkspaceSessionTreeNode } from '../../../utils/session/session-grouping.js';
-import {
-  formatSessionTime,
-  formatSessionTimeTitle,
-} from '../../../utils/session/format-session-time.js';
 import { useUIStateStore } from '../../../stores/ui/uiState.js';
 import { InlineEditor } from '@openAwork/shared-ui';
 import { highlightMatch } from './highlight-match.js';
@@ -306,8 +302,7 @@ export function SessionSidebarSessionRow({
         sessionId={session.id}
         title={session.title ?? '未命名'}
         density="compact"
-        timeLabel={formatSessionTime(session.updated_at)}
-        timeTitle={formatSessionTimeTitle(session.updated_at)}
+        timeValue={session.updated_at}
         active={isActive}
         hovered={isHovered}
         icon={iconNode}

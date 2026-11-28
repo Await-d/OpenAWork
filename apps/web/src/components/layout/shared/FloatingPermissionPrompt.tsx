@@ -11,7 +11,7 @@
 
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { useNavigate, useLocation } from 'react-router';
-import { PermissionPrompt } from '@openAwork/shared-ui';
+import { PermissionPrompt, resolveScopeLevelPatterns } from '@openAwork/shared-ui';
 import type { AlwaysScopeLevel, PermissionDecision } from '@openAwork/shared-ui';
 import { createPermissionsClient, createSessionsClient } from '@openAwork/web-client';
 import type { NotificationRecord } from '@openAwork/web-client';
@@ -362,7 +362,11 @@ export function FloatingPermissionPrompt({ onPendingChange }: FloatingPermission
         run: async () => {
           await replyPermissionRequest({
             ...(decision !== 'once' && decision !== 'reject'
-              ? { alwaysOverride: scopeLevel ? [scopeLevel.pattern] : alwaysOverride }
+              ? {
+                  alwaysOverride: scopeLevel
+                    ? resolveScopeLevelPatterns(scopeLevel)
+                    : alwaysOverride,
+                }
               : {}),
             decision,
             requestId,
@@ -402,6 +406,7 @@ export function FloatingPermissionPrompt({ onPendingChange }: FloatingPermission
       riskLevel={pendingPermission.riskLevel}
       previewAction={pendingPermission.previewAction}
       always={pendingPermission.always}
+      alwaysGroups={pendingPermission.alwaysGroups}
       pendingDecision={replyPendingDecision}
       errorMessage={replyError ?? undefined}
       onDecide={(

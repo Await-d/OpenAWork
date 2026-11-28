@@ -4,7 +4,7 @@
  *
  * 覆盖：
  * 1. trimMessagesFromSource：本地截断到源消息之前
- * 2. truncateSessionMessagesInPlace：缺 token 时返回空数组、有 token 时调用网关
+ * 2. truncateSessionMessagesInPlace：缺 token 时返回空结果、有 token 时调用网关
  * 3. handleRetryInCurrentSession：缺 retryPrompt / sessionId / token 时安全返回
  * 4. handleRetryInCurrentSession：本地命中源消息时用本地截断 + 调 sendMessage + 清空 retryPrompt
  * 5. handleEditResendInCurrentSession：截断 + sendMessage（带 editedInputParts）
@@ -92,7 +92,7 @@ describe('useChatRetryAndEdit — 工具回调', () => {
     ]);
   });
 
-  it('truncateSessionMessagesInPlace 缺 token 时返回空数组且不发请求', async () => {
+  it('truncateSessionMessagesInPlace 缺 token 时返回空结果且不发请求', async () => {
     const fetchMock = vi.fn();
     vi.stubGlobal('fetch', fetchMock);
 
@@ -102,7 +102,7 @@ describe('useChatRetryAndEdit — 工具回调', () => {
     await act(async () => {
       out = await result.current.truncateSessionMessagesInPlace(SESSION_ID, 'm1');
     });
-    expect(out).toEqual([]);
+    expect(out).toEqual({ messages: [], rollback: null });
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
@@ -224,6 +224,107 @@ describe('useChatRetryAndEdit — handleRetryInCurrentSession', () => {
       actionButton.click();
     });
     expect(onOpenFileChangesPanel).toHaveBeenCalledTimes(1);
+  });
+
+  it('空操作回执不宣称已清除：改用警示文案且不提供变更入口', async () => {
+    // 网关定位不到目标消息（前端 id 与后端不一致 / 幂等重放）时返回 applied:false，
+    // 此时一条消息都没删——继续提示「后续内容已清除」就是在骗用户。
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              messages: [],
+              rollback: {
+                sessionId: SESSION_ID,
+                cutoffMessageId: 'm3',
+                cutoffTimeMs: 0,
+                tombstoneAtMs: 0,
+                removedMessageIds: [],
+                invalidatedClientRequestIds: [],
+                affectedSessionIds: [SESSION_ID],
+                applied: false,
+              },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          ),
+      ),
+    );
+    const onOpenFileChangesPanel = vi.fn();
+    const onRollbackApplied = vi.fn();
+    const setMessages = vi.fn();
+    const sendMessage = vi.fn(async () => undefined);
+    const retryPrompt: RetryPrompt = { sourceMessageId: 'm3', text: 'retry text' };
+
+    render(<ToastContainer />);
+    const { result } = renderHook(() =>
+      useChatRetryAndEdit(
+        makeOptions({
+          retryPrompt,
+          onOpenFileChangesPanel,
+          onRollbackApplied,
+          setMessages: setMessages as never,
+          sendMessage: sendMessage as never,
+        }),
+      ),
+    );
+
+    await act(async () => {
+      await result.current.handleRetryInCurrentSession();
+    });
+
+    expect(screen.getByText('没有可回退的内容，旧回复仍保留')).toBeTruthy();
+    expect(screen.queryByText('已回退到所选消息，后续内容已清除')).toBeNull();
+    // 什么都没删 → 没有文件变更可看，不该给入口
+    expect(screen.queryByRole('button', { name: '查看文件变更' })).toBeNull();
+    // 空操作不代表任何回合被作废，不得据此清理派生展示
+    expect(onRollbackApplied).not.toHaveBeenCalled();
+    // 服务端一条都没删，本地也不得假删：否则刚提示「旧回复仍保留」，界面上却已经不见了
+    // （刷新后它又回来）。列表必须保持原样。
+    expect(setMessages).not.toHaveBeenCalled();
+    // 空操作不改变重试语义：仍然继续重发（旧回复留在原地，新回合落在末尾）。
+    expect(sendMessage).toHaveBeenCalledWith('retry text', { forcedSessionId: SESSION_ID });
+  });
+
+  it('编辑重发遇到空操作回执时同样不改动本地列表', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              messages: [],
+              rollback: {
+                sessionId: SESSION_ID,
+                cutoffMessageId: 'm3',
+                cutoffTimeMs: 0,
+                tombstoneAtMs: 0,
+                removedMessageIds: [],
+                invalidatedClientRequestIds: [],
+                affectedSessionIds: [SESSION_ID],
+                applied: false,
+              },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          ),
+      ),
+    );
+    const setMessages = vi.fn();
+    const sendMessage = vi.fn(async () => undefined);
+
+    const { result } = renderHook(() =>
+      useChatRetryAndEdit(
+        makeOptions({ setMessages: setMessages as never, sendMessage: sendMessage as never }),
+      ),
+    );
+
+    await act(async () => {
+      await result.current.handleEditResendInCurrentSession('edited text', 'm3');
+    });
+
+    expect(setMessages).not.toHaveBeenCalled();
+    expect(sendMessage).toHaveBeenCalledWith('edited text', { forcedSessionId: SESSION_ID });
   });
 
   it('截断失败时中止重发、把错误送达 UI 且不产生未处理 rejection', async () => {

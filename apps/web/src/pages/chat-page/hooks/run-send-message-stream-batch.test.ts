@@ -337,6 +337,24 @@ describe('runSendMessage stream delta batching', () => {
     expect(frames.size).toBe(0);
   });
 
+  it('流内错误沿用当前流式消息 id，避免与实时气泡并排出现两条助手消息', async () => {
+    const h = createHarness();
+    await h.start();
+    // 流式气泡在界面上由 overlay（id = currentAssistantStreamMessageIdRef）绘制，
+    // messages 里此刻还没有这一轮。错误收尾若另铸 id，overlay 仍指着旧 id，
+    // 结果就是「错误气泡 + 残留的流式气泡」两条并排（刷新后服务端只剩一条）。
+    const streamingId = h.deps.currentAssistantStreamMessageIdRef.current;
+    expect(streamingId).toBeTruthy();
+
+    h.handlers().onError?.('STREAM_ERROR', '上游中断');
+
+    const errored = h.assistants().filter((message) => message.status === 'error');
+    expect(errored).toHaveLength(1);
+    // 必须复用流式气泡的 id：merge 层靠 `activeStreamMessageId` 认领 overlay。
+    expect(errored[0]?.id).toBe(streamingId);
+    expect(errored[0]?.content).toContain('上游中断');
+  });
+
   it('flushes each round before resetting accumulators and persists the final tail', async () => {
     const h = createHarness();
     await h.start();

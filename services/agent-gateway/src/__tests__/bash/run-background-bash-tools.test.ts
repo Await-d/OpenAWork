@@ -28,6 +28,13 @@ let registry: typeof RegistryModule;
 const USER_ID = 'u-bg';
 const SESSION_ID = 's-bg';
 const OTHER_SESSION_ID = 's-bg-other';
+/**
+ * 免审批档（yolo）会话：执行层必须自己拒绝命令替换。
+ *
+ * ask 档会话不再在执行层拒绝——那里没有任何人看过这条命令，执行层拒绝会让
+ * 审批链永远走不到弹窗；现在的分工是「ask 交权限阶梯逐次确认，免审批档执行层拒绝」。
+ */
+const YOLO_SESSION_ID = 's-bg-yolo';
 
 let workdir: string;
 
@@ -43,6 +50,14 @@ function seed(): void {
   dbModule.sqliteRun(
     "INSERT OR IGNORE INTO sessions (id, user_id, title, metadata_json) VALUES (?, ?, 'other', ?)",
     [OTHER_SESSION_ID, USER_ID, JSON.stringify({ workingDirectory: workdir })],
+  );
+  dbModule.sqliteRun(
+    "INSERT OR IGNORE INTO sessions (id, user_id, title, metadata_json) VALUES (?, ?, 'yolo', ?)",
+    [
+      YOLO_SESSION_ID,
+      USER_ID,
+      JSON.stringify({ workingDirectory: workdir, permissionMode: 'yolo' }),
+    ],
   );
 }
 
@@ -111,15 +126,41 @@ describe('dispatchRunBashInBackground', () => {
     "printf '%s' $'a\\'$(printf PROBE) # '",
     "a['$(printf PROBE >&2; printf 0)']=x",
     "a['`printf PROBE >&2; printf 0`']=x",
-  ])('拒绝复杂引号内的命令替换且不登记终端：%s', async (command) => {
+  ])('免审批（yolo）会拒绝复杂引号内的命令替换且不登记终端：%s', async (command) => {
     const result = await bg.dispatchRunBashInBackground({
-      context: { sessionId: SESSION_ID, userId: USER_ID },
+      context: { sessionId: YOLO_SESSION_ID, userId: USER_ID },
       rawInput: { command, description: '验证命令替换拦截', workdir },
     });
     expect(result.ok).toBe(false);
     if (result.ok) throw new Error('expected rejection');
     expect(result.error).toMatch(/[Cc]ommand substitution/);
-    expect(backgroundTerminals()).toEqual([]);
+    // 该会话名下不得留下任何终端行；用 listing 而非只查 SESSION_ID，
+    // 以免断言写错作用域时静默通过。
+    expect(
+      registry.listSessionTerminals({
+        sessionId: YOLO_SESSION_ID,
+        userId: USER_ID,
+        includeClosed: true,
+      }),
+    ).toEqual([]);
+  });
+
+  it('ask 会社交给审批流程：执行层不再二次拦截命令替换', async () => {
+    // 生产路径上 `dispatchRunBashInBackground` 只会在权限批准之后被调用；
+    // 这里锁的是「执行层不再把命令替换当成绝对禁区」——否则 ask 档用户
+    // 永远看不到审批弹窗，只能拿到一条错误。
+    //
+    // 用 OTHER_SESSION_ID 而非 SESSION_ID：这条会真的 spawn 一个后台终端，
+    // 而本文件多处用 `backgroundTerminals()`（只查 SESSION_ID）断言「没有登记」。
+    const result = await bg.dispatchRunBashInBackground({
+      context: { sessionId: OTHER_SESSION_ID, userId: USER_ID },
+      rawInput: {
+        command: 'printf \'%s\' "$(printf PROBE)"',
+        description: '验证分档',
+        workdir,
+      },
+    });
+    expect(result.ok === false ? result.error : '').not.toMatch(/[Cc]ommand substitution/);
   });
 
   it('returns a terminalId immediately and the command exits on its own', async () => {

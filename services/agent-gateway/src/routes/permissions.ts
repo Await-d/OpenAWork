@@ -40,7 +40,10 @@ import {
   notifyChannelPermissionExpired,
   notifyChannelPermissionResumeFailure,
 } from '../channels/channel-session-notice.js';
-import { persistWorkspacePermanentPermission } from '../workspace/workspace-safety.js';
+import {
+  getSessionWorkspaceRoot,
+  persistWorkspacePermanentPermission,
+} from '../workspace/workspace-safety.js';
 import {
   appendPermissionDecisionLog,
   listPermissionDecisionLogs,
@@ -501,11 +504,19 @@ export async function permissionsRoutes(app: FastifyInstance): Promise<void> {
           // allows the UI to let users pick a narrower or broader scope.
           const category = resolvePermissionReplyCategory(permissionRequest.tool_name);
           const alwaysPatterns = resolveAlwaysPatterns(permissionRequest, body.alwaysOverride);
+          // grant 记下来源工作区，供设置页保存时按工作区对账：不记归属就会在
+          // 「在 A 工作区保存规则」时把 B 工作区的永久授权一并删掉。
+          const workspaceRoot = getSessionWorkspaceRoot(sessionId);
           for (const pattern of alwaysPatterns) {
             // Durable, user-scoped grant first: this is the source of truth for
             // cross-session permanent approval and must not depend on the
             // (best-effort) workspace config file write below.
-            upsertPermissionGrant({ userId: user.sub, toolName: category, scope: pattern });
+            upsertPermissionGrant({
+              userId: user.sub,
+              toolName: category,
+              scope: pattern,
+              workspaceRoot,
+            });
           }
         } else if (body.decision === 'session') {
           // Mirror opencode's `permission.ask reply='always'` semantics: when

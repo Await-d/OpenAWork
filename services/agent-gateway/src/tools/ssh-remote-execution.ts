@@ -34,8 +34,8 @@ import type {
 } from '@openAwork/agent-core';
 import {
   SSH_SFTP_UNAVAILABLE_MESSAGE,
-  SshSftpUnavailableError,
   createSSHToolProxy,
+  isSshSftpUnavailableError,
 } from '@openAwork/agent-core';
 import { sqliteAll, sqliteGet } from '../infra/db.js';
 import { parseSessionMetadataJson } from '../session/session-workspace-metadata.js';
@@ -341,15 +341,6 @@ export function formatSshUnavailableToolMessage(
 const SSH_SFTP_DEPENDENT_TOOLS = 'read / write / edit / multi_edit / list';
 
 /**
- * 识别「远端未启用 SFTP 子系统」。归一类型由 agent-core 打开 SFTP 通道处抛出，
- * 但注入实现 / 旧链路可能只留下裸文案，故保留与路由层一致的正则兜底。
- */
-function isSftpUnavailableError(error: unknown): boolean {
-  if (error instanceof SshSftpUnavailableError) return true;
-  return error instanceof Error && /unable to start subsystem/i.test(error.message);
-}
-
-/**
  * SFTP 能力缺失时的工具出口文案。
  *
  * 远端缺 sftp 是**不可重试**的失败，而 ssh2 只给一句英文裸串
@@ -367,7 +358,7 @@ export function formatSshSftpUnavailableToolMessage(toolName: string): string {
 
 /** 远端工具错误出口：SFTP 能力缺失换成可操作文案，其余错误原样透传（不掩盖真实故障）。 */
 function formatRemoteToolError(toolName: string, error: unknown): string {
-  if (isSftpUnavailableError(error)) return formatSshSftpUnavailableToolMessage(toolName);
+  if (isSshSftpUnavailableError(error)) return formatSshSftpUnavailableToolMessage(toolName);
   return error instanceof Error ? error.message : String(error);
 }
 
@@ -728,6 +719,16 @@ async function executeRemoteBash(
     exitCode: result.exitCode,
     kind: result.timedOut ? 'timeout' : 'exit',
     output: finalOutput,
+    // 结构化的远端标识：让前端不用解析 `<bash_metadata>` 里那句英文
+    // `[ssh] executed on ...` 就能显示「这条命令跑在哪台机器上」。
+    // metadata 里那一行仍然保留——模型需要知道自己不在本机。
+    remote: {
+      host: context.host,
+      label: formatRemoteTargetLabel(context),
+      ...(Number.isFinite(context.port) ? { port: context.port } : {}),
+      ...(context.username.length > 0 ? { username: context.username } : {}),
+      workdir,
+    },
     truncated: truncated.truncated,
   };
   return { output: execution, isError: result.exitCode !== 0 };

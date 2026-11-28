@@ -33,6 +33,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { Dispatch, SetStateAction } from 'react';
 import type { InputImageContent, RunEvent } from '@openAwork/shared';
 import type { UpstreamStreamSummary } from '@openAwork/shared';
 import {
@@ -404,7 +405,34 @@ export function useChatConversationState(
   const editorPaneRef = useRef<HTMLDivElement>(null);
 
   // ─── 消息 + 流式 ────────────────────────────────────────────────
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [messages, setMessagesState] = useState<ChatMessage[]>([]);
+  /**
+   * `messages` 的**同步真相**（不只是 React state 的镜像）。
+   *
+   * 流层的 `getMessages` 用来判定「这个 `toolCallId` 是不是已经随着某轮提交进
+   * 历史了」（`use-conversation-stream.ts` 的 `alreadyCommitted`）。该判定必须
+   * 在**同一个事件回调内**看到刚提交的轮次：`closeCurrentStreamingRoundIntoMessage`
+   * 提交后，同一轮的 `tool_result` 可能紧接着到达，而 `setMessages` 是异步提交。
+   * 若 `getMessages` 读的是渲染期闭包里的 `messages` 快照，就读不到那条消息
+   * → 误判为「历史里没有」→ 占位工具段被 push 进**下一轮**的 `streamingSegments`
+   * → 界面上表现为「上一轮的工具卡跑到了新一轮正文里」（刷新后消失，因为刷新
+   * 走服务端快照）。
+   *
+   * 因此这里以 `messagesRef` 为真相源：每次写入先同步更新 ref，再把**值**
+   * （不是 updater）交给 React。这样连续两次 `setMessages` 也基于最新值累积。
+   * 所有写入必须走本函数，禁止直接调 `setMessagesState`。
+   */
+  const messagesRef = useRef<ChatMessage[]>(messages);
+  const setMessages: Dispatch<SetStateAction<ChatMessage[]>> = useCallback((action) => {
+    const previous = messagesRef.current;
+    const next =
+      typeof action === 'function'
+        ? (action as (prev: ChatMessage[]) => ChatMessage[])(previous)
+        : action;
+    if (next === previous) return;
+    messagesRef.current = next;
+    setMessagesState(next);
+  }, []);
   const [streaming, setStreaming] = useState(false);
   const [stoppingStream, setStoppingStream] = useState(false);
   const [streamBuffer, setStreamBufferState] = useState('');
@@ -722,7 +750,9 @@ export function useChatConversationState(
       sessionId,
       requestStartedAt,
       // 让流层能判断 tool_result 是否已有历史归属（续跑时不该再插占位段）。
-      getMessages: () => messages,
+      // 必须读**同步真相** `messagesRef`：`messages` 是渲染期闭包快照，
+      // 同一个事件回调里读不到刚提交的轮次（详见 `messagesRef` 的注释）。
+      getMessages: () => messagesRef.current,
       onChatOnlyEvent: (event) => onChatOnlyEventRef.current?.(event),
       onStreamDone: () => {
         // Mirror finalized assistant message back through reload so the

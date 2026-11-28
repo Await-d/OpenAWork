@@ -3,7 +3,14 @@ import { findFirstPendingPermission } from '@openAwork/web-client';
 
 export interface SessionPendingPermissionState extends Pick<
   PendingPermissionRequest,
-  'requestId' | 'toolName' | 'scope' | 'reason' | 'riskLevel' | 'previewAction' | 'always'
+  | 'requestId'
+  | 'toolName'
+  | 'scope'
+  | 'reason'
+  | 'riskLevel'
+  | 'previewAction'
+  | 'always'
+  | 'alwaysGroups'
 > {
   targetSessionId: string;
   /** Resolved session title — filled in asynchronously after the event arrives. */
@@ -26,6 +33,12 @@ export function toSessionPendingPermissionStateFromRequest(
     targetSessionId: request.sessionId,
     toolName: request.toolName,
     ...(request.always && request.always.length > 0 ? { always: request.always } : {}),
+    // 逐段分组必须跟随传递：弹窗靠它把多语句命令的「同子命令 / 同类指令」两档
+    // 渲染成「每段各放宽一步」的整组 pattern。丢了它就退回扇平候选，
+    // 多语句命令会因此只能按完整命令授权（详见 categorizeAlwaysPatterns）。
+    ...(request.alwaysGroups && request.alwaysGroups.length > 0
+      ? { alwaysGroups: request.alwaysGroups }
+      : {}),
   };
 }
 

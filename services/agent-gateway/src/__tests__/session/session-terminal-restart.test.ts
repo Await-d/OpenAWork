@@ -164,6 +164,42 @@ describe('restartPersistentTerminal', () => {
     expect(result.error).toBe('terminal_running');
   });
 
+  /**
+   * 后端能力（`backend` / `interactive`）是**进程**属性，而重启换的就是进程。
+   * 历史行可能是旧运行时（Node / 管道后端）留下的 `interactive:false`，重启后若不
+   * 刷新元数据，路由层 `toPublicTerminal` 会继续回报降级 —— 前端的降级提示条与
+   * 「一键修复」入口就永远消不掉（现场：终端明明已经是真 PTY，界面一直说不能用）。
+   */
+  it('重启必须刷新后端能力元数据（历史 pipe 行救回后不再谎报降级）', () => {
+    const terminalId = spawn();
+    exitLatest(0);
+    dbModule.sqliteRun('UPDATE session_terminals SET metadata_json = ? WHERE terminal_id = ?', [
+      JSON.stringify({
+        persistent: true,
+        source: 'user',
+        shell: '/bin/bash',
+        backend: 'pipe',
+        interactive: false,
+      }),
+      terminalId,
+    ]);
+    expect(registry.getTerminal(terminalId, USER_ID)?.metadata['interactive']).toBe(false);
+
+    const result = persistent.restartPersistentTerminal({
+      sessionId: SESSION_ID,
+      userId: USER_ID,
+      terminalId,
+    });
+
+    expect(result.ok).toBe(true);
+    // 假进程的 backend 是 'pty'：元数据必须跟着新进程走。
+    expect(result.terminal?.metadata['backend']).toBe('pty');
+    expect(result.terminal?.metadata['interactive']).toBe(true);
+    // 其余元数据不得被重启冲掉。
+    expect(result.terminal?.metadata['source']).toBe('user');
+    expect(result.terminal?.metadata['transport']).toBe('local');
+  });
+
   it('非持久终端（agent 一次性命令）拒绝重启', () => {
     const record = registry.registerTerminal({
       sessionId: SESSION_ID,

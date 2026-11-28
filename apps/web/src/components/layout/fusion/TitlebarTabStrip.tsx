@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
@@ -68,7 +69,14 @@ export function TitlebarTabStrip({ theme, onToggleTheme }: TitlebarTabStripProps
   const addSessionTab = useUIStateStore((s) => s.addSessionTab);
   const navigateToHome = useUIStateStore((s) => s.navigateToHome);
   const updateTabTitle = useUIStateStore((s) => s.updateTabTitle);
-  const isPinned = useUIStateStore((s) => s.isPinned);
+  // 订阅数组而不是 store 上的 `isPinned`：后者是固定引用的闭包，selector 结果
+  // 永远不变（Zustand 按 Object.is 比较），置顶后不会重渲染——标签上的图钉要
+  // 刷新页面才出现。
+  const pinnedSessions = useUIStateStore((s) => s.pinnedSessions);
+  const isPinned = useMemo(() => {
+    const pinned = new Set(pinnedSessions);
+    return (sessionId: string) => pinned.has(sessionId);
+  }, [pinnedSessions]);
   const togglePinSession = useUIStateStore((s) => s.togglePinSession);
   const closedSessionTabIds = useUIStateStore((s) => s.closedSessionTabIds);
   const clearClosedSessionTabIds = useUIStateStore((s) => s.clearClosedSessionTabIds);

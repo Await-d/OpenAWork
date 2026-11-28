@@ -354,11 +354,13 @@ export default function SettingsSectionScreen() {
             : stats && typeof stats['count'] === 'number'
               ? stats['count']
               : list.length;
-        const autoWrite =
+        // 该行展示的是「候选提取是否开启」（settings.autoExtract / enabled 的组合），
+        // 与「自动写入记忆」无关：记忆写入全部走待确认提议，没有自动写入路径。
+        const extractEnabled =
           settings !== null && (settings['autoExtract'] === true || settings['enabled'] === true);
 
         const statsTrailing = statsResult.ok ? `${total} 条` : '读取失败';
-        const settingsTrailing = settingsResult.ok ? (autoWrite ? '开' : '关') : '读取失败';
+        const settingsTrailing = settingsResult.ok ? (extractEnabled ? '开' : '关') : '读取失败';
         const pendingTrailing = pendingResult.ok ? `${String(pendingResult.value)} 条` : '读取失败';
 
         const recentRows: Row[] =
@@ -398,10 +400,10 @@ export default function SettingsSectionScreen() {
                 tone: statsResult.ok ? 'default' : 'danger',
               },
               {
-                title: '自动写入',
-                subtitle: '重要结论自动沉淀',
+                title: '自动提取',
+                subtitle: '只生成待确认提议，不会自动写入记忆',
                 trailing: settingsTrailing,
-                tone: settingsResult.ok ? (autoWrite ? 'success' : 'default') : 'danger',
+                tone: settingsResult.ok ? (extractEnabled ? 'success' : 'default') : 'danger',
               },
             ],
           },

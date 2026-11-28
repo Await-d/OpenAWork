@@ -1532,3 +1532,165 @@ function readInsertedChildSessionMetadata(): Record<string, unknown> | undefined
     ? (JSON.parse(metadataJson) as Record<string, unknown>)
     : undefined;
 }
+
+/**
+ * 命令替换（`$()` / 反引号）必须逐次人工审批。
+ *
+ * 回归背景：bash 的权限作用域是**字面命令串**，而「本会话允许」按 arity 推导出
+ * `echo *` 这类通配模式落库。于是 `echo $(rm -rf ~)` 会被 `echo *` 覆盖——
+ * 用户批准过「允许 echo」，实际授权了任意子命令。执行层此前靠一律拒绝兜住，
+ * 现在改为「可审批的会话强制逐次确认、只认精确 scope」，本组用例锁住两侧：
+ * 通配不得覆盖，精确批准必须仍能放行（否则批准后的续跑会自锁）。
+ */
+describe('命令替换（$() / 反引号）的权限阶梯', () => {
+  beforeEach(() => {
+    rmSync(TEST_WORKSPACE, { recursive: true, force: true });
+    mkdirSync(TEST_WORKSPACE, { recursive: true });
+    mocks.sqliteAllMock.mockReset();
+    mocks.sqliteAllMock.mockImplementation(() => []);
+    mocks.sqliteGetMock.mockClear();
+    mocks.sqliteRunMock.mockReset();
+    mocks.roleLayer = 'executor';
+    mocks.teamParentSessionId = null;
+    mocks.handoffState = null;
+    mocks.requireBoundWorkspace = false;
+    mocks.metadataJson = JSON.stringify({ workingDirectory: TEST_WORKSPACE });
+  });
+
+  afterEach(() => {
+    vi.clearAllMocks();
+    rmSync(TEST_WORKSPACE, { recursive: true, force: true });
+  });
+
+  function bashRequest(command: string, toolCallId = 'call-dynamic-shell') {
+    return { toolCallId, toolName: 'bash', rawInput: { command } };
+  }
+
+  /** 让 `findApprovedPermission` 看到指定的批准行（只拦 permission_requests 查询）。 */
+  function mockApprovedPermissionRows(
+    rows: ReadonlyArray<{
+      id: string;
+      decision: string;
+      scope: string;
+      always_json: string | null;
+    }>,
+  ): void {
+    mocks.sqliteAllMock.mockImplementation((query: unknown) =>
+      typeof query === 'string' && query.includes('FROM permission_requests') ? rows : [],
+    );
+  }
+
+  it('ask 档位下含 $() 的命令停在待审批', async () => {
+    const state = await ensurePermissionForTool(
+      'session-dynamic-ask',
+      bashRequest('echo $(whoami)'),
+      undefined,
+    );
+
+    expect(state.kind).toBe('pending');
+    expect(permissionInsertParams()?.[2]).toBe('bash');
+    // 作用域必须是完整命令串（审批弹窗里人看到的就是它）。
+    expect(permissionInsertParams()?.[3]).toBe('echo $(whoami)');
+  });
+
+  it('反引号走同一条判定', async () => {
+    const state = await ensurePermissionForTool(
+      'session-dynamic-backtick',
+      bashRequest('echo `whoami`'),
+      undefined,
+    );
+
+    expect(state.kind).toBe('pending');
+  });
+
+  it('yolo 档位下仍停在待审批（免审批快捷分支被跳过）', async () => {
+    mocks.metadataJson = JSON.stringify({
+      permissionMode: 'yolo',
+      workingDirectory: TEST_WORKSPACE,
+    });
+
+    const state = await ensurePermissionForTool(
+      'session-dynamic-yolo',
+      bashRequest('echo $(whoami)'),
+      undefined,
+    );
+
+    expect(state.kind).toBe('pending');
+  });
+
+  it('yolo 档位下普通命令仍免审批（对照组：只收窄动态求值）', async () => {
+    mocks.metadataJson = JSON.stringify({
+      permissionMode: 'yolo',
+      workingDirectory: TEST_WORKSPACE,
+    });
+
+    const state = await ensurePermissionForTool(
+      'session-plain-yolo',
+      bashRequest('echo hi', 'call-plain-yolo'),
+      undefined,
+    );
+
+    expect(state.kind).toBe('not_needed');
+  });
+
+  it('后台 team 成员含 $() 的命令仍停在待审批', async () => {
+    mocks.requireBoundWorkspace = true;
+    mocks.roleLayer = 'executor';
+    mocks.teamParentSessionId = 'team-parent';
+    mocks.handoffState = 'running';
+
+    const state = await ensurePermissionForTool(
+      'session-dynamic-team-bg',
+      bashRequest('echo $(whoami)'),
+      undefined,
+    );
+
+    expect(state.kind).toBe('pending');
+  });
+
+  it('已保存的 arity 通配批准（echo *）不覆盖 echo $(...)', async () => {
+    mockApprovedPermissionRows([
+      {
+        id: 'perm-wildcard',
+        decision: 'session',
+        scope: 'echo *',
+        always_json: JSON.stringify(['echo *']),
+      },
+    ]);
+
+    const dynamic = await ensurePermissionForTool(
+      'session-dynamic-wildcard',
+      bashRequest('echo $(rm -rf /tmp/never)'),
+      undefined,
+    );
+    expect(dynamic.kind).toBe('pending');
+
+    // 对照组：同一条批准对普通命令仍然生效。证明被跳过的是「动态求值命令」，
+    // 而不是整条批准失效——否则用户会突然对所有 echo 重新弹窗。
+    const plain = await ensurePermissionForTool(
+      'session-dynamic-wildcard',
+      bashRequest('echo hi', 'call-plain-wildcard'),
+      undefined,
+    );
+    expect(plain.kind).toBe('approved');
+    expect(plain.kind === 'approved' ? plain.decision : null).toBe('session');
+  });
+
+  it('精确 scope 的 once 批准仍能放行（批准后的续跑不得自锁）', async () => {
+    // `/permissions` 批准 → `replayBlockedToolCalls` 会重新走一遍沙箱与权限阶梯。
+    // 那一刻能命中的只有「scope 与这条命令逐字相等」的 once 行；若它也一起被
+    // 排除，批准过的命令会再次落 pending，形成点了没反应的死循环。
+    mockApprovedPermissionRows([
+      { id: 'perm-exact', decision: 'once', scope: 'echo $(whoami)', always_json: '[]' },
+    ]);
+
+    const state = await ensurePermissionForTool(
+      'session-dynamic-once',
+      bashRequest('echo $(whoami)'),
+      undefined,
+    );
+
+    expect(state.kind).toBe('approved');
+    expect(state.kind === 'approved' ? state.decision : null).toBe('once');
+  });
+});

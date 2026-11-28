@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { tokens } from '../tokens.js';
 import { UnifiedCodeDiff } from './UnifiedCodeDiff.js';
 

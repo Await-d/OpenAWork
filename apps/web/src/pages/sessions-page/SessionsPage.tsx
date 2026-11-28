@@ -18,7 +18,6 @@ import {
   isWorkspaceGroupCollapsed,
   listWorkspaceIdentitiesFromSessions,
   UNBOUND_WORKSPACE_GROUP_KEY,
-  UNBOUND_WORKSPACE_LABEL,
 } from '../../utils/session/session-grouping.js';
 import { subscribeSessionListRefresh } from '../../utils/session/session-list-events.js';
 import { resolveNewSessionWorkspace } from '../../utils/session/new-session-workspace.js';
@@ -30,6 +29,10 @@ import WorkspacePickerModal from '../../components/common/modal/WorkspacePickerM
 import { buildWorkspacePickerDataSource } from '../../components/common/modal/workspace-picker-data-source.js';
 import WorkspaceGroupMenu from '../../components/layout/workspace/WorkspaceGroupMenu.js';
 import { WorkspaceDeleteConfirmDialog } from '../../components/layout/workspace/WorkspaceDeleteConfirmDialog.js';
+import {
+  deleteWorkspaceGroupSessions,
+  formatWorkspaceGroupDeletionNotice,
+} from '../../components/layout/workspace/workspace-group-deletion.js';
 import { WorkspaceRenameDialog } from '../../components/layout/workspace/WorkspaceRenameDialog.js';
 import { readWorkspaceAlias } from '../../utils/workspace-alias.js';
 import { renameWorkspaceDisplay } from '../../hooks/workspace/useWorkspaceAlias.js';
@@ -466,40 +469,21 @@ export default function SessionsPage() {
           });
         },
         run: async () => {
-          const sessionCount = sessionIds.length;
-          let successCount = 0;
-          let failedCount = 0;
-          for (const sessionId of sessionIds) {
-            const deleted = await deleteSession(sessionId, { suppressToast: true });
-            if (deleted) {
-              successCount += 1;
-            } else {
-              failedCount += 1;
-            }
-          }
-
-          if (failedCount === 0) {
-            if (workspacePath) {
-              removeSavedWorkspace({ workspacePath, sshConnectionId });
-            }
-            toast(
-              sessionCount > 0
-                ? workspacePath === null
-                  ? `已删除${UNBOUND_WORKSPACE_LABEL}中的 ${successCount} 个会话`
-                  : `已删除工作区「${workspaceLabel}」及 ${successCount} 个会话`
-                : `已移除工作区「${workspaceLabel}」`,
-              'success',
-            );
-            return;
-          }
-
-          toast(
-            workspacePath === null
-              ? `${UNBOUND_WORKSPACE_LABEL}删除未完成：已删除 ${successCount} 个会话，${failedCount} 个失败。`
-              : `工作区「${workspaceLabel}」删除未完成：已删除 ${successCount} 个会话，${failedCount} 个失败，工作区未移除。`,
-            'warning',
-            4200,
+          // 循环与文案统一走共享实现（侧栏 / 融合侧栏 / 本页三条入口必须同口径）。
+          const outcome = await deleteWorkspaceGroupSessions({ sessionIds }, (sessionId) =>
+            deleteSession(sessionId, { suppressToast: true }),
           );
+
+          // 部分失败时**不摘工作区**：会话还在，摘掉只会留下一个删不干净的孤儿分组。
+          if (outcome.failedCount === 0 && workspacePath) {
+            removeSavedWorkspace({ workspacePath, sshConnectionId });
+          }
+
+          const notice = formatWorkspaceGroupDeletionNotice(
+            { groupKey, sessionIds, sshConnectionId, workspaceLabel, workspacePath },
+            outcome,
+          );
+          toast(notice.message, notice.tone, notice.durationMs);
         },
       });
     },

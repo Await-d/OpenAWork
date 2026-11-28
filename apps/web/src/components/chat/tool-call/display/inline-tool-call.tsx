@@ -109,16 +109,15 @@ export function InlineToolCall({
     [visualState, output, isError],
   );
 
-  // Todo-family tools (todowrite/subtodowrite/todoread/subtodoread) all
-  // resolve to the same checklist: write echoes input back as
-  // metadata.todos, read returns metadata.todos directly. Rendering
-  // both `参数` (input.todos) and `输出` (metadata.todos) showed the
-  // identical list twice with two heavy uppercase labels — the layout
-  // the user flagged as ugly. Collapse them into a single panel here.
-  // Prefer output (post-execution authoritative) and fall back to
-  // input.todos so an in-flight write still renders before the output
-  // streams in. Returning null lets a malformed call fall through to
-  // the generic params/output render.
+  // 待办族（todowrite / subtodowrite / todoread / subtodoread）都解析成同一份清单：
+  // 写操作把入参回显成 `metadata.todos`，读操作直接返回 `metadata.todos`。若同时渲染
+  // `参数`（`input.todos`）与 `输出`（`metadata.todos`），同一批待办会带两个粗重的大写
+  // 标签上下叠两遍。所以整组**只渲染一份**清单，且必须是这里唯一的分支——
+  // 渲染层已用 `isTodoFamily ? … : 通用参数/输出` 结构收口，`null` 也不再回落到通用
+  // 渲染（那正是「两份清单」的来源）。
+  //
+  // 取数优先级：输出（执行后的权威结果）→ 入参（流式进行中的写操作，输出还没回来）。
+  // 两者都认不出时返回 `null`，由渲染层显示「暂无可展示的待办项」。
   const isTodoFamily =
     normalized === 'todowrite' ||
     normalized === 'subtodowrite' ||
@@ -193,8 +192,15 @@ export function InlineToolCall({
       {showOutputPanel && (
         <ToolCardExpansionProvider>
           <div className="tool-call-inline-output" data-embedded={embedded ? 'true' : undefined}>
-            {isTodoFamily && todoFamilyTodos !== null ? (
-              todoFamilyTodos.length === 0 ? (
+            {isTodoFamily ? (
+              todoFamilyTodos === null ? (
+                // 认不出 todos 数组（畸形入参 / 输出形状不符）：抽屉里**只留提示**。
+                //
+                // 回退到通用的「参数 + 输出」会渲染出第二份清单（参数区 `input.todos`
+                // 一份、输出区 `metadata.todos` 一份），同一批待办上下叠两次；而这道
+                // 抽屉里唯一想表达的就是「这批待办长什么样」，认不出时如实说更好。
+                <div className="tool-call-inline-empty">（暂无可展示的待办项）</div>
+              ) : todoFamilyTodos.length === 0 ? (
                 <div className="tool-call-inline-empty">（暂无待办项）</div>
               ) : (
                 <TodoListPreview todos={todoFamilyTodos} />

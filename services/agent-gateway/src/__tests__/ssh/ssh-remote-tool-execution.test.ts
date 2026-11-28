@@ -98,6 +98,27 @@ describe('executeSshRemoteTool：远端未启用 sftp 子系统', () => {
     expect(String(result?.output)).toContain('远端服务器未启用 SFTP 子系统');
   });
 
+  // 回归（2026-11-27 排障包）：sshd 已配置 Subsystem，但 sftp-server 起不来时
+  // ssh2 给的是 `Received exit code 127 while establishing SFTP session`。
+  // 同一根因的第二种形态，旧判定只认 `unable to start subsystem` → 模型拿到英文裸串。
+  it('exit code 127 形态（sftp-server 起不来）同样给出可操作提示', async () => {
+    const result = await runTool(
+      'read',
+      { path: '/etc/hosts' },
+      createSftpFailingProxy(
+        Object.assign(new Error('Received exit code 127 while establishing SFTP session'), {
+          code: 127,
+        }),
+      ),
+    );
+
+    expect(result?.isError).toBe(true);
+    const output = String(result?.output);
+    expect(output).toContain('远端服务器未启用 SFTP 子系统');
+    expect(output).toContain('改用 bash');
+    expect(output).not.toContain('Received exit code 127');
+  });
+
   it('其它远端错误原样透传，不掩盖真实故障', async () => {
     const result = await runTool(
       'read',

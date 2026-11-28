@@ -271,6 +271,23 @@ export function useWorkspace(sessionId: string | null) {
     ? (activeSessionWorkspace.sshConnectionId ?? null)
     : retainedSshConnectionId;
 
+  /**
+   * 是否把「当前会话的 SSH 身份」下发给工作区读取端点。
+   *
+   * 只有当会话确实绑了 SSH、且当前浏览根不是本地工作区时才下发。反例
+   * （2026-11-27 排障包）：会话绑了 SSH，但侧栏展示的是本地工作区，
+   * `fetchFile` / `fetchTree` 仍无条件带 `sessionId` → 网关按远端解析 → 把本地
+   * 绝对路径当远端路径去开 SFTP（远端 `baseDir === '/'` 时还能通过根校验），
+   * 于是同一个连接上 40+ 次 `/workspace/file` 500。
+   *
+   * 判据刻意保守：`resolvedWorkingDirectory` 为空时（会话刚打开、store 尚未水合）
+   * 照常下发。SSH 会话在这个窗口里丢掉身份会读到**网关本机的同名文件**，
+   * 那是比「多一次明确报错」严重得多的数据正确性问题。
+   */
+  const sendsSessionSshIdentity = !(
+    resolvedSshConnectionId === null && resolvedWorkingDirectory !== null
+  );
+
   // 严格匹配当前会话：切会话瞬间旧会话的默认工作区立即失效（不闪旧目录）。
   const fallbackWorkspacePath =
     sessionId !== null && fallbackWorkspaceState?.sessionId === sessionId
@@ -497,7 +514,9 @@ export function useWorkspace(sessionId: string | null) {
         ...(readOptions?.workspaceRoot === undefined && resolvedWorkingDirectory
           ? { workspaceRoot: resolvedWorkingDirectory }
           : {}),
-        ...(readOptions?.sessionId === undefined && sessionId ? { sessionId } : {}),
+        ...(readOptions?.sessionId === undefined && sessionId && sendsSessionSshIdentity
+          ? { sessionId }
+          : {}),
         ...(readOptions?.sshConnectionId === undefined &&
         !sessionId &&
         retainedSshConnectionId &&
@@ -510,7 +529,14 @@ export function useWorkspace(sessionId: string | null) {
       }
       return result.nodes;
     },
-    [accessToken, resolvedWorkingDirectory, retainedSshConnectionId, sessionId, workspaceClient],
+    [
+      accessToken,
+      resolvedWorkingDirectory,
+      retainedSshConnectionId,
+      sendsSessionSshIdentity,
+      sessionId,
+      workspaceClient,
+    ],
   );
 
   const searchFileIndex = useCallback(
@@ -545,9 +571,10 @@ export function useWorkspace(sessionId: string | null) {
     async (path: string): Promise<{ content: string; truncated: boolean }> => {
       const result = await workspaceClient.readFileResult(accessToken ?? '', path, {
         workspaceRoot: resolvedWorkingDirectory ?? undefined,
-        // 身份映射：已有会话传 sessionId，草稿态退而传 sshConnectionId；两者
-        // 都无则为纯本地读取。未绑定 SSH 的会话仍由网关回退本地逻辑。
-        ...(sessionId ? { sessionId } : {}),
+        // 身份映射：已有会话传 sessionId（仅限确实走 SSH 的会话，见
+        // sendsSessionSshIdentity），草稿态退而传 sshConnectionId；两者都无则为
+        // 纯本地读取。未绑定 SSH 的会话仍由网关回退本地逻辑。
+        ...(sessionId && sendsSessionSshIdentity ? { sessionId } : {}),
         ...(!sessionId && retainedSshConnectionId
           ? { sshConnectionId: retainedSshConnectionId }
           : {}),
@@ -560,7 +587,14 @@ export function useWorkspace(sessionId: string | null) {
         truncated: result.file.truncated ?? false,
       };
     },
-    [accessToken, resolvedWorkingDirectory, retainedSshConnectionId, sessionId, workspaceClient],
+    [
+      accessToken,
+      resolvedWorkingDirectory,
+      retainedSshConnectionId,
+      sendsSessionSshIdentity,
+      sessionId,
+      workspaceClient,
+    ],
   );
 
   const searchFiles = useCallback(

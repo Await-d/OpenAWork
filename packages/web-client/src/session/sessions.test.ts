@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { createSessionsClient } from './sessions.js';
 import { HttpError } from './sessions.js';
+import { isNoopRollbackReceipt } from './sessions.js';
 
 const originalFetch = globalThis.fetch;
 
@@ -571,6 +572,41 @@ describe('createSessionsClient.truncateMessages 回执解析', () => {
     const result = await client.truncateMessages('token-1', 'session-1', 'msg-1');
 
     expect(result.rollback?.applied).toBe(true);
+  });
+});
+
+describe('isNoopRollbackReceipt 空操作判定', () => {
+  function receipt(overrides: Record<string, unknown>) {
+    return {
+      sessionId: 'session-1',
+      cutoffMessageId: 'msg-1',
+      cutoffTimeMs: 0,
+      tombstoneAtMs: 0,
+      removedMessageIds: [] as string[],
+      invalidatedClientRequestIds: [] as string[],
+      affectedSessionIds: ['session-1'],
+      ...overrides,
+    };
+  }
+
+  it('applied === false 判为空操作', () => {
+    expect(isNoopRollbackReceipt(receipt({ applied: false }))).toBe(true);
+  });
+
+  it('有删除（removedMessageIds 非空）判为真实回退', () => {
+    expect(isNoopRollbackReceipt(receipt({ removedMessageIds: ['msg-1'] }))).toBe(false);
+  });
+
+  it('旧网关缺 applied 且两个归因数组均为空 → 按空操作处理', () => {
+    expect(isNoopRollbackReceipt(receipt({}))).toBe(true);
+  });
+
+  it('applied === true 优先于空数组判定', () => {
+    expect(isNoopRollbackReceipt(receipt({ applied: true }))).toBe(false);
+  });
+
+  it('回执为 null（更旧的网关）时不得断言为空操作', () => {
+    expect(isNoopRollbackReceipt(null)).toBe(false);
   });
 });
 

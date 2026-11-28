@@ -29,6 +29,20 @@ describe('classifySshPreviewError：远端未启用 SFTP 子系统', () => {
     expect(classified.message).toContain('远端服务器未启用 SFTP 子系统');
   });
 
+  // 回归（2026-11-27 排障包）：sshd 已配置 Subsystem，但 sftp-server 起不来时
+  // ssh2 给的是 `Received exit code 127 while establishing SFTP session`。
+  // 同一根因的第二种形态若不识别，预览会回到 500，与 /ssh/files 再次分叉。
+  it('裸 exit code 127 文案同样 501（subsystem 已接受但 sftp-server 起不来）', () => {
+    const classified = classifySshPreviewError(
+      Object.assign(new Error('Received exit code 127 while establishing SFTP session'), {
+        code: 127,
+      }),
+    );
+
+    expect(classified.statusCode).toBe(501);
+    expect(classified.message).toContain('远端服务器未启用 SFTP 子系统');
+  });
+
   it('其它远端错误仍按既有口径分类，不误判成 501', () => {
     expect(classifySshPreviewError(new Error('no such file')).statusCode).toBe(404);
     expect(classifySshPreviewError(new Error('permission denied')).statusCode).toBe(500);

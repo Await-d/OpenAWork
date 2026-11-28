@@ -12,7 +12,7 @@
  *    so wide log lines stay readable without horizontal scroll.
  */
 
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type ReactElement } from 'react';
 import { createPortal } from 'react-dom';
 import type { SessionTerminalStatus } from '@openAwork/shared';
 import type { SessionTerminalView } from '../../conversation-runtime/terminals/terminals-api.js';
@@ -22,6 +22,7 @@ import {
   deleteSessionTerminal,
 } from '../../conversation-runtime/terminals/terminals-api.js';
 import { InteractiveTerminalView } from './InteractiveTerminalView.js';
+import { isUserTerminal } from '../../conversation-runtime/terminals/terminal-ownership.js';
 import { useHorizontalWheelScroll } from '../../../hooks/use-horizontal-wheel-scroll.js';
 import {
   TerminalListNoMatch,
@@ -531,6 +532,12 @@ export function SessionTerminalsPanel({
     respectVerticalScroll: true,
   });
   const [batchBusy, setBatchBusy] = useState(false);
+  /**
+   * Agent 终端分组的展开态：`null` = 用户还没手动切过，按「有没有我的终端」自动决定
+   * （有 → 折叠，让用户的终端占住首屏；没有 → 展开，否则面板里只剩一个空标题）。
+   * 一旦用户点过，就完全尊重用户的选择，不再自动改。
+   */
+  const [agentGroupOpenOverride, setAgentGroupOpenOverride] = useState<boolean | null>(null);
   // 同步时间需要随时间推移刷新（否则"12 秒前"会一直停在打开那一刻）。
   const [nowMs, setNowMs] = useState(() => Date.now());
 
@@ -598,6 +605,23 @@ export function SessionTerminalsPanel({
   const visibleActive = visible.filter((t) => ACTIVE_STATUSES.has(t.status));
   const visibleClosed = visible.filter((t) => !ACTIVE_STATUSES.has(t.status));
 
+  // 分组：用户自己开的终端在前且始终展开，agent 产生的终端折叠在后。
+  // 判据与 tab 条 / 排序共用 `isUserTerminal`（`terminal-ownership.ts`），
+  // 避免出现「排在第一的不是标着『我的终端』那个」这种自相矛盾。
+  const userVisible = visible.filter(isUserTerminal);
+  const agentVisible = visible.filter((t) => !isUserTerminal(t));
+  const splitByStatus = (list: readonly SessionTerminalView[]) => ({
+    active: list.filter((t) => ACTIVE_STATUSES.has(t.status)),
+    closed: list.filter((t) => !ACTIVE_STATUSES.has(t.status)),
+  });
+  const userGroups = splitByStatus(userVisible);
+  const agentGroups = splitByStatus(agentVisible);
+  /**
+   * Agent 组的实际展开态。没有「我的终端」时默认展开 —— 否则用户打开面板只看到一个
+   * 折叠标题、下面一片空白，比不分组更差。
+   */
+  const agentGroupOpen = agentGroupOpenOverride ?? userVisible.length === 0;
+
   // 批量终止：对每个 id 走同一套乐观 + 服务端确认路径，让 pendingKillIds
   // 能逐个点亮，用户能看到进度而不是一个假死的"全部终止中"。
   const handleKillAllActive = async (ids: readonly string[]): Promise<void> => {
@@ -627,6 +651,82 @@ export function SessionTerminalsPanel({
         );
       },
     });
+  };
+
+  /**
+   * 单行渲染。抽出来是因为「我的终端 / Agent 终端」两个分组要复用同一套 props 装配，
+   * 复制两份迟早漂移（例如新增一个行内动作只改了一处）。
+   *
+   * 关闭动作走 `.catch(() => undefined)` 而不是 `try/catch`：`try` 内出现 JSX 值块会让
+   * React Compiler 放弃优化整个组件（仓库既有约定，见 `runBatchTerminalActionOnce`）。
+   */
+  const renderRow = (terminal: SessionTerminalView): ReactElement => {
+    const isClosed = !ACTIVE_STATUSES.has(terminal.status);
+    if (!isClosed) {
+      return (
+        <TerminalRow
+          key={terminal.terminalId}
+          terminal={terminal}
+          pendingKill={pendingKillIds.has(terminal.terminalId)}
+          onKill={() => {
+            void onKillTerminal(terminal.terminalId);
+          }}
+          onDelete={null}
+          gatewayUrl={gatewayUrl}
+          token={token}
+          sessionId={sessionId}
+          onClose={async (terminalId) => {
+            if (!sessionId || !token) return;
+            await closeTerminal({ gatewayUrl, sessionId, terminalId, token }).catch(
+              () => undefined,
+            );
+            onReload();
+          }}
+        />
+      );
+    }
+    return (
+      <TerminalRow
+        key={terminal.terminalId}
+        terminal={terminal}
+        pendingKill={false}
+        onRestart={
+          sessionId && token && terminal.kind === 'foreground'
+            ? async () => {
+                await restartSessionTerminal({
+                  gatewayUrl,
+                  sessionId,
+                  terminalId: terminal.terminalId,
+                  token,
+                });
+                onReload();
+              }
+            : null
+        }
+        onKill={() => {
+          void onKillTerminal(terminal.terminalId);
+        }}
+        onDelete={
+          sessionId && token
+            ? async () => {
+                await deleteSessionTerminal({
+                  gatewayUrl,
+                  sessionId,
+                  terminalId: terminal.terminalId,
+                  token,
+                });
+                onReload();
+              }
+            : null
+        }
+        gatewayUrl={gatewayUrl}
+        token={token}
+        sessionId={sessionId}
+        onClose={async () => {
+          /* closed terminal — close button is hidden */
+        }}
+      />
+    );
   };
 
   // 宿主链（CachedRouteOutlet 的路由条目）带 `contain: layout style`，CSS containment
@@ -818,76 +918,72 @@ export function SessionTerminalsPanel({
             </li>
           ) : (
             <>
-              {visibleActive.map((terminal) => (
-                <TerminalRow
-                  key={terminal.terminalId}
-                  terminal={terminal}
-                  pendingKill={pendingKillIds.has(terminal.terminalId)}
-                  onKill={() => {
-                    void onKillTerminal(terminal.terminalId);
+              {/* 「我的终端」：用户自己开的常驻 shell，始终展开、排在最前。 */}
+              {userVisible.length > 0 ? (
+                <li
+                  style={{
+                    listStyle: 'none',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 6,
+                    padding: '6px 12px',
+                    background: 'var(--bg-raised)',
+                    borderTop: '1px solid var(--border-subtle)',
+                    borderBottom: '1px solid var(--border-subtle)',
+                    fontSize: 11,
+                    fontWeight: 600,
+                    color: 'var(--fg-default)',
                   }}
-                  onDelete={null}
-                  gatewayUrl={gatewayUrl}
-                  token={token}
-                  sessionId={sessionId}
-                  onClose={async (terminalId) => {
-                    if (!sessionId || !token) return;
-                    try {
-                      await closeTerminal({
-                        gatewayUrl,
-                        sessionId,
-                        terminalId,
-                        token,
-                      });
-                    } catch {
-                      /* surfaced via onReload */
-                    }
-                    onReload();
-                  }}
-                />
-              ))}
-              {visibleClosed.map((terminal) => (
-                <TerminalRow
-                  key={terminal.terminalId}
-                  terminal={terminal}
-                  pendingKill={false}
-                  onRestart={
-                    sessionId && token && terminal.kind === 'foreground'
-                      ? async () => {
-                          await restartSessionTerminal({
-                            gatewayUrl,
-                            sessionId,
-                            terminalId: terminal.terminalId,
-                            token,
-                          });
-                          onReload();
-                        }
-                      : null
-                  }
-                  onKill={() => {
-                    void onKillTerminal(terminal.terminalId);
-                  }}
-                  onDelete={
-                    sessionId && token
-                      ? async () => {
-                          await deleteSessionTerminal({
-                            gatewayUrl,
-                            sessionId,
-                            terminalId: terminal.terminalId,
-                            token,
-                          });
-                          onReload();
-                        }
-                      : null
-                  }
-                  gatewayUrl={gatewayUrl}
-                  token={token}
-                  sessionId={sessionId}
-                  onClose={async () => {
-                    /* closed terminal — close button is hidden */
-                  }}
-                />
-              ))}
+                >
+                  <span
+                    aria-hidden="true"
+                    style={{ width: 2, height: 12, borderRadius: 1, background: 'var(--accent)' }}
+                  />
+                  <span>我的终端</span>
+                  <span style={{ fontWeight: 500, color: 'var(--fg-subtle)' }}>
+                    {userVisible.length}
+                  </span>
+                </li>
+              ) : null}
+              {userGroups.active.map(renderRow)}
+              {userGroups.closed.map(renderRow)}
+              {/* 「Agent 终端」：默认折叠。一轮里可能挂十几个，全铺开会把上面那组顶出首屏。 */}
+              {agentVisible.length > 0 ? (
+                <li style={{ listStyle: 'none' }}>
+                  <button
+                    type="button"
+                    aria-expanded={agentGroupOpen}
+                    onClick={() => setAgentGroupOpenOverride(!agentGroupOpen)}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 6,
+                      width: '100%',
+                      padding: '6px 12px',
+                      border: 'none',
+                      borderTop: '1px solid var(--border-subtle)',
+                      borderBottom: '1px solid var(--border-subtle)',
+                      background: 'var(--bg-raised)',
+                      color: 'var(--fg-muted)',
+                      fontFamily: 'inherit',
+                      fontSize: 11,
+                      fontWeight: 600,
+                      textAlign: 'left',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <span aria-hidden="true" style={{ width: 10 }}>
+                      {agentGroupOpen ? '▾' : '▸'}
+                    </span>
+                    <span>Agent 终端</span>
+                    <span style={{ fontWeight: 500, color: 'var(--fg-subtle)' }}>
+                      {agentVisible.length}
+                    </span>
+                  </button>
+                </li>
+              ) : null}
+              {agentGroupOpen ? agentGroups.active.map(renderRow) : null}
+              {agentGroupOpen ? agentGroups.closed.map(renderRow) : null}
             </>
           )}
         </ul>

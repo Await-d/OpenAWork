@@ -1,5 +1,5 @@
 import { startTransition, useCallback, useRef } from 'react';
-import type { UpstreamStreamSummary, WorkflowRuntimeState } from '@openAwork/shared';
+import type { UpstreamStreamSummary } from '@openAwork/shared';
 import type {
   Session,
   SessionActiveStream,
@@ -64,12 +64,6 @@ export interface SessionSnapshotLoaderSetters {
   ) => void;
   setChildSessions: (value: Session[] | ((prev: Session[]) => Session[])) => void;
   setSessionTasks: (value: SessionTask[] | ((prev: SessionTask[]) => SessionTask[])) => void;
-  setWorkflowRuntime: (
-    value:
-      | WorkflowRuntimeState
-      | null
-      | ((prev: WorkflowRuntimeState | null) => WorkflowRuntimeState | null),
-  ) => void;
   setPendingPermissions: (
     value:
       | PendingPermissionRequest[]
@@ -178,7 +172,6 @@ export function useSessionSnapshotLoader(
     setSessionTodos,
     setChildSessions,
     setSessionTasks,
-    setWorkflowRuntime,
     setPendingPermissions,
     setPendingQuestions,
     setSessionStateStatus,
@@ -263,7 +256,6 @@ export function useSessionSnapshotLoader(
       );
       setRecoveryActiveStream((previous) => preserveEqualValue(previous, status.activeStream));
       setSessionRunQueue((previous) => preserveEqualValue(previous, status.runQueue ?? null));
-      setWorkflowRuntime((previous) => preserveEqualValue(previous, status.workflowRuntime));
     },
     [
       gatewayUrl,
@@ -276,7 +268,6 @@ export function useSessionSnapshotLoader(
       setPendingPermissions,
       setPendingQuestions,
       setRecoveryActiveStream,
-      setWorkflowRuntime,
     ],
   );
 
@@ -448,9 +439,6 @@ export function useSessionSnapshotLoader(
         // 会话切换前会先 `setChildSessions([])`），故实际不可观测。
         setChildSessions((previous) => mergeChildSessions(previous, recovery.children));
         setSessionTasks((previous) => mergeSessionTasks(previous, recovery.tasks));
-        setWorkflowRuntime((previous) =>
-          preserveEqualValue(previous, prepared.session.workflowRuntime ?? null),
-        );
         setPendingPermissions((previous) =>
           preserveEqualList(previous, prepared.pendingPermissions),
         );
@@ -480,7 +468,6 @@ export function useSessionSnapshotLoader(
       setSessionTodos,
       setChildSessions,
       setSessionTasks,
-      setWorkflowRuntime,
       setPendingPermissions,
       setPendingQuestions,
       setSessionStateStatus,

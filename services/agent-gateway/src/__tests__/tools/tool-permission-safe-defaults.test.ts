@@ -1,4 +1,5 @@
 import type { ToolCallRequest } from '@openAwork/agent-core';
+import type { PermissionAlwaysGroup } from '@openAwork/shared';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PermissionRule } from '../../permission/permission-rules.js';
 import type * as PermissionRulesModule from '../../permission/permission-rules.js';
@@ -36,8 +37,34 @@ vi.mock('../../permission/permission-rules.js', async (importOriginal) => ({
 vi.mock('../../permission/permission-grants-store.js', () => ({
   findMatchingPermissionGrant: () => null,
 }));
+/**
+ * 只覆盖真正被这条链路调用到的导出。
+ *
+ * **为什么不用 `importOriginal` 展开真实模块**（那是更"正确"的写法）：
+ * 展开会把 `permission-contract.ts` 的整条依赖链拉进来
+ * （`permission-approval-match.ts → tool-definitions.ts → workspace-tools.js`），
+ * 而本文件对 `workspace-tools.js` 只 mock 了 `resolveWorkspaceReviewFilePath`
+ * 一个导出 —— 于是立刻变成 `No "listTool" export is defined`。逐个补全那条链
+ * 是无底洞，不值得。
+ *
+ * **代价（必须知道）**：`permission-contract.ts` 未来新增一个被
+ * `permission-ladder.ts` 用到的导出时，这里要同步补一条，否则整组用例会以
+ * `No "xxx" export is defined` 炸掉 —— 报错点在权限阶梯深处，看起来像业务
+ * 缺陷。这是"冻结 mock"的固有成本。
+ */
 vi.mock('../../permission/permission-contract.js', () => ({
   resolvePermissionRequestTimeoutMs: () => null,
+  /** 纯函数，与 `permission-contract.ts` 的 `encodePermissionAlwaysPayload` 逐字对应。 */
+  encodePermissionAlwaysPayload: (input: {
+    always: string[];
+    alwaysGroups?: PermissionAlwaysGroup[];
+  }): string | null => {
+    if (input.always.length === 0) return null;
+    if (!input.alwaysGroups || input.alwaysGroups.length === 0) {
+      return JSON.stringify(input.always);
+    }
+    return JSON.stringify({ flat: input.always, groups: input.alwaysGroups });
+  },
 }));
 vi.mock('../../tools/sandbox/whitelist.js', async () => {
   const { PERMISSION_CATEGORIES } = await import('@openAwork/agent-core');

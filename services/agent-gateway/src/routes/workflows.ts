@@ -17,6 +17,12 @@ import * as agentCore from '@openAwork/agent-core';
 import { resolveAuxiliaryLlmConfig } from '../provider/auxiliary-llm-config.js';
 import type { ResolvedAuxiliaryLlmConfig } from '../provider/auxiliary-llm-config.js';
 import { requestWorkflowLlmCompletion } from './workflow-llm.js';
+import { isWorkflowLlmTimeoutError } from './workflow-llm-errors.js';
+import {
+  createWorkflowAiDeadline,
+  WORKFLOW_AI_REQUEST_BUDGET_MS,
+  type WorkflowAiDeadline,
+} from './workflow-ai-deadline.js';
 import { assignTeamModels, pickAnalysisModels } from '../team/team-model-assignment.js';
 import { logGatewayWarn } from '../infra/gateway-logger.js';
 
@@ -28,6 +34,47 @@ function isErrorInstance<T extends Error>(
   constructor: ErrorConstructor<T> | undefined,
 ): error is T {
   return typeof constructor === 'function' && error instanceof constructor;
+}
+
+type WorkflowStepLike = { fail: (message?: string) => void };
+
+/**
+ * AI 生成类路由被中断的判定：超时与客户端断开都不能报成「上游模型暂时不可用」。
+ *
+ * `deadline` 先看客户端断开再判超时：两者都会 abort 同一个 signal，
+ * 只按 `timedOut()` 判定会把「用户关掉弹窗」说成「模型超时」。
+ */
+function classifyWorkflowAiInterruption(
+  deadline: WorkflowAiDeadline,
+  error: unknown,
+): 'client_closed' | 'timeout' | null {
+  if (deadline.abortedByClient()) {
+    return 'client_closed';
+  }
+  if (deadline.timedOut() || isWorkflowLlmTimeoutError(error)) {
+    return 'timeout';
+  }
+  return null;
+}
+
+/**
+ * 超时统一走 504 `upstream_timeout`。
+ *
+ * 不复用 502 `upstream_unavailable`：那条文案是「上游模型暂时不可用」，用户会去查
+ * provider 配置与余额，而真实原因只是这次生成超过了等待上限。`retryable: true`
+ * 让前端把重试入口亮出来（composer 的优化错误只在 retryable 时渲染「重试」）。
+ */
+function sendWorkflowAiTimeout(
+  reply: FastifyReply,
+  step: WorkflowStepLike,
+  actionLabel: string,
+): FastifyReply {
+  step.fail(`${actionLabel} timeout`);
+  return reply.status(504).send({
+    code: 'upstream_timeout',
+    error: `${actionLabel}超时：模型在 ${Math.round(WORKFLOW_AI_REQUEST_BUDGET_MS / 1000)} 秒内没有返回结果，请稍后重试。`,
+    retryable: true,
+  });
 }
 
 const agentCoreRecord = agentCore as Record<string, unknown>;
@@ -431,6 +478,7 @@ export async function workflowRoutes(app: FastifyInstance): Promise<void> {
         });
       }
       const PromptOptimizerImplCtor = PromptOptimizerImpl;
+      const deadline = createWorkflowAiDeadline(reply);
 
       const optimizer = new PromptOptimizerImplCtor(async (prompt: string) => {
         return requestWorkflowLlmCompletion({
@@ -442,6 +490,8 @@ export async function workflowRoutes(app: FastifyInstance): Promise<void> {
           ...(llmConfig.openaiFastMode === true ? { openaiFastMode: true } : {}),
           prompt,
           temperature: 0.7,
+          signal: deadline.signal,
+          timeoutMs: deadline.remainingMs(),
         });
       });
 
@@ -453,6 +503,16 @@ export async function workflowRoutes(app: FastifyInstance): Promise<void> {
         });
         return reply.send(result);
       } catch (err) {
+        const interruption = classifyWorkflowAiInterruption(deadline, err);
+        if (interruption === 'client_closed') {
+          step.fail('prompt optimizer client disconnected');
+          reply.hijack();
+          return reply;
+        }
+        if (interruption === 'timeout') {
+          return sendWorkflowAiTimeout(reply, step, '优化提示词');
+        }
+
         if (isErrorInstance(err, PromptOptimizerUpstreamError)) {
           step.fail('prompt optimizer upstream unavailable');
           return reply.status(502).send({
@@ -480,6 +540,8 @@ export async function workflowRoutes(app: FastifyInstance): Promise<void> {
           error: '优化提示词失败，请稍后重试。',
           retryable: true,
         });
+      } finally {
+        deadline.dispose();
       }
     },
   );
@@ -513,6 +575,7 @@ export async function workflowRoutes(app: FastifyInstance): Promise<void> {
         });
       }
       const PromptEvaluationServiceImplCtor = PromptEvaluationServiceImpl;
+      const deadline = createWorkflowAiDeadline(reply);
 
       const evaluator = new PromptEvaluationServiceImplCtor(async (prompt: string) => {
         return requestWorkflowLlmCompletion({
@@ -525,6 +588,8 @@ export async function workflowRoutes(app: FastifyInstance): Promise<void> {
           prompt,
           // 低温度让评估打分稳定、可复现。
           temperature: 0.2,
+          signal: deadline.signal,
+          timeoutMs: deadline.remainingMs(),
         });
       });
 
@@ -537,6 +602,16 @@ export async function workflowRoutes(app: FastifyInstance): Promise<void> {
         });
         return reply.send(result);
       } catch (err) {
+        const interruption = classifyWorkflowAiInterruption(deadline, err);
+        if (interruption === 'client_closed') {
+          step.fail('prompt evaluation client disconnected');
+          reply.hijack();
+          return reply;
+        }
+        if (interruption === 'timeout') {
+          return sendWorkflowAiTimeout(reply, step, '评估提示词');
+        }
+
         if (isErrorInstance(err, PromptEvaluationUpstreamError)) {
           step.fail('prompt evaluation upstream unavailable');
           return reply.status(502).send({
@@ -564,6 +639,8 @@ export async function workflowRoutes(app: FastifyInstance): Promise<void> {
           error: '评估提示词失败，请稍后重试。',
           retryable: true,
         });
+      } finally {
+        deadline.dispose();
       }
     },
   );
@@ -591,6 +668,7 @@ export async function workflowRoutes(app: FastifyInstance): Promise<void> {
         });
       }
       const TranslationWorkflowImplCtor = TranslationWorkflowImpl;
+      const deadline = createWorkflowAiDeadline(reply);
 
       const workflow = new TranslationWorkflowImplCtor(async (prompt: string) => {
         return requestWorkflowLlmCompletion({
@@ -602,12 +680,33 @@ export async function workflowRoutes(app: FastifyInstance): Promise<void> {
           ...(llmConfig.openaiFastMode === true ? { openaiFastMode: true } : {}),
           prompt,
           temperature: 0.3,
+          signal: deadline.signal,
+          timeoutMs: deadline.remainingMs(),
         });
       });
 
-      const results = await workflow.batchTranslate(body.tasks);
-      step.succeed(undefined, { tasks: results.length });
-      return reply.send({ results });
+      try {
+        const results = await workflow.batchTranslate(body.tasks);
+        step.succeed(undefined, { tasks: results.length });
+        return reply.send({ results });
+      } catch (err) {
+        const interruption = classifyWorkflowAiInterruption(deadline, err);
+        if (interruption === 'client_closed') {
+          step.fail('translation workflow client disconnected');
+          reply.hijack();
+          return reply;
+        }
+        if (interruption === 'timeout') {
+          return sendWorkflowAiTimeout(reply, step, '翻译工作流任务');
+        }
+
+        step.fail(err instanceof Error ? err.name : 'translation workflow failed');
+        return reply.status(502).send({
+          error: '翻译工作流任务失败：上游模型暂时不可用，请稍后重试。',
+        });
+      } finally {
+        deadline.dispose();
+      }
     },
   );
 
@@ -646,6 +745,7 @@ export async function workflowRoutes(app: FastifyInstance): Promise<void> {
         });
       }
 
+      const deadline = createWorkflowAiDeadline(reply);
       try {
         const callers = candidateConfigs.map(
           (cfg) => (prompt: string) =>
@@ -661,6 +761,8 @@ export async function workflowRoutes(app: FastifyInstance): Promise<void> {
               temperature: 0.2,
               // 池大 / 层多 + 推理模型会额外产出思考 token，给足输出预算避免 JSON 被截断。
               maxOutputTokens: 4096,
+              signal: deadline.signal,
+              timeoutMs: deadline.remainingMs(),
             }),
         );
         const result = await assignTeamModels(
@@ -671,6 +773,11 @@ export async function workflowRoutes(app: FastifyInstance): Promise<void> {
           },
           callers,
         );
+        // 多 provider 串行重试下面：拿到 fallback 且预算已耗尽说明「没跑出结果」，
+        // 报超时而不是静默返回规则引擎的结果（后者会让用户以为模型看过提示词）。
+        if (result.source === 'fallback' && deadline.timedOut()) {
+          return sendWorkflowAiTimeout(reply, step, '智能分配模型');
+        }
         step.succeed(undefined, {
           assignments: result.assignments.length,
           source: result.source,
@@ -681,9 +788,20 @@ export async function workflowRoutes(app: FastifyInstance): Promise<void> {
         });
         return reply.send(result);
       } catch (err) {
+        const interruption = classifyWorkflowAiInterruption(deadline, err);
+        if (interruption === 'client_closed') {
+          step.fail('assign models client disconnected');
+          reply.hijack();
+          return reply;
+        }
         const message = err instanceof Error ? err.message : String(err);
         step.fail(message);
+        if (interruption === 'timeout') {
+          return sendWorkflowAiTimeout(reply, step, '智能分配模型');
+        }
         return reply.status(500).send({ error: `智能分配模型失败：${message}` });
+      } finally {
+        deadline.dispose();
       }
     },
   );

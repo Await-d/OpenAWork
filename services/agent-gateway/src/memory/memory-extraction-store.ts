@@ -33,6 +33,13 @@ export interface UpsertExtractedMemoriesResult {
   readonly updated: number;
   /** 本条调用实际产生的待确认提议数。 */
   readonly proposed: number;
+  /**
+   * 其中落入**候选池**（`status = 'deferred'`）的条数，是 `proposed` 的子集。
+   *
+   * 非交互来源（渠道会话 / 定时任务 / 任务子会话 / 交接子会话）的候选只进候选池：
+   * 不进角标、不发通知、不出现在对话内联卡里，只有用户在设置页主动翻看时才会看到。
+   */
+  readonly deferred: number;
   /** 命中重复抑制（同作用域同内容已有 pending 提议）的候选数。 */
   readonly suppressed: number;
   /** 命中瞬时 / 临时语义被跳过（连提议都不建）的候选数。 */
@@ -52,6 +59,10 @@ export interface UpsertExtractedMemoriesResult {
  * @param scope 显式作用域（团队 / 渠道来源调用方传入）；不传则退化为 user 作用域。
  * @param origin 提议来源，缺省 `auto_extract`。
  * @param provenance 渠道来源信息，命中时作用域归入 `channel_chat`。
+ * @param sessionId 触发本轮抽取的会话；chat 内联确认卡按它精确取「这次对话产生的提议」。
+ * @param deferProposal 把提议直接落成 `deferred`（候选池）而不是 `pending`（待确认）。
+ *   由调用方按「这次抽取是否来自非交互来源」决定，缺省 `false`——拿不准时保持 pending，
+ *   错把用户期待的提议藏进候选池比多问一次难受得多。
  */
 export function upsertExtractedMemories(
   userId: string,
@@ -63,6 +74,8 @@ export function upsertExtractedMemories(
     origin?: 'auto_extract' | 'manual_extract';
     provenance?: MemorySourceProvenance | null;
     forceAsk?: boolean;
+    sessionId?: string | null;
+    deferProposal?: boolean;
   },
 ): UpsertExtractedMemoriesResult {
   const origin = options?.origin ?? 'auto_extract';
@@ -77,6 +90,7 @@ export function upsertExtractedMemories(
   let rejected = 0;
   let transient = 0;
   let proposed = 0;
+  let deferred = 0;
   let suppressed = 0;
 
   for (const candidate of candidates) {
@@ -124,6 +138,8 @@ export function upsertExtractedMemories(
         origin,
         confidence: candidate.confidence,
         provenance,
+        sourceSessionId: options?.sessionId ?? null,
+        status: options?.deferProposal === true ? 'deferred' : 'pending',
       }).outcome;
     } catch (err) {
       logGatewayWarn(
@@ -137,6 +153,10 @@ export function upsertExtractedMemories(
     switch (outcome) {
       case 'created':
         proposed += 1;
+        // 只有真的落了 deferred 行才算进候选池计数（`duplicate` / `suppressed` 都不算）。
+        if (options?.deferProposal === true) {
+          deferred += 1;
+        }
         break;
       case 'duplicate':
       case 'suppressed':
@@ -162,6 +182,7 @@ export function upsertExtractedMemories(
     created: proposed,
     updated: 0,
     proposed,
+    deferred,
     suppressed,
     transient,
     duplicates: 0,

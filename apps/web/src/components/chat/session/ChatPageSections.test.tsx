@@ -149,6 +149,40 @@ describe('renderChatMessageContentWithOptions', () => {
     expect(blocks[0]?.textContent).toContain('trace 第二段');
   });
 
+  /**
+   * 扁平 trace 没有段序信息，只能按「先执行工具、后写总结」重建。
+   *
+   * 现场缺陷：一轮 `tool_use → tool_use → text` 的收尾轮，运行中走 parts 路径
+   * （wire 顺序，正确），刷新后走 trace 路径 —— 旧实现把正文排在工具卡之前，
+   * 于是「一句话结论」被顶到工具卡上方，整块颠倒。两条路径必须同序。
+   */
+  it('trace 路径把正文排在工具卡之后（与 parts 路径同序）', () => {
+    const message: ChatMessage = {
+      id: 'assistant-tool-then-summary-trace',
+      role: 'assistant',
+      content: createAssistantTraceContent({
+        reasoningBlocks: ['跑一下格式检查。'],
+        text: '一句话结论：本轮改动没问题。',
+        toolCalls: [
+          { toolCallId: 'call_a', toolName: 'bash', input: {}, status: 'completed' },
+          { toolCallId: 'call_b', toolName: 'bash', input: {}, status: 'completed' },
+        ],
+      }),
+    };
+
+    render(<>{renderChatMessageContentWithOptions(message, { presentationMode: 'chat' })}</>);
+
+    const container = document.querySelector('.assistant-rich-content');
+    expect(container).not.toBeNull();
+    const order = [...container!.children].map((child) => child.className);
+    const toolIndex = order.findIndex((name) => name.includes('tool-call'));
+    const textIndex = order.findIndex((name) => name.includes('assistant-rich-content-body'));
+    expect(toolIndex).toBeGreaterThanOrEqual(0);
+    expect(textIndex).toBeGreaterThanOrEqual(0);
+    // 工具卡在前、总结在后
+    expect(toolIndex).toBeLessThan(textIndex);
+  });
+
   it('流式 parts 路径只在活动尾部文本段绘制一个光标', () => {
     const message: ChatMessage = {
       id: 'assistant-interleaved-parts',

@@ -24,7 +24,7 @@ function notice(overrides: Partial<SubagentNotice>): SubagentNotice {
     agent: 'explore',
     state: 'done',
     description: LONG_DESCRIPTION,
-    childSessionId: 'child-harness-1',
+    targetSessionId: 'child-harness-1',
     text: '子代理已完成 · 审计会话唤醒原语',
     createdAt: 1_700_000_000_000,
     ...overrides,
@@ -64,6 +64,30 @@ function Viewport(props: { label: string; width: number }) {
       </div>
       <div data-case="grouped">
         <SubagentNoticeRow notice={notice({ id: 'n-grouped', description: '短标签' })} grouped />
+      </div>
+      {/*
+        截断提示：网关对超长正文截断后在正文末尾追加的是**给模型看**的方括号标记
+        （含裸 UUID）。客户端已在 `parseSyntheticNotice` 剥离它，这里验证 UI 把它
+        渲染成一行系统提示 + 可点的「查看完整内容」，而不是原始日志文本。
+      */}
+      <div data-case="truncated">
+        <SubagentNoticeRow
+          notice={notice({
+            id: 'n-truncated',
+            text: '正文前段（已截断）',
+            truncated: { sessionId: 'child-harness-1' },
+          })}
+          onOpenChild={(id) => window.__noticeHarnessClicks?.push(`truncated:${id}`)}
+        />
+      </div>
+      <div data-case="truncated-readonly">
+        <SubagentNoticeRow
+          notice={notice({
+            id: 'n-truncated-readonly',
+            text: '正文前段（已截断）',
+            truncated: { sessionId: 'child-harness-1' },
+          })}
+        />
       </div>
       {/*
         主题链：外层 `.themed` 提供哨兵色值的 CSS 变量（见 html 注释）。

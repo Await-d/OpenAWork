@@ -102,7 +102,9 @@ try {
     }
 
     // 2) 长描述在真实布局下被截断（ellipsis 生效）
-    const doneRow = scope.locator('[data-case="done-long"] [data-component="subagent-notice"]');
+    // 截断样式（nowrap / ellipsis / hidden）落在**标题行**上，不是外层容器：
+    // 容器只是把标题行 + 结果卡片 + 截断提示堆起来，自身不参与文本裁剪。
+    const doneRow = scope.locator('[data-case="done-long"] [data-subagent-notice-heading="true"]');
     const truncation = await doneRow.evaluate((el) => {
       const style = getComputedStyle(el);
       return {
@@ -143,9 +145,11 @@ try {
 
     // 3) 兜底链三态语义色（页面上未定义这些变量 → 组件应落到 token 的 hex 兜底）
     for (const state of ['done', 'failed', 'cancelled'] as const) {
-      const agentSpan = scope.locator(
-        `[data-case="${state}-long"] [data-component="subagent-notice"] > span:nth-child(2)`,
-      );
+      // agent 名是行内第二个 span（首个是状态 glyph）。用后代 + nth(1) 而不是
+      // `> span:nth-child(2)`：可跳转时标题行包在 `<button>` 里，直接子选择器会失配。
+      const agentSpan = scope
+        .locator(`[data-case="${state}-long"] [data-component="subagent-notice"] span`)
+        .nth(1);
       const computed = await agentSpan.evaluate((el) => getComputedStyle(el).color);
       check(
         `[${width}] 兜底链 ${state} 语义色`,
@@ -156,9 +160,9 @@ try {
 
     // 3b) 主题链三态语义色（`.themed` 提供哨兵变量 → 组件应跟随变量而非兜底）
     for (const state of ['done', 'failed', 'cancelled'] as const) {
-      const agentSpan = scope.locator(
-        `[data-case="themed-${state}"] [data-component="subagent-notice"] > span:nth-child(2)`,
-      );
+      const agentSpan = scope
+        .locator(`[data-case="themed-${state}"] [data-component="subagent-notice"] span`)
+        .nth(1);
       const computed = await agentSpan.evaluate((el) => getComputedStyle(el).color);
       check(
         `[${width}] 主题链 ${state} 跟随变量`,
@@ -211,7 +215,7 @@ try {
 
     // 8) 两条**真实链路**内的截断（chat 虚拟化定位层 / team column-flex 链）
     for (const chain of ['chat-chain', 'team-chain'] as const) {
-      const row = scope.locator(`[data-case="${chain}"] [data-component="subagent-notice"]`);
+      const row = scope.locator(`[data-case="${chain}"] [data-subagent-notice-heading="true"]`);
       const metrics = await row.evaluate((el) => {
         const style = getComputedStyle(el);
         return {
@@ -237,6 +241,59 @@ try {
     // 7) 不可点击的用例渲染为 div 而非 button
     const cancelledIsButton = await scope.locator('[data-case="cancelled-long"] button').count();
     check(`[${width}] 无 childID 时不可点击`, cancelledIsButton === 0);
+
+    // 9) 截断提示：网关的方括号标记必须渲染成结构化提示，而不是原始日志文本
+    const truncationNotice = scope.locator(
+      '[data-case="truncated"] [data-component="subagent-truncation"]',
+    );
+    check(`[${width}] 截断提示渲染`, (await truncationNotice.count()) === 1);
+
+    const truncationMetrics = await truncationNotice.evaluate((el) => ({
+      clientWidth: el.clientWidth,
+      scrollWidth: el.scrollWidth,
+      text: el.textContent ?? '',
+    }));
+    check(
+      `[${width}] 截断提示不横向溢出`,
+      truncationMetrics.scrollWidth <= truncationMetrics.clientWidth,
+      JSON.stringify({
+        clientWidth: truncationMetrics.clientWidth,
+        scrollWidth: truncationMetrics.scrollWidth,
+      }),
+    );
+    check(
+      `[${width}] 截断提示文案正确`,
+      truncationMetrics.text.includes('内容过长，已截断') &&
+        truncationMetrics.text.includes('查看完整内容'),
+      truncationMetrics.text,
+    );
+
+    const noticeText = await scope
+      .locator('[data-case="truncated"] [data-component="subagent-notice"]')
+      .evaluate((el) => el.textContent ?? '');
+    check(
+      `[${width}] 正文不含网关裸标记`,
+      !noticeText.includes('sessionID:') && !noticeText.includes('[子代理完成通知过长'),
+      noticeText,
+    );
+
+    // 10) 截断提示的「查看完整内容」可点击并回传子会话 id
+    await page.evaluate(() => {
+      window.__noticeHarnessClicks = [];
+    });
+    await scope.locator('[data-case="truncated"] [data-subagent-truncation-action="true"]').click();
+    const truncationClicks = await page.evaluate(() => window.__noticeHarnessClicks ?? []);
+    check(
+      `[${width}] 截断提示点击回传子会话 id`,
+      truncationClicks.includes('truncated:child-harness-1'),
+      JSON.stringify(truncationClicks),
+    );
+
+    // 11) 未提供回调时提示条只展示文案，不渲染无效按钮
+    const readonlyButtons = await scope
+      .locator('[data-case="truncated-readonly"] [data-subagent-truncation-action="true"]')
+      .count();
+    check(`[${width}] 无回调时截断提示不可点`, readonlyButtons === 0);
   }
 } finally {
   await browser.close();

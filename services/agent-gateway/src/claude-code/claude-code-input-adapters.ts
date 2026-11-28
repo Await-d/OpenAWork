@@ -379,6 +379,12 @@ export function normalizeInputForCanonical(
                     ...(normalizedOption.preview !== undefined
                       ? { preview: normalizedOption.preview }
                       : {}),
+                    // `recommended` 是 `questionOptionSchema` 的正式字段，前端
+                    // `InlineQuestionPanel` 靠它渲染「推荐」徽标；适配层此前把它
+                    // 与 nodeId / round 一起丢掉，模型传了也不生效。
+                    ...(normalizedOption.recommended !== undefined
+                      ? { recommended: normalizedOption.recommended }
+                      : {}),
                   };
                 })
               : question.options;
@@ -391,6 +397,10 @@ export function normalizeInputForCanonical(
               ...(question.header !== undefined ? { header: question.header } : {}),
               ...(multiSelect !== undefined ? { multiSelect } : {}),
               ...(normalizedOptions !== undefined ? { options: normalizedOptions } : {}),
+              // `nodeId` / `round` 同属 `questionItemSchema`（工具描述里明确提到
+              // 「题目可用 nodeId/round 关联澄清轮次」），不得在适配层静默丢弃。
+              ...(question.nodeId !== undefined ? { nodeId: question.nodeId } : {}),
+              ...(question.round !== undefined ? { round: question.round } : {}),
             };
           })
         : rawInput.questions;

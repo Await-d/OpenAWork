@@ -19,6 +19,7 @@
  *     databases also stop seeing the same arity-prefix command re-prompt).
  */
 import { wildcardMatch } from '@openAwork/agent-core';
+import { collectScopeSegments } from '../tools/bash-arity.js';
 import { parsePermissionAlwaysJson, type PermissionDecision } from './permission-contract.js';
 
 export interface PermissionApprovalCandidateRow {
@@ -28,12 +29,57 @@ export interface PermissionApprovalCandidateRow {
   always_json: string | null;
 }
 
-export function approvalCoversScope(row: PermissionApprovalCandidateRow, scope: string): boolean {
-  if (row.scope === scope || row.scope === '*') return true;
-  if (row.decision === 'once') return false;
-  if (wildcardMatch(scope, row.scope)) return true;
-  for (const pattern of parsePermissionAlwaysJson(row.always_json)) {
-    if (wildcardMatch(scope, pattern)) return true;
+export interface ApprovalScopeMatchOptions {
+  /**
+   * 只接受**完整 scope 精确相等**的批准，跳过 `'*'`、scope 自身作为 glob、
+   * 以及 `always_json` 里的模式匹配。
+   *
+   * 唯一用途是命令替换（`$()` / 反引号）命令：它们的权限作用域锚定在字面命令串
+   * 上，`echo *`（arity 模式）或历史遗留的 `bash: *` 永久授权会把
+   * `echo $(rm -rf ~)` 一并放行，等于把「允许一个前缀」当成「允许任意子命令」。
+   * 这类命令必须每一条都单独获批，因此只认「用户刚好批准了这条完整命令」。
+   */
+  exactOnly?: boolean;
+}
+
+/**
+ * 逐段覆盖判定：多语句命令**每一段**都要被某个 pattern 命中，整条才算覆盖。
+ *
+ * 为什么不能直接 `wildcardMatch(scope, pattern)`：`wildcardMatch` 的 `*` 带 `s`
+ * 标记、会跨语句匹配，实测 `wildcardMatch('cd /tmp && rm -rf ~', 'cd *')` 为 `true`
+ * ——「批准一个前缀」就等于「批准任意后续语句」。拆段之后，`cd *` 只能覆盖 `cd` 那段，
+ * 插入 `rm -rf ~` 这种没批准过的语句会让整条重新询问。
+ *
+ * 单语句命令（含无法拆分的）走原来的整串匹配，行为与改动前完全一致。
+ */
+export function scopeCoveredByPatterns(scope: string, patterns: readonly string[]): boolean {
+  if (patterns.length === 0) return false;
+  // 段 = 顶层语句 + 每个命令替换的内层语句（递归）。内层段不能漏：
+  // 少了它，`echo *` 会直接命中 `echo $(id)` 这一整串（单语句走整串通配），
+  // 等于「批准一个前缀就批准任意子命令」。
+  const segments = collectScopeSegments(scope);
+  // `null` = 命令替换无法可靠拆解（全都藏在单引号里 / 括号未闭合 / 嵌套过深）。
+  // 此时任何前缀匹配都可能覆盖到**未展开**的内容（`bash -c 'echo $(id)'` 会在
+  // 下一层真的执行），一律视为不覆盖——退回「只能按完整命令授权」。
+  if (segments === null) return false;
+  if (segments.length <= 1) {
+    return patterns.some((pattern) => wildcardMatch(scope, pattern));
   }
-  return false;
+  return segments.every((segment) => patterns.some((pattern) => wildcardMatch(segment, pattern)));
+}
+
+export function approvalCoversScope(
+  row: PermissionApprovalCandidateRow,
+  scope: string,
+  options: ApprovalScopeMatchOptions = {},
+): boolean {
+  if (row.scope === scope) return true;
+  if (options.exactOnly) return false;
+  if (row.scope === '*') return true;
+  if (row.decision === 'once') return false;
+  // `row.scope` 自身作为 glob：覆盖历史 synthetic 行（把 `ls *` 直接存成 scope）
+  // 与用户手写的通配规则。多语句 scope 走逐段校验，因此这里不会跨段放大。
+  if (scopeCoveredByPatterns(scope, [row.scope])) return true;
+  const patterns = parsePermissionAlwaysJson(row.always_json);
+  return scopeCoveredByPatterns(scope, patterns);
 }

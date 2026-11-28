@@ -99,7 +99,6 @@ function createHarness(handleSessionId = 'A') {
     setThinkingEnabled: vi.fn(),
     setVisibleMessageCount: vi.fn(),
     setWebSearchEnabled: vi.fn(),
-    setWorkflowRuntime: vi.fn(),
     skeletonDelayTimerRef: ref(null),
     startSessionSwitchTransition: (callback) => callback(),
     streamFrameHandleRef: ref<StreamFrameHandle | null>(null),

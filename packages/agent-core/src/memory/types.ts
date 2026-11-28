@@ -136,6 +136,15 @@ export interface MemorySettings {
   autoWriteMinConfidence: number;
   reviewLowConfidence: boolean;
   semanticMaintenance?: boolean;
+  /**
+   * 低风险整理自动应用。
+   *
+   * 开启后，周期整理任务产出的**完全重复合并（`merge`）**与**临时 / 过期条目归档
+   * （`archive`）**在创建提议的同一轮内直接提交生效（仍写 revision 与审计，可回滚）。
+   * 冲突（`update`）、新增（`create`）、删除与规则变更一律仍需用户确认——
+   * 白名单在 `memory-maintenance-tasks.ts` 的 `AUTO_APPLICABLE_MAINTENANCE_ACTIONS`。
+   */
+  autoApplySafeMaintenance?: boolean;
 }
 
 export interface ExtractedMemoryCandidate {
@@ -204,8 +213,16 @@ export type MemoryConfirmationKind = 'manual' | 'proposal';
 
 export type MemoryProposalAction = 'create' | 'update' | 'archive' | 'restore' | 'merge' | 'rule';
 
+/**
+ * 提议状态。
+ *
+ * `deferred` 是**候选池**：来自非交互来源（渠道会话、定时任务、任务子会话 / 交接子会话）
+ * 的候选不进入「待确认」，因而不进角标、不进通知、也不出现在对话内联卡里——它们只是
+ * 被攒下来，等用户在设置页的「候选池」里主动翻看。用户仍可逐条把它提拔成 pending 并
+ * 确认（提拔在确认路由内完成，见 `routes/memories-proposals.ts`）。
+ */
 export type MemoryProposalStatus =
-  'pending' | 'applied' | 'rejected' | 'expired' | 'conflicted' | 'cancelled';
+  'pending' | 'deferred' | 'applied' | 'rejected' | 'expired' | 'conflicted' | 'cancelled';
 
 export type MemoryProposalOrigin =
   'auto_extract' | 'manual_extract' | 'tool' | 'team_init' | 'maintenance' | 'channel' | 'api';
@@ -241,6 +258,11 @@ export interface MemoryProposal {
   reason: string | null;
   origin: MemoryProposalOrigin;
   confidence: number | null;
+  /**
+   * 触发该提议的会话。chat 页面的内联确认卡据此精确取「这次对话产生的提议」；
+   * 渠道 / 维护任务 / 团队初始化等无会话来源为 null。
+   */
+  sourceSessionId?: string | null;
   status: MemoryProposalStatus;
   createdAt: string;
   expiresAt: string;
@@ -321,6 +343,14 @@ export interface MemoryMaintenanceSummary {
   checked: number;
   proposalsCreated: number;
   expiredProposals: number;
+  /**
+   * 其中**未询问用户、由低风险自动应用直接生效**的条数。
+   *
+   * 与 `proposalsCreated` 是两个维度、不可互相替代：一条被自动应用的提议同时计入两者
+   * （提议确实被创建了，只是随后立即被提交），报告需要同时说明「产出多少建议」与
+   * 「其中多少条没有打扰用户」。
+   */
+  autoApplied: number;
   duplicates: number;
   conflicts: number;
   transient: number;

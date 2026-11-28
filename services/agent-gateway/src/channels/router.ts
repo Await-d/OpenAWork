@@ -459,6 +459,9 @@ const serializeChannel = (
   ...(options?.errorMessage ? { errorMessage: options.errorMessage } : {}),
 });
 
+/** 渠道自启动最长等待外部连接的时间；超时只放弃本次自启动，不阻塞网关 listen。 */
+const CHANNEL_AUTOSTART_TIMEOUT_MS = 15_000;
+
 export async function autoStartConfiguredChannels(
   onError?: (channel: ChannelInstance, error: unknown) => void,
 ): Promise<void> {
@@ -480,10 +483,25 @@ export async function autoStartConfiguredChannels(
         continue;
       }
 
+      // 外部渠道服务偶发不返回；无超时会把整个 boot 卡在 listen 之前。
+      let timeout: ReturnType<typeof setTimeout> | undefined;
       try {
-        await channelManager.startPlugin(channel, notifyChannel);
+        await Promise.race([
+          channelManager.startPlugin(channel, notifyChannel),
+          new Promise<never>((_resolve, reject) => {
+            timeout = setTimeout(
+              () =>
+                reject(
+                  new Error(`渠道 ${channel.id} 启动超时（${CHANNEL_AUTOSTART_TIMEOUT_MS}ms）`),
+                ),
+              CHANNEL_AUTOSTART_TIMEOUT_MS,
+            );
+          }),
+        ]);
       } catch (error) {
         onError?.(channel, error);
+      } finally {
+        if (timeout !== undefined) clearTimeout(timeout);
       }
     }
   }

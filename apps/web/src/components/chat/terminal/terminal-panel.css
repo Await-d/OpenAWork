@@ -378,6 +378,39 @@
   color: var(--fg-muted);
 }
 
+/* ── 归属标识：用户自己开的终端 ──
+   左侧 2px accent 竖条。agent 一轮里能挂十几个后台终端，纯靠标签文字区分不出来
+   「哪个是我开的」；竖条不占额外宽度（inset box-shadow），密集 tab 条也不会被撑开。 */
+.terminal-tab[data-source='user'] {
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+/* ── 活跃度：正在产出的终端 ──
+   6px success 呼吸点。为什么与「已结束」用不同颜色而不是同一个点换色：两个状态
+   同时可能出现在相邻 tab 上，同形同色只换色调在密集条里分不清。
+   减少动态偏好下不闪：规则落在文件末尾统一的 `prefers-reduced-motion` 块里
+   （契约测试只认第一个同名 media 块，不要在这里另开一个）。 */
+.terminal-tab__pulse {
+  flex: 0 0 auto;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--success);
+  animation: terminal-tab-pulse 1.6s ease-in-out infinite;
+}
+
+@keyframes terminal-tab-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.4;
+    transform: scale(0.78);
+  }
+}
+
 /* 激活但已结束：顶部 accent 规则线保留（它表示「当前查看」），标签本身退到
    fg-strong —— accent 文字会被读成「在运行」，与已结束的事实冲突。 */
 .terminal-tab[data-status='closed'][data-active='true'] .terminal-tab__label,
@@ -553,6 +586,12 @@
   /* 关闭 × 的显隐直接切换，不做淡入淡出（可达性不受影响）。 */
   .terminal-tab__close {
     transition: none;
+  }
+
+  /* 活跃度呼吸点停闪：静态点仍表达「在跑」。 */
+  .terminal-tab__pulse {
+    animation: none;
+    opacity: 0.85;
   }
 }
 

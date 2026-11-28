@@ -35,6 +35,8 @@ export function parseMemorySettings(raw: unknown): MemorySettings {
         ? record['reviewLowConfidence']
         : DEFAULT_MEMORY_SETTINGS.reviewLowConfidence,
     semanticMaintenance: record['semanticMaintenance'] === true,
+    // 与 `semanticMaintenance` 同口径：只有明确的 `true` 才算开启，缺失 / 脏数据一律关闭。
+    autoApplySafeMaintenance: record['autoApplySafeMaintenance'] === true,
   };
 }
 

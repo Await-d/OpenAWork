@@ -60,6 +60,8 @@ import { parseSessionSearchHits } from '../shared/session-search-view.js';
 import { resolveMcpBuiltinBridge } from '../shared/mcp-builtin-alias.js';
 import { parseLspSymbols } from '../shared/lsp-symbol-view.js';
 import { extractMcpToolList, McpToolListPreview } from '../previews/mcp-tool-list-preview.js';
+import { ToolSearchPreview } from '../previews/tool-search-preview.js';
+import { parseToolSearchOutput } from '../shared/tool-search-view.js';
 import {
   BackgroundTerminalPreview,
   extractBackgroundTerminal,
@@ -85,10 +87,8 @@ import { buildChannelResultView, extractChannelAck } from '../shared/channel-res
 import { buildLspStatusView } from '../shared/lsp-status-view.js';
 import { buildModelsResultViews } from '../shared/models-result-view.js';
 import { parseSessionReadOutput } from '../shared/session-read-view.js';
-import {
-  extractQuestionAnswers,
-  QuestionAnswerPreview,
-} from '../previews/question-answer-preview.js';
+import { QuestionAnswerPreview } from '../previews/question-answer-preview.js';
+import { extractQuestionAnswers } from '../shared/question-answer-view.js';
 import { AstGrepPreview } from '../previews/ast-grep-preview.js';
 import { SessionInfoPreview } from '../previews/session-info-preview.js';
 import { parseAstGrepMatches } from '../shared/ast-grep-view.js';
@@ -447,6 +447,16 @@ function renderToolOutputBody({
   if (normalized === 'mcp_list_tools') {
     const servers = extractMcpToolList(previewOutput);
     if (servers) return <McpToolListPreview servers={servers} />;
+  }
+
+  // 折叠工具检索：命中是 `{ tools: [{ name, description, parameters }] }`（整份 JSON
+  // Schema），未命中是一行英文提示。两种都要给用户可扫读的形态，不能原样铺开。
+  if (normalized === 'tool_search') {
+    const view = parseToolSearchOutput(previewOutput);
+    if (view) {
+      const limit = typeof input?.['limit'] === 'number' ? input['limit'] : undefined;
+      return <ToolSearchPreview view={view} {...(limit !== undefined ? { limit } : {})} />;
+    }
   }
 
   if (

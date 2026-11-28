@@ -248,7 +248,8 @@ describe('normalizeChatMessages · 字符串内容分支', () => {
 
     expect(message.content).toBe(content);
     expect(message.toolCallCount).toBe(1);
-    expect(message.parts?.map((part) => part.type)).toEqual(['text', 'tool']);
+    // 正文排在工具之后：扁平 trace 无法还原真实交错顺序，按「先执行、后总结」重建。
+    expect(message.parts?.map((part) => part.type)).toEqual(['tool', 'text']);
   });
 
   it('普通 assistant 文本不生成 parts', () => {

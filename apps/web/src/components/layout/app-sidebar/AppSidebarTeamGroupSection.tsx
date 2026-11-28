@@ -10,10 +10,6 @@ import { isImeComposingKeyboardEvent } from '@openAwork/shared-ui';
 import { BaseSessionRow, DeleteIcon, RenameIcon } from '../sidebar/BaseSessionRow.js';
 import { useUIStateStore } from '../../../stores/ui/uiState.js';
 import type { TeamWorkspaceGroup } from '../../../hooks/workspace/useTeamSidebarSessions.js';
-import {
-  formatSessionTime,
-  formatSessionTimeTitle,
-} from '../../../utils/session/format-session-time.js';
 import { buildTeamSessionRoute } from '../../../utils/session/team-session-route.js';
 import '../sidebar/sidebar-interactions.css';
 
@@ -313,8 +309,7 @@ export function AppSidebarTeamGroupSection({
               key={ts.id}
               sessionId={ts.id}
               title={ts.title}
-              timeLabel={formatSessionTime(ts.updatedAt)}
-              timeTitle={formatSessionTimeTitle(ts.updatedAt)}
+              timeValue={ts.updatedAt}
               active={isActive}
               hovered={hoveredSessionId === ts.id}
               density="compact"

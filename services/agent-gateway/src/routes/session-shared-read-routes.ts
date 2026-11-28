@@ -53,7 +53,10 @@ import {
 import { type ApprovedPermissionResumePayload } from './stream.js';
 import { expirePendingPermissionRequests } from './permissions.js';
 import { expirePendingQuestionRequests } from './questions.js';
-import { persistWorkspacePermanentPermission } from '../workspace/workspace-safety.js';
+import {
+  getSessionWorkspaceRoot,
+  persistWorkspacePermanentPermission,
+} from '../workspace/workspace-safety.js';
 import { upsertPermissionGrant } from '../permission/permission-grants-store.js';
 import {
   cascadeApproveCoveredPendingPermissions,
@@ -580,6 +583,7 @@ export async function registerSessionSharedReadRoutes(app: FastifyInstance): Pro
             userId: sharedAccess.ownerUserId,
             toolName: permissionCategory,
             scope: pattern,
+            workspaceRoot: getSessionWorkspaceRoot(sessionId),
           });
           persistWorkspacePermanentPermission({
             sessionId,

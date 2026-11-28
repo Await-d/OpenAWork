@@ -5,7 +5,7 @@
  * `model`，只负责 fusion 专属的 `topBar` / `compact` 插槽，不再重复公共 prop 列表。
  *
  * - 布局：共用 `ChatConversationView`，`compact` 固定为 true（Fusion 紧凑外壳）。
- * - 顶栏：`ChatTopBar`（density=compact、隐藏右栏开关）+ 多选工具条 + 工作流条。
+ * - 顶栏：`ChatTopBar`（density=compact、隐藏右栏开关）+ 多选工具条。
  *
  * 行为、样式、`data-*` 语义与拆分前完全一致——纯结构搬移。
  */
@@ -20,7 +20,6 @@ import {
   exportMessages,
 } from '../../../components/chat/message/message-export.js';
 import { toast } from '../../../components/common/feedback/ToastNotification.js';
-import { WorkflowRuntimeStatusStrip } from '../panels/WorkflowRuntimeStatusStrip.js';
 import { ChatTerminalToggle } from '../panels/ChatTerminalToggle.js';
 import { ChatConversationView } from '../conversation/ChatConversationView.js';
 import type { ChatConversationViewModel } from '../conversation/use-chat-conversation-view-props.js';
@@ -143,10 +142,6 @@ export function FusionChatRegion({ model }: FusionChatRegionProps): ReactElement
               onCancel={() => chrome.multiSelect.disableMultiSelect()}
             />
           )}
-          <WorkflowRuntimeStatusStrip
-            runtime={chrome.workflowRuntime}
-            tasks={chrome.sessionTasks}
-          />
         </>
       }
     />

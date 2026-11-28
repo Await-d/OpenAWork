@@ -8,6 +8,7 @@ import {
   memoryListQuerySchema,
   memorySettingsSchema,
   extractMemoriesFromText,
+  type MemoryListFilter,
 } from '@openAwork/agent-core';
 import { startRequestWorkflow } from '../runtime/request-workflow.js';
 import {
@@ -24,6 +25,7 @@ import { readLatestChannelProvenance } from '../memory/governance/memory-provena
 import { memoriesProposalsRoutes } from './memories-proposals.js';
 import { memoriesRulesRoutes } from './memories-rules.js';
 import { sqliteGet } from '../infra/db.js';
+import { logGatewayWarn } from '../infra/gateway-logger.js';
 import { buildMemoryExtractionTextForSession } from '../memory/memory-runtime.js';
 import { scanMemoryWriteContent } from '../memory/memory-security-scanner.js';
 import { z } from 'zod';
@@ -95,6 +97,178 @@ function readWorkspaceRootFromSessionMetadata(
   }
 }
 
+/**
+ * 整理报告摘要对外的**白名单**投影。
+ *
+ * 逐字段挑出来，而不是把 `summary_json` 反序列化结果整体透传：报告类型
+ * （`MemoryMaintenanceSummary`）将来加入任何敏感字段都会被动外泄，白名单则要求
+ * 新字段必须手工登记才会出现在响应里。
+ */
+interface MemoryMaintenanceReportView {
+  kind: string | null;
+  checked: number;
+  proposalsCreated: number;
+  expiredProposals: number;
+  autoApplied: number;
+  duplicates: number;
+  conflicts: number;
+  transient: number;
+  notes: string[];
+}
+
+interface MemoryMaintenanceReportRow {
+  summary_json: string;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** 计数类字段：非数字 / NaN / 负数一律按 0（与前端 `toReportCount` 同口径）。 */
+function readReportCount(source: Record<string, unknown>, key: string): number {
+  const value = source[key];
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+    return 0;
+  }
+  return Math.floor(value);
+}
+
+/** `notes` 只保留字符串项；缺失或非数组按空数组返回。 */
+function readReportNotes(source: Record<string, unknown>): string[] {
+  const value = source['notes'];
+  if (!Array.isArray(value)) {
+    return [];
+  }
+  const notes: string[] = [];
+  for (const item of value) {
+    if (typeof item === 'string') {
+      notes.push(item);
+    }
+  }
+  return notes;
+}
+
+/** 反序列化结果 → 白名单投影；根不是对象时返回 `null`（按「没有报告」处理）。 */
+function projectMaintenanceSummary(parsed: unknown): MemoryMaintenanceReportView | null {
+  if (!isPlainRecord(parsed)) {
+    return null;
+  }
+  const rawKind = parsed['kind'];
+  return {
+    kind: typeof rawKind === 'string' && rawKind.length > 0 ? rawKind : null,
+    checked: readReportCount(parsed, 'checked'),
+    proposalsCreated: readReportCount(parsed, 'proposalsCreated'),
+    expiredProposals: readReportCount(parsed, 'expiredProposals'),
+    autoApplied: readReportCount(parsed, 'autoApplied'),
+    duplicates: readReportCount(parsed, 'duplicates'),
+    conflicts: readReportCount(parsed, 'conflicts'),
+    transient: readReportCount(parsed, 'transient'),
+    notes: readReportNotes(parsed),
+  };
+}
+
+/**
+ * 读取某用户**最新一行**整理报告并投影。
+ *
+ * 脏 JSON / 结构异常不能让面板 500：统一收敛成 `null`（=「暂无报告」）并留一条 warn，
+ * 与 `listUnnotifiedMemoryMaintenanceReports` 的解析范式保持一致。
+ */
+function readLatestMaintenanceReport(userId: string): MemoryMaintenanceReportView | null {
+  const row = sqliteGet<MemoryMaintenanceReportRow>(
+    `SELECT summary_json
+       FROM memory_maintenance_reports
+      WHERE user_id = ?
+      ORDER BY created_at DESC, id DESC
+      LIMIT 1`,
+    [userId],
+  );
+  if (!row) {
+    return null;
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(row.summary_json);
+  } catch (error) {
+    logGatewayWarn('[memory-reports] 跳过无法解析的 summary_json', {
+      userId,
+      error: String(error),
+    });
+    return null;
+  }
+  return projectMaintenanceSummary(parsed);
+}
+
+/**
+ * 记忆列表的 WHERE 条件（列表与 COUNT 共用）。
+ *
+ * **必须与 `memory-store.listMemories` 的过滤条件逐条对应**：`total` 的语义是「同一过滤条件
+ * 下的全量条数」，一旦两边走偏，用户就会看到「已显示 50 / 共 12 条」这类自相矛盾的计数。
+ * 因此这里只承接 `listMemories` 支持的字段、同样的运算符、同样的追加顺序。
+ */
+function buildMemoryListWhere(
+  userId: string,
+  filter: MemoryListFilter,
+): { sql: string; params: Array<string | number | null> } {
+  const conditions: string[] = ['user_id = ?'];
+  const params: Array<string | number | null> = [userId];
+
+  if (filter.type !== undefined) {
+    conditions.push('type = ?');
+    params.push(filter.type);
+  }
+  if (filter.source !== undefined) {
+    conditions.push('source = ?');
+    params.push(filter.source);
+  }
+  if (filter.enabled !== undefined) {
+    conditions.push('enabled = ?');
+    params.push(filter.enabled ? 1 : 0);
+  }
+  if (filter.workspaceRoot !== undefined) {
+    if (filter.workspaceRoot === null) {
+      conditions.push('workspace_root IS NULL');
+    } else {
+      conditions.push('workspace_root = ?');
+      params.push(filter.workspaceRoot);
+    }
+  }
+  if (filter.teamWorkspaceId !== undefined) {
+    if (filter.teamWorkspaceId === null) {
+      conditions.push('team_workspace_id IS NULL');
+    } else {
+      conditions.push('team_workspace_id = ?');
+      params.push(filter.teamWorkspaceId);
+    }
+  }
+  if (filter.roleLayer !== undefined) {
+    conditions.push('(role_layers_json IS NULL OR role_layers_json LIKE ?)');
+    params.push(`%"${filter.roleLayer}"%`);
+  }
+  if (filter.search !== undefined && filter.search.trim().length > 0) {
+    conditions.push('(key LIKE ? OR value LIKE ?)');
+    const searchPattern = `%${filter.search.trim()}%`;
+    params.push(searchPattern, searchPattern);
+  }
+
+  return { sql: conditions.join(' AND '), params };
+}
+
+/**
+ * 同过滤条件下的全量条数。
+ *
+ * 只做 COUNT、不取行：分页页脚要的是「共 M 条」，把整表拉回来再 `length` 是把分页的收益
+ * 又还回去。
+ */
+function countMemories(userId: string, filter: MemoryListFilter): number {
+  const where = buildMemoryListWhere(userId, filter);
+  const row = sqliteGet<{ total: number }>(
+    `SELECT COUNT(*) AS total FROM memories WHERE ${where.sql}`,
+    where.params,
+  );
+  return row?.total ?? 0;
+}
+
 export async function memoriesRoutes(app: FastifyInstance): Promise<void> {
   app.get(
     '/memories',
@@ -106,8 +280,11 @@ export async function memoriesRoutes(app: FastifyInstance): Promise<void> {
       const parsed = parseQuery(memoryListQuerySchema, request.query);
 
       const memories = listMemories(user.sub, parsed);
-      step.succeed(undefined, { count: memories.length });
-      return reply.send({ memories });
+      // `total` 与列表同一 WHERE 条件（见 `buildMemoryListWhere`），供「已显示 N / 共 M 条」
+      // 使用；老客户端只读 `memories`，多一个字段不影响它们。
+      const total = countMemories(user.sub, parsed);
+      step.succeed(undefined, { count: memories.length, total });
+      return reply.send({ memories, total });
     },
   );
 
@@ -171,6 +348,22 @@ export async function memoriesRoutes(app: FastifyInstance): Promise<void> {
       const stats = getMemoryStats(user.sub);
       step.succeed(undefined, { total: stats.total });
       return reply.send({ stats });
+    },
+  );
+
+  // 最近一次周期整理报告（供设置页「整理报告」展示 `autoApplied` 等计数）。
+  // 无报告 / 报告损坏一律 200 + `{ report: null }`：前端的语义是「暂无报告」，
+  // 用 404 会让它走进错误分支，把「还没跑过整理」显示成加载失败。
+  app.get(
+    '/memories/maintenance-reports/latest',
+    { onRequest: [requireAuth] },
+    async (request: FastifyRequest, reply: FastifyReply) => {
+      const { step } = startRequestWorkflow(request, 'memories.maintenance-report.latest');
+      const user = request.user as JwtPayload;
+
+      const report = readLatestMaintenanceReport(user.sub);
+      step.succeed(undefined, { hasReport: report !== null });
+      return reply.send({ report });
     },
   );
 

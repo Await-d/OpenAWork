@@ -178,6 +178,10 @@ function toUpdateInput(payload: MemoryProposalPayload): UpdateMemoryInput {
 
 /**
  * 确认并提交一条提议。唯一的提议消费路径。
+ *
+ * `actorKind` 决定写进 `memory_revisions.actor_kind` 的执行者类型：界面据此把「用户确认」
+ * 与「维护任务自动应用」区分开。缺省 `'user'`，既有调用方行为完全不变——只有整理任务的
+ * 低风险自动应用会显式传 `'maintenance'`（见 `maintenance/memory-maintenance-tasks.ts`）。
  */
 export function commitMemoryProposal(input: {
   userId: string;
@@ -186,10 +190,14 @@ export function commitMemoryProposal(input: {
   note?: string | null;
   overridePayload?: MemoryProposalPayload | null;
   expectedRevision?: number | null;
+  actorKind?: MemoryRevisionRecord['actorKind'];
   now?: Date;
 }): MemoryCommitResult {
   const now = input.now ?? new Date();
   const nowIso = now.toISOString();
+  // 执行者类型一次性定死，避免两处 revision 分支各写一份缺省逻辑（写死成 `'user'` 正是
+  // 自动应用路径会被记成「用户确认」的原因）。
+  const actorKind: MemoryRevisionRecord['actorKind'] = input.actorKind ?? 'user';
 
   return sqliteTransaction(() => {
     const proposal = getMemoryProposal(input.userId, input.proposalId);
@@ -383,7 +391,7 @@ export function commitMemoryProposal(input: {
         before: beforeSnapshot,
         after: memory,
         proposalId: input.proposalId,
-        actorKind: 'user',
+        actorKind,
         actorId: input.decidedBy,
         createdAt: nowIso,
       });
@@ -396,7 +404,7 @@ export function commitMemoryProposal(input: {
         before: null,
         after: memory,
         proposalId: input.proposalId,
-        actorKind: 'user',
+        actorKind,
         actorId: input.decidedBy,
         createdAt: nowIso,
       });
@@ -436,6 +444,8 @@ function commitRuleProposal(
     note?: string | null;
     overridePayload?: MemoryProposalPayload | null;
     expectedRevision?: number | null;
+    /** 透传自 `commitMemoryProposal`；缺省 `'user'`。 */
+    actorKind?: MemoryRevisionRecord['actorKind'];
   },
   proposal: MemoryProposal,
   payload: MemoryProposalPayload,
@@ -506,7 +516,7 @@ function commitRuleProposal(
       : null,
     after: memory,
     proposalId: input.proposalId,
-    actorKind: 'user',
+    actorKind: input.actorKind ?? 'user',
     actorId: input.decidedBy,
     createdAt: nowIso,
   });

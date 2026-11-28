@@ -49,6 +49,7 @@ import {
   killTerminal,
   listSessionTerminals,
   renameTerminal,
+  resolveTerminalSource,
   subscribeTerminalOutputImmediate,
   TERMINAL_LIST_MAX_LIMIT,
 } from '../session/session-terminal-registry.js';
@@ -185,6 +186,11 @@ function toPublicTerminal(record: ReturnType<typeof getTerminal> & object) {
     backend,
     supportsResize: backend === 'pty',
     interactive,
+    // 归属与常驻标记：前端据 `source` 决定排序 / 分组 / 标识，据
+    // `persistent` 决定是否提供输入与「重启」入口（agent 一次性命令两者皆无）。
+    // 判据收在 registry 的 `resolveTerminalSource`，与 `terminal_started` 事件同源。
+    source: resolveTerminalSource(record),
+    ...(record.metadata['persistent'] === true ? { persistent: true } : {}),
     ...(shell ? { shell } : {}),
   };
 }

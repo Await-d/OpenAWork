@@ -1,5 +1,5 @@
 import { createContext, useContext, useState, type ReactNode } from 'react';
-import './subagent-progress.css';
+import { LoadMoreButton, LoadMoreChevronIcon } from './load-more-button.js';
 
 export interface ShellCreation {
   terminalId: string;
@@ -82,9 +82,12 @@ export function ShellLoadMore({ progress }: { progress?: ShellProgress | null })
   const value = progress ?? shared;
   if (!value || value.remaining === 0) return null;
   return (
-    <button type="button" className="subagent-load-more" onClick={value.loadMore}>
-      加载更多后台命令（{Math.min(5, value.remaining)} 个，剩余 {value.remaining} 个）
-    </button>
+    <LoadMoreButton
+      label="加载更多后台命令"
+      remaining={value.remaining}
+      onClick={value.loadMore}
+      icon={<LoadMoreChevronIcon />}
+    />
   );
 }
 

@@ -4,9 +4,11 @@ import type { MemoryProposal } from '@openAwork/web-client';
 const client = vi.hoisted(() => ({
   listProposals: vi.fn(),
   countPendingProposals: vi.fn(),
+  countProposals: vi.fn(),
   decideProposal: vi.fn(),
   rollbackRevision: vi.fn(),
   listRevisions: vi.fn(),
+  getLatestMaintenanceReport: vi.fn(),
 }));
 vi.mock('@openAwork/web-client', () => ({ createMemoriesClient: () => client }));
 import { useMemoryProposals } from './use-memory-proposals.js';
@@ -15,6 +17,8 @@ beforeEach(() => {
   vi.clearAllMocks();
   client.listProposals.mockResolvedValue([]);
   client.countPendingProposals.mockResolvedValue(0);
+  client.countProposals.mockResolvedValue(0);
+  client.getLatestMaintenanceReport.mockResolvedValue(null);
 });
 const proposal: MemoryProposal = {
   id: 'p1',

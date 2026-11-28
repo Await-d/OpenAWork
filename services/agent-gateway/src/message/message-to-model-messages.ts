@@ -379,18 +379,28 @@ export function filterCompacted(
 
     if (legacyMarkerIndex >= 0) {
       const legacyMarker = readLegacyCompactionMarker(result[legacyMarkerIndex]!);
-      const tailIndex = legacyMarker?.tailStartMessageId
-        ? result.findIndex((message) => message.info.id === legacyMarker.tailStartMessageId)
-        : -1;
-      if (legacyMarker && tailIndex >= 0 && tailIndex <= legacyMarkerIndex) {
-        return [
-          ...result.slice(legacyMarkerIndex, legacyMarkerIndex + 1),
-          ...result.slice(tailIndex, legacyMarkerIndex),
-          ...result.slice(legacyMarkerIndex + 1),
-        ];
+      if (legacyMarker?.tailStartMessageId) {
+        const tailIndex = result.findIndex(
+          (message) => message.info.id === legacyMarker.tailStartMessageId,
+        );
+        if (tailIndex >= 0 && tailIndex <= legacyMarkerIndex) {
+          return [
+            ...result.slice(legacyMarkerIndex, legacyMarkerIndex + 1),
+            ...result.slice(tailIndex, legacyMarkerIndex),
+            ...result.slice(legacyMarkerIndex + 1),
+          ];
+        }
+        // 锚点存在但匹配不到任何消息（历史遗留的合成 id，如
+        // `reactive-compact-marker-*` 那种只存在于投影内存、从未落库的消息）。
+        //
+        // 这里**不能**退回 `slice(legacyMarkerIndex)`：marker 是追加在历史末尾的，
+        // 「之后」本来就是空的，结果只剩一份摘要。模型读到「有人问我们做了什么 /
+        // 我已答完」的完成式上下文，会以为任务已收尾并开始总结，而真正的用户请求
+        // 与进行中的工具链全部丢失——这是静默失败，比溢出更糟。
+        // 宁可回放全历史：最坏是重新撞一次溢出，而溢出会被显式检测并再次压缩。
+        return result.filter((_, index) => index !== legacyMarkerIndex);
       }
-      // If the retained-tail anchor is missing or malformed, still honor the
-      // compaction boundary instead of replaying the entire pre-compaction log.
+      // 没有 tail 锚点：marker 自身即边界，按原语义截断。
       return result.slice(legacyMarkerIndex);
     }
   }
@@ -557,13 +567,34 @@ export function toModelMessages(
         (options.currentModel.providerID !== msg.info.providerID ||
           options.currentModel.modelID !== msg.info.modelID),
       );
-      const { text, toolCalls, reasoning } = buildAssistantParts(msg.parts, msg.info, {
+      /**
+       * 「先调工具、后写总结」的那一轮：同一 message 的 parts 顺序是
+       * `text? → tool… → text?`，而 `buildAssistantParts` 会把**所有** text 拼进
+       * 这条 assistant 的 content。若直接下发，总结就与 toolCalls 同级、排在
+       * **工具结果之前** —— 上游看到的是
+       *
+       *     assistant(content=总结, tool_calls) → tool(结果)
+       *
+       * 模型据此会认为「总结时工具还没跑完」，进而重复调用工具 / 重复总结。
+       * 协议要求 `assistant(tool_calls)` 后紧跟对应 `tool`，所以把「最后一个有效
+       * 工具之后的正文」切出来，单独落成一条 assistant，排在全部工具结果**之后**。
+       * 工具之前的正文仍并进带 toolCalls 的那条 assistant —— 那是模型「边说要做
+       * 什么、边调用工具」的自然形态，上游完全支持。
+       */
+      const lastToolPartIndex = findLastToolPartIndex(msg.parts);
+      const headText = joinTextParts(
+        lastToolPartIndex >= 0 ? msg.parts.slice(0, lastToolPartIndex + 1) : msg.parts,
+      );
+      const trailingText =
+        lastToolPartIndex >= 0 ? joinTextParts(msg.parts.slice(lastToolPartIndex + 1)) : '';
+      // 正文已按工具位置切分，这里的 `text` 不再使用（toolCalls / reasoning 仍是全量）。
+      const { toolCalls, reasoning } = buildAssistantParts(msg.parts, msg.info, {
         differentModel,
       });
-      if (text.length > 0 || toolCalls.length > 0 || reasoning) {
+      if (headText.length > 0 || toolCalls.length > 0 || reasoning) {
         result.push({
           role: 'assistant',
-          content: text.length > 0 ? text : null,
+          content: headText.length > 0 ? headText : null,
           ...(toolCalls.length > 0 ? { toolCalls } : {}),
           ...(reasoning ? { reasoning } : {}),
         });
@@ -614,6 +645,10 @@ export function toModelMessages(
           );
         }
       }
+      // 工具跑完之后才写的总结：单独成条，落在**全部工具结果之后**。
+      if (trailingText.length > 0) {
+        result.push({ role: 'assistant', content: trailingText });
+      }
       continue;
     }
 
@@ -650,6 +685,29 @@ export function toModelMessages(
 // ─── Helpers ───
 
 type UnifiedImageBlock = NonNullable<UserMessageUnified['images']>[number];
+
+/**
+ * 最后一个「有效」工具分片在 `parts` 里的下标（没有则 `-1`）。
+ *
+ * 只认 `tool.length > 0` 的分片：空名工具会被 `buildAssistantParts` 过滤掉、
+ * 不产出 toolCalls，拿它当切分锚点会把正文切到一条并不存在的工具后面。
+ */
+function findLastToolPartIndex(parts: MessagePart[]): number {
+  for (let index = parts.length - 1; index >= 0; index -= 1) {
+    const part = parts[index];
+    if (part?.type === 'tool' && part.tool.length > 0) return index;
+  }
+  return -1;
+}
+
+/** 把一段 parts 里的 text 拼成模型可读正文（与 `buildAssistantParts` 同口径）。 */
+function joinTextParts(parts: MessagePart[]): string {
+  return parts
+    .filter((p): p is TextPart => p.type === 'text')
+    .map((p) => p.text)
+    .join('\n')
+    .trim();
+}
 
 /**
  * Filter `ToolStateCompleted.attachments` down to the `input_image`
@@ -755,12 +813,10 @@ function buildAssistantParts(
   _info: AssistantMessage,
   options?: { differentModel?: boolean },
 ): AssistantBuildResult {
-  // Text
-  const text = parts
-    .filter((p): p is TextPart => p.type === 'text')
-    .map((p) => p.text)
-    .join('\n')
-    .trim();
+  // Text（**全量**拼接。调用方不要直接把它当 `assistant.content`：同一轮里
+  // 「先工具、后总结」的正文必须按工具位置切成两段，否则总结会落到工具结果
+  // 之前 —— 见 `toModelMessages` 的 assistant 分支。）
+  const text = joinTextParts(parts);
 
   // Tool calls — filter out parts with empty tool names to prevent
   // API-level validation errors (some providers occasionally emit a

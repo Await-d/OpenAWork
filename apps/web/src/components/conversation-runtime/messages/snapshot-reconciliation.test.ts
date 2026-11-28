@@ -802,4 +802,70 @@ describe('reconcileSnapshotChatMessages 的引用回收', () => {
 
     expect(reconcileSnapshotChatMessages(previous, snapshot)).not.toBe(previous);
   });
+
+  /**
+   * 现场缺陷（「结论正文被并到上一条消息里，思考与工具卡留在后面」）：
+   *
+   * 运行中收到的快照可能只覆盖正文那一段（工具还在跑、结果尚未回填）。若对账时
+   * 以快照为准把本地工具分片丢掉，历史消息就只剩正文；而实时气泡仍握着工具卡，
+   * 两侧再也匹配不上（`chat-render-merge` 的强匹配依赖 toolCallId 交集），同一条
+   * 消息被拆成「正文一条 + 思考/工具一条」。刷新后不再有 overlay，所以看起来
+   * 「刷新就正常」。
+   */
+  it('早期快照只带正文时不得丢本地工具分片（否则同一轮被拆成两条消息）', () => {
+    const previous: ChatMessage[] = [
+      {
+        id: 'msg_local',
+        role: 'assistant',
+        content: '一句话结论',
+        clientRequestId: 'req-1',
+        createdAt: 1_000,
+        status: 'streaming',
+        parts: [
+          { id: 'msg_local:reasoning:0', type: 'reasoning', text: '跑一下格式检查' },
+          {
+            id: 'call_a',
+            type: 'tool',
+            toolCallId: 'call_a',
+            toolName: 'bash',
+            input: {},
+            status: 'running',
+          },
+          {
+            id: 'call_b',
+            type: 'tool',
+            toolCallId: 'call_b',
+            toolName: 'bash',
+            input: {},
+            status: 'running',
+          },
+          { id: 'msg_local:text', type: 'text', text: '一句话结论' },
+        ] as ChatMessagePart[],
+      },
+    ];
+    const snapshot: ChatMessage[] = [
+      {
+        id: 'msg_server',
+        role: 'assistant',
+        content: '一句话结论',
+        clientRequestId: 'req-1',
+        createdAt: 1_000,
+        status: 'completed',
+        parts: [{ id: 'msg_server:text', type: 'text', text: '一句话结论' }] as ChatMessagePart[],
+      },
+    ];
+
+    const reconciled = reconcileSnapshotChatMessages(previous, snapshot);
+    const assistant = reconciled.filter((message) => message.role === 'assistant');
+
+    // 仍然只有一条助手消息（没有被拆成两条）。
+    expect(assistant).toHaveLength(1);
+    // 顺序保持「思考 → 工具 → 工具 → 正文」，工具分片一个都不能丢。
+    expect(assistant[0]?.parts?.map((part) => part.type)).toEqual([
+      'reasoning',
+      'tool',
+      'tool',
+      'text',
+    ]);
+  });
 });

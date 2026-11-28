@@ -6,7 +6,11 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { resolveAlwaysScopeSelection, type AlwaysScopeLevel } from '@openAwork/shared-ui';
+import {
+  resolveAlwaysScopeSelection,
+  resolveScopeLevelPatterns,
+  type AlwaysScopeLevel,
+} from '@openAwork/shared-ui';
 import type { PendingPermissionRequest, PermissionDecision } from '@openAwork/web-client';
 import {
   applyPermissionDecisionToLocalAssistantMessages,
@@ -162,11 +166,16 @@ export function useTeamConversationViewInlineInteractions(input: { state: TeamCo
 
       const selectedScopeLevel =
         selectedPermissionScopeLevels[request.requestId] ??
-        resolveAlwaysScopeSelection(request.previewAction, request.scope, request.always)
-          .selectedLevel;
+        resolveAlwaysScopeSelection(
+          request.previewAction,
+          request.scope,
+          request.always,
+          undefined,
+          request.alwaysGroups,
+        ).selectedLevel;
       const alwaysOverride =
         decision !== 'once' && decision !== 'reject' && selectedScopeLevel
-          ? [selectedScopeLevel.pattern]
+          ? resolveScopeLevelPatterns(selectedScopeLevel)
           : undefined;
 
       // try/catch/finally 下沉到模块级 `runInlinePermissionReplyOnce`（见其注释）。
@@ -234,10 +243,15 @@ export function useTeamConversationViewInlineInteractions(input: { state: TeamCo
           ? inlinePermissionPendingDecision.decision
           : null;
       const disabled = pendingDecision !== null;
-      const { levels: scopeLevels, selectedLevel } = resolveAlwaysScopeSelection(
+      // 内联快捷条是**紧凑列表**，只渲染可用档：不可用档的 pattern 等于 scope，
+      // 既会与「仅本次指令」同时高亮（判定走 pattern 兜底），点下去也是静默降级。
+      // 完整弹窗才需要三档置灰的说明位，它自己消费 `levels`。
+      const { availableLevels: scopeLevels, selectedLevel } = resolveAlwaysScopeSelection(
         request.previewAction,
         request.scope,
         request.always,
+        undefined,
+        request.alwaysGroups,
       );
       const selectedScopeLevel = selectedPermissionScopeLevels[requestId] ?? selectedLevel;
 

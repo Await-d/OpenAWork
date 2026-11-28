@@ -27,7 +27,11 @@
  */
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { resolveAlwaysScopeSelection, type AlwaysScopeLevel } from '@openAwork/shared-ui';
+import {
+  resolveAlwaysScopeSelection,
+  resolveScopeLevelPatterns,
+  type AlwaysScopeLevel,
+} from '@openAwork/shared-ui';
 import {
   createQuestionsClient,
   type PendingPermissionRequest,
@@ -424,9 +428,14 @@ export function useChatPendingActions(options: UseChatPendingActionsOptions): Ch
 
       const selectedScopeLevel =
         selectedPermissionScopeLevels[request.requestId] ??
-        resolveAlwaysScopeSelection(request.previewAction, request.scope, request.always)
-          .selectedLevel;
-      const alwaysOverride = selectedScopeLevel ? [selectedScopeLevel.pattern] : [];
+        resolveAlwaysScopeSelection(
+          request.previewAction,
+          request.scope,
+          request.always,
+          undefined,
+          request.alwaysGroups,
+        ).selectedLevel;
+      const alwaysOverride = resolveScopeLevelPatterns(selectedScopeLevel);
 
       // 同问题回复：整段下沉到模块级 `runPendingActionOnce`（见其注释）。
       await runPendingActionOnce({
@@ -514,10 +523,15 @@ export function useChatPendingActions(options: UseChatPendingActionsOptions): Ch
           ? inlinePermissionPendingDecision.decision
           : null;
       const disabled = pendingDecision !== null;
-      const { levels: scopeLevels, selectedLevel } = resolveAlwaysScopeSelection(
+      // 内联快捷条是**紧凑列表**，只渲染可用档：不可用档的 pattern 等于 scope，
+      // 既会与「仅本次指令」同时高亮（判定走 pattern 兜底），点下去也是静默降级。
+      // 完整弹窗才需要三档置灰的说明位，它自己消费 `levels`。
+      const { availableLevels: scopeLevels, selectedLevel } = resolveAlwaysScopeSelection(
         request.previewAction,
         request.scope,
         request.always,
+        undefined,
+        request.alwaysGroups,
       );
       const selectedScopeLevel = selectedPermissionScopeLevels[requestId] ?? selectedLevel;
 

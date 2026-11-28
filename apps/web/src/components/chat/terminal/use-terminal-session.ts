@@ -33,6 +33,8 @@ import {
 } from '../../conversation-runtime/terminals/terminals-api.js';
 import { createInteractiveTerminal, refreshTerminal } from './terminal-xterm-options.js';
 import {
+  CLIPBOARD_READ_UNAVAILABLE_HINT,
+  canReadClipboardText,
   createTerminalCustomKeyHandler,
   readClipboardText,
   writeClipboardText,
@@ -404,12 +406,32 @@ export function useTerminalSession({
       sendInput(data);
     };
 
+    /**
+     * 剪贴板粘贴。
+     *
+     * 非安全上下文（`http://<内网 IP 或域名>`）下没有 Clipboard API，而浏览器也
+     * **没有**任何替代的读取通道（`execCommand('paste')` 已被移除）——那时唯一能
+     * 粘的路径是浏览器原生粘贴（Ctrl+V → xterm 隐藏 textarea 的 `paste` 事件
+     * → `term.onData` → 粘贴保护）。所以这里不报「环境不支持」这种死路错误：
+     * 先把焦点交回终端，再给出可执行指引（详见 `CLIPBOARD_READ_UNAVAILABLE_HINT`）。
+     *
+     * API 存在但被拒（用户点过「阻止」/ Permissions-Policy 限制 / 文档失焦）
+     * 走 catch 分支，同样把用户引向 Ctrl+V。
+     */
     const pasteFromClipboard = async (): Promise<void> => {
+      if (!canReadClipboardText()) {
+        term.focus();
+        reportNotice(CLIPBOARD_READ_UNAVAILABLE_HINT);
+        return;
+      }
       try {
         const text = await readClipboardText();
         await injectAfterPasteGuard(text);
       } catch (error) {
-        reportNotice(`读取剪贴板失败：${errorMessage(error)}`);
+        // 失败后焦点往往已经不在终端上（用户是点菜单进来的），先还焦点，
+        // 否则提示里的「按 Ctrl+V」对用户不成立。
+        term.focus();
+        reportNotice(`读取剪贴板失败：${errorMessage(error)}；可改用 Ctrl+V 直接粘贴`);
       }
     };
 

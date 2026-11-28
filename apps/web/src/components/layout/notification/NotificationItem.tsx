@@ -1,7 +1,8 @@
 import { memo } from 'react';
 import type { AlwaysScopeLevel } from '@openAwork/shared-ui';
-import { categorizeAlwaysPatterns } from '@openAwork/shared-ui';
+import { resolveAlwaysScopeSelection } from '@openAwork/shared-ui';
 import { parseServerTimestamp } from '@openAwork/shared';
+import { useSessionTimeClock } from '../../../hooks/session/use-session-time-clock.js';
 import type {
   NotificationRecord,
   NotificationView,
@@ -115,10 +116,22 @@ function PermissionActions({
   onReply,
   notification,
 }: PermissionActionsProps) {
-  const levels = permDetail
-    ? categorizeAlwaysPatterns(permDetail.previewAction, permDetail.scope, permDetail.always)
-    : [];
-  const selectedCategory = selectedScope ?? 'base';
+  // 默认选中必须走与弹窗 / 内联权限条同一口径（最宽**有效**档），不能用硬编码的
+  // `'base'`：档位按 pattern 去重后可能没有 base（如只有一个候选、或命令含 `$()`
+  // 时只剩单档），那样三个按钮都不会高亮，用户看不出会按哪个范围放宽。
+  //
+  // 只渲染**可用档**：通知里是紧凑按钮组，不可用档的 pattern 等于 scope，既会与
+  // 「仅本次指令」同时高亮（判定带 pattern 兜底），点下去也是静默降级。
+  const { availableLevels: levels, selectedLevel } = permDetail
+    ? resolveAlwaysScopeSelection(
+        permDetail.previewAction,
+        permDetail.scope,
+        permDetail.always,
+        selectedScope,
+        permDetail.alwaysGroups,
+      )
+    : { availableLevels: [] as AlwaysScopeLevel[], selectedLevel: undefined };
+  const selectedCategory = selectedLevel?.category;
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 2 }}>
@@ -407,6 +420,9 @@ function NotificationItemImpl({
   // 直接 `new Date(...)` 会被按本地时区解释 → 相对时间整体少 8 小时。
   const createdAtMs = parseServerTimestamp(notification.createdAt);
   const createdDate = createdAtMs === null ? null : new Date(createdAtMs);
+  // 相对时间（`刚刚` / `N 秒前` / `N 分钟前`）必须自己走时钟：通知面板打开后数据可能
+  // 长期不变（心跳 60s 才同步一次、快照相等时不换引用），渲染期一次性求值会冻在「刚刚」。
+  const clockNow = useSessionTimeClock(createdAtMs, 'admin');
   // 归档视图是只读回溯视图：不再提供「标记已读 / 审批」等会改动待办态的动作。
   const isArchivedView = view === 'archived';
   // 已处理 / 已忽略的待办不再重复给出审批按钮（提交会 409）。
@@ -526,7 +542,7 @@ function NotificationItemImpl({
             }}
             title={createdDate ? formatAbsoluteTime(createdDate) : notification.createdAt}
           >
-            {createdDate ? formatRelativeTime(createdDate) : '—'}
+            {createdDate ? formatRelativeTime(createdDate, clockNow) : '—'}
           </span>
         </div>
 

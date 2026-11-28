@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { tokens, color } from '../tokens.js';
 import { copyTextToClipboard } from '../utils/copy-text-to-clipboard.js';
+import { splitBashMetadata } from './bash-metadata.js';
 
 /** 终端类内容的等宽字体栈（命令 / 输出共用）。 */
 const TERMINAL_MONO_FONT =
@@ -13,6 +14,20 @@ export interface BashTerminalView {
   mode?: 'live' | 'structured' | 'plain';
   output?: string;
   processId?: string;
+  /**
+   * SSH 远程执行的展示标签（`root@192.168.123.3:22`）。
+   *
+   * 优先取网关的结构化字段 `remote.label`（新结果），拿不到时从 `<bash_metadata>`
+   * 的 `[ssh] executed on …` 行回退解析（历史会话里的旧结果没有那个字段）。
+   */
+  remoteLabel?: string;
+  /**
+   * 从 `<bash_metadata>` 提取出来、已中文化的提示（超时 / 被中止 / 输出被截断…）。
+   *
+   * 它们原本混在 stdout 里以 XML 标签形式出现；剥离标签后仍需展示，否则
+   * 「命令为什么没跑完」就静默丢失了。
+   */
+  notes?: string[];
   summary?: {
     errorLikeLines?: number;
     live?: boolean;
@@ -530,7 +545,14 @@ export function resolveBashTerminalView(
     readNonEmptyString(input['workdir']);
   const stdout = outputRecord ? readRawString(outputRecord['stdout']) : readRawString(output);
   const stderr = outputRecord ? readRawString(outputRecord['stderr']) : undefined;
-  const plainOutput = outputRecord ? readRawString(outputRecord['output']) : undefined;
+  const rawPlainOutput = outputRecord ? readRawString(outputRecord['output']) : undefined;
+  // 网关把模型可见的元信息直接拼在 `output` 末尾（含 SSH 目标行与超时 / 中止提示）。
+  // 展示前拆开：正文交给终端，提示另起一行中文文本，XML 标签一律不进用户视图。
+  // `stdout` 是实时进度通道，本身不含这些元信息，不参与拆分。
+  const metadata = splitBashMetadata(rawPlainOutput);
+  const plainOutput = rawPlainOutput === undefined ? undefined : metadata.body;
+  const remoteRecord = asRecord(outputRecord?.['remote']);
+  const remoteLabel = readNonEmptyString(remoteRecord?.['label']) ?? metadata.remoteLabel;
   const exitCode =
     typeof outputRecord?.['exitCode'] === 'number' && Number.isFinite(outputRecord['exitCode'])
       ? outputRecord['exitCode']
@@ -584,6 +606,8 @@ export function resolveBashTerminalView(
     summary,
     stderr,
     stdout,
+    ...(remoteLabel !== undefined && remoteLabel.length > 0 ? { remoteLabel } : {}),
+    ...(metadata.notes.length > 0 ? { notes: metadata.notes } : {}),
   };
 }
 
@@ -780,6 +804,46 @@ export function BashTerminalCard({
           overflow: 'hidden',
         }}
       >
+        {/* SSH 远程执行标识。
+            它原先只存在于网关的 `<bash_metadata>` 里（`[ssh] executed on … (cwd: …)`），
+            而那整块是给模型的，前端把它剥掉后必须在这里补回来——「改了哪台机器」
+            是防火墙 / 远端配置类操作最不能丢的信息。独立一行而不是挤在 `$ command`
+            里：`root@host:port` 在 375px 下会把命令行顶爆。 */}
+        {view.remoteLabel && (
+          <div
+            data-tool-card-bash-remote="true"
+            title={`SSH 远程执行：${view.remoteLabel}`}
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: 6,
+              padding: '8px 12px 0',
+              fontSize: 11,
+              lineHeight: '16px',
+              // info 语义（辅助色）：表示「这条命令的执行位置」这类中性上下文，
+              // 不用 accent（那是 CTA / 选中态）也不用 warning（远程执行不是警告）。
+              color: tokens.color.info,
+              minWidth: 0,
+            }}
+          >
+            <span aria-hidden style={{ flexShrink: 0, opacity: 0.75 }}>
+              ⌁
+            </span>
+            <span style={{ flexShrink: 0 }}>远程执行</span>
+            <span
+              style={{
+                fontFamily: TERMINAL_MONO_FONT,
+                color: tokens.color.text,
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+                minWidth: 0,
+              }}
+            >
+              {view.remoteLabel}
+            </span>
+          </div>
+        )}
         {view.command && (
           <div
             data-tool-card-bash-command-row="true"
@@ -892,6 +956,36 @@ export function BashTerminalCard({
           )}
         </div>
       </div>
+
+      {/* 从 `<bash_metadata>` 提取出来的提示（已中文化）：超时 / 被中止 / 输出被截断。
+          它们是「命令为什么没跑完」的唯一解释，剥掉 XML 标签后不能跟着一起丢。 */}
+      {view.notes && view.notes.length > 0 && (
+        <div
+          data-tool-card-bash-notes="true"
+          style={{
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 4,
+            padding: '8px 2px 0',
+            fontSize: 11,
+            lineHeight: '16px',
+            color: tokens.color.muted,
+            minWidth: 0,
+          }}
+        >
+          {view.notes.map((note, index) => (
+            <div
+              key={`${index}-${note}`}
+              style={{ display: 'flex', gap: 6, alignItems: 'flex-start', minWidth: 0 }}
+            >
+              <span aria-hidden style={{ flexShrink: 0, opacity: 0.7 }}>
+                ⓘ
+              </span>
+              <span style={{ minWidth: 0, wordBreak: 'break-word' }}>{note}</span>
+            </div>
+          ))}
+        </div>
+      )}
 
       {combinedText.length > 0 && (
         <button

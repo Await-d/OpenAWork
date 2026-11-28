@@ -9,7 +9,7 @@ import type {
   TeamRuntimeSessionRecord,
   TeamWorkspaceDetail,
 } from '@openAwork/web-client';
-import { resolveAlwaysScopeSelection } from '@openAwork/shared-ui';
+import { resolveAlwaysScopeSelection, resolveScopeLevelPatterns } from '@openAwork/shared-ui';
 import type {
   TeamActionFeedback,
   useTeamCollaboration,
@@ -620,9 +620,13 @@ export function useTeamRuntimeReferenceActions(input: TeamRuntimeReferenceAction
           permissionRequest.previewAction,
           permissionRequest.scope,
           permissionRequest.always,
+          undefined,
+          permissionRequest.alwaysGroups,
         );
         return replySharedSessionPermission(sessionId, {
-          ...(status === 'approved' && scopeLevel ? { alwaysOverride: [scopeLevel.pattern] } : {}),
+          ...(status === 'approved' && scopeLevel
+            ? { alwaysOverride: resolveScopeLevelPatterns(scopeLevel) }
+            : {}),
           decision: status === 'approved' ? 'session' : 'reject',
           requestId: permissionRequest.requestId,
         });

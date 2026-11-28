@@ -348,6 +348,33 @@ describe('ssh routes error mapping', () => {
         await app.close();
       }
     });
+
+    // 回归（2026-11-27 排障包）：sshd 已配置 Subsystem，但 sftp-server 起不来时
+    // ssh2 给的是 `Received exit code 127 while establishing SFTP session`。
+    // 这是同一根因的第二种形态，旧判定只认 `unable to start subsystem` → 500。
+    it('裸 exit code 127 同样 → 501（subsystem 已接受但 sftp-server 起不来）', async () => {
+      sshServiceModule.__resetSshServiceForTests(
+        buildFakeService({
+          connections: [],
+          failListFiles: () =>
+            Object.assign(new Error('Received exit code 127 while establishing SFTP session'), {
+              code: 127,
+            }),
+        }),
+      );
+      const app = await buildApp();
+      try {
+        const res = await app.inject({
+          method: 'GET',
+          url: '/ssh/files?connectionId=ssh-1&path=/tmp',
+          headers: { authorization: bearer(app) },
+        });
+        expect(res.statusCode).toBe(501);
+        expect(res.json().error as string).toContain('未启用 SFTP 子系统');
+      } finally {
+        await app.close();
+      }
+    });
   });
 
   it('POST /ssh/upload 在未知异常时返回 500 + 原始消息', async () => {

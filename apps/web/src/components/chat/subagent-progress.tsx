@@ -1,6 +1,6 @@
 import { createContext, useContext, useState, type ReactNode } from 'react';
-import './subagent-progress.css';
 import type { SubagentNotice } from '@openAwork/shared';
+import { LoadMoreButton, LoadMoreChevronIcon } from './load-more-button.js';
 import { ShellProgressProvider, type ShellCreation } from './shell-progress.js';
 
 export interface SubagentCreation {
@@ -115,8 +115,11 @@ export function SubagentLoadMore({ progress }: { progress?: SubagentProgress | n
   const value = progress ?? shared;
   if (!value || value.remaining === 0) return null;
   return (
-    <button type="button" className="subagent-load-more" onClick={value.loadMore}>
-      加载更多子代理（{Math.min(5, value.remaining)} 个，剩余 {value.remaining} 个）
-    </button>
+    <LoadMoreButton
+      label="加载更多子代理"
+      remaining={value.remaining}
+      onClick={value.loadMore}
+      icon={<LoadMoreChevronIcon />}
+    />
   );
 }

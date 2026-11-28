@@ -2,6 +2,7 @@ import type {
   MemoryEntry,
   MemoryJobKind,
   MemoryMaintenanceSummary,
+  MemoryProposalAction,
   MemoryProposalPayload,
   MemoryScope,
 } from '@openAwork/agent-core';
@@ -13,7 +14,8 @@ import {
 } from '@openAwork/agent-core';
 import { sqliteAll, sqliteGet, sqliteRun, sqliteTransaction } from '../../infra/db.js';
 import { logGatewayWarn } from '../../infra/gateway-logger.js';
-import { getMemoryById, listActiveMemoriesForScope } from '../memory-store.js';
+import { getMemoryById, listActiveMemoriesForScope, readMemorySettings } from '../memory-store.js';
+import { commitMemoryProposal } from '../governance/memory-commit-service.js';
 import {
   claimDueMemoryJob,
   completeMemoryJob,
@@ -247,6 +249,7 @@ function emptySummary(kind: MemoryJobKind, scope: MemoryScope): MemoryMaintenanc
     checked: 0,
     proposalsCreated: 0,
     expiredProposals: 0,
+    autoApplied: 0,
     duplicates: 0,
     conflicts: 0,
     transient: 0,
@@ -273,23 +276,155 @@ function payloadFromEntry(entry: MemoryEntry): MemoryProposalPayload {
   };
 }
 
-/** 生成一条提议并计数（超预算即截断，不抛错）；只有 `created` 才算新增。 */
+/** 一次 `proposeWithinBudget` 的结果：是否真的新增，以及新增行的 id / 动作。 */
+interface ProposalCreation {
+  created: boolean;
+  /** 仅当 `created` 为真且能回读该行时存在；自动应用需要它作幂等键。 */
+  proposalId: string | null;
+  action: MemoryProposalAction;
+}
+
+/** 生成一条提议并回执结果（超预算即截断、不抛错）；只有 `created` 才算新增。 */
 function proposeWithinBudget(
   budget: ProposalBudget,
   input: Parameters<typeof createMemoryProposal>[0],
-): boolean {
+): ProposalCreation {
+  const action = input.action;
   if (budget.remaining <= 0) {
     budget.truncated = true;
-    return false;
+    return { created: false, proposalId: null, action };
   }
   const result = createMemoryProposal(input);
   budget.remaining -= 1;
   if (result.outcome === 'created') {
-    return true;
+    return { created: true, proposalId: result.proposal?.id ?? null, action };
   }
   // 未真正新增：把预算还回去，避免因重复项提前截断后续真实提议。
   budget.remaining += 1;
-  return false;
+  return { created: false, proposalId: null, action };
+}
+
+// ── 低风险整理自动应用 ─────────────────────────────────────────────────
+/**
+ * 允许「免确认直接生效」的整理动作**白名单**。
+ *
+ * 只有维护任务自己产出的两类动作入选，它们的共同点是**不引入新内容**且**可回滚**：
+ *   - `merge`：完全重复的条目把后来者标为 `superseded`，原文与来源都保留；
+ *   - `archive`：疑似临时 / 过期条目归档（`enabled = false` + `lifecycle = 'archived'`），
+ *     不删行、可回滚。
+ *
+ * 刻意写成白名单而不是「排除 update」的黑名单：将来新增动作（例如 `delete`）默认落在
+ * 白名单之外，不会被静默地自动执行。冲突裁决（`update`）、新增（`create`）、规则（`rule`）
+ * 与恢复（`restore`）永远需要用户确认。
+ */
+export const AUTO_APPLICABLE_MAINTENANCE_ACTIONS: ReadonlySet<MemoryProposalAction> =
+  new Set<MemoryProposalAction>(['merge', 'archive']);
+
+/** 自动应用的执行者标识，写进 `memory_proposals.decided_by` 与 revision 的 `actor_id`。 */
+const AUTO_APPLY_DECIDED_BY = 'system:auto-apply';
+
+/**
+ * 自动应用的决策备注，与用户手写的备注区分开。
+ *
+ * 注意它只是**备注**：`merge` 的 `decision_note` 会被提交器写成合并说明（「重复条目已被 X 替代」，
+ * 它信息量更大），因此「这条是系统自动应用的」唯一权威标记是 `decided_by = 'system:auto-apply'`，
+ * 界面与审计都应以它为准，不要按备注文案判定。
+ */
+const AUTO_APPLY_NOTE = '低风险整理自动应用';
+
+/**
+ * 一次整理运行内的自动应用策略。
+ *
+ * 设置**每次运行只读一次**（按 scope / job），不按提议逐条查库——否则一个 50 条提议的
+ * 日巡检会多出 50 次 `user_settings` 查询。
+ */
+interface SafeApplyPolicy {
+  userId: string;
+  enabled: boolean;
+  now: Date;
+}
+
+/**
+ * 读一次设置得出本轮策略。
+ *
+ * 要求 `settings.enabled === true`：整体记忆系统关掉时连整理任务都不该改动正式记忆
+ * （与 `runMemorySemanticAnalysis` 的判定保持同口径）。
+ */
+function resolveSafeApplyPolicy(userId: string, now: Date): SafeApplyPolicy {
+  const settings = readMemorySettings(userId);
+  return {
+    userId,
+    enabled: settings.enabled === true && settings.autoApplySafeMaintenance === true,
+    now,
+  };
+}
+
+/**
+ * 尝试立即提交一条刚创建的低风险提议；返回是否真的生效。
+ *
+ * **失败绝不上抛**：整理任务的价值在于「能跑完并留下报告」，一条提议应用失败只应让它留在
+ * `pending` 等用户手动确认，因此两种失败都记 warn 并返回 `false`：
+ *   1. `commitMemoryProposal` 返回 `ok: false`（版本冲突 / 目标已变 / 安全扫描不过等）；
+ *   2. 它在事务内抛错（写 revision 失败等），事务已回滚。
+ *
+ * 注意：`commitMemoryProposal` 自带事务，本函数**不得**在已有事务内调用——嵌套时
+ * `sqliteTransaction` 会退化为直通，抛错就没有回滚点，会把整个 job 一起废掉。
+ * 目前唯一调用链是 `dispatchJob` → 三个 summary 构造函数，均在事务之外。
+ */
+function tryAutoApplySafeProposal(policy: SafeApplyPolicy, creation: ProposalCreation): boolean {
+  if (!policy.enabled || creation.proposalId === null) {
+    return false;
+  }
+  if (!AUTO_APPLICABLE_MAINTENANCE_ACTIONS.has(creation.action)) {
+    return false;
+  }
+  try {
+    const result = commitMemoryProposal({
+      userId: policy.userId,
+      proposalId: creation.proposalId,
+      decidedBy: AUTO_APPLY_DECIDED_BY,
+      actorKind: 'maintenance',
+      note: AUTO_APPLY_NOTE,
+      now: policy.now,
+    });
+    if (!result.ok) {
+      logGatewayWarn('[memory-maintenance] 低风险提议自动应用未生效，已保留为待确认', {
+        proposalId: creation.proposalId,
+        action: creation.action,
+        error: result.error ?? '未知原因',
+      });
+      return false;
+    }
+    return true;
+  } catch (error) {
+    logGatewayWarn('[memory-maintenance] 低风险提议自动应用异常，已保留为待确认', {
+      proposalId: creation.proposalId,
+      action: creation.action,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return false;
+  }
+}
+
+/**
+ * 记账一条刚创建的提议：`proposalsCreated` 与 `autoApplied` **同时**计数。
+ *
+ * 两个计数语义不同、不可互相替代：报告要同时说明「产出多少条建议」与「其中多少条没
+ * 打扰用户」。自动应用失败或动作不在白名单时只记 `proposalsCreated`（提议仍在库中，
+ * 等用户确认）。
+ */
+function recordCreatedProposal(
+  summary: MemoryMaintenanceSummary,
+  policy: SafeApplyPolicy,
+  creation: ProposalCreation,
+): void {
+  if (!creation.created) {
+    return;
+  }
+  summary.proposalsCreated += 1;
+  if (tryAutoApplySafeProposal(policy, creation)) {
+    summary.autoApplied += 1;
+  }
 }
 
 /**
@@ -303,6 +438,8 @@ export function buildDailyPatrolSummary(
 ): MemoryMaintenanceSummary {
   const summary = emptySummary('daily_patrol', scope);
   summary.expiredProposals = expireStaleMemoryProposals(now);
+  // 设置每次运行只读一次，不按提议逐条查库。
+  const policy = resolveSafeApplyPolicy(userId, now);
 
   const entries = listActiveMemoriesForScope(userId, scope);
   summary.checked = entries.length;
@@ -337,9 +474,7 @@ export function buildDailyPatrolSummary(
         reason: `保留 ${keeper.key}（${keeper.id}），将本重复条目标记为已替代；双方来源与历史保留`,
         now,
       });
-      if (created) {
-        summary.proposalsCreated += 1;
-      }
+      recordCreatedProposal(summary, policy, created);
     }
   }
 
@@ -356,9 +491,7 @@ export function buildDailyPatrolSummary(
       reason: '疑似一次性/临时信息',
       now,
     });
-    if (created) {
-      summary.proposalsCreated += 1;
-    }
+    recordCreatedProposal(summary, policy, created);
   }
 
   const structural = collectStructuralAnomalies(entries);
@@ -423,6 +556,10 @@ export function buildIncrementalSummary(
   const entries = listActiveMemoriesForScope(userId, scope);
   summary.checked = entries.length;
 
+  // 周增量只产出 `update`（冲突）提议——冲突永不自作主张，白名单天然把它挡在门外；
+  // 这里仍统一走 `recordCreatedProposal`，让「能否自动应用」只有白名单一个裁决处。
+  const policy = resolveSafeApplyPolicy(userId, now);
+
   const budget: ProposalBudget = { remaining: resolveMaxProposalsPerScope(), truncated: false };
   const groups = detectValueConflicts(entries);
   for (const group of groups) {
@@ -451,9 +588,7 @@ export function buildIncrementalSummary(
       reason: `同键存在不同取值，可能是新旧冲突，请裁决：${contentDigest}`,
       now,
     });
-    if (created) {
-      summary.proposalsCreated += 1;
-    }
+    recordCreatedProposal(summary, policy, created);
   }
 
   const structural = collectStructuralAnomalies(entries);
@@ -476,6 +611,7 @@ export function buildMonthlyReviewSummary(
   now: Date,
 ): MemoryMaintenanceSummary {
   const summary = emptySummary('monthly_review', scope);
+  const policy = resolveSafeApplyPolicy(userId, now);
   const budget: ProposalBudget = { remaining: resolveMaxProposalsPerScope(), truncated: false };
 
   const collected: MemoryEntry[] = [];
@@ -529,9 +665,7 @@ export function buildMonthlyReviewSummary(
         reason: `月度复核：保留 ${keeper.key}（${keeper.id}），将本重复条目标记为已替代`,
         now,
       });
-      if (created) {
-        summary.proposalsCreated += 1;
-      }
+      recordCreatedProposal(summary, policy, created);
     }
   }
   for (const entry of transient) {
@@ -546,9 +680,7 @@ export function buildMonthlyReviewSummary(
       reason: '月度复核：疑似一次性/临时信息',
       now,
     });
-    if (created) {
-      summary.proposalsCreated += 1;
-    }
+    recordCreatedProposal(summary, policy, created);
   }
 
   const structural = collectStructuralAnomalies(collected);
@@ -661,6 +793,9 @@ async function processLeasedJob(
         if (!semantic.skipped) {
           outcome.skip = false;
           outcome.summary ??= emptySummary(lease.kind, lease.scope);
+          // 模型给出的建议**永不自动应用**（即使动作是 `archive`）：语义整理是「可能错」
+          // 的判断，不属于「确定性低风险」，必须逐条由用户确认。故只计数、不进
+          // `tryAutoApplySafeProposal`。
           outcome.summary.proposalsCreated += semantic.proposed;
           outcome.summary.notes.push(semantic.note);
         }

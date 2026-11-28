@@ -17,6 +17,10 @@ import {
 } from 'react';
 import { isImeComposingKeyboardEvent } from '@openAwork/shared-ui';
 import type { SessionTerminalView } from '../../conversation-runtime/terminals/terminals-api.js';
+import {
+  isTerminalProducing,
+  isUserTerminal,
+} from '../../conversation-runtime/terminals/terminal-ownership.js';
 import { useHorizontalWheelScroll } from '../../../hooks/use-horizontal-wheel-scroll.js';
 import { CloseIcon } from './TerminalIcons.js';
 
@@ -166,12 +170,18 @@ export function TerminalTabStrip({
           const label = terminalTabLabel(term, index, terminalTitles?.get(term.terminalId));
           const isRenaming = renamingId === term.terminalId;
           const isClosed = CLOSED_TAB_STATUSES.has(term.status);
+          // 归属与活跃度：tab 条上要能一眼分出「我的终端」与 agent 的后台终端，
+          // 并看出哪个正在产出（判据与列表排序共用 `terminal-ownership`）。
+          const isUser = isUserTerminal(term);
+          const producing = !isClosed && isTerminalProducing(term);
           return (
             <div
               key={term.terminalId}
               className="terminal-tab"
               data-active={isActive ? 'true' : 'false'}
               data-status={isClosed ? 'closed' : undefined}
+              data-source={isUser ? 'user' : 'agent'}
+              data-producing={producing ? 'true' : undefined}
               data-testid={`terminal-tab-${term.terminalId}`}
               data-terminal-id={term.terminalId}
               data-dragging={drag?.draggingTerminalId === term.terminalId ? 'true' : undefined}
@@ -242,6 +252,13 @@ export function TerminalTabStrip({
                   aria-hidden="true"
                 />
               ) : null}
+              {producing ? (
+                <span
+                  className="terminal-tab__pulse"
+                  data-testid={`terminal-tab-pulse-${term.terminalId}`}
+                  aria-hidden="true"
+                />
+              ) : null}
               {isRenaming ? (
                 <input
                   ref={renameInputRef}
@@ -264,8 +281,14 @@ export function TerminalTabStrip({
                   type="button"
                   className="terminal-tab__label"
                   aria-current={isActive ? 'true' : undefined}
-                  aria-label={isClosed ? `${label}（已结束，可重启）` : undefined}
-                  title={`${term.command} · ${term.cwd}\n${
+                  aria-label={
+                    isClosed
+                      ? `${label}（已结束，可重启）`
+                      : isUser
+                        ? `${label}（我的终端）`
+                        : undefined
+                  }
+                  title={`${isUser ? '我的终端 · ' : ''}${term.command} · ${term.cwd}\n${
                     isClosed ? '已结束（可重启）· ' : ''
                   }双击重命名 · 拖拽可移动 / 拆分`}
                 >

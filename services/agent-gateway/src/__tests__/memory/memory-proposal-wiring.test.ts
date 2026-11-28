@@ -10,7 +10,8 @@
  *   6. memory_manage 工具 add → 返回 pending_confirmation 且记忆表无变化；
  *   7. 团队 knowledge 路由写入 → 记忆表无变化、有提议；
  *   8. PUT /memories/:id 人工保存直接生效且 revision 递增；
- *   9. 非本人 approve → 403。
+ *   9. 非本人 approve → 403；
+ *  10. 写入侧带 `source_session_id`（工具 / 自动抽取两条路径）。
  *
  * 真实内存 SQLite（DATABASE_URL=:memory: + migrate）+ Fastify inject。
  */
@@ -299,6 +300,56 @@ describe('memory_manage 工具 · 只提议', () => {
     expect(typeof parsed.proposalId).toBe('string');
     expect(countMemories()).toBe(0);
     expect(countPendingProposals()).toBe(1);
+
+    // 写入侧必须带上会话归属：chat 页的内联确认卡按 `source_session_id` 精确取「这次
+    // 对话触发的提议」，漏写会让工具产生的提议只出现在设置页、对话里永远看不到。
+    const row = dbModule.sqliteGet<{ source_session_id: string | null }>(
+      'SELECT source_session_id FROM memory_proposals WHERE user_id = ?',
+      [USER_ID],
+    );
+    expect(row?.source_session_id).toBe('s-tool');
+  });
+});
+
+describe('写入侧 · 会话归属（source_session_id）', () => {
+  it('自动抽取提议落库带上 source_session_id', async () => {
+    dbModule.sqliteRun(
+      `INSERT INTO sessions (id, user_id, title, metadata_json, state_status)
+       VALUES ('s-auto', ?, 'demo', '{}', 'idle')`,
+      [USER_ID],
+    );
+    const extractionStore = await import('../../memory/memory-extraction-store.js');
+
+    const result = extractionStore.upsertExtractedMemories(
+      USER_ID,
+      [
+        {
+          type: 'fact',
+          key: 'repo.build',
+          value: '以后构建统一走 bun run build',
+          confidence: 0.9,
+        },
+      ],
+      null,
+      {
+        enabled: true,
+        autoExtract: true,
+        maxTokenBudget: 2000,
+        minConfidence: 0.3,
+        autoWriteMinConfidence: 0.65,
+        reviewLowConfidence: true,
+      },
+      { origin: 'auto_extract', sessionId: 's-auto' },
+    );
+
+    expect(result.proposed).toBe(1);
+    const rows = dbModule.sqliteAll<{ source_session_id: string | null; status: string }>(
+      'SELECT source_session_id, status FROM memory_proposals WHERE user_id = ?',
+      [USER_ID],
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.status).toBe('pending');
+    expect(rows[0]?.source_session_id).toBe('s-auto');
   });
 });
 

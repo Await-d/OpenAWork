@@ -51,7 +51,6 @@ import type {
   SessionPermissionMode,
   SubagentNotice,
   UpstreamStreamSummary,
-  WorkflowRuntimeState,
 } from '@openAwork/shared';
 import type {
   PendingQuestionRequest,
@@ -160,7 +159,6 @@ export interface ChatSessionSwitchDeps {
   readonly setThinkingEnabled: Dispatch<SetStateAction<boolean>>;
   readonly setVisibleMessageCount: Dispatch<SetStateAction<number>>;
   readonly setWebSearchEnabled: Dispatch<SetStateAction<boolean>>;
-  readonly setWorkflowRuntime: Dispatch<SetStateAction<WorkflowRuntimeState | null>>;
   readonly skeletonDelayTimerRef: RefObject<number | null>;
   readonly startSessionSwitchTransition: TransitionStartFunction;
   readonly streamFrameHandleRef: MutableRefObject<StreamFrameHandle | null>;
@@ -254,7 +252,6 @@ export function runChatSessionSwitchEffect(deps: ChatSessionSwitchDeps): (() => 
     setThinkingEnabled,
     setVisibleMessageCount,
     setWebSearchEnabled,
-    setWorkflowRuntime,
     skeletonDelayTimerRef,
     startSessionSwitchTransition,
     streamFrameHandleRef,
@@ -346,7 +343,6 @@ export function runChatSessionSwitchEffect(deps: ChatSessionSwitchDeps): (() => 
       setSessionTodos([]);
       setChildSessions([]);
       setSessionTasks([]);
-      setWorkflowRuntime(null);
       setPendingPermissions([]);
       setPendingQuestions([]);
       setSubagentNotices([]);
@@ -480,7 +476,6 @@ export function runChatSessionSwitchEffect(deps: ChatSessionSwitchDeps): (() => 
           setSessionTodos(prepared.sessionTodos);
           setChildSessions(recovery.children);
           setSessionTasks(recovery.tasks);
-          setWorkflowRuntime(prepared.session.workflowRuntime ?? null);
           setPendingPermissions(prepared.pendingPermissions);
           setPendingQuestions(prepared.pendingQuestions);
           setSubagentNotices(collectSubagentNotices(recovery.session?.messages ?? []));
@@ -596,7 +591,6 @@ export function runChatSessionSwitchEffect(deps: ChatSessionSwitchDeps): (() => 
   setServerTotalTurnCount(null);
   setChildSessions([]);
   setSessionTasks([]);
-  setWorkflowRuntime(null);
   setPendingPermissions([]);
   setPendingQuestions([]);
   setSessionStateStatus(null);
@@ -715,7 +709,6 @@ export function runChatSessionSwitchEffect(deps: ChatSessionSwitchDeps): (() => 
           setSessionTodos(prepared.sessionTodos);
           setChildSessions(recovery.children);
           setSessionTasks(recovery.tasks);
-          setWorkflowRuntime(prepared.session.workflowRuntime ?? null);
           setPendingPermissions(prepared.pendingPermissions);
           setPendingQuestions(prepared.pendingQuestions);
           // 通知与消息同源解析（synthetic 不进 transcript）：每次应用 recovery

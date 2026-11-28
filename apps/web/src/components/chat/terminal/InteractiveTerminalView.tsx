@@ -8,6 +8,8 @@
  * 交互能力（T-01 ~ T-04）：
  *  - 搜索：Ctrl/⌘+F，SearchAddon 增量查找 + 「无结果」反馈；
  *  - 剪贴板：Ctrl/⌘+Shift+C / +Shift+V，走输入队列而非 `term.paste()`；
+ *    **读不到剪贴板时**（http + 内网 IP 没有 Clipboard API）`+Shift+V` 放行给浏览器
+ *    原生粘贴，右键「粘贴」改为聚焦终端 + 可执行指引 —— 详见 `terminal-key-handlers.ts`；
  *  - 清屏：Ctrl/⌘+K 清本地缓冲，Ctrl/⌘+L 发 `\x0c` 交给 shell；
  *  - 右键菜单：面板命令段（新建 / 拆分 / 终止 / 重命名 / 关闭）+ 复制 / 粘贴 / 全选 / 清屏 / 搜索 / 选中即复制；
  *  - 焦点环：容器 `:focus-within` 显示 accent 描边。
@@ -18,6 +20,13 @@ import { TerminalContextMenu, type TerminalContextMenuItem } from './TerminalCon
 import { TerminalPasteConfirm } from './TerminalPasteConfirm.js';
 import { TerminalScrollToBottomButton } from './TerminalScrollToBottomButton.js';
 import { TerminalSearchBar } from './TerminalSearchBar.js';
+import {
+  DEGRADED_TERMINAL_HINT,
+  DEGRADED_TERMINAL_LABEL,
+  canRebuildAsInteractive,
+  rebuildActionLabel,
+  rebuildActionTitle,
+} from './terminal-degraded-repair.js';
 import { useTerminalSession } from './use-terminal-session.js';
 import './terminal-overlay.css';
 
@@ -42,6 +51,12 @@ interface InteractiveTerminalViewProps {
   menuItems?: TerminalContextMenuItem[];
   /** 原地重启令牌：变化即重建 xterm 与输出流（见 `useTerminalSession`）。 */
   restartToken?: number;
+  /**
+   * 「以交互终端重建」入口：仅在 `canRebuildAsInteractive(terminal)` 为真时展示。
+   * 由 pane 接到 `paneActions.restartTerminal`（同一 terminalId 原地重启，
+   * 网关会把新进程的 PTY 能力写回行元数据）。
+   */
+  onRebuildInteractive?: (terminalId: string) => void;
 }
 
 export function InteractiveTerminalView({
@@ -54,6 +69,7 @@ export function InteractiveTerminalView({
   onTitleChange,
   menuItems,
   restartToken,
+  onRebuildInteractive,
 }: InteractiveTerminalViewProps) {
   const session = useTerminalSession({
     gatewayUrl,
@@ -87,6 +103,16 @@ export function InteractiveTerminalView({
    * 能力未知（缺省）不提示，防止对旧后端误报。
    */
   const degraded = terminal.interactive === false;
+  /**
+   * 「以交互终端重建」入口是否可用。
+   *
+   * `restartToken > 0` 表示**本标签里重开过**：重开换的是新进程，网关已把新进程的
+   * 能力写回行元数据。此时若仍显示降级，说明当前运行时确实没有 PTY —— 再点一次只会
+   * 得到同样的结果，于是收掉按钮、换成明确结论，而不是留一个「点了没用」的入口。
+   */
+  const rebuiltAlready = (restartToken ?? 0) > 0;
+  const rebuiltWithoutPty = rebuiltAlready && degraded;
+  const repairable = degraded && !rebuiltWithoutPty && canRebuildAsInteractive(terminal);
 
   return (
     <div className="terminal-root" data-testid={`terminal-view-${terminal.terminalId}`}>
@@ -111,9 +137,26 @@ export function InteractiveTerminalView({
           className="terminal-degraded-chip"
           role="status"
           data-testid="terminal-degraded-chip"
-          title="当前后端没有真实 PTY（管道模式）：命令仍可执行，但没有行编辑 / 方向键 / Tab 补全 / TUI 支持。"
+          title={DEGRADED_TERMINAL_HINT}
         >
-          降级终端 · 无行编辑 / TUI
+          <span className="terminal-degraded-chip__dot" aria-hidden="true" />
+          <span className="terminal-degraded-chip__label">{DEGRADED_TERMINAL_LABEL}</span>
+          {rebuiltWithoutPty ? (
+            // 重建后仍是管道后端：说明当前运行时确实没有 PTY，别再给一个点了也
+            // 不会再变好的按钮（点第二次只会得到同样的结果）。
+            <span className="terminal-degraded-chip__note">当前运行时无 PTY</span>
+          ) : null}
+          {repairable && onRebuildInteractive ? (
+            <button
+              type="button"
+              className="terminal-degraded-chip__action"
+              data-testid="terminal-degraded-rebuild"
+              title={rebuildActionTitle()}
+              onClick={() => onRebuildInteractive(terminal.terminalId)}
+            >
+              {rebuildActionLabel()}
+            </button>
+          ) : null}
         </span>
       ) : null}
       <TerminalSearchBar

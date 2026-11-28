@@ -21,6 +21,22 @@
 import type { Message } from '@openAwork/shared';
 import { groupMessagesByApiRound, estimateGroupTokens } from './message-grouping.js';
 
+// ─── Synthetic marker ────────────────────────────────────────────────────────
+
+/**
+ * 合成占位消息的 id 前缀。
+ *
+ * 这条消息只存在于投影结果的内存里（用于满足「首条必须是 user」的上游约束），
+ * **永远不会落库**。任何把它当消息 id 持久化的地方都会得到一个悬空引用 ——
+ * `filterCompacted` 用它做 tail 锚点时会匹配不到任何行，从而把本该保留的近期
+ * 上下文整段丢弃。需要持久化 tail 锚点时，必须跳过这类合成 id。
+ */
+export const REACTIVE_COMPACT_SYNTHETIC_ID_PREFIX = 'reactive-compact-marker-';
+
+export function isReactiveCompactSyntheticId(id: string): boolean {
+  return id.startsWith(REACTIVE_COMPACT_SYNTHETIC_ID_PREFIX);
+}
+
 // ─── Types ───────────────────────────────────────────────────────────────────
 
 export interface ReactiveCompactResult {

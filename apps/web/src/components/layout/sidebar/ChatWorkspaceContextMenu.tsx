@@ -1,4 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { formatWorkspaceGroupDeleteLabel } from '../workspace/workspace-group-deletion.js';
+import { formatWorkspaceGroupPathEditLabel } from '../workspace/workspace-group-path-edit.js';
 
 const FolderIcon = () => (
   <svg
@@ -53,16 +55,32 @@ const TrashIcon = () => (
 );
 
 export interface ChatWorkspaceContextMenuProps {
-  workspacePath: string;
+  /** 分组关联的工作区路径；`null` 表示未绑定工作区的「会话」分组。 */
+  workspacePath: string | null;
   workspaceLabel: string;
+  /** 组内会话总数（含子会话）：决定删除项是「连同会话删」还是「仅移除工作区」。 */
+  sessionCount: number;
   x: number;
   y: number;
-  isUnbound: boolean;
   isActive: boolean;
   onClose: () => void;
   onActivate: () => void;
   onCopyPath: () => void;
-  onRemove: () => void;
+  /**
+   * 请求「编辑工作区路径」（改路径并迁移组内会话）。
+   *
+   * 与「重命名」不是同一件事：这里会改写组内会话的工作区绑定，调用方需先确认。
+   * 未绑定的「会话」分组没有路径可编辑，菜单项自动禁用。
+   */
+  onRequestEditPath: () => void;
+  /**
+   * 请求删除（打开确认弹窗）。
+   *
+   * 刻意不叫 `onRemove`：这条入口会**连同其下会话一起删除**，而旧实现只把工作区
+   * 从「已保存工作区」里摘掉——分组会因为会话仍在而立刻重新长回来，用户看到的是
+   * 「删了没反应」。命名必须体现真实语义。
+   */
+  onRequestDelete: () => void;
 }
 
 const menuStyle: React.CSSProperties = {
@@ -137,18 +155,25 @@ function MenuItem({
 }
 
 export default function ChatWorkspaceContextMenu({
-  workspacePath: _workspacePath,
-  workspaceLabel: _workspaceLabel,
+  workspacePath,
+  workspaceLabel,
+  sessionCount,
   x,
   y,
-  isUnbound,
   isActive,
   onClose,
   onActivate,
   onCopyPath,
-  onRemove,
+  onRequestEditPath,
+  onRequestDelete,
 }: ChatWorkspaceContextMenuProps) {
   const menuRef = useRef<HTMLDivElement>(null);
+  const isUnbound = workspacePath === null;
+  const deleteLabel = formatWorkspaceGroupDeleteLabel({
+    workspacePath,
+    workspaceLabel,
+    sessionCount,
+  });
 
   useEffect(() => {
     const handleMouseDown = (event: MouseEvent) => {
@@ -198,16 +223,25 @@ export default function ChatWorkspaceContextMenu({
         }}
         disabled={isUnbound}
       />
+      <MenuItem
+        label={formatWorkspaceGroupPathEditLabel({ workspacePath, sessionCount })}
+        icon={<FolderIcon />}
+        onClick={() => {
+          onRequestEditPath();
+          onClose();
+        }}
+        disabled={isUnbound}
+      />
       <hr style={sepStyle} />
       <MenuItem
-        label="移除工作区"
+        label={deleteLabel}
         icon={<TrashIcon />}
         onClick={() => {
-          onRemove();
+          onRequestDelete();
           onClose();
         }}
         danger
-        disabled={isUnbound}
+        disabled={isUnbound && sessionCount === 0}
       />
     </div>
   );

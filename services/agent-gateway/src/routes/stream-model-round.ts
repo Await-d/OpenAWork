@@ -36,11 +36,7 @@ import {
   filterCompacted,
   type UnifiedMessage,
 } from '../message/message-to-model-messages.js';
-import {
-  appendSessionMessageV2,
-  markToolPartsCompactedV2,
-  updateSessionMessagesStatusByRequestScope,
-} from '../message/message-v2-adapter.js';
+import { appendSessionMessageV2, markToolPartsCompactedV2 } from '../message/message-v2-adapter.js';
 import { streamMessagesWithParts } from '../message/message-store-v2.js';
 import { buildModifiedFilesSummaryContent } from '../tools/modified-files-summary.js';
 import {
@@ -1060,6 +1056,65 @@ function createIntermediateAssistantRequestId(clientRequestId: string, round: nu
   return `${clientRequestId}:assistant:${round}`;
 }
 
+/**
+ * 请求失败时落一条 `status: 'error'` 的终轮消息。
+ *
+ * 失败轮本身从未落库（`finalizeAssistant` 只在正常结束 / 取消时调用），所以这里
+ * 只需要**新增一条**错误消息，绝不能回溯改写本请求下已完成的中间轮与工具结果：
+ * 那些轮次是成功的，改写只会让用户看到「每条工具卡片下面都挂着错误」，而工具其实
+ * 全都成功了（2026-11-26 现场：上游 `502: Proxy error` 让 15 个成功的工具轮全部
+ * 变成 error，真正的错误原因反而因为没落库而在刷新后消失）。
+ *
+ * 历史实现 `markFailedRequestScopeMessages()` 走的正是
+ * `updateSessionMessagesStatusByRequestScope({ roles: ['assistant', 'tool'] })`
+ * —— 按 `clientRequestId` 前缀把整族消息改写成 error，已删除。
+ *
+ * `replaceExisting` 只精确命中同一 `clientRequestId` + `role` 的行（adapter 侧
+ * `deleteSessionMessagesByExactRequestRole`），因此重试同一请求不会堆出两条错误消息。
+ */
+export function persistFailedRoundMessage(input: {
+  agentId?: string | null;
+  clientRequestId: string;
+  code: string;
+  message: string;
+  modelID?: string;
+  providerID?: string;
+  sessionId: string;
+  technicalDetail?: string;
+  userId: string;
+}): void {
+  try {
+    appendSessionMessageV2({
+      sessionId: input.sessionId,
+      userId: input.userId,
+      role: 'assistant',
+      content: buildErrorContent(input.code, input.message, input.technicalDetail),
+      clientRequestId: input.clientRequestId,
+      status: 'error',
+      replaceExisting: true,
+      ...(input.modelID ? { modelID: input.modelID } : {}),
+      ...(input.providerID ? { providerID: input.providerID } : {}),
+      ...(input.agentId ? { agentId: input.agentId } : {}),
+    });
+  } catch (error) {
+    // 错误处理路径**不允许再抛**：本函数全部调用点都在 `catch (err)` 块内
+    // （`stream-model-round.ts` 的三处失败分支）。在这里抛出等于用「落库失败」
+    // 覆盖调用方正在处理的原始错误——2026-11-27 现场就是这个形状：网关关闭流程
+    // 已 `closeDb()`，落库抛 `Database has closed`，用户看到的是它，
+    // 真正的上游原因永久丢失。
+    //
+    // 降级口径：只记 warn。调用方仍持有原始错误，照常推送 / 收尾 / 写审计，
+    // 因此「失败轮没落库」的代价仅限「刷新后看不到这条错误气泡」，远小于
+    // 「错误原因被替换」。
+    logGatewayWarn('失败轮消息落库失败（已跳过，原始错误仍在调用方）', {
+      sessionId: input.sessionId,
+      clientRequestId: input.clientRequestId,
+      code: input.code,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
 function mergeStreamUsageSummary(
   previous: StreamUsageSummary | undefined,
   next: StreamUsageSummary,
@@ -1642,15 +1697,6 @@ export async function runModelRound(input: {
       );
     }
   };
-  const markFailedRequestScopeMessages = () => {
-    updateSessionMessagesStatusByRequestScope({
-      clientRequestId: input.clientRequestId,
-      roles: ['assistant', 'tool'],
-      sessionId: input.sessionId,
-      status: 'error',
-      userId: input.userId,
-    });
-  };
 
   // ── v2-only upstream pipeline ─────────────────────────────────────
   //
@@ -1861,7 +1907,19 @@ export async function runModelRound(input: {
                 userMessage: chunkWithMeta.technicalDetail ?? chunkWithMeta.message,
                 technicalDetail: chunkWithMeta.technicalDetail ?? chunkWithMeta.message,
               };
-              markFailedRequestScopeMessages();
+              // 只落这一条失败轮的消息：历史轮次是成功的，任何「按请求族回溯
+              // 改写 status」都会让用户看到满屏「错误」而工具其实全都成功。
+              persistFailedRoundMessage({
+                sessionId: input.sessionId,
+                userId: input.userId,
+                clientRequestId: input.clientRequestId,
+                code: streamedUpstreamError.code,
+                message: streamedUpstreamError.userMessage ?? streamedUpstreamError.message,
+                technicalDetail: streamedUpstreamError.technicalDetail,
+                modelID: input.route.model,
+                ...(routeProviderId ? { providerID: routeProviderId } : {}),
+                ...(input.agentId ? { agentId: input.agentId } : {}),
+              });
             }
 
             accumulateChunk(state, clientChunk);
@@ -1910,19 +1968,17 @@ export async function runModelRound(input: {
         },
         isError: true,
       });
-      markFailedRequestScopeMessages();
       const userFacingMessage = buildUserFacingStreamErrorMessage({
         classificationMessage: classification.message,
         fallbackMessage: message,
       });
-      appendSessionMessageV2({
+      persistFailedRoundMessage({
         sessionId: input.sessionId,
         userId: input.userId,
-        role: 'assistant',
-        content: buildErrorContent('V2_UPSTREAM_ERROR', userFacingMessage, message),
         clientRequestId: input.clientRequestId,
-        status: 'error',
-        replaceExisting: true,
+        code: 'V2_UPSTREAM_ERROR',
+        message: userFacingMessage,
+        technicalDetail: message,
         modelID: input.route.model,
         ...(routeProviderId ? { providerID: routeProviderId } : {}),
         ...(input.agentId ? { agentId: input.agentId } : {}),
@@ -2091,7 +2147,6 @@ export async function runModelRound(input: {
       input: { model: input.route.model, round: input.round },
       output: { message, code: 'STREAM_ERROR' },
     });
-    markFailedRequestScopeMessages();
     const userFacingMessage = buildUserFacingStreamErrorMessage({
       classificationMessage: classification.message,
       fallbackMessage: message,
@@ -2112,14 +2167,13 @@ export async function runModelRound(input: {
       output: streamSummaryLog.output,
       isError: streamSummaryLog.isError,
     });
-    appendSessionMessageV2({
+    persistFailedRoundMessage({
       sessionId: input.sessionId,
       userId: input.userId,
-      role: 'assistant',
-      content: buildErrorContent('STREAM_ERROR', userFacingMessage, message),
       clientRequestId: input.clientRequestId,
-      status: 'error',
-      replaceExisting: true,
+      code: 'STREAM_ERROR',
+      message: userFacingMessage,
+      technicalDetail: message,
       modelID: input.route.model,
       ...(routeProviderId ? { providerID: routeProviderId } : {}),
       ...(input.agentId ? { agentId: input.agentId } : {}),

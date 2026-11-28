@@ -1043,6 +1043,11 @@ export async function migrate(): Promise<void> {
   db.exec(
     'CREATE INDEX IF NOT EXISTS idx_permission_grants_user_tool ON permission_grants(user_id, tool_name)',
   );
+  // 记录授权是在哪个工作区产生的。用途只有一个：设置页保存某个工作区的 rules
+  // 时只回收**该工作区**的 grant。历史行（升级前写入）保持 `''`，对账时一律跳过——
+  // 否则一次设置页保存就会把用户在其它工作区的永久授权全部删掉，回到那些工作区
+  // 又要重新点一遍审批（这正是「同一工作区反复申请」的放大器）。
+  ensureColumn('permission_grants', 'workspace_root', "TEXT NOT NULL DEFAULT ''");
   migratePermanentPermissionGrants();
 
   db.exec(`
@@ -2883,6 +2888,7 @@ function migrateMemoryGovernance(): void {
       origin TEXT NOT NULL,
       confidence REAL DEFAULT NULL,
       source_json TEXT DEFAULT NULL,
+      source_session_id TEXT DEFAULT NULL,
       dedupe_key TEXT DEFAULT NULL,
       status TEXT NOT NULL DEFAULT 'pending',
       multi_item INTEGER NOT NULL DEFAULT 0,
@@ -2906,6 +2912,15 @@ function migrateMemoryGovernance(): void {
     `CREATE UNIQUE INDEX IF NOT EXISTS idx_memory_proposals_pending_dedupe
      ON memory_proposals(user_id, dedupe_key)
      WHERE dedupe_key IS NOT NULL AND status = 'pending'`,
+  );
+  // 提议的**来源会话**：chat 页面要按「这次对话触发的提议」就地弹确认卡，而
+  // scope（user / workspace）粒度太粗——同一用户其它会话产生的待确认会被一起
+  // 拉进来，用户看到的是「我没在这个对话里说过这个」。默认 NULL：历史行与
+  // 非会话来源（渠道、维护任务、团队初始化）保持缺席，内联卡只取有值且等于
+  // 当前会话的行。
+  ensureColumn('memory_proposals', 'source_session_id', 'TEXT DEFAULT NULL');
+  db.exec(
+    'CREATE INDEX IF NOT EXISTS idx_memory_proposals_source_session ON memory_proposals(user_id, source_session_id, status)',
   );
 
   // ── 「保留原状 / 已拒绝」抑制表：同内容不再重复询问 ──

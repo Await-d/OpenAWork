@@ -77,6 +77,42 @@ describe('Claude Code 输入适配', () => {
     });
   });
 
+  it('透传 AskUserQuestion 的 nodeId / round / recommended 字段', () => {
+    // 这三个字段都在 `question` 工具的 zod 契约里（`recommended` 还驱动前端
+    // 「推荐」徽标），适配层此前静默丢弃，模型传了也不生效。
+    const normalized = normalizeInputForCanonical('AskUserQuestion', {
+      questions: [
+        {
+          question: '选择环境？',
+          header: '环境',
+          nodeId: 'agent-commission-closure',
+          round: 1,
+          options: [{ label: '预览', description: '预览环境', recommended: true }],
+        },
+      ],
+    });
+
+    expect(normalized.normalizedFields).toMatchObject({
+      questions: [
+        {
+          nodeId: 'agent-commission-closure',
+          round: 1,
+          options: [{ label: '预览', recommended: true }],
+        },
+      ],
+    });
+  });
+
+  it('AskUserQuestion 的非对象元素原样透传，交给下游 zod 报真实类型错误', () => {
+    const normalized = normalizeInputForCanonical('AskUserQuestion', {
+      questions: ['annotations":{"round":1}Junkdata 1 Here:'],
+    });
+
+    const questions = normalized.normalizedFields['questions'] as unknown[];
+    expect(typeof questions[0]).toBe('string');
+    expect(questions[0]).toBe('annotations":{"round":1}Junkdata 1 Here:');
+  });
+
   it('拒绝缺少子代理类型的 Agent 请求', () => {
     expect(() =>
       normalizeInputForCanonical('Agent', {
@@ -97,13 +133,18 @@ describe('Claude Code 输入适配', () => {
     ).toThrow(UnsupportedToolError);
   });
 
-  it('向模型声明可透传的提问预览字段', () => {
+  it('向模型声明的提问 schema 与本地 question 契约对齐', () => {
     const tool = buildGatewayToolDefinitions().find(
       (definition) => definition.function.name === 'AskUserQuestion',
     );
+    const serialized = JSON.stringify(tool?.function.parameters.properties['questions']);
 
-    expect(JSON.stringify(tool?.function.parameters.properties['questions'])).toContain(
-      '"preview"',
-    );
+    // 可透传字段：选项预览 + 推荐标记 + 澄清轮次绑定。
+    expect(serialized).toContain('"preview"');
+    expect(serialized).toContain('"recommended"');
+    expect(serialized).toContain('"nodeId"');
+    expect(serialized).toContain('"round"');
+    // 从未被任何代码消费，且会诱使模型把注解塞进 questions 数组。
+    expect(serialized).not.toContain('annotations');
   });
 });

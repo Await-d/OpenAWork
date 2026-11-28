@@ -1,5 +1,5 @@
 import { SubagentProgressProvider } from '../../components/chat/subagent-progress.js';
-import type { InputImageContent, SubagentNotice, WorkflowRuntimeState } from '@openAwork/shared';
+import type { InputImageContent, SubagentNotice } from '@openAwork/shared';
 import type { AttachmentItem } from '@openAwork/shared-ui';
 import type { Session, SessionRunQueueState, SessionTask } from '@openAwork/web-client';
 import {
@@ -52,6 +52,7 @@ import { useMcpServerRetry } from './hooks/use-mcp-server-retry.js';
 import { useProviderFastMode } from './hooks/use-provider-fast-mode.js';
 import { useRenderMessageActions } from './hooks/use-render-message-actions.js';
 import { useEnsureMessageVisible } from './hooks/use-ensure-message-visible.js';
+import { useSessionTurnIndex } from './hooks/use-session-turn-index.js';
 import { toast } from '../../components/common/feedback/ToastNotification.js';
 import WorkspacePickerModal from '../../components/common/modal/WorkspacePickerModal.js';
 import SshWorkspacePickerModal from '../../components/common/modal/SshWorkspacePickerModal.js';
@@ -123,6 +124,7 @@ import { BackgroundTaskQuickChip } from './panels/background-task-quick-chip.js'
 
 import {
   buildUserHistoryJumpItems,
+  buildUserHistoryJumpItemsFromTurns,
   UserHistoryJumpList,
 } from './history/user-history-jump-list.js';
 import {
@@ -165,6 +167,8 @@ import { useChatPageDerivations } from './hooks/use-chat-page-derivations.js';
 import { runSessionAttachEffect } from './hooks/run-session-attach-effect.js';
 import { runChatSessionSwitchEffect } from './hooks/run-chat-session-switch-effect.js';
 import { useChatUiActions } from './hooks/use-chat-ui-actions.js';
+import { useChatFileOpen } from './hooks/use-chat-file-open.js';
+import { useCreatedWorkspaceSelection } from './hooks/use-created-workspace-selection.js';
 import { resolveChatUiWorkspaceScope, useChatUiState } from './hooks/use-chat-ui-state.js';
 import { useProviderModelInfo } from './conversation/settings/use-provider-model-info.js';
 import { useScrollManager } from '../../components/conversation-runtime/scroll/use-scroll-manager.js';
@@ -199,6 +203,8 @@ import { useMessageMultiSelect } from '../../components/chat/message/message-mul
 import { useBookmarkStore } from '../../stores/chat/bookmarks.js';
 import { useChatPageShortcuts } from './hooks/use-chat-page-shortcuts.js';
 import { useChatConversationViewProps } from './conversation/use-chat-conversation-view-props.js';
+import { usePendingMemoryProposals } from './hooks/use-pending-memory-proposals.js';
+import { MemoryProposalCardStack } from '../../components/chat/misc/memory-proposal-card.js';
 import { ClassicChatRegion } from './layout/ClassicChatRegion.js';
 import { FusionChatRegion } from './layout/FusionChatRegion.js';
 import { TerminalPanel } from './panels/TerminalPanel.js';
@@ -512,7 +518,6 @@ export default function ChatPage() {
     token,
     requestSessionListRefresh,
   });
-  const [workflowRuntime, setWorkflowRuntime] = useState<WorkflowRuntimeState | null>(null);
   const devServerDetectedTerminalIdsRef = useRef<Set<string>>(new Set());
   const [isSessionSnapshotReady, setIsSessionSnapshotReady] = useState(false);
   const sessionMetadataDirtyRef = useRef(false);
@@ -805,7 +810,6 @@ export default function ChatPage() {
     setSessionTodos([]);
     setChildSessions([]);
     setSessionTasks([]);
-    setWorkflowRuntime(null);
     setPendingPermissions([]);
     setPendingQuestions([]);
     setSessionStateStatus(null);
@@ -1283,7 +1287,30 @@ export default function ChatPage() {
     subAgentRunItems,
     onExplicitChildSessionSelected: rememberActiveChildSession,
   });
-  const userHistoryJumpItems = useMemo(() => buildUserHistoryJumpItems(messages), [messages]);
+  /**
+   * 轮次台账：服务端全量 user 消息（真实轮次号 + 摘要 + messageId）。
+   *
+   * 固定提问条与右侧历史跳转列表**共用这一份**数据。不用 `messages` 派生是因为它
+   * 只覆盖已加载范围：更早的轮次列不出来，序号也只是窗口内序号。
+   */
+  const userMessageCount = useMemo(
+    () => messages.reduce((count, message) => (message.role === 'user' ? count + 1 : count), 0),
+    [messages],
+  );
+  const sessionTurnIndex = useSessionTurnIndex({
+    sessionId: currentSessionId,
+    gatewayUrl,
+    token,
+    userMessageCount,
+  });
+  const userHistoryJumpItems = useMemo(
+    () =>
+      sessionTurnIndex.turns.length > 0
+        ? buildUserHistoryJumpItemsFromTurns(sessionTurnIndex.turns)
+        : // 台账尚未返回 / 拉取失败：退回本地派生，至少让已加载的轮次可跳
+          buildUserHistoryJumpItems(messages),
+    [messages, sessionTurnIndex.turns],
+  );
   /**
    * Latest non-streaming assistant **reply** id. `CollapsibleAssistantContent`
    * skips its auto-fold for this exact message so the most recent reply
@@ -1526,7 +1553,6 @@ export default function ChatPage() {
         setSessionTodos,
         setChildSessions,
         setSessionTasks,
-        setWorkflowRuntime,
         setPendingPermissions,
         setPendingQuestions,
         setSessionStateStatus,
@@ -1705,7 +1731,6 @@ export default function ChatPage() {
           setSessionTodos(prepared.sessionTodos);
           setChildSessions(session.children);
           setSessionTasks(session.tasks);
-          setWorkflowRuntime(prepared.session.workflowRuntime ?? null);
           setPendingPermissions(prepared.pendingPermissions);
           setPendingQuestions(prepared.pendingQuestions);
           // 父任务状态变化（例如子代理结算）会走到这里；通知必须同源刷新，
@@ -1856,7 +1881,6 @@ export default function ChatPage() {
       setThinkingEnabled,
       setVisibleMessageCount,
       setWebSearchEnabled,
-      setWorkflowRuntime,
       skeletonDelayTimerRef,
       startSessionSwitchTransition,
       streamFrameHandleRef,
@@ -2412,6 +2436,7 @@ export default function ChatPage() {
       token,
       gatewayUrl,
       currentSessionId,
+      activeSessionRef,
       composerCommandDescriptors,
       appendAssistantDerivedMessages,
       appendAssistantEventMessages,
@@ -2419,19 +2444,22 @@ export default function ChatPage() {
       setRightPanelState,
       setRightOpen,
       setRightTab,
-      fileEditor,
-      openFileRef: openRef,
-      setFileEditorAvailable,
-      openFileInDockPanel: dockOwnsWorkspacePanels
-        ? () => openWorkspacePanelTab('code')
-        : undefined,
-      setEditorMode,
-      setEditorPaneTab,
+      saveFile: fileEditor.saveFile,
       setSaving,
       splitDragging,
       splitContainerRef,
       setSplitPos,
     });
+  useChatFileOpen({
+    dockOwnsWorkspacePanels,
+    openFile: fileEditor.openFile,
+    openFileRef: openRef,
+    setFileEditorAvailable,
+    setSidePanelActiveTab,
+    setReviewPanelOpened,
+    setEditorMode,
+    setEditorPaneTab,
+  });
 
   // ─── 重试与历史编辑域 — 抽到 useChatRetryAndEdit。
   // 参见 docs/architecture/chat-page-split-plan.md 域 E。
@@ -2678,6 +2706,15 @@ export default function ChatPage() {
   );
 
   /**
+   * 「新建工作空间」入口的落地收口（本地 / SSH）：只登记工作区 + 设为全局选中，
+   * **不改写当前会话的工作区绑定**——理由与被守住的不变量见
+   * `use-created-workspace-selection.ts` 的模块注释（复用「选择工作区」的收口会把
+   * 创建前活跃的会话搬进刚建好的空目录）。
+   */
+  const { applyCreatedWorkspaceSelection, applyCreatedSshWorkspaceSelection } =
+    useCreatedWorkspaceSelection();
+
+  /**
    * 工作区选择弹窗：本地 + SSH 双来源。与侧栏头部 ＋ 共用同一份接线
    * （来源状态、SSH 连接 CRUD、两个弹窗的 props 组装），避免两处各写一套。
    *
@@ -2697,6 +2734,8 @@ export default function ChatPage() {
     initialSshConnectionId: selectedSshConnectionId,
     onSelectLocal: applyWorkspaceSelection,
     onSelectSsh: applySshWorkspaceSelection,
+    onCreateLocal: applyCreatedWorkspaceSelection,
+    onCreateSsh: applyCreatedSshWorkspaceSelection,
     localSource: {
       fetchTree: workspace.fetchTree,
       createDirectory: workspace.createDirectory,
@@ -3117,6 +3156,43 @@ export default function ChatPage() {
     textareaRef,
   });
 
+  // ─── 会话内联记忆提议（转录尾部确认卡）─────────────────────────────────────
+  // 记忆写入是「提议优先」的：自动抽取与 memory_manage 都不直接落记忆，只写一条
+  // pending 提议。这里把确认入口就地搬到转录尾部，免得用户为了点一次「记住」还要
+  // 跳去设置页。
+  const memoryProposals = usePendingMemoryProposals({
+    active: isPageActive,
+    gatewayUrl,
+    sessionId: currentSessionId,
+    token,
+  });
+  // 刷新窗口：**只**在「本会话回到空闲、且快照已落定」时拉一次，不做轮询。
+  // 自动抽取发生在网关回合收尾；attach / 快照落定则是「页面刚接上、列表可能已变」的
+  // 另一个时刻。`memoryProposalSettledSessionRef` 记「这一轮空闲窗口已经拉过」，
+  // 会话转忙时清空，于是下一次空闲会再拉一次，而同一窗口内的重渲染不会重复请求。
+  const memoryProposalSettledSessionRef = useRef<string | null>(null);
+  const { refresh: refreshMemoryProposals } = memoryProposals;
+  useEffect(() => {
+    if (!isPageActive || !currentSessionId || !isSessionSnapshotReady) {
+      return;
+    }
+    if (remoteSessionBusyState !== null) {
+      writeRefCurrent(memoryProposalSettledSessionRef, null);
+      return;
+    }
+    if (memoryProposalSettledSessionRef.current === currentSessionId) {
+      return;
+    }
+    writeRefCurrent(memoryProposalSettledSessionRef, currentSessionId);
+    void refreshMemoryProposals();
+  }, [
+    currentSessionId,
+    isPageActive,
+    isSessionSnapshotReady,
+    refreshMemoryProposals,
+    remoteSessionBusyState,
+  ]);
+
   // P1 组装层瘦身：fusion / classic 两分支共享的 <ChatConversationView> props 只组装一次。
   // 分支差异（compact 与 topBar）由 layout/{Fusion,Classic}ChatRegion 负责。
   const composerActions = useChatComposerActions({
@@ -3176,6 +3252,19 @@ export default function ChatPage() {
           />
         )}
       </>
+    ),
+    // 流式期间不渲染：正文正在写，再叠一张要决策的卡会挤走刚流出的内容；
+    // 流完后刷新窗口会重新拉取（见上面的 refresh effect）。
+    pendingMemoryProposals: visibleStreaming ? null : (
+      <MemoryProposalCardStack
+        decidingProposalId={memoryProposals.decidingProposalId}
+        error={memoryProposals.error}
+        errorProposalId={memoryProposals.errorProposalId}
+        proposals={memoryProposals.proposals}
+        onApprove={(proposalId) => void memoryProposals.decide(proposalId, 'approve')}
+        onDismiss={memoryProposals.dismiss}
+        onReject={(proposalId) => void memoryProposals.decide(proposalId, 'reject')}
+      />
     ),
     composerRightSlot: (
       <CompanionStage
@@ -3249,6 +3338,10 @@ export default function ChatPage() {
     scrollRegionRef,
     // 一次性「滚动到目标历史消息」请求（虚拟视口据此先把目标组挂载出来）。
     pendingMessageScroll,
+    ensureMessageVisible,
+    turnIndexTurns: sessionTurnIndex.turns,
+    turnIndexHasOlder: sessionTurnIndex.hasOlder,
+    onLoadOlderTurns: sessionTurnIndex.loadOlder,
     contentColumnRef,
     bottomRef,
     onScroll: handleScroll,
@@ -3378,7 +3471,6 @@ export default function ChatPage() {
       dialogueModeLabel,
       dialogueModeReady,
       sourceBadgeLabel: sessionOriginBadge,
-      workflowRuntime,
       sessionTasks,
       editorFullScreen,
       onToggleEditorMode: () =>

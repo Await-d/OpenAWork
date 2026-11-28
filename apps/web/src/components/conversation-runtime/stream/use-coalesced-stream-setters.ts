@@ -40,6 +40,19 @@ function toResolver<T>(value: SetStateAction<T>): (previous: T) => T {
   return typeof value === 'function' ? (value as (previous: T) => T) : () => value;
 }
 
+/**
+ * 是不是一次「清空」写入（`''` 或空数组）。
+ *
+ * 清空值必须同步生效：`visibleStreaming` 直接由这两个状态的长度派生，延迟一帧就会
+ * 让实时气泡多渲染一帧并把同请求的已定稿消息替换成陈旧内容（见 `write` 的注释）。
+ */
+function isEmptyWrite(value: unknown): boolean {
+  if (value === '') {
+    return true;
+  }
+  return Array.isArray(value) && value.length === 0;
+}
+
 export function useCoalescedStreamSetters(
   input: CoalescedStreamSettersInput,
 ): CoalescedStreamSetters {
@@ -148,25 +161,83 @@ export function useCoalescedStreamSetters(
     [],
   );
 
-  return useMemo(
-    () => ({
+  return useMemo(() => {
+    /**
+     * 统一写入：**清空同步提交，非空写入合帧**。
+     *
+     * `visibleStreaming` 由 `streaming || streamingSegments.length > 0 ||
+     * streamBuffer.length > 0` 派生，而实时气泡一旦参与
+     * `mergeStreamingEntryIntoHistoricalEntries` 就会**替换**同一请求的已定稿消息。
+     * 收尾（`resetStreamState`）与轮次边界（`commitStreamingRound`）写的都是清空值，
+     * 若延迟到 rAF，`visibleStreaming` 会多真一帧 —— 那一帧里气泡带着**陈旧内容**
+     * 参与合并，把刚定稿的正文换掉。
+     *
+     * 高频的非空写入仍走合帧（那才是合帧的意义：每帧至多一次整树重渲染）。
+     */
+    const write = <T>(
+      slot: PendingSlot<T>,
+      commit: (next: T) => void,
+      setCommitted: (next: T) => void,
+      value: SetStateAction<T>,
+    ) => {
+      if (typeof value !== 'function' && isEmptyWrite(value)) {
+        // 丢掉未提交的旧写入（last-write-wins），并同步落盘清空值。
+        slot.resolve = null;
+        setCommitted(value);
+        commit(value);
+        return;
+      }
+      slot.resolve = toResolver(value);
+      schedule();
+    };
+
+    return {
       setStreamBuffer: (value: SetStateAction<string>) => {
-        pendingRef.current.buffer.resolve = toResolver(value);
-        schedule();
+        write(
+          pendingRef.current.buffer,
+          setStreamBuffer,
+          (next) => {
+            committedRef.current.buffer = next;
+          },
+          value,
+        );
       },
       setStreamThinkingBuffer: (value: SetStateAction<string>) => {
-        pendingRef.current.thinkingBuffer.resolve = toResolver(value);
-        schedule();
+        write(
+          pendingRef.current.thinkingBuffer,
+          setStreamThinkingBuffer,
+          (next) => {
+            committedRef.current.thinkingBuffer = next;
+          },
+          value,
+        );
       },
       setStreamThinkingBlocks: (value: SetStateAction<StreamingThinkingBlock[]>) => {
-        pendingRef.current.thinkingBlocks.resolve = toResolver(value);
-        schedule();
+        write(
+          pendingRef.current.thinkingBlocks,
+          setStreamThinkingBlocks,
+          (next) => {
+            committedRef.current.thinkingBlocks = next;
+          },
+          value,
+        );
       },
       setStreamingSegments: (value: SetStateAction<ChatMessagePart[]>) => {
-        pendingRef.current.segments.resolve = toResolver(value);
-        schedule();
+        write(
+          pendingRef.current.segments,
+          setStreamingSegments,
+          (next) => {
+            committedRef.current.segments = next;
+          },
+          value,
+        );
       },
-    }),
-    [schedule],
-  );
+    };
+  }, [
+    schedule,
+    setStreamBuffer,
+    setStreamThinkingBlocks,
+    setStreamThinkingBuffer,
+    setStreamingSegments,
+  ]);
 }

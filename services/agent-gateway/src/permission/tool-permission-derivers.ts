@@ -27,7 +27,12 @@ import { SCHEDULE_MANAGE_TOOL_NAME } from '../cron/schedule-manage-tool-name.js'
 import { AGENT_MANAGE_TOOL_NAME } from '../agent/agent-manage-tool-name.js';
 import { TEAM_WORKSPACE_MANAGE_TOOL_NAME } from '../team/team-workspace-manage-tool-name.js';
 import { buildApplyPatchPermissionScope } from '../tools/apply-patch-tools.js';
-import { buildBashApprovalPatterns, tokenizeCommand } from '../tools/bash-arity.js';
+import {
+  buildBashApprovalPatternGroups,
+  buildBashApprovalPatterns,
+  tokenizeCommand,
+  type BashApprovalPatternGroup,
+} from '../tools/bash-arity.js';
 import { readToolPathInput } from '../tools/tool-path-aliases.js';
 import { resolveWorkspaceReviewFilePath } from '../tools/workspace-tools.js';
 import {
@@ -53,6 +58,14 @@ export interface PermissionRequestContext {
   previewAction: string;
   /** Patterns to auto-approve when user selects "always" (matches opencode ctx.ask always). */
   always: string[];
+  /**
+   * 逐段候选（仅 bash 类工具）。
+   *
+   * `always` 是扁平聚合（向后兼容旧消费方与旧匹配路径）；本字段保留「哪条模式属于
+   * 哪条语句」的分组信息，供弹窗把「同子命令 / 同类指令」两档**逐段**展示，
+   * 以及匹配层做逐段校验。缺省（undefined）表示该工具不区分语句（MCP 等）。
+   */
+  alwaysGroups?: BashApprovalPatternGroup[];
 }
 
 /** 派生器的输入。派生器不得依赖除此之外的 sandbox 状态。 */
@@ -399,6 +412,12 @@ function buildBashLikePermissionContext(input: {
     riskLevel: 'high',
     previewAction: `${previewPrefix}: ${summarizeBashCommand(command)}`,
     always: buildBashApprovalPatterns(command),
+    // 逐段候选：让弹窗能把「同子命令 / 同类指令」按语句分别展示，
+    // 也为匹配层的逐段校验提供分组依据。无候选时省略（避免下发空数组）。
+    ...((): { alwaysGroups?: BashApprovalPatternGroup[] } => {
+      const groups = buildBashApprovalPatternGroups(command);
+      return groups.length > 0 ? { alwaysGroups: groups } : {};
+    })(),
   };
 }
 

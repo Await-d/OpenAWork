@@ -5,11 +5,8 @@
  * `routes/session-shared-read-routes.ts`）必须保持同一语义，因此这里的两个函数
  * 是它们的唯一实现。
  */
-import {
-  PERMISSION_CATEGORIES,
-  resolvePermissionCategory,
-  wildcardMatch,
-} from '@openAwork/agent-core';
+import { PERMISSION_CATEGORIES, resolvePermissionCategory } from '@openAwork/agent-core';
+import { scopeCoveredByPatterns } from './permission-approval-match.js';
 import { sqliteAll, sqliteRunWithChanges } from '../infra/db.js';
 import { appendPermissionDecisionLog } from '../session/permission-decision-log-store.js';
 import { createPermissionRepliedEvent } from '../session/session-permission-events.js';
@@ -82,7 +79,7 @@ export function cascadeApproveCoveredPendingPermissions(input: {
       WHERE session_id = ? AND status = 'pending' AND id != ? AND tool_name = ?
       ORDER BY created_at ASC`,
     [input.sessionId, input.excludeRequestId, input.category],
-  ).filter((row) => input.patterns.some((pattern) => wildcardMatch(row.scope, pattern)));
+  ).filter((row) => scopeCoveredByPatterns(row.scope, input.patterns));
 
   const cascadedRequestIds: string[] = [];
   for (const row of rows) {

@@ -99,17 +99,20 @@ describe('useComposerCallbacks', () => {
     expect(sendMessage).not.toHaveBeenCalled();
   });
 
-  it('暂停态（等待审批 / 等待回答）按 Enter 直接发送，不降级为排队', () => {
-    // paused 时网关并不持有单飞锁（暂停流已收尾并释放），若把 Enter 降级为排队，
-    // 用户在等待交互期间敲 Enter 只会静默入队，观感就是「发不出去」。
+  it('暂停态（等待审批 / 等待回答）按 Enter 排队，不硬发新一轮', () => {
+    // paused 时网关**仍会拒绝**新一轮：`routes/stream.ts` 在重放之后用
+    // `hasPendingSessionInteraction` 判定，命中即返回 409 `SESSION_PENDING_INTERACTION`。
+    // 硬发的后果比「静默入队」更糟——提问卡继续亮着、错误提示弹出、文字还留在输入框
+    // 里；而排队是「先落库、不丢」：交互消解后由网关侧 drain（`scheduleComposerQueueAutoRun`）
+    // 自动发出。会话空闲态才轮到直接发送，见下一条用例。
     const { enqueueComposerMessage, sendMessage, textarea } = renderHarness('先做这件事', {
       remoteSessionBusyState: 'paused',
     });
 
     fireEvent.keyDown(textarea, { key: 'Enter' });
 
-    expect(sendMessage).toHaveBeenCalledTimes(1);
-    expect(enqueueComposerMessage).not.toHaveBeenCalled();
+    expect(enqueueComposerMessage).toHaveBeenCalledTimes(1);
+    expect(sendMessage).not.toHaveBeenCalled();
   });
 
   it('完整 slash 命令在菜单打开时按 Enter 会直接发送，而不是再次补全', () => {

@@ -43,6 +43,7 @@ import {
   type SessionTerminalView,
   type ShellProfileOption,
 } from './terminals-api.js';
+import { compareTerminalPriority } from './terminal-ownership.js';
 
 export interface UseSessionTerminalsResult {
   /** Map keyed by terminalId for stable ordering and easy lookup. */
@@ -156,7 +157,12 @@ function sameTerminalRow(a: SessionTerminalView, b: SessionTerminalView): boolea
     a.outputPath !== b.outputPath ||
     a.backend !== b.backend ||
     a.supportsResize !== b.supportsResize ||
-    a.interactive !== b.interactive
+    a.interactive !== b.interactive ||
+    // 归属字段必须参与比较：`terminal_started` 事件先建本地行（老网关不带
+    // source/persistent），后续列表快照补齐时若被判成「没变化」，就会复用无归属的
+    // 旧对象 —— 用户的终端永远停在 Agent 组里，直到整页刷新。
+    a.source !== b.source ||
+    a.persistent !== b.persistent
   ) {
     return false;
   }
@@ -550,6 +556,13 @@ export function useSessionTerminals(
         if (event.type === 'terminal_started') {
           const startedEvent = event as StreamTerminalStartedChunk;
           const existing = previous[startedEvent.terminalId];
+          /**
+           * 归属字段沿用「事件优先、其次已有值」：老网关的启动事件不带这两个字段，
+           * 直接用 undefined 覆盖会把列表快照补上的 source 抹掉，用户的终端于是
+           * 在下一拍事件到达时又跳回 Agent 组。
+           */
+          const startedSource = startedEvent.source ?? existing?.source;
+          const startedPersistent = startedEvent.persistent ?? existing?.persistent;
           const next: SessionTerminalView = {
             ...(existing ?? {
               terminalId: startedEvent.terminalId,
@@ -576,6 +589,8 @@ export function useSessionTerminals(
               : {}),
             startedAtMs: startedEvent.startedAtMs,
             lastActivityMs: existing?.lastActivityMs ?? startedEvent.startedAtMs,
+            ...(startedSource !== undefined ? { source: startedSource } : {}),
+            ...(startedPersistent !== undefined ? { persistent: startedPersistent } : {}),
           };
           return { ...previous, [startedEvent.terminalId]: next };
         }
@@ -721,7 +736,10 @@ export function useSessionTerminals(
     //   GET /sessions/<new>/terminals/<old-term>/stream → 404
     const list = Object.values(terminalsById);
     const filtered = currentSessionId ? list.filter((t) => t.sessionId === currentSessionId) : list;
-    return filtered.sort((a, b) => b.startedAtMs - a.startedAtMs);
+    // 用户自己开的终端始终排在 agent 终端之前（同组内新的在前）：agent 一轮里
+    // 跑十几条 bash 时，纯按创建时间倒序会把用户终端顶出可视区，用户找不到
+    // 自己那个。判据与分屏 tab 条 / 列表分组共用 `compareTerminalPriority`。
+    return filtered.sort(compareTerminalPriority);
   }, [terminalsById, currentSessionId]);
 
   const runningCount = useMemo(

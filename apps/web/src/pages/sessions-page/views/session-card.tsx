@@ -1,5 +1,6 @@
 import { memo, type CSSProperties } from 'react';
 import { isImeComposingKeyboardEvent } from '@openAwork/shared-ui';
+import { useSessionTimeClock } from '../../../hooks/session/use-session-time-clock.js';
 import type { SessionRow } from '../state/session-page-types.js';
 import {
   isNestedInteractiveTarget,
@@ -61,6 +62,10 @@ export const SessionCard = memo(function SessionCard({
   onExport,
   onDelete,
 }: SessionCardProps) {
+  // 相对文案（`刚刚` / `N分钟前` …）必须由本地时钟推进：卡片数据可能很久不变，
+  // 列表刷新在快照语义相等时保留旧数组引用 ⇒ 不重渲染 ⇒ 文案会冻在「刚刚」。
+  const clockNow = useSessionTimeClock(s.updated_at, 'admin');
+
   return (
     <li
       data-session-id={s.id}
@@ -208,7 +213,7 @@ export const SessionCard = memo(function SessionCard({
               }}
             >
               <span style={{ fontSize: 11, color: 'var(--fg-muted)' }}>
-                {relativeTime(s.updated_at)}
+                {relativeTime(s.updated_at, clockNow.getTime())}
               </span>
               <span
                 style={{

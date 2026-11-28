@@ -13,6 +13,18 @@ interface ExecuteServerCommandParams {
   onCard: (card: CommandResultCard) => void;
   onEvents: (events: RunEvent[]) => void;
   onOpenRightPanel: () => void;
+  /**
+   * 会话归属校验（同步真相，通常是 `activeSessionRef.current === sessionId`）。
+   *
+   * `onEvents` / `onCard` 写的是**当前转录**，而这两个回调在 `await` 之后才触发 ——
+   * 请求在途期间用户完全可以切到另一个会话。切走后仍落库，就会把原会话的压缩卡片
+   * 写进新会话（现场表现：切过去的会话从没压缩过，却挂着「已压缩上下文」；而且这份
+   * 污染会被 `sessionViewCache` 一起缓存，切回来还在）。
+   *
+   * 丢弃是安全的：服务端已经在原会话上执行完毕，切回时 `/recovery` 快照会带来真实
+   * 状态。必须保留的只有 `await` 之前发出的乐观事件（那属于原会话，此刻仍在原会话上）。
+   */
+  isSessionActive: (sessionId: string) => boolean;
 }
 
 function isCompactionCommand(command: CommandDescriptor): boolean {
@@ -135,6 +147,10 @@ export async function executeServerCommand(params: ExecuteServerCommandParams): 
     params.onEvents(optimisticEvents);
   }
 
+  // 以下所有回调都发生在 `await` 之后：先把「这条命令属于哪个会话」问一次，
+  // 已切走就整段丢弃（理由见 `isSessionActive` 的注释）。
+  const canLandInCurrentSession = () => params.isSessionActive(sid);
+
   try {
     const result = await createCommandsClient(params.gatewayUrl).execute(
       params.token ?? '',
@@ -146,12 +162,20 @@ export async function executeServerCommand(params: ExecuteServerCommandParams): 
       },
     );
 
+    if (!canLandInCurrentSession()) {
+      return;
+    }
+
     params.onEvents(result.events);
 
     if (result.card && !isCompactionCommand(params.command)) {
       params.onCard(result.card);
     }
   } catch (error) {
+    if (!canLandInCurrentSession()) {
+      return;
+    }
+
     const message = error instanceof Error ? error.message : '执行命令失败。';
     const failureEvents = executionId
       ? buildCommandFailureEvents(params.command, sid, executionId, message)

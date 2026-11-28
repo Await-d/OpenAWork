@@ -48,7 +48,7 @@ import {
   getSessionWorkingDirectory,
   getSessionWorkspaceRoot,
   requiresBoundSessionWorkspace,
-  rewriteUnboundPlaceholderPath,
+  resolveSessionScopedInputPath,
   validateSessionWorkspacePath,
 } from '../workspace/workspace-safety.js';
 import { applyPatchToolDefinition } from './apply-patch-tools.js';
@@ -1097,8 +1097,14 @@ export class ToolSandbox {
       const filePath = readToolPathInput(rawInput);
       let safeFilePath: string | undefined;
       if (filePath) {
-        // 仅未绑定：盘符根/占位路径先改写，再做会话范围校验。已绑定绝不改写。
-        const effectiveFilePath = rewriteUnboundPlaceholderPath(sessionId, filePath);
+        // 相对路径必须先按会话工作目录解析成绝对路径，再做范围校验：
+        // `validateSessionWorkspacePath` 只接受绝对路径（`validateWorkspacePath`
+        // 对相对路径一律返回 null），而本闸早于 `normalizeWorkspaceManagedRawInput`
+        // 执行。不解析的话 `grep path="services/x"` 会被判成 `forbidden-path`，
+        // 回报 `Forbidden workspace path: services/x`——同一个会话里
+        // `bash grep services/x` 却能成功（2026-11-27 排障 #4/#5）。
+        // 解析失败时保留原文，让下面的校验按 forbidden-path 拒绝（安全方向不变）。
+        const effectiveFilePath = resolveSessionScopedInputPath(sessionId, filePath) ?? filePath;
         const validation = validateSessionWorkspacePath({
           path: effectiveFilePath,
           sessionId,

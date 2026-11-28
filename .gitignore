@@ -94,3 +94,6 @@ apps/web/harness/shots/
 apps/web/harness/design-proposals/shots/
 apps/web/harness/diff-block-artifacts/
 apps/web/harness/snapshot-sync-artifacts/
+apps/web/harness/tool-search-preview-artifacts/
+apps/web/harness/composer-optimize-artifacts/
+apps/web/harness/question-answer-preview-artifacts/

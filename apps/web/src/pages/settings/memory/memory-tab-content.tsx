@@ -2,6 +2,7 @@ import React, { useMemo, useRef, useState } from 'react';
 import { isImeComposingKeyboardEvent } from '@openAwork/shared-ui';
 import type {
   MemoryActionFeedback,
+  MemoryEnabledFilter,
   MemoryEntry,
   MemoryLoadStatus,
   MemorySource,
@@ -43,6 +44,22 @@ const TYPE_ORDER: MemoryType[] = [
   'project_context',
   'learned_pattern',
 ];
+
+/** 启用状态筛选档位（对应服务端 `enabled` 参数）。 */
+const ENABLED_FILTER_CHIPS: readonly { id: MemoryEnabledFilter; label: string }[] = [
+  { id: 'all', label: '全部状态' },
+  { id: 'enabled', label: '已启用' },
+  { id: 'disabled', label: '已停用' },
+];
+
+/**
+ * 长列表行的渲染优化：交给浏览器的 `content-visibility` 跳过视口外的布局与绘制，
+ * `contain-intrinsic-size` 给出占位高度以免滚动条高度乱跳。比虚拟列表库轻得多。
+ */
+const MEMORY_ROW_STYLE: React.CSSProperties = {
+  contentVisibility: 'auto',
+  containIntrinsicSize: '0 64px',
+};
 
 /* ── 样式常量（遵循 token 阶梯） ───────────────────── */
 
@@ -577,10 +594,14 @@ function MemoryCard({
 
 export function MemoryTabContent({ memoryState, gatewayUrl, token }: MemoryTabContentProps) {
   const {
-    filteredMemories,
     memories,
     loadStatus,
     loadError,
+    total,
+    hasMore,
+    loadMoreStatus,
+    loadMoreError,
+    loadMore,
     stats,
     statsStatus,
     settings,
@@ -588,6 +609,10 @@ export function MemoryTabContent({ memoryState, gatewayUrl, token }: MemoryTabCo
     actionFeedback,
     searchQuery,
     setSearchQuery,
+    typeFilter,
+    setTypeFilter,
+    enabledFilter,
+    setEnabledFilter,
     refreshMemories,
     refreshStats,
     deleteMemory,
@@ -612,17 +637,7 @@ export function MemoryTabContent({ memoryState, gatewayUrl, token }: MemoryTabCo
     onChanged: refreshAfterProposalChange,
   });
 
-  const [typeFilter, setTypeFilter] = useState<MemoryType | 'all'>('all');
-
-  // 按类型筛选（在搜索基础上叠加）
-  const visibleMemories = useMemo(() => {
-    if (typeFilter === 'all') {
-      return filteredMemories;
-    }
-    return filteredMemories.filter((m) => m.type === typeFilter);
-  }, [filteredMemories, typeFilter]);
-
-  // 计算各类型计数（基于全量数据，非搜索结果）
+  // 类型计数取全量统计：当前列表只是分页后的一页，用它数出来的「偏好 3 条」会随翻页变化。
   const typeCounts = useMemo(() => {
     const counts: Record<MemoryType, number> = {
       preference: 0,
@@ -631,16 +646,20 @@ export function MemoryTabContent({ memoryState, gatewayUrl, token }: MemoryTabCo
       project_context: 0,
       learned_pattern: 0,
     };
-    for (const m of memories) {
-      counts[m.type]++;
+    const byType = stats?.byType;
+    if (byType) {
+      for (const type of TYPE_ORDER) {
+        counts[type] = byType[type] ?? 0;
+      }
     }
     return counts;
-  }, [memories]);
+  }, [stats]);
 
   // 是否有该类型的条目（用于隐藏空类型 chip）
   const availableTypes = useMemo(() => TYPE_ORDER.filter((t) => typeCounts[t] > 0), [typeCounts]);
 
-  const hasActiveFilter = searchQuery.trim().length > 0 || typeFilter !== 'all';
+  const hasActiveFilter =
+    searchQuery.trim().length > 0 || typeFilter !== 'all' || enabledFilter !== 'all';
 
   return (
     <>
@@ -651,14 +670,22 @@ export function MemoryTabContent({ memoryState, gatewayUrl, token }: MemoryTabCo
         <MemoryProposalsPanel
           proposals={proposalsState.proposals}
           pendingCount={proposalsState.pendingCount}
+          deferredCount={proposalsState.deferredCount}
+          hasMore={proposalsState.hasMore}
+          loadMoreStatus={proposalsState.loadMoreStatus}
+          loadMoreError={proposalsState.loadMoreError}
+          onLoadMore={() => void proposalsState.loadMore()}
           listStatus={proposalsState.listStatus}
           listError={proposalsState.listError}
+          statusFilter={proposalsState.statusFilter}
+          onStatusFilterChange={proposalsState.setStatusFilter}
           feedback={proposalsState.feedback}
           onClearFeedback={proposalsState.clearFeedback}
           onRefresh={proposalsState.refresh}
           decide={proposalsState.decide}
           listRevisions={proposalsState.listRevisions}
           rollback={proposalsState.rollback}
+          maintenanceReport={proposalsState.maintenanceReport}
         />
       )}
 
@@ -728,7 +755,7 @@ export function MemoryTabContent({ memoryState, gatewayUrl, token }: MemoryTabCo
             }}
             aria-label="搜索记忆"
           />
-          {memories.length > 0 && (
+          {total > 0 && (
             <span
               style={{
                 fontSize: 10,
@@ -736,8 +763,9 @@ export function MemoryTabContent({ memoryState, gatewayUrl, token }: MemoryTabCo
                 fontVariantNumeric: 'tabular-nums',
                 whiteSpace: 'nowrap',
               }}
+              aria-label={`已显示 ${String(memories.length)} 条，共 ${String(total)} 条`}
             >
-              {String(visibleMemories.length)} / {String(memories.length)}
+              已显示 {memories.length} / 共 {total} 条
             </span>
           )}
         </div>
@@ -780,6 +808,21 @@ export function MemoryTabContent({ memoryState, gatewayUrl, token }: MemoryTabCo
           </div>
         )}
 
+        {/* 启用状态 chips：与服务端 `enabled` 参数一一对应 */}
+        <div role="group" aria-label="按启用状态筛选记忆" style={{ display: 'flex', gap: 6 }}>
+          {ENABLED_FILTER_CHIPS.map((chip) => (
+            <button
+              key={chip.id}
+              type="button"
+              style={enabledFilter === chip.id ? FILTER_CHIP_ACTIVE : FILTER_CHIP}
+              onClick={() => setEnabledFilter(chip.id)}
+              aria-pressed={enabledFilter === chip.id}
+            >
+              {chip.label}
+            </button>
+          ))}
+        </div>
+
         {/* 加载态 */}
         {loadStatus === 'loading' && <LoadingPulse />}
 
@@ -803,7 +846,7 @@ export function MemoryTabContent({ memoryState, gatewayUrl, token }: MemoryTabCo
         )}
 
         {/* 空态 */}
-        {loadStatus === 'loaded' && visibleMemories.length === 0 && (
+        {loadStatus === 'loaded' && memories.length === 0 && (
           <div style={EMPTY_BOX}>
             <div
               style={{
@@ -839,16 +882,37 @@ export function MemoryTabContent({ memoryState, gatewayUrl, token }: MemoryTabCo
           </div>
         )}
 
+        {/* 分页页脚：加载更多 + 就地错误提示（失败不清空已加载内容） */}
+        {loadStatus === 'loaded' && memories.length > 0 && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            {loadMoreError !== null && (
+              <div role="alert" style={{ fontSize: 11, color: 'var(--danger)' }}>
+                加载更多失败：{loadMoreError}（已加载的内容保持不变）
+              </div>
+            )}
+            {hasMore && (
+              <button
+                type="button"
+                style={{ ...BTN_GHOST, alignSelf: 'flex-start' }}
+                disabled={loadMoreStatus === 'loading'}
+                onClick={() => void loadMore()}
+                aria-label="加载更多记忆"
+              >
+                {loadMoreStatus === 'loading'
+                  ? '加载中…'
+                  : `加载更多（已显示 ${String(memories.length)} / 共 ${String(total)} 条）`}
+              </button>
+            )}
+          </div>
+        )}
+
         {/* 记忆卡片列表 */}
-        {loadStatus === 'loaded' && visibleMemories.length > 0 && (
+        {loadStatus === 'loaded' && memories.length > 0 && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-            {visibleMemories.map((entry) => (
-              <MemoryCard
-                key={entry.id}
-                entry={entry}
-                onDelete={deleteMemory}
-                onUpdate={updateMemory}
-              />
+            {memories.map((entry) => (
+              <div key={entry.id} style={MEMORY_ROW_STYLE}>
+                <MemoryCard entry={entry} onDelete={deleteMemory} onUpdate={updateMemory} />
+              </div>
             ))}
           </div>
         )}

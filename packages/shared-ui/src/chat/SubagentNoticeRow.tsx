@@ -4,6 +4,7 @@ import type { SubagentNotice, SubagentNoticeState } from '@openAwork/shared';
 import { parseSubagentResultBlocks, summarizeSubagentResult } from '@openAwork/shared';
 import { SubagentResultCard } from './SubagentResultCard.js';
 import type { SubagentResultBodyRenderer } from './SubagentResultCard.js';
+import { SubagentTruncationNotice } from './SubagentTruncationNotice.js';
 import { color, font, motion, radius, spacing } from '../tokens.js';
 
 interface StatePresentation {
@@ -46,6 +47,10 @@ export interface SubagentNoticeRowProps {
  * `<results>` 结构化块（files / findings / answer / next_steps / uncertainties）；
  * 无结构化块时退化为纯正文段。原始 XML 标签不再直接暴露给用户。
  * 传入 `renderBody` 时正文交由注入渲染器（如 web 端的 Markdown）输出。
+ *
+ * 正文被网关截断时（`notice.truncated`），末尾追加 `SubagentTruncationNotice`：
+ * 网关写进正文的方括号标记（含裸 UUID）已在 `parseSyntheticNotice` 剥离，
+ * 这里只说明「内容不完整」并提供去子会话读全文的入口。
  */
 export function SubagentNoticeRow({
   notice,
@@ -123,11 +128,23 @@ export function SubagentNoticeRow({
     <SubagentResultCard sections={resultSections} {...(renderBody ? { renderBody } : {})} />
   ) : null;
 
+  // 截断提示与标题行同一跳转契约：有目标会话 id 且宿主提供了回调才可点。
+  const truncationTargetId = notice.truncated
+    ? (notice.truncated.sessionId ?? targetSessionId)
+    : undefined;
+  const truncation = notice.truncated ? (
+    <SubagentTruncationNotice
+      {...(truncationTargetId ? { targetSessionId: truncationTargetId } : {})}
+      {...(onOpenChild ? { onOpen: onOpenChild } : {})}
+    />
+  ) : null;
+
   if (!interactive) {
     return (
       <div data-component="subagent-notice" data-state={notice.state}>
         <div style={headingStyle}>{body}</div>
         {card}
+        {truncation}
       </div>
     );
   }
@@ -152,6 +169,7 @@ export function SubagentNoticeRow({
         {body}
       </button>
       {card}
+      {truncation}
     </div>
   );
 }

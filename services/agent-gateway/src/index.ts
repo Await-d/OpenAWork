@@ -8,6 +8,8 @@ import { ConfigService, LoggerService, makeEffectRuntime } from './runtime/effec
 import authPlugin from './infra/auth.js';
 import { registerErrorHandler } from './infra/error-handler.js';
 import { bindGatewayLogger } from './infra/gateway-logger.js';
+import { markGatewayShuttingDown } from './infra/gateway-lifecycle.js';
+import { abortAllInFlightStreamRequests } from './routes/stream-cancellation.js';
 import { makeGatewayMetrics } from './infra/gateway-metrics.js';
 import { registerOpenApi } from './infra/openapi.js';
 import {
@@ -42,6 +44,15 @@ import {
 
 const ADMIN_EMAIL = globalThis.process?.env['ADMIN_EMAIL'] ?? 'admin@openAwork.local';
 const ADMIN_PASSWORD = globalThis.process?.env['ADMIN_PASSWORD'] ?? 'admin123456';
+
+/**
+ * 关闭时等待在飞回合收敛的预算。
+ *
+ * 取值理由：回合被 abort 后通常在数十毫秒内走完 `finally`（落终态 + 释放运行锁）；
+ * 5s 足以覆盖「工具正在执行、需要等子进程退出」的常见情形，又不至于让一个卡死的
+ * 回合把退出流程挂到用户以为「关不掉」的程度。超时后继续关闭并告警。
+ */
+const GATEWAY_SHUTDOWN_ABORT_TIMEOUT_MS = 5_000;
 
 /**
  * 只在 users 表为空时播种默认管理员。
@@ -348,6 +359,36 @@ app.get(
 );
 
 app.addHook('onClose', async () => {
+  // §0.156 关闭顺序的第一条不变量：**先立关闭标志、先中止在飞回合，再拆任何子系统**。
+  //
+  // `app.close()` 只等 Fastify 管理的 in-flight HTTP 请求；`runSessionInBackground`
+  // （子代理唤醒 / cron / 待发队列续跑 / task 父代理决策）是内存里的 fire-and-forget
+  // Promise，不受它约束。缺少这一步时，关库之后的任何写入都会抛
+  // `Database has closed`，而这个错误会被包装成 `STREAM_ERROR` 推给用户、覆盖真实
+  // 原因、并污染排障面板（2026-11-27 现场：4 个会话在同一 2 秒窗口全部报该错误，
+  // 栈全部落在 `sqliteTransaction → emitEvent → appendSessionMessageV2`）。
+  //
+  // 顺序不可颠倒：`markGatewayShuttingDown()` 必须早于 abort（被中止的回合会走
+  // error 分支，它据此判断「失败源是自己」而不落库、不推送）；abort 必须早于
+  // `closeDb()`（回合收尾仍要写终态）；有界等待（不能把退出挂死）。
+  markGatewayShuttingDown();
+  try {
+    const abortResult = await abortAllInFlightStreamRequests({
+      timeoutMs: GATEWAY_SHUTDOWN_ABORT_TIMEOUT_MS,
+    });
+    if (abortResult.stillRunning > 0) {
+      app.log.warn(
+        {
+          aborted: abortResult.aborted,
+          stillRunning: abortResult.stillRunning,
+          timeoutMs: GATEWAY_SHUTDOWN_ABORT_TIMEOUT_MS,
+        },
+        'gateway shutdown: 仍有回合未收敛，继续关闭',
+      );
+    }
+  } catch (err) {
+    app.log.error({ err }, 'abortAllInFlightStreamRequests failed');
+  }
   // Cron timers + messaging-channel websockets first — both wrap
   // setInterval / external connections that would otherwise leak
   // across hot-restart cycles. Each branch is isolated so a single

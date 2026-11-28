@@ -19,6 +19,8 @@ import {
 } from '../runtime/request-workflow-log-store.js';
 import { describeRequestWorkflowLogPolicy } from '../runtime/request-workflow-log-sampling.js';
 import { WORKSPACE_ROOT } from '../infra/db.js';
+import { resolveExplicitWorkspaceRoot } from '../workspace/workspace-safety.js';
+import { ApiError } from '../infra/error-response.js';
 import {
   PLUGIN_SETTINGS_KEY,
   pluginSettingsSchema,
@@ -86,7 +88,22 @@ export async function registerSettingsAdminRoutes(app: FastifyInstance): Promise
     async (request: FastifyRequest, reply: FastifyReply) => {
       const { step } = startRequestWorkflow(request, 'settings.permission-rules.list');
       const user = request.user as JwtPayload;
-      const config = loadWorkspacePermissionConfig(WORKSPACE_ROOT);
+      const query = parseQuery(
+        z.object({ workspaceRoot: z.string().min(1).optional() }),
+        request.query,
+      );
+      // 权限阶梯读的是**会话解析出的工作区根**（`getSessionWorkspaceRoot`），设置页读的
+      // 必须是同一个根，否则「面板里写进去了」而会话里根本读不到。
+      // 未传时保持旧行为（进程级默认根），多根部署下由客户端传当前工作区。
+      //
+      // **GET 刻意宽容**：显式根不在允许列表时回退默认根并在响应里标记
+      // （`workspaceRootFallback`），不报 400。读错只是「看到默认根的规则」，
+      // 而写错（PUT）仍然 400；若这里也 400，桌面端切到一个未登记目录就会让整个
+      // 规则面板空掉，用户会以为规则丢了。
+      const resolvedRoot = resolveExplicitWorkspaceRoot(query.workspaceRoot);
+      const workspaceRoot = resolvedRoot.ok ? resolvedRoot.root : WORKSPACE_ROOT;
+      const workspaceRootFallback = !resolvedRoot.ok;
+      const config = loadWorkspacePermissionConfig(workspaceRoot);
       // Return the merged effective view so legacy `permanentGrants`
       // entries (from before permanent grants were stored as `rules`) and the
       // user's durable `permission_grants` are visible and editable here.
@@ -101,8 +118,13 @@ export async function registerSettingsAdminRoutes(app: FastifyInstance): Promise
         byKey.set(`${rule.permission}\u0000${rule.pattern}\u0000${rule.action}`, rule);
       }
       const mergedRules = [...byKey.values()];
-      step.succeed(undefined, { count: mergedRules.length });
-      return reply.send({ rules: mergedRules, categories: PERMISSION_CATEGORIES });
+      step.succeed(undefined, { count: mergedRules.length, workspaceRoot, workspaceRootFallback });
+      return reply.send({
+        rules: mergedRules,
+        categories: PERMISSION_CATEGORIES,
+        workspaceRoot,
+        workspaceRootFallback,
+      });
     },
   );
 
@@ -119,21 +141,29 @@ export async function registerSettingsAdminRoutes(app: FastifyInstance): Promise
             action: z.enum(['allow', 'deny', 'ask']),
           }),
         ),
+        workspaceRoot: z.string().min(1).optional(),
       });
       const parsed = parseBody(bodySchema, request.body);
       const user = request.user as JwtPayload;
-      const config = loadWorkspacePermissionConfig(WORKSPACE_ROOT);
+      const resolvedRoot = resolveExplicitWorkspaceRoot(parsed.workspaceRoot);
+      if (!resolvedRoot.ok) {
+        step.fail('invalid workspace root');
+        throw ApiError.badRequest(resolvedRoot.reason);
+      }
+      const workspaceRoot = resolvedRoot.root;
+      const config = loadWorkspacePermissionConfig(workspaceRoot);
       // Clear legacy `permanentGrants` on save so deletions from the
       // settings panel actually take effect. The GET handler already
       // surfaces these entries as `rules`, so any grant the user wanted
       // to keep is round-tripped through `parsed.rules`.
       const next = { ...config, rules: parsed.rules, permanentGrants: [] };
-      writeWorkspacePermissionConfig(WORKSPACE_ROOT, next);
+      writeWorkspacePermissionConfig(workspaceRoot, next);
       // Revoke any durable user-scoped grant the user removed in this panel.
-      // Grants are never created here.
-      reconcilePermissionGrants(user.sub, parsed.rules);
-      step.succeed(undefined, { count: parsed.rules.length });
-      return reply.send({ ok: true, rules: parsed.rules });
+      // 只回收**本工作区**的授权：拿一个工作区的 rules 去删全局 grant，会让用户在
+      // 别的工作区里「明明批准过却又要重新点一遍」。历史行（workspace_root=''）不动。
+      reconcilePermissionGrants(user.sub, parsed.rules, workspaceRoot);
+      step.succeed(undefined, { count: parsed.rules.length, workspaceRoot });
+      return reply.send({ ok: true, rules: parsed.rules, workspaceRoot });
     },
   );
 

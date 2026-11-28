@@ -85,16 +85,37 @@ export class SshRemotePathError extends Error {
 }
 
 /**
+ * 远端 SFTP 服务不可用的两种成因。
+ *
+ * - `subsystem-refused`：sshd 直接拒绝 `subsystem sftp` 请求（未配置 / 被禁用）。
+ * - `server-start-failed`：subsystem 请求被接受，但远端 sftp 服务端进程起不来
+ *   ——OpenSSH 在 exec `sftp-server` 失败时以 126/127 退出通道，典型原因是
+ *   `Subsystem sftp <path>` 指向的路径不存在、无执行权限，或该发行版的
+ *   sftp-server 实际安装在别处。
+ *
+ * 两者根因相同（远端没有可用的 SFTP 服务）、修复动作相同，故共用一套出口；
+ * 保留 `reason` 只为排障时区分「没配」与「配错路径」。
+ */
+export type SshSftpUnavailableReason = 'subsystem-refused' | 'server-start-failed';
+
+/**
  * 远端 sshd 未能启动 SFTP 子系统时的语义化错误。
  *
- * ssh2 的 `client.sftp()` 在服务端拒绝 `subsystem` 请求时只回一句裸文案
- * `Unable to start subsystem: sftp`（没有 `code`、没有路径）——直接透传到
- * `GET /ssh/files` 就成了 `500 + 原生英文`，排障包里看不出这是远端环境
- * 问题还是网关故障（2026-10-12 线上排障命中）。这不是网关缺陷、也无法通过
- * 重试恢复，故单独归一成一个类型，让路由层映射成非 500 的可操作文案。
+ * ssh2 的 `client.sftp()` 有两种失败形态都只给裸英文（没有路径、没有可操作
+ * 信息）：
+ * - `Unable to start subsystem: sftp`（服务端拒绝 subsystem 请求）
+ * - `Received exit code 127 while establishing SFTP session`（subsystem 被接受
+ *   但远端进程 exec 失败）
+ * 直接透传到 `GET /ssh/files` 就成了 `500 + 原生英文`，排障包里看不出这是远端
+ * 环境问题还是网关故障（2026-10-12 / 2026-11-27 两次线上排障分别命中两种形态）。
+ * 这不是网关缺陷、也无法通过重试恢复，故单独归一成一个类型，让路由层映射成
+ * 非 500 的可操作文案。
  */
 export class SshSftpUnavailableError extends Error {
-  constructor(readonly subsystem = 'sftp') {
+  constructor(
+    readonly subsystem = 'sftp',
+    readonly reason: SshSftpUnavailableReason = 'subsystem-refused',
+  ) {
     super(`SSH remote server did not start the ${subsystem} subsystem`);
     this.name = 'SshSftpUnavailableError';
   }
@@ -105,27 +126,60 @@ export class SshSftpUnavailableError extends Error {
  * → 501）与工具出口（`formatSshSftpUnavailableToolMessage`）共用同一份文案：
  * 同一个根因若在两个出口各写一套，必然随版本漂移。工具出口另需补充「换哪个
  * 工具」，故由调用方拼接。
+ *
+ * 括号里的第二种情形对应 exit 126/127（配了 Subsystem 但 sftp-server 起不来）：
+ * 只说「未启用」会让已经配过的用户在排查时跳过「路径写错」这一最可能的原因。
  */
 export const SSH_SFTP_UNAVAILABLE_MESSAGE =
-  '远端服务器未启用 SFTP 子系统，无法进行文件操作。请在远端 sshd 配置中启用 sftp（Subsystem sftp ...），或改用「远端命令」完成该操作。';
+  '远端服务器未启用 SFTP 子系统（或已配置但 sftp-server 无法启动），无法进行文件操作。请在远端 sshd 配置中启用 sftp（推荐 Subsystem sftp internal-sftp；若指向 sftp-server 路径，请确认该文件存在且可执行），或改用「远端命令」完成该操作。';
 
 /**
- * 识别 ssh2 的「Unable to start subsystem」错误。ssh2 在这条路径上只给
- * 裸 message（无 `code`），因此只能按文案匹配；大小写与后方子系统名在不同
+ * 识别「远端 SFTP 服务不可用」的两类形态，供所有出口共用。
+ *
+ * 形态一靠裸文案（ssh2 在这条路径上不给 `code`）：大小写与后方子系统名在不同
  * ssh2 版本间略有差异，故只匹配前缀片段。
+ *
+ * 形态二**必须同时**匹配 `while establishing SFTP session` 上下文与 126/127
+ * exit code：普通 exec 通道的 127 表示「远端命令不存在」，与 sshd 配置无关，
+ * 误归一会让用户/模型被告知去改一个没问题的 sshd 配置。`Received signal ...
+ * while establishing SFTP session`（sftp-server 被信号杀死，可能是瞬时故障）
+ * 同样不在此列——它不像 126/127 那样确定是配置问题。
  */
-function isSftpSubsystemUnavailable(error: unknown): boolean {
-  if (typeof error !== 'object' || error === null || !('message' in error)) return false;
-  return /unable to start subsystem/i.test(String((error as { message?: unknown }).message));
+function readErrorMessage(error: unknown): string {
+  if (typeof error === 'string') return error;
+  if (error instanceof Error) return error.message;
+  if (typeof error === 'object' && error !== null) {
+    const message = (error as { message?: unknown }).message;
+    if (typeof message === 'string') return message;
+  }
+  return '';
+}
+
+export function isSshSftpUnavailableError(error: unknown): boolean {
+  if (error instanceof SshSftpUnavailableError) return true;
+  const message = readErrorMessage(error);
+  if (/unable to start subsystem/i.test(message)) return true;
+  const code =
+    typeof error === 'object' && error !== null ? (error as { code?: unknown }).code : undefined;
+  return (code === 126 || code === 127) && /while establishing sftp session/i.test(message);
+}
+
+/** 判定裸错误的成因，仅用于给归一后的错误标注 `reason`。 */
+function resolveSftpUnavailableReason(error: unknown): SshSftpUnavailableReason {
+  return /while establishing sftp session/i.test(readErrorMessage(error))
+    ? 'server-start-failed'
+    : 'subsystem-refused';
 }
 
 /**
- * 归一「打开 SFTP 通道」阶段的错误：仅把可识别的子系统缺失换成
+ * 归一「打开 SFTP 通道」阶段的错误：仅把可识别的 SFTP 服务缺失换成
  * {@link SshSftpUnavailableError}，其余原样返回（不掩盖真实故障，
  * 也保持注入实现 / 旧链路的行为不变）。
  */
 function normalizeSftpChannelError(error: unknown): Error {
-  if (isSftpSubsystemUnavailable(error)) return new SshSftpUnavailableError();
+  if (isSshSftpUnavailableError(error)) {
+    return new SshSftpUnavailableError('sftp', resolveSftpUnavailableReason(error));
+  }
   return error instanceof Error ? error : new Error(String(error));
 }
 

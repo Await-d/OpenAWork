@@ -7,6 +7,19 @@ import type {
 } from './message-schema.js';
 
 /**
+ * 通知正文被网关截断的信息。
+ *
+ * 网关（`formatSubagentNoticeText`）对超过 `MAX_SUBAGENT_NOTICE_CHARS` 的正文
+ * 截断后会追加一段**给模型看**的方括号标记（引导模型去子会话读全文）。
+ * 该标记对用户没有意义（裸 UUID、方括号日志形态），客户端解析时剥离，
+ * 改由 UI 渲染成结构化的截断提示（`SubagentTruncationNotice`）。
+ */
+export interface SubagentNoticeTruncation {
+  /** 标记里声明的子会话 id；解析不出时缺省（调用方回退 `targetSessionId`）。 */
+  sessionId?: string;
+}
+
+/**
  * 网关注入通知的渲染契约（子代理完成 / 定时任务结果）。
  *
  * 对齐 opencode 的 notice 行：一行紧凑文本 + 可跳转到来源会话。
@@ -30,8 +43,13 @@ export interface SubagentNotice {
   description: string;
   /** 跳转目标会话 id；存在则可跳转。 */
   targetSessionId?: string;
-  /** 通知正文（来自 text parts）。 */
+  /**
+   * 通知正文（来自 text parts）。**已剥离**网关的截断标记与 `<subagent>` 包裹，
+   * 因此可以直接交给正文渲染器；截断事实见 `truncated`。
+   */
   text: string;
+  /** 正文被网关截断时存在；UI 据此渲染「已截断 / 查看完整内容」提示。 */
+  truncated?: SubagentNoticeTruncation;
   /**
    * 源消息的创建时间（毫秒）。用于把通知**按位置**插入消息群组之间——
    * 与 opencode 把 notice 作为时间线行渲染的语义一致。
@@ -97,6 +115,40 @@ function stripSubagentNoticeWrapper(value: string): string {
 }
 
 /**
+ * 网关截断标记（`services/agent-gateway/src/task/task-job-delivery.ts` 的
+ * `formatSubagentNoticeText` 产出）：
+ *
+ *   [子代理完成通知过长，已截断 — 完整内容见子会话 sessionID: <childId>]
+ *
+ * 只匹配**正文末尾**的完整标记：该文本是网关在截断点后追加的，恒在末尾；
+ * 要求收尾的 `]` 与行首 `[` 对齐，避免把子代理正文里恰好出现的同款字样吃掉。
+ */
+const TRUNCATION_MARKER_RE = /(?:\r?\n)*\[子代理完成通知过长，已截断[^\]]*\]\s*$/u;
+const TRUNCATION_SESSION_ID_RE = /sessionID:\s*([^\]\s]+)/u;
+
+/**
+ * 剥离正文末尾的网关截断标记，并汇出被截断事实（含子会话 id）。
+ *
+ * 只影响**展示**：模型请求直接读 text parts（`message-to-model-messages.ts`），
+ * 标记照旧留在库里，模型仍能看到「去子会话读全文」的指引。
+ */
+export function stripSubagentTruncationMarker(text: string): {
+  text: string;
+  truncation?: SubagentNoticeTruncation;
+} {
+  const match = TRUNCATION_MARKER_RE.exec(text);
+  if (!match) {
+    return { text };
+  }
+
+  const sessionId = TRUNCATION_SESSION_ID_RE.exec(match[0])?.[1];
+  return {
+    text: text.slice(0, match.index).trimEnd(),
+    truncation: { ...(sessionId ? { sessionId } : {}) },
+  };
+}
+
+/**
  * 把消息解析为网关注入通知（子代理完成 / 定时任务结果）；不是通知时返回 `null`。
  *
  * 可见性规则对齐上游（`session-ui/src/timeline/projection.ts` 的 `isNotice`
@@ -119,6 +171,9 @@ export function parseSyntheticNotice(message: Message): SubagentNotice | null {
     return null;
   }
 
+  // 顺序不可颠倒：先剥 `<subagent>` 外壳（它锚定结尾），再剥外壳内部的截断标记。
+  const body = stripSubagentTruncationMarker(stripSubagentNoticeWrapper(readNoticeText(message)));
+
   return {
     id: message.id,
     source: metadata.source,
@@ -126,7 +181,8 @@ export function parseSyntheticNotice(message: Message): SubagentNotice | null {
     state,
     description,
     ...(metadata.childID ? { targetSessionId: metadata.childID } : {}),
-    text: stripSubagentNoticeWrapper(readNoticeText(message)),
+    text: body.text,
+    ...(body.truncation ? { truncated: body.truncation } : {}),
     createdAt: message.createdAt,
   };
 }

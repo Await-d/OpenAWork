@@ -748,7 +748,19 @@ export function SubAgentRunList({
       style={{
         position: 'absolute',
         left: 0,
-        top: 0,
+        /*
+         * 顶部让位给固定提问条（高度源：`components/conversation-runtime/views/
+         * pinned-question-bar.css` 的 `--chat-pinned-question-height`）。
+         *
+         * 两条浮层同处消息区左上角：固定条是 `left:0 right:0` 且 `z-index: 19`，
+         * 高于本列表的 10，不让位就会把表头（`sub-agent-run-list__toggle`）连同
+         * 折叠按钮一起压住 —— 用户既看不到「子代理」标题，也点不到那颗按钮。
+         *
+         * 让位刻意**常驻**，不与「固定条此刻是否出现」联动：固定条随滚动反复
+         * 激活 / 收起，跟着下移上移会让正在看列表的用户丢掉位置；恒定留白只是
+         * 让列表比消息区低一档，不误导也不抖动。
+         */
+        top: 'var(--chat-pinned-question-height, 34px)',
         // 折叠后容器高度收缩为表头高度、宽度收缩为内容宽（迷你胶囊），
         // 避免占满整列、遮挡消息区点击。
         bottom: collapsed ? 'auto' : 0,

@@ -1,5 +1,6 @@
 import type {
   PendingPermissionRequest,
+  PermissionAlwaysGroup,
   PermissionDecision,
   PermissionRequestStatus,
   PermissionRiskLevel,
@@ -56,10 +57,20 @@ export function parsePermissionAlwaysJson(raw: string | null): string[] {
   if (!raw) return [];
   try {
     const parsed: unknown = JSON.parse(raw);
+    // 旧格式：裸数组（MCP / 文件类工具，以及本列改为对象格式之前的历史行）。
     if (Array.isArray(parsed)) {
       return parsed.filter(
         (value): value is string => typeof value === 'string' && value.length > 0,
       );
+    }
+    // 新格式：`{ flat, groups }`（bash 逐段候选）。
+    if (parsed !== null && typeof parsed === 'object') {
+      const flat: unknown = Reflect.get(parsed, 'flat');
+      if (Array.isArray(flat)) {
+        return flat.filter(
+          (value): value is string => typeof value === 'string' && value.length > 0,
+        );
+      }
     }
   } catch (error) {
     // 预期错误：JSON 字符串格式不合法时，记录警告但继续返回空数组（兼容历史数据）。
@@ -67,6 +78,65 @@ export function parsePermissionAlwaysJson(raw: string | null): string[] {
     logPermissionJsonParseFailure('always', raw, error);
   }
   return [];
+}
+
+/**
+ * 解析 `always_json` 里的**逐段分组**（仅 bash 类工具有）。
+ *
+ * 旧格式（裸数组）与无分组的新行一律返回 `[]`：调用方据此回退到扁平 `always`，
+ * 行为与改动前完全一致。
+ */
+export function parsePermissionAlwaysGroups(raw: string | null): PermissionAlwaysGroup[] {
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return [];
+    const groups: unknown = Reflect.get(parsed, 'groups');
+    if (!Array.isArray(groups)) return [];
+    return groups.filter(isPermissionAlwaysGroup).map((group) => ({
+      statement: group.statement,
+      partial: group.partial,
+      base: group.base,
+    }));
+  } catch (error) {
+    logPermissionJsonParseFailure('always_groups', raw, error);
+    return [];
+  }
+}
+
+function isPermissionAlwaysGroup(value: unknown): value is PermissionAlwaysGroup {
+  if (value === null || typeof value !== 'object') return false;
+  const statement: unknown = Reflect.get(value, 'statement');
+  const partial: unknown = Reflect.get(value, 'partial');
+  const base: unknown = Reflect.get(value, 'base');
+  return (
+    typeof statement === 'string' &&
+    statement.length > 0 &&
+    typeof partial === 'string' &&
+    partial.length > 0 &&
+    typeof base === 'string' &&
+    base.length > 0
+  );
+}
+
+/**
+ * 编码 `always_json` 的列值。
+ *
+ * - 无分组信息（MCP / 文件类工具）→ 保持**裸数组**（旧格式），零行为变化；
+ * - 有分组信息（bash 逐段）→ `{ flat, groups }`，旧读侧（`parsePermissionAlwaysJson`）
+ *   取 `flat` 仍然正常工作，新读侧额外拿到分组。
+ *
+ * 这样加分组不需要新增列，也不需要数据迁移。
+ */
+export function encodePermissionAlwaysPayload(input: {
+  always: string[];
+  alwaysGroups?: PermissionAlwaysGroup[];
+}): string | null {
+  if (input.always.length === 0) return null;
+  if (!input.alwaysGroups || input.alwaysGroups.length === 0) {
+    return JSON.stringify(input.always);
+  }
+  return JSON.stringify({ flat: input.always, groups: input.alwaysGroups });
 }
 
 export function resolvePermissionRequestTimeoutMs(): number | undefined {
@@ -91,6 +161,7 @@ export function mapPermissionRequestRow(
   }
 
   const alwaysPatterns = parsePermissionAlwaysJson(row.always_json ?? null);
+  const alwaysGroups = parsePermissionAlwaysGroups(row.always_json ?? null);
 
   return {
     requestId: row.id,
@@ -101,6 +172,7 @@ export function mapPermissionRequestRow(
     riskLevel: row.risk_level,
     previewAction: row.preview_action ?? undefined,
     ...(alwaysPatterns.length > 0 ? { always: alwaysPatterns } : {}),
+    ...(alwaysGroups.length > 0 ? { alwaysGroups } : {}),
     status: row.status,
     decision: row.decision ?? undefined,
     createdAt: row.created_at,
@@ -214,7 +286,7 @@ export function parsePermissionRequestClientRequestId(payloadJson: string | null
 
 // 解析器异常可能回显凭据或用户正文，仅记录固定分类和长度。
 function logPermissionJsonParseFailure(
-  operation: 'always' | 'resume' | 'client-request-id',
+  operation: 'always' | 'always_groups' | 'resume' | 'client-request-id',
   rawJson: string,
   error: unknown,
 ): void {

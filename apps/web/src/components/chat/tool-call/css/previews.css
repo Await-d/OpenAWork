@@ -1581,45 +1581,135 @@
   color: var(--fg-subtle);
 }
 
-/* ── QuestionAnswerPreview ── */
+/* ── QuestionAnswerPreview（已结算提问的只读回看） ── */
 
+/*
+ * 视觉目标是「一眼看出问了什么、用户选了什么」，所以三层各给不同权重：
+ * 卡片（弱底 + 边框）圈出「这是一次已完成的交互」；问题用 `--fg-strong` 压首行；
+ * 答案用 accent —— 按 token 约定，主强调只用于选中 / active 态，而「用户的选择」
+ * 正是这一档语义（灰底灰字会被读成普通标签，看不出那是决定）。
+ */
 .question-answers {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 2px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bg-overlay);
+  border: 1px solid var(--border-default);
 }
 
+/*
+ * 网格而非纯 flex 列：序号必须是**独立列**，题干与答案才会共享同一左列。
+ * 序号塞进题干那一行时，题干被右推一个序号宽、答案仍贴容器左边，chip 会向左
+ * 凸出整整 24px（两条左对齐线），答案看起来不像属于这道题。
+ * `auto` 列宽随题号位数自适应，不用 padding 猜固定宽度。
+ */
 .question-answer-item {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px 8px;
+  align-items: start;
+  min-width: 0;
+  /* 7px + 分隔线：题间视觉间距 ≈ 17px，与题内「题干→答案」的 6px
+     拉开约 3 倍差，两题合并成一块的感觉才消失 */
+  padding: 7px 2px;
+}
+
+.question-answer-item[data-indexed='true'] {
+  grid-template-columns: auto minmax(0, 1fr);
+}
+
+/* 题与题之间补分隔线；首条不画，避免紧贴卡片上边框。
+ * 用 `--border-default` 而非 `--border-subtle`：后者是 alpha 0.03，铺在
+ * `--bg-overlay` 的深底上等于不存在，用户只能靠序号自己数题。内部分隔线
+ * 只在 grid 列内横跨（被序号列截断），与卡片外框同强度也不会压过它。 */
+.question-answer-item + .question-answer-item {
+  border-top: 1px solid var(--border-default);
+}
+
+/* 题干 + 答案的整体（grid 的第二列）：6px 让「题干 → 它的答案」比题内行距更明确 */
+.question-answer-body {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 6px;
+  min-width: 0;
+}
+
+/* 序号方块：多题时用于跨题对照（单题不渲染，见组件里的 showIndex） */
+.question-answer-index {
+  /* grid 列里没有 flex 主轴，靠 align-self 顶到首行；
+     1px 让 16px 方块与 17.4px 的题干行盒视觉居中 */
+  align-self: start;
+  margin-top: 1px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--bg-elevated);
+  color: var(--fg-muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
 }
 
 .question-answer-q {
+  min-width: 0;
   font-size: 12px;
-  font-weight: 500;
-  color: var(--fg-default);
+  font-weight: 600;
+  line-height: 1.45;
+  color: var(--fg-strong);
+  word-break: break-word;
 }
 
 .question-answer-values {
   display: flex;
   flex-wrap: wrap;
   gap: 4px;
+  min-width: 0;
 }
 
 .question-answer-chip {
-  padding: 1px 8px;
-  border-radius: 999px;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  max-width: 100%;
+  /* 上下 2px：单行靠 line-height 撑，多行长答案则必须有真实留白，
+     否则首行顶部 / 末行下伸部会贴住描边（1px 时实测只剩 3~4px 视觉空白） */
+  padding: 2px 8px;
+  /*
+   * 8px 而非 999px：`999px` 的圆角会随元素高度自适应（浏览器封顶到高度一半），
+   * 单行时是好看的胶囊，**两行的长答案就变成 39px 高的全圆胶囊** —— 文字被
+   * 圆角向内挤，而且每一行右侧都空一大块，读起来像挤在药丸里。固定 8px
+   * 让单行近似胶囊（22px 高，直边仅 6px）、多行自然是圆角矩形，同时与
+   * 卡片 / 序号体系的圆角保持一致。
+   */
+  border-radius: 8px;
   font-size: 11px;
   font-weight: 500;
-  color: var(--fg-default);
-  background: var(--bg-surface);
-  border: 1px solid var(--border-subtle);
+  line-height: 1.5;
+  color: var(--accent);
+  background: var(--accent-subtle);
+  border: 1px solid var(--accent-border);
+  word-break: break-word;
+}
+
+.question-answer-check {
+  flex: none;
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1.5;
+  opacity: 0.85;
 }
 
 .question-answer-empty {
   font-size: 11px;
   color: var(--fg-subtle);
+  font-style: italic;
 }
 
 /* ── StructuredOutputPreview ── */
@@ -1845,6 +1935,147 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* ── ToolSearchPreview（折叠工具检索） ── */
+
+.tool-search {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.tool-search-note {
+  font-size: 10.5px;
+  color: var(--fg-muted);
+}
+
+.tool-search-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding-left: 10px;
+  border-left: 1px solid var(--border-subtle);
+}
+
+.tool-search-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: 5px 6px;
+  border-radius: 6px;
+  transition: background var(--dur-micro, 100ms) var(--ease-micro, ease);
+}
+
+.tool-search-item:hover {
+  background: color-mix(in oklch, var(--bg-surface) 60%, transparent);
+}
+
+.tool-search-head {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.tool-search-name {
+  flex-shrink: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--fg-strong);
+}
+
+/* 「必填其一」：与网关目录签名里的 `[必填其一: …]` 同义，缺了它模型会空参调用。 */
+.tool-search-alt {
+  flex-shrink: 0;
+  padding: 0 5px;
+  border: 1px solid color-mix(in oklch, var(--contrast) 40%, transparent);
+  border-radius: 999px;
+  color: var(--contrast);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10px;
+}
+
+.tool-search-desc {
+  display: -webkit-box;
+  overflow: hidden;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--fg-default);
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+/*
+ * 签名允许三行：`codegraph_node` 那种七八个参数的签名在 375px 下约需三行才完整，
+ * 截到两行会把 `limit?: integer` 之后的内容裁掉——而「参数全貌」正是这张卡的价值。
+ * 三行同时兜住极端参数表（再多就折行到 clamp 上限，靠 title 看全）。
+ */
+.tool-search-signature {
+  display: -webkit-box;
+  overflow: hidden;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10.5px;
+  line-height: 1.5;
+  color: var(--fg-muted);
+  word-break: break-word;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+}
+
+/* 空态：网关原文是英文的 `No folded tool matched …`，这里给中文结论 + 下一步。 */
+
+.tool-search-empty {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.tool-search-empty-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg-default);
+}
+
+.tool-search-empty-body {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--fg-muted);
+}
+
+.tool-search-query {
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--bg-overlay);
+  color: var(--fg-strong);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10.5px;
+  word-break: break-all;
+}
+
+.tool-search-empty-hint {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  font-size: 10.5px;
+  color: var(--fg-subtle);
+}
+
+.tool-search-chip {
+  padding: 0 6px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  color: var(--fg-muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10px;
 }
 
 /* ── ArrayOutputPreview ── */

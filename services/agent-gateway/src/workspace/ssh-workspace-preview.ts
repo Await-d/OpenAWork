@@ -13,7 +13,7 @@
 
 import { posix } from 'node:path';
 import { createSSHToolProxy } from '@openAwork/agent-core';
-import { SSH_SFTP_UNAVAILABLE_MESSAGE, SshSftpUnavailableError } from '@openAwork/agent-core';
+import { SSH_SFTP_UNAVAILABLE_MESSAGE, isSshSftpUnavailableError } from '@openAwork/agent-core';
 import {
   isRemoteNotFoundError,
   resolveSshRemoteExecutionContext,
@@ -22,6 +22,8 @@ import {
 import { requireOwnedSshSession } from '../ssh/ssh-session-ownership.js';
 import { getSshService } from '../ssh/ssh-service.js';
 import { normalizeSshRemoteWorkingDirectory } from '../session/session-workspace-metadata.js';
+import { WORKSPACE_ROOTS } from '../infra/db.js';
+import { isPathWithinRoot } from './workspace-paths.js';
 
 const SSH_FILE_TOO_LARGE_MESSAGE =
   '文件超过 10MB 预览上限，暂不支持预览与编辑。请下载后用本地应用打开。';
@@ -54,6 +56,19 @@ function sshConnectionStatusLabel(status: string): string {
   if (status === 'error') return '连接失败（error）';
   if (status === 'connecting') return '连接中（connecting）';
   return '未连接（disconnected）';
+}
+
+/**
+ * 调用方显式给出的 `workspaceRoot` 是否落在**网关本地**工作区根内。
+ *
+ * 判据必须锚定 `WORKSPACE_ROOTS`（真实本地根），**不能**用
+ * `validateWorkspacePath`：unrestricted 模式下它对任何绝对路径都返回非 null，
+ * 远端 POSIX 根（如 `/home/dev/project`）也会被误认为本地。
+ */
+function isLocalWorkspaceRoot(workspaceRoot: string | undefined): boolean {
+  const trimmed = workspaceRoot?.trim() ?? '';
+  if (trimmed.length === 0) return false;
+  return WORKSPACE_ROOTS.some((root) => isPathWithinRoot(trimmed, root));
 }
 
 /**
@@ -96,6 +111,16 @@ export async function resolveSshPreviewContext(input: {
         `会话绑定的 SSH 连接 ${resolution.hostLabel} 当前不可用：${sshUnavailableReasonLabel(resolution.reason)}，无法读取远程工作区文件。${SSH_UNAVAILABLE_SUFFIX}`,
       );
     }
+    // 调用方显式给出的 `workspaceRoot` 落在**本地**工作区根内 ⇒ 这是本地读取，
+    // 不能因为会话绑了 SSH 就改道远端。两条已知事实使这个判据必需：
+    //   1. 前端对**每个**会话都会下发 sessionId（`useWorkspace.fetchFile/fetchTree`），
+    //      本地会话靠 `unbound` 兜底，但「会话绑了 SSH、当前浏览根是本地工作区」的
+    //      混合态会走到这里；
+    //   2. 本地绝对路径在 `baseDir === '/'`（远端 $HOME 探测失败时的回退）下同样能
+    //      通过 `isRemotePathWithinRoot`，于是远端 SFTP 去读一个只存在于网关本机的
+    //      文件 —— 2026-11-27 排障包里 40+ 次 `/workspace/file` 500 即此。
+    // 放在归属校验之后（不绕过它）、unavailable 之前（连接断开时本地读仍可用）。
+    if (isLocalWorkspaceRoot(workspaceRoot)) return { kind: 'local' };
     return { kind: 'ready', context: resolution.context };
   }
 
@@ -298,19 +323,6 @@ export async function readRemoteDirectoryTree(input: {
   }
 
   return nodes.sort(compareTreeNodes);
-}
-
-/**
- * 识别「远端未启用 SFTP 子系统」。
- *
- * 归一类型由 agent-core 打开 SFTP 通道处抛出（`normalizeSftpChannelError`），但注入
- * 实现 / 旧链路可能只留下 ssh2 的裸英文文案，故与 `routes/ssh.ts` 保持同一正则兜底。
- */
-function isSshSftpUnavailableError(error: unknown): boolean {
-  if (error instanceof SshSftpUnavailableError) return true;
-  return /unable to start subsystem/i.test(
-    error instanceof Error ? error.message : typeof error === 'string' ? error : '',
-  );
 }
 
 /**

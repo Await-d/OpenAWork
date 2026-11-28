@@ -319,6 +319,89 @@ describe('useConversationStream 轮次边界', () => {
     expect(result.current.getAccumulatedText()).toBe('第二轮');
   });
 
+  /**
+   * 更晚的时序：轮次 1 已被下一轮正文切走并**提交**之后，它的 `tool_result` 才到达。
+   *
+   * 此时 `streamingSegments` 已清空（属于轮次 2）。若历史判定读不到刚提交的那条
+   * 消息，`applyToolResultToStreamingSegment` 会走「匹配不到 ⇒ push 占位段」的
+   * 分支，把轮次 1 的工具卡插进轮次 2 的正文里——界面上就是「同一条消息内，
+   * 工具卡跑到了结论上方」，刷新后消失（刷新走服务端快照）。
+   *
+   * 正确行为的前提：`getMessages` 必须是**同步真相**（chat 侧 `messagesRef`）。
+   */
+  it('切轮提交之后才到达的上一轮 tool_result 不落进新一轮的 segments', () => {
+    const { messages, result } = renderStream({ getMessages: () => messages.current });
+
+    act(() => {
+      result.current.handleEvent({ type: 'text_delta', delta: '第一轮' });
+      result.current.handleEvent(toolCallDelta);
+    });
+    act(() => {
+      result.current.handleEvent({
+        type: 'usage',
+        inputTokens: 10,
+        outputTokens: 5,
+        totalTokens: 15,
+        round: 1,
+      });
+    });
+
+    // 下一轮正文到达 → 轮次 1 被提交（含 tool-1），segments 清空
+    act(() => {
+      result.current.handleEvent({ type: 'text_delta', delta: '第二轮' });
+    });
+    expect(messages.current).toHaveLength(1);
+    expect(messages.current[0]?.parts?.some((part) => part.type === 'tool')).toBe(true);
+
+    // 轮次 1 的 tool_result 此刻才到
+    act(() => {
+      result.current.handleEvent(toolResult);
+    });
+
+    // 不得在新一轮的 segments 里留下占位工具段
+    expect(result.current.getCurrentSegments().filter((part) => part.type === 'tool')).toHaveLength(
+      0,
+    );
+    expect(result.current.getAccumulatedText()).toBe('第二轮');
+  });
+
+  /**
+   * 对照实验：把 `getMessages` 换成**永不更新的陈旧快照**（等价于修复前
+   * `getMessages: () => messages` 的闭包捕获），同样的时序下占位段就必然落进
+   * 新一轮。这条用例把「必须读同步真相」的因果关系固定下来——它与上一条只差
+   * `getMessages` 的实现，一个 0 条工具段、一个 1 条。
+   */
+  it('对照：getMessages 是陈旧快照时占位段会落进新一轮（修复前的行为）', () => {
+    const staleSnapshot: ChatMessage[] = [];
+    const { messages, result } = renderStream({ getMessages: () => staleSnapshot });
+
+    act(() => {
+      result.current.handleEvent({ type: 'text_delta', delta: '第一轮' });
+      result.current.handleEvent(toolCallDelta);
+      result.current.handleEvent({
+        type: 'usage',
+        inputTokens: 10,
+        outputTokens: 5,
+        totalTokens: 15,
+        round: 1,
+      });
+    });
+
+    act(() => {
+      result.current.handleEvent({ type: 'text_delta', delta: '第二轮' });
+    });
+    // 轮次 1 已提交进 messages，但 staleSnapshot 读不到
+    expect(messages.current).toHaveLength(1);
+
+    act(() => {
+      result.current.handleEvent(toolResult);
+    });
+
+    expect(result.current.getCurrentSegments().filter((part) => part.type === 'tool')).toHaveLength(
+      1,
+    );
+  });
+
   it('网关轮次推进后到达的裸工具调用开启新一轮', () => {
     const { messages, result } = renderStream();
 

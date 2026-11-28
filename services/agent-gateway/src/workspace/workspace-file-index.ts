@@ -14,7 +14,7 @@ import { promises as fsp, type Dirent } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import { createAgentIgnoreManager, defaultIgnoreManager } from '@openAwork/agent-core';
 import type { AgentIgnoreManager } from '@openAwork/agent-core';
-import { WORKSPACE_FILE_INDEX_IGNORED_DIRS } from './workspace-ignored-dirs.js';
+import { WORKSPACE_BROWSABLE_IGNORED_DIRS } from './workspace-ignored-dirs.js';
 
 export const WORKSPACE_FILE_INDEX_DEFAULT_MAX_ENTRIES = 20000;
 const WORKSPACE_FILE_INDEX_MAX_ENTRIES = 50000;
@@ -121,7 +121,7 @@ export async function collectWorkspaceFileIndex(
 
     for (const entry of entries) {
       visited += 1;
-      if (WORKSPACE_FILE_INDEX_IGNORED_DIRS.has(entry.name)) continue;
+      if (WORKSPACE_BROWSABLE_IGNORED_DIRS.has(entry.name)) continue;
       if (entry.isSymbolicLink()) continue;
 
       const entryPath = join(dirPath, entry.name);

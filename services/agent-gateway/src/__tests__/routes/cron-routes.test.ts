@@ -635,3 +635,33 @@ describe('GET /cron/jobs/:id/history 的摘要开关', () => {
     await app.close();
   });
 });
+
+/**
+ * 回归锁：`users.email` 是历史列名，语义已放宽为「邮箱或用户名」。用户自助改账号
+ * （`POST /auth/change-account`）之后签发的令牌里，`email` 就是一个普通用户名
+ * （如 `await`，非邮箱形态）。
+ *
+ * cron 路由曾用 `z.string().email()` 解析 payload，这类账号访问 `GET /cron/jobs`
+ * 必抛 ZodError，被全局错误兜底成 500「服务器内部错误。」——排期页整页打不开，
+ * 且前端只能看到一句无信息量的兜底文案。鉴权实际只需要 `sub`。
+ */
+describe('cron 路由的鉴权载荷解析', () => {
+  it('JWT 的 email 为用户名（自助改账号后）时列表接口不得 500', async () => {
+    const app = await buildApp();
+    const db = await import('../../infra/db.js');
+    db.sqliteRun("INSERT OR IGNORE INTO users (id, email, password_hash) VALUES (?, ?, 'x')", [
+      'u-cron-renamed',
+      'await',
+    ]);
+    const response = await app.inject({
+      method: 'GET',
+      url: '/cron/jobs',
+      headers: {
+        authorization: `Bearer ${app.jwt.sign({ sub: 'u-cron-renamed', email: 'await' })}`,
+      },
+    });
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({ jobs: [] });
+    await app.close();
+  });
+});

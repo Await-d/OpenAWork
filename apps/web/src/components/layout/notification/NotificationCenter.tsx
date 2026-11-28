@@ -6,7 +6,7 @@ import {
   createPermissionsClient,
   createSessionsClient,
 } from '@openAwork/web-client';
-import { resolveAlwaysScopeSelection } from '@openAwork/shared-ui';
+import { resolveAlwaysScopeSelection, resolveScopeLevelPatterns } from '@openAwork/shared-ui';
 import type { AlwaysScopeLevel } from '@openAwork/shared-ui';
 import type {
   NotificationPreferenceEventType,
@@ -641,14 +641,21 @@ export default function NotificationCenter({
           }
           let alwaysOverride: string[] | undefined;
           if (decision !== 'once' && decision !== 'reject' && details) {
+            // 第 4 参只在用户**点过档位**时传。绝不能硬编码兜底 `'base'`：
+            // base 在只有 1 个候选时是不可用的（pattern 等于 scope），拿它当默认
+            // 会让「永久允许」保存下精确命令 `ls -la /tmp` 而不是 `ls *`，下次换
+            // 参数又问一遍——那正是「同一条指令反复申请」的原始缺陷。省略第 4 参
+            // 时 `resolveAlwaysScopeSelection` 取「最宽有效档」，与 NotificationItem
+            // 高亮的那一档同口径（UI 高亮必须是用户实际要提交的范围）。
             const { selectedLevel } = resolveAlwaysScopeSelection(
               details.previewAction,
               details.scope,
               details.always,
-              selectedScopes[notification.id] ?? 'base',
+              selectedScopes[notification.id],
+              details.alwaysGroups,
             );
             if (selectedLevel) {
-              alwaysOverride = [selectedLevel.pattern];
+              alwaysOverride = resolveScopeLevelPatterns(selectedLevel);
             }
           }
           await permClient.reply(accessToken, replySessionId, {

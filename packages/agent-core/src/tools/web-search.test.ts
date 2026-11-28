@@ -23,6 +23,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   canonicaliseSearchUrl,
   searchMultiProvider,
+  webSearchTool,
   type WebSearchMultiConfig,
 } from './web-search.js';
 
@@ -375,5 +376,88 @@ describe('searchMultiProvider — validation', () => {
     await expect(
       searchMultiProvider('q', { providers: [] }, new AbortController().signal),
     ).rejects.toThrow(/at least one provider/);
+  });
+});
+
+/**
+ * 上游响应体不可信：`api.duckduckgo.com` 无结果时回 202（`Response.ok` 仍为 true），
+ * 被网络中间层拦截时还可能给出字面量 `null`。旧实现直接 `data.Abstract`，抛的是
+ * `null is not an object (evaluating 'data.Abstract')` —— 既不可诊断（模型只能重试），
+ * 也不可定位（排查只能落到「websearch 崩了」，2026-11-27 排障命中）。
+ */
+describe('web search response body hardening', () => {
+  it('duckduckgo 返回字面量 null 时给出可诊断错误，而不是 TypeError', async () => {
+    installFetchMock([
+      {
+        match: (url) => url.startsWith('https://api.duckduckgo.com/'),
+        response: { ok: true, body: null },
+      },
+    ]);
+
+    const error = await webSearchTool
+      .execute({ query: 'q', provider: 'duckduckgo' }, new AbortController().signal)
+      .then(
+        () => null,
+        (err: unknown) => err as Error,
+      );
+
+    expect(error).toBeInstanceOf(Error);
+    expect(error?.message).toContain('duckduckgo');
+    expect(error?.message).toContain('非预期的响应体');
+    expect(error?.message).toContain('null');
+    // 关键不变量：不得把不可诊断的 TypeError 抛到工具边界。
+    expect(error?.message).not.toContain('is not an object');
+  });
+
+  it('duckduckgo 的 RelatedTopics 非数组时按空结果返回，而不是 undefined is not iterable', async () => {
+    installFetchMock([
+      {
+        match: (url) => url.startsWith('https://api.duckduckgo.com/'),
+        response: { ok: true, body: { Abstract: '', RelatedTopics: null } },
+      },
+    ]);
+
+    const output = await webSearchTool.execute(
+      { query: 'q', provider: 'duckduckgo' },
+      new AbortController().signal,
+    );
+
+    expect(output).toContain('No results found for: q');
+  });
+
+  it('duckduckgo 的 Abstract 非字符串时被忽略，而不是当成摘要渲染', async () => {
+    installFetchMock([
+      {
+        match: (url) => url.startsWith('https://api.duckduckgo.com/'),
+        response: { ok: true, body: { Abstract: 42, RelatedTopics: [] } },
+      },
+    ]);
+
+    const output = await webSearchTool.execute(
+      { query: 'q', provider: 'duckduckgo' },
+      new AbortController().signal,
+    );
+
+    expect(output).toContain('No results found for: q');
+  });
+
+  it('付费提供商返回数组体时同样给出可诊断错误', async () => {
+    installFetchMock([
+      {
+        match: (url) => url.startsWith('https://api.tavily.com/'),
+        response: { ok: true, body: [] },
+      },
+    ]);
+
+    const error = await webSearchTool
+      .execute({ query: 'q', provider: 'tavily', apiKey: 'tv' }, new AbortController().signal)
+      .then(
+        () => null,
+        (err: unknown) => err as Error,
+      );
+
+    expect(error?.message).toContain('tavily');
+    expect(error?.message).toContain('非预期的响应体');
+    expect(error?.message).toContain('array');
   });
 });

@@ -316,6 +316,64 @@ describe('NotificationCenter', () => {
     expect(screen.queryByRole('button', { name: '允许一次' })).toBeNull();
   });
 
+  it('单候选时不渲染不可用的「同类指令」，且「永久允许」提交的是最宽有效档', async () => {
+    // 回归：提交路径曾把默认档位硬编码兜底成 `'base'`，而 base 在网关只给 1 个候选时
+    // 是**不可用**的（pattern 按契约等于 scope）。于是界面高亮「同子命令」`ls *`，
+    // 实际却把精确命令 `ls /tmp` 存成永久授权——用户换个参数又要重批一次，正是
+    // 「同一条命令反复申请权限」的原始缺陷。默认档必须与 NotificationItem 的高亮同口径。
+    currentNotifications = [
+      {
+        id: 'notif-1',
+        title: '等待权限 · bash',
+        body: 'requestId=perm-single\n需要执行工作区命令\n执行命令: ls /tmp\nls /tmp\nmedium',
+        eventType: 'permission_asked',
+        kind: 'actionable',
+        sessionId: 'session-1',
+        createdAt: '2026-07-16T10:00:00.000Z',
+        readAt: null,
+        actedAt: null,
+        archivedAt: null,
+        expiresAt: null,
+        status: 'unread',
+      },
+    ];
+    mocks.listPendingPermissions.mockResolvedValue([
+      {
+        requestId: 'perm-single',
+        sessionId: 'session-1',
+        toolName: 'bash',
+        scope: 'ls /tmp',
+        reason: '需要执行工作区命令',
+        riskLevel: 'medium',
+        previewAction: '执行命令: ls /tmp',
+        status: 'pending',
+        createdAt: '2026-07-16T10:00:00.000Z',
+      },
+    ]);
+
+    render(<NotificationCenter accessToken="token-test" gatewayUrl="https://gateway.test" />);
+
+    const trigger = await screen.findByTitle('通知中心');
+    fireEvent.click(trigger);
+
+    await screen.findByText('等待权限 · bash');
+
+    // 可用档只有 full(`ls /tmp`) 与 partial(`ls *`)；base 不可用，不能出现在列表里。
+    // 用精确文本匹配：正则 `/同子命令/` 会同时命中描述「覆盖网关提供的相同子命令模式」。
+    expect(await screen.findByText('同子命令')).toBeTruthy();
+    expect(screen.queryByText('同类指令')).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: '永久允许' }));
+
+    await waitFor(() => {
+      expect(mocks.replyPermission).toHaveBeenCalledWith(
+        'token-test',
+        'session-1',
+        expect.objectContaining({ alwaysOverride: ['ls *'], decision: 'permanent' }),
+      );
+    });
+  });
+
   it('快捷审批返回 409 时会提示并移除该通知', async () => {
     mocks.replyPermission.mockRejectedValue(
       Object.assign(new Error('权限请求已处理，无法重复提交。'), {

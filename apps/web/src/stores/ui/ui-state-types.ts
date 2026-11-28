@@ -207,6 +207,15 @@ export interface UIStateStore {
   removeSavedWorkspace: (
     workspace: Pick<WorkspaceIdentity, 'workspacePath' | 'sshConnectionId'>,
   ) => void;
+  /**
+   * 把「已保存工作区」的登记身份从 `from` 换成 `to`（编辑工作区路径的收尾动作）。
+   *
+   * 只改登记与选中态，**不碰会话**——会话迁移由调用方先行完成
+   * （见 `components/layout/workspace/workspace-group-path-edit.ts`）。
+   * `to` 已存在时合并为一项；`selectedWorkspacePath` / `fileTreeRootPath` 若正指向
+   * `from` 则一并跟到 `to`，否则会出现「编辑完工作区后选中态还停在旧路径」。
+   */
+  replaceSavedWorkspace: (input: { from: WorkspaceIdentity; to: WorkspaceIdentity }) => void;
   selectedWorkspacePath: string | null;
   setSelectedWorkspacePath: (path: string | null) => void;
   /**

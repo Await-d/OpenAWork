@@ -57,9 +57,26 @@ describe('两条路径共用同一实现（源码级钉住）', () => {
     );
   });
 
-  it('轮次路径的 STREAM_ERROR / V2_UPSTREAM_ERROR 仍带技术详情位', () => {
+  it('轮次路径的错误正文统一经 persistFailedRoundMessage 构造（带技术详情位）', () => {
     const roundSource = readRouteSource('stream-model-round.ts');
-    expect(roundSource).toMatch(/buildErrorContent\('V2_UPSTREAM_ERROR', [\w.]+, [\w.]+\)/);
-    expect(roundSource).toMatch(/buildErrorContent\('STREAM_ERROR', [\w.]+, [\w.]+\)/);
+    // 三参构造收敛到唯一入口：`persistFailedRoundMessage` 内部转发 buildErrorContent。
+    expect(roundSource).toMatch(
+      /content: buildErrorContent\(input\.code, input\.message, input\.technicalDetail\)/,
+    );
+    // 三条失败路径（流内 error chunk / 上游抛错 / 兜底 catch）都走该入口。
+    const calls = roundSource.match(/persistFailedRoundMessage\(\{[\s\S]*?\n\s*\}\);/g) ?? [];
+    expect(calls).toHaveLength(3);
+    // 每条路径都必须把技术详情传下去，否则前端折叠区丢失。
+    for (const call of calls) {
+      expect(call).toMatch(/\btechnicalDetail:/);
+    }
+  });
+
+  it('失败不得回溯改写已成功的轮次（整轮 status 标记已撤除）', () => {
+    const roundSource = readRouteSource('stream-model-round.ts');
+    // 2026-11-26：一次上游 `502: Proxy error` 曾让同一请求下 15 个已成功的工具轮
+    // 与全部 tool 行被改成 `status: 'error'`，客户端在每条工具卡片下面渲染「错误」。
+    // 失败只允许新增一条终轮错误消息（见 `persistFailedRoundMessage`）。
+    expect(roundSource).not.toMatch(/markFailedRequestScopeMessages\(\);/);
   });
 });

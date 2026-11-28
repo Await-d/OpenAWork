@@ -28,6 +28,10 @@ import SessionContextMenu from './sidebar/SessionContextMenu.js';
 import TeamSessionContextMenu from './sidebar/TeamSessionContextMenu.js';
 import TeamWorkspaceContextMenu from './sidebar/TeamWorkspaceContextMenu.js';
 import ChatWorkspaceContextMenu from './sidebar/ChatWorkspaceContextMenu.js';
+import { WorkspaceDeleteConfirmDialog } from './workspace/WorkspaceDeleteConfirmDialog.js';
+import { useWorkspaceGroupDeletion } from './workspace/use-workspace-group-deletion.js';
+import { WorkspacePathEditDialog } from './workspace/WorkspacePathEditDialog.js';
+import { useAppSidebarWorkspacePicker } from './app-sidebar/use-app-sidebar-workspace-picker.js';
 import { isWorkspaceGroupCollapsed } from '../../utils/session/session-grouping.js';
 import WorkspacePickerModal from '../common/modal/WorkspacePickerModal.js';
 import { buildWorkspacePickerDataSource } from '../common/modal/workspace-picker-data-source.js';
@@ -67,7 +71,14 @@ export default function AppSidebar({
   const leftSidebarOpen = useUIStateStore((state) => state.leftSidebarOpen);
   const setLeftSidebarOpen = useUIStateStore((state) => state.setLeftSidebarOpen);
   const togglePinSession = useUIStateStore((state) => state.togglePinSession);
-  const isPinned = useUIStateStore((state) => state.isPinned);
+  // 订阅数组而不是 store 上的 `isPinned`：后者是固定引用的闭包，selector 结果
+  // 永远不变（Zustand 按 Object.is 比较），置顶后不会重渲染——行上的图标要刷新
+  // 页面才出现。重建闭包并让引用随数组变化，memo 的行组件才会更新。
+  const pinnedSessions = useUIStateStore((state) => state.pinnedSessions);
+  const isPinned = useMemo(() => {
+    const pinned = new Set(pinnedSessions);
+    return (sessionId: string) => pinned.has(sessionId);
+  }, [pinnedSessions]);
   const collapsedSessionGroups = useUIStateStore((s) => s.collapsedSessionGroups);
   const toggleSessionGroupCollapsed = useUIStateStore((s) => s.toggleSessionGroupCollapsed);
   const chatSectionCollapsed = collapsedSessionGroups.includes('section:chat');
@@ -76,12 +87,8 @@ export default function AppSidebar({
   const expanded = (navRailExpandedPref ?? wideViewport) && leftSidebarOpen;
   const sidebarWidth = expanded ? SIDEBAR_WIDTH : COLLAPSED_WIDTH;
 
-  // 对话工作区选择器
-  const [showWorkspacePicker, setShowWorkspacePicker] = useState(false);
-  const addSavedWorkspace = useUIStateStore((s) => s.addSavedWorkspace);
-  const setSelectedWorkspacePath = useUIStateStore((s) => s.setSelectedWorkspacePath);
+  // 对话工作区选择器的数据源（只服务渲染，不参与会话归属决策）。
   const removeSavedWorkspace = useUIStateStore((s) => s.removeSavedWorkspace);
-  const setFileTreeRootPath = useUIStateStore((s) => s.setFileTreeRootPath);
   const selectedWorkspacePath = useUIStateStore((s) => s.selectedWorkspacePath);
   const fileTreeRootPath = useUIStateStore((s) => s.fileTreeRootPath);
   const workspacePickerDataSource = useMemo(
@@ -91,16 +98,6 @@ export default function AppSidebar({
         token: accessToken,
       }),
     [accessToken, gatewayUrl],
-  );
-  const handleSelectWorkspace = useCallback(
-    async (path: string) => {
-      // 经典侧栏的 picker 只列本地目录，故连接维度恒为 null。
-      addSavedWorkspace({ workspacePath: path, sshConnectionId: null });
-      setSelectedWorkspacePath(path);
-      setFileTreeRootPath(path);
-      setShowWorkspacePicker(false);
-    },
-    [addSavedWorkspace, setFileTreeRootPath, setSelectedWorkspacePath],
   );
 
   const handleToggleRail = () => {
@@ -282,8 +279,47 @@ export default function AppSidebar({
     closeChatWorkspaceMenu: closeChatWorkspaceMenu,
     activateChatWorkspace: handleChatWorkspaceActivate,
     copyChatWorkspacePath: handleChatWorkspaceCopyPath,
-    removeChatWorkspace: handleChatWorkspaceRemove,
   } = useChatWorkspaceActions();
+
+  // 对话工作区删除：逐条删除会话（静默）+ 全部成功后才摘除已保存工作区。
+  // 与融合侧栏、会话管理页共用同一个 hook，避免三条入口给出不同结论。
+  const deleteChatSessionSilently = useCallback(
+    (sessionId: string) => quickDeleteSession(sessionId, { suppressToast: true }),
+    [quickDeleteSession],
+  );
+  const {
+    pendingWorkspaceDeletion,
+    isWorkspaceGroupDeleting,
+    requestWorkspaceGroupDeletion,
+    cancelWorkspaceGroupDeletion,
+    confirmWorkspaceGroupDeletion,
+  } = useWorkspaceGroupDeletion({
+    deleteSession: deleteChatSessionSilently,
+    removeWorkspace: removeSavedWorkspace,
+  });
+
+  /**
+   * 工作区选择器：意图状态机 + 三条收口（选择 / 新建 / 改路径）全在 hook 内。
+   * 为什么必须分三路、以及每路的会话归属语义，见
+   * `use-app-sidebar-workspace-picker.ts` 的模块注释。
+   */
+  const {
+    showWorkspacePicker,
+    workspacePickerInitialPath,
+    workspacePickerCreateMode,
+    closeWorkspacePicker,
+    handleWorkspacePickerSelect,
+    openCreateWorkspacePicker,
+    requestWorkspacePathEdit,
+    pendingWorkspacePathEdit,
+    isWorkspaceGroupPathEditing,
+    confirmWorkspacePathEdit,
+    cancelPendingWorkspacePathEdit,
+  } = useAppSidebarWorkspacePicker({
+    accessToken,
+    gatewayUrl,
+    workspaceSessionIdsByGroupKey,
+  });
 
   const triggerTeamNewSession = useUIStateStore((s) => s.triggerTeamNewSession);
   const triggerTeamSelectSession = useUIStateStore((s) => s.triggerTeamSelectSession);
@@ -604,7 +640,7 @@ export default function AppSidebar({
                 type="button"
                 onClick={(e) => {
                   e.stopPropagation();
-                  setShowWorkspacePicker(true);
+                  openCreateWorkspacePicker();
                 }}
                 title="新建工作区"
                 style={{
@@ -701,8 +737,16 @@ export default function AppSidebar({
                           e.preventDefault();
                           e.stopPropagation();
                           handleChatWorkspaceContextMenu(
-                            group.workspacePath ?? '__unbound__',
-                            group.workspaceLabel,
+                            {
+                              groupKey,
+                              workspacePath: group.workspacePath,
+                              workspaceLabel: group.workspaceLabel,
+                              sshConnectionId: group.sshConnectionId ?? null,
+                              // 删除目标必须用未过滤的全量集合（搜索态下 `group.sessions` 只剩命中项）。
+                              sessionCount:
+                                workspaceSessionIdsByGroupKey.get(groupKey)?.length ??
+                                group.sessions.length,
+                            },
                             e.clientX,
                             e.clientY,
                           );
@@ -1189,14 +1233,75 @@ export default function AppSidebar({
           <ChatWorkspaceContextMenu
             workspacePath={chatWorkspaceContextMenu.workspacePath}
             workspaceLabel={chatWorkspaceContextMenu.workspaceLabel}
+            sessionCount={chatWorkspaceContextMenu.sessionCount}
             x={chatWorkspaceContextMenu.x}
             y={chatWorkspaceContextMenu.y}
-            isUnbound={chatWorkspaceContextMenu.workspacePath === '__unbound__'}
-            isActive={selectedWorkspacePath === chatWorkspaceContextMenu.workspacePath}
+            isActive={
+              chatWorkspaceContextMenu.workspacePath !== null &&
+              selectedWorkspacePath === chatWorkspaceContextMenu.workspacePath
+            }
             onClose={closeChatWorkspaceMenu}
-            onActivate={() => handleChatWorkspaceActivate(chatWorkspaceContextMenu.workspacePath)}
-            onCopyPath={() => handleChatWorkspaceCopyPath(chatWorkspaceContextMenu.workspacePath)}
-            onRemove={() => handleChatWorkspaceRemove(chatWorkspaceContextMenu.workspacePath)}
+            onActivate={() => {
+              const workspacePath = chatWorkspaceContextMenu.workspacePath;
+              if (workspacePath) {
+                handleChatWorkspaceActivate(workspacePath);
+              }
+            }}
+            onCopyPath={() => {
+              const workspacePath = chatWorkspaceContextMenu.workspacePath;
+              if (workspacePath) {
+                handleChatWorkspaceCopyPath(workspacePath);
+              }
+            }}
+            onRequestEditPath={() => {
+              requestWorkspacePathEdit({
+                groupKey: chatWorkspaceContextMenu.groupKey,
+                workspacePath: chatWorkspaceContextMenu.workspacePath,
+                workspaceLabel: chatWorkspaceContextMenu.workspaceLabel,
+                sshConnectionId: chatWorkspaceContextMenu.sshConnectionId,
+              });
+            }}
+            onRequestDelete={() => {
+              requestWorkspaceGroupDeletion({
+                groupKey: chatWorkspaceContextMenu.groupKey,
+                workspacePath: chatWorkspaceContextMenu.workspacePath,
+                workspaceLabel: chatWorkspaceContextMenu.workspaceLabel,
+                sessionIds:
+                  workspaceSessionIdsByGroupKey.get(chatWorkspaceContextMenu.groupKey) ?? [],
+                sshConnectionId: chatWorkspaceContextMenu.sshConnectionId,
+              });
+            }}
+          />,
+          document.body,
+        )}
+
+      {/* 工作区删除确认弹窗：与融合侧栏同一套文案与级联行为 */}
+      {pendingWorkspaceDeletion &&
+        createPortal(
+          <WorkspaceDeleteConfirmDialog
+            open
+            workspaceLabel={pendingWorkspaceDeletion.workspaceLabel}
+            sessionCount={pendingWorkspaceDeletion.sessionIds.length}
+            isUnboundGroup={pendingWorkspaceDeletion.workspacePath === null}
+            deleting={isWorkspaceGroupDeleting(pendingWorkspaceDeletion.groupKey)}
+            onCancel={cancelWorkspaceGroupDeletion}
+            onConfirm={confirmWorkspaceGroupDeletion}
+          />,
+          document.body,
+        )}
+
+      {/* 工作区路径编辑确认弹窗：与融合侧栏同一套文案与迁移语义 */}
+      {pendingWorkspacePathEdit &&
+        createPortal(
+          <WorkspacePathEditDialog
+            open
+            workspaceLabel={pendingWorkspacePathEdit.target.workspaceLabel}
+            fromPath={pendingWorkspacePathEdit.target.workspacePath}
+            toPath={pendingWorkspacePathEdit.nextPath}
+            sessionCount={pendingWorkspacePathEdit.target.sessionIds.length}
+            migrating={isWorkspaceGroupPathEditing(pendingWorkspacePathEdit.target.groupKey)}
+            onCancel={cancelPendingWorkspacePathEdit}
+            onConfirm={confirmWorkspacePathEdit}
           />,
           document.body,
         )}
@@ -1204,14 +1309,17 @@ export default function AppSidebar({
       {createPortal(
         <WorkspacePickerModal
           isOpen={showWorkspacePicker}
-          onClose={() => setShowWorkspacePicker(false)}
-          onSelect={handleSelectWorkspace}
+          onClose={closeWorkspacePicker}
+          onSelect={handleWorkspacePickerSelect}
+          initialCreateMode={workspacePickerCreateMode}
           fetchRootPath={workspacePickerDataSource.fetchRootPath}
           fetchWorkspaceRoots={workspacePickerDataSource.fetchWorkspaceRoots}
           fetchTree={workspacePickerDataSource.fetchTree}
           createDirectory={workspacePickerDataSource.createDirectory}
           validatePath={workspacePickerDataSource.validatePath}
-          initialPath={fileTreeRootPath ?? selectedWorkspacePath ?? undefined}
+          initialPath={
+            workspacePickerInitialPath ?? fileTreeRootPath ?? selectedWorkspacePath ?? undefined
+          }
         />,
         document.body,
       )}

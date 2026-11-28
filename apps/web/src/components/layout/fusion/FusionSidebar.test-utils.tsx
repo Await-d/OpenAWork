@@ -40,6 +40,13 @@ interface FusionSidebarSessionsResult {
   readonly renameValue: string;
   readonly renamingSessionId: string | null;
   readonly sessionCountByWorkspace: Map<string, number>;
+  /**
+   * 各分组下的全部会话 id（删除工作区时的级联目标）。
+   *
+   * 必须与真实 `useSessions` 返回值同名同形态：侧栏在渲染分组右键菜单时
+   * 直接读它，缺字段会让「右键 → 删除工作区」在测试里直接抛错。
+   */
+  readonly workspaceSessionIdsByGroupKey: Map<string, string[]>;
   readonly sessionSearch: string;
   readonly sessions: Session[];
   readonly setHoveredSessionId: (sessionId: string | null) => void;
@@ -49,39 +56,118 @@ interface FusionSidebarSessionsResult {
   readonly toggleGroupCollapsed: (key: string) => void;
 }
 
+interface FusionSidebarWorkspaceClientStub {
+  readonly createDirectory: Mock<(...args: unknown[]) => Promise<void>>;
+  readonly fetchTreeResult: () => Promise<{ ok: true; nodes: never[] }>;
+  readonly listRootsResult: () => Promise<{ ok: true; roots: string[] }>;
+  /** 会话工作区绑定：**新建工作区**的回归断言点（创建入口不得调用它）。 */
+  readonly setSessionWorkspace: Mock<(...args: unknown[]) => Promise<void>>;
+  readonly validatePath: () => Promise<{ valid: true; path: string }>;
+}
+
+interface FusionSidebarSshClientStub {
+  /** 会话↔连接绑定：**新建远端工作区**的回归断言点。 */
+  readonly bind: Mock<(...args: unknown[]) => Promise<void>>;
+  readonly list: Mock<() => Promise<FusionSidebarSshConnectionFixture[]>>;
+  readonly listFiles: Mock<() => Promise<never[]>>;
+  readonly mkdir: Mock<(...args: unknown[]) => Promise<void>>;
+}
+
+interface FusionSidebarSessionsClientStub {
+  /** 会话元数据写入：远端绑定的另一半，创建入口同样不得触达。 */
+  readonly updateMetadata: Mock<(...args: unknown[]) => Promise<void>>;
+}
+
+interface FusionSidebarSshConnectionFixture {
+  readonly host: string;
+  readonly id: string;
+  readonly name: string;
+  readonly port: number;
+  readonly status: 'connected';
+  readonly username: string;
+}
+
 interface FusionSidebarMocks {
-  readonly createWorkspaceClient: Mock<() => Record<string, unknown>>;
+  readonly createWorkspaceClient: Mock<() => FusionSidebarWorkspaceClientStub>;
   /** SSH 客户端：头部选择器的 SSH 来源要用它拉连接列表 / 建连/ 绑远端目录。 */
-  readonly createSshClient: Mock<() => Record<string, never>>;
-  readonly createSessionsClient: Mock<() => Record<string, never>>;
+  readonly createSshClient: Mock<() => FusionSidebarSshClientStub>;
+  readonly createSessionsClient: Mock<() => FusionSidebarSessionsClientStub>;
   readonly preloadRouteModuleByPath: Mock<() => void>;
+  readonly sessionsClientStub: FusionSidebarSessionsClientStub;
+  readonly sshClientStub: FusionSidebarSshClientStub;
   readonly useSessions: Mock<() => FusionSidebarSessionsResult>;
   readonly useTeamSidebarSessions: Mock<() => UseTeamSidebarSessionsResult>;
+  readonly workspaceClientStub: FusionSidebarWorkspaceClientStub;
 }
 
 /** 与 OPENAWORK_PATH 同值的字面量：vi.hoisted 不能引用模块级常量。 */
 const MOCK_WORKSPACE_ROOT = '/home/await/project/OpenAWork';
+/** SSH 来源唯一预置连接：远端 create / select 的断言都以它的 id 为身份。 */
+const MOCK_SSH_CONNECTION_ID = 'ssh-conn-1';
 
-const fusionSidebarMocks = vi.hoisted((): FusionSidebarMocks => ({
-  // 工作区选择弹窗打开即拉根目录与目录树；返回空对象会让弹窗一直停在 busy，
-  // 「使用 SSH 远端目录」等按钮被禁用，集成测试就点不动了。
-  createWorkspaceClient: vi.fn<() => Record<string, unknown>>(() => ({
+/**
+ * 三个网关客户端都返回**稳定的 stub 单例**：`createXxxClient()` 每次调用都造新对象
+ * 的话，测试拿到的方法引用与代码实际调用的是两份，`toHaveBeenCalled` 永远为假。
+ *
+ * 「新建工作区不得改会话绑定」的回归断言全部落在
+ * `setSessionWorkspace` / `updateMetadata` / `bind` 这三个 spy 上，因此它们不能被
+ * 省成空对象——空对象只会让误调用变成 TypeError，测试失败原因指向"方法不存在"
+ * 而不是"越界绑定了会话"。
+ */
+const fusionSidebarMocks = vi.hoisted((): FusionSidebarMocks => {
+  const workspaceClientStub: FusionSidebarWorkspaceClientStub = {
+    // 工作区选择弹窗打开即拉根目录与目录树；返回空对象会让弹窗一直停在 busy，
+    // 「使用 SSH 远端目录」等按钮被禁用，集成测试就点不动了。
     listRootsResult: async () => ({ ok: true, roots: [MOCK_WORKSPACE_ROOT] }),
     fetchTreeResult: async () => ({ ok: true, nodes: [] }),
-    createDirectory: async () => undefined,
+    createDirectory: vi.fn(async () => undefined),
+    setSessionWorkspace: vi.fn(async () => undefined),
     validatePath: async () => ({ valid: true, path: MOCK_WORKSPACE_ROOT }),
-  })),
-  createSshClient: vi.fn<() => Record<string, never>>(() => ({})),
-  createSessionsClient: vi.fn<() => Record<string, never>>(() => ({})),
-  preloadRouteModuleByPath: vi.fn<() => void>(),
-  useSessions: vi.fn<() => FusionSidebarSessionsResult>(),
-  useTeamSidebarSessions: vi.fn<() => UseTeamSidebarSessionsResult>(),
-}));
+  };
+  const sshClientStub: FusionSidebarSshClientStub = {
+    bind: vi.fn(async () => undefined),
+    list: vi.fn(async () => [
+      {
+        host: '10.0.0.9',
+        id: MOCK_SSH_CONNECTION_ID,
+        name: 'dev-box',
+        port: 22,
+        status: 'connected',
+        username: 'deploy',
+      },
+    ]),
+    listFiles: vi.fn(async () => []),
+    mkdir: vi.fn(async () => undefined),
+  };
+  const sessionsClientStub: FusionSidebarSessionsClientStub = {
+    updateMetadata: vi.fn(async () => undefined),
+  };
+
+  return {
+    createWorkspaceClient: vi.fn(() => workspaceClientStub),
+    createSshClient: vi.fn(() => sshClientStub),
+    createSessionsClient: vi.fn(() => sessionsClientStub),
+    preloadRouteModuleByPath: vi.fn<() => void>(),
+    sessionsClientStub,
+    sshClientStub,
+    useSessions: vi.fn<() => FusionSidebarSessionsResult>(),
+    useTeamSidebarSessions: vi.fn<() => UseTeamSidebarSessionsResult>(),
+    workspaceClientStub,
+  };
+});
 
 vi.mock('@openAwork/web-client', () => ({
   createWorkspaceClient: fusionSidebarMocks.createWorkspaceClient,
   createSshClient: fusionSidebarMocks.createSshClient,
   createSessionsClient: fusionSidebarMocks.createSessionsClient,
+  // 通知中心只在 accessToken 非空时建连；而「新建远端工作区」用例必须带登录态
+  // 才能拉到 SSH 连接列表，于是会给 `renderFusionSidebar` 传 token。缺这条导出时
+  // NotificationCenter 的建连 effect 会抛「No export defined on the mock」，
+  // 测试失败的就不再是断言本身了。
+  createNotificationEventsConnection: () => ({
+    close: () => undefined,
+    requestSync: () => undefined,
+  }),
 }));
 
 vi.mock('../../../hooks/workspace/useSessions.js', () => ({
@@ -194,6 +280,10 @@ function createSessionsResult(): FusionSidebarSessionsResult {
     sessionCountByWorkspace: new Map([
       [OPENAWORK_PATH, 1],
       [MARKET_PATH, 1],
+    ]),
+    workspaceSessionIdsByGroupKey: new Map([
+      [getWorkspaceGroupKey(OPENAWORK_PATH), ['open-session']],
+      [getWorkspaceGroupKey(MARKET_PATH), ['market-session']],
     ]),
     sessionSearch: '',
     sessions: [openAWorkSession, marketSession],

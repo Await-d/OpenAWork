@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from 'react';
 import type { ChatMessage } from '../../../components/conversation-runtime/messages/support.js';
+import type { SessionTurnSummaryRecord } from '@openAwork/web-client';
 
 /**
  * UserHistoryJumpList · chat-only 右侧浮动跳转栏
@@ -116,6 +117,46 @@ export function buildUserHistoryJumpItems(messages: ChatMessage[]): UserHistoryJ
   }
 
   return items;
+}
+
+/**
+ * 从「轮次台账」构建跳转项。
+ *
+ * 与 {@link buildUserHistoryJumpItems}（从 `messages` 派生）的区别：台账覆盖服务端
+ * 全部 user 消息（含尚未加载进客户端的更早轮次），`ordinal` 是真实轮次号。点击仍走
+ * `ensureMessageVisible` —— 未加载的轮次会先被载入再定位。
+ */
+export function buildUserHistoryJumpItemsFromTurns(
+  turns: readonly SessionTurnSummaryRecord[],
+): UserHistoryJumpItem[] {
+  return turns.map((turn) => {
+    const baseText = turn.preview;
+    const firstLine = pickFirstNonEmptyLine(baseText);
+    if (firstLine.length === 0) {
+      // 纯附件 / 纯图片也要给占位条目，方便跳回去查看上下文
+      return {
+        messageId: turn.messageId,
+        preview: '（无文本）',
+        fullPreview: '（无文本：仅附件 / 图片）',
+        meta: formatTimeLabel(turn.createdAt),
+        ordinal: turn.ordinal,
+      };
+    }
+
+    const charLength = baseText.trim().length;
+    const lengthLabel = charLength > MAX_PREVIEW_LENGTH ? `${charLength} 字` : '';
+    const meta = [formatTimeLabel(turn.createdAt), lengthLabel]
+      .filter((segment) => segment.length > 0)
+      .join(' · ');
+
+    return {
+      messageId: turn.messageId,
+      preview: truncateToMax(firstLine, MAX_PREVIEW_LENGTH),
+      fullPreview: truncateToMax(baseText.replace(/\s+/gu, ' '), MAX_TITLE_LENGTH),
+      meta,
+      ordinal: turn.ordinal,
+    };
+  });
 }
 
 const CONTAINER_STYLE: CSSProperties = {

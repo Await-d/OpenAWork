@@ -16,7 +16,13 @@ export function renderCompactScopeSelector(
   actions: NonNullable<ReturnType<ResolveInlinePermissionActionsFn>>,
   buttonStyle: React.CSSProperties,
 ): React.ReactNode {
-  if (!actions.scopeLevels || actions.scopeLevels.length === 0 || !actions.onSelectScopeLevel) {
+  // 只有 **1 个可用档**时不渲染选择器：那一档就是「仅本次指令」，点它等于没有
+  // 选择，只会让用户以为批量授权可用（命令含 `$()` / 换行时正是这种情况）。
+  //
+  // 阈值判的是可用档数量，不是 `categorizeAlwaysPatterns` 的返回长度——后者
+  // **恒为三档**（缺档带 `unavailable: true`），拿它判会让两个不可用档渲染成
+  // 可点按钮。传进来的 `scopeLevels` 已由调用方用 `availableLevels` 过滤过。
+  if (!actions.scopeLevels || actions.scopeLevels.length <= 1 || !actions.onSelectScopeLevel) {
     return null;
   }
 

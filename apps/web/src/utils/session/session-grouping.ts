@@ -4,6 +4,7 @@ import {
   extractWorkingDirectory,
 } from './session-metadata.js';
 import { getPathBasename } from '../workspace-path.js';
+import { parseServerTimestamp } from '@openAwork/shared';
 
 export interface SessionWithWorkspaceLike {
   id: string;
@@ -451,11 +452,15 @@ function matchesSessionQuery<TSession extends SessionWithWorkspaceLike>(
 /**
  * 工作区分组排序。
  *
- * 规则：
- * - 未绑定工作区的「会话」分组永远沉底，无论其会话多新；
- * - 活跃分组（有会话）排在闲置分组之前；
- * - 同为活跃或同为闲置时按名称字母序，保证多个工作区同时活跃也不会
- *   因会话更新而互相抢位，列表位置稳定可预期。
+ * 规则（按优先级）：
+ * 1. 未绑定工作区的「会话」分组永远沉底，无论其会话多新；
+ * 2. 有会话的分组排在闲置（空）分组之前；
+ * 3. 其余按 `workspaceLabel` 字母序。
+ *
+ * **组间刻意不按活跃度**（这是需求，不是遗漏）：工作区分组的位置必须稳定，
+ * 否则后台跑着定时任务 / 渠道消息的工作区会不断上浮，把用户正在看的那组顶下去。
+ * 活跃度只作用于**组内会话行**（见 `compareSessionsByUpdatedAt`：`updated_at` 降序 + 置顶优先）。
+ * 曾经改成「按组内最新活跃时刻降序」，已按需求回滚——不要重复这个改动。
  *
  * 排序键取 `workspaceLabel`（路径末段）而非用户自定义别名：别名是纯展示偏好，
  * 用它排序会让「清空别名恢复默认名」时列表位置突然跳动。展示层用
@@ -481,6 +486,22 @@ function sortWorkspaceGroups<TSession extends SessionWithWorkspaceLike>(
   return orderedGroups;
 }
 
+/**
+ * 会话活跃时刻（epoch ms）。
+ *
+ * 必须走 `parseServerTimestamp`（无时区文本按 UTC 解析），**不要**直接比较 `updated_at`
+ * 字符串：`mergeCreatedSession` 会用 `new Date().toISOString()` 造出带毫秒的时间
+ * （`…:55.123Z`），而网关列表投影是秒级（`…:55Z`）——两者按字典序比较时，同秒内的先后
+ * 取决于标点权重（`localeCompare` 还随 locale 变），结果不稳。数值比较没这些问题。
+ *
+ * 不可解析（脏数据 / 缺失）视为最旧，让它们沉到同组末尾，而不是抛错或随机插队。
+ */
+const UNKNOWN_RECENCY_MS = Number.NEGATIVE_INFINITY;
+
+function toSessionRecencyMs(value: string | null | undefined): number {
+  return parseServerTimestamp(value) ?? UNKNOWN_RECENCY_MS;
+}
+
 function compareSessionsByUpdatedAt<TSession extends SessionWithWorkspaceLike>(
   a: TSession,
   b: TSession,
@@ -493,9 +514,10 @@ function compareSessionsByUpdatedAt<TSession extends SessionWithWorkspaceLike>(
   if (aPinned && !bPinned) return -1;
   if (!aPinned && bPinned) return 1;
 
-  const byUpdatedAt = b.updated_at.localeCompare(a.updated_at);
-  if (byUpdatedAt !== 0) {
-    return byUpdatedAt;
+  const aRecency = toSessionRecencyMs(a.updated_at);
+  const bRecency = toSessionRecencyMs(b.updated_at);
+  if (aRecency !== bRecency) {
+    return bRecency > aRecency ? 1 : -1;
   }
 
   const aTitle = (a.title ?? '').toLowerCase();
@@ -506,14 +528,6 @@ function compareSessionsByUpdatedAt<TSession extends SessionWithWorkspaceLike>(
   }
 
   return a.id.localeCompare(b.id);
-}
-
-function getLatestUpdatedAt<TSession extends SessionWithWorkspaceLike>(
-  sessions: TSession[],
-): string {
-  return sessions.reduce((latest, session) => {
-    return session.updated_at.localeCompare(latest) > 0 ? session.updated_at : latest;
-  }, '');
 }
 
 /**

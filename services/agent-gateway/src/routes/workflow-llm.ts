@@ -26,6 +26,7 @@ import { persistMonthlyUsageRecord } from '../session/usage-records-store.js';
 import { logGatewayWarn } from '../infra/gateway-logger.js';
 import type { InputImageContent } from '@openAwork/shared';
 import { isInlineInputImage } from '../message/input-image-resolver.js';
+import { WorkflowLlmTimeoutError } from './workflow-llm-errors.js';
 
 const WORKFLOW_MAX_OUTPUT_TOKENS = 2048;
 
@@ -337,7 +338,10 @@ export async function requestWorkflowLlmCompletion(
     return result.text;
   } catch (err) {
     if (timedOut) {
-      throw new Error(`workflow LLM timeout (${timeoutMs}ms)`);
+      // 用带类型的错误而不是裸 Error：AI 生成类路由（优化 / 评估 / 翻译 /
+      // 智能分配）要把它映射成 504 `upstream_timeout`，客户端才能区分
+      // 「等太久」与「上游挂了」。裸 Error 只能靠字符串匹配，链路一改就失配。
+      throw new WorkflowLlmTimeoutError(timeoutMs);
     }
     throw err;
   } finally {

@@ -49,6 +49,21 @@ export type BatchProgressCallback = (
   totalCount: number,
 ) => void;
 
+/**
+ * 一次 `batch` 子调用的产出快照，用于跨「审批暂停 → 续跑」的记忆。
+ *
+ * 身份是 `identity`（`tool` + 规范化参数指纹），**不是 index**：
+ * 续跑时模型可能重发一个顺序不同、或多/少了几条的 batch，按 index 匹配
+ * 会把 A 的产出塞给 B。指纹见 `sub-call-identity.ts`。
+ */
+export interface ResumedSubCallOutcome {
+  /** `buildSubCallIdentity(tool, parameters)` 的产物：`<tool>#<hash>`。 */
+  identity: string;
+  output: unknown;
+  isError: boolean;
+  durationMs?: number;
+}
+
 export interface SandboxExecutionContext {
   clientRequestId?: string;
   nextRound?: number;
@@ -70,6 +85,18 @@ export interface SandboxExecutionContext {
    * when not provided.
    */
   userId?: string;
+  /**
+   * `batch` 续跑记忆：上一次执行中**已经真正跑完**的子调用产出。
+   *
+   * 为什么必须有：审批暂停时顶层 `batch` 的 `tool_result` 带着
+   * `pendingPermissionRequestId`，`replayBlockedToolCalls` 的 `completed`
+   * 集合会把它排除 → 整批重跑。已经成功的子调用会被执行第二遍，对有副作用
+   * 的工具（`write` / `edit` / `bash` 里的 `rm`）就是重复写入。
+   *
+   * 由 `replayBlockedToolCalls` 从该 `toolCallId` 上一次落库的 `tool_result`
+   * 里提取并注入；正常（非续跑）执行时为 `undefined`。
+   */
+  resumeCompletedSubCalls?: ResumedSubCallOutcome[];
 }
 
 /**

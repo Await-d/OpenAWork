@@ -528,6 +528,7 @@ export {
   SSH_SFTP_UNAVAILABLE_MESSAGE,
   SshRemotePathError,
   SshSftpUnavailableError,
+  isSshSftpUnavailableError,
   type SSHConnection,
   type ExecResult,
   type SSHExecOptions,
@@ -535,6 +536,7 @@ export {
   type SSHFileEntry,
   type SSHFilePreview,
   type SSHConnectionManager,
+  type SshSftpUnavailableReason,
 } from './ssh/ssh-connection-manager.js';
 export type { SSHBoundSession, SSHToolProxy } from './ssh/ssh-session-binding.js';
 export {

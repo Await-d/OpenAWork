@@ -9,6 +9,8 @@ export type {
   SubagentResultBodyRenderer,
   SubagentResultCardProps,
 } from './chat/SubagentResultCard.js';
+export { SubagentTruncationNotice } from './chat/SubagentTruncationNotice.js';
+export type { SubagentTruncationNoticeProps } from './chat/SubagentTruncationNotice.js';
 export { StreamRenderer } from './chat/StreamRenderer.js';
 export type { StreamRendererProps } from './chat/StreamRenderer.js';
 export { ToolCallCard } from './tools/ToolCallCard.js';
@@ -56,7 +58,10 @@ export type {
 export {
   PermissionPrompt,
   categorizeAlwaysPatterns,
+  describeScopeLevelsUnavailable,
+  selectAvailableScopeLevels,
   resolveAlwaysScopeSelection,
+  resolveScopeLevelPatterns,
 } from './permissions/PermissionPrompt.js';
 export type {
   PermissionPromptProps,

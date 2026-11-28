@@ -20,6 +20,7 @@ import {
   type NotificationEventsConnection,
   type NotificationEventsSnapshot,
 } from '@openAwork/web-client';
+import { publishSessionRunState } from '../utils/session/session-list-events.js';
 
 export interface NotificationEventsSubscription {
   /** 落库事件（脏标记）。红点用事件里的权威值即时更新，列表由订阅方拉一次 HTTP。 */
@@ -68,6 +69,20 @@ function ensureConnection(gatewayUrl: string, token: string): void {
       },
       onSnapshot: (snapshot) => {
         dispatch((subscription) => subscription.onSnapshot?.(snapshot));
+      },
+      /**
+       * 网关侧起轮时的会话运行态推送。
+       *
+       * 为什么必须接它：待发队列 auto-run、定时任务、渠道消息、子代理唤醒**都在
+       * 网关侧起轮**，客户端没有任何别的渠道能知道「这个会话又开始跑了」——
+       * 在此之前只能等 `SESSION_LIST_REVALIDATE_INTERVAL_MS`（15s）的兜底轮询。
+       *
+       * 走 `publishSessionRunState` 而不是直接刷快照：它只把状态写到那一条
+       * `Map<sessionId, state>` 上，`useSessions` 的订阅会用
+       * `applyRunStateOverrideToSession` 只改那一行（不重放整张表）。
+       */
+      onSessionStateChanged: (event) => {
+        publishSessionRunState(event.sessionId, event.stateStatus);
       },
       onStatusChange: (status) => {
         // 这条通道没有定时轮询兜底，连不上就等于「铃铛不再实时」。必须留痕，

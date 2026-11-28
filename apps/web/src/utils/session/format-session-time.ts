@@ -23,7 +23,14 @@ const WEEKDAY_LABELS = ['周日', '周一', '周二', '周三', '周四', '周�
 
 export type SessionTimeInput = string | number | Date | null | undefined;
 
-function toValidDate(value: SessionTimeInput): Date | null {
+/**
+ * 把会话时间输入归一成 `Date`；不可解析时返回 `null`。
+ *
+ * 导出原因：会话行的「相对时间」需要一个本地时钟（`use-session-row-clock`）
+ * 定时判断当前处在哪个展示档位，判档位与最终格式化必须共用同一套解析口径，
+ * 否则两处对同一个值的有效性判断会分叉（例如一处判合法、另一处渲染空串）。
+ */
+export function resolveSessionTimeDate(value: SessionTimeInput): Date | null {
   if (value === null || value === undefined || value === '') {
     return null;
   }
@@ -44,7 +51,7 @@ function startOfDayTimestamp(date: Date): number {
  * 会话行的时间标签。`now` 可注入以便测试。
  */
 export function formatSessionTime(value: SessionTimeInput, now: Date = new Date()): string {
-  const target = toValidDate(value);
+  const target = resolveSessionTimeDate(value);
   if (!target) {
     return '';
   }
@@ -78,7 +85,7 @@ export function formatSessionTime(value: SessionTimeInput, now: Date = new Date(
  * 会话行的完整时间（用于 `title` tooltip），格式 `YYYY-MM-DD HH:mm`。
  */
 export function formatSessionTimeTitle(value: SessionTimeInput): string {
-  const target = toValidDate(value);
+  const target = resolveSessionTimeDate(value);
   if (!target) {
     return '';
   }

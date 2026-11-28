@@ -420,6 +420,27 @@ function generateTerminalId(): string {
   return `term_${randomBytes(8).toString('hex')}`;
 }
 
+/**
+ * 终端归属：用户手动新建，还是 agent 工具产生。
+ *
+ * 单一事实来源——`toPublicTerminal`（REST 响应）与 `terminal_started` 事件都用它，
+ * 两处各写一份迟早出现「列表里是我的终端、事件推来的却是 agent 终端」。
+ *
+ * 判据保守优先：`metadata.source` 是 `spawnPersistentTerminal` 写入的权威值；
+ * 老行没有该字段时，只有「常驻 + `quick_terminal`」才算用户的 —— agent 的一次性
+ * bash 命令不写 `persistent`，不会被误判。
+ */
+export function resolveTerminalSource(record: {
+  toolName: string;
+  metadata: Record<string, unknown>;
+}): 'agent' | 'user' {
+  const raw = record.metadata['source'];
+  if (raw === 'agent') return 'agent';
+  if (raw === 'user') return 'user';
+  if (record.metadata['persistent'] === true && record.toolName === 'quick_terminal') return 'user';
+  return 'agent';
+}
+
 function isTerminalClosed(status: SessionTerminalStatus): boolean {
   return (
     status === 'exited' ||
@@ -552,6 +573,10 @@ export function registerTerminal(input: RegisterTerminalInput): SessionTerminalR
     startedAtMs: now,
     ...(input.clientRequestId ? { clientRequestId: input.clientRequestId } : {}),
     ...(input.toolCallId ? { toolCallId: input.toolCallId } : {}),
+    // 归属随事件下发：客户端先按事件在本地建行，缺这两个字段会把「用户刚建的
+    // 终端」判成 agent 终端（排序被顶到后面、分组折叠），用户以为没建成功。
+    source: resolveTerminalSource({ toolName: input.toolName, metadata: input.metadata ?? {} }),
+    ...(input.metadata?.['persistent'] === true ? { persistent: true } : {}),
     occurredAt: now,
   };
   emitRunEvent(input.sessionId, input.clientRequestId, startedChunk);
@@ -934,6 +959,15 @@ export interface ReopenTerminalInput {
   userId: string;
   /** 新进程的控制器：killTerminal() 仍需能打断重启后的进程。 */
   abortController?: AbortController;
+  /**
+   * 覆盖写回 `metadata_json`（可选）。
+   *
+   * 为什么需要：重启是「换一个**新进程**」——后端能力（`backend` / `interactive`）
+   * 由新进程决定，可能与原行记录的不同。历史行可能是管道后端留下的
+   * `interactive:false`，而当前运行时已能起真 PTY；不刷新这份元数据，`toPublicTerminal`
+   * 会一直按旧值回报「降级」，前端降级提示条与「一键修复」入口就永远不会消失。
+   */
+  metadata?: Record<string, unknown>;
 }
 
 export interface ReopenTerminalResult {
@@ -977,6 +1011,15 @@ export function reopenTerminal(input: ReopenTerminalInput): ReopenTerminalResult
       WHERE terminal_id = ? AND user_id = ?`,
     [now, input.terminalId, input.userId],
   );
+  // 后端能力属于**进程**属性，重启换的就是进程 —— 不刷新这份元数据，
+  // `toPublicTerminal` 会一直按旧值回报 `interactive:false`（历史管道后端行
+  // 即使已经用真 PTY 重启，界面也还挂着「降级终端」提示）。
+  if (input.metadata !== undefined) {
+    sqliteRun(
+      'UPDATE session_terminals SET metadata_json = ? WHERE terminal_id = ? AND user_id = ?',
+      [JSON.stringify(input.metadata), input.terminalId, input.userId],
+    );
+  }
 
   const state: LiveTerminalState = {
     ...(input.abortController ? { abortController: input.abortController } : {}),
@@ -1010,6 +1053,9 @@ export function reopenTerminal(input: ReopenTerminalInput): ReopenTerminalResult
     ended_at_ms: null,
     last_activity_ms: now,
     pid: null,
+    // 返回值必须带**新**能力快照：调用方（`restartPersistentTerminal`）会把这条
+    // record 直接回给路由，沿用 row 里的旧 metadata 会让「重启后仍是降级」继续上报。
+    ...(input.metadata !== undefined ? { metadata_json: JSON.stringify(input.metadata) } : {}),
   });
 
   const startedChunk: StreamTerminalStartedChunk = {
@@ -1023,6 +1069,10 @@ export function reopenTerminal(input: ReopenTerminalInput): ReopenTerminalResult
     cwd: row.cwd,
     startedAtMs: row.started_at_ms,
     ...(row.client_request_id ? { clientRequestId: row.client_request_id } : {}),
+    // 与 `registerTerminal` 同源：重开的事件也要带归属，否则客户端重建本地行时
+    // 会把用户的终端判成 agent 终端。
+    source: resolveTerminalSource(record),
+    ...(record.metadata['persistent'] === true ? { persistent: true } : {}),
     occurredAt: now,
   };
   emitRunEvent(row.session_id, row.client_request_id ?? undefined, startedChunk);
@@ -1037,10 +1087,61 @@ export interface KillTerminalResult {
 }
 
 /**
- * Attempt to kill a terminal. The actual exit event is emitted by the
- * spawn pipeline (bash-tools) when the child process really terminates;
- * this function only triggers the abort path and best-effort kills the
- * process group.
+ * 「终止」路径补 SIGKILL 的延迟。
+ *
+ * 为什么不是 3 秒（`pty-backend` 的 `scheduleSigkill` 默认值）：交互式 shell
+ * **会忽略 SIGTERM** —— 实测 `bash -i` 在 PTY 里收到进程组 SIGTERM 后 5 秒仍然
+ * 存活（前台 `sleep` 也一起忽略），只有 SIGKILL 能结束它。旧实现把 SIGKILL 放在
+ * 3 秒后，用户点「终止」等不到那一刻，观感就是「按了没反应」。
+ *
+ * 400ms 足够让遵守 SIGTERM 的程序（vim / htop 会保存状态）走完退出路径，
+ * 又不至于让用户觉得卡住。
+ */
+const TERMINAL_SIGKILL_DELAY_MS = 400;
+
+/**
+ * 向终端的进程树发信号。返回是否至少成功发出了一次信号。
+ *
+ * 优先发**进程组**（负 pid）：PTY 子进程由 `Bun.spawn(cmd, { terminal })` 创建，
+ * 实测它是进程组组长（`pgid === pid`），一次信号能带走 shell 与它的前台子进程。
+ * 但 `record.pid` 可能是网关重启前留下的旧 pid（不是组长、甚至已被回收），
+ * 此时负 pid 会抛 ESRCH —— 必须回退到单 pid，否则整次终止静默失效。
+ */
+function signalTerminalProcessTree(pid: number, signal: NodeJS.Signals): boolean {
+  if (process.platform === 'win32') {
+    // Windows 没有进程组信号语义；`process.kill(pid)` 已是最好的尽力而为。
+    try {
+      process.kill(pid, signal);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  try {
+    process.kill(-pid, signal);
+    return true;
+  } catch {
+    try {
+      process.kill(pid, signal);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+
+/**
+ * Attempt to kill a terminal.
+ *
+ * 三条不变量（旧实现同时踩了三条，现场表现是「点终止完全没反应」）：
+ *
+ * 1. **`abortController.abort()` 不等于「进程收到了信号」**——它只是让等待方
+ *    提前退出。旧实现把 abort 计入 `triggered`，于是后面的「没发出去也要落终态」
+ *    分支被跳过，行状态永远停在 `running`，前端拿到的 `terminal` 也是 running。
+ * 2. **必须落终态**：用户点了终止，无论信号有没有发出去，行都必须变成 `killed`。
+ *    真正的进程退出会由 spawn 管线的 exit handler 再标一次（同样 `killed`，幂等）。
+ * 3. **SIGTERM 之后要短延迟补 SIGKILL**：交互式 shell 忽略 SIGTERM（见
+ *    `TERMINAL_SIGKILL_DELAY_MS` 注释），只发 SIGTERM 等于没杀。
  */
 export function killTerminal(input: { terminalId: string; userId: string }): KillTerminalResult {
   const record = getTerminal(input.terminalId, input.userId);
@@ -1049,51 +1150,33 @@ export function killTerminal(input: { terminalId: string; userId: string }): Kil
     return { found: true, alreadyClosed: true, killed: false };
   }
   const state = liveTerminals.get(input.terminalId);
-  let triggered = false;
+  // abort 只负责让等待方退出；exit handler 依据 `signal.aborted` 把自然退出
+  // 标成 `killed`，所以这一步仍要保留。
   if (state?.abortController && !state.abortController.signal.aborted) {
     try {
       state.abortController.abort();
-      triggered = true;
     } catch {
-      /* ignore */
+      /* 已经 abort 过，忽略 */
     }
   }
   const pid = state?.pid ?? record.pid;
-  if (pid && pid > 0) {
-    try {
-      if (process.platform === 'win32') {
-        // Best-effort: spawn taskkill — but we're not importing child_process
-        // here on purpose. Caller paths in bash-tools already register a kill
-        // controller, so this fallback only matters for restart edge cases.
-        process.kill(pid);
-      } else {
-        process.kill(-pid, 'SIGTERM');
-        setTimeout(() => {
-          try {
-            process.kill(-pid, 'SIGKILL');
-          } catch {
-            /* process already gone */
-          }
-        }, 3_000);
-      }
-      triggered = true;
-    } catch {
-      /* process already gone */
-    }
+  const signalSent =
+    pid !== undefined && pid > 0 ? signalTerminalProcessTree(pid, 'SIGTERM') : false;
+  if (signalSent && pid !== undefined && pid > 0) {
+    // 交互式 shell 忽略 SIGTERM：短延迟后必须补 SIGKILL，否则进程一直活着。
+    const sigkillTimer = setTimeout(() => {
+      signalTerminalProcessTree(pid, 'SIGKILL');
+    }, TERMINAL_SIGKILL_DELAY_MS);
+    sigkillTimer.unref();
   }
-  // For tmux pseudo-terminals there is no process we own — we simply
-  // flip the status to tmux-killed so the UI reflects the action; the
-  // matching tmux kill-session command is dispatched by the caller.
-  if (record.kind === 'tmux' && !triggered) {
+  // tmux 伪终端没有我们拥有的进程，状态就是唯一可观察的结果。
+  if (record.kind === 'tmux' && !signalSent) {
     markTerminalExited({ terminalId: input.terminalId, status: 'tmux-killed' });
     return { found: true, alreadyClosed: false, killed: true };
   }
-  // If no abort/kill path fired but the row is still "running", flip it
-  // to `killed` so the UI doesn't show a permanently-stuck row.
-  if (!triggered) {
-    markTerminalExited({ terminalId: input.terminalId, status: 'killed' });
-    return { found: true, alreadyClosed: false, killed: true };
-  }
+  // 关键：无条件落终态。信号发没发出去都不能让行继续显示 running ——
+  // 那正是「点了终止、界面毫无变化」的来源。
+  markTerminalExited({ terminalId: input.terminalId, status: 'killed' });
   return { found: true, alreadyClosed: false, killed: true };
 }
 

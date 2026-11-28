@@ -10,6 +10,7 @@
  * 调用它会抹掉其它会话与团队的数据。
  */
 import { create } from 'zustand';
+import { isNoopRollbackReceipt } from '@openAwork/web-client';
 import type { RollbackReceipt } from '@openAwork/web-client';
 
 export interface RollbackVoidWindow {
@@ -88,20 +89,11 @@ export const useRollbackTombstoneStore = create<RollbackTombstoneStoreState>((se
 }));
 
 /**
- * 判断回执是否为「空操作」。
- *
- * `applied === false` 是网关对幂等重放的显式标记；旧网关没有该字段，
- * 用「没有删除消息、也没有失效请求」兜底识别。两者都必须拒绝登记：这类回执的
- * `cutoffTimeMs ≈ tombstoneAtMs ≈ now`，按普通回执合并会把窗口右界推到 now，
- * 误伤重发回合的记录（多标签页重复重试是明确支持的场景）。
+ * 回执为空操作时必须拒绝登记：这类回执的 `cutoffTimeMs ≈ tombstoneAtMs ≈ now`，
+ * 按普通回执合并会把窗口右界推到 now，误伤重发回合的记录（多标签页重复重试是
+ * 明确支持的场景）。判定本身收在 `@openAwork/web-client` —— 回退结果反馈
+ * （toast / 提示）与作废窗口登记必须共用同一个口径，否则两处会给出互相矛盾的结论。
  */
-function isNoopRollbackReceipt(receipt: RollbackReceipt): boolean {
-  if (receipt.applied === false) {
-    return true;
-  }
-  return receipt.removedMessageIds.length === 0 && receipt.invalidatedClientRequestIds.length === 0;
-}
-
 export function applyRollbackReceipt(receipt: RollbackReceipt): void {
   if (isNoopRollbackReceipt(receipt)) {
     return;

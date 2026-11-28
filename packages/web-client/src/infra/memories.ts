@@ -61,8 +61,12 @@ export type MemoryProposalAction = 'create' | 'update' | 'archive' | 'restore' |
 export type MemoryProposalOrigin =
   'auto_extract' | 'manual_extract' | 'tool' | 'team_init' | 'maintenance' | 'channel' | 'api';
 
+/**
+ * 提议状态。`deferred` = 候选池：来自渠道会话 / 定时任务 / 子任务的候选不主动推送提醒，
+ * 也不出现在对话内联卡里，只在设置页「候选池」中供用户主动翻看（仍可手动确认）。
+ */
 export type MemoryProposalStatus =
-  'pending' | 'applied' | 'rejected' | 'expired' | 'conflicted' | 'cancelled';
+  'pending' | 'deferred' | 'applied' | 'rejected' | 'expired' | 'conflicted' | 'cancelled';
 
 /** 提议载荷（按 action 取用不同字段）。 */
 export interface MemoryProposalPayload {
@@ -109,6 +113,8 @@ export interface MemoryProposal {
   reason: string;
   origin: MemoryProposalOrigin;
   confidence: number;
+  /** 触发该提议的会话；无会话来源（渠道 / 维护任务）为 null。 */
+  sourceSessionId?: string | null;
   status: MemoryProposalStatus;
   createdAt: string;
   expiresAt: string | null;
@@ -140,8 +146,38 @@ export interface MemoryRevisionRecord {
   payload: MemoryEntry | null;
 }
 
+/** `GET /memories` 的查询参数：服务端过滤 + 分页。 */
+export interface ListMemoriesQuery {
+  /** 关键字：服务端在 `key` / `value` 上做 LIKE 匹配（不是客户端过滤）。 */
+  search?: string;
+  /** 记忆类型；不传为「全部类型」。 */
+  type?: string;
+  /** 只看启用 / 停用条目；不传为「不过滤启用状态」。 */
+  enabled?: boolean;
+  limit?: number;
+  offset?: number;
+  /** 仅本地使用，不会拼进查询串。 */
+  signal?: AbortSignal;
+}
+
+/**
+ * `GET /memories` 的分页结果。
+ *
+ * `total` 是**同一过滤条件**下的全量条数（服务端 COUNT），不是当前页长度；拿它拼
+ * 「已显示 N / 共 M 条」才不会在搜索 / 筛选后算错。
+ */
+export interface MemoryPage {
+  memories: MemoryEntry[];
+  total: number;
+}
+
+/** 提议计数端点支持的状态：只有这两档需要「全量计数」用于页签角标。 */
+export type MemoryProposalCountStatus = 'pending' | 'deferred';
+
 export interface ListProposalsQuery {
   status?: string;
+  /** 只取该会话触发的提议（chat 内联确认卡）。 */
+  sessionId?: string;
   limit?: number;
   offset?: number;
 }
@@ -162,6 +198,7 @@ export interface DecideProposalResult {
 export interface ListRevisionsQuery {
   memoryId: string;
   limit?: number;
+  offset?: number;
 }
 
 export interface RollbackRevisionResult {
@@ -213,12 +250,43 @@ export interface ProposeMemoryRuleResult {
   scope: MemoryScope;
 }
 
+/**
+ * 周期整理报告摘要（服务端已按白名单投影）。
+ *
+ * 计数一律为数字（服务端把缺失 / 非法值收敛成 0）、`notes` 一律为数组，因此这里全声明为
+ * 必填——调用方不必再判空。`kind` 用 `string | null` 而不是联合字面量：为一个展示字段把
+ * `@openAwork/agent-core` 的运行时类型拉进 web 包不值得，设置页只认它已知的三档。
+ */
+export interface MemoryMaintenanceReport {
+  kind: string | null;
+  /** 本次扫描的条目数。 */
+  checked: number;
+  /** 本次创建的提议条数（含随即被自动应用的那些）。 */
+  proposalsCreated: number;
+  /** 本次因过期而作废的提议条数。 */
+  expiredProposals: number;
+  /** 其中「低风险整理自动应用」直接生效、未询问用户的条数（⊆ `proposalsCreated`）。 */
+  autoApplied: number;
+  duplicates: number;
+  conflicts: number;
+  transient: number;
+  notes: string[];
+}
+
 export interface MemoriesClient {
   listRules(token: string, query?: ListMemoryRulesQuery): Promise<MemoryRuleEntry[]>;
   proposeRule(token: string, input: ProposeMemoryRuleInput): Promise<ProposeMemoryRuleResult>;
   disableRule(token: string, ruleId: string): Promise<{ ok: boolean; enabled: false }>;
   deleteRule(token: string, ruleId: string): Promise<{ ok: boolean }>;
-  list(token: string, options?: { signal?: AbortSignal }): Promise<unknown>;
+  /**
+   * 原始载荷透传：返回服务端未收敛的整包 `{ memories, total }`。
+   *
+   * 保留它只为不打断既有调用方（移动端设置页按 `payload.memories` 取值）。**新代码请用
+   * `listPage`**——它给出类型明确的分页结果，查询参数也一并透传。
+   */
+  list(token: string, options?: ListMemoriesQuery): Promise<unknown>;
+  /** 分页读取记忆列表：查询参数下推到服务端，返回 `{ memories, total }`。 */
+  listPage(token: string, query?: ListMemoriesQuery): Promise<MemoryPage>;
   getStats(token: string, options?: { signal?: AbortSignal }): Promise<unknown>;
   getSettings(token: string, options?: { signal?: AbortSignal }): Promise<unknown>;
   putSettings(token: string, payload: unknown): Promise<unknown>;
@@ -241,10 +309,19 @@ export interface MemoriesClient {
   ): Promise<DecideProposalResult>;
   /** 待确认提议数量（用于角标）。 */
   countPendingProposals(token: string): Promise<number>;
+  /**
+   * 按状态统计提议总数（`GET /memories/proposals/count`）。
+   *
+   * 与 `countPendingProposals` 的差别：它只认 `pending`，而这里可以取 `deferred`（候选池），
+   * 供页签角标与「已显示 N / 共 M 条」共用同一个数。
+   */
+  countProposals(token: string, status: MemoryProposalCountStatus): Promise<number>;
   /** 某条记忆的历史版本列表。 */
   listRevisions(token: string, query: ListRevisionsQuery): Promise<MemoryRevisionRecord[]>;
   /** 回滚到指定历史版本。 */
   rollbackRevision(token: string, revisionId: string): Promise<RollbackRevisionResult>;
+  /** 最近一次周期整理报告摘要；该用户还没有报告时返回 `null`。 */
+  getLatestMaintenanceReport(token: string): Promise<MemoryMaintenanceReport | null>;
 }
 
 function buildMemoriesActionErrorMessage(
@@ -382,6 +459,27 @@ async function performMemoriesRequest<T>(input: {
   }
 }
 
+/**
+ * `GET /memories` 的查询串：`list` 与 `listPage` 共用，避免两处各拼一份。
+ *
+ * `enabled` 显式转成 `'true'` / `'false'` 而不是交给 `appendQueryParam` 的布尔分支：后者会
+ * 写成 `'1'` / `'0'`，而服务端 `memoryListQuerySchema.enabled` 只识别这两个字面量，其余值会
+ * 落进 `z.boolean()` 失败 → 整个请求 400。
+ */
+function buildMemoryListParams(query: ListMemoriesQuery | undefined): URLSearchParams {
+  const params = new URLSearchParams();
+  appendQueryParam(params, 'search', query?.search);
+  appendQueryParam(params, 'type', query?.type);
+  appendQueryParam(
+    params,
+    'enabled',
+    query?.enabled === undefined ? undefined : String(query.enabled),
+  );
+  appendQueryParam(params, 'limit', query?.limit);
+  appendQueryParam(params, 'offset', query?.offset);
+  return params;
+}
+
 export function createMemoriesClient(baseUrl: string): MemoriesClient {
   return {
     async listRules(token, query) {
@@ -436,11 +534,27 @@ export function createMemoriesClient(baseUrl: string): MemoriesClient {
       return performMemoriesRequest<unknown>({
         actionLabel: '读取记忆列表',
         request: () =>
-          fetchWithTimeout(`${baseUrl}/memories`, {
+          fetchWithTimeout(withQuery(`${baseUrl}/memories`, buildMemoryListParams(options)), {
             headers: authHeader(token),
             signal: options?.signal,
           }),
       });
+    },
+
+    async listPage(token, query) {
+      const payload = await performMemoriesRequest<{ memories?: unknown; total?: unknown }>({
+        actionLabel: '读取记忆列表',
+        request: () =>
+          fetchWithTimeout(withQuery(`${baseUrl}/memories`, buildMemoryListParams(query)), {
+            headers: authHeader(token),
+            signal: query?.signal,
+          }),
+      });
+      const memories = Array.isArray(payload.memories) ? (payload.memories as MemoryEntry[]) : [];
+      // 老服务端不返回 `total`：退化成「本页条数」，至少不会把「已显示 / 共」显示成 0。
+      const total =
+        typeof payload.total === 'number' && payload.total >= 0 ? payload.total : memories.length;
+      return { memories, total };
     },
 
     async getStats(token, options) {
@@ -531,9 +645,23 @@ export function createMemoriesClient(baseUrl: string): MemoriesClient {
       });
     },
 
+    async countProposals(token, status) {
+      const params = new URLSearchParams();
+      appendQueryParam(params, 'status', status);
+      const payload = await performProposalRequest<{ count?: number }>({
+        actionLabel: '读取提议数量',
+        request: () =>
+          fetchWithTimeout(withQuery(`${baseUrl}/memories/proposals/count`, params), {
+            headers: authHeader(token),
+          }),
+      });
+      return typeof payload.count === 'number' ? payload.count : 0;
+    },
+
     async listProposals(token, query) {
       const params = new URLSearchParams();
       appendQueryParam(params, 'status', query?.status);
+      appendQueryParam(params, 'sessionId', query?.sessionId);
       appendQueryParam(params, 'limit', query?.limit);
       appendQueryParam(params, 'offset', query?.offset);
       const payload = await performProposalRequest<{ proposals?: MemoryProposal[] }>({
@@ -591,6 +719,7 @@ export function createMemoriesClient(baseUrl: string): MemoriesClient {
       const params = new URLSearchParams();
       appendQueryParam(params, 'memoryId', query.memoryId);
       appendQueryParam(params, 'limit', query.limit);
+      appendQueryParam(params, 'offset', query.offset);
       const payload = await performProposalRequest<{ revisions?: MemoryRevisionRecord[] }>({
         actionLabel: '读取记忆历史',
         request: () =>
@@ -614,6 +743,20 @@ export function createMemoriesClient(baseUrl: string): MemoriesClient {
           ),
       });
       return { ok: payload.ok, ...(payload.memory ? { memory: payload.memory } : {}) };
+    },
+
+    async getLatestMaintenanceReport(token) {
+      const payload = await performMemoriesRequest<{
+        report?: MemoryMaintenanceReport | null;
+      }>({
+        actionLabel: '读取整理报告',
+        request: () =>
+          fetchWithTimeout(`${baseUrl}/memories/maintenance-reports/latest`, {
+            headers: authHeader(token),
+          }),
+      });
+      // 服务端用 `{ report: null }` 表达「暂无报告」，不是错误。
+      return payload.report ?? null;
     },
   };
 }

@@ -195,3 +195,82 @@ describe('createWorkflowsClient mutation error handling', () => {
     ).rejects.toThrow('网络异常，翻译工作流任务失败。');
   });
 });
+
+describe('createWorkflowsClient AI 生成类接口的超时', () => {
+  function mockOkFetch(onInit?: (init: RequestInit & { timeoutMs?: number }) => void): void {
+    globalThis.fetch = vi.fn(
+      async (_input: RequestInfo | URL, init?: RequestInit & { timeoutMs?: number }) => {
+        if (init) onInit?.(init);
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ candidates: [], recommended: 'c1', rationale: '' }),
+        } as unknown as Response;
+      },
+    ) as unknown as typeof fetch;
+  }
+
+  it('optimizePrompt 使用独立的等待上限而不是 fetch 默认 20s', async () => {
+    let capturedTimeout: number | undefined;
+    mockOkFetch((init) => {
+      capturedTimeout = init.timeoutMs;
+    });
+
+    const client = createWorkflowsClient('http://localhost:3000');
+    await client.optimizePrompt('token-1', { originalPrompt: '写一段总结' });
+
+    // 默认 20s 等不到一次非流式 LLM 生成；这里必须用放宽后的上限。
+    expect(capturedTimeout).toBe(90_000);
+  });
+
+  it('客户端等待上限触发时报「超时」并标记可重试，而不是「网络异常」', async () => {
+    globalThis.fetch = vi.fn(async () => {
+      throw new Error('Request aborted: gateway timeout after 90000ms');
+    }) as typeof fetch;
+
+    const client = createWorkflowsClient('http://localhost:3000');
+
+    await expect(
+      client.optimizePrompt('token-1', { originalPrompt: '写一段总结' }),
+    ).rejects.toMatchObject({
+      message: '优化提示词超时：已等待 90 秒仍未返回结果，请稍后重试。',
+      status: 504,
+      data: { code: 'upstream_timeout', retryable: true },
+    });
+  });
+
+  it('网关返回 504 upstream_timeout 时原样透出网关文案', async () => {
+    globalThis.fetch = vi.fn(async () => {
+      return {
+        ok: false,
+        status: 504,
+        json: async () => ({
+          code: 'upstream_timeout',
+          error: '优化提示词超时：模型在 75 秒内没有返回结果，请稍后重试。',
+          retryable: true,
+        }),
+      } as unknown as Response;
+    }) as typeof fetch;
+
+    const client = createWorkflowsClient('http://localhost:3000');
+
+    await expect(
+      client.optimizePrompt('token-1', { originalPrompt: '写一段总结' }),
+    ).rejects.toMatchObject({
+      message: '优化提示词超时：模型在 75 秒内没有返回结果，请稍后重试。',
+      status: 504,
+    });
+  });
+
+  it('真正的网络失败仍折叠为「网络异常」，不被误判成超时', async () => {
+    globalThis.fetch = vi.fn(async () => {
+      throw new Error('Failed to fetch');
+    }) as typeof fetch;
+
+    const client = createWorkflowsClient('http://localhost:3000');
+
+    await expect(
+      client.optimizePrompt('token-1', { originalPrompt: '写一段总结' }),
+    ).rejects.toThrow('网络异常，优化提示词失败。');
+  });
+});

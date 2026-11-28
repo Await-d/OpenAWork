@@ -6,6 +6,7 @@ import { logGatewayWarn } from '../infra/gateway-logger.js';
 import { runSessionInBackground } from '../routes/stream-runtime.js';
 import type { HandleStreamResult } from '../routes/stream-types.js';
 import { deleteSessionWithMalformedRecovery } from '../session/session-delete-recovery.js';
+import { resolveUserDefaultThinkingForChat } from '../user/user-thinking-defaults.js';
 import {
   deliverCronResult,
   isChannelBoundJob,
@@ -16,6 +17,41 @@ import type { CronJobExecutionContext, CronJobRecord } from './types.js';
 
 interface SessionOwnerRow {
   readonly id: string;
+}
+
+/**
+ * 把用户级「默认思考」显式带进本次任务请求。
+ *
+ * **为什么不能只靠网关的兜底层**（`withUserDefaultThinkingFallback`）：
+ * 那一层解析出的值**刻意不写回会话 metadata**（它要实时跟随用户默认，落库会
+ * 把默认固化成会话快照）。于是执行会话的 metadata 里永远没有 `thinkingEnabled`
+ * / `reasoningEffort` 两个键，而前端 `parseSessionModeMetadata` 把「缺键」解析成
+ * `false` —— 定时任务在界面上恒显示「思考关闭」，effort 还会回落 `medium`。
+ *
+ * 更糟的是它会**连带真的关掉思考**：用户点进执行会话追问一句，前端以
+ * `thinkingEnabled: false` 发请求，而请求级显式 `false` 的优先级高于默认兜底。
+ *
+ * 显式放进 `requestData` 走的是「请求级」通道（第 2 级优先级），因此：
+ *   1. 本轮一定带思考参数，不依赖兜底层；
+ *   2. `persistSessionRouteSelection` 会把它写进执行会话 metadata —— 界面显示
+ *      与实际运行完全一致，无需前端各自猜测默认值。
+ *
+ * 仍然是「每次触发都重新读默认」：cron 普通任务每次都新建执行会话，渠道任务
+ * 虽然复用会话，但每轮都会用最新默认覆盖，所以不会出现「改了默认老任务不跟随」。
+ *
+ * 读库失败时返回 `{}`（不传字段）：宁可回落到原有的兜底层，也不要因为一次
+ * SQLite 抖动给任务塞一个错误的思考开关。
+ */
+function resolveCronThinkingRequest(job: CronJobRecord): Record<string, unknown> {
+  const userThinking = resolveUserDefaultThinkingForChat(job.user_id);
+  return {
+    ...(userThinking.thinkingEnabled !== undefined
+      ? { thinkingEnabled: userThinking.thinkingEnabled }
+      : {}),
+    ...(userThinking.reasoningEffort !== undefined
+      ? { reasoningEffort: userThinking.reasoningEffort }
+      : {}),
+  };
 }
 
 export function buildCronAgentPrompt(job: CronJobRecord): string {
@@ -135,6 +171,14 @@ function createCronExecutionSession(job: CronJobRecord): string {
     source: 'cron',
     cronJobId: job.id,
     ...(job.working_folder ? { workingDirectory: job.working_folder } : {}),
+    // 建会话即写入本轮生效的思考档位（与 `resolveCronThinkingRequest` 同源，
+    // 两处口径必须一致）。两个理由：
+    //   1. **执行会话一被打开就该显示正确状态**。只靠运行期 `persistSessionRouteSelection`
+    //      落库的话，「还没跑 / 跑失败（409、模型绑定不可用、审批停滞）」的执行会话
+    //      依旧缺键 → 界面显示「思考关闭」，而任务其实按默认思考在跑。
+    //   2. 与 `workingDirectory` 同类：这是**本次运行的快照**，不是粘性设置——
+    //      每次触发都新建会话并重新读默认，所以不会出现「改了默认老任务不跟随」。
+    ...resolveCronThinkingRequest(job),
   };
   sqliteRun(
     'INSERT INTO sessions (id, user_id, title, messages_json, state_status, metadata_json) VALUES (?, ?, ?, ?, ?, ?)',
@@ -333,6 +377,7 @@ export async function runCronAgentJob(
       clientRequestId: `cron-${job.id}-${randomUUID()}`,
       ...(job.agent_id ? { agentId: job.agent_id } : {}),
       ...(job.model ? { model: job.model } : {}),
+      ...resolveCronThinkingRequest(job),
     },
     sessionId,
     userId: job.user_id,

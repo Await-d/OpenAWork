@@ -159,6 +159,27 @@ describe('naturalLanguageSummary — question（提问工具）', () => {
   it('没有题目数组时退化为通用文案', () => {
     expect(naturalLanguageSummary('question', {})).toBe('已向用户提问');
   });
+
+  it('已作答时改口径为「用户已回答」（历史回看要能看出答没答）', () => {
+    expect(
+      naturalLanguageSummary(
+        'askuserquestion',
+        {
+          questions: [
+            { question: '终端 PTY 的修复方向选哪个？' },
+            { question: '要不要加强提示？' },
+          ],
+        },
+        '终端 PTY 的修复方向选哪个？="网关改用 Bun 运行时（推荐）"\n要不要加强提示？="加强提示（推荐）"',
+      ),
+    ).toBe('用户已回答（2 题）');
+  });
+
+  it('输出认不出问答形状时仍按「已向用户提问」处理（不猜）', () => {
+    expect(
+      naturalLanguageSummary('question', { questions: [{ question: 'Q' }] }, '工具执行失败'),
+    ).toBe('已向用户提问（1 题）');
+  });
 });
 
 describe('naturalLanguageSummary — 桌面 / 浏览器自动化', () => {
@@ -200,5 +221,37 @@ describe('naturalLanguageSummary — read 展开态省略路径', () => {
         { omitPath: true },
       ),
     ).toBe('已查看了文件');
+  });
+});
+
+describe('naturalLanguageSummary — tool_search（折叠工具检索）', () => {
+  it('带出搜索词（折叠态就能看出搜了什么）', () => {
+    expect(naturalLanguageSummary('tool_search', { query: 'session' })).toBe(
+      '已搜索了折叠工具「session」',
+    );
+  });
+
+  it('无匹配时摘要直接说「没有匹配」，不用展开才知道搜空了', () => {
+    expect(
+      naturalLanguageSummary(
+        'tool_search',
+        { query: '+session_read', limit: 1 },
+        'No folded tool matched "+session_read". Try a broader keyword (e.g. "lsp", "session", "mcp", "media").',
+      ),
+    ).toBe('折叠工具里没有匹配「+session_read」');
+  });
+
+  it('命中时保持「已搜索了」，并带出搜索词', () => {
+    expect(
+      naturalLanguageSummary(
+        'tool_search',
+        { query: 'session' },
+        { tools: [{ name: 'session_read', parameters: {} }] },
+      ),
+    ).toBe('已搜索了折叠工具「session」');
+  });
+
+  it('搜索词缺失（输出也解析不出）时退回不带词的旧文案', () => {
+    expect(naturalLanguageSummary('tool_search', {})).toBe('已搜索了折叠工具');
   });
 });

@@ -10,13 +10,20 @@ import { writeRefCurrent } from '../../../utils/ref/ref-current.js';
 import { applyChatRightPanelEvent, type ChatRightPanelState } from '../state/chat-stream-state.js';
 
 import type { RightPanelTabId } from '../panels/right-panel-tabs.js';
-import type { OpenFileOptions } from '../../../hooks/editor/useFileEditor.js';
 type CapabilityKind = 'agent' | 'mcp' | 'skill' | 'tool';
 
 export interface ChatUiActionsDeps {
   token: string | null;
   gatewayUrl: string;
   currentSessionId: string | null;
+  /**
+   * 当前会话的同步真相（`activeSessionRef`）。
+   *
+   * `/compact` 的响应在 `await` 之后才回来，期间用户可以切到另一个会话；
+   * `onEvents` / `onCard` 写的是当前转录，没有这层校验就会把压缩卡片写进切换后的
+   * 会话（现场：切过去的会话从没压缩过，却挂着「已压缩上下文」）。
+   */
+  activeSessionRef: React.MutableRefObject<string | null>;
   composerCommandDescriptors: import('@openAwork/shared').CommandDescriptor[];
   appendAssistantDerivedMessages: (messages: Array<{ content: string }>) => void;
   appendAssistantEventMessages: (
@@ -29,33 +36,7 @@ export interface ChatUiActionsDeps {
   ) => void;
   setRightOpen: (value: boolean | ((prev: boolean) => boolean)) => void;
   setRightTab: (value: RightPanelTabId | ((prev: RightPanelTabId) => RightPanelTabId)) => void;
-  fileEditor: {
-    saveFile: (path: string) => Promise<void>;
-    openFile: (path: string, options?: OpenFileOptions) => Promise<void>;
-  };
-  openFileRef: React.MutableRefObject<((path: string, options?: OpenFileOptions) => void) | null>;
-  /**
-   * 向 FileEditorContext 发布「是否已注册可用的打开文件能力」。
-   *
-   * 消费方在渲染期用这个布尔决定路径能否点击，从而不必去读 `openFileRef.current`
-   * （渲染期读 ref 会让 React Compiler 放弃优化那些组件）。引用稳定，可安全进依赖数组。
-   */
-  setFileEditorAvailable: (value: boolean) => void;
-  setEditorMode: (value: boolean) => void;
-  /**
-   * Force the editor pane onto the code tab when a file is opened
-   * via openFileRef (chat path-ref click, tool-call path click, etc).
-   * Without this, clicking a file while the editor pane is already
-   * showing the browser preview tab would silently drop the open
-   * intent — the file would be loaded but never displayed.
-   */
-  setEditorPaneTab: (tab: 'code' | 'browser') => void;
-  /**
-   * Fusion 桌面：文件打开入口改为聚焦会话面板的「代码」tab，而不是展开
-   * 主内容区分屏编辑器（编辑器的唯一入口已收敛到统一面板）。
-   * 省略时保持经典行为（editorMode + 主区 code tab）。
-   */
-  openFileInDockPanel?: () => void;
+  saveFile: (path: string) => Promise<void>;
   setSaving: (value: boolean | ((prev: boolean) => boolean)) => void;
   splitDragging: React.MutableRefObject<boolean>;
   splitContainerRef: React.RefObject<HTMLElement | null>;
@@ -74,6 +55,7 @@ export function useChatUiActions(deps: ChatUiActionsDeps): ChatUiActionsReturn {
     token,
     gatewayUrl,
     currentSessionId,
+    activeSessionRef,
     composerCommandDescriptors,
     appendAssistantDerivedMessages,
     appendAssistantEventMessages,
@@ -81,12 +63,7 @@ export function useChatUiActions(deps: ChatUiActionsDeps): ChatUiActionsReturn {
     setRightPanelState,
     setRightOpen,
     setRightTab,
-    fileEditor,
-    openFileRef,
-    setFileEditorAvailable,
-    openFileInDockPanel,
-    setEditorMode,
-    setEditorPaneTab,
+    saveFile,
     setSaving,
     // 改名成以 Ref 结尾的局部绑定：`splitDragging.current = …` 是对参数派生值的
     // 成员访问，编译器判不出它是 ref（类型来自 ChatUiActionsDeps 接口）→
@@ -133,6 +110,9 @@ export function useChatUiActions(deps: ChatUiActionsDeps): ChatUiActionsReturn {
       gatewayUrl,
       rawInput: matchedCompactCommand.label,
       token,
+      // 事件 / 卡片只在「压缩发起时的会话仍是当前会话」时落库：
+      // 压缩在网关侧是异步的，切走后落库就是串会话。
+      isSessionActive: (sessionId) => activeSessionRef.current === sessionId,
       unavailableTitle: '压缩暂不可用',
       unavailableMessage: `需要先进入一个已有会话后再执行 ${matchedCompactCommand.label}。`,
       onCard: (card) => appendCommandCard(card),
@@ -149,6 +129,7 @@ export function useChatUiActions(deps: ChatUiActionsDeps): ChatUiActionsReturn {
     });
     requestSessionListRefresh();
   }, [
+    activeSessionRef,
     appendAssistantEventMessages,
     appendCommandCard,
     composerCommandDescriptors,
@@ -163,10 +144,10 @@ export function useChatUiActions(deps: ChatUiActionsDeps): ChatUiActionsReturn {
   const handleSaveFile = useCallback(
     async (path: string) => {
       setSaving(true);
-      await fileEditor.saveFile(path);
+      await saveFile(path);
       setSaving(false);
     },
-    [fileEditor, setSaving],
+    [saveFile, setSaving],
   );
 
   // 拖动遮罩挂在 document.body 上（z-index 2147483646，本质是屏蔽 iframe 指针事件），
@@ -183,7 +164,7 @@ export function useChatUiActions(deps: ChatUiActionsDeps): ChatUiActionsReturn {
   const handleSplitMouseDown = useCallback(
     (e: React.MouseEvent) => {
       e.preventDefault();
-      // splitDraggingRef / openFileRef 都是 hook 参数：直接写 .current 属「修改 hook
+      // splitDraggingRef 是 hook 参数：直接写 .current 属「修改 hook
       // 参数」，会让本 hook 退出 React Compiler 优化（见 utils/ref/ref-current.ts）。
       writeRefCurrent(splitDraggingRef, true);
       const container = splitContainerRef.current;
@@ -249,36 +230,6 @@ export function useChatUiActions(deps: ChatUiActionsDeps): ChatUiActionsReturn {
     },
     [clearSplitOverlay, setSplitPos, splitContainerRef, splitDraggingRef],
   );
-
-  useEffect(() => {
-    // 与 openFileRef 同步发布可用性：两者在同一 effect 内成对翻转，
-    // 不会出现「ref 已注册但布尔还是 false」的窗口。
-    setFileEditorAvailable(true);
-    writeRefCurrent(openFileRef, (path: string, options?: OpenFileOptions) => {
-      // Always force the editor pane open on the code tab so a click
-      // from chat / tool-call / hover popover lands in a visible
-      // panel, even if the pane was previously on the browser tab
-      // or fully collapsed. Fusion desktop 改为聚焦会话面板的代码 tab。
-      if (openFileInDockPanel) {
-        openFileInDockPanel();
-      } else {
-        setEditorMode(true);
-        setEditorPaneTab('code');
-      }
-      void fileEditor.openFile(path, options);
-    });
-    return () => {
-      writeRefCurrent(openFileRef, null);
-      setFileEditorAvailable(false);
-    };
-  }, [
-    openFileRef,
-    setFileEditorAvailable,
-    fileEditor,
-    openFileInDockPanel,
-    setEditorMode,
-    setEditorPaneTab,
-  ]);
 
   return {
     appendCommandCard,

@@ -90,6 +90,77 @@ describe('createMemoriesClient', () => {
   });
 });
 
+describe('createMemoriesClient 列表分页与服务端搜索', () => {
+  it('list 会把 search / type / enabled / limit / offset 拼进查询串', async () => {
+    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => {
+      return { ok: true, json: async () => ({ memories: [], total: 0 }) } as unknown as Response;
+    });
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    const client = createMemoriesClient('http://localhost:3000');
+    await client.list('token-1', {
+      search: '构建命令',
+      type: 'fact',
+      enabled: false,
+      limit: 50,
+      offset: 100,
+    });
+
+    const url = String(fetchMock.mock.calls[0]?.[0]);
+    expect(url).toContain('/memories?');
+    expect(url).toContain(`search=${encodeURIComponent('构建命令')}`);
+    expect(url).toContain('type=fact');
+    // 必须是 'false' 而不是 '0'：服务端 `memoryListQuerySchema.enabled` 只认这两个字面量。
+    expect(url).toContain('enabled=false');
+    expect(url).toContain('limit=50');
+    expect(url).toContain('offset=100');
+  });
+
+  it('listPage 解包 memories 与 total', async () => {
+    globalThis.fetch = vi.fn(async (_url: string, _init?: RequestInit) => {
+      return {
+        ok: true,
+        json: async () => ({ memories: [{ id: 'memory-1' }], total: 42 }),
+      } as unknown as Response;
+    }) as unknown as typeof fetch;
+
+    const client = createMemoriesClient('http://localhost:3000');
+    const page = await client.listPage('token-1', { limit: 1, offset: 0 });
+
+    expect(page.memories.map((entry) => entry.id)).toEqual(['memory-1']);
+    expect(page.total).toBe(42);
+  });
+
+  it('listPage 在服务端未返回 total 时退化为当页条数', async () => {
+    globalThis.fetch = vi.fn(async (_url: string, _init?: RequestInit) => {
+      return {
+        ok: true,
+        json: async () => ({ memories: [{ id: 'memory-1' }, { id: 'memory-2' }] }),
+      } as unknown as Response;
+    }) as unknown as typeof fetch;
+
+    const client = createMemoriesClient('http://localhost:3000');
+    const page = await client.listPage('token-1');
+
+    expect(page.total).toBe(2);
+  });
+
+  it('countProposals 命中 proposals/count 并按 status 过滤', async () => {
+    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => {
+      return { ok: true, json: async () => ({ count: 7 }) } as unknown as Response;
+    });
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    const client = createMemoriesClient('http://localhost:3000');
+    const count = await client.countProposals('token-1', 'deferred');
+
+    expect(count).toBe(7);
+    const url = String(fetchMock.mock.calls[0]?.[0]);
+    expect(url).toContain('/memories/proposals/count?');
+    expect(url).toContain('status=deferred');
+  });
+});
+
 describe('createMemoriesClient 规则', () => {
   it('listRules 携带鉴权和作用域查询并解包 rules', async () => {
     const rules = [{ id: 'rule-1', name: '代码规范', body: '使用类型导入' }];

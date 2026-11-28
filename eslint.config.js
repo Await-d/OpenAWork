@@ -255,6 +255,9 @@ export default [
       'packages/*/scripts/**/*.ts',
       'packages/opencode-llm/packages/**',
       'scripts/diagnose-mcp-tools.ts',
+      // 独立运行的运维脚本（`bun scripts/db/shrink-session-logs.ts`），不在任何 tsconfig
+      // 的 project service 范围内；与 `scripts/diagnose-mcp-tools.ts` 同类，故不入类型感知 lint。
+      'scripts/db/shrink-session-logs.ts',
     ],
   },
 ];

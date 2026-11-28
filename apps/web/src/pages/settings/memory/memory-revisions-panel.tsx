@@ -1,5 +1,5 @@
 import type { CSSProperties } from 'react';
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { MemoryRevisionRecord } from '@openAwork/web-client';
 import { BP, BS, IS } from '../shared/settings-section-styles.js';
 import {
@@ -7,6 +7,9 @@ import {
   REVISION_ORIGIN_LABELS,
   formatRelativeTime,
 } from './memory-proposal-presentation.js';
+
+/** 单页历史条数。 */
+export const REVISION_PAGE_SIZE = 20;
 
 const REVISION_ROW: CSSProperties = {
   display: 'flex',
@@ -26,14 +29,41 @@ const MUTED: CSSProperties = {
 
 export interface MemoryRevisionsPanelProps {
   memoryId: string;
-  /** 只读：拉取该记忆的历史版本。 */
-  listRevisions: (memoryId: string) => Promise<MemoryRevisionRecord[]>;
+  /** 只读：拉取该记忆的历史版本（`limit` / `offset` 可选，缺省由实现取默认值）。 */
+  listRevisions: (
+    memoryId: string,
+    options?: { limit?: number; offset?: number },
+  ) => Promise<MemoryRevisionRecord[]>;
   rollback: (revisionId: string) => Promise<{ ok: boolean; error?: string }>;
+}
+
+/** 按版本号倒序（新→旧）；追加下一页后仍保持这个顺序。 */
+function sortRevisions(records: MemoryRevisionRecord[]): MemoryRevisionRecord[] {
+  return records.toSorted((left, right) => right.revision - left.revision);
+}
+
+/** 追加并按 `id` 去重：翻页期间若有新版本落库，`offset` 会错位导致同一行落进相邻两页。 */
+function mergeRevisions(
+  previous: MemoryRevisionRecord[],
+  next: MemoryRevisionRecord[],
+): MemoryRevisionRecord[] {
+  const seen = new Set(previous.map((record) => record.id));
+  const merged = [...previous];
+  for (const record of next) {
+    if (!seen.has(record.id)) {
+      seen.add(record.id);
+      merged.push(record);
+    }
+  }
+  return sortRevisions(merged);
 }
 
 /**
  * 展示变更前后快照；仅允许撤销最新变更，恢复该次变更前状态。
  * 回滚失败显示服务端原因，不伪造成功。
+ *
+ * 分页：服务端**没有**历史总数接口，因此「还有更多」只能按「本次返回条数 === 页大小」推断，
+ * 页脚也不显示「共 N 条」——凭空编一个总数比不显示更糟。
  */
 export function MemoryRevisionsPanel({
   memoryId,
@@ -44,43 +74,82 @@ export function MemoryRevisionsPanel({
   const [status, setStatus] = useState<'idle' | 'loading' | 'loaded' | 'error'>('idle');
   const [error, setError] = useState<string | null>(null);
   const [rollbackError, setRollbackError] = useState<string | null>(null);
+  const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
+  const [hasMore, setHasMore] = useState(false);
+  const [loadMoreStatus, setLoadMoreStatus] = useState<'idle' | 'loading'>('idle');
   const [rollingBackId, setRollingBackId] = useState<string | null>(null);
+  /** 请求代号：连续点「加载更多」或回滚后重载时，只允许最新一次响应落地。 */
+  const requestSeqRef = useRef(0);
 
-  useEffect(() => {
-    let cancelled = false;
+  const loadFirstPage = useCallback(() => {
+    const requestSeq = requestSeqRef.current + 1;
+    requestSeqRef.current = requestSeq;
     setStatus('loading');
     setError(null);
-    void listRevisions(memoryId)
+    setLoadMoreError(null);
+    void listRevisions(memoryId, { limit: REVISION_PAGE_SIZE, offset: 0 })
       .then((next) => {
-        if (cancelled) {
+        if (requestSeqRef.current !== requestSeq) {
           return;
         }
-        setRevisions(next.toSorted((a, b) => b.revision - a.revision));
+        setRevisions(sortRevisions(next));
+        setHasMore(next.length === REVISION_PAGE_SIZE);
         setStatus('loaded');
       })
       .catch((err: unknown) => {
-        if (cancelled) {
+        if (requestSeqRef.current !== requestSeq) {
           return;
         }
         setError(err instanceof Error ? err.message : '加载历史版本失败');
         setStatus('error');
       });
-    return () => {
-      cancelled = true;
-    };
   }, [listRevisions, memoryId]);
+
+  useEffect(() => {
+    loadFirstPage();
+    return () => {
+      // 卸载 / 换记忆后，在途响应不得再写回状态。
+      requestSeqRef.current += 1;
+    };
+  }, [loadFirstPage]);
+
+  const loadMore = useCallback(() => {
+    if (!hasMore || loadMoreStatus === 'loading') {
+      return;
+    }
+    const requestSeq = requestSeqRef.current;
+    setLoadMoreStatus('loading');
+    setLoadMoreError(null);
+    void listRevisions(memoryId, { limit: REVISION_PAGE_SIZE, offset: revisions.length })
+      .then((next) => {
+        if (requestSeqRef.current !== requestSeq) {
+          return;
+        }
+        setRevisions((previous) => mergeRevisions(previous, next));
+        setHasMore(next.length === REVISION_PAGE_SIZE);
+        setLoadMoreStatus('idle');
+      })
+      .catch((err: unknown) => {
+        if (requestSeqRef.current !== requestSeq) {
+          return;
+        }
+        // 失败**不清空**已加载的历史，只就地提示。
+        setLoadMoreError(err instanceof Error ? err.message : '加载更多历史失败');
+        setLoadMoreStatus('idle');
+      });
+  }, [hasMore, listRevisions, loadMoreStatus, memoryId, revisions.length]);
 
   const handleRollback = (revisionId: string) => {
     setRollingBackId(revisionId);
     setRollbackError(null);
     void rollback(revisionId)
-      .then(async (result) => {
+      .then((result) => {
         if (!result.ok) {
           setRollbackError(result.error ?? '回滚失败');
           return;
         }
-        const next = await listRevisions(memoryId);
-        setRevisions(next.toSorted((a, b) => b.revision - a.revision));
+        // 回滚会生成一条新版本，历史顺序整体变化 → 回到第一页而不是就地拼接。
+        loadFirstPage();
       })
       .catch((err: unknown) => {
         setRollbackError(err instanceof Error ? err.message : '回滚或刷新历史失败');
@@ -160,6 +229,29 @@ export function MemoryRevisionsPanel({
             </div>
           </div>
         ))}
+
+      {loadMoreError !== null && (
+        <div role="alert" style={{ fontSize: 11, color: 'var(--danger)' }}>
+          加载更多失败：{loadMoreError}（已加载的历史保持不变）
+        </div>
+      )}
+
+      {status === 'loaded' && hasMore && (
+        <button
+          type="button"
+          style={{
+            ...BP,
+            alignSelf: 'flex-start',
+            opacity: loadMoreStatus === 'loading' ? 0.6 : 1,
+          }}
+          disabled={loadMoreStatus === 'loading'}
+          onClick={loadMore}
+          aria-label="加载更多历史版本"
+        >
+          {loadMoreStatus === 'loading' ? '加载中…' : `加载更多（已显示 ${revisions.length} 条）`}
+        </button>
+      )}
+
       {status === 'loaded' && revisions.length > 0 && (
         <button
           type="button"

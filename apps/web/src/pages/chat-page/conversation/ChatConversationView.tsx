@@ -37,6 +37,7 @@ import type {
   PendingPermissionRequest,
   PendingQuestionRequest,
   SessionRunQueueState,
+  SessionTurnSummaryRecord,
 } from '@openAwork/web-client';
 import type { ModelReasoningOption } from '@openAwork/shared-ui';
 import { useDisplayPreferencesStore } from '../../../stores/settings/display-preferences.js';
@@ -85,6 +86,12 @@ import RetryModeDialog from './views/retry-mode-dialog.js';
 import { useSnapshotAwareAction } from '../../../components/chat/snapshot/useSnapshotAwareAction.js';
 import { SnapshotRestoreConfirmDialog } from '../../../components/chat/snapshot/SnapshotRestoreConfirmDialog.js';
 import { ChatScrollBottomButton } from '../../../components/conversation-runtime/views/scroll-bottom-button.js';
+import { ChatPinnedQuestionLayer } from '../../../components/conversation-runtime/views/chat-pinned-question-layer.js';
+import {
+  PINNED_QUESTION_EMPTY_PREVIEW,
+  resolvePinnedQuestionPreview,
+} from '../../../components/conversation-runtime/views/pinned-question-preview.js';
+import type { PinnedQuestionTurn } from '../../../components/conversation-runtime/views/use-pinned-question-turn.js';
 import { ChatStreamErrorBarV2 as ChatStreamErrorBar } from '../../../components/conversation-runtime/views/stream-error-bar-v2.js';
 // ChatTodoFloatingPanel 现在由 ChatTopBar 内部挂载（顶部右侧），本组件不再渲染浮层；
 // 仅保留与 todo 相关的最小 props（sessionTodos / rightOpen），用于消息列展示。
@@ -153,6 +160,14 @@ export interface ChatConversationViewProps {
   topBar?: ReactNode;
   beforeMessages?: ReactNode;
   afterMessages?: ReactNode;
+  /**
+   * 会话内联记忆提议确认卡（chat 端注入）。
+   *
+   * 排在 `afterMessages` 与 `InlineQuestionPanel` 之间：它同属「等用户动作」的一类，
+   * 按状态栈「越靠近 composer 越需要用户动作」的排序，位置就在待回答面板之前。
+   * 传 `null` / 不传即不渲染（team 端未接入，天然保持缺省）。
+   */
+  pendingMemoryProposals?: ReactNode;
 
   // ─── composer 能力开关 + disable ────────────────────────────────────
   composerDisabled?: boolean;
@@ -270,6 +285,24 @@ export interface ChatConversationViewProps {
    * 粗滚动一次把目标挂载出来，调用方（jump list / search）再精确居中。
    */
   pendingMessageScroll?: { messageId: string; nonce: number } | null;
+  /**
+   * 「把这条消息弄进渲染窗口」的宿主入口（分页扩窗 / 载入更早历史）。
+   *
+   * 顶部固定提问条的跳转用它补齐被虚拟化卸载或被分页裁掉的提问；与搜索浮层、
+   * 历史跳转列表共用同一实现，避免各自维护一套扩容逻辑。
+   */
+  ensureMessageVisible?: (messageId: string) => Promise<void> | void;
+  /**
+   * 轮次台账（`GET /sessions/:id/turns` 的结果）：固定提问条与历史提问跳转共用。
+   *
+   * 覆盖服务端**全部** user 消息（含尚未加载进客户端的更早轮次），`ordinal` 是真实
+   * 轮次号。缺省 / 为空时固定条回退到本地 `messages` 派生（序号退化为窗口内序号）。
+   */
+  turnIndexTurns?: readonly SessionTurnSummaryRecord[];
+  /** 台账里还有更早的轮次未加载。 */
+  turnIndexHasOlder?: boolean;
+  /** 向更早翻一页。 */
+  onLoadOlderTurns?: () => void;
   contentColumnRef: RefObject<HTMLDivElement | null>;
   bottomRef: RefObject<HTMLDivElement | null>;
   onScroll: (event: React.UIEvent<HTMLDivElement>) => void;
@@ -519,6 +552,7 @@ export function ChatConversationView(props: ChatConversationViewProps): React.Re
     topBar,
     beforeMessages,
     afterMessages,
+    pendingMemoryProposals,
 
     composerDisabled,
     composerExtras,
@@ -562,6 +596,10 @@ export function ChatConversationView(props: ChatConversationViewProps): React.Re
 
     scrollRegionRef,
     pendingMessageScroll,
+    ensureMessageVisible,
+    turnIndexTurns,
+    turnIndexHasOlder,
+    onLoadOlderTurns,
     contentColumnRef,
     bottomRef,
     onScroll,
@@ -818,6 +856,53 @@ export function ChatConversationView(props: ChatConversationViewProps): React.Re
   // 待办 controller 与浮层都由 ChatTopBar 一侧挂载（顶部右侧 popover）；本组件不再
   // 渲染浮层。chat-todo-composer-anchor 已移除。
 
+  /**
+   * 顶部固定提问条的轮次列表。
+   *
+   * 优先用**服务端轮次台账**（`turnIndexTurns`）：它覆盖全部 user 消息，含尚未加载
+   * 进客户端的更早轮次，`ordinal` 是真实轮次号。台账不可用（拉取失败 / 首帧尚未
+   * 返回）时回退到本地 `messages` 派生 —— 那时序号只是「已加载窗口内序号」。
+   *
+   * `text` 走 `resolvePinnedQuestionPreview` 而不是原始内容：条只有 34px 单行，
+   * 塞整段（可能是五万字日志）会让每个流式帧都 diff 一个大字符串，而且 Markdown
+   * 标记会原样露在条上。规范化后为空的（纯图片 / 附件消息）用占位文案 —— **不能**
+   * 让 `text` 为空，展示层会把它当成「无内容」而整条收起。
+   */
+  // 消息 id → 文档顺序（`messages` 索引）。固定提问条的「文档顺序兜底」用它：一条
+  // 提问锚点都没挂载时（视口停在超长回复中段 / 提问被分页裁掉），只有「已越过顶边的
+  // 已挂载行」能说明视口在哪一轮之后 —— 没有它，条会在最该出现时整条消失。
+  const pinnedMessageOrderById = useMemo(
+    () => new Map(messages.map((message, index) => [message.id, index] as const)),
+    [messages],
+  );
+  const resolvePinnedMessageOrder = useCallback(
+    (messageId: string) => pinnedMessageOrderById.get(messageId) ?? null,
+    [pinnedMessageOrderById],
+  );
+
+  const pinnedQuestionTurns = useMemo<PinnedQuestionTurn[]>(() => {
+    if (turnIndexTurns && turnIndexTurns.length > 0) {
+      return turnIndexTurns.map((turn) => {
+        const preview = resolvePinnedQuestionPreview(turn.messageId, turn.preview);
+        return {
+          id: turn.messageId,
+          text: preview.length > 0 ? preview : PINNED_QUESTION_EMPTY_PREVIEW,
+          ordinal: turn.ordinal,
+        };
+      });
+    }
+
+    return messages
+      .filter((message) => message.role === 'user')
+      .map((message) => {
+        const preview = resolvePinnedQuestionPreview(message.id, message.content);
+        return {
+          id: message.id,
+          text: preview.length > 0 ? preview : PINNED_QUESTION_EMPTY_PREVIEW,
+        };
+      });
+  }, [messages, turnIndexTurns]);
+
   return (
     <>
       {topBar}
@@ -845,6 +930,23 @@ export function ChatConversationView(props: ChatConversationViewProps): React.Re
         {beforeMessages}
         <div style={CONVERSATION_STREAM_STYLE}>
           <ChatSearchOverlay controller={chatSearch} />
+          {/*
+            固定提问条：提问滚出视口顶部后在这里停一条，点了跳回去。
+
+            挂在 `CONVERSATION_STREAM_STYLE`（`position: relative`）里而不是滚动区内：
+            它必须**不随内容滚动**，且不能占布局高度（占了下移一次会把正在读的那行顶走）。
+            搜索浮层打开时让位（`enabled=false`），那一层是临时态、优先级更高。
+          */}
+          <ChatPinnedQuestionLayer
+            scrollRegionRef={scrollRegionRef}
+            sessionKey={sessionId}
+            turns={pinnedQuestionTurns}
+            enabled={!chatSearch.isOpen}
+            hasOlder={turnIndexHasOlder ?? false}
+            {...(onLoadOlderTurns ? { onLoadOlder: onLoadOlderTurns } : {})}
+            {...(ensureMessageVisible ? { ensureMessageVisible } : {})}
+            resolveMessageOrder={resolvePinnedMessageOrder}
+          />
           <div
             ref={scrollRegionRef}
             onScroll={onScroll}
@@ -978,6 +1080,12 @@ export function ChatConversationView(props: ChatConversationViewProps): React.Re
       )}
 
       {afterMessages}
+
+      {/*
+        记忆提议确认卡（chat 注入）：同属「等用户动作」的一类，按状态栈「越靠近
+        composer 越需要用户动作」的排序，落在待回答面板之前、消息尾部之后。
+      */}
+      {pendingMemoryProposals}
 
       {activePendingQuestion && (
         <InlineQuestionPanel

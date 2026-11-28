@@ -408,6 +408,57 @@ function spliceLocalOnlyParts(
 }
 
 /**
+ * 丢掉「已被快照取代」的本地 `text` / `reasoning` 分片。
+ *
+ * 这两类分片的 id 是 `${messageId}:text` / `${messageId}:reasoning:<n>`
+ * （`partsFromAssistantTrace`、`appendStreamingTextDelta`），**天然绑定消息 id**。
+ * 而同一轮在两侧的消息 id 不同：本地是实时铸的 `msg_*`，快照是网关落库的 `msg_*`。
+ * 于是按 id 合并时，同一段正文/思考会被认成两个分片，合并结果是
+ *
+ *     [reasoning(快照), text(快照), reasoning(本地残留), tool]
+ *
+ * —— 思考被拆成两段、正文被夹在中间。提交回答（提问暂停轮）后看到的就是
+ * 「纯文本错位 / 消失」；而且这段残留不会自愈：下一拍快照里所有 part id 都已在
+ * 本地集合中，`reconcilePartsById` 走「同 id 集合」分支时仍会把无对应项的本地分片
+ * 原样保留，只能等整个消息列表被重建（attach / 切会话）才恢复。
+ *
+ * 判据刻意收窄：
+ * - 只处理 `text` / `reasoning`（`tool` 分片的 id 就是上游 `toolCallId`，两侧同源，按 id 即可对齐）；
+ * - 只处理 id 以 `${localMessageId}:` 开头的分片 —— 那是本地为**这条消息**铸的临时 id，
+ *   不是别的消息的分片；
+ * - 快照必须**已带同类分片**，否则（快照拍得比该分片落库更早）保留本地内容，
+ *   宁可多一次渲染也不能凭空丢正文。
+ *
+ * 调用方只在「已确认两侧是同一条消息」时才传 `localMessageId`（见
+ * `reconcileSnapshotChatMessages` 的 part 重叠分支），因此不会把
+ * 另一轮的内容误删。
+ */
+function dropSupersededLocalTextParts(
+  existingParts: ChatMessagePart[],
+  incomingParts: ChatMessagePart[],
+  localMessageId: string,
+): ChatMessagePart[] {
+  if (localMessageId.length === 0) {
+    return existingParts;
+  }
+  const prefix = `${localMessageId}:`;
+  const incomingIds = new Set(incomingParts.map((part) => part.id));
+  const snapshotHasText = incomingParts.some((part) => part.type === 'text');
+  const snapshotHasReasoning = incomingParts.some((part) => part.type === 'reasoning');
+  let changed = false;
+  const next = existingParts.filter((part) => {
+    if (incomingIds.has(part.id)) return true;
+    if (part.type !== 'text' && part.type !== 'reasoning') return true;
+    if (!part.id.startsWith(prefix)) return true;
+    if (part.type === 'text' && !snapshotHasText) return true;
+    if (part.type === 'reasoning' && !snapshotHasReasoning) return true;
+    changed = true;
+    return false;
+  });
+  return changed ? next : existingParts;
+}
+
+/**
  * Reconcile two `parts` arrays using the opencode pattern:
  * find by part ID → replace if exists, push if new.
  *
@@ -421,16 +472,69 @@ function spliceLocalOnlyParts(
 export function reconcilePartsById(
   existingParts: ChatMessagePart[],
   incomingParts: ChatMessagePart[],
-  { preferSnapshotText = false }: { preferSnapshotText?: boolean } = {},
+  {
+    preferSnapshotText = false,
+    localMessageId,
+  }: { preferSnapshotText?: boolean; localMessageId?: string } = {},
 ): ChatMessagePart[] {
+  // 正文 / 思考分片绑定消息 id，同一轮两侧消息 id 不同 → 必然重复。
+  // 调用方确认「两侧是同一条消息」后传 `localMessageId`，这里把被快照取代的本地副本丢掉。
+  //
+  // `tool` 分片不需要这一步：它的 `id` 两侧同源，都是上游 `toolCallId`
+  // （实时 `upsertStreamingToolSegment`、快照 `partsFromOrderedAssistantContent` /
+  // `partsFromAssistantTrace`），按 id 就能直接对齐。
+  const reconciledExistingParts =
+    localMessageId === undefined
+      ? existingParts
+      : dropSupersededLocalTextParts(existingParts, incomingParts, localMessageId);
   const incomingById = new Map(incomingParts.map((part) => [part.id, part]));
   const incomingIds = new Set(incomingById.keys());
+
+  /**
+   * 本地已流出工具分片、而快照一个工具都没有 ⇒ 快照是同一轮的**早期形态**。
+   *
+   * 网关那几拍快照可能只覆盖正文那一段（工具还在跑、结果尚未回填）。此时任何
+   * 「以快照为准」的做法都会把工具卡从历史消息里抹掉：历史只剩正文，而实时气泡
+   * 仍握着工具卡，两者再也匹配不上（`chat-render-merge` 的强匹配依赖 `toolCallId`
+   * 交集），同一条消息被拆成「正文一条 + 思考/工具一条」。
+   *
+   * 现场表现：**结论正文被并到了上一条消息里，思考过程与工具卡留在后面** ——
+   * 看起来就是「正文与工具整块颠倒」，而刷新（不再有 overlay）后恢复正常。
+   *
+   * 本地顺序即 wire 到达顺序，这一拍它才是更完整、更可信的那一份。判据收窄三条：
+   * ① 本地有 `tool`、快照**没有** `tool`（两侧都带工具时属于正常合并，不在此列）；
+   * ② 两侧正文可对齐（相等 / 互为前缀，或一侧为空）—— 证明是同一条消息的两个时刻，
+   *    而不是两条恰好都被对账到这里的消息。
+   */
+  const localHasToolPart = existingParts.some((part) => part.type === 'tool');
+  const incomingHasToolPart = incomingParts.some((part) => part.type === 'tool');
+  if (localHasToolPart && !incomingHasToolPart) {
+    const localText = existingParts.find((part) => part.type === 'text')?.text ?? '';
+    const incomingText = incomingParts.find((part) => part.type === 'text')?.text ?? '';
+    const textCompatible =
+      localText.length === 0 ||
+      incomingText.length === 0 ||
+      localText.startsWith(incomingText) ||
+      incomingText.startsWith(localText);
+    if (textCompatible) {
+      return existingParts;
+    }
+  }
+
   if (preferSnapshotText && incomingParts.some((part) => part.type === 'text')) {
-    const localTextParts = existingParts.filter((part) => part.type === 'text');
+    const localTextParts = reconciledExistingParts.filter((part) => part.type === 'text');
     // 正文分片仍共享 ID 时，沿用原有的顺序和前缀合并规则。
     if (localTextParts.length > 0 && localTextParts.every((part) => !incomingIds.has(part.id))) {
       // 正文 ID 随消息 ID 改变，无法逐段对齐。采用快照顺序，同时保留本地非正文分片。
-      const localNonTextParts = existingParts.filter((part) => part.type !== 'text');
+      //
+      // `reasoning` 与正文同源（`${messageId}:reasoning:<n>`），同样无法按 id 对齐：
+      // 快照已带 reasoning 时必须丢弃本地那份，否则合并结果会变成
+      // `[reasoning快照, text快照, reasoning本地, tool]` —— 思考被拆成两段、正文被
+      // 夹在中间。快照一个 reasoning 都没有时（拍得比 reasoning 落库更早）才保留本地那份。
+      const snapshotHasReasoning = incomingParts.some((part) => part.type === 'reasoning');
+      const localNonTextParts = reconciledExistingParts.filter(
+        (part) => part.type !== 'text' && (part.type !== 'reasoning' || !snapshotHasReasoning),
+      );
       const localById = new Map(localNonTextParts.map((part) => [part.id, part]));
       const snapshotOrder = incomingParts.map((part) => {
         const local = localById.get(part.id);
@@ -439,7 +543,7 @@ export function reconcilePartsById(
       return spliceLocalOnlyParts(snapshotOrder, localNonTextParts, incomingIds);
     }
   }
-  const existingIds = new Set(existingParts.map((part) => part.id));
+  const existingIds = new Set(reconciledExistingParts.map((part) => part.id));
   const hasSnapshotOnlyPart = incomingParts.some((part) => !existingIds.has(part.id));
   if (hasSnapshotOnlyPart) {
     // A snapshot sharing *no* part ID with the live accumulator is a different
@@ -453,10 +557,10 @@ export function reconcilePartsById(
     // The snapshot brings parts the live slice never saw, so it may also know
     // that the local ID assignment is provisional. Defer to its order then,
     // but keep local-only parts anchored where the live view had them.
-    if (hasDivergedTextIdentity(existingParts, incomingById)) {
-      return spliceLocalOnlyParts(incomingParts, existingParts, incomingIds);
+    if (hasDivergedTextIdentity(reconciledExistingParts, incomingById)) {
+      return spliceLocalOnlyParts(incomingParts, reconciledExistingParts, incomingIds);
     }
-    const merged = existingParts.map((part) =>
+    const merged = reconciledExistingParts.map((part) =>
       mergePartWithSnapshot(part, incomingById.get(part.id)),
     );
     for (let incomingIndex = 0; incomingIndex < incomingParts.length; incomingIndex += 1) {
@@ -469,7 +573,9 @@ export function reconcilePartsById(
   // Same ID set on both sides: keep the live relative order (snapshots may be
   // assembled from independently persisted rows and arrive with a different
   // one) and only adopt the snapshot's content per part.
-  return existingParts.map((part) => mergePartWithSnapshot(part, incomingById.get(part.id)));
+  return reconciledExistingParts.map((part) =>
+    mergePartWithSnapshot(part, incomingById.get(part.id)),
+  );
 }
 
 export function parseAssistantTraceContent(content: string): AssistantTracePayload | null {

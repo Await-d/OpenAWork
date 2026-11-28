@@ -302,6 +302,109 @@ describe('cron agent channel delivery', () => {
     // 最早那条正是 paused：即使最旧也必须留下（保留「卡在哪一步」的现场）。
     expect(db.sqliteGet('SELECT id FROM sessions WHERE id = ?', ['p-0'])).toBeDefined();
   });
+
+  it('普通任务建出的执行会话自带思考档位（本轮跑失败也照样显示开启）', async () => {
+    db.sqliteRun(
+      `INSERT INTO user_settings (user_id, key, value) VALUES (?, 'default_thinking', ?)
+       ON CONFLICT (user_id, key) DO UPDATE SET value = excluded.value`,
+      [
+        'user-cron',
+        JSON.stringify({
+          chat: { enabled: true, effort: 'max' },
+          fast: { enabled: true, effort: 'low' },
+        }),
+      ],
+    );
+    // 让本轮执行被拒（409）：此时 `persistSessionRouteSelection` 那段代码根本不会跑，
+    // 执行会话的 metadata 完全由 `createCronExecutionSession` 决定。它必须已经带上
+    // 档位——否则用户从执行历史点进「失败的现场」时，仍会看到「思考关闭」。
+    runSessionInBackgroundMock.mockResolvedValue({
+      statusCode: 409,
+      stopReason: 'error',
+      errorSummary: 'busy',
+    });
+
+    await expect(handler.runCronAgentJob(cronJob())).rejects.toThrow(/409/);
+
+    const row = db.sqliteGet<{ metadata_json: string }>(
+      'SELECT metadata_json FROM sessions WHERE title = ?',
+      ['cron:daily report'],
+    );
+    const metadata = JSON.parse(row?.metadata_json ?? '{}') as Record<string, unknown>;
+    expect(metadata['thinkingEnabled']).toBe(true);
+    expect(metadata['reasoningEffort']).toBe('max');
+  });
+
+  it('用户开启默认思考时，普通任务请求显式带档位（否则执行会话 metadata 缺键 → 界面恒显示关闭）', async () => {
+    db.sqliteRun(
+      `INSERT INTO user_settings (user_id, key, value) VALUES (?, 'default_thinking', ?)
+       ON CONFLICT (user_id, key) DO UPDATE SET value = excluded.value`,
+      [
+        'user-cron',
+        JSON.stringify({
+          chat: { enabled: true, effort: 'max' },
+          fast: { enabled: true, effort: 'low' },
+        }),
+      ],
+    );
+
+    await handler.runCronAgentJob(cronJob());
+
+    const called = runSessionInBackgroundMock.mock.calls[0]?.[0] as {
+      requestData: Record<string, unknown>;
+    };
+    // 必须走「请求级」而不是只依赖 `withUserDefaultThinkingFallback`：
+    // 兜底层刻意不落库，于是执行会话 metadata 里没有 thinkingEnabled /
+    // reasoningEffort 两个键，前端 `parseSessionModeMetadata` 把「缺键」读成
+    // false —— 定时任务在界面上恒显示「思考关闭」，且用户在该会话里追问一句
+    // 时前端会以 `thinkingEnabled: false` 发请求，把思考真正关掉。
+    expect(called.requestData['thinkingEnabled']).toBe(true);
+    expect(called.requestData['reasoningEffort']).toBe('max');
+  });
+
+  it('用户关闭默认思考时显式下发 thinkingEnabled=false（不留空给上游默认行为）', async () => {
+    db.sqliteRun(
+      `INSERT INTO user_settings (user_id, key, value) VALUES (?, 'default_thinking', ?)
+       ON CONFLICT (user_id, key) DO UPDATE SET value = excluded.value`,
+      [
+        'user-cron',
+        JSON.stringify({
+          chat: { enabled: false, effort: 'medium' },
+          fast: { enabled: false, effort: 'medium' },
+        }),
+      ],
+    );
+
+    await handler.runCronAgentJob(cronJob());
+
+    const called = runSessionInBackgroundMock.mock.calls[0]?.[0] as {
+      requestData: Record<string, unknown>;
+    };
+    // 显式 false 而非留空：DeepSeek / Gemini 2.5 等上游默认就开思考，
+    // 留空会让「用户已关闭」只对 Web 正常轮生效。
+    expect(called.requestData['thinkingEnabled']).toBe(false);
+    expect('reasoningEffort' in called.requestData).toBe(false);
+  });
+
+  it('用户从未设置默认思考时，按内置默认（关闭）显式下发 false，与兜底层同口径', async () => {
+    db.sqliteRun("DELETE FROM user_settings WHERE user_id = ? AND key = 'default_thinking'", [
+      'user-cron',
+    ]);
+
+    await handler.runCronAgentJob(cronJob());
+
+    const called = runSessionInBackgroundMock.mock.calls[0]?.[0] as {
+      requestData: Record<string, unknown>;
+    };
+    // 「从未设置」不等于「未表态」：`resolveUserDefaultThinkingForChat` 会落到
+    // 内置默认 `DEFAULT_THINKING_SETTINGS.chat`（enabled=false），于是显式下发
+    // false。这与改造前走兜底层的结果一致（同一份默认值），不是行为变更。
+    // 刻意不留空：留空会让 DeepSeek / Gemini 2.5 等平台回到「自己默认开思考」。
+    // 真正「未表态」的唯一入口是读库失败（该分支返回 {} 不下发字段，
+    // 由 `__tests__/user/user-thinking-defaults.test.ts` 覆盖）。
+    expect(called.requestData['thinkingEnabled']).toBe(false);
+    expect('reasoningEffort' in called.requestData).toBe(false);
+  });
 });
 
 describe('cron 执行结果判定', () => {

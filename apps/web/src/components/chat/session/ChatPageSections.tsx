@@ -882,13 +882,6 @@ function AssistantTraceContent({
             expanded={expandedReasoningIds.has(mergedReasoning.id)}
           />
         ))}
-      {payload.text.length > 0 && (
-        <AssistantRichContentBody
-          content={payload.text}
-          streaming={streaming}
-          messageId={messageId}
-        />
-      )}
       {/* Collapse runs of ≥2 consecutive read/grep/glob calls into a
           single grouped pill so a session that reads 8 files in a row
           doesn't blow out the message column. The helper preserves
@@ -929,6 +922,19 @@ function AssistantTraceContent({
           sessionId,
         });
       })}
+      {/* 正文排在工具卡**之后**：一轮里模型通常先跑工具、最后才写总结（收尾轮
+          `tool_use → … → text`）。扁平 trace 没有段序信息，只能按「先执行、后总结」
+          重建；正文放在工具卡之前会把总结顶到上面，与真实顺序整块颠倒——而运行中
+          走 parts 路径（`AssistantPartsContent`，按 wire 顺序）是对的，于是同一条
+          消息「运行中正确、刷新后颠倒」。这与 `partsFromAssistantTrace` 是同一语义，
+          两条路径不得再分叉。 */}
+      {payload.text.length > 0 && (
+        <AssistantRichContentBody
+          content={payload.text}
+          streaming={streaming}
+          messageId={messageId}
+        />
+      )}
       {payload.modifiedFilesSummary && (
         <ModifiedFilesSummaryCard summary={payload.modifiedFilesSummary} />
       )}

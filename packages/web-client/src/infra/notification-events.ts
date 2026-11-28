@@ -35,9 +35,23 @@ export interface NotificationChangedEvent {
   type: 'notification.changed';
 }
 
+/**
+ * 会话运行态变化（网关侧起轮时推送）。
+ *
+ * 与 `notification.changed` 共用同一条连接：客户端已经有一条带鉴权、心跳、
+ * 退避重连与引用计数的长连接，另起一条就要把那套全部重写一遍。
+ */
+export interface SessionStateChangedFrame {
+  sessionId: string;
+  stateStatus: 'idle' | 'running' | 'paused';
+  timestamp: number;
+  type: 'session.state.changed';
+}
+
 export interface NotificationEventsHandlers {
   onChange?(event: NotificationChangedEvent): void;
   onError?(error: Error): void;
+  onSessionStateChanged?(event: SessionStateChangedFrame): void;
   onSnapshot?(snapshot: NotificationEventsSnapshot): void;
   onStatusChange?(status: NotificationEventsStatus): void;
 }
@@ -193,6 +207,25 @@ export function createNotificationEventsConnection(input: {
         );
         return;
       }
+      // 会话运行态变化：只改侧栏那一行，不是脏标记。
+      //
+      // 用 `as { type: string }` 宽化再比较，而不是把 `SessionStateChangedFrame`
+      // 加进 `ServerFrame` 判别联合：那条联合的成员都会参与控制流收窄，加一个
+      // 与 `notification.*` 无关的成员会让下面每个分支都得重新审视（编译器的
+      // exhaustiveness 行为也会跟着变）。这里只需要「识别并转发」。
+      if ((frame as { type: string }).type === 'session.state.changed') {
+        const stateFrame = frame as unknown as SessionStateChangedFrame;
+        if (
+          typeof stateFrame.sessionId === 'string' &&
+          (stateFrame.stateStatus === 'idle' ||
+            stateFrame.stateStatus === 'running' ||
+            stateFrame.stateStatus === 'paused')
+        ) {
+          safeInvoke(() => handlers.onSessionStateChanged?.(stateFrame));
+        }
+        return;
+      }
+
       if (frame.type === 'error') {
         safeInvoke(() => handlers.onError?.(new Error(`通知通道错误：${frame.code}`)));
         // 鉴权类错误重连无意义——token 失效只会让服务端继续拒连，白白空转退避。

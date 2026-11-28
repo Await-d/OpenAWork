@@ -36,9 +36,12 @@
  *     existing permission scope + `validateWorkspacePath` cover the same
  *     invariant for OpenAWork's workspace model.
  *   - High-risk patterns still rejected before exec: bare `sudo`, environment
- *     hijacks (`PATH=`, `LD_*=`, `DYLD_*=`), command substitution (`` ` ``,
- *     `$()`), and embedded newlines (opencode's `bash.txt` itself instructs
- *     the model not to use newlines as separators).
+ *     hijacks (`PATH=`, `LD_*=`, `DYLD_*=`), and embedded newlines (opencode's
+ *     bash.txt itself instructs the model not to use newlines as separators).
+ *     Command substitution (`$()` / backticks) is rejected only where there is
+ *     **no human approval channel** (yolo / team background / channel / cron /
+ *     no session context); interactive sessions defer it to the permission
+ *     ladder for per-command approval — see `bash-dynamic-evaluation-policy.ts`.
  */
 
 import { spawn } from 'node:child_process';
@@ -51,6 +54,9 @@ import type { ToolDefinition } from '@openAwork/agent-core';
 import type { FileDiffContent, SessionTerminalKind } from '@openAwork/shared';
 import { z } from 'zod';
 import { bashCommandScope } from './bash-arity.js';
+// 命令替换的执行期策略：能弹审批的会话交给权限阶梯逐次确认，其余场景在这里拒绝。
+// 具体判定与会话档位相关，因此单独成模块（本文件已接近单文件行数上限）。
+import { resolveBashDynamicEvaluationPolicy } from './bash-dynamic-evaluation-policy.js';
 import {
   resolveShellChoiceForPlatform as resolveShellChoiceForPlatformBase,
   type ShellChoice,
@@ -123,7 +129,10 @@ export function resolveSignalExitCode(signal: NodeJS.Signals): number {
  *     resolution (OpenAWork tool sandbox shares the parent shell)
  *   - Backtick / `$()` command substitution (model could smuggle nested
  *     commands past the permission scope which is anchored on the literal
- *     command string)
+ *     command string). **Default `reject`**, but an interactive session may
+ *     pass `dynamicEvaluation: 'defer-to-approval'` to hand it to the
+ *     permission ladder (per-command human approval); sessions without an
+ *     approval channel must never do so.
  *   - Embedded `\r` / `\n` (opencode's bash.txt: "DO NOT use newlines to
  *     separate commands")
  *
@@ -147,6 +156,12 @@ const DISALLOWED_PATTERNS: ReadonlyArray<{
    * 测试数据的字符串当成真实调用。PowerShell 下不做屏蔽（语义不同）。
    */
   expandableOnly?: boolean;
+  /**
+   * 命令替换规则（`$()` / 反引号）。带此标记的条目会在
+   * `dynamicEvaluation: 'defer-to-approval'` 时让位给权限阶梯：能弹审批的会话
+   * 由人逐次确认，具体策略见 `bash-dynamic-evaluation-policy.ts`。
+   */
+  commandSubstitution?: boolean;
 }> = [
   {
     pattern: /(?:^|\s)sudo(?:\s|$)/,
@@ -163,11 +178,13 @@ const DISALLOWED_PATTERNS: ReadonlyArray<{
     message: 'Backtick command substitution is not allowed.',
     powerShellExempt: true,
     expandableOnly: true,
+    commandSubstitution: true,
   },
   {
     pattern: /\$\(/,
     message: 'Command substitution `$(...)` is not allowed.',
     expandableOnly: true,
+    commandSubstitution: true,
   },
   {
     pattern: /[\r\n]/,
@@ -180,6 +197,16 @@ const DISALLOWED_PATTERNS: ReadonlyArray<{
 interface ShellSafetyOptions {
   isPowerShell: boolean;
   shellName?: string;
+  /**
+   * 命令替换（`$()` / 反引号）的处理方式。
+   *
+   * - `'reject'`（默认）：执行前直接拒绝。没有会话上下文、或该会话没有人工
+   *   审批通道时的唯一安全选择。
+   * - `'defer-to-approval'`：放行给权限阶梯，由人逐次审批。只允许由
+   *   `resolveBashDynamicEvaluationPolicy` 判定为交互式会话时传入——调用点
+   *   不得自行决定，否则等于绕过整条审批链。
+   */
+  dynamicEvaluation?: 'reject' | 'defer-to-approval';
 }
 
 export function assertSafeShellCommand(command: string, options: ShellSafetyOptions): void {
@@ -187,8 +214,18 @@ export function assertSafeShellCommand(command: string, options: ShellSafetyOpti
     !options.isPowerShell &&
     (options.shellName === undefined || /^(?:ba|da|a|z|k)?sh(?:\.exe)?$/.test(options.shellName));
   const expandableCommand = hasPosixQuoting ? maskShellSingleQuotedText(command) : command;
-  for (const { pattern, message, powerShellExempt, expandableOnly } of DISALLOWED_PATTERNS) {
+  const deferDynamicEvaluation = options.dynamicEvaluation === 'defer-to-approval';
+  for (const {
+    pattern,
+    message,
+    powerShellExempt,
+    expandableOnly,
+    commandSubstitution,
+  } of DISALLOWED_PATTERNS) {
     if (options.isPowerShell && powerShellExempt) {
+      continue;
+    }
+    if (deferDynamicEvaluation && commandSubstitution) {
       continue;
     }
     if (
@@ -306,6 +343,29 @@ export function deriveBashDescription(command: string): string {
 
 export type BashInput = z.infer<typeof bashInputSchema>;
 
+/**
+ * 远端执行标识（SSH 通道）。
+ *
+ * 存在的唯一理由是**给前端一个不需要解析文案的结构化来源**：`<bash_metadata>` 里那句
+ * `[ssh] executed on root@host:22 (cwd: /)` 是写给模型看的（模型需要知道自己不在本机），
+ * 但它是英文机器格式 + 包在 XML 标签里，直接铺给用户既难读、也让人误以为是命令的真实输出。
+ *
+ * 有了这个字段，前端就可以把整块 `<bash_metadata>` 从展示内容里剥掉，同时仍然能显示
+ * 「这条命令跑在哪台机器上」——那恰恰是改防火墙 / 动远端配置时最不能丢的信息。
+ *
+ * `label` 由网关拼（`user@host:port`），前端不再各自拼一遍：端口省略、用户名省略这些
+ * 规则只该有一份实现。
+ */
+const bashRemoteTargetSchema = z.object({
+  host: z.string(),
+  /** 展示用标签（`root@192.168.123.3:22`）。 */
+  label: z.string(),
+  port: z.number().int().optional(),
+  username: z.string().optional(),
+  /** 远端工作目录（与 `cwd` 同值，但语义上属于这台机器，排除混淆）。 */
+  workdir: z.string().optional(),
+});
+
 const bashOutputSchema = z.object({
   command: z.string(),
   description: z.string(),
@@ -316,6 +376,8 @@ const bashOutputSchema = z.object({
   // killed, 'spawn_error' means we never got past spawn (ENOENT, EACCES…).
   kind: z.enum(['exit', 'timeout', 'aborted', 'spawn_error']),
   output: z.string(),
+  /** SSH 远程执行时存在；本地执行恒为 undefined。 */
+  remote: bashRemoteTargetSchema.optional(),
   truncated: z.boolean(),
   /**
    * 退出码 1 属于「正常语义」（grep / rg / git grep 未匹配、diff 有差异）时为 true。
@@ -550,6 +612,9 @@ export async function resolveBashPreflight(
   assertSafeShellCommand(input.command, {
     isPowerShell: shellChoice.isPowerShell,
     shellName: shellChoice.name,
+    // 交互式会话把命令替换交给审批流程（权限阶梯会强制逐次确认、且只认精确
+    // scope 的批准）；yolo / team 后台 / 渠道 / cron 仍在这里直接拒绝。
+    dynamicEvaluation: resolveBashDynamicEvaluationPolicy(sessionId),
   });
   const cwd = await resolveBashWorkdir(input.workdir, sessionId);
   return { cwd, shellChoice };

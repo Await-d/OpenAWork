@@ -116,6 +116,7 @@ afterEach(() => {
   cleanup();
   localStorage.clear();
   Reflect.deleteProperty(navigator, 'clipboard');
+  Reflect.deleteProperty(document, 'execCommand');
   Reflect.deleteProperty(window, '__TAURI__');
   Reflect.deleteProperty(window, '__TAURI_INTERNALS__');
   Reflect.deleteProperty(window, 'isTauri');
@@ -656,8 +657,12 @@ describe('P0 复制地址', () => {
     expect(status?.getAttribute('title')).toContain('不代表进程已退出');
   });
 
-  it('剪贴板不可用：播报失败原因，不静默吞掉', async () => {
-    stubClipboard(vi.fn().mockRejectedValue(new Error('当前环境不支持写入剪贴板')));
+  it('剪贴板两条路径都失败：播报失败原因，不静默吞掉', async () => {
+    // 写入是两级通道：「Clipboard API → 隐藏 textarea + execCommand」。
+    // 只模拟权限被拒（第一级失败）不够——那时第二级会接上，复制实际是成功的。
+    // 要走到报错，必须两级同时失败（权限拒绝 + 浏览器拒绝复制）。
+    stubClipboard(vi.fn().mockRejectedValue(new Error('NotAllowedError')));
+    Object.defineProperty(document, 'execCommand', { configurable: true, value: () => false });
     portsClient.list.mockResolvedValue(makeSnapshot({ ports: PORTS }));
     renderPanel(LOCAL_GATEWAY);
     await screen.findByTestId('terminal-ports-table');
@@ -666,7 +671,7 @@ describe('P0 复制地址', () => {
 
     await waitFor(() =>
       expect(screen.getByTestId('terminal-ports-copy-status').textContent).toBe(
-        '复制失败：当前环境不支持写入剪贴板',
+        '复制失败：浏览器未允许当前复制操作。',
       ),
     );
     expect(screen.getByTestId('terminal-ports-copy-3000').getAttribute('data-copied')).toBeNull();

@@ -17,13 +17,12 @@
  *    由调用方作为公共 props 传入（两分支一致），只有 `topBar` / `compact`
  *    留在区域容器里按分支组装。
  *
- * `chrome` 是区域容器组装各自 `topBar` 所需的公共输入（顶栏 / 多选 / 工作流条等），
+ * `chrome` 是区域容器组装各自 `topBar` 所需的公共输入（顶栏 / 多选等），
  * 与 `ChatConversationView` 自身契约无关，故单独分组。
  *
  * 详见 `.agentdocs/workflow/260921-ChatPage组装层瘦身方案.md` Phase 1。
  */
 
-import type { WorkflowRuntimeState } from '@openAwork/shared';
 import type { SessionTask } from '@openAwork/web-client';
 import type { ChatTodoController } from '../../../components/conversation-runtime/views/todo-bar.js';
 import type { WorkspaceBindingChipState } from '../../../components/chat/session/ChatTopBar.js';
@@ -94,7 +93,6 @@ export interface ChatConversationViewChromeInputs {
    * 会短暂渲染出一个可点击的错误模式（见 utils/session/session-origin）。
    */
   dialogueModeReady: boolean;
-  workflowRuntime: WorkflowRuntimeState | null;
   sessionTasks: SessionTask[];
   // ─── classic 专属 ───────────────────────────────────────────────────
   editorFullScreen: boolean;

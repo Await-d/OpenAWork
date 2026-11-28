@@ -61,6 +61,13 @@ export interface SshWorkspacePickerModalProps {
   initialConnectionId?: string | null;
   initialPath?: string;
   loadingConnections?: boolean;
+  /**
+   * 「新建工作空间」入口：打开后直接展开「新建远端文件夹」表单。
+   *
+   * 只影响初始展开状态；确认动作的语义（是否改写当前会话绑定）由调用方在
+   * `onSelect` 里按同一入口区分，见 `useWorkspacePickerSources` 的 onCreateSsh。
+   */
+  initialCreateMode?: boolean;
 }
 
 function isRemoteAbsolutePath(path: string): boolean {
@@ -165,6 +172,7 @@ export default function SshWorkspacePickerModal({
   initialConnectionId,
   initialPath,
   loadingConnections = false,
+  initialCreateMode = false,
 }: SshWorkspacePickerModalProps) {
   const [connectionId, setConnectionId] = useState<string | null>(null);
   const [currentPath, setCurrentPath] = useState<string | null>(null);
@@ -259,6 +267,12 @@ export default function SshWorkspacePickerModal({
       return;
     }
 
+    // 「新建工作空间」入口：首次进入时直接展开新建远端文件夹表单，
+    // 与本地目录弹窗的 initialCreateMode 语义一致（只影响初始展开，不改变选择语义）。
+    if (initialCreateMode && initializedConnectionIdRef.current === null) {
+      setShowCreateDirectoryForm(true);
+    }
+
     const nextConnection = pickDefaultConnection(
       connections,
       preferredConnectionIdRef.current ?? initialConnectionId,
@@ -289,6 +303,7 @@ export default function SshWorkspacePickerModal({
   }, [
     connections,
     initialConnectionId,
+    initialCreateMode,
     initialPath,
     isOpen,
     loadingConnections,

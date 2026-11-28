@@ -487,6 +487,12 @@ export const useUIStateStore = create<UIStateStore>()(
             ? s.pinnedSessions.filter((p) => p !== id)
             : [...s.pinnedSessions, id],
         })),
+      // 非 React 代码可直接用；**React 组件禁止 `useUIStateStore((s) => s.isPinned)`**：
+      // 这个闭包是 store 创建时定义一次的，引用永不变化；Zustand 按 `Object.is`
+      // 比较 selector 结果，因此订阅方永远不会因 `pinnedSessions` 变化而重渲染。
+      // 现场表现：置顶后列表里立刻排到最前（排序读的是数组），但行上的图钉要
+      // 刷新页面才出现。组件里请用 `stores/ui/use-pinned-sessions.ts` 的
+      // `useIsPinnedSession()` / `usePinnedSessionSet()`。
       isPinned: (id) => get().pinnedSessions.includes(id),
 
       // 会话列表折叠分组
@@ -674,6 +680,45 @@ export const useUIStateStore = create<UIStateStore>()(
                 : state.selectedWorkspacePath,
             fileTreeRootPath:
               state.fileTreeRootPath === removedPath ? null : state.fileTreeRootPath,
+          };
+        }),
+      replaceSavedWorkspace: ({ from, to }) =>
+        set((state) => {
+          const fromKey = toWorkspaceIdentityKey(from);
+          const toKey = toWorkspaceIdentityKey(to);
+          if (fromKey === toKey) {
+            return state;
+          }
+
+          const nextIdentity = toWorkspaceIdentity(to);
+          if (!nextIdentity) {
+            return state;
+          }
+
+          // 选中态与文件树根按「完整工作区身份」跟随：只比路径会让另一台主机的
+          // 同名目录被误改选中项。
+          const selectedFollowsFrom =
+            state.selectedWorkspacePath === from.workspacePath &&
+            (state.selectedSshConnectionId ?? null) === (from.sshConnectionId ?? null);
+
+          return {
+            savedWorkspaces: [
+              nextIdentity,
+              ...state.savedWorkspaces.filter((entry) => {
+                const key = toWorkspaceIdentityKey(entry);
+                return key !== fromKey && key !== toKey;
+              }),
+            ],
+            selectedWorkspacePath: selectedFollowsFrom
+              ? nextIdentity.workspacePath
+              : state.selectedWorkspacePath,
+            selectedSshConnectionId: selectedFollowsFrom
+              ? nextIdentity.sshConnectionId
+              : state.selectedSshConnectionId,
+            fileTreeRootPath:
+              state.fileTreeRootPath === from.workspacePath
+                ? nextIdentity.workspacePath
+                : state.fileTreeRootPath,
           };
         }),
       selectedWorkspacePath: null,

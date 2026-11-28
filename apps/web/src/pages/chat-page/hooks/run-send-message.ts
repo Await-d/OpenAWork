@@ -14,7 +14,6 @@ import {
 import { createStreamFrameController } from '../../../components/conversation-runtime/stream/stream-frame-controller.js';
 import type { StreamFrameHandle } from '../../../components/conversation-runtime/stream/stream-frame-controller.js';
 import { toast } from '../../../components/common/feedback/ToastNotification.js';
-import { isImageFile } from '../../../components/conversation-runtime/attachments/attachment-upload.js';
 import { makeOrderedMessageId } from '../../../components/conversation-runtime/messages/ordered-id.js';
 import type { RightPanelTabId } from '../panels/right-panel-tabs.js';
 import {
@@ -73,16 +72,14 @@ import {
 } from '../../../utils/session/session-list-events.js';
 import { notifyQueuedMessageSendRejected } from '../../../utils/chat/composer-queue-events.js';
 import { useRunAcceptedStore } from '../../../stores/chat/run-accepted.js';
-import { prepareImageGenerationInput } from '.././conversation/composer/prepare-image-generation-input.js';
 import { prepareStandardChatSendInput } from '.././conversation/composer/prepare-standard-chat-send-input.js';
 import { deleteQueuedComposerFiles } from '.././conversation/composer/queued-composer-file-store.js';
-import { executeServerCommand } from '.././conversation/composer/server-command-item.js';
 import { startStandardChatStream } from '.././conversation/composer/start-standard-chat-stream.js';
-import { submitImageGeneration } from '.././conversation/composer/submit-image-generation.js';
 import {
   applySessionChildRuntimeEvent,
   applyTaskUpdateRuntimeEvent,
 } from '.././conversation/render/apply-session-runtime-event.js';
+import { applyStreamUserMessage } from '.././conversation/render/apply-stream-user-message.js';
 import {
   applyStreamToolProgress,
   applyStreamToolResult,
@@ -99,6 +96,7 @@ import { shouldSendExplicitStreamModelSelection } from '.././conversation/settin
 import type { ModelSelectionSource } from '.././conversation/settings/model-selection-source.js';
 import { resolveChatThinkingRequest } from '.././conversation/settings/resolve-chat-thinking-request.js';
 import type { EnsuredSession } from './run-ensure-session.js';
+import { runPreStreamCommand } from './run-pre-stream-command.js';
 import type { SessionImageGenerationResponse } from '.././hooks/use-chat-image-generation.js';
 import type { DialogueMode } from '.././mode/dialogue-mode.js';
 import {
@@ -393,170 +391,45 @@ export async function runSendMessage(
   setStreamError(null);
   let text = trimmedSourceInput;
 
-  // ── 内置 client 命令:/open <url> ─────────────────────────────────
-  // 直接打开内置浏览器到指定 URL,不发送给 LLM。
-  // 支持:/open https://example.com、/open localhost:3000、/open example.com
-  {
-    const openMatch = text.match(/^\/open\s+(.+)$/i);
-    if (openMatch) {
-      const arg = openMatch[1]?.trim() ?? '';
-      if (arg.length === 0) {
-        toast('用法:/open <url>', 'warning');
-        return false;
-      }
-      const normalizedUrl = (() => {
-        if (/^https?:\/\//i.test(arg)) return arg;
-        if (/^[a-z0-9-]+\.[a-z]{2,}/i.test(arg)) return `https://${arg}`;
-        // localhost:3000 / 127.0.0.1:5173 之类不带 schema 的本地地址
-        if (/^(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(?::\d+)?(?:\/.*)?$/i.test(arg)) {
-          return `http://${arg}`;
-        }
-        return arg;
-      })();
-      openBrowserPreview(normalizedUrl, 'newTab');
-      toast(`已在浏览器中打开 ${normalizedUrl}`, 'success');
-      cleanupConsumedQueuedMessage({
-        gatewayUrl,
-        queuedComposerScope,
-        queuedMessageId: options?.queuedMessageId,
-        sessionId: requestOriginSessionId,
-        token,
-      });
-      return true;
-    }
-  }
-
-  if (imageGenerationMode) {
-    if (!hasConfiguredImageModel) {
-      const message = '请先在设置中配置可用的图片模型，然后再使用图片生成模式。';
-      setStreamError(message);
-      toast(message, 'warning');
-      return false;
-    }
-
-    let sid: string;
-    try {
-      sid = options?.forcedSessionId ?? (await ensureSession()).sessionId;
-    } catch (err) {
-      logger.error('session create failed', err);
-      if (activeSessionRef.current === requestOriginSessionId) {
-        setStreamError(err instanceof Error ? err.message : '会话创建失败');
-      }
-      return false;
-    }
-
-    if (activeSessionRef.current !== sid) {
-      return false;
-    }
-
-    if (selectedImageEditReferenceArtifact && effectiveFiles.length > 0) {
-      const message = '当前图片编辑一次只支持一张参考图，请在会话图片和新上传图片之间二选一。';
-      setStreamError(message);
-      toast(message, 'warning');
-      return false;
-    }
-
-    if (effectiveFiles.length > 0) {
-      const invalidAttachment = effectiveFiles.find((file) => !isImageFile(file));
-      if (invalidAttachment) {
-        const message = '图片生成模式只支持图片作为参考图，请移除非图片附件后重试。';
-        setStreamError(message);
-        toast(message, 'warning');
-        return false;
-      }
-    }
-
-    const { imageEditArtifacts, localImageInputs } = await prepareImageGenerationInput({
-      files: effectiveFiles,
-      gatewayUrl,
-      selectedImageEditReferenceArtifact,
-      sessionId: sid,
-      token,
-    });
-
-    return submitImageGeneration({
-      activeSessionRef,
-      appendImageGenerationSummaryMessage,
-      generateImageForSession,
-      ...(imageEditArtifacts ? { imageEditArtifacts } : {}),
-      imageModelLabel,
-      ...(localImageInputs ? { localImageInputs } : {}),
-      onError: (message) => {
-        setStreamError(message);
-        toast(message, 'error');
-      },
-      onQueuedMessageConsumed: () =>
-        cleanupConsumedQueuedMessage({
-          gatewayUrl,
-          queuedComposerScope,
-          queuedMessageId: options?.queuedMessageId,
-          sessionId: sid,
-          token,
-        }),
-      requestSessionListRefresh,
-      sessionId: sid,
-      setLatestGeneratedImageResult,
-      setMessages,
-      setSessionReloadNonce,
-      sourcePrompt: text,
-      toast,
-    });
-  }
-
-  if (matchedClientCommand?.action.kind === 'open_companion_panel') {
-    bumpCompanionPanelSignal();
-    cleanupConsumedQueuedMessage({
-      gatewayUrl,
-      queuedComposerScope,
-      queuedMessageId: options?.queuedMessageId,
-      sessionId: requestOriginSessionId,
-      token,
-    });
-    return true;
-  }
-
-  if (matchedServerCommand) {
-    // Server commands are actions, not chat messages. Clear the composer
-    // immediately so the command is not left in the input while it runs.
-    if (overrideText === undefined) {
-      setInput('');
-    }
-    void executeServerCommand({
-      command: matchedServerCommand,
-      currentSessionId,
-      gatewayUrl,
-      rawInput: text,
-      token,
-      unavailableTitle:
-        matchedServerCommand.action.kind === 'generate_handoff'
-          ? '交接暂不可用'
-          : matchedServerCommand.action.kind === 'compact_session'
-            ? '压缩暂不可用'
-            : `${matchedServerCommand.label} 暂不可用`,
-      unavailableMessage: `需要先进入一个已有会话后再执行 ${matchedServerCommand.label}。`,
-      onCard: (card) => appendCommandCard(card),
-      onEvents: (events) => {
-        setRightPanelState((prev) =>
-          events.reduce((next, event) => applyChatRightPanelEvent(next, event), prev),
-        );
-        appendAssistantEventMessages(events);
-      },
-      onOpenRightPanel: () => {
-        setRightOpen(true);
-        setRightTab(
-          matchedServerCommand.action.kind === 'compact_session' ? 'history' : 'overview',
-        );
-      },
-    });
-    requestSessionListRefresh();
-    cleanupConsumedQueuedMessage({
-      gatewayUrl,
-      queuedComposerScope,
-      queuedMessageId: options?.queuedMessageId,
-      sessionId: requestOriginSessionId,
-      token,
-    });
-    return true;
+  // 起流前的三类输入（内置 client 命令 / 图片生成 / 服务端命令）由独立模块处理：
+  // 它们都不是聊天消息，各自提前返回，永远走不到下面的流式代码。
+  const preStreamCommandResult = await runPreStreamCommand({
+    activeSessionRef,
+    appendAssistantEventMessages,
+    appendCommandCard,
+    appendImageGenerationSummaryMessage,
+    bumpCompanionPanelSignal,
+    currentSessionId,
+    effectiveFiles,
+    ensureSession,
+    forcedSessionId: options?.forcedSessionId,
+    gatewayUrl,
+    generateImageForSession,
+    hasConfiguredImageModel,
+    imageGenerationMode,
+    imageModelLabel,
+    matchedClientCommand,
+    matchedServerCommand,
+    openBrowserPreview,
+    overrideText,
+    queuedComposerScope,
+    queuedMessageId: options?.queuedMessageId,
+    requestOriginSessionId,
+    requestSessionListRefresh,
+    selectedImageEditReferenceArtifact,
+    setInput,
+    setLatestGeneratedImageResult,
+    setMessages,
+    setRightOpen,
+    setRightPanelState,
+    setRightTab,
+    setSessionReloadNonce,
+    setStreamError,
+    text,
+    token,
+  });
+  if (preStreamCommandResult !== undefined) {
+    return preStreamCommandResult;
   }
 
   let ensuredSession: EnsuredSession;
@@ -773,12 +646,20 @@ export async function runSendMessage(
   // `routes/stream-model-round.ts`); the live UI must mirror that structure
   // so reasoning/tool/text parts render in the true wire order both during
   // streaming and after refresh.
-  const closeCurrentStreamingRoundIntoMessage = (timestamp: number) => {
+  /**
+   * 把当前累积轮落成一条历史消息。
+   *
+   * @returns 提交时使用的轮次号；本轮没有任何可提交内容时返回 `null`。
+   * 调用方据返回值推进 `currentRoundIndex` —— 无内容可提交时不得推进，否则轮次号
+   * 会凭空跳跃，与网关实际的 `<req>:assistant:<n>` 序列脱节。
+   */
+  const closeCurrentStreamingRoundIntoMessage = (timestamp: number): number | null => {
     // Cancel any pending RAF so the upcoming setStreamThinkingBlocks([])
     // / setStreamThinkingBuffer('') reset is not overwritten by a late flush.
     cancelThinkingFlush();
     cancelSegmentsFlush();
     drainStreamDeltas();
+    const committedRoundIndex = currentRoundIndex;
     const committed = commitStreamingRound({
       accumulated,
       accumulatedSegments,
@@ -810,7 +691,7 @@ export async function runSendMessage(
       streamRevealVisibleRef,
       timestamp,
     });
-    if (!committed) return;
+    if (!committed) return null;
     accumulated = committed.accumulated;
     accumulatedThinking = committed.accumulatedThinking;
     accumulatedThinkingBlocks = committed.accumulatedThinkingBlocks;
@@ -820,6 +701,7 @@ export async function runSendMessage(
     liveToolCalls.clear();
     firstTokenLatencyAttached = committed.firstTokenLatencyAttached;
     currentRoundStartedAt = committed.currentRoundStartedAt;
+    return committedRoundIndex;
   };
 
   /**
@@ -881,6 +763,15 @@ export async function runSendMessage(
       }
       if (event.type !== 'thinking_delta' && event.type !== 'text_delta') {
         drainStreamDeltas();
+      }
+
+      if (event.type === 'user_message') {
+        // 待发队列「立刻发送」：网关在本回合的工具调用边界把这条消息写进历史并广播，
+        // 且**已把它从服务端队列出队**。chat 端不共用 team 的
+        // `use-conversation-stream`（那里有同名分支），漏了这一处就是
+        // 「消息发出去了、队列面板还挂着，刷新才消失」。
+        applyStreamUserMessage({ event, sessionId: sid, setMessages });
+        return;
       }
 
       if (event.type === 'run_accepted') {
@@ -1098,17 +989,31 @@ export async function runSendMessage(
             );
           },
           onQuestionAsked: (questionEvent) => {
-            // 与 `onPermissionAsked` 保持对称：提问同样是「流暂停等用户输入」，
-            // **不能**清空流式状态。
+            // 暂停即轮次边界：网关把这一轮按 `<req>:assistant:<n>` 落库后就不再续写
+            // 它（续跑是下一轮），客户端必须同样把这一轮落成历史消息。
             //
-            // 曾经这里调 `resetStreamState()`，它会 `setStreamBuffer('')`、
-            // `setStreamingSegments([])`、`setRecoveredStreamSnapshot(null)`、
-            // `setRecoveryActiveStream(null)` 并把 `currentAssistantStreamMessageIdRef`
-            // 置 null。后果有三个，用户看到的就是「提问一弹出就断流」：
-            //   1. 正在输出的助手内容被整体清空；
-            //   2. `recoveryActiveStreamPresent` 变 false，attach 判定不再成立，
-            //      回答后重启的那部分输出根本不会流回来（要靠刷新 / 切会话）；
-            //   3. 助手消息 id 丢失，回答后的 delta 会重新铸 id，同一轮被拆成两条消息。
+            // 不落库的后果是「提交回答后正文整段消失，几秒后才恢复」：
+            //   1. 这一轮只活在实时气泡里（暂停走不到 `commitCurrentRound`，
+            //      `done` 又在 `pausedForQuestion` 分支直接 return）；
+            //   2. 暂停会清掉网关 runtime thread，`recoverActiveAssistantStream` 在
+            //      `paused && !hasActiveStream` 时返回 null，拿不到新的恢复快照；
+            //   3. 气泡一旦消失（`streaming` 转 false / 续跑重置缓冲），正文与工具卡
+            //      就没了 —— 历史里从未有过这一轮，只能等下一拍快照把它带回来。
+            //
+            // 仍然**不能**改调 `resetStreamState()`：它会抹掉
+            // `recoveredStreamSnapshot` / `recoveryActiveStream` 与助手消息 id，
+            // 回答后重启的输出接不回来（「提问一弹出就断流」）。
+            const committedQuestionRound = closeCurrentStreamingRoundIntoMessage(Date.now());
+            // 续跑是下一轮：轮次号必须前进，否则续跑内容会与刚提交的那条**同键**，
+            // 在 `deduplicateOverlappingMessages` 里被当成同一回合并顶掉旧槽位。
+            // 本轮没有任何可提交内容时不推进——轮次号必须与网关实际的
+            // `<req>:assistant:<n>` 序列对齐，凭空 +1 会让后续每一轮都错位。
+            if (committedQuestionRound !== null) {
+              currentRoundIndex = resolveNextRoundIndex({
+                currentRoundIndex: committedQuestionRound,
+                lastCompletedRound: lastCompletedRoundIndex,
+              });
+            }
             setSessionStateStatus('paused');
             void loadPendingQuestionForSession(sid, questionEvent.requestId);
           },
@@ -1260,8 +1165,10 @@ export async function runSendMessage(
         requestSessionListRefresh();
         return;
       }
-      // question_asked already called resetStreamState(), so an unexpected onDone
-      // would create a duplicate assistant message with a fresh ID. Bail out.
+      // `onQuestionAsked` 已把这一轮落成历史消息（并推进了轮次号），这里再走一遍
+      // `commitCurrentRound` 只会用**新铸的消息 id** 再落一条同内容的副本。Bail out。
+      // （注意：不能改成 `resetStreamState()` —— 它会抹掉 `recoveredStreamSnapshot`
+      // 与助手消息 id，回答后重启的输出就接不回来了。）
       if (pausedForQuestion) {
         streamingRef.current = false;
         setStreaming(false);
@@ -1502,7 +1409,14 @@ export async function runSendMessage(
       const errorContent = `[错误: ${code}] ${resolvedMessage}`;
       logger.error('stream error', `${code}: ${resolvedMessage}`);
       reportClientSideStreamError(code, resolvedMessage, technicalDetail);
-      const errorMsgId = makeOrderedMessageId();
+      // 错误消息必须**替换**当前轮的气泡，而不是再追加一条。
+      //
+      // 另铸新 id 会让 `finalizeStreamMessage` 的强匹配全部落空（id / 分片 /
+      // toolCallId 都对不上新建的空消息），于是错误消息被追加到回合末尾，而原本
+      // 正在流式显示的那条助手消息仍留在原地 —— 用户看到的是「同一次请求两条助手
+      // 消息」，刷新后服务端只剩一条（错误那条），即「界面重复渲染」。其余三条
+      // 收尾路径（终轮定稿 / 已停止 / attach）用的都是当前流式 id，这里对齐。
+      const errorMsgId = currentAssistantStreamMessageIdRef.current ?? makeOrderedMessageId();
       const resolvedMessageModel = resolveRoundModelLabel(latestRoundUpstreamSummary);
       const resolvedMessageProviderId = resolveRoundProviderId(latestRoundUpstreamSummary);
       const finalized = finalizeStreamMessage({

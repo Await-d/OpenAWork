@@ -7,6 +7,7 @@ import {
   createDefaultSandbox,
   recordBlockedToolCallsForPendingRequest,
 } from '../tools/tool-sandbox.js';
+import type { ResumedSubCallOutcome } from '../tools/sandbox/session-context.js';
 import {
   type ApprovedPermissionResumePayload,
   type BlockedToolCallResumeEntry,
@@ -55,6 +56,42 @@ export function deferBlockedToolCalls(input: {
   }
 }
 
+/**
+ * 从「上一次停在审批上的 `batch` 结果」里取出**已经真正跑完**的子调用。
+ *
+ * 为什么需要它：`completed` 集合按 `!pendingPermissionRequestId && !isError`
+ * 判定，而一个被审批挡住的 `batch` 顶层结果永远带着 `pendingPermissionRequestId`
+ * → 整批重跑。批里已经成功的 `write` / `edit` 会被执行第二遍。
+ *
+ * 只收 `status === 'completed'`：
+ *   - `pending` 表示「上次没执行、在等批准」，必须本次真跑；
+ *   - `error` 与顶层 `completed` 集合的口径保持一致（失败项允许重试）；
+ *   - `skipped` 是策略拒绝（禁用子工具 / 超限），重跑也是同一个结果，没有收益。
+ */
+function readResumeCompletedSubCalls(part: { output?: unknown }): ResumedSubCallOutcome[] {
+  const output = part.output;
+  if (!output || typeof output !== 'object') return [];
+  const results = (output as { results?: unknown }).results;
+  if (!Array.isArray(results)) return [];
+
+  const collected: ResumedSubCallOutcome[] = [];
+  for (const entry of results) {
+    if (!entry || typeof entry !== 'object') continue;
+    const record = entry as Record<string, unknown>;
+    if (record['status'] !== 'completed') continue;
+    const identity = record['identity'];
+    if (typeof identity !== 'string' || identity.length === 0) continue;
+    const durationMs = record['durationMs'];
+    collected.push({
+      identity,
+      output: record['output'],
+      isError: record['isError'] === true,
+      ...(typeof durationMs === 'number' ? { durationMs } : {}),
+    });
+  }
+  return collected;
+}
+
 /** 批准和回答共用同一沙箱、权限阶梯和实时输出通道，遇到下一交互即交接尾部。 */
 export async function replayBlockedToolCalls(input: {
   calls: BlockedToolCallResumeEntry[];
@@ -65,9 +102,19 @@ export async function replayBlockedToolCalls(input: {
   signal: AbortSignal;
 }): Promise<ResumedToolResult[]> {
   const completed = new Set<string>();
+  /** `toolCallId` → 上一次那批里已完成的子调用（仅供 `batch` 使用）。 */
+  const batchResumeMemory = new Map<string, ResumedSubCallOutcome[]>();
   for (const message of listSessionMessagesV2(input)) {
     for (const part of message.content) {
-      if (part.type === 'tool_result' && !part.pendingPermissionRequestId && !part.isError) {
+      if (part.type !== 'tool_result') continue;
+      if (part.pendingPermissionRequestId) {
+        const resumedSubCalls = readResumeCompletedSubCalls(part);
+        if (resumedSubCalls.length > 0) {
+          batchResumeMemory.set(part.toolCallId, resumedSubCalls);
+        }
+        continue;
+      }
+      if (!part.isError) {
         completed.add(part.toolCallId);
       }
     }
@@ -95,10 +142,13 @@ export async function replayBlockedToolCalls(input: {
       callID: call.toolCallId,
       title: call.toolName,
     });
+    const resumeCompletedSubCalls = batchResumeMemory.get(call.toolCallId);
     let result;
     try {
       result = await sandbox.execute(call, input.signal, input.sessionId, {
         ...executionContext,
+        // 上一次已跑完的子调用交给 batch 复用，避免重复执行有副作用的工具。
+        ...(resumeCompletedSubCalls ? { resumeCompletedSubCalls } : {}),
         onPartialOutput: buildSingleToolPartialOutputWriter({
           toolCallId: call.toolCallId,
           toolName: call.toolName,

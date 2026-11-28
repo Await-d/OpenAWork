@@ -101,23 +101,68 @@ describe('permission grants store', () => {
   });
 
   it('reconcile deletes grants not present in the submitted allow rules', () => {
-    grants.upsertPermissionGrant({ userId: USER_ID, toolName: 'bash', scope: 'ls *' });
-    grants.upsertPermissionGrant({ userId: USER_ID, toolName: 'edit', scope: '*' });
+    grants.upsertPermissionGrant({
+      userId: USER_ID,
+      toolName: 'bash',
+      scope: 'ls *',
+      workspaceRoot: '/ws/a',
+    });
+    grants.upsertPermissionGrant({
+      userId: USER_ID,
+      toolName: 'edit',
+      scope: '*',
+      workspaceRoot: '/ws/a',
+    });
 
-    grants.reconcilePermissionGrants(USER_ID, [
-      { permission: 'bash', pattern: 'ls *', action: 'allow' },
-    ]);
+    grants.reconcilePermissionGrants(
+      USER_ID,
+      [{ permission: 'bash', pattern: 'ls *', action: 'allow' }],
+      '/ws/a',
+    );
 
     const remaining = grants.listPermissionGrantsForUser(USER_ID);
     expect(remaining).toHaveLength(1);
     expect(remaining[0]?.scope).toBe('ls *');
   });
 
-  it('reconcile with empty rules clears all grants', () => {
-    grants.upsertPermissionGrant({ userId: USER_ID, toolName: 'bash', scope: 'ls *' });
+  it('reconcile with empty rules clears the grants of that workspace only', () => {
+    grants.upsertPermissionGrant({
+      userId: USER_ID,
+      toolName: 'bash',
+      scope: 'ls *',
+      workspaceRoot: '/ws/a',
+    });
 
-    grants.reconcilePermissionGrants(USER_ID, []);
+    grants.reconcilePermissionGrants(USER_ID, [], '/ws/a');
 
     expect(grants.listPermissionGrantsForUser(USER_ID)).toHaveLength(0);
+  });
+
+  it('reconcile 不跨工作区删除：保存 A 的规则必须保留 B 的授权', () => {
+    grants.upsertPermissionGrant({
+      userId: USER_ID,
+      toolName: 'bash',
+      scope: 'bun *',
+      workspaceRoot: '/ws/a',
+    });
+    grants.upsertPermissionGrant({
+      userId: USER_ID,
+      toolName: 'bash',
+      scope: 'cargo *',
+      workspaceRoot: '/ws/b',
+    });
+
+    grants.reconcilePermissionGrants(USER_ID, [], '/ws/b');
+
+    const remaining = grants.listPermissionGrantsForUser(USER_ID);
+    expect(remaining.map((row) => row.scope)).toEqual(['bun *']);
+  });
+
+  it('reconcile 不删除来源未知的历史授权（workspace_root 为空）', () => {
+    grants.upsertPermissionGrant({ userId: USER_ID, toolName: 'bash', scope: 'grep *' });
+
+    grants.reconcilePermissionGrants(USER_ID, [], '/ws/a');
+
+    expect(grants.listPermissionGrantsForUser(USER_ID).map((row) => row.scope)).toEqual(['grep *']);
   });
 });

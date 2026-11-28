@@ -194,4 +194,39 @@ describe('分组与概览', () => {
     expect(stats.nextToday).toBeNull();
     expect(stats.failures).toEqual([]);
   });
+
+  it('已停用任务的历史失败不进告警条（告警只代表「需要人工确认产出」）', () => {
+    const failedLastRun = (jobId: string) => ({
+      id: `exec-${jobId}`,
+      job_id: jobId,
+      status: 'failed' as const,
+      started_at: ms(2026, 11, 1, 10),
+      finished_at: ms(2026, 11, 1, 10, 1),
+      error: 'Cron target session "c2c:xxx" does not exist for this user.',
+    });
+
+    const stats = summarize(
+      [
+        job({
+          id: 'off',
+          name: '已停用的旧任务',
+          status: 'disabled',
+          nextFireAt: null,
+          lastFiredAt: ms(2026, 11, 1, 10),
+          lastExecution: failedLastRun('off'),
+        }),
+        job({
+          id: 'on',
+          name: '启用中的任务',
+          nextFireAt: ms(2026, 11, 2, 15),
+          lastFiredAt: ms(2026, 11, 1, 11),
+          lastExecution: failedLastRun('on'),
+        }),
+      ],
+      NOW,
+    );
+
+    // 停用任务不会再产出，也无法靠「立即重跑」自然消掉告警 —— 不能让它永久占着顶部红条。
+    expect(stats.failures.map((failure) => failure.id)).toEqual(['on']);
+  });
 });

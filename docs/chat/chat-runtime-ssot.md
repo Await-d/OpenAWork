@@ -62,7 +62,7 @@ Realtime updates are delivered through stream events.
 - **Gateway state builder**: `services/agent-gateway/src/session/workflow-runtime-state.ts`
 - **Public session response**: `services/agent-gateway/src/routes/session-route-helpers.ts`
 - **Web transport**: `packages/web-client/src/session/workflow-runtime.ts`
-- **Chat UI**: `apps/web/src/pages/chat-page/panels/WorkflowRuntimeStatusStrip.tsx`
+- **Chat UI**: 无（Web 聊天页不再渲染工作流状态条，见 `docs/chat/lazycodex-native-workflow.md`）
 
 Rules:
 

@@ -70,7 +70,7 @@ interface SchedulesOverviewStats {
   todayUpcoming: number;
   /** 今天最近的一次待执行；没有则为 null。 */
   nextToday: { id: string; name: string; nextFireAt: number } | null;
-  /** 最近一次执行失败的任务（详情用于顶部告警条）。 */
+  /** 启用中任务里最近一次执行失败的（详情用于顶部告警条与「最近失败」KPI）。 */
   failures: Array<{ id: string; name: string; lastFiredAt: number | null; error: string | null }>;
 }
 
@@ -183,7 +183,16 @@ export function summarize(jobs: readonly CronJobRecord[], nowMs: number): Schedu
     singleShot: jobs.filter((job) => job.schedule_kind === 'at').length,
     todayUpcoming: upcomingToday.length,
     nextToday: upcomingToday[0] ?? null,
-    failures: jobs.flatMap((job) =>
+    // 只统计**启用中**任务的最近一次失败。
+    //
+    // 告警条 / 「最近失败」KPI 的语义是「需要人工确认产出」：任务已停用就不会再
+    // 产出，用户也无法靠「立即重跑」自然消掉它（除非点一次成功或删任务）。若把
+    // 停用任务算进来，一条历史失败会永久占着顶部红色告警——例如某个渠道任务因
+    // 旧版本缺陷连败 19 次后被停用，缺陷早已修好，告警却永远亮着。
+    //
+    // 与「最近失败」筛选器（`SchedulesPage` 的 `matchesStatusFilter`）口径不同是
+    // **刻意的**：筛选器是用户主动查看全部任务的历史状态，停用任务仍应能被筛出来。
+    failures: enabledJobs.flatMap((job) =>
       job.lastExecution?.status === 'failed'
         ? [
             {

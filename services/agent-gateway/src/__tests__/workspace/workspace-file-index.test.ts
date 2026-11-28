@@ -53,17 +53,20 @@ describe('collectWorkspaceFileIndex', () => {
     expect(result.visited).toBe(5);
   });
 
-  it('跳过 node_modules 与 dist 目录及其内容', async () => {
+  it('跳过 node_modules 等依赖库目录，但不再跳过构建产物目录', async () => {
     const root = createFixtureRoot('ignored-dirs');
     writeFixtureFile(root, 'src/app.ts');
     writeFixtureFile(root, join('node_modules', 'pkg', 'index.js'));
     writeFixtureFile(root, join('dist', 'bundle.js'));
+    writeFixtureFile(root, join('build', 'out.js'));
 
     const result = await collectWorkspaceFileIndex({ rootPath: root });
 
-    expect(result.files).toEqual(['src/app.ts']);
+    expect(result.files).toContain('src/app.ts');
+    // 构建产物不再由索引硬编码剪枝：是否可见交给该仓库的 .gitignore 决定。
+    expect(result.files).toContain('dist/bundle.js');
+    expect(result.files).toContain('build/out.js');
     expect(result.files.some((file) => file.includes('node_modules'))).toBe(false);
-    expect(result.files.some((file) => file.startsWith('dist'))).toBe(false);
   });
 
   it('loadRules 后跳过 .gitignore 命中的文件与目录', async () => {

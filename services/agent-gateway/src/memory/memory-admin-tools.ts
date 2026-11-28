@@ -280,7 +280,11 @@ function buildProposalPayload(draft: MemoryManageDraft): Record<string, unknown>
   };
 }
 
-function addMemoryForTool(userId: string, input: z.infer<typeof memoryManageInputSchema>): string {
+function addMemoryForTool(
+  userId: string,
+  input: z.infer<typeof memoryManageInputSchema>,
+  sessionId: string,
+): string {
   const draft = input.memory;
   if (!draft?.type || !draft.key || !draft.value) {
     throw new Error('add 必须提供 memory.type / memory.key / memory.value。');
@@ -309,6 +313,7 @@ function addMemoryForTool(userId: string, input: z.infer<typeof memoryManageInpu
     scope: userMemoryScope(userId),
     payload: buildProposalPayload(draft),
     origin: 'tool',
+    sourceSessionId: sessionId,
     reason: 'memory_manage 工具提交的新增提议。',
     confidence: draft.confidence ?? null,
   });
@@ -324,6 +329,7 @@ function addMemoryForTool(userId: string, input: z.infer<typeof memoryManageInpu
 function updateMemoryForTool(
   userId: string,
   input: z.infer<typeof memoryManageInputSchema>,
+  sessionId: string,
 ): string {
   const memoryId = requireMemoryId(input.memoryId);
   const existing = getMemoryById(userId, memoryId);
@@ -370,6 +376,7 @@ function updateMemoryForTool(
       ...(draft.enabled !== undefined ? { enabled: draft.enabled } : {}),
     },
     origin: 'tool',
+    sourceSessionId: sessionId,
     reason: 'memory_manage 工具提交的修改提议。',
     targetMemoryId: memoryId,
     expectedRevision: existing.revision,
@@ -387,6 +394,7 @@ function updateMemoryForTool(
 function deleteMemoryForTool(
   userId: string,
   input: z.infer<typeof memoryManageInputSchema>,
+  sessionId: string,
 ): string {
   const memoryId = requireMemoryId(input.memoryId);
   const existing = getMemoryById(userId, memoryId);
@@ -401,6 +409,7 @@ function deleteMemoryForTool(
     scope: existing.scope,
     payload: { type: existing.type, key: existing.key, value: existing.value },
     origin: 'tool',
+    sourceSessionId: sessionId,
     reason: 'memory_manage 工具提交的删除（归档）提议。',
     targetMemoryId: memoryId,
     expectedRevision: existing.revision,
@@ -430,16 +439,16 @@ export async function runMemoryManageTool(params: RunMemoryManageInput): Promise
     throw new Error(denial);
   }
 
-  const { userId, input } = params;
+  const { userId, sessionId, input } = params;
   switch (input.action) {
     case 'list':
       return listMemoryForTool(userId, input);
     case 'add':
-      return addMemoryForTool(userId, input);
+      return addMemoryForTool(userId, input, sessionId);
     case 'update':
-      return updateMemoryForTool(userId, input);
+      return updateMemoryForTool(userId, input, sessionId);
     case 'delete':
-      return deleteMemoryForTool(userId, input);
+      return deleteMemoryForTool(userId, input, sessionId);
     default: {
       const exhaustive: never = input.action;
       throw new Error(`不支持的 action: ${String(exhaustive)}`);

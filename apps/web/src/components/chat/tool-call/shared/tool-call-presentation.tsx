@@ -6,9 +6,25 @@ import {
 
 type VisualStatus = ReturnType<typeof resolveToolVisualStatus>;
 
+/**
+ * 工具名 → 展示名。
+ *
+ * 默认**原样返回**：`read` / `bash` / `grep` 这类短名用户已经认得，且与文档 / 提示词
+ * 一致，翻译反而增加对不上的成本。
+ *
+ * 只映射「原名是英文驼峰或内部名、直接摊出来对中文用户毫无意义」的那几个——目前只有
+ * 提问工具（Claude Code 呈报名 `AskUserQuestion` / 网关内部名 `question`）。它在消息
+ * 流里原本显示成一行 `AskUserQuestion`，与摘要「已向用户提问（2 题）」并列时格外扎眼。
+ */
+const TOOL_DISPLAY_NAMES: Record<string, string> = {
+  question: '提问',
+  askuserquestion: '提问',
+};
+
 export function toolDisplayName(toolName: string): string {
   const name = toolName.trim();
-  return !name || name.toLowerCase() === 'tool' ? '工具调用' : name;
+  if (!name || name.toLowerCase() === 'tool') return '工具调用';
+  return TOOL_DISPLAY_NAMES[name.toLowerCase()] ?? name;
 }
 
 /** 仅转换生成摘要开头的已知动作，不改写路径、工具名或输出中的「已/了」。 */

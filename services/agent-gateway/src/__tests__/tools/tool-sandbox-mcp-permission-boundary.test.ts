@@ -62,6 +62,31 @@ vi.mock('../../infra/db.js', () => ({
   sqliteGet: mocks.sqliteGetMock,
   sqliteRun: mocks.sqliteRunMock,
   sqliteRunWithRowId: mocks.sqliteRunWithRowIdMock,
+  /**
+   * `db` 实例桩。
+   *
+   * 为什么必须提供：`session/session-run-event-columns.ts` 在模块顶层
+   * `import { db as defaultDb }`，并把它作为 `resolveSessionRunEventColumnPresence`
+   * 的**默认参数**。本测试的 ask 分支会走
+   * `createPendingPermissionRequest → publishSessionRunEvent → persistRunEventRow`
+   * 这条路，于是默认参数被求值；缺 `db` 会让整组用例以
+   * `No "db" export is defined on the "../../infra/db.js" mock` 炸掉 —— 报错点
+   * 在权限链路深处，看起来像业务缺陷，实际只是 mock 缺口。
+   *
+   * 桩的行为：`PRAGMA table_info` 返回「四个冗余列都在」，即最老 schema。
+   * 这是最保守的一档（INSERT 写满列清单，省略分支不被触发），而本测试真正
+   * 断言的是 `permission_requests` 的 INSERT 参数，与 run events 无关。
+   */
+  db: {
+    prepare: () => ({
+      all: () => [
+        { name: 'user_id' },
+        { name: 'created_at' },
+        { name: 'event_id' },
+        { name: 'run_id' },
+      ],
+    }),
+  },
 }));
 
 vi.mock('../../mcp/mcp-runtime.js', () => ({

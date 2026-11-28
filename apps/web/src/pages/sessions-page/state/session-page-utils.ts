@@ -5,11 +5,15 @@ import { parseServerTimestamp } from '@openAwork/shared';
  *
  * `dateStr` 来自网关 `sessions.updated_at`（SQLite `datetime('now')`：UTC、无时区后缀），
  * 不能直接 `new Date(dateStr)`——那会按本地时区解释，东八区下算出「8 小时前」。
+ *
+ * `nowMs` 必须由调用方从 `useSessionTimeClock(..., 'admin')` 传进来，**不要**退回默认值：
+ * 默认的 `Date.now()` 让这段文案变成「渲染期一次性求值」，而列表数据在快照语义相等时
+ * 会保留旧数组引用（不重渲染），结果就是「刚刚」永远停在「刚刚」。
  */
-export function relativeTime(dateStr: string): string {
+export function relativeTime(dateStr: string, nowMs: number = Date.now()): string {
   const timestamp = parseServerTimestamp(dateStr);
   if (timestamp === null) return '—';
-  const diff = Date.now() - timestamp;
+  const diff = nowMs - timestamp;
   const mins = Math.floor(diff / 60000);
   if (mins < 1) return '刚刚';
   if (mins < 60) return `${mins}分钟前`;

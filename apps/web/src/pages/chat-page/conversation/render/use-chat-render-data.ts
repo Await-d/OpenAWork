@@ -17,6 +17,7 @@ import {
   resolveModelPriceEntry,
 } from './chat-page-utils.js';
 import { mergeStreamingEntryIntoHistoricalEntries } from './chat-render-merge.js';
+import { buildLegacyStreamingTracePayload } from './legacy-stream-trace.js';
 import { buildAssistantUsageDetails } from './assistant-usage-details.js';
 import {
   groupChatRenderEntries,
@@ -985,27 +986,24 @@ export function useChatRenderData(input: ChatRenderDataInput): ChatRenderDataRet
      */
     const hasOrderedParts = Boolean(streamingOrderedParts && streamingOrderedParts.length > 0);
     const hasThinking = visibleStreamThinkingBuffer.trim().length > 0;
-    const legacyTracePayload =
-      !hasOrderedParts && (toolCallCards.length > 0 || hasThinking)
-        ? {
-            ...(visibleStreamThinkingBlocks.length > 0
-              ? { reasoningBlocks: visibleStreamThinkingBlocks }
-              : {}),
-            text: visibleStreamBuffer,
-            toolCalls: toolCallCards.map((toolCall) => ({
-              kind: resolveAssistantCapabilityKind(toolCall.toolName) as
-                'tool' | 'agent' | 'skill' | 'mcp' | undefined,
-              toolCallId: toolCall.toolCallId,
-              toolName: toolCall.toolName,
-              input: toolCall.input as Record<string, unknown>,
-              output: toolCall.output,
-              isError: toolCall.isError,
-              pendingPermissionRequestId: toolCall.pendingPermissionRequestId,
-              resumedAfterApproval: toolCall.resumedAfterApproval,
-              status: toolCall.status,
-            })),
-          }
-        : null;
+    /**
+     * legacy 回退可用的工具卡（判定口径见 `buildLegacyStreamingTracePayload`）。
+     *
+     * 流式期间必须为空：`toolCallCards` 是**整个请求**累积的工具
+     * （`startChatRightPanelRun` 只在请求开始时清空，轮次边界不清），而流式期间
+     * `hasOrderedParts === false` 的窗口只有「轮次边界刚提交、下一轮首个 delta 未到」
+     * 那一帧 —— 用它兜底会把上一轮的卡片搬到新气泡位置。
+     */
+    const legacyToolCalls = visibleStreaming ? [] : toolCallCards;
+    const legacyTracePayload = hasOrderedParts
+      ? null
+      : buildLegacyStreamingTracePayload({
+          resolveAssistantCapabilityKind,
+          toolCallCards: legacyToolCalls,
+          visibleStreamBuffer,
+          visibleStreamThinkingBlocks,
+          visibleStreaming,
+        });
 
     return {
       message: {
@@ -1022,7 +1020,9 @@ export function useChatRenderData(input: ChatRenderDataInput): ChatRenderDataRet
         tokenEstimate:
           estimateTokenCount(visibleStreamBuffer) +
           (hasThinking ? estimateTokenCount(visibleStreamThinkingBuffer) : 0),
-        toolCallCount: toolCallCards.length > 0 ? toolCallCards.length : undefined,
+        // 工具调用数同样只能算**当前轮**：`toolCallCards` 是整请求累积的，
+        // 切轮瞬间用它会把上一轮的数量算到新气泡头上。
+        toolCallCount: legacyToolCalls.length > 0 ? legacyToolCalls.length : undefined,
         // Prefer the wire-faithful ordered segments when ChatPage has been
         // accumulating them. This makes the live render preserve the true
         // event order (tool → text → tool, reasoning interleaved with tool

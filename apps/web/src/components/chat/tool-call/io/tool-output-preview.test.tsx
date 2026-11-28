@@ -7,7 +7,7 @@ import { extractBackgroundTerminal } from '../previews/background-terminal-previ
 import { extractCodegraphResult } from '../previews/codegraph-result-preview.js';
 import { extractMcpResult } from '../previews/mcp-result-preview.js';
 import { extractMcpToolList } from '../previews/mcp-tool-list-preview.js';
-import { extractQuestionAnswers } from '../previews/question-answer-preview.js';
+import { extractQuestionAnswers } from '../shared/question-answer-view.js';
 import { extractSkillContent } from '../previews/skill-content-preview.js';
 import { extractToolOutputRead } from '../previews/tool-output-read-preview.js';
 import { ToolOutputPreview } from './tool-output-preview.js';

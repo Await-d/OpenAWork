@@ -91,6 +91,8 @@ describe('groupSessionsByWorkspace', () => {
       [{ workspacePath: '/repo/idle', sshConnectionId: null }],
     );
 
+    // 组间**不按活跃度**：zeta 更新得再多也仍按名称排在 alpha 之后，位置稳定不浮动。
+    // 空组（idle）无论名称如何都排在有会话的组之后。
     expect(groups.map((group) => group.workspaceLabel)).toEqual(['alpha', 'zeta', 'idle']);
   });
 
@@ -115,9 +117,17 @@ describe('groupSessionsByWorkspace', () => {
 
     // 置顶只改所属工作区内部的顺序：alpha 组里置顶的旧会话排最前，
     // 其余分组不受影响，也不会多出一个跨工作区的「置顶」组。
-    expect(groups.map((group) => group.workspacePath)).toEqual(['/repo/alpha', '/repo/beta']);
-    expect(groups[0]?.sessions.map((session) => session.id)).toEqual(['alpha-old', 'alpha-new']);
-    expect(groups[1]?.sessions.map((session) => session.id)).toEqual(['beta-new']);
+    //
+    // 按路径取组而不是按索引：本用例要锁的是「组内顺序 + 不跨组」，
+    // 拿索引写死会把它与组间排序口径绑在一起。
+    expect(groups.map((group) => group.workspacePath).sort()).toEqual([
+      '/repo/alpha',
+      '/repo/beta',
+    ]);
+    const alphaGroup = groups.find((group) => group.workspacePath === '/repo/alpha');
+    const betaGroup = groups.find((group) => group.workspacePath === '/repo/beta');
+    expect(alphaGroup?.sessions.map((session) => session.id)).toEqual(['alpha-old', 'alpha-new']);
+    expect(betaGroup?.sessions.map((session) => session.id)).toEqual(['beta-new']);
   });
 
   it('会话组透传 SSH 连接 id：远端组非空，本地组为 null', () => {
@@ -217,6 +227,84 @@ describe('groupSessionsByWorkspace', () => {
 
     expect(groups).toHaveLength(2);
     expect(groups.map((group) => group.sshConnectionId).sort()).toEqual([null, 'ssh-a']);
+  });
+
+  it('组内按活跃时刻降序：最近有动静的会话排最前', () => {
+    const inAlpha = (id: string, updatedAt: string): Session => ({
+      ...makeSession(id, id),
+      updated_at: updatedAt,
+      metadata_json: JSON.stringify({ workingDirectory: '/repo/alpha' }),
+    });
+
+    const groups = groupSessionsByWorkspace([
+      inAlpha('mid', '2026-09-10T00:00:00Z'),
+      inAlpha('newest', '2026-09-12T00:00:00Z'),
+      inAlpha('oldest', '2026-09-01T00:00:00Z'),
+    ]);
+
+    expect(groups[0]?.sessions.map((session) => session.id)).toEqual(['newest', 'mid', 'oldest']);
+  });
+
+  it('组间不随活跃度浮动：最近动过的工作区仍按名称就位', () => {
+    const alphaJustUsed: Session = {
+      ...makeSession('alpha-1', 'A 会话'),
+      updated_at: '2026-09-30T00:00:00Z',
+      metadata_json: JSON.stringify({ workingDirectory: '/repo/alpha' }),
+    };
+    const zetaLongIdle: Session = {
+      ...makeSession('zeta-1', 'Z 会话'),
+      updated_at: '2026-08-01T00:00:00Z',
+      metadata_json: JSON.stringify({ workingDirectory: '/repo/zeta' }),
+    };
+
+    // 分组位置稳定：不会因为 alpha 更活跃就上浮，也不会因为 zeta 闲置就下沈。
+    expect(
+      groupSessionsByWorkspace([zetaLongIdle, alphaJustUsed]).map((group) => group.workspaceLabel),
+    ).toEqual(['alpha', 'zeta']);
+    expect(
+      groupSessionsByWorkspace([alphaJustUsed, zetaLongIdle]).map((group) => group.workspaceLabel),
+    ).toEqual(['alpha', 'zeta']);
+  });
+
+  it('未绑定工作区组即使最新活跃也沉底', () => {
+    const unboundNewest: Session = {
+      ...makeSession('unbound', '无工作区会话'),
+      updated_at: '2026-09-30T00:00:00Z',
+    };
+    const boundOlder: Session = {
+      ...makeSession('bound', '工作区会话'),
+      updated_at: '2026-09-01T00:00:00Z',
+      metadata_json: JSON.stringify({ workingDirectory: '/repo/alpha' }),
+    };
+
+    expect(
+      groupSessionsByWorkspace([unboundNewest, boundOlder]).map((group) => group.workspacePath),
+    ).toEqual(['/repo/alpha', null]);
+  });
+
+  it('组内比较走真实时刻：混合时间格式下顺序仍正确（字符串序会判反）', () => {
+    const inAlpha = (id: string, updatedAt: string): Session => ({
+      ...makeSession(id, id),
+      updated_at: updatedAt,
+      metadata_json: JSON.stringify({ workingDirectory: '/repo/alpha' }),
+    });
+
+    // 空格分隔（SQLite 原样）与带 `Z` 的 ISO 混在一起：
+    // 字符串降序会把 `…T01:00Z`（'T' > ' '）判成更新，而真实时刻是 23:00 更晚。
+    expect(
+      groupSessionsByWorkspace([
+        inAlpha('iso-zulu', '2026-11-18T01:00:00Z'),
+        inAlpha('space-separated', '2026-11-18 23:00:00'),
+      ])[0]?.sessions.map((session) => session.id),
+    ).toEqual(['space-separated', 'iso-zulu']);
+
+    // 同秒内带毫秒的比不带毫秒的更晚（`mergeCreatedSession` 会造出带毫秒的时间）。
+    expect(
+      groupSessionsByWorkspace([
+        inAlpha('without-millis', '2026-11-18T15:48:55Z'),
+        inAlpha('with-millis', '2026-11-18T15:48:55.900Z'),
+      ])[0]?.sessions.map((session) => session.id),
+    ).toEqual(['with-millis', 'without-millis']);
   });
 });
 

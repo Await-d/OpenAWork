@@ -2,6 +2,7 @@ import {
   SSH_SFTP_UNAVAILABLE_MESSAGE,
   SshRemotePathError,
   SshSftpUnavailableError,
+  isSshSftpUnavailableError,
 } from '@openAwork/agent-core';
 import { replaceSshHostKey, SshHostKeyError } from '../ssh/ssh-host-trust.js';
 import { SshCredentialPolicyError } from '../ssh/ssh-credential-policy.js';
@@ -101,10 +102,13 @@ function classifySshRouteError(error: unknown, actionLabel: string): ClassifiedS
     }
     return { statusCode: 403, error: '远端拒绝读取该路径（权限不足或目标不可读）。' };
   }
-  // 远端 sshd 未启用 sftp 子系统（`Subsystem sftp ...` 缺失 / 被禁用）：
+  // 远端 sshd 未启用 / 无法启动 sftp 子系统：
   // 属远端环境能力缺失，重试无法恢复，也不是网关故障，故回 501 而非 500，
-  // 并给出可操作建议（2026-10-12 线上排障命中：/ssh/files 曾被映射成 500）。
-  if (error instanceof SshSftpUnavailableError || /unable to start subsystem/i.test(message)) {
+  // 并给出可操作建议（2026-10-12 / 2026-11-27 两次线上排障分别命中
+  // 「subsystem 请求被拒」与「subsystem 已接受但 sftp-server 起不来（exit 126/127）」
+  // 两种形态）。判定收口在 agent-core 的 `isSshSftpUnavailableError`，
+  // 不再各自维护裸文案正则——四份副本必然会漏掉新形态。
+  if (isSshSftpUnavailableError(error)) {
     return { statusCode: 501, error: SSH_SFTP_UNAVAILABLE_MESSAGE };
   }
   // 未经归一的原始 SFTP 错误（注入实现 / 旧链路）：按 isRemoteNotFoundError
@@ -168,7 +172,11 @@ function failSshRoute(
   }
   // 失败路径也要把定位参数带进 workflow 日志：排障包只有 message 时
   // （如 SFTP 的裸 "Failure"）完全无法定位是哪条连接的哪个路径。
-  step.fail(classified.error, fields);
+  // 远端 SFTP 不可用时额外带上成因（subsystem 被拒 / 进程起不来），
+  // 否则归一后的中文文案会把「127 说明路径写错」这一关键线索吞掉。
+  const diagnosticFields =
+    error instanceof SshSftpUnavailableError ? { ...fields, sftpReason: error.reason } : fields;
+  step.fail(classified.error, diagnosticFields);
   return reply.status(classified.statusCode).send({ error: classified.error });
 }
 

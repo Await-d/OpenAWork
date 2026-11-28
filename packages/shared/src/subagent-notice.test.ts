@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import type { Message } from '@openAwork/shared';
-import { parseSubagentNotice, parseSyntheticNotice } from './subagent-notice.js';
+import {
+  parseSubagentNotice,
+  parseSyntheticNotice,
+  stripSubagentTruncationMarker,
+} from './subagent-notice.js';
 
 function buildMessage(overrides: Partial<Message>): Message {
   return {
@@ -177,5 +181,57 @@ describe('parseSyntheticNotice · 定时任务结果投递', () => {
 
   it('旧的 parseSubagentNotice 会丢弃 cron 通知（故调用方须用新函数）', () => {
     expect(parseSubagentNotice(cronMessage())).toBeNull();
+  });
+});
+
+describe('网关截断标记', () => {
+  const MARKER = '[子代理完成通知过长，已截断 — 完整内容见子会话 sessionID: child-1]';
+
+  it('剥离正文末尾的标记，并汇出子会话 id', () => {
+    const result = stripSubagentTruncationMarker(`正文前段\n\n${MARKER}`);
+
+    expect(result.text).toBe('正文前段');
+    expect(result.truncation).toEqual({ sessionId: 'child-1' });
+  });
+
+  it('没有标记时原样返回，不产生 truncated', () => {
+    const result = stripSubagentTruncationMarker('普通正文');
+
+    expect(result.text).toBe('普通正文');
+    expect(result.truncation).toBeUndefined();
+  });
+
+  it('正文中段出现同款字样不误剥（只认末尾）', () => {
+    const text = `${MARKER}\n\n后面还有正文`;
+    const result = stripSubagentTruncationMarker(text);
+
+    expect(result.text).toBe(text);
+    expect(result.truncation).toBeUndefined();
+  });
+
+  it('真实网关形态（<subagent> 外壳内）解析后正文不含标记、truncated 可跳转', () => {
+    const notice = parseSyntheticNotice(
+      buildMessage({
+        content: [
+          {
+            type: 'text',
+            text: [
+              '<subagent sessionID="child-1" state="completed" description="审计会话唤醒原语">',
+              `正文前段\n\n${MARKER}`,
+              '</subagent>',
+            ].join('\n'),
+          },
+        ],
+      }),
+    );
+
+    expect(notice?.text).toBe('正文前段');
+    expect(notice?.text).not.toContain('已截断');
+    expect(notice?.truncated).toEqual({ sessionId: 'child-1' });
+    expect(notice?.targetSessionId).toBe('child-1');
+  });
+
+  it('未截断的通知不带 truncated（UI 不渲染提示条）', () => {
+    expect(parseSyntheticNotice(buildMessage({}))?.truncated).toBeUndefined();
   });
 });

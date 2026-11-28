@@ -45,6 +45,52 @@ const BASH_OUTPUT = {
   summary: { mode: 'tail', noisy: false, totalLines: 14, errorLikeLines: 2, warningLikeLines: 1 },
 };
 
+/**
+ * 真实形态的 bash 结果：网关把模型可见元信息拼在 `output` 末尾。
+ *
+ * 上面那个 `BASH_OUTPUT` 用的是简化的 `stdout` / `stderr` 字段，不走 `output` 这条路径，
+ * 因此覆盖不到 `<bash_metadata>` 的处理。这两个夹具专门按 `BashExecutionResult` 的真实
+ * 形状构造（`output` 含元信息块），用来证明它不会漏进用户视图、且信息不丢。
+ */
+const BASH_SSH_OUTPUT = {
+  command:
+    'nft flush set inet passwall psw_white 2>&1 ; echo "== flush 后 ==" ; nft list set inet passwall psw_white 2>&1 | grep -c expires',
+  cwd: '/',
+  exitCode: 0,
+  kind: 'exit',
+  output: [
+    '== flush 后 ==',
+    '0',
+    '',
+    '<bash_metadata>',
+    '[ssh] executed on root@192.168.123.3:22 (cwd: /)',
+    '</bash_metadata>',
+  ].join('\n'),
+  remote: {
+    host: '192.168.123.3',
+    label: 'root@192.168.123.3:22',
+    port: 22,
+    username: 'root',
+    workdir: '/',
+  },
+  truncated: false,
+};
+
+const BASH_TIMEOUT_OUTPUT = {
+  command: 'bun run dev',
+  cwd: '/workspace/OpenAWork',
+  exitCode: 124,
+  kind: 'timeout',
+  output: [
+    'starting dev server...',
+    '',
+    '<bash_metadata>',
+    'bash tool terminated command after exceeding timeout 120000 ms. If this command is expected to take longer and is not waiting for interactive input, retry with a larger timeout value in milliseconds.',
+    '</bash_metadata>',
+  ].join('\n'),
+  truncated: false,
+};
+
 const EDIT_FILE = 'apps/web/src/pages/chat-page/layout/conversation-layout-state.ts';
 
 const EDIT_BEFORE = [
@@ -374,6 +420,27 @@ function HarnessApp() {
           output={BASH_OUTPUT}
           status="completed"
           durationMs={12_400}
+        />
+      </HarnessCase>
+
+      {/* 真实 `BashExecutionResult` 形态（`output` 里带模型可见元信息）→ 验证展示层剥离。 */}
+      <HarnessCase id="bash-ssh" title="Bash · SSH 远程（元信息剥离 + 远程标识）">
+        <ToolCallDisplay
+          toolName="bash"
+          input={{ command: BASH_SSH_OUTPUT.command, cwd: '/' }}
+          output={BASH_SSH_OUTPUT}
+          status="completed"
+          durationMs={860}
+        />
+      </HarnessCase>
+
+      <HarnessCase id="bash-timeout" title="Bash · 超时（中文提示条）">
+        <ToolCallDisplay
+          toolName="bash"
+          input={{ command: BASH_TIMEOUT_OUTPUT.command, cwd: '/workspace/OpenAWork' }}
+          output={BASH_TIMEOUT_OUTPUT}
+          status="failed"
+          durationMs={120_000}
         />
       </HarnessCase>
 

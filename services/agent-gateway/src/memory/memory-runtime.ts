@@ -8,6 +8,7 @@ import {
   readMemorySettings,
 } from './memory-store.js';
 import { upsertExtractedMemories } from './memory-extraction-store.js';
+import { isNonInteractiveMemorySource } from './memory-source-tier.js';
 import {
   resolveAllowedInjectionScopeObjects,
   resolveAllowedInjectionScopes,
@@ -178,7 +179,9 @@ export function buildMemoryExtractionTextForSession(input: {
  * 临时 / 一次性语义则连提议都不建。返回字段向后兼容：
  * - `created` / `updated` 语义改为「已提交待确认的提议数」（`updated` 恒为 0），
  *   不再假报写入成功；
- * - 新增 `proposed` / `suppressed` / `transient` 便于上游区分。
+ * - 新增 `proposed` / `suppressed` / `transient` 便于上游区分；
+ * - `deferred`：其中落入**候选池**的条数（非交互来源：渠道会话 / 定时任务 / 子会话 / 交接子会话）。
+ *   候选池不会主动推送提醒，也不进对话内联卡，只在设置页供用户主动翻看。
  */
 export function autoExtractMemoriesForRequest(input: {
   clientRequestId: string;
@@ -189,6 +192,7 @@ export function autoExtractMemoriesForRequest(input: {
 }): {
   blocked: number;
   created: number;
+  deferred: number;
   duplicates: number;
   proposed: number;
   rejected: number;
@@ -201,6 +205,7 @@ export function autoExtractMemoriesForRequest(input: {
   const empty = {
     blocked: 0,
     created: 0,
+    deferred: 0,
     duplicates: 0,
     proposed: 0,
     rejected: 0,
@@ -236,15 +241,24 @@ export function autoExtractMemoriesForRequest(input: {
     provenance,
   });
   const candidates = extractMemoriesFromText(text);
+  // 非交互来源（渠道会话 / 定时任务 / 任务子会话 / 交接子会话）的候选只进候选池，
+  // 不与用户在 chat 里亲眼看到的候选同权——否则确认队列会被「我根本没让它记」的内容塞满。
+  const deferProposal = isNonInteractiveMemorySource({
+    metadataJson: input.metadataJson,
+    scope,
+  });
   const result = upsertExtractedMemories(input.userId, candidates, workspaceRoot, settings, {
     scope,
     origin: 'auto_extract',
     provenance,
+    sessionId: input.sessionId,
+    deferProposal,
   });
   insertExtractionLog(input.userId, input.sessionId, input.clientRequestId, result.proposed);
   return {
     blocked: result.blocked,
     created: result.created,
+    deferred: result.deferred,
     duplicates: result.duplicates,
     proposed: result.proposed,
     rejected: result.rejected,

@@ -20,7 +20,10 @@
 | **主题链**语义色 | `.themed` 提供哨兵色值的 CSS 变量 → 组件**跟随变量**而非兜底                                      |
 | focus ring       | `outline: solid 2px var(--accent)` + `outline-offset: 2px` + accent subtle 阴影（期望值同源推导） |
 | 点击             | 点击回传子会话 id                                                                                 |
-| 不可点击         | 无 `childSessionId` 时渲染为 `div` 而非 `button`                                                  |
+| 不可点击         | 无 `targetSessionId` 时渲染为 `div` 而非 `button`                                                 |
+| 截断提示         | 正文被截断（`truncated`）时渲染结构化提示条，**不再**把网关的方括号标记当正文                     |
+| 截断提示不溢出   | 提示条（竖条 + 文案 + 链接）三视口均 `scrollWidth ≤ clientWidth`，窄视口不折行溢出                |
+| 截断提示可点     | 点击「查看完整内容」回传截断标记里的子会话 id；无回调时只展示文案、不渲染无效按钮                 |
 
 > **为什么把颜色拆成两条链**：`packages/shared-ui/src/tokens.ts` 的取值形如
 > `var(--aux, #8b9cf5)` —— **CSS 变量优先、hex 兜底**。若页面把变量定义成与兜底相同的值，
@@ -54,6 +57,77 @@ Playwright 浏览器由环境变量 `PLAYWRIGHT_BROWSERS_PATH` 指定（本机�
 - 三态语义色与 focus ring 的**计算值**校验：内联样式断言无法发现
   「CSS 变量未定义 → 回落到透明/继承色」这类问题。两条链（兜底 / 主题跟随）分别验证，
   避免「变量与兜底同值」把两条路径混为一谈。
+
+## 折叠工具检索卡三视口验收（`tool-search-preview`）
+
+对应 `src/components/chat/tool-call/previews/tool-search-preview.tsx`（`tool_search` 的
+结果卡：命中给工具清单，未命中给中文空态 + 建议关键词）。
+
+覆盖项（375 / 768 / 1280 三视口）：
+
+| 项             | 说明                                                                                     |
+| -------------- | ---------------------------------------------------------------------------------------- |
+| 命中渲染       | 每个工具一条 `[data-tool-search-hit]`，含名称、描述、参数签名                            |
+| 空态渲染       | 中文结论 + 搜索词 + 4 个建议关键词 chip；**不得**出现网关英文原文                        |
+| 无横向溢出     | 视口容器 `scrollWidth ≤ clientWidth`（长签名与 chip 换行确实生效）                       |
+| 签名三行内     | `codegraph_node` 七参数签名高度 ≤ 三行，且 `scrollHeight ≤ clientHeight`（**完整可见**） |
+| 必填其一       | 「必填其一 symbol \| file」tag 存在且右边界不超出卡片                                    |
+| limit 截断提示 | 结果数达到 `limit` 时 note 带「已达上限 N」                                              |
+| 空态不空壳     | 没有建议关键词时不渲染「换个更宽泛的关键词试试」那一行                                   |
+
+### 运行
+
+```bash
+# 同样需要 Vite dev server 已在 127.0.0.1:5173 运行
+NODE_PATH=packages/browser-automation/node_modules \
+  bun apps/web/harness/verify-tool-search-preview.ts
+```
+
+### 为什么需要它
+
+参数签名的长度由 schema 决定、不可预知：`-webkit-line-clamp` 设小会把 `limit?: integer`
+之后的参数裁掉（用户看不到完整的调用契约），设大又会把卡片撑高。只有真实引擎能判定
+「三行够不够放下这份签名」，jsdom 里 `clientHeight / scrollHeight` 恒为 0，断言永远通过。
+
+## 提问回看卡三视口验收（`question-answer-preview`）
+
+对应 `src/components/chat/tool-call/previews/question-answer-preview.tsx`（`question` /
+`AskUserQuestion` **已结算**后的只读回看卡：题干 + 用户选择的 accent chip）。
+
+覆盖项（375 / 768 / 1280 三视口）：
+
+| 项             | 说明                                                                                              |
+| -------------- | ------------------------------------------------------------------------------------------------- |
+| 多题结构       | 两条 `[data-indexed]` 条目、序号 `1`/`2`、每题一个 ✓ 标记                                         |
+| 单题不渲染序号 | 一条提问时序号只是噪声，`.question-answer-index` 数量必须为 0                                     |
+| 多选 chip      | 三个 chip 全部渲染，且右边界不超出卡片                                                            |
+| **共用左列**   | 有序号（`two-questions`）与无序号（`long-text`）两种模式下，chip 左边缘与题干左边缘差 ≤ 1px       |
+| **分隔线可见** | 第二题的 `border-top` 为 1px，且颜色 alpha ≥ 0.05（`--border-subtle` 的 0.03 在深底上等于不存在） |
+| **chip 留白**  | 长答案 chip 上下 padding ≥ 2px（1px 时多行文字会贴住描边）                                        |
+| **非全圆胶囊** | chip 圆角 < 高度一半（`999px` 会让两行的长答案变成药丸，文字被圆角向内挤）                        |
+| 语义色解析     | 卡片有底色 + 1px 边框；chip 文字落在 accent 色族（`r>200, g>100, b>120`）且有底色                 |
+| 无横向溢出     | 四个用例的视口容器 `scrollWidth ≤ clientWidth`                                                    |
+| 未作答态       | 无答案时显示「（未作答）」而非留空                                                                |
+
+### 运行
+
+```bash
+# 同样需要 Vite dev server 已在 127.0.0.1:5173 运行
+NODE_PATH=packages/browser-automation/node_modules \
+  bun apps/web/harness/verify-question-answer-preview.ts
+```
+
+### 为什么需要它
+
+这张卡的三个关键性质都只有真实引擎能判定，jsdom 全部测不出来：
+
+- **对齐**：`getBoundingClientRect` 在 jsdom 恒为 0，chip 与题干是否共用左列无从判断。
+  序号必须做成独立 grid 列而非塞进题干行——塞进行内时题干被右推一个序号宽、答案仍贴
+  容器左边，两者形成两条左对齐线（chip 看起来不像属于这道题）。
+- **圆角形状**：`border-radius: 999px` 会被浏览器封顶到高度一半，单行是好看的胶囊，
+  两行的长答案却变成药丸。必须同时量 `borderTopLeftRadius` 与 `height` 才能区分。
+- **分隔线可见性**：`--border-subtle` 的 alpha 只有 0.03，声明了却看不见；只能读
+  `getComputedStyle` 的解析结果才知道它是否真的存在。
 
 ## devtools 分区导航交互状态验收（`devtools-nav`）
 
@@ -342,6 +416,45 @@ NODE_PATH=packages/browser-automation/node_modules \
 - **focus 断言必须走键盘**：鼠标交互之后的脚本 `focus()` 不触发 `:focus-visible`，
   ring 计算值只能由 Tab 导航建立焦点后读取——否则会把「样式正确但没匹配」误判为缺陷。
 
+## 「加载更多」按钮布局验收（`load-more-button`）
+
+对应 `src/components/chat/load-more-button.tsx`（子代理列表 / 后台命令列表底部的加载更多）。
+改前是「`加载更多子代理（5 个，剩余 7 个）`」这一整串文字塞进实心边框块：窄面板下必然折成两行、
+本次量与剩余量重复，观感接近输入框。现在收成「chevron + 动作名 + 剩余量胶囊」三段，
+并在 flex 宿主里贴左、按内容宽度收窄。
+
+| 项           | 说明                                                                                 |
+| ------------ | ------------------------------------------------------------------------------------ |
+| 单行         | 230 / 320 / 860 / 140 / 110 五档宽度下 `getClientRects().length === 1`、无纵向溢出   |
+| 高度紧凑     | 单行紧凑按钮 ≤ 32px（两行会超过）                                                    |
+| 不拉伸       | 230 / 320 / 860 下按钮宽度明显小于宿主内容宽（`align-self: flex-start` 生效）        |
+| 不溢出       | 任意宽度下按钮右缘不越过宿主右缘                                                     |
+| 省略号       | 140 / 110 下动作名 `scrollWidth > clientWidth`（省略号真实生效），剩余量胶囊保持完整 |
+| 静止 / hover | 静止底色 ≠ `--bg-hover` 满强度；hover 底色 / 描边 / 文字色分别等于三个 token 探针    |
+| 主题链       | 描边 = `--border-strong`、文字 = `--fg-muted`；两套主题取值确实不同（排除写死）      |
+| 点击         | 点击回传计数自增                                                                     |
+
+### 运行
+
+```bash
+# 同样需要 Vite dev server 已在 127.0.0.1:5173 运行
+NODE_PATH=packages/browser-automation/node_modules \
+  bun apps/web/harness/verify-load-more-button.ts
+```
+
+103 断言全绿；截图写到 `/tmp/opencode/load-more-button-<theme>.png`。
+
+### 为什么需要它
+
+- **jsdom 没有布局引擎**：`getClientRects()` / `clientHeight` / `scrollWidth` 在 jsdom 里恒为 0，
+  「有没有折成两行」「按钮有没有被 flex 拉满宽」「省略号是否真的生效」三条全都测不出来。
+- **旧实现的字号是幽灵变量**：`font-size: var(--font-size-xs)` 在仓库里根本没有定义
+  （token 体系只有 spacing / radius），声明失效后字号继承父级偏大 —— 这正是那句长文案被挤成
+  两行的直接原因。本用例的高度 / 单行断言就是这条回归的守卫。
+- **描边色不能取最淡那档**：`--border-emphasis` 的 alpha 只有 0.13，深色主题下静止态几乎
+  看不见轮廓、按钮退化成纯文字。改用 `--border-strong` 并用探针比对计算值，token 调整后
+  断言会同步变化。
+
 ## 插件 / 技能 / MCP 管理面三视口验收（`plugin-manager-3viewports`）
 
 对应 260924「插件、技能、MCP 管理界面重构」：`InstalledSkillsManager`、
@@ -539,35 +652,37 @@ NODE_PATH=packages/browser-automation/node_modules \
 
 覆盖项：
 
-| 用例                 | 说明                                                                                                                                                               |
-| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `bash`               | **终端观感**（`$` 提示符 + 命令 + 同底色输出 + 运行中块光标）；展开体不叠面板；多行命令完整 `pre-wrap`；入参区不渲染；复制悬停显示；无横向溢出                     |
-| `edit`               | **默认展开**（不点击即可见变更）；文件卡头 = 图标 + 目录 + 文件名 + `+N`（成功色）；变更行自带底色且**无列头 / 无逐行描边**；**diff 带语法高亮**；入参区不渲染     |
-| `patch`              | unified diff：hunk 折叠为「⋯ 第 N 行起 / ⋯ N 行未变更」（不再铺原始 `@@`）；**逐行语法高亮**；入参区不渲染                                                         |
-| `write`              | 新建文件（`before=''`）：**全量新增**（无删除行 / 无幽灵 context 行）+ `+N` 统计 + 语法高亮；入参区不渲染                                                          |
-| `split-diff`         | split（并排）视图：**左右两侧都带语法高亮**（`span.hljs-*` 两侧均可命中）                                                                                          |
-| `desktop-ack`        | 桌面控制确认型动作（长选择器）：标题 = **桌面控制**、摘要 = 动作 + 目标；**不再渲染 `{ok:true}` 字段表**；375 下长选择器截断且不横向溢出                           |
-| `desktop-data`       | 浏览器自动化读取型动作（status）：标题 = **浏览器自动化**、摘要 = 读取运行状态；展开 = **状态行专用视图**（已启动 / `enabled=true`），不再是通用字段表             |
-| `desktop-console`    | 浏览器自动化控制台：消息按 level 着色、页面错误独立行、截断提示可见；长消息换行且不横向溢出                                                                        |
-| `lsp-diagnostics`    | LSP 诊断：单行摘要（位置 + `N 个文件 · M 个问题`）+ chevron；**展开可见诊断**（严重度 / 位置 / 来源），不重复参数区；长消息不横向溢出                              |
-| `lsp-references`     | LSP 引用：展开为**逐行位置列表**（相对路径 + 行:列）、公共目录前缀徽标；长路径不横向溢出                                                                           |
-| `web-search`         | `web_search`（agent-core 内置）：纯文本结果解析为**搜索结果卡**（标题 / URL / 摘要），标题为「已搜索了网络」；长 URL 不横向溢出                                    |
-| `mcp-lsp-refs`       | 虚拟 LSP MCP（`mcp__lsp__find_references`）：与内置 `lsp_*` 同观感——**单行 pill**（位置 + `N 个引用`）+ 展开位置列表；长路径不横向溢出                             |
-| `session-list`       | `session_list` 的 **Markdown 表格**还原为会话卡（会话名 / 消息数 / 最后活动 / 状态），不再铺原始管道符文本；不横向溢出                                             |
-| `ast-grep`           | `ast_grep_search` 的文本结果还原为**匹配列表**（相对路径 + 行:列 + 代码片段 + 公共目录前缀）；片段横向滚动限制在内部，不撑破卡片                                   |
-| `lsp-call-hierarchy` | `lsp_call_hierarchy` 的文本结果还原为**符号 + ↑调用方 / ↓被调用**两组列表（可点击位置）；不再铺原始段落标题；不横向溢出                                            |
-| `read`               | 查看文件：**折叠**摘要 = 路径 + `:起-止` 行区间；**展开**只有预览 meta 一处路径（可点击预览 + `起–止 / 总行数 行` + 语法高亮行号内容），摘要不再重复路径，无参数区 |
-| `ask`                | 提问（askuserquestion）：摘要 = `已向用户提问（N 题）`；展开 = 问答对（问题 + 答案 chip），**无分区标签**                                                          |
-| `read-long`          | 长文件 read：默认只渲染 **300 行**（DOM 上限）+ 「显示全部（N 行）」入口；点击放开全部、可再收起                                                                   |
-| `list-dir`           | 列举目录：摘要 = **路径 + 条目数**；展开 = 树形预览（目录 `▾` + 计数、文件 `·`），**无参数区**                                                                     |
-| `list-dir-stored`    | 刷新后的 **JSON 字符串形态**同样还原成目录树（存储层序列化不能把结构化预览降级成 JSON 文本）                                                                       |
-| `dir-read`           | read 命中目录：摘要不带行区间；展开 = **目录清单**（路径 + `N 项` + 目录/文件行），不是「文件 N 行 + 行号代码」                                                    |
-| `create-dir`         | 创建目录：摘要 = **路径**；展开 = 中文确认行（`已创建了目录 · <path>`，**不透传英文工具名**），无参数区                                                            |
-| `batch`              | 子行 chevron 可见（展开态旋转 + accent）；子行展开**只做 12px 缩进**、内容块自带表面；**嵌套卡不再重复 header**（embedded）；无横向溢出                            |
-| `bash-running`       | 执行中显示「运行中，等待输出…」+ 闪烁光标；命令仍完整显示                                                                                                          |
-| `bash-live`          | **单条 bash 真·实时输出**（网关 `tool_progress` 单元素通道 → `_batchProgress`）：自动贴底 + 运行中块光标 + 不展示入参                                              |
-| `batch-live`         | 子行实时输出（`_batchProgress.partialOutput`）自动贴底 + `data-terminal-running="true"`                                                                            |
-| 页面                 | 各类卡片容器与文档均无横向溢出                                                                                                                                     |
+| 用例                 | 说明                                                                                                                                                                              |
+| -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `bash`               | **终端观感**（`$` 提示符 + 命令 + 同底色输出 + 运行中块光标）；展开体不叠面板；多行命令完整 `pre-wrap`；入参区不渲染；复制悬停显示；无横向溢出                                    |
+| `edit`               | **默认展开**（不点击即可见变更）；文件卡头 = 图标 + 目录 + 文件名 + `+N`（成功色）；变更行自带底色且**无列头 / 无逐行描边**；**diff 带语法高亮**；入参区不渲染                    |
+| `patch`              | unified diff：hunk 折叠为「⋯ 第 N 行起 / ⋯ N 行未变更」（不再铺原始 `@@`）；**逐行语法高亮**；入参区不渲染                                                                        |
+| `write`              | 新建文件（`before=''`）：**全量新增**（无删除行 / 无幽灵 context 行）+ `+N` 统计 + 语法高亮；入参区不渲染                                                                         |
+| `split-diff`         | split（并排）视图：**左右两侧都带语法高亮**（`span.hljs-*` 两侧均可命中）                                                                                                         |
+| `desktop-ack`        | 桌面控制确认型动作（长选择器）：标题 = **桌面控制**、摘要 = 动作 + 目标；**不再渲染 `{ok:true}` 字段表**；375 下长选择器截断且不横向溢出                                          |
+| `desktop-data`       | 浏览器自动化读取型动作（status）：标题 = **浏览器自动化**、摘要 = 读取运行状态；展开 = **状态行专用视图**（已启动 / `enabled=true`），不再是通用字段表                            |
+| `desktop-console`    | 浏览器自动化控制台：消息按 level 着色、页面错误独立行、截断提示可见；长消息换行且不横向溢出                                                                                       |
+| `lsp-diagnostics`    | LSP 诊断：单行摘要（位置 + `N 个文件 · M 个问题`）+ chevron；**展开可见诊断**（严重度 / 位置 / 来源），不重复参数区；长消息不横向溢出                                             |
+| `lsp-references`     | LSP 引用：展开为**逐行位置列表**（相对路径 + 行:列）、公共目录前缀徽标；长路径不横向溢出                                                                                          |
+| `web-search`         | `web_search`（agent-core 内置）：纯文本结果解析为**搜索结果卡**（标题 / URL / 摘要），标题为「已搜索了网络」；长 URL 不横向溢出                                                   |
+| `mcp-lsp-refs`       | 虚拟 LSP MCP（`mcp__lsp__find_references`）：与内置 `lsp_*` 同观感——**单行 pill**（位置 + `N 个引用`）+ 展开位置列表；长路径不横向溢出                                            |
+| `session-list`       | `session_list` 的 **Markdown 表格**还原为会话卡（会话名 / 消息数 / 最后活动 / 状态），不再铺原始管道符文本；不横向溢出                                                            |
+| `ast-grep`           | `ast_grep_search` 的文本结果还原为**匹配列表**（相对路径 + 行:列 + 代码片段 + 公共目录前缀）；片段横向滚动限制在内部，不撑破卡片                                                  |
+| `lsp-call-hierarchy` | `lsp_call_hierarchy` 的文本结果还原为**符号 + ↑调用方 / ↓被调用**两组列表（可点击位置）；不再铺原始段落标题；不横向溢出                                                           |
+| `read`               | 查看文件：**折叠**摘要 = 路径 + `:起-止` 行区间；**展开**只有预览 meta 一处路径（可点击预览 + `起–止 / 总行数 行` + 语法高亮行号内容），摘要不再重复路径，无参数区                |
+| `ask`                | 提问（askuserquestion）：摘要 = `已向用户提问（N 题）`；展开 = 问答对（问题 + 答案 chip），**无分区标签**                                                                         |
+| `read-long`          | 长文件 read：默认只渲染 **300 行**（DOM 上限）+ 「显示全部（N 行）」入口；点击放开全部、可再收起                                                                                  |
+| `list-dir`           | 列举目录：摘要 = **路径 + 条目数**；展开 = 树形预览（目录 `▾` + 计数、文件 `·`），**无参数区**                                                                                    |
+| `list-dir-stored`    | 刷新后的 **JSON 字符串形态**同样还原成目录树（存储层序列化不能把结构化预览降级成 JSON 文本）                                                                                      |
+| `dir-read`           | read 命中目录：摘要不带行区间；展开 = **目录清单**（路径 + `N 项` + 目录/文件行），不是「文件 N 行 + 行号代码」                                                                   |
+| `create-dir`         | 创建目录：摘要 = **路径**；展开 = 中文确认行（`已创建了目录 · <path>`，**不透传英文工具名**），无参数区                                                                           |
+| `batch`              | 子行 chevron 可见（展开态旋转 + accent）；子行展开**只做 12px 缩进**、内容块自带表面；**嵌套卡不再重复 header**（embedded）；无横向溢出                                           |
+| `bash-running`       | 执行中显示「运行中，等待输出…」+ 闪烁光标；命令仍完整显示                                                                                                                         |
+| `bash-ssh`           | **真实 `BashExecutionResult` 形态**（`output` 末尾带 `<bash_metadata>`）：卡片内看不到 XML 标签与 `[ssh] executed on` 原文；独立一行显示「远程执行 root@host:port」；真实输出保留 |
+| `bash-timeout`       | 超时：英文模板（`bash tool terminated command after exceeding timeout …`）转成底部中文提示条「命令执行超过 N ms 超时上限，已终止」；正文不含 XML 标签                             |
+| `bash-live`          | **单条 bash 真·实时输出**（网关 `tool_progress` 单元素通道 → `_batchProgress`）：自动贴底 + 运行中块光标 + 不展示入参                                                             |
+| `batch-live`         | 子行实时输出（`_batchProgress.partialOutput`）自动贴底 + `data-terminal-running="true"`                                                                                           |
+| 页面                 | 各类卡片容器与文档均无横向溢出                                                                                                                                                    |
 
 ### 运行
 
@@ -849,3 +964,85 @@ NODE_PATH=packages/browser-automation/node_modules \
 - **横向几何只有真实布局能给**：卡片是不是「860 上限 + 居中」、与邻居卡片有没有对齐，
   靠内联样式的字符串断言不出来（写了 `maxWidth` 不等于实际就这么宽，父链的 padding /
   `width: 100%` 都参与计算），只能量 `getBoundingClientRect()`。
+
+## 聊天会话切换内存回归（`verify-chat-session-retention.ts`）
+
+在 **Web 生产构建**上，用 Chromium 切换 6 个含工具输出的会话（每份恢复快照约 2 MiB）。
+首次遍历后重复切换 8 轮，每次采样都等请求空闲并显式执行 GC；第 2、4、8 轮测得的堆用量
+相对第 1 轮不得增长超过 8 MiB。测的是回收后 JS 堆，不是 Chromium 进程的系统内存占用。
+
+脚本还会暂缓网关响应，确认缓存命中时先显示历史和同步提示，未命中时显示加载骨架；
+不需要真实网关或用户数据。必须用生产构建复跑，不能用开发服务器或 jsdom 代替：
+测试要保留应用打包后的回调作用域和真实的垃圾回收行为。
+
+```bash
+# 在 apps/web 构建并启动预览，默认端口 43178
+bun run build --outDir ../../temp/chat-retention-check
+bun run preview --host 127.0.0.1 --port 43178 --strictPort --outDir ../../temp/chat-retention-check
+
+# 另开终端，在仓库根目录执行（换端口时设置 CHAT_RETENTION_ORIGIN）
+NODE_PATH=packages/browser-automation/node_modules \
+  bun apps/web/harness/verify-chat-session-retention.ts
+```
+
+## 提示词优化面板三视口验收（`composer-optimize`）
+
+对应 `src/components/chat/composer/ChatComposerOptimize.tsx`（输入框上方的「提示词优化建议」
+面板）。夹具按网关 `PromptOptimizerImpl` 的真实产物构造：3 个候选，每个 `text` 是**完整
+提示词**，其中两个还是 LangGPT 结构（`## Role` / `## Constraints` / `## Workflow`）。
+
+覆盖项（375 / 768 / 1280 三视口）：
+
+| 项           | 说明                                                                                   |
+| ------------ | -------------------------------------------------------------------------------------- |
+| 面板高度受控 | 面板高度 ≤ `min(62vh, 560px)`，且不被宿主上沿裁切                                      |
+| 原文对照     | `[data-optimize-original]` 存在（含字数），这是「优化器改了什么」的唯一基准            |
+| 正文可滚动   | `[data-optimize-candidate-body]` 的 `overflow-y: auto`，且高度 ≤ 420（被 flex 压缩住） |
+| 标题已渲染   | 正文内不残留裸 `##`，且 `[data-optimize-section-heading]` 数量 > 0                     |
+| 评分可见     | 模型给了 `score` 就显示在候选 tab 上                                                   |
+| 候选 tab     | 三个候选各有 tab，同一时刻只有一个 `data-active="true"`                                |
+| 无横向溢出   | 宿主 `scrollWidth ≤ clientWidth`                                                       |
+
+### 评估结果场景（`?scenario=evaluate`）
+
+同一个页面用查询串切到第二个场景：候选已评估完成（`evaluateHasResult: true`），
+靠 `ChatComposerEvaluate` 渲染评分 / 维度 / 补丁计划。这组断言要守的是**评估闭环能不能落地**：
+
+| 项             | 说明                                                                             |
+| -------------- | -------------------------------------------------------------------------------- |
+| 面板无隐藏溢出 | 面板自身 `scrollHeight - clientHeight ≤ 1`（它是 `overflow: hidden` 的封顶容器） |
+| 候选正文让位   | 评估接管后 `[data-optimize-candidate-body]` 数量为 0                             |
+| 评估正文可滚动 | `[data-optimize-evaluate-body]` 的 `overflow-y: auto`，且可视高 ≥ 200            |
+| 应用修复可达   | 滚到底后「应用修复到输入框」完整落在面板内（`clipped ≤ 1`）                      |
+| 返回候选入口   | `[data-optimize-exit-evaluate]` 存在（接管后唯一的回去路径）                     |
+| 评估入口未丢失 | footer 按钮降级为「重新评估」而不是消失                                          |
+
+### 为什么评估场景单独占一组“断言
+
+`ChatComposerEvaluate` 有 4 项维度 + 建议列表 + 至多若干补丁卡，实测高 **771px**；
+而它与候选正文原本被并排塞进同一个 `maxHeight: min(62vh, 560px)` 的容器。实测后果：
+
+- 候选正文被压成 **16px**（只剩一行，内容实际 377px）；
+- 「应用修复到输入框」被挤出面板 **156~204px**，被 `overflow: hidden` 静默裁掉 —— 用户点不到，
+  整条评估链路（评分→建议→应用补丁）在最后一步断掉。
+
+修法是“互斥接管”：拿到结果后评估面板占据正文滚动区，候选正文让位（tab 切候选即退出评估）。
+这组断言就是防止有人再把它俩摆回并排。
+
+### 运行
+
+```bash
+# 同样需要 Vite dev server 已在 127.0.0.1:5173 运行
+NODE_PATH=packages/browser-automation/node_modules \
+  bun apps/web/harness/verify-composer-optimize.ts
+```
+
+### 为什么需要它
+
+改动前的实测数据（本 harness 的基线）：**面板高 1123px、宿主只有 520px**，前两个候选整段
+被挤出可视区，用户只看得到最后一个 —— 而 `originalPrompt` / `score` 两个字段在界面上根本
+没被用到，等于「有数据但没有对照基准」。这类问题 jsdom 测不出来：它不做布局，
+`getBoundingClientRect` 与 `scrollHeight` 恒为 0。
+
+关键一步是把「三个候选平铺」换成 **tab 切换**：面板高度从此与候选数量解耦，这也是
+`min(62vh, 560px)` 上限能真正生效的前提。

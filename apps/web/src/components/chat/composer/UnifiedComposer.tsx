@@ -654,6 +654,9 @@ export function UnifiedComposer(props: UnifiedComposerProps) {
           setComposerMenu((prev) => (prev ? { ...prev, selectedIndex: index } : prev))
         }
         onToggleVoice={() => setShowVoice((v) => !v)}
+        // 面板内的 × 用「置 false」而不是 toggle：收起面板必须是幂等动作，
+        // 否则一旦宿主状态与渲染不同步（或同帧内触发两次），关闭会变成重新打开。
+        onCloseVoice={() => setShowVoice(false)}
         onVoiceTranscript={(text) => {
           setInput((prev) => (prev.trim() ? `${prev.trimEnd()}\n${text}` : text));
           setShowVoice(false);

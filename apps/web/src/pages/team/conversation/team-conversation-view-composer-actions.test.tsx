@@ -188,4 +188,53 @@ describe('useTeamConversationViewRetryActions — 回退反馈', () => {
     expect(state.setStreamError).toHaveBeenCalledWith(expect.stringContaining('回退失败'));
     expect(screen.queryByText('已回退到所选消息，后续内容已清除')).toBeNull();
   });
+
+  it('空操作回执（applied:false）改用警示文案，且不宣称已清除', async () => {
+    // 网关定位不到目标消息时返回 applied:false（一条都没删）。此时提示
+    // 「后续内容已清除」会让用户以为旧回合没了，随后出现的重复回答无从解释。
+    stubTruncateFetch(200, {
+      messages: [],
+      rollback: {
+        sessionId: SESSION_ID,
+        cutoffMessageId: 'm-user',
+        cutoffTimeMs: 0,
+        tombstoneAtMs: 0,
+        removedMessageIds: [],
+        invalidatedClientRequestIds: [],
+        affectedSessionIds: [SESSION_ID],
+        applied: false,
+      },
+    });
+    const onOpenChangesPanel = vi.fn();
+    const dispatchTeamText = vi.fn(async () => true);
+    const state = makeState();
+
+    render(<ToastContainer />);
+    const { result } = renderHook(() =>
+      useTeamConversationViewRetryActions({
+        composerEnabled: true,
+        dispatchTeamText,
+        gatewayUrl: 'https://gw.test',
+        onOpenChangesPanel,
+        sessionId: SESSION_ID,
+        state,
+        token: 'tok-1',
+      }),
+    );
+
+    act(() => {
+      result.current.setRetryPrompt({ messageId: 'm-user', text: '重试文本' });
+    });
+
+    await act(async () => {
+      result.current.handleRetryCurrent();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(dispatchTeamText).toHaveBeenCalledWith('重试文本', undefined);
+    expect(screen.getByText('没有可回退的内容，旧回复仍保留')).toBeTruthy();
+    expect(screen.queryByText('已回退到所选消息，后续内容已清除')).toBeNull();
+    expect(screen.queryByRole('button', { name: '查看变更快照' })).toBeNull();
+  });
 });

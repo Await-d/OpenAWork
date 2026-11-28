@@ -311,7 +311,11 @@ export async function trySessionMemoryCompaction(input: {
       omittedMessages,
       recentMessagesKept: messagesToKeep.length,
     }),
-    lastCompactionLlmSummary: summary,
+    // 会话记忆压缩是抽取式的（不是 LLM 九段摘要）。把它写进
+    // `lastCompactionLlmSummary` 会让下一次 LLM 压缩以流水账为锚点续写，
+    // 多轮之后「当前工作 / 下一步」被逐次稀释。改用独立键记录摘要正文，
+    // 保留上一份真正的 LLM 摘要作为锚点。
+    lastCompactionDerivedSummary: summary,
     lastCompactionSource: 'session_memory',
     consecutiveCompactionFailures: 0,
   };

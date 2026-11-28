@@ -189,3 +189,56 @@ describe('SubagentNoticeRow', () => {
     expect(container.innerHTML).toContain('pre-wrap');
   });
 });
+
+describe('SubagentNoticeRow · 截断提示', () => {
+  const TRUNCATED_NOTICE = buildNotice({
+    text: '正文前段',
+    truncated: { sessionId: 'child-truncated' },
+  });
+
+  it('渲染结构化截断提示，而不是把网关的方括号标记当正文', () => {
+    const { container } = render(
+      <SubagentNoticeRow notice={TRUNCATED_NOTICE} onOpenChild={() => undefined} />,
+    );
+    const truncation = container.querySelector('[data-component="subagent-truncation"]');
+
+    expect(truncation).not.toBeNull();
+    expect(truncation?.textContent).toContain('内容过长，已截断');
+    // 正文本身不再出现网关标记（裸 UUID / 方括号）。
+    expect(container.textContent).not.toContain('sessionID:');
+    expect(container.textContent).not.toContain('[子代理完成通知过长');
+  });
+
+  it('点击「查看完整内容」回传截断标记里的子会话 id', () => {
+    const onOpenChild = vi.fn();
+    render(<SubagentNoticeRow notice={TRUNCATED_NOTICE} onOpenChild={onOpenChild} />);
+
+    fireEvent.click(screen.getByText('查看完整内容 →'));
+
+    expect(onOpenChild).toHaveBeenCalledWith('child-truncated');
+  });
+
+  it('未传 onOpenChild 时只展示提示文案（不渲染无效操作）', () => {
+    const { container } = render(<SubagentNoticeRow notice={TRUNCATED_NOTICE} />);
+    const truncation = container.querySelector('[data-component="subagent-truncation"]');
+
+    expect(truncation?.textContent).toContain('内容过长，已截断');
+    expect(truncation?.querySelector('button')).toBeNull();
+  });
+
+  it('截断提示不嵌在标题按钮内（a11y：button 内不允许 button）', () => {
+    const { container } = render(
+      <SubagentNoticeRow notice={TRUNCATED_NOTICE} onOpenChild={() => undefined} />,
+    );
+    const heading = container.querySelector('button[data-subagent-notice-heading="true"]');
+
+    expect(heading?.querySelector('[data-component="subagent-truncation"]')).toBeNull();
+    expect(heading?.querySelector('button')).toBeNull();
+  });
+
+  it('未截断的通知不渲染提示条', () => {
+    const { container } = render(<SubagentNoticeRow notice={buildNotice()} />);
+
+    expect(container.querySelector('[data-component="subagent-truncation"]')).toBeNull();
+  });
+});

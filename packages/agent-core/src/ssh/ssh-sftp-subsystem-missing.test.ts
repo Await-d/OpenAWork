@@ -145,4 +145,51 @@ describe('SSHConnectionManagerImpl SFTP 子系统缺失', () => {
     expect(error).not.toBeInstanceOf(SshSftpUnavailableError);
     expect((error as Error).message).toBe('some unrelated sftp failure');
   });
+
+  /** 用同一条连接跑一次 listFiles，只取它 reject 出来的错误。 */
+  async function listError(sftpError: Error): Promise<unknown> {
+    const factory = (): Promise<unknown> =>
+      Promise.resolve(makeClient('c1', () => sftpError).client);
+    const mgr = new SSHConnectionManagerImpl({ clientFactory: factory as never });
+    mgr.addConnection(conn('c1'));
+    await mgr.connect('c1');
+    return mgr.listFiles('c1', '/tmp').then(
+      () => null,
+      (err: unknown) => err,
+    );
+  }
+
+  /**
+   * 回归（2026-11-27 线上排障）：远端 sshd 已配置 `Subsystem sftp`，但指向的
+   * sftp-server 路径不存在 / 不可执行时，OpenSSH 在 exec 阶段以 127 退出通道，
+   * ssh2 转成 `Received exit code 127 while establishing SFTP session`。
+   * 这与「subsystem 请求被拒」是同一根因的第二种形态，此前未归一 → `/ssh/files` 500。
+   */
+  it('把 "Received exit code 127 while establishing SFTP session" 归一成同一错误', async () => {
+    const error = await listError(
+      Object.assign(new Error('Received exit code 127 while establishing SFTP session'), {
+        code: 127,
+      }),
+    );
+    expect(error).toBeInstanceOf(SshSftpUnavailableError);
+    // 成因必须区分开：127 = 配了但 sftp-server 起不来，排障方向与「没配」不同。
+    expect((error as SshSftpUnavailableError).reason).toBe('server-start-failed');
+  });
+
+  it('不把 signal 终止 / 普通 exec 127 误判成 SFTP 能力缺失', async () => {
+    // sftp-server 被信号杀死可能是瞬时故障（OOM / 被 kill），不像 126/127 那样
+    // 确定是配置问题，误归一会让用户去改一份没问题的 sshd 配置。
+    const signaled = await listError(
+      Object.assign(new Error('Received signal SIGKILL while establishing SFTP session'), {
+        signal: 'SIGKILL',
+      }),
+    );
+    expect(signaled).not.toBeInstanceOf(SshSftpUnavailableError);
+
+    // 普通 exec 通道的 127 = 远端命令不存在，与 sshd 配置无关。
+    const execNotFound = await listError(
+      Object.assign(new Error('bash: nope: command not found'), { code: 127 }),
+    );
+    expect(execNotFound).not.toBeInstanceOf(SshSftpUnavailableError);
+  });
 });

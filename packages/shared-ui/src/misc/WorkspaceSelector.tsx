@@ -1,5 +1,6 @@
 import { color } from '../tokens.js';
-import React, { useState } from 'react';
+import type React from 'react';
+import { useState } from 'react';
 import { isImeComposingKeyboardEvent } from '../utils/ime-composition.js';
 
 export interface WorkspaceSelectorProps {

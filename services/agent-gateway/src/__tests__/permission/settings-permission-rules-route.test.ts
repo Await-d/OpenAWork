@@ -231,4 +231,82 @@ describe('settings permission-rules route', () => {
       await app.close();
     }
   });
+
+  it('GET / PUT 接受显式 workspaceRoot 并回报实际生效的根', async () => {
+    const app = await buildApp();
+    try {
+      const getResponse = await app.inject({
+        method: 'GET',
+        url: `/settings/permission-rules?workspaceRoot=${encodeURIComponent(TEST_WORKSPACE)}`,
+      });
+      expect(getResponse.statusCode).toBe(200);
+      expect((JSON.parse(getResponse.body) as { workspaceRoot: string }).workspaceRoot).toBe(
+        TEST_WORKSPACE,
+      );
+
+      const putResponse = await app.inject({
+        method: 'PUT',
+        url: '/settings/permission-rules',
+        payload: {
+          rules: [{ permission: 'bash', pattern: 'bun *', action: 'allow' }],
+          workspaceRoot: TEST_WORKSPACE,
+        },
+      });
+      expect(putResponse.statusCode).toBe(200);
+      expect(readPermissionFile()['rules']).toEqual([
+        { permission: 'bash', pattern: 'bun *', action: 'allow' },
+      ]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('显式 workspaceRoot 不在允许列表内时报 400，而不是静默写回默认根', async () => {
+    const app = await buildApp();
+    try {
+      const response = await app.inject({
+        method: 'PUT',
+        url: '/settings/permission-rules',
+        payload: {
+          rules: [],
+          workspaceRoot: join(TEST_WORKSPACE, 'not-a-configured-root'),
+        },
+      });
+
+      expect(response.statusCode).toBe(400);
+      // 默认根的配置文件不得被这次非法请求改写（beforeEach 写入的是 `{}`）。
+      expect(readPermissionFile()['rules']).toBeUndefined();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('GET 的非法 workspaceRoot 回退默认根并标记，不报 400（否则规则面板会整页空掉）', async () => {
+    writePermissionFile({
+      rules: [{ permission: 'bash', pattern: 'ls *', action: 'allow' }],
+    });
+
+    const app = await buildApp();
+    try {
+      const response = await app.inject({
+        method: 'GET',
+        url: `/settings/permission-rules?workspaceRoot=${encodeURIComponent(
+          join(TEST_WORKSPACE, 'not-a-configured-root'),
+        )}`,
+      });
+
+      expect(response.statusCode).toBe(200);
+      const body = JSON.parse(response.body) as {
+        rules: unknown[];
+        workspaceRoot: string;
+        workspaceRootFallback: boolean;
+      };
+      // 面板仍有内容可显示（默认根的规则），并明确标记「这不是你传的那个根」。
+      expect(body.workspaceRoot).toBe(TEST_WORKSPACE);
+      expect(body.workspaceRootFallback).toBe(true);
+      expect(body.rules).toEqual([{ permission: 'bash', pattern: 'ls *', action: 'allow' }]);
+    } finally {
+      await app.close();
+    }
+  });
 });

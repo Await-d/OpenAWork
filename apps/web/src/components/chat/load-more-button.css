@@ -1,0 +1,92 @@
+/*
+ * 「加载更多」次级动作：贴左、单行、描边。
+ *
+ * `align-self: flex-start` 是本文件的重点：调用点几乎都是 flex 列容器
+ * （右栏面板、对话内容列、后台任务面板），flex 项默认 `stretch` 会把按钮
+ * 拉成一条与列表项等宽的实心块——既像输入框，也在宽对话列里变成一条长条。
+ */
+.load-more-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: var(--spacing-1);
+  align-self: flex-start;
+  min-width: 0;
+  max-width: 100%;
+  padding: var(--spacing-1) var(--spacing-2);
+  /*
+   * 描边取 --border-strong（而不是 --border-emphasis）：后者在深色主题下只有 0.13
+   * 的 alpha，静止态几乎看不见轮廓，按钮会退化成一段纯文字。填充取 --bg-hover 的
+   * 半透明——比旧的实心 --bg-overlay 轻，但仍能表达「这是一个可点的块」。
+   */
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: color-mix(in oklch, var(--bg-hover) 55%, transparent);
+  color: var(--fg-muted);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.45;
+  cursor: pointer;
+  transition:
+    background-color 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease;
+}
+
+.load-more-button:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+  color: var(--fg-default);
+}
+
+.load-more-button:active {
+  background: var(--bg-active);
+}
+
+.load-more-button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 4px var(--accent-subtle);
+}
+
+/*
+ * 图标与剩余量固定不收缩，只有动作名允许被省略号截断：容器再窄也先保住
+ * 「还剩多少个」这条信息（它决定了用户还要点几次）。
+ */
+.load-more-button__icon {
+  display: inline-flex;
+  flex: none;
+  width: 12px;
+  height: 12px;
+  opacity: 0.7;
+}
+
+.load-more-button__label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.load-more-button__count {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  /* 与动作名再拉开一档（加上父级 gap 共 8px）：动作名被省略号截断时不会糊到徽标上。 */
+  margin-inline-start: var(--spacing-1);
+  padding: 0 var(--spacing-1);
+  border-radius: var(--radius-pill);
+  background: color-mix(in oklch, var(--fg-muted) 14%, transparent);
+  color: var(--fg-subtle);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .load-more-button {
+    transition: none;
+  }
+}

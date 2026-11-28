@@ -15,7 +15,7 @@ import { useAuthStore } from '../store/auth';
 import { useGatewayClient } from '../hooks/useGatewayClient';
 import { useAuthErrorHandler } from '../hooks/use-auth-error-handler';
 import { useKeyboardHeight } from '../hooks/useKeyboardHeight';
-import { createSessionsClient } from '@openAwork/web-client';
+import { createSessionsClient, isNoopRollbackReceipt } from '@openAwork/web-client';
 import { validateImageGenerationSize } from '@openAwork/shared';
 import type { DialogueMode, InputImageContent } from '@openAwork/shared';
 import {
@@ -515,14 +515,17 @@ export function ChatScreen({ sessionId }: ChatScreenProps) {
         // 不得静默降级：无凭据时截断会被跳过，若继续重发就会产生重复回答。
         throw new Error('缺少登录凭据，无法回退消息。');
       }
-      const { messages: remaining } = await createSessionsClient(gatewayUrl).truncateMessages(
-        accessToken,
-        sessionId,
-        messageId,
-        { inclusive: true },
-      );
+      const { messages: remaining, rollback } = await createSessionsClient(
+        gatewayUrl,
+      ).truncateMessages(accessToken, sessionId, messageId, { inclusive: true });
       setMessages(normalizeMobileChatMessages(remaining));
-      setRollbackNotice('已回退到所选消息，后续内容已清除');
+      // 回执为空操作时一条都没删：不能宣称「后续内容已清除」，否则旧回复仍在而
+      // 用户会以为它已被回退（重发后看到重复回答也无从解释）。
+      setRollbackNotice(
+        isNoopRollbackReceipt(rollback)
+          ? '没有可回退的内容，旧回复仍保留'
+          : '已回退到所选消息，后续内容已清除',
+      );
     },
     [accessToken, gatewayUrl, sessionId, setMessages],
   );

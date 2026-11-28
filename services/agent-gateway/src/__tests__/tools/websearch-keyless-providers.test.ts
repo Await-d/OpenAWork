@@ -1,11 +1,12 @@
 /**
- * 免密钥中文引擎（baidu / sogou）回归。
+ * 免密钥引擎（baidu / sogou / startpage / duckduckgo）回归。
  *
- * `open_websearch` MCP 的 `search` 默认已被收口，其免密钥中文引擎能力迁到原生
+ * `open_websearch` MCP 的 `search` 默认已被收口，其免密钥引擎能力迁到原生
  * `websearch` 的 provider 插槽上（实现复用 `open-websearch` 包）。本文件断言：
  *   - `tool-aliases` 模块加载时确实完成了注册（插槽非空）；
- *   - baidu / sogou 会以正确的 engine 调到底层服务；
- *   - 输出格式与 agent-core 的 `formatResults` 一致（Merge 模式依赖该格式解析）。
+ *   - baidu / sogou / duckduckgo 会以正确的 engine 调到底层服务；
+ *   - 输出格式与 agent-core 的 `formatResults` 一致（Merge 模式依赖该格式解析）；
+ *   - 引擎自身失败不得静默成「没有结果」。
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -18,7 +19,10 @@ vi.mock('../../mcp/open-websearch-services.js', () => ({
 
 import { createWebsearchTool } from '../../tools/tool-aliases.js';
 
-function engineResponse(engine: 'bing' | 'baidu' | 'sogou' | 'startpage', title: string) {
+function engineResponse(
+  engine: 'bing' | 'baidu' | 'sogou' | 'startpage' | 'duckduckgo',
+  title: string,
+) {
   return {
     query: 'q',
     engines: [engine],
@@ -170,6 +174,42 @@ describe('websearch 免密钥中文引擎', () => {
       if (savedKey === undefined) delete process.env['BING_API_KEY'];
       else process.env['BING_API_KEY'] = savedKey;
     }
+  });
+
+  it('provider: duckduckgo 走网关注册的真搜索引擎，而不是内置 Instant Answer', async () => {
+    searchExecuteMock.mockResolvedValue(engineResponse('duckduckgo', 'DDG 网页结果'));
+    const tool = createWebsearchTool();
+
+    const out = await tool.execute!(
+      { query: 'HttpClient.Timeout', provider: 'duckduckgo', maxResults: 6 },
+      new AbortController().signal,
+    );
+
+    expect(searchExecuteMock).toHaveBeenCalledWith({
+      engines: ['duckduckgo'],
+      limit: 6,
+      query: 'HttpClient.Timeout',
+      searchMode: 'request',
+    });
+    expect(out).toContain('DDG 网页结果');
+    expect(out).toContain('https://example.com/duckduckgo');
+  });
+
+  it('引擎自身失败时抛可诊断错误，不伪装成「没有结果」', async () => {
+    searchExecuteMock.mockResolvedValue({
+      query: 'q',
+      engines: ['duckduckgo'],
+      results: [],
+      totalResults: 0,
+      partialFailures: [
+        { code: 'engine_error', engine: 'duckduckgo', message: 'upstream returned 503' },
+      ],
+    });
+    const tool = createWebsearchTool();
+
+    await expect(
+      tool.execute!({ query: 'q', provider: 'duckduckgo' }, new AbortController().signal),
+    ).rejects.toThrow(/duckduckgo 引擎执行失败.*engine_error.*503/);
   });
 
   it('maxResults 会转成 limit 并截断输出条数', async () => {

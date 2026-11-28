@@ -190,6 +190,24 @@ describe('SubAgentRunList 停止按钮', () => {
   });
 });
 
+describe('SubAgentRunList 顶部让位', () => {
+  it('容器从固定提问条下方起算，不与之重叠', () => {
+    const { container } = render(
+      <SubAgentRunList
+        items={[makeItem({ sessionId: 's-1', status: 'running', title: '运行中任务' })]}
+        selectedSessionId={null}
+        onSelectSession={vi.fn()}
+      />,
+    );
+
+    const section = container.querySelector('section');
+    // 固定提问条是 `left:0 right:0` + z-index 19 的顶部浮层，本列表 z-index 只有 10。
+    // 写死 `top: 0` 会让表头（连同折叠按钮）被整块压住，且用户点不到。
+    // 高度必须从 CSS 变量读：`34px` 在两处各写一遍迟早漂移。
+    expect(section?.style.top).toBe('var(--chat-pinned-question-height, 34px)');
+  });
+});
+
 describe('SubAgentRunList 折叠', () => {
   it('默认展开：开关标记 aria-expanded=true，卡片列表可见', () => {
     render(

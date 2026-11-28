@@ -232,6 +232,72 @@ describe('GET /workspace/file — SSH 远程预览', () => {
     }
   });
 
+  it('SSH 会话 + 本地 workspaceRoot 时回退本地读取，不触碰远端 SFTP', async () => {
+    // 回归（2026-11-27 排障 #8-#50）：前端对每个会话都下发 sessionId，若会话绑了
+    // SSH 而当前浏览根是本地工作区，旧实现会把本地绝对路径当远端路径去开 SFTP
+    // （远端 baseDir==='/' 时还能通过 isRemotePathWithinRoot），于是同一连接上
+    // /workspace/file 连撞 40+ 次 500。判据是「workspaceRoot 落在本地
+    // WORKSPACE_ROOTS 内 ⇒ local」，不能退化成「有 sessionId 就远端」。
+    seedSshSession(SSH_SESSION_ID, USER_ID);
+    // 受限模式下 projectRoot 进入工作区白名单靠的是当前用户的会话绑定。
+    dbModule.sqliteRun(
+      `INSERT INTO sessions (id, user_id, title, metadata_json, state_status)
+       VALUES (?, ?, 'local', ?, 'idle')`,
+      [SESSION_ID, USER_ID, JSON.stringify({ workingDirectory: projectRoot })],
+    );
+    const readFileBytes = registerSshService('connected');
+    const filePath = join(projectRoot, 'local-preview.txt');
+    writeFileSync(filePath, 'local contents', 'utf8');
+
+    const app = await buildApp();
+    try {
+      const response = await app.inject({
+        method: 'GET',
+        url:
+          `/workspace/file?path=${encodeURIComponent(filePath)}` +
+          `&sessionId=${encodeURIComponent(SSH_SESSION_ID)}` +
+          `&workspaceRoot=${encodeURIComponent(projectRoot)}`,
+        headers: { authorization: bearer(app) },
+      });
+
+      expect(response.statusCode).toBe(200);
+      expect(response.json()).toEqual({
+        path: filePath,
+        content: 'local contents',
+        truncated: false,
+      });
+      expect(readFileBytes).not.toHaveBeenCalled();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('SSH 会话未带 workspaceRoot 时仍走远端（判据不得退化成按会话一刀切）', async () => {
+    seedSshSession(SSH_SESSION_ID, USER_ID);
+    const readFileBytes = registerSshService('connected');
+
+    const app = await buildApp();
+    try {
+      const response = await app.inject({
+        method: 'GET',
+        url:
+          `/workspace/file?path=${encodeURIComponent('src/app.ts')}` +
+          `&sessionId=${encodeURIComponent(SSH_SESSION_ID)}`,
+        headers: { authorization: bearer(app) },
+      });
+
+      expect(response.statusCode).toBe(200);
+      expect(response.json()).toEqual({
+        path: '/home/dev/remote-project/src/app.ts',
+        content: 'remote file contents',
+        truncated: false,
+      });
+      expect(readFileBytes).toHaveBeenCalledTimes(1);
+    } finally {
+      await app.close();
+    }
+  });
+
   it('SSH 预览并发饱和时返回中文 429 与 Retry-After', async () => {
     seedSshSession(SSH_SESSION_ID, USER_ID);
     registerSshService('connected');

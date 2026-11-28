@@ -35,6 +35,25 @@ import { logGatewayWarn } from '../infra/gateway-logger.js';
 
 const RUNTIME_REPLACE_STRATEGY = 'runtime_replace' as const;
 const SUMMARY_ONLY_STRATEGY = 'summary_only' as const;
+
+/**
+ * 上下文恢复后的强制续跑指令。
+ *
+ * 三条恢复路径（reactive 投影 / session memory / LLM 摘要）压缩完都必须带上它，
+ * 否则模型看到的最后一段是「一份已完成的进展摘要」，没有任何「继续执行」的要求，
+ * 最自然的续写就是再总结一遍然后 end_turn —— 现场表现就是「压缩完不干活，只总结」。
+ *
+ * 措辞上刻意**不提供**「或者向用户请求澄清」这类软出口：那等于给模型一个体面收尾的
+ * 许可，而这恰恰是本缺陷的成因。只在真的缺信息时才允许提问。
+ */
+const CONTEXT_RECOVERY_CONTINUATION_PROMPT = [
+  '[SYSTEM DIRECTIVE: OPENAWORK - CONTEXT RECOVERY]',
+  '',
+  'The conversation was compacted because it exceeded the model context window.',
+  'Resume the task that was in progress. Do not restate, recap, or summarise what has already been done.',
+  'If the next concrete step is clear, take it now with tools instead of describing it.',
+  'Only ask the user when a decision or missing information genuinely blocks progress — then ask exactly one focused question.',
+].join('\n');
 type CompactionCause = NonNullable<StreamCompactionChunk['cause']>;
 type CompactionStrategy = NonNullable<StreamCompactionChunk['strategy']>;
 
@@ -577,7 +596,12 @@ async function runOverflow(input: OverflowCompactionInput): Promise<OverflowComp
           },
           `reactive-${persisted.signature ?? Date.now()}`,
         );
-        return { triggered: true, recovered: true, metadataJson: persisted.metadataJson };
+        return {
+          triggered: true,
+          recovered: true,
+          metadataJson: persisted.metadataJson,
+          syntheticContinuationPrompt: CONTEXT_RECOVERY_CONTINUATION_PROMPT,
+        };
       } catch (error: unknown) {
         if (error instanceof Error && error.name === 'AbortError') throw error;
         input.signal.throwIfAborted();
@@ -611,7 +635,14 @@ async function runOverflow(input: OverflowCompactionInput): Promise<OverflowComp
         ? { targetRatio: input.route.autoCompactTargetRatio }
         : {}),
     });
-    return metadataJson ? { triggered: true, recovered: true, metadataJson } : null;
+    return metadataJson
+      ? {
+          triggered: true,
+          recovered: true,
+          metadataJson,
+          syntheticContinuationPrompt: CONTEXT_RECOVERY_CONTINUATION_PROMPT,
+        }
+      : null;
   };
 
   if (discoveredLimit && discoveredLimit.currentTokens > discoveredLimit.maxTokens) {
@@ -654,7 +685,12 @@ async function runOverflow(input: OverflowCompactionInput): Promise<OverflowComp
           `session-memory-${smResult.signature}`,
         );
       }
-      return { triggered: true, recovered: true, metadataJson: smResult.metadataJson };
+      return {
+        triggered: true,
+        recovered: true,
+        metadataJson: smResult.metadataJson,
+        syntheticContinuationPrompt: CONTEXT_RECOVERY_CONTINUATION_PROMPT,
+      };
     }
   } catch (error: unknown) {
     if (error instanceof Error && error.name === 'AbortError') throw error;
@@ -750,10 +786,7 @@ async function runOverflow(input: OverflowCompactionInput): Promise<OverflowComp
       metadataJson: compactionResult.metadataJson,
       ...(replayMessage
         ? {}
-        : {
-            syntheticContinuationPrompt:
-              'The conversation was compacted after a context overflow. Continue if you have clear next steps, or ask for clarification if additional user input is required.',
-          }),
+        : { syntheticContinuationPrompt: CONTEXT_RECOVERY_CONTINUATION_PROMPT }),
     };
   } catch (error: unknown) {
     if (error instanceof Error && error.name === 'AbortError') throw error;

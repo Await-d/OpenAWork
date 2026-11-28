@@ -13,6 +13,11 @@
  * 相对路径穿越 `node_modules` 同样被 bun 拒绝（绝对路径才放行，但那不可提交）。
  * 因此运行命令需指向该 workspace 的 node_modules —— 见下方 catch 分支与 README。
  */
+// 空导出让本文件成为模块：否则 tsc 会把同目录所有 verify-*.ts 放进同一全局作用域，
+// 报一堆 `Cannot redeclare block-scoped variable 'chromium' / 'URL' / 'failures'`，
+// 并让顶层 await 变成语法错误（同目录其余 verify 脚本都带这一行）。
+export {};
+
 let chromium: typeof import('playwright').chromium;
 try {
   ({ chromium } = await import('playwright'));
@@ -138,6 +143,60 @@ try {
     check(`[${width}] bash 悬停后复制按钮可见`, copyVisible);
     await bashCase.screenshot({
       path: `/tmp/opencode/tool-expansion${SHOT_SUFFIX}-${width}-bash.png`,
+    });
+
+    // ── SSH 远程：模型可见元信息不得漏进用户视图，但目标信息不能丢 ──────────
+    // 网关把 `<bash_metadata>` 拼在 `output` 末尾（含 `[ssh] executed on …`）。
+    // 它写给模型看，展示层必须剥掉；同时「跑在哪台机器上」要由卡片自己承担。
+    const sshCase = page.locator('[data-case="bash-ssh"]');
+    await ensureExpanded(sshCase.locator('.tool-call-block-header').first());
+    const sshText = (await sshCase.textContent()) ?? '';
+    check(
+      `[${width}] SSH 卡不显示 <bash_metadata> 标签`,
+      !sshText.includes('bash_metadata'),
+      sshText.slice(0, 160),
+    );
+    check(
+      `[${width}] SSH 卡不显示 [ssh] executed on 原文`,
+      !sshText.includes('[ssh]'),
+      sshText.slice(0, 160),
+    );
+    check(
+      `[${width}] SSH 卡保留真实命令输出`,
+      sshText.includes('== flush 后 =='),
+      sshText.slice(0, 160),
+    );
+    const remoteLine = await sshCase.locator('[data-tool-card-bash-remote]').textContent();
+    check(
+      `[${width}] SSH 卡显示远程目标`,
+      (remoteLine ?? '').includes('root@192.168.123.3:22'),
+      remoteLine ?? '(缺失)',
+    );
+    await sshCase.screenshot({
+      path: `/tmp/opencode/tool-expansion${SHOT_SUFFIX}-${width}-bash-ssh.png`,
+    });
+
+    // ── 超时：英文模板转中文提示条，正文不含 XML ────────────────────────────
+    const timeoutCase = page.locator('[data-case="bash-timeout"]');
+    await ensureExpanded(timeoutCase.locator('.tool-call-block-header').first());
+    const timeoutText = (await timeoutCase.textContent()) ?? '';
+    check(
+      `[${width}] 超时卡不显示 <bash_metadata> 标签`,
+      !timeoutText.includes('bash_metadata'),
+      timeoutText.slice(0, 160),
+    );
+    check(
+      `[${width}] 超时卡显示中文提示条`,
+      timeoutText.includes('超时上限'),
+      timeoutText.slice(0, 200),
+    );
+    check(
+      `[${width}] 超时卡提示不带英文模板原文`,
+      !timeoutText.includes('bash tool terminated command'),
+      timeoutText.slice(0, 200),
+    );
+    await timeoutCase.screenshot({
+      path: `/tmp/opencode/tool-expansion${SHOT_SUFFIX}-${width}-bash-timeout.png`,
     });
 
     // ── 文件编辑：默认展开（无需点击）→ 文件卡头 + diff 直接可见 ────────
@@ -802,11 +861,14 @@ try {
     const askCase = page.locator('[data-case="ask"]');
     const askSummary =
       (await askCase.locator('.tool-call-inline-summary').first().textContent()) ?? '';
+    // 已结算的提问必须区分「已回答」与「仍在等待」——本用例带 output，故是前者。
+    // 展示名同时要本地化：英文驼峰 `AskUserQuestion` 不得摊给用户。
     check(
-      `[${width}] 提问摘要 = 已向用户提问（N 题）`,
-      askSummary.includes('已向用户提问') && askSummary.includes('2 题'),
+      `[${width}] 提问摘要 = 用户已回答（N 题）`,
+      askSummary.includes('用户已回答') && askSummary.includes('2 题'),
       askSummary,
     );
+    check(`[${width}] 提问不暴露英文工具名`, !askSummary.includes('AskUserQuestion'), askSummary);
 
     await askCase.locator('.tool-call-inline').first().click();
     await askCase.locator('.question-answers').first().waitFor({ timeout: 5_000 });

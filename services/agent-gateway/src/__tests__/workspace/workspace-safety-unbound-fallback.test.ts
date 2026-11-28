@@ -273,3 +273,88 @@ describe('assertSessionWorkingDirectory unbound fallback', () => {
     ).toThrow(/Forbidden workspace path/);
   });
 });
+
+/**
+ * 回归（2026-11-27 线上排障 #4/#5）：`tool-sandbox.ts` 的 FILE_TOOLS 前置闸早于
+ * `normalizeWorkspaceManagedRawInput` 执行，若直接拿模型传入的**相对路径**去校验，
+ * `validateWorkspacePath` 会因「非绝对路径」返回 null → 判成 `forbidden-path`，
+ * 回报 `Forbidden workspace path: services/agent-gateway/src`——而同一个会话里
+ * `bash grep services/agent-gateway/src` 却能成功（bash 只校验 workdir）。
+ *
+ * 闸现在先用 `resolveSessionScopedInputPath` 解析成绝对路径再校验；下面三条锁住
+ * 「必须解析」「解析后可放行」「越界仍拒绝」。
+ */
+describe('FILE_TOOLS 前置闸的相对路径解析', () => {
+  beforeEach(() => {
+    platformMocks.platform = 'linux';
+    mocks.resolveGatewayDataDir.mockClear();
+    mocks.sqliteGet.mockReset();
+    mocks.resolveSessionWorkspacePath.mockClear();
+  });
+
+  it('原始相对路径直接校验必被判 forbidden（证明闸必须解析）', async () => {
+    mocks.sqliteGet.mockReturnValue({
+      metadata_json: '{}',
+      user_id: 'user-1',
+      role_layer: null,
+      team_parent_session_id: null,
+    });
+    mocks.resolveSessionWorkspacePath.mockReturnValue(null);
+
+    const { validateSessionWorkspacePath } = await import('../../workspace/workspace-safety.js');
+
+    expect(
+      validateSessionWorkspacePath({
+        path: 'services/agent-gateway/src',
+        sessionId: 'plain-chat-session',
+        access: 'read',
+      }),
+    ).toMatchObject({ ok: false, reason: 'forbidden-path' });
+  });
+
+  it('未绑定会话解析到默认工作区后可通过校验', async () => {
+    mocks.sqliteGet.mockReturnValue({
+      metadata_json: '{}',
+      user_id: 'user-1',
+      role_layer: null,
+      team_parent_session_id: null,
+    });
+    mocks.resolveSessionWorkspacePath.mockReturnValue(null);
+
+    const { resolveSessionScopedInputPath, validateSessionWorkspacePath } =
+      await import('../../workspace/workspace-safety.js');
+
+    const resolved = resolveSessionScopedInputPath(
+      'plain-chat-session',
+      'services/agent-gateway/src',
+    );
+    expect(resolved).toBe('/home/tester/Documents/OpenAWork/services/agent-gateway/src');
+    expect(
+      validateSessionWorkspacePath({
+        path: resolved ?? '',
+        sessionId: 'plain-chat-session',
+        access: 'read',
+      }),
+    ).toMatchObject({ ok: true });
+  });
+
+  it('已绑定会话解析到工作区下，越界（..）仍返回 null 交由闸拒绝', async () => {
+    mocks.sqliteGet.mockReturnValue({
+      metadata_json: JSON.stringify({ workingDirectory: '/workspace/project' }),
+      user_id: 'user-1',
+      role_layer: null,
+      team_parent_session_id: null,
+    });
+    mocks.resolveSessionWorkspacePath.mockReturnValue('/workspace/project');
+
+    const { resolveSessionScopedInputPath } = await import('../../workspace/workspace-safety.js');
+
+    expect(resolveSessionScopedInputPath('bound-session', 'temp/a.ts')).toBe(
+      '/workspace/project/temp/a.ts',
+    );
+    // 绝对路径不做任何改写（含越界绝对路径）——是否允许由后续校验判定。
+    expect(resolveSessionScopedInputPath('bound-session', '/etc/passwd')).toBe('/etc/passwd');
+    // 相对路径逃逸出工作区：解析失败 → 闸保留原文 → 校验按 forbidden 拒绝。
+    expect(resolveSessionScopedInputPath('bound-session', '../outside.ts')).toBeNull();
+  });
+});

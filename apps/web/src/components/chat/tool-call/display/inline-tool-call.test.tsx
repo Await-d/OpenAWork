@@ -159,3 +159,82 @@ describe('InlineToolCall', () => {
     expect(screen.getByTestId('inline-output-preview')).toBeTruthy();
   });
 });
+
+describe('InlineToolCall · 待办族只渲染一份清单', () => {
+  beforeEach(() => {
+    useDisplayPreferencesStore.setState({ toolCallsExpandedByDefault: false });
+  });
+
+  afterEach(() => {
+    cleanup();
+    useDisplayPreferencesStore.setState({ toolCallsExpandedByDefault: false });
+  });
+
+  const TODOS = [
+    { content: '梳理错位链路', status: 'completed', priority: 'high' },
+    { content: '补回归', status: 'in_progress', priority: 'medium' },
+  ];
+
+  it('输出带 metadata.todos 时只渲染一份清单，不铺参数区与输出区', () => {
+    const { container } = render(
+      <InlineToolCall
+        toolName="todowrite"
+        input={{ todos: TODOS }}
+        output={{ metadata: { todos: TODOS } }}
+        status="completed"
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button'));
+
+    // 同一批待办若同时走参数区与输出区，会渲染出两个清单面板 + 两个大写分区标签。
+    expect(container.querySelectorAll('.tool-call-todo-panel')).toHaveLength(1);
+    expect(container.querySelectorAll('.tool-call-inline-section-label')).toHaveLength(0);
+    expect(screen.queryByTestId('inline-input-preview')).toBeNull();
+    expect(screen.queryByTestId('inline-output-preview')).toBeNull();
+  });
+
+  it('输出还没回来时回落到入参 todos（流式进行中的写操作）', () => {
+    const { container } = render(
+      <InlineToolCall toolName="todowrite" input={{ todos: TODOS }} status="running" />,
+    );
+
+    fireEvent.click(screen.getByRole('button'));
+
+    expect(container.querySelectorAll('.tool-call-todo-panel')).toHaveLength(1);
+  });
+
+  it('认不出 todos 时只给提示，不回落到通用的参数 + 输出（那会出第二份清单）', () => {
+    const { container } = render(
+      <InlineToolCall
+        toolName="todoread"
+        input={{ lane: 'main' }}
+        output={{ unexpected: true }}
+        status="completed"
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button'));
+
+    expect(container.querySelector('.tool-call-inline-empty')?.textContent).toBe(
+      '（暂无可展示的待办项）',
+    );
+    expect(screen.queryByTestId('inline-input-preview')).toBeNull();
+    expect(screen.queryByTestId('inline-output-preview')).toBeNull();
+  });
+
+  it('待办为空数组时给出空态文案', () => {
+    const { container } = render(
+      <InlineToolCall
+        toolName="todoread"
+        input={{}}
+        output={{ metadata: { todos: [] } }}
+        status="completed"
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button'));
+
+    expect(container.querySelector('.tool-call-inline-empty')?.textContent).toBe('（暂无待办项）');
+  });
+});

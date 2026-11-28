@@ -150,3 +150,44 @@ describe('batchSubVisualState pending-permission classification', () => {
     expect(batchSubVisualState(circularResult)).toBe('failed');
   });
 });
+
+/**
+ * 落盘 `status` 是权威来源（网关 P0 修复）。
+ *
+ * 修复前网关只落 `isError`，前端只能靠 `looksLikePendingPermissionOutput`
+ * 嗅探输出文案来识别「待审批」子行 —— 文案一变就退化成「失败」。现在
+ * `status === 'pending'` 直接成立，文案嗅探降级为旧历史数据的兜底。
+ */
+describe('batchSubVisualState 读取落盘的 pending 状态', () => {
+  it('status=pending 时即便输出文案认不出来也判为 pending', () => {
+    const noHintOutput: BatchSubResultLike = {
+      index: 0,
+      tool: 'write',
+      status: 'pending',
+      isError: true,
+      output: '等待用户裁决',
+    };
+    expect(batchSubVisualState(noHintOutput)).toBe('pending');
+  });
+
+  it('status=pending 时即便 isError 缺失也判为 pending', () => {
+    const withoutErrorFlag: BatchSubResultLike = {
+      index: 0,
+      tool: 'bash',
+      status: 'pending',
+      output: 'anything',
+    };
+    expect(batchSubVisualState(withoutErrorFlag)).toBe('pending');
+  });
+
+  it('status=completed 不会被残留的「待审批」文案改判成 pending', () => {
+    const completedWithOldText: BatchSubResultLike = {
+      index: 0,
+      tool: 'bash',
+      status: 'completed',
+      isError: false,
+      output: 'the command was pending approval earlier',
+    };
+    expect(batchSubVisualState(completedWithOldText)).toBe('completed');
+  });
+});

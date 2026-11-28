@@ -19,7 +19,10 @@ conversation-runtime/
 ├── session/       session 协议（session-runtime / recovery-read-model / permission-auto-respond / inbound-types / sequential-polling）
 ├── terminals/     终端（terminals-api / use-session-terminals）
 ├── attachments/   附件 / 检测（attachment-upload / dev-server-detect）
-└── views/         共享视图组件（scroll-bottom-button / stream-error-bar / session-run-state-bar / todo-bar）
+└── views/         共享视图组件（scroll-bottom-button / stream-error-bar / session-run-state-bar / todo-bar /
+                   pinned-question-*：顶部「当前提问」固定条，判据在 pinned-question-geometry.ts（纯函数、零 DOM；
+                   零锚点挂载时用宿主 resolveMessageOrder 走「已遮住行→其前最近一轮」兜底），
+                   测量与跳转在 use-pinned-question-turn.ts，挂载壳是 chat-pinned-question-layer.tsx）
 ```
 
 ## 依赖约束（关键）
@@ -50,6 +53,17 @@ conversation-runtime/
   `partsFromOrderedAssistantContent`）两条路径必须**同序**；匹配不到 `tool_call` 时在**到达位置**
   插入占位 tool 段（`toolName` 回退字面量 `'tool'`，后续同 `toolCallId` 的 `tool_call_delta`
   原地补齐 name/input），**不得**推到数组末尾，也不得静默丢弃。
+- **`getMessages` 必须读同步真相，不能读渲染期闭包快照**：流层用它判定「这个
+  `toolCallId` 是否已随某轮提交进历史」（`stream/use-conversation-stream.ts` 的
+  `alreadyCommitted`），据此决定 `tool_result` 要不要在当前 `segments` 插占位段。
+  `closeCurrentStreamingRoundIntoMessage` 的提交是**异步 state 更新**，同一轮更晚到达的
+  `tool_result` 若读不到那条消息，占位段就会被 push 进**下一轮**的 segments ——
+  界面上表现为「同一条消息内，上一轮的工具卡跑到新一轮正文里」，刷新后消失（刷新走服务端
+  快照，所以只有盯着看的那个客户端才看得到）。chat 侧以 `use-chat-conversation-state.ts`
+  的 `messagesRef` 为真相源（`setMessages` 包装先同步写 ref、再把值交给 React）。
+  **team 侧尚未传 `getMessages`**（`use-team-conversation-state-streaming.ts`），该判定恒为
+  false，属已知缺口。回归：`stream/use-conversation-stream.round-boundary.test.tsx` 的
+  「切轮提交之后才到达的上一轮 tool_result…」与它的对照用例。
 - **高频流式写入必须在协议层合并**：token 级 setter（text / thinking / segments）一律经
   `stream/use-coalesced-stream-setters.ts` 的「每帧至多一次」提交；同一状态的所有写入方必须
   共用同一份 coalesced setter——绕过缓冲直写真实 setter 会与帧提交乱序（旧值覆盖新值）。

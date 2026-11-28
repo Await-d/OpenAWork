@@ -305,33 +305,62 @@ export function partsFromAssistantTrace(
     }
   }
 
+  // 正文与工具卡的**相对位置**决定渲染顺序，不能一律「正文在前、工具在后」。
+  //
+  // 典型场景：一轮里模型先调了若干个工具、最后才写总结（`tool_use → tool_use → text`）。
+  // 压平成「text 在前」会让总结跑到工具卡**上面**，看起来整块颠倒；而正常只跑工具的
+  // 中间轮 `text` 为空、只有「工具在前」的纯文本轮没有工具，所以只有**同时带工具与
+  // 正文**的轮次会暴露这个错位。
+  //
+  // 判据只看 `trace.text` 是否为空：扁平 payload 没有逐分片位置信息（`text` 是拼接后
+  // 的单串），能确定的只有「有没有正文」。有正文时把它放在工具**之后**——这是
+  // 「先执行、后总结」的一轮里唯一正确的相对位置，也是用户实际遇到的错位形态。
+  // 想拿到真实交错顺序（text → tool → text）必须走分片有序的路径
+  // （`partsFromOrderedAssistantContent` / 实时 `streamingSegments`），本函数是**兜底**。
+  const hasText = trace.text.trim().length > 0;
+
+  if (!hasText) {
+    for (const toolCall of trace.toolCalls) {
+      parts.push(toToolPart(messageId, toolCall, parts.length));
+    }
+    return parts;
+  }
+
+  for (const toolCall of trace.toolCalls) {
+    parts.push(toToolPart(messageId, toolCall, parts.length));
+  }
+
   parts.push({
     id: `${messageId}:text`,
     type: 'text',
     text: trace.text,
   });
 
-  for (const toolCall of trace.toolCalls) {
-    parts.push({
-      id: toolCall.toolCallId || `${messageId}:tool:${parts.length}`,
-      type: 'tool',
-      toolCallId: toolCall.toolCallId ?? '',
-      toolName: toolCall.toolName,
-      kind: toolCall.kind,
-      input: toolCall.input,
-      clientRequestId: toolCall.clientRequestId,
-      durationMs: toolCall.durationMs,
-      fileDiffs: toolCall.fileDiffs,
-      isError: toolCall.isError,
-      observability: toolCall.observability,
-      output: toolCall.output,
-      pendingPermissionRequestId: toolCall.pendingPermissionRequestId,
-      resumedAfterApproval: toolCall.resumedAfterApproval,
-      status: toolCall.status,
-    });
-  }
-
   return parts;
+}
+
+function toToolPart(
+  messageId: string,
+  toolCall: AssistantTraceToolCall,
+  offset: number,
+): AssistantTracePart {
+  return {
+    id: toolCall.toolCallId || `${messageId}:tool:${offset}`,
+    type: 'tool',
+    toolCallId: toolCall.toolCallId ?? '',
+    toolName: toolCall.toolName,
+    kind: toolCall.kind,
+    input: toolCall.input,
+    clientRequestId: toolCall.clientRequestId,
+    durationMs: toolCall.durationMs,
+    fileDiffs: toolCall.fileDiffs,
+    isError: toolCall.isError,
+    observability: toolCall.observability,
+    output: toolCall.output,
+    pendingPermissionRequestId: toolCall.pendingPermissionRequestId,
+    resumedAfterApproval: toolCall.resumedAfterApproval,
+    status: toolCall.status,
+  };
 }
 
 export function readAssistantTracePayloadFromParts(

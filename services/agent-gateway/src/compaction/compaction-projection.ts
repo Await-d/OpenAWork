@@ -4,6 +4,7 @@ import { appendCompactionMarkerMessageV2 as appendCompactionMarkerMessage } from
 import { findToolPartByCallID, updatePart } from '../message/message-store-v2.js';
 import type { ToolPart } from '../message/message-v2-schema.js';
 import { mergeCompactionMetadata, readPersistedCompactionMemory } from './compaction-metadata.js';
+import { isReactiveCompactSyntheticId } from './reactive-compact.js';
 import {
   buildCompactionTokenEstimate,
   estimateCompactionHistoryTokens,
@@ -50,6 +51,23 @@ function projectToolPartOutput(part: ToolPart, output: string): ToolPart | null 
     default:
       return assertNever(part.state);
   }
+}
+
+/**
+ * 选出可以安全持久化的 tail 锚点。
+ *
+ * `reactiveCompactByTokenGap` 会在投影结果头部插入一条**只存在于内存**的合成
+ * user 消息（`reactive-compact-marker-*`），它永远不落库。把这个 id 写进压缩
+ * 标记后，`filterCompacted` 回放历史时找不到对应行，就会把本该保留的近期上下文
+ * 整段丢掉 —— 模型只看到一份摘要，于是以为任务已收尾并开始「总结」。因此这里
+ * 必须跳过合成 id，取第一条真实落库消息。
+ */
+function resolvePersistedTailStartMessageId(messages: Message[]): string | undefined {
+  for (const message of messages) {
+    if (isReactiveCompactSyntheticId(message.id)) continue;
+    return message.id;
+  }
+  return undefined;
 }
 
 function persistToolOutputProjection(input: {
@@ -114,7 +132,11 @@ export function persistCompactionProjection(
       summary,
       trigger: 'automatic',
     }),
-    lastCompactionLlmSummary: summary,
+    // 投影是零 LLM 的应急降级，摘要正文只是一份结构化流水账。若把它写进
+    // `lastCompactionLlmSummary`，下一次真正的 LLM 压缩就会把它当作锚点摘要
+    // 续写，于是「当前工作 / 下一步」在多轮压缩中逐次丢失，最终退化成只会
+    // 总结历史。这里改用独立键记录，保留上一份 LLM 摘要作为锚点。
+    lastCompactionDerivedSummary: summary,
     lastCompactionSource: input.kind,
     consecutiveCompactionFailures: 0,
   };
@@ -134,7 +156,7 @@ export function persistCompactionProjection(
       [metadataJson, input.sessionId, input.userId],
     );
     if (input.kind === 'reactive' && durableSummary) {
-      const tailStartMessageId = input.projectedMessages[0]?.id;
+      const tailStartMessageId = resolvePersistedTailStartMessageId(input.projectedMessages);
       appendCompactionMarkerMessage({
         clientRequestId: `compaction-marker:${input.clientRequestId}:${input.round}:${durableSummary.signature}`,
         persistedMemory: durableSummary.persistedMemory,

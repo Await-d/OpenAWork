@@ -516,16 +516,16 @@ describe('message-v2 compatibility regressions', () => {
     );
     // The error message argument was refactored behind
     // `buildUserFacingStreamErrorMessage(...)`; the invariant guarded here is
-    // that both upstream-error and generic stream-error writes still go
-    // through `buildErrorContent` and set `replaceExisting: true` (idempotent
-    // re-write of the same request-scoped assistant message). Match any
-    // single message identifier so a future rename does not silently drop
-    // the idempotency assertion.
+    // that both upstream-error and generic stream-error writes are idempotent
+    // re-writes of the same request-scoped assistant message.
+    //
+    // 2026-11-26：轮次路径的三条失败分支收敛到 `persistFailedRoundMessage` 单一入口
+    // （只新增一条终轮错误消息，绝不回溯改写已成功的轮次）。幂等不变量由该入口保证：
+    // 两个显式错误码都经它写入，且入口内部必须带 `replaceExisting: true`。
+    expect(streamModelRoundSource).toMatch(/code: 'V2_UPSTREAM_ERROR'/);
+    expect(streamModelRoundSource).toMatch(/code: 'STREAM_ERROR'/);
     expect(streamModelRoundSource).toMatch(
-      /buildErrorContent\('V2_UPSTREAM_ERROR', \w+(?:, \w+)?\)[\s\S]*?replaceExisting: true/,
-    );
-    expect(streamModelRoundSource).toMatch(
-      /buildErrorContent\('STREAM_ERROR', \w+(?:, \w+)?\)[\s\S]*?replaceExisting: true/,
+      /export function persistFailedRoundMessage[\s\S]*?replaceExisting: true/,
     );
   });
 
@@ -646,7 +646,12 @@ describe('message-v2 compatibility regressions', () => {
     ]);
   });
 
-  it('falls back to the latest legacy marker when its tail anchor is missing', () => {
+  it('replays the full history when the legacy marker tail anchor is missing', () => {
+    // 历史遗留数据：reactive 投影曾把只存在于内存、从未落库的合成 id
+    // （`reactive-compact-marker-<ts>`）写进 tailStartMessageId，锚点永远匹配不到
+    // 任何消息。此时**不得**退回「只留 marker」：marker 是追加在历史末尾的，
+    // 其「之后」本来就是空的，结果模型只拿到一份摘要，误以为任务已收尾并开始总结，
+    // 而用户请求与进行中的工具链全部丢失（静默失败，比溢出更糟）。
     const result = filterCompacted([
       textMessage('old-1', 'user', '旧历史 1'),
       textMessage('old-2', 'assistant', '旧回复 2'),
@@ -654,7 +659,8 @@ describe('message-v2 compatibility regressions', () => {
       textMessage('new-1', 'user', '压缩后的新问题'),
     ]);
 
-    expect(result.map((message) => message.info.id)).toEqual(['compact-1', 'new-1']);
+    // marker 本身被丢弃（锚点无效时保留它只会在历史里凭空插入一段摘要问答）。
+    expect(result.map((message) => message.info.id)).toEqual(['old-1', 'old-2', 'new-1']);
   });
 
   it('keeps a newer V2 compaction boundary ahead of an older legacy marker in the tail', () => {

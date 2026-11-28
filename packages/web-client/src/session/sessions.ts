@@ -302,6 +302,30 @@ export interface Session {
   fileChangesSummary?: SessionFileChangesSummary;
 }
 
+/** 一轮提问的台账条目（`GET /sessions/:id/turns`）。 */
+export interface SessionTurnSummaryRecord {
+  /** 该轮 user 消息 id，用作消息锚点。 */
+  messageId: string;
+  /** 真实轮次号（1 基，按会话内全部 user 消息计）。 */
+  ordinal: number;
+  /** 压平后的原文摘要（可能为空：纯图片 / 纯附件提问）。 */
+  preview: string;
+  /** 该消息时间戳（epoch ms）。 */
+  createdAt: number;
+}
+
+/** 轮次台账分页。 */
+export interface SessionTurnsPage {
+  /** 旧 → 新。 */
+  turns: SessionTurnSummaryRecord[];
+  /** 会话内 user 消息总数。 */
+  total: number;
+  /** 是否还有更早的页。 */
+  more: boolean;
+  /** 传回 `before` 可翻到更早一页。 */
+  cursor?: string;
+}
+
 export interface SessionMessagesPage {
   messages: Message[];
   more: boolean;
@@ -614,6 +638,25 @@ export interface SessionTruncateMessagesResult {
   rollback: RollbackReceipt | null;
 }
 
+/**
+ * 回执是否代表「什么都没删」的空操作。
+ *
+ * 三种来源归一到**唯一**判定（消费方一律用它，不要各自比 `applied`）：
+ *   - `applied === false`：网关对「幂等重放 / 定位不到目标消息」的显式标记；
+ *   - `applied` 缺席（旧网关）：按「两个归因数组均为空」兜底识别为同一类空操作；
+ *   - `null`（更旧的网关不返回回执）：无法判定，按「已生效」处理——此时只能沿用
+ *     既有反馈，不得凭猜测宣称「没有可清除的内容」。
+ *
+ * 两类消费方必须共用本函数：作废窗口登记（空窗口会把右界推到 now，误伤重发回合）
+ * 与回退结果反馈（空操作时宣称「后续内容已清除」是假话）。
+ */
+export function isNoopRollbackReceipt(receipt: RollbackReceipt | null): boolean {
+  if (!receipt) return false;
+  if (receipt.applied === false) return true;
+  if (receipt.applied === true) return false;
+  return receipt.removedMessageIds.length === 0 && receipt.invalidatedClientRequestIds.length === 0;
+}
+
 export type StopChildrenSkipReason = 'not_found' | 'not_direct_child' | 'already_terminal';
 
 export interface StopChildrenResult {
@@ -657,6 +700,17 @@ export interface SessionsClient {
     sessionId: string,
     options?: { before?: string; limit?: number; signal?: AbortSignal },
   ): Promise<SessionMessagesPage>;
+  /**
+   * 轮次台账：只含 user 消息的轻量索引（真实轮次号 + 摘要 + messageId）。
+   *
+   * 固定提问条与历史提问跳转列表共用它：从 `messages` 派生只能覆盖已加载范围，
+   * 更早的轮次列不出来，序号也只能是窗口内序号。
+   */
+  listTurns(
+    token: string,
+    sessionId: string,
+    options?: { before?: string; limit?: number; signal?: AbortSignal },
+  ): Promise<SessionTurnsPage>;
   getSharedWithMe(
     token: string,
     sessionId: string,
@@ -1317,6 +1371,28 @@ export function createSessionsClient(gatewayUrl: string): SessionsClient {
         request: () =>
           fetchWithTimeout(
             `${gatewayUrl}/sessions/${encodeURIComponent(sessionId)}/messages${query ? `?${query}` : ''}`,
+            {
+              headers: authHeader(token),
+              signal: options?.signal,
+            },
+          ),
+      });
+    },
+
+    async listTurns(token, sessionId, options) {
+      const params = new URLSearchParams();
+      if (options?.before) {
+        params.set('before', options.before);
+      }
+      if (typeof options?.limit === 'number') {
+        params.set('limit', String(options.limit));
+      }
+      const query = params.toString();
+      return performSessionRequest<SessionTurnsPage>({
+        actionLabel: '读取会话轮次',
+        request: () =>
+          fetchWithTimeout(
+            `${gatewayUrl}/sessions/${encodeURIComponent(sessionId)}/turns${query ? `?${query}` : ''}`,
             {
               headers: authHeader(token),
               signal: options?.signal,

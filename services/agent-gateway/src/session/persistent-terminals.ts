@@ -308,9 +308,34 @@ export function spawnPersistentTerminal(
         ? '(交互终端)'
         : '(持久终端)';
 
+  /**
+   * 本次 spawn 的后端能力快照。新建与原地重启都要写这份数据（重启是换进程，
+   * 能力随之变化），因此提到两处之前统一构造。
+   */
+  const spawnMetadata: Record<string, unknown> = {
+    persistent: true,
+    source: input.source,
+    shell,
+    ...(resolvedShell.shellProfileId ? { shellProfileId: resolvedShell.shellProfileId } : {}),
+    backend: spawnedProcess.backend,
+    // SSH channels report `pty` (a real remote PTY) even when the local
+    // probe degraded to pipes, so the per-process backend is the honest
+    // source for interactivity.
+    interactive: spawnedProcess.backend === 'pty',
+    // 本地 vs SSH 通道：SSH 终端的 channel 随连接生命周期存在，进程消失后
+    // 无法原地重启（需要重新走 openTerminal），据此在重启入口拒绝。
+    transport: input.processFactory ? 'ssh' : 'local',
+  };
+
   const record =
     input.reopenTerminalId !== undefined
-      ? reopenExistingOrThrow(input.reopenTerminalId, input.userId, abortController, spawnedProcess)
+      ? reopenExistingOrThrow(
+          input.reopenTerminalId,
+          input.userId,
+          abortController,
+          spawnedProcess,
+          spawnMetadata,
+        )
       : registerTerminal({
           sessionId: input.sessionId,
           userId: input.userId,
@@ -321,22 +346,7 @@ export function spawnPersistentTerminal(
           cwd: input.cwd,
           initialStatus: 'running',
           abortController,
-          metadata: {
-            persistent: true,
-            source: input.source,
-            shell,
-            ...(resolvedShell.shellProfileId
-              ? { shellProfileId: resolvedShell.shellProfileId }
-              : {}),
-            backend: spawnedProcess.backend,
-            // SSH channels report `pty` (a real remote PTY) even when the local
-            // probe degraded to pipes, so the per-process backend is the honest
-            // source for interactivity.
-            interactive: spawnedProcess.backend === 'pty',
-            // 本地 vs SSH 通道：SSH 终端的 channel 随连接生命周期存在，进程消失后
-            // 无法原地重启（需要重新走 openTerminal），据此在重启入口拒绝。
-            transport: input.processFactory ? 'ssh' : 'local',
-          },
+          metadata: spawnMetadata,
         });
 
   entry = {
@@ -433,14 +443,19 @@ export function closePersistentTerminal(terminalId: string): ClosePersistentTerm
  *
  * 失败时把刚 spawn 的进程杀掉再抛 —— 否则一个「状态没改成功但进程已起来」的
  * 孤儿 shell 会一直挂在会话上（用户既看不到它，也关不掉）。
+ *
+ * `metadata` 必须传**新进程**的后端能力：历史行可能记录着管道后端的
+ * `interactive: false`，而这次重启起的是真 PTY。不刷新的话路由层 `toPublicTerminal`
+ * 会一直回报降级，前端的降级提示条与「一键修复」入口就永远消不掉。
  */
 function reopenExistingOrThrow(
   terminalId: string,
   userId: string,
   abortController: AbortController,
   spawnedProcess: TerminalProcess,
+  metadata: Record<string, unknown>,
 ): SessionTerminalRecord {
-  const reopened = reopenTerminal({ terminalId, userId, abortController });
+  const reopened = reopenTerminal({ terminalId, userId, abortController, metadata });
   if (!reopened.ok || reopened.record === undefined) {
     try {
       spawnedProcess.kill();

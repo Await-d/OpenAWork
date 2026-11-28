@@ -19,8 +19,8 @@
  */
 
 import type { InputImageContent, Message } from '@openAwork/shared';
-import { createSessionsClient } from '@openAwork/web-client';
-import type { RollbackReceipt } from '@openAwork/web-client';
+import { createSessionsClient, isNoopRollbackReceipt } from '@openAwork/web-client';
+import type { RollbackReceipt, SessionTruncateMessagesResult } from '@openAwork/web-client';
 import { toast } from '../../../components/common/feedback/ToastNotification.js';
 import type { ChatMessage } from '../../../components/conversation-runtime/messages/support.js';
 import { normalizeChatMessages } from '../../../components/conversation-runtime/messages/support.js';
@@ -93,12 +93,17 @@ export interface ChatRetryAndEdit {
   handleRetryInNewSession: () => Promise<void>;
 
   // ─── 工具回调（也可被外部使用） ────────────────────────────────────────
-  /** 调用后端截断消息列表（inclusive）。 */
+  /**
+   * 调用后端截断消息列表（inclusive）。
+   *
+   * 返回完整结果（含回执）而不是只回消息列表：调用方必须据回执判断「这次到底删了
+   * 东西没有」，否则空操作（定位不到目标消息 / 幂等重放）也会被当成回退成功。
+   */
   truncateSessionMessagesInPlace: (
     sessionId: string,
     messageId: string,
     messageText?: string,
-  ) => Promise<Message[]>;
+  ) => Promise<SessionTruncateMessagesResult>;
   /** 本地截断消息列表到 sourceMessageId 之前。 */
   trimMessagesFromSource: <TMessage extends { id: string }>(
     sourceMessages: TMessage[],
@@ -126,10 +131,18 @@ export function useChatRetryAndEdit(options: UseChatRetryAndEditOptions): ChatRe
   } = options;
 
   /**
-   * 回退（截断）成功后的可见反馈：toast + 「查看文件变更」入口。
-   * 产品要求回退不得静默完成——即使没有变更，也要给出「已回退」反馈。
+   * 回退（截断）完成后的可见反馈：toast + 「查看文件变更」入口。
+   *
+   * 产品要求回退不得静默完成，但**不得无条件宣称「后续内容已清除」**：网关在
+   * 「定位不到目标消息 / 幂等重放」时会返回 `applied: false` 的空操作回执，此时
+   * 一条消息都没删。两种结果必须分开告知，否则用户会以为旧回合已被清空，
+   * 随后出现的重复回答也就无从解释。
    */
-  const notifyRollbackApplied = () => {
+  const notifyRollbackApplied = (rollback: RollbackReceipt | null) => {
+    if (isNoopRollbackReceipt(rollback)) {
+      toast('没有可回退的内容，旧回复仍保留', 'warning');
+      return;
+    }
     toast(
       '已回退到所选消息，后续内容已清除',
       'success',
@@ -155,17 +168,17 @@ export function useChatRetryAndEdit(options: UseChatRetryAndEditOptions): ChatRe
   // 手写 useCallback 会让 React Compiler 报
   // "Existing memoization could not be preserved" 并放弃优化整个 hook
   // （实测本文件因此 1 个函数脱靶）。编译器会按真实依赖自动 memoize，
-  // 引用稳定性与原手写依赖数组等价。注意 191 行「跨 await 前钉死 targetSessionId」
-  // 的会话一致性逻辑与 memo 无关，勿顺车改动。
+  // 引用稳定性与原手写依赖数组等价。注意两个 handler 里「跨 await 前钉死
+  // targetSessionId」的会话一致性逻辑与 memo 无关，勿顺车改动。
 
   // ── 工具回调 ──────────────────────────────────────────────────────────
   const truncateSessionMessagesInPlace = async (
     sessionId: string,
     messageId: string,
     messageText?: string,
-  ): Promise<Message[]> => {
-    if (!token) return [];
-    const { messages, rollback } = await createSessionsClient(gatewayUrl).truncateMessages(
+  ): Promise<SessionTruncateMessagesResult> => {
+    if (!token) return { messages: [], rollback: null };
+    const result = await createSessionsClient(gatewayUrl).truncateMessages(
       token,
       sessionId,
       messageId,
@@ -176,12 +189,15 @@ export function useChatRetryAndEdit(options: UseChatRetryAndEditOptions): ChatRe
     );
     // ChatPage 也可能承载 team 会话：回执是作废窗口的载体，登记后晚到的
     // team 事件才会在读取期被过滤（多端幂等失效）。
-    if (rollback) {
-      applyRollbackReceipt(rollback);
+    if (result.rollback) {
+      applyRollbackReceipt(result.rollback);
     }
     // 派生状态清理：摘掉属于被作废回合的子代理展示（子会话 / 任务 / 完成通知）。
-    onRollbackApplied?.(rollback);
-    return messages;
+    // 空操作回执不代表任何回合被作废，不能拿它去删派生展示。
+    if (!isNoopRollbackReceipt(result.rollback)) {
+      onRollbackApplied?.(result.rollback);
+    }
+    return result;
   };
 
   const trimMessagesFromSource = <TMessage extends { id: string }>(
@@ -199,9 +215,9 @@ export function useChatRetryAndEdit(options: UseChatRetryAndEditOptions): ChatRe
     // 目标会话必须在第一个 await 之前钉死：truncate / setMessages / sendMessage
     // 三者必须始终落在同一个会话上，否则切换会话后会把回复写进新会话。
     const targetSessionId = currentSessionId;
-    let remainingMessages: Message[];
+    let truncated: SessionTruncateMessagesResult;
     try {
-      remainingMessages = await truncateSessionMessagesInPlace(
+      truncated = await truncateSessionMessagesInPlace(
         targetSessionId,
         retryPrompt.sourceMessageId,
         retryPrompt.text,
@@ -219,19 +235,24 @@ export function useChatRetryAndEdit(options: UseChatRetryAndEditOptions): ChatRe
       notifyResendAbandonedBySessionSwitch();
       return;
     }
-    notifyRollbackApplied();
-    const normalizedRemainingMessages = filterTranscriptMessages(
-      normalizeChatMessages(remainingMessages),
-    );
-    const fallbackMessages = trimMessagesFromSource(messages, retryPrompt.sourceMessageId);
-    const sourceFoundLocally =
-      messages.findIndex((message) => message.id === retryPrompt.sourceMessageId) >= 0;
-    const nextMessages = sourceFoundLocally
-      ? fallbackMessages
-      : normalizedRemainingMessages.length > 0
-        ? normalizedRemainingMessages
-        : fallbackMessages;
-    setMessages(nextMessages);
+    notifyRollbackApplied(truncated.rollback);
+    // 空操作回执（服务端一条都没删）时**不得**用本地截断覆盖列表：那会把旧回合从界面上
+    // 假删掉，刚提示完「旧回复仍保留」就自相矛盾（刷新后它又会回来）。保持原样，
+    // 让重发落在末尾，界面与服务端就一致。
+    if (!isNoopRollbackReceipt(truncated.rollback)) {
+      const normalizedRemainingMessages = filterTranscriptMessages(
+        normalizeChatMessages(truncated.messages),
+      );
+      const fallbackMessages = trimMessagesFromSource(messages, retryPrompt.sourceMessageId);
+      const sourceFoundLocally =
+        messages.findIndex((message) => message.id === retryPrompt.sourceMessageId) >= 0;
+      const nextMessages = sourceFoundLocally
+        ? fallbackMessages
+        : normalizedRemainingMessages.length > 0
+          ? normalizedRemainingMessages
+          : fallbackMessages;
+      setMessages(nextMessages);
+    }
     resetStreamState();
     setStreamError(null);
     await sendMessage(retryPrompt.text, {
@@ -250,9 +271,9 @@ export function useChatRetryAndEdit(options: UseChatRetryAndEditOptions): ChatRe
     // 同 handleRetryInCurrentSession：先钉死目标会话，再跨 await。
     const targetSessionId = currentSessionId;
     const sourceMessage = messages.find((message) => message.id === sourceMessageId);
-    let remainingMessages: Message[];
+    let truncated: SessionTruncateMessagesResult;
     try {
-      remainingMessages = await truncateSessionMessagesInPlace(
+      truncated = await truncateSessionMessagesInPlace(
         targetSessionId,
         sourceMessageId,
         sourceMessage?.content,
@@ -267,18 +288,22 @@ export function useChatRetryAndEdit(options: UseChatRetryAndEditOptions): ChatRe
       notifyResendAbandonedBySessionSwitch();
       return;
     }
-    notifyRollbackApplied();
-    const normalizedRemainingMessages = filterTranscriptMessages(
-      normalizeChatMessages(remainingMessages),
-    );
-    const fallbackMessages = trimMessagesFromSource(messages, sourceMessageId);
-    const sourceFoundLocally = messages.findIndex((message) => message.id === sourceMessageId) >= 0;
-    const nextMessages = sourceFoundLocally
-      ? fallbackMessages
-      : normalizedRemainingMessages.length > 0
-        ? normalizedRemainingMessages
-        : fallbackMessages;
-    setMessages(nextMessages);
+    notifyRollbackApplied(truncated.rollback);
+    // 同 handleRetryInCurrentSession：空操作不得本地假删，列表保持原样。
+    if (!isNoopRollbackReceipt(truncated.rollback)) {
+      const normalizedRemainingMessages = filterTranscriptMessages(
+        normalizeChatMessages(truncated.messages),
+      );
+      const fallbackMessages = trimMessagesFromSource(messages, sourceMessageId);
+      const sourceFoundLocally =
+        messages.findIndex((message) => message.id === sourceMessageId) >= 0;
+      const nextMessages = sourceFoundLocally
+        ? fallbackMessages
+        : normalizedRemainingMessages.length > 0
+          ? normalizedRemainingMessages
+          : fallbackMessages;
+      setMessages(nextMessages);
+    }
     resetStreamState();
     setStreamError(null);
     const effectiveInputParts = editedInputParts ?? historyEditPrompt?.inputParts;

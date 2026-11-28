@@ -5,6 +5,8 @@ import type * as DbModule from '../../infra/db.js';
 import { registerErrorHandler } from '../../infra/error-handler.js';
 import type * as RequestWorkflowModule from '../../runtime/request-workflow.js';
 import type * as WorkflowRoutesModule from '../../routes/workflows.js';
+import { WORKFLOW_AI_REQUEST_BUDGET_MS } from '../../routes/workflow-ai-deadline.js';
+import { WorkflowLlmTimeoutError } from '../../routes/workflow-llm-errors.js';
 
 const mocks = vi.hoisted(() => ({
   requestWorkflowLlmCompletion: vi.fn(),
@@ -135,6 +137,72 @@ describe('workflow optimize prompt route', () => {
         error: '优化提示词失败：模型返回结果格式无效，请重试。',
         retryable: false,
       });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('上游超时时返回 504 upstream_timeout，而不是「模型暂时不可用」', async () => {
+    // 优化器会把底层异常包进 PromptOptimizerUpstreamError（cause 链），
+    // 因此这里断言的是「顺着 cause 认出超时」，而不是最外层的类型。
+    mocks.requestWorkflowLlmCompletion.mockRejectedValueOnce(
+      new WorkflowLlmTimeoutError(WORKFLOW_AI_REQUEST_BUDGET_MS),
+    );
+
+    const app = await buildApp();
+    try {
+      const response = await app.inject({
+        method: 'POST',
+        url: '/workflows/optimize-prompt',
+        headers: {
+          authorization: bearer(app),
+          'content-type': 'application/json',
+        },
+        payload: { originalPrompt: '优化这个提示词' },
+      });
+
+      expect(response.statusCode).toBe(504);
+      expect(response.json()).toMatchObject({
+        code: 'upstream_timeout',
+        retryable: true,
+      });
+      expect(response.json().error).toContain('超时');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('把总预算与客户端断开信号一起传给 LLM 调用', async () => {
+    let captured: { signal?: AbortSignal; timeoutMs?: number } | undefined;
+    mocks.requestWorkflowLlmCompletion.mockImplementationOnce(
+      async (input: { signal?: AbortSignal; timeoutMs?: number }) => {
+        captured = input;
+        return JSON.stringify({
+          candidates: [{ id: 'c1', text: '优化后的提示词', improvements: ['消除歧义'] }],
+          recommended: 'c1',
+          rationale: '更精确',
+        });
+      },
+    );
+
+    const app = await buildApp();
+    try {
+      const response = await app.inject({
+        method: 'POST',
+        url: '/workflows/optimize-prompt',
+        headers: {
+          authorization: bearer(app),
+          'content-type': 'application/json',
+        },
+        payload: { originalPrompt: '优化这个提示词' },
+      });
+
+      expect(response.statusCode).toBe(200);
+      expect(captured?.signal).toBeInstanceOf(AbortSignal);
+      // 剩余预算不能超过总预算，也不能是 0（0 在 requestWorkflowLlmCompletion
+      // 里表示「不设截止时间」，等于把兜底关掉）。
+      expect(captured?.timeoutMs).toBeGreaterThan(0);
+      expect(captured?.timeoutMs).toBeLessThanOrEqual(WORKFLOW_AI_REQUEST_BUDGET_MS);
     } finally {
       await app.close();
     }

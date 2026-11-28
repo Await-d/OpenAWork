@@ -391,6 +391,64 @@ describe('FusionSidebar 展开 Panel', () => {
     expect(toggle?.getAttribute('aria-expanded')).toBe('true');
   });
 
+  it('右键工作区分组可删除工作区及其全部会话', async () => {
+    const deleteSession = vi.fn(async (_sessionId: string) => true);
+    const session = createSession('open-session', 'OpenAWork plan', OPENAWORK_PATH);
+    const groupKey = getWorkspaceGroupKey(OPENAWORK_PATH);
+    setFusionSidebarChatGroups(
+      [
+        {
+          groupKey,
+          sessions: [session],
+          workspaceLabel: 'OpenAWork',
+          workspacePath: OPENAWORK_PATH,
+        },
+      ],
+      [
+        {
+          groupKey,
+          roots: [{ children: [], session }],
+          sessions: [session],
+          workspaceLabel: 'OpenAWork',
+          workspacePath: OPENAWORK_PATH,
+        },
+      ],
+      {
+        quickDeleteSession: deleteSession,
+        workspaceSessionIdsByGroupKey: new Map([[groupKey, [session.id]]]),
+      },
+    );
+
+    renderFusionSidebar('/chat/open-session');
+
+    const bodyId = `fusion-session-group-${encodeURIComponent(groupKey)}`;
+    const toggle = document.querySelector(`[aria-controls="${bodyId}"]`);
+    expect(toggle).not.toBeNull();
+    fireEvent.contextMenu(toggle as Element);
+
+    // 文案必须点明「会连同会话一起删除」：只写「移除工作区」的话，用户点下去
+    // 不知道会话会不会跟着没。
+    fireEvent.click(screen.getByRole('button', { name: '删除工作区及 1 个会话' }));
+
+    const dialog = screen.getByRole('dialog', { name: '确认删除工作区' });
+    expect(dialog).not.toBeNull();
+    expect(dialog.textContent).toContain('受影响会话');
+
+    fireEvent.click(screen.getByRole('button', { name: '确认删除全部' }));
+
+    // 级联：先用静默单条删除（避免逐条 toast），全部成功后才摘工作区。
+    await waitFor(() =>
+      expect(deleteSession).toHaveBeenCalledWith('open-session', { suppressToast: true }),
+    );
+    await waitFor(() =>
+      expect(
+        useUIStateStore
+          .getState()
+          .savedWorkspaces.some((workspace) => workspace.workspacePath === OPENAWORK_PATH),
+      ).toBe(false),
+    );
+  });
+
   it('默认只渲染昨天到今天的会话，更早的会话收进按钮后按批放出', () => {
     const recent = createSession('recent', 'Recent session', OPENAWORK_PATH);
     const olderSessions = Array.from({ length: 12 }, (_value, index) => ({

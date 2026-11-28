@@ -1975,6 +1975,18 @@ export function listSessionMessagesByRequestScope(input: {
   });
 }
 
+/**
+ * 按请求族批量改写消息状态（通用原语，测试与迁移工具在用）。
+ *
+ * **禁止**用它做「请求失败」标记：它按 `clientRequestId` 前缀命中**整族**消息
+ * （含已成功的中间轮与全部 tool 行）。2026-11-26 现场就是一次上游
+ * `502: Proxy error` 把同一请求下 15 个成功的工具轮全改成 `status: 'error'`，
+ * 客户端 `message-row` 据此在**每条**工具卡片下面渲染红色「错误」，而工具其实
+ * 全都成功了；真正的 502 反而因为没落库，刷新后完全看不到。
+ *
+ * 失败只应**新增一条**终轮错误消息 —— 见 `routes/stream-model-round.ts` 的
+ * `persistFailedRoundMessage`。
+ */
 export function updateSessionMessagesStatusByRequestScope(input: {
   clientRequestId: string;
   roles?: MessageRole[];

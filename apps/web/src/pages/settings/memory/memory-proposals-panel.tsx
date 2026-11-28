@@ -13,6 +13,7 @@ import {
   PROPOSAL_ORIGIN_LABELS,
   RELATION_KIND_LABELS,
   SCOPE_TYPE_LABELS,
+  describeAutoAppliedLine,
   describeExpiry,
   describeProposalPayload,
   formatRelativeTime,
@@ -20,14 +21,39 @@ import {
   summarizeProposals,
 } from './memory-proposal-presentation.js';
 import { MemoryRevisionsPanel } from './memory-revisions-panel.js';
-import type { MemoryActionFeedback } from './memory-types.js';
+import type { MemoryActionFeedback, MemoryMaintenanceReport } from './memory-types.js';
+import type { MemoryProposalStatusFilter } from './use-memory-proposals.js';
+
+/** 两个筛选页签的文案（同一份真相，避免两处各写一份）。 */
+const FILTER_TABS: readonly { id: MemoryProposalStatusFilter; label: string }[] = [
+  { id: 'pending', label: '待确认' },
+  { id: 'deferred', label: '候选池' },
+];
+
+const EMPTY_TEXT: Record<MemoryProposalStatusFilter, string> = {
+  pending: '暂无待确认',
+  deferred: '候选池暂无候选',
+};
+
+const DEFERRED_HINT = '来自渠道会话、定时任务或子任务的候选，不会被推送提醒，也不会出现在对话里。';
 
 /** 面板所需的最小依赖契约，便于测试注入桩实现。 */
 export interface MemoryProposalsPanelProps {
   proposals: MemoryProposal[];
+  /** 待确认全量计数（角标、页签文案与「已显示 N / 共 M 条」同源）。 */
   pendingCount: number;
+  /** 候选池全量计数；缺省按 0 处理（测试桩可只传需要的字段）。 */
+  deferredCount?: number;
+  /** 当前页签是否还有更多（由 hook 依据「已加载条数 < 全量计数」判定）。 */
+  hasMore?: boolean;
+  loadMoreStatus?: 'idle' | 'loading';
+  loadMoreError?: string | null;
+  onLoadMore?: () => void;
   listStatus: 'idle' | 'loading' | 'loaded' | 'error';
   listError: string | null;
+  /** 当前筛选：`pending` = 待确认（主动推送），`deferred` = 候选池（只在这里可见）。 */
+  statusFilter: MemoryProposalStatusFilter;
+  onStatusFilterChange: (next: MemoryProposalStatusFilter) => void;
   feedback: MemoryActionFeedback;
   onClearFeedback: () => void;
   onRefresh: () => Promise<void>;
@@ -37,6 +63,13 @@ export interface MemoryProposalsPanelProps {
   ) => Promise<{ ok: boolean; error?: string }>;
   listRevisions: (memoryId: string) => Promise<MemoryRevisionRecord[]>;
   rollback: (revisionId: string) => Promise<{ ok: boolean; error?: string }>;
+  /**
+   * 最近一次周期整理的报告摘要（可选）。
+   *
+   * 缺省 / `null` / 缺 `autoApplied` 都按「没有可展示的自动应用」处理——历史报告本来
+   * 就没有这个字段，不能因此报错或渲染出 `undefined 条`。
+   */
+  maintenanceReport?: MemoryMaintenanceReport | null;
 }
 
 const BADGE: CSSProperties = {
@@ -425,14 +458,22 @@ function ProposalCard({
 export function MemoryProposalsPanel({
   proposals,
   pendingCount,
+  deferredCount = 0,
+  hasMore = false,
+  loadMoreStatus = 'idle',
+  loadMoreError = null,
+  onLoadMore,
   listStatus,
   listError,
+  statusFilter,
+  onStatusFilterChange,
   feedback,
   onClearFeedback,
   onRefresh,
   decide,
   listRevisions,
   rollback,
+  maintenanceReport,
 }: MemoryProposalsPanelProps) {
   const [selectedIds, setSelectedIds] = useState<ReadonlySet<string>>(new Set());
 
@@ -449,6 +490,10 @@ export function MemoryProposalsPanel({
   };
 
   const summary = useMemo(() => summarizeProposals(proposals), [proposals]);
+  // 当前页签的全量计数：角标、页签文案与页脚「已显示 / 共」都读它，避免三处各算一份。
+  const activeCount = statusFilter === 'pending' ? pendingCount : deferredCount;
+  // 自动应用条数：`autoApplied > 0` 才有一行文案，否则为 `null`（不渲染，避免噪音）。
+  const autoAppliedLine = describeAutoAppliedLine(maintenanceReport);
   const selectedProposals = useMemo(
     () => proposals.filter((proposal) => selectedIds.has(proposal.id)),
     [proposals, selectedIds],
@@ -470,8 +515,10 @@ export function MemoryProposalsPanel({
   return (
     <>
       <section style={SS}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-          <h3 style={{ ...ST, margin: 0 }}>待确认记忆</h3>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+          <h3 style={{ ...ST, margin: 0 }}>
+            {statusFilter === 'pending' ? '待确认记忆' : '候选池'}
+          </h3>
           <span
             style={{
               ...BADGE,
@@ -479,19 +526,59 @@ export function MemoryProposalsPanel({
               background: 'var(--accent-muted)',
               fontVariantNumeric: 'tabular-nums',
             }}
-            aria-label={`待确认 ${String(pendingCount)} 条`}
+            aria-label={`${statusFilter === 'pending' ? '待确认' : '候选池'} ${String(activeCount)} 条`}
           >
-            {pendingCount}
+            {activeCount}
           </span>
           <button
             type="button"
             style={{ ...BTN_GHOST, marginLeft: 'auto' }}
             onClick={() => void onRefresh()}
-            aria-label="刷新待确认"
+            aria-label="刷新列表"
           >
             刷新
           </button>
         </div>
+
+        {/* 两档筛选：待确认会被主动推送；候选池只在这里可见，不打扰用户。 */}
+        <div role="tablist" aria-label="记忆提议筛选" style={{ display: 'flex', gap: 6 }}>
+          {FILTER_TABS.map((tab) => {
+            const active = tab.id === statusFilter;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => onStatusFilterChange(tab.id)}
+                style={{
+                  ...BTN_GHOST,
+                  padding: '4px 10px',
+                  fontSize: 11,
+                  ...(active
+                    ? {
+                        border:
+                          '1px solid color-mix(in srgb, var(--accent) 45%, var(--border-default))',
+                        background: 'var(--accent-muted)',
+                        color: 'var(--accent)',
+                        fontWeight: 600,
+                      }
+                    : {}),
+                }}
+              >
+                {tab.id === 'pending'
+                  ? `${tab.label}（${String(pendingCount)}）`
+                  : `${tab.label}（${String(deferredCount)}）`}
+              </button>
+            );
+          })}
+        </div>
+
+        {statusFilter === 'deferred' && (
+          <p style={{ fontSize: 11, color: 'var(--fg-muted)', margin: 0, lineHeight: 1.6 }}>
+            {DEFERRED_HINT}
+          </p>
+        )}
 
         {feedback.status !== 'idle' && feedback.message && (
           <div
@@ -526,11 +613,14 @@ export function MemoryProposalsPanel({
         )}
 
         {listStatus === 'loading' && (
-          <div style={{ fontSize: 11, color: 'var(--fg-muted)' }}>正在加载待确认提议…</div>
+          <div style={{ fontSize: 11, color: 'var(--fg-muted)' }}>
+            {statusFilter === 'pending' ? '正在加载待确认提议…' : '正在加载候选池…'}
+          </div>
         )}
         {listStatus === 'error' && (
           <div role="alert" style={{ fontSize: 11, color: 'var(--danger)' }}>
-            待确认提议加载失败：{listError ?? '未知错误'}
+            {statusFilter === 'pending' ? '待确认提议' : '候选池'}加载失败：
+            {listError ?? '未知错误'}
           </div>
         )}
         {listStatus === 'loaded' && proposals.length === 0 && (
@@ -544,7 +634,7 @@ export function MemoryProposalsPanel({
               color: 'var(--fg-muted)',
             }}
           >
-            暂无待确认
+            {EMPTY_TEXT[statusFilter]}
           </div>
         )}
 
@@ -587,21 +677,76 @@ export function MemoryProposalsPanel({
             ))}
           </div>
         )}
+
+        {/* 分页页脚：与页签角标同源的全量计数 + 追加式加载更多 */}
+        {proposals.length > 0 && (
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            <span
+              style={{ fontSize: 11, color: 'var(--fg-muted)', fontVariantNumeric: 'tabular-nums' }}
+            >
+              已显示 {proposals.length} / 共 {activeCount} 条
+            </span>
+            {hasMore && proposals.length < activeCount && (
+              <button
+                type="button"
+                style={{ ...BTN_GHOST, opacity: loadMoreStatus === 'loading' ? 0.6 : 1 }}
+                disabled={loadMoreStatus === 'loading' || onLoadMore === undefined}
+                onClick={() => onLoadMore?.()}
+                aria-label="加载更多提议"
+              >
+                {loadMoreStatus === 'loading' ? '加载中…' : '加载更多'}
+              </button>
+            )}
+          </div>
+        )}
+
+        {loadMoreError !== null && (
+          <div role="alert" style={{ fontSize: 11, color: 'var(--danger)' }}>
+            加载更多失败：{loadMoreError}（已加载的内容保持不变）
+          </div>
+        )}
       </section>
 
       <section style={SS}>
         <h3 style={ST}>整理报告</h3>
         <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap' }}>
-          <span style={{ fontSize: 12, color: 'var(--fg-strong)' }}>
-            待确认 {summary.pending} 条
+          {/*
+            「待确认」恒取 hook 的 `pendingCount`（全量待确认，与角标 / 页签「待确认（N）」同源），
+            **不用**当前筛选列表里的 `status === 'pending'` 条数：切到「候选池」页签时那份列表里
+            根本没有 pending，旧写法会把它显示成「待确认 0 条」，与同屏页签自相矛盾。
+          */}
+          <span style={{ fontSize: 12, color: 'var(--fg-strong)' }}>待确认 {pendingCount} 条</span>
+          {/*
+            重复 / 冲突只统计「当前页签这份列表」，因此按页签换措辞：候选池页签下若仍写
+            「其中重复 M」，会被读成「上面那 N 条待确认里有 M 条重复」——那是另一个集合。
+          */}
+          <span style={{ fontSize: 12, color: 'var(--fg-default)' }}>
+            {statusFilter === 'pending'
+              ? `其中重复 ${String(summary.duplicates)}`
+              : `候选池重复 ${String(summary.duplicates)}`}
           </span>
           <span style={{ fontSize: 12, color: 'var(--fg-default)' }}>
-            其中重复 {summary.duplicates}
+            {statusFilter === 'pending'
+              ? `冲突 ${String(summary.conflicts)}`
+              : `候选池冲突 ${String(summary.conflicts)}`}
           </span>
-          <span style={{ fontSize: 12, color: 'var(--fg-default)' }}>冲突 {summary.conflicts}</span>
+          {autoAppliedLine !== null && (
+            <span
+              style={{
+                fontSize: 12,
+                color: 'var(--warning)',
+                minWidth: 0,
+                wordBreak: 'break-word',
+              }}
+            >
+              {autoAppliedLine}
+            </span>
+          )}
         </div>
         <p style={{ fontSize: 11, color: 'var(--fg-muted)', margin: 0, lineHeight: 1.6 }}>
-          系统只提出建议，未修改任何正式记忆。只有在你逐条确认后，才会写入正式记忆。
+          {autoAppliedLine !== null
+            ? '除上面已自动生效的条目外，系统只提出建议，不修改其他正式记忆；其余建议需要你逐条确认后才会写入。'
+            : '系统只提出建议，未修改任何正式记忆。只有在你逐条确认后，才会写入正式记忆。'}
         </p>
       </section>
     </>

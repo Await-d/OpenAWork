@@ -10,11 +10,8 @@ import {
   extractStreamingThinkingEndedFlags,
   extractStreamingThinkingTexts,
 } from '../../../../components/conversation-runtime/stream/streaming-thinking.js';
-import {
-  hasActivePendingPermissionRequest,
-  parseToolCallInputText,
-} from '../../../../components/conversation-runtime/messages/support.js';
 import type { LiveToolCallState } from './chat-page-utils.js';
+import { buildAssistantTraceToolCalls } from './build-assistant-trace-tool-calls.js';
 
 export interface BuildStreamAssistantTraceOptions {
   accumulatedThinkingBlocks: StreamingThinkingBlock[];
@@ -46,57 +43,10 @@ export function buildStreamAssistantTrace(
     toolCalls,
   } = options;
 
-  const normalizedToolCalls = Array.from(toolCalls.values()).map((toolCallState) => {
-    const nextToolState =
-      finalStatus === 'error' && toolCallState.status === 'streaming'
-        ? { ...toolCallState, isError: true, status: 'error' as const }
-        : finalStatus === 'completed' && toolCallState.status === 'streaming'
-          ? { ...toolCallState, status: 'completed' as const }
-          : (finalStatus === 'cancelled' || finalStatus === 'paused') &&
-              toolCallState.status === 'streaming'
-            ? { ...toolCallState, status: 'paused' as const }
-            : toolCallState;
-
-    const hasPendingPermission = hasActivePendingPermissionRequest({
-      isError: nextToolState.isError,
-      pendingPermissionRequestId: nextToolState.pendingPermissionRequestId,
-      resumedAfterApproval: nextToolState.resumedAfterApproval,
-      status: nextToolState.status,
-    });
-
-    const status: 'running' | 'paused' | 'completed' | 'failed' =
-      nextToolState.status === 'error'
-        ? 'failed'
-        : nextToolState.status === 'paused'
-          ? 'paused'
-          : nextToolState.status === 'completed'
-            ? 'completed'
-            : 'running';
-
-    const durationMs =
-      nextToolState.completedAt && nextToolState.createdAt
-        ? nextToolState.completedAt - nextToolState.createdAt
-        : undefined;
-
-    return {
-      kind: resolveAssistantCapabilityKind(nextToolState.toolName),
-      toolCallId: nextToolState.toolCallId,
-      toolName: nextToolState.toolName,
-      input: {
-        ...parseToolCallInputText(nextToolState.inputText),
-        ...(nextToolState.batchProgress ? { _batchProgress: nextToolState.batchProgress } : {}),
-      },
-      output: nextToolState.output,
-      isError: nextToolState.isError,
-      ...(hasPendingPermission
-        ? {
-            pendingPermissionRequestId: nextToolState.pendingPermissionRequestId,
-          }
-        : {}),
-      resumedAfterApproval: nextToolState.resumedAfterApproval,
-      status,
-      ...(durationMs !== undefined ? { durationMs } : {}),
-    } satisfies AssistantTraceToolCall;
+  const normalizedToolCalls = buildAssistantTraceToolCalls({
+    finalStatus,
+    resolveAssistantCapabilityKind,
+    toolCalls,
   });
 
   const reasoningBlocks = extractStreamingThinkingTexts(accumulatedThinkingBlocks);

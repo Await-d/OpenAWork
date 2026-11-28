@@ -148,6 +148,19 @@ function createFetchStub() {
     if (url.includes('/file-changes')) {
       return jsonResponse({ fileChanges: [], fileChangesByRequest: [] });
     }
+    if (/\/sessions\/[^/?]+\/status(?:\?|$)/.test(url)) {
+      return jsonResponse({
+        status: {
+          activeStream: null,
+          children: [],
+          tasks: [],
+          pendingPermissions: [],
+          pendingQuestions: [],
+          todoLanes: { main: [], temp: [] },
+          workflowRuntime: { mode: 'normal', evidence: { status: 'none', artifactRefs: [] } },
+        },
+      });
+    }
     return jsonResponse({});
   });
 }
@@ -376,6 +389,49 @@ afterEach(() => {
 });
 
 describe('ChatPage — 会话切换', () => {
+  it('输入框的代理按钮依次切换可用代理，并在轮换结束后恢复默认', async () => {
+    const defaultFetch = createFetchStub();
+    const savedAgentIds: Array<string | null | undefined> = [];
+    vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(readRequestUrl(input));
+      if (url.pathname === '/capabilities') {
+        return Promise.resolve(
+          jsonResponse({
+            capabilities: [
+              { kind: 'agent', id: 'hephaestus', label: 'Alpha' },
+              { kind: 'agent', id: 'sisyphus', label: 'Beta' },
+            ],
+          }),
+        );
+      }
+      if (url.pathname === '/sessions/session-a' && init?.method === 'PATCH') {
+        const body = JSON.parse(String(init.body)) as { metadata?: { agentId?: string | null } };
+        savedAgentIds.push(body.metadata?.agentId);
+      }
+      return defaultFetch(input);
+    });
+    renderChatPageAt('/chat/session-a');
+    await waitFor(() =>
+      expect(readRenderedMessageGroupTexts().join('\n')).toContain(SESSION_A_MESSAGE),
+    );
+    const agentButton = () => screen.getByRole('button', { name: /点击切换代理/ });
+    await waitFor(() =>
+      expect(agentButton().classList.contains('composer-agent-chip--overridden')).toBe(false),
+    );
+    const defaultLabel = agentButton().getAttribute('aria-label');
+
+    fireEvent.click(agentButton());
+    await waitFor(() => expect(savedAgentIds.at(-1)).toBe('hephaestus'));
+    expect(agentButton().getAttribute('aria-label')).toContain('Alpha');
+    fireEvent.click(agentButton());
+    await waitFor(() => expect(savedAgentIds.at(-1)).toBe('sisyphus'));
+    expect(agentButton().getAttribute('aria-label')).toContain('Beta');
+    fireEvent.click(agentButton());
+    await waitFor(() => expect(savedAgentIds.at(-1)).toBeNull());
+    expect(agentButton().getAttribute('aria-label')).toBe(defaultLabel);
+    expect(agentButton().classList.contains('composer-agent-chip--overridden')).toBe(false);
+  });
+
   it('连续从旧会话进入新对话时，输入框使用已保存的默认思考等级', async () => {
     const defaultFetch = createFetchStub();
     vi.stubGlobal('fetch', (input: RequestInfo | URL) => {

@@ -157,7 +157,9 @@ describe('parseAssistantTraceContent', () => {
 });
 
 describe('partsFromAssistantTrace', () => {
-  it('按 reasoning → text → tool 顺序产出确定性 ID，空 reasoning 被跳过但保留原索引', () => {
+  it('按 reasoning → tool → text 顺序产出确定性 ID，空 reasoning 被跳过但保留原索引', () => {
+    // 正文排在工具**之后**：一轮里模型先跑工具、最后写总结（收尾轮），压平成
+    // 「text 在前」会让总结跑到工具卡上面（整块颠倒）。见 `partsFromAssistantTrace`。
     const trace: AssistantTracePayload = {
       text: '正文',
       reasoningBlocks: ['', '思考'],
@@ -171,18 +173,18 @@ describe('partsFromAssistantTrace', () => {
     const parts = partsFromAssistantTrace('msg-1', trace);
     expect(parts.map((part) => part.id)).toEqual([
       'msg-1:reasoning:1',
-      'msg-1:text',
       'tool-1',
-      'msg-1:tool:3',
+      'msg-1:tool:2',
+      'msg-1:text',
     ]);
     expect(parts[0]).toMatchObject({ type: 'reasoning', text: '思考', startedAt: 5 });
-    expect(parts[1]).toEqual({ id: 'msg-1:text', type: 'text', text: '正文' });
+    expect(parts[3]).toEqual({ id: 'msg-1:text', type: 'text', text: '正文' });
   });
 
-  it('空 text 也保留 text part（与 ordered-content 的丢弃策略不同）', () => {
+  it('空 text 不产出 text part（不渲染一个空正文段）', () => {
     const parts = partsFromAssistantTrace('msg-1', { text: '', toolCalls: [] });
 
-    expect(parts).toEqual([{ id: 'msg-1:text', type: 'text', text: '' }]);
+    expect(parts).toEqual([]);
   });
 });
 
@@ -219,10 +221,12 @@ describe('contentFromParts / readAssistantTracePayload 往返', () => {
   it('parts → payload → parts 的 ID 保持稳定', () => {
     const trace = readAssistantTracePayloadFromParts(parts);
 
+    // 正文排在工具之后：扁平 payload 只有「有没有正文」这一位信息，工具与正文
+    // 的相对位置按「先执行、后总结」重建（见 `partsFromAssistantTrace`）。
     expect(partsFromAssistantTrace('m1', trace).map((part) => part.id)).toEqual([
       'm1:reasoning:0',
-      'm1:text',
       'tool-1',
+      'm1:text',
     ]);
   });
 
@@ -580,6 +584,44 @@ describe('reconcilePartsById', () => {
     ]);
     expect(merged[0]).toMatchObject({ text: '工具之前' });
     expect(merged[2]).toMatchObject({ id: 'tool-fresh' });
+  });
+
+  it('本地已有工具分片而快照一个工具都没有时保留本地顺序（早期快照不得抹掉工具卡）', () => {
+    // 现场缺陷：运行中收到一拍「工具还没回填」的快照，直接采用快照会把本地
+    // 正在跑的工具分片整块抹掉。历史消息只剩正文，而实时气泡仍握着工具卡，
+    // 两侧再也匹配不上（`chat-render-merge` 的强匹配依赖 toolCallId 交集），
+    // 同一条消息被拆成「正文一条 + 思考/工具一条」——即「思考与工具卡被排到
+    // 了总结之后」。
+    const existing = [
+      { id: 'local:reasoning:0', type: 'reasoning' as const, text: '跑一下格式检查' },
+      tool('call_a', { status: 'running' }),
+      tool('call_b', { status: 'running' }),
+      text('local:text', '一句话结论'),
+    ];
+    const incoming = [text('server:text', '一句话结论')];
+
+    const merged = reconcilePartsById(existing, incoming, { preferSnapshotText: true });
+
+    expect(merged.map((part) => part.id)).toEqual([
+      'local:reasoning:0',
+      'call_a',
+      'call_b',
+      'local:text',
+    ]);
+  });
+
+  it('本地有工具、快照也带工具时仍以快照为准（不误判成早期快照）', () => {
+    const existing = [tool('call_a', { status: 'running' }), text('local:text', '结论')];
+    const incoming = [
+      tool('call_a', { status: 'completed', output: 'ok' }),
+      text('server:text', '结论'),
+    ];
+
+    const merged = reconcilePartsById(existing, incoming, { preferSnapshotText: true });
+
+    // 两侧共享 toolCallId，走常规合并：快照顺序胜出、工具状态被快照覆盖。
+    expect(merged.map((part) => part.id)).toEqual(['call_a', 'server:text']);
+    expect(merged[0]).toMatchObject({ status: 'completed', output: 'ok' });
   });
 
   it('快照为空数组时原样保留实时分片', () => {

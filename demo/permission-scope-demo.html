@@ -1,0 +1,1001 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>权限弹窗 · 放宽类型三档方案对比</title>
+    <style>
+      /* ══════════════════════════════════════════════════════════════
+         主题：E · Nebula Dark —— 逐值照抄 apps/web/src/index.css
+         禁止硬编码色值（除本 :root 的 token 定义）
+         ══════════════════════════════════════════════════════════════ */
+      :root {
+        --bg-base: #060818;
+        --bg-raised: #0a0c1f;
+        --bg-overlay: #11142a;
+        --bg-surface: #161938;
+        --bg-elevated: #1d2144;
+        --bg-hover: #232852;
+        --bg-active: #2a2f60;
+
+        --fg-strong: #f3f4ff;
+        --fg-default: #c8ccea;
+        --fg-muted: #8e94b8;
+        --fg-subtle: #5a6088;
+        --fg-on-accent: #0a0c1f;
+
+        --accent: #8b9dff;
+        --accent-hover: #a5b4ff;
+        --accent-muted: rgba(139, 157, 255, 0.16);
+        --accent-subtle: rgba(139, 157, 255, 0.08);
+        --accent-border: rgba(139, 157, 255, 0.4);
+
+        --contrast: #a06bff;
+        --contrast-muted: rgba(160, 107, 255, 0.16);
+        --contrast-border: rgba(160, 107, 255, 0.4);
+
+        --complement: #ff6f9c;
+        --complement-muted: rgba(255, 111, 156, 0.14);
+        --complement-border: rgba(255, 111, 156, 0.3);
+
+        --success: #38e2c1;
+        --success-muted: rgba(56, 226, 193, 0.14);
+        --success-border: rgba(56, 226, 193, 0.3);
+
+        --border-subtle: hsl(215 20% 50% / 0.03);
+        --border-default: hsl(215 18% 50% / 0.06);
+        --border-emphasis: hsl(215 16% 55% / 0.13);
+        --border-strong: hsl(215 14% 60% / 0.2);
+
+        --shadow-md: 0 1px 0 rgba(255, 255, 255, 0.06) inset, 0 8px 24px -8px rgba(0, 0, 0, 0.5);
+        --shadow-lg: 0 1px 0 rgba(255, 255, 255, 0.06) inset, 0 24px 56px -16px rgba(0, 0, 0, 0.6);
+
+        --font-sans:
+          -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB',
+          'Microsoft YaHei', sans-serif;
+        --font-mono: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        padding: 24px 16px 72px;
+        background: var(--bg-base);
+        color: var(--fg-default);
+        font-family: var(--font-sans);
+        font-size: 13px;
+        line-height: 1.6;
+        -webkit-font-smoothing: antialiased;
+      }
+
+      .wrap {
+        max-width: 1080px;
+        margin: 0 auto;
+      }
+
+      /* ── 页头 ───────────────────────────────────────────────── */
+      .page-head {
+        margin-bottom: 20px;
+      }
+      .page-head h1 {
+        margin: 0 0 6px;
+        font-size: 18px;
+        font-weight: 700;
+        color: var(--fg-strong);
+        letter-spacing: -0.01em;
+      }
+      .page-head p {
+        margin: 0;
+        font-size: 12px;
+        color: var(--fg-muted);
+        max-width: 760px;
+      }
+
+      /* ── 控制条 ─────────────────────────────────────────────── */
+      .controls {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 16px;
+        align-items: flex-end;
+        padding: 12px 14px;
+        margin-bottom: 20px;
+        border-radius: 10px;
+        background: var(--bg-overlay);
+        border: 1px solid var(--border-emphasis);
+      }
+      .control-group {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+      .control-label {
+        font-size: 10px;
+        font-weight: 700;
+        letter-spacing: 0.06em;
+        text-transform: uppercase;
+        color: var(--fg-subtle);
+      }
+      .seg {
+        display: inline-flex;
+        padding: 2px;
+        border-radius: 8px;
+        background: var(--bg-base);
+        border: 1px solid var(--border-default);
+        gap: 2px;
+      }
+      .seg button {
+        appearance: none;
+        border: none;
+        background: transparent;
+        color: var(--fg-muted);
+        font: inherit;
+        font-size: 12px;
+        font-weight: 600;
+        padding: 5px 12px;
+        border-radius: 6px;
+        cursor: pointer;
+        transition:
+          background 120ms,
+          color 120ms;
+      }
+      .seg button:hover {
+        background: var(--bg-hover);
+        color: var(--fg-default);
+      }
+      .seg button[aria-pressed='true'] {
+        background: var(--accent-muted);
+        color: var(--accent);
+        box-shadow: inset 0 0 0 1px var(--accent-border);
+      }
+      .seg button:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 2px;
+      }
+
+      /* ── 主体布局 ───────────────────────────────────────────── */
+      .stage {
+        display: grid;
+        grid-template-columns: minmax(0, 440px) minmax(0, 1fr);
+        gap: 24px;
+        align-items: start;
+      }
+      @media (max-width: 860px) {
+        .stage {
+          grid-template-columns: minmax(0, 1fr);
+        }
+      }
+
+      /* ── 弹窗（1:1 复刻 PermissionPrompt）────────────────────── */
+      .prompt {
+        border: 1px solid var(--border-emphasis);
+        border-radius: 12px;
+        padding: 14px;
+        background: var(--bg-overlay);
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        box-shadow: var(--shadow-lg);
+      }
+      .prompt-head {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+      .risk-icon {
+        width: 22px;
+        height: 22px;
+        border-radius: 6px;
+        display: grid;
+        place-items: center;
+        font-size: 13px;
+        font-weight: 700;
+        flex-shrink: 0;
+      }
+      .tool-name {
+        font-family: var(--font-mono);
+        font-size: 13px;
+        font-weight: 700;
+        color: var(--accent);
+        letter-spacing: -0.01em;
+      }
+      .spacer {
+        flex: 1;
+      }
+      .risk-badge {
+        font-size: 10px;
+        font-weight: 700;
+        padding: 2px 7px;
+        border-radius: 999px;
+        letter-spacing: 0.5px;
+        flex-shrink: 0;
+      }
+      .reason {
+        font-size: 12px;
+        color: var(--fg-strong);
+        line-height: 1.55;
+      }
+      .section-label {
+        font-size: 10px;
+        font-weight: 700;
+        letter-spacing: 0.5px;
+        text-transform: uppercase;
+        color: var(--fg-muted);
+        margin-bottom: 4px;
+      }
+      .cmd {
+        display: block;
+        font-family: var(--font-mono);
+        font-size: 11.5px;
+        padding: 6px 8px;
+        background: rgba(15, 23, 42, 0.45);
+        border: 1px solid rgba(148, 163, 184, 0.18);
+        border-radius: 6px;
+        color: var(--fg-strong);
+        /* 优先在空格处断行，只对超长单「词」硬断（break-all 会在词中间拆开，观感差） */
+        overflow-wrap: anywhere;
+        word-break: normal;
+        white-space: pre-wrap;
+        max-height: 104px;
+        overflow-y: auto;
+        scrollbar-width: thin;
+        scrollbar-color: rgba(148, 163, 184, 0.35) transparent;
+        line-height: 1.55;
+      }
+      .levels {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+
+      /* 档位卡 */
+      .level {
+        appearance: none;
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+        padding: 8px 10px;
+        border-radius: 6px;
+        border: 1px solid rgba(148, 163, 184, 0.15);
+        background: var(--bg-overlay);
+        text-align: left;
+        font: inherit;
+        cursor: pointer;
+        transition:
+          border-color 120ms,
+          background 120ms,
+          box-shadow 120ms;
+        width: 100%;
+      }
+      .level:hover:not(:disabled) {
+        border-color: var(--border-strong);
+        background: var(--bg-surface);
+      }
+      .level:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 2px;
+      }
+      .level.is-selected {
+        border-color: var(--border-default);
+        background: var(--bg-raised);
+        box-shadow: var(--shadow-md);
+      }
+      .level:disabled {
+        cursor: not-allowed;
+        opacity: 0.5;
+      }
+      .level-top {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        font-size: 10px;
+        font-weight: 700;
+        color: var(--fg-muted);
+        letter-spacing: 0.3px;
+      }
+      .level.is-selected .level-top {
+        color: var(--accent);
+      }
+      .tag-unavailable {
+        font-weight: 600;
+        font-size: 9px;
+        padding: 1px 5px;
+        border-radius: 999px;
+        background: color-mix(in srgb, var(--fg-muted) 12%, transparent);
+        color: var(--fg-muted);
+        letter-spacing: 0;
+      }
+      .tag-recommend {
+        font-weight: 700;
+        font-size: 9px;
+        padding: 1px 5px;
+        border-radius: 999px;
+        background: var(--accent-muted);
+        color: var(--accent);
+        letter-spacing: 0;
+      }
+      .tag-risk {
+        font-weight: 700;
+        font-size: 9px;
+        padding: 1px 5px;
+        border-radius: 999px;
+        letter-spacing: 0;
+      }
+      .tag-risk.is-medium {
+        background: var(--contrast-muted);
+        color: var(--contrast);
+      }
+      .tag-risk.is-high {
+        background: var(--complement-muted);
+        color: var(--complement);
+      }
+      .level-desc {
+        font-size: 11px;
+        color: var(--fg-default);
+        line-height: 1.45;
+      }
+      .level-pattern {
+        display: block;
+        font-family: var(--font-mono);
+        font-size: 11px;
+        color: var(--fg-muted);
+        overflow-wrap: anywhere;
+        word-break: normal;
+        white-space: pre-wrap;
+        line-height: 1.5;
+        /* 完整命令常常 3–5 行：留足高度并允许滚动，禁止出现「半行被切断」的观感 */
+        max-height: 96px;
+        overflow-y: auto;
+        scrollbar-width: thin;
+        scrollbar-color: rgba(148, 163, 184, 0.35) transparent;
+        padding-right: 2px;
+      }
+      .level.is-selected .level-pattern {
+        color: var(--accent);
+      }
+      /* 多段列表（方案 B） */
+      .pattern-list {
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+        margin: 0;
+        padding: 0;
+        list-style: none;
+      }
+      .pattern-list code {
+        display: block;
+        font-family: var(--font-mono);
+        font-size: 10.5px;
+        color: var(--fg-muted);
+        line-height: 1.5;
+        word-break: break-all;
+        white-space: pre-wrap;
+      }
+      .level.is-selected .pattern-list code {
+        color: var(--accent);
+      }
+      .pattern-more {
+        font-size: 10px;
+        color: var(--fg-subtle);
+        font-style: normal;
+      }
+
+      /* 按钮 */
+      .actions {
+        display: flex;
+        gap: 6px;
+        flex-wrap: wrap;
+        margin-top: 2px;
+      }
+      .btn {
+        appearance: none;
+        font: inherit;
+        font-size: 12px;
+        font-weight: 600;
+        border-radius: 7px;
+        padding: 0.35rem 0.75rem;
+        cursor: pointer;
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        transition:
+          background 120ms,
+          opacity 120ms;
+        border: 1px solid transparent;
+      }
+      .btn:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 2px;
+      }
+      .btn-danger {
+        color: var(--complement);
+        background: var(--complement-muted);
+        border-color: var(--complement-border);
+      }
+      .btn-secondary {
+        color: var(--fg-strong);
+        background: var(--accent-muted);
+        border-color: var(--accent-border);
+      }
+      .btn-primary {
+        color: var(--fg-on-accent);
+        background: var(--accent);
+        border-color: var(--accent);
+        font-weight: 700;
+        padding: 0.4rem 0.85rem;
+      }
+      .btn-subtle {
+        color: var(--fg-muted);
+        background: transparent;
+        border-color: var(--border-strong);
+      }
+      .btn-recommend {
+        font-size: 9px;
+        font-weight: 700;
+        letter-spacing: 0.4px;
+        opacity: 0.75;
+      }
+      .hint-row {
+        font-size: 10px;
+        color: var(--fg-default);
+        line-height: 1.5;
+      }
+      kbd {
+        display: inline-block;
+        font-family: var(--font-mono);
+        font-size: 10px;
+        padding: 1px 5px;
+        border-radius: 4px;
+        background: rgba(148, 163, 184, 0.12);
+        border: 1px solid rgba(148, 163, 184, 0.28);
+        color: var(--fg-strong);
+        margin-right: 2px;
+      }
+
+      /* ── 右侧说明 ───────────────────────────────────────────── */
+      .notes {
+        display: flex;
+        flex-direction: column;
+        gap: 14px;
+        position: sticky;
+        top: 24px;
+      }
+      .card {
+        border-radius: 10px;
+        padding: 14px;
+        background: var(--bg-overlay);
+        border: 1px solid var(--border-emphasis);
+      }
+      .card h2 {
+        margin: 0 0 8px;
+        font-size: 13px;
+        font-weight: 700;
+        color: var(--fg-strong);
+      }
+      .card h3 {
+        margin: 12px 0 6px;
+        font-size: 11px;
+        font-weight: 700;
+        letter-spacing: 0.04em;
+        text-transform: uppercase;
+        color: var(--fg-subtle);
+      }
+      .card h3:first-child {
+        margin-top: 0;
+      }
+      .card p {
+        margin: 0 0 8px;
+        font-size: 12px;
+        color: var(--fg-default);
+        line-height: 1.65;
+      }
+      .card ul {
+        margin: 0;
+        padding-left: 18px;
+        font-size: 12px;
+        line-height: 1.7;
+      }
+      .card li {
+        margin-bottom: 3px;
+      }
+      .card li::marker {
+        color: var(--fg-subtle);
+      }
+      .pro {
+        color: var(--success);
+      }
+      .con {
+        color: var(--complement);
+      }
+      .cost {
+        color: var(--contrast);
+      }
+      .pill-row {
+        display: flex;
+        gap: 6px;
+        flex-wrap: wrap;
+        margin-bottom: 10px;
+      }
+      .pill {
+        font-size: 10px;
+        font-weight: 700;
+        padding: 2px 8px;
+        border-radius: 999px;
+        background: var(--bg-elevated);
+        color: var(--fg-muted);
+        border: 1px solid var(--border-default);
+      }
+      .pill.is-ok {
+        background: var(--success-muted);
+        color: var(--success);
+        border-color: var(--success-border);
+      }
+      .pill.is-warn {
+        background: var(--contrast-muted);
+        color: var(--contrast);
+        border-color: var(--contrast-border);
+      }
+      .pill.is-bad {
+        background: var(--complement-muted);
+        color: var(--complement);
+        border-color: var(--complement-border);
+      }
+      code.inline {
+        font-family: var(--font-mono);
+        font-size: 11px;
+        background: rgba(148, 163, 184, 0.1);
+        padding: 1px 5px;
+        border-radius: 4px;
+        color: var(--fg-strong);
+      }
+      .assume {
+        border-left: 2px solid var(--contrast);
+        padding: 8px 12px;
+        background: var(--contrast-muted);
+        border-radius: 0 8px 8px 0;
+        font-size: 11.5px;
+        color: var(--fg-default);
+        line-height: 1.65;
+      }
+      .assume strong {
+        color: var(--contrast);
+      }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <div class="page-head">
+        <h1>权限弹窗 · 放宽类型三档方案对比</h1>
+        <p>
+          同一个真实命令在三种实现下的表现。切换上方「方案」与「场景」即可对比。所有颜色 / 圆角 /
+          间距取自
+          <code class="inline">apps/web/src/index.css</code> 的 E · Nebula token，未硬编码色值。
+        </p>
+      </div>
+
+      <div class="controls">
+        <div class="control-group">
+          <span class="control-label">方案</span>
+          <div class="seg" id="seg-scheme" role="group" aria-label="方案切换">
+            <button type="button" data-scheme="a" aria-pressed="false">A · 现状</button>
+            <button type="button" data-scheme="b" aria-pressed="true">B · 逐段放宽</button>
+            <button type="button" data-scheme="c" aria-pressed="false">C · 诚实降级</button>
+          </div>
+        </div>
+        <div class="control-group">
+          <span class="control-label">场景</span>
+          <div class="seg" id="seg-scene" role="group" aria-label="场景切换">
+            <button type="button" data-scene="simple" aria-pressed="false">简单命令</button>
+            <button type="button" data-scene="complex" aria-pressed="true">
+              复杂命令（截图那条）
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div class="stage">
+        <!-- ── 弹窗 ───────────────────────────────────────────── -->
+        <div class="prompt" role="dialog" aria-label="权限请求" id="prompt">
+          <div class="prompt-head">
+            <span
+              class="risk-icon"
+              aria-hidden="true"
+              style="background: var(--complement-muted); color: var(--complement)"
+              >⚠</span
+            >
+            <span class="tool-name">bash</span>
+            <span class="spacer"></span>
+            <span
+              class="risk-badge"
+              style="background: var(--complement-muted); color: var(--complement)"
+              >高风险</span
+            >
+          </div>
+
+          <div class="reason">需要执行工作区命令</div>
+
+          <div>
+            <div class="section-label">本次执行</div>
+            <code class="cmd" id="cmd-text"></code>
+          </div>
+
+          <div>
+            <div class="section-label">放宽类型（选择后「本会话 / 永久允许」将覆盖该模式）</div>
+            <div class="levels" id="levels"></div>
+          </div>
+
+          <div class="actions">
+            <button type="button" class="btn btn-danger">拒绝</button>
+            <button type="button" class="btn btn-secondary">允许一次</button>
+            <button type="button" class="btn btn-primary">
+              本会话允许 <span class="btn-recommend">推荐</span>
+            </button>
+            <button type="button" class="btn btn-subtle">永久允许</button>
+          </div>
+
+          <div class="hint-row"><kbd>Enter</kbd> 本会话允许 · <kbd>Esc</kbd> 拒绝</div>
+        </div>
+
+        <!-- ── 说明 ───────────────────────────────────────────── -->
+        <div class="notes" id="notes"></div>
+      </div>
+    </div>
+
+    <script>
+      // ════════════════════════════════════════════════════════════
+      // 数据：两个真实场景
+      // ════════════════════════════════════════════════════════════
+      const SCENES = {
+        simple: {
+          label: '简单命令',
+          command: 'git status -sb',
+          // 网关 buildBashApprovalPatterns 的真实输出
+          candidates: ['git status *', 'git *'],
+        },
+        complex: {
+          label: '复杂命令',
+          command:
+            'cd /home/await/project/AILinkMarket/src/backend && dotnet build AILinkMarket.Tests/AILinkMarket.Tests.csproj -c Debug 2>&1 | grep -E "error CS" | awk -F\'\\\\\' \'{print $(NF-1)}\' | sort -u | head -40; echo "=== 结果 ==="; cd /home/await/project/AILinkMarket',
+          // 含 && | ; 与 $() → 网关返回空数组（无候选）
+          candidates: [],
+          // 逐段拆分结果（方案 B 用）
+          segments: [
+            'cd /home/await/project/AILinkMarket/src/backend',
+            'dotnet build AILinkMarket.Tests/AILinkMarket.Tests.csproj -c Debug 2>&1',
+            'grep -E "error CS"',
+            "awk -F'\\\\' '{print $(NF-1)}'",
+            'sort -u',
+            'head -40',
+            'echo "=== 结果 ==="',
+            'cd /home/await/project/AILinkMarket',
+          ],
+        },
+      };
+
+      // 逐段推导的前缀（同子命令级 / 同类指令级）
+      const SEGMENT_PATTERNS = {
+        partial: [
+          'cd /home/await/project/AILinkMarket/src/backend *',
+          'dotnet build AILinkMarket.Tests/AILinkMarket.Tests.csproj *',
+          'grep -E "error CS" *',
+          "awk -F'\\\\' *",
+        ],
+        base: [
+          'cd *',
+          'dotnet build *',
+          'dotnet *',
+          'grep *',
+          'awk *',
+          'sort *',
+          'head *',
+          'echo *',
+        ],
+      };
+
+      const state = { scheme: 'b', scene: 'complex' };
+
+      // ════════════════════════════════════════════════════════════
+      // 渲染：档位
+      // ════════════════════════════════════════════════════════════
+      const LEVEL_DEFS = [
+        { key: 'full', label: '仅本次指令', desc: '只覆盖当前命令，不会扩大到其它参数或子命令。' },
+        { key: 'partial', label: '同子命令', desc: '覆盖同一子命令下的不同参数。' },
+        { key: 'base', label: '同类指令', desc: '覆盖同一条命令的其它子命令。' },
+      ];
+
+      function esc(text) {
+        return String(text).replace(
+          /[&<>"]/g,
+          (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c],
+        );
+      }
+
+      /** 方案 A：现状 —— 三档恒显，缺候选的置灰。 */
+      function renderSchemeA(scene) {
+        const out = [];
+        const hasPartial = scene.candidates.length >= 1;
+        const hasBase = scene.candidates.length >= 2;
+        LEVEL_DEFS.forEach((def, index) => {
+          const unavailable =
+            (def.key === 'partial' && !hasPartial) || (def.key === 'base' && !hasBase);
+          const pattern =
+            def.key === 'full'
+              ? scene.command
+              : def.key === 'partial'
+                ? hasPartial
+                  ? scene.candidates[0]
+                  : scene.command
+                : hasBase
+                  ? scene.candidates[scene.candidates.length - 1]
+                  : scene.command;
+          const selected = !unavailable && index === (hasBase ? 2 : hasPartial ? 1 : 0);
+          out.push(
+            levelCard({ def, unavailable, selected, pattern, reason: unavailableReason(scene) }),
+          );
+        });
+        return out.join('');
+      }
+
+      /** 方案 B：逐段放宽 —— 三档恒显，多段时列出每段各自的模式。 */
+      function renderSchemeB(scene) {
+        const isComplex = scene.segments && scene.segments.length > 1;
+        const out = [];
+        LEVEL_DEFS.forEach((def, index) => {
+          let body;
+          if (def.key === 'full') {
+            body = `<code class="level-pattern">${esc(scene.command)}</code>`;
+          } else if (!isComplex) {
+            const pattern =
+              def.key === 'partial'
+                ? (scene.candidates[0] ?? scene.command)
+                : (scene.candidates[scene.candidates.length - 1] ?? scene.command);
+            body = `<code class="level-pattern">${esc(pattern)}</code>`;
+          } else {
+            const list = def.key === 'partial' ? SEGMENT_PATTERNS.partial : SEGMENT_PATTERNS.base;
+            const shown = list.slice(0, 3);
+            const rest = list.length - shown.length;
+            body = `<ul class="pattern-list">${shown
+              .map((p) => `<li><code>${esc(p)}</code></li>`)
+              .join('')}${
+              rest > 0 ? `<li class="pattern-more">… 另 ${rest} 段，逐段各自放宽</li>` : ''
+            }</ul>`;
+          }
+          const selected = index === (isComplex ? 1 : 2);
+          out.push(
+            levelCard({
+              def,
+              unavailable: false,
+              selected,
+              rawBody: body,
+              risk:
+                isComplex && def.key === 'base'
+                  ? 'high'
+                  : isComplex && def.key === 'partial'
+                    ? 'medium'
+                    : null,
+            }),
+          );
+        });
+        return out.join('');
+      }
+
+      /** 方案 C：诚实降级 —— 只渲染真实可用的档，不留灰格子。 */
+      function renderSchemeC(scene) {
+        const isComplex = scene.segments && scene.segments.length > 1;
+        const available = isComplex
+          ? ['full']
+          : scene.candidates.length >= 2
+            ? ['full', 'partial', 'base']
+            : scene.candidates.length === 1
+              ? ['full', 'partial']
+              : ['full'];
+        const out = [];
+        available.forEach((key, index) => {
+          const def = LEVEL_DEFS.find((d) => d.key === key);
+          const pattern =
+            key === 'full'
+              ? scene.command
+              : key === 'partial'
+                ? scene.candidates[0]
+                : scene.candidates[scene.candidates.length - 1];
+          out.push(
+            levelCard({
+              def,
+              unavailable: false,
+              selected: index === available.length - 1 && available.length > 1,
+              pattern,
+            }),
+          );
+        });
+        // 只有一档时给出说明，而不是留两个灰格子
+        if (available.length === 1) {
+          out.push(
+            `<div class="level-desc" style="padding: 6px 2px 0">这条命令含多条语句 / 命令替换，无法安全放宽 —— 只能按这一条完整命令授权。<br />相同命令下次会直接放行。</div>`,
+          );
+        }
+        return out.join('');
+      }
+
+      function unavailableReason(scene) {
+        if (scene.command.includes('$(')) return '含命令替换（$() / 反引号），只能按完整命令授权。';
+        if (/&&|\|\||;|\|/.test(scene.command)) return '含多条语句 / 管道，只能按完整命令授权。';
+        return '当前没有可放宽的授权范围。';
+      }
+
+      function levelCard(opts) {
+        const { def, unavailable, selected, pattern, rawBody, risk, reason } = opts;
+        const riskTag =
+          risk === 'high'
+            ? '<span class="tag-risk is-high">范围很大</span>'
+            : risk === 'medium'
+              ? '<span class="tag-risk is-medium">逐段</span>'
+              : '';
+        const recTag =
+          def.key === 'partial' && !unavailable && !risk
+            ? '<span class="tag-recommend">推荐</span>'
+            : '';
+        const desc = unavailable ? (reason ?? def.desc) : def.desc;
+        return `
+          <button type="button" class="level${selected ? ' is-selected' : ''}" ${
+            unavailable ? 'disabled aria-disabled="true"' : ''
+          }>
+            <span class="level-top">
+              ${def.label}
+              ${unavailable ? '<span class="tag-unavailable">不可用</span>' : ''}
+              ${riskTag}
+              ${recTag}
+            </span>
+            <span class="level-desc">${esc(desc)}</span>
+            ${rawBody ?? `<code class="level-pattern">${unavailable ? '—' : esc(pattern)}</code>`}
+          </button>`;
+      }
+
+      // ════════════════════════════════════════════════════════════
+      // 渲染：右侧说明
+      // ════════════════════════════════════════════════════════════
+      const NOTES = {
+        a: {
+          title: 'A · 现状：三档恒显 + 缺候选置灰',
+          pills: [
+            ['三档结构', 'ok'],
+            ['复杂命令可用档', 'bad'],
+            ['后端改动', 'ok'],
+          ],
+          body: `
+            <h3>行为</h3>
+            <p>照当前实现：三档永远都在，算不出候选的档标「不可用」并置灰、不可点、pattern 显示 <code class="inline">—</code>。</p>
+            <h3><span class="pro">优点</span></h3>
+            <ul>
+              <li>结构恒定，不会出现「选项莫名消失」</li>
+              <li>明确告诉用户「这条命令没有这个宽度」</li>
+              <li>零后端改动</li>
+            </ul>
+            <h3><span class="con">缺点</span></h3>
+            <ul>
+              <li>复杂命令下 3 个格子里 2 个灰，<strong>可用选项实际只有 1 个</strong></li>
+              <li>灰格子会被读成「系统能力不足」，而不是「这条命令的特性」</li>
+              <li>用户想放宽时无路可走，只能改命令重试</li>
+            </ul>
+            <h3><span class="cost">后端改动</span></h3>
+            <p>无。这就是现在的代码。</p>`,
+        },
+        b: {
+          title: 'B · 逐段放宽：三档恒显，每档列出所有语句',
+          pills: [
+            ['三档结构', 'ok'],
+            ['复杂命令可用档', 'ok'],
+            ['后端改动', 'warn'],
+          ],
+          body: `
+            <h3>行为</h3>
+            <p>命令按顶层控制符（<code class="inline">&amp;&amp;</code> / <code class="inline">|</code> / <code class="inline">;</code>）拆成多条语句，<strong>每段各自推导前缀</strong>，然后把「所有段的前缀」作为一档的内容。</p>
+            <p>匹配时逐段校验：<strong>每段都命中某条已批准规则，整条才放行</strong>。插入一段没批准过的命令 → 该段回到「询问」→ 整条重新问。</p>
+            <h3><span class="pro">优点</span></h3>
+            <ul>
+              <li>复杂命令也能三档齐全，不再有灰格子</li>
+              <li>安全性反而更强：<code class="inline">cd *</code> 只覆盖「cd 段」，不会连带放行 <code class="inline">cd x &amp;&amp; rm -rf ~</code></li>
+              <li>与参考仓库 opencode 的模型一致（<code class="inline">save: commands.map(c =&gt; c.save)</code> + 逐段求值）</li>
+            </ul>
+            <h3><span class="con">缺点</span></h3>
+            <ul>
+              <li>一档里可能有 8 段，列表很长 → 需要折叠（demo 里显示前 3 段 + 「另 N 段」）</li>
+              <li>「同类指令」档会一次授权多个命令名，范围感更强 → 用红色「范围很大」标签警示</li>
+              <li>需要改权限请求协议：<code class="inline">always</code> 要从 <code class="inline">string[]</code> 升级为分组结构</li>
+            </ul>
+            <h3><span class="cost">后端改动</span></h3>
+            <p>网关新增 <code class="inline">splitShellStatements</code>（已实现）+ 按段推导候选；匹配层改为逐段校验；前端档位数据结构支持多段。属于中等改造。</p>`,
+        },
+        c: {
+          title: 'C · 诚实降级：只显示真实可用的档',
+          pills: [
+            ['三档结构', 'bad'],
+            ['复杂命令可用档', 'warn'],
+            ['后端改动', 'ok'],
+          ],
+          body: `
+            <h3>行为</h3>
+            <p>算得出几档就显示几档。复杂命令只有 1 档时，<strong>不留两个灰格子</strong>，而是用一行说明替代。</p>
+            <h3><span class="pro">优点</span></h3>
+            <ul>
+              <li>没有「看得到拿不到」，视觉上不挫败</li>
+              <li>选项数量 = 真实选项数量，不会误导</li>
+              <li>零后端改动</li>
+            </ul>
+            <h3><span class="con">缺点</span></h3>
+            <ul>
+              <li><strong>不满足「三档结构」这条要求</strong>（你上一轮明确要三档保留）</li>
+              <li>档位数量随命令变化，用户难以建立稳定心智</li>
+              <li>复杂命令仍然无法放宽，痛点没解决</li>
+            </ul>
+            <h3><span class="cost">后端改动</span></h3>
+            <p>无。纯前端渲染分支。</p>`,
+        },
+      };
+
+      function renderNotes(scheme) {
+        const note = NOTES[scheme];
+        return `
+          <div class="card">
+            <h2>${note.title}</h2>
+            <div class="pill-row">${note.pills
+              .map(([text, tone]) => `<span class="pill is-${tone}">${text}</span>`)
+              .join('')}</div>
+            ${note.body}
+          </div>
+          <div class="card">
+            <h2>当前场景的判定依据</h2>
+            <p id="scene-explain"></p>
+            <div class="assume">
+              <strong>前提</strong>：方案 B 的「逐段」需要权限请求携带分组候选项，因此要走
+              DB → API → 前端整条链的协议扩展。若你只想要「三档都亮」而不接受协议改动，
+              可选的替代是：前端按段落拆分展示，但提交时仍只保存首段——
+              那样 <strong>授权窄于展示</strong>，我们不建议。
+            </div>
+          </div>`;
+      }
+
+      function sceneExplain(scene) {
+        if (scene.segments && scene.segments.length > 1) {
+          return `这条命令含 <code class="inline">&amp;&amp;</code> / <code class="inline">|</code> / <code class="inline">;</code> 与 <code class="inline">$()</code>，共 ${scene.segments.length} 段。网关的 <code class="inline">buildBashApprovalPatterns</code> 对它返回空数组（无任何候选），所以方案 A 的后两档必然置灰。`;
+        }
+        return `这条是单条语句，网关返回 2 个候选（<code class="inline">${scene.candidates[0]}</code>、<code class="inline">${scene.candidates[scene.candidates.length - 1]}</code>），三种方案表现一致，都显示三档全可用。`;
+      }
+
+      // ════════════════════════════════════════════════════════════
+      // 主渲染
+      // ════════════════════════════════════════════════════════════
+      function render() {
+        const scene = SCENES[state.scene];
+        document.getElementById('cmd-text').textContent = scene.command;
+        const renderer = { a: renderSchemeA, b: renderSchemeB, c: renderSchemeC }[state.scheme];
+        document.getElementById('levels').innerHTML = renderer(scene);
+        document.getElementById('notes').innerHTML = renderNotes(state.scheme);
+        document.getElementById('scene-explain').innerHTML = sceneExplain(scene);
+
+        document.querySelectorAll('#seg-scheme button').forEach((btn) => {
+          btn.setAttribute('aria-pressed', String(btn.dataset.scheme === state.scheme));
+        });
+        document.querySelectorAll('#seg-scene button').forEach((btn) => {
+          btn.setAttribute('aria-pressed', String(btn.dataset.scene === state.scene));
+        });
+      }
+
+      document.getElementById('seg-scheme').addEventListener('click', (event) => {
+        const btn = event.target.closest('button[data-scheme]');
+        if (!btn) return;
+        state.scheme = btn.dataset.scheme;
+        render();
+      });
+      document.getElementById('seg-scene').addEventListener('click', (event) => {
+        const btn = event.target.closest('button[data-scene]');
+        if (!btn) return;
+        state.scene = btn.dataset.scene;
+        render();
+      });
+
+      render();
+    </script>
+  </body>
+</html>

@@ -120,10 +120,19 @@ export function MemorySettingsPanel({
           }
         />
         <ToggleRow
-          title="保留低置信候选"
-          description="是否将低置信候选也提交审阅。所有候选均须确认，不存在自动写入。"
+          title="低风险整理自动应用"
+          description="完全重复的合并、过期/临时条目的归档会直接生效（可回滚）；冲突与删除仍需你确认。"
+          checked={settings.autoApplySafeMaintenance === true}
+          ariaLabel="切换低风险整理自动应用"
+          onToggle={() =>
+            void updateSettings({ autoApplySafeMaintenance: !settings.autoApplySafeMaintenance })
+          }
+        />
+        <ToggleRow
+          title="低置信仍进确认队列"
+          description="关闭时，低于阈值的候选直接丢弃。"
           checked={settings.reviewLowConfidence}
-          ariaLabel="切换低置信候选审阅"
+          ariaLabel="切换低置信仍进确认队列"
           onToggle={() =>
             void updateSettings({ reviewLowConfidence: !settings.reviewLowConfidence })
           }
@@ -154,13 +163,13 @@ export function MemorySettingsPanel({
           onChange={(value) => void updateSettings({ minConfidence: value })}
         />
         <NumberSetting
-          label="候选置信度阈值"
-          hint="用于区分候选质量；无论高低均需用户确认"
+          label="候选入队阈值"
+          hint="低于该值的候选不会被自动写入（现在没有自动写入）；开启「低置信仍进确认队列」时仍会生成待确认提议，否则直接丢弃。"
           min={0}
           max={1}
           step={0.05}
           value={settings.autoWriteMinConfidence}
-          ariaLabel="自动写入阈值"
+          ariaLabel="候选入队阈值"
           onChange={(value) => void updateSettings({ autoWriteMinConfidence: value })}
         />
       </div>

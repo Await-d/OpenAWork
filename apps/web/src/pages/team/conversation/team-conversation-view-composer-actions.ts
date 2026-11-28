@@ -9,7 +9,8 @@
 
 import { useState, type Dispatch, type SetStateAction } from 'react';
 import type { InputImageContent } from '@openAwork/shared';
-import { createSessionsClient } from '@openAwork/web-client';
+import { createSessionsClient, isNoopRollbackReceipt } from '@openAwork/web-client';
+import type { RollbackReceipt } from '@openAwork/web-client';
 import { toast } from '../../../components/common/feedback/ToastNotification.js';
 import { applyRollbackReceipt } from '../../../stores/team/rollback-tombstones.js';
 import type { ChatRenderAction } from '../../../components/chat/message/chat-message-group-list.js';
@@ -186,6 +187,7 @@ export function useTeamConversationViewRetryActions(input: {
       state.setStreamError('会话连接未就绪，无法回退并重发。');
       return;
     }
+    let rollbackReceipt: RollbackReceipt | null = null;
     try {
       const sessionsClient = createSessionsClient(gatewayUrl);
       const { messages: remaining, rollback } = await sessionsClient.truncateMessages(
@@ -193,6 +195,7 @@ export function useTeamConversationViewRetryActions(input: {
         sessionId,
         sourceMessageId,
       );
+      rollbackReceipt = rollback;
       // 回执 = 作废窗口：晚到的 WS 事件不能把被回退回合的团队记录复活。
       if (rollback) {
         applyRollbackReceipt(rollback);
@@ -208,15 +211,21 @@ export function useTeamConversationViewRetryActions(input: {
     // 旧回合的过程时间线与流错误不再属于当前视图。
     state.setRunEvents([]);
     state.setStreamError(null);
-    // 回退成功必须可见（产品要求不得静默），并给出「查看变更快照」入口。
-    toast(
-      '已回退到所选消息，后续内容已清除',
-      'success',
-      undefined,
-      onOpenChangesPanel
-        ? { action: { label: '查看变更快照', onClick: onOpenChangesPanel } }
-        : undefined,
-    );
+    // 回退结果必须可见（产品要求不得静默），但文案要按**实际**结果区分：
+    // 空操作回执（定位不到目标消息 / 幂等重放）一条都没删，此时宣称「后续内容已清除」
+    // 会让用户以为旧回合没了，随后出现的重复回答无从解释。
+    if (isNoopRollbackReceipt(rollbackReceipt)) {
+      toast('没有可回退的内容，旧回复仍保留', 'warning');
+    } else {
+      toast(
+        '已回退到所选消息，后续内容已清除',
+        'success',
+        undefined,
+        onOpenChangesPanel
+          ? { action: { label: '查看变更快照', onClick: onOpenChangesPanel } }
+          : undefined,
+      );
+    }
     // 重发也走统一路由（与正常提交一致，避免在 clarifying 环节误绕过 inbound）。
     await dispatchTeamText(text, inputParts);
     // startStream 路径不会自行 reload：主动补一次快照 resync，否则过程时间线残留。

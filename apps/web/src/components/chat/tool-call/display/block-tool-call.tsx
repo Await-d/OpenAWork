@@ -59,6 +59,9 @@ const HIDE_PARAMS_TOOLS = new Set([
   'list',
   'workspace_create_directory',
   'workspace_review_revert',
+  // 折叠工具检索：搜索词已进摘要、`limit` 已进结果卡的 note 行，再铺一遍参数
+  // 只是把同一个 `query` 在界面上显示两次。
+  'tool_search',
 ]);
 
 export function BlockToolCall({

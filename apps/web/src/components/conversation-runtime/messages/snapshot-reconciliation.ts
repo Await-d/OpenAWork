@@ -15,6 +15,7 @@ import {
   hasUserMessageBetween,
 } from './message-equivalence.js';
 import { buildReadableAssistantText } from './reasoning-content.js';
+import { canAdoptSnapshotRound } from './request-id.js';
 import { SnapshotDuplicateIndex } from './snapshot-duplicate-index.js';
 import { extractInputImages } from './message-content.js';
 import {
@@ -142,11 +143,12 @@ export function reconcileSnapshotChatMessages(
           )
         ) {
           const candidate = previousMessages[candidateIndex]!;
-          if (
-            candidate.clientRequestId &&
-            snapshotMessage.clientRequestId &&
-            candidate.clientRequestId !== snapshotMessage.clientRequestId
-          )
+          // 本地「当前这一轮」的副本只带 base 请求 id（`finalizeStreamMessage`），
+          // 而网关把带 tool_use 的中间轮存成 `<req>:assistant:<n>`——不放开这个方向
+          // 的判定，本地副本永远对不上快照（提交回答后正文错位/消失）。反向（本地
+          // 派生 vs 快照 base）仍必须拒绝：那是已落库中间轮 vs 终轮，不是同一条。
+          // 详见 `request-id.ts`。
+          if (!canAdoptSnapshotRound(candidate.clientRequestId, snapshotMessage.clientRequestId))
             continue;
           const matchedByParts = hasOverlappingPartIds(candidate.parts, snapshotMessage.parts);
           const matchedByUserRequest = shareUserRequestId(candidate, snapshotMessage);
@@ -166,13 +168,30 @@ export function reconcileSnapshotChatMessages(
             areSnapshotMessagesEquivalent(candidate, snapshotMessage)
           ) {
             matchedPreviousIndices.add(candidateIndex);
+            // 快照已落定（非 streaming）才允许「本地副本被快照取代」：流式期间快照
+            // 只是更早的一拍，本地那份才是最新累积，丢弃会把用户刚看到的内容抹掉。
+            const snapshotIsSettled = snapshotMessage.status !== 'streaming';
             const mergedParts =
-              matchedByParts && candidate.parts && snapshotMessage.parts
+              // 走到这里已经确认「两侧是同一条消息」（part 重叠 / 同一用户请求 /
+              // 相邻用户消息 / 正文等价 任一）。此时只要两侧都带 parts 就必须合并，
+              // **不能**再要求 `matchedByParts`：
+              //
+              // 早期快照可能只落库了正文（工具还在跑、结果尚未回填），它与本地
+              // 没有任何 part id 交集。若因此跳过合并，本地正在跑的工具分片会被整块
+              // 丢弃，历史只剩正文，而实时气泡仍握着工具卡 —— 两侧再也匹配不上
+              // （`chat-render-merge` 的强匹配依赖 toolCallId 交集），同一条消息被
+              // 拆成「正文一条 + 思考/工具一条」，现场就是「结论正文被并到了上一条
+              // 消息里」。
+              candidate.parts && snapshotMessage.parts
                 ? reconcilePartsById(candidate.parts, snapshotMessage.parts, {
                     preferSnapshotText:
                       candidate.role === 'assistant' &&
                       snapshotMessage.role === 'assistant' &&
                       snapshotMessage.status === 'completed',
+                    // 把本地消息 id 传下去，让合并层能识别「本地为这条消息铸的临时
+                    // text/reasoning 分片 id」并在快照已带同类分片时丢弃它们——
+                    // 否则同一段正文/思考会以两份分片并存（提交回答后错位/消失）。
+                    ...(snapshotIsSettled ? { localMessageId: candidate.id } : {}),
                   })
                 : undefined;
             const mergedMessage =
@@ -283,11 +302,15 @@ export function reconcileSnapshotChatMessages(
       }
 
       const previousCreatedAt = getComparableCreatedAt(previousMessage.createdAt);
+      // 「快照里有别的请求」——口径必须与上面匹配分支一致，用 `canAdoptSnapshotRound`。
+      //
+      // 旧实现直接比 `clientRequestId !==`，把**同一请求的中间轮派生 id** 也算成
+      // 不同请求（本地 `req` vs 快照 `req:assistant:1`）。命中后下面会无条件把这条
+      // 未匹配的本地消息追加到转录末尾：一旦它不是最后一条（例如暂停轮之后还有
+      // 本地事件卡 / 续跑轮），正文就被搬到别的轮次之后 —— 提交回答后的错位形态。
       const snapshotHasDifferentRequest = snapshotMessages.some(
         (snapshotMessage) =>
-          previousMessage.clientRequestId !== undefined &&
-          snapshotMessage.clientRequestId !== undefined &&
-          previousMessage.clientRequestId !== snapshotMessage.clientRequestId,
+          !canAdoptSnapshotRound(previousMessage.clientRequestId, snapshotMessage.clientRequestId),
       );
       // A *trailing* local message is either the newest turn the snapshot has
       // not persisted yet, or — when the snapshot re-issued that turn under a

@@ -1,0 +1,160 @@
+/**
+ * 固定提问条样式。
+ *
+ * 三条硬约束：
+ * 1. **不占布局**：`position: absolute` + 只动 `transform` / `opacity`。
+ *    改成占布局后，出现瞬间消息区会整体下移一次，正在读的那行会跳走。
+ * 2. **收起时必须 `visibility: hidden`**：`aria-hidden` 不会阻止键盘聚焦，
+ *    只加 `pointer-events: none` 仍能 Tab 到看不见的按钮。
+ * 3. **高度是跨组件的公共契约**：左栏的子代理运行列表
+ *    （`pages/chat-page/panels/sub-agent-run-list.tsx`）要让位这一条，因此高度必须
+ *    从 `--chat-pinned-question-height` 读，禁止在别处再写 `34px` 字面量。
+ */
+
+:root {
+  /*
+   * 固定提问条高度（唯一定义处）。
+   *
+   * 定义在 `:root` 而不是 `.chat-pinned-question` 上：CSS 自定义属性只向下继承，
+   * 写在组件自身就传不到兄弟节点，而消费方（子代理运行列表）与它同处
+   * `SPLIT_INNER_STYLE` 之下、彼此不是祖先 / 后代。
+   */
+  --chat-pinned-question-height: 34px;
+}
+
+.chat-pinned-question {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  /*
+   * 层级对齐 `chat-message.css` 的既有分层：消息区内联浮层 ≤3、搜索浮层 30。
+   * 本条的 19 刻意落在两者之间 —— 要盖住消息内容，又必须让搜索浮层在最上。
+   */
+  z-index: 19;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  height: var(--chat-pinned-question-height);
+  padding: 0 8px 0 10px;
+  background: color-mix(in srgb, var(--bg-raised) 97%, transparent);
+  backdrop-filter: blur(14px);
+  border-bottom: 1px solid var(--border-default);
+  /* 阴影太淡时这条会和顶栏混成「第二条 header」；走浮层档 token，不硬编码色值 */
+  box-shadow: var(--shadow-md);
+  transform: translateY(-102%);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition:
+    transform 240ms cubic-bezier(0.16, 1, 0.3, 1),
+    opacity 150ms ease,
+    visibility 0s linear 240ms;
+}
+
+.chat-pinned-question[data-active='true'] {
+  transform: translateY(0);
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transition:
+    transform 240ms cubic-bezier(0.16, 1, 0.3, 1),
+    opacity 150ms ease,
+    visibility 0s linear 0s;
+}
+
+.chat-pinned-question__turn {
+  flex: 0 0 auto;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--border-default);
+  color: var(--fg-muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.chat-pinned-question__text {
+  /*
+   * 居中显示，同时保住长摘要的行尾省略。
+   *
+   * 做法是 `flex: 0 1 auto` + `margin: 0 auto`：短摘要按内容宽度收窄、两侧 auto
+   * margin 平分剩余空间 → 落在条中间；长摘要先被 `min-width: 0` 压到可用宽度、
+   * 占满后 auto margin 归零 → 退化成普通的「撑满 + 行尾省略」。
+   *
+   * **不能**改成 `flex: 1 1 auto` + `text-align: center`：撑满后居中只对
+   * 行内内容生效，文本溢出时**两端**都会被裁掉，且 `text-overflow: ellipsis`
+   * 可能根本不出现（居中后行内内容的起点已经落在容器外）。
+   * 因此下面的 `text-align` 必须保持 `left`。
+   */
+  flex: 0 1 auto;
+  min-width: 0;
+  margin: 0 auto;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  border: 0;
+  background: transparent;
+  padding: 2px 0;
+  text-align: left;
+  color: var(--fg-default);
+  font-size: 12px;
+  cursor: pointer;
+  transition: color 120ms ease;
+}
+
+.chat-pinned-question__text:hover {
+  color: var(--accent);
+}
+
+.chat-pinned-question__text:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+  border-radius: 4px;
+}
+
+.chat-pinned-question__nav {
+  display: flex;
+  flex: 0 0 auto;
+  gap: 2px;
+}
+
+.chat-pinned-question__nav button {
+  display: grid;
+  place-items: center;
+  /* 24px 而非 22px：触屏上 22px 的点按区偏小，34px 条高内刚好放得下 */
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--fg-muted);
+  cursor: pointer;
+  transition:
+    background 120ms ease,
+    color 120ms ease;
+}
+
+.chat-pinned-question__nav button:hover {
+  background: var(--bg-hover);
+  color: var(--fg-default);
+}
+
+.chat-pinned-question__nav button:disabled {
+  /* 0.3 在深色底上「几近消失」，用户会以为按钮不存在而不是「到头了」 */
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.chat-pinned-question__nav button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chat-pinned-question,
+  .chat-pinned-question[data-active='true'] {
+    transition-duration: 1ms;
+  }
+}

@@ -3,7 +3,13 @@
 # 用 Debian（glibc）而不是 Alpine（musl）：packages/agent-core 依赖 better-sqlite3，
 # 其预编译二进制只有 glibc 版本；musl 下要带整套编译工具链从源码构建。
 #
-# 包管理器是 bun（安装依赖 + 跑构建脚本），运行时仍是 Node（CMD node dist/index.js）。
+# 包管理器是 bun（安装依赖 + 跑构建脚本），运行时也是 bun（CMD bun dist/index.js）。
+#
+# 运行时必须是 Bun：交互式终端依赖真实 PTY，而 `src/session/pty-backend.ts` 只在
+# Bun 运行时提供 PTY（POSIX 走 `Bun.spawn(cmd, { terminal })`，Windows 走 `bun-pty`）。
+# Node 没有内置 PTY，会降级成管道后端 —— 界面看起来能打字，但 Ctrl+C / Ctrl+Z /
+# 方向键 / Tab 补全 / Ctrl+R / vim·htop 这类 TUI 全部失效。镜像里仍保留 Node，
+# 供 LSP 预装（npm）与 HEALTHCHECK 使用。
 #
 # 构建参数（默认值与仓库根 `.bun-version` / docker-compose.yml 对齐，漂移由
 # `bun run check:docker-versions` 拦截；发布流水线通过 --build-arg 注入真实版本）：
@@ -110,6 +116,11 @@ FROM node:${NODE_VERSION}-bookworm-slim AS runtime
 WORKDIR /app
 ENV NODE_ENV=production
 
+# bun 二进制从阶段 0 取（官方镜像），与 builder 阶段同源。放在 node 基础镜像上而不是
+# 直接用 oven/bun 做 runtime：LSP 预装走 `npm install -g`、HEALTHCHECK 走 `node -e`，
+# 两者都依赖 Node 工具链。bun 自身只负责跑 dist/index.js。
+COPY --from=bun-runtime /usr/local/bin/bun /usr/local/bin/bun
+
 # 应用版本元数据：发布流水线注入真实值（package.json version + 提交 SHA），
 # 本地构建保持 dev / unknown。运行时可 `docker inspect` 或容器内 env 查看。
 ARG OPENAWORK_VERSION=dev
@@ -180,4 +191,5 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=90s --retries=3 \
   CMD node -e "fetch('http://127.0.0.1:'+(process.env.GATEWAY_PORT||3000)+'/health').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
 
 WORKDIR /app/services/agent-gateway
-CMD ["node", "dist/index.js"]
+# 必须是 bun（不是 node）：见文件头注释，Node 运行时会让终端降级为管道后端。
+CMD ["bun", "dist/index.js"]

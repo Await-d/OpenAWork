@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { HomeDashboardPanel } from './HomeDashboardPanel.js';
 import { HomeProjectColumn } from './HomeProjectColumn.js';
@@ -204,5 +204,46 @@ describe('HomeSessionList', () => {
 
     expect(onCreateSession).toHaveBeenCalledTimes(1);
     expect(onOpenSession).toHaveBeenCalledWith('today-1', '今天的会话');
+  });
+});
+
+describe('首页相对时间文案', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('会话数据不变时，相对时间自己推进（不再冻在「刚刚」）', () => {
+    const base = new Date(2026, 0, 5, 12, 0, 0, 0).getTime();
+    vi.useFakeTimers();
+    vi.setSystemTime(base);
+
+    const { container } = render(
+      <HomeSessionList
+        emptyDescription="空态文案"
+        sessions={[
+          createSession({
+            id: 'fresh-1',
+            title: '示例会话',
+            updatedAt: new Date(base - 5_000).toISOString(),
+            state: 'idle',
+            workingDirectory: '/workspace/OpenAWork',
+          }),
+        ]}
+        title="全部会话"
+        onCreateSession={vi.fn()}
+        onOpenSession={vi.fn()}
+      >
+        <div>搜索区域</div>
+      </HomeSessionList>,
+    );
+    expect(container.textContent).toContain('刚刚');
+
+    // 首页的会话快照相等时保留旧数组引用（不重渲染），文案必须自己走时钟。
+    act(() => {
+      vi.advanceTimersByTime(60_000);
+    });
+
+    expect(container.textContent).toContain('1 分钟前');
+    expect(container.textContent).not.toContain('刚刚');
   });
 });

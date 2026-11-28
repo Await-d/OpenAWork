@@ -68,6 +68,11 @@ function resolveDisplayedSessionStatus(input: {
     input.baseStatus !== 'failed' &&
     input.baseStatus !== 'paused'
   ) {
+    // 这里刻意**不**排除 `baseStatus === 'running'`：本端流刚结束时，服务端快照
+    // 往往还停在 running（落库晚于客户端收到 done），此刻由本地 idle 给出即时
+    // 反馈才是对的。区分「服务端在跑」与「服务端还没落库」不靠显示层，而靠
+    // 上游的剪除（`useTeamSessionListRuntimeState` 的 effect：快照刷新时若服务端
+    // 仍报 running，说明是网关侧接手继续跑，陈旧 idle 会被丢掉）。
     return 'idle';
   }
   return input.baseStatus;
@@ -197,6 +202,25 @@ export function useTeamSessionListRuntimeState(
           freshStatus === 'completed' ||
           freshStatus === 'failed'
         ) {
+          next.delete(sessionId);
+          changed = true;
+          continue;
+        }
+
+        // 服务端说这个会话在跑 / 已暂停，而本地记着已停：那条 idle 来自「本端自己
+        // 的流结束」，但会话可能已被别的端 / 网关侧接手继续跑。保留它会把 running
+        // 永久压成「已停止」（`resolveDisplayedSessionStatus` 的上游），用户只能
+        // 切进该会话才看得到真实状态。方向单向：以服务端为准。
+        if (overrideState === 'idle' && (freshStatus === 'running' || freshStatus === 'paused')) {
+          next.delete(sessionId);
+          changed = true;
+          continue;
+        }
+
+        // 反方向：服务端说已停（运行线程已不存在），本地还记着 running / paused。
+        // 与 chat 侧 `pruneStaleRunStateOverrides` 的第 ④ 条同口径——两侧对
+        // 「存活 ↔ 已停」必须对称收口，否则同一批会话在团队页和会话页显示不一致。
+        if (freshStatus === 'idle') {
           next.delete(sessionId);
           changed = true;
           continue;

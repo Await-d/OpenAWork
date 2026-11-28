@@ -137,6 +137,7 @@ describe('server composer slash commands', () => {
       gatewayUrl: 'https://gateway.test',
       rawInput: '/start-work-review task-1 confirmed',
       token: 'token-1',
+      isSessionActive: () => true,
       unavailableTitle: 'start-work review 暂不可用',
       unavailableMessage: '需要先进入一个已有会话。',
       onCard,
@@ -179,6 +180,7 @@ describe('server composer slash commands', () => {
       gatewayUrl: 'https://gateway.test',
       rawInput: '/compact',
       token: 'token-1',
+      isSessionActive: () => true,
       unavailableTitle: '压缩暂不可用',
       unavailableMessage: '需要先进入一个已有会话。',
       onCard,
@@ -227,6 +229,7 @@ describe('server composer slash commands', () => {
         gatewayUrl: 'https://gateway.test',
         rawInput: '/compact',
         token: 'token-1',
+        isSessionActive: () => true,
         unavailableTitle: '压缩暂不可用',
         unavailableMessage: '需要先进入一个已有会话。',
         onCard,
@@ -260,6 +263,7 @@ describe('server composer slash commands', () => {
       gatewayUrl: 'https://gateway.test',
       rawInput: '/start-work-done task-1 已完成',
       token: 'token-1',
+      isSessionActive: () => true,
       unavailableTitle: 'start-work done 暂不可用',
       unavailableMessage: '需要先进入一个已有会话。',
       onCard,
@@ -277,5 +281,109 @@ describe('server composer slash commands', () => {
       message: '需要先进入一个已有会话。',
       tone: 'warning',
     });
+  });
+
+  it('压缩响应回来时已切到别的会话则丢弃完成态（压缩卡片不串会话）', async () => {
+    vi.spyOn(globalThis.crypto, 'randomUUID').mockReturnValue(
+      '33333333-3333-4333-8333-333333333333',
+    );
+    const completedEvent: RunEvent = {
+      type: 'compaction',
+      summary: '压缩完成',
+      trigger: 'manual',
+      phase: 'completed',
+      runId: 'command:session-1:slash-compact:33333333-3333-4333-8333-333333333333',
+    };
+    const onCard = vi.fn<(nextCard: CommandResultCard) => void>();
+    const onEvents = vi.fn<(events: RunEvent[]) => void>();
+    const onOpenRightPanel = vi.fn<() => void>();
+    commandClientMocks.execute.mockResolvedValue({ events: [completedEvent] });
+
+    await executeServerCommand({
+      command: compactCommand,
+      currentSessionId: 'session-1',
+      gatewayUrl: 'https://gateway.test',
+      rawInput: '/compact',
+      token: 'token-1',
+      // 请求在途期间用户切到了 session-2：归属校验随之返回 false。
+      isSessionActive: (sessionId) => sessionId === 'session-2',
+      unavailableTitle: '压缩暂不可用',
+      unavailableMessage: '需要先进入一个已有会话。',
+      onCard,
+      onEvents,
+      onOpenRightPanel,
+    });
+
+    // 乐观「正在压缩」属于发起会话（此刻仍是它），必须照常推送；
+    // 完成态落到新会话就会渲染成「这个会话被压缩过」，因此整段丢弃。
+    expect(onEvents).toHaveBeenCalledTimes(1);
+    expect(onEvents).toHaveBeenNthCalledWith(
+      1,
+      expect.arrayContaining([expect.objectContaining({ type: 'compaction', phase: 'started' })]),
+    );
+    expect(onCard).not.toHaveBeenCalled();
+  });
+
+  it('压缩失败响应回来时已切走则不再回传失败态', async () => {
+    vi.spyOn(globalThis.crypto, 'randomUUID').mockReturnValue(
+      '44444444-4444-4444-8444-444444444444',
+    );
+    const onCard = vi.fn<(nextCard: CommandResultCard) => void>();
+    const onEvents = vi.fn<(events: RunEvent[]) => void>();
+    const onOpenRightPanel = vi.fn<() => void>();
+    commandClientMocks.execute.mockRejectedValue(new Error('网络异常，执行命令失败。'));
+
+    await expect(
+      executeServerCommand({
+        command: compactCommand,
+        currentSessionId: 'session-1',
+        gatewayUrl: 'https://gateway.test',
+        rawInput: '/compact',
+        token: 'token-1',
+        isSessionActive: () => false,
+        unavailableTitle: '压缩暂不可用',
+        unavailableMessage: '需要先进入一个已有会话。',
+        onCard,
+        onEvents,
+        onOpenRightPanel,
+      }),
+    ).resolves.toBeUndefined();
+
+    expect(onEvents).toHaveBeenCalledTimes(1);
+    expect(onEvents).toHaveBeenNthCalledWith(
+      1,
+      expect.arrayContaining([expect.objectContaining({ type: 'compaction', phase: 'started' })]),
+    );
+    expect(onCard).not.toHaveBeenCalled();
+  });
+
+  it('普通 server 命令的结果卡片同样按会话归属落库', async () => {
+    const card: CommandResultCard = {
+      type: 'status',
+      title: '完成声明已提交',
+      message: '等待 reviewer 确认。',
+      tone: 'info',
+    };
+    const onCard = vi.fn<(nextCard: CommandResultCard) => void>();
+    const onEvents = vi.fn<(events: RunEvent[]) => void>();
+    const onOpenRightPanel = vi.fn<() => void>();
+    commandClientMocks.execute.mockResolvedValue({ events: [], card });
+
+    await executeServerCommand({
+      command: startWorkReviewCommand,
+      currentSessionId: 'session-1',
+      gatewayUrl: 'https://gateway.test',
+      rawInput: '/start-work-review task-1 confirmed',
+      token: 'token-1',
+      isSessionActive: () => false,
+      unavailableTitle: 'start-work review 暂不可用',
+      unavailableMessage: '需要先进入一个已有会话。',
+      onCard,
+      onEvents,
+      onOpenRightPanel,
+    });
+
+    expect(onEvents).not.toHaveBeenCalled();
+    expect(onCard).not.toHaveBeenCalled();
   });
 });

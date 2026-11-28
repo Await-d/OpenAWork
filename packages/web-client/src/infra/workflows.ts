@@ -8,6 +8,44 @@ import {
   fetchWithTimeout,
 } from '../gateway/http.js';
 
+/**
+ * AI 生成类接口（优化 / 评估 / 翻译 / 智能分配模型）的等待上限。
+ *
+ * `fetchWithTimeout` 的默认 20s 是按「读 JSON 接口」定的，而这几条都要等一次
+ * **非流式** LLM 生成（translate 是按任务并发多次）：默认 3 个候选 + improvements
+ * JSON，在推理模型上普遍超过 20s。超时后错误又被归一成「网络异常」，用户于是去查
+ * 网络，而真实原因是本次生成超过了客户端等待上限。
+ *
+ * 必须与网关侧 `WORKFLOW_AI_REQUEST_BUDGET_MS`（`agent-gateway` 的
+ * `routes/workflow-ai-deadline.ts`，75s）成对看：网关预算更短，正常情况下先拿到
+ * 网关返回的结构化 504 `upstream_timeout`，这里的 90s 只是兜底（网关或反向代理
+ * 卡死时不能一直 loading）。改任一侧都要同步另一侧与 `apps/web/nginx.conf` 的
+ * `proxy_read_timeout`。
+ */
+const WORKFLOW_AI_REQUEST_TIMEOUT_MS = 90_000;
+
+const WORKFLOW_TIMEOUT_MESSAGE_PATTERN = /\bgateway timeout after (\d+)\s*ms\b/i;
+
+/**
+ * 把「等太久」从「网络异常」里分出来。
+ *
+ * `fetchWithTimeout` 超时时的 abort reason 形如
+ * `Request aborted: gateway timeout after 90000ms`，此前会被
+ * `isGenericFetchErrorMessage` 的 `/\babort/i` 命中并折叠成「网络异常，…」。
+ * 返回 null 表示这不是客户端等待上限造成的（交给原有归一逻辑）。
+ */
+function buildWorkflowTimeoutMessage(actionLabel: string, message: string): string | null {
+  const matched = WORKFLOW_TIMEOUT_MESSAGE_PATTERN.exec(message);
+  if (matched) {
+    const seconds = Math.max(1, Math.round(Number(matched[1]) / 1000));
+    return `${actionLabel}超时：已等待 ${seconds} 秒仍未返回结果，请稍后重试。`;
+  }
+  if (/\babort/i.test(message)) {
+    return `${actionLabel}超时：请求在等待结果时被中止，请稍后重试。`;
+  }
+  return null;
+}
+
 export interface WorkflowNodeRecord {
   id: string;
   label: string;
@@ -365,6 +403,16 @@ function normalizeWorkflowTemplateActionError(actionLabel: string, error: unknow
   }
   if (error instanceof Error) {
     const message = error.message.trim();
+    const timeoutMessage = buildWorkflowTimeoutMessage(actionLabel, message);
+    if (timeoutMessage) {
+      // 用 HttpError 承载而不是裸 Error：只有它带 `data.retryable` / `data.code`，
+      // 前端 `getUserVisibleErrorDescriptor` 据此才会渲染「重试」入口，
+      // 也不会把「等太久」说成「网络异常」。
+      return new HttpError(timeoutMessage, 504, {
+        code: 'upstream_timeout',
+        retryable: true,
+      });
+    }
     if (message.length > 0 && !isGenericWorkflowTemplateNetworkErrorMessage(message)) {
       return error;
     }
@@ -520,6 +568,7 @@ export function createWorkflowsClient(baseUrl: string): WorkflowsClient {
               'Content-Type': 'application/json',
             },
             body: JSON.stringify(input),
+            timeoutMs: WORKFLOW_AI_REQUEST_TIMEOUT_MS,
           }),
       });
     },
@@ -538,6 +587,7 @@ export function createWorkflowsClient(baseUrl: string): WorkflowsClient {
               'Content-Type': 'application/json',
             },
             body: JSON.stringify(input),
+            timeoutMs: WORKFLOW_AI_REQUEST_TIMEOUT_MS,
           }),
       });
     },
@@ -553,6 +603,7 @@ export function createWorkflowsClient(baseUrl: string): WorkflowsClient {
               'Content-Type': 'application/json',
             },
             body: JSON.stringify({ tasks }),
+            timeoutMs: WORKFLOW_AI_REQUEST_TIMEOUT_MS,
           }),
       });
       return data.results ?? [];
@@ -572,6 +623,7 @@ export function createWorkflowsClient(baseUrl: string): WorkflowsClient {
               'Content-Type': 'application/json',
             },
             body: JSON.stringify(input),
+            timeoutMs: WORKFLOW_AI_REQUEST_TIMEOUT_MS,
           }),
       });
     },

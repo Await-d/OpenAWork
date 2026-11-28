@@ -349,7 +349,13 @@ describe('provider 无关自动压缩统一编排', () => {
       round: 1,
       roundResult: { overflow: true, stopReason: 'error', upstreamError: new Error('context') },
     });
-    expect(result).toEqual({ triggered: true, recovered: true, metadataJson: '{"local":true}' });
+    expect(result).toMatchObject({
+      triggered: true,
+      recovered: true,
+      metadataJson: '{"local":true}',
+    });
+    // 压缩恢复必须带强制续跑指令：否则模型只看到一份已完成摘要，会退化成总结。
+    expect(result.syntheticContinuationPrompt).toContain('Resume the task that was in progress');
     expect(mocks.executeSessionCompaction).not.toHaveBeenCalled();
   });
 
@@ -401,7 +407,13 @@ describe('provider 无关自动压缩统一编排', () => {
         round: 1,
         roundResult: { overflow: true, stopReason: 'error', upstreamError: new Error('context') },
       });
-      expect(result).toEqual({ triggered: true, recovered: true, metadataJson: '{"local":true}' });
+      expect(result).toMatchObject({
+        triggered: true,
+        recovered: true,
+        metadataJson: '{"local":true}',
+      });
+      // 三条本地降级路径都必须在恢复后要求模型继续执行。
+      expect(result.syntheticContinuationPrompt).toContain('Resume the task that was in progress');
       expect(mocks.executeSessionCompaction).not.toHaveBeenCalled();
     },
   );

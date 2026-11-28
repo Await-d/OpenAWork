@@ -669,16 +669,46 @@ export function buildNormalizedConversationFromHistory(
 
     const toolResults = extractToolResultContentsFromMessage(message);
 
-    const textContent = message.content
-      .filter(
-        (content): content is Extract<MessageContent, { type: 'text' }> =>
-          content.type === 'text' &&
-          (message.role !== 'assistant' ||
-            !isAssistantUiEventTextForMessage(content.text, message)),
-      )
-      .map((content) => content.text)
-      .join('\n')
-      .trim();
+    /** 把 `[from, to)` 区间里的正文拼成一段（排除 assistant 的 UI 事件文本）。 */
+    const collectTextRange = (from: number, to: number): string =>
+      message.content
+        .slice(from, to)
+        .filter(
+          (content): content is Extract<MessageContent, { type: 'text' }> =>
+            content.type === 'text' &&
+            (message.role !== 'assistant' ||
+              !isAssistantUiEventTextForMessage(content.text, message)),
+        )
+        .map((content) => content.text)
+        .join('\n')
+        .trim();
+
+    const textContent = collectTextRange(0, message.content.length);
+
+    /**
+     * 「最后一个 tool_call / tool_result 之后」的正文必须单独成条。
+     *
+     * 上游协议要求 `assistant(tool_calls)` 后紧跟对应 `tool` 结果。若把「工具跑完
+     * 才写的总结」并进那条 assistant 的 content，它就会落到工具结果**之前** ——
+     * 模型据此会以为「总结时工具还没跑完」，进而重复调用工具 / 重复总结。
+     * 与 `message-to-model-messages.ts` 的 `toModelMessages` 同一口径。
+     */
+    let lastToolContentIndex = -1;
+    if (message.role === 'assistant') {
+      for (let index = message.content.length - 1; index >= 0; index -= 1) {
+        const content = message.content[index];
+        if (content?.type === 'tool_call' || content?.type === 'tool_result') {
+          lastToolContentIndex = index;
+          break;
+        }
+      }
+    }
+    const headTextContent =
+      lastToolContentIndex >= 0 ? collectTextRange(0, lastToolContentIndex + 1) : textContent;
+    const trailingTextContent =
+      lastToolContentIndex >= 0
+        ? collectTextRange(lastToolContentIndex + 1, message.content.length)
+        : '';
 
     if (message.role === 'assistant') {
       const toolCalls = message.content.flatMap((content) => {
@@ -726,10 +756,10 @@ export function buildNormalizedConversationFromHistory(
             }
           : undefined;
 
-      if (toolCalls.length > 0 || textContent.length > 0 || reasoning) {
+      if (toolCalls.length > 0 || headTextContent.length > 0 || reasoning) {
         normalizedMessages.push({
           role: 'assistant',
-          content: textContent.length > 0 ? textContent : null,
+          content: headTextContent.length > 0 ? headTextContent : null,
           ...(toolCalls.length > 0
             ? {
                 toolCalls: toolCalls.map((toolCall) => ({
@@ -762,6 +792,11 @@ export function buildNormalizedConversationFromHistory(
     }
 
     toolResults.forEach((content) => pushToolResult(content));
+
+    // 工具跑完之后才写的总结：单独成条，落在**全部工具结果之后**。
+    if (trailingTextContent.length > 0) {
+      normalizedMessages.push({ role: 'assistant', content: trailingTextContent });
+    }
   });
 
   return normalizedMessages;
