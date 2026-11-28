@@ -57,6 +57,12 @@ describe('omo 移除反回归断言', () => {
     mocks.sqliteAllMock.mockReturnValue([]);
     mocks.listConfiguredMcpToolsMock.mockReset();
     mocks.listConfiguredMcpToolsMock.mockResolvedValue([]);
+    // 本文件有一条用例要验证「connected 的 lsp 服务会产出 flat 工具名」。
+    // 宿主 `.env` 若设了 `OPENAWORK_DISABLE_MCP_FLAT_TOOLS=1`（本仓库开发配置即是），
+    // `buildFlatMcpToolDefinitions` 会直接返回空数组，断言就变成
+    // 「`[]` 不含 `mcp__lsp__find_references`」——看着像 omo 的退役逻辑坏了，
+    // 实际是环境变量把 flat 模式整个关了。
+    delete process.env['OPENAWORK_DISABLE_MCP_FLAT_TOOLS'];
   });
 
   // A-01

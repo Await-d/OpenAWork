@@ -2,6 +2,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
 import type * as Db from '../../infra/db.js';
 import type * as Delivery from '../../handoff/workflow/inbound-delivery-dispatcher.js';
 import { submitInboundWithHistory } from '../../handoff/store/inbound-delivery.js';
+import { SESSION_RUNTIME_THREAD_STALE_AFTER_MS } from '../../session/session-runtime-thread-store.js';
 
 const mocks = vi.hoisted(() => ({ orchestrate: vi.fn() }));
 vi.mock('../../handoff/runner/reception-orchestrator.js', () => ({
@@ -119,7 +120,12 @@ describe('持久入站投递', () => {
     db.sqliteRun("UPDATE sessions SET state_status='running' WHERE id=?", [sessionId]);
     await delivery.dispatchInboundDeliveries({ nowMs: now });
     expect(read(item.record.id)).toMatchObject({ state: 'pending', attempt_count: 0 });
-    await delivery.dispatchInboundDeliveries({ nowMs: now + 21_000 });
+    // 必须越过心跳过期阈值本身，不能写一个比它小的魔数：阈值是
+    // `SESSION_RUNTIME_THREAD_STALE_AFTER_MS`（45s），而这里原先写的是 21s ——
+    // 那时心跳仍算新鲜，会话还停在 running，投递当然不会发生，用例白白变红。
+    await delivery.dispatchInboundDeliveries({
+      nowMs: now + SESSION_RUNTIME_THREAD_STALE_AFTER_MS + 1_000,
+    });
     expect(read(item.record.id)?.state).toBe('delivered');
   });
 

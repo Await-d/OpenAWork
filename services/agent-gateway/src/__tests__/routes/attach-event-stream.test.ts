@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import { runAttachEventStream } from '../../routes/attach-event-stream.js';
 import type { ReplayEvent } from '../../session/session-run-event-replay.js';
-import { RUN_EVENT_MAX_BYTES, RunEventSizeError } from '../../session/run-event-size-budget.js';
+import { RUN_EVENT_MAX_BYTES } from '../../session/run-event-size-budget.js';
 
 const event = (cursor: number): ReplayEvent => ({
   event: { type: 'text_delta', delta: String(cursor) },
@@ -39,7 +39,17 @@ function harness() {
 afterEach(() => vi.useRealTimers());
 
 describe('attach event stream pump', () => {
-  it('rejects an oversized live event before encoding and reports an error without advancing the cursor', async () => {
+  /**
+   * 超限事件必须**跳过**，而不是终结整条流。
+   *
+   * 历史行为是置 `sizeFailure` 并结束连接，于是该轮之后的所有输出全部丢失，
+   * 而且超限行永久留在 `session_run_events` 里 —— 之后每次重连都会在同一条上
+   * 失败，用户只能整页刷新。典型来源是带截图 base64 的 `tool_result`（一张 1MB
+   * 的图就超预算），把它当成「致命错误」等于让一张截图废掉整轮的实时通道。
+   *
+   * 现在的不变量：不编码、不写错误帧、不取消订阅、游标只推进到真正送达的事件上。
+   */
+  it('skips an oversized live event and keeps delivering later events', async () => {
     const h = harness();
     const encode = vi.fn(h.input.encode);
     const unsubscribe = vi.fn();
@@ -52,34 +62,54 @@ describe('attach event stream pump', () => {
         emit = callback;
         return unsubscribe;
       },
+      endsStream: (entry) => entry.cursor === 2,
     });
     await Promise.resolve();
+
     emit?.({
       ...event(1),
       event: { type: 'text_delta', delta: 'x'.repeat(RUN_EVENT_MAX_BYTES + 1) },
     });
-    expect(await pending).toMatchObject({ reason: 'event_too_large', lastCursor: 0 });
+    await Promise.resolve();
+    // 超预算的事件连编码都不该走到。
     expect(encode).not.toHaveBeenCalled();
-    expect(h.response.write.mock.calls[0]?.[0]).toContain('ATTACH_EVENT_TOO_LARGE');
+    // 跳过 ≠ 终止：订阅仍在，流还在等后续事件。
+    expect(unsubscribe).not.toHaveBeenCalled();
+
+    emit?.(event(2));
+    const result = await pending;
+    expect(result).toMatchObject({ reason: 'terminal_event', lastCursor: 2 });
+    const frames = h.response.write.mock.calls.map(([frame]) => frame).join('');
+    expect(frames).toContain('id: 2');
+    expect(frames).not.toContain('ATTACH_EVENT_TOO_LARGE');
     expect(unsubscribe).toHaveBeenCalledOnce();
   });
 
-  it('an oversized replay is not reported as a successful clean EOF', async () => {
+  /** 同上：重放里的超限行也要跳过，继续把后续行送到客户端。 */
+  it('skips an oversized replay row instead of ending the stream', async () => {
     const h = harness();
     const result = await runAttachEventStream({
       ...h.input,
-      createReader: () => () => {
-        throw new RunEventSizeError();
-      },
+      createReader: () => () => ({
+        events: [
+          {
+            ...event(1),
+            event: { type: 'text_delta', delta: 'x'.repeat(RUN_EVENT_MAX_BYTES + 1) },
+          },
+          event(2),
+        ],
+        nextCursor: 2,
+        more: false,
+      }),
       endFrame: () => 'event: attach-replay-end\n\n',
     });
-    expect(result).toMatchObject({ reason: 'event_too_large', lastCursor: 0 });
-    expect(h.response.write.mock.calls.map(([frame]) => frame).join('')).toContain(
-      'ATTACH_EVENT_TOO_LARGE',
-    );
-    expect(h.response.write.mock.calls.map(([frame]) => frame).join('')).not.toContain(
-      'attach-replay-end',
-    );
+
+    expect(result).toMatchObject({ reason: 'replay_complete', lastCursor: 2 });
+    const frames = h.response.write.mock.calls.map(([frame]) => frame).join('');
+    expect(frames).toContain('id: 2');
+    expect(frames).not.toContain('id: 1');
+    expect(frames).toContain('attach-replay-end');
+    expect(frames).not.toContain('ATTACH_EVENT_TOO_LARGE');
   });
 
   it('yields between replay pages and deduplicates concurrent live events', async () => {

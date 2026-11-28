@@ -6,7 +6,23 @@ import type * as RequestWorkflowModule from '../../runtime/request-workflow.js';
 
 process.env['DATABASE_URL'] = ':memory:';
 process.env['OPENAWORK_APP_VERSION'] = '0.0.0-test';
+/**
+ * 两个开关都要显式关掉，缺一不可。
+ *
+ * `browser-live/manager.ts` 的判定是
+ * `OPENAWORK_BROWSER_LIVE === '1' || DESKTOP_AUTOMATION === '1'`：专用开关是
+ * `OPENAWORK_BROWSER_LIVE`，`DESKTOP_AUTOMATION` 只是桌面端 sidecar 一直在用的
+ * 兼容别名。这里原先只关别名，一旦宿主环境里设了专用开关（本仓库开发用的 `.env`
+ * 就是如此），`liveView` 仍会报告 available=true / engine=chromium，本文件
+ * 「disabled runtime」那条断言就会失败 —— 而且只在带 `.env` 的机器上失败，
+ * CI 上反而是绿的，极难排查。
+ *
+ * 注意必须在 `beforeAll` 的动态 import 之前赋值：`browserLiveManager` 是模块级
+ * 单例，`enabled` 在模块求值时就取了一次 `process.env` 快照，之后再改环境变量
+ * 不会生效。
+ */
 process.env['DESKTOP_AUTOMATION'] = '0';
+process.env['OPENAWORK_BROWSER_LIVE'] = '0';
 
 const desktopAutomationMocks = vi.hoisted(() => ({
   back: vi.fn(),

@@ -630,6 +630,11 @@ describe('workspace routes', () => {
     mkdirSync(defaultRoot, { recursive: true });
     const oldPath = join(defaultRoot, 'unbound-rename-old.md');
     const newPath = join(defaultRoot, 'unbound-rename-new.md');
+    // 这里用的是「默认工作区」这个**真实**目录，不走 tmp 夹。上一次运行残留的
+    // newPath 会让本次 rename 直接撞 `target already exists` → 409，用例第二次跑
+    // 必红（首次跑绿只是因为它从没被清过）。先清干净，并在 finally 里收拾现场。
+    rmSync(oldPath, { force: true });
+    rmSync(newPath, { force: true });
     writeFileSync(oldPath, 'rename-me', 'utf8');
 
     const app = await buildApp();
@@ -646,6 +651,9 @@ describe('workspace routes', () => {
       expect(readFileSync(newPath, 'utf8')).toBe('rename-me');
     } finally {
       await app.close();
+      // 必须收拾现场：这两个文件落在真实默认工作区里，不删就会污染下一次运行。
+      rmSync(oldPath, { force: true });
+      rmSync(newPath, { force: true });
     }
   });
 

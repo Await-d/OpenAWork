@@ -32,6 +32,12 @@ function makeCatalog(overrides: Partial<MCPServerToolCatalog>): MCPServerToolCat
 describe('buildFlatMcpToolDefinitions', () => {
   beforeEach(() => {
     vi.resetModules();
+    // 必须先清掉：宿主的 `.env` 可能设了 `OPENAWORK_DISABLE_MCP_FLAT_TOOLS=1`
+    // （本仓库的开发配置就是如此），而 `isFlatMcpToolsDisabled()` 是**调用时**
+    // 读 process.env。原来的写法只在 afterEach 删，于是第一条用例跑完之前，
+    // 环境里的 '1' 已经让除「env escape hatch」之外的每条用例都拿到空数组 ——
+    // 报错形如「flat 工具定义恒为空」，看起来像实现坏了，其实只是环境变量没清。
+    delete process.env['OPENAWORK_DISABLE_MCP_FLAT_TOOLS'];
   });
 
   afterEach(() => {

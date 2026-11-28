@@ -6,6 +6,30 @@ import type { ChannelEvent, ChannelInstance } from '../../channels/types.js';
 const originalFetch = globalThis.fetch;
 let dbModule: typeof DbModule;
 
+/**
+ * `close` 事件的等价体。
+ *
+ * 为什么不用真的 `CloseEvent`：本套测试跑在 `environment: 'node'` 下，Node
+ * 只在 `undici` 的 WebSocket 里才提供该构造器，全局没有 —— 于是 `new
+ * CloseEvent(...)` 直接抛 `ReferenceError: CloseEvent is not defined`，而它发生在
+ * `FakeWebSocket.close()` 内部，被 `QQGatewayClient` 的重连逻辑调用后变成一条
+ * 未处理的 rejection：客户端状态机中途断掉，整组用例连锁失败，报错点看起来像
+ * 渠道逻辑坏了。
+ *
+ * 生产代码只关心「有 close 事件」这件事（`addEventListener('close', ...)`
+ * 不读 `code` / `reason`），所以用带同名属性的 `Event` 子类即可保持语义。
+ */
+class FakeCloseEvent extends Event {
+  readonly code: number;
+  readonly reason: string;
+
+  constructor(code: number, reason: string) {
+    super('close');
+    this.code = code;
+    this.reason = reason;
+  }
+}
+
 class FakeWebSocket extends EventTarget {
   static readonly CONNECTING = 0;
   static readonly OPEN = 1;
@@ -40,7 +64,7 @@ class FakeWebSocket extends EventTarget {
   close(): void {
     this.closeCount += 1;
     this.readyState = FakeWebSocket.CLOSED;
-    this.dispatchEvent(new CloseEvent('close', { code: 1000, reason: 'test-close' }));
+    this.dispatchEvent(new FakeCloseEvent(1000, 'test-close'));
   }
 }
 

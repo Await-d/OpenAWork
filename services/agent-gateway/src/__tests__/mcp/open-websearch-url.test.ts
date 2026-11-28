@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import { config as upstreamConfig } from 'open-websearch/build/config.js';
 import {
   __setDnsLookupForTests,
   isPublicHttpUrl as isUpstreamPublicHttpUrl,
@@ -8,6 +9,14 @@ import {
   isPublicHttpUrl,
   readPublicUrlError,
 } from '../../mcp/open-websearch-url.js';
+
+/**
+ * 宿主 `.env` 可能设了 `FAKE_IP_CIDRS`（本仓库开发配置就是如此）。上游
+ * `config.js` 在**模块求值**时就把 `process.env.FAKE_IP_CIDRS` 读进
+ * `config.fakeIpCidrs` 快照 —— 之后在用例里删环境变量不会再生效，只能在运行期
+ * 改这个可变配置对象（上游自己的测试也是这么做的），并在用例结束后还原。
+ */
+const originalFakeIpCidrs = [...upstreamConfig.fakeIpCidrs];
 
 const CLASSIFICATION_CASES = [
   'http://127.0.0.1/',
@@ -36,6 +45,7 @@ describe('isPublicHttpUrl upstream contract', () => {
 describe('readPublicUrlError 诊断后缀', () => {
   afterEach(() => {
     __setDnsLookupForTests();
+    upstreamConfig.fakeIpCidrs = [...originalFakeIpCidrs];
   });
 
   it('字面量私有地址 / 非 HTTP 协议只返回通用文案，不做 DNS 解析', async () => {
@@ -52,6 +62,10 @@ describe('readPublicUrlError 诊断后缀', () => {
   });
 
   it('解析到非公网地址时补充 fake-IP 提示（Clash 198.18.0.0/15）', async () => {
+    // 先清空放行表，让 198.18.x 走「非公网 → 拒绝」这条路径。不清的话，宿主
+    // `.env` 里的 `FAKE_IP_CIDRS=198.18.0.0/15` 会让上游直接放行，
+    // `readPublicUrlError` 返回 null，本用例连断言都无从谈起。
+    upstreamConfig.fakeIpCidrs = [];
     __setDnsLookupForTests(async () => [{ address: '198.18.6.204', family: 4 }]);
 
     const message = await readPublicUrlError(
