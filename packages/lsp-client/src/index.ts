@@ -1,6 +1,7 @@
 import { exec } from 'node:child_process';
 import { findServerForFile, findServersForFile, ALL_SERVERS, whichSync } from './server.js';
 import { createLSPClient } from './client.js';
+import { selectIdleClientsToEvict } from './client-idle-eviction.js';
 import { isPathInside } from './diagnostics-scope.js';
 import type {
   LSPServerInfo,
@@ -37,6 +38,36 @@ const SEVERITY_MAP: Record<number, DiagnosticSummary['severity']> = {
   4: 'hint',
 };
 
+/**
+ * 语言服务进程缓存的上界（详见 `client-idle-eviction.ts` 的说明）。
+ *
+ * 这两个值不是「性能调优」，而是**内存安全阀**：`clients` 按 `serverId::root` 缓存，
+ * 每多一个项目根就多一组 `typescript-language-server` + `tsserver`，单组实测可达
+ * 2GB 以上且永不退出。上限取 4（覆盖「一个 TS + 一个 dotnet + 少量其它语言」的
+ * 常见组合），空闲 TTL 取 30 分钟（远大于单次 LSP 请求，误杀概率可忽略；被回收
+ * 的项目下次请求会重新 spawn，代价是一次几秒的冷启动）。
+ */
+const DEFAULT_LSP_CLIENT_MAX_LIVE = 4;
+const DEFAULT_LSP_CLIENT_IDLE_TTL_MS = 30 * 60 * 1000;
+
+/** `<= 0` 表示关闭该判据；非数字同样回退默认值（不因拼错 env 而放开上界）。 */
+function resolveNonNegativeEnv(name: string, fallback: number): number {
+  const raw = globalThis.process?.env?.[name];
+  if (raw === undefined || raw === null || raw.trim() === '') {
+    return fallback;
+  }
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) ? Math.floor(parsed) : fallback;
+}
+
+function resolveLspClientMaxLive(): number {
+  return resolveNonNegativeEnv('OPENAWORK_LSP_CLIENT_MAX_LIVE', DEFAULT_LSP_CLIENT_MAX_LIVE);
+}
+
+function resolveLspClientIdleTtlMs(): number {
+  return resolveNonNegativeEnv('OPENAWORK_LSP_CLIENT_IDLE_TTL_MS', DEFAULT_LSP_CLIENT_IDLE_TTL_MS);
+}
+
 function isBinaryInstalled(binary: string | string[] | undefined): boolean {
   if (!binary) return false;
   const binaries = Array.isArray(binary) ? binary : [binary];
@@ -47,6 +78,14 @@ function isBinaryInstalled(binary: string | string[] | undefined): boolean {
 
 export class LSPManager {
   private clients: LSPClientInfo[] = [];
+  /**
+   * 每个已启动语言服务的最后使用时刻。淘汰判据只读这张表，因此**所有命中缓存的
+   * 路径都必须 touch**（见 `getOrSpawnClient`）——漏 touch 会让活跃的 client 被
+   * 当成空闲回收，下一次请求又要冷启动。
+   */
+  private clientLastUsedAt = new Map<LSPClientInfo, number>();
+  /** 淘汰进行中标记：避免并发 spawn 各自触发一轮淘汰，把同一 client 关两次。 */
+  private evicting = false;
   private spawning = new Map<string, Promise<LSPClientInfo | undefined>>();
   /** serverId → 进行中的安装（并发去重，见 `ensureInstalled`）。 */
   private installs = new Map<string, Promise<boolean>>();
@@ -93,7 +132,10 @@ export class LSPManager {
     }
 
     const existing = this.findClient(serverInfo.id, root);
-    if (existing) return existing;
+    if (existing) {
+      this.clientLastUsedAt.set(existing, Date.now());
+      return existing;
+    }
 
     const pending = this.spawning.get(key);
     if (pending) return pending;
@@ -121,6 +163,10 @@ export class LSPManager {
           },
         });
         this.clients.push(client);
+        this.clientLastUsedAt.set(client, Date.now());
+        // 新起一组进程后顺手回收空闲旧组。**不能 await**：淘汰要走 JSON-RPC
+        // shutdown 并等进程退出，await 会把本次 LSP 请求拖到旧进程关停之后。
+        void this.evictIdleClients();
         return client;
       } catch {
         this.broken.add(key);
@@ -297,9 +343,56 @@ export class LSPManager {
     }
   }
 
+  /**
+   * 回收空闲的语言服务进程（数量上限 + 空闲 TTL，判据见 `client-idle-eviction.ts`）。
+   *
+   * 由「新 spawn 出一组 client」触发，也可由调用方在维护窗口手动调用。**淘汰不是
+   * 免费操作**：它要发 JSON-RPC `shutdown`、等 `exit` 再 kill 子进程，所以：
+   *   - 不 await（调用方用 `void`），绝不把 LSP 请求拖到旧进程退出之后；
+   *   - 先从 `clients` 摘除再关停，期间新请求不会再命中一个正在退出的连接；
+   *   - `evicting` 互斥，避免并发 spawn 各自触发一轮把同一 client 关两次。
+   *
+   * 已知边界：正在处理中的请求若恰好命中被淘汰的 client（同一组进程在 TTL 边界上
+   * 被并发使用），该次请求会拿到空结果（各方法本来就有 `?? []` / `?? null` 兜底），
+   * 下一次调用会重新 spawn。这个窗口远小于 TTL，且代价只是一次冷启动，可以接受。
+   */
+  async evictIdleClients(now = Date.now()): Promise<void> {
+    if (this.evicting) {
+      return;
+    }
+
+    const victims = selectIdleClientsToEvict({
+      clients: this.clients,
+      lastUsedAt: this.clientLastUsedAt,
+      now,
+      idleTtlMs: resolveLspClientIdleTtlMs(),
+      maxLive: resolveLspClientMaxLive(),
+    });
+    if (victims.length === 0) {
+      return;
+    }
+
+    this.evicting = true;
+    try {
+      for (const victim of victims) {
+        this.clients = this.clients.filter((client) => client !== victim);
+        this.clientLastUsedAt.delete(victim);
+        try {
+          await victim.shutdown();
+        } catch (error) {
+          // 关停失败只告警：子进程可能已经自己退出，这不是需要上报的故障。
+          console.warn('[lsp] 空闲语言服务关停失败:', error);
+        }
+      }
+    } finally {
+      this.evicting = false;
+    }
+  }
+
   async shutdown(): Promise<void> {
     await Promise.allSettled(this.clients.map((c) => c.shutdown()));
     this.clients = [];
+    this.clientLastUsedAt.clear();
     this.spawning.clear();
     this.broken.clear();
   }
