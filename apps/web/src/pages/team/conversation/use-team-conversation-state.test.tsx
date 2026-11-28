@@ -849,6 +849,105 @@ describe('useTeamConversationState — 加载快照', () => {
     expect(fetchMock.mock.calls[1]?.[0]).toContain('messageLimit=100');
     expect(result.current.hiddenMessageCount).toBe(20);
   });
+
+  it('loadEarlierMessages 不会被在飞 reload 吞掉（否则「点了没反应」）', async () => {
+    // 第 2 个请求（模拟 running 期间 2.5s 轮询起的 reload）被挂住，直到测试显式放行。
+    let releaseInFlight: (() => void) | null = null;
+    let requestCount = 0;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      requestCount += 1;
+      if (requestCount === 2) {
+        await new Promise<void>((resolve) => {
+          releaseInFlight = resolve;
+        });
+      }
+      const url = typeof input === 'string' ? input : input.toString();
+      const messageLimit = Number(new URL(url).searchParams.get('messageLimit') ?? '0');
+      // 窗口 50 只回 20 轮 user；窗口 ≥100 回 40 轮 → hiddenMessageCount 从 40 降到 20。
+      const userTurnCount = messageLimit >= 100 ? 40 : 20;
+      const messages = Array.from({ length: userTurnCount }).flatMap((_, index) => [
+        {
+          id: `u-${index + 1}`,
+          role: 'user',
+          content: `用户消息 ${index + 1}`,
+          createdAtMs: 1700000000000 + index * 2000,
+        },
+        {
+          id: `a-${index + 1}`,
+          role: 'assistant',
+          content: `助手回复 ${index + 1}`,
+          createdAtMs: 1700000001000 + index * 2000,
+        },
+      ]);
+      return new Response(
+        JSON.stringify({
+          recovery: {
+            pendingPermissions: [],
+            pendingQuestions: [],
+            session: { id: SESSION_ID, state_status: 'idle', messages },
+            todoLanes: { lanes: [] },
+            tasks: [],
+            children: [],
+            ratings: [],
+            activeStream: null,
+            totalTurnCount: 60,
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { result } = renderHook(() =>
+      useTeamConversationState({
+        sessionId: SESSION_ID,
+        currentUserEmail: EMAIL,
+        gatewayUrl: GATEWAY,
+        token: TOKEN,
+      }),
+    );
+
+    await waitFor(() => {
+      expect(result.current.isSessionSnapshotReady).toBe(true);
+    });
+    expect(result.current.hiddenMessageCount).toBe(40);
+
+    // 造一个「在飞 reload」：`reload` 顶部按 sessionId 去重，它的 `messageLimit` 在同步段
+    // 就被读走（扩容前的 50），因此后续任何 join 它的调用都拿不到更大的窗口。
+    let inFlightReload: Promise<void> = Promise.resolve();
+    act(() => {
+      inFlightReload = result.current.reload();
+    });
+    await flushAsyncWork(4);
+    expect(releaseInFlight).not.toBeNull();
+    expect(String(fetchMock.mock.calls[1]?.[0])).toContain('messageLimit=50');
+
+    // 此刻点「上滑继续加载更早消息」：必须另发一次带扩容窗口的请求，
+    // 而不是 join 在飞那次（join 的表现就是「加载态复位了、一条更早的消息都没多出来」）。
+    let loadEarlierDone: Promise<void> = Promise.resolve();
+    act(() => {
+      loadEarlierDone = result.current.loadEarlierMessages();
+    });
+    await flushAsyncWork(4);
+
+    await act(async () => {
+      releaseInFlight?.();
+      await inFlightReload;
+      await loadEarlierDone;
+    });
+
+    const requestedUrls = fetchMock.mock.calls.map((call) => String(call[0]));
+    expect(requestedUrls.some((url) => url.includes('messageLimit=100'))).toBe(true);
+    expect(result.current.hiddenMessageCount).toBe(20);
+
+    // 成功路径的加载态复位挂在 rAF 上（新消息已提交后才量 scrollHeight），等它跑完。
+    await act(async () => {
+      await new Promise<void>((resolve) => {
+        requestAnimationFrame(() => resolve());
+      });
+    });
+    expect(result.current.isLoadingEarlier).toBe(false);
+  });
 });
 
 describe('useTeamConversationState — composer setter 暴露', () => {

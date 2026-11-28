@@ -506,8 +506,36 @@ export function useTeamConversationSnapshot(
     const prevScrollHeight = sr?.scrollHeight ?? 0;
     const prevScrollTop = sr?.scrollTop ?? 0;
 
-    requestedTurnLimitRef.current += TEAM_CONVERSATION_LOAD_MORE_TURN_INCREMENT;
-    await reload();
+    const previousTurnLimit = requestedTurnLimitRef.current;
+    requestedTurnLimitRef.current = previousTurnLimit + TEAM_CONVERSATION_LOAD_MORE_TURN_INCREMENT;
+
+    // ⚠️ 必须先把「在飞 reload」等落地，再发自己的请求。
+    // `reload` 顶部按 sessionId 去重，而在飞那次的 `messageLimit` 是在**同步段**就读走的
+    // （扩容前的窗口，见 `reload` 里 `getRecoveryResult` 的入参）。直接 `await reload()`
+    // 会 join 它 ⇒ 请求一次都没发出去、窗口却已经 +50，表现是「点了没反应」：加载态复位了、
+    // 一条更早的消息都没多出来，用户只能再点一次。
+    // 会话 running / paused 期间轮询每 2.5s 起一次 reload，撞上这个窗口的概率很高。
+    const inFlight = reloadPromiseRef.current;
+    if (inFlight && inFlight.sessionId === sessionId) {
+      await inFlight.promise.catch(() => undefined);
+    }
+
+    try {
+      await reload();
+    } catch (error) {
+      // 兜底复位：`reload` 正常路径不会抛（`getRecoveryResult` 把网络 / HTTP 错误都收成
+      // `{ ok: false }`），但一旦抛出，`isLoadingEarlierRef` 这个一次性守卫会留在 true ——
+      // 按钮与 `onNearTop` 的自动触发双双失效，按钮还一直显示「加载中…」。
+      // 窗口一并回滚：什么都没取到就不该把 messageLimit 推高。
+      requestedTurnLimitRef.current = previousTurnLimit;
+      isLoadingEarlierRef.current = false;
+      setIsLoadingEarlier(false);
+      const message = error instanceof Error ? error.message : '未知错误';
+      // 失败必须让用户看见：`snapshotError` 经 TeamConversationView 汇入 `streamError`，
+      // 由 ChatStreamErrorBar 渲染成可关闭的错误条。静默失败会被读成「没有更早的消息了」。
+      setSnapshotError(`加载更早消息失败，请重试：${message}`);
+      return;
+    }
 
     // 加载完成后恢复滚动位置：新插入的消息高度 = 新 scrollHeight - 旧 scrollHeight
     requestAnimationFrame(() => {
@@ -519,7 +547,8 @@ export function useTeamConversationSnapshot(
       isLoadingEarlierRef.current = false;
       setIsLoadingEarlier(false);
     });
-  }, [reload, scrollRegionRef]);
+    // 补齐编译器推断出的依赖（`sessionId` 用于判定在飞 reload 是否属于当前会话）。
+  }, [reload, scrollRegionRef, sessionId, setSnapshotError]);
 
   // ─── 当 sessionId 变化时自动 reload ─────────────────────────────
   useEffect(() => {
@@ -761,11 +790,6 @@ export function useTeamConversationSnapshot(
         : {}),
     });
   }, [sessionId, enabled, roleLayer, resolvedParentSessionId, sessionMetadata, sessionStateStatus]);
-
-  const loadEarlierMessages = useCallback(async (): Promise<void> => {
-    requestedTurnLimitRef.current += TEAM_CONVERSATION_LOAD_MORE_TURN_INCREMENT;
-    await reload();
-  }, [reload]);
 
   return {
     messages,
