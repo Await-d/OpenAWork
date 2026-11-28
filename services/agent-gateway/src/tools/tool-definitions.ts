@@ -22,6 +22,7 @@ import {
 import { createEditTool } from './edit-tools.js';
 import { createMultiEditTool } from './multi-edit-tool.js';
 import { batchToolDefinition } from './batch-tools.js';
+import { codeRunToolDefinition } from './code-tools.js';
 import { createSkillTool } from '../skill/skill-tools.js';
 import { bashToolDefinition } from './bash-tools.js';
 import { applyPatchToolDefinition } from './apply-patch-tools.js';
@@ -180,6 +181,7 @@ const MODEL_VISIBLE_GATEWAY_TOOLS = [
   multiEditTool,
   skillTool,
   batchToolDefinition,
+  codeRunToolDefinition,
   bashToolDefinition,
   runBashInBackgroundToolDefinition,
   bashOutputToolDefinition,

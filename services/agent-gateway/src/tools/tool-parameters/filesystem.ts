@@ -119,6 +119,22 @@ export function buildFilesystemParameters(name: string): ToolParameters | undefi
         required: ['tool_calls'],
         additionalProperties: false,
       };
+    case 'run_code':
+      return {
+        type: 'object',
+        properties: {
+          code: {
+            type: 'string',
+            description: '要执行的 JavaScript 函数体；用 `return` 交出结论',
+          },
+          timeoutMs: {
+            type: 'integer',
+            description: '执行预算（毫秒）',
+          },
+        },
+        required: ['code'],
+        additionalProperties: false,
+      };
     case 'patch':
       return {
         type: 'object',

@@ -264,6 +264,7 @@ import {
   handleRunBashInBackgroundTool,
 } from './sandbox/handlers/bash.js';
 import { handleBatchTool } from './sandbox/handlers/batch.js';
+import { handleCodeRunTool } from './sandbox/handlers/code.js';
 import {
   handleEnterPlanModeTool,
   handleExitPlanModeTool,
@@ -593,6 +594,8 @@ async function executeGatewayManagedToolImpl(
       return await handleLspRenameTool(handlerContext);
 
     if (request.toolName === 'batch') return await handleBatchTool(handlerContext);
+
+    if (request.toolName === 'run_code') return await handleCodeRunTool(handlerContext);
 
     if (request.toolName === 'skill') return await handleSkillTool(handlerContext);
 

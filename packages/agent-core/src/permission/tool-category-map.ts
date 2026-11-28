@@ -99,6 +99,13 @@ const BASE_TOOL_TO_CATEGORY = {
   // 会话管理：重命名标题、切换/解绑工作目录。均为会话级副作用，默认 ask。
   session_rename: 'session',
   session_move: 'session',
+  // `run_code` 执行模型生成的代码，与 bash 同级风险，必须默认 ask。
+  //
+  // 刻意映射到 `custom` 而不是 `bash`：bash 的审批规则是**命令前缀**匹配
+  // （`cd *` / `ls *`），对一段 JS 源码毫无意义；映射过去只会让用户在 bash 上
+  // 放行的通配规则以一种看不懂的方式牵连到代码执行。`custom` 的默认动作是
+  // `ask`，且审批弹窗展示的是结构化入参（含完整 code），语义更准确。
+  run_code: 'custom',
 } as const;
 
 export const TOOL_TO_PERMISSION_CATEGORY: Readonly<Record<string, string>> = {

@@ -93,7 +93,10 @@ export function ToolCallDisplay(props: ToolCallDisplayProps) {
     return null; // Task tools handled separately by TaskToolInline
   }
 
-  if (normalized === 'batch') {
+  // `run_code`（PTC）复用 batch 的卡片：两者的 output 都带一组子调用记录
+  // （`subTools` 契约同源），差别只在 `run_code` 的 `result` 是代码结论。
+  // 不为它单独写一张卡，是为了避免两套子调用渲染各自演化、逐渐分叉。
+  if (normalized === 'batch' || normalized === 'run_code') {
     return (
       <BatchToolCallCard
         approvalActions={props.approvalActions}

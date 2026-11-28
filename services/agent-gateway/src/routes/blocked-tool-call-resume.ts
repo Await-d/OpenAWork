@@ -71,23 +71,41 @@ export function deferBlockedToolCalls(input: {
 function readResumeCompletedSubCalls(part: { output?: unknown }): ResumedSubCallOutcome[] {
   const output = part.output;
   if (!output || typeof output !== 'object') return [];
-  const results = (output as { results?: unknown }).results;
-  if (!Array.isArray(results)) return [];
+  const container = output as { results?: unknown; calls?: unknown };
+  /**
+   * 两个容器都要读：`batch` 的子调用记录在 `results`，`run_code` 的在 `calls`。
+   * 条目形状同源（identity / status / isError / durationMs），差别只在输出字段——
+   * batch 留完整 `output`，run_code 只留 `preview`（全文刻意不回传模型）。
+   *
+   * 漏读 `calls` 的后果不是「少一条审计」，而是 run_code 在审批重放时把已完成
+   * 的子调用**再执行一遍**（`write` / `bash` 做第二次）—— 与 batch 修过的
+   * P0-1 是同一个缺陷，只是换了个工具。
+   */
+  const lists = [container.results, container.calls].filter((value): value is unknown[] =>
+    Array.isArray(value),
+  );
+  if (lists.length === 0) return [];
 
   const collected: ResumedSubCallOutcome[] = [];
-  for (const entry of results) {
-    if (!entry || typeof entry !== 'object') continue;
-    const record = entry as Record<string, unknown>;
-    if (record['status'] !== 'completed') continue;
-    const identity = record['identity'];
-    if (typeof identity !== 'string' || identity.length === 0) continue;
-    const durationMs = record['durationMs'];
-    collected.push({
-      identity,
-      output: record['output'],
-      isError: record['isError'] === true,
-      ...(typeof durationMs === 'number' ? { durationMs } : {}),
-    });
+  for (const list of lists) {
+    for (const entry of list) {
+      if (!entry || typeof entry !== 'object') continue;
+      const record = entry as Record<string, unknown>;
+      if (record['status'] !== 'completed') continue;
+      const identity = record['identity'];
+      if (typeof identity !== 'string' || identity.length === 0) continue;
+      const durationMs = record['durationMs'];
+      collected.push({
+        identity,
+        // batch 有完整 `output`；run_code 只有 `preview`，包成同形状交给消费方。
+        output:
+          record['output'] !== undefined
+            ? record['output']
+            : { preview: record['preview'], isError: record['isError'] === true },
+        isError: record['isError'] === true,
+        ...(typeof durationMs === 'number' ? { durationMs } : {}),
+      });
+    }
   }
   return collected;
 }

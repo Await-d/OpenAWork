@@ -459,6 +459,7 @@ export const TOOL_WHITELIST = new Set<string>([
   // 实例白名单才没暴露问题）；静态表补齐，visible/whitelist/category 三者对齐。
   'multi_edit',
   'batch',
+  'run_code',
   'skill',
   // 子代理工具的**规范名**(`TASK_TOOL_NAME`)。模型可见名就是 `subagent`
   // (见 `tool-definitions.ts` 的 `getVisibleToolName`),而静态白名单此前只
