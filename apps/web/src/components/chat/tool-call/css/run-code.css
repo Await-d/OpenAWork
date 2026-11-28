@@ -1,0 +1,237 @@
+/* ═══════════════════════════════════════════════════════════════════
+ * tool-call/css/run-code.css
+ *
+ * `run_code`（PTC）卡片：结论常驻 + 代码/日志/子调用折叠。
+ *
+ * 与 batch.css 的取舍差异：batch 的主体是子调用行，run_code 的主体是**结论**。
+ * 所以这里 `-result` 用「带左强调边的块」把结论从过程信息里拉出来，子调用退到
+ * 折叠区，且每条子调用只占一行（没有 input 可展开，参数本就没落库）。
+ * ═══════════════════════════════════════════════════════════════════ */
+
+.tool-call-run-code {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  border: none;
+  padding: 0;
+  background: transparent;
+  min-width: 0;
+}
+
+.tool-call-run-code-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  padding: 0 2px;
+  min-width: 0;
+}
+
+.tool-call-run-code-name {
+  font-weight: 700;
+  color: var(--fg-strong);
+  letter-spacing: 0.02em;
+  flex: 0 0 auto;
+}
+
+.tool-call-run-code-meta {
+  flex: 1;
+  font-size: 10.5px;
+  color: var(--fg-muted);
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tool-call-run-code-elapsed {
+  font-size: 10.5px;
+  color: var(--fg-subtle);
+  font-variant-numeric: tabular-nums;
+  flex: 0 0 auto;
+}
+
+.tool-call-run-code-spinner {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border: 1.5px solid color-mix(in oklch, var(--accent) 35%, transparent);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: tool-call-run-code-spin 0.7s linear infinite;
+  flex: 0 0 auto;
+}
+
+@keyframes tool-call-run-code-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* ── 结论块：常驻可见，左强调边把它和过程信息分开 ── */
+
+.tool-call-run-code-result {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  border-left: 2px solid color-mix(in oklch, var(--accent) 45%, transparent);
+  border-radius: 4px;
+  background: var(--bg-surface);
+  min-width: 0;
+}
+
+.tool-call-run-code-result[data-failed='true'] {
+  border-left-color: var(--danger);
+  background: color-mix(in oklch, var(--danger) 5%, transparent);
+}
+
+.tool-call-run-code-result-label {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--fg-muted);
+  text-transform: none;
+}
+
+.tool-call-run-code-pre {
+  margin: 0;
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--fg-default);
+  /* 长结论 / 长代码：限高滚动，避免把整条消息撑成一面墙。 */
+  max-height: 240px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* ── 降级提示：不是错误，是「数据不完整」的告知 ── */
+
+.tool-call-run-code-degraded {
+  margin: 0;
+  padding: 5px 8px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  line-height: 1.5;
+  color: var(--fg-muted);
+  background: color-mix(in oklch, var(--warning, var(--accent)) 8%, transparent);
+}
+
+/* ── 详情折叠 ── */
+
+.tool-call-run-code-details-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  align-self: flex-start;
+  padding: 2px 6px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  font-size: 10.5px;
+  color: var(--fg-muted);
+  cursor: pointer;
+}
+
+.tool-call-run-code-details-toggle:hover {
+  background: var(--bg-overlay);
+  color: var(--fg-default);
+}
+
+.tool-call-run-code-details-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.tool-call-run-code-details-hint {
+  color: var(--fg-subtle);
+}
+
+.tool-call-run-code-details {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 6px 0 0 8px;
+  border-left: 1px solid var(--border-subtle);
+  min-width: 0;
+}
+
+/* ── 子调用行：单行、可换行、预览截断 ── */
+
+.tool-call-run-code-calls {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  min-width: 0;
+}
+
+.tool-call-run-code-call {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 3px 6px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  min-width: 0;
+}
+
+.tool-call-run-code-call[data-call-status='completed'] {
+  background: color-mix(in oklch, var(--success) 4%, transparent);
+}
+
+.tool-call-run-code-call[data-call-status='error'] {
+  background: color-mix(in oklch, var(--danger) 5%, transparent);
+}
+
+.tool-call-run-code-call[data-call-status='pending'] {
+  background: var(--bg-overlay);
+}
+
+.tool-call-run-code-call-tool {
+  font-weight: 600;
+  color: var(--fg-strong);
+  flex: 0 0 auto;
+}
+
+.tool-call-run-code-call-status {
+  flex: 0 0 auto;
+  color: var(--fg-muted);
+}
+
+.tool-call-run-code-call[data-call-status='completed'] .tool-call-run-code-call-status {
+  color: var(--success);
+}
+
+.tool-call-run-code-call[data-call-status='error'] .tool-call-run-code-call-status {
+  color: var(--danger);
+}
+
+.tool-call-run-code-call-resumed {
+  flex: 0 0 auto;
+  padding: 0 4px;
+  border-radius: 3px;
+  font-size: 9.5px;
+  color: var(--fg-muted);
+  background: var(--bg-overlay);
+}
+
+.tool-call-run-code-call-duration {
+  flex: 0 0 auto;
+  color: var(--fg-subtle);
+  font-variant-numeric: tabular-nums;
+}
+
+.tool-call-run-code-call-preview {
+  flex: 1 1 160px;
+  min-width: 0;
+  color: var(--fg-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

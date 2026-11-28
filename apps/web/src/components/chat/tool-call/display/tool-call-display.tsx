@@ -3,6 +3,7 @@ import { shellToolTerminalId, useShellProgress } from '../../shell-progress.js';
 import { isSubagentToolName } from '@openAwork/shared-ui';
 import type { ToolCallCardProps } from '@openAwork/shared-ui';
 import { BatchToolCallCard } from '../cards/batch-tool-call-card.js';
+import { RunCodeToolCallCard } from '../cards/run-code-tool-call-card.js';
 import { BlockToolCall } from './block-tool-call.js';
 import { ComputerUseToolCard } from '../cards/computer-use-tool-card.js';
 import { DesktopToolCard } from '../cards/desktop-tool-card.js';
@@ -93,10 +94,23 @@ export function ToolCallDisplay(props: ToolCallDisplayProps) {
     return null; // Task tools handled separately by TaskToolInline
   }
 
-  // `run_code`（PTC）复用 batch 的卡片：两者的 output 都带一组子调用记录
-  // （`subTools` 契约同源），差别只在 `run_code` 的 `result` 是代码结论。
-  // 不为它单独写一张卡，是为了避免两套子调用渲染各自演化、逐渐分叉。
-  if (normalized === 'batch' || normalized === 'run_code') {
+  // `run_code`（PTC）与 batch 是**两张卡**：batch 的主体是子调用行，run_code 的
+  // 主体是代码结论（`result`）。把结论埋进通用输出里，用户得展开原始 JSON 才
+  // 看得到模型真正的依据——那等于没做呈现。
+  if (normalized === 'run_code') {
+    return (
+      <RunCodeToolCallCard
+        approvalActions={props.approvalActions}
+        kind={props.kind}
+        input={props.input}
+        output={props.output}
+        status={props.status}
+        isError={props.isError}
+      />
+    );
+  }
+
+  if (normalized === 'batch') {
     return (
       <BatchToolCallCard
         approvalActions={props.approvalActions}

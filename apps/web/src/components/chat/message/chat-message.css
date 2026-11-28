@@ -3,6 +3,7 @@
  * See `./tool-call/css/` for the breakdown. */
 @import '../tool-call/css/base.css';
 @import '../tool-call/css/batch.css';
+@import '../tool-call/css/run-code.css';
 @import '../tool-call/css/shared.css';
 @import '../tool-call/css/image-preview.css';
 @import '../tool-call/css/previews.css';
