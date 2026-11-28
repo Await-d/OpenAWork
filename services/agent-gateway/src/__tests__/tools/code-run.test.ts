@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   CODE_RUN_CALL_PREVIEW_CHARS,
   CODE_RUN_MAX_CODE_CHARS,
@@ -264,5 +264,45 @@ describe('run_code（PTC）', () => {
     );
     expect(tooLong?.isError).toBe(true);
     expect(String(tooLong?.output)).toContain(String(CODE_RUN_MAX_CODE_CHARS));
+  });
+});
+
+/**
+ * `OPENAWORK_DISABLE_RUN_CODE=1` 是整体停用开关。两层都要生效，缺一不可：
+ * 只隐藏定义挡不住手工构造的请求（历史会话重放 / 第三方客户端），
+ * 只拦执行又会让模型看到一个必然失败的工具。
+ */
+describe('run_code 整体停用开关', () => {
+  afterEach(() => {
+    delete process.env['OPENAWORK_DISABLE_RUN_CODE'];
+  });
+
+  it('禁用时 handler 直接拒绝，不执行任何代码', async () => {
+    process.env['OPENAWORK_DISABLE_RUN_CODE'] = '1';
+    const executed: string[] = [];
+
+    const result = await handleCodeRunTool(
+      makeCtx({
+        code: "await tools.echo({ value: 'should-not-run' }); return 1;",
+        executeNestedTool: makeEchoExecutor(executed),
+      }),
+    );
+
+    expect(result?.isError).toBe(true);
+    expect(String(result?.output)).toContain('OPENAWORK_DISABLE_RUN_CODE');
+    // 关键：代码根本没被执行，子调用一次也没发生。
+    expect(executed).toEqual([]);
+  });
+
+  it('禁用时不出现在模型工具面，未禁用时在', async () => {
+    const { buildGatewayToolDefinitions } = await import('../../tools/tool-definitions.js');
+    const namesWhenEnabled = buildGatewayToolDefinitions().map((entry) => entry.function.name);
+    expect(namesWhenEnabled).toContain('run_code');
+
+    process.env['OPENAWORK_DISABLE_RUN_CODE'] = '1';
+    const namesWhenDisabled = buildGatewayToolDefinitions().map((entry) => entry.function.name);
+    expect(namesWhenDisabled).not.toContain('run_code');
+    // 只影响自己：其它工具不受牵连。
+    expect(namesWhenDisabled).toContain('batch');
   });
 });

@@ -32,6 +32,7 @@ import {
   CODE_RUN_RESULT_MAX_CHARS,
   CODE_RUN_TIMEOUT_DEFAULT_MS,
   CODE_RUN_TIMEOUT_MAX_MS,
+  isCodeRunDisabled,
 } from '../../code-tools.js';
 import type { SandboxHandlerContext } from '../context.js';
 import { buildSubCallIdentity, ResumedSubCallPool } from '../sub-call-identity.js';
@@ -157,6 +158,16 @@ export async function handleCodeRunTool(
   ctx: SandboxHandlerContext,
 ): Promise<ToolCallResult | null> {
   const { request, rawInput, executionContext } = ctx;
+
+  // 整体停用开关。必须与 `tool-definitions` 的工具面过滤同时存在：只隐藏定义
+  // 挡不住手工构造的请求（历史会话重放、第三方客户端），只拦执行又会让模型
+  // 看到一个必然失败的工具。
+  if (isCodeRunDisabled()) {
+    return errorResult(
+      request,
+      'run_code 已被当前部署禁用（OPENAWORK_DISABLE_RUN_CODE=1）。请改用 batch 或单条工具调用。',
+    );
+  }
 
   const codeValue = rawInput.code;
   if (typeof codeValue !== 'string' || codeValue.trim().length === 0) {

@@ -22,7 +22,7 @@ import {
 import { createEditTool } from './edit-tools.js';
 import { createMultiEditTool } from './multi-edit-tool.js';
 import { batchToolDefinition } from './batch-tools.js';
-import { codeRunToolDefinition } from './code-tools.js';
+import { codeRunToolDefinition, isCodeRunDisabled } from './code-tools.js';
 import { createSkillTool } from '../skill/skill-tools.js';
 import { bashToolDefinition } from './bash-tools.js';
 import { applyPatchToolDefinition } from './apply-patch-tools.js';
@@ -241,6 +241,22 @@ const MODEL_VISIBLE_GATEWAY_TOOLS = [
   toolSearchDefinition,
 ] as const;
 
+/**
+ * 当前进程下模型可见的内置工具。
+ *
+ * 存在的唯一理由是给 `run_code` 一个整体关停开关
+ * （`OPENAWORK_DISABLE_RUN_CODE=1`）：关掉后它既不出现在工具定义里，也不进入
+ * 默认注册表。
+ *
+ * **注意 `setReservedNames` 仍用完整清单**——即便禁用，名字也要保留，否则插件
+ * 可以抢占 `run_code`，在开关重新打开时静默接管这个高权能力。
+ */
+function visibleGatewayTools(): (typeof MODEL_VISIBLE_GATEWAY_TOOLS)[number][] {
+  return MODEL_VISIBLE_GATEWAY_TOOLS.filter(
+    (tool) => !(tool.name === 'run_code' && isCodeRunDisabled()),
+  );
+}
+
 // v2 plugin platform: built-in tool names are reserved. A plugin tool
 // must not shadow them — the sandbox would route the name to the
 // built-in executor and the plugin tool would silently never run.
@@ -261,7 +277,7 @@ export interface BuildGatewayToolDefinitionsContext {
 export function buildGatewayToolDefinitions(
   ctx: BuildGatewayToolDefinitionsContext = {},
 ): GatewayToolDefinition[] {
-  const builtin = MODEL_VISIBLE_GATEWAY_TOOLS.map((tool) => {
+  const builtin = visibleGatewayTools().map((tool) => {
     let description = tool.description;
     if (tool.name === 'skill' && ctx.effectiveSkills !== undefined) {
       // Re-render description by spinning a transient skillTool with the
@@ -290,7 +306,7 @@ export function buildGatewayToolDefinitions(
 export function forEachDefaultGatewayTool(
   register: (tool: (typeof MODEL_VISIBLE_GATEWAY_TOOLS)[number]) => void,
 ): void {
-  for (const tool of MODEL_VISIBLE_GATEWAY_TOOLS) {
+  for (const tool of visibleGatewayTools()) {
     register(tool);
   }
 }

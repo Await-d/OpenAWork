@@ -53,6 +53,24 @@ export const CODE_RUN_LOG_LINE_MAX_CHARS = 500;
  */
 export const CODE_RUN_DISALLOWED = new Set(['batch', 'run_code', 'mcp_call', 'mcp_list_tools']);
 
+/**
+ * 是否整体停用了 `run_code`（PTC）。
+ *
+ * `OPENAWORK_DISABLE_RUN_CODE=1` 时：工具**不出现在模型工具面**（`tool-definitions`
+ * 过滤），且即便被直接调用也**在入口拒绝**（handler 守卫）。两层都要，缺一不可——
+ * 只隐藏定义挡不住手工构造的请求（历史会话重放、第三方客户端），只拦执行又会
+ * 让模型看到一个必然失败的工具。
+ *
+ * 与 `isFlatMcpToolsDisabled` 同口径：**调用时**读 `process.env`，不是模块加载时
+ * 快照，这样测试与嵌入式调用可以按需开关。
+ *
+ * 为什么需要它：`run_code` 能执行任意 JS，属于「要么全信、要么不用」的能力。
+ * 共享网关 / 合规环境宁可整体关掉，也不希望它留在工具面里增加误用面。
+ */
+export function isCodeRunDisabled(): boolean {
+  return globalThis.process?.env?.['OPENAWORK_DISABLE_RUN_CODE'] === '1';
+}
+
 const codeRunToolInputSchema = z.object({
   code: z
     .string()
