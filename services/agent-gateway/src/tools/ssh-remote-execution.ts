@@ -100,6 +100,12 @@ export const SSH_REMOTE_EXECUTABLE_TOOLS: ReadonlySet<string> = new Set([
  */
 export const SSH_REMOTE_BLOCKED_TOOLS: ReadonlySet<string> = new Set([
   'patch',
+  // `run_code` 的 JS 跑在**网关本机**（`node:vm` 上下文），只有它发起的子调用会
+  // 走 SSH 解析。绑定远端会话时这种「代码在本地、副作用在远端」的错位最容易被
+  // 误读成「一切都在远端」——而代码本身能通过 vm 逃逸碰到本机文件系统。与
+  // `interactive_bash` / `run_bash_in_background` 同口径：未实现远程执行就明确
+  // 拒绝，让用户改用 bash / read / write（它们有真正的远端通道）。
+  'run_code',
   'ast_grep_search',
   'ast_grep_replace',
   'interactive_bash',
