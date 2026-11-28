@@ -236,8 +236,8 @@ export function upsertStreamingToolSegment(
 /**
  * 把 `tool_progress` 的实时快照写回对应工具段的 `input._batchProgress`。
  *
- * 运行中的 bash / batch / computer_use 卡片都从 `input._batchProgress` 读取
- * 实时输出；只更新 `liveToolCalls` 不会触发渲染（streamingSegments 才是当前
+ * 运行中的 bash / batch / computer_use / run_code 卡片都从 `input._batchProgress`
+ * 读取实时输出；只更新 `liveToolCalls` 不会触发渲染（streamingSegments 才是当前
  * 流的渲染源），长命令因此会一直停在“等待输出”而看起来卡死。
  *
  * 找不到对应工具段（例如 replay 先到 progress）时原样返回，等 `tool_result`

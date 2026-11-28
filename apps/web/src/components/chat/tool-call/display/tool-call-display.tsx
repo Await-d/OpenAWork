@@ -106,6 +106,7 @@ export function ToolCallDisplay(props: ToolCallDisplayProps) {
         output={props.output}
         status={props.status}
         isError={props.isError}
+        durationMs={props.durationMs}
       />
     );
   }

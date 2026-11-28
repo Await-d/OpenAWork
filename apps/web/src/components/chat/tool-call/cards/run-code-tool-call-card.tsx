@@ -85,6 +85,30 @@ function callStatusLabel(status: unknown, isError: unknown): string {
   return '进行中';
 }
 
+/**
+ * 运行中的实时行。
+ *
+ * 网关在子调用边界发 `tool_progress`，前端把它写回工具的 `input._batchProgress`
+ * （与 batch / computer_use 同源，见 `streaming-segments.ts`）。**不读它，卡片在
+ * 整个执行期间就只剩「执行中…」**——而网关明明在发进度，用户却看不到任何一行，
+ * 长脚本会看起来像卡死了。
+ */
+function toLiveCalls(progress: unknown): RunCodeCallLike[] {
+  if (!progress || typeof progress !== 'object') return [];
+  const subTools = (progress as { subTools?: unknown }).subTools;
+  if (!Array.isArray(subTools)) return [];
+  return subTools
+    .filter((entry): entry is Record<string, unknown> => !!entry && typeof entry === 'object')
+    .map((entry) => ({
+      tool: entry['tool'],
+      status: entry['status'],
+      isError: entry['isError'],
+      // 实时行里内容在 `output`；`partialOutput` 只有 bash 会填。
+      preview: entry['output'] ?? entry['partialOutput'],
+      durationMs: entry['durationMs'],
+    }));
+}
+
 export function RunCodeToolCallCard({
   approvalActions,
   kind,
@@ -92,6 +116,7 @@ export function RunCodeToolCallCard({
   output,
   status,
   isError,
+  durationMs,
 }: {
   approvalActions?: ToolCallCardProps['approvalActions'];
   kind?: ToolCallCardProps['kind'];
@@ -99,6 +124,8 @@ export function RunCodeToolCallCard({
   output?: unknown;
   status?: ToolCallCardProps['status'];
   isError?: boolean;
+  /** 工具调用的总耗时（含无子调用的纯计算场景）。 */
+  durationMs?: number;
 }) {
   const visualState = resolveToolVisualStatus({
     defaultStatus: 'running',
@@ -107,7 +134,10 @@ export function RunCodeToolCallCard({
     status,
   });
   const parsed = parseRunCodeOutput(output);
-  const calls = toCalls(parsed?.calls);
+  // 落库后以 `output.calls` 为准（含 resumed / degradedCalls）；执行中还没 output，
+  // 退回实时快照。两者不同时用——否则同一行会重复出现两次。
+  const persistedCalls = toCalls(parsed?.calls);
+  const calls = persistedCalls.length > 0 ? persistedCalls : toLiveCalls(input._batchProgress);
   const logs = toLogs(parsed?.logs);
   const code = readString(input.code);
   const resultText = formatResult(parsed?.result);
@@ -117,14 +147,19 @@ export function RunCodeToolCallCard({
     (call) => call.isError === true || call.status === 'error',
   ).length;
   // 子调用是**顺序**执行的，所以耗时可以累加（batch 是并发，那边取 max）。
-  const totalMs = calls.reduce(
+  // 无子调用时退回工具级 `durationMs`，避免「纯计算跑了 3 秒却显示无耗时」。
+  const callMs = calls.reduce(
     (acc, call) => (typeof call.durationMs === 'number' ? acc + call.durationMs : acc),
     0,
   );
+  const totalMs = callMs > 0 ? callMs : typeof durationMs === 'number' ? durationMs : 0;
   const [detailsOpen, toggleDetails] = useToolCallExpandState({
     shouldAutoExpand: false,
     shouldExpandByDefault: false,
   });
+  // 执行中且结论未出：实时行直接摊开（不塞进折叠区），否则用户只能盯着
+  // 「执行中…」干等。完成后重新收进详情，把版面让给结论。
+  const showLiveRows = visualState === 'running' && resultText.length === 0 && calls.length > 0;
 
   const headerMeta =
     calls.length === 0
@@ -142,6 +177,36 @@ export function RunCodeToolCallCard({
   ]
     .filter((part) => part.length > 0)
     .join(' · ');
+
+  // 子调用列表只渲染一处：运行中直接摊在卡片里，完成后收进详情。
+  const callList =
+    calls.length > 0 ? (
+      <ol className="tool-call-run-code-calls">
+        {calls.map((call, index) => (
+          <li
+            key={`${readString(call.tool)}-${index}`}
+            className="tool-call-run-code-call"
+            data-call-status={readString(call.status) || 'unknown'}
+          >
+            <span className="tool-call-run-code-call-tool">
+              {readString(call.tool) || 'unknown'}
+            </span>
+            <span className="tool-call-run-code-call-status">
+              {callStatusLabel(call.status, call.isError)}
+            </span>
+            {call.resumed === true && (
+              <span className="tool-call-run-code-call-resumed">未重跑</span>
+            )}
+            {typeof call.durationMs === 'number' && (
+              <span className="tool-call-run-code-call-duration">
+                {formatElapsed(call.durationMs)}
+              </span>
+            )}
+            <span className="tool-call-run-code-call-preview">{readString(call.preview)}</span>
+          </li>
+        ))}
+      </ol>
+    ) : null;
 
   return (
     <div className="tool-call-run-code" data-tool-status={visualState}>
@@ -180,6 +245,8 @@ export function RunCodeToolCallCard({
         </p>
       )}
 
+      {showLiveRows && callList}
+
       {(code.length > 0 || logs.length > 0 || calls.length > 0) && (
         <button
           type="button"
@@ -206,35 +273,7 @@ export function RunCodeToolCallCard({
               <pre className="tool-call-run-code-pre">{logs.join('\n')}</pre>
             </section>
           )}
-          {calls.length > 0 && (
-            <ol className="tool-call-run-code-calls">
-              {calls.map((call, index) => (
-                <li
-                  key={`${readString(call.tool)}-${index}`}
-                  className="tool-call-run-code-call"
-                  data-call-status={readString(call.status) || 'unknown'}
-                >
-                  <span className="tool-call-run-code-call-tool">
-                    {readString(call.tool) || 'unknown'}
-                  </span>
-                  <span className="tool-call-run-code-call-status">
-                    {callStatusLabel(call.status, call.isError)}
-                  </span>
-                  {call.resumed === true && (
-                    <span className="tool-call-run-code-call-resumed">未重跑</span>
-                  )}
-                  {typeof call.durationMs === 'number' && (
-                    <span className="tool-call-run-code-call-duration">
-                      {formatElapsed(call.durationMs)}
-                    </span>
-                  )}
-                  <span className="tool-call-run-code-call-preview">
-                    {readString(call.preview)}
-                  </span>
-                </li>
-              ))}
-            </ol>
-          )}
+          {!showLiveRows && callList}
         </div>
       )}
 

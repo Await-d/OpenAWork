@@ -125,4 +125,63 @@ describe('RunCodeToolCallCard', () => {
     expect(screen.getByText('结论（执行失败）')).toBeTruthy();
     expect(screen.getByText(/"error": "boom"/)).toBeTruthy();
   });
+
+  /**
+   * 执行期间还没有 `output`，实时行只能来自 `tool_progress` 注入的
+   * `input._batchProgress`。不读它，用户在整个执行期间只看得到「执行中…」——
+   * 而网关明明在发进度。
+   */
+  it('执行中从 _batchProgress 渲染实时子调用行，直接摊开不折叠', () => {
+    render(
+      <RunCodeToolCallCard
+        input={{
+          code: 'await tools.glob({ pattern: "*" });',
+          _batchProgress: {
+            subTools: [
+              { index: 0, tool: 'glob', status: 'running' },
+              { index: 1, tool: 'grep', status: 'completed', output: 'hit', durationMs: 4 },
+            ],
+          },
+        }}
+        status="running"
+      />,
+    );
+
+    expect(screen.getByText('glob')).toBeTruthy();
+    expect(screen.getByText('grep')).toBeTruthy();
+    expect(screen.getByText('hit')).toBeTruthy();
+    expect(screen.getByText('2 次调用')).toBeTruthy();
+  });
+
+  /** 落库结果优先：否则同一批子调用会被渲染两遍（实时 + 历史）。 */
+  it('有 output.calls 时以落库结果为准，不混入实时行', () => {
+    render(
+      <RunCodeToolCallCard
+        input={{
+          code: 'return 1;',
+          _batchProgress: { subTools: [{ index: 0, tool: 'live-only', status: 'running' }] },
+        }}
+        output={completedOutput}
+        status="completed"
+      />,
+    );
+
+    expect(screen.queryByText('live-only')).toBeNull();
+  });
+
+  /** 纯计算没有子调用，耗时只能取工具级 `durationMs`，否则永远显示不出来。 */
+  it('无子调用时用工具级 durationMs 兜底显示耗时', () => {
+    const { container } = render(
+      <RunCodeToolCallCard
+        input={{ code: 'return 1;' }}
+        output={{ ok: true, result: 1, logs: [], calls: [], degradedCalls: 0 }}
+        status="completed"
+        durationMs={1500}
+      />,
+    );
+
+    const elapsed = container.querySelector('.tool-call-run-code-elapsed');
+    expect(elapsed).not.toBeNull();
+    expect((elapsed?.textContent ?? '').length).toBeGreaterThan(0);
+  });
 });
