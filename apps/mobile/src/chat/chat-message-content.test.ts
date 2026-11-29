@@ -298,3 +298,96 @@ describe('mergeMobileSubagentNotices', () => {
     expect(merged.map((notice) => notice.id)).toEqual(['n-9']);
   });
 });
+
+describe('run_code 卡片数据', () => {
+  const traceOf = (toolCalls: unknown[]): string =>
+    JSON.stringify({
+      type: 'assistant_trace',
+      payload: { text: '跑完了', toolCalls },
+    });
+
+  it('从 trace 里提取 run_code 的输入、输出与失败归类', () => {
+    const messages = normalizeMobileChatMessages([
+      {
+        id: 'm1',
+        role: 'assistant',
+        content: traceOf([
+          {
+            toolCallId: 'call-1',
+            toolName: 'run_code',
+            input: { code: 'return 1;' },
+            output: {
+              ok: false,
+              result: { error: '重放路径分叉' },
+              totalCalls: 3,
+              failure: { kind: 'replay-divergence', message: '副作用可能重复' },
+            },
+            isError: true,
+            durationMs: 42,
+          },
+        ]),
+      },
+    ]);
+
+    expect(messages).toHaveLength(1);
+    const call = messages[0]?.runCodeCalls?.[0];
+    expect(call).toMatchObject({
+      toolCallId: 'call-1',
+      isError: true,
+      durationMs: 42,
+    });
+    expect(call?.input['code']).toBe('return 1;');
+    // 卡片要读的失败说明必须原样带过来，不能被归一化丢掉。
+    expect((call?.output as { failure?: { message?: string } })?.failure?.message).toBe(
+      '副作用可能重复',
+    );
+  });
+
+  it('文本里不再重复一行「工具：run_code」，但其它工具仍保留', () => {
+    const messages = normalizeMobileChatMessages([
+      {
+        id: 'm1',
+        role: 'assistant',
+        content: traceOf([
+          { toolCallId: 'c1', toolName: 'run_code', input: { code: 'x' }, isError: false },
+          { toolCallId: 'c2', toolName: 'bash', input: { command: 'ls' }, isError: false },
+        ]),
+      },
+    ]);
+
+    const content = messages[0]?.content ?? '';
+    // 同一件事不能显示两遍（卡片 + 文本行）。
+    expect(content).not.toContain('工具：run_code');
+    expect(content).toContain('工具：bash');
+  });
+
+  it('只有 run_code、正文为空时，消息不能被丢弃', () => {
+    const messages = normalizeMobileChatMessages([
+      {
+        id: 'm1',
+        role: 'assistant',
+        content: traceOf([
+          { toolCallId: 'c1', toolName: 'run_code', input: { code: 'x' }, isError: false },
+        ]),
+      },
+    ]);
+
+    // 正文为空但卡片有内容：整条丢掉就等于「执行了但看不到任何痕迹」。
+    expect(messages).toHaveLength(1);
+    expect(messages[0]?.runCodeCalls).toHaveLength(1);
+  });
+
+  it('非 run_code 的工具不会混进卡片数据', () => {
+    const messages = normalizeMobileChatMessages([
+      {
+        id: 'm1',
+        role: 'assistant',
+        content: traceOf([
+          { toolCallId: 'c1', toolName: 'bash', input: { command: 'ls' }, isError: false },
+        ]),
+      },
+    ]);
+
+    expect(messages[0]?.runCodeCalls).toBeUndefined();
+  });
+});

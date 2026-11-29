@@ -11,6 +11,8 @@ export interface MobileChatMessage {
   clientRequestIds?: string[];
   /** 消息创建时间（毫秒）；用于按时间过滤受影响快照，缺失时不参与过滤。 */
   createdAtMs?: number;
+  /** `run_code` 调用的结构化数据；渲染成卡片而不是一行工具名。 */
+  runCodeCalls?: MobileRunCodeCall[];
 }
 
 export interface MobileInputImage {
@@ -18,6 +20,22 @@ export interface MobileInputImage {
   fileName?: string;
   imageUrl?: string;
   mimeType?: string;
+}
+
+/**
+ * 一次 `run_code` 调用的移动端形状。
+ *
+ * 只挑 `run_code` 出来结构化，其它工具仍走现有的文本行（`工具：xxx`）：
+ * 移动端没有通用工具卡基础设施，为单个工具新建一套通用设施不划算，
+ * 而 `run_code` 恰恰是唯一「一行工具名完全不够用」的（它自己编排了多次子调用、
+ * 有独立结论与失败归类）。
+ */
+export interface MobileRunCodeCall {
+  toolCallId: string;
+  input: Record<string, unknown>;
+  output?: unknown;
+  isError: boolean;
+  durationMs?: number;
 }
 
 export type MobileSubagentNoticeState = SubagentNoticeState;
@@ -210,7 +228,9 @@ function normalizeMobileChatMessage(rawMessage: unknown): MobileChatMessage | nu
   if (
     normalizedContent.content.length === 0 &&
     (normalizedContent.inputImages?.length ?? 0) === 0 &&
-    (normalizedContent.reasoningBlocks?.length ?? 0) === 0
+    (normalizedContent.reasoningBlocks?.length ?? 0) === 0 &&
+    // 只有 run_code 的消息正文可能为空（结论在卡片里），不能因此把整条消息丢掉。
+    (normalizedContent.runCodeCalls?.length ?? 0) === 0
   ) {
     return null;
   }
@@ -237,6 +257,9 @@ function normalizeMobileChatMessage(rawMessage: unknown): MobileChatMessage | nu
     ...(normalizedContent.reasoningBlocks && normalizedContent.reasoningBlocks.length > 0
       ? { reasoningBlocks: normalizedContent.reasoningBlocks }
       : {}),
+    ...(normalizedContent.runCodeCalls && normalizedContent.runCodeCalls.length > 0
+      ? { runCodeCalls: normalizedContent.runCodeCalls }
+      : {}),
     ...(clientRequestIds.length > 0 ? { clientRequestIds } : {}),
     ...(createdAtMs !== undefined ? { createdAtMs } : {}),
   };
@@ -247,6 +270,7 @@ function normalizeMobileMessageContent(content: unknown): {
   inputImages?: MobileInputImage[];
   reasoningBlocks?: string[];
   clientRequestIds?: string[];
+  runCodeCalls?: MobileRunCodeCall[];
 } {
   if (typeof content === 'string') {
     const assistantTrace = parseAssistantTraceContent(content);
@@ -259,6 +283,9 @@ function normalizeMobileMessageContent(content: unknown): {
         ...(assistantTrace.clientRequestIds.length > 0
           ? { clientRequestIds: assistantTrace.clientRequestIds }
           : {}),
+        ...(assistantTrace.runCodeCalls.length > 0
+          ? { runCodeCalls: assistantTrace.runCodeCalls }
+          : {}),
       };
     }
     return { content };
@@ -270,10 +297,13 @@ function normalizeMobileMessageContent(content: unknown): {
     .map((item) => normalizeReasoningText(item))
     .filter((item, index, items) => item.length > 0 && items.indexOf(item) === index);
 
+  const runCodeCalls = collectRunCodeCalls(content);
+
   return {
     content: text,
     ...(inputImages.length > 0 ? { inputImages } : {}),
     ...(reasoningBlocks.length > 0 ? { reasoningBlocks } : {}),
+    ...(runCodeCalls.length > 0 ? { runCodeCalls } : {}),
   };
 }
 
@@ -407,6 +437,7 @@ function parseAssistantTraceContent(content: string): {
   reasoningBlocks: string[];
   toolNames: string[];
   clientRequestIds: string[];
+  runCodeCalls: MobileRunCodeCall[];
 } | null {
   try {
     const parsed = JSON.parse(content) as {
@@ -440,6 +471,8 @@ function parseAssistantTraceContent(content: string): {
         })
       : [];
 
+    const runCodeCalls = collectRunCodeCalls(parsed.payload.toolCalls);
+
     // 回退检测用的回合键：toolCalls 与变更摘要里的 clientRequestId。
     const clientRequestIds: string[] = [];
     const pushRequestId = (value: unknown): void => {
@@ -463,13 +496,44 @@ function parseAssistantTraceContent(content: string): {
       }
     }
 
-    return { content: text, reasoningBlocks, toolNames, clientRequestIds };
+    return { content: text, reasoningBlocks, toolNames, clientRequestIds, runCodeCalls };
   } catch {
     return null;
   }
 }
 
+/**
+ * 把工具分片里属于 `run_code` 的挑出来。
+ *
+ * 入参是「工具分片数组」：assistant trace 里叫 `toolCalls`，消息 parts 里是
+ * `type === 'tool'` 的条目，字段同源，因此同一份解析可服务两条路径。
+ */
+function collectRunCodeCalls(value: unknown): MobileRunCodeCall[] {
+  if (!Array.isArray(value)) return [];
+  const collected: MobileRunCodeCall[] = [];
+  for (const item of value) {
+    if (!item || typeof item !== 'object') continue;
+    const record = item as Record<string, unknown>;
+    if (record['toolName'] !== 'run_code') continue;
+    const toolCallId = record['toolCallId'];
+    if (typeof toolCallId !== 'string' || toolCallId.length === 0) continue;
+    const rawInput = record['input'];
+    const durationMs = record['durationMs'];
+    collected.push({
+      toolCallId,
+      input: rawInput && typeof rawInput === 'object' ? (rawInput as Record<string, unknown>) : {},
+      ...(record['output'] === undefined ? {} : { output: record['output'] }),
+      isError: record['isError'] === true,
+      ...(typeof durationMs === 'number' ? { durationMs } : {}),
+    });
+  }
+  return collected;
+}
+
 function buildAssistantTraceText(trace: { content: string; toolNames: string[] }): string {
-  const toolLines = trace.toolNames.map((toolName) => `工具：${toolName}`);
+  // `run_code` 已渲染成卡片，文本里不再重复一行工具名；其它工具保持原样。
+  const toolLines = trace.toolNames
+    .filter((toolName) => toolName !== 'run_code')
+    .map((toolName) => `工具：${toolName}`);
   return [trace.content, ...toolLines].filter((item) => item.trim().length > 0).join('\n\n');
 }

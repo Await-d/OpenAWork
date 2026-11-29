@@ -20,6 +20,7 @@ import {
   transformSubagentResultBlocks,
 } from '@openAwork/shared';
 import type { MobileChatMessage, MobileInputImage } from '../chat/chat-message-content';
+import { RunCodeCard } from './RunCodeCard';
 import {
   parseMobileMessageSegments,
   summarizeMobileCodeBlock,
@@ -78,6 +79,11 @@ export function ChatMessageBubble({
           </Text>
         ) : null,
       )}
+      {/* run_code 结果卡：移动端此前只有一行「工具：run_code」，看不出跑了几次、
+          结论是什么、为什么失败。只对 run_code 结构化，其它工具保持文本行不变。 */}
+      {(message.runCodeCalls ?? []).map((call) => (
+        <RunCodeCard key={call.toolCallId} call={call} />
+      ))}
       {(message.inputImages ?? []).map((image, index) => (
         <ChatMessageImage
           key={`${image.imageUrl ?? image.artifactId ?? image.fileName ?? 'image'}-${index}`}
