@@ -27,6 +27,62 @@ export const CODE_RUN_TIMEOUT_MAX_MS = 600_000;
 export const CODE_RUN_MAX_TOOL_CALLS = 50;
 
 /**
+ * 只读子调用的额度，与有副作用的调用**分开计**。
+ *
+ * 只读工具幂等（重放安全、不产生外部影响），且「扫几百个文件再汇总」正是 PTC 的主力
+ * 场景。用一个 50 的统一上限卡住它，等于让能力在最需要的地方不可用。
+ */
+export const CODE_RUN_MAX_READ_TOOL_CALLS = 400;
+
+/**
+ * `calls[]` 明细的条数上限。
+ *
+ * 这些明细会原样进 tool_result（模型可见）。只读额度放宽到 400 后，按每条 300 字符
+ * 预览算就是 ~120KB —— 足以打爆一轮上下文。因此明细封顶，超出部分只保留在
+ * `totalCalls` / `callsTruncated` 里（模型仍知道「总共跑了几次」）。
+ */
+export const CODE_RUN_MAX_CALL_RECORDS = 200;
+
+/**
+ * 只读且幂等的子工具。
+ *
+ * **未登记的一律按有副作用算**（fail-closed）：额度分档是「放宽」，任何新工具默认
+ * 不该继承放宽后的额度。要进这个表，必须同时满足「只读」与「重放无副作用」。
+ */
+export const CODE_RUN_READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
+  'read',
+  'glob',
+  'grep',
+  'list',
+  'read_tool_output',
+  'look_at',
+  'workspace_review_status',
+  'workspace_review_diff',
+  'lsp_diagnostics',
+  'lsp_goto_definition',
+  'lsp_goto_implementation',
+  'lsp_find_references',
+  'lsp_symbols',
+  'lsp_prepare_rename',
+  'lsp_hover',
+  'lsp_call_hierarchy',
+  'codegraph_status',
+  'codegraph_search',
+  'codegraph_node',
+  'codegraph_callers',
+  'codegraph_impact',
+  'models',
+  'todoread',
+  'subtodoread',
+  'task_list',
+  'task_get',
+  'session_list',
+  'session_read',
+  'session_search',
+  'session_info',
+]);
+
+/**
  * 单条子调用回传给模型的**预览**长度。
  *
  * 这是 PTC 省上下文的**关键**：完整输出只在代码内存里可用（`tools.read(...)`
@@ -54,6 +110,33 @@ export const CODE_RUN_LOG_LINE_MAX_CHARS = 500;
 export const CODE_RUN_DISALLOWED = new Set(['batch', 'run_code', 'mcp_call', 'mcp_list_tools']);
 
 /**
+ * `run_code` 的失败/中止种类。**正交**：彼此不可推导，调用方按它决定下一步动作。
+ *
+ * | kind | 含义 | 模型应该做什么 |
+ * | --- | --- | --- |
+ * | `exception` | 程序抛错或语法错误 | 改代码 |
+ * | `timeout` | 预算耗尽 | 拆小或显式放宽 `timeoutMs` |
+ * | `pending-approval` | 子调用等审批，**已暂停** | 等用户批准，不要重写代码 |
+ * | `call-limit` | 子调用额度用尽 | 用 `batch` 分批，或收敛循环 |
+ * | `blocked-tool` | 调用了禁止的子工具 | 拆到顶层单独发起 |
+ * | `invalid-output` | 返回值无法序列化成 JSON | 只返回可序列化的值 |
+ *
+ * 刻意**不含** `worker-exit` / `sandbox-unavailable`：当前执行基底是进程内 vm，
+ * 不存在"执行载体死亡"与"沙箱建立失败"这两种情形。留着就是永不命中的枚举噪声。
+ */
+export const CODE_RUN_FAILURE_KINDS = [
+  'exception',
+  'timeout',
+  'pending-approval',
+  'call-limit',
+  'blocked-tool',
+  'replay-divergence',
+  'invalid-output',
+] as const;
+
+export type CodeRunFailureKind = (typeof CODE_RUN_FAILURE_KINDS)[number];
+
+/**
  * 是否整体停用了 `run_code`（PTC）。
  *
  * `OPENAWORK_DISABLE_RUN_CODE=1` 时：工具**不出现在模型工具面**（`tool-definitions`
@@ -78,7 +161,9 @@ const codeRunToolInputSchema = z.object({
     .max(CODE_RUN_MAX_CODE_CHARS)
     .describe(
       '要执行的 JavaScript 源码（函数体）。用 `return` 交出结论；' +
-        '`await tools.call(工具名, 参数)` 或 `await tools.工具名(参数)` 调用其它工具。',
+        '`await tools.call(工具名, 参数)` 或 `await tools.工具名(参数)` 调用其它工具。' +
+        '注意 `tools.*` 返回的是各工具的**原始 output**（`glob` / `grep` 是字符串，`read` 是对象），' +
+        '没有统一结构，详见工具说明里的返回值契约。',
     ),
   timeoutMs: z
     .number()
@@ -116,9 +201,38 @@ const codeRunToolOutputSchema = z.object({
   result: z.unknown(),
   /** 代码里 `console.*` 的输出。 */
   logs: z.array(z.string()),
-  /** 每次工具调用的审计记录（预览级，非全文）。 */
+  /**
+   * 因超过 `CODE_RUN_LOG_MAX_ENTRIES` 被省略的日志条数（0 = 完整）。
+   *
+   * 必须显式回报，不能静默丢弃：模型会以为自己看全了日志，进而基于残缺信息
+   * 下结论。与 DSH 的 `outputTruncated` 同口径——截断是展示层限制，既不取消
+   * 执行（那会打断已经发生的外部动作），也不得伪装成完整输出。
+   */
+  logsTruncated: z.number().int().min(0),
+  /** 每次工具调用的审计记录（预览级，非全文，最多 `CODE_RUN_MAX_CALL_RECORDS` 条）。 */
   calls: z.array(codeRunCallSchema),
+  /**
+   * 因超过 `CODE_RUN_MAX_CALL_RECORDS` 而未落明细的调用条数（0 = 明细完整）。
+   *
+   * 与 `logsTruncated` 同口径：封顶是上下文保护，必须显式回报。模型据此知道
+   * 「明细只到第 200 条」，需要看某一条时单独重跑那一小段代码。
+   */
+  callsTruncated: z.number().int().min(0),
   totalCalls: z.number().int().min(0),
+  /**
+   * 失败/中止的**结构化**原因。成功时缺席。
+   *
+   * 与 `ok` / `result.error` 并存而不是替换它们：前者是给机器判定的枚举，后者是
+   * 给人看的原文。三者描述同一件事，不要因为「有冗余」就删掉任何一个——UI 与历史
+   * 会话都还在读 `ok` 与 `result`。
+   */
+  failure: z
+    .object({
+      kind: z.enum(CODE_RUN_FAILURE_KINDS),
+      /** 与 `result.error` 同源，便于单独读取时不必再解一层。 */
+      message: z.string(),
+    })
+    .optional(),
   /** 其中有多少条是「重放取回、未真正执行」的（>0 时结论可能基于预览）。 */
   degradedCalls: z.number().int().min(0),
 });
@@ -135,16 +249,32 @@ export const codeRunToolDefinition: ToolDefinition<
     '不适用：单步操作（直接调那个工具）、需要人逐步确认的破坏性操作。',
     '',
     '写法：',
-    '  const files = await tools.glob({ pattern: "**/*.ts" });',
+    '  const paths = (await tools.glob({ pattern: "**/*.ts" })).split("\\n").filter(Boolean);',
     '  const hits = [];',
-    '  for (const f of files.files) {',
-    '    const r = await tools.grep({ pattern: "TODO", path: f });',
-    '    if (r.matches.length) hits.push(f);',
+    '  for (const p of paths) {',
+    '    const out = await tools.grep({ pattern: "TODO", path: p });',
+    '    if (out.includes("TODO")) hits.push(p);',
     '  }',
     '  return { count: hits.length, sample: hits.slice(0, 5) };',
     '',
-    `约束：单次最多 ${CODE_RUN_MAX_TOOL_CALLS} 次工具调用；子调用输出只有头部预览会回到你这里，` +
-      '完整内容请在代码里自己消费；必须用 `return` 交出 JSON 可序列化的结论。',
+    '**返回值契约**：`tools.*` 返回该工具**未经包装的原始 output**，形态因工具而异。',
+    '不要假设统一的 `{ files: [] }` / `{ matches: [] }` 结构 —— 字段猜错**不会报错**，',
+    '只会静默拿到 `undefined`（`for...of undefined` 才会抛，`x.y?.length ?? 0` 直接变成 0）。常见几个：',
+    '  - `tools.glob(...)` → **字符串**，换行分隔的路径列表；**无匹配返回 `No files found`（不是空串）**，撞时间预算时还会追加 `...[truncated: 已达时间预算，结果可能不完整]` —— 先判掉这两种哨兵值再当路径用（`split("\\n")` 会把哨兵当成一个假文件名）',
+    '  - `tools.grep(...)` → **字符串**，匹配到的文本（不是数组）；**无匹配同样返回 `No files found`**',
+    '  - `tools.read(...)` → **对象**，正文在 `.content`',
+    '  - `tools.bash(...)` → **对象**，正文在 `.output`（另有 `exitCode` / `kind`）',
+    '拿不准时先 `return { type: typeof x, keys: Object.keys(x ?? {}) }` 自省一次再写正式脚本。',
+    '',
+    '**副作用调用的参数必须确定**：子调用撞审批后本工具会**重放整段代码**（跳过已完成的',
+    '子调用），靠「工具名 + 参数指纹」识别同一次调用。若用 `Date.now()` / `Math.random()` /',
+    '上一次 `read` 的结果去构造 `write` / `bash` 的参数，指纹每次不同 —— 重放时会被当成',
+    '**新调用**再执行一遍，重复写文件或重复产生副作用。构造副作用参数请用固定字面量，',
+    '或在代码开头一次性算好并复用（不要每次调用重算）。',
+    '',
+    `约束：单次最多 ${CODE_RUN_MAX_TOOL_CALLS} 次**有副作用**调用，只读工具（read / glob / grep 等）另有 ${CODE_RUN_MAX_READ_TOOL_CALLS} 次额度 —— 扫几百个文件请用后者；` +
+      '子调用输出只有头部预览会回到你这里，完整内容请在代码里自行消费；' +
+      '必须用 `return` 交出 JSON 可序列化的结论。',
     '',
     '注意：这里不是安全沙箱。执行它等同于允许在本机跑代码（与 bash 同级），' +
       '因此该工具默认需要用户批准；代码内的工具调用仍各自走各自的审批。',

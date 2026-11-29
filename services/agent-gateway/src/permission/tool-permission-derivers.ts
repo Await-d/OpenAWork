@@ -35,6 +35,8 @@ import {
 } from '../tools/bash-arity.js';
 import { readToolPathInput } from '../tools/tool-path-aliases.js';
 import { resolveWorkspaceReviewFilePath } from '../tools/workspace-tools.js';
+import { CODE_RUN_READ_ONLY_TOOLS } from '../tools/code-tools.js';
+import { scanCodeSubCalls } from '../tools/sandbox/code-runtime/sub-call-scan.js';
 import {
   assertSessionWorkingDirectory,
   getSessionWorkingDirectory,
@@ -1061,6 +1063,61 @@ const desktopControlPermissionDeriver: ToolPermissionDeriver = (ctx) => {
  * 提供「一旦需要审批时展示什么」。历史上未映射工具会在类别层落到 `custom`（ask），
  * 因此这里不会成为绕过审批的通道。
  */
+/** 审批弹窗里最多列出几个子工具名，再多折叠成「等 N 类」。 */
+const RUN_CODE_SUMMARY_NAME_LIMIT = 6;
+
+function formatRunCodeSubCallNames(names: readonly string[]): string {
+  const shown = names.slice(0, RUN_CODE_SUMMARY_NAME_LIMIT).join('、');
+  return names.length > RUN_CODE_SUMMARY_NAME_LIMIT ? `${shown} 等 ${names.length} 类` : shown;
+}
+
+/**
+ * `run_code` 的审批上下文：把「这段代码将调用什么」摆到审批人眼前。
+ *
+ * 没有这个派生器时，弹窗只说「需要执行工具 run_code」，而代码可能紧接着写文件、
+ * 跑命令 —— 审批人等于在盲签。这里按副作用把子工具分成两组列出，并把风险等级
+ * 抬到 high（只要出现一个非只读子工具）。
+ *
+ * **只改文案与风险等级，不改放行行为**：子调用仍各自走完整权限阶梯。
+ */
+function runCodePermissionDeriver(ctx: ToolPermissionDerivationContext): PermissionRequestContext {
+  const rawCode = ctx.rawInput['code'];
+  const code = typeof rawCode === 'string' ? rawCode : '';
+  const scan = scanCodeSubCalls(code);
+
+  const readOnlyNames = scan.names.filter((name) => CODE_RUN_READ_ONLY_TOOLS.has(name));
+  const sideEffectNames = scan.names.filter((name) => !CODE_RUN_READ_ONLY_TOOLS.has(name));
+
+  const reasonParts: string[] = ['需要执行代码编排（run_code），代码将自行调用其它工具'];
+  if (readOnlyNames.length > 0) {
+    reasonParts.push(`只读：${formatRunCodeSubCallNames(readOnlyNames)}`);
+  }
+  if (sideEffectNames.length > 0) {
+    reasonParts.push(`有副作用：${formatRunCodeSubCallNames(sideEffectNames)}`);
+  }
+  if (scan.hasDynamic) {
+    reasonParts.push('另有运行时才能确定的调用（不会随本次批准放行，仍需单独批准）');
+  }
+  if (scan.names.length === 0 && !scan.hasDynamic) {
+    reasonParts.push('未静态发现子调用（纯计算）');
+  }
+
+  const previewAction =
+    sideEffectNames.length > 0
+      ? `执行 run_code（含 ${sideEffectNames.length} 类有副作用子工具）`
+      : scan.names.length === 0 && !scan.hasDynamic
+        ? '执行 run_code（纯计算）'
+        : '执行 run_code（只读子工具）';
+
+  return {
+    scope: `run_code:${code.slice(0, 120)}`,
+    reason: reasonParts.join('；'),
+    riskLevel: sideEffectNames.length > 0 ? 'high' : 'medium',
+    previewAction,
+    always: ['*'],
+  };
+}
+
 function defaultPermissionDeriver(ctx: ToolPermissionDerivationContext): PermissionRequestContext {
   const genericScope = `${ctx.toolName}:${JSON.stringify(ctx.rawInput).slice(0, 200)}`;
   return {
@@ -1119,6 +1176,7 @@ const TOOL_PERMISSION_DERIVERS: Readonly<Record<string, ToolPermissionDeriver>> 
   bash: bashPermissionDeriver,
   interactive_bash: interactiveBashPermissionDeriver,
   run_bash_in_background: runBashInBackgroundPermissionDeriver,
+  run_code: runCodePermissionDeriver,
   bash_output: bashOutputPermissionDeriver,
   bash_kill: bashKillPermissionDeriver,
   ast_grep_replace: astGrepReplacePermissionDeriver,

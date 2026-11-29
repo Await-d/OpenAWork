@@ -97,6 +97,14 @@ export interface SandboxExecutionContext {
    * 里提取并注入；正常（非续跑）执行时为 `undefined`。
    */
   resumeCompletedSubCalls?: ResumedSubCallOutcome[];
+  /**
+   * 单脚本委派上下文：外层 `run_code` 获批后，它的批准覆盖了静态可见的子工具。
+   *
+   * 只携带 `toolCallId`：「批准了哪些工具」的唯一真相在
+   * `code-runtime/code-run-delegation.ts` 的注册表里。不要在这里再冗余一份清单 ——
+   * 两份清单迟早不一致，而不一致的那一份就是越权。
+   */
+  codeRunDelegation?: { toolCallId: string };
 }
 
 /**

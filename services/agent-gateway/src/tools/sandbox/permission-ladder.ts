@@ -20,6 +20,7 @@ import {
   resolveSessionPermissionMode,
 } from '@openAwork/agent-core';
 import { randomUUID } from 'node:crypto';
+import { decideCodeRunDelegation } from './code-runtime/code-run-delegation.js';
 import { isBuiltinInstructionName } from '../../handoff/capability/layer-capabilities.js';
 import { sqliteAll, sqliteGet, sqliteRun } from '../../infra/db.js';
 import type {} from '../../mcp/mcp-server-authorization.js';
@@ -740,6 +741,36 @@ export async function ensurePermissionForTool(
       reasonByState(state, PERMISSION_DECISION_REASONS.WORKSPACE_RULE),
       context.scope,
     );
+  }
+
+  // 单脚本委派：外层 `run_code` 的批准覆盖了静态可见的子工具 —— 这里是**唯一**的放行点。
+  //
+  // 两个前置条件都不可放宽：
+  //   1. `!requiresFreshHumanApproval`：命令替换（`$()`/反引号）这类必须逐次人工
+  //      确认的调用不接受委派。委派是"省一次提问"，不是"绕过人工确认"。
+  //   2. `decideCodeRunDelegation` 返回 granted：清单外的工具（含运行时拼出来的
+  //      名字）落到下面的逐次审批。这是 fail-closed 的关键 —— 静态扫描漏掉的调用
+  //      只会多问一次，不会静默放行。
+  if (!requiresFreshHumanApproval && executionContext?.codeRunDelegation) {
+    const delegation = decideCodeRunDelegation({
+      toolCallId: executionContext.codeRunDelegation.toolCallId,
+      toolName: request.toolName,
+    });
+    if (delegation.kind === 'granted') {
+      const state = await gatePermissionDecision(
+        { ...evaluationBase, scope: context.scope, decision: 'allow' },
+        {
+          kind: 'approved',
+          requestId: 'code-run-delegation',
+          decision: 'session',
+        },
+      );
+      return finish(
+        state,
+        reasonByState(state, PERMISSION_DECISION_REASONS.CODE_RUN_SUBCALL_DELEGATION),
+        context.scope,
+      );
+    }
   }
 
   const requestPayload =

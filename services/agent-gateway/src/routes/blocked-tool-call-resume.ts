@@ -2,6 +2,7 @@ import type { InputImageContent } from '@openAwork/shared';
 import { sqliteAll, sqliteRun } from '../infra/db.js';
 import { approveToolPermission, listSessionMessagesV2 } from '../message/message-v2-adapter.js';
 import { publishSessionRunEvent } from '../session/session-run-events.js';
+import { readSubCallOutput } from '../tools/sandbox/sub-call-output-spill.js';
 import { hasPendingSessionInteraction } from '../session/session-runtime-state.js';
 import {
   createDefaultSandbox,
@@ -68,7 +69,41 @@ export function deferBlockedToolCalls(input: {
  *   - `error` 与顶层 `completed` 集合的口径保持一致（失败项允许重试）；
  *   - `skipped` 是策略拒绝（禁用子工具 / 超限），重跑也是同一个结果，没有收益。
  */
-function readResumeCompletedSubCalls(part: { output?: unknown }): ResumedSubCallOutcome[] {
+/**
+ * 重建一条 `run_code` 子调用的续跑输出。
+ *
+ * 优先读**全文落盘**：这样重放时脚本拿到的是真值（`read` 仍是对象），而不是
+ * 300 字符预览 —— 后者会让 `(await tools.read(p)).content` 静默变成 undefined。
+ * 落盘缺失（首次运行前就中断 / 被 7 天清理 / id 不合法）才回退 preview，并保留
+ * `isError`，让 handler 知道这条是降级的（计入 `degradedCalls`）。
+ */
+function buildSubCallResumeOutput(input: {
+  record: Record<string, unknown>;
+  sessionId: string;
+  parentToolCallId: string | undefined;
+  index: number | null;
+}): { preview: unknown; isError: boolean; full?: unknown } {
+  const isError = input.record['isError'] === true;
+  const preview = input.record['preview'];
+
+  if (input.index !== null && input.parentToolCallId !== undefined) {
+    const spilled = readSubCallOutput({
+      sessionId: input.sessionId,
+      toolCallId: input.parentToolCallId,
+      index: input.index,
+    });
+    if (spilled !== null) {
+      return { preview, isError, full: { kind: spilled.kind, value: spilled.value } };
+    }
+  }
+
+  return { preview, isError };
+}
+
+function readResumeCompletedSubCalls(
+  part: { output?: unknown; toolCallId?: string },
+  sessionId: string,
+): ResumedSubCallOutcome[] {
   const output = part.output;
   if (!output || typeof output !== 'object') return [];
   const container = output as { results?: unknown; calls?: unknown };
@@ -88,7 +123,10 @@ function readResumeCompletedSubCalls(part: { output?: unknown }): ResumedSubCall
 
   const collected: ResumedSubCallOutcome[] = [];
   for (const list of lists) {
-    for (const entry of list) {
+    // `calls` 列表的**数组下标就是子调用 index**（handler 的 `settle` 按递增顺序 push），
+    // 落盘文件名用的正是这个 index。`results`（batch）不参与落盘，故不传下标。
+    const isCallsList = list === container.calls;
+    for (const [listIndex, entry] of list.entries()) {
       if (!entry || typeof entry !== 'object') continue;
       const record = entry as Record<string, unknown>;
       if (record['status'] !== 'completed') continue;
@@ -101,7 +139,12 @@ function readResumeCompletedSubCalls(part: { output?: unknown }): ResumedSubCall
         output:
           record['output'] !== undefined
             ? record['output']
-            : { preview: record['preview'], isError: record['isError'] === true },
+            : buildSubCallResumeOutput({
+                record,
+                sessionId,
+                parentToolCallId: part.toolCallId,
+                index: isCallsList ? listIndex : null,
+              }),
         isError: record['isError'] === true,
         ...(typeof durationMs === 'number' ? { durationMs } : {}),
       });
@@ -126,7 +169,7 @@ export async function replayBlockedToolCalls(input: {
     for (const part of message.content) {
       if (part.type !== 'tool_result') continue;
       if (part.pendingPermissionRequestId) {
-        const resumedSubCalls = readResumeCompletedSubCalls(part);
+        const resumedSubCalls = readResumeCompletedSubCalls(part, input.sessionId);
         if (resumedSubCalls.length > 0) {
           batchResumeMemory.set(part.toolCallId, resumedSubCalls);
         }

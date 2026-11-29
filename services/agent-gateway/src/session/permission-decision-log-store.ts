@@ -78,6 +78,13 @@ export const PERMISSION_DECISION_REASONS = {
   PLUGIN_DENIED: 'plugin_denied',
   /** Channel session has no human approval channel → hard deny. */
   CHANNEL_NO_APPROVAL: 'channel_no_approval',
+  /**
+   * 单脚本委派：外层 `run_code` 获批，本次执行内静态可见的子工具被一并覆盖。
+   *
+   * 与 `DELEGATION_UNATTENDED`（子会话无人值守）**不是一回事**，不可合并：那一条
+   * 表示"没人能批准所以自动放行"，这一条表示"人批准了外层，且批准范围里写了它"。
+   */
+  CODE_RUN_SUBCALL_DELEGATION: 'code_run_subcall_delegation',
 } as const;
 
 export type PermissionDecisionReason =

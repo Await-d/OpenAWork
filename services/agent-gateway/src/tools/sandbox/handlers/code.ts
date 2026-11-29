@@ -20,21 +20,34 @@
 
 import type { ToolCallRequest, ToolCallResult } from '@openAwork/agent-core';
 import type { BatchSubToolProgress } from '@openAwork/shared';
-import { createContext, runInContext } from 'node:vm';
-import { logGatewayWarn } from '../../../infra/gateway-logger.js';
+import { logGatewayInfo, logGatewayWarn } from '../../../infra/gateway-logger.js';
 import {
   CODE_RUN_CALL_PREVIEW_CHARS,
   CODE_RUN_DISALLOWED,
   CODE_RUN_LOG_LINE_MAX_CHARS,
   CODE_RUN_LOG_MAX_ENTRIES,
+  CODE_RUN_MAX_CALL_RECORDS,
   CODE_RUN_MAX_CODE_CHARS,
+  CODE_RUN_MAX_READ_TOOL_CALLS,
   CODE_RUN_MAX_TOOL_CALLS,
+  CODE_RUN_READ_ONLY_TOOLS,
+  type CodeRunFailureKind,
   CODE_RUN_RESULT_MAX_CHARS,
   CODE_RUN_TIMEOUT_DEFAULT_MS,
   CODE_RUN_TIMEOUT_MAX_MS,
   isCodeRunDisabled,
 } from '../../code-tools.js';
+import { getCodeRuntimeProvider } from '../code-runtime/index.js';
+import { consumePendingCodeRun, recordPendingCodeRun } from '../code-runtime/parked-run-shadow.js';
+import { grantCodeRunDelegation } from '../code-runtime/code-run-delegation.js';
+import { revokeCodeRunDelegation } from '../code-runtime/code-run-delegation.js';
+import { scanCodeSubCalls } from '../code-runtime/sub-call-scan.js';
+import { spillSubCallOutput } from '../sub-call-output-spill.js';
 import type { SandboxHandlerContext } from '../context.js';
+import {
+  buildReplayDivergenceNotice,
+  detectReplayDivergence,
+} from '../code-runtime/replay-divergence.js';
 import { buildSubCallIdentity, ResumedSubCallPool } from '../sub-call-identity.js';
 
 type CodeRunStatus = 'completed' | 'error' | 'skipped' | 'pending';
@@ -84,16 +97,21 @@ function buildPreview(output: unknown): string {
  * 前端与模型都依赖 `result` 的实际类型（对象/数组/数字），统一转成字符串会
  * 让「返回了 3 条」变成「返回了 "3"」。
  */
-function clipResult(value: unknown): unknown {
-  if (value === undefined) return null;
+function clipResult(value: unknown): { value: unknown; invalid: boolean } {
+  if (value === undefined) return { value: null, invalid: false };
   let serialized: string;
   try {
     serialized = JSON.stringify(value) ?? 'null';
   } catch {
-    return '[返回值无法序列化为 JSON]';
+    // 循环引用 / BigInt 之类：程序跑完了，但结论读不出来。交给调用方落成
+    // `invalid-output`，而不是静默返回一句提示字符串装作成功。
+    return { value: null, invalid: true };
   }
-  if (serialized.length <= CODE_RUN_RESULT_MAX_CHARS) return value;
-  return `${serialized.slice(0, CODE_RUN_RESULT_MAX_CHARS)}…（结论已截断，共 ${serialized.length} 字符）`;
+  if (serialized.length <= CODE_RUN_RESULT_MAX_CHARS) return { value, invalid: false };
+  return {
+    value: `${serialized.slice(0, CODE_RUN_RESULT_MAX_CHARS)}…（结论已截断，共 ${serialized.length} 字符）`,
+    invalid: false,
+  };
 }
 
 /** 日志参数格式化：`Error` 取名称+消息，其余走统一序列化。 */
@@ -124,6 +142,19 @@ function toResumedPreview(value: unknown): string {
   return buildPreview(value);
 }
 
+/**
+ * 从续跑条目里取出「已还原的真值」。
+ *
+ * 形状由 `sub-call-output-spill` 定义：`{ kind, value }`。没有全文落盘时返回
+ * `undefined`，调用方回退到 preview 并计一次降级。
+ */
+function readRestoredFullValue(value: unknown): unknown {
+  if (!value || typeof value !== 'object') return undefined;
+  const shaped = value as { kind?: unknown; value?: unknown };
+  if (shaped.kind !== 'string' && shaped.kind !== 'json') return undefined;
+  return shaped.value;
+}
+
 function errorResult(request: ToolCallRequest, message: string): ToolCallResult {
   return {
     toolCallId: request.toolCallId,
@@ -132,26 +163,6 @@ function errorResult(request: ToolCallRequest, message: string): ToolCallResult 
     isError: true,
     durationMs: 0,
   };
-}
-
-/** 把代码产出的 Promise 套上预算；超时后置中止标记并拒绝。 */
-function withTimeout<T>(promise: Promise<T>, ms: number, onTimeout: () => void): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      onTimeout();
-      reject(new Error(`run_code 执行超过 ${ms}ms 预算，已中止`));
-    }, ms);
-    promise.then(
-      (value) => {
-        clearTimeout(timer);
-        resolve(value);
-      },
-      (error: unknown) => {
-        clearTimeout(timer);
-        reject(error instanceof Error ? error : new Error(String(error)));
-      },
-    );
-  });
 }
 
 export async function handleCodeRunTool(
@@ -181,6 +192,14 @@ export async function handleCodeRunTool(
     );
   }
 
+  // 走到 handler 说明外层 `run_code` 的审批已通过：把「本次执行覆盖哪些子工具」
+  // 登记下来。只登记静态可见的名字 —— 动态拼出来的名字不在清单里，子调用仍会
+  // 逐次请求批准（fail-closed）。
+  grantCodeRunDelegation({
+    toolCallId: request.toolCallId,
+    tools: scanCodeSubCalls(codeValue).names,
+  });
+
   const requestedTimeout =
     typeof rawInput.timeoutMs === 'number' ? rawInput.timeoutMs : CODE_RUN_TIMEOUT_DEFAULT_MS;
   const timeoutMs = Math.min(Math.max(Math.trunc(requestedTimeout), 1), CODE_RUN_TIMEOUT_MAX_MS);
@@ -188,9 +207,20 @@ export async function handleCodeRunTool(
   const calls: CodeRunCallRecord[] = [];
   const progressStates: BatchSubToolProgress[] = [];
   const logs: string[] = [];
+  /** 因超限被省略的日志条数；>0 时以 `logsTruncated` 显式回报。 */
+  let droppedLogs = 0;
   let pendingRequestId: string | undefined;
+  /** 首个失败/中止原因。脚本在第一次失败处就中止，因此「首个」即唯一有效的那个。 */
+  let failureKind: CodeRunFailureKind | undefined;
   let callCount = 0;
+  /** 只读 / 有副作用分开计数：两者额度不同，混在一起就退化成统一上限。 */
+  let readOnlyCallCount = 0;
+  let sideEffectCallCount = 0;
+  /** 因明细封顶而未落 `calls[]` 的条数。 */
+  let droppedCallRecords = 0;
   let degradedCalls = 0;
+  /** 本次**真正执行过**（非续跑）的副作用工具名：重放不一致判定的第二个条件。 */
+  const executedSideEffectTools = new Set<string>();
   let abortedReason: string | undefined;
 
   const onProgress = executionContext?.onBatchProgress;
@@ -211,8 +241,20 @@ export async function handleCodeRunTool(
     })),
   );
 
+  // 委派上下文必须随每次嵌套调用透传：权限阶梯靠它判断「外层已批准覆盖该子工具」。
+  const nestedExecutionContext =
+    executionContext === undefined
+      ? undefined
+      : { ...executionContext, codeRunDelegation: { toolCallId: request.toolCallId } };
+
   const pushLog = (level: string, args: unknown[]): void => {
-    if (logs.length >= CODE_RUN_LOG_MAX_ENTRIES) return;
+    // 超限**不得静默丢弃**：模型会以为自己看全了日志，进而基于残缺信息下结论。
+    // 只计数，最后以 `logsTruncated` 显式回报（与 DSH 的 `outputTruncated` 同口径：
+    // 截断是展示层限制，既不取消执行，也不得伪装成完整输出）。
+    if (logs.length >= CODE_RUN_LOG_MAX_ENTRIES) {
+      droppedLogs += 1;
+      return;
+    }
     const line = `[${level}] ${args.map((arg) => formatLogArg(arg)).join(' ')}`;
     logs.push(
       line.length <= CODE_RUN_LOG_LINE_MAX_CHARS
@@ -225,12 +267,20 @@ export async function handleCodeRunTool(
     const tool = typeof toolNameRaw === 'string' ? toolNameRaw.trim() : '';
     if (!tool) throw new Error('tools.call(name, parameters) 需要一个非空的工具名。');
     if (abortedReason) throw new Error(`run_code 已中止：${abortedReason}`);
-    if (callCount >= CODE_RUN_MAX_TOOL_CALLS) {
+    // 预算按副作用分档：未登记的工具一律按有副作用算（fail-closed），
+    // 因此新增工具不会静默继承放宽后的只读额度。
+    const isReadOnly = CODE_RUN_READ_ONLY_TOOLS.has(tool);
+    const usedCalls = isReadOnly ? readOnlyCallCount : sideEffectCallCount;
+    const callBudget = isReadOnly ? CODE_RUN_MAX_READ_TOOL_CALLS : CODE_RUN_MAX_TOOL_CALLS;
+    if (usedCalls >= callBudget) {
+      failureKind ??= 'call-limit';
       throw new Error(
-        `单次 run_code 最多 ${CODE_RUN_MAX_TOOL_CALLS} 次工具调用，已用尽。` +
+        `单次 run_code 最多 ${callBudget} 次${isReadOnly ? '只读' : '有副作用'}工具调用，已用尽。` +
           '请收敛循环条件后重试，或改用 batch 分批执行。',
       );
     }
+    if (isReadOnly) readOnlyCallCount += 1;
+    else sideEffectCallCount += 1;
 
     const index = callCount;
     callCount += 1;
@@ -240,7 +290,13 @@ export async function handleCodeRunTool(
     emitProgress();
 
     const settle = (record: CodeRunCallRecord): void => {
-      calls.push(record);
+      // 明细封顶：这些记录会原样进 tool_result（模型可见）。只读额度放宽到 400 后，
+      // 不封顶就是 ~120KB 的上下文炸弹。超出部分只计数，总量仍由 `totalCalls` 表达。
+      if (calls.length < CODE_RUN_MAX_CALL_RECORDS) {
+        calls.push(record);
+      } else {
+        droppedCallRecords += 1;
+      }
       progressStates[index] = {
         index,
         tool,
@@ -258,6 +314,7 @@ export async function handleCodeRunTool(
           ? `${tool} 不能作为 run_code 的子调用：嵌套编排会让审批上下文无法追踪。请把它拆到顶层单独发起。`
           : `${tool} 需要独立的权限审计与审批流，不能在 run_code 内执行。请把它拆到顶层单独发起。`;
       settle({ tool, identity, status: 'skipped', isError: true, preview: reason });
+      failureKind ??= 'blocked-tool';
       throw new Error(reason);
     }
 
@@ -267,10 +324,16 @@ export async function handleCodeRunTool(
         preview?: unknown;
         isError?: unknown;
         durationMs?: unknown;
+        full?: unknown;
       };
       const preview = typeof cached.preview === 'string' ? cached.preview : '';
       const isError = cached.isError === true;
-      degradedCalls += 1;
+      // 落盘命中时**不算降级**：拿回的是真值（对象仍是对象），不是预览。
+      // 只有落盘缺失（首次运行前就中断 / 文件被 7 天清理）才回退 preview 并计降级。
+      const restoredFull = readRestoredFullValue(cached.full);
+      if (restoredFull === undefined) {
+        degradedCalls += 1;
+      }
       settle({
         tool,
         identity,
@@ -281,10 +344,12 @@ export async function handleCodeRunTool(
         resumed: true,
       });
       // 上一次已经真正执行过：这里**不能**再跑一遍（`write` / `bash` 会被做第二次）。
-      // 代价是拿不到全文（上次只落了预览），因此显式打 `__resumed` 标记，
+      // 落盘命中就把真值交回脚本；否则只能给预览，并显式打 `__resumed` 标记，
       // 让代码与模型都知道该数据可能不完整。
-      return { __resumed: true, preview, isError };
+      return restoredFull === undefined ? { __resumed: true, preview, isError } : restoredFull;
     }
+
+    if (!isReadOnly) executedSideEffectTools.add(tool);
 
     const startedAt = Date.now();
     const subRequest: ToolCallRequest = {
@@ -295,7 +360,10 @@ export async function handleCodeRunTool(
 
     let result: ToolCallResult;
     try {
-      result = await ctx.executeNestedTool({ executionContext, request: subRequest });
+      result = await ctx.executeNestedTool({
+        executionContext: nestedExecutionContext,
+        request: subRequest,
+      });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       logGatewayWarn(`[run_code] 子工具 ${tool}（#${index}）执行抛错：${message}`);
@@ -312,6 +380,9 @@ export async function handleCodeRunTool(
 
     if (result.pendingPermissionRequestId) {
       pendingRequestId = result.pendingPermissionRequestId;
+      failureKind ??= 'pending-approval';
+      // 记下来供下一次进入时验证 id 是否稳定（只是标记，不停放执行）。
+      recordPendingCodeRun(request.toolCallId);
       abortedReason = `子调用 ${tool} 正在等待用户批准`;
       settle({
         tool,
@@ -322,9 +393,19 @@ export async function handleCodeRunTool(
       });
       throw new Error(
         `${tool} 需要用户批准，run_code 已暂停。批准后重新提交即可继续；` +
-          '已完成的子调用不会重复执行。',
+          '已完成的子调用不会重复执行 —— 前提是**参数与上次完全一致**（靠参数指纹识别）。' +
+          '用时间戳/随机数构造的参数会被当成新调用再执行一遍，重跑时请改成稳定值。',
       );
     }
+
+    // 全文落盘（**不进模型上下文**）：重放时脚本才能拿回真值，而不是 300 字符预览。
+    // 写失败只会告警并返回 null —— 这是加速层，不能让工具执行因此失败。
+    spillSubCallOutput({
+      sessionId: ctx.sessionId,
+      toolCallId: request.toolCallId,
+      index,
+      output: result.output,
+    });
 
     settle({
       tool,
@@ -370,42 +451,97 @@ export async function handleCodeRunTool(
     debug: (...args: unknown[]) => pushLog('debug', args),
   };
 
-  const startedAt = Date.now();
-  let produced: unknown;
-  let sandboxError: string | undefined;
-  try {
-    // 独立 realm：`process` / `require` / 宿主全局都不在这个上下文里。
-    const context = createContext(
-      { tools: toolsProxy, console: consoleShim },
-      { name: 'run_code' },
-    );
-    // 包成 async IIFE：既允许代码里直接 `await`，又让 `return` 成为结论出口。
-    // `timeout` 只覆盖**同步**前缀（`while (true) {}` 这类必须靠它才能中断）；
-    // 异步部分由外层 `withTimeout` 兜。
-    const returned = runInContext(`(async () => {\n${codeValue}\n})()`, context, {
-      filename: 'run_code.js',
-      timeout: timeoutMs,
-    }) as unknown;
-    const elapsed = Date.now() - startedAt;
-    const remaining = Math.max(timeoutMs - elapsed, 1);
-    produced = await withTimeout(Promise.resolve(returned), remaining, () => {
-      abortedReason = `执行超过 ${timeoutMs}ms 预算`;
+  // 影子探针（零行为改动）：上一次这个 toolCallId 若因审批挂起过，命中即证明
+  // 「恢复派发能拿到同一个 id」—— 这是 parked-run 方案成立的前提。
+  // 只打日志、不改任何执行分支；命中率低说明前提不成立，见
+  // docs/architecture/ptc-no-replay-plan.md 的止损线。
+  if (consumePendingCodeRun(request.toolCallId)) {
+    logGatewayInfo('[run_code] parked-run 影子命中', {
+      sessionId: ctx.sessionId,
+      toolCallId: request.toolCallId,
     });
-  } catch (error) {
-    sandboxError = error instanceof Error ? error.message : String(error);
   }
 
-  const isError = pendingRequestId !== undefined || sandboxError !== undefined;
+  const startedAt = Date.now();
+  // 执行交给可替换的基底（见 `code-runtime/`）。handler 只负责三件与基底无关的事：
+  // 注入什么全局、超时后置什么中止标记、结论怎么裁剪。
+  const runtimeResult = await getCodeRuntimeProvider().run({
+    code: codeValue,
+    timeoutMs,
+    globals: { tools: toolsProxy, console: consoleShim },
+    onTimeout: () => {
+      abortedReason = `执行超过 ${timeoutMs}ms 预算`;
+    },
+    // 独立进程基底靠这条把子调用送回宿主执行；vm 基底忽略它。
+    invokeTool: (toolName, parameters) => invokeTool(toolName, parameters),
+  });
+  const sandboxError = runtimeResult.error;
+  const produced = runtimeResult.value;
+  if (runtimeResult.failure !== undefined) {
+    failureKind ??= runtimeResult.failure;
+  }
+
+  // 执行已终结（没有待批准交互）就立即回收委派：不依赖 TTL 过期，把授权窗口压到最短。
+  // 有 pending 时必须保留 —— 批准后的重放还要靠它，否则整段代码会被逐条重新询问。
+  if (pendingRequestId === undefined) {
+    revokeCodeRunDelegation(request.toolCallId);
+  }
+
+  const clipped = sandboxError === undefined ? clipResult(produced) : null;
+  if (clipped?.invalid === true) {
+    failureKind ??= 'invalid-output';
+  }
+
+  // 重放不一致：上次已完成的副作用调用这次没被取回，而是重新执行了。
+  // 判据要求「残留 + 本轮真的执行过同名副作用工具」，两条同时成立才报，
+  // 避免把「脚本在更早处又停下」误判成重复执行。
+  const replayDivergence = detectReplayDivergence({
+    leftovers: resumedPool.remainingIdentities(),
+    executedSideEffectTools,
+  });
+  const replayDivergenceNotice =
+    replayDivergence.length === 0 ? undefined : buildReplayDivergenceNotice(replayDivergence);
+  if (replayDivergenceNotice !== undefined) {
+    failureKind ??= 'replay-divergence';
+  }
+
+  const invalidOutputMessage = '代码返回值无法序列化为 JSON，结论不可读；请只返回可序列化的值。';
+  // `invalid-output` 也算失败：程序跑完了但结论不可读，给一个 ok:true 的空壳更误导人。
+  const isError =
+    pendingRequestId !== undefined ||
+    sandboxError !== undefined ||
+    failureKind === 'invalid-output' ||
+    // 副作用可能已经重复执行过：必须以失败呈现，否则模型会把结果当成正常结论继续。
+    failureKind === 'replay-divergence';
+  const failureMessage =
+    sandboxError ??
+    (failureKind === 'invalid-output' ? invalidOutputMessage : undefined) ??
+    (failureKind === 'replay-divergence' ? replayDivergenceNotice : undefined);
+  const resultValue =
+    sandboxError !== undefined
+      ? { error: sandboxError }
+      : clipped !== null && clipped.invalid
+        ? { error: invalidOutputMessage }
+        : (clipped?.value ?? null);
+
   return {
     toolCallId: request.toolCallId,
     toolName: request.toolName,
     output: {
       ok: !isError,
-      result: sandboxError === undefined ? clipResult(produced) : { error: sandboxError },
+      result: resultValue,
       logs,
+      logsTruncated: droppedLogs,
       calls,
+      callsTruncated: droppedCallRecords,
       totalCalls: callCount,
       degradedCalls,
+      ...(replayDivergence.length === 0
+        ? {}
+        : { replayDivergence: { calls: replayDivergence, notice: replayDivergenceNotice } }),
+      ...(failureKind === undefined || failureMessage === undefined
+        ? {}
+        : { failure: { kind: failureKind, message: failureMessage } }),
     },
     isError,
     durationMs: Date.now() - startedAt,

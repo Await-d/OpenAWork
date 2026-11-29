@@ -78,6 +78,17 @@ export class ResumedSubCallPool {
     }
   }
 
+  /**
+   * 仍未取走的记录身份。
+   *
+   * 用途唯一：重放结束时判断「上次哪些已完成调用这次没被还原出来」。有残留本身不是错
+   * （脚本可能又撞上审批而提前中止），必须结合「本轮是否真的执行过同名副作用工具」
+   * 才能判定重复，见 `code-runtime/replay-divergence.ts`。
+   */
+  remainingIdentities(): string[] {
+    return [...this.buckets.keys()];
+  }
+
   /** 取走一条匹配记录；没有则返回 `undefined`（调用方应真执行该子调用）。 */
   take(identity: string): { output: unknown } | undefined {
     const bucket = this.buckets.get(identity);
