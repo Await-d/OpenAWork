@@ -2,7 +2,9 @@ import type { InputImageContent } from '@openAwork/shared';
 import { sqliteAll, sqliteRun } from '../infra/db.js';
 import { approveToolPermission, listSessionMessagesV2 } from '../message/message-v2-adapter.js';
 import { publishSessionRunEvent } from '../session/session-run-events.js';
+import { CODE_RUN_READ_ONLY_TOOLS } from '../tools/code-tools.js';
 import { readSubCallOutput } from '../tools/sandbox/sub-call-output-spill.js';
+import type { ResumedSideEffectCall } from '../tools/sandbox/code-runtime/replay-ordinal.js';
 import { hasPendingSessionInteraction } from '../session/session-runtime-state.js';
 import {
   createDefaultSandbox,
@@ -100,6 +102,50 @@ function buildSubCallResumeOutput(input: {
   return { preview, isError };
 }
 
+/**
+ * 从上次落库的 `run_code` 结果里取出**有副作用**的子调用，按副作用序号编号。
+ *
+ * 编号必须覆盖**全部**副作用调用（含 error / skipped），因为 handler 那边是每次副作用
+ * 调用就 +1；只给 completed 编号会让后面所有序号错位，判据当场失效。
+ *
+ * 输出只带 completed 的条目：非 completed 的一律重跑（失败允许重试），
+ * 与既有语义一致。
+ */
+function readResumeSideEffectCalls(part: {
+  output?: unknown;
+  toolCallId?: string;
+}): ResumedSideEffectCall[] {
+  const output = part.output;
+  if (!output || typeof output !== 'object') return [];
+  const container = output as { calls?: unknown };
+  if (!Array.isArray(container.calls)) return [];
+
+  const collected: ResumedSideEffectCall[] = [];
+  let ordinal = -1;
+  for (const entry of container.calls) {
+    if (!entry || typeof entry !== 'object') continue;
+    const record = entry as Record<string, unknown>;
+    const tool = record['tool'];
+    if (typeof tool !== 'string' || tool.length === 0) continue;
+    // 只读调用不占号 —— 否则中间只读数量一变，后面所有副作用序号就偏移。
+    if (CODE_RUN_READ_ONLY_TOOLS.has(tool)) continue;
+    ordinal += 1;
+    if (record['status'] !== 'completed') continue;
+    const identity = record['identity'];
+    if (typeof identity !== 'string' || identity.length === 0) continue;
+    const durationMs = record['durationMs'];
+    collected.push({
+      ordinal,
+      tool,
+      identity,
+      output: record['preview'],
+      isError: record['isError'] === true,
+      ...(typeof durationMs === 'number' ? { durationMs } : {}),
+    });
+  }
+  return collected;
+}
+
 function readResumeCompletedSubCalls(
   part: { output?: unknown; toolCallId?: string },
   sessionId: string,
@@ -165,6 +211,8 @@ export async function replayBlockedToolCalls(input: {
   const completed = new Set<string>();
   /** `toolCallId` → 上一次那批里已完成的子调用（仅供 `batch` 使用）。 */
   const batchResumeMemory = new Map<string, ResumedSubCallOutcome[]>();
+  /** `toolCallId` → 上次那批里**有副作用**的子调用（按副作用序号编号，仅 `run_code`）。 */
+  const sideEffectResumeMemory = new Map<string, ResumedSideEffectCall[]>();
   for (const message of listSessionMessagesV2(input)) {
     for (const part of message.content) {
       if (part.type !== 'tool_result') continue;
@@ -172,6 +220,10 @@ export async function replayBlockedToolCalls(input: {
         const resumedSubCalls = readResumeCompletedSubCalls(part, input.sessionId);
         if (resumedSubCalls.length > 0) {
           batchResumeMemory.set(part.toolCallId, resumedSubCalls);
+        }
+        const sideEffectCalls = readResumeSideEffectCalls(part);
+        if (sideEffectCalls.length > 0) {
+          sideEffectResumeMemory.set(part.toolCallId, sideEffectCalls);
         }
         continue;
       }
@@ -204,12 +256,14 @@ export async function replayBlockedToolCalls(input: {
       title: call.toolName,
     });
     const resumeCompletedSubCalls = batchResumeMemory.get(call.toolCallId);
+    const resumeSideEffectCalls = sideEffectResumeMemory.get(call.toolCallId);
     let result;
     try {
       result = await sandbox.execute(call, input.signal, input.sessionId, {
         ...executionContext,
         // 上一次已跑完的子调用交给 batch 复用，避免重复执行有副作用的工具。
         ...(resumeCompletedSubCalls ? { resumeCompletedSubCalls } : {}),
+        ...(resumeSideEffectCalls ? { resumeSideEffectCalls } : {}),
         onPartialOutput: buildSingleToolPartialOutputWriter({
           toolCallId: call.toolCallId,
           toolName: call.toolName,

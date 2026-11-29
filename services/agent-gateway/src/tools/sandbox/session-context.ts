@@ -56,6 +56,10 @@ export type BatchProgressCallback = (
  * 续跑时模型可能重发一个顺序不同、或多/少了几条的 batch，按 index 匹配
  * 会把 A 的产出塞给 B。指纹见 `sub-call-identity.ts`。
  */
+import type { ResumedSideEffectCall } from './code-runtime/replay-ordinal.js';
+
+export type { ResumedSideEffectCall };
+
 export interface ResumedSubCallOutcome {
   /** `buildSubCallIdentity(tool, parameters)` 的产物：`<tool>#<hash>`。 */
   identity: string;
@@ -97,6 +101,17 @@ export interface SandboxExecutionContext {
    * 里提取并注入；正常（非续跑）执行时为 `undefined`。
    */
   resumeCompletedSubCalls?: ResumedSubCallOutcome[];
+  /**
+   * `run_code` 续跑记忆：上一次执行中**有副作用**的子调用，按「第几个副作用」编号。
+   *
+   * 与 `resumeCompletedSubCalls` 的分工是刻意的，不能合并：
+   *   - 那份按**参数指纹**匹配（精确），负责 `batch` 与只读调用的复用；
+   *   - 这份按**位置**匹配（鲁棒），只负责副作用 —— 因为 `write` / `bash` 重复
+   *     执行不可逆，而参数里一旦有 `Date.now()` 之类，指纹必然失配。
+   *
+   * 只读调用**不**参与：序号错位时复用会把错误数据交给模型，比多读一次糟得多。
+   */
+  resumeSideEffectCalls?: ResumedSideEffectCall[];
   /**
    * 单脚本委派上下文：外层 `run_code` 获批后，它的批准覆盖了静态可见的子工具。
    *

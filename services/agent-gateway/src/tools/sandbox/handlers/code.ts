@@ -48,6 +48,7 @@ import {
   buildReplayDivergenceNotice,
   detectReplayDivergence,
 } from '../code-runtime/replay-divergence.js';
+import { decideOrdinalReuse } from '../code-runtime/replay-ordinal.js';
 import { buildSubCallIdentity, ResumedSubCallPool } from '../sub-call-identity.js';
 
 type CodeRunStatus = 'completed' | 'error' | 'skipped' | 'pending';
@@ -221,6 +222,14 @@ export async function handleCodeRunTool(
   let degradedCalls = 0;
   /** 本次**真正执行过**（非续跑）的副作用工具名：重放不一致判定的第二个条件。 */
   const executedSideEffectTools = new Set<string>();
+  /**
+   * 本次执行到第几个副作用子调用（只读不占号）。
+   *
+   * 与重建侧（`readResumeSideEffectCalls`）必须同口径计数，否则序号对不上：
+   * 那边统计「全部副作用调用（含 error / skipped）」，这边也是在执行前就 +1。
+   */
+  let sideEffectOrdinal = -1;
+  const resumeSideEffectCalls = executionContext?.resumeSideEffectCalls;
   let abortedReason: string | undefined;
 
   const onProgress = executionContext?.onBatchProgress;
@@ -281,6 +290,7 @@ export async function handleCodeRunTool(
     }
     if (isReadOnly) readOnlyCallCount += 1;
     else sideEffectCallCount += 1;
+    if (!isReadOnly) sideEffectOrdinal += 1;
 
     const index = callCount;
     callCount += 1;
@@ -316,6 +326,42 @@ export async function handleCodeRunTool(
       settle({ tool, identity, status: 'skipped', isError: true, preview: reason });
       failureKind ??= 'blocked-tool';
       throw new Error(reason);
+    }
+
+    // 副作用优先按**序号**复用：指纹在参数不确定时必然失配，而重复执行不可逆。
+    // 只读不走这条路（见 replay-ordinal.ts：序号错位会交出错误数据）。
+    const ordinalDecision = decideOrdinalReuse({
+      isReadOnly,
+      ordinal: sideEffectOrdinal,
+      tool,
+      prior: resumeSideEffectCalls,
+    });
+    if (ordinalDecision.kind === 'diverged') {
+      const reason =
+        `重放路径分叉：上次第 ${sideEffectOrdinal + 1} 个副作用调用是「` +
+        `${ordinalDecision.priorTool}」，这次却是「${tool}」。` +
+        '脚本结构在两次执行之间发生了变化，为避免把副作用做到错误的对象上，已中止。' +
+        '请把副作用调用移出 run_code，或让脚本的控制流不依赖执行期数据。';
+      settle({ tool, identity, status: 'skipped', isError: true, preview: reason });
+      failureKind ??= 'replay-divergence';
+      throw new Error(reason);
+    }
+    if (ordinalDecision.kind === 'reuse') {
+      const prior = ordinalDecision.entry;
+      // 把多重集池里的同一条也取走：否则它会算进「残留」，被误判成重放不一致。
+      resumedPool.take(prior.identity);
+      const preview = typeof prior.output === 'string' ? prior.output : '';
+      if (preview.length === 0) degradedCalls += 1;
+      settle({
+        tool,
+        identity,
+        status: prior.isError ? 'error' : 'completed',
+        isError: prior.isError,
+        preview,
+        ...(prior.durationMs === undefined ? {} : { durationMs: prior.durationMs }),
+        resumed: true,
+      });
+      return { __resumed: true, preview, isError: prior.isError };
     }
 
     const resumed = resumedPool.take(identity);
