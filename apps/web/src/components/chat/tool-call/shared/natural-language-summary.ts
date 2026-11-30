@@ -389,7 +389,10 @@ export function naturalLanguageSummary(
   if (n === 'repo_clone') return '已克隆了仓库';
   if (n === 'repo_overview') return '已概览了仓库';
 
-  // ── 批量 ──
+  // ── 批量 / PTC 模式 ──
+  // `run_code`（PTC 模式）有自己的展开卡片，但**折叠行标题仍出自这里**——
+  // 漏了这条就会把「已执行了 run_code」直接摊给用户。
+  if (n === 'run_code') return '已执行了 PTC 模式代码';
   if (n === 'batch') {
     const raw = input.tool_calls ?? input.calls ?? input.invocations;
     const count = Array.isArray(raw) ? raw.length : 0;

@@ -83,10 +83,11 @@ const COVERED_TOOL_NAMES: readonly string[] = [
   'mcp_list_tools',
   'mcp_call',
   'mcp_manage_servers',
-  // ── 折叠入口 / 批量 ──
+  // ── 折叠入口 / 批量 / PTC 模式 ──
   'tool_invoke',
   'tool_search',
   'batch',
+  'run_code',
   // ── 媒体 ──
   'extract_media_info',
   'generate_image',
@@ -155,7 +156,7 @@ const COVERED_TOOL_NAMES: readonly string[] = [
  * 产品术语而非「工具名泄漏」：`已执行了 AST 搜索` / `调用了 MCP 工具` /
  * `已同步 LSP 文件状态` / `已运行了 Git Bash 命令` / `执行了 MCP Skill`。
  */
-const ALLOWED_LATIN = new Set(['AST', 'MCP', 'LSP', 'Git', 'Bash', 'Skill']);
+const ALLOWED_LATIN = new Set(['AST', 'MCP', 'LSP', 'Git', 'Bash', 'Skill', 'PTC']);
 
 describe('naturalLanguageSummary — 覆盖检查', () => {
   it('清单里每个工具都有专属文案，没有落回退（回退 = 英文工具名泄漏）', () => {
@@ -194,6 +195,11 @@ describe('naturalLanguageSummary — 覆盖检查', () => {
     );
 
     expect(fallen).toEqual([]);
+  });
+
+  it('run_code 的折叠行标题用产品名「PTC 模式」而不是工具名', () => {
+    // 产品口径：run_code 的界面叫法统一为「PTC 模式」，折叠行不得裸着英文工具名。
+    expect(naturalLanguageSummary('run_code', {})).toContain('PTC 模式');
   });
 
   it('后台终端族与子代理族文案互不串味', () => {
