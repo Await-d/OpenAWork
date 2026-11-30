@@ -56,3 +56,37 @@ export function toSubCallOutputState(record: { text: string } | null): SubCallOu
 export function shouldOfferRetry(state: SubCallOutputState): boolean {
   return state.status === 'error';
 }
+
+/**
+ * 移动端展示全文时的上限：**200 行 / 12000 字符**，先到者生效。
+ *
+ * 为什么必须限制：网关落盘的全文上限是 200,000 字符，而 React Native 的
+ * `<Text>` 不是浏览器 —— 一次性塞进 20 万字符会阻塞 JS 线程做文本布局，
+ * 表现为点开之后界面直接卡住。
+ *
+ * 但限制**不能静默**：截断必须连同「共多少字符」一起说明，否则用户会以为
+ * 这就是全部 —— 与之前「截断不提示」是同一个错误。
+ */
+export const FULL_OUTPUT_MAX_LINES = 200;
+export const FULL_OUTPUT_MAX_CHARS = 12_000;
+
+export interface FullOutputPreview {
+  /** 可直接渲染的正文。 */
+  visible: string;
+  /** 是否发生了截断。 */
+  truncated: boolean;
+  /** 原文总字符数（用于提示）。 */
+  totalChars: number;
+}
+
+export function formatFullOutputForMobile(text: string): FullOutputPreview {
+  const totalChars = text.length;
+  if (totalChars === 0) return { visible: '', truncated: false, totalChars: 0 };
+
+  const byLine = text.split('\n').slice(0, FULL_OUTPUT_MAX_LINES).join('\n');
+  const visible =
+    byLine.length > FULL_OUTPUT_MAX_CHARS ? byLine.slice(0, FULL_OUTPUT_MAX_CHARS) : byLine;
+
+  // 行数或字符数任一触发都算截断；两者都未触发说明整段都放得下。
+  return { visible, truncated: visible.length < totalChars, totalChars };
+}

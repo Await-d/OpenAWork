@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  FULL_OUTPUT_MAX_CHARS,
+  FULL_OUTPUT_MAX_LINES,
   canLoadSubCallOutput,
+  formatFullOutputForMobile,
   shouldOfferRetry,
   toSubCallOutputState,
 } from '../chat/sub-call-output-state';
@@ -39,5 +42,40 @@ describe('子调用全文取回判据', () => {
     expect(shouldOfferRetry({ status: 'missing' })).toBe(false);
     expect(shouldOfferRetry({ status: 'idle' })).toBe(false);
     expect(shouldOfferRetry({ status: 'ready', text: 'x' })).toBe(false);
+  });
+});
+
+describe('全文展示长度保护', () => {
+  it('短文本原样返回，不标截断', () => {
+    const preview = formatFullOutputForMobile('hello');
+    expect(preview).toEqual({ visible: 'hello', truncated: false, totalChars: 5 });
+  });
+
+  it('空文本不炸也不标截断', () => {
+    expect(formatFullOutputForMobile('')).toEqual({ visible: '', truncated: false, totalChars: 0 });
+  });
+
+  it('超过 200 行时按行截断，并保留原文总字符数', () => {
+    const text = Array.from({ length: 500 }, (_unused, index) => `line-${index}`).join('\n');
+    const preview = formatFullOutputForMobile(text);
+
+    expect(preview.truncated).toBe(true);
+    expect(preview.visible.split('\n')).toHaveLength(FULL_OUTPUT_MAX_LINES);
+    // 提示要用它告诉用户「原文还有多长」，所以必须是原文长度而非可见长度。
+    expect(preview.totalChars).toBe(text.length);
+    expect(preview.visible.length).toBeLessThan(preview.totalChars);
+  });
+
+  it('单行超长时按字符截断（行数没超也可能超字符上限）', () => {
+    const text = 'x'.repeat(FULL_OUTPUT_MAX_CHARS + 500);
+    const preview = formatFullOutputForMobile(text);
+
+    expect(preview.truncated).toBe(true);
+    expect(preview.visible).toHaveLength(FULL_OUTPUT_MAX_CHARS);
+  });
+
+  it('恰好等于行数上限时不算截断（边界不能误报）', () => {
+    const text = Array.from({ length: FULL_OUTPUT_MAX_LINES }, () => 'a').join('\n');
+    expect(formatFullOutputForMobile(text).truncated).toBe(false);
   });
 });

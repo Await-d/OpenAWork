@@ -6,6 +6,7 @@ import {
   TouchableOpacity,
   ActivityIndicator,
   Alert,
+  AppState,
   Share,
   Platform,
 } from 'react-native';
@@ -73,6 +74,11 @@ import { colors } from '../theme/colors';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { ChatComposer } from './chat-screen/chat-composer';
 import { ChatComposerMetaBar, ChatPromptTemplateBar } from './chat-screen/composer-extras';
+import {
+  resolveMobileSessionBusyState,
+  shouldQueueInsteadOfSend,
+} from './chat-screen/composer-queue';
+import { useComposerQueue } from './chat-screen/use-composer-queue';
 import { ChatHeader } from './chat-screen/chat-header';
 import { ChatImageGenerationPanel } from './chat-screen/image-generation-panel';
 import { ChatImageViewerLayer } from './chat-screen/chat-image-viewer-layer';
@@ -86,6 +92,7 @@ import { useChatImageViewer } from './chat-screen/use-chat-image-viewer';
 import { useMobileImageGenerationSettings } from './chat-screen/use-mobile-image-generation-settings';
 import { useRollbackFileChoice } from './chat-screen/use-rollback-file-choice';
 import { isMobileSessionRuntimeActive } from './chat-screen/mobile-status-activity';
+import { shouldAttachToActiveStream } from './chat-screen/stream-attach';
 
 /**
  * `/status` 轮询档位。
@@ -109,7 +116,7 @@ export function ChatScreen({ sessionId }: ChatScreenProps) {
     gap: 8,
     platform: Platform.OS,
   });
-  const { stream, disconnect } = useGatewayClient(gatewayUrl, accessToken);
+  const { stream, disconnect, attach, detach } = useGatewayClient(gatewayUrl, accessToken);
   const sessionsClient = useMemo(() => createSessionsClient(gatewayUrl), [gatewayUrl]);
   const persistence = useMemo(() => new ExpoPersistenceAdapter(), []);
   const [messages, setMessages] = useState<Message[]>([]);
@@ -438,6 +445,135 @@ export function ChatScreen({ sessionId }: ChatScreenProps) {
     // 定时器并立即补拉一次。它们通过 `statusSyncIntervalMs` 表达档位，回调内读
     // `sendingRef` / `hasRunningSubagentsRef` 拿最新值（见上方 ref 注释）。
   }, [accessToken, sessionId, sessionsClient, statusSyncIntervalMs]);
+
+  /**
+   * 接入「已在网关运行」的回合（后台切回 / 断线重连 / 重新进入会话）。
+   *
+   * 移动端原先只有「自己发起的 WS」（`stream`），没有 attach 通道：用户切到后台再回来、
+   * 或网络断一下，界面就停在「什么都没在发生」——而网关那边回合仍在跑，内容要等整页
+   * 刷新才看得到。判定 / 游标 / SSE 解析全在 `./chat-screen/stream-attach`（纯函数）。
+   *
+   * 这里只负责「何时试一次」：挂载、切会话、App 回到前台。没有活跃流就什么都不做
+   * （盲目 attach 只会拿到 409）。
+   */
+  useEffect(() => {
+    if (!accessToken) {
+      return;
+    }
+
+    let cancelled = false;
+    const requestSessionId = sessionId;
+
+    const tryAttach = async (): Promise<void> => {
+      // 本端已有活跃流（刚发的消息 / 已建立的 attach）时不再接：两套回调会把同一批
+      // 事件各消费一遍（正文整段翻倍）。这个判据需要读「此刻」的 ref，而 ref 不该
+      // 进纯函数，所以守在调用侧。
+      if (activeStreamTokenRef.current !== null) {
+        return;
+      }
+
+      let active: Awaited<ReturnType<typeof sessionsClient.getActiveStream>> = null;
+      try {
+        active = await sessionsClient.getActiveStream(accessToken, requestSessionId);
+      } catch (error) {
+        if (handleAuthError(error)) return;
+        // 查不到就当作没有活跃流：attach 是增强能力，不该因此弹错、也不该重试。
+        return;
+      }
+      if (cancelled || !active || !canApplySessionMutation(requestSessionId)) {
+        return;
+      }
+      if (
+        !shouldAttachToActiveStream({
+          activeStream: active,
+          hasLocalStream: sendingRef.current,
+          isPageActive: AppState.currentState === 'active',
+          sessionId: requestSessionId,
+        })
+      ) {
+        return;
+      }
+
+      const requestVersion = streamRequestVersionRef.current + 1;
+      streamRequestVersionRef.current = requestVersion;
+      const requestToken = buildChatStreamToken(requestSessionId, requestVersion);
+      activeStreamTokenRef.current = requestToken;
+      // 占位气泡的 id 在接入尝试期间固定：分派层按它追加正文，重入时也靠它去重。
+      const assistantId = `a-attach-${requestVersion}`;
+      const baseHandlers = createChatScreenGuardedStreamHandlers<Message>({
+        assistantId,
+        canApplyMutation: () =>
+          shouldApplyChatStreamMutation({
+            activeToken: activeStreamTokenRef.current,
+            callbackToken: requestToken,
+            currentSessionId: latestSessionIdRef.current,
+            mounted: isMountedRef.current,
+            requestSessionId,
+          }),
+        clearActiveStreamToken: () => {
+          activeStreamTokenRef.current = null;
+        },
+        refreshSubagentNotices,
+        requestSessionId,
+        scheduleScrollToBottom: () => {
+          setTimeout(() => listRef.current?.scrollToEnd({ animated: true }), 100);
+        },
+        setActivities,
+        setMessages,
+        setSending,
+        setStreamError,
+        syncTaskActivities,
+      });
+
+      attach(
+        requestSessionId,
+        {
+          ...baseHandlers,
+          // 连接真正建立后才建占位气泡 / 置忙态：接入失败（没有活跃流、409）时不会
+          // 留下一个永远空转的助手气泡，也不会把输入框锁住。
+          onConnected: () => {
+            baseHandlers.onConnected?.();
+            setMessages((previous) =>
+              previous.some((message) => message.id === assistantId)
+                ? previous
+                : [
+                    ...previous,
+                    { id: assistantId, role: 'assistant' as const, content: '', streaming: true },
+                  ],
+            );
+            setStreamError(null);
+            setSending(true);
+          },
+        },
+        { activeStream: active },
+      );
+    };
+
+    // 回前台时重试一次：后台期间 RN 会掉连接，而回到前台的那一刻正是最该接回来的时刻。
+    const subscription = AppState.addEventListener('change', (state) => {
+      if (state === 'active' && !cancelled) {
+        void tryAttach();
+      }
+    });
+    void tryAttach();
+
+    return () => {
+      cancelled = true;
+      subscription.remove();
+      // 切会话 / 卸载时掐掉读取器：否则旧会话的事件会继续写进新会话的转录。
+      detach();
+    };
+  }, [
+    accessToken,
+    attach,
+    canApplySessionMutation,
+    detach,
+    handleAuthError,
+    refreshSubagentNotices,
+    sessionId,
+    sessionsClient,
+    syncTaskActivities,
+  ]);
   const { generateImageForSession, loadArtifactHistory, uploadSelectedAttachments } =
     useChatArtifacts({
       accessToken,
@@ -827,6 +963,78 @@ export function ChatScreen({ sessionId }: ChatScreenProps) {
     );
   }, [disconnect, syncTaskActivities]);
 
+  /**
+   * 待发队列（运行中按「发送」改为排队）。
+   *
+   * 为什么需要它：会话在跑 / 等审批时网关会拒绝新请求（`SESSION_ALREADY_RUNNING` /
+   * `SESSION_PENDING_INTERACTION`），移动端此前只能报错丢掉用户刚输入的那句话。
+   * 纯判定与状态机在 `chat-screen/composer-queue.ts`，这里只负责把发送函数接进去。
+   */
+  const sendQueuedMessage = useCallback(
+    async (text: string): Promise<boolean> => {
+      // 没发出去必须返回 false：队列据此保留条目。发送前再校一次守卫——`startTextStream`
+      // 内部对 `sending` / 图片生成中会静默 return，那样「发成功」会把消息从队列里删掉。
+      if (sending || imageGenerationBusy || !canApplySessionMutation(sessionId)) {
+        return false;
+      }
+      await startTextStream(
+        { displayMessage: text, requestMessage: text, userContent: text },
+        { appendUserMessage: true },
+      );
+      return true;
+    },
+    [canApplySessionMutation, imageGenerationBusy, sending, sessionId, startTextStream],
+  );
+
+  const composerQueue = useComposerQueue({
+    accessToken,
+    canApplySessionMutation,
+    gatewayUrl,
+    // 图片生成期间同样不能 flush：它与对话轮次互斥，硬发会被 `startTextStream` 丢掉。
+    isStreaming: sending || imageGenerationBusy,
+    pendingPermissionCount,
+    sendQueuedMessage,
+    sessionId,
+  });
+
+  /**
+   * 「现在按发送应该排队而不是真发」的唯一判据。
+   *
+   * 比 `sending` 更宽：会话 `paused`（等审批 / 等回答）时 `sending` 已经是 false，但网关
+   * 此刻会拒新请求（`SESSION_PENDING_INTERACTION`），按钮必须切到排队，否则用户按下去只
+   * 会拿到一个错误。判据本身在 `composer-queue.ts`，与 flush 门槛同源、可单测。
+   */
+  const queueInsteadOfSend = shouldQueueInsteadOfSend({
+    isStreaming: sending || imageGenerationBusy,
+    sessionBusyState: resolveMobileSessionBusyState({
+      isStreaming: sending,
+      pendingPermissionCount,
+    }),
+  });
+
+  /**
+   * 运行中按「发送」= 排队而不是硬发。
+   *
+   * 附件暂不支持排队（队列条目只带文本）：带附件时明确提示，绝不静默丢附件。
+   * 入队失败要把文本退回输入框——用户按下的那一下不能白按。
+   */
+  const handleQueueMessage = useCallback(() => {
+    const text = input.trim();
+    if (!text) {
+      return;
+    }
+    if (attachments.length > 0) {
+      Alert.alert('附件暂不支持排队', '请先移除附件，或等本轮结束后再发送。');
+      return;
+    }
+    setInput('');
+    void composerQueue.enqueue(text).then((queued) => {
+      if (!queued) {
+        setInput((current) => (current.trim().length > 0 ? current : text));
+      }
+    });
+  }, [attachments.length, composerQueue, input]);
+
   const handleAddAttachment = useCallback(async () => {
     try {
       const result = await DocumentPicker.getDocumentAsync({
@@ -1153,6 +1361,7 @@ export function ChatScreen({ sessionId }: ChatScreenProps) {
               message={item}
               onLongPress={() => setSelectedMessage(item)}
               onPressImage={(image) => handlePressMessageImage(item, image)}
+              sessionId={sessionId}
             />
           )}
         />
@@ -1244,6 +1453,10 @@ export function ChatScreen({ sessionId }: ChatScreenProps) {
           setAttachments={setAttachments}
           setInput={setInput}
           setShowVoice={setShowVoice}
+          handleQueueMessage={handleQueueMessage}
+          queueInsteadOfSend={queueInsteadOfSend}
+          queuedMessages={composerQueue.items}
+          removeQueuedMessage={composerQueue.remove}
         />
 
         <MobileCompanionStage
@@ -1256,7 +1469,7 @@ export function ChatScreen({ sessionId }: ChatScreenProps) {
           sessionBusyState={sending ? 'running' : null}
           currentUserEmail={userEmail}
           showVoice={showVoice}
-          queuedCount={sending ? 1 : 0}
+          queuedCount={composerQueue.items.length}
           rightOpen={false}
         />
 

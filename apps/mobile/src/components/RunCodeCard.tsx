@@ -5,6 +5,7 @@ import type { MobileRunCodeCall } from '../chat/chat-message-content';
 import { describeRunCodeCall } from '../chat/run-code-display';
 import {
   canLoadSubCallOutput,
+  formatFullOutputForMobile,
   shouldOfferRetry,
   type SubCallOutputState,
 } from '../chat/sub-call-output-state';
@@ -158,10 +159,16 @@ function SubCallFullOutput({
   if (!canLoad) return null;
 
   if (state.status === 'ready') {
+    const preview = formatFullOutputForMobile(state.text);
     return (
       <View style={styles.fullOutputBox}>
         <Text style={styles.fullOutputLabel}>完整输出</Text>
-        <Text style={styles.fullOutputText}>{state.text}</Text>
+        <Text style={styles.fullOutputText}>{preview.visible}</Text>
+        {preview.truncated ? (
+          <Text style={styles.fullOutputHint}>
+            仅显示前 {preview.visible.length} 个字符，全文共 {preview.totalChars} 个字符。
+          </Text>
+        ) : null}
       </View>
     );
   }
