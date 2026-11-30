@@ -54,6 +54,41 @@ describe('resolveAssetPath', () => {
     expect(resolveAssetPath('/w/index.html', './app.js?v=2')).toBe('/w/app.js');
     expect(resolveAssetPath('/w/index.html', './sprite.svg#icon')).toBe('/w/sprite.svg');
   });
+
+  it('根绝对引用按工作区根解析，而不是文件系统根', () => {
+    // `/assets/x.css` 在 URL 语义里是「站点根相对」。落到文件系统根之后必然在
+    // 工作区之外（网关一律 403），因此按工作区根解析。
+    expect(resolveAssetPath('/w/demo/index.html', '/assets/app.css', '/w')).toBe(
+      '/w/assets/app.css',
+    );
+    expect(resolveAssetPath('/w/demo/index.html', '/registerSW.js', '/w/')).toBe(
+      '/w/registerSW.js',
+    );
+    expect(resolveAssetPath('/w/demo/index.html', '/assets/app.css?v=1', '/w')).toBe(
+      '/w/assets/app.css',
+    );
+    // 工作区根是 Windows 盘符时同样按盘符拼接。
+    expect(resolveAssetPath('C:/w/index.html', '/assets/app.css', 'C:/w')).toBe(
+      'C:/w/assets/app.css',
+    );
+  });
+
+  it('拿不到工作区根时跳过根绝对引用（不发注定被拒的请求）', () => {
+    expect(resolveAssetPath('/w/demo/index.html', '/assets/app.css')).toBeNull();
+    expect(resolveAssetPath('/w/demo/index.html', '/assets/app.css', null)).toBeNull();
+    expect(resolveAssetPath('/w/demo/index.html', '/assets/app.css', '   ')).toBeNull();
+    // 相对根拼出来的路径在网关侧含义不明，同样跳过。
+    expect(resolveAssetPath('/w/demo/index.html', '/assets/app.css', 'relative/root')).toBeNull();
+  });
+
+  it('根绝对引用折叠后越界时同样跳过', () => {
+    // `/../etc/passwd` 拼上工作区根再折叠会落到根之外。那不是「同工作区的相对
+    // 引用」，发出去只会换来一条 403，因此直接放弃。
+    expect(resolveAssetPath('/w/demo/index.html', '/../etc/passwd', '/w')).toBeNull();
+    expect(resolveAssetPath('/w/demo/index.html', '/assets/../../x.js', '/w')).toBeNull();
+    // 前缀相同时不能误判：`/www` 不在 `/w` 之内。
+    expect(resolveAssetPath('/w/demo/index.html', '/../www/x.css', '/w')).toBeNull();
+  });
 });
 
 describe('inlinePreviewResources', () => {

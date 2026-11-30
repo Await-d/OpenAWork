@@ -72,6 +72,7 @@ export function HtmlPreviewFrame({
       const attempts = buildPreviewReadAttempts(workspaceRoot, identity);
       const inlined = await inlinePreviewResources(content, {
         documentPath: path,
+        workspaceRoot,
         readAsset: async (absolutePath) => {
           const data = await runWithReadIdentityFallback(attempts, (options) =>
             client.readFileBinary(token, absolutePath, options),

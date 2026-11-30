@@ -43,6 +43,14 @@ export interface InlinePreviewResourcesOptions {
   /** 预览文件自身的绝对路径，用于解析相对引用。 */
   readonly documentPath: string;
   readonly readAsset: PreviewAssetReader;
+  /**
+   * 会话绑定的工作区根，用于解析**根绝对**引用（`/assets/app.css`）。
+   *
+   * 缺省时根绝对引用一律跳过：它们在 URL 语义里是「站点根相对」，落到文件系统
+   * 根之后必然在工作区之外（网关 403）。宁可少内联一个资源，也不要发一条注定
+   * 被拒的请求——那只会把 403 噪声写进网关日志。
+   */
+  readonly workspaceRoot?: string | null;
   /** 最多内联多少个引用，默认 24。 */
   readonly maxAssets?: number;
   /** 内联资源的总字节上限，默认 12 MiB。 */
@@ -97,7 +105,7 @@ export async function inlinePreviewResources(
 
   const parser = new DOMParser();
   const doc = parser.parseFromString(html, 'text/html');
-  const slots = collectAssetSlots(doc, documentPath);
+  const slots = collectAssetSlots(doc, documentPath, options.workspaceRoot ?? null);
   if (slots.length === 0) {
     return { html, inlinedCount: 0, skipped: [] };
   }
@@ -162,7 +170,11 @@ export async function inlinePreviewResources(
  * `<iframe src>` / `<object data>` / `<embed src>` 故意不收：它们会把预览变成
  * 嵌套文档，沙箱语义与尺寸同步（`RESIZE_SCRIPT`）都跟着失真。
  */
-function collectAssetSlots(doc: Document, documentPath: string): AssetSlot[] {
+function collectAssetSlots(
+  doc: Document,
+  documentPath: string,
+  workspaceRoot: string | null,
+): AssetSlot[] {
   const slots: AssetSlot[] = [];
 
   for (const element of Array.from(doc.querySelectorAll('script[src]'))) {
@@ -170,24 +182,24 @@ function collectAssetSlots(doc: Document, documentPath: string): AssetSlot[] {
     if ((element.getAttribute('type') ?? '').trim().toLowerCase() === 'module') {
       continue;
     }
-    pushSlot(slots, element, 'src', documentPath);
+    pushSlot(slots, element, 'src', documentPath, workspaceRoot);
   }
 
   for (const element of Array.from(doc.querySelectorAll('link[href]'))) {
     if (!isStylesheetLink(element)) {
       continue;
     }
-    pushSlot(slots, element, 'href', documentPath);
+    pushSlot(slots, element, 'href', documentPath, workspaceRoot);
   }
 
   for (const selector of ['img[src]', 'source[src]', 'audio[src]', 'video[src]'] as const) {
     for (const element of Array.from(doc.querySelectorAll(selector))) {
-      pushSlot(slots, element, 'src', documentPath);
+      pushSlot(slots, element, 'src', documentPath, workspaceRoot);
     }
   }
 
   for (const element of Array.from(doc.querySelectorAll('video[poster]'))) {
-    pushSlot(slots, element, 'poster', documentPath);
+    pushSlot(slots, element, 'poster', documentPath, workspaceRoot);
   }
 
   return slots;
@@ -203,12 +215,13 @@ function pushSlot(
   element: Element,
   attribute: AssetSlot['attribute'],
   documentPath: string,
+  workspaceRoot: string | null,
 ): void {
   const rawUrl = element.getAttribute(attribute);
   if (rawUrl === null) {
     return;
   }
-  const absolutePath = resolveAssetPath(documentPath, rawUrl);
+  const absolutePath = resolveAssetPath(documentPath, rawUrl, workspaceRoot);
   if (absolutePath === null) {
     return;
   }
@@ -221,7 +234,11 @@ function pushSlot(
  * 排除 `http(s):` / `data:` / `blob:` / `javascript:` 等自带 scheme 的 URL、
  * 协议相对 URL（`//cdn/...`）、纯锚点，以及解析后越过工作区根的 `../` 路径。
  */
-export function resolveAssetPath(documentPath: string, rawUrl: string): string | null {
+export function resolveAssetPath(
+  documentPath: string,
+  rawUrl: string,
+  workspaceRoot?: string | null,
+): string | null {
   const trimmed = rawUrl.trim();
   if (trimmed.length === 0 || trimmed.startsWith('#') || trimmed.startsWith('//')) {
     return null;
@@ -240,8 +257,24 @@ export function resolveAssetPath(documentPath: string, rawUrl: string): string |
   }
 
   const normalizedUrl = withoutSuffix.replace(/\\/gu, '/');
-  if (/^[a-z]:\//iu.test(normalizedUrl) || normalizedUrl.startsWith('/')) {
+  // Windows 盘符是真正的文件系统绝对路径，原样采用。
+  if (/^[a-z]:\//iu.test(normalizedUrl)) {
     return normalizePathSegments(normalizedUrl);
+  }
+  // 根绝对引用（`/assets/app.css`、`/registerSW.js`）在 URL 语义里是「站点根
+  // 相对」，不是文件系统根。直接当文件系统路径用，结果必然落在工作区之外——
+  // 网关一律 403（实测 `/assets/*.css`、`/registerSW.js` 全部如此），内联器还
+  // 会把它记成一次「读取失败」。这里按工作区根解析；拿不到工作区根就跳过，
+  // 不发一条注定被拒的请求。
+  if (normalizedUrl.startsWith('/')) {
+    const root = normalizeAssetWorkspaceRoot(workspaceRoot);
+    if (root === null) {
+      return null;
+    }
+    const joined = normalizePathSegments(`${root}/${normalizedUrl}`);
+    // 折叠 `..` 之后仍可能落到工作区根之外（`/../etc/passwd`）。越界一律跳过：
+    // 那不是「同工作区的相对引用」，发出去只会换来一条 403。
+    return joined !== null && isWithinAssetRoot(joined, root) ? joined : null;
   }
 
   const lastSlash = normalizedDocumentPath.lastIndexOf('/');
@@ -254,6 +287,34 @@ export function resolveAssetPath(documentPath: string, rawUrl: string): string |
   }
 
   return normalizePathSegments(`${baseDir}/${normalizedUrl}`);
+}
+
+/**
+ * 归一化「用于解析根绝对引用」的工作区根。
+ *
+ * 只接受绝对根：相对根拼出来的路径在网关侧会被当成相对进程 cwd 的路径，含义
+ * 不明；宁可不内联，也不要发一条注定被拒的请求。末尾斜杠去掉（保留单独的 `/`
+ * 与 `C:/` 这种根本身）。
+ */
+function normalizeAssetWorkspaceRoot(workspaceRoot: string | null | undefined): string | null {
+  const normalized = (workspaceRoot ?? '').trim().replace(/\\/gu, '/');
+  if (normalized.length === 0) {
+    return null;
+  }
+  const trimmed = normalized.length > 1 ? normalized.replace(/\/+$/u, '') : normalized;
+  if (trimmed.startsWith('/') || /^[a-z]:(?:\/|$)/iu.test(trimmed)) {
+    return trimmed;
+  }
+  return null;
+}
+
+/** 判断解析结果是否仍落在给定根内（按路径分隔符比对，避免 `/w` 命中 `/www`）。 */
+function isWithinAssetRoot(targetPath: string, root: string): boolean {
+  if (targetPath === root) {
+    return true;
+  }
+  const prefix = root.endsWith('/') ? root : `${root}/`;
+  return targetPath.startsWith(prefix);
 }
 
 /** 折叠 `.` / `..`，保留前导 `/` 与盘符；越界时返回 `null`。 */
