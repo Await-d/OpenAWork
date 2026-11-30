@@ -49,6 +49,8 @@ export type {
 } from './infra/notifications.js';
 export { createNotificationEventsConnection } from './infra/notification-events.js';
 export type {
+  ComposerQueueChangedFrame,
+  ComposerQueueChangeReason,
   NotificationChangedEvent,
   NotificationChangeReason,
   NotificationEventsConnection,
@@ -256,6 +258,8 @@ export {
   createComposerInputHistoryClient,
 } from './session/composer-input-history.js';
 export type { ComposerInputHistoryClient } from './session/composer-input-history.js';
+export { createSubCallOutputClient } from './session/sub-call-output.js';
+export type { SubCallOutputClient, SubCallOutputRecord } from './session/sub-call-output.js';
 export { createComposerQueueClient } from './session/composer-queue.js';
 export type {
   ComposerQueueAttachment,
@@ -292,6 +296,8 @@ export type {
   SessionFileChangesQueryOptions,
   SessionFileChangesSummary,
   SessionFileDiffEntry,
+  SessionFileContentRevertInput,
+  SessionFileContentRevertResult,
   SessionFileReviewDecision,
   SessionFileReviewInput,
   SessionFileReviewResult,
@@ -335,6 +341,7 @@ export type {
   SessionTurnDiffReadModel,
   SessionTurnsPage,
   SessionTurnSummaryRecord,
+  SessionListPage,
   SessionsClient,
   SessionsListOptions,
   StopChildrenResult,
