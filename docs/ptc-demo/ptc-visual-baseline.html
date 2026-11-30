@@ -1,0 +1,595 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="aurora" data-mode="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>PTC（run_code）可视化基线</title>
+
+    <!--
+      刻意直接引用**真实样式文件**，而不是复制一份：
+      复制出来的 demo 会与实现脱节，用它当「发布后对比」的基线等于拿假尺子量。
+      index.css 提供设计令牌，run-code.css 提供卡片样式。
+    -->
+    <link rel="stylesheet" href="../../apps/web/src/index.css" />
+    <link rel="stylesheet" href="../../apps/web/src/components/chat/tool-call/css/run-code.css" />
+
+    <style>
+      /* 兜底令牌：万一真实样式表加载失败，页面仍然可读（不至于白底黑字看不出层级）。 */
+      :root {
+        --bg-overlay: #11142a;
+        --bg-surface: #161938;
+        --fg-strong: #f3f4ff;
+        --fg-default: #c9cdf0;
+        --fg-muted: #8e94b8;
+        --fg-subtle: #6b7096;
+        --accent: #8b9dff;
+        --accent-subtle: rgba(139, 157, 255, 0.18);
+        --aux: #3aa0ff;
+        --danger: #ff7a85;
+        --success: #4ade80;
+        --contrast: #ffc46b;
+        --line-subtle: #242850;
+      }
+
+      body {
+        margin: 0;
+        padding: 32px 20px 80px;
+        background: #0a0d1f;
+        color: var(--fg-default);
+        font-family:
+          -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei',
+          sans-serif;
+        line-height: 1.6;
+      }
+
+      .wrap {
+        max-width: 920px;
+        margin: 0 auto;
+      }
+
+      h1 {
+        font-size: 20px;
+        color: var(--fg-strong);
+        margin: 0 0 8px;
+      }
+      .sub {
+        color: var(--fg-muted);
+        font-size: 13px;
+        margin: 0 0 28px;
+      }
+      .meta-box {
+        border: 1px solid var(--line-subtle);
+        border-radius: 8px;
+        padding: 12px 14px;
+        font-size: 12.5px;
+        color: var(--fg-muted);
+        margin-bottom: 32px;
+        background: var(--bg-overlay);
+      }
+      .meta-box code {
+        color: var(--contrast);
+        font-family: ui-monospace, monospace;
+      }
+
+      section {
+        margin-bottom: 40px;
+      }
+      h2 {
+        font-size: 14px;
+        color: var(--fg-strong);
+        margin: 0 0 4px;
+        padding-bottom: 8px;
+        border-bottom: 1px solid var(--line-subtle);
+      }
+      .case {
+        margin: 20px 0 28px;
+      }
+      .case-label {
+        font-size: 11.5px;
+        color: var(--fg-subtle);
+        margin-bottom: 8px;
+        font-family: ui-monospace, monospace;
+      }
+      .case-label b {
+        color: var(--aux);
+        font-weight: 600;
+      }
+      .surface {
+        background: var(--bg-surface);
+        border-radius: 10px;
+        padding: 14px 16px;
+      }
+
+      /* 移动端模拟：与 apps/mobile RunCodeCard.tsx 的 StyleSheet 数值一致 */
+      .mobile-sim {
+        max-width: 360px;
+        background: #161938;
+        border: 1px solid #242850;
+        border-left-width: 2px;
+        border-radius: 10px;
+        padding: 8px 10px;
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+      .mobile-sim.failed {
+        border-left-color: #ff7a85;
+      }
+      .m-header {
+        display: flex;
+        justify-content: space-between;
+        align-items: baseline;
+        gap: 8px;
+      }
+      .m-title {
+        color: #f3f4ff;
+        font-size: 12px;
+        font-weight: 600;
+      }
+      .m-meta {
+        color: #6b7096;
+        font-size: 11px;
+        text-align: right;
+      }
+      .m-result {
+        color: #c9cdf0;
+        font-family: ui-monospace, monospace;
+        font-size: 11px;
+        line-height: 16px;
+        white-space: pre-wrap;
+      }
+      .m-result.failed {
+        color: #ff7a85;
+      }
+      .m-failure {
+        border-left: 2px solid #ff7a85;
+        padding-left: 8px;
+        color: #ff7a85;
+        font-size: 11px;
+        line-height: 16px;
+      }
+      .m-degraded {
+        color: #ffc46b;
+        font-size: 11px;
+        line-height: 16px;
+      }
+      .m-truncated {
+        color: #6b7096;
+        font-size: 10.5px;
+        line-height: 15px;
+      }
+      .m-toggle {
+        color: #8b9dff;
+        font-size: 11px;
+      }
+      .m-call {
+        border-top: 1px solid #242850;
+        padding-top: 6px;
+      }
+      .m-call-head {
+        display: flex;
+        justify-content: space-between;
+        gap: 6px;
+      }
+      .m-call-tool {
+        color: #f3f4ff;
+        font-family: ui-monospace, monospace;
+        font-size: 11px;
+      }
+      .m-call-status {
+        color: #6b7096;
+        font-size: 10.5px;
+        text-align: right;
+      }
+      .m-call-status.err {
+        color: #ff7a85;
+      }
+      .m-code {
+        background: #0a0d1f;
+        border-radius: 6px;
+        color: #8e94b8;
+        font-family: ui-monospace, monospace;
+        font-size: 10px;
+        line-height: 15px;
+        padding: 8px;
+        white-space: pre-wrap;
+      }
+    </style>
+  </head>
+
+  <body>
+    <div class="wrap">
+      <h1>PTC（run_code）可视化基线</h1>
+      <p class="sub">
+        发布后用同一张表逐项对照：每个状态下面标注了它对应的网关输出字段，出现差异时能直接定位到数据而不是靠猜。
+      </p>
+
+      <div class="meta-box">
+        生成于 <code>2026-11-30</code> ｜ 基线提交 <code>24a11e38</code> ｜ 样式来源：<code
+          >apps/web/src/index.css</code
+        >
+        +
+        <code>apps/web/src/components/chat/tool-call/css/run-code.css</code
+        >（真实文件，非复制）<br />
+        对照要点：<b>结论与失败说明必须常驻</b>；截断与降级必须显式提示；「没有全文」不给重试。
+      </div>
+
+      <!-- ─────────────────────────────── A. 正常执行 ──────────────────────────── -->
+      <section>
+        <h2>A. 正常执行</h2>
+
+        <div class="case">
+          <div class="case-label">A1 折叠态 · 结构化 JSON 结论 · <b>output.ok = true</b></div>
+          <div class="surface">
+            <div class="tool-call-run-code">
+              <button type="button" class="tool-call-run-code-header">
+                <span class="tool-call-run-code-name">PTC 模式</span>
+                <span class="tool-call-run-code-meta">3 次调用</span>
+                <span class="tool-call-run-code-headline">{ "files": 12, "updated": 3 }</span>
+                <span class="tool-call-run-code-elapsed">1.2s</span>
+                <span class="tool-call-run-code-chevron">›</span>
+              </button>
+              <section class="tool-call-run-code-result">
+                <div class="tool-call-run-code-result-label">结论</div>
+                <pre class="tool-call-run-code-pre">
+{
+  "files": 12,
+  "updated": 3
+}</pre>
+              </section>
+            </div>
+          </div>
+        </div>
+
+        <div class="case">
+          <div class="case-label">A2 纯文本结论 + 子调用明细（展开态）· <b>output.calls[]</b></div>
+          <div class="surface">
+            <div class="tool-call-run-code">
+              <button type="button" class="tool-call-run-code-header">
+                <span class="tool-call-run-code-name">PTC 模式</span>
+                <span class="tool-call-run-code-meta">4 次调用</span>
+                <span class="tool-call-run-code-headline">已把 3 个文件的旧 import 改成新路径</span>
+                <span class="tool-call-run-code-elapsed">2.4s</span>
+                <span class="tool-call-run-code-chevron">⌄</span>
+              </button>
+              <section class="tool-call-run-code-result">
+                <div class="tool-call-run-code-result-label">结论</div>
+                <pre class="tool-call-run-code-pre">已把 3 个文件的旧 import 改成新路径</pre>
+              </section>
+              <div class="tool-call-run-code-details">
+                <div class="tool-call-run-code-timeline">
+                  <div class="tool-call-run-code-timeline-bar">
+                    <span class="tool-call-run-code-timeline-segment" style="flex: 2"></span>
+                    <span class="tool-call-run-code-timeline-segment" style="flex: 5"></span>
+                    <span class="tool-call-run-code-timeline-segment" style="flex: 1"></span>
+                  </div>
+                  <div class="tool-call-run-code-timeline-meta">子调用耗时合计 2.4s</div>
+                </div>
+                <div class="tool-call-run-code-calls">
+                  <div class="tool-call-run-code-call">
+                    <span class="tool-call-run-code-call-tool">glob</span>
+                    <span class="tool-call-run-code-call-status">完成</span>
+                    <span class="tool-call-run-code-call-duration">120ms</span>
+                    <span class="tool-call-run-code-call-preview">12 个匹配</span>
+                  </div>
+                  <div class="tool-call-run-code-call">
+                    <span class="tool-call-run-code-call-tool">read</span>
+                    <span class="tool-call-run-code-call-status">完成</span>
+                    <span class="tool-call-run-code-call-duration">18ms</span>
+                    <span class="tool-call-run-code-call-preview"
+                      >import ... from '../../../core'</span
+                    >
+                  </div>
+                  <div class="tool-call-run-code-call">
+                    <span class="tool-call-run-code-call-tool">write</span>
+                    <span class="tool-call-run-code-call-status">完成</span>
+                    <span class="tool-call-run-code-call-duration">64ms</span>
+                    <span class="tool-call-run-code-call-resumed">已复用上次结果</span>
+                  </div>
+                  <div class="tool-call-run-code-call">
+                    <span class="tool-call-run-code-call-tool">bash</span>
+                    <span class="tool-call-run-code-call-status">失败</span>
+                    <span class="tool-call-run-code-call-duration">210ms</span>
+                    <span class="tool-call-run-code-call-preview">exit 1</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ─────────────────────────────── B. 七种失败归类 ─────────────────────── -->
+      <section>
+        <h2>B. 失败归类（<code>output.failure.kind</code>，共 7 种）</h2>
+
+        <div class="case">
+          <div class="case-label">B1 <b>exception</b> · 执行异常</div>
+          <div class="surface">
+            <div class="tool-call-run-code">
+              <section class="tool-call-run-code-result" data-failed="true">
+                <div class="tool-call-run-code-result-label">结论（执行失败 · 执行异常）</div>
+                <pre class="tool-call-run-code-pre">
+{ "error": "Cannot read properties of undefined (reading 'content')" }</pre>
+              </section>
+              <p class="tool-call-run-code-failure">
+                Cannot read properties of undefined (reading 'content')
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <div class="case">
+          <div class="case-label">B2 <b>timeout</b> · 执行超时</div>
+          <div class="surface">
+            <div class="tool-call-run-code">
+              <p class="tool-call-run-code-failure">执行超过 120000ms 被终止。</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="case">
+          <div class="case-label">B3 <b>pending-approval</b> · 等待审批（已暂停，不是错误）</div>
+          <div class="surface">
+            <div class="tool-call-run-code">
+              <div class="tool-call-run-code-header">
+                <span class="tool-call-run-code-name">PTC 模式</span>
+                <span class="tool-call-run-code-meta">1 次调用</span>
+                <span class="tool-call-run-code-headline">等待审批后继续</span>
+              </div>
+              <p class="tool-call-run-code-failure">
+                子调用 write 需要审批；批准后会重放脚本，已完成的调用会复用结果、不会重复执行。
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <div class="case">
+          <div class="case-label">B4 <b>call-limit</b> · 子调用次数超限</div>
+          <div class="surface">
+            <div class="tool-call-run-code">
+              <p class="tool-call-run-code-failure">
+                单次 run_code 最多 50 次有副作用工具调用，已用尽。请收敛循环条件后重试，或改用 batch
+                分批执行。
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <div class="case">
+          <div class="case-label">B5 <b>blocked-tool</b> · 调用了禁止的工具</div>
+          <div class="surface">
+            <div class="tool-call-run-code">
+              <p class="tool-call-run-code-failure">
+                batch 不能作为 run_code
+                的子调用：嵌套编排会让审批上下文无法追踪。请把它拆到顶层单独发起。
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <div class="case">
+          <div class="case-label">B6 <b>invalid-output</b> · 返回值无法序列化</div>
+          <div class="surface">
+            <div class="tool-call-run-code">
+              <p class="tool-call-run-code-failure">
+                代码返回值无法序列化为 JSON，结论不可读；请只返回可序列化的值。
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <div class="case">
+          <div class="case-label">
+            B7 <b>replay-divergence</b> · 重放不一致，副作用可能重复（本轮新增）
+          </div>
+          <div class="surface">
+            <div class="tool-call-run-code">
+              <section class="tool-call-run-code-result" data-failed="true">
+                <div class="tool-call-run-code-result-label">
+                  结论（执行失败 · 重放不一致，副作用可能重复）
+                </div>
+                <pre class="tool-call-run-code-pre">{ "error": "重放路径分叉" }</pre>
+              </section>
+              <p class="tool-call-run-code-failure">
+                检测到重放不一致：上次已完成的 1
+                个副作用子调用（write）在本次重放中没有被取回，而是重新执行了一次。根因通常是子调用参数不确定（Date.now()、Math.random()、把当前时间拼进路径等）——导致身份指纹对不上。请把这些副作用调用移出
+                run_code（改为顶层直接调用），或让参数完全由输入决定后重试。
+              </p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ─────────────────────────────── C. 信息完整性 ───────────────────────── -->
+      <section>
+        <h2>C. 信息完整性提示（截断 / 降级）</h2>
+
+        <div class="case">
+          <div class="case-label">
+            C1 截断 · <b>output.logsTruncated / output.callsTruncated</b>（两个计数分开说）
+          </div>
+          <div class="surface">
+            <div class="tool-call-run-code">
+              <p class="tool-call-run-code-truncated">
+                还有 40 条日志、7 条子调用明细未显示（已达单次展示上限），结论不受影响。
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <div class="case">
+          <div class="case-label">C2 降级 · <b>output.degradedCalls &gt; 0</b></div>
+          <div class="surface">
+            <div class="tool-call-run-code">
+              <p class="tool-call-run-code-degraded">
+                有 2 次调用因审批重放未重新执行，结论可能基于截断后的预览。
+                需要完整内容请单独再调一次对应工具。
+              </p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ─────────────────────────────── D. 全文取回五态 ─────────────────────── -->
+      <section>
+        <h2>D. 子调用全文按需取回（5 态）</h2>
+
+        <div class="case">
+          <div class="case-label">D1 未点击 · <b>idle</b>（只有一个链接，不发请求）</div>
+          <div class="surface">
+            <div class="tool-call-run-code">
+              <button type="button" class="tool-call-run-code-full-output">完整输出</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="case">
+          <div class="case-label">D2 加载中 · <b>loading</b></div>
+          <div class="surface">
+            <div class="tool-call-run-code">
+              <span class="tool-call-run-code-full-output-hint">正在取回完整输出…</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="case">
+          <div class="case-label">D3 已就绪 · <b>ready</b>（超出上限时带截断说明）</div>
+          <div class="surface">
+            <div class="tool-call-run-code">
+              <pre class="tool-call-run-code-pre">
+{
+  "content": "……完整文件内容……"
+}</pre>
+              <span class="tool-call-run-code-full-output-hint">
+                仅显示前 12000 个字符，全文共 187432 个字符。
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <div class="case">
+          <div class="case-label">D4 已过保留期 · <b>missing</b> —— 注意：<b>没有重试入口</b></div>
+          <div class="surface">
+            <div class="tool-call-run-code">
+              <span class="tool-call-run-code-full-output-hint">
+                完整输出已过保留期，无法查看。
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <div class="case">
+          <div class="case-label">D5 取回失败 · <b>error</b>（有重试）</div>
+          <div class="surface">
+            <div class="tool-call-run-code">
+              <button type="button" class="tool-call-run-code-full-output">取回失败，重试</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ─────────────────────────────── E. 执行中 ───────────────────────────── -->
+      <section>
+        <h2>E. 执行中</h2>
+        <div class="case">
+          <div class="case-label">E1 实时行 + <b>tool_progress</b> 事件驱动</div>
+          <div class="surface">
+            <div class="tool-call-run-code">
+              <div class="tool-call-run-code-header">
+                <span class="tool-call-run-code-name">PTC 模式</span>
+                <span class="tool-call-run-code-meta">执行中…</span>
+                <span class="tool-call-run-code-spinner"></span>
+              </div>
+              <div class="tool-call-run-code-calls">
+                <div class="tool-call-run-code-call">
+                  <span class="tool-call-run-code-call-tool">bash</span>
+                  <span class="tool-call-run-code-call-status">执行中</span>
+                  <span class="tool-call-run-code-call-preview">$ bun run test</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ─────────────────────────────── F. 移动端 ───────────────────────────── -->
+      <section>
+        <h2>F. 移动端卡片（apps/mobile RunCodeCard.tsx）</h2>
+
+        <div class="case">
+          <div class="case-label">F1 成功 · 结论常驻 + <b>详情折叠</b></div>
+          <div class="mobile-sim">
+            <div class="m-header">
+              <span class="m-title">run_code</span>
+              <span class="m-meta">3 次子调用</span>
+            </div>
+            <div class="m-result">{ "files": 12 }</div>
+            <span class="m-toggle">展开详情 · 3 次子调用 · 2 行日志</span>
+          </div>
+        </div>
+
+        <div class="case">
+          <div class="case-label">F2 失败 + 降级 + 截断 · 三者都<b>常驻不折叠</b></div>
+          <div class="mobile-sim failed">
+            <div class="m-header">
+              <span class="m-title">run_code</span>
+              <span class="m-meta">5 次子调用 · 1 失败 · 重放不一致，副作用可能重复</span>
+            </div>
+            <div class="m-result failed">{ "error": "重放路径分叉" }</div>
+            <div class="m-failure">
+              上次已完成的 1 个副作用子调用在本次重放中没有被取回，而是重新执行了一次。
+            </div>
+            <div class="m-degraded">
+              有 2 次子调用因审批重放未重新执行，结论可能基于截断后的预览。
+            </div>
+            <div class="m-truncated">还有 40 条日志未显示（已达单次展示上限），结论不受影响。</div>
+            <span class="m-toggle">展开详情 · 5 次子调用 · 20 行日志</span>
+          </div>
+        </div>
+
+        <div class="case">
+          <div class="case-label">F3 展开态 · 子调用明细 + 日志 + 代码</div>
+          <div class="mobile-sim">
+            <div class="m-header">
+              <span class="m-title">run_code</span>
+              <span class="m-meta">2 次子调用</span>
+            </div>
+            <div class="m-result">已改好 3 个文件</div>
+            <span class="m-toggle">收起详情</span>
+            <div class="m-call">
+              <div class="m-call-head">
+                <span class="m-call-tool">read</span>
+                <span class="m-call-status">完成 · 已复用上次结果 · 18ms</span>
+              </div>
+            </div>
+            <div class="m-call">
+              <div class="m-call-head">
+                <span class="m-call-tool">write</span>
+                <span class="m-call-status err">失败 · 64ms</span>
+              </div>
+            </div>
+            <div class="m-code">[info] 开始处理 [warn] 跳过 1 个只读文件</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ─────────────────────────────── G. 权限可见面 ───────────────────────── -->
+      <section>
+        <h2>G. 权限类别（本轮修复的可见面）</h2>
+        <div class="meta-box">
+          <b>发布后必查</b>：规则面板里应出现「执行代码」类别（<code>code_exec</code>）， 且它<b
+            >默认 ask</b
+          >；给 <code>custom</code> 整体开 allow <b>不再</b> 连带放行
+          <code>run_code</code>。<br /><br />
+          背景：已部署网关实测 196 次 <code>run_code</code> 调用，其中 174 次在 ask 档位下，
+          却<b>一次审批都没弹</b>——因为工作区规则里一条
+          <code>{ permission: 'custom', pattern: '*', action: 'allow' }</code>
+          把它顺带放行了。<br /><br />
+          另：兜底类别 <code>unclassified</code>
+          <b>不应</b>出现在规则面板里（用户无法对它整体授权）。
+        </div>
+      </section>
+    </div>
+  </body>
+</html>
