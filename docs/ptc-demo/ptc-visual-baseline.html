@@ -205,13 +205,14 @@
       </p>
 
       <div class="meta-box">
-        生成于 <code>2026-11-30</code> ｜ 基线提交 <code>24a11e38</code> ｜ 样式来源：<code
-          >apps/web/src/index.css</code
-        >
+        生成于 <code>2026-11-30</code> ｜ 基线提交 <code>24a11e38</code>（卡片实现对应
+        <code>c94b2e02</code>） ｜ 样式来源：<code>apps/web/src/index.css</code>
         +
         <code>apps/web/src/components/chat/tool-call/css/run-code.css</code
         >（真实文件，非复制）<br />
-        对照要点：<b>结论与失败说明必须常驻</b>；截断与降级必须显式提示；「没有全文」不给重试。
+        对照要点：<b>结论与失败说明必须常驻</b>；截断与降级必须显式提示；「没有全文」不给重试。<br />
+        <b>本页只画已实现的效果</b> —— 设计里已定义但尚未接线的能力单列在最后一节，
+        避免拿不存在的画面当基线。
       </div>
 
       <!-- ─────────────────────────────── A. 正常执行 ──────────────────────────── -->
@@ -219,7 +220,10 @@
         <h2>A. 正常执行</h2>
 
         <div class="case">
-          <div class="case-label">A1 折叠态 · 结构化 JSON 结论 · <b>output.ok = true</b></div>
+          <div class="case-label">
+            A1 折叠态 · JSON 结论<b>以纯文本呈现</b>（结构化渲染尚未接线，见末节）·
+            <b>output.ok = true</b>
+          </div>
           <div class="surface">
             <div class="tool-call-run-code">
               <button type="button" class="tool-call-run-code-header">
@@ -257,14 +261,6 @@
                 <pre class="tool-call-run-code-pre">已把 3 个文件的旧 import 改成新路径</pre>
               </section>
               <div class="tool-call-run-code-details">
-                <div class="tool-call-run-code-timeline">
-                  <div class="tool-call-run-code-timeline-bar">
-                    <span class="tool-call-run-code-timeline-segment" style="flex: 2"></span>
-                    <span class="tool-call-run-code-timeline-segment" style="flex: 5"></span>
-                    <span class="tool-call-run-code-timeline-segment" style="flex: 1"></span>
-                  </div>
-                  <div class="tool-call-run-code-timeline-meta">子调用耗时合计 2.4s</div>
-                </div>
                 <div class="tool-call-run-code-calls">
                   <div class="tool-call-run-code-call">
                     <span class="tool-call-run-code-call-tool">glob</span>
@@ -571,6 +567,35 @@
             </div>
             <div class="m-code">[info] 开始处理 [warn] 跳过 1 个只读文件</div>
           </div>
+        </div>
+      </section>
+
+      <!-- ──────────────────── H. 设计已定义、实现未接线 ────────────────────── -->
+      <section>
+        <h2>H. 设计已定义，但实现尚未接线（<b>不作为基线</b>）</h2>
+        <div class="meta-box">
+          <code>run-code.css</code> 里定义了 60+ 个类，卡片实际只用 24 个。下面这些
+          是<b>设计意图已写进样式、但组件还没渲染</b>的能力。它们列在这里是为了
+          让「缺什么」可见，<b>不是</b>已经达成的效果。<br /><br />
+
+          <b>1. 结论的结构化 JSON 渲染</b>（11 个 <code>json-*</code> 类）<br />
+          现在结论一律 <code>JSON.stringify(x, null, 2)</code> 塞进 <code>&lt;pre&gt;</code>。
+          嵌套深或含长字符串时无法阅读。设计里有 <code>json-key</code> / <code>json-string</code> /
+          <code>json-collapse</code> / <code>json-omitted</code>， 说明原意是「键值分级着色 +
+          长字符串折叠 + 超量省略」。 这是当前最实质的可视化缺口。<br /><br />
+
+          <b>2. 子调用耗时分布条</b>（5 个 <code>timeline-*</code> 类）<br />
+          现在只有每行一个毫秒数，判断「谁拖慢了整体」要心算。 设计里的
+          <code>timeline-segment</code> /
+          <code>timeline-bottleneck</code> 是按比例画条并标出瓶颈。<br /><br />
+
+          <b>3. 代码块的逐行渲染</b>（9 个 <code>code-*</code> 类）<br />
+          现在代码是单个 <code>&lt;pre&gt;</code>，没有行号与 token 着色。 设计里的
+          <code>code-line</code> / <code>code-gutter</code> / <code>code-token</code> 是逐行 +
+          语法高亮。<br /><br />
+
+          <b>已完成的部分</b>（本页 A~G 展示的就是这些）：结论与失败说明常驻、
+          七种失败归类、截断与降级提示、全文五态、子调用明细、执行中实时行。
         </div>
       </section>
 
