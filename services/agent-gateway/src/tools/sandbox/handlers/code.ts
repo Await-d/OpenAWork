@@ -246,6 +246,10 @@ export async function handleCodeRunTool(
         preview: toResumedPreview(entry.output),
         isError: entry.isError,
         durationMs: entry.durationMs,
+        // 必须把落盘真值一起搬进来：消费方靠它把「预览」还原成原对象
+        // （「read」 拿到的是对象、「grep」 拿到的是结构化结果）。漏搬这一项，
+        // 全文落盘就只写不读 —— 重放拿到的永远是截断预览。
+        full: (entry.output as { full?: unknown } | null | undefined)?.full,
       },
     })),
   );
@@ -348,20 +352,35 @@ export async function handleCodeRunTool(
     }
     if (ordinalDecision.kind === 'reuse') {
       const prior = ordinalDecision.entry;
-      // 把多重集池里的同一条也取走：否则它会算进「残留」，被误判成重放不一致。
-      resumedPool.take(prior.identity);
-      const preview = typeof prior.output === 'string' ? prior.output : '';
-      if (preview.length === 0) degradedCalls += 1;
+      // 从池里取走同一条：既避免它算进「残留」被误判成重放不一致，
+      // 也顺带拿到池里携带的落盘真值（序号记忆本身只带 preview）。
+      const pooled = resumedPool.take(prior.identity);
+      const cached = (pooled?.output ?? {}) as {
+        preview?: unknown;
+        isError?: unknown;
+        durationMs?: unknown;
+        full?: unknown;
+      };
+      const restoredFull = readRestoredFullValue(cached.full);
+      const preview =
+        typeof cached.preview === 'string'
+          ? cached.preview
+          : typeof prior.output === 'string'
+            ? prior.output
+            : '';
+      const isError = cached.isError === true || prior.isError;
+      // 落盘命中时**不算降级**：拿回的是真值，不是预览。
+      if (restoredFull === undefined) degradedCalls += 1;
       settle({
         tool,
         identity,
-        status: prior.isError ? 'error' : 'completed',
-        isError: prior.isError,
+        status: isError ? 'error' : 'completed',
+        isError,
         preview,
         ...(prior.durationMs === undefined ? {} : { durationMs: prior.durationMs }),
         resumed: true,
       });
-      return { __resumed: true, preview, isError: prior.isError };
+      return restoredFull === undefined ? { __resumed: true, preview, isError } : restoredFull;
     }
 
     const resumed = resumedPool.take(identity);

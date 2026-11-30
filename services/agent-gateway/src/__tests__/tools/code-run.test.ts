@@ -916,3 +916,73 @@ describe('D1 序号化：副作用按位置复用', () => {
     expect(output.failure).toBeUndefined();
   });
 });
+
+describe('重放时恢复落盘真值', () => {
+  it('指纹路径：命中落盘就把原对象交回脚本，而不是预览', async () => {
+    const executed: string[] = [];
+    const executionContext: SandboxExecutionContext = {
+      resumeCompletedSubCalls: [
+        {
+          identity: buildSubCallIdentity('read', { value: 'x' }),
+          // 网关从落盘读回后的形状：preview 是给模型看的截断版，full 是真值。
+          output: {
+            preview: 'head…',
+            isError: false,
+            full: { kind: 'json', value: { c: 'FULL' } },
+          },
+          isError: false,
+        },
+      ],
+    };
+
+    const result = await handleCodeRunTool(
+      makeCtx({
+        code: "const r = await tools.read({ value: 'x' }); return r;",
+        executeNestedTool: makeEchoExecutor(executed),
+        executionContext,
+      }),
+    );
+    const output = readOutput(result);
+
+    expect(executed).toEqual([]);
+    // 关键：拿到的是对象本身，不是 { __resumed, preview } 那个壳。
+    expect(output.result).toEqual({ c: 'FULL' });
+    // 落盘命中不算降级。
+    expect(output.degradedCalls).toBe(0);
+  });
+
+  it('序号路径：副作用复用时同样恢复真值', async () => {
+    const executed: string[] = [];
+    const parameters = { value: 'w' };
+    const identity = buildSubCallIdentity('write', parameters);
+    const executionContext: SandboxExecutionContext = {
+      resumeSideEffectCalls: [
+        { ordinal: 0, tool: 'write', identity, output: 'done:w', isError: false },
+      ],
+      resumeCompletedSubCalls: [
+        {
+          identity,
+          output: {
+            preview: 'head…',
+            isError: false,
+            full: { kind: 'json', value: { ok: 'FULL' } },
+          },
+          isError: false,
+        },
+      ],
+    };
+
+    const result = await handleCodeRunTool(
+      makeCtx({
+        code: "const r = await tools.write({ value: 'w' }); return r;",
+        executeNestedTool: makeEchoExecutor(executed),
+        executionContext,
+      }),
+    );
+    const output = readOutput(result);
+
+    expect(executed).toEqual([]);
+    expect(output.result).toEqual({ ok: 'FULL' });
+    expect(output.degradedCalls).toBe(0);
+  });
+});
