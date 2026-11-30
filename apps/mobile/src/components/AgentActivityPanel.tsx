@@ -5,6 +5,7 @@ import type { SubagentDetail } from './SubagentDetailModal';
 import { colors } from '../theme/colors';
 import { radii } from '../theme/radii';
 import { textPresets } from '../theme/typography';
+import { resolveActivityLabel } from '../chat/activity-labels';
 
 export type ActivityKind = 'tool' | 'skill' | 'subagent';
 export type ActivityStatus = 'running' | 'done' | 'error';
@@ -183,7 +184,7 @@ function ActivityRow({
 
       <View style={styles.rowContent}>
         <Text style={styles.activityName} numberOfLines={expanded ? undefined : 1}>
-          {activity.name}
+          {resolveActivityLabel(activity.name)}
         </Text>
         {!isSubagent && expanded && activity.input ? (
           <Text style={styles.activityDetail} numberOfLines={6}>
