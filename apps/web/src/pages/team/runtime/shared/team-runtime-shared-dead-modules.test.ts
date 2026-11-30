@@ -82,6 +82,19 @@ function extractSpecifiers(source: string): string[] {
   return specifiers;
 }
 
+/** 匹配 `export function X` / `export const X` / `export interface X` / `export type X` / `export class X`。 */
+const EXPORT_DECLARATION_PATTERN =
+  /^\s*export\s+(?:async\s+)?(?:function|const|class|interface|type|enum)\s+([A-Za-z_$][\w$]*)/gm;
+
+function extractExportNames(source: string): string[] {
+  const names: string[] = [];
+  for (const match of source.matchAll(EXPORT_DECLARATION_PATTERN)) {
+    const name = match[1];
+    if (name) names.push(name);
+  }
+  return names.sort();
+}
+
 /** 把相对说明符解析成磁盘上可能存在的模块路径（不检查存在性，由读取侧决定）。 */
 function resolveModuleCandidates(fromFile: string, specifier: string): string[] {
   if (!specifier.startsWith('.')) return [];
@@ -141,5 +154,30 @@ describe('runtime/shared 模块存活守卫', () => {
     for (const entry of TEST_ONLY_MODULES) {
       expect(existsSync(join(TEAM_DIR, entry)), `登记项已不存在：${entry}`).toBe(true);
     }
+  });
+});
+
+/**
+ * 守卫：单文件内的**导出级**收敛。
+ *
+ * 文件级守卫（上面两条）有个盲区：只要文件里**任意一个**导出被 import，整个文件就算「活」，
+ * 里面剩下的零引用导出可以无限期躺着。`WorkflowEditor.tsx` 就是这样 —— 三个导出里
+ * `WorkflowSelector`（T-07）与 `WorkflowEditor`（T-06）零引用，只有 `AdapterConfigPanel` 是活的，
+ * 而文件级守卫一直判它「存活」，于是 TB-012 被误登记成「给编辑器补三态」的 UI 缺陷。
+ *
+ * 判据：`WorkflowEditor.tsx` 的导出集合必须**恰为** `['AdapterConfigPanel']`。
+ * 想往这里加导出，请先确认有真实使用者，再改本条断言 —— 断言就是变更审阅点。
+ *
+ * 为什么不推广到整个 `runtime/shared/`：2026-12-01 实测会冒出 40+ 条，其中
+ * `TeamIcons.tsx` 的 40 个图标是「待接线」而非死代码，`*Props` 类型导出也属正常
+ * （props 类型由组件签名内联推导，不需要具名引用）。要推广必须先设计白名单 +
+ * 精确解析具名绑定 —— 纯词匹配会被 import **路径字符串**骗过（`'…/WorkflowEditor.js'`
+ * 会让 `WorkflowEditor` 看起来有引用），这正是本条只盯单文件的原因。见台账 TB-013。
+ */
+describe('WorkflowEditor.tsx 导出收敛守卫', () => {
+  it('只允许导出 AdapterConfigPanel', () => {
+    const source = readFileSync(join(SHARED_DIR, 'WorkflowEditor.tsx'), 'utf8');
+
+    expect(extractExportNames(source)).toEqual(['AdapterConfigPanel']);
   });
 });
