@@ -87,3 +87,79 @@ describe('run_code 展示模型', () => {
     expect(describeRunCodeCall(makeCall({ input: {} })).code).toBe('');
   });
 });
+
+describe('run_code 展示模型：明细与提示', () => {
+  it('子调用明细中文化状态，并带上耗时与「已复用」标记', () => {
+    const display = describeRunCodeCall(
+      makeCall({
+        output: {
+          ok: true,
+          totalCalls: 2,
+          calls: [
+            { tool: 'read', status: 'completed', preview: 'head…', durationMs: 12, resumed: true },
+            { tool: 'write', status: 'error', preview: '失败原因', isError: true },
+          ],
+        },
+      }),
+    );
+
+    expect(display.calls).toHaveLength(2);
+    expect(display.calls[0]).toMatchObject({
+      tool: 'read',
+      statusLabel: '完成',
+      durationMs: 12,
+      resumed: true,
+    });
+    expect(display.calls[1]).toMatchObject({ tool: 'write', statusLabel: '失败' });
+    // 头部要能一眼看出有几条失败。
+    expect(display.headerMeta).toContain('1 失败');
+  });
+
+  it('明细被封顶时头部显示真实总数，而不是列表长度', () => {
+    const display = describeRunCodeCall(
+      makeCall({
+        output: {
+          ok: true,
+          totalCalls: 210,
+          calls: [{ tool: 'read', status: 'completed', preview: 'x' }],
+          callsTruncated: 209,
+        },
+      }),
+    );
+
+    // 「210 次」配 1 行明细是对的（另一处有截断提示），不能显示成「1 次」。
+    expect(display.headerMeta).toContain('210 次子调用');
+  });
+
+  it('日志与明细的截断分开说，不合成一句含糊的「部分省略」', () => {
+    const display = describeRunCodeCall(
+      makeCall({
+        output: { ok: true, logsTruncated: 40, callsTruncated: 7 },
+      }),
+    );
+
+    expect(display.truncatedNotice).toContain('40 条日志');
+    expect(display.truncatedNotice).toContain('7 条子调用明细');
+  });
+
+  it('没有截断时不产出提示（否则每条正常结果都挂一句废话）', () => {
+    const display = describeRunCodeCall(makeCall({ output: { ok: true } }));
+    expect(display.truncatedNotice).toBe('');
+  });
+
+  it('有降级时提示结论基于预览，没有降级时不提示', () => {
+    const degraded = describeRunCodeCall(makeCall({ output: { ok: true, degradedCalls: 2 } }));
+    expect(degraded.degradedNotice).toContain('2 次');
+    expect(degraded.degradedNotice).toContain('预览');
+
+    const clean = describeRunCodeCall(makeCall({ output: { ok: true, degradedCalls: 0 } }));
+    expect(clean.degradedNotice).toBe('');
+  });
+
+  it('日志只收非空字符串，非数组不炸', () => {
+    const display = describeRunCodeCall(
+      makeCall({ output: { ok: true, logs: ['[info] a', '', 42, null, '[warn] b'] } }),
+    );
+    expect(display.logs).toEqual(['[info] a', '[warn] b']);
+  });
+});
