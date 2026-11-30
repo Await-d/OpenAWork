@@ -35,10 +35,13 @@ export function ChatMessageBubble({
   message,
   onLongPress,
   onPressImage,
+  sessionId,
 }: {
   highlighted?: boolean;
   isStreaming?: boolean;
   message: MobileChatMessage;
+  /** 当前会话 id；透传给 run_code 卡片用于按需取回子调用全文。 */
+  sessionId?: string;
   onLongPress?: () => void;
   /** 点击图片：上层据此映射查看器下标并打开（未传入时图片不可点击）。 */
   onPressImage?: (image: MobileInputImage) => void;
@@ -82,7 +85,11 @@ export function ChatMessageBubble({
       {/* run_code 结果卡：移动端此前只有一行「工具：run_code」，看不出跑了几次、
           结论是什么、为什么失败。只对 run_code 结构化，其它工具保持文本行不变。 */}
       {(message.runCodeCalls ?? []).map((call) => (
-        <RunCodeCard key={call.toolCallId} call={call} />
+        <RunCodeCard
+          key={call.toolCallId}
+          call={call}
+          {...(sessionId === undefined ? {} : { sessionId })}
+        />
       ))}
       {(message.inputImages ?? []).map((image, index) => (
         <ChatMessageImage

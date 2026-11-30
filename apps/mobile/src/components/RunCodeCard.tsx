@@ -3,6 +3,12 @@ import { Pressable, StyleSheet, Text, View } from 'react-native';
 
 import type { MobileRunCodeCall } from '../chat/chat-message-content';
 import { describeRunCodeCall } from '../chat/run-code-display';
+import {
+  canLoadSubCallOutput,
+  shouldOfferRetry,
+  type SubCallOutputState,
+} from '../chat/sub-call-output-state';
+import { useSubCallOutputLoader } from '../chat/use-sub-call-output-loader';
 import { colors } from '../theme/colors';
 import { radii } from '../theme/radii';
 
@@ -20,9 +26,20 @@ import { radii } from '../theme/radii';
  *     后两个是「我看到的是不是全部 / 能不能信」—— 这四条藏起来就等于信息丢失。
  *   - **折叠**：子调用明细、日志、代码。这些是核查用的，需要时再展开。
  */
-export function RunCodeCard({ call }: { call: MobileRunCodeCall }) {
+export function RunCodeCard({
+  call,
+  sessionId,
+}: {
+  call: MobileRunCodeCall;
+  /** 取全文必需：落盘目录按会话隔离。缺省时「完整输出」入口不出现。 */
+  sessionId?: string;
+}) {
   const [showDetails, setShowDetails] = useState(false);
   const display = describeRunCodeCall(call);
+  const subCallOutput = useSubCallOutputLoader({
+    ...(sessionId === undefined ? {} : { sessionId }),
+    toolCallId: call.toolCallId,
+  });
 
   const hasDetails = display.calls.length > 0 || display.logs.length > 0 || display.code.length > 0;
   const detailsHint = [
@@ -99,6 +116,16 @@ export function RunCodeCard({ call }: { call: MobileRunCodeCall }) {
                   {row.preview}
                 </Text>
               ) : null}
+
+              <SubCallFullOutput
+                state={subCallOutput.getState(row.index)}
+                canLoad={canLoadSubCallOutput({
+                  ...(sessionId === undefined ? {} : { sessionId }),
+                  toolCallId: call.toolCallId,
+                  index: row.index,
+                })}
+                onLoad={() => subCallOutput.load(row.index)}
+              />
             </View>
           ))}
 
@@ -110,6 +137,49 @@ export function RunCodeCard({ call }: { call: MobileRunCodeCall }) {
         </View>
       ) : null}
     </View>
+  );
+}
+
+/**
+ * 子调用行尾的全文入口。
+ *
+ * 四态分开是刻意的：「没有这份全文」（过保留期）与「取失败」必须长得不一样 ——
+ * 前者给重试只会让用户对不存在的东西反复点。
+ */
+function SubCallFullOutput({
+  state,
+  canLoad,
+  onLoad,
+}: {
+  state: SubCallOutputState;
+  canLoad: boolean;
+  onLoad: () => void;
+}) {
+  if (!canLoad) return null;
+
+  if (state.status === 'ready') {
+    return (
+      <View style={styles.fullOutputBox}>
+        <Text style={styles.fullOutputLabel}>完整输出</Text>
+        <Text style={styles.fullOutputText}>{state.text}</Text>
+      </View>
+    );
+  }
+
+  if (state.status === 'missing') {
+    return <Text style={styles.fullOutputHint}>完整输出已过保留期，无法查看。</Text>;
+  }
+
+  if (state.status === 'loading') {
+    return <Text style={styles.fullOutputHint}>正在取回完整输出…</Text>;
+  }
+
+  return (
+    <Pressable accessibilityRole="button" onPress={onLoad} style={styles.fullOutputToggle}>
+      <Text style={styles.fullOutputLink}>
+        {shouldOfferRetry(state) ? '取回失败，重试' : '完整输出'}
+      </Text>
+    </Pressable>
   );
 }
 
@@ -232,6 +302,37 @@ const styles = StyleSheet.create({
     fontSize: 10,
     lineHeight: 15,
     padding: 8,
+  },
+  fullOutputToggle: {
+    alignSelf: 'flex-start',
+    paddingVertical: 2,
+  },
+  fullOutputLink: {
+    color: colors.aux,
+    fontSize: 10.5,
+    textDecorationLine: 'underline',
+  },
+  fullOutputHint: {
+    color: colors.textSubtle,
+    fontSize: 10.5,
+    marginTop: 2,
+  },
+  fullOutputBox: {
+    backgroundColor: colors.bgBase,
+    borderRadius: radii.sm,
+    marginTop: 4,
+    padding: 8,
+  },
+  fullOutputLabel: {
+    color: colors.textSubtle,
+    fontSize: 10,
+    marginBottom: 2,
+  },
+  fullOutputText: {
+    color: colors.textMuted,
+    fontFamily: 'monospace',
+    fontSize: 10,
+    lineHeight: 15,
   },
   code: {
     backgroundColor: colors.bgBase,

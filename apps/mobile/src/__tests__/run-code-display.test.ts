@@ -163,3 +163,23 @@ describe('run_code 展示模型：明细与提示', () => {
     expect(display.logs).toEqual(['[info] a', '[warn] b']);
   });
 });
+
+describe('子调用行的 index 口径', () => {
+  it('保留原始数组下标，跳过脏数据后不整体前移', () => {
+    const display = describeRunCodeCall(
+      makeCall({
+        output: {
+          ok: true,
+          calls: [
+            { tool: 'read', status: 'completed', preview: 'a' },
+            null,
+            { tool: 'write', status: 'completed', preview: 'c' },
+          ],
+        },
+      }),
+    );
+
+    // 第二条是脏数据被跳过，但 write 仍必须报 2（它在 calls[] 里的真实位置）。
+    expect(display.calls.map((row) => row.index)).toEqual([0, 2]);
+  });
+});

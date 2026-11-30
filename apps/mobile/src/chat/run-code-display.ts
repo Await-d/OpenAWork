@@ -26,6 +26,13 @@ export const RUN_CODE_FAILURE_LABELS: Record<string, string> = {
 
 /** 单条子调用在卡片里的形状。 */
 export interface RunCodeCallRow {
+  /**
+   * 该子调用在网关 `calls[]` 里的**原始下标**。
+   *
+   * 落盘文件名用的就是这个下标（见 `sub-call-output-spill`），所以不能改用
+   * 「过滤后的行号」—— 一旦某条脏数据被跳过，行号就会整体前移，取到别人的全文。
+   */
+  index: number;
   tool: string;
   /** 已中文化：完成 / 失败 / 跳过 / 执行中。 */
   statusLabel: string;
@@ -95,7 +102,7 @@ export function formatRunCodeResult(value: unknown): string {
 function collectCallRows(value: unknown): RunCodeCallRow[] {
   if (!Array.isArray(value)) return [];
   const rows: RunCodeCallRow[] = [];
-  for (const item of value) {
+  for (const [index, item] of value.entries()) {
     if (!item || typeof item !== 'object') continue;
     const record = item as Record<string, unknown>;
     const tool = readString(record['tool']);
@@ -103,6 +110,7 @@ function collectCallRows(value: unknown): RunCodeCallRow[] {
     const status = readString(record['status']);
     const durationMs = readNumber(record['durationMs']);
     rows.push({
+      index,
       tool,
       statusLabel: STATUS_LABELS[status] ?? status,
       preview: readString(record['preview']),
