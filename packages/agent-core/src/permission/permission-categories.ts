@@ -164,8 +164,19 @@ export const PERMISSION_CATEGORIES: PermissionCategoryMeta[] = [
     supportsPatterns: false,
   },
   {
+    id: 'code_exec',
+    // 与 bash 同级风险，但审批规则无法用命令前缀表达（参数是一段 JS 源码），
+    // 所以单独成类：默认 ask，且只能被显式授权。
+    label: '执行代码',
+    description: '执行模型生成的代码（run_code），可调用其它工具',
+    defaultAction: 'ask',
+    supportsPatterns: false,
+  },
+  {
     id: 'custom',
     label: '自定义工具',
+    // 注意：这一类**不包含**未登记工具的兜底（那是 unclassified，且刻意不进本列表）。
+    // 若把兜底也算进 custom，对 custom 整体 allow 就会静默覆盖未来所有新工具。
     description: '用户自定义或动态注册的工具',
     defaultAction: 'ask',
     supportsPatterns: true,

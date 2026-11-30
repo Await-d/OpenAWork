@@ -162,7 +162,14 @@ export function resolvePermissionCategory(toolName: string): string {
   // ask 档位下静默免审批。只有 ALLOW_BY_DEFAULT_TOOL_NAMES 显式枚举的只读/
   // 会话状态类工具保留“原始工具名”路径（它们同样只命中通配符 allow）。
   if (ALLOW_BY_DEFAULT_TOOL_NAMES.has(toolName)) return toolName;
-  return 'custom';
+  // 兜底改用独立值 `unclassified`，不再复用 `custom`：
+  //   - `custom` 是**已登记**的「其他类工具」，用户可以对它整体 allow；
+  //   - 未登记工具必须 fail-closed（默认 ask），且不该被那份 allow 顺带覆盖。
+  // 两者共用一个名字时，今天为某个 custom 工具加的 allow 会在明天把新工具一起放行。
+  //
+  // `unclassified` 刻意**不**写进 `PERMISSION_CATEGORIES`：它不出现在规则面板里，
+  // 用户无法对它整体授权 —— 这是「兜底不可被批量放行」的落点。
+  return 'unclassified';
 }
 
 function dedupeWorkspacePermissionRules(

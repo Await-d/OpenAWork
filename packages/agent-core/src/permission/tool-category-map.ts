@@ -101,11 +101,15 @@ const BASE_TOOL_TO_CATEGORY = {
   session_move: 'session',
   // `run_code` 执行模型生成的代码，与 bash 同级风险，必须默认 ask。
   //
-  // 刻意映射到 `custom` 而不是 `bash`：bash 的审批规则是**命令前缀**匹配
-  // （`cd *` / `ls *`），对一段 JS 源码毫无意义；映射过去只会让用户在 bash 上
-  // 放行的通配规则以一种看不懂的方式牵连到代码执行。`custom` 的默认动作是
-  // `ask`，且审批弹窗展示的是结构化入参（含完整 code），语义更准确。
-  run_code: 'custom',
+  // 不映射到 `bash`：bash 的审批规则是**命令前缀**匹配（`cd *` / `ls *`），
+  // 对一段 JS 源码毫无意义；映射过去只会让用户在 bash 上放行的通配规则以一种
+  // 看不懂的方式牵连到代码执行。
+  //
+  // 也**不再**映射到 `custom`（线上实测的教训）：`custom` 可被整体授权，
+  // 一条 `custom: * -> allow` 就让 run_code 在 ask 档位下静默免审批 ——
+  // 实测 174 次执行任意 JS、零审批。独立类别 `code_exec` 只能被显式授权，
+  // 不会再被别的工具的授权顺带覆盖。
+  run_code: 'code_exec',
 } as const;
 
 export const TOOL_TO_PERMISSION_CATEGORY: Readonly<Record<string, string>> = {

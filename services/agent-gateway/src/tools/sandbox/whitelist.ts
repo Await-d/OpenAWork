@@ -422,6 +422,10 @@ export const DEFAULT_PERMISSION_RULES: PermissionRule[] = [
     pattern: '*',
     action: cat.defaultAction,
   })),
+  // 兜底类别必须显式 ask。它**不在** PERMISSION_CATEGORIES 里（刻意不进规则面板，
+  // 否则用户能对它整体授权、把未来所有新工具一起放行），因此没人替它生成规则；
+  // 漏了这一条，未登记工具会直接命中首条通配符 allow —— 也就是静默免审批。
+  { permission: 'unclassified', pattern: '*', action: 'ask' },
 ];
 
 export const TOOL_WHITELIST = new Set<string>([

@@ -20,6 +20,8 @@ const DEFAULT_PERMISSION_RULES: WorkspacePermissionRule[] = [
     pattern: '*',
     action: cat.defaultAction,
   })),
+  // 与网关侧 DEFAULT_PERMISSION_RULES 保持镜像：兜底类别不在类别列表里，需显式 ask。
+  { permission: 'unclassified', pattern: '*', action: 'ask' },
 ];
 
 const FEISHU_CHANNEL_TOOL_NAMES = [
@@ -95,11 +97,18 @@ describe('resolvePermissionCategory', () => {
     expect(resolvePermissionCategory('mcp_list_tools')).toBe('mcp_list_tools');
   });
 
-  it('fails closed to the ask-by-default custom category for unknown tools', () => {
+  it('fails closed to the ask-by-default unclassified category for unknown tools', () => {
     // 回归锁：任何未注册、也不在显式白名单里的工具（含未来新增工具）都必须
-    // 落到 custom（默认 ask），而不是伪装成只读工具被通配符 allow 静默放行。
-    expect(resolvePermissionCategory('some_future_tool')).toBe('custom');
-    expect(resolvePermissionCategory('run_arbitrary_shell')).toBe('custom');
+    // 落到 unclassified（默认 ask），而不是伪装成只读工具被通配符 allow 静默放行。
+    //
+    // 兜底此前复用的是 'custom'，而 custom 是可以被**整体授权**的类别 ——
+    // 线上实测里一条 'custom: * -> allow' 就让 run_code 在 ask 档位下 174 次免审批。
+    // 兜底与「可整体授权的类别」必须分开，否则今天为某个 custom 工具加的 allow
+    // 会在明天把所有新工具一起放行。
+    expect(resolvePermissionCategory('some_future_tool')).toBe('unclassified');
+    expect(resolvePermissionCategory('run_arbitrary_shell')).toBe('unclassified');
+    // 兜底必须仍然是 ask —— 只改名字不改行为。
+    expect(effectiveActionFor('some_future_tool')).toBe('ask');
   });
 
   it('registers the formerly-unmapped side-effectful tools with ask-by-default categories', () => {
@@ -386,5 +395,41 @@ describe('listEffectiveWorkspacePermissionRules (legacy compatibility)', () => {
     };
 
     expect(listEffectiveWorkspacePermissionRules(afterDeletion)).toEqual([]);
+  });
+});
+
+describe('兜底与可授权类别的边界（线上实测驱动）', () => {
+  it('custom 的整体授权不再连带放行 run_code', () => {
+    // 模拟现网配置：用户在规则面板里给 custom 类别开了永久允许。
+    const rules: WorkspacePermissionRule[] = [
+      ...DEFAULT_PERMISSION_RULES,
+      { permission: 'custom', pattern: '*', action: 'allow' },
+    ];
+
+    // run_code 已拆到独立类别，那份 allow 覆盖不到它。
+    expect(resolvePermissionCategory('run_code')).toBe('code_exec');
+    expect(evaluateWorkspacePermissionRules('code_exec', '*', rules).action).toBe('ask');
+
+    // 而 custom 里的工具仍按用户意图放行 —— 修复不改变既有配置的语义。
+    expect(evaluateWorkspacePermissionRules('custom', '*', rules).action).toBe('allow');
+  });
+
+  it('code_exec 可被单独授权（用户确实信任时才放行）', () => {
+    const rules: WorkspacePermissionRule[] = [
+      ...DEFAULT_PERMISSION_RULES,
+      { permission: 'code_exec', pattern: '*', action: 'allow' },
+    ];
+    expect(evaluateWorkspacePermissionRules('code_exec', '*', rules).action).toBe('allow');
+    // 授权 code_exec 不应顺带放行其它类别。
+    expect(evaluateWorkspacePermissionRules('bash', '*', rules).action).toBe('ask');
+  });
+
+  it('兜底类别 unclassified 从未出现在可授权列表里', () => {
+    // 不在 PERMISSION_CATEGORIES 里 → 规则面板渲染不到 → 用户无法对它整体授权。
+    // 这是「兜底不可被批量放行」的落点，删掉这条不变量等于把本次修复倒退回去。
+    const ids = PERMISSION_CATEGORIES.map((category) => category.id as string);
+    expect(ids).not.toContain('unclassified');
+    // 但 code_exec 必须出现在列表里（用户需要能看到并显式授权它）。
+    expect(ids).toContain('code_exec');
   });
 });
