@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 
 import type { MobileRunCodeCall } from '../chat/chat-message-content';
+import { describeRunCodeCall } from '../chat/run-code-display';
 import { colors } from '../theme/colors';
 import { radii } from '../theme/radii';
 
@@ -9,81 +10,42 @@ import { radii } from '../theme/radii';
  * 移动端的 `run_code` 结果卡。
  *
  * 移动端此前把工具调用渲染成一行 `工具：run_code`，看不出它跑了几次、结论是什么、
- * 为什么失败 —— 而 `run_code` 恰恰是最需要这些信息的一个（它自己编排了多次子调用）。
+ * 为什么失败 —— 而 `run_code` 恰恰最需要这些信息（它自己编排了多次子调用）。
  *
- * 信息层级与 Web 卡片一致，但按手机屏幕收窄：**结论与失败原因常驻**（这是要用来看的），
- * 代码折叠（这是要用来核的）。两者不能都常驻，否则一屏放不下任何对话。
+ * 这里只负责「怎么画」；「显示什么」全在 `run-code-display.ts` 的纯函数里，
+ * 那份可以被直接测到（本包没有组件测试设施）。
+ *
+ * 手机上必须做取舍：**结论与失败说明常驻**（要用来看），代码折叠（要用来核）。
+ * 两者都常驻会让一屏放不下任何对话。
  */
-
-const FAILURE_LABELS: Record<string, string> = {
-  exception: '执行异常',
-  timeout: '执行超时',
-  'pending-approval': '等待审批',
-  'call-limit': '子调用次数超限',
-  'blocked-tool': '调用了禁止的工具',
-  'invalid-output': '返回值无法序列化',
-  'replay-divergence': '重放不一致，副作用可能重复',
-};
-
-function asRecord(value: unknown): Record<string, unknown> | undefined {
-  return typeof value === 'object' && value !== null
-    ? (value as Record<string, unknown>)
-    : undefined;
-}
-
-function readString(value: unknown): string {
-  return typeof value === 'string' ? value : '';
-}
-
 export function RunCodeCard({ call }: { call: MobileRunCodeCall }) {
   const [showCode, setShowCode] = useState(false);
-
-  const output = asRecord(call.output);
-  const code = readString(call.input['code']);
-
-  const rawResult = output?.['result'];
-  const resultText =
-    typeof rawResult === 'string'
-      ? rawResult
-      : rawResult === undefined || rawResult === null
-        ? ''
-        : JSON.stringify(rawResult, null, 2);
-
-  const failure = asRecord(output?.['failure']);
-  const failureKind = readString(failure?.['kind']);
-  const failureMessage = readString(failure?.['message']);
-  const totalCalls = typeof output?.['totalCalls'] === 'number' ? output['totalCalls'] : 0;
-  const failed = output?.['ok'] === false || call.isError;
-
-  const headerMeta = [
-    totalCalls > 0 ? `${totalCalls} 次子调用` : '无子调用',
-    failureKind.length > 0 ? (FAILURE_LABELS[failureKind] ?? failureKind) : '',
-  ]
-    .filter((item) => item.length > 0)
-    .join(' · ');
+  const display = describeRunCodeCall(call);
 
   return (
-    <View style={[styles.card, failed ? styles.cardFailed : null]}>
+    <View style={[styles.card, display.failed ? styles.cardFailed : null]}>
       <View style={styles.header}>
         <Text style={styles.title}>run_code</Text>
-        <Text style={styles.meta}>{headerMeta}</Text>
+        <Text style={styles.meta}>{display.headerMeta}</Text>
       </View>
 
-      {/* 结论常驻：模型与用户的共同依据，藏在折叠区里等于没有。 */}
-      {resultText.length > 0 ? (
-        <Text style={[styles.result, failed ? styles.resultFailed : null]} numberOfLines={12}>
-          {resultText}
+      {display.resultText.length > 0 ? (
+        <Text
+          style={[styles.result, display.failed ? styles.resultFailed : null]}
+          numberOfLines={12}
+        >
+          {display.resultText}
         </Text>
       ) : null}
 
       {/* 失败说明常驻：只说「哪一类」不够，必须说清发生了什么、该改什么。 */}
-      {failureMessage.length > 0 ? (
+      {display.failureMessage.length > 0 ? (
         <View style={styles.failureBox}>
-          <Text style={styles.failureText}>{failureMessage}</Text>
+          <Text style={styles.failureText}>{display.failureMessage}</Text>
         </View>
       ) : null}
 
-      {code.length > 0 ? (
+      {display.code.length > 0 ? (
         <Pressable
           accessibilityRole="button"
           accessibilityState={{ expanded: showCode }}
@@ -94,7 +56,7 @@ export function RunCodeCard({ call }: { call: MobileRunCodeCall }) {
         </Pressable>
       ) : null}
 
-      {showCode && code.length > 0 ? <Text style={styles.code}>{code}</Text> : null}
+      {showCode && display.code.length > 0 ? <Text style={styles.code}>{display.code}</Text> : null}
     </View>
   );
 }
