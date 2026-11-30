@@ -86,6 +86,10 @@ export function useChatPageCoreState(deps: UseChatPageCoreStateDeps) {
     setCurrentSessionId,
     messages,
     setMessages,
+    messagesOwnerSessionId,
+    setMessagesOwnerSessionId,
+    isMessagesOwnerResolved,
+    messagesOwnerSessionIdRef,
     messageRatings,
     setMessageRatings,
     sessionReloadNonce,
@@ -157,6 +161,14 @@ export function useChatPageCoreState(deps: UseChatPageCoreStateDeps) {
   const [dialogueMode, setDialogueMode] = useState<DialogueMode>(
     () => useDisplayPreferencesStore.getState().defaultDialogueMode,
   );
+  /**
+   * 会话级「PTC 模式」开关（`run_code`）。
+   *
+   * 存的是**禁用**语义，与 metadata 键 `runCodeDisabled` 同向：默认 `false` 表示
+   * 工具可用，保持历史行为。切到别的会话时由会话切换 effect 按该会话的 metadata
+   * 重新播种（漏播种就会把上一个会话的选择带过去）。
+   */
+  const [runCodeDisabled, setRunCodeDisabled] = useState(false);
   const [manualAgentId, setManualAgentId] = useState('');
   /**
    * 头部插入旧消息（加载更多历史 / 跳转到更早消息）的滚动锚点快照：
@@ -305,6 +317,7 @@ export function useChatPageCoreState(deps: UseChatPageCoreStateDeps) {
 
   // ─── 待处理操作域 — useChatPendingActions。
   const pendingActions = useChatPendingActions({
+    activeSessionRef,
     gatewayUrl,
     token,
     currentSessionId,
@@ -355,6 +368,7 @@ export function useChatPageCoreState(deps: UseChatPageCoreStateDeps) {
     currentUserDisplayName,
     currentUserEmail,
     dialogueMode,
+    runCodeDisabled,
     firstVisibleMessageIdRef,
     handleInlineQuestionCustomInput,
     handleToggleMessageRating,
@@ -383,6 +397,10 @@ export function useChatPageCoreState(deps: UseChatPageCoreStateDeps) {
     manualAgentId,
     messageRatings,
     messages,
+    messagesOwnerSessionId,
+    setMessagesOwnerSessionId,
+    isMessagesOwnerResolved,
+    messagesOwnerSessionIdRef,
     messagesRef,
     modelPrices,
     pendingActions,
@@ -429,6 +447,7 @@ export function useChatPageCoreState(deps: UseChatPageCoreStateDeps) {
     setCompanionComposerActivity,
     setCurrentSessionId,
     setDialogueMode,
+    setRunCodeDisabled,
     setHasPendingFollowContent,
     setInput,
     setIsSessionLoading,

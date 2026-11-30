@@ -41,11 +41,14 @@ export interface SessionSettingsState {
   manualAgentId: string;
   effectiveWorkingDirectory: string | null;
   sessionMetadataDirty: boolean;
+  /** 会话级「PTC 模式」开关的当前值（写入 `metadata.runCodeDisabled`）。 */
+  runCodeDisabled: boolean;
   sessionMetadataDirtyRef: React.MutableRefObject<boolean>;
 }
 
 export interface SessionSettingsSetters {
   setDialogueMode: (value: DialogueMode) => void;
+  setRunCodeDisabled: (value: boolean) => void;
   setPermissionMode: (value: ComposerPermissionMode) => void;
   setWebSearchEnabled: (value: boolean | ((prev: boolean) => boolean)) => void;
   setThinkingEnabled: (value: boolean) => void;
@@ -60,6 +63,8 @@ export interface SessionSettingsCallbacksReturn {
   markSessionMetadataDirty: () => void;
   clearSessionMetadataDirty: () => void;
   handleDialogueModeChange: (mode: DialogueMode) => void;
+  /** 写入会话级「PTC 模式」开关（`true` = 本会话禁用 `run_code`）。 */
+  handleRunCodeDisabledChange: (disabled: boolean) => void;
   handleToggleYolo: () => void;
   /** 按目标档位设置审批方式（不再盲目取反）：ask / auto-edit / yolo 三档。 */
   handlePermissionModeChange: (mode: ComposerPermissionMode) => void;
@@ -83,6 +88,7 @@ export function useSessionSettingsCallbacks(
 ): SessionSettingsCallbacksReturn {
   const {
     dialogueMode,
+    runCodeDisabled,
     isSourceManagedSession,
     permissionMode,
     webSearchEnabled,
@@ -98,6 +104,7 @@ export function useSessionSettingsCallbacks(
   } = state;
   const {
     setDialogueMode,
+    setRunCodeDisabled,
     setPermissionMode,
     setWebSearchEnabled,
     setThinkingEnabled,
@@ -120,6 +127,9 @@ export function useSessionSettingsCallbacks(
         webSearchEnabled,
         thinkingEnabled,
         reasoningEffort,
+        // 显式写布尔（含 false）：PATCH 是增量合并语义，省略该键会保留上一次的
+        // `true`，「重新打开」就表达不出来。
+        runCodeDisabled,
       };
       if (activeProviderId) metadata['providerId'] = activeProviderId;
       if (activeModelId) metadata['modelId'] = activeModelId;
@@ -145,6 +155,7 @@ export function useSessionSettingsCallbacks(
       isSourceManagedSession,
       manualAgentId,
       permissionMode,
+      runCodeDisabled,
       reasoningEffort,
       thinkingEnabled,
       webSearchEnabled,
@@ -169,6 +180,14 @@ export function useSessionSettingsCallbacks(
       markSessionMetadataDirty();
     },
     [setDialogueMode, markSessionMetadataDirty],
+  );
+
+  const handleRunCodeDisabledChange = useCallback(
+    (disabled: boolean) => {
+      setRunCodeDisabled(disabled);
+      markSessionMetadataDirty();
+    },
+    [setRunCodeDisabled, markSessionMetadataDirty],
   );
 
   /** 快捷命令入口的 YOLO 开关：只在 ask 与 yolo 两档之间切换，不触碰中间的编辑自动档。 */
@@ -242,6 +261,7 @@ export function useSessionSettingsCallbacks(
     markSessionMetadataDirty,
     clearSessionMetadataDirty,
     handleDialogueModeChange,
+    handleRunCodeDisabledChange,
     handleToggleYolo,
     handlePermissionModeChange,
     handleToggleWebSearch,

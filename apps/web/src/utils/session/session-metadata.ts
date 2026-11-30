@@ -23,6 +23,8 @@ interface ParsedSessionMetadata {
   parentSessionId?: string;
   /** 审批方式档位：规范字段，旧数据由 yoloMode 布尔回退推导。 */
   permissionMode: SessionPermissionMode;
+  /** 会话级「PTC 模式」开关：`true` = 本会话不向模型提供 `run_code`。 */
+  runCodeDisabled: boolean;
   /** SSH 远程工作区绑定的连接 id；存在即表示 workingDirectory 是远端绝对路径。 */
   sshConnectionId?: string;
   teamWorkspaceId?: string;
@@ -34,6 +36,7 @@ const FALLBACK_PARSED_SESSION_METADATA: ParsedSessionMetadata = {
   dialogueMode: 'clarify',
   origin: UNKNOWN_SESSION_ORIGIN,
   permissionMode: 'ask',
+  runCodeDisabled: false,
   workingDirectory: null,
   yoloMode: false,
 };
@@ -157,6 +160,7 @@ function parseSessionMetadata(metadataJson?: string): ParsedSessionMetadata {
       modelLabel?: unknown;
       parentSessionId?: unknown;
       permissionMode?: unknown;
+      runCodeDisabled?: unknown;
       source?: unknown;
       sshConnectionId?: unknown;
       teamWorkspaceId?: unknown;
@@ -190,6 +194,8 @@ function parseSessionMetadata(metadataJson?: string): ParsedSessionMetadata {
       teamWorkspaceId: normalizeOptionalString(parsed.teamWorkspaceId),
       workingDirectory: normalizeOptionalString(parsed.workingDirectory) ?? null,
       // 布尔字段只作为档位的派生投影，避免两个字段互相矛盾。
+      // 键缺席 = 历史行为（可用），因此只认字面 `true`。
+      runCodeDisabled: parsed.runCodeDisabled === true,
       yoloMode: permissionMode === 'yolo',
     };
 

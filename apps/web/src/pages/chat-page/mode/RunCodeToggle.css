@@ -1,0 +1,84 @@
+/**
+ * 「PTC 模式」会话开关的样式。
+ *
+ * 尺寸与 `DialogueModeToggle.css` 刻意对齐（同高、同圆角、同字号、同窄屏断点），
+ * 因为它就渲染在模式选择器旁边——两者高度差 1px 都会被看成「没对齐」。
+ */
+
+.run-code-toggle {
+  align-items: center;
+  background: transparent;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  color: var(--fg-muted);
+  cursor: pointer;
+  display: inline-flex;
+  flex-shrink: 0;
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  gap: 6px;
+  height: 30px;
+  padding: 0 10px;
+  transition:
+    background var(--motion-micro) var(--ease-standard),
+    border-color var(--motion-micro) var(--ease-standard),
+    color var(--motion-micro) var(--ease-standard);
+}
+
+.run-code-toggle:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-emphasis);
+  color: var(--fg-default);
+}
+
+/* 开启态：accent 染色 + 状态点实心。关闭态保持中性——禁用是正常选择，不是错误。 */
+.run-code-toggle[data-on='true'] {
+  background: var(--accent-subtle);
+  border-color: var(--accent-border);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.run-code-toggle:focus-visible {
+  box-shadow: 0 0 0 4px var(--accent-subtle);
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.run-code-toggle__dot {
+  background: var(--fg-subtle);
+  border-radius: var(--radius-pill);
+  flex-shrink: 0;
+  height: 6px;
+  transition: background var(--motion-micro) var(--ease-standard);
+  width: 6px;
+}
+
+.run-code-toggle[data-on='true'] .run-code-toggle__dot {
+  background: var(--accent);
+}
+
+/* 与模式按钮同一断点：窄屏收成图标，仅开启态显示文字（关闭态更需要省空间）。 */
+@media (max-width: 520px) {
+  .run-code-toggle {
+    gap: 0;
+    justify-content: center;
+    padding: 0;
+    width: 30px;
+  }
+
+  .run-code-toggle[data-on='true'] {
+    gap: var(--spacing-1);
+    padding: 0 var(--spacing-2);
+    width: auto;
+  }
+
+  .run-code-toggle__label {
+    display: none;
+  }
+
+  .run-code-toggle[data-on='true'] .run-code-toggle__label {
+    display: inline;
+  }
+}

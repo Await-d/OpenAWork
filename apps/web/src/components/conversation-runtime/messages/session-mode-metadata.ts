@@ -27,6 +27,8 @@ export function parseSessionModeMetadata(metadataJson: string | undefined): {
    */
   origin: SessionOrigin;
   permissionMode: SessionPermissionMode;
+  /** 会话级「PTC 模式」开关：`true` = 本会话不向模型提供 `run_code`。 */
+  runCodeDisabled: boolean;
   yoloMode: boolean;
   webSearchEnabled: boolean;
   thinkingEnabled: boolean;
@@ -39,6 +41,7 @@ export function parseSessionModeMetadata(metadataJson: string | undefined): {
     return {
       origin: UNKNOWN_SESSION_ORIGIN,
       permissionMode: 'ask',
+      runCodeDisabled: false,
       yoloMode: false,
       webSearchEnabled: true,
       thinkingEnabled: false,
@@ -53,6 +56,7 @@ export function parseSessionModeMetadata(metadataJson: string | undefined): {
       dialogueMode?: DialogueMode;
       agentId?: string;
       permissionMode?: unknown;
+      runCodeDisabled?: unknown;
       source?: unknown;
       yoloMode?: boolean;
       webSearchEnabled?: boolean;
@@ -81,6 +85,8 @@ export function parseSessionModeMetadata(metadataJson: string | undefined): {
           ? parsed.dialogueMode
           : undefined,
       permissionMode,
+      // 键缺席 = 历史行为（可用），只认字面 `true`。
+      runCodeDisabled: parsed.runCodeDisabled === true,
       origin: parseSessionOrigin(parsed),
       // 布尔字段只作为档位的派生投影返回，保证两个字段不会互相矛盾。
       yoloMode: permissionMode === 'yolo',
@@ -111,6 +117,7 @@ export function parseSessionModeMetadata(metadataJson: string | undefined): {
       dialogueMode: 'clarify',
       origin: UNKNOWN_SESSION_ORIGIN,
       permissionMode: 'ask',
+      runCodeDisabled: false,
       yoloMode: false,
       webSearchEnabled: true,
       thinkingEnabled: false,

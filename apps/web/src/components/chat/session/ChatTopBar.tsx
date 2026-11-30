@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import DialogueModeToggle from '../../../pages/chat-page/mode/DialogueModeToggle.js';
+import RunCodeToggle from '../../../pages/chat-page/mode/RunCodeToggle.js';
 import DialogueModeSwitchButton from '../../../pages/chat-page/mode/DialogueModeSwitchButton.js';
 import type { DialogueMode } from '../../../pages/chat-page/mode/dialogue-mode.js';
 import type { ComposerPermissionMode } from '../composer/ComposerPermissionModeSelect.js';
@@ -29,6 +30,12 @@ export interface WorkspaceBindingChipState {
 export interface ChatTopBarProps {
   dialogueMode: DialogueMode;
   onChangeDialogueMode: (mode: DialogueMode) => void;
+  /**
+   * 会话级「PTC 模式」开关（`run_code`）。与对话模式**正交**——任何模式下都能
+   * 单独关掉 PTC 模式，两者互不覆盖。关掉后该工具从本会话工具面移除，下一轮生效。
+   */
+  runCodeDisabled?: boolean;
+  onRunCodeDisabledChange?: (disabled: boolean) => void;
   /**
    * 「确认转换」CTA（仅澄清模式渲染）：确认方案完成并切到编程模式。
    * 省略该回调时不渲染按钮（team 等场景）。
@@ -237,6 +244,8 @@ function ReadonlyAutoEditChip() {
 export function ChatTopBar({
   dialogueMode,
   onChangeDialogueMode,
+  runCodeDisabled = false,
+  onRunCodeDisabledChange,
   onConfirmClarifySwitch,
   clarifySwitchPending = false,
   permissionMode,
@@ -445,11 +454,20 @@ export function ChatTopBar({
         {sourceBadgeLabel !== null ? (
           <ReadonlySourceChip label={sourceBadgeLabel} />
         ) : dialogueModeReady ? (
-          <DialogueModeToggle
-            mode={dialogueMode}
-            onChange={onChangeDialogueMode}
-            style={{ flexShrink: 1, minWidth: 0 }}
-          />
+          <>
+            <DialogueModeToggle
+              mode={dialogueMode}
+              onChange={onChangeDialogueMode}
+              style={{ flexShrink: 1, minWidth: 0 }}
+            />
+            {onRunCodeDisabledChange ? (
+              <RunCodeToggle
+                disabled={runCodeDisabled}
+                onChange={onRunCodeDisabledChange}
+                style={{ flexShrink: 0 }}
+              />
+            ) : null}
+          </>
         ) : null}
 
         {/* 「确认转换」只在澄清模式有意义：未水合 / 来源会话一律不渲染。 */}

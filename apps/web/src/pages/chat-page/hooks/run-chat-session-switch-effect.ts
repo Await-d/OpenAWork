@@ -24,7 +24,10 @@ import type { SavedChatDefaults } from '../../../utils/chat/chat-session-default
 import { readRefCurrent } from '../../../utils/ref/ref-current.js';
 import { extractWorkingDirectory } from '../../../utils/session/session-metadata.js';
 import { buildSessionOriginBadgeLabel } from '../../../utils/session/session-origin.js';
-import { fetchSessionRecoveryOnce } from '../../../utils/session/session-recovery-flight.js';
+import {
+  fetchSessionRecoveryOnce,
+  SESSION_RECOVERY_CHILD_TURN_LIMIT,
+} from '../../../utils/session/session-recovery-flight.js';
 import type { SessionViewCacheReturn } from '../conversation/snapshot/use-session-view-cache.js';
 import {
   SESSION_SWITCH_DEFER_THRESHOLD,
@@ -35,9 +38,10 @@ import {
 import { resolveModelSelectionSourceFromMetadata } from '.././conversation/settings/model-selection-source.js';
 import type { ModelSelectionSource } from '.././conversation/settings/model-selection-source.js';
 import {
+  isSameSessionLocalStream,
   resolveSnapshotSyncUnseenCount,
-  shouldPreserveActiveLocalStream,
   shouldPreserveFreshBootstrapStream,
+  shouldSaveSessionViewCache,
 } from '.././conversation/snapshot/session-reload-transition.js';
 import type { SessionViewStreamingSnapshot } from '../conversation/snapshot/use-session-view-cache.js';
 import type { DialogueMode } from '.././mode/dialogue-mode.js';
@@ -87,6 +91,14 @@ export interface ChatSessionSwitchDeps {
    */
   readonly forceFollowToLatest: (behavior?: ScrollBehavior) => () => void;
   readonly gatewayUrl: string;
+  /**
+   * 读取本端在某会话的活跃流上已消费到的最大 seq（不属于该会话时返回 null）。
+   *
+   * 视图缓存里的「流式快照」是**本地合成**的恢复快照，没有 /recovery 的游标可用。
+   * 不带游标就会在切回来 attach 时被当成「本端什么都没有」而从 0 重放，把已经渲染
+   * 过的正文再拼一遍 —— 所以这里要把真实游标一起存进缓存。
+   */
+  readonly getActiveStreamLastSeq: (sessionId: string) => number | null;
   readonly isCurrentSessionView: (targetSessionId: string, expectedEpoch: number) => boolean;
   /**
    * 当前是否处于「跟随贴底」状态（滚动管理器的 `isFollowEngaged`）。
@@ -123,6 +135,8 @@ export interface ChatSessionSwitchDeps {
   readonly setCurrentSessionId: Dispatch<SetStateAction<string | null>>;
   readonly setDialogueMode: Dispatch<SetStateAction<DialogueMode>>;
   readonly setIsSessionLoading: Dispatch<SetStateAction<boolean>>;
+  /** 会话级「PTC 模式」开关的本地状态写入（false = `run_code` 可用）。 */
+  readonly setRunCodeDisabled: Dispatch<SetStateAction<boolean>>;
   /**
    * 缓存已渲染、最新快照尚未到达的窗口（提示条）。
    *
@@ -135,6 +149,27 @@ export interface ChatSessionSwitchDeps {
   readonly setManualAgentId: Dispatch<SetStateAction<string>>;
   readonly setMessageRatings: Dispatch<SetStateAction<Record<string, SessionMessageRatingRecord>>>;
   readonly setMessages: Dispatch<SetStateAction<ChatMessage[]>>;
+  /**
+   * 标记「`messages` state 里那份内容到底属于哪个会话」。
+   *
+   * 必须与写入 `messages` 的那次提交放进**同一个 transition**：会话切换把「身份」
+   * （`setCurrentSessionId`，紧急 lane）与「内容」（`setMessages`，transition lane）
+   * 分到了两条通道，两者之间的窗口里渲染层会把旧会话的转录当成新会话的画出来。
+   * 归属标记就是那段窗口的显式表达——它先于内容到达时渲染层就显示骨架，而不是旧内容。
+   */
+  readonly setMessagesOwnerSessionId: Dispatch<SetStateAction<string | null>>;
+  /**
+   * 当前 `messages` 内容归属的会话 id 的 ref 镜像（**已提交**值，不会提前于内容）。
+   *
+   * 仅用于保存视图缓存前的身份校验：`previousSessionId` 来自 `currentLoadedSessionIdRef`
+   * （紧急 lane，可能已推进到新会话），而 `messagesRef.current` 来自 `messages`
+   * （transition lane，可能还是旧会话的）。两者不同源时宁可丢一次缓存，
+   * 也不能把 A 的转录写进 B 的缓存槽——那是不可自愈的永久串会话。
+   *
+   * 刻意用 ref 而非 state 值：后者进依赖数组会让归属变化触发整个切换流程重跑
+   * （重置快照就绪、重拉全量 recovery），而归属变化恰恰是每次切换的正常副产物。
+   */
+  readonly messagesOwnerSessionIdRef: RefObject<string | null>;
   readonly setPendingPermissions: Dispatch<SetStateAction<PendingPermissionRequest[]>>;
   readonly setPendingQuestions: Dispatch<SetStateAction<PendingQuestionRequest[]>>;
   readonly setPermissionMode: Dispatch<SetStateAction<SessionPermissionMode>>;
@@ -171,6 +206,7 @@ export interface ChatSessionSwitchDeps {
     nextSessionStateStatus: 'idle' | 'running' | 'paused' | null | undefined,
     activeStream: SessionActiveStream | null,
     messages: ChatMessage[],
+    runEventCursor?: number | null,
   ) => void;
   /**
    * access token 的 ref 镜像（**不是**直接的 token 值）。
@@ -192,6 +228,7 @@ export function runChatSessionSwitchEffect(deps: ChatSessionSwitchDeps): (() => 
     activeSessionRef,
     activeStreamStartedAtRef,
     attachAttemptedSessionRef,
+    getActiveStreamLastSeq,
     cancelAttachRetry,
     chatView,
     clearSessionMetadataDirty,
@@ -225,6 +262,7 @@ export function runChatSessionSwitchEffect(deps: ChatSessionSwitchDeps): (() => 
     setChildSessions,
     setCurrentSessionId,
     setDialogueMode,
+    setRunCodeDisabled,
     setIsSessionLoading,
     setIsSnapshotSyncPending,
     setPendingSnapshotNewMessageCount,
@@ -232,6 +270,8 @@ export function runChatSessionSwitchEffect(deps: ChatSessionSwitchDeps): (() => 
     setManualAgentId,
     setMessageRatings,
     setMessages,
+    setMessagesOwnerSessionId,
+    messagesOwnerSessionIdRef,
     setPendingPermissions,
     setPendingQuestions,
     setPermissionMode,
@@ -273,14 +313,6 @@ export function runChatSessionSwitchEffect(deps: ChatSessionSwitchDeps): (() => 
 
   const requestedSessionId = sessionId ?? null;
   const shouldPreserveBootstrapState = pendingBootstrapSessionRef.current === requestedSessionId;
-  const shouldPreserveActiveStream =
-    !shouldPreserveBootstrapState &&
-    shouldPreserveActiveLocalStream({
-      activeSessionId: activeSessionRef.current,
-      isStreaming: streamingRef.current,
-      loadedSessionId: currentLoadedSessionIdRef.current,
-      requestedSessionId,
-    });
   const shouldSoftReloadCurrentSession =
     sessionReloadNonce > 0 &&
     requestedSessionId !== null &&
@@ -306,20 +338,17 @@ export function runChatSessionSwitchEffect(deps: ChatSessionSwitchDeps): (() => 
       requestedSessionId,
     });
 
-  // 「保留本地流」只在**确实还是同一个会话**时成立。
-  //
-  // `shouldPreserveActiveLocalStream` 在 `loadedSessionId` 缺失时会用
-  // `activeSessionRef` 兜底，而该 ref 会在下面被 `activateSessionView` 改成目标
-  // 会话，兜底值恒等于目标 → 判据退化为「只要在流式中就保留」。真切到另一个
-  // 已加载会话时，这会让页面继续显示旧会话内容（串会话），且 epoch 不递增、
-  // 旧回调不会被作废。这里用「已加载会话」再校一次。
-  const isSameSessionLocalStream =
-    shouldPreserveActiveStream &&
-    (currentLoadedSessionIdRef.current === null ||
-      requestedSessionId === currentLoadedSessionIdRef.current);
+  // 「保留本地流」只在**确实还是同一个会话**时成立（判据与理由见
+  // `session-reload-transition.ts` 的 `isSameSessionLocalStream`）。
+  const sameSessionLocalStream = isSameSessionLocalStream({
+    activeSessionId: activeSessionRef.current,
+    isStreaming: streamingRef.current,
+    loadedSessionId: currentLoadedSessionIdRef.current,
+    requestedSessionId,
+  });
 
   const sessionViewEpoch =
-    isFreshBootstrapStream || isSameSessionLocalStream || shouldSoftReloadCurrentSession
+    isFreshBootstrapStream || sameSessionLocalStream || shouldSoftReloadCurrentSession
       ? activateSessionView(requestedSessionId, { incrementEpoch: false })
       : activateSessionView(requestedSessionId);
 
@@ -337,6 +366,9 @@ export function runChatSessionSwitchEffect(deps: ChatSessionSwitchDeps): (() => 
       setIsSnapshotSyncPending(false);
       setPendingSnapshotNewMessageCount(0);
       setMessages([]);
+      // 没有会话 = 没有内容归属。必须与 `setMessages([])` 同批（这里两者都是
+      // 紧急更新，同一批次提交），否则欢迎页会短暂地“属于”上一个会话。
+      setMessagesOwnerSessionId(null);
       setVisibleMessageCount(DEFAULT_VISIBLE_MESSAGE_COUNT);
       setServerTotalTurnCount(null);
       setRightPanelState(createInitialChatRightPanelState());
@@ -360,12 +392,13 @@ export function runChatSessionSwitchEffect(deps: ChatSessionSwitchDeps): (() => 
       lastPersistedSessionMetadataSnapshotRef.current = null;
       resetStreamState();
       setDialogueMode(useDisplayPreferencesStore.getState().defaultDialogueMode);
+      setRunCodeDisabled(false);
       currentLoadedSessionIdRef.current = null;
     }
     return;
   }
 
-  if (isSameSessionLocalStream) {
+  if (sameSessionLocalStream) {
     if (chatView !== 'session') {
       navigateToSession();
     }
@@ -380,7 +413,18 @@ export function runChatSessionSwitchEffect(deps: ChatSessionSwitchDeps): (() => 
   // and right-panel state so that switching back can immediately repaint the
   // in-progress assistant message instead of waiting for an attach event.
   const previousSessionId = currentLoadedSessionIdRef.current;
-  if (previousSessionId && previousSessionId !== requestedSessionId) {
+  /**
+   * 保存视图缓存前的身份校验（判据与理由见 `session-reload-transition.ts`
+   * 的 `shouldSaveSessionViewCache`）。
+   *
+   * 归属不匹配时宁可丢一次缓存，也不能让缓存槽永久串内容。
+   */
+  const canSavePreviousSessionView = shouldSaveSessionViewCache({
+    previousSessionId,
+    requestedSessionId,
+    messagesOwnerSessionId: readRefCurrent(messagesOwnerSessionIdRef),
+  });
+  if (canSavePreviousSessionView && previousSessionId !== null) {
     const streamFrames = streamFrameHandleRef.current;
     if (streamFrames?.sessionId === previousSessionId) streamFrames.flushToRefs();
     let streamingSnapshot: SessionViewStreamingSnapshot | undefined;
@@ -403,6 +447,9 @@ export function runChatSessionSwitchEffect(deps: ChatSessionSwitchDeps): (() => 
       }));
       streamingSnapshot = {
         recoveredStream: {
+          // 游标必须一起缓存：切回来时这份快照就是「本端已拥有的内容」，attach 靠它
+          // 只补增量。缺了它会从 0 重放，正文重复一遍。
+          lastSeq: getActiveStreamLastSeq(previousSessionId),
           messageId: currentAssistantStreamMessageIdRef.current,
           parts: streamingSegmentsRef.current,
           startedAt: activeStreamStartedAtRef.current,
@@ -435,6 +482,10 @@ export function runChatSessionSwitchEffect(deps: ChatSessionSwitchDeps): (() => 
     setSelectedChildSessionId(null);
     pendingBootstrapSessionRef.current = null;
     setIsSessionLoading(false);
+    // bootstrap 分支**保留** `messages`（那里已经是新会话的内容：`startStandardChatStream`
+    // 乐观追加的用户消息 + 流式累积），所以归属必须立刻跟到新会话，而且是紧急更新——
+    // 它是「内容已经就位」的事实声明，拖进 transition 会让首轮对话白闪一帧骨架。
+    setMessagesOwnerSessionId(requestedSessionId);
     // 新会话没有「旧缓存视图」这回事，禁止残留上一个会话的同步态 / 新消息计数。
     setIsSnapshotSyncPending(false);
     setPendingSnapshotNewMessageCount(0);
@@ -455,6 +506,8 @@ export function runChatSessionSwitchEffect(deps: ChatSessionSwitchDeps): (() => 
       token,
       sessionId: requestedSessionId,
       messageLimit: INITIAL_TURN_LIMIT,
+      // chat 页的子会话列表只读元数据；转录正文占整个响应体 ~94%，必须置 0。
+      childTurnLimit: SESSION_RECOVERY_CHILD_TURN_LIMIT,
       signal: runtimeSnapshotController.signal,
     })
       .then((recovery) => {
@@ -486,6 +539,8 @@ export function runChatSessionSwitchEffect(deps: ChatSessionSwitchDeps): (() => 
             prepared.sessionStateStatus,
             recovery.activeStream,
             prepared.normalizedMessages,
+            // 游标决定 attach 从哪补起：漏传会让本端「以为没有内容」而整轮重放。
+            recovery.runEventCursor ?? null,
           );
           setIsSessionSnapshotReady(true);
         });
@@ -521,6 +576,9 @@ export function runChatSessionSwitchEffect(deps: ChatSessionSwitchDeps): (() => 
     setIsSnapshotSyncPending(true);
     startSessionSwitchTransition(() => {
       setMessages(cachedMessages);
+      // 与 `setMessages` 同一批次：归属与内容必须原子落地，否则渲染层会在两者
+      // 之间看到「内容已是 B、归属还是 A」（或反之）而闪一帧空列表。
+      setMessagesOwnerSessionId(requestedSessionId);
       // 缓存视图不携带通知：先清掉上一个会话的通知，避免串会话；随后
       // recovery 响应会把本会话的通知补上（窗口内子集）。
       setSubagentNotices([]);
@@ -574,6 +632,10 @@ export function runChatSessionSwitchEffect(deps: ChatSessionSwitchDeps): (() => 
           sessionStateStatus,
         });
       }
+      // 无条件声明归属：即便上面跳过了清空（同一会话软重载），归属也是目标会话。
+      // 放在 transition 里是为了与 `setMessages` 原子提交——这是“切到 B 却显示 A”
+      // 那条缺陷的正面修补：窗口期内 `messages` 对外返回空，而不是旧会话内容。
+      setMessagesOwnerSessionId(requestedSessionId);
       setVisibleMessageCount(DEFAULT_VISIBLE_MESSAGE_COUNT);
     });
     // 延迟显示骨架屏，避免快速加载时的闪烁
@@ -608,6 +670,7 @@ export function runChatSessionSwitchEffect(deps: ChatSessionSwitchDeps): (() => 
   lastPersistedSessionMetadataSnapshotRef.current = null;
   resetStreamState();
   setDialogueMode(useDisplayPreferencesStore.getState().defaultDialogueMode);
+  setRunCodeDisabled(false);
   setManualAgentId('');
   setPermissionMode('ask');
   setWebSearchEnabled(webSearchAvailable);
@@ -634,6 +697,8 @@ export function runChatSessionSwitchEffect(deps: ChatSessionSwitchDeps): (() => 
     token,
     sessionId: requestedSessionId,
     messageLimit: INITIAL_TURN_LIMIT,
+    // chat 页的子会话列表只读元数据；转录正文占整个响应体 ~94%，必须置 0。
+    childTurnLimit: SESSION_RECOVERY_CHILD_TURN_LIMIT,
     signal: runtimeSnapshotController.signal,
   })
     .then((recovery) => {
@@ -721,6 +786,8 @@ export function runChatSessionSwitchEffect(deps: ChatSessionSwitchDeps): (() => 
             prepared.sessionStateStatus,
             recovery.activeStream,
             prepared.normalizedMessages,
+            // 游标决定 attach 从哪补起：漏传会让本端「以为没有内容」而整轮重放。
+            recovery.runEventCursor ?? null,
           );
           setIsSessionSnapshotReady(true);
           setServerTotalTurnCount(recovery.totalTurnCount ?? null);
@@ -740,6 +807,8 @@ export function runChatSessionSwitchEffect(deps: ChatSessionSwitchDeps): (() => 
             setThinkingEnabled(metadata.thinkingEnabled);
             setReasoningEffort(metadata.reasoningEffort);
             setContextWindowOverride(metadata.contextWindowOverride);
+            // 键缺席 = 历史行为（可用），因此按 `=== true` 判定而不是取反。
+            setRunCodeDisabled(metadata.runCodeDisabled === true);
           }
           // 模型选择必须无条件从 metadata 恢复 —— 这是会话绑定的核心数据。
           // 即使 sessionMetadataDirtyRef 在异步窗口中被设为 true（极端竞态），
