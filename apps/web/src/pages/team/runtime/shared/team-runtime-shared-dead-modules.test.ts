@@ -18,20 +18,57 @@ import { describe, expect, it } from 'vitest';
  *   会数出「3 处引用、看着挺活」，改的人极可能改到死的那一份。
  * 本守卫按 **import 说明符**判定，天然能区分「同名但不同文件」。
  *
- * 判据（两条，缺一不可）：
- * 1. 存活：`runtime/shared/` 下每个非测试模块，必须被 `pages/team/**` 内**至少一个其它文件**
+ * 判据（三条，缺一不可）：
+ * 1. 存活：扫描目录下每个非测试模块，必须被 `pages/team/**` 内**至少一个其它文件**
  *    import（测试文件也算引用者，否则「只有测试没有实现入口」的模块会被误判）。
+ *    零引用集合必须**恰等于** `KNOWN_ORPHANS` 的登记集合 —— 双向比对：新攒出一个零引用
+ *    模块立刻红；删掉登记项却没同步清单也红。
  * 2. 登记：**只**被 `*.test.*` 引用的模块，必须出现在 `TEST_ONLY_MODULES` 里，双向比对
  *    （多登记一条 / 少登记一条都红），且登记项文件必须仍然存在 —— 将来接线或删除它时，
  *    本守卫会强制同步这份技术债清单，不允许静默漂移。
+ * 3. `KNOWN_ORPHANS` 的每个登记项文件必须仍然存在、且写明待处置原因（空原因 = 红）。
+ *
+ * **已知盲区（本轮实测踩到，别指望这条守卫兜住）**：判据 1 只看**直接引用数**，所以「唯一引用者是
+ * 另一个死模块」的模块不算零引用 —— 例如 `runtime/shell/controls/ResizableDivider.tsx` 只被
+ * `TeamWorkspaceSidebarShell.tsx` import，而后者自己零引用；`ResizableDivider` 于是既不进
+ * `KNOWN_ORPHANS`、也不报红，属**死子树**。这类要靠「从 `main.tsx` 出发做可达性遍历」才发现
+ * （2026-12-01 实测 `pages/team/**` 521 个源文件里有 25 个不可达，其中 13 个是这种二级形态）。
+ * 本守卫不建模可达性：那需要知道真实入口，且会把测试文件的引用语义搅进来。死子树按台账 TB-011
+ * 逐棵连根拔，拔完自然从「有引用」变成「零引用」，届时才会进 `KNOWN_ORPHANS`。
  *
  * 判定口径是「import 语句」而不是「字符串出现在文件里」：注释里提到某个组件不算引用，
  * 这与 `conversation/team-chat-page-cross-imports.test.ts` 的扫描口径保持一致。
+ *
+ * **扫描根为何从 `runtime/shared/` 扩到 `runtime/shell/controls/`（2026-12-01）**：台账 TB-011 用
+ * 同一套口径扫出 `pages/team/**` 有 12 个零引用模块（本轮再用「从 main.tsx 出发的可达性」复核，
+ * 实际不可达模块 25 个，12 个是「连测试都没有」那一档）。受「单次改动 ≤ 5 文件」限制一次删不完，
+ * 于是先把扫描根落到本轮真正清理过的 `controls/`，未处置的零引用模块进 `KNOWN_ORPHANS` 显式登记。
+ * 本文件名里的 `shared` 是历史包袱（它一开始只守 `runtime/shared/`），改名要连带改路径引用，
+ * 归入台账 TB-013 的命名债，暂不动。
  */
 
 const WEB_SRC = resolve(process.cwd(), 'src');
 const TEAM_DIR = join(WEB_SRC, 'pages', 'team');
 const SHARED_DIR = join(TEAM_DIR, 'runtime', 'shared');
+const CONTROLS_DIR = join(TEAM_DIR, 'runtime', 'shell', 'controls');
+
+/** 守卫覆盖的目录。加目录前先确认为什么不能直接删掉里面的零引用模块（见 `KNOWN_ORPHANS`）。 */
+const SCANNED_DIRS = [SHARED_DIR, CONTROLS_DIR];
+
+/**
+ * 已知零引用模块（相对 `TEAM_DIR`，正斜杠）→ 待处置原因。
+ *
+ * 这份清单**不是**「永久豁免」：它是「已经查实为死代码、但本轮名额/依赖关系不允许删」的
+ * 施工队列表。删掉任何一个都必须同步删掉对应登记项（否则判据 1 双向比对报红）。
+ * 写原因时必须说清「被谁取代」或「卡在哪个前置条件」，不要只写「待处理」。
+ */
+const KNOWN_ORPHANS: Record<string, string> = {
+  'runtime/shell/controls/SubTabBar.tsx':
+    '零引用：V1 的子 tab 胶囊条，现由 header/TeamTabBar.tsx 承担子视图切换。待下一轮删除。',
+  'runtime/shell/controls/SuggestionBar.tsx':
+    '零引用：空态引导条，现由 TeamWelcomeScreen 承担（ConversationArea.tsx:202 渲染的是后者）。' +
+    '删除时须同步修 ConversationArea.tsx:19 那句「SuggestionBar 仅在没有任何会话时显示」的过期注释。',
+};
 
 /**
  * 允许「只被测试引用」的模块（相对 `TEAM_DIR`，正斜杠）。**当前为空，这是有意为之。**
@@ -124,22 +161,30 @@ function toTeamRelative(file: string): string {
   return relative(TEAM_DIR, file).split('\\').join('/');
 }
 
-function collectSharedModules(referencedBy: Map<string, Set<string>>) {
-  return collectSourceFiles(SHARED_DIR)
+function collectScannedModules(dir: string, referencedBy: Map<string, Set<string>>) {
+  return collectSourceFiles(dir)
     .filter((file) => !isTestFile(file))
     .map((file) => ({ file, referrers: referencedBy.get(file) ?? new Set<string>() }));
 }
 
-describe('runtime/shared 模块存活守卫', () => {
+describe('runtime/shared + runtime/shell/controls 模块存活守卫', () => {
   const referencedBy = buildReferenceMap(collectSourceFiles(TEAM_DIR));
-  const modules = collectSharedModules(referencedBy);
+  const modules = SCANNED_DIRS.flatMap((dir) => collectScannedModules(dir, referencedBy));
 
-  it('runtime/shared 下不存在零引用模块', () => {
+  it('零引用模块集合必须恰等于 KNOWN_ORPHANS 登记', () => {
     const orphans = modules
       .filter(({ referrers }) => referrers.size === 0)
-      .map(({ file }) => toTeamRelative(file));
+      .map(({ file }) => toTeamRelative(file))
+      .sort();
 
-    expect(orphans).toEqual([]);
+    expect(orphans).toEqual(Object.keys(KNOWN_ORPHANS).sort());
+  });
+
+  it('KNOWN_ORPHANS 登记项必须仍然存在且写明原因', () => {
+    for (const [entry, reason] of Object.entries(KNOWN_ORPHANS)) {
+      expect(existsSync(join(TEAM_DIR, entry)), `登记项已不存在：${entry}`).toBe(true);
+      expect(reason.trim().length, `登记项缺待处置原因：${entry}`).toBeGreaterThan(0);
+    }
   });
 
   it('仅被测试引用（没有生产引用者）的模块必须显式登记', () => {
