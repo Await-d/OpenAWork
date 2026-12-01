@@ -197,6 +197,26 @@ export interface WorkspaceFileSearchLoadResult {
   truncated: boolean;
 }
 
+/** 批量删除的单条结果。`error` 由网关中文化，可直接展示。 */
+export interface WorkspaceBatchDeleteEntryResult {
+  path: string;
+  ok: boolean;
+  error?: string;
+}
+
+/**
+ * 批量删除的汇总结果。
+ *
+ * `ok` 只在**全部成功**时为 true；部分失败时仍是一次 200 响应，靠 `results`
+ * 逐条说明原因。调用方不得只看 `ok` 就断定「全部没删」。
+ */
+export interface WorkspaceBatchDeleteResult {
+  ok: boolean;
+  deleted: number;
+  failed: number;
+  results: WorkspaceBatchDeleteEntryResult[];
+}
+
 export interface WorkspaceClient {
   /** GET `/workspace/root`，返回所有工作区根目录的 `roots` 数组（旧版本只回 `root` 字段也兼容）。 */
   listRoots(token: string, options?: { signal?: AbortSignal }): Promise<string[]>;
@@ -385,14 +405,41 @@ export interface WorkspaceClient {
   deleteEntry(
     token: string,
     path: string,
-    options?: { sessionId?: string | null; workspaceRoot?: string | null },
+    options?: {
+      sessionId?: string | null;
+      sshConnectionId?: string | null;
+      workspaceRoot?: string | null;
+    },
   ): Promise<void>;
+  /**
+   * POST `/workspace/entries/delete`，批量删除文件 / 目录。
+   *
+   * 返回**逐条结果**而不是一次成败：网关对部分失败仍回 200，`results` 里给出
+   * 每一条的原因，调用方据此精确说出「哪几个没删掉」。把「1 个成功 9 个失败」
+   * 压成一句笼统错误会让用户无从下手。
+   *
+   * SSH 远程工作区会被网关以 400 `batch_not_supported_for_ssh` 拒绝（远端删除是
+   * reply 级的，无法在循环里复用）；调用方需回退到 {@link deleteEntry} 逐条串行。
+   */
+  deleteEntries(
+    token: string,
+    paths: string[],
+    options?: {
+      sessionId?: string | null;
+      sshConnectionId?: string | null;
+      workspaceRoot?: string | null;
+    },
+  ): Promise<WorkspaceBatchDeleteResult>;
   /** POST `/workspace/rename`，重命名/移动文件或目录。 */
   renameEntry(
     token: string,
     oldPath: string,
     newPath: string,
-    options?: { sessionId?: string | null; workspaceRoot?: string | null },
+    options?: {
+      sessionId?: string | null;
+      sshConnectionId?: string | null;
+      workspaceRoot?: string | null;
+    },
   ): Promise<void>;
   /**
    * PATCH `/sessions/:sessionId/workspace`，绑定 / 解绑会话工作目录。
@@ -1065,6 +1112,21 @@ export function createWorkspaceClient(baseUrl: string): WorkspaceClient {
           fetchWithTimeout(`${baseUrl}/workspace/entry?${params}`, {
             method: 'DELETE',
             headers: { Authorization: `Bearer ${token}` },
+          }),
+      });
+    },
+
+    async deleteEntries(token, paths, options) {
+      // SSH 远程工作区：网关会以 400 `batch_not_supported_for_ssh` 拒绝，这里不做
+      // 静默降级——调用方需要明确知道「该改走逐条 deleteEntry」，否则用户看到的
+      // 就是「批量删除失败」而没有任何下一步指引。
+      return performWorkspaceJsonRequest<WorkspaceBatchDeleteResult>({
+        actionLabel: '批量删除工作区条目',
+        request: () =>
+          fetchWithTimeout(`${baseUrl}/workspace/entries/delete`, {
+            method: 'POST',
+            headers: jsonAuthHeaders(token),
+            body: JSON.stringify({ paths, ...identityBody(options) }),
           }),
       });
     },
