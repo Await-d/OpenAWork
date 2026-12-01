@@ -43,6 +43,13 @@ import { describe, expect, it } from 'vitest';
  * 同一套口径扫出 `pages/team/**` 有 12 个零引用模块（本轮再用「从 main.tsx 出发的可达性」复核，
  * 实际不可达模块 25 个，12 个是「连测试都没有」那一档）。受「单次改动 ≤ 5 文件」限制一次删不完，
  * 于是先把扫描根落到本轮真正清理过的 `controls/`，未处置的零引用模块进 `KNOWN_ORPHANS` 显式登记。
+ *
+ * **扫描根再扩到 `runtime/data/`（2026-12-02，TB-014 第 2 刀）**：该目录原先不在守护范围，
+ * `runtime/data/team-leader-flow.ts`（187 行）因此长期零引用而无人发现 —— 它的全部导出
+ * （`buildTeamLeaderMessage` / `LeaderDispatchResult` / `TeamRosterMember` …）在
+ * `apps/web/src` + `apps/desktop/src` + `packages` + `services` 里同样零命中，属导出级也全死。
+ * 删完实测该目录 36 个非测试模块**零孤儿**，是扩根的最低成本时机。
+ *
  * 本文件名里的 `shared` 是历史包袱（它一开始只守 `runtime/shared/`），改名要连带改路径引用，
  * 归入台账 TB-013 的命名债，暂不动。
  */
@@ -51,9 +58,16 @@ const WEB_SRC = resolve(process.cwd(), 'src');
 const TEAM_DIR = join(WEB_SRC, 'pages', 'team');
 const SHARED_DIR = join(TEAM_DIR, 'runtime', 'shared');
 const CONTROLS_DIR = join(TEAM_DIR, 'runtime', 'shell', 'controls');
+const DATA_DIR = join(TEAM_DIR, 'runtime', 'data');
 
-/** 守卫覆盖的目录。加目录前先确认为什么不能直接删掉里面的零引用模块（见 `KNOWN_ORPHANS`）。 */
-const SCANNED_DIRS = [SHARED_DIR, CONTROLS_DIR];
+/**
+ * 守卫覆盖的目录。
+ *
+ * 加目录前先确认「该目录里现存的零引用模块是否都能在本轮处置完」：本守卫的判据是
+ * 「零引用集合恰等于 `KNOWN_ORPHANS`」，扩根等于一次性把这批孤儿摊到台面上，
+ * 处置不完就得登记进 `KNOWN_ORPHANS` —— 而那份清单一旦变成大杂烩，就失去「施工队列表」的意义。
+ */
+const SCANNED_DIRS = [SHARED_DIR, CONTROLS_DIR, DATA_DIR];
 
 /**
  * 已知零引用模块（相对 `TEAM_DIR`，正斜杠）→ 待处置原因。
@@ -63,8 +77,6 @@ const SCANNED_DIRS = [SHARED_DIR, CONTROLS_DIR];
  * 写原因时必须说清「被谁取代」或「卡在哪个前置条件」，不要只写「待处理」。
  */
 const KNOWN_ORPHANS: Record<string, string> = {
-  'runtime/shell/controls/SubTabBar.tsx':
-    '零引用：V1 的子 tab 胶囊条，现由 header/TeamTabBar.tsx 承担子视图切换。待下一轮删除。',
   'runtime/shell/controls/SuggestionBar.tsx':
     '零引用：空态引导条，现由 TeamWelcomeScreen 承担（ConversationArea.tsx:202 渲染的是后者）。' +
     '删除时须同步修 ConversationArea.tsx:19 那句「SuggestionBar 仅在没有任何会话时显示」的过期注释。',
@@ -167,7 +179,7 @@ function collectScannedModules(dir: string, referencedBy: Map<string, Set<string
     .map((file) => ({ file, referrers: referencedBy.get(file) ?? new Set<string>() }));
 }
 
-describe('runtime/shared + runtime/shell/controls 模块存活守卫', () => {
+describe('runtime/shared + runtime/shell/controls + runtime/data 模块存活守卫', () => {
   const referencedBy = buildReferenceMap(collectSourceFiles(TEAM_DIR));
   const modules = SCANNED_DIRS.flatMap((dir) => collectScannedModules(dir, referencedBy));
 
