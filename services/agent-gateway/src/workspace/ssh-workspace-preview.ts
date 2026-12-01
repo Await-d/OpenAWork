@@ -72,6 +72,39 @@ function isLocalWorkspaceRoot(workspaceRoot: string | undefined): boolean {
 }
 
 /**
+ * 本次请求是否应走**本地**读取（而不是改道远端 SFTP）。
+ *
+ * 判据分两级，`workspaceRoot` 优先：
+ *   1. 调用方给出了 `workspaceRoot` ⇒ **只**按它判定。给出一个不在本地根内的根，
+ *      就是在明确声明「我在浏览远端」，不能因为 `path` 恰好长得像本地路径就改判。
+ *   2. `workspaceRoot` 缺失 ⇒ 用 `path` 兜底：它落在本地工作区根内时，最合理的
+ *      解释就是本地读取。
+ *
+ * 第 2 级是 2026-12-01 的修复。此前只判 `workspaceRoot`，而前端
+ * `buildPreviewReadAttempts` 在 `workspaceRoot` 与 `identity.workspaceRoot` 同时
+ * 为空时**不带根**，`isLocalWorkspaceRoot(undefined)` 恒为 false ⇒ 一个明确位于
+ * 本地工作区根内的路径被送去远端 SFTP，远端未启用 sftp 时每条文件请求都变成
+ * 501（当日 154 条：`/workspace/file` 129 + `/workspace/tree` 15，只有 9 个文件
+ * 被反复重试，用户侧表现是「文件预览完全打不开」）。
+ *
+ * 收窄而非放宽：命中本判据只是回到本地分支，仍要过
+ * `resolveLocalFilePath` / `checkUserWorkspaceAccess` / `shouldProtect` 全套校验。
+ *
+ * 导出仅为回归测试使用（`__tests__/workspace/ssh-local-workspace-request.test.ts`），
+ * 生产调用方一律经 {@link resolveSshPreviewContext}。
+ */
+export function isLocalWorkspaceRequest(input: {
+  workspaceRoot?: string | undefined;
+  path?: string | undefined;
+}): boolean {
+  const root = input.workspaceRoot?.trim() ?? '';
+  if (root.length > 0) return isLocalWorkspaceRoot(root);
+  const filePath = input.path?.trim() ?? '';
+  if (filePath.length === 0) return false;
+  return WORKSPACE_ROOTS.some((candidate) => isPathWithinRoot(filePath, candidate));
+}
+
+/**
  * 解析本次预览请求的 SSH 身份：
  *   - 提供 `sessionId`：必须是当前用户拥有的会话，且其（或祖先）绑定的 SSH
  *     连接可用；`ready` 时使用服务端解析出的会话远端根目录。
@@ -86,8 +119,13 @@ export async function resolveSshPreviewContext(input: {
   sessionId?: string;
   sshConnectionId?: string;
   workspaceRoot?: string;
+  /**
+   * 本次要读取的路径。仅在 `workspaceRoot` 缺失时用于「本地 / 远端」兜底判定，
+   * 不参与任何远端根校验（远端根校验在调用方用 `isRemotePathWithinRoot` 做）。
+   */
+  path?: string;
 }): Promise<SshPreviewResolution> {
-  const { user, sessionId, sshConnectionId, workspaceRoot } = input;
+  const { user, sessionId, sshConnectionId, workspaceRoot, path } = input;
 
   if (sessionId !== undefined) {
     // 先解析会话的 SSH 绑定：客户端现在对每个会话都会带上 sessionId（含本地
@@ -120,7 +158,7 @@ export async function resolveSshPreviewContext(input: {
     //      通过 `isRemotePathWithinRoot`，于是远端 SFTP 去读一个只存在于网关本机的
     //      文件 —— 2026-11-27 排障包里 40+ 次 `/workspace/file` 500 即此。
     // 放在归属校验之后（不绕过它）、unavailable 之前（连接断开时本地读仍可用）。
-    if (isLocalWorkspaceRoot(workspaceRoot)) return { kind: 'local' };
+    if (isLocalWorkspaceRequest({ workspaceRoot, path })) return { kind: 'local' };
     return { kind: 'ready', context: resolution.context };
   }
 
@@ -209,6 +247,12 @@ export async function readRemoteTextFile(
   try {
     result = await context.proxy.readFileBytes(remotePath, { maxBytes });
   } catch (error) {
+    // 远端 sshd 没有 SFTP 子系统：这条连接上**每一次**预览都会走这里。若不降级，
+    // 文件预览与文件树在该会话里就是全死的（排障包里 28 条错误日志有 21 条来自
+    // 同一根因），而同一连接的 exec 通道完全可用。
+    if (isSshSftpUnavailableError(error)) {
+      return readRemoteTextFileViaExec(context, remotePath, maxBytes);
+    }
     if (isRemoteNotFoundError(error)) throw new SshPreviewError(404, SSH_FILE_NOT_FOUND_MESSAGE);
     throw error;
   }
@@ -250,21 +294,275 @@ export interface RemoteTreeNode {
 const REMOTE_TREE_MAX_ENTRIES = 500;
 const REMOTE_TREE_MAX_DEPTH = 4;
 
-/** 远端树跳过的目录/文件名，与本地忽略清单保持同一口径。 */
-const REMOTE_TREE_IGNORED_NAMES = new Set([
-  '.git',
-  '.DS_Store',
-  'node_modules',
-  '.next',
-  'dist',
-  'build',
-  '.turbo',
-  '.cache',
-]);
+/**
+ * 远端树跳过的目录/文件名：**只有 `node_modules`**，与本地
+ * `WORKSPACE_TREE_IGNORED_DIRS` 同口径。
+ *
+ * 此前这里还排除了 `.git` / `.DS_Store` / `.next` / `dist` / `build` / `.turbo`
+ * / `.cache`，与本地文件树（只剪 `node_modules`）分叉：同一个工作区走 SSH 与走
+ * 本地会看到两套不同的目录，用户无从判断哪一侧是对的。远端浏览同样是**逐层
+ * 展开**（`REMOTE_TREE_MAX_ENTRIES` / `REMOTE_TREE_MAX_DEPTH` 兜住单次响应），
+ * 因此除 `node_modules` 外没有必须硬编码排除的目录。
+ */
+const REMOTE_TREE_IGNORED_NAMES = new Set(['node_modules']);
 
 function compareTreeNodes(left: RemoteTreeNode, right: RemoteTreeNode): number {
   if (left.type === right.type) return left.name.localeCompare(right.name);
   return left.type === 'directory' ? -1 : 1;
+}
+
+// ─── exec 通道降级（远端 sshd 未启用 SFTP 子系统） ──────────────────────────────
+
+/**
+ * 降级路径的前置判定退出码。
+ *
+ * 三个判定（目录 / 不存在 / 超限）**必须**用退出码表达，不能把标记串写进 stdout：
+ * stdout 就是文件正文本身，一个内容恰好等于标记串的文件会被误判成目录或缺失。
+ * 取 3 / 4 / 5 是为了避开 `cat` 自身的失败码（1）与 shell 的 127（命令不存在）。
+ */
+const EXEC_EXIT_DIRECTORY = 3;
+const EXEC_EXIT_MISSING = 4;
+const EXEC_EXIT_TOO_LARGE = 5;
+
+/**
+ * 降级路径的墙钟上限。
+ *
+ * `SSH_EXEC_TIMEOUT_MS` 默认 120s 是给 bash 工具的（长命令很常见），而预览请求
+ * 不该让用户干等两分钟；一次 `cat` / `find` 的正常耗时远低于 60s。
+ */
+const EXEC_FALLBACK_TIMEOUT_MS = 60_000;
+
+/** 目录树列表的 exec 输出上限；条目本身另有 `maxEntries`（500）兜底。 */
+const EXEC_TREE_MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
+
+const SSH_DIRECTORY_NOT_FOUND_MESSAGE = '目标目录不存在。';
+const SSH_PATH_INVALID_MESSAGE = '目标路径包含无法用于远端命令的字符。';
+const SSH_EXEC_TIMEOUT_MESSAGE = '远端命令执行超时，无法读取远程工作区内容。';
+
+/**
+ * 已提示过降级的连接 id。
+ *
+ * 降级是**连接级**状态：远端 sshd 缺 sftp 子系统后，该连接上每一次预览都会走
+ * exec。逐次告警会把日志刷成一片（排障包里 28 条错误日志有 21 条来自同一根因），
+ * 故每个连接只提示一次；上限兜住「长期运行时不断新建连接」的场景。
+ */
+const EXEC_FALLBACK_WARNED_CONNECTIONS = new Set<string>();
+const EXEC_FALLBACK_WARN_LIMIT = 64;
+
+function warnExecFallbackOnce(context: SshRemoteExecutionContext): void {
+  const key =
+    context.connectionId.length > 0 ? context.connectionId : `${context.host}:${context.port}`;
+  if (EXEC_FALLBACK_WARNED_CONNECTIONS.has(key)) return;
+  if (EXEC_FALLBACK_WARNED_CONNECTIONS.size >= EXEC_FALLBACK_WARN_LIMIT) {
+    EXEC_FALLBACK_WARNED_CONNECTIONS.clear();
+  }
+  EXEC_FALLBACK_WARNED_CONNECTIONS.add(key);
+  console.warn(
+    `[ssh-workspace-preview] 远端 ${context.username}@${context.host}:${context.port} 未启用 SFTP 子系统，` +
+      '工作区文件预览已降级到 exec 通道（cat / find）；功能可用，但性能低于 SFTP，建议在远端 sshd 启用 sftp。',
+  );
+}
+
+/**
+ * POSIX 单引号包裹并转义（`'` → `'\''`）。
+ *
+ * exec 降级路径的**唯一**插值入口：远端路径来自 HTTP 查询参数，未转义即等于把
+ * 任意命令交给远端 shell。含 NUL 的路径一律拒绝——shell 参数无法承载 NUL，静默
+ * 截断会让命令作用到另一个路径上。
+ */
+function shellQuoteForExec(value: string): string {
+  if (value.includes('\0')) throw new SshPreviewError(400, SSH_PATH_INVALID_MESSAGE);
+  return `'${value.replaceAll("'", `'\\''`)}'`;
+}
+
+/**
+ * 通过 exec 通道读取远端文本文件（SFTP 不可用时的降级）。
+ *
+ * 一条命令里依次做「判目录 → 判存在 → 判体积 → cat」，合并成**一次**远端往返：
+ * 降级本身已经比 SFTP 慢，再拆成四次 exec 只会更慢。体积预判必须留在远端——
+ * `maxOutputBytes` 只阻止网关侧内存增长，不阻止 `cat` 把 GB 级文件整段推过来。
+ *
+ * 解码口径与 SFTP 路径一致（字节按 UTF-8 解出字符串），因此二进制文件的行为没有
+ * 变化；预览上限同样**拒绝**而非截断，截断内容一旦成为编辑基线就会把远端源文件
+ * 写短。
+ */
+async function readRemoteTextFileViaExec(
+  context: SshRemoteExecutionContext,
+  remotePath: string,
+  maxBytes: number,
+): Promise<RemoteTextFile> {
+  warnExecFallbackOnce(context);
+  const quoted = shellQuoteForExec(remotePath);
+  const command = [
+    `if [ -d ${quoted} ]; then exit ${EXEC_EXIT_DIRECTORY}; fi`,
+    `if [ ! -e ${quoted} ]; then exit ${EXEC_EXIT_MISSING}; fi`,
+    // `wc -c <` 在 BSD 上会左填充空格，`tr -d ' '` 归一后再做数值比较。
+    `if [ "$(wc -c < ${quoted} | tr -d ' ')" -gt ${maxBytes} ]; then exit ${EXEC_EXIT_TOO_LARGE}; fi`,
+    `cat -- ${quoted}`,
+  ].join('; ');
+
+  const result = await context.proxy.execCommand(command, {
+    timeoutMs: EXEC_FALLBACK_TIMEOUT_MS,
+    maxOutputBytes: maxBytes,
+  });
+
+  if (result.timedOut) throw new SshPreviewError(504, SSH_EXEC_TIMEOUT_MESSAGE);
+  if (result.exitCode === EXEC_EXIT_DIRECTORY) {
+    throw new SshPreviewError(400, SSH_PATH_NOT_FILE_MESSAGE);
+  }
+  if (result.exitCode === EXEC_EXIT_MISSING) {
+    throw new SshPreviewError(404, SSH_FILE_NOT_FOUND_MESSAGE);
+  }
+  // `stdoutTruncated` 是兜底：判体积与 `cat` 之间文件仍可能变大。
+  if (result.exitCode === EXEC_EXIT_TOO_LARGE || result.stdoutTruncated) {
+    throw new SshPreviewError(413, SSH_FILE_TOO_LARGE_MESSAGE);
+  }
+  if (result.exitCode !== 0) {
+    throw new SshPreviewError(
+      500,
+      `远端命令读取文件失败（exit ${result.exitCode}）：${result.stderr.trim() || 'unknown error'}`,
+    );
+  }
+
+  return { path: remotePath, content: result.stdout, truncated: false };
+}
+
+/** `find` 列表的一行：相对路径 + 类型。 */
+interface ExecTreeEntry {
+  /** `find` 输出的相对路径，形如 `./src/app.ts`。 */
+  rel: string;
+  type: 'file' | 'directory';
+}
+
+/**
+ * 解析 `find` 列表（每行 `D <相对路径>` / `F <相对路径>`）。
+ *
+ * 前缀只在行首，因此只按**第一个**空格切分即可，文件名里的空格不影响解析。
+ * `find` 自身会打印 `.`（根），跳过它。
+ */
+function parseExecTreeListing(stdout: string): ExecTreeEntry[] {
+  const entries: ExecTreeEntry[] = [];
+  for (const rawLine of stdout.split('\n')) {
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+    if (line.length < 3 || line[1] !== ' ') continue;
+    const marker = line[0];
+    if (marker !== 'D' && marker !== 'F') continue;
+    const rel = line.slice(2);
+    if (!rel.startsWith('./') || rel === './') continue;
+    entries.push({ rel, type: marker === 'D' ? 'directory' : 'file' });
+  }
+  return entries;
+}
+
+function compareExecTreeEntries(left: ExecTreeEntry, right: ExecTreeEntry): number {
+  if (left.type === right.type) return left.rel.localeCompare(right.rel);
+  return left.type === 'directory' ? -1 : 1;
+}
+
+/**
+ * 把扁平列表拼成与 SFTP 路径**同形状**的嵌套树。
+ *
+ * 三条必须与 `readRemoteDirectoryTree` 逐条对应：
+ *   1. 每层按「目录优先 + 名称」排序后再遍历——条目上限是在遍历顺序上截断的，
+ *      顺序不同会让两条路径在撞到 `maxEntries` 时保留不同的条目；
+ *   2. 深度按层递减，`levelDepth <= 0` 时目录的 `children` 为 `[]`（SFTP 路径在
+ *      `depth <= 0` 时同样返回空数组，而不是省略 `children` 键）；
+ *   3. `counter` 与 SFTP 路径共享，计数口径（每个节点 +1，深度优先）完全一致。
+ */
+function buildExecTreeNodes(input: {
+  dirPath: string;
+  entries: ExecTreeEntry[];
+  depth: number;
+  maxEntries: number;
+  counter: { count: number };
+}): RemoteTreeNode[] {
+  const { dirPath, entries, maxEntries, counter } = input;
+
+  const childrenByParent = new Map<string, ExecTreeEntry[]>();
+  for (const entry of entries) {
+    const name = entry.rel.slice(entry.rel.lastIndexOf('/') + 1);
+    // `find` 已经用 `-prune` 剪过同一批目录，这里再判一次是纵深防御：一旦某天
+    // 命令改动或远端 `find` 忽略 `-prune`，树里也不会冒出 SFTP 路径不会展示的
+    // 目录（被剪目录的子孙会因为找不到父节点而自然消失）。
+    if (REMOTE_TREE_IGNORED_NAMES.has(name)) continue;
+    const slash = entry.rel.lastIndexOf('/');
+    // `./a` 的父是 `.`（根）；`./a/b` 的父是 `./a`。
+    const parent = slash <= 1 ? '.' : entry.rel.slice(0, slash);
+    const bucket = childrenByParent.get(parent);
+    if (bucket) bucket.push(entry);
+    else childrenByParent.set(parent, [entry]);
+  }
+
+  const walk = (parentRel: string, levelDepth: number): RemoteTreeNode[] => {
+    const bucket = childrenByParent.get(parentRel);
+    if (!bucket || levelDepth <= 0) return [];
+    const nodes: RemoteTreeNode[] = [];
+    for (const entry of [...bucket].sort(compareExecTreeEntries)) {
+      if (counter.count >= maxEntries) break;
+      counter.count += 1;
+      const name = entry.rel.slice(entry.rel.lastIndexOf('/') + 1);
+      const node: RemoteTreeNode = {
+        path: posix.join(dirPath, entry.rel.slice(2)),
+        name,
+        type: entry.type,
+      };
+      if (entry.type === 'directory') {
+        node.children = walk(entry.rel, levelDepth - 1);
+      }
+      nodes.push(node);
+    }
+    return nodes;
+  };
+
+  return walk('.', input.depth);
+}
+
+/**
+ * 通过一次 `find` 构建远端目录树（SFTP 不可用时的降级）。
+ *
+ * 逐层 `listFiles` 在没有 SFTP 时一步都走不了，而 exec 通道完全可用：一条
+ * `find -maxdepth` 就能拿到整棵子树，目录 / 文件各打一个行首前缀，再在本地拼树。
+ * 不用 `-printf`（GNU 专有，远端可能是 BSD / macOS）；`-prune` 与 SFTP 路径的
+ * `REMOTE_TREE_IGNORED_NAMES` 同源，因此两侧跳过的是同一批目录。
+ */
+async function readRemoteTreeViaExec(input: {
+  context: SshRemoteExecutionContext;
+  dirPath: string;
+  depth: number;
+  maxEntries: number;
+  counter: { count: number };
+}): Promise<RemoteTreeNode[]> {
+  const { context, dirPath, depth, maxEntries, counter } = input;
+  warnExecFallbackOnce(context);
+
+  const pruneExpression = [...REMOTE_TREE_IGNORED_NAMES]
+    .map((name) => `-name ${shellQuoteForExec(name)}`)
+    .join(' -o ');
+  const findPrefix = `find . -maxdepth ${depth} \\( ${pruneExpression} \\) -prune -o`;
+  const command =
+    `cd ${shellQuoteForExec(dirPath)} && { ` +
+    `${findPrefix} -type d -print | sed 's/^/D /'; ` +
+    `${findPrefix} -type f -print | sed 's/^/F /'; }`;
+
+  const result = await context.proxy.execCommand(command, {
+    timeoutMs: EXEC_FALLBACK_TIMEOUT_MS,
+    maxOutputBytes: EXEC_TREE_MAX_OUTPUT_BYTES,
+  });
+
+  if (result.timedOut) throw new SshPreviewError(504, SSH_EXEC_TIMEOUT_MESSAGE);
+  // `cd` 失败会短路整条 `&&`，stdout 为空；`find` 自身的非零（个别子目录无权限）
+  // 不影响最后一条管道的退出码，因此这里判到的就是「目录不存在 / 不可进入」。
+  if (result.exitCode !== 0 && result.stdout.length === 0) {
+    throw new SshPreviewError(404, SSH_DIRECTORY_NOT_FOUND_MESSAGE);
+  }
+
+  return buildExecTreeNodes({
+    dirPath,
+    entries: parseExecTreeListing(result.stdout),
+    depth,
+    maxEntries,
+    counter,
+  });
 }
 
 /**
@@ -299,8 +597,14 @@ export async function readRemoteDirectoryTree(input: {
   try {
     entries = await context.proxy.listFiles(dirPath);
   } catch (error) {
-    if (isRootLevel) throw error;
-    return [];
+    if (!isRootLevel) return [];
+    // 顶层 `listFiles` 撞上「远端没有 SFTP 子系统」时整棵树都拿不到（逐层展开的
+    // 第一层就失败），此时改用一次 `find` 在 exec 通道上构建**同形状**的树；
+    // 其它错误维持既有口径（向上抛，由路由层映射 404/409/500）。
+    if (isSshSftpUnavailableError(error)) {
+      return readRemoteTreeViaExec({ context, dirPath, depth, maxEntries, counter });
+    }
+    throw error;
   }
 
   const nodes: RemoteTreeNode[] = [];

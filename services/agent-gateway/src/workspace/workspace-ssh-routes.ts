@@ -142,6 +142,9 @@ async function dispatchSsh(input: {
         ? { sshConnectionId: identity.sshConnectionId }
         : {}),
       ...(identity.workspaceRoot !== undefined ? { workspaceRoot: identity.workspaceRoot } : {}),
+      // `workspaceRoot` 缺失时用它兜底判「本地 / 远端」（见 `isLocalWorkspaceRequest`）：
+      // 只判根会让明确位于本地工作区内的路径被送去远端 SFTP。
+      path,
     });
   } catch (error) {
     replySshError(reply, error, input.errorPayload ?? {});

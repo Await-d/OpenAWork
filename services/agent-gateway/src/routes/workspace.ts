@@ -49,7 +49,7 @@ import {
   type SshRemoteExecutionContext,
 } from '../tools/ssh-remote-execution.js';
 import { searchSshWorkspaceFileIndex } from '../workspace/ssh-workspace-file-index.js';
-import { WORKSPACE_BROWSABLE_IGNORED_DIRS } from '../workspace/workspace-ignored-dirs.js';
+import { WORKSPACE_TREE_IGNORED_DIRS } from '../workspace/workspace-ignored-dirs.js';
 import {
   classifySshPreviewError,
   contentTypeForPath,
@@ -62,6 +62,7 @@ import {
 import { getSshService } from '../ssh/ssh-service.js';
 import { handleSshWorkspaceOp, sshIdentityFrom } from '../workspace/workspace-ssh-routes.js';
 import { workspaceSearchRoutes } from './workspace-search-routes.js';
+import { workspaceBatchDeleteRoutes } from './workspace-batch-delete-routes.js';
 import { requireOwnedSshSession } from '../ssh/ssh-session-ownership.js';
 import { normalizeSshRemoteWorkingDirectory } from '../session/session-workspace-metadata.js';
 import { isPathInUserAllowlist } from '../workspace/user-workspace-allowlist.js';
@@ -81,11 +82,14 @@ import {
  * reading another user's project just because both happen to live
  * under the same root. Returns true when access is allowed.
  */
-function checkUserWorkspaceAccess(
-  request: FastifyRequest,
-  reply: FastifyReply,
-  safePath: string,
-): boolean {
+/**
+ * per-user allowlist 判定（**不写响应**）。
+ *
+ * 批量删除必须用这个版本：`checkUserWorkspaceAccess` 在拒绝时会直接
+ * `reply.status(...).send()`，循环里第一条被拒就把响应发出去了，后面的条目再也没
+ * 机会执行、也无法汇总「哪几条成功」。两个入口共用同一判定，避免权限口径分叉。
+ */
+export function isUserWorkspaceAccessAllowed(request: FastifyRequest, safePath: string): boolean {
   // In unrestricted mode the global WORKSPACE_ROOTS check (via
   // validateWorkspacePath) is sufficient — the per-user allowlist
   // only makes sense when access IS restricted and multiple users
@@ -95,14 +99,26 @@ function checkUserWorkspaceAccess(
   }
   const user = request.user as JwtPayload | undefined;
   if (!user?.sub) {
+    return false;
+  }
+  return isPathInUserAllowlist(user.sub, safePath);
+}
+
+function checkUserWorkspaceAccess(
+  request: FastifyRequest,
+  reply: FastifyReply,
+  safePath: string,
+): boolean {
+  if (isUserWorkspaceAccessAllowed(request, safePath)) {
+    return true;
+  }
+  const user = request.user as JwtPayload | undefined;
+  if (!user?.sub) {
     reply.status(401).send({ error: '未授权或登录已失效。' });
     return false;
   }
-  if (!isPathInUserAllowlist(user.sub, safePath)) {
-    reply.status(403).send({ error: WORKSPACE_ERROR_MESSAGES.userWorkspaceForbidden });
-    return false;
-  }
-  return true;
+  reply.status(403).send({ error: WORKSPACE_ERROR_MESSAGES.userWorkspaceForbidden });
+  return false;
 }
 
 interface FileTreeNode {
@@ -139,6 +155,18 @@ const WORKSPACE_ERROR_MESSAGES = {
   searchRateLimited: '文件搜索请求过于频繁，请稍后再试。',
   previewBusy: '大文件预览请求过多或等待超时，请稍后重试。',
 } as const;
+
+/**
+ * 越界文案：带上目标路径与生效的边界根。
+ *
+ * 只有「越界」这一条需要给出具体值 —— 用户看到「超出当前工作区范围」时无法
+ * 自查是哪个根在生效（2026-11-30 排障包里的 14 条 403 全部只能靠猜）。
+ * 工具侧早已是 `目标路径超出当前工作区范围：/path（当前工作区：/root）` 的形态
+ * （`tools/sandbox/context.ts`），HTTP 侧在这里对齐。
+ */
+function describePathOutsideWorkspace(targetPath: string, root: string): string {
+  return `目标路径超出当前工作区范围：${targetPath}（当前工作区：${root}）`;
+}
 
 const MAX_ENTRIES = 500;
 const MAX_DEPTH = 4;
@@ -337,13 +365,29 @@ function resolveLocalFilePath(input: {
       return { kind: 'forbidden', message: WORKSPACE_ERROR_MESSAGES.forbiddenWorkspaceRoot };
     }
     if (!isPathWithinRoot(safePath, safeRoot)) {
-      return { kind: 'forbidden', message: WORKSPACE_ERROR_MESSAGES.pathOutsideWorkspace };
+      return { kind: 'forbidden', message: describePathOutsideWorkspace(safePath, safeRoot) };
     }
   }
 
   return { kind: 'ok', safePath, usesDefaultWorkspace };
 }
 
+/**
+ * 递归读取目录树。
+ *
+ * **只按 {@link WORKSPACE_TREE_IGNORED_DIRS} 剪枝（即仅 `node_modules`）**，
+ * 刻意**不**调用 `defaultIgnoreManager.shouldIgnore()`：
+ *
+ * - `.gitignore` 表达的是「不进版本库」，不是「用户不该看见」。拿它当树的
+ *   可见性判据，会让 `dist/` / `temp/` / `deploy/` / `.builds/` 这类目录凭空消失，
+ *   而界面上没有任何提示说明它们为什么不见了（用户只会当成缺陷）。
+ * - 内置敏感模式（`.env` / `*.pem` / `*.db`…）与 `.agentignore` 是**访问控制**：
+ *   它们要拦的是「读内容 / 写内容」，不是「列出目录项」。文件名本身不构成泄露，
+ *   而「树里看得见、点开被拒」才是可解释的行为。
+ *
+ * 逐层展开的成本由 `depth` 与 `MAX_ENTRIES` 兜住：单次响应最多 500 个节点，
+ * 所以放开可见性不会把一次请求变成全量遍历。
+ */
 async function readTree(
   dirPath: string,
   depth: number,
@@ -361,11 +405,10 @@ async function readTree(
   const nodes: FileTreeNode[] = [];
 
   for (const entry of entries) {
-    if (WORKSPACE_BROWSABLE_IGNORED_DIRS.has(entry.name)) continue;
+    if (WORKSPACE_TREE_IGNORED_DIRS.has(entry.name)) continue;
     if (counter.count >= MAX_ENTRIES) break;
 
     const fullPath = join(dirPath, entry.name);
-    if (defaultIgnoreManager.shouldIgnore(fullPath)) continue;
     const isDirectory = entry.isDirectory();
     counter.count++;
 
@@ -392,11 +435,6 @@ interface ScopedWorkspacePathResolution {
   safePath: string | null;
   scopeRoot: string | null;
   missingSessionWorkspace: boolean;
-  /**
-   * 是否回退到「未绑定会话默认工作区」（普通 chat 会话，见
-   * `resolveUnboundSessionFallbackRoot`）。为 true 时调用方跳过 per-user
-   * allowlist 检查，与 `/workspace/file` 等读取端点同一口径。
-   */
   usesDefaultWorkspace: boolean;
 }
 
@@ -628,15 +666,10 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
       pathStep.succeed(undefined, { usesDefaultWorkspace });
       // 回退默认工作区时不做 per-user allowlist 检查（与 file 端点同口径）。
       if (!usesDefaultWorkspace && !checkUserWorkspaceAccess(request, reply, safePath)) return;
-      await ensureIgnoreRulesLoadedForPath(safePath);
-      if (defaultIgnoreManager.shouldIgnore(safePath)) {
-        step.fail('ignored path');
-        return reply.status(403).send({
-          nodes: [],
-          error: WORKSPACE_ERROR_MESSAGES.forbiddenByIgnoreRules,
-        });
-      }
-      await ensureIgnoreRulesLoadedForPath(safePath);
+      // 刻意不对根路径做 `shouldIgnore` / `shouldProtect` 判定：树的可见性只由
+      // `WORKSPACE_TREE_IGNORED_DIRS` 决定（见 `readTree` 注释）。命中 `.gitignore`
+      // 或 `.agentignore` 的目录仍然可展开，其中文件的**读取**由各自端点
+      // （`/workspace/file` 等的 `shouldProtect`）拒绝，与树的可见性互不影响。
 
       const statStep = child('stat');
       try {
@@ -1047,6 +1080,10 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
               ? { sshConnectionId: parsed.sshConnectionId }
               : {}),
             ...(parsed.workspaceRoot !== undefined ? { workspaceRoot: parsed.workspaceRoot } : {}),
+            // `workspaceRoot` 缺失时用它兜底判「本地 / 远端」：前端在根未知时
+            // 不带 workspaceRoot，只判根会让明确位于本地工作区内的路径被送去
+            // 远端 SFTP（远端未启用 sftp 时即 501）。
+            path: parsed.path,
           });
         } catch (error) {
           const previewError = classifySshPreviewError(error);
@@ -1222,6 +1259,10 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
               ? { sshConnectionId: parsed.sshConnectionId }
               : {}),
             ...(parsed.workspaceRoot !== undefined ? { workspaceRoot: parsed.workspaceRoot } : {}),
+            // `workspaceRoot` 缺失时用它兜底判「本地 / 远端」：前端在根未知时
+            // 不带 workspaceRoot，只判根会让明确位于本地工作区内的路径被送去
+            // 远端 SFTP（远端未启用 sftp 时即 501）。
+            path: parsed.path,
           });
         } catch (error) {
           const previewError = classifySshPreviewError(error);
@@ -1984,5 +2025,23 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
     ensureIgnoreRulesLoadedForPath,
     validateWorkspacePathForRequest,
     forbiddenPathMessage: WORKSPACE_ERROR_MESSAGES.forbiddenPath,
+  });
+
+  // 批量删除（文件树多选）拆到独立文件，见 workspace-batch-delete-routes.ts。
+  // 同上：依赖以参数注入，避免两个路由文件形成环。
+  await workspaceBatchDeleteRoutes(app, {
+    resolveScopedWorkspacePath,
+    isUserWorkspaceAccessAllowed,
+    ensureIgnoreRulesLoadedForPath,
+    resolveSshPreviewContext,
+    messages: {
+      sessionWorkspaceUnavailable: WORKSPACE_ERROR_MESSAGES.sessionWorkspaceUnavailable,
+      forbiddenPath: WORKSPACE_ERROR_MESSAGES.forbiddenPath,
+      workspaceRootOperationForbidden: WORKSPACE_ERROR_MESSAGES.workspaceRootOperationForbidden,
+      userWorkspaceForbidden: WORKSPACE_ERROR_MESSAGES.userWorkspaceForbidden,
+      forbiddenByIgnoreRules: WORKSPACE_ERROR_MESSAGES.forbiddenByIgnoreRules,
+      pathDoesNotExist: WORKSPACE_ERROR_MESSAGES.pathDoesNotExist,
+      deleteFailed: WORKSPACE_ERROR_MESSAGES.deleteFailed,
+    },
   });
 }
