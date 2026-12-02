@@ -113,6 +113,13 @@ export type BrowserLiveInputEventLike =
       y: number;
       button?: 'left' | 'right' | 'middle';
       clickCount?: number;
+      /**
+       * 当前按下的键位掩码（左=1 / 右=2 / 中=4）。
+       *
+       * 拖动期间（`mouseMoved`）必须持续携带：CDP 靠它区分「拖拽」与「悬停移动」，
+       * 缺省时远端页面的文本选择 / 拖拽会在第一次移动后中断。
+       */
+      buttons?: number;
     }
   | { kind: 'wheel'; x: number; y: number; deltaX: number; deltaY: number }
   | {

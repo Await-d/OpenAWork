@@ -330,22 +330,43 @@ function safeParseJson(raw: string): unknown {
   }
 }
 
-export function listSessionSkills(sessionId: string): SessionSkillInstallation[] {
-  const rows = sqliteAll<SessionSkillRow>(
-    'SELECT * FROM session_skill_installations WHERE session_id = ? ORDER BY updated_at DESC',
-    [sessionId],
-  );
+/**
+ * 列出会话的技能条目。
+ *
+ * 与 `listSessionMcpServers` 同口径：传入 `ownerUserId` 时额外按 `user_id` 过滤，
+ * 供「手里有 caller 身份」的读路径做纵深防御。两侧必须保持同一口径，否则同一个
+ * 响应里会出现「技能不带过滤、MCP 带过滤」的分裂。
+ */
+export function listSessionSkills(
+  sessionId: string,
+  ownerUserId?: string,
+): SessionSkillInstallation[] {
+  const rows = ownerUserId
+    ? sqliteAll<SessionSkillRow>(
+        'SELECT * FROM session_skill_installations WHERE session_id = ? AND user_id = ? ORDER BY updated_at DESC',
+        [sessionId, ownerUserId],
+      )
+    : sqliteAll<SessionSkillRow>(
+        'SELECT * FROM session_skill_installations WHERE session_id = ? ORDER BY updated_at DESC',
+        [sessionId],
+      );
   return rows.map(rowToSessionSkill);
 }
 
 export function getSessionSkill(
   sessionId: string,
   resourceRef: string,
+  ownerUserId?: string,
 ): SessionSkillInstallation | undefined {
-  const row = sqliteGet<SessionSkillRow>(
-    'SELECT * FROM session_skill_installations WHERE session_id = ? AND resource_ref = ? LIMIT 1',
-    [sessionId, resourceRef],
-  );
+  const row = ownerUserId
+    ? sqliteGet<SessionSkillRow>(
+        'SELECT * FROM session_skill_installations WHERE session_id = ? AND resource_ref = ? AND user_id = ? LIMIT 1',
+        [sessionId, resourceRef, ownerUserId],
+      )
+    : sqliteGet<SessionSkillRow>(
+        'SELECT * FROM session_skill_installations WHERE session_id = ? AND resource_ref = ? LIMIT 1',
+        [sessionId, resourceRef],
+      );
   return row ? rowToSessionSkill(row) : undefined;
 }
 
@@ -504,22 +525,44 @@ function rowToSessionMcp(row: SessionMcpRow): SessionMcpServerRecord {
   };
 }
 
-export function listSessionMcpServers(sessionId: string): SessionMcpServerRecord[] {
-  const rows = sqliteAll<SessionMcpRow>(
-    'SELECT * FROM session_mcp_servers WHERE session_id = ? ORDER BY updated_at DESC',
-    [sessionId],
-  );
+/**
+ * 列出会话的 MCP 条目。
+ *
+ * `ownerUserId` 传入时额外按 `user_id` 过滤——这是**纵深防御**：`sessions.id` 已是
+ * 全局唯一 UUID，今天即使不传也不会读到别人的行；但一旦将来出现跨用户传
+ * `session_id` 的路径（渠道 webhook / 分享会话 / 跨用户挂载），少一道过滤就是直接
+ * 读到他人的 MCP 配置（含凭据引用）。调用方手里有 caller 身份时必须传。
+ */
+export function listSessionMcpServers(
+  sessionId: string,
+  ownerUserId?: string,
+): SessionMcpServerRecord[] {
+  const rows = ownerUserId
+    ? sqliteAll<SessionMcpRow>(
+        'SELECT * FROM session_mcp_servers WHERE session_id = ? AND user_id = ? ORDER BY updated_at DESC',
+        [sessionId, ownerUserId],
+      )
+    : sqliteAll<SessionMcpRow>(
+        'SELECT * FROM session_mcp_servers WHERE session_id = ? ORDER BY updated_at DESC',
+        [sessionId],
+      );
   return rows.map(rowToSessionMcp);
 }
 
 export function getSessionMcpServer(
   sessionId: string,
   resourceRef: string,
+  ownerUserId?: string,
 ): SessionMcpServerRecord | undefined {
-  const row = sqliteGet<SessionMcpRow>(
-    'SELECT * FROM session_mcp_servers WHERE session_id = ? AND resource_ref = ? LIMIT 1',
-    [sessionId, resourceRef],
-  );
+  const row = ownerUserId
+    ? sqliteGet<SessionMcpRow>(
+        'SELECT * FROM session_mcp_servers WHERE session_id = ? AND resource_ref = ? AND user_id = ? LIMIT 1',
+        [sessionId, resourceRef, ownerUserId],
+      )
+    : sqliteGet<SessionMcpRow>(
+        'SELECT * FROM session_mcp_servers WHERE session_id = ? AND resource_ref = ? LIMIT 1',
+        [sessionId, resourceRef],
+      );
   return row ? rowToSessionMcp(row) : undefined;
 }
 

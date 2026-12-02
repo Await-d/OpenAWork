@@ -14,8 +14,18 @@ type TimerHandle = ReturnType<typeof setTimeout>;
  * 超时只报告失败，不代表底层 handler 已取消；其并发与同任务隔离占位
  * 必须保留到 handler 真正结束，避免超时任务仍运行时再次派发。
  * Pass a non-positive value to disable.
+ *
+ * **演进说明（为什么从 10 分钟提到 30 分钟）**：定时任务的 handler 不是普通
+ * 函数调用，而是一整轮 agent 会话。实测本机三个启用中的任务里，两个必然撞到
+ * 旧上限：`Team 页面持续优化` 四次执行全部停在 600025–600122ms，`开发日志自治
+ * 修复与部署` 两次同理 —— 而它们的产出（完整简报）都已落进执行会话。也就是说
+ * 10 分钟不是「任务挂了」的信号，而是「这个任务的正常工作量」被截断。
+ *
+ * 这类任务要做的事（读几千条日志 → 分类 → 改代码 → 跑门禁）在 30 分钟量级是
+ * 合理的；真正的卡死由 handler 内部的模型超时 / 工具超时兜底，不需要调度器用
+ * 一个偏紧的墙钟去猜。需要更严或更松时用 `OPENAWORK_CRON_JOB_TIMEOUT_MS` 覆盖。
  */
-export const DEFAULT_CRON_JOB_TIMEOUT_MS = 600_000;
+export const DEFAULT_CRON_JOB_TIMEOUT_MS = 1_800_000;
 
 /**
  * Cap on the in-memory cron execution-history ring. `fireJob` pushes one
@@ -49,13 +59,49 @@ export const MAX_TIMER_DELAY_MS = 2_147_483_647;
  */
 export const SKIP_RECORD_MIN_INTERVAL_MS = 60_000;
 
+/**
+ * 把毫秒数渲染成执行历史里人读得懂的时长（`90 分钟` / `1 小时 30 分钟`）。
+ *
+ * 执行历史的读者是用户，不是机器：`timed out after 600000ms` 这种原始毫秒
+ * 让人只能心算，而且完全看不出「这个上限到底有多紧」。秒级以下也给出具体值
+ * （测试用 5s / 0.1s 这类小值），不要四舍五入成「0 秒」。
+ */
+export function formatCronDuration(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return '0 秒';
+  const totalSeconds = Math.round(ms / 1000);
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  if (hours > 0) return minutes > 0 ? `${hours} 小时 ${minutes} 分钟` : `${hours} 小时`;
+  if (minutes > 0) return seconds > 0 ? `${minutes} 分 ${seconds} 秒` : `${minutes} 分钟`;
+  if (totalSeconds > 0) return `${totalSeconds} 秒`;
+  return `${Math.round(ms)} 毫秒`;
+}
+
+/**
+ * 墙钟上限被击穿。
+ *
+ * 文案必须同时承载三件事，缺一条就会让用户误判：
+ *   1. **哪个任务** —— 历史里只有 uuid 时，同名任务根本分不清（此前 8 条记录
+ *      全是 `Cron job "<uuid>" timed out after 600000ms`，一个字的差异都没有）；
+ *   2. **上限有多长** —— `600000ms` 需要心算，`30 分钟` 一眼就懂；
+ *   3. **它还在跑** —— 这句话是本次修复的核心：超时只是「不再等」，不是
+ *      「已经失败也不管了」。漏掉它，用户会以为任务被杀了，从而手动再点一次
+ *      「立即运行」（而那一刻旧执行其实还在跑，新的一次会被 in-flight 挡回）。
+ */
 export class CronJobTimeoutError extends Error {
   public readonly timeoutMs: number;
+  public readonly jobName: string;
 
-  constructor(jobId: string, timeoutMs: number) {
-    super(`Cron job "${jobId}" timed out after ${timeoutMs}ms`);
+  constructor(jobId: string, timeoutMs: number, jobName?: string) {
+    const label = jobName ? `Cron job "${jobId}" (${jobName})` : `Cron job "${jobId}"`;
+    super(
+      `${label} timed out after ${timeoutMs}ms：超过墙钟上限 ${formatCronDuration(timeoutMs)} ` +
+        '仍未结束。任务仍在后台继续运行，结束时会按实际结果更新本条记录。',
+    );
     this.name = 'CronJobTimeoutError';
     this.timeoutMs = timeoutMs;
+    this.jobName = jobName ?? '';
   }
 }
 
@@ -429,7 +475,7 @@ export class CronScheduler {
     }
     return new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => {
-        reject(new CronJobTimeoutError(job.id, this.jobTimeoutMs));
+        reject(new CronJobTimeoutError(job.id, this.jobTimeoutMs, job.name));
       }, this.jobTimeoutMs);
       timer.unref?.();
       handlerPromise.then(
@@ -587,22 +633,42 @@ export class CronScheduler {
       this.runningCount--;
       this.inFlightJobs.delete(jobId);
     };
+    // 两个 promise 提到 try 之外：超时分支之后要拿 `trackedHandler` 挂「迟到结算」
+    // 监听（见 `watchLateSettlement`），否则拿不到它。
+    const handlerPromise = new Promise<void>((resolve) => {
+      resolve(this.handler(job, handlerContext));
+    });
+    const trackedHandler = handlerPromise.then(
+      () => releaseSlot(),
+      (error: unknown) => {
+        releaseSlot();
+        throw error;
+      },
+    );
+
     try {
-      const handlerPromise = new Promise<void>((resolve) => {
-        resolve(this.handler(job, handlerContext));
-      });
-      const trackedHandler = handlerPromise.then(
-        () => releaseSlot(),
-        (error: unknown) => {
-          releaseSlot();
-          throw error;
-        },
-      );
       await this.runHandlerWithTimeout(job, trackedHandler);
       exec.status = 'completed';
     } catch (err) {
       exec.status = 'failed';
       exec.error = cronHandlerErrorMessage(err);
+      if (err instanceof CronJobTimeoutError) {
+        // 墙钟超时只是「不再等」，不是「任务已经没了」——`trackedHandler` 仍在跑
+        // （这正是 `releaseSlot` 也挂在它上面的原因）。在它真正结算时把执行记录
+        // 改判成实际结果；否则历史会永久留着一条假的 failed。实测代价：
+        // `Team 页面持续优化` 四次执行全部停在 600025–600122ms 被记 failed，而
+        // 每次的完整简报都已写进执行会话——用户看到的是「连续四天失败」。
+        //
+        // **注册点必须在 `catch` 内，不能挪到 `finally` 之后**：`finally` 里的
+        // `publishCronJobsChanged` 一旦抛错，控制流会直接跳出 `executeJob`，放在
+        // 它后面的注册永不执行——纠正被静默跳过，假的 failed 就成了永久结论。
+        // `catch` 与 `finally` 是同步连续的，注册的 `.then` 仍排在 `finally`
+        // 之后，语义完全等价。
+        //
+        // 刻意**不 await**：`executeJob` 必须如期返回，否则一个卡死任务的 handler
+        // 会把 `cron` 分支的续臂（`fireJob().then(scheduleNext)`）永久挂住。
+        this.watchLateSettlement(exec, job, trackedHandler, err);
+      }
     } finally {
       exec.finished_at = Date.now();
       // 执行记录以「最新任务态」的 user_id 落库（任务可能已被改归属）。
@@ -632,6 +698,66 @@ export class CronScheduler {
         }, 'removeJob(delete_after_run)');
       }
     }
+  }
+
+  /**
+   * 超时之后继续盯着 handler 的真实结算，按实际结果改判执行记录。
+   *
+   * 三条约束：
+   *   1. **不改并发占位**——`trackedHandler` 自己的 `.then` 已经在管 `releaseSlot`；
+   *      这里只改记录，重复释放会让 `runningCount` 变负、并发上限随即失效。
+   *   2. **成功时必须清掉 `error`**——前端执行历史无条件渲染 `entry.error`
+   *      （`schedules-shared-ui.tsx`），留着超时文案会让一条「已完成」记录下面
+   *      挂一段红字。失败时则换成「超时 + 真实错误」，比纯超时文案更有信息量。
+   *   3. **必须重新 publish `run_finished`**——客户端靠这个事件重拉历史；不发的话
+   *      界面会停在超时那一刻的 failed，直到用户手动刷新。
+   *
+   * 记录已被历史环形数组裁掉时也照常 upsert：数据真实性优先于「内存里有没有
+   * 这一条」，落库后下次查询即可看到。
+   */
+  private watchLateSettlement(
+    exec: CronExecutionRecord,
+    job: CronJobRecord,
+    trackedHandler: Promise<void>,
+    timeoutError: CronJobTimeoutError,
+  ): void {
+    const apply = (status: 'completed' | 'failed', failure: string | undefined): void => {
+      exec.status = status;
+      exec.finished_at = Date.now();
+      if (failure === undefined) {
+        delete exec.error;
+      } else {
+        exec.error = failure;
+      }
+      // 任务已在超时之后被删除（`delete_after_run` 的 `finally` 分支，或用户在
+      // 超时窗口里手动 DELETE）：`deleteCronJob` 已把它的执行历史一并清掉，此时
+      // 再 upsert 只会写出一条**查不到、也不会被裁剪**的孤儿行——
+      // `cron_job_executions` 只有 `user_id` 外键，没有 `job_id` 外键。
+      // 内存对象照常改判（它就是本次执行的真相），但不落库、不广播。
+      const latest = this.jobs.get(job.id);
+      if (!latest) return;
+
+      this.persistSafely(
+        () => this.persistence?.recordExecution(latest, exec),
+        'recordExecution(late-settlement)',
+      );
+      publishCronJobsChanged({ userId: latest.user_id, reason: 'run_finished', jobId: job.id });
+    };
+
+    // 尾部 `.catch` 是防御性的：`apply` 会调 `publishCronJobsChanged`（它已逐订阅者
+    // 隔离，但 catch 里仍会走 `logGatewayWarn`）。这里把 promise `void` 掉，若它
+    // 真的抛出就是一个进程级 unhandled rejection，兜一层成本为零。
+    void trackedHandler
+      .then(
+        () => apply('completed', undefined),
+        (error: unknown) =>
+          apply(
+            'failed',
+            `本次执行超过墙钟上限 ${formatCronDuration(timeoutError.timeoutMs)} 后才结束，` +
+              `且最终仍然失败：${cronHandlerErrorMessage(error)}`,
+          ),
+      )
+      .catch(() => undefined);
   }
 
   /**
@@ -735,6 +861,24 @@ export class CronScheduler {
   getExecutionHistory(jobId?: string): CronExecutionRecord[] {
     if (jobId) return this.executions.filter((e) => e.job_id === jobId);
     return [...this.executions];
+  }
+
+  /**
+   * 该任务当前是否**还有 handler 在跑**。
+   *
+   * 这是「运行中」的唯一真相，`toView` 的 `running` 字段必须用它——**不要**再扫
+   * 执行历史里有没有 `status === 'running'` 的记录：
+   *   1. 墙钟超时会把记录改成 `failed`，而 handler 仍在继续（见 `watchLateSettlement`），
+   *      那一刻扫记录得到的结论是「空闲」——界面会把「立即运行」重新变成可点，
+   *      用户点下去必然撞 `inFlightJobs` 拿到 409「上一次执行尚未结束」，前后矛盾；
+   *      上限提到 30 分钟后，这个假空闲窗口对长任务来说是**常态**而非边缘。
+   *   2. 执行历史 ring 是按条数裁剪的，记录被裁掉后同样会误判成「没在跑」。
+   *
+   * `inFlightJobs` 的写入只有 `beginFire`（加）与 `releaseSlot`（删），后者挂在
+   * handler 真实 settle 上，因此它精确表达「这一轮是否还在占着」。
+   */
+  isJobInFlight(id: string): boolean {
+    return this.inFlightJobs.has(id);
   }
 
   getJob(id: string): CronJobRecord | undefined {

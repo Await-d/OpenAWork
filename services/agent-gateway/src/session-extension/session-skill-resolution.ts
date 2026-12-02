@@ -94,6 +94,11 @@ export function resolveSessionSkillLayer(sessionId: string | null): SessionSkill
     return { sessionId: null, inheritance: DEFAULT_SESSION_EXTENSION_INHERITANCE, entries: [] };
   }
 
+  // 这里**不能**把 `ownerUserId` 传给 `listSessionSkills` 做 `user_id` 过滤。
+  // `readSessionOwnerUserId` 在「尚无设置行」时返回 `'-'`（资源身份编码用的哨兵，
+  // 不是真实用户 id），拿它去过滤会让 `user_id = '-'` 命中零行——没有设置行的会话
+  // 会**静默丢掉全部会话级技能**。真实身份过滤放在有 caller 身份的读路径上
+  // （路由 / 工具 / skill_mcp），它们用的是 JWT / 工具参数里的真实 userId。
   const records = listSessionSkills(sessionId);
   const inheritance = resolveSessionExtensionInheritance(sessionId);
   const ownerUserId = readSessionOwnerUserId(sessionId);

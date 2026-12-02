@@ -9,7 +9,10 @@
  */
 import { describe, expect, it } from 'vitest';
 import Fastify, { type FastifyInstance } from 'fastify';
-import { registerErrorHandler } from '../../infra/error-handler.js';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { registerErrorHandler, type SpaFallbackSink } from '../../infra/error-handler.js';
 import { ApiError } from '../../infra/error-response.js';
 
 interface LogEntry {
@@ -154,5 +157,98 @@ describe('registerErrorHandler', () => {
     expect(echoed.length).toBeLessThanOrEqual(200);
     expect(entries.some((entry) => entry.requestId === echoed)).toBe(true);
     await app.close();
+  });
+});
+
+/**
+ * SPA 兜底必须**按需读盘**，而不是持有启动时的字符串快照。
+ *
+ * 现场缺陷：前端重建后 `index.html` 引用的 asset 文件名（内容哈希）会变、旧文件随即被
+ * vite 清掉。若兜底仍用启动时读进内存的那份，**深链接刷新**（`/chat/:id`、`/settings`）
+ * 会返回一个引用已删除 asset 的 HTML —— 白屏；而访问根路径 `/` 正常（那条走
+ * `@fastify/static`，每次读盘）。「改了前端却只有部分入口生效」极难自查，
+ * 因此这条不变量必须由测试锁住。
+ */
+describe('registerErrorHandler — SPA 兜底按需读盘', () => {
+  const htmlNav = { accept: 'text/html,application/xhtml+xml' };
+
+  function buildAppWithSink(): { app: FastifyInstance; sink: SpaFallbackSink } {
+    const app = Fastify({ logger: false });
+    const sink = registerErrorHandler(app);
+    return { app, sink };
+  }
+
+  it('文件改写后不重建 app 也能返回最新内容（前端重建即生效）', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'openawork-spa-'));
+    const indexPath = join(dir, 'index.html');
+    writeFileSync(indexPath, '<html data-build="old"></html>', 'utf8');
+
+    const { app, sink } = buildAppWithSink();
+    sink.setSpaIndexHtmlFile(indexPath);
+
+    const first = await app.inject({ method: 'GET', url: '/chat/abc', headers: htmlNav });
+    expect(first.body).toContain('data-build="old"');
+
+    // 模拟重新构建：同一路径写入新内容（mtime 变化）。
+    writeFileSync(indexPath, '<html data-build="new"></html>', 'utf8');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    const second = await app.inject({ method: 'GET', url: '/chat/abc', headers: htmlNav });
+    expect(second.body).toContain('data-build="new"');
+
+    await app.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('文件暂时读不到时退回上一次成功缓存，深链接不会变成 404', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'openawork-spa-'));
+    const indexPath = join(dir, 'index.html');
+    writeFileSync(indexPath, '<html data-build="cached"></html>', 'utf8');
+
+    const { app, sink } = buildAppWithSink();
+    sink.setSpaIndexHtmlFile(indexPath);
+
+    // 先成功读一次，填充缓存。
+    await app.inject({ method: 'GET', url: '/settings', headers: htmlNav });
+
+    rmSync(indexPath, { force: true });
+
+    const response = await app.inject({ method: 'GET', url: '/settings', headers: htmlNav });
+    expect(response.statusCode).toBe(200);
+    expect(response.body).toContain('data-build="cached"');
+
+    await app.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('未设置文件时退回 setSpaIndexHtml 注入值（桌面端 sidecar 形态）', async () => {
+    const { app, sink } = buildAppWithSink();
+    sink.setSpaIndexHtml('<html data-build="injected"></html>');
+
+    const response = await app.inject({ method: 'GET', url: '/chat/abc', headers: htmlNav });
+    expect(response.statusCode).toBe(200);
+    expect(response.body).toContain('data-build="injected"');
+
+    await app.close();
+  });
+
+  it('API 请求（不接受 HTML）仍走 JSON 404，不被 SPA 兜底吞掉', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'openawork-spa-'));
+    const indexPath = join(dir, 'index.html');
+    writeFileSync(indexPath, '<html></html>', 'utf8');
+
+    const { app, sink } = buildAppWithSink();
+    sink.setSpaIndexHtmlFile(indexPath);
+
+    const response = await app.inject({
+      method: 'GET',
+      url: '/api/unknown',
+      headers: { accept: 'application/json' },
+    });
+    expect(response.statusCode).toBe(404);
+    expect(response.json()).toMatchObject({ statusCode: 404, error: 'Not Found' });
+
+    await app.close();
+    rmSync(dir, { recursive: true, force: true });
   });
 });

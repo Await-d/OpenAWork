@@ -45,6 +45,10 @@ import {
   executionVerificationCoverage,
 } from '../capability/execution-verification.js';
 import { inputImageContentSchema } from '../../message/input-image-content.js';
+import {
+  PM1_EXECUTOR_ROLE_INSTRUCTION,
+  PM1_REVIEWER_ROLE_INSTRUCTION,
+} from './role-instructions.js';
 
 /**
  * 创建一个 task runner，根据 toRoleLayer 分发。
@@ -117,35 +121,7 @@ async function runExecutionLayer(input: Parameters<HandoffTaskRunner>[0]): Promi
   // 构建 user message：把任务描述作为用户输入发给 session
   // 合并角色指令和完成协议，去除重复项（roleInstruction 的 1/2/5 与 completionProtocol 重叠）
   const roleInstruction =
-    role === 'reviewer'
-      ? [
-          '你是代码审查员（Reviewer）。请对以下任务的实施结果进行代码评审。',
-          '',
-          '**完成协议——必须遵守**：',
-          '1. 先直接读代码/查证据，不要只口头计划。禁止在第一轮就回复 end_turn。',
-          '2. 必须先调用工具读取相关代码文件；如果代码不存在，明确标记"无法评审"。',
-          '3. 结束前必须调用 submit_review 提交结果；优先使用结构化字段：',
-          '   - verdict: pass | fail',
-          '   - items: [{ id, status: pass|fail, reason?, fileRefs? }]',
-          '   - 如果无法完整填写，至少提供 overallReason 或 content 的简要结论，系统会交给校验层检查。',
-          '4. 只 mark_completed 或只写文字不算完成；hard 模式下缺少 submit_review 会 protocol-failure。',
-          '5. 使用工具时必须传入完整参数，不允许空参数调用。',
-        ].join('\n')
-      : [
-          '你是实施工程师（Executor）。请根据以下任务描述完成具体的代码实现或文档编写。',
-          '',
-          '**完成协议——必须遵守**：',
-          '1. 第一轮必须调用工具——先读取相关文件，再写入/修改文件。禁止在第一轮就回复 end_turn。',
-          '2. 使用 write/submit_patch/edit 产出实际文件；不要只回复文字描述。',
-          '3. 结束前必须调用 submit_execution_result 提交结果；优先使用结构化字段：',
-          '   - taskId / status / changedFiles',
-          '   - checklist: [{ id, status: pass|fail|blocked, evidence, verificationRefs?: [{terminalId, command}] }]',
-          '   - summary / verification；仅摘要不能完成，至少提供一项当前任务实际检查凭证。bash用返回的terminalId和完整command；派发为docs的任务可引用本轮read的toolCallId和path（成功且未截断），不必执行shell。后台须真正退出0。verified仅代表执行事实由服务器核验，不能自填；不能以echo冒充测试。',
-          '   - 如果无法完整填写，至少提供 summary 或 content 的简要总结，系统会从当前任务归一化后交给校验层检查。',
-          '4.【自验证】checklist 覆盖任务验收条件；未覆盖标 fail/blocked，不要假 pass。',
-          '5. 只 mark_completed 或只写文字不算完成；hard 模式下缺少 submit_execution_result 会 protocol-failure。',
-          '6. 使用工具时必须传入完整参数，不允许空参数调用。',
-        ].join('\n');
+    role === 'reviewer' ? PM1_REVIEWER_ROLE_INSTRUCTION : PM1_EXECUTOR_ROLE_INSTRUCTION;
 
   const userMessage = [
     roleInstruction,

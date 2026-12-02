@@ -11,6 +11,7 @@
  */
 
 import type { ToolsetCategory } from '../capability/dispatch-package.js';
+import { WORKFLOW_ROLE_PROMPTS } from './role-prompts.js';
 
 export interface RoleAdapterResolution {
   /** agent 实现标识（对应 agent-catalog 中的 id） */
@@ -49,7 +50,7 @@ const receptionAdapter: TeamRoleAdapter = {
   displayName: '接待（默认）',
   resolve: (_ctx) => ({
     agentImplKey: 'interaction-agent',
-    promptSuffix: '你是接待 Agent。把用户的自然语言意图改写为可执行的需求语言。',
+    promptSuffix: WORKFLOW_ROLE_PROMPTS.reception,
     defaultToolsets: ['read', 'web'],
     recommendedProvider: null,
     recommendedModel: null,
@@ -61,7 +62,7 @@ const pm1Adapter: TeamRoleAdapter = {
   displayName: '任务规划 PM1（默认）',
   resolve: (_ctx) => ({
     agentImplKey: 'planner',
-    promptSuffix: '你是 PM1 任务规划师。根据意图生成 spec → plan → tasks 产物链。',
+    promptSuffix: WORKFLOW_ROLE_PROMPTS.pm1,
     defaultToolsets: ['read', 'web', 'lsp'],
     recommendedProvider: null,
     recommendedModel: null,
@@ -73,7 +74,7 @@ const pm2Adapter: TeamRoleAdapter = {
   displayName: '开发管控 PM2（默认）',
   resolve: (_ctx) => ({
     agentImplKey: 'team-leader',
-    promptSuffix: '你是 PM2 开发管控主管。解析 tasks 并拆分为 dispatch_packages 派发给执行层。',
+    promptSuffix: WORKFLOW_ROLE_PROMPTS.pm2,
     defaultToolsets: ['read', 'lsp'],
     recommendedProvider: null,
     recommendedModel: null,
@@ -85,7 +86,7 @@ const executorAdapter: TeamRoleAdapter = {
   displayName: '执行（默认）',
   resolve: (_ctx) => ({
     agentImplKey: 'executor',
-    promptSuffix: '你是执行 Agent。在明确任务下做出可工作的代码/文档/配置。',
+    promptSuffix: WORKFLOW_ROLE_PROMPTS.executor,
     defaultToolsets: ['read', 'write', 'shell', 'lsp', 'test', 'desktop'],
     recommendedProvider: null,
     recommendedModel: null,
@@ -97,7 +98,7 @@ const reviewerAdapter: TeamRoleAdapter = {
   displayName: '评审（默认）',
   resolve: (_ctx) => ({
     agentImplKey: 'reviewer',
-    promptSuffix: '你是评审 Agent。对照验收标准和宪法检查产物质量。',
+    promptSuffix: WORKFLOW_ROLE_PROMPTS.reviewer,
     defaultToolsets: ['read', 'lsp', 'review'],
     recommendedProvider: null,
     recommendedModel: null,

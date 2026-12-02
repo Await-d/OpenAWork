@@ -218,6 +218,42 @@ export function countMessages(input: { sessionId: string; userId: string }): num
   return row?.cnt ?? 0;
 }
 
+/**
+ * 批量取多个会话的消息条数（一次 `GROUP BY`，按绑定参数上限分片）。
+ *
+ * 为什么要批量：`/recovery` 的 children 预览要为**每个子会话**带回条数，而
+ * 一个会话树上可能有几十个子会话。逐个 `countMessages` 就是几十次 COUNT；
+ * 在 message_v2 上百万行的库上，单次 COUNT 虽走索引但仍要扫该会话的全部索引项。
+ * 缺失的 sessionId 不出现在返回 Map 里（等价于 0）。
+ */
+export function countMessagesBySessionIds(input: {
+  sessionIds: readonly string[];
+  userId: string;
+}): Map<string, number> {
+  const counts = new Map<string, number>();
+  if (input.sessionIds.length === 0) {
+    return counts;
+  }
+  // `fixedParamCount: 1` 不可省：SQL 里 `user_id = ?` 也占一个绑定参数，按默认 0
+  // 分片会在 ids = 900 时拼出 901 个，越过 `MAX_SQLITE_BIND_PARAMS`（900）这条
+  // 项目自定的保守上限——bun:sqlite 的实际上限是 32766，所以本地跑不出问题，
+  // 但该上限存在的理由就是「跨 Bun / node:sqlite 变体保持可用」，越界等于把
+  // 隐患留给运行时。回归：`__tests__/message/count-messages-by-session-ids.test.ts`。
+  for (const batch of chunkSqliteBindValues([...input.sessionIds], 1)) {
+    const placeholders = buildSqlitePlaceholders(batch.length, ', ');
+    const rows = sqliteAll<{ cnt: number; session_id: string }>(
+      `SELECT session_id, COUNT(*) AS cnt FROM message_v2
+       WHERE user_id = ? AND session_id IN (${placeholders})
+       GROUP BY session_id`,
+      [input.userId, ...batch],
+    );
+    for (const row of rows) {
+      counts.set(row.session_id, row.cnt);
+    }
+  }
+  return counts;
+}
+
 export function countUserMessages(input: { sessionId: string; userId: string }): number {
   const row = sqliteGet<{ cnt: number }>(
     `SELECT COUNT(*) AS cnt FROM message_v2 WHERE session_id = ? AND user_id = ? AND role = 'user'`,

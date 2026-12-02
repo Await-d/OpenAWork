@@ -267,3 +267,58 @@ describe('会话 MCP 层', () => {
     expect(persisted?.value).toContain('user.example');
   });
 });
+
+/**
+ * 纵深防御：读路径的 `user_id` 过滤。
+ *
+ * 今天 `sessions.id` 是全局唯一 UUID，不传 `ownerUserId` 也读不到别人的行；这层过滤
+ * 是给「将来出现跨用户传 session_id 的路径」留的闸门（渠道 webhook / 分享会话 /
+ * 跨用户挂载）。三条断言锁住语义：传错身份读不到、不传保持旧行为、模型侧解析
+ * （`getConfiguredMcpServersForSession`）自己解析真实 owner 因而始终正确。
+ */
+describe('会话 MCP 读路径的 user_id 纵深防御', () => {
+  const OTHER_USER = 'u-mcp-layer-other';
+  const GUARDED_REF = 'mcp:session:guarded';
+
+  beforeEach(() => {
+    db.sqliteRun("INSERT OR IGNORE INTO users (id, email, password_hash) VALUES (?, ?, 'x')", [
+      OTHER_USER,
+      `${OTHER_USER}@example.com`,
+    ]);
+    store.upsertSessionMcpServer({
+      sessionId: SESSION_A,
+      ownerUserId: USER,
+      resourceRef: GUARDED_REF,
+      displayId: 'guarded',
+      config: {
+        id: 'guarded',
+        name: 'guarded',
+        transport: 'sse',
+        url: 'https://guarded.example/mcp',
+      },
+      expectedRevision: 0,
+    });
+  });
+
+  it('传错 ownerUserId 时读不到条目，传对时读得到', () => {
+    expect(store.listSessionMcpServers(SESSION_A, USER).map((row) => row.resourceRef)).toEqual([
+      GUARDED_REF,
+    ]);
+    expect(store.listSessionMcpServers(SESSION_A, OTHER_USER)).toEqual([]);
+    expect(store.getSessionMcpServer(SESSION_A, GUARDED_REF, USER)?.displayId).toBe('guarded');
+    expect(store.getSessionMcpServer(SESSION_A, GUARDED_REF, OTHER_USER)).toBeUndefined();
+  });
+
+  it('不传 ownerUserId 时保持旧行为（会话 id 唯一即足够）', () => {
+    expect(store.listSessionMcpServers(SESSION_A)).toHaveLength(1);
+    expect(store.getSessionMcpServer(SESSION_A, GUARDED_REF)).toBeDefined();
+  });
+
+  it('resolveSessionMcpLayer 透传 ownerUserId，模型侧解析不受影响', () => {
+    expect(layer.resolveSessionMcpLayer(SESSION_A, OTHER_USER).servers).toEqual([]);
+    expect(layer.resolveSessionMcpLayer(SESSION_A, USER).servers).toHaveLength(1);
+    // 模型侧入口自己解析真实 owner，因此本会话始终能看到该条目，别的会话看不到。
+    expect(idsForSession(SESSION_A)).toContain('guarded');
+    expect(idsForSession(SESSION_B)).not.toContain('guarded');
+  });
+});

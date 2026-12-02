@@ -94,7 +94,16 @@ export type CodegraphFreshness = {
   readonly workspaceRoot: string;
   readonly indexedAt?: number;
   readonly status: CodegraphFreshnessStatus;
+  /**
+   * stale 文件的**前 N 条样本**（`CODEGRAPH_STALE_FILES_MAX`），不是全集。
+   * 真实总数看 `staleFileCount`；`staleFiles.length < staleFileCount` 即表示被截断。
+   */
   readonly staleFiles: readonly string[];
+  /**
+   * stale 文件真实总数。必须与 `staleFiles` 分开表达——stale 标记会随每次编辑累积，
+   * 大仓库上可达数千条；把全集塞进每次响应就是几百 KB 的上下文炸弹。
+   */
+  readonly staleFileCount: number;
   readonly degradedReason?: string;
 };
 

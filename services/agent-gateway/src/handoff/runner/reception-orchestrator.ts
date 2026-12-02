@@ -72,7 +72,7 @@ import {
   prependAuxiliaryTeamInstructionPrefix,
 } from '../../team/team-auxiliary-instruction-stack.js';
 
-const INTERACTION_AGENT_PROMPT_TEMPLATE = (
+export const INTERACTION_AGENT_PROMPT_TEMPLATE = (
   intent: string,
   contextBlock: string,
 ) => `你是一个团队协作交互代理（interaction-agent）。你的任务是将用户的自然语言意图改写为结构化的团队任务指令。

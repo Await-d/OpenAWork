@@ -273,7 +273,7 @@ function buildContextBlock(context: RouteLlmContext | null): string {
   return `当前有 ${context.incompleteTaskCount} 个未完成任务：\n${context.previousTaskSummary}`;
 }
 
-const ROUTER_CLASSIFICATION_PROMPT = `你是一个意图路由分类器。你需要根据用户输入**以及历史任务上下文**判断应该走哪条路径。
+export const ROUTER_CLASSIFICATION_SYSTEM_PROMPT = `你是一个意图路由分类器。你需要根据用户输入**以及历史任务上下文**判断应该走哪条路径。
 
 分类规则：
 - RESUME：用户想继续、接着、恢复上次未完成的任务。判断依据不只是"继续"等关键词，而是结合用户输入和历史任务上下文综合判断。例如：历史有未完成任务 + 用户说"上次的那个弄完它"、"还有没搞定的继续吧"、"接着来" → RESUME。但如果历史有未完成任务 + 用户提出了一个全新的、与上次任务无关的需求 → ORCHESTRATE。如果用户输入明确指向"继续做上次的事"但历史没有未完成任务 → ORCHESTRATE（当作新需求处理）。
@@ -359,7 +359,7 @@ export async function routeByLlm(
   const timeout = setTimeout(() => controller.abort(), 8000);
   try {
     const contextBlock = buildContextBlock(context ?? null);
-    const fullPrompt = `${ROUTER_CLASSIFICATION_PROMPT}\n\n历史任务上下文：\n${contextBlock}\n\n用户输入：${userIntent}`;
+    const fullPrompt = `${ROUTER_CLASSIFICATION_SYSTEM_PROMPT}\n\n历史任务上下文：\n${contextBlock}\n\n用户输入：${userIntent}`;
     const output = await Promise.race([
       callLlm(fullPrompt, controller.signal),
       new Promise<never>((_, reject) => {

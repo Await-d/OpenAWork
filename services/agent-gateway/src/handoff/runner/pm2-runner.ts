@@ -123,17 +123,7 @@ interface PlanningReadinessResult {
 
 // ─── Constitution Check 硬门禁 ──────────────────────────────────────────────
 
-interface ConstitutionHardCheckResult {
-  pass: boolean;
-  violations: string[];
-}
-
-async function runConstitutionHardCheck(input: {
-  planContent: string;
-  constitutionBody: string;
-  callLlm: (system: string, user: string) => Promise<string>;
-}): Promise<ConstitutionHardCheckResult> {
-  const systemPrompt = `你是 Constitution Check 硬门禁。你的任务是逐条检查实施计划是否违反团队宪法。
+export const CONSTITUTION_CHECK_SYSTEM_PROMPT = `你是 Constitution Check 硬门禁。你的任务是逐条检查实施计划是否违反团队宪法。
 
 规则：
 - 如果计划中有任何条目**字面违反**宪法中的"不接受"/"禁止"条款，输出 VIOLATION: [具体违反内容]
@@ -147,9 +137,22 @@ PASS
 VIOLATION: [违反描述1]
 VIOLATION: [违反描述2]`;
 
+export const PM2_PLAN_FIX_SYSTEM_PROMPT =
+  '你是 PM2 管控层。请根据 Constitution Check 的违反项修正 plan，确保修正后能通过检查。';
+
+interface ConstitutionHardCheckResult {
+  pass: boolean;
+  violations: string[];
+}
+
+async function runConstitutionHardCheck(input: {
+  planContent: string;
+  constitutionBody: string;
+  callLlm: (system: string, user: string) => Promise<string>;
+}): Promise<ConstitutionHardCheckResult> {
   const userMessage = `<constitution>\n${input.constitutionBody}\n</constitution>\n\n<plan>\n${input.planContent}\n</plan>`;
 
-  const result = await input.callLlm(systemPrompt, userMessage);
+  const result = await input.callLlm(CONSTITUTION_CHECK_SYSTEM_PROMPT, userMessage);
   const lines = result
     .split('\n')
     .map((l) => l.trim())
@@ -635,10 +638,7 @@ export function createPm2Runner(): HandoffTaskRunner {
               // 避免"宪法违反"直接退回 PM1 导致整个链路重来（耗时长、用户体验差）。
               try {
                 const fixPrompt = `以下 plan 未通过 Constitution Check，请修正违反项后重新输出完整的 plan。\n\n违反项：\n${checkResult.violations.map((v) => `- ${v}`).join('\n')}\n\n宪法内容：\n${constitution.body}\n\n原始 plan：\n${planContent}\n\n请输出修正后的完整 plan（保持原有格式和章节结构，只修正违反项）：`;
-                const fixedPlan = await callLlm(
-                  '你是 PM2 管控层。请根据 Constitution Check 的违反项修正 plan，确保修正后能通过检查。',
-                  fixPrompt,
-                );
+                const fixedPlan = await callLlm(PM2_PLAN_FIX_SYSTEM_PROMPT, fixPrompt);
                 // 重新 check
                 checkResult = await runConstitutionHardCheck({
                   planContent: fixedPlan,

@@ -14,6 +14,7 @@ import {
   type TeamWorkflow,
 } from './workflow-template-schema.js';
 import { BUILTIN_WORKFLOWS } from './workflow-builtin-packs.js';
+import { WORKFLOW_ROLE_PROMPTS } from './role-prompts.js';
 
 // ─── T-02: 模板分发 ────────────────────────────────────────────────────────
 
@@ -100,7 +101,7 @@ const receptionAdapter: TeamRoleAdapter = {
   resolve: () => ({
     agentImplKey: 'interaction-agent',
     provider: null,
-    promptSuffix: '你是接待层，负责把用户意图改写为结构化需求。',
+    promptSuffix: WORKFLOW_ROLE_PROMPTS.reception,
     toolsets: ['read', 'web'],
   }),
 };
@@ -110,7 +111,7 @@ const pm1Adapter: TeamRoleAdapter = {
   resolve: () => ({
     agentImplKey: 'planner',
     provider: null,
-    promptSuffix: '你是 PM1 规划层，负责生成 spec/plan/tasks 产物链。',
+    promptSuffix: WORKFLOW_ROLE_PROMPTS.pm1,
     toolsets: ['read', 'write'],
   }),
 };
@@ -120,7 +121,7 @@ const pm2Adapter: TeamRoleAdapter = {
   resolve: () => ({
     agentImplKey: 'team-leader',
     provider: null,
-    promptSuffix: '你是 PM2 管控层，负责拆分任务并派发给执行团队。',
+    promptSuffix: WORKFLOW_ROLE_PROMPTS.pm2,
     toolsets: ['read', 'write', 'shell'],
   }),
 };
@@ -130,7 +131,7 @@ const executorAdapter: TeamRoleAdapter = {
   resolve: () => ({
     agentImplKey: 'executor',
     provider: null,
-    promptSuffix: '你是执行层，负责按任务要求产出可工作的代码/文档。',
+    promptSuffix: WORKFLOW_ROLE_PROMPTS.executor,
     toolsets: ['read', 'write', 'shell', 'lsp', 'test', 'desktop'],
   }),
 };
@@ -140,7 +141,7 @@ const reviewerAdapter: TeamRoleAdapter = {
   resolve: () => ({
     agentImplKey: 'reviewer',
     provider: null,
-    promptSuffix: '你是评审层，负责检查产物质量和宪法合规。',
+    promptSuffix: WORKFLOW_ROLE_PROMPTS.reviewer,
     toolsets: ['read', 'lsp', 'review'],
   }),
 };

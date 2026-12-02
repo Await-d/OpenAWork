@@ -2,6 +2,11 @@ import type { SubagentNoticeState } from '@openAwork/shared';
 import { sqliteGet } from '../infra/db.js';
 import { injectSyntheticSessionMessage } from '../message/synthetic-message-injection.js';
 import { getAnyInFlightStreamRequestForSession } from '../routes/stream-cancellation.js';
+import {
+  clearChildCancelledByStop,
+  isChildCancelledByStop,
+  isSessionStoppedByUser,
+} from '../session/session-stop-state.js';
 import { toSubagentWireState } from './delegated-task-display.js';
 import { completeBackground } from './task-job.js';
 import { tryConsumeWakeBudget } from './task-wake-budget.js';
@@ -26,7 +31,13 @@ import { tryConsumeWakeBudget } from './task-wake-budget.js';
  */
 
 export type TaskJobWakeDeferReason =
-  'budget-exhausted' | 'busy' | 'parent-paused' | 'resume-false' | 'wake-failed';
+  | 'budget-exhausted'
+  | 'busy'
+  | 'parent-paused'
+  | 'parent-stopped-by-user'
+  | 'recovery-sweep'
+  | 'resume-false'
+  | 'wake-failed';
 
 export type TaskJobWakeDecision =
   { action: 'wake' } | { action: 'defer'; reason: TaskJobWakeDeferReason };
@@ -36,6 +47,7 @@ export type TaskJobWakeDecision =
  *
  * 规则对齐上游（`session.ts` 的 `resume` 布尔 + `restart.ts` 的挂起父会话处理）：
  *   - 调用方显式 `resume: false` → 只入库
+ *   - 父会话已被用户停止 → 只入库（否则用户刚停下就被拉起来继续跑）
  *   - 父会话已有在飞请求 → 忙（延后）
  *   - 父会话处于 running / paused → 延后
  *   - 其余 → 唤醒
@@ -43,10 +55,15 @@ export type TaskJobWakeDecision =
 export function resolveTaskJobWakeDecision(facts: {
   hasInFlightStream: boolean;
   parentStateStatus: string | null;
+  /** 用户主动停止过该父会话且尚未重新发言（见 `session-stop-state`）。 */
+  parentStoppedByUser?: boolean;
   resume?: boolean;
 }): TaskJobWakeDecision {
   if (facts.resume === false) {
     return { action: 'defer', reason: 'resume-false' };
+  }
+  if (facts.parentStoppedByUser === true) {
+    return { action: 'defer', reason: 'parent-stopped-by-user' };
   }
   if (facts.hasInFlightStream) {
     return { action: 'defer', reason: 'busy' };
@@ -135,6 +152,14 @@ export interface TaskJobDeliveryInput {
   parentSessionId: string;
   /** 是否允许唤醒；`false` 表示只入库（对齐上游 `resume: false`）。 */
   resume?: boolean;
+  /**
+   * 只入库、不唤醒，且**不清理**持久化记录：把唤醒交给调用方集中处理。
+   *
+   * 供重启恢复扫描使用（对齐 opencode `restart.ts` 的 `wakes` 集合 +
+   * `Effect.addFinalizer`）：扫描期间逐条入库，扫描结束后对每个父会话只唤醒一次，
+   * 避免「扫描到一半某个子会话结算又去唤醒父会话」把预算与次序绕开。
+   */
+  deferWake?: boolean;
   state: SubagentNoticeState;
   /** 通知正文；必须非空，否则读取侧会过滤掉该消息。 */
   text: string;
@@ -162,6 +187,16 @@ export async function deliverTaskCompletion(
     return { created: false, messageId: input.notificationId, wake: 'parent-missing' };
   }
 
+  // 停止级联超时后被父会话判为取消的子会话：即使它自己跑完了，也按 `cancelled` 结算。
+  // 否则模型会把「父会话已停止期间跑完的结果」当成一份完整结论（对齐 opencode 的
+  // `interrupted` → `status: "cancelled"`）。降级后同样不唤醒。
+  const downgradedByStop = isChildCancelledByStop({
+    childSessionId: input.childSessionId,
+    userId: input.userId,
+  });
+  const effectiveState: SubagentNoticeState = downgradedByStop ? 'cancelled' : input.state;
+  const effectiveResume = effectiveState === 'cancelled' ? false : input.resume;
+
   const injected = injectSyntheticSessionMessage({
     sessionId: input.parentSessionId,
     userId: input.userId,
@@ -169,7 +204,7 @@ export async function deliverTaskCompletion(
     text: formatSubagentNoticeText({
       childSessionId: input.childSessionId,
       ...(input.description ? { description: input.description } : {}),
-      state: input.state,
+      state: effectiveState,
       text: input.text,
     }),
     ...(input.description ? { description: input.description } : {}),
@@ -177,9 +212,13 @@ export async function deliverTaskCompletion(
       source: 'subagent',
       childID: input.childSessionId,
       agent: input.agent,
-      state: input.state,
+      state: effectiveState,
     },
   });
+  // 降级只作用于这一次投递，通知已入库后即可释放标记（避免集合无界增长）。
+  if (downgradedByStop) {
+    clearChildCancelledByStop({ childSessionId: input.childSessionId, userId: input.userId });
+  }
 
   const decision = resolveTaskJobWakeDecision({
     hasInFlightStream: Boolean(
@@ -189,7 +228,11 @@ export async function deliverTaskCompletion(
       }),
     ),
     parentStateStatus: parent.state_status,
-    ...(input.resume !== undefined ? { resume: input.resume } : {}),
+    parentStoppedByUser: isSessionStoppedByUser({
+      sessionId: input.parentSessionId,
+      userId: input.userId,
+    }),
+    ...(effectiveResume !== undefined ? { resume: effectiveResume } : {}),
   });
 
   if (decision.action === 'defer') {
@@ -203,6 +246,19 @@ export async function deliverTaskCompletion(
       deferReason: decision.reason,
       messageId: injected.messageId,
       wake: decision.reason === 'resume-false' ? 'skipped' : 'deferred',
+    };
+  }
+
+  // 恢复扫描的集中唤醒：通知已入库，但**不**在此处唤醒、也**不**清理持久化记录——
+  // 唤醒由扫描方在全部记录处理完后统一发起（对齐 opencode `restart.ts` 的
+  // `wakes` 集合 + `Effect.addFinalizer`），否则扫描到一半某个子会话结算
+  // 会插进来唤醒父会话，把预算与次序绕开。
+  if (input.deferWake === true) {
+    return {
+      created: injected.created,
+      deferReason: 'recovery-sweep',
+      messageId: injected.messageId,
+      wake: 'deferred',
     };
   }
 

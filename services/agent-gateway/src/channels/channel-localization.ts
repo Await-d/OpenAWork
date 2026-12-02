@@ -479,6 +479,31 @@ export function buildAlreadyCompactMessage(language: ChannelReplyLanguage): stri
       ]);
 }
 
+/**
+ * 会话正忙（有在途回合 / 另一次压缩）时拒绝压缩的提示。
+ *
+ * 压缩读的是消息快照，与回合并发必然互相覆盖（压缩的 `tailStartMessageId` 基于开始时的
+ * 旧快照，而新一轮已经在写消息），所以这里**拒绝**而不是排队等待。
+ */
+export function buildSessionBusyMessage(language: ChannelReplyLanguage): string {
+  return isEnglishChannelReplyLanguage(language)
+    ? buildMessagePanel('Context compression', [
+        {
+          heading: 'Result',
+          items: [
+            '- Status: `session busy`',
+            '- Note: this conversation is still running. Please try again once the current turn finishes.',
+          ],
+        },
+      ])
+    : buildMessagePanel('上下文压缩', [
+        {
+          heading: '结果',
+          items: ['- 状态：`会话正忙`', '- 说明：当前会话仍在执行，请等这一轮结束后再压缩。'],
+        },
+      ]);
+}
+
 export function buildContextCompressedMessage(
   language: ChannelReplyLanguage,
   compactedCount: number,

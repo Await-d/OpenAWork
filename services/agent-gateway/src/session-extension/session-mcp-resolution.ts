@@ -26,7 +26,10 @@ export interface SessionMcpLayer {
   readonly servers: readonly SessionMcpServerRecord[];
 }
 
-export function resolveSessionMcpLayer(sessionId: string | null): SessionMcpLayer {
+export function resolveSessionMcpLayer(
+  sessionId: string | null,
+  ownerUserId?: string,
+): SessionMcpLayer {
   if (!sessionId) {
     return {
       sessionId: null,
@@ -37,7 +40,8 @@ export function resolveSessionMcpLayer(sessionId: string | null): SessionMcpLaye
   return {
     sessionId,
     inheritance: resolveSessionExtensionInheritance(sessionId),
-    servers: listSessionMcpServers(sessionId),
+    // `ownerUserId` 透传给存储层做纵深防御过滤；调用方手里有 caller 身份时应传。
+    servers: listSessionMcpServers(sessionId, ownerUserId),
   };
 }
 

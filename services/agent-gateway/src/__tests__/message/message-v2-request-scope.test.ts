@@ -421,6 +421,7 @@ describe('读路径对残缺 tokens 的容错', () => {
       cacheWriteTokens: 5,
       totalTokens: 165,
     });
+    expect(message?.providerUsage?.source).toBeUndefined();
   });
 });
 

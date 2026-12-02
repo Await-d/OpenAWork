@@ -1,7 +1,11 @@
 /** 超时报告不等于实际取消：底层 handler 结束前必须保留并发与同任务隔离。 */
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { CronScheduler } from '../../cron/scheduler.js';
+import {
+  CronScheduler,
+  formatCronDuration,
+  type CronSchedulerPersistence,
+} from '../../cron/scheduler.js';
 import type { CronJobRecord } from '../../cron/types.js';
 
 function cronJob(overrides: Partial<CronJobRecord> = {}): CronJobRecord {
@@ -74,6 +78,11 @@ describe('CronScheduler handler 墙钟超时', () => {
       const failed = history.at(-1);
       expect(failed?.status).toBe('failed');
       expect(failed?.error ?? '').toContain('timed out after 5000ms');
+      // 文案必须自带任务身份与人类可读上限：历史里只有 uuid + 原始毫秒时，用户
+      // 既分不清是哪个任务，也看不出这个上限有多紧。
+      expect(failed?.error ?? '').toContain('one-shot');
+      expect(failed?.error ?? '').toContain('超过墙钟上限 5 秒');
+      expect(failed?.error ?? '').toContain('仍在后台继续运行');
 
       expect(scheduler.startJobNow('hang-job')).toEqual({ started: false, reason: 'in-flight' });
       scheduler.addJob(cronJob({ id: 'next-job', schedule_at: Date.now() + 1_000 }));
@@ -84,8 +93,18 @@ describe('CronScheduler handler 墙钟超时', () => {
 
       hung.settle?.();
       await vi.advanceTimersByTimeAsync(0);
-      expect(failed?.status).toBe('failed');
-      expect(failed?.error).toContain('timed out after 5000ms');
+      // 迟到结算必须按**真实结果**改判同一条记录：超时只是「不再等」，不是
+      // 「任务已经失败」。实测代价——4 次 Team 任务全部撞上限记 failed，而每次
+      // 的完整简报都已落进执行会话。
+      if (settlement === 'resolve') {
+        expect(failed?.status).toBe('completed');
+        // 完成时必须清掉超时文案：执行历史行无条件渲染 `entry.error`。
+        expect(failed?.error).toBeUndefined();
+      } else {
+        expect(failed?.status).toBe('failed');
+        expect(failed?.error).toContain('超过墙钟上限 5 秒');
+        expect(failed?.error).toContain('late failure');
+      }
       expect(await scheduler.runJobNow('next-job')).toMatchObject({ started: true });
       expect(await scheduler.runJobNow('hang-job')).toMatchObject({ started: true });
       expect(handler).toHaveBeenCalledTimes(3);
@@ -219,5 +238,139 @@ describe('CronScheduler handler 墙钟超时', () => {
 
     hung.resolve?.();
     scheduler.removeJob('no-timeout-job');
+  });
+});
+
+describe('formatCronDuration', () => {
+  it.each([
+    [5_000, '5 秒'],
+    [596_000, '9 分 56 秒'],
+    [600_000, '10 分钟'],
+    [1_800_000, '30 分钟'],
+    [5_400_000, '1 小时 30 分钟'],
+    [3_600_000, '1 小时'],
+    [0, '0 秒'],
+    [-1, '0 秒'],
+    [Number.NaN, '0 秒'],
+  ])('%s ms → %s', (ms, expected) => {
+    expect(formatCronDuration(ms)).toBe(expected);
+  });
+});
+
+/**
+ * 迟到结算的**持久化**行为。
+ *
+ * 上面那组用例用的调度器没有 `persistence`，所以 `recordExecution(late-settlement)`
+ * 这条生产环境必走的路径在这里是零覆盖。这里用一个记录型假持久化补齐，重点锁住
+ * 两件事：改判必须落到**同一个 executionId**、任务已被删除时**不得**落库。
+ */
+describe('CronScheduler 迟到结算的持久化', () => {
+  interface RecordedWrite {
+    readonly kind: 'upsertJob' | 'deleteJob' | 'recordExecution';
+    readonly id?: string;
+    readonly status?: string;
+    readonly error?: string;
+  }
+
+  function fakePersistence(): { writes: RecordedWrite[]; persistence: CronSchedulerPersistence } {
+    const writes: RecordedWrite[] = [];
+    const persistence: CronSchedulerPersistence = {
+      upsertJob: (job) => writes.push({ kind: 'upsertJob', id: job.id }),
+      deleteJob: (id) => writes.push({ kind: 'deleteJob', id }),
+      // 必须**快照当次的值**：`exec` 是同一个对象引用，后续改判会就地 mutate，
+      // 记录引用等于把所有历史写入都读成最后一次的状态。
+      recordExecution: (_job, exec) =>
+        writes.push({
+          kind: 'recordExecution',
+          id: exec.id,
+          status: exec.status,
+          ...(exec.error === undefined ? {} : { error: exec.error }),
+        }),
+    };
+    return { writes, persistence };
+  }
+
+  const executions = (writes: readonly RecordedWrite[]): RecordedWrite[] =>
+    writes.filter((entry) => entry.kind === 'recordExecution');
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it('超时后 handler 迟到成功：同一 executionId 改判 completed 且 error 清空', async () => {
+    vi.useFakeTimers({ now: new Date('2026-01-01T00:00:00Z') });
+    const { writes, persistence } = fakePersistence();
+    const hung: { resolve: (() => void) | null } = { resolve: null };
+    const scheduler = new CronScheduler(
+      () =>
+        new Promise<void>((resolve) => {
+          hung.resolve = resolve;
+        }),
+      3,
+      5_000,
+      undefined,
+      persistence,
+    );
+    scheduler.addJob(cronJob({ id: 'late-ok', enabled: false }));
+    expect(scheduler.startJobNow('late-ok')).toMatchObject({ started: true });
+
+    await vi.advanceTimersByTimeAsync(5_000);
+    // 超时那一刻：记录是 failed，但 handler 仍在跑 —— `isJobInFlight` 必须为 true，
+    // 否则 `GET /cron/jobs` 会报「空闲」，前端把「立即运行」重新变成可点。
+    expect(scheduler.getExecutionHistory('late-ok').at(-1)?.status).toBe('failed');
+    expect(scheduler.isJobInFlight('late-ok')).toBe(true);
+    const timeoutWrite = executions(writes).at(-1);
+    expect(timeoutWrite?.status).toBe('failed');
+
+    hung.resolve?.();
+    await vi.advanceTimersByTimeAsync(0);
+
+    const lateWrite = executions(writes).at(-1);
+    expect(lateWrite?.status).toBe('completed');
+    expect(lateWrite?.error).toBeUndefined();
+    // **同一个** executionId：改判是 upsert 同一条，不是新开一条。
+    expect(lateWrite?.id).toBe(timeoutWrite?.id);
+    expect(scheduler.isJobInFlight('late-ok')).toBe(false);
+    expect(scheduler.getExecutionHistory('late-ok').at(-1)?.status).toBe('completed');
+    scheduler.stopAll();
+  });
+
+  it('任务在超时后被删除（delete_after_run）时，迟到结算不得写出孤儿执行行', async () => {
+    vi.useFakeTimers({ now: new Date('2026-01-01T00:00:00Z') });
+    const { writes, persistence } = fakePersistence();
+    const hung: { resolve: (() => void) | null } = { resolve: null };
+    const scheduler = new CronScheduler(
+      () =>
+        new Promise<void>((resolve) => {
+          hung.resolve = resolve;
+        }),
+      3,
+      5_000,
+      undefined,
+      persistence,
+    );
+    scheduler.addJob(
+      cronJob({
+        id: 'at-once',
+        schedule_kind: 'at',
+        schedule_at: Date.now() + 1_000,
+        delete_after_run: true,
+      }),
+    );
+
+    await vi.advanceTimersByTimeAsync(1_000); // 到点触发
+    await vi.advanceTimersByTimeAsync(5_000); // 超时 → failed → finally 删除任务
+    expect(scheduler.getJob('at-once')).toBeUndefined();
+    expect(writes.some((entry) => entry.kind === 'deleteJob')).toBe(true);
+
+    const beforeLate = executions(writes).length;
+    hung.resolve?.();
+    await vi.advanceTimersByTimeAsync(0);
+
+    // `deleteCronJob` 已把执行历史一并清掉；`cron_job_executions` 只有 user_id 外键，
+    // 此时 upsert 会成功写出一条查不到、也不会被裁剪的孤儿行 —— 必须一条都不写。
+    expect(executions(writes).length).toBe(beforeLate);
+    scheduler.stopAll();
   });
 });

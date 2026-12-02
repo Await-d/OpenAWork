@@ -731,6 +731,42 @@ describe('bash-tools', () => {
         }),
       ).toBeNull();
     });
+
+    it('抑制只挂在无关的前置子命令上时不提示（退出码来自末尾的 curl）', () => {
+      // 真实形态（2026-11-28 排障包）：`2>/dev/null` 属于 nslookup，非零退出码
+      // 来自末尾的 curl（exit 6 = 域名解析失败）。按整串匹配会告诉模型「失败原因
+      // 被丢弃」，而真正失败的那条命令的 stderr 根本没被抑制。
+      expect(
+        buildSuppressedStderrHint({
+          command:
+            'nslookup dl.google.com 127.0.0.1 2>/dev/null | head -2; echo "=== 实测 ==="; timeout 15 curl -s -o /dev/null -w "%{http_code}" https://dl.google.com/',
+          exitCode: 6,
+          kind: 'exit',
+        }),
+      ).toBeNull();
+    });
+
+    it('最后一段确实抑制了 stderr 时仍然提示（收窄不得变成漏报）', () => {
+      expect(
+        buildSuppressedStderrHint({
+          command: 'ls /etc/netplan/; echo "---"; ls -la /etc/network/interfaces* 2>/dev/null',
+          exitCode: 2,
+          kind: 'exit',
+        }),
+      ).not.toBeNull();
+    });
+
+    it('退出码语义正常（grep 未匹配）时不与 benignExit 提示重复', () => {
+      // 同一件事已由 `benignExit` 解释，再说「stderr 被丢弃」会互相抵消；
+      // 互斥收在函数内，SSH 远端路径才不会因为漏写 else 而两句都发。
+      expect(
+        buildSuppressedStderrHint({
+          command: 'grep -c "foo" notes.md 2>/dev/null',
+          exitCode: 1,
+          kind: 'exit',
+        }),
+      ).toBeNull();
+    });
   });
 
   describe('buildBenignExitHint', () => {

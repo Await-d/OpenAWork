@@ -227,9 +227,13 @@ async function main(): Promise<void> {
         );
 
         const snapshots = listSessionSnapshots({ sessionId, userId: adminId });
+        // 快照摘要不再携带 backupBeforeRefs（该字段零读者、已停写，见
+        // session-snapshot-store.ts 的说明）；备份 ref 的持久化由上面的
+        // `collectedDiffs[0]?.backupBeforeRef` 断言覆盖。这里只验快照本身落了库且
+        // 带有文件正文，不再依赖那个已移除的摘要字段。
         assert(
-          snapshots.some((snapshot) => snapshot.summary.backupBeforeRefs.length >= 1),
-          'background write should persist snapshot backup refs',
+          snapshots.some((snapshot) => snapshot.files.length >= 1),
+          'background write should persist a snapshot with file contents',
         );
 
         const toolResults = listStoredToolResults(

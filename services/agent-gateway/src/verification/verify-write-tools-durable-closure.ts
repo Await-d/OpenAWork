@@ -207,9 +207,11 @@ async function main(): Promise<void> {
 
           const snapshots = listSessionSnapshots({ sessionId, userId: adminId });
           assert(snapshots.length >= 1, 'write flow should persist a request snapshot');
+          // 快照摘要已停写 backupBeforeRefs（零读者，见 session-snapshot-store.ts）；
+          // 备份 ref 的持久化由本文件后面的 toolResult.fileDiffs 断言覆盖。
           assert(
-            snapshots.some((snapshot) => snapshot.summary.backupBeforeRefs.length >= 1),
-            'snapshot summary should carry backup refs',
+            snapshots.some((snapshot) => snapshot.files.length >= 1),
+            'snapshot should carry file contents',
           );
 
           const toolResults = listStoredToolResults(

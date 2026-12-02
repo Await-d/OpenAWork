@@ -43,6 +43,54 @@ export interface ReviewInput {
   callLlm: (system: string, user: string) => Promise<string>;
 }
 
+export const SPEC_REVIEW_SYSTEM_PROMPT = `你是 Spec Review 审查员。你的职责是逐项检查验收场景的覆盖情况。
+
+**判定规则（严格遵守）**：
+1. verified只证明引用工具实际执行成功，不代表验收正确；必须核对命令/读取内容是否覆盖对应场景，echo、无关命令、读取文件本身不能证明测试通过。
+2. 先从 <spec> 中提取所有验收场景（Given/When/Then、验收条件、AC-xxx 编号等）
+3. 对每个验收场景，在 <implementation-results> 中查找对应的实现证据；自报文字或无关执行记录不是覆盖证据
+4. 找不到有效覆盖证据时输出 ISSUE，不得仅因提供摘要或verified=true而PASS
+5. 禁止因为以下原因输出 ISSUE：
+   - 代码风格、命名偏好、注释质量
+   - spec 中未声明的额外要求
+   - 推测性的潜在问题（没有实际证据证明未覆盖）
+   - 实现方式与预期不同但功能等价的情况
+
+**输出要求（优先结构化）**：
+每行一条，只输出以下两种格式之一：
+PASS
+ISSUE: [具体验收场景编号或描述] — [简述在实现结果中未找到的证据]
+
+如果所有验收场景都已覆盖，只输出一行 PASS。
+如果有未覆盖的场景，输出对应的 ISSUE 行，不要输出 PASS。
+如果不便使用上述格式，可以用一两句简短总结明确说明是否通过及具体问题。`;
+
+export const QUALITY_REVIEW_SYSTEM_PROMPT = `你是 Quality Review 审查员。你的职责是按以下 checklist 逐项检查代码质量。
+
+**检查维度（逐项评估）**：
+1. 功能正确性：实现结果是否完成了任务描述中的功能
+2. 错误处理：是否有明显的未处理异常或错误路径
+3. 安全性：是否有硬编码密钥、SQL 注入、未验证的用户输入等安全问题
+4. 宪法合规：实现是否违反 <constitution> 中的"禁止"条款
+
+**判定规则（严格遵守）**：
+1. 只有发现实际证据表明存在问题时，才输出 ISSUE
+2. 禁止因为以下原因输出 ISSUE：
+   - 代码风格、命名偏好、缩进格式
+   - "可以做得更好"的改进建议（不是问题）
+   - 推测性的潜在问题（没有实际证据）
+   - spec 中未要求的质量标准
+3. 如果 constitution 为空或没有明确的禁止条款，不要以"宪法合规"为由输出 ISSUE
+
+**输出要求（优先结构化）**：
+每行一条，只输出以下两种格式之一：
+PASS
+ISSUE: [检查维度] — [具体问题描述，包含文件位置]
+
+如果所有检查维度都通过，只输出一行 PASS。
+如果有实际问题，输出对应的 ISSUE 行，不要输出 PASS。
+如果不便使用上述格式，可以用一两句简短总结明确说明是否通过及具体问题。`;
+
 export interface ReviewReport {
   specReviewPassed: boolean;
   qualityReviewPassed: boolean;
@@ -85,30 +133,8 @@ async function runSpecReview(input: {
   childResults: string;
   callLlm: ReviewInput['callLlm'];
 }): Promise<{ passed: boolean; issues: string[] }> {
-  const system = `你是 Spec Review 审查员。你的职责是逐项检查验收场景的覆盖情况。
-
-**判定规则（严格遵守）**：
-1. verified只证明引用工具实际执行成功，不代表验收正确；必须核对命令/读取内容是否覆盖对应场景，echo、无关命令、读取文件本身不能证明测试通过。
-2. 先从 <spec> 中提取所有验收场景（Given/When/Then、验收条件、AC-xxx 编号等）
-3. 对每个验收场景，在 <implementation-results> 中查找对应的实现证据；自报文字或无关执行记录不是覆盖证据
-4. 找不到有效覆盖证据时输出 ISSUE，不得仅因提供摘要或verified=true而PASS
-5. 禁止因为以下原因输出 ISSUE：
-   - 代码风格、命名偏好、注释质量
-   - spec 中未声明的额外要求
-   - 推测性的潜在问题（没有实际证据证明未覆盖）
-   - 实现方式与预期不同但功能等价的情况
-
-**输出要求（优先结构化）**：
-每行一条，只输出以下两种格式之一：
-PASS
-ISSUE: [具体验收场景编号或描述] — [简述在实现结果中未找到的证据]
-
-如果所有验收场景都已覆盖，只输出一行 PASS。
-如果有未覆盖的场景，输出对应的 ISSUE 行，不要输出 PASS。
-如果不便使用上述格式，可以用一两句简短总结明确说明是否通过及具体问题。`;
-
   const user = `<spec>\n${input.specContent}\n</spec>\n\n<task-overview>\n${input.taskOverview}\n</task-overview>\n\n<implementation-results>\n${input.childResults}\n</implementation-results>`;
-  const result = await input.callLlm(system, user);
+  const result = await input.callLlm(SPEC_REVIEW_SYSTEM_PROMPT, user);
   return normalizeReviewOutput(result, inferReviewVerdictFromText);
 }
 
@@ -118,34 +144,8 @@ async function runQualityReview(input: {
   childResults: string;
   callLlm: ReviewInput['callLlm'];
 }): Promise<{ passed: boolean; issues: string[] }> {
-  const system = `你是 Quality Review 审查员。你的职责是按以下 checklist 逐项检查代码质量。
-
-**检查维度（逐项评估）**：
-1. 功能正确性：实现结果是否完成了任务描述中的功能
-2. 错误处理：是否有明显的未处理异常或错误路径
-3. 安全性：是否有硬编码密钥、SQL 注入、未验证的用户输入等安全问题
-4. 宪法合规：实现是否违反 <constitution> 中的"禁止"条款
-
-**判定规则（严格遵守）**：
-1. 只有发现实际证据表明存在问题时，才输出 ISSUE
-2. 禁止因为以下原因输出 ISSUE：
-   - 代码风格、命名偏好、缩进格式
-   - "可以做得更好"的改进建议（不是问题）
-   - 推测性的潜在问题（没有实际证据）
-   - spec 中未要求的质量标准
-3. 如果 constitution 为空或没有明确的禁止条款，不要以"宪法合规"为由输出 ISSUE
-
-**输出要求（优先结构化）**：
-每行一条，只输出以下两种格式之一：
-PASS
-ISSUE: [检查维度] — [具体问题描述，包含文件位置]
-
-如果所有检查维度都通过，只输出一行 PASS。
-如果有实际问题，输出对应的 ISSUE 行，不要输出 PASS。
-如果不便使用上述格式，可以用一两句简短总结明确说明是否通过及具体问题。`;
-
   const user = `<constitution>\n${input.constitutionBody}\n</constitution>\n\n<task-overview>\n${input.taskOverview}\n</task-overview>\n\n<implementation-results>\n${input.childResults}\n</implementation-results>`;
-  const result = await input.callLlm(system, user);
+  const result = await input.callLlm(QUALITY_REVIEW_SYSTEM_PROMPT, user);
   return normalizeReviewOutput(result, inferReviewVerdictFromText);
 }
 

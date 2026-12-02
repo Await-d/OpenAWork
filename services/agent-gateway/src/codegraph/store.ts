@@ -24,6 +24,16 @@ import {
 
 const CODEGRAPH_SCHEMA_VERSION = 1;
 
+/**
+ * `freshness.staleFiles` 每次响应最多回传多少条样本。
+ *
+ * stale 标记按「每个被编辑过的文件一条」累积，且只有重新索引才会清除；大仓库上实测
+ * 可达数千条（单条绝对路径 60~90 字符 ⇒ 一次 `codegraph_status` 回包近 200KB）。
+ * 这些记录会原样进 tool_result（模型可见），所以必须封顶；真实总数由
+ * `CodegraphFreshness.staleFileCount` 单独表达，不丢信息。
+ */
+export const CODEGRAPH_STALE_FILES_MAX = 20;
+
 type SqliteStatement = {
   readonly all: (...params: readonly unknown[]) => unknown[];
   readonly get: (...params: readonly unknown[]) => unknown;
@@ -521,15 +531,38 @@ export class CodegraphStore {
     }
   }
 
-  getStaleFiles(workspaceRoot: string): readonly string[] {
+  /**
+   * stale 文件样本，**最多 `maxFiles` 条**（默认 `CODEGRAPH_STALE_FILES_MAX`）。
+   * 需要真实总数用 `countStaleFiles`——不要把这里的返回值当全集。
+   */
+  getStaleFiles(
+    workspaceRoot: string,
+    maxFiles: number = CODEGRAPH_STALE_FILES_MAX,
+  ): readonly string[] {
     const workspace = this.getWorkspaceRoot(workspaceRoot);
     if (!workspace) {
       return [];
     }
+    const limit = Number.isFinite(maxFiles) ? Math.max(0, Math.floor(maxFiles)) : 0;
     return this.database
-      .prepare('SELECT path FROM codegraph_stale_markers WHERE workspace_id = ? ORDER BY path')
-      .all(workspace.id)
+      .prepare(
+        'SELECT path FROM codegraph_stale_markers WHERE workspace_id = ? ORDER BY path LIMIT ?',
+      )
+      .all(workspace.id, limit)
       .map((row) => parseStringField(asRecord(row), 'path'));
+  }
+
+  /** stale 标记的真实总数（不受 `CODEGRAPH_STALE_FILES_MAX` 影响）。 */
+  countStaleFiles(workspaceRoot: string): number {
+    const workspace = this.getWorkspaceRoot(workspaceRoot);
+    if (!workspace) {
+      return 0;
+    }
+    const row = this.getRow(
+      'SELECT COUNT(*) AS total FROM codegraph_stale_markers WHERE workspace_id = ?',
+      [workspace.id],
+    );
+    return row ? parseNumberField(row, 'total') : 0;
   }
 
   finishIndexRun(input: FinishIndexRunInput): CodegraphIndexRunRecord {
@@ -577,20 +610,23 @@ export class CodegraphStore {
     const root = resolve(workspaceRoot);
     const latestRun = this.getLatestIndexRun(root);
     const staleFiles = this.getStaleFiles(root);
+    const staleFileCount = this.countStaleFiles(root);
     if (!latestRun) {
       return {
         workspaceRoot: root,
         status: codegraphFreshnessStatusSchema.parse('not_indexed'),
         staleFiles,
+        staleFileCount,
         degradedReason: 'workspace has not been indexed',
       };
     }
-    if (staleFiles.length > 0) {
+    if (staleFileCount > 0) {
       return {
         workspaceRoot: root,
         indexedAt: latestRun.finishedAtMs,
         status: 'stale',
         staleFiles,
+        staleFileCount,
         degradedReason: latestRun.degradedReason,
       };
     }
@@ -600,6 +636,7 @@ export class CodegraphStore {
         indexedAt: latestRun.finishedAtMs,
         status: 'degraded',
         staleFiles,
+        staleFileCount,
         degradedReason: latestRun.degradedReason,
       };
     }
@@ -608,6 +645,7 @@ export class CodegraphStore {
       indexedAt: latestRun.finishedAtMs,
       status: 'fresh',
       staleFiles,
+      staleFileCount,
     };
   }
 

@@ -373,6 +373,7 @@ function buildProviderUsageFromAssistantTokens(
     ...(reasoningTokens > 0 ? { reasoningTokens } : {}),
     ...(cacheReadTokens > 0 ? { cacheReadTokens } : {}),
     ...(cacheWriteTokens > 0 ? { cacheWriteTokens } : {}),
+    ...(tokens.usageSource ? { source: tokens.usageSource } : {}),
   };
 }
 
@@ -574,6 +575,7 @@ function buildMessageInfo(input: {
   assistantTokens: AssistantMessage['tokens'];
   agentId?: string | null;
   modelID?: string;
+  variant?: string;
   providerID?: string;
   completedAt?: number;
   firstContentAt?: number;
@@ -589,6 +591,7 @@ function buildMessageInfo(input: {
         ...(input.agentId ? { agent: input.agentId } : {}),
         role: 'assistant',
         ...(input.modelID ? { modelID: input.modelID } : {}),
+        ...(input.variant ? { variant: input.variant } : {}),
         ...(input.providerID ? { providerID: input.providerID } : {}),
         time: {
           created: input.timeCreated,
@@ -628,6 +631,7 @@ export function appendSessionMessageV2(input: {
   completedAt?: number;
   firstContentAt?: number;
   modelID?: string;
+  variant?: string;
   providerID?: string;
   messageId?: string;
   replaceExisting?: boolean;
@@ -643,6 +647,10 @@ export function appendSessionMessageV2(input: {
     reasoningTokens?: number;
     cacheReadTokens?: number;
     cacheWriteTokens?: number;
+    source?: 'provider' | 'estimated';
+    inputMessageCount?: number;
+    requestShape?: string;
+    messagePrefixShape?: string;
   };
 }): Message {
   // Write-time validation: ensure tool_result references an existing tool_call.
@@ -674,6 +682,16 @@ export function appendSessionMessageV2(input: {
     ...(typeof input.usage?.totalTokens === 'number' && Number.isFinite(input.usage.totalTokens)
       ? { total: normalizeTokenCount(input.usage.totalTokens) }
       : {}),
+    ...(input.usage?.source ? { usageSource: input.usage.source } : {}),
+    ...(typeof input.usage?.inputMessageCount === 'number' &&
+    Number.isInteger(input.usage.inputMessageCount) &&
+    input.usage.inputMessageCount >= 0
+      ? { usageInputMessageCount: input.usage.inputMessageCount }
+      : {}),
+    ...(input.usage?.requestShape ? { usageRequestShape: input.usage.requestShape } : {}),
+    ...(input.usage?.messagePrefixShape
+      ? { usageMessagePrefixShape: input.usage.messagePrefixShape }
+      : {}),
   };
 
   // ── V2 write: message_v2 + part_v2 via SyncEvent ──
@@ -690,6 +708,7 @@ export function appendSessionMessageV2(input: {
     assistantTokens,
     agentId: input.agentId,
     modelID: input.modelID,
+    variant: input.variant,
     providerID: input.providerID,
     completedAt: input.completedAt,
     firstContentAt: input.firstContentAt,

@@ -110,20 +110,30 @@ const QWEN_THINKING_BUDGETS: Record<ReasoningEffort, number> = {
   max: 32768,
 };
 
-// DeepSeek reasoning_effort 映射。DeepSeek API 支持 reasoning_effort 参数，
-// 取值为 "high" 或 "max"（以及省略）。我们将 5 档 effort 映射到这两个取值
-// 加上省略（不发送 reasoning_effort，让上游用默认行为）。
+// DeepSeek reasoning_effort 映射。
+//
+// 官方文档（OpenAI 格式）把思考控制拆成两个**独立**参数，两者要同时下发：
+//   - `thinking: { type: 'enabled' | 'disabled' }` —— 开关
+//   - `reasoning_effort: 'low' | 'high' | 'max'`  —— 力度
+// 关闭思考时只发 `thinking`、不叠加力度，因此本函数只负责力度这一半。
+//
+// **省略 `reasoning_effort` 不等于低档**：官方明确「thinking 默认开启，默认 effort
+// 为 high」，所以把 minimal/low 映射成「省略」会让低档位实际拿到 high（方向相反）。
+// 7 档按官方映射表收敛为三档：
+//   minimal/low → low，medium/high → high，xhigh/max → max
+// none 由 `thinking.type='disabled'` 表达，这里返回 undefined 不叠加力度。
 // 参考 https://api-docs.deepseek.com/guides/thinking_mode
 function deepseekReasoningEffort(effort: ReasoningEffort): string | undefined {
   switch (effort) {
     case 'none':
+      // 关闭由 thinking: { type: 'disabled' } 表达，不叠加 reasoning_effort。
+      return undefined;
     case 'minimal':
     case 'low':
-      // 不发送 reasoning_effort，让 DeepSeek 使用默认（较低）行为
-      return undefined;
+      return 'low';
     case 'medium':
-      return 'high';
     case 'high':
+      return 'high';
     case 'xhigh':
     case 'max':
       return 'max';
@@ -603,30 +613,33 @@ export function providerOptions(
 }
 
 /**
- * 检查模型是否支持 adaptive thinking
+ * adaptive 形态下「思考多深」的唯一表达通道是 `output_config.effort`
+ * （`budget_tokens` 不再下发）。
  *
- * 对齐参考实现的判定逻辑：
- *   - Claude 4.6+ (opus-4-6, sonnet-4-6)
- *   - 未来新模型在 1P/Foundry 上默认支持
+ * 力度来源按优先级：调用方显式 effort → 把 `budgetTokens` 折算回最接近的档位
+ * → `medium`。折算而不是直接丢弃，是为了让「用户设了 16384 预算」这类意图在
+ * 切到 adaptive 后仍然保留。
  */
-export function modelSupportsAdaptiveThinking(modelId: string, providerType: string): boolean {
-  const canonical = modelId.toLowerCase();
-
-  if (canonical.includes('minimax-m3')) return true;
-
-  // Claude 4.6+ 系列
-  if (canonical.includes('opus-4-6') || canonical.includes('sonnet-4-6')) {
-    return true;
+function resolveAnthropicAdaptiveEffort(
+  explicitEffort: ReasoningEffort | undefined,
+  budgetTokens: number | undefined,
+): ReasoningEffort {
+  if (explicitEffort !== undefined) return explicitEffort;
+  if (budgetTokens === undefined) return 'medium';
+  let best: ReasoningEffort = 'medium';
+  let bestDelta = Number.POSITIVE_INFINITY;
+  for (const [tier, budget] of Object.entries(ANTHROPIC_THINKING_BUDGETS) as Array<
+    [ReasoningEffort, number]
+  >) {
+    // `none` 在 adaptive 形态下没有对应档位（关闭由 `type: 'disabled'` 表达）。
+    if (tier === 'none') continue;
+    const delta = Math.abs(budget - budgetTokens);
+    if (delta < bestDelta) {
+      best = tier;
+      bestDelta = delta;
+    }
   }
-
-  // 排除已知的旧模型
-  if (canonical.includes('opus') || canonical.includes('sonnet') || canonical.includes('haiku')) {
-    return false;
-  }
-
-  // 1P 和 Foundry 上的未知模型默认支持（与参考实现对齐）
-  const provider = providerType.toLowerCase();
-  return provider === 'anthropic' || provider === 'claude' || provider === 'foundry';
+  return best;
 }
 
 /**
@@ -710,6 +723,21 @@ export function buildProviderOptions(input: {
 
   switch (style) {
     case 'anthropic_budget': {
+      // 官方形态只有两种，与模型号无关：
+      //   1. 开 → `thinking: { type: 'adaptive' }` + `output_config.effort`
+      //   2. 关 → `thinking: { type: 'disabled' }`
+      //
+      // 旧版的 `thinking: { type: 'enabled', budget_tokens }` 不再下发：上层仍用
+      // `budgetTokens` 表达力度，这里按预算表折算成最接近的 effort 档位
+      // （`anthropic.effort` 由协议层投影成 `output_config.effort`，见
+      // anthropic-messages.ts 的 requestedEffort）。
+      //
+      // **不要在这里按模型号 / 版本区间分支**：能力白名单永远追不上下一个模型，
+      // 而判错一次就会发出必然被上游拒的形态。`claude-opus-5-5` 就是这样挂的——
+      // 被「名字里带 opus 但不是 4-6」判成不支持 adaptive，降级成 enabled +
+      // budget_tokens，上游 400：`requires adaptive thinking; omit thinking or use
+      // thinking.type=adaptive and output_config.effort`。官方格式本身对任何模型
+      // 都合法，判定只该由上游报错来纠正，不该由网关猜。
       const anthropic: Record<string, unknown> = {
         // We always send reasoning back to upstream so multi-turn
         // tool flows preserve thinking continuity (matches the
@@ -717,36 +745,17 @@ export function buildProviderOptions(input: {
         sendReasoning: true,
       };
 
-      // 官方对 MiniMax M3 无条件下发 adaptive（不随 enabled / effort 变化）；
-      // 关闭思考时仍落到下面的 disabled 分支。
-      if (model.includes('minimax-m3') && thinkingConfig.type !== 'disabled') {
-        return providerOptions(modelInfo, { ...anthropic, thinking: { type: 'adaptive' } });
+      if (thinkingConfig.type === 'disabled') {
+        anthropic['thinking'] = { type: 'disabled' };
+        return providerOptions(modelInfo, anthropic);
       }
 
-      // 处理三种思考模式
-      if (thinkingConfig.type === 'adaptive') {
-        // Adaptive thinking — Claude 4.6+
-        const supportsAdaptive = modelSupportsAdaptiveThinking(input.model, providerType);
-        if (supportsAdaptive) {
-          anthropic['thinking'] = { type: 'adaptive' };
-        } else {
-          // 模型不支持 adaptive，降级为 enabled + 默认预算
-          anthropic['thinking'] = {
-            type: 'enabled',
-            budgetTokens: ANTHROPIC_THINKING_BUDGETS['medium'],
-          };
-        }
-      } else if (thinkingConfig.type === 'enabled') {
-        anthropic['thinking'] = {
-          type: 'enabled',
-          budgetTokens: thinkingConfig.budgetTokens,
-        };
-      } else {
-        // type === 'disabled'
-        anthropic['thinking'] = { type: 'disabled' };
-      }
-      const result = providerOptions(modelInfo, anthropic);
-      return result;
+      anthropic['thinking'] = { type: 'adaptive' };
+      anthropic['effort'] = resolveAnthropicAdaptiveEffort(
+        isExtendedConfig ? thinking.effort : undefined,
+        thinkingConfig.type === 'enabled' ? thinkingConfig.budgetTokens : undefined,
+      );
+      return providerOptions(modelInfo, anthropic);
     }
 
     case 'openai_effort': {
@@ -839,9 +848,9 @@ export function buildProviderOptions(input: {
         });
       }
       // DeepSeek API 支持 thinking + reasoning_effort 两个参数：
-      //   - thinking: { type: 'enabled' } 开启思维链
-      //   - reasoning_effort: 'high' | 'max' 控制推理力度
-      // minimal/low 不发送 reasoning_effort（让上游用默认行为）。
+      //   - thinking: { type: 'enabled' } 开启思维链（开关）
+      //   - reasoning_effort: 'low' | 'high' | 'max' 控制推理力度
+      // 两者并存是官方 OpenAI 格式规范，不可只留其一。
       const effort: ReasoningEffort =
         thinkingConfig.type === 'adaptive'
           ? 'medium'

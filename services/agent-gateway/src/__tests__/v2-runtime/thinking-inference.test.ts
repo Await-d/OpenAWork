@@ -58,6 +58,8 @@ describe('thinking inference for matcher-based platforms', () => {
       thinking: thinking('anthropic', 'claude-opus-4-0', true),
       model: 'claude-opus-4-0',
     });
-    expect(result?.anthropic?.thinking).toMatchObject({ type: 'enabled', budgetTokens: 8192 });
+    // Anthropic 只发官方形态：adaptive + effort（8192 预算折算成 medium 档），
+    // 不再下发 `enabled` + `budgetTokens`，与模型号无关。
+    expect(result?.anthropic).toMatchObject({ thinking: { type: 'adaptive' }, effort: 'medium' });
   });
 });

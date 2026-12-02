@@ -369,7 +369,7 @@ export function createSkillTool(
       );
       if (sessionEntry) {
         const current = sessionEntry.resourceRef
-          ? getSessionSkill(sessionId, sessionEntry.resourceRef)
+          ? getSessionSkill(sessionId, sessionEntry.resourceRef, userId)
           : undefined;
         const manifest = resolveCurrentSessionSkillManifest({
           entry: sessionEntry,

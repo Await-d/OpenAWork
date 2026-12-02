@@ -739,7 +739,7 @@ export async function runMcpManageServersTool(params: RunMcpManageServersInput):
  *   - 密钥不接受模型直传明文：`env` / `headers` 一律剥离，改由设置页安全填写。
  */
 async function runSessionScopedMcpAction(params: RunMcpManageServersInput): Promise<string> {
-  const context = { sessionId: params.sessionId };
+  const context = { sessionId: params.sessionId, userId: params.userId };
   const { input } = params;
 
   switch (input.action) {
@@ -784,13 +784,13 @@ async function runSessionScopedMcpAction(params: RunMcpManageServersInput): Prom
 }
 
 async function revokeSessionScopeMcpAction(
-  context: { sessionId: string },
+  context: { sessionId: string; userId?: string },
   input: z.infer<typeof mcpManageServersInputSchema>,
   remove: boolean,
 ): Promise<string> {
   const resourceRef =
     input.resourceRef ??
-    listSessionMcpServers(context.sessionId).find(
+    listSessionMcpServers(context.sessionId, context.userId).find(
       (server) => server.displayId === (input.serverId ?? input.server?.id),
     )?.resourceRef;
   if (!resourceRef) {

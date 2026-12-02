@@ -563,14 +563,36 @@ const isModelEqualToCatalog = (catalogModel: AIModelConfig, userModel: AIModelCo
   );
 };
 
-/** 落库只存覆盖项；完整清单由读取路径的 `mergeBuiltinModels` 以 catalog 为底重新派生。 */
+/**
+ * 落库只存覆盖项；完整清单由读取路径的 `mergeBuiltinModels` 以 catalog 为底重新派生。
+ *
+ * **「剔除与 catalog 一致的模型」只对读取时会被 catalog 补全的那个 provider 成立**：
+ * `syncFromCatalog` 对每个内置 type 只处理**第一个**同 type 的 provider
+ * （`Array.from(providerMap.values()).find((provider) => provider.type === type)`），
+ * 其余同 type 的 provider——用户自建的 anthropic / openai 兼容渠道（如「kiro渠道」）——
+ * 既不会参与目录合并，也拿不到任何补全。对它们做去重等于把模型**永久删掉**。
+ *
+ * 这条路径上尤其致命：导入上游模型时前端会把「本地同名模型」的元数据铺平进导入项
+ * （`toUpstreamModelConfigs`），而那些元数据本身就源自 models.dev catalog，字段与
+ * catalog 逐字相同 → `isModelEqualToCatalog` 判定为「冗余」→ 落库 0 个模型，而读取
+ * 时又补不回来。现场表现就是「导入上游模型永远不成功，且没有任何报错」。
+ *
+ * 因此判据必须与 `syncFromCatalog` 的选择逻辑**逐字同口径**：同 type 只认第一个。
+ */
 const reduceProvidersToUserOverrides = (
   providers: AIProvider[],
   catalogProviders: AIProvider[],
-): AIProvider[] =>
-  providers.map((provider) => {
+): AIProvider[] => {
+  // 与 syncFromCatalog 的 `find` 同口径：每个 type 只有第一个 provider 会被 catalog 补全。
+  const catalogBackedTypes = new Set<ProviderType>();
+  return providers.map((provider) => {
     const catalogProvider = catalogProviders.find((item) => item.type === provider.type);
     if (!catalogProvider) {
+      return provider;
+    }
+    const isCatalogBacked = !catalogBackedTypes.has(provider.type);
+    catalogBackedTypes.add(provider.type);
+    if (!isCatalogBacked) {
       return provider;
     }
     const catalogModels = new Map(catalogProvider.defaultModels.map((model) => [model.id, model]));
@@ -580,6 +602,7 @@ const reduceProvidersToUserOverrides = (
     });
     return { ...provider, defaultModels: overrides };
   });
+};
 
 export const materializeProviderConfig = (
   rawProviders: unknown,

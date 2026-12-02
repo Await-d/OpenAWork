@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type * as DbModule from '../../infra/db.js';
 import type * as MessageAdapterModule from '../../message/message-v2-adapter.js';
+import type * as SessionStopStateModule from '../../session/session-stop-state.js';
 import type * as TaskJobModule from '../../task/task-job.js';
 import type * as TaskJobDeliveryModule from '../../task/task-job-delivery.js';
 import type * as TaskWakeBudgetModule from '../../task/task-wake-budget.js';
@@ -28,6 +29,7 @@ let messageAdapter: typeof MessageAdapterModule;
 let taskJob: typeof TaskJobModule;
 let delivery: typeof TaskJobDeliveryModule;
 let wakeBudget: typeof TaskWakeBudgetModule;
+let stopState: typeof SessionStopStateModule;
 
 const USER_ID = 'u-task-job-delivery';
 const PARENT_SESSION_ID = 'sess-delivery-parent';
@@ -88,6 +90,7 @@ beforeAll(async () => {
   taskJob = await import('../../task/task-job.js');
   delivery = await import('../../task/task-job-delivery.js');
   wakeBudget = await import('../../task/task-wake-budget.js');
+  stopState = await import('../../session/session-stop-state.js');
   await dbModule.connectDb();
   await dbModule.migrate();
   dbModule.sqliteRun('INSERT OR IGNORE INTO users (id, email, password_hash) VALUES (?, ?, ?)', [
@@ -107,6 +110,7 @@ beforeEach(() => {
   mocks.getAnyInFlightStreamRequestForSession.mockReturnValue(undefined);
   taskJob.resetTaskJobsForTests();
   wakeBudget.resetWakeBudgetForTests();
+  stopState.resetSessionStopStateForTests();
   dbModule.sqliteRun('DELETE FROM task_jobs');
   dbModule.sqliteRun('DELETE FROM part_v2');
   dbModule.sqliteRun('DELETE FROM message_v2');
@@ -352,5 +356,98 @@ describe('deliverTaskCompletion', () => {
     expect(text.endsWith('</subagent>')).toBe(true);
     expect(notice?.description).toBe('审计会话唤醒原语');
     expect(notice?.metadata?.['state']).toBe('done');
+  });
+});
+
+describe('用户停止后的唤醒抑制（对齐 opencode interrupted:user）', () => {
+  it('父会话被用户停止 → parent-stopped-by-user', () => {
+    expect(
+      delivery.resolveTaskJobWakeDecision({
+        hasInFlightStream: false,
+        parentStateStatus: 'idle',
+        parentStoppedByUser: true,
+      }),
+    ).toEqual({ action: 'defer', reason: 'parent-stopped-by-user' });
+  });
+
+  it('resume:false 优先于停止标记（显式只入库仍走 resume-false）', () => {
+    expect(
+      delivery.resolveTaskJobWakeDecision({
+        hasInFlightStream: false,
+        parentStateStatus: 'idle',
+        parentStoppedByUser: true,
+        resume: false,
+      }),
+    ).toEqual({ action: 'defer', reason: 'resume-false' });
+  });
+
+  it('父会话被用户停止时只入库、不唤醒', async () => {
+    seedPersistedJob('task-job:notif-stopped');
+    stopState.markSessionStoppedByUser({ sessionId: PARENT_SESSION_ID, userId: USER_ID });
+
+    const result = await deliver('task-job:notif-stopped');
+
+    expect(result.created).toBe(true);
+    expect(result.wake).toBe('deferred');
+    expect(result.deferReason).toBe('parent-stopped-by-user');
+    expect(mocks.continueSessionFromHistory).not.toHaveBeenCalled();
+  });
+
+  it('用户重新发言清除标记后，子代理完成可以再唤醒', async () => {
+    seedPersistedJob('task-job:notif-resume');
+    stopState.markSessionStoppedByUser({ sessionId: PARENT_SESSION_ID, userId: USER_ID });
+    stopState.clearSessionStoppedByUser({ sessionId: PARENT_SESSION_ID, userId: USER_ID });
+
+    const result = await deliver('task-job:notif-resume');
+
+    expect(result.wake).toBe('woken');
+    expect(mocks.continueSessionFromHistory).toHaveBeenCalledTimes(1);
+  });
+
+  it('停止级联超时被判取消的子会话：结算降级为 cancelled 且不唤醒', async () => {
+    seedPersistedJob('task-job:notif-downgraded');
+    stopState.markChildCancelledByStop({ childSessionId: CHILD_SESSION_ID, userId: USER_ID });
+
+    const result = await deliver('task-job:notif-downgraded');
+
+    expect(result.wake).toBe('skipped');
+    expect(result.deferReason).toBe('resume-false');
+    expect(mocks.continueSessionFromHistory).not.toHaveBeenCalled();
+
+    const notice = messageAdapter
+      .listSessionMessagesV2({ sessionId: PARENT_SESSION_ID, userId: USER_ID })
+      .find((message) => message.role === 'synthetic');
+    const text = (notice?.content ?? [])
+      .filter((part) => part.type === 'text')
+      .map((part) => part.text)
+      .join('\n');
+    expect(text).toContain('state="cancelled"');
+    expect(notice?.metadata?.['state']).toBe('cancelled');
+  });
+
+  it('deferWake 只入库、不唤醒、也不清理持久化记录', async () => {
+    seedPersistedJob('task-job:notif-defer-wake');
+
+    const result = await delivery.deliverTaskCompletion({
+      childSessionId: CHILD_SESSION_ID,
+      deferWake: true,
+      description: '审计会话唤醒原语',
+      notificationId: 'task-job:notif-defer-wake',
+      parentSessionId: PARENT_SESSION_ID,
+      state: 'done',
+      text: '子代理已完成 · 审计会话唤醒原语',
+      agent: 'explore',
+      userId: USER_ID,
+    });
+
+    expect(result.wake).toBe('deferred');
+    expect(result.deferReason).toBe('recovery-sweep');
+    expect(mocks.continueSessionFromHistory).not.toHaveBeenCalled();
+    // 记录保留：唤醒由扫描末尾集中发起，不能在这里被清掉。
+    expect(
+      taskJob
+        .listPersistedBackgroundJobs()
+        .some((job) => job.notificationId === 'task-job:notif-defer-wake'),
+    ).toBe(true);
   });
 });

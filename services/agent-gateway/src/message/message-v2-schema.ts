@@ -311,6 +311,10 @@ export interface AssistantMessage extends MessageBase {
     output: number;
     reasoning: number;
     cache: { read: number; write: number };
+    usageSource?: 'provider' | 'estimated';
+    usageInputMessageCount?: number;
+    usageRequestShape?: string;
+    usageMessagePrefixShape?: string;
   };
   structured?: unknown;
   variant?: string;

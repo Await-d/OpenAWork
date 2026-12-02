@@ -21,6 +21,7 @@ import { applyProviderMessageTransforms, sanitizeSurrogates } from './message-tr
 import { guardNativeToolContext } from './tool-context-guard.js';
 import { resolveToolContextPolicy } from '../../compaction/tool-context-policy.js';
 import {
+  inlineFailureFromUpstreamEvent,
   normalizeUpstreamStreamMaxRetries,
   withUpstreamStreamRetry,
 } from './stream-retry-policy.js';
@@ -708,6 +709,7 @@ export function runUpstreamStream(input: RunUpstreamStreamInput): NativeUpstream
   const retriedSource = withUpstreamStreamRetry(
     source,
     normalizeUpstreamStreamMaxRetries(input.maxRetries),
+    inlineFailureFromUpstreamEvent,
   );
   let translated: NativeUpstreamStream = retriedSource.pipe(
     Stream.flatMap((event) => Stream.fromIterable(mapper(event))),

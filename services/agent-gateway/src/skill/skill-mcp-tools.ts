@@ -130,7 +130,7 @@ export async function runSkillMcpTool(
   const validateSession = (): void => {
     if (!sessionEntry || !context) return;
     const current = sessionEntry.resourceRef
-      ? getSessionSkill(context.sessionId, sessionEntry.resourceRef)
+      ? getSessionSkill(context.sessionId, sessionEntry.resourceRef, userId)
       : undefined;
     const manifest = resolveCurrentSessionSkillManifest({
       entry: sessionEntry,

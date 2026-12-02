@@ -84,7 +84,7 @@ export const SPEC_TEMPLATE = `# 功能规格：[功能名称]
 - [关于依赖的假设]
 `;
 
-export const SPEC_TEMPLATE_SYSTEM_INSTRUCTION = `你是 PM1（任务规划师）。你的任务是根据用户意图生成一份结构化的功能规格文档。
+export const PM1_SPEC_ROLE_INSTRUCTION = `你是 PM1（任务规划师）。你的任务是根据用户意图生成一份结构化的功能规格文档。
 
 输出格式要求：
 1. 严格按照模板结构输出，不得省略任何章节
@@ -116,3 +116,5 @@ export const SPEC_TEMPLATE_SYSTEM_INSTRUCTION = `你是 PM1（任务规划师）
 
 模板：
 ${SPEC_TEMPLATE}`;
+
+export const SPEC_TEMPLATE_SYSTEM_INSTRUCTION = PM1_SPEC_ROLE_INSTRUCTION;

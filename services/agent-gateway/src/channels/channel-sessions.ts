@@ -11,12 +11,14 @@ import {
 } from '../provider/provider-config.js';
 import { resolveCompactionRoute, type ModelRouteConfig } from '../provider/model-router.js';
 import { executeSessionCompaction } from '../session/session-compaction.js';
+import { acquireCompactionSessionBusy } from '../session/compaction-session-busy.js';
 import {
   buildAlreadyCompactMessage,
   buildContextCompressedMessage,
   buildNoChannelOwnerMessage,
   buildNoTokenUsageDataMessage,
   buildResetConversationMessage,
+  buildSessionBusyMessage,
   buildTooFewMessagesToCompressMessage,
   buildUsageStatisticsMessage,
 } from './channel-localization.js';
@@ -225,16 +227,35 @@ export async function compactChannelConversation(
     [userId, COMPACTION_SETTINGS_KEY],
   );
   const compactionSettings = readCompactionSettings(parseStoredJson(compactionSettingsRow?.value));
-  const compaction = await executeSessionCompaction({
-    metadataJson: readSessionMetadata(sessionId, userId),
-    messages,
-    prune: compactionSettings.prune,
-    recentMessagesKept: compactionSettings.recentMessagesKept,
-    route: await resolveCompactCommandRoute(userId),
+  // 压缩与 agent 回合必须互斥：它读的是**消息快照**，并发时 `tailStartMessageId` 会把
+  // 已经开始写入的新消息圈进摘要区间。IM 侧的命令与新消息是串行的，但 Web / 桌面端
+  // 可以同时打开同一条渠道会话，所以占用必须落在会话上而不是靠 IM 的队列。
+  const busy = acquireCompactionSessionBusy({
+    clientRequestId: `compaction:channel:${sessionId}:${Date.now()}`,
     sessionId,
-    trigger: 'manual',
     userId,
   });
+  if (!busy) {
+    return { content: buildSessionBusyMessage(language) };
+  }
+
+  let compaction: Awaited<ReturnType<typeof executeSessionCompaction>>;
+  try {
+    compaction = await executeSessionCompaction({
+      metadataJson: readSessionMetadata(sessionId, userId),
+      messages,
+      prune: compactionSettings.prune,
+      recentMessagesKept: compactionSettings.recentMessagesKept,
+      route: await resolveCompactCommandRoute(userId),
+      sessionId,
+      // 网关关闭 / 用户从 Web 端点「停止」时能中断压缩，不留半成品标记。
+      signal: busy.signal,
+      trigger: 'manual',
+      userId,
+    });
+  } finally {
+    busy.finish();
+  }
   const compactedCount = compaction.durableSummary?.newlySummarizedMessages ?? 0;
   if (compactedCount === 0) {
     return { content: buildAlreadyCompactMessage(language) };

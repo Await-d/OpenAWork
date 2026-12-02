@@ -154,4 +154,149 @@ describe('runUpstreamStream retry policy', () => {
     ).toHaveLength(1);
     expect(chunks.some((chunk) => chunk.type === 'error')).toBe(true);
   });
+
+  it('只收到 step-start 边界事件就失败时仍要重试（用户一个字都没看到）', async () => {
+    vi.useFakeTimers();
+    const upstreamError = new OpenCodeLLM.LLMError({
+      module: 'test',
+      method: 'stream',
+      reason: new OpenCodeLLM.ProviderInternalReason({
+        _tag: 'ProviderInternal',
+        message: 'Provider request failed with HTTP 504: 网络波动请继续任务',
+        status: 504,
+      }),
+    });
+    let attempts = 0;
+    const streamSpy = vi.spyOn(OpenCodeLLM.LLMClient, 'stream').mockImplementation(() => {
+      attempts += 1;
+      if (attempts === 1) {
+        // 「响应头 200 → 先发 step-start → 随即 504」是最典型的中转故障形态。
+        return Stream.concat(
+          Stream.make(OpenCodeLLM.LLMEvent.stepStart({ index: 0 })),
+          Stream.fail(upstreamError),
+        );
+      }
+      return Stream.fromIterable([
+        OpenCodeLLM.LLMEvent.textDelta({ id: 'text-1', text: 'recovered' }),
+        OpenCodeLLM.LLMEvent.finish({ reason: { normalized: 'stop' } }),
+      ]);
+    });
+
+    const pending = collect(
+      runUpstreamStream({
+        model,
+        messages: [OpenCodeLLM.Message.user('q')],
+        idleTimeoutMs: 0,
+        maxRetries: 1,
+      }),
+    );
+
+    await vi.advanceTimersByTimeAsync(0);
+    expect(streamSpy).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(streamSpy).toHaveBeenCalledTimes(2);
+
+    const chunks = await pending;
+    expect(chunks.some((chunk) => chunk.type === 'error')).toBe(false);
+    expect(chunks.some((chunk) => chunk.type === 'text_delta' && chunk.delta === 'recovered')).toBe(
+      true,
+    );
+  });
+
+  it('流内自报可重试的 provider-error 会被重跑，而不是直接变成终态错误', async () => {
+    vi.useFakeTimers();
+    let attempts = 0;
+    const streamSpy = vi.spyOn(OpenCodeLLM.LLMClient, 'stream').mockImplementation(() => {
+      attempts += 1;
+      if (attempts === 1) {
+        return Stream.fromIterable([
+          OpenCodeLLM.LLMEvent.providerError({
+            message: '网络波动请继续任务',
+            retryable: true,
+          }),
+        ]);
+      }
+      return Stream.fromIterable([
+        OpenCodeLLM.LLMEvent.textDelta({ id: 'text-1', text: 'ok' }),
+        OpenCodeLLM.LLMEvent.finish({ reason: { normalized: 'stop' } }),
+      ]);
+    });
+
+    const pending = collect(
+      runUpstreamStream({
+        model,
+        messages: [OpenCodeLLM.Message.user('q')],
+        idleTimeoutMs: 0,
+        maxRetries: 1,
+      }),
+    );
+
+    await vi.advanceTimersByTimeAsync(2_000);
+    const chunks = await pending;
+
+    expect(streamSpy).toHaveBeenCalledTimes(2);
+    expect(chunks.some((chunk) => chunk.type === 'error')).toBe(false);
+    expect(chunks.some((chunk) => chunk.type === 'text_delta' && chunk.delta === 'ok')).toBe(true);
+  });
+
+  it('流内明确不可重试的 provider-error 不重跑，保持原错误路径', async () => {
+    vi.useFakeTimers();
+    const streamSpy = vi.spyOn(OpenCodeLLM.LLMClient, 'stream').mockReturnValue(
+      Stream.fromIterable([
+        OpenCodeLLM.LLMEvent.providerError({
+          message: 'context_length_exceeded',
+          retryable: false,
+        }),
+      ]),
+    );
+
+    const chunks = await collect(
+      runUpstreamStream({
+        model,
+        messages: [OpenCodeLLM.Message.user('q')],
+        idleTimeoutMs: 0,
+        maxRetries: 2,
+      }),
+    );
+
+    expect(streamSpy).toHaveBeenCalledTimes(1);
+    expect(chunks.some((chunk) => chunk.type === 'error')).toBe(true);
+  });
+
+  it('零可见输出时在基础次数之外再补一次韧性重试', async () => {
+    vi.useFakeTimers();
+    const upstreamError = new OpenCodeLLM.LLMError({
+      module: 'test',
+      method: 'stream',
+      reason: new OpenCodeLLM.ProviderInternalReason({
+        _tag: 'ProviderInternal',
+        message: 'temporary provider failure',
+        status: 503,
+      }),
+    });
+    let attempts = 0;
+    const streamSpy = vi.spyOn(OpenCodeLLM.LLMClient, 'stream').mockImplementation(() => {
+      attempts += 1;
+      // maxRetries = 1 ⇒ 基础 1 次 + 韧性 1 次 = 第 3 次才成功。
+      if (attempts < 3) return Stream.fail(upstreamError);
+      return Stream.fromIterable([OpenCodeLLM.LLMEvent.finish({ reason: { normalized: 'stop' } })]);
+    });
+
+    const pending = collect(
+      runUpstreamStream({
+        model,
+        messages: [OpenCodeLLM.Message.user('q')],
+        idleTimeoutMs: 0,
+        maxRetries: 1,
+      }),
+    );
+
+    await vi.advanceTimersByTimeAsync(0);
+    expect(streamSpy).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(streamSpy).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(streamSpy).toHaveBeenCalledTimes(3);
+    await pending;
+  });
 });

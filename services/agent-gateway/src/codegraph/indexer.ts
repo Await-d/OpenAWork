@@ -8,7 +8,14 @@ import type {
 } from './contracts.js';
 import { hashCodegraphContent, type CodegraphStore } from './store.js';
 
-const DEFAULT_MAX_FILES = 1_000;
+/**
+ * 单次索引最多扫多少个可索引文件。
+ *
+ * 旧值 1000 在大型 monorepo 上必然被顶满（本仓就有 3000+ 个 .ts/.tsx），而超限部分
+ * **既不会被索引、也不会被报告**，只会以「stale 标记」的形式长期留在库里，让每次
+ * `codegraph_status` 都吐出上千条 stale。现在提到 5000 并在顶满时显式降级上报。
+ */
+const DEFAULT_MAX_FILES = 5_000;
 const DEFAULT_MAX_FILE_BYTES = 512 * 1024;
 const INDEXABLE_EXTENSIONS = new Set(['.ts', '.tsx']);
 const IGNORED_DIRS = new Set([
@@ -85,11 +92,19 @@ export class CodegraphIndexer {
     const workspaceRoot = resolve(input.workspaceRoot);
     const startedAtMs = Date.now();
     this.store.upsertWorkspaceRoot(workspaceRoot);
-    const discovered = await this.discoverFiles(workspaceRoot);
+    const discoveredResult = await this.discoverFiles(workspaceRoot);
+    const discovered = discoveredResult.files;
     const filesByRelativePath = new Map<string, IndexedFile>();
     let filesIndexed = 0;
     let symbolsIndexed = 0;
     const degradedReasons: string[] = [];
+
+    if (discoveredResult.truncated) {
+      degradedReasons.push(
+        `file budget reached: scanned ${discovered.length} files, remaining files were skipped ` +
+          `(raise the codegraph maxFiles limit to index the whole workspace)`,
+      );
+    }
 
     for (const filePath of discovered) {
       const relativePath = relative(workspaceRoot, filePath).replace(/\\/g, '/');
@@ -159,6 +174,16 @@ export class CodegraphIndexer {
     }
 
     this.store.clearStaleMarkersForFiles(workspaceRoot, discovered);
+    // LSP 服务器缺失时 `documentSymbols` 返回**空数组而不报错**，于是每个文件都算
+    // “索引成功”、`symbolsIndexed` 恒为 0、`degradedReasons` 恒为空——结果是
+    // `status: 'indexed'` 的假成功，而 `codegraph_search` 永远查不到东西。
+    // 这是最隐蔽的一种降级，必须显式报出来。
+    if (filesIndexed > 0 && symbolsIndexed === 0) {
+      degradedReasons.push(
+        `symbol extraction produced 0 symbols across ${filesIndexed} indexed files: ` +
+          `codegraph LSP dependencies are likely missing (check codegraph_status startup.missingServers)`,
+      );
+    }
     const status: CodegraphRunStatus = degradedReasons.length > 0 ? 'degraded' : 'indexed';
     const degradedReason =
       degradedReasons.length > 0 ? degradedReasons.slice(0, 20).join('; ') : undefined;
@@ -182,15 +207,20 @@ export class CodegraphIndexer {
     };
   }
 
-  private async discoverFiles(workspaceRoot: string): Promise<readonly string[]> {
+  private async discoverFiles(
+    workspaceRoot: string,
+  ): Promise<{ readonly files: readonly string[]; readonly truncated: boolean }> {
     const files: string[] = [];
+    let truncated = false;
     const visit = async (dir: string): Promise<void> => {
       if (files.length >= this.maxFiles) {
+        truncated = true;
         return;
       }
       const entries = await readdir(dir, { withFileTypes: true });
       for (const entry of entries) {
         if (files.length >= this.maxFiles) {
+          truncated = true;
           return;
         }
         const fullPath = join(dir, entry.name);
@@ -206,7 +236,7 @@ export class CodegraphIndexer {
       }
     };
     await visit(workspaceRoot);
-    return files.sort();
+    return { files: files.sort(), truncated };
   }
 
   private insertSymbols(

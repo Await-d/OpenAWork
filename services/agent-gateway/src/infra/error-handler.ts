@@ -16,6 +16,7 @@
  * 就能在网关日志与 `request_workflow_logs` 表里定位到那一次请求。
  */
 import type { FastifyInstance, FastifyError, FastifyReply, FastifyRequest } from 'fastify';
+import { readFileSync } from 'node:fs';
 import { ApiError } from './error-response.js';
 import { getRequestDiagnostics, resolveTraceId, REQUEST_ID_HEADER } from './request-diagnostics.js';
 
@@ -83,6 +84,19 @@ export function logNotFoundRequest(request: FastifyRequest): string {
 export interface SpaFallbackSink {
   /** 注入 SPA 的 `index.html`；传 `null` 撤销兜底（回到纯 JSON 404）。 */
   setSpaIndexHtml(html: string | null): void;
+  /**
+   * 让 SPA 兜底**按需读盘**而不是持有启动时的字符串快照。
+   *
+   * 为什么要这个入口：前端重建后 `index.html` 引用的 asset 文件名（内容哈希）会变，
+   * 旧文件名随即被 vite 清掉。若兜底仍用启动时读进内存的那份，**任何深链接刷新**
+   * （`/chat/:id`、`/settings/...`）都会返回一个引用已删除 asset 的 HTML —— 表现是
+   * 白屏，而访问根路径 `/` 正常（那条走 `@fastify/static`，每次读盘）。这类「改了前端
+   * 却只有部分入口生效」极难自查，所以默认走本入口，`setSpaIndexHtml` 只留给
+   * 桌面端 sidecar / 测试这类没有磁盘布局的场景。
+   *
+   * 传 `null` 撤销。读取失败时退回上一次成功缓存（再退回 `setSpaIndexHtml` 注入的值）。
+   */
+  setSpaIndexHtmlFile(filePath: string | null): void;
 }
 
 export function registerErrorHandler(app: FastifyInstance): SpaFallbackSink {
@@ -92,13 +106,29 @@ export function registerErrorHandler(app: FastifyInstance): SpaFallbackSink {
   //   避免把误打的 API 路径伪装成成功的 HTML 响应，破坏下游的错误处理。
   // API-only 场景（桌面端 sidecar 未托管前端、纯网关部署）始终走 JSON 分支。
   let spaIndexHtml: string | null = null;
+  let spaIndexFile: string | null = null;
+  /** 文件读不到时的兵底：上一次成功读到的内容。 */
+  let spaIndexLastGood: string | null = null;
+
+  const readSpaIndex = (): string | null => {
+    if (spaIndexFile === null) return spaIndexHtml;
+    try {
+      const html = readFileSync(spaIndexFile, 'utf8');
+      spaIndexLastGood = html;
+      return html;
+    } catch {
+      // 文件被临时移走 / 权限抖动：退回上一次成功读取的内容，再退回静态注入值。
+      return spaIndexLastGood ?? spaIndexHtml;
+    }
+  };
 
   app.setNotFoundHandler((request: FastifyRequest, reply: FastifyReply) => {
     const method = request.method.toUpperCase();
     const accept = String(request.headers['accept'] ?? '');
     const isHtmlNav = (method === 'GET' || method === 'HEAD') && accept.includes('text/html');
-    if (spaIndexHtml !== null && isHtmlNav) {
-      void reply.type('text/html').send(spaIndexHtml);
+    const spaHtml = isHtmlNav ? readSpaIndex() : null;
+    if (spaHtml !== null) {
+      void reply.type('text/html').send(spaHtml);
       return;
     }
 
@@ -153,6 +183,27 @@ export function registerErrorHandler(app: FastifyInstance): SpaFallbackSink {
       });
     }
 
+    // 「声明了 JSON 却没有请求体」是**客户端构造问题**，不是参数值问题。
+    // 落到下面那条通用 400 分支会被统一改写成「请求参数无效。」，让人去检查
+    // 请求体字段——而真实原因是多带了一个 Content-Type 头。浏览器 `fetch` 的
+    // `body: null` 等价于「不发送请求体」，很容易踩（`POST /auth/2fa/setup`
+    // 就是这样整条不可用过）。那条路由已用 preParsing 容忍，这里兜住其余端点。
+    if ('code' in error && error.code === 'FST_ERR_CTP_EMPTY_JSON_BODY') {
+      const context = buildLogContext(request, 400, 'BadRequest');
+      request.log.warn(
+        { ...context, message: error.message },
+        `[error-handler] ${request.method} ${request.url} → 400 application/json 但请求体为空`,
+      );
+      return reply.status(400).send({
+        name: 'BadRequest',
+        data: {
+          message:
+            '请求声明了 JSON 内容类型（application/json）但没有请求体；不需要传参的接口请不要设置该 Content-Type。',
+          kind: 'Body',
+        },
+      });
+    }
+
     // 带 statusCode 的 Fastify 错误（如 404 路由未找到）
     if ('statusCode' in error && typeof error.statusCode === 'number' && error.statusCode < 500) {
       const { statusCode } = error;
@@ -195,6 +246,12 @@ export function registerErrorHandler(app: FastifyInstance): SpaFallbackSink {
   return {
     setSpaIndexHtml(html: string | null): void {
       spaIndexHtml = html;
+      spaIndexFile = null;
+      spaIndexLastGood = null;
+    },
+    setSpaIndexHtmlFile(filePath: string | null): void {
+      spaIndexFile = filePath;
+      spaIndexLastGood = null;
     },
   };
 }

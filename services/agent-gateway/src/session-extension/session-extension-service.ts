@@ -117,6 +117,9 @@ export type ProposeResult =
  * 维护，撤权审计也越难看清。
  */
 function resolveResourceCapDenial(sessionId: string): string | null {
+  // 刻意**不带** `ownerUserId` 过滤：这是资源上限与去重的内部计数，必须把所有行都
+  // 算进去。若这里也按 caller 过滤，一条 `user_id` 与会话 owner 不一致的脏行就会
+  // 逃过上限、也挡不住同 `resourceRef` 的重复提案。
   const total = listSessionSkills(sessionId).length + listSessionMcpServers(sessionId).length;
   if (total < SESSION_EXTENSION_MAX_RESOURCES) return null;
   return `本会话的扩展条目已达上限（${SESSION_EXTENSION_MAX_RESOURCES}），请先移除不再使用的技能或 MCP。`;

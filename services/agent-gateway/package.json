@@ -14,7 +14,7 @@
     "start:node": "node dist/index.js",
     "typecheck": "tsc -b tsconfig.typecheck.json --force",
     "test": "bun run test:unit && bun run test:verification",
-    "test:chat:fast": "vitest run --passWithNoTests src/__tests__/routes/stream-error-contracts.test.ts src/__tests__/session/session-run-events.test.ts && bun run verify -- src/verification/verify-stream-attach-recovery.ts && bun run verify -- src/verification/verify-stream-sse-takeover.ts --offline && bun run verify -- src/verification/verify-stream-attach-oversize-skip.ts --offline",
+    "test:chat:fast": "vitest run --passWithNoTests src/__tests__/routes/stream-error-contracts.test.ts src/__tests__/session/session-run-events.test.ts src/__tests__/session/session-active-states.test.ts src/__tests__/session/notification-events-routes.test.ts && bun run verify -- src/verification/verify-stream-attach-recovery.ts && bun run verify -- src/verification/verify-stream-sse-takeover.ts --offline && bun run verify -- src/verification/verify-stream-attach-oversize-skip.ts --offline",
     "test:unit": "vitest run --passWithNoTests",
     "test:verification": "bun run test:responses && bun run test:permissions && bun run test:batch-permission && bun run test:ptc && bun run test:session-tasks && bun run test:task-tool && bun run test:task-wake && bun run test:subagent-selection && bun run test:file-changes && bun run test:restore && bun run test:delete-cleanup && bun run test:durable && bun run test:claude-tools && bun run test:message-v2 && bun run test:grill && bun run test:grill-reception && bun run test:grill-pm1 && bun run test:turn-rollback",
     "test:responses": "bun run verify -- src/verification/verify-openai-responses.ts",

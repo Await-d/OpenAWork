@@ -1,4 +1,5 @@
 import { AgentTaskManagerImpl } from '@openAwork/agent-core';
+import { withTaskGraphMutex } from './task-graph-mutex.js';
 import type { ToolDefinition } from '@openAwork/agent-core';
 import { z } from 'zod';
 import { resolveTaskGraphProjectRoot } from './task-graph-root.js';
@@ -167,47 +168,50 @@ export async function runTaskCreateTool(
   clientRequestId?: string | null,
 ) {
   const taskManager = new AgentTaskManagerImpl();
-  const graph = await loadGraph(sessionId);
-  const normalizedSubject = input.title ?? input.subject;
-  if (!normalizedSubject) {
-    return JSON.stringify({ error: 'task_title_required' });
-  }
-  const normalizedParentTaskId = input.parentTaskId ?? input.parentID;
-  const normalizedAssignedAgent = input.assignedAgent ?? input.owner;
-  const existingTask = input.idempotencyKey
-    ? Object.values(graph.tasks).find((task) => task.idempotencyKey === input.idempotencyKey)
-    : undefined;
-  if (existingTask) {
-    return JSON.stringify({ task: normalizeTaskResponse(existingTask), reused: true });
-  }
-  const task = taskManager.addTask(graph, {
-    kind: input.kind,
-    title: normalizedSubject,
-    subject: normalizedSubject,
-    description: input.description,
-    status: 'pending',
-    blockedBy: input.blockedBy,
-    blocks: input.blocks,
-    parentTaskId: normalizedParentTaskId,
-    sessionId,
-    assignedAgent: normalizedAssignedAgent,
-    ownership: input.ownership,
-    createdBy: input.createdBy,
-    assignedBy: input.assignedBy,
-    executor: input.executor,
-    priority: input.priority,
-    tags: [
-      ...input.tags,
-      ...(input.metadata ? Object.keys(input.metadata).map((key) => `meta:${key}`) : []),
-    ],
-    revision: 0,
-    idempotencyKey: input.idempotencyKey,
-    causationId: input.causationId,
-    clientRequestId: clientRequestId ?? undefined,
-    metadata: input.metadata,
+  // 「load → 改 → save」与派发 / 结算互斥（整份图覆写会覆盖并发的 task 新增）。
+  return withTaskGraphMutex(sessionId, async () => {
+    const graph = await loadGraph(sessionId);
+    const normalizedSubject = input.title ?? input.subject;
+    if (!normalizedSubject) {
+      return JSON.stringify({ error: 'task_title_required' });
+    }
+    const normalizedParentTaskId = input.parentTaskId ?? input.parentID;
+    const normalizedAssignedAgent = input.assignedAgent ?? input.owner;
+    const existingTask = input.idempotencyKey
+      ? Object.values(graph.tasks).find((task) => task.idempotencyKey === input.idempotencyKey)
+      : undefined;
+    if (existingTask) {
+      return JSON.stringify({ task: normalizeTaskResponse(existingTask), reused: true });
+    }
+    const task = taskManager.addTask(graph, {
+      kind: input.kind,
+      title: normalizedSubject,
+      subject: normalizedSubject,
+      description: input.description,
+      status: 'pending',
+      blockedBy: input.blockedBy,
+      blocks: input.blocks,
+      parentTaskId: normalizedParentTaskId,
+      sessionId,
+      assignedAgent: normalizedAssignedAgent,
+      ownership: input.ownership,
+      createdBy: input.createdBy,
+      assignedBy: input.assignedBy,
+      executor: input.executor,
+      priority: input.priority,
+      tags: [
+        ...input.tags,
+        ...(input.metadata ? Object.keys(input.metadata).map((key) => `meta:${key}`) : []),
+      ],
+      revision: 0,
+      idempotencyKey: input.idempotencyKey,
+      causationId: input.causationId,
+      clientRequestId: clientRequestId ?? undefined,
+      metadata: input.metadata,
+    });
+    await taskManager.save(graph);
+    return JSON.stringify({ task: normalizeTaskResponse(task), reused: false });
   });
-  await taskManager.save(graph);
-  return JSON.stringify({ task: normalizeTaskResponse(task), reused: false });
 }
 
 export async function runTaskGetTool(sessionId: string, input: z.infer<typeof taskGetInputSchema>) {
@@ -233,59 +237,62 @@ export async function runTaskUpdateTool(
   input: z.infer<typeof taskUpdateInputSchema>,
 ) {
   const taskManager = new AgentTaskManagerImpl();
-  const graph = await loadGraph(sessionId);
-  const task = graph.tasks[input.id];
-  if (!task) {
-    return JSON.stringify({ error: 'task_not_found' });
-  }
-  if (
-    input.expectedRevision !== undefined &&
-    input.expectedRevision !== task.revision &&
-    input.conflictPolicy !== 'merge' &&
-    input.conflictPolicy !== 'overwrite'
-  ) {
-    return JSON.stringify({
-      error: 'revision_conflict',
-      currentRevision: task.revision,
-      task: normalizeTaskResponse(task),
+  // 同上：与派发 / 结算互斥。
+  return withTaskGraphMutex(sessionId, async () => {
+    const graph = await loadGraph(sessionId);
+    const task = graph.tasks[input.id];
+    if (!task) {
+      return JSON.stringify({ error: 'task_not_found' });
+    }
+    if (
+      input.expectedRevision !== undefined &&
+      input.expectedRevision !== task.revision &&
+      input.conflictPolicy !== 'merge' &&
+      input.conflictPolicy !== 'overwrite'
+    ) {
+      return JSON.stringify({
+        error: 'revision_conflict',
+        currentRevision: task.revision,
+        task: normalizeTaskResponse(task),
+      });
+    }
+    const statusMap = {
+      pending: 'pending',
+      running: 'running',
+      blocked: 'blocked',
+      in_progress: 'running',
+      completed: 'completed',
+      failed: 'failed',
+      cancelled: 'cancelled',
+      deleted: 'cancelled',
+    } as const;
+    taskManager.updateTask(graph, input.id, {
+      ...(input.kind !== undefined ? { kind: input.kind } : {}),
+      ...(input.title !== undefined ? { title: input.title, subject: input.title } : {}),
+      ...(input.subject !== undefined ? { title: input.subject, subject: input.subject } : {}),
+      ...(input.description !== undefined ? { description: input.description } : {}),
+      ...(input.status ? { status: statusMap[input.status] } : {}),
+      ...(input.parentTaskId !== undefined || input.parentID !== undefined
+        ? { parentTaskId: input.parentTaskId ?? input.parentID }
+        : {}),
+      ...(input.assignedAgent !== undefined || input.owner !== undefined
+        ? { assignedAgent: input.assignedAgent ?? input.owner }
+        : {}),
+      ...(input.ownership !== undefined ? { ownership: input.ownership } : {}),
+      ...(input.createdBy !== undefined ? { createdBy: input.createdBy } : {}),
+      ...(input.assignedBy !== undefined ? { assignedBy: input.assignedBy } : {}),
+      ...(input.executor !== undefined ? { executor: input.executor } : {}),
+      ...(input.idempotencyKey !== undefined ? { idempotencyKey: input.idempotencyKey } : {}),
+      ...(input.causationId !== undefined ? { causationId: input.causationId } : {}),
+      ...(input.metadata !== undefined ? { metadata: input.metadata } : {}),
+      ...(input.addBlockedBy
+        ? { blockedBy: [...new Set([...task.blockedBy, ...input.addBlockedBy])] }
+        : {}),
+      ...(input.addBlocks
+        ? { blocks: [...new Set([...(task.blocks ?? []), ...input.addBlocks])] }
+        : {}),
     });
-  }
-  const statusMap = {
-    pending: 'pending',
-    running: 'running',
-    blocked: 'blocked',
-    in_progress: 'running',
-    completed: 'completed',
-    failed: 'failed',
-    cancelled: 'cancelled',
-    deleted: 'cancelled',
-  } as const;
-  taskManager.updateTask(graph, input.id, {
-    ...(input.kind !== undefined ? { kind: input.kind } : {}),
-    ...(input.title !== undefined ? { title: input.title, subject: input.title } : {}),
-    ...(input.subject !== undefined ? { title: input.subject, subject: input.subject } : {}),
-    ...(input.description !== undefined ? { description: input.description } : {}),
-    ...(input.status ? { status: statusMap[input.status] } : {}),
-    ...(input.parentTaskId !== undefined || input.parentID !== undefined
-      ? { parentTaskId: input.parentTaskId ?? input.parentID }
-      : {}),
-    ...(input.assignedAgent !== undefined || input.owner !== undefined
-      ? { assignedAgent: input.assignedAgent ?? input.owner }
-      : {}),
-    ...(input.ownership !== undefined ? { ownership: input.ownership } : {}),
-    ...(input.createdBy !== undefined ? { createdBy: input.createdBy } : {}),
-    ...(input.assignedBy !== undefined ? { assignedBy: input.assignedBy } : {}),
-    ...(input.executor !== undefined ? { executor: input.executor } : {}),
-    ...(input.idempotencyKey !== undefined ? { idempotencyKey: input.idempotencyKey } : {}),
-    ...(input.causationId !== undefined ? { causationId: input.causationId } : {}),
-    ...(input.metadata !== undefined ? { metadata: input.metadata } : {}),
-    ...(input.addBlockedBy
-      ? { blockedBy: [...new Set([...task.blockedBy, ...input.addBlockedBy])] }
-      : {}),
-    ...(input.addBlocks
-      ? { blocks: [...new Set([...(task.blocks ?? []), ...input.addBlocks])] }
-      : {}),
+    await taskManager.save(graph);
+    return JSON.stringify({ task: normalizeTaskResponse(graph.tasks[input.id]!) });
   });
-  await taskManager.save(graph);
-  return JSON.stringify({ task: normalizeTaskResponse(graph.tasks[input.id]!) });
 }

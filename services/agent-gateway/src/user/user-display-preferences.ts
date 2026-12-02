@@ -9,8 +9,14 @@ export const USER_DISPLAY_PREFERENCES_KEY = 'user_display_preferences_v1';
 
 /**
  * 显示偏好的完整字段口径。字段与 Web 端 `display-preferences` store
- * （apps/web/src/stores/settings/display-preferences.ts）逐一对应，
- * `workbenchLayoutMode` 对应 uiState store 的工作台布局。
+ * （apps/web/src/stores/settings/display-preferences.ts）的
+ * `pickDisplayPreferenceValues` 逐一对应，`workbenchLayoutMode` 对应 uiState store 的工作台布局。
+ *
+ * **新增字段时必须同步两处**：客户端 `pickDisplayPreferenceValues` 与本 schema。
+ * `userDisplayPreferencesUpdateSchema` 是 `.partial()`（zod 默认 strip 未知键），
+ * 漏在这里的字段不会报错——它会被**静默剥除**，PUT 看着成功、GET 永远拿不到，
+ * 表现为「这项设置在换设备后自己变回默认」（`executionTraceMode` 与
+ * `showPinnedQuestion` 就这样长期漏同步过）。
  */
 export const userDisplayPreferencesPayloadSchema = z.object({
   // 消息元信息
@@ -45,6 +51,16 @@ export const userDisplayPreferencesPayloadSchema = z.object({
     batch: z.boolean(),
     other: z.boolean(),
   }),
+  /**
+   * 执行过程的折叠档位（设置页「消息展示 → 折叠执行过程」）。
+   * 可选值与客户端 `EXECUTION_TRACE_DISPLAY_MODES` 保持一一对应。
+   */
+  executionTraceMode: z.enum([
+    'never-collapse',
+    'collapse-after-answer',
+    'collapse-always',
+    'minimal',
+  ]),
   // 对话模式
   defaultDialogueMode: z.enum(['clarify', 'coding', 'programmer']),
   // 输入区
@@ -54,6 +70,8 @@ export const userDisplayPreferencesPayloadSchema = z.object({
   showCommandPaletteButton: z.boolean(),
   showGatewayStatusIndicator: z.boolean(),
   showTerminalButton: z.boolean(),
+  /** 聊天页顶部「当前提问」吸顶条的显隐。 */
+  showPinnedQuestion: z.boolean(),
   // 外观
   themeMode: z.enum(['system', 'light', 'dark']),
   themeStyle: z.enum([
@@ -69,6 +87,17 @@ export const userDisplayPreferencesPayloadSchema = z.object({
   fileIconTheme: z.enum(['material', 'minimal']),
   // 工作台布局（存储于前端 uiState store）
   workbenchLayoutMode: z.enum(['classic', 'fusion']),
+  /**
+   * 置顶会话 id 列表（用户意图，跨设备恢复）。
+   *
+   * 语义是「整包替换」：客户端提交的是它当前完整的置顶集合。**不要**改成服务端
+   * 并集合并——取消置顶无法用并集表达（取消后下一次 GET 会把被取消的那条并回来）。
+   *
+   * 为什么放在这里而不是 `/settings/workspace-state`：那份现场快照是整包 LWW，
+   * 另一端的任意一次 UI 变化都会把置顶覆盖成旧值；本通道是字段级部分更新，且
+   * 客户端只在置顶真的变化时推送。
+   */
+  pinnedSessions: z.array(z.string()),
 });
 
 /**

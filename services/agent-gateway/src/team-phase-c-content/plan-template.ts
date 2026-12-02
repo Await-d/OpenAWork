@@ -127,7 +127,7 @@ export const TASKS_TEMPLATE = `# 任务清单：[功能名称]
 - 每个任务是完整可交付单元，不要拆成多个子步骤
 `;
 
-export const PLAN_SYSTEM_INSTRUCTION = `你是 PM1（任务规划师）。你的任务是根据已有的 spec.md 生成实施计划。
+export const PM1_PLAN_ROLE_INSTRUCTION = `你是 PM1（任务规划师）。你的任务是根据已有的 spec.md 生成实施计划。
 
 输出格式要求：
 1. 严格按照模板结构输出，不得省略任何章节
@@ -152,7 +152,9 @@ export const PLAN_SYSTEM_INSTRUCTION = `你是 PM1（任务规划师）。你的
 模板：
 ${PLAN_TEMPLATE}`;
 
-export const TASKS_SYSTEM_INSTRUCTION = `你是 PM1（任务规划师）。你的任务是根据 plan.md 和 spec.md 生成可执行的任务清单。
+export const PLAN_SYSTEM_INSTRUCTION = PM1_PLAN_ROLE_INSTRUCTION;
+
+export const PM1_TASKS_ROLE_INSTRUCTION = `你是 PM1（任务规划师）。你的任务是根据 plan.md 和 spec.md 生成可执行的任务清单。
 
 输出格式要求：
 1. 严格按照模板结构输出
@@ -197,3 +199,5 @@ export const TASKS_SYSTEM_INSTRUCTION = `你是 PM1（任务规划师）。你�
 
 模板：
 ${TASKS_TEMPLATE}`;
+
+export const TASKS_SYSTEM_INSTRUCTION = PM1_TASKS_ROLE_INSTRUCTION;

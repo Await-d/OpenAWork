@@ -208,6 +208,10 @@ describe('message-v2 compatibility regressions', () => {
         totalTokens: 130,
         reasoningTokens: 5,
         cacheReadTokens: 5,
+        source: 'provider',
+        inputMessageCount: 2,
+        requestShape: 'request-shape-1',
+        messagePrefixShape: 'message-prefix-1',
       },
     });
 
@@ -217,6 +221,7 @@ describe('message-v2 compatibility regressions', () => {
       totalTokens: 130,
       reasoningTokens: 5,
       cacheReadTokens: 5,
+      source: 'provider',
     });
     const createdCall = mocks.emitEvent.mock.calls.find(
       (call) =>
@@ -232,6 +237,10 @@ describe('message-v2 compatibility regressions', () => {
             reasoning: 5,
             cache: { read: 5, write: 0 },
             total: 130,
+            usageSource: 'provider',
+            usageInputMessageCount: 2,
+            usageRequestShape: 'request-shape-1',
+            usageMessagePrefixShape: 'message-prefix-1',
           },
         },
       },

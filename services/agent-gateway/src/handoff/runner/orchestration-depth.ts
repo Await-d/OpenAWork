@@ -172,6 +172,11 @@ DEPTH: L1|L2|L3
 - L3：跨包/跨模块/架构级改动，或涉及 schema、迁移、权限、构建配置
 无法判断时按更深的深度输出。`;
 
+export const ORCHESTRATION_DEPTH_SYSTEM_PROMPT =
+  '判断用户需求的实际改动面和编排复杂度，不按措辞长度或语气推断。' +
+  '规则不确定时再作深度判断，并严格遵循输出协议：\n' +
+  DEPTH_OUTPUT_INSTRUCTION;
+
 export function parseOrchestrationDepthFromLlm(raw: string): OrchestrationDepth | null {
   const match = /DEPTH:\s*(L[0-3])/i.exec(raw);
   if (!match?.[1]) return null;
@@ -211,7 +216,7 @@ export async function resolveOrchestrationDepth(input: {
   try {
     const output = await Promise.race([
       input.callLlm(
-        `判断以下需求的改动面属于哪个编排深度。\n需求：${input.intent}\n\n${DEPTH_OUTPUT_INSTRUCTION}`,
+        `${ORCHESTRATION_DEPTH_SYSTEM_PROMPT}\n\n需求：${input.intent}`,
         controller.signal,
       ),
       new Promise<never>((_, reject) => {

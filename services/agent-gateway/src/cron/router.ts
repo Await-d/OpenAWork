@@ -17,7 +17,11 @@ import {
   recordCronExecution,
   upsertCronJob,
 } from './cron-store.js';
-import { CronScheduler, type CronSchedulerPersistence } from './scheduler.js';
+import {
+  CronScheduler,
+  DEFAULT_CRON_JOB_TIMEOUT_MS,
+  type CronSchedulerPersistence,
+} from './scheduler.js';
 import { publishCronJobsChanged } from './cron-events-bus.js';
 import { isValidCronExpression } from './cron-expression.js';
 import { collectScheduleIssues } from './schedule-validation.js';
@@ -53,10 +57,34 @@ export function resolveCronMaxConcurrent(
   return Math.min(parsed, 50);
 }
 
+/**
+ * 解析 `OPENAWORK_CRON_JOB_TIMEOUT_MS`（单次执行的墙钟上限）。
+ *
+ * 为什么必须可配：定时任务的 handler 是一整轮 agent 会话，工作量差异极大——
+ * 「查一下 NAS 状态」一两分钟，而「读几千条日志 → 分类 → 改代码 → 跑门禁」
+ * 半小时也不稀奇。写死一个值必然两头都错：紧了把正常执行裁掉（实测三个启用
+ * 任务里两个每次都撞上限），松了又让真正卡死的任务占着并发位不放。
+ *
+ * `0` 显式表示**关闭**墙钟上限（只保留 handler 内部的模型 / 工具超时兜底）；
+ * 其余非法值（负数、非数字、空串）一律回落默认，不做静默禁用——「配错了就不
+ * 再有超时保护」是最糟糕的失败方向。
+ */
+export function resolveCronJobTimeoutMs(
+  raw: string | undefined = process.env['OPENAWORK_CRON_JOB_TIMEOUT_MS'],
+): number {
+  if (raw === undefined || raw.trim() === '') return DEFAULT_CRON_JOB_TIMEOUT_MS;
+  const parsed = Number(raw);
+  // 用 `Number.isInteger` 而不是取整归一：`'0.5'` 取整会得到 0，而 0 在本模块表示
+  // **关闭墙钟上限**——一次配置笔误就静默取消了超时保护，正好是本函数声明要避开的
+  // 失败方向。小数 / 负数 / 非数字一律回落默认，与 `resolveCronMaxConcurrent` 同口径。
+  if (!Number.isInteger(parsed) || parsed < 0) return DEFAULT_CRON_JOB_TIMEOUT_MS;
+  return parsed;
+}
+
 export const cronScheduler = new CronScheduler(
   runCronAgentJob,
   resolveCronMaxConcurrent(),
-  undefined,
+  resolveCronJobTimeoutMs(),
   undefined,
   cronPersistence,
 );
@@ -172,7 +200,10 @@ function parseAuthUser(request: FastifyRequest): z.infer<typeof authUserSchema> 
 function toView(job: CronJobRecord, lastExecution: CronExecutionRecord | null = null): CronJobView {
   return toCronJobView(job, {
     nextFireAt: cronScheduler.getNextFireAt(job.id),
-    running: cronScheduler.getExecutionHistory(job.id).some((exec) => exec.status === 'running'),
+    // 「运行中」必须问调度器的 in-flight 注册表，**不能**扫执行历史：墙钟超时会把
+    // 记录改成 `failed` 而 handler 仍在跑（见 `watchLateSettlement`），扫记录会得到
+    // 「空闲」，把「立即运行」重新变成可点——点下去必然撞 `inFlightJobs` 拿到 409。
+    running: cronScheduler.isJobInFlight(job.id),
     lastExecution,
   });
 }

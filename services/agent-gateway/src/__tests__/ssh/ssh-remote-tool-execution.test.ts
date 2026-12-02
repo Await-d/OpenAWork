@@ -173,6 +173,59 @@ describe('executeSshRemoteTool：远端 bash 的 PATH 提示', () => {
   });
 });
 
+/**
+ * 远端 bash 必须与本地 `runBashCommand` 产出同一对信号：模型可见的「退出码 1 =
+ * 未匹配」提示，以及给排障包用的结构化 `benignExit`。
+ *
+ * 回归的是一个真实缺陷：远端整段缺失这段装配，于是远端 `grep` 无匹配既拿不到
+ * 解释、也不带字段，排障面板只能把它们计入「需人工判断」——一次排障里 14 条远端
+ * 记录全部没有该字段，而本地 5 条全有。
+ */
+describe('executeSshRemoteTool：远端 bash 的 benignExit', () => {
+  it('远端 grep 无匹配（exit 1）标记 benignExit 并给出未匹配提示', async () => {
+    const proxy = createProxy({
+      execCommand: async () => ({ stdout: '0\n', stderr: '', exitCode: 1 }),
+    });
+
+    const result = await runTool('bash', { command: 'grep -c "foo" notes.md' }, proxy);
+
+    const execution = result?.output as BashExecutionResult;
+    expect(execution.exitCode).toBe(1);
+    expect(execution.benignExit).toBe(true);
+    expect(execution.output).toContain('未匹配');
+  });
+
+  it('远端非 grep 的退出码 1 不带 benignExit', async () => {
+    const proxy = createProxy({
+      execCommand: async () => ({ stdout: '', stderr: 'Permission denied\n', exitCode: 1 }),
+    });
+
+    const result = await runTool('bash', { command: 'cat /root/secret' }, proxy);
+
+    const execution = result?.output as BashExecutionResult;
+    expect(execution.benignExit).toBeUndefined();
+  });
+
+  it('远端 benignExit 时不再叠加「stderr 被抑制」的提示', async () => {
+    // 真实形态：抑制属于前置子命令，退出码来自末尾的 grep；两句提示同时出现
+    // 会互相抵消，模型会去重跑一条 stderr 根本没被抑制的命令。
+    const proxy = createProxy({
+      execCommand: async () => ({ stdout: '0\n', stderr: '', exitCode: 1 }),
+    });
+
+    const result = await runTool(
+      'bash',
+      { command: 'ls /nope 2>/dev/null; echo "==="; grep -c "fakedns" /tmp/x.json' },
+      proxy,
+    );
+
+    const execution = result?.output as BashExecutionResult;
+    expect(execution.benignExit).toBe(true);
+    expect(execution.output).toContain('未匹配');
+    expect(execution.output).not.toContain('stderr 已被重定向到空设备');
+  });
+});
+
 describe('buildRemoteCommandNotFoundHint', () => {
   it('退出码 127 或输出含 command not found 时给出提示', () => {
     expect(buildRemoteCommandNotFoundHint({ exitCode: 127, output: '' })).toContain(

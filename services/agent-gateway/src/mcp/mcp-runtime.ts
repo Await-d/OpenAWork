@@ -181,7 +181,9 @@ function getUserIdForSession(sessionId: string): string {
  */
 export function getConfiguredMcpServersForSession(sessionId: string): ConfiguredMCPServer[] {
   const ownerUserId = getUserIdForSession(sessionId);
-  const layer = resolveSessionMcpLayer(sessionId);
+  // 把 caller 身份一并传下去：存储层据此做 `user_id` 纵深防御过滤（见
+  // `listSessionMcpServers` 的说明）。这里是模型侧唯一的 MCP 读取入口。
+  const layer = resolveSessionMcpLayer(sessionId, ownerUserId);
 
   const inherited = shouldInheritUserMcpServers(layer)
     ? readUserConfiguredMcpServers(ownerUserId)

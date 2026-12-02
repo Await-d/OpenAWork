@@ -28,6 +28,11 @@ import { buildSessionExtensionConfirmationText } from './session-extension-confi
 
 export interface SessionScopeToolContext {
   sessionId: string;
+  /**
+   * 调用者身份。传入时，会话 MCP 的读取会额外按 `user_id` 过滤（纵深防御）。
+   * 工具层总是有它（sandbox 已认证），但保持可选以免破坏既有测试夹具。
+   */
+  userId?: string;
   /** 本轮发言者（渠道群会话下用于审计与结果回传）。 */
   actorId?: string | null;
   idempotencyKey?: string | null;
@@ -46,7 +51,7 @@ function readLabel(value: unknown): string | null {
 /** 会话级技能：list。 */
 export function listSessionScopeSkills(context: SessionScopeToolContext): string {
   const origin = resolveSessionExtensionOrigin(context.sessionId);
-  const skills = listSessionSkills(context.sessionId);
+  const skills = listSessionSkills(context.sessionId, context.userId);
   return json({
     ok: true,
     scope: 'session',
@@ -129,8 +134,9 @@ export async function revokeSessionScopeSkill(
   const resourceRef =
     context.resourceRef ??
     (context.skillId
-      ? listSessionSkills(context.sessionId).find((skill) => skill.skillId === context.skillId)
-          ?.resourceRef
+      ? listSessionSkills(context.sessionId, context.userId).find(
+          (skill) => skill.skillId === context.skillId,
+        )?.resourceRef
       : undefined);
   if (!resourceRef) {
     return json({ ok: false, scope: 'session', error: '未找到对应的会话级技能，请先 list。' });
@@ -158,7 +164,7 @@ export async function revokeSessionScopeSkill(
 /** 会话级 MCP：list。 */
 export function listSessionScopeMcp(context: SessionScopeToolContext): string {
   const origin = resolveSessionExtensionOrigin(context.sessionId);
-  const servers = listSessionMcpServers(context.sessionId);
+  const servers = listSessionMcpServers(context.sessionId, context.userId);
   return json({
     ok: true,
     scope: 'session',

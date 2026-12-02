@@ -3,7 +3,7 @@ import fp from 'fastify-plugin';
 import fastifyStatic from '@fastify/static';
 import { join, dirname, isAbsolute } from 'path';
 import { fileURLToPath } from 'url';
-import { existsSync, readFileSync, statSync } from 'fs';
+import { existsSync, statSync } from 'fs';
 import type { SpaFallbackSink } from '../infra/error-handler.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -73,9 +73,14 @@ async function webStaticPlugin(
     });
 
     // SPA 历史模式兜底（仅浏览器 GET/HEAD 且接受 HTML 时返回 index.html，API 型 404
-    // 维持 JSON）由根 404 处理器统一实现，这里只注入 index.html——Fastify 同一封装
+    // 维持 JSON）由根 404 处理器统一实现，这里只注入 index.html 的**路径**——Fastify 同一封装
     // 上下文重复注册 404 处理器会直接抛错，插件内不得再调用 `setNotFoundHandler`。
-    options.spaFallback.setSpaIndexHtml(readFileSync(indexHtmlPath, 'utf8'));
+    //
+    // 传路径而不是内容：前端重建后 asset 哈希会变，若在这里读成字符串快照，重建之后
+    // 深链接刷新（`/chat/:id`）会拿到引用已删除 asset 的旧 HTML（白屏），而根路径 `/`
+    // 因为走 `@fastify/static` 每次读盘所以正常——这类「改了前端却只有部分入口生效」
+    // 极难自查。由 404 处理器按 mtime 读盘可在不重启网关的前提下生效。
+    options.spaFallback.setSpaIndexHtmlFile(indexHtmlPath);
   } catch (error) {
     // 静态托管是可选能力：初始化失败时降级为 API-only，绝不连带网关启动一起失败
     // （历史事故：404 处理器重复注册抛出的异常直接打挂桌面端 sidecar 进程）。
