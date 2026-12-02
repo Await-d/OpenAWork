@@ -1,0 +1,42 @@
+{
+  "name": "@openAwork-demo/plugin-pet",
+  "version": "1.0.0",
+  "private": true,
+  "description": "示例插件：声明一个随会话状态切换的桌面宠物挂件（openawork.ui.overlays 参考实现）",
+  "type": "module",
+  "main": "index.js",
+  "openawork": {
+    "ui": {
+      "overlays": [
+        {
+          "id": "pet",
+          "label": "示例宠物",
+          "kind": "image",
+          "anchor": "bottom-right",
+          "size": {
+            "width": 96,
+            "height": 96
+          },
+          "interaction": {
+            "draggable": true,
+            "clickBubble": false
+          },
+          "states": {
+            "idle": {
+              "src": "assets/idle.png"
+            },
+            "thinking": {
+              "src": "assets/thinking.png"
+            },
+            "waiting": {
+              "src": "assets/waiting.png"
+            },
+            "error": {
+              "src": "assets/error.png"
+            }
+          }
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "name": "OpenAWork 示例插件",
+  "plugins": [
+    {
+      "name": "plugin-pet",
+      "path": "demo/plugin-pet",
+      "description": "示例：在页面右下角显示一个随会话状态（空闲 / 思考 / 等待审批 / 失败）切换的界面挂件",
+      "version": "1.0.0",
+      "author": "OpenAWork"
+    }
+  ]
+}
