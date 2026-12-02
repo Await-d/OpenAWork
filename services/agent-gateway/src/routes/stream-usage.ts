@@ -13,4 +13,9 @@ export interface StreamUsageSummary {
   cacheReadTokens?: number;
   cacheWriteTokens?: number;
   cacheTokensAreSeparate?: boolean;
+  /** Provider usage is measured; gateway character-count fallback is estimated. */
+  source?: 'provider' | 'estimated';
+  inputMessageCount?: number;
+  requestShape?: string;
+  messagePrefixShape?: string;
 }

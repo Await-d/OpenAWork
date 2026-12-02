@@ -139,6 +139,11 @@ function extractAuditSummary(payload: unknown): string | null {
     }
   }
 
+  const codeRunSummary = summarizeCodeRunFailure(record);
+  if (codeRunSummary) {
+    return codeRunSummary;
+  }
+
   return summarizeBatchResults(record);
 }
 
@@ -214,6 +219,42 @@ function summarizeBatchResults(record: Record<string, unknown>): string | null {
     : headline;
 
   return truncateAuditString(summary);
+}
+
+/**
+ * `run_code` 的失败详情不在顶层。
+ *
+ * 输出形如 `{ ok:false, result:{ error }, failure:{ kind, message }, calls:[…] }`：
+ * 顶层没有 `message` / `error`，`calls` 也不是 `results`，于是摘要退化成
+ * `Tool error: run_code` —— 读者必须展开 JSON 才知道「哪个子调用、为什么失败」。
+ *
+ * 判据是 `calls` 数组（子调用账本）：只有 run_code 会写它，因此不会把其它工具
+ * 返回的 `result` / `failure` 字段误当摘要。优先 `failure.message` —— 它带
+ * `<ErrorName>: 工具 <名> 返回错误：` 的完整信封，正是排障包分类器要读的形态
+ * （前端 `devtools-troubleshoot-bundle.ts` 按它归类到「工具守卫拒绝」）。
+ */
+function summarizeCodeRunFailure(record: Record<string, unknown>): string | null {
+  if (!Array.isArray(record['calls'])) {
+    return null;
+  }
+
+  const failure = record['failure'];
+  if (failure && typeof failure === 'object') {
+    const message = (failure as Record<string, unknown>)['message'];
+    if (typeof message === 'string' && message.trim().length > 0) {
+      return truncateAuditString(message.trim());
+    }
+  }
+
+  const result = record['result'];
+  if (result && typeof result === 'object') {
+    const error = (result as Record<string, unknown>)['error'];
+    if (typeof error === 'string' && error.trim().length > 0) {
+      return truncateAuditString(error.trim());
+    }
+  }
+
+  return null;
 }
 
 /** 仅测试使用：暴露审计摘要提取逻辑，供 settings 路由测试断言。 */

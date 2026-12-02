@@ -24,7 +24,7 @@ import { requireAuth } from '../infra/auth.js';
 import { parseQuery } from '../infra/parse-request.js';
 import { startRequestWorkflow } from '../runtime/request-workflow.js';
 import { handleSshWorkspaceOp, sshIdentityFrom } from '../workspace/workspace-ssh-routes.js';
-import { WORKSPACE_BROWSABLE_IGNORED_DIRS } from '../workspace/workspace-ignored-dirs.js';
+import { WORKSPACE_SEARCH_IGNORED_DIRS } from '../workspace/workspace-ignored-dirs.js';
 
 /** 单次检索返回上限，防止大工作区把网关内存拖爆。 */
 const MAX_SEARCH_RESULTS = 50;
@@ -126,7 +126,7 @@ export async function workspaceSearchRoutes(
         }
         for (const entry of entries) {
           if (results.length >= maxResults) break;
-          if (WORKSPACE_BROWSABLE_IGNORED_DIRS.has(entry.name)) continue;
+          if (WORKSPACE_SEARCH_IGNORED_DIRS.has(entry.name)) continue;
           const fullPath = join(dirPath, entry.name);
           if (defaultIgnoreManager.shouldIgnore(fullPath)) continue;
           if (entry.isDirectory()) {
@@ -211,7 +211,7 @@ export async function workspaceSearchRoutes(
 
         for (const entry of entries) {
           if (results.length >= maxResults) break;
-          if (WORKSPACE_BROWSABLE_IGNORED_DIRS.has(entry.name)) continue;
+          if (WORKSPACE_SEARCH_IGNORED_DIRS.has(entry.name)) continue;
 
           const fullPath = join(dirPath, entry.name);
           if (defaultIgnoreManager.shouldIgnore(fullPath)) continue;

@@ -11,6 +11,7 @@ import type * as DbModule from '../../infra/db.js';
 import { registerErrorHandler } from '../../infra/error-handler.js';
 import type * as RequestWorkflowModule from '../../runtime/request-workflow.js';
 import type * as SettingsRoutesModule from '../../routes/settings.js';
+import { userDisplayPreferencesPayloadSchema } from '../../user/user-display-preferences.js';
 
 vi.mock('../../mcp/mcp-runtime.js', () => ({
   isMcpServerConnectedForUser: vi.fn(() => false),
@@ -37,6 +38,49 @@ let requestWorkflowPlugin: typeof RequestWorkflowModule.default;
 let settingsRoutes: typeof SettingsRoutesModule.settingsRoutes;
 
 const USER_ID = 'u-display-preferences';
+
+/**
+ * 客户端显示偏好的完整字段清单（手工台账）。
+ *
+ * 来源：`apps/web/src/stores/settings/display-preferences.ts` 的
+ * `pickDisplayPreferenceValues`（27 项）+ `uiState` 的 `workbenchLayoutMode` /
+ * `pinnedSessions`（2 项）。
+ *
+ * web 不反向依赖网关包、网关也不该 import web 的 store，所以只能手工维护。
+ * 新增客户端显示偏好时**必须**同步这里与 schema —— 下面那条覆盖度断言是
+ * 「客户端加了、网关忘了加」这类缺陷唯一的自动化防线。
+ */
+const CLIENT_DISPLAY_PREFERENCE_KEYS = [
+  'showMessageTimestamps',
+  'showProviderLabel',
+  'showModelName',
+  'showDuration',
+  'showStopReason',
+  'showTokenBreakdown',
+  'showEstimatedTokens',
+  'showRequestIndex',
+  'showToolCount',
+  'showMetaLine',
+  'metaLineScope',
+  'executionTraceMode',
+  'showPinnedQuestion',
+  'messageLayout',
+  'showReasoningBlock',
+  'reasoningExpandedByDefault',
+  'toolCallsExpandedByDefault',
+  'toolExpandedOverrides',
+  'defaultDialogueMode',
+  'showComposerStatsBar',
+  'showVoiceInputButton',
+  'showCommandPaletteButton',
+  'showGatewayStatusIndicator',
+  'showTerminalButton',
+  'themeMode',
+  'themeStyle',
+  'fileIconTheme',
+  'workbenchLayoutMode',
+  'pinnedSessions',
+] as const;
 
 const FULL_PAYLOAD = {
   showMessageTimestamps: true,
@@ -70,6 +114,14 @@ const FULL_PAYLOAD = {
   showCommandPaletteButton: true,
   showGatewayStatusIndicator: false,
   showTerminalButton: true,
+  /**
+   * 下面四项曾被 schema 漏掉：`executionTraceMode` / `showPinnedQuestion` 原先根本
+   * 不在网关白名单里，PUT 被 zod 静默剥除、GET 永远拿不到，表现为「换设备后这两项
+   * 自己变回默认」。下面用例的 `toEqual(FULL_PAYLOAD)` 就是它们的回归门——
+   * 只要 schema 再次漏字段，这里会直接报差异。
+   */
+  executionTraceMode: 'minimal',
+  showPinnedQuestion: false,
   themeMode: 'dark',
   themeStyle: 'ocean',
   fileIconTheme: 'minimal',
@@ -285,5 +337,78 @@ describe('settings display-preferences routes', () => {
     } finally {
       await app.close();
     }
+  });
+
+  it('置顶会话列表随显示偏好落库并整包回读（跨端恢复）', async () => {
+    const app = await buildApp();
+    try {
+      const authorization = bearer(app);
+
+      const putResponse = await app.inject({
+        method: 'PUT',
+        url: '/settings/display-preferences',
+        headers: { authorization },
+        payload: { pinnedSessions: ['s-1', 's-2'] },
+      });
+
+      expect(putResponse.statusCode).toBe(200);
+      expect(putResponse.json()).toMatchObject({
+        preferences: { pinnedSessions: ['s-1', 's-2'] },
+      });
+
+      const getResponse = await app.inject({
+        method: 'GET',
+        url: '/settings/display-preferences',
+        headers: { authorization },
+      });
+      expect(getResponse.statusCode).toBe(200);
+      expect(
+        (getResponse.json() as { preferences: Record<string, unknown> }).preferences[
+          'pinnedSessions'
+        ],
+      ).toEqual(['s-1', 's-2']);
+
+      // 整包替换语义：取消置顶必须能被表达（空数组覆盖旧值）。
+      const clearResponse = await app.inject({
+        method: 'PUT',
+        url: '/settings/display-preferences',
+        headers: { authorization },
+        payload: { pinnedSessions: [] },
+      });
+      expect(clearResponse.statusCode).toBe(200);
+      expect(
+        (clearResponse.json() as { preferences: Record<string, unknown> }).preferences[
+          'pinnedSessions'
+        ],
+      ).toEqual([]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('置顶列表里的非字符串项被 schema 拒绝（不写脏数据）', async () => {
+    const app = await buildApp();
+    try {
+      const authorization = bearer(app);
+
+      const response = await app.inject({
+        method: 'PUT',
+        url: '/settings/display-preferences',
+        headers: { authorization },
+        payload: { pinnedSessions: ['s-1', 42] },
+      });
+
+      expect(response.statusCode).toBe(400);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('网关 schema 覆盖客户端全部显示偏好字段（漏字段的回归门）', () => {
+    const schemaKeys = new Set(Object.keys(userDisplayPreferencesPayloadSchema.shape));
+    const missing = CLIENT_DISPLAY_PREFERENCE_KEYS.filter((key) => !schemaKeys.has(key));
+    // 缺一个就意味着：客户端会推、令牌没报错、PUT 回 200、字段被静默剥除，
+    // 只会在换设备时表现为「这项设置自己变回默认」。
+    expect(missing).toEqual([]);
   });
 });

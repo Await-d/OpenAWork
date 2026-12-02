@@ -582,6 +582,27 @@ describe('cron 并发配置', () => {
     // 上限保护：配成 1000 也不会真的开 1000 条并发会话。
     expect(resolveCronMaxConcurrent('1000')).toBe(50);
   });
+
+  it('OPENAWORK_CRON_JOB_TIMEOUT_MS：合法值生效，0 关闭，非法回落默认', async () => {
+    const { resolveCronJobTimeoutMs } = await import('../../cron/router.js');
+    const { DEFAULT_CRON_JOB_TIMEOUT_MS } = await import('../../cron/scheduler.js');
+
+    expect(resolveCronJobTimeoutMs('900000')).toBe(900_000);
+    // 0 是唯一的「显式关闭」：scheduler 侧靠非正数禁用墙钟。
+    expect(resolveCronJobTimeoutMs('0')).toBe(0);
+    // 缺省 / 空串 / 负数 / 非数字都必须回落默认，而不是静默禁用超时保护。
+    expect(resolveCronJobTimeoutMs(undefined)).toBe(DEFAULT_CRON_JOB_TIMEOUT_MS);
+    expect(resolveCronJobTimeoutMs('   ')).toBe(DEFAULT_CRON_JOB_TIMEOUT_MS);
+    expect(resolveCronJobTimeoutMs('-1')).toBe(DEFAULT_CRON_JOB_TIMEOUT_MS);
+    expect(resolveCronJobTimeoutMs('abc')).toBe(DEFAULT_CRON_JOB_TIMEOUT_MS);
+    // 小数必须回落默认而不是取整：`'0.5'` 取整得 0，而 0 表示「关闭墙钟上限」——
+    // 一次配置笔误就静默取消了超时保护。
+    expect(resolveCronJobTimeoutMs('0.5')).toBe(DEFAULT_CRON_JOB_TIMEOUT_MS);
+    expect(resolveCronJobTimeoutMs('1.9')).toBe(DEFAULT_CRON_JOB_TIMEOUT_MS);
+    // 默认值必须能覆盖「读日志 + 改代码 + 跑门禁」这类重任务：实测撞 600s
+    // 上限的那几次都还在正常产出，说明 10 分钟不足以代表「任务挂了」。
+    expect(DEFAULT_CRON_JOB_TIMEOUT_MS).toBeGreaterThanOrEqual(30 * 60_000);
+  });
 });
 
 describe('GET /cron/jobs/:id/history 的摘要开关', () => {

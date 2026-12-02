@@ -216,9 +216,11 @@ export async function registerSettingsModelRoutes(app: FastifyInstance): Promise
       step.succeed(undefined, {
         auto: settings.auto,
         prune: settings.prune,
-        ...(typeof settings.reserved === 'number' ? { reserved: settings.reserved } : {}),
+        recentMessagesKept: settings.recentMessagesKept,
+        ...(settings.reserved !== undefined ? { reserved: settings.reserved } : {}),
+        ...(settings.buffer !== undefined ? { buffer: settings.buffer } : {}),
       });
-      return reply.send(settings);
+      return reply.send({ settings });
     },
   );
 
@@ -229,7 +231,7 @@ export async function registerSettingsModelRoutes(app: FastifyInstance): Promise
       const { step, child } = startRequestWorkflow(request, 'settings.compaction.put');
       const user = request.user as JwtPayload;
 
-      const parsed = parseBody(compactionSettingsSchema, request.body);
+      const parsed = parseBody(compactionSettingsSchema.strict(), request.body);
 
       const saveStep = child('save');
       sqliteRun(
@@ -240,11 +242,13 @@ export async function registerSettingsModelRoutes(app: FastifyInstance): Promise
       saveStep.succeed(undefined, {
         auto: parsed.auto,
         prune: parsed.prune,
-        ...(typeof parsed.reserved === 'number' ? { reserved: parsed.reserved } : {}),
+        recentMessagesKept: parsed.recentMessagesKept,
+        ...(parsed.reserved !== undefined ? { reserved: parsed.reserved } : {}),
+        ...(parsed.buffer !== undefined ? { buffer: parsed.buffer } : {}),
       });
       step.succeed(undefined, { saved: true });
 
-      return reply.send(parsed);
+      return reply.send({ settings: parsed });
     },
   );
 }

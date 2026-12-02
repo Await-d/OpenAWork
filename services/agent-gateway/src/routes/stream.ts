@@ -19,7 +19,10 @@ import {
   readCompactionSettings,
 } from '../compaction/compaction-policy.js';
 import { sqliteGet, sqliteRun } from '../infra/db.js';
-import { publishSessionStateChangedEvent } from '../session/session-state-events-bus.js';
+import {
+  publishSessionStateChangedEvent,
+  type SessionTurnOutcomeValue,
+} from '../session/session-state-events-bus.js';
 import { writeAuditLog } from '../infra/audit-log.js';
 import { describeError, logGatewayError, logGatewayWarn } from '../infra/gateway-logger.js';
 import { isGatewayShuttingDown } from '../infra/gateway-lifecycle.js';
@@ -31,7 +34,11 @@ import {
 } from '../provider/model-router.js';
 import { getProviderForSelection } from '../provider/provider-catalog.js';
 import { WorkflowLogger, createRequestContext } from '@openAwork/logger';
-import { appendSessionMessageV2, listSessionMessagesV2 } from '../message/message-v2-adapter.js';
+import {
+  appendSessionMessageV2,
+  getSessionMessageByRequestId,
+  listSessionMessagesV2,
+} from '../message/message-v2-adapter.js';
 import {
   triggerProactiveCompaction,
   triggerOverflowCompaction,
@@ -148,6 +155,11 @@ import {
 import { resolveSessionRunPriority } from '../session/session-run-priority.js';
 import { noteManualSessionInteraction } from '../task/task-wake-budget.js';
 import {
+  clearSessionStoppedByUser,
+  markSessionStoppedByUser,
+  shouldClearStopOnRequest,
+} from '../session/session-stop-state.js';
+import {
   noteManualSessionInteractionForComposerQueue,
   scheduleComposerQueueAutoRun,
 } from '../session/composer-queue-auto-run.js';
@@ -208,11 +220,13 @@ import { dispatchChatMessage } from '../runtime/plugin-host.js';
 import {
   clearSessionRuntimeThread,
   SESSION_RUNTIME_THREAD_HEARTBEAT_MS,
+  touchRunningSessionActivity,
   touchSessionRuntimeThread,
   upsertSessionRuntimeThread,
 } from '../session/session-runtime-thread-store.js';
 import {
   hasPendingSessionInteraction,
+  markSessionTurnOutcome,
   resolveSessionInteractionStateUpdate,
 } from '../session/session-runtime-state.js';
 import { persistMonthlyUsageRecord } from '../session/usage-records-store.js';
@@ -267,14 +281,23 @@ type PersistedSessionStateStatus = 'idle' | 'running' | 'paused';
  * **必须去重**：本函数每轮被调用多次（起流 / 每个工具边界 / 收尾 / 审批暂停），
  * 无条件下发会把通道刷成噪声。读旧值走 `sessions` 主键（微秒级），比多一次
  * 主键查询更划算。
+ *
+ * **广播必须带上 `last_turn_status`**：客户端列表的失败标识判据是
+ * 「`state_status === 'idle'` 且 `last_turn_status === 'error'`」。只推状态时，
+ * 用户重试一轮成功后收尾回落 `idle` 的那一刻，客户端本地那份 `last_turn_status`
+ * 仍是上一次的 `error`，红点会**闪回来**，直到下一拍 `GET /sessions`（15s 级）
+ * 才纠正。两列在同一个 SELECT 里读，不增加任何往返。
+ *
+ * 因此**调用方必须先写 outcome、再调本函数**（见 `markSessionTurnOutcome` 的
+ * 顺序约束）——否则这里读到的是上一拍的旧值。
  */
 export function setPersistedSessionStateStatus(input: {
   sessionId: string;
   status: PersistedSessionStateStatus;
   userId: string;
 }): void {
-  const previous = sqliteGet<{ state_status: string | null }>(
-    'SELECT state_status FROM sessions WHERE id = ? AND user_id = ?',
+  const previous = sqliteGet<{ last_turn_status: string | null; state_status: string | null }>(
+    'SELECT state_status, last_turn_status FROM sessions WHERE id = ? AND user_id = ?',
     [input.sessionId, input.userId],
   );
 
@@ -289,12 +312,27 @@ export function setPersistedSessionStateStatus(input: {
   }
 
   publishSessionStateChangedEvent({
+    lastTurnStatus: normalizeTurnOutcomeValue(previous.last_turn_status),
     sessionId: input.sessionId,
     stateStatus: input.status,
     timestamp: Date.now(),
     type: 'session.state.changed',
     userId: input.userId,
   });
+}
+
+/**
+ * `last_turn_status` 是 TEXT 列，类型层面只能是 `string`。认不出的值（未来新增的
+ * 终态、或历史脏数据）一律按「无终态结果」下发，而不是把未知值塞进帧里——
+ * 客户端只认识 `completed` / `cancelled` / `error` 三档，多一个值只会让判据失效。
+ */
+function normalizeTurnOutcomeValue(
+  value: string | null | undefined,
+): SessionTurnOutcomeValue | null {
+  if (value === 'completed' || value === 'cancelled' || value === 'error') {
+    return value;
+  }
+  return null;
 }
 
 export async function buildWorkspaceContext(
@@ -1914,6 +1952,15 @@ export async function handleStreamRequest(input: {
   // 单飞锁滞留到 TTL（后续请求恒定 409 SESSION_ALREADY_RUNNING）。与运行时线程
   // 心跳（见下方 heartbeat 定时器）保持同一隔离口径：记录并继续。两步各自隔离，
   // 一步失败不会跳过另一步。
+  // 用户真实发言 → 解除「已停止」抑制，后续子代理完成可以再唤醒本会话。
+  //
+  // 判定**独立**于下面的 `isGatewayInternalRequestKey`：后者把 `team-inbound:user_input:`
+  // 归为网关内部键（它确实是网关兜底生成的），但那正是「用户正在团队会话里打字」。
+  // 用错谓词不会导致少唤醒一次，而是让抑制**永久生效**（用户停过会话、再发言，
+  // 之后子代理完成再也不唤醒它，直到进程重启）。收口在 `shouldClearStopOnRequest`。
+  if (shouldClearStopOnRequest(requestData.clientRequestId)) {
+    clearSessionStoppedByUser({ sessionId: input.sessionId, userId: input.user.sub });
+  }
   if (!isGatewayInternalRequestKey(requestData.clientRequestId)) {
     try {
       noteManualSessionInteraction({ sessionId: input.sessionId, userId: input.user.sub });
@@ -2296,6 +2343,10 @@ export async function handleStreamRequest(input: {
     }
     let shouldKeepPausedState = false;
     const runtimeThreadStartedAt = Date.now();
+    // 新一轮开始：清掉上一轮的终态结果（失败标识不该跟着用户的重试一起留着）。
+    // **顺序不可颠倒**：下面的 `setPersistedSessionStateStatus` 广播时会读
+    // `last_turn_status` 一并下发，先清 outcome 才能让「running + 无终态」同帧发出。
+    markSessionTurnOutcome({ outcome: null, sessionId: input.sessionId, userId: input.user.sub });
     setPersistedSessionStateStatus({
       sessionId: input.sessionId,
       status: 'running',
@@ -2314,6 +2365,13 @@ export async function handleStreamRequest(input: {
       try {
         touchSessionRuntimeThread({
           clientRequestId: requestData.clientRequestId,
+          sessionId: input.sessionId,
+          userId: input.user.sub,
+        });
+        // 长回合里 `updated_at` 可能一直停在起流时刻（没有状态 / 元数据写入），
+        // 让列表里的「活跃时间」与排序持续失真。这里按 60s 阈值补一次（未落后时不写，
+        // 也不会 bump revision —— 见 `SESSION_ACTIVITY_HEARTBEAT_MAX_STALE_MS`）。
+        touchRunningSessionActivity({
           sessionId: input.sessionId,
           userId: input.user.sub,
         });
@@ -2447,6 +2505,51 @@ export async function handleStreamRequest(input: {
           },
         });
         wl.succeed(stepPersistUser);
+
+        // 用户轮必须进入 run event 日志（落库 + 广播给 attach 订阅者）。
+        //
+        // 缺口现场：这条路径原先只写 `message_v2`、**不产生任何 run event**，于是另一个
+        // 已经打开同一会话的端（另一个标签页 / 桌面端与 Web 端并存）attach 重放里根本没有
+        // 这条提问 —— 它只能看到「一句没人问过的回复凭空长出来」。刷新之所以正常，是因为
+        // 刷新走 `/recovery` 快照；丢的恰好是实时性。
+        //
+        // 用 `queueSessionRunEvent` 而**不是** `emitChunk`：后者会同时 `input.writeChunk`
+        // 写给本连接，而发起端在发送瞬间已经用本地有序 id 乐观插入过气泡
+        // （`start-standard-chat-stream.ts` 的 `makeOrderedMessageId()`），两个 id 必然
+        // 不同，`applyStreamUserMessage` 的精确 id 去重挡不住，会追加成第二条气泡。
+        // 因此这里只做「落库 + 广播」，发起端行为零变化、旁观端照常收到。
+        //
+        // `messageId` 必须是 `message_v2` 主键（客户端按它去重）。`persistStreamUserMessage`
+        // 的返回值是**用户可见文本**而不是主键，所以这里按请求 id 回查落库行。
+        // 落库失败会在上面抛错并走错误分支，因此下面的 emit 只在成功路径上执行。
+        const persistedUserMessage = getSessionMessageByRequestId({
+          clientRequestId: requestData.clientRequestId,
+          role: 'user',
+          sessionId: input.sessionId,
+          userId: input.user.sub,
+        });
+        if (persistedUserMessage) {
+          // 本回合**自己**订阅了 `subscribeSessionRunEvents`（用于把别处产生的事件转发给
+          // 本连接），所以必须先把这条事件登记进 `selfEmittedRunEvents` —— 那是该订阅用来
+          // 跳过「本连接已经写过的事件」的既有机制。漏登记等于绕过它，发起端照样会收到
+          // 重复气泡（这正是本次改动首版实测到的失败）。
+          const userMessageEvent: RunEvent = {
+            type: 'user_message',
+            messageId: persistedUserMessage.message.id,
+            text: userVisibleMessage,
+          };
+          selfEmittedRunEvents.add(userMessageEvent);
+          queueSessionRunEvent(input.sessionId, userMessageEvent, {
+            clientRequestId: requestData.clientRequestId,
+          });
+        } else {
+          // 落库成功却查不到（内容被过滤为空等极端情形）：宁可少一条广播，也不要
+          // 用一个假 id 广播 —— 客户端会据此插出一条永远对不上快照的气泡。
+          logGatewayWarn('用户消息已落库但回查不到主键，跳过 user_message 广播', {
+            clientRequestId: requestData.clientRequestId,
+            sessionId: input.sessionId,
+          });
+        }
       }
 
       // Dynamic tool loading: scan workspace {tool,tools}/*.{js,ts} for custom tools
@@ -2784,12 +2887,16 @@ export async function handleStreamRequest(input: {
           wl,
           ctx,
           compactionAutoEnabled: compactionSettings.auto,
-          compactionReservedTokens: compactionSettings.reserved,
+          compactionBuffer: compactionSettings.buffer,
           workspaceCtx,
           injectedPrompt,
           capabilityCatalogPrompt: capabilityContext,
           lspGuidance,
           dialogueModePrompt,
+          // 与工具面同源：PTC 指导是否注入必须看**本轮实际生效**的模式，
+          // 否则「元数据已切 coding、请求仍带 clarify」时会出现
+          // 「提示要求用 run_code，工具面却没有它」的错配。
+          dialogueMode: interactionModes.dialogueMode,
           yoloModePrompt,
           companionPrompt,
           dynamicAgentPrompt,
@@ -2838,7 +2945,14 @@ export async function handleStreamRequest(input: {
               round,
               runId,
               usage: result.usage,
-              context: { userId: input.user.sub, route, autoCompact: compactionSettings.auto },
+              context: {
+                userId: input.user.sub,
+                route,
+                autoCompact: compactionSettings.auto,
+                ...(compactionSettings.buffer !== undefined
+                  ? { compactionBuffer: compactionSettings.buffer }
+                  : {}),
+              },
             }),
           );
           persistMonthlyUsageRecord({
@@ -3057,6 +3171,22 @@ export async function handleStreamRequest(input: {
             shouldKeepPausedState,
           );
           if (!shouldKeepPausedState) {
+            // 收尾结果：模型层返回的 error 也会走到这里（没有抛异常的那类失败）。
+            // **cancelled 必须单独判**：`stream-model-round` 在部分取消场景下是
+            // **正常返回** `stopReason: 'cancelled'`（不是抛 AbortError），只判 error
+            // 会把它记成 `completed`——列表上就成了「正常跑完」，恰好抹掉用户停止这件事。
+            // **必须写在状态广播之前**：广播会读 `last_turn_status` 一并下发，顺序反了
+            // 客户端收到的就是上一拍的旧结果（重试成功后红点闪回）。
+            markSessionTurnOutcome({
+              outcome:
+                result.stopReason === 'error'
+                  ? 'error'
+                  : result.stopReason === 'cancelled'
+                    ? 'cancelled'
+                    : 'completed',
+              sessionId: input.sessionId,
+              userId: input.user.sub,
+            });
             setPersistedSessionStateStatus({
               sessionId: input.sessionId,
               status: 'idle',
@@ -3274,11 +3404,21 @@ export async function handleStreamRequest(input: {
         ...(cascadeSummary ? { cancellation: cascadeSummary } : {}),
       });
       wl.flush(ctx, 200);
+      // 用户主动停止：不算失败，但要留痕（客户端只做弱提示，不报红）。
+      // 先写 outcome 再广播状态，理由同收尾路径（广播会带这一列）。
+      markSessionTurnOutcome({
+        outcome: 'cancelled',
+        sessionId: input.sessionId,
+        userId: input.user.sub,
+      });
       setPersistedSessionStateStatus({
         sessionId: input.sessionId,
         status: 'idle',
         userId: input.user.sub,
       });
+      // 用户主动停止：记下这段窗口。子代理随后完成时不得唤醒本会话，否则用户
+      // 刚停下就会被自动拉起来继续跑（对齐 opencode 的 `interrupted: "user"` 语义）。
+      markSessionStoppedByUser({ sessionId: input.sessionId, userId: input.user.sub });
       return { statusCode: 200, stopReason: 'cancelled' as const };
     }
 
@@ -3306,6 +3446,13 @@ export async function handleStreamRequest(input: {
       transport: input.transport,
       model: route.model,
       ...streamErrorDetail,
+    });
+    // 失败留痕：`state_status` 回落 idle 后，列表要靠这一列才知道「上一轮炸了」。
+    // 先写 outcome 再广播状态，理由同收尾路径（广播会带这一列）。
+    markSessionTurnOutcome({
+      outcome: 'error',
+      sessionId: input.sessionId,
+      userId: input.user.sub,
     });
     setPersistedSessionStateStatus({
       sessionId: input.sessionId,

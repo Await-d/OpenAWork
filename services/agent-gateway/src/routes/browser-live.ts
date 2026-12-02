@@ -245,6 +245,19 @@ function parseInputMessage(value: JsonObject): BrowserLiveInputMessage | null {
     if (!isOptionalNumber(value['clickCount'])) {
       return null;
     }
+    /**
+     * 按键位掩码：0–7 的整数（左=1、右=2、中=4）。
+     *
+     * 它决定 CDP 是否把这段移动当成「带按下的拖动」。旧客户端不带该字段（保持
+     * 缺省），此时行为与改动前一致；带了就必须是合法掩码，否则拒绝整条消息。
+     */
+    const buttons = value['buttons'];
+    if (
+      buttons !== undefined &&
+      (typeof buttons !== 'number' || !Number.isInteger(buttons) || buttons < 0 || buttons > 7)
+    ) {
+      return null;
+    }
 
     const message: Extract<BrowserLiveInputMessage, { kind: 'mouse' }> = {
       ch: 'input',
@@ -258,6 +271,9 @@ function parseInputMessage(value: JsonObject): BrowserLiveInputMessage | null {
     }
     if (value['clickCount'] !== undefined) {
       message.clickCount = value['clickCount'];
+    }
+    if (buttons !== undefined) {
+      message.buttons = buttons;
     }
     return message;
   }

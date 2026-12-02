@@ -100,6 +100,75 @@ describe('browser-live 输入消息解析', () => {
     expect(parseBrowserLiveClientMessage({ ch: 'input', kind: 'text', text: 42 })).toBeNull();
   });
 
+  /**
+   * 鼠标移动的按键位掩码。
+   *
+   * CDP 靠它区分「带按下的拖动」与「悬停移动」；网关是白名单式重建消息，不显式
+   * 解析就会被丢掉，前端发的 `buttons` 永远到不了 Chromium——拖选文本在第一次
+   * 移动后中断（现场就是「跟手一下就断」）。
+   */
+  it('鼠标移动透传按键位掩码，非法掩码整条拒绝', () => {
+    expect(
+      parseBrowserLiveClientMessage({
+        ch: 'input',
+        kind: 'mouse',
+        type: 'mouseMoved',
+        x: 12,
+        y: 34,
+        buttons: 1,
+      }),
+    ).toEqual({ ch: 'input', kind: 'mouse', type: 'mouseMoved', x: 12, y: 34, buttons: 1 });
+
+    // 0（松开 / 悬停）也是合法值：必须能表达「明确没有按键」。
+    expect(
+      parseBrowserLiveClientMessage({
+        ch: 'input',
+        kind: 'mouse',
+        type: 'mouseMoved',
+        x: 1,
+        y: 2,
+        buttons: 0,
+      }),
+    ).toEqual({ ch: 'input', kind: 'mouse', type: 'mouseMoved', x: 1, y: 2, buttons: 0 });
+
+    // 只有三位有意义（左 / 右 / 中）。
+    expect(
+      parseBrowserLiveClientMessage({
+        ch: 'input',
+        kind: 'mouse',
+        type: 'mouseMoved',
+        x: 1,
+        y: 2,
+        buttons: 8,
+      }),
+    ).toBeNull();
+    expect(
+      parseBrowserLiveClientMessage({
+        ch: 'input',
+        kind: 'mouse',
+        type: 'mouseMoved',
+        x: 1,
+        y: 2,
+        buttons: 1.5,
+      }),
+    ).toBeNull();
+    expect(
+      parseBrowserLiveClientMessage({
+        ch: 'input',
+        kind: 'mouse',
+        type: 'mouseMoved',
+        x: 1,
+        y: 2,
+        buttons: '1',
+      }),
+    ).toBeNull();
+
+    // 老客户端不带该字段：保持原语义（不额外补 0，交给 CDP 缺省）。
+    expect(
+      parseBrowserLiveClientMessage({ ch: 'input', kind: 'mouse', type: 'mouseMoved', x: 1, y: 2 }),
+    ).toEqual({ ch: 'input', kind: 'mouse', type: 'mouseMoved', x: 1, y: 2 });
+  });
+
   it('modifiers 只接受 CDP 的 0–15 位掩码', () => {
     expect(
       parseBrowserLiveClientMessage({

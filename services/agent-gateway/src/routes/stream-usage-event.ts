@@ -7,6 +7,7 @@ import { resolveEffectiveContextWindow } from '../compaction/context-window-reso
 import {
   parsePercentageOverride,
   resolveCompactionThreshold,
+  type CompactionBufferSetting,
 } from '../compaction/compaction-parity-contract.js';
 import type { ModelRouteConfig } from '../provider/model-router.js';
 
@@ -15,7 +16,12 @@ export function buildStreamUsageChunk(input: {
   round: number;
   runId: string;
   usage: StreamUsageSummary;
-  context?: { userId: string; route: ModelRouteConfig; autoCompact: boolean };
+  context?: {
+    userId: string;
+    route: ModelRouteConfig;
+    autoCompact: boolean;
+    compactionBuffer?: CompactionBufferSetting;
+  };
 }): StreamUsageChunk {
   const context = input.context;
   const windowTokens =
@@ -35,6 +41,9 @@ export function buildStreamUsageChunk(input: {
                 modelContextWindow: windowTokens,
                 modelMaxOutputTokens: context.route.maxOutputTokens,
                 autoCompactThresholdRatio: context.route.autoCompactThresholdRatio,
+                ...(context.compactionBuffer !== undefined
+                  ? { autoCompactBuffer: context.compactionBuffer }
+                  : {}),
                 autoCompactPercentOverride: parsePercentageOverride(
                   process.env['CLAUDE_AUTOCOMPACT_PCT_OVERRIDE'],
                 ),
@@ -47,6 +56,7 @@ export function buildStreamUsageChunk(input: {
     inputTokens: normalizeTokenCount(input.usage.inputTokens),
     outputTokens: normalizeTokenCount(input.usage.outputTokens),
     totalTokens: normalizeTokenCount(input.usage.totalTokens),
+    ...(input.usage.source ? { source: input.usage.source } : {}),
     ...(contextBudget ? { contextBudget } : {}),
     ...(typeof input.usage.reasoningTokens === 'number'
       ? { reasoningTokens: normalizeTokenCount(input.usage.reasoningTokens) }

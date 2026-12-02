@@ -1,5 +1,6 @@
 import type { FastifyInstance } from 'fastify';
 import { registerSettingsMessageLimitsRoutes } from './settings-message-limits.js';
+import { registerSettingsSessionAutoDeleteRoutes } from './settings-session-auto-delete.js';
 import { registerSettingsUserRoutes } from './settings-user-routes.js';
 import { registerSettingsMcpRoutes } from './settings-mcp-routes.js';
 import { registerSettingsAdminRoutes } from './settings-admin-routes.js';
@@ -12,6 +13,7 @@ import { registerSettingsModelRoutes } from './settings-model-routes.js';
  */
 export async function settingsRoutes(app: FastifyInstance): Promise<void> {
   await registerSettingsMessageLimitsRoutes(app);
+  await registerSettingsSessionAutoDeleteRoutes(app);
   await registerSettingsUserRoutes(app);
   await registerSettingsMcpRoutes(app);
   await registerSettingsAdminRoutes(app);

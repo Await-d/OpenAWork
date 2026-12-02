@@ -162,13 +162,15 @@ async function getRecovery(query: string): Promise<RecoveryBody> {
 }
 
 describe('GET /sessions/:sessionId/recovery — runEventAfterSeq', () => {
-  it('不带 runEventAfterSeq 时仍是全量，且 runEventCursor 为 null（非增量模式语义未定义）', async () => {
+  it('不带 runEventAfterSeq 时回全量，且 runEventCursor 是该 scope 的高水位（非增量模式也返回）', async () => {
     seedActiveStreamWithDeltas(5);
 
     const body = await getRecovery('?messageLimit=10');
 
     expect(body.recovery.session.runEvents).toHaveLength(5);
-    expect(body.recovery.runEventCursor).toBeNull();
+    // 语义已扩展：游标描述「本轮产到哪」，与本次是否增量无关 —— 多端 attach 靠它
+    // 把「本地已重建的内容」与「待补增量」切开（见 session-recovery-run-event-cursor.test.ts）。
+    expect(body.recovery.runEventCursor).toBe(5);
   });
 
   it('带游标时只回该 seq 之后的事件，并把实际交付的最大 seq 回给客户端', async () => {
@@ -243,7 +245,8 @@ describe('GET /sessions/:sessionId/recovery — runEventAfterSeq', () => {
     const body = await getRecovery('?messageLimit=10&runEventAfterSeq=abc');
 
     expect(body.recovery.session.runEvents).toHaveLength(3);
-    expect(body.recovery.runEventCursor).toBeNull();
+    // 退回的是**全量**分支，游标随之按全量口径给出该 scope 的高水位。
+    expect(body.recovery.runEventCursor).toBe(3);
   });
 
   it('空闲会话（无活跃线程）回空数组且游标为 null：客户端据此清空缓冲', async () => {

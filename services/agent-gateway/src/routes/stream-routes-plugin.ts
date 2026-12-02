@@ -7,6 +7,7 @@ import { WorkflowLogger, createRequestContext } from '@openAwork/logger';
 import type { JwtPayload } from '../infra/auth.js';
 import { requireAuth } from '../infra/auth.js';
 import { sqliteGet } from '../infra/db.js';
+import { heldSessionCompactionCache } from '../compaction/held-session-compaction-cache.js';
 import { writeAuditLog } from '../infra/audit-log.js';
 import {
   handleStreamRequest,
@@ -40,6 +41,7 @@ import {
   stopInFlightStreamRequest,
 } from './stream-cancellation.js';
 import { reconcileSessionRuntime } from '../session/session-runtime-reconciler.js';
+import { markSessionStoppedByUser } from '../session/session-stop-state.js';
 import { expireActionableNotificationsForSession } from '../session/notification-store.js';
 import {
   cancelPendingPermissionRequestsByClientRequest,
@@ -187,6 +189,10 @@ export async function streamRoutes(app: FastifyInstance): Promise<void> {
         sessionId,
         userId: user.sub,
       });
+      // 用户主动停止：在这里直接落标记，不依赖 `stream.ts` 的 abort catch——
+      // 无在飞流时（`stopped === 0`）catch 根本不会执行，而那种场景恰恰是
+      // 「会话已空闲时点停止，随后子代理完成把它重新拉起来」。
+      markSessionStoppedByUser({ sessionId, userId: user.sub });
       // 停止 = 这一回合整段断掉：连带作废本回合的待审批 / 待回答交互。
       // 只中止流、不清理 pending 时，reconcile 会因为 pending 交互把会话永久
       // 留在 paused（现象：停止后审批卡仍挂着，停止与审批互相卡住）。
@@ -261,6 +267,9 @@ export async function streamRoutes(app: FastifyInstance): Promise<void> {
         sessionId,
         userId: user.sub,
       });
+      heldSessionCompactionCache.invalidate(sessionId);
+      // 同 `/stream/stop`：无在飞流时也要抑制后续子代理唤醒。
+      markSessionStoppedByUser({ sessionId, userId: user.sub });
       // 整会话停止：连带作废该会话全部待审批 / 待回答交互。否则 reconcile 会因为
       // pending 交互把会话留在 paused——「停止」与「审批」互相卡住。
       const cancelledPermissions = cancelPendingPermissionRequestsForSession({

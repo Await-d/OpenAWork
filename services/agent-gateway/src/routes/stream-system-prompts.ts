@@ -32,35 +32,105 @@ export const TOOL_OUTPUT_REFERENCE_SYSTEM_PROMPT =
  * 历史被重复计入 input。这里显式要求同轮并行 / 用 `batch` 批量提交，并提醒
  * 折叠工具先查目录再调用。
  */
-export const HARNESS_TOOL_CALL_DISCIPLINE_SYSTEM_PROMPT = [
-  '工具调用纪律：',
-  '- 互不依赖的工具调用应尽量在**同一条回复里一起发出**（原生并行），或使用 `batch` 工具批量提交；不要为可并行的调用单开一轮。',
+/**
+ * 工具调用纪律里与 PTC 无关的公共条目。
+ *
+ * 抽出来是为了让「PTC 开启 / 关闭」两个变体**只差第一条**，避免两份文案各自漂移
+ * （改一处漏一处，最终两段提示对同一条纪律给出不同说法）。
+ */
+const TOOL_CALL_DISCIPLINE_COMMON_LINES = [
   '- 只有下一步确实依赖上一步结果时才串行等待；信息收集阶段优先并行。',
   '- `mcp_call` / `mcp_list_tools` / `batch` 本身**不能**作为 batch 的子调用（MCP 调用需要独立审批流）。需要并行的 MCP 调用就在同一条回复里并列发出多个顶层调用。',
   '- 折叠工具（见「可折叠工具目录」）先用 `tool_search` 查准参数再 `tool_invoke`，不要凭记忆猜参数。',
   '- 命令行工具（bash）：parameter 里**禁止出现任何换行**——多行脚本 / heredoc / 多行 python -c 都会被直接拒绝。单行连写用 `&&`（PowerShell 5.1 用 `; if ($?) { ... }`）；需要多行逻辑时先用写文件工具落一个脚本，再用单行命令执行它。同一种写法被拒一次即改走脚本文件，不要原样重试。',
   '- `read_tool_output` 的 toolCallId 只在**当前会话**有效；子代理会话 / 历史会话的 toolCallId 一律不可用，跨会话取内容先在父会话里找到对应引用。',
   '- `websearch` 某个 provider 提示「需要 API Key（宿主配置）」后，该会话之内**不要**再指定这个 provider——重试不会凭空造出密钥，改用 duckduckgo 等免密钥提供商继续任务。',
+];
+
+export const HARNESS_TOOL_CALL_DISCIPLINE_SYSTEM_PROMPT = [
+  '工具调用纪律：',
+  '- 互不依赖的工具调用应尽量在**同一条回复里一起发出**（原生并行），或使用 `batch` 工具批量提交；不要为可并行的调用单开一轮。',
+  ...TOOL_CALL_DISCIPLINE_COMMON_LINES,
 ].join('\n');
+
+/**
+ * PTC 开启时的工具调用纪律变体。
+ *
+ * **为什么必须有这一版**：原版第一条把「`batch` 批量提交」当作独立调用的首选，
+ * 而 PTC 段落要求「多步协作优先 `run_code`」。两段提示并列出现时，模型服从更靠前、
+ * 更具体的那条 —— `batch` 于是长期压过 `run_code`，无论 PTC 段落怎么打磨措辞。
+ *
+ * 这里只把第一条换成 PTC 优先，其余纪律（串行判定 / 防重试 / 折叠工具 / bash 禁换行）
+ * 原样保留：消除的是**矛盾信号**，不是取消纪律。`batch` 仍留在工具面里，仍适用于
+ * 「彼此独立、目标已知、结果有限且需要逐条查看」的场景。
+ */
+export const HARNESS_TOOL_CALL_DISCIPLINE_PTC_SYSTEM_PROMPT = [
+  '工具调用纪律：',
+  '- 多步工具协作**优先用 `run_code` 编排**（见下方 PTC 规则）；只有彼此独立、目标已知、结果数量有限且需要逐条查看的调用，才同轮并行或使用 `batch`。',
+  ...TOOL_CALL_DISCIPLINE_COMMON_LINES,
+].join('\n');
+
+export const PTC_TOOL_SELECTION_SYSTEM_PROMPT = [
+  'PTC（`run_code`）工具选择规则：',
+  '- **动手前先自问两句**：① 这一步之后是否还要基于结果继续调工具？② 是否需要从多个结果里挑选 / 比较 / 计算 / 汇总？任一为「是」，就用 `run_code` 把这段编排进一次调用。',
+  '- 典型必须用：先搜索或列目录拿候选、再按命中决定读哪些；批量读多个文件后只报命中项；对多个结果做归并 / 计数 / 去重 / 校验；带条件的循环取数。',
+  '- 只有「单步操作」或「结果彼此独立且你必须逐条亲眼看完整内容」时才直接调用或用 `batch`。注意 `batch` 会把所有子结果**全量**塞回上下文，`run_code` 只回传你 `return` 的结论。',
+  '- 需要核验时让代码检查完整子调用输出，`return` 命中数、关键字段、少量样本和来源即可，不必把全文回传。',
+  '- 子调用仍受工具可用性、权限与审批限制；遇审批 / 拒绝 / 失败按其结果处理，不要改写调用绕过。',
+].join('\n');
+
+export function isRunCodePromptEnabled(
+  metadataJson: string,
+  /** 本轮**实际生效**的对话模式（请求优先、元数据兜底），与工具面同源。 */
+  dialogueMode?: DialogueMode,
+): boolean {
+  if (globalThis.process?.env?.['OPENAWORK_DISABLE_RUN_CODE'] === '1') return false;
+  try {
+    const metadata: unknown = JSON.parse(metadataJson);
+    if (typeof metadata !== 'object' || metadata === null || Array.isArray(metadata)) {
+      return false;
+    }
+    const record = metadata as Record<string, unknown>;
+    if (record['runCodeDisabled'] === true) return false;
+    // 澄清模式的工具面白名单（`session/clarify-mode-tool-policy.ts`）不含 `run_code`：
+    // `filterEnabledGatewayToolsForDialogueMode` 会把该工具整体剔除。此时若仍注入
+    // 「默认优先用 `run_code`」，模型收到的是一条**做不到**的指令，只会被忽略——
+    // 这正是「提示词怎么改都不触发」的根因之一。提示注入必须与工具面同口径。
+    //
+    // **必须优先用调用方传入的本轮模式**：工具面读的是 `interactionModes.dialogueMode`
+    // （请求优先、元数据兜底），只看 metadata 会在「元数据已切 coding、客户端仍带
+    // clarify」这类过渡请求上分叉——工具被剔除、提示却照常注入，等于没修。
+    // metadata 里的值仅作调用方未提供时的兜底。
+    const effectiveMode = dialogueMode ?? record['dialogueMode'];
+    if (effectiveMode === 'clarify') return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 /**
  * 网络搜索 / 代码搜索 工具的路由策略。
  *
- * 系统同时存在三条网页搜索路径，目的不同，**必须**按下面规则路由，避免
+ * 系统同时存在多条网页搜索路径，目的不同，**必须**按下面规则路由，避免
  * LLM 把原生 `websearch` 工具与多个 MCP 搜索入口视作同义工具反复试用：
  *
- *   1. 默认搜索 MCP：`open_websearch`
- *      - 免 API Key，Gateway 内置适配器，优先用于网页发现。
- *      - 暴露 `search` / `fetch_web` / `fetch_github_readme` 三个工具。
+ *   1. `websearch`（原生 tool）— **网页发现的默认入口**：多 provider 竞速 /
+ *      合并 / 顺序兜底，由用户在 settings 中自行配置 provider 与 API key
+ *      （DDG / Tavily / Exa / Serper / SearXNG / Bocha / 智谱 / Google / Bing
+ *      任选）。
  *
- *   2. `websearch`（原生 tool）— 多 provider 竞速 / 合并 / 顺序兜底，
- *      由用户在 settings 中自行配置 provider 与 API key（DDG / Tavily /
- *      Exa / Serper / SearXNG / Bocha / 智谱 / Google / Bing 任选）。
- *      当默认 MCP 不可用，或用户希望走自定义 provider 时再回退到这里。
+ *   2. `open_websearch`（内置 MCP）— **只提供取正文 / README**：
+ *      `fetch_web` / `fetch_github_readme`。它的 `search` 已被网关收口
+ *      （`builtin-mcps.ts` 的 `disabledTools: ['search']`）——与原生
+ *      `websearch` 完全重复，留着只会让模型在两个等价入口间随机二选一。
+ *      **提示词不得再把 `open_websearch.search` 当首选**：调用它必然返回
+ *      `MCP tool search is disabled for server open_websearch`，等于每次
+ *      联网搜索先白失败一次往返（2026-11-29 排障包第 26 条）。
  *
  *   3. Exa MCP：默认 flat MCP 模式下，系统内置 Exa MCP 会以
  *      `mcp__websearch__web_search_exa` 这类扁平工具名直接出现在本轮
- *      tools 列表中；仅作为前两条路径都不可用时的最后兜底。
+ *      tools 列表中；仅在用户明确需要 Exa 结果时使用。
  *
  *   4. grep.app 公开 GitHub 仓库代码检索同理使用本轮 tools 列表里的
  *      `mcp__grep_app__...` 扁平工具；`web_search` 不擅长这种「查代码示例」
@@ -75,11 +145,11 @@ export function buildWebSearchRoutingSystemPrompt(
   options: WebSearchRoutingPromptOptions = {},
 ): string {
   const flatMcpToolsEnabled = options.flatMcpToolsEnabled ?? !isFlatMcpToolsDisabled();
-  const openWebSearchPrimary = flatMcpToolsEnabled
-    ? '- 优先使用本轮工具列表中实际存在的 `mcp__open_websearch__search` 做网页发现；需要公开网页正文或 GitHub README 时，再用同 server 的 `fetch_web` / `fetch_github_readme`'
-    : '- 优先使用 `mcp_call({ serverId: "open_websearch", toolName: "search", arguments: {...} })` 做网页发现；需要正文或 README 时使用同 server 的 `fetch_web` / `fetch_github_readme`';
-  const nativeWebSearchFallback =
-    '- 若 `open_websearch` 当前不可用，回退到 `websearch` 工具（原生多 provider / 用户自定义 provider）';
+  const webSearchPrimary =
+    '- 网页发现默认用原生 `websearch` 工具（多 provider 编排 / 合并 / 顺序兜底，provider 与 API key 由用户在设置里配置）';
+  const openWebSearchFetchTools = flatMcpToolsEnabled
+    ? '- 需要公开网页正文或 GitHub README 时，用 `mcp__open_websearch__fetch_web` / `mcp__open_websearch__fetch_github_readme`；**不要**调用它的 `search`（已收口，必然返回 disabled 错误）'
+    : '- 需要正文或 GitHub README 时，用 `mcp_call({ serverId: "open_websearch", toolName: "fetch_web" })` / `fetch_github_readme`；**不要**调用它的 `search`（已收口，必然返回 disabled 错误）';
   const exaMcpFallback = flatMcpToolsEnabled
     ? '- 只有前两条路径都不可用，或你明确需要 Exa 结果时，才回退到本轮工具列表中实际存在的 `mcp__websearch__web_search_exa`；不要调用未列出的 MCP 工具名'
     : '- 只有前两条路径都不可用，或你明确需要 Exa 结果时，才回退到 `mcp_call({ serverId: "websearch", toolName: "web_search_exa", arguments: {...} })`';
@@ -91,11 +161,11 @@ export function buildWebSearchRoutingSystemPrompt(
     '网络搜索 / 代码搜索 路由策略：',
     '',
     '【网页与时效性信息】',
-    openWebSearchPrimary,
-    nativeWebSearchFallback,
+    webSearchPrimary,
+    openWebSearchFetchTools,
     exaMcpFallback,
-    '- 不要为了同一个普通网页查询在同一轮里连续试完三条搜索路径；只有上一条明确失败、限流或结果明显不够时才继续回退',
-    '- 用户要抓取、查找、获取、展示互联网上已经存在的图片时：先用 `open_websearch` 找到页面或图片；只有 `open_websearch` 不可用时再回退到 `websearch`，然后用 `webfetch` 抓取具体图片 URL；这不是图片生成任务',
+    '- 不要为了同一个普通网页查询在同一轮里连续试完多条搜索路径；只有上一条明确失败、限流或结果明显不够时才继续回退',
+    '- 用户要抓取、查找、获取、展示互联网上已经存在的图片时：先用 `websearch` 找到页面或图片，再用 `webfetch` 抓取具体图片 URL；这不是图片生成任务',
     '- 只有用户明确要求创建、画、设计、生成一张新的图片时，才允许调用 `generate_image`；不要把“抓取网络图片 / 展示已有图片”误路由到图片生成工具',
     '',
     '【公开仓库的代码检索】',
@@ -395,6 +465,8 @@ export interface SystemPromptChainInput {
   dialogueModePrompt?: string | null;
   yoloModePrompt?: string | null;
   flatMcpToolsEnabled?: boolean;
+  /** 当前会话是否向模型暴露 run_code；仅在可用时注入 PTC 使用指导。 */
+  runCodeEnabled?: boolean;
   memoryBlock?: string | null;
   thinkingLanguagePrompt?: string | null;
   dynamicAgentPrompt?: string | null;
@@ -459,7 +531,13 @@ export function buildSystemPromptChain(input: SystemPromptChainInput): string[] 
     input.yoloModePrompt ?? YOLO_MODE_PLACEHOLDER,
     // Slot 9: Tool output reference strategy + 工具调用纪律 + 网络/代码搜索 路由策略
     TOOL_OUTPUT_REFERENCE_SYSTEM_PROMPT,
-    HARNESS_TOOL_CALL_DISCIPLINE_SYSTEM_PROMPT,
+    // PTC 开启时换用变体：原版第一条把「`batch` 批量提交」当作独立调用的首选，
+    // 与下方 PTC 段落「多步优先 `run_code`」直接冲突；两段并列时模型服从更靠前、
+    // 更具体的那条，`batch` 于是长期压过 `run_code`。
+    input.runCodeEnabled === true
+      ? HARNESS_TOOL_CALL_DISCIPLINE_PTC_SYSTEM_PROMPT
+      : HARNESS_TOOL_CALL_DISCIPLINE_SYSTEM_PROMPT,
+    ...(input.runCodeEnabled === true ? [PTC_TOOL_SELECTION_SYSTEM_PROMPT] : []),
     buildWebSearchRoutingSystemPrompt({
       flatMcpToolsEnabled: input.flatMcpToolsEnabled,
     }),
@@ -506,7 +584,13 @@ export function buildTwoPartSystemPrompts(input: SystemPromptChainInput): {
     input.dialogueModePrompt ?? DIALOGUE_MODE_PLACEHOLDER,
     input.yoloModePrompt ?? YOLO_MODE_PLACEHOLDER,
     TOOL_OUTPUT_REFERENCE_SYSTEM_PROMPT,
-    HARNESS_TOOL_CALL_DISCIPLINE_SYSTEM_PROMPT,
+    // PTC 开启时换用变体：原版第一条把「`batch` 批量提交」当作独立调用的首选，
+    // 与下方 PTC 段落「多步优先 `run_code`」直接冲突；两段并列时模型服从更靠前、
+    // 更具体的那条，`batch` 于是长期压过 `run_code`。
+    input.runCodeEnabled === true
+      ? HARNESS_TOOL_CALL_DISCIPLINE_PTC_SYSTEM_PROMPT
+      : HARNESS_TOOL_CALL_DISCIPLINE_SYSTEM_PROMPT,
+    ...(input.runCodeEnabled === true ? [PTC_TOOL_SELECTION_SYSTEM_PROMPT] : []),
     buildWebSearchRoutingSystemPrompt({
       flatMcpToolsEnabled: input.flatMcpToolsEnabled,
     }),

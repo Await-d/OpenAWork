@@ -1,4 +1,5 @@
 import type {
+  DialogueMode,
   FileDiffContent,
   MessageContent,
   RunEvent,
@@ -26,10 +27,28 @@ export const MAX_CONTINUATION_ROUNDS = 10;
 import {
   isCompactionThresholdReached,
   parsePercentageOverride,
+  type CompactionBufferSetting,
 } from '../compaction/compaction-parity-contract.js';
 import { isMicrocompactEnabled, microcompactMessages } from '../compaction/microcompact.js';
 import { boundInlineImages } from '../message/image-request-budget.js';
-import { stripMediaPayloadsForEstimate } from '../compaction/media-payload-estimate.js';
+import {
+  buildBudgetedModelRequest,
+  estimateModelMessagesTokens,
+  estimateProviderRequestTokens,
+  estimateTokensFromText,
+  createRequestShapeFingerprint,
+  createMessagePrefixFingerprints,
+  estimateRequestTokensFromMeasuredAnchor,
+} from './stream-model-request.js';
+export {
+  estimateModelMessagesTokens,
+  estimateProviderRequestTokens,
+  estimateTokensFromText,
+  estimateTokensWithCjkWeight,
+  createRequestShapeFingerprint,
+  createMessagePrefixFingerprints,
+  estimateRequestTokensFromMeasuredAnchor,
+} from './stream-model-request.js';
 import { classifyUpstreamError, describeUpstreamErrorForUser } from '../provider/retry-classify.js';
 import {
   toModelMessages,
@@ -65,7 +84,8 @@ export function resolveModelRoundOverflow(input: {
   readonly autoCompactPercentOverride?: number;
   readonly autoCompactThresholdRatio?: number;
   readonly contextLimitError: ReturnType<typeof parseContextLimitError>;
-  readonly compactionReservedTokens?: number;
+  /** 自动压缩前预留的余量（`"20%"` 或 token 数）。 */
+  readonly compactionBuffer?: CompactionBufferSetting;
 }): boolean {
   if (input.contextLimitError !== null) {
     return true;
@@ -84,13 +104,44 @@ export function resolveModelRoundOverflow(input: {
     ...(input.autoCompactThresholdRatio !== undefined
       ? { autoCompactThresholdRatio: input.autoCompactThresholdRatio }
       : {}),
+    ...(input.compactionBuffer !== undefined ? { autoCompactBuffer: input.compactionBuffer } : {}),
   });
+}
+
+/**
+ * 轮末 overflow 使用完整请求估算补齐缺失的 provider 输入用量。
+ *
+ * anchor 已包含其匹配历史中的 input/cache tokens，后缀也按完整请求估算；
+ * 因此该数值本身就是含缓存的总输入估算。标记为 estimated 且关闭额外 cache
+ * 累加，避免把 anchor 内的缓存用量重复计算或误报为 provider measured usage。
+ */
+export function resolveModelRoundOverflowUsage(
+  usage: StreamUsageSummary | undefined,
+  measuredAnchorTokens: number | undefined,
+): StreamUsageSummary | undefined {
+  if (measuredAnchorTokens === undefined || !Number.isFinite(measuredAnchorTokens)) {
+    return usage;
+  }
+  if (usage?.source === 'provider' && usage.inputTokens > 0) {
+    return usage;
+  }
+  const outputTokens = usage?.outputTokens ?? 0;
+  const reasoningTokens = usage?.reasoningTokens;
+  return {
+    inputTokens: measuredAnchorTokens,
+    outputTokens,
+    totalTokens: measuredAnchorTokens + outputTokens + (reasoningTokens ?? 0),
+    source: 'estimated',
+    cacheTokensAreSeparate: false,
+    ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
+  };
 }
 import {
   THINKING_LANGUAGE_HINT_MARKERS,
   buildSyntheticRequestContextBlock,
   buildTwoPartSystemPrompts,
   detectThinkingLanguageHintFromText,
+  isRunCodePromptEnabled,
   type SyntheticRequestContext,
 } from './stream-system-prompts.js';
 import type { resolveModelRoute } from '../provider/model-router.js';
@@ -117,7 +168,6 @@ import {
 import { makeSessionEventId } from '../session/session-event.js';
 import {
   buildNativeModel,
-  extractNativeSystemFromUnifiedMessages,
   runUpstreamStream,
   wrapGatewayToolsForNativeDeclarationsOnly,
 } from '../v2-runtime/upstream/index.js';
@@ -298,48 +348,6 @@ export function toUpstreamStreamSummary(
       ? {}
       : { openaiServiceTier: diagnostics.openaiServiceTier }),
   };
-}
-
-/**
- * 粗略 token 估算（~4 字符/token）。仅在 provider 流式响应不回 usage（token 全 0）时
- * 作为团队度量 / 月度用量统计的兜底，保证「用了却归零」不再发生；有真实 usage 时不启用。
- *
- * 导出仅为单测；运行时只在本模块内 onFinish 处调用。
- */
-export function estimateTokensFromText(text: string | null | undefined): number {
-  if (!text) return 0;
-  return Math.ceil(text.length / 4);
-}
-
-/** 估算一组发往模型的消息的输入 token 数（按整体 JSON 序列化长度近似）。导出仅为单测。 */
-export function estimateModelMessagesTokens(messages: readonly unknown[]): number {
-  if (!Array.isArray(messages) || messages.length === 0) return 0;
-  let chars = 0;
-  for (const message of messages) {
-    try {
-      const content = (message as { content?: unknown })?.content;
-      chars +=
-        typeof content === 'string'
-          ? content.length
-          : JSON.stringify(stripMediaPayloadsForEstimate(content ?? '')).length;
-    } catch {
-      // 序列化失败（极少）跳过该条，不阻塞估算。
-    }
-  }
-  return Math.ceil(chars / 4);
-}
-
-/** Estimate the complete provider request, including system prompts and tool schemas. */
-export function estimateProviderRequestTokens(input: {
-  readonly system: readonly unknown[];
-  readonly messages: readonly unknown[];
-  readonly tools: unknown;
-}): number {
-  try {
-    return Math.ceil(JSON.stringify(stripMediaPayloadsForEstimate(input)).length / 4);
-  } catch {
-    return estimateModelMessagesTokens([...input.system, ...input.messages]);
-  }
 }
 
 type WorkflowStepHandle = ReturnType<WorkflowLogger['start']>;
@@ -1135,6 +1143,14 @@ function mergeStreamUsageSummary(
     ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
     ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
     ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
+    ...(primary.source !== undefined ? { source: primary.source } : {}),
+    ...(primary.inputMessageCount !== undefined
+      ? { inputMessageCount: primary.inputMessageCount }
+      : {}),
+    ...(primary.requestShape !== undefined ? { requestShape: primary.requestShape } : {}),
+    ...(primary.messagePrefixShape !== undefined
+      ? { messagePrefixShape: primary.messagePrefixShape }
+      : {}),
   };
 }
 
@@ -1228,7 +1244,7 @@ export async function runModelRound(input: {
   wl: WorkflowLogger;
   ctx: ReturnType<typeof createRequestContext>;
   compactionAutoEnabled?: boolean;
-  compactionReservedTokens?: number;
+  compactionBuffer?: CompactionBufferSetting;
   workspaceCtx: string | null;
   injectedPrompt?: string | null;
   /**
@@ -1238,6 +1254,14 @@ export async function runModelRound(input: {
   capabilityCatalogPrompt?: string | null;
   lspGuidance?: string | null;
   dialogueModePrompt?: string | null;
+  /**
+   * 本轮**实际生效**的对话模式（请求优先、元数据兜底），与工具面同源。
+   *
+   * 供 `isRunCodePromptEnabled` 判定是否注入 PTC 指导：澄清模式的工具面白名单
+   * 不含 `run_code`，只按元数据判断会在「元数据已切 coding、客户端仍带 clarify」
+   * 这类过渡请求上分叉（提示注入了、工具却被剔除）。
+   */
+  dialogueMode?: DialogueMode;
   yoloModePrompt?: string | null;
   flatMcpToolsEnabled?: boolean;
   companionPrompt?: string | null;
@@ -1429,6 +1453,7 @@ export async function runModelRound(input: {
     dialogueModePrompt: input.dialogueModePrompt,
     yoloModePrompt: input.yoloModePrompt,
     flatMcpToolsEnabled: input.flatMcpToolsEnabled,
+    runCodeEnabled: isRunCodePromptEnabled(input.sessionContext.metadataJson, input.dialogueMode),
     thinkingLanguagePrompt,
     dynamicAgentPrompt: input.dynamicAgentPrompt,
     startWorkContext: input.startWorkContext,
@@ -1628,6 +1653,8 @@ export async function runModelRound(input: {
       completedAt: Date.now(),
       firstContentAt: state.firstContentAt,
       modelID: input.route.model,
+      variant: input.route.variant,
+      status: reason === 'error' || reason === 'cancelled' ? 'error' : 'final',
       replaceExisting: true,
       ...(routeProviderId ? { providerID: routeProviderId } : {}),
       ...(input.agentId ? { agentId: input.agentId } : {}),
@@ -1725,16 +1752,6 @@ export async function runModelRound(input: {
       model: input.route.model,
     });
 
-    // Extract leading system messages from the conversation so they can be
-    // passed via the native client's dedicated `system` parameter instead of being
-    // embedded in the `messages` array. This avoids the SDK's
-    // "system messages in messages can be a security risk" warning while
-    // preserving the multi-segment system-prompt design (stable prefix +
-    // dynamic suffix) used for prompt-cache breakpoints.
-    const { system: systemMessages, messages: nonSystemModelMessages } =
-      extractNativeSystemFromUnifiedMessages(allUnifiedMessages);
-    const modelMessages = nonSystemModelMessages;
-
     // Declarations-only ToolSet — the gateway's `enabledTools` are
     // already JSON-schema'd, so we wrap them without an `execute` and
     // let the existing OpenAWork agent loop in `routes/stream.ts`
@@ -1744,15 +1761,62 @@ export async function runModelRound(input: {
       input.enabledTools.length > 0
         ? wrapGatewayToolsForNativeDeclarationsOnly(input.enabledTools)
         : undefined;
+    const { system: systemMessages, messages: modelMessages } = buildBudgetedModelRequest({
+      messages: allUnifiedMessages,
+      tools: v2Tools ?? [],
+      userId: input.userId,
+      route: input.route,
+    });
+
+    const requestShape = createRequestShapeFingerprint({
+      system: systemMessages,
+      tools: v2Tools ?? [],
+    });
+    const messagePrefixShapes = createMessagePrefixFingerprints(modelMessages);
+    const measuredAnchorTokens = estimateRequestTokensFromMeasuredAnchor({
+      anchors: messagesV2.flatMap((message) =>
+        message.info.role === 'assistant'
+          ? [
+              {
+                source: message.info.tokens.usageSource,
+                status: message.info.status,
+                providerId: message.info.providerID,
+                modelId: message.info.modelID,
+                variant: message.info.variant,
+                agentId: message.info.agent,
+                inputTokens:
+                  message.info.tokens.input +
+                  message.info.tokens.cache.read +
+                  message.info.tokens.cache.write,
+                inputMessageCount: message.info.tokens.usageInputMessageCount,
+                requestShape: message.info.tokens.usageRequestShape,
+                messagePrefixShape: message.info.tokens.usageMessagePrefixShape,
+              },
+            ]
+          : [],
+      ),
+      current: {
+        providerId: routeProviderId ?? 'unknown',
+        modelId: input.route.model,
+        ...(input.route.variant ? { variant: input.route.variant } : {}),
+        ...(input.agentId ? { agentId: input.agentId } : {}),
+        requestShape,
+        messagePrefixShapes,
+      },
+      system: systemMessages,
+      messages: modelMessages,
+      tools: v2Tools ?? [],
+    });
+    const requestInputTokens =
+      measuredAnchorTokens ??
+      estimateProviderRequestTokens({
+        system: systemMessages,
+        messages: modelMessages,
+        tools: v2Tools ?? [],
+      });
 
     if (input.beforeUpstreamCall) {
-      const compacted = await input.beforeUpstreamCall(
-        estimateProviderRequestTokens({
-          system: systemMessages,
-          messages: modelMessages,
-          tools: v2Tools ?? [],
-        }),
-      );
+      const compacted = await input.beforeUpstreamCall(requestInputTokens);
       if (compacted) {
         return runModelRound({ ...input, beforeUpstreamCall: undefined });
       }
@@ -1830,6 +1894,9 @@ export async function runModelRound(input: {
           const cacheWriteTokens = normalizeTokenCount(usage.inputTokenDetails?.cacheWriteTokens);
           let rawInputTokens = normalizeTokenCount(usage.inputTokens);
           let rawOutputTokens = normalizeTokenCount(usage.outputTokens);
+          let usageSource: StreamUsageSummary['source'] = 'provider';
+          let usageInputMessageCount = modelMessages.length;
+          let usageRequestShape = requestShape;
           // 兜底：部分 provider 流式响应不回 usage（token 全 0）。为了让团队度量
           // 面板与月度用量统计不至于「用了却归零」，按 ~4 字符/token 的粗略口径，
           // 从本轮入参消息 / 已累积的助手文本估算。仅在 provider 完全没给时启用，
@@ -1840,17 +1907,30 @@ export async function runModelRound(input: {
             cacheReadTokens === 0 &&
             cacheWriteTokens === 0
           ) {
-            const estimatedInput = estimateModelMessagesTokens(modelMessages);
+            // measured anchor 只用于补足“当前请求”的输入估算；它仍是估算值，不能
+            // 伪装成 provider usage。anchor 估值已包含 system/tools 与匹配历史前缀，
+            // 因而此分支的 cache 计数仍为 0，不能再把历史缓存 token 加第二次。
+            const estimatedInput =
+              measuredAnchorTokens ?? estimateModelMessagesTokens(modelMessages);
             const estimatedOutput = estimateTokensFromText(state.assistantText);
             if (estimatedInput > 0 || estimatedOutput > 0) {
               rawInputTokens = estimatedInput;
               rawOutputTokens = estimatedOutput;
+              usageSource = 'estimated';
+              usageInputMessageCount = modelMessages.length;
+              usageRequestShape = requestShape;
             }
           }
           const nextUsage: StreamUsageSummary = {
             inputTokens: Math.max(0, rawInputTokens - cacheReadTokens - cacheWriteTokens),
             outputTokens: Math.max(0, rawOutputTokens - reasoningTokens),
             totalTokens: normalizeTokenCount(usage.totalTokens ?? rawInputTokens + rawOutputTokens),
+            source: usageSource,
+            inputMessageCount: usageInputMessageCount,
+            requestShape: usageRequestShape,
+            ...(messagePrefixShapes[usageInputMessageCount - 1]
+              ? { messagePrefixShape: messagePrefixShapes[usageInputMessageCount - 1] }
+              : {}),
             ...(reasoningTokens > 0 ? { reasoningTokens } : {}),
             ...(cacheReadTokens > 0 ? { cacheReadTokens } : {}),
             ...(cacheWriteTokens > 0 ? { cacheWriteTokens } : {}),
@@ -2071,7 +2151,7 @@ export async function runModelRound(input: {
       input.route.contextWindowOverride,
     );
     const overflow = resolveModelRoundOverflow({
-      usage: v2Usage,
+      usage: resolveModelRoundOverflowUsage(v2Usage, measuredAnchorTokens),
       effectiveContextWindow: effectiveCtxWindow,
       modelMaxOutputTokens: input.route.maxOutputTokens,
       autoCompactPercentOverride: parsePercentageOverride(
@@ -2079,7 +2159,7 @@ export async function runModelRound(input: {
       ),
       autoCompactThresholdRatio: input.route.autoCompactThresholdRatio,
       contextLimitError: streamedContextLimitError,
-      compactionReservedTokens: input.compactionReservedTokens,
+      compactionBuffer: input.compactionBuffer,
     });
     return {
       overflow,

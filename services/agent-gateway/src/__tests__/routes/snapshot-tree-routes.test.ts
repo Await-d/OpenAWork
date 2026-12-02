@@ -91,6 +91,25 @@ vi.mock('../../tools/file-diff-format.js', () => ({
 }));
 
 vi.mock('node:fs', () => ({
+  // 网关在**模块求值期**就会解析数据目录（`storage-paths.ts` → `gateway-bootstrap-config.ts`
+  // 的 `readBootstrapConfig`），而这条链路用的是同步 fs API。mock 必须把它们都提供出来，
+  // 否则本文件连 import 都过不去（曾报 `No "existsSync" export is defined on the "node:fs" mock`）。
+  //
+  // 语义统一为「引导配置不存在 / 写入是空操作」：数据目录固定回落到平台默认值，
+  // 测试不依赖真实磁盘上的 bootstrap 文件。`promises.readFile` 保持原样，
+  // 它服务的是快照引擎的按文件容错用例。
+  existsSync: () => false,
+  readFileSync: (path: string) => {
+    const err = new Error(
+      `ENOENT: no such file or directory, open '${path}'`,
+    ) as NodeJS.ErrnoException;
+    err.code = 'ENOENT';
+    throw err;
+  },
+  writeFileSync: () => undefined,
+  mkdirSync: () => undefined,
+  renameSync: () => undefined,
+  unlinkSync: () => undefined,
   promises: {
     readFile: async (path: string) => {
       // A specific file can be marked unreadable with a non-ENOENT errno to

@@ -292,6 +292,38 @@ describe('workspace routes', () => {
     }
   });
 
+  it('GET /workspace/tree 只剪 node_modules：.git / dist / temp 等目录一律可见', async () => {
+    for (const dir of ['.git', 'dist', 'temp', '.vscode', 'node_modules']) {
+      mkdirSync(join(projectRoot, dir), { recursive: true });
+    }
+    // `.gitignore` 命中项（`temp/` / `dist/`）与内置硬拒绝项（`.git`）都必须出现在
+    // 树里：可见性只由 `WORKSPACE_TREE_IGNORED_DIRS` 决定，与 `.gitignore` /
+    // 访问控制解耦。曾经的实现拿 `shouldIgnore` 当树的可见性判据，于是这些目录
+    // 整片消失且界面没有任何解释。
+    writeFileSync(join(projectRoot, '.gitignore'), 'temp/\ndist/\n', 'utf8');
+
+    const app = await buildApp();
+    try {
+      const response = await app.inject({
+        method: 'GET',
+        url: `/workspace/tree?path=${encodeURIComponent(projectRoot)}&depth=1`,
+        headers: { authorization: bearer(app) },
+      });
+
+      expect(response.statusCode).toBe(200);
+      const names = (response.json() as { nodes: Array<{ name: string }> }).nodes.map(
+        (node) => node.name,
+      );
+      expect(names).toContain('.git');
+      expect(names).toContain('dist');
+      expect(names).toContain('temp');
+      expect(names).toContain('.vscode');
+      expect(names).not.toContain('node_modules');
+    } finally {
+      await app.close();
+    }
+  });
+
   it('GET /workspace/file 对超出指定 workspaceRoot 的文件返回中文越界错误', async () => {
     const filePath = join(projectRoot, 'notes.txt');
     const nestedRoot = join(projectRoot, 'nested');
@@ -309,9 +341,12 @@ describe('workspace routes', () => {
       });
 
       expect(response.statusCode).toBe(403);
-      expect(response.json()).toMatchObject({
-        error: '目标路径超出当前工作区范围。',
-      });
+      // 越界文案必须带上目标与边界根：只给一句「超出当前工作区范围」，用户无法
+      // 自查是哪个根在生效（2026-11-30 排障包的 14 条 403 全部只能靠猜）。
+      const body = response.json() as { error: string };
+      expect(body.error).toContain('目标路径超出当前工作区范围：');
+      expect(body.error).toContain(filePath);
+      expect(body.error).toContain(nestedRoot);
     } finally {
       await app.close();
     }
@@ -1410,6 +1445,217 @@ describe('workspace routes — SSH 远程文件检索', () => {
       expect(body.directories).toEqual([]);
       expect(body.error).toContain('example.com:22');
       expect(body.error).toContain('未连接');
+    } finally {
+      await app.close();
+    }
+  });
+});
+
+describe('POST /workspace/entries/delete', () => {
+  it('批量删除多个文件，逐条返回成功', async () => {
+    writeFileSync(join(projectRoot, 'batch-a.ts'), 'a', 'utf8');
+    writeFileSync(join(projectRoot, 'batch-b.ts'), 'b', 'utf8');
+
+    const app = await buildApp();
+    try {
+      const response = await app.inject({
+        method: 'POST',
+        url: '/workspace/entries/delete',
+        headers: { authorization: bearer(app) },
+        payload: {
+          paths: [join(projectRoot, 'batch-a.ts'), join(projectRoot, 'batch-b.ts')],
+          sessionId: SESSION_ID,
+        },
+      });
+
+      expect(response.statusCode).toBe(200);
+      const body = response.json();
+      expect(body).toMatchObject({ ok: true, deleted: 2, failed: 0 });
+      expect(body.results).toHaveLength(2);
+      expect(body.results.every((entry: { ok: boolean }) => entry.ok)).toBe(true);
+      // 磁盘状态必须与响应一致：只报成功但文件还在是最难排查的一类缺陷。
+      expect(() => readFileSync(join(projectRoot, 'batch-a.ts'))).toThrow();
+      expect(() => readFileSync(join(projectRoot, 'batch-b.ts'))).toThrow();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('目录按递归删除', async () => {
+    const dir = join(projectRoot, 'batch-dir');
+    mkdirSync(join(dir, 'nested'), { recursive: true });
+    writeFileSync(join(dir, 'nested', 'deep.ts'), 'x', 'utf8');
+
+    const app = await buildApp();
+    try {
+      const response = await app.inject({
+        method: 'POST',
+        url: '/workspace/entries/delete',
+        headers: { authorization: bearer(app) },
+        payload: { paths: [dir], sessionId: SESSION_ID },
+      });
+
+      expect(response.statusCode).toBe(200);
+      expect(response.json()).toMatchObject({ ok: true, deleted: 1, failed: 0 });
+      expect(() => readFileSync(join(dir, 'nested', 'deep.ts'))).toThrow();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('部分失败仍返回 200，逐条带中文原因', async () => {
+    // 设计要点：把「1 成功 1 失败」压成一句笼统 4xx，用户无法知道哪条没删掉。
+    writeFileSync(join(projectRoot, 'batch-ok.ts'), 'x', 'utf8');
+
+    const app = await buildApp();
+    try {
+      const response = await app.inject({
+        method: 'POST',
+        url: '/workspace/entries/delete',
+        headers: { authorization: bearer(app) },
+        payload: {
+          paths: [join(projectRoot, 'batch-ok.ts'), join(projectRoot, 'batch-missing.ts')],
+          sessionId: SESSION_ID,
+        },
+      });
+
+      expect(response.statusCode).toBe(200);
+      const body = response.json();
+      expect(body).toMatchObject({ ok: false, deleted: 1, failed: 1 });
+      expect(body.results[0]).toMatchObject({ ok: true });
+      expect(body.results[1]).toMatchObject({ ok: false, error: '目标路径不存在。' });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('拒绝删除会话工作区根目录本身', async () => {
+    const app = await buildApp();
+    try {
+      const response = await app.inject({
+        method: 'POST',
+        url: '/workspace/entries/delete',
+        headers: { authorization: bearer(app) },
+        payload: { paths: [projectRoot], sessionId: SESSION_ID },
+      });
+
+      expect(response.statusCode).toBe(200);
+      const body = response.json();
+      expect(body).toMatchObject({ ok: false, deleted: 0, failed: 1 });
+      expect(body.results[0]).toMatchObject({ error: '不能直接操作工作区根目录。' });
+      // 根目录必须还在：这条用例真正防的是「把整个工作区删掉」。
+      mkdirSync(join(projectRoot, 'still-alive'), { recursive: true });
+      expect(() => readFileSync(join(projectRoot, 'still-alive', 'x.txt'))).toThrow();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('空路径数组被 schema 拒绝', async () => {
+    const app = await buildApp();
+    try {
+      const response = await app.inject({
+        method: 'POST',
+        url: '/workspace/entries/delete',
+        headers: { authorization: bearer(app) },
+        payload: { paths: [], sessionId: SESSION_ID },
+      });
+
+      expect(response.statusCode).toBe(400);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('超过单次上限被 schema 拒绝', async () => {
+    const tooMany = Array.from({ length: 201 }, (_unused, index) =>
+      join(projectRoot, 'f-' + index + '.ts'),
+    );
+
+    const app = await buildApp();
+    try {
+      const response = await app.inject({
+        method: 'POST',
+        url: '/workspace/entries/delete',
+        headers: { authorization: bearer(app) },
+        payload: { paths: tooMany, sessionId: SESSION_ID },
+      });
+
+      expect(response.statusCode).toBe(400);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('重复路径只处理一次，不产生「删成功了还报错」', async () => {
+    const target = join(projectRoot, 'batch-dup.ts');
+    writeFileSync(target, 'x', 'utf8');
+
+    const app = await buildApp();
+    try {
+      const response = await app.inject({
+        method: 'POST',
+        url: '/workspace/entries/delete',
+        headers: { authorization: bearer(app) },
+        payload: { paths: [target, target], sessionId: SESSION_ID },
+      });
+
+      expect(response.statusCode).toBe(200);
+      const body = response.json();
+      expect(body).toMatchObject({ ok: true, deleted: 1, failed: 0 });
+      expect(body.results).toHaveLength(1);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('SSH 远程工作区明确拒绝，让客户端回退逐条删除', async () => {
+    seedSshWorkspaceSession();
+    // 真实链路里「会话绑定 SSH」是运行时绑定注册表 + 连接状态共同决定的，
+    // 只插 sessions 行会被解析成 unbound，测不到 SSH 分支。
+    registerSshService('connected');
+
+    const app = await buildApp();
+    try {
+      const response = await app.inject({
+        method: 'POST',
+        url: '/workspace/entries/delete',
+        headers: { authorization: bearer(app) },
+        payload: {
+          paths: [join(SSH_REMOTE_ROOT, 'a.ts')],
+          sessionId: SSH_SESSION_ID,
+          sshConnectionId: SSH_CONNECTION_ID,
+        },
+      });
+
+      expect(response.statusCode).toBe(400);
+      expect(response.json()).toMatchObject({ code: 'batch_not_supported_for_ssh' });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('只带 sessionId 的 SSH 绑定会话同样被拒绝，不能落到本地删除', async () => {
+    // 前端对 SSH 绑定会话**只发 sessionId**（`sshConnectionId` 仅用于草稿会话）。
+    // 只按 body 里的 sshConnectionId 判定会漏判，把远端路径交给本机 fsp.rm ——
+    // 在 Linux 网关上会删掉同名本地文件，且不可撤销。
+    seedSshWorkspaceSession();
+    registerSshService('connected');
+
+    const app = await buildApp();
+    try {
+      const response = await app.inject({
+        method: 'POST',
+        url: '/workspace/entries/delete',
+        headers: { authorization: bearer(app) },
+        payload: {
+          paths: [join(SSH_REMOTE_ROOT, 'a.ts')],
+          sessionId: SSH_SESSION_ID,
+        },
+      });
+
+      expect(response.statusCode).toBe(400);
+      expect(response.json()).toMatchObject({ code: 'batch_not_supported_for_ssh' });
     } finally {
       await app.close();
     }

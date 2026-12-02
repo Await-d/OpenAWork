@@ -182,6 +182,48 @@ describe('settings routes error contracts', () => {
     expect(extractAuditSummaryForTesting({ data: { error: '深层错误' } })).toBe('深层错误');
   });
 
+  it('run_code 的失败摘要取自 failure.message，不退化成 Tool error: run_code', () => {
+    // 真实形态：网关把子工具失败包成「工具 <名> 返回错误：」，vm 再补 `Error: `，
+    // 顶层没有 message / error，旧实现只剩 `Tool error: run_code` —— 读者必须展开
+    // JSON 才知道哪个子调用、为什么失败。
+    const summary = extractAuditSummaryForTesting({
+      ok: false,
+      result: {
+        error: 'Error: 工具 bash 返回错误：Command substitution `$(...)` is not allowed.',
+      },
+      calls: [
+        {
+          tool: 'bash',
+          identity: 'bash#f31f30b151718bc7',
+          status: 'error',
+          isError: true,
+          preview: 'Command substitution `$(...)` is not allowed.',
+        },
+      ],
+      failure: {
+        kind: 'exception',
+        message: 'Error: 工具 bash 返回错误：Command substitution `$(...)` is not allowed.',
+      },
+    });
+
+    expect(summary).toBe(
+      'Error: 工具 bash 返回错误：Command substitution `$(...)` is not allowed.',
+    );
+  });
+
+  it('failure 缺失时退回 result.error，无 calls 账本时不读这两个字段', () => {
+    expect(
+      extractAuditSummaryForTesting({
+        calls: [],
+        result: { error: 'SyntaxError: Unexpected identifier' },
+      }),
+    ).toBe('SyntaxError: Unexpected identifier');
+
+    // 没有 calls 账本 ⇒ 不是 run_code，`result` / `failure` 不得被当成摘要
+    // （其它工具可能返回同名字段，读了会把结构误当错误文本）。
+    expect(extractAuditSummaryForTesting({ result: { error: '不应被当摘要' } })).toBeNull();
+  });
+
   it('PUT /settings/plugins 保存 desktopControl 并由 GET 返回', async () => {
     const app = await buildApp();
     try {

@@ -813,12 +813,15 @@ async function continueFromApprovedToolResult(input: {
           wl,
           ctx,
           compactionAutoEnabled: compactionSettings.auto,
-          compactionReservedTokens: compactionSettings.reserved,
+          compactionBuffer: compactionSettings.buffer,
           workspaceCtx,
           injectedPrompt,
           capabilityCatalogPrompt: capabilityContext,
           lspGuidance,
           dialogueModePrompt,
+          // 与工具面同源（`effectiveDialogueMode` 来自 `resolveStreamInteractionModes`）：
+          // 后台续跑同样要按本轮实际模式决定是否注入 PTC 指导。
+          dialogueMode: effectiveDialogueMode,
           yoloModePrompt,
           companionPrompt,
           flatMcpToolsEnabled,
@@ -861,7 +864,14 @@ async function continueFromApprovedToolResult(input: {
               round,
               runId,
               usage: result.usage,
-              context: { userId: input.userId, route, autoCompact: compactionSettings.auto },
+              context: {
+                userId: input.userId,
+                route,
+                autoCompact: compactionSettings.auto,
+                ...(compactionSettings.buffer !== undefined
+                  ? { compactionBuffer: compactionSettings.buffer }
+                  : {}),
+              },
             }),
           );
           persistMonthlyUsageRecord({

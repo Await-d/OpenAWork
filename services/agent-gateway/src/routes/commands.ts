@@ -12,7 +12,11 @@ import { resolveTaskGraphProjectRoot } from '../task/task-graph-root.js';
 import { buildCommandDescriptors } from './command-descriptors.js';
 import { taskManager } from './command-executors.js';
 import { extractCommandArgs } from './command-args.js';
-import { executeCompactCommand, requireCompactionSummary } from './compact-command.js';
+import {
+  describeCompactionFailure,
+  executeCompactCommand,
+  requireCompactionSummary,
+} from './compact-command.js';
 import { executeHandoffCommand } from './handoff-command.js';
 import { executeInitDeepCommand } from './init-deep-command.js';
 import {
@@ -207,6 +211,7 @@ export async function commandsRoutes(app: FastifyInstance): Promise<void> {
 }
 
 export const __testing = {
+  describeCompactionFailure,
   requireCompactionSummary,
   executeStartWorkDoneClaimCommand,
   executeStartWorkReviewCommand,

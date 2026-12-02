@@ -10,10 +10,26 @@
  *
  *   ← { type: 'sync' }            客户端握手 / 每次重连成功后发
  *   → { type: 'notification.snapshot', notifications, browserBroadcasts,
- *       pendingActionableCount }  服务端回当前权威快照
+ *       pendingActionableCount, sessionStates }  服务端回当前权威快照
+ *                                 其中 `sessionStates` 是该用户当前 running / paused
+ *                                 的会话清单（见下方「快照必须带会话运行态」）
  *   → { type: 'notification.changed', reason, pendingActionableCount, timestamp }
  *                                   脏标记：红点用权威值即时更新，列表由客户端拉一次 HTTP
+ *   → { type: 'session.state.changed', sessionId, stateStatus, lastTurnStatus, timestamp }
+ *                                   会话运行态脏标记：侧栏那一行按它改
+ *   → { type: 'composer_queue.changed', sessionId, reason, timestamp }
+ *                                   待发队列脏标记：客户端收到后重读该会话的队列全量
  *   ← { type: 'ping' } / → { type: 'pong' }  应用层保活
+ *
+ * **为什么三种脏标记共用一条连接**：每页面已经常驻 2 条长连接（本通道 + 会话 attach），
+ * 而 HTTP/1.1 下浏览器对同一 origin 只给 6 条——每多开一条独立通道，可同时打开的页面
+ * 数就少一页（而且 EventSource 排队时永不 `onopen`，表现为无限退避重连）。所以新事件
+ * 一律作为**新帧**挂在这里，而不是新连接。
+ *
+ * **`composer_queue.changed` 只带 sessionId + reason，不带队列内容**：服务端是唯一
+ * 真相源，客户端收到后走既有的 `GET /sessions/:id/composer-queue` 重读全量。这样就不
+ * 存在「WS 与 REST 两套序列化漂移」以及「增量与全量谁的顺序权威」两个问题（与
+ * `notification.changed` 完全同构）。
  *
  * 为什么需要 `sync`：总线明确「不持久化、不重放」，断线期间的事件必然丢失。因此
  * 一致性由握手快照兜底——重连后补一次全量即可，无需任何定时轮询。
@@ -30,6 +46,10 @@ import {
   type NotificationChangedEvent,
 } from '../session/notification-events-bus.js';
 import {
+  subscribeToComposerQueueEvents,
+  type ComposerQueueChangedEvent,
+} from '../session/composer-queue-events-bus.js';
+import {
   subscribeToSessionStateEvents,
   type SessionStateChangedEvent,
 } from '../session/session-state-events-bus.js';
@@ -37,6 +57,7 @@ import {
   buildPendingNotificationSnapshot,
   reconcileActionableNotifications,
 } from '../session/notification-store.js';
+import { listActiveSessionStates } from '../session/session-active-states.js';
 import { logGatewayWarn } from '../infra/gateway-logger.js';
 
 const HEARTBEAT_INTERVAL_MS = 10_000;
@@ -99,9 +120,25 @@ export async function notificationEventsRoutes(app: FastifyInstance): Promise<vo
         }
       };
 
+      /**
+       * 快照必须带会话运行态。
+       *
+       * `session.state.changed` 走的是**不持久化、不重放**的内存总线：WS 断线窗口
+       * 内发生的「别的端起了一轮」不会在重连后补发。而客户端唯一的对齐手段过去是
+       * 15s 级别的轮询（`GET /sessions` 与空闲期 `/status` 探测同节拍），跨机器访问
+       * 时 WS 更容易断（代理 / NAT 空闲回收 / 网络抖动），于是现场表现就是
+       * 「另一端早就动了，这一端过很久才跟上」。
+       *
+       * 把它附在握手快照里，任何一次重连都能**立刻**对齐：只要 WS 偶尔能连上，
+       * 状态就不会滞后到轮询节拍。
+       */
       const sendSnapshot = (): boolean => {
         const snapshot = buildPendingNotificationSnapshot(userId, SNAPSHOT_LIMIT);
-        return safeSend(socket, { type: 'notification.snapshot', ...snapshot });
+        return safeSend(socket, {
+          type: 'notification.snapshot',
+          ...snapshot,
+          sessionStates: listActiveSessionStates(userId),
+        });
       };
 
       const closeSocket = (code: number, reason: string, errorCode?: string): void => {
@@ -147,9 +184,29 @@ export async function notificationEventsRoutes(app: FastifyInstance): Promise<vo
         },
       );
 
+      /**
+       * 待发队列变化（脏标记），同样复用这条连接。
+       *
+       * 为什么必须下发：队列落在服务端，而客户端过去只有「进会话时水合」这一条读取
+       * 路径——A 端排队一条消息，B 端（同会话、已打开）看不到它，直到重进会话才刷新；
+       * A 端移出，B 端面板仍挂着。
+       *
+       * 投递失败不关通道：丢掉一帧只是「另一个端的队列晚一拍才更新」，而重进会话 /
+       * 下一次成功投递都会把它拉回来——与 `session.state.changed` 同一取舍。
+       */
+      const stopComposerQueueSubscribing = subscribeToComposerQueueEvents(
+        (event: ComposerQueueChangedEvent) => {
+          if (event.userId !== userId) return;
+          if (!safeSend(socket, event)) {
+            logGatewayWarn(`[notification-events] 待发队列事件投递失败（user=${userId}）`);
+          }
+        },
+      );
+
       unsubscribe = () => {
         stopSubscribing();
         stopSessionStateSubscribing();
+        stopComposerQueueSubscribing();
       };
 
       heartbeat = setInterval(() => {

@@ -290,3 +290,111 @@ describe('slimMessagesForRecovery — 整文件快照结构保留', () => {
     expect(snapshot['before'] as string).toContain('truncated');
   });
 });
+
+/**
+ * `modified_files_summary` 的 `files[].before` / `after` 是**整文件全文**：
+ * 实测单条 15.31 MiB / 401 个文件（库里该类 part 合计 232 MiB）。
+ *
+ * 而 `slimContentItem` 原先只处理 `tool_result` / `tool_call`，其余类型原样返回——
+ * 于是这 15 MB **完全不经过瘦身**直接进客户端，解析成对象约 22 MiB、再序列化成
+ * `content` 字符串（含中文 → UTF-16 每字符 2 字节）约 25 MiB。切几个活跃会话就能
+ * 把标签页压到 1.5 GB（现场反馈）。
+ *
+ * 所有消费方都只读元数据：卡片渲染 `file` / `status` / `additions` / `deletions`
+ * （且最多 6 条），`affected-changes` 按 `file` / `clientRequestId` 反查请求键，
+ * 模型侧只读 `title` + `summary`。完整内容走
+ * `GET /sessions/:id/file-changes?includeText=true`。
+ */
+function modifiedFilesSummaryMessage(fileCount: number, bodyLength: number): Message {
+  return {
+    id: 'summary-msg-1',
+    role: 'assistant',
+    createdAt: 1,
+    content: [
+      {
+        type: 'modified_files_summary',
+        title: `本轮修改了 ${fileCount} 个文件`,
+        summary: 'a.ts · +1 / -1',
+        files: Array.from({ length: fileCount }, (_, index) => ({
+          file: `/repo/f${index}.ts`,
+          before: 'a'.repeat(bodyLength),
+          after: 'b'.repeat(bodyLength),
+          additions: 1,
+          deletions: 1,
+          status: 'modified' as const,
+          clientRequestId: `req-${index}`,
+        })),
+      },
+    ],
+  } as Message;
+}
+
+describe('slimMessagesForRecovery — modified_files_summary 剥离全文', () => {
+  it('把 files[].before / after 置空，且保留全部清单元数据', () => {
+    const [slimMsg] = slimMessagesForRecovery([modifiedFilesSummaryMessage(401, 20_000)]);
+    const summary = slimMsg!.content[0] as {
+      type: string;
+      title: string;
+      summary: string;
+      files: Array<{
+        file: string;
+        before: string;
+        after: string;
+        additions: number;
+        deletions: number;
+        status?: string;
+        clientRequestId?: string;
+      }>;
+    };
+
+    // 清单条数不变：卡片要显示「另外还有 N 个文件变更未展开」。
+    expect(summary.files).toHaveLength(401);
+    expect(summary.title).toBe('本轮修改了 401 个文件');
+    expect(summary.summary).toBe('a.ts · +1 / -1');
+
+    // 元数据逐项保留。
+    expect(summary.files[0]!.file).toBe('/repo/f0.ts');
+    expect(summary.files[0]!.additions).toBe(1);
+    expect(summary.files[0]!.deletions).toBe(1);
+    expect(summary.files[0]!.status).toBe('modified');
+    expect(summary.files[0]!.clientRequestId).toBe('req-0');
+    expect(summary.files[400]!.file).toBe('/repo/f400.ts');
+
+    // 全文被剥离。
+    expect(summary.files.every((file) => file.before === '' && file.after === '')).toBe(true);
+  });
+
+  it('体积从数十 MB 压到几十 KB 量级', () => {
+    const original = modifiedFilesSummaryMessage(401, 20_000);
+    const [slimMsg] = slimMessagesForRecovery([original]);
+
+    const beforeBytes = Buffer.byteLength(JSON.stringify(original.content), 'utf8');
+    const afterBytes = Buffer.byteLength(JSON.stringify(slimMsg!.content), 'utf8');
+
+    // 原始 ≈ 401 × 40000 字符 ≈ 15 MB；剥离后只剩路径与计数。
+    expect(beforeBytes).toBeGreaterThan(15 * 1024 * 1024);
+    expect(afterBytes).toBeLessThan(100 * 1024);
+    expect(beforeBytes / afterBytes).toBeGreaterThan(100);
+  });
+
+  it('不污染原对象（库里同一批 files 可能被其它路径共享）', () => {
+    const original = modifiedFilesSummaryMessage(2, 100);
+    const files = (original.content[0] as { files: Array<{ before: string }> }).files;
+
+    slimMessagesForRecovery([original]);
+
+    expect(files[0]!.before).toBe('a'.repeat(100));
+    expect(files[1]!.before).toBe('a'.repeat(100));
+  });
+
+  it('没有 files 的畸形 summary 不会抛错', () => {
+    const malformed = {
+      id: 'summary-bad',
+      role: 'assistant',
+      createdAt: 1,
+      content: [{ type: 'modified_files_summary', title: 'x', summary: 'y', files: [] }],
+    } as unknown as Message;
+
+    expect(() => slimMessagesForRecovery([malformed])).not.toThrow();
+  });
+});

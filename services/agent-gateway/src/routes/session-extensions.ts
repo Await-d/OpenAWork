@@ -124,10 +124,11 @@ function requireOwnedSession(
   return { sessionId, userId: user.sub };
 }
 
-function describeExtensionState(sessionId: string): Record<string, unknown> {
+function describeExtensionState(sessionId: string, userId: string): Record<string, unknown> {
   const origin = resolveSessionExtensionOrigin(sessionId);
-  const skills = listSessionSkills(sessionId);
-  const servers = listSessionMcpServers(sessionId);
+  const skills = listSessionSkills(sessionId, userId);
+  // 传 caller 身份：存储层据此做 `user_id` 纵深防御过滤（见 `listSessionMcpServers`）。
+  const servers = listSessionMcpServers(sessionId, userId);
   const settings = getSessionExtensionSettings(sessionId);
   return {
     sessionId,
@@ -170,7 +171,7 @@ export async function sessionExtensionsRoutes(app: FastifyInstance): Promise<voi
         step.fail('session not found or not owned');
         return reply;
       }
-      return reply.send(describeExtensionState(owned.sessionId));
+      return reply.send(describeExtensionState(owned.sessionId, owned.userId));
     },
   );
 
@@ -208,7 +209,7 @@ export async function sessionExtensionsRoutes(app: FastifyInstance): Promise<voi
         step.fail('revision conflict');
         return reply.status(409).send({ error: '配置已被其他端修改，请刷新后重试。' });
       }
-      return reply.send(describeExtensionState(owned.sessionId));
+      return reply.send(describeExtensionState(owned.sessionId, owned.userId));
     },
   );
 
@@ -303,7 +304,7 @@ export async function sessionExtensionsRoutes(app: FastifyInstance): Promise<voi
         return reply.status(404).send({ error: '目标条目不存在。' });
       }
       step.succeed(parsed.remove ? 'entry removed' : 'entry disabled');
-      return reply.send({ ok: true, ...describeExtensionState(owned.sessionId) });
+      return reply.send({ ok: true, ...describeExtensionState(owned.sessionId, owned.userId) });
     },
   );
 
