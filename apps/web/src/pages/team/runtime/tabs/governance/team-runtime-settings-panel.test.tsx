@@ -2,6 +2,10 @@
 
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  resetConfirmActionResult,
+  setConfirmActionResult,
+} from '../../../../../test/mocks/shared-ui-dialogs.js';
 
 const resetResult = {
   roleLayer: 'reception',
@@ -136,6 +140,8 @@ import { TeamRuntimeSettingsPanel } from './team-runtime-settings-panel.js';
 
 afterEach(() => {
   cleanup();
+  // 复位放在 afterEach：放在用例末尾时，断言失败会跳过它，状态泄漏给后续用例。
+  resetConfirmActionResult();
   vi.restoreAllMocks();
   vi.clearAllMocks();
 });
@@ -143,7 +149,7 @@ afterEach(() => {
 describe('TeamRuntimeSettingsPanel', () => {
   it('确认后恢复角色 SOUL 默认值并回填编辑器', async () => {
     mocks.resetPersona.mockResolvedValue(resetResult);
-    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
+    setConfirmActionResult(true);
 
     render(
       <TeamRuntimeSettingsPanel
@@ -157,13 +163,13 @@ describe('TeamRuntimeSettingsPanel', () => {
 
     fireEvent.click(screen.getByRole('button', { name: '重置为默认' }));
 
+    // 确认是异步的（await confirmAction 之后才发请求），状态回填又晚于请求返回：
+    // 三条断言都必须留在 waitFor 里，否则并发跑（CI 满负载）时同步断言会读到中间态。
     await waitFor(() => {
       expect(mocks.resetPersona).toHaveBeenCalledWith('token-1', 'reception');
+      expect(mocks.applyPersonaResponse).toHaveBeenCalledWith(resetResult);
+      expect(screen.getByDisplayValue('# 默认接待 SOUL')).toBeTruthy();
+      expect(screen.getByText('已恢复为最新默认')).toBeTruthy();
     });
-    expect(mocks.applyPersonaResponse).toHaveBeenCalledWith(resetResult);
-    expect(screen.getByDisplayValue('# 默认接待 SOUL')).toBeTruthy();
-    expect(screen.getByText('已恢复为最新默认')).toBeTruthy();
-
-    confirmSpy.mockRestore();
   });
 });

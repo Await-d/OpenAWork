@@ -66,6 +66,17 @@ export function buildTeamMessageEntries(input: BuildTeamMessageEntriesInput): Ch
           presentationMode: 'team',
           resolveInlinePermissionActions: input.resolveInlinePermissionActions,
           ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+          /**
+           * team 没有「单条活跃请求 id」可用：多层级各自跑、各自有 requestId，
+           * 而主会话的 startStream 也没把 requestId 落进 state，因此拿不到
+           * chat 那边的 `activeStreamClientRequestId`。这里用**本视图是否在流式**
+           * 做近似：跑的时候整段过程保留展开，跑完再折。
+           *
+           * 取舍：流式期间更早的历史轮次也会保持展开（多显示过程，不丢信息）；
+           * 反过来用 `message.status` 判定则会把**正在跑**的那一轮提前折叠，
+           * 那才是用户会立刻察觉的错误方向。
+           */
+          turnActive: input.visibleStreaming,
         }),
       ...(message.role === 'assistant'
         ? {
@@ -116,6 +127,8 @@ export function buildTeamStreamingMessageEntry(
       renderStreamingChatMessageContentWithOptions(m, {
         presentationMode: 'team',
         resolveInlinePermissionActions: input.resolveInlinePermissionActions,
+        // 流式占位消息本身就是「回合进行中」。
+        turnActive: true,
       }),
     groupIdentityKey:
       streamingMessage.agentId?.trim() ||

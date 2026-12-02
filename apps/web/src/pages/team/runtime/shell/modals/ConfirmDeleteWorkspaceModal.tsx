@@ -32,6 +32,10 @@ const OVERLAY_STYLE: CSSProperties = {
   placeItems: 'center',
   background: 'color-mix(in srgb, var(--bg-base) 60%, transparent)',
   backdropFilter: 'blur(4px)',
+  // 与 ModalShell 同口径：遮罩可整体滚动（内容超出时仍能滚到按钮）。
+  padding: 24,
+  overflowY: 'auto',
+  overscrollBehavior: 'contain',
 };
 
 const MODAL_STYLE: CSSProperties = {
@@ -45,6 +49,11 @@ const MODAL_STYLE: CSSProperties = {
   padding: 22,
   display: 'grid',
   gap: 12,
+  // 卡片不超过视口，内部滚动而不是把整页撑高（否则底部按钮够不到）。
+  // 内联样式只能写一个长度单位：用全平台可用的 `vh`，`dvh` 在老浏览器上整条失效。
+  maxHeight: 'calc(100vh - 48px)',
+  overflowY: 'auto',
+  overscrollBehavior: 'contain',
 };
 
 const HERO_STYLE: CSSProperties = {

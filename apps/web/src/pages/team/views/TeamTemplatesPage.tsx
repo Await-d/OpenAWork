@@ -42,6 +42,7 @@ import { TemplateListSidebar } from './templates/TemplateListSidebar.js';
 import { TemplateLayerRosterEditor } from './templates/TemplateLayerRosterEditor.js';
 import { RolePromptPreviewPanel } from '../runtime/shared/RolePromptPreviewPanel.js';
 import { TemplateMetaHeader } from './templates/TemplateMetaHeader.js';
+import { confirmAction } from '@openAwork/shared-ui';
 import { TemplateRosterToolbar } from './templates/TemplateRosterToolbar.js';
 import { TemplateModelConfigModal } from './templates/TemplateModelConfigModal.js';
 import { CustomRoleModal, type CustomRoleDraft } from './templates/CustomRoleModal.js';
@@ -483,15 +484,18 @@ export default function TeamTemplatesPage() {
     });
   }, [accessToken, draft.memberSlots, draft.modelAssignStrategy, poolCandidates, workflowsClient]);
 
-  const guardSwitch = useCallback(() => {
-    if (dirty) {
-      return window.confirm('当前有未保存的修改，确定要切换吗？');
-    }
-    return true;
+  const guardSwitch = useCallback(async () => {
+    if (!dirty) return true;
+    return confirmAction({
+      title: '放弃未保存的修改',
+      description: '当前模板有未保存的修改，切换后这些修改会丢失。',
+      confirmLabel: '放弃修改并切换',
+      tone: 'danger',
+    });
   }, [dirty]);
 
-  const handleStartCreate = useCallback(() => {
-    if (!guardSwitch()) return;
+  const handleStartCreate = useCallback(async () => {
+    if (!(await guardSwitch())) return;
     setSelectedId(null);
     setDraft({
       ...EMPTY_TEMPLATE_STATE,
@@ -557,7 +561,7 @@ export default function TeamTemplatesPage() {
 
   const handleDuplicate = useCallback(async () => {
     if (!selectedTemplate) return;
-    if (!guardSwitch()) return;
+    if (!(await guardSwitch())) return;
     const ok = await duplicateTemplate(selectedTemplate);
     if (ok) {
       templatePrefs.recordUsage(selectedTemplate.id); // 复制是「采用该模板」的强信号
@@ -730,8 +734,10 @@ export default function TeamTemplatesPage() {
               <button
                 type="button"
                 onClick={() => {
-                  if (!guardSwitch()) return;
-                  importInputRef.current?.click();
+                  void (async () => {
+                    if (!(await guardSwitch())) return;
+                    importInputRef.current?.click();
+                  })();
                 }}
                 title="从 JSON 文件导入模板（导入为新建草稿）"
                 style={{
@@ -802,9 +808,11 @@ export default function TeamTemplatesPage() {
           selectedId={creating ? null : selectedId}
           loading={templateLoading}
           onSelect={(id) => {
-            if (!guardSwitch()) return;
-            setCreating(false);
-            setSelectedId(id);
+            void (async () => {
+              if (!(await guardSwitch())) return;
+              setCreating(false);
+              setSelectedId(id);
+            })();
           }}
           onCreate={handleStartCreate}
           canCreate={canCreateTemplate}

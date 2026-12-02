@@ -481,18 +481,29 @@ export function rawListToEntries(
     // 附件是磁盘型产物，按**该消息所属会话**取流：这里必须用层的 sessionIds，
     // 而不是某个全局「当前会话」—— team feed 里每层可能来自不同会话。
     const layerSessionId = layerData.sessionIds[0];
+    /**
+     * 「该层是否在跑」= 该层存在流式占位消息（View 层注入，流式结束即被正式消息取代）。
+     *
+     * team 拿不到 chat 那种「单条活跃请求 id」：多层级各自跑、各自有 requestId，
+     * 而主会话的 startStream 也没把 requestId 落进 state，所以按层近似——这一层
+     * 在跑时它的历史轮次保持展开，跑完再折。取舍见 `build-team-message-entries.tsx`
+     * 同名参数处的注释（多展开不丢信息，反过来才会把正在跑的那轮提前折掉）。
+     */
+    const layerStreaming = layerData.streamingMessage != null;
     const renderContent =
       message.status === 'streaming'
         ? (m: ChatMessage) =>
             renderStreamingChatMessageContentWithOptions(m, {
               presentationMode: 'team',
               resolveInlinePermissionActions,
+              turnActive: true,
             })
         : (m: ChatMessage) =>
             renderChatMessageContentWithOptions(m, {
               presentationMode: 'team',
               resolveInlinePermissionActions,
               ...(layerSessionId ? { sessionId: layerSessionId } : {}),
+              turnActive: layerStreaming,
             });
 
     return {

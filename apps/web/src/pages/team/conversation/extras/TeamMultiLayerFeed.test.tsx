@@ -175,3 +175,52 @@ describe('TeamMultiLayerFeed · resolveRawListOrdering 合并顺序', () => {
     expect(ids).toEqual(['a0', 'a1', 'b0', 'c0']);
   });
 });
+
+describe('TeamMultiLayerFeed · 折叠执行过程的 turnActive', () => {
+  const historyWithProcess: ChatMessage = {
+    id: 'history-with-process',
+    role: 'assistant',
+    content: '',
+    parts: [
+      { id: 'r1', type: 'reasoning', text: '先看一下现状。' },
+      {
+        id: 't1',
+        type: 'tool',
+        toolCallId: 'call-1',
+        toolName: 'bash',
+        input: {},
+        output: 'ok',
+        status: 'completed',
+      },
+    ],
+  };
+
+  function renderHistory(layer: LayerMessages) {
+    const entries = rawListToEntries([makeRawItem(historyWithProcess, layer)]);
+    const entry = entries[0];
+    if (!entry) throw new Error('未生成渲染 entry');
+    return render(<>{entry.renderContent(historyWithProcess)}</>);
+  }
+
+  it('本层不在流式 → 历史消息的执行过程折叠成一行（默认档 collapse-after-answer）', () => {
+    const { container } = renderHistory(makeLayer({ layer: 'pm1' }));
+
+    // 折叠头存在，且段内内容（工具卡）不渲染
+    expect(container.querySelector('.execution-trace-header')).not.toBeNull();
+    expect(container.querySelector('.execution-trace-body')).toBeNull();
+  });
+
+  it('本层在流式 → 历史消息的执行过程保持展开', () => {
+    const streamingMessage: ChatMessage = {
+      id: 'streaming:session-1',
+      role: 'assistant',
+      content: '继续输出',
+      status: 'streaming',
+    };
+    const { container } = renderHistory(makeLayer({ layer: 'pm1', streamingMessage }));
+
+    // 展开态：段内内容已渲染（工具卡在其中），折叠头仍在
+    expect(container.querySelector('.execution-trace-body')).not.toBeNull();
+    expect(container.querySelector('.execution-trace-header')).not.toBeNull();
+  });
+});

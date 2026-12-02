@@ -43,6 +43,7 @@ import {
   isSessionBusyForSidebar,
   resolveSessionSidebarRunState,
   TEAM_CONVERSATION_ACTIVE_POLL_INTERVAL_MS,
+  TEAM_CONVERSATION_CHILD_TURN_LIMIT,
   TEAM_CONVERSATION_INITIAL_TURN_LIMIT,
   TEAM_CONVERSATION_LOAD_MORE_TURN_INCREMENT,
   TEAM_CONVERSATION_POLL_INTERVAL_MS,
@@ -336,6 +337,10 @@ export function useTeamConversationSnapshot(
       const sessionsClient = createSessionsClient(gatewayUrl);
       const result = await sessionsClient.getRecoveryResult(token, reloadSessionId, {
         messageLimit: requestedTurnLimitRef.current,
+        // 子会话消息按**独立预算**取：卡片墙 / 合并 feed 只呈现末尾若干条，
+        // 而跟随主会话的 50 轮会让「8 个子会话 × 各自完整转录」把响应推到 20 MiB
+        // 量级（5s 轮询一次）。完整转录走 LayerConversationDrawer 的 GET /sessions/:id。
+        childTurnLimit: TEAM_CONVERSATION_CHILD_TURN_LIMIT,
         // 这里的 runEvents 只喂 TeamRunEventsPreview（合并文本事件后取最后 8 条），
         // 不参与任何累加重建，因此按有界窗口取即可。省略它会让服务端在会话 running
         // 期间每 2.5s 全量读 + 逐行 JSON.parse + 整包回传本轮 run 的全部 delta 行 ——

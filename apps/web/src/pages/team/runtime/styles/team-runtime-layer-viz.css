@@ -621,7 +621,8 @@
   opacity: 0.6;
 }
 
-@media (max-width: 768px) {
+@media (max-width: 767px) {
+  /* 与 `styles/breakpoints.ts` 的 `mobileMax` 同口径（≤767）。 */
   .team-conv-swimlane__labels,
   .team-conv-trace__labels,
   .team-conv-trace__axis-label {

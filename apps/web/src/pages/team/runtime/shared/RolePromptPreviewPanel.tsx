@@ -20,7 +20,7 @@
  */
 
 import { useEffect, useMemo, useState, type CSSProperties, type ReactNode } from 'react';
-import { isImeComposingKeyboardEvent } from '@openAwork/shared-ui';
+import { confirmAction, isImeComposingKeyboardEvent } from '@openAwork/shared-ui';
 import { createPortal } from 'react-dom';
 import MarkdownMessageContent from '../../../../components/chat/markdown/markdown-message-content.js';
 import { tryFormatJson } from '../../../../utils/format-json.js';
@@ -312,14 +312,15 @@ export function RolePromptPreviewPanel({
   // 重置为最新默认 SOUL：调用 resetPersona 端点，后端用当前内置默认覆盖该层的
   // 自定义 override，并重新标记为「默认副本」——这样后续默认提示词迭代仍会自动下发。
   const [resetting, setResetting] = useState(false);
-  const resetToDefault = () => {
+  const resetToDefault = async () => {
     if (!phaseAClient || !accessToken || !soulLayer) return;
-    if (typeof window !== 'undefined') {
-      const ok = window.confirm(
-        '确定要恢复为最新默认 SOUL 吗？你对该层的自定义内容会被覆盖，并跟随后续默认更新。',
-      );
-      if (!ok) return;
-    }
+    const ok = await confirmAction({
+      title: '恢复默认 SOUL',
+      description: '你对该层的自定义内容会被覆盖，并跟随后续默认更新。',
+      confirmLabel: '恢复默认',
+      tone: 'danger',
+    });
+    if (!ok) return;
     setResetting(true);
     setSaveError(null);
     void phaseAClient
@@ -388,7 +389,7 @@ export function RolePromptPreviewPanel({
             <button
               type="button"
               style={BTN_STYLE}
-              onClick={resetToDefault}
+              onClick={() => void resetToDefault()}
               disabled={resetting}
               title="放弃当前自定义，恢复为最新内置默认 SOUL（并跟随后续默认更新）"
             >

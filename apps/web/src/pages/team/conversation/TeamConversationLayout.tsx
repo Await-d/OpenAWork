@@ -658,7 +658,10 @@ export function TeamConversationLayout(props: TeamConversationLayoutProps): Reac
     display: 'flex',
     flexDirection: 'column',
     alignItems: 'stretch',
-    gap: compact ? '1rem' : '1.5rem',
+    // 与 chat 端 `ChatConversationView` 同口径（组间距 = gap + 两侧行内 padding
+    // 12px；虚拟化时由 `GROUP_GAP_PX` 补同样的值）。两套布局的间距一旦分叉，
+    // 同一个用户在 chat / team 之间切换就会看到两种节奏。
+    gap: compact ? '0.375rem' : '0.5rem',
     minHeight: '100%',
     // 与 chat 端 `ChatConversationView` 同因同修：`minHeight: 100%` + 默认
     // `flex-shrink: 1` 会把内容列盒子压回滚动区高度，导致滚动跟随依赖的内容列

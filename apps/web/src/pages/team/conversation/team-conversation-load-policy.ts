@@ -13,6 +13,17 @@ const TEAM_CONVERSATION_PROVIDERS_RETRY_MAX_MS = 30_000;
 export const TEAM_CONVERSATION_INITIAL_TURN_LIMIT = 50;
 /** 上滑无感加载：每次再扩 50 轮。 */
 export const TEAM_CONVERSATION_LOAD_MORE_TURN_INCREMENT = 50;
+
+/**
+ * **每个子会话**回多少轮消息（`/recovery` 的 `childTurnLimit`）。
+ *
+ * team 与 chat 的差别：层级卡片墙 / 合并 feed 真的会渲染子会话正文（折叠态看最新
+ * 一条、展开态看最近若干条），所以不能像 chat 那样置 0。但也没有理由跟随主会话的
+ * 50 轮——实测每个子会话 10 轮就可能到 1~3 MiB，8 个子会话就把响应推到 20 MiB 量级，
+ * 而卡片能呈现的只是末尾几条。完整转录属于「打开该层会话」的场景，走
+ * `GET /sessions/:id`（`LayerConversationDrawer`），不从快照里拿。
+ */
+export const TEAM_CONVERSATION_CHILD_TURN_LIMIT = 10;
 /**
  * 团队会话快照轮询时，向 `/recovery` 索取的活跃 run events 条数上限。
  *

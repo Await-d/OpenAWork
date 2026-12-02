@@ -10,6 +10,7 @@ import {
   TEAM_RUNTIME_LAYER_ORDER,
 } from '@openAwork/shared';
 import type { TeamMemberSpecialty, TeamRuntimeLayer } from '@openAwork/shared';
+import { promptAction } from '@openAwork/shared-ui';
 import { useTeamDefaultRosterState } from './use-team-default-roster-state.js';
 import { useTeamWorkflowTemplates } from '../../hooks/use-team-workflow-templates.js';
 
@@ -343,12 +344,16 @@ export function TeamDefaultRosterSection({
   const handleSaveAsTemplate = async () => {
     const rosterToSave = draftRoster.length > 0 ? draftRoster : cloneDefaultRoster();
     const defaultName = `${workspaceName || '团队'} 模板`;
-    const name =
-      typeof window !== 'undefined'
-        ? window.prompt('把当前固定团队 roster 存为可复用模板，请输入模板名称：', defaultName)
-        : defaultName;
+    const name = await promptAction({
+      title: '存为模板',
+      description: '把当前固定团队 roster 存为可复用模板',
+      label: '模板名称',
+      defaultValue: defaultName,
+      confirmLabel: '保存',
+      validate: (value) => (value === '' ? '模板名称不能为空' : null),
+    });
     if (name === null) return; // 用户取消
-    const trimmed = name.trim() || defaultName;
+    const trimmed = name || defaultName;
     setFeedback({ kind: 'saving', message: '正在存为模板…' });
     // 置 saving 与 try/catch/finally 一起下沉到模块级 `runRosterTemplateSaveOnce`（见其注释）。
     await runRosterTemplateSaveOnce({

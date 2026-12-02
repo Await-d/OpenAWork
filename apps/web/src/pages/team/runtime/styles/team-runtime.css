@@ -489,7 +489,9 @@
   white-space: nowrap;
 }
 
-@media (max-width: 760px) {
+@media (max-width: 767px) {
+  /* 与 `styles/breakpoints.ts` 的 `mobileMax` 同口径（≤767）。收敛前此处写 760，
+     761–767 区间里 CSS 按桌面渲染而 JS 的 `useMobileViewport` 已判为移动端。 */
   .team-v2-overview-workbench-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }

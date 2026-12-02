@@ -8,13 +8,15 @@
  *   - 'running'：有任务运行中（默认状态）
  *   - 'paused'：用户暂停了所有任务（最小化 UI，强提示恢复）
  *
- * 断点：
- *   - 'mobile'：< 768px（隐藏 3D，右面板底部上滑）
- *   - 'tablet'：768-1023px（右面板覆盖式抽屉）
- *   - 'desktop'：≥ 1024px（左主区 + 右面板并排）
+ * 断点（与 `styles/breakpoints.ts` 同源）：
+ *   - 'mobile'：≤ 767px（隐藏 3D，右面板底部上滑）
+ *   - 'tablet'：768–1179px（右面板覆盖式抽屉）
+ *   - 'desktop'：≥ 1180px（左主区 + 右面板并排）
  */
 
 import { useEffect, useState } from 'react';
+import { MEDIA } from '../../../../styles/breakpoints.js';
+import { useMediaQuery } from '../../../../styles/use-media-query.js';
 import { useHandoffStore } from '../../../../stores/team/team-events.js';
 import { useTeamNotificationStore } from '../../../../stores/team/team-events.js';
 
@@ -66,27 +68,18 @@ export function setTeamPagePaused(paused: boolean): void {
 }
 
 export function useBreakpoint(): TeamPageBreakpoint {
-  const [bp, setBp] = useState<TeamPageBreakpoint>(() => {
-    if (typeof window === 'undefined') return 'desktop';
-    const w = window.innerWidth;
-    if (w < 768) return 'mobile';
-    if (w < 1024) return 'tablet';
-    return 'desktop';
-  });
-
-  useEffect(() => {
-    if (typeof window === 'undefined') return undefined;
-    const handler = () => {
-      const w = window.innerWidth;
-      if (w < 768) setBp('mobile');
-      else if (w < 1024) setBp('tablet');
-      else setBp('desktop');
-    };
-    window.addEventListener('resize', handler);
-    return () => window.removeEventListener('resize', handler);
-  }, []);
-
-  return bp;
+  // 三档语义统一到 `styles/breakpoints.ts`：`mobile`（≤767）/ `tablet`（768–1179）/
+  // `desktop`（≥1180）。
+  //
+  // 收敛前这里写的是「<768 mobile / <1024 tablet / 否则 desktop」，与聊天页的
+  // `canDockSidePanel`（1180）不一致 —— iPad 横屏 1024px 会被判成 desktop，而
+  // desktop 是「左主区 + 右面板并排」，1024 宽下并排会把主区挤到不可用。
+  // 改用共享 token 后 1024–1179 归入 tablet（覆盖式抽屉），与聊天页同口径。
+  const isMobile = useMediaQuery(MEDIA.mobile);
+  const isTablet = useMediaQuery(MEDIA.tablet);
+  if (isMobile) return 'mobile';
+  if (isTablet) return 'tablet';
+  return 'desktop';
 }
 
 /** 通知 store 中的最近事件（用于推断 ETA / 异常状态） */

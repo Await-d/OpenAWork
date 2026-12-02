@@ -5,8 +5,9 @@
  * 承载，避免在团队页内重复展示。本组件仅渲染工作区目录树与「新建会话 / 工作区」入口。
  */
 
-import { useCallback, useMemo, useState, type CSSProperties } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { createPortal } from 'react-dom';
+import { promptAction } from '@openAwork/shared-ui';
 import { createWorkspaceClient } from '@openAwork/web-client';
 import { useAuthStore } from '../../../../../stores/auth/auth.js';
 import { useWorkspaceReadIdentity } from '../../../../../stores/ui/uiState.js';
@@ -23,6 +24,15 @@ import {
   joinFileTreePath,
 } from '../../../../../components/layout/file-tree/file-tree-actions.js';
 import { useOpenPathInSystem } from '../../../../../components/layout/file-tree/use-open-path-in-system.js';
+import { resolveFileTreeContextSelection } from '../../../../../components/layout/file-tree/file-tree-selection.js';
+import {
+  useFileTreeBatchActions,
+  type UseFileTreeBatchActionsResult,
+} from '../../../../../components/layout/file-tree/use-file-tree-batch-actions.js';
+import {
+  useFileTreeSelection,
+  type UseFileTreeSelectionResult,
+} from '../../../../../components/layout/file-tree/use-file-tree-selection.js';
 import { dispatchComposerReference } from '../../../../../utils/chat/composer-reference-events.js';
 import { getParentPath } from '../../../../../utils/workspace-path.js';
 import type {
@@ -358,19 +368,21 @@ export function TeamSidebarWithFileTree({
       }
 
       const defaultName = entryType === 'file' ? 'untitled.ts' : 'new-folder';
-      const input = window.prompt(
-        entryType === 'file'
-          ? `在“${locationLabel}”中新建文件`
-          : `在“${locationLabel}”中新建文件夹`,
-        defaultName,
-      );
-      if (input == null) {
-        return false;
-      }
-
-      const entryName = input.trim();
-      if (!isValidFileTreeEntryName(entryName)) {
-        toast('名称不能为空、不能包含 / 或 \\，且不能使用受隐藏规则影响的目录名。', 'warning');
+      const entryTypeLabel = entryType === 'file' ? '文件' : '文件夹';
+      // 校验放进弹窗：原生 prompt 只能「先收值、再校验、再重问」，用户要重输一遍；
+      // 而且 Tauri WebView 里 window.prompt 恒返回 null，桌面端点「新建」毫无反应。
+      const entryName = await promptAction({
+        title: `新建${entryTypeLabel}`,
+        description: `在“${locationLabel}”中新建${entryTypeLabel}`,
+        label: `${entryTypeLabel}名称`,
+        defaultValue: defaultName,
+        confirmLabel: '创建',
+        validate: (value) =>
+          isValidFileTreeEntryName(value)
+            ? null
+            : '名称不能为空、不能包含 / 或 \\，且不能使用受隐藏规则影响的目录名。',
+      });
+      if (entryName === null) {
         return false;
       }
 
@@ -456,79 +468,26 @@ export function TeamSidebarWithFileTree({
     [contextMenu, createEntryAt, setContextMenu],
   );
 
-  const handleDeleteEntry = useCallback(async () => {
-    if (!contextMenu || !token) {
-      toast('当前未连接到网关，无法删除文件。', 'warning');
-      return;
-    }
-
-    const confirmMessage =
-      contextMenu.target.type === 'directory'
-        ? `确定要删除文件夹「${contextMenu.target.name}」及其所有内容吗？此操作不可撤销。`
-        : `确定要删除文件「${contextMenu.target.name}」吗？此操作不可撤销。`;
-    if (!window.confirm(confirmMessage)) {
-      setContextMenu(null);
-      return;
-    }
-
-    const refreshPath =
-      contextMenu.target.type === 'directory'
-        ? getParentDirectory(contextMenu.target.path)
-        : contextMenu.target.directoryPath;
-
-    // try/catch/finally 下沉到模块级 `runFileTreeActionOnce`（见其注释）。
-    await runFileTreeActionOnce({
-      onError: (error) => {
-        toast(error instanceof Error ? error.message : '删除失败', 'error');
-      },
-      onFinally: () => {
-        setContextMenu(null);
-      },
-      run: async () => {
-        await workspaceClient.deleteEntry(token, contextMenu.target.path, {
-          ...(selectedTeamId ? { sessionId: selectedTeamId } : {}),
-          ...(workspacePath ? { workspaceRoot: workspacePath } : {}),
-        });
-        applyDeletedEntry(contextMenu.target.path);
-        void refreshDirectory(refreshPath);
-        toast(`已删除：${contextMenu.target.name}`, 'success');
-      },
-    });
-  }, [
-    applyDeletedEntry,
-    contextMenu,
-    refreshDirectory,
-    selectedTeamId,
-    // setContextMenu 是 state setter（身份稳定）：编译器会把它推断为依赖，必须显式列出
-    // 才不会报 "Existing memoization could not be preserved"（见 apps/web/AGENTS.md ②）。
-    setContextMenu,
-    token,
-    workspaceClient,
-    workspacePath,
-  ]);
-
   const handleRenameEntry = useCallback(async () => {
     if (!contextMenu || !token) {
       toast('当前未连接到网关，无法重命名文件。', 'warning');
       return;
     }
 
-    const nextName = window.prompt(
-      `重命名「${contextMenu.target.name}」为：`,
-      contextMenu.target.name,
-    );
-    if (nextName == null) {
-      setContextMenu(null);
-      return;
-    }
-
-    const trimmed = nextName.trim();
-    if (!trimmed || trimmed === contextMenu.target.name) {
-      setContextMenu(null);
-      return;
-    }
-    if (!isValidFileTreeEntryName(trimmed)) {
-      toast('名称无效，请检查是否包含特殊字符。', 'warning');
+    const trimmed = await promptAction({
+      title: '重命名',
+      description: `重命名「${contextMenu.target.name}」`,
+      label: '新名称',
+      defaultValue: contextMenu.target.name,
+      confirmLabel: '重命名',
+      validate: (value) =>
+        value === contextMenu.target.name
+          ? '新名称与原名称相同'
+          : isValidFileTreeEntryName(value)
+            ? null
+            : '名称不能为空、不能包含 / 或 \\，且不能使用受隐藏规则影响的目录名。',
+    });
+    if (trimmed === null || trimmed === contextMenu.target.name) {
       setContextMenu(null);
       return;
     }
@@ -643,6 +602,68 @@ export function TeamSidebarWithFileTree({
   const canCreateSession = Boolean(canManageSessionEntries && onSubmitDraft && teamWorkspaceId);
   const canMutateWorkspaceTree = Boolean(token && workspacePath);
   const canRefreshWorkspaceTree = Boolean(token && workspacePath);
+
+  // ── 多选 / 键盘 / 拖拽 / 批量操作（与经典侧栏同口径）────────────────
+  //
+  // 必须放在 `if (collapsed) return` 之前：折叠态走 early return，hook 一旦落到
+  // 它后面，展开/收起切换时 hook 数量就会变化。
+  //
+  // 两个 hook 互相需要（选中模型调批量编排、编排完成后裁剪选中），用 ref 打破
+  // 循环；ref 写入放在 effect 里，读取都发生在事件回调或异步收尾中。
+  const selectionRef = useRef<UseFileTreeSelectionResult | null>(null);
+  const batchRef = useRef<UseFileTreeBatchActionsResult | null>(null);
+
+  const batchActions = useFileTreeBatchActions({
+    client: workspaceClient,
+    accessToken: token,
+    identity: {
+      ...(selectedTeamId ? { sessionId: selectedTeamId } : {}),
+      ...(readIdentity.sshConnectionId ? { sshConnectionId: readIdentity.sshConnectionId } : {}),
+      ...(workspacePath ? { workspaceRoot: workspacePath } : {}),
+    },
+    nodes: treeNodes,
+    onEntriesDeleted: (paths) => {
+      for (const path of paths) applyDeletedEntry(path);
+    },
+    onEntryMoved: (input) => applyRenamedEntry(input),
+    onRefreshDirectories: (directories) => {
+      for (const directory of directories) void refreshDirectory(directory);
+    },
+    onSelectionPruned: (removedPaths) => selectionRef.current?.pruneSelection(removedPaths),
+    onSelectionRemapped: (moves) => selectionRef.current?.remapSelection(moves),
+  });
+
+  const selection = useFileTreeSelection({
+    nodes: treeNodes,
+    expandedDirs,
+    // 团队侧栏没有过滤输入框；传空串与「不过滤」等价，且能让可见顺序与键盘
+    // 导航共用同一份 flatten 结果。
+    filter: '',
+    allowMutations: canMutateWorkspaceTree,
+    onToggleDir: handleToggleDir,
+    onOpenFile: handlePreviewFile,
+    onOpenContextMenu: handleNodeContextMenu,
+    onRequestDelete: (paths) => batchRef.current?.requestDelete(paths),
+    onRequestRename: (path) => batchRef.current?.requestRename(path),
+    onRequestMove: (paths, targetDirectoryPath) =>
+      batchRef.current?.requestMove(paths, targetDirectoryPath),
+  });
+
+  useEffect(() => {
+    selectionRef.current = selection;
+    batchRef.current = batchActions;
+  });
+
+  /**
+   * 右键菜单的作用集合：落在已选中项上时作用于整批，否则只作用于该项。
+   * 菜单标题与所有动作都读这一份，避免「标题写 3 项、删除只删 1 个」。
+   */
+  const contextSelectionPaths = contextMenu
+    ? resolveFileTreeContextSelection({
+        targetPath: contextMenu.target.path,
+        selectedPaths: selection.selectedPaths,
+      })
+    : [];
 
   // 折叠态：会话列表已从本栏移除，文件树也无需在 52px 窄列中渲染，
   // 因此只展示一个「展开」入口，点击后恢复文件树全宽。
@@ -801,7 +822,7 @@ export function TeamSidebarWithFileTree({
       ) : null}
 
       {/* 文件树容器 */}
-      <div style={FILE_TREE_CONTAINER_STYLE}>
+      <div {...selection.containerProps} style={FILE_TREE_CONTAINER_STYLE}>
         {workspacePath ? (
           <>
             <div style={FILE_TREE_HEADER_STYLE}>
@@ -874,6 +895,7 @@ export function TeamSidebarWithFileTree({
                 onToggleDir={handleToggleDir}
                 onOpenFile={handlePreviewFile}
                 onNodeContextMenu={handleNodeContextMenu}
+                selection={selection.binding}
               />
             )}
           </>
@@ -920,7 +942,12 @@ export function TeamSidebarWithFileTree({
               canMutateWorkspaceTree ? () => handleCreateEntry('directory') : undefined
             }
             onRefresh={handleRefreshTree}
-            onDelete={canMutateWorkspaceTree ? handleDeleteEntry : undefined}
+            selectionCount={contextSelectionPaths.length > 1 ? contextSelectionPaths.length : 1}
+            onDelete={
+              canMutateWorkspaceTree
+                ? () => batchActions.requestDelete(contextSelectionPaths)
+                : undefined
+            }
             onRename={canMutateWorkspaceTree ? handleRenameEntry : undefined}
           />,
           document.body,

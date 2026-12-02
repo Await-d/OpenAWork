@@ -249,9 +249,12 @@ export function TeamConversationView({
     setReadIdentity({
       sessionId,
       sshConnectionId: mentionSshConnectionId,
+      // 边界根与 `@` 菜单同源：读取消费方缺这个参数时网关判不了本地根，
+      // 绑过 SSH 连接的会话会把网关本机路径当远端路径去开 SFTP。
+      workspaceRoot: mentionWorkspaceDirectory,
       remote: Boolean(mentionSshConnectionId),
     });
-  }, [sessionId, mentionSshConnectionId, setReadIdentity]);
+  }, [sessionId, mentionSshConnectionId, mentionWorkspaceDirectory, setReadIdentity]);
 
   useEffect(
     () => () => {

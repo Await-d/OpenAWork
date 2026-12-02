@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { confirmAction } from '@openAwork/shared-ui';
 import { HttpError, type SoulRoleLayer } from '@openAwork/web-client';
 import { useRecoverablePersonaRead } from './use-team-phase-a-settings-read-model.js';
 import { useTeamTabState } from '../../../hooks/team-session-view-state-context.js';
@@ -102,12 +103,13 @@ export function PersonasSection({ token, client }: PersonasSectionProps) {
   };
 
   const handleReset = async () => {
-    if (typeof window !== 'undefined') {
-      const ok = window.confirm(
-        '确定要恢复为最新默认 SOUL 吗？你对该层的自定义内容会被覆盖，并跟随后续默认更新。',
-      );
-      if (!ok) return;
-    }
+    const ok = await confirmAction({
+      title: '恢复默认 SOUL',
+      description: '你对该层的自定义内容会被覆盖，并跟随后续默认更新。',
+      confirmLabel: '恢复默认',
+      tone: 'danger',
+    });
+    if (!ok) return;
     setFeedback({ kind: 'saving' });
     try {
       const result = await client.resetPersona(token, activeLayer);
