@@ -310,5 +310,7 @@ export interface Message {
     reasoningTokens?: number;
     cacheReadTokens?: number;
     cacheWriteTokens?: number;
+    /** Missing means an older persisted usage record with unknown provenance. */
+    source?: 'provider' | 'estimated';
   };
 }

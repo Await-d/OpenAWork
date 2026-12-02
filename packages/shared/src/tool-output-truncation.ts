@@ -11,9 +11,52 @@ export const TOOL_OUTPUT_TRUNCATION_MARKER_PREFIX = '…[truncated, ';
 /** 标记结尾。 */
 export const TOOL_OUTPUT_TRUNCATION_MARKER_SUFFIX = ' chars omitted]';
 
+/**
+ * 单个字符串叶子的**传输预算**（字符）。
+ *
+ * 这是「一条字符串最多能走多远」的唯一来源，两侧必须共用同一个数字：
+ * - **出口**：`slimMessagesForRecovery`（`routes/session-route-helpers.ts`）按它裁剪
+ *   `/recovery` 的响应，保证单条消息不会把响应撑爆；
+ * - **入口**：`traceFileDiffs`（`tools/modified-files-summary.ts`）按它裁剪
+ *   `fileDiffs[].before` / `after` 后再落库。
+ *
+ * 为什么入口也要裁：`before` / `after` 是**整个文件的全文**，一次 401 个文件的改动
+ * 能到 15 MB。出口裁到 8000 意味着**超出部分本来就永远传不出去**，把它留在
+ * `part_v2` 里只是让库和浏览器内存白背一份死重量（实测单条消息在渲染进程里
+ * 占 22 MiB 对象 + 25 MiB UTF-16 字符串，而卡片只显示文件名和 `+N / -N`）。
+ * 完整内容另有通道：`GET /sessions/:id/file-changes?includeText=true` 从
+ * `session_file_diffs` + 备份文件读，不受此预算影响。
+ *
+ * 改这个值必须同时确认出口与入口两侧，否则会出现「库里存了但传不出去」
+ * 或「传出去了但库里被裁得更短」的错配。
+ */
+export const SLIM_STRING_MAX_CHARS = 8000;
+
+/**
+ * 文件 diff 里 `before` / `after` 的传输预算（字符）。
+ *
+ * 比 `SLIM_STRING_MAX_CHARS` 更紧，因为 diff 数据是**成对**出现的：一份 diff 同时
+ * 带前后两份正文，401 个文件就是 802 个叶子。出口的 `slimDiffEntries` /
+ * `slimDiffArray`（`routes/session-route-helpers.ts`）一直用 3000 裁 `fileDiffs`，
+ * 入口的 `traceFileDiffs` 必须用同一个数字，否则库里存的前缀永远比客户端能看到的
+ * 长 2.7 倍（实测 5.16 MiB → 1.94 MiB）。
+ */
+export const SLIM_DIFF_TEXT_MAX_CHARS = 3000;
+
 /** 生成标记（含前导换行，与截断点原文以换行分隔）。 */
 export function formatToolOutputTruncationMarker(omittedChars: number): string {
   return `\n${TOOL_OUTPUT_TRUNCATION_MARKER_PREFIX}${omittedChars}${TOOL_OUTPUT_TRUNCATION_MARKER_SUFFIX}`;
+}
+
+/**
+ * 按传输预算裁剪单个字符串，超出时追加统一的截断标记。
+ *
+ * 与 `formatToolOutputTruncationMarker` 配对使用：前端 `hasTruncatedPatchSnapshot`
+ * 依赖该标记识别「这是前缀，不是完整内容」并提示用户按需加载全文。
+ */
+export function truncateToSlimBudget(value: string, max = SLIM_STRING_MAX_CHARS): string {
+  if (value.length <= max) return value;
+  return value.slice(0, max) + formatToolOutputTruncationMarker(value.length - max);
 }
 
 /**

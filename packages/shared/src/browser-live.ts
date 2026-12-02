@@ -312,6 +312,15 @@ export type BrowserLiveInputMessage =
       y: number;
       button?: 'left' | 'right' | 'middle';
       clickCount?: number;
+      /**
+       * 当前按下的键位掩码：左=1、右=2、中=4。
+       *
+       * CDP 的 `Input.dispatchMouseEvent` 用它判断「这是一次带按下的拖动」。缺了它，
+       * 远端收到的是「无按键移动」，按下时建立的选择锚点会在**第一次移动时作废**：
+       * 拖选文本 / 拖拽元素都表现为「跟手一下就断」。按下时应包含刚按下的键，松开时
+       * 应为 0（与 Playwright 的 `mouse.down/up` 语义一致）。
+       */
+      buttons?: number;
     }
   | { ch: 'input'; kind: 'wheel'; x: number; y: number; deltaX: number; deltaY: number }
   | {

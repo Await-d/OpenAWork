@@ -1207,6 +1207,14 @@ export interface PermissionRequestBase {
   riskLevel: PermissionRiskLevel;
   previewAction?: string;
   /**
+   * 待执行内容的原文预览（目前只有 `run_code` / PTC 会填）。
+   *
+   * `scope` 是**权限匹配键**（`run_code:<代码前缀>`），既不适合当展示文本、也只有
+   * 120 字符；而批准一段会写文件 / 跑命令的脚本时，审批人必须能读到代码本身。
+   * 因此单独给一个字段：弹窗把它渲染成代码块，`scope` 保持原样不动匹配语义。
+   */
+  codePreview?: string;
+  /**
    * Broad-approval patterns computed at request time (mirrors opencode's
    * ctx.ask `always` array — e.g. `["ls *"]` for `bash ls -la`). When the
    * user picks "本会话允许" or "永久允许", every subsequent same-category
@@ -1504,7 +1512,15 @@ export interface StreamToolResultChunk {
   occurredAt?: number;
 }
 
-export type BatchSubToolStatus = 'running' | 'completed' | 'error' | 'skipped';
+/**
+ * 实时进度通道（`tool_progress.subTools[]`）里单个子调用的状态。
+ *
+ * `pending` 表示「子调用撞审批、正在等用户点批准」。它与 `error` **必须分开**：
+ * 网关给这类结果写的 `isError` 是 control-flow 信号（让本回合结算、会话转 paused），
+ * 不是执行失败。词表缺 `pending` 时，实时进度只能把它压成 `error`，于是
+ * batch / PTC 的子行会先闪一下红叉、再在落盘结果到达后跳成「待审批」。
+ */
+export type BatchSubToolStatus = 'running' | 'completed' | 'error' | 'skipped' | 'pending';
 
 export interface BatchSubToolProgress {
   index: number;
@@ -1624,6 +1640,15 @@ export interface StreamCompactionChunk {
   historyTokenEstimate?: CompactionTokenEstimate;
   /** Identifies one compaction attempt when several happen in the same model round. */
   attemptId?: string;
+  /**
+   * 失败原因分类（仅 `phase === 'failed'` 时存在）。
+   *
+   * 与网关 `compaction/compaction-failure-reason.ts` 的 `CompactionFailureReason`
+   * 同口径；shared 不依赖网关包，所以这里是**必须同步的副本**（改一处要改另一处）。
+   * 客户端用它把状态条 / 概览里的「压缩失败」补成「压缩失败 · 上游不可用」，
+   * 而不必自己再对原始错误文案做正则。
+   */
+  failureReason?: 'upstream_unavailable' | 'prompt_too_long' | 'empty_summary' | 'unknown';
   eventId?: string;
   runId?: string;
   occurredAt?: number;
@@ -1637,6 +1662,8 @@ export interface StreamUsageChunk {
   reasoningTokens?: number;
   cacheReadTokens?: number;
   cacheWriteTokens?: number;
+  /** Usage provenance; absent means unknown for older clients/events. */
+  source?: 'provider' | 'estimated';
   contextBudget?: { windowTokens: number; autoCompactThresholdTokens: number | null };
   requestInputTokens?: number;
   round: number;
@@ -1721,6 +1748,21 @@ export interface SessionTerminalSummary {
    * 不写该标记，因此缺失即「不可交互」。
    */
   persistent?: boolean;
+  /**
+   * 用户固定（pin）标记。加法扩展，`true` 才下发。
+   *
+   * 语义是「这个终端我要一直看得见」：固定项在 tab 条**置顶**，并且**不被
+   * 「关闭其他终端 / 关闭全部终端」波及**（服务端批量关闭默认跳过固定项，
+   * 见 `POST /sessions/:id/terminals/close-all`）。单个 × 关闭仍然生效 ——
+   * 显式点关闭优先于固定。
+   *
+   * 权威存储在 `session_terminals.pinned_at_ms`，因此跨刷新 / 网关重启保持；
+   * 排序列在 SQL 里就带 `pinned_at_ms DESC`，**不要**只在前端排序 —— 列表接口
+   * 有取数上限（`limit`），只在前端排会让固定项被挤出那一页而彻底消失。
+   */
+  pinned?: boolean;
+  /** 固定时刻（毫秒）。仅用于排序稳定性，前端一般只需 `pinned`。 */
+  pinnedAtMs?: number;
 }
 
 export interface StreamTerminalStartedChunk {
@@ -1999,6 +2041,8 @@ export {
   BROWSER_LIVE_WS_PATH,
 } from './browser-live.js';
 export {
+  SLIM_DIFF_TEXT_MAX_CHARS,
+  SLIM_STRING_MAX_CHARS,
   TOOL_OUTPUT_TRUNCATION_MARKER_PREFIX,
   TOOL_OUTPUT_TRUNCATION_MARKER_SUFFIX,
   findToolOutputTruncation,
@@ -2006,7 +2050,11 @@ export {
   formatToolOutputTruncationMarker,
   stripToolOutputTruncation,
   stripToolOutputTruncationDeep,
+  truncateToSlimBudget,
 } from './tool-output-truncation.js';
+export { ESTIMATED_IMAGE_TOKENS, TEXT_CHARS_PER_TOKEN } from './token-estimate.js';
+export { decodeEscapedText, summarizeCallPreview } from './call-preview-summary.js';
+export type { CallPreviewKind, CallPreviewSummary } from './call-preview-summary.js';
 
 export type {
   ChannelCapabilityToolGroupKey,
