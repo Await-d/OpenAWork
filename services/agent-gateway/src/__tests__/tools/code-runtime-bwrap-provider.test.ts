@@ -116,6 +116,42 @@ describe.skipIf(!runnable)('bwrap 端到端', () => {
     ]);
   }, 30_000);
 
+  it('沙箱子进程不继承网关环境变量', async () => {
+    const key = 'OPENAWORK_PTC_TEST_SECRET';
+    const previous = process.env[key];
+    process.env[key] = 'gateway-secret';
+
+    try {
+      const result = await provider.run({
+        code: `return globalThis.process?.env[${JSON.stringify(key)}] ?? null;`,
+        timeoutMs: 20_000,
+        globals: {},
+        onTimeout: () => {},
+      });
+
+      expect(result.error).toBeUndefined();
+      expect(result.value).toBeNull();
+    } finally {
+      if (previous === undefined) delete process.env[key];
+      else process.env[key] = previous;
+    }
+  }, 30_000);
+
+  it('子进程 console 日志会转发回网关日志通道', async () => {
+    const logs: Array<{ level: string; text: string }> = [];
+    const result = await provider.run({
+      code: "console.info('扫描完成', { files: 3 }); return 'ok';",
+      timeoutMs: 20_000,
+      globals: {},
+      onTimeout: () => {},
+      onLog: (level, text) => logs.push({ level, text }),
+    });
+
+    expect(result.error).toBeUndefined();
+    expect(result.value).toBe('ok');
+    expect(logs).toEqual([{ level: 'info', text: '扫描完成 {"files":3}' }]);
+  }, 30_000);
+
   it('沙箱内代码不能直接写宿主文件系统', async () => {
     const result = await provider.run({
       code: `

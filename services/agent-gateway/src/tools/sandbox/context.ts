@@ -23,8 +23,10 @@ import { dispatchToolExecuteAfter, dispatchToolExecuteBefore } from '../../runti
 import { readToolInvokeAllowlist } from '../../session/tool-invoke-allowlist.js';
 import {
   getSessionWorkingDirectory,
+  isChannelSourcedSession,
   resolveWorkspaceEntryPathForRequest,
 } from '../../workspace/workspace-safety.js';
+import { describeWritableLocations } from '../../workspace/workspace-path-tiers.js';
 import { rewriteLegacyToolRequest } from '../legacy-tool-name-rewrite.js';
 import { type SshRemoteResolution } from '../ssh-remote-execution.js';
 import { resolveToolInvokeRequest } from '../tool-folding.js';
@@ -88,7 +90,7 @@ export function formatSessionWorkspaceViolation(
   sessionId: string,
   path: string,
   reason: 'forbidden-path' | 'outside-session-workspace',
-  suggestFileExport = false,
+  includeWritableLocations = false,
 ): string {
   const workingDirectory =
     reason === 'outside-session-workspace' ? getSessionWorkingDirectory(sessionId) : null;
@@ -96,10 +98,22 @@ export function formatSessionWorkspaceViolation(
     reason === 'forbidden-path'
       ? `Forbidden workspace path: ${path}`
       : `目标路径超出当前工作区范围：${path}${workingDirectory ? `（当前工作区：${workingDirectory}）` : ''}`;
-  if (!suggestFileExport) return message;
+  // `forbidden-path` 是**主机级**拒绝（`validateWorkspacePath`），此时列「可写位置」
+  // 会误导：restricted 模式下 `WORKSPACE_ROOTS` 之外的任何路径都进不去，连带
+  // `/tmp` 也不行。只有「会话工作区之外」这一层被拒时才谈得上改写到别处。
+  if (!includeWritableLocations || reason === 'forbidden-path') return message;
+
+  // 清单必须由**实际放行逻辑**产出（`describeWritableLocations`）：这里列出的每个
+  // 位置都真的能写。文案里写一个会被拒的路径，模型会照着建议重试然后再次失败，
+  // 比不给建议更糟。渠道会话不享受分级放宽，清单必须同步排除它们。
+  const locations = describeWritableLocations({
+    includeTiered: !isChannelSourcedSession(sessionId),
+  })
+    .map((entry) => `  · ${entry}`)
+    .join('\n');
   return (
-    `${message}\n建议：交付新文件时，先写入当前工作区并告诉用户文件位置，由用户在文件编辑器中另存为或下载。` +
-    '需要修改目标目录中的原文件时，请用户切换到有权访问的目标工作区。不要用其他工具绕过限制。'
+    `${message}\n可写入的位置：\n${locations}\n` +
+    '需要修改其它目录中的原文件时，请用户切换到有权访问的目标工作区。不要用其他工具绕过限制。'
   );
 }
 

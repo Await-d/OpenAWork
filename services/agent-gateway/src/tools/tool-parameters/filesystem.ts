@@ -1,3 +1,9 @@
+import { CODE_RUN_TIMEOUT_DESCRIPTION } from '../code-tools.js';
+import {
+  DEFAULT_READ_LINE_LIMIT,
+  MAX_READ_LINE_CHARS,
+  MAX_READ_LINE_LIMIT,
+} from '../read-limits.js';
 import type { ToolParameters } from './tool-parameter-schema.js';
 
 export function buildFilesystemParameters(name: string): ToolParameters | undefined {
@@ -31,9 +37,16 @@ export function buildFilesystemParameters(name: string): ToolParameters | undefi
           limit: {
             type: 'integer',
             minimum: 1,
-            maximum: 2000,
+            maximum: MAX_READ_LINE_LIMIT,
             description:
-              '可选的最大返回行数，默认 2000。超过 2000 字符的行会被截断；参考结果中的 totalLines/lineEnd 决定是否加大 offset 继续读。',
+              `可选的最大返回行数，默认 ${DEFAULT_READ_LINE_LIMIT}。超过 ${MAX_READ_LINE_CHARS} 字符的行会被截断；` +
+              '参考结果中的 totalLines/lineEnd 决定是否加大 offset 继续读。**truncated 为 true 时 content 不是全文**。',
+          },
+          full: {
+            type: 'boolean',
+            description:
+              'true = 整篇读回：同时关掉行数窗口与单行截断（仍受 2 MiB 文件上限约束）。' +
+              '**读完还要写回时必须用它** —— 靠加大 limit 做不到，单行截断由另一条限制独立控制。',
           },
         },
         required: [],
@@ -129,7 +142,9 @@ export function buildFilesystemParameters(name: string): ToolParameters | undefi
           },
           timeoutMs: {
             type: 'integer',
-            description: '执行预算（毫秒）',
+            // 模型可见的字段说明只有这一份（zod 的 `.describe()` 不进 JSON Schema），
+            // 与 `code-tools.ts` 共用同一常量，避免「外层预算」提示再次丢失。
+            description: CODE_RUN_TIMEOUT_DESCRIPTION,
           },
         },
         required: ['code'],

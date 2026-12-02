@@ -14,16 +14,48 @@ import { promises as fsp, type Dirent } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import { createAgentIgnoreManager, defaultIgnoreManager } from '@openAwork/agent-core';
 import type { AgentIgnoreManager } from '@openAwork/agent-core';
-import { WORKSPACE_BROWSABLE_IGNORED_DIRS } from './workspace-ignored-dirs.js';
+import { WORKSPACE_SEARCH_IGNORED_DIRS } from './workspace-ignored-dirs.js';
 
 export const WORKSPACE_FILE_INDEX_DEFAULT_MAX_ENTRIES = 20000;
 const WORKSPACE_FILE_INDEX_MAX_ENTRIES = 50000;
 const WORKSPACE_FILE_INDEX_MIN_MAX_ENTRIES = 1000;
 
-/** 缓存条目的存活时间：命中窗口内的重复查询不会再走文件系统。 */
+/**
+ * 缓存条目的**新鲜期**：窗口内的重复查询不会再走文件系统。
+ *
+ * 超过窗口**不会**让调用方等重建——过期条目照旧返回，重建排进后台
+ * （见 `getWorkspaceFileIndex`）。因此这个值只影响「后台多久可能重建一次」，
+ * 不再是用户可感知的延迟来源。
+ */
 export const WORKSPACE_FILE_INDEX_CACHE_TTL_MS = 15_000;
 /** 进程内最多缓存的根目录数量，超出后按 `builtAt` 淘汰最旧的一个。 */
 export const WORKSPACE_FILE_INDEX_CACHE_MAX_ENTRIES = 16;
+
+/** 后台重建的合并窗口：写盘风暴期间只重建一次。 */
+export const WORKSPACE_FILE_INDEX_REBUILD_DEBOUNCE_MS = 300;
+/**
+ * 同一根目录两次后台重建之间的最小间隔。
+ *
+ * agent 长时间写盘时失效会被高频触发，而这个最小间隔把「每轮一次重建」压到
+ * 「最多每秒一次」，避免后台重建本身变成 CPU 噪声。
+ */
+export const WORKSPACE_FILE_INDEX_BACKGROUND_BUILD_MIN_INTERVAL_MS = 1_000;
+/**
+ * 「有人正在用这个根目录」的时间窗：只有窗口内被检索过（或显式预热过）的根目录
+ * 才值得后台重建。
+ *
+ * 没有它，一个只跑 agent、从不打开 `@` 面板的会话会让索引在每次写盘后被重扫一遍，
+ * 纯属白烧 CPU；而缓存条目本身在 TTL / 容量淘汰后自然消失，不会越积越多。
+ */
+export const WORKSPACE_FILE_INDEX_REBUILD_INTEREST_MS = 5 * 60_000;
+/**
+ * 辅助状态表（兴趣时刻 / 节流时刻 / 失效序号）的根目录数量上限。
+ *
+ * `fileIndexCache` 自己有 16 个根的上限，但会话可以在成百上千个临时工作区之间
+ * 切换，那三张表若只增不减就会一路涨上去。超出上限按 LRU 淘汰最旧的根——被淘汰
+ * 只是失去「最近有人用」的记忆，下一次检索 / 预热会重新登记，不丢数据。
+ */
+export const WORKSPACE_FILE_INDEX_AUX_STATE_MAX_ENTRIES = 256;
 
 export interface CollectWorkspaceFileIndexInput {
   rootPath: string;
@@ -121,7 +153,7 @@ export async function collectWorkspaceFileIndex(
 
     for (const entry of entries) {
       visited += 1;
-      if (WORKSPACE_BROWSABLE_IGNORED_DIRS.has(entry.name)) continue;
+      if (WORKSPACE_SEARCH_IGNORED_DIRS.has(entry.name)) continue;
       if (entry.isSymbolicLink()) continue;
 
       const entryPath = join(dirPath, entry.name);
@@ -167,6 +199,37 @@ export interface GetWorkspaceFileIndexInput {
 }
 
 const fileIndexCache = new Map<string, CachedWorkspaceFileIndex>();
+
+/** 最近一次「有人使用该根目录」（检索 / 预热）的单调时刻，决定是否值得后台重建。 */
+const indexInterestAt = new Map<string, number>();
+
+/** 进行中的构建，按根目录单飞：并发检索与后台重建共享同一次遍历。 */
+const inFlightIndexBuilds = new Map<string, Promise<CachedWorkspaceFileIndex>>();
+
+/** 排队中的后台重建（防抖后的待办）及其入参。 */
+const pendingRebuildTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const pendingRebuildInputs = new Map<string, GetWorkspaceFileIndexInput>();
+
+/** 上次后台重建的单调时刻，用于把重建频率压到「最多每秒一次」。 */
+const lastBackgroundBuildAt = new Map<string, number>();
+
+/**
+ * 每个根目录的「失效序号」：只用来判断一次构建有没有跨越写盘。
+ *
+ * 竞态是这样的：写盘 → 失效（删条目 + 排队重建）→ 后台重建开始遍历 → 用户又写
+ * 盘 → 第二次失效因「已有构建在跑」被早退 → 第一次构建带着**可能漏掉新文件**
+ * 的结果写回缓存，还被标成新鲜。表现就是「刚写的文件搜不到」，而且要等 15s
+ * 过期后才自愈。
+ *
+ * 因此构建开始时记下序号、写回前再读一次：变了就把 `builtAt` 归零（等于「立刻
+ * 过期」），下一次检索走 SWR 先返回它、同时再排一次重建。代价是一次检索看到稍旧
+ * 的列表，而不是十几秒看不到新文件。
+ */
+const invalidationEpoch = new Map<string, number>();
+
+function bumpInvalidationEpoch(cacheKey: string): void {
+  invalidationEpoch.set(cacheKey, (invalidationEpoch.get(cacheKey) ?? 0) + 1);
+}
 
 function normalizeCachePath(path: string): string {
   const normalized = resolve(path).replaceAll('\\', '/').replace(/\/+$/, '');
@@ -278,11 +341,186 @@ function evictOldestCachedIndexes(): void {
 }
 
 /**
- * 返回 `rootPath` 的缓存索引：TTL 内直接复用，过期后重新遍历。
+ * 剪掉辅助状态表里已经没人在用的根目录（跟着缓存淘汰一起跑）。
  *
- * `now` 可注入，测试据此验证命中 / 过期，无需真实等待。缓存只存在于进程
- * 内存中，超过 `WORKSPACE_FILE_INDEX_CACHE_MAX_ENTRIES` 时淘汰 `builtAt`
- * 最小的根目录；不做磁盘持久化，也没有后台刷新。
+ * 保留条件只有一条：它还在缓存里，或者 5 分钟兴趣窗内还有人用。两者都不满足
+ * 时，这条记录再也产生不了任何行为（不会触发重建、也不会有构建读它的序号）。
+ */
+function pruneAuxiliaryIndexState(now: number): void {
+  for (const key of [...indexInterestAt.keys()]) {
+    if (fileIndexCache.has(key) || hasRecentIndexInterest(key, now)) continue;
+    indexInterestAt.delete(key);
+    lastBackgroundBuildAt.delete(key);
+    invalidationEpoch.delete(key);
+  }
+  for (const key of [...lastBackgroundBuildAt.keys()]) {
+    if (fileIndexCache.has(key) || indexInterestAt.has(key)) continue;
+    lastBackgroundBuildAt.delete(key);
+  }
+  for (const key of [...invalidationEpoch.keys()]) {
+    if (fileIndexCache.has(key) || indexInterestAt.has(key)) continue;
+    invalidationEpoch.delete(key);
+  }
+}
+
+function markIndexInterest(cacheKey: string): void {
+  // 先删再插：Map 的枚举顺序即 recency（末尾最新），淘汰从头部取最旧的。
+  indexInterestAt.delete(cacheKey);
+  indexInterestAt.set(cacheKey, performance.now());
+  while (indexInterestAt.size > WORKSPACE_FILE_INDEX_AUX_STATE_MAX_ENTRIES) {
+    const oldestKey = indexInterestAt.keys().next().value;
+    if (oldestKey === undefined) break;
+    indexInterestAt.delete(oldestKey);
+    // 兴趣条目被淘汰后，为它保留的重建节流状态一并丢弃；失效序号不动
+    //（可能仍有构建在跑，删掉会让那轮构建误判成「没失效过」）。
+    lastBackgroundBuildAt.delete(oldestKey);
+  }
+}
+
+function hasRecentIndexInterest(cacheKey: string, now: number): boolean {
+  const lastAt = indexInterestAt.get(cacheKey);
+  return lastAt !== undefined && now - lastAt < WORKSPACE_FILE_INDEX_REBUILD_INTEREST_MS;
+}
+
+/**
+ * 新索引与缓存里的旧条目是否「文件清单完全一致」。
+ *
+ * 一致就不推进版本：前端预览按版本号决定是否重新拉取，纯 TTL 触发的重建
+ * 不该让预览一遍遍刷新。首建（无旧条目）一律算变化。
+ */
+function hasSameFileList(
+  previous: CachedWorkspaceFileIndex | undefined,
+  next: CachedWorkspaceFileIndex,
+): boolean {
+  if (previous === undefined) return false;
+  if (previous.truncated !== next.truncated) return false;
+  if (previous.files.length !== next.files.length) return false;
+  for (let index = 0; index < next.files.length; index += 1) {
+    if (previous.files[index]!.relativePath !== next.files[index]!.relativePath) return false;
+  }
+  return true;
+}
+
+/** 真正遍历一次并写回缓存；不做单飞，调用方必须经 `startWorkspaceFileIndexBuild`。 */
+async function buildWorkspaceFileIndex(
+  input: GetWorkspaceFileIndexInput,
+  builtAt: number,
+): Promise<CachedWorkspaceFileIndex> {
+  const { rootPath } = input;
+  const cacheKey = normalizeCachePath(rootPath);
+  const epochAtStart = invalidationEpoch.get(cacheKey) ?? 0;
+  const ignoreManager = await getWorkspaceIgnoreManager(input.ignoreRoot ?? rootPath);
+  const collected = await collectWorkspaceFileIndex({
+    rootPath,
+    shouldIgnore: (absolutePath) => ignoreManager.shouldIgnore(absolutePath),
+  });
+  const { files, directories } = buildWorkspaceFileIndexEntries(collected.files);
+  const previous = fileIndexCache.get(cacheKey);
+  // 遍历期间发生过写盘失效：这次结果可能漏文件，不许当成新鲜条目挂 15 秒。
+  const invalidatedDuringBuild = (invalidationEpoch.get(cacheKey) ?? 0) !== epochAtStart;
+  const built: CachedWorkspaceFileIndex = {
+    rootPath,
+    files,
+    directories,
+    truncated: collected.truncated,
+    builtAt: invalidatedDuringBuild ? 0 : builtAt,
+  };
+  fileIndexCache.set(cacheKey, built);
+  if (!hasSameFileList(previous, built)) {
+    // 首次构建 / 文件清单真的变了才推进版本（预览刷新依据）。
+    bumpIndexVersions([cacheKey]);
+  }
+  evictOldestCachedIndexes();
+  pruneAuxiliaryIndexState(performance.now());
+  return built;
+}
+
+/**
+ * 按根目录单飞的构建入口。
+ *
+ * 没有它，`@` 面板每敲一个字符就会各自触发一次整树遍历（客户端的 120ms 防抖
+ * 只能缓解、不能消除），而后台重建与请求路径同时到达时还会各扫一遍。
+ */
+function startWorkspaceFileIndexBuild(
+  input: GetWorkspaceFileIndexInput,
+  builtAt: number,
+): Promise<CachedWorkspaceFileIndex> {
+  const cacheKey = normalizeCachePath(input.rootPath);
+  const running = inFlightIndexBuilds.get(cacheKey);
+  if (running !== undefined) {
+    return running;
+  }
+
+  const build = buildWorkspaceFileIndex(input, builtAt);
+  inFlightIndexBuilds.set(cacheKey, build);
+  const settle = (): void => {
+    if (inFlightIndexBuilds.get(cacheKey) === build) {
+      inFlightIndexBuilds.delete(cacheKey);
+    }
+  };
+  build.then(settle, settle);
+  return build;
+}
+
+/**
+ * 排队一次后台重建：防抖 + 最小间隔 + 单飞 + 「有人用才建」。
+ *
+ * 这是「后台创建缓存」的唯一入口——调用方永不等待它，失败只记 warn：索引是
+ * 检索的加速层，重建失败时旧索引（或空结果）照常服务，绝不让检索报错。
+ */
+function scheduleBackgroundWorkspaceFileIndexBuild(input: GetWorkspaceFileIndexInput): void {
+  const cacheKey = normalizeCachePath(input.rootPath);
+  if (inFlightIndexBuilds.has(cacheKey)) {
+    // 已有构建在跑，它结束时缓存就是新的，无需再排一次。
+    return;
+  }
+  if (!hasRecentIndexInterest(cacheKey, performance.now())) {
+    // 没人用这个根目录（只有 agent 在写盘）：不为它烧 CPU。
+    return;
+  }
+
+  pendingRebuildInputs.set(cacheKey, input);
+  if (pendingRebuildTimers.has(cacheKey)) {
+    return;
+  }
+
+  const lastAt = lastBackgroundBuildAt.get(cacheKey);
+  const sinceLast = lastAt === undefined ? Number.POSITIVE_INFINITY : performance.now() - lastAt;
+  const wait = Math.max(
+    WORKSPACE_FILE_INDEX_REBUILD_DEBOUNCE_MS,
+    WORKSPACE_FILE_INDEX_BACKGROUND_BUILD_MIN_INTERVAL_MS - sinceLast,
+  );
+  const timer = setTimeout(() => {
+    pendingRebuildTimers.delete(cacheKey);
+    const pending = pendingRebuildInputs.get(cacheKey);
+    pendingRebuildInputs.delete(cacheKey);
+    if (pending === undefined) return;
+    lastBackgroundBuildAt.set(cacheKey, performance.now());
+    void startWorkspaceFileIndexBuild(pending, Date.now()).catch((error: unknown) => {
+      console.warn('[workspace-file-index] 后台重建文件索引失败，检索将继续使用旧索引', error);
+    });
+  }, wait);
+  // 后台任务不持有事件循环：网关要退出时不必等它。
+  timer.unref?.();
+  pendingRebuildTimers.set(cacheKey, timer);
+}
+
+/**
+ * 返回 `rootPath` 的缓存索引：新鲜期内直接复用，过期后**先返回旧索引**再后台重建。
+ *
+ * 这是本模块的核心语义（stale-while-revalidate）：
+ *
+ * - 命中新鲜条目 → 直接返回；
+ * - 命中过期条目 → 立刻返回旧条目，同时排一次后台重建。用户感觉不到重建；
+ * - 完全没有条目 → 单飞阻塞构建（只在「从没检索过这个根」时发生，通常已被
+ *   `warmWorkspaceFileIndex` 提前建好）。
+ *
+ * 为什么必须这样：整树遍历要按「每条路径 × 每条规则」跑 ignore 判定（本仓库实测
+ * 2 万条目约 400ms，工作区越大越慢），把它放在请求路径上意味着空闲超过 TTL 后
+ * 的第一次 `@` 必然卡住这么久。
+ *
+ * `now` 可注入，测试据此验证命中 / 过期。缓存只在进程内存里，超过
+ * `WORKSPACE_FILE_INDEX_CACHE_MAX_ENTRIES` 时淘汰 `builtAt` 最小的根目录。
  */
 export async function getWorkspaceFileIndex(
   input: GetWorkspaceFileIndexInput,
@@ -290,29 +528,59 @@ export async function getWorkspaceFileIndex(
   const { rootPath } = input;
   const now = input.now ?? Date.now();
   const cacheKey = normalizeCachePath(rootPath);
+  markIndexInterest(cacheKey);
+
   const cached = fileIndexCache.get(cacheKey);
-  if (cached && now - cached.builtAt < WORKSPACE_FILE_INDEX_CACHE_TTL_MS) {
+  if (cached !== undefined) {
+    if (now - cached.builtAt < WORKSPACE_FILE_INDEX_CACHE_TTL_MS) {
+      return cached;
+    }
+    scheduleBackgroundWorkspaceFileIndexBuild(input);
     return cached;
   }
 
-  const ignoreManager = await getWorkspaceIgnoreManager(input.ignoreRoot ?? rootPath);
-  const collected = await collectWorkspaceFileIndex({
-    rootPath,
-    shouldIgnore: (absolutePath) => ignoreManager.shouldIgnore(absolutePath),
+  return startWorkspaceFileIndexBuild(input, now);
+}
+
+export interface WarmWorkspaceFileIndexInput {
+  rootPath: string;
+  /** 忽略规则所属的工作区根；缺省时回退到 `rootPath`。 */
+  ignoreRoot?: string;
+}
+
+/**
+ * 后台预热某个工作区的索引：fire-and-forget，永不抛错、永不阻塞调用方。
+ *
+ * 触发点是「会话打开」（`GET /sessions/:id`），不是用户敲 `@` 的那一刻——那时
+ * 再建就已经来不及了。预热自身也走防抖 + 单飞 + 最小间隔，因此重复调用只会做
+ * 一次 Map 查询。
+ */
+export function warmWorkspaceFileIndex(input: WarmWorkspaceFileIndexInput): void {
+  // fire-and-forget 不等于「不用管 rejection」：预热失败必须被消费并留痕，
+  // 否则就是一条 unhandled rejection（而且它的失败本来只该降级为「检索时再建」）。
+  void runWorkspaceFileIndexWarmup(input).catch((error: unknown) => {
+    console.warn(`[workspace-file-index] 预热文件索引失败，改为检索时构建`, error);
   });
-  const { files, directories } = buildWorkspaceFileIndexEntries(collected.files);
-  const built: CachedWorkspaceFileIndex = {
-    rootPath,
-    files,
-    directories,
-    truncated: collected.truncated,
-    builtAt: now,
-  };
-  fileIndexCache.set(cacheKey, built);
-  // 每次（重）建都推进版本，让「首次构建」也能被版本轮询观察到。
-  bumpIndexVersions([cacheKey]);
-  evictOldestCachedIndexes();
-  return built;
+}
+
+async function runWorkspaceFileIndexWarmup(input: WarmWorkspaceFileIndexInput): Promise<void> {
+  const cacheKey = normalizeCachePath(input.rootPath);
+  const cached = fileIndexCache.get(cacheKey);
+  if (cached !== undefined && Date.now() - cached.builtAt < WORKSPACE_FILE_INDEX_CACHE_TTL_MS) {
+    // 已经是新的：只登记「有人在用」，让后续写盘失效值得后台重建。
+    markIndexInterest(cacheKey);
+    return;
+  }
+
+  // 目录不存在 / 是文件时不预热：否则会把一份「空索引」写进缓存，
+  // 而检索路由自己会先 stat 并回 404。
+  const stat = await fsp.stat(input.rootPath).catch(() => null);
+  if (stat === null || !stat.isDirectory()) {
+    return;
+  }
+
+  markIndexInterest(cacheKey);
+  scheduleBackgroundWorkspaceFileIndexBuild(input);
 }
 
 /**
@@ -322,22 +590,50 @@ export async function getWorkspaceFileIndex(
  */
 export function invalidateWorkspaceFileIndex(targetPath?: string): void {
   if (targetPath === undefined) {
+    // 先记下被清掉的根目录，清空后再为它们排后台重建：
+    // 条目一旦删除，下一次检索就只能阻塞着重建，那正是本模块要消除的停顿。
+    const clearedEntries = [...fileIndexCache.entries()].map(([key, entry]) => ({
+      key,
+      rootPath: entry.rootPath,
+    }));
     fileIndexCache.clear();
     // 全清：所有已知根目录版本整体前进，未登记者继续用全局序号兜底。
     bumpIndexVersions([...indexVersionByRoot.keys()]);
+    // 正在构建中的根（可能还没有缓存条目）同样要标记「这轮结果不可信」。
+    for (const key of inFlightIndexBuilds.keys()) {
+      bumpInvalidationEpoch(key);
+    }
+    for (const { key, rootPath } of clearedEntries) {
+      bumpInvalidationEpoch(key);
+      scheduleBackgroundWorkspaceFileIndexBuild({ rootPath });
+    }
     return;
   }
 
   const normalizedTarget = normalizeCachePath(targetPath);
   const affectedRoots = new Set<string>([normalizedTarget]);
-  for (const key of [...fileIndexCache.keys()]) {
+  const invalidatedRoots: string[] = [];
+  for (const [key, cached] of fileIndexCache) {
     const normalizedKey = normalizeCachePath(key);
     if (
       isSamePathOrAncestor(normalizedKey, normalizedTarget) ||
       isSamePathOrAncestor(normalizedTarget, normalizedKey)
     ) {
       fileIndexCache.delete(key);
+      // 删条目 = 这轮若正有构建在跑，它的结果已经不可信。
+      bumpInvalidationEpoch(key);
+      invalidatedRoots.push(cached.rootPath);
       affectedRoots.add(normalizedKey);
+    }
+  }
+  // 首次构建（缓存里还没有条目）期间同样可能撞上写盘：构建键在 in-flight 表里，
+  // 必须一并标记，否则那轮结果会被当成新鲜条目挂满整个 TTL。
+  for (const key of inFlightIndexBuilds.keys()) {
+    if (
+      isSamePathOrAncestor(key, normalizedTarget) ||
+      isSamePathOrAncestor(normalizedTarget, key)
+    ) {
+      bumpInvalidationEpoch(key);
     }
   }
   // 失效目标常常是文件 / 子目录，而前端轮询的是工作区根：把所有「目标的祖先」
@@ -348,9 +644,59 @@ export function invalidateWorkspaceFileIndex(targetPath?: string): void {
     }
   }
   bumpIndexVersions(affectedRoots);
+  // 写盘之后立刻排一次后台重建（防抖 + 最小间隔），让用户下一次 `@` 直接命中新索引。
+  for (const rootPath of invalidatedRoots) {
+    scheduleBackgroundWorkspaceFileIndexBuild({ rootPath });
+  }
+}
+
+/**
+ * 测试用：立即执行排队中的后台重建并等待全部结束。
+ *
+ * 生产路径靠真实定时器，测试里等真实 300ms 既慢又不稳定，所以给一个显式的
+ * 「把后台队列跑干净」的钩子。
+ */
+export async function __flushWorkspaceFileIndexBackgroundBuildsForTest(): Promise<void> {
+  const queuedKeys = [...pendingRebuildTimers.keys()];
+  for (const [key, timer] of pendingRebuildTimers) {
+    clearTimeout(timer);
+    pendingRebuildTimers.delete(key);
+  }
+  for (const key of queuedKeys) {
+    const pending = pendingRebuildInputs.get(key);
+    pendingRebuildInputs.delete(key);
+    if (pending === undefined) continue;
+    lastBackgroundBuildAt.set(key, performance.now());
+    void startWorkspaceFileIndexBuild(pending, Date.now()).catch(() => undefined);
+  }
+  while (inFlightIndexBuilds.size > 0) {
+    await Promise.allSettled([...inFlightIndexBuilds.values()]);
+  }
+}
+
+/** 测试用：辅助状态表当前条目数（断言它们不会按访问过的根目录无限增长）。 */
+export function __getWorkspaceFileIndexAuxStateSizeForTest(): {
+  interest: number;
+  lastBackgroundBuild: number;
+  invalidationEpoch: number;
+} {
+  return {
+    interest: indexInterestAt.size,
+    lastBackgroundBuild: lastBackgroundBuildAt.size,
+    invalidationEpoch: invalidationEpoch.size,
+  };
 }
 
 export function __resetWorkspaceFileIndexCacheForTest(): void {
+  for (const timer of pendingRebuildTimers.values()) {
+    clearTimeout(timer);
+  }
+  pendingRebuildTimers.clear();
+  pendingRebuildInputs.clear();
+  indexInterestAt.clear();
+  lastBackgroundBuildAt.clear();
+  invalidationEpoch.clear();
+  inFlightIndexBuilds.clear();
   fileIndexCache.clear();
   ignoreManagerCache.clear();
   indexVersionByRoot.clear();

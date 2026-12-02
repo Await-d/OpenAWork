@@ -156,6 +156,10 @@ await main();
 /** 沙箱内的固定工作目录（私有 tmpfs，不挂载工作区）。 */
 const SANDBOX_CWD = '/tmp';
 
+/** 异常退出时附带最近几行即可；完整日志由调用方按自己的预算收集。 */
+const RECENT_LOG_LIMIT = 5;
+const RECENT_LOG_MAX_CHARS = 500;
+
 /** 被 tmpfs 覆盖的敏感目录。 */
 const MASKED_DIRS = ['/home', '/root', '/run', '/tmp'] as const;
 
@@ -313,9 +317,16 @@ export function createBwrapCodeRuntimeProvider(
 
         const child = spawn(bwrapBinary, args, {
           stdio: ['ignore', 'pipe', 'pipe', 'pipe', 'pipe'],
+          // bwrap 默认会把自己的环境原样带进 sandbox；网关环境可能含 JWT / Provider 密钥。
+          // 执行文件与 bwrap 都使用绝对路径，PTC 不需要继承任何宿主环境变量。
+          env: {},
         });
 
         const logs: string[] = [];
+        const appendRecentLog = (text: string): void => {
+          logs.push(text.slice(0, RECENT_LOG_MAX_CHARS));
+          if (logs.length > RECENT_LOG_LIMIT) logs.shift();
+        };
         const frameState = { buffer: '' };
         let settled = false;
         let timedOut = false;
@@ -358,7 +369,7 @@ export function createBwrapCodeRuntimeProvider(
 
         child.stdio[2]?.on('data', (chunk: Buffer) => {
           const text = chunk.toString('utf8').trim();
-          if (text.length > 0) logs.push(text);
+          if (text.length > 0) appendRecentLog(text);
         });
 
         const protocolIn = (child.stdio[4] ?? null) as Readable | null;
@@ -406,7 +417,10 @@ export function createBwrapCodeRuntimeProvider(
             }
 
             if (frame.t === 'log') {
-              logs.push(`[${frame.level ?? 'info'}] ${frame.text ?? ''}`);
+              const level = frame.level ?? 'info';
+              const text = frame.text ?? '';
+              appendRecentLog(`[${level}] ${text}`);
+              input.onLog?.(level, text);
               continue;
             }
 

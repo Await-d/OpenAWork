@@ -29,6 +29,8 @@ interface PermissionRequestRowLike {
   decision: PermissionDecision | null;
   id: string;
   preview_action: string | null;
+  /** 待执行内容原文（仅 `run_code` 填）；旧库 / 旧行可能缺省。 */
+  code_preview?: string | null;
   reason: string;
   risk_level: PermissionRiskLevel;
   scope: string;
@@ -171,6 +173,7 @@ export function mapPermissionRequestRow(
     reason: row.reason,
     riskLevel: row.risk_level,
     previewAction: row.preview_action ?? undefined,
+    ...(row.code_preview ? { codePreview: row.code_preview } : {}),
     ...(alwaysPatterns.length > 0 ? { always: alwaysPatterns } : {}),
     ...(alwaysGroups.length > 0 ? { alwaysGroups } : {}),
     status: row.status,

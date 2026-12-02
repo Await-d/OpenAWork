@@ -34,9 +34,65 @@ export const AST_GREP_LANGUAGES = [
 
 type AstGrepLanguage = (typeof AST_GREP_LANGUAGES)[number];
 
+/**
+ * 语言简写 → 规范名。
+ *
+ * 模型经常写 `ts` / `js` / `py`，而 `z.enum(AST_GREP_LANGUAGES)` 会直接抛一条列出全部
+ * 25 个值的 Zod 错误，白丢一轮。这里只做**输入归一**：枚举本身仍是唯一事实来源 ——
+ * 把简写塞进枚举会让 schema 对「规范集合」撒谎，还会让 `--lang` 收到 ast-grep 不认识
+ * 的值。
+ *
+ * 刻意只收「无歧义的常见简写」：`md` / `markdown` 不在表内 —— ast-grep 0.44 没有
+ * markdown 语言，映射不出规范名，宁可不收也不臆造一个。
+ */
+const AST_GREP_LANGUAGE_ALIASES: Readonly<Record<string, AstGrepLanguage>> = {
+  ts: 'typescript',
+  js: 'javascript',
+  jsx: 'javascript',
+  py: 'python',
+  rs: 'rust',
+  sh: 'bash',
+  yml: 'yaml',
+  cs: 'csharp',
+  kt: 'kotlin',
+  'c++': 'cpp',
+  'c#': 'csharp',
+};
+
+/**
+ * 把语言简写归一到规范名。非字符串原样透传（让 Zod 自己报「类型不对」），
+ * 未知取值也原样透传（让 Zod 报出真正的非法值，而不是把它改写成别的东西）。
+ */
+export function normalizeAstGrepLanguage(value: unknown): unknown {
+  if (typeof value !== 'string') {
+    return value;
+  }
+  const normalized = value.trim().toLowerCase();
+  return AST_GREP_LANGUAGE_ALIASES[normalized] ?? normalized;
+}
+
+/**
+ * `lang` 字段的**模型可见**说明。
+ *
+ * 必须由 `AST_GREP_LANGUAGE_ALIASES` **生成**，不要手写一份简写清单：手写的那份在
+ * 新增别名时必然漂移，而漂移的方向恰好是「模型按描述写了实际不支持的简写」——
+ * 那正是这条描述要解决的问题。
+ *
+ * 描述里说明的是**输入侧的宽容**（enum 仍是规范集合，见上一条注释），两者不矛盾：
+ * enum 告诉模型最终会用哪个值，description 告诉模型可以偷懒写简写。
+ */
+export const AST_GREP_LANGUAGE_DESCRIPTION = (() => {
+  const aliases = Object.entries(AST_GREP_LANGUAGE_ALIASES)
+    .map(([alias, canonical]) => `${alias}→${canonical}`)
+    .join('、');
+  return `目标语言。规范值见 enum；下列常见简写会自动归一，可直接使用：${aliases}。`;
+})();
+
+const astGrepLanguageSchema = z.preprocess(normalizeAstGrepLanguage, z.enum(AST_GREP_LANGUAGES));
+
 const astGrepSearchInputSchema = z.object({
   pattern: z.string().min(1),
-  lang: z.enum(AST_GREP_LANGUAGES),
+  lang: astGrepLanguageSchema,
   paths: z.array(z.string().min(1)).optional().default(['.']),
   globs: z.array(z.string().min(1)).optional().default([]),
   context: z.number().int().min(0).max(20).optional().default(0),
@@ -45,7 +101,7 @@ const astGrepSearchInputSchema = z.object({
 const astGrepReplaceInputSchema = z.object({
   pattern: z.string().min(1),
   rewrite: z.string().min(1),
-  lang: z.enum(AST_GREP_LANGUAGES),
+  lang: astGrepLanguageSchema,
   paths: z.array(z.string().min(1)).optional().default(['.']),
   globs: z.array(z.string().min(1)).optional().default([]),
   dryRun: z.boolean().optional().default(true),

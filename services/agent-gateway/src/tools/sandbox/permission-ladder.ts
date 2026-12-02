@@ -255,8 +255,8 @@ function createPendingPermissionRequest(
   })();
   sqliteRun(
     `INSERT INTO permission_requests
-     (id, session_id, tool_name, scope, reason, risk_level, preview_action, request_payload_json, expires_at, always_json, status)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')`,
+     (id, session_id, tool_name, scope, reason, risk_level, preview_action, code_preview, request_payload_json, expires_at, always_json, status)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')`,
     [
       requestId,
       sessionId,
@@ -265,6 +265,8 @@ function createPendingPermissionRequest(
       context.reason,
       context.riskLevel,
       context.previewAction,
+      // 待执行内容的原文预览（目前只有 run_code 填）：审批人必须能读到要批准的代码。
+      context.codePreview ?? null,
       payload ? JSON.stringify(payload) : null,
       expiresAt,
       // bash 逐段候选编码为 `{ flat, groups }`；其它工具仍写裸数组（零行为变化）。
@@ -280,6 +282,7 @@ function createPendingPermissionRequest(
       reason: context.reason,
       riskLevel: context.riskLevel,
       previewAction: context.previewAction,
+      ...(context.codePreview ? { codePreview: context.codePreview } : {}),
       ...(context.always && context.always.length > 0 ? { always: context.always } : {}),
       ...(context.alwaysGroups && context.alwaysGroups.length > 0
         ? { alwaysGroups: context.alwaysGroups }

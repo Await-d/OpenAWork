@@ -11,7 +11,8 @@
  *   2. 审批挂起用 `pendingPermissionRequestId` 冒泡，不落成 `error`；
  *   3. 续跑用 `buildSubCallIdentity` + `ResumedSubCallPool`，避免副作用做两遍。
  *
- * 关于隔离：代码跑在 `node:vm` 的独立 realm 里，只注入 `tools` 与 `console`。
+ * 关于隔离：代码跑在 `node:vm` 的独立 realm 里，只注入 `tools` / `console` 与宿主
+ * 计时器（`setTimeout` 那一族，见 `createCodeRunTimerGlobals`）。
  * **这不是安全边界** —— Bun 不认 `codeGeneration: { strings: false }`，实测
  * `this.constructor.constructor('return process')()` 仍能拿到宿主对象。所以
  * `run_code` 的定位与 `bash` 同级：默认需要用户批准（未注册权限分类 →
@@ -38,6 +39,7 @@ import {
   isCodeRunDisabled,
 } from '../../code-tools.js';
 import { getCodeRuntimeProvider } from '../code-runtime/index.js';
+import type { CodeRuntimeRunResult } from '../code-runtime/index.js';
 import { consumePendingCodeRun, recordPendingCodeRun } from '../code-runtime/parked-run-shadow.js';
 import { grantCodeRunDelegation } from '../code-runtime/code-run-delegation.js';
 import { revokeCodeRunDelegation } from '../code-runtime/code-run-delegation.js';
@@ -51,7 +53,7 @@ import {
 import { decideOrdinalReuse } from '../code-runtime/replay-ordinal.js';
 import { buildSubCallIdentity, ResumedSubCallPool } from '../sub-call-identity.js';
 
-type CodeRunStatus = 'completed' | 'error' | 'skipped' | 'pending';
+type CodeRunStatus = 'completed' | 'error' | 'skipped' | 'pending' | 'aborted';
 
 interface CodeRunCallRecord {
   tool: string;
@@ -84,11 +86,146 @@ function stringifyUnknown(value: unknown): string {
   }
 }
 
+/**
+ * 预览里**不铺内容**的字段：`before` / `after` 是整份文件内容，语义上只给 diff 用。
+ *
+ * 不处理它们时，`JSON.stringify` 的键顺序里 `before` 往往排第一，把 300 字符预算
+ * 整个吃光 —— `path`（改了哪个文件）、`oldString` / `newString`（改了什么）全被
+ * 挤出片段。于是界面展开子调用看到的是一屏「改动前那段文件的开头」，两条不同位置的
+ * 编辑长得一模一样；模型读到的同样是这份没有信息的片段。
+ *
+ * **只摘要超长值**：短内容（`before: "on"` 这种）本身就是有效信息，替换掉反而丢线索。
+ */
+const PREVIEW_OPAQUE_KEYS = ['before', 'after'] as const;
+
+/** 超过这个长度才摘要化。取值低于预览预算的一半，保证摘要后仍留得下其它字段。 */
+const PREVIEW_OPAQUE_MIN_CHARS = 120;
+
+/**
+ * 把超长的 `before` / `after` 换成「多少字符」的说明，保留键顺序。
+ *
+ * 保留「这个字段有值」这个事实（换成说明而不是删除），否则模型会以为工具没返回它。
+ * 重建对象而不是就地改：`output` 可能与其它路径共享（`turnFileDiffs` 之类），
+ * 就地改会把别处的数据一起改掉。
+ */
+function shrinkOpaquePreviewFields(output: unknown): unknown {
+  if (!output || typeof output !== 'object' || Array.isArray(output)) return output;
+  let changed = false;
+  const next: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(output as Record<string, unknown>)) {
+    if (
+      (PREVIEW_OPAQUE_KEYS as readonly string[]).includes(key) &&
+      typeof value === 'string' &&
+      value.length > PREVIEW_OPAQUE_MIN_CHARS
+    ) {
+      next[key] = `[${value.length} 字符，预览已略]`;
+      changed = true;
+      continue;
+    }
+    next[key] = value;
+  }
+  return changed ? next : output;
+}
+
+/**
+ * bash 结果的预览重排：把 `command` / `description` / `cwd` 挡在预算之外。
+ *
+ * `BashExecutionResult` 的 JSON 键顺序是 `command` → `description` → `cwd` →
+ * `exitCode` → `kind` → `output`，而 `buildPreview` 只取前
+ * `CODE_RUN_CALL_PREVIEW_CHARS`（300）字符。一条带 4 个长路径的 `grep` 命令，光
+ * `command` 字段就能把预算吃光——模型读到的是「命令回显 + 预览已截断」，
+ * `exitCode` 与真正有用的 stdout 一个字节都进不去。现场（2026-12-02 排障）：
+ * run_code 子调用失败，错误消息里只有命令本身，模型无从判断是「路径写错」还是
+ * 「没匹配」，只能原样重试。
+ *
+ * 与 `describeTruncatedRead` 同一类问题的同一类解法：把决定性字段前置。
+ * **`command` 直接丢弃**：模型自己知道它传了什么命令，回显没有信息量；
+ * `description` / `cwd` 同理（cwd 在同一次 run_code 里通常是常量）。
+ *
+ * 只识别 bash 形态（`command` + `exitCode` 同时存在），其余值原样返回——这个函数
+ * 在 `buildPreview` 内部调用，必须对任意工具输出保持无副作用。
+ */
+function reorderBashResultForPreview(output: unknown): unknown {
+  if (!output || typeof output !== 'object' || Array.isArray(output)) return output;
+  const shaped = output as {
+    command?: unknown;
+    exitCode?: unknown;
+    kind?: unknown;
+    output?: unknown;
+    benignExit?: unknown;
+  };
+  if (typeof shaped.command !== 'string' || typeof shaped.exitCode !== 'number') return output;
+  return {
+    exitCode: shaped.exitCode,
+    kind: typeof shaped.kind === 'string' ? shaped.kind : 'exit',
+    ...(shaped.benignExit === true ? { benignExit: true } : {}),
+    output: typeof shaped.output === 'string' ? shaped.output : '',
+  };
+}
+
 /** 把任意值压成一行预览；超过 `CODE_RUN_CALL_PREVIEW_CHARS` 截断并标注。 */
 function buildPreview(output: unknown): string {
-  const text = stringifyUnknown(output);
+  const text = stringifyUnknown(shrinkOpaquePreviewFields(reorderBashResultForPreview(output)));
   if (text.length <= CODE_RUN_CALL_PREVIEW_CHARS) return text;
   return `${text.slice(0, CODE_RUN_CALL_PREVIEW_CHARS)}…（预览已截断，共 ${text.length} 字符）`;
+}
+
+/**
+ * `read` 在 run_code 里的默认窗口：**整篇读回**。
+ *
+ * run_code 的子结果不进上下文（只有 `CODE_RUN_CALL_PREVIEW_CHARS` 字符的 preview
+ * 回传），所以「模型视图预算」在这里是纯误伤。现场：模型读 3019 行的文档只拿到
+ * 前 2000 行，`tools.write` 写回时后 1019 行整段消失。
+ *
+ * 用 `full: true` 而不是「加大 limit」：`limit` 只是分页参数，加大它只把截断点
+ * 往后挪，而且**管不到单行截断**（`MAX_READ_LINE_CHARS`）——「行数全了、某一行被
+ * 切成两半」写回去同样是静默损坏，比整段缺失更难发现。
+ *
+ * 显式传 `limit` / `full` 时一律尊重调用方（它可能有意只读一段）。注入后的参数
+ * 参与 `buildSubCallIdentity` 指纹，所以续跑/重放的识别口径一致。
+ */
+function withRunCodeReadDefaults(
+  tool: string,
+  parameters: Record<string, unknown>,
+): Record<string, unknown> {
+  if (tool !== 'read') return parameters;
+  if (parameters['limit'] !== undefined || parameters['full'] !== undefined) return parameters;
+  return { ...parameters, full: true };
+}
+
+/**
+ * 子调用预览的截断告警。
+ *
+ * `read` 的输出是 `{ path, content, truncated, lineStart, lineEnd, totalLines }`，
+ * 而 `buildPreview` 只取 `JSON.stringify` 的**前 300 字符** —— `content` 在第二位，
+ * 会把 `truncated` / `totalLines` 整个挤出预览。于是模型看到的 preview 是
+ * `{"path":"…","content":"# 标题…"}`，完全不知道后面还有内容。
+ * 截断事实必须前置到预览里，否则「读不全」在模型侧完全不可见。
+ */
+function describeTruncatedRead(tool: string, output: unknown): string | undefined {
+  if (tool !== 'read' || !output || typeof output !== 'object') return undefined;
+  const shaped = output as {
+    truncated?: unknown;
+    lineStart?: unknown;
+    lineEnd?: unknown;
+    totalLines?: unknown;
+    byteLimitReached?: unknown;
+  };
+  if (shaped.truncated !== true) return undefined;
+  const window =
+    typeof shaped.lineStart === 'number' && typeof shaped.lineEnd === 'number'
+      ? `第 ${shaped.lineStart}–${shaped.lineEnd} 行`
+      : '部分内容';
+  const total = typeof shaped.totalLines === 'number' ? `（共 ${shaped.totalLines} 行）` : '';
+  const byteHint = shaped.byteLimitReached === true ? '，文件超过 2 MiB 上限' : '';
+  return `⚠ read 只返回了${window}${total}${byteHint}，truncated=true：直接把这个 content 写回会丢掉其余内容，请分页读全或改用 edit/patch。`;
+}
+
+/** 子调用预览：截断事实必须排在 content 头部之前（见 `describeTruncatedRead`）。 */
+function buildSubCallPreview(tool: string, output: unknown): string {
+  const warning = describeTruncatedRead(tool, output);
+  const preview = buildPreview(output);
+  return warning === undefined ? preview : `${warning} ${preview}`;
 }
 
 /**
@@ -156,6 +293,130 @@ function readRestoredFullValue(value: unknown): unknown {
   return shaped.value;
 }
 
+/** 宿主计时器句柄。按 `clear*` 的入参类型取，DOM / Node 两种 lib 下都对得上。 */
+type TimeoutHandle = Parameters<typeof clearTimeout>[0];
+type IntervalHandle = Parameters<typeof clearInterval>[0];
+type ImmediateHandle = Parameters<typeof clearImmediate>[0];
+
+interface CodeRunTimerGlobals {
+  /** 待并入 `globals` 的计时器条目。 */
+  readonly globals: Record<string, unknown>;
+  /** 清掉本次执行创建的全部计时器。幂等，可重复调用。 */
+  clearAll: () => void;
+}
+
+/**
+ * 注入给用户代码的宿主计时器。
+ *
+ * **为什么必须有**：`node:vm` 的 context 是独立 realm，里面只有调用方显式放进去的
+ * 对象，宿主全局一个都不在。而「等一会儿再看」是正当且常见的用法——等后台 bash
+ * 任务出结果、轮询一个异步副作用。没有这一层，
+ * `await new Promise((r) => setTimeout(r, 1000))` 会直接
+ * `ReferenceError: setTimeout is not defined`，模型只能改成忙等（烧 CPU、还会撞预算）
+ * 或者干脆放弃等待。
+ *
+ * **为什么必须自己记账**：这些是**宿主的**计时器，`run_code` 结束不会连带回收。
+ * 一个 `setInterval` 就能把网关的事件循环永久钉住（进程不退出、每跑一次泄漏一个），
+ * 而调用方完全看不出来——`run_code` 已经返回了。所以每个 id 都进集合，
+ * `clearAll()` 由调用方在 `finally` 里无条件执行。
+ *
+ * **回调异常必须就地吞掉**：回调是 vm 里的函数，但调用者是宿主计时器，异常抛出去
+ * 就是宿主的 `uncaughtException`（足以带走整个网关进程）；而模型看不到它，只会
+ * 觉得「定时器没生效」。因此转成一条 `[error]` 日志随 `logs` 回传——那是模型唯一
+ * 能看到这条信息的地方。
+ *
+ * @param onTimerError 计时器回调抛错时的上报口（调用方接到日志 shim 上）。
+ */
+function createCodeRunTimerGlobals(onTimerError: (error: unknown) => void): CodeRunTimerGlobals {
+  const timeouts = new Set<TimeoutHandle>();
+  const intervals = new Set<IntervalHandle>();
+  const immediates = new Set<ImmediateHandle>();
+
+  /** 把用户回调包成「异常不外泄」的形态；非函数按宿主口径抛 TypeError。 */
+  const guard = (callback: unknown): ((...args: unknown[]) => void) => {
+    if (typeof callback !== 'function') {
+      throw new TypeError('setTimeout / setInterval / queueMicrotask 的第一个参数必须是函数。');
+    }
+    const fn = callback as (...args: unknown[]) => unknown;
+    return (...args: unknown[]): void => {
+      try {
+        fn(...args);
+      } catch (error) {
+        onTimerError(error);
+      }
+    };
+  };
+
+  const globals: Record<string, unknown> = {
+    setTimeout: (callback: unknown, delay?: number, ...args: unknown[]): TimeoutHandle => {
+      const wrapped = guard(callback);
+      // 一次性计时器触发后立即出账：长脚本里成百上千个 `setTimeout` 不该在集合里
+      // 一直堆着（真正要清的只有「还没触发」的那些）。
+      let handle: TimeoutHandle;
+      handle = setTimeout(
+        (...callbackArgs: unknown[]) => {
+          timeouts.delete(handle);
+          wrapped(...callbackArgs);
+        },
+        delay,
+        ...args,
+      );
+      timeouts.add(handle);
+      return handle;
+    },
+    clearTimeout: (handle?: TimeoutHandle): void => {
+      timeouts.delete(handle);
+      clearTimeout(handle);
+    },
+    setInterval: (callback: unknown, delay?: number, ...args: unknown[]): IntervalHandle => {
+      // 周期计时器**不**在触发时出账：它要靠 `clearAll()` 或代码自己 `clearInterval` 收。
+      const handle = setInterval(guard(callback), delay, ...args);
+      intervals.add(handle);
+      return handle;
+    },
+    clearInterval: (handle?: IntervalHandle): void => {
+      intervals.delete(handle);
+      clearInterval(handle);
+    },
+    queueMicrotask: (callback: unknown): void => {
+      queueMicrotask(guard(callback));
+    },
+  };
+
+  // `setImmediate` 不是所有运行时都有（浏览器就没有）：缺了就不注入，
+  // 让 `typeof setImmediate` 在 vm 里如实反映「没有」，而不是给一个必然报错的空壳。
+  if (typeof setImmediate === 'function' && typeof clearImmediate === 'function') {
+    globals['setImmediate'] = (callback: unknown, ...args: unknown[]): ImmediateHandle => {
+      const wrapped = guard(callback);
+      let handle: ImmediateHandle;
+      handle = setImmediate(
+        (...callbackArgs: unknown[]) => {
+          immediates.delete(handle);
+          wrapped(...callbackArgs);
+        },
+        ...args,
+      );
+      immediates.add(handle);
+      return handle;
+    };
+    globals['clearImmediate'] = (handle?: ImmediateHandle): void => {
+      immediates.delete(handle);
+      clearImmediate(handle);
+    };
+  }
+
+  const clearAll = (): void => {
+    for (const handle of timeouts) clearTimeout(handle);
+    timeouts.clear();
+    for (const handle of intervals) clearInterval(handle);
+    intervals.clear();
+    for (const handle of immediates) clearImmediate(handle);
+    immediates.clear();
+  };
+
+  return { globals, clearAll };
+}
+
 function errorResult(request: ToolCallRequest, message: string): ToolCallResult {
   return {
     toolCallId: request.toolCallId,
@@ -206,6 +467,14 @@ export async function handleCodeRunTool(
   const timeoutMs = Math.min(Math.max(Math.trunc(requestedTimeout), 1), CODE_RUN_TIMEOUT_MAX_MS);
 
   const calls: CodeRunCallRecord[] = [];
+  /**
+   * 已发出但尚未结算的子调用（index → 元信息）。
+   *
+   * `settle` 只在调用**返回后**才 push 记录，而预算到点时 `callCount` 已经 +1、
+   * 宿主侧的调用也真的发出去了。收尾时靠这张表把「可能已经产生副作用却没被记录」
+   * 的调用补进 `calls`，否则 `totalCalls` 与 `calls` 会对不上，模型会以为什么都没发生。
+   */
+  const inFlightCalls = new Map<number, { tool: string; identity: string; startedAt: number }>();
   const progressStates: BatchSubToolProgress[] = [];
   const logs: string[] = [];
   /** 因超限被省略的日志条数；>0 时以 `logsTruncated` 显式回报。 */
@@ -235,7 +504,11 @@ export async function handleCodeRunTool(
   const onProgress = executionContext?.onBatchProgress;
   const emitProgress = () => {
     if (!onProgress) return;
-    const completedCount = progressStates.filter((state) => state.status !== 'running').length;
+    // `pending`（撞审批挂起）不算终结：算进来会让进度条直接跳到 100%、
+    // 文案变成「N/N 完成」，而用户眼前其实还挂着一个待批准的请求。
+    const completedCount = progressStates.filter(
+      (state) => state.status !== 'running' && state.status !== 'pending',
+    ).length;
     onProgress([...progressStates], completedCount, progressStates.length);
   };
 
@@ -298,12 +571,18 @@ export async function handleCodeRunTool(
 
     const index = callCount;
     callCount += 1;
-    const parameters = toParameters(parametersRaw);
+    const parameters = withRunCodeReadDefaults(tool, toParameters(parametersRaw));
     const identity = buildSubCallIdentity(tool, parameters);
     progressStates[index] = { index, tool, status: 'running' };
+    inFlightCalls.set(index, { tool, identity, startedAt: Date.now() });
     emitProgress();
 
-    const settle = (record: CodeRunCallRecord): void => {
+    const settle = (
+      // `aborted` 只由收尾补录产生，永不进实时进度：`BatchSubToolStatus` 没有这一档。
+      record: CodeRunCallRecord & { status: Exclude<CodeRunStatus, 'aborted'> },
+    ): void => {
+      // 结算即离开「在途」表：再晚到的 settle 不应把同一条重复计入收尾补录。
+      inFlightCalls.delete(index);
       // 明细封顶：这些记录会原样进 tool_result（模型可见）。只读额度放宽到 400 后，
       // 不封顶就是 ~120KB 的上下文炸弹。超出部分只计数，总量仍由 `totalCalls` 表达。
       if (calls.length < CODE_RUN_MAX_CALL_RECORDS) {
@@ -314,7 +593,10 @@ export async function handleCodeRunTool(
       progressStates[index] = {
         index,
         tool,
-        status: record.isError ? 'error' : 'completed',
+        // 直接用 `record.status`（`completed | error | skipped | pending`），
+        // 不要判 `isError`：pending 的 `isError` 也是 true（控制流信号），
+        // 判错会让实时行先显示红叉、落盘后跳成「待审批」。
+        status: record.status,
         output: record.preview,
         isError: record.isError,
         ...(record.durationMs === undefined ? {} : { durationMs: record.durationMs }),
@@ -477,12 +759,16 @@ export async function handleCodeRunTool(
       identity,
       status: result.isError ? 'error' : 'completed',
       isError: result.isError,
-      preview: buildPreview(result.output),
+      preview: buildSubCallPreview(tool, result.output),
       durationMs: Date.now() - startedAt,
     });
 
     if (result.isError) {
-      throw new Error(`工具 ${tool} 返回错误：${buildPreview(result.output)}`);
+      // 复用 `buildSubCallPreview` 而不是 `buildPreview`：错误消息是模型唯一能
+      // 看到失败细节的地方，必须享受与 `calls[].preview` 完全相同的重排
+      // （bash 的 exitCode/output 前置、read 的截断告警前置）。两处各写一份
+      // 的结果就是「预览里看得见、错误里看不见」。
+      throw new Error(`工具 ${tool} 返回错误：${buildSubCallPreview(tool, result.output)}`);
     }
     return result.output;
   };
@@ -528,18 +814,33 @@ export async function handleCodeRunTool(
   }
 
   const startedAt = Date.now();
-  // 执行交给可替换的基底（见 `code-runtime/`）。handler 只负责三件与基底无关的事：
-  // 注入什么全局、超时后置什么中止标记、结论怎么裁剪。
-  const runtimeResult = await getCodeRuntimeProvider().run({
-    code: codeValue,
-    timeoutMs,
-    globals: { tools: toolsProxy, console: consoleShim },
-    onTimeout: () => {
-      abortedReason = `执行超过 ${timeoutMs}ms 预算`;
-    },
-    // 独立进程基底靠这条把子调用送回宿主执行；vm 基底忽略它。
-    invokeTool: (toolName, parameters) => invokeTool(toolName, parameters),
+  // 计时器由 handler 记账、由 handler 收尾（见 `createCodeRunTimerGlobals`）：
+  // 基底只负责把对象装进执行环境，它不知道里面有什么，也没法保证一定被清理。
+  const timerGlobals = createCodeRunTimerGlobals((error) => {
+    // 定时器回调里的异常没有 await 链可以传，只能走日志——但**必须**让模型看到，
+    // 否则它只会以为「定时器没生效」，然后无限重试同一个写法。
+    pushLog('error', [`计时器回调抛错：${formatLogArg(error)}`]);
   });
+  let runtimeResult: CodeRuntimeRunResult;
+  try {
+    // 执行交给可替换的基底（见 `code-runtime/`）。handler 只负责三件与基底无关的事：
+    // 注入什么全局、超时后置什么中止标记、结论怎么裁剪。
+    runtimeResult = await getCodeRuntimeProvider().run({
+      code: codeValue,
+      timeoutMs,
+      globals: { tools: toolsProxy, console: consoleShim, ...timerGlobals.globals },
+      onTimeout: () => {
+        abortedReason = `执行超过 ${timeoutMs}ms 预算`;
+      },
+      onLog: (level, text) => pushLog(level, [text]),
+      // 独立进程基底靠这条把子调用送回宿主执行；vm 基底忽略它。
+      invokeTool: (toolName, parameters) => invokeTool(toolName, parameters),
+    });
+  } finally {
+    // 无条件收尾：成功、抛错、超时被切断，三条路径都会留下未清的计时器。
+    // 一个 `setInterval` 没清就是网关事件循环上的一个永久句柄。
+    timerGlobals.clearAll();
+  }
   const sandboxError = runtimeResult.error;
   const produced = runtimeResult.value;
   if (runtimeResult.failure !== undefined) {
@@ -589,6 +890,29 @@ export async function handleCodeRunTool(
         ? { error: invalidOutputMessage }
         : (clipped?.value ?? null);
 
+  /**
+   * 收尾：把仍在执行的子调用显式落成 `aborted`。
+   *
+   * 不补这一步会破坏 `totalCalls = calls.length + callsTruncated`：预算是**外部** race
+   * 中断的（`code-runtime/node-vm-provider.ts` 的 `withTimeout`），脚本被切断时那些
+   * `await tools.*` 的宿主调用并没有被取消，`settle` 永远不会为它们执行。
+   * 副作用可能已经落地，所以必须告诉模型「有一条没记录的调用」，而不是交一份空明细。
+   */
+  const unsettledCalls = [...inFlightCalls.entries()].sort((left, right) => left[0] - right[0]);
+  for (const [, entry] of unsettledCalls) {
+    const record: CodeRunCallRecord = {
+      tool: entry.tool,
+      identity: entry.identity,
+      status: 'aborted',
+      isError: true,
+      preview:
+        'run_code 结束时该子调用仍未结算（预算耗尽或代码未 await），结果未被记录：副作用可能已发生，重试前请先核实。',
+      durationMs: Date.now() - entry.startedAt,
+    };
+    if (calls.length < CODE_RUN_MAX_CALL_RECORDS) calls.push(record);
+    else droppedCallRecords += 1;
+  }
+
   return {
     toolCallId: request.toolCallId,
     toolName: request.toolName,
@@ -597,7 +921,8 @@ export async function handleCodeRunTool(
       result: resultValue,
       logs,
       logsTruncated: droppedLogs,
-      calls,
+      // 快照：迟到结算会继续改内部数组，回执必须是确定的（否则同一份结果会随时序变化）。
+      calls: [...calls],
       callsTruncated: droppedCallRecords,
       totalCalls: callCount,
       degradedCalls,

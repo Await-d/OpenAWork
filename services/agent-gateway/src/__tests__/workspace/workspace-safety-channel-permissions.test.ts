@@ -80,6 +80,10 @@ let actorScope: typeof ChannelActorScopeModule;
 
 beforeEach(async () => {
   vi.stubEnv('OPENAWORK_DATA_DIR', DATA_DIR);
+  // 本文件测的是**会话边界 / 渠道 ACL**，样本路径都在 `tmpdir()` 下。
+  // scratch 档默认放行 `/tmp`，会让「工作区外」这个前提整体消失；
+  // 显式关掉它，才能把要验证的那一层隔离出来。
+  vi.stubEnv('OPENAWORK_SCRATCH_ACCESS', 'off');
   // resetModules 之后两次动态导入共享同一份模块注册表，作用域的 AsyncLocalStorage
   // 实例因此与 workspace-safety 内部看到的那个一致。
   vi.resetModules();
@@ -272,6 +276,60 @@ describe('渠道路径权限接线', () => {
 
     expect(
       safety.validateSessionWorkspacePath({ path: OUTSIDE_FILE, sessionId: 's1', access: 'write' }),
+    ).toMatchObject({ ok: true });
+  });
+});
+
+/**
+ * 沙盒式分级放宽（`/tmp` / `~/Downloads` 等）**对渠道会话关闭**。
+ *
+ * 渠道是外部输入源，发消息的人未必是这台机器的所有者。若放行 `/tmp`，
+ * `readChannelMedia`（→ `PluginSendImage` / `PluginSendFile`）就能把 `/tmp` 下
+ * 别的进程的临时文件读出来并发到群里——那是把「本机用户的便利」错发给了外部。
+ * 渠道要读工作区外，仍走 `permissions.readablePathPrefixes` 这类显式授权。
+ */
+describe('分级放宽对渠道会话关闭', () => {
+  const SCRATCH_FILE = '/tmp/openawork-channel-scratch-probe.txt';
+
+  it('渠道会话即使 scratch 档是 write，/tmp 仍按越界拒绝', () => {
+    // 本文件的 beforeEach 把 scratch 关掉了；这里显式打开，
+    // 要验证的是「渠道被排除」，而不是开关本身。
+    vi.stubEnv('OPENAWORK_SCRATCH_ACCESS', 'write');
+    state.metadata = unboundChannelMetadata({});
+
+    expect(
+      safety.validateSessionWorkspacePath({
+        path: SCRATCH_FILE,
+        sessionId: 's1',
+        access: 'write',
+      }),
+    ).toMatchObject({ ok: false, reason: 'outside-session-workspace' });
+  });
+
+  it('同一路径在非渠道会话上放行（差异只来自「是否渠道」）', () => {
+    vi.stubEnv('OPENAWORK_SCRATCH_ACCESS', 'write');
+    // 没有 `source: 'channel'` → 不是渠道会话，走分级放宽。
+    state.metadata = { workingDirectory: WORKSPACE_DIR };
+
+    expect(
+      safety.validateSessionWorkspacePath({
+        path: SCRATCH_FILE,
+        sessionId: 's1',
+        access: 'write',
+      }),
+    ).toMatchObject({ ok: true });
+  });
+
+  it('渠道会话仍可用 readablePathPrefixes 显式放开（不被这条收紧误伤）', () => {
+    vi.stubEnv('OPENAWORK_SCRATCH_ACCESS', 'write');
+    state.metadata = unboundChannelMetadata({ readablePathPrefixes: ['/tmp'] });
+
+    expect(
+      safety.validateSessionWorkspacePath({
+        path: SCRATCH_FILE,
+        sessionId: 's1',
+        access: 'read',
+      }),
     ).toMatchObject({ ok: true });
   });
 });

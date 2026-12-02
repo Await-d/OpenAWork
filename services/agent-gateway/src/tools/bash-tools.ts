@@ -53,7 +53,7 @@ import { fileURLToPath } from 'node:url';
 import type { ToolDefinition } from '@openAwork/agent-core';
 import type { FileDiffContent, SessionTerminalKind } from '@openAwork/shared';
 import { z } from 'zod';
-import { bashCommandScope } from './bash-arity.js';
+import { bashCommandScope, splitShellStatements } from './bash-arity.js';
 // 命令替换的执行期策略：能弹审批的会话交给权限阶梯逐次确认，其余场景在这里拒绝。
 // 具体判定与会话档位相关，因此单独成模块（本文件已接近单文件行数上限）。
 import { resolveBashDynamicEvaluationPolicy } from './bash-dynamic-evaluation-policy.js';
@@ -382,10 +382,20 @@ const bashOutputSchema = z.object({
   /**
    * 退出码 1 属于「正常语义」（grep / rg / git grep 未匹配、diff 有差异）时为 true。
    *
-   * 刻意**不**改动 `isError`：把退出码 1 判成成功会掩盖真实失败。这个字段只承担
-   * 「可解释性」——模型侧照旧收到 `<bash_metadata>` 提示，排障包（
-   * `apps/web/src/pages/settings/devtools/devtools-troubleshoot-bundle.ts` 的
-   * `classifyIssue`）凭它把这类记录与真失败分开，不再计入「需人工判断」。
+   * 这是「退出码 1 不是失败」的**权威判定**（由 `isBenignExitOne` 算出），有三个
+   * 消费方：① 模型可见的 `<bash_metadata>` 提示（`buildBenignExitHint`）；② 排障包
+   * （`apps/web/src/pages/settings/devtools/devtools-troubleshoot-bundle.ts` 的
+   * `classifyIssue`）据此把这类记录与真失败分开，不再计入「需人工判断」；
+   * ③ **`isError` 判定**——`handlers/bash.ts` 与 `ssh-remote-execution.ts` 都按
+   * `exitCode !== 0 && !benignExit` 收口。
+   *
+   * 漏掉第 ③ 条会让同一条命令拿到两个相反结论：顶层 `ls | grep x` 带着
+   * `benignExit: true`、排障包判成「语义正常」，而 `run_code` 的 `invokeTool` 见
+   * `isError === true` 直接抛错，把整段编排脚本打断（模型写的「grep 没匹配就换条
+   * 路」因此必然失败）。
+   *
+   * 判据本身仍收窄在 `BENIGN_EXIT_ONE_COMMANDS` / `GIT_DIFF_EXIT_FLAGS` 上——
+   * 只有这几类命令的退出码 1 才算良性，其余命令的退出码 1 仍是真失败。
    */
   benignExit: z.boolean().optional(),
   /**
@@ -1120,6 +1130,13 @@ export async function runBashCommand(
   if (benignExitHint) {
     metadataLines.push(benignExitHint);
   } else {
+    // 退出码 2 与「stderr 被抑制」是**两个独立事实**，可以同时成立：
+    // `grep a b 2>/dev/null` 既可能部分路径不存在（2），也可能把真正的错误原因
+    // 丢掉了。两条提示都要给，不要写成互斥分支。
+    const partialFailureHint = buildPartialFailureHint(benignExitInput);
+    if (partialFailureHint) {
+      metadataLines.push(partialFailureHint);
+    }
     // 良性退出码 1 与「stderr 被抑制」的提示互斥：grep 无匹配时
     // 再加“去掉 2>/dev/null”只会把模型引向错误方向。
     const suppressedStderrHint = buildSuppressedStderrHint({
@@ -1408,6 +1425,15 @@ const SUPPRESSED_STDERR_REDIRECT =
 const BENIGN_EXIT_ONE_COMMANDS = /(?:^|[;&|]\s*)(?:grep|rg|git\s+grep|diff|cmp)\b/u;
 const GIT_DIFF_EXIT_FLAGS = /(?:^|[;&|]\s*)git\s+diff\b[^;&|]*\s--(?:exit-code|quiet)\b/u;
 
+/**
+ * 退出码 2 在下列命令里表示「部分输入有问题」——**有错误，但 stdout 可能仍有结果**。
+ *
+ * 只覆盖多输入搜索类命令：`grep` / `rg` / `git grep` 传多个路径时，任一路径不存在
+ * 就会以 2 退出，而其余路径的匹配结果照常写进 stdout。`diff` / `cmp` 的 2 是真正的
+ * 致命错误（文件读不到就没有可比对象），不在此列。
+ */
+const PARTIAL_FAILURE_EXIT_TWO_COMMANDS = /(?:^|[;&|]\s*)(?:grep|rg|git\s+grep)\b/u;
+
 /** 「退出码 1 = 正常语义」判定的入参。 */
 export interface BenignExitInput {
   command: string;
@@ -1441,8 +1467,9 @@ export function isBenignExitOne(input: BenignExitInput): boolean {
 /**
  * 为 `grep` / `rg` / `git grep` / `diff` / `cmp` 的退出码 1 追加解释。
  *
- * 这里只补模型可见的 `<bash_metadata>`，不改变 `isError`：把退出码 1
- * 直接判成成功会掩盖真实失败，保守做法是先消除“工具误报”的误导。
+ * 只负责**模型可见的文案**（`<bash_metadata>`）；结构化的 `isError` 由调用方按
+ * `exitCode !== 0 && !benignExit` 收口（见 `benignExit` 字段的注释）。两处共用
+ * `isBenignExitOne`，不要在这里再判一次。
  */
 export function buildBenignExitHint(input: BenignExitInput): string | null {
   if (!isBenignExitOne(input)) {
@@ -1455,20 +1482,85 @@ export function buildBenignExitHint(input: BenignExitInput): string | null {
 }
 
 /**
+ * 为 `grep` / `rg` / `git grep` 的退出码 2 追加解释：**部分输入路径有问题**。
+ *
+ * 退出码语义是 0=有匹配 / 1=无匹配 / 2=有错误。多文件搜索时写错其中一个路径极
+ * 常见，此时 grep 仍会把其余路径的匹配写进 stdout，然后以 2 退出。而
+ * `isBenignExitOne` 只覆盖退出码 1，所以这条会走 `isError` 分支
+ * （`exitCode !== 0 && !benignExit`）——模型只收到一句「工具返回错误」，既不知道
+ * 错在哪个路径，也不知道 stdout 里已有的匹配仍然可用（现场：`run_code` 里一条
+ * `grep a.ts b.ts c.ts` 因其中一个文件不存在而整段编排被打断）。
+ *
+ * **不得**把退出码 2 判成 benign：它确实有错误（路径不存在），只是错误范围局限在
+ * 部分输入。`__tests__/tools/benign-exit-iserror.test.ts` 已把「退出码 2 仍是失败」
+ * 钉死，这里只补模型可见的解释，不改 `isError`。
+ */
+export function buildPartialFailureHint(input: BenignExitInput): string | null {
+  if (input.kind !== 'exit' || input.exitCode !== 2) {
+    return null;
+  }
+  // PowerShell 下 grep / rg 不是内置命令，退出码 2 的含义完全不同（命令不存在
+  // 通常是 1，但解析错误也是别的值），与 `isBenignExitOne` 同口径整条跳过。
+  if (input.isPowerShell) {
+    return null;
+  }
+  if (!PARTIAL_FAILURE_EXIT_TWO_COMMANDS.test(input.command)) {
+    return null;
+  }
+  return [
+    '命令退出码为 2；对 grep / rg 来说，这表示**有输入路径不存在或不可读**',
+    '（不是“没有匹配”，那是退出码 1）。',
+    'stdout 中可能仍包含其余路径的匹配结果；请先确认列出的路径都存在，',
+    '或用 glob 找到真实文件名后再搜。',
+  ].join('');
+}
+
+/**
+ * 退出码由**最后一段**简单命令决定（`a ; b` → b、`a | b` → b、`a && b` 成功时 → b），
+ * 所以只看这一段的重定向。
+ *
+ * 按整串匹配会把「前置子命令顺手 `2>/dev/null`」误判成「失败原因被丢弃」——实测
+ * 5 条排障记录都是这种形态：抑制属于 `sing-box check` / `nslookup`，真正的非零
+ * 退出码来自末尾的 `grep -c`（匹配到 0 行）。模型收到那句提示后会去重跑一条
+ * stderr 根本没被抑制的命令，白花一轮。
+ *
+ * `a && b` 里 a 失败时退出码其实来自 a，此处会漏报一次——这是有意的取舍：漏报
+ * 只是少一句提示，误报会把排查方向带偏。
+ */
+function hasSuppressedStderrOnExitStatement(command: string): boolean {
+  const statements = splitShellStatements(command);
+  const exitStatement = statements.at(-1) ?? command;
+  return SUPPRESSED_STDERR_REDIRECT.test(exitStatement);
+}
+
+/**
  * `cmd 2>/dev/null` 会把命令唯一能解释「为什么退出码非零」的 stderr 一并丢弃,
  * 结果只剩一份看起来正常(或残缺)的 stdout 配一个非零退出码——典型如 `du` 遍历到
  * 无权读取的子目录 / 不存在的路径时仍打印其余目标,却以 1 退出。此时模型很容易把
  * 真实失败误读成「工具误报」,故显式提示去掉抑制重定向。
+ *
+ * 三条互斥 / 收窄判据，缺一条就会变成噪音或假话：
+ *
+ * 1. **良性退出码优先**：`grep` 未匹配（退出码 1）已经有解释，再说「失败原因被
+ *    丢弃」会让模型去追一个不存在的 stderr。本地调用点用 `else` 保证过，但 SSH
+ *    远端路径是独立装配的，判定必须收在本函数内才两侧一致。
+ * 2. **只看决定退出码的那一段**：见 {@link hasSuppressedStderrOnExitStatement}。
+ * 3. **`kind` 必须是 `exit`**：超时 / 中止有自己的解释文案。
  */
 export function buildSuppressedStderrHint(input: {
   command: string;
   exitCode: number;
   kind: BashExecutionResult['kind'];
+  /** 与 {@link isBenignExitOne} 同口径：PowerShell 下退出码 1 不具「未匹配」语义。 */
+  isPowerShell?: boolean;
 }): string | null {
   if (input.kind !== 'exit' || input.exitCode === 0) {
     return null;
   }
-  if (!SUPPRESSED_STDERR_REDIRECT.test(input.command)) {
+  if (isBenignExitOne(input)) {
+    return null;
+  }
+  if (!hasSuppressedStderrOnExitStatement(input.command)) {
     return null;
   }
   return [

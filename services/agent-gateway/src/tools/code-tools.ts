@@ -17,6 +17,26 @@ export const CODE_RUN_TIMEOUT_DEFAULT_MS = 120_000;
 export const CODE_RUN_TIMEOUT_MAX_MS = 600_000;
 
 /**
+ * `timeoutMs` 字段说明——**单一来源**。
+ *
+ * `tool-parameters/filesystem.ts` 的 `run_code` 参数 schema 直接引用本常量：模型看到的
+ * 字段说明来自那份 schema（`tool-adapter` 的 zod→JSON Schema 不输出 `description`），
+ * 两处各写一份必然漂移，而漂移的代价是模型不知道外层预算存在。
+ *
+ * 实测现场（两次各浪费一整轮）：模型给嵌套 `bash` 写 `timeout: 900000` / `1800000`，
+ * 外层 120s 到点把整段代码杀掉（`run_code 执行超过 119998ms 预算，已中止`），子调用被
+ * 记成 `aborted` 且标注「副作用可能已发生」。所以这里必须点明「嵌套声明的 timeout
+ * 不会延长外层预算」，并给出长任务的正确路径。
+ */
+export const CODE_RUN_TIMEOUT_DESCRIPTION = [
+  `执行预算（毫秒），默认 ${CODE_RUN_TIMEOUT_DEFAULT_MS}，硬上限 ${CODE_RUN_TIMEOUT_MAX_MS}（超出夹到上限）。`,
+  '这是**整段代码**的预算：嵌套工具自己声明的更长 timeout 仍会被它掐断 —— ' +
+    `\`tools.bash({ timeout: 900000 })\` 到 ${CODE_RUN_TIMEOUT_DEFAULT_MS / 1000}s 一样被中止，` +
+    '子调用记为 aborted 且「副作用可能已发生」。',
+  '长构建 / 跑测试请改用 `run_bash_in_background` + `bash_output`，不要用 `run_code` + `bash`。',
+].join('\n');
+
+/**
  * 单次代码里允许发起的工具调用次数上限。
  *
  * 50 是一个刻意保守的值：PTC 的收益来自「一次调用替代 N 次往返」，N 通常在
@@ -171,7 +191,7 @@ const codeRunToolInputSchema = z.object({
     .min(1)
     .max(CODE_RUN_TIMEOUT_MAX_MS)
     .optional()
-    .describe(`执行预算（毫秒），默认 ${CODE_RUN_TIMEOUT_DEFAULT_MS}。`),
+    .describe(CODE_RUN_TIMEOUT_DESCRIPTION),
 });
 
 const codeRunCallSchema = z.object({
@@ -243,10 +263,12 @@ export const codeRunToolDefinition: ToolDefinition<
 > = {
   name: 'run_code',
   description: [
+    '**多步工具协作的首选工具**：当任务需要组合两个或更多工具步骤，且步骤之间有依赖、条件分支、循环、筛选、去重、比较或汇总时，用本工具在代码里编排 —— 而不是逐个调用，也不要用 `batch`（`batch` 的子结果会全部回到你的上下文）。',
     '执行一段 JavaScript 编排脚本，脚本内可以调用其它工具，只把**结论**回传。',
     '',
-    '适用：需要对多个文件/多条命令做「批量 → 过滤 → 汇总」，逐条调用会浪费大量往返与上下文时。',
-    '不适用：单步操作（直接调那个工具）、需要人逐步确认的破坏性操作。',
+    '默认优先用于两个或更多工具步骤需要组合的任务：步骤有依赖 / 条件分支 / 循环，或需要对批量结果筛选、去重、比较、统计、校验。无需等到扫描数百个文件才用。',
+    '例如先搜索候选，再根据命中结果决定读取哪些文件；脚本可检查完整子调用输出，最终返回命中数、关键字段、少量样本和来源等最小充分证据，不必把全文回传。',
+    '单步操作直接调用对应工具；多个调用彼此独立、目标已知、结果有限且需要模型分别查看完整结果时，优先同轮并行或用 `batch`。结果还要筛选或决定后续步骤时，优先用本工具编排。',
     '',
     '写法：',
     '  const paths = (await tools.glob({ pattern: "**/*.ts" })).split("\\n").filter(Boolean);',
@@ -262,7 +284,7 @@ export const codeRunToolDefinition: ToolDefinition<
     '只会静默拿到 `undefined`（`for...of undefined` 才会抛，`x.y?.length ?? 0` 直接变成 0）。常见几个：',
     '  - `tools.glob(...)` → **字符串**，换行分隔的路径列表；**无匹配返回 `No files found`（不是空串）**，撞时间预算时还会追加 `...[truncated: 已达时间预算，结果可能不完整]` —— 先判掉这两种哨兵值再当路径用（`split("\\n")` 会把哨兵当成一个假文件名）',
     '  - `tools.grep(...)` → **字符串**，匹配到的文本（不是数组）；**无匹配同样返回 `No files found`**',
-    '  - `tools.read(...)` → **对象**，正文在 `.content`',
+    '  - `tools.read(...)` → **对象**，正文在 `.content`，另有 `truncated` / `lineStart` / `lineEnd` / `totalLines`。**未传 `limit` / `full` 时按 `full: true` 读整篇**（子结果不进上下文，不受模型视图预算约束，单行也不截断）；显式传了 `limit` 且 `truncated === true` 时 content 不是全文 —— 直接 `tools.write` 写回会把文件截短',
     '  - `tools.bash(...)` → **对象**，正文在 `.output`（另有 `exitCode` / `kind`）',
     '拿不准时先 `return { type: typeof x, keys: Object.keys(x ?? {}) }` 自省一次再写正式脚本。',
     '',
@@ -271,6 +293,8 @@ export const codeRunToolDefinition: ToolDefinition<
     '上一次 `read` 的结果去构造 `write` / `bash` 的参数，指纹每次不同 —— 重放时会被当成',
     '**新调用**再执行一遍，重复写文件或重复产生副作用。构造副作用参数请用固定字面量，',
     '或在代码开头一次性算好并复用（不要每次调用重算）。',
+    '',
+    '**读全文再写回**：`tools.read` + `tools.write` 是**覆盖式**写入 —— 只要读的那次 `truncated === true`，写回就会把没读到的部分整段抹掉（实测：3019 行文档只读了前 2000 行，写回后 1019 行消失）。三条规矩：① 未传 `limit` / `full` 的 `read` 会读整篇，写回场景**不要**给它传 `limit`；② 读到 `truncated === true` 时先按 `offset: lineEnd + 1` 续读到 `truncated === false` 再拼接，不要拿单页 `content` 直接覆盖（`byteLimitReached` 为 true 表示文件超过 2 MiB，分页也读不全，得改用 `bash` 分段处理）；③ 能局部改就别整篇重写 —— `tools.edit` / `tools.patch` 只动目标片段，天然免疫这个问题。',
     '',
     `约束：单次最多 ${CODE_RUN_MAX_TOOL_CALLS} 次**有副作用**调用，只读工具（read / glob / grep 等）另有 ${CODE_RUN_MAX_READ_TOOL_CALLS} 次额度 —— 扫几百个文件请用后者；` +
       '子调用输出只有头部预览会回到你这里，完整内容请在代码里自行消费；' +

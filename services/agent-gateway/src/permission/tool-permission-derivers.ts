@@ -37,6 +37,7 @@ import { readToolPathInput } from '../tools/tool-path-aliases.js';
 import { resolveWorkspaceReviewFilePath } from '../tools/workspace-tools.js';
 import { CODE_RUN_READ_ONLY_TOOLS } from '../tools/code-tools.js';
 import { scanCodeSubCalls } from '../tools/sandbox/code-runtime/sub-call-scan.js';
+import { scanDestructiveCommands } from './destructive-command-scan.js';
 import {
   assertSessionWorkingDirectory,
   getSessionWorkingDirectory,
@@ -58,6 +59,14 @@ export interface PermissionRequestContext {
   ruleScopeAliases?: string[];
   riskLevel: PermissionRiskLevel;
   previewAction: string;
+  /**
+   * 待执行内容的原文预览（目前只有 `run_code` / PTC 会填）。
+   *
+   * 与 `scope` 分开：scope 是权限匹配键（`run_code:<代码前 120 字符>`），既不适合
+   * 当展示文本也读不全；而批准一段会写文件 / 跑命令的脚本时，审批人必须能读到
+   * 代码本身。不填时弹窗不渲染代码块（其它工具不适用）。
+   */
+  codePreview?: string;
   /** Patterns to auto-approve when user selects "always" (matches opencode ctx.ask always). */
   always: string[];
   /**
@@ -1066,6 +1075,15 @@ const desktopControlPermissionDeriver: ToolPermissionDeriver = (ctx) => {
 /** 审批弹窗里最多列出几个子工具名，再多折叠成「等 N 类」。 */
 const RUN_CODE_SUMMARY_NAME_LIMIT = 6;
 
+/**
+ * 弹窗里代码预览的字符上限。
+ *
+ * 比 `scope` 的 120 字符宽得多（足够读完一段真实的 PTC 脚本），又比
+ * `CODE_RUN_MAX_CODE_CHARS` 小得多（不把弹窗撑成一份完整源文件）。超出时
+ * **显式标出截断**并给出总长，而不是静默切掉——审批人必须知道自己没看到全部。
+ */
+const RUN_CODE_PREVIEW_MAX_CHARS = 4000;
+
 function formatRunCodeSubCallNames(names: readonly string[]): string {
   const shown = names.slice(0, RUN_CODE_SUMMARY_NAME_LIMIT).join('、');
   return names.length > RUN_CODE_SUMMARY_NAME_LIMIT ? `${shown} 等 ${names.length} 类` : shown;
@@ -1095,6 +1113,14 @@ function runCodePermissionDeriver(ctx: ToolPermissionDerivationContext): Permiss
   if (sideEffectNames.length > 0) {
     reasonParts.push(`有副作用：${formatRunCodeSubCallNames(sideEffectNames)}`);
   }
+  // 破坏性操作必须点名：`bash` / `run_bash_in_background` / `interactive_bash` 都在
+  // 委派清单里，脚本里的 `rm -rf` **不会**再单独弹窗，而原本的 reason 只说「有副作用」，
+  // 要看出「要删东西」只能逐行读代码（`codePreview` 还有 4000 字符上限）。
+  // 只加文案：不抬 riskLevel、不改 always、不影响委派（见 `destructive-command-scan.ts`）。
+  const destructiveLabels = scanDestructiveCommands(code);
+  if (destructiveLabels.length > 0) {
+    reasonParts.push(`⚠ 含破坏性操作：${destructiveLabels.join('、')}`);
+  }
   if (scan.hasDynamic) {
     reasonParts.push('另有运行时才能确定的调用（不会随本次批准放行，仍需单独批准）');
   }
@@ -1114,7 +1140,24 @@ function runCodePermissionDeriver(ctx: ToolPermissionDerivationContext): Permiss
     reason: reasonParts.join('；'),
     riskLevel: sideEffectNames.length > 0 ? 'high' : 'medium',
     previewAction,
-    always: ['*'],
+    // 代码原文：`previewAction` 只说「含 N 类有副作用子工具」，审批人看不到要批准的
+    // 到底是什么；`scope` 又只有 120 字符。两者都不能代替它。
+    ...(code.length > 0
+      ? {
+          codePreview:
+            code.length > RUN_CODE_PREVIEW_MAX_CHARS
+              ? `${code.slice(0, RUN_CODE_PREVIEW_MAX_CHARS)}\n…（代码已截断，共 ${code.length} 字符）`
+              : code,
+        }
+      : {}),
+    // **不给「永久允许」**：`*` 在 run_code 上等于「任意脚本」——代码能调任意工具，
+    // 所以它比 write 类工具的「所有文件」宽得多（前端会把 `*` 放进「同子命令」档，
+    // 而那是 UI 默认选中的最宽档）。而精确档存的是 `run_code:<代码前 120 字符>`，
+    // 代码几乎不可能逐字重复，因此「永久允许」在这个工具上**只有负收益**：
+    // 精确档永不命中（等于没放行），通配档命中全部（含下一段 `rm -rf /`）。
+    // 只保留「仅本次」——批准后 `replayBlockedToolCalls` 靠精确 scope 匹配续跑，
+    // 与 `always` 无关，所以这不影响「一次批准跑完整段脚本」的 PTC 核心体验。
+    always: [],
   };
 }
 

@@ -11,7 +11,7 @@
  */
 
 import { getSessionWorkspaceRoot } from './workspace-safety.js';
-import { invalidateWorkspaceFileIndex } from './workspace-file-index.js';
+import { invalidateWorkspaceFileIndex, warmWorkspaceFileIndex } from './workspace-file-index.js';
 import { invalidateSshWorkspaceFileIndexForSession } from './ssh-workspace-file-index.js';
 import { logGatewayWarn } from '../infra/gateway-logger.js';
 
@@ -61,4 +61,28 @@ export function invalidateWorkspaceFileIndexForToolCall(sessionId: string, toolN
   // SSH 会话的远端工作目录无法解析成本地根（本地校验必然失败），因此独立
   // 失效远端索引；未绑定 / 无 service 时内部静默跳过。
   invalidateSshWorkspaceFileIndexForSession(sessionId);
+}
+
+/**
+ * 会话打开时后台预热该会话工作区的 `@` 文件索引（fire-and-forget）。
+ *
+ * 为什么挂在「会话打开」而不是「用户敲 `@`」：整树遍历要按「每条路径 × 每条
+ * 规则」跑 ignore 判定（本仓库实测约 400ms，工作区越大越慢），等用户敲 `@` 时
+ * 再建就已经来不及——那正是「每次都很慢」的来源。打开会话时索引通常是冷的，
+ * 此时花后台的几百毫秒，用户完全感知不到。
+ *
+ * 三条约定：① 永不抛错、永不 await（调用方是响应路径，任何失败都不能影响响应）；
+ * ② SSH 绑定会话的「工作目录」是远端路径，本地 `stat` 会失败，因此内部静默跳过；
+ * ③ 重复调用只做一次 Map 查询（见 `warmWorkspaceFileIndex` 的防抖与单飞）。
+ */
+export function warmWorkspaceFileIndexForSession(sessionId: string): void {
+  try {
+    const workspaceRoot = getSessionWorkspaceRoot(sessionId);
+    if (!workspaceRoot) {
+      return;
+    }
+    warmWorkspaceFileIndex({ rootPath: workspaceRoot });
+  } catch (error) {
+    logGatewayWarn('[workspace-file-index] 解析会话工作区根失败，跳过索引预热：', String(error));
+  }
 }

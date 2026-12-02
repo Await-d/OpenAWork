@@ -7,6 +7,7 @@
  */
 
 import { AgentTaskManagerImpl, type ToolCallResult } from '@openAwork/agent-core';
+import { withTaskGraphMutex } from '../../../task/task-graph-mutex.js';
 import { listSessionMessagesV2 as listSessionMessages } from '../../../message/message-v2-adapter.js';
 import { reconcileSessionStateStatus } from '../../../session/session-runtime-state.js';
 import {
@@ -362,19 +363,24 @@ export async function handleBackgroundCancelTool(
     status: string;
     stopped: boolean;
   }>;
-  for (const taskId of targetTaskIds) {
-    const result = await cancelBackgroundTaskEntry({
-      graph,
-      graphSessionId: sessionId,
-      taskManager,
-      taskId,
-      userId,
-    });
-    if (result) {
-      cancelled.push(result);
+  // 取消同样要走图互斥：`cancelBackgroundTaskEntry` 内部会 save，与派发 / 结算
+  // 并发时后写者会整条覆盖前者（见 `task/task-graph-mutex.ts`）。
+  await withTaskGraphMutex(sessionId, async () => {
+    const freshGraph = await loadTaskGraphForSession(taskManager, sessionId);
+    for (const taskId of targetTaskIds) {
+      const result = await cancelBackgroundTaskEntry({
+        graph: freshGraph,
+        graphSessionId: sessionId,
+        taskManager,
+        taskId,
+        userId,
+      });
+      if (result) {
+        cancelled.push(result);
+      }
     }
-  }
-  await taskManager.save(graph);
+    await taskManager.save(freshGraph);
+  });
 
   if (!parsed.data.all) {
     const target = cancelled[0];

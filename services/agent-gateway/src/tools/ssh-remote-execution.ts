@@ -48,9 +48,12 @@ import {
   DEFAULT_BASH_TIMEOUT_MS,
   MAX_BASH_TIMEOUT_MS,
   bashToolDefinition,
+  buildBenignExitHint,
   buildSuppressedStderrHint,
   deriveBashDescription,
+  isBenignExitOne,
   type BashExecutionResult,
+  type BenignExitInput,
 } from './bash-tools.js';
 import { MAX_OUTPUT_BYTES, MAX_OUTPUT_LINES } from './bash-output-truncator.js';
 import { editInputSchema } from './edit-tools.js';
@@ -691,13 +694,34 @@ async function executeRemoteBash(
       'Remote output exceeded the per-stream cap and was truncated before transmission.',
     );
   }
-  const suppressedStderrHint = buildSuppressedStderrHint({
+  // 与本地路径同一对判定（`bash-tools.ts` 的 `runBashCommand`）：同一份输入喂
+  // 模型可见的 `<bash_metadata>` 提示与结构化的 `benignExit` 字段。
+  //
+  // 远端曾整段缺失这一段，后果是双向的：远端 `grep` 未匹配（退出码 1）既拿不到
+  // 「通常表示未匹配，不是执行失败」的解释，也不带 `benignExit`，排障面板只能把
+  // 它们算进「需人工判断」——实测一次排障里 14 条远端记录全部没有该字段，而本地
+  // 5 条全有，两侧分类口径当场分叉。
+  const benignExitInput: BenignExitInput = {
     command: input.command,
     exitCode: result.exitCode,
     kind: result.timedOut ? 'timeout' : 'exit',
-  });
-  if (suppressedStderrHint) {
-    metadataLines.push(suppressedStderrHint);
+    // 远端固定走 POSIX shell：PowerShell 下「退出码 1 不具未匹配语义」不适用。
+    isPowerShell: false,
+  };
+  const benignExit = isBenignExitOne(benignExitInput);
+  const benignExitHint = benignExit ? buildBenignExitHint(benignExitInput) : null;
+  if (benignExitHint) {
+    metadataLines.push(benignExitHint);
+  } else {
+    // 形状与本地 `runBashCommand` 保持一致（函数内另有一道互斥兜底）。
+    const suppressedStderrHint = buildSuppressedStderrHint({
+      command: input.command,
+      exitCode: result.exitCode,
+      kind: benignExitInput.kind,
+    });
+    if (suppressedStderrHint) {
+      metadataLines.push(suppressedStderrHint);
+    }
   }
   const commandNotFoundHint = buildRemoteCommandNotFoundHint({
     exitCode: result.exitCode,
@@ -736,8 +760,13 @@ async function executeRemoteBash(
       workdir,
     },
     truncated: truncated.truncated,
+    ...(benignExit ? { benignExit: true } : {}),
   };
-  return { output: execution, isError: result.exitCode !== 0 };
+  // 与本地路径同口径：只看 `exitCode !== 0` 会让远端 `grep` 未匹配被判成失败，
+  // 而它同时带着 `benignExit: true` —— 两个字段互相矛盾，`run_code` 的
+  // `invokeTool` 据 `isError` 直接抛错，把整段编排脚本打断。`benignExit` 是本函数
+  // 上方用 `isBenignExitOne` 算好的局部量，直接复用，不另写一份判定。
+  return { output: execution, isError: result.exitCode !== 0 && !benignExit };
 }
 
 function formatRemoteTargetLabel(context: SshRemoteExecutionContext): string {

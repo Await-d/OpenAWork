@@ -69,7 +69,14 @@ export async function handleBashTool(ctx: SandboxHandlerContext): Promise<ToolCa
     toolCallId: request.toolCallId,
     toolName: request.toolName,
     output,
-    isError: output.exitCode !== 0,
+    // `benignExit` 是「退出码 1 不属于失败」的权威判定，由 `runBashCommand` 内部
+    // 用 `isBenignExitOne` 算出后随结果下发——这里只读，不重算（两份判定迟早错位）。
+    //
+    // 只看 `exitCode !== 0` 会让同一条命令拿到两个相反结论：顶层 `ls | grep x`
+    // 带着 `benignExit: true`、排障包判成「语义正常」，而 `run_code` 的
+    // `invokeTool` 见 `isError === true` 直接抛错，把整段编排脚本打断。模型写的
+    // 「grep 没匹配就换条路」因此必然失败，还要多烧几轮重试。
+    isError: output.exitCode !== 0 && !output.benignExit,
     durationMs: Date.now() - bashStartAt,
   };
 }

@@ -8,6 +8,7 @@
  * 因此不存在循环依赖;常量与类型由本模块定义并对外导出。
  */
 import { AgentTaskManagerImpl } from '@openAwork/agent-core';
+import { withTaskGraphMutex } from '../../task/task-graph-mutex.js';
 import type { RunEvent } from '@openAwork/shared';
 import { sqliteGet, sqliteRun } from '../../infra/db.js';
 import {
@@ -430,32 +431,45 @@ export async function terminateChildSession(input: {
   userId: string;
 }): Promise<{ stopped: boolean; terminated: boolean }> {
   const taskManager = new AgentTaskManagerImpl();
-  const graph = await loadTaskGraphForSession(taskManager, input.graphSessionId);
-  const taskEntry = graph.tasks[input.taskId];
-  if (!taskEntry) {
+  // 「load → 改 → save」必须与派发 / 结算互斥（见 `task/task-graph-mutex.ts`）。
+  const termination = await withTaskGraphMutex(input.graphSessionId, async () => {
+    const graph = await loadTaskGraphForSession(taskManager, input.graphSessionId);
+    const taskEntry = graph.tasks[input.taskId];
+    if (!taskEntry) {
+      return null;
+    }
+
+    if (
+      taskEntry.status === 'completed' ||
+      taskEntry.status === 'failed' ||
+      taskEntry.status === 'cancelled'
+    ) {
+      return null;
+    }
+
+    const nextTaskStatus = input.reason === 'timeout' ? 'failed' : 'cancelled';
+    const nextTerminalErrorMessage =
+      input.reason === 'timeout' ? '子代理执行已超时,已被终止。' : '子代理已被取消。';
+
+    graph.tasks[input.taskId] = {
+      ...taskEntry,
+      status: nextTaskStatus,
+      errorMessage: nextTerminalErrorMessage,
+      completedAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+    await taskManager.save(graph);
+    return {
+      taskEntry,
+      terminalErrorMessage: nextTerminalErrorMessage,
+      taskUpdatedAt: graph.tasks[input.taskId]?.updatedAt ?? Date.now(),
+    };
+  });
+  if (!termination) {
     return { stopped: false, terminated: false };
   }
-
-  if (
-    taskEntry.status === 'completed' ||
-    taskEntry.status === 'failed' ||
-    taskEntry.status === 'cancelled'
-  ) {
-    return { stopped: false, terminated: false };
-  }
-
+  const { taskEntry, terminalErrorMessage } = termination;
   const taskStatus = input.reason === 'timeout' ? 'failed' : 'cancelled';
-  const terminalErrorMessage =
-    input.reason === 'timeout' ? '子代理执行已超时,已被终止。' : '子代理已被取消。';
-
-  graph.tasks[input.taskId] = {
-    ...taskEntry,
-    status: taskStatus,
-    errorMessage: terminalErrorMessage,
-    completedAt: Date.now(),
-    updatedAt: Date.now(),
-  };
-  await taskManager.save(graph);
 
   sqliteRun(
     "UPDATE sessions SET state_status = 'idle', updated_at = datetime('now') WHERE id = ? AND user_id = ?",
@@ -517,7 +531,7 @@ export async function terminateChildSession(input: {
     parentSessionId: input.graphSessionId,
     status: taskStatus,
     taskTitle: taskEntry.title ?? taskEntry.id,
-    taskUpdatedAt: graph.tasks[input.taskId]?.updatedAt ?? Date.now(),
+    taskUpdatedAt: termination.taskUpdatedAt,
     userId: input.userId,
   });
 

@@ -74,8 +74,12 @@ export const boundedDegradedOutputSchema = z.object({
   workspaceRoot: z.string(),
   cachePath: z.string(),
   freshness: z.object({
-    status: z.enum(['not_indexed', 'stale', 'unknown']),
+    // 必须与 `codegraphFreshnessStatusSchema` 对齐（fresh / stale / not_indexed / degraded）
+    // 再加降级路径专用的 `unknown`。此前这里只有 not_indexed/stale/unknown，
+    // 已索引且新鲜的 workspace 落到降级分支时会直接校验失败。
+    status: z.enum(['fresh', 'stale', 'not_indexed', 'degraded', 'unknown']),
     staleFiles: z.array(z.string()),
+    staleFileCount: z.number().int().min(0),
   }),
   degradedReason: z.string(),
   nextAction: z.string(),

@@ -14,7 +14,9 @@ import {
   BATCH_SUB_OUTPUT_MAX_CHARS,
   BATCH_TOOL_DISALLOWED,
   BATCH_TOOL_MAX_CALLS,
+  buildBatchEntryShapeError,
   buildBatchSubOutputTruncationNotice,
+  resolveBatchEntryToolName,
 } from '../../batch-tools.js';
 import type { SandboxHandlerContext } from '../context.js';
 import type { SandboxExecutionContext } from '../session-context.js';
@@ -65,6 +67,17 @@ function clipSubOutput(tool: string, output: unknown): unknown {
   );
 }
 
+/**
+ * 「已终结」的子调用数（进度通道 `completedCount`）。
+ *
+ * `pending` **不算**终结：它表示子调用停在权限审批上，既没成功也没失败。判
+ * `status !== 'running'` 会把它算进来，于是进度条直接跳到 100%、文案变成
+ * 「N/N 完成」，而用户眼前其实还挂着一个待批准的请求。
+ */
+function countSettledSubCalls(states: BatchSubToolProgress[]): number {
+  return states.filter((state) => state.status !== 'running' && state.status !== 'pending').length;
+}
+
 export async function handleBatchTool(ctx: SandboxHandlerContext): Promise<ToolCallResult | null> {
   const { request, rawInput, executionContext } = ctx;
   const toolCallsValue = rawInput.tool_calls;
@@ -100,11 +113,18 @@ export async function handleBatchTool(ctx: SandboxHandlerContext): Promise<ToolC
     })),
   );
 
+  // legacy 键命中的记录（每个键一次），用于批末汇总一条 warn。
+  const aliasedKeys = new Set<string>();
+
   // Build initial sub-tool status array for progress reporting.
+  // 必须与逐条校验用**同一个**解析器：否则用 `recipient_name` 写的条目会在首帧
+  // 进度快照里显示成 `unknown`，随后才跳成真实工具名（前端可见的名字闪烁）。
   const subToolStates: BatchSubToolProgress[] = selectedToolCalls.map((entry, index) => {
     const tool =
-      entry && typeof entry === 'object' && typeof entry.tool === 'string' ? entry.tool : 'unknown';
-    return { index, tool, status: 'running' };
+      entry && typeof entry === 'object'
+        ? resolveBatchEntryToolName(entry as Record<string, unknown>).tool
+        : '';
+    return { index, tool: tool || 'unknown', status: 'running' };
   });
 
   // Emit initial "all running" snapshot.
@@ -124,7 +144,7 @@ export async function handleBatchTool(ctx: SandboxHandlerContext): Promise<ToolC
         };
         subToolStates[index] = progress;
         if (onProgress) {
-          const completedCount = subToolStates.filter((s) => s.status !== 'running').length;
+          const completedCount = countSettledSubCalls(subToolStates);
           onProgress([...subToolStates], completedCount, totalCount);
         }
         return {
@@ -136,20 +156,34 @@ export async function handleBatchTool(ctx: SandboxHandlerContext): Promise<ToolC
         };
       }
 
-      const tool = typeof entry.tool === 'string' ? entry.tool : '';
+      // 工具名可能落在 legacy 键上（`recipient_name` 等）：先归一化再判形态。
+      // 不归一化时同一份 legacy 载荷会半通半废 —— `functions.` 前缀已被
+      // `legacy-tool-name-rewrite.ts` 兼容，字段名却会被拒，实测 7 条子调用里
+      // 3 条成功、4 条全废。见 `resolveBatchEntryToolName` 的文件内注释。
+      const entryRecord = entry as Record<string, unknown>;
+      const resolvedTool = resolveBatchEntryToolName(entryRecord);
+      const tool = resolvedTool.tool;
+      if (resolvedTool.aliasedKey) {
+        aliasedKeys.add(resolvedTool.aliasedKey);
+      }
       const parameters =
         entry.parameters && typeof entry.parameters === 'object' ? entry.parameters : null;
       if (!tool || !parameters) {
+        // 文案必须给出「实际收到什么 + 正确形状」，否则模型只会原样重试：
+        // 实测连续两次把子调用写成 `{ recipient_name, parameters }`（OpenAI
+        // legacy function-calling 形态），两次 batch 全部白跑。见
+        // `buildBatchEntryShapeError` 的文件内注释。
+        const shapeError = buildBatchEntryShapeError({ index, entry: entryRecord });
         const progress: BatchSubToolProgress = {
           index,
           tool: tool || 'unknown',
           status: 'error',
-          output: `Batch entry ${index} requires tool and object-shaped parameters`,
+          output: shapeError,
           isError: true,
         };
         subToolStates[index] = progress;
         if (onProgress) {
-          const completedCount = subToolStates.filter((s) => s.status !== 'running').length;
+          const completedCount = countSettledSubCalls(subToolStates);
           onProgress([...subToolStates], completedCount, totalCount);
         }
         return {
@@ -157,7 +191,7 @@ export async function handleBatchTool(ctx: SandboxHandlerContext): Promise<ToolC
           identity: '',
           status: 'error' as const,
           isError: true,
-          output: `Batch entry ${index} requires tool and object-shaped parameters`,
+          output: shapeError,
         };
       }
 
@@ -178,7 +212,7 @@ export async function handleBatchTool(ctx: SandboxHandlerContext): Promise<ToolC
         };
         subToolStates[index] = progress;
         if (onProgress) {
-          const completedCount = subToolStates.filter((s) => s.status !== 'running').length;
+          const completedCount = countSettledSubCalls(subToolStates);
           onProgress([...subToolStates], completedCount, totalCount);
         }
         return {
@@ -210,7 +244,7 @@ export async function handleBatchTool(ctx: SandboxHandlerContext): Promise<ToolC
         };
         subToolStates[index] = progress;
         if (onProgress) {
-          const completedCount = subToolStates.filter((s) => s.status !== 'running').length;
+          const completedCount = countSettledSubCalls(subToolStates);
           onProgress([...subToolStates], completedCount, totalCount);
         }
         return {
@@ -246,7 +280,7 @@ export async function handleBatchTool(ctx: SandboxHandlerContext): Promise<ToolC
           if (!current || current.status !== 'running') return;
           subToolStates[index] = { ...current, partialOutput: text };
           if (onProgress) {
-            const completedCount = subToolStates.filter((s) => s.status !== 'running').length;
+            const completedCount = countSettledSubCalls(subToolStates);
             onProgress([...subToolStates], completedCount, totalCount);
           }
         },
@@ -277,7 +311,7 @@ export async function handleBatchTool(ctx: SandboxHandlerContext): Promise<ToolC
         };
         subToolStates[index] = failProgress;
         if (onProgress) {
-          const completedCount = subToolStates.filter((s) => s.status !== 'running').length;
+          const completedCount = countSettledSubCalls(subToolStates);
           onProgress([...subToolStates], completedCount, totalCount);
         }
         return {
@@ -307,7 +341,10 @@ export async function handleBatchTool(ctx: SandboxHandlerContext): Promise<ToolC
       const progress: BatchSubToolProgress = {
         index,
         tool,
-        status: subResult.isError ? 'error' : 'completed',
+        // 必须用落盘同一份 `subStatus`：`isError` 对「撞审批」也是 true（控制流信号），
+        // 判 `isError ? 'error' : 'completed'` 会让实时进度先闪一个红叉，再在
+        // tool_result 到达后跳成「待审批」。
+        status: subStatus,
         output: clippedOutput,
         // partialOutput intentionally omitted — the final `output`
         // supersedes it and the UI should switch to the real card.
@@ -316,7 +353,7 @@ export async function handleBatchTool(ctx: SandboxHandlerContext): Promise<ToolC
       };
       subToolStates[index] = progress;
       if (onProgress) {
-        const completedCount = subToolStates.filter((s) => s.status !== 'running').length;
+        const completedCount = countSettledSubCalls(subToolStates);
         onProgress([...subToolStates], completedCount, totalCount);
       }
 
@@ -330,6 +367,14 @@ export async function handleBatchTool(ctx: SandboxHandlerContext): Promise<ToolC
       };
     }),
   );
+
+  // 一条 warn 汇总（不逐条打）：这是「模型在写 legacy 形状」的观测信号，
+  // 用来判断描述侧引导是否奏效；逐条打会把开发日志刷成噪声。
+  if (aliasedKeys.size > 0) {
+    logGatewayWarn(
+      `[batch] 子调用使用了 legacy 工具名字段 [${[...aliasedKeys].join(', ')}]，已按 tool 归一化`,
+    );
+  }
 
   for (const [index, droppedEntry] of droppedToolCalls.entries()) {
     const tool =

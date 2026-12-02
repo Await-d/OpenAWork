@@ -322,6 +322,30 @@ export {
 };
 
 /**
+ * 工具名别名的**显式**归一表（snake_case 写法 → 规范名）。
+ *
+ * 规范名是 `todoread` / `todowrite` / `subtodoread` / `subtodowrite`（无下划线），
+ * 模型仍会写 `todo_read`，然后撞上 `Tool "todo_read" is not allowed` —— 白丢一轮。
+ *
+ * 刻意**只收真实发生过的误写**，不做通用的 camel/snake 互转：那会把本来就带下划线的
+ * 工具名（`read_tool_output` / `web_search` …）静默改写成另一个名字，等于凭空造出
+ * 一个别名空间。新增条目必须是对应「模型确实这样写过」的现场，而不是「看起来像」。
+ */
+const TOOL_NAME_ALIASES: Readonly<Record<string, string>> = {
+  todo_read: 'todoread',
+  todo_write: 'todowrite',
+  sub_todo_read: 'subtodoread',
+  sub_todo_write: 'subtodowrite',
+  subtodo_read: 'subtodoread',
+  subtodo_write: 'subtodowrite',
+};
+
+/** 把工具名别名归一到规范名；不在表内的名字恒等返回（未知名字仍会被白名单拒绝）。 */
+export function normalizeToolNameAlias(toolName: string): string {
+  return TOOL_NAME_ALIASES[toolName] ?? toolName;
+}
+
+/**
  * 网关托管工具的调用包装:先走 `executeGatewayManagedToolImpl` 的巨型派发链,
  * 命中后再跑 `tool.execute.after` 后置钩子并把改写结果回填。
  *
@@ -761,9 +785,18 @@ export class ToolSandbox {
     // before any other dispatch step. The canonical tools are the only
     // ones registered with the sandbox now.
     const legacyRewrite = rewriteLegacyToolRequest(request.toolName, request.rawInput);
-    const incomingRequest: ToolCallRequest = legacyRewrite.rewritten
-      ? { ...request, toolName: legacyRewrite.toolName, rawInput: legacyRewrite.rawInput }
-      : request;
+    // 别名归一必须发生在**静态白名单 / 会话启用 / 权限阶梯之前**：`todo_read` 只有在
+    // 这里被解析成 `todoread`，后面每一道门才会看到同一个规范名；晚一步它就会以别名
+    // 身份撞上 `Tool "todo_read" is not allowed`，白丢一轮。
+    const canonicalToolName = normalizeToolNameAlias(legacyRewrite.toolName);
+    // 判据必须同时覆盖**两种**变化来源：legacy 改写（`functions.` 前缀）与别名归一。
+    // 只比名字看似够用（当前 `rewriteLegacyToolRequest` 只改名字、`rawInput` 恒透传），
+    // 但那是一个隐含前提：将来若新增「只改 rawInput」的规则，单比名字会让改写被静默
+    // 丢弃，而且没有任何报错。`rewritten` 是改写方自己给出的权威信号，别绕过它。
+    const incomingRequest: ToolCallRequest =
+      legacyRewrite.rewritten || canonicalToolName !== request.toolName
+        ? { ...request, toolName: canonicalToolName, rawInput: legacyRewrite.rawInput }
+        : request;
 
     // 审计 / 排障面板里的工具名必须是「实际执行」的工具名，而不是模型可见的呈报名。
     // `tool_invoke` 解包后若仍记 `request.toolName`，折叠工具的每次失败都会落进
@@ -1124,7 +1157,9 @@ export class ToolSandbox {
               sessionId,
               effectiveFilePath,
               validation.reason,
-              effectiveRequest.toolName === 'write',
+              // 所有文件工具越界时都附「可写位置」清单：读被拒和写被拒一样需要
+              // 知道该改到哪去。`forbidden-path`（主机级）由函数内部自行跳过。
+              true,
             ),
             isError: true,
             durationMs: 0,

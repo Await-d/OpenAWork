@@ -9,6 +9,7 @@
 import { AgentTaskManagerImpl } from '@openAwork/agent-core';
 import type { RunEvent } from '@openAwork/shared';
 import { sqliteGet, sqliteRun } from '../../infra/db.js';
+import { logGatewayWarn } from '../../infra/gateway-logger.js';
 import { listSessionMessagesV2 as listSessionMessages } from '../../message/message-v2-adapter.js';
 import { stopAnyInFlightStreamRequestForSession } from '../../routes/stream-cancellation.js';
 import { publishSessionRunEvent } from '../../session/session-run-events.js';
@@ -25,6 +26,7 @@ import {
   deliverTaskCompletion,
 } from '../../task/task-job-delivery.js';
 import { isTaskCreatedSessionMetadata } from '../../task/subagent-limits.js';
+import { withTaskGraphMutex } from '../../task/task-graph-mutex.js';
 import { tryResolveTaskPendingInteractionWithParent } from '../../task/task-parent-auto-decision.js';
 import { extractLatestChildSessionSummary } from '../../task/task-result-extraction.js';
 import {
@@ -433,8 +435,31 @@ export async function runChildTaskSessionInBackground(input: {
   // （后台路径还会额外产生 unhandled rejection）。
   try {
     const graph = await loadTaskGraphForSession(taskManager, input.parentSessionId);
+    const task = graph.tasks[input.childTaskId];
+    // 查不到自己时**不得**静默 return（261130）：那是「任务图写入被并发覆盖 / 任务已删除」
+    // 的表象，不归位子会话就会永久停在 `running`（占活跃名额、`background_output`
+    // 永远报 running），也不 settle job，日志里一个字都看不到。
+    if (!task) {
+      logGatewayWarn(
+        `[task] 子代理启动跳过：任务图中已无 childTaskId=${input.childTaskId}（childSessionId=${input.childSessionId}）。` +
+          '任务记录可能在派发期被并发写入覆盖或已被删除；子会话已归位 idle，job 结算为失败。',
+      );
+      releaseChildSessionActiveSlot({
+        childSessionId: input.childSessionId,
+        userId: input.userId,
+      });
+      settleTaskJob(input.childSessionId, {
+        notificationId: buildTaskJobNotificationId({
+          childSessionId: input.childSessionId,
+          taskUpdatedAt: Date.now(),
+        }),
+        status: 'error',
+        error: '任务记录在启动前消失（可能被并发写入覆盖或已删除），本次派发已放弃。',
+      });
+      return;
+    }
     if (
-      graph.tasks[input.childTaskId]?.status !== 'running' ||
+      task.status !== 'running' ||
       (existingJob && getTaskJob(input.childSessionId)?.status !== 'running')
     ) {
       return;
@@ -691,231 +716,251 @@ async function finalizeChildTaskRun(input: {
     return;
   }
 
-  const graph = await loadTaskGraphForSession(input.taskManager, input.parentSessionId);
-  const task = graph.tasks[input.childTaskId];
-  if (!task) {
-    return;
-  }
-
-  if (task.status === 'cancelled' || task.status === 'failed' || task.status === 'completed') {
-    const assignedAgent = task.assignedAgent ?? input.assignedAgent;
-    const terminalOutputStatus = mapTaskStatusToToolOutputStatus(task.status);
-    const terminalUpdateStatus = mapTaskStatusToUpdateStatus(task.status);
-    const notificationId = buildTaskJobNotificationId({
-      childSessionId: input.childSessionId,
-      taskUpdatedAt: task.updatedAt,
-    });
-    settleTaskJob(input.childSessionId, {
-      notificationId,
-      status:
-        task.status === 'completed'
-          ? 'completed'
-          : task.status === 'failed'
-            ? 'error'
-            : 'cancelled',
-      ...(task.result ? { output: task.result } : {}),
-      ...(task.errorMessage ? { error: task.errorMessage } : {}),
-    });
-    await input.taskManager.save(graph);
-    await deliverTaskCompletion({
-      agent: assignedAgent,
-      childSessionId: input.childSessionId,
-      description: input.taskTitle,
-      notificationId,
-      parentSessionId: input.parentSessionId,
-      ...(task.status === 'cancelled' ? { resume: false } : {}),
-      state:
-        task.status === 'completed' ? 'done' : task.status === 'failed' ? 'failed' : 'cancelled',
-      text: buildTaskJobNoticeText({
-        errorMessage: task.errorMessage,
-        result: task.result,
-        summary,
-      }),
-      userId: input.userId,
-    });
-    const childMetadata = getSessionMetadata(input.childSessionId);
-    const terminalReason = input.result.reason ?? readChildSessionTerminalReason(childMetadata);
-    const timeoutSource = readChildSessionTimeoutSource(childMetadata);
-    syncParentTaskToolResult({
-      assignedAgent,
-      category: input.taskCategory,
-      errorMessage: task.errorMessage,
-      parentSessionId: input.parentSessionId,
-      parentToolReference: input.parentToolReference,
-      reason: terminalReason,
-      requestedSkills: input.requestedSkills,
-      result: task.result,
-      sessionId: input.childSessionId,
-      status: terminalOutputStatus,
-      taskId: task.id,
-      timeoutSource,
-      userId: input.userId,
-    });
-    publishSessionRunEvent(
-      input.parentSessionId,
-      buildTaskUpdateEvent({
-        assignedAgent,
-        category: input.taskCategory,
-        childSessionId: input.childSessionId,
-        errorMessage: task.errorMessage,
-        parentSessionId: input.parentSessionId,
-        reason: terminalReason,
-        requestedSkills: input.requestedSkills,
-        result: task.result,
-        status: terminalUpdateStatus,
-        taskId: task.id,
-        taskTitle: input.taskTitle,
-        timeoutSource,
-      }),
-    );
-    return;
-  }
-
-  if (input.result.pendingInteraction) {
-    const resolvedByParent = await tryResolveTaskPendingInteractionWithParent({
-      childSessionId: input.childSessionId,
-      userId: input.userId,
-    });
-    if (resolvedByParent) {
+  // ── 任务图互斥（261130）───────────────────────────────────────────────
+  // 「load → 改 → save」必须原子：并发的派发 / 结算各自读到同一份旧图后写回，
+  // 后写者会整条覆盖前者的 task。锁只覆盖图读写；会唤醒父会话（可能跑完整轮）
+  // 的 `deliverTaskCompletion` 收集到锁外依次执行。
+  const pendingDeliveries: Array<() => Promise<unknown>> = [];
+  await withTaskGraphMutex(input.parentSessionId, async () => {
+    const graph = await loadTaskGraphForSession(input.taskManager, input.parentSessionId);
+    const task = graph.tasks[input.childTaskId];
+    if (!task) {
       return;
     }
 
-    input.taskManager.updateTask(graph, task.id, {
-      result: summary,
+    if (task.status === 'cancelled' || task.status === 'failed' || task.status === 'completed') {
+      const assignedAgent = task.assignedAgent ?? input.assignedAgent;
+      const terminalOutputStatus = mapTaskStatusToToolOutputStatus(task.status);
+      const terminalUpdateStatus = mapTaskStatusToUpdateStatus(task.status);
+      const notificationId = buildTaskJobNotificationId({
+        childSessionId: input.childSessionId,
+        taskUpdatedAt: task.updatedAt,
+      });
+      settleTaskJob(input.childSessionId, {
+        notificationId,
+        status:
+          task.status === 'completed'
+            ? 'completed'
+            : task.status === 'failed'
+              ? 'error'
+              : 'cancelled',
+        ...(task.result ? { output: task.result } : {}),
+        ...(task.errorMessage ? { error: task.errorMessage } : {}),
+      });
+      await input.taskManager.save(graph);
+      pendingDeliveries.push(() =>
+        deliverTaskCompletion({
+          agent: assignedAgent,
+          childSessionId: input.childSessionId,
+          description: input.taskTitle,
+          notificationId,
+          parentSessionId: input.parentSessionId,
+          ...(task.status === 'cancelled' ? { resume: false } : {}),
+          state:
+            task.status === 'completed'
+              ? 'done'
+              : task.status === 'failed'
+                ? 'failed'
+                : 'cancelled',
+          text: buildTaskJobNoticeText({
+            errorMessage: task.errorMessage,
+            result: task.result,
+            summary,
+          }),
+          userId: input.userId,
+        }),
+      );
+      const childMetadata = getSessionMetadata(input.childSessionId);
+      const terminalReason = input.result.reason ?? readChildSessionTerminalReason(childMetadata);
+      const timeoutSource = readChildSessionTimeoutSource(childMetadata);
+      syncParentTaskToolResult({
+        assignedAgent,
+        category: input.taskCategory,
+        errorMessage: task.errorMessage,
+        parentSessionId: input.parentSessionId,
+        parentToolReference: input.parentToolReference,
+        reason: terminalReason,
+        requestedSkills: input.requestedSkills,
+        result: task.result,
+        sessionId: input.childSessionId,
+        status: terminalOutputStatus,
+        taskId: task.id,
+        timeoutSource,
+        userId: input.userId,
+      });
+      publishSessionRunEvent(
+        input.parentSessionId,
+        buildTaskUpdateEvent({
+          assignedAgent,
+          category: input.taskCategory,
+          childSessionId: input.childSessionId,
+          errorMessage: task.errorMessage,
+          parentSessionId: input.parentSessionId,
+          reason: terminalReason,
+          requestedSkills: input.requestedSkills,
+          result: task.result,
+          status: terminalUpdateStatus,
+          taskId: task.id,
+          taskTitle: input.taskTitle,
+          timeoutSource,
+        }),
+      );
+      return;
+    }
+
+    if (input.result.pendingInteraction) {
+      const resolvedByParent = await tryResolveTaskPendingInteractionWithParent({
+        childSessionId: input.childSessionId,
+        userId: input.userId,
+      });
+      if (resolvedByParent) {
+        return;
+      }
+
+      input.taskManager.updateTask(graph, task.id, {
+        result: summary,
+      });
+      await input.taskManager.save(graph);
+      const nextTask = graph.tasks[input.childTaskId] ?? task;
+      syncParentTaskToolResult({
+        assignedAgent: nextTask.assignedAgent ?? input.assignedAgent,
+        category: input.taskCategory,
+        parentSessionId: input.parentSessionId,
+        parentToolReference: input.parentToolReference,
+        requestedSkills: input.requestedSkills,
+        result: nextTask.result,
+        sessionId: input.childSessionId,
+        status: mapTaskStatusToToolOutputStatus(nextTask.status),
+        taskId: task.id,
+        userId: input.userId,
+      });
+      publishSessionRunEvent(
+        input.parentSessionId,
+        buildTaskUpdateEvent({
+          assignedAgent: nextTask.assignedAgent ?? input.assignedAgent,
+          category: input.taskCategory,
+          childSessionId: input.childSessionId,
+          parentSessionId: input.parentSessionId,
+          requestedSkills: input.requestedSkills,
+          result: nextTask.result,
+          status: mapTaskStatusToUpdateStatus(nextTask.status),
+          taskId: task.id,
+          taskTitle: input.taskTitle,
+        }),
+      );
+      return;
+    }
+
+    const didChildRunFail = input.result.statusCode >= 400;
+    if (task.status === 'running') {
+      if (didChildRunFail) {
+        input.taskManager.failTask(graph, task.id, summary);
+      } else {
+        input.taskManager.completeTask(graph, task.id, summary);
+      }
+    } else {
+      input.taskManager.updateTask(graph, task.id, {
+        errorMessage: didChildRunFail ? summary : undefined,
+        result: didChildRunFail ? task.result : summary,
+      });
+    }
+
+    const nextTask = graph.tasks[input.childTaskId];
+    const eventStatus = mapTaskStatusToUpdateStatus(nextTask?.status ?? task.status);
+    const nextAssignedAgent = nextTask?.assignedAgent ?? input.assignedAgent;
+    const terminalToolOutputStatus = mapTaskStatusToToolOutputStatus(
+      nextTask?.status ?? task.status,
+    );
+    const notificationId = buildTaskJobNotificationId({
+      childSessionId: input.childSessionId,
+      taskUpdatedAt: nextTask?.updatedAt ?? task.updatedAt,
     });
+    if (
+      terminalToolOutputStatus === 'done' ||
+      terminalToolOutputStatus === 'failed' ||
+      terminalToolOutputStatus === 'cancelled'
+    ) {
+      settleTaskJob(input.childSessionId, {
+        notificationId,
+        status:
+          terminalToolOutputStatus === 'done'
+            ? 'completed'
+            : terminalToolOutputStatus === 'failed'
+              ? 'error'
+              : 'cancelled',
+        ...(nextTask?.result ? { output: nextTask.result } : {}),
+        ...(nextTask?.errorMessage ? { error: nextTask.errorMessage } : {}),
+      });
+    }
     await input.taskManager.save(graph);
-    const nextTask = graph.tasks[input.childTaskId] ?? task;
     syncParentTaskToolResult({
-      assignedAgent: nextTask.assignedAgent ?? input.assignedAgent,
+      assignedAgent: nextAssignedAgent,
       category: input.taskCategory,
+      errorMessage: nextTask?.errorMessage,
       parentSessionId: input.parentSessionId,
       parentToolReference: input.parentToolReference,
+      reason: input.result.reason,
       requestedSkills: input.requestedSkills,
-      result: nextTask.result,
+      result: nextTask?.result,
       sessionId: input.childSessionId,
-      status: mapTaskStatusToToolOutputStatus(nextTask.status),
+      status: terminalToolOutputStatus,
       taskId: task.id,
       userId: input.userId,
     });
+    if (
+      terminalToolOutputStatus === 'done' ||
+      terminalToolOutputStatus === 'failed' ||
+      terminalToolOutputStatus === 'cancelled'
+    ) {
+      // ── 单通道交付（T-25）：合成通知（幂等）+ 唤醒决策 ──────────────────
+      // 取代旧的「伪造用户请求 + 定时重试」路径；忙时由交付层留库待消费。
+      // 取消任务只投递通知、不唤醒（与旧语义一致）。
+      pendingDeliveries.push(() =>
+        deliverTaskCompletion({
+          agent: nextAssignedAgent,
+          childSessionId: input.childSessionId,
+          description: input.taskTitle,
+          notificationId,
+          parentSessionId: input.parentSessionId,
+          ...(terminalToolOutputStatus === 'cancelled' ? { resume: false } : {}),
+          state:
+            terminalToolOutputStatus === 'done'
+              ? 'done'
+              : terminalToolOutputStatus === 'failed'
+                ? 'failed'
+                : 'cancelled',
+          text: buildTaskJobNoticeText({
+            errorMessage: nextTask?.errorMessage,
+            result: nextTask?.result,
+            summary,
+          }),
+          userId: input.userId,
+        }),
+      );
+      // 任务已终态：父会话上下文不再需要（自动决策只在子代理中途停顿时读取）。
+      clearTaskParentContext({
+        childSessionId: input.childSessionId,
+        userId: input.userId,
+      });
+    }
     publishSessionRunEvent(
       input.parentSessionId,
       buildTaskUpdateEvent({
-        assignedAgent: nextTask.assignedAgent ?? input.assignedAgent,
+        assignedAgent: nextAssignedAgent,
         category: input.taskCategory,
         childSessionId: input.childSessionId,
+        errorMessage: nextTask?.errorMessage,
         parentSessionId: input.parentSessionId,
+        reason: input.result.reason,
         requestedSkills: input.requestedSkills,
-        result: nextTask.result,
-        status: mapTaskStatusToUpdateStatus(nextTask.status),
+        result: nextTask?.result,
+        status: eventStatus,
         taskId: task.id,
         taskTitle: input.taskTitle,
       }),
     );
-    return;
-  }
-
-  const didChildRunFail = input.result.statusCode >= 400;
-  if (task.status === 'running') {
-    if (didChildRunFail) {
-      input.taskManager.failTask(graph, task.id, summary);
-    } else {
-      input.taskManager.completeTask(graph, task.id, summary);
-    }
-  } else {
-    input.taskManager.updateTask(graph, task.id, {
-      errorMessage: didChildRunFail ? summary : undefined,
-      result: didChildRunFail ? task.result : summary,
-    });
-  }
-
-  const nextTask = graph.tasks[input.childTaskId];
-  const eventStatus = mapTaskStatusToUpdateStatus(nextTask?.status ?? task.status);
-  const nextAssignedAgent = nextTask?.assignedAgent ?? input.assignedAgent;
-  const terminalToolOutputStatus = mapTaskStatusToToolOutputStatus(nextTask?.status ?? task.status);
-  const notificationId = buildTaskJobNotificationId({
-    childSessionId: input.childSessionId,
-    taskUpdatedAt: nextTask?.updatedAt ?? task.updatedAt,
   });
-  if (
-    terminalToolOutputStatus === 'done' ||
-    terminalToolOutputStatus === 'failed' ||
-    terminalToolOutputStatus === 'cancelled'
-  ) {
-    settleTaskJob(input.childSessionId, {
-      notificationId,
-      status:
-        terminalToolOutputStatus === 'done'
-          ? 'completed'
-          : terminalToolOutputStatus === 'failed'
-            ? 'error'
-            : 'cancelled',
-      ...(nextTask?.result ? { output: nextTask.result } : {}),
-      ...(nextTask?.errorMessage ? { error: nextTask.errorMessage } : {}),
-    });
+  for (const deliver of pendingDeliveries) {
+    await deliver();
   }
-  await input.taskManager.save(graph);
-  syncParentTaskToolResult({
-    assignedAgent: nextAssignedAgent,
-    category: input.taskCategory,
-    errorMessage: nextTask?.errorMessage,
-    parentSessionId: input.parentSessionId,
-    parentToolReference: input.parentToolReference,
-    reason: input.result.reason,
-    requestedSkills: input.requestedSkills,
-    result: nextTask?.result,
-    sessionId: input.childSessionId,
-    status: terminalToolOutputStatus,
-    taskId: task.id,
-    userId: input.userId,
-  });
-  if (
-    terminalToolOutputStatus === 'done' ||
-    terminalToolOutputStatus === 'failed' ||
-    terminalToolOutputStatus === 'cancelled'
-  ) {
-    // ── 单通道交付（T-25）：合成通知（幂等）+ 唤醒决策 ──────────────────
-    // 取代旧的「伪造用户请求 + 定时重试」路径；忙时由交付层留库待消费。
-    // 取消任务只投递通知、不唤醒（与旧语义一致）。
-    await deliverTaskCompletion({
-      agent: nextAssignedAgent,
-      childSessionId: input.childSessionId,
-      description: input.taskTitle,
-      notificationId,
-      parentSessionId: input.parentSessionId,
-      ...(terminalToolOutputStatus === 'cancelled' ? { resume: false } : {}),
-      state:
-        terminalToolOutputStatus === 'done'
-          ? 'done'
-          : terminalToolOutputStatus === 'failed'
-            ? 'failed'
-            : 'cancelled',
-      text: buildTaskJobNoticeText({
-        errorMessage: nextTask?.errorMessage,
-        result: nextTask?.result,
-        summary,
-      }),
-      userId: input.userId,
-    });
-    // 任务已终态：父会话上下文不再需要（自动决策只在子代理中途停顿时读取）。
-    clearTaskParentContext({
-      childSessionId: input.childSessionId,
-      userId: input.userId,
-    });
-  }
-  publishSessionRunEvent(
-    input.parentSessionId,
-    buildTaskUpdateEvent({
-      assignedAgent: nextAssignedAgent,
-      category: input.taskCategory,
-      childSessionId: input.childSessionId,
-      errorMessage: nextTask?.errorMessage,
-      parentSessionId: input.parentSessionId,
-      reason: input.result.reason,
-      requestedSkills: input.requestedSkills,
-      result: nextTask?.result,
-      status: eventStatus,
-      taskId: task.id,
-      taskTitle: input.taskTitle,
-    }),
-  );
 }

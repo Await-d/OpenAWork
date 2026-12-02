@@ -75,6 +75,9 @@ afterEach(() => {
 });
 
 beforeEach(() => {
+  // `outsideRoot` / `skillRoot` 都建在 `tmpdir()` 下，而 scratch 档默认放行 `/tmp`；
+  // 关掉它，这些用例才真的在测「工作区之外」。
+  vi.stubEnv('OPENAWORK_SCRATCH_ACCESS', 'off');
   state.workingDirectory = workspaceRoot;
   vi.stubEnv('OPENWORK_SKILLS_DIR', skillRoot);
 });
@@ -163,6 +166,62 @@ describe('workspace tools resolve file_path under the session workspace', () => 
     await expect(
       executeReadTool({ path: outsidePath, file_path: insidePath }, SESSION_ID),
     ).rejects.toThrow(/outside current session workspace/);
+  });
+
+  /**
+   * 目标不存在时**必须给出同目录的实际条目**（2026-12-02 排障）。
+   *
+   * 现场：模型把 `pages/seller/nodePayload.ts` 写成
+   * `pages/seller/components/nodePayload.ts`，只差一个目录名。裸
+   * `ENOENT: no such file or directory, stat '<path>'` 让模型没有任何线索可以
+   * 自纠 —— 它只能原样重试或再猜一个路径，每次都要烧一整轮。
+   *
+   * 复用 `readDirectoryListing` 而不是自己 readdir：ignore 规则 / 排序 / `dir` /
+   * `file` 前缀都在那一处收口，错误消息里的清单必须与 `read` 一个目录看到的一致。
+   */
+  it('read 目标不存在时列出同目录实际条目，供模型自纠路径', async () => {
+    const directory = join(workspaceRoot, 'seller-components');
+    mkdirSync(directory, { recursive: true });
+    writeFileSync(join(directory, 'nodePayload.tsx'), 'export {};\n', 'utf8');
+    writeFileSync(join(directory, 'nodeFormSchema.ts'), 'export {};\n', 'utf8');
+
+    const error = await executeReadTool(
+      { path: join(directory, 'nodePayload.ts') },
+      SESSION_ID,
+    ).catch((caught: unknown) => caught as Error);
+
+    expect(error).toBeInstanceOf(Error);
+    const message = (error as Error).message;
+    // 目标路径必须留在消息里（用户/模型要能确认自己写的是哪个路径）。
+    expect(message).toContain('nodePayload.ts');
+    // 同目录的实际文件名必须可见 —— 这才是「可操作」的部分。
+    expect(message).toContain('nodePayload.tsx');
+    expect(message).toContain('nodeFormSchema.ts');
+    // 且不能再是裸 ENOENT（那正是这条缺陷的形态）。
+    expect(message).not.toContain('ENOENT');
+  });
+
+  it('read 父目录也不存在时给出明确说明，而不是裸 ENOENT', async () => {
+    const error = await executeReadTool(
+      { path: join(workspaceRoot, '__openawork_missing_dir__', 'x.ts') },
+      SESSION_ID,
+    ).catch((caught: unknown) => caught as Error);
+
+    expect(error).toBeInstanceOf(Error);
+    const message = (error as Error).message;
+    expect(message).toContain('文件不存在');
+    expect(message).toContain('其上级目录也不存在或不可读');
+    expect(message).not.toContain('ENOENT');
+  });
+
+  it('read 目标存在时行为不变（辅助消息不干扰成功路径）', async () => {
+    const filePath = join(workspaceRoot, 'normal-read.txt');
+    writeFileSync(filePath, 'normal\n', 'utf8');
+
+    const result = await executeReadTool({ path: filePath }, SESSION_ID);
+
+    expect(result.path).toBe(filePath);
+    expect(result.content).toBe('normal\n');
   });
 });
 

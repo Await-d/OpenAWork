@@ -38,6 +38,13 @@ export interface CodeRuntimeRunInput {
   readonly onTimeout: () => void;
 
   /**
+   * 把独立进程基底捕获的 console 日志回传给调用方。
+   *
+   * `node-vm` 直接注入调用方提供的 console shim，因此不使用此回调。
+   */
+  readonly onLog?: (level: string, text: string) => void;
+
+  /**
    * 把一次工具调用转发回宿主。
    *
    * 只有**独立进程**基底才会用到：vm 基底的 `globals.tools` 是真实函数，直接调即可；

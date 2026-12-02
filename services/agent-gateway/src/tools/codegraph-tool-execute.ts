@@ -157,6 +157,35 @@ export async function executeCodegraphTool(input: {
   }
 }
 
+/**
+ * 递归剥离对象树里的 `undefined` 值。
+ *
+ * 为什么必须在工具出口做：`codegraph_*` 的返回类型里 `latestRun?` / `degradedReason?`
+ * 都是可选字段，实现上会显式写成 `key: undefined`。JS 里这与「键不存在」并不等价——
+ * `JSON.stringify` 会丢掉该键，但 `Object.entries()` 会把它当成一项，于是
+ * `JSON.stringify(v).length` 在 `v === undefined` 时返回 `undefined` 并抛
+ * `TypeError: undefined is not an object`（2026-12-01 排障：`run_code` 里遍历
+ * `codegraph_status` 的返回值直接崩，而那段代码是完全合理的写法）。
+ *
+ * `run_code` 的 `tools.*` 返回的是**内存对象**（不经 JSON 往返），所以模型只要
+ * 「遍历 + 序列化」就会踩到。工具返回给模型的数据必须是 JSON-safe 的：对象里删掉
+ * `undefined` 键，数组里把 `undefined` 换成 `null`（保持索引，与 JSON 语义一致）。
+ */
+function stripUndefinedDeep<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value.map((item) => (item === undefined ? null : stripUndefinedDeep(item))) as T;
+  }
+  if (value !== null && typeof value === 'object') {
+    const result: Record<string, unknown> = {};
+    for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+      if (item === undefined) continue;
+      result[key] = stripUndefinedDeep(item);
+    }
+    return result as T;
+  }
+  return value;
+}
+
 async function withCodegraphFallback<T>(
   sessionId: string,
   workspaceRoot: string,
@@ -167,7 +196,10 @@ async function withCodegraphFallback<T>(
   try {
     store = openCodegraphStore({ databasePath: resolveGatewayCodegraphDatabasePath() });
     store.initialize();
-    return await run(store);
+    // 唯一出口统一归一化：五个查询方法都会产出 `undefined` 顶层键
+    // （`status().latestRun`、`search()/node()/callers()/impact().degradedReason`），
+    // 逐个条件展开既啰嗦又会随新增字段再次漏掉。
+    return stripUndefinedDeep(await run(store));
   } catch (error) {
     if (error instanceof Error) {
       return buildDegradedOutput({

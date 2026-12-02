@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({
   getSessionWorkspaceRootMock: vi.fn<() => string | null>(),
   invalidateMock: vi.fn<(targetPath?: string) => void>(),
+  warmMock: vi.fn<(input: { rootPath: string }) => void>(),
 }));
 
 vi.mock('../../workspace/workspace-safety.js', () => ({
@@ -11,12 +12,47 @@ vi.mock('../../workspace/workspace-safety.js', () => ({
 
 vi.mock('../../workspace/workspace-file-index.js', () => ({
   invalidateWorkspaceFileIndex: mocks.invalidateMock,
+  warmWorkspaceFileIndex: mocks.warmMock,
 }));
 
 import {
   WORKSPACE_FILE_INDEX_WRITE_TOOLS,
   invalidateWorkspaceFileIndexForToolCall,
+  warmWorkspaceFileIndexForSession,
 } from '../../workspace/workspace-file-index-invalidation.js';
+
+describe('warmWorkspaceFileIndexForSession', () => {
+  beforeEach(() => {
+    mocks.getSessionWorkspaceRootMock.mockReset();
+    mocks.warmMock.mockReset();
+  });
+
+  it('会话打开时按解析出的工作区根预热索引', () => {
+    mocks.getSessionWorkspaceRootMock.mockReturnValue('/ws/root');
+
+    warmWorkspaceFileIndexForSession('session-1');
+
+    expect(mocks.getSessionWorkspaceRootMock).toHaveBeenCalledWith('session-1');
+    expect(mocks.warmMock).toHaveBeenCalledWith({ rootPath: '/ws/root' });
+  });
+
+  it('解析不到工作区根时静默跳过（未绑定 / SSH 远端都走这条路径）', () => {
+    mocks.getSessionWorkspaceRootMock.mockReturnValue(null);
+
+    warmWorkspaceFileIndexForSession('session-1');
+
+    expect(mocks.warmMock).not.toHaveBeenCalled();
+  });
+
+  it('解析工作区根抛错时吞掉异常（预热绝不能影响响应）', () => {
+    mocks.getSessionWorkspaceRootMock.mockImplementation(() => {
+      throw new Error('db down');
+    });
+
+    expect(() => warmWorkspaceFileIndexForSession('session-1')).not.toThrow();
+    expect(mocks.warmMock).not.toHaveBeenCalled();
+  });
+});
 
 describe('invalidateWorkspaceFileIndexForToolCall', () => {
   beforeEach(() => {

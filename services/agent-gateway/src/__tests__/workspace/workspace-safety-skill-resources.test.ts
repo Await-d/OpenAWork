@@ -53,6 +53,9 @@ describe('session workspace skill resource allowance', () => {
   let outsideFilePath: string;
 
   beforeEach(() => {
+    // 样本目录建在 `tmpdir()` 下，而 scratch 档默认放行 `/tmp`；
+    // 关掉它才能让「会话工作区之外」这个前提成立。
+    vi.stubEnv('OPENAWORK_SCRATCH_ACCESS', 'off');
     workspaceRoot = makeTempDir('openawork-safety-workspace-');
     skillRoot = makeTempDir('openawork-safety-skills-');
     mkdirSync(join(skillRoot, 'templates'), { recursive: true });

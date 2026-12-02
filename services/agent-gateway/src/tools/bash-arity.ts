@@ -426,11 +426,23 @@ function deriveStatementPatterns(statement: string): { partial: string; base: st
   ) {
     partialTokens.pop();
   }
+  // 「同子命令」档最多保留「命令名 + 一个子命令 / 选项」，多出来的都是**参数值**。
+  //
+  // 不截断的话，`ls -d /a /b 2>&1` 会得到 `ls -d /a /b *`——路径被写死进授权，
+  // 既匹配不到别的目录（授权形同虚设），又会在弹窗里占两三行。截断后是
+  // `ls -d *`，语义正是「同子命令」。
+  //
+  // 上限取 2 而不是用 arity 表：arity 对未登记的命令一律退到 1，会把
+  // `dotnet build b` 压成 `dotnet *`（与 base 重合、白丢一档）；而 `bun run dev`
+  // 在表里是 3，反而会退化成 `bun run dev *`（脚本名写死）。2 对两者都正确。
+  if (partialTokens.length > 2) {
+    partialTokens.length = 2;
+  }
   if (partialTokens.length > 1) {
     candidates.add(`${partialTokens.join(' ')} *`);
   }
 
-  const arityTokens = bashArityPrefix(tokens);
+  const arityTokens = bashArityPrefix(tokens).slice(0, 2);
   if (arityTokens.length > 0) {
     const arityPattern = `${arityTokens.join(' ')} *`;
     if (arityPattern.trim() !== '*') candidates.add(arityPattern);

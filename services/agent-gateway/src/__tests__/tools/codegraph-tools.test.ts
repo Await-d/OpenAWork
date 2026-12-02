@@ -43,6 +43,25 @@ afterEach(async () => {
   vi.clearAllMocks();
 });
 
+/**
+ * 收集对象树里所有值为 `undefined` 的路径。
+ *
+ * 为什么要递归：工具出口的归一化是**深度**的，只断言顶层会漏掉
+ * `freshness.degradedReason` 这类嵌套字段。
+ */
+function collectUndefinedPaths(value: unknown, prefix = ''): string[] {
+  if (value === undefined) return [prefix === '' ? '<root>' : prefix];
+  if (Array.isArray(value)) {
+    return value.flatMap((item, index) => collectUndefinedPaths(item, `${prefix}[${index}]`));
+  }
+  if (value !== null && typeof value === 'object') {
+    return Object.entries(value as Record<string, unknown>).flatMap(([key, item]) =>
+      collectUndefinedPaths(item, prefix === '' ? key : `${prefix}.${key}`),
+    );
+  }
+  return [];
+}
+
 describe('codegraph tool definitions and sandbox boundary', () => {
   it('exposes all model-visible codegraph tool schemas with bounded parameters', async () => {
     // Given
@@ -161,5 +180,12 @@ describe('codegraph tool definitions and sandbox boundary', () => {
       },
     });
     expect(JSON.stringify(result.output).length).toBeLessThan(4000);
+
+    // 回归（2026-12-01 排障）：`latestRun` 在未索引时没有值，而实现原先显式写成
+    // `latestRun: undefined`。这与「键不存在」并不等价——`JSON.stringify` 会丢掉它，
+    // 但 `Object.entries()` 会把它当成一项，于是 `run_code` 里
+    // `JSON.stringify(v).length` 这类完全合理的遍历写法直接抛 TypeError。
+    // 工具返回给模型的数据必须整棵树都没有 `undefined` 值。
+    expect(collectUndefinedPaths(result.output)).toEqual([]);
   });
 });

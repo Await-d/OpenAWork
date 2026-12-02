@@ -11,6 +11,13 @@
  * 261102 批次 B（T-20）：`call_omo_agent` 分支体已删除；该入口收敛为规范名
  * `subagent`，其白名单校验按 D2-a 迁至 Claude Code `Agent` 输入适配层
  * （claude-code/claude-code-input-adapters.ts），本模块不再持有任何 call_omo_agent 逻辑。
+ *
+ * 261130（任务图并发）：派发路径此前是「load 整张图 → 大量 await → addTask → save」，
+ * 两次并发派发（`batch` 的 `Promise.all`）会双双读到同一份旧图，后 save 者把先派发的那条
+ * task 整条覆盖掉，先派发的子代理随即在 `runChildTaskSessionInBackground` 里查不到自己而
+ * 静默放弃。现在「load 图 → 推导 → 子会话行 → 图变更 → save → 发布事件」整段收进
+ * `withTaskGraphMutex`（见 `task/task-graph-mutex.ts`），**起轮与结果刷新留在锁外**——
+ * 锁只覆盖毫秒级的图读写，前台子代理（会跑完整个子代理）绝不持锁。
  */
 
 import {
@@ -48,6 +55,7 @@ import { resolveDelegatedAgent } from '../../../task/task-agent-resolution.js';
 import { selectDelegatedModelForUser } from '../../../task/task-model-selection.js';
 import { upsertTaskParentContext } from '../../../task/task-parent-context-store.js';
 import { isTaskToolName, taskToolDefinition } from '../../../task/task-tools.js';
+import { withTaskGraphMutex } from '../../../task/task-graph-mutex.js';
 import {
   buildTaskToolOutput,
   loadTaskGraphForSession,
@@ -74,6 +82,40 @@ import {
   resolveTaskGraphTurnClientRequestId,
 } from '../task-reference.js';
 import { formatToolInputValidationOutput } from '../whitelist.js';
+
+/**
+ * 锁内派发的产物。
+ *
+ * 三种终局互斥：
+ * - `error`：参数以外的拒绝（限额 / 深度 / 子会话缺失），直接回给模型；
+ * - `settled`：目标 task 已在运行，回一条状态说明（不是错误）；
+ * - `dispatched`：图与子会话行都已落定，剩下的起轮交给锁外。
+ */
+type DelegationPlan =
+  | { kind: 'error'; output: string }
+  | { kind: 'settled'; output: ReturnType<typeof buildTaskToolOutput> }
+  | {
+      kind: 'dispatched';
+      childSessionId: string;
+      childTaskId: string;
+      canExecuteImmediately: boolean;
+      shouldRunInBackground: boolean;
+      childRequestData: Record<string, unknown> | null;
+      status: string;
+    };
+
+/**
+ * 派发期已置位的状态，供锁外回滚使用。
+ *
+ * 子会话在 `state_status='running'` 之后还有若干可抛错的操作（消息落库 / 图 save /
+ * 事件发布），一旦抛错逃出锁内段，子会话会永久残留 `running`——没有执行体、没有
+ * reconcile 触发点，还会持续占用任务树的活跃子代理名额。回滚必须在**锁外**做：
+ * `finalizeChildTaskRun` 自己会再取一次图，锁内重入会死锁（互斥不可重入）。
+ */
+interface DispatchRollbackState {
+  childSessionId: string | null;
+  childTaskId: string | null;
+}
 
 export async function handleTaskTool(ctx: SandboxHandlerContext): Promise<ToolCallResult | null> {
   const { request, sessionId, rawInput, executionContext } = ctx;
@@ -107,8 +149,9 @@ export async function handleTaskTool(ctx: SandboxHandlerContext): Promise<ToolCa
   // messages) always have a non-empty label.
   const effectiveTaskDescription = parsed.data.description ?? parsed.data.prompt.slice(0, 40);
 
-  const taskManager = new AgentTaskManagerImpl();
-  const graph = await loadTaskGraphForSession(taskManager, sessionId);
+  // 以下全部是锁外准备工作：只读会话元数据 / 解析 Agent 与模型，不碰任务图。
+  // 放在锁内的只有「读图 → 改图 → 写图」——这些准备工作含 async I/O（模型选择可能查库），
+  // 放进锁里会把并行派发排队成一串行。
   const parentEffective = getEffectiveSkillsForSession(sessionId) ?? undefined;
   const resolvedAgent = resolveDelegatedAgent(userId, parsed.data, {
     parentEffective,
@@ -190,6 +233,221 @@ export async function handleTaskTool(ctx: SandboxHandlerContext): Promise<ToolCa
   });
   const requestedTaskId = parsed.data.task_id;
   const requestedSessionId = parsed.data.session_id;
+  const parentToolReference =
+    executionContext?.clientRequestId !== undefined
+      ? {
+          clientRequestId: executionContext.clientRequestId,
+          toolCallId: request.toolCallId,
+        }
+      : undefined;
+  const rollbackState: DispatchRollbackState = { childSessionId: null, childTaskId: null };
+
+  let plan: DelegationPlan;
+  try {
+    plan = await withTaskGraphMutex(sessionId, () =>
+      planDelegation({
+        category,
+        effectiveDelegatedModel,
+        effectiveTaskDescription,
+        executionContext,
+        parentSessionMetadata,
+        parentToolReference,
+        parsedData: parsed.data,
+        requestToolCallId: request.toolCallId,
+        requestedSessionId,
+        requestedSkills,
+        requestedTaskId,
+        resolvedAgent,
+        rollbackState,
+        sessionId,
+        taskTags,
+        userId,
+      }),
+    );
+  } catch (error) {
+    await rollbackDispatchFailure({
+      error,
+      parentSessionId: sessionId,
+      parentToolReference,
+      requestedSkills,
+      resolvedAgent,
+      rollbackState,
+      taskCategory: category,
+      taskTitle: effectiveTaskDescription,
+      userId,
+    });
+    throw error;
+  }
+
+  if (plan.kind === 'error') {
+    return {
+      toolCallId: request.toolCallId,
+      toolName: request.toolName,
+      output: plan.output,
+      isError: true,
+      durationMs: 0,
+    };
+  }
+  if (plan.kind === 'settled') {
+    return {
+      toolCallId: request.toolCallId,
+      toolName: request.toolName,
+      output: plan.output,
+      isError: false,
+      durationMs: 0,
+    };
+  }
+
+  // 锁外起轮：以下每一步都可能持续数分钟（前台子代理 / 唤醒父会话），绝不持锁。
+  const taskManager = new AgentTaskManagerImpl();
+  if (plan.shouldRunInBackground && plan.childRequestData) {
+    registerBackgroundChildTask({
+      assignedAgent: resolvedAgent.agentId,
+      childSessionId: plan.childSessionId,
+      parentSessionId: sessionId,
+      taskTitle: effectiveTaskDescription,
+    });
+    setTimeout(() => {
+      void runChildTaskSessionInBackground({
+        assignedAgent: resolvedAgent.agentId,
+        childSessionId: plan.childSessionId,
+        childTaskId: plan.childTaskId,
+        parentToolReference,
+        parentSessionId: sessionId,
+        requestData: plan.childRequestData as Record<string, unknown>,
+        requestedSkills,
+        taskCategory: category,
+        taskTitle: effectiveTaskDescription,
+        userId,
+      });
+    }, 0);
+  }
+
+  if (!plan.shouldRunInBackground && plan.childRequestData) {
+    await runChildTaskSessionInBackground({
+      assignedAgent: resolvedAgent.agentId,
+      childSessionId: plan.childSessionId,
+      childTaskId: plan.childTaskId,
+      parentToolReference,
+      parentSessionId: sessionId,
+      requestData: plan.childRequestData,
+      requestedSkills,
+      taskCategory: category,
+      taskTitle: effectiveTaskDescription,
+      userId,
+    });
+    const refreshedGraph = await loadTaskGraphForSession(taskManager, sessionId);
+    const refreshedTask = refreshedGraph.tasks[plan.childTaskId];
+    return {
+      toolCallId: request.toolCallId,
+      toolName: request.toolName,
+      output: buildTaskToolOutput({
+        assignedAgent: refreshedTask?.assignedAgent ?? resolvedAgent.agentId,
+        category,
+        errorMessage: refreshedTask?.errorMessage,
+        message: buildTaskToolTerminalMessage({
+          agent: refreshedTask?.assignedAgent ?? resolvedAgent.agentId,
+          category,
+          completedAt: refreshedTask?.completedAt,
+          errorMessage: refreshedTask?.errorMessage,
+          // 对齐参考库前台路径（`SubagentCompletion.text`）：只回传子代理最后一条
+          // assistant 文本，不再把整个子会话的文本 + 工具输出全量拼进父会话。
+          resultText: getChildSessionSummary(plan.childSessionId, userId) || refreshedTask?.result,
+          sessionId: plan.childSessionId,
+          startedAt: refreshedTask?.startedAt,
+          status:
+            refreshedTask?.status === 'failed'
+              ? 'failed'
+              : refreshedTask?.status === 'cancelled'
+                ? 'cancelled'
+                : 'done',
+        }),
+        requestedSkills,
+        reason: readChildSessionTerminalReason(getSessionMetadata(plan.childSessionId)),
+        result: refreshedTask?.result,
+        sessionId: plan.childSessionId,
+        status: mapTaskStatusToToolOutputStatus(refreshedTask?.status ?? plan.status),
+        taskId: plan.childTaskId,
+        timeoutSource: readChildSessionTimeoutSource(getSessionMetadata(plan.childSessionId)),
+      }),
+      isError: refreshedTask?.status === 'failed',
+      durationMs: 0,
+    };
+  }
+
+  return {
+    toolCallId: request.toolCallId,
+    toolName: request.toolName,
+    output: buildTaskToolOutput({
+      assignedAgent: resolvedAgent.agentId,
+      category,
+      message: buildTaskToolBackgroundMessage({
+        agent: resolvedAgent.agentId,
+        category,
+        description: effectiveTaskDescription,
+        sessionId: plan.childSessionId,
+        status: plan.shouldRunInBackground || plan.canExecuteImmediately ? 'running' : 'pending',
+        taskId: plan.childTaskId,
+      }),
+      requestedSkills,
+      sessionId: plan.childSessionId,
+      status: plan.shouldRunInBackground || plan.canExecuteImmediately ? 'running' : 'pending',
+      taskId: plan.childTaskId,
+    }),
+    isError: false,
+    durationMs: 0,
+  };
+}
+
+/** 锁内派发入参。除 `rollbackState` 外全部只读。 */
+interface PlanDelegationInput {
+  category: string | undefined;
+  effectiveDelegatedModel: { modelId: string; providerId?: string; variant?: string } | undefined;
+  effectiveTaskDescription: string;
+  executionContext: SandboxHandlerContext['executionContext'];
+  parentSessionMetadata: Record<string, unknown>;
+  parentToolReference: { clientRequestId: string; toolCallId: string } | undefined;
+  parsedData: ReturnType<typeof taskToolDefinition.inputSchema.parse>;
+  requestToolCallId: string;
+  requestedSessionId: string | undefined;
+  requestedSkills: string[];
+  requestedTaskId: string | undefined;
+  resolvedAgent: ReturnType<typeof resolveDelegatedAgent>;
+  rollbackState: DispatchRollbackState;
+  sessionId: string;
+  taskTags: string[];
+  userId: string;
+}
+
+/**
+ * 锁内的派发核心：读图 → 判定 → 写子会话行 → 改图 → save → 发布事件。
+ *
+ * 之所以整段放进锁里：`AgentTaskStoreImpl.save()` 是**整份 JSON 覆写**，两次并发
+ * 「load → 改 → save」会让后写者覆盖先写者。本函数内没有任何长耗时副作用
+ * （起轮 / 唤醒父会话都在调用方锁外），因此持锁时间是毫秒级。
+ */
+async function planDelegation(input: PlanDelegationInput): Promise<DelegationPlan> {
+  const {
+    category,
+    effectiveDelegatedModel,
+    effectiveTaskDescription,
+    executionContext,
+    parentSessionMetadata,
+    parentToolReference,
+    parsedData,
+    requestToolCallId,
+    requestedSessionId,
+    requestedSkills,
+    requestedTaskId,
+    resolvedAgent,
+    rollbackState,
+    sessionId,
+    taskTags,
+    userId,
+  } = input;
+
+  const taskManager = new AgentTaskManagerImpl();
+  const graph = await loadTaskGraphForSession(taskManager, sessionId);
   const existingTask = requestedTaskId ? graph.tasks[requestedTaskId] : null;
   const existingTaskBySession =
     existingTask?.sessionId || !requestedSessionId
@@ -201,6 +459,7 @@ export async function handleTaskTool(ctx: SandboxHandlerContext): Promise<ToolCa
       ? existingTaskBySession
       : null;
   const childSessionId = resumableTask?.sessionId ?? requestedSessionId ?? randomUUID();
+  rollbackState.childSessionId = childSessionId;
   // 子代理嵌套深度限制（对齐上游 `experimental.subagent_depth`，默认 1）。
   // 仅约束「新建子会话」；恢复既有子会话（session_id / task_id 命中）不受限，
   // 否则已完成的任务将无法被继续。
@@ -211,13 +470,7 @@ export async function handleTaskTool(ctx: SandboxHandlerContext): Promise<ToolCa
       userId,
     });
     if (!depthCheck.allowed) {
-      return {
-        toolCallId: request.toolCallId,
-        toolName: request.toolName,
-        output: depthCheck.message,
-        isError: true,
-        durationMs: 0,
-      };
+      return { kind: 'error', output: depthCheck.message };
     }
   }
   const childSessionTitle = `${effectiveTaskDescription} (@${resolvedAgent.agentId})`;
@@ -227,336 +480,164 @@ export async function handleTaskTool(ctx: SandboxHandlerContext): Promise<ToolCa
     childSessionId,
     executionContext,
     modelSelection: effectiveDelegatedModel,
-    prompt: parsed.data.prompt,
+    prompt: parsedData.prompt,
     systemPrompt: resolvedAgent.systemPrompt,
   });
   const canExecuteImmediately = childRequestData !== null;
-  const shouldRunInBackground = canExecuteImmediately && parsed.data.run_in_background === true;
-  const parentToolReference =
-    executionContext?.clientRequestId !== undefined
-      ? {
-          clientRequestId: executionContext.clientRequestId,
-          toolCallId: request.toolCallId,
-        }
-      : undefined;
-  // 派发期兜底：子会话被置为 `running` 之后（resume / 新建两条分支），仍有
-  // `appendSessionMessage` / `taskManager.save` / `publishSessionRunEvent` 等可抛错的
-  // 操作，且整条 task 分支不在任何 try 内。一旦抛错逃出本分支，子会话会永久残留
-  // `running`——无执行体、无 reconcile 触发点，持续占用任务树的活跃子代理名额；
-  // 任务图里的 task 残留 `running` 还会让后续 resume 被 `isAlreadyRunning` 判成
-  // 「仍在运行」而永远无法恢复。因此这里登记已置位的 task id，交由 catch 统一回滚。
-  let dispatchedChildTaskId: string | null = null;
-  try {
-    const childSessionMetadata: Record<string, unknown> = {
-      parentSessionId: sessionId,
-      subagentType: resolvedAgent.agentId,
-      createdByTool: 'task',
-      delegatedPromptVersion: 'v2',
-      delegatedSystemPrompt: resolvedAgent.systemPrompt,
-      delegatedModelCandidates: resolvedAgent.modelCandidates,
-      requestedSkills,
+  const shouldRunInBackground = canExecuteImmediately && parsedData.run_in_background === true;
+
+  const childSessionMetadata: Record<string, unknown> = {
+    parentSessionId: sessionId,
+    subagentType: resolvedAgent.agentId,
+    createdByTool: 'task',
+    delegatedPromptVersion: 'v2',
+    delegatedSystemPrompt: resolvedAgent.systemPrompt,
+    delegatedModelCandidates: resolvedAgent.modelCandidates,
+    requestedSkills,
+  };
+  if (effectiveDelegatedModel?.modelId) {
+    childSessionMetadata.modelId = effectiveDelegatedModel.modelId;
+  }
+  if (effectiveDelegatedModel?.providerId) {
+    childSessionMetadata.providerId = effectiveDelegatedModel.providerId;
+  }
+  if (effectiveDelegatedModel?.variant) {
+    childSessionMetadata.variant = effectiveDelegatedModel.variant;
+  }
+  if (parentToolReference) {
+    childSessionMetadata[TASK_PARENT_TOOL_REQUEST_ID_KEY] = parentToolReference.clientRequestId;
+    childSessionMetadata[TASK_PARENT_TOOL_CALL_ID_KEY] = parentToolReference.toolCallId;
+  }
+  if (category) {
+    childSessionMetadata.taskCategory = category;
+  }
+  const inheritedWorkingDirectory = parentSessionMetadata.workingDirectory;
+  if (typeof inheritedWorkingDirectory === 'string') {
+    childSessionMetadata.workingDirectory = inheritedWorkingDirectory;
+  }
+  // 子会话不带 `source`，故来源托管父会话（渠道 / 定时任务）的脏 `dialogueMode` 一旦被
+  // 继承，子会话就会落进澄清只读白名单（豁免按自身 `source` 判定）——工具面被收敛成只读。
+  // 判定收敛到 `resolveInheritedDialogueMode`：来源托管父会话一律不继承。
+  const inheritedDialogueMode = resolveInheritedDialogueMode(parentSessionMetadata);
+  if (inheritedDialogueMode !== undefined) {
+    childSessionMetadata.dialogueMode = inheritedDialogueMode;
+  }
+  // 继承权限档位：子代理 session 在后台运行，无法与用户交互审批。
+  // permissionMode 是规范键，仅在父会话确实表达过档位时才继承（已写规范键，
+  // 或历史布尔 yoloMode === true）——auto-edit 父会话的子会话不得降级为 ask；
+  // 父会话未表达时保持缺席（读取侧按 ask 兜底，不凭空写入）。
+  // 旧布尔 yoloMode 同步保留，兼容仍直接读取它的历史消费方。
+  if (
+    parentSessionMetadata.permissionMode !== undefined ||
+    parentSessionMetadata.yoloMode === true
+  ) {
+    childSessionMetadata.permissionMode = resolveSessionPermissionMode(parentSessionMetadata);
+  }
+  if (parentSessionMetadata.yoloMode === true) {
+    childSessionMetadata.yoloMode = true;
+  }
+  const inheritedUpstreamRetryMaxRetries =
+    normalizeUpstreamRetryMaxRetries(childRequestData?.[UPSTREAM_RETRY_MAX_RETRIES_KEY]) ??
+    normalizeUpstreamRetryMaxRetries(parentSessionMetadata[UPSTREAM_RETRY_MAX_RETRIES_KEY]);
+  if (inheritedUpstreamRetryMaxRetries !== undefined) {
+    childSessionMetadata[UPSTREAM_RETRY_MAX_RETRIES_KEY] = inheritedUpstreamRetryMaxRetries;
+  }
+  const existingChildSession = sqliteGet<{
+    id: string;
+    metadata_json: string;
+  }>('SELECT id, metadata_json FROM sessions WHERE id = ? AND user_id = ? LIMIT 1', [
+    childSessionId,
+    userId,
+  ]);
+  if (resumableTask?.sessionId && !existingChildSession) {
+    return {
+      kind: 'error',
+      output: `Existing child session ${childSessionId} was not found for task ${resumableTask.id}`,
     };
-    if (effectiveDelegatedModel?.modelId) {
-      childSessionMetadata.modelId = effectiveDelegatedModel.modelId;
-    }
-    if (effectiveDelegatedModel?.providerId) {
-      childSessionMetadata.providerId = effectiveDelegatedModel.providerId;
-    }
-    if (effectiveDelegatedModel?.variant) {
-      childSessionMetadata.variant = effectiveDelegatedModel.variant;
-    }
-    if (parentToolReference) {
-      childSessionMetadata[TASK_PARENT_TOOL_REQUEST_ID_KEY] = parentToolReference.clientRequestId;
-      childSessionMetadata[TASK_PARENT_TOOL_CALL_ID_KEY] = parentToolReference.toolCallId;
-    }
-    if (category) {
-      childSessionMetadata.taskCategory = category;
-    }
-    const inheritedWorkingDirectory = parentSessionMetadata.workingDirectory;
-    if (typeof inheritedWorkingDirectory === 'string') {
-      childSessionMetadata.workingDirectory = inheritedWorkingDirectory;
-    }
-    // 子会话不带 `source`，故来源托管父会话（渠道 / 定时任务）的脏 `dialogueMode` 一旦被
-    // 继承，子会话就会落进澄清只读白名单（豁免按自身 `source` 判定）——工具面被收敛成只读。
-    // 判定收敛到 `resolveInheritedDialogueMode`：来源托管父会话一律不继承。
-    const inheritedDialogueMode = resolveInheritedDialogueMode(parentSessionMetadata);
-    if (inheritedDialogueMode !== undefined) {
-      childSessionMetadata.dialogueMode = inheritedDialogueMode;
-    }
-    // 继承权限档位：子代理 session 在后台运行，无法与用户交互审批。
-    // permissionMode 是规范键，仅在父会话确实表达过档位时才继承（已写规范键，
-    // 或历史布尔 yoloMode === true）——auto-edit 父会话的子会话不得降级为 ask；
-    // 父会话未表达时保持缺席（读取侧按 ask 兜底，不凭空写入）。
-    // 旧布尔 yoloMode 同步保留，兼容仍直接读取它的历史消费方。
-    if (
-      parentSessionMetadata.permissionMode !== undefined ||
-      parentSessionMetadata.yoloMode === true
-    ) {
-      childSessionMetadata.permissionMode = resolveSessionPermissionMode(parentSessionMetadata);
-    }
-    if (parentSessionMetadata.yoloMode === true) {
-      childSessionMetadata.yoloMode = true;
-    }
-    const inheritedUpstreamRetryMaxRetries =
-      normalizeUpstreamRetryMaxRetries(childRequestData?.[UPSTREAM_RETRY_MAX_RETRIES_KEY]) ??
-      normalizeUpstreamRetryMaxRetries(parentSessionMetadata[UPSTREAM_RETRY_MAX_RETRIES_KEY]);
-    if (inheritedUpstreamRetryMaxRetries !== undefined) {
-      childSessionMetadata[UPSTREAM_RETRY_MAX_RETRIES_KEY] = inheritedUpstreamRetryMaxRetries;
-    }
-    const existingChildSession = sqliteGet<{
-      id: string;
-      metadata_json: string;
-    }>('SELECT id, metadata_json FROM sessions WHERE id = ? AND user_id = ? LIMIT 1', [
-      childSessionId,
-      userId,
-    ]);
-    if (resumableTask?.sessionId && !existingChildSession) {
-      return {
-        toolCallId: request.toolCallId,
-        toolName: request.toolName,
-        output: `Existing child session ${childSessionId} was not found for task ${resumableTask.id}`,
-        isError: true,
-        durationMs: 0,
-      };
-    }
+  }
 
-    const taskSessionLimitError = getTaskSessionLimitError({
-      currentSessionId: sessionId,
-      excludeActiveSessionId: resumableTask?.sessionId,
-      userId,
+  const taskSessionLimitError = getTaskSessionLimitError({
+    currentSessionId: sessionId,
+    excludeActiveSessionId: resumableTask?.sessionId,
+    userId,
+  });
+  if (taskSessionLimitError) {
+    return { kind: 'error', output: taskSessionLimitError };
+  }
+
+  if (existingChildSession) {
+    let mergedMetadata = childSessionMetadata;
+    try {
+      const parsedExistingMetadata = JSON.parse(existingChildSession.metadata_json) as Record<
+        string,
+        unknown
+      >;
+      mergedMetadata = {
+        ...parsedExistingMetadata,
+        ...childSessionMetadata,
+      };
+    } catch {
+      mergedMetadata = childSessionMetadata;
+    }
+    sqliteRun(
+      "UPDATE sessions SET metadata_json = ?, title = COALESCE(title, ?), updated_at = datetime('now') WHERE id = ? AND user_id = ?",
+      [JSON.stringify(mergedMetadata), childSessionTitle, childSessionId, userId],
+    );
+  } else {
+    sqliteRun(
+      `INSERT INTO sessions (id, user_id, messages_json, metadata_json, title) VALUES (?, ?, '[]', ?, ?)`,
+      [childSessionId, userId, JSON.stringify(childSessionMetadata), childSessionTitle],
+    );
+  }
+
+  const buildCurrentTaskOutput = (taskState: {
+    assignedAgent?: string;
+    errorMessage?: string;
+    message?: string;
+    result?: string;
+    status: string;
+    taskId: string;
+  }) =>
+    buildTaskToolOutput({
+      assignedAgent: taskState.assignedAgent ?? resolvedAgent.agentId,
+      category,
+      errorMessage: taskState.errorMessage,
+      message: taskState.message,
+      requestedSkills,
+      reason: readChildSessionTerminalReason(getSessionMetadata(childSessionId)),
+      result: taskState.result,
+      sessionId: childSessionId,
+      status: mapTaskStatusToToolOutputStatus(taskState.status),
+      taskId: taskState.taskId,
+      timeoutSource: readChildSessionTimeoutSource(getSessionMetadata(childSessionId)),
     });
-    if (taskSessionLimitError) {
+
+  if (resumableTask?.sessionId) {
+    const existingChildSessionState = sqliteGet<{ state_status: string }>(
+      'SELECT state_status FROM sessions WHERE id = ? AND user_id = ? LIMIT 1',
+      [childSessionId, userId],
+    );
+    const isAlreadyRunning =
+      resumableTask.status === 'running' || existingChildSessionState?.state_status === 'running';
+
+    if (isAlreadyRunning) {
       return {
-        toolCallId: request.toolCallId,
-        toolName: request.toolName,
-        output: taskSessionLimitError,
-        isError: true,
-        durationMs: 0,
-      };
-    }
-
-    if (existingChildSession) {
-      let mergedMetadata = childSessionMetadata;
-      try {
-        const parsedExistingMetadata = JSON.parse(existingChildSession.metadata_json) as Record<
-          string,
-          unknown
-        >;
-        mergedMetadata = {
-          ...parsedExistingMetadata,
-          ...childSessionMetadata,
-        };
-      } catch {
-        mergedMetadata = childSessionMetadata;
-      }
-      sqliteRun(
-        "UPDATE sessions SET metadata_json = ?, title = COALESCE(title, ?), updated_at = datetime('now') WHERE id = ? AND user_id = ?",
-        [JSON.stringify(mergedMetadata), childSessionTitle, childSessionId, userId],
-      );
-    } else {
-      sqliteRun(
-        `INSERT INTO sessions (id, user_id, messages_json, metadata_json, title) VALUES (?, ?, '[]', ?, ?)`,
-        [childSessionId, userId, JSON.stringify(childSessionMetadata), childSessionTitle],
-      );
-    }
-
-    const buildCurrentTaskOutput = (taskState: {
-      assignedAgent?: string;
-      errorMessage?: string;
-      message?: string;
-      result?: string;
-      status: string;
-      taskId: string;
-    }) =>
-      buildTaskToolOutput({
-        assignedAgent: taskState.assignedAgent ?? resolvedAgent.agentId,
-        category,
-        errorMessage: taskState.errorMessage,
-        message: taskState.message,
-        requestedSkills,
-        reason: readChildSessionTerminalReason(getSessionMetadata(childSessionId)),
-        result: taskState.result,
-        sessionId: childSessionId,
-        status: mapTaskStatusToToolOutputStatus(taskState.status),
-        taskId: taskState.taskId,
-        timeoutSource: readChildSessionTimeoutSource(getSessionMetadata(childSessionId)),
-      });
-
-    if (resumableTask?.sessionId) {
-      const existingChildSessionState = sqliteGet<{ state_status: string }>(
-        'SELECT state_status FROM sessions WHERE id = ? AND user_id = ? LIMIT 1',
-        [childSessionId, userId],
-      );
-      const isAlreadyRunning =
-        resumableTask.status === 'running' || existingChildSessionState?.state_status === 'running';
-
-      if (isAlreadyRunning) {
-        return {
-          toolCallId: request.toolCallId,
-          toolName: request.toolName,
-          output: buildCurrentTaskOutput({
-            assignedAgent: resumableTask.assignedAgent,
-            errorMessage: resumableTask.errorMessage,
-            message: buildTaskToolBackgroundMessage({
-              agent: resumableTask.assignedAgent ?? resolvedAgent.agentId,
-              category,
-              description: effectiveTaskDescription,
-              sessionId: childSessionId,
-              status: mapTaskStatusToToolOutputStatus(resumableTask.status),
-              taskId: resumableTask.id,
-            }),
-            result: resumableTask.result,
-            status: resumableTask.status,
-            taskId: resumableTask.id,
-          }),
-          isError: false,
-          durationMs: 0,
-        };
-      }
-
-      sqliteRun(
-        "UPDATE sessions SET state_status = ?, updated_at = datetime('now') WHERE id = ? AND user_id = ?",
-        [canExecuteImmediately ? 'running' : 'idle', childSessionId, userId],
-      );
-      dispatchedChildTaskId = resumableTask.id;
-      if (!childRequestData) {
-        appendSessionMessage({
-          sessionId: childSessionId,
-          userId,
-          role: 'user',
-          content: [{ type: 'text', text: parsed.data.prompt }],
-          clientRequestId: `task:${request.toolCallId}`,
-        });
-      }
-
-      taskManager.updateTask(graph, resumableTask.id, {
-        assignedAgent: resolvedAgent.agentId,
-        completedAt: undefined,
-        description: parsed.data.prompt,
-        errorMessage: undefined,
-        result: undefined,
-        startedAt: canExecuteImmediately ? Date.now() : resumableTask.startedAt,
-        status: canExecuteImmediately ? 'running' : 'pending',
-        tags: taskTags,
-        title: effectiveTaskDescription,
-      });
-      await taskManager.save(graph);
-      // 写入父会话上下文：子代理中途停下（待批准 / 待回答）时，
-      // `task/task-parent-auto-decision.ts` 需要父会话的原始请求数据来构造父级决策请求。
-      if (
-        shouldRunInBackground &&
-        parentToolReference !== undefined &&
-        executionContext?.requestData !== undefined
-      ) {
-        upsertTaskParentContext({
-          childSessionId,
-          parentSessionId: sessionId,
-          requestData: executionContext.requestData,
-          taskId: resumableTask.id,
-          userId,
-        });
-      }
-
-      publishSessionRunEvent(sessionId, {
-        type: 'task_update',
-        taskId: resumableTask.id,
-        label: effectiveTaskDescription,
-        status: shouldRunInBackground || canExecuteImmediately ? 'in_progress' : 'pending',
-        assignedAgent: resolvedAgent.agentId,
-        ...(category ? { category } : {}),
-        ...(requestedSkills.length > 0 ? { requestedSkills } : {}),
-        sessionId: childSessionId,
-        parentSessionId: sessionId,
-      });
-
-      if (shouldRunInBackground && childRequestData) {
-        registerBackgroundChildTask({
-          assignedAgent: resolvedAgent.agentId,
-          childSessionId,
-          parentSessionId: sessionId,
-          taskTitle: effectiveTaskDescription,
-        });
-        setTimeout(() => {
-          void runChildTaskSessionInBackground({
-            assignedAgent: resolvedAgent.agentId,
-            childSessionId,
-            childTaskId: resumableTask.id,
-            parentToolReference,
-            parentSessionId: sessionId,
-            requestData: childRequestData,
-            requestedSkills,
-            taskCategory: category,
-            taskTitle: effectiveTaskDescription,
-            userId,
-          });
-        }, 0);
-      }
-
-      if (!shouldRunInBackground && childRequestData) {
-        await runChildTaskSessionInBackground({
-          assignedAgent: resolvedAgent.agentId,
-          childSessionId,
-          childTaskId: resumableTask.id,
-          parentToolReference,
-          parentSessionId: sessionId,
-          requestData: childRequestData,
-          requestedSkills,
-          taskCategory: category,
-          taskTitle: effectiveTaskDescription,
-          userId,
-        });
-        const refreshedGraph = await loadTaskGraphForSession(taskManager, sessionId);
-        const refreshedTask = refreshedGraph.tasks[resumableTask.id] ?? resumableTask;
-        return {
-          toolCallId: request.toolCallId,
-          toolName: request.toolName,
-          output: buildCurrentTaskOutput({
-            assignedAgent: refreshedTask.assignedAgent,
-            errorMessage: refreshedTask.errorMessage,
-            message: buildTaskToolTerminalMessage({
-              agent: refreshedTask.assignedAgent ?? resolvedAgent.agentId,
-              category,
-              completedAt: refreshedTask.completedAt,
-              errorMessage: refreshedTask.errorMessage,
-              // 对齐参考库前台路径（`SubagentCompletion.text`）：只回传子代理最后一条
-              // assistant 文本，不再把整个子会话的文本 + 工具输出全量拼进父会话。
-              resultText: getChildSessionSummary(childSessionId, userId) || refreshedTask.result,
-              sessionId: childSessionId,
-              startedAt: refreshedTask.startedAt,
-              status:
-                refreshedTask.status === 'failed'
-                  ? 'failed'
-                  : refreshedTask.status === 'cancelled'
-                    ? 'cancelled'
-                    : 'done',
-            }),
-            result: refreshedTask.result,
-            status: refreshedTask.status,
-            taskId: refreshedTask.id,
-          }),
-          isError: refreshedTask.status === 'failed',
-          durationMs: 0,
-        };
-      }
-
-      return {
-        toolCallId: request.toolCallId,
-        toolName: request.toolName,
+        kind: 'settled',
         output: buildCurrentTaskOutput({
-          assignedAgent: resolvedAgent.agentId,
+          assignedAgent: resumableTask.assignedAgent,
+          errorMessage: resumableTask.errorMessage,
           message: buildTaskToolBackgroundMessage({
-            agent: resolvedAgent.agentId,
+            agent: resumableTask.assignedAgent ?? resolvedAgent.agentId,
             category,
             description: effectiveTaskDescription,
             sessionId: childSessionId,
-            status: shouldRunInBackground || canExecuteImmediately ? 'running' : 'pending',
+            status: mapTaskStatusToToolOutputStatus(resumableTask.status),
             taskId: resumableTask.id,
           }),
-          status: shouldRunInBackground || canExecuteImmediately ? 'running' : 'pending',
+          result: resumableTask.result,
+          status: resumableTask.status,
           taskId: resumableTask.id,
         }),
-        isError: false,
-        durationMs: 0,
       };
     }
 
@@ -564,40 +645,31 @@ export async function handleTaskTool(ctx: SandboxHandlerContext): Promise<ToolCa
       "UPDATE sessions SET state_status = ?, updated_at = datetime('now') WHERE id = ? AND user_id = ?",
       [canExecuteImmediately ? 'running' : 'idle', childSessionId, userId],
     );
+    rollbackState.childTaskId = resumableTask.id;
     if (!childRequestData) {
       appendSessionMessage({
         sessionId: childSessionId,
         userId,
         role: 'user',
-        content: [{ type: 'text', text: parsed.data.prompt }],
-        clientRequestId: `task:${request.toolCallId}`,
+        content: [{ type: 'text', text: parsedData.prompt }],
+        clientRequestId: `task:${requestToolCallId}`,
       });
     }
 
-    const childTask = taskManager.addTask(graph, {
-      title: effectiveTaskDescription,
-      description: parsed.data.prompt,
-      status: 'pending',
-      blockedBy: [],
-      sessionId: childSessionId,
+    taskManager.updateTask(graph, resumableTask.id, {
       assignedAgent: resolvedAgent.agentId,
-      priority: 'medium',
+      completedAt: undefined,
+      description: parsedData.prompt,
+      errorMessage: undefined,
+      result: undefined,
+      startedAt: canExecuteImmediately ? Date.now() : resumableTask.startedAt,
+      status: canExecuteImmediately ? 'running' : 'pending',
       tags: taskTags,
-      clientRequestId:
-        resolveTaskGraphTurnClientRequestId(sessionId, executionContext) ?? undefined,
-      // 工具结算前（pending / running 阶段）前端消息里没有 output，无法从输出
-      // 解析子会话 id；parentToolCallId 是 tool call ↔ task 记录的唯一关联键，
-      // 内联子代理卡片靠它在工具执行期间就能点击打开子会话预览。
-      ...(parentToolReference
-        ? { metadata: { parentToolCallId: parentToolReference.toolCallId } }
-        : {}),
+      title: effectiveTaskDescription,
     });
-    dispatchedChildTaskId = childTask.id;
-    if (canExecuteImmediately) {
-      taskManager.startTask(graph, childTask.id);
-    }
     await taskManager.save(graph);
-    // 同上前置条件：为父级决策路径留存父会话原始请求数据。
+    // 写入父会话上下文：子代理中途停下（待批准 / 待回答）时，
+    // `task/task-parent-auto-decision.ts` 需要父会话的原始请求数据来构造父级决策请求。
     if (
       shouldRunInBackground &&
       parentToolReference !== undefined &&
@@ -607,161 +679,167 @@ export async function handleTaskTool(ctx: SandboxHandlerContext): Promise<ToolCa
         childSessionId,
         parentSessionId: sessionId,
         requestData: executionContext.requestData,
-        taskId: childTask.id,
+        taskId: resumableTask.id,
         userId,
       });
     }
 
     publishSessionRunEvent(sessionId, {
-      type: 'session_child',
-      sessionId: childSessionId,
-      parentSessionId: sessionId,
-      title: childSessionTitle,
-    });
-    publishSessionRunEvent(sessionId, {
       type: 'task_update',
-      taskId: childTask.id,
+      taskId: resumableTask.id,
       label: effectiveTaskDescription,
-      status: shouldRunInBackground ? 'in_progress' : 'pending',
+      status: shouldRunInBackground || canExecuteImmediately ? 'in_progress' : 'pending',
       assignedAgent: resolvedAgent.agentId,
       ...(category ? { category } : {}),
       ...(requestedSkills.length > 0 ? { requestedSkills } : {}),
       sessionId: childSessionId,
       parentSessionId: sessionId,
-      ...(childTask.metadata ? { metadata: childTask.metadata } : {}),
     });
 
-    if (shouldRunInBackground && childRequestData) {
-      registerBackgroundChildTask({
-        assignedAgent: resolvedAgent.agentId,
-        childSessionId,
-        parentSessionId: sessionId,
-        taskTitle: effectiveTaskDescription,
-      });
-      setTimeout(() => {
-        void runChildTaskSessionInBackground({
-          assignedAgent: resolvedAgent.agentId,
-          childSessionId,
-          childTaskId: childTask.id,
-          parentToolReference,
-          parentSessionId: sessionId,
-          requestData: childRequestData,
-          requestedSkills,
-          taskCategory: category,
-          taskTitle: effectiveTaskDescription,
-          userId,
-        });
-      }, 0);
-    }
-
-    if (!shouldRunInBackground && childRequestData) {
-      await runChildTaskSessionInBackground({
-        assignedAgent: resolvedAgent.agentId,
-        childSessionId,
-        childTaskId: childTask.id,
-        parentToolReference,
-        parentSessionId: sessionId,
-        requestData: childRequestData,
-        requestedSkills,
-        taskCategory: category,
-        taskTitle: effectiveTaskDescription,
-        userId,
-      });
-      const refreshedGraph = await loadTaskGraphForSession(taskManager, sessionId);
-      const refreshedTask = refreshedGraph.tasks[childTask.id] ?? childTask;
-      return {
-        toolCallId: request.toolCallId,
-        toolName: request.toolName,
-        output: buildTaskToolOutput({
-          assignedAgent: refreshedTask.assignedAgent ?? resolvedAgent.agentId,
-          category,
-          errorMessage: refreshedTask.errorMessage,
-          message: buildTaskToolTerminalMessage({
-            agent: refreshedTask.assignedAgent ?? resolvedAgent.agentId,
-            category,
-            completedAt: refreshedTask.completedAt,
-            errorMessage: refreshedTask.errorMessage,
-            // 对齐参考库前台路径：只回传子代理最后一条 assistant 文本，
-            // 不再全量拼接子会话文本与工具输出（防父会话上下文膨胀）。
-            resultText: getChildSessionSummary(childSessionId, userId) || refreshedTask.result,
-            sessionId: childSessionId,
-            startedAt: refreshedTask.startedAt,
-            status:
-              refreshedTask.status === 'failed'
-                ? 'failed'
-                : refreshedTask.status === 'cancelled'
-                  ? 'cancelled'
-                  : 'done',
-          }),
-          requestedSkills,
-          reason: readChildSessionTerminalReason(getSessionMetadata(childSessionId)),
-          result: refreshedTask.result,
-          sessionId: childSessionId,
-          status: mapTaskStatusToToolOutputStatus(refreshedTask.status),
-          taskId: refreshedTask.id,
-          timeoutSource: readChildSessionTimeoutSource(getSessionMetadata(childSessionId)),
-        }),
-        isError: refreshedTask.status === 'failed',
-        durationMs: 0,
-      };
-    }
-
     return {
-      toolCallId: request.toolCallId,
-      toolName: request.toolName,
-      output: buildTaskToolOutput({
-        assignedAgent: resolvedAgent.agentId,
-        category,
-        message: buildTaskToolBackgroundMessage({
-          agent: resolvedAgent.agentId,
-          category,
-          description: effectiveTaskDescription,
-          sessionId: childSessionId,
-          status: shouldRunInBackground ? 'running' : 'pending',
-          taskId: childTask.id,
-        }),
-        requestedSkills,
-        sessionId: childSessionId,
-        status: shouldRunInBackground ? 'running' : 'pending',
-        taskId: childTask.id,
-      }),
-      isError: false,
-      durationMs: 0,
+      kind: 'dispatched',
+      childSessionId,
+      childTaskId: resumableTask.id,
+      canExecuteImmediately,
+      shouldRunInBackground,
+      childRequestData,
+      status: shouldRunInBackground || canExecuteImmediately ? 'running' : 'pending',
     };
-  } catch (error) {
-    // 回滚派发期残留：优先走 finalize 以同时归位子会话状态并结算 task；
-    // 任务图本身读不了（可能正是本次失败原因）时，至少把子会话从 `running` 归位。
-    try {
-      if (dispatchedChildTaskId !== null) {
-        await finalizeChildTaskRunSafely({
-          assignedAgent: resolvedAgent.agentId,
-          childSessionId,
-          childTaskId: dispatchedChildTaskId,
-          ...(parentToolReference ? { parentToolReference } : {}),
-          parentSessionId: sessionId,
-          ...(requestedSkills ? { requestedSkills } : {}),
-          result: {
-            pendingInteraction: false,
-            statusCode: 500,
-            summary: `子代理派发失败：${error instanceof Error ? error.message : String(error)}`,
-          },
-          ...(category ? { taskCategory: category } : {}),
-          taskManager,
-          taskTitle: effectiveTaskDescription,
-          userId,
-        });
-      } else {
-        releaseChildSessionActiveSlot({ childSessionId, userId });
-      }
-    } catch (rollbackError) {
-      releaseChildSessionActiveSlot({ childSessionId, userId });
-      logGatewayWarn(
-        `[task] 子代理派发失败回滚未完成（childSessionId=${childSessionId}）：${
-          rollbackError instanceof Error ? rollbackError.message : String(rollbackError)
-        }`,
-      );
-    }
+  }
 
-    throw error;
+  sqliteRun(
+    "UPDATE sessions SET state_status = ?, updated_at = datetime('now') WHERE id = ? AND user_id = ?",
+    [canExecuteImmediately ? 'running' : 'idle', childSessionId, userId],
+  );
+  if (!childRequestData) {
+    appendSessionMessage({
+      sessionId: childSessionId,
+      userId,
+      role: 'user',
+      content: [{ type: 'text', text: parsedData.prompt }],
+      clientRequestId: `task:${requestToolCallId}`,
+    });
+  }
+
+  const childTask = taskManager.addTask(graph, {
+    title: effectiveTaskDescription,
+    description: parsedData.prompt,
+    status: 'pending',
+    blockedBy: [],
+    sessionId: childSessionId,
+    assignedAgent: resolvedAgent.agentId,
+    priority: 'medium',
+    tags: taskTags,
+    clientRequestId: resolveTaskGraphTurnClientRequestId(sessionId, executionContext) ?? undefined,
+    // 工具结算前（pending / running 阶段）前端消息里没有 output，无法从输出
+    // 解析子会话 id；parentToolCallId 是 tool call ↔ task 记录的唯一关联键，
+    // 内联子代理卡片靠它在工具执行期间就能点击打开子会话预览。
+    ...(parentToolReference
+      ? { metadata: { parentToolCallId: parentToolReference.toolCallId } }
+      : {}),
+  });
+  rollbackState.childTaskId = childTask.id;
+  if (canExecuteImmediately) {
+    taskManager.startTask(graph, childTask.id);
+  }
+  await taskManager.save(graph);
+  // 同上前置条件：为父级决策路径留存父会话原始请求数据。
+  if (
+    shouldRunInBackground &&
+    parentToolReference !== undefined &&
+    executionContext?.requestData !== undefined
+  ) {
+    upsertTaskParentContext({
+      childSessionId,
+      parentSessionId: sessionId,
+      requestData: executionContext.requestData,
+      taskId: childTask.id,
+      userId,
+    });
+  }
+
+  publishSessionRunEvent(sessionId, {
+    type: 'session_child',
+    sessionId: childSessionId,
+    parentSessionId: sessionId,
+    title: childSessionTitle,
+  });
+  publishSessionRunEvent(sessionId, {
+    type: 'task_update',
+    taskId: childTask.id,
+    label: effectiveTaskDescription,
+    status: shouldRunInBackground ? 'in_progress' : 'pending',
+    assignedAgent: resolvedAgent.agentId,
+    ...(category ? { category } : {}),
+    ...(requestedSkills.length > 0 ? { requestedSkills } : {}),
+    sessionId: childSessionId,
+    parentSessionId: sessionId,
+    ...(childTask.metadata ? { metadata: childTask.metadata } : {}),
+  });
+
+  return {
+    kind: 'dispatched',
+    childSessionId,
+    childTaskId: childTask.id,
+    canExecuteImmediately,
+    shouldRunInBackground,
+    childRequestData,
+    status: shouldRunInBackground ? 'running' : 'pending',
+  };
+}
+
+/**
+ * 派发失败回滚（**锁外**执行）。
+ *
+ * `finalizeChildTaskRunSafely` 内部会重新 `load` 任务图并 `save`，在锁内重入互斥会死锁，
+ * 因此调用方必须在 `withTaskGraphMutex` 返回之后才进来。优先走 finalize 以同时归位
+ * 子会话状态并结算 task；任务图本身读不了（可能正是本次失败原因）时，至少把子会话
+ * 从 `running` 归位。
+ */
+async function rollbackDispatchFailure(input: {
+  error: unknown;
+  parentSessionId: string;
+  parentToolReference: { clientRequestId: string; toolCallId: string } | undefined;
+  requestedSkills: string[] | undefined;
+  resolvedAgent: ReturnType<typeof resolveDelegatedAgent>;
+  rollbackState: DispatchRollbackState;
+  taskCategory: string | undefined;
+  taskTitle: string;
+  userId: string;
+}): Promise<void> {
+  const { rollbackState } = input;
+  const childSessionId = rollbackState.childSessionId;
+  if (!childSessionId) {
+    return;
+  }
+  try {
+    if (rollbackState.childTaskId !== null) {
+      await finalizeChildTaskRunSafely({
+        assignedAgent: input.resolvedAgent.agentId,
+        childSessionId,
+        childTaskId: rollbackState.childTaskId,
+        ...(input.parentToolReference ? { parentToolReference: input.parentToolReference } : {}),
+        parentSessionId: input.parentSessionId,
+        ...(input.requestedSkills ? { requestedSkills: input.requestedSkills } : {}),
+        result: {
+          pendingInteraction: false,
+          statusCode: 500,
+          summary: `子代理派发失败：${input.error instanceof Error ? input.error.message : String(input.error)}`,
+        },
+        ...(input.taskCategory ? { taskCategory: input.taskCategory } : {}),
+        taskManager: new AgentTaskManagerImpl(),
+        taskTitle: input.taskTitle,
+        userId: input.userId,
+      });
+    } else {
+      releaseChildSessionActiveSlot({ childSessionId, userId: input.userId });
+    }
+  } catch (rollbackError) {
+    releaseChildSessionActiveSlot({ childSessionId, userId: input.userId });
+    logGatewayWarn(
+      `[task] 子代理派发失败回滚未完成（childSessionId=${childSessionId}）：${
+        rollbackError instanceof Error ? rollbackError.message : String(rollbackError)
+      }`,
+    );
   }
 }

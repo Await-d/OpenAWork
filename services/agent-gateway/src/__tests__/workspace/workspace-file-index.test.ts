@@ -4,11 +4,15 @@ import { dirname, join } from 'node:path';
 import { afterAll, beforeEach, describe, expect, it } from 'vitest';
 import { defaultIgnoreManager } from '@openAwork/agent-core';
 import {
+  __flushWorkspaceFileIndexBackgroundBuildsForTest,
+  __getWorkspaceFileIndexAuxStateSizeForTest,
   __resetWorkspaceFileIndexCacheForTest,
   collectWorkspaceFileIndex,
   getWorkspaceFileIndex,
   getWorkspaceFileIndexVersion,
   invalidateWorkspaceFileIndex,
+  warmWorkspaceFileIndex,
+  WORKSPACE_FILE_INDEX_AUX_STATE_MAX_ENTRIES,
   WORKSPACE_FILE_INDEX_CACHE_MAX_ENTRIES,
   WORKSPACE_FILE_INDEX_CACHE_TTL_MS,
 } from '../../workspace/workspace-file-index.js';
@@ -209,20 +213,124 @@ describe('getWorkspaceFileIndex 缓存', () => {
     expect(relativePaths(warm)).toEqual(['first.txt']);
   });
 
-  it('TTL 到期后重建索引，新建文件可见', async () => {
+  it('TTL 到期后先返回旧索引，重建排进后台（stale-while-revalidate）', async () => {
     const root = createFixtureRoot('cache-expired');
     writeFixtureFile(root, 'first.txt');
     const first = await getWorkspaceFileIndex({ rootPath: root, now: 1_000 });
     writeFixtureFile(root, 'second.txt');
 
-    const rebuilt = await getWorkspaceFileIndex({
+    const stale = await getWorkspaceFileIndex({
       rootPath: root,
       now: 1_000 + WORKSPACE_FILE_INDEX_CACHE_TTL_MS,
     });
 
-    expect(rebuilt).not.toBe(first);
+    // 请求路径不等重建：拿到的还是过期那一份（这正是「不卡」的来源）。
+    expect(stale).toBe(first);
+    expect(relativePaths(stale)).toEqual(['first.txt']);
+
+    // 后台重建完成后，新文件才进索引。
+    await __flushWorkspaceFileIndexBackgroundBuildsForTest();
+    const refreshed = await getWorkspaceFileIndex({
+      rootPath: root,
+      now: 1_000 + WORKSPACE_FILE_INDEX_CACHE_TTL_MS + 1,
+    });
+    expect(relativePaths(refreshed)).toEqual(['first.txt', 'second.txt']);
+  });
+
+  it('并发冷启动只遍历一次（按根目录单飞）', async () => {
+    const root = createFixtureRoot('cache-single-flight');
+    writeFixtureFile(root, 'only.txt');
+
+    const [first, second, third] = await Promise.all([
+      getWorkspaceFileIndex({ rootPath: root }),
+      getWorkspaceFileIndex({ rootPath: root }),
+      getWorkspaceFileIndex({ rootPath: root }),
+    ]);
+
+    expect(first).toBe(second);
+    expect(second).toBe(third);
+  });
+
+  it('warmWorkspaceFileIndex 会在后台建好索引，首次检索直接命中', async () => {
+    const root = createFixtureRoot('cache-warm');
+    writeFixtureFile(root, 'warmed.txt');
+
+    warmWorkspaceFileIndex({ rootPath: root });
+    await __flushWorkspaceFileIndexBackgroundBuildsForTest();
+
+    const index = await getWorkspaceFileIndex({ rootPath: root });
+    expect(relativePaths(index)).toEqual(['warmed.txt']);
+  });
+
+  it('warmWorkspaceFileIndex 不为不存在的目录写入空索引', async () => {
+    const root = join(fixtureRoot, 'missing-warm-root');
+    const before = getWorkspaceFileIndexVersion(root);
+
+    warmWorkspaceFileIndex({ rootPath: root });
+    await __flushWorkspaceFileIndexBackgroundBuildsForTest();
+
+    // 没有建立过索引 ⇒ 版本不前进（空结果没被当成一份「已建好」的索引缓存下来）。
+    expect(getWorkspaceFileIndexVersion(root)).toBe(before);
+  });
+
+  it('失效后自动后台重建，下一次检索无需等待', async () => {
+    const root = createFixtureRoot('cache-invalidate-rebuild');
+    writeFixtureFile(root, 'first.txt');
+    await getWorkspaceFileIndex({ rootPath: root, now: 1_000 });
+    writeFixtureFile(root, 'second.txt');
+
+    invalidateWorkspaceFileIndex(root);
+    await __flushWorkspaceFileIndexBackgroundBuildsForTest();
+
+    const rebuilt = await getWorkspaceFileIndex({ rootPath: root, now: 1_000 });
     expect(relativePaths(rebuilt)).toEqual(['first.txt', 'second.txt']);
-    expect(rebuilt.builtAt).toBe(1_000 + WORKSPACE_FILE_INDEX_CACHE_TTL_MS);
+  });
+
+  it('内容没变的过期重建不推进索引版本（预览不被无谓刷新）', async () => {
+    const root = createFixtureRoot('cache-version-dedupe');
+    writeFixtureFile(root, 'same.txt');
+    await getWorkspaceFileIndex({ rootPath: root, now: 1_000 });
+    const versionAfterBuild = getWorkspaceFileIndexVersion(root);
+
+    await getWorkspaceFileIndex({
+      rootPath: root,
+      now: 1_000 + WORKSPACE_FILE_INDEX_CACHE_TTL_MS,
+    });
+    await __flushWorkspaceFileIndexBackgroundBuildsForTest();
+
+    expect(getWorkspaceFileIndexVersion(root)).toBe(versionAfterBuild);
+  });
+
+  it('构建期间的写盘不会把结果标成新鲜（否则要等满 TTL 才看得到新文件）', async () => {
+    const root = createFixtureRoot('cache-invalidate-during-build');
+    writeFixtureFile(root, 'first.txt');
+
+    // 首次构建（缓存里还没有条目）：开始遍历后立刻模拟 agent 写盘 + 失效。
+    const building = getWorkspaceFileIndex({ rootPath: root });
+    writeFixtureFile(root, 'second.txt');
+    invalidateWorkspaceFileIndex(root);
+    const built = await building;
+
+    // 这一轮可能漏掉 second.txt，因此必须被标成「立刻过期」。
+    expect(built.builtAt).toBe(0);
+
+    // 下一次检索立刻返回它（不阻塞），并在后台重建出完整清单。
+    const stale = await getWorkspaceFileIndex({ rootPath: root });
+    expect(stale).toBe(built);
+    await __flushWorkspaceFileIndexBackgroundBuildsForTest();
+    const refreshed = await getWorkspaceFileIndex({ rootPath: root });
+    expect(relativePaths(refreshed)).toEqual(['first.txt', 'second.txt']);
+  });
+
+  it('辅助状态表按上限淘汰，不随访问过的根目录无限增长', async () => {
+    for (let index = 0; index < WORKSPACE_FILE_INDEX_AUX_STATE_MAX_ENTRIES + 20; index += 1) {
+      const root = createFixtureRoot(`aux-bound-${String(index)}`);
+      await getWorkspaceFileIndex({ rootPath: root });
+    }
+
+    const aux = __getWorkspaceFileIndexAuxStateSizeForTest();
+    expect(aux.interest).toBeLessThanOrEqual(WORKSPACE_FILE_INDEX_AUX_STATE_MAX_ENTRIES);
+    expect(aux.lastBackgroundBuild).toBeLessThanOrEqual(WORKSPACE_FILE_INDEX_AUX_STATE_MAX_ENTRIES);
   });
 
   it('invalidateWorkspaceFileIndex(root) 后新建文件可见', async () => {

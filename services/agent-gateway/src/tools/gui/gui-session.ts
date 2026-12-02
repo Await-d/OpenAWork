@@ -14,8 +14,9 @@
  *
  * 语义与 `batch` 工具的进度保持一致的几点：
  *  - `subTools` 是**累积快照**（每一步发全量，而不是增量 diff）；
- *  - 每项 `status` 取自 `BatchSubToolStatus`（`running | completed | error | skipped`），
+ *  - 每项 `status` 取自 `BatchSubToolStatus`（`running | completed | error | skipped | pending`），
  *    本模块只产出终结态（`completed` / `error`）——GUI 步骤在「动作执行完毕」时一次性落定；
+ *    `pending` 是 batch / PTC 专用（子调用撞审批挂起），GUI 步骤不会产生它。
  *  - `completedCount` = 快照中已终结的项数，`totalCount` = 本次 GUI 任务的步数预算
  *    （`maxSteps`，即 `computer_use` 入参上限），因此前端能显示「已走 N / 预算 M 步」。
  *

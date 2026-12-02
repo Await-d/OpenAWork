@@ -682,3 +682,59 @@ describe('tool permission derivers · 兜底与注册表', () => {
     }
   });
 });
+
+describe('tool permission derivers · run_code（PTC）', () => {
+  it('把代码原文放进 codePreview：审批人必须能读到要批准的脚本', () => {
+    const code =
+      'const files = await tools.glob({ pattern: "*.ts" });\n' +
+      'await tools.write({ path: "a.ts", content: files });';
+    const context = buildToolPermissionRequestContext(ctx('run_code', { code }));
+    expect(context).not.toBeNull();
+    // scope 仍是**权限匹配键**（代码前 120 字符），不因展示需求被改写。
+    expect(context?.scope.startsWith('run_code:')).toBe(true);
+    // 代码原文原样下发（短脚本不截断）。
+    expect(context?.codePreview).toBe(code);
+    // 出现非只读子工具 → 高风险，概览句点明「有副作用」。
+    expect(context?.riskLevel).toBe('high');
+    expect(context?.previewAction).toContain('有副作用');
+  });
+
+  it('超长脚本截断并显式标注总长（不静默切掉）', () => {
+    const code = `// ${'x'.repeat(5000)}`;
+    const context = buildToolPermissionRequestContext(ctx('run_code', { code }));
+    expect(context?.codePreview).toBeDefined();
+    expect(context?.codePreview?.length).toBeLessThan(code.length);
+    expect(context?.codePreview).toContain('代码已截断');
+    expect(context?.codePreview).toContain(String(code.length));
+  });
+
+  it('没有代码时不下发 codePreview（弹窗不渲染空代码块）', () => {
+    const context = buildToolPermissionRequestContext(ctx('run_code', { code: '' }));
+    expect(context?.codePreview).toBeUndefined();
+  });
+
+  it('代码含破坏性命令时在 reason 里点名（且不改授权语义）', () => {
+    const code = "await tools.bash({ command: 'rm -rf dist && git clean -fdx' });\nreturn 1;";
+    const context = buildToolPermissionRequestContext(ctx('run_code', { code }));
+    expect(context).not.toBeNull();
+    // `bash` 在委派清单里，`rm -rf` **不会**再单独弹窗 —— 这一句是审批人在唯一
+    // 那一屏里能看到的风险提示，必须点名而不是只写「有副作用」。
+    expect(context?.reason).toContain('含破坏性操作');
+    expect(context?.reason).toContain('删除文件（rm -r / -f）');
+    // 只加文案：风险等级与 scope 不因此变化（不接进授权判定）。
+    expect(context?.riskLevel).toBe('high');
+    expect(context?.scope.startsWith('run_code:')).toBe(true);
+    // run_code **不下发任何 always**：`*` 在它上面等于「任意脚本」（前端会把 `*`
+    // 放进「同子命令」档，而那是默认选中的最宽档），精确档又几乎永不命中。
+    // 破坏性操作与这条策略无关 —— 普通脚本同样是 `[]`。
+    expect(context?.always).toEqual([]);
+  });
+
+  it('纯只读脚本不会被误报成破坏性操作', () => {
+    const code = "const files = await tools.glob({ pattern: '**/*.ts' });\nreturn files.length;";
+    const context = buildToolPermissionRequestContext(ctx('run_code', { code }));
+    expect(context?.reason).not.toContain('含破坏性操作');
+    // 无破坏性操作也拿不到「永久允许」：这条策略与扫描结果无关。
+    expect(context?.always).toEqual([]);
+  });
+});

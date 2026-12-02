@@ -132,6 +132,102 @@ describe('run_code（PTC）', () => {
     expect(output.totalCalls).toBe(1);
   });
 
+  it('edit 的 preview 摘要化 before / after，让 path 与改动内容进得去', async () => {
+    // 真实形状：`edit` 返回整份 before / after，且 `before` 排在首位。不摘要化时
+    // 300 字符预算被它吃光，界面与模型看到的都是「改动前那段文件的开头」。
+    const fullBefore = '/** 文件头部注释 */\n'.repeat(200);
+    const fullAfter = '/** 改过的文件头部 */\n'.repeat(200);
+    const executeNestedTool = vi.fn(
+      async ({ request }: { request: { toolCallId: string; toolName: string } }) => ({
+        toolCallId: request.toolCallId,
+        toolName: request.toolName,
+        output: {
+          before: fullBefore,
+          after: fullAfter,
+          path: 'apps/web/src/components/layout/fusion/FusionSidebar.tsx',
+          oldString: 'const compactViewport = false;',
+          newString: 'const compactViewport = true;',
+        },
+        isError: false,
+        durationMs: 12,
+      }),
+    );
+
+    const result = await handleCodeRunTool(
+      makeCtx({
+        code: "await tools.edit({ path: 'a.tsx' }); return 1;",
+        executeNestedTool,
+      }),
+    );
+    const preview = readOutput(result).calls?.[0]?.preview ?? '';
+
+    // 文件路径与真正的改动必须可见 —— 那才是用户（和模型）要找的东西。
+    expect(preview).toContain('FusionSidebar.tsx');
+    expect(preview).toContain('compactViewport = true');
+    // 「有 before 这个字段」的事实保留，但不铺内容。用正则匹配格式而不是手算
+    // 字符数：断言要守的是「摘要在不在这里」，不是某个具体长度。
+    expect(preview).toMatch(/\[\d+ 字符，预览已略\]/);
+    expect(preview).not.toContain('文件头部注释');
+  });
+
+  it('bash 的 preview 把 command 挡在预算外，exitCode 与 output 必须可见', async () => {
+    // 真实形状（2026-12-02 排障）：`BashExecutionResult` 的键顺序是
+    // command → description → cwd → exitCode → kind → output。一条带 4 个长路径的
+    // grep，光 `command` 就超过 300 字符预算——不重排时模型看到的只有命令回显，
+    // exitCode 与真正有用的 stdout 一个字节都进不去。
+    const longCommand =
+      'grep -n -B6 -A4 "isSoldCountVisible" ' +
+      [
+        'src/frontend/src/pages/seller/components/node-form/utils/defaultValues.ts',
+        'src/frontend/src/pages/seller/components/nodePayload.ts',
+        'src/frontend/src/pages/seller/components/nodeFormSchema.ts',
+        'src/frontend/src/pages/seller/components/node-form/types.ts',
+        'src/frontend/src/pages/seller/components/node-form/sections/PricingSection.tsx',
+      ].join(' ');
+    expect(longCommand.length).toBeGreaterThan(CODE_RUN_CALL_PREVIEW_CHARS);
+
+    const executeNestedTool = vi.fn(
+      async ({ request }: { request: { toolCallId: string; toolName: string } }) => ({
+        toolCallId: request.toolCallId,
+        toolName: request.toolName,
+        output: {
+          command: longCommand,
+          description: 'front defaults',
+          cwd: '/home/await/project/AILinkMarket',
+          exitCode: 2,
+          kind: 'exit',
+          output: 'defaultValues.ts:60:  isSoldCountVisible: true,',
+          truncated: false,
+        },
+        isError: true,
+        durationMs: 123,
+      }),
+    );
+
+    const result = await handleCodeRunTool(
+      makeCtx({
+        code: "await tools.bash({ command: 'grep ...' }); return 1;",
+        executeNestedTool,
+      }),
+    );
+    const output = readOutput(result);
+    const preview = output.calls?.[0]?.preview ?? '';
+
+    // 决定性信息必须进得去：退出码 + stdout。
+    expect(preview).toContain('"exitCode":2');
+    expect(preview).toContain('isSoldCountVisible: true');
+    // 命令回显必须让位 —— 模型自己知道它传了什么命令。
+    expect(preview).not.toContain('grep -n -B6');
+
+    // 错误消息是模型看到失败细节的**唯一**出口，必须享受同一份重排。
+    // 取原始 error 字符串而不是 `JSON.stringify(output.result)`：后者会把引号
+    // 二次转义成 `\"exitCode\"`，断言看起来失败、实际行为是对的。
+    const failureText = String((output.result as { error?: unknown }).error);
+    expect(failureText).toContain('工具 bash 返回错误');
+    expect(failureText).toContain('"exitCode":2');
+    expect(failureText).toContain('isSoldCountVisible: true');
+  });
+
   it('tools.call(name, params) 与 tools.name(params) 等价', async () => {
     const executed: string[] = [];
     const result = await handleCodeRunTool(
@@ -253,6 +349,100 @@ describe('run_code（PTC）', () => {
 
     expect(output.ok).toBe(false);
     expect(output.result).toMatchObject({ error: expect.stringContaining('timed out') });
+  });
+
+  /**
+   * Bun/JSC 的 `error.message` 只有一句描述，没有行号也没有堆栈。模型拿到它只能
+   * 整段重读自己写的代码去猜——而 `run_code` 通常是一段几十行的编排脚本，猜错一次
+   * 就是整段重跑（2026-12-01 排障现场：`TypeError: undefined is not an object
+   * (evaluating 'JSON.stringify(v).length')`，完全看不出是哪一行）。
+   *
+   * 锁两件事：① 抛错时把栈里的 `run_code.js:LINE:COL` 换算成「模型提交的第几行」
+   * （包装头 `(async () => {` 占 1 行，必须减掉，否则模型按报的行号改会改错行）；
+   * ② 超时这类**宿主**错误不得编造位置——它的栈里没有落在用户代码上的帧。
+   */
+  it('程序抛错时错误里带用户代码位置，宿主错误不编造位置', async () => {
+    const failing = await handleCodeRunTool(
+      makeCtx({
+        code: [
+          'const obj = { ok: 1, missing: undefined };',
+          'let total = 0;',
+          'for (const [, v] of Object.entries(obj)) {',
+          '  total += JSON.stringify(v).length;',
+          '}',
+          'return { total };',
+        ].join('\n'),
+        timeoutMs: 1000,
+        executeNestedTool: makeEchoExecutor([]),
+      }),
+    );
+    const failed = readOutput(failing);
+    expect(failed.ok).toBe(false);
+    expect(failed.failure?.kind).toBe('exception');
+    const errorText = String((failed.result as { error?: unknown }).error);
+    // 抛错的是提交代码的第 4 行（`total += JSON.stringify(v).length;`）。
+    //
+    // 只断言行号，**不断言 message 的措辞**：Bun/JSC 给的是
+    // `undefined is not an object (evaluating 'JSON.stringify(v).length')`，
+    // Node/V8 给的是 `Cannot read properties of undefined (reading 'length')`
+    // ——同一处错误在两种运行时下的文本完全不同，拿它当断言会让用例只在
+    // 其中一边通过（vitest 跑在 Node，生产跑 Bun）。
+    expect(errorText).toContain('第 4 行');
+
+    const timedOut = await handleCodeRunTool(
+      makeCtx({ code: 'while (true) {}', timeoutMs: 50, executeNestedTool: makeEchoExecutor([]) }),
+    );
+    const timedOutError = String((readOutput(timedOut).result as { error?: unknown }).error);
+    expect(timedOutError).toContain('timed out');
+    expect(timedOutError).not.toContain('位置');
+  });
+
+  /**
+   * 预算到点时 `callCount` 已经 +1，而 `settle` 只在子调用**返回后**才 push 记录，
+   * 且宿主侧的调用并不会随沙箱一起取消。不把在途调用补进 `calls`，模型看到的就是
+   * 「总共 1 次 / 明细为空」——它会以为什么都没发生，重试时把 `write` / `bash`
+   * 再做一遍。这里同时锁住「回执快照」：迟到结算不得改写已经返回的结果。
+   */
+  it('超时中止时仍在执行的子调用落成 aborted，totalCalls 与 calls 保持对得上', async () => {
+    let release: (() => void) | undefined;
+    const hanging = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+
+    const result = await handleCodeRunTool(
+      makeCtx({
+        code: "await tools.bash({ command: 'sleep 9' }); return 'done';",
+        timeoutMs: 50,
+        executeNestedTool: async ({
+          request,
+        }: {
+          request: { toolCallId: string; toolName: string };
+        }) => {
+          await hanging;
+          return {
+            toolCallId: request.toolCallId,
+            toolName: request.toolName,
+            output: 'late',
+            isError: false,
+            durationMs: 1,
+          };
+        },
+      }),
+    );
+    const output = readOutput(result);
+
+    expect(output.failure?.kind).toBe('timeout');
+    expect(output.totalCalls).toBe(1);
+    expect(output.calls).toHaveLength(1);
+    expect(output.calls[0]).toMatchObject({ tool: 'bash', status: 'aborted', isError: true });
+    expect(output.calls[0]?.preview).toContain('未结算');
+    expect(output.calls[0]?.preview).toContain('副作用可能已发生');
+
+    // 迟到的结算不得改写已返回的回执（同一份结果不能随时序变化）。
+    release?.();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(output.calls).toHaveLength(1);
+    expect(output.calls[0]?.status).toBe('aborted');
   });
 
   it('await tools 不会挂住（then 陷阱）', async () => {
@@ -923,7 +1113,10 @@ describe('重放时恢复落盘真值', () => {
     const executionContext: SandboxExecutionContext = {
       resumeCompletedSubCalls: [
         {
-          identity: buildSubCallIdentity('read', { value: 'x' }),
+          // 用 `write` 而不是 `read`：`read` 未传 limit 时会被 run_code 注入
+          // 行窗口上限（见「read 行窗口」那组用例），指纹因此与这里手写的不同。
+          // 本用例只验证「指纹命中就还原真值」这条通用机制，不关心具体工具。
+          identity: buildSubCallIdentity('write', { value: 'x' }),
           // 网关从落盘读回后的形状：preview 是给模型看的截断版，full 是真值。
           output: {
             preview: 'head…',
@@ -937,7 +1130,7 @@ describe('重放时恢复落盘真值', () => {
 
     const result = await handleCodeRunTool(
       makeCtx({
-        code: "const r = await tools.read({ value: 'x' }); return r;",
+        code: "const r = await tools.write({ value: 'x' }); return r;",
         executeNestedTool: makeEchoExecutor(executed),
         executionContext,
       }),
@@ -984,5 +1177,145 @@ describe('重放时恢复落盘真值', () => {
     expect(executed).toEqual([]);
     expect(output.result).toEqual({ ok: 'FULL' });
     expect(output.degradedCalls).toBe(0);
+  });
+});
+
+/**
+ * `read` 的行窗口（2026-12 现场：3019 行文档只读了前 2000 行，`tools.write` 写回后
+ * 后 1019 行整段消失）。
+ *
+ * 两个根因缺一不可：
+ *   ① `read` 的默认窗口是 2000 行 —— 那是**模型视图**预算（`tool-output-truncator`
+ *      的口径），而 run_code 的子结果不进上下文（只有 300 字符 preview 回传），
+ *      在这里按 2000 行截断纯属误伤；
+ *   ② `calls[].preview` 只取 `JSON.stringify` 的前 300 字符，而 `content` 排在
+ *      `path` 之后、`truncated` / `totalLines` 之前 —— 截断事实被整个挤出预览，
+ *      模型看到的只是一段「正常开头的正文」，于是以为读全了。
+ */
+describe('run_code 的 read 行窗口', () => {
+  function makeReadExecutor(seen: Array<Record<string, unknown>>) {
+    return vi.fn(
+      async ({
+        request,
+      }: {
+        request: { toolCallId: string; toolName: string; rawInput: unknown };
+      }) => {
+        seen.push(request.rawInput as Record<string, unknown>);
+        return {
+          toolCallId: request.toolCallId,
+          toolName: request.toolName,
+          output: {
+            path: '/w/doc.md',
+            content: 'line',
+            truncated: false,
+            lineStart: 1,
+            lineEnd: 1,
+            totalLines: 1,
+          },
+          isError: false,
+          durationMs: 1,
+        };
+      },
+    );
+  }
+
+  it('未传 limit 时注入 full（整篇读回，含单行不截断）', async () => {
+    const seen: Array<Record<string, unknown>> = [];
+
+    await handleCodeRunTool(
+      makeCtx({
+        code: "await tools.read({ path: '/w/doc.md' }); return 1;",
+        executeNestedTool: makeReadExecutor(seen),
+      }),
+    );
+
+    // 关键：注入的是 `full: true` 而不是一个很大的 limit。
+    // limit 只管行数，单行截断由另一条限制独立控制 —— 「行数全了、某行被切成两半」
+    // 写回去同样是静默损坏。
+    expect(seen[0]).toMatchObject({ path: '/w/doc.md', full: true });
+    expect(seen[0]).not.toHaveProperty('limit');
+  });
+
+  it('显式传 limit 时尊重调用方（不覆盖成整篇读）', async () => {
+    const seen: Array<Record<string, unknown>> = [];
+
+    await handleCodeRunTool(
+      makeCtx({
+        code: "await tools.read({ path: '/w/doc.md', limit: 20 }); return 1;",
+        executeNestedTool: makeReadExecutor(seen),
+      }),
+    );
+
+    expect(seen[0]).toMatchObject({ limit: 20 });
+    expect(seen[0]).not.toHaveProperty('full');
+  });
+
+  it('显式传 full: false 时同样尊重（调用方主动要分页）', async () => {
+    const seen: Array<Record<string, unknown>> = [];
+
+    await handleCodeRunTool(
+      makeCtx({
+        code: "await tools.read({ path: '/w/doc.md', full: false }); return 1;",
+        executeNestedTool: makeReadExecutor(seen),
+      }),
+    );
+
+    expect(seen[0]).toMatchObject({ full: false });
+  });
+
+  it('非 read 子调用不注入 full', async () => {
+    const seen: Array<Record<string, unknown>> = [];
+
+    await handleCodeRunTool(
+      makeCtx({
+        code: "await tools.list({ path: '/w' }); return 1;",
+        executeNestedTool: makeReadExecutor(seen),
+      }),
+    );
+
+    expect(seen[0]).not.toHaveProperty('full');
+  });
+
+  it('read 被截断时把事实前置进 calls[].preview（否则模型看不到 totalLines）', async () => {
+    const longContent = 'x'.repeat(CODE_RUN_CALL_PREVIEW_CHARS * 2);
+    const executeNestedTool = vi.fn(
+      async ({ request }: { request: { toolCallId: string; toolName: string } }) => ({
+        toolCallId: request.toolCallId,
+        toolName: request.toolName,
+        output: {
+          path: '/w/doc.md',
+          content: longContent,
+          truncated: true,
+          lineStart: 1,
+          lineEnd: 2000,
+          totalLines: 3019,
+        },
+        isError: false,
+        durationMs: 1,
+      }),
+    );
+
+    const result = await handleCodeRunTool(
+      makeCtx({ code: "await tools.read({ path: '/w/doc.md' }); return 1;", executeNestedTool }),
+    );
+    const preview = readOutput(result).calls[0]?.preview ?? '';
+
+    expect(preview).toContain('第 1–2000 行');
+    expect(preview).toContain('共 3019 行');
+    expect(preview).toContain('truncated=true');
+    // 警告必须排在正文头部**之前** —— 放到后面会被 300 字符预览裁掉，
+    // 那正是这条缺陷原来的形态（模型完全看不到截断事实）。
+    expect(preview.indexOf('truncated=true')).toBeLessThan(preview.indexOf('xxxx'));
+  });
+
+  it('未截断时预览不带告警（不制造噪声）', async () => {
+    const result = await handleCodeRunTool(
+      makeCtx({
+        code: "await tools.read({ path: '/w/doc.md' }); return 1;",
+        executeNestedTool: makeReadExecutor([]),
+      }),
+    );
+
+    expect(readOutput(result).calls[0]?.preview ?? '').not.toContain('truncated=true');
   });
 });

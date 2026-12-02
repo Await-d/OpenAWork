@@ -177,11 +177,23 @@ export function buildAgentParameters(name: string): ToolParameters | undefined {
             type: 'integer',
             minimum: 1,
             maximum: 500,
-            description: '返回最近多少条消息，默认 20；上限 500。',
+            description: '单页返回多少条消息，默认 20；上限 500。',
           },
           full: {
             type: 'boolean',
             description: 'true 时返回消息完整文本；默认折叠长消息（每条约 600 字符）。',
+          },
+          before: {
+            type: 'integer',
+            minimum: 0,
+            description:
+              '分页：只返回序号小于它的消息（往前翻）。值是输出里 [Message N/M] 的 N，通常传本页第一条的 N；输出头部 Pagination 行会直接给出该值。',
+          },
+          after: {
+            type: 'integer',
+            minimum: 0,
+            description:
+              '分页：只返回序号大于它的消息（往后翻）。值是输出里 [Message N/M] 的 N，通常传本页最后一条的 N；传 0 表示从最早一条开始读。',
           },
         },
         required: ['session_id'],

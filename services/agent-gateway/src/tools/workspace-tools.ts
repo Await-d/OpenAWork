@@ -31,6 +31,11 @@ import { lspManager } from '../lsp/router.js';
 import { WORKSPACE_CORE_IGNORED_DIRS } from '../workspace/workspace-ignored-dirs.js';
 import { getPostWriteDiagnostics, postWriteDiagnosticSchema } from './lsp-tools.js';
 import { pickToolPathInput, readToolPathInput } from './tool-path-aliases.js';
+import {
+  DEFAULT_READ_LINE_LIMIT,
+  MAX_READ_LINE_CHARS,
+  MAX_READ_LINE_LIMIT,
+} from './read-limits.js';
 
 interface WorkspaceTreeNode {
   path: string;
@@ -45,9 +50,7 @@ export const IGNORED_NAMES = WORKSPACE_CORE_IGNORED_DIRS;
 export const MAX_TREE_ENTRIES = 500;
 export const MAX_TREE_DEPTH = 4;
 export const MAX_FILE_BYTES = 2 * 1024 * 1024;
-const DEFAULT_READ_LINE_LIMIT = 2000;
-const MAX_READ_LINE_LIMIT = 2000;
-const MAX_READ_LINE_CHARS = 2000;
+// 行窗口的三个数字来自 `read-limits.ts`（模型可见 schema 与 run_code 注入值共用同一份）。
 const READ_LINE_TRUNCATION_NOTICE = '...[line truncated]';
 export const MAX_GLOB_MATCHES = 100;
 const MAX_SEARCH_FILE_BYTES = 512 * 1024;
@@ -97,6 +100,9 @@ const workspaceReadFileInputSchema = z
     file_path: optionalWorkspacePathSchema,
     offset: z.number().int().min(1).optional(),
     limit: z.number().int().min(1).max(MAX_READ_LINE_LIMIT).optional(),
+    // 「整篇读回」语义：同时关掉行数窗口与单行截断。读后要写回时必须用它，
+    // 靠加大 limit 做不到（单行截断由 MAX_READ_LINE_CHARS 独立控制）。
+    full: z.boolean().optional(),
   })
   .superRefine((value, context) => {
     if (!readToolPathInput(value)) {
@@ -830,7 +836,7 @@ export async function executeListTool(
 export function applyLineWindow(
   rawContent: string,
   byteLimitReached: boolean,
-  input: { offset?: number; limit?: number },
+  input: { offset?: number; limit?: number; full?: boolean },
 ): {
   content: string;
   truncated: boolean;
@@ -841,12 +847,16 @@ export function applyLineWindow(
 } {
   const lines = rawContent.split(/\r?\n/);
   const totalLines = lines.length;
-  const offset = input.offset ?? 1;
-  const limit = input.limit ?? DEFAULT_READ_LINE_LIMIT;
+  // `full` = 「整篇读回」：优先于 offset / limit，**并同时关掉单行截断**。
+  // 只关行数不关单行，得到的是「行数全了、但某一行被切成两半」—— 调用方
+  // （run_code）拿到它写回，文件看起来完整而实际已损坏，比整段缺失更难发现。
+  const full = input.full === true;
+  const offset = full ? 1 : (input.offset ?? 1);
+  const limit = full ? totalLines : (input.limit ?? DEFAULT_READ_LINE_LIMIT);
   const sliceStart = Math.max(0, offset - 1);
   const sliceEnd = Math.min(totalLines, sliceStart + limit);
   const selected = lines.slice(sliceStart, sliceEnd).map((line) => {
-    if (line.length <= MAX_READ_LINE_CHARS) {
+    if (full || line.length <= MAX_READ_LINE_CHARS) {
       return line;
     }
     return line.slice(0, MAX_READ_LINE_CHARS) + READ_LINE_TRUNCATION_NOTICE;
@@ -899,8 +909,7 @@ async function readWorkspaceFileWithWindow(
 
 export const readTool: ToolDefinition<typeof readInputSchema, typeof readOutputSchema> = {
   name: 'read',
-  description:
-    '从工作区读取 UTF-8 文本文件（或列出目录）。支持 offset（1-基起始行号）与 limit（最多行数，默认 2000）以分页读取大文件；超过 2000 字符的行会被截断。需要先检视目录再选文件时，请先调 list。',
+  description: `从工作区读取 UTF-8 文本文件（或列出目录）。支持 offset（1-基起始行号）与 limit（最多行数，默认 ${DEFAULT_READ_LINE_LIMIT}）以分页读取大文件；超过 ${MAX_READ_LINE_CHARS} 字符的行会被截断。**要整篇读回（尤其是读完还要写回）请传 \`full: true\` —— 它同时关掉行数窗口与单行截断，靠加大 limit 做不到。结果必须看 \`truncated\` / \`lineEnd\` / \`totalLines\`：truncated 为 true 时 content 不是全文，直接写回会丢掉其余内容。** 需要先检视目录再选文件时，请先调 list。`,
   inputSchema: readInputSchema,
   outputSchema: readOutputSchema,
   timeout: 10000,
@@ -909,13 +918,70 @@ export const readTool: ToolDefinition<typeof readInputSchema, typeof readOutputS
   },
 };
 
+/**
+ * `read` 目标不存在时，错误消息里最多列多少个同目录条目。
+ *
+ * 20 是「足够让模型认出自己写错哪个词」与「不把错误消息本身变成一屏文件列表」
+ * 之间的取舍：真实目录动辄几百个文件，全列出来只会把关键信息（目标路径）挤出视野。
+ */
+const MAX_MISSING_READ_TARGET_LISTING = 20;
+
+/**
+ * `read` 目标不存在时的错误消息：**必须给出同目录的实际条目**。
+ *
+ * 裸 `ENOENT: no such file or directory, stat '<path>'` 对模型没有可操作性 ——
+ * 它只能原样重试，或凭猜测再写一个路径。现场（2026-12-02 排障）：模型把
+ * `pages/seller/nodePayload.ts` 写成 `pages/seller/components/nodePayload.ts`，
+ * 一个目录名之差，错误消息里却没有任何线索可以让它自纠。
+ *
+ * 复用 `readDirectoryListing` 而不是自己 `readdir`：ignore 规则、排序、目录标记
+ * （`dir` / `file` 前缀）都已在那一处收口。各写一份迟早会出现「read 一个目录看不
+ * 到某个文件、错误提示却把它列出来」这种自相矛盾。
+ *
+ * 列目录失败（父目录也不存在 / 权限不足）时退回一句无候选的说明，**不得**让
+ * 这个辅助函数自己抛错盖掉原始的「文件不存在」语义。
+ */
+async function buildMissingReadTargetMessage(safePath: string): Promise<string> {
+  const parent = dirname(safePath);
+  const listing = await readDirectoryListing(parent).catch(() => null);
+  if (listing === null) {
+    return [
+      `文件不存在：${safePath}`,
+      '（其上级目录也不存在或不可读。）',
+      '请先用 glob 或 grep 确认实际路径，再调用 read。',
+    ].join('');
+  }
+  const entries = listing.length === 0 ? [] : listing.split('\n');
+  const shown = entries.slice(0, MAX_MISSING_READ_TARGET_LISTING);
+  const rest = entries.length - shown.length;
+  const suffix =
+    shown.length === 0
+      ? `同目录（${parent}）下没有可读文件。`
+      : [`同目录（${parent}）下有：`, ...shown, ...(rest > 0 ? [`…另有 ${rest} 项`] : [])].join(
+          '\n',
+        );
+  return [
+    `文件不存在：${safePath}`,
+    suffix,
+    '请按上面的实际条目改正路径，或用 glob / grep 定位目标文件。',
+  ].join('\n');
+}
+
 export async function executeReadTool(
   input: z.infer<typeof readInputSchema>,
   sessionId?: string,
 ): Promise<z.infer<typeof readOutputSchema>> {
   const safePath = assertAccessibleWorkspacePath(pickPathInput(input), 'file', sessionId);
   await ensureIgnoreRulesLoadedForPath(safePath);
-  const stat = await fsp.stat(safePath);
+  const stat = await fsp.stat(safePath).catch(async (error: unknown) => {
+    const code = (error as NodeJS.ErrnoException).code;
+    // `ENOTDIR` 与 `ENOENT` 对调用方是同一件事：目标不存在（路径中间某一级是
+    // 文件时 Node 报 ENOTDIR）。两者都走「给出同目录实际条目」的同一份消息。
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
+      throw new Error(await buildMissingReadTargetMessage(safePath));
+    }
+    throw error;
+  });
   if (stat.isDirectory()) {
     const listing = await readDirectoryListing(safePath);
     const window = applyLineWindow(listing, false, input);

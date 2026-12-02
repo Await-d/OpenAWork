@@ -18,6 +18,7 @@ import { parseSessionMetadataJson } from '../session/session-workspace-metadata.
 import { getChannelActorPolicy } from '../channels/channel-actor-scope.js';
 import type { ChannelPermissions } from '../channels/types.js';
 import { isPathWithinSkillResources } from './skill-resource-roots.js';
+import { evaluateOutsidePathAccess } from './workspace-path-tiers.js';
 import {
   assertWorkspacePathSupportedByCurrentHost,
   isPathWithinRoot,
@@ -125,6 +126,16 @@ function resolveImplicitChannelWorkspaceBoundary(sessionId: string): string | nu
   }
   const metadata = parseSessionMetadataJson(row.metadata_json);
   return metadata['source'] === 'channel' ? resolveUnboundSessionWorkspaceFallback() : null;
+}
+
+/**
+ * 是否为渠道（IM）来源的会话。
+ *
+ * 分级放行对渠道会话关闭（见 `validateSessionWorkspacePath`），因此「可写位置」
+ * 文案也必须同步排除它们 —— 文案里写一个实际会被拒的目录，模型会照着重试。
+ */
+export function isChannelSourcedSession(sessionId: string): boolean {
+  return resolveImplicitChannelWorkspaceBoundary(sessionId) !== null;
 }
 
 export function getSessionWorkspaceResolution(
@@ -518,9 +529,9 @@ export function validateSessionWorkspacePath(input: {
 
   // 未绑定的渠道会话用默认工作目录作隐式边界（见 resolveImplicitChannelWorkspaceBoundary），
   // 让「会话工作区之外」这一层（含 ACL 放宽）真正参与判定。
-  const workingDirectory =
-    getSessionWorkingDirectory(input.sessionId) ??
-    resolveImplicitChannelWorkspaceBoundary(input.sessionId);
+  // 顺带拿到「是否渠道来源」：分级放行要按它排除渠道会话（见下方注释）。
+  const implicitChannelBoundary = resolveImplicitChannelWorkspaceBoundary(input.sessionId);
+  const workingDirectory = getSessionWorkingDirectory(input.sessionId) ?? implicitChannelBoundary;
   if (workingDirectory && !isPathWithinRoot(safePath, workingDirectory)) {
     // Read-only tools may reach app-owned skill assets; the forbidden-path
     // (host/global-root) failure above is never bypassed by this allowance.
@@ -532,12 +543,37 @@ export function validateSessionWorkspacePath(input: {
       };
     }
     // 渠道成员 ACL 可以显式放宽「会话工作区之外」的读或写（默认不放宽）。
+    const access = input.access ?? 'write';
     if (
       isAllowedByChannelPathPermissions({
-        access: input.access ?? 'write',
+        access,
         safePath,
         sessionId: input.sessionId,
       })
+    ) {
+      return {
+        ok: true,
+        safePath,
+        workingDirectory,
+      };
+    }
+    // 沙盒式分级放行（工作区之外这一层的低风险位置）。
+    //
+    // 与上面的渠道 ACL 是**独立**的两条放宽来源：渠道 ACL 表达「这个成员被授予了
+    // 多大范围」，本档表达「这些位置本身低风险，对所有人默认开放」。放在 ACL 之后
+    // 而不是之前——ACL 命中时不必再付 realpath 的开销。
+    //
+    // **渠道会话一律不走这一档**：渠道是外部输入源，发消息的人未必是这台机器的
+    // 所有者。放行 `/tmp` 之后，一条 IM 消息就能让 bot 把 `/tmp` 下别的进程的
+    // 临时文件读出来（`readChannelMedia` → `PluginSendImage` / `PluginSendFile`）
+    // 再发到群里——那是把「本机用户的便利」错发给了外部。渠道要读工作区外，
+    // 仍走 `permissions.readablePathPrefixes` 这类**显式授权**。
+    //
+    // 只在越界路径上执行：会话工作区内的常规调用不走这里，因此一次
+    // `read` / `write` 的权限判定仍然是零 IO 的。
+    if (
+      implicitChannelBoundary === null &&
+      evaluateOutsidePathAccess({ safePath, access }).allowed
     ) {
       return {
         ok: true,

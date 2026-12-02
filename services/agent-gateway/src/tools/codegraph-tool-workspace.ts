@@ -5,7 +5,7 @@ import { resolveGatewayCodegraphDatabasePath } from '../infra/storage-paths.js';
 import { getSessionWorkingDirectory } from '../workspace/workspace-safety.js';
 import { isPathWithinRoot } from '../workspace/workspace-paths.js';
 import type { boundedDegradedOutputSchema } from './codegraph-tool-schemas.js';
-import { readCodegraphStaleFiles } from './codegraph-tool-staleness.js';
+import { readCodegraphStaleSnapshot } from './codegraph-tool-staleness.js';
 
 export function resolveCodegraphCachePath(): string {
   return resolveGatewayCodegraphDatabasePath();
@@ -21,6 +21,7 @@ export function buildDefinitionFallback(
     freshness: {
       status: 'unknown',
       staleFiles: [],
+      staleFileCount: 0,
     },
     degradedReason:
       'codegraph 工具必须经 gateway tool sandbox 执行，直接 registry execution 无 session active workspace。',
@@ -72,8 +73,8 @@ export async function buildDegradedOutput(input: {
     });
   }
 
-  const staleFiles = await readCodegraphStaleFiles(workspaceRoot);
-  const relativeStaleFiles = staleFiles.map((file) =>
+  const staleSnapshot = await readCodegraphStaleSnapshot(workspaceRoot);
+  const relativeStaleFiles = staleSnapshot.files.map((file) =>
     relative(workspaceRoot, file).replaceAll(sep, '/'),
   );
   return {
@@ -81,8 +82,9 @@ export async function buildDegradedOutput(input: {
     workspaceRoot,
     cachePath: resolveCodegraphCachePath(),
     freshness: {
-      status: relativeStaleFiles.length > 0 ? 'stale' : 'not_indexed',
+      status: staleSnapshot.totalCount > 0 ? 'stale' : 'not_indexed',
       staleFiles: relativeStaleFiles,
+      staleFileCount: staleSnapshot.totalCount,
     },
     degradedReason:
       input.reason ?? 'codegraph 核心索引/查询服务尚未加载；当前工具只提供边界校验和降级状态。',

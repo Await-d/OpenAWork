@@ -1,5 +1,5 @@
 import type { ToolParameters } from './tool-parameter-schema.js';
-import { AST_GREP_LANGUAGES } from '../ast-grep-tools.js';
+import { AST_GREP_LANGUAGES, AST_GREP_LANGUAGE_DESCRIPTION } from '../ast-grep-tools.js';
 
 export function buildCodeIntelParameters(name: string): ToolParameters | undefined {
   switch (name) {
@@ -228,7 +228,11 @@ export function buildCodeIntelParameters(name: string): ToolParameters | undefin
         type: 'object',
         properties: {
           pattern: { type: 'string' },
-          lang: { type: 'string', enum: [...AST_GREP_LANGUAGES] },
+          lang: {
+            type: 'string',
+            enum: [...AST_GREP_LANGUAGES],
+            description: AST_GREP_LANGUAGE_DESCRIPTION,
+          },
           paths: { type: 'array', items: { type: 'string' } },
           globs: { type: 'array', items: { type: 'string' } },
           context: { type: 'integer', minimum: 0, maximum: 20 },
@@ -242,7 +246,11 @@ export function buildCodeIntelParameters(name: string): ToolParameters | undefin
         properties: {
           pattern: { type: 'string' },
           rewrite: { type: 'string' },
-          lang: { type: 'string', enum: [...AST_GREP_LANGUAGES] },
+          lang: {
+            type: 'string',
+            enum: [...AST_GREP_LANGUAGES],
+            description: AST_GREP_LANGUAGE_DESCRIPTION,
+          },
           paths: { type: 'array', items: { type: 'string' } },
           globs: { type: 'array', items: { type: 'string' } },
           dryRun: { type: 'boolean' },
