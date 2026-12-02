@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { migrateMessageLimits } from './message-limits-migration.js';
+import { migrateSessionAutoDeleteSettings } from './session-auto-delete-migration.js';
 import { migrateDispatches } from './dispatch-migration.js';
 import { createRequire } from 'node:module';
 import { dirname, parse, resolve } from 'node:path';
@@ -123,6 +124,13 @@ function createDatabase(dbPath: string): GatewayDatabase {
   const effectiveAutoCheckpointPages =
     Number.isFinite(autoCheckpointPages) && autoCheckpointPages >= 0 ? autoCheckpointPages : 4096;
   database.exec(`PRAGMA wal_autocheckpoint=${effectiveAutoCheckpointPages}`);
+  // WAL 文件在 checkpoint 后**不会自动缩小**：SQLite 默认 `journal_size_limit=-1`，
+  // 只是复用、从不截断。实测一次启动期 VACUUM（整库重写 8GB）把 WAL 顶到 7.96GB，
+  // checkpoint 之后那 8GB 全是空洞却一直占着盘——「VACUUM 省下 9.8GB」被它吃掉 8GB，
+  // 磁盘可用空间几乎没变（现场：主库 17.7GB→7.9GB，WAL 0.04GB→7.96GB）。
+  // 限制到 64MB：日常流式写入的 WAL 峰值远低于此，而 checkpoint 完成后的超出部分
+  // 会被截断，磁盘占用不再被「历史最大 WAL」永久抬高。
+  database.exec('PRAGMA journal_size_limit=67108864');
   database.exec('PRAGMA foreign_keys=ON');
   return database;
 }
@@ -132,6 +140,16 @@ let dbClosed = false;
 let sqliteTransactionDepth = 0;
 
 export let db = createDatabase(currentDbPath);
+
+/**
+ * 当前生效的 SQLite 文件路径。
+ *
+ * 启动期维护（`db-maintenance.ts`）要用它判断 VACUUM 的磁盘余量；
+ * 迁移后路径会变，因此必须是读取函数而不是常量。
+ */
+export function getCurrentDbPath(): string {
+  return currentDbPath;
+}
 
 /**
  * Prepared statement 缓存（按 db 实例隔离）。
@@ -287,6 +305,18 @@ export async function closeDb(): Promise<void> {
 }
 
 /**
+ * 连接是否已关闭。
+ *
+ * 给「关闭流程中晚到的写入」用：`onClose` 拆完子系统后会 `closeDb()`，而某些收尾是
+ * 异步回调（典型是终端进程退出 500ms 后才触发的 `markTerminalExited`）。那些写入
+ * 必然抛 `Cannot use a closed database`，若发生在事件监听里就是 uncaughtException，
+ * 会把一次干净停服变成失败退出码。调用方据此跳过落库、只做内存收尾。
+ */
+export function isDbClosed(): boolean {
+  return dbClosed;
+}
+
+/**
  * 把老库的三列版 `idx_session_run_events_request_seq` 收敛成四列版（末尾补 `id`）。
  *
  * 为什么不能只改那条 `CREATE INDEX IF NOT EXISTS`：同名索引已存在时它是 **no-op**，
@@ -314,6 +344,7 @@ function migrateSessionRunEventRequestSeqIndex(): void {
 
 export async function migrate(): Promise<void> {
   migrateMessageLimits(db);
+  migrateSessionAutoDeleteSettings(db);
   // 清理记录必须独立于 sessions 的级联，在会话删除提交后继续存在。
   db.exec(`
     CREATE TABLE IF NOT EXISTS session_deletion_cleanup (
@@ -343,6 +374,10 @@ export async function migrate(): Promise<void> {
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     )
   `);
+
+  // 两步验证（TOTP）：users 增列 + login_challenges 表。紧跟 users 建表之后，
+  // 因为 `login_challenges.user_id` 有指向 users 的外键。
+  migrateTwoFactorAuth();
 
   migrateDispatches(db);
 
@@ -730,6 +765,23 @@ export async function migrate(): Promise<void> {
   );
   // User-defined display name for terminal tabs (rename feature).
   ensureColumn('session_terminals', 'name', 'TEXT');
+  /**
+   * 用户固定（pin）终端的时间戳 —— NULL 表示未固定。
+   *
+   * 用时间戳而不是布尔：既表达「固定了」又提供**稳定的并列次序**（同一次点击
+   * 批量固定时，先后顺序仍可复现）。列表查询直接 `ORDER BY pinned_at_ms DESC`，
+   * 而 SQLite 在 DESC 里把 NULL 排在最后，因此固定项天然置顶、其余按原有
+   * `started_at_ms DESC` 排。
+   *
+   * **为什么必须在 SQL 里排**：列表接口有取数上限（`limit`，前端固定传 50），
+   * 只在前端排序会让一个「很老但被固定」的终端被挤出那一页而彻底消失 ——
+   * 固定就失去了意义。
+   */
+  ensureColumn('session_terminals', 'pinned_at_ms', 'INTEGER');
+  // 覆盖「固定项置顶 + 组内按启动时间」的列表排序，避免临时 B-tree。
+  db.exec(
+    'CREATE INDEX IF NOT EXISTS idx_session_terminals_session_user_pinned ON session_terminals(session_id, user_id, pinned_at_ms DESC, started_at_ms DESC)',
+  );
 
   db.exec(`
     CREATE TABLE IF NOT EXISTS session_snapshots (
@@ -1018,6 +1070,9 @@ export async function migrate(): Promise<void> {
   ensureColumn('permission_requests', 'request_payload_json', 'TEXT');
   ensureColumn('permission_requests', 'expires_at', 'INTEGER');
   ensureColumn('permission_requests', 'always_json', 'TEXT');
+  // 待执行内容的原文预览（`run_code` / PTC）。与 `scope` 分开：scope 是权限匹配键，
+  // 只有 120 字符，拿来当展示文本会让审批人读不到要批准的代码。
+  ensureColumn('permission_requests', 'code_preview', 'TEXT');
   db.exec(
     'CREATE INDEX IF NOT EXISTS idx_permission_requests_session_status_created ON permission_requests(session_id, status, created_at)',
   );
@@ -1719,6 +1774,10 @@ export async function migrate(): Promise<void> {
   ensureColumn('sessions', 'pr_number', 'INTEGER');
   ensureColumn('sessions', 'pr_url', 'TEXT');
   ensureColumn('sessions', 'pr_repository', 'TEXT');
+  // 最近一轮的**结果**（completed / cancelled / error），与运行态 `state_status` 正交：
+  // state_status 只表达「此刻在不在跑」，失败后它会回落到 idle，列表上就看不出「上一轮炸了」。
+  // NULL = 没有终态结果可报（新建会话 / 正在跑 / 暂停中）。
+  ensureColumn('sessions', 'last_turn_status', 'TEXT');
   ensureColumn('sessions', 'revert', 'TEXT DEFAULT NULL');
   ensureColumn('sessions', 'permission', 'TEXT DEFAULT NULL');
 
@@ -2748,6 +2807,49 @@ function ensureColumn(table: string, column: string, definition: string): void {
   if (!exists) {
     db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
   }
+}
+
+/**
+ * 两步验证（TOTP）的表结构。
+ *
+ * 全部走 `ensureColumn` 增列，**不重建 `users` 表**：那是唯一承载登录凭据的表，
+ * 本仓历史上已有多次「重建表 + `IF NOT EXISTS` 幂等重入」把数据搬丢的事故，
+ * 这里没有理由再冒一次同样的风险。
+ *
+ * `login_challenges.expires_at` 刻意用 **epoch 秒 INTEGER** 而不是 TEXT：
+ * `refresh_tokens` 用 ISO 文本配合 `expires_at > datetime('now')` 做字符串比较，
+ * 而 ISO 里的 `T`（0x54）恒大于 SQLite `datetime()` 的空格（0x20），于是同一
+ * 自然日内「已过期」永远判不出来 —— 有效期被悄悄四舍五入成「天」。对 7 天有效
+ * 的 refresh token 只是精度损失，对寿命只有 5 分钟的登录挑战则是**过期令牌仍然
+ * 可用**，直接变成安全缺陷。数字比较不留这个坑。
+ */
+function migrateTwoFactorAuth(): void {
+  ensureColumn('users', 'totp_secret', 'TEXT');
+  ensureColumn('users', 'totp_enabled', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn('users', 'totp_confirmed_at', 'TEXT');
+  ensureColumn('users', 'totp_last_used_step', 'INTEGER');
+  ensureColumn('users', 'totp_recovery_codes', 'TEXT');
+  // 远程访问强制两步验证。默认 **1**：本仓最常见的部署形态是 Docker 托管前端
+  // 并由内网 IP 访问，此时单密码就是唯一防线。默认开启意味着升级后第一次远程
+  // 登录会被引导去绑定（见 auth.ts 的 `twoFactorSetupRequired` 分支）——那是
+  // 策略意图，不是把用户挡在门外：绑定流程就在登录页内完成。
+  ensureColumn('users', 'require_totp_for_remote', 'INTEGER NOT NULL DEFAULT 1');
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS login_challenges (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      token_hash TEXT NOT NULL UNIQUE,
+      purpose TEXT NOT NULL,
+      expires_at INTEGER NOT NULL,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_login_challenges_user
+      ON login_challenges(user_id, purpose);
+    CREATE INDEX IF NOT EXISTS idx_login_challenges_expires
+      ON login_challenges(expires_at);
+  `);
 }
 
 interface MemoryGovernanceBackfillRow {
