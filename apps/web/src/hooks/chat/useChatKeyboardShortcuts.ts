@@ -21,6 +21,12 @@ export interface ChatKeyboardShortcutHandlers {
  * Global keyboard shortcut handler for the chat page.
  * Registers shortcuts that work regardless of focus state.
  *
+ * **终端作用域整片放行**（`isWithinTerminalScope`，见 `utils/terminal-scope.ts`）：
+ * 焦点落在终端面板内任意元素上时，除 `Ctrl+``（切换终端面板，VS Code 同款）之外的
+ * 全部快捷键都不接管，按键归终端子系统（xterm 按键矩阵 / 终端右键菜单自己的键盘
+ * 导航）。判据必须放在所有分支之前 —— 面板内的非输入焦点（tab 标签 / 关闭按钮 /
+ * portal 到 body 的终端右键菜单）不会被 `isInput` 命中，逐条判断必然漏。
+ *
  * Shortcuts:
  * - Cmd+K / Ctrl+K: Command palette
  * - Cmd+F / Ctrl+F: Search in conversation
@@ -51,27 +57,41 @@ export function useChatKeyboardShortcuts(
         target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable;
 
       const mod = e.metaKey || e.ctrlKey;
-
-      // Cmd+K — always works, even in inputs
-      if (mod && e.key === 'k') {
-        // 终端面板内放行：Ctrl/⌘+K 是 xterm 的 clear-buffer。
-        if (isWithinTerminalScope(e.target)) return;
-        e.preventDefault();
-        handlers.onCommandPalette?.();
-        return;
-      }
+      // 终端作用域是**整片**放行，不是逐条判：作用域内的按键归终端子系统管
+      // （xterm 的按键矩阵 / 终端右键菜单自己的键盘导航）。
+      const inTerminalScope = isWithinTerminalScope(e.target);
 
       // Ctrl+` — 切换终端面板。终端面板内也要生效（VS Code 同款）：xterm 的隐藏
       // textarea 会让通用 `isInput` 判定把这条全局快捷键挡掉，且 xterm 不理会
       // `defaultPrevented`（仍会把按键送去 pty），所以在捕获阶段显式接管
       // （preventDefault + stopPropagation），只在终端作用域内放开 `isInput` 限制。
       if (mod && e.key === '`') {
-        if (!isInput || isWithinTerminalScope(e.target)) {
+        if (!isInput || inTerminalScope) {
           e.preventDefault();
           e.stopPropagation();
           handlers.onToggleTerminalPanel?.();
           return;
         }
+      }
+
+      /**
+       * 终端作用域内的其余快捷键一律放行。
+       *
+       * 判据必须在这里（`isInput` 之前）而不是逐条分支里：`isInput` 只认
+       * INPUT / TEXTAREA / contenteditable，而终端面板里还有**大量非输入焦点** ——
+       * tab 条上的标签 / 关闭按钮、pane 边框、以及 portal 到 body 的终端右键菜单。
+       * 旧实现只给 `Ctrl+K` 单独判了一次作用域，其余分支全部只看 `isInput`，于是
+       * 焦点在 tab 按钮或右键菜单上时按 `Ctrl+F` / `Ctrl+B` / `Ctrl+N` 会直接命中
+       * 页面级动作（搜索浮层 / 侧栏开合 / 新建会话）——用户观感就是「终端里的
+       * 快捷键把整个会话切走了」。
+       */
+      if (inTerminalScope) return;
+
+      // Cmd+K — always works, even in inputs
+      if (mod && e.key === 'k') {
+        e.preventDefault();
+        handlers.onCommandPalette?.();
+        return;
       }
 
       // Skip other shortcuts when in input fields

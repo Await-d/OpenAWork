@@ -303,4 +303,62 @@ describe('workspace state bootstrap', () => {
     expect(settingsMocks.getWorkspaceState).toHaveBeenCalledTimes(1);
     expect(settingsMocks.putWorkspaceState).toHaveBeenCalledTimes(1);
   });
+
+  it('推送的工作台快照不携带置顶与会话面板开关（每端现场不跨端覆盖）', async () => {
+    settingsMocks.getWorkspaceState.mockResolvedValue({ state: null, updatedAt: null });
+
+    const { sync, ui } = await loadHarness();
+    act(() => {
+      ui.useUIStateStore.getState().togglePinSession('session-keep');
+      ui.useUIStateStore.getState().setReviewPanelOpened(true);
+    });
+    renderHook(() => sync.useWorkspaceStateSyncBootstrap(true));
+
+    await waitFor(() => expect(settingsMocks.putWorkspaceState).toHaveBeenCalledTimes(1));
+    const payload = settingsMocks.putWorkspaceState.mock.calls[0]?.[1] as {
+      uiState: Record<string, unknown>;
+    };
+    // 置顶走显示偏好通道、面板开关是本端意图：都不能进整包 LWW 快照，
+    // 否则另一端的任意一次 UI 变化就会把它们覆盖成旧值。
+    expect(payload.uiState).not.toHaveProperty('pinnedSessions');
+    expect(payload.uiState).not.toHaveProperty('reviewPanelOpened');
+    // 其余现场字段照旧同步（不是把整份快照清空）。
+    expect(payload.uiState).toHaveProperty('browserPreviewUrlByWorkspace');
+  });
+
+  it('回灌历史快照时不得覆盖本端的置顶与会话面板开关', async () => {
+    // 服务端记录是逐版本累积的：旧快照里仍然带着这两个键。
+    settingsMocks.getWorkspaceState.mockResolvedValue({
+      state: {
+        version: 1,
+        uiStateVersion: 29,
+        uiState: {
+          browserPreviewUrlByWorkspace: { [WORKSPACE]: 'http://localhost:5173' },
+          pinnedSessions: ['session-from-old-snapshot'],
+          reviewPanelOpened: true,
+        },
+        bookmarks: [],
+        browserTabsByWorkspace: {},
+      },
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    });
+
+    const { sync, ui } = await loadHarness();
+    act(() => {
+      ui.useUIStateStore.getState().togglePinSession('session-local');
+      ui.useUIStateStore.getState().setReviewPanelOpened(false);
+    });
+
+    renderHook(() => sync.useWorkspaceStateSyncBootstrap(true));
+
+    // 现场字段（预览地址）照常回灌。
+    await waitFor(() =>
+      expect(ui.useUIStateStore.getState().browserPreviewUrlByWorkspace[WORKSPACE]).toBe(
+        'http://localhost:5173',
+      ),
+    );
+    // 置顶 / 面板开关保留本端值，不被历史快照回滚。
+    expect(ui.useUIStateStore.getState().pinnedSessions).toEqual(['session-local']);
+    expect(ui.useUIStateStore.getState().reviewPanelOpened).toBe(false);
+  });
 });

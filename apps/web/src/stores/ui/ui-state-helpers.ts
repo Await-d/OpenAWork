@@ -245,6 +245,27 @@ export function normalizeTerminalPanelOpenedBySession(value: unknown): Record<st
 }
 
 /**
+ * 快捷终端「上次激活的 tab」按会话分桶的载入期校验。
+ *
+ * 值语义：`string` = 用户在该会话里显式点选的终端 id；键缺失 = 没有选择
+ * （渲染期回落到「最新那个」）。因此**不存 `null`**——写 null 与删键等价，
+ * 前者只会让持久化膨胀（与 `setTerminalLayoutForSession` 同口径）。
+ *
+ * 非字符串条目整条丢弃：该会话回落自动选择，不影响其它会话。
+ */
+export function normalizeTerminalActiveIdBySession(value: unknown): Record<string, string> {
+  if (!isPlainRecord(value)) return {};
+
+  const next: Record<string, string> = {};
+  for (const [key, entry] of Object.entries(value)) {
+    if (typeof entry === 'string' && entry.trim().length > 0) {
+      next[key] = entry;
+    }
+  }
+  return next;
+}
+
+/**
  * 终端布局载入期结构校验的三道硬限制。
  *
  * localStorage 是用户可写介质，持久化数据可能被手工篡改成**深递归炸弹**或超大对象；

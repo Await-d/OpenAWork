@@ -157,12 +157,49 @@ function applyBrowserTabsByWorkspace(
   }
 }
 
+/**
+ * 「每端现场」字段：不参与跨端快照。
+ *
+ * 这份快照是**整包 LWW**（谁最后推谁赢），而下面两类字段的语义不是「现场」：
+ *
+ * - `pinnedSessions` 是**用户意图**（我要一直看到这几条会话）。放进整包快照后，
+ *   另一端的任意一次 UI 变化（切 tab、拖面板宽度、点开文件）都会把整包推上去，
+ *   连带把这一端刚置顶的会话覆盖成旧值 —— 现场表现就是「在桌面端置顶，Web 端
+ *   加载 / 操作一次之后置顶没了」。它改走显示偏好通道
+ *   （`stores/settings/display-preferences-sync.ts`，字段级、只在置顶变化时推送）。
+ * - `reviewPanelOpened` 是**这一端**的现场（一端并排看面板、另一端全屏看对话都是
+ *   合理的）。跨端覆盖会让用户觉得「面板自己关掉了」，在窄视口下还会叠加成
+ *   「点了也打不开」。
+ *
+ * 两者仍留在本端 localStorage（`uiState` 的 partialize 照旧保留，刷新后生效），
+ * 只是不再出现在 `/settings/workspace-state` 的读写两侧：
+ * - 写侧（`buildSnapshot`）：不推送，避免被另一端覆盖；
+ * - 读侧（`applySnapshot`）：回灌前剔除，避免**历史快照**里的旧值覆盖本端当前值
+ *   （服务端记录是逐版本累积的，旧快照里一定带着这两个键）。
+ *
+ * 回灌走的是 `applyPersistedUiStateSnapshot` → 整体替换 localStorage + rehydrate，
+ * 而 `merge` 是 `{...currentState, ...persistedState}`：剔除后 persistedState 里没有
+ * 这两个键，当前内存值原样保留，正是我们要的语义。
+ */
+const PER_DEVICE_UI_STATE_KEYS = ['pinnedSessions', 'reviewPanelOpened'] as const;
+
+function stripPerDeviceUiState(state: Record<string, unknown>): Record<string, unknown> {
+  let next = state;
+  for (const key of PER_DEVICE_UI_STATE_KEYS) {
+    if (!(key in next)) continue;
+    // 只在实际命中的那一支才复制，避免每次快照都白拷一份大对象。
+    if (next === state) next = { ...state };
+    delete next[key];
+  }
+  return next;
+}
+
 function buildSnapshot(): SettingsWorkspaceStatePayload {
   const { state, version } = readPersistedUiStateSnapshot();
   return {
     version: SNAPSHOT_VERSION,
     uiStateVersion: version,
-    uiState: state,
+    uiState: stripPerDeviceUiState(state),
     bookmarks: loadBookmarks(),
     browserTabsByWorkspace: collectBrowserTabsByWorkspace(),
   };
@@ -173,7 +210,10 @@ async function applySnapshot(payload: SettingsWorkspaceStatePayload): Promise<vo
   try {
     saveBookmarks(payload.bookmarks);
     applyBrowserTabsByWorkspace(payload.browserTabsByWorkspace);
-    await applyPersistedUiStateSnapshot(payload.uiState, payload.uiStateVersion);
+    await applyPersistedUiStateSnapshot(
+      stripPerDeviceUiState(payload.uiState),
+      payload.uiStateVersion,
+    );
   } finally {
     applyingRemote = false;
   }

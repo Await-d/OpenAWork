@@ -4,6 +4,7 @@ import { EMPTY_READ_IDENTITY, type WorkspaceReadIdentity } from '../../stores/ui
 import {
   buildPreviewReadAttempts,
   isCrossHostPathError,
+  resolvePreviewBoundaryRoot,
   runWithReadIdentityFallback,
 } from './preview-read-identity.js';
 
@@ -25,6 +26,47 @@ describe('isCrossHostPathError', () => {
     expect(isCrossHostPathError(new HttpError('目标文件不存在。', 404))).toBe(false);
     expect(isCrossHostPathError(new Error('读取超时'))).toBe(false);
     expect(isCrossHostPathError('非 Error 值')).toBe(false);
+  });
+});
+
+describe('resolvePreviewBoundaryRoot', () => {
+  it('调用方给了根就用它，忽略身份里的根', () => {
+    expect(resolvePreviewBoundaryRoot('/work', identity({ workspaceRoot: '/default' }))).toBe(
+      '/work',
+    );
+  });
+
+  it('调用方没给根时回落到身份里的根（请求会用它，过滤也必须用它）', () => {
+    expect(resolvePreviewBoundaryRoot(null, identity({ workspaceRoot: '/default' }))).toBe(
+      '/default',
+    );
+    expect(resolvePreviewBoundaryRoot('   ', identity({ workspaceRoot: '/default' }))).toBe(
+      '/default',
+    );
+  });
+
+  it('两处都没有根时返回 null（表示「无边界」，调用方不应恢复候选）', () => {
+    expect(resolvePreviewBoundaryRoot(undefined, EMPTY_READ_IDENTITY)).toBeNull();
+    expect(resolvePreviewBoundaryRoot(null, null)).toBeNull();
+  });
+
+  /**
+   * 不变量：请求带的根必须就是本函数算出的根。
+   *
+   * 这就是 2026-11-30 排障包 14 条 403 的成因 —— 过滤只看调用方手里的
+   * `workspaceRoot`（为 null ⇒ 不过滤），请求却经兜底带上了身份里的根，
+   * 于是拿 A 目录的根去读 B 目录的路径。任何一侧改口径都必须让这条失败。
+   */
+  it('buildPreviewReadAttempts 的 workspaceRoot 与本函数完全一致', () => {
+    const cases: Array<[string | null, WorkspaceReadIdentity]> = [
+      ['/work', EMPTY_READ_IDENTITY],
+      [null, identity({ workspaceRoot: '/default' })],
+      [null, EMPTY_READ_IDENTITY],
+    ];
+    for (const [root, id] of cases) {
+      const [first] = buildPreviewReadAttempts(root, id);
+      expect(first?.workspaceRoot).toBe(resolvePreviewBoundaryRoot(root, id) ?? undefined);
+    }
   });
 });
 

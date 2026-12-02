@@ -80,4 +80,61 @@ describe('useChatKeyboardShortcuts · Ctrl+` 与终端作用域', () => {
     expect(onCommandPalette).not.toHaveBeenCalled();
     expect(event.defaultPrevented).toBe(false);
   });
+
+  /**
+   * 终端作用域的放行必须是**整片**的，不能只给 Ctrl+K 单独判一次。
+   *
+   * 终端 tab 右键菜单是 portal 到 body 的浮层，菜单打开时焦点停在菜单容器上
+   * （既不是 input，也不是 xterm 的隐藏 textarea），旧实现只有 Ctrl+K 分支问了
+   * `isWithinTerminalScope`，其余分支只看 `isInput` —— 于是在菜单上按 Ctrl+F /
+   * Ctrl+B / Ctrl+N 会直接命中页面级动作（搜索浮层 / 侧栏开合 / 新建会话）。
+   */
+  it('终端作用域内的其余快捷键同样放行（不只 Ctrl+K）', () => {
+    const handlers = {
+      onSearch: vi.fn(),
+      onToggleSidebar: vi.fn(),
+      onNewSession: vi.fn(),
+      onToggleRightPanel: vi.fn(),
+      onScrollToNextUser: vi.fn(),
+      onCopyLastAssistant: vi.fn(),
+    };
+    renderHook(() => useChatKeyboardShortcuts(handlers));
+    const textarea = createTerminalScope();
+
+    const cases: KeyboardEventInit[] = [
+      { key: 'f', ctrlKey: true },
+      { key: 'b', ctrlKey: true },
+      { key: 'n', ctrlKey: true },
+      { key: '\\', ctrlKey: true },
+      { key: 'ArrowDown', ctrlKey: true },
+      { key: 'C', ctrlKey: true, shiftKey: true },
+    ];
+    for (const init of cases) {
+      const event = press(textarea, init);
+      expect(event.defaultPrevented, `Ctrl+${init.key} 不应被全局快捷键接管`).toBe(false);
+    }
+
+    expect(handlers.onSearch).not.toHaveBeenCalled();
+    expect(handlers.onToggleSidebar).not.toHaveBeenCalled();
+    expect(handlers.onNewSession).not.toHaveBeenCalled();
+    expect(handlers.onToggleRightPanel).not.toHaveBeenCalled();
+    expect(handlers.onScrollToNextUser).not.toHaveBeenCalled();
+    expect(handlers.onCopyLastAssistant).not.toHaveBeenCalled();
+  });
+
+  it('终端作用域内的非输入焦点（tab 条按钮 / 右键菜单）同样放行', () => {
+    const onSearch = vi.fn();
+    renderHook(() => useChatKeyboardShortcuts({ onSearch }));
+    const scope = document.createElement('div');
+    scope.setAttribute('data-terminal-scope', '');
+    const menu = document.createElement('div');
+    menu.setAttribute('role', 'menu');
+    scope.appendChild(menu);
+    document.body.appendChild(scope);
+
+    const event = press(menu, { key: 'f', ctrlKey: true });
+
+    expect(onSearch).not.toHaveBeenCalled();
+    expect(event.defaultPrevented).toBe(false);
+  });
 });

@@ -2,6 +2,20 @@ import { create } from 'zustand';
 
 export const MAX_COMPOSER_INPUT_HISTORY_ENTRIES = 50;
 
+/**
+ * 跨会话的 scope 数量上限。
+ *
+ * `MAX_COMPOSER_INPUT_HISTORY_ENTRIES` 只约束**单个会话**（50 条），管不住
+ * 「访问过的会话越来越多」：每进一个新会话就多一个键，键与其中的文本一起常驻，
+ * 而唯一删键的路径是 `moveEntries` 的 pending 迁移——因此历史上没有任何淘汰。
+ * 实测（合成数据）500 个会话能留下 500 个键 / 25000 条记录。
+ *
+ * 20 个 scope × 50 条 = 最多 1000 条常驻文本。被淘汰的会话下次进入时会重新
+ * 水合（网关 `session_composer_input_history` 是唯一真相源），因此淘汰只损失
+ * 「本次浏览期间的内存缓存」，不丢数据。
+ */
+export const MAX_COMPOSER_INPUT_HISTORY_SCOPES = 20;
+
 const EMPTY_HISTORY: readonly string[] = [];
 
 interface ComposerInputHistoryStore {
@@ -60,6 +74,36 @@ export function appendComposerInputHistoryEntry(
   return [...entries, text].slice(-MAX_COMPOSER_INPUT_HISTORY_ENTRIES);
 }
 
+/**
+ * 写入某个 scope 并把它的位置更新为「最近使用」，总数超预算时淘汰最久未用的。
+ *
+ * 枚举顺序即 recency：对象的字符串键按插入顺序枚举，因此「先删再插」把这个
+ * scope 移到末尾，淘汰时从头部取。
+ */
+function withScopeRecency(
+  historyByScope: Readonly<Record<string, readonly string[]>>,
+  scope: string,
+  entries: readonly string[],
+): Record<string, readonly string[]> {
+  const next: Record<string, readonly string[]> = {};
+  for (const [key, value] of Object.entries(historyByScope)) {
+    if (key !== scope) {
+      next[key] = value;
+    }
+  }
+  next[scope] = entries;
+
+  const keys = Object.keys(next);
+  const overflow = keys.length - MAX_COMPOSER_INPUT_HISTORY_SCOPES;
+  if (overflow <= 0) {
+    return next;
+  }
+  for (const key of keys.slice(0, overflow)) {
+    delete next[key];
+  }
+  return next;
+}
+
 export const useComposerInputHistoryStore = create<ComposerInputHistoryStore>()((set) => ({
   historyByScope: {},
   recordEntry: (scope, text) =>
@@ -78,10 +122,7 @@ export const useComposerInputHistoryStore = create<ComposerInputHistoryStore>()(
       }
 
       return {
-        historyByScope: {
-          ...state.historyByScope,
-          [scope]: nextEntries,
-        },
+        historyByScope: withScopeRecency(state.historyByScope, scope, nextEntries),
       };
     }),
   replaceEntries: (scope, entries) =>
@@ -102,10 +143,7 @@ export const useComposerInputHistoryStore = create<ComposerInputHistoryStore>()(
       }
 
       return {
-        historyByScope: {
-          ...state.historyByScope,
-          [scope]: nextEntries,
-        },
+        historyByScope: withScopeRecency(state.historyByScope, scope, nextEntries),
       };
     }),
   moveEntries: (sourceScope, targetScope) => {
@@ -130,9 +168,10 @@ export const useComposerInputHistoryStore = create<ComposerInputHistoryStore>()(
       }
 
       movedEntries = [...sourceEntries];
-      const nextHistoryByScope = { ...state.historyByScope };
+      // 先写入 target（同时把它移到「最近使用」），再删 source：顺序反过来时
+      // 淘汰可能先把 target 剔掉，迁移就白做了。
+      const nextHistoryByScope = withScopeRecency(state.historyByScope, targetScope, mergedEntries);
       delete nextHistoryByScope[sourceScope];
-      nextHistoryByScope[targetScope] = mergedEntries;
       return { historyByScope: nextHistoryByScope };
     });
     return movedEntries;

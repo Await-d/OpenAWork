@@ -71,6 +71,7 @@ import {
   normalizeSidePanelActiveTabBySession,
   resolveEffectiveTerminalPanelPosition,
   normalizeTerminalPanelOpenedBySession,
+  normalizeTerminalActiveIdBySession,
   TERMINAL_LAYOUT_MAX_DEPTH,
   TERMINAL_LAYOUT_MAX_NODES,
   isPlainRecord,
@@ -487,6 +488,10 @@ export const useUIStateStore = create<UIStateStore>()(
             ? s.pinnedSessions.filter((p) => p !== id)
             : [...s.pinnedSessions, id],
         })),
+      // 远端回灌 / 跨标签页同步的写入口。置顶是**用户意图**，必须能被显示偏好
+      // 通道整体覆盖（见 `stores/settings/display-preferences-sync.ts`）；
+      // 顺序按传入值保留，去重避免脏数据把同一会话叠两次。
+      setPinnedSessions: (ids) => set({ pinnedSessions: Array.from(new Set(ids)) }),
       // 非 React 代码可直接用；**React 组件禁止 `useUIStateStore((s) => s.isPinned)`**：
       // 这个闭包是 store 创建时定义一次的，引用永不变化；Zustand 按 `Object.is`
       // 比较 selector 结果，因此订阅方永远不会因 `pinnedSessions` 变化而重渲染。
@@ -980,6 +985,29 @@ export const useUIStateStore = create<UIStateStore>()(
       quickTerminalHeight: 280,
       setQuickTerminalHeight: (height) =>
         set({ quickTerminalHeight: Math.max(160, Math.min(720, Math.floor(height))) }),
+      quickTerminalActiveIdBySession: {},
+      setQuickTerminalActiveIdForSession: (sessionKey, terminalId) =>
+        set((state) => {
+          const key = terminalPanelSessionKeyFor(sessionKey);
+          // 写 null / 空串等价于「该会话没有选择」：删键而不是存 null，
+          // 避免持久化数据无意义膨胀（与 setTerminalLayoutForSession 同口径）。
+          const hasValue = typeof terminalId === 'string' && terminalId.length > 0;
+          if (hasValue) {
+            if (state.quickTerminalActiveIdBySession[key] === terminalId) return state;
+            return {
+              quickTerminalActiveIdBySession: {
+                ...state.quickTerminalActiveIdBySession,
+                [key]: terminalId,
+              },
+            };
+          }
+          if (!(key in state.quickTerminalActiveIdBySession)) return state;
+          const next = { ...state.quickTerminalActiveIdBySession };
+          delete next[key];
+          return { quickTerminalActiveIdBySession: next };
+        }),
+      // 以下是 v30 前的旧字段：只保留读写能力给迁移与测试，业务代码不得再消费
+      // （见 ui-state-types 的 @deprecated 说明）。
       quickTerminalActiveIdByWorkspace: {},
       setQuickTerminalActiveIdForWorkspace: (workspacePath, terminalId) =>
         set((state) => {
@@ -996,8 +1024,9 @@ export const useUIStateStore = create<UIStateStore>()(
     }),
     {
       name: UI_STATE_STORAGE_KEY,
-      // v29：新增「会话内子视图」按会话分桶（子代理运行列表折叠 / 当前查看的子会话）。
-      version: 29,
+      // v30：快捷终端「上次激活的 tab」从按 workspace 改为按会话分桶
+      // （旧字段 `quickTerminalActiveIdByWorkspace` 见 ui-state-types 的 @deprecated 说明）。
+      version: 30,
       // editorMode 不持久化——每次启动默认关闭；reviewPanelOpened 现已作为布局偏好
       // 持久化（刷新后保持上次展开态，缺省与脏数据回落 false，见 merge 兜底）。
       // closedSessionTabIds 属于瞬态标记（只在路由切走前有效），同样不持久化。
@@ -1011,6 +1040,10 @@ export const useUIStateStore = create<UIStateStore>()(
           // 最大化是瞬态视图模式：高度偏好单独存在 terminalPanelHeight，
           // 这个标记绝不能泄漏进存储（否则下次启动会直接回到占满态）。
           terminalPanelMaximized: _tpm,
+          // v30 起已被按会话分桶的 `quickTerminalActiveIdBySession` 取代：旧字段
+          // 的行为本身就是错的（按 workspace 存会话级 id），继续落盘只会在下一次
+          // 升级时反复搬运它，且 `readPersistedUiStateSnapshot` 会把它同步到服务端。
+          quickTerminalActiveIdByWorkspace: _qtaw,
           ...rest
         } = state;
         return rest as typeof state;
@@ -1064,6 +1097,11 @@ export const useUIStateStore = create<UIStateStore>()(
         // 非法桶值都进不了 state（成本只有一次小块遍历）。
         merged.terminalLayoutBySession = normalizeTerminalLayoutBySession(
           merged.terminalLayoutBySession,
+        );
+        // 快捷终端的激活 tab 改按会话分桶后，同版本脏数据（手改存储）同样要挡在
+        // 渲染期之外：非字符串条目整条丢弃，该会话回落自动选择。
+        merged.quickTerminalActiveIdBySession = normalizeTerminalActiveIdBySession(
+          merged.quickTerminalActiveIdBySession,
         );
         // 同 v26 脏数据（手改存储）也不能让非布尔值穿到渲染期。
         if (typeof merged.terminalPanelHeightCustomized !== 'boolean') {
@@ -1374,6 +1412,23 @@ export const useUIStateStore = create<UIStateStore>()(
         nextState.terminalLayoutBySession = normalizeTerminalLayoutBySession(
           nextState.terminalLayoutBySession,
         );
+
+        // v30：快捷终端「上次激活的 tab」的粒度从 workspace 改为会话。
+        //
+        // 为什么不把旧值搬进新桶：旧键是 workspacePath，值是一个会话级的终端 id，
+        // 二者之间没有可用的映射关系——同一 workspace 下可能同时存在多个会话，而
+        // 只有其中一个拥有那个 id。挑任意一个会话塞进去，等于给别的会话凭空写一个
+        // 指向不存在终端的记录（随后被读取端当作无效回落），既没有收益还会误导排查。
+        // 因此旧桶一律丢弃：升级后每个会话回到「自动选最新那个」，与修复前的实际
+        // 观感一致，不存在功能回退。
+        if (version < 30) {
+          nextState.quickTerminalActiveIdBySession = {};
+        }
+        nextState.quickTerminalActiveIdBySession = normalizeTerminalActiveIdBySession(
+          nextState.quickTerminalActiveIdBySession,
+        );
+        // 旧键搬完即删，不再持久化（见 ui-state-types 的 @deprecated 说明）。
+        delete nextState.quickTerminalActiveIdByWorkspace;
 
         nextState.tabs = normalizePersistedTabs(nextState.tabs);
         if (

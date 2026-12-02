@@ -77,6 +77,7 @@ export interface GatewayClient {
   attachToActiveStream: (
     sessionId: string,
     callbacks: StreamCallbacks,
+    localCursor?: number | null,
   ) => Promise<AttachActiveStreamResult>;
   /**
    * 幂等掐断本地 WS / SSE 传输，不通知网关停止 run。
@@ -96,6 +97,13 @@ export interface GatewayClient {
    */
   clearActiveStreamSnapshot: () => void;
   getActiveStreamClientRequestId: () => string | null;
+  /**
+   * 本端在**当前活跃流**上已消费到的最大 seq（无快照时为 null）。
+   *
+   * attach 中断后要把本地累积内容转存成恢复快照，必须一并带上这个游标 —— 否则下次
+   * attach 会以为「本端什么都没有」而从 0 重放，把已经渲染过的正文再拼一遍。
+   */
+  getActiveStreamLastSeq: () => number | null;
   getActiveStreamSessionId: () => string | null;
   stream: (sessionId: string, message: string, callbacks: StreamCallbacks) => void;
   stopStream: () => Promise<boolean>;
@@ -259,6 +267,14 @@ export interface AttachActiveStreamSessionOptions {
   getCurrentEventSource: () => AttachEventSourceLike | null;
   hasOpenTransports: () => boolean;
   isStopRequested: () => boolean;
+  /**
+   * 本地恢复快照覆盖到的最大 run event seq（`RecoveredActiveAssistantStream.lastSeq`）。
+   *
+   * attach 用它作为排他游标补齐「接入前的内容」：没有它，attach 只能从网关最新 seq
+   * 接（另一端起轮时本端从回复中段开始显示）。省略 / null 表示本端没有任何本轮内容，
+   * 此时游标退回 0 整轮重放。
+   */
+  localCursor?: number | null;
   resetStopRequested: () => void;
   sessionId: string;
   sessionsClient: {
@@ -741,7 +757,11 @@ export function useGatewayClient(token: string | null): GatewayClient {
   }, []);
 
   const attachToActiveStream = useCallback(
-    async (sessionId: string, callbacks: StreamCallbacks): Promise<AttachActiveStreamResult> => {
+    async (
+      sessionId: string,
+      callbacks: StreamCallbacks,
+      localCursor?: number | null,
+    ): Promise<AttachActiveStreamResult> => {
       if (!token) {
         return { status: 'transport_failed' };
       }
@@ -769,6 +789,7 @@ export function useGatewayClient(token: string | null): GatewayClient {
         getCurrentEventSource: () => sseRef.current,
         hasOpenTransports: () => Boolean(wsRef.current || sseRef.current),
         isStopRequested: () => stopRequestedRef.current,
+        localCursor: localCursor ?? null,
         resetStopRequested: () => {
           stopRequestedRef.current = false;
         },
@@ -860,6 +881,10 @@ export function useGatewayClient(token: string | null): GatewayClient {
 
   const getActiveStreamClientRequestId = useCallback((): string | null => {
     return activeRequestRef.current?.clientRequestId ?? null;
+  }, []);
+
+  const getActiveStreamLastSeq = useCallback((): number | null => {
+    return activeRequestRef.current?.lastSeq ?? null;
   }, []);
 
   const stream = useCallback(
@@ -1379,6 +1404,7 @@ export function useGatewayClient(token: string | null): GatewayClient {
       clearActiveStreamSnapshot: () => syncActiveRequest(null),
       closeTransports,
       getActiveStreamClientRequestId,
+      getActiveStreamLastSeq,
       getActiveStreamSessionId,
       stream,
       stopStream,
@@ -1387,6 +1413,7 @@ export function useGatewayClient(token: string | null): GatewayClient {
       attachToActiveStream,
       closeTransports,
       getActiveStreamClientRequestId,
+      getActiveStreamLastSeq,
       getActiveStreamSessionId,
       stream,
       stopStream,

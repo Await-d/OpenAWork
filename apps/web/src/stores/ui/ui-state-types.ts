@@ -22,6 +22,10 @@ export interface SessionTab {
  *
  * - `sessionId`：已有会话的 id（网关沿父会话链解析 SSH 绑定）；
  * - `sshConnectionId`：草稿态（还没有会话 id）选中的 SSH 连接 id；
+ * - `workspaceRoot`：当前**实际浏览根**（已绑定工作区时是会话工作目录，未绑定时是
+ *   默认工作区回退根）。读取消费方在调用方没显式给出 `workspaceRoot` 时用它兜底 ——
+ *   网关的「本机根判定」（`isLocalWorkspaceRoot`）只认这个参数，缺了它，一个绑过
+ *   SSH 连接的会话会把网关本机路径当远端路径去开 SFTP；
  * - `remote`：当前身份是否指向远端工作区（仅作提示，不参与请求参数）。
  *
  * 这是**瞬态** slice：不持久化，且在 merge 阶段强制重置，避免跨会话串味。
@@ -29,6 +33,7 @@ export interface SessionTab {
 export interface WorkspaceReadIdentity {
   readonly sessionId: string | null;
   readonly sshConnectionId: string | null;
+  readonly workspaceRoot: string | null;
   readonly remote: boolean;
 }
 
@@ -36,6 +41,7 @@ export interface WorkspaceReadIdentity {
 export const EMPTY_READ_IDENTITY: WorkspaceReadIdentity = {
   sessionId: null,
   sshConnectionId: null,
+  workspaceRoot: null,
   remote: false,
 };
 
@@ -147,6 +153,14 @@ export interface UIStateStore {
   // Pinned sessions (frontend-only)
   pinnedSessions: string[];
   togglePinSession: (id: string) => void;
+  /**
+   * 整体写入置顶列表（远端回灌用）。
+   *
+   * 置顶是「用户意图」，跨端恢复走显示偏好通道；不要把它写回
+   * `/settings/workspace-state` 的现场快照——那里是 LWW 整包替换，另一端
+   * 任意一次面板 / 布局变化都会把它覆盖成旧值。
+   */
+  setPinnedSessions: (ids: string[]) => void;
   isPinned: (id: string) => boolean;
 
   /** 会话侧栏中被折叠的工作区分组键（持久化，跨会话保留折叠状态）。 */
@@ -456,8 +470,29 @@ export interface UIStateStore {
   /** 抽屉高度(像素),全局共用一个值。 */
   quickTerminalHeight: number;
   setQuickTerminalHeight: (height: number) => void;
-  /** 用户最后选中的终端 tab,按 workspace 记忆,刷新后自动激活回去。 */
+  /**
+   * 用户最后显式选中的终端 tab，**按会话分桶**（键与 `terminalLayoutBySession` /
+   * `terminalPanelOpenedBySession` 同源，见 `terminalPanelSessionKeyFor`）。
+   *
+   * 为什么必须是会话级而不是 workspace 级：终端 id 本身就是会话级的
+   * （`session_terminals.session_id`），而 workspace 记的是目录。同一目录下多个会话
+   * 共用一把钥匙时，切到 B 会话会因为「B 里没有 A 的那个 id」回落成 B 的最新终端，
+   * 回落值随即被写回持久化 —— A 的选择就此永久丢失，切回来也找不回。
+   *
+   * 值的语义严格限定为「用户显式点选的结果」：渲染期的自动回落（最新那个）**不写入**，
+   * 否则上面那条覆盖链会换个形式复发。键缺失 = 该会话没有选择，回落自动选择。
+   */
+  quickTerminalActiveIdBySession: Record<string, string>;
+  setQuickTerminalActiveIdForSession: (sessionKey: string, terminalId: string | null) => void;
+  /**
+   * @deprecated v30 起由 `quickTerminalActiveIdBySession` 取代，仅为旧持久化数据的
+   * 迁移来源保留（`migrate` 里搬完即删键）。**不要再有新的读写点**——它按 workspace
+   * 分桶，与终端 id 的会话级粒度不匹配。
+   */
   quickTerminalActiveIdByWorkspace: Record<string, string | null>;
+  /**
+   * @deprecated 同上，见 `quickTerminalActiveIdBySession`。
+   */
   setQuickTerminalActiveIdForWorkspace: (
     workspacePath: string | null,
     terminalId: string | null,

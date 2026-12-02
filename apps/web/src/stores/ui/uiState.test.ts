@@ -1048,14 +1048,46 @@ function fullBinaryLayout(depth: number): unknown {
 }
 
 describe('terminalLayoutBySession v24 → v25 迁移', () => {
-  it('persist 版本已提升到 29（v29 起子视图折叠 / 当前子会话按会话分桶）', () => {
-    expect(useUIStateStore.persist.getOptions().version).toBe(29);
+  it('persist 版本已提升到 30（v30 起快捷终端激活 tab 按会话分桶）', () => {
+    expect(useUIStateStore.persist.getOptions().version).toBe(30);
   });
 
   it('v24 快照迁移得到空桶（分屏能力本轮才引入，无历史值可迁移）', () => {
     const migrated = runPersistMigration({ terminalPanelOpened: true }, 24);
 
     expect(migrated.terminalLayoutBySession).toEqual({});
+  });
+});
+
+describe('quickTerminalActiveId v29 → v30 迁移', () => {
+  it('旧 workspace 桶一律丢弃，新会话桶从空开始', () => {
+    // 旧键是 workspacePath、值是会话级终端 id，二者没有可用映射关系 —— 挑任意会话
+    // 塞进去等于给别的会话凭空写一条指向不存在终端的记录，因此迁移刻意不搬运。
+    const migrated = runPersistMigration(
+      {
+        quickTerminalActiveIdByWorkspace: { '/repo': 'term-1', __default__: 'term-2' },
+      },
+      29,
+    );
+
+    expect(migrated.quickTerminalActiveIdBySession).toEqual({});
+    expect('quickTerminalActiveIdByWorkspace' in migrated).toBe(false);
+  });
+
+  it('新桶里的非字符串条目整条丢弃（手改存储也不能穿到渲染期）', () => {
+    const migrated = runPersistMigration(
+      {
+        quickTerminalActiveIdBySession: {
+          '/chat/a': 'term-1',
+          '/chat/b': null,
+          '/chat/c': 42,
+          '/chat/d': '   ',
+        },
+      },
+      30,
+    );
+
+    expect(migrated.quickTerminalActiveIdBySession).toEqual({ '/chat/a': 'term-1' });
   });
 });
 
@@ -1426,11 +1458,13 @@ describe('readIdentity 瞬态契约（不落盘 + merge 强制空身份）', () 
     useUIStateStore.getState().setReadIdentity({
       sessionId: 'session-1',
       sshConnectionId: null,
+      workspaceRoot: '/workspace/demo',
       remote: true,
     });
     expect(useUIStateStore.getState().readIdentity).toEqual({
       sessionId: 'session-1',
       sshConnectionId: null,
+      workspaceRoot: '/workspace/demo',
       remote: true,
     });
 
@@ -1443,11 +1477,19 @@ describe('readIdentity 瞬态契约（不落盘 + merge 强制空身份）', () 
     expect(result.current).toEqual(EMPTY_READ_IDENTITY);
 
     act(() => {
-      useUIStateStore
-        .getState()
-        .setReadIdentity({ sessionId: 'session-9', sshConnectionId: null, remote: true });
+      useUIStateStore.getState().setReadIdentity({
+        sessionId: 'session-9',
+        sshConnectionId: null,
+        workspaceRoot: '/workspace/demo',
+        remote: true,
+      });
     });
-    expect(result.current).toEqual({ sessionId: 'session-9', sshConnectionId: null, remote: true });
+    expect(result.current).toEqual({
+      sessionId: 'session-9',
+      sshConnectionId: null,
+      workspaceRoot: '/workspace/demo',
+      remote: true,
+    });
 
     act(() => {
       useUIStateStore.getState().clearReadIdentity();
@@ -1463,7 +1505,12 @@ describe('readIdentity 瞬态契约（不落盘 + merge 强制空身份）', () 
 
     const partial = partialize({
       ...useUIStateStore.getState(),
-      readIdentity: { sessionId: 'session-1', sshConnectionId: 'conn-1', remote: true },
+      readIdentity: {
+        sessionId: 'session-1',
+        sshConnectionId: 'conn-1',
+        workspaceRoot: '/workspace/demo',
+        remote: true,
+      },
     }) as { readIdentity?: WorkspaceReadIdentity };
 
     expect(partial.readIdentity).toBeUndefined();

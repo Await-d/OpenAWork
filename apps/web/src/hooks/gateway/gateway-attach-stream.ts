@@ -374,6 +374,7 @@ export async function attachActiveStreamSession(
     getCurrentActiveRequest,
     getCurrentEventSource,
     isStopRequested,
+    localCursor = null,
     resetStopRequested,
     sessionId,
     sessionsClient,
@@ -420,11 +421,29 @@ export async function attachActiveStreamSession(
     return { status: 'stale' };
   }
 
+  /**
+   * attach 的排他游标 = 「**本端**已经拥有到哪个 seq」。
+   *
+   * 三源优先级，不可退回「网关最新 seq」：
+   * 1. 本页的活跃流快照（sessionStorage）：本端发起过 / attach 过这条流，记着已消费到的位置；
+   * 2. `localCursor`：本页刚用 /recovery 重建过本轮内容，重建覆盖到该 seq；
+   * 3. 0：本端既无快照也无恢复内容 —— 从本轮第一条开始补。
+   *
+   * 旧实现拿 `activeStream.lastSeq` 兜底，等于「网关产到哪，就当我已读到哪」。另一端
+   * 起轮时本端手里没有任何本轮内容，却从最新 seq 接，接入前的正文与工具卡整段丢失
+   * （用户看到回复从中间开始）。反过来，新标签页打开正在跑的会话时若无条件用 0，而
+   * recovery 已经重建出内容，同一段内容就会被再拼一遍 —— 所以第 2 源必须先于 0。
+   *
+   * 上界恒为 `activeStream.lastSeq`：游标超过服务端高水位没有意义（重放从空集合开始，
+   * 其后的实时事件照常接），而游标算大一点会**静默丢内容**，算小一点只是多收几条。
+   */
   const requestedAfterSeq =
     existingSnapshot?.sessionId === sessionId &&
     existingSnapshot.clientRequestId === activeStream.clientRequestId
       ? Math.min(existingSnapshot.lastSeq, activeStream.lastSeq)
-      : activeStream.lastSeq;
+      : localCursor !== null
+        ? Math.min(localCursor, activeStream.lastSeq)
+        : 0;
 
   setCallbacks(callbacks);
   closeExistingTransports();

@@ -62,6 +62,20 @@ function startBootstrap(sync: SyncModule): void {
   sync.useDisplayPreferencesSyncStore.getState().retry();
 }
 
+/**
+ * 给 mock 的「服务端已有记录」补上两个历史上被 schema 剥除的字段。
+ *
+ * 修复后真实记录都含它们；不补的话 `backfillLegacyFields` 会按设计多发一次补推（
+ * PUT 只带这两个键），把那些「本次不该有 PUT」的断言误报成失败。
+ */
+function completeRecord(prefs: Record<string, unknown>): Record<string, unknown> {
+  return {
+    executionTraceMode: 'collapse-after-answer',
+    showPinnedQuestion: true,
+    ...prefs,
+  };
+}
+
 async function waitUntil(assertion: () => void, timeoutMs = 2000): Promise<void> {
   const startedAt = Date.now();
   for (;;) {
@@ -94,13 +108,13 @@ describe('display preferences remote sync', () => {
     const { auth, display, ui, sync } = await loadModules();
     setAuth(auth);
     mocks.getDisplayPreferences.mockResolvedValue({
-      preferences: {
+      preferences: completeRecord({
         themeMode: 'dark',
         themeStyle: 'ocean',
         showMetaLine: false,
         messageLayout: 'split',
         workbenchLayoutMode: 'classic',
-      },
+      }),
       updatedAt: '2026-10-12T00:00:00.000Z',
     });
 
@@ -118,6 +132,84 @@ describe('display preferences remote sync', () => {
     expect(window.localStorage.getItem('theme-style')).toBe('ocean');
     expect(window.localStorage.getItem('theme-mode')).toBe('dark');
     expect(mocks.putDisplayPreferences).not.toHaveBeenCalled();
+  });
+
+  it('服务端记录缺字段时只补缺失键，不用本机值覆盖服务端已有字段', async () => {
+    const { auth, display, sync } = await loadModules();
+    setAuth(auth);
+    // 旧记录：`executionTraceMode` / `showPinnedQuestion` 曾被网关 schema 静默剥除，
+    // 所以服务端记录里根本没有这两个键。
+    mocks.getDisplayPreferences.mockResolvedValue({
+      preferences: { themeStyle: 'ocean', themeMode: 'dark', metaLineScope: 'all' },
+      updatedAt: '2026-10-12T00:00:00.000Z',
+    });
+    mocks.putDisplayPreferences.mockResolvedValue({
+      preferences: {},
+      updatedAt: '2026-10-12T00:00:10.000Z',
+    });
+
+    startBootstrap(sync);
+
+    await waitUntil(() => expect(mocks.putDisplayPreferences).toHaveBeenCalledTimes(1), 3000);
+    const patch = mocks.putDisplayPreferences.mock.calls[0]?.[1] as Record<string, unknown>;
+
+    // 缺的键必须补上，否则用户换设备后这两项静默回落默认值。
+    expect(patch).toHaveProperty('executionTraceMode');
+    expect(patch).toHaveProperty('showPinnedQuestion');
+    // 服务端已有的键一个都不能带：PUT 是读旧合并，带上就是拿本机值覆盖另一端的改动。
+    expect(patch).not.toHaveProperty('themeStyle');
+    expect(patch).not.toHaveProperty('themeMode');
+    expect(patch).not.toHaveProperty('metaLineScope');
+
+    // 补推属于历史数据维护，不能影响「已同步」的判定。
+    await waitUntil(() =>
+      expect(sync.useDisplayPreferencesSyncStore.getState().status).toBe('synced'),
+    );
+    // 远端已有值照常应用。
+    expect(display.useDisplayPreferencesStore.getState().themeStyle).toBe('ocean');
+    expect(display.useDisplayPreferencesStore.getState().metaLineScope).toBe('all');
+  });
+
+  it('服务端记录完整时一次补推都不发', async () => {
+    const { auth, display, sync } = await loadModules();
+    setAuth(auth);
+    // 用本机全量口径构造一条「完整」记录：每个键都存在（值不重要）。
+    const completeRecord: Record<string, unknown> = {
+      ...display.pickDisplayPreferenceValues(display.useDisplayPreferencesStore.getState()),
+      workbenchLayoutMode: 'fusion',
+      pinnedSessions: [],
+    };
+    mocks.getDisplayPreferences.mockResolvedValue({
+      preferences: completeRecord,
+      updatedAt: '2026-10-12T00:00:00.000Z',
+    });
+
+    startBootstrap(sync);
+    await waitUntil(() =>
+      expect(sync.useDisplayPreferencesSyncStore.getState().status).toBe('synced'),
+    );
+
+    // 给补推留出触发窗口：键都齐时它必须直接返回，不能变成「每次启动多一次 PUT」。
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(mocks.putDisplayPreferences).not.toHaveBeenCalled();
+  });
+
+  it('补推失败只记日志，不把已达成的 synced 改判成 error', async () => {
+    const { auth, sync } = await loadModules();
+    setAuth(auth);
+    mocks.getDisplayPreferences.mockResolvedValue({
+      preferences: { themeStyle: 'ocean' },
+      updatedAt: '2026-10-12T00:00:00.000Z',
+    });
+    mocks.putDisplayPreferences.mockRejectedValue(new Error('补齐失败'));
+
+    startBootstrap(sync);
+
+    await waitUntil(() => expect(mocks.putDisplayPreferences).toHaveBeenCalledTimes(1), 3000);
+    // 这是维护动作，用户没做任何操作；把状态行刷成「同步失败」会是一个
+    // 他既无法理解、也无法处理的错误（重试按钮点下去也只是再补一次历史字段）。
+    expect(sync.useDisplayPreferencesSyncStore.getState().status).toBe('synced');
+    expect(sync.useDisplayPreferencesSyncStore.getState().errorMessage).toBeNull();
   });
 
   it('服务端无记录时把本机已有设置作为种子推上去', async () => {
@@ -175,7 +267,7 @@ describe('display preferences remote sync', () => {
     const { auth, display, sync } = await loadModules();
     setAuth(auth);
     mocks.getDisplayPreferences.mockResolvedValue({
-      preferences: { themeMode: 'dark' },
+      preferences: completeRecord({ themeMode: 'dark' }),
       updatedAt: '2026-10-12T00:00:00.000Z',
     });
     mocks.putDisplayPreferences.mockResolvedValue({
@@ -202,6 +294,46 @@ describe('display preferences remote sync', () => {
     // 防抖窗口内两次修改只发一次请求；等待一个窗口期确认没有追加请求。
     await new Promise((resolve) => setTimeout(resolve, 600));
     expect(mocks.putDisplayPreferences).toHaveBeenCalledTimes(1);
+  });
+
+  it('防抖窗口内还没推送的改动也要立刻落 pendingPush', async () => {
+    const { auth, display, sync } = await loadModules();
+    setAuth(auth);
+    mocks.getDisplayPreferences.mockResolvedValue({
+      preferences: completeRecord({ themeStyle: 'carbon', themeMode: 'system' }),
+      updatedAt: '2026-10-12T00:00:00.000Z',
+    });
+    mocks.putDisplayPreferences.mockResolvedValue({
+      preferences: {},
+      updatedAt: '2026-10-12T00:00:01.000Z',
+    });
+
+    startBootstrap(sync);
+    await waitUntil(() =>
+      expect(sync.useDisplayPreferencesSyncStore.getState().status).toBe('synced'),
+    );
+
+    // 用户切换主题，此刻 500ms 防抖还没到点，PUT 一次都没发出。
+    display.useDisplayPreferencesStore.getState().setThemeStyle('ocean');
+    expect(mocks.putDisplayPreferences).not.toHaveBeenCalled();
+
+    // 关键不变量：标记必须**同步**写进 localStorage，而不是等 PUT 失败才写。
+    // 缺了它，改动只活在内存里——防抖窗口内刷新 / 关页面 / 崩溃时，镜像 key 里是新主题、
+    // 服务端还是旧主题，而下一次启动的 GET 是「远端为权威」，会把主题改回 carbon。
+    // 用户看到的就是「刚选好的主题，刷新一下又变回去了」，且没有任何自愈标记可用。
+    const meta = JSON.parse(window.localStorage.getItem(SYNC_META_KEY) ?? '{}') as {
+      pendingPush?: boolean;
+      ownerEmail?: string;
+    };
+    expect(meta.pendingPush).toBe(true);
+    expect(meta.ownerEmail).toBe(EMAIL);
+
+    // 收尾：等这条用例留下的防抖定时器跑完（它会成功 PUT 并清掉标记）。
+    // 真实浏览器里「关页面」会一并销毁定时器，测试进程不会——不排空就会在**下一条**
+    // 用例里多出一次 PUT，把那些按 `calls[0]` / `toHaveBeenCalledTimes(1)` 断言的行为
+    // 判成失败。标记清除后的自愈路径由「PUT 失败后记录 pendingPush，下次启动跳过 GET
+    // 直接推本地」那条用例覆盖，这里不重复。
+    await waitUntil(() => expect(mocks.putDisplayPreferences).toHaveBeenCalledTimes(1), 3000);
   });
 
   it('PUT 失败后记录 pendingPush，下次启动跳过 GET 直接推本地', async () => {
@@ -310,7 +442,7 @@ describe('display preferences remote sync', () => {
     const { auth, ui, sync } = await loadModules();
     setAuth(auth);
     mocks.getDisplayPreferences.mockResolvedValue({
-      preferences: { themeMode: 'system' },
+      preferences: completeRecord({ themeMode: 'system' }),
       updatedAt: '2026-10-12T00:00:00.000Z',
     });
     mocks.putDisplayPreferences.mockResolvedValue({
@@ -334,7 +466,7 @@ describe('display preferences remote sync', () => {
     const { auth, display, sync } = await loadModules();
     setAuth(auth);
     mocks.getDisplayPreferences.mockResolvedValueOnce({
-      preferences: { themeStyle: 'ocean' },
+      preferences: completeRecord({ themeStyle: 'ocean' }),
       updatedAt: '2026-10-12T00:00:00.000Z',
     });
     mocks.putDisplayPreferences.mockResolvedValue({
@@ -376,7 +508,7 @@ describe('display preferences remote sync', () => {
     const { auth, display, sync } = await loadModules();
     setAuth(auth);
     mocks.getDisplayPreferences.mockResolvedValue({
-      preferences: { themeStyle: 'ocean' },
+      preferences: completeRecord({ themeStyle: 'ocean' }),
       updatedAt: '2026-10-12T00:00:00.000Z',
     });
     mocks.putDisplayPreferences.mockRejectedValueOnce(new Error('云端写入失败'));
@@ -440,7 +572,15 @@ describe('display preferences remote sync', () => {
     expect(state.themeMode).toBe('light');
     expect(state.themeStyle).toBe('carbon');
     expect(state.showMetaLine).toBe(true);
-    expect(mocks.putDisplayPreferences).not.toHaveBeenCalled();
+
+    // 这里会发一次「历史字段补推」，但只能带缺失的那两个键：
+    // 带上任何旧账号的值（themeStyle / showMetaLine / …）都意味着跨账号污染又回来了。
+    const pushes = mocks.putDisplayPreferences.mock.calls;
+    expect(pushes).toHaveLength(1);
+    const patch = pushes[0]?.[1] as Record<string, unknown>;
+    expect(Object.keys(patch).sort()).toEqual(['executionTraceMode', 'showPinnedQuestion']);
+    expect(patch['executionTraceMode']).toBe('collapse-after-answer');
+    expect(patch['showPinnedQuestion']).toBe(true);
   });
 
   it('远端非法或未知字段被忽略，本机值保留', async () => {
@@ -483,7 +623,7 @@ describe('display preferences remote sync', () => {
     const { auth, display, sync } = await loadModules();
     setAuth(auth, { accessToken: 'token-b', email: 'user-b@example.com' });
     mocks.getDisplayPreferences.mockResolvedValue({
-      preferences: { themeStyle: 'forest' },
+      preferences: completeRecord({ themeStyle: 'forest' }),
       updatedAt: '2026-10-12T00:00:00.000Z',
     });
 
@@ -520,11 +660,57 @@ describe('display preferences remote sync', () => {
     expect(mocks.putDisplayPreferences).not.toHaveBeenCalled();
     expect(display.useDisplayPreferencesStore.getState().themeStyle).toBe('sakura');
 
+    // 状态必须**仍为 error**：这里若被刷成 `pending`（「正在保存到账号…」），
+    // 状态行上的「重试」按钮会随文案一起消失，而 `flushPush` 在方向未定时是直接
+    // return 的——用户就卡在一个永远不变的「正在保存」上，唯一的出路是等下次启动。
+    expect(sync.useDisplayPreferencesSyncStore.getState().status).toBe('error');
+
     // 手动重试：服务端有记录但本地有未推送改动 → 保留本地并推送。
     sync.useDisplayPreferencesSyncStore.getState().retry();
     await waitUntil(() => expect(mocks.putDisplayPreferences).toHaveBeenCalledTimes(1), 3000);
     const payload = mocks.putDisplayPreferences.mock.calls[0]?.[1] as Record<string, unknown>;
     expect(payload['themeStyle']).toBe('sakura');
     expect(display.useDisplayPreferencesStore.getState().themeStyle).toBe('sakura');
+  });
+
+  it('远端置顶列表回灌到 uiState（跨端恢复），非法项被丢弃', async () => {
+    const { auth, ui, sync } = await loadModules();
+    setAuth(auth);
+    mocks.getDisplayPreferences.mockResolvedValue({
+      preferences: completeRecord({ pinnedSessions: ['s-1', 42, 's-2'] }),
+      updatedAt: '2026-10-12T00:00:00.000Z',
+    });
+
+    startBootstrap(sync);
+    await waitUntil(() =>
+      expect(sync.useDisplayPreferencesSyncStore.getState().status).toBe('synced'),
+    );
+
+    expect(ui.useUIStateStore.getState().pinnedSessions).toEqual(['s-1', 's-2']);
+    // 回灌不等于需要回推。
+    expect(mocks.putDisplayPreferences).not.toHaveBeenCalled();
+  });
+
+  it('只有置顶变化才触发推送：面板开关等每端现场不携带置顶', async () => {
+    const { auth, ui, sync } = await loadModules();
+    setAuth(auth);
+    mocks.getDisplayPreferences.mockResolvedValue({ preferences: null, updatedAt: null });
+    mocks.putDisplayPreferences.mockResolvedValue({ preferences: {}, updatedAt: null });
+
+    startBootstrap(sync);
+    await waitUntil(() => expect(mocks.putDisplayPreferences).toHaveBeenCalledTimes(1), 3000);
+    const seedPayload = mocks.putDisplayPreferences.mock.calls[0]?.[1] as Record<string, unknown>;
+    expect(seedPayload['pinnedSessions']).toEqual([]);
+
+    // 每端现场变化（会话面板开关）不属于显示偏好，不应触发推送。
+    ui.useUIStateStore.getState().setReviewPanelOpened(true);
+    await new Promise((resolve) => setTimeout(resolve, 700));
+    expect(mocks.putDisplayPreferences).toHaveBeenCalledTimes(1);
+
+    // 置顶变化才推送，并且带上完整列表。
+    ui.useUIStateStore.getState().togglePinSession('s-9');
+    await waitUntil(() => expect(mocks.putDisplayPreferences).toHaveBeenCalledTimes(2), 3000);
+    const pinPayload = mocks.putDisplayPreferences.mock.calls[1]?.[1] as Record<string, unknown>;
+    expect(pinPayload['pinnedSessions']).toEqual(['s-9']);
   });
 });

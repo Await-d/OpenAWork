@@ -66,6 +66,43 @@ export type MessageLayoutMode = 'unified' | 'split';
 export type MetaLineScope = 'latest' | 'all';
 
 /**
+ * 执行过程的折叠方式（设置页「消息展示 → 折叠执行过程」）。
+ *
+ * 「执行过程」指一条助手消息里除最终回答正文之外的全部过程内容：
+ * 思考块、工具调用、事件行。档位只决定**过程段**的默认态；段内每张卡片
+ * 是展开还是折叠，仍由 `toolCallsExpandedByDefault` / `toolExpandedOverrides` /
+ * `reasoningExpandedByDefault` 决定。
+ *
+ * **唯一的例外是 `never-collapse`**：它除了让过程段不聚合（平铺），还经
+ * `useToolExpandDefault()`（工具卡）与 `AssistantReasoningBlock` 的
+ * `expandByDefault`（思考块）**强制展开卡片** —— 「过程始终展开」的档位名要求如此。
+ * 代价是该档会覆盖上面那些细项，设置页已写明这一点；`minimal` 则相反，它不渲染过程段。
+ *
+ * - `never-collapse`：完全不折叠
+ * - `collapse-after-answer`：回答完成后折叠（默认）
+ * - `collapse-always`：过程折叠（始终收成一行摘要）
+ * - `minimal`：简洁（不渲染过程，只保留运行中 / 待审批 / 失败等必须可见项）
+ */
+export type ExecutionTraceDisplayMode =
+  'never-collapse' | 'collapse-after-answer' | 'collapse-always' | 'minimal';
+
+/** 执行过程档位清单（供远端取值校验 / 设置页渲染迭代）。 */
+export const EXECUTION_TRACE_DISPLAY_MODES = [
+  'never-collapse',
+  'collapse-after-answer',
+  'collapse-always',
+  'minimal',
+] as const satisfies readonly ExecutionTraceDisplayMode[];
+
+/** 档位在设置页的文案（下拉项标题）。 */
+export const EXECUTION_TRACE_DISPLAY_MODE_LABELS: Record<ExecutionTraceDisplayMode, string> = {
+  'never-collapse': '完全不折叠',
+  'collapse-after-answer': '回答完成后折叠',
+  'collapse-always': '过程折叠',
+  minimal: '简洁',
+};
+
+/**
  * 将工具名映射到折叠类别，用于按类别控制工具调用的默认展开/折叠行为。
  */
 export function classifyToolName(toolName: string): ToolExpandCategory {
@@ -116,7 +153,14 @@ export const TOOL_EXPAND_CATEGORY_LABELS: Record<ToolExpandCategory, string> = {
 
 /**
  * 显示偏好设置——控制界面中各 UI 元素的显隐与行为。
- * 纯前端状态，持久化到 localStorage，不依赖后端。
+ *
+ * **持久化分两层**：localStorage 是本地即时缓存（首帧就要用，不能等网络），
+ * 远端 `user_display_preferences_v1` 是权威，负责跨设备 / 换 origin 恢复；
+ * 双向同步由 `display-preferences-sync.ts` 负责。因此「接口里新增一个设置项」
+ * 不等于「它会跨端记住」——还必须同时加进网关的
+ * `userDisplayPreferencesPayloadSchema`（`services/agent-gateway/src/user/`），
+ * 否则 zod 会静默剥除它。回归门：网关测试的
+ * 「网关 schema 覆盖客户端全部显示偏好字段」。
  *
  * 每个设置项都映射到系统中真实存在的 UI 元素：
  * - 消息元信息行（ChatPageSections.tsx 的 MetaLine）
@@ -163,6 +207,24 @@ export interface DisplayPreferencesStore {
   /** 统计信息的展示范围：仅最新一条 / 全部消息。 */
   metaLineScope: MetaLineScope;
   setMetaLineScope: (v: MetaLineScope) => void;
+
+  // ── 执行过程折叠 ────────────────────────────────────────
+
+  /**
+   * 执行过程（思考 / 工具调用 / 读写文件）的折叠方式。
+   * 语义与优先级见 `ExecutionTraceDisplayMode` 的注释。
+   */
+  executionTraceMode: ExecutionTraceDisplayMode;
+  setExecutionTraceMode: (v: ExecutionTraceDisplayMode) => void;
+
+  /**
+   * 是否在聊天页顶部固定显示「当前提问」（吸顶条）。
+   *
+   * 只控制**显隐**：判据、测量与跳转链路一直存在，关掉后不返回任何坐标。
+   * 搜索浮层打开时仍会临时让位（`enabled` 与它取与）。
+   */
+  showPinnedQuestion: boolean;
+  setShowPinnedQuestion: (v: boolean) => void;
 
   // ── 消息布局 ──────────────────────────────────────────────
 
@@ -252,6 +314,8 @@ type DisplayPreferenceValues = Omit<
   | 'setShowToolCount'
   | 'setShowMetaLine'
   | 'setMetaLineScope'
+  | 'setExecutionTraceMode'
+  | 'setShowPinnedQuestion'
   | 'setMessageLayout'
   | 'setShowReasoningBlock'
   | 'setReasoningExpandedByDefault'
@@ -275,7 +339,7 @@ const DISPLAY_PREFERENCES_STORAGE_KEY = 'openAwork-display-preferences';
  * 持久化结构版本号（persist 声明与手工备份写入必须共用同一常量，
  * 两处漂移会让 migrate 在每次刷新时误判旧数据）。
  */
-const DISPLAY_PREFERENCES_STORAGE_VERSION = 9;
+const DISPLAY_PREFERENCES_STORAGE_VERSION = 10;
 
 /**
  * 工具类别折叠默认值。
@@ -295,6 +359,17 @@ const DEFAULT_TOOL_EXPAND_OVERRIDES: ToolExpandOverrides = {
   other: false,
 };
 
+/**
+ * 主题的**出厂**默认值。
+ *
+ * 与 `DEFAULTS` 里的 `themeStyle` / `themeMode` 刻意不同：那两项在模块加载时
+ * 从 localStorage 读一次（首屏防闪——首帧就要是用户上次选的主题，不能先渲染
+ * carbon 再跳），因此它们承载的是「当前值」而不是「默认值」。任何「恢复默认」
+ * 语义都必须用这两个常量，不能展开 `DEFAULTS`。
+ */
+export const FACTORY_THEME_STYLE: ThemeStyle = 'carbon';
+export const FACTORY_THEME_MODE: ThemeMode = 'system';
+
 const DEFAULTS: DisplayPreferenceValues = {
   showMessageTimestamps: true,
   showProviderLabel: true,
@@ -309,6 +384,11 @@ const DEFAULTS: DisplayPreferenceValues = {
   // 默认只给最新一条消息展示统计信息：历史消息的「请求 N · $ · tokens · TPS」
   // 长会话里会形成刷屏式噪声，需要时可在 设置 → 显示 切回「全部消息」。
   metaLineScope: 'latest',
+  // 默认「回答完成后折叠」：回合进行中能实时看到模型在做什么，回合结束后
+  // 整段过程收成一行摘要，长会话不会被工具卡片刷屏。
+  executionTraceMode: 'collapse-after-answer',
+  // 吸顶条默认开启：它是「读长回复时我在答哪一问」的唯一提示，关掉需要用户明确选择。
+  showPinnedQuestion: true,
   messageLayout: 'unified',
   showReasoningBlock: true,
   reasoningExpandedByDefault: false,
@@ -321,8 +401,8 @@ const DEFAULTS: DisplayPreferenceValues = {
   showGatewayStatusIndicator: true,
   showTerminalButton: true,
   // 直接从 localStorage 读取，不依赖 Zustand persist 水合时序
-  themeMode: typeof window !== 'undefined' ? storageReadThemeMode() : 'system',
-  themeStyle: typeof window !== 'undefined' ? storageReadThemeStyle() : 'carbon',
+  themeMode: typeof window !== 'undefined' ? storageReadThemeMode() : FACTORY_THEME_MODE,
+  themeStyle: typeof window !== 'undefined' ? storageReadThemeStyle() : FACTORY_THEME_STYLE,
   fileIconTheme: 'material',
 };
 
@@ -345,6 +425,8 @@ export function pickDisplayPreferenceValues(
     showToolCount: state.showToolCount,
     showMetaLine: state.showMetaLine,
     metaLineScope: state.metaLineScope,
+    executionTraceMode: state.executionTraceMode,
+    showPinnedQuestion: state.showPinnedQuestion,
     messageLayout: state.messageLayout,
     showReasoningBlock: state.showReasoningBlock,
     reasoningExpandedByDefault: state.reasoningExpandedByDefault,
@@ -384,6 +466,7 @@ export const BOOLEAN_DISPLAY_PREFERENCE_KEYS = [
   'showReasoningBlock',
   'reasoningExpandedByDefault',
   'toolCallsExpandedByDefault',
+  'showPinnedQuestion',
   'showComposerStatsBar',
   'showVoiceInputButton',
   'showCommandPaletteButton',
@@ -437,6 +520,14 @@ export const useDisplayPreferencesStore = create<DisplayPreferencesStore>()(
       },
       setMetaLineScope: (v) => {
         set({ metaLineScope: v });
+        void persistToLocalStorage();
+      },
+      setExecutionTraceMode: (v) => {
+        set({ executionTraceMode: v });
+        void persistToLocalStorage();
+      },
+      setShowPinnedQuestion: (v) => {
+        set({ showPinnedQuestion: v });
         void persistToLocalStorage();
       },
       setMessageLayout: (v) => {
@@ -502,7 +593,17 @@ export const useDisplayPreferencesStore = create<DisplayPreferencesStore>()(
         void persistToLocalStorage();
       },
       resetToDefaults: () => {
-        set({ ...DEFAULTS });
+        // 主题两项**不能**靠展开 `DEFAULTS`：它们在模块加载时从 localStorage 读过一次，
+        // 拿到的是「当前值」而不是默认值，展开等于保持现状——「重置全部」对主题无效。
+        // 这里显式写回出厂默认，并同步独立镜像 key（`readThemeStyle` / `readThemeMode`
+        // 优先读它们，只改 store 会让下次启动又读回旧主题）。
+        storageWriteThemeStyle(FACTORY_THEME_STYLE);
+        storageWriteThemeMode(FACTORY_THEME_MODE);
+        set({
+          ...DEFAULTS,
+          themeStyle: FACTORY_THEME_STYLE,
+          themeMode: FACTORY_THEME_MODE,
+        });
         void persistToLocalStorage();
       },
     }),
@@ -512,6 +613,7 @@ export const useDisplayPreferencesStore = create<DisplayPreferencesStore>()(
       migrate: (persistedState, version) => {
         const state = persistedState as Partial<DisplayPreferenceValues> | undefined;
         if (!state) return state;
+        let next = state;
         if (version < 8) {
           // v8：文件编辑 / 写入默认直接展示内容变更（对齐参考实现 opencode 的文件卡）。
           // 旧版本默认值是 false，这里一次性升级为 true；用户仍可在设置中单独关闭。
@@ -519,12 +621,29 @@ export const useDisplayPreferencesStore = create<DisplayPreferencesStore>()(
           // 条件必须钉死在 `< 8` 而不是 `< DISPLAY_PREFERENCES_STORAGE_VERSION`：
           // 后者会在每次提升版本号（如 v9 新增 metaLineScope）时重跑本分支，
           // 把用户已经显式关闭的 fileEdit 又打开一次。
-          return {
-            ...state,
-            toolExpandedOverrides: { ...state.toolExpandedOverrides, fileEdit: true },
+          next = {
+            ...next,
+            // 用默认值打底：持久化数据里的 `toolExpandedOverrides` 可能是
+            // `Partial`（旧版本字段集合更少），直接展开会得到缺键的对象。
+            toolExpandedOverrides: {
+              ...DEFAULT_TOOL_EXPAND_OVERRIDES,
+              ...next.toolExpandedOverrides,
+              fileEdit: true,
+            },
           };
         }
-        return state;
+        if (version < 10) {
+          // v10：新增「折叠执行过程」档位（`executionTraceMode`）。
+          // 旧用户只有「工具调用默认展开」这一个布尔，按它推导最接近的档位：
+          // 开启 → 完全不折叠；关闭 → 回答完成后折叠（新默认）。
+          // 同样钉死 `< 10`，避免以后提版本时把用户的显式选择覆盖掉。
+          const expandedByDefault = next.toolCallsExpandedByDefault === true;
+          next = {
+            ...next,
+            executionTraceMode: expandedByDefault ? 'never-collapse' : 'collapse-after-answer',
+          };
+        }
+        return next;
       },
       storage: createJSONStorage(() => localStorage),
       partialize: (s) => pickDisplayPreferenceValues(s),

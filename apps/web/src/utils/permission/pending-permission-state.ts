@@ -9,6 +9,8 @@ export interface SessionPendingPermissionState extends Pick<
   | 'reason'
   | 'riskLevel'
   | 'previewAction'
+  /** 待执行内容原文（仅 `run_code` / PTC）：弹窗渲染成代码块。 */
+  | 'codePreview'
   | 'always'
   | 'alwaysGroups'
 > {
@@ -26,6 +28,8 @@ export function toSessionPendingPermissionStateFromRequest(
 
   return {
     previewAction: request.previewAction,
+    // 代码原文必须跟着传递：`previewAction` 只有一句概括，审批人看不到要批准的代码。
+    ...(request.codePreview ? { codePreview: request.codePreview } : {}),
     reason: request.reason,
     requestId: request.requestId,
     riskLevel: request.riskLevel,
