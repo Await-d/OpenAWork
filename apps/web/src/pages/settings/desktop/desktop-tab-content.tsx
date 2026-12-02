@@ -13,10 +13,13 @@ import {
   waitForGatewayHealth,
 } from '../../../utils/gateway/desktop-gateway.js';
 import { DesktopWebAccessSection } from './desktop-web-access-section.js';
+import { GatewayStorageFacts } from './gateway-storage-facts.js';
+import { GatewayDeploymentSection } from './gateway-deployment-section.js';
+import { useGatewayStorageConsole } from './use-gateway-storage-info.js';
 import { isTauri, tauriInvoke } from '../shared/settings-page-helpers.js';
 import { SettingsOptionCardRow } from '../shared/settings-option-card-row.js';
 import { SETTINGS_CARD_ROW_STYLE } from '../shared/settings-row.js';
-import { BP, BS_GHOST, IS, SS, ST } from '../shared/settings-section-styles.js';
+import { BP, BS_GHOST, PATH_BOX, SS, ST } from '../shared/settings-section-styles.js';
 import {
   SettingsSegmentedRow,
   type SettingsSegmentedOption,
@@ -119,16 +122,6 @@ const IDLE_LOCK_SEGMENT_OPTIONS: readonly SettingsSegmentedOption<string>[] = ID
 /** PIN 管理面板的交互阶段。 */
 type PinPanelMode = 'idle' | 'set' | 'change' | 'remove';
 
-const PATH_BOX: React.CSSProperties = {
-  ...IS,
-  flex: 1,
-  fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
-  fontSize: 11,
-  whiteSpace: 'nowrap',
-  overflow: 'hidden',
-  textOverflow: 'ellipsis',
-};
-
 const DANGER_BTN: React.CSSProperties = {
   ...BS_GHOST,
   color: 'var(--danger)',
@@ -168,6 +161,19 @@ export function DesktopTabContent() {
   const setGatewayUrl = useAuthStore((state) => state.setGatewayUrl);
   const setWebAccess = useAuthStore((state) => state.setWebAccess);
 
+  /**
+   * 网关进程**实际使用**的数据目录。
+   *
+   * 这一份与 `get_desktop_settings` 的 `effectiveDataRoot` 不是同一个东西：后者是
+   * 「桌面端准备让 sidecar 用哪个目录」，浏览器环境下拿不到（`refresh()` 会填空串），
+   * 而部署在容器 / 远端主机上的网关根本不受它影响。所以真实路径一律以服务端为准，
+   * 桌面端那份只作为迁移动作的输入。
+   */
+  const gatewayStorage = useGatewayStorageConsole(gatewayUrl, accessToken);
+  // 迁移 / 重置之后网关进程换了目录，但 `gatewayUrl` 往往不变（同一端口重启），
+  // 依赖它重拉不会触发——必须显式刷新，否则「网关进程实际使用」一直停在旧路径。
+  const reloadGatewayStorage = gatewayStorage.reload;
+
   const [view, setView] = useState<DesktopSettingsView | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -185,7 +191,9 @@ export function DesktopTabContent() {
 
   const refresh = useCallback(async () => {
     if (!isTauri) {
-      // 非 Tauri 环境（Web 浏览器）使用默认值，允许用户在 Web 端预览和修改设置
+      // 非 Tauri 环境（Web 浏览器）：桌面端专属字段（关闭行为 / 更新渠道 / 灵动岛 /
+      // 开机自启 / 解锁 PIN / 本地数据目录）在渲染层已整块隐藏，这些占位值只用于
+      // 让页面结构渲染完成——它们不会被读取，也不会被写回任何地方。
       setView({
         closeBehavior: 'ask',
         hasSeenTrayHint: false,
@@ -293,6 +301,9 @@ export function DesktopTabContent() {
       // 用户下次在「连接与模型」页启用本地网关时，会用新 data_root 启动。
       if (!webAccessEnabled) {
         setBusy(null);
+        // 迁移已完成但 sidecar 没重启（远程 / 未启用本地网关），网关进程仍在旧目录——
+        // 刷新一次让用户看到「桌面端认为的目录」与「网关实际用的目录」的差异。
+        reloadGatewayStorage();
         return;
       }
 
@@ -321,8 +332,17 @@ export function DesktopTabContent() {
       setGatewayUrl(nextGatewayUrl);
       setWebAccess(true, webPort);
       setBusy(null);
+      reloadGatewayStorage();
     },
-    [setAuth, setGatewayUrl, setWebAccess, webAccessEnabled, webExposeLan, webPort],
+    [
+      reloadGatewayStorage,
+      setAuth,
+      setGatewayUrl,
+      setWebAccess,
+      webAccessEnabled,
+      webExposeLan,
+      webPort,
+    ],
   );
 
   const pickAndMigrate = useCallback(async () => {
@@ -700,155 +720,178 @@ export function DesktopTabContent() {
         </div>
       ) : null}
 
-      <section style={SS}>
-        <h3 style={ST}>关闭行为</h3>
-        <SettingsOptionCardRow
-          description="设置点击主窗口右上角 X 时的行为。修改即时生效。"
-          options={CLOSE_BEHAVIOR_OPTIONS.map((opt) => ({
-            value: opt.value,
-            label: opt.label,
-            description: opt.description,
-          }))}
-          value={view.closeBehavior}
-          onChange={(next) => handleSetCloseBehavior(next)}
-          minCardWidth={180}
-        />
-      </section>
-
-      <section style={SS}>
-        <h3 style={ST}>更新渠道</h3>
-        <SettingsSegmentedRow
-          title="选择更新渠道"
-          description="预览版可抢先体验最新功能，发行版经过更充分的测试。切换后下次检查更新将使用新渠道。"
-          options={CHANNEL_SEGMENT_OPTIONS}
-          value={view.updateChannel}
-          onChange={(next) => void updateChannel(next)}
-          ariaLabel="选择更新渠道"
-        />
-      </section>
-
-      <section style={SS}>
-        <h3 style={ST}>灵动岛</h3>
-        <div style={SETTINGS_CARD_ROW_STYLE}>
-          <div style={{ minWidth: 0, flex: 1 }}>
-            <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--fg-strong)' }}>
-              在屏幕顶部显示灵动岛浮窗
-            </div>
-            <div
-              style={{
-                marginTop: 3,
-                fontSize: 11,
-                lineHeight: 1.5,
-                color: 'var(--fg-muted)',
-              }}
-            >
-              置顶浮窗实时展示 Agent 状态与网关健康;悬停展开会话摘要,点击可跳转。 快捷键 Alt+Shift+I
-              可随时显示 / 隐藏。
-            </div>
-          </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
-            <SettingsToggle
-              ariaLabel="灵动岛"
-              checked={view.islandEnabled}
-              disabled={migrationInFlight}
-              onChange={() => void updateIslandEnabled(!view.islandEnabled)}
-            />
-          </div>
+      {!isTauri ? (
+        <div
+          role="note"
+          style={{
+            padding: '10px 12px',
+            borderRadius: 8,
+            border: '1px solid var(--border-subtle)',
+            background: 'var(--bg-overlay)',
+            color: 'var(--fg-muted)',
+            fontSize: 11,
+            lineHeight: 1.6,
+          }}
+        >
+          下面这些桌面端专属项（关闭行为 / 更新渠道 / 灵动岛 / 开机自启 / 解锁 PIN）由
+          <strong>桌面端进程</strong>管理。在浏览器里它们展示的是默认值，点击修改会提示
+          「仅在桌面端应用内生效」——保留展示是为了让你能看到当前配置，而不是整块消失。
+          下方「数据根目录」在浏览器里<strong>可以直接改</strong>（写入网关引导配置，重启后生效）。
         </div>
-      </section>
+      ) : null}
 
-      <section style={SS}>
-        <h3 style={ST}>开机自启</h3>
-        <div style={SETTINGS_CARD_ROW_STYLE}>
-          <div style={{ minWidth: 0, flex: 1 }}>
-            <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--fg-strong)' }}>
-              开机时自动启动 OpenAWork
-            </div>
-            <div
-              style={{
-                marginTop: 3,
-                fontSize: 11,
-                lineHeight: 1.5,
-                color: 'var(--fg-muted)',
-              }}
-            >
-              通过系统级机制注册（Windows: 注册表 Run 项 / macOS: LaunchAgent / Linux: autostart）。
-            </div>
-          </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
-            {busy === 'autostart' ? (
-              <span
-                aria-hidden
+      <>
+        <section style={SS}>
+          <h3 style={ST}>关闭行为</h3>
+          <SettingsOptionCardRow
+            description="设置点击主窗口右上角 X 时的行为。修改即时生效。"
+            options={CLOSE_BEHAVIOR_OPTIONS.map((opt) => ({
+              value: opt.value,
+              label: opt.label,
+              description: opt.description,
+            }))}
+            value={view.closeBehavior}
+            onChange={(next) => handleSetCloseBehavior(next)}
+            minCardWidth={180}
+          />
+        </section>
+
+        <section style={SS}>
+          <h3 style={ST}>更新渠道</h3>
+          <SettingsSegmentedRow
+            title="选择更新渠道"
+            description="预览版可抢先体验最新功能，发行版经过更充分的测试。切换后下次检查更新将使用新渠道。"
+            options={CHANNEL_SEGMENT_OPTIONS}
+            value={view.updateChannel}
+            onChange={(next) => void updateChannel(next)}
+            ariaLabel="选择更新渠道"
+          />
+        </section>
+
+        <section style={SS}>
+          <h3 style={ST}>灵动岛</h3>
+          <div style={SETTINGS_CARD_ROW_STYLE}>
+            <div style={{ minWidth: 0, flex: 1 }}>
+              <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--fg-strong)' }}>
+                在屏幕顶部显示灵动岛浮窗
+              </div>
+              <div
                 style={{
-                  width: 12,
-                  height: 12,
-                  borderRadius: '50%',
-                  border: '2px solid var(--accent)',
-                  borderTopColor: 'transparent',
-                  animation: 'desktop-settings-spin 0.8s linear infinite',
-                  flexShrink: 0,
-                }}
-              />
-            ) : null}
-            <SettingsToggle
-              ariaLabel="开机自启"
-              checked={view.autostartEnabled}
-              disabled={busy === 'autostart' || migrationInFlight}
-              onChange={() => void toggleAutostart()}
-            />
-          </div>
-        </div>
-        {autostartMsg ? (
-          <div
-            role={autostartMsg.type === 'error' ? 'alert' : 'status'}
-            aria-live="polite"
-            style={{
-              display: 'flex',
-              alignItems: 'flex-start',
-              gap: 8,
-              padding: '8px 12px',
-              borderRadius: 8,
-              fontSize: 11,
-              lineHeight: 1.5,
-              border:
-                autostartMsg.type === 'success'
-                  ? '1px solid color-mix(in srgb, var(--success) 35%, transparent)'
-                  : '1px solid color-mix(in srgb, var(--danger) 40%, transparent)',
-              background:
-                autostartMsg.type === 'success'
-                  ? 'color-mix(in srgb, var(--success) 8%, transparent)'
-                  : 'color-mix(in srgb, var(--danger) 8%, transparent)',
-              color: autostartMsg.type === 'success' ? 'var(--success)' : 'var(--danger)',
-            }}
-          >
-            <span aria-hidden style={{ fontSize: 13, lineHeight: 1, flexShrink: 0 }}>
-              {autostartMsg.type === 'success' ? '✓' : '✕'}
-            </span>
-            <span>{autostartMsg.text}</span>
-            {autostartMsg.type === 'error' ? (
-              <button
-                type="button"
-                aria-label="关闭提示"
-                onClick={() => setAutostartMsg(null)}
-                style={{
-                  marginLeft: 'auto',
-                  background: 'none',
-                  border: 'none',
-                  cursor: 'pointer',
-                  color: 'inherit',
-                  opacity: 0.7,
-                  padding: '0 2px',
-                  fontSize: 13,
-                  lineHeight: 1,
-                  flexShrink: 0,
+                  marginTop: 3,
+                  fontSize: 11,
+                  lineHeight: 1.5,
+                  color: 'var(--fg-muted)',
                 }}
               >
-                ×
-              </button>
-            ) : null}
+                置顶浮窗实时展示 Agent 状态与网关健康;悬停展开会话摘要,点击可跳转。 快捷键
+                Alt+Shift+I 可随时显示 / 隐藏。
+              </div>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+              <SettingsToggle
+                ariaLabel="灵动岛"
+                checked={view.islandEnabled}
+                disabled={migrationInFlight}
+                onChange={() => void updateIslandEnabled(!view.islandEnabled)}
+              />
+            </div>
           </div>
-        ) : null}
-      </section>
+        </section>
+
+        <section style={SS}>
+          <h3 style={ST}>开机自启</h3>
+          <div style={SETTINGS_CARD_ROW_STYLE}>
+            <div style={{ minWidth: 0, flex: 1 }}>
+              <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--fg-strong)' }}>
+                开机时自动启动 OpenAWork
+              </div>
+              <div
+                style={{
+                  marginTop: 3,
+                  fontSize: 11,
+                  lineHeight: 1.5,
+                  color: 'var(--fg-muted)',
+                }}
+              >
+                通过系统级机制注册（Windows: 注册表 Run 项 / macOS: LaunchAgent / Linux:
+                autostart）。
+              </div>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+              {busy === 'autostart' ? (
+                <span
+                  aria-hidden
+                  style={{
+                    width: 12,
+                    height: 12,
+                    borderRadius: '50%',
+                    border: '2px solid var(--accent)',
+                    borderTopColor: 'transparent',
+                    animation: 'desktop-settings-spin 0.8s linear infinite',
+                    flexShrink: 0,
+                  }}
+                />
+              ) : null}
+              <SettingsToggle
+                ariaLabel="开机自启"
+                checked={view.autostartEnabled}
+                disabled={busy === 'autostart' || migrationInFlight}
+                onChange={() => void toggleAutostart()}
+              />
+            </div>
+          </div>
+          {autostartMsg ? (
+            <div
+              role={autostartMsg.type === 'error' ? 'alert' : 'status'}
+              aria-live="polite"
+              style={{
+                display: 'flex',
+                alignItems: 'flex-start',
+                gap: 8,
+                padding: '8px 12px',
+                borderRadius: 8,
+                fontSize: 11,
+                lineHeight: 1.5,
+                border:
+                  autostartMsg.type === 'success'
+                    ? '1px solid color-mix(in srgb, var(--success) 35%, transparent)'
+                    : '1px solid color-mix(in srgb, var(--danger) 40%, transparent)',
+                background:
+                  autostartMsg.type === 'success'
+                    ? 'color-mix(in srgb, var(--success) 8%, transparent)'
+                    : 'color-mix(in srgb, var(--danger) 8%, transparent)',
+                color: autostartMsg.type === 'success' ? 'var(--success)' : 'var(--danger)',
+              }}
+            >
+              <span aria-hidden style={{ fontSize: 13, lineHeight: 1, flexShrink: 0 }}>
+                {autostartMsg.type === 'success' ? '✓' : '✕'}
+              </span>
+              <span>{autostartMsg.text}</span>
+              {autostartMsg.type === 'error' ? (
+                <button
+                  type="button"
+                  aria-label="关闭提示"
+                  onClick={() => setAutostartMsg(null)}
+                  style={{
+                    marginLeft: 'auto',
+                    background: 'none',
+                    border: 'none',
+                    cursor: 'pointer',
+                    color: 'inherit',
+                    opacity: 0.7,
+                    padding: '0 2px',
+                    fontSize: 13,
+                    lineHeight: 1,
+                    flexShrink: 0,
+                  }}
+                >
+                  ×
+                </button>
+              ) : null}
+            </div>
+          ) : null}
+        </section>
+      </>
 
       <DesktopWebAccessSection
         webPort={webPort}
@@ -862,79 +905,99 @@ export function DesktopTabContent() {
 
       <section style={SS}>
         <h3 style={ST}>数据根目录</h3>
-        <div style={{ fontSize: 11, color: 'var(--fg-muted)', lineHeight: 1.5 }}>
-          所有桌面端持久化数据（Gateway 数据库、缓存等）的存放根目录。 切换后将自动停止 sidecar，把
-          <code
-            style={{
-              padding: '0 4px',
-              borderRadius: 4,
-              background: 'var(--surface-raised, var(--bg-overlay))',
-              fontFamily: 'ui-monospace, monospace',
-            }}
-          >
-            agent-gateway/
-          </code>
-          子目录拷贝到新位置并校验，成功后删除原位置。
-          <strong> 注意：</strong> <code>desktop-settings.json</code> 始终保留在
-          <code
-            style={{
-              padding: '0 4px',
-              borderRadius: 4,
-              background: 'var(--surface-raised, var(--bg-overlay))',
-              fontFamily: 'ui-monospace, monospace',
-            }}
-          >
-            ~/.openAwork/
-          </code>
-          ，不随此设置迁移。
-        </div>
-
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-          <span style={{ fontSize: 11, color: 'var(--fg-default)', fontWeight: 600 }}>
-            当前生效的数据目录
-          </span>
-          <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-            <code style={PATH_BOX} title={view.effectiveDataRoot}>
-              {view.effectiveDataRoot}
-            </code>
-            <button
-              type="button"
-              style={BS_GHOST}
-              onClick={() => void openSettingsFile()}
-              disabled={migrationInFlight}
-            >
-              在文件管理器中打开
-            </button>
-          </div>
-          {view.customDataRoot ? (
-            <div style={{ fontSize: 10, color: 'var(--fg-muted)' }}>
-              已自定义；默认为 <code>{view.defaultDataRoot}</code>
+        {isTauri ? (
+          <>
+            <div style={{ fontSize: 11, color: 'var(--fg-muted)', lineHeight: 1.5 }}>
+              所有桌面端持久化数据（Gateway 数据库、缓存等）的存放根目录。 切换后将自动停止
+              sidecar，把
+              <code
+                style={{
+                  padding: '0 4px',
+                  borderRadius: 4,
+                  background: 'var(--surface-raised, var(--bg-overlay))',
+                  fontFamily: 'ui-monospace, monospace',
+                }}
+              >
+                agent-gateway/
+              </code>
+              子目录拷贝到新位置并校验，成功后删除原位置。
+              <strong> 注意：</strong> <code>desktop-settings.json</code> 始终保留在
+              <code
+                style={{
+                  padding: '0 4px',
+                  borderRadius: 4,
+                  background: 'var(--surface-raised, var(--bg-overlay))',
+                  fontFamily: 'ui-monospace, monospace',
+                }}
+              >
+                ~/.openAwork/
+              </code>
+              ，不随此设置迁移。
             </div>
-          ) : (
-            <div style={{ fontSize: 10, color: 'var(--fg-muted)' }}>当前使用默认根目录</div>
-          )}
-        </div>
 
-        <div style={{ display: 'flex', gap: 8, marginTop: 4, flexWrap: 'wrap' }}>
-          <button
-            type="button"
-            style={BP}
-            onClick={() => void pickAndMigrate()}
-            disabled={migrationInFlight}
-          >
-            {busy?.startsWith('migrate:') ? '迁移中…' : '选择新目录并迁移'}
-          </button>
-          {view.customDataRoot ? (
-            <button
-              type="button"
-              style={DANGER_BTN}
-              onClick={() => void resetToDefault()}
-              disabled={migrationInFlight}
-            >
-              {busy?.startsWith('reset:') ? '重置中…' : '重置为默认目录'}
-            </button>
-          ) : null}
-        </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              <span style={{ fontSize: 11, color: 'var(--fg-default)', fontWeight: 600 }}>
+                当前生效的数据目录
+              </span>
+              <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                <code style={PATH_BOX} title={view.effectiveDataRoot}>
+                  {view.effectiveDataRoot}
+                </code>
+                <button
+                  type="button"
+                  style={BS_GHOST}
+                  onClick={() => void openSettingsFile()}
+                  disabled={migrationInFlight}
+                >
+                  在文件管理器中打开
+                </button>
+              </div>
+              {view.customDataRoot ? (
+                <div style={{ fontSize: 10, color: 'var(--fg-muted)' }}>
+                  已自定义；默认为 <code>{view.defaultDataRoot}</code>
+                </div>
+              ) : (
+                <div style={{ fontSize: 10, color: 'var(--fg-muted)' }}>当前使用默认根目录</div>
+              )}
+            </div>
+
+            <div style={{ display: 'flex', gap: 8, marginTop: 4, flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                style={BP}
+                onClick={() => void pickAndMigrate()}
+                disabled={migrationInFlight}
+              >
+                {busy?.startsWith('migrate:') ? '迁移中…' : '选择新目录并迁移'}
+              </button>
+              {view.customDataRoot ? (
+                <button
+                  type="button"
+                  style={DANGER_BTN}
+                  onClick={() => void resetToDefault()}
+                  disabled={migrationInFlight}
+                >
+                  {busy?.startsWith('reset:') ? '重置中…' : '重置为默认目录'}
+                </button>
+              ) : null}
+            </div>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              <span style={{ fontSize: 11, color: 'var(--fg-default)', fontWeight: 600 }}>
+                网关进程实际使用
+              </span>
+              <GatewayStorageFacts state={gatewayStorage} />
+            </div>
+          </>
+        ) : (
+          <>
+            <div style={{ fontSize: 11, color: 'var(--fg-muted)', lineHeight: 1.6 }}>
+              这个页面连接的是远端 / 容器中部署的网关。数据目录与端口由网关进程启动时读取，
+              在这里修改会先写入引导配置并（迁移时）拷贝数据，<strong>重启网关后生效</strong>。
+            </div>
+            <GatewayDeploymentSection state={gatewayStorage} />
+          </>
+        )}
       </section>
 
       <section style={SS}>
@@ -1263,8 +1326,8 @@ export function DesktopTabContent() {
           {view.settingsFilePath}
         </code>
         <div style={{ fontSize: 10, color: 'var(--fg-muted)' }}>
-          系统首次启动若检测到旧位置（<code>%APPDATA%\com.openAwork.desktop\settings.json</code>），
-          会自动迁移到上述新位置，无需手动处理。
+          系统首次启动若检测到旧位置（<code>%APPDATA%\com.openAwork.desktop\settings.json</code>
+          ）， 会自动迁移到上述新位置，无需手动处理。
         </div>
       </section>
     </div>

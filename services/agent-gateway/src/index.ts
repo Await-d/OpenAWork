@@ -7,15 +7,18 @@ import { WorkflowLogger } from '@openAwork/logger';
 import { ConfigService, LoggerService, makeEffectRuntime } from './runtime/effect-runtime.js';
 import authPlugin from './infra/auth.js';
 import { registerErrorHandler } from './infra/error-handler.js';
-import { bindGatewayLogger } from './infra/gateway-logger.js';
+import { bindGatewayLogger, logGatewayInfo } from './infra/gateway-logger.js';
 import { markGatewayShuttingDown } from './infra/gateway-lifecycle.js';
+import { runShutdownStep } from './infra/shutdown-step.js';
 import { abortAllInFlightStreamRequests } from './routes/stream-cancellation.js';
+import { killAllPersistentTerminals } from './session/persistent-terminals.js';
 import { makeGatewayMetrics } from './infra/gateway-metrics.js';
 import { registerOpenApi } from './infra/openapi.js';
 import {
   connectDb,
   closeDb,
   db,
+  getCurrentDbPath,
   migrate,
   sqliteGet,
   sqliteRun,
@@ -37,6 +40,7 @@ import { installProcessSafetyHandlers } from './infra/process-safety.js';
 import { resolveWsMaxPayloadBytes } from './infra/ws-payload-limit.js';
 import { GATEWAY_MAX_PARAM_LENGTH } from './infra/router-options.js';
 import { resolveGatewayCodegraphDatabasePath } from './infra/storage-paths.js';
+import { readBootstrapConfigCached } from './infra/gateway-bootstrap-config.js';
 import {
   resolveCodegraphStartupAutoInstall,
   runCodegraphStartupPreflight,
@@ -53,6 +57,27 @@ const ADMIN_PASSWORD = globalThis.process?.env['ADMIN_PASSWORD'] ?? 'admin123456
  * 回合把退出流程挂到用户以为「关不掉」的程度。超时后继续关闭并告警。
  */
 const GATEWAY_SHUTDOWN_ABORT_TIMEOUT_MS = 5_000;
+
+/**
+ * 整段关闭的硬上限（`requestShutdown` 的兜底）。
+ *
+ * `onClose` 里每步有 3s 预算，但「新增步骤漏加预算」「某个分支绕过 runShutdownStep」
+ * 仍可能把总时长推过 systemd 的 `TimeoutStopSec`（60s）——那时进程会被 SIGKILL，
+ * 跳过 `closeDb()` 的 WAL 收尾（下次启动可能撞 EBUSY / 陈旧 WAL）。
+ * 45s 留出 15s 余量给 systemd 的 SIGTERM 处理与日志落盘，到点主动 exit(1)：
+ * 失败形态可控（日志里有原因），而不是被外部静默杀掉。
+ */
+const GATEWAY_SHUTDOWN_HARD_TIMEOUT_MS = 45_000;
+
+/**
+ * `app.close()` 已 resolve 之后的宽限期。
+ *
+ * 关闭步骤超时只是「不再等它」，并不释放它持有的句柄（渠道 socket、MCP 子进程管道）。
+ * 这些 ref'd 句柄会让事件循环保持非空，进程于是继续活着直到 systemd 的 `TimeoutStopSec`
+ * ——那正是本改动要消除的症状，所以收尾后必须留一道主动退出的兜底。
+ * 定时器 `unref()`：句柄都释放时它不会阻止进程自然退出；只有残留时才在宽限期后动手。
+ */
+const GATEWAY_SHUTDOWN_EXIT_GRACE_MS = 3_000;
 
 /**
  * 只在 users 表为空时播种默认管理员。
@@ -116,6 +141,7 @@ import { browserLiveRoutes } from './routes/browser-live.js';
 import { sshRoutes } from './routes/ssh.js';
 import { toolsRoutes } from './routes/tools.js';
 import { artifactsRoutes } from './routes/artifacts.js';
+import { subCallOutputRoutes } from './routes/sub-call-output.js';
 import { reconcileAllSessionRuntimes } from './session/session-runtime-reconciler.js';
 import { startEventLoopLagMonitor } from './infra/event-loop-lag-monitor.js';
 import { reconcileStaleRunningTerminalsAtBoot } from './session/session-terminal-registry.js';
@@ -130,6 +156,7 @@ import { notificationEventsRoutes } from './routes/notification-events.js';
 import { sessionImagesRoutes } from './routes/session-images.js';
 import { sessionTerminalsRoutes } from './routes/session-terminals.js';
 import { portsRoutes } from './routes/ports.js';
+import { systemRoutes } from './routes/system.js';
 import { mcpEventsRoutes } from './routes/mcp-events.js';
 import { cronEventsRoutes } from './routes/cron-events.js';
 import { mcpOAuthRoutes } from './routes/mcp-oauth.js';
@@ -138,6 +165,7 @@ import { ensurePluginsLoaded } from './runtime/plugin-host.js';
 import { shutdownTeamRuntimeTelemetry } from './team/team-runtime-telemetry.js';
 import { shutdownTelemetry } from './telemetry/telemetry-service.js';
 import { migrateTelemetryDb, cleanupStaleDedupEntries } from './telemetry/telemetry-db.js';
+import { startComposerQueueIdleSweep } from './session/composer-queue-idle-sweep.js';
 import { pruneStaleSpilledToolOutputs } from './tools/tool-output-spill.js';
 
 // 方案 5：加载所有内置 provider 插件
@@ -169,11 +197,22 @@ const app = Fastify({
   routerOptions: { maxParamLength: GATEWAY_MAX_PARAM_LENGTH },
 });
 
+/**
+ * bootstrap 里的端口覆盖写回 `process.env`。
+ *
+ * 必须在**任何读取 `GATEWAY_PORT` 的代码之前**（Effect ConfigService、`routes/pairing.ts`
+ * 的 QR hostUrl、`ports/listening-ports.ts` 的网关端口过滤都直接读 env）。只改
+ * `gatewayEnv` 会让这三处各读各的，出现「监听在新端口、二维码里还是旧端口」。
+ */
+const bootstrapPort = readBootstrapConfigCached()?.port;
+if (bootstrapPort !== undefined) {
+  globalThis.process.env['GATEWAY_PORT'] = String(bootstrapPort);
+}
+
 const gatewayEnv = {
   ...globalThis.process?.env,
   GATEWAY_HOST: globalThis.process?.env['GATEWAY_HOST'] ?? '0.0.0.0',
 };
-
 // 让请求上下文之外的位置（流式执行深层 catch、后台定时器、团队运行时等）也能把错误
 // 写进同一条结构化日志，而不是退回无法按级别过滤的 console.*。
 bindGatewayLogger(app.log);
@@ -248,7 +287,16 @@ export const OPENAWORK_BASE_URL = (globalThis.process?.env['OPENAWORK_BASE_URL']
 await app.register(cors, { origin: true });
 await app.register(compress, {
   threshold: 1024,
-  encodings: ['gzip', 'deflate'],
+  // `br` 是**能力声明**，不是当前浏览器的实际收益——别把这一行当绩效手段。
+  //
+  // @fastify/compress 用 negotiator 按客户端 accept-encoding 的 q 值排序选编码，
+  // 而 Chrome / Firefox 发的是 `gzip, deflate, br, zstd`（同 q、gzip 在前）：
+  // 实测协商结果仍是 **gzip**（`deflate, gzip, br` 的客户端甚至拿到 deflate）。
+  // 只有显式偏好 br 的客户端（部分 SDK / 未来的浏览器默认序）才会走到 br。
+  //
+  // 保留它的成本为零（默认 brotli quality 4，且只有协商到 br 时才执行）；真正的
+  // 体积优化来自 `/recovery` 的 `childTurnLimit` 与出口瘦身，不是这里。
+  encodings: ['br', 'gzip', 'deflate'],
 });
 // Cap inbound WS frame size (ws defaults to 100 MiB) so authenticated
 // clients can't push oversized frames into the per-frame JSON parsers on
@@ -299,6 +347,7 @@ await app.register(browserLiveRoutes);
 await app.register(sshRoutes);
 await app.register(toolsRoutes);
 await app.register(artifactsRoutes);
+await app.register(subCallOutputRoutes);
 await app.register(localSkillsRoutes);
 await app.register(systemSkillsRoutes);
 await app.register(skillsRoutes);
@@ -315,6 +364,7 @@ await app.register(notificationEventsRoutes);
 await app.register(sessionImagesRoutes);
 await app.register(sessionTerminalsRoutes);
 await app.register(portsRoutes);
+await app.register(systemRoutes);
 await app.register(mcpEventsRoutes);
 await app.register(cronEventsRoutes);
 await app.register(mcpOAuthRoutes);
@@ -389,6 +439,17 @@ app.addHook('onClose', async () => {
   } catch (err) {
     app.log.error({ err }, 'abortAllInFlightStreamRequests failed');
   }
+  // 持久终端（终端面板的 shell 及其前台命令）要在拆别的子系统之前收掉：它们是网关的
+  // 子进程，主进程被 SIGKILL 时会留在 cgroup 里变成「重启后看不见也关不掉」的孤儿。
+  // 放在 abort 之后：此时在飞回合已中止，不会再有新的终端写入。
+  await runShutdownStep(
+    'session.terminals.kill-all',
+    () => {
+      const killed = killAllPersistentTerminals();
+      if (killed > 0) app.log.info({ killed }, 'gateway shutdown: 已终止持久终端');
+    },
+    { logger: app.log },
+  );
   // Cron timers + messaging-channel websockets first — both wrap
   // setInterval / external connections that would otherwise leak
   // across hot-restart cycles. Each branch is isolated so a single
@@ -398,54 +459,40 @@ app.addHook('onClose', async () => {
   } catch (err) {
     app.log.error({ err }, 'cronScheduler.stopAll failed');
   }
-  try {
-    await dispatchScheduler.stop();
-  } catch (err) {
-    app.log.error({ err }, 'dispatchScheduler.stop failed');
-  }
-  try {
-    await backgroundScheduler.stopAll();
-  } catch (err) {
-    app.log.error({ err }, 'backgroundScheduler.stopAll failed');
-  }
-  try {
-    const { stopInboundDeliveries } =
-      await import('./handoff/workflow/inbound-delivery-dispatcher.js');
-    await stopInboundDeliveries();
-  } catch (err) {
-    app.log.error({ err }, 'stopInboundDeliveries failed');
-  }
-  try {
-    await channelManager.stopAll();
-  } catch (err) {
-    app.log.error({ err }, 'channelManager.stopAll failed');
-  }
+  await runShutdownStep('dispatchScheduler.stop', () => dispatchScheduler.stop(), {
+    logger: app.log,
+  });
+  await runShutdownStep('backgroundScheduler.stopAll', () => backgroundScheduler.stopAll(), {
+    logger: app.log,
+  });
+  await runShutdownStep(
+    'handoff.stopInboundDeliveries',
+    async () => {
+      const { stopInboundDeliveries } =
+        await import('./handoff/workflow/inbound-delivery-dispatcher.js');
+      await stopInboundDeliveries();
+    },
+    { logger: app.log },
+  );
+  await runShutdownStep('channelManager.stopAll', () => channelManager.stopAll(), {
+    logger: app.log,
+  });
   // §0.155: isolate this branch like every sibling. `lspManager.shutdown()`
   // is allSettled-based today (so it should not reject), but it was the ONE
   // unwrapped await sitting AHEAD of the WAL-critical `closeDb()` — if it ever
   // rejected (a future LSPManager change, a throwing `this.clients` getter)
   // the DB handle would never close and the next boot would hit EBUSY / a
   // stale WAL. Match the hook's stated "each branch isolated" invariant.
-  try {
-    await lspManager.shutdown();
-  } catch (err) {
-    app.log.error({ err }, 'lspManager.shutdown failed');
-  }
-  try {
-    await skillMcpPool.disconnectAll();
-  } catch (err) {
-    app.log.error({ err }, 'skillMcpPool.disconnectAll failed');
-  }
-  try {
-    await shutdownTeamRuntimeTelemetry();
-  } catch (err) {
-    app.log.error({ err }, 'shutdownTeamRuntimeTelemetry failed');
-  }
-  try {
-    await shutdownTelemetry();
-  } catch (err) {
-    app.log.error({ err }, 'shutdownTelemetry failed');
-  }
+  await runShutdownStep('lspManager.shutdown', () => lspManager.shutdown(), {
+    logger: app.log,
+  });
+  await runShutdownStep('skillMcpPool.disconnectAll', () => skillMcpPool.disconnectAll(), {
+    logger: app.log,
+  });
+  await runShutdownStep('telemetry.shutdownTeamRuntime', () => shutdownTeamRuntimeTelemetry(), {
+    logger: app.log,
+  });
+  await runShutdownStep('telemetry.shutdown', () => shutdownTelemetry(), { logger: app.log });
   // Invalidate the cached v2-runtime drizzle handle BEFORE closing the
   // legacy connection — once `closeDb()` runs the handle would be a
   // dangling reference to a closed `node:sqlite` connection. Isolated so a
@@ -456,11 +503,9 @@ app.addHook('onClose', async () => {
   } catch (err) {
     app.log.error({ err }, 'shutdownV2Runtime failed');
   }
-  try {
-    await effectRuntime.dispose();
-  } catch (err) {
-    app.log.error({ err }, 'effect runtime dispose failed');
-  }
+  await runShutdownStep('effectRuntime.dispose', () => effectRuntime.dispose(), {
+    logger: app.log,
+  });
   try {
     await closeDb();
   } catch (err) {
@@ -472,11 +517,38 @@ let shutdownPromise: Promise<void> | undefined;
 const requestShutdown = (signal: 'SIGINT' | 'SIGTERM'): void => {
   if (shutdownPromise !== undefined) return;
   app.log.info({ signal }, 'gateway shutdown requested');
-  shutdownPromise = app.close().catch((error: unknown) => {
-    const message = error instanceof Error ? error.message : String(error);
-    app.log.error({ err: error }, `gateway shutdown failed: ${message}`);
-    globalThis.process.exitCode = 1;
-  });
+  // 最后一道保险：`onClose` 里每步都有 3s 预算，但「新增步骤漏加预算」「未来某个分支
+  // 绕过 runShutdownStep」都还能把总时长推过 systemd 的 TimeoutStopSec（60s）——那时
+  // 进程会被 SIGKILL，跳过 `closeDb()` 的 WAL 收尾。这里给整段关闭一个硬上限，到点
+  // 主动 exit(1)，让失败形态可控（日志里能看到原因）而不是静默被外部杀掉。
+  // 定时器必须 unref：正常关闭走 `.then` 里的 clearTimeout，不能让兜底本身拖住退出。
+  const hardStop = setTimeout(() => {
+    app.log.error(
+      { timeoutMs: GATEWAY_SHUTDOWN_HARD_TIMEOUT_MS },
+      'gateway shutdown 超过硬上限，强制退出（可能跳过部分清理）',
+    );
+    globalThis.process.exit(1);
+  }, GATEWAY_SHUTDOWN_HARD_TIMEOUT_MS);
+  hardStop.unref();
+  shutdownPromise = app
+    .close()
+    .then(() => {
+      clearTimeout(hardStop);
+      const grace = setTimeout(() => {
+        app.log.warn(
+          { graceMs: GATEWAY_SHUTDOWN_EXIT_GRACE_MS },
+          'gateway shutdown: 仍有句柄未释放，强制退出',
+        );
+        globalThis.process.exit(0);
+      }, GATEWAY_SHUTDOWN_EXIT_GRACE_MS);
+      grace.unref();
+    })
+    .catch((error: unknown) => {
+      clearTimeout(hardStop);
+      const message = error instanceof Error ? error.message : String(error);
+      app.log.error({ err: error }, `gateway shutdown failed: ${message}`);
+      globalThis.process.exitCode = 1;
+    });
 };
 
 process.once('SIGINT', () => requestShutdown('SIGINT'));
@@ -507,6 +579,29 @@ try {
     await import('./session-extension/session-extension-delivery-store.js');
   reconcileSessionExtensionDeliveries();
   bootLogger.succeed(step);
+
+  // 启动期库维护：单 scope 行数截断 +（必要时）VACUUM。
+  //
+  // **必须在 listen 之前**：`VACUUM` 要独占重建整库，运行期做会把所有写入卡在锁上
+  // （流式请求直接超时），而启动阶段是唯一不需要人工停机的独占窗口。
+  // 维护本身永不抛错（失败只告警），但它可能让启动慢几分钟——只在「积压已清空」
+  // 且 freelist 过阈值时才真正 VACUUM，门槛与环境变量见 `infra/db-maintenance.ts`。
+  step = bootLogger.start('gateway.db-maintenance');
+  try {
+    const { createMaintenanceApi, runStartupDatabaseMaintenance } =
+      await import('./infra/db-maintenance.js');
+    await runStartupDatabaseMaintenance({
+      api: createMaintenanceApi(db),
+      dbPath: getCurrentDbPath(),
+      log: (level, message, fields) =>
+        level === 'warn' ? logGatewayWarn(message, fields) : logGatewayInfo(message, fields),
+    });
+    bootLogger.succeed(step);
+  } catch (error) {
+    // 双重保险：`runStartupDatabaseMaintenance` 内部已吞掉业务异常，这里兜住
+    // 导入失败 / 适配器构造失败这类意外——维护坏掉不能变成「网关起不来」。
+    bootLogger.fail(step, error instanceof Error ? error.message : String(error));
+  }
 
   // 遥测去重表 migration + 过期清理
   migrateTelemetryDb();
@@ -828,6 +923,45 @@ try {
   await app.listen({ port, host });
   bootLogger.succeed(step);
 
+  // 清理上一次迁移留下的旧目录。
+  //
+  // **只能在 listen 之后**：此刻新目录的数据库已经成功打开（`infra/db.ts` 是模块级
+  // 同步打开，打不开就走不到这里）、路由已就绪，才有资格认定「新目录可用」并删掉
+  // 旧数据。反过来（启动早期删）会在新目录其实不可用时把唯一的退路抹掉。
+  //
+  // **必须 fire-and-forget**：一个真实的数据目录量级是几十 GB / 数万文件（实测
+  // 19GB / 84728 个），`rm -rf` 要几十秒。`await` 会把 `startEventLoopLagMonitor`、
+  // `dispatchScheduler.start()`、cron / task-job 恢复全部推迟，而那时服务已经能响应
+  // 请求了——清理是纯收尾动作，没有理由占着启动窗口。失败只记日志并保留登记，
+  // 下次启动重试（期间旧目录仍在，仍可回滚）。
+  //
+  // 迁移接口本身**不删**旧目录，只登记 `bootstrap.pendingCleanupDataDir`——因为迁移
+  // 发生时当前进程仍在旧目录上跑（SQLite fd、产物索引、文件备份全指向它），当场
+  // `rm -rf` 会让运行中的网关立刻坏掉。
+  step = bootLogger.start('gateway.cleanup-previous-data-dir');
+  bootLogger.succeed(step, undefined, { scheduled: true });
+  void import('./system/storage-migration.js')
+    .then(({ cleanupPendingDataDir }) => cleanupPendingDataDir())
+    .then((cleanup) => {
+      if (cleanup === null) return;
+      if (cleanup.removed) {
+        app.log.info({ target: cleanup.target }, '已清理上一次迁移留下的旧数据目录');
+        return;
+      }
+      if (cleanup.error) {
+        app.log.warn(
+          { target: cleanup.target, error: cleanup.error },
+          '旧数据目录清理失败，保留登记等待下次启动重试',
+        );
+        return;
+      }
+      app.log.info({ target: cleanup.target, skipped: cleanup.skipped }, '跳过旧数据目录清理');
+    })
+    .catch((error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error);
+      app.log.warn({ error: message }, '旧数据目录清理任务异常（忽略，不影响启动）');
+    });
+
   // 事件循环 lag 探针：网关的 SQLite 是同步 API + busy_timeout=5000，写锁争用会把
   // 整个事件循环堵住（SSE 心跳、/status、全部在途请求一起停摆）。这里做纯观测，
   // 让「发消息停顿 / 偶发 attach 断线 / 页面卡顿」能被证实或证伪为同一个根因。
@@ -836,6 +970,23 @@ try {
       app.log.warn(payload, message);
     },
   });
+
+  // 待发队列的空闲兜底扫描（每 60s 一轮）。
+  //
+  // 队列消费的其它触发源全是事件驱动：客户端 flush 只对「当前打开的会话」生效，
+  // 网关 drain 只在回合收尾 / 交互消解 / 队列写路由时触发。于是「入队落库晚于该会话
+  // 收尾的那次 drain」或「drain 起轮失败后被幂等回填」的条目会落进没有任何触发源的
+  // 空档——用户切到别的会话后，要重新进入该会话才会发出（见
+  // `session/composer-queue-idle-sweep.ts` 的文件头）。这里补上周期兜底。
+  step = bootLogger.start('gateway.composer-queue-sweep');
+  try {
+    startComposerQueueIdleSweep();
+    bootLogger.succeed(step);
+  } catch (err) {
+    // 兜底任务注册失败不得阻断启动：队列仍可由回合收尾与客户端消费。
+    const message = err instanceof Error ? err.message : String(err);
+    bootLogger.fail(step, message);
+  }
 
   // 启用桌面端父进程死亡监视（仅 OPENAWORK_PARENT_PID 设置时生效）。
   // 必须在 listen 之后启动；否则 Tauri 主进程在 sidecar 还没绑定端口时崩溃，
@@ -891,6 +1042,20 @@ try {
   try {
     const { startSessionRetentionJanitor } = await import('./session/session-retention-janitor.js');
     startSessionRetentionJanitor();
+    bootLogger.succeed(step);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    bootLogger.fail(step, message);
+  }
+
+  // 会话本体回收：删除「超过 N 天未活跃」的整棵会话树（含消息、过程日志、
+  // 附件与任务图），磁盘侧交给 `session_deletion_cleanup` 队列。默认关闭 ——
+  // 未配置 `OPENAWORK_SESSION_AUTO_DELETE_IDLE_DAYS` 时这里只打一行日志，
+  // 不注册任何定时器。它不触碰工作区文件。
+  step = bootLogger.start('gateway.session-auto-delete');
+  try {
+    const { startSessionAutoDeleteJanitor } = await import('./session/session-auto-delete.js');
+    startSessionAutoDeleteJanitor();
     bootLogger.succeed(step);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);

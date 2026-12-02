@@ -1,5 +1,6 @@
 import { join, resolve } from 'node:path';
 import { createPlatformAdapter } from '@openAwork/platform-adapter';
+import { readBootstrapConfigCached } from './gateway-bootstrap-config.js';
 
 const DEFAULT_GATEWAY_DATA_SUBDIR = 'agent-gateway';
 const ALLOW_DEFAULT_TEST_DATABASE_ENV = 'OPENAWORK_ALLOW_DEFAULT_TEST_DATABASE';
@@ -27,13 +28,80 @@ export class UnsafeGatewayDatabasePathError extends Error {
   override name = 'UnsafeGatewayDatabasePathError';
 }
 
-export function resolveGatewayDataDir(): string {
-  const configuredDir = normalizeConfiguredPath(process.env['OPENAWORK_DATA_DIR']);
-  if (configuredDir) {
-    return configuredDir;
+/**
+ * 路径来源标记。UI 需要区分「谁在决定这个路径」：
+ * - `bootstrap`：设置页写入的引导配置（重启后生效，优先级最高）
+ * - `env`：部署方显式配置（容器 env / systemd Environment=）
+ * - `legacy`：历史变量名（`DATABASE_URL`）
+ * - `default`：进程按平台约定推出来的
+ */
+export type GatewayStoragePathSource = 'bootstrap' | 'env' | 'legacy' | 'default';
+
+export interface GatewayStoragePathDescription {
+  readonly path: string;
+  readonly source: GatewayStoragePathSource;
+}
+
+/**
+ * 数据目录的来源描述。
+ *
+ * 优先级：bootstrap（设置页写入的引导配置）> `OPENAWORK_DATA_DIR` > 平台默认。
+ *
+ * `resolveGatewayDataDir` 必须走这里，**不要**另写一份判定——两份实现一旦漂移，
+ * 就会出现「设置页说来自默认、进程实际读的是环境变量」这种无法自证的矛盾。
+ */
+export function describeGatewayDataDir(): GatewayStoragePathDescription {
+  const bootstrapDir = readBootstrapConfigCached()?.dataDir;
+  if (bootstrapDir) {
+    return { path: bootstrapDir, source: 'bootstrap' };
   }
 
-  return resolveDefaultGatewayDataDir();
+  const configuredDir = normalizeConfiguredPath(process.env['OPENAWORK_DATA_DIR']);
+  if (configuredDir) {
+    return { path: configuredDir, source: 'env' };
+  }
+
+  return { path: resolveDefaultGatewayDataDir(), source: 'default' };
+}
+
+/**
+ * 数据库文件的来源描述。
+ *
+ * 优先级与 `resolveGatewayDatabasePath` 逐条对应：`OPENAWORK_DATABASE_PATH` >
+ * 遗留 `DATABASE_URL`（历史名，语义是 SQLite 路径，不是 Postgres 连接串）>
+ * 数据目录下的 `openAwork.db`。
+ */
+export function describeGatewayDatabasePath(): GatewayStoragePathDescription {
+  const explicitDatabasePath = normalizeConfiguredDatabasePath(
+    process.env['OPENAWORK_DATABASE_PATH'],
+  );
+  if (explicitDatabasePath) {
+    return { path: explicitDatabasePath, source: 'env' };
+  }
+
+  const legacyDatabasePath = process.env['DATABASE_URL']?.trim();
+  if (legacyDatabasePath) {
+    return { path: legacyDatabasePath, source: 'legacy' };
+  }
+
+  return { path: join(resolveGatewayDataDir(), 'openAwork.db'), source: 'default' };
+}
+
+export function resolveGatewayDataDir(): string {
+  return describeGatewayDataDir().path;
+}
+
+/**
+ * 本进程**启动时**实际生效的数据目录。
+ *
+ * 模块首次求值时固定下来，之后不再变化——它是「正在跑的网关用的是哪个目录」的唯一
+ * 真相。设置页写入 bootstrap 之后，`describeGatewayDataDir()` 会立刻返回新值（用户
+ * 要看的就是这个），而 `getBootedGatewayDataDir()` 仍是旧值，两者不等即「待重启」。
+ */
+const BOOTED_DATA_DIR = describeGatewayDataDir().path;
+
+export function getBootedGatewayDataDir(): string {
+  return BOOTED_DATA_DIR;
 }
 
 export function resolveDefaultGatewayDataDir(): string {
@@ -46,19 +114,7 @@ export function resolveDefaultGatewayDatabasePath(): string {
 }
 
 export function resolveGatewayDatabasePath(): string {
-  const explicitDatabasePath = normalizeConfiguredDatabasePath(
-    process.env['OPENAWORK_DATABASE_PATH'],
-  );
-  if (explicitDatabasePath) {
-    return explicitDatabasePath;
-  }
-
-  const legacyDatabasePath = process.env['DATABASE_URL']?.trim();
-  if (legacyDatabasePath) {
-    return legacyDatabasePath;
-  }
-
-  return join(resolveGatewayDataDir(), 'openAwork.db');
+  return describeGatewayDatabasePath().path;
 }
 
 export function isDefaultGatewayDatabasePath(databasePath: string): boolean {
