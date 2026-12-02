@@ -4,6 +4,13 @@ import { ReviewPanelArtifactSection } from './ReviewPanelArtifactSection.js';
 import { ReviewPanelDiffPreview } from './ReviewPanelDiffPreview.js';
 import './ReviewPanelContent.css';
 import { ReviewPanelEmptyState } from './ReviewPanelEmptyState.js';
+import {
+  formatReviewPanelGroupStatus,
+  groupReviewPanelFiles,
+  resolveReviewPanelGroupActionState,
+  selectReviewPanelPendingGroups,
+  type ReviewPanelFileGroup,
+} from './review-panel-file-groups.js';
 import { ReviewPanelFileList } from './ReviewPanelFileList.js';
 import { ReviewPanelHeader } from './ReviewPanelHeader.js';
 import { ReviewPanelMutationFeedback } from './ReviewPanelMutationFeedback.js';
@@ -19,9 +26,9 @@ import {
   type ReviewPanelContentState,
   formatReviewPanelStatus,
   selectReviewPanelFiles,
-  selectReviewPanelPendingFiles,
 } from './review-panel-model.js';
 import { useReviewPanelArtifacts } from './useReviewPanelArtifacts.js';
+import { useReviewPanelBlockRevert } from './use-review-panel-block-revert.js';
 import { useReviewPanelFileActions } from './use-review-panel-file-actions.js';
 
 export interface FusionReviewTabProps {
@@ -54,10 +61,16 @@ export function FusionReviewTab({
   const activeState: ReviewPanelContentState = reviewPanelOpened
     ? state
     : { kind: 'waiting', message: '等待会话上下文' };
-  const files = useMemo(
+  /**
+   * 列表按**文件**聚合：同一文件被改 N 次只出现一行。
+   *
+   * 聚合放在数据入口而不是渲染层，是为了让计数（分区徽标、批量按钮、状态栏）与
+   * 列表行数天然一致——三处各算一遍必然出现「显示 1 个文件，却提示有 3 个待审查」。
+   */
+  const groups = useMemo(
     () =>
       activeState.kind === 'ready'
-        ? selectReviewPanelFiles(activeState.projection, changeScope)
+        ? groupReviewPanelFiles(selectReviewPanelFiles(activeState.projection, changeScope))
         : [],
     [activeState, changeScope],
   );
@@ -66,15 +79,15 @@ export function FusionReviewTab({
 
   useEffect(() => {
     setSelectedFilePath((previous) =>
-      previous && files.some((file) => file.file === previous)
+      previous && groups.some((group) => group.file === previous)
         ? previous
-        : (files[0]?.file ?? null),
+        : (groups[0]?.file ?? null),
     );
-  }, [files]);
+  }, [groups]);
 
   const actions = useReviewPanelFileActions({
-    files,
     gatewayUrl,
+    groups,
     onRefetch: onReviewMutated,
     revision,
     sessionId,
@@ -89,17 +102,44 @@ export function FusionReviewTab({
     token,
   });
 
-  const selectedFile = files.find((file) => file.file === selectedFilePath) ?? files[0] ?? null;
+  /** 块级回滚：只撤销 diff 里的某一处变更，不写审查决定。 */
+  const blockRevert = useReviewPanelBlockRevert({
+    gatewayUrl,
+    onRefetch: onReviewMutated,
+    sessionId,
+    token,
+  });
+
+  /**
+   * 审查操作与块回滚都会写盘，必须互斥。
+   *
+   * 两边各自只看自己的 pending 时，块回滚进行中仍能点「拒绝」：两个请求读到同一份
+   * 磁盘内容、各自通过内容门，后写的一方把前者覆盖掉（用户会看到「回滚了但文件没变」）。
+   */
+  const reviewBusy = actions.busy || blockRevert.pendingTarget !== null;
+
+  const selectedGroup: ReviewPanelFileGroup | null =
+    groups.find((group) => group.file === selectedFilePath) ?? groups[0] ?? null;
+  /**
+   * 当前文件的「保留 / 撤销」可用性。
+   *
+   * 与列表行共用 `resolveReviewPanelGroupActionState`：两处各写一份必然漂移，
+   * 而漂移的形态（浮条可点、列表里同一个文件却是灰的）用户会当成随机失效。
+   */
+  const selectedActionState =
+    selectedGroup === null ? null : resolveReviewPanelGroupActionState(selectedGroup);
   const status =
     reviewSection === 'artifacts'
       ? formatReviewPanelArtifactsStatus(artifacts.artifactsState)
-      : formatReviewPanelStatus(activeState, changeScope);
-  const actionableCount = selectReviewPanelPendingFiles(files).length;
+      : activeState.kind === 'ready'
+        ? formatReviewPanelGroupStatus(groups)
+        : formatReviewPanelStatus(activeState, changeScope);
+  const actionableCount = selectReviewPanelPendingGroups(groups).length;
 
   const sectionCounts: Record<ReviewPanelSection, number | null> = {
     artifacts:
       artifacts.artifactsState.kind === 'ready' ? artifacts.artifactsState.artifacts.length : null,
-    files: activeState.kind === 'ready' ? files.length : null,
+    files: activeState.kind === 'ready' ? groups.length : null,
   };
   const sectionSwitcher = (
     <div role="group" aria-label="审查分区" className="review-panel-header__segmented-group">
@@ -130,10 +170,8 @@ export function FusionReviewTab({
         bulkActionableCount={actionableCount}
         bulkPending={actions.bulkPending}
         changeScope={changeScope}
-        diffViewMode={diffViewMode}
         onAcceptAll={actions.acceptAll}
         onChangeScope={onChangeScope}
-        onChangeViewMode={onChangeViewMode}
         onClose={toggleReviewPanelOpened}
         onRejectAll={actions.rejectAll}
         sectionSwitcher={sectionSwitcher}
@@ -162,16 +200,43 @@ export function FusionReviewTab({
             ) : null}
             <div className="fusion-side-panel__review-split">
               <ReviewPanelFileList
-                actionsDisabled={actions.busy}
+                actionsDisabled={reviewBusy}
                 changeScope={changeScope}
-                files={files}
-                isFilePending={actions.isFilePending}
-                onAcceptFile={actions.acceptFile}
-                onRejectFile={actions.rejectFile}
+                groups={groups}
+                isGroupPending={actions.isGroupPending}
+                onAcceptGroup={actions.acceptGroup}
+                onRejectGroup={actions.rejectGroup}
                 onSelectFilePath={setSelectedFilePath}
-                selectedFile={selectedFile}
+                selectedFile={selectedGroup?.merged ?? null}
               />
-              <ReviewPanelDiffPreview diffViewMode={diffViewMode} selectedFile={selectedFile} />
+              <ReviewPanelDiffPreview
+                busy={reviewBusy}
+                canAccept={selectedActionState !== null && !selectedActionState.acceptDisabled}
+                canReject={selectedActionState !== null && !selectedActionState.rejectDisabled}
+                diffViewMode={diffViewMode}
+                fileGroups={groups}
+                onAccept={() => {
+                  if (selectedGroup !== null) {
+                    actions.acceptGroup(selectedGroup);
+                  }
+                }}
+                onChangeViewMode={onChangeViewMode}
+                onReject={() => {
+                  if (selectedGroup !== null) {
+                    actions.rejectGroup(selectedGroup);
+                  }
+                }}
+                onRevertBlock={blockRevert.revertBlock}
+                pending={selectedGroup !== null && actions.isGroupPending(selectedGroup)}
+                pendingDecision={
+                  selectedGroup === null
+                    ? null
+                    : actions.getGroupPendingDecision(selectedGroup.file)
+                }
+                revertDisabled={reviewBusy}
+                revertPending={blockRevert.pendingTarget}
+                selectedGroup={selectedGroup}
+              />
             </div>
           </>
         ) : (

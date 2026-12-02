@@ -1,47 +1,25 @@
 import { describe, expect, it } from 'vitest';
-import {
-  isReviewPanelFileActionable,
-  isReviewPanelManualRevert,
-  selectReviewPanelPendingFiles,
-  selectReviewPanelReviewTarget,
-} from './review-panel-model.js';
+import { isReviewPanelManualRevert, selectReviewPanelReviewTarget } from './review-panel-model.js';
 import { makeReviewPanelDiffEntry } from './review-panel-test-fixtures.js';
 
+/**
+ * 「回滚记录不是审查目标」的判据。
+ *
+ * 合并成文件级条目后，「该文件还有没有待审查记录」由
+ * `review-panel-file-groups.ts` 的 `reviewableEntries` 回答（见其单测），
+ * 这里只锁住单条记录级别的两条判据：识别回滚记录、以及它不得成为审查目标。
+ */
 describe('review-panel-model manual_revert 处理', () => {
-  it('把 manual_revert 行识别为非人工审查目标', () => {
+  it('把 manual_revert 行识别为回滚记录', () => {
     const reverted = makeReviewPanelDiffEntry('src/rolled-back.ts', {
       sourceKind: 'manual_revert',
     });
 
     expect(isReviewPanelManualRevert(reverted)).toBe(true);
-    expect(isReviewPanelFileActionable(reverted)).toBe(false);
     expect(selectReviewPanelReviewTarget(reverted)).toBeNull();
   });
 
-  it('selectReviewPanelPendingFiles 排除 manual_revert 行，同时保留真实待审查变更', () => {
-    const pendingNormal = makeReviewPanelDiffEntry('src/pending.ts');
-    const reverted = makeReviewPanelDiffEntry('src/rolled-back.ts', {
-      sourceKind: 'manual_revert',
-    });
-    const alreadyAccepted = makeReviewPanelDiffEntry('src/accepted.ts', {
-      reviewStatus: 'accepted',
-    });
-    const withoutRequest = makeReviewPanelDiffEntry('src/no-request.ts', {
-      requestId: undefined,
-    });
-
-    const actionable = selectReviewPanelPendingFiles([
-      pendingNormal,
-      reverted,
-      alreadyAccepted,
-      withoutRequest,
-    ]);
-
-    expect(actionable).toEqual([pendingNormal]);
-    expect(actionable.some((file) => file.sourceKind === 'manual_revert')).toBe(false);
-  });
-
-  it('即使携带 requestId 与无审查状态，manual_revert 也不会进入可操作集合', () => {
+  it('即使携带 requestId 与无审查状态，manual_revert 也不会成为审查目标', () => {
     const reverted = makeReviewPanelDiffEntry('src/rolled-back.ts', {
       requestId: 'request:src/rolled-back.ts',
       reviewStatus: undefined,
@@ -50,6 +28,18 @@ describe('review-panel-model manual_revert 处理', () => {
 
     expect(Boolean(reverted.requestId)).toBe(true);
     expect(reverted.reviewStatus).toBeUndefined();
-    expect(selectReviewPanelPendingFiles([reverted])).toHaveLength(0);
+    expect(selectReviewPanelReviewTarget(reverted)).toBeNull();
+  });
+
+  it('普通变更行给出审查目标；缺 requestId 时返回 null', () => {
+    expect(selectReviewPanelReviewTarget(makeReviewPanelDiffEntry('src/app.ts'))).toEqual({
+      filePath: 'src/app.ts',
+      requestId: 'request:src/app.ts',
+    });
+    expect(
+      selectReviewPanelReviewTarget(
+        makeReviewPanelDiffEntry('src/no-request.ts', { requestId: undefined }),
+      ),
+    ).toBeNull();
   });
 });

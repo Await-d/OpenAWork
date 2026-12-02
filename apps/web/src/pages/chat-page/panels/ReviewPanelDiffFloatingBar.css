@@ -1,0 +1,175 @@
+/*
+ * 覆盖在 diff 代码区底部的操作条。
+ *
+ * 定位依赖 `.review-panel-diff-preview` 的 `position: relative`，而预览容器会在
+ * 底部预留一条与浮条等高的内边距——否则最后一行代码会被浮条永久遮住，
+ * 而「最后一处变更」恰恰是审查时最常看的位置。
+ */
+
+.review-panel-diff-bar {
+  align-items: center;
+  backdrop-filter: blur(12px);
+  background: color-mix(in srgb, var(--bg-elevated) 92%, transparent);
+  border: 1px solid var(--border-emphasis);
+  border-radius: var(--radius-pill);
+  bottom: var(--spacing-1);
+  box-shadow: var(--shadow-md);
+  display: flex;
+  gap: 2px;
+  left: 50%;
+  max-width: calc(100% - var(--spacing-2, 8px) * 2);
+  padding: 3px;
+  position: absolute;
+  transform: translateX(-50%);
+  z-index: 2;
+}
+
+.review-panel-diff-bar__group {
+  align-items: center;
+  display: flex;
+  gap: 1px;
+}
+
+.review-panel-diff-bar__button,
+.review-panel-diff-bar__icon-button {
+  align-items: center;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--radius-pill);
+  color: var(--fg-muted);
+  cursor: pointer;
+  display: inline-flex;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 650;
+  gap: 4px;
+  height: 24px;
+  justify-content: center;
+  line-height: 1;
+  padding: 0 var(--spacing-2, 8px);
+  white-space: nowrap;
+  transition:
+    background var(--dur-micro) var(--ease-micro),
+    color var(--dur-micro) var(--ease-micro);
+}
+
+.review-panel-diff-bar__icon-button {
+  padding: 0;
+  width: 24px;
+}
+
+.review-panel-diff-bar__button:hover:not(:disabled),
+.review-panel-diff-bar__icon-button:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--fg-strong);
+}
+
+.review-panel-diff-bar__button:active:not(:disabled),
+.review-panel-diff-bar__icon-button:active:not(:disabled) {
+  background: var(--bg-active);
+}
+
+.review-panel-diff-bar__button:focus-visible,
+.review-panel-diff-bar__icon-button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.review-panel-diff-bar__button:disabled,
+.review-panel-diff-bar__icon-button:disabled {
+  cursor: not-allowed;
+  opacity: 0.38;
+}
+
+/* 「保留 / 撤销」是本文件的审查决定，hover 时用语义色而不是通用高亮，
+   让「我会接受这些改动」与「我会丢掉这些改动」在按下之前就能分辨。 */
+.review-panel-diff-bar__button--accept:hover:not(:disabled) {
+  background: var(--success-muted);
+  color: var(--success);
+}
+
+.review-panel-diff-bar__button--reject:hover:not(:disabled) {
+  background: var(--danger-muted);
+  color: var(--danger);
+}
+
+.review-panel-diff-bar__counter {
+  color: var(--fg-muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  min-width: 34px;
+  padding: 0 var(--spacing-1, 4px);
+  text-align: center;
+  user-select: none;
+}
+
+.review-panel-diff-bar__divider {
+  background: var(--border-emphasis);
+  flex: 0 0 auto;
+  height: 14px;
+  width: 1px;
+}
+
+.review-panel-diff-bar__menu {
+  position: relative;
+}
+
+/* 向上弹出：浮条贴在代码区底部，向下展开会直接被容器裁掉。 */
+.review-panel-diff-bar__menu-list {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-emphasis);
+  border-radius: var(--radius-md, 8px);
+  bottom: calc(100% + 6px);
+  box-shadow: var(--shadow-lg);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 132px;
+  padding: var(--spacing-1, 4px);
+  position: absolute;
+  right: 0;
+  z-index: 3;
+}
+
+.review-panel-diff-bar__menu-item {
+  background: transparent;
+  border: none;
+  border-radius: var(--radius-sm, 6px);
+  color: var(--fg-default);
+  cursor: pointer;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  height: 26px;
+  padding: 0 var(--spacing-2, 8px);
+  text-align: left;
+  white-space: nowrap;
+}
+
+.review-panel-diff-bar__menu-item:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+
+.review-panel-diff-bar__menu-item:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.review-panel-diff-bar__menu-item--active {
+  background: var(--accent-subtle);
+  color: var(--accent);
+}
+
+.review-panel-diff-bar__menu-item:disabled {
+  cursor: not-allowed;
+  opacity: 0.42;
+}
+
+/* 菜单项里的「宽度不足」灰标：说明这一档为什么点不了。
+   不直接隐藏该项——隐藏会让用户以为产品根本没有左右对比。 */
+.review-panel-diff-bar__menu-hint {
+  color: var(--fg-subtle);
+  font-size: 9px;
+  font-weight: 500;
+  margin-inline-start: var(--spacing-1, 4px);
+}

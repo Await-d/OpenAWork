@@ -1,26 +1,19 @@
 import type { ReactNode } from 'react';
 import type { SessionFileReviewDecision } from '@openAwork/web-client';
 import './ReviewPanelHeader.css';
-import {
-  CHANGE_SCOPE_OPTIONS,
-  DIFF_VIEW_MODE_OPTIONS,
-  type ChangeScope,
-  type DiffViewMode,
-} from './review-panel-model.js';
+import { CHANGE_SCOPE_OPTIONS, type ChangeScope } from './review-panel-model.js';
 
 export interface ReviewPanelHeaderProps {
   readonly bulkActionableCount: number;
   readonly bulkPending: SessionFileReviewDecision | null;
   readonly changeScope: ChangeScope;
-  readonly diffViewMode: DiffViewMode;
   readonly onAcceptAll: () => void;
   readonly onChangeScope: (scope: ChangeScope) => void;
-  readonly onChangeViewMode: (mode: DiffViewMode) => void;
   readonly onClose: () => void;
   readonly onRejectAll: () => void;
   /** 审查面板的二级分区切换器（文件变更 / 产物），由调用方构造。 */
   readonly sectionSwitcher?: ReactNode;
-  /** diff 专属控件（变更范围 / 视图模式 / 批量审查）是否可见；产物分区应传 false。 */
+  /** diff 专属控件（变更范围 / 批量审查）是否可见；产物分区应传 false。 */
   readonly showDiffControls?: boolean;
   readonly status: string;
 }
@@ -140,10 +133,8 @@ export function ReviewPanelHeader({
   bulkActionableCount,
   bulkPending,
   changeScope,
-  diffViewMode,
   onAcceptAll,
   onChangeScope,
-  onChangeViewMode,
   onClose,
   onRejectAll,
   sectionSwitcher,
@@ -186,20 +177,8 @@ export function ReviewPanelHeader({
               ))}
             </div>
 
-            <div
-              role="group"
-              aria-label="Diff 视图模式"
-              className="review-panel-header__segmented-group"
-            >
-              {DIFF_VIEW_MODE_OPTIONS.map((mode) => (
-                <SegmentedButton
-                  key={mode.value}
-                  active={diffViewMode === mode.value}
-                  label={mode.label}
-                  onClick={() => onChangeViewMode(mode.value)}
-                />
-              ))}
-            </div>
+            {/* 对比布局切换不在这里：它属于「看 diff 时」的操作，放在代码区浮条上
+                （那里与内容同处一屏）。同一功能两个入口必然出现两套状态解释。 */}
 
             <BulkReviewButtons
               actionableCount={bulkActionableCount}

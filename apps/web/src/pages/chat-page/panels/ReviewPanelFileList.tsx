@@ -1,10 +1,10 @@
 import type { SessionFileDiffEntry } from '@openAwork/web-client';
 import { ReviewPanelDecisionBadge, ReviewPanelFileRowActions } from './ReviewPanelFileActions.js';
 import {
-  formatFileStatus,
-  getReviewPanelFileActionKey,
-  type ChangeScope,
-} from './review-panel-model.js';
+  resolveReviewPanelGroupActionState,
+  type ReviewPanelFileGroup,
+} from './review-panel-file-groups.js';
+import { formatFileStatus, type ChangeScope } from './review-panel-model.js';
 import { ReviewPanelEmptyState } from './ReviewPanelEmptyState.js';
 
 function formatScopeLabel(changeScope: ChangeScope): string {
@@ -38,40 +38,60 @@ function splitFilePath(filePath: string): { readonly dir: string; readonly name:
 }
 
 function ReviewPanelFileButton({
-  file,
-  selected,
+  group,
   onSelect,
+  selected,
 }: {
-  readonly file: SessionFileDiffEntry;
+  readonly group: ReviewPanelFileGroup;
   readonly onSelect: () => void;
   readonly selected: boolean;
 }) {
-  const statusLabel = formatFileStatus(file.status);
+  const merged = group.merged;
+  const statusLabel = formatFileStatus(merged.status);
   const className = selected
     ? 'review-panel-file-button review-panel-file-button--selected'
     : 'review-panel-file-button';
-  const { dir, name } = splitFilePath(file.file);
+  const { dir, name } = splitFilePath(group.file);
+  const editsLabel = group.editCount > 1 ? `${group.editCount} 次` : null;
+  // 「无净变更」= 文件当前内容与会话开始时逐字相同（改动被全部回滚，或一来一回抵消）。
+  const noNetChange = (merged.before ?? '') === (merged.after ?? '');
+  // 「已回滚」= 该文件只剩回滚记录、没有任何可审查的 Agent 变更。
+  const reverted = group.reviewableEntries.length === 0 && group.entries.length > 0;
 
   return (
     <button
       aria-current={selected ? 'true' : undefined}
-      aria-label={`${file.file}，${statusLabel}，新增 ${file.additions} 行，删除 ${file.deletions} 行`}
+      aria-label={`${group.file}，${statusLabel}，新增 ${merged.additions} 行，删除 ${merged.deletions} 行${
+        editsLabel ? `，共 ${group.editCount} 次修改` : ''
+      }`}
       aria-pressed={selected}
       className={className}
       onClick={onSelect}
       type="button"
     >
-      <span className="review-panel-file-button__path" title={file.file}>
+      <span className="review-panel-file-button__path" title={group.file}>
         {dir ? <span className="review-panel-file-button__dir">{dir}</span> : null}
         <span className="review-panel-file-button__name">{name}</span>
       </span>
       <span className="review-panel-file-button__meta">
-        <ReviewPanelDecisionBadge file={file} />
+        <ReviewPanelDecisionBadge
+          noNetChange={noNetChange}
+          reverted={reverted}
+          reviewStatus={merged.reviewStatus}
+        />
         <span className="review-panel-file-button__status">{statusLabel}</span>
-        <span className="review-panel-file-button__additions">+{file.additions}</span>
-        <span className="review-panel-file-button__deletions">-{file.deletions}</span>
-        {file.toolName ? (
-          <span className="review-panel-file-button__tool">{file.toolName}</span>
+        <span className="review-panel-file-button__additions">+{merged.additions}</span>
+        <span className="review-panel-file-button__deletions">-{merged.deletions}</span>
+        {editsLabel ? (
+          <span
+            className="review-panel-file-button__edits"
+            title={`该文件在本次会话里被修改了 ${group.editCount} 次，列表已合并为一条`}
+          >
+            {editsLabel}
+          </span>
+        ) : null}
+        {merged.toolName ? (
+          <span className="review-panel-file-button__tool">{merged.toolName}</span>
         ) : null}
       </span>
     </button>
@@ -81,19 +101,19 @@ function ReviewPanelFileButton({
 export function ReviewPanelFileList({
   actionsDisabled,
   changeScope,
-  files,
-  isFilePending,
-  onAcceptFile,
-  onRejectFile,
+  groups,
+  isGroupPending,
+  onAcceptGroup,
+  onRejectGroup,
   onSelectFilePath,
   selectedFile,
 }: {
   readonly actionsDisabled: boolean;
   readonly changeScope: ChangeScope;
-  readonly files: readonly SessionFileDiffEntry[];
-  readonly isFilePending: (file: SessionFileDiffEntry) => boolean;
-  readonly onAcceptFile: (file: SessionFileDiffEntry) => void;
-  readonly onRejectFile: (file: SessionFileDiffEntry) => void;
+  readonly groups: readonly ReviewPanelFileGroup[];
+  readonly isGroupPending: (group: ReviewPanelFileGroup) => boolean;
+  readonly onAcceptGroup: (group: ReviewPanelFileGroup) => void;
+  readonly onRejectGroup: (group: ReviewPanelFileGroup) => void;
   readonly onSelectFilePath: (filePath: string) => void;
   readonly selectedFile: SessionFileDiffEntry | null;
 }) {
@@ -103,7 +123,7 @@ export function ReviewPanelFileList({
         <span className="review-panel-file-list__title">文件变更</span>
         <span className="review-panel-file-list__scope">{formatScopeLabel(changeScope)}</span>
       </div>
-      {files.length === 0 ? (
+      {groups.length === 0 ? (
         <ReviewPanelEmptyState>
           暂无文件变更
           <br />
@@ -113,22 +133,29 @@ export function ReviewPanelFileList({
         </ReviewPanelEmptyState>
       ) : (
         <ul aria-label="文件变更列表" className="review-panel-file-list__items">
-          {files.map((file) => (
-            <li className="review-panel-file-list__item" key={getReviewPanelFileActionKey(file)}>
-              <ReviewPanelFileButton
-                file={file}
-                selected={file.file === selectedFile?.file}
-                onSelect={() => onSelectFilePath(file.file)}
-              />
-              <ReviewPanelFileRowActions
-                busy={actionsDisabled}
-                file={file}
-                onAccept={onAcceptFile}
-                onReject={onRejectFile}
-                pending={isFilePending(file)}
-              />
-            </li>
-          ))}
+          {groups.map((group) => {
+            const actionState = resolveReviewPanelGroupActionState(group);
+            return (
+              <li className="review-panel-file-list__item" key={group.file}>
+                <ReviewPanelFileButton
+                  group={group}
+                  selected={group.file === selectedFile?.file}
+                  onSelect={() => onSelectFilePath(group.file)}
+                />
+                <ReviewPanelFileRowActions
+                  acceptDisabled={actionState.acceptDisabled}
+                  acceptTitle={actionState.acceptTitle}
+                  busy={actionsDisabled}
+                  file={group.merged}
+                  onAccept={() => onAcceptGroup(group)}
+                  onReject={() => onRejectGroup(group)}
+                  pending={isGroupPending(group)}
+                  rejectDisabled={actionState.rejectDisabled}
+                  rejectTitle={actionState.rejectTitle}
+                />
+              </li>
+            );
+          })}
         </ul>
       )}
     </section>

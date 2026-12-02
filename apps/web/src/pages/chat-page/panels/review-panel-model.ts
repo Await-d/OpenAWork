@@ -26,12 +26,19 @@ export const CHANGE_SCOPE_OPTIONS: readonly {
   { value: 'current', label: '当前' },
 ];
 
+/**
+ * Diff 布局选项。
+ *
+ * 文案用「上下 / 左右对比」而不是「统一 / 分割」：后者是 diff 工具的术语，
+ * 用户要回答的是「两块内容怎么摆」，不是「用什么算法合并」。两个入口（header 之外的
+ * diff 浮条）共用这份定义，避免同一功能出现两套叫法。
+ */
 export const DIFF_VIEW_MODE_OPTIONS: readonly {
   readonly label: string;
   readonly value: DiffViewMode;
 }[] = [
-  { value: 'unified', label: '统一' },
-  { value: 'split', label: '分割' },
+  { value: 'unified', label: '上下对比' },
+  { value: 'split', label: '左右对比' },
 ];
 
 export interface ReviewPanelReadyState {
@@ -140,16 +147,8 @@ export function formatReviewDecision(decision?: SessionFileReviewDecision): stri
   return '待审查';
 }
 
-export function getReviewPanelFileActionKey(file: SessionFileDiffEntry): string {
-  return file.requestId ? `${file.requestId}\u0000${file.file}` : file.file;
-}
-
 export function isReviewPanelManualRevert(file: SessionFileDiffEntry): boolean {
   return file.sourceKind === 'manual_revert';
-}
-
-export function isReviewPanelFileActionable(file: SessionFileDiffEntry): boolean {
-  return Boolean(file.requestId) && !file.reviewStatus && !isReviewPanelManualRevert(file);
 }
 
 export function selectReviewPanelReviewTarget(
@@ -160,12 +159,6 @@ export function selectReviewPanelReviewTarget(
     return null;
   }
   return { filePath: file.file, requestId: file.requestId };
-}
-
-export function selectReviewPanelPendingFiles(
-  files: readonly SessionFileDiffEntry[],
-): readonly SessionFileDiffEntry[] {
-  return files.filter(isReviewPanelFileActionable);
 }
 
 export function getReviewPanelActionErrorMessage(error: unknown, fallback: string): string {

@@ -4,13 +4,18 @@ import {
   type SessionFileDiffEntry,
   type SessionFileReviewDecision,
 } from '@openAwork/web-client';
+import { confirmAction } from '@openAwork/shared-ui';
 import { toast } from '../../../components/common/feedback/ToastNotification.js';
 import {
+  selectReviewPanelAcceptEntries,
+  selectReviewPanelPendingGroups,
+  selectReviewPanelRejectEntries,
+  type ReviewPanelFileGroup,
+} from './review-panel-file-groups.js';
+import {
   getReviewPanelActionErrorMessage,
-  getReviewPanelFileActionKey,
   isReviewPanelConflictError,
   readReviewPanelConflictDetails,
-  selectReviewPanelPendingFiles,
   selectReviewPanelReviewTarget,
   type ReviewPanelConflictDetails,
   type ReviewPanelReviewTarget,
@@ -21,15 +26,21 @@ export type ReviewPanelMutationFailureKind = 'conflict' | 'error';
 export interface ReviewPanelMutationFeedback {
   readonly conflicts: ReviewPanelConflictDetails | null;
   readonly decision: SessionFileReviewDecision;
+  /**
+   * 失败所属的文件。强制覆盖要重试**整个文件的剩余记录**，只重试失败那一条会让
+   * 其余记录静默停在待审查（用户以为整个文件已处理完）。
+   */
+  readonly groupFile?: string;
   readonly kind: ReviewPanelMutationFailureKind;
   readonly message: string;
+  /** 本次批量操作里已成功处理的**文件数**（不是审查记录数）。 */
   readonly processedCount?: number;
   readonly target: ReviewPanelReviewTarget;
 }
 
 export interface UseReviewPanelFileActionsInput {
-  readonly files: readonly SessionFileDiffEntry[];
   readonly gatewayUrl: string;
+  readonly groups: readonly ReviewPanelFileGroup[];
   readonly onRefetch: () => void;
   readonly revision: number;
   readonly sessionId: string | null;
@@ -38,14 +49,17 @@ export interface UseReviewPanelFileActionsInput {
 
 export interface UseReviewPanelFileActionsResult {
   readonly acceptAll: () => void;
-  readonly acceptFile: (file: SessionFileDiffEntry) => void;
+  readonly acceptGroup: (group: ReviewPanelFileGroup) => void;
   readonly bulkPending: SessionFileReviewDecision | null;
   readonly busy: boolean;
   readonly dismissFeedback: () => void;
   readonly feedback: ReviewPanelMutationFeedback | null;
-  readonly isFilePending: (file: SessionFileDiffEntry) => boolean;
+  /** 该文件是否已有审查请求在途。 */
+  readonly isGroupPending: (group: ReviewPanelFileGroup) => boolean;
+  /** 在途的是哪一种决定（供 diff 浮条区分「保留中…」与「撤销中…」）。 */
+  readonly getGroupPendingDecision: (file: string) => SessionFileReviewDecision | null;
   readonly rejectAll: () => void;
-  readonly rejectFile: (file: SessionFileDiffEntry) => void;
+  readonly rejectGroup: (group: ReviewPanelFileGroup) => void;
   readonly retryWithForce: (feedback: ReviewPanelMutationFeedback) => void;
 }
 
@@ -57,6 +71,12 @@ interface MutationFailure {
 
 type MutationOutcome =
   { readonly ok: true } | { readonly ok: false; readonly failure: MutationFailure };
+
+interface BatchOutcome {
+  readonly failure: MutationFailure | null;
+  /** 本次成功提交的**记录数**（用于定位失败的那一条）。 */
+  readonly processed: number;
+}
 
 const MISSING_CONTEXT_MESSAGE = '会话上下文缺失，无法提交审查决定。';
 
@@ -76,7 +96,7 @@ function buildFeedback(
   failure: MutationFailure,
   target: ReviewPanelReviewTarget,
   decision: SessionFileReviewDecision,
-  processedCount?: number,
+  extra: { readonly groupFile?: string; readonly processedCount?: number } = {},
 ): ReviewPanelMutationFeedback {
   return {
     conflicts: failure.kind === 'conflict' ? readReviewPanelConflictDetails(failure.error) : null,
@@ -84,20 +104,31 @@ function buildFeedback(
     kind: failure.kind,
     message: failure.message,
     target,
-    ...(processedCount === undefined ? {} : { processedCount }),
+    ...(extra.groupFile === undefined ? {} : { groupFile: extra.groupFile }),
+    ...(extra.processedCount === undefined ? {} : { processedCount: extra.processedCount }),
   };
 }
 
-function confirmRejectFile(filePath: string): boolean {
-  return window.confirm(
-    `确定要拒绝「${filePath}」吗？该文件会被回滚到变更前内容（新增文件将被删除），此操作不可撤销。`,
-  );
+function confirmRejectFile(group: ReviewPanelFileGroup): Promise<boolean> {
+  return confirmAction({
+    title: '拒绝文件变更',
+    description: '该文件会被回滚到本次会话开始前的内容（新增文件将被删除），此操作不可撤销。',
+    detail:
+      group.editCount > 1
+        ? `${group.file}（本次会话里被修改了 ${group.editCount} 次）`
+        : group.file,
+    confirmLabel: '拒绝并回滚',
+    tone: 'danger',
+  });
 }
 
-function confirmRejectAll(count: number): boolean {
-  return window.confirm(
-    `确定要拒绝当前范围内的 ${count} 个文件变更吗？这些文件会被回滚到变更前内容（新增文件将被删除），此操作不可撤销。`,
-  );
+function confirmRejectAll(count: number): Promise<boolean> {
+  return confirmAction({
+    title: '拒绝全部变更',
+    description: `当前范围内的 ${count} 个文件会被回滚到本次会话开始前的内容（新增文件将被删除），此操作不可撤销。`,
+    confirmLabel: '拒绝并回滚',
+    tone: 'danger',
+  });
 }
 
 /**
@@ -121,14 +152,23 @@ async function runReviewDecisionOnce<T>(ctx: {
 }
 
 export function useReviewPanelFileActions({
-  files,
   gatewayUrl,
+  groups,
   onRefetch,
   revision,
   sessionId,
   token,
 }: UseReviewPanelFileActionsInput): UseReviewPanelFileActionsResult {
-  const [pendingKeys, setPendingKeys] = useState<readonly string[]>([]);
+  /**
+   * 按**文件**记录在途决定。
+   *
+   * 存决定类型而不只是「处理中」，是为了让 diff 浮条能说清正在提交哪一种：
+   * 两个按钮分别对应接受与回滚，只显示一个中性的「处理中」会让用户不确定
+   * 刚才点的是哪一个，而「撤销」是不可逆的文件写盘。
+   */
+  const [pendingDecisions, setPendingDecisions] = useState<
+    Record<string, SessionFileReviewDecision>
+  >({});
   const [bulkPending, setBulkPending] = useState<SessionFileReviewDecision | null>(null);
   const [feedback, setFeedback] = useState<ReviewPanelMutationFeedback | null>(null);
 
@@ -136,11 +176,33 @@ export function useReviewPanelFileActions({
     setFeedback(null);
   }, [revision]);
 
-  function isFilePending(file: SessionFileDiffEntry): boolean {
-    return pendingKeys.includes(getReviewPanelFileActionKey(file));
+  function isGroupPending(group: ReviewPanelFileGroup): boolean {
+    return pendingDecisions[group.file] !== undefined;
   }
 
-  async function runMutation(
+  function getGroupPendingDecision(file: string): SessionFileReviewDecision | null {
+    return pendingDecisions[file] ?? null;
+  }
+
+  /** `decision` 传 `null` 表示「这个文件已结算」。 */
+  function markPending(file: string, decision: SessionFileReviewDecision | null): void {
+    setPendingDecisions((previous) => {
+      if (decision !== null) {
+        return { ...previous, [file]: decision };
+      }
+      const next = { ...previous };
+      delete next[file];
+      return next;
+    });
+  }
+
+  /**
+   * 提交单条记录的决定（不含 pending 管理）。
+   *
+   * 合并后的卡片一次要提交多条记录，pending 状态由外层按**文件**维护——按记录维护会让
+   * 同一个文件在处理过程中同时出现「处理中」和「可点击」两种观感。
+   */
+  async function submitTarget(
     target: ReviewPanelReviewTarget,
     decision: SessionFileReviewDecision,
     forceConflicts: boolean,
@@ -152,17 +214,13 @@ export function useReviewPanelFileActions({
       };
     }
 
-    const key = `${target.requestId}\u0000${target.filePath}`;
-    setPendingKeys((previous) => [...previous, key]);
     // try/catch/finally 下沉到模块级 `runReviewDecisionOnce`（见其注释）。
     return runReviewDecisionOnce<MutationOutcome>({
       onError: (error) => ({
         ok: false,
         failure: toMutationFailure(error, `提交文件审查决定失败：${target.filePath}`),
       }),
-      onFinally: () => {
-        setPendingKeys((previous) => previous.filter((item) => item !== key));
-      },
+      onFinally: () => undefined,
       run: async () => {
         await createSessionsClient(gatewayUrl).reviewFileChange(token, sessionId, {
           decision,
@@ -170,55 +228,119 @@ export function useReviewPanelFileActions({
           requestId: target.requestId,
           ...(forceConflicts ? { forceConflicts: true } : {}),
         });
-        setFeedback(null);
         return { ok: true } as MutationOutcome;
       },
     });
   }
 
-  async function runSingleFile(
-    file: SessionFileDiffEntry,
+  /**
+   * 逐条提交一组记录，遇到第一个失败即停。
+   *
+   * 拒绝必须按**时间倒序**提交：每条回滚都要求「磁盘内容 === 该行的 after」，
+   * 倒序回滚后磁盘恰好等于前一条的 after，因此能一路回到会话开始前的内容；
+   * 正序做则第二条起必然冲突。
+   */
+  async function submitEntries(
+    entries: readonly SessionFileDiffEntry[],
     decision: SessionFileReviewDecision,
-  ): Promise<void> {
-    const target = selectReviewPanelReviewTarget(file);
-    if (!target) {
-      toast('该文件变更缺少可提交的请求标识，无法审查。', 'warning');
-      return;
+    forceConflicts: boolean,
+  ): Promise<BatchOutcome> {
+    let processed = 0;
+    for (const entry of entries) {
+      const target = selectReviewPanelReviewTarget(entry);
+      if (!target) {
+        return {
+          failure: {
+            error: null,
+            kind: 'error',
+            message: '该文件变更缺少可提交的请求标识，无法审查。',
+          },
+          processed,
+        };
+      }
+      const outcome = await submitTarget(target, decision, forceConflicts);
+      if (outcome.ok) {
+        processed += 1;
+        continue;
+      }
+      return { failure: outcome.failure, processed };
     }
-    if (decision === 'rejected' && !confirmRejectFile(target.filePath)) {
+    return { failure: null, processed };
+  }
+
+  function resolveGroupEntries(
+    group: ReviewPanelFileGroup,
+    decision: SessionFileReviewDecision,
+  ): readonly SessionFileDiffEntry[] {
+    return decision === 'accepted'
+      ? selectReviewPanelAcceptEntries(group)
+      : selectReviewPanelRejectEntries(group);
+  }
+
+  /** 从组里挑出「失败的那一条」作为反馈目标；全不可审查时回退到整组的合并条目。 */
+  function resolveFailedTarget(
+    group: ReviewPanelFileGroup,
+    entries: readonly SessionFileDiffEntry[],
+    processed: number,
+  ): ReviewPanelReviewTarget | null {
+    const failedEntry = entries[processed] ?? entries[0];
+    if (failedEntry) {
+      const target = selectReviewPanelReviewTarget(failedEntry);
+      if (target) {
+        return target;
+      }
+    }
+    return selectReviewPanelReviewTarget(group.merged);
+  }
+
+  async function runGroup(group: ReviewPanelFileGroup, decision: SessionFileReviewDecision) {
+    const entries = resolveGroupEntries(group, decision);
+    if (entries.length === 0) {
+      toast(`「${group.file}」的变更都已${formatDecisionLabel(decision)}，无需重复提交。`, 'info');
       return;
     }
 
-    const outcome = await runMutation(target, decision, false);
-    if (outcome.ok) {
-      toast(`已${formatDecisionLabel(decision)}：${target.filePath}`, 'success');
+    markPending(group.file, decision);
+    const result = await submitEntries(entries, decision, false);
+    markPending(group.file, null);
+
+    if (!result.failure) {
+      setFeedback(null);
+      toast(
+        `已${formatDecisionLabel(decision)}：${group.file}${
+          entries.length > 1 ? `（${entries.length} 次修改）` : ''
+        }`,
+        'success',
+      );
       onRefetch();
       return;
     }
 
-    setFeedback(buildFeedback(outcome.failure, target, decision));
+    const failedTarget = resolveFailedTarget(group, entries, result.processed);
+    if (!failedTarget) {
+      toast(`审查失败：${group.file}`, 'error');
+      return;
+    }
+    setFeedback(buildFeedback(result.failure, failedTarget, decision, { groupFile: group.file }));
     toast(
-      outcome.failure.kind === 'conflict'
-        ? `检测到工作区冲突：${target.filePath}`
-        : `审查失败：${target.filePath}`,
-      outcome.failure.kind === 'conflict' ? 'warning' : 'error',
+      result.failure.kind === 'conflict'
+        ? `检测到工作区冲突：${group.file}`
+        : `审查失败：${group.file}`,
+      result.failure.kind === 'conflict' ? 'warning' : 'error',
     );
   }
 
   async function runBulk(decision: SessionFileReviewDecision): Promise<void> {
-    const targets: ReviewPanelReviewTarget[] = [];
-    for (const file of selectReviewPanelPendingFiles(files)) {
-      const target = selectReviewPanelReviewTarget(file);
-      if (target) {
-        targets.push(target);
-      }
-    }
+    const pendingGroups = selectReviewPanelPendingGroups(groups);
+    const planned = pendingGroups
+      .map((group) => ({ entries: resolveGroupEntries(group, decision), group }))
+      .filter((item) => item.entries.length > 0);
 
-    if (targets.length === 0) {
+    if (planned.length === 0) {
       toast('当前范围内没有待审查的文件变更。', 'info');
       return;
     }
-    if (decision === 'rejected' && !confirmRejectAll(targets.length)) {
+    if (decision === 'rejected' && !(await confirmRejectAll(planned.length))) {
       return;
     }
 
@@ -227,17 +349,18 @@ export function useReviewPanelFileActions({
     const label = formatDecisionLabel(decision);
     let processedCount = 0;
     let failedTarget: ReviewPanelReviewTarget | null = null;
+    let failedGroupFile: string | undefined;
     let failure: MutationFailure | null = null;
 
-    for (const target of targets) {
-      const outcome = await runMutation(target, decision, false);
-      if (outcome.ok) {
-        processedCount += 1;
-        continue;
+    for (const item of planned) {
+      const result = await submitEntries(item.entries, decision, false);
+      processedCount += result.processed > 0 ? 1 : 0;
+      if (result.failure) {
+        failedTarget = resolveFailedTarget(item.group, item.entries, result.processed);
+        failedGroupFile = item.group.file;
+        failure = result.failure;
+        break;
       }
-      failedTarget = target;
-      failure = outcome.failure;
-      break;
     }
 
     setBulkPending(null);
@@ -247,20 +370,67 @@ export function useReviewPanelFileActions({
     }
 
     if (!failure || !failedTarget) {
-      toast(`已${label} ${processedCount} 个文件变更。`, 'success');
+      toast(`已${label} ${processedCount} 个文件的变更。`, 'success');
       return;
     }
 
-    setFeedback(buildFeedback(failure, failedTarget, decision, processedCount));
+    setFeedback(
+      buildFeedback(failure, failedTarget, decision, {
+        groupFile: failedGroupFile,
+        processedCount,
+      }),
+    );
     toast(
       `批量${label}在处理 ${processedCount} 个文件后中止：${failedTarget.filePath}`,
       failure.kind === 'conflict' ? 'warning' : 'error',
     );
   }
 
+  /**
+   * 强制覆盖重试。
+   *
+   * 必须重跑**整个文件的剩余记录**，而不是只重试失败那一条：合并后的卡片代表一个文件，
+   * 只补一条会让其余记录静默停在待审查，而用户已经看到「强制覆盖成功」的提示。
+   * 已成功的记录会随重试再提交一次，服务端对同一 `(requestId, filePath)` 的决定是幂等的
+   * （相同 decision 直接回既有结果），因此不会重复回滚文件。
+   */
   async function runForcedRetry(entry: ReviewPanelMutationFeedback): Promise<void> {
-    const outcome = await runMutation(entry.target, entry.decision, true);
-    if (outcome.ok) {
+    if (!token || !sessionId) {
+      setFeedback({ ...entry, kind: 'error', message: MISSING_CONTEXT_MESSAGE });
+      return;
+    }
+
+    const group = entry.groupFile
+      ? groups.find((item) => item.file === entry.groupFile)
+      : undefined;
+    const pendingKey = entry.groupFile ?? entry.target.filePath;
+    markPending(pendingKey, entry.decision);
+
+    let failure: MutationFailure | null = null;
+    let processed = 0;
+    if (group) {
+      const result = await submitEntries(
+        resolveGroupEntries(group, entry.decision),
+        entry.decision,
+        true,
+      );
+      failure = result.failure;
+      processed = result.processed;
+    } else {
+      const outcome = await submitTarget(entry.target, entry.decision, true);
+      if (!outcome.ok) {
+        failure = outcome.failure;
+      } else {
+        processed = 1;
+      }
+    }
+
+    markPending(pendingKey, null);
+
+    if (!failure) {
+      // 强制覆盖成功必须当场清掉冲突反馈：revision 未必变化（同一轮里重试），
+      // 残留的冲突条会让用户以为还没成功。
+      setFeedback(null);
       toast(
         `已强制覆盖并${formatDecisionLabel(entry.decision)}：${entry.target.filePath}`,
         'success',
@@ -269,7 +439,17 @@ export function useReviewPanelFileActions({
       return;
     }
 
-    setFeedback(buildFeedback(outcome.failure, entry.target, entry.decision, entry.processedCount));
+    const retryTarget =
+      group === undefined
+        ? entry.target
+        : (resolveFailedTarget(group, resolveGroupEntries(group, entry.decision), processed) ??
+          entry.target);
+    setFeedback(
+      buildFeedback(failure, retryTarget, entry.decision, {
+        ...(entry.groupFile === undefined ? {} : { groupFile: entry.groupFile }),
+        ...(entry.processedCount === undefined ? {} : { processedCount: entry.processedCount }),
+      }),
+    );
     toast(`强制覆盖失败：${entry.target.filePath}`, 'error');
   }
 
@@ -277,21 +457,27 @@ export function useReviewPanelFileActions({
     acceptAll: () => {
       void runBulk('accepted');
     },
-    acceptFile: (file) => {
-      void runSingleFile(file, 'accepted');
+    acceptGroup: (group) => {
+      void runGroup(group, 'accepted');
     },
     bulkPending,
-    busy: bulkPending !== null || pendingKeys.length > 0,
+    busy: bulkPending !== null || Object.keys(pendingDecisions).length > 0,
     dismissFeedback: () => {
       setFeedback(null);
     },
     feedback,
-    isFilePending,
+    getGroupPendingDecision,
+    isGroupPending,
     rejectAll: () => {
       void runBulk('rejected');
     },
-    rejectFile: (file) => {
-      void runSingleFile(file, 'rejected');
+    rejectGroup: (group) => {
+      void (async () => {
+        if (!(await confirmRejectFile(group))) {
+          return;
+        }
+        await runGroup(group, 'rejected');
+      })();
     },
     retryWithForce: (entry) => {
       void runForcedRetry(entry);

@@ -210,6 +210,21 @@
   font-weight: 700;
 }
 
+/* 合并后的「N 次」标记：告诉用户这一行背后有多次修改。
+   必须完整可读（flex 不收缩）——它正是「列表被合并过」的唯一线索，
+   被省略成「…」就等于把合并这件事藏起来了；让位由工具名 chip 负责。 */
+.review-panel-file-button__edits {
+  background: var(--contrast-muted);
+  border-radius: var(--radius-pill);
+  color: var(--contrast);
+  flex: 0 0 auto;
+  font-variant-numeric: tabular-nums;
+  font-weight: 650;
+  line-height: 1.5;
+  padding: 0 var(--spacing-1);
+  white-space: nowrap;
+}
+
 /* 工具名（edit / write …）是次要元信息：做成弱化 chip，
    且是元信息行里唯一允许被压缩/省略的元素——宽度紧张时它先让位给增删行数。 */
 .review-panel-file-button__tool {
@@ -230,13 +245,63 @@
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md, 8px);
   display: grid;
-  /* 单行轨道 + minmax(0,1fr)：diff（maxHeight="fill"）据此撑满剩余高度并在内部滚动，
-     父级不再需要自己做纵向滚动，避免双层滚动条。 */
-  grid-template-rows: minmax(0, 1fr);
+  /* 首行是文件切换器（可选），次行是可滚动的 diff。 */
+  grid-template-rows: auto minmax(0, 1fr);
   min-height: 0;
   min-width: 0;
-  overflow: hidden;
+  /* 不能裁切：文件切换器的下拉向下展开，裁切后只剩一条看不见的按钮。
+     diff 自身的横向溢出由它内部的滚动容器与单元格 `overflow: hidden` 负责。 */
+  overflow: visible;
   /* 与左列列表同用 spacing-2，两侧视觉内缩对称；diff 内容自带行背景，
      多余内缩只会让长代码行更早触发横向滚动。 */
   padding: var(--spacing-2, 8px);
+  /* 浮条绝对定位在这层内部（见 ReviewPanelDiffFloatingBar.css）：既需要它作定位参照，
+     也要在底部留出与浮条等高的空白——否则最后一行代码会被浮条永久遮住，
+     而「最后一处变更」恰恰是审查时最常看的位置。 */
+  padding-bottom: calc(var(--spacing-2, 8px) + 30px);
+  position: relative;
+}
+
+/* 变更块头的「回滚此块」按钮。
+   默认极轻（描边 + 中性文字），避免每个块都挂一个实心色块把 diff 变成色带墙；
+   hover / focus 才升到实心。危险色（珊瑚）是「撤销改动」的正确语义，
+   但它是**局部**回滚，与整文件的「拒绝」不是同一档，所以不铺满整行。 */
+.review-panel-diff-block-revert {
+  background: transparent;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-pill);
+  color: var(--fg-muted);
+  cursor: pointer;
+  flex: 0 0 auto;
+  font-size: 10px;
+  font-weight: 650;
+  line-height: 1.5;
+  padding: 0 var(--spacing-2);
+  transition:
+    background var(--dur-micro) var(--ease-micro),
+    border-color var(--dur-micro) var(--ease-micro),
+    color var(--dur-micro) var(--ease-micro),
+    opacity var(--dur-micro) var(--ease-micro);
+  white-space: nowrap;
+}
+
+.review-panel-diff-block-revert:hover:not(:disabled) {
+  background: var(--danger-muted);
+  border-color: var(--danger-border);
+  color: var(--danger);
+}
+
+.review-panel-diff-block-revert:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.review-panel-diff-block-revert:focus-visible {
+  box-shadow: 0 0 0 4px var(--danger-muted);
+  outline: 2px solid var(--danger);
+  outline-offset: 2px;
+}
+
+.review-panel-diff-block-revert:disabled {
+  cursor: not-allowed;
+  opacity: 0.42;
 }
