@@ -1,6 +1,7 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { createWorkspaceClient, type WorkspaceFileReadOptions } from '@openAwork/web-client';
+import { promptAction } from '@openAwork/shared-ui';
 import { useAuthStore } from '../../../stores/auth/auth.js';
 import {
   EMPTY_EXPANDED_DIRS,
@@ -21,6 +22,15 @@ import {
   joinFileTreePath,
 } from '../file-tree/file-tree-actions.js';
 import { useOpenPathInSystem } from '../file-tree/use-open-path-in-system.js';
+import {
+  useFileTreeBatchActions,
+  type UseFileTreeBatchActionsResult,
+} from '../file-tree/use-file-tree-batch-actions.js';
+import {
+  useFileTreeSelection,
+  type UseFileTreeSelectionResult,
+} from '../file-tree/use-file-tree-selection.js';
+import { resolveFileTreeContextSelection } from '../file-tree/file-tree-selection.js';
 import { FileTreeView, type FileTreeContextTarget } from './SidebarHelpers.js';
 import type { FileTreeNode } from '../../common/modal/WorkspacePickerModal.js';
 import { toast } from '../../common/feedback/ToastNotification.js';
@@ -250,6 +260,54 @@ export function WorkspaceFileTreePanel({
     ...(fileTreeRootPath ? { workspaceRoot: fileTreeRootPath } : {}),
   };
 
+  // ── 多选 / 键盘 / 拖拽 / 批量操作 ──────────────────────────────────
+  //
+  // 两个 hook 互相需要对方：选中模型要「删除时调批量编排」，编排完成后又要
+  // 「裁剪选中集合」。用 ref 打破循环——ref 的写入放在 effect 里而不是渲染期，
+  // 避免 React 19 对 render-phase ref write 的告警；而这两处读取都发生在事件
+  // 回调或异步收尾里，那时 effect 必然已经跑过。
+  const selectionRef = useRef<UseFileTreeSelectionResult | null>(null);
+  const batchRef = useRef<UseFileTreeBatchActionsResult | null>(null);
+
+  const batchActions = useFileTreeBatchActions({
+    client: workspaceClient,
+    accessToken,
+    identity: writeIdentity,
+    nodes: fileTree,
+    onEntriesDeleted: (paths) => {
+      for (const path of paths) applyDeletedEntry(path);
+    },
+    onEntryMoved: (input) => applyRenamedEntry(input),
+    // 刷新按目录去重由 hook 负责；这里只把每个目录真正刷新一遍并推进树版本，
+    // 否则文件预览与树缓存会停在旧内容。
+    onRefreshDirectories: (directories) => {
+      for (const directory of directories) void refreshDirectoryWithVersion(directory);
+      bumpWorkspaceTreeVersion();
+    },
+    onSelectionPruned: (removedPaths) => selectionRef.current?.pruneSelection(removedPaths),
+    onSelectionRemapped: (moves) => selectionRef.current?.remapSelection(moves),
+  });
+
+  const selection = useFileTreeSelection({
+    nodes: fileTree,
+    expandedDirs,
+    filter: fileTreeFilter,
+    allowMutations,
+    onToggleDir: (path) => void handleToggleDirWithLoad(path),
+    onOpenFile: (path) => onOpenFile?.(path),
+    // 内联构造菜单目标：`handleNodeContextMenu` 定义在下方，直接引用会踩 const 的 TDZ。
+    onOpenContextMenu: (target) => setFileTreeContextMenu({ ...target, targetType: target.type }),
+    onRequestDelete: (paths) => batchRef.current?.requestDelete(paths),
+    onRequestRename: (path) => batchRef.current?.requestRename(path),
+    onRequestMove: (paths, targetDirectoryPath) =>
+      batchRef.current?.requestMove(paths, targetDirectoryPath),
+  });
+
+  useEffect(() => {
+    selectionRef.current = selection;
+    batchRef.current = batchActions;
+  });
+
   // 把 try/catch（含 try 内 `throw`）改成 `.catch()` 链：编译器对「try 内 throw」会放弃优化
   // 整个组件；`.catch` 里重抛的语义与原来逐字一致（错误文案归一后抛出）。
   const createWorkspaceFile = async (path: string): Promise<void> => {
@@ -274,18 +332,31 @@ export function WorkspaceFileTreePanel({
     locationLabel: string,
   ) => {
     const defaultName = entryType === 'file' ? 'untitled.ts' : 'new-folder';
-    const input = window.prompt(
-      entryType === 'file' ? `在“${locationLabel}”中新建文件` : `在“${locationLabel}”中新建文件夹`,
-      defaultName,
-    );
+    // `window.prompt` / `window.alert` 在 Tauri WebView 里都不可用（前者恒返回
+    // null，后者被静默忽略），桌面端会表现成「点了没反应」。统一走应用内模态。
+    const entryTypeLabel = entryType === 'file' ? '文件' : '文件夹';
+    // 校验放进弹窗（与 team 侧栏 createEntryAt 同口径）：失败时内联报错、
+    // 弹窗不关，用户不用重输一遍。
+    const input = await promptAction({
+      title: `新建${entryTypeLabel}`,
+      description: `在“${locationLabel}”中新建${entryTypeLabel}`,
+      label: `${entryTypeLabel}名称`,
+      defaultValue: defaultName,
+      confirmLabel: '创建',
+      validate: (value) =>
+        isValidFileTreeEntryName(value)
+          ? null
+          : '名称不能为空、不能包含 / 或 \\，且不能使用受隐藏规则影响的目录名。',
+    });
 
     if (input === null) {
       return;
     }
 
     const entryName = input.trim();
+    // 兜底校验（`validate` 只在应用内弹窗生效，降级到原生 prompt 时不执行）。
     if (!isValidFileTreeEntryName(entryName)) {
-      window.alert('名称不能为空、不能包含 / 或 \\，且不能使用受系统隐藏规则影响的目录名');
+      toast('名称不能为空、不能包含 / 或 \\，且不能使用受隐藏规则影响的目录名', 'warning');
       return;
     }
 
@@ -294,7 +365,7 @@ export function WorkspaceFileTreePanel({
     // try/catch 下沉到模块级 `runFileTreeEntryActionOnce`（见其注释）。
     await runFileTreeEntryActionOnce({
       onError: (error) => {
-        window.alert(error instanceof Error ? error.message : '创建失败');
+        toast(error instanceof Error ? error.message : '创建失败', 'error');
       },
       run: async () => {
         setFileTreeError(null);
@@ -338,6 +409,20 @@ export function WorkspaceFileTreePanel({
     })();
   };
 
+  /**
+   * 右键菜单的作用集合。
+   *
+   * 落在已选中项上时作用于整批，否则只作用于该项（见
+   * `resolveFileTreeContextSelection`）。菜单标题与所有动作都读这一份，避免
+   * 「标题写 3 项、删除只删 1 个」这种两处口径分叉。
+   */
+  const contextSelectionPaths = fileTreeContextMenu
+    ? resolveFileTreeContextSelection({
+        targetPath: fileTreeContextMenu.path,
+        selectedPaths: selection.selectedPaths,
+      })
+    : [];
+
   const handleCopyFileTreePath = (path: string, label: string) => {
     void copyTextToClipboard(path)
       .then(() => toast(`已复制${label}`, 'success'))
@@ -346,12 +431,33 @@ export function WorkspaceFileTreePanel({
       });
   };
 
-  const handleReferenceFileTreeTarget = (target: FileTreeContextMenuState) => {
-    const relativePath = getFileTreeRelativePath(fileTreeRootPath, target.path);
-    const referencePath = relativePath ?? target.path;
-    const targetKind = target.targetType === 'file' ? '文件' : '目录';
-    dispatchComposerReference(`@${referencePath} `);
-    toast(`已引用${targetKind}到输入框`, 'success');
+  /**
+   * 多选时一次复制 N 个完整路径（换行分隔），单选时与改造前逐字一致。
+   *
+   * 不用 `\r\n`：终端 / shell / 编辑器都能直接消费 `\n` 清单，而 CRLF 粘到
+   * bash 里会多出尾随的 `\r`，表现为「路径看着对却找不到文件」。
+   */
+  const handleCopyContextPaths = () => {
+    if (contextSelectionPaths.length === 0) return;
+    const label =
+      contextSelectionPaths.length > 1 ? `${contextSelectionPaths.length} 个完整路径` : '完整路径';
+    handleCopyFileTreePath(contextSelectionPaths.join('\n'), label);
+  };
+
+  const handleReferenceFileTreeTargets = () => {
+    if (contextSelectionPaths.length === 0) return;
+    const references = contextSelectionPaths.map((path) => {
+      const relativePath = getFileTreeRelativePath(fileTreeRootPath, path);
+      return `@${relativePath ?? path}`;
+    });
+    // 尾随空格让用户能直接接着输入：与单条引用的手感保持一致。
+    dispatchComposerReference(`${references.join(' ')} `);
+    toast(
+      contextSelectionPaths.length > 1
+        ? `已引用 ${contextSelectionPaths.length} 项到输入框`
+        : '已引用到输入框',
+      'success',
+    );
   };
 
   const handleOpenRootContextMenu = (event: React.MouseEvent<HTMLElement>) => {
@@ -756,7 +862,21 @@ export function WorkspaceFileTreePanel({
             </div>
 
             {/* 文件树 */}
-            <div style={{ flex: 1, overflow: 'auto', padding: treePadding }}>
+            {/* `containerProps` 提供 tabIndex / 键盘处理 / aria-activedescendant；
+                挂在这一层（而不是 FileTreeView 根节点）是因为滚动容器在这里，
+                键盘焦点必须落在可滚动的那个元素上，方向键才能连带滚动视口。 */}
+            <div
+              {...selection.containerProps}
+              style={{
+                flex: 1,
+                overflow: 'auto',
+                padding: treePadding,
+                // 键盘焦点环：树是 composite widget，焦点在容器上、活动项由
+                // aria-activedescendant 指示，因此容器本身需要可见的 focus ring。
+                outline: 'none',
+                borderRadius: 6,
+              }}
+            >
               <FileTreeView
                 nodes={fileTree}
                 expandedDirs={expandedDirs}
@@ -765,6 +885,7 @@ export function WorkspaceFileTreePanel({
                 onNodeContextMenu={handleNodeContextMenu}
                 filter={fileTreeFilter}
                 activeFilePath={uiActiveFilePath}
+                selection={selection.binding}
               />
             </div>
           </>
@@ -790,9 +911,10 @@ export function WorkspaceFileTreePanel({
                 onOpenFile?.(fileTreeContextMenu.path);
               }
             }}
-            onCopyPath={() => handleCopyFileTreePath(fileTreeContextMenu.path, '完整路径')}
+            onCopyPath={handleCopyContextPaths}
             canOpenInSystem={canOpen}
             unavailableReason={unavailableReason}
+            selectionCount={contextSelectionPaths.length > 1 ? contextSelectionPaths.length : 1}
             onOpenInSystem={canOpen ? () => openInSystem(fileTreeContextMenu.path) : undefined}
             onCopyRelativePath={() => {
               const relativePath = getFileTreeRelativePath(
@@ -803,7 +925,7 @@ export function WorkspaceFileTreePanel({
                 handleCopyFileTreePath(relativePath, '相对路径');
               }
             }}
-            onReferenceInChat={() => handleReferenceFileTreeTarget(fileTreeContextMenu)}
+            onReferenceInChat={handleReferenceFileTreeTargets}
             onCreateSession={
               onCreateSession &&
               (fileTreeContextMenu.targetType === 'root' ||
@@ -843,34 +965,9 @@ export function WorkspaceFileTreePanel({
             onDelete={
               allowMutations && fileTreeContextMenu.targetType !== 'root'
                 ? () => {
-                    const targetPath = fileTreeContextMenu.path;
-                    const targetName = fileTreeContextMenu.name;
-                    const targetType = fileTreeContextMenu.targetType;
-                    const confirmMsg =
-                      targetType === 'directory'
-                        ? `确定要删除文件夹「${targetName}」及其所有内容吗？此操作不可撤销。`
-                        : `确定要删除文件「${targetName}」吗？此操作不可撤销。`;
-                    if (!window.confirm(confirmMsg)) return;
-                    void (async () => {
-                      // try/catch 下沉到模块级 `runFileTreeEntryActionOnce`（见其注释）。
-                      await runFileTreeEntryActionOnce({
-                        onError: (err) => {
-                          const msg = err instanceof Error ? err.message : '删除失败';
-                          toast(msg, 'error');
-                        },
-                        run: async () => {
-                          if (!accessToken) return;
-                          await workspaceClient.deleteEntry(accessToken, targetPath, {
-                            ...(sessionId ? { sessionId } : {}),
-                            ...(fileTreeRootPath ? { workspaceRoot: fileTreeRootPath } : {}),
-                          });
-                          applyDeletedEntry(targetPath);
-                          toast(`已删除: ${targetName}`, 'success');
-                          void refreshDirectoryWithVersion(fileTreeContextMenu.directoryPath);
-                          bumpWorkspaceTreeVersion();
-                        },
-                      });
-                    })();
+                    // 单选与多选走同一条编排：确认弹窗、分批、逐条结果、刷新、
+                    // 选中裁剪都在 `useFileTreeBatchActions` 里，两边共用一份语义。
+                    batchActions.requestDelete(contextSelectionPaths);
                   }
                 : undefined
             }
@@ -879,13 +976,29 @@ export function WorkspaceFileTreePanel({
                 ? () => {
                     const targetPath = fileTreeContextMenu.path;
                     const targetName = fileTreeContextMenu.name;
-                    const newName = window.prompt(`重命名「${targetName}」为：`, targetName);
-                    if (!newName || newName === targetName || !newName.trim()) return;
-                    if (!isValidFileTreeEntryName(newName.trim())) {
-                      toast('名称无效，请检查是否包含特殊字符', 'warning');
-                      return;
-                    }
                     void (async () => {
+                      // 与 F2 同口径（`useFileTreeBatchActions.requestRename`）：
+                      // 原生 prompt 在桌面端不可用，两条入口必须走同一个模态。
+                      const newName = await promptAction({
+                        title: '重命名',
+                        description: `重命名「${targetName}」`,
+                        label: '新名称',
+                        defaultValue: targetName,
+                        confirmLabel: '重命名',
+                        validate: (value) =>
+                          value === targetName
+                            ? '新名称与原名称相同'
+                            : isValidFileTreeEntryName(value)
+                              ? null
+                              : '名称不能为空、不能包含 / 或 \\，且不能使用受隐藏规则影响的目录名。',
+                      });
+                      if (newName === null) return;
+                      if (newName === targetName) return;
+                      // 兜底校验（同 createEntryAt：降级路径不执行 validate）。
+                      if (!isValidFileTreeEntryName(newName)) {
+                        toast('名称无效，请检查是否包含特殊字符', 'warning');
+                        return;
+                      }
                       // 同上：整段下沉到 `runFileTreeEntryActionOnce`（见其注释）。
                       await runFileTreeEntryActionOnce({
                         onError: (err) => {

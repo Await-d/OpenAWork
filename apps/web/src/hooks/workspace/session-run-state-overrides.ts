@@ -17,7 +17,7 @@
  * | 本地 override | 服务端 | 处置 | 理由 |
  * | --- | --- | --- | --- |
  * | 与 override 相同 | — | **删** | 已收敛，覆盖没有存在意义 |
- * | 任意 | 任意 | **保留** | 但前提是该会话是 `activeStreamSessionId`：本端正在跑它，服务端快照可能落后一拍 |
+ * | `running` / `paused` | 任意 | **保留** | 前提是该会话是 `activeStreamSessionId`：本端正在跑它，服务端快照可能落后一拍 |
  * | `idle` | `running` / `paused` | **删** | 见下「为什么补这一条」 |
  * | `running` / `paused` | `idle` | **删** | 运行线程已不存在，服务端为准 |
  * | `running` ↔ `paused` | 互为另一态 | **保留** | 两侧都说「活着」，只是细分不同；本端事件更细粒度 |
@@ -30,6 +30,21 @@
  * 渠道消息、子代理唤醒都在网关侧起轮，客户端收不到任何通知。本地那条 `idle`
  * 只表示「我这一侧的流结束了」，它不掌握网关侧的后续，把服务端的 `running`
  * 永久压住。回归见 `session-run-state-overrides.test.ts`。
+ *
+ * ### 为什么「本端正在跑」也不保护 `idle`
+ *
+ * `activeStreamSessionId` 来自 `sessionStorage` 里的活跃流快照（`useGatewayClient` 的
+ * `readPersistedActiveStreamSessionId`），它**没有 TTL**：只要某条路径写入后没清掉
+ * （刷新前正在跑、异常退出、切会话时的清理漏网），它会一直指向那个会话。若此时把
+ * 「活跃流」当成无条件豁免，本地那条 `idle` 就永远剪不掉——第 ③ 条根本走不到，
+ * 会话在列表里**永久**显示「已停止」，而服务端明明还在跑。
+ *
+ * 而本地 `idle` 的语义本来就只是「**我这一侧**的流结束了」：如果本端确实还在跑，
+ * 服务端必然是 `running`，剪掉覆盖后显示 `running` 也是对的。真正需要豁免的是
+ * 本地 `running` / `paused`——起流瞬间、审批刚弹出时服务端快照常常还落后一拍。
+ *
+ * 现场反馈正是「跨工作区切换会话后，另一个工作区里还在跑的会话显示成已停止，
+ * 而且不会自愈」：跨工作区切换更容易让活跃流快照残留，于是这条豁免把错误状态钉死。
  *
  * ### 为什么 `running` ↔ `paused` 之间**不**剪
  *
@@ -72,8 +87,10 @@ export function pruneStaleRunStateOverrides(input: {
       continue;
     }
 
-    // ② 本端正在跑这个会话：本地事件是权威（服务端快照可能落后一拍）。
-    if (session.id === activeStreamSessionId) {
+    // ② 本端正在跑这个会话：本地 **running / paused** 是权威（服务端快照可能落后一拍）。
+    //    本地 `idle` 不在豁免范围——它只表示「我这一侧的流结束了」，服务端说还在跑时
+    //    必须让位（否则活跃流快照一旦残留，这个会话就永久显示已停止）。
+    if (session.id === activeStreamSessionId && overrideState !== 'idle') {
       continue;
     }
 

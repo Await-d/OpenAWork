@@ -1,4 +1,4 @@
-import type { PendingQuestionRequest } from '@openAwork/web-client';
+import type { PendingQuestionRequest, SessionTurnOutcomeFrameValue } from '@openAwork/web-client';
 import { logger } from '../log/logger.js';
 import type { SessionPendingPermissionState } from '../permission/pending-permission-state.js';
 export type { SessionPendingPermissionState } from '../permission/pending-permission-state.js';
@@ -16,10 +16,28 @@ let pendingQuestionDispatchScheduled = false;
 let runStateDispatchScheduled = false;
 const pendingPermissionStateBySession = new Map<string, SessionPendingPermissionState | null>();
 const pendingQuestionStateBySession = new Map<string, PendingQuestionRequest | null>();
-const runStateBySession = new Map<string, SessionRunState>();
+const runStateBySession = new Map<string, SessionRunStateUpdate>();
 const pendingInteractionSnapshotListeners = new Set<() => void>();
 
 export type SessionRunState = 'idle' | 'running' | 'paused';
+
+/** `sessions.last_turn_status` 的取值域（与网关同源，经 web-client 帧类型透出）。 */
+export type SessionTurnOutcome = SessionTurnOutcomeFrameValue;
+
+/**
+ * 一次运行态更新。
+ *
+ * `lastTurnStatus` 的 `undefined` 与 `null` **语义不同**：
+ * - `undefined`：本次没带这一列（快照 / 旧网关），消费端必须**保留**本地值；
+ * - `null`：明确「没有终态结果」，消费端清空。
+ *
+ * 两者混用会让「重试成功后红点闪回」或「红点被静默抹掉」二选一，所以这个区别必须
+ * 一路带到消费端，不要在中间层用 `?? null` 归一。
+ */
+export interface SessionRunStateUpdate {
+  lastTurnStatus?: SessionTurnOutcome | null;
+  state: SessionRunState;
+}
 
 export interface SessionPendingInteractionSnapshot {
   pendingPermissionBySession: ReadonlyMap<string, SessionPendingPermissionState>;
@@ -367,12 +385,27 @@ export function subscribeSessionPendingInteractionSnapshot(listener: () => void)
   };
 }
 
-export function publishSessionRunState(sessionId: string, state: SessionRunState): void {
+export function publishSessionRunState(
+  sessionId: string,
+  state: SessionRunState,
+  lastTurnStatus?: SessionTurnOutcome | null,
+): void {
   if (typeof window === 'undefined' || sessionId.trim().length === 0) {
     return;
   }
 
-  runStateBySession.set(sessionId, state);
+  // 同一拍内同一会话多次发布时合并：`state` 取最新，`lastTurnStatus` **只在本次
+  // 显式提供时**才覆盖（`undefined` = 这一拍没带这一列，保留先前记下的值）。
+  // 反过来的话，同拍里「快照的纯状态更新」会把刚收到的 outcome 抹成未知。
+  const previous = runStateBySession.get(sessionId);
+  runStateBySession.set(sessionId, {
+    ...(lastTurnStatus !== undefined
+      ? { lastTurnStatus }
+      : previous?.lastTurnStatus !== undefined
+        ? { lastTurnStatus: previous.lastTurnStatus }
+        : {}),
+    state,
+  });
   if (runStateDispatchScheduled) {
     return;
   }
@@ -383,30 +416,38 @@ export function publishSessionRunState(sessionId: string, state: SessionRunState
     const runStateEntries = Array.from(runStateBySession.entries());
     runStateBySession.clear();
 
-    for (const [pendingSessionId, pendingState] of runStateEntries) {
+    for (const [pendingSessionId, pendingUpdate] of runStateEntries) {
       window.dispatchEvent(
-        new CustomEvent<{ sessionId: string; state: SessionRunState }>(SESSION_RUN_STATE_EVENT, {
-          detail: {
-            sessionId: pendingSessionId,
-            state: pendingState,
+        new CustomEvent<{ sessionId: string; update: SessionRunStateUpdate }>(
+          SESSION_RUN_STATE_EVENT,
+          {
+            detail: {
+              sessionId: pendingSessionId,
+              update: pendingUpdate,
+            },
           },
-        }),
+        ),
       );
     }
   });
 }
 
 export function subscribeSessionRunState(
-  onChange: (sessionId: string, state: SessionRunState) => void,
+  onChange: (
+    sessionId: string,
+    state: SessionRunState,
+    lastTurnStatus?: SessionTurnOutcome | null,
+  ) => void,
 ): () => void {
   if (typeof window === 'undefined') {
     return () => undefined;
   }
 
   const handleChange = (event: Event) => {
-    const detail = (event as CustomEvent<{ sessionId?: string; state?: SessionRunState }>).detail;
+    const detail = (event as CustomEvent<{ sessionId?: string; update?: SessionRunStateUpdate }>)
+      .detail;
     const sessionId = typeof detail?.sessionId === 'string' ? detail.sessionId : '';
-    const state = detail?.state;
+    const state = detail?.update?.state;
     if (
       sessionId.trim().length === 0 ||
       (state !== 'idle' && state !== 'running' && state !== 'paused')
@@ -414,7 +455,21 @@ export function subscribeSessionRunState(
       return;
     }
 
-    onChange(sessionId, state);
+    const lastTurnStatus = detail?.update?.lastTurnStatus;
+    // 未识别的终态值一律当「不知道」处理：把未知值透给消费端只会让它写入一个自己
+    // 也不认识的 `last_turn_status`，而网关侧新增终态时旧客户端本应保留原值。
+    if (
+      lastTurnStatus !== undefined &&
+      lastTurnStatus !== null &&
+      lastTurnStatus !== 'completed' &&
+      lastTurnStatus !== 'cancelled' &&
+      lastTurnStatus !== 'error'
+    ) {
+      onChange(sessionId, state);
+      return;
+    }
+
+    onChange(sessionId, state, lastTurnStatus);
   };
 
   window.addEventListener(SESSION_RUN_STATE_EVENT, handleChange);

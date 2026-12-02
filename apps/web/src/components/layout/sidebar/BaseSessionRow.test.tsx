@@ -123,6 +123,31 @@ describe('BaseSessionRow 时间文案', () => {
     expect(queryByText('刚刚')).not.toBeNull();
   });
 
+  it('运行中的行显示「进行中」，不随时间变旧（长回合里 updated_at 可能几分钟不推进）', () => {
+    const base = new Date(2026, 0, 5, 12, 0, 0, 0).getTime();
+    vi.useFakeTimers();
+    vi.setSystemTime(base);
+
+    const { queryByText, container } = renderRow({
+      timeValue: base - 5_000,
+      running: true,
+    });
+
+    expect(queryByText('进行中')).not.toBeNull();
+    expect(queryByText('刚刚')).toBeNull();
+
+    // 会话确实在跑（例如长时间流式输出），但这段时间没有任何状态 / 元数据写入，
+    // 服务端 updated_at 不会推进。此时绝不能退化成「5分钟前」——那与「正在跑」矛盾。
+    act(() => {
+      vi.advanceTimersByTime(5 * 60_000);
+    });
+
+    expect(queryByText('进行中')).not.toBeNull();
+    expect(queryByText('5分钟前')).toBeNull();
+    // 真实时间仍可从 tooltip 读到
+    expect(container.innerHTML).toContain('进行中 · 最后活动');
+  });
+
   it('未提供 timeValue 时沿用外部已格式化的 timeLabel', () => {
     const { container } = renderRow({ timeLabel: '10:00' });
 

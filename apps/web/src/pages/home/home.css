@@ -314,6 +314,13 @@
   color: var(--contrast);
 }
 
+/* 上一轮失败：与运行态正交（state_status 可能已是 idle），红调是唯一提示 */
+.home-session-state[data-state='error'] {
+  border-color: color-mix(in oklch, var(--danger) 35%, transparent);
+  background: var(--danger-muted);
+  color: var(--danger);
+}
+
 .home-project-footer {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -634,6 +641,11 @@
   box-shadow: 0 0 0 4px var(--contrast-subtle);
 }
 
+.home-agenda-state[data-state='error'] {
+  background: var(--danger);
+  box-shadow: 0 0 0 4px var(--danger-muted);
+}
+
 .home-agenda-state-label {
   color: var(--fg-subtle);
   font-size: 10px;
@@ -647,6 +659,10 @@
 
 .home-agenda-state-label[data-state='paused'] {
   color: var(--contrast);
+}
+
+.home-agenda-state-label[data-state='error'] {
+  color: var(--danger);
 }
 
 .home-agenda-empty {

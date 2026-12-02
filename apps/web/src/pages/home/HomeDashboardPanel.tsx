@@ -5,6 +5,7 @@ import {
   getWorkingDirectory,
 } from './utils/session-grouping.js';
 import { HomeRelativeTime } from './HomeRelativeTime.js';
+import { formatSessionStateLabel } from '../../utils/session/session-state-label.js';
 import type { HomeSessionLike } from './utils/session-grouping.js';
 
 interface HomeDashboardPanelProps<TSession extends HomeSessionLike> {
@@ -152,21 +153,37 @@ export function HomeDashboardPanel<TSession extends HomeSessionLike>({
                   >
                     <span
                       className="home-agenda-state"
-                      data-state={session.state_status ?? 'idle'}
+                      data-state={
+                        session.last_turn_status === 'error' && session.state_status !== 'running'
+                          ? 'error'
+                          : (session.state_status ?? 'idle')
+                      }
                       aria-hidden="true"
                     />
                     <span className="home-agenda-copy">
                       <strong>{getSessionTitle(session)}</strong>
                       <small>
                         {getWorkspaceName(workspacePath)} ·{' '}
-                        <HomeRelativeTime value={session.updated_at} />
+                        {session.state_status === 'running' ? (
+                          '进行中'
+                        ) : (
+                          <HomeRelativeTime value={session.updated_at} />
+                        )}
                       </small>
                     </span>
                     <span
                       className="home-agenda-state-label"
-                      data-state={session.state_status ?? 'idle'}
+                      data-state={
+                        session.last_turn_status === 'error' && session.state_status !== 'running'
+                          ? 'error'
+                          : (session.state_status ?? 'idle')
+                      }
                     >
-                      {formatSessionState(session.state_status)}
+                      {formatSessionStateLabel(
+                        session.last_turn_status === 'error' && session.state_status !== 'running'
+                          ? 'error'
+                          : session.state_status,
+                      )}
                     </span>
                   </button>
                 );
@@ -251,14 +268,8 @@ function HomeCommandCard({ description, icon, title, tone, onClick }: HomeComman
   );
 }
 
-function formatSessionState(state: HomeSessionLike['state_status']): string {
-  switch (state) {
-    case 'paused':
-      return '暂停';
-    case 'running':
-      return '运行';
-    case 'idle':
-    case undefined:
-      return '空闲';
-  }
+function formatSessionState(state: HomeSessionLike['state_status'] | 'error'): string {
+  // 转发到共享模块：`paused` 统一叫「等待处理」（等审批 / 等回答），
+  // 不再在这里维护第二份词表。
+  return formatSessionStateLabel(state);
 }

@@ -64,7 +64,10 @@ export const SessionCard = memo(function SessionCard({
 }: SessionCardProps) {
   // 相对文案（`刚刚` / `N分钟前` …）必须由本地时钟推进：卡片数据可能很久不变，
   // 列表刷新在快照语义相等时保留旧数组引用 ⇒ 不重渲染 ⇒ 文案会冻在「刚刚」。
-  const clockNow = useSessionTimeClock(s.updated_at, 'admin');
+  // 运行中的卡片不显示相对时间（见 `BaseSessionRow` 的 `running` 注释：长回合里
+  // `updated_at` 可能几分钟不推进，而会话确实在跑）。ticker 一并停掉。
+  const isRunning = s.state_status === 'running';
+  const clockNow = useSessionTimeClock(isRunning ? null : s.updated_at, 'admin');
 
   return (
     <li
@@ -213,7 +216,7 @@ export const SessionCard = memo(function SessionCard({
               }}
             >
               <span style={{ fontSize: 11, color: 'var(--fg-muted)' }}>
-                {relativeTime(s.updated_at, clockNow.getTime())}
+                {isRunning ? '进行中' : relativeTime(s.updated_at, clockNow.getTime())}
               </span>
               <span
                 style={{
@@ -244,6 +247,24 @@ export const SessionCard = memo(function SessionCard({
                 ) : null}
                 {statusLabel(s.state_status)}
               </span>
+              {s.last_turn_status === 'error' && s.state_status !== 'running' ? (
+                <span
+                  title="最近一轮运行失败"
+                  style={{
+                    fontSize: 10,
+                    padding: '2px 6px',
+                    borderRadius: 99,
+                    flexShrink: 0,
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    background: 'var(--danger-muted)',
+                    color: 'var(--danger)',
+                    fontWeight: 600,
+                  }}
+                >
+                  失败
+                </span>
+              ) : null}
             </span>
             <span
               style={{

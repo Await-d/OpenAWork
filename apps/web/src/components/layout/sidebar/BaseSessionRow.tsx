@@ -146,6 +146,32 @@ export interface BaseSessionRowProps {
    * 只传 `timeLabel` 是给「外部已格式化好、不需要动」的调用方保留的入口。
    */
   timeValue?: SessionTimeInput;
+  /**
+   * 会话是否处于**忙碌态**（`running` 或 `paused`，含子树聚合：子代理在跑也算）。
+   *
+   * 注意它不只是 `state_status === 'running'`——`paused`（等审批 / 等回答）同样算忙：
+   * 那种情况下会话既不空闲、也不该被相对时间掩盖（`updated_at` 在等审批期间不会推进，
+   * 文案会从「刚刚」一路走到「N分钟前」，让用户以为它已经停了）。具体显示什么字由
+   * `stateLabel` 决定。
+   *
+   * 忙碌的行**不显示相对时间**，改显示 `stateLabel`：
+   * `sessions.updated_at` 只在「状态写入 / 元数据写入 / 标题生成」时推进，而一轮里
+   * 可能长时间没有这些写入（单轮长时间流式输出、等上游首 token、长命令执行），
+   * 于是活跃会话的文案会从「刚刚」一路走到「N分钟前」，与「它正在跑」直接矛盾。
+   * 相对时间对忙碌的行没有信息量；「这轮从什么时候开始的」由 tooltip 里的真实
+   * 时间回答。
+   *
+   * 同时**停掉这一行的 ticker**（`useSessionRowClock(null)`）：文案不再随时间变化，
+   * 继续每 10 秒 setState 只会让忙碌的行白重渲染。
+   */
+  running?: boolean;
+  /**
+   * 忙碌时时间槽位显示的文案。默认「进行中」。
+   *
+   * 调用方按真实状态传：`running` → 「进行中」，`paused` → 「等待处理」。不传则
+   * 一律「进行中」（单跑工具的场景够用）。
+   */
+  stateLabel?: string;
   /** 是否选中态 */
   active?: boolean;
   /** 是否 hover 态 */
@@ -268,6 +294,8 @@ export function BaseSessionRow({
   timeLabel,
   timeTitle,
   timeValue,
+  running = false,
+  stateLabel = '进行中',
   active = false,
   hovered = false,
   icon,
@@ -297,10 +325,17 @@ export function BaseSessionRow({
   // 时间文案必须由本组件自己算：`timeLabel` 是渲染期一次性求值的字符串，
   // 而这一行的数据可能很久不变（列表刷新在语义相等时保留旧引用 ⇒ 不重渲染），
   // 于是「刚刚」会一直停在「刚刚」。时钟按时档位推进，只在文案真会变时才唤醒。
-  const clockNow = useSessionRowClock(timeValue);
-  const displayTimeLabel =
-    timeValue === undefined ? timeLabel : formatSessionTime(timeValue, clockNow);
-  const displayTimeTitle = timeValue === undefined ? timeTitle : formatSessionTimeTitle(timeValue);
+  const clockNow = useSessionRowClock(running ? null : timeValue);
+  const displayTimeLabel = running
+    ? stateLabel
+    : timeValue === undefined
+      ? timeLabel
+      : formatSessionTime(timeValue, clockNow);
+  const displayTimeTitle = running
+    ? `${stateLabel} · 最后活动 ${formatSessionTimeTitle(timeValue) || '未知'}`
+    : timeValue === undefined
+      ? timeTitle
+      : formatSessionTimeTitle(timeValue);
   const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const longPressTriggeredRef = useRef(false);
   const longPressStartRef = useRef<{ x: number; y: number } | null>(null);

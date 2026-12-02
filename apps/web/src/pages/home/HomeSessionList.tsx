@@ -8,6 +8,7 @@ import {
   groupSessionsByTime,
 } from './utils/session-grouping.js';
 import { HomeRelativeTime } from './HomeRelativeTime.js';
+import { formatSessionStateLabel } from '../../utils/session/session-state-label.js';
 import type { HomeSessionLike } from './utils/session-grouping.js';
 
 interface HomeSessionListProps<TSession extends HomeSessionLike> {
@@ -79,6 +80,11 @@ export function HomeSessionList<TSession extends HomeSessionLike>({
               <div className="home-session-group-list">
                 {group.sessions.map((session) => {
                   const workspacePath = getWorkingDirectory(session.metadata_json);
+                  // 运行中的行仍显示「进行中」；已停下但上一轮失败的显示「失败」。
+                  const displayState =
+                    session.last_turn_status === 'error' && session.state_status !== 'running'
+                      ? 'error'
+                      : session.state_status;
                   return (
                     <button
                       key={session.id}
@@ -93,14 +99,15 @@ export function HomeSessionList<TSession extends HomeSessionLike>({
                         <span className="home-session-title">{getSessionTitle(session)}</span>
                         <span className="home-session-meta">
                           {getWorkspaceName(workspacePath)} ·{' '}
-                          <HomeRelativeTime value={session.updated_at} />
+                          {session.state_status === 'running' ? (
+                            '进行中'
+                          ) : (
+                            <HomeRelativeTime value={session.updated_at} />
+                          )}
                         </span>
                       </span>
-                      <span
-                        className="home-session-state"
-                        data-state={session.state_status ?? 'idle'}
-                      >
-                        {formatSessionState(session.state_status)}
+                      <span className="home-session-state" data-state={displayState ?? 'idle'}>
+                        {formatSessionStateLabel(displayState)}
                       </span>
                     </button>
                   );
@@ -112,16 +119,4 @@ export function HomeSessionList<TSession extends HomeSessionLike>({
       </div>
     </section>
   );
-}
-
-function formatSessionState(state: HomeSessionLike['state_status']): string {
-  switch (state) {
-    case 'paused':
-      return '暂停';
-    case 'running':
-      return '运行';
-    case 'idle':
-    case undefined:
-      return '空闲';
-  }
 }

@@ -9,6 +9,8 @@ import { z } from 'zod';
  *   GET    /sessions/:sessionId/terminals?status=running|all&limit=50
  *   GET    /sessions/:sessionId/terminals/:terminalId
  *   POST   /sessions/:sessionId/terminals/:terminalId/kill
+ *   POST   /sessions/:sessionId/terminals/:terminalId/pin      ← 固定 / 取消固定
+ *   POST   /sessions/:sessionId/terminals/close-all            ← 服务端全量批量操作（mode: close / kill-active / purge-closed）
  *   DELETE /sessions/:sessionId/terminals/:terminalId  (only closed rows)
  *
  * Access control: all endpoints require auth; we also verify the
@@ -39,6 +41,7 @@ import {
   shellProfileLabelForId,
 } from '../session/shell-profiles.js';
 import { subscribeSessionRunEvents } from '../session/session-run-events.js';
+import { isBatchTargetForMode, type TerminalBatchMode } from '../session/terminal-batch-targets.js';
 import { createSseClientChannel } from './sse-client-channel.js';
 import { installWsHeartbeat } from './ws-heartbeat.js';
 import type { TerminalOutputChunk } from '../session/session-terminal-registry.js';
@@ -47,9 +50,11 @@ import {
   getTerminal,
   getTerminalOutputSnapshot,
   killTerminal,
+  listSessionTerminalBatchTargets,
   listSessionTerminals,
   renameTerminal,
   resolveTerminalSource,
+  setTerminalPinned,
   subscribeTerminalOutputImmediate,
   TERMINAL_LIST_MAX_LIMIT,
 } from '../session/session-terminal-registry.js';
@@ -192,6 +197,9 @@ function toPublicTerminal(record: ReturnType<typeof getTerminal> & object) {
     source: resolveTerminalSource(record),
     ...(record.metadata['persistent'] === true ? { persistent: true } : {}),
     ...(shell ? { shell } : {}),
+    // 固定标记：前端据此把 tab 置顶、并在批量关闭后能解释「为什么它没被关掉」。
+    // 只下发 `true`（与 `persistent` 同口径），省略即「未固定」。
+    ...(record.pinned === true ? { pinned: true } : {}),
   };
 }
 
@@ -587,6 +595,15 @@ export async function sessionTerminalsRoutes(app: FastifyInstance): Promise<void
    * User-initiated close of a persistent terminal — equivalent to
    * "I'm done with this tab". For non-persistent terminals this falls
    * back to the kill path.
+   *
+   * **已终态的行直接删记录，不走 close。** 前端按本地快照的状态分流，而本地快照
+   * 可能比网关落后一拍（`terminal_exited` 事件丢失、或进程恰好在点关闭之前自己退出）。
+   * 那种情况下 `closePersistentTerminal` 会命中「进程已关闭」的早退分支，行保持
+   * `exited` —— 而前端的可见集合刻意保留已结束终端（供原地重启），于是下一轮 reload
+   * 又把它渲染回来，用户看到的就是「关不掉 / 关了又回来」。
+   *
+   * 服务端在这里成为权威：终态行的「关闭」语义就是丢弃这条记录。这与
+   * `DELETE /terminals/:id` 的语义一致，区别只在于用户不必自己判断该用哪个。
    */
   app.post(
     '/sessions/:sessionId/terminals/:terminalId/close',
@@ -605,12 +622,171 @@ export async function sessionTerminalsRoutes(app: FastifyInstance): Promise<void
       if (!record || record.sessionId !== sessionId) {
         return reply.code(404).send(terminalErrorPayload('terminal_not_found'));
       }
+      const isActive = record.status === 'running' || record.status === 'tmux-spawned';
+      if (!isActive) {
+        // 已终态：没有进程可关，关闭 = 丢弃记录。
+        const discarded = deleteTerminalRecord({ terminalId, userId: user.sub });
+        // `deleted` 本身就是 boolean（`deleteTerminalRecord` 的返回契约），不是行数。
+        return reply.send({ ok: true, discarded: discarded.deleted });
+      }
       if (isPersistentTerminal(terminalId)) {
         closePersistentTerminal(terminalId);
       } else {
         killTerminal({ terminalId, userId: user.sub });
       }
-      return reply.send({ ok: true });
+      return reply.send({ ok: true, discarded: false });
+    },
+  );
+
+  /**
+   * POST /sessions/:sessionId/terminals/:terminalId/pin
+   * 固定 / 取消固定一个终端（body `{ pinned: boolean }`）。
+   *
+   * 「固定」= 用户在 tab 条上一直要看得见它。两处行为由此派生，都由服务端保证：
+   *   ① **列表置顶**：`listSessionTerminals` 的排序带 `pinned_at_ms DESC`，因此
+   *      即使列表接口有取数上限（前端传 50），固定项也不会被挤掉；
+   *   ② **免批量关闭**：`close-all` 默认跳过固定项。
+   *
+   * 单个 × 关闭仍然生效 —— 显式点关闭优先于固定。
+   */
+  app.post(
+    '/sessions/:sessionId/terminals/:terminalId/pin',
+    { onRequest: [requireAuth] },
+    async (request: FastifyRequest, reply: FastifyReply) => {
+      const user = request.user as JwtPayload | undefined;
+      if (!user?.sub) return reply.code(401).send(terminalErrorPayload('unauthorized'));
+      const { sessionId, terminalId } = request.params as {
+        sessionId: string;
+        terminalId: string;
+      };
+      if (!ensureSessionOwnedByUser(sessionId, user.sub)) {
+        return reply.code(404).send(terminalErrorPayload('session_not_found'));
+      }
+      const record = getTerminal(terminalId, user.sub);
+      if (!record || record.sessionId !== sessionId) {
+        return reply.code(404).send(terminalErrorPayload('terminal_not_found'));
+      }
+      const body = (request.body ?? {}) as { pinned?: unknown };
+      if (typeof body.pinned !== 'boolean') {
+        return reply.code(400).send(terminalErrorPayload('invalid_body'));
+      }
+      const result = setTerminalPinned({
+        terminalId,
+        userId: user.sub,
+        pinned: body.pinned,
+      });
+      const updated = getTerminal(terminalId, user.sub);
+      return reply.send({
+        pinned: updated?.pinned === true,
+        terminal: updated ? toPublicTerminal(updated) : null,
+        ...(result.found ? {} : { found: false }),
+      });
+    },
+  );
+
+  /**
+   * POST /sessions/:sessionId/terminals/close-all
+   *
+   * 终端批量操作的**服务端全量**入口（`mode` 决定目标集与动作，见 `TerminalBatchMode`）。
+   *
+   * 为什么必须由服务端遍历，而不是客户端传 id 列表：列表接口有取数上限
+   * （前端固定 `limit: 50`、硬上限 `TERMINAL_LIST_MAX_LIMIT`），客户端拿到的
+   * 只是「最近 50 条」。拿它当目标集合，被挤出这一页的终端永远进不了批量操作 ——
+   * 现场表现正是「点了关闭全部，tab 条上还有没关掉的」。
+   *
+   * 两种收窄方式同时支持：`onlyIds`（管理面板带筛选时的显式目标集合）与
+   * `keepIds`（「关闭其他」保留被右键的那一个）。
+   *
+   * **固定项对三种 mode 一律豁免**（除非显式 `includePinned`）：固定的语义是
+   * 「我要求它一直在」，而批量操作是顺手动作；要动固定的那个走单条 × / 🗑。
+   * 重复跳过项一律收进 `kept`，客户端才能解释「为什么还剩这几个」。
+   */
+  app.post(
+    '/sessions/:sessionId/terminals/close-all',
+    { onRequest: [requireAuth] },
+    async (request: FastifyRequest, reply: FastifyReply) => {
+      const user = request.user as JwtPayload | undefined;
+      if (!user?.sub) return reply.code(401).send(terminalErrorPayload('unauthorized'));
+      const { sessionId } = request.params as { sessionId: string };
+      if (!ensureSessionOwnedByUser(sessionId, user.sub)) {
+        return reply.code(404).send(terminalErrorPayload('session_not_found'));
+      }
+      const parsed = z
+        .object({
+          mode: z.enum(['close', 'kill-active', 'purge-closed']).optional(),
+          /**
+           * 显式目标集合（存在则**只**处理这些）。
+           *
+           * 管理面板的批量按钮带筛选：用户筛出「npm」再点「终止全部活跃」，
+           * 预期是停掉筛出来的那几个，而不是全部。不传 = 按 mode 全量。
+           */
+          onlyIds: z.array(z.string().min(1).max(200)).max(500).optional(),
+          keepIds: z.array(z.string().min(1).max(200)).max(500).optional(),
+          includePinned: z.boolean().optional(),
+        })
+        .safeParse(request.body ?? {});
+      if (!parsed.success) return reply.code(400).send(terminalErrorPayload('invalid_body'));
+      const mode: TerminalBatchMode = parsed.data.mode ?? 'close';
+      const only = parsed.data.onlyIds === undefined ? null : new Set(parsed.data.onlyIds);
+      const keep = new Set(parsed.data.keepIds ?? []);
+      const includePinned = parsed.data.includePinned === true;
+
+      const all = listSessionTerminalBatchTargets({ sessionId, userId: user.sub });
+      // 先按 mode / onlyIds 圈出候选，再按 pinned / keepIds 分流 ——
+      // 两个过滤阶段分开，`kept` 才能准确回答「为什么这几个没动」。
+      const candidates = all.filter(
+        (target) =>
+          isBatchTargetForMode(target, mode) && (only === null || only.has(target.terminalId)),
+      );
+      const targets: typeof candidates = [];
+      const kept: string[] = [];
+      for (const target of candidates) {
+        // 固定项对**三种 mode 一律**豁免：固定的语义是「我要求它一直在」，
+        // 而「终止全部 / 清理全部」是批量顺手动作。要动固定的那个，走单条 × 或 🗑 ——
+        // 显式单条操作优先于固定，这也是 tab 条 × 与菜单「固定」并存的同一口径。
+        if (keep.has(target.terminalId) || (!includePinned && target.pinned)) {
+          kept.push(target.terminalId);
+          continue;
+        }
+        targets.push(target);
+      }
+
+      const closed: string[] = [];
+      const failed: Array<{ terminalId: string; message: string }> = [];
+      // 三个底层操作都是同步的（better-sqlite3 / 发信号），串行执行即可：
+      // 并发不会更快，反而会放大单次请求期间的 CPU/句柄峰值。
+      for (const target of targets) {
+        const isActive = target.status === 'running' || target.status === 'tmux-spawned';
+        try {
+          if (mode === 'purge-closed') {
+            deleteTerminalRecord({ terminalId: target.terminalId, userId: user.sub });
+          } else if (mode === 'kill-active') {
+            // 强杀：与单个 🗑 同语义（不删记录、不做优雅收尾）。
+            killTerminal({ terminalId: target.terminalId, userId: user.sub });
+          } else if (!isActive) {
+            // `close` 模式的已终态行：关闭 = 丢弃记录（与单条 `/close` 的分支同语义）。
+            deleteTerminalRecord({ terminalId: target.terminalId, userId: user.sub });
+          } else if (isPersistentTerminal(target.terminalId)) {
+            closePersistentTerminal(target.terminalId);
+          } else {
+            killTerminal({ terminalId: target.terminalId, userId: user.sub });
+          }
+          closed.push(target.terminalId);
+        } catch (error) {
+          failed.push({
+            terminalId: target.terminalId,
+            message: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+
+      return reply.send({
+        closed,
+        kept,
+        failed,
+        // 本次 mode + 筛选范围内的候选总数（含被固定 / keepIds 跳过的）。
+        total: candidates.length,
+      });
     },
   );
 

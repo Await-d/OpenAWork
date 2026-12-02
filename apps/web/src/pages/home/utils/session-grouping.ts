@@ -7,6 +7,8 @@ export interface HomeSessionLike {
   readonly id: string;
   readonly metadata_json?: string;
   readonly state_status?: 'idle' | 'running' | 'paused';
+  /** 最近一轮终态结果；`error` 时列表要显示失败标识（与运行态正交）。 */
+  readonly last_turn_status?: 'completed' | 'cancelled' | 'error' | null;
   readonly title: string | null;
   readonly updated_at: string;
 }

@@ -40,6 +40,9 @@ const OVERLAY_STYLE: React.CSSProperties = {
   alignItems: 'center',
   justifyContent: 'center',
   padding: 16,
+  // 与 ModalShell 同口径：遮罩可整体滚动，卡片有高度上限。
+  overflowY: 'auto',
+  overscrollBehavior: 'contain',
 };
 
 const PANEL_STYLE: React.CSSProperties = {
@@ -53,6 +56,11 @@ const PANEL_STYLE: React.CSSProperties = {
   gap: 14,
   boxShadow: 'var(--shadow-lg)',
   color: 'var(--fg-strong)',
+  // 已保存路径的快捷 chips 会随工作区数量变多，必须给高度上限（内联用 vh）。
+  maxHeight: 'calc(100vh - 32px)',
+  minHeight: 0,
+  overflowY: 'auto',
+  overscrollBehavior: 'contain',
 };
 
 const INPUT_STYLE: React.CSSProperties = {
@@ -158,6 +166,17 @@ export function WorkspaceWarpDialog({
       setSubmitting(false);
     }
   }, [isOpen, currentWorkingDirectory]);
+
+  // Esc = 关闭（与「取消」同语义）。提交中不关：请求还在飞，关掉会让用户
+  // 既看不到结果也无法重试。原来这个弹窗没有任何键盘关闭通道。
+  useEffect(() => {
+    if (!isOpen || submitting) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isOpen, submitting, onClose]);
 
   const trimmedDraft = draft.trim();
   const isAbsolute = trimmedDraft.startsWith('/');

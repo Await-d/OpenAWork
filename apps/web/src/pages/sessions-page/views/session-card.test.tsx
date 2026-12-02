@@ -47,6 +47,53 @@ afterEach(() => {
 });
 
 describe('SessionCard 时间文案', () => {
+  it('最近一轮失败的卡片显示「失败」徽章（state_status 已回落 idle 也能看出来）', () => {
+    const { queryByText } = renderCard({
+      s: {
+        id: 'session-failed',
+        title: '跑挂了的会话',
+        state_status: 'idle',
+        last_turn_status: 'error',
+        updated_at: new Date(BASE - 60_000).toISOString(),
+      },
+    });
+
+    expect(queryByText('失败')).not.toBeNull();
+    // 状态徽章仍是「空闲」——失败是**上一轮的结果**，不是运行态
+    expect(queryByText('空闲')).not.toBeNull();
+  });
+
+  it('运行中的卡片不显示失败徽章（新一轮已清掉上一轮结果）', () => {
+    const { queryByText } = renderCard({
+      s: {
+        id: 'session-retrying',
+        title: '正在重试的会话',
+        state_status: 'running',
+        last_turn_status: 'error',
+        updated_at: new Date(BASE - 60_000).toISOString(),
+      },
+    });
+
+    expect(queryByText('失败')).toBeNull();
+  });
+
+  it('运行中的卡片显示「进行中」而不是相对时间', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(BASE);
+
+    const { queryByText } = renderCard({
+      s: {
+        id: 'session-running',
+        title: '正在跑的会话',
+        state_status: 'running',
+        updated_at: new Date(BASE - 5 * 60_000).toISOString(),
+      },
+    });
+
+    expect(queryByText('进行中')).not.toBeNull();
+    expect(queryByText('5分钟前')).toBeNull();
+  });
+
   it('数据不变时文案随本地时钟推进（不再冻在「刚刚」）', () => {
     vi.useFakeTimers();
     vi.setSystemTime(BASE);

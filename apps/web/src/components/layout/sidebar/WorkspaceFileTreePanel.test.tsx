@@ -44,7 +44,7 @@ const uiState = vi.hoisted(() => ({
   activeFilePathByWorkspace: {} as Record<string, string | null>,
   bumpWorkspaceTreeVersion: vi.fn(),
   expandedDirsBySession: {} as Record<string, string[]>,
-  fileTreeRootPath: '/workspace/demo',
+  fileTreeRootPath: '/workspace/demo' as string | null,
   removeSavedWorkspacePath: vi.fn(),
   setExpandedDirsForSession: vi.fn(),
 }));
@@ -99,6 +99,8 @@ const readIdentity = vi.hoisted(() => ({
   current: {
     sessionId: null as string | null,
     sshConnectionId: null as string | null,
+    workspaceRoot: null as string | null,
+    remote: false,
   },
 }));
 
@@ -194,6 +196,8 @@ beforeEach(() => {
   sidebarHookCalls.lastOptions = null;
   readIdentity.current.sessionId = null;
   readIdentity.current.sshConnectionId = null;
+  readIdentity.current.workspaceRoot = null;
+  readIdentity.current.remote = false;
   uiState.fileTreeRootPath = '/workspace/demo';
   uiState.expandedDirsBySession = {};
   sidebarState.fileTree = [
@@ -302,10 +306,39 @@ describe('WorkspaceFileTreePanel', () => {
 
     it('会话身份优先下发 sessionId，使网关走 SSH 远端树', async () => {
       readIdentity.current.sessionId = 'sess-1';
+      // 真实 SSH 会话的 `remote` 一定是 true（它是 sshConnectionId 的投影）。
+      // 本地会话（remote 非 true + 边界根已知）按判据不下发身份，见下一条用例。
+      readIdentity.current.remote = true;
 
       const seen = await captureFetchTreeCalls(vi.fn(async () => []));
 
       expect(seen[0]).toMatchObject({ sessionId: 'sess-1' });
+    });
+
+    it('本地会话不下发 sessionId：否则网关会把本机路径当远端路径去开 SFTP', async () => {
+      // 2026-11-28 排障包：绑过 SSH 连接但没设远端目录的会话，侧栏展示的是本地
+      // 默认工作区。此时带 sessionId 会让网关的 SSH 分支先于本地校验命中，
+      // 69 条 `/workspace/file`、`/workspace/tree` 501 即此。
+      readIdentity.current.sessionId = 'sess-local';
+      readIdentity.current.remote = false;
+
+      const seen = await captureFetchTreeCalls(vi.fn(async () => []));
+
+      expect(seen[0]).toEqual({ workspaceRoot: '/workspace/demo' });
+      expect(seen[0]).not.toHaveProperty('sessionId');
+    });
+
+    it('调用方没给边界根时用身份里的浏览根兜底（网关只认这个参数）', async () => {
+      // 经典侧栏未传 `workspacePath`、会话也没绑定工作区时，store 的根为 null；
+      // 此时必须回落到身份里的实际浏览根，否则网关的 `isLocalWorkspaceRoot`
+      // 判不了本地，绑过 SSH 连接的会话会去开远端 SFTP。
+      uiState.fileTreeRootPath = null;
+      readIdentity.current.sessionId = 'sess-local';
+      readIdentity.current.workspaceRoot = '/home/await/project/OpenAWork';
+
+      const seen = await captureFetchTreeCalls(vi.fn(async () => []));
+
+      expect(seen[0]).toEqual({ workspaceRoot: '/home/await/project/OpenAWork' });
     });
 
     it('会话身份缺席时用连接身份', async () => {

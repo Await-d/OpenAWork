@@ -37,6 +37,15 @@ export interface SessionRecoveryFlightOptions {
   sessionId: string;
   /** 本次调用方需要的消息条数下限。 */
   messageLimit: number;
+  /**
+   * 每个子会话回多少条消息（0 = 只要元数据）。**必填**：
+   *
+   * chat / Layout 侧只读子会话的标题 / 状态 / 条数，一个字节的转录正文都不消费；
+   * 而子会话转录实测能占整个 `/recovery` 响应体的 94%（22 个子代理 / 25 MiB /
+   * 公网 8 秒）。做成必填是为了让新增调用点必须显式表态——漏传一个参数就会
+   * 悄悄把「回到 25 MiB」的缺陷带回来，而不是在 code review 里被看见。
+   */
+  childTurnLimit: number;
   /** 增量窗口起点；不同 `since` 的响应不可互换。 */
   since?: number;
   /** 只取消本次调用方的等待，不影响共享请求与其他订阅者。 */
@@ -52,6 +61,18 @@ export interface SessionRecoveryFlightOptions {
  */
 export const SESSION_RECOVERY_MESSAGE_LIMIT = 10;
 
+/**
+ * chat / Layout 侧的**子会话**消息预算：`0` = 只回元数据（`messages: []` + `messageCount`）。
+ *
+ * 这两侧的消费点全都不渲染子会话正文——`buildSubAgentRunItems` 只读 id / 标题 /
+ * `state_status` / 时间 / 消息条数，`buildTaskToolRuntimeLookup` 只读状态。而子会话
+ * 转录实测占整个 `/recovery` 响应体 94%（22 个子代理 → 25.59 MiB → 公网单次 8.5 秒），
+ * 全部是传完就丢的死重量。
+ *
+ * team 页要渲染层级卡片正文，走自己的 `TEAM_CONVERSATION_CHILD_TURN_LIMIT`，不复用本值。
+ */
+export const SESSION_RECOVERY_CHILD_TURN_LIMIT = 0;
+
 interface InFlightRecovery {
   messageLimit: number;
   promise: Promise<SessionRecoveryReadModel>;
@@ -64,7 +85,10 @@ const inFlightRecoveries = new Map<string, InFlightRecovery>();
 
 function buildRecoveryKey(options: SessionRecoveryFlightOptions): string {
   const since = typeof options.since === 'number' ? String(options.since) : 'full';
-  return `${options.gatewayUrl}\u0000${options.sessionId}\u0000${since}`;
+  // `childTurnLimit` 也必须进 key：它决定子会话消息回多少条，两份响应不可互换
+  // （只按 sessionId + since 归并会让「要元数据」的调用方拿到「带完整转录」的那份，
+  // 反过来则会让 team 侧拿到空 messages）。
+  return `${options.gatewayUrl}\u0000${options.sessionId}\u0000${since}\u0000child:${options.childTurnLimit}`;
 }
 
 function createAbortError(): DOMException {
@@ -138,6 +162,7 @@ export function fetchSessionRecoveryOnce(
     options.gatewayUrl,
   ).getRecovery(options.token, options.sessionId, {
     messageLimit: options.messageLimit,
+    childTurnLimit: options.childTurnLimit,
     ...(typeof options.since === 'number' ? { since: options.since } : {}),
     signal: controller.signal,
   });

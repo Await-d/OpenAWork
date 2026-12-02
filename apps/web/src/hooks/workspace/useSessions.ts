@@ -30,17 +30,31 @@ import {
   subscribeSessionRunState,
   type SessionCreatedSummary,
   type SessionRunState,
+  type SessionTurnOutcome,
 } from '../../utils/session/session-list-events.js';
 import {
   getSessionDeleteErrorMessage,
   isSessionAlreadyDeletedError,
 } from '../../utils/session/session-delete.js';
 import { extractParentSessionId, hasTeamWorkspace } from '../../utils/session/session-metadata.js';
+import {
+  applySessionDisplayStates,
+  buildSessionDisplayStateMap,
+} from '../../utils/session/session-subtree-state.js';
+import { mergeSessionPages } from '../../utils/session/session-page-merge.js';
 import { logger } from '../../utils/log/logger.js';
 
 export interface Session {
   id: string;
   state_status?: 'idle' | 'running' | 'paused';
+  /**
+   * 最近一轮的终态结果（与 `state_status` 正交）。
+   *
+   * `state_status` 只表达「此刻在不在跑」，失败后回落到 `idle`，列表上就看不出
+   * 「上一轮炸了」。服务端在收尾时写这一列：正常 `completed`、用户停止 `cancelled`、
+   * 失败 `error`；起流时清空（重试后旧的失败标识消失）。
+   */
+  last_turn_status?: 'completed' | 'cancelled' | 'error' | null;
   title: string | null;
   updated_at: string;
   metadata_json?: string;
@@ -48,6 +62,18 @@ export interface Session {
   team_parent_session_id?: string | null;
   /** 团队会话语义层级（reception/pm1/pm2/executor/reviewer），chat 会话为 null/缺失 */
   role_layer?: string | null;
+}
+
+/**
+ * 会话列表的一页（以本文件的 `Session` 为准）。
+ *
+ * **不能**直接用 `@openAwork/web-client` 的 `SessionListPage`：那边的 `Session.updated_at`
+ * 是可选字段（读模型允许缺列），而本文件的 `Session` 要求必填，两个数组类型互不兼容。
+ * 统一在边界转换一次（`as unknown as`），hook 内部一律用本地类型。
+ */
+interface SessionListPageResult {
+  sessions: Session[];
+  nextCursor: string | null;
 }
 
 function resolveDeletedSessionIds(
@@ -78,6 +104,33 @@ function navigateToClosedSessionTarget(
 }
 
 const MISSING_PARENT_SESSION_CACHE_TTL_MS = 60_000;
+
+/**
+ * 把一次 `last_turn_status` 更新应用到会话列表。
+ *
+ * 这是「重试成功后红点不闪回」的落地点：网关起流 / 收尾都会把新值随
+ * `session.state.changed` 下发，客户端据此同步本地那一行，而不是等下一拍
+ * `GET /sessions`（≤15s）才纠正。
+ *
+ * `undefined` 的入参在调用方就被挡掉了（表示「这一拍没带这一列」），因此这里只管
+ * 真值：三档之一或 `null`。值未变时保留原对象引用，避免整列重渲染。
+ */
+function applyTurnOutcomeToSession<TSession extends Session>(
+  sessions: TSession[],
+  sessionId: string,
+  lastTurnStatus: SessionTurnOutcome | null,
+): TSession[] {
+  let changed = false;
+  const next = sessions.map((session) => {
+    if (session.id !== sessionId || (session.last_turn_status ?? null) === lastTurnStatus) {
+      return session;
+    }
+    changed = true;
+    return { ...session, last_turn_status: lastTurnStatus };
+  });
+
+  return changed ? next : sessions;
+}
 
 /**
  * 会话列表加载遇到「瞬时传输失败」时的重试退避（ms），共 3 次、累计约 4.2s。
@@ -122,7 +175,7 @@ const SESSION_LIST_TRANSIENT_FAILURE_MAX_ELAPSED_MS = 5_000;
  * 落定即摘除键,**不缓存已完成结果**,因此不引入任何陈旧窗口;各实例的 state、
  * 请求 ID 与错误处理仍完全独立(共享的只是 Promise)。
  */
-type SessionListSnapshot = Awaited<ReturnType<SessionsClient['list']>>;
+type SessionListSnapshot = Awaited<ReturnType<SessionsClient['listPage']>>;
 
 interface InFlightSessionList {
   promise: Promise<SessionListSnapshot>;
@@ -272,10 +325,10 @@ async function runSessionsFetchOnce<T>(ctx: {
  * 请求已过期——四种情况都直接抛出原错误；只有「快速失败的传输层错误」才退避重试。
  */
 async function loadSessionsWithTransientRetry(ctx: {
-  loadSessionList: () => Promise<Session[]>;
+  loadSessionList: () => Promise<SessionListPageResult>;
   /** 当前请求是否已被更新的请求取代（取代即放弃重试并抛出）。 */
   isStale: () => boolean;
-}): Promise<Session[]> {
+}): Promise<SessionListPageResult> {
   let attempt = 0;
   while (true) {
     const attemptStartedAt = Date.now();
@@ -351,6 +404,23 @@ export function useSessions() {
   );
 
   const [sessions, setSessions] = useState<Session[]>([]);
+  /**
+   * 服务端分页游标（`null` = 没有更多）。
+   *
+   * 侧栏只拉第一页（`SESSIONS_LIST_PAGE_LIMIT` = 100 条），更早的会话靠
+   * `loadMoreSessions()` 按游标续页——**不能用 offset**：列表按活跃度排序，
+   * 翻页途中任何会话被推高都会让窗口漂移（见 web-client 的 `SessionsListOptions.cursor`）。
+   */
+  const [nextSessionListCursor, setNextSessionListCursor] = useState<string | null>(null);
+  /**
+   * 用户手动加载出来的历史页。
+   *
+   * 刻意与 `sessions`（第一页，权威快照）分开存：周期兜底刷新只覆盖第一页，
+   * 若把历史页混进同一个 state，每 15 秒的刷新就会把用户刚展开的历史整段收回去
+   * （`setSessions(nextSessions)` 直接替换）。渲染时用 `mergeSessionPages` 合并。
+   */
+  const [extraSessions, setExtraSessions] = useState<Session[]>([]);
+  const [isLoadingMoreSessions, setIsLoadingMoreSessions] = useState(false);
   // 初始即为加载中：首帧就渲染骨架，避免先闪一帧空态再切到骨架。
   const [isLoadingSessions, setIsLoadingSessions] = useState(true);
   const [sessionsError, setSessionsError] = useState<string | null>(null);
@@ -384,6 +454,46 @@ export function useSessions() {
     parentSessionCacheScopeRef.current = parentSessionCacheScope;
   }, [parentSessionCacheScope]);
 
+  /**
+   * 会话列表的过滤选项。
+   *
+   * **第一页与续页必须用同一份**：`path` / `sshConnectionId` / `excludeTeam` 任何一项
+   * 不一致，续页都会混进别的工作区或 team 会话，而列表看上去只是「多了几条」。
+   */
+  const buildSessionListOptions = useCallback((): SessionsListOptions => {
+    // P3-PATH: when the user opted into "scope sidebar to current workspace", thread
+    // the selected path through the list call. We only forward it when both (a) the
+    // toggle is on AND (b) the user has actually picked a workspace, otherwise we
+    // keep the legacy global list behaviour.
+    // T-PATH-04: the feature flag in settings short-circuits the toggle entirely so
+    // an admin can pin the legacy global listing for the whole user without forcing
+    // them to clear the per-tab toggle they may have already enabled.
+    const listOptions: SessionsListOptions = { excludeTeam: true };
+    if (
+      sessionListPathFilterFeatureEnabled &&
+      sessionListPathFilterEnabled &&
+      selectedWorkspacePath
+    ) {
+      listOptions.path = selectedWorkspacePath;
+      // 远端工作区必须带上连接 id：路径在跨主机时并不唯一，
+      // 只按路径过滤会把其它服务器同名目录的会话一起捞进来。
+      listOptions.sshConnectionId = selectedSshConnectionId;
+    }
+    return listOptions;
+  }, [
+    sessionListPathFilterFeatureEnabled,
+    sessionListPathFilterEnabled,
+    selectedWorkspacePath,
+    selectedSshConnectionId,
+  ]);
+
+  // 过滤范围变了就丢掉已加载的历史页：那些会话属于上一个范围，
+  // 留着会与「当前工作区」的列表混在一起。
+  useEffect(() => {
+    setExtraSessions((previous) => (previous.length === 0 ? previous : []));
+    setNextSessionListCursor(null);
+  }, [buildSessionListOptions]);
+
   const fetchSessions = useCallback(
     async (options?: { silent?: boolean; minSnapshotAtMs?: number }) => {
       if (!accessToken) {
@@ -397,38 +507,20 @@ export function useSessions() {
       }
       // `loadSessionList` 定义本身不需要被 try 包着（它只是闭包），移出来便于把外层
       // try/catch/finally 整体下沉（见下方 `runSessionsFetchOnce`）。
-      const loadSessionList = async (): Promise<Session[]> =>
+      const loadSessionList = async (): Promise<SessionListPageResult> =>
         withTokenRefresh(gatewayUrl, tokenStore, async (token) => {
           const activeStreamSessionId = readPersistedActiveStreamSessionId();
-          // P3-PATH: when the user opted into "scope sidebar to current
-          // workspace", thread the selected path through the list call.
-          // We only forward it when both (a) the toggle is on AND (b) the
-          // user has actually picked a workspace, otherwise we keep the
-          // legacy global list behaviour.
-          // T-PATH-04: the feature flag in settings short-circuits the
-          // toggle entirely so an admin can pin the legacy global
-          // listing for the whole user without forcing them to clear
-          // the per-tab toggle they may have already enabled.
-          const listOptions: SessionsListOptions = { excludeTeam: true };
-          if (
-            sessionListPathFilterFeatureEnabled &&
-            sessionListPathFilterEnabled &&
-            selectedWorkspacePath
-          ) {
-            listOptions.path = selectedWorkspacePath;
-            // 远端工作区必须带上连接 id：路径在跨主机时并不唯一，
-            // 只按路径过滤会把其它服务器同名目录的会话一起捞进来。
-            listOptions.sshConnectionId = selectedSshConnectionId;
-          }
+          const listOptions = buildSessionListOptions();
           // 多实例并发时合并为一次网络往返(见 loadSessionListSingleFlight)。
-          const listedSessions = (await loadSessionListSingleFlight(
+          const listedPage = (await loadSessionListSingleFlight(
             resolveSessionListRequestKey(gatewayUrl, token, listOptions),
-            () => createSessionsClient(gatewayUrl).list(token, listOptions),
+            () => createSessionsClient(gatewayUrl).listPage(token, listOptions),
             // 刷新语义要求快照不早于本次刷新意图：见单飞函数里的注释。
             options?.minSnapshotAtMs === undefined
               ? {}
               : { minStartedAtMs: options.minSnapshotAtMs },
-          )) as unknown as Session[];
+          )) as unknown as SessionListPageResult;
+          const listedSessions = listedPage.sessions;
           const hydratedSessions = await hydrateMissingParentSessions(
             listedSessions,
             gatewayUrl,
@@ -462,7 +554,10 @@ export function useSessions() {
           });
 
           const nonTeamSessions = hydratedSessions.filter((session) => !isTeamSession(session));
-          return applyRunStateOverrides(nonTeamSessions, runStateOverridesRef.current);
+          return {
+            sessions: applyRunStateOverrides(nonTeamSessions, runStateOverridesRef.current),
+            nextCursor: listedPage.nextCursor,
+          };
         });
 
       // 瞬时传输失败重试：见 SESSION_LIST_TRANSIENT_RETRY_DELAYS_MS 的常量注释。
@@ -491,14 +586,15 @@ export function useSessions() {
           }
         },
         run: async () => {
-          const loadedSessions = await loadSessionsWithTransientRetry({
+          const loadedPage = await loadSessionsWithTransientRetry({
             loadSessionList,
             isStale: () => fetchRequestIdRef.current !== requestId,
           });
           if (fetchRequestIdRef.current !== requestId) {
             return;
           }
-          const nextSessions = loadedSessions;
+          const nextSessions = loadedPage.sessions;
+          setNextSessionListCursor(loadedPage.nextCursor);
           mergeSavedWorkspaces(listWorkspaceIdentitiesFromSessions(nextSessions));
           setSessions((previous) =>
             isSessionListSemanticallyEqual(previous, nextSessions) ? previous : nextSessions,
@@ -514,10 +610,7 @@ export function useSessions() {
       clearAuth,
       mergeSavedWorkspaces,
       retainSubagentCollapsed,
-      sessionListPathFilterEnabled,
-      sessionListPathFilterFeatureEnabled,
-      selectedWorkspacePath,
-      selectedSshConnectionId,
+      buildSessionListOptions,
       // 刻意不含 navigate —— 见 navigateRef 处的说明。移除后每次路由跳转
       // 不再重跑挂载 effect，常驻的多个实例也不会各发一次 /sessions。
     ],
@@ -688,6 +781,66 @@ export function useSessions() {
     [accessToken, gatewayUrl, tokenStore, sessionId, navigate, fetchSessions],
   );
 
+  /**
+   * 加载更早的会话（游标续页）。
+   *
+   * 三条口径：
+   * - **只追加、不替换**：结果进 `extraSessions`，第一页快照仍由 `fetchSessions` 维护；
+   * - 只做「父会话补全 + team 过滤 + 本地运行态覆盖」，**不做** `pruneStaleRunStateOverrides`
+   *   与折叠态剪除——那两条都需要「列表完整」这个前提，而续页恰恰不完整；
+   * - 拿到空页即视为到底（把游标置空），避免用户反复点一个永远没有结果的按钮。
+   */
+  const loadMoreSessions = useCallback(async () => {
+    if (!accessToken) return;
+    const cursor = nextSessionListCursor;
+    if (cursor === null || isLoadingMoreSessions) return;
+
+    setIsLoadingMoreSessions(true);
+    await runSessionsFetchOnce<void>({
+      onError: (err) => {
+        logger.error('Failed to load more sessions:', err);
+        toast('加载更早的会话失败，请稍后重试', 'error', 3200);
+      },
+      onFinally: () => {
+        setIsLoadingMoreSessions(false);
+      },
+      run: async () => {
+        const page = await withTokenRefresh(gatewayUrl, tokenStore, async (token) => {
+          const listOptions = buildSessionListOptions();
+          const rawPage = await createSessionsClient(gatewayUrl).listPage(token, {
+            ...listOptions,
+            cursor,
+          });
+          const nextPage = rawPage as unknown as SessionListPageResult;
+          const hydrated = await hydrateMissingParentSessions(
+            nextPage.sessions,
+            gatewayUrl,
+            tokenStore,
+            parentSessionCacheRef.current,
+            parentSessionInFlightRef.current,
+            missingParentSessionExpiryRef.current,
+          );
+          const nonTeamSessions = hydrated.filter((session) => !isTeamSession(session));
+          return {
+            sessions: applyRunStateOverrides(nonTeamSessions, runStateOverridesRef.current),
+            nextCursor: nextPage.nextCursor,
+          };
+        });
+
+        setExtraSessions((previous) => mergeSessionPages(previous, page.sessions));
+        // 空页 = 到底（网关满页才给游标，最后一页可能只回一个空页）。
+        setNextSessionListCursor(page.sessions.length === 0 ? null : page.nextCursor);
+      },
+    });
+  }, [
+    accessToken,
+    buildSessionListOptions,
+    gatewayUrl,
+    isLoadingMoreSessions,
+    nextSessionListCursor,
+    tokenStore,
+  ]);
+
   const isDeletingSession = useCallback(
     (sessionIdToCheck: string) => deletingSessionIds.has(sessionIdToCheck),
     [deletingSessionIds],
@@ -785,7 +938,7 @@ export function useSessions() {
   }, []);
 
   useEffect(() => {
-    return subscribeSessionRunState((sessionId, state) => {
+    return subscribeSessionRunState((sessionId, state, lastTurnStatus) => {
       runStateOverridesRef.current.set(sessionId, state);
 
       const cachedParentSession = parentSessionCacheRef.current.get(sessionId);
@@ -798,7 +951,21 @@ export function useSessions() {
 
       // 只改这一个会话：整 map 重放会让别的会话留下的陈旧覆盖在每次事件时被
       // 重新压一遍（见 `applyRunStateOverrideToSession` 的注释）。
-      setSessions((previous) => applyRunStateOverrideToSession(previous, sessionId, state));
+      setSessions((previous) => {
+        const withRunState = applyRunStateOverrideToSession(previous, sessionId, state);
+        // `undefined` = 这一拍没带 `last_turn_status`（快照 / 旧网关），保留原值。
+        if (lastTurnStatus === undefined) {
+          return withRunState;
+        }
+        return applyTurnOutcomeToSession(withRunState, sessionId, lastTurnStatus);
+      });
+      // 历史页（`extraSessions`）同样渲染失败标识，必须一起更新；`state_status`
+      // 那边只改第一页是既有取舍（第一页优先，历史页的 state 由快照纠正）。
+      if (lastTurnStatus !== undefined) {
+        setExtraSessions((previous) =>
+          applyTurnOutcomeToSession(previous, sessionId, lastTurnStatus),
+        );
+      }
     });
   }, []);
 
@@ -806,9 +973,38 @@ export function useSessions() {
   const normalizedSessionSearch = deferredSessionSearch.trim().toLowerCase();
   const pinnedSessions = useUIStateStore((s) => s.pinnedSessions);
   const collapsedGroups = useMemo(() => new Set(collapsedSessionGroups), [collapsedSessionGroups]);
+
+  /**
+   * 显示层状态按**子树**聚合（见 `utils/session/session-subtree-state.ts`）。
+   *
+   * `sessions.state_status` 只描述会话自己的回合：子代理在网关侧独立跑一轮，父会话那一轮
+   * 早已落库成 `idle`，于是侧栏出现「子代理还在跑、父会话显示已停止」，用户只能切进去
+   * （attach 后重新 publish running）才看得到真实状态。用户眼里父会话那一行代表的是
+   * **整棵子代理树**，所以显示值必须含后代。
+   *
+   * 三条口径：
+   * - 放在这一层（`useSessions` 的出口）而不是各页面：侧栏树、顶栏标签、首页、会话管理页
+   *   全都从会话列表派生，逐处聚合必漏，且容易出现「侧栏活跃、顶栏已停」的自相矛盾；
+   * - 必须在 `applyRunStateOverrides` **之后**：本地流事件给出的 running 也要能向上聚合
+   *   （否则子代理起跑要等下一拍快照才让父行变活跃）；
+   * - 只改 `state_status` 一个字段，且值未变时保留原对象引用——排序与最近活跃窗口判据
+   *   取的仍是各自的 `updated_at`，不受影响；`SessionCard` 等 memo 组件也不会白重渲染。
+   */
+  // 第一页（权威快照）+ 用户手动加载的历史页。第一页优先：同一 id 出现在两页时
+  // 取第一页那份（它带最新的 state_status / updated_at）。
+  const mergedSessions = useMemo(
+    () => mergeSessionPages(sessions, extraSessions),
+    [extraSessions, sessions],
+  );
+
+  const displaySessions = useMemo(
+    () => applySessionDisplayStates(mergedSessions, buildSessionDisplayStateMap(mergedSessions)),
+    [mergedSessions],
+  );
+
   const workspaceCollections = useMemo(
-    () => buildWorkspaceSessionCollections(sessions, savedWorkspaces, pinnedSessions),
-    [savedWorkspaces, sessions, pinnedSessions],
+    () => buildWorkspaceSessionCollections(displaySessions, savedWorkspaces, pinnedSessions),
+    [savedWorkspaces, displaySessions, pinnedSessions],
   );
 
   const groupedSessionTrees = useMemo(
@@ -821,8 +1017,14 @@ export function useSessions() {
   );
 
   return {
-    sessions,
-    filteredSessions: sessions,
+    // 对外一律给**聚合后**的列表：侧栏树、顶栏标签、首页都从这里取 `state_status`，
+    // 直接给原始快照就会出现「子代理还在跑、父会话显示已停止」（见 displaySessions 注释）。
+    sessions: displaySessions,
+    filteredSessions: displaySessions,
+    /** 服务端还有更早的会话可加载（`loadMoreSessions` 会再取一页）。 */
+    hasMoreSessions: nextSessionListCursor !== null,
+    isLoadingMoreSessions,
+    loadMoreSessions,
     groupedSessions: workspaceCollections.groups,
     groupedSessionTrees,
     sessionTreeGroups: workspaceCollections.treeGroups,
@@ -973,6 +1175,7 @@ function normalizeSessionSummary(
   return {
     id: session.id || fallbackId,
     state_status: session.state_status,
+    ...(session.last_turn_status != null ? { last_turn_status: session.last_turn_status } : {}),
     title: session.title ?? null,
     metadata_json: session.metadata_json,
     updated_at: updatedAt,
@@ -1035,6 +1238,7 @@ function isSessionListSemanticallyEqual(
     if (
       left.id !== right.id ||
       left.state_status !== right.state_status ||
+      left.last_turn_status !== right.last_turn_status ||
       left.title !== right.title ||
       left.updated_at !== right.updated_at ||
       left.metadata_json !== right.metadata_json ||

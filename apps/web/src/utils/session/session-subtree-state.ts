@@ -24,7 +24,6 @@
  * （见 `session-grouping.ts` 与 `session-recency.ts`），不要把两者混成一个「活跃度」。
  */
 
-import type { WorkspaceSessionTreeNode } from './session-grouping.js';
 import { extractParentSessionId } from './session-metadata.js';
 
 /** 会话运行态。与 `SessionRunState` / `sessions.state_status` 同词表。 */
@@ -115,24 +114,6 @@ export function buildSessionDisplayStateMap<TSession extends SessionDisplayState
   }
 
   return displayStateById;
-}
-
-/**
- * 为一组**已建好树**的节点算显示态，供直接拿到节点（侧栏行 / 概览浮层）的调用方使用。
- *
- * 与 {@link buildSessionDisplayStateMap} 同口径，区别只是关系直接从 `children` 读，
- * 不必回头解析 metadata。节点类型是结构化的（只要 `session` + `children`），
- * 因此 `WorkspaceSessionTreeNode<Session>` 直接可用，不必为它补 `updated_at` 之类字段。
- */
-export function resolveSessionNodeDisplayState<
-  TSession extends SessionDisplayStateRow,
-  TNode extends { session: TSession; children: readonly TNode[] },
->(node: TNode): SessionRunStateValue {
-  let state = normalizeSessionRunState(node.session.state_status);
-  for (const child of node.children) {
-    state = pickMoreActiveState(state, resolveSessionNodeDisplayState(child));
-  }
-  return state;
 }
 
 /**

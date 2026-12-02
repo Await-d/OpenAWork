@@ -20,6 +20,12 @@ import {
   UNBOUND_WORKSPACE_GROUP_KEY,
 } from '../../utils/session/session-grouping.js';
 import { subscribeSessionListRefresh } from '../../utils/session/session-list-events.js';
+import {
+  applySessionDisplayStates,
+  buildSessionDisplayStateMap,
+} from '../../utils/session/session-subtree-state.js';
+import { mergeSessionPages } from '../../utils/session/session-page-merge.js';
+import { SessionLoadMoreToggle } from '../../components/layout/sidebar/SessionLoadMoreToggle.js';
 import { resolveNewSessionWorkspace } from '../../utils/session/new-session-workspace.js';
 import {
   getSessionDeleteErrorMessage,
@@ -50,6 +56,23 @@ import {
   TopBar,
 } from './views/sessions-list-sections.js';
 import type { SessionRow } from './state/session-page-types.js';
+
+/**
+ * 会话列表的显示态收口：过滤掉 team 层级角色派生的子会话，并按**子树**聚合运行态。
+ *
+ * 为什么要聚合：`state_status` 只描述会话自己的回合，子代理在网关侧独立跑一轮时父会话
+ * 早已落库成 `idle`，卡片上就会显示「已停止」而实际还有子代理在跑（见
+ * `utils/session/session-subtree-state.ts`）。侧栏走 `useSessions` 的同口径聚合，
+ * 两处必须一致，否则同一批会话在会话页与侧栏显示不同。
+ */
+function resolveDisplaySessions(list: SessionRow[]): SessionRow[] {
+  const nextSessions = list.filter(
+    // 排除 team 层级角色派生的子会话（pm1/pm2/executor/reviewer 等），
+    // 只保留用户创建的根会话（包括 team 根会话和个人会话）。
+    (session) => !session.team_parent_session_id,
+  );
+  return applySessionDisplayStates(nextSessions, buildSessionDisplayStateMap(nextSessions));
+}
 
 function resolveDeletedSessionIds(
   result: { deletedSessionIds?: string[] } | void,
@@ -167,6 +190,15 @@ export default function SessionsPage() {
     setListPaneWidth(persistedListPaneWidth);
   }, [persistedListPaneWidth]);
   const [sessions, setSessions] = useState<SessionRow[]>([]);
+  /**
+   * 服务端分页游标（`null` = 没有更多）。
+   *
+   * 管理页同样受 `SESSIONS_LIST_PAGE_LIMIT`（100 条）限制：不加这个，「更早的会话」
+   * 在本页根本取不到，用户只能去侧栏翻。用游标而不是 offset——列表按活跃度排序，
+   * offset 在翻页途中会漂移（见 web-client 的 `SessionsListOptions.cursor`）。
+   */
+  const [nextSessionCursor, setNextSessionCursor] = useState<string | null>(null);
+  const [isLoadingMoreSessions, setIsLoadingMoreSessions] = useState(false);
   const [loading, setLoading] = useState(true);
   const [hoveredId, setHoveredId] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -254,17 +286,14 @@ export default function SessionsPage() {
           }
         },
         run: async () => {
-          const list = await createSessionsClient(gatewayUrl).list(token);
+          const page = await createSessionsClient(gatewayUrl).listPage(token);
           if (loadSessionsRequestIdRef.current !== requestId) {
             return;
           }
-          const nextSessions = (list as SessionRow[]).filter(
-            // 排除 team 层级角色派生的子会话（pm1/pm2/executor/reviewer 等），
-            // 只保留用户创建的根会话（包括 team 根会话和个人会话）。
-            (session) => !session.team_parent_session_id,
-          );
+          const nextSessions = resolveDisplaySessions(page.sessions as SessionRow[]);
           mergeSavedWorkspaces(listWorkspaceIdentitiesFromSessions(nextSessions));
           setSessions(nextSessions);
+          setNextSessionCursor(page.nextCursor);
         },
       });
     },
@@ -489,6 +518,35 @@ export default function SessionsPage() {
     },
     [deleteSession, removeSavedWorkspace],
   );
+
+  /**
+   * 加载更早的会话（游标续页）。
+   *
+   * 与侧栏的区别：管理页不做「昨天 00:00 起」的时间窗口裁剪，拉到就整段铺开，
+   * 所以这里直接并入 `sessions`（不需要像侧栏那样单独存历史页）。
+   */
+  const loadMoreSessions = useCallback(async () => {
+    if (!token) return;
+    const cursor = nextSessionCursor;
+    if (cursor === null || isLoadingMoreSessions) return;
+
+    setIsLoadingMoreSessions(true);
+    await runSessionsActionOnce<void>({
+      onError: () => {
+        toast('加载更早的会话失败，请稍后重试', 'error', 3200);
+      },
+      onFinally: () => {
+        setIsLoadingMoreSessions(false);
+      },
+      run: async () => {
+        const page = await createSessionsClient(gatewayUrl).listPage(token, { cursor });
+        const nextSessions = resolveDisplaySessions(page.sessions as SessionRow[]);
+        setSessions((previous) => mergeSessionPages(previous, nextSessions));
+        // 空页 = 到底（网关满页才给游标，最后一页可能只回一个空页）。
+        setNextSessionCursor(page.sessions.length === 0 ? null : page.nextCursor);
+      },
+    });
+  }, [gatewayUrl, isLoadingMoreSessions, nextSessionCursor, token]);
 
   const startRename = useCallback((session: SessionRow) => {
     setRenamingId(session.id);
@@ -779,12 +837,11 @@ export default function SessionsPage() {
           setTimeout(() => {
             if (!token) return;
             createSessionsClient(gatewayUrl)
-              .list(token)
-              .then((list) =>
-                setSessions(
-                  (list as SessionRow[]).filter((session) => !session.team_parent_session_id),
-                ),
-              )
+              .listPage(token)
+              .then((page) => {
+                setSessions(resolveDisplaySessions(page.sessions as SessionRow[]));
+                setNextSessionCursor(page.nextCursor);
+              })
               .catch(() => null);
           }, 800);
         }}
@@ -920,6 +977,14 @@ export default function SessionsPage() {
               })
             )}
           </div>
+          {nextSessionCursor !== null ? (
+            <div style={{ paddingTop: 4 }}>
+              <SessionLoadMoreToggle
+                isLoading={isLoadingMoreSessions}
+                onLoadMore={() => void loadMoreSessions()}
+              />
+            </div>
+          ) : null}
           <SessionsListResizeHandle
             width={listPaneWidth}
             onWidthChange={handleListPaneWidthChange}

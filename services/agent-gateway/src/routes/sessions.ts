@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { withTaskGraphMutex } from '../task/task-graph-mutex.js';
 import { makeOrderedMessageId } from '../infra/ordered-id.js';
 import { promises as fsp } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
@@ -29,6 +30,10 @@ import {
   matchesIfNoneMatch,
   readSessionListRevision,
 } from '../session/session-list-etag.js';
+import {
+  decodeSessionListCursor,
+  encodeSessionListCursor,
+} from '../session/session-list-cursor.js';
 import { filterVisibleSessionMessages } from '../session/session-message-store.js';
 import {
   collectDescendantSessionIds,
@@ -70,6 +75,7 @@ import {
   validateWorkspacePath,
 } from '../workspace/workspace-paths.js';
 import { invalidateUserWorkspaceAllowlist } from '../workspace/user-workspace-allowlist.js';
+import { warmWorkspaceFileIndexForSession } from '../workspace/workspace-file-index-invalidation.js';
 import { listWorkspaceReviewChangesWithAvailability } from '../workspace/workspace-review.js';
 import {
   extractSessionSshConnectionId,
@@ -111,14 +117,22 @@ import {
   reconcileSessionRuntime,
   reconcileSessionRuntimesInBatch,
 } from '../session/session-runtime-reconciler.js';
-import { createSessionDeletionCleanupWorker } from '../session/session-deletion-cleanup.js';
+import { acquireSessionDeletionCleanupWorker } from '../session/session-deletion-cleanup.js';
 import { loadSessionDeletionTree } from '../session/session-deletion-tree.js';
 import { deleteSessionTree } from '../session/session-tree-delete.js';
+// 可删性判定与任务图根解析与后台自动清理共用同一份，避免两条删除入口的护栏分叉。
+import {
+  findSessionDeletionBlocker,
+  isCrossHostWorkspaceError,
+  resolveTaskGraphProjectRootForDelete,
+} from '../session/session-delete-preparation.js';
 import {
   buildSessionFileChangesProjection,
   buildSessionTurnDiffReadModel,
+  deriveWeakestGuaranteeLevel,
 } from '../session/session-file-changes-projection.js';
 import {
+  aggregateSessionFileDiffs,
   deleteRequestFileDiffs,
   getSessionFileDiffDetails,
   listRequestFileDiffs,
@@ -139,6 +153,7 @@ import {
   createRequestSnapshotRef,
   getSessionSnapshotByRef,
   listRequestSnapshots,
+  listSessionSnapshotSummaries,
   listSessionSnapshots,
   persistSessionSnapshot,
 } from '../session/session-snapshot-store.js';
@@ -147,7 +162,7 @@ import {
   hasFreshSessionRuntimeThread,
 } from '../session/session-runtime-thread-store.js';
 import {
-  hasPendingSessionInteraction,
+  clearSessionTurnFailure,
   releaseStaleDecidingSessionRecordsForUser,
   releaseStaleDecidingSessionRecordsForUserThrottled,
 } from '../session/session-runtime-state.js';
@@ -162,7 +177,7 @@ import {
   RollbackScopeLimitExceededError,
 } from '../session/session-turn-rollback.js';
 import { publishSessionRolledBackEvent } from '../handoff/bus/team-events-bus.js';
-import { countUserMessages } from '../message/message-store-v2.js';
+import { countMessagesBySessionIds, countUserMessages } from '../message/message-store-v2.js';
 import { mergeRuntimeSafeSessionMessages } from '../session/runtime-safe-message-merge.js';
 import { buildWorkflowRuntimeState } from '../session/workflow-runtime-state.js';
 import { logGatewayError, logGatewayWarn } from '../infra/gateway-logger.js';
@@ -221,6 +236,8 @@ export interface SessionRow {
   pr_number?: number | null;
   pr_url?: string | null;
   pr_repository?: string | null;
+  /** 最近一轮的终态结果；`null` / 缺列 = 没有可报的结果。 */
+  last_turn_status?: string | null;
 }
 
 interface RecoveryPermissionRequestRow {
@@ -228,6 +245,8 @@ interface RecoveryPermissionRequestRow {
   decision: 'once' | 'session' | 'permanent' | 'reject' | null;
   id: string;
   preview_action: string | null;
+  /** 待执行内容原文（仅 `run_code` 填）；旧库 / 旧行可能为 null。 */
+  code_preview: string | null;
   reason: string;
   risk_level: 'low' | 'medium' | 'high';
   scope: string;
@@ -360,11 +379,56 @@ const fileChangeReviewSchema = z
   })
   .strict();
 
+const fileChangeContentRevertSchema = z
+  .object({
+    // 仅用于审计（前端记录本次命中了哪些变更块），服务端不解释它。
+    blockIds: z.array(z.string().min(1)).max(200).optional(),
+    filePath: z.string().min(1),
+    // 目标内容：客户端把选中的变更块换回 before 版本后的全文。
+    nextContent: z.string().max(16 * 1024 * 1024),
+    // 该文件当前最新一条 diff 记录的 request id，用于定位 workspace root 与归属。
+    requestId: z.string().min(1),
+  })
+  .strict();
+
+/**
+ * 会话的文件变更摘要（/recovery 与 /status 都走它）。
+ *
+ * 只做**聚合读**：变更行用 SQL 的 COUNT / SUM / DISTINCT，快照只读标量元数据
+ * （listSessionSnapshotSummaries，不加载 files_json）。旧实现为算同一份摘要，把
+ * session_file_diffs 的全部行与 session_snapshots 的全部文件正文拉进内存再 reduce
+ * ——在跑过几百次文件改动 / 大量 bash 的会话上，单次 /recovery 就要为这份摘要付出
+ * 数十 MB 的读页与 JSON 解析，而它输出的只是一个几百字节的对象。
+ */
 function buildSessionFileChangesSummary(input: { sessionId: string; userId: string }) {
-  return buildSessionFileChangesProjection({
-    fileDiffs: listSessionFileDiffs({ sessionId: input.sessionId, userId: input.userId }),
-    snapshots: listSessionSnapshots({ sessionId: input.sessionId, userId: input.userId }),
-  }).summary;
+  const diffs = aggregateSessionFileDiffs({ sessionId: input.sessionId, userId: input.userId });
+  const snapshots = listSessionSnapshotSummaries({
+    sessionId: input.sessionId,
+    userId: input.userId,
+  });
+  const sourceKinds = new Set<FileChangeSourceKind>(diffs.sourceKinds);
+  for (const snapshot of snapshots) {
+    for (const kind of snapshot.sourceKinds) {
+      sourceKinds.add(kind);
+    }
+  }
+  // latestSnapshotRef 在消费方语义里是「当前这一轮」，因此只有 request 快照能拿下它
+  // （回滚产生的 scope: / backup: 快照不行）——与 buildSessionFileChangesProjection 同口径。
+  const latestSnapshot = snapshots.find((snapshot) => snapshot.scopeKind === 'request');
+  return {
+    latestSnapshotAt: latestSnapshot?.createdAt,
+    latestSnapshotRef: latestSnapshot?.snapshotRef,
+    latestSnapshotScopeKind: latestSnapshot?.scopeKind,
+    snapshotCount: snapshots.length,
+    sourceKinds: [...sourceKinds],
+    totalAdditions: diffs.totalAdditions,
+    totalDeletions: diffs.totalDeletions,
+    totalFileDiffs: diffs.totalFileDiffs,
+    weakestGuaranteeLevel: deriveWeakestGuaranteeLevel([
+      ...diffs.guaranteeLevels,
+      ...snapshots.map((snapshot) => snapshot.guaranteeLevel),
+    ]),
+  };
 }
 
 interface SessionFileChangesSummaryAccumulator {
@@ -444,6 +508,18 @@ function buildSessionFileChangesSummaries(input: {
       session_id: string;
       summary_json: string;
     }>(
+      // **不要改成 `json_extract(summary_json, '$.x')` 取单个键**。
+      //
+      // 实测（300 行 / 100 会话）：「整列 + 一次 JSON.parse」在历史大行上 p50 10.1ms、
+      // 新写入小行上 0.45ms；改成 4 次 json_extract 后分别变成 11.0ms / 0.98ms
+      // ——小行慢 2.2 倍。原因是 SQLite 的 json_extract 每次调用都要**重新解析整段
+      // JSON 文本**，而 V8 的 JSON.parse 只解析一次。省下的那点字符串拷贝远不及
+      // 多出来的解析成本。
+      //
+      // 真正的收益在**写入侧**：summary_json 已不再包含 requestIds / toolCallIds /
+      // toolNames / backupBeforeRefs / backupAfterRefs 五个随文件数线性增长的大数组
+      //（见 session-snapshot-store.ts 的 buildSnapshotSummary），新行只有 ~132 字节，
+      // 一次 parse 几乎免费。这里保持原实现即可。
       `SELECT session_id, client_request_id, summary_json, created_at
        FROM session_snapshots
        WHERE user_id = ? AND session_id IN (${placeholders})
@@ -492,7 +568,21 @@ function buildSessionFileChangesSummaries(input: {
           ? parsed.guaranteeLevel
           : undefined,
       );
-      if (!summary.latestSnapshotAt && row.client_request_id.startsWith('req:')) {
+      // 「当前这一轮」只能由 request 快照拿下。scopeKind 优先取 summary 里的值，
+      // 缺失时回落到 snapshot_ref 前缀推导（与 parseSnapshotScope 同口径）。
+      const scopeKind =
+        parsed.scopeKind === 'request' ||
+        parsed.scopeKind === 'backup' ||
+        parsed.scopeKind === 'scope'
+          ? parsed.scopeKind
+          : row.client_request_id.startsWith('req:')
+            ? 'request'
+            : row.client_request_id.startsWith('backup:')
+              ? 'backup'
+              : row.client_request_id.startsWith('scope:')
+                ? 'scope'
+                : 'request';
+      if (!summary.latestSnapshotAt && scopeKind === 'request') {
         summary.latestSnapshotAt = row.created_at;
         summary.latestSnapshotRef = row.client_request_id;
         summary.latestSnapshotScopeKind = 'request';
@@ -791,6 +881,26 @@ function buildFileRevertClientRequestId(input: {
     .digest('hex')
     .slice(0, 32);
   return `${FILE_REVERT_CLIENT_REQUEST_ID_PREFIX}${digest}`;
+}
+
+const FILE_CONTENT_REVERT_CLIENT_REQUEST_ID_PREFIX = 'file-block-revert-';
+
+/**
+ * 块级回滚的确定性 id。
+ *
+ * 与整文件回滚不同，这里要按**目标内容**哈希：同一文件的不同块回滚会产生不同结果，
+ * 而重复提交同一块（网络重试 / 双击）必须收敛到同一行，不能落两条 manual_revert。
+ */
+function buildFileContentRevertClientRequestId(input: {
+  filePath: string;
+  nextContent: string;
+  sessionId: string;
+}): string {
+  const digest = createHash('sha256')
+    .update(`${input.sessionId}\u0000${input.filePath}\u0000${input.nextContent}`)
+    .digest('hex')
+    .slice(0, 32);
+  return `${FILE_CONTENT_REVERT_CLIENT_REQUEST_ID_PREFIX}${digest}`;
 }
 
 /**
@@ -1143,6 +1253,46 @@ async function applyRestoreOperations(input: {
 }
 
 /**
+ * 仅网关内部自用、客户端从不消费的 `metadata` 大字段。
+ *
+ * `workspaceCtxSnapshot`（会话开始时冻结的 `buildWorkspaceContext` 输出）单条实测
+ * 平均 96KB、最高 139KB，压缩摘要类字段各 18~25KB。它们**只被网关自己的读取器**
+ * 使用（`readWorkspaceContextSnapshot` 等直接读库，不经过本投影），而
+ * `apps/web` / `apps/desktop` / `apps/mobile` / `packages/shared-ui` /
+ * `packages/web-client` 对这些键全仓零引用。
+ *
+ * 它们此前随 `SELECT metadata_json` 整列下发：`GET /sessions?limit=100` 在真实环境
+ * 实测响应体 **9.4MB**，其中 99.6% 是这些键。侧栏以 `limit=100` 常态轮询该端点，
+ * 等于每次刷新都传近 9MB 死数据，服务端还要为它付出整列页 IO（`list-query` p50 66.8ms）。
+ * 在 SQL 层剔除后响应体降到 0.14MB（63 倍），页读取同步变小。
+ *
+ * **新增此类「网关内部状态」字段时必须同时登记到这里**——漏登不会报错、不会让测试
+ * 失败，只会让列表响应悄悄变大。回归：`__tests__/routes/session-list-metadata-projection.test.ts`。
+ */
+const GATEWAY_INTERNAL_METADATA_KEYS = [
+  'workspaceCtxSnapshot',
+  'lastCompactionSummary',
+  'lastCompactionLlmSummary',
+  'lastCompactionDerivedSummary',
+  'compactionMemory',
+  'toolInvokeAllowlist',
+  'delegatedSystemPrompt',
+  'pinnedSkillsSnapshot',
+] as const;
+
+/**
+ * `metadata_json` 的对外投影：在库里就剔除网关内部大字段，客户端拿不到、也就不必传。
+ *
+ * `CASE WHEN json_valid(...)` 守卫不可省略：`json_remove` 对非法 JSON 会直接抛
+ * "malformed JSON"，而库里的脏行（崩溃中断写入 / 手工改库）不该让整个列表 500。
+ * 非法行原样返回，与 `sanitizeSessionMetadataJson` 的容错口径一致。
+ */
+const PROJECTED_METADATA_COLUMN = (() => {
+  const removePaths = GATEWAY_INTERNAL_METADATA_KEYS.map((key) => `'$.${key}'`).join(', ');
+  return `CASE WHEN json_valid(metadata_json) = 1 THEN json_remove(metadata_json, ${removePaths}) ELSE metadata_json END AS metadata_json`;
+})();
+
+/**
  * 构建 sessions 表的安全 SELECT 列列表。
  *
  * 旧数据库可能缺少 Team Phase B 新增的列（role_layer、team_parent_session_id、
@@ -1152,8 +1302,16 @@ async function applyRestoreOperations(input: {
  *
  * migrate() 的 ensureTeamSchemaSafe() 兜底块会补上这些列，但为了在
  * migrate 尚未执行或部分失败的过渡期内保持可用性，这里仍做防御。
+ *
+ * `metadata_json` **不是原列**，而是 `PROJECTED_METADATA_COLUMN` 的投影结果。
+ * 需要完整原始 metadata 的路径（目前没有）必须显式传 `includeGatewayMetadata: true`，
+ * 否则会拿到剔除了网关内部大字段的版本——这是刻意的默认值，见
+ * `GATEWAY_INTERNAL_METADATA_KEYS` 的说明。
  */
-function buildSafeSessionSelectColumns(options?: { includeMessages?: boolean }): string {
+function buildSafeSessionSelectColumns(options?: {
+  includeGatewayMetadata?: boolean;
+  includeMessages?: boolean;
+}): string {
   const baseColumns = [
     'id',
     'user_id',
@@ -1161,7 +1319,7 @@ function buildSafeSessionSelectColumns(options?: { includeMessages?: boolean }):
     // 允许调用方按需跳过,避免把整列大字段读进内存。默认保留以不影响既有调用点。
     ...(options?.includeMessages === false ? [] : ['messages_json']),
     'state_status',
-    'metadata_json',
+    options?.includeGatewayMetadata === true ? 'metadata_json' : PROJECTED_METADATA_COLUMN,
     'title',
     // 时间列一律投影为**带 `Z` 的 ISO 8601**：库里的 `datetime('now')` 是 UTC、
     // 空格分隔、无时区后缀，客户端 `new Date(str)` 会按本地时区解释（东八区下整体
@@ -1191,6 +1349,8 @@ function buildSafeSessionSelectColumns(options?: { includeMessages?: boolean }):
     'pr_number',
     'pr_url',
     'pr_repository',
+    // 最近一轮结果（completed / cancelled / error）。旧库缺列时自动跳过。
+    'last_turn_status',
   ];
   return buildSafeSessionColumns(baseColumns, optionalColumns, resolveExistingSessionColumns());
 }
@@ -1263,9 +1423,9 @@ function listSessionTreeRows(input: {
   userId: string;
 }): SessionRow[] {
   const safeSessionCols = buildSafeSessionSelectColumns({ includeMessages: false });
-  const hasTeamParentColumn = sqliteAll<{ name: string }>('PRAGMA table_info(sessions)').some(
-    (column) => column.name === 'team_parent_session_id',
-  );
+  // 复用进程内缓存的列集合：/recovery 会被 1s / 2.5s 轮询，这里有 PRAGMA 就等于
+  // 每拍多一次 schema 查询（buildSafeSessionSelectColumns 早已缓存同一份结果）。
+  const hasTeamParentColumn = resolveExistingSessionColumns().has('team_parent_session_id');
   const parentPredicates = [
     ...(hasTeamParentColumn ? ['s.team_parent_session_id = tree.id'] : []),
     "(json_valid(s.metadata_json) = 1 AND json_extract(s.metadata_json, '$.parentSessionId') = tree.id)",
@@ -1335,70 +1495,6 @@ function loadSessionDeletionRows(rootSessionId: string, userId: string): Session
     rootSessionId,
     userId,
   });
-}
-
-function findSessionDeletionBlocker(
-  sessionsToDelete: ReadonlyArray<SessionRow>,
-  userId: string,
-): {
-  reason: 'pendingInteraction' | 'runtimeThread' | 'state' | 'stream';
-  session: SessionRow;
-} | null {
-  for (const session of sessionsToDelete) {
-    if (getAnyInFlightStreamRequestForSession({ sessionId: session.id, userId })) {
-      return { reason: 'stream', session };
-    }
-
-    if (hasFreshSessionRuntimeThread({ sessionId: session.id, userId })) {
-      return { reason: 'runtimeThread', session };
-    }
-
-    if (hasPendingSessionInteraction(session.id)) {
-      return { reason: 'pendingInteraction', session };
-    }
-
-    if (session.state_status !== 'idle') {
-      return { reason: 'state', session };
-    }
-  }
-
-  return null;
-}
-
-/**
- * 判定一个错误是否为「跨主机工作区不可访问」。
- *
- * `resolveTaskGraphProjectRoot` 内部调用 `assertWorkspacePathSupportedByCurrentHost`，
- * 主机不兼容时抛的是**裸 `Error`**（文案是前端稳定契约，见 workspace-paths.ts）。
- * 该裸 Error 一旦冒泡到全局 error-handler，会命中兜底分支被替换成
- * 「服务器内部错误。」，导致前端拿不到可判定的文案。
- */
-function isCrossHostWorkspaceError(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : String(error);
-  return message.includes('无法访问') && message.includes('路径');
-}
-
-/**
- * 删除会话时的任务图根解析：跨主机不可访问时返回 null。
- *
- * 会话数据删除是本地 SQLite 操作，与任务图所在设备无关。若在此处抛错，
- * 一个绑定在别的设备工作区上的会话将**永远删不掉**（删除路由整体 500），
- * 因此降级为「任务图残留、交由 GC 处理」，不阻塞会话本体删除。
- */
-function resolveTaskGraphProjectRootForDelete(sessionId: string): string | null {
-  try {
-    return resolveTaskGraphProjectRoot(sessionId);
-  } catch (error) {
-    if (!isCrossHostWorkspaceError(error)) {
-      throw error;
-    }
-    logGatewayWarn(
-      `[sessions] 会话 ${sessionId} 的任务图位于其他设备的文件系统上，删除时跳过任务图清理：${
-        error instanceof Error ? error.message : String(error)
-      }`,
-    );
-    return null;
-  }
 }
 
 /**
@@ -1747,6 +1843,7 @@ function mapRecoveryPermissionRequestRow(row: RecoveryPermissionRequestRow) {
     reason: row.reason,
     riskLevel: row.risk_level,
     previewAction: row.preview_action ?? undefined,
+    ...(row.code_preview ? { codePreview: row.code_preview } : {}),
     status: row.status,
     decision: row.decision ?? undefined,
     createdAt: row.created_at,
@@ -1789,7 +1886,7 @@ function listRecoveryPermissionRequests(sessionIds: string[]) {
   const rows = chunkSqliteBindValues(sessionIds).flatMap((batchSessionIds) => {
     const placeholders = buildSqlitePlaceholders(batchSessionIds.length, ', ');
     return sqliteAll<RecoveryPermissionRequestRow>(
-      `SELECT id, session_id, tool_name, scope, reason, risk_level, preview_action, status, decision, created_at
+      `SELECT id, session_id, tool_name, scope, reason, risk_level, preview_action, code_preview, status, decision, created_at
        FROM permission_requests
        WHERE session_id IN (${placeholders}) AND status = 'pending'
        ORDER BY created_at ASC`,
@@ -1870,6 +1967,23 @@ async function buildSessionStatusReadModel(input: { session: SessionRow; userId:
   const activeThread = getFreshSessionRuntimeThread({ sessionId, userId: input.userId });
 
   return {
+    /**
+     * 会话运行态（持久化值）。
+     *
+     * `/status` 过去不返回它，于是客户端在**没收到 `session.state.changed` 事件**时
+     * （页面刚打开、WS 一直不通）无从知道会话在跑还是空闲——只能等 recovery 全量
+     * 或 15s 的列表刷新。补上之后，3s / 15s 的运行态探测就能直接对齐，不必依赖
+     * 客户端「记不记得曾经收到过 running」。
+     *
+     * **调用方必须只在 `activeStream === null` 时用它修正会话状态**：本端正在跑时
+     * 服务端必然有活跃流（起流即注册运行线程），而反过来「没有活跃流」**不等于**
+     * 「持久化值已更新」——中间有一个很窄的窗口（刚起流、`state_status` 还没落库），
+     * 那种时刻硬改会让 attach 准入失效、把刚起的流丢掉。
+     */
+    stateStatus:
+      input.session.state_status === 'running' || input.session.state_status === 'paused'
+        ? input.session.state_status
+        : 'idle',
     activeStream: activeThread
       ? {
           clientRequestId: activeThread.clientRequestId,
@@ -1905,6 +2019,18 @@ async function buildSessionRecoveryReadModel(input: {
   session: SessionRow;
   userId: string;
   messageLimit?: number;
+  /**
+   * **每个子会话**回多少条消息（按轮计，与 `messageLimit` 同口径）。
+   *
+   * - 缺省：沿用 `messageLimit`（改动前的行为，旧客户端不受影响）
+   * - `0`：只回子会话元数据（`messages: []` + `messageCount`）
+   * - `N > 0`：每子会话最近 N 轮
+   *
+   * 存在的理由：`/recovery` 只把子会话当预览，而 chat 页连预览正文都不读（只读
+   * `title` / `state_status` / 条数），却要为每个子会话付一次完整转录的读库与传输。
+   * 实测 22 个子代理的会话里这部分占响应体 94.5%（25.59 MiB 里 24.18 MiB）。
+   */
+  childTurnLimit?: number;
   /**
    * 增量续读游标（上次响应里的 `runEventCursor`）。
    *
@@ -1952,34 +2078,66 @@ async function buildSessionRecoveryReadModel(input: {
     input.userId,
     { releaseStaleDeciding: false },
   );
-  const children = childRows.map((session) =>
-    toPublicSessionResponse(
+  // 子会话消息预算与主会话**解耦**（`childTurnLimit`）。
+  //
+  // 缺省时沿用 `messageLimit`（与改动前完全一致，旧客户端不受影响）；显式给 `0`
+  // 表示「只回子会话元数据」。`0` 这一档是给 chat 页用的：它只读子会话的
+  // `title` / `state_status` / `updatedAt` / 消息条数，一个字节的消息正文都不消费，
+  // 而实测一个 22 个子代理的会话里，子会话转录占整个响应 **94.5%**（25.59 MiB 里
+  // 24.18 MiB）——公网单次 `/recovery` 因此要 8.5 秒，其中服务端读库 + 序列化 +
+  // gzip 只是零头，绝大多数时间在传这 24 MiB 的死重量。
+  //
+  // 需要子会话完整转录的入口仍走 `GET /sessions/:id`（本接口只把子会话当预览，
+  // 这是既有契约，见 agent-gateway/AGENTS.md）。
+  const childTurnLimit =
+    typeof input.childTurnLimit === 'number' && input.childTurnLimit >= 0
+      ? input.childTurnLimit
+      : typeof input.messageLimit === 'number' && input.messageLimit > 0
+        ? input.messageLimit
+        : undefined;
+  // 条数一次批量取（`GROUP BY`），不要在每个子会话里各跑一次 COUNT：会话树上几十个
+  // 子会话时那是几十次索引扫描，而它只为给 UI 显示「N 条消息」。
+  const childMessageCounts = countMessagesBySessionIds({
+    sessionIds: childRows.map((session) => session.id),
+    userId: input.userId,
+  });
+  const children = childRows.map((session) => ({
+    ...toPublicSessionResponse(
       {
         ...session,
         parentSessionId: readRuntimeSessionParentSessionId(session),
         metadata_json: sanitizeSessionMetadataJson(session.metadata_json),
       },
-      filterVisibleSessionMessages(
-        mergeRuntimeSafeSessionMessages({
-          // 子会话消息同样跟随父请求的 turnLimit：`/recovery` 只把子会话当预览，
-          // 未加限时每个子会话都要全量读消息（N 个子会话 × 全历史），大任务树
-          // 上会成为同步阻塞。需要子会话完整转录的入口走 `/sessions/:id`。
-          legacyMessages: listSessionMessagesV2({
-            sessionId: session.id,
-            userId: input.userId,
-            turnLimit:
-              typeof input.messageLimit === 'number' && input.messageLimit > 0
-                ? input.messageLimit
-                : undefined,
-          }),
-          // runtime 集恒为 legacy 的同窗子集(二者读同一张 message_v2,仅多一道
-          // `isRuntimeSafeV2Message` 过滤),而 merge 又以 legacy 优先 —— 它不贡献任何
-          // 消息。显式置空,免去对同一张表 + 全部 part 行的第二次全量读取。
-          runtimeMessages: [],
-        }),
-      ),
+      childTurnLimit === 0
+        ? []
+        : slimMessagesForRecovery(
+            filterVisibleSessionMessages(
+              mergeRuntimeSafeSessionMessages({
+                // 子会话消息同样跟随 turnLimit：`/recovery` 只把子会话当预览，
+                // 未加限时每个子会话都要全量读消息（N 个子会话 × 全历史），大任务树
+                // 上会成为同步阻塞。需要子会话完整转录的入口走 `/sessions/:id`。
+                legacyMessages: listSessionMessagesV2({
+                  sessionId: session.id,
+                  userId: input.userId,
+                  turnLimit: childTurnLimit,
+                }),
+                // runtime 集恒为 legacy 的同窗子集(二者读同一张 message_v2,仅多一道
+                // `isRuntimeSafeV2Message` 过滤),而 merge 又以 legacy 优先 —— 它不贡献任何
+                // 消息。显式置空,免去对同一张表 + 全部 part 行的第二次全量读取。
+                runtimeMessages: [],
+              }),
+            ),
+            // 与主会话同口径瘦身。子会话此前**从未**走过 slim —— 主会话的工具输出被裁到
+            // 64KB/字段上限，子会话的却原样下发，于是 `childTurnLimit=10` 的 team 侧仍可能
+            // 拿到几 MB 未裁剪的工具输出。`slim:false`（要把历史写回存储的调用方）时
+            // 子会话同样保持完整。
+            input.slim !== false,
+          ),
     ),
-  );
+    // 子会话消息被裁到 0 条时，UI 仍要显示「N 条消息」——`messages.length` 那时恒为 0，
+    // 所以条数单独由一次 `COUNT(*)`（走 `idx_message_v2_session_user_time`）给出。
+    messageCount: childMessageCounts.get(session.id) ?? 0,
+  }));
 
   const relevantSessionIds = [sessionId, ...children.map((child) => child.id)];
 
@@ -2057,10 +2215,17 @@ async function buildSessionRecoveryReadModel(input: {
   // `runEventAfterSeq` 是给同一批调用方的**续读**通道：它们已经持有前缀，只需增量，
   // 于是单拍成本从 O(本轮已产生事件数) 降到 O(这一拍新增事件数)。交付到的最大 seq 由
   // `runEventCursor` 回传，客户端据此推进游标；缺省仍走全量，语义与其他入口一致。
+  //
+  // `runEventCursor` **不是增量模式专属**：只要有活跃 scope 就回「该 scope 的最大 seq」，
+  // 它是「这个 scope 一共产到了哪里」的权威高水位。多端场景靠它把「另一端已重建出的
+  // 内容」与「attach 要补的增量」精确切开 —— 拿不到它时客户端只能从 0 重放整轮（内容
+  // 重复）或从最新 seq 接（内容缺失），两者都是用户可见缺陷。
   let filteredRunEvents: RunEvent[];
   let runEventCursor: number | null = null;
   if (hasTurnLimit) {
     if (!activeThread) {
+      // 没有活跃 scope 就没有「本轮产到哪」可言，游标必须保持 null：
+      // 回 0 会让客户端误以为「我什么都没有」。
       filteredRunEvents = [];
     } else if (typeof input.runEventAfterSeq === 'number') {
       const incremental = listSessionRunEventsByRequestAfterSeq({
@@ -2080,8 +2245,22 @@ async function buildSessionRecoveryReadModel(input: {
         clientRequestId: activeThread.clientRequestId,
         limit: input.runEventLimit,
       });
+      // 尾部截断只影响**交付集**，不影响游标语义：游标描述的是整个 scope 的高水位。
+      // 它必须与下面全量分支同口径，否则同一份读模型在「带 limit」与「不带 limit」
+      // 两种调用下给出互相矛盾的「本轮产到哪」。
+      runEventCursor = getLatestSessionRunEventSeqByRequest({
+        sessionId,
+        clientRequestId: activeThread.clientRequestId,
+      });
     } else {
       filteredRunEvents = listSessionRunEventsByRequest({
+        sessionId,
+        clientRequestId: activeThread.clientRequestId,
+      });
+      // 与 `filteredRunEvents` 是同一 tick 内的两次同步读（中间没有 await），写入方
+      // 插不进来，因此这里的高水位恒等于交付集的最大 seq —— 客户端用它作排他游标
+      // 与本次内容精确衔接，既不漏也不重。
+      runEventCursor = getLatestSessionRunEventSeqByRequest({
         sessionId,
         clientRequestId: activeThread.clientRequestId,
       });
@@ -2129,9 +2308,13 @@ async function buildSessionRecoveryReadModel(input: {
     pendingPermissions: listRecoveryPermissionRequests(relevantSessionIds),
     pendingQuestions: listRecoveryQuestionRequests(relevantSessionIds),
     ratings: listSessionMessageRatings({ sessionId, userId: input.userId }),
-    // 仅 `runEventAfterSeq` 增量模式可能非 null：本次交付到的最大 seq，客户端下次请求
-    // 用它作为 `runEventAfterSeq`。非增量模式显式回 null（该字段在那边语义未定义），
-    // 本次没有任何新事件时也回 null —— 客户端据此保持原游标而不是回退到 0。
+    // **所有模式**下都回「活跃 scope 的高水位 seq」（唯一例外：没有活跃 scope，或本次
+    // 增量请求没有任何新事件）。两种用法都依赖它：
+    // - 增量续读：本次交付到的最大 seq，客户端下次请求用它作为 `runEventAfterSeq`；
+    // - 非增量 / 尾部截断：它是「这个 scope 一共产到了哪里」的权威值，多端场景下客户端
+    //   用它把「本地已重建的内容」与「attach 要补的增量」精确切开（排他游标）。
+    // null 的语义是「无可用的本轮游标」，调用方此时必须保持原游标 / 退回 0 重放，
+    // 绝不能把它当成 0 再拼一次内容。
     runEventCursor,
     session: {
       ...sessionResponse,
@@ -2145,9 +2328,11 @@ async function buildSessionRecoveryReadModel(input: {
 }
 
 export async function sessionsRoutes(app: FastifyInstance): Promise<void> {
-  const deletionCleanup = createSessionDeletionCleanupWorker();
+  // 与后台自动清理共用同一个消费者：`session_deletion_cleanup` 是队列表，
+  // 两个 worker 会把同一棵树的磁盘删除各做一遍。
+  const deletionCleanup = acquireSessionDeletionCleanupWorker();
   app.addHook('onReady', async () => deletionCleanup.schedule());
-  app.addHook('onClose', () => deletionCleanup.close());
+  app.addHook('onClose', () => deletionCleanup.release());
   app.post(
     '/sessions',
     { onRequest: [requireAuth] },
@@ -2277,11 +2462,26 @@ export async function sessionsRoutes(app: FastifyInstance): Promise<void> {
           // 当 excludeTeam=true 时，排除所有 team 会话（通过 role_layer 列
           // 或 metadata_json 中的 teamWorkspaceId 标识）。chat 侧边栏使用此参数。
           excludeTeam: z.coerce.boolean().optional().default(false),
+          // 游标分页：上一页最后一条的 `(updated_at, id)`（不透明字符串，见
+          // session-list-cursor.ts）。**不要用 offset 翻页**——列表按活跃度排序，
+          // 翻页途中任何会话的 updated_at 被推高都会让分页窗口漂移。
+          cursor: z.string().min(1).max(512).optional(),
         }),
         (request as FastifyRequest & { query: unknown }).query,
       );
 
-      const { limit, offset, path, includeDescendants, excludeTeam, sshConnectionId } = query;
+      const { limit, offset, path, includeDescendants, excludeTeam, sshConnectionId, cursor } =
+        query;
+
+      // 游标非法时**必须**报错而不是退回第一页：静默降级会让「加载更多」变成
+      // 「反复加载同一页」，用户点一百次也看不到历史，且没有任何错误线索。
+      const cursorPosition = cursor === undefined ? null : decodeSessionListCursor(cursor);
+      if (cursor !== undefined && cursorPosition === null) {
+        return reply.status(400).send({
+          error: 'INVALID_SESSION_LIST_CURSOR',
+          message: '会话列表游标无效，请刷新后重试。',
+        });
+      }
 
       // ── 条件请求：未变化直接 304 ──────────────────────────────────────────
       // 侧栏以 `limit=100` 每 30s 轮询本端点，而成本几乎全在下面那段「读 N 行 +
@@ -2332,15 +2532,23 @@ export async function sessionsRoutes(app: FastifyInstance): Promise<void> {
       // set first, filter, and only then apply pagination — otherwise the
       // SQL LIMIT/OFFSET windows would exclude valid matches that happen
       // to fall outside the top-20 most-recently-updated rows.
+      const cursorFilter =
+        cursorPosition === null
+          ? ''
+          : ' AND (updated_at < datetime(?) OR (updated_at = datetime(?) AND id < ?))';
+      const cursorParams =
+        cursorPosition === null
+          ? []
+          : [cursorPosition.updatedAt, cursorPosition.updatedAt, cursorPosition.id];
       const baseRows = profile.measure('list-query', () =>
         path
           ? sqliteAll<SessionRow>(
-              `SELECT ${safeSessionCols} FROM sessions WHERE user_id = ?${teamFilter} ORDER BY updated_at DESC`,
+              `SELECT ${safeSessionCols} FROM sessions WHERE user_id = ?${teamFilter} ORDER BY updated_at DESC, id DESC`,
               [user.sub],
             )
           : sqliteAll<SessionRow>(
-              `SELECT ${safeSessionCols} FROM sessions WHERE user_id = ?${teamFilter} ORDER BY updated_at DESC LIMIT ? OFFSET ?`,
-              [user.sub, limit, offset],
+              `SELECT ${safeSessionCols} FROM sessions WHERE user_id = ?${teamFilter}${cursorFilter} ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?`,
+              [user.sub, ...cursorParams, limit, cursorPosition === null ? offset : 0],
             ),
       );
       profile.count('rows', baseRows.length);
@@ -2351,10 +2559,19 @@ export async function sessionsRoutes(app: FastifyInstance): Promise<void> {
       }));
 
       const filtered = path
-        ? filterSessionsByPath(sanitized, { path, includeDescendants, sshConnectionId }).slice(
-            offset,
-            offset + limit,
-          )
+        ? filterSessionsByPath(sanitized, { path, includeDescendants, sshConnectionId })
+            // 游标语义优先于 offset：两个都传时按游标续页（offset 只服务旧客户端）。
+            .filter((session) =>
+              cursorPosition === null
+                ? true
+                : session.updated_at < cursorPosition.updatedAt ||
+                  (session.updated_at === cursorPosition.updatedAt &&
+                    session.id < cursorPosition.id),
+            )
+            .slice(
+              cursorPosition === null ? offset : 0,
+              cursorPosition === null ? offset + limit : limit,
+            )
         : sanitized;
 
       // 僵尸 `deciding` 的回收在这里一次性完成：它必须发生在 reconcile 之前，
@@ -2380,15 +2597,44 @@ export async function sessionsRoutes(app: FastifyInstance): Promise<void> {
         ...session,
         fileChangesSummary: fileChangesSummaries.get(session.id),
       }));
+      // 满页才给 nextCursor：未满页说明已经到底，客户端据此收掉「加载更多」。
+      // 满页但恰好没有更多时会给出一个「下一页为空」的游标，客户端拿到空数组后
+      // 同样会收掉入口——这是分页的标准做法，不要试图在这里多查一次探测。
+      const lastSession = sessions.at(-1);
+      const nextCursor =
+        sessions.length === limit && lastSession
+          ? encodeSessionListCursor({ updatedAt: lastSession.updated_at, id: lastSession.id })
+          : null;
       // 显式序列化一次：既能拿到真实响应字节数，也避免 Fastify 再序列化一遍。
-      const body = profile.measure('serialize', () => JSON.stringify({ sessions }));
+      const body = profile.measure('serialize', () => JSON.stringify({ sessions, nextCursor }));
       profile.count('responseBytes', Buffer.byteLength(body));
       profile.finish();
       step.succeed(undefined, {
         count: sessions.length,
+        hasNextPage: nextCursor !== null,
         ...(path ? { pathFiltered: true, includeDescendants } : {}),
       });
       return reply.type('application/json; charset=utf-8').send(body);
+    },
+  );
+
+  /**
+   * 确认「上一轮失败」标识。
+   *
+   * 列表里的红点必须在用户**真的看过**之后消失，否则它会一直挂着直到下次起流。
+   * 幂等：没有失败标识时命中 0 行、不 bump revision；不存在的会话同样静默成功
+   *（客户端在打开会话时 fire-and-forget 调用，不该因为会话刚被删而报错）。
+   */
+  app.post(
+    '/sessions/:id/turn-outcome/ack',
+    { onRequest: [requireAuth] },
+    async (request: FastifyRequest, reply: FastifyReply) => {
+      const user = request.user as JwtPayload;
+      const { id } = request.params as { id: string };
+      if (typeof id === 'string' && id.length > 0) {
+        clearSessionTurnFailure({ sessionId: id, userId: user.sub });
+      }
+      return reply.send({ ok: true });
     },
   );
 
@@ -2543,6 +2789,10 @@ export async function sessionsRoutes(app: FastifyInstance): Promise<void> {
       }
       const reconciledSession = await reconcileSessionRuntimeForResponse(session, user.sub);
       step.succeed();
+      // 会话打开即在后台预热 `@` 文件索引：等用户敲 `@` 时再建就已经来不及
+      // （整树遍历要跑「每条路径 × 每条规则」的 ignore 判定）。fire-and-forget，
+      // 失败只记日志，绝不影响本次响应。
+      warmWorkspaceFileIndexForSession(sessionId);
       const todos = listSessionTodos(sessionId);
       // 全量转录路径:legacy / runtime 只读一次(见 readSessionMessagesWithRuntimeSplit),
       // run event 只回当前活跃线程(listActiveSessionRunEvents)。二者共同消掉此前每次
@@ -2654,11 +2904,19 @@ export async function sessionsRoutes(app: FastifyInstance): Promise<void> {
           : undefined;
       // `slim=0` 关闭 tool 输出瘦身（默认开启）。仅给「要把历史写回存储」的调用方用。
       const slim = query.slim === '0' || query.slim === 'false' ? false : undefined;
+      // 每个子会话的消息预算（轮）。缺省跟随 `messageLimit`（保持旧语义）；
+      // 显式 `0` 表示只回子会话元数据 —— chat 页只读子会话的标题 / 状态 / 条数，
+      // 这是把「22 个子会话 × 完整转录 = 24 MiB」从响应里整块摘掉的唯一开关。
+      const childTurnLimit =
+        typeof query.childTurnLimit === 'string' && /^\d+$/u.test(query.childTurnLimit)
+          ? Number(query.childTurnLimit)
+          : undefined;
 
       const recovery = await buildSessionRecoveryReadModel({
         session,
         userId: user.sub,
         messageLimit,
+        childTurnLimit,
         runEventAfterSeq,
         runEventLimit,
         slim,
@@ -3181,6 +3439,191 @@ export async function sessionsRoutes(app: FastifyInstance): Promise<void> {
     },
   );
 
+  /**
+   * 把文件回滚到「只撤销了指定变更块」的状态（审查面板的「回滚此块」）。
+   *
+   * 与 `POST /file-changes/review`（`decision: 'rejected'`）的分工：
+   * - 那个是「整文件回滚 + 落审查决定」，用于「我不同意这个文件的改动」；
+   * - 这个是**局部回滚，不写审查决定**——用户只是手工改回了某处，
+   *   文件相对会话开始仍然有变更，审查状态不该被这一步改写。
+   *
+   * 目标内容由客户端合成：变更块是展示层的产物（按顺序编号），只有渲染方知道用户
+   * 点的是哪一块。服务端只负责两道门——归属/路径安全，以及「当前磁盘内容必须仍是
+   * 我看到的那一版」，把并发漂移挡在写入之前。
+   */
+  app.post(
+    '/sessions/:sessionId/file-changes/revert-content',
+    // `nextContent` 是**整个文件的全文**，Fastify 默认 bodyLimit 只有 1 MiB——不单独放宽的话
+    // 稍大的源文件（实测常见 1~3 MB）一律 413，而且错误文案不会说明是体积问题。
+    // 上限与 `fileChangeContentRevertSchema` 的 16 MiB 对齐，余量留给 JSON 字符串转义膨胀。
+    { bodyLimit: 40 * 1024 * 1024, onRequest: [requireAuth] },
+    async (request: FastifyRequest, reply: FastifyReply) => {
+      const user = request.user as JwtPayload;
+      const { sessionId } = request.params as { sessionId: string };
+      const body = parseBody(fileChangeContentRevertSchema, request.body);
+      const { step } = startRequestWorkflow(
+        request,
+        'session.file-changes.revert-content',
+        undefined,
+        { sessionId },
+      );
+
+      const session = sqliteGet<{ id: string; metadata_json: string; state_status: string }>(
+        'SELECT id, metadata_json, state_status FROM sessions WHERE id = ? AND user_id = ? LIMIT 1',
+        [sessionId, user.sub],
+      );
+      if (!session) {
+        throw ApiError.notFound('目标会话不存在。');
+      }
+
+      const details = await getSessionFileDiffDetails({
+        sessionId,
+        userId: user.sub,
+        requestId: body.requestId,
+        filePath: body.filePath,
+      });
+      if (!details) {
+        step.fail('diff row not found');
+        throw ApiError.badRequest(SESSION_ROUTE_ERROR_MESSAGES.fileReviewDiffNotFound);
+      }
+
+      // 写盘不能与 agent 回合并发（与整文件回滚同一口径）。
+      if (
+        session.state_status !== 'idle' ||
+        getAnyInFlightStreamRequestForSession({ sessionId, userId: user.sub }) ||
+        hasFreshSessionRuntimeThread({ sessionId, userId: user.sub })
+      ) {
+        step.fail('session busy');
+        throw ApiError.conflict(SESSION_ROUTE_ERROR_MESSAGES.fileReviewSessionBusy);
+      }
+
+      const currentSessionRoot =
+        extractSessionWorkingDirectory(parseSessionMetadataJson(session.metadata_json)) ??
+        WORKSPACE_ROOT;
+      // 与整文件回滚一致：diff 行绑定在写入时的工作区根上，换过工作区就拒绝，
+      // 而不是拿存下的相对路径去新根下解析。
+      if (details.workspaceRoot && !isSamePath(details.workspaceRoot, currentSessionRoot)) {
+        step.fail('workspace root mismatch');
+        throw ApiError.badRequest(SESSION_ROUTE_ERROR_MESSAGES.fileReviewWorkspaceMismatch);
+      }
+      const workspaceRoot = details.workspaceRoot ?? currentSessionRoot;
+
+      const current = await readWorkspaceContentForPreview({
+        filePath: body.filePath,
+        workspaceRoot,
+      });
+      if (!current.validPath || !current.safePath) {
+        step.fail('unsafe path');
+        throw ApiError.badRequest(SESSION_ROUTE_ERROR_MESSAGES.fileReviewUnsafePath);
+      }
+      if (
+        !(await isRealPathWithinWorkspaceRoot({
+          safePath: current.safePath,
+          workspaceRoot,
+        }))
+      ) {
+        step.fail('symlink escapes workspace root');
+        throw ApiError.badRequest(SESSION_ROUTE_ERROR_MESSAGES.fileReviewUnsafePath);
+      }
+
+      // 内容门：磁盘当前内容必须等于这一行记录的 `after`（= 用户在面板上看到的那一版）。
+      // 不一致说明 agent / 编辑器已经改过，此时回滚会覆盖别人的改动。
+      const expectedAfterAvailable =
+        details.afterBackupId !== null && details.afterBackupContent !== null;
+      if (!expectedAfterAvailable || current.content !== details.diff.after) {
+        step.fail('content changed');
+        throw ApiError.conflict(SESSION_ROUTE_ERROR_MESSAGES.fileReviewContentChanged);
+      }
+
+      const canonicalWritePath = await resolveWorkspaceWritePath({
+        safePath: current.safePath,
+        workspaceRoot,
+      });
+      if (!canonicalWritePath) {
+        step.fail('symlink escapes workspace root');
+        throw ApiError.badRequest(SESSION_ROUTE_ERROR_MESSAGES.fileReviewUnsafePath);
+      }
+
+      // 幂等：目标内容与当前一致 ⇒ 不写盘、不落记录（重复点同一块不应产生第二行）。
+      if (body.nextContent === current.content) {
+        step.succeed(undefined, { filePath: body.filePath, noop: true });
+        return reply.send({
+          diff: toPublicFileDiff(details.diff, false),
+          filePath: body.filePath,
+          revertClientRequestId: null,
+        });
+      }
+
+      // 只有「原本不存在 + 回滚后为空」才删文件；原本存在而回滚后为空是「写成空文件」。
+      // 判定必须看「原本在不在」（`status === 'added'`，或 `beforeBackupId === null`），
+      // 不能看备份内容是否为空串——原本就是空文件时 `beforeBackupContent` 也是 `''`，
+      // 拿它判会把空文件直接删掉（git 上表现为一次删除，与「内容回滚成空」不是一回事）。
+      const deleteFile =
+        body.nextContent.length === 0 &&
+        (details.diff.status === 'added' || details.beforeBackupId === null);
+      const clientRequestId = buildFileContentRevertClientRequestId({
+        filePath: body.filePath,
+        nextContent: body.nextContent,
+        sessionId,
+      });
+      const revertDiff = await applyFileWriteOperation({
+        clientRequestId,
+        currentContent: current.content,
+        currentExists: current.exists,
+        deleteFile,
+        filePath: body.filePath,
+        requestId: clientRequestId,
+        safePath: canonicalWritePath,
+        sessionId,
+        sourceKind: 'manual_revert',
+        targetContent: body.nextContent,
+        toolCallId: 'file-content-revert',
+        toolName: 'file_content_revert',
+        userId: user.sub,
+        validPath: current.validPath,
+      });
+
+      let persisted = false;
+      try {
+        await persistSessionFileDiffs({
+          sessionId,
+          userId: user.sub,
+          clientRequestId,
+          requestId: clientRequestId,
+          toolName: 'file_content_revert',
+          toolCallId: 'file-content-revert',
+          sourceKind: 'manual_revert',
+          guaranteeLevel: 'strong',
+          diffs: [revertDiff],
+          workspaceRoot,
+        });
+        persisted = true;
+      } finally {
+        // 落库失败必须把文件恢复原状：否则磁盘已被改写、面板却看不到这次回滚，
+        // 下一次「整文件拒绝」的内容门会因为 after 对不上而永久 409。
+        if (!persisted) {
+          await rollbackRevertFileWrite({
+            clientRequestId,
+            currentContent: current.content,
+            currentExists: current.exists,
+            deleteFile,
+            safePath: canonicalWritePath,
+            sessionId,
+            userId: user.sub,
+            ...(revertDiff.backupBeforeRef ? { backupBeforeRef: revertDiff.backupBeforeRef } : {}),
+          });
+        }
+      }
+
+      step.succeed(undefined, { filePath: body.filePath });
+      return reply.send({
+        diff: toPublicFileDiff(revertDiff, false),
+        filePath: body.filePath,
+        revertClientRequestId: clientRequestId,
+      });
+    },
+  );
+
   app.get(
     '/sessions/:sessionId/snapshots',
     { onRequest: [requireAuth] },
@@ -3691,7 +4134,17 @@ export async function sessionsRoutes(app: FastifyInstance): Promise<void> {
       if (currentSessions.length === 0) throw ApiError.notFound('目标会话不存在。');
       const blockingSession = timedOutSession
         ? { reason: 'stream', session: timedOutSession }
-        : findSessionDeletionBlocker(currentSessions, user.sub);
+        : findSessionDeletionBlocker({
+            hasInFlightStream: (candidateSessionId) =>
+              Boolean(
+                getAnyInFlightStreamRequestForSession({
+                  sessionId: candidateSessionId,
+                  userId: user.sub,
+                }),
+              ),
+            sessionsToDelete: currentSessions,
+            userId: user.sub,
+          });
       if (blockingSession) {
         step.fail('session not deletable', {
           blockReason: blockingSession.reason,
@@ -4159,8 +4612,16 @@ export async function sessionsRoutes(app: FastifyInstance): Promise<void> {
         });
       }
 
-      taskManager.cancelTask(taskEntry.graph, taskId);
-      await taskManager.save(taskEntry.graph);
+      // 与派发 / 结算互斥：`taskEntry.graph` 是更早一次 load 的快照，直接 save
+      // 会覆盖期间新增的 task（见 `task/task-graph-mutex.ts`）。
+      await withTaskGraphMutex(taskEntry.graphSessionId, async () => {
+        const freshGraph = await taskManager.loadOrCreate(
+          taskEntry.graph.projectRoot,
+          taskEntry.graphSessionId,
+        );
+        taskManager.cancelTask(freshGraph, taskId);
+        await taskManager.save(freshGraph);
+      });
 
       step.succeed(undefined, { cancelled: true, stopped: false });
       return reply.send({ cancelled: true, stopped: false });

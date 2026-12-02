@@ -26,13 +26,13 @@ export function relativeTime(dateStr: string, nowMs: number = Date.now()): strin
   return `${Math.floor(days / 30)}个月前`;
 }
 
-export function statusLabel(s: string): string {
-  if (s === 'idle') return '空闲';
-  if (s === 'running') return '运行中';
-  if (s === 'paused') return '已暂停';
-  if (s === 'error') return '错误';
-  return s;
-}
+/**
+ * 状态文案的唯一来源在 `utils/session/session-state-label.ts`。
+ *
+ * 这里只保留旧名字的转发（4 个调用点不必改）：`paused` 统一叫「等待处理」——
+ * 它的语义是「等审批 / 等回答」，写成「已暂停」会被读成「用户主动暂停了」。
+ */
+export { formatSessionStateLabel as statusLabel } from '../../../utils/session/session-state-label.js';
 
 export function statusDotColor(s: string): string {
   if (s === 'running') return 'var(--success)';

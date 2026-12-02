@@ -81,7 +81,7 @@ describe('pruneStaleRunStateOverrides', () => {
     expect(overrides.size).toBe(0);
   });
 
-  it('本端正在跑这个会话 ⇒ 保留，两侧不一致也一样（服务端快照落后一拍）', () => {
+  it('本端正在跑这个会话 ⇒ 本地 running 被保留（服务端快照落后一拍）', () => {
     // 起流瞬间本地已 publish running，而服务端快照还是 idle；此处若删掉覆盖，
     // 列表会先闪一下「已停止」再跳回「活跃」。
     const atStart = overridesOf({ s1: 'running' });
@@ -91,15 +91,32 @@ describe('pruneStaleRunStateOverrides', () => {
       activeStreamSessionId: 's1',
     });
     expect(atStart.get('s1')).toBe('running');
+  });
 
-    // 反方向同理：本端刚 publish 了 idle，服务端仍是 running。
-    const atEnd = overridesOf({ s1: 'idle' });
+  it('活跃流 + 本地 idle + 服务端 running ⇒ 剪掉（快照残留不得把会话钉成已停止）', () => {
+    // 缺陷现场：跨工作区切换会话后，另一个工作区里仍在跑的会话长期显示「已停止」，
+    // 且不会自愈。成因是「本端正在跑」曾是无条件豁免——而 `activeStreamSessionId`
+    // 来自 sessionStorage 快照、**没有 TTL**，切换 / 异常退出都可能残留，于是本地那条
+    // idle 永远剪不掉（第 ③ 条根本走不到），服务端的 running 被永久压住。
+    const overrides = overridesOf({ s1: 'idle' });
     pruneStaleRunStateOverrides({
       sessions: [row('s1', 'running')],
-      overrides: atEnd,
+      overrides,
       activeStreamSessionId: 's1',
     });
-    expect(atEnd.get('s1')).toBe('idle');
+
+    expect(overrides.has('s1')).toBe(false);
+  });
+
+  it('活跃流 + 本地 paused + 服务端 running ⇒ 仍保留（存活态之间不剪）', () => {
+    const overrides = overridesOf({ s1: 'paused' });
+    pruneStaleRunStateOverrides({
+      sessions: [row('s1', 'running')],
+      overrides,
+      activeStreamSessionId: 's1',
+    });
+
+    expect(overrides.get('s1')).toBe('paused');
   });
 
   it('活跃流的保护只覆盖该会话本身，别的会话照常剪除', () => {

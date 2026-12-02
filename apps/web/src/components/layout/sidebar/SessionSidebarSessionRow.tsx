@@ -6,6 +6,10 @@ import {
   isSourceManagedSessionMetadata,
 } from '../../../utils/session/session-metadata.js';
 import type { WorkspaceSessionTreeNode } from '../../../utils/session/session-grouping.js';
+import {
+  formatSessionBusyLabel,
+  isSessionBusyState,
+} from '../../../utils/session/session-state-label.js';
 import { useUIStateStore } from '../../../stores/ui/uiState.js';
 import { InlineEditor } from '@openAwork/shared-ui';
 import { highlightMatch } from './highlight-match.js';
@@ -209,9 +213,25 @@ export function SessionSidebarSessionRow({
           }}
         />
       )}
+      {session.state_status === 'idle' && session.last_turn_status === 'error' && (
+        <span
+          aria-label="上次运行失败"
+          title="上次运行失败"
+          style={{
+            position: 'absolute',
+            bottom: -1,
+            right: -1,
+            width: 7,
+            height: 7,
+            borderRadius: '50%',
+            background: 'var(--danger)',
+            boxShadow: '0 0 5px var(--danger)',
+          }}
+        />
+      )}
       {session.state_status === 'paused' && (
         <span
-          aria-label="已暂停"
+          aria-label="等待处理"
           style={{
             position: 'absolute',
             bottom: -1,
@@ -303,6 +323,8 @@ export function SessionSidebarSessionRow({
         title={session.title ?? '未命名'}
         density="compact"
         timeValue={session.updated_at}
+        running={isSessionBusyState(session.state_status)}
+        stateLabel={formatSessionBusyLabel(session.state_status)}
         active={isActive}
         hovered={isHovered}
         icon={iconNode}
@@ -322,7 +344,11 @@ export function SessionSidebarSessionRow({
         onHoverChange={onHoveredSessionChange}
         onPreload={preloadChatRoute}
         onPointerPositionChange={onPointerPositionChange}
-        dataState={session.state_status ?? 'idle'}
+        dataState={
+          session.state_status === 'idle' && session.last_turn_status === 'error'
+            ? 'error'
+            : (session.state_status ?? 'idle')
+        }
         renaming={isRenaming}
         renameValue={renameValue}
         onRenameChange={setRenameValue}

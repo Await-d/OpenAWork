@@ -8,6 +8,7 @@ import {
 } from '@openAwork/web-client';
 import { useAuthStore } from '../../stores/auth/auth.js';
 import { useUIStateStore } from '../../stores/ui/uiState.js';
+import { shouldSendSessionSshIdentity } from '../../utils/file/preview-read-identity.js';
 import { hasTeamWorkspace } from '../../utils/session/session-metadata.js';
 
 export interface FileTreeNode {
@@ -274,19 +275,20 @@ export function useWorkspace(sessionId: string | null) {
   /**
    * 是否把「当前会话的 SSH 身份」下发给工作区读取端点。
    *
-   * 只有当会话确实绑了 SSH、且当前浏览根不是本地工作区时才下发。反例
-   * （2026-11-27 排障包）：会话绑了 SSH，但侧栏展示的是本地工作区，
-   * `fetchFile` / `fetchTree` 仍无条件带 `sessionId` → 网关按远端解析 → 把本地
-   * 绝对路径当远端路径去开 SFTP（远端 `baseDir === '/'` 时还能通过根校验），
-   * 于是同一个连接上 40+ 次 `/workspace/file` 500。
+   * 判据**不在本文件里实现**：唯一实现在
+   * `utils/file/preview-read-identity.ts` 的 `shouldSendSessionSshIdentity`，
+   * 预览 / 文件树那条路与本 hook 共用同一个函数。两处各写一套就会分叉——
+   * 2026-11-28 排障包里的「同一文件一条 404、一条 501」正是分叉的现场。
    *
-   * 判据刻意保守：`resolvedWorkingDirectory` 为空时（会话刚打开、store 尚未水合）
-   * 照常下发。SSH 会话在这个窗口里丢掉身份会读到**网关本机的同名文件**，
-   * 那是比「多一次明确报错」严重得多的数据正确性问题。
+   * 语义（见该函数注释）：只有「会话确实绑了 SSH」或「连边界根都不知道」时
+   * 才下发。后者是保守兜底——`resolvedWorkingDirectory` 为空时（会话刚打开、
+   * store 尚未水合）照常下发，SSH 会话在这个窗口里丢掉身份会读到**网关本机的
+   * 同名文件**，那是比「多一次明确报错」严重得多的数据正确性问题。
    */
-  const sendsSessionSshIdentity = !(
-    resolvedSshConnectionId === null && resolvedWorkingDirectory !== null
-  );
+  const sendsSessionSshIdentity = shouldSendSessionSshIdentity({
+    sshConnectionId: resolvedSshConnectionId,
+    workspaceRoot: resolvedWorkingDirectory,
+  });
 
   // 严格匹配当前会话：切会话瞬间旧会话的默认工作区立即失效（不闪旧目录）。
   const fallbackWorkspacePath =

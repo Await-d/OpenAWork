@@ -5,7 +5,7 @@ import type {
   RunEvent,
   WorkflowRuntimeState,
 } from '@openAwork/shared';
-import { formatToolOutputTruncationMarker } from '@openAwork/shared';
+import { formatToolOutputTruncationMarker, SLIM_STRING_MAX_CHARS } from '@openAwork/shared';
 import type { SessionTodo } from '../tools/todo-tools.js';
 import { buildWorkflowRuntimeState } from '../session/workflow-runtime-state.js';
 
@@ -19,8 +19,13 @@ import { buildWorkflowRuntimeState } from '../session/workflow-runtime-state.js'
  *
  * 放宽到 8000 后，绝大多数单文件改动都能拿到完整前后文；真正超大的文件
  * 仍由 `OUTPUT_HARD_CAP_BYTES`（64KB）兜住，不会无界增长。
+ *
+ * **常量来源是 `@openAwork/shared` 的 `SLIM_STRING_MAX_CHARS`**：`traceFileDiffs`
+ * 在**落库前**就按同一个预算裁 `fileDiffs[].before` / `after`，两处必须是同一个
+ * 数字，否则会出现「库里存了 15MB、出口只发 8KB」的死重量（实测正是如此：
+ * 库里 `fileDiffs` 合计 900 MiB，全部超出部分都传不出去）。
  */
-const SLIM_STRING_MAX = 8000;
+const SLIM_STRING_MAX = SLIM_STRING_MAX_CHARS;
 const SLIM_INPUT_MAX = 2000;
 const SLIM_DIFF_MAX = 3000;
 
@@ -311,6 +316,34 @@ function slimOutputValue(output: unknown): unknown {
   return applyOutputByteLimit(slimmed, OUTPUT_HARD_CAP_BYTES);
 }
 
+/**
+ * 变更清单（`modified_files_summary`）只发元数据。
+ *
+ * `files[].before` / `after` 是**整文件全文**：实测单条 15.31 MiB / 401 个文件
+ * （库里该类 part 合计 232 MiB）。而所有消费方都只读元数据——
+ * `ModifiedFilesSummaryCard` 渲染 `file` / `status` / `additions` / `deletions`
+ * （且最多 6 条）、`affected-changes.ts` 按 `file` / `clientRequestId` 反查请求键、
+ * 模型侧只读 `title` + `summary`。完整内容另有通道：
+ * `GET /sessions/:id/file-changes?includeText=true`（读 `session_file_diffs` + 备份）。
+ *
+ * **这条分支此前完全缺失**：`slimContentItem` 只处理 `tool_result` / `tool_call`，
+ * 其余类型原样返回，于是 15 MB 的 summary 一路不裁直达客户端——解析成对象约
+ * 22 MiB，再序列化成 `content` 字符串（含中文时 UTF-16 每字符 2 字节）约 25 MiB。
+ * 客户端 `sessionViewCache` 又会同时持有 4 个会话，切几个活跃会话就能把标签页
+ * 压到 1.5 GB（现场反馈）。写入侧 `buildModifiedFilesSummaryContent` 已不再产全文，
+ * 但**历史数据仍是旧形态**，所以出口这一刀是必需的（否则必须清库才生效）。
+ *
+ * 逐项浅拷贝：库里同一批 `files` 对象可能被其它路径共享，就地置空会污染。
+ */
+function slimModifiedFilesSummary(
+  item: Extract<MessageContent, { type: 'modified_files_summary' }>,
+): MessageContent {
+  return {
+    ...item,
+    files: item.files.map((file) => ({ ...file, before: '', after: '' })),
+  };
+}
+
 function slimContentItem(item: MessageContent): MessageContent {
   if (item.type === 'tool_result') {
     const slimmedOutput = slimOutputValue(item.output);
@@ -328,6 +361,9 @@ function slimContentItem(item: MessageContent): MessageContent {
   }
   if (item.type === 'tool_call') {
     return { ...item, input: slimToolCallInput(item.input) };
+  }
+  if (item.type === 'modified_files_summary') {
+    return slimModifiedFilesSummary(item);
   }
   return item;
 }
@@ -387,6 +423,14 @@ export interface PublicSessionResponse extends SessionResponseLike {
   runEvents: RunEvent[];
   todos: SessionTodo[];
   workflowRuntime: WorkflowRuntimeState;
+  /**
+   * 会话内消息总条数（`message_v2` 行数）。
+   *
+   * 只给 `/recovery` 的**子会话预览**用：调用方传 `childTurnLimit=0` 时不回
+   * `messages`，UI 仍要显示「N 条消息」，不能靠 `messages.length`（那时恒为 0）。
+   * 主会话不写该字段（它的 `messages` 总是随请求返回）。
+   */
+  messageCount?: number;
 }
 
 export const MAX_IMPORTED_MESSAGES = 500;

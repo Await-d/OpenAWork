@@ -16,15 +16,24 @@
 
 import {
   createNotificationEventsConnection,
+  type ComposerQueueChangedFrame,
   type NotificationChangedEvent,
   type NotificationEventsConnection,
   type NotificationEventsSnapshot,
+  type NotificationEventsStatus,
 } from '@openAwork/web-client';
 import { publishSessionRunState } from '../utils/session/session-list-events.js';
 
 export interface NotificationEventsSubscription {
   /** 落库事件（脏标记）。红点用事件里的权威值即时更新，列表由订阅方拉一次 HTTP。 */
   onChange?(event: NotificationChangedEvent): void;
+  /**
+   * 待发队列脏标记。
+   *
+   * 订阅方必须**自己按 `sessionId` 过滤**：这条通道是 user 级的，同一用户可能同时开着
+   * 多个会话页，别的会话的队列变更与当前页无关。
+   */
+  onComposerQueueChanged?(event: ComposerQueueChangedFrame): void;
   /** 握手 / 每次重连成功后由服务端下发的全量快照。 */
   onSnapshot?(snapshot: NotificationEventsSnapshot): void;
 }
@@ -34,6 +43,66 @@ let connection: NotificationEventsConnection | null = null;
 let refCount = 0;
 let snapshotRequestScheduled = false;
 const subscribers = new Set<NotificationEventsSubscription>();
+
+/**
+ * 当前通道连接状态。
+ *
+ * 它只有一个消费方：空闲期运行态探测的节拍选择（`use-session-recovery-polling`）。
+ * `session.state.changed` 是唯一能亚秒级告知「别的端起了一轮」的通道，一旦它断了，
+ * 探测就必须从 15s 加密到 3s —— 否则跨机器 / 代理环境下（WS 更容易断）会退化成
+ * 「另一端早就动了，这一端要等很久才跟上」。
+ */
+let connectionStatus: NotificationEventsStatus = 'closed';
+const statusSubscribers = new Set<(status: NotificationEventsStatus) => void>();
+
+/**
+ * 本通道知道「当前是 busy 状态」的会话（`running` / `paused`），带时间戳。
+ *
+ * 为什么需要它：`sync` 快照**只下发 non-idle**（`idle` 是客户端初值，下发会让快照膨胀），
+ * 因此「快照里没有这个会话」同时可能是「它已变 idle」与「它本来就 idle」。断线期间
+ * 跑完的会话不会重发 `idle` 事件（总线不重放），只靠 15s 列表刷新剪除——中间那段
+ * 时间侧栏会一直显示「进行中」，用户会以为它还在跑。
+ *
+ * 收口方式：把「本地记着 non-idle」且「快照里没出现」的会话发一次 `idle`。这是
+ * **单向收敛**（只用于消除残留），不会凭空把会话变忙。
+ */
+const knownRunStates = new Map<string, { at: number; state: 'paused' | 'running' }>();
+
+/**
+ * 收敛宽限。
+ *
+ * 本端刚发起一轮时，服务端可能还没把 `running` 落库，而握手快照恰好在这时到达——
+ * 直接收敛会把这个刚起的会话判成 idle，attach 准入随之失效（丢流）。5s 足够覆盖
+ * 「客户端发请求 → 网关写 state_status」这段；超过还不出现的，才认为确实已结束。
+ */
+const SNAPSHOT_RECONCILE_GRACE_MS = 5_000;
+
+/** 读取当前连接状态。尚未建连时为 `closed`。 */
+export function getNotificationEventsStatus(): NotificationEventsStatus {
+  return connectionStatus;
+}
+
+/** 订阅连接状态变化（立即不会回放当前值，调用方自行初始化）。 */
+export function subscribeNotificationEventsStatus(
+  listener: (status: NotificationEventsStatus) => void,
+): () => void {
+  statusSubscribers.add(listener);
+  return () => {
+    statusSubscribers.delete(listener);
+  };
+}
+
+function setConnectionStatus(next: NotificationEventsStatus): void {
+  if (connectionStatus === next) return;
+  connectionStatus = next;
+  for (const listener of [...statusSubscribers]) {
+    try {
+      listener(next);
+    } catch (error) {
+      console.error('[notification-events] 状态订阅回调抛出异常，已隔离', error);
+    }
+  }
+}
 
 /** 单个订阅者抛错不得影响其他订阅者，更不得让 socket 生命周期失控。 */
 function dispatch(action: (subscription: NotificationEventsSubscription) => void): void {
@@ -50,6 +119,8 @@ function teardown(): void {
   connection?.close();
   connection = null;
   activeKey = '';
+  knownRunStates.clear();
+  setConnectionStatus('closed');
 }
 
 function ensureConnection(gatewayUrl: string, token: string): void {
@@ -67,7 +138,48 @@ function ensureConnection(gatewayUrl: string, token: string): void {
       onChange: (event) => {
         dispatch((subscription) => subscription.onChange?.(event));
       },
+      /**
+       * 待发队列变化（另一个端排队 / 移出 / 回填附件 / 认领了发送权）。
+       *
+       * 这里只做转发、不做任何判断：过滤（按 `sessionId`）与去抖（一次发送会连发
+       * enqueue→claim→remove 三帧）属于消费方语义，放在这里会让「谁该重读」变成隐式
+       * 约定——多个消费方（chat / team / 侧栏）将来可能各有各的口径。
+       */
+      onComposerQueueChanged: (event) => {
+        dispatch((subscription) => subscription.onComposerQueueChanged?.(event));
+      },
       onSnapshot: (snapshot) => {
+        /**
+         * 快照里的会话运行态必须**先于**订阅者应用。
+         *
+         * 这是「握手即对齐」的那一步：`session.state.changed` 不重放，WS 断线窗口内
+         * 的起轮事件不会补发，而快照是每次重连都会拿到的最新真相。不在这里铺下去，
+         * 客户端就只能等 15s 的空闲探测 —— 跨机器访问时那就是用户感知到的全部延迟。
+         *
+         * 只铺 `running` / `paused`（网关只发这两档）。
+         */
+        const snapshotIds = new Set(snapshot.sessionStates.map((entry) => entry.sessionId));
+        for (const entry of snapshot.sessionStates) {
+          if (entry.stateStatus !== 'idle') {
+            knownRunStates.set(entry.sessionId, { at: Date.now(), state: entry.stateStatus });
+          }
+          publishSessionRunState(entry.sessionId, entry.stateStatus);
+        }
+        /**
+         * 差集收敛：本地记着 busy、但快照里没有 → 它已经结束了。
+         *
+         * 必须带宽限（见 `SNAPSHOT_RECONCILE_GRACE_MS`）：没有宽限时，本端刚起流、
+         * 服务端还没落库、快照恰好到达这三件事撞在一起，会把刚起的会话判成 idle。
+         * 快照里**没出现的会话不主动写成 `idle`** 仍是主规则——这里只处理
+         * 「本地本来就知道它是 busy」那一小撮，属于对主规则的补口，不是推翻。
+         */
+        const now = Date.now();
+        for (const [sessionId, known] of [...knownRunStates]) {
+          if (snapshotIds.has(sessionId)) continue;
+          if (now - known.at < SNAPSHOT_RECONCILE_GRACE_MS) continue;
+          knownRunStates.delete(sessionId);
+          publishSessionRunState(sessionId, 'idle');
+        }
         dispatch((subscription) => subscription.onSnapshot?.(snapshot));
       },
       /**
@@ -82,9 +194,20 @@ function ensureConnection(gatewayUrl: string, token: string): void {
        * `applyRunStateOverrideToSession` 只改那一行（不重放整张表）。
        */
       onSessionStateChanged: (event) => {
-        publishSessionRunState(event.sessionId, event.stateStatus);
+        if (event.stateStatus === 'idle') {
+          knownRunStates.delete(event.sessionId);
+        } else {
+          knownRunStates.set(event.sessionId, { at: Date.now(), state: event.stateStatus });
+        }
+        // `lastTurnStatus` 必须一起透传：列表的失败标识判据是
+        // 「`state_status === 'idle'` 且 `last_turn_status === 'error'`」。只推状态时，
+        // 用户重试成功、收尾回落 idle 的那一刻本地仍是旧 `error`，红点会闪回来。
+        // `undefined`（旧网关 / 快照）与 `null`（明确无终态）的区别由 `publishSessionRunState`
+        // 保留，这里原样转发，不做归一。
+        publishSessionRunState(event.sessionId, event.stateStatus, event.lastTurnStatus);
       },
       onStatusChange: (status) => {
+        setConnectionStatus(status);
         // 这条通道没有定时轮询兜底，连不上就等于「铃铛不再实时」。必须留痕，
         // 否则「通知不更新」会退化成无从排查的静默失效。
         if (status === 'reconnecting') {

@@ -21,6 +21,7 @@ import { useAuthStore } from '../../stores/auth/auth.js';
 import { useUIStateStore } from '../../stores/ui/uiState.js';
 import {
   publishSessionCreated,
+  publishSessionRunState,
   refreshSessionListsNow,
   requestSessionListRefresh,
 } from '../../utils/session/session-list-events.js';
@@ -29,7 +30,13 @@ const sessionsClientMocks = vi.hoisted(() => ({
   create: vi.fn(async () => ({ id: 'created-session' })),
   // 显式标注返回值类型，否则 vi.fn(async () => []) 会被推断成 never[]，
   // 后续 mockResolvedValueOnce([...]) 无法传入真实会话对象。
-  list: vi.fn(async (): Promise<unknown[]> => []),
+  list: vi.fn(async (..._args: unknown[]): Promise<unknown[]> => []),
+  // 分页入口：默认委托给 `list`，既有用例仍可用 `list.mockResolvedValueOnce` 控制返回；
+  // 需要验证「加载更多」的用例再单独 mockResolvedValueOnce 覆盖。
+  listPage: vi.fn(async (token: string, options?: unknown) => ({
+    sessions: (await sessionsClientMocks.list(token, options)) as unknown[],
+    nextCursor: null as string | null,
+  })),
   // 删除返回 `deletedSessionIds`（含级联删除出的关联会话），走真实响应形状。
   delete: vi.fn(async (_token: string, sessionId: string): Promise<unknown> => ({
     deletedSessionIds: [sessionId],
@@ -43,6 +50,7 @@ vi.mock('@openAwork/web-client', async (importOriginal) => {
     createSessionsClient: () => ({
       create: sessionsClientMocks.create,
       list: sessionsClientMocks.list,
+      listPage: sessionsClientMocks.listPage,
       delete: sessionsClientMocks.delete,
     }),
   };
@@ -84,6 +92,7 @@ beforeEach(() => {
   capturedNavigate = null;
   sessionsClientMocks.create.mockClear();
   sessionsClientMocks.list.mockClear();
+  sessionsClientMocks.listPage.mockClear();
   sessionsClientMocks.delete.mockClear();
   useAuthStore.setState({ accessToken: 'test-token', gatewayUrl: 'http://localhost:3000' });
   useUIStateStore.setState({
@@ -663,6 +672,154 @@ describe('useSessions — 并发同参请求合并(在途单飞)', () => {
  * 「发出首条消息后侧栏里没有这个会话，要等几秒」。这两条用例分别锁住
  * 「本地即时插入」与「刷新不得复用过期的在途请求」。
  */
+describe('useSessions — 加载更早的会话（游标分页）', () => {
+  function sessionRow(id: string) {
+    return { id, title: id, updated_at: '2026-01-02T00:00:00.000Z' };
+  }
+
+  it('loadMoreSessions 按游标追加第二页，并把游标置空', async () => {
+    sessionsClientMocks.listPage
+      .mockResolvedValueOnce({ sessions: [sessionRow('session-new')], nextCursor: 'cursor-1' })
+      .mockResolvedValueOnce({ sessions: [sessionRow('session-old')], nextCursor: null });
+
+    const { result } = renderUseSessions();
+    await waitFor(() => expect(result.current.sessions).toHaveLength(1));
+    expect(result.current.hasMoreSessions).toBe(true);
+
+    await act(async () => {
+      await result.current.loadMoreSessions();
+    });
+
+    // 追加而不是替换：第一页那条必须还在
+    expect(result.current.sessions.map((session) => session.id)).toEqual([
+      'session-new',
+      'session-old',
+    ]);
+    expect(result.current.hasMoreSessions).toBe(false);
+    expect(sessionsClientMocks.listPage).toHaveBeenLastCalledWith(
+      'test-token',
+      expect.objectContaining({ cursor: 'cursor-1' }),
+    );
+  });
+
+  it('续页返回空页视为到底（不留下永远点不出结果的入口）', async () => {
+    sessionsClientMocks.listPage
+      .mockResolvedValueOnce({ sessions: [sessionRow('session-new')], nextCursor: 'cursor-1' })
+      .mockResolvedValueOnce({ sessions: [], nextCursor: 'cursor-2' });
+
+    const { result } = renderUseSessions();
+    await waitFor(() => expect(result.current.sessions).toHaveLength(1));
+
+    await act(async () => {
+      await result.current.loadMoreSessions();
+    });
+
+    expect(result.current.sessions.map((session) => session.id)).toEqual(['session-new']);
+    expect(result.current.hasMoreSessions).toBe(false);
+  });
+
+  it('没有游标时 loadMoreSessions 不发请求', async () => {
+    sessionsClientMocks.listPage.mockResolvedValueOnce({
+      sessions: [sessionRow('session-new')],
+      nextCursor: null,
+    });
+
+    const { result } = renderUseSessions();
+    await waitFor(() => expect(result.current.sessions).toHaveLength(1));
+    sessionsClientMocks.listPage.mockClear();
+
+    await act(async () => {
+      await result.current.loadMoreSessions();
+    });
+
+    expect(sessionsClientMocks.listPage).not.toHaveBeenCalled();
+  });
+});
+
+describe('useSessions — 上一轮失败标识的生命周期', () => {
+  function failedRow(id: string) {
+    return {
+      id,
+      title: id,
+      updated_at: '2026-01-02T00:00:00.000Z',
+      last_turn_status: 'error' as const,
+    };
+  }
+
+  it('反复刷新列表不会清掉标识（不存在「看过即已处理」）', async () => {
+    // 两拍都显式给 Once：beforeEach 只 mockClear 不清实现，持久 mockResolvedValue
+    // 会泄漏到后续用例（把它们期望的「挂起请求」变成立即返回）。
+    sessionsClientMocks.listPage.mockResolvedValueOnce({
+      sessions: [failedRow('s1')],
+      nextCursor: null,
+    });
+    sessionsClientMocks.listPage.mockResolvedValueOnce({
+      sessions: [failedRow('s1')],
+      nextCursor: null,
+    });
+
+    const { result } = renderUseSessions();
+    await waitFor(() => expect(result.current.sessions).toHaveLength(1));
+    expect(result.current.sessions[0]?.last_turn_status).toBe('error');
+
+    // 用户打开会话 / 兜底轮询都会触发刷新：标识必须原样保留，直到真的重跑一轮。
+    act(() => {
+      refreshSessionListsNow();
+    });
+    await waitFor(() => expect(sessionsClientMocks.listPage).toHaveBeenCalledTimes(2));
+    expect(result.current.sessions[0]?.last_turn_status).toBe('error');
+  });
+
+  it('运行态事件带 null 时即时清掉标识（重试起流）', async () => {
+    sessionsClientMocks.listPage.mockResolvedValueOnce({
+      sessions: [failedRow('s1')],
+      nextCursor: null,
+    });
+
+    const { result } = renderUseSessions();
+    await waitFor(() => expect(result.current.sessions[0]?.last_turn_status).toBe('error'));
+
+    await act(async () => {
+      publishSessionRunState('s1', 'running', null);
+    });
+    expect(result.current.sessions[0]?.last_turn_status).toBeNull();
+  });
+
+  it('事件未携带 lastTurnStatus 时保留本地标识', async () => {
+    sessionsClientMocks.listPage.mockResolvedValueOnce({
+      sessions: [failedRow('s1')],
+      nextCursor: null,
+    });
+
+    const { result } = renderUseSessions();
+    await waitFor(() => expect(result.current.sessions[0]?.last_turn_status).toBe('error'));
+
+    // 只带状态（快照 / 旧网关）：不得把 error 静默抹成 null。
+    await act(async () => {
+      publishSessionRunState('s1', 'idle');
+    });
+    expect(result.current.sessions[0]?.last_turn_status).toBe('error');
+  });
+
+  it('只同步事件指向的那一条，其它会话的标识不受影响', async () => {
+    sessionsClientMocks.listPage.mockResolvedValueOnce({
+      sessions: [failedRow('s1'), failedRow('s2')],
+      nextCursor: null,
+    });
+
+    const { result } = renderUseSessions();
+    await waitFor(() => expect(result.current.sessions).toHaveLength(2));
+
+    await act(async () => {
+      publishSessionRunState('s1', 'idle', null);
+    });
+
+    const byId = new Map(result.current.sessions.map((session) => [session.id, session]));
+    expect(byId.get('s1')?.last_turn_status).toBeNull();
+    expect(byId.get('s2')?.last_turn_status).toBe('error');
+  });
+});
+
 describe('useSessions — 新建会话的列表可见性', () => {
   it('创建通告到达即插入列表顶部，不等 /sessions 回包', async () => {
     sessionsClientMocks.list.mockResolvedValue([

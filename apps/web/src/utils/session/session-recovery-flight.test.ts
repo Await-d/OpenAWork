@@ -18,6 +18,8 @@ const BASE = {
   token: 'token-1',
   sessionId: 's1',
   messageLimit: 10,
+  // chat / Layout 侧固定「子会话只要元数据」，见 SESSION_RECOVERY_CHILD_TURN_LIMIT。
+  childTurnLimit: 0,
 };
 
 describe('fetchSessionRecoveryOnce', () => {

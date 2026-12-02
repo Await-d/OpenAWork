@@ -15,6 +15,18 @@
 }
 
 /*
+ * 手机档把行高抬到 40px：紧凑密度下（padding 2px + 标题 15px + meta 14px）
+ * 一行只有约 33px，手指点选会话时很容易点到相邻行。
+ * 只在 ≤640px 生效，桌面维持原有的紧凑密度。
+ */
+@media (max-width: 640px) {
+  .base-session-row {
+    justify-content: center;
+    min-height: 40px;
+  }
+}
+
+/*
  * 置顶标识：标题前的小图钉。
  * 置顶会话在组内的位置会随排序变化，光靠「排在前面」无法判断，所以必须常驻可见。
  * 图钉只占 11px 且用强调色，不额外占用行内交互区域。
@@ -130,4 +142,28 @@
   .session-subagent-toggle svg {
     transition: none !important;
   }
+}
+
+/*
+ * 上一轮失败：左侧 2px 红条。
+ *
+ * 失败与运行态**正交**（`state_status` 可能已是 idle），所以这里只在与其它状态互斥时
+ * 生效——chat 行传的 `data-session-state` 在失败且已停下时是 `error`，运行中 / 暂停
+ * 时仍是 `running` / `paused`，不会同时命中。刻意只做一条细边而不是整行红底：
+ * 侧栏很密，整行着色会让「失败」比「正在跑」还抢眼。
+ */
+.base-session-row[data-session-state='error'] {
+  position: relative;
+}
+
+.base-session-row[data-session-state='error']::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 3px;
+  bottom: 3px;
+  width: 2px;
+  border-radius: 2px;
+  background: var(--danger);
+  opacity: 0.72;
 }
