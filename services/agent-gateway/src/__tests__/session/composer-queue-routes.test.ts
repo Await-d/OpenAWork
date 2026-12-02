@@ -11,7 +11,7 @@ import Fastify, { type FastifyInstance } from 'fastify';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   clearInFlightStreamRequest,
   registerInFlightStreamRequest,
@@ -22,7 +22,26 @@ import type * as ErrorHandlerModule from '../../infra/error-handler.js';
 import type * as RequestWorkflowModule from '../../runtime/request-workflow.js';
 import type { ComposerQueueItem } from '../../session/composer-queue-store.js';
 import type * as ComposerQueueRoutesModule from '../../routes/session-composer-queue.js';
+import type * as ComposerQueueAutoRunModule from '../../session/composer-queue-auto-run.js';
 import { getGatewayArtifactManager } from '../../infra/artifact-manager.js';
+
+/**
+ * 把 drain 隔离成可断言的替身。
+ *
+ * 入队路由现在会「入队即唤醒」（`scheduleComposerQueueAutoRun`）——它在下游会真的
+ * claim + 出队 + 起轮，把本文件后续断言要读的条目消费掉，于是「入队后可列出」这类
+ * 纯 HTTP 契约用例会读到空队列。路由层的职责只是「落库后唤醒一次」，是否真的发出由
+ * `composer-queue-auto-run` 自己的用例负责，因此这里只观测调用、不执行副作用。
+ *
+ * 用 `importOriginal` 做**部分** mock：同一模块的 `syncComposerQueueBlockedNotification`
+ * 仍要真实执行（清空 / 移出条目后重算阻塞提醒）。
+ */
+const autoRunMocks = vi.hoisted(() => ({ schedule: vi.fn() }));
+
+vi.mock('../../session/composer-queue-auto-run.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof ComposerQueueAutoRunModule>();
+  return { ...actual, scheduleComposerQueueAutoRun: autoRunMocks.schedule };
+});
 
 process.env['DATABASE_URL'] = ':memory:';
 process.env['OPENAWORK_APP_VERSION'] = '0.0.0-test';
@@ -98,6 +117,7 @@ beforeEach(async () => {
     OTHER_SESSION_ID,
     USER_ID,
   ]);
+  autoRunMocks.schedule.mockClear();
 });
 
 afterAll(async () => {
@@ -133,6 +153,9 @@ describe('POST /sessions/:sessionId/composer-queue', () => {
     const body = listed.json<QueueListBody>();
     expect(body.ok).toBe(true);
     expect(body.items.map((item) => item.text)).toEqual(['第一条', '第二条']);
+    // 入队即唤醒：落库之后必须尝试消费一次，否则「收尾后才落库」的条目会永远
+    // 等不到触发源（用户切走后要重新进入会话才会发出）。
+    expect(autoRunMocks.schedule).toHaveBeenCalledWith({ sessionId: SESSION_ID, userId: USER_ID });
   });
 
   it('同一 itemId 重复入队返回 created=false 且不产生第二条', async () => {

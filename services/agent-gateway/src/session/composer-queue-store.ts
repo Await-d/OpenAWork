@@ -166,6 +166,38 @@ export function listComposerQueueItems(input: {
 }
 
 /**
+ * 列出「仍有待发条目」的会话（服务端兜底扫描用）。
+ *
+ * 只回 `session_id` / `user_id` 两列，**刻意不读条目内容**：调用方（空闲兜底扫描）
+ * 的用途是「找出还挂着队列的会话，逐个唤醒消费」，把整行正文拉出来只会在长队列上
+ * 白读一遍文本与附件 JSON。
+ *
+ * 三条口径：
+ * - `GROUP BY session_id, user_id`：同一会话排了 N 条只返回一行（否则扫描预算会被
+ *   一个会话吃光）；
+ * - 排序取 `MIN(enqueued_at)`：**等得最久的那条排在前面**，扫描预算不足时先覆盖
+ *   最可能被用户认为「卡住了」的会话；
+ * - `limit` 收敛到 `[1, 500]`：调用方传 0 / 负数不应该变成「全表扫」，
+ *   传超大值也不应该让一次扫描拖住事件循环（`bun:sqlite` 是同步 API）。
+ */
+export function listComposerQueueScopes(input: { limit: number }): Array<{
+  sessionId: string;
+  userId: string;
+}> {
+  const rawLimit = Number.isFinite(input.limit) ? Math.trunc(input.limit) : 1;
+  const limit = Math.min(500, Math.max(1, rawLimit));
+  const rows = sqliteAll<{ session_id: string; user_id: string }>(
+    `SELECT session_id, user_id
+       FROM session_composer_queue
+      GROUP BY session_id, user_id
+      ORDER BY MIN(enqueued_at) ASC, session_id ASC
+      LIMIT ?`,
+    [limit],
+  );
+  return rows.map((row) => ({ sessionId: row.session_id, userId: row.user_id }));
+}
+
+/**
  * 入队一条待发消息（幂等）。
  *
  * `itemId` 由客户端生成并作为唯一主键：重复提交同一条不会重复入库，调用方可

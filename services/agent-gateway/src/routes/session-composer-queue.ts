@@ -18,6 +18,16 @@
  * 条目离开队列（移出 / 清空）时会**联动回收附件跨端副本**：上传的副本只为「换端
  * 仍能取回附件」而存在，条目没了就无消费者。回收细节与已知边界见
  * `session/composer-queue-artifact-purge.ts`。
+ *
+ * **跨端可见性**：每条**写**路由在成功提交后都会 `publishComposerQueueChanged`
+ * （`session/composer-queue-events-bus.ts`），由 `/notification-events` 那条既有的 WS
+ * 以 `composer_queue.changed` 帧下发。**漏一个发布点就是一次静默的跨端不同步**——
+ * 另一台设备的面板会停在旧队列上，而且没有任何报错可循。因此：
+ *   - 只发布「脏标记」（sessionId + reason），不带队列内容；客户端收到后走既有
+ *     `GET /sessions/:id/composer-queue` 重新读全量，服务端仍是唯一真相源。
+ *   - **只在提交成功后发布**：404 / 校验失败 / 未真正改动（`removed=false`、
+ *     `claimed=false`）一律不发，否则客户端会被无变化的脏标记推着反复拉取。
+ *   - GET（读）不发布：读不改变任何状态。
  */
 
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
@@ -29,6 +39,10 @@ import { ApiError } from '../infra/error-response.js';
 import { parseBody, parseParams } from '../infra/parse-request.js';
 import { startRequestWorkflow } from '../runtime/request-workflow.js';
 import { purgeComposerQueueAttachments } from '../session/composer-queue-artifact-purge.js';
+import {
+  publishComposerQueueChanged,
+  type ComposerQueueChangeReason,
+} from '../session/composer-queue-events-bus.js';
 import {
   scheduleComposerQueueAutoRun,
   syncComposerQueueBlockedNotification,
@@ -145,6 +159,26 @@ function assertSessionOwnership(sessionId: string, userId: string): void {
   }
 }
 
+/**
+ * 广播一次队列变化（纯脏标记）。
+ *
+ * 收敛到一个 helper 而不是各路由内联对象：`type` 字面量写错一处就是「客户端永远收不到
+ * 该路由的变化」，而 TypeScript 只能校验字面量类型、拦不住「忘了发」。
+ */
+function publishQueueChanged(input: {
+  reason: ComposerQueueChangeReason;
+  sessionId: string;
+  userId: string;
+}): void {
+  publishComposerQueueChanged({
+    reason: input.reason,
+    sessionId: input.sessionId,
+    timestamp: Date.now(),
+    type: 'composer_queue.changed',
+    userId: input.userId,
+  });
+}
+
 function toAttachmentPayload(attachments: ComposerQueueAttachment[]): unknown[] {
   return attachments.map((attachment) => ({ ...attachment }));
 }
@@ -207,6 +241,18 @@ export async function registerSessionComposerQueueRoutes(app: FastifyInstance): 
         text: body.text,
         userId: user.sub,
       });
+      // 幂等重入队（created=false）也照发：另一台设备可能正因「缺这条」而显示不一致，
+      // 而重复的脏标记只会换来一次内容相同的全量读取，代价可忽略。
+      publishQueueChanged({ reason: 'enqueued', sessionId, userId: user.sub });
+      // **入队即唤醒**：落库与「该会话回合收尾的 drain」之间存在竞态——客户端在流式末尾
+      // 按 Enter 时，drain 已在 `finally` 里同步读过一次队列，这一遍 `POST` 若晚于它，
+      // 条目就落进「收尾已过、下一轮未起」的空档，此后没有任何触发源（用户此时往往已
+      // 切到别的会话，客户端 flush 也不再针对本会话），要等重新进入该会话才会发出。
+      // 会话仍在跑时 drain 内部会自行返回（交给那次收尾），所以这里只需跳过在飞请求，
+      // 免掉一次必然无效的读库。
+      if (!getAnyInFlightStreamRequestForSession({ sessionId, userId: user.sub })) {
+        scheduleComposerQueueAutoRun({ sessionId, userId: user.sub });
+      }
       step.succeed(undefined, { created: result.created });
       return reply.send({
         ok: true,
@@ -254,6 +300,9 @@ export async function registerSessionComposerQueueRoutes(app: FastifyInstance): 
       // 附件回填可能刚好解除了「附件没恢复」这类阻塞：立即重算一次提醒，不让红点
       // 拖到下一个回合收尾才灭。
       syncComposerQueueBlockedNotification({ sessionId, userId: user.sub });
+      // 404 分支已经 return，走到这里必然是「条目还在且已更新」——另一台设备此刻
+      // 才拿得到 `artifactId`，不发这条它就会一直停在「需重新选择附件」。
+      publishQueueChanged({ reason: 'attachments_bound', sessionId, userId: user.sub });
       step.succeed(undefined, { updated: true });
       return reply.send({ ok: true, updated: true, item: toItemPayload(item) });
     },
@@ -306,6 +355,12 @@ export async function registerSessionComposerQueueRoutes(app: FastifyInstance): 
         syncComposerQueueBlockedNotification({ sessionId, userId: user.sub });
       }
 
+      // 投递语义是**队列的可见状态**（面板上「排队」与「立刻发送」是两个不同的 chip），
+      // 别的端必须跟着改，否则它会显示一条「已标记立刻发送」但其实早已退回排队的条目。
+      // reason 复用 `enqueued`：脏标记的词表只表达「队列变了」，而改投递语义在语义上
+      // 就是「这条待发消息以新的投递意图重新排队」；为单一场景新增 reason 值只会让
+      // 客户端多一个永远走同一分支的判断。
+      publishQueueChanged({ reason: 'enqueued', sessionId, userId: user.sub });
       step.succeed(undefined, { deliveryMode: item.deliveryMode });
       return reply.send({ ok: true, item: toItemPayload(item) });
     },
@@ -335,6 +390,9 @@ export async function registerSessionComposerQueueRoutes(app: FastifyInstance): 
       // 下一个回合收尾才灭，而用户可能已经走了。
       if (removed) {
         syncComposerQueueBlockedNotification({ sessionId, userId: user.sub });
+        // 只有真的删掉了才发：`removed=false` 说明条目早已被别处消费（幂等语义），
+        // 此刻广播只会让各端白拉一次全量。
+        publishQueueChanged({ reason: 'removed', sessionId, userId: user.sub });
       }
       // 条目已不在（可能刚被本会话的另一个标签页消费掉）不算失败：
       // 删除是幂等语义，调用方拿到 ok:true 即可继续。
@@ -359,6 +417,7 @@ export async function registerSessionComposerQueueRoutes(app: FastifyInstance): 
       if (removedCount > 0) {
         purgeComposerQueueAttachments(existingItems.flatMap((item) => item.attachmentItems));
         syncComposerQueueBlockedNotification({ sessionId, userId: user.sub });
+        publishQueueChanged({ reason: 'cleared', sessionId, userId: user.sub });
       }
       step.succeed(undefined, { removedCount });
       return reply.send({ ok: true, removedCount });
@@ -404,6 +463,10 @@ export async function registerSessionComposerQueueRoutes(app: FastifyInstance): 
       const claims = results.map((result) =>
         result.claimed ? result : { ...result, reason: 'held_by_other' as const },
       );
+      // 一条都没认领到（全被别的端持有 / 会话在跑）不发布：队列没有任何变化。
+      if (claims.some((claim) => claim.claimed)) {
+        publishQueueChanged({ reason: 'claimed', sessionId, userId: user.sub });
+      }
       step.succeed(undefined, {
         count: claims.length,
         claimedCount: claims.filter((claim) => claim.claimed).length,
@@ -443,6 +506,11 @@ export async function registerSessionComposerQueueRoutes(app: FastifyInstance): 
         sessionId,
         userId: user.sub,
       });
+      // 被别端持有（claimed=false）不发布：条目状态没变，广播只会引发一次无意义的全量读。
+      // **租约语义不受影响**：广播是旁路通知，既不读也不写 `claimed_by` / `claimed_until`。
+      if (claimed) {
+        publishQueueChanged({ reason: 'claimed', sessionId, userId: user.sub });
+      }
       step.succeed(undefined, { claimed });
       return reply.send({ ok: true, claimed });
     },
@@ -468,6 +536,10 @@ export async function registerSessionComposerQueueRoutes(app: FastifyInstance): 
         sessionId,
         userId: user.sub,
       });
+      // 交还成功意味着「这条又能被别端接手了」，别端据此可以提前恢复自动发送。
+      if (released) {
+        publishQueueChanged({ reason: 'claimed', sessionId, userId: user.sub });
+      }
       step.succeed(undefined, { released });
       return reply.send({ ok: true, released });
     },

@@ -10,6 +10,11 @@
  *
  * 「消费成功后的清理」不在此列，原因见 `ComposerQueueBackend` 里的说明。
  *
+ * **跨端实时性**：本 hook 还订阅 `/notification-events` 上的 `composer_queue.changed`
+ * （网关写路由提交后推送的脏标记），按 `sessionId` 过滤 + 300ms 去抖后重读全量队列。
+ * 没有它，另一端排队的消息要「重进会话」才会出现——而队列本身在服务端，客户端并没有
+ * 第二条能感知它的通道。详见下方订阅 effect 的注释。
+ *
  * **附件跨端**：入队后附件会被上传到网关（磁盘型产物）作为跨端副本，artifactId 经
  * `updateQueuedAttachments` 回填条目；换端水合时本地 IndexedDB 缺 Blob，则凭它经
  * `downloadQueuedAttachments` 拉回二进制。两条路都走不通时条目才被标记
@@ -32,6 +37,7 @@ import {
   inferMimeTypeFromFileName,
   resolveFileMimeType,
 } from '../../../../components/conversation-runtime/attachments/attachment-upload.js';
+import { subscribeNotificationEvents } from '../../../../stores/notification-events.js';
 import { logger } from '../../../../utils/log/logger.js';
 import { resolveComposerQueueClientId } from './composer-queue-client-id.js';
 import type {
@@ -58,6 +64,19 @@ const COMPOSER_QUEUE_REMOTE_ATTACHMENT_TOTAL_MAX_BYTES = 64 * 1024 * 1024;
 const COMPOSER_QUEUE_REMOTE_ATTACHMENT_FILE_MAX_BYTES = 24 * 1024 * 1024;
 
 /**
+ * 跨端队列变更的去抖窗口。
+ *
+ * 为什么必须去抖：一次「发送」在队列上会连着产生**多帧**广播（enqueue → claim →
+ * remove），而每帧都会触发一次 `GET /sessions/:id/composer-queue` 全量读。逐帧拉会把
+ * 这个接口打成高频查询（一次发送三次往返），而中间态（刚入队、已被认领、已出队）对
+ * 用户毫无意义——反正 300ms 后读到的就是最终态。
+ *
+ * 300ms 是「人能感知的即时」与「能合并掉一轮突发」的交点：短于它合并不完，长于它
+ * 跨端操作开始显得拖沓（而超过 1s 用户会怀疑对面没生效、去手动刷新）。
+ */
+const COMPOSER_QUEUE_REMOTE_CHANGE_DEBOUNCE_MS = 300;
+
+/**
  * 一次请求的完整定位信息。
  *
  * `client` 一并带出来而非让调用方闭包捕获：`gatewayUrl` 为空时 client 是 null，
@@ -74,6 +93,14 @@ interface QueueTarget {
 
 export interface UseComposerQueueBackendOptions {
   gatewayUrl: string;
+  /**
+   * 跨端队列变更后重新拉到的全量队列。
+   *
+   * 队列的**宿主状态**不在本 hook 里（它由 composer 那一层持有），所以本 hook 只能把
+   * 「重读的结果」交给宿主去落地。不传时只是白读一次（不会报错）——但那样跨端可见性就
+   * 不生效，**新增队列持方时应当接上它**。
+   */
+  onRemoteQueueChanged?: (items: PersistedQueuedComposerMessage[]) => void;
   sessionId: string | null;
   token: string | null;
 }
@@ -204,7 +231,7 @@ async function uploadQueueAttachmentOnce(
 export function useComposerQueueBackend(
   options: UseComposerQueueBackendOptions,
 ): ComposerQueueBackend {
-  const { gatewayUrl, sessionId, token } = options;
+  const { gatewayUrl, onRemoteQueueChanged, sessionId, token } = options;
 
   const client = useMemo(
     () => (gatewayUrl.length > 0 ? createComposerQueueClient(gatewayUrl) : null),
@@ -228,6 +255,17 @@ export function useComposerQueueBackend(
   useEffect(() => {
     tokenRef.current = token;
   }, [token]);
+
+  /**
+   * 宿主提供的「跨端队列变更」回调。
+   *
+   * 用 ref 承载最新引用而不是进订阅 effect 的依赖：宿主每次渲染都可能传一个新的箭头
+   * 函数，进了依赖就会让订阅（以及待发定时器）每帧重建——那样去抖永远攒不满窗口。
+   */
+  const onRemoteQueueChangedRef = useRef(onRemoteQueueChanged);
+  useEffect(() => {
+    onRemoteQueueChangedRef.current = onRemoteQueueChanged;
+  }, [onRemoteQueueChanged]);
 
   const resolveTarget = useCallback((): QueueTarget | null => {
     const activeSessionId = sessionIdRef.current;
@@ -262,6 +300,65 @@ export function useComposerQueueBackend(
     },
     [resolveTarget],
   );
+
+  /**
+   * 跨端队列同步：订阅 `/notification-events` 上的 `composer_queue.changed`。
+   *
+   * 为什么订阅而不是自己轮询：队列落在服务端，而客户端过去只有「进入会话时水合」这一条
+   * 读取路径——A 端排队一条消息，B 端（同一会话、已打开）看不到它，直到重进会话才刷新；
+   * A 端移出，B 端面板仍挂着。复用既有的通知 WS 是硬约束：每页面已经常驻 2 条长连接，
+   * 而 HTTP/1.1 下浏览器对同一 origin 只给 6 条，再开一条会加速撞上限（EventSource 排队
+   * 时还永不 `onopen`，表现为无限退避重连）。
+   *
+   * **广播只是脏标记**：事件里只有 sessionId + reason，队列内容一律由 `hydrate` 重新
+   * 读全量——服务端始终是唯一真相源，不做增量协议。
+   *
+   * 两条容易写错的边界：
+   * - **必须按 `sessionId` 过滤**：这条通道是 user 级的，用户可能同时开着多个会话页，
+   *   别的会话的队列变更与当前页无关，照单全收会让每个页面为无关变更白拉一次全量。
+   * - **必须去抖**（见 `COMPOSER_QUEUE_REMOTE_CHANGE_DEBOUNCE_MS`）：一次发送会连着产生
+   *   enqueue → claim → remove 三帧广播。
+   *
+   * `sessionId` 进依赖而不是只读 ref：切会话时旧的待发定时器必须被清掉，否则它会用
+   * 新会话的身份多拉一次（无害但纯浪费）；`hydrate` 进依赖是因为它自身依赖
+   * `gatewayUrl`（换网关要重新订阅到新连接上）。
+   */
+  useEffect(() => {
+    if (!sessionId) {
+      return;
+    }
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const unsubscribe = subscribeNotificationEvents({
+      onComposerQueueChanged: (event) => {
+        if (event.sessionId !== sessionIdRef.current) {
+          return;
+        }
+        if (timer !== null) {
+          clearTimeout(timer);
+        }
+        timer = setTimeout(() => {
+          timer = null;
+          void hydrate().then((items) => {
+            // `null` = 没问成（网关不可达 / 未登录）：保留宿主当前状态，不要用空数组覆盖，
+            // 否则一次网络抖动会把用户的整个待发队列在界面上清空。
+            if (!items) {
+              return;
+            }
+            onRemoteQueueChangedRef.current?.(items);
+          });
+        }, COMPOSER_QUEUE_REMOTE_CHANGE_DEBOUNCE_MS);
+      },
+    });
+    return () => {
+      unsubscribe();
+      // 卸载 / 切会话必须取消待发定时器：它持有的是本会话的闭包，迟到的回调会去读一个
+      // 已经不在前台的会话队列。
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    };
+  }, [hydrate, sessionId]);
 
   const enqueue = useCallback(
     async (item: PersistedQueuedComposerMessage): Promise<boolean> => {
