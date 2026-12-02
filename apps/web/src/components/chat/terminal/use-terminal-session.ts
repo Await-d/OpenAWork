@@ -33,11 +33,13 @@ import {
 } from '../../conversation-runtime/terminals/terminals-api.js';
 import { createInteractiveTerminal, refreshTerminal } from './terminal-xterm-options.js';
 import {
-  CLIPBOARD_READ_UNAVAILABLE_HINT,
+  NATIVE_PASTE_CAPTURE_MS,
   canReadClipboardText,
   createTerminalCustomKeyHandler,
+  readClipboardEventText,
   readClipboardText,
   writeClipboardText,
+  type NativePasteCaptureState,
 } from './terminal-key-handlers.js';
 import { TerminalInputQueue } from './terminal-input-queue.js';
 import { evaluatePasteGuard, type PasteGuardSummary } from './terminal-paste-guard.js';
@@ -91,6 +93,15 @@ export interface TerminalSessionState {
   pastePrompt: PasteGuardSummary | null;
   confirmPaste: (dontAskAgain: boolean) => void;
   cancelPaste: () => void;
+  /**
+   * 等待浏览器原生粘贴（Ctrl+V）的捕获态；非 null 时视图渲染引导浮层。
+   *
+   * 非安全上下文（http + 内网 IP / 域名）里没有 Clipboard API，「粘贴」按钮唯一
+   * 能做的就是进入这个状态并等用户按键 —— 详见 `terminal-key-handlers.ts` 顶部注释。
+   */
+  nativePaste: NativePasteCaptureState | null;
+  /** 取消等待（Esc / 点「取消」/ 超时）。 */
+  cancelNativePaste: () => void;
   notice: string | null;
   dismissNotice: () => void;
   inputEnabled: boolean;
@@ -158,6 +169,14 @@ export function useTerminalSession({
   const inputEnabledRef = useRef(inputEnabled);
   const copyOnSelectRef = useRef(readTerminalPreference('copyOnSelect'));
   const pasteResolveRef = useRef<((approved: boolean) => void) | null>(null);
+  /**
+   * 原生粘贴捕获的判定走 ref：`paste` / `keydown` 监听只在终端 effect 里挂一次
+   * （进 state 依赖会重建 xterm），而监听器需要读到「此刻是否在等粘贴」。
+   */
+  const nativePasteRef = useRef(false);
+  const nativePasteTimerRef = useRef<number | null>(null);
+  /** 供视图侧「取消」调用：结束函数定义在 effect 内（需要 xterm 实例）。 */
+  const cancelNativePasteRef = useRef<(() => void) | null>(null);
   const onWriteErrorRef = useRef(onWriteError);
   // 标题上报同样走 ref：内联箭头每次渲染都换身份，进 effect 依赖会让 xterm 重建。
   const onTitleChangeRef = useRef(onTitleChange);
@@ -222,6 +241,13 @@ export function useTerminalSession({
   const [atBottom, setAtBottom] = useState(true);
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number } | null>(null);
   const [pastePrompt, setPastePrompt] = useState<PasteGuardSummary | null>(null);
+  const [nativePaste, setNativePaste] = useState<NativePasteCaptureState | null>(null);
+  /**
+   * 剪贴板读取能力在一个页面生命周期内不会变（只取决于是否安全上下文 / 浏览器
+   * 是否提供 Clipboard API），只探一次即可：菜单提示文案要据此在「Ctrl+Shift+V」
+   * 与「Ctrl+V」之间切换，探得太晚会让菜单短暂显示一个按了没反应的快捷键。
+   */
+  const [clipboardReadable] = useState(() => canReadClipboardText());
   const [notice, setNotice] = useState<string | null>(null);
   const [copyOnSelect, setCopyOnSelect] = useState(() => readTerminalPreference('copyOnSelect'));
   /** 当前选区文本：渲染期不能读 `termRef.current`，改为由 onSelectionChange 事件驱动。 */
@@ -406,32 +432,69 @@ export function useTerminalSession({
       sendInput(data);
     };
 
+    /** 结束原生粘贴捕获（幂等：Esc、成功粘贴、超时、卸载都走这里）。 */
+    const endNativePaste = (): void => {
+      nativePasteRef.current = false;
+      cancelNativePasteRef.current = null;
+      if (nativePasteTimerRef.current !== null) {
+        window.clearTimeout(nativePasteTimerRef.current);
+        nativePasteTimerRef.current = null;
+      }
+      setNativePaste(null);
+    };
+
+    /**
+     * 进入「等待原生粘贴」状态。
+     *
+     * 非安全上下文（`http://<内网 IP 或域名>`）下浏览器根本不提供 Clipboard API，
+     * 而 `execCommand('paste')` 早已被移除 —— 唯一还能工作的通道就是用户自己按
+     * Ctrl+V（浏览器随后派发 `paste` 事件，见下方 `handleNativePaste`）。
+     *
+     * 因此这里不做「弹一句环境错误」这种死路处理：把焦点交给终端、把引导浮层挂上、
+     * 然后等那一次按键。`reason` 非空表示这次降级来自一次失败的 `readText`
+     * （权限被拒 / 文档失焦 / 策略限制），浮层会把它一并说明。
+     */
+    const beginNativePaste = (reason: string | null): void => {
+      nativePasteRef.current = true;
+      cancelNativePasteRef.current = endNativePaste;
+      setNativePaste({ reason });
+      // 焦点必须在终端的隐藏 textarea 上，否则 Ctrl+V 派发到别处（菜单按钮）。
+      term.focus();
+      if (nativePasteTimerRef.current !== null) {
+        window.clearTimeout(nativePasteTimerRef.current);
+      }
+      nativePasteTimerRef.current = window.setTimeout(() => {
+        nativePasteTimerRef.current = null;
+        if (!nativePasteRef.current) return;
+        endNativePaste();
+      }, NATIVE_PASTE_CAPTURE_MS);
+    };
+
     /**
      * 剪贴板粘贴。
      *
-     * 非安全上下文（`http://<内网 IP 或域名>`）下没有 Clipboard API，而浏览器也
-     * **没有**任何替代的读取通道（`execCommand('paste')` 已被移除）——那时唯一能
-     * 粘的路径是浏览器原生粘贴（Ctrl+V → xterm 隐藏 textarea 的 `paste` 事件
-     * → `term.onData` → 粘贴保护）。所以这里不报「环境不支持」这种死路错误：
-     * 先把焦点交回终端，再给出可执行指引（详见 `CLIPBOARD_READ_UNAVAILABLE_HINT`）。
+     * 三条路径，优先用能力最强的：
+     *  1. Clipboard API 可用 → 直接读；
+     *  2. 不可用（内网 HTTP）→ 进入原生粘贴捕获，用户按 Ctrl+V 即完成；
+     *  3. 读失败（权限被拒 / 文档失焦 / 策略限制）→ 同样落到捕获，并把原因带进浮层。
      *
-     * API 存在但被拒（用户点过「阻止」/ Permissions-Policy 限制 / 文档失焦）
-     * 走 catch 分支，同样把用户引向 Ctrl+V。
+     * 三条路径都不会把用户留在「一句错误 + 无从下手」上，这是本函数的核心约定。
      */
     const pasteFromClipboard = async (): Promise<void> => {
+      if (!inputEnabledRef.current) {
+        // 非持久终端不接受 stdin：明确说出来，别让用户对着浮层按 Ctrl+V 白按。
+        reportNotice('该终端不接受输入（非持久终端）');
+        return;
+      }
       if (!canReadClipboardText()) {
-        term.focus();
-        reportNotice(CLIPBOARD_READ_UNAVAILABLE_HINT);
+        beginNativePaste(null);
         return;
       }
       try {
         const text = await readClipboardText();
         await injectAfterPasteGuard(text);
       } catch (error) {
-        // 失败后焦点往往已经不在终端上（用户是点菜单进来的），先还焦点，
-        // 否则提示里的「按 Ctrl+V」对用户不成立。
-        term.focus();
-        reportNotice(`读取剪贴板失败：${errorMessage(error)}；可改用 Ctrl+V 直接粘贴`);
+        beginNativePaste(errorMessage(error));
       }
     };
 
@@ -464,6 +527,40 @@ export function useTerminalSession({
       if (!inputEnabledRef.current) return;
       void injectAfterPasteGuard(data);
     });
+
+    /**
+     * 捕获那一次原生粘贴。
+     *
+     * 必须是**捕获阶段 + `stopPropagation()`**：xterm 的隐藏 textarea 自己也监听
+     * `paste`，只 `preventDefault()` 拦不住它（它不看 `defaultPrevented`），结果
+     * 同一段文本会被注入两次。在 container 的捕获阶段截停，事件根本到不了 textarea。
+     *
+     * 只在等待态拦截：不在等待态时用户按 Ctrl+V 仍走 xterm 的原生路径（`term.onData`
+     * → 粘贴保护），行为与升级前一致。
+     */
+    const handleNativePaste = (event: ClipboardEvent): void => {
+      if (!nativePasteRef.current) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const text = readClipboardEventText(event);
+      endNativePaste();
+      if (text.length === 0) {
+        reportNotice('剪贴板里没有可粘贴的文本');
+        return;
+      }
+      void injectAfterPasteGuard(text);
+    };
+
+    /** 等待态下 Esc 取消。只在等待态拦截，正常终端里的 Esc 仍原样送给 pty。 */
+    const handleNativePasteKeyDown = (event: KeyboardEvent): void => {
+      if (!nativePasteRef.current || event.key !== 'Escape') return;
+      event.preventDefault();
+      event.stopPropagation();
+      endNativePaste();
+    };
+
+    container.addEventListener('paste', handleNativePaste, true);
+    container.addEventListener('keydown', handleNativePasteKeyDown, true);
 
     const selectionDisposable = term.onSelectionChange(() => {
       // 渲染期不能读 termRef.current（整 hook 会脱靶），选区改为事件驱动状态：
@@ -799,6 +896,8 @@ export function useTerminalSession({
         reconnectTimer = null;
       }
       container.removeEventListener('contextmenu', handleContextMenu);
+      container.removeEventListener('paste', handleNativePaste, true);
+      container.removeEventListener('keydown', handleNativePasteKeyDown, true);
       dataDisposable.dispose();
       selectionDisposable.dispose();
       titleDisposable.dispose();
@@ -827,6 +926,8 @@ export function useTerminalSession({
       pasteResolveRef.current?.(false);
       pasteResolveRef.current = null;
       setPastePrompt(null);
+      // 等待原生粘贴的状态同样要清掉（含计时器），否则新实例挂载后浮层还在。
+      endNativePaste();
       setSearchOpen(false);
       setContextMenu(null);
       // 旧终端已销毁：残留选区文本会让新终端的「复制」仍可点但复制出旧内容。
@@ -904,7 +1005,9 @@ export function useTerminalSession({
     {
       id: 'paste',
       label: '粘贴',
-      hint: 'Ctrl+Shift+V',
+      // 读不到剪贴板时唯一可用的通道是原生 Ctrl+V（此时 Ctrl+Shift+V 也已放行，
+      // 但提示更简单的那个，别让用户以为必须记住带 Shift 的组合）。
+      hint: clipboardReadable ? 'Ctrl+Shift+V' : 'Ctrl+V',
       disabled: !inputEnabled,
       onSelect: () => actionsRef.current?.requestPaste(),
     },
@@ -965,6 +1068,8 @@ export function useTerminalSession({
     pastePrompt,
     confirmPaste,
     cancelPaste,
+    nativePaste,
+    cancelNativePaste: () => cancelNativePasteRef.current?.(),
     notice,
     dismissNotice: () => setNotice(null),
     inputEnabled,

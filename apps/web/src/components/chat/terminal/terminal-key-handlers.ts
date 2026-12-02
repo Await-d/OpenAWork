@@ -16,17 +16,29 @@
  * 剪贴板的两条通道不对称，这是本模块最容易被改错的地方：
  *  - **写**有兜底：`navigator.clipboard` 只在安全上下文（HTTPS / localhost）存在，
  *    不可用时回落隐藏 textarea + `execCommand('copy')`（见 `writeClipboardText`）；
- *  - **读没有兜底**：浏览器早已移除 `execCommand('paste')`，非安全上下文里
+ *  - **读没有 API 级兜底**：浏览器早已移除 `execCommand('paste')`，非安全上下文里
  *    Clipboard API 也不存在。那里**唯一**能工作的粘贴通道是浏览器原生粘贴 ——
- *   以 xterm 的隐藏 textarea 为目标派发 `paste` 事件，数据经 `term.onData`
- *    进入输入队列（粘贴保护照样生效）。
+ *    用户按键后浏览器派发 `paste` 事件，事件里带着 `clipboardData`。
  *
  * 因此「读不到剪贴板」不是拦下 `Ctrl/⌘+Shift+V` 再报一句技术错误的理由：
  * 拦下来等于把唯一可用的通道也堵死。`canReadClipboard` 为 false 时必须放行，
  * 由 `context` 显式携带该能力（见 `resolveTerminalShortcut`）。
+ *
+ * 点「粘贴」按钮时同理：读不到剪贴板就**进入等待原生粘贴的状态**（聚焦终端 +
+ * 引导浮层 + 捕获一次 `paste` 事件），而不是弹一条「环境不支持」的错误。捕获侧
+ * 的实现见 `useTerminalSession`，文案与事件读取在本模块下半部分。
  */
 
 import { copyTextToClipboard } from '@openAwork/shared-ui';
+import { canReadClipboardText } from '../../../utils/clipboard/clipboard-read.js';
+
+/**
+ * 能否通过 Clipboard API 读取剪贴板（实现见 `utils/clipboard/clipboard-read.ts`）。
+ *
+ * 探测逻辑与代码编辑器右键「粘贴」共用：两边各自实现必然漂移，而漂移的后果
+ * 是「终端能粘、编辑器点了没反应」。这里 re-export 保持终端域的导入路径不变。
+ */
+export { canReadClipboardText };
 
 export type TerminalShortcut =
   'copy' | 'paste' | 'search' | 'clear-buffer' | 'clear-shell' | 'kill-line';
@@ -182,17 +194,6 @@ export function createTerminalCustomKeyHandler(
 export const CLIPBOARD_READ_UNAVAILABLE_HINT =
   '当前页面读不到剪贴板（HTTP 访问或未授权），请直接按 Ctrl+V 粘贴，或改用 HTTPS 访问';
 
-/**
- * 能否通过 Clipboard API 读取剪贴板。
- *
- * 只判 API 是否存在：不存在时浏览器不提供任何替代通道，调用方应改走
- * 「放行浏览器原生粘贴」（见 `resolveTerminalShortcut`）。存在但因权限被拒的
- * 情况无法预先探知（只能等 `readText` reject），那时由调用方在报错里带出替代路径。
- */
-export function canReadClipboardText(): boolean {
-  return typeof globalThis.navigator?.clipboard?.readText === 'function';
-}
-
 export async function readClipboardText(): Promise<string> {
   const clipboard = globalThis.navigator?.clipboard;
   if (!clipboard?.readText) {
@@ -212,4 +213,64 @@ export async function readClipboardText(): Promise<string> {
  */
 export async function writeClipboardText(text: string): Promise<void> {
   await copyTextToClipboard(text);
+}
+
+/* ────────────────────────── 原生粘贴捕获（非安全上下文） ────────────────────────── */
+
+/**
+ * 等待用户按下 Ctrl+V 的时长上限。
+ *
+ * 太短会让「先点粘贴、再去别处复制」的人白等一轮；太长则浮层一直挂在终端上，
+ * 用户会以为终端卡在某种状态里。20s 覆盖「点一下 → 切窗口复制 → 切回来粘贴」
+ * 的常见节奏，超时自动收起且不产生任何副作用。
+ */
+export const NATIVE_PASTE_CAPTURE_MS = 20_000;
+
+/** 浮层主标题：一条祈使句，用户不需要读第二行也知道该做什么。 */
+export const NATIVE_PASTE_PROMPT_TITLE = '按 Ctrl+V 粘贴';
+
+/**
+ * 浮层说明。刻意先讲「为什么」，再讲「按什么键」——用户看到「读不到剪贴板」
+ * 时第一反应是功能坏了，先给出原因（浏览器安全策略）才能接受这是一次正常的
+ * 降级而不是故障。
+ */
+export const NATIVE_PASTE_PROMPT_DETAIL =
+  'HTTP 访问时浏览器不开放剪贴板读取（只在 HTTPS / localhost 下提供）。按下 Ctrl+V（macOS 为 ⌘+V）即可直接粘进终端，粘贴保护照常生效。';
+
+/** 浮层的次要说明：想恢复「点一下就粘贴」只有一条路。 */
+export const NATIVE_PASTE_PROMPT_HTTPS_HINT = '想恢复按钮直读剪贴板，需改用 HTTPS 访问。';
+
+/**
+ * `ClipboardEvent.clipboardData` 的读取子集。
+ *
+ * 取结构子集而不是 `DataTransfer`：调用方（hook）拿到的是真实事件对象，
+ * 测试用最小对象即可构造，不需要伪造整个 DataTransfer。
+ */
+export interface ClipboardDataLike {
+  getData(type: string): string;
+}
+
+export interface ClipboardEventLike {
+  clipboardData: ClipboardDataLike | null;
+}
+
+/**
+ * 从 `paste` 事件里取出纯文本。
+ *
+ * 只认文本：终端不接受富文本 / 图片，拿到 HTML 或文件列表也没有可执行的语义。
+ * `text/plain` 为空时回退 `text`（旧版 Safari / 部分内嵌 WebView 只填后者）。
+ */
+export function readClipboardEventText(event: ClipboardEventLike): string {
+  const data = event.clipboardData;
+  if (!data) {
+    return '';
+  }
+  const plain = data.getData('text/plain');
+  return plain.length > 0 ? plain : data.getData('text');
+}
+
+/** 浮层展示所需的捕获态：`reason` 非空表示这次降级来自一次失败的读取。 */
+export interface NativePasteCaptureState {
+  /** 上一次 Clipboard API 读取失败的原因（用户点「粘贴」直接降级时为 null）。 */
+  reason: string | null;
 }

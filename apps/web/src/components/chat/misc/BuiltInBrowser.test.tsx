@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { BrowserLiveCallbacks, BrowserLiveStatus } from '@openAwork/web-client';
 import { BuiltInBrowser } from './BuiltInBrowser.js';
 import { COMPOSER_INSERT_EVENT } from './browser/browser-clipboard.js';
+import { requestBrowserOpen } from './browser/browser-open-request.js';
 import {
   BROWSER_PREVIEW_SHORTCUTS,
   browserPreviewShortcutTitle,
@@ -239,6 +240,64 @@ describe('BuiltInBrowser', () => {
 
     fireEvent.keyDown(input, { key: 'Enter' });
     expect(screen.getByTitle('内置浏览器').getAttribute('src')).toBe('https://example.test');
+  });
+
+  /**
+   * 回归：地址栏最常见的手输地址是本地 dev server（`主机:端口`）。
+   *
+   * 旧解析只把「含点的域名」当地址，`localhost:5173` / `127.0.0.1:3000` /
+   * `192.168.x.x:8080` 全被塞进搜索引擎——用户看到的就是「输入自定义地址被重定向」。
+   */
+  it('地址栏输入 主机:端口 时按地址打开而不是搜索', () => {
+    render(<BuiltInBrowser workspacePath="E:\\01.Projects\\OpenAWork" />);
+
+    const input = screen.getByPlaceholderText('输入网址或搜索…');
+    fireEvent.change(input, { target: { value: 'localhost:5173' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+
+    expect(screen.getByTitle('内置浏览器').getAttribute('src')).toBe('http://localhost:5173');
+    expect(screen.getByDisplayValue('http://localhost:5173')).toBeTruthy();
+  });
+
+  /**
+   * 回归：预览空态提交新地址必须真的打开它。
+   *
+   * `previewUrl` 只在「值变化」时导航（刷新时不能覆盖已恢复的现场），而首次挂载时
+   * 组件优先恢复 localStorage 里的旧标签。于是只写地址桶不发一次性请求的宿主，
+   * 会让该 workspace 第一次访问过的地址永久赢下之后所有输入——现象就是「输入什么
+   * 都被重定向回上次那个页面」。这里锁住一次性请求（`requestBrowserOpen`）能覆盖它。
+   */
+  it('一次性打开请求会覆盖持久化标签里的旧地址', async () => {
+    const workspacePath = 'E:\\01.Projects\\OpenAWork';
+    localStorage.setItem(
+      `openawork:builtin-browser:tabs:v1:${workspacePath}`,
+      JSON.stringify({
+        version: 1,
+        tabs: [
+          {
+            id: 'old-tab',
+            url: 'http://localhost:1111',
+            title: 'old',
+            history: ['http://localhost:1111'],
+            historyIndex: 0,
+          },
+        ],
+        activeTabId: 'old-tab',
+      }),
+    );
+
+    render(<BuiltInBrowser workspacePath={workspacePath} />);
+    // 既有行为：挂载时恢复上次现场。
+    expect(screen.getByDisplayValue('http://localhost:1111')).toBeTruthy();
+
+    act(() => {
+      requestBrowserOpen(workspacePath, 'http://localhost:2222', 'currentTab');
+    });
+
+    await waitFor(() => {
+      expect(screen.getByDisplayValue('http://localhost:2222')).toBeTruthy();
+    });
+    expect(screen.getByTitle('内置浏览器').getAttribute('src')).toBe('http://localhost:2222');
   });
 
   /**

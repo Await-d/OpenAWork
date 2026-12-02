@@ -14,8 +14,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   CLIPBOARD_READ_UNAVAILABLE_HINT,
+  NATIVE_PASTE_PROMPT_DETAIL,
+  NATIVE_PASTE_PROMPT_TITLE,
   canReadClipboardText,
   createTerminalCustomKeyHandler,
+  readClipboardEventText,
   readClipboardText,
   resolveTerminalShortcut,
   writeClipboardText,
@@ -308,5 +311,41 @@ describe('clipboard helpers', () => {
 
     await expect(writeClipboardText('copied text')).resolves.toBeUndefined();
     expect(execCommand).toHaveBeenCalledWith('copy');
+  });
+});
+
+describe('原生粘贴捕获', () => {
+  function pasteEvent(data: Record<string, string> | null): {
+    clipboardData: { getData: (type: string) => string } | null;
+  } {
+    return {
+      clipboardData:
+        data === null
+          ? null
+          : {
+              getData: (type: string) => data[type] ?? '',
+            },
+    };
+  }
+
+  it('优先取 text/plain，缺省时回退 text', () => {
+    expect(readClipboardEventText(pasteEvent({ 'text/plain': 'plain text' }))).toBe('plain text');
+    expect(readClipboardEventText(pasteEvent({ text: 'legacy text' }))).toBe('legacy text');
+    expect(
+      readClipboardEventText(pasteEvent({ 'text/plain': 'plain text', text: 'legacy text' })),
+    ).toBe('plain text');
+  });
+
+  it('没有 clipboardData / 只有富文本时返回空串（终端不接 HTML）', () => {
+    expect(readClipboardEventText(pasteEvent(null))).toBe('');
+    expect(readClipboardEventText(pasteEvent({ 'text/html': '<b>x</b>' }))).toBe('');
+  });
+
+  it('引导文案是操作态而不是错误：标题直接告诉用户按什么键', () => {
+    expect(NATIVE_PASTE_PROMPT_TITLE).toContain('Ctrl+V');
+    // 必须说清「为什么不能用」——否则用户会认为按钮坏了。
+    expect(NATIVE_PASTE_PROMPT_DETAIL).toContain('HTTP');
+    expect(NATIVE_PASTE_PROMPT_DETAIL).toContain('HTTPS');
+    expect(NATIVE_PASTE_PROMPT_DETAIL).not.toContain('不支持');
   });
 });

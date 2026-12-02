@@ -74,10 +74,25 @@ export interface TerminalPaneActions {
   selectTerminal(paneId: string, terminalId: string, index?: number): void;
   /** tab × ：关闭单个终端。 */
   closeTerminal(terminalId: string): void;
-  /** ⋯：关闭给定终端（调用方负责算好「其他」是哪几个）。 */
-  closeTerminals(terminalIds: readonly string[]): void;
-  /** ⋯：关闭全部终端。 */
+  /**
+   * 「关闭其他终端」：**服务端全量**执行，保留 `keepTerminalId`。
+   *
+   * 不要在调用方拼 id 列表：列表接口有取数上限，本地只有一页，拼出来的目标集合
+   * 会漏掉被挤出这一页的终端（现场：点了关闭，tab 条上还有没关掉的）。
+   * 固定终端由服务端自动跳过。
+   */
+  closeOtherTerminals(keepTerminalId: string): void;
+  /**
+   * 「关闭全部终端」：**服务端全量**执行（不受列表取数上限影响）。
+   * 固定终端由服务端自动跳过（`includePinned` 默认 false）。
+   */
   closeAllTerminals(): void;
+  /**
+   * 固定 / 取消固定一个终端（网关持久化，跨刷新 / 重启保持）。
+   *
+   * 固定项在 tab 条置顶，且不被上面两个批量关闭波及；单个 × 关闭仍生效。
+   */
+  setTerminalPinned(terminalId: string, pinned: boolean): void;
   renameTerminal(terminalId: string, name: string | null): void;
   /**
    * ⋯ / 历史面板：原地重启一个**已结束**的持久终端（同一 terminalId）。

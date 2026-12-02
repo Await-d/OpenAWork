@@ -55,8 +55,14 @@ export interface PointerPoint {
 export const POINTER_MOVE_MIN_DISTANCE_PX = 1;
 
 export interface PointerInputBatch {
-  /** 上报一次移动；同一帧内多次调用只发最后一次，坐标未变则不发。 */
-  move: (point: PointerPoint) => void;
+  /**
+   * 上报一次移动；同一帧内多次调用只发最后一次，坐标未变则不发。
+   *
+   * `buttons` 是**当前按下的键位掩码**（左=1 / 右=2 / 中=4），必须原样带上：CDP 靠它
+   * 区分「带按下的拖动」与「悬停移动」。缺了它，远端页面的文本选择 / 元素拖拽会在
+   * 第一次移动后中断（现场表现是「跟手一下就断」）。
+   */
+  move: (point: PointerPoint, buttons?: number) => void;
   /**
    * 上报一次移动；拖动 burst 的首个点**立即**上行，后续点按动画帧合并（拖动 / 长按滑动期间用）。
    *
@@ -65,7 +71,7 @@ export interface PointerInputBatch {
    *
    * 仍然过位移阈值：同一像素内的抖动对远端毫无意义，却会白白产出一帧全量 JPEG。
    */
-  moveImmediate: (point: PointerPoint) => void;
+  moveImmediate: (point: PointerPoint, buttons?: number) => void;
   /** 上报一次滚轮；同一帧内的增量累加后合成一条下发。 */
   wheel: (point: PointerPoint, delta: { x: number; y: number }) => void;
   /** 丢弃未冲刷的输入并取消挂起的帧（卸载 / 会话关闭）。 */
@@ -78,7 +84,7 @@ export function createPointerInputBatch(
   minDistancePx: number = POINTER_MOVE_MIN_DISTANCE_PX,
 ): PointerInputBatch {
   let handle: number | null = null;
-  let pendingMove: PointerPoint | null = null;
+  let pendingMove: { point: PointerPoint; buttons: number | undefined } | null = null;
   let pendingWheel: { point: PointerPoint; deltaX: number; deltaY: number } | null = null;
   /** 是否仍处于同一段拖动 burst；普通悬停移动会重新武装下一次首点立即发送。 */
   let immediateBurstActive = false;
@@ -97,14 +103,32 @@ export function createPointerInputBatch(
     return dx * dx + dy * dy >= threshold * threshold;
   };
 
+  /**
+   * 组装一条移动消息。
+   *
+   * `buttons` 只在调用方给出时下发（老宿主 / 老网关保持原样）；拖动期间宿主必须一直
+   * 传它，否则远端会把这串移动读成「无按键悬停」，选区/拖拽立即终止。
+   */
+  const buildMoveMessage = (
+    point: PointerPoint,
+    buttons: number | undefined,
+  ): BrowserLiveClientMessage => ({
+    ch: 'input',
+    kind: 'mouse',
+    type: 'mouseMoved',
+    x: point.x,
+    y: point.y,
+    ...(buttons !== undefined ? { buttons } : {}),
+  });
+
   const flush = (): void => {
     handle = null;
 
-    const point = pendingMove;
+    const move = pendingMove;
     pendingMove = null;
-    if (point !== null && isMeaningfulMove(point)) {
-      sentPoint = point;
-      send({ ch: 'input', kind: 'mouse', type: 'mouseMoved', x: point.x, y: point.y });
+    if (move !== null && isMeaningfulMove(move.point)) {
+      sentPoint = move.point;
+      send(buildMoveMessage(move.point, move.buttons));
     }
 
     const wheel = pendingWheel;
@@ -127,12 +151,12 @@ export function createPointerInputBatch(
   };
 
   return {
-    move(point) {
+    move(point, buttons) {
       immediateBurstActive = false;
-      pendingMove = point;
+      pendingMove = { point, buttons };
       schedule();
     },
-    moveImmediate(point) {
+    moveImmediate(point, buttons) {
       // 已经排队的普通移动作废：拖动的最新坐标优先。
       if (handle !== null) {
         scheduler.cancel(handle);
@@ -148,10 +172,10 @@ export function createPointerInputBatch(
       if (!immediateBurstActive) {
         immediateBurstActive = true;
         sentPoint = point;
-        send({ ch: 'input', kind: 'mouse', type: 'mouseMoved', x: point.x, y: point.y });
+        send(buildMoveMessage(point, buttons));
         return;
       }
-      pendingMove = point;
+      pendingMove = { point, buttons };
       schedule();
     },
     wheel(point, delta) {

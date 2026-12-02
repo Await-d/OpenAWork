@@ -13,6 +13,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { useState } from 'react';
 import type { SessionTerminalView } from '../../conversation-runtime/terminals/terminals-api.js';
+import { useChatKeyboardShortcuts } from '../../../hooks/chat/useChatKeyboardShortcuts.js';
+import { useTitlebarKeyboardShortcuts } from '../../layout/fusion/useTitlebarKeyboardShortcuts.js';
 import {
   TerminalLayoutContext,
   type TerminalLayoutContextValue,
@@ -52,7 +54,8 @@ function makeActions(): TerminalPaneActions {
     mergeOthersIntoPane: vi.fn(),
     selectTerminal: vi.fn(),
     closeTerminal: vi.fn(),
-    closeTerminals: vi.fn(),
+    closeOtherTerminals: vi.fn(),
+    setTerminalPinned: vi.fn(),
     closeAllTerminals: vi.fn(),
     renameTerminal: vi.fn(),
     clearTerminal: vi.fn(),
@@ -151,7 +154,7 @@ afterEach(() => {
 });
 
 describe('tab 右键菜单', () => {
-  it('右键非 active tab：打开共享菜单（七项按既有顺序）且不隐式切换 active', () => {
+  it('右键非 active tab：打开共享菜单（八项按既有顺序）且不隐式切换 active', () => {
     const { actions } = renderHarness();
 
     const menu = openTabMenu('t2');
@@ -162,6 +165,7 @@ describe('tab 右键菜单', () => {
       'terminal-context-menu-terminal-split-column',
       'terminal-context-menu-terminal-kill',
       'terminal-context-menu-terminal-rename',
+      'terminal-context-menu-terminal-pin',
       'terminal-context-menu-terminal-close-others',
       'terminal-context-menu-terminal-close-all',
     ]);
@@ -186,12 +190,12 @@ describe('tab 右键菜单', () => {
     // 保留被点击的 t2，关闭本组其他终端（t1）。
     openTabMenu('t2');
     fireEvent.click(screen.getByTestId('terminal-context-menu-terminal-close-others'));
-    expect(actions.closeTerminals).toHaveBeenCalledWith(['t1']);
+    expect(actions.closeOtherTerminals).toHaveBeenCalledWith('t2');
 
     // 换一个 tab：保留 t1、关闭 t2 —— 证明目标随点击变化。
     openTabMenu('t1');
     fireEvent.click(screen.getByTestId('terminal-context-menu-terminal-close-others'));
-    expect(actions.closeTerminals).toHaveBeenLastCalledWith(['t2']);
+    expect(actions.closeOtherTerminals).toHaveBeenLastCalledWith('t1');
 
     openTabMenu('t2');
     fireEvent.click(screen.getByTestId('terminal-context-menu-terminal-close-all'));
@@ -249,5 +253,120 @@ describe('tab 右键菜单', () => {
     expect(screen.queryByTestId('terminal-context-menu')).toBeNull();
     fireEvent.keyDown(tab, { key: 'ContextMenu' });
     expect(screen.getByTestId('terminal-context-menu')).toBeTruthy();
+  });
+
+  /**
+   * 键盘闭环：Shift+F10 打开 → Esc 关闭 → 焦点必须回到 tab。
+   *
+   * 那套唤出快捷键挂在 tab 上，关闭后焦点掉到 body 就等于「用键盘打开、关掉之后
+   * 再也打不开」，只能先点一下 tab —— 现场就是「右键菜单用键盘操作一次之后就失灵」。
+   */
+  it('键盘打开 → Esc 关闭后焦点回到 tab，可再次用 Shift+F10 唤出', () => {
+    renderHarness();
+    const tab = screen.getByTestId('terminal-tab-t2');
+    const label = within(tab).getByRole('button', { name: /^构建/ });
+    label.focus();
+    expect(document.activeElement).toBe(label);
+
+    fireEvent.keyDown(label, { key: 'F10', shiftKey: true });
+    const menu = screen.getByTestId('terminal-context-menu');
+    expect(document.activeElement).toBe(menu);
+
+    fireEvent.keyDown(menu, { key: 'Escape' });
+
+    expect(screen.queryByTestId('terminal-context-menu')).toBeNull();
+    expect(document.activeElement).toBe(label);
+
+    // 焦点仍在 tab 上 ⇒ 快捷键闭环成立。
+    fireEvent.keyDown(label, { key: 'ContextMenu' });
+    expect(screen.getByTestId('terminal-context-menu')).toBeTruthy();
+  });
+
+  /**
+   * 菜单打开期间按键归菜单：`Ctrl+W` 是标题栏的「关闭会话标签页」，
+   * 在这里漏出去等于用户想操作终端、结果整个会话被关掉（数据丢失级）。
+   */
+  it('菜单打开时 Ctrl+W 不会漏到标题栏快捷键（不关闭会话标签）', () => {
+    const onCloseTab = vi.fn();
+    const onNewTab = vi.fn();
+    function TitlebarShortcutHarness() {
+      useTitlebarKeyboardShortcuts({
+        activeTabId: 'session-1',
+        tabs: [{ id: 'session-1' }, { id: 'session-2' }],
+        onClickTab: vi.fn(),
+        onCloseTab,
+        onNewTab,
+      });
+      return null;
+    }
+
+    renderHarness();
+    render(<TitlebarShortcutHarness />);
+    const menu = openTabMenu('t2');
+
+    fireEvent.keyDown(menu, { key: 'w', ctrlKey: true });
+    fireEvent.keyDown(menu, { key: 't', ctrlKey: true });
+
+    expect(onCloseTab).not.toHaveBeenCalled();
+    expect(onNewTab).not.toHaveBeenCalled();
+  });
+
+  /**
+   * 聊天页真正的全局快捷键 hook 同样必须放行（不只是标题栏那一个）。
+   *
+   * 这两个 hook 挂在不同的事件阶段：`useTitlebarKeyboardShortcuts` 在 window 冒泡，
+   * `useChatKeyboardShortcuts` 在 window **捕获**。后者早于菜单自己的冒泡处理，
+   * 只能靠菜单自带的 `data-terminal-scope` 让它主动 return —— 少了标记时 `Ctrl+F`
+   * 会直接弹出搜索浮层，而菜单还挂着。
+   */
+  it('菜单打开时聊天页全局快捷键（Ctrl+F / Ctrl+B / Ctrl+N）同样不漏', () => {
+    const onSearch = vi.fn();
+    const onToggleSidebar = vi.fn();
+    const onNewSession = vi.fn();
+    function ChatShortcutHarness() {
+      useChatKeyboardShortcuts({ onSearch, onToggleSidebar, onNewSession });
+      return null;
+    }
+
+    renderHarness();
+    render(<ChatShortcutHarness />);
+    const menu = openTabMenu('t2');
+
+    fireEvent.keyDown(menu, { key: 'f', ctrlKey: true });
+    fireEvent.keyDown(menu, { key: 'b', ctrlKey: true });
+    fireEvent.keyDown(menu, { key: 'n', ctrlKey: true });
+
+    expect(onSearch).not.toHaveBeenCalled();
+    expect(onToggleSidebar).not.toHaveBeenCalled();
+    expect(onNewSession).not.toHaveBeenCalled();
+  });
+
+  /**
+   * 键盘激活「重命名」：焦点归还不能把重命名输入框刚拿到的焦点抢回去。
+   *
+   * `closeWithFocusRestore` 是**同步**执行的（在 `onSelect()` 之后立刻 `previous.focus()`），
+   * 而重命名输入框由 React 提交后的 effect 才 focus —— 顺序必须是「先归还、后输入框接管」。
+   * 反过来就是「用键盘调出重命名，光标却没进去，直接打字打到了 tab 按钮上」。
+   */
+  it('键盘激活「重命名」后光标落在重命名输入框（不被焦点归还抢走）', () => {
+    renderHarness();
+    const tab = screen.getByTestId('terminal-tab-t2');
+    const label = within(tab).getByRole('button', { name: /^构建/ });
+    label.focus();
+
+    fireEvent.keyDown(label, { key: 'F10', shiftKey: true });
+    const menu = screen.getByTestId('terminal-context-menu');
+    // 项序：新建 → 向右拆分 → 向下拆分 → 终止 → 重命名（初始高亮在第一项）。
+    for (let step = 0; step < 4; step += 1) {
+      fireEvent.keyDown(menu, { key: 'ArrowDown' });
+    }
+    // 先钉住高亮位置：菜单项顺序一变就立刻失败，而不是「Enter 触发了别的动作」。
+    expect(menu.getAttribute('aria-activedescendant')).toContain('terminal-rename');
+
+    fireEvent.keyDown(menu, { key: 'Enter' });
+
+    expect(screen.queryByTestId('terminal-context-menu')).toBeNull();
+    const input = within(tab).getByRole('textbox', { name: '重命名终端' });
+    expect(document.activeElement).toBe(input);
   });
 });

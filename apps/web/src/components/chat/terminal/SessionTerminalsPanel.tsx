@@ -20,6 +20,7 @@ import {
   closeTerminal,
   restartSessionTerminal,
   deleteSessionTerminal,
+  closeAllSessionTerminals,
 } from '../../conversation-runtime/terminals/terminals-api.js';
 import { InteractiveTerminalView } from './InteractiveTerminalView.js';
 import { isUserTerminal } from '../../conversation-runtime/terminals/terminal-ownership.js';
@@ -622,33 +623,57 @@ export function SessionTerminalsPanel({
    */
   const agentGroupOpen = agentGroupOpenOverride ?? userVisible.length === 0;
 
-  // 批量终止：对每个 id 走同一套乐观 + 服务端确认路径，让 pendingKillIds
-  // 能逐个点亮，用户能看到进度而不是一个假死的"全部终止中"。
-  const handleKillAllActive = async (ids: readonly string[]): Promise<void> => {
-    // try/finally 下沉到模块级 `runBatchTerminalActionOnce`（见其注释）。
-    await runBatchTerminalActionOnce({
-      setBusy: setBatchBusy,
-      run: async () => {
-        await Promise.all(ids.map((id) => onKillTerminal(id)));
-      },
-    });
-  };
-
-  // 批量清理：删除已完成的历史记录，避免几十条 void 行长期占位。
-  const handleDeleteAllClosed = async (ids: readonly string[]): Promise<void> => {
+  /**
+   * 批量终止：交给服务端**按会话全量**执行（`mode='kill-active'`）。
+   *
+   * 旧实现是 `Promise.all(ids.map(onKillTerminal))` —— 目标集合来自本页 `terminals`
+   * （上游固定 `limit: 50`），第 51 条起的活跃终端永远停不掉；这里还叠加了筛选条件，
+   * 用户点「终止全部活跃」以为停了全部，实际只停了一页。
+   *
+   * 两个口径固定：① 无筛选 ⇒ 不传 `onlyIds`，服务端遍历该会话**全部**活跃终端；
+   * ② 有筛选 ⇒ 传筛出来的 id，保住「只处理我筛出来的这几个」的预期。
+   * 筛选后恰好没有活跃项时直接返回 —— `onlyIds: []` 会被折叠成「不传」而变成全量，
+   * 这是个很容易踩的陷阱（该守卫不能删）。
+   */
+  const handleKillAllActive = async (): Promise<void> => {
     if (!sessionId || !token) return;
+    if (filter.isFiltering && visibleActive.length === 0) return;
     // try/finally 下沉到模块级 `runBatchTerminalActionOnce`（见其注释）。
     await runBatchTerminalActionOnce({
       setBusy: setBatchBusy,
       onFinally: onReload,
       run: async () => {
-        await Promise.all(
-          ids.map((terminalId) =>
-            deleteSessionTerminal({ gatewayUrl, sessionId, terminalId, token }).catch(
-              () => undefined,
-            ),
-          ),
-        );
+        await closeAllSessionTerminals({
+          gatewayUrl,
+          sessionId,
+          token,
+          mode: 'kill-active',
+          ...(filter.isFiltering
+            ? { onlyIds: visibleActive.map((terminal) => terminal.terminalId) }
+            : {}),
+        });
+      },
+    });
+  };
+
+  /** 批量清理：删除已完成的历史记录（同上：服务端全量 + 筛选态走 `onlyIds`）。 */
+  const handleDeleteAllClosed = async (): Promise<void> => {
+    if (!sessionId || !token) return;
+    if (filter.isFiltering && visibleClosed.length === 0) return;
+    // try/finally 下沉到模块级 `runBatchTerminalActionOnce`（见其注释）。
+    await runBatchTerminalActionOnce({
+      setBusy: setBatchBusy,
+      onFinally: onReload,
+      run: async () => {
+        await closeAllSessionTerminals({
+          gatewayUrl,
+          sessionId,
+          token,
+          mode: 'purge-closed',
+          ...(filter.isFiltering
+            ? { onlyIds: visibleClosed.map((terminal) => terminal.terminalId) }
+            : {}),
+        });
       },
     });
   };
@@ -875,8 +900,8 @@ export function SessionTerminalsPanel({
             batchCleanupCount={visibleClosed.length}
             filter={filter}
             busy={batchBusy}
-            onKillAllActive={() => handleKillAllActive(visibleActive.map((t) => t.terminalId))}
-            onCleanupAllClosed={() => handleDeleteAllClosed(visibleClosed.map((t) => t.terminalId))}
+            onKillAllActive={handleKillAllActive}
+            onCleanupAllClosed={handleDeleteAllClosed}
           />
         </div>
         <ul

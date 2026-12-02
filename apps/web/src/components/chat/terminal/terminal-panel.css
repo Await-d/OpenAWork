@@ -378,6 +378,34 @@
   color: var(--fg-muted);
 }
 
+/*
+ * 固定终端（📌 语义）：
+ *  - 图标用强调色（accent），与「状态点 = warning」「产出脉冲 = 活跃」区分开；
+ *  - tab 本身加一条 1px 强调色内描边 + 极淡底色，让「置顶」在动过排序之后仍然一眼可辨——
+ *    只靠图标时，用户扫过一排 tab 很容易漏掉那个小标记。
+ * 视觉只做「更靠前、更稳」，不抢激活态（data-active 的强调边框优先级更高，见上方规则）。
+ */
+.terminal-tab__pin {
+  flex: 0 0 auto;
+  color: var(--accent);
+  opacity: 0.9;
+}
+
+.terminal-tab[data-pinned='true'] {
+  /* 必须用 outline 而不是 box-shadow：`data-source='user'` 已经占用了 box-shadow
+     画左侧归属竖条，两者共用同一属性时后写的规则会把前者整条覆盖掉
+     （表现为「固定过的用户终端丢了归属标识」）。outline 不占布局、与 box-shadow
+     互不干扰，-1px 偏移让它贴着边框内侧走。 */
+  outline: 1px solid color-mix(in srgb, var(--accent) 42%, transparent);
+  outline-offset: -1px;
+}
+
+/* 激活 tab 已有顶部 2px accent 规则线，再套一圈描边会让它比别的 tab 大一圈；
+   固定语义已由图标 + 置顶表达，这里让位给激活态。 */
+.terminal-tab[data-pinned='true'][data-active='true'] {
+  outline: none;
+}
+
 /* ── 归属标识：用户自己开的终端 ──
    左侧 2px accent 竖条。agent 一轮里能挂十几个后台终端，纯靠标签文字区分不出来
    「哪个是我开的」；竖条不占额外宽度（inset box-shadow），密集 tab 条也不会被撑开。 */

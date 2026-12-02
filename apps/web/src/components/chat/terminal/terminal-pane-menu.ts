@@ -102,10 +102,18 @@ export interface TerminalCommandItemsInput {
    * 同一模板 + 调用方描述符才能保证两个菜单说同一套话。缺省即内容区菜单既有口径。
    */
   target?: { long: string; short: string };
+  /**
+   * 目标终端当前是否固定（决定菜单项渲染成「固定终端」还是「取消固定」）。
+   *
+   * 与 `target` 同理由调用方给：内容区菜单看 active 终端、tab 右键菜单看被点击的
+   * 那一个，两者项集同源、只有目标不同。
+   */
+  pinned: boolean;
   onRequestCreate: () => void;
   onRequestSplit: (direction: TerminalSplitDirection) => void;
   onRequestKill: () => void;
   onRequestRename: () => void;
+  onRequestTogglePin: () => void;
   onRequestCloseOthers: () => void;
   onRequestCloseAll: () => void;
 }
@@ -152,6 +160,20 @@ export function buildTerminalCommandItems(
       title: hasTerminals ? `重命名${target.long}` : NO_TERMINAL_REASON,
       disabled: !hasTerminals,
       onSelect: input.onRequestRename,
+    },
+    {
+      id: 'terminal-pin',
+      label: input.pinned ? '取消固定' : '固定终端',
+      // 固定在**服务端**生效：tab 条置顶（列表排序带 pinned_at_ms）且不被两个批量关闭
+      // 波及。文案必须把这两件事说清楚，否则用户只会以为它是个「排序开关」，
+      // 关完全部发现它还在时反而更困惑。
+      title: !hasTerminals
+        ? NO_TERMINAL_REASON
+        : input.pinned
+          ? `取消固定${target.long}：恢复普通排序，并重新纳入「关闭其他 / 关闭全部」`
+          : `固定${target.long}：置顶显示，且不会被「关闭其他 / 关闭全部」关掉`,
+      disabled: !hasTerminals,
+      onSelect: input.onRequestTogglePin,
     },
     {
       id: 'terminal-close-others',

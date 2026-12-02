@@ -42,6 +42,7 @@ import {
   type BrowserTab,
 } from './browser/browser-storage.js';
 import { resolveQualityPreset } from './browser/quality-presets.js';
+import { resolveBrowserAddressInput } from './browser/browser-url.js';
 import { applyNavigatedUrl } from './browser/browser-tab-nav.js';
 import { collectRecentLinks, isStartPageUrl } from './browser/browser-start-page.js';
 import { BrowserStartPage } from './browser/BrowserStartPage.js';
@@ -1005,13 +1006,17 @@ export function BuiltInBrowser({
     generationRef,
   });
 
-  const normalizeUrl = useCallback((raw: string): string => {
-    const trimmed = raw.trim();
-    if (!trimmed) return DEFAULT_URL;
-    if (/^https?:\/\//i.test(trimmed)) return trimmed;
-    if (/^[a-z0-9-]+\.[a-z]{2,}/i.test(trimmed)) return `https://${trimmed}`;
-    return `https://www.bing.com/search?q=${encodeURIComponent(trimmed)}`;
-  }, []);
+  /**
+   * 地址栏输入解析：**先按地址判定，不像地址才当搜索词**（见 `browser-url.ts`）。
+   *
+   * 旧实现只把「含点的域名」当地址，于是 `localhost:5173` / `127.0.0.1:3000` /
+   * `192.168.1.10:8080` —— 恰好是预览最常用的目标 —— 全部被塞进搜索引擎，用户看到
+   * 的就是「输入什么都被重定向」。
+   */
+  const normalizeUrl = useCallback(
+    (raw: string): string => resolveBrowserAddressInput(raw).url,
+    [],
+  );
 
   const handleNavigate = useCallback(
     (urlOrQuery?: string) => {

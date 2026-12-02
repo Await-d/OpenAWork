@@ -19,10 +19,12 @@ function makeInput(overrides: Partial<TerminalCommandItemsInput> = {}): Terminal
     sessionReady: true,
     creating: false,
     splitDirections: ['row', 'column'],
+    pinned: false,
     onRequestCreate: vi.fn(),
     onRequestSplit: vi.fn(),
     onRequestKill: vi.fn(),
     onRequestRename: vi.fn(),
+    onRequestTogglePin: vi.fn(),
     onRequestCloseOthers: vi.fn(),
     onRequestCloseAll: vi.fn(),
     ...overrides,
@@ -50,6 +52,7 @@ describe('buildTerminalCommandItems', () => {
       'terminal-split-column',
       'terminal-kill',
       'terminal-rename',
+      'terminal-pin',
       'terminal-close-others',
       'terminal-close-all',
     ]);
@@ -59,6 +62,7 @@ describe('buildTerminalCommandItems', () => {
       '向下拆分',
       '终止终端',
       '重命名',
+      '固定终端',
       '关闭其他终端',
       '关闭全部终端',
     ]);
@@ -76,6 +80,7 @@ describe('buildTerminalCommandItems', () => {
       'terminal-split-column',
       'terminal-kill',
       'terminal-rename',
+      'terminal-pin',
       'terminal-close-others',
       'terminal-close-all',
     ]);

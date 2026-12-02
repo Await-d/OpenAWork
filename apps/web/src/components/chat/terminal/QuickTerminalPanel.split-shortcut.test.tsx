@@ -174,7 +174,7 @@ beforeEach(() => {
   useUIStateStore.setState({
     lastChatPath: null,
     terminalLayoutBySession: {},
-    quickTerminalActiveIdByWorkspace: {},
+    quickTerminalActiveIdBySession: {},
   });
 });
 
@@ -188,7 +188,7 @@ afterEach(() => {
   useUIStateStore.setState({
     lastChatPath: null,
     terminalLayoutBySession: {},
-    quickTerminalActiveIdByWorkspace: {},
+    quickTerminalActiveIdBySession: {},
   });
 });
 

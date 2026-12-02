@@ -71,7 +71,8 @@ function makeActions(): TerminalPaneActions {
     mergeOthersIntoPane: vi.fn(),
     selectTerminal: vi.fn(),
     closeTerminal: vi.fn(),
-    closeTerminals: vi.fn(),
+    closeOtherTerminals: vi.fn(),
+    setTerminalPinned: vi.fn(),
     closeAllTerminals: vi.fn(),
     renameTerminal: vi.fn(),
     clearTerminal: vi.fn(),
@@ -235,7 +236,7 @@ describe('内容区右键「重命名」请求通道', () => {
     expect(actions.closeTerminal).not.toHaveBeenCalled();
 
     click('terminal-close-others');
-    expect(actions.closeTerminals).toHaveBeenCalledWith(['t2']);
+    expect(actions.closeOtherTerminals).toHaveBeenCalledWith('t1');
 
     click('terminal-close-all');
     expect(actions.closeAllTerminals).toHaveBeenCalledTimes(1);

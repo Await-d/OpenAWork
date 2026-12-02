@@ -568,15 +568,18 @@ export function TerminalPane({ paneId, terminals, activeTerminalId }: TerminalPa
   }, [renameRequest, paneId, terminals, clearRenameRequest]);
 
   /**
-   * 「关闭其他」的唯一实现：关闭本组除 `exceptTerminalId` 外的终端。
+   * 「关闭其他」的唯一实现：交给面板层走**服务端全量**（保留 `keepTerminalId`）。
+   *
+   * 这里刻意不在本地算「其他是哪几个」：列表接口有取数上限，本 pane 的 `terminals`
+   * 只是其中一部分，本地拼出来的目标集合会漏（现场：点了关闭，tab 条上还有没关掉的）。
    * 保留谁由调用方给定 —— ⋯ / 内容区菜单保留 active 终端，tab 右键菜单保留被点击的 tab。
    */
-  const closeOtherTerminals = (exceptTerminalId: string | null): void => {
-    actions.closeTerminals(
-      terminals
-        .filter((terminal) => terminal.terminalId !== exceptTerminalId)
-        .map((terminal) => terminal.terminalId),
-    );
+  const closeOtherTerminals = (keepTerminalId: string | null): void => {
+    if (keepTerminalId === null) {
+      actions.closeAllTerminals();
+      return;
+    }
+    actions.closeOtherTerminals(keepTerminalId);
   };
 
   const paneMenuItems = buildTerminalCommandItems({
@@ -586,6 +589,7 @@ export function TerminalPane({ paneId, terminals, activeTerminalId }: TerminalPa
     creating: busy,
     splitDisabledReason,
     splitDirections: splitMenuDirections,
+    pinned: activeTerminal?.pinned === true,
     onRequestCreate: () => actions.createTerminal(paneId),
     onRequestSplit: (direction) => actions.splitPane(paneId, direction),
     onRequestKill: () => {
@@ -595,6 +599,10 @@ export function TerminalPane({ paneId, terminals, activeTerminalId }: TerminalPa
     // 与持有输入框状态的 tab 条不是同一棵子树（见 TerminalLayoutContext 的说明）。
     onRequestRename: () => {
       if (activeTerminal !== null) requestRename(paneId, activeTerminal.terminalId);
+    },
+    onRequestTogglePin: () => {
+      if (activeTerminal === null) return;
+      actions.setTerminalPinned(activeTerminal.terminalId, activeTerminal.pinned !== true);
     },
     onRequestCloseOthers: () => closeOtherTerminals(activeTerminalId),
     onRequestCloseAll: () => actions.closeAllTerminals(),
@@ -617,12 +625,17 @@ export function TerminalPane({ paneId, terminals, activeTerminalId }: TerminalPa
       splitDisabledReason,
       splitDirections: splitMenuDirections,
       target: { long: '该终端', short: '该终端' },
+      pinned: terminals.find((terminal) => terminal.terminalId === terminalId)?.pinned === true,
       onRequestCreate: () => actions.createTerminal(paneId),
       onRequestSplit: (direction) => actions.splitPane(paneId, direction),
       onRequestKill: () => actions.killTerminal(terminalId),
       // 复用 phase-1 的重命名请求通道：tab 条持有输入框状态，菜单在 pane 内构建，
       // 两个入口必须走同一套「请求 → 目标 pane 消费 → startRename」，不允许第二条。
       onRequestRename: () => requestRename(paneId, terminalId),
+      onRequestTogglePin: () => {
+        const target = terminals.find((terminal) => terminal.terminalId === terminalId);
+        actions.setTerminalPinned(terminalId, target?.pinned !== true);
+      },
       onRequestCloseOthers: () => closeOtherTerminals(terminalId),
       onRequestCloseAll: () => actions.closeAllTerminals(),
     });

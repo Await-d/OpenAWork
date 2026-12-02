@@ -376,12 +376,15 @@ describe('CdpLiveEngine 指针输入', () => {
     await waitFor(() => {
       expect(mouseMoves(harness)).toHaveLength(1);
     });
+    // `buttons: 0` 是「明确没有按键」：悬停移动带上它，CDP 才不会把这次移动
+    // 误读成拖动（拖动时该字段为 1，见下面的按键掩码用例）。
     expect(mouseMoves(harness)[0]).toEqual({
       ch: 'input',
       kind: 'mouse',
       type: 'mouseMoved',
       x: 40,
       y: 70,
+      buttons: 0,
     });
   });
 
@@ -401,6 +404,49 @@ describe('CdpLiveEngine 指针输入', () => {
     // 再等一帧：仍不应有第二条。
     await new Promise((resolve) => setTimeout(resolve, 30));
     expect(mouseMoves(harness)).toHaveLength(1);
+  });
+
+  /**
+   * 回归：拖动期间的移动必须携带 `buttons` 位掩码。
+   *
+   * CDP 的 `Input.dispatchMouseEvent` 靠 `buttons` 判断「这条移动是按着键的拖动」。
+   * 缺了它，Blink 收到的是「无按键悬停」：按下时建立的选择锚点立刻作废，用户按住
+   * 鼠标选文本只能选中起手那一点——现场反馈正是「跟手一下就断」。
+   */
+  it('拖动期间的移动携带按键掩码（文本选择才能连续扩展）', async () => {
+    const harness = createSessionHarness();
+    const { surface } = armSurface(harness, { pickArmed: false });
+
+    fireEvent.mouseDown(surface, { clientX: 20, clientY: 60, button: 0, buttons: 1 });
+    fireEvent.mouseMove(surface, { clientX: 30, clientY: 60, buttons: 1 });
+    fireEvent.mouseMove(surface, { clientX: 40, clientY: 62, buttons: 1 });
+    fireEvent.mouseUp(surface, { clientX: 40, clientY: 62, button: 0, buttons: 0 });
+
+    const pressed = harness.sent.find((message) => message['type'] === 'mousePressed');
+    // DOM 在 mousedown 时已把左键计入掩码，与 CDP 对 mousePressed 的期望一致。
+    expect(pressed?.['buttons']).toBe(1);
+
+    await waitFor(() => {
+      expect(mouseMoves(harness).length).toBeGreaterThan(0);
+    });
+    for (const move of mouseMoves(harness)) {
+      expect(move['buttons']).toBe(1);
+    }
+
+    const released = harness.sent.find((message) => message['type'] === 'mouseReleased');
+    expect(released?.['buttons']).toBe(0);
+  });
+
+  it('未按键的悬停移动携带 buttons=0，不会被误读成拖动', async () => {
+    const harness = createSessionHarness();
+    const { surface } = armSurface(harness, { pickArmed: false });
+
+    fireEvent.mouseMove(surface, { clientX: 20, clientY: 60, buttons: 0 });
+
+    await waitFor(() => {
+      expect(mouseMoves(harness)).toHaveLength(1);
+    });
+    expect(mouseMoves(harness)[0]?.['buttons']).toBe(0);
   });
 });
 

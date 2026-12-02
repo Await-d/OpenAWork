@@ -180,6 +180,7 @@ export function TerminalTabStrip({
               className="terminal-tab"
               data-active={isActive ? 'true' : 'false'}
               data-status={isClosed ? 'closed' : undefined}
+              data-pinned={term.pinned === true ? 'true' : undefined}
               data-source={isUser ? 'user' : 'agent'}
               data-producing={producing ? 'true' : undefined}
               data-testid={`terminal-tab-${term.terminalId}`}
@@ -245,6 +246,38 @@ export function TerminalTabStrip({
                     }
               }
             >
+              {/*
+                固定标识（📌 的极简矢量形态：圆环 + 斜柄）。
+                为什么不用 emoji：跨平台字形差异大、且会带颜色与行高抖动；
+                这里按设计 token 用 `currentColor` + 强调色，与其他装饰元素同一套规则。
+                语义只在视觉层（`aria-hidden`）：「已固定」的信息由菜单项文案与
+                `data-pinned` 承载，不给 tab 增加读屏噪音（label 已有一层 aria-label）。
+              */}
+              {term.pinned === true ? (
+                <svg
+                  className="terminal-tab__pin"
+                  data-testid={`terminal-tab-pin-${term.terminalId}`}
+                  aria-hidden="true"
+                  viewBox="0 0 16 16"
+                  width="11"
+                  height="11"
+                >
+                  <circle
+                    cx="10.4"
+                    cy="5.6"
+                    r="3.4"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.7"
+                  />
+                  <path
+                    d="M7.9 8.1 2.9 13.1"
+                    stroke="currentColor"
+                    strokeWidth="1.7"
+                    strokeLinecap="round"
+                  />
+                </svg>
+              ) : null}
               {isClosed ? (
                 <span
                   className="terminal-tab__status"

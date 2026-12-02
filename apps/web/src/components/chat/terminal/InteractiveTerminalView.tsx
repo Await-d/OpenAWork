@@ -9,7 +9,8 @@
  *  - 搜索：Ctrl/⌘+F，SearchAddon 增量查找 + 「无结果」反馈；
  *  - 剪贴板：Ctrl/⌘+Shift+C / +Shift+V，走输入队列而非 `term.paste()`；
  *    **读不到剪贴板时**（http + 内网 IP 没有 Clipboard API）`+Shift+V` 放行给浏览器
- *    原生粘贴，右键「粘贴」改为聚焦终端 + 可执行指引 —— 详见 `terminal-key-handlers.ts`；
+ *    原生粘贴，右键「粘贴」改为进入等待粘贴状态（引导浮层 + 捕获一次 `paste`）——
+ *    详见 `terminal-key-handlers.ts` 与 `TerminalNativePastePrompt`；
  *  - 清屏：Ctrl/⌘+K 清本地缓冲，Ctrl/⌘+L 发 `\x0c` 交给 shell；
  *  - 右键菜单：面板命令段（新建 / 拆分 / 终止 / 重命名 / 关闭）+ 复制 / 粘贴 / 全选 / 清屏 / 搜索 / 选中即复制；
  *  - 焦点环：容器 `:focus-within` 显示 accent 描边。
@@ -17,6 +18,7 @@
 
 import type { SessionTerminalView } from '../../conversation-runtime/terminals/terminals-api.js';
 import { TerminalContextMenu, type TerminalContextMenuItem } from './TerminalContextMenu.js';
+import { TerminalNativePastePrompt } from './TerminalNativePastePrompt.js';
 import { TerminalPasteConfirm } from './TerminalPasteConfirm.js';
 import { TerminalScrollToBottomButton } from './TerminalScrollToBottomButton.js';
 import { TerminalSearchBar } from './TerminalSearchBar.js';
@@ -181,7 +183,13 @@ export function InteractiveTerminalView({
           onCancel={session.cancelPaste}
         />
       ) : null}
-      {session.notice && !session.pastePrompt ? (
+      {session.nativePaste && !session.pastePrompt ? (
+        <TerminalNativePastePrompt
+          reason={session.nativePaste.reason}
+          onCancel={session.cancelNativePaste}
+        />
+      ) : null}
+      {session.notice && !session.pastePrompt && !session.nativePaste ? (
         <div className="terminal-notice" role="status" data-testid="terminal-notice">
           <span>{session.notice}</span>
           <button

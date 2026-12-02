@@ -19,6 +19,7 @@ import type { TerminalLayout } from './layout/types.js';
 const api = vi.hoisted(() => ({
   createSessionTerminal: vi.fn(),
   closeTerminal: vi.fn(),
+  closeAllSessionTerminals: vi.fn(),
   writeTerminalStdin: vi.fn(),
   killSessionTerminal: vi.fn(),
   restartSessionTerminal: vi.fn(),
@@ -27,6 +28,7 @@ const api = vi.hoisted(() => ({
 vi.mock('../../conversation-runtime/terminals/terminals-api.js', () => ({
   createSessionTerminal: api.createSessionTerminal,
   closeTerminal: api.closeTerminal,
+  closeAllSessionTerminals: api.closeAllSessionTerminals,
   writeTerminalStdin: api.writeTerminalStdin,
   killSessionTerminal: api.killSessionTerminal,
   restartSessionTerminal: api.restartSessionTerminal,
@@ -170,6 +172,9 @@ beforeEach(() => {
   vi.clearAllMocks();
   api.createSessionTerminal.mockResolvedValue({ terminal: makeTerminal({ terminalId: 't-new' }) });
   api.closeTerminal.mockResolvedValue({ ok: true });
+  // 批量关闭现在走**服务端全量**（一个请求），默认返回「什么都没关」，
+  // 需要断言具体效果的用例自己 set 返回值。
+  api.closeAllSessionTerminals.mockResolvedValue({ closed: [], kept: [], failed: [], total: 0 });
   api.writeTerminalStdin.mockResolvedValue({ ok: true });
   // 端口页替身：空快照（不支持端口枚举），页签切换测试只关心渲染了哪个面板。
   portsClient.list.mockResolvedValue({
@@ -191,7 +196,7 @@ beforeEach(() => {
   });
   useUIStateStore.setState({
     quickTerminalHeight: 280,
-    quickTerminalActiveIdByWorkspace: {},
+    quickTerminalActiveIdBySession: {},
     lastChatPath: null,
     terminalLayoutBySession: {},
     terminalPanelMaximized: false,
@@ -203,7 +208,7 @@ afterEach(() => {
   restoreMatchMedia();
   useUIStateStore.setState({
     quickTerminalHeight: 280,
-    quickTerminalActiveIdByWorkspace: {},
+    quickTerminalActiveIdBySession: {},
     lastChatPath: null,
     terminalLayoutBySession: {},
     terminalPanelMaximized: false,
@@ -381,10 +386,17 @@ describe('QuickTerminalPanel', () => {
     });
   });
 
-  it('⋯ → 关闭其他终端：只关闭非激活终端并 reload', async () => {
+  it('⋯ → 关闭其他终端：改走服务端全量（保留 active），不再逐个调 /close', async () => {
     // 固定激活位（terminal-1）：本用例断言「保留 active、关闭其余」，不覆盖回落选择。
+    // 激活 tab 按会话记忆（`lastChatPath: null` → 桶键 `__default__`）。
     useUIStateStore.setState({
-      quickTerminalActiveIdByWorkspace: { [WORKSPACE]: 'terminal-1' },
+      quickTerminalActiveIdBySession: { __default__: 'terminal-1' },
+    });
+    api.closeAllSessionTerminals.mockResolvedValue({
+      closed: ['terminal-2', 'terminal-3'],
+      kept: ['terminal-1'],
+      failed: [],
+      total: 3,
     });
     const { onReload } = renderPanel([
       makeTerminal(),
@@ -396,20 +408,31 @@ describe('QuickTerminalPanel', () => {
     fireEvent.click(screen.getByRole('menuitem', { name: /关闭其他终端/ }));
 
     await waitFor(() => {
-      expect(api.closeTerminal).toHaveBeenCalledTimes(2);
+      // 关键：目标集合由**服务端**遍历（本地只有一页，拼 id 会漏），
+      // 客户端只传「保留谁」。
+      expect(api.closeAllSessionTerminals).toHaveBeenCalledWith({
+        gatewayUrl: 'https://gateway.test',
+        sessionId: 'session-1',
+        token: 'token-1',
+        keepIds: ['terminal-1'],
+      });
       expect(onReload).toHaveBeenCalledTimes(1);
     });
-    const closedIds = api.closeTerminal.mock.calls.map(
-      (call) => (call[0] as { terminalId: string }).terminalId,
-    );
-    expect(closedIds).toEqual(['terminal-2', 'terminal-3']);
+    // 不再逐个发 /close（旧实现是 N 次请求 + 一页内算目标集合）。
+    expect(api.closeTerminal).not.toHaveBeenCalled();
     // 激活终端保持选中，且持久化的激活 id 未被清空。
-    expect(useUIStateStore.getState().quickTerminalActiveIdByWorkspace[WORKSPACE]).toBe(
+    expect(useUIStateStore.getState().quickTerminalActiveIdBySession.__default__).toBe(
       'terminal-1',
     );
   });
 
-  it('⋯ → 关闭全部终端：关闭所有 tab、清空持久化激活 id 并 reload', async () => {
+  it('⋯ → 关闭全部终端：改走服务端全量（无 keepIds），清空持久化激活 id 并 reload', async () => {
+    api.closeAllSessionTerminals.mockResolvedValue({
+      closed: ['terminal-1', 'terminal-2'],
+      kept: [],
+      failed: [],
+      total: 2,
+    });
     const { onReload, view } = renderPanel([
       makeTerminal(),
       makeTerminal({ terminalId: 'terminal-2' }),
@@ -419,9 +442,15 @@ describe('QuickTerminalPanel', () => {
     fireEvent.click(screen.getByRole('menuitem', { name: '关闭全部终端' }));
 
     await waitFor(() => {
-      expect(api.closeTerminal).toHaveBeenCalledTimes(2);
+      // 不传 keepIds = 关闭全部；固定终端的跳过由服务端负责。
+      expect(api.closeAllSessionTerminals).toHaveBeenCalledWith({
+        gatewayUrl: 'https://gateway.test',
+        sessionId: 'session-1',
+        token: 'token-1',
+      });
       expect(onReload).toHaveBeenCalledTimes(1);
     });
+    expect(api.closeTerminal).not.toHaveBeenCalled();
 
     // reload 后列表清空 → 面板把持久化的激活 id 收敛为「无」。
     view.rerender(
@@ -442,7 +471,7 @@ describe('QuickTerminalPanel', () => {
 
     await waitFor(() => {
       expect(
-        useUIStateStore.getState().quickTerminalActiveIdByWorkspace[WORKSPACE] ?? null,
+        useUIStateStore.getState().quickTerminalActiveIdBySession.__default__ ?? null,
       ).toBeNull();
     });
     expect(screen.getByText(/没有运行中的终端/)).toBeTruthy();

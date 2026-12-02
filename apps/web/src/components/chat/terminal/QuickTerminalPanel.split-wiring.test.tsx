@@ -134,7 +134,7 @@ beforeEach(() => {
   useUIStateStore.setState({
     lastChatPath: null,
     terminalLayoutBySession: {},
-    quickTerminalActiveIdByWorkspace: {},
+    quickTerminalActiveIdBySession: {},
   });
 });
 
@@ -148,7 +148,7 @@ afterEach(() => {
   useUIStateStore.setState({
     lastChatPath: null,
     terminalLayoutBySession: {},
-    quickTerminalActiveIdByWorkspace: {},
+    quickTerminalActiveIdBySession: {},
   });
 });
 
@@ -496,7 +496,9 @@ describe('T-12：drop 的落盘接线（panel 层 commit）', () => {
   it('隐式单组（layout === null）：组内重排物化单 pane 树并持久化新顺序', () => {
     hook.layout = null;
     // 固定激活位（t1）：本用例断言重排，激活继承不随「缺省激活最新终端」的回落漂移。
-    useUIStateStore.setState({ quickTerminalActiveIdByWorkspace: { [WORKSPACE]: 't1' } });
+    // 激活 tab 按**会话**记忆（`lastChatPath: null` → 桶键 `__default__`），不再按
+    // workspace 存 —— 终端 id 是会话级的，两把钥匙对不上就会在切换时丢记忆。
+    useUIStateStore.setState({ quickTerminalActiveIdBySession: { __default__: 't1' } });
     const { container } = renderPanel([
       makeTerminal({ terminalId: 't1' }),
       makeTerminal({ terminalId: 't2' }),
@@ -541,7 +543,9 @@ describe('T-12：drop 的落盘接线（panel 层 commit）', () => {
   it('隐式单组的 index 与已物化路径同口径：拖到末个 tab 右半 → 顺序与「移除后再插入」一致', () => {
     hook.layout = null;
     // 同上：固定激活位，断言只覆盖顺序语义。
-    useUIStateStore.setState({ quickTerminalActiveIdByWorkspace: { [WORKSPACE]: 't1' } });
+    // 激活 tab 按**会话**记忆（`lastChatPath: null` → 桶键 `__default__`），不再按
+    // workspace 存 —— 终端 id 是会话级的，两把钥匙对不上就会在切换时丢记忆。
+    useUIStateStore.setState({ quickTerminalActiveIdBySession: { __default__: 't1' } });
     const { container } = renderPanel([
       makeTerminal({ terminalId: 't1' }),
       makeTerminal({ terminalId: 't2' }),

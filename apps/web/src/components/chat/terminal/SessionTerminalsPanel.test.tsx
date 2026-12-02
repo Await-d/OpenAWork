@@ -28,6 +28,20 @@ vi.mock('./InteractiveTerminalView.js', () => ({
   ),
 }));
 
+/**
+ * 批量动作已改为走**服务端全量**（`closeAllSessionTerminals`），因此只打桩这一个导出，
+ * 其余（`closeTerminal` / `deleteSessionTerminal` / `restartSessionTerminal`）保持真实：
+ * 单行动作仍走它们，而测试不触发那些路径。
+ */
+const batchApi = vi.hoisted(() => ({ closeAllSessionTerminals: vi.fn() }));
+
+vi.mock('../../conversation-runtime/terminals/terminals-api.js', async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import('../../conversation-runtime/terminals/terminals-api.js')
+  >()),
+  closeAllSessionTerminals: batchApi.closeAllSessionTerminals,
+}));
+
 function makeTerminal(overrides: Partial<SessionTerminalView>): SessionTerminalView {
   return {
     terminalId: 'term_default',
@@ -168,6 +182,8 @@ const twoRunningAndOneClosed = [
 describe('SessionTerminalsPanel 筛选与批量', () => {
   afterEach(() => {
     cleanup();
+    // 批量动作的替身跨用例复用：不 reset 会让「有没有被调用」的断言带上上一条用例的残留。
+    batchApi.closeAllSessionTerminals.mockReset();
   });
 
   it('按状态筛选后只保留对应行', () => {
@@ -223,24 +239,48 @@ describe('SessionTerminalsPanel 筛选与批量', () => {
     expect(screen.getByText('npm run dev')).toBeTruthy();
   });
 
-  it('批量终止会对每个运行中终端各调用一次', async () => {
+  it('批量终止走服务端全量（不带 onlyIds），不再逐个调 /kill', async () => {
+    batchApi.closeAllSessionTerminals.mockResolvedValue({
+      closed: ['term_dev', 'term_test'],
+      kept: [],
+      failed: [],
+      total: 2,
+    });
     const onKill = vi.fn(async () => {});
+    const onReload = vi.fn();
     render(
       <SessionTerminalsPanel
         {...baseProps}
         terminals={twoRunningAndOneClosed}
         onKillTerminal={onKill}
+        onReload={onReload}
       />,
     );
 
     fireEvent.click(screen.getByRole('button', { name: /终止全部运行中/ }));
 
-    await waitFor(() => expect(onKill).toHaveBeenCalledTimes(2));
-    expect(onKill).toHaveBeenCalledWith('term_dev');
-    expect(onKill).toHaveBeenCalledWith('term_test');
+    await waitFor(() => {
+      // 关键：不传 `onlyIds` = 服务端遍历该会话**全部**活跃终端。
+      // 旧实现是 `Promise.all(ids.map(onKillTerminal))`，目标集合来自本页
+      // （`limit: 50`），第 51 条起永远停不掉。
+      expect(batchApi.closeAllSessionTerminals).toHaveBeenCalledWith({
+        gatewayUrl: 'https://gateway.test',
+        sessionId: 'session-1',
+        token: 'test-token',
+        mode: 'kill-active',
+      });
+    });
+    expect(onKill).not.toHaveBeenCalled();
+    await waitFor(() => expect(onReload).toHaveBeenCalled());
   });
 
-  it('筛选后批量按钮只作用于可见行', async () => {
+  it('筛选后批量终止把可见行作为 onlyIds 下发给服务端', async () => {
+    batchApi.closeAllSessionTerminals.mockResolvedValue({
+      closed: ['term_dev'],
+      kept: [],
+      failed: [],
+      total: 1,
+    });
     const onKill = vi.fn(async () => {});
     render(
       <SessionTerminalsPanel
@@ -255,8 +295,17 @@ describe('SessionTerminalsPanel 筛选与批量', () => {
     });
     fireEvent.click(screen.getByRole('button', { name: /终止全部运行中/ }));
 
-    await waitFor(() => expect(onKill).toHaveBeenCalledTimes(1));
-    expect(onKill).toHaveBeenCalledWith('term_dev');
+    await waitFor(() => {
+      // 筛选态下必须把筛出来的 id 传下去：「终止全部活跃」是「停掉我筛出来的这几个」。
+      expect(batchApi.closeAllSessionTerminals).toHaveBeenCalledWith({
+        gatewayUrl: 'https://gateway.test',
+        sessionId: 'session-1',
+        token: 'test-token',
+        mode: 'kill-active',
+        onlyIds: ['term_dev'],
+      });
+    });
+    expect(onKill).not.toHaveBeenCalled();
   });
 
   it('展示同步状态文案', () => {

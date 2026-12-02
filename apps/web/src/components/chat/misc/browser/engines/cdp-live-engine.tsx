@@ -989,6 +989,9 @@ export function CdpLiveEngine({
       y: point.y,
       button: toMouseButton(event.button),
       clickCount: 1,
+      // DOM 的 `buttons` 在 mousedown 时**已包含**刚按下的键（左键 = 1），与 CDP 对
+      // `mousePressed` 的期望一致（Playwright 的 `mouse.down` 同语义）。
+      buttons: event.buttons,
     });
   };
 
@@ -1010,6 +1013,8 @@ export function CdpLiveEngine({
       y: point.y,
       button: toMouseButton(event.button),
       clickCount: 1,
+      // 松开后 DOM 已清位（通常为 0），与 CDP 对 `mouseReleased` 的期望一致。
+      buttons: event.buttons,
     });
   };
 
@@ -1019,12 +1024,16 @@ export function CdpLiveEngine({
     // 拖动（按下未松开）期间由 pointer batch 立即发送首点、按动画帧合并后续坐标：
     // 保留首点跟手，同时避免硬件高频 mousemove 把远端输入与 screencast 一起洪泛。
     // 悬停 / 无按键移动仍然走按帧合并，把噪声压下去（悬停对延迟不敏感）。
+    //
+    // `event.buttons` 必须一路带到 CDP：它才是「这条移动是按着键的拖动」的凭据。
+    // 缺了它，远端会把拖动读成悬停，按下时建立的选择锚点立刻作废 —— 拖选文本
+    // 只能选中起手那一点（现场反馈正是「跟手一下就断」）。
     if (draggingRef.current) {
-      pointerInput.moveImmediate(point);
+      pointerInput.moveImmediate(point, event.buttons);
       return;
     }
     // 同一帧内只发最后一次坐标：`mouseMoved` 是纯噪声洪泛的主要来源。
-    pointerInput.move(point);
+    pointerInput.move(point, event.buttons);
   };
 
   /**

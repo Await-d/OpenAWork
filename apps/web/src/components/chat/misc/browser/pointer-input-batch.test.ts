@@ -213,4 +213,33 @@ describe('createPointerInputBatch', () => {
       { ch: 'input', kind: 'mouse', type: 'mouseMoved', x: 30, y: 30 },
     ]);
   });
+
+  /**
+   * 回归：拖动期间的每一条移动都要带按键掩码。
+   *
+   * 这一层是批处理收口点——首点（立即上行）与后续点（按帧合并）都得带。漏掉任一条，
+   * 远端就会把它读成「无按键移动」，文本选择在那一刻中断（「跟手一下就断」）。
+   */
+  it('拖动移动携带按键掩码：首点与合并后的点都不能丢', () => {
+    const { batch, sent, flush } = setup();
+
+    batch.moveImmediate({ x: 10, y: 10 }, 1);
+    batch.moveImmediate({ x: 20, y: 20 }, 1);
+    batch.moveImmediate({ x: 30, y: 30 }, 1);
+    flush();
+
+    expect(sent).toEqual([
+      { ch: 'input', kind: 'mouse', type: 'mouseMoved', x: 10, y: 10, buttons: 1 },
+      { ch: 'input', kind: 'mouse', type: 'mouseMoved', x: 30, y: 30, buttons: 1 },
+    ]);
+  });
+
+  it('未提供按键掩码时不下发该字段（悬停 / 老宿主保持原语义）', () => {
+    const { batch, sent, flush } = setup();
+
+    batch.move({ x: 4, y: 4 });
+    flush();
+
+    expect(sent).toEqual([{ ch: 'input', kind: 'mouse', type: 'mouseMoved', x: 4, y: 4 }]);
+  });
 });

@@ -605,10 +605,12 @@ describe('InteractiveTerminalView', () => {
   describe('内容区右键菜单的面板命令段', () => {
     function renderWithCommandMenu() {
       const commands = {
+        pinned: false,
         onRequestCreate: vi.fn(),
         onRequestSplit: vi.fn(),
         onRequestKill: vi.fn(),
         onRequestRename: vi.fn(),
+        onRequestTogglePin: vi.fn(),
         onRequestCloseOthers: vi.fn(),
         onRequestCloseAll: vi.fn(),
       };
@@ -645,6 +647,7 @@ describe('InteractiveTerminalView', () => {
         'terminal-context-menu-terminal-split-column',
         'terminal-context-menu-terminal-kill',
         'terminal-context-menu-terminal-rename',
+        'terminal-context-menu-terminal-pin',
         'terminal-context-menu-terminal-close-others',
         'terminal-context-menu-terminal-close-all',
         'terminal-context-menu-copy',
@@ -683,8 +686,101 @@ describe('InteractiveTerminalView', () => {
       expect(commands.onRequestRename).toHaveBeenCalledTimes(1);
 
       expect(commands.onRequestSplit).not.toHaveBeenCalled();
-      expect(commands.onRequestCloseOthers).not.toHaveBeenCalled();
       expect(commands.onRequestCloseAll).not.toHaveBeenCalled();
+    });
+  });
+
+  /**
+   * 内网 HTTP 是**常态**而不是边缘：非安全上下文里浏览器不提供 Clipboard API，
+   * `execCommand('paste')` 也早已被移除。此时点「粘贴」必须进入等待原生粘贴的
+   * 状态并真正接住那次 Ctrl+V，而不是弹一句「环境不支持」把用户丢在那里。
+   */
+  describe('内网 HTTP（非安全上下文）下的粘贴', () => {
+    function openMenu(): void {
+      fireEvent.contextMenu(screen.getByTestId('terminal-surface'), { clientX: 40, clientY: 60 });
+    }
+
+    function stdinBodies(): unknown[] {
+      return fetchMock.mock.calls
+        .filter((call) => String(call[0]).endsWith('/stdin'))
+        .map((call) => JSON.parse(String((call[1] as RequestInit).body)));
+    }
+
+    /**
+     * 派发一次真实的 `paste` 事件（带 clipboardData）。
+     * 返回 `defaultPrevented`：等待态下必须被截停，否则会与 xterm 的
+     * textarea 各自注入一遍。
+     */
+    function dispatchPaste(target: Element, text: string): boolean {
+      const event = new Event('paste', { bubbles: true, cancelable: true });
+      Object.defineProperty(event, 'clipboardData', {
+        value: { getData: (type: string) => (type === 'text/plain' ? text : '') },
+      });
+      target.dispatchEvent(event);
+      return event.defaultPrevented;
+    }
+
+    it('点「粘贴」进入等待态，且不再弹「读不到剪贴板」的错误', async () => {
+      renderView();
+      openMenu();
+      // 菜单提示应指向 Ctrl+V（带 Shift 的组合在这里不必要，提示更简单的那个）。
+      expect(screen.getByTestId('terminal-context-menu-paste').textContent).toContain('Ctrl+V');
+
+      fireEvent.click(screen.getByTestId('terminal-context-menu-paste'));
+
+      const prompt = await screen.findByTestId('terminal-native-paste');
+      expect(prompt.textContent).toContain('按 Ctrl+V 粘贴');
+      // 关键回归：不是错误条，而是可操作的等待态。
+      expect(screen.queryByTestId('terminal-notice')).toBeNull();
+    });
+
+    it('按 Ctrl+V 捕获文本并按粘贴保护注入，浮层自动收起', async () => {
+      renderView();
+      openMenu();
+      fireEvent.click(screen.getByTestId('terminal-context-menu-paste'));
+      await screen.findByTestId('terminal-native-paste');
+
+      const prevented = dispatchPaste(screen.getByTestId('terminal-surface'), 'echo hi');
+
+      expect(prevented).toBe(true);
+      // paste 事件在 React 事件系统之外派发，state 收敛要等一拍。
+      await waitFor(() => expect(screen.queryByTestId('terminal-native-paste')).toBeNull());
+      await waitFor(() => expect(stdinBodies()).toEqual([{ data: 'echo hi' }]));
+    });
+
+    it('Esc 取消等待，且不写入任何内容', async () => {
+      renderView();
+      openMenu();
+      fireEvent.click(screen.getByTestId('terminal-context-menu-paste'));
+      await screen.findByTestId('terminal-native-paste');
+
+      fireEvent.keyDown(screen.getByTestId('terminal-surface'), { key: 'Escape' });
+
+      await waitFor(() => expect(screen.queryByTestId('terminal-native-paste')).toBeNull());
+      // 等过输入队列的合并窗口，确认没有迟到的写入。
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      expect(stdinBodies()).toEqual([]);
+    });
+
+    it('粘贴内容为空时给出提示，不写入空串', async () => {
+      renderView();
+      openMenu();
+      fireEvent.click(screen.getByTestId('terminal-context-menu-paste'));
+      await screen.findByTestId('terminal-native-paste');
+
+      dispatchPaste(screen.getByTestId('terminal-surface'), '');
+
+      expect((await screen.findByTestId('terminal-notice')).textContent).toContain(
+        '剪贴板里没有可粘贴的文本',
+      );
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      expect(stdinBodies()).toEqual([]);
+    });
+
+    it('不在等待态时 paste 事件原样放行（交给 xterm 的原生粘贴路径）', () => {
+      renderView();
+      const prevented = dispatchPaste(screen.getByTestId('terminal-surface'), 'echo hi');
+      expect(prevented).toBe(false);
     });
   });
 });

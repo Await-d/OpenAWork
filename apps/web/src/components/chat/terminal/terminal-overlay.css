@@ -524,7 +524,118 @@
   outline-offset: 2px;
 }
 
+/* ── 原生粘贴等待浮层（非安全上下文） ──
+   这不是错误提示而是操作态：HTTP 访问时浏览器不开放剪贴板读取，点「粘贴」后
+   唯一可用的通道是用户按 Ctrl+V。配色走 accent（可操作）而不是 danger（故障），
+   否则用户第一反应会是「终端坏了」。 */
+.terminal-native-paste {
+  position: absolute;
+  bottom: 12px;
+  left: 50%;
+  z-index: 4;
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  max-width: min(560px, calc(100% - 24px));
+  padding: 12px 12px 12px 16px;
+  transform: translateX(-50%);
+  border: 1px solid var(--accent-border);
+  border-left: 3px solid var(--accent);
+  border-radius: 8px;
+  background: var(--bg-overlay);
+  box-shadow: var(--shadow-md);
+  color: var(--fg-default);
+}
+
+.terminal-native-paste__kbd {
+  flex: none;
+  padding: 2px 6px;
+  border: 1px solid var(--border-emphasis);
+  border-radius: 4px;
+  background: var(--bg-base);
+  color: var(--fg-strong);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+.terminal-native-paste__body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.terminal-native-paste__title {
+  margin: 0;
+  color: var(--fg-strong);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.terminal-native-paste__detail,
+.terminal-native-paste__reason,
+.terminal-native-paste__hint {
+  margin: 0;
+  font-size: 11px;
+  line-height: 16px;
+}
+
+.terminal-native-paste__detail {
+  color: var(--fg-muted);
+}
+
+.terminal-native-paste__reason {
+  color: var(--warning);
+}
+
+.terminal-native-paste__hint {
+  color: var(--fg-subtle);
+}
+
+.terminal-native-paste__cancel {
+  flex: none;
+  align-self: center;
+  margin-left: auto;
+  padding: 4px 8px;
+  border: 1px solid var(--border-default);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--fg-muted);
+  font-size: 11px;
+  cursor: pointer;
+  transition:
+    background 100ms cubic-bezier(0.4, 0, 0.2, 1),
+    color 100ms cubic-bezier(0.4, 0, 0.2, 1),
+    border-color 100ms cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+.terminal-native-paste__cancel:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-emphasis);
+  color: var(--fg-default);
+}
+
+.terminal-native-paste__cancel:active {
+  background: var(--bg-active);
+  color: var(--fg-strong);
+}
+
+.terminal-native-paste__cancel:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
 @media (max-width: 767px) {
+  .terminal-native-paste {
+    right: 8px;
+    bottom: 8px;
+    left: 8px;
+    max-width: none;
+    transform: none;
+  }
+
   .terminal-search-input {
     width: 112px;
   }
