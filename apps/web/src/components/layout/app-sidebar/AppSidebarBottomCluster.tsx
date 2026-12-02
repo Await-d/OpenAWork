@@ -5,6 +5,7 @@ import { NavLink } from 'react-router';
 import { BOTTOM_NAV_ITEMS, railIcon } from '../nav/RailIcon.js';
 import type { NavItem } from '../nav/RailIcon.js';
 import { navItemStyle } from './app-sidebar-hooks.js';
+import { SIDEBAR_MENU_MIN_WIDTH } from './app-sidebar-menu-metrics.js';
 
 type AppSidebarBottomClusterProps = {
   readonly expanded: boolean;
@@ -93,6 +94,9 @@ export function AppSidebarBottomCluster({
                 fontSize: 12,
                 fontWeight: 500,
                 whiteSpace: 'nowrap',
+                // 窄宽下 `expanded` 仍可能为真（浮层抽屉），长文案会溢出容器
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
               }}
             >
               更多
@@ -112,7 +116,14 @@ export function AppSidebarBottomCluster({
                 left: moreMenuPos.left,
                 transform: 'translateX(-50%)',
                 zIndex: 9999,
-                minWidth: 180,
+                // 与定位数学共用同一个常量：两处各写一份 180 会让菜单以错误的
+                // 中心点对齐按钮（`resolveSidebarMenuPosition` 按 180 算 left）。
+                minWidth: SIDEBAR_MENU_MIN_WIDTH,
+                // 横屏矮视口下的兜底：垂直已夹取，这里再保证菜单自身可滚动，
+                // 避免「设置 / 退出」被挤出视口后无处可去。
+                maxHeight: 'min(80dvh, 320px)',
+                overflowY: 'auto',
+                overflowX: 'hidden',
                 background: 'var(--bg-raised, var(--bg-base))',
                 border: '1px solid var(--border-default)',
                 borderRadius: 10,

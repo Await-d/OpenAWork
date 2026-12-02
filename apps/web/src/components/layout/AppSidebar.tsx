@@ -40,9 +40,20 @@ import { isWorkspaceGroupCollapsed } from '../../utils/session/session-grouping.
 import WorkspacePickerModal from '../common/modal/WorkspacePickerModal.js';
 import { buildWorkspacePickerDataSource } from '../common/modal/workspace-picker-data-source.js';
 import { buildTeamSessionRoute } from '../../utils/session/team-session-route.js';
+import type { ClassicSidebarPresentation } from './app-sidebar/use-classic-sidebar-presentation.js';
+import { resolveSidebarMenuPosition } from './app-sidebar/app-sidebar-menu-metrics.js';
+import './app-sidebar/classic-sidebar.css';
 
 const SIDEBAR_WIDTH = 260;
 const COLLAPSED_WIDTH = 56;
+
+/**
+ * 浮层抽屉的宽度上限。
+ *
+ * 用视口比例而不是固定 260：375px 屏幕上 260px 占 69%，即使浮层不挤压内容，
+ * 遮罩只剩 115px 也点不到（关不掉）。`min()` 保证窄屏按比例收窄、宽屏不超过 300。
+ */
+const OVERLAY_SIDEBAR_WIDTH = 'min(84vw, 300px)';
 
 export interface AppSidebarProps {
   accessToken: string | null;
@@ -51,6 +62,15 @@ export interface AppSidebarProps {
   onToggleTheme?: () => void;
   onLogout?: () => void;
   pendingPermissionIndicator?: boolean;
+  /**
+   * 呈现模式。缺省 `'inline'`——单独渲染本组件时行为与引入该 prop 之前逐字一致。
+   *
+   * `'overlay'` 下侧栏脱离文档流（`position: fixed`）并带遮罩，`expanded`
+   * 只由 `leftSidebarOpen` 决定，不再受持久化的 `navRailExpanded` 影响。
+   */
+  presentation?: ClassicSidebarPresentation;
+  /** 请求关闭（Esc / 遮罩点击）。仅 `overlay` 模式会被调用。 */
+  onRequestClose?: () => void;
 }
 
 export default function AppSidebar({
@@ -60,6 +80,8 @@ export default function AppSidebar({
   onToggleTheme,
   onLogout,
   pendingPermissionIndicator = false,
+  presentation = 'inline',
+  onRequestClose,
 }: AppSidebarProps) {
   const { navigate, preloadRoute, preloadChatRoute, openChatSession, handleNewTeamWorkspace } =
     useAppSidebarNavigation();
@@ -88,7 +110,19 @@ export default function AppSidebar({
   const chatSectionCollapsed = collapsedSessionGroups.includes('section:chat');
   const teamSectionCollapsed = collapsedSessionGroups.includes('section:team');
 
-  const expanded = (navRailExpandedPref ?? wideViewport) && leftSidebarOpen;
+  const isOverlayPresentation = presentation === 'overlay';
+  /**
+   * 浮层模式下 `expanded` 只由 `leftSidebarOpen` 决定。
+   *
+   * `navRailExpanded` 是**持久化偏好**，语义是「宽屏下侧栏要不要常驻展开」。
+   * 混进来会让桌面端的展开态污染窄视口：在 1280px 展开过一次之后，同一浏览器
+   * 窗口缩到 375px 仍是 `true`，侧栏直接吃掉 69% 视口且没有横向滚动条可退。
+   */
+  const expanded = isOverlayPresentation
+    ? leftSidebarOpen
+    : (navRailExpandedPref ?? wideViewport) && leftSidebarOpen;
+  /** 浮层抽屉此刻是否真的盖在内容上（决定遮罩、dialog 语义与 Esc 监听）。 */
+  const isDrawerOpen = isOverlayPresentation && expanded;
   const sidebarWidth = expanded ? SIDEBAR_WIDTH : COLLAPSED_WIDTH;
 
   // 对话工作区选择器的数据源（只服务渲染，不参与会话归属决策）。
@@ -107,13 +141,35 @@ export default function AppSidebar({
   const handleToggleRail = () => {
     if (leftSidebarOpen) {
       setLeftSidebarOpen(false);
-    } else {
-      setLeftSidebarOpen(true);
-      if (navRailExpandedPref === null && !wideViewport) {
-        toggleNavRailExpanded(wideViewport);
-      }
+      return;
+    }
+    setLeftSidebarOpen(true);
+    // 浮层模式下「展开」是瞬态动作，不落盘：写进 navRailExpanded 会让用户
+    // 回到桌面端时继承一个来自手机的展开态。
+    if (!isOverlayPresentation && navRailExpandedPref === null && !wideViewport) {
+      toggleNavRailExpanded(wideViewport);
     }
   };
+
+  /**
+   * 浮层抽屉的 Esc 关闭。
+   *
+   * 监听必须挂 `window`，不能挂 `role="dialog"` 的 `<nav>` —— 该元素没有
+   * `tabIndex`，焦点不在内部按钮时按键根本传不进来（同类缺陷已在
+   * `PermissionConfirmDialog` / `WorkspaceDeleteConfirmDialog` 上出现过）。
+   */
+  useEffect(() => {
+    if (!isDrawerOpen || !onRequestClose) {
+      return;
+    }
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        onRequestClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isDrawerOpen, onRequestClose]);
 
   const gatewayStatusLabel: Record<GatewayStatus, string> = {
     online: '已连接',
@@ -199,38 +255,23 @@ export default function AppSidebar({
     }
     const btn = moreBtnRef.current;
     if (!btn) return;
-    const rect = btn.getBoundingClientRect();
-    const MENU_WIDTH = 180;
-    const MARGIN = 8;
-    // 水平居中于按钮，但不超出视口
-    let left = rect.left + rect.width / 2;
-    if (left - MENU_WIDTH / 2 < MARGIN) {
-      left = MARGIN + MENU_WIDTH / 2;
-    } else if (left + MENU_WIDTH / 2 > window.innerWidth - MARGIN) {
-      left = window.innerWidth - MARGIN - MENU_WIDTH / 2;
-    }
-    setMoreMenuPos({
-      bottom: window.innerHeight - rect.top + 4,
-      left,
-    });
-    const handleResize = () => {
-      const r = btn.getBoundingClientRect();
-      let l = r.left + r.width / 2;
-      if (l - MENU_WIDTH / 2 < MARGIN) {
-        l = MARGIN + MENU_WIDTH / 2;
-      } else if (l + MENU_WIDTH / 2 > window.innerWidth - MARGIN) {
-        l = window.innerWidth - MARGIN - MENU_WIDTH / 2;
-      }
-      setMoreMenuPos({
-        bottom: window.innerHeight - r.top + 4,
-        left: l,
-      });
+    // 定位数学收敛到 `app-sidebar-menu-metrics.ts`：原先水平夹取在这里写了两遍
+    // （首次 + resize），而垂直方向完全没有夹取 —— 横屏矮视口下菜单顶部会被切掉。
+    const update = () => {
+      setMoreMenuPos(
+        resolveSidebarMenuPosition({
+          buttonRect: btn.getBoundingClientRect(),
+          viewportWidth: window.innerWidth,
+          viewportHeight: window.innerHeight,
+        }),
+      );
     };
-    window.addEventListener('resize', handleResize);
-    window.addEventListener('scroll', handleResize, true);
+    update();
+    window.addEventListener('resize', update);
+    window.addEventListener('scroll', update, true);
     return () => {
-      window.removeEventListener('resize', handleResize);
-      window.removeEventListener('scroll', handleResize, true);
+      window.removeEventListener('resize', update);
+      window.removeEventListener('scroll', update, true);
     };
   }, [showMoreMenu]);
 
@@ -348,14 +389,32 @@ export default function AppSidebar({
     <nav
       className="layout-app-sidebar"
       data-sidebar-expanded={expanded ? 'true' : 'false'}
+      data-sidebar-presentation={isOverlayPresentation ? 'overlay' : 'inline'}
+      {...(isDrawerOpen
+        ? { role: 'dialog' as const, 'aria-modal': true as const, 'aria-label': '主导航' }
+        : {})}
       style={{
-        width: sidebarWidth,
+        // 浮层用视口比例，避免 375px 上 260px 的固定值把遮罩挤到点不到
+        width: isDrawerOpen ? OVERLAY_SIDEBAR_WIDTH : sidebarWidth,
         flexShrink: 0,
         display: 'flex',
         flexDirection: 'column',
-        height: '100%',
+        height: isDrawerOpen ? '100dvh' : '100%',
         overflow: 'hidden',
-        transition: 'width 240ms cubic-bezier(0.4, 0, 0.2, 1)',
+        // inline 分支与引入呈现模式之前逐字一致：只有宽度过渡，无定位属性
+        ...(isDrawerOpen
+          ? {
+              position: 'fixed' as const,
+              top: 0,
+              left: 0,
+              zIndex: 60,
+              boxShadow: 'var(--shadow-lg)',
+              borderRight: '1px solid var(--border-default)',
+              animation: 'classic-sidebar-slide-in 200ms cubic-bezier(0.4, 0, 0.2, 1)',
+            }
+          : {
+              transition: 'width 240ms cubic-bezier(0.4, 0, 0.2, 1)',
+            }),
       }}
     >
       {/* ═══ 顶部区块 ═══ */}
@@ -367,6 +426,12 @@ export default function AppSidebar({
           padding: '8px 6px 6px',
           gap: 2,
           borderBottom: '1px solid var(--border-subtle)',
+          // 固定 chrome ≈ 190px（Logo 32 + 4×34 + padding）。视口高度不足时
+          // 若不给滚动，导航项会被根 nav 的 overflow:hidden 直接裁掉且无法到达
+          // —— 横屏手机（高 ~375px）扣掉底部块后就落在这个区间。
+          maxHeight: '50dvh',
+          overflowY: 'auto',
+          overflowX: 'hidden',
         }}
       >
         {/* Logo + 状态 + 折叠按钮 */}
@@ -440,6 +505,7 @@ export default function AppSidebar({
             aria-label={expanded ? '折叠侧边栏' : '展开侧边栏'}
             aria-pressed={expanded}
             onClick={handleToggleRail}
+            data-touch-target="sm"
             className="icon-btn"
             style={{
               display: 'flex',
@@ -505,6 +571,11 @@ export default function AppSidebar({
               {expanded && (
                 <span
                   style={{
+                    // 缺 flex/minWidth 时 span 的 min-width 是 auto（= 内容宽度），
+                    // 长标签会撑破 260px 容器并被根 nav 的 overflow:hidden 硬切，
+                    // 省略号反而不生效。补上这两条才有真正的 ellipsis。
+                    flex: 1,
+                    minWidth: 0,
                     fontSize: 12,
                     fontWeight: 500,
                     whiteSpace: 'nowrap',
@@ -623,6 +694,7 @@ export default function AppSidebar({
                   void newSession();
                 }}
                 title="新建会话"
+                data-touch-target="sm"
                 style={{
                   flexShrink: 0,
                   display: 'flex',
@@ -662,6 +734,7 @@ export default function AppSidebar({
                   openCreateWorkspacePicker();
                 }}
                 title="新建工作区"
+                data-touch-target="sm"
                 style={{
                   flexShrink: 0,
                   display: 'flex',
@@ -852,6 +925,7 @@ export default function AppSidebar({
                         type="button"
                         onClick={() => void newSession(group.workspacePath, group.sshConnectionId)}
                         title={`在 ${group.workspaceLabel} 中新建会话`}
+                        data-touch-target="sm"
                         style={{
                           flexShrink: 0,
                           display: 'flex',
@@ -1043,6 +1117,7 @@ export default function AppSidebar({
                   type="button"
                   onClick={handleNewTeamWorkspace}
                   title="新建团队工作区"
+                  data-touch-target="sm"
                   style={{
                     flexShrink: 0,
                     display: 'flex',
@@ -1167,6 +1242,7 @@ export default function AppSidebar({
               type="button"
               onClick={handleNewTask}
               title="新建任务"
+              data-touch-target="sm"
               className="icon-btn"
               style={{
                 display: 'flex',

@@ -22,7 +22,10 @@ export const navItemStyle: CSSProperties = {
   position: 'relative',
   display: 'flex',
   width: '100%',
-  minHeight: 34,
+  // 由 CSS 变量驱动：粗指针（触屏）下 `.layout-app-sidebar` 把它抬到 44px。
+  // 直接写死 34 的话，内联样式会压过任何媒体查询——这正是「26 处命中区 < 44px」
+  // 里最核心的那一处（导航项占 5 个）。
+  minHeight: 'var(--nav-item-min-height, 34px)',
   alignItems: 'center',
   gap: 10,
   borderRadius: 9,

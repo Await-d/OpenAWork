@@ -1,0 +1,89 @@
+/**
+ * 经典布局侧栏的响应式样式。
+ *
+ * ## 为什么单独一个文件
+ *
+ * `AppSidebar` 的 `className="layout-app-sidebar"` 此前是**死钩子**——全仓只有
+ * 产生方、没有任何 CSS 规则消费它，侧栏的全部外观都靠内联 style。而内联样式
+ * 优先级高于任何类规则，于是「用媒体查询把侧栏改成抽屉」在架构上做不到。
+ *
+ * 本文件只承担**无法由内联样式表达**的三件事：
+ *   ① 遮罩层（由 `LayoutClassic` 按需挂载，CSS 只负责视觉）
+ *   ② 抽屉滑入动画 + `prefers-reduced-motion` 兜底
+ *   ③ 粗指针（触屏）下的命中区放大 —— 内联的 `navItemStyle.minHeight` 已改为
+ *      读 `--nav-item-min-height`，否则这里同样会被内联压过
+ *
+ * 定位（`position: fixed` / `z-index`）刻意**不放在这里**：它由 React 依据
+ * `useClassicSidebarPresentation()` 的返回值决定，既避免 `!important`，
+ * 也保证 `inline` 分支的样式与改动前逐字一致。
+ */
+
+/* ── 抽屉遮罩 ── */
+
+.classic-sidebar-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 55;
+  background: color-mix(in srgb, var(--bg-base) 62%, transparent);
+  backdrop-filter: blur(2px);
+  animation: classic-sidebar-backdrop-in 160ms ease;
+}
+
+@keyframes classic-sidebar-backdrop-in {
+  from {
+    opacity: 0;
+  }
+}
+
+/* ── 抽屉滑入 ── */
+
+@keyframes classic-sidebar-slide-in {
+  from {
+    transform: translateX(-100%);
+  }
+}
+
+/* ── 触控热区 ──
+ *
+ * WCAG 2.2 AA 的下限是 24×24，但 Apple HIG / Material 都要求 44×44 才谈得上
+ * 「手指点得准」。这里用 **pointer 能力**而不是宽度断点：768–1179 的平板是
+ * 触屏，而任何宽度断点都覆盖不到它 —— `BaseSessionRow.css` 原先只写了
+ * `max-width: 640px`，平板触屏因此完全没有补偿。
+ */
+@media (hover: none), (pointer: coarse) {
+  .layout-app-sidebar {
+    --nav-item-min-height: 44px;
+  }
+
+  /* 「更多」与顶部导航项共用 navItemStyle，变量已覆盖它们；
+     这里额外兜住直接带 nav-rail-btn 类但没走 navItemStyle 的元素。 */
+  .layout-app-sidebar .nav-rail-btn {
+    min-height: 44px;
+  }
+
+  /* 20×20 的「新建会话 / 新建工作区 / 组内新建」与 24×24 的折叠按钮：
+     图标尺寸保持不变，只扩大命中区。 */
+  .layout-app-sidebar [data-touch-target='sm'] {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  /* 团队分组里的新建按钮走的是共享类（内联 20×20），同样需要放大。
+     限定在 .layout-app-sidebar 下：融合布局的抽屉有自己的间距体系。 */
+  .layout-app-sidebar .sidebar-icon-button {
+    min-width: 44px;
+    min-height: 44px;
+  }
+}
+
+/* ── 减少动效偏好 ── */
+
+@media (prefers-reduced-motion: reduce) {
+  .classic-sidebar-backdrop {
+    animation: none;
+  }
+
+  .layout-app-sidebar[data-sidebar-presentation='overlay'] {
+    animation: none !important;
+  }
+}

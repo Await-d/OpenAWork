@@ -15,14 +15,17 @@
 }
 
 /*
- * 手机档把行高抬到 40px：紧凑密度下（padding 2px + 标题 15px + meta 14px）
+ * 手机档把行高抬到 44px：紧凑密度下（padding 2px + 标题 15px + meta 14px）
  * 一行只有约 33px，手指点选会话时很容易点到相邻行。
- * 只在 ≤640px 生效，桌面维持原有的紧凑密度。
+ *
+ * 上界从 640 放宽到 767：640–767 是「大屏手机 / 小平板竖屏」，同样是触屏，
+ * 原先这一档完全没有补偿。44px 对齐 Apple HIG / Material 的最小命中区，
+ * 桌面维持原有的紧凑密度（本规则不作用于 ≥768）。
  */
-@media (max-width: 640px) {
+@media (max-width: 767px) {
   .base-session-row {
     justify-content: center;
-    min-height: 40px;
+    min-height: 44px;
   }
 }
 

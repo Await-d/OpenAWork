@@ -193,6 +193,11 @@ export function useLayoutShared(
   // 侧栏常驻门槛与会话面板停靠门槛 `canDockSidePanel` 统一到 `desktopMin`（1180）：
   // 1180 以下侧栏一律浮层。历史上这里用 960，与 1180 之间留下 220px 空隙 ——
   // 1024 横屏下侧栏吃掉 260px、会话面板再叠 520px overlay，对话区只剩 244px。
+  //
+  // ⚠ 这句「一律浮层」原先只是**意图**：经典布局的 `AppSidebar` 一直是
+  // `flexShrink: 0` 的静态 flex 项，从未真正浮层化（融合布局的 `FusionSidebar`
+  // 走的是自己那套 ≤640 抽屉）。现在由 `useClassicSidebarPresentation`
+  // 消费同一个 `MEDIA.belowDesktop` 落实，两处判据同源。
   const isNarrowViewport = useMediaQuery(MEDIA.belowDesktop);
 
   const uiState = useUIStateStore();
