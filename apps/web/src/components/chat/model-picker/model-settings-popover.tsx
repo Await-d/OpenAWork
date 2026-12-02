@@ -18,6 +18,7 @@ import {
   THINKING_INTENSITY,
   CapabilityTag,
   formatContextWindow,
+  isCoarsePointer,
   resolveFloatingPanelPosition,
   sameContextWindow,
 } from './model-picker-utils.js';
@@ -137,9 +138,16 @@ export function ModelSettingsPopover({
     update();
     window.addEventListener('resize', update);
     window.addEventListener('scroll', update, true);
+    // 软键盘弹出 / 收起只改 visualViewport，布局视口的 resize 不一定会触发。
+    // 不挂这两个监听，面板会停在键盘弹出前的坐标上，底部一截被键盘盖住。
+    const visualViewport = window.visualViewport;
+    visualViewport?.addEventListener('resize', update);
+    visualViewport?.addEventListener('scroll', update);
     return () => {
       window.removeEventListener('resize', update);
       window.removeEventListener('scroll', update, true);
+      visualViewport?.removeEventListener('resize', update);
+      visualViewport?.removeEventListener('scroll', update);
     };
   }, [anchorRef, open]);
 
@@ -181,11 +189,17 @@ export function ModelSettingsPopover({
     };
 
     window.addEventListener('keydown', handleKeyDown);
-    window.setTimeout(() => {
+    // 触屏上不自动聚焦：`button.focus()` 虽不弹键盘，但会把焦点滚进视野，
+    // 在已经贴底的浮层里会引起页面整体跳动。桌面端保持自动聚焦（键盘导航主路径）。
+    const focusTimer = window.setTimeout(() => {
+      if (isCoarsePointer()) {
+        return;
+      }
       const firstButton = panelRef.current?.querySelector<HTMLElement>('button:not([disabled])');
       firstButton?.focus();
     }, 0);
     return () => {
+      window.clearTimeout(focusTimer);
       window.removeEventListener('keydown', handleKeyDown);
       previousFocusRef.current?.focus?.();
     };
@@ -333,9 +347,13 @@ export function ModelSettingsPopover({
           top,
           left,
           zIndex: 1,
-          minWidth: 300,
+          // 300 的 minWidth 在 320px 屏上会直接撑破视口（光压 maxWidth 没用，
+          // minWidth 会赢），两者必须一起收。maxWidth 的视口扣减量必须与
+          // `resolveFloatingPanelPosition` 的 `margin * 2`（24）逐字一致，
+          // 否则面板比函数以为的宽，窄屏上右边会溢出。
+          minWidth: 'min(300px, calc(100vw - 24px))',
           width: 320,
-          maxWidth: 'min(320px, calc(100vw - 16px))',
+          maxWidth: 'min(320px, calc(100vw - 24px))',
           background: 'var(--bg-overlay)',
           border: '1px solid var(--border-default)',
           borderRadius: 12,
@@ -548,6 +566,18 @@ export function ModelSettingsPopover({
           }
           .chat-model-settings-scroll::-webkit-scrollbar-thumb:hover {
             background: var(--scrollbar-thumb-hover);
+          }
+          /* 窄屏：上下文挡位按钮与「应用」都是离散选择，误触会直接改掉自动压缩
+             的触发阈值。内联 min-height 是 28px，手机上偏小，这里按 36px 收。
+             !important 是必需的 —— 内联样式优先级高于类选择器。
+             （注意：本段在模板字符串里，注释中不能出现反引号。） */
+          @media (max-width: 520px) {
+            .chat-model-settings-option {
+              min-height: 36px !important;
+            }
+            .chat-model-settings-apply {
+              min-height: 36px !important;
+            }
           }
         `}</style>
         {/* Header */}

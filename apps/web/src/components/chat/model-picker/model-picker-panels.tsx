@@ -19,6 +19,7 @@ import {
   THINKING_INTENSITY,
   CapabilityTag,
   formatContextWindow,
+  isCoarsePointer,
   resolveFloatingPanelPosition,
   sameContextWindow,
 } from './model-picker-utils.js';
@@ -92,9 +93,16 @@ export function ModelPicker({
     update();
     window.addEventListener('resize', update);
     window.addEventListener('scroll', update, true);
+    // 软键盘弹出 / 收起只改 visualViewport，布局视口的 resize 不一定会触发。
+    // 不挂这两个监听，面板会停在键盘弹出前的坐标上，底部一截被键盘盖住。
+    const visualViewport = window.visualViewport;
+    visualViewport?.addEventListener('resize', update);
+    visualViewport?.addEventListener('scroll', update);
     return () => {
       window.removeEventListener('resize', update);
       window.removeEventListener('scroll', update, true);
+      visualViewport?.removeEventListener('resize', update);
+      visualViewport?.removeEventListener('scroll', update);
     };
   }, [anchorRef]);
 
@@ -133,8 +141,16 @@ export function ModelPicker({
     };
 
     window.addEventListener('keydown', handleKeyDown);
-    window.setTimeout(() => inputRef.current?.focus(), 0);
+    // 触屏上**不要**自动聚焦搜索框：软键盘会立刻弹出，把本就不多的可用高度
+    // 再吃掉一半，用户得先收键盘才能看到模型列表。桌面端保持自动聚焦
+    // （搜索是这个面板的主路径，省一次点击）。
+    const focusTimer = window.setTimeout(() => {
+      if (!isCoarsePointer()) {
+        inputRef.current?.focus();
+      }
+    }, 0);
     return () => {
+      window.clearTimeout(focusTimer);
       window.removeEventListener('keydown', handleKeyDown);
       previousFocusRef.current?.focus?.();
     };
@@ -245,9 +261,14 @@ export function ModelPicker({
           borderRadius: 12,
           padding: 0,
           boxShadow: 'var(--shadow-lg)',
-          minWidth: 340,
+          // 340 的 minWidth 在 320px 屏（iPhone SE 一代 / 小屏安卓）会直接撑破视口：
+          // 光把 maxWidth 压到 304 没用，minWidth 会赢。两者必须一起收。
+          // maxWidth 的视口扣减量必须与 `resolveFloatingPanelPosition` 的
+          // `margin * 2`（24）**逐字一致** —— 函数按「视口减 24」算可用宽度并据此
+          // 摆放 left，CSS 若只减 16，面板就会比函数以为的宽 8px，在 375 屏上右边溢出。
+          minWidth: 'min(340px, calc(100vw - 24px))',
           width: 400,
-          maxWidth: 'min(400px, calc(100vw - 16px))',
+          maxWidth: 'min(400px, calc(100vw - 24px))',
           maxHeight,
           overflow: 'hidden',
           display: 'flex',
@@ -263,6 +284,19 @@ export function ModelPicker({
           }
           .chat-model-picker-option {
             transition: background 100ms ease, color 100ms ease;
+          }
+          /* 窄屏：列表项是唯一的触摸目标，高度必须到 44px。桌面那套 5px 纵向
+             内边距 + 12px 字号只有约 27px，手指点相邻模型极易误触 ——
+             而误触的代价是直接换掉当前模型。min-height 覆盖内联 padding
+             撑出的自然高度，选项本身已是 flex + center，内容自动居中。 */
+          @media (max-width: 520px) {
+            .chat-model-picker-option {
+              min-height: 44px;
+            }
+            /* 搜索框同样按触摸尺寸收：32px 的输入框在手机上偏窄。 */
+            .chat-model-picker-search-shell {
+              min-height: 40px;
+            }
           }
           .chat-model-picker-option:hover:not([aria-selected="true"]) {
             background: color-mix(in oklch, var(--accent) 6%, transparent);
@@ -404,6 +438,7 @@ export function ModelPicker({
         <div style={{ padding: '8px 14px 8px' }}>
           <div
             className="chat-model-picker-search-shell"
+            data-testid="model-picker-search-shell"
             style={{
               display: 'flex',
               alignItems: 'center',

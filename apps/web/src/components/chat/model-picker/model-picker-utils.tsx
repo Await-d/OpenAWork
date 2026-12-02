@@ -78,32 +78,86 @@ export function CapabilityTag({
   );
 }
 
+/** 浮层可用视口矩形，坐标系与 `getBoundingClientRect` 一致（相对布局视口）。 */
+export interface FloatingPanelViewport {
+  readonly left: number;
+  readonly top: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+/**
+ * 浮层可用的视口矩形。
+ *
+ * **有 `visualViewport` 时必须用它**，不能用 `window.innerWidth/innerHeight`：
+ * 移动端软键盘弹出只缩小**视觉视口**，布局视口尺寸不变，于是 `innerHeight`
+ * 仍然报整个屏幕高。按它算出来的 `maxHeight` 会认为「上方还有一整屏空间」，
+ * 而实际有一半压在键盘下面 —— 表现就是「打开模型列表，下面的模型点不到」。
+ * `offsetTop` 同理：iOS 在键盘弹出后会把页面顶起，只按 height 算会让面板整体偏移。
+ */
+export function resolveFloatingViewport(): FloatingPanelViewport {
+  const visual = typeof window === 'undefined' ? undefined : window.visualViewport;
+  if (visual) {
+    return {
+      left: visual.offsetLeft,
+      top: visual.offsetTop,
+      width: visual.width,
+      height: visual.height,
+    };
+  }
+  return { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight };
+}
+
+/**
+ * 是否「触屏优先」设备。
+ *
+ * 只有一个用途：判断打开浮层时要不要自动聚焦输入框。触屏上聚焦会立刻弹出软键盘，
+ * 把浮层的可用高度吃掉一半；桌面端则相反，自动聚焦省一次点击。
+ *
+ * 判据用 `pointer: coarse` 而不是宽度断点 —— 平板横屏可以很宽但仍是触屏，
+ * 而带触摸屏的笔记本同时有精细指针（`pointer: coarse` 为 false，符合预期）。
+ */
+export function isCoarsePointer(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+    return false;
+  }
+  return window.matchMedia('(pointer: coarse)').matches;
+}
+
 export function resolveFloatingPanelPosition(
   anchorRect: { left: number; right: number; top: number; bottom: number },
   width: number,
   maxDesiredHeight: number,
   align: 'start' | 'end' | 'center',
   preferAbove = false,
+  viewport: FloatingPanelViewport = resolveFloatingViewport(),
 ) {
   const margin = 12;
   const gap = 6;
-  const viewportWidth = window.innerWidth;
-  const viewportHeight = window.innerHeight;
+  // 面板自身的 CSS 上有 `max-width: min(<width>, calc(100vw - 16px))`，窄视口上
+  // 真实宽度小于这里传入的 width。按压缩后的宽度算 left，面板才会贴着右边距，
+  // 而不是被 `Math.min` 夹到左边距后右边空出一大块。
+  const effectiveWidth = Math.min(width, Math.max(0, viewport.width - margin * 2));
+  const viewportRight = viewport.left + viewport.width;
+  const viewportBottom = viewport.top + viewport.height;
 
   // Horizontal: clamp panel within viewport
   const leftCandidate =
     align === 'start'
       ? anchorRect.left
       : align === 'center'
-        ? (anchorRect.left + anchorRect.right) / 2 - width / 2
-        : Math.max(margin, anchorRect.right - width);
+        ? (anchorRect.left + anchorRect.right) / 2 - effectiveWidth / 2
+        : Math.max(viewport.left + margin, anchorRect.right - effectiveWidth);
   const left = Math.min(
-    Math.max(margin, leftCandidate),
-    Math.max(margin, viewportWidth - width - margin),
+    Math.max(viewport.left + margin, leftCandidate),
+    Math.max(viewport.left + margin, viewportRight - effectiveWidth - margin),
   );
 
-  const spaceBelow = viewportHeight - anchorRect.bottom - margin;
-  const spaceAbove = anchorRect.top - margin;
+  const spaceBelow = viewportBottom - margin - anchorRect.bottom;
+  const spaceAbove = anchorRect.top - (viewport.top + margin);
+
+  // 极端矮视口（横屏 + 软键盘）下 160px 的下限本身就会溢出，按视口高收一下。
+  const minimumHeight = Math.min(160, Math.max(0, viewport.height - margin * 2));
 
   // Decide direction: prefer above when requested (composer is at bottom),
   // otherwise follow original space-based heuristic.
@@ -113,10 +167,10 @@ export function resolveFloatingPanelPosition(
 
   if (!openAbove) {
     // Open below
-    const effectiveHeight = Math.max(160, Math.min(maxDesiredHeight, spaceBelow));
+    const effectiveHeight = Math.max(minimumHeight, Math.min(maxDesiredHeight, spaceBelow));
     return {
       left,
-      top: Math.min(anchorRect.bottom + gap, viewportHeight - margin - effectiveHeight),
+      top: Math.min(anchorRect.bottom + gap, viewportBottom - margin - effectiveHeight),
       maxHeight: effectiveHeight,
       transformOrigin:
         align === 'start'
@@ -128,10 +182,10 @@ export function resolveFloatingPanelPosition(
   }
 
   // Open above
-  const effectiveHeight = Math.max(160, Math.min(maxDesiredHeight, spaceAbove));
+  const effectiveHeight = Math.max(minimumHeight, Math.min(maxDesiredHeight, spaceAbove));
   return {
     left,
-    top: Math.max(margin, anchorRect.top - effectiveHeight - gap),
+    top: Math.max(viewport.top + margin, anchorRect.top - effectiveHeight - gap),
     maxHeight: effectiveHeight,
     transformOrigin:
       align === 'start'
