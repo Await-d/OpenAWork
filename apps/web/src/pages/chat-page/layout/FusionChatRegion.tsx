@@ -41,6 +41,8 @@ export function FusionChatRegion({ model }: FusionChatRegionProps): ReactElement
           <ChatTopBar
             dialogueMode={dialogueMode}
             onChangeDialogueMode={chrome.onChangeDialogueMode}
+            runCodeDisabled={chrome.runCodeDisabled}
+            onRunCodeDisabledChange={chrome.onRunCodeDisabledChange}
             onConfirmClarifySwitch={chrome.onConfirmClarifySwitch}
             clarifySwitchPending={chrome.clarifySwitchPending}
             permissionMode={permissionMode}

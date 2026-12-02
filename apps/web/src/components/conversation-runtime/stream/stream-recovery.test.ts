@@ -8,6 +8,7 @@ import {
 
 describe('recoveredStreamHasVisibleContent', () => {
   const base = {
+    lastSeq: null,
     messageId: null,
     parts: [],
     startedAt: null,
@@ -206,6 +207,90 @@ describe('recoverActiveAssistantStream', () => {
     });
   });
 
+  it('把 recovery 的 runEventCursor 记成快照的排他游标（lastSeq）', async () => {
+    const recovered = recoverActiveAssistantStream({
+      hasActiveStream: true,
+      activeStreamStartedAt: 100,
+      sessionStateStatus: 'running',
+      messages: [],
+      runEventCursor: 42,
+      runEvents: [
+        {
+          type: 'text_delta',
+          delta: '进行中',
+          runId: 'run-1',
+          occurredAt: 120,
+        },
+      ],
+    });
+
+    // attach 用它判断「本端已拥有到哪个 seq」；缺失就会退回 0 整轮重放。
+    expect(recovered?.lastSeq).toBe(42);
+  });
+
+  it('轮次边界的空快照同样携带游标（它声明的是「本地内容覆盖到哪」，与可见内容无关）', async () => {
+    const recovered = recoverActiveAssistantStream({
+      hasActiveStream: true,
+      activeStreamStartedAt: 100,
+      sessionStateStatus: 'running',
+      messages: [],
+      runEventCursor: 7,
+      runEvents: [
+        {
+          type: 'text_delta',
+          delta: '已落库的上一轮',
+          runId: 'run-1',
+          occurredAt: 120,
+        },
+        {
+          type: 'usage',
+          inputTokens: 1,
+          outputTokens: 2,
+          totalTokens: 3,
+          round: 1,
+          runId: 'run-1',
+          occurredAt: 130,
+        },
+      ],
+    });
+
+    expect(recovered).not.toBeNull();
+    expect(recovered?.text).toBe('');
+    expect(recovered?.lastSeq).toBe(7);
+  });
+
+  it('没有游标（缺省 / null）时 lastSeq 为 null，而不是伪造 0', async () => {
+    const runEvents: RunEvent[] = [
+      {
+        type: 'text_delta',
+        delta: '进行中',
+        runId: 'run-1',
+        occurredAt: 120,
+      },
+    ];
+
+    const missing = recoverActiveAssistantStream({
+      hasActiveStream: true,
+      activeStreamStartedAt: 100,
+      sessionStateStatus: 'running',
+      messages: [],
+      runEvents,
+    });
+    const explicitNull = recoverActiveAssistantStream({
+      hasActiveStream: true,
+      activeStreamStartedAt: 100,
+      sessionStateStatus: 'running',
+      messages: [],
+      runEventCursor: null,
+      runEvents,
+    });
+
+    // null 表示「无法确定覆盖到哪」，调用方据此退回 0 重放；写成 0 会被下游当成
+    // 「已经确定是 0」，两者在后续拼接上语义不同。
+    expect(missing?.lastSeq).toBeNull();
+    expect(explicitNull?.lastSeq).toBeNull();
+  });
+
   it('按事件到达顺序恢复文本和工具，并把工具结果合并到原位置', () => {
     const recovered = recoverActiveAssistantStream({
       hasActiveStream: true,
@@ -257,6 +342,118 @@ describe('recoverActiveAssistantStream', () => {
     expect(recovered?.parts[1]).toMatchObject({
       type: 'tool',
       toolCallId: 'tool-read',
+      output: { exists: true },
+      status: 'completed',
+    });
+  });
+
+  /**
+   * 回归：续跑（提问回答 / 审批通过后的 resume）会开一个新 run，并把**上一轮已提交
+   * 工具**的 `tool_result` 再写一遍到新 run 的事件流里，而它的 `tool_call_delta`
+   * 留在旧 run。按新 run 重建 overlay 时，这条结果没有配对调用，会被「孤儿
+   * tool_result 就地占位」规则插成一张凭空的工具卡 —— 历史消息里那张才是真的，
+   * 于是同一张提问卡在转录里出现两次，且刷新后 attach 会再建一次（不会自愈）。
+   */
+  it('不把上一轮已提交工具的 tool_result 重新插成占位卡（否则同一张卡出现两次）', () => {
+    const recovered = recoverActiveAssistantStream({
+      hasActiveStream: true,
+      activeStreamStartedAt: 100,
+      sessionStateStatus: 'running',
+      messages: [
+        {
+          id: 'assistant-committed',
+          role: 'assistant',
+          content: '',
+          parts: [
+            {
+              id: 'committed-question',
+              type: 'tool',
+              toolCallId: 'committed-question',
+              toolName: 'question',
+              input: {},
+            },
+          ],
+        },
+      ],
+      runEvents: [
+        {
+          type: 'tool_result',
+          toolCallId: 'committed-question',
+          toolName: 'question',
+          output: '下一步怎么走？="先补视觉验收"',
+          isError: false,
+          runId: 'run-resumed',
+          occurredAt: 110,
+        },
+        {
+          type: 'text_delta',
+          delta: '继续处理。',
+          runId: 'run-resumed',
+          occurredAt: 120,
+        },
+      ],
+    });
+
+    expect(recovered?.parts.map((part) => part.type)).toEqual(['text']);
+    expect(recovered?.toolCalls).toEqual([]);
+  });
+
+  it('真孤儿结果（历史里也没有该工具）仍就地占位，不能把工具输出丢掉', () => {
+    const recovered = recoverActiveAssistantStream({
+      hasActiveStream: true,
+      activeStreamStartedAt: 100,
+      sessionStateStatus: 'running',
+      // 服务端快照从工具中段开始：历史里没有任何 assistant 消息。
+      messages: [],
+      runEvents: [
+        {
+          type: 'tool_result',
+          toolCallId: 'orphan-call',
+          toolName: 'read_file',
+          output: { exists: true },
+          isError: false,
+          runId: 'run-orphan',
+          occurredAt: 110,
+        },
+      ],
+    });
+
+    expect(recovered?.parts.map((part) => part.type)).toEqual(['tool']);
+    expect(recovered?.parts[0]).toMatchObject({ toolCallId: 'orphan-call', status: 'completed' });
+  });
+
+  it('tool_result 先于 tool_call 到达（本 run 声明过该 id）时仍就地占位并补齐', () => {
+    const recovered = recoverActiveAssistantStream({
+      hasActiveStream: true,
+      activeStreamStartedAt: 100,
+      sessionStateStatus: 'running',
+      messages: [],
+      runEvents: [
+        {
+          type: 'tool_result',
+          toolCallId: 'late-call',
+          toolName: 'read_file',
+          output: { exists: true },
+          isError: false,
+          runId: 'run-late',
+          occurredAt: 110,
+        },
+        {
+          type: 'tool_call_delta',
+          toolCallId: 'late-call',
+          toolName: 'read_file',
+          inputDelta: '{"path":"index.ts"}',
+          runId: 'run-late',
+          occurredAt: 120,
+        },
+      ],
+    });
+
+    expect(recovered?.parts.map((part) => part.type)).toEqual(['tool']);
+    expect(recovered?.parts[0]).toMatchObject({
+      type: 'tool',
+      toolCallId: 'late-call',
+      toolName: 'read_file',
       output: { exists: true },
       status: 'completed',
     });

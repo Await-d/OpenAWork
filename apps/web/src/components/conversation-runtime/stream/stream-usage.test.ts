@@ -58,4 +58,66 @@ describe('stream usage snapshots', () => {
       round: 2,
     });
   });
+
+  it('records the local arrival time when one is provided', () => {
+    expect(
+      toChatBackendUsageSnapshot(
+        { type: 'usage', inputTokens: 10, outputTokens: 5, totalTokens: 15, round: 1 },
+        1_700_000_000_000,
+      ),
+    ).toEqual({
+      inputTokens: 10,
+      outputTokens: 5,
+      totalTokens: 15,
+      peakTotalTokens: 15,
+      receivedAt: 1_700_000_000_000,
+      round: 1,
+    });
+  });
+
+  it('omits the arrival time when none is provided (replay path)', () => {
+    const snapshot = toChatBackendUsageSnapshot({
+      type: 'usage',
+      inputTokens: 10,
+      outputTokens: 5,
+      totalTokens: 15,
+      round: 1,
+    });
+
+    expect('receivedAt' in snapshot).toBe(false);
+  });
+
+  it('advances the arrival time across rounds so the next round is not treated as reported', () => {
+    const first = mergeChatBackendUsageSnapshot(
+      null,
+      { type: 'usage', inputTokens: 100, outputTokens: 20, totalTokens: 120, round: 1 },
+      1_000,
+    );
+    const second = mergeChatBackendUsageSnapshot(
+      first,
+      { type: 'usage', inputTokens: 140, outputTokens: 30, totalTokens: 170, round: 2 },
+      2_000,
+    );
+
+    expect(second.receivedAt).toBe(2_000);
+    expect(second.peakTotalTokens).toBe(170);
+  });
+
+  it('does not advance the arrival time for a late report of an older round', () => {
+    const current = mergeChatBackendUsageSnapshot(
+      null,
+      { type: 'usage', inputTokens: 140, outputTokens: 30, totalTokens: 170, round: 2 },
+      2_000,
+    );
+
+    const merged = mergeChatBackendUsageSnapshot(
+      current,
+      { type: 'usage', inputTokens: 100, outputTokens: 20, totalTokens: 120, round: 1 },
+      3_000,
+    );
+
+    // 旧轮上报被整条忽略：时刻也不能前进，否则当前轮会被误判成已上报。
+    expect(merged).toBe(current);
+    expect(merged.receivedAt).toBe(2_000);
+  });
 });

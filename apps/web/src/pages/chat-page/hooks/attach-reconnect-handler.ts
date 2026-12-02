@@ -269,6 +269,10 @@ export function runAttachReconnect(
         ...(recoveredModifiedFilesSummary ? { recoveredModifiedFilesSummary } : {}),
         requestStartedAt,
         toolCalls: buildAttachToolCalls(),
+        // 游标必须取自**本会话**的活跃流快照：client 是组件级单例，用户切走再切回时
+        // 快照可能已属于别的会话，拿它的 seq 会让本会话下次 attach 跳过一截内容。
+        lastDeliveredSeq:
+          client.getActiveStreamSessionId() === sid ? client.getActiveStreamLastSeq() : null,
       },
     });
   };

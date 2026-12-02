@@ -5,6 +5,7 @@ import {
 } from '../../../components/chat/subagent-progress.js';
 import type { PendingPermissionRequest, Session, SessionTask } from '@openAwork/web-client';
 import { PlanHistoryPanel } from '@openAwork/shared-ui';
+import { formatAlwaysScopePattern } from '@openAwork/shared-ui';
 import type { AlwaysScopeLevel, HistoricalPlan } from '@openAwork/shared-ui';
 import { copyTextToClipboard } from '../../../components/layout/file-tree/file-tree-actions.js';
 import {
@@ -1063,7 +1064,7 @@ export function ChatHistoryTabContent(props: {
                                       key={level.category}
                                       type="button"
                                       onClick={() => approvalActions.onSelectScopeLevel?.(level)}
-                                      title={`${level.description} ${level.pattern}`}
+                                      title={`${level.description} ${formatAlwaysScopePattern(level.pattern)}`}
                                       aria-pressed={isSelected}
                                       style={{
                                         appearance: 'none',

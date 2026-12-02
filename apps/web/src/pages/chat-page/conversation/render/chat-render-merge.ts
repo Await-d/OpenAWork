@@ -1,6 +1,7 @@
 import type { ChatRenderEntry } from '../../../../components/chat/message/chat-message-group-list.js';
 import { compareOrderedIds } from '../../../../components/conversation-runtime/messages/ordered-id.js';
 import { isDerivedAssistantRequestId } from '../../../../components/conversation-runtime/messages/request-id.js';
+import type { ChatToolPart } from '../../../../components/conversation-runtime/messages/support.js';
 import {
   parseAssistantEventContent,
   readAssistantTracePayload,
@@ -70,6 +71,98 @@ function visibleAssistantText(message: ChatRenderEntry['message']): string {
   return trace?.text ?? message.content;
 }
 
+/**
+ * 两个**请求级**身份是否属于同一次请求。
+ *
+ * 网关把带 `tool_use` 的中间轮落成 `<req>:assistant:<n>`、终轮沿用 `<req>`，于是
+ * 「同一条回复」的两份副本常常一边是 base、一边是派生 id。渲染层认亲必须认
+ * 「同请求」，而不是字面相等 —— 否则提问暂停轮（历史里是 `:assistant:n`）与实时
+ * 气泡（身份是 base）永远对不上，同一条回复会在历史与气泡里各渲染一遍。
+ *
+ * 只用于**渲染层认亲**，且调用方必须同时要求 part / `toolCallId` 重叠这类强身份
+ * 证据；`snapshot-reconciliation.ts` 仍必须保持「本地派生 vs 快照 base 绝不折叠」
+ * 的单向口径（那里折叠的是轮次），两处不可混用。
+ */
+function isSameRequestIdentity(left: string | undefined, right: string | undefined): boolean {
+  if (!left || !right) {
+    return true;
+  }
+  if (left === right) {
+    return true;
+  }
+  return isDerivedAssistantRequestId(left, right) || isDerivedAssistantRequestId(right, left);
+}
+
+/**
+ * 工具分片是否已带结算结果（`output` / `isError` / 终态 `status` 任一）。
+ */
+function isSettledToolPart(part: ChatToolPart): boolean {
+  return (
+    part.output !== undefined ||
+    part.isError === true ||
+    part.status === 'completed' ||
+    part.status === 'failed'
+  );
+}
+
+/**
+ * 已定稿轮的工具结算信息是否会被气泡顶掉。
+ *
+ * 同一轮的重建气泡可能只带 `status: 'running'` 的工具分片，而历史里那条已经
+ * 带上 `output`（提问的回答、命令的输出）。仅比「正文长度 / 分片数量」看不出这个
+ * 差异 —— 两者数量相同、正文相同，替换却把「已回答」降级成了「运行中」。
+ */
+function hasSettledToolDetailMissingFrom(
+  settled: ChatRenderEntry['message'],
+  overlay: ChatRenderEntry['message'],
+): boolean {
+  const overlaySettledByToolCall = new Map<string, boolean>();
+  for (const part of overlay.parts ?? []) {
+    if (part.type === 'tool') {
+      overlaySettledByToolCall.set(part.toolCallId, isSettledToolPart(part));
+    }
+  }
+  for (const part of settled.parts ?? []) {
+    if (part.type !== 'tool' || !isSettledToolPart(part)) {
+      continue;
+    }
+    if (overlaySettledByToolCall.get(part.toolCallId) === false) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 已定稿的历史消息是否比实时气泡**更完整**。
+ *
+ * 命中放宽认亲（同请求的派生轮）时，气泡往往只是同一轮更早的一拍重建（暂停 /
+ * 续跑窗口）。用更短的气泡顶掉已落定的正文等于把内容删掉，必须保留历史那份。
+ * 只在**放宽**路径上使用：id / 请求 id 精确相等时的既有替换语义不受影响。
+ */
+function isSettledRoundMoreComplete(
+  settled: ChatRenderEntry['message'],
+  overlay: ChatRenderEntry['message'],
+): boolean {
+  if (settled.status === 'streaming') {
+    return false;
+  }
+  const settledText = visibleAssistantText(settled).trim();
+  const overlayText = visibleAssistantText(overlay).trim();
+  if (overlayText.length < settledText.length) {
+    return true;
+  }
+  // 正文严格更长 ⇒ 气泡是同一轮更新的一拍，替换才是正确的（工具结果会在下一次
+  // 快照里补齐）。只有「内容相同」时才需要继续比结算信息，否则会把新内容挡住。
+  if (overlayText.length > settledText.length) {
+    return false;
+  }
+  if ((overlay.parts?.length ?? 0) < (settled.parts?.length ?? 0)) {
+    return true;
+  }
+  return hasSettledToolDetailMissingFrom(settled, overlay);
+}
+
 export function mergeStreamingEntryIntoHistoricalEntries(
   historicalRenderedMessageEntries: ChatRenderEntry[],
   streamingRenderedMessageEntry: ChatRenderEntry | null,
@@ -100,6 +193,15 @@ export function mergeStreamingEntryIntoHistoricalEntries(
     (streamingMessage.parts?.length ?? 0) > 0 || streamingMessage.content.trim().length > 0;
 
   /**
+   * 实时气泡的**请求级**身份。
+   *
+   * 优先用 `activeStreamClientRequestId`（本端正在流的那次请求）；拿不到时回落到
+   * 气泡自身携带的 `clientRequestId`。下面两处（`matchesTraceIdentity` 与放宽
+   * 认亲的保护段）必须用同一个值，否则会一个按 base 判、一个按派生判。
+   */
+  const overlayRequestId = activeStreamClientRequestId ?? streamingMessage.clientRequestId;
+
+  /**
    * 空壳气泡只在「本请求还没有任何定稿消息」时才渲染。
    *
    * 那一种情形正是它的正当用途：请求刚发出、首个 token 未到，气泡用来显示
@@ -127,6 +229,11 @@ export function mergeStreamingEntryIntoHistoricalEntries(
   // request/message ID. Collect all direct identities before replacing them.
   const strongMatchIndices = historicalRenderedMessageEntries.flatMap((entry, index) => {
     const existingMessage = entry.message;
+    /** 两侧请求身份字面相等（或任一侧缺失）—— 区别于「同请求的派生轮」。 */
+    const requestIdentityIsExact =
+      !existingMessage.clientRequestId ||
+      !overlayRequestId ||
+      existingMessage.clientRequestId === overlayRequestId;
     const matchesMessageId =
       activeStreamMessageId !== null && existingMessage.id === activeStreamMessageId;
     /**
@@ -166,26 +273,48 @@ export function mergeStreamingEntryIntoHistoricalEntries(
       existingMessage.status !== 'error' &&
       existingMessage.status !== 'cancelled' &&
       (streamingHasContent || existingMessage.status === 'streaming');
+    /**
+     * 跨轮次的强身份证据**只认 `toolCallId`**：它两侧同源（都是上游给的 id），
+     * 是「同一张工具卡」的唯一可靠信号。
+     *
+     * text / reasoning 分片的 id 各自以本地 / 服务端 message id 为前缀，两侧永远
+     * 不同源；人为构造出相同 id 时不能作为认亲依据，否则会把 `:assistant:n` 与
+     * base（不同轮次）折叠成同一条。请求身份**字面相等**时仍允许按任意 part id
+     * 认亲 —— 那是重放同一轮的既有语义，与轮次判定无关。
+     */
+    const hasCrossRoundTraceIdentity =
+      existingMessage.parts?.some(
+        (part) => part.type === 'tool' && liveToolCallIds.has(part.toolCallId),
+      ) === true ||
+      (requestIdentityIsExact &&
+        existingMessage.parts?.some((part) => livePartIds.has(part.id)) === true);
     const matchesTraceIdentity =
       streamingMessage.role === 'assistant' &&
-      !(
-        existingMessage.clientRequestId &&
-        (activeStreamClientRequestId ?? streamingMessage.clientRequestId) &&
-        existingMessage.clientRequestId !==
-          (activeStreamClientRequestId ?? streamingMessage.clientRequestId)
-      ) &&
+      isSameRequestIdentity(existingMessage.clientRequestId, overlayRequestId) &&
       existingMessage.role === 'assistant' &&
-      existingMessage.parts?.some(
-        (part) =>
-          livePartIds.has(part.id) ||
-          (part.type === 'tool' && liveToolCallIds.has(part.toolCallId)),
-      );
+      hasCrossRoundTraceIdentity;
     return matchesMessageId || matchesRequestId || matchesTraceIdentity ? [index] : [];
   });
 
   if (strongMatchIndices.length > 0) {
     const firstMatchIndex = strongMatchIndices[0]!;
     const matchingIndices = new Set(strongMatchIndices);
+    /**
+     * 放宽认亲的「不得退化」保护。
+     *
+     * 本次命中的是「同请求的派生轮」（历史 `:assistant:n` ↔ 气泡 base）时，气泡
+     * 可能只是同一轮更早的一拍（提问暂停 / 续跑窗口）。此时若历史那条已定稿且内容
+     * 更完整，用气泡替换会把已落定的正文与工具结果换成不完整副本 —— 宁可丢弃气泡
+     * （它本来也会在 `done` 后消失），也不能让转录回退。
+     */
+    const matchedBy = historicalRenderedMessageEntries[firstMatchIndex]!.message;
+    const matchedViaDerivedRound =
+      !!matchedBy.clientRequestId &&
+      !!overlayRequestId &&
+      matchedBy.clientRequestId !== overlayRequestId;
+    if (matchedViaDerivedRound && isSettledRoundMoreComplete(matchedBy, streamingMessage)) {
+      return historicalRenderedMessageEntries;
+    }
     return historicalRenderedMessageEntries.flatMap((entry, index) => {
       if (index === firstMatchIndex) {
         return [streamingRenderedMessageEntry];

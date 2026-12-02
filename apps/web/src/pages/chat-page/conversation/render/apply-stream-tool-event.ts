@@ -43,6 +43,11 @@ export function applyStreamToolProgress(input: ApplyStreamToolProgressInput): vo
 
 export interface ApplyStreamToolResultInput {
   accumulatedSegments: ChatMessagePart[];
+  /**
+   * 已随某轮提交进 messages 的 `toolCallId`（**同步真相**，由调用方在每次
+   * 轮次提交时写入，不能读 React state —— 提交是异步的，同一事件回调里读不到）。
+   */
+  committedToolCallIds: ReadonlySet<string>;
   event: {
     isError?: boolean;
     occurredAt?: number;
@@ -64,9 +69,33 @@ export interface AppliedStreamToolResult {
 }
 
 export function applyStreamToolResult(input: ApplyStreamToolResultInput): AppliedStreamToolResult {
-  const { accumulatedSegments, event, hasPendingPermission, liveToolCalls } = input;
-  const previous = liveToolCalls.get(event.toolCallId);
+  const { accumulatedSegments, committedToolCallIds, event, hasPendingPermission, liveToolCalls } =
+    input;
   const rawPendingPermissionRequestId = event.pendingPermissionRequestId;
+
+  /**
+   * 该 `toolCallId` 已经随某轮提交进历史了（审批通过后的续跑、`done` 之后迟到的
+   * 结果都属于这一类）：它的归属是那条**已提交消息**，由调用方的
+   * `applyToolResultToLocalAssistantMessages` 就地覆盖成结果。
+   *
+   * 此处若继续往下走，`applyToolResultToStreamingSegment` 在当前 `segments` 里
+   * 匹配不到它（该轮提交时已清空），就会 push 一个 `toolName='tool'` 的占位段 ——
+   * 而当前 `segments` 属于**下一轮**，于是界面上多出一条只有工具卡、服务端并不
+   * 存在的幽灵消息，位置还落在后续正文之后。刷新走服务端快照所以看不到它，
+   * 这正是「只有盯着看才出现、刷新就正常」的成因。
+   *
+   * 同时**不写** `liveToolCalls`：已提交轮次的工具留在表里会让
+   * `shouldStartNewRound` 的 `haveAllToolResultsLanded` 兜底脏掉（旧工具全部落定 +
+   * 新一轮工具未落定也跟着变真），把下一轮提前切开。
+   */
+  if (committedToolCallIds.has(event.toolCallId)) {
+    return {
+      accumulatedSegments,
+      ...(rawPendingPermissionRequestId ? { rawPendingPermissionRequestId } : {}),
+    };
+  }
+
+  const previous = liveToolCalls.get(event.toolCallId);
 
   liveToolCalls.set(event.toolCallId, {
     createdAt: previous?.createdAt ?? event.occurredAt ?? Date.now(),
@@ -90,6 +119,13 @@ export function applyStreamToolResult(input: ApplyStreamToolResultInput): Applie
   return {
     accumulatedSegments: applyToolResultToStreamingSegment(accumulatedSegments, {
       toolCallId: event.toolCallId,
+      /**
+       * 必须带上真实工具名：占位段（匹配不到 `tool_call` 时新建）靠它显示，
+       * 漏传就会永久渲染成「工具调用」。`use-conversation-stream.ts` 的同名
+       * 调用点是传的，这里曾经漏掉——表现为界面上冒出一条名字是 `tool` 的
+       * 工具卡，且不会再有 `tool_call_delta` 来补齐它。
+       */
+      toolName: event.toolName,
       output: event.output,
       isError: hasPendingPermission ? false : event.isError,
       status: hasPendingPermission ? 'paused' : event.isError ? 'failed' : 'completed',

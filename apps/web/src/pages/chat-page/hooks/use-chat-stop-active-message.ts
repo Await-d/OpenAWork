@@ -27,7 +27,10 @@ export interface UseChatStopActiveMessageOptions {
     options?: { expectedSessionViewEpoch?: number; messageLimit?: number },
   ) => Promise<unknown>;
   requestSessionListRefresh: () => void;
-  logger: { error: (message: string, error?: unknown) => void };
+  logger: {
+    error: (message: string, error?: unknown) => void;
+    warn: (message: string, context?: unknown) => void;
+  };
 }
 
 /**
@@ -104,14 +107,45 @@ export function useChatStopActiveMessage(options: UseChatStopActiveMessageOption
       },
       run: async () => {
         const sessionsClient = createSessionsClient(gatewayUrl) as SessionsClientWithActiveStop;
+        /**
+         * 会话级停止：按 `sessionId + userId` 收敛该会话的**全部**在飞请求，
+         * 不依赖本端持有的 `clientRequestId`。
+         */
+        const stopBySession = async (): Promise<boolean> =>
+          Boolean(
+            currentSessionId &&
+            token &&
+            (await sessionsClient.stopActiveStream(token, currentSessionId)),
+          );
         const useRemoteStop = stopCapability === 'best_effort' || stopCapability === 'observe_only';
-        const stopped = useRemoteStop
-          ? Boolean(
-              currentSessionId &&
-              token &&
-              (await sessionsClient.stopActiveStream(token, currentSessionId)),
-            )
-          : await client.stopStream();
+        let stopped = false;
+        let stoppedBySession = useRemoteStop;
+        if (useRemoteStop) {
+          stopped = await stopBySession();
+        } else {
+          stopped = await client.stopStream();
+          if (!stopped) {
+            /**
+             * 精确停止失败必须回退到会话级停止，**不得**直接把「句柄失效」摊给用户。
+             *
+             * 本地句柄（`activeRequestRef` + `localSend`）只是**本端记账**：它可能因为
+             * 「首轮请求尚未登记到网关 / 活跃流快照已被收尾清掉 / 本地请求 id 与网关
+             * 在飞请求不再对应」而不可用，而网关侧的运行仍在继续。此时用户唯一的出路
+             * 是刷新页面重新 attach —— 刷新后停止能力降级成会话级，于是又能停。这正是
+             * 「刚创建的会话立刻点停止 → 提示句柄失效 → 必须刷新才能停」的现场反馈。
+             *
+             * 用户的意图是「停掉这个会话的这一轮」，用哪条通道去停是实现细节：会话级
+             * 停止恰好覆盖本端记账失真的全部形态。只有两条通道都停不下（网关确实没有
+             * 在飞请求）才算真的没得停，那时给出的文案才是准确的。
+             */
+            stopped = await stopBySession();
+            stoppedBySession = stopped;
+            logger.warn('precise stop failed; fell back to session-scoped stop', {
+              sessionId: currentSessionId,
+              sessionScopedStopped: stopped,
+            });
+          }
+        }
         if (currentSessionViewRef.current.epoch !== stopSessionViewEpoch) return;
         if (!stopped) {
           writeRefCurrent(stoppingStreamRef, false);
@@ -122,15 +156,12 @@ export function useChatStopActiveMessage(options: UseChatStopActiveMessageOption
                 messageLimit: initialTurnLimit,
               }).catch(() => undefined)
             : Promise.resolve());
-          if (useRemoteStop) {
-            setStreamError('当前会话没有可停止的活动运行，正在刷新状态。');
-          } else {
-            setStreamError('当前运行控制句柄已失效，正在刷新会话状态。');
-          }
+          // 会话级停止是权威判据：它也说没有在飞请求 ⇒ 真的没有可停的运行。
+          setStreamError('当前会话没有可停止的活动运行，正在刷新状态。');
           return;
         }
 
-        if (useRemoteStop || !streaming) {
+        if (stoppedBySession || !streaming) {
           writeRefCurrent(stoppingStreamRef, false);
           setStoppingStream(false);
           void (currentSessionId

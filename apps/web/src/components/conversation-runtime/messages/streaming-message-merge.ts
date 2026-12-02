@@ -68,6 +68,40 @@ export function replaceOrAppendStreamedAssistantMessage(
     if (msg.role === 'user') break;
     if (msg.role !== 'assistant') continue;
 
+    /**
+     * **同轮强身份优先**：`clientRequestId` 字面相等即明确是同一轮 —— 终轮沿用
+     * base、中间轮用 `<base>:assistant:<n>`（见 `request-id.ts`），相等就只能是
+     * 同一轮的两份副本。此时必须**替换**而不是追加。
+     *
+     * ## 为什么这条不能省
+     *
+     * 下面所有判据对「正文/思考分片」都是失效的：这类分片的 `id` 是
+     * `${messageId}:text` / `${messageId}:reasoning:<n>`（`trace-codec.ts` 的
+     * `partsFromAssistantTrace`、`appendStreamingTextDelta`），**绑的是消息 id**，
+     * 而两份副本的消息 id 必然不同 → `hasOverlappingPartIds` 必然 false。
+     * 工具分片靠 `toolCallId` 尚能对齐，但纯正文轮没有工具；此时只剩
+     * 「文本前缀」这一条启发式，而它要求 `onDoneText.startsWith(existingText)` ——
+     * 新提交的那份只要**比已存在的那条短**（截断、或分片重建后少了尾巴）就不命中，
+     * 于是追加成第二条：同一段回复渲染两遍，且旧那条的工具卡因为没了归属而
+     * 永久停在「执行中」。
+     *
+     * `areSnapshotMessagesEquivalent` 兜不住这一点：它在两侧 `clientRequestId`
+     * **相等**时不会直接判等价，而是继续比正文；正文有差异就返回 false。
+     *
+     * 放在 `traceMessagesChecked` 计数之前：强身份命中不该消耗「最近 5 条 trace」
+     * 的扫描配额，否则轮次边界上密集的事件卡会把真正的同轮副本挤出窗口。
+     */
+    if (
+      msg.clientRequestId &&
+      onDoneMessage.clientRequestId &&
+      msg.clientRequestId === onDoneMessage.clientRequestId
+    ) {
+      return placeMessageAtTurnTail(
+        [...previousMessages.slice(0, i), onDoneMessage, ...previousMessages.slice(i + 1)],
+        onDoneMessage.id,
+      );
+    }
+
     // Primary: check for overlapping part IDs (deterministic, no heuristics).
     if (hasOverlappingPartIds(msg.parts, onDoneMessage.parts)) {
       return placeMessageAtTurnTail(

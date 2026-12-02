@@ -67,6 +67,15 @@ vi.mock('../conversation/composer/server-command-item.js', () => ({
   executeServerCommand: mocks.executeServerCommand,
 }));
 
+// 模拟「非图片附件会在发送前追加摘要行」——`appendAttachmentSummary` **没有幂等保护**，
+// 所以「入队用改写后的文本」会让重发时摘要行叠加成两份。这里无条件追加一行，
+// 让「回流必须存原文」这条不变量可被断言。
+vi.mock('../conversation/composer/prepare-standard-chat-send-input.js', () => ({
+  prepareStandardChatSendInput: async ({ text }: { text: string }) => ({
+    text: `${text}\n\n[已上传附件: report.pdf]`,
+  }),
+}));
+
 const { runSendMessage } = await import('./run-send-message.js');
 
 const SERVER_COMMAND = {
@@ -309,6 +318,83 @@ describe('待发队列的消费清理', () => {
       sessionId: 'session-1',
     });
     // 不按错误终态处理:不弹「当前会话已有请求正在运行。」。
+    expect(setStreamError).not.toHaveBeenCalledWith('当前会话已有请求正在运行。');
+  });
+
+  it('直接发送被 SESSION_ALREADY_RUNNING 拒绝时,转为待发队列而不是报错丢文本', async () => {
+    // 现场:会话正在压缩(`/compact` 占用了会话)而前端尚未收到 `running` 推送,用户按
+    // Enter 直接起轮 → 网关在落库用户消息**之前**就拒了。修复前这条落到错误气泡,消息
+    // 文本随输入框清空一起消失;现在必须转成待发队列条目,等会话空闲后自动发出。
+    const setStreamError = vi.fn();
+    const stream = vi.fn(
+      (
+        _sid: string,
+        _text: string,
+        handlers: { onError?: (code: string, message?: string) => void },
+      ) => {
+        handlers.onError?.('SESSION_ALREADY_RUNNING', '当前会话已有请求正在运行。');
+      },
+    );
+    const result = await runSendMessage(
+      createDeps({
+        activeModelOption: undefined,
+        activeProvider: undefined,
+        client: {
+          getActiveStreamClientRequestId: () => null,
+          stream,
+        },
+        currentAssistantStreamMessageIdRef: { current: null },
+        dialogueMode: 'coding',
+        effectiveAgentId: '',
+        effectiveModelId: 'gpt-5-mini',
+        ensureSession: async () => ({ sessionId: 'session-1' }),
+        reasoningEffort: undefined,
+        resetStreamState: vi.fn(),
+        scrollToBottom: vi.fn(),
+        sessionModesHydrated: false,
+        sessionModelSelectionSourceRef: { current: null },
+        setActiveStreamFirstTokenLatencyMs: vi.fn(),
+        setActiveStreamRoundStartedAt: vi.fn(),
+        setActiveStreamStartedAt: vi.fn(),
+        setHasPendingFollowContent: vi.fn(),
+        setMessages: vi.fn(),
+        setReportedStreamUsage: vi.fn(),
+        setRightPanelState: vi.fn(),
+        setSessionStateStatus: vi.fn(),
+        setShowScrollToBottom: vi.fn(),
+        setStoppingStream: vi.fn(),
+        setStreamBuffer: vi.fn(),
+        setStreamError,
+        setStreamThinkingBlocks: vi.fn(),
+        setStreamThinkingBuffer: vi.fn(),
+        setStreaming: vi.fn(),
+        stoppingStreamRef: { current: false },
+        streamRevealNextAllowedAtRef: { current: 0 },
+        streamRevealTargetCodePointsRef: { current: [] },
+        streamRevealTargetRef: { current: '' },
+        streamRevealVisibleCodePointCountRef: { current: 0 },
+        streamRevealVisibleRef: { current: '' },
+        streamingRef: { current: false },
+        thinkingEnabled: false,
+        webSearchEnabled: false,
+        yoloMode: false,
+      } as unknown as Partial<SendMessageDeps>),
+      '压缩期间敲的一句话',
+    );
+
+    expect(result).toBe(true);
+    // 没有原 itemId:本地生成一个新的,等价于「此刻才入队」。
+    expect(mocks.enqueueCalls).toHaveLength(1);
+    expect(mocks.enqueueCalls[0]?.sessionId).toBe('session-1');
+    expect(mocks.rejectedNotifications).toHaveLength(1);
+    expect(mocks.rejectedNotifications[0]?.itemId).toBe(mocks.enqueueCalls[0]?.itemId);
+    // **原文**,不是 `prepareStandardChatSendInput` 改写后的版本:队列是「待重放的用户
+    // 意图」,存改写版会让重发时附件摘要行再追加一次(`appendAttachmentSummary` 不幂等)。
+    expect(mocks.rejectedNotifications[0]?.text).toBe('压缩期间敲的一句话');
+    // 直接发送的用户并不知道自己「被排队」了(他没主动按排队键),必须给一条回执,
+    // 否则「点了发送、对话里没出现」会被当成发送失败。
+    expect(mocks.toast).toHaveBeenCalledWith('会话正忙，这条消息已排队，稍后会自动发送。', 'info');
+    // 不再按错误终态处理。
     expect(setStreamError).not.toHaveBeenCalledWith('当前会话已有请求正在运行。');
   });
 

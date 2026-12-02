@@ -1,6 +1,11 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { HttpError } from '@openAwork/web-client';
+import {
+  getConfirmActionCallCount,
+  resetConfirmActionResult,
+  setConfirmActionResult,
+} from '../../../test/mocks/shared-ui-dialogs.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EditorBrowserWorkspace } from '../../../components/file-editor/EditorBrowserWorkspace.js';
 import { useUIStateStore } from '../../../stores/ui/uiState.js';
@@ -46,6 +51,13 @@ vi.mock('@openAwork/shared-ui', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@openAwork/shared-ui')>();
   return {
     ...actual,
+    /**
+     * `ReviewPanelDiffFloatingBar` 直接 import 这个阈值。mock 不显式列出它时，
+     * vitest 会以「No export is defined on the mock」抛错，而错误会被 React 报成
+     * 「An error occurred in the <ReviewPanelDiffPreview> component」——堆栈里看不到
+     * 真实原因。新增 shared-ui 导出时，凡是 mock 该模块的测试都要同步补一行。
+     */
+    SPLIT_MIN_CONTAINER_WIDTH: actual.SPLIT_MIN_CONTAINER_WIDTH ?? 520,
     ContextPanel: () => <div data-testid="context-panel-mock" />,
     PlanHistoryPanel: () => <div data-testid="plan-history-panel-mock" />,
     UnifiedCodeDiff: (props: { readonly afterText?: string; readonly beforeText?: string }) => (
@@ -216,8 +228,6 @@ const RUNTIME_SUMMARY = {
   totalPlanTaskCount: 6,
 } as const;
 
-const confirmMock = vi.fn(() => false);
-
 beforeEach(() => {
   cleanup();
   getFileChangesMock.mockReset();
@@ -227,9 +237,8 @@ beforeEach(() => {
   artifactsGetMock.mockReset();
   artifactsGetMock.mockResolvedValue({ artifact: null });
   toastMock.mockReset();
-  confirmMock.mockReset();
-  confirmMock.mockReturnValue(false);
-  vi.stubGlobal('confirm', confirmMock);
+  resetConfirmActionResult();
+  setConfirmActionResult(false);
   Object.defineProperty(HTMLElement.prototype, 'setPointerCapture', {
     configurable: true,
     value: vi.fn(),
@@ -277,7 +286,9 @@ describe('FusionSessionSidePanel', () => {
     );
 
     expect(screen.getAllByRole('tab', { name: /审查/ })[0]?.textContent).toContain('2');
-    expect(screen.getByText('2 文件 · +4 / -1 · 强保证')).not.toBeNull();
+    // 状态栏口径已改为「按合并后的 before/after 重算」：fixture 的两条 after 各 2 行、
+    // before 为空 ⇒ +4 / -0（不再是 fixture 里手写的 additions/deletions 求和）。
+    expect(screen.getByText('2 文件 · +4 / -0 · 强保证')).not.toBeNull();
     expect(screen.getByText(/export const layout/)).not.toBeNull();
   });
 
@@ -1209,7 +1220,7 @@ describe('FusionSessionSidePanel 审查操作', () => {
       },
       revertClientRequestId: 'file-revert-1',
     });
-    confirmMock.mockReturnValue(true);
+    setConfirmActionResult(true);
 
     renderReviewPanel();
     await waitForFileListed('src/app.ts');
@@ -1224,7 +1235,7 @@ describe('FusionSessionSidePanel 审查操作', () => {
       });
     });
 
-    expect(confirmMock).toHaveBeenCalledTimes(1);
+    expect(getConfirmActionCallCount()).toBe(1);
     expect(toastMock).toHaveBeenCalledWith('已拒绝：src/app.ts', 'success');
   });
 
@@ -1232,14 +1243,14 @@ describe('FusionSessionSidePanel 审查操作', () => {
     getFileChangesMock.mockResolvedValue(
       makeReviewPanelProjection([makeReviewPanelDiffEntry('src/app.ts')]),
     );
-    confirmMock.mockReturnValue(false);
+    setConfirmActionResult(false);
 
     renderReviewPanel();
     await waitForFileListed('src/app.ts');
 
     fireEvent.click(screen.getByRole('button', { name: '拒绝 src/app.ts' }));
 
-    expect(confirmMock).toHaveBeenCalledTimes(1);
+    expect(getConfirmActionCallCount()).toBe(1);
     expect(reviewFileChangeMock).not.toHaveBeenCalled();
   });
 
@@ -1260,7 +1271,7 @@ describe('FusionSessionSidePanel 审查操作', () => {
         },
         revertClientRequestId: 'file-revert-1',
       });
-    confirmMock.mockReturnValue(true);
+    setConfirmActionResult(true);
 
     renderReviewPanel();
     await waitForFileListed('src/app.ts');
@@ -1296,7 +1307,7 @@ describe('FusionSessionSidePanel 审查操作', () => {
         error: '该文件变更可信度不足，无法安全撤销。',
       }),
     );
-    confirmMock.mockReturnValue(true);
+    setConfirmActionResult(true);
 
     renderReviewPanel();
     await waitForFileListed('src/app.ts');
@@ -1346,7 +1357,7 @@ describe('FusionSessionSidePanel 审查操作', () => {
       },
       revertClientRequestId: 'file-revert-1',
     });
-    confirmMock.mockReturnValue(true);
+    setConfirmActionResult(true);
 
     renderReviewPanel();
     await waitForFileListed('src/other.ts');
@@ -1362,7 +1373,7 @@ describe('FusionSessionSidePanel 审查操作', () => {
       filePath: 'src/in-scope.ts',
       requestId: 'request:src/in-scope.ts',
     });
-    expect(confirmMock).toHaveBeenCalledTimes(1);
+    expect(getConfirmActionCallCount()).toBe(1);
   });
 
   it('强制覆盖成功后清除冲突卡片，无法再次提交回滚', async () => {
@@ -1382,7 +1393,7 @@ describe('FusionSessionSidePanel 审查操作', () => {
         },
         revertClientRequestId: 'file-revert-1',
       });
-    confirmMock.mockReturnValue(true);
+    setConfirmActionResult(true);
 
     renderReviewPanel();
     await waitForFileListed('src/app.ts');
@@ -1453,7 +1464,7 @@ describe('FusionSessionSidePanel 审查操作', () => {
       },
       revertClientRequestId: 'file-revert-1',
     });
-    confirmMock.mockReturnValue(true);
+    setConfirmActionResult(true);
 
     renderReviewPanel();
     await waitForFileListed('src/rolled-back.ts');
@@ -1480,6 +1491,6 @@ describe('FusionSessionSidePanel 审查操作', () => {
       expect.objectContaining({ filePath: 'src/rolled-back.ts' }),
     );
     expect(screen.getAllByText('已回滚').length).toBeGreaterThan(0);
-    expect(confirmMock).toHaveBeenCalledTimes(1);
+    expect(getConfirmActionCallCount()).toBe(1);
   });
 });

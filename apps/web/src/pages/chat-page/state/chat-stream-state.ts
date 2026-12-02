@@ -298,6 +298,18 @@ export function applyChatRightPanelEvent(
   state: ChatRightPanelState,
   event: ChatRunEvent,
 ): ChatRightPanelState {
+  // `user_message` 是「另一端（或待发队列立刻发送）插进来的用户轮」，它不带任何助手
+  // 正文 / 思考 / 工具状态。这里**显式**跳过而不是依赖末尾的 `return state`：
+  //
+  // - 右侧面板是累加型 reduce，任何「看起来能塞进某个累加器」的事件都会被吞进
+  //   `agentEvents` / `planTasks` / `toolCalls` 里；用户的话一旦被当成助手事件渲染，
+  //   侧栏会凭空多出一条「助手说了用户的话」，而且它会随快照重建一直留着。
+  // - 用户气泡的渲染归属是 `applyStreamUserMessage`（主转录），不是这个 reducer。
+  // - 将来给面板新增字段时，若没有这条显式分支，`user_message` 会静默落进新字段。
+  if (event.type === 'user_message') {
+    return state;
+  }
+
   if (event.type === 'task_update') {
     return applyTaskUpdateEvent(state, event);
   }
@@ -335,6 +347,13 @@ export function applyChatRightPanelEvent(
         ? { strategy: event.strategy }
         : existing?.strategy
           ? { strategy: existing.strategy }
+          : {}),
+      // 失败原因由网关分类下发（`StreamCompactionChunk.failureReason`），客户端只透传：
+      // 在这里重新对 summary 做正则等于把分类规则实现两份。
+      ...(event.failureReason !== undefined
+        ? { failureReason: event.failureReason }
+        : existing?.failureReason !== undefined
+          ? { failureReason: existing.failureReason }
           : {}),
     };
 

@@ -18,7 +18,7 @@ afterEach(() => {
 function renderStopHook(overrides: Partial<Parameters<typeof useChatStopActiveMessage>[0]> = {}) {
   const loadCurrentSessionSnapshot = vi.fn(async () => undefined);
   const requestSessionListRefresh = vi.fn();
-  const logger = { error: vi.fn() };
+  const logger = { error: vi.fn(), warn: vi.fn() };
   const client = { stopStream: vi.fn(async () => true) };
 
   const hook = renderHook(() => {
@@ -73,7 +73,8 @@ function renderStopHook(overrides: Partial<Parameters<typeof useChatStopActiveMe
 describe('useChatStopActiveMessage', () => {
   it('best_effort 停止失败时会刷新快照并写入错误', async () => {
     stopActiveStream.mockResolvedValue(false);
-    const { hook, loadCurrentSessionSnapshot, requestSessionListRefresh } = renderStopHook();
+    const { hook, loadCurrentSessionSnapshot, requestSessionListRefresh, client } =
+      renderStopHook();
 
     await act(async () => {
       await hook.result.current.api.stopActiveMessage();
@@ -89,6 +90,8 @@ describe('useChatStopActiveMessage', () => {
     );
     expect(hook.result.current.state.stoppingStream).toBe(false);
     expect(hook.result.current.state.stoppingStreamRef.current).toBe(false);
+    // 会话级通道已经是权威：不得再多打一次本地精确停止（回退只属于 precise）。
+    expect(client.stopStream).not.toHaveBeenCalled();
   });
 
   it('precise 停止异常时会记录日志并回填错误', async () => {
@@ -103,6 +106,115 @@ describe('useChatStopActiveMessage', () => {
     expect(logger.error).toHaveBeenCalledWith('stop stream failed', error);
     expect(hook.result.current.state.streamError).toBe('boom');
     expect(hook.result.current.state.stoppingStreamRef.current).toBe(false);
+  });
+
+  /**
+   * 「刚创建的会话立刻点停止 → 提示句柄失效 → 必须刷新才能停」的回归。
+   *
+   * 首轮请求刚发出时本地句柄可能不可用（请求尚未在网关登记 / 快照被收尾清掉 /
+   * 本地 clientRequestId 与网关在飞请求不再对应），而网关侧的运行仍在继续。
+   * 精确停止失败必须回退到会话级停止，而不是把内部记账问题当成用户可见的失败。
+   */
+  it('precise 停止失败时回退到会话级停止，成功后不报错并刷新快照', async () => {
+    stopActiveStream.mockResolvedValue(true);
+    const { hook, client, logger, loadCurrentSessionSnapshot, requestSessionListRefresh } =
+      renderStopHook({ stopCapability: 'precise', streaming: true });
+    client.stopStream.mockResolvedValue(false);
+
+    await act(async () => {
+      await hook.result.current.api.stopActiveMessage();
+    });
+
+    expect(client.stopStream).toHaveBeenCalledTimes(1);
+    expect(stopActiveStream).toHaveBeenCalledWith('tok', 's1');
+    expect(logger.warn).toHaveBeenCalledWith(
+      'precise stop failed; fell back to session-scoped stop',
+      { sessionId: 's1', sessionScopedStopped: true },
+    );
+    // 回退成功同样算「停住了」：不写错误、复位 stopping、并做一次快照对账。
+    expect(hook.result.current.state.streamError).toBeNull();
+    expect(hook.result.current.state.stoppingStream).toBe(false);
+    expect(hook.result.current.state.stoppingStreamRef.current).toBe(false);
+    expect(loadCurrentSessionSnapshot).toHaveBeenCalledWith('s1', {
+      expectedSessionViewEpoch: 7,
+      messageLimit: 10,
+    });
+    expect(requestSessionListRefresh).toHaveBeenCalledTimes(1);
+  });
+
+  it('精确与会话级都停不下时才提示「没有可停止的活动运行」', async () => {
+    stopActiveStream.mockResolvedValue(false);
+    const { hook, client, logger, loadCurrentSessionSnapshot } = renderStopHook({
+      stopCapability: 'precise',
+      streaming: true,
+    });
+    client.stopStream.mockResolvedValue(false);
+
+    await act(async () => {
+      await hook.result.current.api.stopActiveMessage();
+    });
+
+    expect(stopActiveStream).toHaveBeenCalledWith('tok', 's1');
+    expect(logger.warn).toHaveBeenCalledWith(
+      'precise stop failed; fell back to session-scoped stop',
+      { sessionId: 's1', sessionScopedStopped: false },
+    );
+    expect(hook.result.current.state.streamError).toBe(
+      '当前会话没有可停止的活动运行，正在刷新状态。',
+    );
+    expect(hook.result.current.state.stoppingStream).toBe(false);
+    expect(loadCurrentSessionSnapshot).toHaveBeenCalledWith('s1', {
+      expectedSessionViewEpoch: 7,
+      messageLimit: 10,
+    });
+  });
+
+  it('precise 停止成功时不做多余的会话级请求', async () => {
+    const { hook, client } = renderStopHook({ stopCapability: 'precise', streaming: true });
+    client.stopStream.mockResolvedValue(true);
+
+    await act(async () => {
+      await hook.result.current.api.stopActiveMessage();
+    });
+
+    expect(client.stopStream).toHaveBeenCalledTimes(1);
+    expect(stopActiveStream).not.toHaveBeenCalled();
+    expect(hook.result.current.state.streamError).toBeNull();
+  });
+
+  it('切走会话后仍会停掉发起时的会话，但丢弃界面状态写入', async () => {
+    stopActiveStream.mockResolvedValue(true);
+    const { hook, client, loadCurrentSessionSnapshot, requestSessionListRefresh } = renderStopHook({
+      stopCapability: 'precise',
+      streaming: true,
+    });
+    let finishPreciseStop: (() => void) | undefined;
+    client.stopStream.mockImplementation(
+      () =>
+        new Promise<boolean>((resolve) => {
+          finishPreciseStop = () => resolve(false);
+        }),
+    );
+
+    let result: Promise<void> | undefined;
+    act(() => {
+      result = hook.result.current.api.stopActiveMessage();
+    });
+    act(() => {
+      hook.result.current.switchSessionView(9);
+    });
+    await act(async () => {
+      finishPreciseStop?.();
+      await result;
+    });
+
+    // 停止意图属于**发起时**那个会话：回退必须照常发给 s1，不能被「已切走」吞掉——
+    // 吞掉就是「用户以为自己停过了，旧会话却在后台继续跑」。
+    expect(stopActiveStream).toHaveBeenCalledWith('tok', 's1');
+    // 但界面状态属于新会话视图：错误 / 快照刷新 / 列表刷新一律不许写。
+    expect(hook.result.current.state.streamError).toBeNull();
+    expect(loadCurrentSessionSnapshot).not.toHaveBeenCalled();
+    expect(requestSessionListRefresh).not.toHaveBeenCalled();
   });
 
   it.each(['rejected', 'not-stopped', 'stopped'] as const)(

@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest';
 import type { Session, SessionTask } from '@openAwork/web-client';
 import {
   mergeChildSessions,
+  mergeSessionRunStateIntoStatus,
   mergeSessionTasks,
   mergeSessionTodoLanes,
   preserveEqualList,
@@ -308,5 +309,70 @@ describe('轮询快照的引用稳定性', () => {
     } as unknown as Parameters<typeof mergeSessionTodoLanes>[1]);
 
     expect(next).not.toBe(previous);
+  });
+});
+
+/**
+ * 多端实时的核心一环：网关侧 `session.state.changed` 必须能点亮本页的会话运行态。
+ *
+ * 回归背景（现场缺陷）：旁观端（另一个标签页 / 桌面端与 Web 端同时开着同一会话）
+ * 在对方发起一轮时，`sessionStateStatus` 停在 `idle`，于是 attach 准入
+ * （要求 `running` 或存在活跃流）与忙态轮询（`shouldPollSessionRuntime` 在
+ * idle + 无任务 + 无待审批时为 false）同时为假——**两条通道都不通**，界面表现为
+ * 「完全没有流式增量，刷新后才看到完整内容」。
+ */
+describe('mergeSessionRunStateIntoStatus（多端实时）', () => {
+  it('空闲端收到 running 后转为 running，从而允许 attach', () => {
+    expect(
+      mergeSessionRunStateIntoStatus({ current: 'idle', next: 'running', streaming: false }),
+    ).toBe('running');
+  });
+
+  it('空闲端收到 paused 后转为 paused，让审批 / 提问面板按时出现', () => {
+    expect(
+      mergeSessionRunStateIntoStatus({ current: 'idle', next: 'paused', streaming: false }),
+    ).toBe('paused');
+  });
+
+  it('本页正在流式时忽略网关回声，不重复点亮状态', () => {
+    expect(
+      mergeSessionRunStateIntoStatus({ current: 'idle', next: 'running', streaming: true }),
+    ).toBe('idle');
+    expect(
+      mergeSessionRunStateIntoStatus({ current: 'paused', next: 'idle', streaming: true }),
+    ).toBe('paused');
+  });
+
+  it('idle 把 running / paused 收敛回空闲，避免 attach 无限重试', () => {
+    expect(
+      mergeSessionRunStateIntoStatus({ current: 'running', next: 'idle', streaming: false }),
+    ).toBe('idle');
+    expect(
+      mergeSessionRunStateIntoStatus({ current: 'paused', next: 'idle', streaming: false }),
+    ).toBe('idle');
+  });
+
+  it('idle 不覆盖 null（快照未就绪）—— attach 准入的兜底分支依赖它', () => {
+    expect(
+      mergeSessionRunStateIntoStatus({ current: null, next: 'idle', streaming: false }),
+    ).toBeNull();
+  });
+
+  it('值相同时返回原引用，避免整页无谓重渲染', () => {
+    expect(
+      mergeSessionRunStateIntoStatus({ current: 'running', next: 'running', streaming: false }),
+    ).toBe('running');
+    expect(
+      mergeSessionRunStateIntoStatus({ current: 'idle', next: 'idle', streaming: false }),
+    ).toBe('idle');
+  });
+
+  it('paused 与 running 之间互相切换都要生效（审批弹出 / 续跑）', () => {
+    expect(
+      mergeSessionRunStateIntoStatus({ current: 'running', next: 'paused', streaming: false }),
+    ).toBe('paused');
+    expect(
+      mergeSessionRunStateIntoStatus({ current: 'paused', next: 'running', streaming: false }),
+    ).toBe('running');
   });
 });

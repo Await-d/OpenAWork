@@ -11,6 +11,7 @@ import {
   hasRenderableRoundContent,
   shouldRequestFinalRoundConfirmation,
 } from './final-round-confirmation.js';
+import { reconcileToolSettlement } from './tool-settlement-reconciliation.js';
 import { createStreamFrameController } from '../../../components/conversation-runtime/stream/stream-frame-controller.js';
 import type { StreamFrameHandle } from '../../../components/conversation-runtime/stream/stream-frame-controller.js';
 import { toast } from '../../../components/common/feedback/ToastNotification.js';
@@ -122,6 +123,7 @@ import {
   createMessageLimitsClient,
   createPendingPermissionRequestSnapshot,
   createClientErrorReporter,
+  createRandomUuid,
   dedupePendingPermissionRequests,
   isClientSyntheticStreamErrorCode,
 } from '@openAwork/web-client';
@@ -390,6 +392,14 @@ export async function runSendMessage(
   const requestOriginSessionId = activeSessionRef.current;
   setStreamError(null);
   let text = trimmedSourceInput;
+  /**
+   * 回填待发队列时用的**原文**。
+   *
+   * `text` 在 `prepareStandardChatSendInput` 之后会被改写（非图片附件会追加一段摘要行，
+   * `appendAttachmentSummary` **没有幂等保护**）。入队若用改写后的版本，重发时会再走一次
+   * 同一条准备流程 → 摘要行叠加成两份、三份。队列是「待重放的用户意图」，必须存原文。
+   */
+  const replayText = trimmedSourceInput;
 
   // 起流前的三类输入（内置 client 命令 / 图片生成 / 服务端命令）由独立模块处理：
   // 它们都不是聊天消息，各自提前返回，永远走不到下面的流式代码。
@@ -521,8 +531,20 @@ export async function runSendMessage(
     });
   // 第 1 轮的起点 = 请求起点；后续轮次由 `closeRoundIfGatewayAdvanced` 推进。
   setActiveStreamRoundStartedAt(requestStartedAt);
-  const toolCallIds = new Set<string>();
   const liveToolCalls = new Map<string, LiveToolCallState>();
+  /**
+   * 已随某轮提交进 messages 的 `toolCallId`（**同步真相**，不能读 React state：
+   * `setMessages` 是异步提交，同一事件回调里读不到刚提交的那条消息）。
+   *
+   * 用途见 `applyStreamToolResult` 的同名参数：审批通过后的续跑、`done` 之后迟到的
+   * `tool_result` 都属于「已提交轮次的结果」，它们的归属是那条历史消息，不能在
+   * 当前（下一轮）的 segments 里插占位段——否则界面上会多出一条只有工具卡、服务端
+   * 并不存在的幽灵消息，且位置落在后续正文之后（刷新走快照所以看不到）。
+   *
+   * 每次轮次提交后把该轮的工具 id 写入；`runSendMessage` 每次调用新建一份，
+   * 历史轮次（本次请求之前）的结果不会再来，无需预填。
+   */
+  const committedToolCallIds = new Set<string>();
   let streamTerminalized = false;
   // 首轮沿用建会话时的选型，不再读取点击发送时可能尚未加载默认值的快照。
   const requestModelId = newSessionModel?.modelId ?? effectiveModelId;
@@ -692,6 +714,12 @@ export async function runSendMessage(
       timestamp,
     });
     if (!committed) return null;
+    // 该轮的工具 id 从此属于「已提交」：它后续迟到的 tool_result 必须回写到这条
+    // 消息（`applyToolResultToLocalAssistantMessages`），不得在当前轮 segments 里
+    // 插占位段。必须在 `liveToolCalls.clear()` **之前**取，否则 id 就丢了。
+    for (const toolCallId of liveToolCalls.keys()) {
+      committedToolCallIds.add(toolCallId);
+    }
     accumulated = committed.accumulated;
     accumulatedThinking = committed.accumulatedThinking;
     accumulatedThinkingBlocks = committed.accumulatedThinkingBlocks;
@@ -724,6 +752,12 @@ export async function runSendMessage(
       return;
     }
     const boundaryAt = Date.now();
+    // 提交失败（本轮无内容）时**也要**推进，而且不需要看返回值：
+    // `closeCurrentStreamingRoundIntoMessage` 返回的就是提交前的 `currentRoundIndex`，
+    // 而 `resolveNextRoundIndex` 的基准是 `lastCompletedRound` —— 网关已完成第 N 轮时
+    // 本地就该累积 N+1，哪怕这一轮一个内容事件都没收到。
+    // 反过来「提交失败就不推进」会让本地落后于网关：下一轮内容与已落库的那一轮**同键**，
+    // 在 `deduplicateOverlappingMessages` 里被当成同一回合并顶掉旧槽位。
     closeCurrentStreamingRoundIntoMessage(boundaryAt);
     // 新一轮从这一刻开始，实时气泡的 createdAt 必须跟着轮次走。
     setActiveStreamRoundStartedAt(boundaryAt);
@@ -819,7 +853,6 @@ export async function runSendMessage(
         // 新一轮可能以裸工具调用开头（链式工具调用，没有文本/思考），此处只用
         // 网关轮次信号判断，见 `closeRoundIfGatewayAdvanced`。
         closeRoundIfGatewayAdvanced({ gatewayOnly: true });
-        toolCallIds.add(event.toolCallId);
         const previous = liveToolCalls.get(event.toolCallId);
         const nextInputText = `${previous?.inputText ?? ''}${event.inputDelta}`;
         liveToolCalls.set(event.toolCallId, {
@@ -849,7 +882,14 @@ export async function runSendMessage(
       if (event.type === 'usage') {
         // 网关在该轮结束时回报轮次序号；仅记录，边界在下一轮内容到达时应用。
         lastCompletedRoundIndex = Math.max(lastCompletedRoundIndex ?? 0, event.round);
-        setReportedStreamUsage((previous) => mergeChatBackendUsageSnapshot(previous, event));
+        // 带上本地到达时刻：上下文仪表靠它判断「当前轮是否已被这份上报覆盖」，
+        // 从而决定要不要叠加实时缓冲区里的增量（见 `buildChatContextUsageSnapshot`）。
+        // 时刻在 updater 外部取——updater 由 React 在渲染阶段执行、可能被推迟，
+        // 用它当「到达时刻」会把 `receivedAt` 推后并跨过下一个轮边界。
+        const receivedAt = Date.now();
+        setReportedStreamUsage((previous) =>
+          mergeChatBackendUsageSnapshot(previous, event, receivedAt),
+        );
       }
 
       if (
@@ -898,11 +938,11 @@ export async function runSendMessage(
       }
 
       if (event.type === 'tool_result') {
-        toolCallIds.add(event.toolCallId);
         const hasPendingPermission = hasActivePendingPermissionRequest(event);
         const { accumulatedSegments: nextSegments, rawPendingPermissionRequestId } =
           applyStreamToolResult({
             accumulatedSegments,
+            committedToolCallIds,
             event,
             hasPendingPermission,
             liveToolCalls,
@@ -1143,7 +1183,6 @@ export async function runSendMessage(
       if (!frameController.isCurrent() || activeSessionRef.current !== sid) {
         return;
       }
-      toolCallIds.add(chunk.toolCallId);
       if (!toolPanelRevealed) {
         toolPanelRevealed = true;
         if (!rightOpenRef.current) {
@@ -1230,10 +1269,18 @@ export async function runSendMessage(
             : 'completed';
       const resolvedMessageModel = resolveRoundModelLabel(resolvedUpstreamSummary);
       const resolvedMessageProviderId = resolveRoundProviderId(resolvedUpstreamSummary);
-      const hasRenderableAssistantReply =
-        finalAccumulatedText.trim().length > 0 ||
-        accumulatedThinking.trim().length > 0 ||
-        toolCallIds.size > 0;
+      // 判空只能看**本轮**，不能看请求级 `toolCallIds`：后者在 `tool_call_delta` /
+      // `tool_result` 里无条件累加、从不清理，只要本次请求跑过任何工具就恒为真。
+      // 于是「最后一轮内容已在轮次边界提交、缓冲已清空」时它仍为真，`finalizeStreamMessage`
+      // 会拿空内容 append 一条**零高度空壳消息**（而该函数本身没有判空）—— 空壳占住
+      // 「最新消息」位置，后续快照把它当重复项处理，正文要刷新才回到原位。
+      // 与 `needsFinalRoundConfirmation` 共用同一口径（`hasRenderableRoundContent`）。
+      const roundHasRenderableContent = hasRenderableRoundContent({
+        accumulatedSegments: accumulatedSegments.length,
+        accumulatedText: finalAccumulatedText,
+        accumulatedThinking,
+        liveToolCallCount: liveToolCalls.size,
+      });
       // 本轮（而不是整个请求）有没有可渲染内容，以及该不该走“向服务端确认”。
       //
       // 口径差异很关键：上一轮跑过工具时请求级 `toolCallIds` 恒非空，拿它判会把
@@ -1244,12 +1291,7 @@ export async function runSendMessage(
       const needsFinalRoundConfirmation = shouldRequestFinalRoundConfirmation({
         stopReason: String(resolvedStopReason),
         wasCancelled,
-        roundHasRenderableContent: hasRenderableRoundContent({
-          accumulatedSegments: accumulatedSegments.length,
-          accumulatedText: finalAccumulatedText,
-          accumulatedThinking,
-          liveToolCallCount: liveToolCalls.size,
-        }),
+        roundHasRenderableContent,
       });
       if (needsFinalRoundConfirmation) {
         logger.warn(
@@ -1267,7 +1309,7 @@ export async function runSendMessage(
           : 'completed';
       if (needsFinalRoundConfirmation) {
         // 空终轮不定稿：不写空的助手消息，改为下面向服务端有界确认。
-      } else if (hasRenderableAssistantReply || !wasCancelled) {
+      } else if (roundHasRenderableContent || !wasCancelled) {
         const msgId = currentAssistantStreamMessageIdRef.current ?? makeOrderedMessageId();
         const finalized = finalizeStreamMessage({
           accumulatedSegments,
@@ -1347,9 +1389,26 @@ export async function runSendMessage(
               onSnapshot,
             }),
         });
+      } else if (streamClientRequestId) {
+        // 正常收尾但本轮仍有工具卡未结算（撞审批后续跑的那批最常见）：
+        // 一次性快照赌不起 —— 错过之后没有任何路径再对账，卡片会永久停在运行中，
+        // 用户只能整页刷新。这里按退避重试，直到本次请求不再有 running / 残留 paused
+        // 的工具分片为止（首档 800ms 与旧行为同值，正常情况不多发一次请求）。
+        // 见 `tool-settlement-reconciliation.ts` 的成因说明。
+        void reconcileToolSettlement({
+          clientRequestId: streamClientRequestId,
+          // 与 `confirmFinalRoundPersisted` 同口径的硬约束：新流一起就停手，
+          // 否则旧回合的对账会与下一轮抢 messages / 状态。
+          isStillCurrent: () => activeSessionRef.current === sid && !streamingRef.current,
+          loadSnapshot: (onSnapshot) =>
+            loadCurrentSessionSnapshot(sid, {
+              messageLimit: INITIAL_TURN_LIMIT,
+              onSnapshot,
+            }),
+        });
       } else {
-        // 正常收尾，或拿不到请求 id（确认链的条件同为空，会直接返回）——两种情形都必须
-        // 保留这次快照：它同时负责用量 / 子会话 / 右栏刷新。收尾后「零刷新」是不可接受的退化。
+        // 拿不到请求 id：无法区分「本回合」，仍保留那次一次性快照 —— 它同时负责
+        // 用量 / 子会话 / 右栏刷新，收尾后「零刷新」是不可接受的退化。
         // 延迟 800ms 避免用户感知到不一致，同时确保服务器已完成持久化。
         window.setTimeout(() => {
           void loadCurrentSessionSnapshot(sid, {
@@ -1363,31 +1422,53 @@ export async function runSendMessage(
       drainStreamDeltas();
       const ownsFrames = frameController.isCurrent();
       frameController.dispose();
-      // 队列来源的发送撞上单飞锁：回流重排，不按错误终态处理。
+      // 撞上会话单飞锁（`SESSION_ALREADY_RUNNING`）：**回流到待发队列**，不按错误终态处理。
+      //
       // 网关在落库用户消息**之前**就拒绝了这次请求，会话历史里不会有这条消息；弹
-      // 「当前会话已有请求正在运行。」只会让用户以为消息丢了。
+      // 「当前会话已有请求正在运行。」只会让用户以为消息丢了。而「会话正忙」——典型是
+      // 正在压缩（`/compact` 已占用会话）、或另一端起了一轮——恰恰应当排队等待，这正是
+      // 用户按下发送时的意图。
+      //
+      // 两种来源同一条出口，只有 `itemId` 不同：
+      // - 队列来源（`queuedMessageId` 存在）：消费路径已删掉服务端记录，用**原 id** 幂等
+      //   重建，保住 FIFO 位置与多端 claim 的身份；
+      // - 直接发送：本地生成新 id，等价于「此刻才入队」——修复前这条分支只处理队列来源，
+      //   直接发送会落到下面的错误气泡里，消息文本随输入框清空一起消失。
+      //
       // 回流必须排在 activeSessionRef 判定之前——用户可能已切走会话，但条目照样要回
       // 服务端队列；本地回填由编辑器按 payload.sessionId 自行判定归属。
-      if (options?.queuedMessageId && code === 'SESSION_ALREADY_RUNNING') {
+      //
+      // 已知边界：带附件的直发在 `prepareStandardChatSendInput` 里已经上传过一份副本，
+      // 回流后重发会再传一份，前一份成为孤儿产物。复用队列副本、跳过重传是既有的后续
+      // 优化方向（见 AGENTS.md「待发队列附件跨端」），此处不为它引入额外分支。
+      if (code === 'SESSION_ALREADY_RUNNING') {
+        const rejectedItemId = options?.queuedMessageId ?? createRandomUuid();
+        const rejectedAttachmentItems = options?.queuedAttachmentItems ?? [];
         reEnqueueRejectedQueuedMessage({
-          attachmentItems: options.queuedAttachmentItems ?? [],
+          attachmentItems: rejectedAttachmentItems,
           gatewayUrl,
-          itemId: options.queuedMessageId,
+          itemId: rejectedItemId,
           sessionId: sid,
-          text,
+          // 必须是原文（`replayText`）：`text` 此时已被附件摘要改写，重放会重复叠加。
+          text: replayText,
           token,
         });
         notifyQueuedMessageSendRejected({
-          attachmentItems: options.queuedAttachmentItems ?? [],
-          files: options.queuedFiles ?? [],
-          itemId: options.queuedMessageId,
+          attachmentItems: rejectedAttachmentItems,
+          files: options?.queuedFiles ?? [],
+          itemId: rejectedItemId,
           sessionId: sid,
-          text,
+          text: replayText,
         });
+        // 直接发送的用户并不知道自己「被排队」了（他没主动按排队键），必须给一条回执，
+        // 否则「点了发送、对话里没出现」会被当成发送失败。
+        if (!options?.queuedMessageId) {
+          toast('会话正忙，这条消息已排队，稍后会自动发送。', 'info');
+        }
         // 流状态复位只在仍停留在该会话时做：切走后这些 setter 属于新会话的视图，
         // 旧流的清理已被切换路径处理过，这里再动会清掉新会话的实时状态。
         if (ownsFrames && activeSessionRef.current === sid) {
-          // 乐观用户气泡一并撤掉：消息未送达，不应留痕。
+          // 乐观用户气泡一并撤掉：消息未送达（已转入队列），不应留痕。
           if (userMessageId) {
             setMessages((previous) => previous.filter((item) => item.id !== userMessageId));
           }

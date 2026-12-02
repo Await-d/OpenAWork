@@ -83,6 +83,9 @@ function makeOptions(overrides?: Partial<Parameters<typeof useChatPendingActions
     gatewayUrl: GATEWAY,
     token: TOKEN,
     currentSessionId: SESSION_ID,
+    // 会话归属的同步真相：测试里默认就是 `SESSION_ID`（与 `currentSessionId` 一致），
+    // 需要模拟「回复往返期间用户切走」的用例自行覆盖。
+    activeSessionRef: { current: SESSION_ID as string | null },
     setMessages: vi.fn() as never,
     setRightPanelState: vi.fn() as never,
     setSessionStateStatus: vi.fn() as never,

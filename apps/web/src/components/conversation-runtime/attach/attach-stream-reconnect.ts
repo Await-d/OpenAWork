@@ -21,6 +21,14 @@ export interface InterruptedAttachStreamState {
   requestStartedAt: number;
   toolCalls: AssistantTraceToolCall[];
   latestUpstreamSummary?: UpstreamStreamSummary | null;
+  /**
+   * 本端已消费到的最大 run event seq（`getActiveStreamLastSeq()`）。
+   *
+   * 中断时本地累积的内容要转存成恢复快照，游标必须一起带上：下次 attach 用它作排他
+   * 游标，只补断线期间产生的事件。缺了它就是「本地已有全文 + 从 0 重放一遍」——
+   * 用户看到同一段正文出现两次。
+   */
+  lastDeliveredSeq?: number | null;
 }
 
 export interface InterruptedAttachStreamActions {
@@ -79,6 +87,7 @@ export function handleInterruptedAttachStream(input: InterruptedAttachStreamInpu
     actions.cancelPendingRevealAnimation();
     actions.resetRevealState();
     actions.setRecoveredStreamSnapshot({
+      lastSeq: state.lastDeliveredSeq ?? null,
       messageId: state.currentAssistantStreamMessageId,
       parts: state.parts,
       ...(state.recoveredModifiedFilesSummary

@@ -17,6 +17,7 @@ import type {
 } from '../../../../components/conversation-runtime/session/session-runtime.js';
 import type { RecoveredActiveAssistantStream } from '../../../../components/conversation-runtime/stream/stream-recovery.js';
 import { createSessionsClient } from '@openAwork/web-client';
+import { SESSION_RECOVERY_CHILD_TURN_LIMIT } from '../../../../utils/session/session-recovery-flight.js';
 import type { ChatRightPanelState } from '../../state/chat-stream-state.js';
 import { reconcileSnapshotChatMessages } from '../../../../components/conversation-runtime/messages/support.js';
 import { collectSubagentNotices } from '../../../../components/conversation-runtime/messages/subagent-notices.js';
@@ -123,11 +124,20 @@ export interface SessionSnapshotLoaderReturn {
     signal?: AbortSignal,
     expectedSessionViewEpoch?: number,
   ) => Promise<void>;
+  /**
+   * 用 recovery 的 runEvents 重建「本轮进行中」快照。
+   *
+   * @param runEventCursor 本次 recovery 带回的活跃 scope 高水位 seq。重建内容覆盖的正是
+   *   0 到它这一段，所以它同时是快照的排他游标（attach 用它判断「本端已拥有到哪」）。
+   *   调用方拿不到游标（例如缓存视图 / 只取 metadata 的路径）时省略，快照的 lastSeq 为
+   *   null，attach 会退回 0 重放 —— 这是保守但不会丢内容的方向。
+   */
   syncRecoveredStreamSnapshot: (
     session: Session,
     nextSessionStateStatus: SessionStateStatus | null,
     activeStream: SessionActiveStream | null,
     messages: ChatMessage[],
+    runEventCursor?: number | null,
   ) => void;
   loadCurrentSessionSnapshot: (
     targetSessionId: string,
@@ -256,6 +266,22 @@ export function useSessionSnapshotLoader(
       );
       setRecoveryActiveStream((previous) => preserveEqualValue(previous, status.activeStream));
       setSessionRunQueue((previous) => preserveEqualValue(previous, status.runQueue ?? null));
+      /**
+       * 会话运行态：`/status` 是权威值，但**只在没有活跃流时**才用它修正。
+       *
+       * 为什么可以这么判：本端正在跑时服务端必然有 `activeStream`（起流即注册运行
+       * 线程），所以 `activeStream === null` 就意味着本端也没在跑——不存在「打断
+       * 刚起的流」的风险。反过来「没有活跃流」**不等于**「持久化值已更新」，因此
+       * 这条只在没有流可订阅时才生效，不去和流抢状态。
+       *
+       * 补的是「客户端从未收到过 `running` 事件」那条路（页面刚打开、WS 一直不通）：
+       * 那时 `stores/notification-events` 的 `knownRunStates` 差集是空的，只有这里
+       * 能拿到真相。老网关不带该字段（`undefined`）时保持既有行为。
+       */
+      if (status.activeStream === null && status.stateStatus !== undefined) {
+        // 值等时 React 会 bail out，不会多一次渲染。
+        setSessionStateStatus(status.stateStatus);
+      }
     },
     [
       gatewayUrl,
@@ -268,6 +294,7 @@ export function useSessionSnapshotLoader(
       setPendingPermissions,
       setPendingQuestions,
       setRecoveryActiveStream,
+      setSessionStateStatus,
     ],
   );
 
@@ -277,12 +304,14 @@ export function useSessionSnapshotLoader(
       nextSessionStateStatus: SessionStateStatus | null,
       activeStream: SessionActiveStream | null,
       messages: ChatMessage[],
+      runEventCursor?: number | null,
     ) => {
       const next = recoverActiveAssistantStream({
         activeStreamStartedAt: activeStream?.startedAtMs ?? null,
         hasActiveStream: activeStream !== null,
         messages,
         runEvents: Array.isArray(session.runEvents) ? session.runEvents : [],
+        runEventCursor: runEventCursor ?? null,
         sessionStateStatus: nextSessionStateStatus,
       });
       if (next !== null) {
@@ -320,6 +349,19 @@ export function useSessionSnapshotLoader(
          * `settleRunEventBuffer` 拼回完整序列 —— 下游（累加 reduce）看到的仍是全量。
          */
         incrementalRunEvents?: boolean;
+        /**
+         * **每个子会话**回多少条消息（0 = 只要元数据）。缺省 = 0。
+         *
+         * 本 loader 是 chat 页的主加载路径（首屏 + 远端运行中 1s 轮询 + attach 重连），
+         * 而 chat 页对子会话只读标题 / 状态 / 条数 —— 子会话转录实测占整个响应体
+         * 94%（22 个子代理 / 25.59 MiB / 公网 8.5 秒）。
+         *
+         * 默认值刻意放在**这里**而不是每个调用点：本 loader 有 12 个调用方（attach
+         * 重连、停止、发送收尾、轮询……），逐个传必然漏掉某个冷门路径，而漏掉的代价
+         * 就是那条路径悄悄退回 25 MiB。team 页不经过本 loader（它要渲染层级卡片
+         * 正文，走自己的 `TEAM_CONVERSATION_CHILD_TURN_LIMIT`）。
+         */
+        childTurnLimit?: number;
         messageLimit?: number;
         onSnapshot?: (messages: ChatMessage[]) => void;
         replaceMessages?: boolean;
@@ -341,11 +383,19 @@ export function useSessionSnapshotLoader(
       let recovery = await sessionsClient.getRecovery(token, targetSessionId, {
         ...(requestedAfterSeq === undefined ? {} : { runEventAfterSeq: requestedAfterSeq }),
         messageLimit: options?.messageLimit,
+        childTurnLimit: options?.childTurnLimit ?? SESSION_RECOVERY_CHILD_TURN_LIMIT,
         signal: options?.signal,
         since: options?.since,
       });
       if (options?.signal?.aborted || !isCurrentSessionView(targetSessionId, sessionViewEpoch))
         return;
+
+      // 本地重建内容覆盖到的最大 seq（排他游标），随后存进 recoveredStreamSnapshot。
+      // 全量模式下就是服务端高水位；增量模式下取**前缀缓冲的游标** —— 它等于本次交给
+      // 下游的完整序列的最大 seq（缓冲里持有的是 0 到 cursor 的整段前缀），比
+      // 本次响应单拍的 runEventCursor 更准：没有新事件时后者是 null，而本地内容其实
+      // 已经覆盖到 cursor，用 null 会让 attach 从 0 重放、把内容拼成两份。
+      let recoveredRunEventCursor: number | null = recovery.runEventCursor ?? null;
 
       if (incrementalEnabled) {
         let settlement = settleRunEventBuffer({
@@ -361,6 +411,7 @@ export function useSessionSnapshotLoader(
           // 只在这一拍发生，代价是一次额外往返，换来的是「绝不拿残缺序列重建流」。
           recovery = await sessionsClient.getRecovery(token, targetSessionId, {
             messageLimit: options?.messageLimit,
+            childTurnLimit: options?.childTurnLimit ?? SESSION_RECOVERY_CHILD_TURN_LIMIT,
             signal: options?.signal,
             since: options?.since,
           });
@@ -376,6 +427,7 @@ export function useSessionSnapshotLoader(
           });
         }
 
+        recoveredRunEventCursor = settlement.buffer?.cursor ?? recovery.runEventCursor ?? null;
         runEventBufferRef.current = settlement.buffer;
         // 下游（recoverActiveAssistantStream / buildRightPanelStateFromRunEvents）
         // 拿到的仍是完整序列，本函数之外没有任何调用方需要知道增量协议。
@@ -451,6 +503,7 @@ export function useSessionSnapshotLoader(
           prepared.sessionStateStatus,
           recovery.activeStream,
           prepared.normalizedMessages,
+          recoveredRunEventCursor,
         );
         setIsSessionSnapshotReady(true);
       });

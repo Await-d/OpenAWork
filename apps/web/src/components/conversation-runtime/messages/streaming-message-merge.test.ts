@@ -413,3 +413,110 @@ describe('replaceOrAppendStreamedAssistantMessage', () => {
     expect(next.map((message) => message.id)).toEqual(['u-1', 'card-1', 'final']);
   });
 });
+
+/**
+ * 回归：**同轮强身份（\`clientRequestId\` 字面相等）必须替换而不是追加**。
+ *
+ * 现场：提问暂停后，同一轮的副本以两个不同消息 id 存在 —— 一条来自快照、一条来自
+ * 本地提交。\`text\` / \`reasoning\` 分片的 id 绑消息 id（跨副本必然不同源），
+ * 工具分片又只对带工具的轮有效，于是纯正文轮的副本只能靠「文本前缀」这条启发式配对；
+ * 一旦新提交的那份更短，前缀判据不命中 → 追加成第二条 → 同一段回复渲染两遍，
+ * 旧那条的工具卡因为失去归属而永久停在「执行中」。
+ */
+describe('同轮强身份：clientRequestId 相等即替换', () => {
+  function assistantWithText(id: string, clientRequestId: string, text: string): ChatMessage {
+    return {
+      id,
+      role: 'assistant',
+      clientRequestId,
+      content: createAssistantTraceContent({ text, toolCalls: [] }),
+    };
+  }
+
+  it('正文相同、分片 id 不同源时只保留一条', () => {
+    const user: ChatMessage = { id: 'u-1', role: 'user', content: '问题' };
+    const snapshotCopy = assistantWithText('msg_server', 'req-1:assistant:1', '同一段回复');
+
+    const next = replaceOrAppendStreamedAssistantMessage(
+      [user, snapshotCopy],
+      assistantWithText('msg_local', 'req-1:assistant:1', '同一段回复'),
+      new Set(),
+    );
+
+    expect(next.map((message) => message.id)).toEqual(['u-1', 'msg_local']);
+  });
+
+  it('新提交更短时仍替换（原实现的前缀判据在这里会失手）', () => {
+    const user: ChatMessage = { id: 'u-1', role: 'user', content: '问题' };
+    const snapshotCopy = assistantWithText(
+      'msg_server',
+      'req-1:assistant:1',
+      '同一段回复的完整正文',
+    );
+
+    const next = replaceOrAppendStreamedAssistantMessage(
+      [user, snapshotCopy],
+      assistantWithText('msg_local', 'req-1:assistant:1', '同一段回复'),
+      new Set(),
+    );
+
+    expect(next).toHaveLength(2);
+    expect(next.map((message) => message.id)).toEqual(['u-1', 'msg_local']);
+  });
+
+  it('同轮但正文完全不同时仍替换：轮级身份优先于内容差异', () => {
+    const user: ChatMessage = { id: 'u-1', role: 'user', content: '问题' };
+    // 同一轮的两份副本可以拿到不同的正文快照：一份来自流式累积、一份来自
+    // recovery 重建（分片重建后可能只剩后半段）。轮级身份相等就只能是同一轮，
+    // 取最新那份 —— 否则同一段回复会以两个气泡并存。
+    const snapshotCopy = assistantWithText('msg_server', 'req-1:assistant:1', '前半段正文');
+
+    const next = replaceOrAppendStreamedAssistantMessage(
+      [user, snapshotCopy],
+      assistantWithText('msg_local', 'req-1:assistant:1', '完全不同的后半段'),
+      new Set(),
+    );
+
+    expect(next.map((message) => message.id)).toEqual(['u-1', 'msg_local']);
+  });
+
+  it('跨轮不认亲：clientRequestId 不同时仍追加为两条', () => {
+    const user: ChatMessage = { id: 'u-1', role: 'user', content: '问题' };
+    const roundOne = assistantWithText('msg_r1', 'req-1:assistant:1', '同一段回复');
+
+    const next = replaceOrAppendStreamedAssistantMessage(
+      [user, roundOne],
+      assistantWithText('msg_r2', 'req-1:assistant:2', '另一段回复'),
+      new Set(),
+    );
+
+    expect(next.map((message) => message.id)).toEqual(['u-1', 'msg_r1', 'msg_r2']);
+  });
+
+  it('任一侧缺 clientRequestId 时退回原有判据（不误伤旧数据）', () => {
+    const user: ChatMessage = { id: 'u-1', role: 'user', content: '问题' };
+    const legacy = assistantWithText('msg_old', '', '旧数据正文');
+
+    const next = replaceOrAppendStreamedAssistantMessage(
+      [user, legacy],
+      assistantWithText('msg_new', 'req-1:assistant:1', '全新正文'),
+      new Set(),
+    );
+
+    // 正文不同、无共享分片、无同轮身份 ⇒ 两条并存（保持既有语义）
+    expect(next.map((message) => message.id)).toEqual(['u-1', 'msg_old', 'msg_new']);
+  });
+
+  it('遇到用户消息即停止回溯：不跨用户轮认亲', () => {
+    const older = assistantWithText('msg_older', 'req-1:assistant:1', '上一轮回复');
+    const user: ChatMessage = { id: 'u-2', role: 'user', content: '继续' };
+
+    const next = replaceOrAppendStreamedAssistantMessage(
+      [older, user],
+      assistantWithText('msg_newer', 'req-1:assistant:1', '上一轮回复'),
+      new Set(),
+    );
+
+    expect(next.map((message) => message.id)).toEqual(['msg_older', 'u-2', 'msg_newer']);
+  });
+});

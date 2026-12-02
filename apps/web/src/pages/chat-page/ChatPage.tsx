@@ -44,6 +44,7 @@ import { useChatImageResultSelection } from './hooks/use-chat-image-result-selec
 import { useChatPageCoreState } from './hooks/use-chat-page-core-state.js';
 import { useSessionMetadataPersist } from './hooks/use-session-metadata-persist.js';
 import { useSessionRecoveryPolling } from './hooks/use-session-recovery-polling.js';
+import { useToolSettlementWatchdog } from './hooks/use-tool-settlement-watchdog.js';
 import { useChatScrollSettleEffects } from './hooks/use-chat-scroll-settle-effects.js';
 import { useChatSessionRuntimeView } from './hooks/use-chat-session-runtime-view.js';
 import { useHistoryScrollAnchor } from './hooks/use-history-scroll-anchor.js';
@@ -86,6 +87,7 @@ import { subscribeSessionStreamResumeAttach } from '../../utils/session/session-
 
 import { UNBOUND_WORKSPACE_LABEL } from '../../utils/session/session-grouping.js';
 import {
+  SESSION_RECOVERY_CHILD_TURN_LIMIT,
   SESSION_RECOVERY_MESSAGE_LIMIT,
   fetchSessionRecoveryOnce,
 } from '../../utils/session/session-recovery-flight.js';
@@ -212,7 +214,10 @@ import { SessionPanelFrame } from './panels/SessionPanelFrame.js';
 import { FusionDockedSidePanel } from './panels/FusionDockedSidePanel.js';
 import type { FusionContextRuntimeSummary } from './panels/FusionContextTab.js';
 import { FusionChatMainShell } from './layout/FusionChatMainShell.js';
-import { useFusionChatLayout } from './layout/use-fusion-chat-layout.js';
+import {
+  resolveFusionSidePanelPresentation,
+  useFusionChatLayout,
+} from './layout/use-fusion-chat-layout.js';
 import { useFusionDockedPanelViewport } from './layout/use-fusion-docked-panel-viewport.js';
 import { useMobileViewport } from './layout/use-mobile-viewport.js';
 import { resolveClassicConversationLayoutState } from './layout/conversation-layout-state.js';
@@ -346,6 +351,7 @@ export default function ChatPage() {
     input,
     isCurrentSessionRequest,
     isCurrentSessionView,
+    isMessagesOwnerResolved,
     isSessionLoading,
     isSnapshotSyncPending,
     lastAnchorMessageIdRef,
@@ -357,6 +363,7 @@ export default function ChatPage() {
     messageRatings,
     messages,
     messagesRef,
+    messagesOwnerSessionIdRef,
     modelPrices,
     pendingBootstrapSessionRef,
     pendingHistoryAnchor,
@@ -396,7 +403,9 @@ export default function ChatPage() {
     setActiveStreamStartedAt,
     setCompanionComposerActivity,
     setCurrentSessionId,
+    runCodeDisabled,
     setDialogueMode,
+    setRunCodeDisabled,
     setHasPendingFollowContent,
     setInput,
     setIsSessionLoading,
@@ -405,6 +414,7 @@ export default function ChatPage() {
     setManualAgentId,
     setMessageRatings,
     setMessages,
+    setMessagesOwnerSessionId,
     setPendingHistoryAnchor,
     setPendingMessageScroll,
     setPendingPermissions,
@@ -658,15 +668,28 @@ export default function ChatPage() {
   //   POSIX 路径判成跨主机不可访问而拒绝。消费方据此改用连接身份重试远端读取，
   //   见 utils/file/preview-read-identity.ts。
   // - remote 只是提示位，不参与请求参数。
+  //
+  // `workspaceRoot` 必须写「实际浏览根」而不是 `effectiveWorkingDirectory`：未绑定
+  // 工作区的会话浏览的是默认工作区回退根，此时 `effectiveWorkingDirectory` 为 null。
+  // 读取消费方拿不到边界根时，网关的 `isLocalWorkspaceRoot` 判不了本地，一个绑过
+  // SSH 连接（但没设远端目录）的会话就会把网关本机路径当远端路径去开 SFTP ——
+  // 2026-11-28 排障包里 69 条 `/workspace/file`、`/workspace/tree` 501 即此。
   useEffect(() => {
     setReadIdentity({
       sessionId: currentSessionId ?? null,
       sshConnectionId: currentSessionId
         ? (workspace.sshConnectionId ?? selectedSshConnectionId ?? null)
         : (selectedSshConnectionId ?? null),
+      workspaceRoot: fileBrowseRoot ?? null,
       remote: Boolean(workspace.sshConnectionId) || Boolean(selectedSshConnectionId),
     });
-  }, [currentSessionId, selectedSshConnectionId, workspace.sshConnectionId, setReadIdentity]);
+  }, [
+    currentSessionId,
+    fileBrowseRoot,
+    selectedSshConnectionId,
+    workspace.sshConnectionId,
+    setReadIdentity,
+  ]);
 
   // 卸载（离开 ChatPage）时清空身份：它是会话级瞬态状态，不能留给下一个页面。
   useEffect(
@@ -751,6 +774,7 @@ export default function ChatPage() {
     markSessionMetadataDirty,
     clearSessionMetadataDirty: clearPersistedMetadataDirty,
     handleDialogueModeChange,
+    handleRunCodeDisabledChange,
     handleToggleYolo,
     handlePermissionModeChange,
     handleToggleWebSearch: rawHandleToggleWebSearch,
@@ -760,6 +784,7 @@ export default function ChatPage() {
   } = useSessionSettingsCallbacks(
     {
       dialogueMode,
+      runCodeDisabled,
       isSourceManagedSession: sessionOriginBadge !== null,
       permissionMode,
       webSearchEnabled,
@@ -780,6 +805,7 @@ export default function ChatPage() {
     },
     {
       setDialogueMode,
+      setRunCodeDisabled,
       setPermissionMode,
       setWebSearchEnabled,
       setThinkingEnabled,
@@ -804,6 +830,8 @@ export default function ChatPage() {
     setSelectedChildSessionId(null);
     setIsSessionLoading(false);
     setMessages([]);
+    // 欢迎页 = 没有会话。归属必须跟着清，否则新建会话前那一帧仍算「内容属于 A」。
+    setMessagesOwnerSessionId(null);
     setVisibleMessageCount(DEFAULT_VISIBLE_MESSAGE_COUNT);
     setServerTotalTurnCount(null);
     setRightPanelState(createInitialChatRightPanelState());
@@ -825,7 +853,14 @@ export default function ChatPage() {
     resetStreamState();
     setStreamError(null);
     setDialogueMode(useDisplayPreferencesStore.getState().defaultDialogueMode);
+    setRunCodeDisabled(false);
     writeRefCurrent(currentLoadedSessionIdRef, null);
+    // 回欢迎页 = 没有会话：bootstrap 旗标与视图守卫必须一并作废。
+    // 旗标留着的话，之后从首页打开那个会话会走 bootstrap 分支**保留空 / 别人的**
+    // `messages` 并直接 return（连 `/recovery` 都不拉），表现为「打开会话一片空白」；
+    // 视图守卫留着的话，旧会话在途的回调仍会被判成「当前视图」而把内容写进来。
+    writeRefCurrent(pendingBootstrapSessionRef, null);
+    activateSessionView(null);
     consumeResetToWelcomeSignal();
     // 依赖省略是刻意取舍（reset 全量状态，不需要逐 setter 列入）。不要在此处
     // 加回 lint 抑制指令——编译器按文本匹配识别它，会放弃优化整个 ChatPage。
@@ -882,15 +917,29 @@ export default function ChatPage() {
    * chat 流的 `terminal_*` 事件驱动本地状态，顶栏 chip 的运行中计数照样实时。
    * 判定口径收在 `resolveTerminalsSyncEnabled`（唯一裁决处）。
    */
+  /**
+   * 融合会话面板的呈现方式（唯一裁决处）。
+   *
+   * 在这里算一次，同时喂给「终端同步门控」与外壳渲染。两处各算一遍虽然结果相同，
+   * 但一旦将来某处漏改条件，就会出现「面板可见但后台任务 tab 永远空转」这类
+   * 不对称缺陷 —— 而且这类缺陷不会报错，只会表现为「数据不刷新」。
+   */
+  const fusionSidePanelPresentation = resolveFusionSidePanelPresentation({
+    canDockSidePanel: canDockFusionSidePanel,
+    currentSessionId,
+    editorFullScreen,
+    editorMode,
+    enabled: isFusionLayout,
+    isMobileViewport,
+    isNarrowViewport,
+    reviewPanelOpened,
+  });
   const terminalsSyncEnabled = resolveTerminalsSyncEnabled({
     terminalPanelOpened,
     isFusionLayout,
-    reviewPanelOpened,
-    canDockSidePanel: canDockFusionSidePanel,
-    isNarrowViewport,
+    sidePanelPresentation: fusionSidePanelPresentation,
     editorMode,
     editorFullScreen,
-    hasSession: currentSessionId !== null,
     sidePanelActiveTab,
     rightOpen,
     rightTab,
@@ -916,6 +965,7 @@ export default function ChatPage() {
     editorFullScreen,
     editorMode,
     enabled: isFusionLayout,
+    isMobileViewport,
     isNarrowViewport,
     reviewPanelOpened,
     setEditorFullScreen,
@@ -1682,6 +1732,8 @@ export default function ChatPage() {
       token,
       sessionId: targetSessionId,
       messageLimit: INITIAL_TURN_LIMIT,
+      // 子会话只要元数据：任务同步只读它们的标题 / 状态 / 条数。
+      childTurnLimit: SESSION_RECOVERY_CHILD_TURN_LIMIT,
       signal: snapshotController.signal,
     })
       .then((session) => {
@@ -1742,6 +1794,8 @@ export default function ChatPage() {
             prepared.sessionStateStatus,
             session.activeStream,
             prepared.normalizedMessages,
+            // 游标决定 attach 从哪补起：漏传会让本端「以为没有内容」而整轮重放。
+            session.runEventCursor ?? null,
           );
         });
       })
@@ -1769,6 +1823,8 @@ export default function ChatPage() {
     sessionStateStatus,
     streaming,
   });
+
+  // 打开会话即视为「已看过上一轮的失败」：清掉列表里的失败标识（幂等，失败静默）。
 
   // useScrollManager 刻意声明在此处（而非原先靠后位置）：其 forceFollowToLatest /
   // restoreScrollTop 在下方 session-switch effect 的配置里就要用，声明晚于使用
@@ -1827,11 +1883,18 @@ export default function ChatPage() {
       // 恢复位置）——见 run-chat-session-switch-effect 的缓存恢复注释。
       forceFollowToLatest,
       gatewayUrl,
+      // 只认**本会话**的活跃流游标：client 是组件级单例，别的会话的快照不能拿来当
+      // 本会话的内容覆盖范围。
+      getActiveStreamLastSeq: (targetSessionId) =>
+        client.getActiveStreamSessionId() === targetSessionId
+          ? client.getActiveStreamLastSeq()
+          : null,
       isCurrentSessionView,
       isFollowEngaged,
       lastPersistedSessionMetadataSnapshotRef,
       latestUpstreamSummary,
       messagesRef,
+      messagesOwnerSessionIdRef,
       navigateToHome,
       navigateToSession,
       pendingBootstrapSessionRef,
@@ -1854,12 +1917,14 @@ export default function ChatPage() {
       setChildSessions,
       setCurrentSessionId,
       setDialogueMode,
+      setRunCodeDisabled,
       setIsSessionLoading,
       setIsSnapshotSyncPending,
       setIsSessionSnapshotReady,
       setManualAgentId,
       setMessageRatings,
       setMessages,
+      setMessagesOwnerSessionId,
       setPendingPermissions,
       setPendingQuestions,
       setPendingSnapshotNewMessageCount,
@@ -1945,6 +2010,22 @@ export default function ChatPage() {
     streaming,
     streamingRef,
     token,
+  });
+
+  // 收尾对账的**被动**触发点：`onDone` 那条链的前提是「客户端收到了 done」，而 done
+  // 本身会丢（WS 断开 / SSE 回退没接管 / 单条事件超限被跳过）。会话从 running 落到
+  // idle 的那一刻是唯一还能观察到的信号 —— 此时若本地仍有未结算的工具卡，就按同一套
+  // 退避链补一次（见 hook 头部四道闸门：只在边沿、归属未换、本地真有残留、按会话冷却）。
+  useToolSettlementWatchdog({
+    currentSessionId,
+    currentSessionViewRef,
+    isPageActive,
+    isSessionSnapshotReady,
+    loadCurrentSessionSnapshot,
+    messagesRef,
+    sessionStateStatus,
+    streamingRef,
+    turnLimit: INITIAL_TURN_LIMIT,
   });
 
   // 「状态疑似卡住但无活跃流」检测与恢复入口（"批准后卡住"的客户端兜底）：
@@ -2080,6 +2161,7 @@ export default function ChatPage() {
     selectedSshConnectionId,
     selectedWorkspacePath,
     setDialogueMode,
+    setRunCodeDisabled,
     setInput,
     textareaRef,
   });
@@ -2956,7 +3038,7 @@ export default function ChatPage() {
     // 传「是否渲染实时气泡」而非「是否流式」：`useChatRenderData` 里这个标志同时
     // 决定气泡是否存在、历史 streaming 光标归谁、以及是否优先用实时用量估算。
     // 空快照（上一轮已落库）三者都应回到历史侧的语义。
-    visibleStreaming: visibleStreamRenderable,
+    visibleStreaming: visibleStreamRenderable && isMessagesOwnerResolved,
     visibleStreamBuffer,
     visibleStreamThinkingBuffer,
     visibleStreamThinkingBlocks,
@@ -3129,7 +3211,9 @@ export default function ChatPage() {
     activeStreamStartedAt !== null ? Date.now() - activeStreamStartedAt : Infinity;
   const showSessionSwitchSkeleton =
     currentSessionId !== null &&
-    isSessionLoading &&
+    // 内容归属尚未确认（切换的 transition 还没提交）也按「正在切换」处理：
+    // 这段窗口里消息区拿不到任何内容，不挂骨架就会看起来像「切了但没反应」。
+    (!isMessagesOwnerResolved || isSessionLoading) &&
     !streaming &&
     showSkeletonAfterDelay &&
     timeSinceStreamStart > 5000;
@@ -3452,6 +3536,8 @@ export default function ChatPage() {
     composerFooterSlot,
     chrome: {
       onChangeDialogueMode: handleDialogueModeChange,
+      runCodeDisabled,
+      onRunCodeDisabledChange: handleRunCodeDisabledChange,
       onConfirmClarifySwitch: () => void confirmSwitchToCoding(),
       clarifySwitchPending,
       onToggleRightOpen: () => setRightOpen((o) => !o),
@@ -3625,9 +3711,10 @@ export default function ChatPage() {
                 />
               ) : null
             }
-            showDockedSidePanel={fusionChatLayout.showDockedSidePanel}
+            sidePanelPresentation={fusionChatLayout.sidePanelPresentation}
             sidePanel={
               <FusionDockedSidePanel
+                presentation={fusionChatLayout.showOverlaySidePanel ? 'overlay' : 'docked'}
                 activeTab={sidePanelActiveTab}
                 backgroundTaskPanel={{
                   model: backgroundTaskPanel,

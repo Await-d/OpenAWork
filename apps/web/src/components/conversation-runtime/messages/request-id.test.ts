@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { canAdoptSnapshotRound, isDerivedAssistantRequestId } from './request-id.js';
+import { resolveNextAssistantRoundIndex } from '../stream/round-request-id.js';
+import {
+  canAdoptSnapshotRound,
+  isDerivedAssistantRequestId,
+  resolveBaseRequestId,
+  resolveTrailingRequestBaseId,
+} from './request-id.js';
 
 describe('isDerivedAssistantRequestId', () => {
   it('接受 `<base>:assistant:<纯数字>`', () => {
@@ -36,5 +42,99 @@ describe('canAdoptSnapshotRound', () => {
     expect(canAdoptSnapshotRound('req-1:assistant:1', 'req-2:assistant:1')).toBe(false);
     expect(canAdoptSnapshotRound(undefined, 'req-1:assistant:1')).toBe(true);
     expect(canAdoptSnapshotRound('req-1', undefined)).toBe(true);
+  });
+});
+
+/**
+ * 回归：「轮次号错位导致同一段回复渲染成两条气泡」的**错位源**修复。
+ *
+ * 现场链路（chat 页审批 / 提问提交后的续跑）：
+ *
+ * 1. 暂停会清掉网关 runtime thread，`/recovery` 的 `usage.round` 随之缺失；
+ * 2. attach 往往先于活跃流登记到达，`getActiveStreamClientRequestId()` 返回 null；
+ * 3. 旧实现此时直接退回 `fallbackRound`，而它由缺失的 usage 算出 1；
+ * 4. 于是本地把续跑轮提交成 `<req>:assistant:1`，网关从库里反推出 `<req>:assistant:3`；
+ * 5. 两侧 `clientRequestId` 字面不等，快照对账的三道判据都判成「不同轮次」⇒ 两条气泡。
+ *
+ * 修复是**不去动去重层**（放宽会破坏「本地派生 vs 快照 base 不得折叠」这条既有
+ * 不变量），而是把 base 请求 id 从本地历史里还原出来，让轮次号与网关同源推导。
+ */
+describe('resolveBaseRequestId + 轮次反推（错位源修复）', () => {
+  it('派生 id 去掉轮次号后得到 base', () => {
+    expect(resolveBaseRequestId('req-1:assistant:1')).toBe('req-1');
+    expect(resolveBaseRequestId('req-1:assistant:12')).toBe('req-1');
+  });
+
+  it('已是 base / 非派生形态原样返回', () => {
+    expect(resolveBaseRequestId('req-1')).toBe('req-1');
+    expect(resolveBaseRequestId('req-1:assistant:x')).toBe('req-1:assistant:x');
+    expect(resolveBaseRequestId('req-1:assistant:')).toBe('req-1:assistant:');
+  });
+
+  it('缺值返回 undefined', () => {
+    expect(resolveBaseRequestId(undefined)).toBeUndefined();
+    expect(resolveBaseRequestId('')).toBeUndefined();
+  });
+
+  it('从历史里还原 base 后，反推出的轮次号与网关一致（不再退化为 1）', () => {
+    // 现场：用户隔了一会儿才提交。恢复快照没有 usage.round（暂停清了 runtime
+    // thread），活跃流也还没登记 —— 旧实现的 fallback 就直接用 1。
+    const messages = [{ role: 'assistant', clientRequestId: 'req-1:assistant:1' }];
+    const fallbackRound = 1;
+
+    const base = resolveBaseRequestId(messages[0]?.clientRequestId);
+    expect(base).toBe('req-1');
+
+    // 真正驱动产品代码：与网关 `deriveResumeRound` 同语义的反推。
+    // 旧行为（无 base，只用 fallback）会得到 1，与网关的 `max+1 = 2` 错位。
+    expect(
+      resolveNextAssistantRoundIndex({
+        clientRequestId: base!,
+        fallbackRound,
+        messages,
+      }),
+    ).toBe(2);
+  });
+});
+
+/**
+ * 尾部还原的**护栏**：不能穿过用户轮去取更早请求的 base。
+ *
+ * 暂停不禁止用户在同一会话里继续发消息，那会让历史尾部变成
+ * `... :assistant:1(old) / user(new)`。此时若按旧助手消息的 base 反推，就会把
+ * 旧请求的历史轮次号套到新请求的累积上 —— 比「推不出、退回 fallback」错得更远。
+ */
+describe('resolveTrailingRequestBaseId', () => {
+  it('尾部是助手消息时取其 base', () => {
+    expect(
+      resolveTrailingRequestBaseId([
+        { role: 'user' },
+        { role: 'assistant', clientRequestId: 'req-1:assistant:3' },
+      ]),
+    ).toBe('req-1');
+  });
+
+  it('遇到用户轮立即放弃，绝不穿越去取更早请求的 base', () => {
+    expect(
+      resolveTrailingRequestBaseId([
+        { role: 'user' },
+        { role: 'assistant', clientRequestId: 'req-1:assistant:3' },
+        { role: 'user' },
+      ]),
+    ).toBeUndefined();
+  });
+
+  it('跳过无 id 的助手侧条目（本地事件卡），继续往前找', () => {
+    expect(
+      resolveTrailingRequestBaseId([
+        { role: 'assistant', clientRequestId: 'req-1:assistant:2' },
+        { role: 'assistant' },
+      ]),
+    ).toBe('req-1');
+  });
+
+  it('空历史或全是无 id 的助手消息时返回 undefined', () => {
+    expect(resolveTrailingRequestBaseId([])).toBeUndefined();
+    expect(resolveTrailingRequestBaseId([{ role: 'assistant' }])).toBeUndefined();
   });
 });

@@ -716,3 +716,79 @@ describe('areMessagesSeparatedByUserTurn', () => {
     ).toBe(false);
   });
 });
+
+/**
+ * 回归：**纯工具轮的轮次号错位副本**。
+ *
+ * 轮次号算源不一致（见 `request-id.ts`）时，同一轮的副本会落成
+ * `:assistant:2` 与 `:assistant:3`。纯工具轮没有正文，正文/时间启发式无从下手，
+ * 而 `clientRequestId` 字面又不等 —— 旧实现三条判据全部落空，同一轮被渲染成
+ * 两张相同的工具卡。
+ *
+ * 放行的只有「正文都空 + `toolCallId` 集合**完全相等**」这一种形态；下面每条
+ * 拒绝用例都是在守一个不能退让的边界。
+ */
+describe('纯工具轮错位副本（isToolOnlyMisnumberedTwin）', () => {
+  function toolOnly(
+    id: string,
+    clientRequestId: string,
+    toolCallIds: string[],
+    text = '',
+  ): ChatMessage {
+    return {
+      id,
+      role: 'assistant',
+      clientRequestId,
+      content: createAssistantTraceContent({
+        text,
+        toolCalls: toolCallIds.map((toolCallId) => ({
+          toolCallId,
+          toolName: 'read',
+          input: {},
+        })),
+      }),
+    };
+  }
+
+  it('同 base、正文都空、工具集合完全相等 ⇒ 视为同一轮的错位副本', () => {
+    const local = toolOnly('local', 'req-1:assistant:2', ['call-a', 'call-b']);
+    const snapshot = toolOnly('server', 'req-1:assistant:3', ['call-a', 'call-b']);
+
+    expect(areSnapshotMessagesEquivalent(local, snapshot)).toBe(true);
+  });
+
+  it('工具顺序不同但集合相等仍等价（集合语义，不是序列语义）', () => {
+    const local = toolOnly('local', 'req-1:assistant:2', ['call-a', 'call-b']);
+    const snapshot = toolOnly('server', 'req-1:assistant:3', ['call-b', 'call-a']);
+
+    expect(areSnapshotMessagesEquivalent(local, snapshot)).toBe(true);
+  });
+
+  it('有可见正文时一律拒绝：那是「中间轮 vs 终轮」，必须由轮次号判定', () => {
+    const local = toolOnly('local', 'req-1:assistant:1', ['call-a'], '同文');
+    const snapshot = toolOnly('server', 'req-1', ['call-a'], '同文');
+
+    expect(areSnapshotMessagesEquivalent(local, snapshot)).toBe(false);
+  });
+
+  it('跨请求永不认亲：base 不同时工具集合相等也不折叠', () => {
+    const local = toolOnly('local', 'req-a:assistant:2', ['call-a']);
+    const snapshot = toolOnly('server', 'req-b:assistant:3', ['call-a']);
+
+    expect(areSnapshotMessagesEquivalent(local, snapshot)).toBe(false);
+  });
+
+  it('工具集合是子集关系时不得折叠：续跑会重放暂停轮的兄弟调用', () => {
+    const local = toolOnly('local', 'req-1:assistant:2', ['call-a']);
+    const snapshot = toolOnly('server', 'req-1:assistant:3', ['call-a', 'call-b']);
+
+    expect(areSnapshotMessagesEquivalent(local, snapshot)).toBe(false);
+  });
+
+  it('两侧都没有工具调用时不得折叠（无任何证据）', () => {
+    const local = toolOnly('local', 'req-1:assistant:2', []);
+    const snapshot = toolOnly('server', 'req-1:assistant:3', []);
+
+    expect(areSnapshotMessagesEquivalent(local, snapshot)).toBe(false);
+  });
+});

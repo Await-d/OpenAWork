@@ -31,6 +31,7 @@ describe('useSessionViewCache', () => {
 
     result.current.save('session-1', [], null, {
       recoveredStream: {
+        lastSeq: 3,
         messageId: 'm-1',
         parts: [],
         startedAt: 100,
@@ -168,5 +169,94 @@ describe('useSessionViewCache', () => {
     }));
     result.current.save('huge', oversize, null);
     expect(result.current.restore('huge')).not.toBeNull();
+  });
+
+  /**
+   * 条数预算管不住字节：4000 条里只要有一条带整文件快照，实际占用就能到几十 MB
+   * （实测单条消息曾占 22 MiB 对象 + 25 MiB UTF-16 字符串）。这几条用例锁住
+   * 「按 `content` 字符体量淘汰」这条独立判据。
+   */
+  it('字符体量超预算时淘汰最旧条目（条数很少但每条很重）', () => {
+    const { result } = renderHook(() => useSessionViewCache());
+    // 每条 3M 字符：三条合计 9M 超过 8M 预算，但条数只有 3（远低于 4000 条上限）。
+    const heavyMessage = (id: string): ChatMessage => ({
+      content: 'x'.repeat(3_000_000),
+      id,
+      role: 'assistant',
+    });
+
+    result.current.save('heavy-a', [heavyMessage('a')], null);
+    result.current.save('heavy-b', [heavyMessage('b')], null);
+    expect(result.current.restore('heavy-a')).not.toBeNull();
+
+    result.current.save('heavy-c', [heavyMessage('c')], null);
+
+    // 9M > 8M：最旧的 heavy-a 被挤掉，其余保留。
+    expect(result.current.restore('heavy-a')).toBeNull();
+    expect(result.current.restore('heavy-b')).not.toBeNull();
+    expect(result.current.restore('heavy-c')).not.toBeNull();
+  });
+
+  /**
+   * 「单个会话自身超过**总预算**」与「超过**单条目上限**」是两件事，行为刻意不同：
+   * - 略超总预算但仍低于单条目上限 ⇒ **保留**（当前视图不能被自己挤掉）；
+   * - 超过单条目上限 ⇒ **根本不缓存**（切走即释放）。
+   *
+   * 后者是针对「大会话把标签页压到 GB 级」的取舍：实测一个刚跑过大量工具调用的
+   * 活跃会话，`/recovery` 的 10 轮窗口出口瘦身后仍有 17–24 MiB，一份就吃掉整个
+   * 预算，而切回本来也要重建整棵渲染树 —— 缓存收益极低、代价极高。
+   */
+  it('单会话超过单条目上限时不缓存（切走即释放）', () => {
+    const { result } = renderHook(() => useSessionViewCache());
+    // 单条目上限是总预算的一半（4M 字符）；6M 已超过。
+    const oversize = [{ content: 'y'.repeat(6_000_000), id: 'huge', role: 'assistant' as const }];
+
+    result.current.save('huge', oversize, null);
+
+    expect(result.current.restore('huge')).toBeNull();
+  });
+
+  it('同一会话先小后大时，旧的小条目要被清掉而不是留在缓存里', () => {
+    const { result } = renderHook(() => useSessionViewCache());
+    result.current.save('grow', [{ content: 'small', id: 'a', role: 'assistant' as const }], null);
+    expect(result.current.restore('grow')).not.toBeNull();
+
+    // 同一个会话长到超过单条目上限：此前缓存的那份必须一起释放。
+    result.current.save(
+      'grow',
+      [{ content: 'z'.repeat(6_000_000), id: 'b', role: 'assistant' as const }],
+      null,
+    );
+
+    expect(result.current.restore('grow')).toBeNull();
+  });
+
+  it('略超总预算但仍低于单条目上限时保留当前会话（不被自己挤掉）', () => {
+    const { result } = renderHook(() => useSessionViewCache());
+    // 每条 3M（< 4M 单条目上限）：三条合计 9M 超过 8M 总预算，淘汰最旧的，
+    // 但**刚存进来的**那条必须留下。
+    const heavy = (id: string) => [
+      { content: 'w'.repeat(3_000_000), id, role: 'assistant' as const },
+    ];
+
+    result.current.save('mid-a', heavy('a'), null);
+    result.current.save('mid-b', heavy('b'), null);
+    result.current.save('mid-c', heavy('c'), null);
+
+    expect(result.current.restore('mid-a')).toBeNull();
+    expect(result.current.restore('mid-c')).not.toBeNull();
+  });
+
+  it('轻量会话之间不受字符预算影响（不会误淘汰）', () => {
+    const { result } = renderHook(() => useSessionViewCache());
+
+    for (let index = 0; index < 4; index += 1) {
+      result.current.save(`light-${index}`, [MESSAGE_FIXTURE], null);
+    }
+
+    // 4 条 × 5 字符 = 20 字符，远低于 8M 预算：全部保留（只受条目数上限约束）。
+    for (let index = 0; index < 4; index += 1) {
+      expect(result.current.restore(`light-${index}`)).not.toBeNull();
+    }
   });
 });

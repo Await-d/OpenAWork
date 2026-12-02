@@ -1,10 +1,11 @@
 import type { CSSProperties, MutableRefObject, ReactNode, RefObject } from 'react';
 import type { TerminalPanelPosition } from '../../../stores/ui/uiState.js';
+import type { FusionSidePanelPresentation } from './use-fusion-chat-layout.js';
 import './FusionChatMainShell.css';
 
 type SplitStyle = {
   readonly flex?: CSSProperties['flex'];
-  readonly minWidth: CSSProperties['minWidth'];
+  readonly minWidth?: CSSProperties['minWidth'];
   readonly width?: CSSProperties['width'];
   readonly '--split-pos': string;
 };
@@ -14,7 +15,7 @@ export interface FusionChatMainShellProps {
   /**
    * 审查/Context 面板停靠打开时，对话+编辑器分组占工作台总宽度的百分比。
    * 默认落在 30%-40% 区间（见 {@link FUSION_DOCK_SPLIT_BOUNDS}），可拖拽调整。
-   * 仅在 `showDockedSidePanel` 为 true 时生效。
+   * 仅在 `sidePanelPresentation === 'docked'` 时生效。
    */
   readonly dockSplitPos: number;
   readonly editorFullScreen: boolean;
@@ -26,7 +27,14 @@ export interface FusionChatMainShellProps {
    * 仅在 mobile 视口 + 有活跃会话时由 ChatPage 传入，桌面端传 null/undefined。
    */
   readonly mobilePanel?: ReactNode;
-  readonly showDockedSidePanel: boolean;
+  /**
+   * 会话面板的呈现方式（唯一裁决处见 `resolveFusionSidePanelPresentation`）。
+   *
+   * `docked` 走分栏（对话列让出宽度）；`overlay` 走浮层抽屉（覆盖在对话区右侧、
+   * 不挤压布局）。**不要把 `overlay` 折回「不渲染」**：768–1179px 之间既不能停靠、
+   * 也还没到移动端底部面板的断点，不渲染就等于这个区间完全没有面板。
+   */
+  readonly sidePanelPresentation: FusionSidePanelPresentation;
   readonly sidePanel: ReactNode;
   readonly splitContainerRef: RefObject<HTMLDivElement | null>;
   readonly splitDragging: MutableRefObject<boolean>;
@@ -52,7 +60,7 @@ export function FusionChatMainShell({
   editorPane,
   hasSession,
   mobilePanel,
-  showDockedSidePanel,
+  sidePanelPresentation,
   sidePanel,
   splitContainerRef,
   splitDragging,
@@ -62,6 +70,8 @@ export function FusionChatMainShell({
   terminal,
 }: FusionChatMainShellProps) {
   const conversationHidden = editorMode && editorFullScreen;
+  const showDockedSidePanel = sidePanelPresentation === 'docked';
+  const showOverlaySidePanel = sidePanelPresentation === 'overlay';
   const splitStyle = {
     flex: showDockedSidePanel ? '0 0 auto' : undefined,
     minWidth: 0,
@@ -134,6 +144,18 @@ export function FusionChatMainShell({
           {editorPane}
         </div>
         {showDockedSidePanel ? sidePanel : null}
+        {/* 中等视口（768–1179px）：面板以浮层抽屉覆盖在对话区右侧。
+            不挤压对话列，因此 split 保持满宽（`showDockedSidePanel` 为 false）。
+            层级压在终端行之上（终端行是同级的下一个子节点），关闭入口是顶栏按钮
+            与面板内建关闭动作。 */}
+        {showOverlaySidePanel ? (
+          <div
+            className="fusion-chat-main-shell__overlay-panel"
+            data-testid="fusion-chat-overlay-side-panel"
+          >
+            {sidePanel}
+          </div>
+        ) : null}
       </div>
 
       {hasSession ? <div className="fusion-chat-main-shell__terminal">{terminal}</div> : null}

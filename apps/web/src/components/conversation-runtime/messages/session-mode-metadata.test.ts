@@ -22,6 +22,7 @@ describe('parseSessionModeMetadata', () => {
       webSearchEnabled: true,
       thinkingEnabled: false,
       reasoningEffort: 'medium',
+      runCodeDisabled: false,
     });
     expect('dialogueMode' in result).toBe(false);
   });
@@ -51,6 +52,7 @@ describe('parseSessionModeMetadata', () => {
       webSearchEnabled: false,
       thinkingEnabled: true,
       reasoningEffort: 'high',
+      runCodeDisabled: false,
       modelSelectionSource: 'manual',
       providerId: 'openai',
       modelId: 'gpt-5',
@@ -154,6 +156,7 @@ describe('parseSessionModeMetadata', () => {
       webSearchEnabled: true,
       thinkingEnabled: false,
       reasoningEffort: 'medium',
+      runCodeDisabled: false,
     });
   });
 

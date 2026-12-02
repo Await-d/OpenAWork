@@ -7,6 +7,13 @@
  */
 
 import type { CompactionTokenEstimate, UpstreamStreamSummary } from '@openAwork/shared';
+// 失败原因的标签表在 components 层（状态条也要用）；这里 import 后原样 re-export，
+// 保持既有导入面不变，同时避免 components → pages 的反向依赖。
+import {
+  formatCompactionFailureReason,
+  type CompactionFailureReason,
+} from '../../../components/conversation-runtime/messages/compaction-failure.js';
+export { formatCompactionFailureReason, type CompactionFailureReason };
 
 /** 待办条目：会话待办本身 + 分栏标记（主待办 / 临时待办）。 */
 export interface SessionTodoItem {
@@ -27,6 +34,12 @@ export interface CompactionItem {
   historyTokenEstimate?: CompactionTokenEstimate;
   cause?: 'manual' | 'usage_overflow' | 'provider_overflow' | 'proactive_near_overflow';
   strategy?: 'runtime_replace' | 'summary_only' | 'replay' | 'synthetic_continue';
+  /**
+   * 失败原因分类（仅 `phase === 'failed'` 时由网关下发）。
+   * 标签表与网关 `compaction-failure-reason.ts` 同口径；客户端只负责展示，
+   * **不要**在这里重新对 `summary` 做正则分类（两份规则会漂移）。
+   */
+  failureReason?: CompactionFailureReason;
 }
 
 export interface UpstreamSummaryItem {
@@ -62,7 +75,11 @@ export function splitSessionTodosByLane(sessionTodos: SessionTodoItem[]): {
 export function formatCompactionShortLabel(item: CompactionItem): string {
   const triggerLabel = item.trigger === 'manual' ? '手动' : '自动';
   if (item.phase === 'failed') {
-    return `${triggerLabel} · 压缩失败`;
+    const reasonLabel = formatCompactionFailureReason(item.failureReason);
+    // 有原因就带上（「自动 · 压缩失败 · 上游不可用」）：用户不用点开铃铛也知道该等还是该换。
+    return reasonLabel
+      ? `${triggerLabel} · 压缩失败 · ${reasonLabel}`
+      : `${triggerLabel} · 压缩失败`;
   }
   if (item.phase === 'started') {
     return `${triggerLabel} · 压缩中`;
@@ -132,7 +149,10 @@ export function formatContextCompactionHint(
   }
 
   if (latestCompaction.phase === 'failed') {
-    return '最近一次压缩未完成；当前上下文仍可能接近上限。';
+    const reasonLabel = formatCompactionFailureReason(latestCompaction.failureReason);
+    return reasonLabel
+      ? `最近一次压缩未完成（${reasonLabel}）；当前上下文仍可能接近上限。`
+      : '最近一次压缩未完成；当前上下文仍可能接近上限。';
   }
 
   if (latestCompaction.phase === 'started') {

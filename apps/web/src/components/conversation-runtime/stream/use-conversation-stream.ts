@@ -678,7 +678,14 @@ export function useConversationStream(
         // Record it only; the boundary itself is applied when the next round's
         // content arrives (this round's tool results still follow this chunk).
         acc.lastCompletedRound = Math.max(acc.lastCompletedRound ?? 0, event.round);
-        setters.setReportedStreamUsage((prev) => mergeChatBackendUsageSnapshot(prev, event));
+        // 带上本地到达时刻：上下文仪表靠它判断「当前轮是否已被这份上报覆盖」，
+        // 从而决定要不要叠加实时缓冲区里的增量（见 `buildChatContextUsageSnapshot`）。
+        // 时刻在 updater 外部取——updater 由 React 在渲染阶段执行、可能被推迟，
+        // 用它当「到达时刻」会把 `receivedAt` 推后并跨过下一个轮边界。
+        const receivedAt = Date.now();
+        setters.setReportedStreamUsage((prev) =>
+          mergeChatBackendUsageSnapshot(prev, event, receivedAt),
+        );
         return;
       }
 

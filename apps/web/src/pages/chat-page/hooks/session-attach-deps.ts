@@ -99,6 +99,14 @@ export interface SessionAttachDeps {
       | {
           expectedSessionViewEpoch?: number | undefined;
           messageLimit?: number | undefined;
+          /**
+           * 观察**服务端视图**（归一化后、未经本地合流）。
+           *
+           * 收尾对账用：`reconcileToolSettlement` 靠它判断「本次请求的工具卡是否都已
+           * 结算」，见 `tool-settlement-reconciliation.ts`。与 `SendMessageDeps` 的同名
+           * 参数同一条通道，两处签名必须一致，否则 attach 侧的对账拿不到服务端那一份。
+           */
+          onSnapshot?: ((messages: ChatMessage[]) => void) | undefined;
           replaceMessages?: boolean | undefined;
           signal?: AbortSignal | undefined;
           since?: number | undefined;

@@ -31,22 +31,55 @@ export interface ApplyStreamUserMessageInput {
  */
 export function applyStreamUserMessage(input: ApplyStreamUserMessageInput): void {
   const { event, sessionId, setMessages } = input;
-  setMessages((previous) =>
-    previous.some((message) => message.id === event.messageId)
-      ? previous
-      : [
-          ...previous,
-          {
-            id: event.messageId,
-            role: 'user',
-            content: event.text,
-            rawContent: event.text.length > 0 ? [{ type: 'text' as const, text: event.text }] : [],
-            createdAt: event.occurredAt ?? Date.now(),
-            tokenEstimate: estimateTokenCount(event.text),
-            status: 'completed',
-          },
-        ],
-  );
+  setMessages((previous) => {
+    if (previous.some((message) => message.id === event.messageId)) {
+      return previous;
+    }
+
+    // 发起端乐观气泡的「认领」（否则重连后会出现第二条一样的气泡）。
+    //
+    // 发送瞬间本地已经插过一条用户气泡，id 是 `makeOrderedMessageId()` 生成的本地有序
+    // id（`start-standard-chat-stream.ts`），与 `message_v2` 主键**必然不同**。这条
+    // `user_message` 平时不会回到发起端（网关只广播给 attach 订阅者），但一旦本端断线
+    // 重连、attach 从本地游标之后重放，它就会被送回来 —— 上面的精确 id 去重挡不住，
+    // 结果是同一条消息渲染两次。
+    //
+    // 判据刻意收得很窄，避免把「两条真实且内容相同的消息」合并成一条：
+    // - 只有**最后一条**是用户消息且正文逐字相同才认领（发起端的乐观气泡必然在末尾：
+    //   助手内容此时还在流式状态里，不进 `messages`）；
+    // - 该条**没有 `clientRequestId`** 才认领 —— 乐观插入（`start-standard-chat-stream.ts`）
+    //   不带该字段，而 `/recovery` 归一化出来的历史消息一定带（`normalizeChatMessages`
+    //   透传 `message_v2.client_request_id`）。少了这一条，连续两条同文本消息（如两次
+    //   「继续」）且第二条来自待发队列 auto-run 时，会把**上一条历史消息**的 id 改掉。
+    // - 事件**不带 `queueItemId`** 才认领 —— 带该字段的是待发队列「立刻发送」插入的
+    //   另一条真实消息，即使正文相同也必须单独成一条。
+    const last = previous.at(-1);
+    if (
+      !event.queueItemId &&
+      last !== undefined &&
+      last.role === 'user' &&
+      last.id !== event.messageId &&
+      last.clientRequestId === undefined &&
+      last.content === event.text
+    ) {
+      return previous.map((message, index) =>
+        index === previous.length - 1 ? { ...message, id: event.messageId } : message,
+      );
+    }
+
+    return [
+      ...previous,
+      {
+        id: event.messageId,
+        role: 'user',
+        content: event.text,
+        rawContent: event.text.length > 0 ? [{ type: 'text' as const, text: event.text }] : [],
+        createdAt: event.occurredAt ?? Date.now(),
+        tokenEstimate: estimateTokenCount(event.text),
+        status: 'completed',
+      },
+    ];
+  });
   if (event.queueItemId) {
     notifyQueuedMessageSteeringApplied({ itemId: event.queueItemId, sessionId });
   }

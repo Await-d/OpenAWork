@@ -21,6 +21,20 @@ vi.mock('../../../components/chat/misc/BuiltInBrowser.js', () => ({
   ),
 }));
 
+/**
+ * 一次性打开请求：与 `/open <url>` 同一条通道（`browser-open-request`）。
+ *
+ * 这里替身掉是为了能断言「提交地址时确实下发了请求」——真组件里它只是消费端，
+ * 端到端行为由 `BuiltInBrowser.test.tsx` 的「一次性打开请求会覆盖持久化标签里的
+ * 旧地址」覆盖。
+ */
+const browserOpenMocks = vi.hoisted(() => ({ request: vi.fn() }));
+
+vi.mock('../../../components/chat/misc/browser/browser-open-request.js', () => ({
+  requestBrowserOpen: browserOpenMocks.request,
+  useBrowserOpenRequest: () => undefined,
+}));
+
 vi.mock('../../../components/file-editor/editor/FileEditorPanel.js', () => ({
   FileEditorPanel: () => <div data-testid="file-editor-panel-mock" />,
 }));
@@ -53,11 +67,13 @@ function createEditorFileState() {
 beforeEach(() => {
   cleanup();
   resetUiState();
+  browserOpenMocks.request.mockClear();
 });
 
 afterEach(() => {
   cleanup();
   resetUiState();
+  browserOpenMocks.request.mockClear();
 });
 
 describe('FusionBrowserTab', () => {
@@ -79,6 +95,13 @@ describe('FusionBrowserTab', () => {
       'http://localhost:5173',
     );
     expect(screen.getByTestId('built-in-browser-mock')).not.toBeNull();
+    // 只写地址桶不够：`BuiltInBrowser` 挂载时会恢复该 workspace 的持久化旧标签，
+    // 必须同时下发一次性打开请求，用户输入的地址才不会被旧标签顶掉。
+    expect(browserOpenMocks.request).toHaveBeenCalledWith(
+      WORKSPACE_PATH,
+      'http://localhost:5173',
+      'currentTab',
+    );
   });
 
   it('已有预览地址时挂载 BuiltInBrowser 并传入 hidden=false', () => {

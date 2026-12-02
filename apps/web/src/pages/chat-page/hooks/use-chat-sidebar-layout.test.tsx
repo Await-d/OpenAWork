@@ -11,8 +11,15 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { act, cleanup, renderHook } from '@testing-library/react';
 import { useChatSidebarLayout } from './use-chat-sidebar-layout.js';
 import { useUIStateStore } from '../../../stores/ui/uiState.js';
+import { MEDIA } from '../../../styles/breakpoints.js';
 
-const NARROW_QUERY = '(max-width: 960px)';
+/**
+ * 窄屏判据直接取 token，**不要写死字符串**：收敛前这里硬编码 `(max-width: 960px)`，
+ * 而实现的门槛从 960 收到 `desktopMin - 1`（1179）后，本测试与实现悄悄脱钩 ——
+ * `query === NARROW_QUERY` 永不命中，用例全绿不变但语义已错位。从 `MEDIA` 引用
+ * 则无论阈值怎么调都自动跟随。
+ */
+const NARROW_QUERY = MEDIA.belowDesktop;
 
 function resetUiStateStore(leftSidebarOpen: boolean): void {
   useUIStateStore.setState({ leftSidebarOpen });

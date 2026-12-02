@@ -10,6 +10,9 @@ import type { ChatSessionSwitchDeps } from './run-chat-session-switch-effect.js'
 const { fetchRecovery } = vi.hoisted(() => ({ fetchRecovery: vi.fn() }));
 vi.mock('../../../utils/session/session-recovery-flight.js', () => ({
   fetchSessionRecoveryOnce: fetchRecovery,
+  // 生产模块导出的子会话预算常量必须一并 mock：ESM 下访问 mock 里不存在的导出会抛错。
+  SESSION_RECOVERY_CHILD_TURN_LIMIT: 0,
+  SESSION_RECOVERY_MESSAGE_LIMIT: 10,
 }));
 
 function createHarness(handleSessionId = 'A') {
@@ -31,6 +34,8 @@ function createHarness(handleSessionId = 'A') {
     currentLoadedSessionIdRef: ref<string | null>('A'),
     forceFollowToLatest: vi.fn(() => vi.fn()),
     gatewayUrl: 'http://gateway.test',
+    // 视图缓存里的流式快照要带上「本端已消费到的 seq」，这里没有活跃流，给 null。
+    getActiveStreamLastSeq: vi.fn(() => null),
     isCurrentSessionView: vi.fn(() => false),
     isFollowEngaged: vi.fn(() => true),
     lastPersistedSessionMetadataSnapshotRef: ref(null),
@@ -72,6 +77,7 @@ function createHarness(handleSessionId = 'A') {
     setChildSessions: vi.fn(),
     setCurrentSessionId: vi.fn(),
     setDialogueMode: vi.fn(),
+    setRunCodeDisabled: vi.fn(),
     setIsSessionLoading: vi.fn(),
     setIsSnapshotSyncPending: vi.fn(),
     setPendingSnapshotNewMessageCount: vi.fn(),
@@ -79,6 +85,8 @@ function createHarness(handleSessionId = 'A') {
     setManualAgentId: vi.fn(),
     setMessageRatings: vi.fn(),
     setMessages: vi.fn(),
+    setMessagesOwnerSessionId: vi.fn(),
+    messagesOwnerSessionIdRef: ref<string | null>('A'),
     setPendingPermissions: vi.fn(),
     setPendingQuestions: vi.fn(),
     setPermissionMode: vi.fn(),
@@ -203,5 +211,50 @@ describe('runChatSessionSwitchEffect 切走时保存未绘制流式尾部', () =
     expect(h.deps.streamingRef.current).toBe(true);
     expect(h.deps.streamFrameHandleRef.current?.sessionId).toBe('A');
     expect(cleanup).toBeUndefined();
+  });
+
+  it('内容归属落后于即将离开的会话时拒绝写缓存（宁可丢缓存也不串内容）', () => {
+    // 快速连切 A → B → C 的中间那一拍：`currentLoadedSessionIdRef` 已推进到 B，
+    // 而 `messages`（`messagesRef`）仍是 A 的转录。存下去就是 `save(B, A 的消息)`，
+    // 之后每次切到 B 都会把 A 的内容画出来，直到缓存被淘汰。
+    const h = createHarness();
+    h.deps.messagesOwnerSessionIdRef.current = 'A';
+    h.deps.currentLoadedSessionIdRef.current = 'B';
+    const cleanup = runChatSessionSwitchEffect({ ...h.deps, sessionId: 'C' });
+
+    expect(h.deps.sessionViewCache.save).not.toHaveBeenCalled();
+    cleanup?.();
+  });
+});
+
+describe('runChatSessionSwitchEffect bootstrap 旗标失效', () => {
+  it('活跃视图已是别的会话（新建后立刻切走）时不得保留当前 messages，且清掉旗标', () => {
+    // 现场：首页新建会话 B 发首条消息 → 导航提交前点了会话 A → 之后重新打开 B。
+    // 旗标不失效就会走 bootstrap 分支，把 A 的转录当成 B 的内容上屏并冒认归属，
+    // 离开时还会写进 B 的缓存槽（之后每次打开 B 都看到 A，只有刷新才恢复）。
+    const h = createHarness();
+    h.deps.pendingBootstrapSessionRef.current = 'B';
+    h.deps.activeSessionRef.current = 'A';
+    const cleanup = runChatSessionSwitchEffect(h.deps);
+
+    expect(h.deps.pendingBootstrapSessionRef.current).toBeNull();
+    // 走正常加载：清空旧会话内容 + 声明归属 + 拉快照。
+    expect(h.deps.setMessages).toHaveBeenCalledWith([]);
+    expect(h.deps.setMessagesOwnerSessionId).toHaveBeenCalledWith('B');
+    expect(fetchRecovery).toHaveBeenCalled();
+    cleanup?.();
+  });
+
+  it('活跃视图就是它（真 bootstrap）时保留当前 messages，不重拉快照', () => {
+    const h = createHarness();
+    h.deps.pendingBootstrapSessionRef.current = 'B';
+    h.deps.activeSessionRef.current = 'B';
+    const cleanup = runChatSessionSwitchEffect(h.deps);
+
+    expect(h.deps.setMessages).not.toHaveBeenCalled();
+    expect(h.deps.setMessagesOwnerSessionId).toHaveBeenCalledWith('B');
+    expect(fetchRecovery).not.toHaveBeenCalled();
+    expect(h.deps.pendingBootstrapSessionRef.current).toBeNull();
+    cleanup?.();
   });
 });

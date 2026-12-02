@@ -17,6 +17,7 @@ import {
   resolveModelPriceEntry,
 } from './chat-page-utils.js';
 import { mergeStreamingEntryIntoHistoricalEntries } from './chat-render-merge.js';
+import { isMessageInActiveTurn } from '../../../../components/conversation-runtime/messages/request-id.js';
 import { buildLegacyStreamingTracePayload } from './legacy-stream-trace.js';
 import { buildAssistantUsageDetails } from './assistant-usage-details.js';
 import {
@@ -31,6 +32,7 @@ import type { ChatRenderDispatchGroup } from '../../../../components/chat/messag
 import type { SubagentNotice } from '@openAwork/shared';
 import {
   buildChatContextUsageSnapshot,
+  resolveContextInflightTokens,
   resolveEffectiveContextWindow,
   type ChatContextUsageSnapshot,
 } from '../../../../components/conversation-runtime/messages/context-usage.js';
@@ -762,6 +764,29 @@ export function useChatRenderData(input: ChatRenderDataInput): ChatRenderDataRet
     visibleStreaming,
   ]);
 
+  /**
+   * 当前轮已生成、但还不包含在最近一次 `usage` 上报里的 token 增量。
+   *
+   * 判据收在 `resolveContextInflightTokens`（纯函数、有独立单测）：网关的 `usage` 在
+   * 每轮模型调用**结束**时发出，而实时缓冲区在轮边界被清空，因此「当前轮开始时刻晚于
+   * 最近一次上报时刻」⇒ 缓冲区里的内容全部属于还没被上报的这一轮。
+   */
+  const contextInflightTokens = useMemo(
+    () =>
+      resolveContextInflightTokens({
+        streaming: visibleStreaming,
+        reportedAt: effectiveReportedStreamUsage?.receivedAt,
+        roundStartedAt: activeStreamRoundStartedAt,
+        streamingOutputTokens,
+      }),
+    [
+      activeStreamRoundStartedAt,
+      effectiveReportedStreamUsage,
+      streamingOutputTokens,
+      visibleStreaming,
+    ],
+  );
+
   const contextUsageSnapshot = useMemo(
     () =>
       buildChatContextUsageSnapshot({
@@ -781,6 +806,7 @@ export function useChatRenderData(input: ChatRenderDataInput): ChatRenderDataRet
           effectiveReportedStreamUsage?.peakTotalTokens ??
           effectiveReportedStreamUsage?.totalTokens,
         streamingTotalTokens: streamingUsageDetails?.totalTokens,
+        inflightTokens: contextInflightTokens,
       }),
     [
       activeModelOption?.contextWindow,
@@ -788,6 +814,7 @@ export function useChatRenderData(input: ChatRenderDataInput): ChatRenderDataRet
       visibleReportedStreamUsage?.contextBudget,
       effectiveReportedStreamUsage?.totalTokens,
       effectiveReportedStreamUsage?.peakTotalTokens,
+      contextInflightTokens,
       latestHistoricalReportedTotalTokens,
       messageInputTokens,
       shouldPreferHistoricalContextEstimate,
@@ -874,6 +901,9 @@ export function useChatRenderData(input: ChatRenderDataInput): ChatRenderDataRet
       sessionId,
       visibleStreaming,
       taskToolRuntimeLookup,
+      // `renderContent` 闭包按它算每条消息的 `turnActive`：起流 / 收流时必须让
+      // 全部 entry 失效重建，否则「回合结束折叠」靠旧闭包永远不会生效。
+      activeStreamClientRequestId,
     ];
 
     const previousCache = renderFrameCaches.historicalEntry;
@@ -919,6 +949,12 @@ export function useChatRenderData(input: ChatRenderDataInput): ChatRenderDataRet
                     resolveInlinePermissionActions,
                     selectedChildSessionId,
                     taskRuntimeLookup: taskToolRuntimeLookup,
+                    // **刻意不传 `turnActive`**：`isStreaming` 已经把「这条消息正在流」
+                    // 说清楚了，函数缺省 `turnActive = true`。若这里按请求 id 判定，
+                    // 「刷新后 attach 前」这条路径会踩空——此时历史里仍有 `status`
+                    // 为 `streaming` 的消息（走流式渲染管线、带光标），但
+                    // `activeStreamClientRequestId` 是 null，`isMessageInActiveTurn`
+                    // 返回 false，于是**正在增长的那条消息过程段被折叠**。
                   })
               : (currentMessage: ChatMessage) =>
                   renderChatMessageContentWithOptions(currentMessage, {
@@ -928,6 +964,12 @@ export function useChatRenderData(input: ChatRenderDataInput): ChatRenderDataRet
                     // 磁盘型附件按会话取流；漏传会让文件卡片下载失败并让音视频降级。
                     ...(sessionId ? { sessionId } : {}),
                     taskRuntimeLookup: taskToolRuntimeLookup,
+                    // 历史消息也可以是「本回合刚提交的中间轮」——按请求 id 判定，
+                    // 不能用 message.status（中间轮在下一轮开始时就已 completed）。
+                    turnActive: isMessageInActiveTurn(
+                      currentMessage.clientRequestId,
+                      activeStreamClientRequestId,
+                    ),
                   }),
             usageDetails,
           };
@@ -968,6 +1010,9 @@ export function useChatRenderData(input: ChatRenderDataInput): ChatRenderDataRet
     visibleMessages,
     visibleStreaming,
     taskToolRuntimeLookup,
+    // `turnActive` 的两个输入都在闭包里：漏任何一个都会让「回合结束折叠」
+    // 卡在旧闭包上（起流后不展开 / 收流后不折叠）。
+    activeStreamClientRequestId,
   ]);
 
   const streamingRenderedMessageEntry = useMemo<ChatRenderEntry | null>(() => {
@@ -1043,6 +1088,8 @@ export function useChatRenderData(input: ChatRenderDataInput): ChatRenderDataRet
           resolveInlinePermissionActions,
           selectedChildSessionId,
           taskRuntimeLookup: taskToolRuntimeLookup,
+          // 实时气泡本身就是「回合进行中」。
+          turnActive: true,
         }),
       usageDetails: streamingUsageDetails,
       // Inline "stop" pill on the active streaming bubble. We only

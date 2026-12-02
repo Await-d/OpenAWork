@@ -6,6 +6,7 @@ import {
   estimateTokenCount,
   replaceOrAppendStreamedAssistantMessage,
 } from '../../../../components/conversation-runtime/messages/support.js';
+import { contentFromParts } from '../../../../components/conversation-runtime/messages/trace-codec.js';
 import { makeOrderedMessageId } from '../../../../components/conversation-runtime/messages/ordered-id.js';
 import type { StreamingThinkingBlock } from '../../../../components/conversation-runtime/stream/streaming-thinking.js';
 import type { LiveToolCallState } from './chat-page-utils.js';
@@ -99,12 +100,19 @@ export function commitStreamingRound(
   }
 
   const {
-    content,
+    content: traceContent,
     parts: legacyParts,
     reasoningBlocksEndedFlags,
     reasoningBlocksDurationsMs,
   } = buildTraceMessage(closingMessageId, accumulated);
   const parts = accumulatedSegments.length > 0 ? accumulatedSegments : legacyParts;
+  // `content` 必须与 `parts` 同源（不变量 `content === contentFromParts(parts)`）：
+  // `buildTraceMessage` 只拿到正文，生成的 trace 里没有 `toolCalls`；若 parts 取自流式
+  // 分段而 content 仍用那份 trace，两者描述的就是**不同的消息**——任何按 `content`
+  // 重建 parts 的路径（快照对账 / 导出 / 等价比较）都会认为这条消息没有工具调用，
+  // 工具卡随之退回「执行中」且只能靠整页刷新恢复。
+  const content =
+    accumulatedSegments.length > 0 ? contentFromParts(accumulatedSegments) : traceContent;
   const alignedReasoningMetadata = alignReasoningMetadata(
     parts,
     reasoningBlocksEndedFlags,

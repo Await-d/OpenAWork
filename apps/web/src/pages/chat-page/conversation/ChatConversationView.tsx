@@ -709,6 +709,8 @@ export function ChatConversationView(props: ChatConversationViewProps): React.Re
   });
 
   const messageLayout = useDisplayPreferencesStore((s) => s.messageLayout);
+  // 吸顶提问条的用户开关（设置 → 显示 → 消息展示）。缺省开启。
+  const showPinnedQuestion = useDisplayPreferencesStore((s) => s.showPinnedQuestion);
 
   // 「骨架 → 真实内容」的交接淡入：只在骨架真实出现过的那次切换上播一次
   // （下降沿）；缓存命中的瞬时渲染不播——那是本页面的快速路径，不该被
@@ -841,7 +843,14 @@ export function ChatConversationView(props: ChatConversationViewProps): React.Re
     display: 'flex',
     flexDirection: 'column',
     alignItems: 'stretch',
-    gap: compact ? '1rem' : '1.5rem',
+    // 消息组之间的间距。注意这只是**一半**：组间的视觉留白 =
+    // 这个 gap + 相邻两行各自的 `padding: 6px 0`（`chat-message.css`），
+    // 所以 0.5rem 对应实际约 20px，而不是 8px。
+    //
+    // 虚拟列表（≥32 组）走 `position: absolute` 定位，flex gap 对它完全失效，
+    // 由 `chat-message-group-list.tsx` 的 `GROUP_GAP_PX` 补同样的值 —— 改这里
+    // 必须同步那一处，否则短会话变紧、长会话不变。
+    gap: compact ? '0.375rem' : '0.5rem',
     minHeight: '100%',
     // `minHeight: 100%` 会关闭 flex 项的内容自动最小高度，而默认 `flex-shrink: 1`
     // 会把内容列的**盒子**压回滚动区高度（内容溢出但盒子不变）。`useScrollManager`
@@ -941,7 +950,8 @@ export function ChatConversationView(props: ChatConversationViewProps): React.Re
             scrollRegionRef={scrollRegionRef}
             sessionKey={sessionId}
             turns={pinnedQuestionTurns}
-            enabled={!chatSearch.isOpen}
+            // 两重门：设置里关掉就整条不渲染；搜索浮层打开时临时让位。
+            enabled={showPinnedQuestion && !chatSearch.isOpen}
             hasOlder={turnIndexHasOlder ?? false}
             {...(onLoadOlderTurns ? { onLoadOlder: onLoadOlderTurns } : {})}
             {...(ensureMessageVisible ? { ensureMessageVisible } : {})}

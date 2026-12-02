@@ -5,7 +5,12 @@ import {
   resolveAttachEffectDisposition,
   shouldAttemptAttachToSession,
   shouldCancelAttachRetry,
+  shouldReleaseStaleActiveStreamHint,
 } from './attach-stream-eligibility.js';
+import {
+  mergeSessionRunStateIntoStatus,
+  shouldPollSessionRuntime,
+} from '../session/session-runtime.js';
 
 function createEligibility(
   overrides: Partial<AttachStreamEligibilityInput> = {},
@@ -64,6 +69,69 @@ describe('shouldAttemptAttachToSession', () => {
       shouldAttemptAttachToSession(
         createEligibility({ activeGatewayStreamSessionId: null, sessionStateStatus: 'running' }),
       ),
+    ).toBe(true);
+  });
+
+  /**
+   * 多端实时的核心链路回归：旁观端（另一个标签页 / 桌面端与 Web 端同时开着同一会话）
+   * 在对方发起一轮时，唯一能让它 attach 的信号就是 `session.state.changed`。
+   *
+   * 修复前：该事件只喂给会话列表，聊天页的 `sessionStateStatus` 停在 `idle`，
+   * 于是「无活跃流 + idle」两条判据同时为假 → 永不 attach → 完全没有流式增量。
+   */
+  it('旁观端：idle + 无活跃流时不 attach，收到 running 事件后必须转为可 attach', () => {
+    const idleEligibility = createEligibility({
+      activeGatewayStreamSessionId: null,
+      recoveryActiveStreamPresent: false,
+      sessionStateStatus: 'idle',
+    });
+    expect(shouldAttemptAttachToSession(idleEligibility)).toBe(false);
+
+    const statusAfterEvent = mergeSessionRunStateIntoStatus({
+      current: idleEligibility.sessionStateStatus,
+      next: 'running',
+      streaming: false,
+    });
+    expect(
+      shouldAttemptAttachToSession({
+        ...idleEligibility,
+        sessionStateStatus: statusAfterEvent,
+      }),
+    ).toBe(true);
+  });
+
+  it('旁观端：收到 paused 事件后不 attach，但忙态轮询必须启动（审批卡靠轮询出现）', () => {
+    const idleEligibility = createEligibility({
+      activeGatewayStreamSessionId: null,
+      recoveryActiveStreamPresent: false,
+      sessionStateStatus: 'idle',
+    });
+
+    const statusAfterEvent = mergeSessionRunStateIntoStatus({
+      current: idleEligibility.sessionStateStatus,
+      next: 'paused',
+      streaming: false,
+    });
+    expect(statusAfterEvent).toBe('paused');
+
+    // `paused` 表示工具已跑完、正在等用户回复——此刻**没有**活跃流可 attach，
+    // 所以 attach 判定必须保持 false（否则会反复 attach → no_active_stream 空转）。
+    expect(
+      shouldAttemptAttachToSession({
+        ...idleEligibility,
+        sessionStateStatus: statusAfterEvent,
+      }),
+    ).toBe(false);
+
+    // 旁观端拿到审批卡的唯一通道是忙态轮询（`remoteSessionBusyState === 'paused'`
+    // 会让 `useSessionRecoveryPolling` 以 1s 节拍拉全量快照，其中含 pendingPermissions）。
+    expect(
+      shouldPollSessionRuntime({
+        pendingPermissions: [],
+        sessionStateStatus: statusAfterEvent,
+        sessionTasks: [],
+        streaming: false,
+      }),
     ).toBe(true);
   });
 });
@@ -280,5 +348,54 @@ describe('resolveAttachEffectDisposition', () => {
         retryExhausted: false,
       }),
     ).toBe('proceed');
+  });
+});
+
+describe('shouldReleaseStaleActiveStreamHint', () => {
+  function createHintInput(
+    overrides: Partial<Parameters<typeof shouldReleaseStaleActiveStreamHint>[0]> = {},
+  ): Parameters<typeof shouldReleaseStaleActiveStreamHint>[0] {
+    return {
+      activeGatewayStreamSessionId: 'session-1',
+      currentSessionId: 'session-1',
+      recoveryActiveStreamPresent: false,
+      sessionStateStatus: 'idle',
+      streaming: false,
+      ...overrides,
+    };
+  }
+
+  it('已判 idle、无恢复流且提示指向当前会话时释放陈旧提示', () => {
+    expect(shouldReleaseStaleActiveStreamHint(createHintInput())).toBe(true);
+  });
+
+  it('本端正在流式时绝不释放：快照就是精确停止的唯一句柄', () => {
+    expect(shouldReleaseStaleActiveStreamHint(createHintInput({ streaming: true }))).toBe(false);
+  });
+
+  it('状态不是 idle（运行 / 暂停 / 未收敛）时保留提示', () => {
+    expect(
+      shouldReleaseStaleActiveStreamHint(createHintInput({ sessionStateStatus: 'running' })),
+    ).toBe(false);
+    expect(
+      shouldReleaseStaleActiveStreamHint(createHintInput({ sessionStateStatus: 'paused' })),
+    ).toBe(false);
+    expect(shouldReleaseStaleActiveStreamHint(createHintInput({ sessionStateStatus: null }))).toBe(
+      false,
+    );
+  });
+
+  it('网关仍报活跃流 / 提示属于别的会话 / 没有提示时不释放', () => {
+    expect(
+      shouldReleaseStaleActiveStreamHint(createHintInput({ recoveryActiveStreamPresent: true })),
+    ).toBe(false);
+    expect(
+      shouldReleaseStaleActiveStreamHint(
+        createHintInput({ activeGatewayStreamSessionId: 'session-2' }),
+      ),
+    ).toBe(false);
+    expect(
+      shouldReleaseStaleActiveStreamHint(createHintInput({ activeGatewayStreamSessionId: null })),
+    ).toBe(false);
   });
 });

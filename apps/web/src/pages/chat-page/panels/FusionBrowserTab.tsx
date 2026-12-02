@@ -1,6 +1,7 @@
 import { useEffect } from 'react';
 import { BuiltInBrowser } from '../../../components/chat/misc/BuiltInBrowser.js';
 import { BrowserPreviewStartPage } from '../../../components/chat/misc/browser/BrowserPreviewStartPage.js';
+import { requestBrowserOpen } from '../../../components/chat/misc/browser/browser-open-request.js';
 import { useUIStateStore } from '../../../stores/ui/uiState.js';
 import { resolveChatUiWorkspaceScope, resolveWorkspaceKey } from '../hooks/use-chat-ui-state.js';
 import './FusionSessionSidePanel.css';
@@ -52,6 +53,24 @@ export function FusionBrowserTab({
     setBrowserPreviewUrlForWorkspace(workspaceScope, null);
   };
 
+  /**
+   * 空态提交地址。
+   *
+   * 必须**同时**写地址桶并下发一次性打开请求：地址桶只表达「这个 workspace 的预览
+   * 入口」，而 `BuiltInBrowser` 挂载时会优先恢复 localStorage 里的旧标签（并按设计
+   * 忽略与恢复地址不同的 `previewUrl`，否则刷新会把页面内导航撤销）。缺了这条请求，
+   * 只要该 workspace 以前访问过任何地址，用户在这里输入的新地址就会被旧标签静默
+   * 顶掉——现场表现正是「输入什么都被重定向回上次那个页面」。
+   *
+   * 与 `/open <url>` 走的是同一条通道（`useOpenFusionBrowserPreview`），语义一致。
+   */
+  const handleStartPageSubmit = (url: string) => {
+    setBrowserPreviewUrlForWorkspace(workspaceScope, url);
+    if (workspaceScope) {
+      requestBrowserOpen(workspaceScope, url, 'currentTab');
+    }
+  };
+
   return (
     <div className="fusion-side-panel__scroll">
       {browserPreviewUrl !== null ? (
@@ -79,7 +98,7 @@ export function FusionBrowserTab({
         <div className="fusion-side-panel__browser-start">
           <BrowserPreviewStartPage
             workspacePath={workspaceScope}
-            onSubmit={(url) => setBrowserPreviewUrlForWorkspace(workspaceScope, url)}
+            onSubmit={handleStartPageSubmit}
           />
         </div>
       )}

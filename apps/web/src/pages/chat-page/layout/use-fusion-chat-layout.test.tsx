@@ -23,6 +23,7 @@ describe('useFusionChatLayout', () => {
           editorFullScreen: false,
           editorMode: false,
           enabled: true,
+          isMobileViewport: false,
           isNarrowViewport: false,
           reviewPanelOpened: true,
           setEditorFullScreen,
@@ -68,6 +69,7 @@ describe('useFusionChatLayout', () => {
         editorFullScreen: false,
         editorMode: false,
         enabled: true,
+        isMobileViewport: false,
         isNarrowViewport: false,
         reviewPanelOpened: false,
         setEditorFullScreen,
@@ -97,6 +99,7 @@ describe('useFusionChatLayout', () => {
         editorFullScreen: false,
         editorMode: false,
         enabled: true,
+        isMobileViewport: false,
         isNarrowViewport: false,
         reviewPanelOpened: true,
         setEditorFullScreen,
@@ -126,6 +129,7 @@ describe('useFusionChatLayout', () => {
         editorFullScreen: false,
         editorMode: false,
         enabled: true,
+        isMobileViewport: false,
         isNarrowViewport: false,
         reviewPanelOpened: true,
         setEditorFullScreen,
@@ -156,6 +160,7 @@ describe('useFusionChatLayout', () => {
         editorFullScreen: true,
         editorMode: true,
         enabled: true,
+        isMobileViewport: false,
         isNarrowViewport: false,
         reviewPanelOpened: true,
         setEditorFullScreen,
@@ -187,6 +192,7 @@ describe('useFusionChatLayout', () => {
         editorFullScreen: false,
         editorMode: false,
         enabled: false,
+        isMobileViewport: false,
         isNarrowViewport: false,
         reviewPanelOpened: true,
         setEditorFullScreen,
@@ -204,5 +210,136 @@ describe('useFusionChatLayout', () => {
       contentMaxWidth: 'centered',
     });
     expect(setTerminalPanelOpened).not.toHaveBeenCalled();
+  });
+
+  it('中等视口（不能停靠）降级为 overlay 抽屉，面板仍然可见', () => {
+    const { result } = renderHook(() =>
+      useFusionChatLayout({
+        canDockSidePanel: false,
+        currentSessionId: 'session-1',
+        editorFullScreen: false,
+        editorMode: false,
+        enabled: true,
+        isMobileViewport: false,
+        isNarrowViewport: false,
+        reviewPanelOpened: true,
+        setEditorFullScreen: vi.fn(),
+        setEditorMode: vi.fn(),
+        setReviewPanelOpened: vi.fn(),
+        setTerminalPanelOpened: vi.fn(),
+        terminalPanelOpened: false,
+        terminalRunningCount: 0,
+      }),
+    );
+
+    // 768–1179px：既不能停靠、也还没到移动端底部面板 —— 必须走 overlay，
+    // 否则就是「点开会话面板什么都没出现」。
+    expect(result.current.sidePanelPresentation).toBe('overlay');
+    expect(result.current.showOverlaySidePanel).toBe(true);
+    expect(result.current.showDockedSidePanel).toBe(false);
+    expect(result.current.sidePanelVisible).toBe(true);
+  });
+
+  it('窄视口（961 以下但非移动端）同样降级为 overlay，不留死区', () => {
+    const { result } = renderHook(() =>
+      useFusionChatLayout({
+        canDockSidePanel: false,
+        currentSessionId: 'session-1',
+        editorFullScreen: false,
+        editorMode: false,
+        enabled: true,
+        isMobileViewport: false,
+        isNarrowViewport: true,
+        reviewPanelOpened: true,
+        setEditorFullScreen: vi.fn(),
+        setEditorMode: vi.fn(),
+        setReviewPanelOpened: vi.fn(),
+        setTerminalPanelOpened: vi.fn(),
+        terminalPanelOpened: false,
+        terminalRunningCount: 0,
+      }),
+    );
+
+    expect(result.current.sidePanelPresentation).toBe('overlay');
+  });
+
+  it('移动视口交给底部面板，不走停靠 / 浮层', () => {
+    const { result } = renderHook(() =>
+      useFusionChatLayout({
+        canDockSidePanel: false,
+        currentSessionId: 'session-1',
+        editorFullScreen: false,
+        editorMode: false,
+        enabled: true,
+        isMobileViewport: true,
+        isNarrowViewport: true,
+        reviewPanelOpened: true,
+        setEditorFullScreen: vi.fn(),
+        setEditorMode: vi.fn(),
+        setReviewPanelOpened: vi.fn(),
+        setTerminalPanelOpened: vi.fn(),
+        terminalPanelOpened: false,
+        terminalRunningCount: 0,
+      }),
+    );
+
+    expect(result.current.sidePanelPresentation).toBe('mobile');
+    expect(result.current.showDockedSidePanel).toBe(false);
+    expect(result.current.showOverlaySidePanel).toBe(false);
+  });
+
+  it('偏好为已展开但面板因视口不可见时，点击仍然展开（不能变成纯状态翻转）', () => {
+    const setReviewPanelOpened = vi.fn();
+    const { result } = renderHook(() =>
+      useFusionChatLayout({
+        // 无会话：面板无论如何都不出现。
+        canDockSidePanel: true,
+        currentSessionId: null,
+        editorFullScreen: false,
+        editorMode: false,
+        enabled: true,
+        isMobileViewport: false,
+        isNarrowViewport: false,
+        reviewPanelOpened: true,
+        setEditorFullScreen: vi.fn(),
+        setEditorMode: vi.fn(),
+        setReviewPanelOpened,
+        setTerminalPanelOpened: vi.fn(),
+        terminalPanelOpened: false,
+        terminalRunningCount: 0,
+      }),
+    );
+
+    expect(result.current.sidePanelVisible).toBe(false);
+    result.current.toggleReviewPanel();
+
+    // 收起判据是「面板此刻是否可见」，不是持久化偏好：否则第一次点击只会把
+    // reviewPanelOpened 从 true 翻成 false，界面上什么都没发生。
+    expect(setReviewPanelOpened).toHaveBeenCalledWith(true);
+    expect(setReviewPanelOpened).not.toHaveBeenCalledWith(false);
+  });
+
+  it('按钮文案跟随可见性而不是偏好', () => {
+    const { result } = renderHook(() =>
+      useFusionChatLayout({
+        canDockSidePanel: false,
+        currentSessionId: 'session-1',
+        editorFullScreen: false,
+        editorMode: false,
+        enabled: true,
+        isMobileViewport: false,
+        isNarrowViewport: false,
+        // 偏好已展开且 overlay 可见：文案应是「收起」。
+        reviewPanelOpened: true,
+        setEditorFullScreen: vi.fn(),
+        setEditorMode: vi.fn(),
+        setReviewPanelOpened: vi.fn(),
+        setTerminalPanelOpened: vi.fn(),
+        terminalPanelOpened: false,
+        terminalRunningCount: 0,
+      }),
+    );
+
+    expect(result.current.rightPanelCommandLabel).toBe('收起会话面板');
   });
 });

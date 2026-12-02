@@ -277,6 +277,38 @@ export function shouldPollSessionRuntime(options: {
   );
 }
 
+/**
+ * 把网关侧的 `session.state.changed` 合并进本页的会话运行态。
+ *
+ * 这是「多端实时」的关键一环：`sessionStateStatus` 是 attach 准入
+ * （`shouldAttemptAttachToSession`）与忙态轮询（`shouldPollSessionRuntime`）的共同输入，
+ * 而它此前只由 recovery 快照与本页自己发起的流写入。于是**旁观端**在对方发起一轮时
+ * 两条通道同时为假，界面停在「没有流式增量，刷新才有」。
+ *
+ * 四条口径：
+ * - **本页在流式时原样返回**：那一轮的生命周期归本页的流回调管，事件只是回声；
+ *   放行会让本页收尾瞬间收到的迟到 `running` 重新点亮状态并触发一次多余 attach。
+ * - **`running` / `paused` 直接采用**：两者都是「存活态」，`paused` 还让审批 / 提问
+ *   面板能在旁观端按时出现。
+ * - **`idle` 只收敛 running/paused**：绝不把 `null`（快照未就绪）覆盖成 `idle`——
+ *   attach 准入里有一条 `sessionStateStatus !== 'idle'` 的兜底分支，把未就绪写成
+ *   `idle` 会让「刚打开会话时可能正在跑」这条提示失效。
+ * - **值相同返回原引用**：事件每轮起流 / 收尾各来一次，无谓写会让整页重渲染。
+ */
+export function mergeSessionRunStateIntoStatus(input: {
+  current: SessionStateStatus | null;
+  next: 'idle' | 'running' | 'paused';
+  streaming: boolean;
+}): SessionStateStatus | null {
+  if (input.streaming) {
+    return input.current;
+  }
+  if (input.next === 'running' || input.next === 'paused') {
+    return input.current === input.next ? input.current : input.next;
+  }
+  return input.current === 'running' || input.current === 'paused' ? 'idle' : input.current;
+}
+
 export type SessionStopCapability = 'none' | 'precise' | 'best_effort' | 'observe_only';
 
 /**

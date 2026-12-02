@@ -7,12 +7,9 @@ import {
 const BASE: TerminalsSyncVisibilityInput = {
   terminalPanelOpened: false,
   isFusionLayout: true,
-  reviewPanelOpened: false,
-  canDockSidePanel: true,
-  isNarrowViewport: false,
+  sidePanelPresentation: 'hidden',
   editorMode: false,
   editorFullScreen: false,
-  hasSession: true,
   sidePanelActiveTab: 'review',
   rightOpen: false,
   rightTab: 'overview',
@@ -37,20 +34,47 @@ describe('resolveTerminalsSyncEnabled', () => {
     ).toBe(true);
   });
 
-  it('fusion：只在停靠侧栏确实可见且停在 background tab 时查询', () => {
-    const visible = { ...BASE, reviewPanelOpened: true, sidePanelActiveTab: 'background' as const };
-    expect(resolveTerminalsSyncEnabled(visible)).toBe(true);
+  it('fusion：停靠或浮层可见且停在 background tab 时查询', () => {
+    expect(
+      resolveTerminalsSyncEnabled({
+        ...BASE,
+        sidePanelPresentation: 'docked',
+        sidePanelActiveTab: 'background',
+      }),
+    ).toBe(true);
+    // 中等视口以浮层抽屉呈现：同样可见、同样要同步，否则「后台任务」永远空态。
+    expect(
+      resolveTerminalsSyncEnabled({
+        ...BASE,
+        sidePanelPresentation: 'overlay',
+        sidePanelActiveTab: 'background',
+      }),
+    ).toBe(true);
 
-    // 侧栏收起
-    expect(resolveTerminalsSyncEnabled({ ...visible, reviewPanelOpened: false })).toBe(false);
-    // 视口太窄，停靠面板不渲染
-    expect(resolveTerminalsSyncEnabled({ ...visible, isNarrowViewport: true })).toBe(false);
-    // 视口不足以停靠
-    expect(resolveTerminalsSyncEnabled({ ...visible, canDockSidePanel: false })).toBe(false);
-    // 没有会话
-    expect(resolveTerminalsSyncEnabled({ ...visible, hasSession: false })).toBe(false);
+    // 面板不可见（收起 / 无会话 / 放大态）
+    expect(
+      resolveTerminalsSyncEnabled({
+        ...BASE,
+        sidePanelPresentation: 'hidden',
+        sidePanelActiveTab: 'background',
+      }),
+    ).toBe(false);
+    // 移动端由底部面板承接，不在此门控口径内
+    expect(
+      resolveTerminalsSyncEnabled({
+        ...BASE,
+        sidePanelPresentation: 'mobile',
+        sidePanelActiveTab: 'background',
+      }),
+    ).toBe(false);
     // 其他 tab 不消费终端数据
-    expect(resolveTerminalsSyncEnabled({ ...visible, sidePanelActiveTab: 'code' })).toBe(false);
+    expect(
+      resolveTerminalsSyncEnabled({
+        ...BASE,
+        sidePanelPresentation: 'docked',
+        sidePanelActiveTab: 'code',
+      }),
+    ).toBe(false);
   });
 
   it('classic：右栏只有终端 / 后台任务 tab 才查询', () => {

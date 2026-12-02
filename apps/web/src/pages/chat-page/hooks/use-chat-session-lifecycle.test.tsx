@@ -118,6 +118,79 @@ describe('useChatSessionLifecycle — messagesRef 镜像', () => {
   });
 });
 
+describe('useChatSessionLifecycle — 内容归属（会话切换的串内容闸门）', () => {
+  it('初始归属与 currentSessionId 一致，可渲染消息就是原始数组', () => {
+    const { result } = renderHook(() =>
+      useChatSessionLifecycle({
+        routeSessionId: SESSION_ID,
+        gatewayUrl: GATEWAY,
+        token: TOKEN,
+        defaultVisibleMessageCount: DEFAULT_VISIBLE,
+      }),
+    );
+
+    expect(result.current.messagesOwnerSessionId).toBe(SESSION_ID);
+    expect(result.current.isMessagesOwnerResolved).toBe(true);
+    expect(result.current.messages).toEqual([]);
+  });
+
+  it('归属落后于 currentSessionId 时对外返回空数组，但 ref 保留真实内容', () => {
+    // 这是「切到 B 却显示 A 的转录」的正面拦截：切换把身份（紧急 lane）与内容
+    // （transition lane）分到两条通道，中间那段窗口里归属仍是 A。
+    const { result } = renderHook(() =>
+      useChatSessionLifecycle({
+        routeSessionId: SESSION_ID,
+        gatewayUrl: GATEWAY,
+        token: TOKEN,
+        defaultVisibleMessageCount: DEFAULT_VISIBLE,
+      }),
+    );
+
+    const original = [makeAssistantMessage('a-1'), makeAssistantMessage('a-2')];
+    act(() => {
+      result.current.setMessages(original);
+    });
+    expect(result.current.messages).toHaveLength(2);
+
+    // 模拟「内容还属于 A，但已经切到 B」：只把归属退回 A，不动 messages。
+    act(() => {
+      result.current.setMessagesOwnerSessionId('session-other');
+    });
+
+    expect(result.current.isMessagesOwnerResolved).toBe(false);
+    expect(result.current.messages).toEqual([]);
+    // ref 必须保留真实内容：缓存保存与流式回调读的是它，清空会让切回时丢上下文。
+    expect(result.current.messagesRef.current.map((m) => m.id)).toEqual(['a-1', 'a-2']);
+    // 归属 ref 与 state 同源（提交后同步），供切换 effect 做缓存身份校验。
+    expect(result.current.messagesOwnerSessionIdRef.current).toBe('session-other');
+  });
+
+  it('归属重新对齐后立刻恢复可渲染', () => {
+    const { result } = renderHook(() =>
+      useChatSessionLifecycle({
+        routeSessionId: SESSION_ID,
+        gatewayUrl: GATEWAY,
+        token: TOKEN,
+        defaultVisibleMessageCount: DEFAULT_VISIBLE,
+      }),
+    );
+
+    act(() => {
+      result.current.setMessages([makeAssistantMessage('m-1')]);
+    });
+    act(() => {
+      result.current.setMessagesOwnerSessionId('session-other');
+    });
+    expect(result.current.messages).toEqual([]);
+
+    act(() => {
+      result.current.setMessagesOwnerSessionId(SESSION_ID);
+    });
+    expect(result.current.isMessagesOwnerResolved).toBe(true);
+    expect(result.current.messages.map((m) => m.id)).toEqual(['m-1']);
+  });
+});
+
 describe('useChatSessionLifecycle — view guard', () => {
   it('activateSessionView 默认 +1 epoch 并写入 view ref', () => {
     const { result } = renderHook(() =>

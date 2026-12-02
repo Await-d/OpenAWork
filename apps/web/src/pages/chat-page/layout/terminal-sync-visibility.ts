@@ -18,20 +18,23 @@
  */
 
 import type { SidePanelActiveTab } from '../../../stores/ui/ui-state-helpers.js';
+import type { FusionSidePanelPresentation } from '../layout/use-fusion-chat-layout.js';
 
 export interface TerminalsSyncVisibilityInput {
   /** 底部 / 侧停靠的终端面板是否展开（用户显式意图，优先级最高）。 */
   readonly terminalPanelOpened: boolean;
   readonly isFusionLayout: boolean;
-  /** fusion 停靠侧栏的开关（`useUIStateStore.reviewPanelOpened`）。 */
-  readonly reviewPanelOpened: boolean;
-  /** 视口是否宽到能停靠侧栏（`useFusionDockedPanelViewport()`）。 */
-  readonly canDockSidePanel: boolean;
-  readonly isNarrowViewport: boolean;
+  /**
+   * 融合会话面板的呈现方式（`resolveFusionSidePanelPresentation` 的唯一裁决结果）。
+   *
+   * **必须用它而不是 `reviewPanelOpened + canDockSidePanel` 自己拼**：面板在
+   * 中等视口（768–1179px）以浮层抽屉呈现（`overlay`），那里同样可见、同样要同步；
+   * 按旧口径（只认 `docked`）会让浮层里的「后台任务」tab 永远停在空态。
+   */
+  readonly sidePanelPresentation: FusionSidePanelPresentation;
   /** 放大态（`editorMode + editorFullScreen`）会隐藏整块会话工作台。 */
   readonly editorMode: boolean;
   readonly editorFullScreen: boolean;
-  readonly hasSession: boolean;
   readonly sidePanelActiveTab: SidePanelActiveTab;
   /** classic 右栏开关与当前 tab。 */
   readonly rightOpen: boolean;
@@ -52,16 +55,12 @@ export function resolveTerminalsSyncEnabled(input: TerminalsSyncVisibilityInput)
   if (input.editorMode && input.editorFullScreen) return false;
 
   if (input.isFusionLayout) {
-    // 必须与 `useFusionChatLayout` 的 `showDockedSidePanel` 同口径：
-    // 停靠侧栏不可见时 `sidePanelActiveTab` 只是一份持久化的「上次停在哪」，
-    // 拿它单独判定会让「上次停在后台任务 tab」的会话永久空转。
-    return (
-      input.reviewPanelOpened &&
-      input.canDockSidePanel &&
-      !input.isNarrowViewport &&
-      input.hasSession &&
-      input.sidePanelActiveTab === 'background'
-    );
+    // 必须与 `useFusionChatLayout` 的呈现裁决同口径：面板不可见时
+    // `sidePanelActiveTab` 只是一份持久化的「上次停在哪」，拿它单独判定会让
+    // 「上次停在后台任务 tab」的会话永久空转。
+    const sidePanelVisible =
+      input.sidePanelPresentation === 'docked' || input.sidePanelPresentation === 'overlay';
+    return sidePanelVisible && input.sidePanelActiveTab === 'background';
   }
 
   return input.rightOpen && CLASSIC_TERMINALS_TABS.includes(input.rightTab);

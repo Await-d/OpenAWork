@@ -246,6 +246,70 @@ export async function restartSessionTerminal(
   );
 }
 
+export interface SetSessionTerminalPinnedParams extends CloseTerminalParams {
+  pinned: boolean;
+}
+
+/**
+ * 固定 / 取消固定一个终端。
+ *
+ * 固定在**服务端**生效（`session_terminals.pinned_at_ms`），因此跨刷新 / 网关重启
+ * 都保持，且列表接口的排序会把它顶到最前（`pinned_at_ms DESC`）。不要在本地
+ * 只改状态——列表有取数上限，只在本地排序会让固定项被挤出那一页而彻底消失。
+ */
+export async function setSessionTerminalPinned(
+  params: SetSessionTerminalPinnedParams,
+): Promise<{ pinned: boolean; terminal: SessionTerminalView | null }> {
+  return createSessionTerminalsClient(params.gatewayUrl).setPinned(
+    params.token,
+    params.sessionId,
+    params.terminalId,
+    { pinned: params.pinned, ...(params.signal ? { signal: params.signal } : {}) },
+  );
+}
+
+export interface CloseAllSessionTerminalsParams {
+  gatewayUrl: string;
+  sessionId: string;
+  token: string;
+  /**
+   * 批量口径：
+   * - `close`（缺省）—— tab 条的「关闭其他 / 关闭全部」，按状态分流。
+   * - `kill-active` —— 管理面板「终止全部活跃」，强杀不删记录。
+   * - `purge-closed` —— 管理面板「清理已结束」，删记录。
+   */
+  mode?: 'close' | 'kill-active' | 'purge-closed';
+  /** 显式目标集合（管理面板带筛选时传筛出来的那几个）；不传 = 按 mode 全量。 */
+  onlyIds?: readonly string[];
+  /** 「关闭其他」传被保留的那一个；不传 = 不做排除。 */
+  keepIds?: readonly string[];
+  /** 默认跳过固定终端（固定 = 用户要求一直看得见）。 */
+  includePinned?: boolean;
+  signal?: AbortSignal;
+}
+
+/**
+ * 终端批量操作的服务端全量入口。
+ *
+ * **不要在客户端拼 id 列表**：列表接口有取数上限（`limit`，本端传 50），本地只有
+ * 一页，拼出来的目标集合会漏掉被挤出这一页的终端——现场表现就是「点了关闭全部，
+ * tab 条上还有没关掉的，跟分页展示有关」。服务端会按 `mode` 遍历该会话的全部终端。
+ */
+export async function closeAllSessionTerminals(params: CloseAllSessionTerminalsParams): Promise<{
+  closed: string[];
+  kept: string[];
+  failed: Array<{ terminalId: string; message: string }>;
+  total: number;
+}> {
+  return createSessionTerminalsClient(params.gatewayUrl).closeAll(params.token, params.sessionId, {
+    ...(params.mode ? { mode: params.mode } : {}),
+    ...(params.onlyIds && params.onlyIds.length > 0 ? { onlyIds: params.onlyIds } : {}),
+    ...(params.keepIds && params.keepIds.length > 0 ? { keepIds: params.keepIds } : {}),
+    ...(params.includePinned ? { includePinned: true } : {}),
+    ...(params.signal ? { signal: params.signal } : {}),
+  });
+}
+
 /**
  * Lifecycle of the per-terminal SSE connection. `reconnecting` is
  * surfaced by the native EventSource retry path (server restart, network

@@ -431,6 +431,7 @@ function usePermissionModeHarness() {
   const settings = useSessionSettingsCallbacks(
     {
       dialogueMode: conversation.dialogueMode,
+      runCodeDisabled: false,
       isSourceManagedSession: false,
       permissionMode,
       webSearchEnabled: conversation.webSearchEnabled,
@@ -446,6 +447,7 @@ function usePermissionModeHarness() {
     },
     {
       setDialogueMode: conversation.setDialogueMode,
+      setRunCodeDisabled: () => undefined,
       setPermissionMode,
       setWebSearchEnabled: conversation.setWebSearchEnabled,
       setThinkingEnabled: conversation.setThinkingEnabled,

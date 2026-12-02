@@ -247,8 +247,12 @@ describe('bash 之后终轮正文丢失', () => {
     expect(h.messages().some((message) => message.content.trim().length === 0)).toBe(false);
   });
 
-  it('正常回合（终轮有正文）仍只走一次 800ms 快照', async () => {
-    const h = createHarness([]);
+  it('正常回合（终轮有正文）只在首档 800ms 拉一次快照', async () => {
+    // 首档快照就带「本请求已落库 + 工具已结算」：收尾对账（`reconcileToolSettlement`）
+    // 应立刻收工，不再进入 1500 / 3000 / 6000 的退避重试 —— 「正常回合一个请求都不多发」
+    // 这条契约在「有界重试」实现下依然成立，前提是探测真的看到了本请求。
+    const now = Date.now();
+    const h = createHarness([serverSnapshot(now)]);
     await h.start();
     const cb = h.handlers();
     cb.onEvent?.({

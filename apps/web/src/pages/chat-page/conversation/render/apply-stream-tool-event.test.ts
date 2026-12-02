@@ -109,6 +109,7 @@ describe('applyStreamToolResult', () => {
         toolCallId: 't1',
         toolName: 'tool-a',
       },
+      committedToolCallIds: new Set(),
       hasPendingPermission: false,
       liveToolCalls,
     });
@@ -139,6 +140,7 @@ describe('applyStreamToolResult', () => {
         toolName: 'computer_use',
         attachments: [GUI_SNAPSHOT],
       },
+      committedToolCallIds: new Set(),
       hasPendingPermission: false,
       liveToolCalls,
     });
@@ -173,6 +175,7 @@ describe('applyStreamToolResult', () => {
         toolName: 'computer_use',
         attachments: [GUI_SNAPSHOT],
       },
+      committedToolCallIds: new Set(),
       hasPendingPermission: false,
       liveToolCalls,
     });
@@ -183,6 +186,7 @@ describe('applyStreamToolResult', () => {
         toolCallId: 'gui-1',
         toolName: 'computer_use',
       },
+      committedToolCallIds: new Set(),
       hasPendingPermission: false,
       liveToolCalls,
     });
@@ -192,5 +196,56 @@ describe('applyStreamToolResult', () => {
       type: 'tool',
       attachments: [GUI_SNAPSHOT],
     });
+  });
+
+  /**
+   * 幽灵消息的防线。
+   *
+   * 场景：`done(tool_permission)` 把某一轮提交进 messages（`liveToolCalls.clear()`），
+   * 紧接着同一个 `toolCallId` 的 `tool_result` 又到了一次。若这里继续走
+   * `applyToolResultToStreamingSegment`，在当前 segments（已属于**下一轮**）里匹配
+   * 不到它，就会 push 一个 `toolName='tool'` 的占位段 —— 界面上多出一条只有工具卡、
+   * 服务端并不存在的消息，且位置落在后续正文之后；刷新走服务端快照所以看不到。
+   *
+   * 正确行为：整段跳过（segments 原样返回、不写 liveToolCalls），结果由调用方的
+   * `applyToolResultToLocalAssistantMessages` 回写到那条已提交消息。
+   */
+  it('toolCallId 已随某轮提交时完全不改 segments 与 liveToolCalls', () => {
+    const liveToolCalls = new Map<string, LiveToolCallState>();
+    const segments = [{ id: 'msg:text', type: 'text' as const, text: '新一轮正文' }];
+
+    const result = applyStreamToolResult({
+      accumulatedSegments: segments,
+      event: { output: 'ok', toolCallId: 'call-committed', toolName: 'bash' },
+      committedToolCallIds: new Set(['call-committed']),
+      hasPendingPermission: false,
+      liveToolCalls,
+    });
+
+    // 原样返回（引用相等 ⇒ 没有产生任何占位段）
+    expect(result.accumulatedSegments).toBe(segments);
+    expect(result.accumulatedSegments.filter((part) => part.type === 'tool')).toHaveLength(0);
+    // 不写 liveToolCalls：否则 `shouldStartNewRound` 的异常工具表会污染切轮判定
+    expect(liveToolCalls.size).toBe(0);
+  });
+
+  it('未提交的 toolCallId 仍走原路径（attach / 重连的占位段不能被误伤）', () => {
+    const liveToolCalls = new Map<string, LiveToolCallState>();
+
+    const result = applyStreamToolResult({
+      accumulatedSegments: [],
+      event: { output: 'ok', toolCallId: 'call-live', toolName: 'bash' },
+      committedToolCallIds: new Set(['call-other']),
+      hasPendingPermission: false,
+      liveToolCalls,
+    });
+
+    expect(result.accumulatedSegments).toHaveLength(1);
+    expect(result.accumulatedSegments[0]).toMatchObject({
+      type: 'tool',
+      toolCallId: 'call-live',
+      toolName: 'bash',
+    });
+    expect(liveToolCalls.get('call-live')?.status).toBe('completed');
   });
 });

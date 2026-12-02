@@ -21,7 +21,7 @@ import type { StreamingThinkingBlock } from '../../../components/conversation-ru
 import type { StreamFrameHandle } from '../../../components/conversation-runtime/stream/stream-frame-controller.js';
 import { useDisplayPreferencesStore } from '../../../stores/settings/display-preferences.js';
 import type { SavedChatDefaults } from '../../../utils/chat/chat-session-defaults.js';
-import { readRefCurrent } from '../../../utils/ref/ref-current.js';
+import { readRefCurrent, writeRefCurrent } from '../../../utils/ref/ref-current.js';
 import { extractWorkingDirectory } from '../../../utils/session/session-metadata.js';
 import { buildSessionOriginBadgeLabel } from '../../../utils/session/session-origin.js';
 import {
@@ -39,6 +39,7 @@ import { resolveModelSelectionSourceFromMetadata } from '.././conversation/setti
 import type { ModelSelectionSource } from '.././conversation/settings/model-selection-source.js';
 import {
   isSameSessionLocalStream,
+  resolveBootstrapSessionState,
   resolveSnapshotSyncUnseenCount,
   shouldPreserveFreshBootstrapStream,
   shouldSaveSessionViewCache,
@@ -312,12 +313,25 @@ export function runChatSessionSwitchEffect(deps: ChatSessionSwitchDeps): (() => 
   const token = readRefCurrent(tokenRef);
 
   const requestedSessionId = sessionId ?? null;
-  const shouldPreserveBootstrapState = pendingBootstrapSessionRef.current === requestedSessionId;
-  const shouldSoftReloadCurrentSession =
-    sessionReloadNonce > 0 &&
-    requestedSessionId !== null &&
-    requestedSessionId === currentLoadedSessionIdRef.current;
-  void sessionReloadNonce;
+
+  /**
+   * bootstrap 旗标只在「建好会话 → 导航提交」这一小段有效，判据收在
+   * `resolveBootstrapSessionState`（含为何不能只比 id 的完整说明）。
+   *
+   * 过期不清理不是「少一次优化」：之后重新打开那个会话会走 bootstrap 分支**保留当前
+   * 的 `messages`**（此刻装的是别的会话的转录）并把归属写成自己，离开时还会把这份
+   * 内容存进它的缓存槽 —— 表现就是「打开 B 却看到 A 的正文」，而且只有刷新（缓存随
+   * 组件销毁）才恢复。
+   */
+  const bootstrapSessionState = resolveBootstrapSessionState({
+    pendingBootstrapSessionId: readRefCurrent(pendingBootstrapSessionRef),
+    activeSessionId: activeSessionRef.current,
+    requestedSessionId,
+  });
+  if (bootstrapSessionState.clearFlag) {
+    writeRefCurrent(pendingBootstrapSessionRef, null);
+  }
+  const shouldPreserveBootstrapState = bootstrapSessionState.shouldPreserve;
 
   /**
    * 新会话的「第一条消息」：`ensureSession` 刚建好会话、`startStandardChatStream`
@@ -337,6 +351,20 @@ export function runChatSessionSwitchEffect(deps: ChatSessionSwitchDeps): (() => 
       loadedSessionId: currentLoadedSessionIdRef.current,
       requestedSessionId,
     });
+
+  /**
+   * 「同一会话的显式软重载」（`reload()` 递增 `sessionReloadNonce`）：只刷新、不复位。
+   *
+   * **不要**把它扩成「只要 `requested === loaded` 就走软重载」：那条路径不应用会话
+   * metadata（模型 / 思考档位 / agent），也不重建右栏，实测会让「在同一会话里切换
+   * 模型」这类场景丢掉刚选中的档位。缓存覆盖的问题由 `restore` 的**一次性语义**
+   * 解决（读出来即作废），不需要改变重载路径。
+   */
+  const shouldSoftReloadCurrentSession =
+    sessionReloadNonce > 0 &&
+    requestedSessionId !== null &&
+    requestedSessionId === currentLoadedSessionIdRef.current;
+  void sessionReloadNonce;
 
   // 「保留本地流」只在**确实还是同一个会话**时成立（判据与理由见
   // `session-reload-transition.ts` 的 `isSameSessionLocalStream`）。
@@ -559,6 +587,12 @@ export function runChatSessionSwitchEffect(deps: ChatSessionSwitchDeps): (() => 
 
   // Check cache for the target session to avoid skeleton flash
   const cachedView = sessionViewCache.restore(requestedSessionId);
+  // 缓存是**一次性快照**：读出来就作废。留着它只会让下一次进入又先画一遍旧内容，
+  // 而这份旧内容随后还要与 `/recovery` 合流（`reconcileSnapshotChatMessages` 是
+  // 并集语义，已删除 / 回滚的轮次会被重新并回来）。
+  if (cachedView) {
+    sessionViewCache.invalidate(requestedSessionId);
+  }
 
   setSelectedChildSessionId(null);
   if (cachedView) {

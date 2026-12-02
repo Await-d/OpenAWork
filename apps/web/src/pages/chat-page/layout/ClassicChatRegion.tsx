@@ -50,6 +50,8 @@ export function ClassicChatRegion({ model }: ClassicChatRegionProps): ReactEleme
           <ChatTopBar
             dialogueMode={dialogueMode}
             onChangeDialogueMode={chrome.onChangeDialogueMode}
+            runCodeDisabled={chrome.runCodeDisabled}
+            onRunCodeDisabledChange={chrome.onRunCodeDisabledChange}
             onConfirmClarifySwitch={chrome.onConfirmClarifySwitch}
             clarifySwitchPending={chrome.clarifySwitchPending}
             permissionMode={permissionMode}

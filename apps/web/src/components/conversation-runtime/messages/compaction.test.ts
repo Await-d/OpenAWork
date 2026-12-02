@@ -398,6 +398,100 @@ describe('estimateContextMessageTokens', () => {
     expect(estimateContextMessageTokens({ id: 'u-2', role: 'user', content: 'abcdefgh' })).toBe(2);
     expect(estimateContextMessageTokens({ id: 'u-3', role: 'user', content: '' })).toBe(0);
   });
+
+  it('内联图片按张数计价，不按 base64 长度（与网关共用 ESTIMATED_IMAGE_TOKENS）', () => {
+    // 10 万字符的 base64：按 char/4 会是 25000 token，按张数则固定 1600。
+    const imageUrl = `data:image/png;base64,${'A'.repeat(100_000)}`;
+    const message: ChatMessage = {
+      id: 'u-img-1',
+      role: 'user',
+      content: '看看这张图',
+      tokenEstimate: 2,
+      rawContent: [
+        { type: 'text', text: '看看这张图' },
+        { type: 'input_image', imageUrl },
+      ],
+    };
+
+    expect(estimateContextMessageTokens(message)).toBe(2 + 1_600);
+  });
+
+  it('多张图片线性叠加', () => {
+    const png = `data:image/png;base64,${'A'.repeat(8)}`;
+    const message: ChatMessage = {
+      id: 'u-img-2',
+      role: 'user',
+      content: '',
+      tokenEstimate: 0,
+      rawContent: [
+        { type: 'input_image', imageUrl: png },
+        // 同一张图贴两遍也要计两次：上游按 part 收，不按去重后的图数量收。
+        { type: 'input_image', imageUrl: png },
+        // 只带 artifactId（跨端恢复 / 磁盘产物）同样是 input_image。
+        { type: 'input_image', artifactId: 'artifact-1' },
+      ],
+    };
+
+    expect(estimateContextMessageTokens(message)).toBe(3 * 1_600);
+  });
+
+  it('工具结果的截图附件同样按张数计价（与网关递归口径一致）', () => {
+    const png = `data:image/png;base64,${'A'.repeat(8)}`;
+    const message = assistantMessage({
+      content: 'ok',
+      tokenEstimate: 5,
+      rawContent: [
+        {
+          type: 'tool_result',
+          toolCallId: 't-shot',
+          output: '已截图',
+          isError: false,
+          attachments: [{ type: 'input_image', imageUrl: png }],
+        },
+      ],
+    });
+
+    // 工具截图（computer_use / read 读图）也会发给上游，网关的递归 walker
+    // 本来就会数到；客户端漏掉就是单边低估。
+    expect(estimateContextMessageTokens(message)).toBe(5 + 1_600);
+  });
+
+  it('音频 / 视频 part 与图片同价（网关三种媒体统一计价）', () => {
+    const media = `data:application/octet-stream;base64,${'A'.repeat(8)}`;
+    const message: ChatMessage = {
+      id: 'u-media-1',
+      role: 'user',
+      content: '',
+      tokenEstimate: 0,
+      rawContent: [
+        { type: 'input_audio', audioUrl: media, duration: 12 },
+        { type: 'input_video', videoUrl: media, duration: 5 },
+      ],
+    };
+
+    // 网关 `estimateMessageTokens` 把 input_image / input_audio / input_video
+    // 一起归到 MEDIA_PAYLOAD_CHARS；客户端漏掉音视频就是单边低估。
+    expect(estimateContextMessageTokens(message)).toBe(2 * 1_600);
+  });
+
+  it('没有 rawContent 或没有图片时不额外计价', () => {
+    expect(
+      estimateContextMessageTokens({ id: 'u-4', role: 'user', content: 'abcd', tokenEstimate: 1 }),
+    ).toBe(1);
+
+    const textOnly: ChatMessage = {
+      id: 'u-5',
+      role: 'user',
+      content: 'abcd',
+      tokenEstimate: 1,
+      // 非 `input_image` 的分片一律不计（比如工具结果 / 思考记录混进来的情况）。
+      rawContent: [
+        { type: 'text', text: 'abcd' },
+        { type: 'tool_result', toolCallId: 't-1', output: '', isError: false },
+      ],
+    };
+    expect(estimateContextMessageTokens(textOnly)).toBe(1);
+  });
 });
 
 describe('extractNestedCompactionCardContent', () => {

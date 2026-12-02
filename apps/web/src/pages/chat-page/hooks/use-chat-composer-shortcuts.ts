@@ -17,6 +17,7 @@ type UseChatComposerShortcutsDeps = {
   readonly selectedSshConnectionId: string | null;
   readonly selectedWorkspacePath: string | null;
   readonly setDialogueMode: (mode: DialogueMode) => void;
+  readonly setRunCodeDisabled: (disabled: boolean) => void;
   readonly setInput: Dispatch<SetStateAction<string>>;
   readonly textareaRef: RefObject<HTMLTextAreaElement | null>;
 };
@@ -36,6 +37,7 @@ export function useChatComposerShortcuts(deps: UseChatComposerShortcutsDeps) {
     selectedSshConnectionId,
     selectedWorkspacePath,
     setDialogueMode,
+    setRunCodeDisabled,
     setInput,
     textareaRef,
   } = deps;
@@ -65,6 +67,9 @@ export function useChatComposerShortcuts(deps: UseChatComposerShortcutsDeps) {
    */
   const handleStartNewSession = useCallback(() => {
     setDialogueMode(useDisplayPreferencesStore.getState().defaultDialogueMode);
+    // 新会话没有 metadata，默认可用；不重置会把上一个会话的关闭状态带过去，
+    // 并在首次 PATCH 时把 `runCodeDisabled: true` 写进新会话。
+    setRunCodeDisabled(false);
     focusComposerWithText('');
     const resolvedWorkspace = resolveNewSessionWorkspace({
       contextSessionId: currentSessionId,
@@ -87,6 +92,7 @@ export function useChatComposerShortcuts(deps: UseChatComposerShortcutsDeps) {
     selectedSshConnectionId,
     selectedWorkspacePath,
     setDialogueMode,
+    setRunCodeDisabled,
   ]);
 
   const appendTextToComposer = useCallback(

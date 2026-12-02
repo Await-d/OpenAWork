@@ -70,6 +70,15 @@ export interface UseChatPendingActionsOptions {
   /** 当前会话 id（用于发布通知 + reply 后刷新）。 */
   currentSessionId: string | null;
   /**
+   * 当前会话的同步真相（`activeSessionRef`）。
+   *
+   * 只在**跨 `await` 之后**用：`replyPermissionRequest` 往返期间用户完全可能
+   * 切到别的会话，回来后直接 `setMessages` 就把上一个会话的权限事件卡插进了
+   * 新会话的转录（`messages` 已换成新会话的内容，那条 requestId 在里面根本不存在）。
+   * 用 ref 而不是 `currentSessionId`：后者是渲染期快照，跨 await 后已经过期。
+   */
+  activeSessionRef: React.MutableRefObject<string | null>;
+  /**
    * 修改本地 messages 的 setter。inline 权限决策提交成功后会用它把
    * permission_event 消息收起 + apply decision；流式管线自身保留对
    * 同一 setter 的访问,这里只是回调依赖注入。
@@ -183,6 +192,7 @@ async function runPendingActionOnce(ctx: {
 
 export function useChatPendingActions(options: UseChatPendingActionsOptions): ChatPendingActions {
   const {
+    activeSessionRef,
     gatewayUrl,
     token,
     currentSessionId,
@@ -473,6 +483,11 @@ export function useChatPendingActions(options: UseChatPendingActionsOptions): Ch
             token,
           });
           const successMessage = getPermissionReplySuccessMessage(decision);
+          // 跨 await 守卫：往返期间用户可能已切走。此时 `messages` 已换成另一个会话
+          // 的内容，再写入只会把这条权限事件卡插进不相关的转录里。
+          if (activeSessionRef.current !== request.sessionId) {
+            return;
+          }
           setMessages((previous) =>
             dismissPermissionEventMessage(
               applyPermissionDecisionToLocalAssistantMessages(
@@ -499,6 +514,7 @@ export function useChatPendingActions(options: UseChatPendingActionsOptions): Ch
       });
     },
     [
+      activeSessionRef,
       gatewayUrl,
       refreshSessionsAfterInlinePermissionReply,
       setMessages,

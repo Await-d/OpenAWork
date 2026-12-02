@@ -35,6 +35,37 @@
   min-width: 0;
   overflow: hidden;
   gap: 0;
+  /* 浮层抽屉（`sidePanelPresentation === 'overlay'`）的包含块。 */
+  position: relative;
+}
+
+/* ── 会话面板浮层抽屉（768–1179px）────────────────────────────────────
+   这一档不是「可选优化」：`canDockSidePanel` 门槛是 1180px，移动端底部面板要到
+   768px 以下才渲染，中间的宽度既不能停靠、也还没有底部面板。没有这个容器时，
+   顶栏「会话面板」按钮会把 `reviewPanelOpened` 置为 true 却什么都不出现。
+
+   定位语义是「覆盖在对话区右侧的抽屉」：不参与 flex 布局（不挤压对话列），
+   宽度取 min(520px, 86%) 以适应 768px 这类窄桌面宽度。层级只需高于工作台内容，
+   终端行是它的同级兄弟节点，因此 z-index 30 足以盖住终端抽屉。 */
+.fusion-chat-main-shell__overlay-panel {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  width: min(520px, 86%);
+  background: var(--bg-base);
+  border-left: 1px solid var(--border-default);
+  box-shadow: -18px 0 40px rgb(0 0 0 / 32%);
+}
+
+.fusion-chat-main-shell__overlay-panel > .fusion-docked-side-panel {
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
 }
 
 .fusion-chat-main-shell__split {

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import type { RunEvent } from '@openAwork/shared';
 
 import {
   applyChatRightPanelChunk,
@@ -87,6 +88,66 @@ describe('buildChatRightPanelStateFromRunEvents', () => {
     });
 
     expect(state.toolCalls[0]?.requestId).toBe('req-tools-1');
+  });
+
+  // 不变量：`user_message` 不得进入任何助手累加器。
+  //
+  // 右侧面板是累加型 reduce，`user_message` 只是「另一端（或立刻发送）插进来的用户轮」。
+  // 这里用「中间夹一条 user_message 与不夹它，重建结果必须一致」把忽略行为锁住：
+  // 一旦将来新增字段把它吞进 `agentEvents` / `toolCalls`，这条断言会立刻失败。
+  it('runEvents 中夹一条 user_message 不改变右侧面板重建结果', () => {
+    const toolEvents: RunEvent[] = [
+      {
+        type: 'tool_call_delta',
+        toolCallId: 'call-user-msg',
+        toolName: 'read_file',
+        inputDelta: '{"path":"a.ts"}',
+      },
+      {
+        type: 'tool_result',
+        toolCallId: 'call-user-msg',
+        toolName: 'read_file',
+        clientRequestId: 'req-user-msg-1',
+        output: { ok: true },
+        isError: false,
+      },
+    ];
+    const userMessageEvent: RunEvent = {
+      type: 'user_message',
+      messageId: 'msg-user-1',
+      text: '顺便把 b.ts 也看一下',
+      occurredAt: 1_700_000_000_000,
+    };
+
+    const withoutUserMessage = buildChatRightPanelStateFromRunEvents({
+      goal: '重建右侧面板',
+      events: toolEvents,
+    });
+    const withUserMessage = buildChatRightPanelStateFromRunEvents({
+      goal: '重建右侧面板',
+      events: [toolEvents[0] as RunEvent, userMessageEvent, toolEvents[1] as RunEvent],
+    });
+
+    // agentEvents 的 id / ts 是随机的，只比可观察内容。
+    const projection = (state: ReturnType<typeof buildChatRightPanelStateFromRunEvents>) => ({
+      toolCalls: state.toolCalls,
+      planTasks: state.planTasks,
+      dagNodes: state.dagNodes,
+      dagEdges: state.dagEdges,
+      compactions: state.compactions,
+      currentGoal: state.currentGoal,
+      agentEvents: state.agentEvents.map((event) => ({
+        type: event.type,
+        label: event.label,
+        requestId: event.requestId,
+      })),
+    });
+
+    expect(projection(withUserMessage)).toEqual(projection(withoutUserMessage));
+    // 用户消息的正文不得以任何形式出现在助手事件标签里。
+    expect(
+      withUserMessage.agentEvents.some((event) => event.label.includes('顺便把 b.ts 也看一下')),
+    ).toBe(false);
   });
 
   it('tool_result 的 attachments 会写入工具条目并透传到 ToolCallCardModel', () => {

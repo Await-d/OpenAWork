@@ -23,6 +23,7 @@ function useHarness(isSourceManaged: boolean) {
   const settings = useSessionSettingsCallbacks(
     {
       dialogueMode,
+      runCodeDisabled: false,
       isSourceManagedSession: isSourceManaged,
       permissionMode: 'auto-edit',
       webSearchEnabled: true,
@@ -38,6 +39,7 @@ function useHarness(isSourceManaged: boolean) {
     },
     {
       setDialogueMode,
+      setRunCodeDisabled: () => undefined,
       setPermissionMode: () => undefined,
       setWebSearchEnabled: () => undefined,
       setThinkingEnabled: () => undefined,

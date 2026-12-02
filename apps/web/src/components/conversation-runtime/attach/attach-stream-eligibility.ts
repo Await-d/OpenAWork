@@ -89,6 +89,41 @@ export function isAttachStreamTerminal(input: AttachStreamEligibilityInput): boo
 }
 
 /**
+ * 是否应释放「本地活跃流提示」（`client.clearActiveStreamSnapshot()`）。
+ *
+ * 该提示是 `useGatewayClient` 的活跃流快照（跨刷新存于 sessionStorage），既参与
+ * attach 准入，也是**用户点「停止」时唯一的本地句柄**。判据是「会话已被权威判为
+ * idle、网关也没有活跃流，这个提示是陈旧的」——不释放会让已停止的会话反复 attach
+ * 并全量重拉（「放着不动界面自己刷新」）。
+ *
+ * **`streaming` 为真时必须保留**：本端正在跑一轮时，快照就是精确停止（按
+ * clientRequestId）的唯一凭据；`sessionStateStatus` 可能因快照滞后、跨端事件回声
+ * 等原因短暂读成 `idle`，此时清掉快照会让「停止」永久失效——用户只能整页刷新
+ * （刷新后走 attach 重新拿到 clientRequestId）才能停，正是「刚创建的会话立刻点
+ * 停止提示句柄失效」这类反馈的成因之一。宁可让陈旧提示多留一拍，也不能把正在
+ * 使用的句柄清掉：真正的陈旧提示会在流收尾后（`streaming` 转 false）被下一次
+ * effect 运行清掉。
+ */
+export function shouldReleaseStaleActiveStreamHint(input: {
+  activeGatewayStreamSessionId: string | null;
+  currentSessionId: string | null;
+  recoveryActiveStreamPresent: boolean;
+  sessionStateStatus: SessionStateStatus | null;
+  streaming: boolean;
+}): boolean {
+  if (input.activeGatewayStreamSessionId === null) {
+    return false;
+  }
+  if (input.activeGatewayStreamSessionId !== input.currentSessionId) {
+    return false;
+  }
+  if (input.streaming) {
+    return false;
+  }
+  return input.sessionStateStatus === 'idle' && !input.recoveryActiveStreamPresent;
+}
+
+/**
  * attach effect 的处置裁决，优先级：
  * cancel_retry（会话切换/页面失活）→ terminal（重试耗尽，或存在待触发重连且会话确认结束）
  * → skip → proceed。

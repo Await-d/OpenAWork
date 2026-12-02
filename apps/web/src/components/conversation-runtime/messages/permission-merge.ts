@@ -5,6 +5,17 @@ import { parseAssistantEventContent } from './card-codec.js';
 import { createAssistantEventContent } from './event-card-builder.js';
 import { createAssistantTraceContent, readAssistantTracePayload } from './trace-codec.js';
 import { compareOrderedIds, makeOrderedMessageId } from './ordered-id.js';
+import { logger } from '../../../utils/log/logger.js';
+
+/**
+ * 「parts 命中、trace 里却没有这条工具」的告警去重集合。
+ *
+ * 这两份表示本应恒等（`content === contentFromParts(parts)`），一旦分叉，该 `tool_result`
+ * 会被**静默**丢掉 —— 卡片永久停在运行中，界面上没有任何线索。同一个 id 的重复事件
+ * （attach 重放 / 续跑回填）只记一次，超过上限整体清空，避免长会话里无界增长。
+ */
+const reportedInconsistentToolParts = new Set<string>();
+const MAX_INCONSISTENT_TOOL_PART_WARNINGS = 200;
 
 /**
  * 找出「新卡片」应插入的位置。
@@ -293,6 +304,20 @@ export function applyToolResultToLocalAssistantMessages(
     });
 
     if (!updatedInMessage) {
+      // `parts` 里有这条工具、而 trace 里没有 —— 两份表示本应恒等
+      // （`content === contentFromParts(parts)`）。走到这里说明不变量已被破坏，
+      // 这条 `tool_result` 会被**静默**丢掉：卡片永久停在运行中，界面上没有任何
+      // 线索，只能整页刷新才恢复。留一条 warn 作为唯一可据以定位的痕迹。
+      if (!reportedInconsistentToolParts.has(event.toolCallId)) {
+        if (reportedInconsistentToolParts.size >= MAX_INCONSISTENT_TOOL_PART_WARNINGS) {
+          reportedInconsistentToolParts.clear();
+        }
+        reportedInconsistentToolParts.add(event.toolCallId);
+        logger.warn(
+          'tool result dropped: parts matched but trace has no such toolCall',
+          `message=${message.id} tool=${event.toolName} toolCallId=${event.toolCallId}`,
+        );
+      }
       continue;
     }
 

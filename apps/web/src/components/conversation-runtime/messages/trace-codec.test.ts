@@ -390,22 +390,25 @@ describe('partsFromOrderedAssistantContent', () => {
     expect(tool.pendingPermissionRequestId).toBe('perm-1');
   });
 
-  it('result 的 isError=true 优先于 pendingPermissionRequestId（活跃判定直接失效）', () => {
+  it('isError=true 不再压掉 pendingPermissionRequestId（网关把「等审批」就写成 isError）', () => {
+    // 网关 `tool-sandbox.ts` 的 pending 分支产出的正是这个形状：`isError: true` +
+    // `pendingPermissionRequestId`。旧判据把 `isError` 当终止信号，于是所有等待中
+    // 的工具卡在刷新后都显示「失败」且丢掉 requestId（内联审批按钮因此挂不出来）。
     const parts = partsFromOrderedAssistantContent('m1', [
       { type: 'tool_call', toolCallId: 'tool-1', toolName: 'write', input: {} },
       {
         type: 'tool_result',
         toolCallId: 'tool-1',
-        output: '失败',
+        output: '等待审批',
         isError: true,
         pendingPermissionRequestId: 'perm-1',
       },
     ]);
 
     const tool = parts[0] as ChatToolPart;
-    expect(tool.status).toBe('failed');
-    expect(tool.isError).toBe(true);
-    expect(tool.pendingPermissionRequestId).toBeUndefined();
+    expect(tool.status).toBe('paused');
+    expect(tool.isError).toBe(false);
+    expect(tool.pendingPermissionRequestId).toBe('perm-1');
   });
 
   it('孤儿 tool_result 不再丢失，按 wire 位置产出 tool part', () => {

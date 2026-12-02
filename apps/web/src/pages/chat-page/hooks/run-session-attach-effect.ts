@@ -8,6 +8,7 @@ import { evaluateAttachStormGuard } from '../../../components/conversation-runti
 import {
   resolveAttachEffectDisposition,
   shouldAttemptAttachToSession,
+  shouldReleaseStaleActiveStreamHint,
   shouldResetAttachAttempt,
 } from '../../../components/conversation-runtime/attach/attach-stream-eligibility.js';
 import {
@@ -37,12 +38,14 @@ import {
   createRoundAssistantRequestId,
   resolveNextAssistantRoundIndex,
 } from '../../../components/conversation-runtime/stream/round-request-id.js';
+import { resolveTrailingRequestBaseId } from '../../../components/conversation-runtime/messages/request-id.js';
 import type { RecoveredActiveAssistantStream } from '../../../components/conversation-runtime/stream/stream-recovery.js';
 import {
   hasGatewayAdvancedRound,
   resolveNextRoundIndex,
   shouldStartNewRound,
 } from '../../../components/conversation-runtime/stream/stream-round-boundary.js';
+import { collectCommittedToolCallIds } from '../../../components/conversation-runtime/stream/committed-tool-call-ids.js';
 import { mergeChatBackendUsageSnapshot } from '../../../components/conversation-runtime/stream/stream-usage.js';
 import type { ChatBackendUsageSnapshot } from '../../../components/conversation-runtime/stream/stream-usage.js';
 import {
@@ -66,6 +69,8 @@ import {
 } from '../../../hooks/gateway/useGatewayClient.js';
 import type { ChatSettingsModel } from '../../../utils/chat/chat-session-defaults.js';
 import { logger } from '../../../utils/log/logger.js';
+import { reconcileToolSettlement } from './tool-settlement-reconciliation.js';
+import { hasRenderableRoundContent } from './final-round-confirmation.js';
 import { resolveStreamTerminalStatus } from '../state/resolve-stream-terminal-status.js';
 import { replyPermissionRequest } from '../../../utils/permission/permission-reply.js';
 import {
@@ -308,13 +313,17 @@ export function runSessionAttachEffect(deps: SessionAttachDeps): (() => void) | 
    * 只清属于本会话的快照：client 是组件级单例，别的会话的现场不能碰。
    */
   const releaseStaleActiveStreamHint = () => {
-    if (activeGatewayStreamSessionId === null) {
-      return;
-    }
-    if (activeGatewayStreamSessionId !== currentSessionId) {
-      return;
-    }
-    if (sessionStateStatus !== 'idle' || recoveryActiveStream !== null) {
+    if (
+      !shouldReleaseStaleActiveStreamHint({
+        activeGatewayStreamSessionId,
+        currentSessionId,
+        recoveryActiveStreamPresent: attachEligibility.recoveryActiveStreamPresent,
+        sessionStateStatus,
+        // 本端正在流式时快照就是精确停止的唯一句柄，绝不能当成「陈旧提示」清掉
+        // （判据与理由见 `shouldReleaseStaleActiveStreamHint` 的注释）。
+        streaming: attachEligibility.streaming,
+      })
+    ) {
       return;
     }
     if (client.getActiveStreamSessionId() !== currentSessionId) {
@@ -504,6 +513,46 @@ export function runSessionAttachEffect(deps: SessionAttachDeps): (() => void) | 
   let lastCompletedRoundIndex: number | null = initialUsage?.round ?? null;
   let currentRoundIndex = (lastCompletedRoundIndex ?? 0) + 1;
   /**
+   * 提交轮次消息时用来构造/反推身份的 base 请求 id。
+   *
+   * `attachStreamClientRequestId` 来自 `getActiveStreamClientRequestId()`，只在**该
+   * 请求已登记进网关活跃流表**时才有值。暂停（等审批 / 等回答）会清掉 runtime
+   * thread，用户隔一会儿提交后 attach 往往先于活跃流登记到达 —— 此时它是 null。
+   *
+   * 旧实现在这里直接 `return fallbackRound`，而 `fallbackRound` 来自
+   * `lastCompletedRoundIndex`，后者同样取自本次 `/recovery` 的 `usage.round`；暂停
+   * 之后那份 usage 经常是 null ⇒ fallback 落到 1。于是本地把续跑轮提交成
+   * `<req>:assistant:1`，网关却从库里反推出 `<req>:assistant:3`（`deriveResumeRound`）。
+   * 两侧 `clientRequestId` 字面不等，而快照对账的三道判据
+   * （`canAdoptSnapshotRound` / `compareSnapshotMessages` /
+   * `deduplicateOverlappingMessages` 的 `hasConflictingRequest`）都把「字面不等」
+   * 当成「不同轮次」，于是同一段回复被渲染成两条气泡。
+   *
+   * 兜底依据：**续跑复用同一个 base 请求 id**（网关 `resumeAnsweredQuestionRequest`
+   * / `resumeApprovedPermissionRequest` 用的都是挂起时捕获的那一个），因此从本地
+   * 历史尾部还原 base 再交给 `resolveNextAssistantRoundIndex` 反推，与网关
+   * `deriveResumeRound` 同语义。尾部扫描的**护栏**（遇到 user 就放弃，避免把旧请求
+   * 的轮次号套到新请求上）在 `resolveTrailingRequestBaseId` 里，见该函数注释。
+   *
+   * ## 为什么不用「尾部 user 消息的 clientRequestId」
+   *
+   * 那个 id 看着更直接，但它只在「用户刚发出新消息、本端正在跑的就是那一条」时
+   * 才是当前请求。审批 / 提问续跑恰恰相反：用户可能先在等待期间发了新消息，随后
+   * 才点批准 —— 此时尾部是那条新消息，而 attach 的流属于**旧**请求。用尾部的 id
+   * 会把新请求的轮次号套到旧请求的提交上，比「推不出、退回 fallback」更糟。两者
+   * 无法从本地状态区分，因此这里选择**不猜**。
+   *
+   * ## 彻底解法（评估后不实施）
+   *
+   * 由服务端在 `questions/reply` / `permissions/reply` 的响应里回传它即将使用的
+   * `resumeRound`（网关 `deriveResumeRound` 本来就算过一次），客户端直接采用即可
+   * 消除全部推断。但那要改前后端契约并同步 web / team / mobile 三个消费方，而它
+   * 能多覆盖的只有「本地一条历史都没有却已弹出交互面板」这个近乎不存在的窗口
+   * （交互面板自身的 pending 数据同样来自 recovery），成本明显高于收益，暂不实施。
+   */
+  const resolveAttachBaseRequestId = (): string | null =>
+    attachStreamClientRequestId ?? resolveTrailingRequestBaseId(messagesRef.current) ?? null;
+  /**
    * 提交本轮时实际使用的轮次号。
    *
    * 不能只信 `currentRoundIndex`：AskUserQuestion / 审批暂停会把 runtime thread
@@ -515,14 +564,13 @@ export function runSessionAttachEffect(deps: SessionAttachDeps): (() => void) | 
    * 因此提交时再从已落库消息里反推一次（与网关 `deriveResumeRound` 同一语义），
    * 取两者较大值：既不重复历史轮次，也不回退已推进的本地轮次。
    */
-  const resolveCommitRoundIndex = (): number => {
+  const resolveCommitRoundIndex = (baseRequestId: string | null): number => {
     const fallbackRound = Math.max((lastCompletedRoundIndex ?? 0) + 1, currentRoundIndex);
-    const requestId = attachStreamClientRequestId;
-    if (!requestId) {
+    if (!baseRequestId) {
       return fallbackRound;
     }
     return resolveNextAssistantRoundIndex({
-      clientRequestId: requestId,
+      clientRequestId: baseRequestId,
       fallbackRound,
       messages: messagesRef.current,
     });
@@ -580,10 +628,55 @@ export function runSessionAttachEffect(deps: SessionAttachDeps): (() => void) | 
     summary?.modelId ?? latestUpstreamRoute?.modelId ?? requestModelLabel;
   const resolveRoundProviderId = (summary?: UpstreamStreamSummary | null): string | undefined =>
     summary?.providerId ?? latestUpstreamRoute?.providerId ?? requestProviderId;
-  const toolCallIds = new Set<string>();
   const liveToolCalls = new Map<string, LiveToolCallState>();
+  /**
+   * 已随某轮提交进 messages 的 `toolCallId`（**同步真相**）。
+   *
+   * 与 `run-send-message.ts` 的同名 Set 同义：attach / 重连期间重放的历史事件里，
+   * 已提交轮次的 `tool_result` 不得在当前 segments 插占位段，否则会多出一条只有
+   * 工具卡、服务端并不存在的幽灵消息。
+   */
+  const committedToolCallIds = new Set<string>();
   let attachStreamTerminalized = false;
   let toolPanelRevealed = false;
+  /**
+   * 收尾对账的唯一入口（attach 侧）。
+   *
+   * attach 是**审批续跑唯一的事件通道**（续跑走 `publishSessionRunEvent`，没有 WS/SSE），
+   * 所以这里也是「续跑那批工具卡能不能结算」的最后一道机会。旧实现在收尾时只做一次
+   * `setTimeout(800)` 快照，错过之后就再没有对账路径（`/recovery` 的周期轮询只在会话
+   * running 时跑），卡片永久停在运行中、只能整页刷新 —— 见
+   * `tool-settlement-reconciliation.ts` 的成因说明。
+   *
+   * 三档行为：
+   * - 拿得到请求 id → `reconcileToolSettlement`（首档 800ms，与旧行为同值，正常不多发请求）；
+   * - 拿不到 → 仍保留那次一次性快照：它同时负责用量 / 子会话 / 右栏刷新，不能因为
+   *   「无法对账」就把这次刷新一起省掉；
+   * - 归属已换（切走会话 / 视图 epoch 变化）→ 由 `isCurrentSessionRequest` 在每档前挡掉。
+   */
+  const scheduleAttachSettlementReconcile = () => {
+    const requestId = attachStreamClientRequestId;
+    if (!requestId) {
+      window.setTimeout(() => {
+        void loadCurrentSessionSnapshot(sid, {
+          expectedSessionViewEpoch: attachSessionViewEpoch,
+          messageLimit: INITIAL_TURN_LIMIT,
+        }).catch(() => undefined);
+      }, 800);
+      return;
+    }
+    void reconcileToolSettlement({
+      clientRequestId: requestId,
+      isStillCurrent: () =>
+        isCurrentSessionRequest(sid, attachSessionViewEpoch) && !streamingRef.current,
+      loadSnapshot: (onSnapshot) =>
+        loadCurrentSessionSnapshot(sid, {
+          expectedSessionViewEpoch: attachSessionViewEpoch,
+          messageLimit: INITIAL_TURN_LIMIT,
+          onSnapshot,
+        }),
+    });
+  };
   const buildAttachToolCalls = (): AssistantTraceToolCall[] =>
     buildAssistantTraceToolCalls({ resolveAssistantCapabilityKind, toolCalls: liveToolCalls });
   const buildAttachTraceMessage = (
@@ -613,7 +706,10 @@ export function runSessionAttachEffect(deps: SessionAttachDeps): (() => void) | 
     // Cancel pending RAF before resetting thinking buffers below.
     cancelThinkingFlush();
     cancelSegmentsFlush();
-    const commitRoundIndex = resolveCommitRoundIndex();
+    // base 只算一次：轮次号与提交身份必须来自同一个请求，否则会出现
+    // 「轮次号按 A 请求反推、身份按 B 请求写入」的撕裂。
+    const commitBaseRequestId = resolveAttachBaseRequestId();
+    const commitRoundIndex = resolveCommitRoundIndex(commitBaseRequestId);
     const committed = commitStreamingRound({
       accumulated,
       accumulatedSegments,
@@ -621,8 +717,8 @@ export function runSessionAttachEffect(deps: SessionAttachDeps): (() => void) | 
       accumulatedThinkingBlocks,
       buildTraceMessage: (messageId, textContent) =>
         buildAttachTraceMessage(messageId, textContent, 'completed'),
-      clientRequestId: attachStreamClientRequestId
-        ? createRoundAssistantRequestId(attachStreamClientRequestId, commitRoundIndex)
+      clientRequestId: commitBaseRequestId
+        ? createRoundAssistantRequestId(commitBaseRequestId, commitRoundIndex)
         : undefined,
       currentAssistantStreamMessageIdRef,
       currentRoundStartedAt,
@@ -646,6 +742,10 @@ export function runSessionAttachEffect(deps: SessionAttachDeps): (() => void) | 
       timestamp,
     });
     if (!committed) return null;
+    // 该轮的工具 id 从此属于「已提交」（必须在 `liveToolCalls.clear()` 之前取）。
+    for (const toolCallId of liveToolCalls.keys()) {
+      committedToolCallIds.add(toolCallId);
+    }
     accumulated = committed.accumulated;
     accumulatedThinking = committed.accumulatedThinking;
     accumulatedThinkingBlocks = committed.accumulatedThinkingBlocks;
@@ -768,13 +868,26 @@ export function runSessionAttachEffect(deps: SessionAttachDeps): (() => void) | 
       return;
     }
     attachStateInitialized = true;
+    /**
+     * **必须预填「已提交」集合**：attach 会重放 `session_run_events` 里的历史事件，
+     * 已落库轮次的 `tool_result` 会被**再发一次**。若从空集开始，这些重放的结果
+     * 在当前 segments（已被 recovery 快照重置）里匹配不到，就会插一个占位段并
+     * 提交成一条服务端并不存在的消息 —— 位置落在终轮总结之后，刷新即消失。
+     *
+     * 放在这里（而不是 effect 顶层）是因为本 effect 会被 token delta 高频重跑，
+     * 顶层预填会把 messages 的 parts 反复遍历一遍。
+     */
+    // `RefObject<ChatMessage[]>` 的 `current` 允许为 null（组件初始化 / 未加载完成），
+    // 必须兜住：否则 attach 第一个事件就会在这里抛 TypeError。
+    for (const toolCallId of collectCommittedToolCallIds(messagesRef.current ?? [])) {
+      committedToolCallIds.add(toolCallId);
+    }
     currentAssistantStreamMessageIdRef.current =
       recoveredStreamSnapshot?.messageId ?? makeOrderedMessageId();
     for (const [index, recoveredToolCall] of (recoveredStreamSnapshot?.toolCalls ?? []).entries()) {
       const recoveredToolCallId =
         recoveredToolCall.toolCallId ??
         `${currentAssistantStreamMessageIdRef.current ?? 'recovered-stream'}:tool:${index}`;
-      toolCallIds.add(recoveredToolCallId);
 
       let recoveredInputText = '';
       try {
@@ -851,569 +964,594 @@ export function runSessionAttachEffect(deps: SessionAttachDeps): (() => void) | 
   };
 
   void client
-    .attachToActiveStream(sid, {
-      onEvent: (event) => {
-        if (!isCurrentSessionRequest(sid, attachSessionViewEpoch)) {
-          return;
-        }
-        noteAttachActivity();
-        ensureAttachStateInitialized();
+    .attachToActiveStream(
+      sid,
+      {
+        onEvent: (event) => {
+          if (!isCurrentSessionRequest(sid, attachSessionViewEpoch)) {
+            return;
+          }
+          noteAttachActivity();
+          ensureAttachStateInitialized();
 
-        if (event.type === 'user_message') {
-          // 与 `run-send-message.ts` 同一口径：attach 期间网关也可能插入 steering
-          // 消息（回合仍在跑，只是本端重连上来了）。不处理就既不渲染气泡、
-          // 也不摘本地队列条目。
-          applyStreamUserMessage({ event, sessionId: sid, setMessages });
-          return;
-        }
+          if (event.type === 'user_message') {
+            // 与 `run-send-message.ts` 同一口径：attach 期间网关也可能插入 steering
+            // 消息（回合仍在跑，只是本端重连上来了）。不处理就既不渲染气泡、
+            // 也不摘本地队列条目。
+            applyStreamUserMessage({ event, sessionId: sid, setMessages });
+            return;
+          }
 
-        if (event.type === 'upstream_route') {
-          latestUpstreamRoute = {
-            modelId: event.modelId,
-            ...(event.providerId ? { providerId: event.providerId } : {}),
-          };
-        }
-
-        if ((event.type === 'done' || event.type === 'error') && event.upstreamSummary) {
-          latestRoundUpstreamSummary = event.upstreamSummary;
-          const nextRouteModelId = event.upstreamSummary.modelId ?? latestUpstreamRoute?.modelId;
-          const nextRouteProviderId =
-            event.upstreamSummary.providerId ?? latestUpstreamRoute?.providerId;
-          if (nextRouteModelId) {
+          if (event.type === 'upstream_route') {
             latestUpstreamRoute = {
-              modelId: nextRouteModelId,
-              ...(nextRouteProviderId ? { providerId: nextRouteProviderId } : {}),
+              modelId: event.modelId,
+              ...(event.providerId ? { providerId: event.providerId } : {}),
             };
           }
-          setLatestUpstreamSummary(event.upstreamSummary);
-        }
 
-        if (
-          event.type === 'tool_call_delta' ||
-          event.type === 'tool_result' ||
-          event.type === 'tool_progress'
-        ) {
-          toolCallIds.add(event.toolCallId);
-        }
-
-        if (event.type === 'tool_call_delta') {
-          // Mirror the main stream handler: capture first-token latency on
-          // the first tool_call_delta when no text has arrived yet, so
-          // attach replays of reasoning-heavy rounds also show "首 token X"
-          // instead of "首 token --".
-          if (firstTokenObservedAt === null) {
-            firstTokenObservedAt = event.occurredAt ?? Date.now();
-            setActiveStreamFirstTokenLatencyMs(firstTokenObservedAt - requestStartedAt);
+          if ((event.type === 'done' || event.type === 'error') && event.upstreamSummary) {
+            latestRoundUpstreamSummary = event.upstreamSummary;
+            const nextRouteModelId = event.upstreamSummary.modelId ?? latestUpstreamRoute?.modelId;
+            const nextRouteProviderId =
+              event.upstreamSummary.providerId ?? latestUpstreamRoute?.providerId;
+            if (nextRouteModelId) {
+              latestUpstreamRoute = {
+                modelId: nextRouteModelId,
+                ...(nextRouteProviderId ? { providerId: nextRouteProviderId } : {}),
+              };
+            }
+            setLatestUpstreamSummary(event.upstreamSummary);
           }
-          // 与主链路一致：新一轮可能以裸工具调用开头，只用网关轮次信号切轮。
-          closeRoundIfGatewayAdvanced({ gatewayOnly: true });
-          const previous = liveToolCalls.get(event.toolCallId);
-          const nextInputText = `${previous?.inputText ?? ''}${event.inputDelta}`;
-          liveToolCalls.set(event.toolCallId, {
-            createdAt: previous?.createdAt ?? event.occurredAt ?? Date.now(),
-            inputText: nextInputText,
-            output: previous?.output,
-            isError: previous?.isError,
-            resumedAfterApproval: previous?.resumedAfterApproval,
-            toolCallId: event.toolCallId,
-            status: 'streaming',
-            toolName: event.toolName,
-          });
-          // Mirror into the attach segment list so re-rendered messages
-          // preserve the gateway's wire ordering. First delta opens a new
-          // tool segment at the current end; later deltas update its input.
-          accumulatedSegments = upsertStreamingToolSegment(accumulatedSegments, {
-            toolCallId: event.toolCallId,
-            toolName: event.toolName,
-            input: parseToolCallInputText(nextInputText),
-            status: 'running',
-            kind: resolveAssistantCapabilityKind(event.toolName) as
-              'agent' | 'mcp' | 'skill' | 'tool' | undefined,
-          });
-          scheduleSegmentsFlush();
-        }
 
-        if (event.type === 'tool_progress') {
-          applyStreamToolProgress({ event, liveToolCalls });
-          // 断线重连 / 附着到活跃流时同样要把实时进度镜像到渲染分段，
-          // 否则重连后只会看到“运行中”而没有输出。
-          accumulatedSegments = applyToolProgressToStreamingSegment(accumulatedSegments, event);
-          scheduleSegmentsFlush();
-        }
-
-        if (event.type === 'tool_result') {
-          const hasPendingPermission = hasActivePendingPermissionRequest(event);
-          const { accumulatedSegments: nextSegments, rawPendingPermissionRequestId } =
-            applyStreamToolResult({
-              accumulatedSegments,
-              event,
-              hasPendingPermission,
-              liveToolCalls,
+          if (event.type === 'tool_call_delta') {
+            // Mirror the main stream handler: capture first-token latency on
+            // the first tool_call_delta when no text has arrived yet, so
+            // attach replays of reasoning-heavy rounds also show "首 token X"
+            // instead of "首 token --".
+            if (firstTokenObservedAt === null) {
+              firstTokenObservedAt = event.occurredAt ?? Date.now();
+              setActiveStreamFirstTokenLatencyMs(firstTokenObservedAt - requestStartedAt);
+            }
+            // 与主链路一致：新一轮可能以裸工具调用开头，只用网关轮次信号切轮。
+            closeRoundIfGatewayAdvanced({ gatewayOnly: true });
+            const previous = liveToolCalls.get(event.toolCallId);
+            const nextInputText = `${previous?.inputText ?? ''}${event.inputDelta}`;
+            liveToolCalls.set(event.toolCallId, {
+              createdAt: previous?.createdAt ?? event.occurredAt ?? Date.now(),
+              inputText: nextInputText,
+              output: previous?.output,
+              isError: previous?.isError,
+              resumedAfterApproval: previous?.resumedAfterApproval,
+              toolCallId: event.toolCallId,
+              status: 'streaming',
+              toolName: event.toolName,
             });
-          accumulatedSegments = nextSegments;
-          scheduleSegmentsFlush();
-          setMessages((previousMessages) => {
-            const nextMessages = applyToolResultToLocalAssistantMessages(previousMessages, event);
-            return typeof rawPendingPermissionRequestId === 'string' &&
+            // Mirror into the attach segment list so re-rendered messages
+            // preserve the gateway's wire ordering. First delta opens a new
+            // tool segment at the current end; later deltas update its input.
+            accumulatedSegments = upsertStreamingToolSegment(accumulatedSegments, {
+              toolCallId: event.toolCallId,
+              toolName: event.toolName,
+              input: parseToolCallInputText(nextInputText),
+              status: 'running',
+              kind: resolveAssistantCapabilityKind(event.toolName) as
+                'agent' | 'mcp' | 'skill' | 'tool' | undefined,
+            });
+            scheduleSegmentsFlush();
+          }
+
+          if (event.type === 'tool_progress') {
+            applyStreamToolProgress({ event, liveToolCalls });
+            // 断线重连 / 附着到活跃流时同样要把实时进度镜像到渲染分段，
+            // 否则重连后只会看到“运行中”而没有输出。
+            accumulatedSegments = applyToolProgressToStreamingSegment(accumulatedSegments, event);
+            scheduleSegmentsFlush();
+          }
+
+          if (event.type === 'tool_result') {
+            const hasPendingPermission = hasActivePendingPermissionRequest(event);
+            const { accumulatedSegments: nextSegments, rawPendingPermissionRequestId } =
+              applyStreamToolResult({
+                accumulatedSegments,
+                committedToolCallIds,
+                event,
+                hasPendingPermission,
+                liveToolCalls,
+              });
+            accumulatedSegments = nextSegments;
+            scheduleSegmentsFlush();
+            setMessages((previousMessages) => {
+              const nextMessages = applyToolResultToLocalAssistantMessages(previousMessages, event);
+              return typeof rawPendingPermissionRequestId === 'string' &&
+                rawPendingPermissionRequestId.length > 0 &&
+                !hasPendingPermission
+                ? dismissPermissionEventMessage(nextMessages, rawPendingPermissionRequestId)
+                : nextMessages;
+            });
+            if (
+              typeof rawPendingPermissionRequestId === 'string' &&
               rawPendingPermissionRequestId.length > 0 &&
               !hasPendingPermission
-              ? dismissPermissionEventMessage(nextMessages, rawPendingPermissionRequestId)
-              : nextMessages;
-          });
-          if (
-            typeof rawPendingPermissionRequestId === 'string' &&
-            rawPendingPermissionRequestId.length > 0 &&
-            !hasPendingPermission
-          ) {
-            setPendingPermissions((previousPermissions) =>
-              previousPermissions.filter(
-                (permission) => permission.requestId !== rawPendingPermissionRequestId,
-              ),
+            ) {
+              setPendingPermissions((previousPermissions) =>
+                previousPermissions.filter(
+                  (permission) => permission.requestId !== rawPendingPermissionRequestId,
+                ),
+              );
+            }
+          }
+
+          if (event.type === 'usage') {
+            // 与主链路一致：记录网关回报的已完成轮次，边界在下一轮内容到达时应用。
+            lastCompletedRoundIndex = Math.max(lastCompletedRoundIndex ?? 0, event.round);
+            // `accumulatedUsage` 是恢复快照的重建材料（语义偏历史），刻意不带到达时刻；
+            // 下面这份是本端 UI 状态，必须带——否则 attach 期间的上下文仪表会一直
+            // 冻结在上一轮（`resolveContextInflightTokens` 拿不到时刻就返回 0）。
+            accumulatedUsage = mergeChatBackendUsageSnapshot(accumulatedUsage, event);
+            // 时刻在 updater 外部取：updater 由 React 在渲染阶段执行，可能被推迟，
+            // 拿它当「到达时刻」会把 `receivedAt` 推后，跨过下一个轮边界后连后一轮
+            // 的增量也会被判成「已上报」。
+            const receivedAt = Date.now();
+            setReportedStreamUsage((previous) =>
+              mergeChatBackendUsageSnapshot(previous, event, receivedAt),
             );
           }
-        }
 
-        if (event.type === 'usage') {
-          // 与主链路一致：记录网关回报的已完成轮次，边界在下一轮内容到达时应用。
-          lastCompletedRoundIndex = Math.max(lastCompletedRoundIndex ?? 0, event.round);
-          accumulatedUsage = mergeChatBackendUsageSnapshot(accumulatedUsage, event);
-          setReportedStreamUsage((previous) => mergeChatBackendUsageSnapshot(previous, event));
-        }
-
-        if (
-          event.type === 'terminal_started' ||
-          event.type === 'terminal_output' ||
-          event.type === 'terminal_exited'
-        ) {
-          sessionTerminals.applyRunEvent(event);
-
-          // Auto-detect dev-server URLs from terminal output (attach path)
           if (
-            (event.type === 'terminal_output' || event.type === 'terminal_started') &&
-            !devServerDetectedTerminalIdsRef.current.has(
-              (event as { terminalId: string }).terminalId,
-            )
+            event.type === 'terminal_started' ||
+            event.type === 'terminal_output' ||
+            event.type === 'terminal_exited'
           ) {
-            const terminalEvent =
-              event.type === 'terminal_output'
-                ? {
-                    type: 'terminal_output' as const,
-                    outputTail: (event as { outputTail: string }).outputTail,
-                    terminalId: (event as { terminalId: string }).terminalId,
-                  }
-                : {
-                    type: 'terminal_started' as const,
-                    command: (event as { command: string }).command,
-                    terminalId: (event as { terminalId: string }).terminalId,
-                  };
-            const detected = detectTerminalDevServer({
-              detectedTerminalIds: devServerDetectedTerminalIdsRef.current,
-              event: terminalEvent,
-            });
-            if (detected.shouldMarkTerminalHandled) {
-              devServerDetectedTerminalIdsRef.current.add(terminalEvent.terminalId);
-            }
-            if (detected.detectedUrl) {
-              openBrowserPreview(detected.detectedUrl, 'currentTab');
+            sessionTerminals.applyRunEvent(event);
+
+            // Auto-detect dev-server URLs from terminal output (attach path)
+            if (
+              (event.type === 'terminal_output' || event.type === 'terminal_started') &&
+              !devServerDetectedTerminalIdsRef.current.has(
+                (event as { terminalId: string }).terminalId,
+              )
+            ) {
+              const terminalEvent =
+                event.type === 'terminal_output'
+                  ? {
+                      type: 'terminal_output' as const,
+                      outputTail: (event as { outputTail: string }).outputTail,
+                      terminalId: (event as { terminalId: string }).terminalId,
+                    }
+                  : {
+                      type: 'terminal_started' as const,
+                      command: (event as { command: string }).command,
+                      terminalId: (event as { terminalId: string }).terminalId,
+                    };
+              const detected = detectTerminalDevServer({
+                detectedTerminalIds: devServerDetectedTerminalIdsRef.current,
+                event: terminalEvent,
+              });
+              if (detected.shouldMarkTerminalHandled) {
+                devServerDetectedTerminalIdsRef.current.add(terminalEvent.terminalId);
+              }
+              if (detected.detectedUrl) {
+                openBrowserPreview(detected.detectedUrl, 'currentTab');
+              }
             }
           }
-        }
 
-        if (event.type === 'session_child') {
-          setChildSessions((previous) => applySessionChildRuntimeEvent(previous, event));
-        }
+          if (event.type === 'session_child') {
+            setChildSessions((previous) => applySessionChildRuntimeEvent(previous, event));
+          }
 
-        if (event.type === 'task_update') {
-          setSessionTasks((previous) => applyTaskUpdateRuntimeEvent(previous, event));
-        }
+          if (event.type === 'task_update') {
+            setSessionTasks((previous) => applyTaskUpdateRuntimeEvent(previous, event));
+          }
 
-        if (
-          event.type === 'permission_asked' ||
-          event.type === 'permission_replied' ||
-          event.type === 'question_asked' ||
-          event.type === 'question_replied'
-        ) {
-          const handledPendingInteraction = handlePendingInteractionEvent({
-            event,
-            gatewayUrl,
-            isAutoAcceptEnabled,
-            onPermissionAsked: (permissionEvent) => {
-              setSessionStateStatus('paused');
-              setMessages((previous) => upsertPermissionEventMessage(previous, permissionEvent));
-              setPendingPermissions((previous) => {
-                return dedupePendingPermissionRequests([
-                  createPendingPermissionRequestSnapshot(permissionEvent, sid),
-                  ...previous,
-                ]);
-              });
-            },
-            onPermissionAskedAutoReplyFallback: (permissionEvent) => {
-              setSessionStateStatus('paused');
-              setMessages((previous) => upsertPermissionEventMessage(previous, permissionEvent));
-            },
-            onPermissionReplied: (permissionEvent) => {
-              if (permissionEvent.decision !== 'reject') {
-                setSessionStateStatus('running');
-              }
-              setMessages((previous) =>
-                dismissPermissionEventMessage(
-                  applyPermissionDecisionToLocalAssistantMessages(
+          if (
+            event.type === 'permission_asked' ||
+            event.type === 'permission_replied' ||
+            event.type === 'question_asked' ||
+            event.type === 'question_replied'
+          ) {
+            const handledPendingInteraction = handlePendingInteractionEvent({
+              event,
+              gatewayUrl,
+              isAutoAcceptEnabled,
+              onPermissionAsked: (permissionEvent) => {
+                setSessionStateStatus('paused');
+                setMessages((previous) => upsertPermissionEventMessage(previous, permissionEvent));
+                setPendingPermissions((previous) => {
+                  return dedupePendingPermissionRequests([
+                    createPendingPermissionRequestSnapshot(permissionEvent, sid),
+                    ...previous,
+                  ]);
+                });
+              },
+              onPermissionAskedAutoReplyFallback: (permissionEvent) => {
+                setSessionStateStatus('paused');
+                setMessages((previous) => upsertPermissionEventMessage(previous, permissionEvent));
+              },
+              onPermissionReplied: (permissionEvent) => {
+                if (permissionEvent.decision !== 'reject') {
+                  setSessionStateStatus('running');
+                }
+                setMessages((previous) =>
+                  dismissPermissionEventMessage(
+                    applyPermissionDecisionToLocalAssistantMessages(
+                      previous,
+                      permissionEvent.requestId,
+                      permissionEvent.decision,
+                      permissionEvent.feedback,
+                    ),
+                    permissionEvent.requestId,
+                  ),
+                );
+                setPendingPermissions((previous) =>
+                  previous.filter(
+                    (permission) => permission.requestId !== permissionEvent.requestId,
+                  ),
+                );
+                setRightPanelState((previous) =>
+                  clearResolvedPendingPermissionToolCalls(
                     previous,
                     permissionEvent.requestId,
                     permissionEvent.decision,
-                    permissionEvent.feedback,
                   ),
-                  permissionEvent.requestId,
-                ),
-              );
-              setPendingPermissions((previous) =>
-                previous.filter((permission) => permission.requestId !== permissionEvent.requestId),
-              );
-              setRightPanelState((previous) =>
-                clearResolvedPendingPermissionToolCalls(
-                  previous,
-                  permissionEvent.requestId,
-                  permissionEvent.decision,
-                ),
-              );
-            },
-            onQuestionAsked: (questionEvent) => {
-              // 不能调 `resetStreamState()`：它会清空正在输出的内容、并把
-              // `recoveryActiveStream` / 助手消息 id 一并抹掉——回答后重启的输出
-              // 因此接不回来（表现为「提问一出现就断流」），同一轮还会被拆成两条消息。
-              //
-              // 但**必须把这一轮落成历史消息**：暂停后网关不再续写这一轮（续跑是
-              // 下一轮），而 `recoverActiveAssistantStream` 在 `paused &&
-              // !hasActiveStream` 时返回 null——气泡一旦消失，正文与工具卡就整段
-              // 没了，只能等下一拍快照带回来（用户看到的就是「提交回答后正文消失，
-              // 几秒后才恢复」）。
-              const committedQuestionRound = closeCurrentAttachRoundIntoMessage(Date.now());
-              if (committedQuestionRound !== null) {
-                currentRoundIndex = resolveNextRoundIndex({
-                  currentRoundIndex: committedQuestionRound,
-                  lastCompletedRound: lastCompletedRoundIndex,
-                });
-              }
-              setSessionStateStatus('paused');
-              void loadPendingQuestionForSession(sid, questionEvent.requestId);
-            },
-            onQuestionReplied: (questionEvent) => {
-              setSessionStateStatus(questionEvent.status === 'answered' ? 'running' : 'idle');
-              setPendingQuestions((previous) =>
-                previous.filter((q) => q.requestId !== questionEvent.requestId),
-              );
-            },
-            pausedForPermission,
-            pausedForQuestion,
-            refreshCurrentSession: () => requestCurrentSessionRefresh(sid),
-            requestSessionListRefresh,
-            replyPermissionRequest,
-            sessionId: sid,
-            token,
-          });
-          pausedForPermission = handledPendingInteraction.pausedForPermission;
-          pausedForQuestion = handledPendingInteraction.pausedForQuestion;
-        }
-
-        setRightPanelState((prev) => {
-          if (
-            event.type === 'tool_call_delta' ||
-            event.type === 'tool_search' ||
-            event.type === 'done' ||
-            event.type === 'error'
-          ) {
-            return applyChatRightPanelChunk(prev, event);
+                );
+              },
+              onQuestionAsked: (questionEvent) => {
+                // 不能调 `resetStreamState()`：它会清空正在输出的内容、并把
+                // `recoveryActiveStream` / 助手消息 id 一并抹掉——回答后重启的输出
+                // 因此接不回来（表现为「提问一出现就断流」），同一轮还会被拆成两条消息。
+                //
+                // 但**必须把这一轮落成历史消息**：暂停后网关不再续写这一轮（续跑是
+                // 下一轮），而 `recoverActiveAssistantStream` 在 `paused &&
+                // !hasActiveStream` 时返回 null——气泡一旦消失，正文与工具卡就整段
+                // 没了，只能等下一拍快照带回来（用户看到的就是「提交回答后正文消失，
+                // 几秒后才恢复」）。
+                const committedQuestionRound = closeCurrentAttachRoundIntoMessage(Date.now());
+                if (committedQuestionRound !== null) {
+                  currentRoundIndex = resolveNextRoundIndex({
+                    currentRoundIndex: committedQuestionRound,
+                    lastCompletedRound: lastCompletedRoundIndex,
+                  });
+                }
+                setSessionStateStatus('paused');
+                void loadPendingQuestionForSession(sid, questionEvent.requestId);
+              },
+              onQuestionReplied: (questionEvent) => {
+                setSessionStateStatus(questionEvent.status === 'answered' ? 'running' : 'idle');
+                setPendingQuestions((previous) =>
+                  previous.filter((q) => q.requestId !== questionEvent.requestId),
+                );
+              },
+              pausedForPermission,
+              pausedForQuestion,
+              refreshCurrentSession: () => requestCurrentSessionRefresh(sid),
+              requestSessionListRefresh,
+              replyPermissionRequest,
+              sessionId: sid,
+              token,
+            });
+            pausedForPermission = handledPendingInteraction.pausedForPermission;
+            pausedForQuestion = handledPendingInteraction.pausedForQuestion;
           }
-          return applyChatRightPanelEvent(prev, event);
-        });
 
-        if (!isFollowingRef.current) {
-          setHasPendingFollowContent((previous) => previous || true);
-        }
+          setRightPanelState((prev) => {
+            if (
+              event.type === 'tool_call_delta' ||
+              event.type === 'tool_search' ||
+              event.type === 'done' ||
+              event.type === 'error'
+            ) {
+              return applyChatRightPanelChunk(prev, event);
+            }
+            return applyChatRightPanelEvent(prev, event);
+          });
 
-        if (
-          shouldShowRunEventInTranscript(event) &&
-          event.type !== 'audit_ref' &&
-          event.type !== 'permission_replied' &&
-          event.type !== 'question_replied'
-        ) {
-          appendAssistantEventMessages([event]);
-        }
-      },
-      onDelta: (delta) => {
-        if (!isCurrentSessionRequest(sid, attachSessionViewEpoch) || stoppingStreamRef.current) {
-          return;
-        }
-        noteAttachActivity();
-        ensureAttachStateInitialized();
-        if (firstTokenObservedAt === null) {
-          firstTokenObservedAt = Date.now();
-          setActiveStreamFirstTokenLatencyMs(firstTokenObservedAt - requestStartedAt);
-        }
-        // Mirror the main stream handler: the next round's content closes the
-        // round the gateway already finished.
-        closeRoundIfGatewayAdvanced();
-        accumulated += delta;
-        // Mirror into the ordered attach segment list so live re-attach
-        // renders preserve wire-arrival order. Coalesces consecutive text
-        // deltas with the trailing text segment when no other segment was
-        // recorded between them.
-        const messageId = currentAssistantStreamMessageIdRef.current ?? makeOrderedMessageId();
-        accumulatedSegments = appendStreamingTextDelta(accumulatedSegments, delta, messageId);
-        scheduleSegmentsFlush();
-        streamRevealTargetRef.current = accumulated;
-        streamRevealTargetCodePointsRef.current.push(...Array.from(delta));
-        const shouldRevealStructuredContentImmediately =
-          isImmediatelyRenderableStructuredContent(accumulated);
-        if (prefersReducedMotion || shouldRevealStructuredContentImmediately) {
-          streamRevealVisibleRef.current = accumulated;
-          streamRevealVisibleCodePointCountRef.current =
-            streamRevealTargetCodePointsRef.current.length;
-          streamRevealNextAllowedAtRef.current = 0;
-          setStreamBuffer(accumulated);
-        } else {
-          scheduleStreamReveal({ prefersReducedMotion });
-        }
-        if (!isFollowingRef.current) {
-          setHasPendingFollowContent((previous) => previous || true);
-        }
-      },
-      onThinkingDelta: (chunk) => {
-        if (!isCurrentSessionRequest(sid, attachSessionViewEpoch) || stoppingStreamRef.current) {
-          return;
-        }
-        noteAttachActivity();
-        ensureAttachStateInitialized();
-        // Mirror the main stream handler: reasoning chunks are real model
-        // output, so capturing first-token latency here keeps the assistant
-        // footer showing "首 token X" on attach replays of reasoning-heavy
-        // rounds instead of "首 token --".
-        if (firstTokenObservedAt === null) {
-          firstTokenObservedAt = Date.now();
-          setActiveStreamFirstTokenLatencyMs(firstTokenObservedAt - requestStartedAt);
-        }
-        const thinkingChunkKey = buildStreamingThinkingChunkDeliveryKey(chunk);
-        if (deliveredAttachThinkingChunkKeys.has(thinkingChunkKey)) return;
-        deliveredAttachThinkingChunkKeys.add(thinkingChunkKey);
-        closeRoundIfGatewayAdvanced();
-        accumulatedThinkingBlocks = appendStreamingThinkingChunk(accumulatedThinkingBlocks, chunk, {
-          forceNewBlock: accumulatedSegments[accumulatedSegments.length - 1]?.type !== 'reasoning',
-        });
-        accumulatedThinking = joinStreamingThinkingTexts(accumulatedThinkingBlocks);
-        const messageId = currentAssistantStreamMessageIdRef.current ?? makeOrderedMessageId();
-        accumulatedSegments = appendStreamingThinkingDelta(
-          accumulatedSegments,
-          reasoningSegmentMeta,
-          chunk,
-          messageId,
-        );
-        scheduleSegmentsFlush();
-        // RAF-batched: see comment in main stream handler.
-        scheduleThinkingFlush();
-      },
-      onThinkingEnd: (chunk) => {
-        if (!isCurrentSessionRequest(sid, attachSessionViewEpoch) || stoppingStreamRef.current) {
-          return;
-        }
-        ensureAttachStateInitialized();
-        accumulatedThinkingBlocks = markStreamingThinkingChunkEnded(
-          accumulatedThinkingBlocks,
-          chunk,
-        );
-        accumulatedSegments = markStreamingReasoningSegmentEnded(
-          accumulatedSegments,
-          reasoningSegmentMeta,
-          chunk,
-        );
-        scheduleSegmentsFlush();
-        scheduleThinkingFlush();
-      },
-      onToolCall: (chunk) => {
-        if (!isCurrentSessionRequest(sid, attachSessionViewEpoch)) {
-          return;
-        }
-        noteAttachActivity();
-        ensureAttachStateInitialized();
-        toolCallIds.add(chunk.toolCallId);
-        if (!toolPanelRevealed) {
-          toolPanelRevealed = true;
-          if (!rightOpenRef.current) setRightTab('tools');
-        }
-      },
-      onDone: (stopReason, streamAgentId, cancellation, upstreamSummary) => {
-        if (attachStreamTerminalized) {
-          return;
-        }
-        attachStreamTerminalized = true;
-        if (!isCurrentSessionRequest(sid, attachSessionViewEpoch)) {
-          requestSessionListRefresh();
-          return;
-        }
-        // `onQuestionAsked` 已把这一轮落成历史消息（并推进了轮次号），这里再走一遍
-        // 提交只会用**新铸的消息 id** 再落一条同内容的副本。Bail out。
-        // （注意：不能改成 `resetStreamState()` —— 它会抹掉 `recoveredStreamSnapshot`
-        // 与助手消息 id，回答后重启的输出就接不回来了。）
-        if (pausedForQuestion) {
-          streamingRef.current = false;
-          setStreaming(false);
-          requestSessionListRefresh();
-          return;
-        }
-        const resolvedUpstreamSummary = upstreamSummary ?? latestRoundUpstreamSummary;
-        if (resolvedUpstreamSummary) {
-          latestRoundUpstreamSummary = resolvedUpstreamSummary;
-          setLatestUpstreamSummary(resolvedUpstreamSummary);
-        }
-        ensureAttachStateInitialized();
-        const finishedAt = Date.now();
-        const resolvedStopReason = stopReason ?? 'end_turn';
-        const wasCancelled = String(resolvedStopReason) === 'cancelled';
-        const isPausedForPermission = resolvedStopReason === 'tool_permission';
-        const finalAccumulatedText = wasCancelled ? streamRevealVisibleRef.current : accumulated;
-        const traceFinalStatus = wasCancelled
-          ? 'cancelled'
-          : resolvedStopReason === 'error'
-            ? 'error'
-            : isPausedForPermission
-              ? 'paused'
+          if (!isFollowingRef.current) {
+            setHasPendingFollowContent((previous) => previous || true);
+          }
+
+          if (
+            shouldShowRunEventInTranscript(event) &&
+            event.type !== 'audit_ref' &&
+            event.type !== 'permission_replied' &&
+            event.type !== 'question_replied'
+          ) {
+            appendAssistantEventMessages([event]);
+          }
+        },
+        onDelta: (delta) => {
+          if (!isCurrentSessionRequest(sid, attachSessionViewEpoch) || stoppingStreamRef.current) {
+            return;
+          }
+          noteAttachActivity();
+          ensureAttachStateInitialized();
+          if (firstTokenObservedAt === null) {
+            firstTokenObservedAt = Date.now();
+            setActiveStreamFirstTokenLatencyMs(firstTokenObservedAt - requestStartedAt);
+          }
+          // Mirror the main stream handler: the next round's content closes the
+          // round the gateway already finished.
+          closeRoundIfGatewayAdvanced();
+          accumulated += delta;
+          // Mirror into the ordered attach segment list so live re-attach
+          // renders preserve wire-arrival order. Coalesces consecutive text
+          // deltas with the trailing text segment when no other segment was
+          // recorded between them.
+          const messageId = currentAssistantStreamMessageIdRef.current ?? makeOrderedMessageId();
+          accumulatedSegments = appendStreamingTextDelta(accumulatedSegments, delta, messageId);
+          scheduleSegmentsFlush();
+          streamRevealTargetRef.current = accumulated;
+          streamRevealTargetCodePointsRef.current.push(...Array.from(delta));
+          const shouldRevealStructuredContentImmediately =
+            isImmediatelyRenderableStructuredContent(accumulated);
+          if (prefersReducedMotion || shouldRevealStructuredContentImmediately) {
+            streamRevealVisibleRef.current = accumulated;
+            streamRevealVisibleCodePointCountRef.current =
+              streamRevealTargetCodePointsRef.current.length;
+            streamRevealNextAllowedAtRef.current = 0;
+            setStreamBuffer(accumulated);
+          } else {
+            scheduleStreamReveal({ prefersReducedMotion });
+          }
+          if (!isFollowingRef.current) {
+            setHasPendingFollowContent((previous) => previous || true);
+          }
+        },
+        onThinkingDelta: (chunk) => {
+          if (!isCurrentSessionRequest(sid, attachSessionViewEpoch) || stoppingStreamRef.current) {
+            return;
+          }
+          noteAttachActivity();
+          ensureAttachStateInitialized();
+          // Mirror the main stream handler: reasoning chunks are real model
+          // output, so capturing first-token latency here keeps the assistant
+          // footer showing "首 token X" on attach replays of reasoning-heavy
+          // rounds instead of "首 token --".
+          if (firstTokenObservedAt === null) {
+            firstTokenObservedAt = Date.now();
+            setActiveStreamFirstTokenLatencyMs(firstTokenObservedAt - requestStartedAt);
+          }
+          const thinkingChunkKey = buildStreamingThinkingChunkDeliveryKey(chunk);
+          if (deliveredAttachThinkingChunkKeys.has(thinkingChunkKey)) return;
+          deliveredAttachThinkingChunkKeys.add(thinkingChunkKey);
+          closeRoundIfGatewayAdvanced();
+          accumulatedThinkingBlocks = appendStreamingThinkingChunk(
+            accumulatedThinkingBlocks,
+            chunk,
+            {
+              forceNewBlock:
+                accumulatedSegments[accumulatedSegments.length - 1]?.type !== 'reasoning',
+            },
+          );
+          accumulatedThinking = joinStreamingThinkingTexts(accumulatedThinkingBlocks);
+          const messageId = currentAssistantStreamMessageIdRef.current ?? makeOrderedMessageId();
+          accumulatedSegments = appendStreamingThinkingDelta(
+            accumulatedSegments,
+            reasoningSegmentMeta,
+            chunk,
+            messageId,
+          );
+          scheduleSegmentsFlush();
+          // RAF-batched: see comment in main stream handler.
+          scheduleThinkingFlush();
+        },
+        onThinkingEnd: (chunk) => {
+          if (!isCurrentSessionRequest(sid, attachSessionViewEpoch) || stoppingStreamRef.current) {
+            return;
+          }
+          ensureAttachStateInitialized();
+          accumulatedThinkingBlocks = markStreamingThinkingChunkEnded(
+            accumulatedThinkingBlocks,
+            chunk,
+          );
+          accumulatedSegments = markStreamingReasoningSegmentEnded(
+            accumulatedSegments,
+            reasoningSegmentMeta,
+            chunk,
+          );
+          scheduleSegmentsFlush();
+          scheduleThinkingFlush();
+        },
+        onToolCall: (chunk) => {
+          if (!isCurrentSessionRequest(sid, attachSessionViewEpoch)) {
+            return;
+          }
+          noteAttachActivity();
+          ensureAttachStateInitialized();
+          if (!toolPanelRevealed) {
+            toolPanelRevealed = true;
+            if (!rightOpenRef.current) setRightTab('tools');
+          }
+        },
+        onDone: (stopReason, streamAgentId, cancellation, upstreamSummary) => {
+          if (attachStreamTerminalized) {
+            return;
+          }
+          attachStreamTerminalized = true;
+          if (!isCurrentSessionRequest(sid, attachSessionViewEpoch)) {
+            requestSessionListRefresh();
+            return;
+          }
+          // `onQuestionAsked` 已把这一轮落成历史消息（并推进了轮次号），这里再走一遍
+          // 提交只会用**新铸的消息 id** 再落一条同内容的副本。Bail out。
+          // （注意：不能改成 `resetStreamState()` —— 它会抹掉 `recoveredStreamSnapshot`
+          // 与助手消息 id，回答后重启的输出就接不回来了。）
+          if (pausedForQuestion) {
+            streamingRef.current = false;
+            setStreaming(false);
+            requestSessionListRefresh();
+            // 这一轮已由 `onQuestionAsked` 落库，但**同一回合里排在提问之前的工具**
+            // 可能还没结算（提问是轮次边界，工具结果不必都回来了）。只刷列表不拉
+            // 快照，那些卡就永久停在运行中 —— 而这条早退是唯一不给对账机会的出口。
+            scheduleAttachSettlementReconcile();
+            return;
+          }
+          const resolvedUpstreamSummary = upstreamSummary ?? latestRoundUpstreamSummary;
+          if (resolvedUpstreamSummary) {
+            latestRoundUpstreamSummary = resolvedUpstreamSummary;
+            setLatestUpstreamSummary(resolvedUpstreamSummary);
+          }
+          ensureAttachStateInitialized();
+          const finishedAt = Date.now();
+          const resolvedStopReason = stopReason ?? 'end_turn';
+          const wasCancelled = String(resolvedStopReason) === 'cancelled';
+          const isPausedForPermission = resolvedStopReason === 'tool_permission';
+          const finalAccumulatedText = wasCancelled ? streamRevealVisibleRef.current : accumulated;
+          const traceFinalStatus = wasCancelled
+            ? 'cancelled'
+            : resolvedStopReason === 'error'
+              ? 'error'
+              : isPausedForPermission
+                ? 'paused'
+                : 'completed';
+          const resolvedMessageModel = resolveRoundModelLabel(resolvedUpstreamSummary);
+          const resolvedMessageProviderId = resolveRoundProviderId(resolvedUpstreamSummary);
+          // 与 chat 主链路（`run-send-message.ts` 的 onDone）同口径：判空只能看**本轮**。
+          // 请求级 `toolCallIds` 只要本次请求跑过任何工具就恒为真，最后一轮内容已提交、
+          // 缓冲已清空时它仍为真，于是 `finalizeStreamMessage`（本身无判空）会用空内容
+          // append 一条零高度空壳消息，占住「最新消息」位置。
+          const hasRenderableAssistantReply = hasRenderableRoundContent({
+            accumulatedSegments: accumulatedSegments.length,
+            accumulatedText: finalAccumulatedText,
+            accumulatedThinking,
+            liveToolCallCount: liveToolCalls.size,
+          });
+          const messageStatus: 'completed' | 'error' | 'cancelled' = wasCancelled
+            ? 'cancelled'
+            : resolvedStopReason === 'error'
+              ? 'error'
               : 'completed';
-        const resolvedMessageModel = resolveRoundModelLabel(resolvedUpstreamSummary);
-        const resolvedMessageProviderId = resolveRoundProviderId(resolvedUpstreamSummary);
-        const hasRenderableAssistantReply =
-          finalAccumulatedText.trim().length > 0 ||
-          accumulatedThinking.trim().length > 0 ||
-          toolCallIds.size > 0;
-        const messageStatus: 'completed' | 'error' | 'cancelled' = wasCancelled
-          ? 'cancelled'
-          : resolvedStopReason === 'error'
-            ? 'error'
-            : 'completed';
-        if (hasRenderableAssistantReply || !wasCancelled) {
-          const attachMsgId = currentAssistantStreamMessageIdRef.current ?? makeOrderedMessageId();
-          const finalized = finalizeStreamMessage({
-            accumulatedSegments,
-            accumulatedThinking,
-            agentId: streamAgentId || requestAgentId,
-            buildTraceMessage: (messageId, textContent) =>
-              buildAttachTraceMessage(messageId, textContent, traceFinalStatus),
-            clientRequestId: attachStreamClientRequestId ?? undefined,
-            contentText: finalAccumulatedText,
-            createdAt: finishedAt,
-            currentRoundStartedAt,
-            firstTokenLatencyAttached,
-            firstTokenObservedAt,
-            messageId: attachMsgId,
-            model: resolvedMessageModel,
-            providerId: resolvedMessageProviderId,
-            requestStartedAt,
-            setMessages,
-            status: messageStatus,
-            stopReason: resolvedStopReason,
-            toolCallIds: new Set(liveToolCalls.keys()),
-            traceFinalStatus,
+          if (hasRenderableAssistantReply || !wasCancelled) {
+            const attachMsgId =
+              currentAssistantStreamMessageIdRef.current ?? makeOrderedMessageId();
+            const finalized = finalizeStreamMessage({
+              accumulatedSegments,
+              accumulatedThinking,
+              agentId: streamAgentId || requestAgentId,
+              buildTraceMessage: (messageId, textContent) =>
+                buildAttachTraceMessage(messageId, textContent, traceFinalStatus),
+              clientRequestId: attachStreamClientRequestId ?? undefined,
+              contentText: finalAccumulatedText,
+              createdAt: finishedAt,
+              currentRoundStartedAt,
+              firstTokenLatencyAttached,
+              firstTokenObservedAt,
+              messageId: attachMsgId,
+              model: resolvedMessageModel,
+              providerId: resolvedMessageProviderId,
+              requestStartedAt,
+              setMessages,
+              status: messageStatus,
+              stopReason: resolvedStopReason,
+              toolCallIds: new Set(liveToolCalls.keys()),
+              traceFinalStatus,
+            });
+            firstTokenLatencyAttached = finalized.firstTokenLatencyAttached;
+          } else if (wasCancelled) {
+            const attachMsgId =
+              currentAssistantStreamMessageIdRef.current ?? makeOrderedMessageId();
+            const finalized = finalizeStreamMessage({
+              accumulatedSegments,
+              accumulatedThinking,
+              agentId: streamAgentId || requestAgentId,
+              buildTraceMessage: (messageId, textContent) =>
+                buildAttachTraceMessage(messageId, textContent, traceFinalStatus),
+              clientRequestId: attachStreamClientRequestId ?? undefined,
+              contentText: '已停止',
+              createdAt: finishedAt,
+              currentRoundStartedAt,
+              firstTokenLatencyAttached,
+              firstTokenObservedAt,
+              messageId: attachMsgId,
+              model: resolvedMessageModel,
+              providerId: resolvedMessageProviderId,
+              requestStartedAt,
+              setMessages,
+              status: 'cancelled',
+              stopReason: resolvedStopReason,
+              toolCallIds: new Set(liveToolCalls.keys()),
+              traceFinalStatus,
+            });
+            firstTokenLatencyAttached = finalized.firstTokenLatencyAttached;
+          }
+          // attach 也可能收到暂停前旧流迟到的 done：若回复操作已把状态乐观置为
+          // running，不能让这个终态事件把后台续跑重新降级为 paused/idle。
+          setSessionStateStatus((currentStatus) => {
+            return resolveStreamTerminalStatus({
+              currentStatus,
+              pausedForPermission,
+              pausedForQuestion,
+            });
           });
-          firstTokenLatencyAttached = finalized.firstTokenLatencyAttached;
-        } else if (wasCancelled) {
-          const attachMsgId = currentAssistantStreamMessageIdRef.current ?? makeOrderedMessageId();
-          const finalized = finalizeStreamMessage({
-            accumulatedSegments,
-            accumulatedThinking,
-            agentId: streamAgentId || requestAgentId,
-            buildTraceMessage: (messageId, textContent) =>
-              buildAttachTraceMessage(messageId, textContent, traceFinalStatus),
-            clientRequestId: attachStreamClientRequestId ?? undefined,
-            contentText: '已停止',
-            createdAt: finishedAt,
-            currentRoundStartedAt,
-            firstTokenLatencyAttached,
-            firstTokenObservedAt,
-            messageId: attachMsgId,
-            model: resolvedMessageModel,
-            providerId: resolvedMessageProviderId,
-            requestStartedAt,
-            setMessages,
-            status: 'cancelled',
-            stopReason: resolvedStopReason,
-            toolCallIds: new Set(liveToolCalls.keys()),
-            traceFinalStatus,
-          });
-          firstTokenLatencyAttached = finalized.firstTokenLatencyAttached;
-        }
-        // attach 也可能收到暂停前旧流迟到的 done：若回复操作已把状态乐观置为
-        // running，不能让这个终态事件把后台续跑重新降级为 paused/idle。
-        setSessionStateStatus((currentStatus) => {
-          return resolveStreamTerminalStatus({
-            currentStatus,
-            pausedForPermission,
-            pausedForQuestion,
-          });
-        });
-        resetStreamState();
-        // 流式完成后延迟快照恢复，给服务器足够时间持久化消息。
-        window.setTimeout(() => {
-          void loadCurrentSessionSnapshot(sid, {
-            expectedSessionViewEpoch: attachSessionViewEpoch,
-            messageLimit: INITIAL_TURN_LIMIT,
-          }).catch(() => undefined);
-        }, 800);
-        requestSessionListRefresh();
-      },
-      onError: (code, message, technicalDetail) => {
-        if (attachReconnectWiring.handleAttachDisconnectError(code) === 'handled') {
-          return;
-        }
-        ensureAttachStateInitialized();
-        if (pausedForPermission || pausedForQuestion) {
+          resetStreamState();
+          // 收尾对账（首档 800ms，与旧的一次性快照同值）。本轮仍有未结算的工具卡时
+          // 会继续按退避重试，而不是只赌这一次 —— 审批续跑那批工具结果只走这条通道。
+          scheduleAttachSettlementReconcile();
           requestSessionListRefresh();
-          return;
-        }
-        const finishedAt = Date.now();
-        const resolvedMessage = formatGatewayStreamErrorMessage(code, message, technicalDetail);
-        const errorContent = `[错误: ${code}] ${resolvedMessage}`;
-        logger.error('attach stream error', `${code}: ${resolvedMessage}`);
-        reportClientSideStreamError(code, resolvedMessage, technicalDetail);
-        const attachErrorMsgId =
-          currentAssistantStreamMessageIdRef.current ?? makeOrderedMessageId();
-        const resolvedMessageModel = resolveRoundModelLabel(latestRoundUpstreamSummary);
-        const resolvedMessageProviderId = resolveRoundProviderId(latestRoundUpstreamSummary);
-        const finalized = finalizeStreamMessage({
-          accumulatedSegments: [],
-          accumulatedThinking,
-          agentId: requestAgentId,
-          buildTraceMessage: (messageId, textContent) =>
-            buildAttachTraceMessage(messageId, textContent, 'error'),
-          clientRequestId: attachStreamClientRequestId ?? undefined,
-          contentText: errorContent,
-          createdAt: finishedAt,
-          currentRoundStartedAt,
-          firstTokenLatencyAttached,
-          firstTokenObservedAt,
-          messageId: attachErrorMsgId,
-          model: resolvedMessageModel,
-          providerId: resolvedMessageProviderId,
-          requestStartedAt,
-          setMessages,
-          status: 'error',
-          stopReason: 'error',
-          toolCallIds: new Set(liveToolCalls.keys()),
-        });
-        firstTokenLatencyAttached = finalized.firstTokenLatencyAttached;
-        setSessionStateStatus('idle');
-        resetStreamState();
-        setStreamError(resolvedMessage);
-        // 错误后的快照恢复可以更快，因为不需要等待服务器持久化。
-        window.setTimeout(() => {
-          void loadCurrentSessionSnapshot(sid, {
-            expectedSessionViewEpoch: attachSessionViewEpoch,
-            messageLimit: INITIAL_TURN_LIMIT,
-          }).catch(() => undefined);
-        }, 500);
-        requestSessionListRefresh();
+        },
+        onError: (code, message, technicalDetail) => {
+          if (attachReconnectWiring.handleAttachDisconnectError(code) === 'handled') {
+            return;
+          }
+          ensureAttachStateInitialized();
+          if (pausedForPermission || pausedForQuestion) {
+            requestSessionListRefresh();
+            return;
+          }
+          const finishedAt = Date.now();
+          const resolvedMessage = formatGatewayStreamErrorMessage(code, message, technicalDetail);
+          const errorContent = `[错误: ${code}] ${resolvedMessage}`;
+          logger.error('attach stream error', `${code}: ${resolvedMessage}`);
+          reportClientSideStreamError(code, resolvedMessage, technicalDetail);
+          const attachErrorMsgId =
+            currentAssistantStreamMessageIdRef.current ?? makeOrderedMessageId();
+          const resolvedMessageModel = resolveRoundModelLabel(latestRoundUpstreamSummary);
+          const resolvedMessageProviderId = resolveRoundProviderId(latestRoundUpstreamSummary);
+          const finalized = finalizeStreamMessage({
+            accumulatedSegments: [],
+            accumulatedThinking,
+            agentId: requestAgentId,
+            buildTraceMessage: (messageId, textContent) =>
+              buildAttachTraceMessage(messageId, textContent, 'error'),
+            clientRequestId: attachStreamClientRequestId ?? undefined,
+            contentText: errorContent,
+            createdAt: finishedAt,
+            currentRoundStartedAt,
+            firstTokenLatencyAttached,
+            firstTokenObservedAt,
+            messageId: attachErrorMsgId,
+            model: resolvedMessageModel,
+            providerId: resolvedMessageProviderId,
+            requestStartedAt,
+            setMessages,
+            status: 'error',
+            stopReason: 'error',
+            toolCallIds: new Set(liveToolCalls.keys()),
+          });
+          firstTokenLatencyAttached = finalized.firstTokenLatencyAttached;
+          setSessionStateStatus('idle');
+          resetStreamState();
+          setStreamError(resolvedMessage);
+          // 错误后的快照恢复可以更快，因为不需要等待服务器持久化。
+          window.setTimeout(() => {
+            void loadCurrentSessionSnapshot(sid, {
+              expectedSessionViewEpoch: attachSessionViewEpoch,
+              messageLimit: INITIAL_TURN_LIMIT,
+            }).catch(() => undefined);
+          }, 500);
+          requestSessionListRefresh();
+        },
+        onReconnectRequired: (reason, technicalDetail) => {
+          attachReconnectWiring.handleReconnectRequired(reason, technicalDetail);
+        },
       },
-      onReconnectRequired: (reason, technicalDetail) => {
-        attachReconnectWiring.handleReconnectRequired(reason, technicalDetail);
-      },
-    })
+      // 本地恢复快照覆盖到的 seq：attach 据此补齐「接入前产生的内容」。
+      //
+      // 本端没有该流的 sessionStorage 快照（另一端起轮 / 新标签页刚打开）时，游标只能
+      // 来自这里；两者都没有才会退回 0 整轮重放。绝不能退回「网关最新 seq」—— 那正是
+      // 「另一端从回复中段开始显示」的成因。
+      recoveredStreamSnapshot?.lastSeq ?? null,
+    )
     .then((attachResult) => {
       if (!isCurrentSessionRequest(sid, attachSessionViewEpoch)) {
         return;

@@ -215,20 +215,27 @@ describe('runSendMessage stream delta batching', () => {
   ])('普通发送在时钟偏差 %s 和正文规范化后按请求对账：%s', async (clockOffset, serverText) => {
     const h = createHarness();
     const serverTime = Date.now() + clockOffset;
+    // 每条用例必须用**不同的** requestId：`tool-settlement-reconciliation` 的
+    // 单飞集合（`inFlightRequestIds`）是模块级的，而一次对账链会 sleep 满 4 档
+    // （800/1500/3000/6000），测试只推进 800ms 就断言，链会**悬在下一档 sleep 上**
+    // —— `finally` 没跑，同一个 id 就一直占着名额。共用 `request-1` 时，第 2 条
+    // 起的对账会被单飞判定挡住直接让位（`attempts: 0`，零次快照请求）。
+    const requestId = `request-${clockOffset}-${serverText}`;
+    h.deps.client.getActiveStreamClientRequestId = () => requestId;
     const snapshot = normalizeChatMessages([
       {
         id: 'server-user',
         role: 'user',
         content: [{ type: 'text', text: `${serverText}  \n` }],
         createdAt: serverTime,
-        clientRequestId: 'request-1',
+        clientRequestId: requestId,
       },
       {
         id: 'server-assistant',
         role: 'assistant',
         content: [{ type: 'text', text: 'reply' }],
         createdAt: serverTime + 1,
-        clientRequestId: 'request-1',
+        clientRequestId: requestId,
       },
     ]);
     vi.mocked(h.deps.loadCurrentSessionSnapshot).mockImplementation(async () => {
@@ -236,14 +243,18 @@ describe('runSendMessage stream delta batching', () => {
     });
 
     await h.start('hello  \n');
-    expect.soft(h.messages()[0]?.clientRequestId).toBe('request-1');
+    expect.soft(h.messages()[0]?.clientRequestId).toBe(requestId);
     h.handlers().onDelta?.('reply');
     h.handlers().onDone?.('end_turn');
     await vi.advanceTimersByTimeAsync(799);
     expect(h.deps.loadCurrentSessionSnapshot).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1);
+    // 收尾对账要把**服务端视图**交给确认链（`onSnapshot`）——这是「不许改查本地
+    // messages」那条不变量在调用签名上的体现，所以断言必须带上它；只写 messageLimit
+    // 会在新增回调时变成一条「参数不匹配」的假失败。
     expect(h.deps.loadCurrentSessionSnapshot).toHaveBeenCalledWith('session-1', {
       messageLimit: 10,
+      onSnapshot: expect.any(Function),
     });
     expect.soft(h.messages().map((message) => message.role)).toEqual(['user', 'assistant']);
     expect

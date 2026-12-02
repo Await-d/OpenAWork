@@ -2,6 +2,7 @@ import type { ChatInputImageItem, ChatMessage, ChatMessagePart } from './message
 import { getComparableCreatedAt, joinReasoningBlocks } from './message-coercion.js';
 import { extractDisplayText, extractInputImages } from './message-content.js';
 import { parseAssistantEventContent } from './card-codec.js';
+import { resolveBaseRequestId } from './request-id.js';
 import { readAssistantTracePayload } from './trace-codec.js';
 
 const SNAPSHOT_RECONCILE_TIME_TOLERANCE_MS = 15_000;
@@ -129,6 +130,67 @@ export function areSnapshotMessagesEquivalent(left: ChatMessage, right: ChatMess
   return compareSnapshotMessages(left, right, readAssistantTracePayload);
 }
 
+/**
+ * 同一请求内、**只有工具调用**的两条助手消息是否互为「轮次号错位副本」。
+ *
+ * ## 为什么需要它
+ *
+ * 轮次号算源不一致（见 `request-id.ts`）时，同一轮的副本会落成
+ * `:assistant:2` 与 `:assistant:3`。纯工具轮没有正文，正文/时间启发式完全
+ * 无从下手，而 `clientRequestId` 字面又不等 —— 三条判据全部落空，同一轮被渲染
+ * 成两张相同的工具卡。
+ *
+ * ## 判据（必须全部成立）
+ *
+ * 1. 两侧助手消息，且**两侧都有** `clientRequestId`（调用方已在字面不等的分支里）；
+ * 2. 两侧 base 请求相同 —— 跨请求永不认亲；
+ * 3. 两侧可见正文都为空 —— 有正文就必须交给轮次号判定，不能靠工具集合猜；
+ * 4. 两侧 `toolCallId` 集合**完全相等**且非空 —— `toolCallId` 由上游按轮生成，
+ *    同一轮内唯一、跨轮必新，所以集合相等即同一轮。
+ *
+ * 第 4 条不能用「有交集」代替：续跑会重放暂停轮的兄弟调用，中间轮与续跑轮的
+ * 工具集合会是子集关系（`{A}` vs `{A, B}`），按交集认亲会吞掉 B。
+ *
+ * 折叠这类副本不会丢任何可见内容：正文本就为空，工具集合又完全相同。
+ */
+function isToolOnlyMisnumberedTwin(
+  left: ChatMessage,
+  right: ChatMessage,
+  readTrace: TraceReader,
+): boolean {
+  if (left.role !== 'assistant' || right.role !== 'assistant') {
+    return false;
+  }
+  const leftBase = resolveBaseRequestId(left.clientRequestId);
+  const rightBase = resolveBaseRequestId(right.clientRequestId);
+  if (!leftBase || !rightBase || leftBase !== rightBase) {
+    return false;
+  }
+  const leftTrace = readTrace(left);
+  const rightTrace = readTrace(right);
+  if (!leftTrace || !rightTrace) {
+    return false;
+  }
+  if (leftTrace.text.trim().length > 0 || rightTrace.text.trim().length > 0) {
+    return false;
+  }
+  const leftIds = new Set(
+    leftTrace.toolCalls.map((call) => call.toolCallId).filter((id): id is string => Boolean(id)),
+  );
+  const rightIds = new Set(
+    rightTrace.toolCalls.map((call) => call.toolCallId).filter((id): id is string => Boolean(id)),
+  );
+  if (leftIds.size === 0 || leftIds.size !== rightIds.size) {
+    return false;
+  }
+  for (const id of leftIds) {
+    if (!rightIds.has(id)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function compareSnapshotMessages(
   left: ChatMessage,
   right: ChatMessage,
@@ -138,15 +200,23 @@ function compareSnapshotMessages(
     return false;
   }
 
-  // Both sides carry a request id but disagree: provably different rounds
-  // (the id encodes `${requestId}:assistant:${round}` — see round-request-id.ts),
-  // so the text/time heuristics below must not fold them.
+  // 两侧都带请求 id 且字面不等 —— 通常是不同轮次，正文 / 时间启发式不得折叠。
+  //
+  // 唯一例外是**纯工具轮的错位副本**：网关按轮落库、客户端按本地推导的轮次号
+  // 命名，暂停等待期间本地推导一旦失准，同一轮的纯工具副本就会落成
+  // `:assistant:2` 与 `:assistant:3`。这类副本没有任何可见正文，工具调用集合
+  // 又完全相等（`toolCallId` 由上游按轮生成，同一轮内唯一、跨轮必新），因此
+  // 折叠不会丢掉任何可见内容。
+  //
+  // 这里**只**放行这一种形态：正文非空的同 base 副本仍按原逻辑拒绝，否则
+  // 「中间轮 vs 终轮」会被附近匹配吞掉（回归
+  // `不同轮次共享分片时不得由附近匹配吞掉本地轮次` 锁的就是这条）。
   if (
     left.clientRequestId &&
     right.clientRequestId &&
     left.clientRequestId !== right.clientRequestId
   ) {
-    return false;
+    return isToolOnlyMisnumberedTwin(left, right, readTrace);
   }
 
   // Matching text cannot override different user attachments or display content.

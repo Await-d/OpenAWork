@@ -13,7 +13,7 @@ function renderShell(overrides: Partial<FusionChatMainShellProps> = {}) {
     editorMode: false,
     editorPane: <div data-testid="editor-pane">editor</div>,
     hasSession: true,
-    showDockedSidePanel: true,
+    sidePanelPresentation: 'docked',
     sidePanel: <aside data-testid="docked-side-panel">side</aside>,
     splitContainerRef: createRef<HTMLDivElement>(),
     splitDragging,
@@ -60,7 +60,7 @@ describe('FusionChatMainShell', () => {
   });
 
   it('关闭 dock 或没有会话时收起 Fusion 侧栏和底部终端', () => {
-    renderShell({ hasSession: false, showDockedSidePanel: false });
+    renderShell({ hasSession: false, sidePanelPresentation: 'hidden' });
 
     expect(screen.getByTestId('conversation-content')).toBeTruthy();
     expect(screen.getByTestId('editor-pane')).toBeTruthy();
@@ -111,5 +111,26 @@ describe('FusionChatMainShell', () => {
     const root = screen.getByTestId('fusion-chat-main-shell');
     expect(root.className).not.toContain('fusion-chat-main-shell--terminal-left');
     expect(root.className).not.toContain('fusion-chat-main-shell--terminal-right');
+  });
+
+  it('overlay 呈现时面板挂进浮层容器，且不挤压对话列（split 保持满宽）', () => {
+    renderShell({ sidePanelPresentation: 'overlay' });
+
+    // 面板必须真的渲染出来：中等视口（768–1179px）没有停靠也没有底部面板，
+    // 这里若不渲染就是「点了会话面板按钮什么都没出现」。
+    expect(screen.getByTestId('docked-side-panel')).toBeTruthy();
+    expect(screen.getByTestId('fusion-chat-overlay-side-panel')).toBeTruthy();
+    // 浮层不参与分栏：对话列仍是 fluid，split 不设宽度。
+    const split = screen.getByTestId('fusion-chat-main-shell-split');
+    expect(split.style.width).toBe('');
+    expect(screen.getByTestId('fusion-chat-conversation-pane').className).toContain(
+      'fusion-chat-main-shell__conversation-pane--fluid',
+    );
+  });
+
+  it('docked 呈现时不再渲染浮层容器（两者互斥）', () => {
+    renderShell();
+
+    expect(screen.queryByTestId('fusion-chat-overlay-side-panel')).toBeNull();
   });
 });

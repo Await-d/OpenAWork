@@ -60,6 +60,8 @@ export type ChatConversationViewCommonProps = Omit<ChatConversationViewProps, 't
  */
 export interface ChatConversationViewChromeInputs {
   onChangeDialogueMode: (mode: DialogueMode) => void;
+  runCodeDisabled: boolean;
+  onRunCodeDisabledChange: (disabled: boolean) => void;
   onConfirmClarifySwitch: () => void;
   clarifySwitchPending: boolean;
   onToggleRightOpen: () => void;

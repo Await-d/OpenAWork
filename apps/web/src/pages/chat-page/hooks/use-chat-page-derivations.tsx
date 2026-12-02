@@ -255,6 +255,7 @@ export function useChatPageDerivations(deps: ChatPageDerivationsDeps) {
     const contextUsedTokens = contextUsageSnapshot?.usedTokens ?? 0;
     const contextMaxTokens = contextUsageSnapshot?.maxTokens ?? 0;
     const contextIsEstimated = contextUsageSnapshot?.estimated ?? false;
+    const contextInflightTokens = contextUsageSnapshot?.inflightTokens;
     const latestCompaction = compactions[0];
 
     return {
@@ -268,6 +269,7 @@ export function useChatPageDerivations(deps: ChatPageDerivationsDeps) {
       contextUsedTokens,
       contextMaxTokens,
       contextIsEstimated,
+      contextInflightTokens,
       messageTurns: usageDetails.size,
       hiddenMessageCount: hiddenMessageCount ?? 0,
       serverTotalTurnCount: serverTotalTurnCount ?? null,

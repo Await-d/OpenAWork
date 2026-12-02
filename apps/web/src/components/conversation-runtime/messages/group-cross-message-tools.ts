@@ -1,23 +1,40 @@
 /**
- * 跨消息工具调用合并逻辑。
+ * 跨消息工具调用合并 —— 「连续纯工具轮」折叠成一颗 pill。
  *
- * 场景：当多条连续的 assistant 消息都只包含单个相同 groupKey 的工具调用时，
- * 可以将它们合并展示为一个工具组，避免重复的元数据行造成视觉断裂。
+ * ## 为什么需要它
  *
- * 示例：
- * ```
- * Message 1: 只有 1 个 bash 工具调用
- * Message 2: 只有 1 个 bash 工具调用
- * Message 3: 只有 1 个 bash 工具调用
- * ```
- * → 合并为一个 "调用了 3 次 bash" 的工具组
+ * 网关按**轮**持久化助手消息：模型每输出一批 `tool_use` 就结束一轮，落成一条
+ * 独立消息（`clientRequestId = <req>:assistant:<n>`，见
+ * `services/agent-gateway/src/routes/stream-model-round.ts` 的
+ * `createIntermediateAssistantRequestId`）。
  *
- * 规则：
- * - 只合并 assistant 消息
- * - 每条消息必须只包含工具调用内容（无文本、无推理块）
- * - 工具调用必须是 stable 状态（completed/failed，非 running/paused/approval-pending）
- * - 工具调用的 groupKey 必须相同（通过 resolveGroupKey 判断）
- * - 消息之间必须完全连续，无其他内容间隔
+ * 而工具分组（`groupConsecutiveTools`）的作用域是**单条消息的 parts**，所以
+ * 一个连续跑了 6 轮命令的 agent 循环会渲染出 6 个一模一样的「运行了 2 次命令」，
+ * 即使它们之间没有任何可见内容。本模块负责把这类连续轮识别出来，交给渲染层
+ * 折叠成一颗 pill。
+ *
+ * ## 判据（全部必须满足，缺一即断开）
+ *
+ * - 只处理 `assistant` 消息，且已定稿（非 `streaming` / `cancelled`）
+ * - 至少 1 个工具调用，且**全部** stable（非 `running` / `paused` / 待审批）
+ * - 整条消息**没有可见正文**（`text.trim()` 为空）
+ * - 整条消息**没有可见思考块**（每个 `reasoningBlocks[i].trim()` 都为空）
+ * - 段内每条消息的工具 `groupKey` 相同（`bash` 与 `bash` 同桶，`read` 与 `bash` 不同桶）
+ * - 段内消息索引必须**连续**，段长 >= 2
+ *
+ * ## 两个容易写错的边界
+ *
+ * 1. **空白思考块不算「有思考」**。实测一个长会话里 30 个 reasoning 分片是纯空白
+ *    字符——UI 上什么都不渲染，但 `reasoningBlocks.length > 0` 会为真。按长度判定
+ *    会把本该合并的连续轮静默拆开，且没有任何视觉线索能解释为什么没合并。
+ * 2. **每轮工具数 >= 1 而不是 == 1**。最常见的形态恰恰是「每轮并行 2 个 bash」，
+ *    限制成恰好 1 个会让绝大多数真实会话永远命中不了。
+ *
+ * ## 只读契约
+ *
+ * 本模块是纯函数，只读取消息、不修改任何入参。合并结果仅用于渲染，**不得**写回
+ * `message` / `parts` / `content` —— 那些会被导出、分支、快照对账等路径读取，
+ * 写回等于污染数据层。
  */
 
 import type { AssistantTraceToolCall } from '@openAwork/shared';
@@ -25,11 +42,24 @@ import type { ChatMessage } from './support.js';
 import { readAssistantTracePayload } from './support.js';
 import { resolveGroupKey } from '../../chat/tool-call/shared/group-consecutive-tools.js';
 
-interface ToolCallMergeCandidate {
-  messageId: string;
-  messageIndex: number;
-  toolCall: AssistantTraceToolCall;
+/** 一段可折叠的连续纯工具轮。 */
+export interface CrossMessageToolGroup {
+  /** 段内消息在输入数组中的索引（升序，连续）。 */
+  indices: readonly number[];
+  /** 段内所有工具调用，按消息顺序拼接。 */
+  toolCalls: readonly AssistantTraceToolCall[];
+  /** 整段共享的 groupKey（决定 pill 文案与图标桶）。 */
   groupKey: string;
+  /** 段内第一个工具的 toolName（pill 图标取它）。 */
+  toolName: string;
+}
+
+/** 单条消息的候选结果。`null` 表示这条消息打断了连续段。 */
+interface ToolRunCandidate {
+  messageIndex: number;
+  toolCalls: AssistantTraceToolCall[];
+  groupKey: string;
+  toolName: string;
 }
 
 function isStableToolCall(call: AssistantTraceToolCall): boolean {
@@ -39,140 +69,129 @@ function isStableToolCall(call: AssistantTraceToolCall): boolean {
   return true;
 }
 
+/** 是否存在任何**可见**正文（纯空白不算）。 */
+function hasVisibleText(text: string | undefined): boolean {
+  return (text ?? '').trim().length > 0;
+}
+
+/** 是否存在任何**可见**思考块（纯空白分片不算，见文件头注释第 1 条）。 */
+function hasVisibleReasoning(blocks: readonly string[] | undefined): boolean {
+  if (!blocks || blocks.length === 0) return false;
+  return blocks.some((block) => block.trim().length > 0);
+}
+
 /**
- * 检测一条消息是否是"纯工具调用消息"（只包含单个工具调用，无文本/推理块）
+ * 判定单条消息能否参与合并。返回 `null` 表示它是分隔符。
+ *
+ * 注意：这里刻意**不看** `parts` 里有没有空 text / 空 reasoning 分片——
+ * 空分片在渲染层本来就不产出任何 DOM（`part.text.length === 0` 直接返回 null），
+ * 把它们当作内容会让判定与视觉事实分叉。
  */
-function extractSingleToolCallCandidate(
-  message: ChatMessage,
-  messageIndex: number,
-): ToolCallMergeCandidate | null {
+function extractCandidate(message: ChatMessage, messageIndex: number): ToolRunCandidate | null {
   if (message.role !== 'assistant') return null;
   if (message.status === 'streaming' || message.status === 'cancelled') return null;
 
   const payload = readAssistantTracePayload(message);
   if (!payload) return null;
 
-  // 必须没有文本内容
-  if (payload.text && payload.text.trim().length > 0) return null;
+  if (hasVisibleText(payload.text)) return null;
+  if (hasVisibleReasoning(payload.reasoningBlocks)) return null;
 
-  // 必须没有推理块
-  if (payload.reasoningBlocks && payload.reasoningBlocks.length > 0) return null;
+  const toolCalls = payload.toolCalls;
+  if (toolCalls.length < 1) return null;
+  if (!toolCalls.every(isStableToolCall)) return null;
 
-  // 必须恰好包含 1 个工具调用
-  if (payload.toolCalls.length !== 1) return null;
-
-  const toolCall = payload.toolCalls[0];
-  if (!toolCall || !isStableToolCall(toolCall)) return null;
-
-  const groupKey = resolveGroupKey(toolCall.toolName, toolCall.kind);
+  const first = toolCalls[0];
+  if (!first) return null;
+  const groupKey = resolveGroupKey(first.toolName, first.kind);
   if (!groupKey) return null;
 
+  // 段内必须同桶：`read` 后面跟 `bash` 不该被合成一颗 pill。
+  const uniform = toolCalls.every((call) => resolveGroupKey(call.toolName, call.kind) === groupKey);
+  if (!uniform) return null;
+
   return {
-    messageId: message.id,
     messageIndex,
-    toolCall,
+    toolCalls: [...toolCalls],
     groupKey,
+    toolName: first.toolName,
   };
 }
 
 /**
- * 从消息序列中识别可合并的工具调用分组。
+ * 从消息序列中识别可折叠的连续纯工具轮。
  *
- * 返回一个 Map，key 是"合并组的首条消息索引"，value 是该组包含的所有消息索引。
- * 例如：Map { 2 => [2, 3, 4] } 表示索引 2/3/4 的三条消息应该合并展示。
+ * 返回 `Map<段首消息索引, 段>`；只有段长 >= 2 的才进入结果。未命中的消息保持
+ * 原样渲染，调用方据此决定「哪条渲染合并 pill、哪些渲染零高度锚点」。
  */
 export function detectCrossMessageToolGroups(
   messages: readonly ChatMessage[],
-): ReadonlyMap<number, readonly number[]> {
-  const result = new Map<number, number[]>();
-  const candidates: ToolCallMergeCandidate[] = [];
+): ReadonlyMap<number, CrossMessageToolGroup> {
+  const result = new Map<number, CrossMessageToolGroup>();
 
-  // 第一步：提取所有候选
-  for (let i = 0; i < messages.length; i++) {
-    const candidate = extractSingleToolCallCandidate(messages[i]!, i);
-    if (candidate) {
-      candidates.push(candidate);
+  let run: ToolRunCandidate[] = [];
+
+  const flush = (): void => {
+    if (run.length >= 2) {
+      const head = run[0]!;
+      const toolCalls: AssistantTraceToolCall[] = [];
+      for (const candidate of run) {
+        toolCalls.push(...candidate.toolCalls);
+      }
+      result.set(head.messageIndex, {
+        indices: run.map((candidate) => candidate.messageIndex),
+        toolCalls,
+        groupKey: head.groupKey,
+        toolName: head.toolName,
+      });
     }
+    run = [];
+  };
+
+  for (let index = 0; index < messages.length; index += 1) {
+    const message = messages[index];
+    const candidate = message ? extractCandidate(message, index) : null;
+
+    if (!candidate) {
+      flush();
+      continue;
+    }
+
+    const previous = run[run.length - 1];
+    // 索引连续性由循环保证，这里只需校验 groupKey 是否延续同一段。
+    if (previous && previous.groupKey !== candidate.groupKey) {
+      flush();
+    }
+    run.push(candidate);
   }
 
-  if (candidates.length < 2) return result;
-
-  // 第二步：识别连续的相同 groupKey 序列
-  let groupStart = 0;
-  while (groupStart < candidates.length) {
-    const startCandidate = candidates[groupStart]!;
-    let groupEnd = groupStart + 1;
-
-    // 向后扫描，找到所有连续且 groupKey 相同的候选
-    while (groupEnd < candidates.length) {
-      const current = candidates[groupEnd]!;
-      const prev = candidates[groupEnd - 1]!;
-
-      // 检查消息索引是否连续
-      if (current.messageIndex !== prev.messageIndex + 1) break;
-
-      // 检查 groupKey 是否相同
-      if (current.groupKey !== startCandidate.groupKey) break;
-
-      groupEnd++;
-    }
-
-    const groupLength = groupEnd - groupStart;
-
-    // 只有 >=2 条消息才值得合并
-    if (groupLength >= 2) {
-      const indices = candidates.slice(groupStart, groupEnd).map((c) => c.messageIndex);
-      result.set(indices[0]!, indices);
-    }
-
-    groupStart = groupEnd;
-  }
-
+  flush();
   return result;
 }
 
 /**
- * 判断某条消息是否应该被合并显示（即：它不是合并组的首条，应该被隐藏）
+ * 该消息索引是否属于某个合并段的**非首条**成员（渲染层据此换成零高度锚点）。
+ *
+ * 首条仍然走完整 `MessageRow`（承载合并 pill），因此这里返回 `false`。
  */
-export function shouldHideMessageInToolGroup(
+export function isMergedTailMember(
   messageIndex: number,
-  toolGroups: ReadonlyMap<number, readonly number[]>,
+  groups: ReadonlyMap<number, CrossMessageToolGroup>,
 ): boolean {
-  for (const [groupStart, indices] of toolGroups.entries()) {
-    if (messageIndex === groupStart) return false; // 首条消息保留
-    if (indices.includes(messageIndex)) return true; // 非首条消息隐藏
+  for (const group of groups.values()) {
+    if (group.indices[0] === messageIndex) return false;
+    if (group.indices.includes(messageIndex)) return true;
   }
   return false;
 }
 
-/**
- * 获取某条消息应该渲染的所有工具调用（包括合并进来的）
- */
-export function getToolCallsForMessage(
+/** 取某条消息所属的合并段；不属于任何段时返回 `undefined`。 */
+export function findCrossMessageToolGroup(
   messageIndex: number,
-  messages: readonly ChatMessage[],
-  toolGroups: ReadonlyMap<number, readonly number[]>,
-): AssistantTraceToolCall[] {
-  const indices = toolGroups.get(messageIndex);
-
-  // 如果这条消息不是合并组的开头，返回空数组（不应该被调用）
-  if (!indices) {
-    const message = messages[messageIndex];
-    if (!message) return [];
-    const payload = readAssistantTracePayload(message);
-    return payload?.toolCalls ?? [];
+  groups: ReadonlyMap<number, CrossMessageToolGroup>,
+): CrossMessageToolGroup | undefined {
+  for (const group of groups.values()) {
+    if (group.indices.includes(messageIndex)) return group;
   }
-
-  // 收集所有合并消息的工具调用
-  const allToolCalls: AssistantTraceToolCall[] = [];
-  for (const idx of indices) {
-    const message = messages[idx];
-    if (!message) continue;
-    const payload = readAssistantTracePayload(message);
-    if (payload?.toolCalls) {
-      allToolCalls.push(...payload.toolCalls);
-    }
-  }
-
-  return allToolCalls;
+  return undefined;
 }

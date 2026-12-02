@@ -2,6 +2,9 @@ import type { SessionStateStatus } from '../session/session-runtime.js';
 import type { UpstreamStreamSummary } from '@openAwork/shared';
 import { STATUS_STACK_CARD_STYLE, STATUS_STACK_TONES } from './status-stack-tone.js';
 import type { StatusStackToneStyle } from './status-stack-tone.js';
+// 失败原因 → 中文短标签的映射与概览 / 历史面板共用一份。标签表落在 messages/ 而不是
+// pages 层的面板模块里：components 不得反向依赖 pages（那会让本组件无法独立复用 / 测试）。
+import { formatCompactionFailureReason } from '../messages/compaction-failure.js';
 
 type StopCapability = 'none' | 'precise' | 'best_effort' | 'observe_only';
 
@@ -163,6 +166,8 @@ export function SessionRunStateBar({
     compactedMessages?: number;
     representedMessages?: number;
     cause?: 'manual' | 'usage_overflow' | 'provider_overflow' | 'proactive_near_overflow';
+    /** 失败原因分类（仅 failed 时由网关下发）。 */
+    failureReason?: 'upstream_unavailable' | 'prompt_too_long' | 'empty_summary' | 'unknown';
   } | null;
   latestUpstreamSummary?: UpstreamStreamSummary | null;
   onOpenRecovery?: () => void;
@@ -191,7 +196,9 @@ export function SessionRunStateBar({
   if (checkpointCount > 0) counterParts.push(`检查点 ${checkpointCount}`);
   if (latestCompaction) {
     if (latestCompaction.phase === 'failed') {
-      counterParts.push('压缩失败');
+      const reasonLabel = formatCompactionFailureReason(latestCompaction.failureReason);
+      // 状态条空间有限：只加原因短标签（「压缩失败 · 上游不可用」），不再展开建议。
+      counterParts.push(reasonLabel ? `压缩失败 · ${reasonLabel}` : '压缩失败');
     } else if (latestCompaction.phase === 'started') {
       counterParts.push(latestCompaction.trigger === 'manual' ? '压缩中' : '自动压缩中');
     } else if (

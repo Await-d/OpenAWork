@@ -1,8 +1,10 @@
 /**
  * message-coercion 是任意 JSON / 流式事件进入展示模型前的边界层：
- * - `hasActivePendingPermissionRequest` 决定工具卡片是否显示「等待审批」，
- *   任何终止信号（isError / resumedAfterApproval / completed|failed|error）
- *   都必须立即让该状态失效；
+ * - `hasActivePendingPermissionRequest` 决定工具卡片是否显示「等待审批」。
+ *   **`isError` 不是终止信号**：网关把「等待审批」本身就表达成 `isError: true` +
+ *   `pendingPermissionRequestId`（见 `tools/tool-sandbox.ts` 的 pending 分支），
+ *   拿它当否据会让所有等待中的卡片被判成失败、内联审批按钮永远挂不出来。
+ *   真正的终止信号是 `resumedAfterApproval` 与终态 status；
  * - `estimateTokenCount` 是上下文占用估算的唯一来源；
  * - `normalizeProviderUsage` / `normalizeCreatedAt` 读的是未经校验的持久化
  *   数据，任何一种畸形输入都不能抛错。
@@ -35,10 +37,13 @@ describe('hasActivePendingPermissionRequest', () => {
     expect(hasActivePendingPermissionRequest({})).toBe(false);
   });
 
-  it('isError 或 resumedAfterApproval 会立即判定为不活跃', () => {
+  it('isError 不影响活跃判定（网关把「等待审批」就表达成 isError: true）', () => {
     expect(
       hasActivePendingPermissionRequest({ pendingPermissionRequestId: 'perm-1', isError: true }),
-    ).toBe(false);
+    ).toBe(true);
+  });
+
+  it('resumedAfterApproval 判定为不活跃（审批已通过并续跑）', () => {
     expect(
       hasActivePendingPermissionRequest({
         pendingPermissionRequestId: 'perm-1',

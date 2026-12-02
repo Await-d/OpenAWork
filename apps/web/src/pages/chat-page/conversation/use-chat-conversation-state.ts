@@ -52,6 +52,7 @@ import type {
   ChatMessagePart,
 } from '../../../components/conversation-runtime/messages/support.js';
 import { normalizeChatMessages } from '../../../components/conversation-runtime/messages/support.js';
+import { mergeSessionRunStateIntoStatus } from '../../../components/conversation-runtime/session/session-runtime.js';
 import type {
   SessionStateStatus,
   SessionTodoItem,
@@ -65,6 +66,7 @@ import {
   type ChatSettingsProvider,
 } from '../../../utils/chat/chat-session-defaults.js';
 import { publishDialogueModeSwitchFromReply } from '../../../utils/session/dialogue-mode-events.js';
+import { subscribeSessionRunState } from '../../../utils/session/session-list-events.js';
 import { useTeamNotificationStore } from '../../../stores/team/team-events.js';
 import {
   formatGatewayStreamErrorMessage,
@@ -559,6 +561,44 @@ export function useChatConversationState(
       editorMode: false,
     },
   );
+
+  // ─── 把「网关侧起轮」同步进本页的会话运行态 ────────────────────────
+  //
+  // 为什么必须有这段：`sessionStateStatus` 此前只由三处写入——recovery 快照、本页
+  // 发起的流、本页的审批 / 回答续跑。于是**旁观端**（另一个标签页、桌面端与 Web 端
+  // 同时开着同一会话）在对方发起一轮时，本页两条通道同时为假：
+  //   1. attach 准入（`shouldAttemptAttachToSession`）要求 `sessionStateStatus ===
+  //      'running'` 或存在 `recoveryActiveStream`，本页两者都没有；
+  //   2. 3s 运行态轮询（`shouldPollSessionRuntime`）在「idle + 无任务 + 无待审批」
+  //      时返回 false，因此也不会去 `/status` 里发现 `activeStream`。
+  // 结果就是「完全没有流式增量，刷新后才看到完整内容」——刷新走 recovery 一次性补齐，
+  // 所以数据本身没丢，丢的是实时性。
+  //
+  // `session.state.changed` 是网关 `setPersistedSessionStateStatus` 的唯一出口，
+  // 覆盖用户发消息、待发队列 auto-run、定时任务、渠道入站、子代理唤醒、审批续跑
+  // 的全部起流路径，因此接这一条就等于接住了所有「别的端起轮」。
+  //
+  // 三条约束：
+  // - **本页在流式时忽略**：那一轮的生命周期由本页自己的流回调负责，事件只是回声；
+  //   否则本页收尾瞬间收到的迟到 `running` 会把状态重新点亮，触发一次多余 attach。
+  // - **`idle` 只收敛 running/paused**：绝不把 `null`（快照未就绪）覆盖成 `idle`，
+  //   否则 attach 准入里的 `sessionStateStatus !== 'idle'` 会失效，刚打开会话的
+  //   第一拍就丢掉「可能正在跑」的提示。
+  // - **值相同返回原引用**：事件每轮起流 / 收尾各来一次，无谓写会让整页重渲染。
+  useEffect(() => {
+    if (!sessionId) return undefined;
+    const targetSessionId = sessionId;
+    return subscribeSessionRunState((changedSessionId, state) => {
+      if (changedSessionId !== targetSessionId) return;
+      setSessionStateStatus((current) =>
+        mergeSessionRunStateIntoStatus({
+          current,
+          next: state,
+          streaming: streamingRef.current,
+        }),
+      );
+    });
+  }, [sessionId]);
 
   // ─── 加载会话快照 ────────────────────────────────────────────────
   const reload = useCallback(async (): Promise<void> => {

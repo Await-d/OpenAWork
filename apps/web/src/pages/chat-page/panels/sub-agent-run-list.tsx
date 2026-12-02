@@ -254,7 +254,9 @@ export function buildSubAgentRunItems(
       errorMessage: aggregatedTask.errorMessage,
       terminalReason: aggregatedTask.terminalReason,
       timeoutSource: aggregatedTask.timeoutSource,
-      messageCount: childSession?.messages?.length ?? 0,
+      // 服务端现在单独给条数：`/recovery` 的子会话预览默认只回元数据（`messages: []`），
+      // 再读 `messages.length` 会恒得 0。旧响应没有该字段时回落到数组长度。
+      messageCount: childSession?.messageCount ?? childSession?.messages?.length ?? 0,
     });
   }
 
@@ -282,7 +284,7 @@ export function buildSubAgentRunItems(
       taskLabel: fallbackLabel,
       title: fallbackLabel,
       ...(sequence !== undefined ? { sequence } : {}),
-      messageCount: session.messages?.length ?? 0,
+      messageCount: session.messageCount ?? session.messages?.length ?? 0,
     });
   }
 
