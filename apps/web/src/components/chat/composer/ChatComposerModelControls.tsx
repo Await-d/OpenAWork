@@ -83,10 +83,19 @@ export function ChatComposerModelControls(props: ChatComposerModelControlsProps)
           aria-haspopup="dialog"
           aria-expanded={props.showModelSettings}
           aria-controls="chat-model-settings-dialog"
-          className={`composer-model-button${props.thinkingEnabled ? ' active' : ''}`}
+          className={`composer-model-button composer-model-button--settings${
+            props.thinkingEnabled ? ' active' : ''
+          }`}
         >
           {props.activeModelSupportsThinking ? <ThinkingIcon /> : <SettingsIcon />}
-          <span className="composer-model-button__label">{describeSettingsLabel(props)}</span>
+          <span className="composer-model-button__label">
+            <span className="composer-model-button__label-full">
+              {describeSettingsLabel(props)}
+            </span>
+            <span className="composer-model-button__label-compact">
+              {describeSettingsCompactLabel(props)}
+            </span>
+          </span>
           <ChevronDownIcon className="composer-model-button__chevron" />
         </button>
       )}
@@ -106,6 +115,29 @@ function describeSettingsLabel(props: ChatComposerModelControlsProps): string {
     return '思考已开启';
   }
   return `思考 · ${formatReasoningEffortLabel(props.reasoningEffort)}`;
+}
+
+/**
+ * 窄屏用的紧凑标签。
+ *
+ * 宽屏标签是「思考 · 高」这类带前缀的完整描述，手机上放不下 —— 同一行里还有
+ * 审批档位、四个功能开关与发送按钮，模型按钮已经占掉约 90px。紧凑态只留等级
+ * 本身（关闭 / 开启 / 高 / 中 / 低），语义上下文由按钮上的思考图标承担。
+ *
+ * **不要**把它当成宽屏标签的替代品：桌面端没有任何理由放弃「思考 · 」前缀，
+ * 两者由 CSS 按断点切换（见 `index.css` 的 `__label-full` / `__label-compact`）。
+ */
+function describeSettingsCompactLabel(props: ChatComposerModelControlsProps): string {
+  if (!props.activeModelSupportsThinking) {
+    return '设置';
+  }
+  if (!props.thinkingEnabled) {
+    return '关闭';
+  }
+  if (props.reasoningEffort === undefined || props.reasoningEffort === 'none') {
+    return '开启';
+  }
+  return formatReasoningEffortLabel(props.reasoningEffort);
 }
 
 function describeSettingsTooltip(props: ChatComposerModelControlsProps): string {

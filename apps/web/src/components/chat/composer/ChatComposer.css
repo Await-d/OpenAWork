@@ -319,12 +319,25 @@
     display: none !important;
   }
 
-  /* 窄屏没有横向空间承载模型名与等级文字，退回纯图标按钮。
-     按钮本体尺寸由 index.css 的 `.composer-toolbar .composer-model-button`
-     窄屏规则接管（特异性 0,2,0 更高）；这里只把文字与箭头藏掉。 */
-  .composer-model-button__label,
+  /* 窄屏必须保留模型名 —— 只剩一个 provider 图标时，用户既看不出当前用的是
+     哪个模型，也认不出这是个「切换模型」的入口（这是手机端「模型切换很不方便」
+     的直接来源）。只藏下拉箭头：箭头是「可展开」的装饰，窄屏省下的 9px 归给文字。
+     按钮本体的宽度与命中区由 index.css 的 `.composer-toolbar .composer-model-button`
+     窄屏规则接管（特异性 0,2,0 更高），这里只负责文字显示策略。 */
   .composer-model-button__chevron {
     display: none;
+  }
+
+  /* 思考等级按钮：宽屏的「思考 · 高」在手机上放不下，切到只留等级本身
+     （关闭 / 开启 / 高 / 中 / 低），语义由旁边的思考图标承担。
+     选择器带 `.composer-toolbar` 前缀，与 index.css 的默认规则（同为 0,2,0）
+     形成明确的高低关系，不依赖两份样式表的加载顺序。 */
+  .composer-toolbar .composer-model-button__label-full {
+    display: none;
+  }
+
+  .composer-toolbar .composer-model-button__label-compact {
+    display: inline;
   }
 
   /* 审批档位触发器：窄屏收敛成「图标 + 截断标签」，而不是把工具条顶出视口。

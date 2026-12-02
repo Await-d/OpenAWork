@@ -15,6 +15,12 @@ import { TEXTAREA_MAX_HEIGHT_VAR } from './use-composer-textarea-autosize.js';
 // 静态资源引用重写成 http(s) 资源 URL，`fileURLToPath` 随后直接抛
 // 「The URL must be of scheme file」。
 const css = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'ChatComposer.css'), 'utf8');
+// 窄屏模型 / 思考控件的尺寸规则在 index.css（工具条紧凑规格那一节），
+// 文字显示策略在 ChatComposer.css。两边必须一起改，所以两边都要钉住。
+const indexCss = readFileSync(
+  join(dirname(fileURLToPath(import.meta.url)), '../../../index.css'),
+  'utf8',
+);
 
 /** 取出某个 `@media (...)` 块的正文（到下一个同层 `@media` 或文件结尾）。 */
 function readMediaBlock(query: string): string {
@@ -71,5 +77,50 @@ describe('composer 小屏适配契约', () => {
     const block = readMediaBlock('(max-width: 520px)');
     expect(block).toContain('.composer-toolbar .composer-permission-trigger {');
     expect(block).toContain('.composer-toolbar .composer-permission-trigger__label {');
+  });
+});
+
+describe('窄屏模型 / 思考控件的可读性与命中区', () => {
+  it('520 断点不再把模型按钮的文字整个藏掉', () => {
+    // 只剩一个 provider 图标时，用户既看不出当前模型，也认不出这是切换入口 ——
+    // 这正是「手机上模型切换很不方便」的直接来源。
+    const block = readMediaBlock('(max-width: 520px)');
+    expect(block).not.toContain(
+      '.composer-model-button__label,\n  .composer-model-button__chevron',
+    );
+    expect(block).not.toMatch(/\.composer-model-button__label\s*\{\s*display:\s*none/);
+    // 箭头可以让位给文字，但文字必须在。
+    expect(block).toContain('.composer-model-button__chevron {');
+    expect(block).toContain('display: none;');
+  });
+
+  it('思考等级在窄屏切到紧凑标签（保留等级、去掉「思考 · 」前缀）', () => {
+    const block = readMediaBlock('(max-width: 520px)');
+    expect(block).toContain('.composer-toolbar .composer-model-button__label-full {');
+    expect(block).toContain('.composer-toolbar .composer-model-button__label-compact {');
+    // 紧凑形态默认隐藏，否则桌面端会同时显示两段文字。
+    expect(indexCss).toContain('.composer-model-button__label-compact {');
+    expect(indexCss).toMatch(/\.composer-model-button__label-compact\s*\{\s*display:\s*none/);
+  });
+
+  it('窄屏模型按钮恢复自适应宽度并给出 44px 触摸命中区', () => {
+    // 视觉高度只到 30px，靠 ::after 的 -7px 上下扩展补到 44px；
+    // 直接画 44px 会让同一行 22px 的审批档位与功能开关整体错位。
+    expect(indexCss).toContain('.composer-toolbar .composer-model-button::after {');
+    expect(indexCss).toMatch(
+      /\.composer-toolbar \.composer-model-button::after\s*\{[^}]*inset:\s*-7px -2px/,
+    );
+    expect(indexCss).toMatch(/\.composer-toolbar \.composer-model-button\s*\{[^}]*height:\s*30px/);
+    // 宽度必须放开：写死 `width: var(--composer-ctl-sm)` 就是「只剩图标」的根源。
+    expect(indexCss).toMatch(/\.composer-toolbar \.composer-model-button\s*\{[^}]*width:\s*auto/);
+  });
+
+  it('375 档把思考按钮收回 30×30 纯图标，文字宽度让给模型名', () => {
+    // 这条规则在 index.css 的工具条尺寸那一节（不在 ChatComposer.css），
+    // 所以按整份文本断言，不用 readMediaBlock。
+    expect(indexCss).toContain('.composer-toolbar .composer-model-button--settings {');
+    expect(indexCss).toMatch(
+      /\.composer-toolbar \.composer-model-button--settings \.composer-model-button__label\s*\{\s*display:\s*none/,
+    );
   });
 });

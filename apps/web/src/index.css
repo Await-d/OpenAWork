@@ -2641,13 +2641,43 @@ textarea {
   font-size: 10px;
 }
 
-/* 窄屏无空间显示文字时，模型按钮同样收敛为紧凑图标按钮。 */
+/* 窄屏：模型控件从「纯图标」恢复成「图标 + 当前值」的胶囊，并把触摸命中区放大。
+   两条都是手机端可用性的硬要求：
+   1) 只剩一个 provider 图标时，用户既看不出当前是哪个模型，也认不出这是切换入口
+      （这是「手机上模型切换很不方便」的直接来源）；
+   2) 22px 的正方形按钮远低于触屏 44px 的最小命中区（HIG / Material 同口径），
+      在输入框正上方误触代价很高（会误开面板，遮挡正文）。
+   视觉高度只提到 30px、其余靠 ::after 扩展：直接把按钮画成 44px 会让同一行里
+   22px 的审批档位与功能开关整体错位，而工具条没有多余的纵向空间。
+   特异性统一带 `.composer-toolbar` 前缀 —— 本文件的 `.composer-model-group`
+   基类定义在下方，同特异性时会被它压掉。 */
 @media (max-width: 520px) {
+  .composer-toolbar .composer-model-group {
+    /* 基类是 2px：两个按钮的命中区各向左右扩 2px，间距必须留出余量，
+       否则相邻按钮的命中区重叠，点击会被后渲染的那个抢走。 */
+    gap: var(--spacing-2);
+  }
+
   .composer-toolbar .composer-model-button {
-    width: var(--composer-ctl-sm);
-    max-width: none;
-    padding: 0;
-    justify-content: center;
+    position: relative;
+    width: auto;
+    max-width: 96px;
+    height: 30px;
+    padding: 0 8px;
+    gap: 5px;
+    justify-content: flex-start;
+  }
+
+  /* 命中区：上下各 7px（30 + 14 = 44px），左右各 2px。 */
+  .composer-toolbar .composer-model-button::after {
+    content: '';
+    position: absolute;
+    inset: -7px -2px;
+  }
+
+  /* 思考等级按钮的文字最长 2 个字（关闭 / 开启 / 超高），64px 足够。 */
+  .composer-toolbar .composer-model-button--settings {
+    max-width: 64px;
   }
 
   .composer-toolbar .composer-permission-trigger {
@@ -2656,6 +2686,26 @@ textarea {
 
   .composer-toolbar .composer-permission-trigger__label {
     max-width: 72px;
+  }
+}
+
+/* 375 / 360 等主流手机宽：两段文字（模型名 + 思考等级）会挤掉左侧功能组，
+   这里把思考按钮收回 30×30 纯图标（命中区不变），文字宽度全留给模型名。
+   思考是否开启仍由 `.active` 的强调色表达，等级详情在面板内可见。 */
+@media (max-width: 480px) {
+  .composer-toolbar .composer-model-button {
+    max-width: 84px;
+  }
+
+  .composer-toolbar .composer-model-button--settings {
+    width: 30px;
+    max-width: 30px;
+    padding: 0;
+    justify-content: center;
+  }
+
+  .composer-toolbar .composer-model-button--settings .composer-model-button__label {
+    display: none;
   }
 }
 
@@ -2706,6 +2756,11 @@ textarea {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+/* 思考等级按钮的两种标签形态：宽屏是「思考 · 高」，窄屏只留等级本身
+   （见 ChatComposer.css 的 520 断点）。默认隐藏紧凑形态，桌面端不会出现重复文字。 */
+.composer-model-button__label-compact {
+  display: none;
 }
 .composer-model-button__chevron {
   opacity: 0.55;
