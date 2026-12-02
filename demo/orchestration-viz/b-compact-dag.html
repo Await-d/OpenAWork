@@ -1,0 +1,616 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>方案 B · 紧凑分层 DAG — 编排可视化</title>
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="./_theme.css" />
+    <style>
+      /* ══ 方案 B 专属样式 ══════════════════════════════════════════════
+         核心：保留依赖关系（DAG），但把「每个任务的所有工具」排成一行
+         横向铺开，而不是纵向堆叠。
+         高度 = 任务数 × 行高（这里 6 行 ≈ 418px），与工具数无关 ——
+         这就是它与现状 AgentDAGGraph（同样数据约 1848px）的差别所在。
+         ══════════════════════════════════════════════════════════════ */
+
+      .dag-viewport {
+        overflow: auto;
+        border-radius: var(--r-md);
+        background: var(--bg-overlay);
+        max-height: 460px;
+      }
+
+      .dag-canvas {
+        position: relative;
+        margin: 0 auto;
+      }
+
+      .dag-edges {
+        position: absolute;
+        inset: 0;
+        pointer-events: none;
+      }
+
+      .dag-node {
+        position: absolute;
+        border: none;
+        border-radius: var(--r-sm);
+        background: var(--bg-elevated);
+        color: var(--fg-default);
+        cursor: pointer;
+        display: flex;
+        flex-direction: column;
+        justify-content: center;
+        gap: 2px;
+        padding: 0 9px;
+        text-align: left;
+        overflow: hidden;
+        transition:
+          background var(--t-micro),
+          box-shadow var(--t-micro);
+      }
+
+      .dag-node:hover {
+        background: var(--bg-hover);
+      }
+
+      .dag-node:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 1px;
+      }
+
+      .dag-node .line1 {
+        display: flex;
+        align-items: center;
+        gap: 5px;
+        font-size: 11px;
+        font-weight: 600;
+        line-height: 1.2;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .dag-node .line2 {
+        font-size: 9.5px;
+        line-height: 1.3;
+        color: var(--fg-subtle);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      /* 根节点 */
+      .dag-node[data-kind='root'] {
+        background: var(--accent-muted);
+        color: var(--accent);
+      }
+
+      /* 任务节点：加一条左侧色条标明状态 */
+      .dag-node[data-kind='task'] {
+        background: var(--bg-surface);
+        box-shadow: inset 3px 0 0 var(--success);
+      }
+
+      .dag-node[data-kind='task'][data-status='failed'] {
+        box-shadow: inset 3px 0 0 var(--danger);
+      }
+
+      .dag-node[data-kind='task'][data-status='paused'] {
+        box-shadow: inset 3px 0 0 var(--warning);
+      }
+
+      /* 工具节点 */
+      .dag-node[data-kind='tool'] {
+        background: var(--bg-raised);
+      }
+
+      .dag-node[data-kind='tool'][data-status='failed'] {
+        background: var(--danger-muted);
+        color: var(--danger);
+      }
+
+      /* 曾阻塞（等过审批后才完成）：会话已结束，所以不是 paused，
+         但它是「当时卡在哪」的唯一线索，仍需黄色提醒。 */
+      .dag-node[data-blocked='true'] {
+        background: var(--warning-muted);
+      }
+
+      /* 子代理节点 */
+      .dag-node[data-kind='subagent'] {
+        background: var(--aux-muted);
+        color: var(--aux);
+      }
+
+      /* 聚合节点（连续同类工具合并） */
+      .dag-node[data-merged='true'] .line2 {
+        color: var(--fg-muted);
+      }
+
+      /* 卡点脉冲 */
+      .dag-node[data-blocker='true'] {
+        animation: dag-blocker 1.8s ease-in-out infinite;
+        z-index: 3;
+      }
+
+      @keyframes dag-blocker {
+        0%,
+        100% {
+          box-shadow: 0 0 0 1.5px currentColor;
+        }
+        50% {
+          box-shadow:
+            0 0 0 1.5px currentColor,
+            0 0 12px -1px currentColor;
+        }
+      }
+
+      .dag-canvas[data-focus='blockers'] .dag-node:not([data-blocker='true']) {
+        opacity: 0.22;
+      }
+
+      .dag-canvas[data-focus='blockers'] .dag-edges {
+        opacity: 0.25;
+      }
+
+      /* 序号徽章 */
+      .seq-badge {
+        flex-shrink: 0;
+        font-size: 8.5px;
+        font-variant-numeric: tabular-nums;
+        opacity: 0.5;
+      }
+
+      /* 高度对比条 */
+      .compare {
+        display: grid;
+        gap: 6px;
+        padding: 10px 12px;
+        border-radius: var(--r-md);
+        background: var(--bg-overlay);
+        font-size: 11px;
+        line-height: 1.6;
+        color: var(--fg-muted);
+      }
+
+      .compare-row {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+
+      .compare-row .lbl {
+        flex-shrink: 0;
+        width: 116px;
+        color: var(--fg-muted);
+      }
+
+      .compare-row .track {
+        flex: 1 1 auto;
+        height: 8px;
+        border-radius: var(--r-pill);
+        background: var(--bg-surface);
+        overflow: hidden;
+        min-width: 60px;
+      }
+
+      .compare-row .fill {
+        height: 100%;
+        border-radius: var(--r-pill);
+      }
+
+      .compare-row .num {
+        flex-shrink: 0;
+        width: 62px;
+        text-align: right;
+        font-variant-numeric: tabular-nums;
+        color: var(--fg-default);
+      }
+    </style>
+  </head>
+  <body>
+    <div class="demo-shell">
+      <div class="demo-head">
+        <span class="kicker">方案 B</span>
+        <h1>紧凑分层 DAG：保留依赖关系，但让每个任务只占一行</h1>
+        <p>
+          现状 <span class="mono">AgentDAGGraph</span> 把每个工具都接成「根 → 工具」的星形边，
+          分层后 20 多个工具全部堆在同一列，图高达
+          <b id="head-current-height"></b>。这一版做两件事：
+          <b>① 用真实的 task → tool 父子边</b>（现状丢了这层归属）；
+          <b>② 把同一任务的工具横向排成一行</b>，连续同类工具再聚合成
+          <span class="mono">read ×3</span>。于是高度 = 任务数 × 行高，与工具数解耦。
+        </p>
+      </div>
+
+      <div class="pain-map">
+        <div class="pain-chip" data-solved="partial">
+          <span class="mark">~</span>
+          <span><b>看不出执行顺序与并行关系</b><br />有 #序号与行内从左到右，但不如时间轴直观</span>
+        </div>
+        <div class="pain-chip" data-solved="yes">
+          <span class="mark">✓</span>
+          <span><b>图太大看不全</b><br />6 行 ≈ 418px，且聚合进一步压缩</span>
+        </div>
+        <div class="pain-chip" data-solved="yes">
+          <span class="mark">✓</span>
+          <span><b>节点信息太少</b><br />两行文字 + 悬停给参数与产出</span>
+        </div>
+        <div class="pain-chip" data-solved="yes">
+          <span class="mark">✓</span>
+          <span><b>看不出卡在哪</b><br />卡点脉冲 + 聚焦 + 任务行色条</span>
+        </div>
+        <div class="pain-chip" data-solved="partial">
+          <span class="mark">~</span>
+          <span><b>模板与执行脱节</b><br />结构上已与「模板节点」同构，但未做映射</span>
+        </div>
+      </div>
+
+      <div class="stage">
+        <div class="stage-bar">
+          <span class="stage-title">重构登录模块</span>
+          <span class="stage-sub" id="stage-sub"></span>
+          <div class="spacer"></div>
+          <button class="btn" id="merge-btn" type="button" data-active="true">聚合同类工具</button>
+          <button class="btn" id="expand-btn" type="button">展开子代理</button>
+          <button class="btn" id="focus-btn" type="button">聚焦卡点</button>
+        </div>
+
+        <div class="focus-banner" data-tone="warning">
+          <span class="dot"></span>
+          <span id="focus-text"></span>
+        </div>
+
+        <div class="dag-viewport">
+          <div class="dag-canvas" id="canvas" data-focus="none"></div>
+        </div>
+
+        <div class="hover-detail" id="hover-detail" data-empty="true"></div>
+
+        <div class="legend">
+          <span><i style="background: var(--accent)"></i>当前对话</span>
+          <span><i style="background: var(--success)"></i>任务</span>
+          <span><i style="background: var(--warning)"></i>等待审批</span>
+          <span><i style="background: var(--danger)"></i>失败</span>
+          <span><i style="background: var(--aux)"></i>子代理</span>
+        </div>
+      </div>
+
+      <div class="stage">
+        <div class="stage-title">同一份数据的画布高度对比</div>
+        <div class="compare" id="compare"></div>
+      </div>
+
+      <div class="verdict">
+        <div class="verdict-card good">
+          <h3>这个方案赢在哪</h3>
+          <p>
+            唯一同时保住<b>依赖关系</b>和<b>可控高度</b>的版本。它需要的数据改动最小： 只要把
+            <span class="mono">dagEdges</span> 从星形改成 task → tool， 再给节点补
+            <span class="mono">start/end/detail/result</span> 四个字段。
+          </p>
+        </div>
+        <div class="verdict-card bad">
+          <h3>它的代价</h3>
+          <p>
+            时间信息弱：耗时只能写成文字，<b>看不出「这段时间在并行做什么」</b>。
+            任务多、每个任务工具多时仍会变宽，需要横向滚动。
+          </p>
+        </div>
+      </div>
+
+      <a class="back-link" href="./index.html">← 返回方案索引</a>
+    </div>
+
+    <script type="module">
+      import { ORCH_DATA, STATUS_META, TOOL_META, formatDur } from './data.js';
+
+      const PAD = 16;
+      const ROOT_X = PAD;
+      const ROOT_W = 104;
+      const TASK_X = 168;
+      const TASK_W = 178;
+      const TOOL_X = 396;
+      const TOOL_W = 118;
+      const TOOL_GAP = 8;
+      const ROW_H = 56;
+      const ROW_GAP = 10;
+      const SUB_ROW_H = 44;
+
+      let mergeSameTool = true;
+      let expandSubagent = false;
+
+      const canvas = document.getElementById('canvas');
+      const hoverDetail = document.getElementById('hover-detail');
+
+      /** 把某任务下的工具按「连续同 tool」聚合。 */
+      function groupTools(taskId) {
+        const tools = ORCH_DATA.nodes.filter((n) => n.taskId === taskId && n.lane === 'orch');
+        if (!mergeSameTool) return tools.map((n) => ({ tool: n.tool, nodes: [n] }));
+        const out = [];
+        for (const node of tools) {
+          const last = out[out.length - 1];
+          if (last && last.tool === node.tool) {
+            last.nodes.push(node);
+          } else {
+            out.push({ tool: node.tool, nodes: [node] });
+          }
+        }
+        return out;
+      }
+
+      function buildLayout() {
+        const rows = [];
+        let y = PAD;
+        for (const task of ORCH_DATA.tasks) {
+          const groups = groupTools(task.id);
+          rows.push({ task, groups, top: y, height: ROW_H });
+          y += ROW_H + ROW_GAP;
+          // 子代理展开：紧跟在其所属任务行之后插入一个子行
+          const subagent = groups.find((g) => g.tool === 'subagent');
+          if (expandSubagent && subagent) {
+            rows.push({
+              task,
+              isSubRow: true,
+              subTop: y,
+              height: SUB_ROW_H,
+              nodes: ORCH_DATA.nodes.filter((n) => n.lane === 'sub1'),
+            });
+            y += SUB_ROW_H + ROW_GAP;
+          }
+        }
+        const height = y - ROW_GAP + PAD;
+        const maxGroups = Math.max(...rows.filter((r) => !r.isSubRow).map((r) => r.groups.length));
+        const width = TOOL_X + maxGroups * (TOOL_W + TOOL_GAP) + PAD;
+        return { rows, height, width };
+      }
+
+      function render() {
+        const layout = buildLayout();
+        canvas.style.width = `${layout.width}px`;
+        canvas.style.height = `${layout.height}px`;
+
+        const rootTop =
+          PAD +
+          (layout.rows.filter((r) => !r.isSubRow).length * (ROW_H + ROW_GAP) - ROW_GAP) / 2 -
+          ROW_H / 2;
+        const rootCy = rootTop + ROW_H / 2;
+
+        const edgePaths = [];
+        const nodes = [];
+
+        // ── 根节点 ─────────────────────────────────────────────────
+        nodes.push(`
+          <div class="dag-node" data-kind="root" style="left:${ROOT_X}px;top:${rootTop}px;width:${ROOT_W}px;height:${ROW_H}px">
+            <span class="line1">◆ 当前对话</span>
+            <span class="line2">${ORCH_DATA.summary.taskCount} 任务 · ${formatDur(ORCH_DATA.duration)}</span>
+          </div>`);
+
+        for (const row of layout.rows) {
+          if (row.isSubRow) {
+            // ── 子代理内部工具行 ──────────────────────────────────
+            edgePaths.push(
+              `<path d="M${TOOL_X - 6},${row.subTop + SUB_ROW_H / 2 - 30} L${TOOL_X + 10},${row.subTop + SUB_ROW_H / 2}"
+                 stroke="var(--aux-border)" stroke-width="1.2" fill="none" stroke-dasharray="3 3" />`,
+            );
+            row.nodes.forEach((node, j) => {
+              const left = TOOL_X + 22 + j * (TOOL_W + TOOL_GAP);
+              const meta = TOOL_META[node.tool] ?? { icon: '•' };
+              nodes.push(`
+                <div class="dag-node" data-kind="tool" data-id="${node.id}" data-status="${node.status}"
+                     style="left:${left}px;top:${row.subTop}px;width:${TOOL_W}px;height:${SUB_ROW_H}px">
+                  <span class="line1">${meta.icon} ${node.label}</span>
+                  <span class="line2">${node.tool} · ${formatDur(node.end - node.start)} <span class="seq-badge">#${node.seq}</span></span>
+                </div>`);
+            });
+            continue;
+          }
+
+          const { task, groups, top } = row;
+          const cy = top + ROW_H / 2;
+          const status = STATUS_META[task.status];
+
+          // 根 → 任务
+          edgePaths.push(
+            `<path d="M${ROOT_X + ROOT_W},${rootCy} C${ROOT_X + ROOT_W + 26},${rootCy} ${TASK_X - 26},${cy} ${TASK_X},${cy}"
+               stroke="var(--border-strong)" stroke-width="1.4" fill="none" />`,
+          );
+
+          // 任务节点
+          nodes.push(`
+            <div class="dag-node" data-kind="task" data-id="${task.id}" data-status="${task.status}"
+                 style="left:${TASK_X}px;top:${top}px;width:${TASK_W}px;height:${ROW_H}px">
+              <span class="line1">${task.label}</span>
+              <span class="line2">${status.label} · ${formatDur(task.end - task.start)}${task.note ? ` · ${task.note}` : ''}</span>
+            </div>`);
+
+          // 任务 → 工具
+          groups.forEach((group, j) => {
+            const left = TOOL_X + j * (TOOL_W + TOOL_GAP);
+            edgePaths.push(
+              `<path d="M${TASK_X + TASK_W},${cy} L${left},${cy}"
+                 stroke="var(--border-emphasis)" stroke-width="1.2" fill="none" />`,
+            );
+            const merged = group.nodes.length > 1;
+            const first = group.nodes[0];
+            const meta = TOOL_META[group.tool] ?? { icon: '•' };
+            const isSubagent = group.tool === 'subagent';
+            const kind = isSubagent ? 'subagent' : 'tool';
+            const blocker = group.nodes.some((n) => ORCH_DATA.blockers.includes(n.id));
+            const blocked = group.nodes.some((n) => typeof n.blockedSec === 'number');
+            const worst = group.nodes.some((n) => n.status === 'failed')
+              ? 'failed'
+              : group.nodes.some((n) => n.status === 'paused')
+                ? 'paused'
+                : first.status;
+            const totalDur = group.nodes.reduce((s, n) => s + (n.end - n.start), 0);
+            const label = merged ? `${group.tool} ×${group.nodes.length}` : first.label;
+            const sub = merged
+              ? `聚合 ${group.nodes.length} 次 · ${formatDur(totalDur)}`
+              : `${group.tool} · ${formatDur(totalDur)} <span class="seq-badge">#${first.seq}</span>`;
+            nodes.push(`
+              <div class="dag-node" data-kind="${kind}" data-id="${first.id}"
+                   data-status="${worst}" data-blocker="${blocker}" data-blocked="${blocked}"
+                   data-merged="${merged}"
+                   ${isSubagent ? 'data-subagent="true"' : ''}
+                   style="left:${left}px;top:${top}px;width:${TOOL_W}px;height:${ROW_H}px">
+                <span class="line1">${meta.icon} ${label}</span>
+                <span class="line2">${sub}</span>
+              </div>`);
+          });
+        }
+
+        canvas.innerHTML = `
+          <svg class="dag-edges" width="${layout.width}" height="${layout.height}">
+            <title>编排依赖边</title>
+            ${edgePaths.join('')}
+          </svg>
+          ${nodes.join('')}`;
+
+        bindEvents();
+      }
+
+      function bindEvents() {
+        canvas.querySelectorAll('.dag-node[data-id]').forEach((el) => {
+          el.addEventListener('mouseenter', () => showDetail(el.dataset.id));
+          el.addEventListener('focus', () => showDetail(el.dataset.id));
+          el.addEventListener('click', () => {
+            if (el.dataset.subagent === 'true') {
+              expandSubagent = !expandSubagent;
+              document.getElementById('expand-btn').dataset.active = String(expandSubagent);
+              document.getElementById('expand-btn').textContent = expandSubagent
+                ? '收起子代理'
+                : '展开子代理';
+              render();
+            }
+          });
+        });
+      }
+
+      function showDetail(id) {
+        const node = ORCH_DATA.nodes.find((n) => n.id === id);
+        const task = ORCH_DATA.tasks.find((t) => t.id === id);
+        hoverDetail.dataset.empty = 'false';
+
+        if (task) {
+          const status = STATUS_META[task.status];
+          const tools = ORCH_DATA.nodes.filter((n) => n.taskId === task.id);
+          hoverDetail.innerHTML = `
+            <div class="detail-card">
+              <div class="title">
+                <span>任务</span><span>${task.label}</span>
+                <span class="pill ${status.tone}">${status.label}</span>
+                <span class="pill muted">${formatDur(task.end - task.start)}</span>
+                <span class="pill muted">${tools.length} 次调用</span>
+              </div>
+              ${task.note ? `<div class="row"><span class="k">备注</span><span class="v" style="color:var(--warning)">${task.note}</span></div>` : ''}
+              <div class="row"><span class="k">工具</span><span class="v mono">${tools.map((n) => n.tool).join(' → ')}</span></div>
+            </div>`;
+          return;
+        }
+
+        if (!node) return;
+        const owner = ORCH_DATA.tasks.find((t) => t.id === node.taskId);
+        const status = STATUS_META[node.status];
+        const meta = TOOL_META[node.tool] ?? { icon: '•' };
+        hoverDetail.innerHTML = `
+          <div class="detail-card">
+            <div class="title">
+              <span>${meta.icon}</span><span class="mono">${node.tool}</span><span>${node.label}</span>
+              <span class="pill ${status.tone}">${status.label}</span>
+              <span class="pill muted">#${node.seq}</span>
+              <span class="pill muted">${formatDur(node.end - node.start)}</span>
+            </div>
+            <div class="row"><span class="k">参数</span><span class="v mono">${node.detail}</span></div>
+            <div class="row"><span class="k">产出</span><span class="v">${node.result}</span></div>
+            <div class="row"><span class="k">所属</span><span class="v">${owner ? owner.label : '—'}</span></div>
+          </div>`;
+      }
+
+      /** 画布高度对比：现状（星形分层）vs 本方案。 */
+      function renderCompare() {
+        const NODE_H = 52;
+        const ROW_GAP = 24;
+        const PAD = 24;
+        // 现状：根 + 6 任务 + 19 工具 全部挤在同一列（星形边 → 同一层）
+        const flatCount = ORCH_DATA.summary.taskCount + ORCH_DATA.nodes.length;
+        const currentH = PAD * 2 + flatCount * NODE_H + (flatCount - 1) * ROW_GAP;
+        const mineH = buildLayout().height;
+        const max = Math.max(currentH, mineH);
+        const rows = [
+          { label: '现状 AgentDAGGraph', value: currentH, color: 'var(--danger)' },
+          { label: '方案 B（本页）', value: mineH, color: 'var(--success)' },
+        ];
+        document.getElementById('compare').innerHTML = rows
+          .map(
+            (r) => `
+            <div class="compare-row">
+              <span class="lbl">${r.label}</span>
+              <span class="track"><span class="fill" style="width:${(r.value / max) * 100}%;background:${r.color}"></span></span>
+              <span class="num">${r.value}px</span>
+            </div>`,
+          )
+          .join('');
+      }
+
+      document.getElementById('merge-btn').addEventListener('click', (e) => {
+        mergeSameTool = !mergeSameTool;
+        e.currentTarget.dataset.active = String(mergeSameTool);
+        render();
+        renderCompare();
+      });
+
+      document.getElementById('expand-btn').addEventListener('click', (e) => {
+        expandSubagent = !expandSubagent;
+        e.currentTarget.dataset.active = String(expandSubagent);
+        e.currentTarget.textContent = expandSubagent ? '收起子代理' : '展开子代理';
+        render();
+        renderCompare();
+      });
+
+      document.getElementById('focus-btn').addEventListener('click', (e) => {
+        const on = canvas.dataset.focus === 'blockers';
+        canvas.dataset.focus = on ? 'none' : 'blockers';
+        e.currentTarget.dataset.active = String(!on);
+        e.currentTarget.textContent = on ? '聚焦卡点' : '显示全部';
+      });
+
+      /** 文案数字全部从 data.js 算，禁止硬编码（上一轮写错过工具数与高度）。 */
+      function renderSummary() {
+        const s = ORCH_DATA.summary;
+        document.getElementById('stage-sub').textContent =
+          `${s.taskCount} 任务 / ${s.nodeCount} 节点 · 依赖边 ${ORCH_DATA.edges.length} 条`;
+
+        const blockerNodes = ORCH_DATA.blockers
+          .map((id) => ORCH_DATA.nodes.find((n) => n.id === id))
+          .filter((n) => n !== undefined);
+        document.getElementById('focus-text').innerHTML =
+          `历史卡点：` +
+          blockerNodes
+            .map((n) => {
+              const why =
+                typeof n.blockedSec === 'number'
+                  ? `曾等待审批 ${formatDur(n.blockedSec)}`
+                  : n.status === 'failed'
+                    ? '执行失败'
+                    : '需人工介入';
+              return `<span class="mono">${n.taskId} · ${n.tool}</span>（${why}）`;
+            })
+            .join('；');
+
+        const flatCount = s.taskCount + ORCH_DATA.nodes.length;
+        const h = 24 * 2 + flatCount * 52 + (flatCount - 1) * 24;
+        document.getElementById('head-current-height').textContent = `${h}px`;
+      }
+
+      renderSummary();
+
+      render();
+      renderCompare();
+    </script>
+  </body>
+</html>

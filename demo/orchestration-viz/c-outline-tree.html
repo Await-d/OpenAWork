@@ -1,0 +1,553 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>方案 C · 可折叠大纲 + 迷你时间条 — 编排可视化</title>
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="./_theme.css" />
+    <style>
+      /* ══ 方案 C 专属样式 ══════════════════════════════════════════════
+         核心：列表的可读性 + 甘特的时间感。
+         每行右侧有一条「迷你时间条」，所有行共用同一条时间基线 ——
+         相当于把甘特图旋转 90° 塞进列表，于是：
+           · 顺序 = 从上到下
+           · 位置 = 迷你条的 left
+           · 耗时 = 迷你条的宽度
+           · 并行 = 相邻两行的迷你条在水平方向重叠
+         折叠让高度可控（6 行 168px），展开才付代价。
+         ══════════════════════════════════════════════════════════════ */
+
+      .outline {
+        border-radius: var(--r-md);
+        background: var(--bg-overlay);
+        overflow: hidden;
+      }
+
+      .outline-head {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 5px 10px;
+        border-bottom: 1px solid var(--border-emphasis);
+        font-size: 9.5px;
+        color: var(--fg-subtle);
+        letter-spacing: 0.04em;
+      }
+
+      .outline-head .h-name {
+        flex: 1 1 auto;
+      }
+
+      .outline-head .h-bar {
+        flex-shrink: 0;
+        width: 46%;
+        display: flex;
+        justify-content: space-between;
+        max-width: 340px;
+      }
+
+      .outline-body {
+        max-height: 520px;
+        overflow-y: auto;
+      }
+
+      .row {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 0 10px;
+        height: 28px;
+        font-size: 11.5px;
+        cursor: pointer;
+        transition: background var(--t-micro);
+      }
+
+      .row:hover {
+        background: var(--bg-hover);
+      }
+
+      .row:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: -2px;
+      }
+
+      .row[data-kind='task'] {
+        background: var(--bg-raised);
+        font-weight: 600;
+      }
+
+      .row[data-kind='task']:hover {
+        background: var(--bg-hover);
+      }
+
+      .row[data-depth='1'] {
+        padding-left: 30px;
+      }
+
+      .row[data-depth='2'] {
+        padding-left: 48px;
+      }
+
+      /* 展开箭头 */
+      .row .caret {
+        flex-shrink: 0;
+        width: 12px;
+        text-align: center;
+        font-size: 8px;
+        color: var(--fg-subtle);
+        transition: transform var(--t-micro);
+      }
+
+      .row[data-open='true'] .caret {
+        transform: rotate(90deg);
+      }
+
+      .row .dot {
+        flex-shrink: 0;
+        width: 6px;
+        height: 6px;
+        border-radius: 50%;
+      }
+
+      .row .nm {
+        flex: 1 1 auto;
+        min-width: 0;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        overflow: hidden;
+      }
+
+      .row .nm .txt {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        color: var(--fg-default);
+      }
+
+      .row[data-kind='task'] .nm .txt {
+        color: var(--fg-strong);
+      }
+
+      .row .nm .sub {
+        flex-shrink: 0;
+        font-size: 9.5px;
+        font-weight: 400;
+        color: var(--fg-subtle);
+      }
+
+      .row .dur {
+        flex-shrink: 0;
+        width: 46px;
+        text-align: right;
+        font-size: 10px;
+        font-variant-numeric: tabular-nums;
+        color: var(--fg-muted);
+      }
+
+      /* 迷你时间条：所有行共用同一条基线 */
+      .row .spark {
+        flex-shrink: 0;
+        width: 46%;
+        max-width: 340px;
+        height: 10px;
+        border-radius: var(--r-xs);
+        background: var(--bg-surface);
+        position: relative;
+        overflow: hidden;
+      }
+
+      .row .spark .fill {
+        position: absolute;
+        top: 0;
+        bottom: 0;
+        border-radius: var(--r-xs);
+        min-width: 3px;
+      }
+
+      .row[data-kind='task'] .spark .fill {
+        background: var(--success-border);
+        box-shadow: inset 0 0 0 1px var(--success);
+      }
+
+      .row[data-kind='tool'] .spark .fill {
+        background: var(--fg-subtle);
+      }
+
+      .row[data-status='failed'] .spark .fill {
+        background: var(--danger);
+      }
+
+      .row[data-blocked='true'] .spark .fill {
+        background: var(--warning);
+      }
+
+      .row[data-kind='subagent'] .spark .fill {
+        background: var(--aux);
+      }
+
+      /* 卡点行 */
+      .row[data-blocker='true'] {
+        background: var(--warning-muted);
+      }
+
+      .row[data-blocker='true'][data-status='failed'] {
+        background: var(--danger-muted);
+      }
+
+      .row[data-blocker='true'] .nm .txt {
+        color: var(--fg-strong);
+      }
+
+      /* 折叠态汇总（任务行右侧显示「N 次调用」） */
+      .row .collapsed-hint {
+        flex-shrink: 0;
+        font-size: 9.5px;
+        font-weight: 400;
+        color: var(--fg-subtle);
+      }
+
+      /* 空态 */
+      .outline-empty {
+        padding: 18px;
+        text-align: center;
+        font-size: 11.5px;
+        color: var(--fg-subtle);
+      }
+
+      /* 筛选按钮组 */
+      .filter-group {
+        display: flex;
+        gap: 4px;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="demo-shell">
+      <div class="demo-head">
+        <span class="kicker">方案 C</span>
+        <h1>可折叠大纲：列表的可读性 + 旋转 90° 的甘特图</h1>
+        <p>
+          每个节点占一行，缩进表达层级，右侧一条<b>迷你时间条</b>与所有行共用同一条时间基线。
+          于是「顺序」是自上而下、「位置」是条的 left、「耗时」是条的宽度、
+          「并行」是相邻两行的条在水平方向重叠 —— 四个问题仍然同屏可答，但形态是
+          <b>能逐行读的列表</b>，而不是需要「看图」的图形。折叠让高度可控。
+        </p>
+      </div>
+
+      <div class="pain-map">
+        <div class="pain-chip" data-solved="yes">
+          <span class="mark">✓</span>
+          <span><b>看不出执行顺序与并行关系</b><br />顺序 = 行序；并行 = 迷你条水平重叠</span>
+        </div>
+        <div class="pain-chip" data-solved="yes">
+          <span class="mark">✓</span>
+          <span><b>图太大看不全</b><br />折叠态 6 行 = 168px，可只展开卡点</span>
+        </div>
+        <div class="pain-chip" data-solved="yes">
+          <span class="mark">✓</span>
+          <span><b>节点信息太少</b><br />每行都能带副标题；点击行内展开详情</span>
+        </div>
+        <div class="pain-chip" data-solved="yes">
+          <span class="mark">✓</span>
+          <span><b>看不出卡在哪</b><br />「只看卡点」一键筛出 + 行底色告警</span>
+        </div>
+        <div class="pain-chip" data-solved="partial">
+          <span class="mark">~</span>
+          <span><b>模板与执行脱节</b><br />缩进即归属；与模板映射仍未做</span>
+        </div>
+      </div>
+
+      <div class="stage">
+        <div class="stage-bar">
+          <span class="stage-title">重构登录模块</span>
+          <span class="stage-sub" id="row-count">—</span>
+          <div class="spacer"></div>
+          <div class="filter-group">
+            <button class="btn" id="expand-all" type="button">全部展开</button>
+            <button class="btn" id="collapse-all" type="button" data-active="true">全部折叠</button>
+            <button class="btn" id="only-blockers" type="button">只看卡点</button>
+          </div>
+        </div>
+
+        <div class="focus-banner" data-tone="warning">
+          <span class="dot"></span>
+          <span id="focus-text"></span>
+        </div>
+
+        <div class="outline">
+          <div class="outline-head">
+            <span class="caret"></span>
+            <span class="dot" style="visibility: hidden"></span>
+            <span class="h-name">节点 / 归属</span>
+            <span style="width: 46px"></span>
+            <span class="h-bar"><span>0s</span><span>30s</span><span>60s</span></span>
+          </div>
+          <div class="outline-body" id="body"></div>
+        </div>
+
+        <div class="hover-detail" id="hover-detail" data-empty="true"></div>
+
+        <div class="legend">
+          <span><i style="background: var(--success)"></i>完成</span>
+          <span><i style="background: var(--warning)"></i>等待审批</span>
+          <span><i style="background: var(--danger)"></i>失败</span>
+          <span><i style="background: var(--aux)"></i>子代理</span>
+          <span style="color: var(--fg-subtle)">· 迷你条 = 该节点在整段会话里的时间位置</span>
+        </div>
+      </div>
+
+      <div class="verdict">
+        <div class="verdict-card good">
+          <h3>这个方案赢在哪</h3>
+          <p>
+            信息密度最高，也最<b>可操作</b>：每行都能点、能筛、能展开详情，
+            不像图形那样受限于空间。折叠 + 「只看卡点」两个开关让它在大会话里也能用。 与右侧面板（宽
+            300~380px）的窄容器天然契合 —— 列表不需要横向滚动。
+          </p>
+        </div>
+        <div class="verdict-card bad">
+          <h3>它的代价</h3>
+          <p>
+            没有「编排图」的直观感：跨任务的依赖（子代理被谁派发、哪个任务阻塞了哪个）
+            只能靠缩进与文字表达。如果用户期待的是「一眼看出拓扑」，它不如方案 B。
+          </p>
+        </div>
+      </div>
+
+      <a class="back-link" href="./index.html">← 返回方案索引</a>
+    </div>
+
+    <script type="module">
+      import { ORCH_DATA, STATUS_META, TOOL_META, formatDur } from './data.js';
+
+      const TOTAL = ORCH_DATA.duration;
+      const body = document.getElementById('body');
+      const hoverDetail = document.getElementById('hover-detail');
+
+      /** 展开态：任务 id 集合。 */
+      const openTasks = new Set();
+      /** 只看卡点。 */
+      let onlyBlockers = false;
+
+      /** 迷你时间条：颜色由所在行的 data-status / data-blocked 决定，这里只负责位置。 */
+      function sparkFor(start, end) {
+        const left = (start / TOTAL) * 100;
+        const width = Math.max(0.8, ((end - start) / TOTAL) * 100);
+        return `<span class="spark"><span class="fill" style="left:${left}%;width:${width}%"></span></span>`;
+      }
+
+      function render() {
+        const html = [];
+
+        for (const task of ORCH_DATA.tasks) {
+          const tools = ORCH_DATA.nodes.filter((n) => n.taskId === task.id);
+          const isOpen = openTasks.has(task.id);
+          const hasBlocker = tools.some((n) => ORCH_DATA.blockers.includes(n.id));
+
+          // 筛选：只看卡点 → 跳过不含卡点的任务
+          if (onlyBlockers && !hasBlocker) continue;
+
+          html.push(`
+            <div class="row" data-kind="task" data-id="${task.id}" data-depth="0"
+                 data-open="${isOpen}" data-status="${task.status}"
+                 data-blocker="${hasBlocker}" tabindex="0" role="button"
+                 aria-expanded="${isOpen}">
+              <span class="caret">▶</span>
+              <span class="dot" style="background:${STATUS_META[task.status].color}"></span>
+              <span class="nm">
+                <span class="txt">${task.label}</span>
+                ${isOpen ? '' : `<span class="collapsed-hint">${tools.length} 次调用</span>`}
+                ${task.note ? `<span class="sub">${task.note}</span>` : ''}
+              </span>
+              <span class="dur">${formatDur(task.end - task.start)}</span>
+              ${sparkFor(task.start, task.end)}
+            </div>`);
+
+          if (!isOpen) continue;
+
+          for (const node of tools) {
+            if (onlyBlockers && !ORCH_DATA.blockers.includes(node.id)) continue;
+            const meta = TOOL_META[node.tool] ?? { icon: '•' };
+            const isSub = node.kind === 'subagent';
+            const subTools = ORCH_DATA.nodes.filter((n) => n.lane === 'sub1');
+            const subOpen = openTasks.has(`${node.id}::sub`);
+            const showSub = isSub && subOpen;
+
+            html.push(`
+              <div class="row" data-kind="${isSub ? 'subagent' : 'tool'}" data-id="${node.id}"
+                   data-depth="1" data-status="${node.status}"
+                   data-blocker="${ORCH_DATA.blockers.includes(node.id)}"
+                   data-blocked="${typeof node.blockedSec === 'number'}"
+                   data-open="${isSub ? showSub : false}"
+                   tabindex="0" role="button">
+                <span class="caret">${isSub ? '▶' : ''}</span>
+                <span class="dot" style="background:${STATUS_META[node.status].color}"></span>
+                <span class="nm">
+                  <span class="txt">${meta.icon} ${node.label}</span>
+                  <span class="sub">${node.tool}${node.note ? ` · ${node.note}` : ''}</span>
+                </span>
+                <span class="dur">${formatDur(node.end - node.start)}</span>
+                ${sparkFor(node.start, node.end)}
+              </div>`);
+
+            // 子代理内部工具：只有展开子代理时才出现
+            if (showSub) {
+              for (const inner of subTools) {
+                if (onlyBlockers) continue;
+                const im = TOOL_META[inner.tool] ?? { icon: '•' };
+                html.push(`
+                  <div class="row" data-kind="tool" data-id="${inner.id}" data-depth="2"
+                       data-status="${inner.status}" data-blocker="false" tabindex="0" role="button">
+                    <span class="caret"></span>
+                    <span class="dot" style="background:${STATUS_META[inner.status].color}"></span>
+                    <span class="nm">
+                      <span class="txt">${im.icon} ${inner.label}</span>
+                      <span class="sub">${inner.tool}</span>
+                    </span>
+                    <span class="dur">${formatDur(inner.end - inner.start)}</span>
+                    ${sparkFor(inner.start, inner.end)}
+                  </div>`);
+              }
+            }
+          }
+        }
+
+        body.innerHTML =
+          html.length > 0 ? html.join('') : `<div class="outline-empty">当前筛选下没有节点</div>`;
+        document.getElementById('row-count').textContent = `${html.length} 行`;
+
+        bind();
+      }
+
+      function bind() {
+        body.querySelectorAll('.row').forEach((el) => {
+          el.addEventListener('mouseenter', () => showDetail(el.dataset.id));
+          el.addEventListener('focus', () => showDetail(el.dataset.id));
+          const toggle = () => {
+            const id = el.dataset.id;
+            const node = ORCH_DATA.nodes.find((n) => n.id === id);
+            const key = node?.kind === 'subagent' ? `${id}::sub` : id;
+            if (openTasks.has(key)) openTasks.delete(key);
+            else openTasks.add(key);
+            render();
+          };
+          el.addEventListener('click', toggle);
+          el.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              toggle();
+            }
+          });
+        });
+      }
+
+      function showDetail(id) {
+        const task = ORCH_DATA.tasks.find((t) => t.id === id);
+        const node = ORCH_DATA.nodes.find((n) => n.id === id);
+        hoverDetail.dataset.empty = 'false';
+
+        if (task) {
+          const tools = ORCH_DATA.nodes.filter((n) => n.taskId === task.id);
+          hoverDetail.innerHTML = `
+            <div class="detail-card">
+              <div class="title">
+                <span>任务</span><span>${task.label}</span>
+                <span class="pill ${STATUS_META[task.status].tone}">${STATUS_META[task.status].label}</span>
+                <span class="pill muted">${formatDur(task.end - task.start)}</span>
+                <span class="pill muted">${tools.length} 次调用</span>
+              </div>
+              ${task.note ? `<div class="row"><span class="k">备注</span><span class="v" style="color:var(--warning)">${task.note}</span></div>` : ''}
+              <div class="row"><span class="k">工具链</span><span class="v mono">${tools.map((n) => n.tool).join(' → ')}</span></div>
+              <div class="row"><span class="k">时间窗</span><span class="v mono">${task.start}s → ${task.end}s</span></div>
+            </div>`;
+          return;
+        }
+
+        if (!node) return;
+        const owner = ORCH_DATA.tasks.find((t) => t.id === node.taskId);
+        const meta = TOOL_META[node.tool] ?? { icon: '•' };
+        hoverDetail.innerHTML = `
+          <div class="detail-card">
+            <div class="title">
+              <span>${meta.icon}</span><span class="mono">${node.tool}</span><span>${node.label}</span>
+              <span class="pill ${STATUS_META[node.status].tone}">${STATUS_META[node.status].label}</span>
+              <span class="pill muted">#${node.seq}</span>
+              <span class="pill muted">${formatDur(node.end - node.start)}</span>
+            </div>
+            <div class="row"><span class="k">参数</span><span class="v mono">${node.detail}</span></div>
+            <div class="row"><span class="k">产出</span><span class="v">${node.result}</span></div>
+            <div class="row"><span class="k">所属</span><span class="v">${owner ? owner.label : '—'}${node.note ? ` · <span style="color:var(--warning)">${node.note}</span>` : ''}</span></div>
+          </div>`;
+      }
+
+      document.getElementById('expand-all').addEventListener('click', (e) => {
+        ORCH_DATA.tasks.forEach((t) => openTasks.add(t.id));
+        ORCH_DATA.nodes
+          .filter((n) => n.kind === 'subagent')
+          .forEach((n) => openTasks.add(`${n.id}::sub`));
+        onlyBlockers = false;
+        syncFilterButtons();
+        e.currentTarget.dataset.active = 'true';
+        render();
+      });
+
+      document.getElementById('collapse-all').addEventListener('click', (e) => {
+        openTasks.clear();
+        onlyBlockers = false;
+        syncFilterButtons();
+        e.currentTarget.dataset.active = 'true';
+        render();
+      });
+
+      document.getElementById('only-blockers').addEventListener('click', (e) => {
+        onlyBlockers = !onlyBlockers;
+        if (onlyBlockers) {
+          // 只看卡点：自动展开卡点所在任务，否则什么也看不到
+          ORCH_DATA.tasks.forEach((task) => {
+            const tools = ORCH_DATA.nodes.filter((n) => n.taskId === task.id);
+            if (tools.some((n) => ORCH_DATA.blockers.includes(n.id))) openTasks.add(task.id);
+          });
+        }
+        e.currentTarget.dataset.active = String(onlyBlockers);
+        syncFilterButtons();
+        render();
+      });
+
+      function syncFilterButtons() {
+        document.getElementById('expand-all').dataset.active = 'false';
+        document.getElementById('collapse-all').dataset.active = String(
+          openTasks.size === 0 && !onlyBlockers,
+        );
+        document.getElementById('only-blockers').dataset.active = String(onlyBlockers);
+      }
+
+      /** 顶部说明从 data.js 拼，不写死 id 与耗时。 */
+      function renderFocusText() {
+        const blockerNodes = ORCH_DATA.blockers
+          .map((id) => ORCH_DATA.nodes.find((n) => n.id === id))
+          .filter((n) => n !== undefined);
+        document.getElementById('focus-text').innerHTML =
+          `历史卡点 <b>${blockerNodes.length} 处</b>：` +
+          blockerNodes
+            .map((n) => {
+              const why =
+                typeof n.blockedSec === 'number'
+                  ? `曾等待审批 ${formatDur(n.blockedSec)}`
+                  : n.status === 'failed'
+                    ? '执行失败'
+                    : '需人工介入';
+              return `<span class="mono">${n.taskId} · ${n.tool} ${n.label}</span>（${why}）`;
+            })
+            .join('；');
+      }
+
+      renderFocusText();
+      render();
+    </script>
+  </body>
+</html>

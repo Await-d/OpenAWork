@@ -1,0 +1,628 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>方案 A · 时间轴泳道 — 编排可视化</title>
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="./_theme.css" />
+    <style>
+      /* ══ 方案 A 专属样式 ══════════════════════════════════════════════
+         核心：把「时间」当主轴。泳道 = 执行主体，横条 = 节点，宽度 = 耗时。
+         高度只与泳道数 × 子行数有关，与节点数量无关 —— 这是它敢叫
+         「图太大」解决方案的全部理由。
+         ══════════════════════════════════════════════════════════════ */
+
+      .timeline-wrap {
+        display: grid;
+        grid-template-columns: 132px minmax(0, 1fr);
+        gap: 0;
+        border-radius: var(--r-md);
+        background: var(--bg-overlay);
+        overflow: hidden;
+      }
+
+      .lane-col {
+        display: grid;
+        background: var(--bg-raised);
+        border-right: 1px solid var(--border-emphasis);
+      }
+
+      .lane-label {
+        display: flex;
+        flex-direction: column;
+        justify-content: center;
+        gap: 1px;
+        padding: 0 10px;
+        min-width: 0;
+      }
+
+      .lane-label .name {
+        font-size: 11.5px;
+        font-weight: 650;
+        color: var(--fg-strong);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .lane-label .sub {
+        font-size: 9.5px;
+        color: var(--fg-subtle);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .lane-label[data-kind='subagent'] .name {
+        color: var(--aux);
+      }
+
+      /* 右侧：刻度 + 画布（共用同一横向滚动容器） */
+      .track-scroll {
+        overflow-x: auto;
+        overflow-y: hidden;
+        min-width: 0;
+      }
+
+      .track-inner {
+        position: relative;
+      }
+
+      .axis {
+        position: relative;
+        height: 22px;
+        border-bottom: 1px solid var(--border-emphasis);
+      }
+
+      .axis-tick {
+        position: absolute;
+        top: 0;
+        bottom: 0;
+        border-left: 1px solid var(--border-default);
+        padding-left: 4px;
+        font-size: 9px;
+        color: var(--fg-subtle);
+        line-height: 22px;
+        font-variant-numeric: tabular-nums;
+        pointer-events: none;
+      }
+
+      .lane-track {
+        position: relative;
+        border-bottom: 1px solid var(--border-default);
+      }
+
+      .lane-track:last-child {
+        border-bottom: none;
+      }
+
+      /* 任务背景带：让「这个工具属于哪个计划任务」不用看连线也能读出来。
+         走过的弯路（都因为「面」和「面」在同一明度维度上抢）：
+           1. --bg-surface(#171d29) 铺在 --bg-overlay(#121721) 上 → 几乎看不出边界；
+           2. --accent-subtle（7%）→ 仍然太淡；
+           3. --accent-muted（14%）→ 带可见了，但合成色 #1c3137 与工具条
+              #1d2535 的感知亮度几乎相同（ΔL* ≈ 0.7，对比 1.02:1），横条在带里消失。
+         结论：**带只做边界，条负责内容**。带用极淡填充（4%）+ 3px 实色左线 +
+         1px 顶线标记区段；明度留给工具条（--bg-hover），两层于是有 ΔL* ≈ 5。 */
+      .task-band {
+        position: absolute;
+        border-radius: var(--r-xs);
+        background: color-mix(in srgb, var(--accent) 4%, transparent);
+        box-shadow:
+          inset 3px 0 0 var(--accent),
+          inset 0 1px 0 var(--accent-border);
+        pointer-events: none;
+      }
+
+      .task-band[data-status='failed'] {
+        background: color-mix(in srgb, var(--danger) 4%, transparent);
+        box-shadow:
+          inset 3px 0 0 var(--danger),
+          inset 0 1px 0 var(--danger-border);
+      }
+
+      .task-band .band-label {
+        position: absolute;
+        left: 7px;
+        top: 3px;
+        font-size: 9px;
+        line-height: 1.4;
+        color: var(--fg-muted);
+        white-space: nowrap;
+        overflow: hidden;
+        max-width: calc(100% - 11px);
+      }
+
+      /* 子代理运行期背景（aux 色） */
+      .subagent-band {
+        position: absolute;
+        border-radius: var(--r-xs);
+        background: var(--aux-subtle);
+        border-left: 2px solid var(--aux-border);
+        pointer-events: none;
+      }
+
+      /* 节点横条 */
+      .bar {
+        position: absolute;
+        height: 26px;
+        border-radius: var(--r-xs);
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        padding: 0 6px;
+        min-width: 8px;
+        border: none;
+        cursor: pointer;
+        overflow: hidden;
+        text-align: left;
+        transition:
+          filter var(--t-micro),
+          box-shadow var(--t-micro);
+        font-size: 10.5px;
+        line-height: 1;
+        white-space: nowrap;
+      }
+
+      .bar:hover {
+        filter: brightness(1.25);
+      }
+
+      .bar:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 1px;
+      }
+
+      /* 状态着色：用底色 + 左侧状态条，不靠描边（DESIGN 边框政策）。
+         底色必须**明显亮于任务背景带**：带是 accent-muted 合成的 #1c3137，
+         若工具条用 --bg-elevated(#1d2535)，两者明度几乎相同，横条会在带里消失。
+         改用 --bg-hover(#232d40) 拉开层级，同时与青灰底形成冷暖区分。 */
+      .bar[data-status='completed'] {
+        background: var(--bg-hover);
+        color: var(--fg-default);
+      }
+
+      .bar[data-status='failed'] {
+        background: var(--danger-muted);
+        color: var(--danger);
+      }
+
+      /* 曾阻塞（等过审批后才完成）：会话已结束，所以不是 paused，
+         但它是「当时卡在哪」的唯一线索，仍需要黄色提醒。 */
+      .bar[data-blocked='true'] {
+        background: var(--warning-muted);
+      }
+
+      .bar[data-status='running'] {
+        background: var(--accent-muted);
+        color: var(--accent);
+      }
+
+      .bar[data-status='pending'] {
+        background: var(--bg-surface);
+        color: var(--fg-subtle);
+      }
+
+      .bar .ico {
+        flex-shrink: 0;
+        font-size: 10px;
+        opacity: 0.85;
+      }
+
+      .bar .nm {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        font-weight: 500;
+      }
+
+      .bar .seq {
+        flex-shrink: 0;
+        font-size: 8.5px;
+        opacity: 0.55;
+        font-variant-numeric: tabular-nums;
+      }
+
+      /* 卡点：脉冲 + 上浮，让它在一屏里第一眼就被看到 */
+      .bar[data-blocker='true'] {
+        box-shadow: 0 0 0 1.5px currentColor;
+        animation: blocker-pulse 1.8s ease-in-out infinite;
+        z-index: 3;
+      }
+
+      @keyframes blocker-pulse {
+        0%,
+        100% {
+          box-shadow: 0 0 0 1.5px currentColor;
+        }
+        50% {
+          box-shadow:
+            0 0 0 1.5px currentColor,
+            0 0 10px -1px currentColor;
+        }
+      }
+
+      /* 聚焦模式：非卡点变暗 */
+      .timeline-wrap[data-focus='blockers'] .bar:not([data-blocker='true']) {
+        opacity: 0.24;
+      }
+
+      .timeline-wrap[data-focus='blockers'] .task-band,
+      .timeline-wrap[data-focus='blockers'] .subagent-band {
+        opacity: 0.3;
+      }
+
+      /* 悬停详情（固定在舞台底部，不遮住图） */
+      .hover-detail {
+        min-height: 0;
+      }
+
+      .hover-detail[data-empty='true'] {
+        display: none;
+      }
+
+      .hover-detail .title {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        font-size: 11.5px;
+        font-weight: 650;
+        color: var(--fg-strong);
+      }
+
+      /* 汇总条 */
+      .stat-row {
+        display: flex;
+        gap: 6px;
+        flex-wrap: wrap;
+      }
+
+      .stat {
+        display: inline-flex;
+        align-items: baseline;
+        gap: 4px;
+        padding: 3px 9px;
+        border-radius: var(--r-sm);
+        background: var(--bg-overlay);
+        font-size: 10.5px;
+        color: var(--fg-muted);
+      }
+
+      .stat b {
+        font-size: 12px;
+        color: var(--fg-strong);
+        font-variant-numeric: tabular-nums;
+      }
+
+      .stat[data-tone='danger'] b {
+        color: var(--danger);
+      }
+
+      .stat[data-tone='warning'] b {
+        color: var(--warning);
+      }
+
+      .stat[data-tone='success'] b {
+        color: var(--success);
+      }
+    </style>
+  </head>
+  <body>
+    <div class="demo-shell">
+      <div class="demo-head">
+        <span class="kicker">方案 A</span>
+        <h1>时间轴泳道：让「顺序 / 并行 / 耗时 / 卡点」共用一条主轴</h1>
+        <p>
+          横轴是时间，纵轴是执行主体（泳道）。每个节点是一条横条，<b>宽度就是它的耗时</b>。
+          并行天然表现为同一水平带上并排的条，先后天然表现为从左到右 ——
+          这两件事不需要额外图例解释。整张图的高度只与「泳道数 × 子行数」有关（这里是 5 行 ≈
+          178px），与节点数量完全无关。
+        </p>
+      </div>
+
+      <div class="pain-map">
+        <div class="pain-chip" data-solved="yes">
+          <span class="mark">✓</span>
+          <span><b>看不出执行顺序与并行关系</b><br />时间轴天然有序；并行 = 同带并排</span>
+        </div>
+        <div class="pain-chip" data-solved="yes">
+          <span class="mark">✓</span>
+          <span><b>图太大看不全</b><br />5 行固定高，节点再多也不涨</span>
+        </div>
+        <div class="pain-chip" data-solved="yes">
+          <span class="mark">✓</span>
+          <span><b>节点信息太少</b><br />耗时 = 条宽；悬停给路径与产出</span>
+        </div>
+        <div class="pain-chip" data-solved="yes">
+          <span class="mark">✓</span>
+          <span><b>看不出卡在哪</b><br />卡点脉冲 + 一键聚焦其余变暗</span>
+        </div>
+        <div class="pain-chip" data-solved="partial">
+          <span class="mark">~</span>
+          <span><b>模板与执行脱节</b><br />任务背景带给出归属，但不是模板映射</span>
+        </div>
+      </div>
+
+      <div class="stage">
+        <div class="stage-bar">
+          <span class="stage-title">重构登录模块</span>
+          <!-- 数字由 JS 从 data.js 渲染，禁止硬编码：文案与数据脱钩过一次 -->
+          <span class="stage-sub" id="stage-sub"></span>
+          <div class="spacer"></div>
+          <button class="btn" id="zoom-btn" type="button" data-active="false">放大时间轴</button>
+          <button class="btn" id="focus-btn" type="button">聚焦卡点</button>
+        </div>
+
+        <div class="focus-banner" id="focus-banner" data-tone="warning">
+          <span class="dot"></span>
+          <span id="focus-text"></span>
+        </div>
+
+        <div class="stat-row" id="stat-row"></div>
+
+        <div class="timeline-wrap" id="timeline" data-focus="none">
+          <div class="lane-col" id="lane-col"></div>
+          <div class="track-scroll" id="track-scroll">
+            <div class="track-inner" id="track-inner"></div>
+          </div>
+        </div>
+
+        <div class="hover-detail" id="hover-detail" data-empty="true"></div>
+
+        <div class="legend">
+          <span><i style="background: var(--success)"></i>完成</span>
+          <span><i style="background: var(--warning)"></i>曾等待审批</span>
+          <span><i style="background: var(--danger)"></i>失败</span>
+          <span><i style="background: var(--aux)"></i>子代理</span>
+          <span style="color: var(--fg-subtle)">· 条宽 = 耗时 · 悬停看详情</span>
+        </div>
+      </div>
+
+      <div class="verdict">
+        <div class="verdict-card good">
+          <h3>这个方案赢在哪</h3>
+          <p>
+            顺序、并行、耗时、卡点四个问题**同一张图**就能回答，不需要切换视图。
+            高度恒定是它相对现状（<span class="mono">AgentDAGGraph</span> 在同样数据下
+            <b id="current-height"></b>）最本质的优势。
+          </p>
+        </div>
+        <div class="verdict-card bad">
+          <h3>它的代价</h3>
+          <p>
+            依赖关系弱：只能靠「任务背景带」间接看出归属，<b>看不到 A 依赖 B</b>。
+            如果产品真正要的是「编排图」（谁依赖谁），时间轴不够；如果真正要的是
+            「这次跑成什么样」，它最直接。
+          </p>
+        </div>
+      </div>
+
+      <a class="back-link" href="./index.html">← 返回方案索引</a>
+    </div>
+
+    <script type="module">
+      import { ORCH_DATA, STATUS_META, TOOL_META, formatDur } from './data.js';
+
+      const LANE_LABEL_H = 22; // 与 .axis 高度一致
+      const ROW_H = 26;
+      const ROW_GAP = 4;
+      const LANE_PAD_Y = 8;
+      const MIN_BAR_W = 8;
+
+      let pps = 14; // pixels per second
+      const PPS_COMPACT = 14;
+      const PPS_WIDE = 24;
+
+      const laneCol = document.getElementById('lane-col');
+      const trackInner = document.getElementById('track-inner');
+      const hoverDetail = document.getElementById('hover-detail');
+      const timeline = document.getElementById('timeline');
+
+      /** 每个泳道占用几行（取该泳道最大 row + 1）。 */
+      function laneRows(laneId) {
+        const rows = ORCH_DATA.nodes.filter((n) => n.lane === laneId).map((n) => n.row ?? 0);
+        return Math.max(1, ...rows.map((r) => r + 1));
+      }
+
+      /** 泳道纵向几何：返回 { top, height }。 */
+      function laneGeometry() {
+        const out = {};
+        let y = 0;
+        for (const lane of ORCH_DATA.lanes) {
+          const rows = laneRows(lane.id);
+          const height = rows * ROW_H + (rows - 1) * ROW_GAP + LANE_PAD_Y * 2;
+          out[lane.id] = { top: y, height, rows };
+          y += height;
+        }
+        return out;
+      }
+
+      function render() {
+        const geo = laneGeometry();
+        const totalH = Object.values(geo).reduce((sum, g) => sum + g.height, 0);
+        const canvasW = Math.ceil(ORCH_DATA.duration * pps);
+
+        // ── 左侧泳道标签 ────────────────────────────────────────────
+        laneCol.innerHTML =
+          `<div style="height:${LANE_LABEL_H}px;border-bottom:1px solid var(--border-emphasis)"></div>` +
+          ORCH_DATA.lanes
+            .map((lane) => {
+              const g = geo[lane.id];
+              return `<div class="lane-label" data-kind="${lane.kind}" style="height:${g.height}px">
+                  <span class="name">${lane.label}</span>
+                  <span class="sub">${lane.sub}</span>
+                </div>`;
+            })
+            .join('');
+
+        // ── 右侧：刻度 + 各泳道轨道 ─────────────────────────────────
+        const ticks = [];
+        for (let t = 0; t <= ORCH_DATA.duration; t += 5) {
+          ticks.push(`<div class="axis-tick" style="left:${t * pps}px">${t}s</div>`);
+        }
+
+        const tracks = ORCH_DATA.lanes
+          .map((lane) => {
+            const g = geo[lane.id];
+            const bars = ORCH_DATA.nodes
+              .filter((n) => n.lane === lane.id)
+              .map((n) => renderBar(n, g))
+              .join('');
+            const bands = renderBands(lane, g);
+            return `<div class="lane-track" style="height:${g.height}px;width:${canvasW}px">${bands}${bars}</div>`;
+          })
+          .join('');
+
+        trackInner.style.width = `${canvasW}px`;
+        trackInner.style.height = `${LANE_LABEL_H + totalH}px`;
+        trackInner.innerHTML =
+          `<div class="axis" style="width:${canvasW}px">${ticks.join('')}</div>` + tracks;
+
+        bindBarEvents();
+      }
+
+      /** 任务背景带（orch 泳道）+ 子代理运行期带（sub1 泳道）。 */
+      function renderBands(lane, g) {
+        if (lane.kind === 'orchestrator') {
+          return ORCH_DATA.tasks
+            .map((task) => {
+              const left = task.start * pps;
+              const width = Math.max(2, (task.end - task.start) * pps);
+              return `<div class="task-band" data-status="${task.status}"
+                        style="left:${left}px;width:${width}px;top:2px;height:${g.height - 4}px">
+                        <span class="band-label">${task.label}</span>
+                      </div>`;
+            })
+            .join('');
+        }
+        // 子代理泳道：用派发它的那个 subagent 节点的时间范围画一条 aux 带
+        const owner = ORCH_DATA.nodes.find((n) => n.kind === 'subagent');
+        if (!owner) return '';
+        const left = owner.start * pps;
+        const width = Math.max(2, (owner.end - owner.start) * pps);
+        return `<div class="subagent-band"
+                  style="left:${left}px;width:${width}px;top:2px;height:${g.height - 4}px"></div>`;
+      }
+
+      function renderBar(node, g) {
+        const left = node.start * pps;
+        const width = Math.max(MIN_BAR_W, (node.end - node.start) * pps);
+        const top = g.top + LANE_PAD_Y + (node.row ?? 0) * (ROW_H + ROW_GAP);
+        const meta = TOOL_META[node.tool] ?? { icon: '•' };
+        const isBlocker = ORCH_DATA.blockers.includes(node.id);
+        // 宽度不足时只留图标，避免文字被压成 1 个像素的噪声
+        const showName = width >= 62;
+        const showSeq = width >= 96;
+        return `<button type="button" class="bar" data-id="${node.id}" data-lane="${node.lane}"
+                  data-status="${node.status}" data-blocker="${isBlocker}"
+                  data-blocked="${typeof node.blockedSec === 'number'}"
+                  style="left:${left}px;width:${width}px;top:${top}px"
+                  title="${node.tool} · ${node.label}（${formatDur(node.end - node.start)}）">
+                  <span class="ico">${meta.icon}</span>
+                  ${showName ? `<span class="nm">${node.label}</span>` : ''}
+                  ${showSeq ? `<span class="seq">#${node.seq}</span>` : ''}
+                </button>`;
+      }
+
+      function bindBarEvents() {
+        trackInner.querySelectorAll('.bar').forEach((el) => {
+          const node = ORCH_DATA.nodes.find((n) => n.id === el.dataset.id);
+          if (!node) return;
+          el.addEventListener('mouseenter', () => showDetail(node));
+          el.addEventListener('focus', () => showDetail(node));
+        });
+      }
+
+      function showDetail(node) {
+        const task = ORCH_DATA.tasks.find((t) => t.id === node.taskId);
+        const status = STATUS_META[node.status];
+        const meta = TOOL_META[node.tool] ?? { icon: '•' };
+        hoverDetail.dataset.empty = 'false';
+        hoverDetail.innerHTML = `
+          <div class="detail-card">
+            <div class="title">
+              <span>${meta.icon}</span>
+              <span class="mono">${node.tool}</span>
+              <span>${node.label}</span>
+              <span class="pill ${status.tone}">${status.label}</span>
+              <span class="pill muted">#${node.seq}</span>
+              <span class="pill muted">${formatDur(node.end - node.start)}</span>
+            </div>
+            <div class="row"><span class="k">参数</span><span class="v mono">${node.detail}</span></div>
+            <div class="row"><span class="k">产出</span><span class="v">${node.result}</span></div>
+            <div class="row"><span class="k">所属</span><span class="v">${task ? task.label : '—'}${node.note ? ` · <span style="color:var(--warning)">${node.note}</span>` : ''}</span></div>
+          </div>`;
+      }
+
+      document.getElementById('zoom-btn').addEventListener('click', (e) => {
+        pps = pps === PPS_COMPACT ? PPS_WIDE : PPS_COMPACT;
+        e.currentTarget.dataset.active = String(pps === PPS_WIDE);
+        e.currentTarget.textContent = pps === PPS_WIDE ? '恢复紧凑' : '放大时间轴';
+        render();
+      });
+
+      /**
+       * 文案里的所有数字都从 data.js 算，禁止硬编码。
+       * 上一轮就出现过「页面写 19 次工具调用 / 实际 18 个」与
+       * 「写 1848px / 实际 1924px」两处脱钩。
+       */
+      function renderSummary() {
+        const s = ORCH_DATA.summary;
+
+        document.getElementById('stage-sub').textContent =
+          `${s.taskCount} 个计划任务 · ${s.toolCount} 次工具调用 · ${s.subagentCount} 个子代理 · ${s.parallelGroups} 组并行`;
+
+        document.getElementById('stat-row').innerHTML = [
+          `<span class="stat">总耗时 <b>${formatDur(ORCH_DATA.duration)}</b></span>`,
+          `<span class="stat">任务 <b>${s.taskCount}</b></span>`,
+          `<span class="stat">工具 <b>${s.toolCount}</b></span>`,
+          `<span class="stat">子代理 <b>${s.subagentCount}</b></span>`,
+          `<span class="stat" data-tone="warning">曾等待审批 <b>${s.blockedCount}</b></span>`,
+          `<span class="stat" data-tone="danger">失败 <b>${s.failedCount}</b></span>`,
+        ].join('');
+
+        // 卡点描述也从数据拼，不写死 id 与耗时
+        const blockerNodes = ORCH_DATA.blockers
+          .map((id) => ORCH_DATA.nodes.find((n) => n.id === id))
+          .filter((n) => n !== undefined);
+        document.getElementById('focus-text').innerHTML =
+          `历史卡点 <b>${blockerNodes.length} 处</b>：` +
+          blockerNodes
+            .map((n) => {
+              const why =
+                typeof n.blockedSec === 'number'
+                  ? `曾等待审批 ${formatDur(n.blockedSec)}`
+                  : n.status === 'failed'
+                    ? '执行失败'
+                    : '需人工介入';
+              return `<span class="mono">${n.id} ${n.tool} ${n.label}</span>（${why}）`;
+            })
+            .join('、');
+
+        // 现状 AgentDAGGraph：根 + 所有任务 + 所有节点都直连根 → 全挤同一列
+        const NODE_H = 52;
+        const ROW_GAP = 24;
+        const PAD = 24;
+        const flatCount = ORCH_DATA.summary.taskCount + ORCH_DATA.nodes.length;
+        const currentHeight = PAD * 2 + flatCount * NODE_H + (flatCount - 1) * ROW_GAP;
+        document.getElementById('current-height').textContent = `${currentHeight}px`;
+      }
+
+      renderSummary();
+
+      document.getElementById('focus-btn').addEventListener('click', (e) => {
+        const on = timeline.dataset.focus === 'blockers';
+        timeline.dataset.focus = on ? 'none' : 'blockers';
+        e.currentTarget.dataset.active = String(!on);
+        e.currentTarget.textContent = on ? '聚焦卡点' : '显示全部';
+        const banner = document.getElementById('focus-banner');
+        banner.style.opacity = on ? '1' : '1';
+      });
+
+      render();
+    </script>
+  </body>
+</html>

@@ -1,0 +1,350 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>编排可视化方案对比 — OpenAWork</title>
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="./_theme.css" />
+    <style>
+      .plan-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+        gap: 12px;
+      }
+
+      .plan-card {
+        display: grid;
+        gap: 8px;
+        padding: 14px 16px;
+        border-radius: var(--r-lg);
+        background: var(--bg-raised);
+        text-decoration: none;
+        color: inherit;
+        transition:
+          background var(--t-micro),
+          transform var(--t-micro);
+      }
+
+      .plan-card:hover {
+        background: var(--bg-surface);
+        transform: translateY(-1px);
+      }
+
+      .plan-card:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 2px;
+      }
+
+      .plan-card .tag {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        font-size: 10px;
+        font-weight: 700;
+        letter-spacing: 0.14em;
+        text-transform: uppercase;
+        color: var(--accent);
+      }
+
+      .plan-card h2 {
+        margin: 0;
+        font-size: 15px;
+        font-weight: 700;
+        letter-spacing: -0.01em;
+        color: var(--fg-strong);
+      }
+
+      .plan-card p {
+        margin: 0;
+        font-size: 12px;
+        line-height: 1.7;
+        color: var(--fg-muted);
+      }
+
+      .plan-card .foot {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        margin-top: 2px;
+        font-size: 10.5px;
+        color: var(--fg-subtle);
+      }
+
+      /* 对比表 */
+      .matrix {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 11.5px;
+      }
+
+      .matrix th,
+      .matrix td {
+        padding: 8px 10px;
+        text-align: left;
+        vertical-align: top;
+      }
+
+      .matrix thead th {
+        font-size: 10.5px;
+        font-weight: 700;
+        letter-spacing: 0.04em;
+        color: var(--fg-muted);
+        border-bottom: 1px solid var(--border-emphasis);
+        white-space: nowrap;
+      }
+
+      .matrix tbody tr + tr td {
+        border-top: 1px solid var(--border-default);
+      }
+
+      .matrix td:first-child {
+        color: var(--fg-default);
+        font-weight: 600;
+        white-space: nowrap;
+      }
+
+      .matrix .yes {
+        color: var(--success);
+      }
+
+      .matrix .part {
+        color: var(--warning);
+      }
+
+      .matrix .no {
+        color: var(--fg-subtle);
+      }
+
+      .matrix .num {
+        font-variant-numeric: tabular-nums;
+        color: var(--fg-strong);
+      }
+
+      /* 推荐块 */
+      .reco {
+        display: grid;
+        gap: 8px;
+        padding: 14px 16px;
+        border-radius: var(--r-lg);
+        background: var(--accent-subtle);
+        font-size: 12px;
+        line-height: 1.8;
+        color: var(--fg-default);
+      }
+
+      .reco h2 {
+        margin: 0;
+        font-size: 13px;
+        font-weight: 700;
+        color: var(--accent);
+      }
+
+      .reco ol {
+        margin: 0;
+        padding-left: 20px;
+        display: grid;
+        gap: 4px;
+      }
+
+      .reco code {
+        padding: 1px 5px;
+        border-radius: var(--r-xs);
+        background: var(--bg-base);
+        font-family: 'JetBrains Mono', ui-monospace, monospace;
+        font-size: 10.5px;
+        color: var(--fg-default);
+      }
+    </style>
+  </head>
+  <body>
+    <div class="demo-shell">
+      <div class="demo-head">
+        <span class="kicker">编排可视化 · 方案对比</span>
+        <h1>同一份数据，三种信息组织方式</h1>
+        <p>
+          三份 demo 渲染的是<b>完全相同的数据</b>（
+          <span class="mono">data.js</span>）：<span id="facts-nodes"></span>。
+          这样比较的才是「组织方式」，而不是「谁的数据更少所以看起来更清楚」。
+        </p>
+      </div>
+
+      <div class="plan-grid">
+        <a class="plan-card" href="./a-timeline-swimlane.html">
+          <span class="tag">方案 A</span>
+          <h2>时间轴泳道</h2>
+          <p>
+            横轴时间、纵轴执行主体。条宽 = 耗时，并行 = 同带并排。
+            顺序与并行不需要图例解释，高度只与泳道数有关。
+          </p>
+          <span class="foot">
+            <span class="pill success">顺序 ✓</span>
+            <span class="pill success">并行 ✓</span>
+            <span class="pill muted">依赖 ✗</span>
+            <span class="spacer"></span>
+            <span>5 行 · ≈178px</span>
+          </span>
+        </a>
+
+        <a class="plan-card" href="./b-compact-dag.html">
+          <span class="tag">方案 B</span>
+          <h2>紧凑分层 DAG</h2>
+          <p>
+            保留依赖边，但把每个任务的工具横向排成一行，连续同类再聚合。
+            唯一同时保住「拓扑」与「可控高度」的版本。
+          </p>
+          <span class="foot">
+            <span class="pill warning">顺序 ~</span>
+            <span class="pill success">依赖 ✓</span>
+            <span class="pill success">高度 ✓</span>
+            <span class="spacer"></span>
+            <span>6 行 · ≈418px</span>
+          </span>
+        </a>
+
+        <a class="plan-card" href="./c-outline-tree.html">
+          <span class="tag">方案 C</span>
+          <h2>可折叠大纲 + 迷你时间条</h2>
+          <p>
+            能逐行读的列表，每行右侧一条共用时间基线的迷你条 —— 相当于把甘特图旋转 90°
+            塞进列表。折叠让高度可控。
+          </p>
+          <span class="foot">
+            <span class="pill success">顺序 ✓</span>
+            <span class="pill success">并行 ✓</span>
+            <span class="pill muted">依赖 ✗</span>
+            <span class="spacer"></span>
+            <span>折叠 6 行 · ≈168px</span>
+          </span>
+        </a>
+      </div>
+
+      <div class="stage">
+        <div class="stage-title">针对你提的四个痛点，各方案表现</div>
+        <table class="matrix">
+          <thead>
+            <tr>
+              <th>痛点</th>
+              <th>现状 AgentDAGGraph</th>
+              <th>方案 A 时间轴</th>
+              <th>方案 B 紧凑 DAG</th>
+              <th>方案 C 大纲</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>看不出执行顺序<br />与并行关系</td>
+              <td class="no">同层节点无先后信息</td>
+              <td class="yes">✓ 时间轴天然有序</td>
+              <td class="part">~ 靠 #序号，弱</td>
+              <td class="yes">✓ 行序 + 迷你条重叠</td>
+            </tr>
+            <tr>
+              <td>图太大看不全</td>
+              <td class="no">≈<span id="current-h"></span>（25 节点同列）</td>
+              <td class="yes">✓ ≈178px 恒定</td>
+              <td class="yes">✓ ≈418px（6 行）</td>
+              <td class="yes">✓ ≈168px 折叠态</td>
+            </tr>
+            <tr>
+              <td>节点信息太少</td>
+              <td class="no">只有 id / label / status</td>
+              <td class="yes">✓ 耗时 + 悬停详情</td>
+              <td class="yes">✓ 两行文字 + 悬停</td>
+              <td class="yes">✓ 每行副标题 + 详情</td>
+            </tr>
+            <tr>
+              <td>看不出卡在哪</td>
+              <td class="no">仅边框变色</td>
+              <td class="yes">✓ 脉冲 + 一键聚焦</td>
+              <td class="yes">✓ 脉冲 + 聚焦</td>
+              <td class="yes">✓ 「只看卡点」筛选</td>
+            </tr>
+            <tr>
+              <td>模板与执行脱节</td>
+              <td class="no">—</td>
+              <td class="part">~ 任务背景带</td>
+              <td class="part">~ 结构与模板同构</td>
+              <td class="part">~ 缩进即归属</td>
+            </tr>
+            <tr>
+              <td>窄面板适配<br />（右栏 300~380px）</td>
+              <td class="no">横向 + 纵向都要滚</td>
+              <td class="part">~ 横向滚（时间轴本质）</td>
+              <td class="part">~ 横向滚（拓扑本质）</td>
+              <td class="yes">✓ 无需横向滚动</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="reco">
+        <h2>我的建议：B 与 C 不是二选一，而是分工</h2>
+        <ol>
+          <li>
+            <b>右栏「可视化」tab（300~380px 窄容器）用方案 C</b> —— 它是唯一不需要横向滚动的形态，
+            且「只看卡点」直接回答「现在卡在哪」。窄容器里塞时间轴或拓扑，用户永远在拖横向滚动条。
+          </li>
+          <li>
+            <b>宽屏 / 独立面板 / 展开态用方案 B</b> —— 需要「一眼看出拓扑」时它才不可替代。 方案 C
+            的行内展开可以顺手复用 B 的紧凑 DAG 作为「拓扑视图」子页。
+          </li>
+          <li>
+            <b>方案 A 只作补充，不作主视图</b> —— 它回答「这次跑成什么样」最好，
+            但横向滚动在窄容器里是硬伤。若要做「回合复盘」页面（宽屏），它是最佳形态。
+          </li>
+          <li>
+            <b>无论选哪个，两处数据改动必须先做</b>（否则任何方案都画不出有信息量的图）： ①
+            <code>dagEdges</code> 从「所有工具直连根」改成真实的 <code>task → tool</code>； ②
+            <code>DAGNodeInfo</code> 补 <code>start / end / detail / result</code> 四个字段。
+          </li>
+        </ol>
+      </div>
+
+      <div class="verdict">
+        <div class="verdict-card">
+          <h3>三份 demo 的共同前提</h3>
+          <p>
+            都只读、不写；都不依赖构建（纯静态 HTML + ES module）。 配色与间距全部走
+            <span class="mono">_theme.css</span> 的 E·Nebula token， 与
+            <span class="mono">apps/web/src/index.css</span> 一致。
+          </p>
+        </div>
+        <div class="verdict-card">
+          <h3>还没做的那件事</h3>
+          <p>
+            「模板与执行脱节」三份都只做到「部分」。真要做，需要一层
+            <b>模板节点 ↔ 执行实例</b>的映射视图（左模板 / 右执行 / 中间对应线），
+            那是第四个方案，且依赖模板与执行共用同一套节点词表 —— 现在它们还是两套。
+          </p>
+        </div>
+      </div>
+    </div>
+
+    <script type="module">
+      import { ORCH_DATA, formatDur } from './data.js';
+
+      const s = ORCH_DATA.summary;
+
+      // 文案里的数字一律从 data.js 算：上一轮就出现过「写 19 次工具 / 实际 18 个」与
+      // 「写 1848px / 实际 1924px」两处脱钩。
+      document.getElementById('facts-nodes').innerHTML =
+        `${s.taskCount} 个计划任务、${s.toolCount} 次工具调用、${s.subagentCount} 个子代理（共 ${s.nodeCount} 个节点）、` +
+        `${s.parallelGroups} 组并行、${s.blockedCount} 个曾等待审批、${s.failedCount} 个失败`;
+
+      // 现状 AgentDAGGraph 把所有节点接成星形边 → 分层后全挤同一列。
+      const NODE_H = 52;
+      const ROW_GAP = 24;
+      const PAD = 24;
+      const flatCount = s.taskCount + s.nodeCount;
+      document.getElementById('current-h').textContent =
+        `${PAD * 2 + flatCount * NODE_H + (flatCount - 1) * ROW_GAP}px`;
+
+      // 仅用于验证 totalSeconds 与 formatDur 同口径
+      document.title = `${document.title} · ${formatDur(ORCH_DATA.duration)}`;
+    </script>
+  </body>
+</html>
