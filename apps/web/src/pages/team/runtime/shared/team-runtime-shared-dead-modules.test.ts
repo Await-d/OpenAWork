@@ -44,11 +44,18 @@ import { describe, expect, it } from 'vitest';
  * 实际不可达模块 25 个，12 个是「连测试都没有」那一档）。受「单次改动 ≤ 5 文件」限制一次删不完，
  * 于是先把扫描根落到本轮真正清理过的 `controls/`，未处置的零引用模块进 `KNOWN_ORPHANS` 显式登记。
  *
- * **扫描根再扩到 `runtime/data/`（2026-12-02，TB-014 第 2 刀）**：该目录原先不在守护范围，
+ * **扫描根再扩到 `runtime/data/`（2026-12-02）**：该目录原先不在守护范围，
  * `runtime/data/team-leader-flow.ts`（187 行）因此长期零引用而无人发现 —— 它的全部导出
  * （`buildTeamLeaderMessage` / `LeaderDispatchResult` / `TeamRosterMember` …）在
  * `apps/web/src` + `apps/desktop/src` + `packages` + `services` 里同样零命中，属导出级也全死。
  * 删完实测该目录 36 个非测试模块**零孤儿**，是扩根的最低成本时机。
+ *
+ * **扫描根再扩到 `runtime/tabs/{tasks,overview}`（2026-12-03）**：`runtime/tabs/**`
+ * 此前完全在守护范围外，这正是 `runtime/tabs/tasks/ArtifactMarkers.tsx`（180 行）与
+ * `runtime/tabs/overview/artifact-phase-icons.tsx`（177 行）能躺到今天的原因 —— 两个目录从来没人扫过。
+ * 删完实测：`tasks/` 17 个非测试模块零孤儿；`overview/` 连同递归子目录 `graph/` 共 55 个模块零孤儿，
+ * 但其中 2 个「只被自己的单测引用」（见 `TEST_ONLY_MODULES`）。扩根之所以一次加两个目录，
+ * 是因为它们的孤儿数都恰好为 1，删完即达「零孤儿」门槛。
  *
  * 本文件名里的 `shared` 是历史包袱（它一开始只守 `runtime/shared/`），改名要连带改路径引用，
  * 归入台账 TB-013 的命名债，暂不动。
@@ -59,6 +66,8 @@ const TEAM_DIR = join(WEB_SRC, 'pages', 'team');
 const SHARED_DIR = join(TEAM_DIR, 'runtime', 'shared');
 const CONTROLS_DIR = join(TEAM_DIR, 'runtime', 'shell', 'controls');
 const DATA_DIR = join(TEAM_DIR, 'runtime', 'data');
+const TASKS_DIR = join(TEAM_DIR, 'runtime', 'tabs', 'tasks');
+const OVERVIEW_DIR = join(TEAM_DIR, 'runtime', 'tabs', 'overview');
 
 /**
  * 守卫覆盖的目录。
@@ -67,7 +76,7 @@ const DATA_DIR = join(TEAM_DIR, 'runtime', 'data');
  * 「零引用集合恰等于 `KNOWN_ORPHANS`」，扩根等于一次性把这批孤儿摊到台面上，
  * 处置不完就得登记进 `KNOWN_ORPHANS` —— 而那份清单一旦变成大杂烩，就失去「施工队列表」的意义。
  */
-const SCANNED_DIRS = [SHARED_DIR, CONTROLS_DIR, DATA_DIR];
+const SCANNED_DIRS = [SHARED_DIR, CONTROLS_DIR, DATA_DIR, TASKS_DIR, OVERVIEW_DIR];
 
 /**
  * 已知零引用模块（相对 `TEAM_DIR`，正斜杠）→ 待处置原因。
@@ -83,17 +92,24 @@ const KNOWN_ORPHANS: Record<string, string> = {
 };
 
 /**
- * 允许「只被测试引用」的模块（相对 `TEAM_DIR`，正斜杠）。**当前为空，这是有意为之。**
+ * 允许「只被测试引用」的模块（相对 `TEAM_DIR`，正斜杠）。
  *
  * 曾怀疑 `RolePromptPreviewPanel.tsx` 属于此类（981 行、2026-11-23 才被 a97aa809 动过），
  * 实测是**活代码**：`tabs/conversation/CrossLayerConversationView.tsx:23`、
  * `tabs/conversation/LayeredConversationView.tsx:22`、`views/TeamTemplatesPage.tsx:43` 三处真实引用。
  * 误判来源就是「按组件名 grep + 截断输出」—— 这正是不该用它替代 import 判定的理由。
  *
- * 将来若真的出现只在测试里用的模块，请先确认为什么不接线；确属「保留待接线」的，
- * 在这份清单里登记并写明去向与决定人。
+ * 这份清单**不是**「保留待接线」的白名单，而是「只有自己的单测在跑、生产入口为零」的显性债：
+ * 登记只是让隐性事实变显性，不代表这些模块该留着。将来若真的出现只在测试里用的模块，
+ * 请先确认为什么不接线；确属「保留待接线」的，在这份清单里登记并写明去向与决定人。
  */
-const TEST_ONLY_MODULES: string[] = [];
+const TEST_ONLY_MODULES: string[] = [
+  // 2026-12-03 扩根 `runtime/tabs/overview/` 时查出：两者都是纯函数（334 / 182 行），
+  // 但**活的视图并不 import 它们** —— 唯一引用者是各自的 `*.test.ts`。属台账 TB-015 的死子树，
+  // 连根拔需要连同视图侧的接线判断与对应测试一起处理，不在「零引用模块清理」这一档里。
+  'runtime/tabs/overview/graph/knowledge-graph-capacity.ts',
+  'runtime/tabs/overview/graph/knowledge-graph-relax.ts',
+];
 
 /** NodeNext 口径下 import 说明符带 `.js`，候选扩展名要同时覆盖 `.ts` / `.tsx`。 */
 const MODULE_EXTENSIONS = ['.ts', '.tsx'];
@@ -179,7 +195,7 @@ function collectScannedModules(dir: string, referencedBy: Map<string, Set<string
     .map((file) => ({ file, referrers: referencedBy.get(file) ?? new Set<string>() }));
 }
 
-describe('runtime/shared + runtime/shell/controls + runtime/data 模块存活守卫', () => {
+describe('runtime/shared + runtime/shell/controls + runtime/data + runtime/tabs 模块存活守卫', () => {
   const referencedBy = buildReferenceMap(collectSourceFiles(TEAM_DIR));
   const modules = SCANNED_DIRS.flatMap((dir) => collectScannedModules(dir, referencedBy));
 
