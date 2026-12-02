@@ -1,0 +1,365 @@
+.session-auto-delete {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 16px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md, 10px);
+  background: var(--bg-elevated);
+  color: var(--fg-default);
+  font-size: 12px;
+}
+
+.session-auto-delete__header {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.session-auto-delete__header h3 {
+  margin: 0;
+  color: var(--fg-strong);
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+
+.session-auto-delete__hint {
+  margin: 0;
+  color: var(--fg-muted);
+  font-size: 11px;
+  line-height: 1.6;
+}
+
+.session-auto-delete strong {
+  color: var(--fg-strong);
+  font-weight: 600;
+}
+
+/* ── 状态条 ── */
+.session-auto-delete__status {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm, 6px);
+  background: var(--bg-overlay);
+}
+
+.session-auto-delete__status--active {
+  border-color: var(--accent-border);
+  background: var(--accent-subtle);
+}
+
+.session-auto-delete__status--blocked {
+  border-color: var(--contrast-border);
+  background: var(--contrast-subtle);
+}
+
+.session-auto-delete__status-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--fg-strong);
+  font-size: 12px;
+}
+
+.session-auto-delete__dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--fg-subtle);
+}
+
+.session-auto-delete__status--active .session-auto-delete__dot {
+  background: var(--accent);
+  box-shadow: 0 0 6px var(--accent);
+}
+
+.session-auto-delete__status--blocked .session-auto-delete__dot {
+  background: var(--contrast);
+  box-shadow: 0 0 6px var(--contrast);
+}
+
+.session-auto-delete__badge {
+  padding: 1px 6px;
+  border: 1px solid var(--contrast-border);
+  border-radius: 999px;
+  color: var(--contrast);
+  font-size: 10px;
+  font-weight: 600;
+}
+
+/* ── 表单 ── */
+.session-auto-delete__form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.session-auto-delete__toggle {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm, 6px);
+  cursor: pointer;
+}
+
+.session-auto-delete__toggle:hover {
+  border-color: var(--border-emphasis);
+}
+
+.session-auto-delete__toggle input {
+  margin-top: 2px;
+  accent-color: var(--accent);
+}
+
+.session-auto-delete__toggle > span {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  color: var(--fg-strong);
+  font-size: 12px;
+}
+
+.session-auto-delete__field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.session-auto-delete__field label {
+  color: var(--fg-strong);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.session-auto-delete__unit {
+  color: var(--fg-muted);
+  font-weight: 400;
+}
+
+.session-auto-delete__field input {
+  width: 100%;
+  max-width: 220px;
+  min-height: 32px;
+  padding: 4px 10px;
+  border: 1px solid var(--border-emphasis);
+  border-radius: var(--radius-sm, 6px);
+  background: var(--bg-overlay);
+  color: var(--fg-strong);
+  font: inherit;
+}
+
+.session-auto-delete__field input[aria-invalid='true'] {
+  border-color: var(--complement);
+}
+
+.session-auto-delete__field-error {
+  display: block;
+  color: var(--complement);
+  font-size: 11px;
+}
+
+.session-auto-delete__advanced {
+  border-top: 1px solid var(--border-subtle);
+  padding-top: 10px;
+}
+
+.session-auto-delete__advanced > summary {
+  color: var(--fg-strong);
+  cursor: pointer;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.session-auto-delete__grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 12px;
+  padding-top: 12px;
+}
+
+.session-auto-delete__submit {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+/* ── 按钮 ── */
+.session-auto-delete button {
+  min-height: 32px;
+  padding: 4px 12px;
+  border: 1px solid var(--border-emphasis);
+  border-radius: var(--radius-sm, 6px);
+  background: var(--bg-overlay);
+  color: var(--fg-strong);
+  font: inherit;
+  cursor: pointer;
+}
+
+.session-auto-delete button:hover:not(:disabled) {
+  background: var(--bg-elevated);
+  border-color: var(--border-strong);
+}
+
+.session-auto-delete button:active:not(:disabled) {
+  opacity: 0.85;
+}
+
+.session-auto-delete button:focus-visible,
+.session-auto-delete__field input:focus-visible,
+.session-auto-delete__toggle input:focus-visible,
+.session-auto-delete__advanced > summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 4px var(--accent-subtle);
+}
+
+.session-auto-delete button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.session-auto-delete button.session-auto-delete__primary {
+  border-color: transparent;
+  background: var(--accent);
+  color: var(--fg-on-accent);
+  font-weight: 600;
+}
+
+.session-auto-delete button.session-auto-delete__danger {
+  border-color: var(--complement-border);
+  color: var(--complement);
+}
+
+.session-auto-delete button.session-auto-delete__danger:hover:not(:disabled) {
+  background: var(--complement-subtle);
+}
+
+/* ── 提示 ── */
+.session-auto-delete__notice {
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--accent-border);
+  border-radius: var(--radius-sm, 6px);
+  background: var(--accent-subtle);
+  color: var(--fg-strong);
+  font-size: 11px;
+  line-height: 1.6;
+}
+
+.session-auto-delete__notice--error {
+  border-color: var(--complement-border);
+  background: var(--complement-subtle);
+  color: var(--complement);
+}
+
+/* ── 预览 / 执行 ── */
+.session-auto-delete__actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.session-auto-delete__actions-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.session-auto-delete__actions-copy h4 {
+  margin: 0;
+  color: var(--fg-strong);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.session-auto-delete__actions-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* ── 结果 ── */
+.session-auto-delete__result {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-sm, 6px);
+  background: var(--bg-overlay);
+}
+
+.session-auto-delete__headline {
+  margin: 0;
+  color: var(--fg-strong);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.session-auto-delete__headline--destructive {
+  color: var(--contrast);
+}
+
+.session-auto-delete__detail {
+  margin: 0;
+  color: var(--fg-muted);
+  font-size: 11px;
+  line-height: 1.6;
+}
+
+.session-auto-delete__disclosure {
+  border-top: 1px solid var(--border-subtle);
+  padding-top: 6px;
+}
+
+.session-auto-delete__disclosure > summary {
+  color: var(--info);
+  cursor: pointer;
+  font-size: 11px;
+}
+
+.session-auto-delete__disclosure ul {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 6px 0 0;
+  padding-left: 16px;
+  color: var(--fg-muted);
+  font-size: 11px;
+  line-height: 1.6;
+}
+
+.session-auto-delete__disclosure code {
+  color: var(--fg-strong);
+  font-size: 10px;
+}
+
+.session-auto-delete__count {
+  margin-left: 6px;
+  color: var(--fg-strong);
+  font-variant-numeric: tabular-nums;
+}
+
+.session-auto-delete__meta {
+  margin: 0;
+  color: var(--fg-subtle);
+  font-size: 10px;
+}
+
+@media (max-width: 640px) {
+  .session-auto-delete {
+    padding: 12px;
+  }
+
+  .session-auto-delete__field input {
+    max-width: none;
+  }
+}
