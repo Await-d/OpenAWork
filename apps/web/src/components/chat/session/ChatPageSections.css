@@ -204,12 +204,25 @@ button.chat-attachment-file-name:focus-visible {
   font-size: 13px;
   height: 28px;
   justify-content: center;
-  opacity: 0;
   position: absolute;
   right: var(--spacing-2);
   top: var(--spacing-2);
   transition: opacity var(--dur-micro) var(--ease-micro);
   width: 28px;
+}
+
+/*
+ * 隐藏只在**精确指针**下生效（触屏必须常驻可见）。
+ *
+ * 收敛前这里是无条件 `opacity: 0`，于是平板上它是一个「看不见但点得中」的按钮：
+ * 用户既不知道图片角落有下载入口，误触却会真的触发下载。与
+ * `.chat-message-hover-actions` 同一类缺陷、同一套修法 —— 隐藏规则包进
+ * `hover: hover`，而不是在 `hover: none` 里逐个补显示规则。
+ */
+@media (hover: hover) and (pointer: fine) {
+  .chat-gallery__download {
+    opacity: 0;
+  }
 }
 
 /* hover 才显形，但键盘聚焦时必须同样可见（否则会「聚焦到看不见的按钮」） */

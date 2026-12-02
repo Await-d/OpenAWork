@@ -2,7 +2,7 @@
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Message } from '@openAwork/shared';
 
 import {
@@ -37,7 +37,20 @@ vi.mock('../media/use-session-artifact-blob.js', () => ({
 afterEach(() => {
   cleanup();
   useSessionArtifactBlobMock.mockClear();
-  useDisplayPreferencesStore.setState({ showReasoningBlock: true });
+  useDisplayPreferencesStore.setState({
+    showReasoningBlock: true,
+    executionTraceMode: 'collapse-after-answer',
+  });
+});
+
+/**
+ * 本文件的用例断言的是「展开态下的渲染结构」——思考块合并、正文与工具卡的 DOM 顺序。
+ * 默认档「回答完成后折叠」会把历史消息的过程段收成一行，那些内部节点就不存在了，
+ * 因此这里统一在「完全不折叠」档下运行。折叠各档的行为由
+ * `execution-trace/use-execution-trace-collapse.test.tsx` 与本文件末尾的折叠用例覆盖。
+ */
+beforeEach(() => {
+  useDisplayPreferencesStore.setState({ executionTraceMode: 'never-collapse' });
 });
 
 describe('renderChatMessageContentWithOptions', () => {
@@ -174,9 +187,18 @@ describe('renderChatMessageContentWithOptions', () => {
 
     const container = document.querySelector('.assistant-rich-content');
     expect(container).not.toBeNull();
-    const order = [...container!.children].map((child) => child.className);
-    const toolIndex = order.findIndex((name) => name.includes('tool-call'));
-    const textIndex = order.findIndex((name) => name.includes('assistant-rich-content-body'));
+    // 不能用 `container.children` 直接比较：工具卡现在包在 `.execution-trace` 过程段容器里，
+    // 不再是容器的直接子元素。也不要直接取第一个 `.assistant-rich-content-body` ——
+    // 工具卡内部（bash 输出等）也会渲染同名 body，取到的可能不是总结正文。
+    const toolCard = container!.querySelector('[class*="tool-call"]');
+    const textBody = Array.from(
+      container!.querySelectorAll<HTMLElement>('.assistant-rich-content-body'),
+    ).find((element) => element.closest('.execution-trace') === null);
+    expect(toolCard).not.toBeNull();
+    expect(textBody).not.toBeUndefined();
+    const documentOrder = Array.from(container!.querySelectorAll('*'));
+    const toolIndex = documentOrder.indexOf(toolCard!);
+    const textIndex = documentOrder.indexOf(textBody!);
     expect(toolIndex).toBeGreaterThanOrEqual(0);
     expect(textIndex).toBeGreaterThanOrEqual(0);
     // 工具卡在前、总结在后
@@ -268,6 +290,172 @@ describe('renderChatMessageContentWithOptions', () => {
   });
 });
 
+describe('折叠执行过程', () => {
+  // 顶层 `beforeEach` 统一设了 never-collapse（本文件其余用例断言展开态结构），
+  // 因此这里每个用例都要显式切到目标档位。
+  const messageWithProcess: ChatMessage = {
+    id: 'assistant-process-collapse',
+    role: 'assistant',
+    content: '',
+    parts: [
+      { id: 'r1', type: 'reasoning', text: '先看一下现状。' },
+      {
+        id: 't1',
+        type: 'tool',
+        toolCallId: 'call-1',
+        toolName: 'bash',
+        input: {},
+        output: 'ok',
+        status: 'completed',
+      },
+      { id: 'x1', type: 'text', text: '一句话结论：没问题。' },
+    ],
+  };
+
+  it('默认档下历史消息的过程段折叠成一行，正文仍完整显示', () => {
+    useDisplayPreferencesStore.setState({ executionTraceMode: 'collapse-after-answer' });
+
+    render(
+      <>{renderChatMessageContentWithOptions(messageWithProcess, { presentationMode: 'chat' })}</>,
+    );
+
+    const container = document.querySelector('.assistant-rich-content');
+    expect(container).not.toBeNull();
+    // 过程段只剩折叠头，段内内容（工具卡）不渲染
+    expect(container?.querySelector('.execution-trace-header')).not.toBeNull();
+    expect(container?.querySelector('.execution-trace-body')).toBeNull();
+    // 摘要同时体现思考与命令
+    const summaryText = container?.querySelector('.execution-trace-summary')?.textContent ?? '';
+    expect(summaryText).toContain('思考');
+    expect(summaryText).toContain('运行了 1 次命令');
+    // 正文段不受折叠影响
+    expect(container?.textContent).toContain('一句话结论：没问题。');
+  });
+
+  it('「简洁」档没有必须可见项时整段不渲染（只留正文）', () => {
+    useDisplayPreferencesStore.setState({ executionTraceMode: 'minimal' });
+
+    render(
+      <>{renderChatMessageContentWithOptions(messageWithProcess, { presentationMode: 'chat' })}</>,
+    );
+
+    const container = document.querySelector('.assistant-rich-content');
+    expect(container).not.toBeNull();
+    expect(container?.querySelector('.execution-trace')).toBeNull();
+    expect(container?.textContent).toContain('一句话结论：没问题。');
+  });
+
+  /**
+   * 「简洁」档下「只有工具 / 只有思考」的消息必须**整条不渲染**。
+   *
+   * 旧实现只短路 `parts.length === 0`，而这类消息的 `parts` 明明有内容、只是全被档位
+   * 过滤掉了，于是留下一个带 `gap` 与 padding 的空 `assistant-rich-content` —— 界面上
+   * 是一条空白气泡。一个跑了 5 轮工具的回合就是 5 条空白消息。
+   */
+  it('「简洁」档下只有工具的纯过程消息整条不渲染（不留空白气泡）', () => {
+    useDisplayPreferencesStore.setState({ executionTraceMode: 'minimal' });
+
+    const toolsOnly: ChatMessage = {
+      id: 'minimal-tools-only',
+      role: 'assistant',
+      content: '',
+      parts: [
+        {
+          id: 'tool-only-1',
+          type: 'tool',
+          toolCallId: 'call-only-1',
+          toolName: 'bash',
+          input: {},
+          output: 'ok',
+          status: 'completed',
+        },
+      ],
+    };
+
+    const { container } = render(
+      <>{renderChatMessageContentWithOptions(toolsOnly, { presentationMode: 'chat' })}</>,
+    );
+
+    expect(container.querySelector('.assistant-rich-content')).toBeNull();
+    expect(container.textContent).toBe('');
+  });
+
+  it('「简洁」档下只有思考的消息同样整条不渲染', () => {
+    useDisplayPreferencesStore.setState({ executionTraceMode: 'minimal' });
+
+    const reasoningOnly: ChatMessage = {
+      id: 'minimal-reasoning-only',
+      role: 'assistant',
+      content: '',
+      parts: [{ id: 'reasoning-only-1', type: 'reasoning', text: '先想一下。' }],
+      reasoningBlocksEndedFlags: [true],
+    };
+
+    const { container } = render(
+      <>{renderChatMessageContentWithOptions(reasoningOnly, { presentationMode: 'chat' })}</>,
+    );
+
+    expect(container.querySelector('.assistant-rich-content')).toBeNull();
+  });
+
+  it('「简洁」档下待审批的工具仍然渲染（不得把审批入口藏掉）', () => {
+    useDisplayPreferencesStore.setState({ executionTraceMode: 'minimal' });
+
+    const pendingApproval: ChatMessage = {
+      id: 'minimal-pending-approval',
+      role: 'assistant',
+      content: '',
+      parts: [
+        {
+          id: 'pending-1',
+          type: 'tool',
+          toolCallId: 'call-pending-1',
+          toolName: 'bash',
+          input: { command: 'rm -rf build' },
+          status: 'paused',
+          pendingPermissionRequestId: 'req-pending-1',
+        },
+      ],
+    };
+
+    const { container } = render(
+      <>{renderChatMessageContentWithOptions(pendingApproval, { presentationMode: 'chat' })}</>,
+    );
+
+    expect(container.querySelector('.assistant-rich-content')).not.toBeNull();
+    // 卡片本体在，而不是只剩一个空壳。
+    expect(container.querySelector('[class*="tool-call"]')).not.toBeNull();
+  });
+
+  it('「简洁」档下 status=failed（无 isError）的工具仍然渲染', () => {
+    useDisplayPreferencesStore.setState({ executionTraceMode: 'minimal' });
+
+    const failedTool: ChatMessage = {
+      id: 'minimal-failed-tool',
+      role: 'assistant',
+      content: '',
+      parts: [
+        {
+          id: 'failed-1',
+          type: 'tool',
+          toolCallId: 'call-failed-1',
+          toolName: 'bash',
+          input: { command: 'false' },
+          output: 'command failed',
+          status: 'failed',
+        },
+      ],
+    };
+
+    const { container } = render(
+      <>{renderChatMessageContentWithOptions(failedTool, { presentationMode: 'chat' })}</>,
+    );
+
+    expect(container.querySelector('.assistant-rich-content')).not.toBeNull();
+    expect(container.querySelector('[class*="tool-call"]')).not.toBeNull();
+  });
+});
+
 describe('思考内容的折叠提示只有一层', () => {
   /** 超过消息级折叠阈值（1500 字符），用于触发 CollapsibleAssistantContent。 */
   const longReasoningText = Array.from(
@@ -286,6 +474,11 @@ describe('思考内容的折叠提示只有一层', () => {
   }
 
   it('长思考块内部不叠加消息级「展开全部」折叠（折叠态与展开态都不出现）', () => {
+    // 本用例要覆盖「折叠态 → 展开态」两态，而文件级 `beforeEach` 的「完全不折叠」档
+    // 会强制展开思考块（`AssistantReasoningBlock` 的 `expandByDefault`），起点就没有
+    // 「展开」按钮。这里显式切回默认档，把两态都走一遍。
+    useDisplayPreferencesStore.setState({ executionTraceMode: 'collapse-after-answer' });
+
     render(
       <>
         {renderChatMessageContentWithOptions(reasoningMessage('long-reasoning'), {
@@ -350,6 +543,9 @@ describe('思考内容的折叠提示只有一层', () => {
   });
 
   it('思考块内部的长代码块不再自折叠（展开思考后只有思考块自己的高度上限）', async () => {
+    // 同上一用例：需要从折叠态出发，才能验证「点击展开后」的行为。
+    useDisplayPreferencesStore.setState({ executionTraceMode: 'collapse-after-answer' });
+
     const codeFence = [
       '```ts',
       ...Array.from({ length: 150 }, (_, index) => `const value${index} = ${index};`),

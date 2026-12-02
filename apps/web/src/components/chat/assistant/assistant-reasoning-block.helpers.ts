@@ -45,6 +45,30 @@ export function getLocalReasoningLabel(options: {
   return options.total > 1 ? `${base} ${options.index + 1}` : base;
 }
 
+/**
+ * 思考耗时的紧凑文案（`12ms` / `3.4s` / `1m 20s`）。
+ *
+ * 无效值（未提供 / 负数 / NaN）返回 `null`，由调用方决定兜底文案：
+ * 思考块尾部徽标用「思考完成」，执行过程摘要只用「思考」二字。
+ * 两个调用方共用这一份格式化，不要各自手抄一遍秒/分换算。
+ */
+export function formatReasoningDuration(durationMs?: number): string | null {
+  if (typeof durationMs !== 'number' || !Number.isFinite(durationMs) || durationMs < 0) {
+    return null;
+  }
+  if (durationMs < 1000) {
+    return `${durationMs}ms`;
+  }
+  const seconds = durationMs / 1000;
+  if (seconds < 60) {
+    const formatted = seconds >= 10 ? seconds.toFixed(1) : seconds.toFixed(2);
+    return `${formatted}s`;
+  }
+  const minutes = Math.floor(seconds / 60);
+  const remainingSeconds = Math.round(seconds - minutes * 60);
+  return `${minutes}m ${remainingSeconds}s`;
+}
+
 export function shouldStreamLocalReasoningBlock(options: {
   ended?: boolean;
   hasActiveToolCall: boolean;

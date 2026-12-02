@@ -14,6 +14,7 @@ import { useDisplayPreferencesStore } from '../../../stores/settings/display-pre
 import { mergeReasoningDisplayBlocks } from '@openAwork/shared';
 import {
   type AssistantTracePayload,
+  type AssistantTraceToolCall,
   type ChatMessage,
   type ChatReasoningPart,
   type ChatToolPart,
@@ -60,6 +61,12 @@ import {
   IncidentReadableCard,
 } from '../../../pages/team/conversation/extras/incident-readable-card.js';
 import { groupMessageParts } from './parts-grouping-helper.js';
+import {
+  groupExecutionSegments,
+  isForcedVisibleProcessItem,
+  type ExecutionProcessItem,
+} from '../execution-trace/group-execution-segments.js';
+import { ExecutionTraceSection } from '../execution-trace/execution-trace-section.js';
 export { MessageRow } from './message-row.js';
 export { WelcomeScreen } from './welcome-screen.js';
 
@@ -127,6 +134,14 @@ export interface ChatToolRenderOptions {
     | undefined;
   selectedChildSessionId?: string | null;
   streaming?: boolean;
+  /**
+   * 该消息所属**回合**是否仍在进行（宿主按请求 id 判定）。
+   *
+   * 供「折叠执行过程」的「回答完成后折叠」档使用：回合进行中过程段保持展开，
+   * 回合结束后自动收成一行。**不得**用 `message.status` 代替 —— 网关按轮
+   * 持久化助手消息，中间轮在下一轮开始时就已 `completed`。
+   */
+  turnActive?: boolean;
   taskRuntimeLookup?: TaskToolRuntimeLookup;
 }
 
@@ -155,6 +170,10 @@ export function renderStreamingChatMessageContentWithOptions(
   return renderAssistantMessageContentValue(contentOrMessage, {
     ...options,
     streaming: true,
+    // 流式渲染本身就是「回合进行中」：未显式传入时按 true 处理。
+    // 否则「回答完成后折叠」档会在流式期间就把过程段收起来（默认档缺省
+    // `turnActive` = false，等于把「正在跑」误判成「已结算」）。
+    turnActive: options?.turnActive ?? true,
   });
 }
 
@@ -492,6 +511,7 @@ function renderAssistantMessageContentValue(
         selectedChildSessionId={options?.selectedChildSessionId}
         sessionId={options?.sessionId}
         taskRuntimeLookup={options?.taskRuntimeLookup}
+        turnActive={options?.turnActive === true}
       />
     );
   }
@@ -533,9 +553,8 @@ function AssistantPartsContent({
   );
   const streaming = options?.streaming === true;
   const showReasoningBlock = useDisplayPreferencesStore((s) => s.showReasoningBlock);
-  const reasoningExpandedByDefault = useDisplayPreferencesStore(
-    (s) => s.reasoningExpandedByDefault,
-  );
+  // 空壳短路需要与 `ExecutionTraceSection` 同源判定「这一档会不会把过程段整个隐掉」。
+  const executionTraceMode = useDisplayPreferencesStore((s) => s.executionTraceMode);
   const reasoningParts = parts.filter(
     (part): part is ChatReasoningPart => part.type === 'reasoning',
   );
@@ -585,11 +604,15 @@ function AssistantPartsContent({
   // `shouldStreamLocalReasoningBlock` 的 `hasAssistantText` 分支），因此这样
   // 恰好只有一个光标，且存在正文时不会退化为零。若给每个文本段都画，就会同时
   // 出现多个闪烁光标。
-  let activeTextPartIndex = -1;
-  for (let index = groupedParts.length - 1; index >= 0; index -= 1) {
-    const item = groupedParts[index];
-    if (item?.type === 'text' && item.part.text.trim().length > 0) {
-      activeTextPartIndex = index;
+  //
+  // 段聚合在分组**之后**：工具分组是段内的事，先分组合再聚段，折叠头的计数
+  // 才与展开后看到的一致。
+  const segments = groupExecutionSegments(groupedParts);
+  let activeTextSegmentKey: string | null = null;
+  for (let index = segments.length - 1; index >= 0; index -= 1) {
+    const segment = segments[index];
+    if (segment?.kind === 'text' && segment.part.text.trim().length > 0) {
+      activeTextSegmentKey = segment.key;
       break;
     }
   }
@@ -615,150 +638,207 @@ function AssistantPartsContent({
     return null;
   }
 
+  /**
+   * 「简洁」档把过程段整段过滤掉，于是「只有工具 / 只有思考」的消息会**只剩一个空壳**：
+   * `assistant-rich-content` 带着自己的 `gap` 与 padding 占住一条消息的位置，界面上
+   * 表现为一条空白气泡。一个跑了 5 轮工具的回合就是 5 条空白消息，这是该档最显眼的
+   * 展示缺陷（而上面的 `parts.length === 0` 短路覆盖不到——`parts` 明明有内容，
+   * 只是全被档位过滤掉了）。
+   *
+   * 判据必须与渲染层同源：正文段恒可见；过程段在非「简洁」档恒可见，在「简洁」档
+   * 只在含必须可见项时可见（`isForcedVisibleProcessItem` 与 `ExecutionTraceSection`
+   * 的白名单是同一个函数，两处口径分叉就会出现「算了说有、渲染出来是空」）。
+   */
+  const hidesProcessSegments = executionTraceMode === 'minimal';
+  const hasVisibleSegment = segments.some(
+    (segment) =>
+      segment.kind === 'text' ||
+      !hidesProcessSegments ||
+      segment.items.some((item) => isForcedVisibleProcessItem(item)),
+  );
+  if (!hasVisibleSegment && !message.modifiedFilesSummary) {
+    return null;
+  }
+
+  // 单个过程项的渲染。原先是 `groupedParts.map` 的回调体；抽出来是因为正文段与
+  // 过程段现在走两条路径：过程段整体交给 `ExecutionTraceSection` 折叠（它自己
+  // 用 `Fragment key` 包每一项，因此这里不再各自带 key）。
+  const renderProcessItem = (item: ExecutionProcessItem): React.ReactNode => {
+    if (item.type === 'reasoning') {
+      const part = item.part;
+      // 展示层合并：同一条消息的所有思考块只在首个思考块位置渲染。
+      if (!mergedReasoning || part.id !== mergedReasoning.id) {
+        return null;
+      }
+      if (!showReasoningBlock) {
+        if (options?.presentationMode === 'team') {
+          return null;
+        }
+        return (
+          <HiddenReasoningNotice
+            index={0}
+            streaming={streaming}
+            total={1}
+            content={mergedReasoning.text}
+            onToggle={() => toggleReasoning(mergedReasoning.id)}
+            expanded={expandedReasoningIds.has(mergedReasoning.id)}
+          />
+        );
+      }
+      return (
+        <AssistantReasoningBlock
+          content={mergedReasoning.text}
+          durationMs={mergedReasoning.durationMs}
+          ended={mergedReasoning.ended}
+          index={0}
+          messageStreaming={streaming}
+          renderBody={renderReasoningRichBody}
+          streaming={shouldStreamLocalReasoningBlock({
+            ended: mergedReasoning.ended,
+            hasActiveToolCall,
+            hasAssistantText,
+            index: 0,
+            streaming,
+            total: 1,
+          })}
+          total={1}
+        />
+      );
+    }
+    if (item.type === 'tool-group') {
+      // 分组的工具调用，渲染为可展开的 pill
+      return (
+        <GroupedToolCallPill
+          groupKey={item.groupKey}
+          toolName={item.toolName}
+          calls={item.calls.map((tp) => ({
+            toolCallId: tp.toolCallId,
+            toolName: tp.toolName,
+            input: tp.input,
+            output: tp.output,
+            fileDiffs: tp.fileDiffs,
+            isError: tp.isError,
+            kind: tp.kind,
+            status: tp.status,
+            durationMs: tp.durationMs,
+            pendingPermissionRequestId: tp.pendingPermissionRequestId,
+            resumedAfterApproval: tp.resumedAfterApproval,
+          }))}
+        />
+      );
+    }
+    if (item.type === 'tool-single') {
+      const part = item.part;
+      return renderToolCallContent({
+        reactKey: part.id,
+        attachments: part.attachments,
+        fileDiffs: part.fileDiffs,
+        kind: part.kind,
+        toolCallId: part.toolCallId,
+        toolName: part.toolName,
+        toolInput: part.input,
+        output: part.output,
+        isError: part.isError,
+        onOpenChildSession: options?.onOpenChildSession,
+        pendingPermissionRequestId: part.pendingPermissionRequestId,
+        approvalActions:
+          part.pendingPermissionRequestId && options?.resolveInlinePermissionActions
+            ? options.resolveInlinePermissionActions(part.pendingPermissionRequestId)
+            : undefined,
+        durationMs: part.durationMs,
+        resumedAfterApproval: part.resumedAfterApproval,
+        selectedChildSessionId: options?.selectedChildSessionId,
+        status: part.status,
+        taskRuntimeLookup: options?.taskRuntimeLookup,
+        sessionId: options?.sessionId,
+      });
+    }
+    if (item.type === 'event') {
+      const part = item.part;
+      // 压缩事件使用专门的 UICompaction 卡片渲染，而非通用事件行
+      if (part.payload.kind === 'compaction') {
+        const compactionCard = createCompactionCardContent({
+          title: part.payload.title?.trim() || 'compact',
+          summary: part.payload.message || '',
+          trigger: 'automatic',
+          phase:
+            part.payload.status === 'running'
+              ? 'started'
+              : part.payload.status === 'error'
+                ? 'failed'
+                : 'completed',
+        });
+        try {
+          return (
+            <GenerativeUIRenderer message={JSON.parse(compactionCard) as GenerativeUIMessage} />
+          );
+        } catch {
+          // Fall through to AssistantEventRow if parsing fails
+        }
+      }
+      return <AssistantEventRow payload={part.payload} />;
+    }
+    return null;
+  };
+
   return (
     <div className="assistant-rich-content" style={{ minWidth: 0, gap: 4 }}>
-      {groupedParts.map((item, idx) => {
-        if (item.type === 'reasoning') {
-          const part = item.part;
-          // 展示层合并：同一条消息的所有思考块只在首个思考块位置渲染。
-          if (!mergedReasoning || part.id !== mergedReasoning.id) {
-            return null;
-          }
-          if (!showReasoningBlock) {
-            if (options?.presentationMode === 'team') {
-              return null;
-            }
-            return (
-              <HiddenReasoningNotice
-                key={mergedReasoning.id}
-                index={0}
-                streaming={streaming}
-                total={1}
-                content={mergedReasoning.text}
-                onToggle={() => toggleReasoning(mergedReasoning.id)}
-                expanded={expandedReasoningIds.has(mergedReasoning.id)}
-              />
-            );
-          }
-          return (
-            <AssistantReasoningBlock
-              key={mergedReasoning.id}
-              content={mergedReasoning.text}
-              defaultExpanded={reasoningExpandedByDefault}
-              durationMs={mergedReasoning.durationMs}
-              ended={mergedReasoning.ended}
-              index={0}
-              messageStreaming={streaming}
-              renderBody={renderReasoningRichBody}
-              streaming={shouldStreamLocalReasoningBlock({
-                ended: mergedReasoning.ended,
-                hasActiveToolCall,
-                hasAssistantText,
-                index: 0,
-                streaming,
-                total: 1,
-              })}
-              total={1}
-            />
-          );
-        }
-        if (item.type === 'text') {
-          const part = item.part;
-          if (part.text.length === 0) return null;
+      {segments.map((segment) => {
+        if (segment.kind === 'text') {
           return (
             <AssistantRichContentBody
-              key={part.id}
-              content={part.text}
+              key={segment.key}
+              content={segment.part.text}
               streaming={streaming}
-              streamingCaret={streaming && idx === activeTextPartIndex}
+              streamingCaret={streaming && segment.key === activeTextSegmentKey}
               messageId={message.id}
             />
           );
         }
-        if (item.type === 'tool-group') {
-          // 分组的工具调用，渲染为可展开的 pill
-          return (
-            <GroupedToolCallPill
-              key={`group-${idx}-${item.groupKey}`}
-              groupKey={item.groupKey}
-              toolName={item.toolName}
-              calls={item.calls.map((tp) => ({
-                toolCallId: tp.toolCallId,
-                toolName: tp.toolName,
-                input: tp.input,
-                output: tp.output,
-                fileDiffs: tp.fileDiffs,
-                isError: tp.isError,
-                kind: tp.kind,
-                status: tp.status,
-                durationMs: tp.durationMs,
-                pendingPermissionRequestId: tp.pendingPermissionRequestId,
-                resumedAfterApproval: tp.resumedAfterApproval,
-              }))}
-            />
-          );
-        }
-        if (item.type === 'tool-single') {
-          const part = item.part;
-          return renderToolCallContent({
-            reactKey: part.id,
-            attachments: part.attachments,
-            fileDiffs: part.fileDiffs,
-            kind: part.kind,
-            toolCallId: part.toolCallId,
-            toolName: part.toolName,
-            toolInput: part.input,
-            output: part.output,
-            isError: part.isError,
-            onOpenChildSession: options?.onOpenChildSession,
-            pendingPermissionRequestId: part.pendingPermissionRequestId,
-            approvalActions:
-              part.pendingPermissionRequestId && options?.resolveInlinePermissionActions
-                ? options.resolveInlinePermissionActions(part.pendingPermissionRequestId)
-                : undefined,
-            durationMs: part.durationMs,
-            resumedAfterApproval: part.resumedAfterApproval,
-            selectedChildSessionId: options?.selectedChildSessionId,
-            status: part.status,
-            taskRuntimeLookup: options?.taskRuntimeLookup,
-            sessionId: options?.sessionId,
-          });
-        }
-        if (item.type === 'event') {
-          const part = item.part;
-          // 压缩事件使用专门的 UICompaction 卡片渲染，而非通用事件行
-          if (part.payload.kind === 'compaction') {
-            const compactionCard = createCompactionCardContent({
-              title: part.payload.title?.trim() || 'compact',
-              summary: part.payload.message || '',
-              trigger: 'automatic',
-              phase:
-                part.payload.status === 'running'
-                  ? 'started'
-                  : part.payload.status === 'error'
-                    ? 'failed'
-                    : 'completed',
-            });
-            try {
-              return (
-                <GenerativeUIRenderer
-                  key={part.id}
-                  message={JSON.parse(compactionCard) as GenerativeUIMessage}
-                />
-              );
-            } catch {
-              // Fall through to AssistantEventRow if parsing fails
-            }
-          }
-          return <AssistantEventRow key={part.id} payload={part.payload} />;
-        }
-        return null;
+        return (
+          <ExecutionTraceSection
+            key={segment.key}
+            items={segment.items}
+            collapsible={segment.collapsible}
+            turnActive={options?.turnActive === true}
+            renderItem={(item) => renderProcessItem(item)}
+          />
+        );
       })}
       {message.modifiedFilesSummary && (
         <ModifiedFilesSummaryCard summary={message.modifiedFilesSummary} />
       )}
     </div>
   );
+}
+
+/**
+ * 把扁平 trace 的工具调用塔成 `ChatToolPart`（过程段聚合需要 part 形态）。
+ *
+ * trace 的 `toolCallId` 可能缺失（旧数据），用 `seed` 补一个稳定 id：段内 key
+ * 与 React 重渲染的稳定性都依赖它。
+ */
+function toChatToolPart(call: AssistantTraceToolCall, seed: string): ChatToolPart {
+  const callId = call.toolCallId ?? `trace-tool-${seed}`;
+  return {
+    id: callId,
+    type: 'tool',
+    toolCallId: callId,
+    toolName: call.toolName,
+    input: call.input,
+    ...(call.kind ? { kind: call.kind } : {}),
+    ...(call.output !== undefined ? { output: call.output } : {}),
+    ...(call.fileDiffs !== undefined ? { fileDiffs: call.fileDiffs } : {}),
+    ...(call.isError !== undefined ? { isError: call.isError } : {}),
+    ...(call.status ? { status: call.status } : {}),
+    ...(call.durationMs !== undefined ? { durationMs: call.durationMs } : {}),
+    ...(call.pendingPermissionRequestId
+      ? { pendingPermissionRequestId: call.pendingPermissionRequestId }
+      : {}),
+    ...(call.resumedAfterApproval !== undefined
+      ? { resumedAfterApproval: call.resumedAfterApproval }
+      : {}),
+  };
 }
 
 function AssistantTraceContent({
@@ -773,6 +853,7 @@ function AssistantTraceContent({
   sessionId,
   streaming = false,
   taskRuntimeLookup,
+  turnActive = false,
 }: {
   messageId?: string;
   onOpenChildSession?: (sessionId: string) => void;
@@ -786,15 +867,16 @@ function AssistantTraceContent({
   sessionId?: string | undefined;
   streaming?: boolean;
   taskRuntimeLookup?: TaskToolRuntimeLookup;
+  /** 该消息所属回合是否仍在进行（见 `ChatToolRenderOptions.turnActive`）。 */
+  turnActive?: boolean;
 }) {
   const hasActiveToolCall = payload.toolCalls.some(
     (toolCall) => toolCall.status === 'running' || toolCall.status === 'paused',
   );
   const hasAssistantText = payload.text.trim().length > 0;
   const showReasoningBlockStreaming = useDisplayPreferencesStore((s) => s.showReasoningBlock);
-  const reasoningExpandedByDefaultStreaming = useDisplayPreferencesStore(
-    (s) => s.reasoningExpandedByDefault,
-  );
+  // 空壳短路需要与 `ExecutionTraceSection` 同源判定（见下方 `hasVisibleProcess`）。
+  const executionTraceMode = useDisplayPreferencesStore((s) => s.executionTraceMode);
 
   // 管理简化思考过程的展开/收起状态
   const [expandedReasoningIds, setExpandedReasoningIds] = useState<Set<string>>(new Set());
@@ -848,14 +930,52 @@ function AssistantTraceContent({
     }),
   );
 
-  return (
-    <div className="assistant-rich-content" style={{ minWidth: 0, gap: 4 }}>
-      {mergedReasoning !== null &&
-        (showReasoningBlockStreaming ? (
+  // trace 路径只有「思考 / 工具 / 正文」三段扁平信息，没有逐分片位置。
+  // 过程项按「思考 → 工具」构造；正文单独渲染在最后（见下方注释）。
+  const processItems: ExecutionProcessItem[] = [];
+  if (mergedReasoning !== null) {
+    processItems.push({
+      type: 'reasoning',
+      part: {
+        id: mergedReasoning.id,
+        type: 'reasoning',
+        text: mergedReasoning.text,
+        // trace 只带总时长、没有逐块起止；补成 [0, duration] 让折叠摘要能显示秒数
+        ...(typeof mergedReasoning.durationMs === 'number'
+          ? { startedAt: 0, endedAt: mergedReasoning.durationMs }
+          : {}),
+      },
+    });
+  }
+  for (const entry of groupConsecutiveTools(payload.toolCalls)) {
+    if (entry.kind === 'group') {
+      processItems.push({
+        type: 'tool-group',
+        groupKey: entry.groupKey,
+        toolName: entry.toolName,
+        calls: entry.calls.map((call, index) =>
+          toChatToolPart(call, `${entry.startIndex}-${index}`),
+        ),
+        startIndex: entry.startIndex,
+      });
+      continue;
+    }
+    processItems.push({
+      type: 'tool-single',
+      part: toChatToolPart(entry.call, `${entry.index}`),
+    });
+  }
+
+  const renderProcessItem = (item: ExecutionProcessItem): React.ReactNode => {
+    if (item.type === 'reasoning') {
+      const part = item.part;
+      if (!mergedReasoning || part.id !== mergedReasoning.id) {
+        return null;
+      }
+      if (showReasoningBlockStreaming) {
+        return (
           <AssistantReasoningBlock
-            key={mergedReasoning.id}
             content={mergedReasoning.text}
-            defaultExpanded={reasoningExpandedByDefaultStreaming}
             durationMs={mergedReasoning.durationMs}
             ended={mergedReasoning.ended}
             index={0}
@@ -871,57 +991,78 @@ function AssistantTraceContent({
             })}
             total={1}
           />
-        ) : presentationMode === 'team' ? null : (
-          <HiddenReasoningNotice
-            key={mergedReasoning.id}
-            index={0}
-            streaming={streaming}
-            total={1}
-            content={mergedReasoning.text}
-            onToggle={() => toggleReasoning(mergedReasoning.id)}
-            expanded={expandedReasoningIds.has(mergedReasoning.id)}
-          />
-        ))}
-      {/* Collapse runs of ≥2 consecutive read/grep/glob calls into a
-          single grouped pill so a session that reads 8 files in a row
-          doesn't blow out the message column. The helper preserves
-          the original index so the React key stays stable across
-          re-renders even when group boundaries shift. */}
-      {groupConsecutiveTools(payload.toolCalls).map((entry) => {
-        if (entry.kind === 'group') {
-          return (
-            <GroupedToolCallPill
-              key={`group-${entry.startIndex}-${entry.groupKey}`}
-              groupKey={entry.groupKey}
-              toolName={entry.toolName}
-              calls={entry.calls}
-            />
-          );
-        }
-        const toolCall = entry.call;
-        return renderToolCallContent({
-          reactKey: `${toolCall.toolName}-${entry.index}`,
-          kind: toolCall.kind,
-          toolCallId: toolCall.toolCallId,
-          toolName: toolCall.toolName,
-          toolInput: toolCall.input,
-          output: toolCall.output,
-          fileDiffs: toolCall.fileDiffs,
-          isError: toolCall.isError,
-          onOpenChildSession,
-          pendingPermissionRequestId: toolCall.pendingPermissionRequestId,
-          approvalActions:
-            toolCall.pendingPermissionRequestId && resolveInlinePermissionActions
-              ? resolveInlinePermissionActions(toolCall.pendingPermissionRequestId)
-              : undefined,
-          durationMs: toolCall.durationMs,
-          resumedAfterApproval: toolCall.resumedAfterApproval,
-          selectedChildSessionId,
-          status: toolCall.status,
-          taskRuntimeLookup,
-          sessionId,
-        });
-      })}
+        );
+      }
+      if (presentationMode === 'team') {
+        return null;
+      }
+      return (
+        <HiddenReasoningNotice
+          index={0}
+          streaming={streaming}
+          total={1}
+          content={mergedReasoning.text}
+          onToggle={() => toggleReasoning(mergedReasoning.id)}
+          expanded={expandedReasoningIds.has(mergedReasoning.id)}
+        />
+      );
+    }
+    if (item.type === 'tool-group') {
+      return (
+        <GroupedToolCallPill groupKey={item.groupKey} toolName={item.toolName} calls={item.calls} />
+      );
+    }
+    if (item.type === 'tool-single') {
+      const part = item.part;
+      return renderToolCallContent({
+        reactKey: part.id,
+        kind: part.kind,
+        toolCallId: part.toolCallId,
+        toolName: part.toolName,
+        toolInput: part.input,
+        output: part.output,
+        fileDiffs: part.fileDiffs,
+        isError: part.isError,
+        onOpenChildSession,
+        pendingPermissionRequestId: part.pendingPermissionRequestId,
+        approvalActions:
+          part.pendingPermissionRequestId && resolveInlinePermissionActions
+            ? resolveInlinePermissionActions(part.pendingPermissionRequestId)
+            : undefined,
+        durationMs: part.durationMs,
+        resumedAfterApproval: part.resumedAfterApproval,
+        selectedChildSessionId,
+        status: part.status,
+        taskRuntimeLookup,
+        sessionId,
+      });
+    }
+    return null;
+  };
+
+  /**
+   * 「简洁」档会隐掉整个过程段，于是「只有工具 / 只有思考」的 trace 消息会只剩一个空壳
+   * —— 与 `AssistantPartsContent` 同一缺陷、同一判据（两处必须同时成立，否则同一条消息
+   * 走 parts 路径时干净、刷新后走 trace 路径又多出一条空白）。
+   */
+  const hidesProcessSegments = executionTraceMode === 'minimal';
+  const hasVisibleProcess =
+    processItems.length > 0 &&
+    (!hidesProcessSegments || processItems.some((item) => isForcedVisibleProcessItem(item)));
+  if (!hasVisibleProcess && payload.text.length === 0 && !payload.modifiedFilesSummary) {
+    return null;
+  }
+
+  return (
+    <div className="assistant-rich-content" style={{ minWidth: 0, gap: 4 }}>
+      {processItems.length > 0 && (
+        <ExecutionTraceSection
+          items={processItems}
+          collapsible={processItems.length >= 2}
+          turnActive={turnActive}
+          renderItem={(item) => renderProcessItem(item)}
+        />
+      )}
       {/* 正文排在工具卡**之后**：一轮里模型通常先跑工具、最后才写总结（收尾轮
           `tool_use → … → text`）。扁平 trace 没有段序信息，只能按「先执行、后总结」
           重建；正文放在工具卡之前会把总结顶到上面，与真实顺序整块颠倒——而运行中

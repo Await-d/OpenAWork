@@ -30,7 +30,6 @@ function formatReasoningEndedBadge(durationMs?: number): string {
 // allowing recovery commits to skip the embedded markdown re-parse here.
 export const AssistantReasoningBlock = memo(function AssistantReasoningBlock({
   content,
-  defaultExpanded = false,
   durationMs,
   ended = false,
   index,
@@ -40,8 +39,6 @@ export const AssistantReasoningBlock = memo(function AssistantReasoningBlock({
   total,
 }: {
   content: string;
-  /** 控制折叠初始状态。为 true 时不折叠（用于显示设置中的"推理过程默认展开"）。 */
-  defaultExpanded?: boolean;
   durationMs?: number;
   ended?: boolean;
   index: number;
@@ -54,18 +51,42 @@ export const AssistantReasoningBlock = memo(function AssistantReasoningBlock({
   const reasoningExpandedByDefaultPref = useDisplayPreferencesStore(
     (s) => s.reasoningExpandedByDefault,
   );
+  /**
+   * 「完全不折叠」档（`executionTraceMode`）是过程级总策略，要求过程始终展开，
+   * 因此它**优先于** `reasoningExpandedByDefault` 细项。
+   *
+   * 这里不再有 `defaultExpanded` prop：它从未被本组件使用（状态一直自读 store），
+   * 留着只会让调用方以为“传 true 就能强制展开”。现在默认展开只有一个合成
+   * 入口 `expandByDefault`。
+   */
+  const executionTraceMode = useDisplayPreferencesStore((s) => s.executionTraceMode);
+  const expandByDefault = executionTraceMode === 'never-collapse' || reasoningExpandedByDefaultPref;
 
   // 使用用户设置作为初始值，但仍允许手动展开/折叠
-  const [expanded, setExpanded] = useState(reasoningExpandedByDefaultPref);
+  const [expanded, setExpanded] = useState(expandByDefault);
 
   // 当设置变化时，重置展开状态（仅当用户没有手动操作过时）
   const [userInteracted, setUserInteracted] = useState(false);
 
+  /**
+   * **换档时必须丢弃手动覆盖**（与 `useExecutionTraceCollapse` 的 `setOverride(null)` 同口径）。
+   *
+   * 否则：用户在「回答完成后折叠」档手动收起过思考块 → `userInteracted` 恒为 true →
+   * 之后切到「完全不折叠」档，思考块仍保持收起 —— 档位名与行为又对不上，且**不会自愈**
+   * （只有重新挂载组件才会恢复）。
+   *
+   * 只跟 `executionTraceMode`，**不跟 `expandByDefault`**：后者由「档位 OR 细项」合成，
+   * 跟着它会让用户在设置里拨动 `reasoningExpandedByDefault` 时也丢掉手动覆盖。
+   */
+  useEffect(() => {
+    setUserInteracted(false);
+  }, [executionTraceMode]);
+
   useEffect(() => {
     if (!userInteracted) {
-      setExpanded(reasoningExpandedByDefaultPref);
+      setExpanded(expandByDefault);
     }
-  }, [reasoningExpandedByDefaultPref, userInteracted]);
+  }, [expandByDefault, userInteracted]);
 
   const label = getLocalReasoningLabel({ index, streaming, total });
   const lineCount = content.split('\n').length;

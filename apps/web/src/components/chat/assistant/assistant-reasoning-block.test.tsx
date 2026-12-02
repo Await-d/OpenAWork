@@ -175,6 +175,159 @@ describe('AssistantReasoningBlock - 响应显示设置变化', () => {
   });
 });
 
+/**
+ * 「完全不折叠」档（`executionTraceMode`）是过程级总策略：它**优先于**
+ * `reasoningExpandedByDefault` 细项，强制展开思考块。若不加这条覆盖，用户选了
+ * 「完全不折叠」却看到折叠的思考块，档位名与行为就自相矛盾。
+ */
+describe('AssistantReasoningBlock - 「完全不折叠」档强制展开', () => {
+  const mockRenderBody = vi.fn((content: string) => <div>{content}</div>);
+  const multiLineContent = `这是一段\n多行\n推理内容`;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('executionTraceMode 为 never-collapse 时无视 reasoningExpandedByDefault=false', () => {
+    vi.mocked(useDisplayPreferencesStore).mockImplementation((selector: any) =>
+      selector({ reasoningExpandedByDefault: false, executionTraceMode: 'never-collapse' }),
+    );
+
+    const { container } = render(
+      <AssistantReasoningBlock
+        content={multiLineContent}
+        index={0}
+        total={1}
+        ended={true}
+        renderBody={mockRenderBody}
+      />,
+    );
+
+    const section = container.querySelector('.assistant-reasoning-block');
+    expect(section?.getAttribute('data-collapsed')).toBeNull();
+    expect(within(container).queryByText('展开')).toBeNull();
+  });
+
+  it('非 never-collapse 档仍按 reasoningExpandedByDefault 折叠（档位不越权）', () => {
+    vi.mocked(useDisplayPreferencesStore).mockImplementation((selector: any) =>
+      selector({ reasoningExpandedByDefault: false, executionTraceMode: 'collapse-always' }),
+    );
+
+    const { container } = render(
+      <AssistantReasoningBlock
+        content={multiLineContent}
+        index={0}
+        total={1}
+        ended={true}
+        renderBody={mockRenderBody}
+      />,
+    );
+
+    const section = container.querySelector('.assistant-reasoning-block');
+    expect(section?.getAttribute('data-collapsed')).toBe('true');
+    expect(within(container).getByText('展开')).toBeTruthy();
+  });
+
+  /**
+   * 手动覆盖是**当前档位内**的临时意图，不是跨档的持久选择。
+   *
+   * 不丢弃的话：用户在 A 档手动展开过思考块 → `userInteracted` 恒为 true →
+   * 切到 B 档后思考块仍是展开，而 B 档的默认态是折叠；若 B 档是「完全不折叠」
+   * 则方向相反（收起后切过去仍收起）。两种都不会自愈（只有重新挂载才恢复）。
+   */
+  it('换档后丢弃手动覆盖，回到新档位的默认态', () => {
+    const mockStore = vi.mocked(useDisplayPreferencesStore);
+    mockStore.mockImplementation((selector: any) =>
+      selector({ reasoningExpandedByDefault: false, executionTraceMode: 'collapse-after-answer' }),
+    );
+
+    const { container, rerender } = render(
+      <AssistantReasoningBlock
+        content={multiLineContent}
+        index={0}
+        total={1}
+        ended={true}
+        renderBody={mockRenderBody}
+      />,
+    );
+
+    // A 档默认折叠；用户手动展开。
+    expect(
+      container.querySelector('.assistant-reasoning-block')?.getAttribute('data-collapsed'),
+    ).toBe('true');
+    fireEvent.click(within(container).getByText('展开'));
+    expect(
+      container.querySelector('.assistant-reasoning-block')?.getAttribute('data-collapsed'),
+    ).toBeNull();
+
+    // 切到 B 档：两档的 `expandByDefault` 都是 false，唯一变化只有档位本身 ——
+    // 若不在换档时复位 `userInteracted`，这里会一直停在展开。
+    //
+    // 注意 `index` 必须一起变：本组件是 `memo` 的，只换 store 值时 props 全等、
+    // React 会直接跳过重渲染，新档位根本读不进来（那样测的就不是换了档）。
+    mockStore.mockImplementation((selector: any) =>
+      selector({ reasoningExpandedByDefault: false, executionTraceMode: 'collapse-always' }),
+    );
+    rerender(
+      <AssistantReasoningBlock
+        content={multiLineContent}
+        index={1}
+        total={1}
+        ended={true}
+        renderBody={mockRenderBody}
+      />,
+    );
+
+    expect(
+      container.querySelector('.assistant-reasoning-block')?.getAttribute('data-collapsed'),
+    ).toBe('true');
+  });
+
+  it('切到「完全不折叠」档时，即便此前手动收起过也强制展开', () => {
+    const mockStore = vi.mocked(useDisplayPreferencesStore);
+    mockStore.mockImplementation((selector: any) =>
+      selector({ reasoningExpandedByDefault: true, executionTraceMode: 'collapse-always' }),
+    );
+
+    const { container, rerender } = render(
+      <AssistantReasoningBlock
+        content={multiLineContent}
+        index={0}
+        total={1}
+        ended={true}
+        renderBody={mockRenderBody}
+      />,
+    );
+
+    // 细项开着 → 默认展开；用户手动收起。
+    expect(
+      container.querySelector('.assistant-reasoning-block')?.getAttribute('data-collapsed'),
+    ).toBeNull();
+    fireEvent.click(within(container).getByText('收起'));
+    expect(
+      container.querySelector('.assistant-reasoning-block')?.getAttribute('data-collapsed'),
+    ).toBe('true');
+
+    mockStore.mockImplementation((selector: any) =>
+      selector({ reasoningExpandedByDefault: true, executionTraceMode: 'never-collapse' }),
+    );
+    // `index` 一并变化以穿透 `memo`（同上一用例的理由）。
+    rerender(
+      <AssistantReasoningBlock
+        content={multiLineContent}
+        index={1}
+        total={1}
+        ended={true}
+        renderBody={mockRenderBody}
+      />,
+    );
+
+    expect(
+      container.querySelector('.assistant-reasoning-block')?.getAttribute('data-collapsed'),
+    ).toBeNull();
+  });
+});
+
 describe('AssistantReasoningBlock - 流式进行中的实时预览折叠', () => {
   const mockRenderBody = vi.fn((content: string) => <div>{content}</div>);
 
