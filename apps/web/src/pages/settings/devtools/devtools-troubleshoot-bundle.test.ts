@@ -457,6 +457,57 @@ describe('summarizeIssues 性质拆分', () => {
     expect(summary.total).toBe(1);
   });
 
+  it('HTTP 400 / 413 / 422 归入「预期拒绝」，404 仍留在需人工判断', () => {
+    const summary = summarizeIssues({
+      diagnostics: [],
+      errorLogs: [
+        {
+          level: 'error',
+          message: 'GET /ssh/file → 400',
+          timestamp: 0,
+          requestId: 'req-ssh-directory',
+          // 真实形状：`request_workflow` 的步骤数组，状态码藏在 `fields.statusCode` 里。
+          output: [
+            {
+              name: 'request.handle',
+              status: 'error',
+              fields: { method: 'GET', path: '/ssh/file', statusCode: 400 },
+              children: [
+                {
+                  name: 'ssh.file.read',
+                  status: 'error',
+                  message: '远端路径是目录，无法作为文件预览。',
+                },
+              ],
+            },
+          ],
+        },
+        {
+          // 404 刻意不收：它可能是「前端调了不存在的路由」这种真接线错误。
+          level: 'error',
+          message: 'GET /sessions/x → 404',
+          timestamp: 0,
+          requestId: 'req-missing-route',
+          output: [
+            {
+              name: 'request.handle',
+              status: 'error',
+              fields: { method: 'GET', path: '/sessions/x', statusCode: 404 },
+            },
+          ],
+        },
+      ],
+      workers: [],
+    });
+
+    // 400 是「请求本身不合法」：客户端按提示纠正即可（这里是改为进入目录），
+    // 不是服务端故障；留在 `other` 会把真缺陷淹掉。
+    expect(summary.breakdown.expectedRejection).toBe(1);
+    // 404 不在名单里：路由 / 资源缺失常常指向真的接线错误，必须留给人看。
+    expect(summary.breakdown.other).toBe(1);
+    expect(summary.total).toBe(2);
+  });
+
   it('并发保护（SESSION_ALREADY_RUNNING）归入独立类别，不再算需人工判断', () => {
     const summary = summarizeIssues({
       diagnostics: [

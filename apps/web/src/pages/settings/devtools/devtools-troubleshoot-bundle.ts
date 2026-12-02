@@ -59,6 +59,7 @@ export type IssueCategory =
   | 'benign-exit'
   | 'transport'
   | 'capability-unavailable'
+  | 'expected-rejection'
   | 'concurrency-guard'
   | 'other';
 
@@ -89,6 +90,19 @@ export interface IssueBreakdown {
    * 真缺陷越显眼。
    */
   capabilityUnavailable: number;
+  /**
+   * 预期拒绝：服务端按契约拒绝了这次请求，**请求本身不合法**，按提示纠正即可。
+   *
+   * 典型是 `GET /ssh/file` 指向目录（400，客户端应改为进入目录）、上传超过
+   * 体积上限（413）、语义校验失败（422）。这类记录带可执行的纠正指引，既不
+   * 是服务端故障，也不需要读者去翻日志——它只差客户端改一个参数。
+   *
+   * **刻意只收 400 / 413 / 422**：401 / 403（凭据 / 权限可能是真配置问题）、
+   * 404（路由或资源缺失，常指向真的接线错误）、409（并发保护另有专门类别）、
+   * 429（容量问题）、5xx（服务端故障）一律留在 `other`。分类只会「少分」
+   * 不会「误藏」。
+   */
+  expectedRejection: number;
   /**
    * 客户端主动断开在途请求。
    *
@@ -124,6 +138,7 @@ const ISSUE_CATEGORY_LABELS: Record<IssueCategory, string> = {
   'benign-exit': '退出码语义正常（未匹配 / 有差异，非失败）',
   transport: '网络 / 超时',
   'capability-unavailable': '能力未启用（服务端不支持该功能，已给出配置指引）',
+  'expected-rejection': '预期拒绝（请求本身不合法，按提示纠正即可）',
   'concurrency-guard': '并发保护（上一回合仍在跑，消息已回流到待发队列）',
   other: '需人工判断',
 };
@@ -344,6 +359,34 @@ function isCapabilityUnavailable(record: { message: string; output?: unknown }):
 }
 
 /**
+ * 会被归为「预期拒绝」的 HTTP 状态码。
+ *
+ * 只收「请求本身不合法」这一档：400 参数 / 路径不合法、413 载荷超限、
+ * 422 语义校验失败。**不收** 401 / 403（凭据与权限可能是真配置问题）、
+ * 404（路由或资源缺失，常指向真的接线错误）、409（并发保护另有专门类别）、
+ * 429（容量问题）——这些留在「需人工判断」。
+ */
+const EXPECTED_REJECTION_STATUS_CODES: ReadonlySet<number> = new Set([400, 413, 422]);
+
+/**
+ * 判定一条记录是「预期拒绝」。
+ *
+ * 与 `isCapabilityUnavailable` 同法读 workflow 步骤里的 `fields.statusCode`：
+ * 状态码是协议层事实，而 4xx 的文案会随版本改。
+ */
+function isExpectedRejection(record: { message: string; output?: unknown }): boolean {
+  const steps = record.output;
+  if (!Array.isArray(steps)) return false;
+  return steps.some((step) => {
+    if (step === null || typeof step !== 'object') return false;
+    const fields = (step as Record<string, unknown>)['fields'];
+    if (fields === null || typeof fields !== 'object') return false;
+    const statusCode = (fields as Record<string, unknown>)['statusCode'];
+    return typeof statusCode === 'number' && EXPECTED_REJECTION_STATUS_CODES.has(statusCode);
+  });
+}
+
+/**
  * 判定一条记录的性质。
  *
  * 只认结构化信号与网关硬编码文案：`kind: 'aborted'` 由 bash 工具在用户中止时
@@ -364,6 +407,11 @@ function classifyIssue(record: { message: string; output?: unknown }): IssueCate
 
   // 能力未启用同样在传输标记之前判：501 是协议层事实，比任何文案匹配都硬。
   if (isCapabilityUnavailable(record)) return 'capability-unavailable';
+
+  // 预期拒绝（400 / 413 / 422）同样按状态码判：它表示请求本身不合法、
+  // 客户端按提示纠正即可，不是服务端故障。文案匹配之前判，避免 4xx 文案
+  // 随版本变化后整类失配。
+  if (isExpectedRejection(record)) return 'expected-rejection';
 
   // 退出码语义正常的退出，必须在传输标记之前判：`grep ': EOF'` 这类命令的
   // 自身输出会命中 `TRANSPORT_OUTPUT_MARKERS`，若先跑错误标记就会被错归成
@@ -406,6 +454,7 @@ function toBreakdownKey(category: IssueCategory): keyof IssueBreakdown {
   if (category === 'benign-exit') return 'benignExit';
   if (category === 'transport') return 'transport';
   if (category === 'capability-unavailable') return 'capabilityUnavailable';
+  if (category === 'expected-rejection') return 'expectedRejection';
   if (category === 'concurrency-guard') return 'concurrencyGuard';
   return 'other';
 }
@@ -423,6 +472,7 @@ function buildIssueBreakdownLines(breakdown: IssueBreakdown): string[] {
     breakdown.transport +
     breakdown.userAbort +
     breakdown.capabilityUnavailable +
+    breakdown.expectedRejection +
     breakdown.concurrencyGuard;
   if (ignorable === 0) return [];
 
@@ -440,6 +490,9 @@ function buildIssueBreakdownLines(breakdown: IssueBreakdown): string[] {
     lines.push(
       `  - 能力未启用（服务端不支持该功能，已给出配置指引）：${breakdown.capabilityUnavailable} 项`,
     );
+  }
+  if (breakdown.expectedRejection > 0) {
+    lines.push(`  - 预期拒绝（请求本身不合法，按提示纠正即可）：${breakdown.expectedRejection} 项`);
   }
   if (breakdown.concurrencyGuard > 0) {
     lines.push(
@@ -555,6 +608,7 @@ export function summarizeIssues(input: {
     benignExit: 0,
     transport: 0,
     capabilityUnavailable: 0,
+    expectedRejection: 0,
     userAbort: 0,
     concurrencyGuard: 0,
   };
