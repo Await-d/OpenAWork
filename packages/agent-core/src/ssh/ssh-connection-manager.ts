@@ -47,6 +47,25 @@ const SSH_EXEC_MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
 const SSH_SFTP_TIMEOUT_MS = 60_000;
 
 /**
+ * 单次 `listFiles` 内允许同时在飞的符号链接 `stat` 数。
+ *
+ * 只有符号链接才会补 stat（见 `listFiles`），但一个装满链接的目录仍可能有上百条：
+ * 串行会把「打开目录」拖成 N 个往返，无界并发又会在同一条 SFTP 通道上排几百个请求。
+ * 8 与工作区快照批量读 HEAD 的既有取值同量级。
+ */
+const SSH_SFTP_LINK_STAT_CONCURRENCY = 8;
+
+/**
+ * 一批符号链接补判的**总**预算。
+ *
+ * 单次 `stat` 的上限是 {@link SSH_SFTP_TIMEOUT_MS}（60s），而链接数是目录相关的：
+ * 远端通道半死（`readdir` 能回包、`stat` 不回）时，100 个链接按并发 8 排队就是
+ * 最坏 13 轮 × 60s ≈ 13 分钟，用户点开一个目录会卡到没有任何反馈。这里给整批一个
+ * 总预算，超时后剩余条目保持「判不出来」的原判定（file），与改动前 60s 的量级一致。
+ */
+const SSH_SFTP_LINK_STAT_BUDGET_MS = SSH_SFTP_TIMEOUT_MS;
+
+/**
  * Memory ceiling for an SFTP file *preview* (`readFile`). ssh2's `sftp.readFile`
  * buffers the ENTIRE remote file into memory before its callback fires, so a
  * multi-GB remote file (the path is user-supplied via `GET /ssh/file`) would
@@ -367,6 +386,11 @@ interface SSHConnectionManagerOptions {
    * 注入小值以覆盖「冷却期内不重复重建」分支，生产无需配置。
    */
   selfHealCooldownMs?: number;
+  /**
+   * 一批符号链接补判的总预算（ms），默认 {@link SSH_SFTP_LINK_STAT_BUDGET_MS}。
+   * 注入小值可在测试里覆盖「远端 stat 不响应」分支，生产无需配置。
+   */
+  sftpLinkStatBudgetMs?: number;
 }
 
 type SSHClient = SSHTerminalClient & {
@@ -386,6 +410,22 @@ type SSHStream = {
   destroy?: () => void;
 };
 
+/**
+ * `readdir` 的条目（ssh2 `FileEntry` 的子集）。
+ *
+ * `attrs` 是 **lstat** 语义：指向目录的符号链接 `isDirectory()` 为 false、
+ * `isSymbolicLink()` 为 true。部分 SFTP 实现不回 permissions 字段，此时两个
+ * predicate 都恒为 false，只能退到 `longname` 的首字符（`lrwxrwxrwx …`）。
+ */
+type SftpReadDirEntry = {
+  filename: string;
+  longname?: string;
+  attrs?: { isDirectory?: () => boolean; isSymbolicLink?: () => boolean };
+};
+
+/** `stat` 返回（**跟随**符号链接后的真实类型）。 */
+type SftpStatResult = { size?: number; isDirectory?: () => boolean };
+
 type SFTPWrapper = {
   on?: (event: 'close' | 'error', listener: () => void) => unknown;
   end?: () => void;
@@ -400,21 +440,8 @@ type SFTPWrapper = {
     opts: { encoding?: string },
     cb: (err: Error | undefined) => void,
   ) => void;
-  readdir: (
-    path: string,
-    cb: (
-      err: Error | undefined,
-      list: Array<{
-        filename: string;
-        longname?: string;
-        attrs?: { isDirectory?: () => boolean };
-      }>,
-    ) => void,
-  ) => void;
-  stat?: (
-    path: string,
-    cb: (err: Error | undefined, stats: { size?: number; isDirectory?: () => boolean }) => void,
-  ) => void;
+  readdir: (path: string, cb: (err: Error | undefined, list: SftpReadDirEntry[]) => void) => void;
+  stat?: (path: string, cb: (err: Error | undefined, stats: SftpStatResult) => void) => void;
   createReadStream?: (path: string, opts: { start: number; end: number }) => Readable;
 };
 
@@ -462,6 +489,98 @@ function withSftpTimeout<T>(
   });
 }
 
+/**
+ * `readdir` 条目是否**本身就是目录**（不跟随符号链接）。
+ *
+ * `attrs` 缺失 mode 时 predicate 恒为 false，退到 `longname` 首字符——与
+ * `listFiles` 历史实现同口径（Windows OpenSSH 的 longname 不是 ls 风格，两处
+ * 一起退化为「标成 file」，由 readFile 的目录守卫兜底）。
+ */
+function isDirectoryReadDirEntry(entry: SftpReadDirEntry): boolean {
+  return entry.attrs?.isDirectory?.() === true || entry.longname?.startsWith('d') === true;
+}
+
+/** `readdir` 条目是否是符号链接（lstat 语义，`isDirectory()` 对它恒为 false）。 */
+function isSymbolicLinkReadDirEntry(entry: SftpReadDirEntry): boolean {
+  return entry.attrs?.isSymbolicLink?.() === true || entry.longname?.startsWith('l') === true;
+}
+
+/**
+ * 跟随符号链接 `stat` 一次，判断它指向的是不是目录。
+ *
+ * 失败（断链 / 无权限 / 超时）返回 `null` 让调用方保持原判定：列表是浏览入口，
+ * 不能因为一条断链就整页报错，也不能因为判不出来就把链接藏掉。
+ */
+async function statLinkTargetIsDirectory(
+  statFn: NonNullable<SFTPWrapper['stat']>,
+  remotePath: string,
+): Promise<boolean | null> {
+  try {
+    return await withSftpTimeout<boolean>('stat', (resolve, reject) => {
+      statFn(remotePath, (err, stats) => {
+        if (err) {
+          reject(err instanceof Error ? err : new Error(String(err)));
+          return;
+        }
+        resolve(typeof stats?.isDirectory === 'function' ? stats.isDirectory() === true : false);
+      });
+    });
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 给一段工作套上总预算：超时即返回，底层工作继续跑但结果被丢弃。
+ *
+ * 只用于 `listFiles` 的符号链接补判。调用方用的是**当时的**快照，所以迟到的
+ * `stat` 回调不会改写已经返回的条目。
+ */
+function withDeadline(work: Promise<void>, budgetMs: number): Promise<void> {
+  if (budgetMs <= 0) return work;
+  return new Promise<void>((resolve) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = (): void => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve();
+    };
+    timer = setTimeout(finish, budgetMs);
+    (timer as { unref?: () => void }).unref?.();
+    void work.then(finish, finish);
+  });
+}
+
+/**
+ * 有界并发地跑一批异步任务（`limit` 与条数取小），并受 `budgetMs` 总预算约束。
+ *
+ * 只用于 `listFiles` 的符号链接补判：任务本身必须自己吞掉失败，这里的语义是
+ * 「尽量都跑完」，任一失败都不该中断其余条目。
+ */
+async function runWithConcurrency<T>(
+  items: readonly T[],
+  limit: number,
+  task: (item: T) => Promise<void>,
+  budgetMs: number,
+): Promise<void> {
+  if (items.length === 0) return;
+  let cursor = 0;
+  const workerCount = Math.min(Math.max(limit, 1), items.length);
+  const work = Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (cursor < items.length) {
+        const item = items[cursor];
+        cursor += 1;
+        if (item === undefined) continue;
+        await task(item);
+      }
+    }),
+  ).then(() => undefined);
+  await withDeadline(work, budgetMs);
+}
+
 export class SSHConnectionManagerImpl implements SSHConnectionManager {
   private connections = new Map<string, SSHConnection>();
   private clients = new Map<string, SSHClient>();
@@ -491,6 +610,7 @@ export class SSHConnectionManagerImpl implements SSHConnectionManager {
   private readonly trustedKeys = new Map<string, string>();
   private readonly clientFactory: () => Promise<SSHClient>;
   private readonly selfHealCooldownMs: number;
+  private readonly sftpLinkStatBudgetMs: number;
   /**
    * 通道耗尽自愈状态(按连接)。`channelFailures` 记录连续「通道打开失败」
    * 次数,任何一次通道成功打开都会清零;达到 {@link SSH_CHANNEL_EXHAUSTION_THRESHOLD}
@@ -516,6 +636,7 @@ export class SSHConnectionManagerImpl implements SSHConnectionManager {
       });
     this.clientFactory = options.clientFactory ?? loadSSHClient;
     this.selfHealCooldownMs = options.selfHealCooldownMs ?? SSH_SELF_HEAL_COOLDOWN_MS;
+    this.sftpLinkStatBudgetMs = options.sftpLinkStatBudgetMs ?? SSH_SFTP_LINK_STAT_BUDGET_MS;
   }
 
   addConnection(conn: SSHConnection): void {
@@ -979,24 +1100,55 @@ export class SSHConnectionManagerImpl implements SSHConnectionManager {
 
   async listFiles(id: string, remotePath: string): Promise<SSHFileEntry[]> {
     const sftp = await this.getSftp(id);
-    return withSftpTimeout<SSHFileEntry[]>('readdir', (resolve, reject) => {
+    const entries = await withSftpTimeout<SftpReadDirEntry[]>('readdir', (resolve, reject) => {
       sftp.readdir(remotePath, (err, list) => {
         if (err) {
           reject(err instanceof Error ? err : new Error(String(err)));
           return;
         }
-        resolve(
-          list.map((file) => ({
-            name: file.filename,
-            path: `${remotePath.replace(/\/$/, '')}/${file.filename}`,
-            kind:
-              file.attrs?.isDirectory?.() || file.longname?.startsWith('d')
-                ? ('directory' as const)
-                : ('file' as const),
-          })),
-        );
+        resolve(list);
       });
     });
+
+    const basePath = remotePath.replace(/\/$/, '');
+    const kinds: Array<SSHFileEntry['kind']> = entries.map((file) =>
+      isDirectoryReadDirEntry(file) ? 'directory' : 'file',
+    );
+
+    // 指向目录的符号链接必须**再 stat 一次**（SFTP 的 stat 跟随链接）：`readdir`
+    // 给的是 lstat 语义，不补这一刀就永远标成 file。后果不是「图标不对」而已——
+    // 前端会拿第一个 file 去自动预览，于是每次进入这类目录都稳定命中 `/ssh/file`
+    // 的「远端路径是目录」400，且目录里明明有真文件时预览是空的。
+    //
+    // `stat` 缺席（注入的旧客户端 / 极简 SFTP 实现）时保持原判定，行为与改动前一致。
+    const statFn = typeof sftp.stat === 'function' ? sftp.stat.bind(sftp) : null;
+    if (statFn !== null) {
+      const linkIndexes = entries
+        .map((file, index) => (isSymbolicLinkReadDirEntry(file) ? index : -1))
+        .filter((index) => index >= 0);
+      await runWithConcurrency(
+        linkIndexes,
+        SSH_SFTP_LINK_STAT_CONCURRENCY,
+        async (index) => {
+          const target = entries[index];
+          if (target === undefined) return;
+          const targetIsDirectory = await statLinkTargetIsDirectory(
+            statFn,
+            `${basePath}/${target.filename}`,
+          );
+          // 判不出来（断链 / 无权限 / 超时）就保持 file：点开时 readFile 的目录守卫会给出
+          // 可读的 4xx，而不是在这里把整次列表读取搞挂。
+          if (targetIsDirectory === true) kinds[index] = 'directory';
+        },
+        this.sftpLinkStatBudgetMs,
+      );
+    }
+
+    return entries.map((file, index) => ({
+      name: file.filename,
+      path: `${basePath}/${file.filename}`,
+      kind: kinds[index] ?? 'file',
+    }));
   }
 
   private requireClient(id: string): SSHClient {

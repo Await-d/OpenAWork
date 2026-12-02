@@ -36,6 +36,53 @@ async function runSettingsSshActionOnce(ctx: {
   }
 }
 
+/**
+ * 自动预览最多尝试的候选数。
+ *
+ * 正常情况下远端会回 mode，指向目录的链接在 `/ssh/files` 就已经标成 `directory`，
+ * 循环第一次就成功。封顶是为了防「远端既不给 mode、目录里又全是指向目录的链接」
+ * 这种极端情形把一次目录打开拖成 N 个往返。
+ */
+const SSH_PREVIEW_MAX_ATTEMPTS = 10;
+
+/**
+ * 一次 SSH 自动预览尝试的结果。
+ *
+ * `skip-directory` 是**已知形态**而不是失败：`/ssh/files` 对符号链接的分类依赖远端
+ * attrs / longname，远端不回 mode 时（`stat` 也补不出来）指向目录的链接仍会以 `file`
+ * 下发，此时 `/ssh/file` 回 400「远端路径是目录」。自动预览应当换下一个候选，而不是
+ * 把预览留空——目录里通常还有真文件。
+ */
+type SshPreviewAttempt =
+  | { status: 'previewed'; preview: ArtifactItem & { content?: string } }
+  | { status: 'skip-directory' }
+  | { status: 'failed'; error: unknown };
+
+async function tryPreviewSshFile(ctx: {
+  sshClient: ReturnType<typeof createSshClient>;
+  token: string;
+  connectionId: string;
+  path: string;
+}): Promise<SshPreviewAttempt> {
+  try {
+    const previewPayload = await ctx.sshClient.readFile(ctx.token, ctx.connectionId, ctx.path);
+    return {
+      status: 'previewed',
+      preview: {
+        id: previewPayload.path,
+        name: previewPayload.path.split('/').pop() ?? previewPayload.path,
+        type: 'text',
+        createdAt: Date.now(),
+        sessionId: ctx.connectionId,
+        content: previewPayload.content,
+      },
+    };
+  } catch (error) {
+    if (isSshDirectoryPreviewError(error)) return { status: 'skip-directory' };
+    return { status: 'failed', error };
+  }
+}
+
 export function useSettingsSsh({
   gatewayUrl,
   token,
@@ -80,31 +127,32 @@ export function useSettingsSsh({
       },
     });
 
-    // 自动预览与列表加载分属两个错误域：预览失败（典型是指向目录的软链被
-    // `/ssh/files` 标成 file，readFile 才判定为目录并回 400）只清空预览，
-    // 绝不能把已经加载好的文件列表一起清掉——那会让用户看到「空目录」。
-    const firstFile = nodes.find((node) => node.type === 'file');
-    if (!firstFile) {
-      setSshPreview(null);
-      return;
+    // 自动预览与列表加载分属两个错误域：预览失败只清空预览，绝不能把已经
+    // 加载好的文件列表一起清掉——那会让用户看到「空目录」。
+    //
+    // 候选要**逐个试**：`/ssh/files` 对符号链接的分类依赖远端 attrs / longname，
+    // 远端不给 mode 时指向目录的链接仍会以 `file` 下发，第一个候选的预览就是
+    // 400「远端路径是目录」。旧实现只试第一个，于是目录里明明有真文件、预览却是空的。
+    const candidates = nodes
+      .filter((node) => node.type === 'file')
+      .slice(0, SSH_PREVIEW_MAX_ATTEMPTS);
+    for (const candidate of candidates) {
+      const attempt = await tryPreviewSshFile({
+        sshClient,
+        token,
+        connectionId,
+        path: candidate.path,
+      });
+      if (attempt.status === 'previewed') {
+        setSshPreview(attempt.preview);
+        return;
+      }
+      if (attempt.status === 'failed') {
+        logger.warn('failed to preview ssh file', attempt.error);
+        break;
+      }
     }
-    await runSettingsSshActionOnce({
-      onError: (error) => {
-        setSshPreview(null);
-        logger.warn('failed to preview ssh file', error);
-      },
-      run: async () => {
-        const previewPayload = await sshClient.readFile(token, connectionId, firstFile.path);
-        setSshPreview({
-          id: previewPayload.path,
-          name: previewPayload.path.split('/').pop() ?? previewPayload.path,
-          type: 'text',
-          createdAt: Date.now(),
-          sessionId: connectionId,
-          content: previewPayload.content,
-        });
-      },
-    });
+    setSshPreview(null);
   };
 
   // 重启后恢复「上一次打开的 SSH 对话」：
