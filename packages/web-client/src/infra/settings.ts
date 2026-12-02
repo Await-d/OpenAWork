@@ -152,6 +152,21 @@ export interface SettingsWorkspaceStateResponse {
   updatedAt: string | null;
 }
 
+/** User-wide automatic compaction policy stored by the gateway. */
+export interface SettingsCompactionPolicy {
+  readonly auto: boolean;
+  readonly prune: boolean;
+  readonly recentMessagesKept: number;
+  /** Percentage string such as `"20%"`, or an absolute token count. */
+  readonly buffer?: string | number;
+  /** Legacy compatibility only. New clients should write `buffer`. */
+  readonly reserved?: number;
+}
+
+export interface SettingsCompactionResponse {
+  readonly settings: SettingsCompactionPolicy;
+}
+
 export interface SettingsClient {
   getProfile(token: string, options?: { signal?: AbortSignal }): Promise<SettingsProfileResponse>;
   putProfile(token: string, payload: SettingsProfileUpdateInput): Promise<SettingsProfileResponse>;
@@ -182,6 +197,14 @@ export interface SettingsClient {
     token: string,
     payload: SettingsWorkspaceStatePayload,
   ): Promise<SettingsWorkspaceStateResponse>;
+  getCompactionSettings(
+    token: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<SettingsCompactionResponse>;
+  putCompactionSettings(
+    token: string,
+    settings: SettingsCompactionPolicy,
+  ): Promise<SettingsCompactionResponse>;
   // Providers / 模型选择
   getProviders(
     token: string,
@@ -545,6 +568,29 @@ export function createSettingsClient(baseUrl: string): SettingsClient {
             method: 'PUT',
             headers: jsonAuthHeaders(token),
             body: JSON.stringify(payload),
+          }),
+      });
+    },
+
+    async getCompactionSettings(token, options) {
+      return performSettingsRequest<SettingsCompactionResponse>({
+        actionLabel: '读取会话压缩设置',
+        request: () =>
+          fetchWithTimeout(`${baseUrl}/settings/compaction`, {
+            headers: authHeader(token),
+            signal: options?.signal,
+          }),
+      });
+    },
+
+    async putCompactionSettings(token, settings) {
+      return performSettingsRequest<SettingsCompactionResponse>({
+        actionLabel: '保存会话压缩设置',
+        request: () =>
+          fetchWithTimeout(`${baseUrl}/settings/compaction`, {
+            method: 'PUT',
+            headers: jsonAuthHeaders(token),
+            body: JSON.stringify(settings),
           }),
       });
     },

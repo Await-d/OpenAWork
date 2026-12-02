@@ -32,6 +32,73 @@ export class AuthRequestRejectedError extends Error {
 
 const LOGIN_TIMEOUT_MS = 15_000;
 
+/**
+ * 密码校验通过，但该账号已启用两步验证——调用方需要拿到动态码后调用
+ * `verifyLoginTotp` 完成登录。
+ *
+ * 用异常而不是「返回联合类型」表达这个中间态，是为了让**已有调用方零改动**：
+ * `login()` 的返回类型保持 `Promise<TokenPair>`，所有既有调用点（移动端引导、
+ * Web 引导、设置页远程连接）继续按「要么拿到令牌、要么抛错」处理。不处理本异常的
+ * 调用方会把它当成一次普通登录失败并显示 message——对没有验证码输入界面的端
+ * （如移动端）来说，这正是期望的降级：提示用户去 Web 端完成登录。
+ *
+ * `challengeToken` 只能用于 `/auth/login/totp`，它不是 access token。
+ */
+export class TwoFactorRequiredError extends Error {
+  constructor(
+    public readonly challengeToken: string,
+    public readonly expiresInSeconds: number,
+  ) {
+    // message 是给**没有验证码输入界面**的端（移动端引导、Web 引导弹窗、设置页
+    // 远程连接）看的降级文案——它们不处理这个异常，会直接把它当登录失败展示。
+    // 所以文案必须带可操作的指引，而不是「请输入验证码」这种它们做不到的事。
+    super('该账号已启用两步验证，请在 Web 端登录页完成验证后重试。');
+    this.name = 'TwoFactorRequiredError';
+  }
+}
+
+/**
+ * 当前访问来源被策略要求先绑定两步验证（默认策略：非本机访问且尚未绑定）。
+ *
+ * `setupToken` 只能用于 `/auth/login/totp-setup/*` 两个绑定接口。
+ */
+export class TwoFactorSetupRequiredError extends Error {
+  constructor(
+    public readonly setupToken: string,
+    public readonly expiresInSeconds: number,
+  ) {
+    super('当前访问来源要求先绑定两步验证，请在 Web 端登录页完成绑定后重试。');
+    this.name = 'TwoFactorSetupRequiredError';
+  }
+}
+
+/** 从登录响应里判别是否处于两步验证中间态。 */
+function readLoginResponseShape(
+  data: unknown,
+):
+  | { kind: 'tokens' }
+  | { kind: 'two-factor-required'; challengeToken: string; expiresInSeconds: number }
+  | { kind: 'two-factor-setup-required'; setupToken: string; expiresInSeconds: number } {
+  if (!data || typeof data !== 'object') return { kind: 'tokens' };
+  const record = data as Record<string, unknown>;
+  const expiresInSeconds =
+    typeof record['expiresInSeconds'] === 'number' ? record['expiresInSeconds'] : 0;
+
+  if (record['twoFactorRequired'] === true) {
+    const token = record['challengeToken'];
+    if (typeof token === 'string' && token.length > 0) {
+      return { kind: 'two-factor-required', challengeToken: token, expiresInSeconds };
+    }
+  }
+  if (record['twoFactorSetupRequired'] === true) {
+    const token = record['setupToken'];
+    if (typeof token === 'string' && token.length > 0) {
+      return { kind: 'two-factor-setup-required', setupToken: token, expiresInSeconds };
+    }
+  }
+  return { kind: 'tokens' };
+}
+
 function isGenericAuthNetworkErrorMessage(message: string): boolean {
   return isGenericFetchErrorMessage(message);
 }
@@ -70,7 +137,17 @@ export async function login(
       const err = await readAuthError(res);
       throw new Error(extractJsonErrorMessage(err) ?? '登录失败。');
     }
-    return res.json() as Promise<TokenPair>;
+    // 必须先读成 `unknown` 再判别形状：`res.json()` 是一次性的，若先 `as TokenPair`
+    // 再回头看字段，就得把 body 读两遍（第二遍抛 Body already used）。
+    const data: unknown = await res.json();
+    const shape = readLoginResponseShape(data);
+    if (shape.kind === 'two-factor-required') {
+      throw new TwoFactorRequiredError(shape.challengeToken, shape.expiresInSeconds);
+    }
+    if (shape.kind === 'two-factor-setup-required') {
+      throw new TwoFactorSetupRequiredError(shape.setupToken, shape.expiresInSeconds);
+    }
+    return data as TokenPair;
   } catch (error) {
     throw normalizeAuthError('登录', error);
   }
@@ -203,4 +280,251 @@ export async function logout(
   } catch {
     // Swallow — local sign-out proceeds regardless of server reachability.
   }
+}
+
+/* ───────────────────────── 两步验证（TOTP） ───────────────────────── */
+
+const TWO_FACTOR_TIMEOUT_MS = 20_000;
+
+/** 绑定二维码与密钥（仅绑定流程中短暂持有，不落本地存储）。 */
+export interface TotpSetupBundle {
+  /** base32 密钥，供用户手工输入到验证器 App。 */
+  secret: string;
+  /** `otpauth://` URI。 */
+  otpauthUri: string;
+  /** 二维码 PNG 的 data URL，可直接作为 `<img src>`。 */
+  qrDataUrl: string;
+}
+
+/** 当前账号的两步验证状态。 */
+export interface TwoFactorStatus {
+  enabled: boolean;
+  confirmedAt: string | null;
+  recoveryCodesRemaining: number;
+  requireForRemote: boolean;
+  /** 是否存在「已生成密钥但未确认」的残留绑定。 */
+  pendingSetup: boolean;
+  /** 本次请求是否来自本机（决定远程策略是否生效）。 */
+  isLocal: boolean;
+}
+
+/** 绑定确认后返回：令牌对 + 一次性恢复码明文。 */
+export interface TotpConfirmResult extends TokenPair {
+  recoveryCodes: string[];
+}
+
+/**
+ * 统一的 `/auth/*` 请求封装。
+ *
+ * `accessToken` 为空表示这是一条**未登录**路径（登录第二步与强制绑定），
+ * 否则带上 Bearer 头。
+ *
+ * ⚠ **`Content-Type` 只在真的带 body 时才设**，不能复用 `jsonAuthHeaders`
+ * （它无条件带 `application/json`）。浏览器 `fetch` 的 `body: null` 等价于
+ * 「不发送请求体」，于是「声明 JSON 却没有 body」会撞上 Fastify 的
+ * `FST_ERR_CTP_EMPTY_JSON_BODY`（400）——`POST /auth/2fa/setup` 就是这样整条
+ * 不可用的（现场只看到被错误处理器统一改写过的「请求参数无效。」，毫无指向性）。
+ */
+async function requestAuthJson<T>(options: {
+  actionLabel: string;
+  url: string;
+  method: 'GET' | 'POST' | 'PATCH';
+  accessToken?: string;
+  body?: unknown;
+  timeoutMs?: number;
+}): Promise<T> {
+  const timeoutMs = options.timeoutMs ?? TWO_FACTOR_TIMEOUT_MS;
+  try {
+    const headers: Record<string, string> = {};
+    if (options.accessToken) {
+      headers['Authorization'] = `Bearer ${options.accessToken}`;
+    }
+    if (options.body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+    }
+    const res = await fetchWithTimeout(options.url, {
+      method: options.method,
+      headers,
+      ...(options.body === undefined ? {} : { body: JSON.stringify(options.body) }),
+      timeoutMs,
+    });
+    if (!res.ok) {
+      const err = await readAuthError(res);
+      throw new Error(extractJsonErrorMessage(err) ?? `${options.actionLabel}失败。`);
+    }
+    return (await res.json()) as T;
+  } catch (error) {
+    throw normalizeAuthError(options.actionLabel, error);
+  }
+}
+
+/**
+ * 登录第二步：提交动态码（或恢复码）换取正式令牌。
+ *
+ * `useRecoveryCode` 为真时 `code` 按恢复码解释——服务端两条校验路径互斥，
+ * 前端不需要猜「这串字符是 6 位码还是恢复码」。
+ */
+export async function verifyLoginTotp(
+  gatewayUrl: string,
+  challengeToken: string,
+  code: string,
+  options: { useRecoveryCode?: boolean; timeoutMs?: number } = {},
+): Promise<TokenPair> {
+  return requestAuthJson<TokenPair>({
+    actionLabel: '验证动态码',
+    url: `${gatewayUrl}/auth/login/totp`,
+    method: 'POST',
+    body: {
+      challengeToken,
+      code,
+      ...(options.useRecoveryCode === true ? { useRecoveryCode: true } : {}),
+    },
+    timeoutMs: options.timeoutMs,
+  });
+}
+
+/** 强制绑定第一步：用 `setupToken` 换取二维码。 */
+export async function beginLoginTotpSetup(
+  gatewayUrl: string,
+  setupToken: string,
+  timeoutMs?: number,
+): Promise<TotpSetupBundle> {
+  return requestAuthJson<TotpSetupBundle>({
+    actionLabel: '获取绑定二维码',
+    url: `${gatewayUrl}/auth/login/totp-setup/begin`,
+    method: 'POST',
+    body: { setupToken },
+    timeoutMs,
+  });
+}
+
+/**
+ * 强制绑定第二步：提交动态码完成绑定并直接登录。
+ *
+ * 返回的 `recoveryCodes` 是**唯一一次**能看到明文的时机，调用方必须展示给用户
+ * 抄写；服务端只存哈希，之后无法取回。
+ */
+export async function confirmLoginTotpSetup(
+  gatewayUrl: string,
+  setupToken: string,
+  code: string,
+  timeoutMs?: number,
+): Promise<TotpConfirmResult> {
+  return requestAuthJson<TotpConfirmResult>({
+    actionLabel: '完成绑定',
+    url: `${gatewayUrl}/auth/login/totp-setup/confirm`,
+    method: 'POST',
+    body: { setupToken, code },
+    timeoutMs,
+  });
+}
+
+/** 读取当前账号的两步验证状态。 */
+export async function getTwoFactorStatus(
+  gatewayUrl: string,
+  accessToken: string,
+  timeoutMs?: number,
+): Promise<TwoFactorStatus> {
+  return requestAuthJson<TwoFactorStatus>({
+    actionLabel: '读取两步验证状态',
+    url: `${gatewayUrl}/auth/2fa/status`,
+    method: 'GET',
+    accessToken,
+    timeoutMs,
+  });
+}
+
+/** 开始绑定（已登录路径）：生成新密钥并返回二维码。 */
+export async function beginTwoFactorSetup(
+  gatewayUrl: string,
+  accessToken: string,
+  timeoutMs?: number,
+): Promise<TotpSetupBundle> {
+  return requestAuthJson<TotpSetupBundle>({
+    actionLabel: '获取绑定二维码',
+    url: `${gatewayUrl}/auth/2fa/setup`,
+    method: 'POST',
+    accessToken,
+    timeoutMs,
+  });
+}
+
+/** 确认绑定（已登录路径）：提交动态码，成功后返回一次性恢复码。 */
+export async function enableTwoFactor(
+  gatewayUrl: string,
+  accessToken: string,
+  code: string,
+  timeoutMs?: number,
+): Promise<{ recoveryCodes: string[] }> {
+  return requestAuthJson<{ recoveryCodes: string[] }>({
+    actionLabel: '启用两步验证',
+    url: `${gatewayUrl}/auth/2fa/enable`,
+    method: 'POST',
+    accessToken,
+    body: { code },
+    timeoutMs,
+  });
+}
+
+/**
+ * 关闭两步验证。
+ *
+ * 服务端要求密码；已启用且**非本机**访问时还要求第二因子（动态码或恢复码）。
+ * 是否本机由服务端判定（它才看得到真实来源地址），前端只需在拿不到结果时
+ * 按返回文案引导用户补一个验证码即可。
+ */
+export async function disableTwoFactor(
+  gatewayUrl: string,
+  accessToken: string,
+  password: string,
+  code?: string,
+  timeoutMs?: number,
+): Promise<void> {
+  await requestAuthJson<{ ok: boolean }>({
+    actionLabel: '关闭两步验证',
+    url: `${gatewayUrl}/auth/2fa/disable`,
+    method: 'POST',
+    accessToken,
+    body: {
+      password,
+      ...(code && code.trim().length > 0 ? { code: code.trim() } : {}),
+    },
+    timeoutMs,
+  });
+}
+
+/** 重新生成恢复码（旧的立即作废）。需要密码。 */
+export async function regenerateTwoFactorRecoveryCodes(
+  gatewayUrl: string,
+  accessToken: string,
+  password: string,
+  timeoutMs?: number,
+): Promise<string[]> {
+  const result = await requestAuthJson<{ recoveryCodes: string[] }>({
+    actionLabel: '重新生成恢复码',
+    url: `${gatewayUrl}/auth/2fa/recovery-codes`,
+    method: 'POST',
+    accessToken,
+    body: { password },
+    timeoutMs,
+  });
+  return result.recoveryCodes;
+}
+
+/** 设置「远程访问是否强制两步验证」。 */
+export async function setRemoteTwoFactorPolicy(
+  gatewayUrl: string,
+  accessToken: string,
+  requireForRemote: boolean,
+  timeoutMs?: number,
+): Promise<boolean> {
+  const result = await requestAuthJson<{ requireForRemote: boolean }>({
+    actionLabel: '保存远程访问策略',
+    url: `${gatewayUrl}/auth/2fa/remote-policy`,
+    method: 'PATCH',
+    accessToken,
+    body: { requireForRemote },
+    timeoutMs,
+  });
+  return result.requireForRemote;
 }

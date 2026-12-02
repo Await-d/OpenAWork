@@ -232,6 +232,76 @@ describe('createWorkspaceClient mutation error handling', () => {
     expect(String(url)).toContain('workspaceRoot=%2Fworkspace%2Fdemo');
   });
 
+  it('deleteEntries 会 POST 路径数组与身份参数，并原样返回逐条结果', async () => {
+    const fetchMock = vi.fn(async () => {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: false,
+          deleted: 1,
+          failed: 1,
+          results: [
+            { path: '/workspace/demo/a.ts', ok: true },
+            { path: '/workspace/demo/b.ts', ok: false, error: '目标路径不存在。' },
+          ],
+        }),
+      } as unknown as Response;
+    });
+    globalThis.fetch = fetchMock as typeof fetch;
+
+    const client = createWorkspaceClient('http://localhost:3000');
+    const result = await client.deleteEntries(
+      'token-1',
+      ['/workspace/demo/a.ts', '/workspace/demo/b.ts'],
+      { sessionId: 'session-1', workspaceRoot: '/workspace/demo' },
+    );
+
+    // 部分失败必须原样透出：调用方要靠 `results` 说清「哪几个没删掉」，
+    // 在这里把 failed 归零或抛错都会让 UI 只剩一句笼统提示。
+    expect(result.ok).toBe(false);
+    expect(result.deleted).toBe(1);
+    expect(result.failed).toBe(1);
+    expect(result.results[1]?.error).toBe('目标路径不存在。');
+
+    const firstCall = fetchMock.mock.calls[0] as [unknown, RequestInit?] | undefined;
+    if (!firstCall) {
+      throw new Error('expected fetch to be called');
+    }
+    const [url, init] = firstCall;
+    expect(String(url)).toContain('/workspace/entries/delete');
+    expect(init?.method).toBe('POST');
+    const body = JSON.parse(String(init?.body)) as {
+      paths?: string[];
+      sessionId?: string;
+      workspaceRoot?: string;
+    };
+    expect(body.paths).toEqual(['/workspace/demo/a.ts', '/workspace/demo/b.ts']);
+    expect(body.sessionId).toBe('session-1');
+    expect(body.workspaceRoot).toBe('/workspace/demo');
+  });
+
+  it('deleteEntries 在网关拒绝 SSH 批量删除时抛出网关文案', async () => {
+    globalThis.fetch = vi.fn(async () => {
+      return {
+        ok: false,
+        status: 400,
+        json: async () => ({
+          error: 'SSH 远程工作区暂不支持批量删除，请逐条删除。',
+          code: 'batch_not_supported_for_ssh',
+        }),
+      } as unknown as Response;
+    }) as typeof fetch;
+
+    const client = createWorkspaceClient('http://localhost:3000');
+
+    // 文案必须来自网关：调用方据此判断「该回退逐条 deleteEntry」，
+    // 换成客户端自造的「批量删除失败」就丢掉了这个唯一线索。
+    await expect(
+      client.deleteEntries('token-1', ['/remote/a.ts'], { sshConnectionId: 'conn-1' }),
+    ).rejects.toThrow('SSH 远程工作区暂不支持批量删除，请逐条删除。');
+  });
+
   it('renameEntry 会附带 sessionId 与 workspaceRoot 请求体', async () => {
     const fetchMock = vi.fn(async () => {
       return {

@@ -18,13 +18,30 @@ export type {
 } from './session/client-errors.js';
 export {
   AuthRequestRejectedError,
+  TwoFactorRequiredError,
+  TwoFactorSetupRequiredError,
   changeAccount,
   changePassword,
   login,
   refreshAccessToken,
   logout,
+  verifyLoginTotp,
+  beginLoginTotpSetup,
+  confirmLoginTotpSetup,
+  getTwoFactorStatus,
+  beginTwoFactorSetup,
+  enableTwoFactor,
+  disableTwoFactor,
+  regenerateTwoFactorRecoveryCodes,
+  setRemoteTwoFactorPolicy,
 } from './gateway/auth.js';
-export type { AccountChangeResult, TokenPair } from './gateway/auth.js';
+export type {
+  AccountChangeResult,
+  TokenPair,
+  TotpSetupBundle,
+  TwoFactorStatus,
+  TotpConfirmResult,
+} from './gateway/auth.js';
 export { getPairingQr, loginWithDesktopDefault, loginWithPairingToken } from './gateway/pairing.js';
 export type { PairingQrResponse } from './gateway/pairing.js';
 export type {
@@ -57,6 +74,8 @@ export type {
   NotificationEventsHandlers,
   NotificationEventsSnapshot,
   NotificationEventsStatus,
+  SessionStateChangedFrame,
+  SessionTurnOutcomeFrameValue,
 } from './infra/notification-events.js';
 export { createSessionExtensionsClient } from './session/session-extensions.js';
 export type {
@@ -370,6 +389,8 @@ export type {
   WorkspaceRootsResponse,
   WorkspaceSearchHit,
   WorkspaceTreeLoadResult,
+  WorkspaceBatchDeleteEntryResult,
+  WorkspaceBatchDeleteResult,
   WorkspaceValidateResult,
   SessionWorkspaceUpdateResponse,
 } from './infra/workspace.js';
@@ -411,9 +432,20 @@ export type {
 
 export { createHealthClient, isGatewayHealthy } from './infra/health.js';
 export { createMessageLimitsClient } from './infra/message-limits.js';
+export { createSessionAutoDeleteClient } from './infra/session-auto-delete.js';
 export { createDispatchesClient } from './infra/dispatches.js';
 export type { DispatchesClient } from './infra/dispatches.js';
 export type { MessageLimitsClient, MessageLimitsSnapshot } from './infra/message-limits.js';
+export type {
+  SessionAutoDeleteBounds,
+  SessionAutoDeleteClient,
+  SessionAutoDeleteConfigSource,
+  SessionAutoDeletePreviewInput,
+  SessionAutoDeleteSettings,
+  SessionAutoDeleteSnapshot,
+  SessionAutoDeleteSweepOutcome,
+  SessionAutoDeleteSweepResult,
+} from './infra/session-auto-delete.js';
 export type { HealthClient } from './infra/health.js';
 
 export { createListeningPortsClient } from './infra/ports.js';
@@ -424,6 +456,17 @@ export type {
   ListeningPortTerminalRef,
   ListeningPortView,
 } from './infra/ports.js';
+
+export { createGatewayStorageClient } from './infra/system.js';
+export type {
+  GatewayBootstrapConfig,
+  GatewayRuntimeConfig,
+  GatewayStorageClient,
+  GatewayStorageInfo,
+  GatewayStoragePathSource,
+  StorageMigrationResult,
+  StorageRollbackResult,
+} from './infra/system.js';
 
 export { createDesktopAutomationClient } from './infra/desktop-automation.js';
 export type {
@@ -599,6 +642,8 @@ export type {
   ChannelHealthRecord,
   ChannelTroubleshootingClearResult,
   ChannelTroubleshootingReport,
+  SettingsCompactionPolicy,
+  SettingsCompactionResponse,
   SettingsClient,
   SettingsDisplayPreferencesResponse,
   SettingsBrowserTab,

@@ -96,6 +96,48 @@ export interface SessionTerminalsClient {
     options?: { signal?: AbortSignal },
   ): Promise<{ ok: boolean }>;
   /**
+   * 固定 / 取消固定一个终端。
+   *
+   * 「固定」两件事都由服务端保证：列表**置顶**（排序带 `pinned_at_ms DESC`，
+   * 即使列表接口有取数上限也不会被挤掉），且**不被批量关闭波及**（
+   * `closeAll` 默认跳过固定项）。单个 × 关闭仍生效。
+   */
+  setPinned(
+    token: string,
+    sessionId: string,
+    terminalId: string,
+    input: { pinned: boolean; signal?: AbortSignal },
+  ): Promise<{ pinned: boolean; terminal: SessionTerminalView | null }>;
+  /**
+   * 终端批量操作的**服务端全量**入口（`mode` 决定目标集与动作）。
+   *
+   * 不要在客户端拼 id 列表：列表接口有取数上限（`limit`），客户端手里只有一页，
+   * 拼出来的目标集合会漏掉被挤出那一页的终端（现场：点了关闭全部，还有没关掉的）。
+   *
+   * @param mode `close`（缺省，tab 条的关闭类，按状态分流）/ `kill-active`
+   *   （管理面板「终止全部活跃」，强杀不删记录）/ `purge-closed`
+   *   （管理面板「清理已结束」，删记录）。
+   * @param onlyIds 显式目标集合（管理面板带筛选时传筛出来的那几个）；不传 = 按 mode 全量。
+   * @param keepIds 「关闭其他」传被保留（右键）的那一个；不传 = 不做排除。
+   * @param includePinned 默认 `false` —— 固定项属于「我要求一直看得见」，批量操作不该动它。
+   */
+  closeAll(
+    token: string,
+    sessionId: string,
+    input?: {
+      mode?: 'close' | 'kill-active' | 'purge-closed';
+      onlyIds?: readonly string[];
+      keepIds?: readonly string[];
+      includePinned?: boolean;
+      signal?: AbortSignal;
+    },
+  ): Promise<{
+    closed: string[];
+    kept: string[];
+    failed: Array<{ terminalId: string; message: string }>;
+    total: number;
+  }>;
+  /**
    * 原地重启一个**已结束**的持久终端：terminalId 不变，退出前的输出仍在同一标签里。
    * 仍在运行的终端会被网关 409 拒绝（`terminal_already_running`）。
    */
@@ -361,6 +403,53 @@ export function createSessionTerminalsClient(baseUrl: string): SessionTerminalsC
         request: () =>
           fetchWithTimeout(
             `${baseUrl}/sessions/${encodeURIComponent(sessionId)}/terminals/${encodeURIComponent(terminalId)}/restart`,
+            init,
+          ),
+      });
+    },
+
+    async setPinned(token, sessionId, terminalId, input) {
+      const init: RequestInit = {
+        method: 'POST',
+        headers: jsonAuthHeaders(token),
+        body: JSON.stringify({ pinned: input.pinned }),
+      };
+      if (input.signal) init.signal = input.signal;
+      return performSessionTerminalRequest<{
+        pinned: boolean;
+        terminal: SessionTerminalView | null;
+      }>({
+        actionLabel: input.pinned ? '固定终端' : '取消固定',
+        request: () =>
+          fetchWithTimeout(
+            `${baseUrl}/sessions/${encodeURIComponent(sessionId)}/terminals/${encodeURIComponent(terminalId)}/pin`,
+            init,
+          ),
+      });
+    },
+
+    async closeAll(token, sessionId, input) {
+      const init: RequestInit = {
+        method: 'POST',
+        headers: jsonAuthHeaders(token),
+        body: JSON.stringify({
+          ...(input?.mode ? { mode: input.mode } : {}),
+          ...(input?.onlyIds && input.onlyIds.length > 0 ? { onlyIds: [...input.onlyIds] } : {}),
+          ...(input?.keepIds && input.keepIds.length > 0 ? { keepIds: [...input.keepIds] } : {}),
+          ...(input?.includePinned ? { includePinned: true } : {}),
+        }),
+      };
+      if (input?.signal) init.signal = input.signal;
+      return performSessionTerminalRequest<{
+        closed: string[];
+        kept: string[];
+        failed: Array<{ terminalId: string; message: string }>;
+        total: number;
+      }>({
+        actionLabel: '关闭终端',
+        request: () =>
+          fetchWithTimeout(
+            `${baseUrl}/sessions/${encodeURIComponent(sessionId)}/terminals/close-all`,
             init,
           ),
       });

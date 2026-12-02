@@ -9,6 +9,48 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+describe('createSettingsClient compaction settings methods', () => {
+  it('读取压缩策略并发送认证头', async () => {
+    const payload = {
+      settings: { auto: true, prune: false, recentMessagesKept: 4, buffer: '20%' },
+    };
+    const fetchMock = vi.fn(
+      async () => ({ ok: true, json: async () => payload }) as unknown as Response,
+    ) as typeof fetch;
+    globalThis.fetch = fetchMock;
+
+    const result =
+      await createSettingsClient('http://localhost:3000').getCompactionSettings('token-1');
+
+    expect(result).toEqual(payload);
+    expect(fetchMock).toHaveBeenCalledWith(
+      'http://localhost:3000/settings/compaction',
+      expect.objectContaining({
+        headers: expect.objectContaining({ Authorization: 'Bearer token-1' }),
+      }),
+    );
+  });
+
+  it('保存压缩策略到受保护的设置端点', async () => {
+    const settings = { auto: false, prune: true, recentMessagesKept: 3, buffer: 24000 };
+    const fetchMock = vi.fn(
+      async () => ({ ok: true, json: async () => ({ settings }) }) as unknown as Response,
+    ) as typeof fetch;
+    globalThis.fetch = fetchMock;
+
+    await createSettingsClient('http://localhost:3000').putCompactionSettings('token-1', settings);
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      'http://localhost:3000/settings/compaction',
+      expect.objectContaining({
+        method: 'PUT',
+        headers: expect.objectContaining({ Authorization: 'Bearer token-1' }),
+        body: JSON.stringify(settings),
+      }),
+    );
+  });
+});
+
 describe('createSettingsClient profile methods', () => {
   it('getProfile 成功时返回昵称资料', async () => {
     const fetchMock = vi.fn(async () => {

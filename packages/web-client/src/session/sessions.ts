@@ -48,6 +48,27 @@ export interface SessionFileReviewResult {
   revertClientRequestId: string | null;
 }
 
+export interface SessionFileContentRevertInput {
+  /** 本次回滚命中的变更块编号，仅用于审计（服务端不解释它）。 */
+  blockIds?: string[];
+  filePath: string;
+  /**
+   * 合成后的目标内容：把选中的变更块替换回 before 版本后的全文。
+   *
+   * 服务端不会重新推导它——变更块是展示层的产物（顺序编号），只有渲染方知道
+   * 用户点的是哪一块；服务端只负责「当前磁盘是否仍是我看到的那一版」这道门。
+   */
+  nextContent: string;
+  /** 该文件当前最新一条 diff 记录的请求 id，用于定位 workspace root 与归属。 */
+  requestId: string;
+}
+
+export interface SessionFileContentRevertResult {
+  diff: SessionFileDiffEntry;
+  filePath: string;
+  revertClientRequestId: string;
+}
+
 export interface SessionSnapshotSummary {
   additions: number;
   deletions: number;
@@ -292,9 +313,24 @@ export interface Session {
   parentSessionId?: string | null;
   team_parent_session_id?: string | null;
   state_status?: 'idle' | 'running' | 'paused';
+  /**
+   * 最近一轮的终态结果（与 `state_status` 正交）。
+   *
+   * `state_status` 只表达「此刻在不在跑」，失败后回落到 `idle`，列表上就看不出
+   * 「上一轮炸了」。服务端在收尾时写这一列：正常 `completed`、用户停止 `cancelled`、
+   * 失败 `error`；起流时清空（重试后旧的失败标识消失）。
+   */
+  last_turn_status?: 'completed' | 'cancelled' | 'error' | null;
   role_layer?: string | null;
   substate?: string | null;
   messages?: Message[];
+  /**
+   * 会话内消息总条数（服务端 `message_v2` 行数）。
+   *
+   * `/recovery` 的**子会话预览**在 `childTurnLimit=0` 时 `messages` 恒为空数组，
+   * 条数只能从这里取——不要再回落到 `messages.length`（那会恒显示 0 条）。
+   */
+  messageCount?: number;
   metadata_json?: string;
   workflowRuntime?: WorkflowRuntimeState;
   runEvents?: RunEvent[];
@@ -427,10 +463,18 @@ export interface SessionRecoveryReadModel {
   pendingQuestions: PendingQuestionRequest[];
   ratings: SessionMessageRatingRecord[];
   /**
-   * 增量续读游标：请求带 `runEventAfterSeq` 时，本次 `session.runEvents` 是**增量**
-   * 而非全量，本字段是这批增量里实际交付到的最大 seq，下次请求用它作为新的
-   * `runEventAfterSeq`。非增量请求与「本次没有新事件」两种情况都为 null / 缺省，
-   * 调用方此时必须保持原游标，不要回退到 0。
+   * 活跃 run scope 的高水位 seq —— **所有模式都会返回**，不是增量模式专属。
+   *
+   * 两个用途：
+   * - 增量续读：请求带 `runEventAfterSeq` 时，`session.runEvents` 是**增量**而非全量，
+   *   本字段是这批增量里实际交付到的最大 seq，下次请求用它作为新的 `runEventAfterSeq`；
+   * - 非增量（全量 / `runEventLimit` 尾部窗口）：本字段是该 scope 一共产到了哪里。
+   *   客户端据此判断「本地已重建的内容覆盖到哪个 seq」，作为 attach 的**排他**游标
+   *   （`afterSeq`），把已持有内容与新增量精确切开 —— 少了它就只能从 0 重放（内容
+   *   重复）或从最新 seq 接（内容缺失）。
+   *
+   * 只有两种情况为 null / 缺省：没有活跃 scope，或本次增量请求没有任何新事件。
+   * 后者的调用方必须保持原游标，**不要**回退到 0。
    */
   runEventCursor?: number | null;
   session: Session;
@@ -457,6 +501,18 @@ export interface SessionLoadResult {
 }
 
 export interface SessionStatusReadModel {
+  /**
+   * 会话运行态（网关持久化值）。
+   *
+   * `/status` 过去不返回它，于是客户端在**没收到 `session.state.changed` 事件**时
+   * （页面刚打开、WS 一直不通）无从知道会话在跑还是空闲，只能等 recovery 全量或
+   * 15s 的列表刷新。有了它，3s / 15s 的运行态探测就能直接对齐。
+   *
+   * **可选**：老网关不带该字段，调用方必须按 `undefined` 分支处理（保持旧行为）。
+   * 消费方还**必须**只在 `activeStream === null` 时用它修正本地状态——见
+   * `use-session-snapshot-loader.ts` 的说明。
+   */
+  stateStatus?: 'idle' | 'running' | 'paused';
   activeStream: SessionActiveStream | null;
   children: Session[];
   pendingPermissions: PendingPermissionRequest[];
@@ -554,9 +610,17 @@ export const SESSIONS_LIST_PAGE_LIMIT = 100;
  * token 刷新都丢掉缓存）。
  */
 const SESSION_LIST_ETAG_CACHE_MAX_ENTRIES = 8;
-const sessionListEtagCache = new Map<string, { etag: string; sessions: Session[] }>();
+const sessionListEtagCache = new Map<
+  string,
+  { etag: string; sessions: Session[]; nextCursor: string | null }
+>();
 
-function rememberSessionListEtag(requestUrl: string, etag: string, sessions: Session[]): void {
+function rememberSessionListEtag(
+  requestUrl: string,
+  etag: string,
+  sessions: Session[],
+  nextCursor: string | null,
+): void {
   if (
     !sessionListEtagCache.has(requestUrl) &&
     sessionListEtagCache.size >= SESSION_LIST_ETAG_CACHE_MAX_ENTRIES
@@ -566,7 +630,7 @@ function rememberSessionListEtag(requestUrl: string, etag: string, sessions: Ses
       sessionListEtagCache.delete(oldest.value);
     }
   }
-  sessionListEtagCache.set(requestUrl, { etag, sessions });
+  sessionListEtagCache.set(requestUrl, { etag, sessions, nextCursor });
 }
 
 /** 仅供测试：清空 ETag 缓存。 */
@@ -602,6 +666,13 @@ export interface SessionsListOptions {
    * Used by the chat sidebar to avoid showing team conversations.
    */
   excludeTeam?: boolean;
+  /**
+   * 游标分页：上一页响应里的 `nextCursor`（不透明字符串，不要解析）。
+   *
+   * **不要用 offset 翻页**：列表按活跃度（`updated_at`）排序，翻页途中任何会话被
+   * 推高都会让窗口漂移，用户会看到「加载更多之后有会话凭空消失 / 重复」。
+   */
+  cursor?: string | null;
 }
 
 /**
@@ -612,6 +683,17 @@ export interface SessionsListOptions {
  * 记录（handoff / 任务 / 事件）都视为已作废——即便晚到的 WS 事件把旧状态重新写回，
  * 读取期过滤也会把它们挡掉（多端幂等失效）。
  */
+/**
+ * 会话列表的一页：`nextCursor` 为 `null` 表示没有更多。
+ *
+ * 网关满页时才给 `nextCursor`；客户端拿到空数组同样应把 `nextCursor` 置空
+ * （满页但恰好没有更多时会返回一个「下一页为空」的游标）。
+ */
+export interface SessionListPage {
+  sessions: Session[];
+  nextCursor: string | null;
+}
+
 export interface RollbackReceipt {
   sessionId: string;
   cutoffMessageId: string;
@@ -668,6 +750,20 @@ export interface StopChildrenResult {
 
 export interface SessionsClient {
   list(token: string, options?: SessionsListOptions): Promise<Session[]>;
+  /**
+   * 会话列表**分页**读取：`cursor` 传上一页的 `nextCursor`。
+   *
+   * `list()` 是它的一页封装（丢弃游标）；需要「加载更多」的调用方必须用本方法，
+   * 否则永远拿不到第二页。
+   */
+  listPage(token: string, options?: SessionsListOptions): Promise<SessionListPage>;
+  /**
+   * 确认会话的「上一轮失败」标识（用户打开会话后调用）。
+   *
+   * 幂等、无返回值：没有失败标识时服务端命中 0 行。调用方应当 fire-and-forget，
+   * 不要因为这里失败而阻塞会话打开。
+   */
+  ackTurnFailure(token: string, sessionId: string): Promise<void>;
   listSharedWithMe(
     token: string,
     options?: { limit?: number; offset?: number; signal?: AbortSignal },
@@ -737,6 +833,14 @@ export interface SessionsClient {
     sessionId: string,
     options?: {
       messageLimit?: number;
+      /**
+       * **每个子会话**回多少条消息（按轮计）。缺省沿用 `messageLimit`（旧行为）。
+       *
+       * 传 `0` = 只回子会话元数据（`messages: []` + `messageCount`）——chat 页只读
+       * 子会话的标题 / 状态 / 条数，一个字节的转录正文都不消费，而子会话转录实测
+       * 能占整个响应体的 94%（22 个子代理 / 25 MiB / 公网 8 秒）。
+       */
+      childTurnLimit?: number;
       runEventAfterSeq?: number;
       runEventLimit?: number;
       signal?: AbortSignal;
@@ -750,6 +854,14 @@ export interface SessionsClient {
     sessionId: string,
     options?: {
       messageLimit?: number;
+      /**
+       * **每个子会话**回多少条消息（按轮计）。缺省沿用 `messageLimit`（旧行为）。
+       *
+       * 传 `0` = 只回子会话元数据（`messages: []` + `messageCount`）——chat 页只读
+       * 子会话的标题 / 状态 / 条数，一个字节的转录正文都不消费，而子会话转录实测
+       * 能占整个响应体的 94%（22 个子代理 / 25 MiB / 公网 8 秒）。
+       */
+      childTurnLimit?: number;
       runEventAfterSeq?: number;
       runEventLimit?: number;
       signal?: AbortSignal;
@@ -815,6 +927,17 @@ export interface SessionsClient {
     sessionId: string,
     input: SessionFileReviewInput,
   ): Promise<SessionFileReviewResult>;
+  /**
+   * 把文件回滚到「只撤销了指定变更块」的状态（审查面板的「回滚此块」）。
+   *
+   * 与 `reviewFileChange('rejected')` 的区别：那个是整文件回滚并落审查决定，
+   * 这个是局部回滚，**不写审查决定**——用户只是手工改回了某处。
+   */
+  revertFileContent(
+    token: string,
+    sessionId: string,
+    input: SessionFileContentRevertInput,
+  ): Promise<SessionFileContentRevertResult>;
   getChildren(
     token: string,
     sessionId: string,
@@ -1190,6 +1313,14 @@ export function createSessionsClient(gatewayUrl: string): SessionsClient {
     sessionId: string,
     options?: {
       messageLimit?: number;
+      /**
+       * **每个子会话**回多少条消息（按轮计）。缺省沿用 `messageLimit`（旧行为）。
+       *
+       * 传 `0` = 只回子会话元数据（`messages: []` + `messageCount`）——chat 页只读
+       * 子会话的标题 / 状态 / 条数，一个字节的转录正文都不消费，而子会话转录实测
+       * 能占整个响应体的 94%（22 个子代理 / 25 MiB / 公网 8 秒）。
+       */
+      childTurnLimit?: number;
       runEventAfterSeq?: number;
       runEventLimit?: number;
       signal?: AbortSignal;
@@ -1201,6 +1332,10 @@ export function createSessionsClient(gatewayUrl: string): SessionsClient {
     const params = new URLSearchParams();
     if (typeof options?.messageLimit === 'number') {
       params.set('messageLimit', String(options.messageLimit));
+    }
+    // 子会话消息预算（0 = 只要元数据）。缺省不传 = 跟随 messageLimit（旧行为）。
+    if (typeof options?.childTurnLimit === 'number') {
+      params.set('childTurnLimit', String(options.childTurnLimit));
     }
     // 只回活跃 scope 的尾部 N 条 run events。**仅**供只看最近若干条的消费者使用
     // （团队会话的过程时间线预览）；需要完整序列做累加重建的调用方（chat 页
@@ -1264,50 +1399,64 @@ export function createSessionsClient(gatewayUrl: string): SessionsClient {
     }
   };
 
+  const listPage = async (
+    token: string,
+    options?: SessionsListOptions,
+  ): Promise<SessionListPage> => {
+    const params = new URLSearchParams();
+    params.set('limit', String(SESSIONS_LIST_PAGE_LIMIT));
+    const cursor = options?.cursor?.trim();
+    if (cursor) {
+      params.set('cursor', cursor);
+    }
+    if (options?.path && options.path.trim().length > 0) {
+      params.set('path', options.path.trim());
+      if (options.includeDescendants === false) {
+        params.set('includeDescendants', '0');
+      }
+      const sshConnectionId = options.sshConnectionId?.trim();
+      if (sshConnectionId) {
+        params.set('sshConnectionId', sshConnectionId);
+      }
+    }
+    if (options?.excludeTeam) {
+      params.set('excludeTeam', 'true');
+    }
+    const requestUrl = `${gatewayUrl}/sessions?${params.toString()}`;
+    // 条件请求：上次拿到过 ETag 就回传 `If-None-Match`。服务端未变化时回 304，
+    // 连「读 N 行 + 逐会话对账 + 序列化」都跳过。
+    const cached = sessionListEtagCache.get(requestUrl);
+    const capture: { response: Response | null } = { response: null };
+    const data = await performSessionRequest<{ sessions?: Session[]; nextCursor?: string | null }>({
+      actionLabel: '读取会话列表',
+      // 304 = 服务端确认「你手里那份仍有效」：直接回上次结果（**同一数组引用**，
+      // 调用方的 setState 会因 Object.is 相等而自动跳过重渲染）。
+      onNotModified: () => ({
+        sessions: cached?.sessions ?? [],
+        nextCursor: cached?.nextCursor ?? null,
+      }),
+      request: async () => {
+        const response = await fetchWithTimeout(requestUrl, {
+          headers: {
+            ...authHeader(token),
+            ...(cached === undefined ? {} : { 'if-none-match': cached.etag }),
+          },
+        });
+        capture.response = response;
+        return response;
+      },
+    });
+    const etag = capture.response?.headers.get('etag') ?? null;
+    if (etag !== null && etag.length > 0) {
+      rememberSessionListEtag(requestUrl, etag, data.sessions ?? [], data.nextCursor ?? null);
+    }
+    return { sessions: data.sessions ?? [], nextCursor: data.nextCursor ?? null };
+  };
+
   return {
-    async list(token, options) {
-      const params = new URLSearchParams();
-      params.set('limit', String(SESSIONS_LIST_PAGE_LIMIT));
-      if (options?.path && options.path.trim().length > 0) {
-        params.set('path', options.path.trim());
-        if (options.includeDescendants === false) {
-          params.set('includeDescendants', '0');
-        }
-        const sshConnectionId = options.sshConnectionId?.trim();
-        if (sshConnectionId) {
-          params.set('sshConnectionId', sshConnectionId);
-        }
-      }
-      if (options?.excludeTeam) {
-        params.set('excludeTeam', 'true');
-      }
-      const requestUrl = `${gatewayUrl}/sessions?${params.toString()}`;
-      // 条件请求：上次拿到过 ETag 就回传 `If-None-Match`。服务端未变化时回 304，
-      // 连「读 N 行 + 逐会话对账 + 序列化」都跳过。
-      const cached = sessionListEtagCache.get(requestUrl);
-      const capture: { response: Response | null } = { response: null };
-      const data = await performSessionRequest<{ sessions?: Session[] }>({
-        actionLabel: '读取会话列表',
-        // 304 = 服务端确认「你手里那份仍有效」：直接回上次结果（**同一数组引用**，
-        // 调用方的 setState 会因 Object.is 相等而自动跳过重渲染）。
-        onNotModified: () => ({ sessions: cached?.sessions ?? [] }),
-        request: async () => {
-          const response = await fetchWithTimeout(requestUrl, {
-            headers: {
-              ...authHeader(token),
-              ...(cached === undefined ? {} : { 'if-none-match': cached.etag }),
-            },
-          });
-          capture.response = response;
-          return response;
-        },
-      });
-      const etag = capture.response?.headers.get('etag') ?? null;
-      if (etag !== null && etag.length > 0) {
-        rememberSessionListEtag(requestUrl, etag, data.sessions ?? []);
-      }
-      return data.sessions ?? [];
-    },
+    listPage,
+    list: async (token: string, options?: SessionsListOptions) =>
+      (await listPage(token, options)).sessions,
 
     async listSharedWithMe(token, options) {
       const params = new URLSearchParams();
@@ -1698,6 +1847,18 @@ export function createSessionsClient(gatewayUrl: string): SessionsClient {
       });
     },
 
+    async revertFileContent(token, sessionId, input) {
+      return performSessionRequest<SessionFileContentRevertResult>({
+        actionLabel: '回滚文件变更块',
+        request: () =>
+          fetchWithTimeout(`${gatewayUrl}/sessions/${sessionId}/file-changes/revert-content`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...authHeader(token) },
+            body: JSON.stringify(input),
+          }),
+      });
+    },
+
     async getChildren(token, sessionId, options) {
       const data = await performSessionRequest<{ sessions?: Session[] }>({
         actionLabel: '读取子会话列表',
@@ -1747,6 +1908,17 @@ export function createSessionsClient(gatewayUrl: string): SessionsClient {
         main: data.main ?? [],
         temp: data.temp ?? [],
       };
+    },
+
+    async ackTurnFailure(token, sessionId) {
+      await performSessionRequest<{ ok?: boolean }>({
+        actionLabel: '确认会话失败标识',
+        request: () =>
+          fetchWithTimeout(`${gatewayUrl}/sessions/${sessionId}/turn-outcome/ack`, {
+            method: 'POST',
+            headers: authHeader(token),
+          }),
+      });
     },
 
     async delete(token, sessionId) {

@@ -22,10 +22,28 @@ export type NotificationChangeReason =
 
 export type NotificationEventsStatus = 'closed' | 'connected' | 'connecting' | 'reconnecting';
 
+/**
+ * 握手快照里的单条会话运行态。
+ *
+ * 只含 `running` / `paused`（`idle` 是客户端初值，下发无意义）。
+ */
+export interface SessionStateSnapshotEntry {
+  sessionId: string;
+  stateStatus: 'idle' | 'running' | 'paused';
+}
+
 export interface NotificationEventsSnapshot {
   browserBroadcasts: NotificationRecord[];
   notifications: NotificationRecord[];
   pendingActionableCount: number;
+  /**
+   * 当前存活的会话运行态（可选：老网关不带这个字段，客户端按空数组处理）。
+   *
+   * 为什么需要：`session.state.changed` 总线不重放，WS 断线窗口内的起轮事件会
+   * 永久丢失。把存活态附在快照里，任何一次重连都能**立刻**对齐，而不必等
+   * 15s 级别的兜底轮询。
+   */
+  sessionStates: SessionStateSnapshotEntry[];
 }
 
 export interface NotificationChangedEvent {
@@ -43,13 +61,60 @@ export interface NotificationChangedEvent {
  */
 export interface SessionStateChangedFrame {
   sessionId: string;
+  /**
+   * 广播这一拍该会话的 `last_turn_status`。
+   *
+   * 客户端列表的失败标识判据是「`state_status === 'idle'` 且
+   * `last_turn_status === 'error'`」，所以这一列必须随帧到达：只推状态时，
+   * 重试成功后收尾回落 `idle` 的那一刻本地仍是旧 `error`，红点会闪回来。
+   *
+   * **`undefined` 与 `null` 语义不同**：`undefined` = 旧网关不发这个字段
+   * （「不知道」，消费端必须保留本地值）；`null` = 明确没有终态结果（清空）。
+   */
+  lastTurnStatus?: SessionTurnOutcomeFrameValue | null;
   stateStatus: 'idle' | 'running' | 'paused';
   timestamp: number;
   type: 'session.state.changed';
 }
 
+/** `sessions.last_turn_status` 的取值域（与网关 `SessionTurnOutcomeValue` 一致）。 */
+export type SessionTurnOutcomeFrameValue = 'completed' | 'cancelled' | 'error';
+
+/**
+ * 归一化帧里的 `last_turn_status`。
+ *
+ * 三档之一 → 原样；`null` → 清空；其余（含字段缺失、未来新增的终态）→ `undefined`
+ * （「不知道」）。**不能**把未知值当成 `null` 下发：那会把本地一个真实的 `error`
+ * 静默抹掉，而旧网关本来就没这个字段。
+ */
+function parseTurnOutcome(value: unknown): SessionTurnOutcomeFrameValue | null | undefined {
+  if (value === 'completed' || value === 'cancelled' || value === 'error' || value === null) {
+    return value;
+  }
+  return undefined;
+}
+
+/**
+ * 待发队列变化（网关写路由提交后推送）。
+ *
+ * 只带 `sessionId` + `reason`，**不带队列内容**：服务端是唯一真相源，收到后走既有的
+ * `GET /sessions/:id/composer-queue` 重读全量即可。刻意不做增量协议——否则要多维护
+ * 一套「WS 序列化与 REST 漂移」以及「增量与全量谁的顺序权威」。
+ */
+export type ComposerQueueChangeReason =
+  'attachments_bound' | 'claimed' | 'cleared' | 'enqueued' | 'removed';
+
+export interface ComposerQueueChangedFrame {
+  reason: ComposerQueueChangeReason;
+  sessionId: string;
+  timestamp: number;
+  type: 'composer_queue.changed';
+}
+
 export interface NotificationEventsHandlers {
   onChange?(event: NotificationChangedEvent): void;
+  /** 待发队列脏标记：调用方按 `sessionId` 过滤后重读该会话的队列全量。 */
+  onComposerQueueChanged?(event: ComposerQueueChangedFrame): void;
   onError?(error: Error): void;
   onSessionStateChanged?(event: SessionStateChangedFrame): void;
   onSnapshot?(snapshot: NotificationEventsSnapshot): void;
@@ -79,8 +144,22 @@ interface PongFrame {
   type: 'pong';
 }
 
-/** 快照 = 权威数据 + 帧标签。数据部分与 HTTP 响应体同构。 */
-type SnapshotFrame = NotificationEventsSnapshot & { type: 'notification.snapshot' };
+/**
+ * 快照帧 = 权威数据 + 帧标签。数据部分与 HTTP 响应体同构，额外带会话运行态。
+ *
+ * 刻意**不**从 `NotificationEventsSnapshot` 派生：那份是「解析后」的类型（字段齐全、
+ * `sessionStates` 一定存在），而网络帧的每个字段都可能缺失（老网关 / 未来裁剪）。
+ * 派生会让 `sessionStates?: unknown` 与必填声明冲突，也会让「解析前」与「解析后」
+ * 两个形态混成一个类型。
+ */
+interface SnapshotFrame {
+  browserBroadcasts?: NotificationRecord[];
+  notifications?: NotificationRecord[];
+  pendingActionableCount?: number;
+  /** 未校验的网络输入，由 `parseSessionStates` 收窄。 */
+  sessionStates?: unknown;
+  type: 'notification.snapshot';
+}
 
 type ServerFrame =
   ConnectedFrame | ErrorFrame | NotificationChangedEvent | PongFrame | SnapshotFrame;
@@ -203,6 +282,7 @@ export function createNotificationEventsConnection(input: {
             browserBroadcasts: frame.browserBroadcasts ?? [],
             notifications: frame.notifications ?? [],
             pendingActionableCount: frame.pendingActionableCount ?? 0,
+            sessionStates: parseSessionStates(frame.sessionStates),
           }),
         );
         return;
@@ -221,7 +301,23 @@ export function createNotificationEventsConnection(input: {
             stateFrame.stateStatus === 'running' ||
             stateFrame.stateStatus === 'paused')
         ) {
-          safeInvoke(() => handlers.onSessionStateChanged?.(stateFrame));
+          safeInvoke(() =>
+            handlers.onSessionStateChanged?.({
+              ...stateFrame,
+              lastTurnStatus: parseTurnOutcome(stateFrame.lastTurnStatus),
+            }),
+          );
+        }
+        return;
+      }
+
+      // 待发队列脏标记：同样与 `notification.*` 无关，用宽化比较而不是往判别联合里加成员
+      // （理由同上）。只校验 `sessionId` —— `reason` 是诊断字段，未识别的取值也应当转发：
+      // 网关将来新增 reason 时，老客户端仍应触发一次重读，而不是默默丢掉事件。
+      if ((frame as { type: string }).type === 'composer_queue.changed') {
+        const queueFrame = frame as unknown as ComposerQueueChangedFrame;
+        if (typeof queueFrame.sessionId === 'string' && queueFrame.sessionId.length > 0) {
+          safeInvoke(() => handlers.onComposerQueueChanged?.(queueFrame));
         }
         return;
       }
@@ -303,4 +399,25 @@ function safeInvoke(action: () => void): void {
 
 function toError(error: unknown): Error {
   return error instanceof Error ? error : new Error(String(error));
+}
+
+/**
+ * 解析快照里的会话运行态。
+ *
+ * 逐项校验而不是断言：这是网络输入，任何一条脏数据（缺 `sessionId`、状态值
+ * 不在枚举内）都应当被跳过而不是把 `undefined` 当成 `running` 传下去——那会让
+ * 客户端对不存在的会话发起 attach。老网关不带该字段时返回空数组。
+ */
+function parseSessionStates(value: unknown): SessionStateSnapshotEntry[] {
+  if (!Array.isArray(value)) return [];
+  const states: SessionStateSnapshotEntry[] = [];
+  for (const entry of value) {
+    if (typeof entry !== 'object' || entry === null) continue;
+    const record = entry as { sessionId?: unknown; stateStatus?: unknown };
+    if (typeof record.sessionId !== 'string' || record.sessionId.length === 0) continue;
+    const status = record.stateStatus;
+    if (status !== 'idle' && status !== 'running' && status !== 'paused') continue;
+    states.push({ sessionId: record.sessionId, stateStatus: status });
+  }
+  return states;
 }
