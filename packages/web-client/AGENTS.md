@@ -47,7 +47,7 @@ src/
 | ----------------------------- | --------------------------- |
 | WS 流式                       | `src/gateway-ws.ts`         |
 | SSE 流式                      | `src/gateway-sse.ts`        |
-| 认证（登录/刷新/登出）        | `src/auth.ts`               |
+| 认证（登录/刷新/登出）        | `src/gateway/auth.ts`       |
 | 会话 CRUD                     | `src/sessions.ts`           |
 | 工作区文件/目录/审阅          | `src/workspace.ts`          |
 | 设置（providers/MCP/plugins） | `src/settings.ts`           |
@@ -90,6 +90,6 @@ src/
 ## 禁止事项
 
 - 禁止在 Node.js/服务端上下文中使用此包——仅支持浏览器 API（`EventSource`、`WebSocket`、`fetch`）。
-- 禁止将 Token 存储在非 Zustand 状态中——使用 `apps/web/src/stores/auth.ts`。
+- 禁止将 Token 存储在非 Zustand 状态中——使用 `apps/web/src/stores/auth/auth.ts`。
 - 禁止绕过此包直接 `fetch` 网关端点——见上方「强制规则」。
 - 禁止在客户端模块中引入 React / 框架依赖——保持纯 TS + fetch。

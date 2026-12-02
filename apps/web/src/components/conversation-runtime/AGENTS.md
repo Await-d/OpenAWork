@@ -53,17 +53,25 @@ conversation-runtime/
   `partsFromOrderedAssistantContent`）两条路径必须**同序**；匹配不到 `tool_call` 时在**到达位置**
   插入占位 tool 段（`toolName` 回退字面量 `'tool'`，后续同 `toolCallId` 的 `tool_call_delta`
   原地补齐 name/input），**不得**推到数组末尾，也不得静默丢弃。
-- **`getMessages` 必须读同步真相，不能读渲染期闭包快照**：流层用它判定「这个
-  `toolCallId` 是否已随某轮提交进历史」（`stream/use-conversation-stream.ts` 的
-  `alreadyCommitted`），据此决定 `tool_result` 要不要在当前 `segments` 插占位段。
-  `closeCurrentStreamingRoundIntoMessage` 的提交是**异步 state 更新**，同一轮更晚到达的
-  `tool_result` 若读不到那条消息，占位段就会被 push 进**下一轮**的 segments ——
-  界面上表现为「同一条消息内，上一轮的工具卡跑到新一轮正文里」，刷新后消失（刷新走服务端
-  快照，所以只有盯着看的那个客户端才看得到）。chat 侧以 `use-chat-conversation-state.ts`
-  的 `messagesRef` 为真相源（`setMessages` 包装先同步写 ref、再把值交给 React）。
-  **team 侧尚未传 `getMessages`**（`use-team-conversation-state-streaming.ts`），该判定恒为
-  false，属已知缺口。回归：`stream/use-conversation-stream.round-boundary.test.tsx` 的
-  「切轮提交之后才到达的上一轮 tool_result…」与它的对照用例。
+- **`tool_result` 的「已提交」判定必须用同步真相，两条链路各自实现**：已提交轮次的
+  `tool_result`（审批通过后的续跑、`done` 之后迟到 / 重复的事件）归属是那条**历史消息**，
+  **不得**在当前 `segments` 里插占位段 —— 否则会多出一条只有工具卡、服务端并不存在的
+  幽灵消息，位置还落在后续正文之后；刷新走服务端快照所以看不到它（「只有盯着看才出现、
+  刷新就正常」就是这么来的）。
+  - **chat 主链路**（`pages/chat-page/hooks/run-send-message.ts`，**ChatPage 实际走的是这条**）：
+    `applyStreamToolResult` 收 `committedToolCallIds`（`Set<string>`），在
+    `closeCurrentStreamingRoundIntoMessage` 提交后、`liveToolCalls.clear()` **之前**写入。
+    **不能**用 React state 判：`setMessages` 是异步提交，同一事件回调里读不到刚提交的消息。
+  - **协议层 / team**（`stream/use-conversation-stream.ts` 的 `alreadyCommitted`）：通过
+    `config.getMessages()` 读，调用方必须给**同步真相**（`use-chat-conversation-state.ts`
+    用 `messagesRef`）。⚠️ 该 hook 目前**没有生产消费方**（ChatPage 走 `runSendMessage`），
+    team 用独立版本且未传 `getMessages`，该判定在 team 上恒为 false —— 已知缺口。
+  - **`applyStreamToolResult` 必须把 `event.toolName` 透传给
+    `applyToolResultToStreamingSegment`**：漏传会让占位段永久渲染成字面量 `tool`
+    （协议层那条调用点是传的，chat 这条曾经漏掉）。
+  - 回归：`pages/chat-page/conversation/render/apply-stream-tool-event.test.ts` 的
+    「已提交 / 未提交」两条用例；`stream/use-conversation-stream.round-boundary.test.tsx`
+    的对照用例。
 - **高频流式写入必须在协议层合并**：token 级 setter（text / thinking / segments）一律经
   `stream/use-coalesced-stream-setters.ts` 的「每帧至多一次」提交；同一状态的所有写入方必须
   共用同一份 coalesced setter——绕过缓冲直写真实 setter 会与帧提交乱序（旧值覆盖新值）。

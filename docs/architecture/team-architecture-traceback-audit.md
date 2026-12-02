@@ -324,7 +324,7 @@ L1.7 文档应**承认 claim_token 字段**作为正式的防双 claim 机制（
 
 ### 实施位置
 
-`services/agent-gateway/src/db.ts` 行 1036-1044
+`services/agent-gateway/src/infra/db.ts` 行 1036-1044
 
 ### 验证结果
 

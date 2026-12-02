@@ -87,11 +87,11 @@ loginctl show-user "$USER" -p Linger
 ./scripts/native-gateway/update.sh
 ```
 
-更新先构建、在外部目标同级暂存完整前端并校验入口、检查浏览器，准备成功后才停止服务。停服后会保存数据库及可能存在的 WAL/SHM、环境配置，备份目录为 `~/.local/state/OpenAWork/native-backups/update-时间-随机后缀/`。备份目录权限 `0700`，文件继承原配置的密钥保护权限。备份先写入同目录的 `.partial-*` 暂存名，全部复制成功后才改名为正式目录；中断留下的半成品会在下次运行或退出钩子里回收，不会被当成有效备份。
+更新先构建、在外部目标同级暂存完整前端并校验入口、检查浏览器，准备成功后才停止服务。停服后会保存环境配置；设 `NATIVE_GATEWAY_BACKUP_DB=1` 时还会保存数据库及可能存在的 WAL/SHM。备份目录为 `~/.local/state/OpenAWork/native-backups/update-时间-随机后缀/`。备份目录权限 `0700`，文件继承原配置的密钥保护权限。备份先写入同目录的 `.partial-*` 暂存名，全部复制成功后才改名为正式目录；中断留下的半成品会在下次运行或退出钩子里回收，不会被当成有效备份。
 
 冷备份成功后才发布外部前端，随后启动服务。旧前端通过目录重命名保留在目标父目录的 `.openawork-web-随机后缀.previous`，只保留最新一份，更早的在发布成功后删除；中断残留的 `.openawork-web-*` 暂存目录也在同一时机清理。替换失败时恢复原前端；发布前失败会清理暂存目录。若文件系统同时拒绝恢复，日志会给出保留备份路径供人工恢复。数据库及后端产物不会自动回滚；发布成功后的启动失败也不会自动回退前端。
 
-备份是有限保留而非全量归档：`update-*` 与 `docker-migration-*` 各保留最新 `NATIVE_GATEWAY_BACKUP_KEEP` 份（默认 1，即只留最近一次更新前的快照），更早的会在**创建本次备份之前**与**更新结束后**各清理一次，失败退出时同样清理，因此反复失败也不会累积。保留策略清完仍放不下本次快照时，会继续按最旧优先删除历史备份；删光仍不足则直接放弃本次更新，不写半截备份。更新不修改 Docker 数据。附件继续保留在 `OPENAWORK_DATA_DIR` 中；更新备份不是附件的完整灾备副本，长期备份时应另行保存整个数据目录及文档目录。
+备份是有限保留而非全量归档：`update-*` 与 `docker-migration-*` 各保留最新 `NATIVE_GATEWAY_BACKUP_KEEP` 份（默认 1，即只留最近一次更新前的快照），更早的会在**创建本次备份之前**与**更新结束后**各清理一次，失败退出时同样清理，因此反复失败也不会累积。默认只备份 `gateway.env`；设 `NATIVE_GATEWAY_BACKUP_DB=1` 才额外备份 SQLite（含 WAL/SHM），此时会按文件峰值预留空间——库里的 freelist 空洞也会被一起拷走，常见情况高达十几 GB。保留策略清完仍放不下本次快照时，会继续按最旧优先删除历史备份；删光仍不足则直接放弃本次更新，不写半截备份。更新不修改 Docker 数据。附件继续保留在 `OPENAWORK_DATA_DIR` 中；更新备份不是附件的完整灾备副本，长期备份时应另行保存整个数据目录及文档目录。
 
 原服务运行时，更新后会重新启动并检查 `/health`；原服务停止时保持停止。停服后的备份或启动失败，会尝试恢复服务。脚本不会自动回滚数据库或构建产物，失败时应查看 journal 和备份，再决定恢复操作。
 
@@ -116,13 +116,14 @@ loginctl show-user "$USER" -p Linger
 
 ## 可配置项
 
-| 环境变量                      | 默认值或用途                              |
-| ----------------------------- | ----------------------------------------- |
-| `NATIVE_GATEWAY_CONFIG_DIR`   | `~/.config/openawork-gateway`             |
-| `NATIVE_GATEWAY_ENV_FILE`     | 上述目录中的 `gateway.env`                |
-| `NATIVE_GATEWAY_SERVICE_NAME` | `openawork-gateway.service`               |
-| `NATIVE_GATEWAY_BACKUP_DIR`   | `~/.local/state/OpenAWork/native-backups` |
-| `NATIVE_GATEWAY_BACKUP_KEEP`  | 每类备份保留份数，默认 1，超出即清理      |
+| 环境变量                      | 默认值或用途                                           |
+| ----------------------------- | ------------------------------------------------------ |
+| `NATIVE_GATEWAY_CONFIG_DIR`   | `~/.config/openawork-gateway`                          |
+| `NATIVE_GATEWAY_ENV_FILE`     | 上述目录中的 `gateway.env`                             |
+| `NATIVE_GATEWAY_SERVICE_NAME` | `openawork-gateway.service`                            |
+| `NATIVE_GATEWAY_BACKUP_DIR`   | `~/.local/state/OpenAWork/native-backups`              |
+| `NATIVE_GATEWAY_BACKUP_KEEP`  | 每类备份保留份数，默认 1，超出即清理                   |
+| `NATIVE_GATEWAY_BACKUP_DB`    | 设为 `1` 时额外备份 SQLite（默认只备份 `gateway.env`） |
 
 这些变量是部署脚本入口配置，建议从命令前缀或 shell 导出；网关环境变量则放入 `gateway.env`。`--skip-build` 与 `--skip-browser-install` 同样适用于更新脚本。
 

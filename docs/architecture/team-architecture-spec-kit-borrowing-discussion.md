@@ -275,7 +275,7 @@ hermes 的 prompt 分三层注入：
 
 ### 3.2 第二层：数据层 — 按 workspace 隔离的会话协作单元
 
-`services/agent-gateway/src/db.ts` 中相关表：
+`services/agent-gateway/src/infra/db.ts` 中相关表：
 
 | 表                | 含义                                     |
 | ----------------- | ---------------------------------------- |

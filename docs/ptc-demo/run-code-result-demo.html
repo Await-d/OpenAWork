@@ -1,0 +1,873 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>run_code 结论区 · 视觉对比（A 基线 / B 排版收敛 / C 排版 + 上下文）</title>
+    <style>
+      /*
+       * 配色直接取 `apps/web/src/index.css` 的 aurora-dark 值，不另造一套 ——
+       * demo 的作用是判断「改完之后长什么样」，配色一旦偏离就失去参考价值。
+       */
+      :root {
+        --bg-base: #060818;
+        --bg-raised: #0a0c1f;
+        --bg-overlay: #11142a;
+        --bg-surface: #161938;
+        --bg-elevated: #1d2144;
+        --fg-strong: #f3f4ff;
+        --fg-default: #c8ccea;
+        --fg-muted: #8e94b8;
+        --fg-subtle: #7d83a8;
+        --accent: #8b9dff;
+        --accent-muted: rgba(139, 157, 255, 0.16);
+        --success: #6ee7a8;
+        --warning: #f0c674;
+        --danger: #ff8a9b;
+        --border-subtle: hsl(215 20% 50% / 0.03);
+        --border-default: hsl(215 18% 50% / 0.06);
+        --border-emphasis: hsl(215 16% 55% / 0.13);
+        --border-strong: hsl(215 14% 60% / 0.2);
+        --radius-sm: 6px;
+        --radius-md: 8px;
+        --mono: ui-monospace, 'SF Mono', 'Cascadia Mono', Menlo, monospace;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        padding: 32px 24px 96px;
+        background: var(--bg-base);
+        color: var(--fg-default);
+        font:
+          14px/1.6 -apple-system,
+          BlinkMacSystemFont,
+          'Segoe UI',
+          'PingFang SC',
+          'Hiragino Sans GB',
+          'Microsoft YaHei',
+          sans-serif;
+      }
+
+      .page {
+        max-width: 940px;
+        margin: 0 auto;
+      }
+
+      h1 {
+        margin: 0 0 8px;
+        font-size: 20px;
+        font-weight: 600;
+        color: var(--fg-strong);
+      }
+
+      .lede {
+        margin: 0 0 32px;
+        color: var(--fg-muted);
+        font-size: 13px;
+        line-height: 1.7;
+      }
+
+      .lede code {
+        padding: 1px 5px;
+        border-radius: 4px;
+        background: var(--bg-overlay);
+        font-family: var(--mono);
+        font-size: 12px;
+        color: var(--fg-default);
+      }
+
+      /* ── 方案分区 ─────────────────────────────────────────────── */
+
+      .variant {
+        margin-bottom: 40px;
+      }
+
+      .variant-head {
+        display: flex;
+        align-items: baseline;
+        gap: 10px;
+        margin-bottom: 6px;
+        padding-bottom: 8px;
+        border-bottom: 1px solid var(--border-emphasis);
+      }
+
+      .variant-tag {
+        padding: 1px 7px;
+        border-radius: 4px;
+        background: var(--accent-muted);
+        color: var(--accent);
+        font-family: var(--mono);
+        font-size: 11px;
+        font-weight: 600;
+      }
+
+      .variant-title {
+        font-size: 14px;
+        font-weight: 600;
+        color: var(--fg-strong);
+      }
+
+      .variant-note {
+        margin-left: auto;
+        color: var(--fg-subtle);
+        font-size: 12px;
+      }
+
+      .variant-desc {
+        margin: 0 0 14px;
+        color: var(--fg-muted);
+        font-size: 12px;
+        line-height: 1.7;
+      }
+
+      /* ── 卡片壳（三个方案共用，只有结论区内部不同） ─────────────── */
+
+      .card {
+        margin-bottom: 14px;
+        border: 1px solid var(--border-emphasis);
+        border-radius: var(--radius-md);
+        background: var(--bg-raised);
+        overflow: hidden;
+      }
+
+      .card-head {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 8px 12px;
+        border-bottom: 1px solid var(--border-default);
+      }
+
+      .card-dot {
+        width: 6px;
+        height: 6px;
+        border-radius: 50%;
+        background: var(--success);
+        flex: 0 0 auto;
+      }
+
+      .card-name {
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--fg-strong);
+      }
+
+      .card-meta {
+        font-size: 11px;
+        color: var(--fg-subtle);
+        font-variant-numeric: tabular-nums;
+      }
+
+      .card-elapsed {
+        margin-left: auto;
+        font-family: var(--mono);
+        font-size: 11px;
+        color: var(--fg-subtle);
+      }
+
+      .result {
+        padding: 10px 12px 12px;
+      }
+
+      .result-label {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        margin-bottom: 8px;
+      }
+
+      .result-label > span:first-child {
+        font-size: 11px;
+        font-weight: 600;
+        letter-spacing: 0.04em;
+        color: var(--fg-muted);
+        text-transform: uppercase;
+      }
+
+      .result-size {
+        margin-left: auto;
+        font-family: var(--mono);
+        font-size: 11px;
+        color: var(--fg-subtle);
+      }
+
+      /* ── A · 当前基线（紧凑） ─────────────────────────────────── */
+
+      [data-variant='A'] .kv {
+        font-family: var(--mono);
+        font-size: 12px;
+        line-height: 1.35;
+      }
+
+      [data-variant='A'] .kv-row {
+        display: flex;
+        gap: 6px;
+        padding: 0;
+      }
+
+      [data-variant='A'] .kv-key {
+        color: var(--fg-muted);
+        flex: 0 0 auto;
+      }
+
+      [data-variant='A'] .kv-value {
+        color: var(--fg-default);
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      [data-variant='A'] .kv-children {
+        padding-left: 8px;
+      }
+
+      [data-variant='A'] .kv-meta {
+        display: none;
+      }
+
+      [data-variant='A'] .grid {
+        width: 100%;
+        border-collapse: collapse;
+        table-layout: fixed;
+        font-size: 12px;
+      }
+
+      [data-variant='A'] .grid th,
+      [data-variant='A'] .grid td {
+        padding: 2px 4px;
+        border-bottom: 1px solid var(--border-subtle);
+        text-align: left;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      [data-variant='A'] .grid th {
+        font-size: 11px;
+        font-weight: 500;
+        color: var(--fg-subtle);
+      }
+
+      /* ── B / C · 排版收敛 ─────────────────────────────────────── */
+
+      [data-variant='B'] .kv,
+      [data-variant='C'] .kv {
+        font-family: var(--mono);
+        font-size: 13px;
+        line-height: 1.6;
+      }
+
+      [data-variant='B'] .kv-row,
+      [data-variant='C'] .kv-row {
+        display: flex;
+        align-items: baseline;
+        gap: 8px;
+        padding: 3px 0;
+      }
+
+      [data-variant='B'] .kv-key,
+      [data-variant='C'] .kv-key {
+        color: var(--fg-muted);
+        flex: 0 0 auto;
+      }
+
+      [data-variant='B'] .kv-value,
+      [data-variant='C'] .kv-value {
+        color: var(--fg-default);
+        min-width: 0;
+        /* 值不再被省略号吃掉：宁可换行，也不要让用户猜后半截是什么。 */
+        overflow-wrap: anywhere;
+      }
+
+      [data-variant='B'] .kv-children,
+      [data-variant='C'] .kv-children {
+        /* 层级靠引导线而不是纯缩进：深 4 层的 JSON 只靠缩进分不清谁属于谁。 */
+        margin-left: 4px;
+        padding-left: 14px;
+        border-left: 1px solid var(--border-emphasis);
+      }
+
+      [data-variant='B'] .kv-meta,
+      [data-variant='C'] .kv-meta {
+        margin-left: auto;
+        padding-left: 12px;
+        font-size: 11px;
+        color: var(--fg-subtle);
+        white-space: nowrap;
+      }
+
+      [data-variant='B'] .grid,
+      [data-variant='C'] .grid {
+        width: 100%;
+        border-collapse: collapse;
+        /* 列宽按内容分配：等分会让「状态」占掉和「路径」一样宽，而路径才是主体。 */
+        table-layout: auto;
+        font-size: 12.5px;
+      }
+
+      [data-variant='B'] .grid th,
+      [data-variant='C'] .grid th {
+        padding: 4px 10px 6px;
+        border-bottom: 1px solid var(--border-emphasis);
+        text-align: left;
+        font-size: 11px;
+        font-weight: 500;
+        color: var(--fg-subtle);
+        white-space: nowrap;
+      }
+
+      [data-variant='B'] .grid td,
+      [data-variant='C'] .grid td {
+        padding: 6px 10px;
+        border-bottom: 1px solid var(--border-subtle);
+        vertical-align: top;
+        /* 路径可以折行，但数字不折。 */
+        overflow-wrap: anywhere;
+      }
+
+      [data-variant='B'] .grid td.num,
+      [data-variant='C'] .grid td.num {
+        text-align: right;
+        font-family: var(--mono);
+        font-variant-numeric: tabular-nums;
+        white-space: nowrap;
+        overflow-wrap: normal;
+      }
+
+      [data-variant='B'] .grid td.path,
+      [data-variant='C'] .grid td.path {
+        font-family: var(--mono);
+        font-size: 12px;
+        color: var(--fg-default);
+      }
+
+      [data-variant='B'] .grid tbody tr:last-child td,
+      [data-variant='C'] .grid tbody tr:last-child td {
+        border-bottom: 0;
+      }
+
+      /* ── 长内容限高（B / C 才有） ──────────────────────────────── */
+
+      [data-variant='B'] .scroll,
+      [data-variant='C'] .scroll {
+        max-height: 320px;
+        overflow-y: auto;
+        overscroll-behavior: contain;
+      }
+
+      /* ── C · 上下文说明 ───────────────────────────────────────── */
+
+      .result-context {
+        display: flex;
+        align-items: baseline;
+        gap: 8px;
+        margin: -2px 0 10px;
+        padding: 6px 10px;
+        border-radius: var(--radius-sm);
+        background: var(--bg-overlay);
+        border: 1px solid var(--border-default);
+        font-size: 12px;
+        line-height: 1.6;
+        color: var(--fg-muted);
+      }
+
+      .result-context b {
+        font-weight: 600;
+        color: var(--fg-default);
+      }
+
+      [data-variant='C'] .kv-key em {
+        margin-left: 6px;
+        font-style: normal;
+        font-family: inherit;
+        font-size: 11px;
+        color: var(--fg-subtle);
+      }
+
+      /* ── 纯文本 / markdown 结论 ───────────────────────────────── */
+
+      .prose {
+        margin: 0;
+        font-size: 13px;
+        line-height: 1.7;
+        color: var(--fg-default);
+      }
+
+      .prose ul {
+        margin: 0;
+        padding-left: 18px;
+      }
+
+      .prose li {
+        margin: 2px 0;
+      }
+
+      [data-variant='A'] .prose {
+        font-size: 12px;
+        line-height: 1.45;
+      }
+
+      /* ── 注释块（只在 demo 里出现，说明每条改动的原因） ─────────── */
+
+      .why {
+        margin: 0 0 14px;
+        padding: 8px 12px;
+        border-left: 2px solid var(--accent-muted);
+        background: var(--bg-overlay);
+        border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+        font-size: 12px;
+        line-height: 1.7;
+        color: var(--fg-muted);
+      }
+
+      .why b {
+        color: var(--fg-default);
+        font-weight: 600;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="page">
+      <h1>run_code 结论区 · 视觉对比</h1>
+      <p class="lede">
+        同一份数据、同一个卡片壳，只有结论区不同。三栏从上到下依次是：<b>A</b> 当前线上效果、
+        <b>B</b> 只调排版（纯 CSS）、<b>C</b> 排版 + 上下文说明（需要 view-model 多产出字段）。
+        配色取 <code>aurora-dark</code> 的真实变量值。
+      </p>
+
+      <!-- ══════════════════════════════════════════════════════════ -->
+      <!-- A · 当前基线                                              -->
+      <!-- ══════════════════════════════════════════════════════════ -->
+
+      <section class="variant" data-variant="A">
+        <div class="variant-head">
+          <span class="variant-tag">A</span>
+          <span class="variant-title">当前效果（基线）</span>
+          <span class="variant-note">12px / 行高 1.35 / 缩进 8px / 表格等分列</span>
+        </div>
+        <p class="variant-desc">
+          就是现在线上长这样。注意三个症状：键值行挤成一坨、表格里路径被省略号吃掉、长内容
+          把卡片撑到看不见底。
+        </p>
+
+        <!-- 1. 对象结论 -->
+        <div class="card">
+          <div class="card-head">
+            <span class="card-dot"></span>
+            <span class="card-name">PTC 模式</span>
+            <span class="card-meta">3 个子调用</span>
+            <span class="card-elapsed">1.9s</span>
+          </div>
+          <div class="result">
+            <div class="result-label">
+              <span>结论</span>
+              <span class="result-size">248 字符</span>
+            </div>
+            <div class="kv">
+              <div class="kv-row">
+                <span class="kv-key">count</span><span class="kv-value">19</span>
+              </div>
+              <div class="kv-row">
+                <span class="kv-key">sample</span
+                ><span class="kv-value">["src/a.ts","src/b.ts","src/c.ts"]</span>
+              </div>
+              <div class="kv-row"><span class="kv-key">byKind</span></div>
+              <div class="kv-children">
+                <div class="kv-row">
+                  <span class="kv-key">ts</span><span class="kv-value">15</span>
+                </div>
+                <div class="kv-row">
+                  <span class="kv-key">tsx</span><span class="kv-value">4</span>
+                </div>
+              </div>
+              <div class="kv-row">
+                <span class="kv-key">scannedRoot</span
+                ><span class="kv-value">/home/await/project/OpenAWork/apps/web/src</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 2. 表格结论 -->
+        <div class="card">
+          <div class="card-head">
+            <span class="card-dot"></span>
+            <span class="card-name">PTC 模式</span>
+            <span class="card-meta">4 个子调用</span>
+            <span class="card-elapsed">3.2s</span>
+          </div>
+          <div class="result">
+            <div class="result-label">
+              <span>结论</span>
+              <span class="result-size">612 字符</span>
+            </div>
+            <table class="grid">
+              <thead>
+                <tr>
+                  <th>path</th>
+                  <th>status</th>
+                  <th>additions</th>
+                  <th>deletions</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>apps/web/src/pages/chat-page/ChatPage.tsx</td>
+                  <td>modified</td>
+                  <td>42</td>
+                  <td>7</td>
+                </tr>
+                <tr>
+                  <td>packages/shared-ui/src/tools/tool-visual-meta.tsx</td>
+                  <td>modified</td>
+                  <td>3</td>
+                  <td>0</td>
+                </tr>
+                <tr>
+                  <td>services/agent-gateway/src/session/run-event-size-budget.ts</td>
+                  <td>added</td>
+                  <td>72</td>
+                  <td>0</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- 3. 长文本结论 -->
+        <div class="card">
+          <div class="card-head">
+            <span class="card-dot"></span>
+            <span class="card-name">PTC 模式</span>
+            <span class="card-meta">1 个子调用</span>
+            <span class="card-elapsed">0.4s</span>
+          </div>
+          <div class="result">
+            <div class="result-label">
+              <span>结论</span><span class="result-size">1.4K 字符</span>
+            </div>
+            <div class="prose">
+              <ul>
+                <li>apps/web：会话视图缓存按字符体量淘汰，超出预算即丢最旧条目。</li>
+                <li>packages/shared：新增 server-timestamp 解析入口，禁止裸 new Date。</li>
+                <li>services/agent-gateway：压缩占用 in-flight 注册表，避免与回合并发。</li>
+                <li>
+                  packages/shared-ui：ModalShell 收敛全部弹窗，补齐 Esc / 遮罩 / 关闭三条通道。
+                </li>
+                <li>apps/desktop：sidecar 二进制改名后需同步 9 处，构建脚本已加校验。</li>
+                <li>docs：PTC 视觉基线补 A–H 分节，说明结论区为何是卡片主体。</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ══════════════════════════════════════════════════════════ -->
+      <!-- B · 只调排版                                              -->
+      <!-- ══════════════════════════════════════════════════════════ -->
+
+      <section class="variant" data-variant="B">
+        <div class="variant-head">
+          <span class="variant-tag">B</span>
+          <span class="variant-title">排版收敛（纯 CSS 可落地）</span>
+          <span class="variant-note">13px / 行高 1.6 / 引导线 / 表格自适应 / 限高 320px</span>
+        </div>
+        <p class="why">
+          <b>为什么是这几条</b>：① 行高 1.35 → 1.6、行内 padding 0 → 3px，让每一行能独立成行； ②
+          缩进换成<b>层级引导线</b>（1px 竖线），4 层嵌套时能看出归属；③ 值取消省略号、改为
+          <b>换行</b>，路径不再被截成「apps/web/src/pages/…」；④ 每个容器右侧标 <b>规模</b>（3 项 /
+          4 个字段），不必展开就知道有多少；⑤ 表格从
+          <code>table-layout: fixed</code> 等分改为按内容分配，数字列右对齐 + 等宽；⑥ 结论体 限高
+          320px 内部滚动，长结论不再把卡片撑到看不见底。
+        </p>
+
+        <!-- 1. 对象结论 -->
+        <div class="card">
+          <div class="card-head">
+            <span class="card-dot"></span>
+            <span class="card-name">PTC 模式</span>
+            <span class="card-meta">3 个子调用</span>
+            <span class="card-elapsed">1.9s</span>
+          </div>
+          <div class="result">
+            <div class="result-label">
+              <span>结论</span>
+              <span class="result-size">248 字符</span>
+            </div>
+            <div class="scroll">
+              <div class="kv">
+                <div class="kv-row">
+                  <span class="kv-key">count</span><span class="kv-value">19</span>
+                </div>
+                <div class="kv-row">
+                  <span class="kv-key">sample</span>
+                  <span class="kv-value">["src/a.ts", "src/b.ts", "src/c.ts"]</span>
+                  <span class="kv-meta">3 项</span>
+                </div>
+                <div class="kv-row">
+                  <span class="kv-key">byKind</span><span class="kv-meta">2 个字段</span>
+                </div>
+                <div class="kv-children">
+                  <div class="kv-row">
+                    <span class="kv-key">ts</span><span class="kv-value">15</span>
+                  </div>
+                  <div class="kv-row">
+                    <span class="kv-key">tsx</span><span class="kv-value">4</span>
+                  </div>
+                </div>
+                <div class="kv-row">
+                  <span class="kv-key">scannedRoot</span>
+                  <span class="kv-value">/home/await/project/OpenAWork/apps/web/src</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 2. 表格结论 -->
+        <div class="card">
+          <div class="card-head">
+            <span class="card-dot"></span>
+            <span class="card-name">PTC 模式</span>
+            <span class="card-meta">4 个子调用</span>
+            <span class="card-elapsed">3.2s</span>
+          </div>
+          <div class="result">
+            <div class="result-label">
+              <span>结论</span>
+              <span class="result-size">612 字符</span>
+            </div>
+            <div class="scroll">
+              <table class="grid">
+                <thead>
+                  <tr>
+                    <th>path</th>
+                    <th>status</th>
+                    <th>additions</th>
+                    <th>deletions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td class="path">apps/web/src/pages/chat-page/ChatPage.tsx</td>
+                    <td>modified</td>
+                    <td class="num">+42</td>
+                    <td class="num">−7</td>
+                  </tr>
+                  <tr>
+                    <td class="path">packages/shared-ui/src/tools/tool-visual-meta.tsx</td>
+                    <td>modified</td>
+                    <td class="num">+3</td>
+                    <td class="num">−0</td>
+                  </tr>
+                  <tr>
+                    <td class="path">
+                      services/agent-gateway/src/session/run-event-size-budget.ts
+                    </td>
+                    <td>added</td>
+                    <td class="num">+72</td>
+                    <td class="num">−0</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <!-- 3. 长文本结论 -->
+        <div class="card">
+          <div class="card-head">
+            <span class="card-dot"></span>
+            <span class="card-name">PTC 模式</span>
+            <span class="card-meta">1 个子调用</span>
+            <span class="card-elapsed">0.4s</span>
+          </div>
+          <div class="result">
+            <div class="result-label">
+              <span>结论</span><span class="result-size">1.4K 字符</span>
+            </div>
+            <div class="scroll">
+              <div class="prose">
+                <ul>
+                  <li>apps/web：会话视图缓存按字符体量淘汰，超出预算即丢最旧条目。</li>
+                  <li>packages/shared：新增 server-timestamp 解析入口，禁止裸 new Date。</li>
+                  <li>services/agent-gateway：压缩占用 in-flight 注册表，避免与回合并发。</li>
+                  <li>
+                    packages/shared-ui：ModalShell 收敛全部弹窗，补齐 Esc / 遮罩 / 关闭三条通道。
+                  </li>
+                  <li>apps/desktop：sidecar 二进制改名后需同步 9 处，构建脚本已加校验。</li>
+                  <li>docs：PTC 视觉基线补 A–H 分节，说明结论区为何是卡片主体。</li>
+                  <li>
+                    scripts：native-gateway 拆成 build / deploy 两阶段，停服窗口只做原子切换。
+                  </li>
+                  <li>cron：墙钟超时只标记不取消，迟到结算要改判同一条记录。</li>
+                </ul>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ══════════════════════════════════════════════════════════ -->
+      <!-- C · 排版 + 上下文                                         -->
+      <!-- ══════════════════════════════════════════════════════════ -->
+
+      <section class="variant" data-variant="C">
+        <div class="variant-head">
+          <span class="variant-tag">C</span>
+          <span class="variant-title">排版 + 上下文说明</span>
+          <span class="variant-note">B 的全部 + 「这次在做什么」+ 键名人话副标</span>
+        </div>
+        <p class="why">
+          <b>针对「只有结果，不知道问题是什么」</b>：结论区顶部加一行<b>动作摘要</b>（来自代码首行
+          与子调用构成），键名右侧给<b>人话副标</b>（count → 数量、sample → 样例）。
+          两处都是<b>辅助标注</b>，不替换原始键名 —— 键名是模型看到的东西，改名会让「结论里写的」
+          和「模型读到的」对不上。代价：需要 view-model 多产出两个字段（动作摘要、键名映射），
+          映射表要按常见键维护，未命中的键不显示副标。
+        </p>
+
+        <!-- 1. 对象结论 -->
+        <div class="card">
+          <div class="card-head">
+            <span class="card-dot"></span>
+            <span class="card-name">PTC 模式</span>
+            <span class="card-meta">3 个子调用</span>
+            <span class="card-elapsed">1.9s</span>
+          </div>
+          <div class="result">
+            <div class="result-label">
+              <span>结论</span>
+              <span class="result-size">248 字符</span>
+            </div>
+            <p class="result-context">
+              <b>这次执行</b> glob 扫 apps/web/src 下全部 .ts / .tsx，统计文件数与类型分布。
+            </p>
+            <div class="scroll">
+              <div class="kv">
+                <div class="kv-row">
+                  <span class="kv-key">count<em>数量</em></span
+                  ><span class="kv-value">19</span>
+                </div>
+                <div class="kv-row">
+                  <span class="kv-key">sample<em>样例</em></span>
+                  <span class="kv-value">["src/a.ts", "src/b.ts", "src/c.ts"]</span>
+                  <span class="kv-meta">3 项</span>
+                </div>
+                <div class="kv-row">
+                  <span class="kv-key">byKind<em>按类型</em></span
+                  ><span class="kv-meta">2 个字段</span>
+                </div>
+                <div class="kv-children">
+                  <div class="kv-row">
+                    <span class="kv-key">ts</span><span class="kv-value">15</span>
+                  </div>
+                  <div class="kv-row">
+                    <span class="kv-key">tsx</span><span class="kv-value">4</span>
+                  </div>
+                </div>
+                <div class="kv-row">
+                  <span class="kv-key">scannedRoot<em>扫描根</em></span>
+                  <span class="kv-value">/home/await/project/OpenAWork/apps/web/src</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 2. 表格结论 -->
+        <div class="card">
+          <div class="card-head">
+            <span class="card-dot"></span>
+            <span class="card-name">PTC 模式</span>
+            <span class="card-meta">4 个子调用</span>
+            <span class="card-elapsed">3.2s</span>
+          </div>
+          <div class="result">
+            <div class="result-label">
+              <span>结论</span>
+              <span class="result-size">612 字符</span>
+            </div>
+            <p class="result-context">
+              <b>这次执行</b> 读取 git status 与三次 diff，汇总本次会话改动过的文件。
+            </p>
+            <div class="scroll">
+              <table class="grid">
+                <thead>
+                  <tr>
+                    <th>path</th>
+                    <th>status</th>
+                    <th>additions</th>
+                    <th>deletions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td class="path">apps/web/src/pages/chat-page/ChatPage.tsx</td>
+                    <td>modified</td>
+                    <td class="num">+42</td>
+                    <td class="num">−7</td>
+                  </tr>
+                  <tr>
+                    <td class="path">packages/shared-ui/src/tools/tool-visual-meta.tsx</td>
+                    <td>modified</td>
+                    <td class="num">+3</td>
+                    <td class="num">−0</td>
+                  </tr>
+                  <tr>
+                    <td class="path">
+                      services/agent-gateway/src/session/run-event-size-budget.ts
+                    </td>
+                    <td>added</td>
+                    <td class="num">+72</td>
+                    <td class="num">−0</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <!-- 3. 长文本结论 -->
+        <div class="card">
+          <div class="card-head">
+            <span class="card-dot"></span>
+            <span class="card-name">PTC 模式</span>
+            <span class="card-meta">1 个子调用</span>
+            <span class="card-elapsed">0.4s</span>
+          </div>
+          <div class="result">
+            <div class="result-label">
+              <span>结论</span><span class="result-size">1.4K 字符</span>
+            </div>
+            <p class="result-context">
+              <b>这次执行</b> 读 AGENTS.md 与三份架构文档，列出本轮改动涉及的模块约定。
+            </p>
+            <div class="scroll">
+              <div class="prose">
+                <ul>
+                  <li>apps/web：会话视图缓存按字符体量淘汰，超出预算即丢最旧条目。</li>
+                  <li>packages/shared：新增 server-timestamp 解析入口，禁止裸 new Date。</li>
+                  <li>services/agent-gateway：压缩占用 in-flight 注册表，避免与回合并发。</li>
+                  <li>
+                    packages/shared-ui：ModalShell 收敛全部弹窗，补齐 Esc / 遮罩 / 关闭三条通道。
+                  </li>
+                  <li>apps/desktop：sidecar 二进制改名后需同步 9 处，构建脚本已加校验。</li>
+                  <li>docs：PTC 视觉基线补 A–H 分节，说明结论区为何是卡片主体。</li>
+                  <li>
+                    scripts：native-gateway 拆成 build / deploy 两阶段，停服窗口只做原子切换。
+                  </li>
+                  <li>cron：墙钟超时只标记不取消，迟到结算要改判同一条记录。</li>
+                </ul>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+  </body>
+</html>

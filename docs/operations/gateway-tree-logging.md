@@ -12,7 +12,7 @@
 
 ## 默认结构
 
-HTTP 请求统一使用 `services/agent-gateway/src/request-workflow.ts`：
+HTTP 请求统一使用 `services/agent-gateway/src/runtime/request-workflow.ts`：
 
 - 根步骤：`request.handle`，由插件自动创建和 flush。
 - 路由步骤：优先调用 `startRequestWorkflow(request, 'domain.action')` 获取 route root step。
@@ -181,9 +181,9 @@ step.succeed();
 
 ## 参考实现
 
-- 请求级自动日志：`services/agent-gateway/src/request-workflow.ts`
+- 请求级自动日志：`services/agent-gateway/src/runtime/request-workflow.ts`
 - 路由示例：
-  - `services/agent-gateway/src/auth.ts`
+  - `services/agent-gateway/src/infra/auth.ts`
   - `services/agent-gateway/src/routes/sessions.ts`
   - `services/agent-gateway/src/routes/stream.ts`
   - `services/agent-gateway/src/routes/settings.ts`

@@ -92,7 +92,7 @@ spec → parse clarifications → plan → constitution check → tasks → writ
 #### 4.1.1 Schema
 
 ```ts
-// 在 services/agent-gateway/src/db.ts 中加入
+// 在 services/agent-gateway/src/infra/db.ts 中加入
 db.exec(`
   CREATE TABLE IF NOT EXISTS session_inbound_messages (
     id TEXT PRIMARY KEY,

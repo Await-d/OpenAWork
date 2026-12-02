@@ -137,5 +137,6 @@ GET /sessions/:sessionId/turns?limit=60&before=<cursor>
 - 展示：`pinned-question-bar.test.tsx`
 - 状态机：`use-pinned-question-turn.test.tsx`（jsdom + 自建内容坐标系）；
   含「零锚点挂载时用已遮住的回复行反查轮次」的回归用例。
-- 真实浏览器：`apps/web/harness/pinned-question.html` + `apps/web/harness/verify-pinned-question.ts`
-  （注意：验收脚本必须让**整条**提问越过顶边，否则会停在第 2 轮）
+- 真实浏览器：harness 已不在当前树中（`apps/web/harness/pinned-question.html` 与
+  `verify-pinned-question.ts` 均已移除）。重建时注意：验收脚本必须让**整条**提问越过顶边，
+  否则会停在第 2 轮。

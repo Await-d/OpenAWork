@@ -37,20 +37,20 @@ e2e/                          # Playwright 桌面端 E2E 测试
 
 ## 查找指引
 
-| 任务               | 位置                                           |
-| ------------------ | ---------------------------------------------- |
-| Tauri 命令（Rust） | `src-tauri/src/lib.rs`                         |
-| 桌面布局           | `src/components/layout/`                       |
-| Sidecar 打包脚本   | `src-tauri/scripts/bundle-sidecar.mjs`         |
-| Tauri 配置         | `src-tauri/tauri.conf.json`                    |
-| 自动更新           | `src/updater/auto-update.ts`                   |
-| 通知管理           | `src/notification/notification-manager.ts`     |
-| 复用的 Web 页面    | `../../web/src/pages/`（直接相对导入）         |
-| 复用的认证状态     | `../../web/src/stores/auth.ts`（直接相对导入） |
+| 任务               | 位置                                                |
+| ------------------ | --------------------------------------------------- |
+| Tauri 命令（Rust） | `src-tauri/src/lib.rs`                              |
+| 桌面布局           | `src/components/layout/`                            |
+| Sidecar 打包脚本   | `src-tauri/scripts/bundle-sidecar.mjs`              |
+| Tauri 配置         | `src-tauri/tauri.conf.json`                         |
+| 自动更新           | `src/updater/auto-update.ts`                        |
+| 通知管理           | `src/notification/notification-manager.ts`          |
+| 复用的 Web 页面    | `../../web/src/pages/`（直接相对导入）              |
+| 复用的认证状态     | `../../web/src/stores/auth/auth.ts`（直接相对导入） |
 
 ## 架构说明
 
-- **直接导入 Web 代码**：`App.tsx` 从 `../../web/src/pages/` 导入 `ChatPage`、`SessionsPage` 等，从 `../../web/src/stores/auth.ts` 导入 `useAuthStore`——非 npm 包依赖，而是直接 TS 相对导入。
+- **直接导入 Web 代码**：`App.tsx` 从 `../../web/src/pages/` 导入 `ChatPage`、`SessionsPage` 等，从 `../../web/src/stores/auth/auth.ts` 导入 `useAuthStore`——非 npm 包依赖，而是直接 TS 相对导入。
 - **Sidecar 流程**：`bun run --filter @openAwork/agent-gateway build:binary`（产出 `dist/openawork-gateway`）→ `bundle-sidecar.mjs` 复制并加目标三元组后缀（Linux 额外 gzip + wrapper）→ Tauri 打包为资源 → `lib.rs` 以 sidecar 名 `openawork-gateway` 生成子进程。改名时必须同步 `tauri.conf.json`、`capabilities/default.json`、`tauri.linux.conf.json`、`src/lib.rs` 与发布工作流。
 - **Sidecar 的 Windows 资源**：在 Windows 主机上编译 sidecar 时，打包脚本会注入 `--windows-icon/--windows-title/--windows-description/--windows-publisher/--windows-version`（图标取 `src-tauri/icons/icon.ico`，描述固定 `OpenAWork Gateway`）。不注入时 exe 沿用 Bun 运行时的图标与「Bun」描述，任务管理器里会显示成陌生进程。这些参数只在 Windows 主机生效，非 Windows 主机交叉编译 Windows 目标时降级为警告；单独执行 `bun run build:binary` 的裸产物同样不含这些资源，正式产物只由 `bundle-sidecar.mjs` 生成。
 - **桌面认证**：使用 `OnboardingWizard` 配置网关 URL 和凭据，而非 `LoginPage`。

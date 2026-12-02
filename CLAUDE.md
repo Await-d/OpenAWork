@@ -49,7 +49,7 @@ OpenAWork/
 | 网关路由     | `services/agent-gateway/src/routes/`                  |
 | 网关流式     | `services/agent-gateway/src/routes/stream.ts`         |
 | UI 组件      | `packages/shared-ui/src/`                             |
-| 认证状态     | `apps/web/src/stores/auth.ts`                         |
+| 认证状态     | `apps/web/src/stores/auth/auth.ts`                    |
 | 设计规范     | `packages/shared-ui/DESIGN-TOKENS.md`                 |
 
 ## TypeScript 规则

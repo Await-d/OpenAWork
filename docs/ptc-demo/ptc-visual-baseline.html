@@ -16,6 +16,8 @@
     <style>
       /* 兜底令牌：万一真实样式表加载失败，页面仍然可读（不至于白底黑字看不出层级）。 */
       :root {
+        --bg-base: #060818;
+        --bg-raised: #0a0c1f;
         --bg-overlay: #11142a;
         --bg-surface: #161938;
         --fg-strong: #f3f4ff;
@@ -29,12 +31,37 @@
         --success: #4ade80;
         --contrast: #ffc46b;
         --line-subtle: #242850;
+        --border-subtle: hsl(215 20% 50% / 0.03);
+        --border-default: hsl(215 18% 50% / 0.06);
+        --border-emphasis: hsl(215 16% 55% / 0.13);
+        --warning: var(--contrast);
+      }
+      :root[data-mode='light'] {
+        --bg-base: #f4f6ff;
+        --bg-raised: #fff;
+        --bg-overlay: #eef0fc;
+        --bg-surface: #e4e7fa;
+        --fg-strong: #0a0e2e;
+        --fg-default: #252b58;
+        --fg-muted: #545b88;
+        --fg-subtle: #7a82a8;
+        --accent: #6471f0;
+        --accent-subtle: rgba(100, 113, 240, 0.1);
+        --aux: #2875c7;
+        --danger: #e0497a;
+        --success: #16a37a;
+        --contrast: #8e55f5;
+        --line-subtle: #d2d7ee;
+        --border-subtle: rgb(15 23 60 / 0.034);
+        --border-default: rgb(15 23 60 / 0.065);
+        --border-emphasis: rgb(15 23 60 / 0.14);
+        --warning: var(--contrast);
       }
 
       body {
         margin: 0;
         padding: 32px 20px 80px;
-        background: #0a0d1f;
+        background: var(--bg-base);
         color: var(--fg-default);
         font-family:
           -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei',
@@ -43,8 +70,172 @@
       }
 
       .wrap {
-        max-width: 920px;
+        max-width: 1024px;
         margin: 0 auto;
+      }
+
+      .demo-toolbar {
+        position: sticky;
+        top: 8px;
+        z-index: 5;
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 8px;
+        margin: 0 0 20px;
+        padding: 10px 12px;
+        border: 1px solid var(--border-default, var(--line-subtle));
+        border-radius: 10px;
+        background: color-mix(in oklch, var(--bg-overlay) 92%, transparent);
+        backdrop-filter: blur(12px);
+      }
+      .demo-toolbar-label {
+        color: var(--fg-muted);
+        font-size: 11px;
+        margin-right: 4px;
+      }
+      .demo-toolbar button {
+        border: 1px solid var(--border-emphasis, var(--line-subtle));
+        border-radius: 6px;
+        padding: 5px 9px;
+        background: var(--bg-surface);
+        color: var(--fg-default);
+        font: inherit;
+        font-size: 11px;
+        cursor: pointer;
+      }
+      .demo-toolbar button:hover,
+      .demo-toolbar button[aria-pressed='true'] {
+        border-color: var(--accent);
+        color: var(--fg-strong);
+      }
+      .demo-toolbar button:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 2px;
+        box-shadow: 0 0 0 4px var(--accent-subtle);
+      }
+      .demo-toolbar-spacer {
+        flex: 1 1 auto;
+      }
+      .demo-card-collapsed > :not(.tool-call-run-code-header) {
+        display: none !important;
+      }
+      .demo-card .tool-call-run-code-headline {
+        display: none;
+      }
+      .demo-card-collapsed .tool-call-run-code-headline {
+        display: block;
+      }
+      .demo-extra[hidden] {
+        display: none !important;
+      }
+      .demo-code-hidden {
+        display: none !important;
+      }
+      .demo-code-hidden[hidden] {
+        display: none !important;
+      }
+      .demo-code-fallback {
+        margin: 0;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+      }
+      .demo-copy-status {
+        min-height: 1em;
+        margin: 0;
+        color: var(--success);
+        font-size: 10px;
+      }
+      .demo-copy-status[data-error='true'] {
+        color: var(--danger);
+      }
+      .demo-note {
+        margin: 8px 0 0;
+        color: var(--fg-subtle);
+        font-size: 10.5px;
+      }
+      .demo-cases-grid {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 16px;
+      }
+      .demo-cases-grid .case {
+        min-width: 0;
+        margin: 8px 0 12px;
+      }
+      .demo-cases-grid .surface {
+        height: 100%;
+        box-sizing: border-box;
+      }
+      .demo-viewport-375 .wrap {
+        max-width: 375px;
+      }
+      .demo-viewport-768 .wrap {
+        max-width: 768px;
+      }
+      .demo-viewport-1440 .wrap {
+        max-width: 1024px;
+      }
+      .demo-viewport-frame {
+        max-width: 100%;
+        overflow: auto;
+        border: 1px solid var(--border-emphasis);
+        border-radius: 10px;
+        background: var(--bg-base);
+      }
+      .demo-viewport-frame iframe {
+        display: block;
+        width: 375px;
+        height: min(720px, 78vh);
+        min-height: 480px;
+        border: 0;
+      }
+      @supports (height: 100dvh) {
+        .demo-viewport-frame iframe {
+          height: min(720px, 78dvh);
+        }
+      }
+      .demo-viewport-controls {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        margin: 0 0 10px;
+      }
+      .demo-viewport-controls button,
+      .demo-toggle-button {
+        border: 1px solid var(--border-emphasis);
+        border-radius: 6px;
+        padding: 5px 9px;
+        background: var(--bg-surface);
+        color: var(--fg-default);
+        font: inherit;
+        font-size: 11px;
+        cursor: pointer;
+      }
+      .demo-viewport-controls button:hover,
+      .demo-viewport-controls button[aria-pressed='true'],
+      .demo-toggle-button:hover {
+        border-color: var(--accent);
+        color: var(--fg-strong);
+      }
+      .demo-viewport-controls button:focus-visible,
+      .demo-toggle-button:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 2px;
+        box-shadow: 0 0 0 4px var(--accent-subtle);
+      }
+      body.demo-preview .demo-toolbar,
+      body.demo-preview #responsive-preview {
+        display: none !important;
+      }
+      body.demo-preview {
+        padding: 16px 12px 40px;
+      }
+      body.demo-preview .wrap > :not(h1):not(.sub):not(#demo-preview-section) {
+        display: none !important;
+      }
+      body.demo-preview .sub {
+        margin-bottom: 18px;
       }
 
       h1 {
@@ -103,8 +294,8 @@
       /* 移动端模拟：与 apps/mobile RunCodeCard.tsx 的 StyleSheet 数值一致 */
       .mobile-sim {
         max-width: 360px;
-        background: #161938;
-        border: 1px solid #242850;
+        background: var(--bg-surface);
+        border: 1px solid var(--border-default);
         border-left-width: 2px;
         border-radius: 10px;
         padding: 8px 10px;
@@ -113,7 +304,7 @@
         gap: 6px;
       }
       .mobile-sim.failed {
-        border-left-color: #ff7a85;
+        border-left-color: var(--danger);
       }
       .m-header {
         display: flex;
@@ -122,48 +313,48 @@
         gap: 8px;
       }
       .m-title {
-        color: #f3f4ff;
+        color: var(--fg-strong);
         font-size: 12px;
         font-weight: 600;
       }
       .m-meta {
-        color: #6b7096;
+        color: var(--fg-subtle);
         font-size: 11px;
         text-align: right;
       }
       .m-result {
-        color: #c9cdf0;
+        color: var(--fg-default);
         font-family: ui-monospace, monospace;
         font-size: 11px;
         line-height: 16px;
         white-space: pre-wrap;
       }
       .m-result.failed {
-        color: #ff7a85;
+        color: var(--danger);
       }
       .m-failure {
-        border-left: 2px solid #ff7a85;
+        border-left: 2px solid var(--danger);
         padding-left: 8px;
-        color: #ff7a85;
+        color: var(--danger);
         font-size: 11px;
         line-height: 16px;
       }
       .m-degraded {
-        color: #ffc46b;
+        color: var(--warning);
         font-size: 11px;
         line-height: 16px;
       }
       .m-truncated {
-        color: #6b7096;
+        color: var(--fg-subtle);
         font-size: 10.5px;
         line-height: 15px;
       }
       .m-toggle {
-        color: #8b9dff;
+        color: var(--accent);
         font-size: 11px;
       }
       .m-call {
-        border-top: 1px solid #242850;
+        border-top: 1px solid var(--border-subtle);
         padding-top: 6px;
       }
       .m-call-head {
@@ -172,27 +363,50 @@
         gap: 6px;
       }
       .m-call-tool {
-        color: #f3f4ff;
+        color: var(--fg-strong);
         font-family: ui-monospace, monospace;
         font-size: 11px;
       }
       .m-call-status {
-        color: #6b7096;
+        color: var(--fg-subtle);
         font-size: 10.5px;
         text-align: right;
       }
       .m-call-status.err {
-        color: #ff7a85;
+        color: var(--danger);
       }
       .m-code {
-        background: #0a0d1f;
+        background: var(--bg-raised, var(--bg-overlay));
         border-radius: 6px;
-        color: #8e94b8;
+        color: var(--fg-muted);
         font-family: ui-monospace, monospace;
         font-size: 10px;
         line-height: 15px;
         padding: 8px;
         white-space: pre-wrap;
+      }
+
+      @media (max-width: 600px) {
+        body {
+          padding: 16px 12px 48px;
+        }
+        .demo-cases-grid {
+          grid-template-columns: minmax(0, 1fr);
+          gap: 8px;
+        }
+        .demo-toolbar {
+          top: 4px;
+          padding: 8px;
+        }
+        .demo-toolbar-spacer {
+          display: none;
+        }
+        .tool-call-run-code-header {
+          gap: 5px;
+        }
+        .tool-call-run-code-elapsed {
+          display: none;
+        }
       }
     </style>
   </head>
@@ -205,53 +419,229 @@
       </p>
 
       <div class="meta-box">
-        生成于 <code>2026-11-30</code> ｜ 基线提交 <code>24a11e38</code>（卡片实现对应
-        <code>c94b2e02</code>） ｜ 样式来源：<code>apps/web/src/index.css</code>
-        +
-        <code>apps/web/src/components/chat/tool-call/css/run-code.css</code
-        >（真实文件，非复制）<br />
-        对照要点：<b>结论与失败说明必须常驻</b>；截断与降级必须显式提示；「没有全文」不给重试。<br />
-        <b>本页只画已实现的效果</b> —— 设计里已定义但尚未接线的能力单列在最后一节，
-        避免拿不存在的画面当基线。
+        样式直接引用 <code>apps/web/src/index.css</code> 与
+        <code>apps/web/src/components/chat/tool-call/css/run-code.css</code>。本页是静态 HTML
+        fixture， 不运行 React；演示结构按当前工作区卡片 DOM / CSS
+        契约对齐，发布后可用于视觉对照。<br />
+        固定检查：结论与失败说明常驻、降级/截断明确提示、全文不存在时不提供误导性的重试入口。
       </div>
 
+      <div class="demo-toolbar" role="group" aria-label="演示控制">
+        <span class="demo-toolbar-label">演示控制</span>
+        <button type="button" data-action="theme" aria-pressed="false" title="切换到浅色主题">
+          浅色主题
+        </button>
+        <button
+          type="button"
+          data-action="collapse"
+          aria-pressed="false"
+          aria-controls="demo-card-json"
+        >
+          折叠 A1 示例
+        </button>
+        <span class="demo-toolbar-spacer"></span>
+        <span class="demo-toolbar-label">宽度预览</span>
+        <button type="button" data-width="375" aria-pressed="true">375</button>
+        <button type="button" data-width="768" aria-pressed="false">768</button>
+        <button type="button" data-width="1024" aria-pressed="false">1024</button>
+      </div>
+      <textarea hidden id="demo-json-source" aria-hidden="true">
+{
+  "files": ["src/auth.ts", "src/session.ts", "src/chat.ts", "src/provider.ts", "src/session-store.ts", "src/tool-runner.ts", "src/permissions.ts", "src/notifications.ts", "src/artifacts.ts", "src/routes.ts", "src/stream.ts", "src/index.ts"],
+  "updated": 3,
+  "verified": true,
+  "report": "已检查 12 个文件，确认 3 处 import 路径需要更新；其余文件保持不变，测试结果正常。已逐项核对相关依赖与类型定义，并对受影响模块执行静态检查、单元测试与构建验证。当前报告保留完整结论，默认视图只展示预览范围内的文本；展开后可继续阅读完整内容。另已逐个检查入口、配置、类型定义和运行时路径，确认没有遗漏本轮涉及的调用点，也没有发现新增依赖或未经授权的副作用。",
+  "details": { "depth": { "nested": { "message": { "value": "已超过默认预览深度" } } } },
+  "warnings": null,
+  "sample_01": "通过",
+  "sample_02": "通过",
+  "sample_03": "通过",
+  "sample_04": "通过",
+  "sample_05": "通过",
+  "sample_06": "通过",
+  "sample_07": "通过",
+  "sample_08": "通过",
+  "sample_09": "通过",
+  "sample_10": "通过",
+  "sample_11": "通过",
+  "sample_12": "通过",
+  "sample_13": "通过",
+  "sample_14": "通过",
+  "sample_15": "通过",
+  "sample_16": "通过",
+  "sample_17": "通过",
+  "sample_18": "通过",
+  "sample_19": "通过",
+  "sample_20": "通过",
+  "sample_21": "通过",
+  "sample_22": "通过",
+  "sample_23": "通过",
+  "sample_24": "通过",
+  "sample_25": "通过",
+  "sample_26": "通过"
+}</textarea>
+      <textarea hidden id="demo-code-source" aria-hidden="true">
+const files = await tools.glob({ pattern: 'src/**/*.ts' });
+const changed = files.filter((path) => path.includes('legacy'));
+await tools.write({ path: 'src/summary.json', content: JSON.stringify(changed) });
+return { inspected: files.length, changed: changed.length };
+// 写入前还可以调用 tools.read 做一次校验。
+const note = '当前仅渲染前 24 行';
+if (changed.length > 0) {
+  console.info(`发现 ${changed.length} 个待迁移文件`);
+}
+for (const path of changed) {
+  console.log(path);
+}
+// 下面继续展示长代码块折叠效果。
+const report = {
+  total: files.length,
+  changed: changed.length,
+  passed: true,
+};
+return { ...report, note };</textarea>
+
+      <section id="responsive-preview">
+        <h2>响应式预览（独立视口，不缩放截图）</h2>
+        <p class="demo-note">
+          切换上方宽度会改变下方 iframe 的实际布局宽度；iframe 展示 A1 的静态卡片副本，不运行脚本。
+        </p>
+        <div class="demo-viewport-frame" id="preview-frame-wrap">
+          <iframe
+            id="preview-frame"
+            title="PTC JSON 卡片响应式布局预览"
+            sandbox="allow-same-origin"
+            src="about:blank"
+          ></iframe>
+        </div>
+      </section>
+
       <!-- ─────────────────────────────── A. 正常执行 ──────────────────────────── -->
-      <section>
+      <section id="demo-preview-section">
         <h2>A. 正常执行</h2>
 
         <div class="case">
           <div class="case-label">
-            A1 折叠态 · JSON 结论<b>以纯文本呈现</b>（结构化渲染尚未接线，见末节）·
-            <b>output.ok = true</b>
+            A1 JSON 对象 · 按键值分层 + 深层省略 + 长字符串提示 ·
+            <b>当前工作区 HTML fixture</b>
           </div>
           <div class="surface">
-            <div class="tool-call-run-code">
-              <button type="button" class="tool-call-run-code-header">
+            <div class="tool-call-run-code demo-card" id="demo-card-json">
+              <button type="button" class="tool-call-run-code-header" aria-expanded="true">
                 <span class="tool-call-run-code-name">PTC 模式</span>
-                <span class="tool-call-run-code-meta">3 次调用</span>
-                <span class="tool-call-run-code-headline">{ "files": 12, "updated": 3 }</span>
+                <span class="tool-call-run-code-meta">3 次调用 · 0 失败</span>
+                <span class="tool-call-run-code-headline">{ files: [12 项], updated: 3 }</span>
                 <span class="tool-call-run-code-elapsed">1.2s</span>
-                <span class="tool-call-run-code-chevron">›</span>
+                <span class="tool-call-run-code-chevron">▾</span>
               </button>
               <section class="tool-call-run-code-result">
                 <div class="tool-call-run-code-result-label">结论</div>
-                <pre class="tool-call-run-code-pre">
-{
-  "files": 12,
-  "updated": 3
-}</pre>
+                <div class="tool-call-run-code-json">
+                  <div class="tool-call-run-code-json-toolbar">
+                    <span class="tool-call-run-code-json-size" data-json-size>32 个字段</span>
+                    <span class="tool-call-run-code-json-actions">
+                      <button
+                        type="button"
+                        class="tool-call-run-code-json-expand"
+                        aria-expanded="false"
+                        data-action="json-expand"
+                      >
+                        展开全部
+                      </button>
+                      <button type="button" class="tool-call-copy-btn" title="复制结论 JSON">
+                        ⧉
+                      </button>
+                    </span>
+                  </div>
+                  <div class="tool-call-run-code-json-body">
+                    <div class="tool-call-run-code-json-group">
+                      <div class="tool-call-run-code-json-row">
+                        <span class="tool-call-run-code-json-key">files</span
+                        ><span class="tool-call-run-code-json-punct">: </span>
+                        <span class="tool-call-run-code-json-group">
+                          <div class="tool-call-run-code-json-row">
+                            <span class="tool-call-run-code-json-index">0</span
+                            ><span class="tool-call-run-code-json-punct">: </span
+                            ><span class="tool-call-run-code-json-string"
+                              >&quot;src/auth.ts&quot;</span
+                            >
+                          </div>
+                          <div class="tool-call-run-code-json-row">
+                            <span class="tool-call-run-code-json-index">1</span
+                            ><span class="tool-call-run-code-json-punct">: </span
+                            ><span class="tool-call-run-code-json-string"
+                              >&quot;src/session.ts&quot;</span
+                            >
+                          </div>
+                          <div class="tool-call-run-code-json-omitted">… 另有 10 项未显示</div>
+                        </span>
+                      </div>
+                      <div class="tool-call-run-code-json-row">
+                        <span class="tool-call-run-code-json-key">updated</span
+                        ><span class="tool-call-run-code-json-punct">: </span
+                        ><span class="tool-call-run-code-json-number">3</span>
+                      </div>
+                      <div class="tool-call-run-code-json-row">
+                        <span class="tool-call-run-code-json-key">verified</span
+                        ><span class="tool-call-run-code-json-punct">: </span
+                        ><span class="tool-call-run-code-json-boolean">true</span>
+                      </div>
+                      <div class="tool-call-run-code-json-row">
+                        <span class="tool-call-run-code-json-key">report</span
+                        ><span class="tool-call-run-code-json-punct">: </span
+                        ><span class="tool-call-run-code-json-value"
+                          ><span
+                            class="tool-call-run-code-json-string tool-call-run-code-json-string-block"
+                            data-string-preview="已检查 12 个文件，确认 3 处 import 路径需要更新；"
+                            data-string-full="已检查 12 个文件，确认 3 处 import 路径需要更新；其余文件保持不变，测试结果正常。"
+                          >
+                            <span class="tool-call-run-code-json-quote">"</span
+                            ><span data-string-text
+                              >已检查 12 个文件，确认 3 处 import 路径需要更新；</span
+                            ><span class="tool-call-run-code-json-ellipsis">…</span
+                            ><span class="tool-call-run-code-json-quote">"</span> </span
+                          ><button
+                            type="button"
+                            class="tool-call-run-code-json-expand"
+                            data-action="string-expand"
+                            aria-expanded="false"
+                          >
+                            展开
+                          </button></span
+                        >
+                      </div>
+                      <div class="demo-extra" hidden data-json-more>
+                        <div class="tool-call-run-code-json-row">
+                          <span class="tool-call-run-code-json-key">details</span
+                          ><span class="tool-call-run-code-json-punct">: </span
+                          ><span class="tool-call-run-code-json-punct">{…}</span>
+                        </div>
+                        <div class="tool-call-run-code-json-row">
+                          <span class="tool-call-run-code-json-key">warnings</span
+                          ><span class="tool-call-run-code-json-punct">: </span
+                          ><span class="tool-call-run-code-json-null">null</span>
+                        </div>
+                      </div>
+                      <div class="tool-call-run-code-json-omitted" data-json-omitted>
+                        … 另有 2 个字段未显示
+                      </div>
+                    </div>
+                  </div>
+                </div>
               </section>
             </div>
           </div>
         </div>
 
         <div class="case">
-          <div class="case-label">A2 纯文本结论 + 子调用明细（展开态）· <b>output.calls[]</b></div>
+          <div class="case-label">
+            A2 混合状态调用 · 完成 / 失败 / 重放复用 / 跳过 · <b>output.calls[]</b>
+          </div>
           <div class="surface">
-            <div class="tool-call-run-code">
+            <div class="tool-call-run-code demo-card">
               <button type="button" class="tool-call-run-code-header">
                 <span class="tool-call-run-code-name">PTC 模式</span>
-                <span class="tool-call-run-code-meta">4 次调用</span>
+                <span class="tool-call-run-code-meta">5 次调用 · 1 失败 · 1 未重跑</span>
                 <span class="tool-call-run-code-headline">已把 3 个文件的旧 import 改成新路径</span>
                 <span class="tool-call-run-code-elapsed">2.4s</span>
                 <span class="tool-call-run-code-chevron">⌄</span>
@@ -261,14 +651,58 @@
                 <pre class="tool-call-run-code-pre">已把 3 个文件的旧 import 改成新路径</pre>
               </section>
               <div class="tool-call-run-code-details">
+                <div class="tool-call-run-code-timeline">
+                  <div
+                    class="tool-call-run-code-timeline-bar"
+                    role="img"
+                    aria-label="5 次子调用的耗时占比"
+                  >
+                    <span
+                      class="tool-call-run-code-timeline-segment"
+                      data-status="completed"
+                      style="flex-grow: 120"
+                      title="glob · 完成 · 120ms（29%）"
+                    ></span>
+                    <span
+                      class="tool-call-run-code-timeline-segment"
+                      data-status="completed"
+                      style="flex-grow: 18"
+                      title="read · 完成 · 18ms（4%）"
+                    ></span>
+                    <span
+                      class="tool-call-run-code-timeline-segment"
+                      data-status="completed"
+                      style="flex-grow: 64"
+                      title="write · 完成 · 64ms（15%）"
+                    ></span>
+                    <span
+                      class="tool-call-run-code-timeline-segment"
+                      data-status="error"
+                      style="flex-grow: 210"
+                      title="bash · 失败 · 210ms（51%）"
+                    ></span>
+                    <span
+                      class="tool-call-run-code-timeline-segment"
+                      data-status="skipped"
+                      style="flex-grow: 0"
+                      title="read · 跳过 · 耗时未知"
+                    ></span>
+                  </div>
+                  <div class="tool-call-run-code-timeline-meta">
+                    <span>总计 412ms</span
+                    ><span class="tool-call-run-code-timeline-bottleneck"
+                      >最慢 bash · 210ms（51%）</span
+                    >
+                  </div>
+                </div>
                 <div class="tool-call-run-code-calls">
-                  <div class="tool-call-run-code-call">
+                  <div class="tool-call-run-code-call" data-call-status="completed">
                     <span class="tool-call-run-code-call-tool">glob</span>
                     <span class="tool-call-run-code-call-status">完成</span>
                     <span class="tool-call-run-code-call-duration">120ms</span>
                     <span class="tool-call-run-code-call-preview">12 个匹配</span>
                   </div>
-                  <div class="tool-call-run-code-call">
+                  <div class="tool-call-run-code-call" data-call-status="completed">
                     <span class="tool-call-run-code-call-tool">read</span>
                     <span class="tool-call-run-code-call-status">完成</span>
                     <span class="tool-call-run-code-call-duration">18ms</span>
@@ -276,20 +710,72 @@
                       >import ... from '../../../core'</span
                     >
                   </div>
-                  <div class="tool-call-run-code-call">
+                  <div class="tool-call-run-code-call" data-call-status="completed">
                     <span class="tool-call-run-code-call-tool">write</span>
                     <span class="tool-call-run-code-call-status">完成</span>
                     <span class="tool-call-run-code-call-duration">64ms</span>
-                    <span class="tool-call-run-code-call-resumed">已复用上次结果</span>
+                    <span class="tool-call-run-code-call-resumed">未重跑</span>
                   </div>
-                  <div class="tool-call-run-code-call">
+                  <div class="tool-call-run-code-call" data-call-status="error">
                     <span class="tool-call-run-code-call-tool">bash</span>
                     <span class="tool-call-run-code-call-status">失败</span>
                     <span class="tool-call-run-code-call-duration">210ms</span>
                     <span class="tool-call-run-code-call-preview">exit 1</span>
                   </div>
+                  <div class="tool-call-run-code-call" data-call-status="skipped">
+                    <span class="tool-call-run-code-call-tool">read</span>
+                    <span class="tool-call-run-code-call-status">跳过</span>
+                    <span class="tool-call-run-code-call-preview"
+                      >条件不满足，本轮未执行；耗时未知</span
+                    >
+                  </div>
                 </div>
               </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="case">
+          <div class="case-label">A3 返回空值 · 执行完成但没有结论，不误读为仍在运行</div>
+          <div class="surface">
+            <div class="tool-call-run-code">
+              <div class="tool-call-run-code-header">
+                <span class="tool-call-run-code-name">PTC 模式</span>
+                <span class="tool-call-run-code-meta">2 次调用 · 已完成</span>
+                <span class="tool-call-run-code-elapsed">84ms</span>
+                <span class="tool-call-run-code-chevron">▾</span>
+              </div>
+              <section class="tool-call-run-code-result" data-empty="true">
+                <div class="tool-call-run-code-result-label">结论</div>
+                <p class="tool-call-run-code-result-empty">
+                  脚本执行完毕，但没有 return 任何结论。需要结果的话，让模型在代码末尾 return。
+                </p>
+              </section>
+            </div>
+          </div>
+        </div>
+
+        <div class="case">
+          <div class="case-label">A4 Markdown 结论 · 多行报告保持结构，不压成一段</div>
+          <div class="surface">
+            <div class="tool-call-run-code">
+              <div class="tool-call-run-code-header">
+                <span class="tool-call-run-code-name">PTC 模式</span>
+                <span class="tool-call-run-code-meta">3 次调用 · 0 失败</span>
+                <span class="tool-call-run-code-elapsed">642ms</span>
+                <span class="tool-call-run-code-chevron">▾</span>
+              </div>
+              <section class="tool-call-run-code-result">
+                <div class="tool-call-run-code-result-label">结论</div>
+                <div class="tool-call-run-code-markdown chat-markdown">
+                  <h3>检查摘要</h3>
+                  <ul>
+                    <li>读取 12 个文件，定位到 3 处旧 import。</li>
+                    <li>修改 3 个文件；只读检查通过。</li>
+                    <li>测试通过：<code>12 passed</code>。</li>
+                  </ul>
+                </div>
+              </section>
             </div>
           </div>
         </div>
@@ -570,32 +1056,21 @@
         </div>
       </section>
 
-      <!-- ──────────────────── H. 设计已定义、实现未接线 ────────────────────── -->
+      <!-- ──────────────────── H. 实现与基线边界 ───────────────────────────── -->
       <section>
-        <h2>H. 设计已定义，但实现尚未接线（<b>不作为基线</b>）</h2>
+        <h2>H. 实现与基线边界</h2>
         <div class="meta-box">
-          <code>run-code.css</code> 里定义了 60+ 个类，卡片实际只用 24 个。下面这些
-          是<b>设计意图已写进样式、但组件还没渲染</b>的能力。它们列在这里是为了
-          让「缺什么」可见，<b>不是</b>已经达成的效果。<br /><br />
+          当前工作区的 <code>run-code-tool-call-card.tsx</code> 已接入
+          <code>RunCodeJsonView</code>、<code>RunCodeCallTimeline</code> 与
+          <code>RunCodeCodeBlock</code>；结构化 JSON、耗时分布条、行号 / 代码着色不是「只定义了
+          CSS」。 组件实现和测试仍可能处于未提交状态，发布后请以实际版本验证。<br /><br />
 
-          <b>1. 结论的结构化 JSON 渲染</b>（11 个 <code>json-*</code> 类）<br />
-          现在结论一律 <code>JSON.stringify(x, null, 2)</code> 塞进 <code>&lt;pre&gt;</code>。
-          嵌套深或含长字符串时无法阅读。设计里有 <code>json-key</code> / <code>json-string</code> /
-          <code>json-collapse</code> / <code>json-omitted</code>， 说明原意是「键值分级着色 +
-          长字符串折叠 + 超量省略」。 这是当前最实质的可视化缺口。<br /><br />
+          本页的 A~G 是<b>静态 HTML 基线</b>：直接引用真实样式表，手工 fixture 模擬 DOM， 不挂载
+          React，因此不驗證组件逻辑、异步全文请求或真实网关状态。演示控件只为对照布局，
+          不会执行样例里的 PTC 代码，也不会调用工具。<br /><br />
 
-          <b>2. 子调用耗时分布条</b>（5 个 <code>timeline-*</code> 类）<br />
-          现在只有每行一个毫秒数，判断「谁拖慢了整体」要心算。 设计里的
-          <code>timeline-segment</code> /
-          <code>timeline-bottleneck</code> 是按比例画条并标出瓶颈。<br /><br />
-
-          <b>3. 代码块的逐行渲染</b>（9 个 <code>code-*</code> 类）<br />
-          现在代码是单个 <code>&lt;pre&gt;</code>，没有行号与 token 着色。 设计里的
-          <code>code-line</code> / <code>code-gutter</code> / <code>code-token</code> 是逐行 +
-          语法高亮。<br /><br />
-
-          <b>已完成的部分</b>（本页 A~G 展示的就是这些）：结论与失败说明常驻、
-          七种失败归类、截断与降级提示、全文五态、子调用明细、执行中实时行。
+          发布检查仍要覆盖：JSON 深度 / 条目 / 字符省略与展开、缺耗时的时间线段、单步不显示时间条、
+          长代码默认折叠与行号，以及移动端长文本可读性。
         </div>
       </section>
 
