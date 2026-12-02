@@ -18,6 +18,19 @@ vi.mock('../chat/misc/BuiltInBrowser.js', () => ({
 }));
 
 /**
+ * 一次性打开请求：与 `/open <url>` 同一条通道。
+ *
+ * 组件里它只是「提交地址」这一动作的第二个出口，端到端行为（覆盖持久化旧标签）
+ * 由 `BuiltInBrowser.test.tsx` 覆盖，这里只锁「确实下发了请求」。
+ */
+const browserOpenMocks = vi.hoisted(() => ({ request: vi.fn() }));
+
+vi.mock('../chat/misc/browser/browser-open-request.js', () => ({
+  requestBrowserOpen: browserOpenMocks.request,
+  useBrowserOpenRequest: () => undefined,
+}));
+
+/**
  * vitest 的 `css: false` 会把 `.css?raw` 也替换成空串，因此直读源文本
  * （cwd = apps/web）。
  */
@@ -177,6 +190,13 @@ describe('EditorBrowserWorkspace 浏览器入口', () => {
 
     expect(onBrowserPreviewUrlChange).toHaveBeenCalledTimes(1);
     expect(onBrowserPreviewUrlChange).toHaveBeenCalledWith('http://localhost:5173');
+    // 写回地址桶之外还必须下发一次性打开请求：`BuiltInBrowser` 挂载时会恢复该
+    // workspace 的持久化旧标签，缺这条请求时新地址会被旧标签顶掉（看起来像重定向）。
+    expect(browserOpenMocks.request).toHaveBeenCalledWith(
+      WORKSPACE_PATH,
+      'http://localhost:5173',
+      'currentTab',
+    );
     expect(screen.queryByTestId('built-in-browser-mock')).toBeNull();
   });
 

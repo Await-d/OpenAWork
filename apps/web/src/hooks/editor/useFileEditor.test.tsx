@@ -87,6 +87,8 @@ describe('useFileEditor', () => {
     useUIStateStore.getState().setReadIdentity({
       sessionId: 'sess-ssh-1',
       sshConnectionId: null,
+      // 边界根未知 ⇒ 保守下发会话身份（见 shouldSendSessionSshIdentity）。
+      workspaceRoot: null,
       remote: true,
     });
 
@@ -111,6 +113,82 @@ describe('useFileEditor', () => {
 
     act(() => {
       useUIStateStore.getState().setOpenFilePathsForWorkspace(WORKSPACE_ROOT, []);
+    });
+  });
+
+  /**
+   * 回归（2026-11-30 排障包 14 条 403）：
+   *
+   * 未绑定工作区的会话里 `workspacePath` 为 `null`，而预览请求会回落到
+   * `identity.workspaceRoot`（默认工作区根）。旧实现只在 `workspacePath` 非空时
+   * 才过滤候选，于是拿默认工作区的根去读别的项目的绝对路径 —— 网关对每条都回
+   * 「目标路径超出当前工作区范围」，且因为「过滤没生效 ⇒ 清理也没生效」，同一批
+   * 标签每次进入会话都要被拒一次。
+   */
+  it('workspacePath 为空时按实际请求根过滤，不把别的项目的路径发出去', async () => {
+    const scope = '__session__:s-default-root';
+    const defaultRoot = 'E:\\01.Projects\\OpenAWork-default';
+    const inRoot = `${defaultRoot}\\notes.md`;
+    const foreign = 'E:\\01.Projects\\OpenAWork\\src\\index.ts';
+    useUIStateStore.setState((state) => ({
+      ...state,
+      readIdentity: { ...EMPTY_READ_IDENTITY, workspaceRoot: defaultRoot },
+      openFilePathsByWorkspace: { [scope]: [inRoot, foreign] },
+      activeFilePathByWorkspace: {},
+    }));
+
+    const { result } = renderHook(() => useFileEditor(null, scope));
+
+    await waitFor(() => {
+      expect(result.current.openFiles.map((file) => file.path)).toEqual([inRoot]);
+    });
+
+    expect(workspaceClientMocks.readFile).toHaveBeenCalledTimes(1);
+    expect(workspaceClientMocks.readFile).toHaveBeenCalledWith('token-test', inRoot, {
+      workspaceRoot: defaultRoot,
+    });
+    expect(workspaceClientMocks.readFile).not.toHaveBeenCalledWith(
+      expect.anything(),
+      foreign,
+      expect.anything(),
+    );
+
+    // 桶最终只剩「当前根下真的恢复出来」的那条：sync effect 会把内存里的打开
+    // 集合写回桶，读不出来的路径因此在本次会话里被淘汰。这是对的 —— 会话级桶
+    // 只在同一会话内生效，而那些路径在这个会话的根下永远读不出来。
+    //
+    // **清理 effect 仍然只认权威根**（见 `hasAuthoritativeRoot`）：它不依赖
+    // `openFiles`，切会话首帧 `readIdentity` 可能还是上一个会话的根，若拿它
+    // 直接删桶就会把新会话的合法标签误删。真正兜住这一点的还有恢复 effect 的
+    // `openFiles.length === 0` 早退。
+    expect(useUIStateStore.getState().openFilePathsByWorkspace[scope]).toEqual([inRoot]);
+
+    act(() => {
+      useUIStateStore.getState().setOpenFilePathsForWorkspace(scope, []);
+    });
+  });
+
+  it('边界根完全未知时不恢复任何标签，也不发起无边界读取', async () => {
+    const scope = '__session__:s-no-root';
+    useUIStateStore.setState((state) => ({
+      ...state,
+      readIdentity: EMPTY_READ_IDENTITY,
+      openFilePathsByWorkspace: { [scope]: [VALID_PATH] },
+      activeFilePathByWorkspace: {},
+    }));
+
+    const { result } = renderHook(() => useFileEditor(null, scope));
+
+    // 等一个微任务回合，区分「不恢复」与「还没来得及恢复」。
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(result.current.openFiles).toEqual([]);
+    expect(workspaceClientMocks.readFile).not.toHaveBeenCalled();
+
+    act(() => {
+      useUIStateStore.getState().setOpenFilePathsForWorkspace(scope, []);
     });
   });
 });

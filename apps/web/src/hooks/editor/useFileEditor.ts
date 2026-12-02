@@ -6,6 +6,7 @@ import { resolveBareFilename } from '../../components/chat/file-preview/resolve-
 import { getFilePreviewKind, isBinaryPreviewKind } from '../../utils/file/file-preview.js';
 import { loadPreviewContent } from '../../utils/file/load-preview-content.js';
 import { describeFileReadError } from '../../utils/file/file-too-large.js';
+import { resolvePreviewBoundaryRoot } from '../../utils/file/preview-read-identity.js';
 import { isPathWithinRoot } from '../../utils/workspace-path.js';
 
 export interface OpenFile {
@@ -81,13 +82,27 @@ function getLanguage(path: string): string {
   return map[ext] ?? 'plaintext';
 }
 
-function workspaceKey(workspacePath: string | null | undefined): string {
-  return workspacePath && workspacePath.trim().length > 0 ? workspacePath : '__default__';
+/**
+ * 持久化桶键。**空作用域返回 `null`**，不再退化成 `'__default__'`。
+ *
+ * `'__default__'` 是一个跨会话、跨工作区的全局共享桶：`/chat` 欢迎页（无会话、
+ * 未选工作区）里打开的文件路径会落在那里，之后任何落到同一分支的读取都可能把它
+ * 当成「自己的标签」恢复。既然没有作用域就没有归属，宁可这一档不持久化——
+ * 内存里的 `openFiles` 仍然正常工作，只是刷新后不恢复。
+ */
+function workspaceKey(workspacePath: string | null | undefined): string | null {
+  return workspacePath && workspacePath.trim().length > 0 ? workspacePath : null;
 }
 
 function releaseOpenFileContent(file: OpenFile | null | undefined): void {
   file?.disposeContent?.();
 }
+
+/**
+ * 空的候选列表**必须是同一个引用**：`restorablePaths` 是恢复 effect 的依赖，
+ * 每次渲染新建 `[]` 会让 effect 反复重跑（虽然 guard 会挡住，但白白多一轮比较）。
+ */
+const EMPTY_PATHS: string[] = [];
 
 /**
  * useFileEditor:按 workspace 隔离的文件编辑器状态。
@@ -172,21 +187,45 @@ export function useFileEditor(workspacePath?: string | null, uiWorkspaceScope?: 
   const activeFilePathByWorkspace = useUIStateStore((s) => s.activeFilePathByWorkspace);
   const setOpenFilePathsForWorkspace = useUIStateStore((s) => s.setOpenFilePathsForWorkspace);
   const setActiveFilePathForWorkspace = useUIStateStore((s) => s.setActiveFilePathForWorkspace);
-
   const persistedPaths = useMemo(
-    () => openFilePathsByWorkspace[wsKey] ?? [],
+    () => (wsKey === null ? EMPTY_PATHS : (openFilePathsByWorkspace[wsKey] ?? EMPTY_PATHS)),
     [openFilePathsByWorkspace, wsKey],
   );
-  const activeFilePath = activeFilePathByWorkspace[wsKey] ?? null;
+  const activeFilePath = wsKey === null ? null : (activeFilePathByWorkspace[wsKey] ?? null);
 
-  // `uiWorkspaceScope` 只用于隔离 UI 持久化，并不代表文件系统工作区。
-  // 因此在恢复标签前必须仍以真实 workspacePath 过滤，避免历史状态中的其他
-  // 项目文件被带到当前工作区并触发网关的跨工作区 403。
+  /**
+   * 预览读取**实际会用到**的边界根。
+   *
+   * 与 `loadPreviewContent` → `buildPreviewReadAttempts` 共用
+   * `resolvePreviewBoundaryRoot`（唯一判据）。
+   *
+   * 不能只看 `workspacePath`：它在未绑定工作区的会话里恒为 `null`，而请求会
+   * 回落到 `identity.workspaceRoot`（默认工作区根）。两者不同源时「按根过滤」
+   * 会退化成「不过滤」，于是拿默认工作区的根去读别的项目的绝对路径 —— 网关
+   * 对每条都回 `目标路径超出当前工作区范围。`；而且「过滤没生效」同时意味着
+   * 「剔除无效路径的清理也没生效」，同一批标签会在**每次**进入会话时重复被拒
+   * （2026-11-30 排障包 14 条 403 即此）。
+   */
+  const boundaryRoot = resolvePreviewBoundaryRoot(workspacePath, readIdentity);
+
+  // 恢复候选按「请求会用的根」过滤。根未知时不产生任何候选：无边界读取出来
+  // 的内容无法判断归属，写回桶里就是下一次 403 的种子。
   const restorablePaths = useMemo(() => {
-    if (!workspacePath?.trim()) return persistedPaths;
-    return persistedPaths.filter((path) => isPathWithinRoot(path, workspacePath));
-  }, [persistedPaths, workspacePath]);
-  const hasInvalidPersistedPaths = restorablePaths.length !== persistedPaths.length;
+    if (boundaryRoot === null) return EMPTY_PATHS;
+    return persistedPaths.filter((path) => isPathWithinRoot(path, boundaryRoot));
+  }, [persistedPaths, boundaryRoot]);
+
+  /**
+   * 是否可以把「无效路径」从持久化桶里删掉。
+   *
+   * **只认 `workspacePath`**（会话绑定的权威根）：`readIdentity` 由宿主 effect
+   * 写入，切会话的首帧可能还是上一个会话的值，拿它做删除依据会误删标签。
+   * 无权威根时只做「不恢复」，**不清理** —— 脏记录下次仍会被过滤掉，代价只是
+   * 内存里多几条字符串。
+   */
+  const hasAuthoritativeRoot = Boolean(workspacePath?.trim());
+  const hasInvalidPersistedPaths =
+    hasAuthoritativeRoot && restorablePaths.length !== persistedPaths.length;
 
   const [openFiles, setOpenFiles] = useState<OpenFile[]>([]);
   const [loading, setLoading] = useState(false);
@@ -226,6 +265,7 @@ export function useFileEditor(workspacePath?: string | null, uiWorkspaceScope?: 
   // 清除过期或串入当前 UI 桶的路径，避免每次挂载都重复请求一个必然被服务端
   // 拒绝的文件；激活文件同时失效时也一并移除。
   useEffect(() => {
+    if (!hasAuthoritativeRoot) return;
     if (restorablePaths.length === persistedPaths.length) return;
     setOpenFilePathsForWorkspace(persistenceWorkspaceScope, restorablePaths);
     if (activeFilePath && !restorablePaths.includes(activeFilePath)) {
@@ -255,6 +295,8 @@ export function useFileEditor(workspacePath?: string | null, uiWorkspaceScope?: 
   // workspace 切换初期它们会先于 reload effect 变化，被触发就会把旧 workspace
   // 的路径写进新 workspace 的桶。也不要在本 effect 里加回 lint 抑制指令。
   useEffect(() => {
+    // 空作用域不持久化（见 `workspaceKey`）：没有归属就不该写进任何桶。
+    if (wsKey === null) return;
     if (openFiles.length === 0) return;
     if (lastSeenWorkspaceKeyRef.current !== wsKey) return;
     const next = openFiles.map((f) => f.path);
@@ -265,9 +307,10 @@ export function useFileEditor(workspacePath?: string | null, uiWorkspaceScope?: 
 
   const setActiveFilePath = useCallback(
     (path: string | null) => {
+      if (wsKey === null) return;
       setActiveFilePathForWorkspace(persistenceWorkspaceScope, path);
     },
-    [persistenceWorkspaceScope, setActiveFilePathForWorkspace],
+    [persistenceWorkspaceScope, setActiveFilePathForWorkspace, wsKey],
   );
 
   const openFile = useCallback(
@@ -300,7 +343,9 @@ export function useFileEditor(workspacePath?: string | null, uiWorkspaceScope?: 
       const resolvedPath = await resolveBareFilename({
         client: workspaceClient,
         token: token ?? '',
-        workspaceRoot: workspacePath ?? null,
+        // 与恢复过滤同源：这里用 `boundaryRoot` 而不是 `workspacePath`，
+        // 否则「读」与「恢复」会按两个不同的根判断归属。
+        workspaceRoot: boundaryRoot,
         rawPath: path,
         identity: readIdentity,
       });
@@ -342,7 +387,7 @@ export function useFileEditor(workspacePath?: string | null, uiWorkspaceScope?: 
             client: workspaceClient,
             token: token ?? '',
             path: resolvedPath,
-            workspaceRoot: workspacePath ?? null,
+            workspaceRoot: boundaryRoot,
             identity: readIdentity,
           });
           const name = resolvedPath.split('/').pop() ?? resolvedPath;
@@ -361,13 +406,16 @@ export function useFileEditor(workspacePath?: string | null, uiWorkspaceScope?: 
         },
       });
     },
-    [openFiles, readIdentity, token, workspaceClient, workspacePath, setActiveFilePath],
+    [boundaryRoot, openFiles, readIdentity, token, workspaceClient, setActiveFilePath],
   );
 
   // workspace 切换或 persistedPaths 变化时,把 persisted 路径加载成 openFiles。
   useEffect(() => {
     // 先等待上一个 effect 将失效路径从持久化桶中移除。否则初次挂载时会同时
     // 启动一次加载、清理后又重新加载，导致有效文件被重复读取。
+    // 根未就绪时不恢复：此刻既无法过滤候选、请求也不会带根，提前读出来的是
+    // 「无边界成功」，写回桶后等根到达就变成必然的 403。
+    if (boundaryRoot === null) return;
     if (hasInvalidPersistedPaths || restorablePaths.length === 0 || openFiles.length > 0) return;
     let cancelled = false;
     void (async () => {
@@ -380,7 +428,7 @@ export function useFileEditor(workspacePath?: string | null, uiWorkspaceScope?: 
             client: workspaceClient,
             token: token ?? '',
             path,
-            workspaceRoot: workspacePath ?? null,
+            workspaceRoot: boundaryRoot,
             identity: readIdentity,
           }),
         );
@@ -397,13 +445,13 @@ export function useFileEditor(workspacePath?: string | null, uiWorkspaceScope?: 
       cancelled = true;
     };
   }, [
+    boundaryRoot,
     hasInvalidPersistedPaths,
     restorablePaths,
     openFiles.length,
     readIdentity,
     token,
     workspaceClient,
-    workspacePath,
   ]);
 
   const closeFile = useCallback(
@@ -419,13 +467,19 @@ export function useFileEditor(workspacePath?: string | null, uiWorkspaceScope?: 
         }
         // 关到最后一个时,sync effect 不会回写(因为 openFiles=[] 时跳过),这里直接
         // 清掉 store 的当前 workspace 桶,让持久化与内存一致。
-        if (next.length === 0) {
+        if (next.length === 0 && wsKey !== null) {
           setOpenFilePathsForWorkspace(persistenceWorkspaceScope, []);
         }
         return next;
       });
     },
-    [activeFilePath, persistenceWorkspaceScope, setActiveFilePath, setOpenFilePathsForWorkspace],
+    [
+      activeFilePath,
+      persistenceWorkspaceScope,
+      setActiveFilePath,
+      setOpenFilePathsForWorkspace,
+      wsKey,
+    ],
   );
 
   const updateContent = useCallback((path: string, content: string) => {
@@ -450,14 +504,16 @@ export function useFileEditor(workspacePath?: string | null, uiWorkspaceScope?: 
         if (!moved) return prev;
         next.splice(toIndex, 0, moved);
         // Persist the new order immediately so a refresh restores it.
-        setOpenFilePathsForWorkspace(
-          persistenceWorkspaceScope,
-          next.map((f) => f.path),
-        );
+        if (wsKey !== null) {
+          setOpenFilePathsForWorkspace(
+            persistenceWorkspaceScope,
+            next.map((f) => f.path),
+          );
+        }
         return next;
       });
     },
-    [persistenceWorkspaceScope, setOpenFilePathsForWorkspace],
+    [persistenceWorkspaceScope, setOpenFilePathsForWorkspace, wsKey],
   );
 
   const saveFile = useCallback(
@@ -482,9 +538,10 @@ export function useFileEditor(workspacePath?: string | null, uiWorkspaceScope?: 
         ...(!readIdentity.sessionId && readIdentity.sshConnectionId
           ? { sshConnectionId: readIdentity.sshConnectionId }
           : {}),
-        // 用 workspacePath（真实路径）而非 persistenceWorkspaceScope（持久化桶
-        // 键，可能是 `__session__:xxx`，不是路径）。
-        ...(workspacePath ? { workspaceRoot: workspacePath } : {}),
+        // 与读取同源（`boundaryRoot`），不用 persistenceWorkspaceScope（那是
+        // 持久化桶键，可能是 `__session__:xxx`，不是路径）。读写用同一个根，
+        // 才不会出现「读得到、写被判越界」或反过来的错配。
+        ...(boundaryRoot ? { workspaceRoot: boundaryRoot } : {}),
       };
       try {
         await workspaceClient.writeFile(authToken, path, file.content, writeIdentity);
@@ -495,7 +552,7 @@ export function useFileEditor(workspacePath?: string | null, uiWorkspaceScope?: 
         setSaveError(err instanceof Error ? err.message : '保存失败');
       }
     },
-    [openFiles, readIdentity, token, workspaceClient, workspacePath],
+    [boundaryRoot, openFiles, readIdentity, token, workspaceClient],
   );
 
   const activeFile = openFiles.find((f) => f.path === activeFilePath) ?? null;

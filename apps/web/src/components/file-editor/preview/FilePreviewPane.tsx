@@ -1,7 +1,6 @@
 import {
   createContext,
-  lazy,
-  Suspense,
+  type ComponentProps,
   useCallback,
   useContext,
   useMemo,
@@ -9,6 +8,9 @@ import {
   useState,
 } from 'react';
 import type { Components } from 'react-markdown';
+import ReactMarkdown from 'react-markdown';
+import rehypeHighlight from 'rehype-highlight';
+import remarkGfm from 'remark-gfm';
 import {
   buildPreviewDocument,
   getFilePreviewKind,
@@ -259,23 +261,9 @@ function MarkdownPreview({ content }: { content: string }) {
           wordBreak: 'break-word',
         }}
       >
-        <Suspense
-          fallback={<div style={{ color: 'var(--fg-muted)', fontSize: 12 }}>加载渲染器…</div>}
-        >
-          <MarkdownRenderer content={content} />
-        </Suspense>
+        <MarkdownRendererInner content={content} />
       </div>
     </div>
-  );
-}
-
-function MarkdownRenderer({ content }: { content: string }) {
-  // We need to dynamically import and use the plugins
-  // Since react-markdown, remark-gfm, rehype-highlight are already in deps
-  return (
-    <Suspense fallback={<pre style={{ whiteSpace: 'pre-wrap', fontSize: 13 }}>{content}</pre>}>
-      <MarkdownRendererInner content={content} />
-    </Suspense>
   );
 }
 
@@ -446,27 +434,38 @@ const markdownPreviewComponents: Components = {
   ),
 };
 
-// Lazy inner component that actually imports and renders markdown
-const MarkdownRendererInner = lazy(async () => {
-  const [{ default: ReactMarkdownComp }, { default: remarkGfm }, { default: rehypeHighlight }] =
-    await Promise.all([import('react-markdown'), import('remark-gfm'), import('rehype-highlight')]);
+/**
+ * 插件列表提为模块常量：`react-markdown` 每次渲染都会消费这两个数组，内联字面量会让
+ * 每次渲染都创建新数组（进而让下游基于插件身份的缓存全部失效）。与聊天侧同口径，
+ * 见 `chat/markdown/markdown-message-content.tsx` 的 `REMARK_PLUGINS` / `REHYPE_PLUGINS`。
+ */
+const PREVIEW_REMARK_PLUGINS: ComponentProps<typeof ReactMarkdown>['remarkPlugins'] = [remarkGfm];
+const PREVIEW_REHYPE_PLUGINS: ComponentProps<typeof ReactMarkdown>['rehypePlugins'] = [
+  rehypeHighlight,
+];
 
-  function MarkdownRendererInnerComponent({ content }: { content: string }) {
-    return (
-      <MarkdownImageProvider urls={extractMarkdownImageUrls(content)}>
-        <ReactMarkdownComp
-          remarkPlugins={[remarkGfm]}
-          rehypePlugins={[rehypeHighlight]}
-          components={markdownPreviewComponents}
-        >
-          {content}
-        </ReactMarkdownComp>
-      </MarkdownImageProvider>
-    );
-  }
-
-  return { default: MarkdownRendererInnerComponent };
-});
+/**
+ * 文件预览的 Markdown 渲染器。
+ *
+ * 这里刻意**不做** `lazy()` + `import()`：本文件已静态导入 `markdown-message-content.js`
+ * 的 `normalizeTableCellAlign`，而它静态依赖 `react-markdown` / `remark-gfm` /
+ * `rehype-highlight`，三者因此早在同一依赖链上。动态导入既无法把它们分割成独立
+ * chunk，也不会推迟任何网络请求，只会让 Rollup 报「dynamically imported … but also
+ * statically imported」并让读者误以为这里存在按需加载。
+ */
+function MarkdownRendererInner({ content }: { content: string }) {
+  return (
+    <MarkdownImageProvider urls={extractMarkdownImageUrls(content)}>
+      <ReactMarkdown
+        remarkPlugins={PREVIEW_REMARK_PLUGINS}
+        rehypePlugins={PREVIEW_REHYPE_PLUGINS}
+        components={markdownPreviewComponents}
+      >
+        {content}
+      </ReactMarkdown>
+    </MarkdownImageProvider>
+  );
+}
 
 // ---------------------------------------------------------------------------
 // SVG Preview

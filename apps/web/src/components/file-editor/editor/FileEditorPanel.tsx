@@ -18,6 +18,10 @@ import {
   isContextMenuKey,
 } from '../../common/display/context-menu-keyboard.js';
 import { toast } from '../../common/feedback/ToastNotification.js';
+import {
+  CLIPBOARD_READ_UNAVAILABLE_PASTE_GUIDANCE,
+  canReadClipboardText,
+} from '../../../utils/clipboard/clipboard-read.js';
 import { dispatchComposerReference } from '../../../utils/chat/composer-reference-events.js';
 import { canOpenPathInSystem, openPathInSystem } from '../../../utils/tauri/open-in-system.js';
 import { EditorTabBar } from '../tabs/EditorTabBar.js';
@@ -498,6 +502,14 @@ export function FileEditorPanel({
     // Re-focus first: clicking the menu button moved focus out of the editor,
     // and cut/copy/paste act on whatever holds focus.
     editor.focus();
+    // 非安全上下文（http + 内网 IP）里浏览器不提供 Clipboard API，Monaco 的
+    // clipboardPasteAction 内部只能退到早已被移除的 execCommand('paste') ——
+    // 触发后什么都不会发生（静默失效）。此时唯一可用的通道是用户自己按 Ctrl+V
+    // （Monaco 的隐藏 textarea 会收到原生 paste 事件），必须明确说出来。
+    if (action === 'paste' && !canReadClipboardText()) {
+      toast(CLIPBOARD_READ_UNAVAILABLE_PASTE_GUIDANCE, 'info');
+      return;
+    }
     editor.trigger('openAwork-context-menu', MONACO_CLIPBOARD_ACTION_IDS[action], null);
   }, []);
 

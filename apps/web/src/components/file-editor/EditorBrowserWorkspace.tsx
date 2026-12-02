@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { FileEditorPanel } from './editor/FileEditorPanel.js';
 import { BuiltInBrowser } from '../chat/misc/BuiltInBrowser.js';
 import { BrowserPreviewStartPage } from '../chat/misc/browser/BrowserPreviewStartPage.js';
+import { requestBrowserOpen } from '../chat/misc/browser/browser-open-request.js';
 import { ResizeHandle } from '../layout/shared/resize-handle.js';
 import {
   FILE_TREE_WIDTH_DEFAULT,
@@ -194,6 +195,23 @@ export function EditorBrowserWorkspace({
   // 这是预览唯一能被用户主动收掉的出口（预览宿主是 keep-alive，不会自动卸载）。
   const showBrowserCloseAction =
     effectiveTab === 'browser' && !!browserPreviewUrl && !!onBrowserPreviewUrlChange;
+
+  /**
+   * 空态提交预览地址：写回宿主 **并**下发一次性打开请求，两者缺一不可。
+   *
+   * `browserPreviewUrl` 只表达「宿主想预览哪个地址」，而 `BuiltInBrowser` 挂载时会
+   * 优先恢复 localStorage 里的旧标签，并按设计忽略与恢复地址不同的 `previewUrl`
+   * （否则刷新会把页面内导航撤销）。只写回地址不发请求时，该 workspace 第一次访问
+   * 过的地址会永久赢下之后所有输入——现场表现就是「输入什么都被重定向回上次那个
+   * 页面」。请求与 `/open <url>` 走同一条通道（`useOpenFusionBrowserPreview`）。
+   */
+  const handlePreviewSubmit = (url: string) => {
+    if (!onBrowserPreviewUrlChange) return;
+    onBrowserPreviewUrlChange(url);
+    if (workspacePath) {
+      requestBrowserOpen(workspacePath, url, 'currentTab');
+    }
+  };
 
   return (
     <div
@@ -462,14 +480,11 @@ export function EditorBrowserWorkspace({
           />
         )}
 
-      {showBrowserEmptyState && onBrowserPreviewUrlChange ? (
+      {showBrowserEmptyState ? (
         // 与浏览器新标签页共用同一条开始页：没有预览地址时给输入提示与快捷入口，
         // 而不是一块只有一行文案的空面板。
         <div className="editor-browser-workspace__start" data-testid="editor-browser-empty-state">
-          <BrowserPreviewStartPage
-            workspacePath={workspacePath}
-            onSubmit={onBrowserPreviewUrlChange}
-          />
+          <BrowserPreviewStartPage workspacePath={workspacePath} onSubmit={handlePreviewSubmit} />
         </div>
       ) : null}
     </div>

@@ -8,9 +8,10 @@ const mocks = vi.hoisted(() => ({
   readFileBinary: vi.fn(),
   exportFile: vi.fn(),
   toast: vi.fn(),
-  identity: { sessionId: null, sshConnectionId: null, remote: false } as {
+  identity: { sessionId: null, sshConnectionId: null, workspaceRoot: null, remote: false } as {
     sessionId: string | null;
     sshConnectionId: string | null;
+    workspaceRoot: string | null;
     remote: boolean;
   },
 }));
@@ -38,7 +39,7 @@ const data = { buffer: new Uint8Array([0, 127, 255]).buffer, contentType: 'appli
 
 beforeEach(() => {
   vi.resetAllMocks();
-  mocks.identity = { sessionId: null, sshConnectionId: null, remote: false };
+  mocks.identity = { sessionId: null, sshConnectionId: null, workspaceRoot: null, remote: false };
   mocks.readFileBinary.mockResolvedValue(data);
   mocks.exportFile.mockResolvedValue({ kind: 'browser' });
 });
@@ -79,7 +80,12 @@ describe('WorkspaceFileExportButton', () => {
 
   it('桌面端显示另存为，保留 SSH 会话身份，取消保存不显示错误', async () => {
     vi.stubGlobal('__TAURI__', { core: { invoke: vi.fn() } });
-    mocks.identity = { sessionId: 'ssh-session', sshConnectionId: null, remote: true };
+    mocks.identity = {
+      sessionId: 'ssh-session',
+      sshConnectionId: null,
+      workspaceRoot: null,
+      remote: true,
+    };
     mocks.exportFile.mockResolvedValue({ kind: 'cancelled' });
     render(<WorkspaceFileExportButton path={PATH} workspaceRoot={ROOT} />);
     fireEvent.click(screen.getByRole('button', { name: '另存为' }));
@@ -106,7 +112,12 @@ describe('WorkspaceFileExportButton', () => {
   });
 
   it('仅在跨主机路径不兼容时改用 SSH 连接身份读取', async () => {
-    mocks.identity = { sessionId: 'ssh-session', sshConnectionId: 'ssh-connection', remote: true };
+    mocks.identity = {
+      sessionId: 'ssh-session',
+      sshConnectionId: 'ssh-connection',
+      workspaceRoot: null,
+      remote: true,
+    };
     mocks.readFileBinary.mockRejectedValueOnce(new HttpError('无法访问 POSIX 路径', 400));
     render(<WorkspaceFileExportButton path={PATH} workspaceRoot={ROOT} />);
     fireEvent.click(screen.getByRole('button', { name: '下载' }));
@@ -120,7 +131,12 @@ describe('WorkspaceFileExportButton', () => {
   });
 
   it.each([403, 413])('读取返回 %i 时不会改用其他身份或导出', async (status) => {
-    mocks.identity = { sessionId: 'ssh-session', sshConnectionId: 'ssh-connection', remote: true };
+    mocks.identity = {
+      sessionId: 'ssh-session',
+      sshConnectionId: 'ssh-connection',
+      workspaceRoot: null,
+      remote: true,
+    };
     mocks.readFileBinary.mockRejectedValueOnce(new HttpError('无法访问路径', status));
     render(<WorkspaceFileExportButton path={PATH} workspaceRoot={ROOT} />);
     fireEvent.click(screen.getByRole('button', { name: '下载' }));
@@ -141,11 +157,23 @@ describe('WorkspaceFileExportButton', () => {
           complete = resolve;
         }),
     );
-    mocks.identity = { sessionId: 'first', sshConnectionId: null, remote: false };
+    // 远端身份（remote: true）：边界根未知时仍会下发 sessionId，下面靠 sessionId
+    // 区分两次请求的归属。本地会话不下发身份，见 preview-read-identity 的判据。
+    mocks.identity = {
+      sessionId: 'first',
+      sshConnectionId: null,
+      workspaceRoot: null,
+      remote: true,
+    };
     const { rerender } = render(<WorkspaceFileExportButton path={PATH} workspaceRoot={ROOT} />);
     fireEvent.click(screen.getByRole('button', { name: '下载' }));
 
-    mocks.identity = { sessionId: 'second', sshConnectionId: null, remote: false };
+    mocks.identity = {
+      sessionId: 'second',
+      sshConnectionId: null,
+      workspaceRoot: null,
+      remote: true,
+    };
     rerender(<WorkspaceFileExportButton path={PATH} workspaceRoot={ROOT} />);
     await act(async () => complete?.(data));
 

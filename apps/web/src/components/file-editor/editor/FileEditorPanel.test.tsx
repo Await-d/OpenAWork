@@ -10,6 +10,7 @@ import {
 import { FileEditorPanel } from './FileEditorPanel.js';
 import type { OpenFile } from '../../../hooks/editor/useFileEditor.js';
 import { FILE_TOO_LARGE_MESSAGE } from '../../../utils/file/file-too-large.js';
+import { ToastContainer } from '../../common/feedback/ToastNotification.js';
 
 /**
  * Monaco 是 lazy 加载的重型依赖。这里把它换成一个记录型替身：
@@ -223,19 +224,46 @@ describe('FileEditorPanel — 代码视图右键菜单', () => {
   });
 
   it('把编辑动作转交给 Monaco 执行', async () => {
+    // 安全上下文（HTTPS / localhost）下 Clipboard API 存在，粘贴仍交给 Monaco。
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { readText: vi.fn(async () => '') },
+      configurable: true,
+    });
+    try {
+      renderPanel();
+      const host = await findEditorHost();
+      fireEvent.contextMenu(host);
+
+      fireEvent.click(await screen.findByText('粘贴'));
+
+      await waitFor(() =>
+        expect(monacoMock.trigger).toHaveBeenCalledWith(
+          'openAwork-context-menu',
+          'editor.action.clipboardPasteAction',
+          null,
+        ),
+      );
+    } finally {
+      Reflect.deleteProperty(navigator, 'clipboard');
+    }
+  });
+
+  it('内网 HTTP（无 Clipboard API）时粘贴改为引导 Ctrl+V，不让按钮静默失效', async () => {
+    // 非安全上下文里 Monaco 的 clipboardPasteAction 会退到早已被移除的
+    // execCommand('paste')：触发后什么都不发生（静默失效），所以不能白触发。
+    Reflect.deleteProperty(navigator, 'clipboard');
+    // 挂上真实容器：`toast()` 只在容器挂载后才把消息渲染出来。
+    render(<ToastContainer />);
     renderPanel();
     const host = await findEditorHost();
     fireEvent.contextMenu(host);
 
     fireEvent.click(await screen.findByText('粘贴'));
 
-    await waitFor(() =>
-      expect(monacoMock.trigger).toHaveBeenCalledWith(
-        'openAwork-context-menu',
-        'editor.action.clipboardPasteAction',
-        null,
-      ),
-    );
+    // 核心不变量：不要白触发 Monaco 的 clipboardPasteAction（它在非安全上下文里
+    // 只会静默无操作），而是给用户一条可执行指引。
+    expect(monacoMock.trigger).not.toHaveBeenCalled();
+    expect(await screen.findByText(/按 Ctrl\+V 粘贴/)).toBeTruthy();
   });
 
   it('无选区时不出现「引用选中内容到对话」', async () => {
