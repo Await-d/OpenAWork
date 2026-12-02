@@ -3,13 +3,14 @@ import { getRelativePath, joinDirectoryPath } from '../../../utils/workspace-pat
 /**
  * 新建 / 重命名时禁止使用的目录名——**只禁依赖库与 VCS 元数据**。
  *
- * 与网关 `services/agent-gateway/src/workspace/workspace-ignored-dirs.ts` 的
- * `WORKSPACE_BROWSABLE_IGNORED_DIRS` 同口径（该集合驱动文件树 / 按名查找 / 全文
- * 搜索 / `@` 提及的遍历剪枝）。两边各自维护是因为前端不能 import 网关内部模块，
- * **改一处必须同步改另一处**。
+ * 注意这**不是**文件树的可见性清单：网关侧的树剪枝集合是
+ * `services/agent-gateway/src/workspace/workspace-ignored-dirs.ts` 的
+ * `WORKSPACE_TREE_IGNORED_DIRS`，那里**只有 `node_modules`**（`.git` / `dist` /
+ * `temp` / `deploy` 等目录在树里都能看见）。本清单的语义是「不许在这里**创建**
+ * 这些名字」，与「允不允许看见」是两件事——允许新建 `.git` 目录会直接破坏仓库，
+ * 因此前端这份刻意比树剪枝更严。
  *
- * 构建产物（`dist` / `build` / `out`）、工具状态（`.husky` / `.codegraph`）与 IDE
- * 配置（`.vscode` / `.idea`）不再列入：它们里面也可能有用户想建 / 想看的文件。
+ * 两边各自维护是因为前端不能 import 网关内部模块，**改一处时确认另一处是否也要动**。
  */
 const HIDDEN_FILE_TREE_ENTRY_NAMES = new Set([
   // 依赖库 / 包管理器存储

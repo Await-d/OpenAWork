@@ -133,3 +133,48 @@ describe('FileTreeContextMenu 在系统中打开', () => {
     expect(item.getAttribute('title')).toBeNull();
   });
 });
+
+describe('FileTreeContextMenu 多选态', () => {
+  it('多选时标题改为「已选中 N 项」并显示「删除 N 项」', () => {
+    const menu = renderMenu({
+      selectionCount: 3,
+      onDelete: vi.fn(),
+      onRename: vi.fn(),
+      onReferenceInChat: vi.fn(),
+    });
+
+    expect(menu.textContent).toContain('已选中 3 项');
+    expect(menu.textContent).toContain('删除 3 项');
+    expect(menu.textContent).toContain('引用 3 项到对话');
+  });
+
+  it('多选时隐藏只对单项成立的动作', () => {
+    // 让这些项置灰会诱导用户去点，而「重命名 5 个」「打开 5 个文件」在语义上不成立。
+    const menu = renderMenu({
+      selectionCount: 3,
+      targetType: 'file',
+      onDelete: vi.fn(),
+      onRename: vi.fn(),
+      onCreateFile: vi.fn(),
+      onCreateFolder: vi.fn(),
+      onReferenceInChat: vi.fn(),
+      onCreateSession: vi.fn(),
+    });
+
+    expect(menu.textContent).not.toContain('打开文件');
+    expect(menu.textContent).not.toContain('重命名');
+    expect(menu.textContent).not.toContain('新建文件');
+    expect(menu.textContent).not.toContain('新建文件夹');
+    expect(menu.textContent).not.toContain('以此目录新建会话');
+    expect(menu.textContent).not.toContain('复制相对路径');
+  });
+
+  it('单选（默认 selectionCount）保持原有文案', () => {
+    const menu = renderMenu({ onDelete: vi.fn(), onRename: vi.fn(), targetType: 'file' });
+
+    expect(menu.textContent).toContain('index.ts');
+    expect(menu.textContent).toContain('打开文件');
+    expect(menu.textContent).toContain('删除文件');
+    expect(menu.textContent).not.toContain('已选中');
+  });
+});

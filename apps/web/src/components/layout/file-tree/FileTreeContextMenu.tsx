@@ -231,6 +231,14 @@ export interface FileTreeContextMenuProps {
   onRefresh: () => void;
   onDelete?: () => void;
   onRename?: () => void;
+  /**
+   * 当前选中项数（默认 1）。
+   *
+   * >1 时菜单切成「多选语义」：只保留对一批条目都有意义的动作，文案带上数量，
+   * 单项专属的动作（打开、新建、重命名、以此目录新建会话）一律隐藏——让它们
+   * 置灰反而会诱导用户去点，而「重命名 5 个」在语义上根本不成立。
+   */
+  selectionCount?: number;
 }
 
 // 视口内夹取时四边保留的最小边距，避免菜单贴边。
@@ -344,6 +352,7 @@ export default function FileTreeContextMenu({
   onRefresh,
   onDelete,
   onRename,
+  selectionCount = 1,
 }: FileTreeContextMenuProps) {
   const menuRef = useRef<HTMLDivElement | null>(null);
   const [position, setPosition] = useState({ left: x, top: y });
@@ -367,6 +376,9 @@ export default function FileTreeContextMenu({
       : targetType === 'directory'
         ? targetLabel
         : `${targetLabel} 所在目录`;
+
+  // 多选态：只保留「对一批条目都成立」的动作。
+  const multiSelected = selectionCount > 1;
 
   // 关闭策略：使用全局 mousedown / contextmenu 监听，不用 fullscreen overlay 按钮。
   // 这样：(1) 用户在菜单外部点击 → 关闭菜单；(2) 用户在菜单外部右键 → 关闭当前菜单
@@ -408,7 +420,9 @@ export default function FileTreeContextMenu({
             marginBottom: 4,
           }}
         >
-          <div style={{ fontSize: 10, color: 'var(--fg-muted)', marginBottom: 3 }}>当前位置</div>
+          <div style={{ fontSize: 10, color: 'var(--fg-muted)', marginBottom: 3 }}>
+            {multiSelected ? '多选操作' : '当前位置'}
+          </div>
           <div
             style={{
               fontSize: 12,
@@ -421,10 +435,10 @@ export default function FileTreeContextMenu({
             }}
             title={targetLabel}
           >
-            {targetLabel}
+            {multiSelected ? `已选中 ${selectionCount} 项` : targetLabel}
           </div>
         </div>
-        {targetType === 'file' && (
+        {targetType === 'file' && !multiSelected && (
           <MenuItem
             label="打开文件"
             icon={<OpenIcon />}
@@ -458,21 +472,27 @@ export default function FileTreeContextMenu({
             onClose();
           }}
         />
-        <MenuItem
-          label={relativePath ? `复制相对路径：${relativePath}` : '复制相对路径'}
-          icon={<RelativePathIcon />}
-          disabled={!relativePath}
-          onClick={() => {
-            onCopyRelativePath();
-            onClose();
-          }}
-        />
+        {/* 相对路径只在单选时有意义：多选下「复制相对路径」会产出 N 行不同前缀的
+            相对串，用户拿到的是一份无法直接粘贴的清单。 */}
+        {multiSelected ? null : (
+          <MenuItem
+            label={relativePath ? `复制相对路径：${relativePath}` : '复制相对路径'}
+            icon={<RelativePathIcon />}
+            disabled={!relativePath}
+            onClick={() => {
+              onCopyRelativePath();
+              onClose();
+            }}
+          />
+        )}
         {onReferenceInChat ? (
           <MenuItem
             label={
-              targetType === 'directory' || targetType === 'root'
-                ? '引用目录到对话'
-                : '引用文件到对话'
+              multiSelected
+                ? `引用 ${selectionCount} 项到对话`
+                : targetType === 'directory' || targetType === 'root'
+                  ? '引用目录到对话'
+                  : '引用文件到对话'
             }
             icon={<MessageIcon />}
             onClick={() => {
@@ -481,7 +501,9 @@ export default function FileTreeContextMenu({
             }}
           />
         ) : null}
-        {(targetType === 'directory' || targetType === 'root') && onCreateSession ? (
+        {(targetType === 'directory' || targetType === 'root') &&
+        onCreateSession &&
+        !multiSelected ? (
           <MenuItem
             label="以此目录新建会话"
             icon={<SparkSessionIcon />}
@@ -492,8 +514,8 @@ export default function FileTreeContextMenu({
             }}
           />
         ) : null}
-        {onCreateFile || onCreateFolder ? <div style={dividerStyle} /> : null}
-        {onCreateFile ? (
+        {(onCreateFile || onCreateFolder) && !multiSelected ? <div style={dividerStyle} /> : null}
+        {onCreateFile && !multiSelected ? (
           <MenuItem
             label={`在${baseLabel}中新建文件`}
             icon={<FilePlusIcon />}
@@ -503,7 +525,7 @@ export default function FileTreeContextMenu({
             }}
           />
         ) : null}
-        {onCreateFolder ? (
+        {onCreateFolder && !multiSelected ? (
           <MenuItem
             label={`在${baseLabel}中新建文件夹`}
             icon={<FolderPlusIcon />}
@@ -522,7 +544,7 @@ export default function FileTreeContextMenu({
           }}
         />
         {targetType !== 'root' && (onRename || onDelete) && <div style={dividerStyle} />}
-        {targetType !== 'root' && onRename && (
+        {targetType !== 'root' && onRename && !multiSelected && (
           <MenuItem
             label={`重命名${targetType === 'directory' ? '文件夹' : '文件'}`}
             icon={<RenameIcon />}
@@ -534,7 +556,11 @@ export default function FileTreeContextMenu({
         )}
         {targetType !== 'root' && onDelete && (
           <MenuItem
-            label={`删除${targetType === 'directory' ? '文件夹' : '文件'}`}
+            label={
+              multiSelected
+                ? `删除 ${selectionCount} 项`
+                : `删除${targetType === 'directory' ? '文件夹' : '文件'}`
+            }
             icon={<DeleteIcon />}
             onClick={() => {
               onDelete();
