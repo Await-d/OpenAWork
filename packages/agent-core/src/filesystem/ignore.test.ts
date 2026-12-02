@@ -3,7 +3,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgentIgnoreManager } from './ignore.js';
-import { createAgentIgnoreManager } from './ignore.js';
+import {
+  __getIgnorePatternCacheSizeForTest,
+  __resetIgnorePatternCacheForTest,
+  createAgentIgnoreManager,
+} from './ignore.js';
 
 const platform = vi.hoisted(() => ({ configDir: '' }));
 
@@ -473,5 +477,49 @@ describe('团队工作区位于 deploy/ 下时的负向例外', () => {
 
     expect(manager.shouldProtect(join(workspace, '.env'))).toBe(true);
     expect(manager.shouldProtect(join(workspace, 'certs', 'server.pem'))).toBe(true);
+  });
+});
+
+describe('规则编译缓存', () => {
+  beforeEach(() => {
+    __resetIgnorePatternCacheForTest();
+  });
+
+  afterEach(() => {
+    __resetIgnorePatternCacheForTest();
+  });
+
+  it('同一条规则只编译一次，多次判定不新增缓存条目', async () => {
+    const manager = await createManager({ gitignore: ['dist/', '*.log\n'] });
+
+    for (let index = 0; index < 50; index += 1) {
+      manager.shouldIgnore(join(root, 'src', `file-${String(index)}.log`));
+      manager.shouldIgnore(join(root, 'dist', `chunk-${String(index)}.js`));
+    }
+
+    // 缓存键是规则原文：内置 23 条 + 用户写入的 3 条（两行 + 空行被过滤），
+    // 无论判定多少次都只应该有这么多个条目。
+    const afterFirstRound = __getIgnorePatternCacheSizeForTest();
+    expect(afterFirstRound).toBeGreaterThan(0);
+
+    manager.shouldIgnore(join(root, 'src', 'another.log'));
+    manager.shouldIgnore(join(root, '.env'));
+    expect(__getIgnorePatternCacheSizeForTest()).toBe(afterFirstRound);
+  });
+
+  it('缓存不改变判定结果（同一条规则重复判定稳定）', async () => {
+    const manager = await createManager({ gitignore: ['dist/\n', '*.log\n', '!keep.log\n'] });
+    const targets = [
+      join(root, 'dist', 'bundle.js'),
+      join(root, 'src', 'a.log'),
+      join(root, 'src', 'keep.log'),
+      join(root, 'src', 'a.ts'),
+    ];
+
+    const first = targets.map((target) => manager.shouldIgnore(target));
+    const second = targets.map((target) => manager.shouldIgnore(target));
+
+    expect(second).toEqual(first);
+    expect(first).toEqual([true, true, false, false]);
   });
 });

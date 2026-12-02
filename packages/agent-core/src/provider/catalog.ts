@@ -621,6 +621,47 @@ export const PROVIDER_CATALOG: readonly ProviderCatalogEntry[] = [
     // 该列表会随上游测试进度变动，用户亦可在设置里手动增删模型。
     defaultModels: CATALOG_DEFAULT_MODELS['opencode-go'],
   },
+  {
+    type: 'openclaw',
+    displayName: 'OpenClaw',
+    enabledByDefault: false,
+    apiKeyEnv: 'OPENCLAW_GATEWAY_TOKEN',
+    ui: {
+      fallbackGlyph: 'OC',
+      // 'openclaw' 不需要写进别名：normalizeProviderAlias 的第一分支已按 type 匹配。
+      aliases: ['clawbot'],
+      // model id 恒带 openclaw/ 前缀（openclaw/default、openclaw/<agentId>），
+      // 因此可以安全地用它反推归属：用量页能把这类 id 标成 OpenClaw；用户若改用
+      // custom 渠道指向同一个 Gateway，thinking 风格也会被判成 none 而不是
+      // openai_effort（OpenClaw 不下发 thinking 参数）。
+      modelIdPrefixes: ['openclaw'],
+    },
+    upstreams: [
+      {
+        // OpenClaw Gateway 的 OpenAI 兼容端点。它在 OpenClaw 侧默认关闭，需要开
+        // gateway.http.endpoints.chatCompletions.enabled 才能用。
+        //
+        // 两个必知约束（都不是本平台特有的）：
+        // 1. 默认地址是 loopback，会被 validateProviderBaseUrl 的 SSRF 防护拦下
+        //    （与 ollama 同口径，那里也没有平台级豁免）。本机使用时需要设
+        //    OPENAWORK_ALLOW_INSECURE_LOCALHOST_PROVIDER=1，或改填网关的可达地址。
+        // 2. model 字段是「智能体目标」而非厂商模型名：openclaw / openclaw/default
+        //    都是默认智能体，openclaw/<agentId> 选指定智能体。要固定 OpenClaw 侧的
+        //    后端模型，用 provider 的 requestOverrides.headers 下发
+        //    x-openclaw-model: <provider/model>。
+        label: 'OpenClaw Gateway',
+        baseUrl: 'http://127.0.0.1:18789/v1',
+        protocol: 'chat_completions',
+        isDefault: true,
+      },
+    ],
+    // 真实后端模型由 OpenClaw 侧配置决定，本层无从得知，统一不下发 thinking 参数。
+    thinkingStyle: 'none',
+    // 注意 apiKey 的解析顺序（model-router 的 resolveProviderApiKey）：填了 apiKey
+    // 就用它；没填且 baseUrl 仍是上面的默认值时会回退到全局 AI_API_KEY——那会拿一个
+    // 不相干的 key 去撞 OpenClaw 的 token 鉴权并得到 401。因此本平台必须显式配 token。
+    defaultModels: CATALOG_DEFAULT_MODELS['openclaw'],
+  },
 ];
 
 const CATALOG_BY_TYPE = new Map<string, ProviderCatalogEntry>(

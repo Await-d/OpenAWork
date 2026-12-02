@@ -559,6 +559,54 @@ describe.skipIf(!chromiumAvailable)('BrowserLiveSession chromium 集成测试', 
       ).resolves.toBeUndefined();
     }, 20_000);
 
+    /**
+     * 拖动选择文本的关键契约：`mouseMoved` 必须带 `buttons`。
+     *
+     * 缺了它 Chromium 会把移动读成「无按键悬停」，按下时建立的选择锚点立刻作废——
+     * 用户在实时画面里按住鼠标选文本只能选中起手那一点（「跟手一下就断」）。这里
+     * 直接读页面收到的 `mousemove.buttons`，不依赖文本排版坐标。
+     */
+    it('拖动期间的 mouseMoved 携带 buttons，页面收到的是按下状态', async () => {
+      await session.goto(
+        dataUrl(
+          '<html><body style="margin:0">' +
+            '<div id="pad" style="width:400px;height:200px;background:#eee"></div>' +
+            '<script>window.__moveButtons=[];' +
+            "document.addEventListener('mousemove', (e) => window.__moveButtons.push(e.buttons));" +
+            '</script></body></html>',
+        ),
+      );
+      const page = session.getCurrentPage();
+
+      await session.dispatchInput({
+        kind: 'mouse',
+        type: 'mousePressed',
+        x: 20,
+        y: 20,
+        button: 'left',
+        clickCount: 1,
+        buttons: 1,
+      });
+      await session.dispatchInput({ kind: 'mouse', type: 'mouseMoved', x: 80, y: 40, buttons: 1 });
+      await session.dispatchInput({ kind: 'mouse', type: 'mouseMoved', x: 140, y: 60, buttons: 1 });
+      await session.dispatchInput({
+        kind: 'mouse',
+        type: 'mouseReleased',
+        x: 140,
+        y: 60,
+        button: 'left',
+        clickCount: 1,
+        buttons: 0,
+      });
+
+      const recorded = await page.evaluate(
+        () => (window as unknown as { __moveButtons?: number[] }).__moveButtons ?? [],
+      );
+      expect(recorded.length).toBeGreaterThan(0);
+      // 每一条拖动移动都必须是「左键按下」；任何一条变成 0，拖选就在那一刻断掉。
+      expect(recorded.every((value) => value === 1)).toBe(true);
+    }, 20_000);
+
     it('screenshot 返回非空 Buffer', async () => {
       await session.goto(dataUrl('<html><body>screenshot</body></html>'));
       const result = await session.screenshot({ type: 'png' });

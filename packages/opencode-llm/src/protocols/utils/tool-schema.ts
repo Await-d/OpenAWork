@@ -48,21 +48,45 @@ const moonshot = (schema: JsonSchema): JsonSchema => {
   return isRecord(projected) ? projected : {};
 };
 
+/**
+ * 根级 `anyOf` 在 OpenAI 兼容端点上的摊平。
+ *
+ * 两类 `anyOf` 必须区别对待，混为一谈会把工具的参数表整个清空：
+ *
+ * - **分支声明属性**（判别联合）：把分支属性并进根，分支优先于根。
+ * - **分支只声明 `required`**（「必填其一」形态，如 `write` 的
+ *   `path | filePath`、`look_at` 的 `file_path | image_data`）：分支里
+ *   **没有** `properties`，用分支并集覆盖根属性表的结果就是 `properties: {}`
+ *   —— 模型于是完全看不到参数名，只能凭上下文猜。
+ *
+ * 后者是真实缺陷的成因：`write` 的可见 schema 变成
+ * `{properties: {}, required: ['content']}`，模型据此只传 `content`，运行期
+ * 才报 `Either path or filePath is required`；`look_at` 更彻底——它的两个
+ * 二选一参数都没声明，等于不可调用。
+ *
+ * 因此只在分支真的带属性时才覆盖；否则保留根属性表、仅丢弃 `anyOf`
+ * （「必填其一」由运行时校验兜底，字段 description 已写明互斥关系）。
+ */
 const openAI = (schema: JsonSchema): JsonSchema => {
   const variants = Array.isArray(schema.anyOf) ? schema.anyOf.filter(isRecord) : [];
+  const rootProperties: Record<string, unknown> = isRecord(schema.properties)
+    ? schema.properties
+    : {};
+  const variantProperties = variants.reduce<Record<string, unknown>>(
+    (properties, variant) => ({
+      ...(isRecord(variant.properties) ? variant.properties : {}),
+      ...properties,
+    }),
+    {},
+  );
   const flattened =
     variants.length === 0
       ? { ...schema, type: 'object' }
       : {
           ...Object.fromEntries(Object.entries(schema).filter(([key]) => key !== 'anyOf')),
           type: 'object',
-          properties: variants.reduce(
-            (properties, variant) => ({
-              ...(isRecord(variant.properties) ? variant.properties : {}),
-              ...properties,
-            }),
-            {},
-          ),
+          // 根属性作基底、分支属性覆盖：分支更具体，但根属性一个都不能丢。
+          properties: { ...rootProperties, ...variantProperties },
           additionalProperties: false,
         };
   const normalized = removeNullSchemas(flattened);

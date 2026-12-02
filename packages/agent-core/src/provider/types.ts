@@ -24,6 +24,7 @@ export type ProviderType =
   | 'hunyuan'
   | 'qianfan'
   | 'opencode-go'
+  | 'openclaw'
   | 'custom';
 
 export interface ThinkingConfig {

@@ -125,3 +125,98 @@ describe('请求级 tools() 投影', () => {
     expect(ToolSchemaProjection.tools([], model('claude-opus-5-1'))).toEqual([]);
   });
 });
+
+/**
+ * `openAI()` 摊平根级 `anyOf` 时**不得**清空参数表。
+ *
+ * 回归的是一个真实缺陷：`write` 的可见 schema 曾变成
+ * `{properties: {}, required: ['content']}` —— 模型据此只传 `content`，
+ * 运行期才报 `Either path or filePath is required`。成因是「必填其一」形态的
+ * `anyOf` 分支只有 `required`、没有 `properties`，无条件用分支并集覆盖根属性表
+ * 得到的就是空对象。`look_at`（`file_path | image_data`）同理，等于不可调用。
+ */
+describe('openAI 投影不得清空参数表', () => {
+  const propertyNames = (schema: JsonSchema): string[] => {
+    const properties = schema['properties'];
+    return properties && typeof properties === 'object' && !Array.isArray(properties)
+      ? Object.keys(properties).sort()
+      : [];
+  };
+
+  it('「必填其一」形态的 anyOf 保留根属性表（write 回归）', () => {
+    const schema = {
+      type: 'object',
+      properties: {
+        path: { type: 'string' },
+        filePath: { type: 'string' },
+        content: { type: 'string' },
+      },
+      required: ['content'],
+      anyOf: [
+        { type: 'object', required: ['path'] },
+        { type: 'object', required: ['filePath'] },
+      ],
+      additionalProperties: false,
+    } as JsonSchema;
+
+    const projected = ToolSchemaProjection.openAI(schema);
+
+    expect(propertyNames(projected)).toEqual(['content', 'filePath', 'path']);
+    expect(projected['required']).toEqual(['content']);
+    // 根级 anyOf 仍要摊平（OpenAI 兼容端点不接受），「必填其一」由运行时校验兜底。
+    expect(projected).not.toHaveProperty('anyOf');
+    expect(projected['additionalProperties']).toBe(false);
+  });
+
+  it('「必填其一」形态同样覆盖 look_at 的二选一字段', () => {
+    const schema = {
+      type: 'object',
+      properties: {
+        file_path: { type: 'string' },
+        image_data: { type: 'string' },
+        offset: { type: 'number' },
+      },
+      required: [],
+      anyOf: [
+        { type: 'object', required: ['file_path'] },
+        { type: 'object', required: ['image_data'] },
+      ],
+      additionalProperties: false,
+    } as JsonSchema;
+
+    expect(propertyNames(ToolSchemaProjection.openAI(schema))).toEqual([
+      'file_path',
+      'image_data',
+      'offset',
+    ]);
+  });
+
+  it('分支声明属性时与根属性合并，根属性不丢', () => {
+    const schema = {
+      type: 'object',
+      properties: { shared: { type: 'string' } },
+      anyOf: [
+        { type: 'object', properties: { a: { type: 'string' } } },
+        { type: 'object', properties: { b: { type: 'string' } } },
+      ],
+    } as JsonSchema;
+
+    expect(propertyNames(ToolSchemaProjection.openAI(schema))).toEqual(['a', 'b', 'shared']);
+  });
+
+  it('不变量：输入有属性 ⇒ 输出必有属性', () => {
+    const schemas: JsonSchema[] = [
+      { type: 'object', properties: { a: { type: 'string' } } },
+      {
+        type: 'object',
+        properties: { a: { type: 'string' } },
+        anyOf: [{ type: 'object', required: ['a'] }],
+      },
+      { properties: { a: { type: 'string' } }, anyOf: [{ required: ['a'] }] },
+    ];
+
+    for (const schema of schemas) {
+      expect(propertyNames(ToolSchemaProjection.openAI(schema))).not.toHaveLength(0);
+    }
+  });
+});

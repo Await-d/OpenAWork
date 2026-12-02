@@ -866,4 +866,16 @@ export const CATALOG_DEFAULT_MODELS: Record<CatalogProviderType, AIModelConfig[]
       reasoningOptions: [{ type: 'effort', values: ['none', 'low', 'high'] }],
     },
   ],
+  openclaw: [
+    {
+      id: 'openclaw/default',
+      label: 'OpenClaw 默认智能体',
+      enabled: true,
+      description:
+        'OpenClaw Gateway 的默认智能体。真实后端模型由 OpenClaw 侧配置决定，可用 x-openclaw-model 请求头覆盖。',
+      supportsTools: true,
+      supportsVision: true,
+      supportsThinking: false,
+    },
+  ],
 };

@@ -794,6 +794,10 @@ export class BrowserLiveSession {
           y: event.y,
           ...(event.button !== undefined ? { button: event.button } : {}),
           ...(event.clickCount !== undefined ? { clickCount: event.clickCount } : {}),
+          // 按键位掩码：`mouseMoved` 缺了它，Blink 会把这段移动当成「没有按下的
+          // 悬停」，按下时建立的选择锚点立刻作废 —— 拖选文本 / 拖拽元素在第一次
+          // 移动后就断。按下时必须包含刚按下的键，松开时按 Playwright 的语义已清位。
+          ...(event.buttons !== undefined ? { buttons: event.buttons } : {}),
         });
         return;
       }

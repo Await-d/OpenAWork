@@ -11,7 +11,11 @@ import {
   getProviderDisplayName,
   getProviderCatalogUi,
 } from './catalog.js';
-import { getAllBuiltinPresets, BUILTIN_PROVIDER_TYPES } from './presets.js';
+import {
+  getAllBuiltinPresets,
+  getBuiltinProviderPreset,
+  BUILTIN_PROVIDER_TYPES,
+} from './presets.js';
 
 describe('provider catalog (single source of truth)', () => {
   it('每个 catalog 条目都有默认上游与至少一个模型', () => {
@@ -289,5 +293,38 @@ describe('opencode-go 思考（按官方 models.dev 元数据下发 reasoning_ef
     expect(catalogModelSupportsThinking('opencode-go', 'hy3')).toBe(true);
     expect(catalogModelSupportsThinking('opencode-go', 'muse-spark-1.3-contributor')).toBe(true);
     expect(catalogModelSupportsThinking('opencode-go', 'totally-unknown-model')).toBe(false);
+  });
+});
+
+describe('openclaw 平台（OpenClaw Gateway 的 OpenAI 兼容端点）', () => {
+  it('指向 Gateway 的 /v1，且固定走 chat_completions', () => {
+    const entry = getCatalogEntry('openclaw');
+    expect(entry).toBeDefined();
+    const upstream = getDefaultUpstream(entry!);
+    expect(upstream?.baseUrl).toBe('http://127.0.0.1:18789/v1');
+    // OpenClaw 的 OpenAI 兼容层只实现 /v1/chat/completions，没有 /v1/responses。
+    expect(upstream?.protocol).toBe('chat_completions');
+  });
+
+  it('不下发 thinking 参数（后端模型由 OpenClaw 侧决定，本层无从得知）', () => {
+    expect(resolveThinkingStyle('openclaw')).toBe('none');
+    expect(catalogModelSupportsThinking('openclaw', 'openclaw/default')).toBe(false);
+  });
+
+  it('默认模型是智能体目标 openclaw/default，而不是厂商模型名', () => {
+    const entry = getCatalogEntry('openclaw')!;
+    const enabledModels = entry.defaultModels.filter((model) => model.enabled);
+    expect(enabledModels.map((model) => model.id)).toEqual(['openclaw/default']);
+    // 智能体目标同样支持工具调用与图片输入（OpenClaw 的 OpenAI 兼容层两者都实现）。
+    expect(enabledModels[0]?.supportsTools).toBe(true);
+    expect(enabledModels[0]?.supportsVision).toBe(true);
+  });
+
+  it('内置预设默认关闭，且 baseUrl 与 apiKeyEnv 由 catalog 派生', () => {
+    const preset = getBuiltinProviderPreset('openclaw');
+    expect(preset.enabled).toBe(false);
+    expect(preset.baseUrl).toBe('http://127.0.0.1:18789/v1');
+    expect(preset.apiKeyEnv).toBe('OPENCLAW_GATEWAY_TOKEN');
+    expect(preset.upstreamProtocol).toBe('chat_completions');
   });
 });

@@ -135,6 +135,14 @@ export type BrowserLiveInputEvent =
       y: number;
       button?: 'left' | 'right' | 'middle';
       clickCount?: number;
+      /**
+       * 当前按下的键位掩码（左=1 / 右=2 / 中=4），原样交给 CDP。
+       *
+       * 拖动期间必须一直带上：`Input.dispatchMouseEvent` 的 `mouseMoved` 不带它时，
+       * Chromium 会当成「没有按键按下的移动」，文本选择 / 元素拖拽在第一次移动后
+       * 立刻中断。
+       */
+      buttons?: number;
     }
   | { kind: 'wheel'; x: number; y: number; deltaX: number; deltaY: number }
   | {
