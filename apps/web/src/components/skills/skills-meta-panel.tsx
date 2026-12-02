@@ -45,7 +45,10 @@ export function SkillsMetaPanel({
 }) {
   if (tab === 'installed') {
     return (
-      <aside className="console-col console-col--aside" aria-label="注册源">
+      <aside
+        className="console-col console-col--aside skills-col skills-col--meta"
+        aria-label="注册源"
+      >
         <div className="console-col__scroll">
           <div className="skills-registry-slot">
             <RegistrySourceManager
@@ -63,7 +66,10 @@ export function SkillsMetaPanel({
   const enabledSources = registrySources.filter((source) => source.enabled);
 
   return (
-    <aside className="console-col console-col--aside" aria-label="技能元信息">
+    <aside
+      className="console-col console-col--aside skills-col skills-col--meta"
+      aria-label="技能元信息"
+    >
       <div className="console-col__head">
         <h2 className="console-col__title">元信息</h2>
         <span className="console-spacer" />

@@ -29,10 +29,33 @@
   min-height: 0;
 }
 
-/* 左列搜索行：复用 .console-search 的图标与输入框留白，这里只补布局。 */
+/*
+ * 左列搜索行。
+ *
+ * 这个元素同时挂了 `.skills-search` 与 `.console-search`，而 `.console-search` 只声明了
+ * 「作为一个 flex 项」的规则、没有 `display: flex`——于是输入框（`width: 100%`）独占
+ * 一行、「搜索」按钮掉到第二行，整条 63px 高（实测 1920 宽：输入框 32 + 按钮 23 + 8）。
+ * 这里显式声明成一行：输入框吃掉剩余宽度，按钮贴右。
+ */
 .skills-search {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-2);
   flex: none;
   padding: 0 var(--spacing-3) var(--spacing-2);
+}
+
+/* `.console-field` 是 `width: 100%`，在 flex 行里必须让位给按钮。 */
+.skills-search .console-field {
+  flex: 1 1 0;
+  width: auto;
+  min-width: 0;
+}
+
+/* 放大镜伪元素挂在行容器上（`.console-search::before` 是绝对定位），
+   左内缩要跟输入框自己的左边界对齐，否则会压在输入框描边上。 */
+.skills-search::before {
+  left: calc(var(--spacing-3) + var(--spacing-2));
 }
 
 /* ── 列表行（列格与内部结构是本页专有，外壳行为来自 .console-row） ── */
@@ -53,7 +76,22 @@
   color: var(--fg-strong);
 }
 
-.skills-row__name > span:first-child {
+/* ✓ 徽章等前置节点不参与压缩。 */
+.skills-row__name > .console-badge {
+  flex: none;
+}
+
+/*
+ * 名字单行省略。
+ *
+ * 不能写成 `.skills-row__name > span:first-child`：带 ✓ 徽章时第一个 span 是徽章，
+ * 省略规则会落在徽章上，名字本体仍是 `white-space: normal`，于是像
+ * `42crunch-api-security-testing` 这样的长名在 191px 里折成两行、行高从 52 变 70px，
+ * 列表里长短名字的行高参差不齐。
+ */
+.skills-row__label {
+  flex: 1;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -83,28 +121,85 @@
   white-space: nowrap;
 }
 
-/* ── 左列分页 / 视图动作条 ──────────────────────────────────────── */
+/* ── 左列分页 / 视图动作条 ────────────────────────────────────────
+ *
+ * 296px 的列宽里，「显示 1-24 / 共 356」+ 5 个页码 + 上/下页 单行放不下：实测折成
+ * 3 行、70px 高，页码按钮被压到 26px、`console-spacer` 只剩 9px（看起来像「控件
+ * 挤成一团」而不是一条分页栏）。改成两段：区间统计一行、页码控件一行居中。
+ */
 
 .skills-pager {
-  display: flex;
-  align-items: center;
-  gap: var(--spacing-2);
-  flex-wrap: wrap;
+  display: grid;
+  gap: 6px;
+  flex: none;
   padding: var(--spacing-2) var(--spacing-3);
   border-top: 1px solid var(--border-subtle);
   background: var(--bg-raised);
 }
 
+.skills-pager__range {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.skills-pager__row,
+.skills-pager__pages {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-1);
+  min-width: 0;
+}
+
+.skills-pager__pages {
+  justify-content: center;
+}
+
+.skills-pager__step,
 .skills-pager__page {
-  min-width: 26px;
-  padding: 2px var(--spacing-2);
   border: 1px solid var(--border-default);
   border-radius: var(--radius-sm);
   background: transparent;
   color: var(--fg-muted);
-  font-size: 11px;
   font-weight: 600;
   cursor: pointer;
+  transition:
+    background 100ms ease,
+    border-color 100ms ease,
+    color 100ms ease;
+}
+
+.skills-pager__step {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  font-size: 13px;
+  line-height: 1;
+}
+
+.skills-pager__page {
+  min-width: 26px;
+  height: 24px;
+  padding: 0 var(--spacing-2);
+  font-size: 11px;
+}
+
+.skills-pager__step:hover:not(:disabled),
+.skills-pager__page:hover {
+  border-color: var(--border-emphasis);
+  background: var(--bg-hover);
+  color: var(--fg-strong);
+}
+
+.skills-pager__step:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.skills-pager__step:focus-visible,
+.skills-pager__page:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
 }
 
 .skills-pager__page.is-active {
@@ -127,6 +222,7 @@
 .skills-detail__title-group {
   flex: 1 1 240px;
   min-width: 0;
+  max-width: 760px;
 }
 
 .skills-detail__title {
@@ -203,17 +299,26 @@
   color: var(--fg-strong);
 }
 
+/*
+ * 正文 measure：中列在 1920 视口下有 1260px 宽，简介段落直接铺满时一行能到 190+ 字符
+ * （实测 1170px），读起来会串行。段落 / 列表收到 760px（与 `/dispatches` 单栏正文同一口径），
+ * 标题组同理（见 `.skills-detail__title-group`）；**不折行的代码块（pre）仍占满整列**，
+ * 代码需要宽度。
+ */
 .skills-doc p {
   margin: 0;
+  max-width: 760px;
 }
 
 .skills-doc ul {
   display: grid;
   gap: var(--spacing-1);
+  max-width: 760px;
   margin: 0;
   padding-left: var(--spacing-5);
 }
 
+/* README / 更新日志：不设 measure，也不折行硬断——占满整列宽度并横向滚动。 */
 .skills-doc pre {
   margin: 0;
   padding: var(--spacing-2) var(--spacing-3);
@@ -258,8 +363,31 @@
   padding: var(--spacing-3);
 }
 
+/*
+ * 元信息行在这个页面改成**纵向**（标签在上、值独占一行）。
+ *
+ * `console-meta__row` 默认是「82px 标签 + 值」两列，在 264px 的右列里值只剩 ~150px，
+ * `claude-marketplace.anthropic-official` 这类长取值会折成 3 行（真机现场）。技能页的
+ * 取值（来源 / 目录 / 许可）普遍比 /agents 长，所以只在本页改为纵向，值宽回到 ~224px。
+ */
+.skills-meta .console-meta__row {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 2px;
+}
+
+.skills-meta .console-meta__row dt {
+  font-size: 10.5px;
+}
+
 /* ── 响应式：三栏 → 两栏（右列整行）→ 单栏 ─────────────────────── */
 
+/*
+ * 窄屏：右列整行下移，页面整体滚动。
+ *
+ * 这里只给**列表列**限定 480px 内滚动：旧实现把 `max-height: 480px` 加在
+ * `.skills-workbench .console-col__scroll` 上，详情列也吃到了这条规则——于是详情
+ * 内容变成「页面滚动里套一个 480px 的滚动框」，滚轮要在两个容器之间来回跳。
+ */
 @media (max-width: 1360px) {
   .skills-console {
     overflow-y: auto;
@@ -274,7 +402,7 @@
     overflow: visible;
   }
 
-  .skills-workbench .console-col__scroll {
+  .skills-workbench .skills-col--list .console-col__scroll {
     max-height: 480px;
     overflow-y: auto;
   }

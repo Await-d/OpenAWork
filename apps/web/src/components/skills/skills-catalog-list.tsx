@@ -35,7 +35,9 @@ function SkillRowButton({
             ✓
           </span>
         ) : null}
-        <span>{row.name}</span>
+        {/* 名字必须带自己的类名：`.skills-row__name > span:first-child` 在带 ✓ 徽章时
+            命中的是徽章，单行省略会落错元素，长名字于是折成两行（行高 70px）。 */}
+        <span className="skills-row__label">{row.name}</span>
       </span>
       <span className="skills-row__ver">
         {row.hasUpdate && row.latestVersion ? (
@@ -112,7 +114,7 @@ export function SkillsCatalogList({
   const updateLabel = rows.filter((row) => row.hasUpdate).length;
 
   return (
-    <section className="console-col" aria-label="技能列表">
+    <section className="console-col skills-col skills-col--list" aria-label="技能列表">
       <div className="console-col__head">
         <SkillsTabBar activeTab={activeTab} updateCount={updateCount} onTabChange={onTabChange} />
       </div>
@@ -167,90 +169,111 @@ export function SkillsCatalogList({
         )}
       </div>
 
+      {/*
+        分页条在 296px 的列宽里必须分两段：区间统计一行、页码控件一行。
+        单行塞下「显示 1-24 / 共 356 + 5 个页码 + 上下页」时实测折成 3 行、
+        70px 高，且页码按钮被压到 26px、`console-spacer` 只剩 9px（形同虚设），
+        看起来像「控件挤在一起」而非一条分页栏。
+      */}
       {isMarket ? (
-        totalPages > 1 ? (
-          <div className="skills-pager">
+        <div className="skills-pager">
+          <span className="console-statline skills-pager__range">
+            {totalPages > 1 ? (
+              <>
+                显示 <b>{rangeStart}</b>-<b>{rangeEnd}</b> / 共 <b>{total}</b>
+              </>
+            ) : (
+              <>
+                共 <b>{total}</b> 个技能
+              </>
+            )}
+          </span>
+          {totalPages > 1 ? (
+            <div className="skills-pager__pages">
+              <button
+                type="button"
+                className="skills-pager__step"
+                aria-label="上一页"
+                title="上一页"
+                disabled={currentPage === 1}
+                onClick={() => onPageChange(currentPage - 1)}
+              >
+                ‹
+              </button>
+              {visiblePages.map((page, index) => (
+                <Fragment key={page}>
+                  {visiblePages[index - 1] !== undefined && page - visiblePages[index - 1]! > 1 ? (
+                    <span className="console-statline" aria-hidden="true">
+                      …
+                    </span>
+                  ) : null}
+                  <button
+                    type="button"
+                    className={`skills-pager__page${page === currentPage ? ' is-active' : ''}`}
+                    aria-label={`第 ${page} 页`}
+                    aria-current={page === currentPage ? 'page' : undefined}
+                    onClick={() => onPageChange(page)}
+                  >
+                    {page}
+                  </button>
+                </Fragment>
+              ))}
+              <button
+                type="button"
+                className="skills-pager__step"
+                aria-label="下一页"
+                title="下一页"
+                disabled={currentPage === totalPages}
+                onClick={() => onPageChange(currentPage + 1)}
+              >
+                ›
+              </button>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
+      {activeTab === 'local' ? (
+        <div className="skills-pager">
+          <div className="skills-pager__row">
             <span className="console-statline">
-              显示 <b>{rangeStart}</b>-<b>{rangeEnd}</b> / 共 <b>{total}</b>
+              工作区技能 <b>{rows.length}</b> 个
             </span>
             <span className="console-spacer" />
             <button
               type="button"
               className="console-btn console-btn--sm"
-              disabled={currentPage === 1}
-              onClick={() => onPageChange(currentPage - 1)}
+              disabled={busy}
+              onClick={onRescan}
             >
-              上一页
-            </button>
-            {visiblePages.map((page, index) => (
-              <Fragment key={page}>
-                {visiblePages[index - 1] !== undefined && page - visiblePages[index - 1]! > 1 ? (
-                  <span className="console-statline">…</span>
-                ) : null}
-                <button
-                  type="button"
-                  className={`skills-pager__page${page === currentPage ? ' is-active' : ''}`}
-                  onClick={() => onPageChange(page)}
-                >
-                  {page}
-                </button>
-              </Fragment>
-            ))}
-            <button
-              type="button"
-              className="console-btn console-btn--sm"
-              disabled={currentPage === totalPages}
-              onClick={() => onPageChange(currentPage + 1)}
-            >
-              下一页
+              重新扫描
             </button>
           </div>
-        ) : (
-          <div className="skills-pager">
-            <span className="console-statline">
-              共 <b>{total}</b> 个技能
-            </span>
-          </div>
-        )
-      ) : null}
-
-      {activeTab === 'local' ? (
-        <div className="skills-pager">
-          <span className="console-statline">
-            工作区技能 <b>{rows.length}</b> 个
-          </span>
-          <span className="console-spacer" />
-          <button
-            type="button"
-            className="console-btn console-btn--sm"
-            disabled={busy}
-            onClick={onRescan}
-          >
-            重新扫描
-          </button>
         </div>
       ) : null}
 
       {activeTab === 'installed' ? (
         <div className="skills-pager">
-          <span className={`console-statline${updateLabel > 0 ? ' console-statline--warn' : ''}`}>
-            已安装 <b>{rows.length}</b>
-            {updateLabel > 0 ? (
-              <>
-                {' '}
-                · 可更新 <b>{updateLabel}</b>
-              </>
-            ) : null}
-          </span>
-          <span className="console-spacer" />
-          <button
-            type="button"
-            className="console-btn console-btn--sm"
-            disabled={busy}
-            onClick={onCheckUpdates}
-          >
-            检查更新
-          </button>
+          <div className="skills-pager__row">
+            <span className={`console-statline${updateLabel > 0 ? ' console-statline--warn' : ''}`}>
+              已安装 <b>{rows.length}</b>
+              {updateLabel > 0 ? (
+                <>
+                  {' '}
+                  · 可更新 <b>{updateLabel}</b>
+                </>
+              ) : null}
+            </span>
+            <span className="console-spacer" />
+            <button
+              type="button"
+              className="console-btn console-btn--sm"
+              disabled={busy}
+              onClick={onCheckUpdates}
+            >
+              检查更新
+            </button>
+          </div>
         </div>
       ) : null}
     </section>

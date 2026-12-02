@@ -108,7 +108,7 @@ export function SkillsDetailPanel({
 
   if (!row) {
     return (
-      <section className="console-col" aria-label="技能详情">
+      <section className="console-col skills-col skills-col--detail" aria-label="技能详情">
         <div className="console-empty">从左侧选择技能即可在此查看详情并安装。</div>
       </section>
     );
@@ -119,7 +119,7 @@ export function SkillsDetailPanel({
   const changelog = detail?.changelog ?? '';
 
   return (
-    <section className="console-col" aria-label="技能详情">
+    <section className="console-col skills-col skills-col--detail" aria-label="技能详情">
       <div className="skills-detail__head">
         <div className="skills-detail__title-group">
           <h2 className="skills-detail__title">{detail?.name ?? row.name}</h2>
