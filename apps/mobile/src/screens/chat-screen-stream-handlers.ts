@@ -159,5 +159,38 @@ export function createChatScreenGuardedStreamHandlers<Message extends ChatScreen
         options.refreshSubagentNotices(options.requestSessionId);
       }
     },
+    onUserMessage: ({ messageId, text }) => {
+      if (!options.canApplyMutation()) {
+        return;
+      }
+
+      options.setMessages((prev) => {
+        // `messageId` 是 `message_v2` 主键：重连 / 重放会再次投递同一条，
+        // 精确 id 去重保证只成一条气泡。
+        if (prev.some((message) => message.id === messageId)) {
+          return prev;
+        }
+
+        // `role` 用 `as const` 收窄成字面量 `'user'`，避免对泛型参数做不安全断言
+        // （泛型 `Message` 可能比约束更窄，`as Message` 会被 TS 判为无效转换）。
+        // 返回值经 `Message[]` 标注：泛型的额外字段由调用方保证，这里只负责
+        // `ChatScreenStreamMessage` 约束内的三个必填字段。
+        const userMessage = { id: messageId, role: 'user' as const, content: text };
+
+        // 必须插在**助手占位气泡之前**：这条消息是在当前回合中途插进来的，
+        // 用户先说话、助手再回应。追加到末尾会让提问排在它引发的回复下面。
+        const assistantIndex = prev.findIndex((message) => message.id === options.assistantId);
+        if (assistantIndex === -1) {
+          return [...prev, userMessage] as Message[];
+        }
+
+        return [
+          ...prev.slice(0, assistantIndex),
+          userMessage,
+          ...prev.slice(assistantIndex),
+        ] as Message[];
+      });
+      options.scheduleScrollToBottom();
+    },
   };
 }

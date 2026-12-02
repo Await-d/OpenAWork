@@ -75,6 +75,8 @@ export default function NewSessionScreen() {
           draft: '',
           created_at: Date.now(),
           updated_at: Date.now(),
+          // 新建会话必然空闲：网关在起流时才写 running。
+          state_status: 'idle',
         });
         router.replace(`/chat/${session.id}`);
       }

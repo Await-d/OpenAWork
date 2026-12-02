@@ -1,3 +1,4 @@
+import { parseServerTimestamp } from '@openAwork/shared';
 import { useState, useEffect, useCallback } from 'react';
 import { createSessionsClient, HttpError } from '@openAwork/web-client';
 import {
@@ -13,7 +14,11 @@ import {
 import { router } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { useAuthStore } from '../src/store/auth';
-import { listSessions, upsertSession } from '../src/db/session-store';
+import {
+  listSessions,
+  normalizeLocalSessionStateStatus,
+  upsertSession,
+} from '../src/db/session-store';
 import type { LocalSession } from '../src/db/session-store';
 import { Screen } from '../src/components/Screen';
 import {
@@ -30,13 +35,19 @@ import { colors } from '../src/theme/colors';
 import { radii } from '../src/theme/radii';
 import { textPresets } from '../src/theme/typography';
 
-type FilterKey = 'active' | 'draft' | 'synced' | 'pinned';
+/**
+ * 可筛选的维度。
+ *
+ * 只保留**有真实数据来源**的两项：`state_status`（运行态）与 `draft`（草稿）。
+ * 原本还有「已同步」「置顶」，但 `LocalSession` 既没有 pinned 字段、也没有「同步标记」
+ * （所有本地会话都来自网关同步，该条件恒真）——留着它们只会得到两个点了没反应的按钮。
+ * 等那两项有了数据来源再加回来。
+ */
+type FilterKey = 'active' | 'draft';
 
 const FILTERS: Array<{ key: FilterKey; label: string; tone: ChipTone }> = [
   { key: 'active', label: '进行中', tone: 'accent' },
   { key: 'draft', label: '草稿', tone: 'contrast' },
-  { key: 'synced', label: '已同步', tone: 'aux' },
-  { key: 'pinned', label: '置顶', tone: 'default' },
 ];
 
 /** S3: 会话列表 */
@@ -46,7 +57,10 @@ export default function SessionsScreen() {
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [search, setSearch] = useState('');
-  const [activeFilter, setActiveFilter] = useState<FilterKey | null>('active');
+  // 默认**不筛选**：旧实现默认高亮「进行中」却不真的过滤，所以看到全部；
+  // 一旦把过滤接上，默认值仍为 'active' 会让进页面只看得到正在跑的会话（通常 0~1 条），
+  // 变成「会话不见了」的体验倒退。筛选必须由用户主动点。
+  const [activeFilter, setActiveFilter] = useState<FilterKey | null>(null);
 
   const fetchSessions = useCallback(async () => {
     const local = await listSessions();
@@ -65,6 +79,7 @@ export default function SessionsScreen() {
         id: string;
         title: string | null;
         created_at: string;
+        state_status?: string;
         updated_at: string;
       }> = [];
       try {
@@ -83,12 +98,18 @@ export default function SessionsScreen() {
       await Promise.all(
         remote.map((s) =>
           upsertSession({
-            id: s.id,
-            title: s.title,
-            messages_json: '[]',
+            // 列表摘要只含标题 / 时间 / 状态，不含草稿与消息体。`upsertSession` 在冲突时
+            // **不会**覆盖那两列，所以这里的占位值只对「首次插入」生效（见其文档）。
             draft: '',
-            created_at: new Date(s.created_at).getTime(),
-            updated_at: new Date(s.updated_at).getTime(),
+            id: s.id,
+            messages_json: '[]',
+            // 网关投影带时区（`strftime('%Y-%m-%dT%H:%M:%SZ')`），而本地列是 INTEGER。
+            // `new Date(iso)` 在 RN 里能解析 ISO，但对无时区字符串同样会按本地时区解释，
+            // 因此统一走共享的 `parseServerTimestamp`（四种入参都正确）。
+            created_at: parseServerTimestamp(s.created_at) ?? Date.now(),
+            updated_at: parseServerTimestamp(s.updated_at) ?? Date.now(),
+            state_status: normalizeLocalSessionStateStatus(s.state_status),
+            title: s.title,
           }),
         ),
       );
@@ -131,10 +152,21 @@ export default function SessionsScreen() {
   }
 
   const filteredSessions = sessions.filter((s) => {
+    // 搜索优先且**忽略筛选**：搜索态还套着 Chip 会让「明明有这条却搜不到」。
+    // 与 Web 侧栏「搜索态关闭时间窗口」同一取舍。
     if (search.trim()) {
       const q = search.trim().toLowerCase();
       return (s.title ?? '').toLowerCase().includes(q);
     }
+    if (activeFilter === 'active') {
+      // 与 Web 侧栏同口径：等审批（paused）也算「进行中」——它既不空闲、
+      // 也需要用户注意，只数 running 会让「卡在等我处理」在这个筛选里隐形。
+      return s.state_status === 'running' || s.state_status === 'paused';
+    }
+    if (activeFilter === 'draft') {
+      return s.draft.length > 0;
+    }
+    // 未选中任何 Chip ⇒ 不过滤。
     return true;
   });
 
@@ -220,7 +252,22 @@ export default function SessionsScreen() {
         renderItem={({ item, index }) => {
           const isFirst = index === 0;
           const initial = getInitial(item.title);
-          const statusTone = isFirst ? 'running' : item.draft ? 'draft' : null;
+          /**
+           * 状态徐标必须读**真实运行态**。
+           *
+           * 旧实现是 `isFirst ? 'running' : ...`——把「列表第一条」冒充成「运行中」，
+           * 而列表按 `updated_at DESC` 排序，于是刚聊过但已经停下的会话永远显示
+           * 「运行中」，真正在跑的（排在后面）反而什么都不显示。
+           */
+          const badge =
+            item.state_status === 'running'
+              ? ({ tone: 'running', label: undefined } as const)
+              : item.state_status === 'paused'
+                ? // 等审批 / 等回答：复用 warning 色，但去掉默认的「警告」字面量。
+                  ({ tone: 'warning', label: '等待处理' } as const)
+                : item.draft
+                  ? ({ tone: 'draft', label: undefined } as const)
+                  : null;
           return (
             <TouchableOpacity
               style={[styles.sessionCard, isFirst && styles.sessionCardActive]}
@@ -243,7 +290,7 @@ export default function SessionsScreen() {
                 </Text>
               </View>
 
-              {statusTone ? <StatusBadge tone={statusTone} /> : null}
+              {badge ? <StatusBadge tone={badge.tone} label={badge.label} /> : null}
               <Ionicons name="chevron-forward" size={16} color={colors.textSubtle} />
             </TouchableOpacity>
           );

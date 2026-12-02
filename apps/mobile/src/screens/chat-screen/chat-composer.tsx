@@ -5,7 +5,17 @@ import { MobileAttachmentBar } from '../../components/MobileAttachmentBar';
 import type { MobileAttachmentItem } from '../../components/MobileAttachmentBar';
 import { MOBILE_PROMPT_TEMPLATES } from '../chat-message-actions';
 import { colors } from '../../theme/colors';
+import type { QueuedComposerMessage } from './composer-queue';
+import { ComposerQueueList } from './composer-queue-ui';
 import { styles } from './styles';
+
+/**
+ * 流式期间的按钮行（排队 + 停止并排）。
+ *
+ * 写成模块级常量而不是内联对象：内联对象每次渲染都是新引用，`TouchableOpacity` 的
+ * style 数组会被判为变化，白白多一轮 diff；也避免为两个按钮去改共享的 `styles.ts`。
+ */
+const queueActionRowStyle = { alignItems: 'center', flexDirection: 'row', gap: 6 } as const;
 
 interface ChatComposerProps {
   applyPromptTemplate: (templatePrompt: string) => void;
@@ -21,6 +31,21 @@ interface ChatComposerProps {
   setAttachments: Dispatch<SetStateAction<MobileAttachmentItem[]>>;
   setInput: Dispatch<SetStateAction<string>>;
   setShowVoice: Dispatch<SetStateAction<boolean>>;
+  /**
+   * 运行中按「发送」的落点：把当前输入排进待发队列（而不是硬发被网关拒掉）。
+   * 只在 `sending` 时暴露，空闲时发送仍走 `handleSend`。
+   */
+  handleQueueMessage: () => void;
+  /** 待发条目（FIFO）。空数组时队列条不渲染。 */
+  queuedMessages: QueuedComposerMessage[];
+  /**
+   * 此刻按「发送」应该排队而不是真发（本端在跑 / 服务端在等审批）。
+   * 它比 `sending` 更宽：会话 `paused`（等审批、等回答）时 `sending` 已经是 false，
+   * 但此刻发新消息必被网关拒成 SESSION_PENDING_INTERACTION。
+   */
+  queueInsteadOfSend: boolean;
+  /** 撤回某一条待发消息。 */
+  removeQueuedMessage: (itemId: string) => void;
 }
 
 export function ChatComposer({
@@ -37,6 +62,10 @@ export function ChatComposer({
   setAttachments,
   setInput,
   setShowVoice,
+  handleQueueMessage,
+  queuedMessages,
+  removeQueuedMessage,
+  queueInsteadOfSend,
 }: ChatComposerProps) {
   return (
     <View style={[styles.composerCard, { marginBottom: composerBottomInset }]}>
@@ -47,6 +76,8 @@ export function ChatComposer({
         />
       )}
 
+      <ComposerQueueList items={queuedMessages} onRemove={removeQueuedMessage} />
+
       <View style={styles.inputRow}>
         <TouchableOpacity style={styles.iconBtn} onPress={handleAddAttachment}>
           <Ionicons name="attach-outline" size={18} color={colors.textMuted} />
@@ -54,6 +85,8 @@ export function ChatComposer({
         <TouchableOpacity style={styles.iconBtn} onPress={() => setShowVoice(true)}>
           <Ionicons name="mic-outline" size={18} color={colors.textMuted} />
         </TouchableOpacity>
+        {/* 流式期间输入框必须仍可编辑：不能输入就没法「边跑边把下一句排上」，
+            而这是本功能唯一的使用姿势。图片生成仍然锁住（它不是对话轮次）。 */}
         <TextInput
           style={styles.input}
           value={input}
@@ -61,15 +94,34 @@ export function ChatComposer({
           placeholder={imageGenerationMode ? '描述你想生成或编辑的图片…' : '补充要求，或继续输入'}
           placeholderTextColor={colors.textSubtle}
           multiline
-          editable={!sending && !imageGenerationBusy}
+          editable={!imageGenerationBusy}
         />
-        {sending ? (
-          <TouchableOpacity
-            style={[styles.sendBtn, { backgroundColor: colors.complement }]}
-            onPress={handleStop}
-          >
-            <Ionicons name="stop" size={16} color={colors.white} />
-          </TouchableOpacity>
+        {sending || queueInsteadOfSend ? (
+          <View style={queueActionRowStyle}>
+            <TouchableOpacity
+              accessibilityLabel="加入待发队列"
+              accessibilityRole="button"
+              disabled={!input.trim() || imageGenerationBusy}
+              onPress={handleQueueMessage}
+              style={[
+                styles.sendBtn,
+                !input.trim() || imageGenerationBusy ? styles.sendBtnDisabled : undefined,
+              ]}
+            >
+              <Ionicons name="time-outline" size={16} color={colors.white} />
+            </TouchableOpacity>
+            {/* 等审批（paused）时没有流可停，只给排队按钮——多一个 Stop 会让人以为还能中断。 */}
+            {sending ? (
+              <TouchableOpacity
+                accessibilityLabel="停止本轮运行"
+                accessibilityRole="button"
+                style={[styles.sendBtn, { backgroundColor: colors.complement }]}
+                onPress={handleStop}
+              >
+                <Ionicons name="stop" size={16} color={colors.white} />
+              </TouchableOpacity>
+            ) : null}
+          </View>
         ) : (
           <TouchableOpacity
             onPress={handleSend}
