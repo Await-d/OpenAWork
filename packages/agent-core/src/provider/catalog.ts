@@ -649,6 +649,11 @@ export const PROVIDER_CATALOG: readonly ProviderCatalogEntry[] = [
         //    都是默认智能体，openclaw/<agentId> 选指定智能体。要固定 OpenClaw 侧的
         //    后端模型，用 provider 的 requestOverrides.headers 下发
         //    x-openclaw-model: <provider/model>。
+        // 3. 不要给本平台下发 tool_choice: "required"（OpenAWork 目前从不发，
+        //    见 stream-runner / run-upstream-generate 的 LLMRequest 构造）。OpenClaw
+        //    把 required 实现成硬约束：agent 若不调客户端工具就直接回
+        //    502 {"message":"tool_choice=required was not satisfied by the agent
+        //    response"}，而 agent 是否调用并不确定，表现为随机失败。
         label: 'OpenClaw Gateway',
         baseUrl: 'http://127.0.0.1:18789/v1',
         protocol: 'chat_completions',

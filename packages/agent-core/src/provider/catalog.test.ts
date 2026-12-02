@@ -315,9 +315,10 @@ describe('openclaw 平台（OpenClaw Gateway 的 OpenAI 兼容端点）', () => 
     const entry = getCatalogEntry('openclaw')!;
     const enabledModels = entry.defaultModels.filter((model) => model.enabled);
     expect(enabledModels.map((model) => model.id)).toEqual(['openclaw/default']);
-    // 智能体目标同样支持工具调用与图片输入（OpenClaw 的 OpenAI 兼容层两者都实现）。
+    // 工具调用已实测通过（tool_calls + role:"tool" 回填）。图片输入实测会被
+    // OpenClaw 的 agent 层静默丢弃，因此按不支持声明。
     expect(enabledModels[0]?.supportsTools).toBe(true);
-    expect(enabledModels[0]?.supportsVision).toBe(true);
+    expect(enabledModels[0]?.supportsVision).toBe(false);
   });
 
   it('内置预设默认关闭，且 baseUrl 与 apiKeyEnv 由 catalog 派生', () => {

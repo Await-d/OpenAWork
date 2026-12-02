@@ -874,7 +874,10 @@ export const CATALOG_DEFAULT_MODELS: Record<CatalogProviderType, AIModelConfig[]
       description:
         'OpenClaw Gateway 的默认智能体。真实后端模型由 OpenClaw 侧配置决定，可用 x-openclaw-model 请求头覆盖。',
       supportsTools: true,
-      supportsVision: true,
+      // 实测（2026-12，OpenClaw 2026.11.13）：带 image_url 的请求返回 200，但模型
+      // 回复「没看到图片」——图片被 agent 层静默丢弃。这是最坏的失败形态（用户以为
+      // 发出去了），因此先按不支持声明，等 OpenClaw 侧能证明透传后再打开。
+      supportsVision: false,
       supportsThinking: false,
     },
   ],
