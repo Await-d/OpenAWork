@@ -231,6 +231,10 @@ export default [
   {
     ignores: [
       '**/dist/**',
+      // 构建备份目录（`dist.previous-*` / `dist.failed-*`，由 native-gateway 更新脚本
+      // 生成的原子切换回滚点）。它们是本地产物、已被 .gitignore 忽略，但目录名不是
+      // 字面量 `dist`，只写 `**/dist/**` 会让整包 lint 在残留备份上直接报错。
+      '**/dist.*/**',
       '**/node_modules/**',
       '**/.expo/**',
       '**/src-tauri/**',

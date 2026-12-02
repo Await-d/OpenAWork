@@ -63,9 +63,18 @@ native_build() {
   )
 }
 
+# 前端构建源可以是仓库内的 apps/web/dist，也可以是暂存构建目录里的同名产物。
+#
+# **发布目标是「仓库里的 apps/web/dist」（或 OPENAWORK_WEB_DIST），绝不能把 target
+# 兜底成 source**：update.sh 传进来的是暂存目录的产物，一旦 target 跟着变成暂存路径，
+# `frontend.mjs prepare` 会命中「同源」分支返回空串 → 发布被跳过 → 网关换成新版而前端
+# 还是旧版，新前端随后随暂存目录一起被删掉。默认配置（未设 OPENAWORK_WEB_DIST）正是
+# 这条路径，所以兜底必须固定指向仓库内的 dist。
 native_prepare_frontend() {
+  local web_source="${1:-${NATIVE_GATEWAY_REPO}/apps/web/dist}"
+  local web_target="${OPENAWORK_WEB_DIST:-${NATIVE_GATEWAY_REPO}/apps/web/dist}"
   NATIVE_GATEWAY_FRONTEND_STAGE="$(node "${NATIVE_GATEWAY_SCRIPT_DIR}/frontend.mjs" prepare \
-    "${NATIVE_GATEWAY_REPO}/apps/web/dist" "${OPENAWORK_WEB_DIST:-${NATIVE_GATEWAY_REPO}/apps/web/dist}")"
+    "${web_source}" "${web_target}")"
 }
 
 native_cleanup_frontend() {
@@ -76,8 +85,12 @@ native_cleanup_frontend() {
 
 native_publish_frontend() {
   [ -n "${NATIVE_GATEWAY_FRONTEND_STAGE:-}" ] || return 0
+  # OPENAWORK_WEB_DIST 未设置时与构建源同源，此时 prepare 返回空串、上面已提前返回；
+  # 这里再兜一层默认值，避免 set -u 下引用未定义变量直接崩掉发布流程。
   node "${NATIVE_GATEWAY_SCRIPT_DIR}/frontend.mjs" publish \
-    "${NATIVE_GATEWAY_REPO}/apps/web/dist" "$OPENAWORK_WEB_DIST" "$NATIVE_GATEWAY_FRONTEND_STAGE"
+    "${NATIVE_GATEWAY_REPO}/apps/web/dist" \
+    "${OPENAWORK_WEB_DIST:-${NATIVE_GATEWAY_REPO}/apps/web/dist}" \
+    "$NATIVE_GATEWAY_FRONTEND_STAGE"
   NATIVE_GATEWAY_FRONTEND_STAGE=''
 }
 
@@ -132,13 +145,97 @@ try {
 JS
 }
 
+# 健康检查预算按库体积放大，**不要把它「简化」回固定 300 次**。
+#
+# 网关在 listen 之前会先跑启动期库维护（单 scope 行数截断 + 阈值化 VACUUM，见
+# services/agent-gateway/src/infra/db-maintenance.ts），VACUUM 要逐页重写整库，
+# 期间端口根本不绑定。2026-12-01 本机实测：18 GB 的库 VACUUM 用了 203.7 秒 ——
+# 固定 300s 只剩约 96s 余量，25–30 GB 的库必然超时。而超时的代价很坏：update.sh
+# 判定「启动失败」并回滚构建产物（服务其实还在正常工作），运维只看到一次没有任何
+# 解释的回滚。因此每 GiB 给 30s（≈实测 11s/GiB 的 6 倍，宽松但有界），下限 300s
+# （小库行为与过去完全一致），上限 3600s（库体积异常时不能让健康检查挂到天荒地老）。
+NATIVE_GIB_BYTES=1073741824
+NATIVE_HEALTH_MIN_ATTEMPTS=300
+NATIVE_HEALTH_MAX_ATTEMPTS=3600
+NATIVE_HEALTH_SECONDS_PER_GIB=30
+
+# 库路径的解析顺序与网关逐条对应（services/agent-gateway/src/infra/storage-paths.ts）：
+# OPENAWORK_DATABASE_PATH > 遗留 DATABASE_URL（历史名，语义是 SQLite 路径，不是
+# Postgres 连接串）> 数据目录下的 openAwork.db。调用方（update/install/gateway.sh）
+# 都先跑 native_load_env，因此这三个变量在这里已就绪；仍按 set -u 安全写法取值。
+native_database_path() {
+  local data_dir="${OPENAWORK_DATA_DIR:-}"
+  if [ -n "${OPENAWORK_DATABASE_PATH:-}" ]; then
+    printf '%s' "$OPENAWORK_DATABASE_PATH"
+  elif [ -n "${DATABASE_URL:-}" ]; then
+    printf '%s' "$DATABASE_URL"
+  elif [ -n "$data_dir" ]; then
+    printf '%s/openAwork.db' "${data_dir%/}"
+  fi
+}
+
+# 打印库体积（GiB，**向上取整**）。主库不存在或大小读不出来时打印 0，调用方据此
+# 回落到最小预算 —— 库缺失绝不能让健康检查提前失败或无限等待。
+# 主库 + -wal + -shm 一起算：WAL 很大说明还有大量页待回写，VACUUM 只会更慢。
+native_database_size_gib() {
+  local db_path suffix path size total=0 gib
+  db_path="$(native_database_path)"
+  if [ -z "$db_path" ] || [ ! -f "$db_path" ]; then
+    printf '0'
+    return 0
+  fi
+  for suffix in '' '-wal' '-shm'; do
+    path="${db_path}${suffix}"
+    [ -f "$path" ] || continue
+    size="$(stat -c %s -- "$path" 2>/dev/null || true)"
+    case "$size" in
+      '' | *[!0-9]*) continue ;;
+    esac
+    total=$((total + size))
+  done
+  # 向上取整：18.03 GiB → 19 → 570s，不让「差一点点」又落回下限附近。
+  gib=$(((total + NATIVE_GIB_BYTES - 1) / NATIVE_GIB_BYTES))
+  printf '%s' "$gib"
+}
+
+# 纯策略：GiB（$1，向上取整后的整数）→ 健康检查次数（1s 一次）。
+# max(300, GiB × 30)，封顶 3600。
+native_health_attempts() {
+  local gib="${1:-0}" attempts
+  case "$gib" in
+    '' | *[!0-9]*) gib=0 ;;
+  esac
+  attempts=$((gib * NATIVE_HEALTH_SECONDS_PER_GIB))
+  if [ "$attempts" -lt "$NATIVE_HEALTH_MIN_ATTEMPTS" ]; then
+    attempts="$NATIVE_HEALTH_MIN_ATTEMPTS"
+  fi
+  if [ "$attempts" -gt "$NATIVE_HEALTH_MAX_ATTEMPTS" ]; then
+    attempts="$NATIVE_HEALTH_MAX_ATTEMPTS"
+  fi
+  printf '%s' "$attempts"
+}
+
 native_health() {
   local attempt url="http://127.0.0.1:${GATEWAY_PORT:-8000}/health"
-  for ((attempt = 0; attempt < 60; attempt++)); do
+  local db_gib attempts hint_at
+  db_gib="$(native_database_size_gib)"
+  attempts="$(native_health_attempts "$db_gib")"
+  # 提示点按预算等比缩放（1/5）：预算 300s 时仍是原来的 60s，570s 时是 114s。
+  hint_at=$((attempts / 5))
+  if [ "$db_gib" -gt 0 ]; then
+    native_log "健康检查预算 ${attempts}s（库 ${db_gib} GiB，启动期可能跑 VACUUM）"
+  else
+    native_log "健康检查预算 ${attempts}s（未读到库大小，按最小预算）"
+  fi
+  for ((attempt = 0; attempt < attempts; attempt++)); do
     if systemctl --user is-active --quiet "$NATIVE_GATEWAY_SERVICE_NAME" &&
       curl --fail --silent --max-time 2 "$url" >/dev/null; then
       native_log "健康检查通过：${url}"
       return 0
+    fi
+    # 预算的 1/5 处还没起来，明确告诉用户「可能正在瘦身」而不是让人干等。
+    if [ "$attempt" -eq "$hint_at" ]; then
+      native_log '启动较慢：可能正在执行启动期库维护（VACUUM），继续等待…'
     fi
     sleep 1
   done

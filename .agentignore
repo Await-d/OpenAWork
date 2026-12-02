@@ -2,7 +2,12 @@
 #
 # 语义：`.gitignore` 只表达「不进版本库」，不承担访问控制；本文件是**显式 agent 策略**，
 # 命中后 read / write / edit / multi_edit / patch / 删除 / 重命名 全部拒绝（与内置敏感
-# 模式同权），搜索与文件树同样不展示。详见 packages/agent-core/src/filesystem/ignore.ts。
+# 模式同权），全文搜索与 `@` 提及同样不展示。
+#
+# **文件树不受本文件约束**：`GET /workspace/tree` 的剪枝集合只有 `node_modules`
+# （`WORKSPACE_TREE_IGNORED_DIRS`），所以 `/deploy/` 在侧边栏树里仍然可见、可展开——
+# 但点开其中文件会被读写守卫拒绝。可见性与访问控制是两件事，不要指望用本文件
+# 「藏起」某个目录。
 #
 # 注意：不要把 `.openAwork/` 整目录写进这里——工具落盘产物
 # （`.openAwork/tool-output/bash_*.txt`）依赖内置豁免才能被 read_tool_output 读回，
