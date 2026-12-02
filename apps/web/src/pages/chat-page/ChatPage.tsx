@@ -989,6 +989,10 @@ export default function ChatPage() {
       display: 'flex',
       flexDirection: 'row' as const,
       overflow: 'hidden',
+      // 右面板在窄视口退化成 `position: absolute`（见 ChatRightPanel 的
+      // presentation），它需要这一层作为定位上下文。桌面形态不受影响：
+      // 只在存在 absolute 子元素时才有意义，而 docked 分支不产生任何定位。
+      position: 'relative' as const,
     }),
     [],
   );
@@ -3895,6 +3899,12 @@ export default function ChatPage() {
           「审查 / 代码 / 预览 / Context」标签式侧面板。 */}
         {!isFusionLayout ? (
           <ChatRightPanel
+            // 经典布局此前完全没有视口门控：`width: clamp(300px,30vw,380px)` +
+            // `flexShrink: 0` 在 375px 上（叠加 56px 侧栏）会把对话区压到几十像素。
+            // 档位与融合布局的 `resolveFusionSidePanelPresentation` 同源：
+            // ≤767 全屏、768–1179 浮层、≥1180 停靠。
+            presentation={isMobileViewport ? 'fullscreen' : isNarrowViewport ? 'overlay' : 'docked'}
+            onRequestClose={() => setRightOpen(false)}
             rightOpen={rightOpen && !(editorMode && editorFullScreen)}
             rightTab={rightTab}
             setRightTab={setRightTab}

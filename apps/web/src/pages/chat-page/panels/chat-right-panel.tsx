@@ -258,7 +258,26 @@ export interface ChatRightPanelProps {
    * before we try to scroll to it.
    */
   ensureMessageVisible?: (messageId: string) => Promise<void> | void;
+  /**
+   * 呈现形态。缺省 `'docked'` —— 不传时行为与引入该 prop 之前逐字一致（零回归）。
+   *
+   * - `docked`     ：静态 flex 项，占位挤压（≥1180，桌面唯一形态）
+   * - `overlay`    ：`position: absolute` 浮层，覆盖在对话区右侧、不挤压（768–1179）
+   * - `fullscreen` ：`position: fixed; inset: 0` 全屏覆盖（≤767）
+   *
+   * 为什么必须有：`width: clamp(300px, 30vw, 380px)` 配 `flexShrink: 0` 在 375px
+   * 屏幕上（叠加 56px 侧栏）会把对话区压到几十像素，而父级 `overflow: hidden`
+   * 让页面不产生横向滚动条——内容被压扁而不是可滚动。
+   */
+  presentation?: ChatRightPanelPresentation;
+  /**
+   * 关闭面板。**浮层 / 全屏形态必需**——这两种形态会覆盖对话区（全屏连顶栏
+   * 的开关按钮一起盖住），没有面板内入口用户就出不去了。docked 形态可省略。
+   */
+  onRequestClose?: () => void;
 }
+
+export type ChatRightPanelPresentation = 'docked' | 'overlay' | 'fullscreen';
 
 /**
  * 右面板批量操作（终止 / 清理）的统一包装：置 batchBusy → try → finally 清 batchBusy
@@ -334,13 +353,47 @@ export function ChatRightPanel(props: ChatRightPanelProps) {
   } = props;
 
   const [selectedDagNodeId, setSelectedDagNodeId] = useState<string | null>(null);
-  const rightPanelWidth = rightOpen
-    ? rightTab === 'agent'
-      ? 'clamp(360px, 40vw, 520px)'
-      : 'clamp(300px, 30vw, 380px)'
-    : 0;
-  const rightPanelMaxWidth = rightOpen ? 'calc(100vw - 88px)' : 0;
+  const presentation = props.presentation ?? 'docked';
+  const isFloatingPresentation = presentation !== 'docked';
+  const rightPanelWidth = !rightOpen
+    ? 0
+    : presentation === 'fullscreen'
+      ? '100%'
+      : presentation === 'overlay'
+        ? 'min(520px, 88%)'
+        : rightTab === 'agent'
+          ? 'clamp(360px, 40vw, 520px)'
+          : 'clamp(300px, 30vw, 380px)';
+  // 浮层不再依赖 `calc(100vw - 88px)`：那个 88px 是按「桌面 56px 侧栏 + 32px 余量」
+  // 推出来的，在手机上会让面板宽到把对话区挤成几十像素。
+  const rightPanelMaxWidth = !rightOpen
+    ? 0
+    : isFloatingPresentation
+      ? '100%'
+      : 'calc(100vw - 88px)';
   const activeRightTabMeta = RIGHT_PANEL_TAB_META[rightTab ?? 'overview'];
+  /**
+   * 浮层 / 全屏形态的 Esc 关闭。
+   *
+   * 与侧栏抽屉同一取舍：监听挂 `window` 而不是面板根节点——面板根是普通 `div`，
+   * 焦点不在内部时按键传不进来。
+   */
+  // 提到 effect 外部：deps 数组的作用域在回调之外，闭包内的局部变量写不进去
+  // （写进去就是 TS2304）。
+  const requestClosePanel = props.onRequestClose;
+  useEffect(() => {
+    if (!isFloatingPresentation || !rightOpen || !requestClosePanel) {
+      return;
+    }
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        requestClosePanel();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isFloatingPresentation, rightOpen, requestClosePanel]);
+
   const [focusedUpstreamGroupKey, setFocusedUpstreamGroupKey] = useState<string | null>(null);
   const focusedRequestId = focusedUpstreamGroupKey?.startsWith('request:')
     ? focusedUpstreamGroupKey.slice('request:'.length)
@@ -372,16 +425,36 @@ export function ChatRightPanel(props: ChatRightPanelProps) {
     <div
       aria-hidden={!rightOpen}
       data-testid="chat-right-panel-shell"
+      data-presentation={presentation}
       style={{
         width: rightPanelWidth,
         maxWidth: rightPanelMaxWidth,
-        flexShrink: 0,
+        flexShrink: isFloatingPresentation ? undefined : 0,
         overflow: 'hidden',
         borderLeft: rightOpen ? '1px solid var(--border-default)' : 'none',
-        transition: 'width 200ms ease',
+        transition: isFloatingPresentation ? undefined : 'width 200ms ease',
         display: 'flex',
         flexDirection: 'column',
         alignSelf: 'stretch',
+        // docked 分支与引入 presentation 之前逐字一致：无任何定位属性。
+        ...(isFloatingPresentation && rightOpen
+          ? presentation === 'fullscreen'
+            ? {
+                position: 'fixed' as const,
+                inset: 0,
+                zIndex: 70,
+                background: 'var(--bg-overlay)',
+              }
+            : {
+                position: 'absolute' as const,
+                top: 0,
+                right: 0,
+                bottom: 0,
+                zIndex: 30,
+                background: 'var(--bg-overlay)',
+                boxShadow: 'var(--shadow-lg)',
+              }
+          : {}),
       }}
     >
       {rightOpen ? (
@@ -459,6 +532,47 @@ export function ChatRightPanel(props: ChatRightPanelProps) {
                 );
               })}
             </div>
+
+            {/* 浮层 / 全屏形态的关闭入口：全屏会盖住顶栏的开关按钮，
+                没有面板内按钮用户无法退出。docked 形态不渲染——顶栏 toggle 常驻。 */}
+            {isFloatingPresentation && props.onRequestClose ? (
+              <button
+                type="button"
+                onClick={props.onRequestClose}
+                title="关闭面板"
+                aria-label="关闭面板"
+                data-touch-target="sm"
+                style={{
+                  marginTop: 'auto',
+                  display: 'flex',
+                  width: 32,
+                  height: 32,
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  flexShrink: 0,
+                  borderRadius: 6,
+                  border: 'none',
+                  background: 'transparent',
+                  color: 'var(--fg-muted)',
+                  cursor: 'pointer',
+                }}
+              >
+                <svg
+                  aria-hidden="true"
+                  width="14"
+                  height="14"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                >
+                  <line x1="18" y1="6" x2="6" y2="18" />
+                  <line x1="6" y1="6" x2="18" y2="18" />
+                </svg>
+              </button>
+            ) : null}
           </div>
 
           {/* ─── Panel content ─── */}
