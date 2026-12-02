@@ -16,6 +16,11 @@
  *     file-path-list-preview.tsx     → .grep-hits-*, .grep-counts-*,
  *                                       .path-list-*
  *   - parameter-list-preview.tsx     → .param-list-*
+ *   - permission-detail-preview.tsx  → .tool-call-permission-*
+ *
+ * 注：`workspace_review_diff` **不在这里**——它的输出形状（`{ path, filePath, diff }`）
+ * 被 shared-ui 的 `resolveDiffView` 识别，走 `block-tool-call.tsx` 的文件头 +
+ * `UnifiedCodeDiff` 分支，样式在 `shared.css` / `chat-message.css` 里。
  *
  * Also includes the `.tool-call-inline-empty` placeholder reused by
  * many of the above when their data set is empty.
@@ -2362,29 +2367,13 @@
   line-height: 1;
 }
 
-.result-row-avatar[data-tone='0'] {
-  background: color-mix(in oklch, var(--accent) 78%, var(--bg-elevated));
-}
-
-.result-row-avatar[data-tone='1'] {
-  background: color-mix(in oklch, var(--aux) 78%, var(--bg-elevated));
-}
-
-.result-row-avatar[data-tone='2'] {
-  background: color-mix(in oklch, var(--success) 78%, var(--bg-elevated));
-}
-
-.result-row-avatar[data-tone='3'] {
-  background: color-mix(in oklch, var(--contrast) 78%, var(--bg-elevated));
-}
-
-.result-row-avatar[data-tone='4'] {
-  background: color-mix(in oklch, var(--complement) 78%, var(--bg-elevated));
-}
-
-.result-row-avatar[data-tone='5'] {
-  background: color-mix(in oklch, var(--accent) 50%, var(--contrast) 50%);
-}
+/* **6 档色板不在这里定义**，见 `shared.css` 的「首字母色块色板」。
+ *
+ * 这里曾经有一份与 webfetch 卡逐字相同的色板（tone 2 绿 / 3 琥珀 / 4 珊瑚），
+ * 而「把语义色从装饰里抽走」那次只改了另外两处、漏了这一处——因为本文件加载在
+ * `shared.css` 之后，残留的旧定义还会**覆盖**新定义，等于管理类结果卡的修复完全
+ * 没生效。合并到一处就是为了不再出现这种「改了但没生效」。
+ */
 
 .result-row-main {
   flex: 1;
@@ -2427,11 +2416,29 @@
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 10px;
+  /* 行距收紧到 3px、列距保持 10px：换行时两行元信息不该被读成两段独立说明。 */
+  gap: 3px 10px;
   margin-top: 1px;
   font-size: 10px;
   color: var(--fg-subtle);
   font-variant-numeric: tabular-nums;
+}
+
+/*
+ * 元信息之间必须有**可见**分隔符。
+ *
+ * 这里的每一项都是「键: 值」（type: string、head: /home/…）。只靠 10px 空白区分
+ * 时，整串会被读成一句话——「type: string  head: /home/…」读起来像在描述同一个
+ * 属性，而它其实是两项互不相干的信息。
+ *
+ * 分隔符放 ::before 而不是 ::after：flex-wrap 换行时，行首的 · 读作「续上一条」，
+ * 而行尾悬空的分隔符会让人以为还有内容没渲染出来。
+ */
+.result-row-meta > span:not(:first-child)::before {
+  content: '·';
+  margin-right: 10px; /* 与 gap 同值，使「A · B」左右等距。 */
+  /* 不再叠 opacity：分隔符已经继承 --fg-subtle（本身就是弱色），再淡一次会
+     淡到看不见，等于白加。它只需要弱于内容，不需要弱于自己。 */
 }
 
 .result-row-trailing {
@@ -2578,6 +2585,13 @@
   font-size: 10.5px;
   line-height: 1.5;
   color: var(--fg-subtle);
+}
+
+/* 分页进度（还有多少条没显示）：比 hint 稍亮一档，因为「这不是全部」值得被看见。 */
+.session-read-pagination {
+  font-size: 10.5px;
+  line-height: 1.5;
+  color: var(--fg-muted);
 }
 
 .session-read-log {
@@ -2816,4 +2830,201 @@
   color: var(--fg-default);
   white-space: pre-wrap;
   word-break: break-word;
+}
+
+/* ── permission_get 详情卡 ──
+   这个工具回答「某个权限请求当时到底批了什么、怎么裁的」。信息顺序：
+   工具名 + 风险 + 状态 → 原因 → 结构化字段 → 原始参数（折叠）。
+   风险用互补色 / 对比色，状态四档各自一色，全部走语义 token。 */
+
+.tool-call-permission {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  padding: 6px 0;
+}
+
+.tool-call-permission-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.tool-call-permission-tool {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--fg-strong);
+}
+
+.tool-call-permission-chip,
+.tool-call-permission-status {
+  flex-shrink: 0;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.5;
+  letter-spacing: 0.02em;
+}
+
+.tool-call-permission-chip[data-tone='danger'] {
+  color: var(--danger);
+  background: var(--danger-muted);
+  border-color: var(--danger-border);
+}
+
+.tool-call-permission-chip[data-tone='warning'] {
+  color: var(--warning);
+  background: var(--warning-muted);
+  border-color: var(--warning-border);
+}
+
+.tool-call-permission-chip[data-tone='neutral'] {
+  color: var(--fg-muted);
+  background: var(--bg-surface);
+  border-color: var(--border-default);
+}
+
+.tool-call-permission-status[data-tone='pending'] {
+  color: var(--warning);
+  background: var(--warning-muted);
+  border-color: var(--warning-border);
+}
+
+.tool-call-permission-status[data-tone='approved'] {
+  color: var(--success);
+  background: var(--success-muted);
+  border-color: var(--success-border);
+}
+
+.tool-call-permission-status[data-tone='denied'] {
+  color: var(--danger);
+  background: var(--danger-muted);
+  border-color: var(--danger-border);
+}
+
+.tool-call-permission-status[data-tone='neutral'] {
+  color: var(--fg-muted);
+  background: var(--bg-surface);
+  border-color: var(--border-default);
+}
+
+/* 原因：审批人当初就是看这句话做决定的，必须常驻、保留原始换行。 */
+.tool-call-permission-reason {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--fg-default);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.tool-call-permission-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+}
+
+.tool-call-permission-field {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.tool-call-permission-field dt {
+  flex-shrink: 0;
+  min-width: 68px;
+  color: var(--fg-subtle);
+}
+
+.tool-call-permission-field dd {
+  margin: 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-default);
+}
+
+/* 技术标识用等宽：requestId / toolCallId 逐字符对照才有意义。 */
+.tool-call-permission-field dd[data-mono='true'] {
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10.5px;
+  color: var(--fg-muted);
+}
+
+.tool-call-permission-raw > summary {
+  cursor: pointer;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--fg-subtle);
+  list-style: none;
+  user-select: none;
+  padding: 1px 0;
+}
+
+.tool-call-permission-raw > summary::-webkit-details-marker {
+  display: none;
+}
+
+.tool-call-permission-raw > summary::before {
+  content: '▸ ';
+  display: inline-block;
+  width: 12px;
+  font-size: 9px;
+}
+
+.tool-call-permission-raw[open] > summary::before {
+  content: '▾ ';
+}
+
+.tool-call-permission-raw-body {
+  margin-top: 4px;
+}
+
+.tool-call-permission-hint {
+  margin: 0;
+  font-size: 10.5px;
+  line-height: 1.5;
+  color: var(--fg-subtle);
+}
+
+/* 空态与 websearch 空态同形（标题 + 提示两级）：单行灰字在消息流里没有边界，
+   会被当成上一张卡片的残留文本。 */
+.tool-call-permission-empty {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-default);
+  border-radius: 6px;
+  background: var(--bg-base);
+}
+
+.tool-call-permission-empty-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--fg-strong);
+  line-height: 1.4;
+}
+
+.tool-call-permission-empty-hint {
+  font-size: 10.5px;
+  line-height: 1.5;
+  color: var(--fg-muted);
 }

@@ -96,21 +96,59 @@ describe('buildToolFailureView · 形态 3：工作区越界', () => {
   });
 
   it.each([WORKSPACE_ESCAPE, 'Forbidden workspace path: ../report.md'])(
-    '写入被拒时保留路径信息并给出用户导出建议：%s',
+    '写入被拒时保留路径信息并给出可写位置建议：%s',
     (message) => {
-      const advice =
-        '\n建议：交付新文件时，先写入当前工作区并告诉用户文件位置，由用户在文件编辑器中另存为或下载。';
+      // 新文案形态：网关改为列出**实际放行的目录**（含系统临时目录 / 用户输出目录）
+      const advice = '\n可写入的位置：\n  · 会话工作区内（推荐）\n  · 系统临时目录：/tmp';
       expect(buildToolFailureView(message + advice, true)).toMatchObject({
         kind: 'structured',
         category: 'workspace',
-        suggestion: expect.stringContaining('另存为或下载'),
+        suggestion: expect.stringContaining('系统临时目录'),
         raw: message + advice,
+      });
+      // 历史会话里的旧文案仍在库里，也必须继续认
+      const legacyAdvice =
+        '\n建议：交付新文件时，先写入当前工作区并告诉用户文件位置，由用户在文件编辑器中另存为或下载。';
+      expect(buildToolFailureView(message + legacyAdvice, true)).toMatchObject({
+        kind: 'structured',
+        category: 'workspace',
+        suggestion: expect.stringContaining('系统临时目录'),
       });
       expect(buildToolFailureView(message, true)).toMatchObject({
         suggestion: '改用当前工作区内的路径，或切换到有权访问的工作区。',
       });
     },
   );
+});
+
+describe('buildToolFailureView · run_code 的错误信封必须先剥前缀', () => {
+  // 网关 `code.ts` 把子工具的原始错误包成 `工具 <名> 返回错误：<原文>`，
+  // 这层前缀会让所有 `^` 锚定的规则失配 —— 不剥掉就退化成 plain 视图。
+  const wrapped = `工具 write 返回错误：${WORKSPACE_ESCAPE}`;
+
+  it('剥掉前缀后仍能结构化出 workspace 分类与路径', () => {
+    const view = buildToolFailureView(wrapped, true);
+
+    expect(view?.kind === 'structured' && view.category).toBe('workspace');
+    expect(view?.headline).toBe('目标路径超出工作区范围');
+    expect(fieldValue(view, '路径')).toBe('/tmp/mwg-guide-1005252-1794926975048.md');
+    expect(fieldValue(view, '工作区')).toBe('/home/await/project/OpenAWork');
+  });
+
+  it('raw 仍然是带前缀的原文（不因解析改写而丢信息）', () => {
+    expect(buildToolFailureView(wrapped, true)?.raw).toBe(wrapped);
+  });
+
+  it('「执行失败」前缀同样识别，且不误伤普通文本', () => {
+    const failed = "工具 bash 执行失败：ENOENT: no such file or directory, stat '/x/y'";
+    expect(buildToolFailureView(failed, true)).toMatchObject({
+      kind: 'structured',
+      category: 'system',
+    });
+    // 以「工具」开头但不带错误信封的普通文本保持原样
+    const plain = '工具集初始化未完成，请稍后重试';
+    expect(buildToolFailureView(plain, true)).toMatchObject({ kind: 'plain' });
+  });
 });
 
 describe('buildToolFailureView · 形态 4：errno 系统错误', () => {
@@ -202,5 +240,69 @@ describe('buildToolFailureView · 回退与不变量', () => {
     };
     expect(() => buildToolFailureView(hostile, true)).not.toThrow();
     expect(buildToolFailureView(hostile, true)?.kind).toBe('plain');
+  });
+});
+
+/**
+ * 工具返回值的 JSON 信封。
+ *
+ * 样本取自真实 `run_code` 输出：网关把子工具的失败包成
+ * `工具 bash 返回错误：{…工具自己的返回值…}`。整段铺成红字时，用户读到的是带引号
+ * 与 `\n` 转义的一坨 JSON，而「哪条命令、退出码多少、输出了什么」全被埋起来。
+ */
+describe('工具返回值的 JSON 信封', () => {
+  const BASH_ENVELOPE =
+    '工具 bash 返回错误：{"command":"exit 3","description":"非零退出探测","cwd":"/repo",' +
+    '"exitCode":3,"kind":"exit","output":"(no output)","truncated":false,"terminalId":"term_03ce"}';
+
+  it('字符串信封拆成结构化卡：退出码进标题，命令与输出进字段', () => {
+    const view = buildToolFailureView(BASH_ENVELOPE, true);
+    expect(view?.kind).toBe('structured');
+    if (view?.kind !== 'structured') return;
+    expect(view.headline).toBe('命令执行失败（退出码 3）');
+    expect(view.fields).toEqual([
+      { label: '命令', value: 'exit 3' },
+      { label: '工作目录', value: '/repo' },
+      { label: '输出', value: '(no output)' },
+    ]);
+    // 原文完整保留：展开「原始输出」仍能看到整份信封，不会被解析结果替换掉。
+    expect(view.raw).toBe(BASH_ENVELOPE);
+  });
+
+  it('退出码不进字段（标题已写过一次，同一张卡不重复）', () => {
+    const view = buildToolFailureView(BASH_ENVELOPE, true);
+    if (view?.kind !== 'structured') throw new Error('expected structured');
+    expect(view.fields.some((field) => field.label === '退出码')).toBe(false);
+  });
+
+  it('对象形态（直接调 bash）与字符串信封得到同一张卡', () => {
+    // 直接调 bash 时 output 本身就是那个对象；旧实现从里面取 `output` 字符串当
+    // 候选，标题因此写成 `(no output)`，命令与退出码全丢。
+    const view = buildToolFailureView(
+      { command: 'exit 3', exitCode: 3, output: '(no output)', terminalId: 't1' },
+      true,
+    );
+    expect(view?.kind).toBe('structured');
+    expect(view?.headline).toBe('命令执行失败（退出码 3）');
+  });
+
+  it('对象里带明确的 error 时让位给既有规则，不被信封抢走', () => {
+    const view = buildToolFailureView(
+      { command: 'rm -rf /', error: 'Command blocked by policy' },
+      true,
+    );
+    expect(view?.kind).toBe('plain');
+    expect(view?.headline).toBe('Command blocked by policy');
+  });
+
+  it('半截 JSON（落库被截断）不命中，退回纯文本', () => {
+    const view = buildToolFailureView('工具 bash 返回错误：{"command":"exit 3","exit', true);
+    expect(view?.kind).toBe('plain');
+    expect(view?.headline).toContain('工具 bash 返回错误');
+  });
+
+  it('前缀之后还有说明文字时不命中（判据是「整段就是一个对象」）', () => {
+    const view = buildToolFailureView('工具 bash 返回错误：{"exitCode":3} 请检查命令', true);
+    expect(view?.kind).toBe('plain');
   });
 });

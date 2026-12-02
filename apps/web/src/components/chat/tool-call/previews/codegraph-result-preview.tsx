@@ -105,6 +105,19 @@ function buildStatusStats(
   push('已扫描', 'filesScanned');
   push('已索引', 'filesIndexed');
   push('已索引符号', 'symbolsIndexed');
+  // freshness 是嵌套对象：stale 计数与索引新鲜度对“这个索引还能不能用”很关键，
+  // 但之前面板完全不展示。注意 staleFiles 只是样本（已封顶），真实总数在这里。
+  const freshness = asRecord(record['freshness']);
+  if (freshness) {
+    const staleFileCount = scalar(freshness['staleFileCount']);
+    if (staleFileCount !== undefined) {
+      rows.push({ label: 'stale 文件', value: staleFileCount });
+    }
+    const freshnessStatus = scalar(freshness['status']);
+    if (freshnessStatus !== undefined) {
+      rows.push({ label: '索引新鲜度', value: freshnessStatus });
+    }
+  }
   return rows;
 }
 

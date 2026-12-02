@@ -78,12 +78,24 @@ vi.mock('@openAwork/web-client', () => ({
         browserBroadcasts: unknown[];
         notifications: unknown[];
         pendingActionableCount: number;
+        /** 解析后的会话运行态（本 mock 绕过 `parseSessionStates`，必须自行提供）。 */
+        sessionStates: { sessionId: string; stateStatus: 'idle' | 'running' | 'paused' }[];
       }) => void;
     };
     queueMicrotask(() => {
       const source = mocks.wsSnapshotProvider?.();
       if (!source) return;
-      handlers.onSnapshot?.({ ...source, browserBroadcasts: [], pendingActionableCount: 0 });
+      handlers.onSnapshot?.({
+        ...source,
+        browserBroadcasts: [],
+        pendingActionableCount: 0,
+        /**
+         * 同 `NotificationCenter.test.tsx`：真实连接的 `sessionStates` 由解析层
+         * 收窄成数组，本 mock 绕过了解析，漏掉它会让 store 的
+         * `for (const entry of snapshot.sessionStates)` 抛 `is not iterable`。
+         */
+        sessionStates: [],
+      });
     });
     return {
       close: () => undefined,

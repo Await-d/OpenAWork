@@ -117,8 +117,8 @@ export function TitlebarTab({
           className="titlebar-tab-strip__tab-icon"
           data-active={active ? 'true' : 'false'}
           data-pinned={isPinned ? 'true' : 'false'}
-          aria-label={isPinned ? '已固定' : isRunning ? '运行中' : isPaused ? '已暂停' : '空闲'}
-          title={isPinned ? '已固定' : isRunning ? '运行中' : isPaused ? '已暂停' : '空闲'}
+          aria-label={isPinned ? '已固定' : isRunning ? '运行中' : isPaused ? '等待处理' : '空闲'}
+          title={isPinned ? '已固定' : isRunning ? '运行中' : isPaused ? '等待处理' : '空闲'}
           style={{
             position: 'relative',
             flexShrink: 0,

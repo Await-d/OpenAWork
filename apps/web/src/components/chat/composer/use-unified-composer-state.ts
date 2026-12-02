@@ -352,6 +352,21 @@ export function useUnifiedComposerState(opts: UseUnifiedComposerStateOptions) {
   );
 
   // ─── Queue hook ───────────────────────────────────────────────────────────
+  /**
+   * 跨端队列变更的「重读触发器」。
+   *
+   * 收到另一端的队列广播时只做一件事：把 nonce +1，让下面的水合 effect 重跑。
+   *
+   * **不要**把广播里带回的 `items` 直接落地（`items.map(hydrateQueuedComposerMessage)`）：
+   * 那份数据只有附件元数据（`artifactId`），没有 Blob。而本文件的 `attachLocalFiles`
+   * 才负责两级附件恢复（IndexedDB → 网关副本 → 标记需重选）与 `backfillQueuedAttachmentRefs`
+   * 自愈；绕开它直接用元数据覆盖，会把「已恢复的附件」退回「需重新选择文件」。
+   *
+   * 代价是这次重读会多一次 `GET /composer-queue`（hook 自己已经读过一次用来发广播）。
+   * 队列读只返回条目元数据，代价远小于重写一遍附件恢复。
+   */
+  const [queueResyncNonce, setQueueResyncNonce] = useState(0);
+
   // 逐方法解构而非直接用对象：`useComposerQueueBackend` 返回的是字面量对象，每次渲染
   // 都是新引用，直接把它放进 useEffect 依赖会让水合 / 同步逻辑每帧重跑。各方法内部
   // 已是稳定引用（依赖收敛到 gatewayUrl）。
@@ -366,7 +381,15 @@ export function useUnifiedComposerState(opts: UseUnifiedComposerStateOptions) {
     setDeliveryMode: setQueueDeliveryModeOnBackend,
     updateQueuedAttachments: updateQueuedAttachmentsOnBackend,
     uploadQueuedAttachments,
-  } = useComposerQueueBackend({ gatewayUrl, sessionId, token });
+  } = useComposerQueueBackend({
+    gatewayUrl,
+    sessionId,
+    token,
+    // 只当作「脏信号」：真正的重读与落地交给下面的水合 effect（见 nonce 的注释）。
+    onRemoteQueueChanged: () => {
+      setQueueResyncNonce((nonce) => nonce + 1);
+    },
+  });
   const {
     appendFiles,
     handleFileChange,
@@ -922,6 +945,7 @@ export function useUnifiedComposerState(opts: UseUnifiedComposerStateOptions) {
     downloadQueuedAttachments,
     hydrateQueueFromBackend,
     queuedComposerScope,
+    queueResyncNonce,
     token,
   ]);
 

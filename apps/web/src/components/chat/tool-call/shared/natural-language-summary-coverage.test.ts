@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { naturalLanguageSummary } from './natural-language-summary.js';
+import { MODEL_VISIBLE_TOOL_NAMES } from './gateway-tool-catalog.js';
 
 /**
  * 折叠行标题的覆盖守卫：**网关当前注册的全部内建工具**都必须有中文文案，
@@ -159,6 +160,12 @@ const COVERED_TOOL_NAMES: readonly string[] = [
 const ALLOWED_LATIN = new Set(['AST', 'MCP', 'LSP', 'Git', 'Bash', 'Skill', 'PTC']);
 
 describe('naturalLanguageSummary — 覆盖检查', () => {
+  it('本地清单与 gateway-tool-catalog 的台账一致（两份清单不得漂移）', () => {
+    // 台账是可视化守卫的清单源。两份清单一旦分叉，就会出现「文案有、渲染没有」
+    // 或反向的静默漏接——两个守卫各看一份，谁也发现不了。
+    expect([...COVERED_TOOL_NAMES].sort()).toEqual([...MODEL_VISIBLE_TOOL_NAMES].sort());
+  });
+
   it('清单里每个工具都有专属文案，没有落回退（回退 = 英文工具名泄漏）', () => {
     const fallen = COVERED_TOOL_NAMES.filter(
       (toolName) => naturalLanguageSummary(toolName, {}) === `已执行了 ${toolName}`,

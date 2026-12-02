@@ -68,6 +68,42 @@ function resetUiState(): void {
   });
 }
 
+describe('TitlebarTabStrip — 手机档会话侧栏入口', () => {
+  it('紧凑视口在标题栏渲染侧栏开关，点击切换 leftSidebarOpen', () => {
+    const restoreMatchMedia = installMatchMedia(640);
+
+    try {
+      resetUiState();
+      useUIStateStore.setState({ leftSidebarOpen: true });
+      renderTitlebar('/chat/chat-session-1');
+
+      const collapseButton = screen.getByRole('button', { name: '收起会话侧栏' });
+      expect(collapseButton.getAttribute('aria-pressed')).toBe('true');
+      expect(collapseButton.closest('.titlebar-tab-strip')).not.toBeNull();
+
+      fireEvent.click(collapseButton);
+
+      expect(useUIStateStore.getState().leftSidebarOpen).toBe(false);
+      expect(screen.getByRole('button', { name: '展开会话侧栏' })).not.toBeNull();
+    } finally {
+      restoreMatchMedia();
+    }
+  });
+
+  it('桌面视口不渲染侧栏开关（Rail 常驻，不需要抽屉入口）', () => {
+    const restoreMatchMedia = installMatchMedia(1280);
+
+    try {
+      resetUiState();
+      renderTitlebar('/chat/chat-session-1');
+
+      expect(screen.queryByRole('button', { name: /会话侧栏/ })).toBeNull();
+    } finally {
+      restoreMatchMedia();
+    }
+  });
+});
+
 function LocationProbe() {
   const location = useLocation();
   return <div data-testid="location-probe">{`${location.pathname}${location.search}`}</div>;

@@ -72,7 +72,7 @@
   --fg-strong: #f3f4ff;
   --fg-default: #c8ccea;
   --fg-muted: #8e94b8;
-  --fg-subtle: #5a6088;
+  --fg-subtle: color-mix(in oklch, var(--fg-muted) 85%, var(--bg-base));
   --fg-on-accent: #0a0c1f;
   --fg-on-contrast: #0a0c1f;
   --fg-on-complement: #fff;
@@ -160,7 +160,7 @@
   --fg-strong: #0a0e2e;
   --fg-default: #252b58;
   --fg-muted: #545b88;
-  --fg-subtle: #7a82a8;
+  --fg-subtle: color-mix(in oklch, var(--fg-muted) 85%, var(--bg-base));
   --fg-on-accent: #0a0c1f;
   --fg-on-contrast: #fff;
   --fg-on-complement: #fff;
@@ -248,7 +248,7 @@
   --fg-strong: #e8eaf2;
   --fg-default: #b8bdcb;
   --fg-muted: #7f8698;
-  --fg-subtle: #4a5168;
+  --fg-subtle: color-mix(in oklch, var(--fg-muted) 85%, var(--bg-base));
   --fg-on-accent: #0a0c1f;
   --fg-on-contrast: #fff;
   --fg-on-complement: #fff;
@@ -336,7 +336,7 @@
   --fg-strong: #0c0e14;
   --fg-default: #3d4458;
   --fg-muted: #676e80;
-  --fg-subtle: #9ca3b4;
+  --fg-subtle: color-mix(in oklch, var(--fg-muted) 85%, var(--bg-base));
   --fg-on-accent: #fff;
   --fg-on-contrast: #fff;
   --fg-on-complement: #fff;
@@ -423,7 +423,7 @@
   --fg-strong: #e8f0ea;
   --fg-default: #bcc8be;
   --fg-muted: #7a8a7e;
-  --fg-subtle: #4a5a4e;
+  --fg-subtle: color-mix(in oklch, var(--fg-muted) 85%, var(--bg-base));
   --fg-on-accent: #0a0f0d;
   --fg-on-contrast: #0a0f0d;
   --fg-on-complement: #fff;
@@ -497,7 +497,7 @@
   --fg-strong: #0f1a14;
   --fg-default: #2d3a32;
   --fg-muted: #5a6b60;
-  --fg-subtle: #8a9a8e;
+  --fg-subtle: color-mix(in oklch, var(--fg-muted) 85%, var(--bg-base));
   --fg-on-accent: #0a0c1f;
   --fg-on-contrast: #fff;
   --fg-on-complement: #fff;
@@ -573,7 +573,7 @@
   --fg-strong: #f5ecf0;
   --fg-default: #ccbcc4;
   --fg-muted: #927e8c;
-  --fg-subtle: #5a4a58;
+  --fg-subtle: color-mix(in oklch, var(--fg-muted) 85%, var(--bg-base));
   --fg-on-accent: #1a0a14;
   --fg-on-contrast: #1a0a14;
   --fg-on-complement: #fff;
@@ -647,7 +647,7 @@
   --fg-strong: #1a0a14;
   --fg-default: #3a1f34;
   --fg-muted: #6a4a60;
-  --fg-subtle: #9a7a8e;
+  --fg-subtle: color-mix(in oklch, var(--fg-muted) 85%, var(--bg-base));
   --fg-on-accent: #fff;
   --fg-on-contrast: #fff;
   --fg-on-complement: #fff;
@@ -723,7 +723,7 @@
   --fg-strong: #f0f1f3;
   --fg-default: #b8bcc4;
   --fg-muted: #7c828d;
-  --fg-subtle: #444a54;
+  --fg-subtle: color-mix(in oklch, var(--fg-muted) 85%, var(--bg-base));
   --fg-on-accent: #08090a;
   --fg-on-contrast: #08090a;
   --fg-on-complement: #fff;
@@ -797,7 +797,7 @@
   --fg-strong: #0a0b0c;
   --fg-default: #2a2d34;
   --fg-muted: #5a606a;
-  --fg-subtle: #8a909a;
+  --fg-subtle: color-mix(in oklch, var(--fg-muted) 85%, var(--bg-base));
   --fg-on-accent: #fff;
   --fg-on-contrast: #0a0b0c;
   --fg-on-complement: #fff;
@@ -873,7 +873,7 @@
   --fg-strong: #f5ede8;
   --fg-default: #c8b8ae;
   --fg-muted: #958073;
-  --fg-subtle: #564538;
+  --fg-subtle: color-mix(in oklch, var(--fg-muted) 85%, var(--bg-base));
   --fg-on-accent: #1a0a05;
   --fg-on-contrast: #1a0a05;
   --fg-on-complement: #fff;
@@ -947,7 +947,7 @@
   --fg-strong: #1a0a05;
   --fg-default: #3a201a;
   --fg-muted: #6a4a38;
-  --fg-subtle: #9a7a68;
+  --fg-subtle: color-mix(in oklch, var(--fg-muted) 85%, var(--bg-base));
   --fg-on-accent: #0a0c1f;
   --fg-on-contrast: #fff;
   --fg-on-complement: #06303a;
@@ -1023,7 +1023,7 @@
   --fg-strong: #e8f4f8;
   --fg-default: #b0c8d4;
   --fg-muted: #708d9c;
-  --fg-subtle: #3e5868;
+  --fg-subtle: color-mix(in oklch, var(--fg-muted) 85%, var(--bg-base));
   --fg-on-accent: #052028;
   --fg-on-contrast: #052028;
   --fg-on-complement: #fff;
@@ -1097,7 +1097,7 @@
   --fg-strong: #051a20;
   --fg-default: #1a3848;
   --fg-muted: #4a6878;
-  --fg-subtle: #7a98a8;
+  --fg-subtle: color-mix(in oklch, var(--fg-muted) 85%, var(--bg-base));
   --fg-on-accent: #0a0c1f;
   --fg-on-contrast: #fff;
   --fg-on-complement: #fff;
@@ -1180,7 +1180,7 @@
   --fg-strong: #f1f4f8;
   --fg-default: #c8d1e0;
   --fg-muted: #7b8a9e;
-  --fg-subtle: #4d5b6e;
+  --fg-subtle: color-mix(in oklch, var(--fg-muted) 85%, var(--bg-base));
   --fg-on-accent: #052e22;
   --fg-on-contrast: #1f1200;
   --fg-on-complement: #1f0508;
@@ -1294,7 +1294,7 @@
   --fg-strong: #0f1230;
   --fg-default: #2d3260;
   --fg-muted: #5a6088;
-  --fg-subtle: #8890b0;
+  --fg-subtle: color-mix(in oklch, var(--fg-muted) 85%, var(--bg-base));
   --fg-on-accent: #0a0c1f;
   --fg-on-contrast: #ffffff;
   --fg-on-complement: #ffffff;

@@ -1,9 +1,11 @@
 import { useEffect, useMemo, useState } from 'react';
+import { MEDIA } from '../../../styles/breakpoints.js';
 
 type TitlebarDensity = 'mobile' | 'tablet' | 'desktop';
 
-const MOBILE_TITLEBAR_QUERY = '(max-width: 520px)';
-const TABLET_TITLEBAR_QUERY = '(max-width: 1023px)';
+const MOBILE_TITLEBAR_QUERY = MEDIA.narrowMobile;
+/** 平板档上界 = 桌面下界之下（≤1179）。与 `useBreakpoint` 的 tablet 区间同口径。 */
+const TABLET_TITLEBAR_QUERY = MEDIA.belowDesktop;
 
 interface TeamTitlebarSummaryProps {
   readonly pathname: string;

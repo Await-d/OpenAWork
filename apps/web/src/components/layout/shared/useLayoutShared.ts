@@ -33,10 +33,13 @@ import {
   type SessionPendingPermissionState,
 } from '../../../utils/permission/pending-permission-state.js';
 import { toast } from '../../common/feedback/ToastNotification.js';
+import { MEDIA } from '../../../styles/breakpoints.js';
+import { useMediaQuery } from '../../../styles/use-media-query.js';
 import { getRecoveryPendingInteractions } from '../../conversation-runtime/session/recovery-read-model.js';
 import { isWithinTerminalScope } from '../../../utils/terminal-scope.js';
 import {
   fetchSessionRecoveryOnce,
+  SESSION_RECOVERY_CHILD_TURN_LIMIT,
   SESSION_RECOVERY_MESSAGE_LIMIT,
 } from '../../../utils/session/session-recovery-flight.js';
 import { copyTextToClipboard } from '../file-tree/file-tree-actions.js';
@@ -187,9 +190,10 @@ export function useLayoutShared(
   const clearAuth = useAuthStore((s) => s.clearAuth);
   const gatewayUrl = useAuthStore((s) => s.gatewayUrl);
 
-  const [isNarrowViewport, setIsNarrowViewport] = useState(() =>
-    typeof window !== 'undefined' ? window.innerWidth <= 960 : false,
-  );
+  // 侧栏常驻门槛与会话面板停靠门槛 `canDockSidePanel` 统一到 `desktopMin`（1180）：
+  // 1180 以下侧栏一律浮层。历史上这里用 960，与 1180 之间留下 220px 空隙 ——
+  // 1024 横屏下侧栏吃掉 260px、会话面板再叠 520px overlay，对话区只剩 244px。
+  const isNarrowViewport = useMediaQuery(MEDIA.belowDesktop);
 
   const uiState = useUIStateStore();
   const layoutMode = uiState.workbenchLayoutMode;
@@ -289,6 +293,8 @@ export function useLayoutShared(
         token: accessToken,
         sessionId,
         messageLimit: SESSION_RECOVERY_MESSAGE_LIMIT,
+        // 本链路只取待处理权限 / 提问，子会话正文一个字节都不读。
+        childTurnLimit: SESSION_RECOVERY_CHILD_TURN_LIMIT,
         ...(options?.signal ? { signal: options.signal } : {}),
       });
       const pendingInteractions = getRecoveryPendingInteractions(recovery);
@@ -301,19 +307,6 @@ export function useLayoutShared(
     },
     [accessToken, applyPendingQuestion, gatewayUrl, updatePendingPermission],
   );
-
-  useEffect(() => {
-    if (typeof window.matchMedia !== 'function') {
-      setIsNarrowViewport(window.innerWidth <= 960);
-      return;
-    }
-
-    const media = window.matchMedia('(max-width: 960px)');
-    const updateViewportMode = () => setIsNarrowViewport(media.matches);
-    updateViewportMode();
-    media.addEventListener('change', updateViewportMode);
-    return () => media.removeEventListener('change', updateViewportMode);
-  }, []);
 
   // 窄屏 overlay 收起只在「路由 / 视口状态实际变化」时触发：
   // 挂载首帧必须让位于持久化偏好——否则刷新后用户上次的展开状态会被

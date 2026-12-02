@@ -28,6 +28,12 @@ const mocks = vi.hoisted(() => ({
       browserBroadcasts: NotificationRecord[];
       notifications: NotificationRecord[];
       pendingActionableCount: number;
+      /**
+       * 会话运行态。这里是**解析后**的形态（数组），不是网络帧的可选 `unknown` ——
+       * 见 `web-client/src/infra/notification-events.ts` 的 `SnapshotFrame` 与
+       * `parseSessionStates`。mock 绕过了那层解析，所以必须自己提供。
+       */
+      sessionStates: { sessionId: string; stateStatus: 'idle' | 'running' | 'paused' }[];
     }) => void;
   },
   /**
@@ -77,6 +83,18 @@ vi.mock('@openAwork/web-client', () => ({
         pendingActionableCount: source.notifications.filter(
           (item) => item.kind === 'actionable' && item.status === 'unread',
         ).length,
+        /**
+         * 必须自己补齐：真实连接在 `createNotificationEventsConnection` 里由
+         * `parseSessionStates(frame.sessionStates)` 把网络帧的可选字段收窄成数组，
+         * 而本 mock **绕过了那层解析**，直接调 `onSnapshot`。漏掉这个字段会让
+         * store 的 `for (const entry of snapshot.sessionStates)` 抛
+         * `TypeError: snapshot.sessionStates is not iterable` —— 表现为整个测试文件
+         * 连带崩，且报错指向 store 而看不出是 mock 违约。
+         *
+         * 不要在 store 里加 `?? []` 兜底：那会把「mock 违反解析后契约」变成
+         * 「实现容忍违约」，真出现解析层回归时反而静默通过。
+         */
+        sessionStates: [],
       });
     });
     return {

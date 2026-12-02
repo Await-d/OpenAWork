@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useSubagentProgress } from '../subagent-progress.js';
+import { useDisplayPreferencesStore } from '../../../stores/settings/display-preferences.js';
 import type { SubagentNotice } from '@openAwork/shared';
 import {
   DispatchAnchorCard,
@@ -19,6 +20,11 @@ import {
   sharedUiThemeVars,
 } from '../session/ChatPageSections.js';
 import MarkdownMessageContent from '../markdown/markdown-message-content.js';
+import { GroupedToolCallPill } from '../tool-call/index.js';
+import {
+  detectCrossMessageToolGroups,
+  type CrossMessageToolGroup,
+} from '../../conversation-runtime/messages/group-cross-message-tools.js';
 import { setElementScrollTop } from '../../../utils/dom/scroll.js';
 import { decideTimeDivider } from './time-divider.js';
 import {
@@ -135,7 +141,27 @@ interface ChatMessageGroupListProps {
 
 const DEFAULT_GROUP_HEIGHT = 148;
 const OVERSCAN_PX = 720;
-const GROUP_GAP_PX = 24;
+/**
+ * **组与组之间**的间距。
+ *
+ * 虚拟化后每个块是 `position: absolute`，块与块之间没有文档流——父容器的
+ * flex `gap` 对绝对定位子项完全失效。而「非虚拟化」路径（<32 组）的组间距
+ * 正是由 `ChatConversationView` / `TeamConversationLayout` 的
+ * `contentColumnStyle.gap` 提供的，因此这里必须补上同一个值，否则同一个
+ * 会话会因为消息条数多寡呈现两种节奏（长会话松、短会话紧）。
+ *
+ * 改它必须同步那两个 `contentColumnStyle` 的 gap（当前非紧凑 0.5rem = 8px）。
+ * 注意那个 gap 只是组间留白的**一半**，另一半是相邻两行各自的 `padding: 6px 0`。
+ */
+const GROUP_GAP_PX = 8;
+/**
+ * **同一组内**相邻虚拟块之间的间距（一个 group 的条目超过
+ * `VIRTUAL_BLOCK_ENTRY_LIMIT` 时会被切成多块）。
+ *
+ * 必须与 `.chat-message-group` 的 `gap` 保持一致（`chat-message.css`，
+ * 当前 2px）——视觉上它们本该是同一组的连续内容，分叉就会出现「组内切口」。
+ */
+const GROUP_INNER_GAP_PX = 2;
 const TIME_DIVIDER_HEIGHT_PX = 28;
 const VIRTUALIZATION_GROUP_THRESHOLD = 32;
 /**
@@ -316,6 +342,16 @@ function VirtualizedChatGroupViewport({
 }) {
   const [viewportHeight, setViewportHeight] = useState(FALLBACK_VIEWPORT_HEIGHT);
   const [scrollTop, setScrollTop] = useState(0);
+  /**
+   * 估高用的「过程段是否折叠」。
+   *
+   * 订阅而不是 `getState()`：设置里切换档位时必须重算全表估高与签名，否则
+   * 旧估高会一直用到该组被重新挂载（虚拟列表会先跳一下再由 ResizeObserver 纠正）。
+   * 历史消息的 `turnActive` 恒为 false（刷新后没有活跃请求），因此「回答完成后
+   * 折叠」在这一层等价于「折叠」；流式中的那条气泡不进本估高路径。
+   */
+  const executionTraceMode = useDisplayPreferencesStore((s) => s.executionTraceMode);
+  const collapseProcess = executionTraceMode !== 'never-collapse';
   const [measuredVersion, setMeasuredVersion] = useState(0);
   // 测量容器仅在 ref 提交回调、ResizeObserver 或 effect 中写入；渲染期只读。
   // 新布局和 ref 回调表在 useMemo 内局部分配，不改写已发布的 state 缓存。
@@ -346,22 +382,23 @@ function VirtualizedChatGroupViewport({
       blocks.map((block) => block.key),
       (index) => {
         const { group, key, entryOffset, groupIndex, isLast } = blocks[index]!;
-        const gap = index === blocks.length - 1 ? 0 : isLast ? GROUP_GAP_PX : 6;
+        const gap = index === blocks.length - 1 ? 0 : isLast ? GROUP_GAP_PX : GROUP_INNER_GAP_PX;
         extras.set(key, gap);
         return (
           resolveGroupHeight({
             estimateHeight:
-              estimateGroupHeight(group) +
+              estimateGroupHeight(group, collapseProcess) +
               (entryOffset === 0 && dividerLabels[groupIndex] ? TIME_DIVIDER_HEIGHT_PX : 0),
             hasObservedNode: nodeCache.has(key),
             measuredHeight: groupHeightsCache.get(key),
-            signatureMatches: groupSignaturesCache.get(key) === getGroupLayoutSignature(group),
+            signatureMatches:
+              groupSignaturesCache.get(key) === getGroupLayoutSignature(group, collapseProcess),
           }) + gap
         );
       },
     );
     return { layout: nextLayout, blockExtras: extras };
-  }, [blocks, dividerLabels, nodeCache, groupHeightsCache, groupSignaturesCache]);
+  }, [blocks, collapseProcess, dividerLabels, nodeCache, groupHeightsCache, groupSignaturesCache]);
 
   useEffect(() => {
     const scrollRegion = scrollRegionRef.current;
@@ -436,7 +473,7 @@ function VirtualizedChatGroupViewport({
 
     for (const block of blocks) {
       const { group, key } = block;
-      const signature = getGroupLayoutSignature(group);
+      const signature = getGroupLayoutSignature(group, collapseProcess);
       const metrics = readGroupContentMetrics(group);
       const previousSignature = groupSignaturesCache.get(key);
 
@@ -458,7 +495,8 @@ function VirtualizedChatGroupViewport({
             block.entryOffset === 0 && dividerLabels[block.groupIndex] ? TIME_DIVIDER_HEIGHT_PX : 0;
           layout.update(
             key,
-            (measured || estimateGroupHeight(group) + divider) + (blockExtras.get(key) ?? 0),
+            (measured || estimateGroupHeight(group, collapseProcess) + divider) +
+              (blockExtras.get(key) ?? 0),
           );
         }
         changed = true;
@@ -482,7 +520,7 @@ function VirtualizedChatGroupViewport({
     if (changed) {
       setMeasuredVersion((value) => value + 1);
     }
-  }, [blocks, layout, blockExtras]);
+  }, [blocks, layout, blockExtras, collapseProcess]);
 
   // 实测只更新对应块的前缀和；滚动时不再遍历全表或解析消息内容。
   const layoutView = useMemo(() => layout.readView(measuredVersion), [layout, measuredVersion]);
@@ -630,6 +668,93 @@ function renderSubagentResultBody(markdown: string): React.ReactNode {
   return <MarkdownMessageContent content={markdown} />;
 }
 
+/**
+ * 跨消息工具合并计划：连续纯工具轮折叠成一颗 pill。
+ *
+ * `groups` 以**段首** entry 索引为键；`tailIndexes` 是段内除首条外的所有索引，
+ * 渲染层把它们换成零高度锚点（保留 `data-message-id`，不占布局）。
+ */
+interface CrossMessageToolPlan {
+  groups: ReadonlyMap<number, CrossMessageToolGroup>;
+  tailIndexes: ReadonlySet<number>;
+  /** tail 索引 → 段首索引（渲染时用于给锚点标出所属段）。 */
+  headByTail: ReadonlyMap<number, number>;
+}
+
+const EMPTY_CROSS_MESSAGE_PLAN: CrossMessageToolPlan = {
+  groups: new Map(),
+  tailIndexes: new Set(),
+  headByTail: new Map(),
+};
+
+/**
+ * 组对象与消息对象在发布后都是不可变的（entries 不原地修改），按引用缓存安全，
+ * 且渲染层与 `estimateGroupHeight` 共用同一份结果，命中率接近 100%。
+ */
+const crossMessageToolPlanCache = new WeakMap<ChatRenderGroup, CrossMessageToolPlan>();
+
+function readCrossMessageToolPlan(group: ChatRenderGroup): CrossMessageToolPlan {
+  if (group.kind !== 'messages') return EMPTY_CROSS_MESSAGE_PLAN;
+
+  const cached = crossMessageToolPlanCache.get(group);
+  if (cached !== undefined) return cached;
+
+  const groups = detectCrossMessageToolGroups(group.entries.map((entry) => entry.message));
+  const tailIndexes = new Set<number>();
+  const headByTail = new Map<number, number>();
+  for (const [headIndex, merged] of groups) {
+    // 首条保留完整 MessageRow（承载合并 pill），其余收成锚点。
+    for (let index = 1; index < merged.indices.length; index += 1) {
+      const tailIndex = merged.indices[index]!;
+      tailIndexes.add(tailIndex);
+      headByTail.set(tailIndex, headIndex);
+    }
+  }
+
+  const plan: CrossMessageToolPlan = { groups, tailIndexes, headByTail };
+  crossMessageToolPlanCache.set(group, plan);
+  return plan;
+}
+
+/**
+ * 合并段的渲染入口：复用 `GroupedToolCallPill`，把整段的工具调用合成一颗。
+ * `groupKey` 决定文案桶（bash → 「运行了 N 次命令」），与单条消息内的分组同源。
+ */
+function MergedCrossMessageToolPill({ group }: { group: CrossMessageToolGroup }) {
+  return (
+    <GroupedToolCallPill
+      groupKey={group.groupKey}
+      toolName={group.toolName}
+      calls={[...group.toolCalls]}
+    />
+  );
+}
+
+/**
+ * 被折叠进合并 pill 的后续消息：只保留定位锚点，不占布局。
+ *
+ * **不能用「不渲染」代替**：`data-message-id` 被搜索浮层、右栏「跳到该消息」、
+ * 滚动锚点恢复三处依赖，缺节点会让跳转静默失效。零高度元素能被
+ * `querySelector` 命中；`captureScrollAnchor` / `restoreScrollAnchor` 对
+ * `height === 0` 的锚点本来就走「距底部距离不变」回退，因此不会错乱。
+ */
+function MergedToolAnchor({
+  messageId,
+  headMessageId,
+}: {
+  messageId: string;
+  headMessageId: string;
+}) {
+  return (
+    <div
+      data-message-id={messageId}
+      data-merged-into={headMessageId}
+      aria-hidden="true"
+      style={{ height: 0, overflow: 'hidden' }}
+    />
+  );
+}
+
 const ChatGroupBlock = React.memo(function ChatGroupBlock({
   activeModelId,
   activeModelLabel,
@@ -710,6 +835,10 @@ const ChatGroupBlock = React.memo(function ChatGroupBlock({
     );
   }
 
+  // 连续纯工具轮折叠计划（按 group 引用缓存，见 readCrossMessageToolPlan）。
+  // 放在三个 kind 分支之后：非消息组不需要这份计算。
+  const crossMessageToolPlan = readCrossMessageToolPlan(group);
+
   return (
     <div
       className="chat-message-group"
@@ -723,6 +852,20 @@ const ChatGroupBlock = React.memo(function ChatGroupBlock({
         const resolvedProvider = resolvedProviderId
           ? providerCatalog?.get(resolvedProviderId)
           : undefined;
+
+        // 连续纯工具轮折叠：段首那条承载合并 pill，段内其余换成零高度锚点。
+        // 判据与缓存见 `readCrossMessageToolPlan`（纯只读派生，不写回消息）。
+        const mergedGroup = crossMessageToolPlan.groups.get(entryIndex);
+        const headIndex = crossMessageToolPlan.headByTail.get(entryIndex);
+        if (mergedGroup === undefined && headIndex !== undefined) {
+          return (
+            <MergedToolAnchor
+              key={entry.message.id}
+              messageId={entry.message.id}
+              headMessageId={group.entries[headIndex]?.message.id ?? ''}
+            />
+          );
+        }
 
         return (
           <MessageRow
@@ -740,7 +883,11 @@ const ChatGroupBlock = React.memo(function ChatGroupBlock({
             groupedWithPrevious={entryOffset + entryIndex > 0}
             identityOverride={entry.identityOverride}
             presentationMode={entry.presentationMode ?? 'chat'}
-            renderContent={entry.renderContent}
+            renderContent={
+              mergedGroup
+                ? () => <MergedCrossMessageToolPill group={mergedGroup} />
+                : entry.renderContent
+            }
             sharedUiThemeVars={sharedUiThemeVars}
             usageDetails={entry.usageDetails}
             isLatestMessage={
@@ -813,7 +960,17 @@ interface GroupContentMetrics {
  */
 const groupContentMetricsCache = new WeakMap<ChatRenderGroup, GroupContentMetrics>();
 const groupLayoutSignatureCache = new WeakMap<ChatRenderGroup, string>();
-const messageHeightEstimateCache = new WeakMap<ChatRenderEntry['message'], number>();
+/**
+ * 估高缓存。
+ *
+ * **必须把 `collapseProcess` 存进去**：设置里切「完全不折叠 ↔ 任何折叠档」时，
+ * 同一条消息的估高会差「N 张工具卡」的体量，而 `message` 对象引用不变——
+ * 只按消息缓存会让切换后的首帧继续用旧估高（虚拟列表跳一下再由 ResizeObserver 纠正）。
+ */
+const messageHeightEstimateCache = new WeakMap<
+  ChatRenderEntry['message'],
+  { collapseProcess: boolean; height: number }
+>();
 
 function readGroupContentMetrics(group: ChatRenderGroup): GroupContentMetrics {
   const cached = groupContentMetricsCache.get(group);
@@ -848,9 +1005,12 @@ function readGroupContentMetrics(group: ChatRenderGroup): GroupContentMetrics {
   return metrics;
 }
 
-function getGroupLayoutSignature(group: ChatRenderGroup): string {
+function getGroupLayoutSignature(group: ChatRenderGroup, collapseProcess: boolean): string {
+  // 折叠档位进签名：同一批消息在「完全不折叠 / 任何折叠档」下高度差一个数量级，
+  // 不把它算进去会让切换后旧实测 / 旧估算一路沿用。
+  const modeTag = collapseProcess ? ':p1' : ':p0';
   const cached = groupLayoutSignatureCache.get(group);
-  if (cached !== undefined) {
+  if (cached !== undefined && cached.startsWith(modeTag)) {
     return cached;
   }
 
@@ -877,14 +1037,18 @@ function getGroupLayoutSignature(group: ChatRenderGroup): string {
       .join('|');
   }
 
+  signature = `${modeTag}:${signature}`;
   groupLayoutSignatureCache.set(group, signature);
   return signature;
 }
 
-function estimateMessageContentHeight(message: ChatRenderEntry['message']): number {
+function estimateMessageContentHeight(
+  message: ChatRenderEntry['message'],
+  collapseProcess: boolean,
+): number {
   const cached = messageHeightEstimateCache.get(message);
-  if (cached !== undefined) {
-    return cached;
+  if (cached !== undefined && cached.collapseProcess === collapseProcess) {
+    return cached.height;
   }
 
   let height = 0;
@@ -895,16 +1059,26 @@ function estimateMessageContentHeight(message: ChatRenderEntry['message']): numb
     const textChars = trace.text.length;
     height += Math.min(360, Math.max(48, Math.ceil(textChars / 90) * 18));
 
-    // Reasoning blocks — each rendered as a collapsible section
-    if (trace.reasoningBlocks) {
-      for (const block of trace.reasoningBlocks) {
-        height += Math.min(200, Math.max(40, Math.ceil(block.length / 90) * 18));
+    if (collapseProcess) {
+      // 折叠态下整段过程收成一行摘要（思考 + 工具 + 事件共用这一个折叠头）。
+      const hasProcess =
+        (trace.reasoningBlocks?.some((block) => block.trim().length > 0) ?? false) ||
+        trace.toolCalls.length > 0;
+      if (hasProcess) {
+        height += PROCESS_COLLAPSED_ROW_HEIGHT;
       }
-    }
+    } else {
+      // Reasoning blocks — each rendered as a collapsible section
+      if (trace.reasoningBlocks) {
+        for (const block of trace.reasoningBlocks) {
+          height += Math.min(200, Math.max(40, Math.ceil(block.length / 90) * 18));
+        }
+      }
 
-    // Tool calls — each rendered as a card with header + collapsible body
-    if (trace.toolCalls.length > 0) {
-      height += trace.toolCalls.length * 120;
+      // Tool calls — each rendered as a card with header + collapsible body
+      if (trace.toolCalls.length > 0) {
+        height += trace.toolCalls.length * 120;
+      }
     }
   } else {
     // Plain text content
@@ -912,11 +1086,26 @@ function estimateMessageContentHeight(message: ChatRenderEntry['message']): numb
     height += Math.min(540, Math.max(64, Math.ceil(contentChars / 90) * 18));
   }
 
-  messageHeightEstimateCache.set(message, height);
+  messageHeightEstimateCache.set(message, { collapseProcess, height });
   return height;
 }
 
-function estimateGroupHeight(group: ChatRenderGroup): number {
+/**
+ * 合并 pill 折叠态的实际高度：单行（图标 + 文案 + 计数），与
+ * `.tool-call-grouped-header` 的 `padding: 2px 0` + `line-height: 1.5` 对齐。
+ * 挂载后由 ResizeObserver 实测覆盖，这里只保证首帧估算不把 6 条消息按
+ * 「每条 N 个工具 × 120px」算成一座山。
+ */
+const MERGED_TOOL_PILL_HEIGHT = 24;
+
+/**
+ * 执行过程段折叠后的实际高度：一行（`ExecutionTraceSection` 的折叠头，
+ * `font-size: 12px` + `padding: 2px 6px` + 图标 12px）。
+ * 与 `MERGED_TOOL_PILL_HEIGHT` 同量级；挂载后由 ResizeObserver 实测覆盖。
+ */
+const PROCESS_COLLAPSED_ROW_HEIGHT = 24;
+
+function estimateGroupHeight(group: ChatRenderGroup, collapseProcess: boolean): number {
   if (group.kind === 'subagent-notice') {
     // 单行紧凑通知：行高 16px + 上下各 8px padding + 8px 兜底。
     return 16 + 8 + 8 + 8;
@@ -927,17 +1116,26 @@ function estimateGroupHeight(group: ChatRenderGroup): number {
     return estimateDispatchCardHeight(group.itemCount);
   }
 
+  const plan = readCrossMessageToolPlan(group);
   let estimatedContentHeight = 0;
   let extraHeaderHeight = 0;
+  let renderedEntryCount = 0;
 
   for (let entryIndex = 0; entryIndex < group.entries.length; entryIndex++) {
+    // 被折叠进合并 pill 的后续消息只渲染零高度锚点，不占布局也不带消息头。
+    if (plan.headByTail.has(entryIndex)) continue;
+
     const entry = group.entries[entryIndex]!;
 
-    if (entryIndex > 0) {
+    if (renderedEntryCount > 0) {
       extraHeaderHeight += 28;
     }
+    renderedEntryCount += 1;
 
-    estimatedContentHeight += estimateMessageContentHeight(entry.message);
+    // 合并段首条渲染的是单行 pill，而不是它自己那 2 个工具卡。
+    estimatedContentHeight += plan.groups.has(entryIndex)
+      ? MERGED_TOOL_PILL_HEIGHT
+      : estimateMessageContentHeight(entry.message, collapseProcess);
   }
 
   return DEFAULT_GROUP_HEIGHT + estimatedContentHeight + extraHeaderHeight;

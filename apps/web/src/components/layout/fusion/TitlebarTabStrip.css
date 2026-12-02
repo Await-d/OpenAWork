@@ -127,6 +127,7 @@
 }
 
 .titlebar-tab-strip__home-button,
+.titlebar-tab-strip__sidebar-button,
 .titlebar-tab-strip__new-session-button,
 .titlebar-tab-strip__new-team-button {
   display: inline-flex;
@@ -159,6 +160,25 @@
 
 .titlebar-tab-strip__home-button[data-active='true'] {
   box-shadow: 0 0 0 2px color-mix(in oklch, var(--accent) 55%, transparent);
+}
+
+/* 手机档的会话侧栏开关（≤640px）。抽屉本身在 FusionSidebar 里，这里只承载入口：
+   标题栏是所有页面共用的横条，入口放在这里才不会像旧悬浮按钮那样压住聊天顶栏。 */
+.titlebar-tab-strip__sidebar-button {
+  width: calc(var(--spacing-3) * 2 + var(--spacing-1));
+  height: calc(var(--spacing-3) * 2 + var(--spacing-1));
+  padding: 0;
+  border: 1px solid var(--border-subtle);
+  background: transparent;
+  color: var(--fg-default);
+  border-radius: calc(var(--radius-sm) + 2px);
+}
+
+.titlebar-tab-strip__sidebar-button:hover,
+.titlebar-tab-strip__sidebar-button[aria-pressed='true'] {
+  border-color: var(--accent-border);
+  background: var(--accent-subtle);
+  color: var(--accent);
 }
 
 .titlebar-tab-strip__new-session-button {
@@ -199,12 +219,14 @@
 }
 
 .titlebar-tab-strip__home-button:active,
+.titlebar-tab-strip__sidebar-button:active,
 .titlebar-tab-strip__new-session-button:active,
 .titlebar-tab-strip__new-team-button:active {
   transform: translateY(1px);
 }
 
 .titlebar-tab-strip__home-button:focus-visible,
+.titlebar-tab-strip__sidebar-button:focus-visible,
 .titlebar-tab-strip__new-session-button:focus-visible,
 .titlebar-tab-strip__new-team-button:focus-visible {
   outline: 2px solid var(--accent);

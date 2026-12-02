@@ -97,7 +97,7 @@ describe('ChatMessageGroupList', () => {
     expect(bottomSpacerIndex).toBeGreaterThan(placeholderIndex);
   });
 
-  it('keeps consecutive tool-only messages at their original message positions', () => {
+  it('把连续纯工具消息折叠成一个 pill，锚点仍保持原始消息顺序', () => {
     const groups: ChatRenderGroup[] = [
       {
         kind: 'messages',
@@ -121,10 +121,18 @@ describe('ChatMessageGroupList', () => {
       />,
     );
 
-    const firstIndex = markup.indexOf('data-rendered-tool="tool-1"');
-    const secondIndex = markup.indexOf('data-rendered-tool="tool-2"');
-    expect(firstIndex).toBeGreaterThan(-1);
-    expect(secondIndex).toBeGreaterThan(firstIndex);
+    // 段首那条承载合并 pill（两条消息的工具合成一颗），因此只渲染一次。
+    expect(markup).toContain('tool-call-grouped');
+    expect(markup).not.toContain('data-rendered-tool="tool-1"');
+    expect(markup).not.toContain('data-rendered-tool="tool-2"');
+
+    // 被折叠的消息只保留零高度定位锚点，顺序与消息顺序一致——
+    // 搜索 / 右栏跳转 / 滚动锚点恢复都依赖 `data-message-id` 仍在 DOM 里。
+    const headIndex = markup.indexOf('data-message-id="assistant-tool-1"');
+    const tailIndex = markup.indexOf('data-message-id="assistant-tool-2"');
+    expect(headIndex).toBeGreaterThan(-1);
+    expect(tailIndex).toBeGreaterThan(headIndex);
+    expect(markup).toContain('data-merged-into="assistant-tool-1"');
   });
 
   it('通知落在同一助手群组的条目之间时渲染在两条消息之间（而非整组之后）', () => {
@@ -355,7 +363,7 @@ describe('resolveGroupHeight', () => {
 
 const STREAMING_GROUP_KEY = 'group-0';
 const VIRTUALIZATION_GROUP_COUNT = 32;
-const GROUP_GAP_PX = 24;
+const GROUP_GAP_PX = 8;
 const MEASURED_STREAMING_HEIGHT = 5000;
 const FILLER_MEASURED_HEIGHT = 166;
 

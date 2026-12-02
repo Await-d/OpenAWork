@@ -1,11 +1,12 @@
 import { useState, useEffect } from 'react';
+import { MEDIA } from '../../../styles/breakpoints.js';
 import BuildCodeBadge from './build-code-badge.js';
 
 export default function UpdateBanner() {
   const [updateAvailable, setUpdateAvailable] = useState(false);
   const [reg, setReg] = useState<ServiceWorkerRegistration | null>(null);
   const [compactViewport, setCompactViewport] = useState(() =>
-    typeof window !== 'undefined' ? window.matchMedia('(max-width: 767px)').matches : false,
+    typeof window !== 'undefined' ? window.matchMedia(MEDIA.mobile).matches : false,
   );
 
   useEffect(() => {
@@ -30,7 +31,7 @@ export default function UpdateBanner() {
       return;
     }
 
-    const mediaQuery = window.matchMedia('(max-width: 767px)');
+    const mediaQuery = window.matchMedia(MEDIA.mobile);
     const syncViewport = (event?: MediaQueryListEvent) => {
       setCompactViewport(event?.matches ?? mediaQuery.matches);
     };

@@ -594,7 +594,7 @@ const panelStyles = `
   box-sizing: border-box;
 }
 
-@media (max-width: 768px) {
+@media (max-width: 767px) {
   .iqp-wrapper {
     padding: 0 8px;
   }
@@ -611,7 +611,7 @@ const panelStyles = `
   box-shadow: var(--shadow-sm);
 }
 
-@media (max-width: 768px) {
+@media (max-width: 767px) {
   .inline-question-panel {
     border-radius: 10px;
   }
@@ -636,7 +636,7 @@ const panelStyles = `
   background: var(--bg-surface);
 }
 
-@media (max-width: 768px) {
+@media (max-width: 767px) {
   .iqp-header {
     padding: 8px 12px;
   }

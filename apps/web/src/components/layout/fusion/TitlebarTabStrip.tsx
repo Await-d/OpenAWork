@@ -82,6 +82,11 @@ export function TitlebarTabStrip({ theme, onToggleTheme }: TitlebarTabStripProps
   const clearClosedSessionTabIds = useUIStateStore((s) => s.clearClosedSessionTabIds);
   const selectedWorkspacePath = useUIStateStore((s) => s.selectedWorkspacePath);
   const selectedSshConnectionId = useUIStateStore((s) => s.selectedSshConnectionId);
+  // 手机档的会话侧栏入口：标题栏是 Fusion 布局里唯一在所有页面都常驻的横条，
+  // 把抽屉开关放在这里才能同时覆盖 chat / 会话列表 / 设置等页面（曾经是
+  // FusionSidebar 内一个 fixed 悬浮按钮，既压住聊天顶栏、又会被 0 宽容器裁掉）。
+  const leftSidebarOpen = useUIStateStore((s) => s.leftSidebarOpen);
+  const toggleLeftSidebar = useUIStateStore((s) => s.toggleLeftSidebar);
   // 当前项目名：与侧栏面板头部同源（别名优先），别名被重命名时通过订阅实时刷新。
   // 必须带上 SSH 连接维度：两台服务器上的同名目录是两个工作区，别名不共享。
   const projectDisplayName = useSyncExternalStore(subscribeWorkspaceAlias, () =>
@@ -93,7 +98,7 @@ export function TitlebarTabStrip({ theme, onToggleTheme }: TitlebarTabStripProps
   const { sessions, newSession, quickDeleteSession, isDeletingSession } = useSessions();
   const [dragFromIndex, setDragFromIndex] = useState<number | null>(null);
   const [tabMenu, setTabMenu] = useState<{ tabId: string; x: number; y: number } | null>(null);
-  const { stackedTeamTitlebar } = useTitlebarResponsiveState();
+  const { stackedTeamTitlebar, compactSidebarEntry } = useTitlebarResponsiveState();
   const { ref: tabListRef, attachRef: attachTabListRef } =
     useHorizontalWheelScroll<HTMLDivElement>();
 
@@ -389,6 +394,32 @@ export function TitlebarTabStrip({ theme, onToggleTheme }: TitlebarTabStripProps
       <div className="titlebar-tab-strip__home-slot">
         <TitlebarHomeButton active={isHomeActive} onClick={handleGoHome} />
       </div>
+      {compactSidebarEntry ? (
+        <button
+          type="button"
+          className="titlebar-tab-strip__sidebar-button"
+          aria-label={leftSidebarOpen ? '收起会话侧栏' : '展开会话侧栏'}
+          aria-pressed={leftSidebarOpen}
+          title={leftSidebarOpen ? '收起会话侧栏' : '展开会话侧栏'}
+          onClick={toggleLeftSidebar}
+        >
+          <svg
+            aria-hidden="true"
+            width="16"
+            height="16"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          >
+            <path d="M4 6h16" />
+            <path d="M4 12h16" />
+            <path d="M4 18h16" />
+          </svg>
+        </button>
+      ) : null}
       {projectDisplayName ? (
         <span
           className="titlebar-tab-strip__project-name"

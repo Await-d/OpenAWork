@@ -211,6 +211,41 @@ describe('ToolOutputPreview · 结果视图分发', () => {
     expect(times.some((value) => /^\d{2}:\d{2}:\d{2}$/.test(value))).toBe(true);
   });
 
+  it('session_read 的分页进度渲染成中文，且不暴露参数语法', () => {
+    const text = [
+      'Session: sess_9f2c',
+      'Messages: 43（仅显示最近 20 条，即第 24–43 条）',
+      'Pagination: 更早还有 23 条 → 传 before=24 ｜ 已到最新',
+      '',
+      '[Message 24/43] user (2026-01-02T03:04:05.000Z)',
+      '你好',
+    ].join('\n');
+
+    const { container } = render(<ToolOutputPreview toolName="session_read" output={text} />);
+
+    const pagination = container.querySelector('.session-read-pagination')?.textContent ?? '';
+    expect(pagination).toContain('更早还有 23 条');
+    expect(pagination).toContain('已到最新');
+    // `传 before=24` 是给模型的续读指令，不该摊给用户。
+    expect(pagination).not.toContain('传 before=');
+    expect(pagination).not.toContain('→');
+  });
+
+  it('session_read 全量覆盖时不渲染分页进度（「已到最早 · 已到最新」是噪音）', () => {
+    const text = [
+      'Session: sess_9f2c',
+      'Messages: 1',
+      'Pagination: 已到最早 ｜ 已到最新',
+      '',
+      '[Message 1/1] user (2026-01-02T03:04:05.000Z)',
+      '你好',
+    ].join('\n');
+
+    const { container } = render(<ToolOutputPreview toolName="session_read" output={text} />);
+
+    expect(container.querySelector('.session-read-pagination')).toBeNull();
+  });
+
   it('渠道消息数组 → 行卡', () => {
     const { container } = render(
       <ToolOutputPreview

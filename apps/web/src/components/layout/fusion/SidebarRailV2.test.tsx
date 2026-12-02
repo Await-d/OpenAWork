@@ -62,6 +62,17 @@ describe('SidebarRailV2', () => {
     expect(preloadRouteModuleByPath).toHaveBeenCalledWith('/team');
   });
 
+  it('已在会话页时点对话：发重置信号并把地址收回 /chat', () => {
+    // 只发信号不改地址时，路由参数仍是旧会话 id —— 随后点**同一个会话**不会触发
+    // 切换（`sessionId` 没变 → 切换 effect 不重跑），页面停在欢迎页不响应。
+    renderRail({}, '/chat/session-1');
+
+    fireEvent.click(screen.getByRole('button', { name: '对话' }));
+
+    expect(screen.getByTestId('location-probe').textContent).toBe('/chat');
+    expect(useUIStateStore.getState().resetToWelcomeSignal?.route).toBe('chat');
+  });
+
   it('Panel 收起时点击对话或团队图标重新展开 Panel', () => {
     useUIStateStore.setState({ leftSidebarOpen: false });
 

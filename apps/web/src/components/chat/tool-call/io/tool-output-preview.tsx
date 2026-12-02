@@ -30,6 +30,8 @@ import {
   extractReviewChangesFromOutput,
   ReviewStatusPreview,
 } from '../previews/review-status-preview.js';
+import { PermissionDetailPreview } from '../previews/permission-detail-preview.js';
+import { buildPermissionDetailView } from '../shared/permission-detail-view.js';
 import { SuccessConfirmPreview } from '../previews/success-confirm-preview.js';
 import {
   TaskListPreview,
@@ -58,6 +60,7 @@ import { parseLspLocations } from '../shared/lsp-location-view.js';
 import { parseLspPrepareRename } from '../shared/lsp-prepare-rename-view.js';
 import { parseSessionSearchHits } from '../shared/session-search-view.js';
 import { resolveMcpBuiltinBridge } from '../shared/mcp-builtin-alias.js';
+import { resolveToolInvokeBridge } from '../shared/tool-invoke-alias.js';
 import { parseLspSymbols } from '../shared/lsp-symbol-view.js';
 import { extractMcpToolList, McpToolListPreview } from '../previews/mcp-tool-list-preview.js';
 import { ToolSearchPreview } from '../previews/tool-search-preview.js';
@@ -233,12 +236,28 @@ function renderToolOutputBody({
   if (shouldRenderFailureCard(rawOutput, isError)) {
     return <ToolFailurePreview output={rawOutput} isError />;
   }
-  // MCP 通道（扁平 `mcp__<server>__<tool>` / legacy `mcp_call`）先归一化成内置工具名，
-  // 并把信封剥成内层载荷：下游所有内置分支就此天然生效，不必为每个 server 再写一段
-  // 「剥壳 + 派发」。认不出对应关系时保持原样，继续走 McpResultPreview。
-  const bridge = resolveMcpBuiltinBridge(rawToolName, rawOutput, input);
-  const normalized = bridge?.toolName ?? rawToolName;
-  const previewOutput = bridge?.output ?? rawOutput;
+  // `tool_invoke` 与 MCP 通道是**串联的两级**归一，顺序不可颠倒：
+  //
+  // 1. `tool_invoke({ tool, arguments })` 先解出内层工具名与内层参数。网关侧把它
+  //    解包执行、但**呈报名仍是 `tool_invoke`**，所以前端必须自己还原，否则
+  //    「同一个工具换一个入口就失去可视化」——`tool_invoke({tool:'codegraph_search'})`
+  //    落通用字段表，而直接调 `codegraph_search` 有专属卡片。
+  // 2. 解出的内层名可能本身就是扁平 MCP 名（`mcp__lsp__hover`），再过 MCP 归一
+  //    决定有没有内置对应、并把信封剥成内层载荷。
+  //
+  // 反过来（先 MCP 后 tool_invoke）拿不到内层参数：`tool_invoke` 的入参里没有
+  // `serverId` / `toolName` 字段，MCP 归一会直接判成「不是 MCP 调用」。
+  const invokeBridge = resolveToolInvokeBridge(rawToolName, rawOutput, input);
+  const innerToolName = invokeBridge?.toolName ?? rawToolName;
+  const innerOutput = invokeBridge?.output ?? rawOutput;
+  // 内层入参必须一路带下去：下游 `resolveSymbolsFilePath(input)` / `input['limit']`
+  // 读的都是它；继续用外层 `{ tool, arguments }` 会让那些分支静默拿不到字段。
+  const innerInput = invokeBridge?.input ?? input;
+
+  const bridge = resolveMcpBuiltinBridge(innerToolName, innerOutput, innerInput);
+  const normalized = bridge?.toolName ?? innerToolName;
+  const previewOutput = bridge?.output ?? innerOutput;
+  const previewInput = innerInput;
   const toolName = normalized;
   const isTodoFamily =
     normalized === 'todoread' ||
@@ -275,7 +294,7 @@ function renderToolOutputBody({
   if (normalized === 'lsp_symbols') {
     const symbols = parseLspSymbols(previewOutput);
     if (symbols) {
-      const filePath = resolveSymbolsFilePath(input);
+      const filePath = resolveSymbolsFilePath(previewInput);
       return <LspSymbolPreview entries={symbols} {...(filePath ? { filePath } : {})} />;
     }
   }
@@ -360,6 +379,22 @@ function renderToolOutputBody({
   if (normalized === 'workspace_review_status') {
     const data = extractReviewChangesFromOutput(previewOutput);
     if (data) return <ReviewStatusPreview data={data} />;
+  }
+
+  // 注意：**不要**在这里给 `workspace_review_diff` 加分支。
+  //
+  // 它的输出是 `{ path, filePath, diff }`，而 `shared-ui` 的 `resolveDiffView`
+  // 已经能识别这个形状——`block-tool-call.tsx` 的 `hasDiff` 因此为 true，卡片走
+  // 文件头 + `UnifiedCodeDiff` 的既有 diff 分支，`ToolOutputPreview` 根本不会被调到。
+  // 在这里写分支就是死代码（曾实际发生过：写完、加完测试、截图才看出它从未执行）。
+  // 守卫：`tool-visualization-coverage.test.ts` 断言台账标 `shape-based` 的工具
+  // 不得出现在本文件的任何分支里。
+
+  // 权限请求详情：`{ request: { toolName, riskLevel, status, decision, …, execution } }`。
+  // `{ request: null }` 也是合法结果（已被清理 / 不属于当前用户），视图模型自己区分。
+  if (normalized === 'permission_get') {
+    const view = buildPermissionDetailView(previewOutput);
+    if (view) return <PermissionDetailPreview view={view} />;
   }
 
   // Task tools：create / update 也返回 `{ task }`，与 list / get 共用任务卡，
@@ -454,7 +489,7 @@ function renderToolOutputBody({
   if (normalized === 'tool_search') {
     const view = parseToolSearchOutput(previewOutput);
     if (view) {
-      const limit = typeof input?.['limit'] === 'number' ? input['limit'] : undefined;
+      const limit = typeof previewInput?.['limit'] === 'number' ? previewInput['limit'] : undefined;
       return <ToolSearchPreview view={view} {...(limit !== undefined ? { limit } : {})} />;
     }
   }
@@ -538,9 +573,9 @@ function renderToolOutputBody({
 
   // 从未经截断标记剥离的载荷判定完整性，保留完整信封供原始结果复制。
   const originalBridge = resolveMcpBuiltinBridge(
-    rawToolName,
+    innerToolName,
     parseStoredJsonOutput(originalOutput),
-    input,
+    previewInput,
   );
   const fileChanges = parseFileChangeResult(originalBridge?.output ?? originalOutput);
   if (fileChanges)

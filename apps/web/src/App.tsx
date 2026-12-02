@@ -73,6 +73,7 @@ import { usePrefersReducedMotion } from './hooks/ui/usePrefersReducedMotion.js';
 import { PRELOADABLE_ROUTE_MODULES } from './routes/preloadable-route-modules.js';
 import { IslandReporter } from './island/island-reporter.js';
 import {
+  AppDialogHost,
   DEFAULT_FILE_ICON_THEME,
   FileIconThemeProvider,
   isFileIconThemeId,
@@ -779,6 +780,11 @@ export default function App() {
   // 锁定时全屏遮罩，阻断主界面交互。解锁后 Rust 端会 emit
   // 'lock-state-changed'（locked=false），desktopLocked 随之变 false 自动隐藏 overlay。
   // 关闭确认弹窗必须一起渲染：锁定状态下点 X 同样需要给出应用内确认。
+  //
+  // 但**不挂** `<ConfirmDialogHost />`：确认弹窗的层级高于解锁遮罩（10100 > 9999），
+  // 锁定瞬间若有未决确认会把解锁框盖住，用户得先处理删除再解锁——锁屏必须优先。
+  // 宿主缺席期间未决请求会随卸载收口为「取消」（见 ConfirmDialogHost 的 cleanup），
+  // 解锁后重新点一次即可。
   if (desktopLocked) {
     return (
       <>
@@ -795,6 +801,7 @@ export default function App() {
     return (
       <FileIconThemeProvider theme={effectiveFileIconTheme} mode={theme}>
         <CloseConfirmDialog />
+        <AppDialogHost />
         <AboutDialog />
         {desktopBootstrapError ? (
           <DesktopGatewayRecovery
@@ -824,6 +831,7 @@ export default function App() {
   return (
     <FileIconThemeProvider theme={effectiveFileIconTheme} mode={theme}>
       <CloseConfirmDialog />
+      <AppDialogHost />
       <AboutDialog />
       {showOnboarding && (
         <OnboardingModal

@@ -12,6 +12,7 @@ import type { GatewayStatus } from './app-sidebar/app-sidebar-hooks.js';
 import { AppSidebarTeamMenus } from './app-sidebar/AppSidebarTeamMenus.js';
 import { useChatWorkspaceActions } from './app-sidebar/use-chat-workspace-actions.js';
 import { BrandLogo } from '@openAwork/shared-ui';
+import { toast } from '../common/feedback/ToastNotification.js';
 import { TOP_NAV_ITEMS, BOTTOM_NAV_ITEMS, railIcon } from './nav/RailIcon.js';
 import type { NavItem } from './nav/RailIcon.js';
 import { useUIStateStore } from '../../stores/ui/uiState.js';
@@ -20,6 +21,9 @@ import { useSessions } from '../../hooks/workspace/useSessions.js';
 import { useTeamSidebarSessions } from '../../hooks/workspace/useTeamSidebarSessions.js';
 import NotificationCenter from './notification/NotificationCenter.js';
 import { SessionSidebarSessionRow } from './sidebar/SessionSidebarSessionRow.js';
+import { SessionOlderToggle } from './sidebar/SessionOlderToggle.js';
+import { SessionLoadMoreToggle } from './sidebar/SessionLoadMoreToggle.js';
+import { useSessionRecencyTrim } from './sidebar/use-session-recency-trim.js';
 import { useSidebarTeamActions } from './sidebar/use-sidebar-team-actions.js';
 import { AppSidebarTeamGroupSection } from './app-sidebar/AppSidebarTeamGroupSection.js';
 import { AppSidebarBottomCluster } from './app-sidebar/AppSidebarBottomCluster.js';
@@ -141,7 +145,22 @@ export default function AppSidebar({
     quickExportSession,
     exportSessionAsMarkdown,
     exportSessionAsJson,
+    hasMoreSessions,
+    isLoadingMoreSessions,
+    loadMoreSessions,
   } = useSessions();
+
+  /**
+   * 每个工作区默认只渲染「昨天到今天」活跃过的会话，更早的收进组底部按钮。
+   *
+   * 与融合侧栏（`FusionSidebarChatGroupSection`）共用同一套裁剪：两套布局的口径
+   * 必须一致，否则同一批会话在经典布局里全量铺开、在融合布局里被收起来。
+   * 搜索态关闭窗口——搜索是主动找某条会话的行为，历史会话被藏起来就会搜不到。
+   */
+  const { trimGroup, loadOlder } = useSessionRecencyTrim({
+    disabled: sessionSearch.trim().length > 0,
+    refreshToken: groupedSessionTrees,
+  });
 
   // 新建会话：统一走 newSession，工作区按「点击来源」解析（当前会话 → 全局选中值）。
   const handleNewTask = useCallback(() => {
@@ -716,6 +735,9 @@ export default function AppSidebar({
                 // 从 groupedSessionTrees 中查找对应的 roots（树形结构）
                 const treeGroup = groupedSessionTrees.find((tg) => tg.groupKey === groupKey);
                 const roots = treeGroup?.roots ?? [];
+                // 组标题计数仍取全量（`actualSessionCount`），只有渲染树被窗口裁剪——
+                // 把计数改成「可见条数」会让用户以为会话丢了。
+                const recencyTrim = trimGroup(groupKey, roots);
                 return (
                   <div
                     key={groupKey}
@@ -875,7 +897,7 @@ export default function AppSidebar({
                         gap: 1,
                       }}
                     >
-                      {roots.map((node) => (
+                      {recencyTrim.roots.map((node) => (
                         <SessionSidebarSessionRow
                           key={node.session.id}
                           activeSessionId={currentSessionId ?? undefined}
@@ -917,6 +939,20 @@ export default function AppSidebar({
                             : '当前筛选条件下暂无匹配会话。'}
                         </div>
                       )}
+                      {/* 先放本地窗口外的，本地放完才提示去服务端拉（两者同时出现会让人
+                          分不清「点了会发生什么」，且先拉服务端白多一次往返）。 */}
+                      {recencyTrim.nextBatchSize > 0 ? (
+                        <SessionOlderToggle
+                          nextBatchSize={recencyTrim.nextBatchSize}
+                          hiddenCount={recencyTrim.hiddenCount}
+                          onLoadOlder={() => loadOlder(groupKey)}
+                        />
+                      ) : hasMoreSessions ? (
+                        <SessionLoadMoreToggle
+                          isLoading={isLoadingMoreSessions}
+                          onLoadMore={() => void loadMoreSessions()}
+                        />
+                      ) : null}
                     </div>
                   </div>
                 );
@@ -1197,7 +1233,7 @@ export default function AppSidebar({
                 }}
                 onExportMarkdown={() => exportSessionAsMarkdown(contextMenu.sessionId)}
                 onExportJson={() => exportSessionAsJson(contextMenu.sessionId)}
-                onClearMessages={() => alert('清空功能开发中')}
+                onClearMessages={() => toast('清空消息功能开发中', 'info')}
                 onPin={() => togglePinSession(contextMenu.sessionId)}
                 onDelete={() => void quickDeleteSession(contextMenu.sessionId)}
               />

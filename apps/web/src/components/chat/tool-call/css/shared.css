@@ -426,28 +426,57 @@ a.tool-call-block-web-result:focus-visible {
   background: var(--bg-elevated);
 }
 
-.tool-call-block-web-result-avatar[data-tone='0'] {
+/* ── 首字母色块色板（6 档）──
+ *
+ * **三张卡共用这一处定义**，各自只保留尺寸 / 字号：
+ *   - `.tool-call-block-web-result-avatar` → webfetch 的结构化结果卡
+ *   - `.web-search-item-avatar`           → websearch 结果卡
+ *   - `.result-row-avatar`                → 管理类 / 渠道读取类结果卡（ResultViewPreview）
+ *
+ * 合并的理由是实证的：这三套原先各写一份、内容完全相同，而“把语义色从装饰里抽走”
+ * 那次只改了两处，`.result-row-avatar` 被漏掉——管理类全部工具（memory_manage /
+ * plugin_manage / schedule_manage / agent_manage / models / 渠道读取）的首字母方块
+ * 仍把红（complement）/ 绿（success）/ 琥珀（contrast）当装饰色。**新增第四个 avatar
+ * 时必须把类名加进这组选择器**，不要另写一份色板。
+ *
+ * 色相选择：**只用** accent（靖青）与 aux（靖蓝）两个非语义色相。success / contrast /
+ * complement 在产品规范里分别钉在「成功 / 警告 / 危险」上，拿它们做首字母底色会让
+ * 一个红方块被读成「这条失败了」（现场：红色 EX 方块被当成失败项）。同族不同明度
+ * 足以区分相邻行，又不会被赋予任何状态含义。 */
+.tool-call-block-web-result-avatar[data-tone='0'],
+.web-search-item-avatar[data-tone='0'],
+.result-row-avatar[data-tone='0'] {
   background: color-mix(in oklch, var(--accent) 78%, var(--bg-elevated));
 }
 
-.tool-call-block-web-result-avatar[data-tone='1'] {
+.tool-call-block-web-result-avatar[data-tone='1'],
+.web-search-item-avatar[data-tone='1'],
+.result-row-avatar[data-tone='1'] {
   background: color-mix(in oklch, var(--aux) 78%, var(--bg-elevated));
 }
 
-.tool-call-block-web-result-avatar[data-tone='2'] {
-  background: color-mix(in oklch, var(--success) 78%, var(--bg-elevated));
+.tool-call-block-web-result-avatar[data-tone='2'],
+.web-search-item-avatar[data-tone='2'],
+.result-row-avatar[data-tone='2'] {
+  background: color-mix(in oklch, var(--accent) 50%, var(--aux) 50%);
 }
 
-.tool-call-block-web-result-avatar[data-tone='3'] {
-  background: color-mix(in oklch, var(--contrast) 78%, var(--bg-elevated));
+.tool-call-block-web-result-avatar[data-tone='3'],
+.web-search-item-avatar[data-tone='3'],
+.result-row-avatar[data-tone='3'] {
+  background: color-mix(in oklch, var(--accent) 92%, var(--bg-elevated));
 }
 
-.tool-call-block-web-result-avatar[data-tone='4'] {
-  background: color-mix(in oklch, var(--complement) 78%, var(--bg-elevated));
+.tool-call-block-web-result-avatar[data-tone='4'],
+.web-search-item-avatar[data-tone='4'],
+.result-row-avatar[data-tone='4'] {
+  background: color-mix(in oklch, var(--aux) 92%, var(--bg-elevated));
 }
 
-.tool-call-block-web-result-avatar[data-tone='5'] {
-  background: color-mix(in oklch, var(--accent) 50%, var(--contrast) 50%);
+.tool-call-block-web-result-avatar[data-tone='5'],
+.web-search-item-avatar[data-tone='5'],
+.result-row-avatar[data-tone='5'] {
+  background: color-mix(in oklch, var(--accent) 30%, var(--aux) 70%);
 }
 
 .tool-call-block-web-result-main {

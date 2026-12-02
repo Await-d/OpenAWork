@@ -1,5 +1,5 @@
-import { useState } from 'react';
 import { CopyBtn } from './copy-btn.js';
+import { usePreferenceDrivenExpanded } from './use-preference-driven-expanded.js';
 import { useIsInsideExpandedToolCard } from './tool-card-expansion.js';
 
 /**
@@ -32,7 +32,9 @@ export function ExpandableOutput({
   const isLongByLines = lineCount > maxLines;
   const isLong = isLongByChars || isLongByLines;
 
-  const [expanded, setExpanded] = useState(defaultExpanded);
+  // 必须随偏好变化（`usePreferenceDrivenExpanded`，与 `useState` 签名一致）：
+  // 切到「完全不折叠」后，已挂载的输出块也要跟着展开。
+  const [expanded, setExpanded] = usePreferenceDrivenExpanded(defaultExpanded);
   const isInsideExpandedCard = useIsInsideExpandedToolCard();
   const effectiveExpanded = expanded || isInsideExpandedCard;
 

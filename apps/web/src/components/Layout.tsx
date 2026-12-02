@@ -65,7 +65,16 @@ export default function Layout({ theme = 'dark', onToggleTheme }: LayoutProps = 
           shared.setPendingConfirmDialog(null);
         }}
       />
-      <style>{`@keyframes layout-titlebar-slide-down { from { opacity:0; transform:translateY(-10px); } to { opacity:1; transform:translateY(0); } }
+      {/*
+        终帧必须是 transform: none，不能写 translateY(0)。
+
+        animation-fill-mode: both 会把终帧样式**永久**留在元素上，而任何非 none 的
+        transform 都会让该元素成为其后代 position: fixed 的包含块。第 1 个子节点是
+        FusionSidebar（手机端宽度为 0 + overflow: hidden），它的会话侧栏抽屉与入口按钮
+        都是 fixed —— 一旦包含块变成这个 0 宽容器，抽屉就会被整体裁剪，手机端完全打不开
+        会话列表（且 jsdom 测试无布局，测不出来）。
+      */}
+      <style>{`@keyframes layout-titlebar-slide-down { from { opacity:0; transform:translateY(-10px); } to { opacity:1; transform:none; } }
 .layout-switch-wrapper > *:nth-child(1) { animation:layout-titlebar-slide-down 320ms cubic-bezier(0.22,0.61,0.36,1) both; animation-delay:0ms; }
 .layout-switch-wrapper > *:nth-child(2) { animation-delay:50ms; }
 .layout-switch-wrapper > *:nth-child(3) { animation-delay:100ms; }

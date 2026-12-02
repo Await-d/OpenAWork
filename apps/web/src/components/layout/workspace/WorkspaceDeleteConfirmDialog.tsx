@@ -1,3 +1,4 @@
+import { useEffect } from 'react';
 import type { CSSProperties } from 'react';
 import { UNBOUND_WORKSPACE_LABEL } from '../../../utils/session/session-grouping.js';
 
@@ -21,18 +22,26 @@ const styles: Record<string, CSSProperties> = {
     justifyContent: 'center',
     zIndex: 1000,
     padding: 16,
+    // 与 ModalShell 同口径：遮罩可滚动，卡片有高度上限（内容再多也关得掉）。
+    overflowY: 'auto',
+    overscrollBehavior: 'contain',
   },
   dialog: {
     width: 440,
     maxWidth: 'calc(100vw - 32px)',
     borderRadius: 16,
     border: '1px solid color-mix(in oklch, var(--danger) 20%, var(--border-subtle))',
-    background: 'linear-gradient(180deg, var(--bg-overlay) 0%, var(--bg-base)',
+    background: 'linear-gradient(180deg, var(--bg-overlay) 0%, var(--bg-base))',
     boxShadow: 'var(--shadow-lg)',
     padding: 20,
     display: 'flex',
     flexDirection: 'column',
     gap: 16,
+    // 内联样式只能写一个长度单位：用 `vh`（全平台支持）而不是 `dvh`。
+    maxHeight: 'calc(100vh - 32px)',
+    minHeight: 0,
+    overflowY: 'auto',
+    overscrollBehavior: 'contain',
   },
   badge: {
     display: 'inline-flex',
@@ -133,6 +142,19 @@ export function WorkspaceDeleteConfirmDialog({
   sessionCount,
   workspaceLabel,
 }: WorkspaceDeleteConfirmDialogProps) {
+  // Esc = 取消。**必须挂在 window 上**：原来挂在 dialog 元素上，而该元素没有
+  // `tabIndex`，焦点不在内部按钮时按键根本传不进来 —— 用户按 Esc 毫无反应。
+  // 删除进行中（`deleting`）不允许关闭，否则请求还在飞、弹窗已经消失。
+  // 钩子写在 `if (!open)` 之前，避免「条件调用 hook」。
+  useEffect(() => {
+    if (!open || deleting) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') onCancel();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, deleting, onCancel]);
+
   if (!open) {
     return null;
   }
@@ -141,17 +163,7 @@ export function WorkspaceDeleteConfirmDialog({
 
   return (
     <div style={styles.overlay}>
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-label="确认删除工作区"
-        style={styles.dialog}
-        onKeyDown={(event) => {
-          if (event.key === 'Escape' && !deleting) {
-            onCancel();
-          }
-        }}
-      >
+      <div role="dialog" aria-modal="true" aria-label="确认删除工作区" style={styles.dialog}>
         <span style={styles.badge}>{isBulkDelete ? '批量删除' : '移除工作区'}</span>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
           <h3 style={styles.title}>

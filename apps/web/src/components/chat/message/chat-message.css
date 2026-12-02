@@ -4,6 +4,7 @@
 @import '../tool-call/css/base.css';
 @import '../tool-call/css/batch.css';
 @import '../tool-call/css/run-code.css';
+@import '../tool-call/css/web-search.css';
 @import '../tool-call/css/shared.css';
 @import '../tool-call/css/image-preview.css';
 @import '../tool-call/css/previews.css';
@@ -41,11 +42,22 @@
   display: none;
 }
 
+/*
+ * 组内相邻消息的间距（同一角色的连续消息）。
+ *
+ * `gap` 是「行与行之间的**外**部间距」，而相邻两行各自还有 `padding: 6px 0`，
+ * 后续行又因 `is-grouped` 带 `margin-top: -2px`——所以用户真正看到的内容间距是
+ * `gap + 6 - 2 = gap + 4`。gap 取 2px 对应视觉 6px（原 6px 对应 10px，偏松）。
+ *
+ * **虚拟列表有同名常量** `chat-message-group-list.tsx` 的 `GROUP_INNER_GAP_PX`
+ * （同一组被切成多个 virtual block 时用它补间距，绝对定位不吃 flex gap）。
+ * 改这里必须同步那一处，否则长会话（≥32 组）与短会话的组内节奏会分叉。
+ */
 .chat-message-group {
   display: flex;
   width: 100%;
   flex-direction: column;
-  gap: 6px;
+  gap: 2px;
   padding: 0;
 }
 
@@ -423,13 +435,31 @@
   background: var(--bg-overlay);
   border: 1px solid var(--border-subtle);
   box-shadow: 0 4px 14px -8px var(--bg-base);
-  opacity: 0;
-  pointer-events: none;
-  transform: translateY(-4px);
   transition:
     opacity 130ms ease,
     transform 130ms ease;
   z-index: 3;
+}
+
+/*
+ * 「hover 才显形」只在**精确指针**下生效 —— 触屏上它等于「永久不可用」。
+ *
+ * 收敛前这三条是写在基础规则里的无条件声明，于是平板（触屏没有 hover）上
+ * 复制 / 收藏按钮既看不见也**点不到**：`pointer-events: none` 让触摸事件穿透，
+ * `:focus-within` 也进不去（按钮处于不可点状态，无法通过点击取得焦点）。
+ * 现场表现就是「平板上复制不了消息、点不到收藏」。
+ *
+ * 写法上刻意把**隐藏规则**包进 `hover: hover`，而不是在 `hover: none` 里补
+ * 显示规则：后者要为每个控件各写一条，漏一个就静默不可用 —— 终端复制按钮
+ * （`tool-call/css/previews.css`）用的正是前者，消息复制按钮漏了，这就是成因。
+ * 新增任何 hover 显形控件时照抄这个结构。
+ */
+@media (hover: hover) and (pointer: fine) {
+  .chat-message-hover-actions {
+    opacity: 0;
+    pointer-events: none;
+    transform: translateY(-4px);
+  }
 }
 
 .chat-message-row:hover .chat-message-hover-actions,

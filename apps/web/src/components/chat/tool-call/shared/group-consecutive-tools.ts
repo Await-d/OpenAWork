@@ -52,7 +52,14 @@ export function resolveGroupKey(
   toolName: string,
   kind?: AssistantTraceToolCall['kind'],
 ): string | undefined {
-  const lower = toolName.trim().toLowerCase();
+  // 历史数据里存在缺少 `toolName` 的 tool part（实测一个会话的 `part_v2` 里有
+  // 396 处是 `{type, callID, tool, state}` 这种旧 schema）。上游归一化并不保证
+  // 每条路径都补上 `'tool'` 兜底，所以这里对非字符串入参返回 `undefined`
+  // 而不是抛错——一条脏数据不该让整个消息列表白屏。
+  const lower = (typeof toolName === 'string' ? toolName : '').trim().toLowerCase();
+  if (lower.length === 0) {
+    return undefined;
+  }
 
   // MCP calls (by kind, or by name convention) all bucket together,
   // regardless of which specific MCP tool was invoked.

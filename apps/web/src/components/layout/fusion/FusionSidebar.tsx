@@ -62,6 +62,7 @@ import { useWorkspaceGroupPathEdit } from '../workspace/use-workspace-group-path
 import { WorkspacePathEditDialog } from '../workspace/WorkspacePathEditDialog.js';
 import { migrateSessionWorkspaceToPath } from '../workspace/workspace-group-path-edit.js';
 import { requestSessionListRefresh } from '../../../utils/session/session-list-events.js';
+import { MEDIA } from '../../../styles/breakpoints.js';
 import '../sidebar/sidebar-interactions.css';
 
 export interface FusionSidebarProps {
@@ -217,25 +218,6 @@ const NEW_SESSION_BTN_STYLE: CSSProperties = {
   borderTop: '1px solid var(--border-subtle)',
 };
 
-const MOBILE_TRIGGER_STYLE: CSSProperties = {
-  position: 'fixed',
-  top: 'calc(var(--spacing-4) + var(--spacing-5) + var(--spacing-2))',
-  left: 'var(--spacing-2)',
-  width: 38,
-  height: 38,
-  display: 'flex',
-  alignItems: 'center',
-  justifyContent: 'center',
-  borderRadius: 10,
-  border: '1px solid var(--border-default)',
-  background: 'color-mix(in srgb, var(--bg-surface) 94%, transparent)',
-  color: 'var(--fg-default)',
-  boxShadow: 'var(--shadow-md)',
-  backdropFilter: 'blur(16px)',
-  cursor: 'pointer',
-  zIndex: 30,
-};
-
 const MOBILE_BACKDROP_STYLE: CSSProperties = {
   position: 'fixed',
   inset: 0,
@@ -248,9 +230,13 @@ const MOBILE_DRAWER_STYLE: CSSProperties = {
   position: 'absolute',
   top: 'calc(var(--spacing-4) + var(--spacing-5) + var(--spacing-2))',
   left: 'var(--spacing-2)',
-  bottom: 'var(--spacing-2)',
-  width: 'min(86vw, 320px)',
+  // 让出 iOS 底部安全区：贴到 8px 时底部「新建会话」会被 Home Indicator 压住。
+  bottom: 'calc(var(--spacing-2) + env(safe-area-inset-bottom, 0px))',
+  // 320px 在 375px 屏上只剩 55px 给对话区，而列表本身又窄到放不下
+  // 「工作区名 + 会话标题 + 时间」三列；92vw 兼顾可读性与「还能看到背后在聊什么」。
+  width: 'min(92vw, 360px)',
   maxWidth: 'calc(100vw - (var(--spacing-2) * 2))',
+  overscrollBehavior: 'contain',
   display: 'flex',
   flexDirection: 'column',
   borderRadius: 'var(--radius-lg)',
@@ -277,7 +263,7 @@ function isCompactFusionSidebarViewport(): boolean {
     return false;
   }
 
-  return window.matchMedia('(max-width: 640px)').matches;
+  return window.matchMedia(MEDIA.compactMobile).matches;
 }
 
 export function FusionSidebar({
@@ -438,6 +424,9 @@ export function FusionSidebar({
     hoveredSessionId,
     setHoveredSessionId,
     isDeletingSession,
+    hasMoreSessions,
+    isLoadingMoreSessions,
+    loadMoreSessions,
     sessionSearch,
     setSessionSearch,
     newSession,
@@ -656,6 +645,12 @@ export function FusionSidebar({
 
   const openChatSession = (sessionIdToOpen: string) => {
     preloadChatRoute(sessionIdToOpen);
+    // 手机端的抽屉是**模态**的：点选会话后必须收起，否则它会继续盖住刚切换到的会话，
+    // 用户还得多点一次遮罩才能看到内容——这正是「手机上不好切换会话」的体感来源。
+    // 桌面端的 Panel 是行内占位、不是模态，保持不变（由用户主动点收起按钮）。
+    if (compactViewport) {
+      setLeftSidebarOpen(false);
+    }
     void navigate(`/chat/${sessionIdToOpen}`);
   };
 
@@ -795,7 +790,7 @@ export function FusionSidebar({
       return;
     }
 
-    const viewportQuery = window.matchMedia('(max-width: 640px)');
+    const viewportQuery = window.matchMedia(MEDIA.compactMobile);
     const updateCompactViewport = () => setCompactViewport(viewportQuery.matches);
 
     updateCompactViewport();
@@ -811,6 +806,23 @@ export function FusionSidebar({
       setPeekWorkspacePath(null);
     }
   }, [compactViewport]);
+
+  /**
+   * 手机端抽屉与桌面「侧栏面板展开」是**两种语义**：桌面默认展开是有意的
+   * （Rail + Panel 常驻占位），而抽屉是模态的——沿用桌面持久化下来的 true 会
+   * 让手机一进页面就被抽屉盖住对话区，用户第一反应就是「怎么一直挡着」。
+   *
+   * 因此进入紧凑视口时强制收起一次。ref 守卫保证只在本次挂载内跑一次：
+   * 用户之后手动打开（或从 /settings 等页面回来）不会被反复抢走。
+   */
+  const mobileSidebarAutoCollapsedRef = useRef(false);
+  useEffect(() => {
+    if (!compactViewport || mobileSidebarAutoCollapsedRef.current) {
+      return;
+    }
+    mobileSidebarAutoCollapsedRef.current = true;
+    setLeftSidebarOpen(false);
+  }, [compactViewport, setLeftSidebarOpen]);
 
   // Panel 收起(expanded: true → false)时，如果焦点还留在 Panel 内部
   // (例如刚点击的会话行)，需要主动挪走。Panel 收起后会被打上
@@ -838,6 +850,17 @@ export function FusionSidebar({
   };
 
   const mobileDrawerOpen = compactViewport && leftSidebarOpen;
+  /**
+   * 面板头部图标按钮：桌面的 26px 在手机上点不中（「＋ 新建工作空间」尤其关键），
+   * 紧凑视口统一放大到 34px。
+   */
+  const headerIconButtonStyle: CSSProperties = compactViewport
+    ? { ...PANEL_ICON_BUTTON_STYLE, width: 34, height: 34 }
+    : PANEL_ICON_BUTTON_STYLE;
+  /** 抽屉底部的「新建会话」是手机端最常用的入口，抬高到 44px 触摸高度。 */
+  const newSessionButtonStyle: CSSProperties = compactViewport
+    ? { ...NEW_SESSION_BTN_STYLE, padding: '13px 12px', fontSize: 13 }
+    : NEW_SESSION_BTN_STYLE;
   const panelContent = (
     <>
       {/* 项目名 + 路径 + 菜单 / 团队专属 Header */}
@@ -858,7 +881,7 @@ export function FusionSidebar({
                 title="新建工作空间"
                 aria-label="新建工作空间"
                 onClick={handleNewTeamWorkspace}
-                style={PANEL_ICON_BUTTON_STYLE}
+                style={headerIconButtonStyle}
               >
                 <svg
                   aria-hidden="true"
@@ -882,7 +905,7 @@ export function FusionSidebar({
                   title="收起面板"
                   aria-label="收起面板"
                   onClick={() => setLeftSidebarOpen(false)}
-                  style={PANEL_ICON_BUTTON_STYLE}
+                  style={headerIconButtonStyle}
                 >
                   <svg
                     aria-hidden="true"
@@ -934,13 +957,44 @@ export function FusionSidebar({
               <span style={PANEL_PATH_STYLE}>{workspaceSubtitleText || '\u00a0'}</span>
             </div>
             <div style={PANEL_HEADER_ACTIONS_STYLE}>
+              {/* 手机档补一个**明确的**切换工作区入口：头部标题是「双击重命名」语义，
+                  ＋ 是「新建工作空间」语义，两者都不是「切到另一个工作区」——
+                  抽屉里没有这个按钮时，用户只能靠猜。桌面端不加：那里标题与路径
+                  常驻可见，且分组列表本身就能点。 */}
+              {compactViewport ? (
+                <button
+                  type="button"
+                  className="sidebar-icon-button"
+                  title="切换工作区"
+                  aria-label="切换工作区"
+                  onClick={() => openWorkspacePicker()}
+                  style={headerIconButtonStyle}
+                >
+                  <svg
+                    aria-hidden="true"
+                    width="16"
+                    height="16"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.75"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  >
+                    <polyline points="17 1 21 5 17 9" />
+                    <path d="M3 11V9a4 4 0 0 1 4-4h14" />
+                    <polyline points="7 23 3 19 7 15" />
+                    <path d="M21 13v2a4 4 0 0 1-4 4H3" />
+                  </svg>
+                </button>
+              ) : null}
               <button
                 type="button"
                 className="sidebar-icon-button"
                 title="新建工作空间"
                 aria-label="新建工作空间"
                 onClick={() => openWorkspacePicker('create')}
-                style={PANEL_ICON_BUTTON_STYLE}
+                style={headerIconButtonStyle}
               >
                 <svg
                   aria-hidden="true"
@@ -964,7 +1018,7 @@ export function FusionSidebar({
                   title="收起面板"
                   aria-label="收起面板"
                   onClick={() => setLeftSidebarOpen(false)}
-                  style={PANEL_ICON_BUTTON_STYLE}
+                  style={headerIconButtonStyle}
                 >
                   <svg
                     aria-hidden="true"
@@ -1155,6 +1209,9 @@ export function FusionSidebar({
                 }}
                 onCancelWorkspaceDeletion={cancelWorkspaceGroupDeletion}
                 onConfirmWorkspaceDeletion={confirmWorkspaceGroupDeletion}
+                hasMoreSessions={hasMoreSessions}
+                isLoadingMoreSessions={isLoadingMoreSessions}
+                onLoadMoreSessions={() => void loadMoreSessions()}
               />
             </>
           )}
@@ -1167,7 +1224,7 @@ export function FusionSidebar({
           type="button"
           className="sidebar-primary-action"
           onClick={handleNewTask}
-          style={NEW_SESSION_BTN_STYLE}
+          style={newSessionButtonStyle}
         >
           <svg
             width="14"
@@ -1208,30 +1265,6 @@ export function FusionSidebar({
           onLogout={onLogout}
           pendingPermissionIndicator={pendingPermissionIndicator}
         />
-      ) : !mobileDrawerOpen ? (
-        <button
-          type="button"
-          aria-label="展开会话侧栏"
-          title="展开会话侧栏"
-          onClick={() => setLeftSidebarOpen(true)}
-          style={MOBILE_TRIGGER_STYLE}
-        >
-          <svg
-            aria-hidden="true"
-            width="18"
-            height="18"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="2"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          >
-            <path d="M4 6h16" />
-            <path d="M4 12h16" />
-            <path d="M4 18h16" />
-          </svg>
-        </button>
       ) : null}
 
       {!compactViewport && !expanded && peekWorkspacePath ? (
@@ -1242,6 +1275,11 @@ export function FusionSidebar({
           onMouseEnter={clearPeekCloseTimer}
           onMouseLeave={scheduleCloseProjectPeek}
           onSelectSession={handlePeekSelectSession}
+          onOpenFullList={() => {
+            // 预览只放前 8 条：剩余会话由完整侧栏承接（面板里有「显示更早」按钮）。
+            setPeekWorkspacePath(null);
+            setLeftSidebarOpen(true);
+          }}
           width={panelWidth}
           workspacePath={peekWorkspacePath}
         />

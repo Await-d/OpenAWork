@@ -283,7 +283,10 @@
 }
 
 /* 窄屏没有物理键盘，提示无意义；缩略图同步收窄，避免与 caption 抢空间 */
-@media (max-width: 768px) {
+@media (max-width: 767px) {
+  /* 与 `styles/breakpoints.ts` 的 `mobileMax` 同口径（≤767）。
+     收敛前此处写 768，于是 768px（iPad 竖屏）上 CSS 认为是移动端、
+     JS 的 `useMobileViewport` 认为不是 —— 同一宽度两套结论。 */
   .image-lightbox__kbd-hint {
     display: none;
   }

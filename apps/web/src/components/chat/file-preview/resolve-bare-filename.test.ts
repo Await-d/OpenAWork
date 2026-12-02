@@ -7,14 +7,23 @@ import {
   resolveBareFilename,
 } from './resolve-bare-filename.js';
 
+/**
+ * 身份夹具。
+ *
+ * `workspaceRoot` 是本模块**不读取**的字段（`resolveBareFilename` 只用
+ * `sessionId` / `sshConnectionId` 决定走哪个索引），这里填 `null` 即可——
+ * 真正参与解析的是入参 `input.workspaceRoot`，各用例自己传。
+ */
 const REMOTE_SESSION_IDENTITY = {
   sessionId: 'sess-ssh-1',
   sshConnectionId: null,
+  workspaceRoot: null,
   remote: true,
 } as const;
 const REMOTE_DRAFT_IDENTITY = {
   sessionId: null,
   sshConnectionId: 'conn-ssh-1',
+  workspaceRoot: null,
   remote: true,
 } as const;
 

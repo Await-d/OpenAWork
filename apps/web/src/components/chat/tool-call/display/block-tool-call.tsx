@@ -131,6 +131,13 @@ export function BlockToolCall({
 
   // 「搜索结果」识别只在搜索类工具上跑：`webfetch` 的正文是页面内容，页面自己的编号
   // 列表（HN 首页那种）不是搜索结果，按结果卡片拆会得到一堆错位的 title / snippet。
+  //
+  // 注意：**线上会话里搜索类工具已经不会走到这里**——`tool-call-display.tsx` 在路由层
+  // 就把 `websearch` / `web_search` / `google_search`（含 MCP 归一后的通道）交给了
+  // `WebSearchToolCallCard`，因为搜索的产物是「一串可点开的链接」，而这条分支把链接
+  // 渲染成不可点的 `<div>`。这里保留是为了直接使用 `BlockToolCall` 的调用方（含单测）
+  // 仍能得到一份可读的结果列表，而不是退成原始文本；新增搜索入口时请接到专属卡片，
+  // 不要再往这条分支加逻辑。
   const isSearchTool = isSearchToolName(dispatchToolName);
   const webSummary = useMemo(
     () =>

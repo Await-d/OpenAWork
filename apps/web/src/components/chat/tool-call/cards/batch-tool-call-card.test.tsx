@@ -146,6 +146,67 @@ describe('BatchToolCallCard', () => {
     expect(screen.queryByText('1/1 完成')).toBeNull();
   });
 
+  it('落盘的 status=pending 渲染为常驻「等待批准」提示，且不计入失败', () => {
+    // 这条走**落盘字段**（`status: 'pending'`），不依赖旧的文案嗅探：网关
+    // 现在会为撞审批挂起的子调用写这个状态，实时进度通道同理。
+    const view = render(
+      <BatchToolCallCard
+        input={{
+          tool_calls: [
+            { tool: 'bash', parameters: { command: 'rm -rf /tmp/demo' } },
+            { tool: 'read', parameters: { file_path: 'src/a.ts' } },
+          ],
+        }}
+        output={{
+          results: [
+            {
+              tool: 'bash',
+              status: 'pending',
+              isError: true,
+              output: 'bash 等待用户批准后才会执行。',
+            },
+            { tool: 'read', status: 'completed', output: 'file content' },
+          ],
+        }}
+        renderToolCallDisplay={() => <div data-testid="batch-detail" />}
+      />,
+    );
+
+    const pendingRow = view.container.querySelector('[data-batch-sub-status="pending"]');
+    expect(pendingRow).not.toBeNull();
+    expect(view.container.querySelector('[data-batch-sub-status="failed"]')).toBeNull();
+    // 常驻提示：与 PTC 卡片同口径，且点名具体工具。
+    expect(screen.getByText(/等待批准：bash/)).toBeTruthy();
+    expect(screen.getByText(/批准后继续执行，已完成的子调用不会重跑/)).toBeTruthy();
+    expect(screen.getByText('1 待审批…')).toBeTruthy();
+    expect(screen.queryByText('1 失败')).toBeNull();
+  });
+
+  it('实时进度通道（_batchProgress）里的 pending 同样不算失败、也出常驻提示', () => {
+    const view = render(
+      <BatchToolCallCard
+        input={{
+          tool_calls: [{ tool: 'write', parameters: { file_path: 'src/a.ts' } }],
+          _batchProgress: {
+            subTools: [
+              { index: 0, tool: 'write', status: 'pending', isError: true, output: '等待批准' },
+            ],
+            completedCount: 1,
+            totalCount: 1,
+          },
+        }}
+        status="running"
+        isError
+        renderToolCallDisplay={() => <div data-testid="batch-detail" />}
+      />,
+    );
+
+    expect(view.container.querySelector('[data-batch-sub-status="pending"]')).not.toBeNull();
+    expect(view.container.querySelector('[data-batch-sub-status="failed"]')).toBeNull();
+    expect(screen.getByText(/等待批准：write/)).toBeTruthy();
+    expect(screen.queryByText('1 失败')).toBeNull();
+  });
+
   it('子行常驻可见的展开线索（chevron），展开态标记在按钮上', () => {
     const view = render(
       <BatchToolCallCard

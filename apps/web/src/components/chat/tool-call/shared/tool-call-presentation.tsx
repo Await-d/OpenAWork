@@ -21,6 +21,15 @@ const TOOL_DISPLAY_NAMES: Record<string, string> = {
   question: '提问',
   askuserquestion: '提问',
   run_code: 'PTC 模式',
+  // 审批请求的 `tool_name` 落库的是**权限类别**，不是工具名
+  // （`createPendingPermissionRequest(sessionId, category, …)`：同类别工具共享授权）。
+  // 类别 id 与工具名不总一致 —— `code_exec` ← `run_code`、`task_run` ← `subagent`，
+  // 不映射就会在审批弹窗标题上摊一个英文技术 id（现场：PTC 审批弹窗标题写着
+  // `code_exec`，用户看不出这是什么）。只映射「类别 id 与工具名不同」的那几个。
+  code_exec: 'PTC 模式',
+  task_run: '子代理',
+  custom: '自定义工具',
+  unclassified: '未分类工具',
 };
 
 export function toolDisplayName(toolName: string): string {

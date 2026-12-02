@@ -16,6 +16,7 @@ import type { AlwaysScopeLevel, PermissionDecision } from '@openAwork/shared-ui'
 import { createPermissionsClient, createSessionsClient } from '@openAwork/web-client';
 import type { NotificationRecord } from '@openAwork/web-client';
 import { useAuthStore } from '../../../stores/auth/auth.js';
+import { toolDisplayName } from '../../chat/tool-call/shared/tool-call-presentation.js';
 import {
   connectNotificationEvents,
   disconnectNotificationEvents,
@@ -400,11 +401,12 @@ export function FloatingPermissionPrompt({ onPendingChange }: FloatingPermission
     <PermissionPrompt
       key={pendingPermission.requestId}
       requestId={pendingPermission.requestId}
-      toolName={pendingPermission.toolName}
+      toolName={toolDisplayName(pendingPermission.toolName)}
       scope={pendingPermission.scope}
       reason={pendingPermission.reason}
       riskLevel={pendingPermission.riskLevel}
       previewAction={pendingPermission.previewAction}
+      codePreview={pendingPermission.codePreview}
       always={pendingPermission.always}
       alwaysGroups={pendingPermission.alwaysGroups}
       pendingDecision={replyPendingDecision}

@@ -33,18 +33,26 @@ const styles: Record<string, CSSProperties> = {
     justifyContent: 'center',
     zIndex: 1000,
     padding: 16,
+    // 与 ModalShell 同口径：遮罩可滚动，卡片有高度上限（内容再多也关得掉）。
+    overflowY: 'auto',
+    overscrollBehavior: 'contain',
   },
   dialog: {
     width: 440,
     maxWidth: 'calc(100vw - 32px)',
     borderRadius: 16,
     border: '1px solid var(--border-subtle)',
-    background: 'linear-gradient(180deg, var(--bg-overlay) 0%, var(--bg-base)',
+    background: 'linear-gradient(180deg, var(--bg-overlay) 0%, var(--bg-base))',
     boxShadow: 'var(--shadow-lg)',
     padding: 20,
     display: 'flex',
     flexDirection: 'column',
     gap: 16,
+    // 内联样式只能写一个长度单位：用全平台可用的 `vh`。
+    maxHeight: 'calc(100vh - 32px)',
+    minHeight: 0,
+    overflowY: 'auto',
+    overscrollBehavior: 'contain',
   },
   badge: {
     display: 'inline-flex',

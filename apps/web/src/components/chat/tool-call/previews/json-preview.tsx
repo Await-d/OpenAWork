@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import { boundedJson, LazyPreviewCopy, PreviewMore, PREVIEW_CHAR_STEP } from './bounded-preview.js';
 import './bounded-preview.css';
 import { useIsInsideExpandedToolCard } from '../shared/tool-card-expansion.js';
+import { usePreferenceDrivenExpanded } from '../shared/use-preference-driven-expanded.js';
 
 /** 折叠态最多渲染的字符数：MB 级输出不能全量生成 HTML 字符串 + DOM。 */
 const MAX_RENDERED_CHARS = 20_000;
@@ -26,7 +27,8 @@ export function JsonPreview({
   maxLines?: number;
 }) {
   const isInsideExpandedToolCard = useIsInsideExpandedToolCard();
-  const [expanded, setExpanded] = useState(defaultExpanded);
+  // 随偏好变化（切档后已挂载的预览也要跟随，见 hook 内注释）。
+  const [expanded, setExpanded] = usePreferenceDrivenExpanded(defaultExpanded);
   const [charLimit, setCharLimit] = useState(MAX_RENDERED_CHARS);
   const effectiveExpanded = expanded || isInsideExpandedToolCard;
   const prefix = useMemo(() => boundedJson(data, charLimit), [data, charLimit]);

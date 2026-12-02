@@ -376,6 +376,10 @@ export function BatchToolCallCard({
   }, [toolCalls, subResults]);
 
   const pendingPermissionCount = subResults.filter(isPendingPermissionSubResult).length;
+  /** 等待批准的子工具名（去重，用于常驻提示文案）。与 PTC 卡片同口径。 */
+  const pendingTools = [
+    ...new Set(subResults.filter(isPendingPermissionSubResult).map((r) => r.tool)),
+  ];
   const completedCount = subResults.filter(
     (r) =>
       !isPendingPermissionSubResult(r) &&
@@ -436,6 +440,15 @@ export function BatchToolCallCard({
           <span className="tool-call-batch-elapsed">{formatElapsed(wallClockMs)}</span>
         )}
       </div>
+      {/* 等待批准：常驻且与「失败」互斥。子调用撞审批时 `sandbox.execute` 返回的
+          结果带 `isError: true`（控制流信号），只看它会把这批渲染成执行失败 ——
+          而实际是在等用户点批准。文案与 PTC 卡片同口径。 */}
+      {pendingPermissionCount > 0 && (
+        <p className="tool-call-batch-pending">
+          {pendingTools.length > 0 ? `等待批准：${pendingTools.join('、')}` : '等待批准'}
+          。批准后继续执行，已完成的子调用不会重跑。
+        </p>
+      )}
       {/* 进度条只在运行中显示：完成后它会被误读成一条分隔线，终态信息由
           「N/M 完成」「N 失败」承担。 */}
       {!allDone && totalCount > 0 && (

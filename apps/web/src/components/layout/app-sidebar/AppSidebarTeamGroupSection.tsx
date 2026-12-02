@@ -11,6 +11,7 @@ import { BaseSessionRow, DeleteIcon, RenameIcon } from '../sidebar/BaseSessionRo
 import { useUIStateStore } from '../../../stores/ui/uiState.js';
 import type { TeamWorkspaceGroup } from '../../../hooks/workspace/useTeamSidebarSessions.js';
 import { buildTeamSessionRoute } from '../../../utils/session/team-session-route.js';
+import { isSessionBusyState } from '../../../utils/session/session-state-label.js';
 import '../sidebar/sidebar-interactions.css';
 
 // ─── Icons ───────────────────────────────────────────────────────────────────
@@ -114,8 +115,12 @@ export function AppSidebarTeamGroupSection({
   // 折叠状态持久化（与对话工作区分组共用 store，`team:` 前缀避免 key 冲突）
   const collapsedGroupKey = `team:${group.id}`;
   const collapsed = collapsedSessionGroups.includes(collapsedGroupKey);
-  // 与 chat 会话列表保持一致：组标题展示运行中会话数量
-  const runningCount = group.sessions.filter((session) => session.stateStatus === 'running').length;
+  // 与 chat 会话列表保持一致：组标题展示「忙」的会话数量。
+  // `paused`（等审批 / 等回答）必须算进来——它既不空闲、也需要用户注意；
+  // 只数 `running` 会让「有会话卡在等我处理」在这个计数上完全隐形。
+  const runningCount = group.sessions.filter((session) =>
+    isSessionBusyState(session.stateStatus),
+  ).length;
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 0, marginBottom: 2 }}>
@@ -228,7 +233,7 @@ export function AppSidebarTeamGroupSection({
                 fontSize: 10,
                 gap: 3,
               }}
-              title={`${runningCount} 个会话运行中`}
+              title={`${runningCount} 个会话进行中`}
             >
               <span
                 aria-hidden="true"
@@ -310,6 +315,7 @@ export function AppSidebarTeamGroupSection({
               sessionId={ts.id}
               title={ts.title}
               timeValue={ts.updatedAt}
+              running={isRunning}
               active={isActive}
               hovered={hoveredSessionId === ts.id}
               density="compact"

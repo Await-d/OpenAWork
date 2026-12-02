@@ -1,5 +1,6 @@
-import { useMemo, useState } from 'react';
+import { useMemo } from 'react';
 import { CopyBtn } from '../shared/copy-btn.js';
+import { usePreferenceDrivenExpanded } from '../shared/use-preference-driven-expanded.js';
 import { useIsInsideExpandedToolCard } from '../shared/tool-card-expansion.js';
 
 /**
@@ -43,7 +44,8 @@ export function BashOutputPreview({
   data: BashOutputLike;
   defaultExpanded?: boolean;
 }) {
-  const [expanded, setExpanded] = useState(defaultExpanded);
+  // 随偏好变化（切档后已挂载的预览也要跟随，见 hook 内注释）。
+  const [expanded, setExpanded] = usePreferenceDrivenExpanded(defaultExpanded);
   const isInsideExpandedCard = useIsInsideExpandedToolCard();
   const effectiveExpanded = expanded || isInsideExpandedCard;
 

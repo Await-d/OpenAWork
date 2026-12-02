@@ -12,6 +12,9 @@ import type {
  * 才是读转录的主要诉求。
  */
 export function SessionReadPreview({ view }: { view: SessionReadView }) {
+  // 分页进度：全量覆盖时 `formatPagination` 返回空串，不占位。
+  const pagination = view.pagination ? formatPagination(view.pagination) : '';
+
   return (
     <div className="session-read">
       {view.source && (
@@ -21,6 +24,7 @@ export function SessionReadPreview({ view }: { view: SessionReadView }) {
         </div>
       )}
       {view.hint && <div className="session-read-hint">{view.hint}</div>}
+      {pagination && <div className="session-read-pagination">{pagination}</div>}
       <div className="session-read-log">
         {view.entries.map((entry, entryIndex) => (
           <SessionReadRows entry={entry} key={`${entry.index}-${entry.role}-${entryIndex}`} />
@@ -122,6 +126,22 @@ function formatTranscriptSource(value: string): string {
   ]
     .filter((part) => part.length > 0)
     .join(' · ');
+}
+
+/**
+ * 分页进度 → 可读文案。
+ *
+ * 网关原文是**给模型的续读指令**：`更早还有 5 条 → 传 before=6 ｜ 更新还有 10 条 → 传 after=15`。
+ * 直接铺给用户会冒出 `传 before=6` 这种参数语法，所以剥掉参数部分、只留「还有多少条」。
+ * 两侧都是 `已到…`（全量覆盖）时返回空串——那条提示对用户是噪音。
+ */
+function formatPagination(value: string): string {
+  const parts = value
+    .split('｜')
+    .map((part) => part.replace(/→\s*传\s+\w+=\d+/g, '').trim())
+    .filter((part) => part.length > 0);
+  if (parts.length === 0 || parts.every((part) => part.startsWith('已到'))) return '';
+  return parts.join(' · ');
 }
 
 /** 通知来源判别词 → 中文（`SyntheticNoticeSource` 是闭集合：subagent / cron）。 */

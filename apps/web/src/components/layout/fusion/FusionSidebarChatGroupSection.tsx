@@ -12,7 +12,13 @@
  * 远端目录与同名本地目录仅靠路径无法区分，必须在标题上显式标注来源。
  */
 
-import { useState } from 'react';
+import {
+  useEffect,
+  useRef,
+  useState,
+  type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
+} from 'react';
 import { createPortal } from 'react-dom';
 import { SessionSidebarSessionRow } from '../sidebar/SessionSidebarSessionRow.js';
 import type { Session } from '../../../hooks/workspace/useSessions.js';
@@ -37,8 +43,20 @@ import {
 import type { WorkspaceGroupPathEditTarget } from '../workspace/workspace-group-path-edit.js';
 import { countRunningSessions, type FusionChatGroupRow } from './fusion-sidebar-session-groups.js';
 import { SessionOlderToggle } from '../sidebar/SessionOlderToggle.js';
+import { SessionLoadMoreToggle } from '../sidebar/SessionLoadMoreToggle.js';
 import { useSessionRecencyTrim } from '../sidebar/use-session-recency-trim.js';
 import { toast } from '../../common/feedback/ToastNotification.js';
+import { MEDIA } from '../../../styles/breakpoints.js';
+import { useMediaQuery } from '../../../styles/use-media-query.js';
+
+/**
+ * 分组头长按：500ms / 8px 容差，与 `BaseSessionRow` 的会话行保持一致。
+ *
+ * 移动端没有右键，分组头如果不支持长按，「重命名 / 删除工作区 / 编辑工作区路径」
+ * 这三个动作在手机上就永远打不开（会话行有长按，分组头一直缺）。
+ */
+const GROUP_LONG_PRESS_DELAY_MS = 500;
+const GROUP_LONG_PRESS_MOVE_TOLERANCE_PX = 8;
 
 /** 会话行共享回调：由主组件一次性构造，避免逐行透传。 */
 export interface FusionChatSessionRowHandlers {
@@ -98,6 +116,10 @@ export interface FusionSidebarChatGroupSectionProps {
   onRequestWorkspacePathEdit: (target: WorkspaceGroupPathEditTarget) => void;
   onCancelWorkspaceDeletion: () => void;
   onConfirmWorkspaceDeletion: () => void;
+  /** 服务端还有更早的会话可加载（游标分页，见 useSessions 的 hasMoreSessions）。 */
+  hasMoreSessions: boolean;
+  isLoadingMoreSessions: boolean;
+  onLoadMoreSessions: () => void;
 }
 
 export function FusionSidebarChatGroupSection({
@@ -114,7 +136,17 @@ export function FusionSidebarChatGroupSection({
   onRequestWorkspacePathEdit,
   onCancelWorkspaceDeletion,
   onConfirmWorkspaceDeletion,
+  hasMoreSessions,
+  isLoadingMoreSessions,
+  onLoadMoreSessions,
 }: FusionSidebarChatGroupSectionProps) {
+  /**
+   * 手机档（≤640px）：分组头与「新建会话」＋ 都是手指要点的目标，桌面的
+   * 28px / 20px 在手机上点不中（20px 只有拇指指甲盖大小）。
+   */
+  const compactViewport = useMediaQuery(MEDIA.compactMobile);
+  const groupHeaderPadding = compactViewport ? '10px 6px 10px 8px' : '6px 6px 6px 8px';
+  const groupActionSize = compactViewport ? 32 : 20;
   const resolveWorkspaceName = useWorkspaceDisplayName();
   const sshConnections = useSshConnectionLabels(
     groups.some((group) => group.sshConnectionId !== null),
@@ -129,6 +161,70 @@ export function FusionSidebarChatGroupSection({
     sshConnectionId: string | null;
     defaultName: string;
   } | null>(null);
+  const groupLongPressRef = useRef<{
+    timer: ReturnType<typeof setTimeout> | null;
+    start: { x: number; y: number } | null;
+    triggered: boolean;
+  }>({ timer: null, start: null, triggered: false });
+
+  const clearGroupLongPressTimer = () => {
+    const current = groupLongPressRef.current;
+    if (current.timer !== null) {
+      clearTimeout(current.timer);
+      current.timer = null;
+    }
+    current.start = null;
+  };
+
+  const beginGroupLongPress = (
+    event: ReactPointerEvent<HTMLButtonElement>,
+    group: FusionChatGroupRow,
+  ) => {
+    if (event.button !== 0) {
+      return;
+    }
+    const current = groupLongPressRef.current;
+    clearGroupLongPressTimer();
+    current.triggered = false;
+    current.start = { x: event.clientX, y: event.clientY };
+    current.timer = setTimeout(() => {
+      current.timer = null;
+      current.triggered = true;
+      const start = current.start;
+      if (start) {
+        setWorkspaceMenuTarget({ group, x: start.x, y: start.y });
+      }
+    }, GROUP_LONG_PRESS_DELAY_MS);
+  };
+
+  const trackGroupLongPressMove = (event: ReactPointerEvent<HTMLButtonElement>) => {
+    const current = groupLongPressRef.current;
+    const start = current.start;
+    if (!start || current.timer === null) {
+      return;
+    }
+    // 手指在列表上滑动（滚动）不算长按，超容差即取消。
+    if (
+      Math.abs(event.clientX - start.x) > GROUP_LONG_PRESS_MOVE_TOLERANCE_PX ||
+      Math.abs(event.clientY - start.y) > GROUP_LONG_PRESS_MOVE_TOLERANCE_PX
+    ) {
+      clearGroupLongPressTimer();
+    }
+  };
+
+  /** 长按已弹出菜单：吃掉紧随其后的 click，否则会顺带把分组折叠掉。 */
+  const suppressClickAfterGroupLongPress = (event: ReactMouseEvent<HTMLButtonElement>) => {
+    const current = groupLongPressRef.current;
+    if (!current.triggered) {
+      return;
+    }
+    current.triggered = false;
+    event.preventDefault();
+    event.stopPropagation();
+  };
+
+  useEffect(() => clearGroupLongPressTimer, []);
+
   // 每个工作区默认只渲染「昨天到今天」活跃过的会话，更早的收进组底部按钮。
   // 搜索态关闭窗口：搜索是主动找某条会话的行为，历史会话被藏起来就会搜不到。
   const { trimGroup, loadOlder } = useSessionRecencyTrim({
@@ -170,16 +266,22 @@ export function FusionSidebarChatGroupSection({
                 aria-expanded={!isCollapsed}
                 aria-controls={groupBodyId}
                 onClick={() => toggleGroupCollapsed(groupKey)}
+                onClickCapture={suppressClickAfterGroupLongPress}
                 onContextMenu={(event) => {
                   event.preventDefault();
                   setWorkspaceMenuTarget({ group, x: event.clientX, y: event.clientY });
                 }}
+                onPointerDown={(event) => beginGroupLongPress(event, group)}
+                onPointerMove={trackGroupLongPressMove}
+                onPointerUp={clearGroupLongPressTimer}
+                onPointerCancel={clearGroupLongPressTimer}
+                onPointerLeave={clearGroupLongPressTimer}
                 style={{
                   flex: 1,
                   display: 'flex',
                   alignItems: 'center',
                   gap: 8,
-                  padding: '6px 6px 6px 8px',
+                  padding: groupHeaderPadding,
                   fontSize: 11,
                   fontWeight: 700,
                   color: 'var(--fg-default)',
@@ -288,8 +390,8 @@ export function FusionSidebarChatGroupSection({
                   display: 'flex',
                   alignItems: 'center',
                   justifyContent: 'center',
-                  width: 20,
-                  height: 20,
+                  width: groupActionSize,
+                  height: groupActionSize,
                   borderRadius: 5,
                   padding: 0,
                   marginRight: 4,
@@ -350,13 +452,20 @@ export function FusionSidebarChatGroupSection({
                   startRename={rowHandlers.startRename}
                 />
               ))}
-              {recencyTrim.nextBatchSize > 0 && (
+              {/* 先放本地窗口外的，本地放完才提示去服务端拉（两者同时出现会让人分不清
+                  「点了会发生什么」，且先拉服务端白多一次往返）。 */}
+              {recencyTrim.nextBatchSize > 0 ? (
                 <SessionOlderToggle
                   nextBatchSize={recencyTrim.nextBatchSize}
                   hiddenCount={recencyTrim.hiddenCount}
                   onLoadOlder={() => loadOlder(groupKey)}
                 />
-              )}
+              ) : hasMoreSessions ? (
+                <SessionLoadMoreToggle
+                  isLoading={isLoadingMoreSessions}
+                  onLoadMore={onLoadMoreSessions}
+                />
+              ) : null}
             </div>
           </div>
         );

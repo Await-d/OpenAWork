@@ -119,4 +119,32 @@ describe('parseSessionReadOutput · 来源与通知限定词', () => {
 
     expect(view?.source).toBeUndefined();
   });
+
+  it('Pagination 行解析成分页进度，且不吞掉 Messages 计数', () => {
+    const text = [
+      'Session: sess_1',
+      'Messages: 43（仅显示最近 20 条，即第 24–43 条）',
+      'Pagination: 更早还有 23 条 → 传 before=24 ｜ 已到最新',
+      'Date Range: 2026-01-02T00:00:00.000Z to 2026-01-02T01:00:00.000Z',
+      '',
+      '[Message 24/43] user (2026-01-02T03:04:05.000Z)',
+      '你好',
+    ].join('\n');
+
+    const view = parseSessionReadOutput(text);
+
+    expect(view?.pagination).toBe('更早还有 23 条 → 传 before=24 ｜ 已到最新');
+    // Pagination 不能把 Messages 的兜底分支抢走（后者只取开头数字）。
+    expect(view?.messageCount).toBe(43);
+    expect(view?.dateRange).toBe('2026-01-02T00:00:00.000Z to 2026-01-02T01:00:00.000Z');
+  });
+
+  it('没有 Pagination 行时该字段为空（旧会话输出仍可解析）', () => {
+    const view = parseSessionReadOutput(
+      'Messages: 1\n\n[Message 1/1] user (2026-01-02T03:04:05.000Z)\n你好',
+    );
+
+    expect(view?.pagination).toBeUndefined();
+    expect(view?.entries).toHaveLength(1);
+  });
 });

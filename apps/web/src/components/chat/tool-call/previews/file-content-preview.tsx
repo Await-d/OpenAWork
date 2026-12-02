@@ -5,6 +5,7 @@ import { useFileEditorContext } from '../../../../App.js';
 import { CopyBtn } from '../shared/copy-btn.js';
 import { parseDirectoryListing } from '../shared/directory-listing.js';
 import { useIsInsideExpandedToolCard } from '../shared/tool-card-expansion.js';
+import { usePreferenceDrivenExpanded } from '../shared/use-preference-driven-expanded.js';
 
 /* ── FileContentPreview (read) ── */
 
@@ -74,7 +75,8 @@ export function FileContentPreview({
   data: FileContentLike;
   defaultExpanded?: boolean;
 }) {
-  const [expanded, setExpanded] = useState(defaultExpanded);
+  // 随偏好变化（切档后已挂载的预览也要跟随，见 hook 内注释）。
+  const [expanded, setExpanded] = usePreferenceDrivenExpanded(defaultExpanded);
   // 「显示全部」是一次显式动作：展开态默认只渲染上限行数（见 MAX_RENDERED_FILE_LINES）。
   const [showAllLines, setShowAllLines] = useState(false);
   const isInsideExpandedCard = useIsInsideExpandedToolCard();

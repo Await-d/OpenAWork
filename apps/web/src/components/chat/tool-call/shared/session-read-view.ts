@@ -38,13 +38,20 @@ export interface SessionReadView {
   messageCount?: number;
   dateRange?: string;
   hint?: string;
+  /**
+   * 分页进度（`Pagination:` 行）：形如 `更早还有 23 条 → 传 before=24 ｜ 已到最新`。
+   *
+   * 原文是**给模型的续读指令**（带 `传 before=N` 参数语法），展示前必须经
+   * `SessionReadPreview` 的 `formatPagination` 剥离参数部分。
+   */
+  pagination?: string;
   entries: SessionReadEntry[];
 }
 
 const ENTRY_HEAD = /^\[Message\s+(\d+)\/(\d+)\]\s*(\S*)\s*(?:\(([^)]*)\))?\s*$/;
 const TOOL_CALL = /^\[tool_call\]\s*(\S+)\s*([\s\S]*)$/;
 const TOOL_RESULT = /^\[tool_result\]\s*([\s\S]*)$/;
-const META_LINE = /^(Session|Messages|Date Range|Source|提示)\s*[:：]\s*(.*)$/;
+const META_LINE = /^(Session|Messages|Date Range|Source|Pagination|提示)\s*[:：]\s*(.*)$/;
 /** 行头括号内「时间」与「通知限定词」的分隔符，与网关 `buildNoticeSuffix` 一致。 */
 const HEADER_QUALIFIER_SEPARATOR = ' · ';
 /**
@@ -167,6 +174,10 @@ function applyMetaLine(view: SessionReadView, line: string): void {
   }
   if (key === '提示') {
     view.hint = value;
+    return;
+  }
+  if (key === 'Pagination') {
+    view.pagination = value;
     return;
   }
   // `Messages: 42（仅显示最近 40 条…）` —— 只取开头的数字。

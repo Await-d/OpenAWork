@@ -150,6 +150,10 @@ export function SidebarRailV2({
     setLeftSidebarOpen(true);
     if (isChatRoute) {
       triggerResetToWelcome('chat');
+      // 地址也要回到 `/chat`。只发信号不改地址时，路由参数仍是旧会话 id：
+      // 随后点**同一个会话**不会触发切换（`sessionId` 没变 → 切换 effect 不重跑），
+      // 页面就停在欢迎页不响应，只能刷新或先点别的会话。
+      void navigate('/chat', { replace: true });
       return;
     }
     void navigate('/chat');

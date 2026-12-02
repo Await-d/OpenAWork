@@ -20,4 +20,15 @@ describe('toolDisplayName', () => {
     expect(toolDisplayName('   ')).toBe('工具调用');
     expect(toolDisplayName('tool')).toBe('工具调用');
   });
+
+  it('权限类别 id 也走映射（审批请求落库的是类别，不是工具名）', () => {
+    // `createPendingPermissionRequest(sessionId, category, …)` 写的是类别 id，
+    // 而类别 id 与工具名不总一致：不映射就会在审批弹窗标题上摊 `code_exec`。
+    expect(toolDisplayName('code_exec')).toBe('PTC 模式');
+    expect(toolDisplayName('task_run')).toBe('子代理');
+    expect(toolDisplayName('custom')).toBe('自定义工具');
+    expect(toolDisplayName('unclassified')).toBe('未分类工具');
+    // 类别名与工具名一致的（bash / edit / write / mcp_call …）仍原样返回。
+    expect(toolDisplayName('edit')).toBe('edit');
+  });
 });

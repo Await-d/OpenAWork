@@ -1,3 +1,4 @@
+import { useEffect } from 'react';
 import type { CSSProperties } from 'react';
 
 export interface WorkspacePathEditDialogProps {
@@ -26,6 +27,9 @@ const styles: Record<string, CSSProperties> = {
     justifyContent: 'center',
     zIndex: 1000,
     padding: 16,
+    // 与 ModalShell 同口径：遮罩可滚动，卡片有高度上限（内容再多也关得掉）。
+    overflowY: 'auto',
+    overscrollBehavior: 'contain',
   },
   dialog: {
     width: 460,
@@ -38,6 +42,11 @@ const styles: Record<string, CSSProperties> = {
     display: 'flex',
     flexDirection: 'column',
     gap: 16,
+    // 内联样式只能写一个长度单位：用全平台可用的 `vh`。
+    maxHeight: 'calc(100vh - 32px)',
+    minHeight: 0,
+    overflowY: 'auto',
+    overscrollBehavior: 'contain',
   },
   badge: {
     display: 'inline-flex',
@@ -146,6 +155,17 @@ export function WorkspacePathEditDialog({
   toPath,
   sessionCount,
 }: WorkspacePathEditDialogProps) {
+  // Esc = 取消（与点遮罩同语义）。迁移请求在飞时不关：关掉会让用户既看不到结果
+  // 也无法重试。钩子写在 `if (!open)` 之前，避免「条件调用 hook」。
+  useEffect(() => {
+    if (!open || migrating) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') onCancel();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, migrating, onCancel]);
+
   if (!open) {
     return null;
   }

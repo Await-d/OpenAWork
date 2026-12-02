@@ -12,6 +12,13 @@ export interface FusionSidebarPeekProps {
   readonly onMouseEnter: () => void;
   readonly onMouseLeave: () => void;
   readonly onSelectSession: (sessionId: string) => void;
+  /**
+   * 展开完整侧栏。
+   *
+   * 预览只渲染前 {@link MAX_VISIBLE_SESSIONS} 条，剩余会话在预览里没有承载位置——
+   * 没有这个入口，用户只能先收起预览、再去 rail 上找展开按钮，等于看不到剩余会话。
+   */
+  readonly onOpenFullList?: () => void;
   readonly workspacePath: string | null;
   /** 预览宽度（与展开态的会话侧栏一致） */
   readonly width?: number;
@@ -106,6 +113,16 @@ const MORE_STYLE: CSSProperties = {
   textAlign: 'center',
 };
 
+const MORE_BUTTON_STYLE: CSSProperties = {
+  ...MORE_STYLE,
+  background: 'transparent',
+  border: 'none',
+  color: 'var(--accent)',
+  cursor: 'pointer',
+  display: 'block',
+  width: '100%',
+};
+
 const FOOTER_BUTTON_STYLE: CSSProperties = {
   alignItems: 'center',
   background: 'var(--accent-subtle)',
@@ -150,6 +167,7 @@ export function FusionSidebarPeek({
   onMouseEnter,
   onMouseLeave,
   onSelectSession,
+  onOpenFullList,
   workspacePath,
   width = DEFAULT_PEEK_WIDTH,
 }: FusionSidebarPeekProps) {
@@ -240,7 +258,15 @@ export function FusionSidebarPeek({
             暂无会话
           </p>
         )}
-        {remainingCount > 0 ? <div style={MORE_STYLE}>还有 {remainingCount} 条会话</div> : null}
+        {remainingCount > 0 ? (
+          onOpenFullList ? (
+            <button type="button" onClick={onOpenFullList} style={MORE_BUTTON_STYLE}>
+              还有 {remainingCount} 条会话 · 查看全部
+            </button>
+          ) : (
+            <div style={MORE_STYLE}>还有 {remainingCount} 条会话</div>
+          )
+        ) : null}
       </div>
 
       <button type="button" onClick={onCreateSession} style={FOOTER_BUTTON_STYLE}>

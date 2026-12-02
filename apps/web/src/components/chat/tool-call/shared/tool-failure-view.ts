@@ -80,6 +80,10 @@ export function buildToolFailureView(
 
   const raw = resolveRawText(output);
   try {
+    // 对象形态的工具返回值（直接调 bash）先判：否则只能拿到它内部的 `output`
+    // 字符串当候选，退出码与命令直接丢失。
+    const envelope = parseFailureEnvelopeObject(output);
+    if (envelope) return { kind: 'structured', ...envelope, raw };
     const candidate = resolveFailureText(output);
     const structured = parseStructuredFailure(candidate);
     if (structured) return { kind: 'structured', ...structured, raw };
@@ -131,15 +135,148 @@ function buildPlainView(candidate: string, raw: string): ToolFailureView {
   return category ? { kind: 'plain', category, headline, raw } : { kind: 'plain', headline, raw };
 }
 
+/**
+ * `run_code` 把子工具的失败包了一层信封：
+ *
+ *   `工具 write 返回错误：目标路径超出当前工作区范围：/tmp/x（当前工作区：…）`
+ *
+ * 这层前缀（`工具 <名> 返回错误：` / `工具 <名> 执行失败：`）是给模型定位「哪个子调用
+ * 炸了」的，对结构化解析是纯噪音——下面所有规则都是 `^` 锚定的，不剥掉就**全部
+ * 失配**，卡片退化成 plain 视图（用户看到一坨原始文本，与直接调 write 时的体验分叉）。
+ *
+ * 只作用于下面的**匹配副本**；`raw` 仍是原文（`buildToolFailureView` 的 `raw` 不走这里）。
+ */
+const RUN_CODE_TOOL_ERROR_PREFIX = /^工具\s+[A-Za-z_][\w.]*\s+(?:返回错误|执行失败)\s*[:：]\s*/;
+
+function stripRunCodeToolPrefix(text: string): string {
+  const stripped = text.replace(RUN_CODE_TOOL_ERROR_PREFIX, '');
+  // 剥完为空说明整段就是一个前缀（不太可能，但别把候选清成空串）。
+  return stripped.length > 0 ? stripped : text;
+}
+
+/**
+ * 工具失败信封里的**可读字段**。
+ *
+ * 只收录「用户据以判断发生了什么」的键：命令、退出码、输出、路径。`truncated` /
+ * `terminalId` / `kind` 这类内部簿记不进来——多一行也无助于理解失败，只会再拉长卡片。
+ */
+const ENVELOPE_TEXT_KEYS = ['command', 'cwd', 'path', 'output', 'stderr'] as const;
+
+const ENVELOPE_FIELD_LABELS: Record<(typeof ENVELOPE_TEXT_KEYS)[number], string> = {
+  command: '命令',
+  cwd: '工作目录',
+  path: '路径',
+  output: '输出',
+  stderr: '错误输出',
+};
+
+/** 单个字段值的展示上限：信封里的 `output` 可能是整段 stdout。 */
+const ENVELOPE_MAX_VALUE_CHARS = 400;
+
+function clipEnvelopeValue(text: string): string {
+  return text.length <= ENVELOPE_MAX_VALUE_CHARS
+    ? text
+    : `${text.slice(0, ENVELOPE_MAX_VALUE_CHARS - 1)}…`;
+}
+
+function readEnvelopeExitCode(record: Record<string, unknown>): number | undefined {
+  const value = record['exitCode'];
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+/**
+ * 把一份「工具返回值」对象拆成字段。
+ *
+ * 退出码排在字段最前：它是「这次为什么失败」的第一判据，而 `command` 只回答「哪条
+ * 命令」。两者都不存在时返回 `null`——没有可判断的信息就不要硬凑一张卡。
+ */
+function buildEnvelopeFailure(record: Record<string, unknown>): StructuredFailure | null {
+  const exitCode = readEnvelopeExitCode(record);
+  const fields: ToolFailureField[] = [];
+  for (const key of ENVELOPE_TEXT_KEYS) {
+    const value = record[key];
+    if (typeof value !== 'string') continue;
+    const trimmed = value.trim();
+    if (trimmed.length === 0) continue;
+    fields.push({ label: ENVELOPE_FIELD_LABELS[key], value: clipEnvelopeValue(trimmed) });
+  }
+  // 退出码只留在标题里：它已经在 headline 上醒目地写过一次，再摆成字段就是同一份
+  // 信息在同一张卡里写两遍（卡片本身的空间很紧）。
+  if (fields.length === 0 && exitCode === undefined) return null;
+  return {
+    category: 'unknown',
+    headline:
+      exitCode !== undefined && exitCode !== 0
+        ? `命令执行失败（退出码 ${exitCode}）`
+        : '工具调用返回错误',
+    fields,
+  };
+}
+
+/**
+ * 字符串形态的 JSON 信封：
+ *
+ *   `工具 bash 返回错误：{"command":"exit 3","exitCode":3,"output":"(no output)"}`
+ *
+ * 与上面那些「一句话错误」不同，这里的正文是**工具自己的返回值**。整段铺成红色
+ * 正文，用户读到的是带引号与 `\n` 转义的一坨 JSON，而真正要判断的「哪条命令、
+ * 退出码多少、输出什么」全被埋起来。
+ *
+ * 判据收得很紧：**先命中工具信封前缀，且剥掉后整段就是一个合法 JSON 对象**。
+ * 带说明文字的、或半截 JSON（落库被截断）一律不命中，交给既有规则 / 纯文本兜底——
+ * 硬猜字段比不拆更危险。
+ */
+function parseToolReturnEnvelope(text: string): StructuredFailure | null {
+  if (!RUN_CODE_TOOL_ERROR_PREFIX.test(text)) return null;
+  const body = stripRunCodeToolPrefix(text).trim();
+  if (!body.startsWith('{')) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(body);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  return buildEnvelopeFailure(parsed as Record<string, unknown>);
+}
+
+/**
+ * 对象形态的同一种信封。
+ *
+ * 直接调 `bash` 失败时 `output` 本身就是那个对象（不是字符串）；此时旧实现从里面
+ * 取出 `output` 字段当候选文本，于是失败卡标题写的是 `(no output)`——命令与退出码
+ * 全丢了。同一个 `exit 3` 在「直接调」与「PTC 子调用」两条路径里必须长得一样。
+ *
+ * 只认 bash 类返回值（`command` 或数字 `exitCode`）：其余工具的对象输出
+ * （`{path, content}` 之类）不是失败信封，不能在这里被拆成字段。
+ */
+function parseFailureEnvelopeObject(output: unknown): StructuredFailure | null {
+  if (!output || typeof output !== 'object' || Array.isArray(output)) return null;
+  const record = output as Record<string, unknown>;
+  // 带明确错误消息的对象要**让位给既有规则**：`{ command, error: 'Command blocked' }`
+  // 里那句 `error` 比「命令 + 退出码」更能说明为什么失败，信封抢走它就是退化。
+  const error = record['error'];
+  if (typeof error === 'string' && error.trim().length > 0) return null;
+  if (typeof record['command'] !== 'string' && typeof record['exitCode'] !== 'number') {
+    return null;
+  }
+  return buildEnvelopeFailure(record);
+}
+
 /** 按「结构最具体 → 最宽泛」的顺序尝试，命中即返回。 */
 function parseStructuredFailure(text: string): StructuredFailure | null {
   const trimmed = text.trim();
   if (!trimmed) return null;
-  const firstLine = firstNonEmptyLine(trimmed) ?? '';
+  // JSON 信封最先判：它的判据最强（整段就是一个对象），且与下面按首行锚定的规则
+  // 完全不重叠（那些规则都以字母 / 中文开头）。
+  const envelope = parseToolReturnEnvelope(trimmed);
+  if (envelope) return envelope;
+  const normalized = stripRunCodeToolPrefix(trimmed);
+  const firstLine = firstNonEmptyLine(normalized) ?? '';
   return (
-    parseAgentignoreDenial(trimmed) ??
+    parseAgentignoreDenial(normalized) ??
     parseReadBeforeEdit(firstLine) ??
-    parseWorkspaceEscape(firstLine, trimmed) ??
+    parseWorkspaceEscape(firstLine, normalized) ??
     parseErrno(firstLine)
   );
 }
@@ -195,7 +332,10 @@ const WORKSPACE_ESCAPE =
 const FORBIDDEN_WORKSPACE_PATH = /^Forbidden workspace path:\s*(.+)$/;
 
 function parseWorkspaceEscape(line: string, raw: string): StructuredFailure | null {
-  const canSuggestExport = /^建议：交付新文件时，先写入当前工作区/m.test(raw);
+  // 建议文案的判据换成「可写入的位置」清单：网关把它从「建议先把文件写进工作区」
+  // 改成了「列出实际放行的目录」，两种形态都要认（历史会话里的旧文案仍在库里）。
+  const canSuggestExport =
+    /^可写入的位置[:：]/m.test(raw) || /^建议：交付新文件时，先写入当前工作区/m.test(raw);
   const matched = WORKSPACE_ESCAPE.exec(line) ?? FORBIDDEN_WORKSPACE_PATH.exec(line);
   if (!matched) return null;
   const path = (matched[1] ?? '').trim();
@@ -210,7 +350,7 @@ function parseWorkspaceEscape(line: string, raw: string): StructuredFailure | nu
       : '目标路径超出工作区范围',
     fields,
     suggestion: canSuggestExport
-      ? '交付新文件时，先生成到当前工作区，再在文件编辑器中另存为或下载。要修改原文件，请切换到有权访问的工作区。'
+      ? '可改写到会话工作区、系统临时目录或用户输出目录；要修改其它位置的原文件，请切换到有权访问的工作区。'
       : '改用当前工作区内的路径，或切换到有权访问的工作区。',
   };
 }

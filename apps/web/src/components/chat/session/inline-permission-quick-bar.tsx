@@ -1,4 +1,7 @@
 import type { AlwaysScopeLevel } from '@openAwork/shared-ui';
+import { formatAlwaysScopePattern } from '@openAwork/shared-ui';
+
+import { toolDisplayName } from '../tool-call/shared/tool-call-presentation.js';
 
 import type { ResolveInlinePermissionActionsFn } from './ChatPageSections.js';
 
@@ -15,6 +18,8 @@ export function isScopeLevelSelected(
 export function renderCompactScopeSelector(
   actions: NonNullable<ReturnType<ResolveInlinePermissionActionsFn>>,
   buttonStyle: React.CSSProperties,
+  /** 工具显示名：仅用于把 `*` 摊成「所有 X 调用」（缺省时退化为「所有调用」）。 */
+  toolName?: string,
 ): React.ReactNode {
   // 只有 **1 个可用档**时不渲染选择器：那一档就是「仅本次指令」，点它等于没有
   // 选择，只会让用户以为批量授权可用（命令含 `$()` / 换行时正是这种情况）。
@@ -33,7 +38,7 @@ export function renderCompactScopeSelector(
         key={level.category}
         type="button"
         onClick={() => actions.onSelectScopeLevel?.(level)}
-        title={`${level.description} ${level.pattern}`}
+        title={`${level.description} ${formatAlwaysScopePattern(level.pattern, { toolName })}`}
         aria-pressed={isSelected}
         style={{
           ...buttonStyle,
@@ -115,7 +120,9 @@ export function InlinePermissionQuickBar({
                   flexShrink: 0,
                 }}
               />
-              <span style={{ fontWeight: 700, color: 'var(--accent)' }}>{permission.toolName}</span>
+              <span style={{ fontWeight: 700, color: 'var(--accent)' }}>
+                {toolDisplayName(permission.toolName)}
+              </span>
               <span
                 style={{
                   color: 'var(--fg-default)',
@@ -128,17 +135,21 @@ export function InlinePermissionQuickBar({
                 {permission.reason}
               </span>
               {actions &&
-                renderCompactScopeSelector(actions, {
-                  appearance: 'none',
-                  height: 20,
-                  padding: '0 7px',
-                  borderRadius: 999,
-                  fontSize: 10,
-                  fontWeight: 700,
-                  lineHeight: 1,
-                  cursor: 'pointer',
-                  flexShrink: 0,
-                })}
+                renderCompactScopeSelector(
+                  actions,
+                  {
+                    appearance: 'none',
+                    height: 20,
+                    padding: '0 7px',
+                    borderRadius: 999,
+                    fontSize: 10,
+                    fontWeight: 700,
+                    lineHeight: 1,
+                    cursor: 'pointer',
+                    flexShrink: 0,
+                  },
+                  toolDisplayName(permission.toolName),
+                )}
               {actions &&
                 actions.items.length > 0 &&
                 actions.items.map((action) => (

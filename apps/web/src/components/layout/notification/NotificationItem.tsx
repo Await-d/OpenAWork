@@ -1,6 +1,6 @@
 import { memo } from 'react';
-import type { AlwaysScopeLevel } from '@openAwork/shared-ui';
-import { resolveAlwaysScopeSelection } from '@openAwork/shared-ui';
+import type { AlwaysScopeLevel, AlwaysScopePatternContext } from '@openAwork/shared-ui';
+import { formatAlwaysScopePattern, resolveAlwaysScopeSelection } from '@openAwork/shared-ui';
 import { parseServerTimestamp } from '@openAwork/shared';
 import { useSessionTimeClock } from '../../../hooks/session/use-session-time-clock.js';
 import type {
@@ -10,6 +10,7 @@ import type {
   PermissionDecision,
 } from '@openAwork/web-client';
 import { getNotificationTypeMeta, NotificationTypeIcon } from './notification-icons.js';
+import { toolDisplayName } from '../../chat/tool-call/shared/tool-call-presentation.js';
 import { formatRelativeTime, formatAbsoluteTime } from './format-time.js';
 import {
   extractPermissionToolName,
@@ -132,6 +133,18 @@ function PermissionActions({
       )
     : { availableLevels: [] as AlwaysScopeLevel[], selectedLevel: undefined };
   const selectedCategory = selectedLevel?.category;
+  // 档位 pattern 的展示必须与完整弹窗同一口径（`formatAlwaysScopePattern`）：
+  // PTC 的精确档 pattern 是 `run_code:<源码前 120 字符>`（半截代码）、
+  // `*` 则是只对网关有意义的通配。
+  const patternContext: AlwaysScopePatternContext = {
+    toolName: toolDisplayName(permDetail?.toolName ?? ''),
+    hasCodePreview: (permDetail?.codePreview ?? '').trim().length > 0,
+  };
+  const formatPattern = (level: AlwaysScopeLevel): string =>
+    formatAlwaysScopePattern(level.pattern, {
+      ...patternContext,
+      isFullScope: level.category === 'full',
+    });
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 2 }}>
@@ -158,7 +171,7 @@ function PermissionActions({
                   e.stopPropagation();
                   onScopeChange(notificationId, level.category);
                 }}
-                title={`${level.description}: ${level.pattern}`}
+                title={`${level.description}: ${formatPattern(level)}`}
                 style={{
                   appearance: 'none',
                   display: 'flex',
@@ -215,7 +228,7 @@ function PermissionActions({
                     whiteSpace: 'pre-wrap',
                   }}
                 >
-                  {level.pattern}
+                  {formatPattern(level)}
                 </code>
                 <span
                   style={{

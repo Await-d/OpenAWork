@@ -51,6 +51,7 @@ beforeEach(() => {
     ...useUIStateStore.getState(),
     selectedWorkspacePath: '/workspace/demo',
     fileTreeRootPath: '/workspace/demo',
+    activeSessionWorkspace: null,
     readIdentity: EMPTY_READ_IDENTITY,
   });
 });
@@ -153,6 +154,9 @@ describe('useFilePreview', () => {
       useUIStateStore.getState().setReadIdentity({
         sessionId: 'sess-ssh-1',
         sshConnectionId: null,
+        // 边界根未知 ⇒ 按保守判据仍下发会话身份（SSH 会话在 store 未水合
+        // 窗口里丢掉身份会读到网关本机同名文件）。
+        workspaceRoot: null,
         remote: true,
       });
     });
@@ -182,11 +186,144 @@ describe('useFilePreview', () => {
       useUIStateStore.getState().setReadIdentity({
         sessionId: 'sess-ssh-2',
         sshConnectionId: null,
+        workspaceRoot: null,
         remote: true,
       });
     });
     await flushAsyncWork();
     expect(readUrls()).toHaveLength(2);
     expect(readUrls()[1]).toContain('sessionId=sess-ssh-2');
+  });
+
+  it('会话绑定的工作区优先于全局选中值（否则本会话文件会被判越界 403）', async () => {
+    const requestedUrls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        requestedUrls.push(decodeURIComponent(resolveRequestUrl(input)));
+        return new Response(JSON.stringify({ content: 'line1\nline2\nline3' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }),
+    );
+
+    act(() => {
+      useUIStateStore.setState({
+        ...useUIStateStore.getState(),
+        // 全局选中值停在另一个项目：用户在侧栏切过去后不会随会话切回，
+        // 拿它收窄必然把本会话工作区内的文件判成越界。
+        selectedWorkspacePath: '/workspace/other-project',
+        fileTreeRootPath: '/workspace/other-project',
+        activeSessionWorkspace: {
+          sessionId: 'sess-bound-1',
+          path: '/workspace/demo',
+          sshConnectionId: null,
+          version: 1,
+        },
+      });
+      useUIStateStore.getState().setReadIdentity({
+        sessionId: 'sess-bound-1',
+        sshConnectionId: null,
+        workspaceRoot: '/workspace/demo',
+        remote: false,
+      });
+    });
+
+    const { result } = renderHook(() => useFilePreview(FILE_PATH, 1));
+
+    await flushAsyncWork();
+    expect(result.current.status).toBe('ready');
+
+    const readUrls = requestedUrls.filter((url) => url.includes('/workspace/file?'));
+    expect(readUrls).toHaveLength(1);
+    expect(readUrls[0]).toContain('workspaceRoot=/workspace/demo');
+    expect(readUrls[0]).not.toContain('/workspace/other-project');
+  });
+
+  it('会话工作区尚未落定时回落全局选中值（不沿用上一个会话的根）', async () => {
+    const requestedUrls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        requestedUrls.push(decodeURIComponent(resolveRequestUrl(input)));
+        return new Response(JSON.stringify({ content: 'line1\nline2\nline3' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }),
+    );
+
+    act(() => {
+      useUIStateStore.setState({
+        ...useUIStateStore.getState(),
+        selectedWorkspacePath: '/workspace/demo',
+        fileTreeRootPath: '/workspace/demo',
+        // 上一个会话的解析结果：sessionId 与当前身份不一致，必须忽略。
+        activeSessionWorkspace: {
+          sessionId: 'sess-previous',
+          path: '/workspace/previous-project',
+          sshConnectionId: null,
+          version: 1,
+        },
+      });
+      useUIStateStore.getState().setReadIdentity({
+        sessionId: 'sess-bound-2',
+        sshConnectionId: null,
+        workspaceRoot: '/workspace/demo',
+        remote: false,
+      });
+    });
+
+    const { result } = renderHook(() => useFilePreview(FILE_PATH, 1));
+
+    await flushAsyncWork();
+    expect(result.current.status).toBe('ready');
+
+    const readUrls = requestedUrls.filter((url) => url.includes('/workspace/file?'));
+    expect(readUrls).toHaveLength(1);
+    expect(readUrls[0]).toContain('workspaceRoot=/workspace/demo');
+    expect(readUrls[0]).not.toContain('/workspace/previous-project');
+  });
+
+  it('文件树浏览根不得当作读取边界（它可能停在另一个项目）', async () => {
+    const requestedUrls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        requestedUrls.push(decodeURIComponent(resolveRequestUrl(input)));
+        return new Response(JSON.stringify({ content: 'line1\nline2\nline3' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }),
+    );
+
+    act(() => {
+      useUIStateStore.setState({
+        ...useUIStateStore.getState(),
+        // 会话工作区还没解析出来，全局选中也被清空——旧实现会回落到文件树根，
+        // 而它正停在另一个项目上，于是本会话的文件全部被判越界（403）。
+        selectedWorkspacePath: null,
+        fileTreeRootPath: '/workspace/other-project',
+        activeSessionWorkspace: null,
+      });
+      useUIStateStore.getState().setReadIdentity({
+        sessionId: 'sess-bound-3',
+        sshConnectionId: null,
+        workspaceRoot: '/workspace/demo',
+        remote: false,
+      });
+    });
+
+    const { result } = renderHook(() => useFilePreview(FILE_PATH, 1));
+
+    await flushAsyncWork();
+    expect(result.current.status).toBe('ready');
+
+    const readUrls = requestedUrls.filter((url) => url.includes('/workspace/file?'));
+    expect(readUrls).toHaveLength(1);
+    expect(readUrls[0]).toContain('workspaceRoot=/workspace/demo');
+    expect(readUrls[0]).not.toContain('/workspace/other-project');
   });
 });

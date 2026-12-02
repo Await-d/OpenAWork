@@ -3,6 +3,87 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ChatTopBar, type ChatTopBarProps } from './ChatTopBar.js';
 
+function installMatchMedia(width: number): () => void {
+  const originalMatchMedia = window.matchMedia;
+
+  Object.defineProperty(window, 'matchMedia', {
+    configurable: true,
+    writable: true,
+    value: vi.fn().mockImplementation((query: string) => {
+      // 同时支持 min-width / max-width / 区间查询：`MEDIA.desktop` 是 min-width，
+      // 只解析 max-width 会让它恒为 false，把桌面视口误判成紧凑档。
+      const minWidth = /min-width:\s*(\d+)px/.exec(query)?.[1];
+      const maxWidth = /max-width:\s*(\d+)px/.exec(query)?.[1];
+      const matches =
+        minWidth && maxWidth
+          ? width >= Number(minWidth) && width <= Number(maxWidth)
+          : minWidth
+            ? width >= Number(minWidth)
+            : maxWidth
+              ? width <= Number(maxWidth)
+              : false;
+
+      return {
+        matches,
+        media: query,
+        onchange: null,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      };
+    }),
+  });
+
+  return () => {
+    Object.defineProperty(window, 'matchMedia', {
+      configurable: true,
+      writable: true,
+      value: originalMatchMedia,
+    });
+  };
+}
+
+/**
+ * 注入一个只回调一次的 ResizeObserver 桩。
+ *
+ * 顶栏的收敛依据是**自身实测宽度**（平板上减去常驻侧栏后只有 460px 左右），
+ * 而 jsdom 没有 ResizeObserver —— 不注入就只能验到「视口回落」那一档。
+ */
+function installResizeObserver(width: number): () => void {
+  const original = globalThis.ResizeObserver;
+
+  class StubResizeObserver {
+    private readonly callback: ResizeObserverCallback;
+
+    constructor(callback: ResizeObserverCallback) {
+      this.callback = callback;
+    }
+
+    observe(): void {
+      this.callback(
+        [{ contentRect: { width } } as unknown as ResizeObserverEntry],
+        this as unknown as ResizeObserver,
+      );
+    }
+
+    unobserve(): void {
+      return;
+    }
+
+    disconnect(): void {
+      return;
+    }
+  }
+
+  globalThis.ResizeObserver = StubResizeObserver as unknown as typeof ResizeObserver;
+
+  return () => {
+    globalThis.ResizeObserver = original;
+  };
+}
+
 function renderTopBar(props: Partial<ChatTopBarProps> = {}) {
   return render(
     <ChatTopBar
@@ -220,6 +301,129 @@ describe('ChatTopBar — 模式控件的水合门控', () => {
 
     expect(screen.getByTestId('chat-top-bar-source-chip').textContent).toContain('渠道：飞书');
     expect(screen.queryByTestId('dialogue-mode-toggle')).toBeNull();
+  });
+});
+
+describe('ChatTopBar — 手机档顶栏收敛', () => {
+  it('≤640px 收起次要入口，并把终端 / 会话面板按钮收成图标', () => {
+    const restoreMatchMedia = installMatchMedia(640);
+
+    try {
+      renderTopBar({
+        sessionInfo: { title: '会话 abcdefgh', modelLabel: 'gpt-4o', modeLabel: '编程' },
+        onOpenCommandPalette: vi.fn(),
+        bookmarkCount: 3,
+        onToggleMultiSelect: vi.fn(),
+        permissionMode: 'auto-edit',
+        onToggleTerminalPanel: vi.fn(),
+        onToggleReviewPanel: vi.fn(),
+      });
+
+      // 这些入口在 375px 上会把左组压到几十像素，进而让模式切换器溢出重叠。
+      expect(screen.queryByTitle('命令面板 (⌘K)')).toBeNull();
+      expect(screen.queryByText(/多选/)).toBeNull();
+      expect(screen.queryByText(/⭐/)).toBeNull();
+      expect(screen.queryByTestId('chat-top-bar-auto-edit-chip')).toBeNull();
+
+      // 文字收成图标：title 仍保留，无障碍名称不变。
+      expect(screen.getByTitle('展开终端面板').textContent).toBe('');
+      expect(screen.getByTitle('展开会话面板').textContent).toBe('');
+    } finally {
+      restoreMatchMedia();
+    }
+  });
+
+  it('平板视口（768px）顶栏实测只有 600px 时收敛，但仍保留模型 / 模式副文案', () => {
+    const restoreMatchMedia = installMatchMedia(768);
+    const restoreResizeObserver = installResizeObserver(600);
+
+    try {
+      renderTopBar({
+        sessionInfo: { title: '会话 abcdefgh', modelLabel: 'gpt-4o', modeLabel: '编程' },
+        onOpenCommandPalette: vi.fn(),
+        onToggleMultiSelect: vi.fn(),
+      });
+
+      // 768 视口减去常驻侧栏后顶栏只剩 600px 左右：按视口断点（≤640）判断会
+      // 漏掉这一档，手机上已修好的溢出重叠就会在平板上复现。
+      expect(screen.queryByTitle('命令面板 (⌘K)')).toBeNull();
+      expect(screen.queryByText(/多选/)).toBeNull();
+      // 600 仍宽于 520：模型 / 模式副文案保留。
+      expect(screen.getByText('gpt-4o')).not.toBeNull();
+    } finally {
+      restoreResizeObserver();
+      restoreMatchMedia();
+    }
+  });
+
+  it('顶栏实测宽度足够（900px）时不收敛，桌面入口照常可用', () => {
+    const restoreMatchMedia = installMatchMedia(1180);
+    const restoreResizeObserver = installResizeObserver(900);
+
+    try {
+      renderTopBar({
+        sessionInfo: { title: '会话 abcdefgh', modelLabel: 'gpt-4o', modeLabel: '编程' },
+        onOpenCommandPalette: vi.fn(),
+        onToggleMultiSelect: vi.fn(),
+      });
+
+      expect(screen.getByTitle('命令面板 (⌘K)')).not.toBeNull();
+      expect(screen.getByText(/多选/)).not.toBeNull();
+    } finally {
+      restoreResizeObserver();
+      restoreMatchMedia();
+    }
+  });
+
+  it('≤520px 连模型 / 模式副文案与工作区名一起收起（只留图标 + tooltip）', () => {
+    const restoreMatchMedia = installMatchMedia(520);
+
+    try {
+      renderTopBar({
+        sessionInfo: { title: '会话 abcdefgh', modelLabel: 'gpt-4o', modeLabel: '编程' },
+        workspaceBinding: { label: 'OpenAWork', fullPath: '/home/await/project/OpenAWork' },
+      });
+
+      // 只断言会话信息副文案消失：'编程' 同时是模式切换器的激活标签，不能拿它当判据。
+      expect(screen.queryByText('gpt-4o')).toBeNull();
+      expect(screen.queryByText('·')).toBeNull();
+
+      const chip = screen.getByTestId('chat-top-bar-workspace-binding');
+      expect(chip.textContent).toBe('');
+      expect(chip.getAttribute('title')).toContain('/home/await/project/OpenAWork');
+    } finally {
+      restoreMatchMedia();
+    }
+  });
+
+  it('桌面视口保留全部入口（窄屏收敛不得影响桌面）', () => {
+    const restoreMatchMedia = installMatchMedia(1280);
+
+    try {
+      renderTopBar({
+        sessionInfo: { title: '会话 abcdefgh', modelLabel: 'gpt-4o', modeLabel: '编程' },
+        workspaceBinding: { label: 'OpenAWork', fullPath: '/home/await/project/OpenAWork' },
+        onOpenCommandPalette: vi.fn(),
+        bookmarkCount: 3,
+        onToggleMultiSelect: vi.fn(),
+        permissionMode: 'auto-edit',
+        onToggleTerminalPanel: vi.fn(),
+        onToggleReviewPanel: vi.fn(),
+      });
+
+      expect(screen.getByTitle('命令面板 (⌘K)')).not.toBeNull();
+      expect(screen.getByText(/多选/)).not.toBeNull();
+      expect(screen.getByText(/⭐/)).not.toBeNull();
+      expect(screen.getByTestId('chat-top-bar-auto-edit-chip')).not.toBeNull();
+      expect(screen.getByText('gpt-4o')).not.toBeNull();
+      expect(screen.getByTestId('chat-top-bar-workspace-binding').textContent).toContain(
+        'OpenAWork',
+      );
+      expect(screen.getByTitle('展开终端面板').textContent).toContain('终端');
+      expect(screen.getByTitle('展开会话面板').textContent).toContain('会话面板');
+    } finally {
+      restoreMatchMedia();
+    }
   });
 });
 

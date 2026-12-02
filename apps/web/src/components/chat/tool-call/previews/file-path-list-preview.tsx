@@ -1,6 +1,7 @@
-import { useMemo, useState } from 'react';
+import { useMemo } from 'react';
 import { computeCommonPathPrefix, PathPrefixBadge, StyledPath } from '../shared/path-display.js';
 import { useIsInsideExpandedToolCard } from '../shared/tool-card-expansion.js';
+import { usePreferenceDrivenExpanded } from '../shared/use-preference-driven-expanded.js';
 
 /* ── FilePathListPreview (grep files_with_matches / glob) ── */
 
@@ -34,7 +35,8 @@ export function FilePathListPreview({
   paths: string[];
   defaultExpanded?: boolean;
 }) {
-  const [expanded, setExpanded] = useState(defaultExpanded);
+  // 随偏好变化（切档后已挂载的预览也要跟随，见 hook 内注释）。
+  const [expanded, setExpanded] = usePreferenceDrivenExpanded(defaultExpanded);
   const isInsideExpandedCard = useIsInsideExpandedToolCard();
   const effectiveExpanded = expanded || isInsideExpandedCard;
   const VISIBLE = 30;

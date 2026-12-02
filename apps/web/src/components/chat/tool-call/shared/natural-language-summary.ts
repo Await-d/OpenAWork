@@ -9,6 +9,7 @@
 import { parseDirectoryListing } from './directory-listing.js';
 import { extractQuestionAnswers } from './question-answer-view.js';
 import { parseToolSearchOutput } from './tool-search-view.js';
+import { resolveToolInvokeBridge } from './tool-invoke-alias.js';
 
 /**
  * 后台任务读数的任务信息。
@@ -271,9 +272,16 @@ export function naturalLanguageSummary(
   if (n === 'models') return '已搜索了可用模型';
 
   // ── 折叠工具入口 ──
-  // `tool_invoke` 只会在**解包失败**时到达前端（成功时网关已把它换成内层工具名），
-  // 但即便那样，标题也该是中文而不是「已执行了 tool_invoke」。
-  if (n === 'tool_invoke') return '调用了折叠工具';
+  // 网关把 `tool_invoke` 解包成内层工具**执行**，但**呈报名仍是 `tool_invoke`**
+  // （`ToolCallResult.toolName = request.toolName`，`stream-permission-safe-siblings`
+  // 里直接断言了这一点）。所以前端能看到 `{ tool, arguments }`，**递归一次**让标题
+  // 直接说「已搜索了代码图谱」——否则连续几次折叠调用整列都是「调用了折叠工具」，
+  // 扫列表分不出哪次做了什么。（`resolveToolInvokeBridge` 已拒绝嵌套，不会自递归。）
+  if (n === 'tool_invoke') {
+    const bridge = resolveToolInvokeBridge(toolName, output, input);
+    if (bridge) return naturalLanguageSummary(bridge.toolName, bridge.input, output, options);
+    return '调用了折叠工具';
+  }
   if (n === 'tool_search') {
     // 搜索词是这条调用里信息量最大的部分（与 read / list 带路径同一取舍）。
     // 无匹配时摘要直接说「没有匹配」——否则用户得点开才知道这一搜是空的。

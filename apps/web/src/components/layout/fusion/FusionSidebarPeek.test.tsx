@@ -111,4 +111,28 @@ describe('FusionSidebarPeek', () => {
 
     expect(onCreateSession).toHaveBeenCalledTimes(1);
   });
+  it('剩余会话提供「查看全部」入口（预览只放 8 条，剩余必须有出口）', () => {
+    const onOpenFullList = vi.fn();
+    const nodes = Array.from({ length: 10 }, (_unused, index) =>
+      createNode(createSession(`session-${index}`, `Session ${index}`)),
+    );
+
+    renderPeek(nodes, { onOpenFullList });
+
+    const moreButton = screen.getByRole('button', { name: /还有 2 条会话 · 查看全部/ });
+    fireEvent.click(moreButton);
+
+    expect(onOpenFullList).toHaveBeenCalledTimes(1);
+  });
+
+  it('未提供「查看全部」回调时只渲染纯文本提示（宿主未接线不得渲染死按钮）', () => {
+    const nodes = Array.from({ length: 10 }, (_unused, index) =>
+      createNode(createSession(`session-${index}`, `Session ${index}`)),
+    );
+
+    renderPeek(nodes);
+
+    expect(screen.getByText('还有 2 条会话')).not.toBeNull();
+    expect(screen.queryByRole('button', { name: /查看全部/ })).toBeNull();
+  });
 });

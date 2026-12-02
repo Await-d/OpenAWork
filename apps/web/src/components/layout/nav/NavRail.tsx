@@ -9,6 +9,7 @@ import NotificationCenter from '../notification/NotificationCenter.js';
 // 网关探活是进程级共享 store：NavRail 与 AppSidebar 同时常驻，各自持一份实现会让
 // 同一网关被两套 30s interval 各探一次。
 import { useGatewayStatus, type GatewayStatus } from '../../../hooks/gateway/use-gateway-status.js';
+import { MEDIA } from '../../../styles/breakpoints.js';
 
 interface NavRailProps {
   clearAuth: () => void;
@@ -28,7 +29,7 @@ interface NavRailProps {
   pendingPermissionIndicator?: boolean;
 }
 
-const WIDE_VIEWPORT_QUERY = '(min-width: 1920px)';
+const WIDE_VIEWPORT_QUERY = MEDIA.ultraWide;
 
 /** Width of the nav rail in expanded (icon + label) state. */
 const EXPANDED_RAIL_WIDTH = 200;

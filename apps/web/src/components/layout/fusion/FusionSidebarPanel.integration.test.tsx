@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useUIStateStore } from '../../../stores/ui/uiState.js';
 import type { Session } from '../../../hooks/workspace/useSessions.js';
@@ -145,6 +145,76 @@ describe('FusionSidebar 展开 Panel', () => {
     expect(screen.queryByRole('dialog', { name: '选择工作区文件夹' })).toBeNull();
   });
 
+  it('紧凑视口在头部提供「切换工作区」入口，点击打开工作区选择器', async () => {
+    const restoreMatchMedia = installMatchMedia(640);
+    prepareFusionSidebarMocks(true);
+
+    try {
+      renderFusionSidebar('/chat/open-session');
+      act(() => {
+        useUIStateStore.getState().setLeftSidebarOpen(true);
+      });
+
+      fireEvent.click(screen.getByRole('button', { name: '切换工作区' }));
+
+      expect(await screen.findByRole('dialog', { name: '选择工作区文件夹' })).not.toBeNull();
+    } finally {
+      restoreMatchMedia();
+    }
+  });
+
+  it('桌面视口不渲染「切换工作区」（标题与路径常驻可见，不需要额外入口）', () => {
+    prepareFusionSidebarMocks(true);
+    renderFusionSidebar('/chat/open-session');
+
+    expect(screen.queryByRole('button', { name: '切换工作区' })).toBeNull();
+  });
+
+  it('紧凑视口放大分组头的「新建会话」按钮（桌面 20px 手指点不中）', () => {
+    const restoreMatchMedia = installMatchMedia(640);
+    prepareFusionSidebarMocks(true);
+
+    try {
+      renderFusionSidebar('/chat/open-session');
+      act(() => {
+        useUIStateStore.getState().setLeftSidebarOpen(true);
+      });
+
+      // 每个工作区分组各有一颗 ＋（默认 mock 有两个工作区），必须全部放大。
+      const groupNewSessionButtons = screen.getAllByRole('button', { name: /中新建会话$/ });
+      expect(groupNewSessionButtons.length).toBeGreaterThan(0);
+      for (const button of groupNewSessionButtons) {
+        expect(button.style.width).toBe('32px');
+        expect(button.style.height).toBe('32px');
+      }
+    } finally {
+      restoreMatchMedia();
+    }
+  });
+
+  it('长按工作区分组头打开工作区菜单（移动端没有右键，不补就永远打不开）', async () => {
+    prepareFusionSidebarMocks(true);
+    renderFusionSidebar('/chat/open-session');
+
+    const groupToggle = document.querySelector<HTMLButtonElement>('.sidebar-group-toggle');
+    expect(groupToggle).not.toBeNull();
+
+    fireEvent.pointerDown(groupToggle as HTMLButtonElement, {
+      button: 0,
+      clientX: 40,
+      clientY: 120,
+    });
+
+    await waitFor(
+      () => {
+        expect(screen.getByRole('menu', { name: '工作区操作菜单' })).not.toBeNull();
+      },
+      { timeout: 2000 },
+    );
+
+    fireEvent.pointerUp(groupToggle as HTMLButtonElement);
+  });
+
   it('新建会话留在面板底部，与头部新建工作空间各司其职', () => {
     renderFusionSidebar('/chat/open-session');
 
@@ -288,12 +358,20 @@ describe('FusionSidebar 展开 Panel', () => {
     prepareFusionSidebarMocks(false);
 
     try {
+      useUIStateStore.setState({ leftSidebarOpen: true });
       renderFusionSidebar('/chat/open-session');
 
-      expect(screen.getByRole('button', { name: '展开会话侧栏' })).not.toBeNull();
+      // 手机端抽屉是模态的：进入紧凑视口后即使持久化值是「展开」也要先收起，
+      // 否则一进页面就盖住对话区。
       expect(screen.queryByRole('dialog', { name: '会话侧栏' })).toBeNull();
+      // 入口在标题栏（TitlebarTabStrip 的「展开会话侧栏」），**不在**侧栏内部：
+      // 侧栏在紧凑视口下宽度为 0 + overflow: hidden，内部任何 fixed 悬浮入口
+      // 都会被这个 0 宽容器裁掉，同时还会压住聊天顶栏。
+      expect(screen.queryByRole('button', { name: '展开会话侧栏' })).toBeNull();
 
-      fireEvent.click(screen.getByRole('button', { name: '展开会话侧栏' }));
+      act(() => {
+        useUIStateStore.getState().setLeftSidebarOpen(true);
+      });
 
       expect(screen.getByRole('dialog', { name: '会话侧栏' })).not.toBeNull();
       expect(screen.getByRole('button', { name: '关闭会话侧栏' })).not.toBeNull();
@@ -301,7 +379,28 @@ describe('FusionSidebar 展开 Panel', () => {
       fireEvent.click(screen.getByRole('button', { name: '关闭会话侧栏' }));
 
       expect(screen.queryByRole('dialog', { name: '会话侧栏' })).toBeNull();
-      expect(screen.getByRole('button', { name: '展开会话侧栏' })).not.toBeNull();
+    } finally {
+      restoreMatchMedia();
+    }
+  });
+
+  it('紧凑视口下点选会话后收起抽屉（模态不应继续盖住刚切换到的会话）', () => {
+    const restoreMatchMedia = installMatchMedia(640);
+    prepareFusionSidebarMocks(true);
+
+    try {
+      renderFusionSidebar('/chat/open-session');
+
+      act(() => {
+        useUIStateStore.getState().setLeftSidebarOpen(true);
+      });
+
+      expect(screen.getByRole('dialog', { name: '会话侧栏' })).not.toBeNull();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Market roadmap' }));
+
+      expect(useUIStateStore.getState().leftSidebarOpen).toBe(false);
+      expect(screen.queryByRole('dialog', { name: '会话侧栏' })).toBeNull();
     } finally {
       restoreMatchMedia();
     }

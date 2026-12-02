@@ -10,6 +10,8 @@ import {
   type ChatTodoController,
 } from '../../conversation-runtime/views/todo-bar.js';
 import { useDisplayPreferencesStore } from '../../../stores/settings/display-preferences.js';
+import { MEDIA } from '../../../styles/breakpoints.js';
+import { useMediaQuery } from '../../../styles/use-media-query.js';
 import './ChatTopBar.css';
 
 /**
@@ -117,8 +119,15 @@ export interface ChatTopBarProps {
   onToggleTerminalPanel?: () => void;
 }
 
-// ChatTopBar 总宽度小于此阈值时，todo 入口切到 compact 徽章形态。
-const TODO_COMPACT_WIDTH_THRESHOLD = 720;
+/**
+ * 收敛阈值一律按**顶栏自身实测宽度**判断，不看视口宽度。
+ *
+ * 平板（768–1179px）上常驻侧栏会吃掉 64（Rail）+ 244（Panel），顶栏实际只剩
+ * 460–700px —— 按视口断点（≤640）判断会漏掉整整一档，于是手机上已修好的溢出
+ * 重叠会在平板上原样复现。实测宽度把「侧栏展开/收起」「面板拖宽」全都算进去了。
+ */
+const COMPACT_BAR_WIDTH_THRESHOLD = 720;
+const NARROW_BAR_WIDTH_THRESHOLD = 520;
 
 /** 「编辑自动」铅笔图标：与输入框档位控件的中档字形保持一致。 */
 function AutoEditPencilGlyph() {
@@ -284,24 +293,42 @@ export function ChatTopBar({
   const showCommandPaletteButton = useDisplayPreferencesStore((s) => s.showCommandPaletteButton);
   const showTerminalButton = useDisplayPreferencesStore((s) => s.showTerminalButton);
   const compactDensity = density === 'compact';
-
-  // 测量自身宽度，决定 todo slot 是 compact（徽章）还是 full（摘要）。
   const barRef = useRef<HTMLDivElement>(null);
   const todoAnchorRef = useRef<HTMLDivElement>(null);
-  const [isCompact, setIsCompact] = useState(false);
+  /** 顶栏实测内容宽度；`null` = 尚未测量（首帧 / 无 ResizeObserver 环境）。 */
+  const [barWidth, setBarWidth] = useState<number | null>(null);
 
+  // 一次测量同时服务三处：入口收敛档位、副文案档位、todo slot 形态。
   useEffect(() => {
     const node = barRef.current;
     if (!node || typeof ResizeObserver === 'undefined') return;
     const observer = new ResizeObserver((entries) => {
       for (const entry of entries) {
         const width = entry.contentRect.width;
-        setIsCompact(width < TODO_COMPACT_WIDTH_THRESHOLD);
+        // 亚像素抖动不触发重渲染（拖拽侧栏时每帧都会回调）。
+        setBarWidth((prev) => (prev !== null && Math.abs(prev - width) < 1 ? prev : width));
       }
     });
     observer.observe(node);
     return () => observer.disconnect();
   }, []);
+
+  const compactByViewport = useMediaQuery(MEDIA.compactMobile);
+  const narrowByViewport = useMediaQuery(MEDIA.narrowMobile);
+
+  /**
+   * 测量前（首帧 / 无 ResizeObserver 环境）回落到视口档位。
+   *
+   * 回落**不能**再用「视口 < 1180 就先当紧凑」这类保守判断：window.matchMedia
+   * 不可用时（SSR、jsdom 测试）所有媒体查询都返回 false，那样会把桌面也判成
+   * 紧凑、把桌面端功能误藏起来。宁可在平板首帧画一次满配，等 ResizeObserver
+   * 回调后立刻收敛。
+   */
+  const compactViewport =
+    barWidth === null ? compactByViewport : barWidth < COMPACT_BAR_WIDTH_THRESHOLD;
+  /** 更窄一档：连会话信息里的模型 / 模式副文案也收起。 */
+  const narrowViewport =
+    barWidth === null ? narrowByViewport : barWidth < NARROW_BAR_WIDTH_THRESHOLD;
 
   return (
     <div
@@ -397,44 +424,50 @@ export function ChatTopBar({
             >
               {sessionInfo.title}
             </span>
-            <span
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: 5,
-                fontSize: 11,
-                color: 'var(--fg-muted)',
-                whiteSpace: 'nowrap',
-                overflow: 'hidden',
-                flexShrink: 1,
-                minWidth: 0,
-              }}
-            >
-              {sessionInfo.modelLabel && (
-                <span
-                  style={{
-                    color: 'var(--aux)',
-                    fontWeight: 600,
-                    overflow: 'hidden',
-                    textOverflow: 'ellipsis',
-                  }}
-                >
-                  {sessionInfo.modelLabel}
-                </span>
-              )}
-              {sessionInfo.modeLabel && (
-                <>
-                  <span>·</span>
-                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                    {sessionInfo.modeLabel}
+            {/* 超窄屏收起模型 / 模式副文案：这两段是「信息」而非「操作」，
+                在 375px 上会把标题挤到只剩两三个字符。 */}
+            {!narrowViewport && (
+              <span
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 5,
+                  fontSize: 11,
+                  color: 'var(--fg-muted)',
+                  whiteSpace: 'nowrap',
+                  overflow: 'hidden',
+                  flexShrink: 1,
+                  minWidth: 0,
+                }}
+              >
+                {sessionInfo.modelLabel && (
+                  <span
+                    style={{
+                      color: 'var(--aux)',
+                      fontWeight: 600,
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                    }}
+                  >
+                    {sessionInfo.modelLabel}
                   </span>
-                </>
-              )}
-            </span>
+                )}
+                {sessionInfo.modeLabel && (
+                  <>
+                    <span>·</span>
+                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                      {sessionInfo.modeLabel}
+                    </span>
+                  </>
+                )}
+              </span>
+            )}
           </>
         )}
 
-        {workspaceBinding && <WorkspaceBindingChip binding={workspaceBinding} />}
+        {workspaceBinding && (
+          <WorkspaceBindingChip binding={workspaceBinding} compact={narrowViewport} />
+        )}
 
         {(sessionInfo || workspaceBinding) && (
           <>
@@ -458,7 +491,7 @@ export function ChatTopBar({
             <DialogueModeToggle
               mode={dialogueMode}
               onChange={onChangeDialogueMode}
-              style={{ flexShrink: 1, minWidth: 0 }}
+              style={{ flexShrink: compactViewport ? 0 : 1, minWidth: 0 }}
             />
             {onRunCodeDisabledChange ? (
               <RunCodeToggle
@@ -481,7 +514,7 @@ export function ChatTopBar({
         ) : null}
 
         {/* Command palette trigger */}
-        {onOpenCommandPalette && showCommandPaletteButton && (
+        {onOpenCommandPalette && showCommandPaletteButton && !compactViewport && (
           <button
             type="button"
             onClick={onOpenCommandPalette}
@@ -521,7 +554,7 @@ export function ChatTopBar({
         )}
 
         {/* Bookmark count indicator */}
-        {bookmarkCount > 0 && (
+        {bookmarkCount > 0 && !compactViewport && (
           <span
             title={`当前会话有 ${bookmarkCount} 条收藏消息`}
             style={{
@@ -539,7 +572,7 @@ export function ChatTopBar({
         )}
 
         {/* Multi-select toggle */}
-        {onToggleMultiSelect && (
+        {onToggleMultiSelect && !compactViewport && (
           <button
             type="button"
             onClick={onToggleMultiSelect}
@@ -575,7 +608,7 @@ export function ChatTopBar({
           <ChatTopBarTodoSlot
             controller={todoController}
             detailsId={todoDetailsId}
-            compact={isCompact}
+            compact={compactViewport}
           />
           <ChatTodoFloatingPanel
             controller={todoController}
@@ -641,7 +674,7 @@ export function ChatTopBar({
               <polyline points="4 17 10 11 4 5" />
               <line x1="12" y1="19" x2="20" y2="19" />
             </svg>
-            终端
+            {compactViewport ? null : '终端'}
           </button>
         )}
         {/* 会话面板切换 */}
@@ -683,10 +716,10 @@ export function ChatTopBar({
               <rect x="3" y="3" width="18" height="18" rx="2" />
               <line x1="15" y1="3" x2="15" y2="21" />
             </svg>
-            会话面板
+            {compactViewport ? null : '会话面板'}
           </button>
         )}
-        {permissionMode === 'auto-edit' && <ReadonlyAutoEditChip />}
+        {permissionMode === 'auto-edit' && !compactViewport && <ReadonlyAutoEditChip />}
         {onToggleEditorMode && (
           <button
             type="button"
@@ -878,7 +911,14 @@ export function ChatTopBar({
  * 新建（未产生消息）的会话渲染为可点击按钮，一键调整绑定的工作区；
  * 已开始对话后渲染为只读态（无 `onSelect`），并把锁定原因放进 tooltip。
  */
-function WorkspaceBindingChip({ binding }: { binding: WorkspaceBindingChipState }) {
+function WorkspaceBindingChip({
+  binding,
+  compact = false,
+}: {
+  binding: WorkspaceBindingChipState;
+  /** 窄屏只留图标：标签最长 160px，在 375px 顶栏里放不下。 */
+  compact?: boolean;
+}) {
   const fullPath = binding.fullPath ?? null;
   const content = (
     <>
@@ -895,16 +935,18 @@ function WorkspaceBindingChip({ binding }: { binding: WorkspaceBindingChipState 
       >
         <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
       </svg>
-      <span
-        style={{
-          overflow: 'hidden',
-          textOverflow: 'ellipsis',
-          whiteSpace: 'nowrap',
-          maxWidth: 160,
-        }}
-      >
-        {binding.label}
-      </span>
+      {compact ? null : (
+        <span
+          style={{
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+            whiteSpace: 'nowrap',
+            maxWidth: 160,
+          }}
+        >
+          {binding.label}
+        </span>
+      )}
       {binding.onSelect ? (
         <svg
           aria-hidden="true"

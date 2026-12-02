@@ -14,9 +14,12 @@ import { GenerateAudioToolCard } from '../cards/generate-audio-tool-card.js';
 import { ExtractVideoFrameToolCard } from '../cards/extract-video-frame-tool-card.js';
 import { InlineToolCall } from './inline-tool-call.js';
 import { isInlineTool } from '../shared/inline-tool-set.js';
+import { resolveMcpBuiltinBridge } from '../shared/mcp-builtin-alias.js';
+import { isSearchToolName } from '../shared/web-helpers.js';
 import { isToolInputPending } from '../shared/pending-tool-input.js';
 import { shouldSuppressQuestionToolCall } from '../shared/question-tool-suppression.js';
 import { ToolCallPendingCard } from './tool-call-pending-card.js';
+import { WebSearchToolCallCard } from '../cards/web-search-tool-call-card.js';
 
 /* ── Router: pick inline vs block ── */
 
@@ -172,6 +175,31 @@ export function ToolCallDisplay(props: ToolCallDisplayProps) {
         status={props.status}
         isError={props.isError}
         durationMs={props.durationMs}
+      />
+    );
+  }
+
+  // 搜索类工具走专属结果卡（`websearch` / `web_search` / `google_search`，以及
+  // 归一化后的 MCP 通道 `mcp__open_websearch__search` / `mcp__websearch__web_search_exa`）。
+  //
+  // 为什么不能留在 `BlockToolCall` 的 web 分支：那个分支的主体是「一个 URL 的正文」，
+  // 搜索的结果列表在它那里被渲染成不可点的 `<div>`——而「能点开搜到的链接」正是
+  // 搜索这一步的全部价值。归一化必须在这里做（而不是卡片内部）：同一能力经 MCP
+  // 通道调用时，工具名与载荷形态都不同，只有 `resolveMcpBuiltinBridge` 两者都掌握。
+  const mcpBridge = resolveMcpBuiltinBridge(props.toolName, props.output, props.input);
+  if (isSearchToolName(mcpBridge?.toolName ?? normalized)) {
+    return (
+      <WebSearchToolCallCard
+        approvalActions={props.approvalActions}
+        pendingPermissionRequestId={props.pendingPermissionRequestId}
+        kind={props.kind}
+        toolName={props.toolName}
+        input={props.input}
+        output={mcpBridge ? mcpBridge.output : props.output}
+        status={props.status}
+        isError={props.isError}
+        durationMs={props.durationMs}
+        embedded={props.embedded === true}
       />
     );
   }

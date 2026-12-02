@@ -108,6 +108,13 @@ export interface ComposerStatsData {
   contextUsedTokens: number;
   contextMaxTokens: number;
   contextIsEstimated: boolean;
+  /**
+   * `contextUsedTokens` 中「本轮已生成、但还不包含在最近一次 usage 上报里」的估算增量。
+   *
+   * 大于 0 时 `contextUsedTokens` = 上报值 + 该增量，是一个**下界**；tooltip 据此把
+   * 数字拆成两段展示，不让用户把下界当成精确值。
+   */
+  contextInflightTokens?: number;
   messageTurns: number;
   hiddenMessageCount: number;
   serverTotalTurnCount: number | null;
@@ -153,6 +160,28 @@ const SEPARATOR: ComposerStatEntry = {
   title: '',
   priority: PRIORITY.core,
 };
+
+/**
+ * 上下文 tooltip 分三档，区分「数字到底有多可信」：
+ *
+ * 1. `contextInflightTokens > 0`：上报值 **+** 本轮已生成的估算增量。此时 `usedTokens`
+ *    是真实占用的下界（本轮输出还没被任何 `usage` 覆盖），必须把两段拆开写，否则
+ *    用户会把一个正在增长的下界当成精确值。
+ * 2. `contextIsEstimated`：整段都是估算（还没有上报值，或压缩后改用历史估算）。
+ * 3. 其余：单一来源的上报值，可以直接给全量数字。
+ */
+function buildContextTitle(data: ComposerStatsData, contextPct: number): string {
+  const maxText = data.contextMaxTokens.toLocaleString();
+  const inflight = data.contextInflightTokens ?? 0;
+  if (inflight > 0) {
+    const reported = Math.max(0, data.contextUsedTokens - inflight);
+    return `上下文：${reported.toLocaleString()} + 本轮已生成 ${inflight.toLocaleString()}（估算） / ${maxText} (${contextPct}%)`;
+  }
+  const usedText = data.contextUsedTokens.toLocaleString();
+  return data.contextIsEstimated
+    ? `估算上下文：${usedText} / ${maxText} (${contextPct}%)`
+    : `上下文：${usedText} / ${maxText} (${contextPct}%)`;
+}
 
 export function buildComposerStatEntries(
   data: ComposerStatsData | null,
@@ -247,9 +276,7 @@ export function buildComposerStatEntries(
       valueColor: contextColor,
       meterPct: contextPct,
       meterColor: contextColor,
-      title: data.contextIsEstimated
-        ? `估算上下文：${data.contextUsedTokens.toLocaleString()} / ${data.contextMaxTokens.toLocaleString()} (${contextPct}%)`
-        : `上下文：${data.contextUsedTokens.toLocaleString()} / ${data.contextMaxTokens.toLocaleString()} (${contextPct}%)`,
+      title: buildContextTitle(data, contextPct),
       highlight: contextPct >= 70,
       priority: PRIORITY.core,
     });
