@@ -138,3 +138,54 @@ describe('resolveTrailingRequestBaseId', () => {
     expect(resolveTrailingRequestBaseId([{ role: 'assistant' }])).toBeUndefined();
   });
 });
+
+/**
+ * 回归：**会话首条提问可以从 user 取 base**（attach 未成功时的唯一来源）。
+ *
+ * `attachStreamClientRequestId` 只在 `case 'attached'` 里赋值；`no_active_stream`
+ * 重试中或连接失败时它仍是 null，而首轮**没有任何 assistant 可回溯**。不从这里取，
+ * 本轮提交就不带 `clientRequestId`，随后所有「同轮强身份」判据（写入层替换、快照
+ * 等价）对它整体失效 —— 同一段回复以两条并存且无法收敛。
+ *
+ * 护栏同样重要：暂停等审批期间用户可能已经发了下一条消息，此时尾部是
+ * `assistant(旧轮) / user(新请求)`，取它会把旧请求的轮次号套到新请求上。
+ */
+describe('resolveTrailingRequestBaseId：首条提问 vs 新请求', () => {
+  it('会话首条 user（之前没有任何 assistant）⇒ 取它的 base', () => {
+    expect(resolveTrailingRequestBaseId([{ role: 'user', clientRequestId: 'req-1' }])).toBe(
+      'req-1',
+    );
+  });
+
+  it('首轮 user + 尾部无 id 的助手消息 ⇒ 仍回退到该 user 的 base', () => {
+    expect(
+      resolveTrailingRequestBaseId([
+        { role: 'user', clientRequestId: 'req-1' },
+        { role: 'assistant' },
+      ]),
+    ).toBe('req-1');
+  });
+
+  it('尾部 user 但之前已有 assistant ⇒ 视为新请求，返回 undefined', () => {
+    expect(
+      resolveTrailingRequestBaseId([
+        { role: 'user', clientRequestId: 'req-1' },
+        { role: 'assistant', clientRequestId: 'req-1:assistant:1' },
+        { role: 'user', clientRequestId: 'req-2' },
+      ]),
+    ).toBeUndefined();
+  });
+
+  it('尾部 assistant 有派生 id ⇒ 还原 base（既有语义不变）', () => {
+    expect(
+      resolveTrailingRequestBaseId([
+        { role: 'user', clientRequestId: 'req-1' },
+        { role: 'assistant', clientRequestId: 'req-1:assistant:2' },
+      ]),
+    ).toBe('req-1');
+  });
+
+  it('首条 user 自身没有 clientRequestId ⇒ undefined（不凭空造 id）', () => {
+    expect(resolveTrailingRequestBaseId([{ role: 'user' }])).toBeUndefined();
+  });
+});

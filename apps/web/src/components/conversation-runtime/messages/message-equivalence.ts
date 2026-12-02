@@ -211,11 +211,34 @@ function compareSnapshotMessages(
   // 这里**只**放行这一种形态：正文非空的同 base 副本仍按原逻辑拒绝，否则
   // 「中间轮 vs 终轮」会被附近匹配吞掉（回归
   // `不同轮次共享分片时不得由附近匹配吞掉本地轮次` 锁的就是这条）。
-  if (
-    left.clientRequestId &&
-    right.clientRequestId &&
-    left.clientRequestId !== right.clientRequestId
-  ) {
+  if (left.clientRequestId && right.clientRequestId) {
+    /**
+     * **同轮强身份：字面相等即同一轮，不需要任何内容 / 时间证据。**
+     *
+     * 这里的时间容差恰恰是错的。本地副本可能在**用户回答之后**才提交
+     * （`closeCurrentAttachRoundIntoMessage(Date.now())` —— attach 重放历史
+     * `question_asked` 时就会这样），而快照里那条是**提问时刻**落库的：两者相差
+     * 几分钟到几十分钟，`SNAPSHOT_RECONCILE_TIME_TOLERANCE_MS`（15s）必然失败，
+     * 于是同一段回复被判成两条、各自留在列表里 —— 用户看到的就是「同一段正文
+     * 出现两次」，且第二份落在续跑轮次之后。
+     *
+     * 与 `areStronglyIdenticalMessages` 同口径（那里同 id 直接返回 true），也与
+     * 写入层 `replaceOrAppendStreamedAssistantMessage` 的同轮判据一致：三处必须
+     * 对「同一轮」给出同一个答案，否则一处认亲、另一处不认，重复就会从缝隙里漏出来。
+     *
+     * ## 影响面：这条对 `user` 消息同样生效
+     *
+     * 原实现里同 `clientRequestId` 的 user 副本走 `areLikelySameNearbyUserMessage`
+     * （逐项比较正文、显示文本与图片身份），现在直接返回 true —— 结果一致
+     * （那条路径的 `sharesIdentity` 本来也认同一个 id），但**不再校验图片差异**。
+     *
+     * 这是可接受的取舍：同一次发送的本地副本与快照副本共用同一份附件，附件不同只可能
+     * 是数据异常；而让异常数据把同一条提问渲染两遍，比「两张图被判成同一条」更糟。
+     * 既有用例「真实数组保留合理身份配对：same-request」覆盖了这条路径。
+     */
+    if (left.clientRequestId === right.clientRequestId) {
+      return true;
+    }
     return isToolOnlyMisnumberedTwin(left, right, readTrace);
   }
 

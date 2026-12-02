@@ -144,19 +144,30 @@ export function resolveTrailingRequestBaseId(
 ): string | undefined {
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index];
-    if (!message) {
-      continue;
-    }
+    if (!message) continue;
     if (message.role === 'user') {
-      return undefined;
+      /**
+       * **会话首条提问**允许从 user 取 base —— 这是「attach 未成功」时唯一的来源。
+       *
+       * `attachStreamClientRequestId` 只在 `case 'attached'` 里赋值（见
+       * `run-session-attach-effect.ts`）；`no_active_stream` 重试中或连接失败时它
+       * 仍是 null，而首轮**没有任何 assistant 可回溯**。不从这里取，本轮提交就会
+       * 不带 `clientRequestId`，随后所有「同轮强身份」判据（写入层替换、快照等价）
+       * 对它整体失效 —— 同一段回复以两条并存且无法收敛。
+       *
+       * **但不能无条件取**：暂停等审批期间用户可能已经发了下一条消息，此时尾部是
+       * `assistant(旧轮) / user(新请求)`，取它就会把旧请求的轮次号套到新请求上
+       * （上一轮复查修掉的正是这个缺陷）。判据是「这条 user 之前没有任何
+       * assistant」——满足即它必然是会话首条提问，没有旧请求可串。
+       */
+      const hasAssistantBefore = messages
+        .slice(0, index)
+        .some((entry) => entry.role === 'assistant');
+      return hasAssistantBefore ? undefined : resolveBaseRequestId(message.clientRequestId);
     }
-    if (message.role !== 'assistant') {
-      continue;
-    }
+    if (message.role !== 'assistant') continue;
     const base = resolveBaseRequestId(message.clientRequestId);
-    if (base) {
-      return base;
-    }
+    if (base) return base;
   }
   return undefined;
 }

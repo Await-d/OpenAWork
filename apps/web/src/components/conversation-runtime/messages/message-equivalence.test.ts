@@ -792,3 +792,66 @@ describe('纯工具轮错位副本（isToolOnlyMisnumberedTwin）', () => {
     expect(areSnapshotMessagesEquivalent(local, snapshot)).toBe(false);
   });
 });
+
+/**
+ * 回归：**同轮强身份（\`clientRequestId\` 字面相等）在快照等价里必须直接成立**。
+ *
+ * 现场：attach 重放历史 \`question_asked\` 时，本地副本用 \`Date.now()\`（用户**回答**
+ * 时刻）提交，而快照里那条是**提问时刻**落库的 —— 相差几分钟到几十分钟。旧实现
+ * 只按「正文 + 15s 时间容差」判定，容差必然失败，于是同一段回复被判成两条、
+ * 各自留在列表里（用户看到的就是同一段正文出现两次，第二份落在续跑轮次之后）。
+ *
+ * 这条与 \`areStronglyIdenticalMessages\`、写入层
+ * \`replaceOrAppendStreamedAssistantMessage\` 的同轮判据必须同口径：三处对
+ * 「同一轮」给出同一个答案，否则一处认亲、另一处不认，重复就会从缝隙里漏出来。
+ */
+describe('同轮强身份：clientRequestId 相等即等价（不看时间容差）', () => {
+  function assistant(
+    id: string,
+    clientRequestId: string,
+    text: string,
+    createdAt: number,
+  ): ChatMessage {
+    return {
+      id,
+      role: 'assistant',
+      clientRequestId,
+      createdAt,
+      content: createAssistantTraceContent({ text, toolCalls: [] }),
+    };
+  }
+
+  it('正文相同、落库时间相差 10 分钟仍等价（旧实现被 15s 容差挡住）', () => {
+    const local = assistant('local', 'req-1:assistant:1', '同一段回复', 1_000_000);
+    const snapshot = assistant('server', 'req-1:assistant:1', '同一段回复', 1_000_000 + 600_000);
+
+    expect(areSnapshotMessagesEquivalent(local, snapshot)).toBe(true);
+  });
+
+  it('正文完全不同但同轮时仍等价：轮级身份优先于内容', () => {
+    const local = assistant('local', 'req-1:assistant:1', '前半段', 1_000_000);
+    const snapshot = assistant('server', 'req-1:assistant:1', '完全不同的后半段', 1_000_000);
+
+    expect(areSnapshotMessagesEquivalent(local, snapshot)).toBe(true);
+  });
+
+  it('跨轮即使正文与时间都相同也不等价（守住中间轮 vs 终轮）', () => {
+    const local = assistant('local', 'req-1:assistant:1', '同一段回复', 1_000_000);
+    const snapshot = assistant('server', 'req-1:assistant:2', '同一段回复', 1_000_000);
+
+    expect(areSnapshotMessagesEquivalent(local, snapshot)).toBe(false);
+  });
+
+  it('任一侧缺 clientRequestId 时退回正文 + 时间容差（不误伤旧数据）', () => {
+    const withId = assistant('a', 'req-1:assistant:1', '同一段回复', 1_000_000);
+    const withoutId: ChatMessage = {
+      id: 'b',
+      role: 'assistant',
+      createdAt: 1_000_000 + 600_000,
+      content: createAssistantTraceContent({ text: '同一段回复', toolCalls: [] }),
+    };
+
+    // 无强身份 ⇒ 仍受 15s 时间窗约束
+    expect(areSnapshotMessagesEquivalent(withId, withoutId)).toBe(false);
+  });
+});

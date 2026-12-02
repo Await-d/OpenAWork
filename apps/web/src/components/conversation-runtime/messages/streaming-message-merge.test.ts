@@ -480,6 +480,23 @@ describe('同轮强身份：clientRequestId 相等即替换', () => {
     expect(next.map((message) => message.id)).toEqual(['u-1', 'msg_local']);
   });
 
+  it('placeAtTurnTail 时同轮替换后搬到回合末尾（收尾路径）', () => {
+    const user: ChatMessage = { id: 'u-1', role: 'user', content: '问题' };
+    const snapshotCopy = assistantWithText('msg_server', 'req-1:assistant:1', '同一段回复');
+    const laterRound = assistantWithText('msg_later', 'req-1:assistant:2', '后续一轮');
+
+    const next = replaceOrAppendStreamedAssistantMessage(
+      [user, snapshotCopy, laterRound],
+      assistantWithText('msg_local', 'req-1:assistant:1', '同一段回复'),
+      new Set(),
+      { placeAtTurnTail: true },
+    );
+
+    // 先在第 1 轮的位置替换掉快照副本，再按 placeAtTurnTail 搬到回合末尾。
+    // 漏掉「搬到末尾」会让定稿消息排在后续轮之前，不再是「最新消息」而被折叠。
+    expect(next.map((message) => message.id)).toEqual(['u-1', 'msg_later', 'msg_local']);
+  });
+
   it('跨轮不认亲：clientRequestId 不同时仍追加为两条', () => {
     const user: ChatMessage = { id: 'u-1', role: 'user', content: '问题' };
     const roundOne = assistantWithText('msg_r1', 'req-1:assistant:1', '同一段回复');

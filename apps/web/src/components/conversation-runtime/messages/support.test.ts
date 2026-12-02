@@ -1286,3 +1286,56 @@ describe('filterChatMessagesForContext', () => {
     expect(deduplicated[0]?.id).toBe('server-completed');
   });
 });
+
+/**
+ * 回归：**同轮但快照只落了正文时，不得丢掉本地工具分片**。
+ *
+ * 早期快照可能在工具还在跑的时候就落了一拍（只有正文、没有 parts）。此时两侧
+ * 同 `clientRequestId`、正文又不同，只有「同轮强身份」这一条能命中；而命中后
+ * 若用 `snapshotMessage` 覆盖，本地正在跑的工具分片会整块消失 —— 用户看到的是
+ * 「工具卡闪一下不见了」，要等下一拍快照才补回来。
+ *
+ * 身份仍取服务端（刷新后稳定），内容取两侧并集。
+ */
+describe('reconcileSnapshotChatMessages：同轮合并的内容并集', () => {
+  it('快照只有正文时保留本地工具分片，并采用服务端身份', () => {
+    const parts: ChatMessagePart[] = [
+      {
+        id: 'call-1',
+        type: 'tool',
+        toolCallId: 'call-1',
+        toolName: 'Bash',
+        input: {},
+        status: 'running',
+      },
+    ];
+
+    const reconciled = reconcileSnapshotChatMessages(
+      [
+        {
+          id: 'local-round-2',
+          role: 'assistant',
+          clientRequestId: 'req-1:assistant:2',
+          content: contentFromParts(parts),
+          parts,
+          status: 'completed',
+          createdAt: 10_000,
+        },
+      ],
+      [
+        {
+          id: 'server-round-2',
+          role: 'assistant',
+          clientRequestId: 'req-1:assistant:2',
+          content: '工具正在跑',
+          status: 'completed',
+          createdAt: 12_000,
+        },
+      ],
+    );
+
+    expect(reconciled).toHaveLength(1);
+    expect(reconciled[0]?.id).toBe('server-round-2');
+    expect(reconciled[0]?.parts?.map((part) => part.id)).toEqual(['call-1']);
+  });
+});

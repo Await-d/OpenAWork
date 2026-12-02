@@ -88,8 +88,23 @@ export function replaceOrAppendStreamedAssistantMessage(
      * `areSnapshotMessagesEquivalent` 兜不住这一点：它在两侧 `clientRequestId`
      * **相等**时不会直接判等价，而是继续比正文；正文有差异就返回 false。
      *
-     * 放在 `traceMessagesChecked` 计数之前：强身份命中不该消耗「最近 5 条 trace」
-     * 的扫描配额，否则轮次边界上密集的事件卡会把真正的同轮副本挤出窗口。
+     * ## 位置：放在所有启发式之前
+     *
+     * 这条是 O(1) 字符串比较，且是**唯一**对「正文 / 思考分片」有效的身份判据
+     * （其余判据要么依赖分片 id，要么是正文启发式）。放在最前面既省掉后面的
+     * trace 解析，也让「是不是同一轮」优先于任何内容相似度判断。
+     *
+     * ## 代价：它「取最新」，而不是报错
+     *
+     * 两条 `clientRequestId` 相同的消息按定义就是同一轮（`request-id.ts`：终轮用
+     * base、中间轮用 `<base>:assistant:<n>`），所以替换是对的。但**若轮次号本身
+     * 算错了**（`resolveCommitRoundIndex` 把两轮算成同一个号），这里就会用后一轮
+     * 覆盖前一轮 —— 症状从「重复」变成「少了一轮内容」，反而更难排查。
+     *
+     * 判别方法：现场若是「内容丢失」而非「重复」，先查那两轮的 `clientRequestId`
+     * 是否真的相等。相等即说明轮次号算源出了问题，应去修
+     * `resolveCommitRoundIndex`（`run-session-attach-effect.ts`），**不要**放宽
+     * 或删掉这里。
      */
     if (
       msg.clientRequestId &&

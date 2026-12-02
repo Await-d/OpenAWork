@@ -223,7 +223,29 @@ export function reconcileSnapshotChatMessages(
                   ? preserveUserImagePreviews(candidate, mergedMessage)
                   : matchedByParts || matchedByNearbyUserMessage || matchedByAssistantContent
                     ? preserveUserImagePreviews(candidate, mergedMessage)
-                    : candidate,
+                    : /**
+                       * 只靠「快照等价」命中时，采用**服务端身份** + 本地独有内容兜底。
+                       *
+                       * 网关的 message id 才是刷新后稳定的那个；保留本地 id 会让下一次
+                       * 快照对账再次认不出这条（本地 id 在快照里永远不存在），于是同一条
+                       * 消息反复被当作「未匹配的本地副本」处理。
+                       *
+                       * **必须用 `mergedMessage` 而不是 `snapshotMessage`**：走到这里说明
+                       * `mergedParts === undefined`，即**至少一侧没有 parts**——它包含
+                       * 「本地有工具分片、快照只落了正文」这种早期快照形态。`mergedMessage`
+                       * 在那个分支上已经带上了 `candidate.parts`，换成 `snapshotMessage` 会把
+                       * 本地工具卡整块丢掉（快照此时还没有工具结果，刷新后才补回来，用户看到
+                       * 的是「卡片闪一下不见了」）。
+                       *
+                       * 同 id 分支走 `buildFinalizedMessage`，同样是「服务端身份 + 本地
+                       * 内容 / 终态兜底」，这里与它同口径。回归：
+                       * `本地中间轮与其快照孪生带相同派生请求 ID 时按强身份合并为一条`、
+                       * `同轮但快照只带正文时不得丢掉本地工具分片`。
+                       */
+                      {
+                        ...mergedMessage,
+                        ...preferLocalTerminalStatus(candidate, snapshotMessage),
+                      },
             });
             foundEquivalent = true;
           }
