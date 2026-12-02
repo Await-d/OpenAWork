@@ -1,0 +1,398 @@
+/* ═══════════════════════════════════════════════════════════════════
+ * tool-call/css/web-search.css
+ *
+ * `websearch` 专属结果卡。与 `.tool-call-block-web-*` 的分工：
+ *   - `.tool-call-block-web-*` 服务 **webfetch**：一个 URL 的正文 / 图片 / 结构化接口
+ *   - `.web-search-*` 服务 **websearch**：一串可点开的链接
+ *
+ * 视觉语言沿用现有 tool-call 体系（静息无边框、hover 才浮出表面色、11–12px 字号），
+ * 唯一的结构差异是「每条结果都是整卡可点的 `<a>`」——搜索这一步的产物就是链接，
+ * 不可点等于把复制粘贴留给用户。
+ *
+ * 信息层级（三层，越往下越少人需要）：
+ *   1. 标题行 —— 搜索词 / 结果量 / 耗时
+ *   2. 结果卡 —— 域名色块 + 标题 + 摘要 + 域名
+ *   3. 原始输出 —— 模型看到的那份正文（排查与兜底）
+ * ═══════════════════════════════════════════════════════════════════ */
+
+.web-search-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  margin: 1px 0;
+  border: none;
+  padding: 0;
+  background: transparent;
+}
+
+/* ── 标题行：点击折叠整张卡片 ── */
+
+.web-search-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  padding: 4px 6px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+  appearance: none;
+}
+
+.web-search-header:hover {
+  background: var(--bg-overlay);
+}
+
+.web-search-header:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 4px var(--accent-subtle);
+}
+
+/* 搜索词是这一行的主体：占满剩余宽度，过长单行省略（完整词在 title 属性里）。 */
+.web-search-headline {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg-strong);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.web-search-count {
+  flex: 0 0 auto;
+  font-size: 10.5px;
+  color: var(--fg-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* 「没有结果」比「有结果」更需要被扫到：给一档更弱的色，避免和结果数同样醒目。 */
+.web-search-count[data-tone='muted'] {
+  color: var(--fg-subtle);
+}
+
+/* 失败原因直接落在折叠行：用户最先要知道的是「为什么没有」。
+   38% 而不是 45%：省略号要离右侧的耗时 / 箭头留出呼吸，否则截断处看着像
+   被卡片边缘切掉，而不是「这里还有更多」。 */
+.web-search-failure {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 38%;
+  font-size: 10.5px;
+  color: var(--danger);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.web-search-elapsed {
+  flex: 0 0 auto;
+  font-size: 10.5px;
+  color: var(--fg-subtle);
+  font-variant-numeric: tabular-nums;
+}
+
+.web-search-chevron {
+  flex: 0 0 auto;
+  font-size: 9px;
+  color: var(--fg-subtle);
+  line-height: 1;
+}
+
+/* ── 展开体 ── */
+
+/* 展开体缩进与 `.tool-call-block-body` 同口径（12px），两类卡片在消息流里并排时
+   左缘一致；embedded 时外层 batch 子行已提供缩进，这里不再叠一层。 */
+.web-search-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 4px;
+  padding-left: 12px;
+  min-width: 0;
+}
+
+.web-search-body[data-embedded='true'] {
+  margin: 0;
+  padding: 0;
+}
+
+/* 查询行：可复制的搜索词。 */
+.web-search-query-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.web-search-query {
+  flex: 0 1 auto;
+  min-width: 0;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--accent-subtle);
+  color: var(--accent);
+  font-size: 10.5px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.web-search-query-row:hover .tool-call-copy-btn,
+.web-search-query-row:focus-within .tool-call-copy-btn {
+  opacity: 1;
+}
+
+/* ── 结果卡 ── */
+
+.web-search-results {
+  display: flex;
+  flex-direction: column;
+  /* 4px：三条结果静息态没有边框（hover 才浮出），2px 时整块读起来是一坨；
+     拉开到 4px 后每条的「色块 + 标题 + 摘要 + 域名」四行能自成一组。 */
+  gap: 4px;
+  min-width: 0;
+}
+
+.web-search-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  color: inherit;
+  text-decoration: none;
+  min-width: 0;
+  transition:
+    background var(--dur-micro) var(--ease-micro),
+    border-color var(--dur-micro) var(--ease-micro);
+}
+
+a.web-search-item:hover {
+  background: var(--bg-overlay);
+  border-color: var(--border-default);
+}
+
+a.web-search-item:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+  box-shadow: 0 0 0 4px var(--accent-subtle);
+}
+
+/* 首字母色块：确定性取色，零网络依赖（不请求 favicon——内网 / 离线会裂图，
+   而且外链图标本身是一次对第三方泄露用户搜索内容的请求）。
+
+   **6 档色板不在这里定义**，见 `shared.css` 的「首字母色块色板」——三张结果卡
+   （webfetch / websearch / 管理类）共用同一份定义，避免「改一处漏两处」。 */
+.web-search-item-avatar {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  color: var(--fg-on-accent);
+  background: var(--bg-elevated);
+}
+
+.web-search-item-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  /* 3px：标题 / 摘要 / 域名三段是三个独立信息层，1px 会让摘要贴住上一行标题
+     （真实截图里首条结果的域名行看着像被吞掉了）。 */
+  gap: 3px;
+}
+
+.web-search-item-title {
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--fg-strong);
+  /* 标题最多两行：够表达清楚，又不至于把一屏让给单条结果。 */
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+a.web-search-item:hover .web-search-item-title {
+  color: var(--accent);
+}
+
+/* 摘要两行：搜索结果的价值大半在摘要里，1 行往往正好把关键差异切掉。 */
+.web-search-item-desc {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--fg-muted);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+/* 域名做成 chip：它是「这条结果来自哪个站点」的唯一边界信号——结果卡整卡可点、
+   没有下划线，纯灰文本的域名既不像链接也不像一个可扫的标签，三条并排时读者
+   只能靠位置猜。chip 的底色同时把「标题 / 摘要」与「来源」切成两层。
+
+   底色**不能用** `--bg-elevated`：深色主题下它是 `#1a1c1f`，而卡片背景是透明的
+   （`.tool-call-block` 不带底色）、页面底是 `#0c0d0f`，两者对比度只有 1.35:1，
+   真实截图里完全看不出边界（实测：肉眼读成「只是灰色小字」）。而 token 里的
+   `--border-default` 是 alpha 0.06，同样不可见。所以用 `--fg-muted` 混合出一个
+   明确的中性底 + 实边——这是深色低对比界面里唯一能拉开边界的做法，又不占用
+   accent（accent 已经被查询 chip 用掉，两者语义不同）。 */
+.web-search-item-host {
+  align-self: flex-start;
+  max-width: 100%;
+  margin-top: 1px;
+  padding: 0 7px;
+  border: 1px solid color-mix(in oklch, var(--fg-muted) 38%, transparent);
+  border-radius: 999px;
+  background: color-mix(in oklch, var(--fg-muted) 20%, transparent);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 9.5px;
+  line-height: 15px;
+  /* `--fg-default` 而不是 `--fg-muted`：浅色主题下 chip 底是 20% 灰叠在 `#fff` 上
+     （约 `#d6d8db`），而 `--fg-muted` 的 `#5a606a` 在它上面只有 4.33:1，
+     低于正文级 4.5:1 的 AA 阀值（9.5px 字号不能按大字号 3:1 算）。
+     `--fg-default` 在同一个底上约 9.8:1，且深色主题下也是向亮调整——两边都受益。 */
+  color: var(--fg-default);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 结果列表的脚注行：左侧「另有 N 条已省略」，右侧「复制结果列表」。
+   copy 按钮常显到 0.6 不透明度（不是 hover 才 0），否则用户根本发现不了它。 */
+.web-search-footnote {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 20px;
+  padding: 0 8px;
+}
+
+.web-search-more {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10.5px;
+  color: var(--fg-subtle);
+}
+
+.web-search-footnote .tool-call-copy-btn {
+  opacity: 0.6;
+}
+
+.web-search-footnote:hover .tool-call-copy-btn,
+.web-search-footnote:focus-within .tool-call-copy-btn {
+  opacity: 1;
+}
+
+/* ── 空结果 / 失败 ── */
+
+.web-search-empty,
+.web-search-error {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-default);
+  border-radius: 6px;
+  background: var(--bg-base);
+}
+
+/* 失败用互补色（danger）的弱化底色，把「这次没成」与「这次没搜到」区分开。 */
+.web-search-error {
+  border-color: var(--danger-border);
+  background: var(--danger-muted);
+}
+
+.web-search-empty-title,
+.web-search-error-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--fg-strong);
+  line-height: 1.4;
+}
+
+.web-search-error-title {
+  color: var(--danger);
+  /* 错误原文可能很长（复合的 provider 失败列表），最多两行，完整内容在原始输出里。 */
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.web-search-empty-hint,
+.web-search-error-hint {
+  font-size: 10.5px;
+  line-height: 1.5;
+  color: var(--fg-muted);
+}
+
+/* ── 原始输出 ── */
+
+.web-search-raw > summary {
+  cursor: pointer;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--fg-subtle);
+  list-style: none;
+  user-select: none;
+  padding: 1px 0;
+}
+
+.web-search-raw > summary::-webkit-details-marker {
+  display: none;
+}
+
+.web-search-raw > summary::before {
+  content: '▸ ';
+  display: inline-block;
+  width: 12px;
+  font-size: 9px;
+}
+
+.web-search-raw[open] > summary::before {
+  content: '▾ ';
+}
+
+.web-search-raw-body {
+  margin: 4px 0 0;
+  padding: 8px 10px;
+  max-height: 260px;
+  overflow: auto;
+  border-radius: 6px;
+  background: var(--bg-base);
+  color: var(--fg-muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
