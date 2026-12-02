@@ -1,4 +1,5 @@
 export * from './shared-ui-brand.js';
+export * from './shared-ui-dialogs.js';
 export * from './shared-ui-inline.js';
 export * from './shared-ui-mcp.js';
 export * from './shared-ui-skills.js';
@@ -44,8 +45,10 @@ export type { SubagentToolName } from '../../../../../packages/shared-ui/src/too
 export {
   detectLanguage,
   highlightCodeLines,
+  parseSnapshotDiffRows,
   summarizeSnapshotDiff,
   summarizeUnifiedDiff,
+  toUnifiedDisplayRows,
 } from '../../../../../packages/shared-ui/src/tools/UnifiedCodeDiff.js';
 
 // 工具视觉状态判定是纯函数（只依赖入参），ToolGlyph 是纯内联 SVG：一并转发真实
@@ -101,3 +104,23 @@ export { isImeComposingKeyboardEvent } from '../../../../../packages/shared-ui/s
 // 剪贴板封装是纯函数（只依赖 DOM API，无副作用）：转发真实实现，让
 // 「非安全上下文没有 navigator.clipboard」时的 execCommand 回退分支能被真实覆盖。
 export { copyTextToClipboard } from '../../../../../packages/shared-ui/src/utils/copy-text-to-clipboard.js';
+
+// 平台类型集合是纯数据派生（catalog → 类型数组），转发真实实现让
+// 「新增平台自动包含」这条口径在测试里同样成立，避免替身漏掉新平台。
+export { getProviderUiList } from '../../../../../packages/shared-ui/src/models/provider-catalog-ui.js';
+
+// 弹窗外壳是「内容再长也关得掉」的唯一实现（只依赖 react + react-dom），
+// **必须转发真实实现**：替身会给不出 `max-height` / 滚动区 / Esc 与遮罩关闭，
+// 于是「长内容撑破弹窗」这类回归在 web 侧完全测不出来。
+export {
+  ModalShell,
+  ModalHeader,
+  ModalBody,
+  ModalFooter,
+  MODAL_SHELL_PADDING_PX,
+  MODAL_SHELL_COMPACT_PADDING_PX,
+} from '../../../../../packages/shared-ui/src/feedback/modal-shell.js';
+export type {
+  ModalShellProps,
+  ModalSectionProps,
+} from '../../../../../packages/shared-ui/src/feedback/modal-shell.js';

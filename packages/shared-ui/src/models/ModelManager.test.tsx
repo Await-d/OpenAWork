@@ -34,6 +34,8 @@ describe('ModelManager 自动压缩设置', () => {
         autoCompactThresholdRatio: 0.8,
         autoCompactTargetRatio: 0.9,
       },
+      // 参考阈值 = 272K − max(40,800, 16K) = 231,200；倍率阈值 = (272K − 8K) × 0.8 = 211,200。
+      // 取 min → 211,200（倍率赢，与网关同构）。
       trigger: '211,200',
       budget: '40,000 tokens',
     },
@@ -50,6 +52,13 @@ describe('ModelManager 自动压缩设置', () => {
       },
       trigger: '15,001',
       budget: '15,000 tokens',
+    },
+    {
+      // 倍率很大时由「窗口 − 预留余量」赢：200K − max(30K, 16K) = 170,000，
+      // 倍率阈值 (200K − 8K) × 0.95 = 182,400 → 取 min = 170,000。
+      config: { contextWindow: 200_000, maxOutputTokens: 8_000, autoCompactThresholdRatio: 0.95 },
+      trigger: '170,000',
+      budget: '13,000 tokens（默认）',
     },
     { config: { contextWindow: 8_000 }, trigger: '0', budget: '13,000 tokens（默认）' },
   ])('按配置估算触发值与原文预算：$trigger / $budget', ({ config, trigger, budget }) => {

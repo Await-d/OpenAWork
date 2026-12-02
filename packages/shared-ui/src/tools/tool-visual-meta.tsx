@@ -172,6 +172,9 @@ export function resolveToolVisualStatus(input: {
       return 'pending';
     case 'running':
     case 'in_progress':
+      // 显式 running 优先于 output：工具可能在跑的同时已经产出部分输出（skill 加载、
+      // 文件变更卡的外层状态），按 output 判完成会让这些卡片提前收起。
+      // `run_code` 的同类兜底收在它自己的卡片里（那里的 output 只在结束时写入）。
       return 'running';
     default:
       if (input.output !== undefined) {

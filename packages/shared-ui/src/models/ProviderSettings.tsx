@@ -1,3 +1,4 @@
+import { confirmAction } from '../feedback/app-dialogs.js';
 import type {
   AIModelConfigRef,
   AIProviderRef,
@@ -1320,17 +1321,20 @@ export function ProviderSettings({
                       <button
                         type="button"
                         onClick={() => {
-                          if (
-                            !globalThis.window.confirm(
-                              `确定移除「${provider.name}」？该提供商的模型与密钥配置会一并移除。`,
-                            )
-                          ) {
-                            return;
-                          }
-                          if (editingId === provider.id) {
-                            setEditingId(null);
-                          }
-                          onRemoveProvider(provider.id);
+                          void (async () => {
+                            const confirmed = await confirmAction({
+                              title: '移除提供商',
+                              description: '该提供商的模型与密钥配置会一并移除，此操作不可撤销。',
+                              detail: provider.name,
+                              confirmLabel: '移除',
+                              tone: 'danger',
+                            });
+                            if (!confirmed) return;
+                            if (editingId === provider.id) {
+                              setEditingId(null);
+                            }
+                            onRemoveProvider(provider.id);
+                          })();
                         }}
                         style={{
                           background: 'transparent',

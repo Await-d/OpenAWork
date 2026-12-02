@@ -156,14 +156,34 @@ function buildAutoCompactEstimate(model: AIModelConfigItem) {
   const thresholdRatio = model.autoCompactThresholdRatio;
   const targetRatio = model.autoCompactTargetRatio;
   const unknown = '模型窗口未知，无法估算';
-  const trigger =
+  // 与网关 `resolveCompactionThreshold` 同口径：触发点 = 窗口 − 预留余量，
+  // 余量默认 `max(15%, 16K)`，且不小于输出预留。shared-ui 不依赖网关包，
+  // 因此这几个常量在此内联；改动时必须与 `compaction-parity-contract.ts` 同步。
+  const defaultBuffer =
     contextWindow === undefined
+      ? undefined
+      : Math.max(
+          Math.max(Math.floor(contextWindow * 0.15), contextWindow >= 32_000 ? 16_000 : 0),
+          outputReserve,
+        );
+  // 必须与网关 `resolveCompactionThreshold` **同构**：倍率乘在「可用请求预算」
+  // （窗口 − 输出预留）上，再与「窗口 − 预留余量」取 min。把倍率直接乘在
+  // 「窗口 − 余量」上会让展示值偏低（272K / 8K 输出 / 0.8 倍率下差 26K），
+  // 用户会以为压缩比实际更早发生。
+  const referenceThreshold =
+    contextWindow === undefined || defaultBuffer === undefined
+      ? undefined
+      : Math.max(0, contextWindow - defaultBuffer);
+  const trigger =
+    contextWindow === undefined || referenceThreshold === undefined || defaultBuffer === undefined
       ? unknown
       : formatCompactionTokens(
-          Math.floor(
-            Math.max(0, contextWindow - outputReserve) *
-              (isCompactionRatio(thresholdRatio) ? thresholdRatio : 1),
-          ),
+          isCompactionRatio(thresholdRatio)
+            ? Math.min(
+                referenceThreshold,
+                Math.floor(Math.max(0, contextWindow - outputReserve) * thresholdRatio),
+              )
+            : referenceThreshold,
         );
   const recentBudget = !isCompactionRatio(targetRatio)
     ? `${formatCompactionTokens(DEFAULT_AUTOMATIC_PRESERVE_RECENT_TOKENS)}（默认）`
@@ -707,8 +727,8 @@ export function ModelManager({
             自动压缩会按模型上下文预算判断，而不是按固定消息条数触发。
           </div>
           <div style={{ fontSize: 11, color: tokens.color.muted, lineHeight: 1.5 }}>
-            估算阈值为模型窗口减去输出预留（默认及上限均为 20,000 tokens），再乘以已设置的阈值倍率。
-            服务端运行时发现的窗口上限或覆盖配置可能改变实际触发阈值。
+            估算阈值为模型窗口减去预留余量（默认 max(15%, 16K)，且不小于输出预留），再乘以已设置的
+            阈值倍率。服务端「压缩预留余量」设置、运行时发现的窗口上限或覆盖配置可能改变实际触发阈值。
           </div>
         </div>
       </div>

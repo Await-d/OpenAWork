@@ -15,6 +15,7 @@ import { createElement } from 'react';
 import {
   categorizeAlwaysPatterns,
   describeScopeLevelsUnavailable,
+  formatAlwaysScopePattern,
   getPermissionDecisionOptions,
   PermissionPrompt,
   resolveAlwaysScopeSelection,
@@ -412,27 +413,97 @@ describe('selectAvailableScopeLevels', () => {
 
 describe('describeScopeLevelsUnavailable', () => {
   it('命令替换 / 多条语句 / 无候选分别给出不同原因', () => {
-    expect(describeScopeLevelsUnavailable({ scope: 'echo $(date)', always: undefined })).toContain(
-      '命令替换',
-    );
+    // shell 判据只在 `previewAction` 是 bash 类（`执行命令:` / `执行 tmux 命令:`）
+    // 时生效，所以下面每条都必须给出 bash 前缀 —— 非 bash 工具（PTC / manage 类）
+    // 的 scope 里出现反引号或 `;` 与 shell 完全无关，见下一个 describe。
+    expect(
+      describeScopeLevelsUnavailable({
+        previewAction: '执行命令: echo $(date)',
+        scope: 'echo $(date)',
+        always: undefined,
+      }),
+    ).toContain('命令替换');
     // 换行与 `&&` / `;` / `|` 同属「多语句」：候选是单语句前缀，`*` 会跨语句命中。
     expect(
-      describeScopeLevelsUnavailable({ scope: 'echo a\nrm -rf ~', always: undefined }),
+      describeScopeLevelsUnavailable({
+        previewAction: '执行命令: echo a\nrm -rf ~',
+        scope: 'echo a\nrm -rf ~',
+        always: undefined,
+      }),
     ).toContain('多条语句');
     expect(
-      describeScopeLevelsUnavailable({ scope: 'ls /tmp && rm -rf ~', always: undefined }),
+      describeScopeLevelsUnavailable({
+        previewAction: '执行命令: ls /tmp && rm -rf ~',
+        scope: 'ls /tmp && rm -rf ~',
+        always: undefined,
+      }),
     ).toContain('多条语句');
-    // 单引号内的 `$(` 仍按命令替换处理：`bash -c 'echo $(id)'` 证明内层 shell
-    // 会真的求值它，所以权限层用粗判据（多要一次审批不会放宽权限）。
+    // 单引号内的 `$(` 仍按命令替换处理（`bash -c 'echo $(id)'` 证明内层 shell
+    // 会真的求值它），但文案必须**说清是这种情况**：`awk` / `grep` 的正则语法
+    // 最容易落进这个分支，笼统写「含命令替换」会让人以为命令写错了。
     expect(
-      describeScopeLevelsUnavailable({ scope: "awk '{print $(NF-1)}'", always: ['awk *'] }),
-    ).toContain('命令替换');
+      describeScopeLevelsUnavailable({
+        previewAction: "执行命令: awk '{print $(NF-1)}'",
+        scope: "awk '{print $(NF-1)}'",
+        always: ['awk *'],
+      }),
+    ).toContain('单引号内');
+    // 引号外（含双引号内，它当前层就会展开）是另一种原因：结构本身解析不了。
+    expect(
+      describeScopeLevelsUnavailable({
+        previewAction: '执行命令: echo "$(date)"',
+        scope: 'echo "$(date)"',
+        always: undefined,
+      }),
+    ).toContain('结构无法解析');
     expect(describeScopeLevelsUnavailable({ scope: 'ls -la', always: [] })).toContain(
       '没有可放宽的授权范围',
     );
     expect(describeScopeLevelsUnavailable({ scope: 'ls -la', always: ['ls -la'] })).toContain(
       '没有更宽的可用授权范围',
     );
+  });
+
+  it('非 bash 工具不再用 shell 判据解释「为什么不能放宽」', () => {
+    // 现场缺陷：PTC 审批弹窗的「同类指令」写着「命令替换（$() / 反引号）结构
+    // 无法解析」，而 scope 里那个反引号只是 JavaScript 的模板字符串。
+    const reason = describeScopeLevelsUnavailable({
+      previewAction: '执行 run_code（含 1 类有副作用子工具）',
+      scope: 'run_code:const oldString = `\n      </Block>`;',
+      always: ['*'],
+    });
+    expect(reason).not.toContain('命令替换');
+    expect(reason).not.toContain('多条语句');
+    // `always` 只有 `*` 时是「已到顶」，不是「取不到可授权片段」。
+    expect(reason).toContain('所有调用');
+  });
+});
+
+describe('formatAlwaysScopePattern', () => {
+  it('`*` 摊成可读范围，中文工具名不留空格', () => {
+    expect(formatAlwaysScopePattern('*', { toolName: 'PTC 模式' })).toBe('所有 PTC 模式调用');
+    expect(formatAlwaysScopePattern('*', { toolName: 'bash' })).toBe('所有 bash 调用');
+  });
+
+  it('拿不到工具名时退化成「所有调用」（紧凑列表的右栏审批区即此情形）', () => {
+    expect(formatAlwaysScopePattern('*')).toBe('所有调用');
+    expect(formatAlwaysScopePattern('*', { toolName: '   ' })).toBe('所有调用');
+  });
+
+  it('有待执行原文时精确档不铺半截 scope', () => {
+    // PTC 的 scope 是 `run_code:<源码前 120 字符>`，铺出来就是半截 JavaScript。
+    expect(
+      formatAlwaysScopePattern('run_code:const oldString = `', {
+        isFullScope: true,
+        hasCodePreview: true,
+      }),
+    ).toBe('本次提交的这段代码');
+  });
+
+  it('没有待执行原文时保持原样（bash 的精确档就是命令本身）', () => {
+    expect(formatAlwaysScopePattern('ls -la /tmp', { isFullScope: true })).toBe('ls -la /tmp');
+    expect(formatAlwaysScopePattern('ls -la /tmp')).toBe('ls -la /tmp');
+    expect(formatAlwaysScopePattern('git *', { toolName: 'bash' })).toBe('git *');
   });
 });
 
@@ -452,5 +523,38 @@ describe('PermissionPrompt', () => {
 
     expect(html).toContain('open_websearch:fetch_web:*');
     expect(html).toContain('open_websearch:*');
+  });
+
+  it('PTC 审批：精确档不铺半截 scope，只留「仅本次」，且解释不掺 shell 术语', () => {
+    // 现场快照：scope 是 `run_code:<JS 源码前 120 字符>`，`always` 为**空**——网关不再
+    // 给这个工具下发「永久允许」（`*` 等于「任意脚本」，而精确档几乎永不命中，
+    // 见 `runCodePermissionDeriver` 的注释）。
+    // 改之前三档分别渲染成 `run_code:const oldString = \``（半截代码）、`*`（无从判断）、
+    // 以及「命令替换（$() / 反引号）结构无法解析」（与 JavaScript 毫无关系的原因）。
+    const html = renderToStaticMarkup(
+      createElement(PermissionPrompt, {
+        requestId: 'perm-ptc-1',
+        toolName: 'PTC 模式',
+        scope: 'run_code:const oldString = `\n      </Block>`;',
+        reason: '需要执行代码编排（run_code），代码将自行调用其它工具；有副作用：edit',
+        riskLevel: 'high',
+        previewAction: '执行 run_code（含 1 类有副作用子工具）',
+        codePreview: 'const oldString = `\n      </Block>`;',
+        always: [],
+        onDecide: () => undefined,
+      }),
+    );
+
+    // 代码原文必须能读到（审批人要知道批准的是什么）。
+    expect(html).toContain('待执行代码');
+    // 精确档不再铺 `run_code:const oldString…`。
+    expect(html).not.toContain('run_code:const oldString');
+    expect(html).toContain('本次提交的这段代码');
+    // 不再提供「永久允许」：没有 `*` 档，只剩「仅本次」。
+    expect(html).not.toContain('所有 PTC 模式调用');
+    expect(html).toContain('只能按这一条命令授权');
+    // 原因文案不得再引用 shell 判据。
+    expect(html).not.toContain('命令替换');
+    expect(html).not.toContain('多条语句');
   });
 });

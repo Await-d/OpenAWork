@@ -101,6 +101,13 @@ function numberGutterBorder(show: boolean, minimal: boolean): string | undefined
 }
 
 export interface ChangeBlockHeaderProps {
+  /**
+   * 块级操作槽（例如「回滚此块」）。
+   *
+   * 传了就必须渲染块头——调用方靠它把「这一块能不能单独撤销」暴露给用户，
+   * 而块头是唯一能挂住「整块」这个粒度的位置（行级挂载会让同一块出现 N 个按钮）。
+   */
+  action?: React.ReactNode;
   block: DiffChangeBlock;
   minimal: boolean;
 }
@@ -111,7 +118,7 @@ export interface ChangeBlockHeaderProps {
  * 存在的意义是把 `diff` 的逐行产物重新组织成「一处变更」这个用户真正关心的单位。
  * 只有块内变更行数达到阈值才渲染（单行改动加摘要反而更吵，判断在调用方）。
  */
-export function ChangeBlockHeader({ block, minimal }: ChangeBlockHeaderProps) {
+export function ChangeBlockHeader({ action, block, minimal }: ChangeBlockHeaderProps) {
   const parts: React.ReactNode[] = [];
   if (block.removedCount > 0) {
     parts.push(
@@ -154,6 +161,14 @@ export function ChangeBlockHeader({ block, minimal }: ChangeBlockHeaderProps) {
       <span>变更</span>
       {parts}
       {rangeLabel && <span>· {rangeLabel}</span>}
+      {action !== undefined && (
+        <span
+          data-diff-block-action={block.id}
+          style={{ marginInlineStart: 'auto', display: 'inline-flex', alignItems: 'center' }}
+        >
+          {action}
+        </span>
+      )}
     </div>
   );
 }

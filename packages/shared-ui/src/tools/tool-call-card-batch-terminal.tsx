@@ -13,6 +13,8 @@ const STATUS_ICON: Record<BatchSubToolStatus, string> = {
   completed: '✓',
   error: '✗',
   skipped: '⊘',
+  // 「撞审批、在等用户点批准」不是失败：与 batch / PTC 卡片子行的 ⏸ 同源。
+  pending: '⏸',
 };
 
 const STATUS_COLOR: Record<BatchSubToolStatus, string> = {
@@ -20,6 +22,8 @@ const STATUS_COLOR: Record<BatchSubToolStatus, string> = {
   completed: clr.success,
   error: clr.danger,
   skipped: clr.fgMuted,
+  // 琥珀（contrast）= 「需要用户动作」的语义色，不用 danger。
+  pending: clr.contrast,
 };
 
 function formatDuration(ms: number | undefined): string {

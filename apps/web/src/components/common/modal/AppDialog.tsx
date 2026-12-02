@@ -1,6 +1,6 @@
 import { useEffect, useState, useId } from 'react';
 import type { CSSProperties, ReactNode, RefObject } from 'react';
-import { createPortal } from 'react-dom';
+import { ModalBody, ModalFooter, ModalHeader, ModalShell } from '@openAwork/shared-ui';
 
 /**
  * 应用内弹窗的共享外壳。
@@ -19,18 +19,8 @@ import { createPortal } from 'react-dom';
  * 程序状态」的操作绑定到显式按钮上——不要再用「关闭弹窗」隐式触发状态变更。
  */
 
-/** 弹窗入场动画 + 无障碍降级。内联注入，避免为弹窗新增全局样式文件。 */
-const DIALOG_KEYFRAMES = `
-@keyframes app-dialog-overlay-in { from { opacity: 0 } to { opacity: 1 } }
-@keyframes app-dialog-card-in {
-  from { opacity: 0; transform: translateY(12px) scale(0.985) }
-  to { opacity: 1; transform: none }
-}
-@media (prefers-reduced-motion: reduce) {
-  [data-app-dialog-overlay],
-  [data-app-dialog-card] { animation: none !important }
-}
-`;
+// 遮罩 / 卡片外框 / 入场动画 / Esc / 点击遮罩关闭统一由 `ModalShell` 提供，
+// 这里只保留内容结构，避免又出现一套「没有高度上限、内容一多就关不掉」的弹窗。
 
 /** 头部 40×40 圆角图标底：强调色渐变 + 柔和外发光。 */
 export function DialogIconBadge({ children }: { children: ReactNode }) {
@@ -179,146 +169,109 @@ export function AppDialog({
   const descId = useId();
   const [closeHovered, setCloseHovered] = useState(false);
 
-  // Esc = 取消。与右上角 X、点击遮罩语义一致。
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return;
-      event.preventDefault();
-      onDismiss();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onDismiss]);
+  // Esc / 点击遮罩 = 取消，由 `ModalShell` 统一处理（叠层时只关最上层）。
 
   // 打开时把焦点交给指定元素，键盘用户可直接回车确认。
   useEffect(() => {
     initialFocusRef?.current?.focus();
   }, [initialFocusRef]);
 
-  return createPortal(
-    <div
-      data-app-dialog-overlay="true"
-      style={{
-        position: 'fixed',
-        inset: 0,
-        zIndex: 10000,
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'center',
-        padding: 24,
-        background: 'color-mix(in srgb, var(--bg-base) 62%, transparent)',
-        backdropFilter: 'blur(10px) saturate(120%)',
-        animation: 'app-dialog-overlay-in 160ms ease-out',
-      }}
-      onClick={(event) => {
-        if (event.target === event.currentTarget) onDismiss();
-      }}
+  return (
+    <ModalShell
+      ariaLabelledBy={titleId}
+      ariaDescribedBy={descId}
+      onDismiss={onDismiss}
+      maxWidth={maxWidth}
+      overlayData={{ 'data-app-dialog-overlay': 'true' }}
+      cardData={{ 'data-app-dialog-card': 'true' }}
     >
-      <style>{DIALOG_KEYFRAMES}</style>
-      <section
-        data-app-dialog-card="true"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={titleId}
-        aria-describedby={descId}
-        style={{
-          width: `min(${maxWidth}px, 100%)`,
-          borderRadius: 18,
-          overflow: 'hidden',
-          border: '1px solid var(--border-emphasis)',
-          background:
-            'linear-gradient(180deg, color-mix(in srgb, var(--bg-elevated) 72%, var(--bg-overlay)) 0%, var(--bg-overlay) 100%)',
-          boxShadow: 'var(--shadow-lg)',
-          animation: 'app-dialog-card-in 200ms cubic-bezier(0.16, 1, 0.3, 1)',
-        }}
+      <ModalHeader
+        style={{ display: 'flex', alignItems: 'flex-start', gap: 14, padding: '20px 20px 16px' }}
       >
-        <header
-          style={{ display: 'flex', alignItems: 'flex-start', gap: 14, padding: '20px 20px 16px' }}
-        >
-          {badge}
-          <div style={{ flex: 1, minWidth: 0, paddingTop: 2 }}>
-            <h2
-              id={titleId}
-              style={{
-                margin: 0,
-                fontSize: 15,
-                fontWeight: 650,
-                letterSpacing: '0.01em',
-                color: 'var(--fg-strong)',
-              }}
-            >
-              {title}
-            </h2>
-            <p
-              id={descId}
-              style={{
-                margin: '4px 0 0',
-                fontSize: 12,
-                lineHeight: 1.55,
-                color: 'var(--fg-muted)',
-              }}
-            >
-              {description}
-            </p>
-          </div>
-          <button
-            type="button"
-            aria-label="关闭弹窗，不做任何操作"
-            title="关闭（不做任何操作）"
-            onClick={onDismiss}
-            onMouseEnter={() => setCloseHovered(true)}
-            onMouseLeave={() => setCloseHovered(false)}
+        {badge}
+        <div style={{ flex: 1, minWidth: 0, paddingTop: 2 }}>
+          <h2
+            id={titleId}
             style={{
-              width: 28,
-              height: 28,
-              flexShrink: 0,
-              display: 'grid',
-              placeItems: 'center',
-              borderRadius: 8,
-              border: '1px solid transparent',
-              background: closeHovered ? 'var(--bg-hover)' : 'transparent',
-              color: closeHovered ? 'var(--fg-strong)' : 'var(--fg-muted)',
-              cursor: 'pointer',
+              margin: 0,
+              fontSize: 15,
+              fontWeight: 650,
+              letterSpacing: '0.01em',
+              color: 'var(--fg-strong)',
             }}
           >
-            <svg
-              width="14"
-              height="14"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth={2.1}
-              strokeLinecap="round"
-              aria-hidden="true"
-            >
-              <path d="M6 6l12 12M18 6 6 18" />
-            </svg>
-          </button>
-        </header>
-
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 14, padding: '0 20px 18px' }}>
-          {children}
+            {title}
+          </h2>
+          <p
+            id={descId}
+            style={{
+              margin: '4px 0 0',
+              fontSize: 12,
+              lineHeight: 1.55,
+              color: 'var(--fg-muted)',
+            }}
+          >
+            {description}
+          </p>
         </div>
-
-        {footerLeft || footerRight ? (
-          <footer
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: 12,
-              flexWrap: 'wrap',
-              padding: '14px 20px 18px',
-              borderTop: '1px solid var(--border-subtle)',
-              background: 'color-mix(in srgb, var(--bg-surface) 45%, transparent)',
-            }}
+        <button
+          type="button"
+          aria-label="关闭弹窗，不做任何操作"
+          title="关闭（不做任何操作）"
+          onClick={onDismiss}
+          onMouseEnter={() => setCloseHovered(true)}
+          onMouseLeave={() => setCloseHovered(false)}
+          style={{
+            width: 28,
+            height: 28,
+            flexShrink: 0,
+            display: 'grid',
+            placeItems: 'center',
+            borderRadius: 8,
+            border: '1px solid transparent',
+            background: closeHovered ? 'var(--bg-hover)' : 'transparent',
+            color: closeHovered ? 'var(--fg-strong)' : 'var(--fg-muted)',
+            cursor: 'pointer',
+          }}
+        >
+          <svg
+            width="14"
+            height="14"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth={2.1}
+            strokeLinecap="round"
+            aria-hidden="true"
           >
-            {footerLeft ?? <span />}
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>{footerRight}</div>
-          </footer>
-        ) : null}
-      </section>
-    </div>,
-    document.body,
+            <path d="M6 6l12 12M18 6 6 18" />
+          </svg>
+        </button>
+      </ModalHeader>
+
+      <ModalBody
+        style={{ display: 'flex', flexDirection: 'column', gap: 14, padding: '0 20px 18px' }}
+      >
+        {children}
+      </ModalBody>
+
+      {footerLeft || footerRight ? (
+        <ModalFooter
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 12,
+            flexWrap: 'wrap',
+            padding: '14px 20px 18px',
+            borderTop: '1px solid var(--border-subtle)',
+            background: 'color-mix(in srgb, var(--bg-surface) 45%, transparent)',
+          }}
+        >
+          {footerLeft ?? <span />}
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>{footerRight}</div>
+        </ModalFooter>
+      ) : null}
+    </ModalShell>
   );
 }

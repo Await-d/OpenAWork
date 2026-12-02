@@ -163,6 +163,7 @@ export function PermissionPrompt(props: PermissionPromptProps): ReactElement {
 export {
   categorizeAlwaysPatterns,
   describeScopeLevelsUnavailable,
+  formatAlwaysScopePattern,
   resolveAlwaysScopeSelection,
   resolveScopeLevelPatterns,
   selectAvailableScopeLevels,

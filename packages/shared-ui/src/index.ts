@@ -59,6 +59,7 @@ export {
   PermissionPrompt,
   categorizeAlwaysPatterns,
   describeScopeLevelsUnavailable,
+  formatAlwaysScopePattern,
   selectAvailableScopeLevels,
   resolveAlwaysScopeSelection,
   resolveScopeLevelPatterns,
@@ -67,6 +68,7 @@ export type {
   PermissionPromptProps,
   PermissionDecision,
   AlwaysScopeLevel,
+  AlwaysScopePatternContext,
 } from './permissions/PermissionPrompt.js';
 export { FileStatusPanel } from './file/FileStatusPanel.js';
 export type { FileStatusPanelProps, FileChange, FileChangeStatus } from './file/FileStatusPanel.js';
@@ -75,15 +77,19 @@ export { ToolDiffCollection } from './tools/ToolDiffCollection.js';
 export type { ToolDiffCollectionProps, ToolDiffFileView } from './tools/ToolDiffCollection.js';
 export {
   UnifiedCodeDiff,
+  SPLIT_MIN_CONTAINER_WIDTH,
   detectLanguage,
   highlightCodeLines,
   summarizeSnapshotDiff,
   summarizeUnifiedDiff,
   collapseSnapshotRows,
   parseSnapshotDiffRows,
+  toUnifiedDisplayRows,
 } from './tools/UnifiedCodeDiff.js';
 export type {
+  DiffChangeBlock,
   DiffToken,
+  UnifiedCodeDiffChangeNavigation,
   UnifiedCodeDiffProps,
   UnifiedCodeDiffSummary,
 } from './tools/UnifiedCodeDiff.js';
@@ -214,6 +220,21 @@ export type { LogViewerProps, LogEntry, LogLevel } from './misc/LogViewer.js';
 export { AppErrorBoundary } from './feedback/AppErrorBoundary.js';
 export type { AppErrorBoundaryProps } from './feedback/AppErrorBoundary.js';
 export { isDynamicImportFailure } from './feedback/dynamic-import-failure.js';
+export { AppDialogHost, confirmAction, promptAction } from './feedback/app-dialogs.js';
+export type {
+  ConfirmDialogOptions,
+  ConfirmDialogTone,
+  PromptDialogOptions,
+} from './feedback/app-dialogs.js';
+export {
+  ModalShell,
+  ModalHeader,
+  ModalBody,
+  ModalFooter,
+  MODAL_SHELL_PADDING_PX,
+  MODAL_SHELL_COMPACT_PADDING_PX,
+} from './feedback/modal-shell.js';
+export type { ModalShellProps, ModalSectionProps } from './feedback/modal-shell.js';
 export { TelemetryConsentModal } from './telemetry/TelemetryConsentModal.js';
 export type { TelemetryConsentModalProps } from './telemetry/TelemetryConsentModal.js';
 export { SkillMarketHome } from './skills/SkillMarketHome.js';

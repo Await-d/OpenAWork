@@ -132,6 +132,11 @@ export function UnlockOverlay({ onUnlocked }: { onUnlocked: () => void }) {
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'center',
+        // 锁屏不能关闭，但必须可滚动：小屏（横屏手机 / 375 宽）上内容会超出，
+        // 否则 PIN 输入框直接被裁到视口外、永久锁死。
+        padding: 24,
+        overflowY: 'auto',
+        overscrollBehavior: 'contain',
       }}
     >
       <div
@@ -144,9 +149,14 @@ export function UnlockOverlay({ onUnlocked }: { onUnlocked: () => void }) {
           borderRadius: 16,
           background: 'var(--bg-overlay)',
           border: '1px solid var(--border-subtle)',
-          minWidth: 360,
+          // 360px 在 375 宽 + 24*2 padding 的窄屏上必然溢出，用 min() 兜住。
+          minWidth: 'min(360px, 100%)',
           maxWidth: 420,
           boxShadow: 'var(--shadow-lg)',
+          // 内联样式只能写一个长度单位：用全平台可用的 `vh`。
+          maxHeight: 'calc(100vh - 48px)',
+          overflowY: 'auto',
+          overscrollBehavior: 'contain',
         }}
         onClick={(e) => e.stopPropagation()}
       >

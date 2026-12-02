@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
+  SPLIT_MIN_CONTAINER_WIDTH,
   UnifiedCodeDiff,
   findFirstChangedRowIndex,
   highlightCodeLines,
@@ -376,6 +377,21 @@ describe('viewMode="auto" 按容器宽度自动切换布局', () => {
 
     expect(readViewMode(container)).toBe('unified');
     expect(queryByText('修改前')).toBeNull();
+  });
+
+  it('容器刚好等于阈值时就用左右双栏（边界是 >=，不是 >）', () => {
+    stubContainerWidth(SPLIT_MIN_CONTAINER_WIDTH);
+
+    const { container } = render(
+      <UnifiedCodeDiff
+        afterText={AFTER_TEXT}
+        beforeText={BEFORE_TEXT}
+        filePath="src/a.ts"
+        viewMode="auto"
+      />,
+    );
+
+    expect(readViewMode(container)).toBe('split');
   });
 
   it('容器宽度跨过阈值时跟随切换（ResizeObserver）', () => {

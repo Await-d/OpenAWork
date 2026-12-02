@@ -1,4 +1,5 @@
 import { color } from '../tokens.js';
+import { confirmAction } from '../feedback/app-dialogs.js';
 import { useState } from 'react';
 
 export type SSHAuthType = 'password' | 'key' | 'key-password' | 'agent';
@@ -383,9 +384,16 @@ export function SSHConnectionPanel({
                 type="button"
                 aria-label={`删除 ${conn.name}`}
                 onClick={() => {
-                  if (globalThis.window.confirm(`确认删除 SSH 连接 ${conn.name} 吗？`)) {
-                    onDelete(conn.id);
-                  }
+                  void (async () => {
+                    const confirmed = await confirmAction({
+                      title: '删除 SSH 连接',
+                      description: '该连接配置将被移除，已绑定的工作区需要重新选择连接。',
+                      detail: conn.name,
+                      confirmLabel: '删除',
+                      tone: 'danger',
+                    });
+                    if (confirmed) onDelete(conn.id);
+                  })();
                 }}
                 style={{
                   fontSize: 11,

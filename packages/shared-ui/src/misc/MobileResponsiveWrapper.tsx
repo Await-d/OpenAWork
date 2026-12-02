@@ -14,6 +14,10 @@ export interface MobileResponsiveWrapperProps {
 
 export function MobileResponsiveWrapper({
   children,
+  // 768 与 `apps/web/src/styles/breakpoints.ts` 的 `BREAKPOINTS.mobileMax`（767）
+  // 是同一条边界：这里用**严格小于**（`< 768` ≡ `≤ 767`）。
+  // **shared-ui 不得反向依赖 apps/web**（包依赖方向单向），所以只能写字面量；
+  // 改边界时必须两处同步。
   breakpoint = 768,
 }: MobileResponsiveWrapperProps) {
   const [isMobile, setIsMobile] = useState(

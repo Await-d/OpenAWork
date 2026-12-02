@@ -1,4 +1,5 @@
 import { color } from '../tokens.js';
+import { useEffect } from 'react';
 import type { CSSProperties } from 'react';
 
 export interface TelemetryConsentModalProps {
@@ -15,6 +16,17 @@ const DATA_POINTS = [
 ];
 
 export function TelemetryConsentModal({ open, onAccept, onDecline }: TelemetryConsentModalProps) {
+  // Esc = 拒绝（与「暂不开启」按钮同语义）。原来这个弹窗**完全没有键盘关闭通道**，
+  // 只能去点按钮 —— 键盘用户在窄屏上很容易「关不掉」。钩子写在 `if (!open)` 之前。
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') onDecline();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, onDecline]);
+
   if (!open) return null;
 
   const overlayStyle: CSSProperties = {
@@ -26,6 +38,10 @@ export function TelemetryConsentModal({ open, onAccept, onDecline }: TelemetryCo
     justifyContent: 'center',
     zIndex: 1000,
     fontFamily: 'system-ui, sans-serif',
+    // 与 ModalShell 同口径：遮罩可滚动，卡片有高度上限（内容再多也关得掉）。
+    padding: 24,
+    overflowY: 'auto',
+    overscrollBehavior: 'contain',
   };
 
   const modalStyle: CSSProperties = {
@@ -38,6 +54,11 @@ export function TelemetryConsentModal({ open, onAccept, onDecline }: TelemetryCo
     display: 'flex',
     flexDirection: 'column',
     gap: 14,
+    // 内联样式只能写一个长度单位：用全平台可用的 `vh`。
+    maxHeight: 'calc(100vh - 48px)',
+    minHeight: 0,
+    overflowY: 'auto',
+    overscrollBehavior: 'contain',
   };
 
   const btnStyle = (accent: string): CSSProperties => ({

@@ -54,10 +54,51 @@ function unwrapNoticeText(output: unknown): string | null {
 }
 
 /**
+ * 结构化信封里的子调用容器键。
+ *
+ * `run_code` 用 `calls`（`tools/sandbox/handlers/code.ts` 的 `settle`），`batch` 用
+ * `results`（`handlers/batch.ts`）。两者都把「撞审批的子调用」标成 `status: 'pending'`
+ * —— 这是**语义标记**，不是文案，因此上面的正则永远命中不了它。
+ */
+const SUB_CALL_CONTAINERS = ['calls', 'results'] as const;
+
+function hasPendingSubCall(record: Record<string, unknown>): boolean {
+  for (const key of SUB_CALL_CONTAINERS) {
+    const list = record[key];
+    if (!Array.isArray(list)) continue;
+    for (const entry of list) {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+      if ((entry as Record<string, unknown>)['status'] === 'pending') return true;
+    }
+  }
+  return false;
+}
+
+/** `run_code` 的失败归属：`failure.kind === 'pending-approval'` 表示「停在等批准」。 */
+function hasPendingApprovalFailure(record: Record<string, unknown>): boolean {
+  const failure = record['failure'];
+  if (!failure || typeof failure !== 'object' || Array.isArray(failure)) return false;
+  return (failure as Record<string, unknown>)['kind'] === 'pending-approval';
+}
+
+/**
  * `true` ⇒ 这条工具结果代表「正在等待用户交互」，不是失败。
+ *
+ * 两条判据覆盖两种形态，缺一不可：
+ * 1. **文案形态**——普通工具（bash / write / …）撞审批时输出一句流程提示字符串；
+ * 2. **结构化信封**——`run_code` / `batch` 的输出是对象（`{ ok, result, calls, failure }`），
+ *    文案正则对它们永远不命中。漏掉这一条，PTC 卡片在等待审批时会显示成「失败」
+ *    （`resolveToolVisualStatus` 只看 `isError === true`），而同一张卡上的子调用行
+ *    却写着「待审批」——自相矛盾，用户据此以为脚本挂了。
  */
 export function isPendingInteractionNoticeOutput(output: unknown): boolean {
   const text = unwrapNoticeText(output);
-  if (!text) return false;
-  return PENDING_INTERACTION_NOTICE_PATTERNS.some((pattern) => pattern.test(text));
+  if (text && PENDING_INTERACTION_NOTICE_PATTERNS.some((pattern) => pattern.test(text))) {
+    return true;
+  }
+  if (output && typeof output === 'object' && !Array.isArray(output)) {
+    const record = output as Record<string, unknown>;
+    return hasPendingApprovalFailure(record) || hasPendingSubCall(record);
+  }
+  return false;
 }

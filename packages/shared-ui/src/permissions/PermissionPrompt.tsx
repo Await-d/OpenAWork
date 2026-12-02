@@ -167,6 +167,46 @@ function containsCommandSubstitution(command: string): boolean {
 }
 
 /**
+ * 是否存在**引号外**的命令替换（`$(` / 反引号）。
+ *
+ * 只用来把「无法放宽」的**原因说清楚**，不参与权限判定（判定在网关）。
+ * 它回答的问题很窄：用户写的 `$(` 是不是全在单引号里？
+ *
+ * 双引号内的 `$()` **会**展开，所以算「引号外」；单引号内的才算字面量。
+ *
+ * 与 `containsCommandSubstitution`（粗判、引号无关）必须同时存在：粗判回答
+ * 「要不要额外审批」（保守），本函数只决定文案怎么写。
+ */
+function hasUnquotedCommandSubstitution(command: string): boolean {
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  for (let index = 0; index < command.length; index += 1) {
+    const ch = command[index]!;
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\' && !inSingle) {
+      escaped = true;
+      continue;
+    }
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      continue;
+    }
+    if (inSingle) continue;
+    if (ch === '`') return true;
+    if (ch === '$' && command[index + 1] === '(') return true;
+  }
+  return false;
+}
+
+/**
  * 命令是否包含**顶层**语句分隔符（`;` / `&&` / `||` / `|` / `&` / 换行）。
  *
  * 与网关 `tools/bash-arity.ts` 的 `splitShellStatements` 同一口径（引号内的不算，
@@ -404,7 +444,7 @@ export function categorizeAlwaysPatterns(
   alwaysGroups?: PermissionAlwaysGroup[],
 ): AlwaysScopeLevel[] {
   const fullCommand = scope;
-  const unavailableReason = describeScopeLevelsUnavailable({ scope, always });
+  const unavailableReason = describeScopeLevelsUnavailable({ previewAction, scope, always });
 
   // 逐段分组优先：多语句命令每一段各有自己的 partial/base，档位对应整组 pattern。
   // 没有分组信息（旧网关 / 非 bash / 含命令替换）时继续走下面的扁平推导。
@@ -491,28 +531,53 @@ export function categorizeAlwaysPatterns(
 /**
  * 权限弹窗里「无法放宽授权」的原因文案。
  *
- * 只在 `categorizeAlwaysPatterns` 返回单档（= 只有完整命令一种合法宽度）时展示：
- * 不解释原因的话，用户会以为提取算法坏了，而不是「这条命令按策略只允许一种范围」。
+ * 只在 `categorizeAlwaysPatterns` 没拿到可用档位时展示：不解释原因的话，用户会
+ * 以为提取算法坏了，而不是「这条命令确实取不到可授权的片段」。
  *
- * **措辞不可退回「每次执行都要单独批准」**：含命令替换的命令走 `exactOnly`
- * （`permission-approval-match.ts`），但 `row.scope === scope` 的精确匹配是**先命中**
- * 的，`resolveAlwaysPatterns` 也不会丢弃 `pattern === scope`。因此「永久允许」
- * 会把这条完整命令存进 `permission_grants`，**一字不差的同一条命令下次直接放行**。
- * 说成「每次都要重批」是事实错误，会把用户导向「点了也没用」的错误结论。
+ * **措辞不可退回「每次执行都要单独批准」**：能走到这里的命令仍然会因
+ * `row.scope === scope` 的精确匹配**先命中**而放行，`resolveAlwaysPatterns` 也不会
+ * 丢弃 `pattern === scope`。因此「永久允许」会把这条完整命令存进 `permission_grants`，
+ * **一字不差的同一条命令下次直接放行**。说成「每次都要重批」是事实错误，会把用户
+ * 导向「点了也没用」的错误结论。
+ *
+ * **措辞也不可断言「含命令替换 / 多条语句就不能放宽」**：这两类现在都支持逐段放宽
+ * （网关把顶层语句与 `$()` 内层命令一起拆段）。能走到这里只说明**拆解失败**——
+ * 替换全藏在单引号里（无法与 `bash -c` 重入区分）、括号未闭合、嵌套过深，
+ * 或网关是没下发分组的旧版本。
  */
 export function describeScopeLevelsUnavailable(input: {
+  previewAction?: string;
   scope: string;
   always: string[] | undefined;
 }): string {
   const tail = '只能按完整命令授权：相同命令会直接放行，命令有改动则重新询问。';
-  if (containsCommandSubstitution(input.scope)) {
-    return `含命令替换（$() / 反引号），${tail}`;
-  }
-  if (containsShellStatementSeparator(input.scope)) {
-    return `含多条语句 / 管道（&&、||、;、|），${tail}`;
+  // shell 判据只对 bash 类工具有意义。`run_code` 的 scope 是
+  // `run_code:<JS 源码前 120 字符>`，源码里几乎必然出现模板字符串反引号 ——
+  // 拿它去判「命令替换无法解析」会给出与该工具毫无关系的解释：现场 PTC 审批
+  // 弹窗的「同类指令」写着「命令替换（$() / 反引号）结构无法解析（括号未闭合
+  // 或嵌套过深）」，而用户眼前是一段正常的 JavaScript。
+  if (isBashLikePreviewAction(input.previewAction)) {
+    if (containsCommandSubstitution(input.scope)) {
+      if (!hasUnquotedCommandSubstitution(input.scope)) {
+        // 典型现场：`awk '/x/{f=1} f'`、`grep -oE '"$(query_is'`——`$(` 在单引号内，
+        // 当前这层 shell 不展开，但 `bash -c 'echo $(id)'` 会在下一层真的执行它
+        // （实测输出 1000）。静态无法区分这两种，所以一律保守。
+        return `单引号内的 $() 不会在当前 shell 展开，但无法排除 bash -c / eval 这类重入；awk / grep 的正则语法也会落在这里。${tail}`;
+      }
+      return `命令替换（$() / 反引号）结构无法解析（括号未闭合或嵌套过深），${tail}`;
+    }
+    if (containsShellStatementSeparator(input.scope)) {
+      return `多条语句 / 管道未能拆出可授权片段，${tail}`;
+    }
   }
   if (!input.always || input.always.length === 0) {
     return '当前没有可放宽的授权范围，只能按这一条命令授权。';
+  }
+  if (input.always.includes('*')) {
+    // `*` 已经是最宽范围（该工具的任意调用）。这与「没有更宽的可用范围」是两件
+    // 事：前者是「已到顶，没有中间档」，后者是「取不到可授权的片段」。混成一句
+    // 会让用户去翻代码找「为什么解析失败」，而实际原因只是这里只有两档可选。
+    return '网关只提供「所有调用」这一档放宽范围（*），它已覆盖该工具的全部调用，没有更窄或更宽的中间档。';
   }
   return '当前没有更宽的可用授权范围，只能按这一条命令授权。';
 }
@@ -583,6 +648,68 @@ export function resolveAlwaysScopeSelection(
   return { levels, availableLevels: selectAvailableScopeLevels(levels), selectedLevel };
 }
 
+/**
+ * 三档卡片里「这一档实际授权什么」的展示文本。
+ *
+ * 两处都不能直接铺 `level.pattern`：
+ *
+ * 1. PTC（`run_code`）的精确档 pattern 是 `run_code:<源码前 120 字符>`，摊出来
+ *    就是半截 JavaScript（现场：`run_code:const oldString = \`` + 换行 + `</Block>`）。
+ *    它既读不懂也不完整，而完整代码就在上方「待执行代码」块里。
+ * 2. `*` 是通配，读者无法据此判断范围有多大（对 `run_code` 它表示「所有 PTC 调用」）。
+ *
+ * **只改展示，不改提交值**：真正提交给网关的仍是 `level.pattern` /
+ * `level.patterns`（见 `resolveScopeLevelPatterns`）。
+ */
+const CJK_CHAR = /[\u4e00-\u9fff]/;
+
+/** `formatAlwaysScopePattern` 的可选上下文；缺项时退化成更保守的文案。 */
+export interface AlwaysScopePatternContext {
+  /**
+   * 工具**显示名**（`toolDisplayName(...)` 的结果）。
+   *
+   * 缺省时 `*` 退化成「所有调用」——紧凑列表（右栏审批区）拿不到工具名，
+   * 那里少一层信息好过显示一个裸 `*`。
+   */
+  toolName?: string;
+  /** 该档是否为「仅本次」档（`category === 'full'`）。 */
+  isFullScope?: boolean;
+  /** 本次请求是否带待执行原文（`codePreview`）。 */
+  hasCodePreview?: boolean;
+}
+
+/**
+ * 授权档位的 `pattern` 该显示成什么。
+ *
+ * **所有**展示 pattern 的地方都必须过这里（完整弹窗、通知中心、内联权限条、
+ * 右栏审批区）——直接铺 `level.pattern` 会出现两类肉眼可见的错误：
+ *
+ * 1. PTC（`run_code`）的精确档 pattern 是 `run_code:<源码前 120 字符>`，摊出来
+ *    就是半截 JavaScript（现场：`run_code:const oldString = \`` + 换行 + `</Block>`）。
+ *    它既读不懂也不完整，而完整代码在弹窗的「待执行代码」块里。
+ * 2. `*` 是通配，读者无法据此判断范围有多大（对 `run_code` 它是「所有 PTC 调用」）。
+ *
+ * **只改展示，不改提交值**：真正提交给网关的仍是 `level.pattern` /
+ * `level.patterns`（见 `resolveScopeLevelPatterns`）。
+ */
+export function formatAlwaysScopePattern(
+  pattern: string,
+  context: AlwaysScopePatternContext = {},
+): string {
+  if (context.isFullScope === true && context.hasCodePreview === true) {
+    return '本次提交的这段代码';
+  }
+  if (pattern === '*') {
+    const toolName = context.toolName?.trim() ?? '';
+    if (toolName.length === 0) return '所有调用';
+    // 中文名与「调用」之间不留空格（「所有 PTC 模式调用」），英文名留一个
+    // （「所有 bash 调用」）—— 统一加空格会读成排版错误。
+    const gap = CJK_CHAR.test(toolName) ? '' : ' ';
+    return `所有 ${toolName}${gap}调用`;
+  }
+  return pattern;
+}
+
 export interface PermissionPromptProps {
   requestId: string;
   toolName: string;
@@ -590,6 +717,14 @@ export interface PermissionPromptProps {
   reason: string;
   riskLevel: PermissionRiskLevel;
   previewAction?: string;
+  /**
+   * 待执行内容的原文（目前只有 `run_code` / PTC 会下发）。
+   *
+   * 渲染成代码块。`scope` 是权限匹配键、`previewAction` 只有一句概括，两者都
+   * 不足以让审批人判断「这段脚本到底要做什么」——批准会写文件 / 跑命令的代码时
+   * 必须能读到代码本身。缺省时不渲染该区块。
+   */
+  codePreview?: string;
   /**
    * Broad-approval patterns (e.g. `["ls *"]`). When present and different
    * from `scope`, rendered as chips under "本会话允许会同时覆盖" so the
@@ -652,6 +787,7 @@ export function PermissionPrompt({
   reason,
   riskLevel,
   previewAction,
+  codePreview,
   always,
   alwaysGroups,
   pendingDecision = null,
@@ -668,6 +804,9 @@ export function PermissionPrompt({
     ? (decisionOptions.find((option) => option.decision === pendingDecision) ?? null)
     : null;
   const isSubmitting = activeDecision !== null;
+  // 是否有可展示的待执行原文。同时决定「仅本次」档的 pattern 怎么显示：
+  // PTC 的精确档 pattern 是 `run_code:<源码前 120 字符>`，摊出来是半截代码。
+  const hasCodePreview = codePreview !== undefined && codePreview.trim().length > 0;
 
   // Categorize always patterns into selectable scope levels
   const scopeLevels = categorizeAlwaysPatterns(previewAction, scope, always, alwaysGroups);
@@ -895,6 +1034,36 @@ export function PermissionPrompt({
         </code>
       </PromptSection>
 
+      {/* 待执行代码：仅 PTC（`run_code`）会带。审批人要能看到要批准的是什么，
+          而不是只读一句「含 N 类有副作用子工具」。限高滚动，避免长脚本把弹窗
+          撑成一整屏；`pre-wrap` 保留脚本原有的换行结构。 */}
+      {hasCodePreview && (
+        <PromptSection label="待执行代码">
+          <pre
+            style={{
+              display: 'block',
+              margin: 0,
+              fontFamily: 'var(--font-mono, monospace)',
+              fontSize: 11.5,
+              lineHeight: 1.55,
+              padding: '6px 8px',
+              background: 'rgba(15,23,42,0.45)',
+              border: '1px solid rgba(148,163,184,0.18)',
+              borderRadius: 6,
+              color: 'var(--fg-strong)',
+              whiteSpace: 'pre-wrap',
+              wordBreak: 'break-word',
+              maxHeight: 260,
+              overflow: 'auto',
+              scrollbarWidth: 'thin',
+              scrollbarColor: 'rgba(148,163,184,0.25) transparent',
+            }}
+          >
+            {codePreview}
+          </pre>
+        </PromptSection>
+      )}
+
       <PromptSection label={'审批范围（选择后\u201c本会话/永久允许\u201d将覆盖该模式）'}>
         <div
           style={{
@@ -1001,7 +1170,11 @@ export function PermissionPrompt({
                             {pattern}
                           </span>
                         ))
-                      : level.pattern}
+                      : formatAlwaysScopePattern(level.pattern, {
+                          toolName,
+                          isFullScope: level.category === 'full',
+                          hasCodePreview,
+                        })}
                 </code>
               </button>
             );

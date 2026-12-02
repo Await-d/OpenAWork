@@ -20,6 +20,23 @@ afterEach(() => {
 });
 
 describe('WorkspacePickerModal', () => {
+  it('弹窗有高度上限且整体可滚动（手机视口下主操作不会被裁到屏幕外）', async () => {
+    render(
+      <WorkspacePickerModal
+        isOpen
+        onClose={() => {}}
+        onSelect={async () => {}}
+        fetchWorkspaceRoots={async () => ['/workspace/demo']}
+      />,
+    );
+
+    const dialog = await screen.findByRole('dialog', { name: '选择工作区文件夹' });
+    // 内容（标题 + 路径输入 + 目录列表 + 底部按钮）在 375×600 上必然超过视口，
+    // 没有这两条时「选择 / 取消」会被挤到屏幕外且无法滚动到。
+    expect(dialog.style.maxHeight).toBe('calc(100vh - 32px)');
+    expect(dialog.style.overflowY).toBe('auto');
+  });
+
   it('工作区根目录加载失败时会显示错误信息', async () => {
     render(
       <WorkspacePickerModal

@@ -1,8 +1,10 @@
 import React, { useLayoutEffect, useMemo, useRef, useState } from 'react';
+import type { ReactNode } from 'react';
 import { common, createLowlight } from 'lowlight';
 import type { Root, RootContent } from 'hast';
 import { tokens } from '../tokens.js';
 import { shouldShowChangeBlockHeader } from './diff/diff-types.js';
+import type { DiffChangeBlock } from './diff/diff-types.js';
 import { ChangeBlockHeader, DiffSideCell, UnifiedRowCell } from './diff/diff-row-cells.js';
 import { collapseSnapshotRows } from './diff/collapse-rows.js';
 import { parseSnapshotDiffRows, parseUnifiedDiffRows } from './diff/parse-diff.js';
@@ -41,6 +43,15 @@ const MAX_HIGHLIGHT_CHARS = 80_000;
 
 /** 单次渲染的 diff 行数上限：超出部分由「展开全部」放开（轻量替代虚拟化）。 */
 const MAX_RENDERED_DIFF_ROWS = 600;
+
+/** 跳到变更块时，块首行与视口顶部留出的空隙（让上一行上下文可见）。 */
+const CHANGE_NAVIGATION_TOP_OFFSET = 8;
+
+/** 跳转失败时的重试上限：`requestAnimationFrame` 每帧一次，约 0.5s 后放弃。 */
+const CHANGE_NAVIGATION_MAX_ATTEMPTS = 30;
+
+/** 无变更块时的稳定引用，避免每次渲染换新数组让上报 effect 空转。 */
+const EMPTY_CHANGE_BLOCKS: readonly DiffChangeBlock[] = [];
 
 /** 单个高亮片段（`className` 为空表示普通文本）。 */
 export interface DiffToken {
@@ -167,9 +178,32 @@ export interface UnifiedCodeDiffSummary {
   removed: number;
 }
 
+/**
+ * 变更块导航。
+ *
+ * 只在 unified 布局可用：split 布局消费的是未编排的解析结果（`DiffRow[]`），
+ * 没有「变更块」这一层结构——与块级回滚「仅 unified」是同一个约束。
+ * 调用方需要在 split 下自行把导航按钮置灰并说明原因，组件不做这个判断。
+ */
+export interface UnifiedCodeDiffChangeNavigation {
+  /**
+   * 外部请求跳到第 `index` 个变更块（0 基）。
+   *
+   * 用 `nonce` 触发而不是只比 `index`：用户想「回到当前这一块的顶部」时会再点一次
+   * 同一个方向按钮，只比 index 会被 React 判成「值没变」直接丢弃。
+   */
+  readonly jumpRequest?: { readonly index: number; readonly nonce: number } | null;
+  /** 视口顶部所在变更块的索引变化（0 基）。 */
+  readonly onActiveIndexChange?: (index: number) => void;
+  /** 变更块总数变化（无变更块时为 0）。 */
+  readonly onBlockCountChange?: (count: number) => void;
+}
+
 export interface UnifiedCodeDiffProps {
   afterText?: string;
   beforeText?: string;
+  /** 传入后启用「上一处 / 下一处变更」所需的块序列与跳转能力。 */
+  changeNavigation?: UnifiedCodeDiffChangeNavigation;
   chrome?: 'default' | 'minimal';
   diffText?: string;
   filePath?: string;
@@ -182,6 +216,15 @@ export interface UnifiedCodeDiffProps {
   maxHeight?: number | 'fill';
   revealFirstChange?: boolean;
   /**
+   * 每个变更块的操作槽（例如审查面板的「回滚此块」）。
+   *
+   * 传入后**所有**变更块都会渲染块头：块头是唯一能挂住「整块」粒度的位置，
+   * 而默认只有变更行数达到阈值才渲染它——不放开这个条件，小改动（1 删 1 增）
+   * 就没有任何可操作入口，用户会以为「有的块能回滚、有的不能」。
+   * 仅 `unified` 布局生效：split 布局的解析结果不带块信息。
+   */
+  renderChangeBlockAction?: (block: DiffChangeBlock) => ReactNode;
+  /**
    * 布局模式。
    * - `unified`：上下单栏（默认，窄屏友好）
    * - `split`：左右双栏
@@ -193,10 +236,14 @@ export interface UnifiedCodeDiffProps {
 /**
  * `viewMode="auto"` 切到左右双栏所需的最小容器宽度。
  *
- * 双栏内容的最小宽度是 720px（每侧 360px：行号 44 + 标记 18 + 文本区），阈值取
- * 760 留出内边距与滚动条余量——刚过阈值就横向滚动，比上下单栏更难读。
+ * 每侧 260px（行号 44 + 标记 18 + 文本约 178px ≈ 24 个等宽字符）是并排阅读的下限：
+ * 再窄长行被裁切后只剩十几个字符，「并排对照」反而比上下单栏更难核对。
+ *
+ * 这个值同时是「面板拖到多宽才能用左右对比」的判据（审查面板浮条直接引用它），
+ * 所以它必须是**导出**常量——两侧各写一份必然漂移，而漂移的现场就是
+ * 「按钮说可用、点了却挤出横向滚动条」。
  */
-const SPLIT_MIN_CONTAINER_WIDTH = 760;
+export const SPLIT_MIN_CONTAINER_WIDTH = 520;
 
 export function summarizeUnifiedDiff(diffText: string): UnifiedCodeDiffSummary {
   return diffText.split(/\r?\n/).reduce(
@@ -237,16 +284,33 @@ export function summarizeSnapshotDiff(
 export function UnifiedCodeDiff({
   afterText,
   beforeText,
+  changeNavigation,
   chrome = 'default',
   diffText,
   filePath,
   hideHeader = false,
   maxHeight = 360,
+  renderChangeBlockAction,
   revealFirstChange = false,
   viewMode = 'unified',
 }: UnifiedCodeDiffProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const navigationEnabled = changeNavigation !== undefined;
+  /**
+   * 导航回调一律经 ref 读取。
+   *
+   * 调用方很可能内联箭头函数（`onActiveIndexChange={(index) => setState(index)}`），
+   * 直接写进依赖数组会让上报 effect 每轮渲染都重跑——而上报本身又会 setState，
+   * 极易演变成「上报 → 渲染 → 再上报」的抖动。
+   *
+   * 这个 effect **必须排在其他导航 effect 之前**：React 按声明顺序执行 layout effect，
+   * 排在后面时首个跳转请求会读到上一轮的回调。
+   */
+  const navigationRef = useRef(changeNavigation);
+  useLayoutEffect(() => {
+    navigationRef.current = changeNavigation;
+  });
   const [showAllRows, setShowAllRows] = useState(false);
   /**
    * 是否放弃「只渲染变更区」的折叠。
@@ -363,6 +427,90 @@ export function UnifiedCodeDiff({
     [hiddenRowCount, unifiedRows],
   );
 
+  /**
+   * 变更块序列（unified 编排产物：每个 `blockHead` 恰好出现一次）。
+   *
+   * 只在调用方要求导航、且当前是 unified 布局时计算——split 布局没有「块」这一层，
+   * `toUnifiedDisplayRows` 也不参与它渲染，白算一遍（含每块词级 diff）只是拖慢窄屏。
+   */
+  const changeBlocks = useMemo<readonly DiffChangeBlock[]>(() => {
+    if (!navigationEnabled || !unifiedRows) {
+      return EMPTY_CHANGE_BLOCKS;
+    }
+    const blocks: DiffChangeBlock[] = [];
+    for (const row of unifiedRows) {
+      if (row.blockHead !== undefined) {
+        blocks.push(row.blockHead);
+      }
+    }
+    return blocks;
+  }, [navigationEnabled, unifiedRows]);
+
+  useLayoutEffect(() => {
+    navigationRef.current?.onBlockCountChange?.(changeBlocks.length);
+  }, [changeBlocks]);
+
+  const jumpRequest = changeNavigation?.jumpRequest ?? null;
+  useLayoutEffect(() => {
+    if (!jumpRequest) {
+      return;
+    }
+    const container = scrollContainerRef.current;
+    if (!container) {
+      return;
+    }
+    const block = changeBlocks[jumpRequest.index];
+    if (!block) {
+      return;
+    }
+
+    let cancelled = false;
+    let frameId: number | undefined;
+    let attempts = 0;
+
+    const scrollToBlock = (): void => {
+      if (cancelled) {
+        return;
+      }
+
+      const target = container.querySelector(`[data-diff-block="${block.id}"]`);
+      if (!target || container.clientHeight === 0) {
+        if (attempts >= CHANGE_NAVIGATION_MAX_ATTEMPTS) {
+          return;
+        }
+        attempts += 1;
+        /**
+         * 目标块可能不在 DOM 里：折叠态只渲染变更区+上下文，行数上限又会从第 1 行截断。
+         * 这里顺手放开限制再重试——否则「跳到第 12 处」在长文件里会静默无效，
+         * 而计数仍显示「12/30」，用户只会以为按钮坏了。
+         */
+        if (!target && collapsible && !expandCollapsed) {
+          setExpandCollapsed(true);
+        } else if (!target && hiddenRowCount > 0 && !showAllRows) {
+          setShowAllRows(true);
+        }
+        frameId = requestAnimationFrame(scrollToBlock);
+        return;
+      }
+
+      const containerRect = container.getBoundingClientRect();
+      const targetRect = target.getBoundingClientRect();
+      container.scrollTop = Math.max(
+        0,
+        container.scrollTop + targetRect.top - containerRect.top - CHANGE_NAVIGATION_TOP_OFFSET,
+      );
+    };
+
+    scrollToBlock();
+
+    return () => {
+      cancelled = true;
+      if (frameId !== undefined) {
+        cancelAnimationFrame(frameId);
+      }
+    };
+  }, [changeBlocks, collapsible, expandCollapsed, hiddenRowCount, jumpRequest, showAllRows]);
+
   // 只高亮可见 snapshot 前缀，保留从文件起点开始的多行语法状态。
   // patch 缺失完整上下文，直接使用纯文本，不逐行重置解析器或绕过总预算。
   // key：unified 用 row.key；split 用 `${row.key}:left` / `${row.key}:right`。
@@ -456,6 +604,63 @@ export function UnifiedCodeDiff({
       }
     };
   }, [anchorKey, revealFirstChange, viewMode]);
+
+  /**
+   * 跟随滚动上报「视口顶部所在块」。
+   *
+   * 用缓存的 `offsetTop` 做纯数值比较：滚动事件每帧都触发，逐个 `getBoundingClientRect()`
+   * 会在长 diff 上把主线程拖住。为此内层内容容器必须是 `position: relative`——
+   * 否则 `offsetTop` 的参照物会跑到更上层，算出的偏移在面板里完全对不上。
+   */
+  useLayoutEffect(() => {
+    const container = scrollContainerRef.current;
+    if (!navigationEnabled || !container || changeBlocks.length === 0) {
+      return;
+    }
+
+    const offsets = changeBlocks.map((block) => {
+      const element = container.querySelector<HTMLElement>(`[data-diff-block="${block.id}"]`);
+      return element ? element.offsetTop : Number.POSITIVE_INFINITY;
+    });
+
+    let reported = -1;
+    const report = (scrollTop: number): void => {
+      // 一个都没越过时按「第 1 处」算：停在文件开头不等于没有变更。
+      let active = 0;
+      for (let index = 0; index < offsets.length; index += 1) {
+        const offset = offsets[index];
+        if (offset === undefined || offset > scrollTop + CHANGE_NAVIGATION_TOP_OFFSET) {
+          break;
+        }
+        active = index;
+      }
+      if (active === reported) {
+        return;
+      }
+      reported = active;
+      navigationRef.current?.onActiveIndexChange?.(active);
+    };
+
+    let frameId: number | undefined;
+    const handleScroll = (): void => {
+      if (frameId !== undefined) {
+        return;
+      }
+      frameId = requestAnimationFrame(() => {
+        frameId = undefined;
+        report(container.scrollTop);
+      });
+    };
+    container.addEventListener('scroll', handleScroll, { passive: true });
+    report(container.scrollTop);
+
+    return () => {
+      container.removeEventListener('scroll', handleScroll);
+      if (frameId !== undefined) {
+        cancelAnimationFrame(frameId);
+      }
+    };
+  }, [changeBlocks, expandCollapsed, navigationEnabled, showAllRows]);
 
   if (rows.length === 0) {
     return (
@@ -592,7 +797,20 @@ export function UnifiedCodeDiff({
           ...(fillsHeight ? { flex: '1 1 auto', minHeight: 0 } : {}),
         }}
       >
-        <div style={{ minWidth: resolvedViewMode === 'split' ? 720 : undefined }}>
+        {/* `position: relative` 是变更导航定位的参照物（见上面的 `offsetTop` 缓存）。 */}
+        <div
+          style={{
+            /*
+             * 刻意**不**再写 `minWidth: 720`。固定内容宽度会把「容器不够宽」变成
+             * 一条横向滚动条，而审查面板是要用户自己拖宽的：拖到 55% 上限仍不到 720 时，
+             * 左右对比就永远是「能用但得左右拽」的半成品。
+             * 去掉后两栏按容器平分，长行由 `DiffSideCell` 的 `overflow: hidden` 裁切
+             * （该处早已显式处理，见其注释）。
+             */
+            minWidth: 0,
+            position: 'relative',
+          }}
+        >
           {resolvedViewMode === 'split'
             ? visibleRows.map((row, index) => {
                 if (row.type === 'hunk') {
@@ -649,12 +867,21 @@ export function UnifiedCodeDiff({
                  * 只有块内变更行数达到阈值才渲染，单行改动加摘要反而更吵。
                  */
                 const blockHead = row.blockHead;
+                const blockAction =
+                  blockHead && renderChangeBlockAction
+                    ? renderChangeBlockAction(blockHead)
+                    : undefined;
                 const showBlockHead =
-                  blockHead !== undefined && shouldShowChangeBlockHeader(blockHead);
+                  blockHead !== undefined &&
+                  (shouldShowChangeBlockHeader(blockHead) || blockAction !== undefined);
                 return (
                   <React.Fragment key={row.key}>
                     {showBlockHead && (
-                      <ChangeBlockHeader block={blockHead} minimal={isMinimalChrome} />
+                      <ChangeBlockHeader
+                        action={blockAction}
+                        block={blockHead}
+                        minimal={isMinimalChrome}
+                      />
                     )}
                     <UnifiedRowCell
                       row={row}

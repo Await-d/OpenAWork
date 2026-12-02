@@ -387,6 +387,12 @@ export default function WorkspacePickerModal({
           flexDirection: 'column',
           gap: 16,
           boxShadow: 'var(--shadow-lg)',
+          // 高度上限 + 整体滚动：手机（尤其带浏览器工具栏的 375×600）上这份内容
+          // 加起来会超过视口，没有上限时顶部标题与底部「选择/取消」都被裁到屏幕外，
+          // 而它们恰恰是唯一能完成或退出操作的按钮。写 vh 不写 dvh —— 内联样式无法
+          // 做多单位回落，dvh 在不支持的浏览器上会让整条声明失效。
+          maxHeight: 'calc(100vh - 32px)',
+          overflowY: 'auto',
         }}
       >
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
@@ -630,8 +636,10 @@ export default function WorkspacePickerModal({
             display: 'flex',
             flexDirection: 'column',
             gap: 8,
-            minHeight: 220,
-            maxHeight: 320,
+            // 列表本身已经有独立滚动；桌面维持 220/320 的观感，窄屏按视口收窄，
+            // 否则它会独占高度、把下方的主操作挤出弹窗。
+            minHeight: 'min(220px, 28vh)',
+            maxHeight: 'min(320px, 42vh)',
             overflowY: 'auto',
             border: '1px solid var(--border-default)',
             borderRadius: 10,
