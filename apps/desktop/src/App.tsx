@@ -13,6 +13,7 @@ import {
   readThemeMode as storageReadThemeMode,
 } from '../../web/src/stores/settings/theme-storage.js';
 import {
+  AppDialogHost,
   DEFAULT_FILE_ICON_THEME,
   FileIconThemeProvider,
   isFileIconThemeId,
@@ -421,6 +422,7 @@ export default function App() {
     return (
       <>
         <CloseConfirmDialog />
+        <AppDialogHost />
         <AboutDialog />
         <Routes>
           <Route path="*" element={<OnboardingWizard onComplete={() => setOnboarded(true)} />} />
@@ -433,6 +435,7 @@ export default function App() {
     return (
       <>
         <CloseConfirmDialog />
+        <AppDialogHost />
         <AboutDialog />
         <DesktopBootstrapScreen
           error={bootstrapError}
@@ -460,6 +463,7 @@ export default function App() {
   return (
     <FileIconThemeProvider theme={effectiveFileIconTheme} mode={theme}>
       <CloseConfirmDialog />
+      <AppDialogHost />
       <AboutDialog />
       <NotificationListener />
       <IslandReporter />
