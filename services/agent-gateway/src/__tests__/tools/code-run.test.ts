@@ -1,10 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  CODE_RUN_ADMIN_TOOL_CALLS,
   CODE_RUN_CALL_PREVIEW_CHARS,
   CODE_RUN_LOG_MAX_ENTRIES,
   CODE_RUN_MAX_CALL_RECORDS,
   CODE_RUN_MAX_CODE_CHARS,
   CODE_RUN_MAX_TOOL_CALLS,
+  CODE_RUN_REINDEX_TOOL_CALLS,
   codeRunToolDefinition,
 } from '../../tools/code-tools.js';
 import type { SandboxHandlerContext } from '../../tools/sandbox/context.js';
@@ -62,6 +64,7 @@ function makeCtx(input: {
   timeoutMs?: number;
   executeNestedTool: SandboxHandlerContext['executeNestedTool'];
   executionContext?: SandboxExecutionContext;
+  listAvailableSubTools?: SandboxHandlerContext['listAvailableSubTools'];
 }): SandboxHandlerContext {
   const rawInput: Record<string, unknown> = { code: input.code };
   if (input.timeoutMs !== undefined) rawInput.timeoutMs = input.timeoutMs;
@@ -75,6 +78,7 @@ function makeCtx(input: {
     sshResolution: null,
     executeGatewayManagedTool: async () => null,
     executeNestedTool: input.executeNestedTool,
+    listAvailableSubTools: input.listAvailableSubTools,
   };
 }
 
@@ -275,6 +279,145 @@ describe('run_code（PTC）', () => {
     expect(output.ok).toBe(false);
     expect(executed).toEqual([]);
     expect(output.calls[0]).toMatchObject({ tool: 'batch', status: 'skipped', isError: true });
+  });
+
+  it('模型可见名（AskUserQuestion）同样被禁止 —— 清单登记的是规范名', async () => {
+    // 漏洞回归守卫：`CODE_RUN_DISALLOWED` 登记 `question`，而模型在代码里写的是
+    // 可见名 `AskUserQuestion`（`tool-visible-names.ts` 的 override）。
+    // 判定若直接 `Set.has(tool)` 就返回 false —— 禁止静默失效、调用真的派发出去。
+    const executeNestedTool = makeEchoExecutor([]);
+    const result = await handleCodeRunTool(
+      makeCtx({
+        code: 'await tools.AskUserQuestion({ questions: [] }); return 1;',
+        executeNestedTool,
+      }),
+    );
+    const output = readOutput(result);
+
+    expect(output.failure?.kind).toBe('blocked-tool');
+    expect(executeNestedTool).not.toHaveBeenCalled();
+  });
+
+  it('subagent / task / plan mode 被拒，理由各自准确', async () => {
+    const cases: Array<{ code: string; expectInMessage: string }> = [
+      // 子代理：几分钟 vs 120s 预算 → 必然超时
+      { code: "await tools.subagent({ prompt: 'x' }); return 1;", expectInMessage: '120s' },
+      {
+        code: "await tools.task({ prompt: 'x' }); return 1;",
+        expectInMessage: 'run_in_background',
+      },
+      // 计划模式：改会话 metadata，UI 无可追溯的工具卡
+      { code: 'await tools.EnterPlanMode({}); return 1;', expectInMessage: 'metadata' },
+      { code: 'await tools.ExitPlanMode({}); return 1;', expectInMessage: 'metadata' },
+    ];
+
+    for (const testCase of cases) {
+      const executeNestedTool = makeEchoExecutor([]);
+      const result = await handleCodeRunTool(makeCtx({ code: testCase.code, executeNestedTool }));
+      const output = readOutput(result);
+
+      expect(output.failure?.kind, testCase.code).toBe('blocked-tool');
+      expect(output.failure?.message, testCase.code).toContain(testCase.expectInMessage);
+      // 关键：被拒的调用不得真的派发（子代理会起一个真会话、plan mode 会改会话状态）。
+      expect(executeNestedTool, testCase.code).not.toHaveBeenCalled();
+    }
+  });
+
+  it('单主参数映射：tools.read("a.ts") 等价于 tools.read({ path })', async () => {
+    // 旧实现把非对象一律当空参数，`tools.read('a.ts')` 会变成 `read({})` 并报
+    // 「path: Required」—— 错误信息指向「你忘了传 path」，真实原因是「你把参数
+    // 直接传了」。模型通常要试错一两轮才学会。
+    const seen: Array<Record<string, unknown>> = [];
+    const result = await handleCodeRunTool(
+      makeCtx({
+        code: "const r = await tools.read('a.ts'); return r;",
+        executeNestedTool: async ({
+          request,
+        }: {
+          request: { toolCallId: string; toolName: string; rawInput: unknown };
+        }) => {
+          seen.push(request.rawInput as Record<string, unknown>);
+          return {
+            toolCallId: request.toolCallId,
+            toolName: request.toolName,
+            output: { path: 'a.ts', content: 'hi', truncated: false },
+            isError: false,
+            durationMs: 1,
+          };
+        },
+      }),
+    );
+
+    expect(readOutput(result).ok).toBe(true);
+    // `read` 还会被注入 `full: true`（整篇读回），所以只断言 path 被映射过去。
+    expect(seen[0]).toMatchObject({ path: 'a.ts' });
+  });
+
+  it('多字段工具不做字符串映射（write 的字符串被丢掉，交给它自己报缺参）', async () => {
+    const seen: Array<Record<string, unknown>> = [];
+    await handleCodeRunTool(
+      makeCtx({
+        code: "await tools.write('a.ts'); return 1;",
+        executeNestedTool: async ({
+          request,
+        }: {
+          request: { toolCallId: string; toolName: string; rawInput: unknown };
+        }) => {
+          seen.push(request.rawInput as Record<string, unknown>);
+          return {
+            toolCallId: request.toolCallId,
+            toolName: request.toolName,
+            output: { ok: true },
+            isError: false,
+            durationMs: 1,
+          };
+        },
+      }),
+    );
+
+    // `write` 需要 path + content 两个字段，把字符串塞进 path 只会掩盖真正的缺参错误。
+    expect(seen[0]).toEqual({});
+  });
+
+  it('tools 自省：Object.keys 与 in 能看到可用子工具，且不含禁止项', async () => {
+    const result = await handleCodeRunTool(
+      makeCtx({
+        code: [
+          'const keys = Object.keys(tools);',
+          'return {',
+          '  hasRead: keys.includes("read"),',
+          '  hasCall: keys.includes("call"),',
+          '  hasBatch: keys.includes("batch"),',
+          '  inRead: "read" in tools,',
+          '  inBatch: "batch" in tools,',
+          '  count: keys.length,',
+          '};',
+        ].join('\n'),
+        executeNestedTool: makeEchoExecutor([]),
+        listAvailableSubTools: () => ['read', 'glob', 'grep'],
+      }),
+    );
+
+    expect(readOutput(result).result).toEqual({
+      hasRead: true,
+      // `call` 是唯一能传「动态工具名」的入口，必须出现在列表里
+      hasCall: true,
+      hasBatch: false,
+      inRead: true,
+      inBatch: false,
+      count: 4,
+    });
+  });
+
+  it('未注入 listAvailableSubTools 时自省为空（不报错，仍可直接调用）', async () => {
+    const result = await handleCodeRunTool(
+      makeCtx({
+        code: 'return { keys: Object.keys(tools), hasCall: "call" in tools };',
+        executeNestedTool: makeEchoExecutor([]),
+      }),
+    );
+
+    expect(readOutput(result).result).toEqual({ keys: ['call'], hasCall: true });
   });
 
   it('子调用撞审批时冒泡 pendingPermissionRequestId，且不落成 error', async () => {
@@ -608,6 +751,66 @@ describe('run_code 的 tools.* 返回值契约', () => {
 });
 
 /**
+ * 执行环境必须在**模型能读到的地方**说明。
+ *
+ * 沙箱是独立 realm，`process` / `require` / `fetch` / `Buffer` 一律不存在
+ * （`handlers/code.ts` 只注入 `tools` / `console` / 计时器）。实测现场：模型想把
+ * grep 输出里的绝对路径前缀去掉，写了 `process?.cwd?.()`，直接 `ReferenceError`，
+ * 前面 4 次只读子调用白跑、整段脚本作废。这类失败**无法从错误文案反推出环境里没有
+ * process**，只能靠描述提前告知，并同时给出可行替代。
+ */
+describe('run_code 执行环境说明', () => {
+  it('描述写明沙箱里没有 process，并给出取工作目录的替代写法', () => {
+    const description = codeRunToolDefinition.description ?? '';
+    expect(description).toContain('执行环境');
+    expect(description).toContain('process.cwd()');
+    expect(description).toContain('ReferenceError');
+    // 只说「不能用」不够：必须给出可行路径，否则模型会改去猜下一个宿主全局。
+    expect(description).toContain('pwd');
+  });
+});
+
+/**
+ * 沙箱里没有宿主全局时，**错误文案**要给出可行替代。
+ *
+ * 工具描述已经写明环境（见上一组用例），但模型未必读；错误文案是第二次机会。
+ * 现场（2026-12-02 排障包）：模型想把 grep 输出里的绝对路径前缀去掉，写了
+ * `process?.cwd?.()`，直接 `ReferenceError`，前面 4 次只读子调用白跑、整段脚本作废。
+ */
+describe('run_code 宿主全局缺失的错误提示', () => {
+  it('引用 process 时保留原始错误并追加沙箱环境说明', async () => {
+    const result = await handleCodeRunTool(
+      makeCtx({
+        code: 'const root = process.cwd();\nreturn root;',
+        executeNestedTool: makeEchoExecutor([]),
+      }),
+    );
+    const output = readOutput(result);
+
+    expect(output.ok).toBe(false);
+    expect(output.failure?.kind).toBe('exception');
+    const message = output.failure?.message ?? '';
+    // 原始错误必须保留：模型据此知道是哪个全局缺失。
+    expect(message).toContain('process');
+    expect(message).toContain('沙箱里没有');
+    expect(message).toContain('tools.bash');
+  });
+
+  it('普通变量拼错不追加环境说明（避免把模型引向错误方向）', async () => {
+    const result = await handleCodeRunTool(
+      makeCtx({
+        code: 'return totallyMisspelledVariable;',
+        executeNestedTool: makeEchoExecutor([]),
+      }),
+    );
+    const message = readOutput(result).failure?.message ?? '';
+
+    expect(message).toContain('totallyMisspelledVariable');
+    expect(message).not.toContain('沙箱里没有');
+  });
+});
+
+/**
  * 日志超限：显式回报省略条数。
  *
  * 对应 DSH 的 `outputTruncated` 决策——截断是**展示层**限制，
@@ -805,6 +1008,80 @@ describe('run_code 调用额度分档', () => {
     expect(output.calls).toHaveLength(2);
     expect(output.callsTruncated).toBe(0);
   });
+
+  /**
+   * 管理类工具的专项额度。
+   *
+   * 动机：50 次副作用额度对 `write` / `bash` 是合理的（PTC 的主力就是批量改文件、
+   * 跑命令），但对管理类工具意味着**一次 run_code 能建 50 个定时任务**。审批是逐个
+   * 走的，所以不是越权，但事后回看只看到一条 run_code，审计粒度被放大了。
+   */
+  it('管理类工具另有 5 次专项上限，超出部分不再执行', async () => {
+    const executed: string[] = [];
+    const body = Array.from(
+      { length: CODE_RUN_ADMIN_TOOL_CALLS + 1 },
+      (_unused, index) => `await tools.schedule_manage({ action: 'list', n: ${index} });`,
+    ).join('\n');
+
+    const result = await handleCodeRunTool(
+      makeCtx({ code: `${body}\nreturn 'ok';`, executeNestedTool: makeEchoExecutor(executed) }),
+    );
+    const output = readOutput(result);
+
+    expect(output.ok).toBe(false);
+    expect(output.failure?.kind).toBe('call-limit');
+    expect(output.failure?.message).toContain(`${CODE_RUN_ADMIN_TOOL_CALLS} 次管理类`);
+    // 额度是「放宽」的反面：超出那一次必须真的没派发，而不是只记一笔警告。
+    expect(executed).toHaveLength(CODE_RUN_ADMIN_TOOL_CALLS);
+  });
+
+  it('codegraph_index 限 1 次（整库级重操作不能进循环）', async () => {
+    const executed: string[] = [];
+    // 单次就可能跑几十秒；50 次额度挡不住 `for (...) await tools.codegraph_index()`。
+    const body = Array.from(
+      { length: CODE_RUN_REINDEX_TOOL_CALLS + 1 },
+      (_unused, index) => `await tools.codegraph_index({ force: ${index === 1} });`,
+    ).join('\n');
+
+    const result = await handleCodeRunTool(
+      makeCtx({ code: `${body}\nreturn 'ok';`, executeNestedTool: makeEchoExecutor(executed) }),
+    );
+    const output = readOutput(result);
+
+    expect(output.ok).toBe(false);
+    expect(output.failure?.kind).toBe('call-limit');
+    expect(output.failure?.message).toContain(`${CODE_RUN_REINDEX_TOOL_CALLS} 次重索引`);
+    expect(executed).toHaveLength(CODE_RUN_REINDEX_TOOL_CALLS);
+  });
+
+  it('管理类调用同时占用副作用总账（不是独立的第三本账）', async () => {
+    const executed: string[] = [];
+    // 用满 5 次管理类专项，再发 46 次普通副作用：总账 50 会在第 46 次 echo 处拦住。
+    // 若管理类不占总账，这里会跑满 51 次 —— 「5 管理 + 50 bash = 55」超出原设计。
+    const adminBody = Array.from(
+      { length: CODE_RUN_ADMIN_TOOL_CALLS },
+      (_unused, index) => `await tools.memory_manage({ action: 'list', n: ${index} });`,
+    ).join('\n');
+    const echoBody = Array.from(
+      { length: CODE_RUN_MAX_TOOL_CALLS - CODE_RUN_ADMIN_TOOL_CALLS + 1 },
+      (_unused, index) => `await tools.echo({ value: 'v${index}' });`,
+    ).join('\n');
+
+    const result = await handleCodeRunTool(
+      makeCtx({
+        code: `${adminBody}\n${echoBody}\nreturn 'ok';`,
+        executeNestedTool: makeEchoExecutor(executed),
+      }),
+    );
+    const output = readOutput(result);
+
+    expect(output.ok).toBe(false);
+    expect(output.failure?.kind).toBe('call-limit');
+    // 总账错误必须说「有副作用」，不能把管理类的档位名摄到总账上（那会让模型
+    // 以为「管理类额度还有剩」而反复重试同一个写法）。
+    expect(output.failure?.message).toContain(`${CODE_RUN_MAX_TOOL_CALLS} 次有副作用`);
+    expect(executed).toHaveLength(CODE_RUN_MAX_TOOL_CALLS);
+  });
 });
 
 /**
@@ -944,6 +1221,31 @@ describe('run_code 失败分类', () => {
     );
 
     expect(readOutput(result).failure?.kind).toBe('blocked-tool');
+  });
+
+  it('question 被拒绝，且给出「独立续跑」的原因而不是「需要审批」', async () => {
+    // 现场缺陷：`question` 挂起后由 `/questions/reply` → `resumeAnsweredQuestionRequest`
+    // 续跑，它用 `payload.toolCallId` 直接回填 tool_result —— 而 run_code 的子调用 id
+    // （`<run_code>:code:N`）在历史里没有对应的 tool_use，`blocked_tool_calls` 里登记的
+    // 又是顶层 run_code，两边互不消费。所以这里必须直接拒绝，且**不能说成「等审批」**：
+    // 说错原因会让模型照着「等批准」的指引重试，而那条路永远不会通。
+    const executeNestedTool = makeEchoExecutor([]);
+    const result = await handleCodeRunTool(
+      makeCtx({
+        code: "await tools.question({ questions: [{ question: '选哪个？', header: 'x', options: [] }] }); return 1;",
+        executeNestedTool,
+      }),
+    );
+    const output = readOutput(result);
+
+    expect(output.failure?.kind).toBe('blocked-tool');
+    expect(output.failure?.message).toContain('question');
+    expect(output.failure?.message).toContain('/questions/reply');
+    // 不能落到「需要用户批准」这套说法上：那是权限审批的语义。
+    expect(output.failure?.message).not.toContain('等待用户批准');
+    // 关键：被拒绝的子调用**不得**真的派发出去（否则会创建一条真实的待回答提问）。
+    expect(executeNestedTool).not.toHaveBeenCalled();
+    expect(output.calls[0]?.status).toBe('skipped');
   });
 
   it('返回值不可序列化 → invalid-output（程序跑完但结论读不出来）', async () => {

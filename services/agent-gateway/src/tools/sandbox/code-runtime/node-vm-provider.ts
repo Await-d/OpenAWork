@@ -89,6 +89,36 @@ const DYNAMIC_IMPORT_UNAVAILABLE_HINT =
   '取数据请改用子调用：tools.read / tools.glob / tools.grep 读文件与搜索，tools.bash 执行命令。';
 
 /**
+ * 沙箱里**不存在**的宿主全局名。
+ *
+ * 与 `handlers/code.ts` 的 `globals`（只有 `tools` / `console` / 计时器）对应。
+ * 列成名单而不是「任意未定义变量」：模型把变量名拼错（`foo is not defined`）时，
+ * 给「沙箱没有 process」的提示会把它引向完全错误的方向。
+ */
+const HOST_GLOBAL_UNAVAILABLE_NAMES =
+  'process|require|module|exports|__dirname|__filename|Buffer|fetch|URL|TextEncoder|TextDecoder|atob|btoa|global';
+
+/**
+ * 引用宿主全局时抛出的 `ReferenceError` 形态。
+ *
+ * 两种运行时的文案不同：V8（Node）是 `ReferenceError: process is not defined`，
+ * JSC（Bun）是 `ReferenceError: Can't find variable: process`。
+ */
+const HOST_GLOBAL_UNAVAILABLE_PATTERN = new RegExp(
+  `\\bReferenceError:\\s*(?:(?:${HOST_GLOBAL_UNAVAILABLE_NAMES}) is not defined|Can't find variable:\\s*(?:${HOST_GLOBAL_UNAVAILABLE_NAMES}))\\b`,
+);
+
+/**
+ * 宿主全局不可用时的替代方案。
+ *
+ * 追加在原始错误之后（**不替换**）：原始文案里的变量名（`process` / `fetch`）是
+ * 模型判断自己写错了什么的依据，丢掉它只会让错误更模糊。
+ */
+const HOST_GLOBAL_UNAVAILABLE_HINT =
+  '沙箱里没有 Node / Web 的宿主全局（process / require / fetch / Buffer / URL / TextEncoder 等）。' +
+  '需要工作目录、环境变量或系统信息时改用子调用：tools.bash({ command: "pwd" }) 之类。';
+
+/**
  * 读取异常的 `stack`，**不依赖 `instanceof Error`**。
  *
  * vm 的 context 是独立 realm，其 `Error` 构造函数与宿主不是同一个，跨 realm 的
@@ -103,6 +133,20 @@ function readErrorStack(error: unknown): string | undefined {
   if (typeof error !== 'object' || error === null) return undefined;
   const stack = (error as { stack?: unknown }).stack;
   return typeof stack === 'string' && stack.length > 0 ? stack : undefined;
+}
+
+/**
+ * 把异常文本翻译成模型能直接行动的形式。
+ *
+ * 两类已知的「环境能力缺失」都换成可操作指引：动态 import（运行时限制）与
+ * 宿主全局（沙箱只有 tools / console / 计时器）。两者都是模型无法从原始文案
+ * 反推「该怎么办」的形态，而 `run_code` 一次失败就是整段脚本重跑。
+ */
+function resolveExceptionMessage(raw: string): string {
+  if (DYNAMIC_IMPORT_UNAVAILABLE_PATTERN.test(raw)) return DYNAMIC_IMPORT_UNAVAILABLE_HINT;
+  // 追加而不是替换：变量名本身是模型定位写错位置的线索。
+  if (HOST_GLOBAL_UNAVAILABLE_PATTERN.test(raw)) return `${raw}\n${HOST_GLOBAL_UNAVAILABLE_HINT}`;
+  return raw;
 }
 
 /**
@@ -124,9 +168,7 @@ function readErrorStack(error: unknown): string | undefined {
  */
 function buildExceptionDetail(error: unknown, codeLineCount: number): string {
   const raw = String(error);
-  const message = DYNAMIC_IMPORT_UNAVAILABLE_PATTERN.test(raw)
-    ? DYNAMIC_IMPORT_UNAVAILABLE_HINT
-    : raw;
+  const message = resolveExceptionMessage(raw);
   const stack = readErrorStack(error);
   if (stack === undefined) return message;
 

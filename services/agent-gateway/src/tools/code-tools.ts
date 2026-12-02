@@ -1,5 +1,7 @@
 import type { ToolDefinition } from '@openAwork/agent-core';
 import { z } from 'zod';
+import { SIDE_EFFECT_FREE_TOOL_NAMES } from './side-effect-free-tools.js';
+import { getCanonicalToolName } from './tool-visible-names.js';
 
 /**
  * `run_code`（PTC / Programmatic Tool Calling）的单次代码长度上限。
@@ -64,43 +66,26 @@ export const CODE_RUN_MAX_READ_TOOL_CALLS = 400;
 export const CODE_RUN_MAX_CALL_RECORDS = 200;
 
 /**
- * 只读且幂等的子工具。
+ * `run_code` 子调用的**只读额度档**。
+ *
+ * 清单本体在 `./side-effect-free-tools.js` —— 与「审批并行的安全兄弟工具」
+ * （`sandbox/whitelist.ts` 的 `PERMISSION_SAFE_SIBLING_TOOLS`）**共用同一份判据**。
+ * 历史实现两处各写一份，结果 `websearch` / `webfetch` / `permission_get` 在审批侧被
+ * 认定无副作用、在这里却按有副作用计 —— 同一批工具得到相反答案，改一处永远不知道
+ * 另一处是否还成立。
+ *
+ * 判据的两层含义，两个消费方各取所需：
+ * - **只读**：不改变外部状态 → 可以拿到 `CODE_RUN_MAX_READ_TOOL_CALLS`（400）而不是
+ *   `CODE_RUN_MAX_TOOL_CALLS`（50）。
+ * - **重放无副作用**：重放时按参数指纹复用（`resumedPool.take(identity)`）而不是按
+ *   **序号**复用（`decideOrdinalReuse`）。序号复用对「脚本控制流依赖执行期数据」的
+ *   写法会判成分叉并中止 —— 对纯读工具来说那是白白打断一次重放。
  *
  * **未登记的一律按有副作用算**（fail-closed）：额度分档是「放宽」，任何新工具默认
- * 不该继承放宽后的额度。要进这个表，必须同时满足「只读」与「重放无副作用」。
+ * 不该继承放宽后的额度。新增工具请先在 `side-effect-free-tools.ts` 里核实并登记，
+ * 否则 `__tests__/tools/code-run-tool-classification.test.ts` 的全量分类守卫会失败。
  */
-export const CODE_RUN_READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
-  'read',
-  'glob',
-  'grep',
-  'list',
-  'read_tool_output',
-  'look_at',
-  'workspace_review_status',
-  'workspace_review_diff',
-  'lsp_diagnostics',
-  'lsp_goto_definition',
-  'lsp_goto_implementation',
-  'lsp_find_references',
-  'lsp_symbols',
-  'lsp_prepare_rename',
-  'lsp_hover',
-  'lsp_call_hierarchy',
-  'codegraph_status',
-  'codegraph_search',
-  'codegraph_node',
-  'codegraph_callers',
-  'codegraph_impact',
-  'models',
-  'todoread',
-  'subtodoread',
-  'task_list',
-  'task_get',
-  'session_list',
-  'session_read',
-  'session_search',
-  'session_info',
-]);
+export const CODE_RUN_READ_ONLY_TOOLS: ReadonlySet<string> = SIDE_EFFECT_FREE_TOOL_NAMES;
 
 /**
  * 单条子调用回传给模型的**预览**长度。
@@ -121,13 +106,153 @@ export const CODE_RUN_LOG_MAX_ENTRIES = 200;
 export const CODE_RUN_LOG_LINE_MAX_CHARS = 500;
 
 /**
- * 不允许在 `run_code` 内部发起的工具。
+ * 不允许在 `run_code` 内部发起的工具（登记**规范名**）。
  *
  * - `batch`：嵌套编排会让审批上下文无法追踪（与 `batch` 禁用自身同理）。
  * - `run_code`：递归自调用没有深度护栏，等价于允许写无限递归。
  * - `mcp_call` / `mcp_list_tools`：MCP 需要独立的权限审计与审批流。
+ * - `question`：**两套续跑机制不兼容**。`question` 挂起后由 `/questions/reply` →
+ *   `resumeAnsweredQuestionRequest` 续跑，它用 `payload.toolCallId` 直接回填
+ *   tool_result；而 `run_code` 里的子调用 id 是 `${run_code的toolCallId}:code:${n}`，
+ *   历史里没有对应的 `tool_use`。同时 `routes/stream.ts` 把**顶层 run_code** 登记进
+ *   `blocked_tool_calls`，`/questions/reply` 这条路径又不读它 —— 两边互不消费，
+ *   用户的回答既回不到 `run_code` 的代码里，也不会让那次执行继续。
+ *   对比权限审批走 `replayBlockedToolCalls` → 重放整个 `run_code` →
+ *   `ResumedSubCallPool` 跳过已完成子调用，那条链路才是通的。
+ *   要支持「代码里批量提问」需要专门适配，在那之前一律拒绝。
+ * - `subagent` / `task`：**必然超时**。子代理通常要跑几分钟，而 `run_code` 的默认
+ *   预算是 120s（`CODE_RUN_TIMEOUT_DEFAULT_MS`）—— 等待必然被预算掐断，而子代理
+ *   仍在后台继续，结束后以 synthetic 通知回到会话。用户看到的是「代码失败了」，
+ *   却有一份结果稍后自己冒出来。要用子代理请拆到顶层，用
+ *   `run_in_background: true` 启动后靠 `background_output` 轮询。
+ * - `EnterPlanMode` / `ExitPlanMode`：会 `updateSessionMetadata` 改会话级设置，
+ *   在代码块里静默切模式时 UI 上没有对应的工具卡可追溯（run_code 的子调用只有
+ *   一行摘要），用户无法判断模式为什么变了。
+ *
+ * **登记的是规范名**：模型在代码里写的是可见名（`AskUserQuestion`），判定必须经
+ * `isCodeRunDisallowedTool` 归一，否则禁止静默失效。
  */
-export const CODE_RUN_DISALLOWED = new Set(['batch', 'run_code', 'mcp_call', 'mcp_list_tools']);
+export const CODE_RUN_DISALLOWED = new Set([
+  'batch',
+  'run_code',
+  'mcp_call',
+  'mcp_list_tools',
+  'question',
+  'subagent',
+  'task',
+  'EnterPlanMode',
+  'ExitPlanMode',
+]);
+
+/**
+ * `run_code` 是否禁止该子工具。
+ *
+ * **必须经名字归一**：模型写的是可见名（`tools.AskUserQuestion(...)`），而清单
+ * 登记的是规范名（`question`）。直接 `CODE_RUN_DISALLOWED.has(name)` 会让禁止
+ * 静默失效 —— 那次调用会真的派发出去（历史上就是这么漏的）。
+ */
+export function isCodeRunDisallowedTool(toolName: string): boolean {
+  return CODE_RUN_DISALLOWED.has(getCanonicalToolName(toolName));
+}
+
+/**
+ * 管理类工具的**专项**额度（一次 `run_code` 内）。
+ *
+ * 为什么在 50 次副作用额度之外还要单独限：50 对 `write` / `bash` 是合理的（PTC 的
+ * 主力场景就是批量改文件、跑命令），但对管理类工具，50 次意味着**一次 `run_code`
+ * 能创建 50 个定时任务、或写 50 条长期记忆** —— 而用户批准的是「一次 run_code」。
+ * 审批是逐个走的（`custom` 档 ask），所以不是越权，但审计粒度被放大了：事后回看
+ * 只看到一条 run_code，实际发生了 50 次管理操作。
+ *
+ * 5 次足够覆盖真实用法（「建 3 个定时任务 + 查一下列表」），超出通常意味着模型在
+ * 用循环做本该在顶层逐个确认的事。
+ */
+export const CODE_RUN_ADMIN_TOOL_CALLS = 5;
+
+/**
+ * 重操作工具的专项额度（一次 `run_code` 内）。
+ *
+ * `codegraph_index` 是**全量重建索引**级别：单次就可能跑几十秒、吃满一个核。50 次
+ * 额度挡不住 `for (...) await tools.codegraph_index()` 这种写法 —— 那会连续重建 50 遍，
+ * 而每次的结果都是下一遍的输入，纯粹浪费。1 次是它的真实语义（「确保索引是最新的」）。
+ */
+export const CODE_RUN_REINDEX_TOOL_CALLS = 1;
+
+/**
+ * 管理类工具：会改变**用户级配置**而非会话内产物。
+ *
+ * 与「有副作用」的区别是**影响半径**：`write` 改的是工作区里的文件（可 review、
+ * 可回滚），而 `schedule_manage` 建的是长期生效的定时任务、`memory_manage` 写的是
+ * 跨会话的长期记忆 —— 它们不会出现在「审查面板」里，事后也没有 diff 可看。
+ */
+export const CODE_RUN_ADMIN_TOOLS: ReadonlySet<string> = new Set([
+  'schedule_manage',
+  'memory_manage',
+  'agent_manage',
+  'team_workspace_manage',
+  'plugin_manage',
+  'skill_manage',
+  'mcp_manage_servers',
+]);
+
+/** 重操作工具（单次成本远高于普通副作用调用）。 */
+export const CODE_RUN_REINDEX_TOOLS: ReadonlySet<string> = new Set(['codegraph_index']);
+
+/** 子调用的额度档位。 */
+export type CodeRunQuotaTier = 'read' | 'sideEffect' | 'admin' | 'reindex';
+
+/**
+ * 一次子调用要遵守的额度。
+ *
+ * **两层额度同时生效**：`ledgerBudget` 是总账（只读 400 / 副作用 50），`tierBudget`
+ * 是专项（管理类 5 / 重索引 1）。管理类调用**同时**占两本账 —— 否则「5 个管理 + 50 个
+ * bash」会变成 55 次副作用，超出原设计。
+ */
+export interface CodeRunCallQuota {
+  readonly tier: CodeRunQuotaTier;
+  /** 总账上限：只读档 400，其余一律 50。 */
+  readonly ledgerBudget: number;
+  /** 专项上限（只有 admin / reindex 有）。 */
+  readonly tierBudget?: number;
+}
+
+/** 档位的中文名（错误文案用）。 */
+export const CODE_RUN_QUOTA_TIER_LABEL: Readonly<Record<CodeRunQuotaTier, string>> = {
+  read: '只读',
+  sideEffect: '有副作用',
+  admin: '管理类',
+  reindex: '重索引',
+};
+
+/**
+ * 解析某个子工具的额度档。
+ *
+ * 顺序有意义：**只读优先**（只读档额度最宽，且不该被专项限制误伤 —— 目前两类清单
+ * 无交集，但保持「先判放宽档」的方向与 fail-closed 一致），然后重索引（单次成本最高），
+ * 再管理类，最后落到默认的有副作用档。
+ *
+ * 未登记的工具一律 `sideEffect`（fail-closed）：新增工具不会静默继承放宽后的额度。
+ */
+export function resolveCodeRunCallQuota(toolName: string): CodeRunCallQuota {
+  if (CODE_RUN_READ_ONLY_TOOLS.has(toolName)) {
+    return { ledgerBudget: CODE_RUN_MAX_READ_TOOL_CALLS, tier: 'read' };
+  }
+  if (CODE_RUN_REINDEX_TOOLS.has(toolName)) {
+    return {
+      ledgerBudget: CODE_RUN_MAX_TOOL_CALLS,
+      tier: 'reindex',
+      tierBudget: CODE_RUN_REINDEX_TOOL_CALLS,
+    };
+  }
+  if (CODE_RUN_ADMIN_TOOLS.has(toolName)) {
+    return {
+      ledgerBudget: CODE_RUN_MAX_TOOL_CALLS,
+      tier: 'admin',
+      tierBudget: CODE_RUN_ADMIN_TOOL_CALLS,
+    };
+  }
+  return { ledgerBudget: CODE_RUN_MAX_TOOL_CALLS, tier: 'sideEffect' };
+}
 
 /**
  * `run_code` 的失败/中止种类。**正交**：彼此不可推导，调用方按它决定下一步动作。
@@ -279,6 +404,9 @@ export const codeRunToolDefinition: ToolDefinition<
     '  }',
     '  return { count: hits.length, sample: hits.slice(0, 5) };',
     '',
+    '**执行环境**：脚本跑在独立 realm 的沙箱里，只有 `tools` / `console` 与计时器（`setTimeout` / `setInterval` / `setImmediate`）—— **没有** `process` / `require` / `fetch` / `Buffer` / `URL` / `TextEncoder` / `atob`。',
+    '写 `process.cwd()` 会直接抛 `ReferenceError`；需要工作目录、环境变量或系统信息时用 `tools.bash({ command: "pwd" })` 之类的子调用取。',
+    '',
     '**返回值契约**：`tools.*` 返回该工具**未经包装的原始 output**，形态因工具而异。',
     '不要假设统一的 `{ files: [] }` / `{ matches: [] }` 结构 —— 字段猜错**不会报错**，',
     '只会静默拿到 `undefined`（`for...of undefined` 才会抛，`x.y?.length ?? 0` 直接变成 0）。常见几个：',
@@ -286,6 +414,12 @@ export const codeRunToolDefinition: ToolDefinition<
     '  - `tools.grep(...)` → **字符串**，匹配到的文本（不是数组）；**无匹配同样返回 `No files found`**',
     '  - `tools.read(...)` → **对象**，正文在 `.content`，另有 `truncated` / `lineStart` / `lineEnd` / `totalLines`。**未传 `limit` / `full` 时按 `full: true` 读整篇**（子结果不进上下文，不受模型视图预算约束，单行也不截断）；显式传了 `limit` 且 `truncated === true` 时 content 不是全文 —— 直接 `tools.write` 写回会把文件截短',
     '  - `tools.bash(...)` → **对象**，正文在 `.output`（另有 `exitCode` / `kind`）',
+    '',
+    '**子调用失败会抛错，不是返回错误对象**：任一子调用 `isError`（bash 非零退出、edit 找不到 oldString 等）都会让 `await tools.xxx(...)` 抛出异常并**中断整段脚本**；已完成的子调用不会回滚，其完整结果也不会回到你的上下文（只在 `calls[].preview` 里留 300 字符头部）。信息收集阶段请用 `try/catch` 包住可能失败的调用：',
+    '  let out = "";',
+    '  try { out = await tools.bash({ command: "ls maybe-missing" }); } catch (error) { out = String(error); }',
+    '只有确实希望「任一失败就整体放弃」时才让它冒泡。',
+    '',
     '拿不准时先 `return { type: typeof x, keys: Object.keys(x ?? {}) }` 自省一次再写正式脚本。',
     '',
     '**副作用调用的参数必须确定**：子调用撞审批后本工具会**重放整段代码**（跳过已完成的',
@@ -297,6 +431,7 @@ export const codeRunToolDefinition: ToolDefinition<
     '**读全文再写回**：`tools.read` + `tools.write` 是**覆盖式**写入 —— 只要读的那次 `truncated === true`，写回就会把没读到的部分整段抹掉（实测：3019 行文档只读了前 2000 行，写回后 1019 行消失）。三条规矩：① 未传 `limit` / `full` 的 `read` 会读整篇，写回场景**不要**给它传 `limit`；② 读到 `truncated === true` 时先按 `offset: lineEnd + 1` 续读到 `truncated === false` 再拼接，不要拿单页 `content` 直接覆盖（`byteLimitReached` 为 true 表示文件超过 2 MiB，分页也读不全，得改用 `bash` 分段处理）；③ 能局部改就别整篇重写 —— `tools.edit` / `tools.patch` 只动目标片段，天然免疫这个问题。',
     '',
     `约束：单次最多 ${CODE_RUN_MAX_TOOL_CALLS} 次**有副作用**调用，只读工具（read / glob / grep 等）另有 ${CODE_RUN_MAX_READ_TOOL_CALLS} 次额度 —— 扫几百个文件请用后者；` +
+      `管理类工具（schedule_manage / memory_manage / agent_manage 等）另有 ${CODE_RUN_ADMIN_TOOL_CALLS} 次专项上限、codegraph_index 限 ${CODE_RUN_REINDEX_TOOL_CALLS} 次 —— 它们改的是长期配置或整库索引，不在审查面板里、事后没有 diff 可看，请拆到顶层逐个发起；` +
       '子调用输出只有头部预览会回到你这里，完整内容请在代码里自行消费；' +
       '必须用 `return` 交出 JSON 可序列化的结论。',
     '',
