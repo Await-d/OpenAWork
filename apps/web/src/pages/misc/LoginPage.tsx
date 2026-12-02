@@ -3,8 +3,11 @@ import { useNavigate } from 'react-router';
 import { Navigate } from 'react-router';
 import { useAuthStore } from '../../stores/auth/auth.js';
 import { preloadRouteModuleByPath } from '../../routes/preloadable-route-modules.js';
-import { login } from '@openAwork/web-client';
+import { login, TwoFactorRequiredError, TwoFactorSetupRequiredError } from '@openAwork/web-client';
+import type { TokenPair } from '@openAwork/web-client';
 import { BrandLogo } from '@openAwork/shared-ui';
+import { LoginTwoFactorStep } from './login-two-factor-step.js';
+import { LoginTwoFactorSetupStep } from './login-two-factor-setup-step.js';
 import {
   type DesktopGatewayMode,
   DEFAULT_GATEWAY_PORT,
@@ -27,20 +30,49 @@ interface LoginPageProps {
 }
 
 /**
- * 登录的统一包装：try → catch 归一为可读错误文案（返回值即 useActionState 的 state）。
+ * 登录界面的三个阶段。
  *
- * 必须留在模块级：try 内的 `||` / 三元都是值块，会让编译器报
- * "Support value blocks … within a try/catch statement" 并放弃优化整个组件（实测）。
- * 语义逐字照搬。
+ * 三者是**互斥的整页状态**而不是「同一表单里的额外输入框」：密码阶段的错误、动态码
+ * 阶段的挑战令牌、绑定阶段的二维码各有独立生命周期，混在一个表单里会让「返回上一步」
+ * 变成一件需要手工清空多个 state 的差事。
  */
-async function runLoginOnce<T>(ctx: {
-  onError: (error: unknown) => T;
-  run: () => Promise<T>;
-}): Promise<T> {
+type LoginStage = 'credentials' | 'two-factor' | 'setup';
+
+/** 一次登录尝试的判别结果。 */
+type LoginOutcome =
+  | { kind: 'ok'; tokens: TokenPair }
+  | { kind: 'two-factor'; challengeToken: string }
+  | { kind: 'setup-required'; setupToken: string }
+  | { kind: 'error'; message: string };
+
+/**
+ * 执行一次密码登录并判别结果。
+ *
+ * 必须留在模块级：try 内的 `||` / 三元都是值块，会让 React Compiler 报
+ * "Support value blocks … within a try/catch statement" 并放弃优化整个组件（实测）。
+ *
+ * 两步验证的两个中间态**不是错误**，但它们由 `login()` 以异常表达（见
+ * `web-client/gateway/auth.ts` 的说明）。这里把它们翻成判别结果，组件侧只做
+ * setState，不必在渲染路径上写 try/catch。
+ */
+async function performLogin(url: string, account: string, password: string): Promise<LoginOutcome> {
   try {
-    return await ctx.run();
+    const tokens = await login(url, account, password);
+    return { kind: 'ok', tokens };
   } catch (err) {
-    return ctx.onError(err);
+    if (err instanceof TwoFactorRequiredError) {
+      return { kind: 'two-factor', challengeToken: err.challengeToken };
+    }
+    if (err instanceof TwoFactorSetupRequiredError) {
+      return { kind: 'setup-required', setupToken: err.setupToken };
+    }
+    const isTimeout = err instanceof DOMException && err.name === 'TimeoutError';
+    const message = isTimeout
+      ? '登录超时 — Gateway 响应过慢，请检查服务是否正常运行'
+      : err instanceof Error
+        ? err.message
+        : '网络错误 — Gateway 是否正在运行？';
+    return { kind: 'error', message };
   }
 }
 
@@ -88,45 +120,63 @@ export default function LoginPage({ theme, onToggleTheme }: LoginPageProps = {})
   const [localStatus, setLocalStatus] = useState<'idle' | 'starting' | 'ok' | 'fail'>('idle');
   const [remoteStatus, setRemoteStatus] = useState<'idle' | 'testing' | 'ok' | 'fail'>('idle');
   const [showAdvanced, setShowAdvanced] = useState(false);
+  const [stage, setStage] = useState<LoginStage>('credentials');
+  const [challengeToken, setChallengeToken] = useState<string | null>(null);
+  const [setupToken, setSetupToken] = useState<string | null>(null);
+  // 强制绑定成功后要停留展示恢复码：此时 accessToken 已写入 store，若不拦一下，
+  // 组件顶部的 `<Navigate>` 会立刻把用户带走，那 10 枚恢复码就永远看不到了。
+  const [holdForRecoveryCodes, setHoldForRecoveryCodes] = useState(false);
+
+  /**
+   * 落地登录态并跳转。
+   *
+   * 账号按 `trim + lowercase` 存：服务端会把账号规范化后落库，本地若保留用户原样
+   * 输入（可能含空格 / 大写），设置页显示的账号就会与真实账号不一致。
+   */
+  function applyAuth(tokens: TokenPair) {
+    setAuth(tokens.accessToken, email.trim().toLowerCase(), tokens.refreshToken, tokens.expiresIn);
+  }
+
+  function finishLogin(tokens: TokenPair) {
+    applyAuth(tokens);
+    void preloadRouteModuleByPath('/chat');
+    void navigate('/chat', { replace: true });
+  }
 
   // React 19 Actions：表单提交由 useActionState 管理 pending / error，
   // 不再手写 setLoading / setError 三件套。
-  const [error, loginAction, isPending] = useActionState<string | null>(
-    async () =>
-      // try/catch 下沉到模块级 `runLoginOnce`（见其注释）。
-      runLoginOnce<string | null>({
-        onError: (err) => {
-          const isTimeout = err instanceof DOMException && err.name === 'TimeoutError';
-          return isTimeout
-            ? '登录超时 — Gateway 响应过慢，请检查服务是否正常运行'
-            : err instanceof Error
-              ? err.message
-              : '网络错误 — Gateway 是否正在运行？';
-        },
-        run: async () => {
-          const resolvedUrl = normalizeGatewayUrl(gatewayInput) || gatewayUrl;
-          setGatewayUrl(resolvedUrl);
-          if (desktopRuntime) {
-            const nextMode = desktopGatewayModeForUrl(resolvedUrl);
-            setGatewayMode(nextMode);
-            writeDesktopGatewayMode(nextMode);
-            if (nextMode === 'remote') {
-              setWebAccess(false, parseGatewayPort(portInput, webPort || DEFAULT_GATEWAY_PORT));
-            }
-          }
-          const data = await login(resolvedUrl, email, password);
-          // 服务端会把账号规范化（trim + lowercase）后落库，本地也按同一口径存，
-          // 否则设置页显示的是用户原样输入（可能含空格/大写），与真实账号不一致。
-          setAuth(data.accessToken, email.trim().toLowerCase(), data.refreshToken, data.expiresIn);
-          void preloadRouteModuleByPath('/chat');
-          void navigate('/chat', { replace: true });
-          return null;
-        },
-      }),
-    null,
-  );
+  const [error, loginAction, isPending] = useActionState<string | null>(async () => {
+    const resolvedUrl = normalizeGatewayUrl(gatewayInput) || gatewayUrl;
+    setGatewayUrl(resolvedUrl);
+    if (desktopRuntime) {
+      const nextMode = desktopGatewayModeForUrl(resolvedUrl);
+      setGatewayMode(nextMode);
+      writeDesktopGatewayMode(nextMode);
+      if (nextMode === 'remote') {
+        setWebAccess(false, parseGatewayPort(portInput, webPort || DEFAULT_GATEWAY_PORT));
+      }
+    }
 
-  if (token) {
+    // try/catch 与两步验证的分支判别都下沉到模块级 `performLogin`（见其注释）。
+    const outcome = await performLogin(resolvedUrl, email, password);
+    if (outcome.kind === 'error') {
+      return outcome.message;
+    }
+    if (outcome.kind === 'two-factor') {
+      setChallengeToken(outcome.challengeToken);
+      setStage('two-factor');
+      return null;
+    }
+    if (outcome.kind === 'setup-required') {
+      setSetupToken(outcome.setupToken);
+      setStage('setup');
+      return null;
+    }
+    finishLogin(outcome.tokens);
+    return null;
+  }, null);
+
+  if (token && !holdForRecoveryCodes) {
     return <Navigate to="/chat" replace />;
   }
 
@@ -294,182 +344,222 @@ export default function LoginPage({ theme, onToggleTheme }: LoginPageProps = {})
         {/* Right: Login Form */}
         <div className="login-form-side">
           <div className="login-card">
-            <div className="login-card-header">
-              <h2>欢迎回来</h2>
-              <p>登录以继续使用 OpenAWork</p>
-            </div>
-
-            <form action={loginAction}>
-              {error && (
-                <div className="login-error">
-                  <ErrorIcon />
-                  <span>{error}</span>
+            {stage === 'credentials' ? (
+              <>
+                <div className="login-card-header">
+                  <h2>欢迎回来</h2>
+                  <p>登录以继续使用 OpenAWork</p>
                 </div>
-              )}
 
-              <div className="login-field">
-                <label className="login-label" htmlFor="login-email">
-                  账号
-                </label>
-                <div className="login-input-wrapper">
-                  <MailIcon />
-                  <input
-                    id="login-email"
-                    className="login-input login-input--icon"
-                    type="text"
-                    value={email}
-                    onChange={(e) => setEmail(e.target.value)}
-                    required
-                    autoComplete="username"
-                    spellCheck={false}
-                    placeholder="邮箱或用户名"
-                  />
-                </div>
-              </div>
+                <form action={loginAction}>
+                  {error && (
+                    <div className="login-error">
+                      <ErrorIcon />
+                      <span>{error}</span>
+                    </div>
+                  )}
 
-              <div className="login-field">
-                <label className="login-label" htmlFor="login-password">
-                  密码
-                </label>
-                <div className="login-input-wrapper">
-                  <LockIcon />
-                  <input
-                    id="login-password"
-                    className="login-input login-input--icon"
-                    type="password"
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    required
-                    autoComplete="current-password"
-                    placeholder="••••••••"
-                  />
-                </div>
-              </div>
-
-              <div className="login-field">
-                <button
-                  type="button"
-                  className="login-advanced-toggle"
-                  onClick={() => setShowAdvanced((v) => !v)}
-                >
-                  <ChevronIcon expanded={showAdvanced} />
-                  服务器设置
-                </button>
-
-                {showAdvanced && (
-                  <div className="login-advanced-panel">
-                    {desktopRuntime && (
-                      <div className="login-server-mode-grid">
-                        <div
-                          className={`login-server-card${gatewayMode === 'local' ? ' login-server-card--active' : ''}`}
-                        >
-                          <div>
-                            <div className="login-server-card-title">本地服务端</div>
-                            <p className="login-server-card-copy">
-                              启动桌面端内置 Gateway，适合单机使用。
-                            </p>
-                          </div>
-                          <label className="login-label" htmlFor="login-local-port">
-                            本地端口
-                          </label>
-                          <input
-                            id="login-local-port"
-                            className="login-input"
-                            type="number"
-                            min={1}
-                            max={65535}
-                            value={portInput}
-                            onChange={(e) => setPortInput(e.target.value)}
-                          />
-                          <button
-                            type="button"
-                            className="login-server-action"
-                            disabled={localStatus === 'starting'}
-                            onClick={() => void handleStartLocalGateway()}
-                          >
-                            {localStatus === 'starting'
-                              ? '正在启动…'
-                              : localStatus === 'ok'
-                                ? '本地已就绪'
-                                : '使用本地服务端'}
-                          </button>
-                        </div>
-
-                        <div
-                          className={`login-server-card${gatewayMode === 'remote' ? ' login-server-card--active' : ''}`}
-                        >
-                          <div>
-                            <div className="login-server-card-title">远程服务端</div>
-                            <p className="login-server-card-copy">
-                              连接团队、NAS 或云端部署的 OpenAWork Gateway。
-                            </p>
-                          </div>
-                          <button
-                            type="button"
-                            className="login-server-action login-server-action--secondary"
-                            disabled={remoteStatus === 'testing'}
-                            onClick={() => void handleUseRemoteGateway()}
-                          >
-                            {remoteStatus === 'testing'
-                              ? '正在测试…'
-                              : remoteStatus === 'ok'
-                                ? '远程已就绪'
-                                : remoteStatus === 'fail'
-                                  ? '重试远程连接'
-                                  : '测试并使用远程'}
-                          </button>
-                        </div>
-                      </div>
-                    )}
-                    <label className="login-label" htmlFor="login-gateway">
-                      Gateway 地址
+                  <div className="login-field">
+                    <label className="login-label" htmlFor="login-email">
+                      账号
                     </label>
-                    <input
-                      id="login-gateway"
-                      className="login-input"
-                      type="url"
-                      value={gatewayInput}
-                      onChange={(e) => setGatewayInput(e.target.value)}
-                      onBlur={handleGatewayBlur}
-                      placeholder="http://localhost:3000"
-                      autoComplete="url"
-                    />
-                    <p className="login-advanced-hint">
-                      {desktopRuntime
-                        ? gatewayMode === 'local'
-                          ? '当前使用桌面端内置本地服务端。'
-                          : '当前使用远程服务端地址。'
-                        : 'API 网关地址，默认 http://localhost:3000'}
-                    </p>
-                    {serverError && (
-                      <div className="login-server-error">
-                        <ErrorIcon />
-                        <span>{serverError}</span>
+                    <div className="login-input-wrapper">
+                      <MailIcon />
+                      <input
+                        id="login-email"
+                        className="login-input login-input--icon"
+                        type="text"
+                        value={email}
+                        onChange={(e) => setEmail(e.target.value)}
+                        required
+                        autoComplete="username"
+                        spellCheck={false}
+                        placeholder="邮箱或用户名"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="login-field">
+                    <label className="login-label" htmlFor="login-password">
+                      密码
+                    </label>
+                    <div className="login-input-wrapper">
+                      <LockIcon />
+                      <input
+                        id="login-password"
+                        className="login-input login-input--icon"
+                        type="password"
+                        value={password}
+                        onChange={(e) => setPassword(e.target.value)}
+                        required
+                        autoComplete="current-password"
+                        placeholder="••••••••"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="login-field">
+                    <button
+                      type="button"
+                      className="login-advanced-toggle"
+                      onClick={() => setShowAdvanced((v) => !v)}
+                    >
+                      <ChevronIcon expanded={showAdvanced} />
+                      服务器设置
+                    </button>
+
+                    {showAdvanced && (
+                      <div className="login-advanced-panel">
+                        {desktopRuntime && (
+                          <div className="login-server-mode-grid">
+                            <div
+                              className={`login-server-card${gatewayMode === 'local' ? ' login-server-card--active' : ''}`}
+                            >
+                              <div>
+                                <div className="login-server-card-title">本地服务端</div>
+                                <p className="login-server-card-copy">
+                                  启动桌面端内置 Gateway，适合单机使用。
+                                </p>
+                              </div>
+                              <label className="login-label" htmlFor="login-local-port">
+                                本地端口
+                              </label>
+                              <input
+                                id="login-local-port"
+                                className="login-input"
+                                type="number"
+                                min={1}
+                                max={65535}
+                                value={portInput}
+                                onChange={(e) => setPortInput(e.target.value)}
+                              />
+                              <button
+                                type="button"
+                                className="login-server-action"
+                                disabled={localStatus === 'starting'}
+                                onClick={() => void handleStartLocalGateway()}
+                              >
+                                {localStatus === 'starting'
+                                  ? '正在启动…'
+                                  : localStatus === 'ok'
+                                    ? '本地已就绪'
+                                    : '使用本地服务端'}
+                              </button>
+                            </div>
+
+                            <div
+                              className={`login-server-card${gatewayMode === 'remote' ? ' login-server-card--active' : ''}`}
+                            >
+                              <div>
+                                <div className="login-server-card-title">远程服务端</div>
+                                <p className="login-server-card-copy">
+                                  连接团队、NAS 或云端部署的 OpenAWork Gateway。
+                                </p>
+                              </div>
+                              <button
+                                type="button"
+                                className="login-server-action login-server-action--secondary"
+                                disabled={remoteStatus === 'testing'}
+                                onClick={() => void handleUseRemoteGateway()}
+                              >
+                                {remoteStatus === 'testing'
+                                  ? '正在测试…'
+                                  : remoteStatus === 'ok'
+                                    ? '远程已就绪'
+                                    : remoteStatus === 'fail'
+                                      ? '重试远程连接'
+                                      : '测试并使用远程'}
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                        <label className="login-label" htmlFor="login-gateway">
+                          Gateway 地址
+                        </label>
+                        <input
+                          id="login-gateway"
+                          className="login-input"
+                          type="url"
+                          value={gatewayInput}
+                          onChange={(e) => setGatewayInput(e.target.value)}
+                          onBlur={handleGatewayBlur}
+                          placeholder="http://localhost:3000"
+                          autoComplete="url"
+                        />
+                        <p className="login-advanced-hint">
+                          {desktopRuntime
+                            ? gatewayMode === 'local'
+                              ? '当前使用桌面端内置本地服务端。'
+                              : '当前使用远程服务端地址。'
+                            : 'API 网关地址，默认 http://localhost:3000'}
+                        </p>
+                        {serverError && (
+                          <div className="login-server-error">
+                            <ErrorIcon />
+                            <span>{serverError}</span>
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>
-                )}
-              </div>
 
-              <button
-                type="submit"
-                disabled={isPending || localStatus === 'starting' || remoteStatus === 'testing'}
-                className="login-submit-btn"
-              >
-                <span className="login-btn-shine" />
-                {isPending ? (
-                  <>
-                    <LoadingSpinner />
-                    登录中…
-                  </>
-                ) : (
-                  <>
-                    登录
-                    <ArrowRightIcon />
-                  </>
-                )}
-              </button>
-            </form>
+                  <button
+                    type="submit"
+                    disabled={isPending || localStatus === 'starting' || remoteStatus === 'testing'}
+                    className="login-submit-btn"
+                  >
+                    <span className="login-btn-shine" />
+                    {isPending ? (
+                      <>
+                        <LoadingSpinner />
+                        登录中…
+                      </>
+                    ) : (
+                      <>
+                        登录
+                        <ArrowRightIcon />
+                      </>
+                    )}
+                  </button>
+                </form>
+              </>
+            ) : null}
+
+            {stage === 'two-factor' && challengeToken !== null ? (
+              <LoginTwoFactorStep
+                gatewayUrl={gatewayUrl}
+                challengeToken={challengeToken}
+                onCancel={() => {
+                  setChallengeToken(null);
+                  setStage('credentials');
+                }}
+                onSuccess={(tokens) => finishLogin(tokens)}
+              />
+            ) : null}
+
+            {stage === 'setup' && setupToken !== null ? (
+              <LoginTwoFactorSetupStep
+                gatewayUrl={gatewayUrl}
+                setupToken={setupToken}
+                onBound={(tokens) => {
+                  // 绑定即登录成功，但**先不跳转**：那 10 枚恢复码只在这里出现一次。
+                  setHoldForRecoveryCodes(true);
+                  applyAuth(tokens);
+                }}
+                onCancel={() => {
+                  // 复用同一个回调承担两种语义，靠「是否已落地登录态」区分：
+                  // ① 已保存恢复码并点「进入工作台」→ 直接跳转；
+                  // ② 放弃绑定 → 回到密码阶段。
+                  if (holdForRecoveryCodes) {
+                    void preloadRouteModuleByPath('/chat');
+                    void navigate('/chat', { replace: true });
+                    return;
+                  }
+                  setSetupToken(null);
+                  setStage('credentials');
+                }}
+              />
+            ) : null}
 
             <div className="login-footer">
               <span className="login-footer-dot" />由 OpenAWork 开源社区驱动

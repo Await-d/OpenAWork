@@ -2,6 +2,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import jwtPlugin from '@fastify/jwt';
 import fp from 'fastify-plugin';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'crypto';
+import { Readable } from 'node:stream';
 import { z } from 'zod';
 import { redis, sqliteGet, sqliteRun } from './db.js';
 import { ensureDefaultInstalledSkills } from '../skill/default-skills.js';
@@ -11,6 +12,27 @@ import { startRequestWorkflow } from '../runtime/request-workflow.js';
 import { LoginRateLimiter, buildLoginRateLimitKey } from './login-rate-limiter.js';
 import { hashPassword, verifyPassword } from './password-hash.js';
 import { setRequestUserId } from './request-diagnostics.js';
+import { isLocalRequest } from './request-origin.js';
+import {
+  consumeLoginChallenge,
+  findLoginChallenge,
+  issueLoginChallenge,
+  recordLoginChallengeFailure,
+  revokeLoginChallengesForUser,
+} from './login-challenge.js';
+import {
+  beginTotpSetup,
+  confirmTotpSetup,
+  consumeRecoveryCode,
+  disableTotp,
+  getTwoFactorState,
+  regenerateRecoveryCodes,
+  resolveTwoFactorPolicy,
+  setRemoteRequirement,
+  verifyTotpForLogin,
+} from './two-factor.js';
+import type { LoginChallengeFailure } from './login-challenge.js';
+import type { VerifyTotpFailure } from './two-factor.js';
 
 const JWT_SECRET = globalThis.process?.env['JWT_SECRET'] ?? 'change-me-in-production-min-32-chars';
 const JWT_EXPIRES_IN = globalThis.process?.env['JWT_EXPIRES_IN'] ?? '15m';
@@ -216,6 +238,78 @@ export function issueTokenPair(
   return { accessToken, refreshToken, expiresIn: JWT_EXPIRES_IN };
 }
 
+/** 按 user id 取登录所需的凭据行（含 email，用于构造限流键）。 */
+function loadLoginUser(
+  userId: string,
+): { id: string; email: string; password_hash: string } | null {
+  return (
+    sqliteGet<{ id: string; email: string; password_hash: string }>(
+      'SELECT id, email, password_hash FROM users WHERE id = ? LIMIT 1',
+      [userId],
+    ) ?? null
+  );
+}
+
+/**
+ * 挑战令牌失效的统一响应。
+ *
+ * `not_found` 与 `purpose_mismatch` 刻意**合并成同一条文案**：区分二者等于告诉
+ * 攻击者「这个令牌确实存在，只是用途不对」，而令牌是否存在的信息对他没有正当用途。
+ * 过期与次数耗尽则分开返回，因为它们是用户可据以行动的不同处境（等一会儿重试 vs
+ * 必须重新登录）。
+ */
+function sendLoginChallengeFailure(
+  reply: FastifyReply,
+  reason: LoginChallengeFailure,
+): FastifyReply {
+  if (reason === 'expired') {
+    return reply.status(410).send({
+      error: '验证已超时，请重新登录。',
+      code: 'login_challenge_expired',
+    });
+  }
+  if (reason === 'too_many_attempts') {
+    return reply.status(429).send({
+      error: '验证码错误次数过多，请重新登录。',
+      code: 'login_challenge_exhausted',
+    });
+  }
+  return reply.status(401).send({
+    error: '登录验证已失效，请重新登录。',
+    code: 'login_challenge_invalid',
+  });
+}
+
+/** 动态码校验失败的用户可读文案。 */
+function describeSecondFactorFailure(reason: VerifyTotpFailure): string {
+  if (reason === 'replayed') {
+    return '该验证码已被使用，请等待验证器刷新出下一个验证码。';
+  }
+  if (reason === 'not_enabled') {
+    return '当前账号未启用两步验证。';
+  }
+  return '验证码不正确。';
+}
+
+/**
+ * 让「明确不读请求体」的 POST 容忍空 JSON body。
+ *
+ * Fastify 内置解析器在 `Content-Type: application/json` 但没有 body 时直接抛
+ * `FST_ERR_CTP_EMPTY_JSON_BODY`（400）。而一个**本来就不读 body** 的端点不该因为
+ * 客户端多带一个头就失败——`POST /auth/2fa/setup` 就这么整条不可用过：Web 端
+ * `requestAuthJson` 当时无条件带 Content-Type，浏览器 `fetch` 的 `body: null`
+ * 等价于「不发送请求体」，于是必然 400，而错误又被全局错误处理器统一改写成
+ * 「请求参数无效。」，完全指不到真实原因（现场表现就是「点启用两步验证没反应」）。
+ *
+ * 客户端已改成「有 body 才带 Content-Type」，这里再加一层是因为：
+ * - 用户当前页面里可能还是旧 bundle，**刷新之前**也得能用；
+ * - 第三方客户端（curl / Postman / 脚本）同样会这么发。
+ *
+ * 实现用 `preParsing` 把 payload 替换成字面量 `"null"`：该路由不读 body，丢弃任何
+ * 传入内容无副作用，而 `null` 能让 JSON 解析器正常返回而不是抛错。
+ */
+const acceptEmptyJsonBody = async (): Promise<Readable> => Readable.from(['null']);
+
 async function authPlugin(app: FastifyInstance): Promise<void> {
   await app.register(jwtPlugin, {
     secret: JWT_SECRET,
@@ -280,6 +374,47 @@ async function authPlugin(app: FastifyInstance): Promise<void> {
     }
 
     // Successful login clears the failure counter for this key.
+    //
+    // ⚠ 这一步**只在完整登录成功时**执行（见下方三条出口）。若在「密码正确」
+    // 就清空，攻击者可以：输一次正确密码重置计数 → 试 5 次动态码 → 再输一次
+    // 密码重置 → 再试 5 次…… 从而无限爆破 6 位码（10^6 空间）。密码正确但
+    // 还没完成第二步时，既不清空也不记失败——它只是一次「尚未结束的登录」。
+    const twoFactor = getTwoFactorState(user.id);
+    const policy = resolveTwoFactorPolicy({
+      enabled: twoFactor?.enabled === true,
+      // 读不到状态时按「要求」处理（fail-closed），与 request-origin 同向。
+      requireForRemote: twoFactor?.requireForRemote !== false,
+      isLocal: isLocalRequest(request),
+    });
+
+    if (policy === 'verify-totp') {
+      const challenge = issueLoginChallenge(user.id, 'totp');
+      step.succeed(undefined, { userId: user.id, twoFactor: 'verify-totp' });
+      return reply.send({
+        twoFactorRequired: true,
+        challengeToken: challenge.token,
+        expiresInSeconds: challenge.expiresInSeconds,
+      });
+    }
+
+    if (policy === 'enforce-setup') {
+      // 未绑定 + 远程访问 + 策略开启。这里**不签发正式令牌**，只给一个仅能
+      // 调用绑定接口的短期令牌：否则「远程必须 2FA」就只是登录页上的一句提示，
+      // 直接调 API 即可绕过。
+      //
+      // 已知且接受的语义：知道密码的人此刻可以绑定**他自己的**验证器并完成登录。
+      // 这不是新增的暴露面——账号从未绑定过 2FA 时，密码本来就是唯一防线，
+      // 攻击者直接登录即可接管；强制绑定只是让这次接管留下一个可被原用户察觉的
+      // 痕迹（下次登录时验证器不是他自己的那个）。
+      const challenge = issueLoginChallenge(user.id, 'totp_setup');
+      step.succeed(undefined, { userId: user.id, twoFactor: 'enforce-setup' });
+      return reply.send({
+        twoFactorSetupRequired: true,
+        setupToken: challenge.token,
+        expiresInSeconds: challenge.expiresInSeconds,
+      });
+    }
+
     loginRateLimiter.recordSuccess(rateLimitKey);
 
     const issueTokenStep = child('issue-tokens', undefined, { userId: user.id });
@@ -289,6 +424,360 @@ async function authPlugin(app: FastifyInstance): Promise<void> {
 
     return reply.send(tokenPair);
   });
+
+  /**
+   * 登录第二步：动态码或恢复码换取正式令牌。
+   *
+   * 失败**同时**计入两个计数器：挑战令牌自身的 attempts（单条令牌最多 5 次）与
+   * `(账号+IP)` 限流桶（跨令牌）。只做前者不够——攻击者只要知道密码，就能反复
+   * 走第一步换新令牌，把「每条 5 次」变成无限次。
+   */
+  app.post('/auth/login/totp', async (request: FastifyRequest, reply: FastifyReply) => {
+    const { step } = startRequestWorkflow(request, 'auth.login.totp');
+    const body = z
+      .object({
+        challengeToken: z.string().min(1),
+        code: z.string().min(1).max(64),
+        useRecoveryCode: z.boolean().optional(),
+      })
+      .safeParse(request.body);
+    if (!body.success) {
+      step.fail('invalid input');
+      return reply.status(400).send({ error: '请求参数无效。', issues: body.error.issues });
+    }
+
+    const challenge = findLoginChallenge(body.data.challengeToken, 'totp');
+    if (!challenge.ok) {
+      step.fail(challenge.reason);
+      return sendLoginChallengeFailure(reply, challenge.reason);
+    }
+
+    const user = loadLoginUser(challenge.userId);
+    if (!user) {
+      consumeLoginChallenge(challenge.id);
+      step.fail('user not found');
+      return reply.status(401).send({ error: '登录验证已失效，请重新登录。' });
+    }
+
+    const rateLimitKey = buildLoginRateLimitKey(user.email, request.ip);
+    const limit = loginRateLimiter.check(rateLimitKey);
+    if (!limit.allowed) {
+      step.fail('rate limited');
+      return reply.status(429).header('retry-after', String(limit.retryAfterSeconds)).send({
+        error: '登录尝试过于频繁，请稍后再试。',
+        retryAfterSeconds: limit.retryAfterSeconds,
+      });
+    }
+
+    let verified: { ok: true } | { ok: false; reason: VerifyTotpFailure };
+    if (body.data.useRecoveryCode === true) {
+      verified = consumeRecoveryCode(user.id, body.data.code)
+        ? { ok: true }
+        : { ok: false, reason: 'invalid_code' };
+    } else {
+      verified = verifyTotpForLogin(user.id, body.data.code);
+    }
+
+    if (!verified.ok) {
+      const failure = recordLoginChallengeFailure(challenge.id);
+      loginRateLimiter.recordFailure(rateLimitKey);
+      step.fail(verified.reason);
+      return reply.status(401).send({
+        error: describeSecondFactorFailure(verified.reason),
+        code: verified.reason,
+        remainingAttempts: failure.remaining,
+      });
+    }
+
+    consumeLoginChallenge(challenge.id);
+    loginRateLimiter.recordSuccess(rateLimitKey);
+    const tokenPair = issueTokenPair(app, user);
+    step.succeed(undefined, { userId: user.id });
+    return reply.send(tokenPair);
+  });
+
+  /**
+   * 强制绑定的第一步：用 `setupToken` 换取二维码。
+   *
+   * 这条路存在的唯一理由是「远程访问 + 策略要求 + 尚未绑定」——此时用户还没有
+   * 任何登录态，不能走需要 JWT 的 `/auth/2fa/setup`，但又必须能完成绑定才能登录。
+   *
+   * **已知边界（有意不处理）**：本端点每次都会重新生成密钥并渲染二维码（CPU 开销
+   * 在毫秒级），且不计入挑战令牌的 attempts——计了会让「扫码失败重来」的正常用户
+   * 被锁。要走到这里必须先通过密码校验（受 `loginRateLimiter` 约束）并持有一条
+   * 5 分钟有效的 `setupToken`，因此滥用面被前一道门限得很窄；真要做到「单令牌
+   * begin 次数上限」需要给 `login_challenges` 加一列计数，收益不及复杂度。
+   */
+  app.post('/auth/login/totp-setup/begin', async (request: FastifyRequest, reply: FastifyReply) => {
+    const { step } = startRequestWorkflow(request, 'auth.login.totp-setup.begin');
+    const body = z.object({ setupToken: z.string().min(1) }).safeParse(request.body);
+    if (!body.success) {
+      step.fail('invalid input');
+      return reply.status(400).send({ error: '请求参数无效。', issues: body.error.issues });
+    }
+
+    const challenge = findLoginChallenge(body.data.setupToken, 'totp_setup');
+    if (!challenge.ok) {
+      step.fail(challenge.reason);
+      return sendLoginChallengeFailure(reply, challenge.reason);
+    }
+
+    const bundle = await beginTotpSetup(challenge.userId);
+    if (!bundle) {
+      consumeLoginChallenge(challenge.id);
+      step.fail('user not found');
+      return reply.status(401).send({ error: '登录验证已失效，请重新登录。' });
+    }
+
+    step.succeed(undefined, { userId: challenge.userId });
+    return reply.send(bundle);
+  });
+
+  /** 强制绑定的第二步：提交动态码完成绑定，并直接登录（返回恢复码）。 */
+  app.post(
+    '/auth/login/totp-setup/confirm',
+    async (request: FastifyRequest, reply: FastifyReply) => {
+      const { step } = startRequestWorkflow(request, 'auth.login.totp-setup.confirm');
+      const body = z
+        .object({ setupToken: z.string().min(1), code: z.string().min(1).max(16) })
+        .safeParse(request.body);
+      if (!body.success) {
+        step.fail('invalid input');
+        return reply.status(400).send({ error: '请求参数无效。', issues: body.error.issues });
+      }
+
+      const challenge = findLoginChallenge(body.data.setupToken, 'totp_setup');
+      if (!challenge.ok) {
+        step.fail(challenge.reason);
+        return sendLoginChallengeFailure(reply, challenge.reason);
+      }
+
+      const user = loadLoginUser(challenge.userId);
+      if (!user) {
+        consumeLoginChallenge(challenge.id);
+        step.fail('user not found');
+        return reply.status(401).send({ error: '登录验证已失效，请重新登录。' });
+      }
+
+      const rateLimitKey = buildLoginRateLimitKey(user.email, request.ip);
+      const limit = loginRateLimiter.check(rateLimitKey);
+      if (!limit.allowed) {
+        step.fail('rate limited');
+        return reply.status(429).header('retry-after', String(limit.retryAfterSeconds)).send({
+          error: '登录尝试过于频繁，请稍后再试。',
+          retryAfterSeconds: limit.retryAfterSeconds,
+        });
+      }
+
+      const result = confirmTotpSetup(user.id, body.data.code);
+      if (!result.ok) {
+        const failure = recordLoginChallengeFailure(challenge.id);
+        loginRateLimiter.recordFailure(rateLimitKey);
+        step.fail(result.reason);
+        return reply.status(400).send({
+          error:
+            result.reason === 'invalid_code' ? '验证码不正确。' : '绑定状态已变化，请重新登录。',
+          code: result.reason,
+          remainingAttempts: failure.remaining,
+        });
+      }
+
+      consumeLoginChallenge(challenge.id);
+      loginRateLimiter.recordSuccess(rateLimitKey);
+      const tokenPair = issueTokenPair(app, user);
+      step.succeed(undefined, { userId: user.id });
+      return reply.send({ ...tokenPair, recoveryCodes: result.recoveryCodes });
+    },
+  );
+
+  /** 读取当前账号的两步验证状态（设置页用）。 */
+  app.get(
+    '/auth/2fa/status',
+    { onRequest: [requireAuth] },
+    async (request: FastifyRequest, reply: FastifyReply) => {
+      const payload = request.user as JwtPayload;
+      const state = getTwoFactorState(payload.sub);
+      if (!state) {
+        return reply.status(404).send({ error: '账号不存在。' });
+      }
+      // `isLocal` 一并下发：设置页据此提示「当前是本机访问，远程访问会被要求绑定」，
+      // 而不是让用户自己猜为什么远程登录多了一步。
+      return reply.send({ ...state, isLocal: isLocalRequest(request) });
+    },
+  );
+
+  /** 开始绑定：生成新密钥并返回二维码（需已登录，且**不读任何请求体**）。 */
+  app.post(
+    '/auth/2fa/setup',
+    { onRequest: [requireAuth], preParsing: acceptEmptyJsonBody },
+    async (request: FastifyRequest, reply: FastifyReply) => {
+      const payload = request.user as JwtPayload;
+      const bundle = await beginTotpSetup(payload.sub);
+      if (!bundle) {
+        return reply.status(404).send({ error: '账号不存在。' });
+      }
+      return reply.send(bundle);
+    },
+  );
+
+  /** 确认绑定：提交动态码，成功后返回一次性恢复码。 */
+  app.post(
+    '/auth/2fa/enable',
+    { onRequest: [requireAuth] },
+    async (request: FastifyRequest, reply: FastifyReply) => {
+      const payload = request.user as JwtPayload;
+      const body = z.object({ code: z.string().min(1).max(16) }).safeParse(request.body);
+      if (!body.success) {
+        return reply.status(400).send({ error: '请求参数无效。', issues: body.error.issues });
+      }
+
+      const result = confirmTotpSetup(payload.sub, body.data.code);
+      if (!result.ok) {
+        const status = result.reason === 'invalid_code' || result.reason === 'replayed' ? 400 : 409;
+        return reply.status(status).send({
+          error:
+            result.reason === 'invalid_code'
+              ? '验证码不正确。'
+              : result.reason === 'replayed'
+                ? '该验证码已被使用，请等待下一个验证码。'
+                : '当前没有待确认的绑定，请重新获取二维码。',
+          code: result.reason,
+        });
+      }
+
+      return reply.send({ ok: true, recoveryCodes: result.recoveryCodes });
+    },
+  );
+
+  /**
+   * 关闭两步验证。
+   *
+   * 需要密码；若已启用且**非本机**请求，还要一个第二因子（动态码或恢复码）。
+   * 本机请求只验密码是刻意保留的逃生口：它与 `/auth/desktop-default` 的
+   * 「本机进程已认证」语义一致，也是用户同时丢失验证器与恢复码时唯一的自助出路
+   * （物理接触本机本来就是最高权限，不该被一个自己忘了的验证器锁死）。
+   */
+  app.post(
+    '/auth/2fa/disable',
+    { onRequest: [requireAuth] },
+    async (request: FastifyRequest, reply: FastifyReply) => {
+      const payload = request.user as JwtPayload;
+      const body = z
+        .object({ password: z.string().min(1), code: z.string().max(64).optional() })
+        .safeParse(request.body);
+      if (!body.success) {
+        return reply.status(400).send({ error: '请求参数无效。', issues: body.error.issues });
+      }
+
+      const user = loadLoginUser(payload.sub);
+      if (!user) {
+        return reply.status(404).send({ error: '账号不存在。' });
+      }
+
+      const rateLimitKey = buildLoginRateLimitKey(user.email, request.ip);
+      const limit = loginRateLimiter.check(rateLimitKey);
+      if (!limit.allowed) {
+        return reply
+          .status(429)
+          .header('retry-after', String(limit.retryAfterSeconds))
+          .send({
+            error: `尝试过于频繁，请在 ${limit.retryAfterSeconds} 秒后重试。`,
+            retryAfterSeconds: limit.retryAfterSeconds,
+          });
+      }
+
+      if (!verifyPassword(body.data.password, user.password_hash).valid) {
+        loginRateLimiter.recordFailure(rateLimitKey);
+        return reply.status(400).send({ error: '当前密码不正确。' });
+      }
+
+      const state = getTwoFactorState(user.id);
+      if (!state) {
+        return reply.status(404).send({ error: '账号不存在。' });
+      }
+
+      if (state.enabled && !isLocalRequest(request)) {
+        const code = body.data.code?.trim() ?? '';
+        if (code.length === 0) {
+          return reply.status(400).send({
+            error: '关闭两步验证需要输入动态验证码或恢复码。',
+            code: 'second_factor_required',
+          });
+        }
+        const secondFactorOk =
+          verifyTotpForLogin(user.id, code).ok || consumeRecoveryCode(user.id, code);
+        if (!secondFactorOk) {
+          loginRateLimiter.recordFailure(rateLimitKey);
+          return reply.status(400).send({ error: '验证码不正确。', code: 'invalid_code' });
+        }
+      }
+
+      disableTotp(user.id);
+      // 在途的挑战令牌必须一起作废：否则一条在关闭前签发的 `totp` 令牌还能
+      // 换出正式登录态，而账号此刻已经没有第二因子了。
+      revokeLoginChallengesForUser(user.id);
+      loginRateLimiter.recordSuccess(rateLimitKey);
+      return reply.send({ ok: true });
+    },
+  );
+
+  /** 重新生成恢复码（旧的立即作废）。需密码：恢复码是 2FA 的旁路凭据。 */
+  app.post(
+    '/auth/2fa/recovery-codes',
+    { onRequest: [requireAuth] },
+    async (request: FastifyRequest, reply: FastifyReply) => {
+      const payload = request.user as JwtPayload;
+      const body = z.object({ password: z.string().min(1) }).safeParse(request.body);
+      if (!body.success) {
+        return reply.status(400).send({ error: '请求参数无效。', issues: body.error.issues });
+      }
+
+      const user = loadLoginUser(payload.sub);
+      if (!user) {
+        return reply.status(404).send({ error: '账号不存在。' });
+      }
+
+      const rateLimitKey = buildLoginRateLimitKey(user.email, request.ip);
+      const limit = loginRateLimiter.check(rateLimitKey);
+      if (!limit.allowed) {
+        return reply
+          .status(429)
+          .header('retry-after', String(limit.retryAfterSeconds))
+          .send({
+            error: `尝试过于频繁，请在 ${limit.retryAfterSeconds} 秒后重试。`,
+            retryAfterSeconds: limit.retryAfterSeconds,
+          });
+      }
+
+      if (!verifyPassword(body.data.password, user.password_hash).valid) {
+        loginRateLimiter.recordFailure(rateLimitKey);
+        return reply.status(400).send({ error: '当前密码不正确。' });
+      }
+
+      const recoveryCodes = regenerateRecoveryCodes(user.id);
+      if (!recoveryCodes) {
+        return reply.status(409).send({ error: '两步验证尚未启用。' });
+      }
+
+      loginRateLimiter.recordSuccess(rateLimitKey);
+      return reply.send({ ok: true, recoveryCodes });
+    },
+  );
+
+  /** 设置「远程访问是否强制两步验证」。 */
+  app.patch(
+    '/auth/2fa/remote-policy',
+    { onRequest: [requireAuth] },
+    async (request: FastifyRequest, reply: FastifyReply) => {
+      const payload = request.user as JwtPayload;
+      const body = z.object({ requireForRemote: z.boolean() }).safeParse(request.body);
+      if (!body.success) {
+        return reply.status(400).send({ error: '请求参数无效。', issues: body.error.issues });
+      }
+      setRemoteRequirement(payload.sub, body.data.requireForRemote);
+      return reply.send({ ok: true, requireForRemote: body.data.requireForRemote });
+    },
+  );
 
   app.post('/auth/desktop-default', async (request: FastifyRequest, reply: FastifyReply) => {
     if (!hasValidDesktopAuthToken(request)) {
