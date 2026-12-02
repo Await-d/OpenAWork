@@ -38,6 +38,7 @@
 import { sqliteAll } from '../infra/db.js';
 import { stopAllInFlightStreamRequestsForSession } from '../routes/stream-cancellation.js';
 import { logGatewayWarn } from '../infra/gateway-logger.js';
+import { markChildCancelledByStop } from './session-stop-state.js';
 
 export type CancelDescendantReason = 'parent_aborted' | 'ancestor_aborted' | 'user_aborted';
 
@@ -48,6 +49,15 @@ export interface CancelDescendantSessionStreamsResult {
   visitedDescendantSessionIds: string[];
   /** True iff the overall budget was exhausted before all descendants ran. */
   timedOut: boolean;
+  /**
+   * Descendants the cascade could not stop before the budget ran out.
+   *
+   * They are marked via `markChildCancelledByStop` so that when they finish on
+   * their own the delivery is downgraded to `cancelled` and never wakes the
+   * (already stopped) parent — otherwise a child that outlives the stop budget
+   * reports a normal completion into a conversation the user has walked away from.
+   */
+  unprocessedDescendantSessionIds: string[];
   /** Wall clock time spent in the cascade, milliseconds. */
   durationMs: number;
   /** Diagnostic reason tag forwarded by the caller. */
@@ -103,11 +113,15 @@ export async function cancelDescendantSessionStreams(
 
   let cancelledStreamCount = 0;
   let timedOut = false;
+  const unprocessedDescendantSessionIds: string[] = [];
 
-  for (const descendantId of descendants) {
+  for (let index = 0; index < descendants.length; index += 1) {
+    const descendantId = descendants[index];
+    if (descendantId === undefined) continue;
     const elapsed = now() - start;
     if (elapsed >= timeoutMs) {
       timedOut = true;
+      unprocessedDescendantSessionIds.push(...descendants.slice(index));
       break;
     }
     const remaining = timeoutMs - elapsed;
@@ -125,15 +139,24 @@ export async function cancelDescendantSessionStreams(
     );
     if (stopped === TIMEOUT_SENTINEL) {
       timedOut = true;
+      unprocessedDescendantSessionIds.push(...descendants.slice(index));
       break;
     }
     cancelledStreamCount += stopped;
+  }
+
+  // 超时后仍未停下的子会话：标记为「父会话停止时已取消」。
+  // 它们之后自己跑完时，投递会降级为 cancelled 且不唤醒父会话——
+  // 否则用户已停止的对话会被一个超出停止预算的子代理重新拉起。
+  for (const childSessionId of unprocessedDescendantSessionIds) {
+    markChildCancelledByStop({ childSessionId, userId: input.userId });
   }
 
   return {
     cancelledStreamCount,
     visitedDescendantSessionIds: descendants,
     timedOut,
+    unprocessedDescendantSessionIds,
     durationMs: now() - start,
     reason,
   };

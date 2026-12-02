@@ -73,6 +73,36 @@ describe('assistant event message', () => {
     expect(summary).not.toContain('恢复策略：');
   });
 
+  // 不变量：用户轮不得被镜像成 `role='assistant'` 消息。
+  //
+  // 网关会把「可展示的 run event」镜像成一条 assistant 消息（`session-run-events.ts`
+  // 的 `mirrorDisplayableRunEventAsMessage`）。一旦 `user_message` 走到那里，历史里就
+  // 会多出一条「助手重复了用户刚说的话」——而真正的用户消息已经在 `message_v2` 里
+  // 有一份，刷新后两条并存、且删不掉。此前它只是靠「没有对应分支」偶然为 null，
+  // 这里用断言把显式分支锁住。
+  it('never mirrors a user_message run event as an assistant message', () => {
+    const content = buildAssistantEventMessageContent({
+      type: 'user_message',
+      messageId: 'msg-user-1',
+      text: '顺便把这个也改掉',
+    });
+
+    expect(content).toBeNull();
+  });
+
+  it('keeps mirroring null for permission interactions', () => {
+    expect(
+      buildAssistantEventMessageContent({
+        type: 'permission_asked',
+        requestId: 'req-perm-1',
+        toolName: 'bash',
+        scope: 'bash: ls -la',
+        reason: '需要批准',
+        riskLevel: 'low',
+      }),
+    ).toBeNull();
+  });
+
   it('does not invent a replacement strategy label for intermediate compaction passes', () => {
     const summary = readPayloadSummary({
       type: 'compaction',

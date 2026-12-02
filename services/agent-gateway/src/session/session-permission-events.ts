@@ -16,6 +16,8 @@ interface PermissionRequestEventRow {
   reason: string;
   risk_level: PermissionRiskLevel;
   preview_action: string | null;
+  /** 待执行内容原文（仅 `run_code` 填）；旧库 / 旧行可能为 null。 */
+  code_preview: string | null;
   always_json: string | null;
   status: PermissionRequestStatus | 'consumed';
   decision: PermissionDecision | null;
@@ -29,6 +31,8 @@ export function createPermissionAskedEvent(input: {
   alwaysGroups?: PermissionAlwaysGroup[];
   occurredAt?: number;
   previewAction?: string;
+  /** 待执行内容的原文预览（仅 `run_code` / PTC）：弹窗据此渲染代码块。 */
+  codePreview?: string;
   reason: string;
   requestId: string;
   riskLevel: PermissionRiskLevel;
@@ -84,6 +88,8 @@ export function createPermissionInteractionRecord(input: {
   riskLevel: PermissionRiskLevel;
   scope: string;
   previewAction?: string;
+  /** 待执行内容的原文预览（仅 `run_code` / PTC）。 */
+  codePreview?: string;
 }): InteractionRecord {
   return {
     interactionId: input.interactionId,
@@ -97,6 +103,7 @@ export function createPermissionInteractionRecord(input: {
       reason: input.reason,
       riskLevel: input.riskLevel,
       ...(input.previewAction ? { previewAction: input.previewAction } : {}),
+      ...(input.codePreview ? { codePreview: input.codePreview } : {}),
     },
     ...(input.feedback ? { feedback: input.feedback } : {}),
     ...(input.decision ? { decision: input.decision } : {}),
@@ -106,7 +113,7 @@ export function createPermissionInteractionRecord(input: {
 
 export function listSessionPermissionRunEvents(sessionId: string): RunEvent[] {
   const rows = sqliteAll<PermissionRequestEventRow>(
-    `SELECT id, session_id, tool_name, scope, reason, risk_level, preview_action, always_json, status, decision, created_at, updated_at
+    `SELECT id, session_id, tool_name, scope, reason, risk_level, preview_action, code_preview, always_json, status, decision, created_at, updated_at
      FROM permission_requests
      WHERE session_id = ?
      ORDER BY created_at ASC`,
@@ -126,6 +133,7 @@ export function listSessionPermissionRunEvents(sessionId: string): RunEvent[] {
         reason: row.reason,
         riskLevel: row.risk_level,
         previewAction: row.preview_action ?? undefined,
+        ...(row.code_preview ? { codePreview: row.code_preview } : {}),
         ...(alwaysPatterns.length > 0 ? { always: alwaysPatterns } : {}),
         ...(alwaysGroups.length > 0 ? { alwaysGroups } : {}),
         occurredAt: normalizeTimestamp(row.created_at),

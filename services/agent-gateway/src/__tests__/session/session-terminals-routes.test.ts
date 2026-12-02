@@ -691,3 +691,107 @@ describe('GET /terminals/shell-profiles', () => {
     );
   });
 });
+
+/**
+ * 「关闭」在服务端必须自己判断该走哪条路。
+ *
+ * 前端按**本地快照**的状态分流（活终端 `/close`、已结束 `DELETE`），而本地快照可能
+ * 比网关落后一拍 —— 进程恰好在用户点关闭之前自己退出时，前端仍会发 `/close`。
+ * 旧实现在那种情况下让 `closePersistentTerminal` 命中「进程已关闭」的早退分支，
+ * 行保持 `exited`；而前端的可见集合刻意保留已结束终端（供原地重启），于是下一轮
+ * reload 又把它渲染回来 —— 现场就是「点了关闭，终端又回来了」。
+ *
+ * 因此 close 路由对**已终态**的行直接删记录。这里锁住两条分流，并确认活终端的
+ * 行为没有被顺手改掉（仍走 kill/close，不删记录）。
+ */
+describe('POST /sessions/:sessionId/terminals/:terminalId/close', () => {
+  it('已终态的行直接删记录（关闭 = 丢弃，而不是把行留在保留集合里）', async () => {
+    const record = registry.registerTerminal({
+      sessionId: SESSION_ID,
+      userId: USER_ID,
+      toolName: 'quick_terminal',
+      kind: 'foreground',
+      command: '(交互终端)',
+      cwd: '/tmp',
+      initialStatus: 'exited',
+      metadata: { persistent: true, source: 'user' },
+    });
+    expect(registry.getTerminal(record.terminalId, USER_ID)).not.toBeNull();
+
+    const app = await buildApp();
+    const res = await app.inject({
+      method: 'POST',
+      url: `/sessions/${SESSION_ID}/terminals/${record.terminalId}/close`,
+      headers: { authorization: bearer(app) },
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toMatchObject({ ok: true, discarded: true });
+    // 关键断言：行真的没了。留着它下一轮 `GET /terminals` 会把它重新渲染出来。
+    expect(registry.getTerminal(record.terminalId, USER_ID)).toBeNull();
+    await app.close();
+  });
+
+  it('stale（网关重启遗留）同样按已终态处理', async () => {
+    const record = registry.registerTerminal({
+      sessionId: SESSION_ID,
+      userId: USER_ID,
+      toolName: 'quick_terminal',
+      kind: 'foreground',
+      command: '(交互终端)',
+      cwd: '/tmp',
+      initialStatus: 'stale',
+      metadata: { persistent: true, source: 'user' },
+    });
+
+    const app = await buildApp();
+    const res = await app.inject({
+      method: 'POST',
+      url: `/sessions/${SESSION_ID}/terminals/${record.terminalId}/close`,
+      headers: { authorization: bearer(app) },
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toMatchObject({ discarded: true });
+    expect(registry.getTerminal(record.terminalId, USER_ID)).toBeNull();
+    await app.close();
+  });
+
+  it('活终端仍走 kill 路径，行保留（终态由退出回调落库）', async () => {
+    const record = registry.registerTerminal({
+      sessionId: SESSION_ID,
+      userId: USER_ID,
+      toolName: 'bash',
+      kind: 'foreground',
+      command: 'sleep 5',
+      cwd: '/tmp',
+    });
+
+    const app = await buildApp();
+    const res = await app.inject({
+      method: 'POST',
+      url: `/sessions/${SESSION_ID}/terminals/${record.terminalId}/close`,
+      headers: { authorization: bearer(app) },
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toMatchObject({ ok: true, discarded: false });
+    // 行必须还在：活终端的收尾要靠退出回调写 `killed`，这里删掉会丢终态。
+    const row = registry.getTerminal(record.terminalId, USER_ID);
+    expect(row).not.toBeNull();
+    expect(row?.status).not.toBe('exited');
+    await app.close();
+  });
+
+  it('不存在的终端返回 404（不误删别的会话的行）', async () => {
+    const app = await buildApp();
+    const res = await app.inject({
+      method: 'POST',
+      url: `/sessions/${SESSION_ID}/terminals/term-does-not-exist/close`,
+      headers: { authorization: bearer(app) },
+    });
+    expect(res.statusCode).toBe(404);
+    expect(res.json()).toMatchObject({ error: 'terminal_not_found' });
+    await app.close();
+  });
+});

@@ -17,8 +17,29 @@
 
 export type SessionStateStatusValue = 'idle' | 'running' | 'paused';
 
+/**
+ * 最近一轮的终态结果（`sessions.last_turn_status` 的取值域）。
+ *
+ * 类型放在这个叶子模块里而不是 `session-runtime-state.ts`：后者需要 import 本模块
+ * 的广播函数，反向再 import 类型就成环。`session-runtime-state.ts` 仍对外导出同名
+ * 类型（re-export），既有调用方不受影响。
+ */
+export type SessionTurnOutcomeValue = 'completed' | 'cancelled' | 'error';
+
 export interface SessionStateChangedEvent {
   sessionId: string;
+  /**
+   * 广播这一拍该会话的 `last_turn_status`。
+   *
+   * **为什么必须随帧下发**：客户端列表的失败标识判据是
+   * 「`state_status === 'idle'` 且 `last_turn_status === 'error'`」。只推
+   * `stateStatus` 时，用户重试一轮成功、收尾回落 `idle` 的那一刻，客户端本地那份
+   * `last_turn_status` 仍是上一次的 `error` —— 红点会**闪回来**，直到下一次
+   * `GET /sessions` 快照（15s 级）才被纠正。把这一列并进同一帧，收尾即同步。
+   *
+   * `null` 表示「没有终态结果」（新建会话 / 正在跑 / 等待审批）。
+   */
+  lastTurnStatus: SessionTurnOutcomeValue | null;
   /** 变化后的状态（**不是**旧值）。 */
   stateStatus: SessionStateStatusValue;
   timestamp: number;

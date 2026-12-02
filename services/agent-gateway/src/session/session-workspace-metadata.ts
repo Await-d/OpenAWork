@@ -174,6 +174,16 @@ const sessionMetadataPatchSchema = z
       .enum(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
       .optional(),
     /**
+     * 会话级「PTC 模式」开关（顶栏切换）。`true` = 本会话不给模型 `run_code`。
+     *
+     * 语义方向刻意选「存禁用」而不是「存启用」：键缺席即保持历史行为（可用），
+     * 存量会话与旧客户端不需要任何迁移。
+     *
+     * 写入侧必须**显式写布尔值**（包括 `false`）——PATCH 是增量合并语义，
+     * 省略该键只会保留上一次的 `true`，「重新打开」就表达不出来。
+     */
+    runCodeDisabled: z.boolean().optional(),
+    /**
      * SSH 远程工作区：绑定的 SSH 连接 id。存在该字段时，`workingDirectory`
      * 被解释为「远端主机上的绝对路径」，本地 workspace roots 校验不适用
      * （参见 normalizePersistedSessionMetadata 的 SSH 分支）。

@@ -405,6 +405,19 @@ export function isGatewayToolEnabledForSessionMetadata(
     return false;
   }
 
+  // 会话级「PTC 模式」开关（顶栏切换）：关掉后 `run_code` 从本会话工具面移除。
+  //
+  // 与全局 `OPENAWORK_DISABLE_RUN_CODE` 是**或**关系——会话开关只能关，不能反向
+  // 打开被部署策略禁掉的能力（那会变成绕过部署策略的后门）。
+  //
+  // 这是**工具面**控制，与 `dialogueMode` 同类，不是授权控制：`run_code` 的权限
+  // 类别是 `custom`（默认 ask），审批阶梯才是真正的闸门。生效时机也同 `dialogueMode`
+  // ——工具面在每次流开始时按 `sessionContext.metadataJson` 构建，所以切换在**下一轮**
+  // 对话生效，不会打断已经跑起来的回合。
+  if (toolName === 'run_code' && metadata['runCodeDisabled'] === true) {
+    return false;
+  }
+
   if (
     (toolName === SKILL_MANAGE_TOOL_NAME || toolName === MCP_MANAGE_SERVERS_TOOL_NAME) &&
     isChannelManagedSession(metadata)

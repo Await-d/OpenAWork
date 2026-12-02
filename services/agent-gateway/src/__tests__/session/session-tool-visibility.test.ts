@@ -897,3 +897,37 @@ describe('渠道成员权限的轮次级作用域', () => {
     ).toBe(true);
   });
 });
+
+/**
+ * 会话级「PTC 模式」开关（顶栏切换）。
+ *
+ * 语义方向是**存禁用**：键缺席 = 历史行为（可用）。因此这里刻意把「缺席」「false」
+ * 「true」三种状态都钉住——把缺席当成禁用会让所有存量会话突然失去该工具。
+ */
+describe('run_code 会话级开关', () => {
+  it('runCodeDisabled=true 时不可见', () => {
+    expect(isGatewayToolEnabledForSessionMetadata('run_code', { runCodeDisabled: true })).toBe(
+      false,
+    );
+  });
+
+  it('键缺席与显式 false 都保持可见', () => {
+    expect(isGatewayToolEnabledForSessionMetadata('run_code', {})).toBe(true);
+    expect(isGatewayToolEnabledForSessionMetadata('run_code', { runCodeDisabled: false })).toBe(
+      true,
+    );
+  });
+
+  it('非布尔脏值不生效（不会被当成 true）', () => {
+    expect(isGatewayToolEnabledForSessionMetadata('run_code', { runCodeDisabled: 'true' })).toBe(
+      true,
+    );
+  });
+
+  it('只影响 run_code，同会话其它工具不受牵连', () => {
+    const metadata = { runCodeDisabled: true };
+    expect(isGatewayToolEnabledForSessionMetadata('bash', metadata)).toBe(true);
+    expect(isGatewayToolEnabledForSessionMetadata('write', metadata)).toBe(true);
+    expect(isGatewayToolEnabledForSessionMetadata('read', metadata)).toBe(true);
+  });
+});

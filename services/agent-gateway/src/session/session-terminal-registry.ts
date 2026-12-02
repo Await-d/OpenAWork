@@ -35,7 +35,7 @@ import type {
   StreamTerminalOutputChunk,
   StreamTerminalStartedChunk,
 } from '@openAwork/shared';
-import { sqliteAll, sqliteGet, sqliteRun } from '../infra/db.js';
+import { isDbClosed, sqliteAll, sqliteGet, sqliteRun } from '../infra/db.js';
 import { publishSessionRunEvent } from './session-run-events.js';
 import { logGatewayWarn } from '../infra/gateway-logger.js';
 
@@ -78,7 +78,7 @@ const TERMINAL_LIST_COLUMNS = `
   command, description, name, cwd, pid, status, exit_code,
   started_at_ms, ended_at_ms, last_activity_ms, output_bytes_total,
   substr(output_tail, -${TERMINAL_LIST_TAIL_CHARS}) AS output_tail,
-  output_path, metadata_json
+  output_path, metadata_json, pinned_at_ms
 `;
 
 /**
@@ -360,6 +360,7 @@ interface SessionTerminalRow {
   output_tail: string;
   output_path: string | null;
   metadata_json: string;
+  pinned_at_ms: number | null;
 }
 
 function rowToRecord(row: SessionTerminalRow): SessionTerminalRecord {
@@ -389,6 +390,7 @@ function rowToRecord(row: SessionTerminalRow): SessionTerminalRecord {
     outputBytesTotal: row.output_bytes_total,
     outputTail: row.output_tail,
     ...(row.output_path ? { outputPath: row.output_path } : {}),
+    ...(row.pinned_at_ms !== null ? { pinned: true, pinnedAtMs: row.pinned_at_ms } : {}),
     metadata,
   };
 }
@@ -785,6 +787,15 @@ export function markTerminalExited(input: MarkTerminalExitedInput): void {
   // No output can follow an exit, so drop the low-latency subscribers here
   // rather than waiting for their own teardown to run.
   clearImmediateOutputListeners(input.terminalId);
+
+  // 关闭流程中晚到的终态：`onClose` 的 terminals 步骤只发信号，真正的 onExit 回调要等
+  // 进程退出（SIGKILL 兜底还有 500ms），那时 `closeDb()` 早已执行——落库必然抛
+  // `Cannot use a closed database`，而这条路径在 pipe / bun-pty 后端是**事件监听里抛**，
+  // 会变成 uncaughtException（`OPENAWORK_EXIT_ON_UNCAUGHT=1` 时干净停服直接变退出码 1）。
+  // 内存态照常收尾（回放缓冲、监听器），只跳过落库与事件广播；行里的 `running` 由下次
+  // 启动的 `reconcileStaleRunningTerminalsAtBoot` 收敛。
+  const persistent = !isDbClosed();
+
   let finalTail: string | undefined;
   let finalBytes: number | undefined;
   if (input.finalSnapshot !== undefined) {
@@ -797,28 +808,30 @@ export function markTerminalExited(input: MarkTerminalExitedInput): void {
     finalTail = byteChunkText(state.tail);
   }
 
-  sqliteRun(
-    `UPDATE session_terminals
-       SET status = ?, exit_code = ?, ended_at_ms = ?, last_activity_ms = ?,
-           output_path = COALESCE(?, output_path),
-           output_tail = COALESCE(?, output_tail),
-           output_bytes_total = CASE
-             WHEN ? IS NULL THEN output_bytes_total
-             ELSE MAX(output_bytes_total, ?)
-           END
-     WHERE terminal_id = ?`,
-    [
-      input.status,
-      input.exitCode ?? null,
-      now,
-      now,
-      input.outputPath ?? null,
-      finalTail ?? null,
-      finalBytes ?? null,
-      finalBytes ?? null,
-      input.terminalId,
-    ],
-  );
+  if (persistent) {
+    sqliteRun(
+      `UPDATE session_terminals
+         SET status = ?, exit_code = ?, ended_at_ms = ?, last_activity_ms = ?,
+             output_path = COALESCE(?, output_path),
+             output_tail = COALESCE(?, output_tail),
+             output_bytes_total = CASE
+               WHEN ? IS NULL THEN output_bytes_total
+               ELSE MAX(output_bytes_total, ?)
+             END
+       WHERE terminal_id = ?`,
+      [
+        input.status,
+        input.exitCode ?? null,
+        now,
+        now,
+        input.outputPath ?? null,
+        finalTail ?? null,
+        finalBytes ?? null,
+        finalBytes ?? null,
+        input.terminalId,
+      ],
+    );
+  }
 
   if (state) {
     state.closed = true;
@@ -835,6 +848,8 @@ export function markTerminalExited(input: MarkTerminalExitedInput): void {
     // appendTerminalOutput from spawnAndCollect drains as a no-op.
     setImmediate(() => liveTerminals.delete(input.terminalId));
   }
+
+  if (!persistent) return;
 
   const row = sqliteGet<{ session_id: string; client_request_id: string | null }>(
     'SELECT session_id, client_request_id FROM session_terminals WHERE terminal_id = ?',
@@ -876,9 +891,16 @@ export function listSessionTerminals(input: ListSessionTerminalsInput): SessionT
   // "Active" terminals include `running` (foreground/background bash
   // still streaming output) and `tmux-spawned` (live tmux sessions we
   // don't own a pid for but which exist outside our process).
+  //
+  // **固定项必须在这里置顶，不能只靠前端排序**：本接口有取数上限（`limit`，
+  // 前端固定传 50），只在前端排会让一个「很老但被固定」的终端被挤出这一页、
+  // 彻底从界面上消失 —— 固定就失去了意义。SQLite 在 DESC 里把 NULL 排最后，
+  // 因此 `pinned_at_ms DESC` 天然得到「固定项在前（固定时刻新→旧），其余按
+  // 启动时间新→旧」。
+  const orderBy = 'ORDER BY pinned_at_ms DESC, started_at_ms DESC LIMIT ?';
   const finalQuery = includeClosed
-    ? `${baseQuery} ORDER BY started_at_ms DESC LIMIT ?`
-    : `${baseQuery} AND status IN ('running','tmux-spawned') ORDER BY started_at_ms DESC LIMIT ?`;
+    ? `${baseQuery} ${orderBy}`
+    : `${baseQuery} AND status IN ('running','tmux-spawned') ${orderBy}`;
   const rows = sqliteAll<SessionTerminalRow>(finalQuery, [input.sessionId, input.userId, limit]);
   if (tailChars >= TERMINAL_OUTPUT_TAIL_BYTES) {
     return rows.map(rowToRecord);
@@ -898,6 +920,77 @@ export function listSessionTerminalSummaries(
   input: ListSessionTerminalsInput,
 ): SessionTerminalSummary[] {
   return listSessionTerminals(input).map(toSummary);
+}
+
+/**
+ * 服务端批量关闭用的**全量**枚举（刻意不走列表接口的 `limit`）。
+ *
+ * 为什么必须单独一个函数：列表接口有取数上限（前端固定传 50、硬上限
+ * `TERMINAL_LIST_MAX_LIMIT`），而「关闭其他终端 / 关闭全部终端」的目标必须是该会话
+ * 里的所有可见终端。拿「已加载的那一页」当目标集合，被挤出前 50 条的那些就永远
+ * 关不掉 —— 现场表现正是「点了关闭全部，列表里还有没关掉的，跟分页展示有关」。
+ *
+ * 只取批量操作用得到的列，且**不取 `output_tail`**：这些行接下来就会被
+ * close / kill / delete，把 8KB 尾巴读进内存纯属浪费。
+ *
+ * 规模上界：走 `(session_id, user_id, pinned_at_ms DESC, started_at_ms DESC)` 索引，
+ * 单会话的终端数量是「几十到几百」量级（agent 一次性命令会累积），全量枚举可接受。
+ */
+export function listSessionTerminalBatchTargets(input: {
+  sessionId: string;
+  userId: string;
+}): Array<{
+  terminalId: string;
+  kind: SessionTerminalKind;
+  status: SessionTerminalStatus;
+  pinned: boolean;
+}> {
+  const rows = sqliteAll<{
+    terminal_id: string;
+    kind: string;
+    status: string;
+    pinned_at_ms: number | null;
+  }>(
+    `SELECT terminal_id, kind, status, pinned_at_ms FROM session_terminals
+      WHERE session_id = ? AND user_id = ?
+      ORDER BY pinned_at_ms DESC, started_at_ms DESC`,
+    [input.sessionId, input.userId],
+  );
+  return rows.map((row) => ({
+    terminalId: row.terminal_id,
+    kind: row.kind as SessionTerminalKind,
+    status: row.status as SessionTerminalStatus,
+    pinned: row.pinned_at_ms !== null,
+  }));
+}
+
+/**
+ * 固定 / 取消固定一个终端。
+ *
+ * `pinned_at_ms` 同时表达「是否固定」与「固定次序」：重复点「固定」不会刷新时刻
+ * （`COALESCE` 保留首次值），否则多点一次 tab 就会跳位。取消固定置 NULL，列表排序
+ * 自动回落成按 `started_at_ms`。
+ *
+ * 权限/归属由调用方校验（`getTerminal` 带 `userId`），这里只写行。
+ */
+export function setTerminalPinned(input: { terminalId: string; userId: string; pinned: boolean }): {
+  found: boolean;
+  record?: SessionTerminalRecord;
+} {
+  const record = getTerminal(input.terminalId, input.userId);
+  if (!record) return { found: false };
+  if (input.pinned) {
+    sqliteRun(
+      'UPDATE session_terminals SET pinned_at_ms = COALESCE(pinned_at_ms, ?) WHERE terminal_id = ? AND user_id = ?',
+      [Date.now(), input.terminalId, input.userId],
+    );
+  } else {
+    sqliteRun(
+      'UPDATE session_terminals SET pinned_at_ms = NULL WHERE terminal_id = ? AND user_id = ?',
+      [input.terminalId, input.userId],
+    );
+  }
+  return { found: true, record: getTerminal(input.terminalId, input.userId) ?? record };
 }
 
 /**

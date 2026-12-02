@@ -250,6 +250,74 @@ describe('GET /notification-events', () => {
     }
   });
 
+  /**
+   * 握手快照必须带「当前存活的会话运行态」。
+   *
+   * 为什么：`session.state.changed` 走的是**不持久化、不重放**的内存总线，WS 断线
+   * 窗口内发生的「别的端起了一轮」不会在重连后补发。客户端过去唯一的对齐手段是
+   * 15s 级别的轮询（`GET /sessions` 与空闲期 `/status` 探测同节拍），于是两端**不在
+   * 同一台电脑**时（走代理 / NAT / 公网，WS 更容易断）现场表现就是「另一边早就动了，
+   * 这一边要过很久才跟上」。
+   *
+   * 把它附在快照里，任何一次重连都能**立刻**对齐。三条口径：只发 `running` / `paused`
+   * （`idle` 是客户端初值，下发无意义）、严格按用户隔离、认不出的状态值不透给客户端。
+   */
+  it('sync 快照携带该用户存活的会话运行态，供重连后立即对齐', async () => {
+    const app = await buildApp();
+    try {
+      dbModule.sqliteRun(
+        `INSERT INTO sessions (id, user_id, title, metadata_json, state_status)
+         VALUES (?, ?, 'running', '{}', 'running')`,
+        ['sess-running', USER_ID],
+      );
+      dbModule.sqliteRun(
+        `INSERT INTO sessions (id, user_id, title, metadata_json, state_status)
+         VALUES (?, ?, 'paused', '{}', 'paused')`,
+        ['sess-paused', USER_ID],
+      );
+      dbModule.sqliteRun(
+        `INSERT INTO sessions (id, user_id, title, metadata_json, state_status)
+         VALUES (?, ?, 'idle', '{}', 'idle')`,
+        ['sess-idle', USER_ID],
+      );
+      dbModule.sqliteRun(
+        `INSERT INTO sessions (id, user_id, title, metadata_json, state_status)
+         VALUES (?, ?, 'other', '{}', 'running')`,
+        ['sess-other-running', OTHER_USER_ID],
+      );
+
+      const socket = await openSocket(
+        app,
+        `/notification-events?token=${encodeURIComponent(token(app))}`,
+      );
+      await socket.nextMessage();
+
+      const snapshotPromise = socket.nextMessage<{
+        sessionStates: { sessionId: string; stateStatus: string }[];
+        type: string;
+      }>();
+      socket.ws.send(JSON.stringify({ type: 'sync' }));
+      const snapshot = await snapshotPromise;
+
+      expect(snapshot.type).toBe('notification.snapshot');
+      const byId = new Map(
+        snapshot.sessionStates.map((item) => [item.sessionId, item.stateStatus]),
+      );
+
+      expect(byId.get('sess-running')).toBe('running');
+      expect(byId.get('sess-paused')).toBe('paused');
+      // `idle` 是客户端初值，下发它只会让快照膨胀。
+      expect(byId.has('sess-idle')).toBe(false);
+      // 快照是 user 级的，别的用户的会话绝不能出现。
+      expect(byId.has('sess-other-running')).toBe(false);
+      expect(snapshot.sessionStates).toHaveLength(2);
+
+      socket.ws.terminate();
+    } finally {
+      await app.close();
+    }
+  });
+
   it('通知落库即推送脏标记，且红点计数为服务端权威值', async () => {
     const app = await buildApp();
     try {

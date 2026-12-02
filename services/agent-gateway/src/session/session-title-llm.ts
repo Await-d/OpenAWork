@@ -18,7 +18,7 @@ import { logGatewayWarn } from '../infra/gateway-logger.js';
  * 一屏会话看上去全都一样。这里的约束改成「动作 + 对象 + 关键限定词」，
  * 并明确禁止只写元词。
  */
-const TITLE_SYSTEM_PROMPT = `你是一个会话命名器。你输出一个会话标题和一个 emoji 图标，仅此而已。
+export const SESSION_TITLE_SYSTEM_PROMPT = `你是一个会话命名器。你输出一个会话标题和一个 emoji 图标，仅此而已。
 
 <task>
 用户在会话列表里会看到很多条会话。你的任务是给这段会话起一个「之后能一眼认出来」的名字，
@@ -269,7 +269,7 @@ async function callTitleLlm(
           : {}),
         model: route.model,
         sessionId,
-        system: TITLE_SYSTEM_PROMPT,
+        system: SESSION_TITLE_SYSTEM_PROMPT,
         messages: [
           {
             role: 'user',

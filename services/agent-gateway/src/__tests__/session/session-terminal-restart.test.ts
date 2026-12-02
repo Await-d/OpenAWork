@@ -303,3 +303,117 @@ describe('reopenTerminal', () => {
     expect(snapshot?.seq).toBe(3);
   });
 });
+
+/**
+ * 「关闭」必须在**响应返回前**就落好终态。
+ *
+ * 现场缺陷：点了 tab 右键的「关闭其他 / 关闭全部」，tab 条上还剩着没关掉。
+ *
+ * 链路是：`/close` → `closePersistentTerminal` 只发信号就返回 → 客户端拿到 200 后
+ * **立刻**重新拉快照 → 那一刻行还是 `running`，而前端的可见集合（活终端 + 已结束但
+ * 保留的前台终端）照常把它渲染回 tab 条 → 要等下一次兜底轮询（10~20s）才消失。
+ * 批量关闭是并发多个 `/close`，全部落在退出回调之前，于是「一个都没关掉」。
+ *
+ * 这些用例**刻意不推进** fake 的 `onExit`：终态若只靠退出回调，这里就会读到
+ * `running` —— 那正是缺陷本身。
+ */
+describe('closePersistentTerminal 的终态时点', () => {
+  it('返回时行必须已是 killed（不能等退出回调）', () => {
+    const terminalId = spawn();
+    expect(registry.getTerminal(terminalId, USER_ID)?.status).toBe('running');
+
+    const result = persistent.closePersistentTerminal(terminalId);
+
+    expect(result).toMatchObject({ ok: true });
+    // 关键断言：不推进 onExit 也要读到 killed。
+    expect(registry.getTerminal(terminalId, USER_ID)?.status).toBe('killed');
+  });
+
+  it('退出回调晚到不会把状态改回 exited（用户主动关闭语义保持）', () => {
+    const terminalId = spawn();
+    persistent.closePersistentTerminal(terminalId);
+
+    exitLatest(0);
+
+    // `userInitiatedClose` 让 onExit 走 `killed`；两次写入幂等。
+    expect(registry.getTerminal(terminalId, USER_ID)?.status).toBe('killed');
+  });
+});
+
+/**
+ * 固定终端（`session_terminals.pinned_at_ms`）。
+ *
+ * 为什么固定必须落库而不是「客户端排个序」：它的两个可见效果都要跨刷新 / 跨端一致 ——
+ *   ① 列表置顶：`listSessionTerminals` 的 ORDER BY 带 `pinned_at_ms DESC`，因此**即使
+ *      列表接口有取数上限**（前端传 50、硬上限 100），固定项也不会被挤出那一页；
+ *   ② 批量关闭豁免：`listSessionTerminalBatchTargets` 把 `pinned` 带出来，
+ *      `/terminals/close-all` 据此跳过。
+ * 只在客户端做，固定项被挤出那一页后就「凭空消失」，而用户以为它被固定保护着。
+ */
+describe('终端固定态', () => {
+  it('固定项在列表里置顶，即使它比别的终端创建得更早', () => {
+    const olderId = spawn();
+    const newerId = spawn();
+
+    const pinned = registry.setTerminalPinned({
+      terminalId: olderId,
+      userId: USER_ID,
+      pinned: true,
+    });
+    expect(pinned.found).toBe(true);
+
+    const list = registry.listSessionTerminals({
+      sessionId: SESSION_ID,
+      userId: USER_ID,
+      includeClosed: true,
+      limit: 50,
+    });
+    // 缺省排序是「最新在前」，固定把更早创建的那个顶到最前。
+    expect(list.map((row) => row.terminalId)).toEqual([olderId, newerId]);
+  });
+
+  it('批量关闭的目标集合带出 pinned（close-all 据此跳过固定项）', () => {
+    const pinnedId = spawn();
+    const plainId = spawn();
+    registry.setTerminalPinned({ terminalId: pinnedId, userId: USER_ID, pinned: true });
+
+    const targets = registry.listSessionTerminalBatchTargets({
+      sessionId: SESSION_ID,
+      userId: USER_ID,
+    });
+    // 只比 id 与 pinned：kind / status 的取值属于别的契约，这里不该被顺带钉住。
+    expect(targets.map((target) => ({ id: target.terminalId, pinned: target.pinned }))).toEqual([
+      { id: pinnedId, pinned: true },
+      { id: plainId, pinned: false },
+    ]);
+  });
+
+  it('重复固定不翻排序（保留首次时间戳），取消固定清空两个字段', () => {
+    const terminalId = spawn();
+    registry.setTerminalPinned({ terminalId, userId: USER_ID, pinned: true });
+    const firstAt = registry.getTerminal(terminalId, USER_ID)?.pinnedAtMs;
+    expect(typeof firstAt).toBe('number');
+
+    // `COALESCE`：已固定时保留原时间戳 —— 重复点「固定」不该把置顶次序洗牌。
+    registry.setTerminalPinned({ terminalId, userId: USER_ID, pinned: true });
+    expect(registry.getTerminal(terminalId, USER_ID)?.pinnedAtMs).toBe(firstAt);
+
+    registry.setTerminalPinned({ terminalId, userId: USER_ID, pinned: false });
+    const after = registry.getTerminal(terminalId, USER_ID);
+    expect(after?.pinned).toBeUndefined();
+    expect(after?.pinnedAtMs).toBeUndefined();
+  });
+
+  it('别人的终端固定不了（归属校验在 registry 层就挡住）', () => {
+    const terminalId = spawn();
+
+    const result = registry.setTerminalPinned({
+      terminalId,
+      userId: OTHER_USER_ID,
+      pinned: true,
+    });
+
+    expect(result.found).toBe(false);
+    expect(registry.getTerminal(terminalId, USER_ID)?.pinned).toBeUndefined();
+  });
+});

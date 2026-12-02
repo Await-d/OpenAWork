@@ -59,6 +59,49 @@ export function upsertSessionRuntimeThread(input: {
   );
 }
 
+/**
+ * 运行中会话的**活动心跳**阈值：`updated_at` 落后超过这个时长才补写一次。
+ *
+ * ## 为什么需要
+ *
+ * `sessions.updated_at` 只在「状态写入 / 元数据写入 / 标题生成」时推进。一轮里可能很长
+ * 时间没有这些写入（单轮长时间流式输出、等上游首 token、长命令执行），于是**正在运行**
+ * 的会话在列表里的「活跃时间」会停在起流那一刻，越走越旧——排序、最近活跃窗口、
+ * 管理页 / 首页的相对时间都跟着失真。
+ *
+ * ## 为什么是 60s + 「落后才写」
+ *
+ * - 每条心跳都是一次 `UPDATE sessions`，而 `sessions` 上的触发器会给
+ *   `gateway_revisions.sessions` **无条件 +1**（`infra/db.ts`）。revision 一变，
+ *   侧栏的 `GET /sessions` 就拿不到 304，要重跑「读 N 行 + 逐会话 runtime reconcile +
+ *   文件变更摘要 + 序列化」——这是全站最贵的读接口。**每 15s 推进一次会让 304 彻底失效**，
+ *   所以这里刻意用 60s，把「运行中每拍 200」压到约 1/4。
+ * - 「落后才写」用一条带 `WHERE updated_at < datetime('now', ?)` 的 UPDATE 完成，
+ *   不需要先 SELECT；未命中条件时 SQLite 不更新行，触发器也就不会 bump revision。
+ * - 60s 的陈旧上限对文案无感（运行中的行现在直接显示「进行中」，见
+ *   `BaseSessionRow` 的 `running`），真正的收益是**排序与其它视图**不再脱节。
+ */
+export const SESSION_ACTIVITY_HEARTBEAT_MAX_STALE_MS = 60_000;
+
+/**
+ * 给**运行中**的会话补一次 `updated_at`（仅当它已落后超过阈值）。
+ *
+ * 契约：
+ * - 只处理 `state_status = 'running'`：暂停 / 空闲不是活动，不该刷新时间；
+ * - 幂等且廉价：未落后时 SQL 命中 0 行，不产生 revision bump；
+ * - 调用方必须吞掉异常（心跳是 best-effort，失败不能影响回合）。
+ */
+export function touchRunningSessionActivity(input: { sessionId: string; userId: string }): void {
+  const staleSeconds = Math.floor(SESSION_ACTIVITY_HEARTBEAT_MAX_STALE_MS / 1000);
+  sqliteRun(
+    `UPDATE sessions
+        SET updated_at = datetime('now')
+      WHERE id = ? AND user_id = ? AND state_status = 'running'
+        AND updated_at < datetime('now', ?)`,
+    [input.sessionId, input.userId, `-${staleSeconds} seconds`],
+  );
+}
+
 export function touchSessionRuntimeThread(input: {
   clientRequestId: string;
   heartbeatAtMs?: number;

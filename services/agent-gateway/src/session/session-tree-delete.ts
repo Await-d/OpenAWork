@@ -14,6 +14,7 @@ import {
 import { enqueueSessionDeletionCleanup } from './session-deletion-cleanup.js';
 import { collectSessionBackupStoragePaths } from './session-file-backup-store.js';
 import { deleteSessionMessageSearchDocumentsForSession } from './session-search-store.js';
+import { heldSessionCompactionCache } from '../compaction/held-session-compaction-cache.js';
 
 export function deleteSessionTree(input: {
   sessions: Array<{ id: string; taskGraphProjectRoot: string | null }>;
@@ -62,6 +63,7 @@ export function deleteSessionTree(input: {
   }
 
   for (const { id } of sessions) {
+    heldSessionCompactionCache.invalidate(id);
     invalidateSessionOwnerCache(id);
     // 两个 scope 次序桶都要清（run-events / session-entry 独立，见
     // scope-recency-index 的 ScopeRecencyNamespace）。

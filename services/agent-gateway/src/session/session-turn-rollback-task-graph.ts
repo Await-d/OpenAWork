@@ -21,6 +21,7 @@
  */
 
 import { promises as fs } from 'node:fs';
+import { withTaskGraphMutex } from '../task/task-graph-mutex.js';
 import path from 'node:path';
 import { AgentTaskManagerImpl, AgentTaskStoreImpl } from '@openAwork/agent-core';
 import type { AgentTask, AgentTaskGraph } from '@openAwork/agent-core';
@@ -42,24 +43,32 @@ export async function purgeRolledBackTurnTaskGraphNodes(input: {
     try {
       const projectRoot = resolveTaskGraphProjectRoot(sessionId);
       await warnIfGraphFileUnparsable(projectRoot, sessionId);
-      const graph = await taskManager.loadOrCreate(projectRoot, sessionId);
-      const removedTaskIds = collectTurnTaskIds(graph, invalidatedRequestIds);
-      if (removedTaskIds.size === 0) {
+      // 与派发 / 结算互斥：整份图覆写会覆盖并发的 task 新增（见 `task/task-graph-mutex.ts`）。
+      const removedIds = await withTaskGraphMutex(sessionId, async () => {
+        const graph = await taskManager.loadOrCreate(projectRoot, sessionId);
+        const removedTaskIds = collectTurnTaskIds(graph, invalidatedRequestIds);
+        if (removedTaskIds.size === 0) {
+          return null;
+        }
+
+        for (const taskId of removedTaskIds) {
+          delete graph.tasks[taskId];
+        }
+        for (const task of Object.values(graph.tasks)) {
+          cleanDanglingReferences(task, removedTaskIds);
+        }
+
+        if (Object.keys(graph.tasks).length === 0) {
+          await taskStore.deleteGraph(projectRoot, sessionId);
+        } else {
+          await taskManager.save(graph);
+        }
+        return removedTaskIds;
+      });
+      if (!removedIds) {
         continue;
       }
-
-      for (const taskId of removedTaskIds) {
-        delete graph.tasks[taskId];
-      }
-      for (const task of Object.values(graph.tasks)) {
-        cleanDanglingReferences(task, removedTaskIds);
-      }
-
-      if (Object.keys(graph.tasks).length === 0) {
-        await taskStore.deleteGraph(projectRoot, sessionId);
-      } else {
-        await taskManager.save(graph);
-      }
+      const removedTaskIds = removedIds;
       console.info('[turn-rollback] 已清理作废回合的任务图节点', {
         sessionId,
         removedTaskIds: [...removedTaskIds],

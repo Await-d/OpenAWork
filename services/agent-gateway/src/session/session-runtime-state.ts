@@ -1,5 +1,69 @@
 import type { RunEvent, SessionContextRecord } from '@openAwork/shared';
 import { sqliteAll, sqliteGet, sqliteRun } from '../infra/db.js';
+import type { SessionTurnOutcomeValue } from './session-state-events-bus.js';
+
+/**
+ * 最近一轮的终态结果。
+ *
+ * 与 `state_status` **正交**：后者只表达「此刻在不在跑」，一轮失败后它照样回落到
+ * `idle`，于是会话列表看不出「上一轮炸了」——用户只能看到「安静地停着」。
+ * `last_turn_status` 专门承载这件事：
+ *
+ * - `completed`：正常跑完；
+ * - `cancelled`：用户主动停止（不算失败，客户端可以只做弱提示）；
+ * - `error`：失败（列表显示红色标识）；
+ * - `null`：没有终态结果（新建会话 / 正在跑 / 等待审批）。
+ *
+ * 写点只有四处：起流时清空、成功收尾、cancelled 收尾、error 收尾。
+ *
+ * 取值域定义在 `session-state-events-bus.ts`（叶子模块）里，这里只做别名：
+ * 广播事件要带上这一列，而本模块反过来要引广播函数，类型放在 bus 侧才不会成环。
+ */
+export type SessionTurnOutcome = SessionTurnOutcomeValue;
+
+/**
+ * 显式清除「上一轮失败」标识。
+ *
+ * **语义已经变了**：它过去由前端在「打开会话」时自动调用（看过就算处理），
+ * 那会让红点被一次纯浏览抹掉。现在失败标识只在**用户真正发起新一轮对话**时消失
+ * ——`markSessionTurnOutcome({ outcome: null })` 在起流路径上已经负责这件事，
+ * 所以前端不再有任何自动调用方。
+ *
+ * 保留这个入口是为了「显式确认」这条能力本身（第三方客户端 / 脚本，或将来接一个
+ * 手动「标记为已处理」按钮）：它比 `markSessionTurnOutcome` 更保守，只清 `error`，
+ * `cancelled` / `completed` 不受影响。未命中行时 SQLite 不更新，因此**不会** bump
+ * `gateway_revisions`——对一条没有失败的会话调用它不会让列表 304 失效。
+ */
+export function clearSessionTurnFailure(input: { sessionId: string; userId: string }): void {
+  sqliteRun(
+    "UPDATE sessions SET last_turn_status = NULL WHERE id = ? AND user_id = ? AND last_turn_status = 'error'",
+    [input.sessionId, input.userId],
+  );
+}
+
+/**
+ * 记录 / 清空会话最近一轮的结果。
+ *
+ * 刻意**不**更新 `updated_at`：这一列的语义是「最后一次活动时间」，收尾路径上的
+ * `setPersistedSessionStateStatus` 已经推进过它；在这里再推一次只会让「刚失败」看起来
+ * 像「刚活跃」，而失败本身不该被当成活动。
+ *
+ * **调用顺序是硬约束**：凡是要广播状态的路径，本函数必须在
+ * `setPersistedSessionStateStatus` **之前**调用。后者广播 `session.state.changed` 时
+ * 会顺手读一次 `last_turn_status` 一并下发（客户端据此同步列表里的失败标识），顺序
+ * 反了就会把上一拍的旧结果发出去——现场表现是「重试成功后红点闪回来」。
+ */
+export function markSessionTurnOutcome(input: {
+  outcome: SessionTurnOutcome | null;
+  sessionId: string;
+  userId: string;
+}): void {
+  sqliteRun('UPDATE sessions SET last_turn_status = ? WHERE id = ? AND user_id = ?', [
+    input.outcome,
+    input.sessionId,
+    input.userId,
+  ]);
+}
 import type { SqliteBindableValue } from '../infra/sqlite-bind-params.js';
 import { buildSqlitePlaceholders, chunkSqliteBindValues } from '../infra/sqlite-batch.js';
 import { getAnyInFlightStreamRequestForSession } from '../routes/stream-cancellation.js';

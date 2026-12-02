@@ -178,7 +178,14 @@ export function buildSessionTurnDiffReadModel(input: {
   };
 }
 
-function deriveWeakestGuaranteeLevel(
+/**
+ * 最弱保证等级（weak > medium > strong）。
+ *
+ * 导出是为了让「不加载文件正文」的聚合摘要路径（/recovery）复用**同一份**判定，
+ * 而不是在路由层再写一遍优先级——两处一旦分叉，同一个会话在文件面板与聊天页
+ * 会给出不同的保证等级。
+ */
+export function deriveWeakestGuaranteeLevel(
   values: Array<FileChangeGuaranteeLevel | undefined>,
 ): FileChangeGuaranteeLevel | undefined {
   if (values.includes('weak')) {

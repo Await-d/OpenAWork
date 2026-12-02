@@ -105,8 +105,23 @@ export function persistStreamUserMessage(input: PersistStreamUserMessageInput): 
     userId: input.userId,
   });
   if (existingMessage) {
-    return text;
+    // 幂等早退：返回**已落库行的主键**，不是正文。
+    //
+    // 调用方（`routes/stream.ts` 的两条路径）把这个返回值当 `messageId` 广播给客户端，
+    // 而客户端的去重判据是 `message.id === event.messageId`（等于 `message_v2` 主键）。
+    // 历史上这里返回 `text`，于是「立刻发送」（steering）路径广播出去的 `messageId` 是
+    // 正文本身：旁观端 attach 重放拿到正文、快照水合拿到真主键，两个 id 对不上 →
+    // 同一条提问在界面上出现两遍，且刷新也不会消失。
+    return existingMessage.message.id;
   }
+
+  /**
+   * 本次落库的消息主键。
+   *
+   * 必须在事务闭包外声明：`persisted` 是闭包内的局部量，而返回值要带出主键（见函数签名
+   * 与上方早退分支的注释）。用空串作初值——事务抛错时函数不会走到返回语句。
+   */
+  let persistedMessageId = '';
 
   // 这批写入原本是 4–6 个独立事务：`appendSessionMessage` 对「消息」与「每个 part」
   // 各发一次事件、每次各自开事务，用户消息常带 3 个 part（正文 + 前置 system-reminder
@@ -135,6 +150,7 @@ export function persistStreamUserMessage(input: PersistStreamUserMessageInput): 
       content,
       clientRequestId: input.clientRequestId,
     });
+    persistedMessageId = persisted.id;
     appendSessionEvent({
       clientRequestId: input.clientRequestId,
       sessionId: input.sessionId,
@@ -197,7 +213,7 @@ export function persistStreamUserMessage(input: PersistStreamUserMessageInput): 
     });
   }
 
-  return text;
+  return persistedMessageId;
 }
 
 /**

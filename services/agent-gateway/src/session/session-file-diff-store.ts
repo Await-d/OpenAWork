@@ -124,6 +124,73 @@ export async function persistSessionFileDiffs(input: {
   }
 }
 
+export interface SessionFileDiffAggregate {
+  guaranteeLevels: FileChangeGuaranteeLevel[];
+  sourceKinds: FileChangeSourceKind[];
+  totalAdditions: number;
+  totalDeletions: number;
+  totalFileDiffs: number;
+}
+
+/**
+ * 变更行的**聚合视图**（条数 / 增删总量 / 去重后的来源与保证等级）。
+ *
+ * listSessionFileDiffs 会把整行全量拉进内存（含 observability_json、备份 ref 等），
+ * 而 /recovery 的文件变更摘要只需要这几个标量。一个跑过几百次文件改动的会话里
+ * session_file_diffs 有数千行，全量拉取 + 在路由层 reduce 是纯浪费。
+ */
+export function aggregateSessionFileDiffs(input: {
+  sessionId: string;
+  userId: string;
+}): SessionFileDiffAggregate {
+  const totals = sqliteGet<{
+    additions: number | null;
+    deletions: number | null;
+    total: number;
+  }>(
+    'SELECT COUNT(*) AS total, SUM(additions) AS additions, SUM(deletions) AS deletions' +
+      ' FROM session_file_diffs WHERE session_id = ? AND user_id = ?',
+    [input.sessionId, input.userId],
+  );
+  const distinct = sqliteAll<{
+    guarantee_level: string | null;
+    source_kind: string | null;
+  }>(
+    'SELECT DISTINCT source_kind, guarantee_level FROM session_file_diffs' +
+      ' WHERE session_id = ? AND user_id = ?',
+    [input.sessionId, input.userId],
+  );
+
+  const sourceKinds = new Set<FileChangeSourceKind>();
+  const guaranteeLevels = new Set<FileChangeGuaranteeLevel>();
+  for (const row of distinct) {
+    if (
+      row.source_kind === 'structured_tool_diff' ||
+      row.source_kind === 'session_snapshot' ||
+      row.source_kind === 'restore_replay' ||
+      row.source_kind === 'workspace_reconcile' ||
+      row.source_kind === 'manual_revert'
+    ) {
+      sourceKinds.add(row.source_kind);
+    }
+    if (
+      row.guarantee_level === 'strong' ||
+      row.guarantee_level === 'medium' ||
+      row.guarantee_level === 'weak'
+    ) {
+      guaranteeLevels.add(row.guarantee_level);
+    }
+  }
+
+  return {
+    guaranteeLevels: [...guaranteeLevels],
+    sourceKinds: [...sourceKinds],
+    totalAdditions: totals?.additions ?? 0,
+    totalDeletions: totals?.deletions ?? 0,
+    totalFileDiffs: totals?.total ?? 0,
+  };
+}
+
 export function listSessionFileDiffs(input: {
   sessionId: string;
   userId: string;

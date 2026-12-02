@@ -429,12 +429,42 @@ export interface ClosePersistentTerminalResult {
 export function closePersistentTerminal(terminalId: string): ClosePersistentTerminalResult {
   const entry = persistentByTerminalId.get(terminalId);
   if (!entry) return { ok: false, error: 'terminal_not_persistent' };
-  if (entry.closed) return { ok: true };
+  if (entry.closed) {
+    // 走到这里意味着**内存与 DB 分叉**：entry 说进程已收尾，而路由层刚查到的行
+    // 仍是活跃态（路由层只对 `running` / `tmux-spawned` 的行调本函数，见
+    // `routes/session-terminals.ts` 的 close 分支）。
+    //
+    // 「进程已退出但行还是 running」的现场表现就是「点了关闭，终端又回来了」——
+    // 行停在 `exited` 而前端的可见集合刻意保留已结束终端（供原地重启），下一轮
+    // reload 又把它渲染回来。这里补一次终态写入把它收敛成 `killed`（不在保留集合
+    // 里），让「关闭」这个用户意图真正落库。真正的分流收口在路由层，本分支只是
+    // 幂等兜底。
+    markTerminalExited({ terminalId, status: 'killed' });
+    return { ok: true };
+  }
   // Mark before tearing down so the exit handler labels the row
   // 'killed' instead of 'exited'.
   entry.userInitiatedClose = true;
   entry.process.close();
   entry.process.kill();
+  /**
+   * **同步**落终态 —— 不能只靠退出回调。
+   *
+   * `process.close()/kill()` 只是发信号，真正的 `onExit` 要等进程退出（SIGKILL 兜底
+   * 还有 500ms）才跑。而 `/close` 路由不等它，客户端拿到 200 后**立刻**重新拉快照：
+   * 那一刻行还是 `running`，而前端可见集合（活终端 + 已结束但保留的前台终端）照常
+   * 把它渲染回 tab 条 —— 表现就是「点了关闭，终端还在」，要等下一次兜底轮询
+   * （10~20s）才消失。批量关闭（关闭其他 / 关闭全部）是并发多个 `/close`，同样
+   * 全部落在退出回调之前，所以「没有一个关掉」。
+   *
+   * 与 `killTerminal` 的口径一致（见 `session-terminal-registry.ts` 那里同一理由的
+   * 注释：「无条件落终态……那正是『点了终止、界面毫无变化』的来源」）。
+   *
+   * 幂等：退出回调稍后仍会带 `finalSnapshot` 再写一次，而 `markTerminalExited` 是
+   * `UPDATE` + `COALESCE/MAX`，状态只会保持 `killed`（`userInitiatedClose` 已置位），
+   * 输出快照不会被写小。
+   */
+  markTerminalExited({ terminalId, status: 'killed' });
   return { ok: true };
 }
 
@@ -541,6 +571,54 @@ export function restartPersistentTerminal(
       message: error instanceof Error ? error.message : String(error),
     };
   }
+}
+
+/**
+ * 进程是否仍存活（pid 可能是进程组组长，`kill(pid, 0)` 对两种情况都成立）。
+ *
+ * pid 缺失（SSH 通道）时一律按「未知 → 不算存活」处理：宁可把终态记成 `exited`
+ * （事实是连接断了），也不要在没发信号的情况下标成用户主动 `killed`。
+ */
+function isTerminalProcessAlive(pid: number | undefined): boolean {
+  if (pid === undefined || !Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 关闭时终止所有仍存活的持久终端（终端面板里的 shell 及其前台命令）。
+ *
+ * 为什么必须在 onClose 里主动做：PTY 的 master 端在网关进程里，进程**正常退出**时内核
+ * 会向对应会话发 SIGHUP；但被 systemd SIGKILL（撞 `TimeoutStopSec`）时不会走这条路径，
+ * 残留的 shell 会留在 cgroup 里成为「重启后既看不见也关不掉」的孤儿。主动 SIGTERM
+ * （SIGKILL 兜底由 `pty-backend` 的 `scheduleSigkill` 负责）能让它们干净退出。
+ *
+ * `userInitiatedClose` 只在**确认进程仍存活**时才置位：pid 已经消失说明它是自己退出的、
+ * 只是 exit 事件还没派发，那种情况保持 `exited` 才是事实（否则会把自然退出记成被杀）。
+ *
+ * 不在这里清空 `persistentByTerminalId`：退出回调（`onExit`）负责摘表并落终态，提前清表
+ * 会让终态丢失。返回被终止的数量，供关闭日志记录。
+ */
+export function killAllPersistentTerminals(): number {
+  let killed = 0;
+  for (const entry of persistentByTerminalId.values()) {
+    if (entry.closed) continue;
+    if (isTerminalProcessAlive(entry.process.pid)) {
+      // 标成用户主动关闭，让 markTerminalExited 记 `killed` 而不是 `exited`。
+      entry.userInitiatedClose = true;
+    }
+    try {
+      entry.process.kill();
+      killed += 1;
+    } catch {
+      /* 进程可能已自行退出；退出回调会把记录收敛掉 */
+    }
+  }
+  return killed;
 }
 
 /** Test hook — kills every persistent process. */

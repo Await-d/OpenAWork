@@ -23,6 +23,10 @@ import {
   cancelDescendantSessionStreams,
   type CancelDescendantSessionStreamsDeps,
 } from '../../session/cancel-descendant-streams.js';
+import {
+  isChildCancelledByStop,
+  resetSessionStopStateForTests,
+} from '../../session/session-stop-state.js';
 
 interface FakeSession {
   id: string;
@@ -273,5 +277,44 @@ describe('cancelDescendantSessionStreams', () => {
       },
     );
     expect(stops).toEqual([]);
+  });
+
+  it('marks descendants the timeout could not stop so their later completion is downgraded', async () => {
+    resetSessionStopStateForTests();
+    const result = await cancelDescendantSessionStreams(
+      { rootSessionId: 'parent', userId: 'u1', timeoutMs: 25 },
+      {
+        loadUserSessions: () => [
+          makeSession('parent'),
+          makeSession('child', 'parent'),
+          makeSession('grandchild', 'child'),
+        ],
+        // Never resolves within the budget — race against the timer.
+        stopForSession: () => new Promise<number>(() => undefined),
+      },
+    );
+
+    expect(result.timedOut).toBe(true);
+    expect(result.unprocessedDescendantSessionIds).toEqual(['child', 'grandchild']);
+    // 未停下的子会话被标记：之后自己跑完时投递会降级为 cancelled 且不唤醒父会话。
+    expect(isChildCancelledByStop({ childSessionId: 'child', userId: 'u1' })).toBe(true);
+    expect(isChildCancelledByStop({ childSessionId: 'grandchild', userId: 'u1' })).toBe(true);
+    // 根会话不在此列（它不是后代）。
+    expect(isChildCancelledByStop({ childSessionId: 'parent', userId: 'u1' })).toBe(false);
+    resetSessionStopStateForTests();
+  });
+
+  it('does not mark descendants it actually stopped', async () => {
+    resetSessionStopStateForTests();
+    const result = await cancelDescendantSessionStreams(
+      { rootSessionId: 'parent', userId: 'u1' },
+      {
+        loadUserSessions: () => [makeSession('parent'), makeSession('child', 'parent')],
+        stopForSession: async () => 1,
+      },
+    );
+
+    expect(result.unprocessedDescendantSessionIds).toEqual([]);
+    expect(isChildCancelledByStop({ childSessionId: 'child', userId: 'u1' })).toBe(false);
   });
 });

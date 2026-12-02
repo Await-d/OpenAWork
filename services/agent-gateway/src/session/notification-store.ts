@@ -51,6 +51,16 @@ const ACTIONABLE_EVENT_TYPES: ReadonlySet<string> = new Set(['permission_asked',
  */
 export const QUEUE_BLOCKED_NOTIFICATION_EVENT_TYPE = 'composer_queue_blocked';
 
+/**
+ * 自动压缩失败提醒的 event_type。
+ *
+ * 语义是 actionable：上游不可用时用户需要知道「压缩已经停了、可以切模型」；
+ * 但它**没有** `permission_requests` / `question_requests` 这类对照实体，因此
+ * 不参与 `reconcileActionableNotifications` 的对账，只由
+ * `expireCompactionFailedNotificationsForSession`（压缩成功 / 会话终止）与 TTL 收口。
+ */
+export const COMPACTION_FAILED_NOTIFICATION_EVENT_TYPE = 'compaction_failed';
+
 export function resolveNotificationKind(eventType: string): NotificationKind {
   return ACTIONABLE_EVENT_TYPES.has(eventType) ? 'actionable' : 'informational';
 }
@@ -754,6 +764,32 @@ export function expireQueueBlockedNotificationsForSession(input: {
         AND event_type = ?
         AND status = 'unread'`,
     [input.userId, input.sessionId, QUEUE_BLOCKED_NOTIFICATION_EVENT_TYPE],
+  );
+  if (changed === 0) {
+    return;
+  }
+  publishNotificationChanged({ reason: 'expired', userId: input.userId });
+}
+
+/**
+ * 收口某会话的「自动压缩失败」提醒。
+ *
+ * 调用点有两个：LLM 摘要重新成功（真正的恢复），以及会话终止（由通用
+ * `expireActionableNotificationsForSession` 覆盖）。同样只在真的改到行时广播——
+ * 它会跟着每次成功压缩走一遍，无条件广播会让客户端重复拉快照。
+ */
+export function expireCompactionFailedNotificationsForSession(input: {
+  sessionId: string;
+  userId: string;
+}): void {
+  const changed = sqliteRunWithChanges(
+    `UPDATE notifications
+        SET status = 'expired'
+      WHERE user_id = ?
+        AND session_id = ?
+        AND event_type = ?
+        AND status = 'unread'`,
+    [input.userId, input.sessionId, COMPACTION_FAILED_NOTIFICATION_EVENT_TYPE],
   );
   if (changed === 0) {
     return;

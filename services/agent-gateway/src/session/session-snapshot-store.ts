@@ -13,20 +13,45 @@ interface SessionSnapshotRow {
   created_at: string;
 }
 
+/**
+ * 快照的**标量元数据**视图（不含文件正文）。
+ *
+ * /recovery 的变更摘要只用得到这几项：条数、sourceKinds 并集、guaranteeLevel、
+ * 以及「最近一个 request 快照」。文件正文（files_json，每个快照是该轮**所有改动
+ * 文件**的 before/after 全文）与摘要毫无关系。
+ */
+export interface SessionSnapshotSummaryRecord {
+  clientRequestId?: string;
+  createdAt: string;
+  guaranteeLevel?: FileChangeGuaranteeLevel;
+  scopeKind: SessionSnapshotScopeKind;
+  snapshotRef: string;
+  sourceKinds: FileChangeSourceKind[];
+}
+
 export type SessionSnapshotScopeKind = 'request' | 'backup' | 'scope' | 'unknown';
 
 export interface SessionSnapshotSummary {
   additions: number;
-  backupAfterRefs: FileBackupRef[];
-  backupBeforeRefs: FileBackupRef[];
+  /**
+   * 以下五个 ID 数组**已不再写入**（自 2026-11-30 起）。
+   *
+   * 它们随文件数线性增长（实测单条 `summary_json` 达 9335 字节），而摘要的所有
+   * 消费方（`/sessions` 列表、`/recovery`、`session-manager-tools`）只用
+   * `files` / `additions` / `deletions` / `guaranteeLevel` / `sourceKinds` /
+   * `scopeKind` —— 这五项合计仅 63 字节，其余 99.3% 是**从不被读取**的死重量。
+   * 已写入的历史行仍能被正确读取（保留为可选字段），新行不再产出。
+   */
+  backupAfterRefs?: FileBackupRef[];
+  backupBeforeRefs?: FileBackupRef[];
   deletions: number;
   files: number;
   guaranteeLevel?: FileChangeGuaranteeLevel;
-  requestIds: string[];
+  requestIds?: string[];
   scopeKind: SessionSnapshotScopeKind;
   sourceKinds: FileChangeSourceKind[];
-  toolCallIds: string[];
-  toolNames: string[];
+  toolCallIds?: string[];
+  toolNames?: string[];
 }
 
 export interface SessionSnapshotRecord {
@@ -42,6 +67,77 @@ const REQUEST_SNAPSHOT_REF_PREFIX = 'req:';
 
 export function createRequestSnapshotRef(clientRequestId: string): string {
   return `${REQUEST_SNAPSHOT_REF_PREFIX}${clientRequestId}`;
+}
+
+/**
+ * 只读快照的标量元数据，**不加载 files_json**。
+ *
+ * listSessionSnapshots 会 SELECT files_json 并逐行 JSON.parse + parseFileDiffContents
+ * ——每个快照都是该轮所有改动文件的 before/after 全文，实测单个跑过大量 bash 的会话
+ * 里 session_snapshots 可达几十 MB。而 /recovery 的文件变更摘要只用到条数 /
+ * sourceKinds / guaranteeLevel /「最近一个 request 快照」，读正文是纯浪费（还会把
+ * 整段 JSON 解析进内存）。
+ *
+ * 「有没有文件」的判定优先取 summary_json 里的 files 计数（写入时就是 fileDiffs.length），
+ * 缺失时才回落 `json_array_length(files_json)`。**这不是多余的谨慎**：后者为了算长度
+ * 仍要在 SQLite 内部解码整列 JSON，对「每快照几十 MB 的文件正文」而言，省掉的正是最贵
+ * 的一步；而正常数据永远走第一分支。
+ *
+ * 口径与 listSessionSnapshots 一致的地方：files_json 解析不出文件（空数组 / 非法
+ * JSON）的快照同样**不计入**。差异只有一处已知边界：历史脏数据若在 summary_json
+ * 里缺 sourceKinds / guaranteeLevel，原实现会回落到「按 files 重算」，这里拿不到
+ * files，只能按「无」处理。正常写入路径（persistSessionSnapshot →
+ * buildSnapshotSummary）总会写全这两项。
+ */
+export function listSessionSnapshotSummaries(input: {
+  sessionId: string;
+  userId: string;
+}): SessionSnapshotSummaryRecord[] {
+  const rows = sqliteAll<{
+    client_request_id: string;
+    created_at: string;
+    file_count: number | null;
+    summary_json: string | null;
+  }>(
+    'SELECT client_request_id, summary_json, created_at,' +
+      // 优先读 summary_json 里的 files 计数（persistSessionSnapshot 写入时就是
+      // fileDiffs.length）：这条路完全不碰 files_json，而 `json_array_length(files_json)`
+      // 为了算长度仍要在 SQLite 内部把整列 JSON 解码一遍 —— 对「每快照几十 MB 的
+      // 文件正文」来说，省掉的正是最贵的那一步。只有 summary 缺该字段的历史行才回落
+      // 到 files_json（CASE 是懒求值，第一分支命中时不会读第二分支）。
+      ' CASE' +
+      "   WHEN json_valid(summary_json) = 1 AND json_type(summary_json, '$.files') = 'integer'" +
+      "     THEN json_extract(summary_json, '$.files')" +
+      '   WHEN json_valid(files_json) = 1 THEN json_array_length(files_json)' +
+      '   ELSE NULL' +
+      ' END AS file_count' +
+      ' FROM session_snapshots' +
+      ' WHERE session_id = ? AND user_id = ?' +
+      ' ORDER BY created_at DESC, client_request_id DESC',
+    [input.sessionId, input.userId],
+  );
+
+  return rows.flatMap((row) => {
+    if (typeof row.file_count !== 'number' || row.file_count === 0) {
+      return [];
+    }
+    const record = readJsonRecord(row.summary_json);
+    const scope = parseSnapshotScope(row.client_request_id);
+    return [
+      {
+        createdAt: row.created_at,
+        ...(scope.clientRequestId !== undefined ? { clientRequestId: scope.clientRequestId } : {}),
+        ...(isFileChangeGuaranteeLevel(record['guaranteeLevel'])
+          ? { guaranteeLevel: record['guaranteeLevel'] }
+          : {}),
+        scopeKind: parseSnapshotScopeKind(record['scopeKind']) ?? scope.scopeKind,
+        snapshotRef: row.client_request_id,
+        sourceKinds: Array.isArray(record['sourceKinds'])
+          ? uniqueSourceKinds(record['sourceKinds'])
+          : [],
+      },
+    ];
+  });
 }
 
 export function persistSessionSnapshot(input: {
@@ -178,18 +274,17 @@ function buildSnapshotSummary(
   snapshotRef: string,
   fileDiffs: FileDiffContent[],
 ): SessionSnapshotSummary {
+  // 只写消费方真正读取的标量 + sourceKinds：requestIds / toolCallIds / toolNames /
+  // backupBeforeRefs / backupAfterRefs 没有任何读者，却会随文件数线性膨胀
+  //（实测单条 summary_json 9335 字节中 9272 字节是它们）。不要再加回来——
+  // 需要具体 ID 时查 session_file_diffs（那里有全量行）。
   return {
     files: fileDiffs.length,
     additions: fileDiffs.reduce((sum, item) => sum + item.additions, 0),
     deletions: fileDiffs.reduce((sum, item) => sum + item.deletions, 0),
     scopeKind: parseSnapshotScope(snapshotRef).scopeKind,
-    requestIds: uniqueStrings(fileDiffs.map((item) => item.requestId)),
-    toolCallIds: uniqueStrings(fileDiffs.map((item) => item.toolCallId)),
-    toolNames: uniqueStrings(fileDiffs.map((item) => item.toolName)),
     sourceKinds: uniqueSourceKinds(fileDiffs.map((item) => item.sourceKind)),
     guaranteeLevel: deriveWeakestGuaranteeLevel(fileDiffs.map((item) => item.guaranteeLevel)),
-    backupBeforeRefs: uniqueBackupRefs(fileDiffs.map((item) => item.backupBeforeRef)),
-    backupAfterRefs: uniqueBackupRefs(fileDiffs.map((item) => item.backupAfterRef)),
   };
 }
 
@@ -231,6 +326,21 @@ function parseSessionSnapshotSummary(
       ? uniqueBackupRefs(record['backupAfterRefs'].map((item) => parseFileBackupRef(item)))
       : fallback.backupAfterRefs,
   };
+}
+
+/** 宽容地把 JSON 文本读成对象；任何异常形态都退化成空对象（摘要读模型不该因脏行 500）。 */
+function readJsonRecord(value: string | null): Record<string, unknown> {
+  if (typeof value !== 'string') {
+    return {};
+  }
+  try {
+    const parsed = JSON.parse(value) as unknown;
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
 }
 
 function parseSnapshotScope(snapshotRef: string): {

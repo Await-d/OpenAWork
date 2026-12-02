@@ -47,6 +47,92 @@ const SESSION_READ_MESSAGE_PREVIEW_CHARS = 600;
 /** `include_transcript` 的审计行上限，避免全量 audit_logs 一次性返回。 */
 const SESSION_READ_TRANSCRIPT_ROW_LIMIT = 200;
 
+/**
+ * `session_read` 单次输出的字节预算（40 KiB）。
+ *
+ * 外层 `truncateToolOutput` 的模型视图上限是 50 KiB / 2000 行，但它是**纯 head-keep**：
+ * 超限时从尾部硬切，而头部元信息（`Messages:` / `Pagination:`）会被完整保留 —— 于是
+ * 「声称返回第 24–43 条」与「实际只看到前 6 条」并存，模型据此会误判自己已经读完，
+ * 且 `Pagination` 还会说「已到最新」。
+ *
+ * 因此在本函数内先按字节预算逐条累加，让头部如实反映实际返回的范围，`Pagination`
+ * 也基于真实边界给出续读参数。取值低于外层 50 KiB，是给头部元信息与截断提示留余量。
+ */
+const SESSION_READ_OUTPUT_BUDGET_BYTES = 40 * 1024;
+
+/**
+ * `session_read` 的分页窗口。
+ *
+ * 序号是 **1-based 绝对序号**，与输出里的 `[Message N/M]` 完全对应（第 N 条 = 下标 N-1）。
+ * `before` / `after` 都是**开区间**边界：`before` 表示「序号 < before」，`after` 表示
+ * 「序号 > after」。越界值一律夹紧、不报错——模型据此翻页时算错一格不该让整次调用失败。
+ */
+export interface SessionReadWindow {
+  /** 起始下标（0-based，含）。 */
+  start: number;
+  /** 结束下标（0-based，不含）。 */
+  end: number;
+  /** 本页是否已覆盖最早一条。 */
+  atEarliest: boolean;
+  /** 本页是否已覆盖最新一条。 */
+  atLatest: boolean;
+}
+
+/**
+ * 解析 `session_read` 的分页窗口。
+ *
+ * 都不传时保持历史行为（最近 `limit` 条）：尾部视图会随新消息增长而漂移，这是
+ * 「看最新」的预期语义；`after` 从头部计数，对尾部追加天然稳定。
+ *
+ * 抽成纯函数是为了让边界（越界 / 空区间 / 单条）能脱离数据库单测。
+ */
+export function resolveSessionReadWindow(input: {
+  total: number;
+  limit: number;
+  before?: number;
+  after?: number;
+}): SessionReadWindow {
+  const total = Math.max(0, Math.trunc(input.total));
+  const limit = Math.max(1, Math.trunc(input.limit));
+  const clamp = (value: number, min: number, max: number): number =>
+    Math.min(Math.max(value, min), max);
+
+  // 1-based 序号 → 0-based 下标边界。
+  const upperBound = input.before === undefined ? total : clamp(input.before - 1, 0, total);
+  const lowerBound = input.after === undefined ? null : clamp(input.after, 0, total);
+
+  // `after` 优先：从该点往后取 limit 条，再夹到 `before` 上界（两者都给时区间可能为空）。
+  const start =
+    lowerBound === null ? Math.max(0, upperBound - limit) : Math.min(lowerBound, upperBound);
+  const end = lowerBound === null ? upperBound : Math.min(start + limit, upperBound);
+
+  return { start, end, atEarliest: start <= 0, atLatest: end >= total };
+}
+
+/**
+ * 分页续读提示。
+ *
+ * 直接给出**可照抄的参数**，而不是「还有更多」这类要模型自己换算下标的话：
+ * 翻页本身已经够容易算错，不该再让它做一次心算。
+ */
+function buildSessionReadPaginationHint(
+  range: { start: number; end: number },
+  total: number,
+): string {
+  const parts: string[] = [];
+  if (range.start > 0) {
+    parts.push(`更早还有 ${range.start} 条 → 传 before=${range.start + 1}`);
+  } else {
+    parts.push('已到最早');
+  }
+  if (range.end < total) {
+    parts.push(`更新还有 ${total - range.end} 条 → 传 after=${range.end}`);
+  } else {
+    parts.push('已到最新');
+  }
+  return `Pagination: ${parts.join(' ｜ ')}`;
+}
+
 const sessionListInputSchema = z.object({
   limit: z.number().int().min(1).max(100).optional(),
   from_date: z.string().optional(),
@@ -58,10 +144,14 @@ const sessionReadInputSchema = z.object({
   session_id: z.string().min(1),
   include_todos: z.boolean().optional().default(false),
   include_transcript: z.boolean().optional().default(false),
-  // 默认只回最近 20 条；需要更多时显式调大（上限 500）。
+  // 单页条数上限。默认 20；分页后不需要靠调大它来读长会话。
   limit: z.number().int().min(1).max(500).optional().default(20),
   // 默认折叠长消息（摘要视图）；显式传 true 才返回完整文本。
   full: z.boolean().optional().default(false),
+  // 分页游标：序号是输出里 `[Message N/M]` 的 N（1-based 绝对序号）。
+  // 越界值一律夹紧到合法区间，不报错——模型据此翻页时不该因为算错一格而失败。
+  before: z.number().int().min(0).optional(),
+  after: z.number().int().min(0).optional(),
 });
 
 const sessionSearchInputSchema = z.object({
@@ -91,7 +181,7 @@ export const sessionReadToolDefinition: ToolDefinition<typeof sessionReadInputSc
   {
     name: 'session_read',
     description:
-      '读取 OpenAWork 会话的消息与历史。默认返回最近 20 条消息并折叠长文本（摘要视图）；需要完整文本时传 full: true，需要更早的消息时调大 limit（上限 500）。',
+      '读取 OpenAWork 会话的消息与历史。默认返回最近 20 条消息并折叠长文本（摘要视图）；需要完整文本时传 full: true。分页用 before / after（值是输出里 [Message N/M] 的 N）：往前翻传 before=<本页第一条的 N>，往后翻传 after=<本页最后一条的 N>，输出头部的 Pagination 行会直接给出下一步该传什么。',
     inputSchema: sessionReadInputSchema,
     outputSchema: z.string(),
     timeout: 30000,
@@ -363,37 +453,80 @@ export function runSessionReadTool(
   }
 
   const allMessages = listSessionMessagesV2({ sessionId: session.id, userId });
-  // 默认摘要视图：只取最近 limit 条，避免整段历史一次性灌入上下文。
-  const sliced = allMessages.length > input.limit ? allMessages.slice(-input.limit) : allMessages;
-  const firstShownIndex = allMessages.length - sliced.length;
+  const total = allMessages.length;
+  // 默认摘要视图：只取最近 limit 条；before / after 支持往前 / 往后翻页。
+  const window = resolveSessionReadWindow({
+    total,
+    limit: input.limit,
+    before: input.before,
+    after: input.after,
+  });
+  const sliced = allMessages.slice(window.start, window.end);
+
+  // 先按字节预算逐条装配正文，再回填头部：头部（Messages / Pagination）必须描述
+  // **实际返回的范围**，否则外层 head-keep 截断后会留下「声称第 24–43 条、实际
+  // 只有前 6 条」的自相矛盾输出（详见 SESSION_READ_OUTPUT_BUDGET_BYTES）。
+  const bodyBlocks: string[] = [];
+  let emitted = 0;
+  let budgetUsed = 0;
+  for (const message of sliced) {
+    const header = `[Message ${window.start + emitted + 1}/${total}] ${message.role} (${formatDate(message.createdAt)}${buildNoticeSuffix(message)})`;
+    const rawBody = formatMessageParts(message);
+    const body =
+      rawBody.length === 0
+        ? '(empty)'
+        : input.full
+          ? rawBody
+          : truncateText(rawBody, SESSION_READ_MESSAGE_PREVIEW_CHARS);
+    const block = `${header}\n${body}\n`;
+    const blockBytes = Buffer.byteLength(block, 'utf8');
+    // 至少返回一条：单条自身就超预算时也要给出内容，否则模型拿到空页无从判断。
+    if (emitted > 0 && budgetUsed + blockBytes > SESSION_READ_OUTPUT_BUDGET_BYTES) break;
+    bodyBlocks.push(block);
+    budgetUsed += blockBytes;
+    emitted += 1;
+  }
+  const emittedEnd = window.start + emitted;
+  const budgetTruncated = emittedEnd < window.end;
+
+  const paged = input.before !== undefined || input.after !== undefined;
+  // 全量覆盖且未分页时不加后缀（旧行为）；否则如实写出实际返回的区间。
+  const coversEverything = !paged && window.start === 0 && emittedEnd === total;
+  const coverage = coversEverything
+    ? ''
+    : emitted === 0
+      ? '（本页为空）'
+      : paged
+        ? `（显示第 ${window.start + 1}–${emittedEnd} 条）`
+        : `（仅显示最近 ${emitted} 条，即第 ${window.start + 1}–${emittedEnd} 条）`;
+  const hintParts: string[] = [];
+  if (!input.full) {
+    hintParts.push(
+      `默认折叠长消息（每条约 ${SESSION_READ_MESSAGE_PREVIEW_CHARS} 字符）；需要完整文本时传 full: true。`,
+    );
+  }
+  if (budgetTruncated) {
+    hintParts.push(
+      `本页候选 ${window.end - window.start} 条，超出单次输出预算（${Math.floor(SESSION_READ_OUTPUT_BUDGET_BYTES / 1024)} KiB），已返回前 ${emitted} 条；按 Pagination 继续或减小 limit。`,
+    );
+  }
   const channelSource = buildChannelSourceLine(parseSessionMetadataJson(session.metadata_json));
   const lines = [
     `Session: ${session.id}`,
     ...(channelSource ? [channelSource] : []),
-    `Messages: ${allMessages.length}${sliced.length < allMessages.length ? `（仅显示最近 ${sliced.length} 条；调大 limit 可取更早消息，上限 500）` : ''}`,
+    `Messages: ${total}${coverage}`,
+    // 分页提示必须留在**消息之前**：客户端 `applyMetaLine` 只认
+    // Session / Messages / Date Range / Source / 提示 五个前缀，不认识的头部行会被
+    // 静默丢弃；而放到消息之后会被当成最后一条消息的正文（`current.lines.push`），
+    // 把转录内容污染掉。
+    ...(total > 0
+      ? [buildSessionReadPaginationHint({ start: window.start, end: emittedEnd }, total)]
+      : []),
     `Date Range: ${formatDate(session.created_at)} to ${formatDate(session.updated_at)}`,
-    ...(input.full
-      ? []
-      : [
-          `提示：默认折叠长消息（每条约 ${SESSION_READ_MESSAGE_PREVIEW_CHARS} 字符）；需要完整文本时传 full: true。`,
-        ]),
+    ...(hintParts.length > 0 ? [`提示：${hintParts.join(' ')}`] : []),
     '',
+    ...bodyBlocks,
   ];
-
-  sliced.forEach((message, index) => {
-    lines.push(
-      `[Message ${firstShownIndex + index + 1}/${allMessages.length}] ${message.role} (${formatDate(message.createdAt)}${buildNoticeSuffix(message)})`,
-    );
-    const body = formatMessageParts(message);
-    lines.push(
-      body.length === 0
-        ? '(empty)'
-        : input.full
-          ? body
-          : truncateText(body, SESSION_READ_MESSAGE_PREVIEW_CHARS),
-    );
-    lines.push('');
-  });
 
   if (input.include_todos) {
     const lanes = listSessionTodoLanes(session.id);

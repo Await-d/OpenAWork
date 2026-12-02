@@ -15,6 +15,7 @@ describe('stream usage accounting', () => {
           totalTokens: 130,
           reasoningTokens: 5,
           cacheReadTokens: 5,
+          source: 'estimated',
         },
       }),
     ).toMatchObject({
@@ -24,6 +25,7 @@ describe('stream usage accounting', () => {
       totalTokens: 130,
       reasoningTokens: 5,
       cacheReadTokens: 5,
+      source: 'estimated',
       round: 1,
     });
   });

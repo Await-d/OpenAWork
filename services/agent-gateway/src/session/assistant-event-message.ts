@@ -45,6 +45,17 @@ export function buildAssistantEventMessageContent(event: RunEvent): MessageConte
 }
 
 function createAssistantEventText(event: RunEvent): string | null {
+  // 用户轮**永远不得**被镜像成 assistant 消息。
+  //
+  // 之前是靠「没有对应分支 → 落到末尾 return null」这个**偶然**结果正确的：一旦将来
+  // 给某条新分支加了宽松的匹配条件（或新增了兜底卡片），用户刚发的那句话就会以
+  // `role='assistant'` 的身份再落一条消息 —— 历史里凭空多出「助手重复了用户的话」，
+  // 而且它会随快照水合一直留着。用户轮的正文已经在 `message_v2` 里有一份（
+  // `persistStreamUserMessage`），这里显式返回 null 把这个不变量钉死。
+  if (event.type === 'user_message') {
+    return null;
+  }
+
   if (event.type === 'permission_asked' || event.type === 'permission_replied') {
     return null;
   }
