@@ -28,6 +28,7 @@ export const TABS = [
   { id: 'artifacts', label: '产物中心' },
   { id: 'images', label: '图片' },
   { id: 'sessions', label: '会话列表' },
+  { id: 'storage', label: '存储与清理' },
   { id: 'usage', label: '用量与账单' },
   { id: 'security', label: '安全与权限' },
   { id: 'workspace', label: '工作区' },
@@ -67,6 +68,7 @@ export function isEmbeddedRouteTab(tab: TabId): boolean {
     case 'workspace':
     case 'plugins':
     case 'devtools':
+    case 'storage':
     case 'about':
       return false;
   }

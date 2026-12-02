@@ -1,6 +1,7 @@
 import React, { useRef, useState } from 'react';
 import {
   ArtifactPreview,
+  confirmAction,
   FileFilterSettings,
   FileTreePanel,
   type ArtifactItem,
@@ -1156,11 +1157,16 @@ export function WorkspaceTabContent({
                 <button
                   type="button"
                   onClick={() => {
-                    if (
-                      globalThis.window.confirm(`确认删除 SSH 连接 ${conn.host}:${conn.port} 吗？`)
-                    ) {
-                      onDeleteSshConnection(conn.id);
-                    }
+                    void (async () => {
+                      const confirmed = await confirmAction({
+                        title: '删除 SSH 连接',
+                        description: '该连接配置将被移除，已绑定的工作区需要重新选择连接。',
+                        detail: `${conn.host}:${conn.port}`,
+                        confirmLabel: '删除',
+                        tone: 'danger',
+                      });
+                      if (confirmed) onDeleteSshConnection(conn.id);
+                    })();
                   }}
                   style={WORKSPACE_GHOST_BTN}
                 >

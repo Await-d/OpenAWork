@@ -5,6 +5,7 @@ import type {
   ArtifactRecord,
   ArtifactVersionRecord,
 } from '@openAwork/artifacts';
+import { confirmAction } from '@openAwork/shared-ui';
 import { toast } from '../../../components/common/feedback/ToastNotification.js';
 import type {
   ArtifactSessionSummary,
@@ -334,7 +335,12 @@ export function useArtifactsWorkspace({
     }
 
     const artifactId = selectedArtifactId;
-    const confirmed = window.confirm('确定要删除当前产物吗？删除后无法恢复。');
+    const confirmed = await confirmAction({
+      title: '删除产物',
+      description: '该产物及其全部版本记录将被永久删除，删除后无法恢复。',
+      confirmLabel: '删除',
+      tone: 'danger',
+    });
     if (!confirmed) {
       return;
     }

@@ -1,6 +1,7 @@
 import React from 'react';
 import { NavLink } from 'react-router';
 import type { TabId } from './settings-page-helpers.js';
+import { BREAKPOINTS, MEDIA } from '../../../styles/breakpoints.js';
 
 /**
  * 优化后的设置页面布局配置
@@ -9,13 +10,20 @@ import type { TabId } from './settings-page-helpers.js';
  * 1. 精简分类：从 7 个减少到 4 个核心分类
  * 2. 更宽导航：220px（原 192px），更好容纳中文
  * 3. 紧凑间距：20px gap（原 28px），节省空间
- * 4. 智能折叠：在 1100px 断点切换布局（原 820px）
+ * 4. 智能折叠：在「桌面以下」断点切换布局
  */
 
 export const OPTIMIZED_NAV_WIDTH = 220;
 export const OPTIMIZED_CONTENT_GAP = 20;
-export const OPTIMIZED_COMPACT_BREAKPOINT_PX = 1100;
-export const OPTIMIZED_COMPACT_BREAKPOINT = `(max-width: ${OPTIMIZED_COMPACT_BREAKPOINT_PX}px)`;
+/**
+ * 紧凑布局门槛复用全站「桌面以下」语义（≤1179）。
+ *
+ * 收敛前这里是写死的 1100，于是 1100–1179 这一小段里聊天页已经判定「侧栏浮层」
+ * 而设置页仍按双列渲染 —— 同一个视口两套结论。统一到 `belowDesktop` 后，
+ * 1180 以下全站都是「单列 / 浮层」，语义闭合。
+ */
+export const OPTIMIZED_COMPACT_BREAKPOINT_PX = BREAKPOINTS.desktopMin - 1;
+export const OPTIMIZED_COMPACT_BREAKPOINT = MEDIA.belowDesktop;
 export const OPTIMIZED_MAX_WIDTH = `calc(var(--content-max-width) + ${OPTIMIZED_NAV_WIDTH + OPTIMIZED_CONTENT_GAP}px)`;
 
 /**

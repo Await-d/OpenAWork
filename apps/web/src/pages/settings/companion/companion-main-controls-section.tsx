@@ -1,3 +1,4 @@
+import { confirmAction } from '@openAwork/shared-ui';
 import type { useBuddyVoicePreferences } from '../../../components/chat/companion/use-buddy-voice-preferences.js';
 import { SettingsCardRow } from '../shared/settings-row.js';
 import { SettingsToggle } from '../shared/settings-toggle.js';
@@ -55,16 +56,17 @@ export function CompanionMainControlsSection({ buddy }: CompanionMainControlsSec
   } = buddy;
 
   const handleResetClick = () => {
-    if (typeof globalThis.window === 'undefined') {
-      resetPreferencesToDefault();
-      return;
-    }
-    const confirmed = globalThis.window.confirm(
-      '确认恢复 Buddy 偏好为默认值吗？已绑定 Agent 的专属配置不受影响。',
-    );
-    if (confirmed) {
-      resetPreferencesToDefault();
-    }
+    void (async () => {
+      const confirmed = await confirmAction({
+        title: '恢复默认偏好',
+        description: 'Buddy 的偏好设置将恢复为默认值，已绑定 Agent 的专属配置不受影响。',
+        confirmLabel: '恢复默认',
+        tone: 'danger',
+      });
+      if (confirmed) {
+        resetPreferencesToDefault();
+      }
+    })();
   };
 
   return (

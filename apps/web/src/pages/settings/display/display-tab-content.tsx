@@ -14,6 +14,9 @@ import { SettingsToggle } from '../shared/settings-toggle.js';
 import { SettingsListRow } from '../shared/settings-row.js';
 import {
   useDisplayPreferencesStore,
+  EXECUTION_TRACE_DISPLAY_MODE_LABELS,
+  EXECUTION_TRACE_DISPLAY_MODES,
+  type ExecutionTraceDisplayMode,
   type ThemeMode,
   type ThemeStyle,
   type ToolExpandCategory,
@@ -262,6 +265,8 @@ export function DisplayTabContent() {
       <CurrentUserProfileSection />
 
       <MessageLayoutSection />
+
+      <MessageDisplaySection />
 
       <section style={SS}>
         <h3 style={ST}>消息元信息</h3>
@@ -934,6 +939,59 @@ function MessageLayoutPreview({ mode }: { mode: MessageLayoutMode }) {
         <PreviewRow key={index} avatarSide={row.avatarSide} widths={row.widths} user={row.user} />
       ))}
     </div>
+  );
+}
+
+// ── 消息展示（执行过程折叠 / 吸顶提问）──────────────────────
+
+/**
+ * 四档的补充说明。
+ *
+ * 标题取 `EXECUTION_TRACE_DISPLAY_MODE_LABELS`（与聊天页渲染共用同一份文案），
+ * 这里只补「这一档具体会发生什么」——只说「过程折叠」用户猜不到它和「简洁」
+ * 差在哪。
+ */
+const EXECUTION_TRACE_MODE_DESCRIPTIONS: Record<ExecutionTraceDisplayMode, string> = {
+  'never-collapse': '过程与卡片全部展开（覆盖下方「推理与工具调用」细项）',
+  'collapse-after-answer': '回合进行中实时展开，回答结束后收成一行摘要',
+  'collapse-always': '过程始终收成一行摘要，卡片按下方细项',
+  minimal: '只保留最终回答；待审批 / 失败的工具仍会显示',
+};
+
+const EXECUTION_TRACE_MODE_OPTIONS: SettingsOptionCard<ExecutionTraceDisplayMode>[] =
+  EXECUTION_TRACE_DISPLAY_MODES.map((mode) => ({
+    value: mode,
+    label: EXECUTION_TRACE_DISPLAY_MODE_LABELS[mode],
+    description: EXECUTION_TRACE_MODE_DESCRIPTIONS[mode],
+  }));
+
+function MessageDisplaySection() {
+  const executionTraceMode = useDisplayPreferencesStore((s) => s.executionTraceMode);
+  const setExecutionTraceMode = useDisplayPreferencesStore((s) => s.setExecutionTraceMode);
+  const showPinnedQuestion = useDisplayPreferencesStore((s) => s.showPinnedQuestion);
+  const setShowPinnedQuestion = useDisplayPreferencesStore((s) => s.setShowPinnedQuestion);
+
+  return (
+    <section style={SS}>
+      <h3 style={ST}>消息展示</h3>
+      <SettingsOptionCardRow
+        title="折叠执行过程"
+        description="选择对话中思考、工具调用、读写文件等执行过程的折叠方式。段内每张卡片的展开态由下方「推理与工具调用」控制，但选「完全不折叠」时会覆盖那些细项（过程与卡片一并展开）。"
+        options={EXECUTION_TRACE_MODE_OPTIONS}
+        value={executionTraceMode}
+        onChange={setExecutionTraceMode}
+        ariaLabel="执行过程折叠方式"
+        minCardWidth={160}
+      />
+      <div style={{ marginTop: 8 }}>
+        <SettingRow
+          title="吸顶显示提问"
+          description="开启后，滚动查看回复时，当前轮的提问会固定显示在对话区域顶部；关闭后不显示。"
+          checked={showPinnedQuestion}
+          onChange={setShowPinnedQuestion}
+        />
+      </div>
+    </section>
   );
 }
 

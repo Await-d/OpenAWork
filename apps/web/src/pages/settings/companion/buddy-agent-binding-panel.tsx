@@ -15,6 +15,7 @@ import {
   type CompanionSpriteSpecies,
 } from '../../../components/chat/companion/companion-sprite-model.js';
 import type { BuddyAgentBindings } from '../../../components/chat/companion/use-buddy-voice-preferences.js';
+import { confirmAction } from '@openAwork/shared-ui';
 import type { BuddyAgentOption } from './use-buddy-agent-binding-manager.js';
 import {
   SettingsOptionCardRow,
@@ -277,16 +278,19 @@ export function BuddyAgentBindingPanel({
     lastHydratedSnapshotRef.current = savedDraftSnapshot;
   }
 
-  function handleAgentSelectionChange(nextAgentId: string) {
+  async function handleAgentSelectionChange(nextAgentId: string) {
     if (!nextAgentId || nextAgentId === selectedAgentId) {
       onSelectAgentId(nextAgentId);
       return;
     }
 
-    if (isDirty && typeof globalThis.window !== 'undefined') {
-      const shouldContinue = globalThis.window.confirm(
-        '当前 Agent 的 Buddy 绑定还有未保存修改。继续切换会丢失这些草稿，是否继续？',
-      );
+    if (isDirty) {
+      const shouldContinue = await confirmAction({
+        title: '放弃未保存的修改',
+        description: '当前 Agent 的 Buddy 绑定还有未保存修改，继续切换会丢失这些草稿。',
+        confirmLabel: '放弃修改并切换',
+        tone: 'danger',
+      });
       if (!shouldContinue) {
         return;
       }
@@ -396,7 +400,7 @@ export function BuddyAgentBindingPanel({
                   type="button"
                   aria-pressed={selected}
                   disabled={submitting}
-                  onClick={() => handleAgentSelectionChange(agent.id)}
+                  onClick={() => void handleAgentSelectionChange(agent.id)}
                   style={{
                     ...QUIET_BUTTON,
                     height: 30,
@@ -434,7 +438,7 @@ export function BuddyAgentBindingPanel({
               aria-label="Buddy 绑定 Agent"
               disabled={submitting}
               value={selectedAgentId}
-              onChange={(event) => handleAgentSelectionChange(event.target.value)}
+              onChange={(event) => void handleAgentSelectionChange(event.target.value)}
               style={IS}
             >
               {agentOptions.map((agent) => (

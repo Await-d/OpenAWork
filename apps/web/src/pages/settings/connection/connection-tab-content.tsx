@@ -22,6 +22,8 @@ import { UpstreamRetrySection } from './upstream-retry-section.js';
 import { SubagentLimitsSection } from './SubagentLimitsSection.js';
 import { SubagentModelPolicySection } from './SubagentModelPolicySection.js';
 import { MessageLimitsSection } from './message-limits-section.js';
+import { CompactionSettingsSection } from './compaction-settings-section.js';
+import type { SettingsCompactionPolicy } from '@openAwork/web-client';
 
 /** 区域分组标题——比 ST 更大，用于二级信息架构 */
 const GROUP_TITLE: CSSProperties = {
@@ -74,6 +76,14 @@ const SS_TIGHT: CSSProperties = {
 };
 
 interface ConnectionTabContentProps {
+  compactionSettings: SettingsCompactionPolicy;
+  savedCompactionSettings: SettingsCompactionPolicy;
+  loadingCompactionSettings: boolean;
+  savingCompactionSettings: boolean;
+  compactionSettingsLoadError: string | null;
+  compactionSettingsSaveError: string | null;
+  onCompactionSettingsChange: (settings: SettingsCompactionPolicy) => void;
+  onSaveCompactionSettings: () => void;
   providers: AIProviderRef[];
   activeSelection: ActiveSelectionRef;
   defaultThinking: ThinkingDefaultsRef;
@@ -156,6 +166,14 @@ interface ConnectionTabContentProps {
 }
 
 export function ConnectionTabContent({
+  compactionSettings,
+  savedCompactionSettings,
+  loadingCompactionSettings,
+  savingCompactionSettings,
+  compactionSettingsLoadError,
+  compactionSettingsSaveError,
+  onCompactionSettingsChange,
+  onSaveCompactionSettings,
   providers,
   activeSelection,
   defaultThinking,
@@ -375,6 +393,23 @@ export function ConnectionTabContent({
       </div>
 
       <MessageLimitsSection />
+
+      <div style={GROUP_WRAPPER}>
+        <div style={GROUP_HEADER}>
+          <h3 style={GROUP_TITLE}>会话压缩</h3>
+          <p style={GROUP_DESC}>控制自动压缩触发余量与历史保留方式，按当前账号全局生效。</p>
+        </div>
+        <CompactionSettingsSection
+          settings={compactionSettings}
+          savedSettings={savedCompactionSettings}
+          loading={loadingCompactionSettings}
+          saving={savingCompactionSettings}
+          loadError={compactionSettingsLoadError}
+          saveError={compactionSettingsSaveError}
+          onChange={onCompactionSettingsChange}
+          onSave={onSaveCompactionSettings}
+        />
+      </div>
 
       {/* ───── 区域二：调用策略 ───── */}
       <div style={GROUP_WRAPPER}>

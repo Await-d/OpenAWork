@@ -289,7 +289,7 @@ describe('buildTroubleshootBundleMarkdown', () => {
     expect(markdown).toContain('| 失败 |');
   });
 
-  it('按性质拆分待排查项：工具守卫、用户中止、网络中断与需人工判断', () => {
+  it('按性质拆分待排查项：工具守卫、客户端断开、网络中断与需人工判断', () => {
     const markdown = buildTroubleshootBundleMarkdown(
       baseInput({
         diagnostics: [
@@ -344,7 +344,7 @@ describe('buildTroubleshootBundleMarkdown', () => {
     expect(markdown).toContain('  - 需人工判断：1 项');
     expect(markdown).toContain('  - 工具守卫拒绝（模型参数不合工具契约）：1 项');
     expect(markdown).toContain('  - 网络 / 超时：2 项');
-    expect(markdown).toContain('  - 用户主动中止：1 项');
+    expect(markdown).toContain('  - 客户端主动断开：1 项');
   });
 
   it('无可忽略项时不输出性质拆分（避免把概览撑成新噪音源）', () => {
@@ -406,8 +406,12 @@ describe('summarizeIssues 性质拆分', () => {
       workers: [{ id: 'w-1', name: 'worker', status: 'error' }],
     });
 
-    const { other, toolGuard, benignExit, transport, userAbort } = summary.breakdown;
-    expect(other + toolGuard + benignExit + transport + userAbort).toBe(summary.total);
+    const { other, toolGuard, benignExit, transport, capabilityUnavailable, userAbort } =
+      summary.breakdown;
+    // 求和用 `Object.values` 而不是展开字段：新增类别时不必改这一行，
+    // 而「各项之和 = 合计」这条不变量对每个新类别自动成立。
+    const breakdownSum = Object.values(summary.breakdown).reduce((sum, value) => sum + value, 0);
+    expect(breakdownSum).toBe(summary.total);
     // 守卫 1、中止 1、子调用 1、Worker 异常 1；batch 包装被剔除，同条日志去重。
     expect(toolGuard).toBe(1);
     expect(userAbort).toBe(1);
@@ -415,6 +419,67 @@ describe('summarizeIssues 性质拆分', () => {
     expect(other).toBe(2);
     expect(summary.total).toBe(4);
     expect(summary.duplicatedLogs).toBe(1);
+  });
+
+  it('HTTP 501 归入「能力未启用」，不再算需人工判断', () => {
+    const summary = summarizeIssues({
+      diagnostics: [],
+      errorLogs: [
+        {
+          level: 'error',
+          message: 'GET /ssh/files → 501',
+          timestamp: 0,
+          requestId: 'req-sftp-501',
+          // 真实形状：`request_workflow` 的步骤数组，501 藏在 `fields.statusCode` 里。
+          output: [
+            {
+              name: 'request.handle',
+              status: 'error',
+              fields: { method: 'GET', path: '/ssh/files', statusCode: 501 },
+              children: [
+                {
+                  name: 'ssh.files.list',
+                  status: 'error',
+                  message: '远端服务器未启用 SFTP 子系统…',
+                },
+              ],
+            },
+          ],
+        },
+      ],
+      workers: [],
+    });
+
+    // 关键：这类记录的 message 已经带可执行指引（启用远端 sftp 或改用远端命令），
+    // 读者不需要再判断什么；留在 `other` 只会把真缺陷淹掉。
+    expect(summary.breakdown.capabilityUnavailable).toBe(1);
+    expect(summary.breakdown.other).toBe(0);
+    expect(summary.total).toBe(1);
+  });
+
+  it('并发保护（SESSION_ALREADY_RUNNING）归入独立类别，不再算需人工判断', () => {
+    const summary = summarizeIssues({
+      diagnostics: [
+        {
+          filePath: 'route:SESSION_CONFLICT',
+          message: '当前会话已有请求正在运行。',
+          severity: 'error',
+          requestId: 'req-session-conflict',
+          sessionId: 'ses-1',
+          toolName: 'route:SESSION_CONFLICT',
+          // 真实形状：网关返回的结构化错误码，不是文案。
+          output: { message: '当前会话已有请求正在运行。', code: 'SESSION_ALREADY_RUNNING' },
+        },
+      ],
+      errorLogs: [],
+      workers: [],
+    });
+
+    // 这是预期行为而非缺陷：前端把它回流到待发队列（内容不丢，只延后发送）。
+    // 留在 `other` 会让「连发两条消息」这种常态操作天天顶高「需人工判断」。
+    expect(summary.breakdown.concurrencyGuard).toBe(1);
+    expect(summary.breakdown.other).toBe(0);
+    expect(summary.total).toBe(1);
   });
 
   it('传输标记只认句式：heredoc 的 EOF 与源码里的错误码常量不得误判', () => {
@@ -505,6 +570,184 @@ describe('summarizeIssues 性质拆分', () => {
     expect(summary.breakdown.other).toBe(1);
   });
 
+  it('客户端断开的 499 workflow 记录归入客户端主动断开', () => {
+    // 真实形态：`runtime/request-workflow.ts` 的 `onRequestAbort` 落
+    // `flushRequestWorkflow(request, 499, 'request aborted')`，output 是
+    // **workflow 步骤数组**，499 在 fields.statusCode 里。此前 `readOutputField`
+    // 只读对象字段，取不到任何信号 ⇒ 全部落进「需人工判断」。
+    const summary = summarizeIssues({
+      diagnostics: [],
+      errorLogs: [
+        {
+          level: 'error',
+          message: 'request aborted',
+          source: 'request_workflow',
+          timestamp: Date.parse('2026-11-28T11:59:52.000Z'),
+          requestId: '686d1776-6796-4e68-9411-d8d500eb53ce',
+          output: [
+            {
+              name: 'request.handle',
+              status: 'error',
+              message: 'request aborted',
+              durationMs: 855,
+              fields: { method: 'GET', path: '/sessions/x/status', statusCode: 499 },
+            },
+          ],
+        },
+      ],
+      workers: [],
+    });
+
+    expect(summary.breakdown.userAbort).toBe(1);
+    expect(summary.breakdown.other).toBe(0);
+  });
+
+  it('单文件 edit 的两条校验失败文案归入工具守卫', () => {
+    // `Edit #` 前缀只覆盖 `multi_edit` 与远程多段编辑；单文件 `edit` 走的是
+    // `edit-replacers.ts` / `edit-tools.ts` 里两条**不带前缀**的文案。漏收它们
+    // 会让最常见的模型参数错误落进「需人工判断」（2026-12-01 排障包里 2 项）。
+    const summary = summarizeIssues({
+      diagnostics: [
+        {
+          filePath: 'edit',
+          message:
+            'Could not find oldString in the file. It must match exactly, including whitespace, indentation, and line endings. STOP: Read the file immediately to see its actual current state before retrying the edit.',
+          severity: 'error',
+          requestId: 'call_edit_old_string_missing',
+        },
+        {
+          filePath: 'edit',
+          message:
+            'newString must be different from oldString. STOP: Read the file immediately to see its actual current state before retrying the edit.',
+          severity: 'error',
+          requestId: 'call_edit_noop',
+        },
+      ],
+      errorLogs: [],
+      workers: [],
+    });
+
+    expect(summary.breakdown.toolGuard).toBe(2);
+    expect(summary.breakdown.other).toBe(0);
+  });
+
+  it('message 说 aborted 但步骤里没有 499 时仍留在需人工判断', () => {
+    // 只认 message 会把「原因未知的 499」一并藏掉，两条判据必须同时成立。
+    const summary = summarizeIssues({
+      diagnostics: [],
+      errorLogs: [
+        {
+          level: 'error',
+          message: 'request aborted',
+          source: 'request_workflow',
+          timestamp: Date.parse('2026-11-28T11:59:52.000Z'),
+          requestId: 'req-aborted-without-499',
+          output: [{ name: 'request.handle', status: 'error', fields: { statusCode: 500 } }],
+        },
+      ],
+      workers: [],
+    });
+
+    expect(summary.breakdown.userAbort).toBe(0);
+    expect(summary.breakdown.other).toBe(1);
+  });
+
+  it('多行命令拒绝归入工具守卫拒绝（与 sudo 同口径）', () => {
+    const summary = summarizeIssues({
+      diagnostics: [
+        {
+          filePath: 'bash',
+          message:
+            'Multi-line commands are not allowed; chain with && (bash/pwsh) or `; if ($?) { ... }`',
+          severity: 'error',
+          requestId: 'req-multiline',
+        },
+      ],
+      errorLogs: [],
+      workers: [],
+    });
+
+    expect(summary.breakdown.toolGuard).toBe(1);
+    expect(summary.breakdown.other).toBe(0);
+  });
+
+  it('run_code 转述的工具守卫拒绝归入工具守卫，不得顶高「需人工判断」', () => {
+    // 2026-12-01 排障包现场：同一次 run_code 调用留下两条记录 —— 子调用
+    // `call_...:code:0` 被判成 tool-guard，run_code 本身却是 `Tool error: run_code`。
+    // 后者是前者经「工具 <名> 返回错误：」+ `Error: ` 两层信封转述的结果。
+    const wrapped = 'Error: 工具 bash 返回错误：Command substitution `$(...)` is not allowed.';
+    const summary = summarizeIssues({
+      diagnostics: [
+        {
+          filePath: 'bash',
+          message: 'Command substitution `$(...)` is not allowed.',
+          severity: 'error',
+          requestId: 'call_guard:code:0',
+          toolName: 'bash',
+        },
+        {
+          // 新数据：网关摘要已提取 failure.message，message 直接是信封形态。
+          filePath: 'run_code',
+          message: wrapped,
+          severity: 'error',
+          requestId: 'call_guard',
+          toolName: 'run_code',
+        },
+        {
+          // 存量数据：message 仍是兜底的 `Tool error: run_code`，真错误在 failure.message。
+          filePath: 'run_code',
+          message: 'Tool error: run_code',
+          severity: 'error',
+          requestId: 'call_legacy',
+          toolName: 'run_code',
+          output: {
+            ok: false,
+            calls: [{ tool: 'bash', status: 'error', isError: true }],
+            failure: { kind: 'exception', message: wrapped },
+          },
+        },
+        {
+          // 另一种信封动词：子工具**抛异常**（code.ts 的「执行失败」分支）。
+          filePath: 'run_code',
+          message: 'Error: 工具 write 执行失败：目标路径超出当前工作区范围：/tmp/x',
+          severity: 'error',
+          requestId: 'call_guard_write',
+          toolName: 'run_code',
+        },
+      ],
+      errorLogs: [],
+      workers: [],
+    });
+
+    expect(summary.breakdown.toolGuard).toBe(4);
+    expect(summary.breakdown.other).toBe(0);
+  });
+
+  it('不含 run_code 信封的守卫文案仍留在需人工判断（不得放宽成包含匹配）', () => {
+    // `grep 'Command substitution' src/x.ts` 的失败回显会包含守卫文案，但它不是
+    // 守卫拒绝。只剥已知信封、不做 includes，才不会把真缺陷藏进「可忽略」。
+    const summary = summarizeIssues({
+      diagnostics: [
+        {
+          filePath: 'bash',
+          message: 'Tool error: bash',
+          severity: 'error',
+          requestId: 'req-grep-guard-literal',
+          output: {
+            kind: 'exit',
+            exitCode: 1,
+            output: 'src/x.ts:12: throw new Error("Command substitution is not allowed")',
+          },
+        },
+      ],
+      errorLogs: [],
+      workers: [],
+    });
+
+    expect(summary.breakdown.toolGuard).toBe(0);
+    expect(summary.breakdown.other).toBe(1);
+  });
+
   it('被 SIGTERM / SIGINT 打断的命令归入用户中止，SIGKILL 不得被当成可忽略', () => {
     const summary = summarizeIssues({
       diagnostics: [
@@ -552,5 +795,63 @@ describe('summarizeIssues 性质拆分', () => {
     expect(summary.breakdown.userAbort).toBe(3);
     expect(summary.breakdown.other).toBe(1);
     expect(summary.total).toBe(4);
+  });
+});
+
+describe('诊断明细的性质标注', () => {
+  it('可归因的条目在明细里标出性质，`other` 不标', () => {
+    const markdown = buildTroubleshootBundleMarkdown(
+      baseInput({
+        diagnostics: [
+          {
+            filePath: 'bash',
+            message: 'Tool error: bash',
+            severity: 'error',
+            requestId: 'req-grep-no-match',
+            // 真实形态：grep 无匹配 → exit 1，但语义上不是失败。
+            output: { kind: 'exit', exitCode: 1, benignExit: true, output: '' },
+          },
+          {
+            filePath: 'bash',
+            message: 'Tool error: bash',
+            severity: 'error',
+            requestId: 'req-real-failure',
+            output: { kind: 'exit', exitCode: 2, output: 'error TS2304' },
+          },
+        ],
+      }),
+    );
+
+    // 概览与明细必须同口径：只数概览会让读者逐条看时把 benign exit 当成缺陷。
+    expect(markdown).toContain('- 性质：退出码语义正常（未匹配 / 有差异，非失败）');
+    // 只有一条有归因；`other` 那条不写「性质」行（写了只是噪音）。
+    expect(markdown.match(/^- 性质：/gm)).toHaveLength(1);
+  });
+
+  it('错误日志明细同样标出性质（与概览口径一致）', () => {
+    const markdown = buildTroubleshootBundleMarkdown(
+      baseInput({
+        errorLogs: [
+          {
+            level: 'error',
+            message: 'request aborted',
+            source: 'request_workflow',
+            timestamp: Date.parse('2026-12-02T00:03:54.000Z'),
+            requestId: 'wf-abort',
+            output: [
+              {
+                name: 'request.handle',
+                status: 'error',
+                fields: { method: 'GET', path: '/sessions/x/status', statusCode: 499 },
+              },
+            ],
+          },
+        ],
+      }),
+    );
+
+    // 概览说「客户端主动断开：1 项」，明细里必须能对上号——否则读者只能回头数。
+    expect(markdown).toContain('  - 客户端主动断开：1 项');
+    expect(markdown).toContain('- 性质：客户端主动断开（切会话 / 取消轮询 / 等待超时）');
   });
 });

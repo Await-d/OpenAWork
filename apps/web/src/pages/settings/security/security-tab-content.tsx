@@ -17,6 +17,7 @@ import { groupDiagnosticsByFile } from '../state/settings-derived.js';
 import { BP, SS, ST, UV } from '../shared/settings-section-styles.js';
 import { AccountNameSection } from './account-name-section.js';
 import { AccountPasswordSection } from './account-password-section.js';
+import { TwoFactorSection } from './two-factor-section.js';
 import { NotificationPreferencePanel } from './notification-preference-panel.js';
 import { useTelemetry } from '../../../hooks/use-telemetry.js';
 
@@ -51,6 +52,7 @@ export function SecurityTabContent({
     <>
       <AccountNameSection />
       <AccountPasswordSection />
+      <TwoFactorSection />
       <NotificationPreferencePanel />
       <section style={SS}>
         <h3 style={ST}>权限规则</h3>

@@ -226,3 +226,19 @@ export const BS_GHOST: CSSProperties = {
   border: '1px solid var(--border-default)',
   color: 'var(--fg-default)',
 };
+
+/**
+ * 只读路径展示框（等宽 + 单行省略 + title 看全文）。
+ *
+ * 设置页里展示绝对路径的地方共用一份：`white-space: nowrap` + `text-overflow`
+ * 是刻意的——路径换行会把整节撑高，而单行省略配合 `title` 才能既不占版面又不丢信息。
+ */
+export const PATH_BOX: CSSProperties = {
+  ...IS,
+  flex: 1,
+  fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
+  fontSize: 11,
+  whiteSpace: 'nowrap',
+  overflow: 'hidden',
+  textOverflow: 'ellipsis',
+};

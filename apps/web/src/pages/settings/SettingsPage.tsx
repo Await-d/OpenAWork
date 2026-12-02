@@ -22,6 +22,7 @@ import {
 import { useCompactSettingsLayout } from './shared/use-compact-settings-layout.js';
 import { useSettingsEnvironment } from './shared/use-settings-environment.js';
 import { useSettingsUpstreamRetry } from './connection/use-settings-upstream-retry.js';
+import { useSettingsCompaction } from './connection/use-settings-compaction.js';
 import { WorkspaceTabContent } from './workspace/workspace-tab-content.js';
 import { useGitHubTriggerAgentOptions } from './workspace/use-github-trigger-agent-options.js';
 import { SecurityTabContent } from './security/security-tab-content.js';
@@ -30,6 +31,7 @@ import { MemoryTabContent } from './memory/memory-tab-content.js';
 import { CompanionTabContent } from './companion/companion-tab-content.js';
 import { PluginsTabContent } from './plugins/plugins-tab-content.js';
 import { DesktopTabContent } from './desktop/desktop-tab-content.js';
+import { StorageTabContent } from './storage/storage-tab-content.js';
 import { useMemoryManagement } from './memory/use-memory-management.js';
 import { useSettingsTabActions } from './shared/use-settings-tab-actions.js';
 import { useSettingsProviders } from './shared/use-settings-providers.js';
@@ -89,6 +91,10 @@ export default function SettingsPage() {
     setUpstreamRetryMaxRetries,
     upstreamRetryMaxRetries,
   } = useSettingsUpstreamRetry({ gatewayUrl, token });
+  const compactionSettingsState = useSettingsCompaction({ gatewayUrl, token });
+  React.useEffect(() => {
+    if (activeTab === 'connection') void compactionSettingsState.loadSettings();
+  }, [activeTab, compactionSettingsState.loadSettings]);
 
   const saveCustomBaseUrl = React.useCallback(() => {
     setCustomBaseUrlSaved(true);
@@ -385,6 +391,16 @@ export default function SettingsPage() {
               <div style={{ width: '100%' }}>
                 {activeTab === 'connection' && (
                   <ConnectionTabContent
+                    compactionSettings={compactionSettingsState.settings}
+                    savedCompactionSettings={compactionSettingsState.savedSettings}
+                    loadingCompactionSettings={compactionSettingsState.loading}
+                    savingCompactionSettings={compactionSettingsState.saving}
+                    compactionSettingsLoadError={compactionSettingsState.loadError}
+                    compactionSettingsSaveError={compactionSettingsState.saveError}
+                    onCompactionSettingsChange={compactionSettingsState.setSettings}
+                    onSaveCompactionSettings={() => {
+                      void compactionSettingsState.saveSettings();
+                    }}
                     providers={providers}
                     activeSelection={activeSelection}
                     defaultThinking={defaultThinking}
@@ -574,6 +590,7 @@ export default function SettingsPage() {
                   />
                 )}
                 {activeTab === 'about' && <AboutPage />}
+                {activeTab === 'storage' && <StorageTabContent />}
                 {isEmbeddedRouteTab(activeTab) && (
                   <div
                     style={{

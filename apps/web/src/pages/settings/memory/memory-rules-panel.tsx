@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { confirmAction } from '@openAwork/shared-ui';
 import { createMemoriesClient } from '@openAwork/web-client';
 import type { MemoryRuleEntry, MemoryScope, MemoryScopeType } from '@openAwork/web-client';
 import { SS, ST } from '../shared/settings-section-styles.js';
@@ -208,12 +209,21 @@ function RulesEditor({
             type="button"
             disabled={busy}
             onClick={() => {
-              if (!window.confirm(`确认删除规则“${rule.name}”？`)) return;
-              void act(async () => {
-                const result = await createMemoriesClient(gatewayUrl).deleteRule(token, rule.id);
-                if (!result.ok) throw new Error('规则删除失败');
-                return '规则已删除';
-              });
+              void (async () => {
+                const confirmed = await confirmAction({
+                  title: '删除记忆规则',
+                  description: '该规则将被永久删除，删除后无法恢复。',
+                  detail: rule.name,
+                  confirmLabel: '删除',
+                  tone: 'danger',
+                });
+                if (!confirmed) return;
+                await act(async () => {
+                  const result = await createMemoriesClient(gatewayUrl).deleteRule(token, rule.id);
+                  if (!result.ok) throw new Error('规则删除失败');
+                  return '规则已删除';
+                });
+              })();
             }}
           >
             删除规则

@@ -49,11 +49,18 @@ function codeBlock(value: unknown): string {
  * 问题性质。
  *
  * 「待排查问题合计」把所有 `is_error` 记录一视同仁，于是一份真实排障包里
- * 41 项中有 39 项是「模型参数被守卫拦下」「用户按了中止」「网络对端断开」，
+ * 41 项中有 39 项是「模型参数被守卫拦下」「客户端断开了请求」「网络对端断开」，
  * 真正的产品缺陷（2 项）被淹掉。分类不改合计口径，只是把可判定的噪音
  * 单独标出，让读者先看 `other`。
  */
-export type IssueCategory = 'user-abort' | 'tool-guard' | 'benign-exit' | 'transport' | 'other';
+export type IssueCategory =
+  | 'user-abort'
+  | 'tool-guard'
+  | 'benign-exit'
+  | 'transport'
+  | 'capability-unavailable'
+  | 'concurrency-guard'
+  | 'other';
 
 export interface IssueBreakdown {
   /** 需人工判断（默认类别，含 Worker 异常）。 */
@@ -71,9 +78,55 @@ export interface IssueBreakdown {
   benignExit: number;
   /** 网络中断 / 超时。 */
   transport: number;
-  /** 用户主动中止。 */
+  /**
+   * 能力未启用：服务端明确返回 501，表示该功能在当前环境不可用。
+   *
+   * 典型是远端 sshd 未启用 SFTP 子系统（`GET /ssh/files` → 501）。这类记录的
+   * `message` 已经带可执行指引（「请在远端 sshd 配置中启用 sftp…」），既不是
+   * 产品缺陷，也不需要读者自己去查——它只差一个「配置好远端」的动作。
+   *
+   * 之前它落在 `other`（需人工判断），而每份排障包里 `other` 越小、
+   * 真缺陷越显眼。
+   */
+  capabilityUnavailable: number;
+  /**
+   * 客户端主动断开在途请求。
+   *
+   * 不止「用户点了停止」：SPA 切会话 / effect 清理 / 取消轮询 / 等待超时都会
+   * abort。标签必须写「客户端主动断开」，否则「服务端慢到客户端放弃」会被读成
+   * 「用户自己按了取消」—— 正好把性能问题伪装成噪音。
+   */
   userAbort: number;
+  /**
+   * 并发保护：同一会话已有在途回合，网关的单飞锁拒绝了这次请求。
+   *
+   * 这是**预期行为**，不是缺陷：前端在 `run-send-message.ts` 里按
+   * `SESSION_ALREADY_RUNNING` 把消息回流到待发队列（内容不丢，只延后发送），
+   * 用户看到的是「已加入待发送」。
+   *
+   * 放进 `other` 的代价：用户每连发两条消息就会多一条「需人工判断」，
+   * 而这类记录在长会话里是常态，会把真缺陷的注意力稀释掉。
+   */
+  concurrencyGuard: number;
 }
+
+/**
+ * 分类的中文标签。
+ *
+ * 必须**同时**用在概览与每条明细上：概览的拆分只说明「总数里有多少可忽略」，
+ * 而读者（人或 AI）逐条看记录时看到的是 `严重级别：error` —— 一条 `grep` 无匹配
+ * 的 benign exit 与一次真正的执行失败在明细里长得完全一样，只能靠回头数概览去
+ * 反推是哪两条。把分类落到每条记录上，两边口径才一致。
+ */
+const ISSUE_CATEGORY_LABELS: Record<IssueCategory, string> = {
+  'user-abort': '客户端主动断开（切会话 / 取消轮询 / 等待超时）',
+  'tool-guard': '工具守卫拒绝（模型参数不合工具契约）',
+  'benign-exit': '退出码语义正常（未匹配 / 有差异，非失败）',
+  transport: '网络 / 超时',
+  'capability-unavailable': '能力未启用（服务端不支持该功能，已给出配置指引）',
+  'concurrency-guard': '并发保护（上一回合仍在跑，消息已回流到待发队列）',
+  other: '需人工判断',
+};
 
 export interface IssueCountSummary {
   /** 去重后的待排查问题合计（诊断记录 + 错误日志 + Worker 异常）。 */
@@ -92,18 +145,81 @@ export interface IssueCountSummary {
  * 自己的契约，而不是猜测语义：它们都表示「模型给的参数被守卫生效拦下」。
  *
  * 网关若改了措辞，这里会退化成 `other` —— 宁可多报，也不能把真缺陷误藏进
- * 「可忽略」。`Edit #` 覆盖 `edit` / `multi_edit` 的逐条校验失败
- * （oldString 不存在、newString 与原文相同）。
+ * 「可忽略」。
+ *
+ * `Edit #` 只覆盖 **`multi_edit` 与远程多段编辑** 的逐条校验失败
+ * （`multi-edit-tool.ts` / `ssh-remote-execution.ts`）。单文件 `edit` 走的是另外
+ * 两条**不带前缀**的文案 —— `edit-replacers.ts` 的「oldString 不存在」与
+ * `edit-tools.ts` 的「newString 与原文相同」—— 必须单独列出：这两类是最常见
+ * 的模型参数错误，漏掉会让它们全落进 `other`，把「需人工判断」顶高。
  */
 const TOOL_GUARD_MESSAGE_PREFIXES: readonly string[] = [
   'You must read file',
   'Edit #',
+  'Could not find oldString',
+  'newString must be different',
   'Command substitution',
   'Backtick command substitution',
   'Workdir is outside current session workspace',
   '目标路径超出当前工作区范围',
   'sudo is not allowed',
+  // 多行命令拒绝（`DISALLOWED_PATTERNS` 的 `[\r\n]` 条目）：与 sudo 同类，
+  // 模型给了不合契约的参数、被守卫拦下，不是产品故障。
+  'Multi-line commands are not allowed',
 ];
+
+/**
+ * `run_code` 子调用失败的**两层信封**。
+ *
+ * 网关 `tools/sandbox/handlers/code.ts` 把子工具失败包成
+ * `工具 <名> 返回错误：<子工具输出>` / `工具 <名> 执行失败：<异常>`；随后
+ * `node-vm-provider.ts` 的 `buildExceptionDetail` 用 `String(error)` 取文本，
+ * 又补上一层 `<ErrorName>: `，最终落库形如：
+ *
+ *   `Error: 工具 bash 返回错误：Command substitution \`$(...)\` is not allowed.`
+ *
+ * 不剥这两层，`TOOL_GUARD_MESSAGE_PREFIXES` 的 `startsWith` 全部失配：**同一个**
+ * 守卫拒绝会因为「直接调 bash」还是「经 run_code 调 bash」被分到两类，后者顶高
+ * 「需人工判断」—— 2026-12-01 的排障包里正是如此（同一次 run_code 调用留下两条
+ * 记录：子调用是 tool-guard，run_code 本身却是 other）。
+ *
+ * 只剥**已知的**信封（可选错误名前缀 + 工具名 + 两种固定动词），不做 `includes`：
+ * 放宽成包含会让「模型 grep 到守卫文案」的命令输出被误判成可忽略。
+ *
+ * 前端 `tool-failure-view.ts` 的 `RUN_CODE_TOOL_ERROR_PREFIX` 处理的是**另一层**：
+ * 它把 run_code 的错误渲染成卡片，只需剥「工具 <名> 返回错误：」，因为调用方传入
+ * 的 candidate 已经过上游处理；本函数的输入来自 `buildExceptionDetail` 的
+ * `String(error)`，所以必须多剥一层 `<ErrorName>: `。两处不要合并成一个正则 ——
+ * 合并会让 UI 把任意 `Error: xxx`（例如桌面桥报错）都当成 run_code 信封。
+ */
+const RUN_CODE_TOOL_ERROR_ENVELOPE =
+  /^(?:(?:\w*Error)\s*:\s*)*工具\s+[A-Za-z_][\w.]*\s+(?:返回错误|执行失败)\s*[:：]\s*/;
+
+function stripRunCodeToolErrorEnvelope(message: string): string {
+  const stripped = message.replace(RUN_CODE_TOOL_ERROR_ENVELOPE, '');
+  // 剥完为空说明整段就是一个前缀（不太可能，但别把候选清成空串）。
+  return stripped.length > 0 ? stripped : message;
+}
+
+/**
+ * 读取 `run_code` 输出的 `failure.message`（结构化契约，见 `code.ts`）。
+ *
+ * 只为**存量记录**兜底：网关的 `extractAuditSummary` 修好之前，`run_code` 诊断的
+ * `message` 一律是 `Tool error: run_code`，真实错误只留在 `output.failure.message`。
+ * 排障包的用途是回看过去，不能只让新数据正确。
+ *
+ * 判据是 `calls` 数组（run_code 的子调用账本）：只有它会出现这个形状，因此不会
+ * 把其它工具返回的 `failure` 字段误当错误文本。
+ */
+function readCodeRunFailureMessage(output: unknown): string | null {
+  if (output === null || typeof output !== 'object') return null;
+  const record = output as Record<string, unknown>;
+  if (!Array.isArray(record['calls'])) return null;
+  const failure = record['failure'];
+  if (failure === null || typeof failure !== 'object') return null;
+  const message = (failure as Record<string, unknown>)['message'];
+  return typeof message === 'string' && message.trim().length > 0 ? message : null;
+}
 
 /**
  * 网络层中断标记，出现在 bash 工具的 `output` 文本里。
@@ -183,6 +299,51 @@ function isInterruptedBySignal(output: unknown): boolean {
 }
 
 /**
+ * 判定一条记录是「客户端主动断开」。
+ *
+ * 这类记录来自 `runtime/request-workflow.ts` 的 `onRequestAbort` →
+ * `flushRequestWorkflow(request, 499, 'request aborted')`，形状与工具结果不同：
+ * `output` 是 **workflow 步骤数组**，499 藏在 `fields.statusCode` 里，而
+ * `readOutputField` 只读对象字段，于是取不到任何信号，全部落进「需人工判断」。
+ *
+ * 但 SPA 在切会话 / effect 清理 / 取消轮询时本来就会 abort 在途请求，这不是
+ * 服务端故障。两条判据同时成立才收：message 指向 abort **且** 步骤里确有 499
+ * —— 只认 message 会把「原因未知的 499」也一并藏掉。
+ */
+function isClientAbortedRequest(record: { message: string; output?: unknown }): boolean {
+  if (!/aborted/i.test(record.message)) return false;
+  const steps = record.output;
+  if (!Array.isArray(steps)) return false;
+  return steps.some((step) => {
+    if (step === null || typeof step !== 'object') return false;
+    const fields = (step as Record<string, unknown>)['fields'];
+    if (fields === null || typeof fields !== 'object') return false;
+    return (fields as Record<string, unknown>)['statusCode'] === 499;
+  });
+}
+
+/**
+ * 「能力未启用」：服务端返回 501（Not Implemented），表示该功能在当前环境不可用。
+ *
+ * 典型现场是远端 sshd 未启用 SFTP 子系统，`GET /ssh/files` 回 501 并附上
+ * 「请在远端 sshd 配置中启用 sftp（推荐 Subsystem sftp internal-sftp…）」——
+ * 这条指引本身已经是完整的处置方案，读者不需要再判断什么。
+ *
+ * 只认 **501 这个协议层状态码**，不匹配文案：网关的提示词会随版本改，
+ * 而状态码是事实。
+ */
+function isCapabilityUnavailable(record: { message: string; output?: unknown }): boolean {
+  const steps = record.output;
+  if (!Array.isArray(steps)) return false;
+  return steps.some((step) => {
+    if (step === null || typeof step !== 'object') return false;
+    const fields = (step as Record<string, unknown>)['fields'];
+    if (fields === null || typeof fields !== 'object') return false;
+    return (fields as Record<string, unknown>)['statusCode'] === 501;
+  });
+}
+
+/**
  * 判定一条记录的性质。
  *
  * 只认结构化信号与网关硬编码文案：`kind: 'aborted'` 由 bash 工具在用户中止时
@@ -197,12 +358,39 @@ function classifyIssue(record: { message: string; output?: unknown }): IssueCate
   if (isInterruptedBySignal(record.output)) return 'user-abort';
   if (kind === 'timeout') return 'transport';
 
+  // 客户端断开必须在「传输标记」之前判：workflow 记录的 output 是数组，
+  // 下面所有读字段的助手都拿不到东西，只能落到 `other`。
+  if (isClientAbortedRequest(record)) return 'user-abort';
+
+  // 能力未启用同样在传输标记之前判：501 是协议层事实，比任何文案匹配都硬。
+  if (isCapabilityUnavailable(record)) return 'capability-unavailable';
+
   // 退出码语义正常的退出，必须在传输标记之前判：`grep ': EOF'` 这类命令的
   // 自身输出会命中 `TRANSPORT_OUTPUT_MARKERS`，若先跑错误标记就会被错归成
   // 网络中断。`benignExit` 来自命令与退出码本身，是更强的结构信号。
   if (readOutputFlag(record.output, 'benignExit')) return 'benign-exit';
 
-  if (TOOL_GUARD_MESSAGE_PREFIXES.some((prefix) => record.message.startsWith(prefix))) {
+  // 并发保护同样在文案匹配之前判：它带结构化 `code`，比任何前缀匹配都硬。
+  // 只认网关自己写入的 `code`，不靠「已有请求正在运行」这句文案猜测（文案会改）。
+  if (readOutputField(record.output, 'code') === 'SESSION_ALREADY_RUNNING') {
+    return 'concurrency-guard';
+  }
+
+  // 先剥 `run_code` 的两层信封再匹配：同一个守卫拒绝经子调用转述后，正文前面会多出
+  // `<ErrorName>: 工具 <名> 返回错误：`，不剥就整类失配、落进「需人工判断」。
+  //
+  // 候选有两处：`message`（网关 `extractAuditSummary` 已能提取 `failure.message`，新
+  // 数据直接是信封形态）与 `output.failure.message`（**存量记录**的 message 只有
+  // `Tool error: run_code`，真正的错误留在这里）。
+  const guardTexts = [record.message, readCodeRunFailureMessage(record.output)].filter(
+    (text): text is string => text !== null,
+  );
+  const isToolGuard = guardTexts.some((text) =>
+    TOOL_GUARD_MESSAGE_PREFIXES.some((prefix) =>
+      stripRunCodeToolErrorEnvelope(text).startsWith(prefix),
+    ),
+  );
+  if (isToolGuard) {
     return 'tool-guard';
   }
 
@@ -217,6 +405,8 @@ function toBreakdownKey(category: IssueCategory): keyof IssueBreakdown {
   if (category === 'tool-guard') return 'toolGuard';
   if (category === 'benign-exit') return 'benignExit';
   if (category === 'transport') return 'transport';
+  if (category === 'capability-unavailable') return 'capabilityUnavailable';
+  if (category === 'concurrency-guard') return 'concurrencyGuard';
   return 'other';
 }
 
@@ -228,7 +418,12 @@ function toBreakdownKey(category: IssueCategory): keyof IssueBreakdown {
  */
 function buildIssueBreakdownLines(breakdown: IssueBreakdown): string[] {
   const ignorable =
-    breakdown.toolGuard + breakdown.benignExit + breakdown.transport + breakdown.userAbort;
+    breakdown.toolGuard +
+    breakdown.benignExit +
+    breakdown.transport +
+    breakdown.userAbort +
+    breakdown.capabilityUnavailable +
+    breakdown.concurrencyGuard;
   if (ignorable === 0) return [];
 
   const lines = [`  - 需人工判断：${breakdown.other} 项`];
@@ -241,8 +436,18 @@ function buildIssueBreakdownLines(breakdown: IssueBreakdown): string[] {
   if (breakdown.transport > 0) {
     lines.push(`  - 网络 / 超时：${breakdown.transport} 项`);
   }
+  if (breakdown.capabilityUnavailable > 0) {
+    lines.push(
+      `  - 能力未启用（服务端不支持该功能，已给出配置指引）：${breakdown.capabilityUnavailable} 项`,
+    );
+  }
+  if (breakdown.concurrencyGuard > 0) {
+    lines.push(
+      `  - 并发保护（上一回合仍在跑，消息已回流到待发队列）：${breakdown.concurrencyGuard} 项`,
+    );
+  }
   if (breakdown.userAbort > 0) {
-    lines.push(`  - 用户主动中止：${breakdown.userAbort} 项`);
+    lines.push(`  - 客户端主动断开：${breakdown.userAbort} 项`);
   }
   return lines;
 }
@@ -349,7 +554,9 @@ export function summarizeIssues(input: {
     toolGuard: 0,
     benignExit: 0,
     transport: 0,
+    capabilityUnavailable: 0,
     userAbort: 0,
+    concurrencyGuard: 0,
   };
   for (const category of [...categoriesByIdentity.values(), ...bareCategories]) {
     breakdown[toBreakdownKey(category)] += 1;
@@ -429,10 +636,13 @@ export function buildTroubleshootBundleMarkdown(input: TroubleshootBundleInput):
     lines.push('（无）', '');
   } else {
     input.diagnostics.forEach((diagnostic, index) => {
+      const category = classifyIssue(diagnostic);
       lines.push(
         `### ${index + 1}. ${diagnostic.message}`,
         '',
         `- 严重级别：${diagnostic.severity}`,
+        // `other` 就是「没判出来」，写出来只是噪音；有归因才补这一行。
+        ...(category === 'other' ? [] : [`- 性质：${ISSUE_CATEGORY_LABELS[category]}`]),
         `- 工具：${diagnostic.toolName ?? '-'}`,
         `- 文件：${diagnostic.filePath}`,
         `- 请求 ID：${diagnostic.requestId ?? '-'}`,
@@ -458,9 +668,14 @@ export function buildTroubleshootBundleMarkdown(input: TroubleshootBundleInput):
     lines.push('（无）', '');
   } else {
     input.errorLogs.forEach((log, index) => {
+      const category = classifyIssue(log);
       lines.push(
         `### ${index + 1}. ${log.message}`,
         '',
+        // 与诊断明细同口径：`ISSUE_CATEGORY_LABELS` 的约定是概览与明细都要标，
+        // 漏掉这一处会让「客户端主动断开 / 网络超时」在明细里完全看不出归属——
+        // 读者只能回头数概览，还不知道对应哪一条。
+        ...(category === 'other' ? [] : [`- 性质：${ISSUE_CATEGORY_LABELS[category]}`]),
         `- 来源：${log.source ?? 'settings'}`,
         `- 请求 ID：${log.requestId ?? '-'}`,
         `- 会话：${log.sessionId ?? '-'}`,
