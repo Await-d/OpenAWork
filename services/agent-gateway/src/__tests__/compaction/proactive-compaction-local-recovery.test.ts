@@ -27,8 +27,21 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock('../../session/session-compaction.js', () => ({
+  // 这些用例不覆盖 held 命中，给一个稳定签名即可（否则 orchestrator 取不到导出会抛错）。
+  buildPreparedSessionCompactionSignature: () => ({
+    history: 'test-history',
+    tail: 'test-tail',
+    model: 'test-model',
+    config: 'test-config',
+  }),
   executeSessionCompaction: mocks.executeSessionCompaction,
   isAutoCompactCircuitBreakerTripped: mocks.isAutoCompactCircuitBreakerTripped,
+  // 失败提醒要读「下次重试时间」：mock 缺这个导出会让失败路径抛错。
+  readNextAutoCompactionAt: () => undefined,
+}));
+vi.mock('../../session/compaction-failure-notification.js', () => ({
+  syncCompactionFailureNotification: vi.fn(),
+  clearCompactionFailureNotification: vi.fn(),
 }));
 vi.mock('../../message/message-v2-adapter.js', () => ({
   listSessionMessagesV2: mocks.listSessionMessagesV2,

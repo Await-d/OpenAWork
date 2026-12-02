@@ -1,5 +1,7 @@
+import { ESTIMATED_IMAGE_TOKENS } from '@openAwork/shared';
 import type { ChatMessage } from './message-model.js';
 import { estimateTokenCount } from './message-coercion.js';
+import { parseInputImageAttachments } from './message-content.js';
 import {
   createCompactionCardContent,
   parseAssistantEventContent,
@@ -290,7 +292,60 @@ function computeContextMessageTokens(message: ChatMessage): number {
     }
   }
 
-  return message.tokenEstimate ?? estimateTokenCount(message.content);
+  const textTokens = message.tokenEstimate ?? estimateTokenCount(message.content);
+  return textTokens + estimateMediaTokens(message);
+}
+
+/**
+ * 消息里**媒体 part** 的 token 成本（图片 / 音频 / 视频）。
+ *
+ * 媒体按**个数**计费而不是按编码长度：上游对每个 media part 收一个近似固定的
+ * token 数（OpenAI `detail:high` ≈ 1100、Anthropic ≈ 1600），与 base64 字节数无关。
+ * 不收这一段会让「1 张图 / 1 段音频 = 0 token」。
+ *
+ * **三种媒体同价**：网关的 `estimateMessageTokens`（`compaction-tail-budget.ts`）
+ * 把 `input_image` / `input_audio` / `input_video` 一起归到 `MEDIA_PAYLOAD_CHARS`，
+ * 客户端必须逐字对齐。两类入口都要数，缺一即单边低估：
+ * - 顶层 `input_image` / `input_audio` / `input_video` 各计一个；
+ * - `tool_result.attachments`（`computer_use` 截图、`read` 读图）每项计一个。
+ *
+ * 判定直接用 `item.type`（与 `parseInputImageContent` 内部同一口径）：三种媒体
+ * 无法用一个只认 image 的 helper 覆盖，硬拆成两套判定反而会漏。
+ *
+ * 常量与网关共用 `@openAwork/shared` 的 `ESTIMATED_IMAGE_TOKENS`——名字沿用历史的
+ * image，实际覆盖全部媒体类型。
+ *
+ * **已知近似**：音频（按秒计价）与视频（按帧计价）的真实成本与图片不同，网关统一
+ * 按图片上限计是刻意的粗估；客户端跟随而**不是**自行「算得更准」，否则两侧口径
+ * 又会分叉。
+ *
+ * **不变量**：`message.tokenEstimate` 只含文本（`thinking + text`），**不得**让它
+ * 开始包含媒体，否则这里会双算。
+ */
+function estimateMediaTokens(message: ChatMessage): number {
+  if (!Array.isArray(message.rawContent)) {
+    return 0;
+  }
+
+  let mediaCount = 0;
+  for (const item of message.rawContent) {
+    if (!item || typeof item !== 'object') {
+      continue;
+    }
+    switch (item.type) {
+      case 'input_image':
+      case 'input_audio':
+      case 'input_video':
+        mediaCount += 1;
+        break;
+      case 'tool_result':
+        mediaCount += parseInputImageAttachments(item.attachments)?.length ?? 0;
+        break;
+      default:
+        break;
+    }
+  }
+  return mediaCount * ESTIMATED_IMAGE_TOKENS;
 }
 
 export function extractNestedCompactionCardContent(content: string): string | null {

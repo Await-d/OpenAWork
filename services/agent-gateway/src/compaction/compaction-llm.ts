@@ -12,6 +12,13 @@ import {
 } from './compaction-prompt.js';
 import { microcompactMessages } from './microcompact.js';
 import { isContextOverflowErrorText } from './context-window-resolver.js';
+import { TRANSIENT_MESSAGE_PATTERNS } from './compaction-failure-reason.js';
+
+// 分类函数与 patterns 的单一真相在 `compaction-failure-reason.ts`（零依赖纯函数）：
+// 通知模块也要用它，不应为了一个字符串分类把 Effect / 上游运行时拖进去。
+// 这里保留同名导出，避免既有消费方改动。
+export { classifyCompactionFailureMessage } from './compaction-failure-reason.js';
+export type { CompactionFailureReason } from './compaction-failure-reason.js';
 
 /**
  * Filter out system messages from the conversation history before sending
@@ -205,23 +212,6 @@ export interface CompactionLlmResult {
   inputTokens: number;
   outputTokens: number;
 }
-
-const TRANSIENT_MESSAGE_PATTERNS = [
-  /rate limit/i,
-  /too many requests/i,
-  /\b429\b/,
-  /overloaded/i,
-  /internal server error/i,
-  /bad gateway/i,
-  /service unavailable/i,
-  /gateway timeout/i,
-  /fetch failed/i,
-  /socket hang up/i,
-  /ECONNRESET/i,
-  /ECONNREFUSED/i,
-  /ETIMEDOUT/i,
-  /EAI_AGAIN/i,
-];
 
 /**
  * 瞬时失败判定：优先读上游错误自带的结构化信号（`retryable` / `status`）。

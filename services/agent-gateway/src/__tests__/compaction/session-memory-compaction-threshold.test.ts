@@ -28,6 +28,13 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock('../../session/session-compaction.js', () => ({
+  // 这些用例不覆盖 held 命中，给一个稳定签名即可（否则 orchestrator 取不到导出会抛错）。
+  buildPreparedSessionCompactionSignature: () => ({
+    history: 'test-history',
+    tail: 'test-tail',
+    model: 'test-model',
+    config: 'test-config',
+  }),
   executeSessionCompaction: mocks.executeSessionCompaction,
   isAutoCompactCircuitBreakerTripped: mocks.isAutoCompactCircuitBreakerTripped,
 }));

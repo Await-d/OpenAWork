@@ -27,6 +27,13 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock('../../session/session-compaction.js', () => ({
+  // 这些用例不覆盖 held 命中，给一个稳定签名即可（否则 orchestrator 取不到导出会抛错）。
+  buildPreparedSessionCompactionSignature: () => ({
+    history: 'test-history',
+    tail: 'test-tail',
+    model: 'test-model',
+    config: 'test-config',
+  }),
   executeSessionCompaction: mocks.executeSessionCompaction,
   isAutoCompactCircuitBreakerTripped: mocks.isAutoCompactCircuitBreakerTripped,
 }));
@@ -56,6 +63,14 @@ vi.mock('../../compaction/context-window-resolver.js', () => ({
 }));
 vi.mock('../../compaction/compaction-projection.js', () => ({
   persistCompactionProjection: mocks.persistCompactionProjection,
+}));
+// 本用例只关心压缩模型回退链。不 mock 通知模块的话，压缩成功收尾会经
+// `notification-store` 触真实 DB，而这里只 mock 了 `sqliteGet` —— 缺
+// `sqliteRunWithChanges` 会让收口路径抛错（被吞成一条 warn），测试虽仍通过，
+// 但日志噪音会掩盖真正的失败。
+vi.mock('../../session/compaction-failure-notification.js', () => ({
+  syncCompactionFailureNotification: vi.fn(),
+  clearCompactionFailureNotification: vi.fn(),
 }));
 vi.mock('../../infra/db.js', () => ({ sqliteGet: mocks.sqliteGet }));
 vi.mock('../../provider/provider-config.js', () => ({

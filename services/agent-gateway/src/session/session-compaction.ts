@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import type { CompactionTokenEstimate, Message } from '@openAwork/shared';
 import {
   buildCompactionTokenEstimate,
@@ -6,12 +7,19 @@ import {
 } from '../compaction/compaction-token-estimate.js';
 import { callCompactionLlm } from '../compaction/compaction-llm.js';
 import {
+  classifyCompactionFailureMessage,
+  COMPACTION_CIRCUIT_BREAKER_SKIP_MESSAGE,
+} from '../compaction/compaction-failure-reason.js';
+import { resolveAutoCompactionBackoffMs } from '../compaction/compaction-retry-policy.js';
+import {
   mergeCompactionMetadata,
   readLastCompactionLlmSummary,
   readPersistedCompactionMemory,
   type CompactionTrigger,
 } from '../compaction/compaction-metadata.js';
 import { sqliteGet, sqliteRun, sqliteTransaction } from '../infra/db.js';
+import type { HeldSummarySignature } from '../compaction/held-summary-cache.js';
+import { heldSessionCompactionCache } from '../compaction/held-session-compaction-cache.js';
 import type { UnifiedMessage } from '../message/message-to-model-messages.js';
 import type { ModelRouteConfig } from '../provider/model-router.js';
 import {
@@ -68,6 +76,8 @@ export interface ExecuteSessionCompactionInput {
   signal?: AbortSignal;
   trigger: CompactionTrigger;
   userId: string;
+  /** Prepared result is an optimization only; it is accepted only with its current signature. */
+  prepared?: { signature: HeldSummarySignature; value: PreparedSessionCompaction };
 }
 
 export interface ExecuteSessionCompactionResult {
@@ -81,6 +91,72 @@ export interface ExecuteSessionCompactionResult {
   metadataJson: string;
   retryable?: boolean;
   summary?: string;
+}
+
+export interface PreparedSessionCompaction {
+  durableSummary: DurableCompactionSummary;
+  llmErrorMessage?: string;
+  llmSummary?: string;
+  messagesToKeep: Message[];
+  summary: string;
+}
+
+function stableJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stableJson).join(',')}]`;
+  if (value && typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    return `{${Object.keys(record)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${stableJson(record[key])}`)
+      .join(',')}}`;
+  }
+  return JSON.stringify(value) ?? 'null';
+}
+
+function hash(value: string): string {
+  return createHash('sha256').update(value).digest('hex');
+}
+
+/** Complete deterministic identity for a preparation, including both history and preserved tail. */
+export function buildPreparedSessionCompactionSignature(
+  input: ExecuteSessionCompactionInput,
+): HeldSummarySignature {
+  const boundary = compactionBoundary(input.metadataJson);
+  const parsedMetadata = parseCompactionRequestMetadata(input.metadataJson);
+  const route = input.route
+    ? {
+        providerId: input.route.providerId,
+        providerType: input.route.providerType,
+        model: input.route.model,
+        variant: input.route.variant,
+        apiBaseUrl: input.route.apiBaseUrl,
+        upstreamProtocol: input.route.upstreamProtocol,
+        requestOverrides: input.route.requestOverrides,
+        contextWindow: input.route.contextWindow,
+        contextWindowOverride: input.route.contextWindowOverride,
+        maxOutputTokens: input.route.maxOutputTokens,
+      }
+    : null;
+  const cutoff = Math.max(0, input.messages.length - (input.recentMessagesKept ?? 0));
+  return {
+    history: hash(stableJson(input.messages.slice(0, cutoff))),
+    tail: hash(stableJson(input.messages.slice(cutoff))),
+    model: hash(stableJson(route)),
+    config: hash(
+      stableJson({
+        metadataBoundary: boundary,
+        agentId: parsedMetadata['agentId'],
+        routeSystemPrompt: input.route?.systemPrompt,
+        settings: {
+          trigger: input.trigger,
+          prune: input.prune,
+          recentMessagesKept: input.recentMessagesKept ?? 0,
+          preserveRecentTokens: input.preserveRecentTokens,
+          tailTurns: input.tailTurns,
+        },
+      }),
+    ),
+  };
 }
 
 interface CompactionRequestIdentity {
@@ -385,8 +461,113 @@ export function isAutoCompactCircuitBreakerTripped(metadataJson: string): boolea
   return last <= now && now < Math.min(next, last + 300_000);
 }
 
+/**
+ * 下一次允许自动压缩的时间点（失败退避窗口的终点）。
+ *
+ * 只供「失败提醒」展示用：用户需要知道「是等 30 秒还是该换模型」。判定本身
+ * 仍走 `isAutoCompactCircuitBreakerTripped`，不要在这里复制窗口逻辑。
+ */
+export function readNextAutoCompactionAt(metadataJson: string): number | undefined {
+  const metadata = parseCompactionRequestMetadata(metadataJson);
+  const next = metadata['nextAutoCompactionAt'];
+  return typeof next === 'number' && Number.isFinite(next) ? next : undefined;
+}
+
 function throwIfCancelled(signal?: AbortSignal): void {
   if (signal?.aborted) throw new DOMException('compaction aborted', 'AbortError');
+}
+
+/**
+ * Prepare a summary without reserving a request or writing any session state.
+ * This phase may call the configured LLM, but has no persistence or busy-lease
+ * dependencies; callers that need a durable compaction must still commit it
+ * through `executeSessionCompaction`.
+ */
+export async function prepareSessionCompaction(
+  input: ExecuteSessionCompactionInput,
+): Promise<PreparedSessionCompaction | null> {
+  throwIfCancelled(input.signal);
+  const recentMessagesKept = input.recentMessagesKept ?? 0;
+  const tailSelection =
+    typeof input.preserveRecentTokens === 'number' && input.preserveRecentTokens > 0
+      ? selectTailByTokenBudget({
+          messages: input.messages,
+          preserveRecentTokens: boundPreserveTokens(input.preserveRecentTokens),
+          maxTurns: input.tailTurns ?? 2,
+        })
+      : undefined;
+  const keepBoundary =
+    tailSelection && tailSelection.boundary < input.messages.length
+      ? tailSelection.boundary
+      : calculateKeepBoundary(input.messages, recentMessagesKept);
+  const messagesToSummarize = input.messages.slice(0, keepBoundary);
+  if (messagesToSummarize.length === 0) return null;
+
+  const existingMemory = readPersistedCompactionMemory(input.metadataJson);
+  const durableSummary = buildDurableCompactionSummary({
+    existingMemory,
+    messages: messagesToSummarize,
+    recentMessagesKept,
+    trigger: input.trigger,
+  });
+  if (!durableSummary || durableSummary.newlySummarizedMessages === 0) return null;
+
+  const fallbackSummary =
+    durableSummary.structuredSummary ??
+    buildStructuredCompactionSummary({
+      messages: messagesToSummarize,
+      recentMessagesKept,
+      trigger: input.trigger,
+    });
+  const tripsAutomaticCircuitBreaker =
+    input.trigger === 'automatic' && isAutoCompactCircuitBreakerTripped(input.metadataJson);
+  let llmErrorMessage = tripsAutomaticCircuitBreaker
+    ? COMPACTION_CIRCUIT_BREAKER_SKIP_MESSAGE
+    : input.route
+      ? undefined
+      : 'compaction LLM route unavailable';
+  let llmSummary: string | undefined;
+
+  if (input.route && !tripsAutomaticCircuitBreaker) {
+    const prunedMessages =
+      input.prune === false ? messagesToSummarize : pruneMessagesForCompaction(messagesToSummarize);
+    const conversationMessages: UnifiedMessage[] = buildPreparedUpstreamConversation(
+      prunedMessages,
+      {
+        contextWindow: 1,
+        metadataJson: input.metadataJson,
+        persistedMemory: existingMemory,
+      },
+    ).normalizedMessages;
+    try {
+      const result = await callCompactionLlm({
+        conversationMessages,
+        route: input.route,
+        sessionId: input.sessionId,
+        signal: input.signal,
+        ...(readLastCompactionLlmSummary(input.metadataJson)
+          ? { previousSummary: readLastCompactionLlmSummary(input.metadataJson) }
+          : {}),
+      });
+      llmSummary = result.summary;
+      if (!llmSummary?.trim()) {
+        llmSummary = undefined;
+        llmErrorMessage = 'compaction LLM returned an empty summary';
+      }
+    } catch (error: unknown) {
+      if (isMetadataRecord(error) && error['name'] === 'AbortError') throw error;
+      llmErrorMessage = error instanceof Error ? error.message : 'unknown compaction llm error';
+    }
+  }
+  throwIfCancelled(input.signal);
+
+  return {
+    durableSummary,
+    ...(llmErrorMessage ? { llmErrorMessage } : {}),
+    ...(llmSummary ? { llmSummary } : {}),
+    messagesToKeep: keepBoundary > 0 ? input.messages.slice(keepBoundary) : [],
+    summary: llmSummary ?? fallbackSummary,
+  };
 }
 
 function compactionBoundary(metadataJson: string): string {
@@ -515,12 +696,23 @@ export async function executeSessionCompaction(
     const tripsAutomaticCircuitBreaker =
       input.trigger === 'automatic' && isAutoCompactCircuitBreakerTripped(input.metadataJson);
     let llmSummary: string | undefined;
+    // 熔断冷却**不是失败**，只是「这一轮没发 LLM 摘要」；借 `llmErrorMessage` 出口把它
+    // 带出去是因为调用方只认这一个字段。调用方必须用 `isCompactionCircuitBreakerSkip`
+    // 判掉它，否则会投出一条「原因未知」的失败提醒覆盖掉真正的失败原因。
     let llmErrorMessage = tripsAutomaticCircuitBreaker
-      ? 'automatic compaction circuit breaker cooldown is active'
+      ? COMPACTION_CIRCUIT_BREAKER_SKIP_MESSAGE
       : input.route
         ? undefined
         : 'compaction LLM route unavailable';
-    if (input.route && !tripsAutomaticCircuitBreaker) {
+    const preparedSignature = buildPreparedSessionCompactionSignature(input);
+    const cachedPrepared =
+      input.prepared && stableJson(input.prepared.signature) === stableJson(preparedSignature)
+        ? input.prepared.value
+        : heldSessionCompactionCache.get(input.sessionId, preparedSignature);
+    if (cachedPrepared) {
+      llmSummary = cachedPrepared.llmSummary;
+      llmErrorMessage = cachedPrepared.llmErrorMessage;
+    } else if (input.route && !tripsAutomaticCircuitBreaker) {
       const prunedMessages =
         input.prune === false
           ? messagesToSummarize
@@ -598,12 +790,21 @@ export async function executeSessionCompaction(
         const previousFailures = readConsecutiveCompactionFailures(freshJson);
         const nextFailures = Math.min(Math.max(0, previousFailures) + 1, 100);
         const now = Date.now();
+        // 退避按**失败原因**分两档（见 `compaction-retry-policy.ts`）：上游不可用是外部
+        // 瞬时状态，15s 起、封顶 60s；PTL / 空摘要是配置或输入问题，快速重试只会重复
+        // 失败，保持 30s 起、封顶 300s。分类结果一并落库，供通知与排障直接读取。
+        const failureReason = classifyCompactionFailureMessage(llmErrorMessage);
         const metadata = {
           ...parseCompactionRequestMetadata(freshJson),
           consecutiveCompactionFailures: nextFailures,
           lastCompactionFailureAt: now,
+          lastCompactionFailureReason: failureReason,
           nextAutoCompactionAt:
-            now + Math.min(300_000, 30_000 * 2 ** Math.min(nextFailures - 1, 4)),
+            now +
+            resolveAutoCompactionBackoffMs({
+              consecutiveFailures: nextFailures,
+              reason: failureReason,
+            }),
           lastCompactionLlmError: llmErrorMessage,
         };
         const metadataJson = JSON.stringify(metadata);
@@ -628,6 +829,7 @@ export async function executeSessionCompaction(
       };
       delete metadata['nextAutoCompactionAt'];
       delete metadata['lastCompactionFailureAt'];
+      delete metadata['lastCompactionFailureReason'];
       delete metadata['lastCompactionLlmError'];
       const metadataJson = JSON.stringify(metadata);
       sqliteRun(
@@ -655,6 +857,7 @@ export async function executeSessionCompaction(
       const historyTokenEstimate = buildCompactionTokenEstimate(historyTokensBefore, () =>
         estimateCompactionHistoryTokens(input),
       );
+      heldSessionCompactionCache.invalidate(input.sessionId);
       if (compactionRequest) {
         sqliteRun(
           `UPDATE compaction_requests

@@ -25,6 +25,14 @@ export interface PersistCompactionProjectionInput {
   readonly userId: string;
   readonly droppedMessages?: Message[];
   readonly truncatedCount?: number;
+  /**
+   * 额外写入会话 metadata 的键（与投影同一次 UPDATE 落库）。
+   *
+   * 目前唯一的消费方是终局兜底（`last-resort-compaction`）的「每请求一次」标记：
+   * 它是**会话级**事实，必须与投影一起持久化，否则进程重启后同一个请求会在下一轮
+   * 再吃掉一半历史。调用方只传自定义键，不得覆盖本函数自己维护的字段。
+   */
+  readonly extraMetadata?: Readonly<Record<string, unknown>>;
 }
 
 export interface PersistCompactionProjectionResult {
@@ -139,6 +147,7 @@ export function persistCompactionProjection(
     lastCompactionDerivedSummary: summary,
     lastCompactionSource: input.kind,
     consecutiveCompactionFailures: 0,
+    ...(input.extraMetadata ?? {}),
   };
   const metadataJson = JSON.stringify(metadata);
 

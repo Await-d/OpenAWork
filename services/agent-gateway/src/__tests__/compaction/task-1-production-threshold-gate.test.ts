@@ -31,23 +31,25 @@ describe('生产 V2 overflow gate parity seam', () => {
     ).toBe(true);
   });
 
-  it('旧 compactionReservedTokens 只保留兼容输入，不改变新阈值', () => {
-    const withoutLegacySetting = resolveModelRoundOverflow({
-      usage: usage(108_000),
+  it('compactionBuffer 抬高预留余量后，同一用量更早触发', () => {
+    // 默认余量 = max(128K×15%, 16K) 再抬到输出预留 20K → 阈值 108K。
+    const defaultBuffer = resolveModelRoundOverflow({
+      usage: usage(107_999),
       effectiveContextWindow: 128_000,
       modelMaxOutputTokens: 32_000,
       contextLimitError: null,
     });
-    const withLegacySetting = resolveModelRoundOverflow({
-      usage: usage(108_000),
+    // 余量 50K → 阈值 78K，同一用量已越过阈值。
+    const wideBuffer = resolveModelRoundOverflow({
+      usage: usage(107_999),
       effectiveContextWindow: 128_000,
       modelMaxOutputTokens: 32_000,
-      compactionReservedTokens: 50_000,
+      compactionBuffer: 50_000,
       contextLimitError: null,
     });
 
-    expect(withoutLegacySetting).toBe(true);
-    expect(withLegacySetting).toBe(withoutLegacySetting);
+    expect(defaultBuffer).toBe(false);
+    expect(wideBuffer).toBe(true);
   });
 
   it('上游明确上下文超限时，即使 usage 较低也返回 overflow', () => {

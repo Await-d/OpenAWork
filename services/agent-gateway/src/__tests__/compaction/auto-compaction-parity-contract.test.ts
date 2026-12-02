@@ -10,6 +10,7 @@ import {
   normalizeCompactionUsage,
   parsePercentageOverride,
   parsePositiveOverride,
+  resolveCompactionBufferTokens,
   resolveCompactionThreshold,
   type CompactionTokenUsage,
 } from '../../compaction/compaction-parity-contract.js';
@@ -129,6 +130,7 @@ describe('auto compaction reference threshold', () => {
       contextWindow: 128_000,
       effectiveContextWindow: 108_000,
       autoCompactThreshold: 108_000,
+      autoCompactBuffer: 20_000,
     });
     expect(belowTriggers).toBe(false);
     expect(atThresholdTriggers).toBe(true);
@@ -158,7 +160,8 @@ describe('auto compaction reference threshold', () => {
     expect(threshold).toEqual({
       contextWindow: 272_000,
       effectiveContextWindow: 252_000,
-      autoCompactThreshold: 252_000,
+      autoCompactThreshold: 231_200,
+      autoCompactBuffer: 40_800,
     });
   });
 
@@ -216,12 +219,14 @@ describe('auto compaction reference threshold', () => {
     expect(raised).toEqual({
       contextWindow: 200_000,
       effectiveContextWindow: 180_000,
-      autoCompactThreshold: 178_200,
+      autoCompactThreshold: 170_000,
+      autoCompactBuffer: 30_000,
     });
     expect(lowered).toEqual({
       contextWindow: 150_000,
       effectiveContextWindow: 130_000,
       autoCompactThreshold: 104_000,
+      autoCompactBuffer: 22_500,
     });
   });
 
@@ -243,9 +248,112 @@ describe('auto compaction reference threshold', () => {
       contextWindow: 128_000,
       effectiveContextWindow: 108_000,
       autoCompactThreshold: 108_000,
+      autoCompactBuffer: 20_000,
     });
     expect(parsePositiveOverride('invalid')).toBeUndefined();
     expect(parsePercentageOverride('-10')).toBeUndefined();
+  });
+
+  it('triggers at ~85% of the window by default instead of waiting for the output reserve', () => {
+    // Given：200K 窗口 / 8K 输出预留。旧公式把「输出预留」当成触发余量，触发点落在
+    // 192K（96%）——现场表现就是「快爆满才压缩」。新公式按 opencode 的
+    // `max(15%, 16K)` 预留余量，触发点前移到 170K。
+    const threshold = resolveCompactionThreshold({
+      modelContextWindow: 200_000,
+      modelMaxOutputTokens: 8_000,
+    });
+
+    // Then
+    expect(threshold.autoCompactBuffer).toBe(30_000);
+    expect(threshold.autoCompactThreshold).toBe(170_000);
+    expect(threshold.effectiveContextWindow).toBe(192_000);
+    expect(threshold.autoCompactThreshold / threshold.contextWindow).toBeCloseTo(0.85, 2);
+  });
+
+  it('lets the reserve win over a high threshold ratio instead of stacking both', () => {
+    // 倍率乘在「可用请求预算」（窗口 − 输出预留）上，再与「窗口 − 余量」取 min。
+    // 把倍率直接乘在 reference 上会让高倍率反而把触发点推到窗口边缘。
+    const threshold = resolveCompactionThreshold({
+      modelContextWindow: 200_000,
+      modelMaxOutputTokens: 8_000,
+      autoCompactThresholdRatio: 0.95,
+    });
+
+    // reference = 200K − max(30K, 16K) = 170K；倍率阈值 = 192K × 0.95 = 182.4K。
+    expect(threshold.autoCompactBuffer).toBe(30_000);
+    expect(threshold.autoCompactThreshold).toBe(170_000);
+  });
+
+  it('accepts a percentage buffer that overrides the default share', () => {
+    const threshold = resolveCompactionThreshold({
+      modelContextWindow: 200_000,
+      modelMaxOutputTokens: 8_000,
+      autoCompactBuffer: '20%',
+    });
+
+    expect(threshold.autoCompactBuffer).toBe(40_000);
+    expect(threshold.autoCompactThreshold).toBe(160_000);
+  });
+
+  it('accepts an absolute token buffer', () => {
+    const threshold = resolveCompactionThreshold({
+      modelContextWindow: 200_000,
+      modelMaxOutputTokens: 8_000,
+      autoCompactBuffer: 50_000,
+    });
+
+    expect(threshold.autoCompactBuffer).toBe(50_000);
+    expect(threshold.autoCompactThreshold).toBe(150_000);
+  });
+
+  it('ignores a buffer that would leave no room, and never goes below the output reserve', () => {
+    // 余量 >= 窗口等价于「永不触发」，回落默认值而不是静默停掉压缩。
+    const tooLarge = resolveCompactionThreshold({
+      modelContextWindow: 200_000,
+      modelMaxOutputTokens: 8_000,
+      autoCompactBuffer: 200_000,
+    });
+    expect(tooLarge.autoCompactBuffer).toBe(30_000);
+
+    // 余量小于输出预留时抬到输出预留，否则提前压缩会把回复空间吃掉。
+    const tooSmall = resolveCompactionThreshold({
+      modelContextWindow: 200_000,
+      modelMaxOutputTokens: 8_000,
+      autoCompactBuffer: 1_000,
+    });
+    expect(tooSmall.autoCompactBuffer).toBe(8_000);
+    expect(tooSmall.autoCompactThreshold).toBe(192_000);
+  });
+
+  it('applies the 16K floor at exactly 32K and only the share below it', () => {
+    // 32K 窗口命中 2×16K 的下限判定 → 余量 16K，触发点落在 50%。
+    const atFloor = resolveCompactionThreshold({
+      modelContextWindow: 32_000,
+      modelMaxOutputTokens: 4_000,
+    });
+    expect(atFloor.autoCompactBuffer).toBe(16_000);
+    expect(atFloor.autoCompactThreshold).toBe(16_000);
+
+    // 24K 窗口低于 2×16K → 只按 15% 份额算（3600）。
+    const belowFloor = resolveCompactionThreshold({
+      modelContextWindow: 24_000,
+      modelMaxOutputTokens: 1_000,
+    });
+    expect(belowFloor.autoCompactBuffer).toBe(3_600);
+    expect(belowFloor.autoCompactThreshold).toBe(20_400);
+  });
+
+  it('rejects malformed or degenerate buffer settings', () => {
+    expect(resolveCompactionBufferTokens('20%', 200_000)).toBe(40_000);
+    expect(resolveCompactionBufferTokens('12.5%', 200_000)).toBe(25_000);
+    expect(resolveCompactionBufferTokens(' 20% ', 200_000)).toBe(40_000);
+    expect(resolveCompactionBufferTokens('0%', 200_000)).toBeUndefined();
+    expect(resolveCompactionBufferTokens('100%', 200_000)).toBeUndefined();
+    expect(resolveCompactionBufferTokens('abc', 200_000)).toBeUndefined();
+    expect(resolveCompactionBufferTokens(0, 200_000)).toBeUndefined();
+    expect(resolveCompactionBufferTokens(-1, 200_000)).toBeUndefined();
+    expect(resolveCompactionBufferTokens(200_000, 200_000)).toBeUndefined();
+    expect(resolveCompactionBufferTokens(undefined, 200_000)).toBeUndefined();
   });
 });
 

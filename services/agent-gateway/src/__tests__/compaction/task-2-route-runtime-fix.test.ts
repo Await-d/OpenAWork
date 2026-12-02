@@ -266,7 +266,6 @@ async function runRound(currentRoute: ModelRouteConfig, threadId?: string) {
   const chunks: unknown[] = [];
   const result = await runModelRound({
     clientRequestId: 'task-2-round-request',
-    compactionReservedTokens: 500,
     ctx: createRequestContext('POST', '/stream', {}, '127.0.0.1'),
     enabledTools: [],
     eventSequence: { value: 0 },

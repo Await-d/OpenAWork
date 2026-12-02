@@ -1,3 +1,5 @@
+import { ESTIMATED_IMAGE_TOKENS, TEXT_CHARS_PER_TOKEN } from '@openAwork/shared';
+
 export interface ToolContextPolicy {
   readonly charsPerToken: number;
   readonly estimatedImageTokens: number;
@@ -13,12 +15,14 @@ export interface ToolContextPolicyInput {
   readonly contextWindowTokens?: number;
 }
 
-const DEFAULT_CHARS_PER_TOKEN = 4;
+const DEFAULT_CHARS_PER_TOKEN = TEXT_CHARS_PER_TOKEN;
 const UNBOUNDED_TOOL_CONTEXT_CHARS = Number.POSITIVE_INFINITY;
 
 export const DEFAULT_TOOL_CONTEXT_POLICY: ToolContextPolicy = {
   charsPerToken: DEFAULT_CHARS_PER_TOKEN,
-  estimatedImageTokens: 1_600,
+  // 与客户端 `estimateContextMessageTokens` 共用同一份常量（`@openAwork/shared`）——
+  // 两侧各写一个数字靠注释对齐，是这类常量最典型的漂移方式。
+  estimatedImageTokens: ESTIMATED_IMAGE_TOKENS,
   maxImagesPerToolResult: 4,
   maxInlineImageUrlChars: 500_000,
   maxReadPageBytes: 8_000,

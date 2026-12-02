@@ -61,6 +61,13 @@ vi.mock('../../provider/provider-config.js', () => ({
 }));
 
 vi.mock('../../session/session-compaction.js', () => ({
+  // 这些用例不覆盖 held 命中，给一个稳定签名即可（否则 orchestrator 取不到导出会抛错）。
+  buildPreparedSessionCompactionSignature: () => ({
+    history: 'test-history',
+    tail: 'test-tail',
+    model: 'test-model',
+    config: 'test-config',
+  }),
   executeSessionCompaction: mocks.executeSessionCompaction,
   isAutoCompactCircuitBreakerTripped: mocks.isAutoCompactCircuitBreakerTripped,
 }));
@@ -419,5 +426,127 @@ describe('自动压缩续跑', () => {
       metadataJson: '{}',
     });
     expect(mocks.executeSessionCompaction).not.toHaveBeenCalled();
+  });
+
+  it('达阈值但上游未报错时直接产出摘要，不得用 reactive 丢最老 20% 轮次', async () => {
+    // Given：100K 窗口、无 maxOutputTokens → outputReserve 20K、buffer 16K，
+    // 阈值落在 80K。98K 已超阈值，但上游这一轮是正常结束（没有 context-limit 报错）。
+    const messages = [
+      textMessage('user-old', 'user', '旧问题'),
+      textMessage('assistant-old', 'assistant', '旧回答'),
+      textMessage('user-current', 'user', '当前问题'),
+    ];
+    mocks.listSessionMessagesV2.mockReturnValue(messages);
+    mocks.reactiveCompactByTokenGap.mockReturnValue({
+      recovered: true,
+      droppedMessages: 2,
+      droppedGroups: 1,
+      tokensFreed: 30_000,
+      remainingMessages: [messages[2]!],
+    });
+
+    // When
+    const result = await triggerOverflowCompaction({
+      ...baseContext(),
+      round: 3,
+      roundResult: {
+        overflow: true,
+        stopReason: 'end_turn',
+        usage: { inputTokens: 95_000, outputTokens: 3_000, totalTokens: 98_000 },
+      },
+    });
+
+    // Then：reactive 投影会静默丢弃历史，达阈值的会话必须走摘要。
+    expect(result.recovered).toBe(true);
+    expect(mocks.reactiveCompactByTokenGap).not.toHaveBeenCalled();
+    expect(mocks.persistCompactionProjection).not.toHaveBeenCalled();
+    expect(mocks.executeSessionCompaction).toHaveBeenCalled();
+    const completedEvent = mocks.publishSessionRunEvent.mock.calls
+      .map((call) => call[1] as { cause?: string; phase?: string })
+      .find((event) => event.phase === 'completed');
+    expect(completedEvent?.cause).toBe('usage_overflow');
+  });
+
+  it('上游报错但抽不出限制值时，仍先用估算 gap 的零 LLM 投影', async () => {
+    // Given：中转渠道常见形态——报错了，但文案里没有可解析的 token 数字，且没有 usage。
+    const messages = [
+      textMessage('user-old', 'user', '旧问题'),
+      textMessage('assistant-old', 'assistant', '旧回答'),
+    ];
+    mocks.listSessionMessagesV2.mockReturnValue(messages);
+    mocks.parseContextLimitError.mockReturnValue(null);
+    mocks.reactiveCompactByTokenGap.mockReturnValue({
+      recovered: true,
+      droppedMessages: 1,
+      droppedGroups: 1,
+      tokensFreed: 30_000,
+      remainingMessages: [messages[1]!],
+    });
+    mocks.persistCompactionProjection.mockReturnValue({
+      metadataJson: '{}',
+      projectedMessages: [messages[1]!],
+      summary: '快速投影',
+    });
+
+    // When
+    const result = await triggerOverflowCompaction({
+      ...baseContext(),
+      round: 2,
+      roundResult: {
+        overflow: true,
+        stopReason: 'error',
+        upstreamError: { message: 'upstream failed' },
+      },
+    });
+
+    // Then：这类渠道最抽不出数字，不能因为「解析失败」就跳过零 LLM 降级、
+    // 直接落到最重的 LLM 摘要（那读的正是刚溢出过的全量历史）。
+    expect(result.recovered).toBe(true);
+    expect(mocks.reactiveCompactByTokenGap).toHaveBeenCalled();
+    expect(mocks.executeSessionCompaction).not.toHaveBeenCalled();
+  });
+
+  it('真溢出（上游报出限制值）仍先用零 LLM 投影快速降级', async () => {
+    // Given：上游明确报了这个上下文太长，并给出真实上限。
+    const messages = [
+      textMessage('user-old', 'user', '旧问题'),
+      textMessage('assistant-old', 'assistant', '旧回答'),
+      textMessage('user-current', 'user', '当前问题'),
+    ];
+    mocks.listSessionMessagesV2.mockReturnValue(messages);
+    mocks.parseContextLimitError.mockReturnValue({ currentTokens: 120_000, maxTokens: 100_000 });
+    mocks.reactiveCompactByTokenGap.mockReturnValue({
+      recovered: true,
+      droppedMessages: 2,
+      droppedGroups: 1,
+      tokensFreed: 30_000,
+      remainingMessages: [messages[2]!],
+    });
+    mocks.persistCompactionProjection.mockReturnValue({
+      metadataJson: '{}',
+      projectedMessages: [messages[2]!],
+      summary: '快速投影',
+    });
+
+    // When
+    const result = await triggerOverflowCompaction({
+      ...baseContext(),
+      round: 2,
+      roundResult: {
+        overflow: true,
+        stopReason: 'error',
+        upstreamError: { message: 'context_length_exceeded' },
+        usage: { inputTokens: 118_000, outputTokens: 2_000, totalTokens: 120_000 },
+      },
+    });
+
+    // Then：被上游拒绝的历史还在，先用零 LLM 投影，不走摘要。
+    expect(result.recovered).toBe(true);
+    expect(mocks.reactiveCompactByTokenGap).toHaveBeenCalled();
+    expect(mocks.executeSessionCompaction).not.toHaveBeenCalled();
+    const completedEvent = mocks.publishSessionRunEvent.mock.calls
+      .map((call) => call[1] as { cause?: string; phase?: string })
+      .find((event) => event.phase === 'completed');
+    expect(completedEvent?.cause).toBe('provider_overflow');
   });
 });

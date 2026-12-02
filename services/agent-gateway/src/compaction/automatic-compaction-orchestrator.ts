@@ -4,7 +4,17 @@ import type { StreamCompactionChunk, Message } from '@openAwork/shared';
 import {
   executeSessionCompaction,
   isAutoCompactCircuitBreakerTripped,
+  prepareSessionCompaction,
+  buildPreparedSessionCompactionSignature,
+  readNextAutoCompactionAt,
 } from '../session/session-compaction.js';
+import { isWithinCompactionLeadWindow } from './held-summary-cache.js';
+import { heldSessionCompactionCache } from './held-session-compaction-cache.js';
+import { hasPendingSessionInteraction } from '../session/session-runtime-state.js';
+import {
+  clearCompactionFailureNotification,
+  syncCompactionFailureNotification,
+} from '../session/compaction-failure-notification.js';
 import {
   AGGRESSIVE_TRUNCATION_CONFIG,
   aggressiveTruncateToolOutputs,
@@ -22,6 +32,7 @@ import { trySessionMemoryCompaction } from './session-memory-compact.js';
 import {
   isCompactionThresholdReached,
   parsePercentageOverride,
+  type CompactionBufferSetting,
   type CompactionTokenUsage,
 } from './compaction-parity-contract.js';
 import {
@@ -31,10 +42,25 @@ import {
   estimateMessageTokens,
 } from './compaction-tail-budget.js';
 import { persistCompactionProjection } from './compaction-projection.js';
+import { buildLastResortProjection } from './last-resort-compaction.js';
+import {
+  classifyCompactionFailureMessage,
+  isCompactionCircuitBreakerSkip,
+} from './compaction-failure-reason.js';
 import { logGatewayWarn } from '../infra/gateway-logger.js';
+
+/**
+ * 终局兜底的「每请求一次」标记（会话 metadata 键）。
+ *
+ * 必须有它：兜底本身是「再吃掉一半历史」，若不限次，一个回合里连续溢出就会
+ * 把上下文吃到只剩一组。标记与投影同一次 UPDATE 落库（`extraMetadata`），
+ * 所以进程重启后同一请求也不会重来一遍。
+ */
+const LAST_RESORT_CLIENT_REQUEST_KEY = 'lastResortCompactionClientRequestId';
 
 const RUNTIME_REPLACE_STRATEGY = 'runtime_replace' as const;
 const SUMMARY_ONLY_STRATEGY = 'summary_only' as const;
+const COMPACTION_PREPARE_LEAD_RATIO = 0.25;
 
 /**
  * 上下文恢复后的强制续跑指令。
@@ -126,11 +152,18 @@ function parseStoredJson<T>(value: string | undefined): T | undefined {
   }
 }
 
+function readLastResortClientRequestId(metadataJson: string): string | undefined {
+  const metadata = parseStoredJson<Record<string, unknown>>(metadataJson);
+  const value = metadata?.[LAST_RESORT_CLIENT_REQUEST_KEY];
+  return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+
 function shouldAutomaticallyCompact(input: {
   readonly usage: CompactionTokenUsage;
   readonly contextWindow: number;
   readonly modelMaxOutputTokens: number | undefined;
   readonly autoCompactThresholdRatio?: number;
+  readonly autoCompactBuffer?: CompactionBufferSetting;
 }): boolean {
   return isCompactionThresholdReached(input.usage, {
     modelContextWindow: input.contextWindow,
@@ -139,6 +172,9 @@ function shouldAutomaticallyCompact(input: {
       process.env['CLAUDE_AUTOCOMPACT_PCT_OVERRIDE'],
     ),
     autoCompactThresholdRatio: input.autoCompactThresholdRatio,
+    ...(input.autoCompactBuffer !== undefined
+      ? { autoCompactBuffer: input.autoCompactBuffer }
+      : {}),
   });
 }
 
@@ -204,7 +240,7 @@ function publishStarted(
     {
       type: 'compaction',
       summary: '正在压缩会话上下文。',
-      trigger: 'automatic',
+      trigger: 'automatic' as const,
       phase: 'started',
       cause,
       strategy,
@@ -222,27 +258,51 @@ function publishFailed(
   cause: CompactionCause,
   error: unknown,
 ) {
-  const summary =
-    error instanceof Error
-      ? error.message
-      : typeof error === 'string'
-        ? error
-        : '自动压缩失败，保留当前上下文状态。';
+  const summary = describeCompactionError(error);
   publishSessionRunEvent(
     input.sessionId,
     {
       type: 'compaction',
       summary,
-      trigger: 'automatic',
+      trigger: 'automatic' as const,
       phase: 'failed',
       cause,
       strategy: SUMMARY_ONLY_STRATEGY,
+      // 客户端靠它把状态条 / 概览里的「压缩失败」补成「压缩失败 · 上游不可用」，
+      // 不必自己再对原始错误文案做正则（分类规则只在网关有一份）。
+      failureReason: classifyCompactionFailureMessage(summary),
       eventId: `${input.clientRequestId}:auto-compact:${round}:failed`,
       runId: input.runId,
       occurredAt: Date.now(),
     },
     { clientRequestId: input.clientRequestId },
   );
+}
+
+/** 把任意抛出物归一成可展示 / 可分类的字符串（`publishFailed` 与失败提醒共用）。 */
+function describeCompactionError(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  if (typeof error === 'string') return error;
+  return '自动压缩失败，保留当前上下文状态。';
+}
+
+/**
+ * 失败提醒的投递入口。
+ *
+ * `nextRetryAt` 直接读 metadata 里的 `nextAutoCompactionAt`：失败退避窗口是
+ * `executeSessionCompaction` 写在同一个 metadata 上的，两处口径必须同源。
+ */
+function notifyCompactionFailure(input: {
+  readonly context: AutoCompactionContext;
+  readonly message: string;
+  readonly metadataJson: string;
+}): void {
+  syncCompactionFailureNotification({
+    message: input.message,
+    nextRetryAt: readNextAutoCompactionAt(input.metadataJson),
+    sessionId: input.context.sessionId,
+    userId: input.context.userId,
+  });
 }
 
 function publishCompleted(
@@ -255,13 +315,14 @@ function publishCompleted(
     'compactedMessages' | 'representedMessages' | 'historyTokenEstimate'
   >,
   suffix: string,
+  options?: { readonly clearFailureNotice?: boolean },
 ): void {
   publishSessionRunEvent(
     input.sessionId,
     {
       type: 'compaction',
       summary,
-      trigger: 'automatic',
+      trigger: 'automatic' as const,
       phase: 'completed',
       cause,
       strategy: RUNTIME_REPLACE_STRATEGY,
@@ -280,6 +341,11 @@ function publishCompleted(
     },
     { clientRequestId: input.clientRequestId },
   );
+  // 只有「LLM 摘要重新成功」才收起失败提醒。零 LLM 降级成功不代表上游恢复，
+  // 提前收口会让用户误以为问题已解决（见 `compaction-failure-notification`）。
+  if (options?.clearFailureNotice !== false) {
+    clearCompactionFailureNotification({ sessionId: input.sessionId, userId: input.userId });
+  }
 }
 
 interface ToolOutputRecoveryInput {
@@ -344,6 +410,8 @@ async function persistToolOutputRecovery(input: ToolOutputRecoveryInput): Promis
         historyTokenEstimate: persisted.historyTokenEstimate,
       },
       `tool-output-${persisted.signature ?? Date.now()}`,
+      // 零 LLM 降级不代表上游恢复：保留失败提醒，等 LLM 摘要真的成功再收。
+      { clearFailureNotice: false },
     );
     return persisted.metadataJson;
   } catch (error: unknown) {
@@ -365,16 +433,66 @@ async function runProactive(input: ProactiveCompactionInput): Promise<ProactiveC
   if (
     isCompactionSubrequest(input) ||
     !input.compactionSettings.auto ||
-    typeof effectiveContextWindow !== 'number' ||
-    isAutoCompactCircuitBreakerTripped(input.metadataJson) ||
+    typeof effectiveContextWindow !== 'number'
+  ) {
+    return { triggered: false, metadataJson: input.metadataJson };
+  }
+
+  const prepareInput = (messages: Message[], route: ModelRouteConfig) => ({
+    metadataJson: input.metadataJson,
+    messages,
+    prune: input.compactionSettings.prune,
+    recentMessagesKept: input.compactionSettings.recentMessagesKept,
+    preserveRecentTokens: resolveAutomaticPreserveRecentTokens(input.route, effectiveContextWindow),
+    route,
+    sessionId: input.sessionId,
+    trigger: 'automatic' as const,
+    tailTurns: DEFAULT_AUTOMATIC_TAIL_TURNS,
+    userId: input.userId,
+  });
+
+  const remainingTokens = effectiveContextWindow - input.lastRoundUsage.inputTokens;
+  if (
+    !isAutoCompactCircuitBreakerTripped(input.metadataJson) &&
     !shouldAutomaticallyCompact({
       usage: input.lastRoundUsage,
       contextWindow: effectiveContextWindow,
       modelMaxOutputTokens: input.route.maxOutputTokens,
       autoCompactThresholdRatio: input.route.autoCompactThresholdRatio,
-    })
+      ...(input.compactionSettings.buffer !== undefined
+        ? { autoCompactBuffer: input.compactionSettings.buffer }
+        : {}),
+    }) &&
+    isWithinCompactionLeadWindow(
+      remainingTokens,
+      effectiveContextWindow * COMPACTION_PREPARE_LEAD_RATIO,
+    )
   ) {
-    return { triggered: false, metadataJson: input.metadataJson };
+    // Pending approvals/questions make a history snapshot unsafe: the continuation is not yet
+    // settled, and this orchestrator has no input describing that interaction. Stay conservative.
+    if (!hasPendingSessionInteraction(input.sessionId)) {
+      void (async () => {
+        try {
+          const messages = listSessionMessagesV2({
+            sessionId: input.sessionId,
+            userId: input.userId,
+            statuses: ['final'],
+          });
+          const compactionRoute = await resolveCompactionRouteForUser(input.userId, input.route);
+          const preparedInput = prepareInput(messages, compactionRoute);
+          const signature = buildPreparedSessionCompactionSignature(preparedInput);
+          await heldSessionCompactionCache.prepare(
+            input.sessionId,
+            signature,
+            (signal: AbortSignal) => prepareSessionCompaction({ ...preparedInput, signal }),
+          );
+        } catch (error: unknown) {
+          if (!(error instanceof Error && error.name === 'AbortError')) {
+            logGatewayWarn('background compaction preparation failed', error);
+          }
+        }
+      })();
+    }
   }
 
   const tryLocalDowngrade = async (): Promise<ProactiveCompactionResult | null> => {
@@ -403,6 +521,29 @@ async function runProactive(input: ProactiveCompactionInput): Promise<ProactiveC
     return metadataJson ? { triggered: true, metadataJson } : null;
   };
 
+  // 熔断（通常是上游连续不可用）只该挡「LLM 摘要」。若连零 LLM 的本地降压一起
+  // 停掉，上游爆的这几分钟里上下文照涨，所有代价都堆到溢出那一刻（丢整轮对话）。
+  // tryLocalDowngrade 自带「真顶到窗口才动手」，因此不会每轮做无谓截断，也不会
+  // 把还没到阈值的会话提前裁剪。
+  if (isAutoCompactCircuitBreakerTripped(input.metadataJson)) {
+    const downgraded = await tryLocalDowngrade();
+    return downgraded ?? { triggered: false, metadataJson: input.metadataJson };
+  }
+
+  if (
+    !shouldAutomaticallyCompact({
+      usage: input.lastRoundUsage,
+      contextWindow: effectiveContextWindow,
+      modelMaxOutputTokens: input.route.maxOutputTokens,
+      autoCompactThresholdRatio: input.route.autoCompactThresholdRatio,
+      ...(input.compactionSettings.buffer !== undefined
+        ? { autoCompactBuffer: input.compactionSettings.buffer }
+        : {}),
+    })
+  ) {
+    return { triggered: false, metadataJson: input.metadataJson };
+  }
+
   try {
     const compactionRoute = await resolveCompactionRouteForUser(input.userId, input.route);
     input.signal.throwIfAborted();
@@ -412,7 +553,7 @@ async function runProactive(input: ProactiveCompactionInput): Promise<ProactiveC
       statuses: ['final'],
     });
     publishStarted(input, input.round, 'proactive_near_overflow', RUNTIME_REPLACE_STRATEGY);
-    const compactionResult = await executeSessionCompaction({
+    const executionInput = {
       clientRequestId: input.clientRequestId,
       metadataJson: input.metadataJson,
       messages: allMessages,
@@ -426,9 +567,17 @@ async function runProactive(input: ProactiveCompactionInput): Promise<ProactiveC
       route: compactionRoute,
       sessionId: input.sessionId,
       signal: input.signal,
-      trigger: 'automatic',
+      trigger: 'automatic' as const,
       tailTurns: DEFAULT_AUTOMATIC_TAIL_TURNS,
       userId: input.userId,
+    };
+    const preparedSignature = buildPreparedSessionCompactionSignature(executionInput);
+    const prepared = hasPendingSessionInteraction(input.sessionId)
+      ? undefined
+      : heldSessionCompactionCache.get(input.sessionId, preparedSignature);
+    const compactionResult = await executeSessionCompaction({
+      ...executionInput,
+      ...(prepared ? { prepared: { signature: preparedSignature, value: prepared } } : {}),
     });
     input.signal.throwIfAborted();
     const compactedCount =
@@ -439,12 +588,23 @@ async function runProactive(input: ProactiveCompactionInput): Promise<ProactiveC
       return { triggered: false, metadataJson: compactionResult.metadataJson };
     }
     if (compactionResult.llmErrorMessage) {
+      // 冷却中不是失败：这一轮根本没发 LLM 请求（编排层判熔断用的是手里的 metadata，
+      // 判完到执行层读新鲜 metadata 之间，并发路径可能已把会话推进到熔断）。发 failed
+      // 事件会闪一条「压缩失败」，投递提醒还会把已有的真实原因刷成「未知」。
+      if (isCompactionCircuitBreakerSkip(compactionResult.llmErrorMessage)) {
+        return { triggered: false, metadataJson: compactionResult.metadataJson };
+      }
       publishFailed(
         input,
         input.round,
         'proactive_near_overflow',
         compactionResult.llmErrorMessage,
       );
+      notifyCompactionFailure({
+        context: input,
+        message: compactionResult.llmErrorMessage,
+        metadataJson: compactionResult.metadataJson,
+      });
       // 失败后立即降到零 LLM 降级，不再空等 30~300s 冷却。
       const downgraded = await tryLocalDowngrade();
       if (downgraded) return downgraded;
@@ -474,6 +634,11 @@ async function runProactive(input: ProactiveCompactionInput): Promise<ProactiveC
     input.signal.throwIfAborted();
     publishFailed(input, input.round, 'proactive_near_overflow', error);
     logGatewayWarn('proactive compaction failed', error);
+    notifyCompactionFailure({
+      context: input,
+      message: describeCompactionError(error),
+      metadataJson: input.metadataJson,
+    });
     const downgraded = await tryLocalDowngrade();
     if (downgraded) return downgraded;
     return { triggered: false, metadataJson: input.metadataJson };
@@ -520,6 +685,9 @@ async function runOverflow(input: OverflowCompactionInput): Promise<OverflowComp
         contextWindow: effectiveContextWindow,
         modelMaxOutputTokens: input.route.maxOutputTokens,
         autoCompactThresholdRatio: input.route.autoCompactThresholdRatio,
+        ...(input.compactionSettings.buffer !== undefined
+          ? { autoCompactBuffer: input.compactionSettings.buffer }
+          : {}),
       })) ||
       (!roundResult.usage && roundResult.stopReason === 'error'));
   if (!shouldAutoCompact) {
@@ -531,7 +699,24 @@ async function runOverflow(input: OverflowCompactionInput): Promise<OverflowComp
     userId: input.userId,
     statuses: ['final'],
   });
-  const cause = roundResult.usage ? 'usage_overflow' : 'provider_overflow';
+  // 「真溢出」与「达到阈值」是两件事，必须分开：
+  //
+  // - `providerOverflow`：这一轮是**上游失败**（`stopReason === 'error'`），或能从报错里
+  //   解析出真实限制值。此刻刚被拒的历史还在，先用零 LLM 投影快速降级最省事。
+  // - 达阈值：`resolveModelRoundOverflow` 把「用量达到 autoCompactThreshold」也返回
+  //   `overflow: true`，但上游根本没报错。这类会话应该直接产出结构化摘要——
+  //   reactive 投影会**静默丢弃最老 20% 的轮次**（`overflowTokenGap === 0` 时
+  //   `reactiveCompactByTokenGap` 走「丢 20%」兜底分支），用户既看不到摘要，
+  //   也真的丢了一段历史。此前两条路径共用同一套降级顺序，达阈值的会话几乎
+  //   永远停在 reactive 那一级。
+  //
+  // `stopReason === 'error'` 必须算进 providerOverflow：`runOverflow` 的入口条件之一是
+  // 「无 usage 且 error」（`shouldAutoCompact` 的第二个分支），而中转 / 非 OpenAI 系渠道
+  // 恰恰最抽不出 token 数字。只按「解析出限制值」判定会让这条路径跳过下面的估算 gap
+  // 兜底，直接落到最重的 LLM 摘要——那正是这段注释下方所说「最不可能成功」的路径。
+  const providerOverflow =
+    contextLimitRecognized || discoveredLimit !== undefined || roundResult.stopReason === 'error';
+  const cause = providerOverflow ? 'provider_overflow' : 'usage_overflow';
 
   // 本地兜底不得依赖「上游报错能被解析出数字」：中转/非 OpenAI 系渠道经常抽不出
   // token 数，此前会让第①②级（快速投影 / 工具输出截断）整体跳过，直接落到最重的
@@ -552,6 +737,76 @@ async function runOverflow(input: OverflowCompactionInput): Promise<OverflowComp
         : estimatedHistoryTokens;
     return currentTokens > effectiveContextWindow ? currentTokens - effectiveContextWindow : 0;
   })();
+  const recoveryCurrentTokens =
+    discoveredLimit?.currentTokens ??
+    Math.max(estimatedHistoryTokens, roundResult.usage?.totalTokens ?? 0);
+
+  /**
+   * 最后一档：既有降级全部失败时的零 LLM 强制投影。
+   *
+   * 目标不是「回到窗口内」而是压到窗口的 50%，宁可多丢一点也要让本轮继续跑：
+   * 到了这里，用户已经没有别的出路（前面的 LLM 摘要刚刚失败过，指望它再来
+   * 一次只会再超时一次）。同一请求只做一次，标记随投影一起落库。
+   */
+  const tryLastResortRecovery = async (
+    metadataJson: string,
+  ): Promise<OverflowCompactionResult | null> => {
+    if (typeof effectiveContextWindow !== 'number') return null;
+    if (readLastResortClientRequestId(metadataJson) === input.clientRequestId) return null;
+    const projection = buildLastResortProjection({
+      messages: allMessages,
+      currentTokens: recoveryCurrentTokens,
+      effectiveContextWindow,
+      ...(input.route.autoCompactTargetRatio !== undefined
+        ? { targetRatio: input.route.autoCompactTargetRatio }
+        : {}),
+    });
+    if (!projection) return null;
+    try {
+      publishStarted(input, input.round, cause, RUNTIME_REPLACE_STRATEGY);
+      input.signal.throwIfAborted();
+      const persisted = persistCompactionProjection({
+        clientRequestId: input.clientRequestId,
+        droppedMessages: projection.droppedMessages,
+        kind: 'reactive',
+        metadataJson,
+        originalMessages: allMessages,
+        projectedMessages: projection.projectedMessages,
+        round: input.round,
+        sessionId: input.sessionId,
+        userId: input.userId,
+        extraMetadata: {
+          [LAST_RESORT_CLIENT_REQUEST_KEY]: input.clientRequestId,
+          lastResortCompactionAt: Date.now(),
+          lastResortCompactionDroppedGroups: projection.droppedGroups,
+        },
+      });
+      publishCompleted(
+        input,
+        input.round,
+        cause,
+        `上下文超限且常规压缩未成功，已强制丢弃 ${projection.droppedGroups} 个较早对话轮次以继续执行。`,
+        {
+          compactedMessages: projection.droppedMessages.length,
+          representedMessages: allMessages.length,
+          historyTokenEstimate: persisted.historyTokenEstimate,
+        },
+        `last-resort-${persisted.signature ?? Date.now()}`,
+        { clearFailureNotice: false },
+      );
+      return {
+        triggered: true,
+        recovered: true,
+        metadataJson: persisted.metadataJson,
+        syntheticContinuationPrompt: CONTEXT_RECOVERY_CONTINUATION_PROMPT,
+      };
+    } catch (error: unknown) {
+      if (error instanceof Error && error.name === 'AbortError') throw error;
+      input.signal.throwIfAborted();
+      logGatewayWarn('last-resort compaction projection failed, falling through', error);
+      return null;
+    }
+  };
 
   const persistReactiveProjection = async (
     allowEstimatedGap: boolean,
@@ -595,6 +850,7 @@ async function runOverflow(input: OverflowCompactionInput): Promise<OverflowComp
             historyTokenEstimate: persisted.historyTokenEstimate,
           },
           `reactive-${persisted.signature ?? Date.now()}`,
+          { clearFailureNotice: false },
         );
         return {
           triggered: true,
@@ -645,11 +901,15 @@ async function runOverflow(input: OverflowCompactionInput): Promise<OverflowComp
       : null;
   };
 
-  if (discoveredLimit && discoveredLimit.currentTokens > discoveredLimit.maxTokens) {
+  if (
+    providerOverflow &&
+    discoveredLimit &&
+    discoveredLimit.currentTokens > discoveredLimit.maxTokens
+  ) {
     const confirmedReactive = await persistReactiveProjection(false);
     if (confirmedReactive) return confirmedReactive;
   }
-  if (discoveredLimit && discoveredLimit.currentTokens > 0) {
+  if (providerOverflow && discoveredLimit && discoveredLimit.currentTokens > 0) {
     const confirmedToolOutput = await persistToolOutputProjection(false);
     if (confirmedToolOutput) return confirmedToolOutput;
   }
@@ -683,6 +943,7 @@ async function runOverflow(input: OverflowCompactionInput): Promise<OverflowComp
             historyTokenEstimate: smResult.historyTokenEstimate,
           },
           `session-memory-${smResult.signature}`,
+          { clearFailureNotice: false },
         );
       }
       return {
@@ -698,9 +959,9 @@ async function runOverflow(input: OverflowCompactionInput): Promise<OverflowComp
     logGatewayWarn('session memory compaction failed, falling through', error);
   }
 
-  // 没有可解析的数字证据时，才在这一层用估算 gap 兜底：确认溢出的路径仍保持
-  // reactive → aggressive → session-memory → full 的既定顺序。
-  if (!discoveredLimit) {
+  // 估算 gap 兜底只服务于「真溢出但抽不出数字」的路径：达阈值的会话不该在这里
+  // 被 reactive 丢 20%，它需要的是摘要（下游会走到 LLM 摘要）。
+  if (providerOverflow && !discoveredLimit) {
     const estimatedReactive = await persistReactiveProjection(true);
     if (estimatedReactive) return estimatedReactive;
     const estimatedToolOutput = await persistToolOutputProjection(true);
@@ -708,6 +969,11 @@ async function runOverflow(input: OverflowCompactionInput): Promise<OverflowComp
   }
 
   if (isAutoCompactCircuitBreakerTripped(input.metadataJson)) {
+    // 熔断只挡 LLM 摘要，不得连带堵死零 LLM 的最后一档：熔断通常就是连续
+    // 几次 LLM 摘要失败的结果，此时「少丢一点历史的普通投影」也已经试过且
+    // 不够狠，正是最需要强投影的时刻。
+    const lastResort = await tryLastResortRecovery(input.metadataJson);
+    if (lastResort) return lastResort;
     return { triggered: false, recovered: false, metadataJson: input.metadataJson };
   }
   try {
@@ -730,7 +996,7 @@ async function runOverflow(input: OverflowCompactionInput): Promise<OverflowComp
       throw new Error('no earlier history available for overflow compaction recovery');
     }
     publishStarted(input, input.round, cause, strategy);
-    const compactionResult = await executeSessionCompaction({
+    const executionInput = {
       clientRequestId: input.clientRequestId,
       metadataJson: input.metadataJson,
       messages: messagesForCompaction,
@@ -744,9 +1010,17 @@ async function runOverflow(input: OverflowCompactionInput): Promise<OverflowComp
       route: compactionRoute,
       sessionId: input.sessionId,
       signal: input.signal,
-      trigger: 'automatic',
+      trigger: 'automatic' as const,
       tailTurns: DEFAULT_AUTOMATIC_TAIL_TURNS,
       userId: input.userId,
+    };
+    const preparedSignature = buildPreparedSessionCompactionSignature(executionInput);
+    const prepared = hasPendingSessionInteraction(input.sessionId)
+      ? undefined
+      : heldSessionCompactionCache.get(input.sessionId, preparedSignature);
+    const compactionResult = await executeSessionCompaction({
+      ...executionInput,
+      ...(prepared ? { prepared: { signature: preparedSignature, value: prepared } } : {}),
     });
     input.signal.throwIfAborted();
     const compactedCount =
@@ -754,16 +1028,31 @@ async function runOverflow(input: OverflowCompactionInput): Promise<OverflowComp
     const representedCount =
       compactionResult.durableSummary?.totalRepresentedMessages ?? messagesForCompaction.length;
     if (compactionResult.retryable) {
+      const lastResort = await tryLastResortRecovery(compactionResult.metadataJson);
+      if (lastResort) return lastResort;
       return { triggered: false, recovered: false, metadataJson: compactionResult.metadataJson };
     }
     if (compactionResult.llmErrorMessage) {
-      publishFailed(input, input.round, cause, compactionResult.llmErrorMessage);
+      // 冷却中不是失败，但零 LLM 的最后一档仍要跑：熔断本就是连续 LLM 摘要失败的
+      // 结果，此刻正是最需要强投影的时刻。跳过发布与提醒，只跳过这一层。
+      if (!isCompactionCircuitBreakerSkip(compactionResult.llmErrorMessage)) {
+        publishFailed(input, input.round, cause, compactionResult.llmErrorMessage);
+        notifyCompactionFailure({
+          context: input,
+          message: compactionResult.llmErrorMessage,
+          metadataJson: compactionResult.metadataJson,
+        });
+      }
+      const lastResort = await tryLastResortRecovery(compactionResult.metadataJson);
+      if (lastResort) return lastResort;
       return { triggered: false, recovered: false, metadataJson: compactionResult.metadataJson };
     }
     if (
       compactionResult.committed === false ||
       (compactionResult.committed === undefined && !compactionResult.summary)
     ) {
+      const lastResort = await tryLastResortRecovery(compactionResult.metadataJson);
+      if (lastResort) return lastResort;
       return { triggered: false, recovered: false, metadataJson: compactionResult.metadataJson };
     }
     publishCompleted(
@@ -793,6 +1082,13 @@ async function runOverflow(input: OverflowCompactionInput): Promise<OverflowComp
     input.signal.throwIfAborted();
     publishFailed(input, input.round, cause, error);
     logGatewayWarn('automatic compaction failed', error);
+    notifyCompactionFailure({
+      context: input,
+      message: describeCompactionError(error),
+      metadataJson: input.metadataJson,
+    });
+    const lastResort = await tryLastResortRecovery(input.metadataJson);
+    if (lastResort) return lastResort;
     return { triggered: false, recovered: false, metadataJson: input.metadataJson };
   }
 }

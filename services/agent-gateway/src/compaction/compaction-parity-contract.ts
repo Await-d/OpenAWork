@@ -1,6 +1,18 @@
 const DEFAULT_CONTEXT_WINDOW_TOKENS = 128_000;
 const MAX_SUMMARY_OUTPUT_TOKENS = 20_000;
 
+/**
+ * 自动压缩前预留的余量份额与绝对下限。
+ *
+ * 对齐 opencode `session/compaction.ts` 的 `RESERVE_SHARE = 0.15` / `RESERVE_MIN = 16_000`：
+ * 默认在「窗口 − max(15%, 16K)」处触发，而不是等到几乎占满窗口。
+ */
+const COMPACTION_BUFFER_SHARE = 0.15;
+const COMPACTION_BUFFER_MIN_TOKENS = 16_000;
+
+/** 用户可配置的余量：百分比字符串（`"20%"`）或 token 数。 */
+export type CompactionBufferSetting = number | string;
+
 export interface CompactionTokenUsage {
   readonly inputTokens: number;
   readonly outputTokens?: number;
@@ -17,12 +29,17 @@ export interface CompactionThresholdInput {
   readonly modelMaxOutputTokens?: number;
   readonly autoCompactPercentOverride?: number;
   readonly autoCompactThresholdRatio?: number;
+  /** 自动压缩前预留的余量：`"20%"` 或 token 数；缺省按 15% / 16K。 */
+  readonly autoCompactBuffer?: CompactionBufferSetting;
 }
 
 export interface CompactionThresholdContract {
   readonly contextWindow: number;
+  /** 可用请求预算（窗口减去必须留给回复的输出空间）。 */
   readonly effectiveContextWindow: number;
   readonly autoCompactThreshold: number;
+  /** 本次解析实际采用的预留余量（token）。 */
+  readonly autoCompactBuffer: number;
 }
 
 export interface NormalizedCompactionUsage {
@@ -60,6 +77,42 @@ export function parsePercentageOverride(value: string | undefined): number | und
   return Number.isFinite(parsed) && parsed > 0 && parsed <= 100 ? parsed : undefined;
 }
 
+/**
+ * 解析自动压缩前预留的余量（`"20%"` 或 token 数）。
+ *
+ * 无效值与「大于等于窗口」的值一律返回 `undefined` 让调用方回落默认值：
+ * 留出比整个窗口还大的余量等价于「永不触发自动压缩」，那不会是用量配置的本意，
+ * 而静默变成「再也不压缩」比回落默认值危险得多（对齐 opencode 对
+ * `tokens < window` 的判定）。
+ */
+export function resolveCompactionBufferTokens(
+  value: CompactionBufferSetting | undefined,
+  contextWindow: number,
+): number | undefined {
+  if (typeof value === 'string') {
+    const match = /^(\d{1,3}(?:\.\d+)?)%$/.exec(value.trim());
+    const percent = match?.[1] === undefined ? Number.NaN : Number(match[1]);
+    if (!Number.isFinite(percent) || percent <= 0 || percent >= 100) {
+      return undefined;
+    }
+    const tokens = Math.round((contextWindow * percent) / 100);
+    return tokens > 0 ? tokens : undefined;
+  }
+  const tokens = positiveInteger(value);
+  if (tokens === undefined || tokens >= contextWindow) {
+    return undefined;
+  }
+  return tokens;
+}
+
+/** 默认余量：`max(窗口 × 15%, 16K)`；窗口不足 32K 时只按份额算。 */
+function defaultCompactionBufferTokens(contextWindow: number): number {
+  const share = Math.floor(contextWindow * COMPACTION_BUFFER_SHARE);
+  const floor =
+    contextWindow >= 2 * COMPACTION_BUFFER_MIN_TOKENS ? COMPACTION_BUFFER_MIN_TOKENS : 0;
+  return Math.max(share, floor);
+}
+
 export function resolveCompactionThreshold(
   input: CompactionThresholdInput,
 ): CompactionThresholdContract {
@@ -77,11 +130,20 @@ export function resolveCompactionThreshold(
     positiveInteger(input.modelMaxOutputTokens) ?? MAX_SUMMARY_OUTPUT_TOKENS,
     MAX_SUMMARY_OUTPUT_TOKENS,
   );
+  // `effectiveContextWindow` 的语义保持不变：窗口减去必须留给回复的输出空间，
+  // 即「可用请求预算」。它是窗口上限，不是触发点。
   const effectiveContextWindow = Math.max(0, contextWindow - summaryOutputTokens);
-  // OpenCode parity: compact when the complete request exceeds
-  // contextWindow - max(output allowance, 20K buffer). effectiveContextWindow
-  // already represents that usable request budget.
-  const referenceThreshold = effectiveContextWindow;
+  // 触发点由「预留余量」决定，默认 `max(15%, 16K)`（对齐 opencode 的
+  // `calculateCeiling`）。此前直接把 `effectiveContextWindow` 当触发点，等于把
+  // 「给回复留的空间」误当成「提前压缩的余量」——`maxOutputTokens` 越小时触发
+  // 越晚（200K 窗口 / 8K 输出时落在 96%），现场表现就是「快爆满才压缩」。
+  // 余量不得小于输出预留，否则提前压缩会把回复空间吃掉。
+  const configuredBuffer = resolveCompactionBufferTokens(input.autoCompactBuffer, contextWindow);
+  const autoCompactBuffer = Math.max(
+    configuredBuffer ?? defaultCompactionBufferTokens(contextWindow),
+    summaryOutputTokens,
+  );
+  const referenceThreshold = Math.max(0, contextWindow - autoCompactBuffer);
   const percentOverride = input.autoCompactPercentOverride;
   const percentageThreshold =
     percentOverride !== undefined &&
@@ -102,6 +164,7 @@ export function resolveCompactionThreshold(
     contextWindow,
     effectiveContextWindow,
     autoCompactThreshold: Math.min(referenceThreshold, percentageThreshold, ratioThreshold),
+    autoCompactBuffer,
   };
 }
 

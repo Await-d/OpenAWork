@@ -17,6 +17,7 @@ vi.mock('../../compaction/compaction-llm.js', () => ({
 import {
   executeSessionCompaction,
   isAutoCompactCircuitBreakerTripped,
+  prepareSessionCompaction,
 } from '../../session/session-compaction.js';
 import { buildDurableCompactionSummary } from '../../session/session-message-store.js';
 
@@ -119,6 +120,34 @@ afterAll(async () => {
 });
 
 describe('compaction request reservation', () => {
+  it('prepares an LLM summary without persisting messages, metadata, markers, or reservations', async () => {
+    callCompactionLlmMock.mockResolvedValueOnce({
+      summary: 'prepared-only summary',
+      inputTokens: 10,
+      outputTokens: 5,
+    });
+    const metadataJson = '{"keep":"unchanged"}';
+    sqliteRun('UPDATE sessions SET metadata_json = ? WHERE id = ?', [metadataJson, SESSION_ID]);
+
+    const prepared = await prepareSessionCompaction({
+      ...input('prepare-only', 1),
+      metadataJson,
+    });
+
+    expect(prepared).toMatchObject({
+      llmSummary: 'prepared-only summary',
+      summary: 'prepared-only summary',
+    });
+    expect(callCompactionLlmMock).toHaveBeenCalledTimes(1);
+    expect(
+      sqliteGet<{ metadata_json: string }>('SELECT metadata_json FROM sessions WHERE id = ?', [
+        SESSION_ID,
+      ])?.metadata_json,
+    ).toBe(metadataJson);
+    expect(sqliteGet<{ count: number }>('SELECT COUNT(*) AS count FROM message_v2')?.count).toBe(0);
+    expect(sqliteGet('SELECT * FROM compaction_requests')).toBeUndefined();
+  });
+
   it('preserves concurrent settings on success and rejects a concurrently moved boundary', async () => {
     callCompactionLlmMock.mockImplementationOnce(async () => {
       sqliteRun('UPDATE sessions SET metadata_json = ? WHERE id = ?', [

@@ -3,6 +3,18 @@ import type { Message } from '@openAwork/shared';
 
 const mocks = vi.hoisted(() => ({
   executeSessionCompaction: vi.fn(),
+  prepareSessionCompaction: vi.fn(),
+  buildPreparedSessionCompactionSignature: vi.fn((input) => ({
+    history: 'h',
+    tail: 't',
+    model: 'm',
+    config: JSON.stringify(input),
+  })),
+  heldSessionCompactionCache: {
+    prepare: vi.fn(async (_id, _signature, fn) => fn(new AbortController().signal)),
+    get: vi.fn(),
+    invalidate: vi.fn(),
+  },
   listSessionMessagesV2: vi.fn(),
   publishSessionRunEvent: vi.fn(),
   trySessionMemoryCompaction: vi.fn(),
@@ -11,17 +23,37 @@ const mocks = vi.hoisted(() => ({
   parseContextLimitError: vi.fn(),
   resolveEffectiveContextWindow: vi.fn(),
   isAutoCompactCircuitBreakerTripped: vi.fn(),
+  hasPendingSessionInteraction: vi.fn(),
   getCompactionProviderConfig: vi.fn(),
   getFastProviderConfig: vi.fn(),
   resolveCompactionRoute: vi.fn(),
   sqliteGet: vi.fn(),
   recordDiscoveredContextWindow: vi.fn(),
   persistCompactionProjection: vi.fn(),
+  syncCompactionFailureNotification: vi.fn(),
+  clearCompactionFailureNotification: vi.fn(),
 }));
 
 vi.mock('../../session/session-compaction.js', () => ({
   executeSessionCompaction: mocks.executeSessionCompaction,
+  prepareSessionCompaction: mocks.prepareSessionCompaction,
+  buildPreparedSessionCompactionSignature: mocks.buildPreparedSessionCompactionSignature,
   isAutoCompactCircuitBreakerTripped: mocks.isAutoCompactCircuitBreakerTripped,
+  // 失败提醒要读「下次重试时间」：mock 缺这个导出会让整条失败路径抛
+  // `No "readNextAutoCompactionAt" export is defined on the mock`。
+  readNextAutoCompactionAt: (metadataJson: string) => {
+    try {
+      const parsed = JSON.parse(metadataJson) as { nextAutoCompactionAt?: unknown };
+      return typeof parsed.nextAutoCompactionAt === 'number'
+        ? parsed.nextAutoCompactionAt
+        : undefined;
+    } catch {
+      return undefined;
+    }
+  },
+}));
+vi.mock('../../compaction/held-session-compaction-cache.js', () => ({
+  heldSessionCompactionCache: mocks.heldSessionCompactionCache,
 }));
 vi.mock('../../message/message-v2-adapter.js', () => ({
   listSessionMessagesV2: mocks.listSessionMessagesV2,
@@ -34,6 +66,11 @@ vi.mock('../../compaction/session-memory-compact.js', () => ({
 }));
 vi.mock('../../compaction/reactive-compact.js', () => ({
   reactiveCompactByTokenGap: mocks.reactiveCompactByTokenGap,
+  // 终局兜底（last-resort-compaction）靠这个前缀区分「真实落库消息」与只存在于
+  // 投影内存里的合成占位：漏了这两个导出，整条兜底链会在调用时报
+  // `No "..." export is defined on the mock` / `isReactiveCompactSyntheticId is not a function`。
+  REACTIVE_COMPACT_SYNTHETIC_ID_PREFIX: 'reactive-compact-marker-',
+  isReactiveCompactSyntheticId: (id: string) => id.startsWith('reactive-compact-marker-'),
 }));
 vi.mock('../../compaction/context-window-resolver.js', () => ({
   AGGRESSIVE_TRUNCATION_CONFIG: {
@@ -50,7 +87,14 @@ vi.mock('../../compaction/context-window-resolver.js', () => ({
 vi.mock('../../compaction/compaction-projection.js', () => ({
   persistCompactionProjection: mocks.persistCompactionProjection,
 }));
+vi.mock('../../session/compaction-failure-notification.js', () => ({
+  syncCompactionFailureNotification: mocks.syncCompactionFailureNotification,
+  clearCompactionFailureNotification: mocks.clearCompactionFailureNotification,
+}));
 vi.mock('../../infra/db.js', () => ({ sqliteGet: mocks.sqliteGet }));
+vi.mock('../../session/session-runtime-state.js', () => ({
+  hasPendingSessionInteraction: mocks.hasPendingSessionInteraction,
+}));
 vi.mock('../../provider/provider-config.js', () => ({
   getCompactionProviderConfig: mocks.getCompactionProviderConfig,
   getFastProviderConfig: mocks.getFastProviderConfig,
@@ -60,6 +104,7 @@ vi.mock('../../provider/model-router.js', () => ({
 }));
 
 import { orchestrateAutomaticCompaction } from '../../compaction/automatic-compaction-orchestrator.js';
+import { COMPACTION_CIRCUIT_BREAKER_SKIP_MESSAGE } from '../../compaction/compaction-failure-reason.js';
 
 const route = {
   model: 'model',
@@ -91,9 +136,15 @@ const context = () => ({
 });
 
 beforeEach(() => {
-  vi.clearAllMocks();
+  // resetAllMocks 而非 clearAllMocks：后者只清调用记录，`mockReturnValue` 与
+  // `mockReturnValueOnce` 队列会跨用例残留，让后一个用例"凭空"拿到前一个用例
+  // 的返回值（终局兜底用例最容易被这一点误导）。
+  vi.resetAllMocks();
   mocks.resolveEffectiveContextWindow.mockReturnValue(100_000);
   mocks.isAutoCompactCircuitBreakerTripped.mockReturnValue(false);
+  mocks.hasPendingSessionInteraction.mockReturnValue(false);
+  mocks.heldSessionCompactionCache.prepare.mockClear();
+  mocks.heldSessionCompactionCache.get.mockReset();
   mocks.listSessionMessagesV2.mockReturnValue([message('u1', 'user'), message('a1', 'assistant')]);
   mocks.getCompactionProviderConfig.mockResolvedValue(null);
   mocks.getFastProviderConfig.mockResolvedValue(null);
@@ -145,6 +196,78 @@ describe('provider 无关自动压缩统一编排', () => {
       }),
       expect.anything(),
     );
+  });
+
+  it('在 lead window 启动后台准备，不等待也不持久化，并非 auto/non-subrequest 时不触发', async () => {
+    mocks.prepareSessionCompaction.mockImplementation(() => new Promise(() => {}));
+    const result = await orchestrateAutomaticCompaction({
+      kind: 'proactive',
+      input: { ...context(), round: 1, lastRoundUsage: { inputTokens: 76_000 } },
+    });
+    expect(result).toEqual({ triggered: false, metadataJson: '{}' });
+    await vi.waitFor(() =>
+      expect(mocks.heldSessionCompactionCache.prepare).toHaveBeenCalledTimes(1),
+    );
+    expect(mocks.executeSessionCompaction).not.toHaveBeenCalled();
+    expect(mocks.publishSessionRunEvent).not.toHaveBeenCalled();
+
+    await orchestrateAutomaticCompaction({
+      kind: 'proactive',
+      input: {
+        ...context(),
+        requestKind: 'compaction',
+        round: 1,
+        lastRoundUsage: { inputTokens: 76_000 },
+      },
+    });
+    expect(mocks.heldSessionCompactionCache.prepare).toHaveBeenCalledTimes(1);
+  });
+
+  it('正式阈值触发时仅把签名匹配的 held 结果交给正常提交路径', async () => {
+    const held = {
+      durableSummary: {
+        newlySummarizedMessages: 1,
+        totalRepresentedMessages: 1,
+        signature: 'held-signature',
+      },
+      llmSummary: 'held summary',
+      messagesToKeep: [message('a1', 'assistant')],
+      summary: 'held summary',
+    };
+    mocks.heldSessionCompactionCache.get.mockReturnValue(held);
+
+    await orchestrateAutomaticCompaction({
+      kind: 'proactive',
+      input: { ...context(), round: 1, lastRoundUsage: { inputTokens: 90_000 } },
+    });
+
+    expect(mocks.heldSessionCompactionCache.get).toHaveBeenCalledTimes(1);
+    expect(mocks.executeSessionCompaction).toHaveBeenCalledWith(
+      expect.objectContaining({
+        prepared: {
+          signature: { history: 'h', tail: 't', model: 'm', config: expect.any(String) },
+          value: held,
+        },
+      }),
+    );
+  });
+
+  it('存在待处理交互时不预生成也不接管 held 摘要', async () => {
+    mocks.hasPendingSessionInteraction.mockReturnValue(true);
+
+    // lead 窗口内：不启动后台准备（此刻历史还可能被审批后的续跑改写）。
+    await orchestrateAutomaticCompaction({
+      kind: 'proactive',
+      input: { ...context(), round: 1, lastRoundUsage: { inputTokens: 76_000 } },
+    });
+    expect(mocks.heldSessionCompactionCache.prepare).not.toHaveBeenCalled();
+
+    // 正式阈值：不读取 held，避免用「等审批之前」的边界去压缩当前历史。
+    await orchestrateAutomaticCompaction({
+      kind: 'proactive',
+      input: { ...context(), round: 1, lastRoundUsage: { inputTokens: 90_000 } },
+    });
+    expect(mocks.heldSessionCompactionCache.get).not.toHaveBeenCalled();
   });
 
   it('使用模型目标比例计算自动保留预算', async () => {
@@ -294,10 +417,13 @@ describe('provider 无关自动压缩统一编排', () => {
   );
 
   it('失败保留原始错误文本且不恢复 overflow', async () => {
+    // 文案必须含可识别特征（503 / rate limit / fetch failed…）：自造的「upstream unavailable」
+    // 本身不在 patterns 里，会被归成 unknown（这是有意的——分类只认真实上游文案）。
+    const upstreamError = '503 service unavailable: upstream overloaded';
     mocks.executeSessionCompaction.mockResolvedValue({
       committed: true,
       summary: 'legacy fallback',
-      llmErrorMessage: 'upstream unavailable',
+      llmErrorMessage: upstreamError,
       metadataJson: '{"cooldown":true}',
     });
     const result = await orchestrateAutomaticCompaction({
@@ -312,7 +438,13 @@ describe('provider 无关自动压缩统一编排', () => {
     });
     expect(mocks.publishSessionRunEvent).toHaveBeenCalledWith(
       's',
-      expect.objectContaining({ phase: 'failed', summary: 'upstream unavailable' }),
+      expect.objectContaining({
+        phase: 'failed',
+        summary: upstreamError,
+        // 失败原因随事件下发：客户端据此把「压缩失败」补成「压缩失败 · 上游不可用」，
+        // 不必自己再对原始错误文案做正则。
+        failureReason: 'upstream_unavailable',
+      }),
       expect.anything(),
     );
   });
@@ -441,6 +573,187 @@ describe('provider 无关自动压缩统一编排', () => {
       );
     },
   );
+
+  it('LLM 摘要失败后由终局兜底强制投影恢复本轮', async () => {
+    // 需要至少一轮「可丢的较早历史」：最后一条 user（u2）之前还有一组。
+    // 空历史场景（只有本轮请求）不得兑底，另有专门用例锁定。
+    mocks.listSessionMessagesV2.mockReturnValue([
+      message('u1', 'user'),
+      message('a1', 'assistant'),
+      message('u2', 'user'),
+      message('a2', 'assistant'),
+    ]);
+    mocks.executeSessionCompaction.mockResolvedValue({
+      committed: false,
+      llmErrorMessage: 'upstream unavailable',
+      metadataJson: '{"failed":true}',
+    });
+    mocks.persistCompactionProjection.mockReturnValue({
+      metadataJson: '{"lastResort":true}',
+      signature: 'last-resort',
+    });
+
+    const result = await orchestrateAutomaticCompaction({
+      ...context(),
+      round: 1,
+      roundResult: { overflow: true, stopReason: 'error' },
+    });
+
+    expect(result).toMatchObject({
+      triggered: true,
+      recovered: true,
+      metadataJson: '{"lastResort":true}',
+      syntheticContinuationPrompt: expect.any(String),
+    });
+    expect(mocks.persistCompactionProjection).toHaveBeenCalledWith(
+      expect.objectContaining({
+        kind: 'reactive',
+        droppedMessages: [expect.objectContaining({ id: 'u1' })],
+        extraMetadata: expect.objectContaining({ lastResortCompactionClientRequestId: 'c' }),
+      }),
+    );
+    const phases = mocks.publishSessionRunEvent.mock.calls.map((call) => call[1].phase);
+    expect(phases).toContain('failed');
+    expect(phases).toContain('completed');
+  });
+
+  it('终局兜底同一请求只执行一次', async () => {
+    mocks.executeSessionCompaction.mockResolvedValue({
+      committed: false,
+      metadataJson: '{"lastResortCompactionClientRequestId":"c"}',
+    });
+
+    const result = await orchestrateAutomaticCompaction({
+      ...context(),
+      round: 1,
+      roundResult: { overflow: true, stopReason: 'error' },
+    });
+
+    expect(result).toEqual({
+      triggered: false,
+      recovered: false,
+      metadataJson: '{"lastResortCompactionClientRequestId":"c"}',
+    });
+    expect(mocks.persistCompactionProjection).not.toHaveBeenCalled();
+  });
+
+  it('压缩失败投递 actionable 提醒并带上下次重试时间', async () => {
+    mocks.executeSessionCompaction.mockResolvedValue({
+      committed: false,
+      llmErrorMessage: 'upstream unavailable',
+      metadataJson: '{"nextAutoCompactionAt":1730000000000}',
+    });
+
+    const result = await orchestrateAutomaticCompaction({
+      kind: 'proactive',
+      input: { ...context(), round: 1, lastRoundUsage: { inputTokens: 80_000 } },
+    });
+
+    expect(result).toEqual({
+      triggered: false,
+      metadataJson: '{"nextAutoCompactionAt":1730000000000}',
+    });
+    expect(mocks.syncCompactionFailureNotification).toHaveBeenCalledWith({
+      message: 'upstream unavailable',
+      nextRetryAt: 1730000000000,
+      sessionId: 's',
+      userId: 'u',
+    });
+    // 失败后仍会尝试零 LLM 降级，但那不代表上游恢复：提醒不应被收起。
+    expect(mocks.clearCompactionFailureNotification).not.toHaveBeenCalled();
+  });
+
+  it('LLM 摘要成功后收口失败提醒', async () => {
+    await orchestrateAutomaticCompaction({
+      kind: 'proactive',
+      input: { ...context(), round: 1, lastRoundUsage: { inputTokens: 80_000 } },
+    });
+
+    expect(mocks.clearCompactionFailureNotification).toHaveBeenCalledWith({
+      sessionId: 's',
+      userId: 'u',
+    });
+  });
+
+  it('熔断（上游不可用）期间仍执行零 LLM 工具输出截断', async () => {
+    mocks.isAutoCompactCircuitBreakerTripped.mockReturnValue(true);
+    const bigMessage: Message = {
+      id: 'u-big',
+      role: 'user',
+      content: [{ type: 'text', text: 'x'.repeat(400_000) }],
+      createdAt: 1,
+    };
+    mocks.listSessionMessagesV2.mockReturnValue([bigMessage]);
+    mocks.aggressiveTruncateToolOutputs.mockReturnValue({
+      success: true,
+      sufficient: true,
+      truncatedCount: 1,
+      messages: [message('u-big', 'user')],
+    });
+    mocks.persistCompactionProjection.mockReturnValue({
+      metadataJson: '{"local":true}',
+      signature: 'local',
+    });
+
+    const result = await orchestrateAutomaticCompaction({
+      kind: 'proactive',
+      input: { ...context(), round: 1, lastRoundUsage: { inputTokens: 120_000 } },
+    });
+
+    expect(result).toEqual({ triggered: true, metadataJson: '{"local":true}' });
+    expect(mocks.persistCompactionProjection).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: 'tool_output' }),
+    );
+    // 熔断期间绝不能再打一次必然失败的 LLM 摘要。
+    expect(mocks.executeSessionCompaction).not.toHaveBeenCalled();
+    // 零 LLM 降级成功不代表上游恢复：提醒保留，等 LLM 摘要真的成功再收。
+    expect(mocks.clearCompactionFailureNotification).not.toHaveBeenCalled();
+  });
+
+  it('熔断竞态：执行层返回冷却哨兵时不投失败提醒（不覆盖已有的真实原因）', async () => {
+    // 编排层判熔断用的是手里的 metadata，判完到执行层读新鲜 metadata 之间，并发路径
+    // 可能已把会话推进到熔断。此时执行层借 llmErrorMessage 把冷却带出来。
+    mocks.executeSessionCompaction.mockResolvedValue({
+      committed: false,
+      llmErrorMessage: COMPACTION_CIRCUIT_BREAKER_SKIP_MESSAGE,
+      metadataJson: '{"nextAutoCompactionAt":1730000000000}',
+    });
+
+    const result = await orchestrateAutomaticCompaction({
+      kind: 'proactive',
+      input: { ...context(), round: 1, lastRoundUsage: { inputTokens: 80_000 } },
+    });
+
+    expect(result).toEqual({
+      triggered: false,
+      metadataJson: '{"nextAutoCompactionAt":1730000000000}',
+    });
+    // 冷却不是失败：投递提醒会把「上游不可用」那条未读项刷成「原因未知」。
+    expect(mocks.syncCompactionFailureNotification).not.toHaveBeenCalled();
+    const phases = mocks.publishSessionRunEvent.mock.calls.map((call) => call[1].phase);
+    expect(phases).not.toContain('failed');
+  });
+
+  it('熔断竞态下的溢出恢复：跳过提醒，但仍尝试零 LLM 终局兜底', async () => {
+    mocks.executeSessionCompaction.mockResolvedValue({
+      committed: false,
+      llmErrorMessage: COMPACTION_CIRCUIT_BREAKER_SKIP_MESSAGE,
+      metadataJson: '{}',
+    });
+
+    const result = await orchestrateAutomaticCompaction({
+      ...context(),
+      round: 1,
+      roundResult: { overflow: true, stopReason: 'error' },
+    });
+
+    expect(result).toEqual({ triggered: false, recovered: false, metadataJson: '{}' });
+    expect(mocks.syncCompactionFailureNotification).not.toHaveBeenCalled();
+    const phases = mocks.publishSessionRunEvent.mock.calls.map((call) => call[1].phase);
+    expect(phases).not.toContain('failed');
+    // 跳过的是「LLM 摘要 + 提醒」，不是降级本身：熔断期正是最需要最后一档的时刻。
+    expect(mocks.executeSessionCompaction).toHaveBeenCalledTimes(1);
+  });
 
   it('session-memory 子请求在编排入口前被拒绝，且不读取会话消息', async () => {
     const result = await orchestrateAutomaticCompaction({
