@@ -36,6 +36,8 @@ export function RunCodeCard({
   sessionId?: string;
 }) {
   const [showDetails, setShowDetails] = useState(false);
+  // 长结论默认折叠：手机屏窄，一段 40 行的 JSON 会把下面的失败说明 / 日志全顶出屏外。
+  const [resultExpanded, setResultExpanded] = useState(false);
   const display = describeRunCodeCall(call);
   const subCallOutput = useSubCallOutputLoader({
     ...(sessionId === undefined ? {} : { sessionId }),
@@ -53,17 +55,69 @@ export function RunCodeCard({
   return (
     <View style={[styles.card, display.failed ? styles.cardFailed : null]}>
       <View style={styles.header}>
-        <Text style={styles.title}>run_code</Text>
+        {/* 与 Web 卡片、活动面板同口径：对外一律叫「PTC 模式」，不摊内部工具名。 */}
+        <Text style={styles.title}>PTC 模式</Text>
         <Text style={styles.meta}>{display.headerMeta}</Text>
       </View>
 
-      {display.resultText.length > 0 ? (
-        <Text
-          style={[styles.result, display.failed ? styles.resultFailed : null]}
-          numberOfLines={12}
+      {/* 执行概览：读/写/命令构成 + 失败数 + 结论体量。
+          100 次 read 与 3 次 write 在平铺列表里长得一样，风险却完全不同——
+          手机屏幕更窄，更需要先把「这批调用是什么性质」压成一行。 */}
+      {display.insightChips.length > 0 ? (
+        <View style={styles.insightsRow}>
+          {display.insightChips.map((chip) => (
+            <View key={`${chip.tone}-${chip.label}`} style={styles.chip}>
+              <Text
+                style={[
+                  styles.chipText,
+                  chip.tone === 'read' ? styles.chipTextRead : null,
+                  chip.tone === 'write' ? styles.chipTextWrite : null,
+                  chip.tone === 'bash' ? styles.chipTextBash : null,
+                  chip.tone === 'failed' ? styles.chipTextFailed : null,
+                ]}
+              >
+                {chip.count > 0 ? `${chip.label} ${chip.count}` : chip.label}
+                {chip.tone === 'muted' && display.resultSizeLabel.length > 0
+                  ? ` ${display.resultSizeLabel}`
+                  : ''}
+              </Text>
+            </View>
+          ))}
+        </View>
+      ) : null}
+
+      {/* 解析失败：只有这一种情况允许铺原始报文。
+          「跑完了但没 return」不是解析失败，把它铺成 JSON 是最刺眼的那一坨。 */}
+      {display.rawOutputText.length > 0 ? (
+        <View style={styles.rawOutputBox}>
+          <Text style={styles.rawOutputLabel}>原始输出</Text>
+          <Text style={styles.rawOutputHint}>
+            这份输出没能解析出结论字段，下面原样展示。常见原因是落库时被体积上限截断。
+          </Text>
+          <Text style={styles.result} numberOfLines={12}>
+            {display.rawOutputText}
+          </Text>
+        </View>
+      ) : display.resultEmpty && !display.failed ? (
+        // 跑完却没有结论：空白会被读成「还没跑完」，必须显式说出来。
+        <Text style={styles.resultEmpty}>脚本执行完毕，但没有 return 任何结论。</Text>
+      ) : display.resultText.length > 0 ? (
+        <Pressable
+          accessibilityRole={display.resultLong ? 'button' : undefined}
+          accessibilityState={display.resultLong ? { expanded: resultExpanded } : undefined}
+          disabled={!display.resultLong}
+          onPress={() => setResultExpanded((value) => !value)}
         >
-          {display.resultText}
-        </Text>
+          <Text
+            style={[styles.result, display.failed ? styles.resultFailed : null]}
+            numberOfLines={resultExpanded ? undefined : 12}
+          >
+            {display.resultText}
+          </Text>
+          {display.resultLong ? (
+            <Text style={styles.resultToggle}>{resultExpanded ? '收起结论' : '展开完整结论'}</Text>
+          ) : null}
+        </Pressable>
       ) : null}
 
       {/* 失败说明常驻：只说「哪一类」不够，必须说清发生了什么、该改什么。 */}
@@ -97,10 +151,17 @@ export function RunCodeCard({
 
       {showDetails ? (
         <View style={styles.details}>
-          {display.calls.map((row, index) => (
-            <View key={`${row.tool}-${index}`} style={styles.callRow}>
+          {display.calls.map((row) => (
+            <View key={`${row.tool}-${row.index}`} style={styles.callRow}>
               <View style={styles.callHeader}>
-                <Text style={styles.callTool}>{row.tool}</Text>
+                {/* 序号用原始下标：它与「完整输出」的落盘文件名同源。 */}
+                <Text style={styles.callIndex}>{row.index + 1}</Text>
+                <Text style={styles.callIcon}>
+                  {row.isError ? '✗' : row.status === 'skipped' ? '⊘' : '✓'}
+                </Text>
+                <Text style={styles.callTool} numberOfLines={1}>
+                  {row.tool}
+                </Text>
                 <Text
                   style={[
                     styles.callStatus,
@@ -112,9 +173,9 @@ export function RunCodeCard({
                   {row.durationMs === undefined ? '' : ` · ${row.durationMs}ms`}
                 </Text>
               </View>
-              {row.preview.length > 0 ? (
+              {row.previewInline.length > 0 ? (
                 <Text style={styles.callPreview} numberOfLines={3}>
-                  {row.preview}
+                  {row.previewInline}
                 </Text>
               ) : null}
 
@@ -231,6 +292,17 @@ const styles = StyleSheet.create({
   resultFailed: {
     color: colors.danger,
   },
+  resultEmpty: {
+    color: colors.textMuted,
+    fontSize: 11,
+    lineHeight: 16,
+  },
+  resultToggle: {
+    color: colors.aux,
+    fontSize: 10.5,
+    marginTop: 2,
+    textDecorationLine: 'underline',
+  },
   failureBox: {
     borderLeftColor: colors.dangerBorder,
     borderLeftWidth: 2,
@@ -269,6 +341,51 @@ const styles = StyleSheet.create({
   details: {
     gap: 8,
   },
+  insightsRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 4,
+  },
+  chip: {
+    backgroundColor: colors.bgBase,
+    borderColor: colors.lineSubtle,
+    borderRadius: radii.sm,
+    borderWidth: 1,
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+  },
+  chipText: {
+    color: colors.textMuted,
+    fontSize: 10,
+  },
+  chipTextRead: {
+    color: colors.aux,
+  },
+  chipTextWrite: {
+    color: colors.warning,
+  },
+  chipTextBash: {
+    color: colors.accent,
+  },
+  chipTextFailed: {
+    color: colors.danger,
+  },
+  rawOutputBox: {
+    borderLeftColor: colors.warningBorder,
+    borderLeftWidth: 2,
+    gap: 3,
+    paddingLeft: 8,
+  },
+  rawOutputLabel: {
+    color: colors.textStrong,
+    fontSize: 10.5,
+    fontWeight: '600',
+  },
+  rawOutputHint: {
+    color: colors.textSubtle,
+    fontSize: 10,
+    lineHeight: 14,
+  },
   callRow: {
     borderTopColor: colors.lineSubtle,
     borderTopWidth: 1,
@@ -277,11 +394,27 @@ const styles = StyleSheet.create({
   callHeader: {
     alignItems: 'baseline',
     flexDirection: 'row',
-    gap: 6,
-    justifyContent: 'space-between',
+    /* 允许换行：窄屏下 `index + 图标 + 长工具名 + 状态` 拼起来会超过一行宽度。 */
+    flexWrap: 'wrap',
+    gap: 5,
+  },
+  callIndex: {
+    color: colors.textSubtle,
+    fontFamily: 'monospace',
+    fontSize: 9.5,
+    minWidth: 16,
+    textAlign: 'right',
+  },
+  callIcon: {
+    color: colors.textSubtle,
+    fontSize: 9.5,
+    width: 10,
   },
   callTool: {
     color: colors.textStrong,
+    /* RN 默认 `flexShrink: 0`，长工具名（如 `team_workspace_manage`）会把
+       同一行的状态文本顶出屏幕。 */
+    flexShrink: 1,
     fontFamily: 'monospace',
     fontSize: 11,
   },

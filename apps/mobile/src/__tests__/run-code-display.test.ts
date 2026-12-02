@@ -183,3 +183,96 @@ describe('子调用行的 index 口径', () => {
     expect(display.calls.map((row) => row.index)).toEqual([0, 2]);
   });
 });
+
+/**
+ * 结论的三种形态。
+ *
+ * 卡片靠这三个字段决定「默认折叠多长、要不要显式说『没有结论』」——
+ * 判断错了，用户看到的就是一片空白（被读成还在跑）或者一个被硬截断的 JSON。
+ */
+describe('结论形态', () => {
+  it('跑完没有结论时 resultEmpty 为 true', () => {
+    expect(describeRunCodeCall(makeCall({ output: { ok: true, result: null } })).resultEmpty).toBe(
+      true,
+    );
+    expect(describeRunCodeCall(makeCall({ output: { ok: true } })).resultEmpty).toBe(true);
+  });
+
+  it('有结论时给出首行摘要', () => {
+    const display = describeRunCodeCall(
+      makeCall({ output: { ok: true, result: '第一行结论\n第二行细节' } }),
+    );
+    expect(display.resultEmpty).toBe(false);
+    expect(display.resultSummary).toBe('第一行结论');
+  });
+
+  it('超过 12 行的结论标记为长结论（默认折叠，可展开）', () => {
+    const longResult = Array.from({ length: 20 }, (_, i) => `line ${i}`).join('\n');
+    expect(
+      describeRunCodeCall(makeCall({ output: { ok: true, result: longResult } })).resultLong,
+    ).toBe(true);
+    expect(
+      describeRunCodeCall(makeCall({ output: { ok: true, result: '短结论' } })).resultLong,
+    ).toBe(false);
+  });
+});
+
+describe('原始输出兜底与解析', () => {
+  it('output 是 JSON 字符串时剥壳解析，不把整份报文当成原始输出', () => {
+    const display = describeRunCodeCall(
+      makeCall({ output: JSON.stringify({ ok: true, result: { fileCount: 100 }, totalCalls: 3 }) }),
+    );
+    expect(display.parsedFromString).toBe(true);
+    expect(display.rawOutputText).toBe('');
+    expect(display.resultText).toContain('fileCount');
+    expect(display.headerMeta).toContain('3 次子调用');
+  });
+
+  it('解析失败时给出原始输出，而不是假装「没有结论」', () => {
+    const display = describeRunCodeCall(makeCall({ output: '{not-json' }));
+    expect(display.rawOutputText).toBe('{not-json');
+    // 关键：解析失败 ≠ 跑完没 return。两者的界面文案完全不同。
+    expect(display.resultEmpty).toBe(true);
+    expect(display.parsedFromString).toBe(false);
+  });
+
+  it('没有 output 时不产出原始输出（避免空卡片多一块空白）', () => {
+    const display = describeRunCodeCall(makeCall());
+    expect(display.rawOutputText).toBe('');
+  });
+});
+
+describe('执行概览 chips', () => {
+  it('按读/写/命令归类计数，零计数不出现', () => {
+    const display = describeRunCodeCall(
+      makeCall({
+        output: {
+          ok: true,
+          result: '全部完成',
+          calls: [
+            { tool: 'glob', status: 'completed' },
+            { tool: 'read', status: 'completed' },
+            { tool: 'write', status: 'completed' },
+            { tool: 'bash', status: 'error' },
+          ],
+        },
+      }),
+    );
+    // 与卡片渲染同口径：`count > 0` 才拼数字，「结论」这类占位 chip 只显示标签。
+    expect(
+      display.insightChips.map((chip) =>
+        chip.count > 0 ? `${chip.label} ${chip.count}` : chip.label,
+      ),
+    ).toEqual(['读 2', '写 1', '命令 1', '失败 1', '结论']);
+  });
+
+  it('结论体量与 Web 同口径（不足 1000 字符显示字符数）', () => {
+    const display = describeRunCodeCall(makeCall({ output: { ok: true, result: 'abc' } }));
+    expect(display.resultSizeLabel).toBe('3 字符');
+  });
+
+  it('没有子调用也没有结论时不产出任何 chip', () => {
+    const display = describeRunCodeCall(makeCall({ output: { ok: true } }));
+    expect(display.insightChips).toEqual([]);
+  });
+});

@@ -9,6 +9,10 @@ import { useAuthStore } from '../../../../stores/auth/auth.js';
 vi.mock('@openAwork/shared-ui', () => ({
   resolveToolVisualStatus: ({ isError, status }: { isError?: boolean; status?: string }) =>
     isError ? 'failed' : status === 'completed' ? 'completed' : 'running',
+  //  反向依赖 ，而 App 会经 UnlockOverlay 加载
+  // （模块求值时就调 ）。凡是渲染
+  //  的测试都得补这一项，否则整份 mock 会缺导出。
+  getProviderUiList: () => [],
 }));
 
 vi.mock('../display/tool-icon.js', () => ({
@@ -58,10 +62,151 @@ describe('RunCodeToolCallCard', () => {
 
     // 结论区默认就在 DOM 里 —— 这是这张卡存在的理由。
     expect(screen.getByText('结论')).toBeTruthy();
-    expect(screen.getByText(/"count": 2/)).toBeTruthy();
+    // 对象结论走结构化键值视图（而不是一坨 JSON 文本）：键与值分开渲染，
+    // 读者能扫出结构。
+    expect(screen.getByText('count')).toBeTruthy();
+    expect(screen.getByText('2')).toBeTruthy();
+    expect(screen.getByText('sample')).toBeTruthy();
     // 代码与子调用默认折叠。
     expect(screen.queryByText('return 1;')).toBeNull();
     expect(screen.queryByText('glob')).toBeNull();
+  });
+
+  it('工具 return 的对象结论按字段一行一个渲染，内容字段折叠', () => {
+    // 现场形状：模型把 `await tools.edit(...)` 的返回原样 return 回来。
+    // 此前落进 JSON 兜底，用户看到的是 `{ before: "…" }` 这样的结构语法 +
+    // 一整份文件内容刷屏。
+    const { container } = render(
+      <RunCodeToolCallCard
+        input={{ code: 'return await tools.edit({...});' }}
+        output={{
+          ok: true,
+          result: {
+            before: '/**\n * FusionSidebar\n */\nimport { useState } from "react";',
+            after: '/**\n * FusionSidebar\n */\nexport const A = 1;',
+            path: 'apps/web/src/components/layout/fusion/FusionSidebar.tsx',
+            applied: true,
+          },
+          calls: [],
+          totalCalls: 0,
+        }}
+        status="completed"
+      />,
+    );
+
+    // 字段列表而不是 JSON 树：每行一个「键 → 值」。
+    expect(container.querySelector('.tool-call-run-code-fields')).not.toBeNull();
+    expect(container.querySelector('.tool-call-run-code-json-body')).toBeNull();
+    // 路径与布尔值直接可读。
+    expect(
+      screen.getByText('apps/web/src/components/layout/fusion/FusionSidebar.tsx'),
+    ).toBeTruthy();
+    expect(screen.getByText('是')).toBeTruthy();
+    // 内容字段折叠：给体量 + 首行，不铺全文。before 与 after 各一个，所以这里
+    // 断言的是「恰好两处」——数量本身也是契约，少一个说明有字段没被折叠。
+    expect(screen.getAllByText(/行 · \d+ 字符/)).toHaveLength(2);
+    expect(container.textContent).not.toContain('import { useState }');
+  });
+
+  it('展开内容字段后才铺全文', () => {
+    const full = '/**\n * header\n */\nconst a = 1;';
+    const { container } = render(
+      <RunCodeToolCallCard
+        input={{ code: 'return r;' }}
+        output={{ ok: true, result: { before: full, path: 'a.tsx' }, calls: [], totalCalls: 0 }}
+        status="completed"
+      />,
+    );
+
+    expect(container.querySelector('.tool-call-run-code-field-full')).toBeNull();
+    fireEvent.click(screen.getByTitle('展开这段内容'));
+    expect(container.querySelector('.tool-call-run-code-field-full')?.textContent).toBe(full);
+  });
+
+  it('结论上方给出「这次执行」说明，让值有主语', () => {
+    render(
+      <RunCodeToolCallCard
+        input={{ code: 'return 1;' }}
+        output={completedOutput}
+        status="completed"
+      />,
+    );
+
+    // 没有这行时，`count: 2` 的「2」是什么的单位无从得知——这正是「只有结果，
+    // 不知道问题是什么」的成因。说明只陈述事实：跑了哪个工具、带什么参数、
+    // 结论有哪些字段，不编造「统计 / 汇总」这类它证明不了的动词。
+    expect(screen.getByText(/glob a\.ts/)).toBeTruthy();
+    expect(screen.getByText(/结论字段 count \/ sample/)).toBeTruthy();
+    // 次数只在头部出现一次（headerMeta 的「2 个子调用」），这里不再重复。
+    expect(screen.queryByText(/次子调用/)).toBeNull();
+  });
+
+  it('失败时不列结论字段：那份结论已被失败说明替换', () => {
+    render(
+      <RunCodeToolCallCard
+        input={{ code: 'return 1;' }}
+        output={{
+          ok: false,
+          // 多键对象不会命中 `{ error }` 信封，所以它仍然走 JSON 结论分支 ——
+          // 这样才能验到「失败时要不要列字段」这条判据本身。
+          result: { count: 1, message: 'boom' },
+          logs: [],
+          calls: [{ tool: 'read', status: 'error', isError: true, preview: 'x', durationMs: 3 }],
+          totalCalls: 1,
+          degradedCalls: 0,
+        }}
+        status="completed"
+      />,
+    );
+
+    // 目标保留（确实跑了 read），但不列字段：失败时正文是失败说明，列「count / message」
+    // 只会让人去找一份已经不存在的结构化结论。
+    expect(screen.getByText(/read x/)).toBeTruthy();
+    expect(screen.queryByText(/结论字段/)).toBeNull();
+  });
+
+  it('纯计算脚本不渲染「这次执行」说明', () => {
+    const pureOutput = { ok: true, result: { count: 2 }, calls: [], totalCalls: 0 };
+    render(
+      <RunCodeToolCallCard
+        input={{ code: 'return { count: 2 };' }}
+        output={pureOutput}
+        status="completed"
+      />,
+    );
+
+    // 反向守卫：没有子调用就没有「执行了什么」可说，写「执行了 0 次子调用」
+    // 是把「没有」说成「有」。
+    expect(screen.queryByText(/次子调用/)).toBeNull();
+  });
+
+  it('已有 output 时不再转圈：status 停在 running 也按完成态渲染', () => {
+    const { container } = render(
+      <RunCodeToolCallCard
+        input={{ code: 'return 1;' }}
+        output={completedOutput}
+        status="running"
+      />,
+    );
+
+    // `tool_result` 可能因为提交边界 / 断线重连 / 事件乱序而没有写回这一份 part，
+    // status 于是停在 running，而 output 已经落库。卡片必须自己收口，否则用户只能
+    // 整页刷新才能看到结论（刷新走服务端快照，那里的 status 是 completed）。
+    const root = container.querySelector('.tool-call-run-code');
+    expect(root?.getAttribute('data-tool-status')).toBe('completed');
+    expect(container.querySelector('.tool-call-run-code-spinner')).toBeNull();
+    expect(screen.getByText('结论')).toBeTruthy();
+  });
+
+  it('没有 output 时仍保持执行中', () => {
+    const { container } = render(
+      <RunCodeToolCallCard input={{ code: 'return 1;' }} status="running" />,
+    );
+
+    // 反向守卫：兜底只认「output 已到」，不能把真正在跑的卡片提前判成完成。
+    const root = container.querySelector('.tool-call-run-code');
+    expect(root?.getAttribute('data-tool-status')).toBe('running');
+    expect(container.querySelector('.tool-call-run-code-spinner')).not.toBeNull();
   });
 
   it('头部显示调用次数与失败数', () => {
@@ -79,7 +224,30 @@ describe('RunCodeToolCallCard', () => {
       />,
     );
 
-    expect(screen.getByText('2 次调用 · 1 失败')).toBeTruthy();
+    expect(screen.getByText('2 个子调用 · 1 失败')).toBeTruthy();
+  });
+
+  it('耗时与结论体量各只出现一次（标题行 / 结论区标题已各自负责）', () => {
+    const { container } = render(
+      <RunCodeToolCallCard
+        input={{ code: 'return 1;' }}
+        output={completedOutput}
+        status="completed"
+      />,
+    );
+
+    // 耗时只在标题行出现：概览行再放一枚「耗时」chip，同一屏就有两个相同数字，
+    // 读者得反复确认是不是同一件事。
+    expect(container.querySelectorAll('.tool-call-run-code-elapsed')).toHaveLength(1);
+    // 结论体量只在结论区标题出现一次。
+    expect(container.querySelectorAll('.tool-call-run-code-result-size')).toHaveLength(1);
+
+    const chips = Array.from(container.querySelectorAll('.tool-call-run-code-chip')).map(
+      (node) => node.textContent ?? '',
+    );
+    expect(chips.length).toBeGreaterThan(0);
+    expect(chips.some((text) => text.startsWith('耗时'))).toBe(false);
+    expect(chips.some((text) => text.startsWith('结论'))).toBe(false);
   });
 
   it('展开详情后能看到代码、日志与子调用', () => {
@@ -121,7 +289,7 @@ describe('RunCodeToolCallCard', () => {
   });
 
   it('执行失败时结论区标记失败态', () => {
-    render(
+    const { container } = render(
       <RunCodeToolCallCard
         input={{ code: 'throw new Error("x")' }}
         output={{ ok: false, result: { error: 'boom' }, logs: [], calls: [], degradedCalls: 0 }}
@@ -130,8 +298,10 @@ describe('RunCodeToolCallCard', () => {
     );
 
     expect(screen.getByText('结论（执行失败）')).toBeTruthy();
-    // 认不出的错误形态仍按原文铺开（不硬凑字段）
-    expect(screen.getByText(/"error": "boom"/)).toBeTruthy();
+    // `{ error }` 信封降级成纯文本：失败时用户唯一想看的就是原因本身，
+    // 而不是 `error:` 键名后面跟着的那句话。
+    expect(screen.getByText('boom')).toBeTruthy();
+    expect(container.textContent).not.toContain('"error"');
   });
 
   it('工作区越界的失败结论渲染结构化失败卡，而不是一坨 JSON', () => {
@@ -188,7 +358,7 @@ describe('RunCodeToolCallCard', () => {
     expect(screen.getByText('glob')).toBeTruthy();
     expect(screen.getByText('grep')).toBeTruthy();
     expect(screen.getByText('hit')).toBeTruthy();
-    expect(screen.getByText('2 次调用')).toBeTruthy();
+    expect(screen.getByText('2 个子调用')).toBeTruthy();
   });
 
   /** 落库结果优先：否则同一批子调用会被渲染两遍（实时 + 历史）。 */
@@ -291,7 +461,7 @@ describe('RunCodeToolCallCard 明细截断', () => {
       <RunCodeToolCallCard input={{ code: 'return 1;' }} output={truncated} status="completed" />,
     );
 
-    expect(screen.getByText('210 次调用')).toBeTruthy();
+    expect(screen.getByText('210 个子调用')).toBeTruthy();
   });
 
   it('展开详情后提示明细已省略（否则用户以为是渲染 bug）', () => {

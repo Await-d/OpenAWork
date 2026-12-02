@@ -1,11 +1,16 @@
 /* ═══════════════════════════════════════════════════════════════════
  * tool-call/css/run-code.css
  *
- * `run_code`（PTC）卡片：结论常驻 + 代码/日志/子调用折叠。
+ * `run_code`（PTC）卡片：结论常驻 + 代码/日志/子调用/耗时条折叠。
  *
  * 与 batch.css 的取舍差异：batch 的主体是子调用行，run_code 的主体是**结论**。
- * 所以这里 `-result` 用「带左强调边的块」把结论从过程信息里拉出来，子调用退到
+ * 所以 `-result` 用「带左强调边的块」把结论从过程信息里拉出来，子调用退到
  * 折叠区，且每条子调用只占一行（没有 input 可展开，参数本就没落库）。
+ *
+ * 信息层级（三层，越往下越少人需要）：
+ *   1. 标题行 —— 名字 / 计数 / 耗时 / 收起态结论摘要
+ *   2. 结论 —— 结构化 JSON / markdown / 纯文本 / 空结论提示
+ *   3. 详情 —— 耗时条 / 代码 / 日志 / 子调用
  * ═══════════════════════════════════════════════════════════════════ */
 
 .tool-call-run-code {
@@ -18,13 +23,31 @@
   min-width: 0;
 }
 
+/* ── 标题行：可点击折叠整张卡片 ── */
+
 .tool-call-run-code-header {
   display: flex;
   align-items: center;
   gap: 8px;
+  width: 100%;
   font-size: 11px;
-  padding: 0 2px;
+  padding: 2px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
   min-width: 0;
+}
+
+.tool-call-run-code-header:hover {
+  background: var(--bg-overlay);
+}
+
+.tool-call-run-code-header:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 4px var(--accent-subtle);
 }
 
 .tool-call-run-code-name {
@@ -35,10 +58,21 @@
 }
 
 .tool-call-run-code-meta {
-  flex: 1;
+  flex: 0 0 auto;
   font-size: 10.5px;
   color: var(--fg-muted);
   font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 收起态的结论摘要：占满剩余宽度，单行省略。这是「扫列表就能看出跑成了什么」的载体。 */
+.tool-call-run-code-headline {
+  flex: 1;
+  min-width: 0;
+  font-size: 10.5px;
+  color: var(--fg-default);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -49,6 +83,12 @@
   color: var(--fg-subtle);
   font-variant-numeric: tabular-nums;
   flex: 0 0 auto;
+}
+
+.tool-call-run-code-chevron {
+  flex: 0 0 auto;
+  font-size: 9px;
+  color: var(--fg-subtle);
 }
 
 .tool-call-run-code-spinner {
@@ -66,6 +106,22 @@
   to {
     transform: rotate(360deg);
   }
+}
+
+/* ── 执行中进度条：把「已完成 N/M」变成可感知的剩余量 ── */
+
+.tool-call-run-code-progress {
+  height: 3px;
+  border-radius: 2px;
+  background: var(--bg-overlay);
+  overflow: hidden;
+}
+
+.tool-call-run-code-progress-fill {
+  height: 100%;
+  background: var(--accent);
+  border-radius: 2px;
+  transition: width 160ms linear;
 }
 
 /* ── 结论块：常驻可见，左强调边把它和过程信息分开 ── */
@@ -86,12 +142,27 @@
   background: color-mix(in oklch, var(--danger) 5%, transparent);
 }
 
+/* 空结论不是错误也不是成功：用中性底色，避免被读成失败。 */
+.tool-call-run-code-result[data-empty='true'] {
+  border-left-style: dashed;
+  border-left-color: var(--border-emphasis);
+}
+
 .tool-call-run-code-result-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   font-size: 10px;
   font-weight: 600;
   letter-spacing: 0.04em;
   color: var(--fg-muted);
-  text-transform: none;
+}
+
+.tool-call-run-code-result-empty {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--fg-muted);
 }
 
 .tool-call-run-code-pre {
@@ -101,10 +172,351 @@
   line-height: 1.55;
   color: var(--fg-default);
   /* 长结论 / 长代码：限高滚动，避免把整条消息撑成一面墙。 */
-  max-height: 240px;
+  max-height: 260px;
   overflow: auto;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+/* markdown 结论：与聊天正文同一套排版，只把字号收小一档。 */
+.tool-call-run-code-markdown {
+  font-size: 11.5px;
+  line-height: 1.65;
+  max-height: 320px;
+  overflow: auto;
+  min-width: 0;
+}
+
+/* ── 结构化 JSON 结论 ── */
+
+.tool-call-run-code-json {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.tool-call-run-code-json-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 10px;
+  color: var(--fg-subtle);
+}
+
+.tool-call-run-code-json-size {
+  font-variant-numeric: tabular-nums;
+}
+
+.tool-call-run-code-json-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.tool-call-run-code-json-expand {
+  border: none;
+  background: transparent;
+  color: var(--aux);
+  font-size: 10px;
+  cursor: pointer;
+  padding: 0 2px;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.tool-call-run-code-json-expand:hover {
+  color: var(--accent);
+}
+
+.tool-call-run-code-json-expand:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.tool-call-run-code-json-body {
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  /* 12px 而不是 11px：键值树是这张卡的主要阅读区，11px 的中文已经接近可读下限，
+     而结论往往要逐行核对。 */
+  font-size: 12px;
+  line-height: 1.6;
+  max-height: 320px;
+  overflow: auto;
+  min-width: 0;
+}
+
+/* 缩进靠左内边距，避免每层都画一条竖线（20 层缩进会变成斑马纹）。 */
+.tool-call-run-code-json-group {
+  padding-left: 12px;
+  border-left: 1px solid var(--border-subtle);
+  margin-left: 2px;
+}
+
+.tool-call-run-code-json-row {
+  display: flex;
+  align-items: baseline;
+  gap: 0;
+  min-width: 0;
+}
+
+.tool-call-run-code-json-key {
+  color: var(--aux);
+  flex: 0 0 auto;
+}
+
+/* 顶层键的中文副标。刻意做得比键名更小更淡：它是注解，不是键的一部分 —— 键名必须
+   保持模型实际写入的那个词，否则「结论里写的」和「模型读到的」会对不上。 */
+.tool-call-run-code-json-key-label {
+  margin-left: 4px;
+  font-style: normal;
+  font-size: 10px;
+  line-height: 1.4;
+  color: var(--fg-subtle);
+  flex: 0 0 auto;
+}
+
+/* 展开态容器的规模标注。与折叠态的「{…} N 个字段」是同一份信息的两处呈现：
+   展开后折叠头消失，若不在这里补一句，「这个容器里有多少东西」就无从得知。 */
+.tool-call-run-code-json-group-size {
+  flex: 0 0 auto;
+  align-self: flex-start;
+  margin-left: 4px;
+  font-size: 9px;
+  line-height: 1.4;
+  color: var(--fg-subtle);
+  font-variant-numeric: tabular-nums;
+}
+
+/* 结论区的「这次执行」说明：结论是一串没有主语的值，这行负责给它主语。 */
+.tool-call-run-code-result-context {
+  margin: 0 0 8px;
+  padding: 5px 8px;
+  border-radius: 4px;
+  background: var(--bg-overlay);
+  border: 1px solid var(--border-default);
+  font-size: 11px;
+  line-height: 1.6;
+  color: var(--fg-muted);
+  /* 参数摘要里可能有很长的路径，必须能断词，否则窄屏会横向溢出。 */
+  overflow-wrap: anywhere;
+}
+
+.tool-call-run-code-json-index {
+  color: var(--fg-subtle);
+  flex: 0 0 auto;
+  font-variant-numeric: tabular-nums;
+}
+
+.tool-call-run-code-json-punct {
+  color: var(--fg-subtle);
+  flex: 0 0 auto;
+}
+
+.tool-call-run-code-json-value {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  min-width: 0;
+}
+
+.tool-call-run-code-json-string {
+  color: var(--success);
+  overflow-wrap: anywhere;
+}
+
+.tool-call-run-code-json-string-block {
+  white-space: pre-wrap;
+  display: block;
+}
+
+.tool-call-run-code-json-quote {
+  color: color-mix(in oklch, var(--success) 55%, var(--fg-subtle));
+}
+
+.tool-call-run-code-json-number {
+  color: var(--contrast);
+  font-variant-numeric: tabular-nums;
+}
+
+.tool-call-run-code-json-boolean {
+  color: var(--accent);
+}
+
+.tool-call-run-code-json-null {
+  color: var(--fg-subtle);
+  font-style: italic;
+}
+
+.tool-call-run-code-json-ellipsis,
+.tool-call-run-code-json-omitted {
+  color: var(--fg-subtle);
+}
+
+/* ── 代码 / 日志块：行号 + 着色 + 折叠 ── */
+
+.tool-call-run-code-code {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.tool-call-run-code-code-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 10px;
+  color: var(--fg-subtle);
+}
+
+.tool-call-run-code-code-meta {
+  font-variant-numeric: tabular-nums;
+}
+
+.tool-call-run-code-code-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.tool-call-run-code-code-toggle {
+  border: none;
+  background: transparent;
+  color: var(--aux);
+  font-size: 10px;
+  cursor: pointer;
+  padding: 0 2px;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.tool-call-run-code-code-toggle:hover {
+  color: var(--accent);
+}
+
+.tool-call-run-code-code-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.tool-call-run-code-code-body {
+  display: flex;
+  gap: 8px;
+  background: var(--bg-surface);
+  border-radius: 4px;
+  padding: 6px 8px;
+  max-height: 260px;
+  overflow: auto;
+  min-width: 0;
+}
+
+/* 行号列：横向滚动时贴住左侧，否则长行一滚行号就跑了。 */
+.tool-call-run-code-code-gutter {
+  display: flex;
+  flex-direction: column;
+  position: sticky;
+  left: 0;
+  flex: 0 0 auto;
+  text-align: right;
+  padding-right: 6px;
+  border-right: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 11px;
+  line-height: 1.55;
+  color: var(--fg-subtle);
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+}
+
+.tool-call-run-code-code-line-number {
+  white-space: nowrap;
+}
+
+.tool-call-run-code-code-content {
+  margin: 0;
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 11px;
+  line-height: 1.55;
+  color: var(--fg-default);
+  white-space: pre;
+}
+
+.tool-call-run-code-code-line {
+  display: block;
+}
+
+.tool-call-run-code-code-token[data-token-kind='comment'] {
+  color: var(--fg-subtle);
+  font-style: italic;
+}
+
+.tool-call-run-code-code-token[data-token-kind='string'] {
+  color: var(--success);
+}
+
+.tool-call-run-code-code-token[data-token-kind='number'] {
+  color: var(--contrast);
+}
+
+.tool-call-run-code-code-token[data-token-kind='keyword'] {
+  color: var(--accent);
+}
+
+.tool-call-run-code-code-foot {
+  font-size: 10px;
+  color: var(--fg-subtle);
+}
+
+/* ── 子调用耗时条：谁占了多半条，一眼看到 ── */
+
+.tool-call-run-code-timeline {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.tool-call-run-code-timeline-bar {
+  display: flex;
+  gap: 1px;
+  height: 6px;
+  border-radius: 3px;
+  overflow: hidden;
+  background: var(--bg-overlay);
+}
+
+.tool-call-run-code-timeline-segment {
+  flex-basis: 0;
+  flex-grow: 1;
+  /* 缺耗时的段也占一格：min-width 保证它可见，否则会被读成「这步没执行」。 */
+  min-width: 4px;
+  background: color-mix(in oklch, var(--accent) 55%, transparent);
+}
+
+.tool-call-run-code-timeline-segment[data-status='error'],
+.tool-call-run-code-timeline-segment[data-status='failed'] {
+  background: var(--danger);
+}
+
+.tool-call-run-code-timeline-segment[data-status='skipped'],
+.tool-call-run-code-timeline-segment[data-status='pending'] {
+  background: var(--border-emphasis);
+}
+
+.tool-call-run-code-timeline-meta {
+  display: flex;
+  gap: 12px;
+  font-size: 10px;
+  color: var(--fg-subtle);
+  font-variant-numeric: tabular-nums;
+}
+
+.tool-call-run-code-timeline-bottleneck {
+  color: var(--contrast);
 }
 
 /* ── 降级提示：不是错误，是「数据不完整」的告知 ── */
@@ -113,6 +525,19 @@
 .tool-call-run-code-failure {
   border-left: 2px solid var(--danger);
   color: var(--danger);
+  font-size: 11.5px;
+  line-height: 1.6;
+  margin: 0;
+  padding: var(--spacing-1) 0 var(--spacing-1) var(--spacing-2);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* 等待批准：与失败提示同构但走 warning 语义 —— 它不是错误，是「需要用户动作」。
+   色值只用 token，不硬编码（与 insights / degraded 提示同一套视觉语言）。 */
+.tool-call-run-code-pending {
+  border-left: 2px solid var(--warning);
+  color: var(--warning);
   font-size: 11.5px;
   line-height: 1.6;
   margin: 0;
@@ -280,4 +705,625 @@
 .tool-call-run-code-full-output-hint {
   color: var(--fg-subtle);
   font-size: 10.5px;
+}
+
+/* ── 执行概览：构成 chips + 工具分布条 ──
+   它回答「这批调用是什么性质」。101 行平铺里，「读了 100 个文件」与「写了 3 个文件」
+   长得一样，而两者的风险完全不同——分布条是唯一能一眼看出这件事的地方。 */
+
+.tool-call-run-code-insights {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-1);
+  min-width: 0;
+}
+
+.tool-call-run-code-insights-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--spacing-1);
+}
+
+.tool-call-run-code-chip {
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-overlay);
+  color: var(--fg-muted);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* 类别色：读=靛蓝（info），写=琥珀（需注意），命令=主强调，其它=中性。 */
+.tool-call-run-code-chip[data-kind='read'] {
+  color: var(--aux);
+  border-color: color-mix(in oklch, var(--aux) 30%, transparent);
+  background: color-mix(in oklch, var(--aux) 8%, transparent);
+}
+
+.tool-call-run-code-chip[data-kind='write'] {
+  color: var(--warning);
+  border-color: color-mix(in oklch, var(--warning) 32%, transparent);
+  background: color-mix(in oklch, var(--warning) 8%, transparent);
+}
+
+.tool-call-run-code-chip[data-kind='bash'] {
+  color: var(--accent);
+  border-color: color-mix(in oklch, var(--accent) 30%, transparent);
+  background: var(--accent-subtle);
+}
+
+.tool-call-run-code-chip[data-tone='danger'] {
+  color: var(--danger);
+  border-color: var(--danger-border);
+  background: var(--danger-muted);
+}
+
+.tool-call-run-code-distribution {
+  display: flex;
+  gap: 1px;
+  height: 4px;
+  border-radius: 2px;
+  overflow: hidden;
+  background: var(--bg-overlay);
+}
+
+.tool-call-run-code-distribution-segment {
+  flex-basis: 0;
+  /* 极小的段也要占一格：否则「有 1 次写操作」会被 1px 宽的颜色吞掉。 */
+  min-width: 3px;
+  background: var(--fg-subtle);
+}
+
+.tool-call-run-code-distribution-segment[data-kind='read'] {
+  background: color-mix(in oklch, var(--aux) 60%, transparent);
+}
+
+.tool-call-run-code-distribution-segment[data-kind='write'] {
+  background: color-mix(in oklch, var(--warning) 70%, transparent);
+}
+
+.tool-call-run-code-distribution-segment[data-kind='bash'] {
+  background: color-mix(in oklch, var(--accent) 60%, transparent);
+}
+
+.tool-call-run-code-distribution-segment[data-kind='other'] {
+  background: var(--border-emphasis);
+}
+
+/* ── 结论区补充：体量标签与截断修复提示 ── */
+
+.tool-call-run-code-result-size {
+  color: var(--fg-subtle);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.tool-call-run-code-recovered {
+  margin: 0;
+  padding: 4px 8px;
+  border-radius: 4px;
+  border-left: 2px solid var(--warning);
+  background: color-mix(in oklch, var(--warning) 8%, transparent);
+  color: var(--fg-muted);
+  font-size: 10.5px;
+  line-height: 1.5;
+}
+
+/* ── 指标条：值在上、键在下（先看「12」再看「total」更接近扫视顺序） ── */
+
+.tool-call-run-code-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--spacing-1);
+}
+
+.tool-call-run-code-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 56px;
+  padding: 4px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-overlay);
+}
+
+.tool-call-run-code-metric-value {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--fg-strong);
+  font-variant-numeric: tabular-nums;
+}
+
+.tool-call-run-code-metric-key {
+  font-size: 9.5px;
+  color: var(--fg-subtle);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tool-call-run-code-metric[data-kind='number'] .tool-call-run-code-metric-value,
+.tool-call-run-code-metric[data-kind='boolean'] .tool-call-run-code-metric-value {
+  font-family: var(--font-mono);
+}
+
+.tool-call-run-code-metric[data-tone='ok'] .tool-call-run-code-metric-value {
+  color: var(--success);
+}
+
+.tool-call-run-code-metric[data-tone='error'] .tool-call-run-code-metric-value {
+  color: var(--danger);
+}
+
+.tool-call-run-code-metric[data-tone='warn'] .tool-call-run-code-metric-value {
+  color: var(--warning);
+}
+
+.tool-call-run-code-metric[data-tone='off'] .tool-call-run-code-metric-value {
+  color: var(--fg-subtle);
+}
+
+/* ── 子调用列表：筛选 chips + 行内展开 ── */
+
+.tool-call-run-code-calls-block {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-1);
+  min-width: 0;
+}
+
+.tool-call-run-code-call-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--spacing-1);
+}
+
+.tool-call-run-code-filter {
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: transparent;
+  color: var(--fg-muted);
+  font-family: inherit;
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.tool-call-run-code-filter:hover {
+  background: var(--bg-overlay);
+  color: var(--fg-default);
+}
+
+.tool-call-run-code-filter:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 4px var(--accent-subtle);
+}
+
+.tool-call-run-code-filter[data-active='true'] {
+  border-color: var(--accent);
+  background: var(--accent-subtle);
+  color: var(--accent);
+}
+
+.tool-call-run-code-filter[data-tone='danger'][data-active='true'] {
+  border-color: var(--danger);
+  background: var(--danger-muted);
+  color: var(--danger);
+}
+
+.tool-call-run-code-calls-empty {
+  margin: 0;
+  color: var(--fg-subtle);
+  font-size: 10.5px;
+}
+
+.tool-call-run-code-call-more {
+  display: flex;
+  padding: 2px 0;
+}
+
+/* 行容器改为两段：可点的主区（展开预览）+ 行尾全文入口。
+   嵌套 <button> 非法，因此不能再把两者塞进同一个按钮。 */
+.tool-call-run-code-call {
+  display: flex;
+  flex-direction: column;
+  /* 必须显式 stretch：上面（第 600 行起）那条规则写了 align-items: baseline，
+     换成 column 之后它作用在**水平轴**上，于是每个子项按内容宽度对齐 ——
+     展开的 <pre> 只跟内容一样宽，右侧留一大片空白。改回 stretch 才会撑满行宽。 */
+  align-items: stretch;
+  gap: 2px;
+  min-width: 0;
+}
+
+.tool-call-run-code-call-row {
+  display: flex;
+  align-items: baseline;
+  gap: var(--spacing-1);
+  min-width: 0;
+}
+
+.tool-call-run-code-call-main {
+  display: flex;
+  align-items: baseline;
+  flex: 1 1 auto;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-family: inherit;
+  font-size: 10.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.tool-call-run-code-call-main:disabled {
+  cursor: default;
+}
+
+.tool-call-run-code-call-main:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 3px;
+}
+
+.tool-call-run-code-call-index {
+  flex: 0 0 auto;
+  min-width: 18px;
+  color: var(--fg-subtle);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.tool-call-run-code-call-icon {
+  flex: 0 0 auto;
+  width: 10px;
+  text-align: center;
+  font-size: 9.5px;
+  color: var(--fg-subtle);
+}
+
+.tool-call-run-code-call[data-call-status='completed'] .tool-call-run-code-call-icon {
+  color: var(--success);
+}
+
+.tool-call-run-code-call[data-call-status='error'] .tool-call-run-code-call-icon {
+  color: var(--danger);
+}
+
+.tool-call-run-code-call-preview-full {
+  margin: 0;
+  padding: 4px 8px;
+  border-radius: 4px;
+  border-left: 2px solid var(--border-default);
+  background: var(--bg-overlay);
+  color: var(--fg-muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 220px;
+  overflow: auto;
+}
+
+/* ── JSON 键值树：逐节点折叠 ── */
+
+.tool-call-run-code-json-collapsed {
+  padding: 0 5px;
+  border-radius: 3px;
+  border: 1px dashed var(--border-default);
+  background: transparent;
+  color: var(--fg-muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  cursor: pointer;
+}
+
+.tool-call-run-code-json-collapsed:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.tool-call-run-code-json-collapsed:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.tool-call-run-code-json-collapse {
+  flex: 0 0 auto;
+  align-self: flex-start;
+  padding: 0 2px;
+  border: none;
+  background: transparent;
+  color: var(--fg-subtle);
+  font-size: 9px;
+  line-height: 1.4;
+  cursor: pointer;
+}
+
+.tool-call-run-code-json-collapse:hover {
+  color: var(--accent);
+}
+
+.tool-call-run-code-json-collapse:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+  border-radius: 2px;
+}
+
+.tool-call-run-code-json-rows {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  /* 2px 而不是 1px：1px 时相邻两行在视觉上仍然粘连，层级一深就分不清哪行属于哪个容器。 */
+  gap: 2px;
+}
+
+/* ── 宽度防护（覆盖上文同名声明） ──
+   卡片会被塞进很窄的容器：375px 手机屏、被右栏挤压的消息列、与终端面板并排的半宽
+   布局。正文可以换行，但「工具名 / 状态 / 筛选 chip / 指标值 / 表格」这些不能，于是
+   一旦某项的最小内容宽度超过容器，整行就会横向冲出去。
+
+   CSS 里能造成这个结果的只有几种固定成因，逐条堵上：
+   1. `flex: 0 0 auto` + 长文本 → 不可收缩，直接溢出。改 `0 1 auto` + `min-width: 0`
+      + `text-overflow: ellipsis`；
+   2. `white-space: nowrap` 且无 `max-width` → 同上；
+   3. `<pre>` / 无空格长串 → `overflow-wrap: anywhere`（`word-break: break-word` 是
+      已废弃值，Safari 上对长 token 不生效）；
+   4. `<table>` 的 auto layout 按 min-content 撑破容器 → 外层给横向滚动；
+   5. 容器自身缺 `min-width: 0`（flex item 默认 `min-width: auto` 拒绝收缩）。 */
+
+/* 子调用行：工具名 / 状态 / 预览可收缩，序号与图标是固定宽度不动。 */
+.tool-call-run-code-call-main {
+  max-width: 100%;
+}
+
+.tool-call-run-code-call-tool {
+  /* 工具名最长能到 `team_workspace_manage` 这种长度；`0 0 auto` 拒绝收缩，
+     行一窄就把整行顶出去。 */
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tool-call-run-code-call-status {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tool-call-run-code-call-resumed,
+.tool-call-run-code-call-duration {
+  max-width: 100%;
+}
+
+/* 行内预览：`flex-basis: 160px` 在窄容器下要能一路缩到 0，否则会把前面几段挤没。 */
+.tool-call-run-code-call-preview {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+/* 展开的预览 / 完整输出：一行长日志就能把卡片撑宽，必须能断词。 */
+.tool-call-run-code-call-preview-full {
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}
+
+/* 筛选 chip：`工具名 ×N · M 失败` 可以到 200px 以上，单个 chip 超宽会溢出。 */
+.tool-call-run-code-filter {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: middle;
+}
+
+.tool-call-run-code-chip {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 指标条：`formatScalar` 允许单值到 200 字符（路径、错误摘要），值不能换行，
+   必须自己截断。 */
+.tool-call-run-code-metric {
+  max-width: 100%;
+  min-width: 0;
+}
+
+.tool-call-run-code-metric-value {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tool-call-run-code-metric-key {
+  max-width: 100%;
+}
+
+/* 结论标签行：失败时拼成「结论（执行失败 · 重放不一致，副作用可能重复）」，
+   长中文短语在 flex 行里不会自己换行。 */
+.tool-call-run-code-result-label {
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.tool-call-run-code-result-label > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* 提示段落：堆栈 / base64 这类无空格长串统一补断词。 */
+.tool-call-run-code-failure,
+.tool-call-run-code-degraded,
+.tool-call-run-code-result-empty,
+.tool-call-run-code-recovered,
+.tool-call-run-code-truncated {
+  overflow-wrap: anywhere;
+}
+
+/* 结论 pre：`overflow: auto` 只在有明确宽度约束时才有意义。 */
+.tool-call-run-code-pre {
+  min-width: 0;
+  max-width: 100%;
+}
+
+/* unified diff 结论：内部代码行容器是横向滚动的，外层不设约束会把整卡撑宽。 */
+.tool-call-run-code-diff {
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+/* 形状识别复用 `ResultViewPreview`（表格 / 行卡）与 `FilePathListPreview`。表格是
+   auto layout + `th { white-space: nowrap }`，列一多就按 min-content 撑破容器。
+   让整个结果视图横向滚动，比压缩表格（会把中文挤成一字一行）更好读。 */
+.tool-call-run-code-result .result-view {
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.tool-call-run-code-result .result-rows,
+.tool-call-run-code-result .result-group {
+  min-width: 0;
+}
+
+/* JSON 键名可能是路径，必须能断词。 */
+.tool-call-run-code-json-key {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.tool-call-run-code-json-body {
+  max-width: 100%;
+}
+
+/* 收起态的结论摘要：已有 `flex: 1`，补 `min-width: 0` 保证真的能收缩。 */
+.tool-call-run-code-headline {
+  min-width: 0;
+}
+
+/* ── 结论：扁平字段列表（fields 形状） ──
+   一行一个「键 → 值」，内容字段折叠。与 JSON 树的差别是读的顺序：树先给结构
+   语法，这里先给结论本身。 */
+.tool-call-run-code-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin: 0;
+  min-width: 0;
+}
+
+.tool-call-run-code-field {
+  display: grid;
+  /* 键列限宽 + 值列吃掉剩余：键名长度差异很大（ok / before），固定比例会让短键
+     留一大片空白、长键挤扁值列。 */
+  grid-template-columns: minmax(56px, max-content) minmax(0, 1fr);
+  gap: 8px;
+  align-items: baseline;
+  min-width: 0;
+}
+
+.tool-call-run-code-field-key {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.6;
+  color: var(--fg-subtle);
+  /* 键名可能很长（嵌套路径式的字段名），必须能断词，否则会把值列挤没。 */
+  overflow-wrap: anywhere;
+}
+
+.tool-call-run-code-field-value {
+  margin: 0;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--fg-default);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+/* 内容字段的折叠头：整块可点，体量与首行分两段。 */
+.tool-call-run-code-field-toggle {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  padding: 3px 6px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  background: var(--bg-overlay);
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.tool-call-run-code-field-toggle:hover {
+  border-color: var(--border-default);
+}
+
+.tool-call-run-code-field-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.tool-call-run-code-field-size {
+  flex: 0 0 auto;
+  font-size: 10px;
+  line-height: 1.5;
+  color: var(--fg-subtle);
+  font-variant-numeric: tabular-nums;
+}
+
+/* 首行摘要：单行省略。它是「这段内容大概是什么」的线索，不是内容本身。 */
+.tool-call-run-code-field-preview {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--fg-muted);
+}
+
+.tool-call-run-code-field-full {
+  margin: 4px 0 0;
+  padding: 6px 8px;
+  border-radius: 4px;
+  border-left: 2px solid var(--border-default);
+  background: var(--bg-overlay);
+  color: var(--fg-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  /* 展开后仍要限高：before / after 是整份文件，铺开能到几百行。 */
+  max-height: 320px;
+  overflow: auto;
 }
