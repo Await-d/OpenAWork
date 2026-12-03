@@ -27,6 +27,12 @@ import { normalizeSqliteBindParams, type SqliteBindableValue } from './sqlite-bi
 import { buildToolOutputReferenceIdentity } from '../message/tool-output-reference.js';
 import { makeOrderedPartId } from './ordered-id.js';
 import { logGatewayWarn } from '../infra/gateway-logger.js';
+import {
+  applyJournalMode,
+  describeJournalDecision,
+  logJournalDecisionOnce,
+  warnIfLegacyDatabaseShadowed,
+} from './sqlite-journal.js';
 
 interface SqliteStatement {
   all(...params: unknown[]): unknown[];
@@ -93,12 +99,26 @@ export const WORKSPACE_ACCESS_RESTRICTED = WORKSPACE_ACCESS_MODE === 'restricted
 export const WORKSPACE_BROWSER_ROOT =
   parse(WORKSPACE_ROOT).root || parse(process.cwd()).root || resolve('/');
 
+/**
+ * 打开数据库，并按**所在文件系统的类型**选 journal 模式。
+ *
+ * 本地盘保持历史行为（WAL + 原文件名）；网络挂载降级为 TRUNCATE，并改用本机专属的
+ * 库文件——WAL 的 wal-index 依赖 mmap 共享内存与可靠的 POSIX 锁，网络文件系统两条都
+ * 不保证，会在对端重建 `-shm` 时让进程 SIGBUS / 库损坏。判定与取舍见
+ * `infra/sqlite-journal.ts`（实现在 `@openAwork/platform-adapter`）。
+ *
+ * `dbPath` 传的是**原始**路径：`assertSafeGatewayDatabasePath` 要按原始路径与平台默认
+ * 路径比对，per-host 后缀只影响真正打开的文件。
+ */
 function createDatabase(dbPath: string): GatewayDatabase {
   assertSafeGatewayDatabasePath(dbPath);
-  const dbDir = dbPath === ':memory:' ? null : dirname(dbPath);
+  const decision = logJournalDecisionOnce(dbPath);
+  warnIfLegacyDatabaseShadowed(dbPath, decision);
+  const openPath = decision.effectivePath;
+  const dbDir = openPath === ':memory:' ? null : dirname(openPath);
   if (dbDir) mkdirSync(dbDir, { recursive: true });
-  const database = new DatabaseSync(dbPath);
-  database.exec('PRAGMA journal_mode=WAL');
+  const database = new DatabaseSync(openPath);
+  applyJournalMode(database, decision.mode);
   // WAL + synchronous=NORMAL: commits stop fsyncing the WAL on every COMMIT
   // (only checkpoints sync). Crash-safe — the db can never be corrupted — at
   // the cost of losing the last few committed transactions on power loss.
@@ -123,6 +143,8 @@ function createDatabase(dbPath: string): GatewayDatabase {
   );
   const effectiveAutoCheckpointPages =
     Number.isFinite(autoCheckpointPages) && autoCheckpointPages >= 0 ? autoCheckpointPages : 4096;
+  // TRUNCATE 模式下这两条 WAL 专属 PRAGMA 是惰性的（SQLite 会接受并返回一行），
+  // 刻意不分支：分支会让「网络挂载上到底设了哪些 PRAGMA」变成第二个需要维护的清单。
   database.exec(`PRAGMA wal_autocheckpoint=${effectiveAutoCheckpointPages}`);
   // WAL 文件在 checkpoint 后**不会自动缩小**：SQLite 默认 `journal_size_limit=-1`，
   // 只是复用、从不截断。实测一次启动期 VACUUM（整库重写 8GB）把 WAL 顶到 7.96GB，
@@ -135,11 +157,21 @@ function createDatabase(dbPath: string): GatewayDatabase {
   return database;
 }
 
-let currentDbPath = resolveDbPath();
+/**
+ * 实际打开（或将要打开）的库文件路径。
+ *
+ * 本地盘上恒等于 `resolveDbPath()`；网络挂载上多一个 `.<host>` 后缀，因此**不能用
+ * 原始路径做「是否换库」的比较**——那样每次 `connectDb()` 都会以为路径变了并重开一次。
+ */
+function resolveEffectiveDbPath(): string {
+  return describeJournalDecision(resolveDbPath()).effectivePath;
+}
+
+let currentDbPath = resolveEffectiveDbPath();
 let dbClosed = false;
 let sqliteTransactionDepth = 0;
 
-export let db = createDatabase(currentDbPath);
+export let db = createDatabase(resolveDbPath());
 
 /**
  * 当前生效的 SQLite 文件路径。
@@ -285,13 +317,13 @@ export const redis = {
 };
 
 export async function connectDb(): Promise<void> {
-  const desiredPath = resolveDbPath();
+  const desiredPath = resolveEffectiveDbPath();
   if (dbClosed || desiredPath !== currentDbPath) {
     if (!dbClosed) {
       db.close();
     }
     currentDbPath = desiredPath;
-    db = createDatabase(currentDbPath);
+    db = createDatabase(resolveDbPath());
     dbClosed = false;
   }
   db.exec('SELECT 1');
@@ -552,6 +584,26 @@ export async function migrate(): Promise<void> {
     'CREATE INDEX IF NOT EXISTS idx_audit_logs_session_created ON audit_logs(session_id, created_at DESC)',
   );
   db.exec('CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON audit_logs(created_at DESC)');
+
+  // 策略文件指纹（L2 检测兜底，见 `workspace/policy-file-fingerprint.ts`）。
+  //
+  // 落 SQLite 而**不是**落文件：落文件等于又造出一个「agent 可以改的判据」，
+  // 与「策略文件不可被 agent 写入」的初衷直接相悖（改指纹文件即可把篡改洗白）。
+  //
+  // `recorded_at` 是上次记录指纹的时刻，同时充当「审计查询窗口的起点」：
+  // 指纹变了之后只查这个时刻之后的 `audit_logs`，避免把历史里无关的
+  // `cat .agentignore` 当成篡改证据。
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS workspace_policy_fingerprints (
+      workspace_root TEXT NOT NULL,
+      file_name TEXT NOT NULL,
+      size_bytes INTEGER NOT NULL,
+      mtime_ms INTEGER NOT NULL,
+      sha256 TEXT NOT NULL,
+      recorded_at TEXT NOT NULL DEFAULT (datetime('now')),
+      PRIMARY KEY (workspace_root, file_name)
+    )
+  `);
 
   db.exec(`
     CREATE TABLE IF NOT EXISTS session_file_diffs (

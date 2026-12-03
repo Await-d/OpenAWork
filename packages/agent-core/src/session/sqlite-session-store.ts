@@ -1,4 +1,5 @@
 import Database from 'better-sqlite3';
+import { journalModeAssignment, resolveJournalMode } from '@openAwork/platform-adapter';
 import type { SessionStore } from './session-store.js';
 import { SessionNotFoundError } from './session-store.js';
 import type { ConversationSession, SessionCheckpoint } from './types.js';
@@ -9,7 +10,14 @@ export class SQLiteSessionStore implements SessionStore {
 
   constructor(dbPath: string) {
     this.db = new Database(dbPath);
-    this.db.pragma('journal_mode = WAL');
+    // journal 模式按库文件**所在文件系统的类型**选：本地盘 WAL，网络挂载 TRUNCATE。
+    // WAL 的 wal-index 依赖 mmap 共享内存 + 可靠 POSIX 锁，网络文件系统两条都不保证，
+    // 对端重建 `-shm` 会让本进程 SIGBUS。判定在 `@openAwork/platform-adapter`——
+    // agent-core 不允许反向依赖 services，所以不能把网关那份直接引过来。
+    //
+    // 这里**只切模式、不改 dbPath**：构造参数是调用方给的显式路径，库类悄悄改写到
+    // `<dbPath>.<host>` 兄弟文件会让调用方在自己的路径上找不到数据。
+    this.db.pragma(journalModeAssignment(resolveJournalMode(dbPath)));
     // Wait up to 5s for a competing writer to release its lock instead of
     // throwing SQLITE_BUSY immediately. WAL allows concurrent readers but
     // still serialises writers; without this a burst of concurrent session

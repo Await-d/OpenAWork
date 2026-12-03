@@ -21,6 +21,7 @@ import {
   type CodegraphSymbolRecord,
   type CodegraphWorkspaceRoot,
 } from './contracts.js';
+import { applyJournalMode, resolveJournalMode } from '../infra/sqlite-journal.js';
 
 const CODEGRAPH_SCHEMA_VERSION = 1;
 
@@ -154,7 +155,11 @@ export class CodegraphStore {
       mkdirSync(dirname(input.databasePath), { recursive: true });
     }
     this.database = new DatabaseSync(input.databasePath);
-    this.database.exec('PRAGMA journal_mode=WAL');
+    // journal 模式跟着**所在文件系统**走：codegraph 库与主库在同一个数据目录下，
+    // 数据目录被指到网络挂载时 WAL 同样会损坏。这里只切模式、**不做 per-host 后缀**：
+    // 它是一份可重建的缓存（坏了重索引即可），按主机各存一份只会让磁盘占用翻倍，
+    // 而 TRUNCATE 的回滚日志已经消除了跨主机共享同一个库时的损坏路径。
+    applyJournalMode(this.database, resolveJournalMode(input.databasePath));
     this.database.exec('PRAGMA busy_timeout=5000');
     this.database.exec('PRAGMA foreign_keys=ON');
   }
