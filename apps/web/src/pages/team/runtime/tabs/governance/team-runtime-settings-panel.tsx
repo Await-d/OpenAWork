@@ -1,6 +1,6 @@
 import { useMemo } from 'react';
 import { createTeamPhaseAClient } from '@openAwork/web-client';
-import { AdapterConfigPanel } from '../../shared/WorkflowEditor.js';
+import { AdapterConfigPanel } from '../../shared/AdapterConfigPanel.js';
 import { TeamDefaultRosterSection } from './team-default-roster-section.js';
 import { ConstitutionSection } from './team-runtime-constitution-section.js';
 import { ForceApplySection } from './team-runtime-force-apply-section.js';

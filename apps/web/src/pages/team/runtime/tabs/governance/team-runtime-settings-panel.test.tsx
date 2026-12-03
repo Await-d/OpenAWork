@@ -124,7 +124,7 @@ vi.mock('./team-default-roster-section.js', () => ({
   TeamDefaultRosterSection: () => <div data-testid="default-roster-section" />,
 }));
 
-vi.mock('../../shared/WorkflowEditor.js', () => ({
+vi.mock('../../shared/AdapterConfigPanel.js', () => ({
   AdapterConfigPanel: () => <div data-testid="adapter-config-panel" />,
 }));
 

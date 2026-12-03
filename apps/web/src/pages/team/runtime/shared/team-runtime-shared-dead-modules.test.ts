@@ -13,9 +13,10 @@ import { describe, expect, it } from 'vitest';
  * 危害不是多占几 KB，而是**读代码的人会把死文件当成活的入口**，两个真实案例：
  * - `WorkflowPackageSelector` 的空格键未 `preventDefault()` 被当成「待修的 a11y 缺陷」
  *   登记进了台账，实际它从未被任何组件渲染，正确处置是删除；
- * - `AdapterConfigPanel.tsx` 与 `WorkflowEditor.tsx` 里的同名导出是**两份重复实现**，
+ * - `AdapterConfigPanel.tsx` 与 `WorkflowEditor.tsx` 里的同名导出曾是**两份重复实现**，
  *   真正被 `tabs/governance/team-runtime-settings-panel.tsx` 用的是后者；只靠 grep 组件名
  *   会数出「3 处引用、看着挺活」，改的人极可能改到死的那一份。
+ *   （2026-12-04 起后者已按 TB-013 改名为 `AdapterConfigPanel.tsx`，同名文件撞车的隐患消失。）
  * 本守卫按 **import 说明符**判定，天然能区分「同名但不同文件」。
  *
  * 判据（三条，缺一不可）：
@@ -231,26 +232,47 @@ describe('runtime/shared + runtime/shell/controls + runtime/data + runtime/tabs 
 });
 
 /**
- * 守卫：单文件内的**导出级**收敛。
+ * 守卫：单文件内的**导出级**收敛（`EXPORT_CONVERGENCE` 登记表）。
  *
- * 文件级守卫（上面两条）有个盲区：只要文件里**任意一个**导出被 import，整个文件就算「活」，
+ * 文件级守卫（上面三条）有个盲区：只要文件里**任意一个**导出被 import，整个文件就算「活」，
  * 里面剩下的零引用导出可以无限期躺着。`WorkflowEditor.tsx` 就是这样 —— 三个导出里
  * `WorkflowSelector`（T-07）与 `WorkflowEditor`（T-06）零引用，只有 `AdapterConfigPanel` 是活的，
  * 而文件级守卫一直判它「存活」，于是 TB-012 被误登记成「给编辑器补三态」的 UI 缺陷。
  *
- * 判据：`WorkflowEditor.tsx` 的导出集合必须**恰为** `['AdapterConfigPanel']`。
- * 想往这里加导出，请先确认有真实使用者，再改本条断言 —— 断言就是变更审阅点。
+ * 判据：登记表里每个文件的导出集合必须**恰为** `allowed`。想往登记文件里加导出，请先确认
+ * 真实使用者，再改登记表 —— 那条断言就是变更审阅点。登记项文件必须存在、`reason` 非空
+ * （与 `KNOWN_ORPHANS` 同口径），否则改名 / 删文件会让登记表悄悄失效、守着一段不存在的代码。
  *
- * 为什么不推广到整个 `runtime/shared/`：2026-12-01 实测会冒出 40+ 条，其中
- * `TeamIcons.tsx` 的 40 个图标是「待接线」而非死代码，`*Props` 类型导出也属正常
- * （props 类型由组件签名内联推导，不需要具名引用）。要推广必须先设计白名单 +
- * 精确解析具名绑定 —— 纯词匹配会被 import **路径字符串**骗过（`'…/WorkflowEditor.js'`
- * 会让 `WorkflowEditor` 看起来有引用），这正是本条只盯单文件的原因。见台账 TB-013。
+ * **为什么不一次性推广到全目录（2026-12-04 实测）**：按「import 说明符 + 具名绑定 + barrel
+ * 再导出传递」的口径扫 `runtime/shared/**`（排除 `*Props` 类型导出 —— props 类型由组件签名
+ * 内联推导，不需要具名引用），零引用导出共 **52 个**：`TeamIcons.tsx` 38/60（图标库，未接线）、
+ * `content-kit/content-kit-tokens.ts` 11/20（token 全集）、`content-kit/MetricGrid.tsx` 1
+ * （组件级真死）、`team-runtime-shared.tsx` 2（`SURFACE_STYLE` 只被同文件 `PANEL_STYLE` 展开、
+ * `CONV_TYPE_META` 全死）。这些要先回答「保留待接线 / 删除」，且 `content-kit/index.ts` 是
+ * **显式 barrel**：跳过 barrel 传递的朴素实现会把 `MiniBar` / `Sparkline` / `StatCard`
+ * 三个活组件误判成死代码（本轮实测踩到）。见台账 TB-016。
+ *
+ * 另一个坑：**不要**用按名 grep 代替具名绑定解析 —— import **路径字符串**
+ * （`'…/AdapterConfigPanel.js'`）会让同名导出看起来有引用，这正是 TB-009 / TB-012 连错两次的原因。
  */
-describe('WorkflowEditor.tsx 导出收敛守卫', () => {
-  it('只允许导出 AdapterConfigPanel', () => {
-    const source = readFileSync(join(SHARED_DIR, 'WorkflowEditor.tsx'), 'utf8');
+const EXPORT_CONVERGENCE: Record<string, { allowed: string[]; reason: string }> = {
+  'runtime/shared/AdapterConfigPanel.tsx': {
+    allowed: ['AdapterConfigPanel'],
+    reason:
+      '原 `WorkflowEditor.tsx`，2026-12-04 按 TB-013 改名（原名与唯一导出不符，且历史上与已删的 ' +
+      '`shared/AdapterConfigPanel.tsx` 撞过同名导出）。另两个导出 `WorkflowSelector` / ' +
+      '`WorkflowEditor` 已于 TB-012 实测全仓零具名引用后删除；要再加导出必须先确认真实使用者。',
+  },
+};
 
-    expect(extractExportNames(source)).toEqual(['AdapterConfigPanel']);
-  });
+describe('导出收敛登记表', () => {
+  for (const [entry, { allowed, reason }] of Object.entries(EXPORT_CONVERGENCE)) {
+    it(`${entry} 的导出集合必须恰为登记值`, () => {
+      const absolutePath = join(TEAM_DIR, entry);
+
+      expect(existsSync(absolutePath), `登记项已不存在：${entry}`).toBe(true);
+      expect(reason.trim().length, `登记项缺收敛原因：${entry}`).toBeGreaterThan(0);
+      expect(extractExportNames(readFileSync(absolutePath, 'utf8'))).toEqual([...allowed].sort());
+    });
+  }
 });

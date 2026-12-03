@@ -1,16 +1,20 @@
 /**
  * 260516-team-phase-e · T-08（仅剩 Adapter 配置面板）
  *
- * **本文件曾经还有两个导出**：`WorkflowSelector`（T-07）与 `WorkflowEditor`（T-06）。
- * 2026-12-01 实测两者在**全仓零具名引用**（含 desktop / mobile / packages / services），
- * 已删除 —— 给永不渲染的组件补 loading / empty / error 三态没有意义，用户看不到任何改善。
- * 判定走 import 说明符而非按名 grep：`WorkflowEditor` 这个名字「看起来」有引用，
- * 实际全部来自 import 路径字符串 `'../../shared/WorkflowEditor.js'`（见 TB-009 的教训）。
+ * **本文件曾经叫 `WorkflowEditor.tsx`**，且另有 `WorkflowSelector`（T-07）与
+ * `WorkflowEditor`（T-06）两个导出。2026-12-01 实测两者在**全仓零具名引用**
+ * （含 desktop / mobile / packages / services），已删除 —— 给永不渲染的组件补
+ * loading / empty / error 三态没有意义，用户看不到任何改善。判定必须走 import 说明符：
+ * `WorkflowEditor` 这个名字「看起来」有引用，实际全部来自 import 路径字符串
+ * （见 TB-009 的教训）。
  *
- * **文件名为何还是 `WorkflowEditor`**：改名要同步 `tabs/governance/team-runtime-settings-panel
- * .test.tsx` 的 `vi.mock` 路径，而该文件当时有他人未提交改动，本任务不提交他人改动。
- * 改名登记在台账 TB-013。在那之前**不要**往本文件加新导出 ——
- * `team-runtime-shared-dead-modules.test.ts` 会断言这里只允许 `AdapterConfigPanel`。
+ * 2026-12-04 按台账 TB-013 把文件名收敛成与唯一导出同名：历史上 `runtime/shared/` 曾同时存在
+ * `AdapterConfigPanel.tsx` 与 `WorkflowEditor.tsx` 两份**同名导出**的重复实现，按组件名 grep
+ * 会数出虚假引用、并让人改到死的那一份；文件名对齐后这个混淆点消失。
+ *
+ * **不要往本文件加新导出**：`team-runtime-shared-dead-modules.test.ts` 的
+ * `EXPORT_CONVERGENCE` 登记表断言这里只允许 `AdapterConfigPanel`。要加导出，请先确认真实
+ * 使用者再改登记表 —— 那条断言就是变更审阅点。
  */
 
 import type { CSSProperties } from 'react';
