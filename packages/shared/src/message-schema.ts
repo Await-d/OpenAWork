@@ -50,6 +50,8 @@ export type SubagentNoticeMetadata = {
   childID?: string;
   /** 来源名（子代理名 / 定时任务名）。 */
   agent?: string;
+  /** 子代理通知对应的父会话委派调用 ID。 */
+  sourceToolCallId?: string;
   state?: SubagentNoticeState;
 };
 

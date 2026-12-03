@@ -1255,6 +1255,24 @@ export interface StreamTextChunk {
   /** Agent ID that generated this text (for per-agent color rendering). */
   agentId?: string;
   occurredAt?: number;
+  /**
+   * 这段文本属于**第几轮**（网关按轮持久化，1 起）。
+   *
+   * ## 为什么需要它
+   *
+   * 网关按**轮**落库助手消息（中间轮 `clientRequestId` 是
+   * `${req}:assistant:<n>`），而 `usage` 只在轮**结束**时下发。于是客户端在轮结束前
+   * 拿不到任何「这段增量属于第几轮」的标签 —— attach 从 `seq 0` 重放时，**已提交轮**
+   * 的增量会被当成新输出重新累积，收尾时提交成又一条消息（同一段回复出现两次）。
+   *
+   * ## 只在能确定时下发
+   *
+   * 由 `stream-routes-plugin.ts` 的 attach 信封层从重放行的 `client_request_id`
+   * 解析：`req:assistant:2` → `2`。实时事件（非重放）的 `clientRequestId` 是当前
+   * 请求的 base（无派生后缀），解析不出轮次，因此**不注入**该字段 —— 消费侧必须
+   * 把 `undefined` 当成「未知」，退回原有启发式，而不是当成第 0 轮。
+   */
+  round?: number;
 }
 
 export interface StreamThinkingStartChunk {
@@ -1284,6 +1302,8 @@ export interface StreamThinkingChunk {
    * 该字段仅用于审计与合并率观测，不要拿它做渲染判断。
    */
   mergedCount?: number;
+  /** 这段思考属于第几轮；语义与 `StreamTextChunk.round` 完全一致。 */
+  round?: number;
 }
 
 export interface StreamThinkingEndChunk {
@@ -2055,6 +2075,12 @@ export {
 export { ESTIMATED_IMAGE_TOKENS, TEXT_CHARS_PER_TOKEN } from './token-estimate.js';
 export { decodeEscapedText, summarizeCallPreview } from './call-preview-summary.js';
 export type { CallPreviewKind, CallPreviewSummary } from './call-preview-summary.js';
+
+// 被截断 JSON 的结构修复：**唯一实现**。`shared-ui` 与 `apps/web` 从这里 re-export，
+// 网关的 `/recovery` 瘦身也直接引用 —— 三处各写一份必然漂移，而漂移的表现是「同一条
+// 结论在两种视图里修复结果不一样」。
+export type { TolerantJson } from './truncated-json.js';
+export { parseJsonTolerant, repairTruncatedJson } from './truncated-json.js';
 
 export type {
   ChannelCapabilityToolGroupKey,
