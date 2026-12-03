@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   PromptOptimizerImpl,
   PromptOptimizerResultParseError,
+  PromptOptimizerResultTruncatedError,
   PromptOptimizerUpstreamError,
 } from './prompt-optimizer.js';
 
@@ -114,6 +115,110 @@ describe('PromptOptimizerImpl', () => {
         originalPrompt: '优化失败用例',
       }),
     ).rejects.toBeInstanceOf(PromptOptimizerResultParseError);
+  });
+
+  it('模型直接返回优化后的提示词（纯文本）时降级为单候选', async () => {
+    const plainText = [
+      '## 角色',
+      '你是一位资深后端工程师，负责在既有代码库中做最小改动。',
+      '',
+      '## 工作流程',
+      '1. 先阅读相关实现，确认现有约定；',
+      '2. 再给出改动方案，说明影响面；',
+      '3. 最后附上验证方式。',
+    ].join('\n');
+    const optimizer = new PromptOptimizerImpl(vi.fn(async () => plainText));
+
+    const result = await optimizer.optimize({ originalPrompt: '帮我写个接口' });
+
+    expect(result.candidates).toHaveLength(1);
+    expect(result.candidates[0]?.text).toBe(plainText);
+    expect(result.candidates[0]?.improvements).toEqual([]);
+    expect(result.recommended).toBe('candidate-1');
+  });
+
+  it('模型把结果包在代码围栏里但没写 JSON 时，围栏被剥掉后降级为单候选', async () => {
+    const body = '请以中文分步骤回答，每一步都先说明依据，再给出结论与验证方式。';
+    const optimizer = new PromptOptimizerImpl(
+      vi.fn(async () => ['```markdown', body, '```'].join('\n')),
+    );
+
+    const result = await optimizer.optimize({ originalPrompt: '优化一下' });
+
+    expect(result.candidates).toHaveLength(1);
+    expect(result.candidates[0]?.text).toBe(body);
+  });
+
+  it('顶层数组与候选字段别名都能被归一化', async () => {
+    const optimizer = new PromptOptimizerImpl(
+      vi.fn(async () =>
+        JSON.stringify([
+          { prompt: '版本一：先列出假设条件，再分步骤作答。' },
+          '版本二：先确认目标，再给出可执行的步骤清单。',
+        ]),
+      ),
+    );
+
+    const result = await optimizer.optimize({ originalPrompt: '优化它' });
+
+    expect(result.candidates.map((candidate) => candidate.text)).toEqual([
+      '版本一：先列出假设条件，再分步骤作答。',
+      '版本二：先确认目标，再给出可执行的步骤清单。',
+    ]);
+  });
+
+  it('单候选对象（optimized_prompt 别名）会被当成唯一候选', async () => {
+    const optimizer = new PromptOptimizerImpl(
+      vi.fn(async () =>
+        JSON.stringify({
+          optimized_prompt: '请以中文分步骤回答，并先列出假设条件。',
+          rationale: '更清晰。',
+        }),
+      ),
+    );
+
+    const result = await optimizer.optimize({ originalPrompt: '优化它' });
+
+    expect(result.candidates).toHaveLength(1);
+    expect(result.candidates[0]?.text).toBe('请以中文分步骤回答，并先列出假设条件。');
+    expect(result.rationale).toBe('更清晰。');
+  });
+
+  it('输出在 JSON 结束前被截断时抛截断错误，而不是「格式无效」', async () => {
+    const optimizer = new PromptOptimizerImpl(
+      vi.fn(async () => '{"candidates":[{"id":"c1","text":"优化后的提示词写到一半就被截断了'),
+    );
+
+    const error = await optimizer
+      .optimize({ originalPrompt: '优化它' })
+      .catch((err: unknown) => err);
+
+    expect(error).toBeInstanceOf(PromptOptimizerResultTruncatedError);
+    expect(error).toMatchObject({
+      kind: 'invalid_response',
+      retryable: true,
+    });
+    expect((error as PromptOptimizerResultTruncatedError).message).toContain('截断');
+  });
+
+  it('过短的无效回包不会被当成候选', async () => {
+    const optimizer = new PromptOptimizerImpl(vi.fn(async () => 'not-json-response'));
+
+    await expect(optimizer.optimize({ originalPrompt: '优化它' })).rejects.toBeInstanceOf(
+      PromptOptimizerResultParseError,
+    );
+  });
+
+  it('解析失败标记为可重试，并带上原始输出摘要供服务端排查', async () => {
+    const optimizer = new PromptOptimizerImpl(vi.fn(async () => '抱歉，我无法完成这个请求。'));
+
+    const error = await optimizer
+      .optimize({ originalPrompt: '优化它' })
+      .catch((err: unknown) => err);
+
+    expect(error).toBeInstanceOf(PromptOptimizerResultParseError);
+    expect(error).toMatchObject({ retryable: true });
+    expect((error as PromptOptimizerResultParseError).rawPreview).toContain('无法完成');
   });
 
   it('上游调用失败时抛出稳定上游错误', async () => {

@@ -77,6 +77,13 @@ export { SQLiteSessionStore } from './session/sqlite-session-store.js';
 
 export type { AgentIgnoreManager, IgnoreRuleSet } from './filesystem/ignore.js';
 export { createAgentIgnoreManager, defaultIgnoreManager } from './filesystem/ignore.js';
+export type { PolicyFileTarget } from './filesystem/policy-files.js';
+export {
+  POLICY_FILE_BASENAMES,
+  assertNotPolicyFilePath,
+  formatPolicyFileDenial,
+  isPolicyFilePath,
+} from './filesystem/policy-files.js';
 export {
   SYSTEM_DIRECTIVE_PREFIX,
   SystemDirectiveTypes,
@@ -467,6 +474,7 @@ export {
   PromptOptimizerError,
   PromptOptimizerImpl,
   PromptOptimizerResultParseError,
+  PromptOptimizerResultTruncatedError,
   PromptOptimizerUpstreamError,
   type PromptOptimizer,
   type PromptOptimizerErrorKind,
