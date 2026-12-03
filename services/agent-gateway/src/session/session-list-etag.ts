@@ -44,24 +44,12 @@ export function buildSessionListEtag(input: { revision: number; userId: string }
 /**
  * 判定 `If-None-Match` 是否命中给定 ETag。
  *
- * 按 RFC 9110 处理：逗号分隔的多值、`*` 通配、以及弱校验前缀 `W/`。这里对 `W/` 前缀
- * 做**宽松匹配**——我们只发强 ETag，客户端把它降级成弱形态回传时仍应视为命中，
- * 否则会退化成永远拿不到 304。
+ * 实现已下沉到 `infra/http-etag.ts`（工作区文件预览共用同一份比较规则）。这里保留
+ * re-export 是为了不动既有调用方与测试：`routes/sessions.ts` 与
+ * `__tests__/session/session-list-etag.test.ts` 都从这里导入。
+ *
+ * 语义上有一处**行为修正**（对会话列表无影响）：旧实现靠拼 `W/${expected}` 兼容
+ * 客户端降级的弱标签，遇到本身就是弱标签的 ETag 会拼成 `W/W/"..."` 而永不命中。
+ * 新实现两侧都归一化，强 / 弱标签都能正确匹配。
  */
-export function matchesIfNoneMatch(headerValue: string | undefined, etag: string): boolean {
-  if (headerValue === undefined || headerValue.trim().length === 0) {
-    return false;
-  }
-  const expected = etag.trim();
-  const expectedWeak = `W/${expected}`;
-  for (const candidate of headerValue.split(',')) {
-    const value = candidate.trim();
-    if (value === '*') {
-      return true;
-    }
-    if (value === expected || value === expectedWeak) {
-      return true;
-    }
-  }
-  return false;
-}
+export { matchesIfNoneMatch } from '../infra/http-etag.js';
