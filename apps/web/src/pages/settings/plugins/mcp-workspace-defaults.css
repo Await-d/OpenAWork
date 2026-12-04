@@ -1,0 +1,100 @@
+/**
+ * 「本工作区默认启用」区块样式。
+ *
+ * 只用设计 token 变量，不写死色值。按钮刻意做成描边风格而不是实心 accent：
+ * 实心按钮需要「accent 背景上的文字色」，而仓库没有 `--text-on-accent` 这类变量，
+ * 硬编码 #fff 在浅色主题下会失去对比度。描边 + hover 变 accent 边框既符合规范，
+ * 也不依赖任何未定义变量。
+ */
+
+.mcp-workspace-defaults {
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px;
+}
+
+.mcp-workspace-defaults__title {
+  font-size: 13px;
+  font-weight: 600;
+  margin: 0;
+}
+
+.mcp-workspace-defaults__hint {
+  font-size: 11px;
+  line-height: 1.5;
+  margin: 0;
+  opacity: 0.7;
+}
+
+.mcp-workspace-defaults__list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  list-style: none;
+  margin: 0;
+  max-height: 220px;
+  overflow-y: auto;
+  padding: 0;
+}
+
+.mcp-workspace-defaults__row {
+  align-items: center;
+  border-radius: 6px;
+  cursor: pointer;
+  display: flex;
+  gap: 8px;
+  padding: 6px 8px;
+}
+
+.mcp-workspace-defaults__row:hover {
+  background: var(--bg-hover);
+}
+
+.mcp-workspace-defaults__row:focus-within {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.mcp-workspace-defaults__id {
+  font-size: 11px;
+  opacity: 0.55;
+}
+
+.mcp-workspace-defaults__footer {
+  align-items: center;
+  display: flex;
+  gap: 8px;
+}
+
+.mcp-workspace-defaults__button {
+  background: transparent;
+  border: 1px solid var(--border-default);
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 12px;
+  padding: 6px 12px;
+}
+
+.mcp-workspace-defaults__button:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--accent);
+}
+
+.mcp-workspace-defaults__button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.mcp-workspace-defaults__button:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+.mcp-workspace-defaults__error {
+  color: var(--danger);
+  font-size: 11px;
+  margin: 0;
+}

@@ -3,6 +3,7 @@ import { useSearchParams } from 'react-router';
 import { createSettingsClient } from '@openAwork/web-client';
 import type { AIProviderRef, MCPServerEntry } from '@openAwork/shared-ui';
 import { useAuthStore } from '../../../stores/auth/auth.js';
+import { useUIStateStore } from '../../../stores/ui/uiState.js';
 import { useCompactSettingsLayout } from '../shared/use-compact-settings-layout.js';
 import { resolvePersistableMcpServerSource } from '../connection/mcp-server-source-utils.js';
 import { useSettingsWebsearch } from '../connection/use-settings-websearch.js';
@@ -95,6 +96,12 @@ export function PluginsTabContent({
   const [searchParams, setSearchParams] = useSearchParams();
   const gatewayUrl = useAuthStore((s) => s.gatewayUrl);
   const token = useAuthStore((s) => s.accessToken);
+  const selectedWorkspacePath = useUIStateStore((state) => state.selectedWorkspacePath);
+  const selectedSshConnectionId = useUIStateStore((state) => state.selectedSshConnectionId);
+  // 工作区级 MCP 默认白名单只对**本地**工作区有意义：网关的 `WORKSPACE_ROOTS`
+  // 是本地路径列表，SSH 工作区的路径在远端主机上，拿去配默认值只会得到
+  // 「不在允许列表内」的回退（与 `/settings/permission-rules` 同口径）。
+  const mcpWorkspaceRoot = selectedSshConnectionId ? null : selectedWorkspacePath;
   const [pluginSettings, setPluginSettings] = useState<PluginSettings>({});
   const [loaded, setLoaded] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -434,8 +441,12 @@ export function PluginsTabContent({
           <>
             <PluginDetailHeader definition={selectedDefinition} />
             <McpPluginPanel
+              active
+              gatewayUrl={gatewayUrl}
               servers={generalMcpServers}
               statuses={generalMcpStatuses}
+              token={token}
+              workspaceRoot={mcpWorkspaceRoot}
               onAdd={handleAddMcpServer}
               onRemove={handleRemoveMcpServer}
               onUpdate={handleUpdateMcpServer}

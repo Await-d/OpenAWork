@@ -1,8 +1,9 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import { z } from 'zod';
 import type { JwtPayload } from '../infra/auth.js';
 import { requireAuth } from '../infra/auth.js';
 import { parseBody, parseQuery } from '../infra/parse-request.js';
-import { sqliteGet, sqliteRun } from '../infra/db.js';
+import { sqliteGet, sqliteRun, WORKSPACE_ROOT } from '../infra/db.js';
 import { startRequestWorkflow } from '../runtime/request-workflow.js';
 import {
   getMcpPoolKey,
@@ -13,6 +14,11 @@ import {
   retryMcpConnectionForUser,
 } from '../mcp/mcp-runtime.js';
 import { BUILTIN_MCP_IDS } from '../mcp/builtin-mcps.js';
+import {
+  readWorkspaceMcpDefaults,
+  writeWorkspaceMcpDefaults,
+} from '../mcp/workspace-mcp-defaults.js';
+import { resolveExplicitWorkspaceRoot } from '../workspace/workspace-safety.js';
 import {
   buildSettingsBuiltinMcpServers,
   mcpServersBodySchema,
@@ -217,6 +223,65 @@ export async function registerSettingsMcpRoutes(app: FastifyInstance): Promise<v
       step.succeed(undefined, { servers: body.servers.length });
 
       return reply.send({ ok: true, servers: body.servers });
+    },
+  );
+
+  // ── 工作区级 MCP 默认白名单 ──────────────────────────────────────────────
+  //
+  // 语义是**白名单**而不是**配置层**：只决定本工作区下、会话未显式声明绑定时
+  // 默认能看到哪些 server，不改变 server 归属 / 凭据 / 连接池键。
+  // 详见 `mcp/workspace-mcp-defaults.ts` 的文件头。
+  //
+  // GET / PUT 的宽容度刻意不对称（与 `/settings/permission-rules` 同口径）：
+  //   - GET：显式根不在允许列表时**回退默认根**并标记 `workspaceRootFallback`。
+  //     报 400 会让面板整页空掉，用户会以为配置丢了。
+  //   - PUT：必须精确命中 `WORKSPACE_ROOTS`，否则 400。写错根代价大（写进别的
+  //     工作区），而读错只是看到默认根的值。
+  app.get(
+    '/settings/mcp-workspace-defaults',
+    { onRequest: [requireAuth] },
+    async (request: FastifyRequest, reply: FastifyReply) => {
+      const { step } = startRequestWorkflow(request, 'settings.mcp-workspace-defaults.get');
+      const user = request.user as JwtPayload;
+      const query = parseQuery(
+        z.object({ workspaceRoot: z.string().min(1).optional() }),
+        request.query,
+      );
+      const resolvedRoot = resolveExplicitWorkspaceRoot(query.workspaceRoot);
+      const workspaceRoot = resolvedRoot.ok ? resolvedRoot.root : WORKSPACE_ROOT;
+      const workspaceRootFallback = !resolvedRoot.ok;
+      const serverIds = readWorkspaceMcpDefaults(user.sub, workspaceRoot);
+      step.succeed(undefined, { count: serverIds.length, workspaceRoot });
+      return reply.send({ serverIds, workspaceRoot, workspaceRootFallback });
+    },
+  );
+
+  app.put(
+    '/settings/mcp-workspace-defaults',
+    { onRequest: [requireAuth] },
+    async (request: FastifyRequest, reply: FastifyReply) => {
+      const { step } = startRequestWorkflow(request, 'settings.mcp-workspace-defaults.update');
+      const user = request.user as JwtPayload;
+      const body = parseBody(
+        z.object({
+          workspaceRoot: z.string().min(1),
+          serverIds: z.array(z.string().min(1)).max(100),
+        }),
+        request.body,
+      );
+      const resolvedRoot = resolveExplicitWorkspaceRoot(body.workspaceRoot);
+      if (!resolvedRoot.ok) {
+        return reply.status(400).send({
+          error: 'INVALID_WORKSPACE_ROOT',
+          message: resolvedRoot.reason,
+        });
+      }
+      // 空数组 = 清除该工作区配置（`writeWorkspaceMcpDefaults` 会删掉该键），
+      // 而不是「绑定一个空名单」——后者的语义是团队最小授权才有的。
+      writeWorkspaceMcpDefaults(user.sub, resolvedRoot.root, body.serverIds);
+      const serverIds = readWorkspaceMcpDefaults(user.sub, resolvedRoot.root);
+      step.succeed(undefined, { count: serverIds.length, workspaceRoot: resolvedRoot.root });
+      return reply.send({ ok: true, serverIds, workspaceRoot: resolvedRoot.root });
     },
   );
 }
