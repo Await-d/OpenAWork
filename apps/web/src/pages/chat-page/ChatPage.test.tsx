@@ -13,7 +13,7 @@
  * 一律替换为返回空载荷的替身，保证任何路径都不会发起真实网络 I/O。
  */
 
-import { act, cleanup, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter, RouterProvider, createMemoryRouter } from 'react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CachedRouteOutlet } from '../../components/common/routing/CachedRouteOutlet.js';
@@ -23,6 +23,11 @@ import { COMPOSER_REFERENCE_EVENT_NAME } from '../../utils/chat/composer-referen
 import ChatPage from './ChatPage.js';
 
 const { getRecoveryMock } = vi.hoisted(() => ({ getRecoveryMock: vi.fn() }));
+
+vi.mock('@openAwork/shared-ui', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@openAwork/shared-ui')>();
+  return { ...actual, ContextPanel: () => null, PlanHistoryPanel: () => null };
+});
 
 vi.mock('@openAwork/web-client', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@openAwork/web-client')>();
@@ -69,8 +74,57 @@ function readRequestUrl(input: RequestInfo | URL): string {
 }
 
 function createFetchStub(): ReturnType<typeof vi.fn> {
-  return vi.fn(async (input: RequestInfo | URL) => {
-    const url = readRequestUrl(input);
+  return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(readRequestUrl(input), 'https://gateway.test').pathname;
+    if (url === '/commands') {
+      return jsonResponse({
+        commands: [
+          {
+            id: 'slash-compact',
+            label: '/compact',
+            description: '压缩当前会话上下文',
+            contexts: ['composer'],
+            execution: 'server',
+            action: { kind: 'compact_session' },
+          },
+        ],
+      });
+    }
+    if (url === '/settings/providers') {
+      return jsonResponse({
+        activeSelection: { chat: { providerId: 'provider', modelId: 'model' } },
+        providers: [
+          {
+            id: 'provider',
+            name: 'Provider',
+            type: 'openai',
+            enabled: true,
+            defaultModels: [{ id: 'model', label: 'Model', enabled: true, contextWindow: 100_000 }],
+          },
+        ],
+      });
+    }
+    if (url === '/sessions/session-1/commands/execute' && init?.method === 'POST') {
+      const { commandId, executionId, rawInput } = JSON.parse(String(init.body));
+      if (commandId === 'slash-compact' && rawInput === '/compact') {
+        return jsonResponse({
+          result: {
+            events: [
+              {
+                type: 'compaction',
+                summary: '压缩完成',
+                trigger: 'manual',
+                phase: 'completed',
+                historyTokenEstimate: { before: 48_000, after: 18_500 },
+                occurredAt: Date.now(),
+                runId: `command:session-1:slash-compact:${executionId}`,
+                eventId: `session-1:slash-compact:${executionId}:compaction:completed`,
+              },
+            ],
+          },
+        });
+      }
+    }
     if (url.includes('/terminals')) {
       return jsonResponse({ terminals: [] });
     }
@@ -188,6 +242,48 @@ afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   resetUiState();
+});
+
+describe('ChatPage — 手动压缩上下文用量', () => {
+  it('在输入框提交 /compact 后立即显示压缩后的上下文用量', async () => {
+    useUIStateStore.setState({ workbenchLayoutMode: 'classic' });
+    getRecoveryMock.mockImplementation(async (_token: string, sessionId: string) => {
+      const recovery = emptyRecovery(sessionId);
+      return {
+        ...recovery,
+        session: {
+          ...recovery.session,
+          messages: [
+            { id: 'user-1', role: 'user', content: '测试消息', createdAt: 1_000 },
+            {
+              id: 'assistant-1',
+              role: 'assistant',
+              content: '测试回复',
+              createdAt: 2_000,
+              providerUsage: { inputTokens: 42_000, outputTokens: 6_000, totalTokens: 48_000 },
+            },
+          ],
+        },
+      };
+    });
+    const router = createMemoryRouter([{ path: '/chat/:sessionId?', element: <ChatPage /> }], {
+      initialEntries: ['/chat/session-1'],
+    });
+    render(<RouterProvider router={router} />);
+
+    const stats = await screen.findByRole('group', { name: '会话统计' });
+    const contextStat = () =>
+      Array.from(stats.querySelectorAll('.composer-stats-bar__item')).find(
+        (item) => item.querySelector('.composer-stats-bar__label')?.textContent === '上下文',
+      );
+    expect(contextStat()?.textContent).toContain('48.0K');
+
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: '/compact' } });
+    fireEvent.click(screen.getByRole('button', { name: '发送' }));
+
+    await waitFor(() => expect(contextStat()?.textContent).toContain('18.5K'));
+    expect(contextStat()?.textContent).not.toContain('48.0K');
+  });
 });
 
 describe('ChatPage — classic 布局渲染冒烟', () => {

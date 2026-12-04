@@ -1,0 +1,402 @@
+/* ─── MobileSessionSwitcherSheet：手机端会话切换面板（方案 A） ────────
+ *
+ * 层级（与 FusionMobileBottomPanel / FusionSidebar 抽屉对齐）：
+ *   398  底部侧面板遮罩
+ *   400  底部侧面板
+ *   401  底部 tab 条
+ *   420  本面板遮罩      ← 必须在 tab 条之上，否则遮罩盖不住它
+ *   421  本面板
+ *   450  会话侧栏抽屉（管理视角，优先级更高）
+ *   500  全局待处理提示（审批 / 提问）
+ *
+ * 面板停在 `bottom: 48px`（tab 条之上）而不是盖住它：底部导航是常驻入口，
+ * 点「文件 / 审查」应当一步切过去。宿主要在 `onTabChange` 里关闭本面板，
+ * 否则两个面板会叠在一起。
+ */
+
+.mobile-session-switcher__backdrop {
+  appearance: none;
+  background: color-mix(in oklch, var(--bg-base) 60%, transparent);
+  border: none;
+  bottom: 0;
+  cursor: pointer;
+  left: 0;
+  padding: 0;
+  position: fixed;
+  right: 0;
+  top: 0;
+  z-index: 420;
+}
+
+.mobile-session-switcher__sheet {
+  animation: mobileSessionSwitcherIn 220ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  background: var(--bg-surface);
+  border-radius: var(--radius-lg) var(--radius-lg) 0 0;
+  border-top: 1px solid var(--border-default);
+  bottom: 48px;
+  box-shadow: var(--shadow-raised);
+  display: flex;
+  flex-direction: column;
+  left: 0;
+  max-height: min(72dvh, calc(100dvh - 120px));
+  overflow: hidden;
+  position: fixed;
+  right: 0;
+  z-index: 421;
+}
+
+@keyframes mobileSessionSwitcherIn {
+  from {
+    transform: translateY(100%);
+  }
+  to {
+    transform: translateY(0);
+  }
+}
+
+/* ─── 拖拽把手 ─────────────────────────────────────────────────── */
+
+.mobile-session-switcher__handle {
+  background: var(--border-emphasis);
+  border-radius: var(--radius-pill);
+  flex-shrink: 0;
+  height: 4px;
+  margin: var(--spacing-2) auto var(--spacing-1);
+  width: 36px;
+}
+
+/* ─── 头部 ─────────────────────────────────────────────────────── */
+
+.mobile-session-switcher__head {
+  align-items: baseline;
+  display: flex;
+  flex-shrink: 0;
+  gap: var(--spacing-2);
+  padding: 0 var(--spacing-3) var(--spacing-2);
+}
+
+.mobile-session-switcher__title {
+  color: var(--fg-strong);
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1.3;
+}
+
+.mobile-session-switcher__subtitle {
+  color: var(--fg-subtle);
+  font-size: 11px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.mobile-session-switcher__close {
+  align-items: center;
+  background: transparent;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-sm);
+  color: var(--fg-muted);
+  cursor: pointer;
+  display: flex;
+  flex-shrink: 0;
+  height: 28px;
+  justify-content: center;
+  margin-left: auto;
+  width: 28px;
+}
+
+.mobile-session-switcher__close:hover {
+  background: var(--bg-hover);
+  color: var(--fg-default);
+}
+
+.mobile-session-switcher__close:focus-visible {
+  box-shadow: 0 0 0 4px var(--accent-subtle);
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* ─── 搜索 ─────────────────────────────────────────────────────── */
+
+.mobile-session-switcher__search {
+  align-items: center;
+  display: flex;
+  flex-shrink: 0;
+  gap: var(--spacing-2);
+  margin: 0 var(--spacing-3) var(--spacing-2);
+  padding: 0 var(--spacing-2);
+  background: var(--bg-raised);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  height: 34px;
+}
+
+.mobile-session-switcher__search-icon {
+  color: var(--fg-subtle);
+  flex-shrink: 0;
+}
+
+.mobile-session-switcher__search-input {
+  background: transparent;
+  border: none;
+  color: var(--fg-default);
+  flex: 1;
+  font-family: inherit;
+  font-size: 12.5px;
+  height: 100%;
+  min-width: 0;
+  outline: none;
+  padding: 0;
+}
+
+.mobile-session-switcher__search-input::placeholder {
+  color: var(--fg-subtle);
+}
+
+/* iOS 的 search 输入框自带清除按钮，和面板的关闭按钮重复，去掉。 */
+.mobile-session-switcher__search-input::-webkit-search-cancel-button {
+  appearance: none;
+}
+
+/* ─── 工作区 chips ─────────────────────────────────────────────── */
+
+.mobile-session-switcher__chips {
+  display: flex;
+  flex-shrink: 0;
+  gap: var(--spacing-2);
+  overflow-x: auto;
+  padding: 0 var(--spacing-3) var(--spacing-2);
+  scrollbar-width: none;
+}
+
+.mobile-session-switcher__chips::-webkit-scrollbar {
+  display: none;
+}
+
+.mobile-session-switcher__chip {
+  align-items: center;
+  background: var(--bg-raised);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-pill);
+  color: var(--fg-muted);
+  cursor: pointer;
+  display: inline-flex;
+  flex-shrink: 0;
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  gap: 5px;
+  height: 30px;
+  padding: 0 var(--spacing-2);
+  white-space: nowrap;
+}
+
+.mobile-session-switcher__chip[data-active='true'] {
+  background: var(--accent-subtle);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.mobile-session-switcher__chip:focus-visible {
+  box-shadow: 0 0 0 4px var(--accent-subtle);
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.mobile-session-switcher__chip-count {
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+  opacity: 0.65;
+}
+
+/* ─── 列表 ─────────────────────────────────────────────────────── */
+
+.mobile-session-switcher__list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 0 var(--spacing-2) var(--spacing-2);
+  scrollbar-width: none;
+}
+
+.mobile-session-switcher__list::-webkit-scrollbar {
+  display: none;
+}
+
+.mobile-session-switcher__group + .mobile-session-switcher__group {
+  margin-top: var(--spacing-2);
+}
+
+.mobile-session-switcher__group-head {
+  align-items: center;
+  background: var(--bg-surface);
+  color: var(--fg-subtle);
+  display: flex;
+  font-size: 10px;
+  font-weight: 700;
+  gap: 6px;
+  letter-spacing: 0.04em;
+  margin: 0;
+  padding: var(--spacing-2) var(--spacing-2) 4px;
+  position: sticky;
+  text-transform: uppercase;
+  top: 0;
+  z-index: 1;
+}
+
+.mobile-session-switcher__group-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mobile-session-switcher__group-count {
+  font-variant-numeric: tabular-nums;
+  opacity: 0.7;
+}
+
+/* 子会话缩进：树在面板里被压平，缩进是唯一还能看出父子关系的线索。 */
+.mobile-session-switcher__row[data-depth='nested'] {
+  border-left: 2px solid var(--border-default);
+  margin-left: var(--spacing-3);
+  padding-left: 2px;
+}
+
+/* ─── 错误条（有缓存数据时不清空列表） ──────────────────────── */
+
+.mobile-session-switcher__error {
+  align-items: center;
+  background: var(--complement-muted);
+  border-bottom: 1px solid var(--border-subtle);
+  color: var(--fg-default);
+  display: flex;
+  flex-shrink: 0;
+  gap: var(--spacing-2);
+  padding: 6px var(--spacing-3);
+}
+
+.mobile-session-switcher__error-text {
+  flex: 1;
+  font-size: 11px;
+  line-height: 1.4;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mobile-session-switcher__error-action {
+  background: transparent;
+  border: 1px solid var(--border-emphasis);
+  border-radius: var(--radius-sm);
+  color: var(--fg-default);
+  cursor: pointer;
+  flex-shrink: 0;
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 8px;
+}
+
+.mobile-session-switcher__error-action:focus-visible {
+  box-shadow: 0 0 0 4px var(--accent-subtle);
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* ─── 状态 / 空态 ─────────────────────────────────────────────── */
+
+.mobile-session-switcher__state {
+  align-items: center;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: var(--spacing-6) var(--spacing-4);
+  text-align: center;
+}
+
+.mobile-session-switcher__state-title {
+  color: var(--fg-default);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.mobile-session-switcher__state-hint {
+  color: var(--fg-subtle);
+  font-size: 11.5px;
+}
+
+.mobile-session-switcher__state-action {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-emphasis);
+  border-radius: var(--radius-sm);
+  color: var(--fg-default);
+  cursor: pointer;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  margin-top: var(--spacing-1);
+  padding: 6px var(--spacing-3);
+}
+
+.mobile-session-switcher__more {
+  background: transparent;
+  border: 1px dashed var(--border-emphasis);
+  border-radius: var(--radius-sm);
+  color: var(--fg-muted);
+  cursor: pointer;
+  display: block;
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  margin: var(--spacing-2) auto 0;
+  padding: 8px var(--spacing-3);
+  width: calc(100% - var(--spacing-4));
+}
+
+.mobile-session-switcher__more:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+/* ─── 底部主操作 ───────────────────────────────────────────────── */
+
+.mobile-session-switcher__foot {
+  border-top: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+  padding: var(--spacing-2) var(--spacing-3);
+}
+
+.mobile-session-switcher__new {
+  align-items: center;
+  background: var(--accent);
+  border: none;
+  border-radius: var(--radius-md);
+  color: var(--fg-on-accent);
+  cursor: pointer;
+  display: flex;
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 700;
+  gap: 6px;
+  height: 38px;
+  justify-content: center;
+  width: 100%;
+}
+
+.mobile-session-switcher__new:active {
+  transform: translateY(1px);
+}
+
+.mobile-session-switcher__new:focus-visible {
+  box-shadow: 0 0 0 4px var(--accent-subtle);
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mobile-session-switcher__sheet {
+    animation: none;
+  }
+}

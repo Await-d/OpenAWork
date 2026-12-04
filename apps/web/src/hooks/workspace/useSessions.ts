@@ -164,7 +164,9 @@ const SESSION_LIST_TRANSIENT_FAILURE_MAX_ELAPSED_MS = 5_000;
  *
  * 为什么需要:本 hook 在工作台里是**多实例常驻**的 —— 融合布局下
  * `FusionSidebar` + `TitlebarTabStrip` 各一个,外加被无上限
- * `CachedRouteOutlet` 永久缓存的 `HomePage`,最多 3 个;经典布局则是
+ * `CachedRouteOutlet` 永久缓存的 `HomePage`,以及移动端常驻的
+ * `MobileSessionSwitcherSheet`(手机端「会话」面板,`open=false` 时只不渲染 DOM、
+ * hook 不卸载),最多 4 个;经典布局则是
  * `AppSidebar` + `SessionSidebar`。而刷新总线
  * (`requestSessionListRefresh` / `refreshSessionListsNow`)会在**同一个
  * 微任务里同步通知所有实例**,挂载 effect 也会在同一提交内跑完 —— 于是这些
@@ -366,7 +368,7 @@ export function useSessions() {
    * 一旦把它写进 `fetchSessions` 依赖，依赖 `fetchSessions` 的挂载 effect
    * 就会在每次路由跳转时重跑——而本 hook 在 fusion 布局下有 3 个常驻实例
    * （`TitlebarTabStrip`、`FusionSidebar`、以及被无上限 `CachedRouteOutlet`
-   * 永久缓存的 `HomePage`），结果是每次切会话发 3 次 `/sessions`。
+   * 永久缓存的 `HomePage`；手机端另有 `MobileSessionSwitcherSheet`），结果是每次切会话发 3 次 `/sessions`。
    *
    * `navigate` 在请求路径上只用于 401 跳登录（见 fetchSessions 的 catch），
    * 完全可以用 ref 读取最新值，不该参与请求回调的依赖计算。

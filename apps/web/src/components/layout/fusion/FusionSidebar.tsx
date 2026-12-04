@@ -218,12 +218,32 @@ const NEW_SESSION_BTN_STYLE: CSSProperties = {
   borderTop: '1px solid var(--border-subtle)',
 };
 
+/**
+ * 手机端会话侧栏抽屉的层级。
+ *
+ * **必须高于 ChatPage 移动端底部面板的 398 / 400 / 401**（`FusionMobileBottomPanel.css`）。
+ * 那套层级里 `reviewPanelOpened` 为 true 时渲染的是一块 `position: fixed; inset: 0`
+ * 的**全屏遮罩**，而 `reviewPanelOpened` 是持久化偏好——手机上点过任一底部 tab
+ * （文件 / 浏览器 / 审查 / 会话概览）之后它就是 true。抽屉若低于它，用户点标题栏
+ * 的「展开会话侧栏」后**界面毫无变化**：抽屉被那块全屏遮罩整块盖住，点哪里都是
+ * 「关闭侧面板」。这正是「手机端融合布局无法切换会话」的成因（jsdom 不计算层级，
+ * 所以既有单测全绿）。
+ *
+ * 也**必须高于底部 tab 条的 401**：抽屉底部就是「新建会话」按钮，被压住 40px
+ * 等于点不到。
+ *
+ * 上限刻意停在 500（全局待处理提示：审批卡 / 提问卡 / 通知面板）与 1000
+ * （从抽屉内部打开的工作区选择器、重命名弹窗）之下：抽屉是导航层，既不该吞掉
+ * 待审批提醒，也不该盖住自己打开的模态。
+ */
+const MOBILE_DRAWER_Z_INDEX = 450;
+
 const MOBILE_BACKDROP_STYLE: CSSProperties = {
   position: 'fixed',
   inset: 0,
   background: 'color-mix(in srgb, var(--bg-base) 38%, transparent)',
   backdropFilter: 'blur(4px)',
-  zIndex: 40,
+  zIndex: MOBILE_DRAWER_Z_INDEX,
 };
 
 const MOBILE_DRAWER_STYLE: CSSProperties = {

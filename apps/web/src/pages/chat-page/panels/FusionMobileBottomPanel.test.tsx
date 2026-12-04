@@ -52,6 +52,8 @@ function createMobileProps(): Omit<FusionMobileBottomPanelProps, 'activeTab'> {
     isOpen: false,
     onClose: () => undefined,
     onOpen: () => undefined,
+    onOpenSessionSwitcher: () => undefined,
+    sessionSwitcherOpen: false,
     onOpenFileInEditor: () => undefined,
     onOpenWorkspace: () => undefined,
     onShowEditor: () => undefined,
@@ -144,5 +146,53 @@ describe('FusionMobileBottomPanel', () => {
     ]);
     expect(screen.getByTestId('review-tab-stub')).not.toBeNull();
     expect(screen.getByRole('tab', { name: '审查' }).getAttribute('aria-selected')).toBe('true');
+  });
+
+  /**
+   * 「会话」是导航项，不是第五个 tab。
+   *
+   * 这条用例锁住两件事：① tablist 里仍然只有四个面板 tab（`getAllByRole('tab')`
+   * 不会把它算进去）；② 它的开合语义用 `aria-expanded` / `aria-haspopup` 表达，
+   * 而不是 `aria-selected`。一旦有人「顺手」把它加进 `tabs` 数组，这两条会同时红。
+   */
+  it('底部条前置「会话」导航项，但它不属于 tablist', () => {
+    render(<FusionMobileBottomPanel {...createMobileProps()} activeTab="review" />);
+
+    const trigger = screen.getByTestId('fusion-mobile-session-switcher-trigger');
+    expect(trigger.textContent).toContain('会话');
+    expect(trigger.getAttribute('role')).toBeNull();
+    expect(trigger.getAttribute('aria-haspopup')).toBe('dialog');
+    expect(screen.getAllByRole('tab')).toHaveLength(4);
+  });
+
+  it('点「会话」触发 onOpenSessionSwitcher，展开态经 aria-expanded 反映', () => {
+    const onOpenSessionSwitcher = vi.fn();
+    const view = render(
+      <FusionMobileBottomPanel
+        {...createMobileProps()}
+        activeTab="review"
+        onOpenSessionSwitcher={onOpenSessionSwitcher}
+        sessionSwitcherOpen={false}
+      />,
+    );
+
+    const trigger = screen.getByTestId('fusion-mobile-session-switcher-trigger');
+    expect(trigger.getAttribute('aria-expanded')).toBe('false');
+
+    fireEvent.click(trigger);
+    expect(onOpenSessionSwitcher).toHaveBeenCalledTimes(1);
+
+    view.rerender(
+      <FusionMobileBottomPanel
+        {...createMobileProps()}
+        activeTab="review"
+        onOpenSessionSwitcher={onOpenSessionSwitcher}
+        sessionSwitcherOpen
+      />,
+    );
+
+    expect(
+      screen.getByTestId('fusion-mobile-session-switcher-trigger').getAttribute('aria-expanded'),
+    ).toBe('true');
   });
 });

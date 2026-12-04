@@ -2,8 +2,17 @@
  * FusionMobileBottomPanel — 移动端（< 768px）底部 Tab 侧面板。
  *
  * 包含两部分：
- *   1. 固定底部 Tab 条（48px），显示三个 Tab 标签按钮 + 关闭按钮
+ *   1. 固定底部条（48px）：「会话」导航项 + 四个面板 Tab + 关闭按钮
  *   2. 底部抽屉（65vh），在 isOpen 时从底部滑入，展示对应 Tab 内容
+ *
+ * ## 「会话」为什么不是第五个 tab
+ *
+ * 那四个 tab 切换的是**同一块侧面板的内容**（文件 / 浏览器 / 审查 / 会话概览），
+ * 共享 `activeTab` 与 `reviewPanelOpened`；而「会话」打开的是独立的
+ * `MobileSessionSwitcherSheet`（导航，不是面板）。把它写进 tablist 会让屏幕阅读器
+ * 读出一个不存在的第 5 个 tab，也让 `resolveMobilePanelTab` 的收敛表凭空多一个
+ * 永远不会命中的分支。因此它渲染在 tablist **之外**：`role=button` +
+ * `aria-haspopup=dialog` + `aria-expanded`。
  *
  * 参照 T-F4-07 移动端适配要求。
  */
@@ -44,6 +53,14 @@ export interface FusionMobileBottomPanelProps {
   readonly onClose: () => void;
   /** 打开面板内容 */
   readonly onOpen: () => void;
+  /**
+   * 打开「会话」切换面板（导航，不是侧面板内容）。
+   *
+   * 宿主在打开它的同时必须关掉侧面板（`onClose`），否则两块浮层会叠在一起。
+   */
+  readonly onOpenSessionSwitcher: () => void;
+  /** 「会话」面板当前是否展开（只用于按钮的高亮与 aria-expanded）。 */
+  readonly sessionSwitcherOpen: boolean;
   readonly onOpenFileInEditor: (path: string) => void;
   readonly onOpenWorkspace: () => void;
   readonly onShowEditor: () => void;
@@ -136,6 +153,24 @@ function BrowserIcon() {
   );
 }
 
+function SessionsIcon() {
+  return (
+    <svg
+      aria-hidden="true"
+      width="16"
+      height="16"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.75"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      <path d="M21 11.5a8.4 8.4 0 0 1-9 8.4 9.4 9.4 0 0 1-3.3-.6L3 21l1.8-5.1A8.3 8.3 0 0 1 4 11.5a8.4 8.4 0 0 1 9-8.4 8.4 8.4 0 0 1 8 8.4Z" />
+    </svg>
+  );
+}
+
 function CloseIcon() {
   return (
     <svg
@@ -184,6 +219,8 @@ export function FusionMobileBottomPanel({
   isOpen,
   onClose,
   onOpen,
+  onOpenSessionSwitcher,
+  sessionSwitcherOpen,
   onOpenFileInEditor,
   onOpenWorkspace,
   onShowEditor,
@@ -289,34 +326,48 @@ export function FusionMobileBottomPanel({
         </>
       )}
 
-      <div
-        className="fusion-mobile-bottom__strip"
-        role="tablist"
-        aria-label="会话侧面板标签"
-        data-testid="fusion-mobile-bottom-strip"
-      >
-        {tabs.map((tab) => {
-          const isActive = isOpen && mobileTab === tab.id;
-          return (
-            <button
-              key={tab.id}
-              type="button"
-              role="tab"
-              aria-selected={isActive}
-              data-active={isActive ? 'true' : 'false'}
-              className="fusion-mobile-bottom__tab"
-              onClick={() => {
-                handleTabClick(tab.id);
-              }}
-            >
-              {tab.icon}
-              <span className="fusion-mobile-bottom__tab-label">{tab.label}</span>
-              {tab.badge !== undefined && (
-                <span className="fusion-mobile-bottom__tab-badge">{tab.badge}</span>
-              )}
-            </button>
-          );
-        })}
+      <div className="fusion-mobile-bottom__strip" data-testid="fusion-mobile-bottom-strip">
+        {/* 导航项：打开独立的会话面板，不是侧面板内容，所以**不进 tablist**。
+            角色保持 button —— tablist 里混非 tab 元素会让屏幕阅读器读出一个
+            不存在的第 5 个 tab；开合状态用 aria-expanded 表达。 */}
+        <button
+          type="button"
+          className="fusion-mobile-bottom__tab fusion-mobile-bottom__tab--nav"
+          aria-label="切换会话"
+          aria-haspopup="dialog"
+          aria-expanded={sessionSwitcherOpen}
+          data-active={sessionSwitcherOpen ? 'true' : 'false'}
+          data-testid="fusion-mobile-session-switcher-trigger"
+          onClick={onOpenSessionSwitcher}
+        >
+          <SessionsIcon />
+          <span className="fusion-mobile-bottom__tab-label">会话</span>
+        </button>
+
+        <div className="fusion-mobile-bottom__tablist" role="tablist" aria-label="会话侧面板标签">
+          {tabs.map((tab) => {
+            const isActive = isOpen && mobileTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={isActive}
+                data-active={isActive ? 'true' : 'false'}
+                className="fusion-mobile-bottom__tab"
+                onClick={() => {
+                  handleTabClick(tab.id);
+                }}
+              >
+                {tab.icon}
+                <span className="fusion-mobile-bottom__tab-label">{tab.label}</span>
+                {tab.badge !== undefined && (
+                  <span className="fusion-mobile-bottom__tab-badge">{tab.badge}</span>
+                )}
+              </button>
+            );
+          })}
+        </div>
 
         {isOpen && (
           <button

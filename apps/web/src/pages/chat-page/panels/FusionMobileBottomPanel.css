@@ -76,6 +76,22 @@
   z-index: 401;
 }
 
+/*
+ * 四个面板 tab 的容器。
+ *
+ * 它存在的唯一理由是 a11y：「会话」是导航项，不能进 tablist（否则屏幕阅读器会
+ * 读出一个不存在的第 5 个 tab）。左边框把「导航」与「面板切换」在视觉上也分开，
+ * 与语义分层保持一致。
+ */
+.fusion-mobile-bottom__tablist {
+  border-left: 1px solid var(--border-default);
+  display: flex;
+  flex: 1;
+  gap: 2px;
+  min-width: 0;
+  padding-left: 2px;
+}
+
 /* ─── Tab buttons ─────────────────────────────────────────────── */
 .fusion-mobile-bottom__tab {
   align-items: center;
@@ -103,6 +119,18 @@
     box-shadow var(--dur-micro, 80ms) var(--ease-micro, ease),
     color var(--dur-micro, 80ms) var(--ease-micro, ease),
     transform var(--dur-micro, 80ms) var(--ease-micro, ease);
+}
+
+/*
+ * 「会话」导航项：固定宽度而不是均分。
+ *
+ * 它不属于 tablist 的均分体系 —— 让 4 个面板 tab 各占 (总宽 - 62) / 4，宽度才可预期；
+ * 若也用 flex: 1，窄屏（320px）下「会话概览」会被压到换行。
+ */
+.fusion-mobile-bottom__tab--nav {
+  flex: 0 0 auto;
+  max-width: none;
+  width: 62px;
 }
 
 .fusion-mobile-bottom__tab[data-active='true'] {
