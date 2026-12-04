@@ -23,8 +23,14 @@ peer dependency 对齐；不要在同一个包中混用 Effect 3 的 `@effect/pl
   enumerable 键 `defineProperty`）。
 
 `packages/opencode-llm/tsconfig.json` 与 `services/agent-gateway/tsconfig.json`
-显式开启了 `downlevelIteration`。这保持 Effect Generator 在不同 TypeScript 输出
-目标下的迭代语义一致。
+曾经显式开启 `downlevelIteration`，现已删除。仓库基线 `target` 是 `ES2022`，
+`for..of` / 展开 / `yield*` 由运行时原生支持，该选项在 ES2015+ 目标下不参与任何
+转换（同目标下带与不带该选项的 emit 逐字节一致）；而 TypeScript 6.0 起它已被标记
+为弃用（计划 7.0 移除），继续保留只会让 `tsc` 报弃用错误。
+
+不要用 `"ignoreDeprecations": "6.0"` 消音：本仓固定的 `typescript@5.9.3` 只接受
+`"5.0"`，写 `"6.0"` 会直接以 `TS5103: Invalid value for '--ignoreDeprecations'` 失败。
+只有把 `target` 降到 ES5 才需要重新评估迭代语义，而那时该选项本身也已被移除。
 
 ## Service 依赖图
 
