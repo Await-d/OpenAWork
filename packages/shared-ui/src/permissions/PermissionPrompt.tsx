@@ -425,6 +425,24 @@ function collectGroupedPatterns(
 }
 
 /**
+ * 「含命令替换」时给放宽档位补一句风险提示。
+ *
+ * 这类命令（`node -e '<任意脚本>'`、`bash -c '<任意脚本>'`）的首命令名本身就是
+ * 解释器，所以「同类指令 = `node *`」覆盖的不只是 `node script.mjs`，也包括
+ * `node -e <任意代码>`。档位卡片只写 `node *` 会让人以为只是「node 相关命令」，
+ * 而实际批准的是任意代码执行——这条提示必须跟着档位走，不能只在「本次执行」区
+ * 说一次。
+ *
+ * 判据与网关的粗判同一口径（引号无关）：只要命令里出现 `$()` / 反引号就提示，
+ * 因为网关对这类命令一律要求逐次人工审批，放宽档位本身就是额外授权。
+ */
+function describeDynamicEvaluationRisk(previewAction: string | undefined, scope: string): string {
+  if (!isBashLikePreviewAction(previewAction)) return '';
+  if (!containsCommandSubstitution(scope)) return '';
+  return '（含 $() / 反引号：这类命令可能把参数当代码执行）';
+}
+
+/**
  * 把 `always` 候选 + previewAction/scope 归成**固定三档**授权范围：
  * - full：完整命令（最窄，恒可用）
  * - partial：中间档（同子命令）
@@ -445,6 +463,7 @@ export function categorizeAlwaysPatterns(
 ): AlwaysScopeLevel[] {
   const fullCommand = scope;
   const unavailableReason = describeScopeLevelsUnavailable({ previewAction, scope, always });
+  const riskHint = describeDynamicEvaluationRisk(previewAction, fullCommand);
 
   // 逐段分组优先：多语句命令每一段各有自己的 partial/base，档位对应整组 pattern。
   // 没有分组信息（旧网关 / 非 bash / 含命令替换）时继续走下面的扁平推导。
@@ -468,9 +487,9 @@ export function categorizeAlwaysPatterns(
       {
         label: '同子命令',
         description:
-          partialPatterns.length > 1
+          (partialPatterns.length > 1
             ? `每条语句各放宽一步（共 ${partialPatterns.length} 条）。`
-            : '覆盖网关提供的相同子命令模式。',
+            : '覆盖网关提供的相同子命令模式。') + riskHint,
         pattern: partialPatterns[0]!,
         ...(partialPatterns.length > 1 ? { patterns: partialPatterns } : {}),
         category: 'partial',
@@ -480,9 +499,9 @@ export function categorizeAlwaysPatterns(
         description:
           basePatterns.length === 0
             ? '这条命令没有更宽的同类范围（每段都只有命令名本身）。'
-            : basePatterns.length > 1
-              ? `每条语句各放宽到命令名（共 ${basePatterns.length} 条）。`
-              : '覆盖网关提供的同类指令模式。',
+            : (basePatterns.length > 1
+                ? `每条语句各放宽到命令名（共 ${basePatterns.length} 条）。`
+                : '覆盖网关提供的同类指令模式。') + riskHint,
         pattern: basePatterns[0] ?? fullCommand,
         ...(basePatterns.length > 1 ? { patterns: basePatterns } : {}),
         category: 'base',
@@ -513,14 +532,16 @@ export function categorizeAlwaysPatterns(
     },
     {
       label: '同子命令',
-      description: hasPartialPattern ? '覆盖网关提供的相同子命令模式。' : unavailableReason,
+      description: hasPartialPattern
+        ? '覆盖网关提供的相同子命令模式。' + riskHint
+        : unavailableReason,
       pattern: hasPartialPattern ? uniqueAlways[0]! : fullCommand,
       category: 'partial',
       ...(hasPartialPattern ? {} : { unavailable: true as const }),
     },
     {
       label: '同类指令',
-      description: hasBasePattern ? '覆盖网关提供的同类指令模式。' : unavailableReason,
+      description: hasBasePattern ? '覆盖网关提供的同类指令模式。' + riskHint : unavailableReason,
       pattern: hasBasePattern ? uniqueAlways[uniqueAlways.length - 1]! : fullCommand,
       category: 'base',
       ...(hasBasePattern ? {} : { unavailable: true as const }),
@@ -557,15 +578,15 @@ export function describeScopeLevelsUnavailable(input: {
   // 弹窗的「同类指令」写着「命令替换（$() / 反引号）结构无法解析（括号未闭合
   // 或嵌套过深）」，而用户眼前是一段正常的 JavaScript。
   if (isBashLikePreviewAction(input.previewAction)) {
-    if (containsCommandSubstitution(input.scope)) {
-      if (!hasUnquotedCommandSubstitution(input.scope)) {
-        // 典型现场：`awk '/x/{f=1} f'`、`grep -oE '"$(query_is'`——`$(` 在单引号内，
-        // 当前这层 shell 不展开，但 `bash -c 'echo $(id)'` 会在下一层真的执行它
-        // （实测输出 1000）。静态无法区分这两种，所以一律保守。
-        return `单引号内的 $() 不会在当前 shell 展开，但无法排除 bash -c / eval 这类重入；awk / grep 的正则语法也会落在这里。${tail}`;
-      }
+    if (containsCommandSubstitution(input.scope) && hasUnquotedCommandSubstitution(input.scope)) {
       return `命令替换（$() / 反引号）结构无法解析（括号未闭合或嵌套过深），${tail}`;
     }
+    // 引号内的 `$()` / 反引号**不再单列一条原因**：当前这层 shell 不展开，网关会
+    // 按普通语句处理并下发逐段分组，正常情况下走不到这里。真走到了（旧版网关 /
+    // 非 bash 工具）就让它落到下面「没有更宽范围」的通用分支——曾经这里写的是
+    // 「单引号内的 $() 不会在当前 shell 展开，但无法排除 bash -c / eval 这类重入」，
+    // 对 `node -e '…`…`…'` 这种 JS 模板串场景完全是答非所问（现场反馈），
+    // 会把人误导去翻一个并不存在的语法错误。
     if (containsShellStatementSeparator(input.scope)) {
       return `多条语句 / 管道未能拆出可授权片段，${tail}`;
     }

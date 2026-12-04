@@ -37,6 +37,7 @@ afterEach(async () => {
 
 interface RuleFixtures {
   gitignore?: string[];
+  localExclude?: string[];
   agentignore?: string[];
   userGlobal?: string[];
 }
@@ -46,6 +47,10 @@ async function createManager(fixtures: RuleFixtures = {}): Promise<AgentIgnoreMa
     await writeFile(join(dir, name), `${lines.join('\n')}\n`, 'utf8');
   };
   if (fixtures.gitignore) await writeRules(root, '.gitignore', fixtures.gitignore);
+  if (fixtures.localExclude) {
+    await mkdir(join(root, '.git', 'info'), { recursive: true });
+    await writeRules(join(root, '.git', 'info'), 'exclude', fixtures.localExclude);
+  }
   if (fixtures.agentignore) await writeRules(root, '.agentignore', fixtures.agentignore);
   if (fixtures.userGlobal) await writeRules(configDir, '.agentignore', fixtures.userGlobal);
 
@@ -62,6 +67,32 @@ function expectPaths(manager: AgentIgnoreManager, paths: string[][], expected: b
 }
 
 describe('AgentIgnoreManager 安全模板与否定规则', () => {
+  it('显式目录搜索只绕过 .gitignore，不绕过内置或 Agent 安全规则', async () => {
+    const manager = await createManager({ gitignore: ['scratch/'], agentignore: ['private/'] });
+    const scratch = join(root, 'scratch', 'note.md');
+    expect(manager.shouldIgnore(scratch)).toBe(true);
+    expect(manager.shouldIgnore(scratch, { scope: 'explicit-directory' })).toBe(false);
+    expect(manager.shouldProtect(scratch)).toBe(false);
+    expect(
+      manager.shouldIgnore(join(root, 'private', 'note.md'), { scope: 'explicit-directory' }),
+    ).toBe(true);
+    expect(
+      manager.shouldIgnore(join(root, 'scratch', '.aws', 'credentials'), {
+        scope: 'explicit-directory',
+      }),
+    ).toBe(true);
+    expect(manager.shouldProtect(join(root, 'scratch', '.env'))).toBe(true);
+  });
+
+  it('读取 Git 本地 exclude 作为默认搜索降噪规则', async () => {
+    const manager = await createManager({ localExclude: ['scratch/', 'keep.txt'] });
+    expect(manager.shouldIgnore(join(root, 'scratch', 'note.md'))).toBe(true);
+    expect(manager.shouldIgnore(join(root, 'keep.txt'))).toBe(true);
+    expect(
+      manager.shouldIgnore(join(root, 'scratch', 'note.md'), { scope: 'explicit-directory' }),
+    ).toBe(false);
+  });
+
   it('精确匹配的安全 env 模板不被忽略（含嵌套 basename）', async () => {
     const manager = await createManager();
     const templates = [

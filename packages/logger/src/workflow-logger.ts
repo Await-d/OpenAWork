@@ -5,6 +5,8 @@ const STATUS_LABEL: Record<WorkflowStep['status'], string> = {
   success: '\x1b[32m[成功]\x1b[0m',
   pending: '\x1b[33m[进行中]\x1b[0m',
   error: '\x1b[31m[失败]\x1b[0m',
+  // 黄色而非红色：读日志的人需要一眼看出「这条不是服务端失败」。
+  cancelled: '\x1b[33m[已取消]\x1b[0m',
 };
 
 function statusEmoji(code: number): string {
@@ -110,6 +112,26 @@ export class WorkflowLogger {
     fields?: Record<string, string | number | boolean>,
   ): void {
     step.status = 'error';
+    if (message !== undefined) step.message = message;
+    if (fields !== undefined) step.fields = { ...step.fields, ...fields };
+    if (step._startedAt !== undefined) {
+      step.durationMs = Date.now() - step._startedAt;
+    }
+  }
+
+  /**
+   * 标记步骤被取消：调用方不再等待结果（客户端断开了连接）。
+   *
+   * 与 `fail` 分开是必须的：失败统计与落库策略都按 `status === 'error'` 认定
+   * 「服务端没把事做完」，而取消只是「没人接收结果」。用 `fail` 记取消会让
+   * 用户每切一次会话就多一条失败记录。
+   */
+  cancel(
+    step: WorkflowStep,
+    message?: string,
+    fields?: Record<string, string | number | boolean>,
+  ): void {
+    step.status = 'cancelled';
     if (message !== undefined) step.message = message;
     if (fields !== undefined) step.fields = { ...step.fields, ...fields };
     if (step._startedAt !== undefined) {

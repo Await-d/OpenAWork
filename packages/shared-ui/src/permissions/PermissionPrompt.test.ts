@@ -438,16 +438,17 @@ describe('describeScopeLevelsUnavailable', () => {
         always: undefined,
       }),
     ).toContain('多条语句');
-    // 单引号内的 `$(` 仍按命令替换处理（`bash -c 'echo $(id)'` 证明内层 shell
-    // 会真的求值它），但文案必须**说清是这种情况**：`awk` / `grep` 的正则语法
-    // 最容易落进这个分支，笼统写「含命令替换」会让人以为命令写错了。
-    expect(
-      describeScopeLevelsUnavailable({
-        previewAction: "执行命令: awk '{print $(NF-1)}'",
-        scope: "awk '{print $(NF-1)}'",
-        always: ['awk *'],
-      }),
-    ).toContain('单引号内');
+    // 单引号内的 `$(` / 反引号：当前这层 shell 不展开，网关会按普通语句处理并
+    // 下发逐段分组，正常路径根本走不到「不可用」。若真走到这里（旧版网关 /
+    // 非 bash 工具），文案不能再声称「结构无法解析」——现场反馈里用户盯着一条
+    // `node -e '…`…`…'` 读「单引号内的 $() … awk / grep 的正则语法」完全答非所问。
+    const singleQuoted = describeScopeLevelsUnavailable({
+      previewAction: "执行命令: awk '{print $(NF-1)}'",
+      scope: "awk '{print $(NF-1)}'",
+      always: ['awk *'],
+    });
+    expect(singleQuoted).not.toContain('结构无法解析');
+    expect(singleQuoted).toContain('没有更宽的可用授权范围');
     // 引号外（含双引号内，它当前层就会展开）是另一种原因：结构本身解析不了。
     expect(
       describeScopeLevelsUnavailable({

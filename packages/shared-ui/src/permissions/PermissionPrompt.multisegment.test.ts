@@ -204,3 +204,48 @@ describe('selectAvailableScopeLevels — 逐段场景下的置灰剔除', () => 
     expect(selectAvailableScopeLevels(levels)).toHaveLength(3);
   });
 });
+
+describe('含命令替换时的放宽风险提示', () => {
+  const BACKTICK_SCOPE = "cd /a && node -e 'fs.readFileSync(`x/${loc}.json`)'";
+  const BACKTICK_GROUPS: PermissionAlwaysGroup[] = [
+    { statement: 'cd /a', partial: 'cd *', base: 'cd *' },
+    {
+      statement: "node -e 'fs.readFileSync(`x/${loc}.json`)'",
+      partial: 'node -e *',
+      base: 'node *',
+    },
+  ];
+
+  it('放宽档追加「可能把参数当代码执行」的提示', () => {
+    // `node *` 覆盖的不只是 `node script.mjs`，也包括 `node -e <任意代码>`。
+    // 档位卡片只写 pattern 会让人以为只是「node 相关命令」，所以两档都要带提示。
+    const levels = categorizeAlwaysPatterns(
+      `执行命令: ${BACKTICK_SCOPE}`,
+      BACKTICK_SCOPE,
+      undefined,
+      BACKTICK_GROUPS,
+    );
+
+    expect(levels.find((level) => level.category === 'partial')?.description).toContain(
+      '当代码执行',
+    );
+    expect(levels.find((level) => level.category === 'base')?.description).toContain('当代码执行');
+    // 「仅本次指令」只是这一条命令，不需要提示。
+    expect(levels.find((level) => level.category === 'full')?.description).not.toContain(
+      '当代码执行',
+    );
+  });
+
+  it('不含命令替换时不追加提示（保持原有文案）', () => {
+    const levels = categorizeAlwaysPatterns(
+      BASH_PREVIEW,
+      TWO_SEGMENT_SCOPE,
+      undefined,
+      TWO_SEGMENT_GROUPS,
+    );
+
+    expect(levels.find((level) => level.category === 'base')?.description).toBe(
+      '每条语句各放宽到命令名（共 2 条）。',
+    );
+  });
+});

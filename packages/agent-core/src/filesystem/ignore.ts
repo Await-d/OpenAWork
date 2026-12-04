@@ -59,6 +59,7 @@ const TOOL_OUTPUT_FILE_PATTERN = /^bash_[A-Za-z0-9_-]+\.txt$/;
 
 export interface IgnoreRuleSet {
   gitignorePatterns: string[];
+  localExcludePatterns: string[];
   agentignorePatterns: string[];
   userGlobalPatterns: string[];
   builtinPatterns: string[];
@@ -66,8 +67,8 @@ export interface IgnoreRuleSet {
 
 export interface AgentIgnoreManager {
   loadRules(projectRoot: string): Promise<IgnoreRuleSet>;
-  /** 搜索 / 上下文可见性：`.gitignore` 参与判定。 */
-  shouldIgnore(filePath: string): boolean;
+  /** 搜索 / 上下文可见性：`.gitignore` 参与判定；显式目录作用域仅跳过 Git 忽略。 */
+  shouldIgnore(filePath: string, options?: { scope: 'explicit-directory' }): boolean;
   /**
    * 精确读写（`read` / `write` / `edit` / `multi_edit`）的安全边界：
    * **跳过 `.gitignore`**，只由内置敏感模式 + `.agentignore` + 全局 + runtime 规则拒绝。
@@ -260,6 +261,7 @@ async function readIgnoreFile(filePath: string): Promise<string[]> {
 export function createAgentIgnoreManager(): AgentIgnoreManager {
   let rules: IgnoreRuleSet = {
     gitignorePatterns: [],
+    localExcludePatterns: [],
     agentignorePatterns: [],
     userGlobalPatterns: [],
     builtinPatterns: [...BUILTIN_IGNORE_PATTERNS],
@@ -320,6 +322,12 @@ export function createAgentIgnoreManager(): AgentIgnoreManager {
     // While the `.env.*` baseline holds, `.gitignore` matches — positive or
     // negated — must not change the decision, so this layer is skipped whole.
     if (includeGitignore && !envStarBaseline) {
+      // `.git/info/exclude` 只提供本地默认降噪；仓库共享的 `.gitignore`
+      // 后应用并覆盖本地例外，之后 `.agentignore` / 全局与 runtime 策略仍可收紧。
+      for (const pattern of rules.localExcludePatterns) {
+        const { regex, negate } = parseIgnorePattern(pattern);
+        if (regex && matchesIgnorePattern(regex, rel, base)) decision = !negate;
+      }
       for (const pattern of rules.gitignorePatterns) {
         const { regex, negate } = parseIgnorePattern(pattern);
         if (regex && matchesIgnorePattern(regex, rel, base)) decision = !negate;
@@ -345,14 +353,17 @@ export function createAgentIgnoreManager(): AgentIgnoreManager {
     async loadRules(root: string): Promise<IgnoreRuleSet> {
       projectRoot = root;
 
-      const [gitignorePatterns, agentignorePatterns, userGlobalPatterns] = await Promise.all([
-        readIgnoreFile(join(root, '.gitignore')),
-        readIgnoreFile(join(root, '.agentignore')),
-        readIgnoreFile(join(createPlatformAdapter().getConfigDir(), '.agentignore')),
-      ]);
+      const [gitignorePatterns, localExcludePatterns, agentignorePatterns, userGlobalPatterns] =
+        await Promise.all([
+          readIgnoreFile(join(root, '.gitignore')),
+          readIgnoreFile(join(root, '.git', 'info', 'exclude')),
+          readIgnoreFile(join(root, '.agentignore')),
+          readIgnoreFile(join(createPlatformAdapter().getConfigDir(), '.agentignore')),
+        ]);
 
       rules = {
         gitignorePatterns,
+        localExcludePatterns,
         agentignorePatterns,
         userGlobalPatterns,
         builtinPatterns: [...BUILTIN_IGNORE_PATTERNS],
@@ -361,8 +372,8 @@ export function createAgentIgnoreManager(): AgentIgnoreManager {
       return rules;
     },
 
-    shouldIgnore(filePath: string): boolean {
-      return evaluateIgnore(filePath);
+    shouldIgnore(filePath: string, options?: { scope: 'explicit-directory' }): boolean {
+      return evaluate(filePath, options === undefined);
     },
 
     shouldProtect(filePath: string): boolean {
