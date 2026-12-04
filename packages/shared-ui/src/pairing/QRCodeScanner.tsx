@@ -5,10 +5,23 @@ import { useState } from 'react';
 export interface QRCodeScannerProps {
   onScan: (data: string) => void;
   onError?: (err: string) => void;
+  /**
+   * 是否渲染内置的「粘贴 QR 数据 JSON」输入框。默认渲染。
+   *
+   * `PairingPanel` 的客户端视图**自己**有一份手动输入（而且接受纯 token，
+   * 不只是 JSON），两份并存会出现两个长得差不多的输入框和一个「到底该往哪个里
+   * 粘」的疑问。那里传 `false`，把手动输入交给外层的单一入口。
+   */
+  showManualInput?: boolean;
   style?: CSSProperties;
 }
 
-export function QRCodeScanner({ onScan, onError, style }: QRCodeScannerProps) {
+export function QRCodeScanner({
+  onScan,
+  onError,
+  showManualInput = true,
+  style,
+}: QRCodeScannerProps) {
   const [manualInput, setManualInput] = useState('');
   const [scanning, setScanning] = useState(false);
 
@@ -99,58 +112,62 @@ export function QRCodeScanner({ onScan, onError, style }: QRCodeScannerProps) {
         {scanning ? '扫描中…' : '扫描 QR 码'}
       </button>
 
-      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-        <div
-          style={{
-            flex: 1,
-            height: 1,
-            background: 'var(--border-default, hsla(215, 18%, 50%, 0.12))',
-          }}
-        />
-        <span style={{ fontSize: 11, color: 'var(--fg-muted)' }}>或手动输入</span>
-        <div
-          style={{
-            flex: 1,
-            height: 1,
-            background: 'var(--border-default, hsla(215, 18%, 50%, 0.12))',
-          }}
-        />
-      </div>
+      {showManualInput && (
+        <>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <div
+              style={{
+                flex: 1,
+                height: 1,
+                background: 'var(--border-default, hsla(215, 18%, 50%, 0.12))',
+              }}
+            />
+            <span style={{ fontSize: 11, color: 'var(--fg-muted)' }}>或手动输入</span>
+            <div
+              style={{
+                flex: 1,
+                height: 1,
+                background: 'var(--border-default, hsla(215, 18%, 50%, 0.12))',
+              }}
+            />
+          </div>
 
-      <div style={{ display: 'flex', gap: 8 }}>
-        <input
-          value={manualInput}
-          onChange={(e) => setManualInput(e.target.value)}
-          placeholder="粘贴 QR 数据 JSON…"
-          style={{
-            flex: 1,
-            background: 'var(--bg-base)',
-            border: '1px solid var(--border-default, hsla(215, 18%, 50%, 0.12))',
-            borderRadius: 6,
-            padding: '0.5rem 0.75rem',
-            color: 'var(--fg-strong)',
-            fontSize: 12,
-            outline: 'none',
-          }}
-        />
-        <button
-          type="button"
-          onClick={handleManualSubmit}
-          disabled={!manualInput.trim()}
-          style={{
-            background: 'var(--accent)',
-            color: color.fgOnAccent,
-            border: 'none',
-            borderRadius: 6,
-            padding: '0.5rem 0.9rem',
-            fontSize: 12,
-            cursor: manualInput.trim() ? 'pointer' : 'not-allowed',
-            opacity: manualInput.trim() ? 1 : 0.5,
-          }}
-        >
-          连接
-        </button>
-      </div>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <input
+              value={manualInput}
+              onChange={(e) => setManualInput(e.target.value)}
+              placeholder="粘贴 QR 数据 JSON…"
+              style={{
+                flex: 1,
+                background: 'var(--bg-base)',
+                border: '1px solid var(--border-default, hsla(215, 18%, 50%, 0.12))',
+                borderRadius: 6,
+                padding: '0.5rem 0.75rem',
+                color: 'var(--fg-strong)',
+                fontSize: 12,
+                outline: 'none',
+              }}
+            />
+            <button
+              type="button"
+              onClick={handleManualSubmit}
+              disabled={!manualInput.trim()}
+              style={{
+                background: 'var(--accent)',
+                color: color.fgOnAccent,
+                border: 'none',
+                borderRadius: 6,
+                padding: '0.5rem 0.9rem',
+                fontSize: 12,
+                cursor: manualInput.trim() ? 'pointer' : 'not-allowed',
+                opacity: manualInput.trim() ? 1 : 0.5,
+              }}
+            >
+              连接
+            </button>
+          </div>
+        </>
+      )}
     </div>
   );
 }

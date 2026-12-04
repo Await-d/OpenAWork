@@ -61,18 +61,25 @@
     min-height: 44px;
   }
 
-  /* 20×20 的「新建会话 / 新建工作区 / 组内新建」与 24×24 的折叠按钮：
-     图标尺寸保持不变，只扩大命中区。 */
-  .layout-app-sidebar [data-touch-target='sm'] {
+  /* 展开态（浮层抽屉 / 桌面常驻）宽度充足，直接放大元素。 */
+  .layout-app-sidebar[data-sidebar-expanded='true'] [data-touch-target='sm'],
+  .layout-app-sidebar[data-sidebar-expanded='true'] .sidebar-icon-button {
     min-width: 44px;
     min-height: 44px;
   }
 
-  /* 团队分组里的新建按钮走的是共享类（内联 20×20），同样需要放大。
-     限定在 .layout-app-sidebar 下：融合布局的抽屉有自己的间距体系。 */
-  .layout-app-sidebar .sidebar-icon-button {
-    min-width: 44px;
-    min-height: 44px;
+  /* 折叠态是 56px 的图标 rail：可用宽度约 40px，把 24px 按钮直接放大到 44px
+     会和 22px 的 logo 一起溢出，被根 nav 的 `overflow: hidden` 裁到只剩几像素
+     —— 现场表现是「点不到展开按钮，于是永远打不开会话列表」。
+     这里改用 `::after` 把命中区扩到 44px，视觉尺寸与布局占位都不变。 */
+  .layout-app-sidebar[data-sidebar-expanded='false'] [data-touch-target='sm'] {
+    position: relative;
+  }
+
+  .layout-app-sidebar[data-sidebar-expanded='false'] [data-touch-target='sm']::after {
+    content: '';
+    position: absolute;
+    inset: -10px;
   }
 }
 

@@ -21,6 +21,12 @@ const indexCss = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), '../../../index.css'),
   'utf8',
 );
+// 优化弹层：高度上限必须留在 CSS（内联做不出 vh → dvh 降级），
+// 落地按钮必须留在滚动区之外。两条都只能靠源码扫描拦住。
+const optimizeSource = readFileSync(
+  join(dirname(fileURLToPath(import.meta.url)), 'ChatComposerOptimize.tsx'),
+  'utf8',
+);
 
 /** 取出某个 `@media (...)` 块的正文（到下一个同层 `@media` 或文件结尾）。 */
 function readMediaBlock(query: string): string {
@@ -70,6 +76,29 @@ describe('composer 小屏适配契约', () => {
     // 一旦漏掉 env()，iPhone 上输入框会重新贴到屏幕边缘。
     const block = readMediaBlock('(max-width: 520px)');
     expect(block).toContain('env(safe-area-inset-bottom, 0px)');
+  });
+
+  it('提示词优化弹层的高度上限写在 CSS，且带 dvh + 矮视口兜底', () => {
+    // 内联样式重复声明同一属性只保留最后一条，做不出 `vh` → `dvh` 的降级，
+    // 所以这两行必须在 index.css。`dvh` 会随移动端地址栏收起/展开变化，`vh` 不会。
+    expect(indexCss).toMatch(/\.composer-optimize-popover\s*\{[^}]*max-height:\s*min\(62vh/);
+    expect(indexCss).toMatch(/\.composer-optimize-popover\s*\{[^}]*max-height:\s*min\(62dvh/);
+    // 矮视口兜底：面板不得顶到视口顶端（否则自身底部被祖先 overflow:hidden 裁掉）。
+    expect(indexCss).toMatch(/calc\(100dvh\s*-\s*200px\)/);
+    // 源码里不得再出现内联的 vh 高度上限。
+    expect(optimizeSource).not.toMatch(/maxHeight:\s*'min\(\d+vh/);
+  });
+
+  it('提示词优化弹层的落地按钮位于滚动容器之外', () => {
+    // 面板是 flex column + overflow:hidden，固定子项全部 flexShrink:0。
+    // 一旦 footer 被移进滚动区（或原文条被移出来），矮视口下按钮就会被从尾部裁掉。
+    const bodyAt = optimizeSource.indexOf('data-optimize-candidate-body');
+    const footerAt = optimizeSource.indexOf('<CandidateFooter');
+    expect(bodyAt).toBeGreaterThanOrEqual(0);
+    expect(footerAt).toBeGreaterThan(bodyAt);
+    // 原文对照条必须在滚动区内（它高度内容相关，不能算固定 chrome）。
+    const originalAt = optimizeSource.indexOf('<OriginalPromptBar');
+    expect(originalAt).toBeGreaterThan(bodyAt);
   });
 
   it('窄屏收敛权限档位时带了 .composer-toolbar 前缀', () => {

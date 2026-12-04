@@ -33,11 +33,18 @@
   color: var(--fg-strong);
 }
 
+/* 工具栏必须允许换行：窄屏下「语言名 + 行数 + 复制」三块加起来约 200px，
+ * 而 375px 屏的代码块内宽只有约 300px；语言名长（`typescriptreact`）时
+ * 不换行会把复制按钮挤出容器。此前只有 diagram / table 两个变体加了 wrap，
+ * 普通代码块漏了——而普通代码块恰恰是最常见的那一个。 */
 .chat-markdown-code-toolbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  flex-wrap: wrap;
+  row-gap: 6px;
+  min-width: 0;
   padding: 5px 10px;
   border-bottom: 1px solid var(--border-subtle);
   background: var(--bg-overlay);
@@ -48,6 +55,9 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
+  flex-wrap: wrap;
+  row-gap: 4px;
 }
 
 .chat-markdown-code-label {
@@ -60,6 +70,12 @@
   border-radius: 3px;
   background: var(--accent-subtle);
   border: 1px solid var(--accent-border);
+  /* 语言标识来自 markdown 围栏，可以任意长（`typescriptreact` /
+   * `mermaid-sequence`）。超过容器就省略，不把 toolbar 顶宽。 */
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .chat-markdown-code-copy[data-copied='true'] {
@@ -68,11 +84,9 @@
   background: color-mix(in oklch, var(--success) 12%, transparent);
 }
 
-.chat-markdown-code-block[data-diagram-kind] > .chat-markdown-code-toolbar,
-.chat-markdown-table-toolbar {
-  flex-wrap: wrap;
-  row-gap: 6px;
-}
+/* 原本这里单独给 diagram / table 两个变体开换行，现在 `.chat-markdown-code-toolbar`
+ * 的 base 已经统一带上 `flex-wrap: wrap`，不再需要分叉（表格工具栏直接复用
+ * `chat-markdown-code-toolbar` 类名，见 `chat-markdown-table.tsx`）。 */
 
 .chat-markdown-table-shell {
   position: relative;

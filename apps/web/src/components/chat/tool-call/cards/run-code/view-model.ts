@@ -34,6 +34,7 @@ import {
 } from './insights.js';
 import {
   parseRunCodeOutput,
+  repairTruncatedJson,
   unwrapJsonStringLiteral,
   type RunCodeOutputLike,
 } from './output-parse.js';
@@ -104,6 +105,13 @@ export interface RunCodeResultView {
    * 加 `kind` 会让所有按 `kind` 分支的既有调用点都要多一个分支。
    */
   diff: boolean;
+  /**
+   * 这份结论是**补闭合修出来的**：结构可读，但尾部字段物理缺失。
+   *
+   * 与 `RunCodeViewModel.recoveredFromTruncation`（整个 output 被截断）不是一回事：
+   * 那个是「报文外壳断了」，这个是「结论本身断了」。两者都出现时两个提示都要给。
+   */
+  recovered?: boolean;
 }
 
 export interface RunCodeViewModel {
@@ -150,8 +158,23 @@ export interface RunCodeViewModel {
   rawOutputText: string;
   /** output 靠截断修复救回来：字段可能缺失，展示层必须提示「内容不完整」。 */
   recoveredFromTruncation: boolean;
+  /**
+   * 结论本身被补闭合修复过（出口已修 / 前端兼修）：必须提示「尾部可能缺失」。
+   *
+   * 出口（`/recovery` 的 `slimRunCodeResult`）修好时会写 `resultRecovered`；
+   * 老数据与绕过出口的读取路径没有该字段，由前端原地再修一次（见 `buildRunCodeResultView`）。
+   */
+  resultRecovered: boolean;
   /** 结论体量文案；空串表示没有结论。 */
   resultSizeLabel: string;
+  /**
+   * 结论被网关裁剪时的**原始**字符数（0 = 未裁剪）。
+   *
+   * 非 0 时卡片必须给「加载完整结论」入口：网关把完整序列化串落盘了
+   * （`GET /sessions/:id/sub-call-results/:toolCallId`），否则用户只能看到
+   * 20 000 字符的头部 + 一句提示，却无从判断后面还有什么。
+   */
+  resultTruncatedChars: number;
 
   /**
    * 结论区的「这次执行」说明（跑了什么工具、带什么参数、结论有哪些字段）。
@@ -349,6 +372,23 @@ export function buildRunCodeResultView(result: unknown): RunCodeResultView {
         value: parsed.value,
         summary: clamp(summarizeJsonValue(parsed.value), RUN_CODE_SUMMARY_MAX_CHARS),
         diff: false,
+      };
+    }
+    // 严格 parse 失败：可能是被**截断**的 JSON（存储层的 `clipResult` 或出口的
+    // 瘦身把它切断了）。出口已经会尝试修复并写 `resultRecovered`，但老数据与任何
+    // 绕过出口的读取路径拿到的仍是断串 —— 这里必须再修一次。
+    //
+    // 修不出来就继续往下走（markdown / diff / 纯文本）：单个值就超上限的结论没有
+    // 完整字段可截，纯文本才是诚实的展示。
+    const repaired = repairTruncatedJson(result);
+    if (repaired !== null) {
+      return {
+        kind: 'json',
+        text: serializeRunCodeResult(repaired),
+        value: repaired,
+        summary: clamp(summarizeJsonValue(repaired), RUN_CODE_SUMMARY_MAX_CHARS),
+        diff: false,
+        recovered: true,
       };
     }
     // diff 必须排在 markdown 之前：diff 里的 `- 已删除的一行` 会命中 markdown 的
@@ -589,6 +629,8 @@ export function buildRunCodeView({
   // 失败信封 `{ error }` 当纯文本结论：失败时用户唯一想看的就是原因本身，
   // 而不是一个 `error:` 键名后面跟着的那句话。
   const errorEnvelope = failed ? readErrorEnvelopeText(parsed?.data.result) : '';
+  // 非 0 表示网关按 `CODE_RUN_RESULT_MAX_CHARS` 裁过结论，且已把全文落盘。
+  const resultTruncatedChars = readNumber(parsed?.data.resultTruncated) ?? 0;
   const result = pendingApproval
     ? // 等待批准时没有结论：`result` 里那个 `{ error }` 是流程提示而不是模型返回值，
       // 铺成键值树会让用户以为脚本返回了一份错误对象。
@@ -658,7 +700,9 @@ export function buildRunCodeView({
     // 判断，于是「跑完没 return」也会把整份 output 报文铺出来。
     rawOutputText,
     recoveredFromTruncation: parsed?.recovered === true,
+    resultRecovered: parsed?.data.resultRecovered === true || result.recovered === true,
     resultSizeLabel: formatResultSize(result.text),
+    resultTruncatedChars,
     resultContext,
     toolGroups,
     kindCounts,

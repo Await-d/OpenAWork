@@ -24,10 +24,28 @@
  * 一个正常结果，不是解析失败。
  */
 
+import { repairTruncatedJson } from '@openAwork/shared';
+
+export { repairTruncatedJson };
+
 /** 网关 `codeRunToolOutputSchema` 的前端镜像（逐字段 optional：可能来自旧数据）。 */
 export interface RunCodeOutputLike {
   ok?: unknown;
   result?: unknown;
+  /**
+   * 结论被网关裁剪时的原始字符数（缺席 = 未裁剪）。
+   *
+   * 有它才给「查看完整结论」入口 —— 全文由网关落盘，
+   * 见 `GET /sessions/:id/sub-call-results/:toolCallId`。
+   */
+  resultTruncated?: unknown;
+  /**
+   * 出口层已把被截断的 `result` 补闭合成了合法容器（`slimRunCodeResult` 写）。
+   *
+   * 为 true 时必须提示「尾部可能缺失」——结构与正常结论一模一样，不提示就等于
+   * 让用户把残缺数据当完整结论。
+   */
+  resultRecovered?: unknown;
   logs?: unknown;
   logsTruncated?: unknown;
   calls?: unknown;
@@ -49,95 +67,16 @@ export interface ParsedRunCodeOutput {
 }
 
 /**
- * 截断修复的输入上限。
+ * 修复被截断的 JSON —— 实现在 `@openAwork/shared`（**唯一一份**）。
  *
- * 修复是一次 O(n) 扫描，本身不贵；设上限是为了不把「几百 KB 的垃圾串」也拖进
- * 渲染路径（那种体积下即便修好也没人会读，直接给原始输出更快）。
- */
-const REPAIR_MAX_CHARS = 400_000;
-
-interface JsonScan {
-  /** 未闭合的容器（栈顶在最内层）。 */
-  stack: Array<'}' | ']'>;
-  /** 「一个完整值结束」的下标（不含）；-1 表示还没出现。 */
-  lastValueEnd: number;
-}
-
-/**
- * 扫描 JSON 前缀，记录括号栈与最后一个完整值的结束位置。
+ * 这里 re-export 是为了让既有调用方与测试保持原导入路径。**不要**在本文件重新实现：
+ * 这段逻辑同时被 `shared-ui` 的文件变更卡与网关的 `/recovery` 瘦身使用，三处各写
+ * 一份必然漂移 —— 历史上前两份的能力就不同（一份在字符串中间截断时会补上收尾引号、
+ * 保住已收到的正文；另一份直接丢弃那个字段）。
  *
- * `lastValueEnd` 的更新点只有三处：逗号（截到逗号**之前**）、容器闭合（截到闭合
- * 之后）、以及顶层值结束。字符串内部一律不动——半截字符串不是安全切点。
+ * 与旧实现的差异：现在**顶层支持数组**（`[1,2,3…` 也能救回前缀），返回类型从
+ * `Record<string, unknown> | undefined` 放宽成 `unknown | null`。
  */
-function scanJsonPrefix(text: string): JsonScan {
-  const stack: Array<'}' | ']'> = [];
-  let lastValueEnd = -1;
-  let inString = false;
-  let escaped = false;
-
-  for (let index = 0; index < text.length; index += 1) {
-    const char = text[index];
-    if (inString) {
-      if (escaped) {
-        escaped = false;
-        continue;
-      }
-      if (char === '\\') {
-        escaped = true;
-        continue;
-      }
-      if (char === '"') inString = false;
-      continue;
-    }
-    if (char === '"') {
-      inString = true;
-      continue;
-    }
-    if (char === '{') {
-      stack.push('}');
-      continue;
-    }
-    if (char === '[') {
-      stack.push(']');
-      continue;
-    }
-    if (char === '}' || char === ']') {
-      if (stack.length > 0) stack.pop();
-      lastValueEnd = index + 1;
-      continue;
-    }
-    // 逗号意味着「前一个元素已经完整」：截到逗号之前，丢掉这个逗号及其后内容。
-    if (char === ',') lastValueEnd = index;
-  }
-
-  return { stack, lastValueEnd };
-}
-
-/**
- * 修复被截断的 JSON 对象。
- *
- * 只在顶层是 `{` 时尝试：`[` 开头的结论本来就少见，且数组截断后剩下的「前 N 项」
- * 往往也没有阅读价值。修不出来就返回 `undefined`，交给原始输出兜底。
- */
-export function repairTruncatedJsonObject(text: string): Record<string, unknown> | undefined {
-  const trimmed = text.trim();
-  if (trimmed.length < 2 || trimmed.length > REPAIR_MAX_CHARS) return undefined;
-  if (!trimmed.startsWith('{')) return undefined;
-
-  const { stack, lastValueEnd } = scanJsonPrefix(trimmed);
-  if (lastValueEnd <= 1 || stack.length === 0) return undefined;
-
-  // 逆序补闭合：最内层先闭合。
-  const closed = `${trimmed.slice(0, lastValueEnd)}${stack.slice().reverse().join('')}`;
-  try {
-    const parsed: unknown = JSON.parse(closed);
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : undefined;
-  } catch {
-    return undefined;
-  }
-}
 
 /**
  * 解析 `run_code` 的 output。
@@ -178,9 +117,17 @@ export function parseRunCodeOutput(output: unknown): ParsedRunCodeOutput | undef
     // 合法 JSON 但不是对象（例如 `"done"`）：当作结论本身，避免整卡降级。
     return { data: { result: parsed }, fromString: true, recovered: false, rawText: '' };
   } catch {
-    const repaired = repairTruncatedJsonObject(text);
-    if (repaired) {
-      return { data: repaired, fromString: true, recovered: true, rawText: '' };
+    // 出口层（`/recovery` 瘦身）已经会尝试修复并把合法对象放进 `result`，但**老数据**
+    // 与任何绕过出口的读取路径（直接读 `part_v2`）拿到的仍是断串 —— 这里必须再修一次。
+    // 修复只保证「结构」：切点之后的字段是物理丢失的，所以 `recovered` 必须为 true。
+    const repaired = repairTruncatedJson(text);
+    if (repaired !== null && typeof repaired === 'object' && !Array.isArray(repaired)) {
+      return {
+        data: repaired as RunCodeOutputLike,
+        fromString: true,
+        recovered: true,
+        rawText: '',
+      };
     }
     return { data: {}, fromString: true, recovered: false, rawText: text };
   }

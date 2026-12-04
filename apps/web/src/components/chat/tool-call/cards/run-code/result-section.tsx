@@ -5,6 +5,7 @@ import { UnifiedCodeDiff } from '@openAwork/shared-ui';
 import { CopyBtn } from '../../shared/copy-btn.js';
 import { ToolFailurePreview } from '../../previews/tool-failure-preview.js';
 import { RunCodeJsonResult } from './result-content.js';
+import type { FullOutputState } from './call-list.js';
 import type { RunCodeViewModel } from './view-model.js';
 
 /**
@@ -34,6 +35,8 @@ export function RunCodeResultSection({
   showFailureCard,
   pendingApproval,
   running,
+  fullResult,
+  onLoadFullResult,
 }: {
   view: RunCodeViewModel;
   failed: boolean;
@@ -43,10 +46,17 @@ export function RunCodeResultSection({
   pendingApproval?: boolean;
   /** 执行中：还没到结算时刻，「没有结论」是正常状态，不该报成事实。 */
   running: boolean;
+  /** 完整结论的加载态（`undefined` = 用户还没点过，不渲染任何额外 UI）。 */
+  fullResult?: FullOutputState;
+  /** 拉取完整结论（网关已把被裁剪的全文落盘）。 */
+  onLoadFullResult?: () => void;
 }) {
   const label = failed
     ? `结论（执行失败${view.failureKindLabel.length > 0 ? ` · ${view.failureKindLabel}` : ''}）`
     : '结论';
+  // 只有「网关裁过」且「有人能拉」时才给入口：两者缺一，按钮要么不出现、
+  // 要么点了没反应 —— 后者比没有按钮更糟。
+  const canLoadFull = view.resultTruncatedChars > 0 && onLoadFullResult !== undefined;
 
   // 解析彻底失败：只有这一种情况允许铺原始报文。
   if (view.rawOutputText.length > 0) {
@@ -96,6 +106,18 @@ export function RunCodeResultSection({
           </span>
         )}
         {view.result.kind !== 'json' && <CopyBtn text={view.result.text} title="复制结论" />}
+        {/* 被裁剪过才给入口：结论完整时按钮只会点了看到同一段文本。 */}
+        {canLoadFull && fullResult?.status !== 'ready' && (
+          <button
+            type="button"
+            className="tool-call-run-code-load-full"
+            onClick={onLoadFullResult}
+            disabled={fullResult?.status === 'loading'}
+            title="结论被裁剪，可从网关取回完整全文"
+          >
+            {fullResult?.status === 'loading' ? '加载中…' : '查看完整结论'}
+          </button>
+        )}
       </div>
       {/* 「这次执行」说明排在结论正文之前：结论本身是一串没有主语的值，先给一句
           「跑了什么、结论有哪些字段」，用户才知道下面那些数字在说什么。 */}
@@ -105,6 +127,11 @@ export function RunCodeResultSection({
       {view.recoveredFromTruncation && (
         <p className="tool-call-run-code-recovered">
           输出在落库时被体积上限截断，以下是从截断内容中还原的字段（尾部可能缺失）。
+        </p>
+      )}
+      {view.resultRecovered && (
+        <p className="tool-call-run-code-recovered">
+          结论超过长度上限，尾部的字段没能保留；下面是按最后一个完整值还原出来的部分。
         </p>
       )}
       {showFailureCard ? (
@@ -135,6 +162,32 @@ export function RunCodeResultSection({
         </div>
       ) : (
         <pre className="tool-call-run-code-pre">{view.result.text}</pre>
+      )}
+      {/*
+       * 完整结论追加在正文**之后**，不替换正文。
+       *
+       * 正文是「模型当时看到的那份」——它已经按形态渲染成 markdown / diff / 键值树，
+       * 而落盘的全文是原始序列化串（未美化）。替换会把渲染质量拉回去，并存两份又
+       * 浪费版面；追加则同时保留「模型依据什么下结论」与「完整数据长什么样」。
+       */}
+      {canLoadFull && fullResult?.status === 'missing' && (
+        <p className="tool-call-run-code-result-empty">
+          完整结论已过保留期（7 天）或未落盘，只能看到上面这段头部。
+        </p>
+      )}
+      {canLoadFull && fullResult?.status === 'error' && (
+        <p className="tool-call-run-code-result-empty">
+          完整结论拉取失败，可点「查看完整结论」重试。
+        </p>
+      )}
+      {canLoadFull && fullResult?.status === 'ready' && (
+        <div className="tool-call-run-code-full-result">
+          <div className="tool-call-run-code-result-label">
+            <span>完整结论（{view.resultTruncatedChars} 字符）</span>
+            <CopyBtn text={fullResult.text} title="复制完整结论" />
+          </div>
+          <pre className="tool-call-run-code-pre">{fullResult.text}</pre>
+        </div>
       )}
     </section>
   );

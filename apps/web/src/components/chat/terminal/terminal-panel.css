@@ -379,31 +379,65 @@
 }
 
 /*
- * 固定终端（📌 语义）：
- *  - 图标用强调色（accent），与「状态点 = warning」「产出脉冲 = 活跃」区分开；
- *  - tab 本身加一条 1px 强调色内描边 + 极淡底色，让「置顶」在动过排序之后仍然一眼可辨——
- *    只靠图标时，用户扫过一排 tab 很容易漏掉那个小标记。
- * 视觉只做「更靠前、更稳」，不抢激活态（data-active 的强调边框优先级更高，见上方规则）。
+ * 固定终端（📌 语义）：三重信号叠加，缺一都容易被读成「没生效」。
+ *  - accent 徽章块（主信号）：图标 + 底色 + 描边成一个独立小标记块；
+ *  - tab 淡 accent 底色 + 不透明 accent 内描边（辅助，让整块区域与邻居分开）；
+ *  - 与「状态点 = warning」「产出脉冲 = 活跃」区分开。
+ *
+ * 为什么底色不能当主信号：这套主题里背景色阶本身非常窄 —— tab 条底色是
+ * `--bg-raised`（深色 #0a0c1f / 浅色 #ffffff），13% 的 accent 混上去只有
+ * **1.21:1（深色）/ 1.45:1（浅色）**，远低于非文本状态指示建议的 3:1。
+ * 首版正是这么做的（13% 底 + 42% 描边），用户反馈「固定了跟没固定一样」。
+ * 而 `var(--accent)` 不透明色对同一底色是 **7.71:1（深色）/ 4.06:1（浅色）**，
+ * 所以主信号必须落在描边 / 图标上，且**不能**再用 color-mix 削透明度。
+ *
+ * 为什么是徽章块而不是裸图标：13px 裸图标在 22px 高的深色 tab 里仍会被读成
+ * 「一个没意义的小点」（第二版反馈）。套一层底色 + 描边后它是一个**形状**，
+ * 扫视时先看到块、再看到块里是什么。
  */
 .terminal-tab__pin {
+  /* 徽章块几何：图标 15px（SVG 自身 width/height）+ 1px 描边 = 17px 方块。
+     不再加 padding：tab 只有 22px 高，17px 已占去 77%，再加就顶到上下边缘。
+
+     `box-sizing: content-box` 必须**显式写**：index.css 有全局
+     `*, *::before, *::after { box-sizing: border-box }`，沿用它会把这 15px 当成
+     含边框的总尺寸 —— 内容区只剩 13px，图标被悄悄缩小 2px，正好抵消掉这次「放大」。 */
   flex: 0 0 auto;
+  box-sizing: content-box;
+  border: 1px solid color-mix(in srgb, var(--accent) 50%, transparent);
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
   color: var(--accent);
-  opacity: 0.9;
 }
 
 .terminal-tab[data-pinned='true'] {
-  /* 必须用 outline 而不是 box-shadow：`data-source='user'` 已经占用了 box-shadow
-     画左侧归属竖条，两者共用同一属性时后写的规则会把前者整条覆盖掉
-     （表现为「固定过的用户终端丢了归属标识」）。outline 不占布局、与 box-shadow
-     互不干扰，-1px 偏移让它贴着边框内侧走。 */
-  outline: 1px solid color-mix(in srgb, var(--accent) 42%, transparent);
+  /* 底色 + outline 是两层互不干扰的信号。
+     - 底色不能用 box-shadow 画：`data-source='user'` 已经占用了 box-shadow 画左侧
+       归属竖条，共用同一属性时后写的规则会把前者整条覆盖掉（表现为「固定过的用户
+       终端丢了归属标识」）；
+     - outline 不占布局，`-1px` 偏移让它贴着边框内侧走，22px 的 tab 不会因此变高。 */
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+  outline: 1px solid var(--accent);
   outline-offset: -1px;
 }
 
-/* 激活 tab 已有顶部 2px accent 规则线，再套一圈描边会让它比别的 tab 大一圈；
-   固定语义已由图标 + 置顶表达，这里让位给激活态。 */
-.terminal-tab[data-pinned='true'][data-active='true'] {
-  outline: none;
+.terminal-tab[data-pinned='true']:hover {
+  background: color-mix(in srgb, var(--accent) 30%, transparent);
+}
+
+/* 激活态：背景从 `--bg-overlay` 换成「accent 26% 混进 --bg-overlay」——
+   既保住激活态「比 tab 条抬一级」的层级，又让固定的色相继续存在。
+
+   26% 不是随手取的：非激活固定是「22% accent 混进 --bg-raised（#0a0c1f）」≈ #262c50，
+   而 `--bg-overlay`（#11142a）本身只比 tab 条亮一点点；沿用 12% 会得到 #202444，
+   **比非激活固定还暗**，于是「正在看的那个固定 tab」成了整条里最不显眼的固定项。
+   26% 得出 ≈ #313860，稳定压过非激活固定，层级方向正确。
+
+   旧实现这里写的是 `outline: none`，于是「刚固定的那个 tab」恰好是唯一看不出固定的
+   那个（它通常正是激活态），等于把唯一的视觉反馈也一起关掉了。 */
+.terminal-tab[data-pinned='true'][data-active='true'],
+.terminal-tab[data-pinned='true'][data-active='true']:hover {
+  background: color-mix(in srgb, var(--accent) 26%, var(--bg-overlay));
 }
 
 /* ── 归属标识：用户自己开的终端 ──
@@ -448,6 +482,12 @@
 
 .terminal-tab__label {
   display: block;
+  /* `flex: 1 1 auto` + `min-width: 0` 不是可有可无的：固定徽章块占掉 17px 后，
+     「徽章 + 状态点 + label(160) + 关闭(16)」在 200px 的 tab 里放不下，label 若
+     不可收缩就会把关闭按钮顶出去（它是最后一个 flex item，会溢出到相邻 tab 上）。
+     `max-width` 仍然是 160px 的上限，这里只是补上「空间不足时可以变小」。 */
+  flex: 1 1 auto;
+  min-width: 0;
   max-width: 160px;
   padding: 0;
   border: none;

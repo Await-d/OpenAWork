@@ -21,6 +21,12 @@
   padding: 0;
   background: transparent;
   min-width: 0;
+  /* 最后一道横向兜底：卡片被塞进 375px 手机屏 / 被右栏挤压的消息列 / 与终端并排的
+     半宽布局时，任何一处新增元素忘了 min-width: 0 都会把整张卡撑出消息列。
+     用 `clip` 而不是 `hidden`：clip 不创建滚动容器，行号列的 `position: sticky`
+     仍相对 `.tool-call-run-code-code-body` 定位；hidden 会抢走那个滚动祖先。 */
+  max-width: 100%;
+  overflow-x: clip;
 }
 
 /* ── 标题行：可点击折叠整张卡片 ── */
@@ -38,6 +44,8 @@
   text-align: left;
   cursor: pointer;
   min-width: 0;
+  /* 兜底：即便将来某个子项又变成不可收缩，也只裁在标题行内，不会顶穿卡片。 */
+  overflow: hidden;
 }
 
 .tool-call-run-code-header:hover {
@@ -50,15 +58,25 @@
   box-shadow: 0 0 0 4px var(--accent-subtle);
 }
 
+/* 标题行三个「短文本」子项（name / meta / elapsed）原先都是 `flex: 0 0 auto`：
+   不可收缩、无 max-width。它们加起来约 200px，在 280px 容器里就会把 header 顶出去
+   ——而 header 没有 overflow，溢出会一路传到卡片。改为可收缩 + 单行省略。 */
 .tool-call-run-code-name {
   font-weight: 700;
   color: var(--fg-strong);
   letter-spacing: 0.02em;
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .tool-call-run-code-meta {
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
   font-size: 10.5px;
   color: var(--fg-muted);
   font-variant-numeric: tabular-nums;
@@ -82,7 +100,12 @@
   font-size: 10.5px;
   color: var(--fg-subtle);
   font-variant-numeric: tabular-nums;
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .tool-call-run-code-chevron {
@@ -185,6 +208,9 @@
   max-height: 320px;
   overflow: auto;
   min-width: 0;
+  /* 与 `-pre` / `-json-body` 同口径：只给 overflow:auto 而缺 max-width 时，
+     一旦父级是 `align-items: stretch` 之外的布局，内容仍会把自身撑宽。 */
+  max-width: 100%;
 }
 
 /* ── 结构化 JSON 结论 ── */
@@ -199,7 +225,9 @@
 .tool-call-run-code-json-toolbar {
   display: flex;
   align-items: center;
-  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+  gap: 4px 8px;
   font-size: 10px;
   color: var(--fg-subtle);
 }
@@ -365,7 +393,9 @@
 .tool-call-run-code-code-head {
   display: flex;
   align-items: center;
-  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+  gap: 4px 8px;
   font-size: 10px;
   color: var(--fg-subtle);
 }
@@ -509,7 +539,10 @@
 
 .tool-call-run-code-timeline-meta {
   display: flex;
-  gap: 12px;
+  /* 三项（调用数 / 总计 / 最慢一项）并排且原先不可换行，窄容器里会顶宽卡片。 */
+  flex-wrap: wrap;
+  min-width: 0;
+  gap: 4px 12px;
   font-size: 10px;
   color: var(--fg-subtle);
   font-variant-numeric: tabular-nums;
@@ -810,6 +843,45 @@
   color: var(--fg-muted);
   font-size: 10.5px;
   line-height: 1.5;
+}
+
+/* 「查看完整结论」：标题行里的次级动作，与体量标签并排，不抢「复制」的位置。 */
+.tool-call-run-code-load-full {
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: transparent;
+  color: var(--fg-muted);
+  font-family: inherit;
+  font-size: 10px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.tool-call-run-code-load-full:hover:not(:disabled) {
+  background: var(--bg-overlay);
+  color: var(--fg-default);
+}
+
+.tool-call-run-code-load-full:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 4px var(--accent-subtle);
+}
+
+.tool-call-run-code-load-full:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+/* 完整结论区块：与正文之间留一道虚线分隔，避免被读成「同一段内容重复了两遍」。 */
+.tool-call-run-code-full-result {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border-subtle);
 }
 
 /* ── 指标条：值在上、键在下（先看「12」再看「total」更接近扫视顺序） ── */
@@ -1237,9 +1309,15 @@
 
 .tool-call-run-code-field {
   display: grid;
-  /* 键列限宽 + 值列吃掉剩余：键名长度差异很大（ok / before），固定比例会让短键
-     留一大片空白、长键挤扁值列。 */
-  grid-template-columns: minmax(56px, max-content) minmax(0, 1fr);
+  /* 键列上限是 **45%** 而不是 `max-content`。
+     `max-content` 按「键名不换行」的固有宽度算：PTC 的结论键名由模型自己起，
+     `affected_files_after_normalization` 这类 30–40 字符的键在 11px 字体下约
+     200–260px，足够把轨道撑到容器之外 —— 而 grid 轨道溢出会直接把卡片撑宽，
+     表现就是消息列出现横向滚动条。
+     给百分比上限后，超长键名落到 `.tool-call-run-code-field-key` 的
+     `overflow-wrap: anywhere` 上正常断行（那条规则原本因为没有宽度约束而不生效）。
+     下限 56px 保证 `ok` / `id` 这类短键不会被压成一条缝。 */
+  grid-template-columns: minmax(56px, 45%) minmax(0, 1fr);
   gap: 8px;
   align-items: baseline;
   min-width: 0;
@@ -1326,4 +1404,11 @@
   /* 展开后仍要限高：before / after 是整份文件，铺开能到几百行。 */
   max-height: 320px;
   overflow: auto;
+}
+
+/* 容器字段（数组）的值是「数组 · N 项」，属于结构性说明而不是内容本身：
+   降一档颜色，避免它看起来和 `path` 这类真值同等重要。 */
+.tool-call-run-code-field[data-field-kind='grouped'] .tool-call-run-code-field-value {
+  color: var(--fg-muted);
+  font-variant-numeric: tabular-nums;
 }

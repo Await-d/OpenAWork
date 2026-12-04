@@ -60,6 +60,14 @@ async function loadSubCallFullOutput(input: {
   return record === null ? { status: 'missing' } : { status: 'ready', text: record.text };
 }
 
+/**
+ * 批量拉取一次最多多少条。
+ *
+ * 与网关 `routes/sub-call-output.ts` 的 `MAX_BATCH_INDEXES` 同口径。超出的部分
+ * **不报错**，留给下一次点击：分页一次只放 40 行，只有「显示全部」之后才会越过。
+ */
+const MAX_BATCH_SUB_CALLS = 50;
+
 export function RunCodeToolCallCard({
   approvalActions,
   kind,
@@ -87,6 +95,13 @@ export function RunCodeToolCallCard({
   const gatewayUrl = useAuthStore((state) => state.gatewayUrl);
   const token = useAuthStore((state) => state.accessToken);
   const [fullOutputs, setFullOutputs] = useState<Record<number, FullOutputState>>({});
+  const [budgetExhausted, setBudgetExhausted] = useState(false);
+  /**
+   * 完整结论的加载态。`undefined` = 用户还没点过（不请求、也不渲染额外 UI）。
+   *
+   * 与 `fullOutputs` 分开存：结论只有一份，入口在结论区而不是详情列表里。
+   */
+  const [fullResult, setFullResult] = useState<FullOutputState | undefined>(undefined);
 
   const loadFullOutput = (row: RunCodeCallRow) => {
     // 三者缺一不可：没有会话 id 就只能发一个注定 404 的请求，
@@ -97,6 +112,80 @@ export function RunCodeToolCallCard({
     void loadSubCallFullOutput({ gatewayUrl, token, sessionId, toolCallId, index })
       .then((next) => setFullOutputs((previous) => ({ ...previous, [index]: next })))
       .catch(() => setFullOutputs((previous) => ({ ...previous, [index]: { status: 'error' } })));
+  };
+
+  /**
+   * 批量拉取这些行的全文（一次往返）。
+   *
+   * 这是「展开详情后要看全文得点 40 次」的直接对症。单条入口仍然保留：批量有
+   * 50 条 / 2 MiB 双上限，超出的部分只能逐条拉，而单条路径没有总预算。
+   */
+  const loadVisibleOutputs = (rows: readonly RunCodeCallRow[]) => {
+    if (!sessionId || !toolCallId || !token) return;
+    const indexes = rows
+      .map((row) => row.index)
+      .filter((index) => fullOutputs[index] === undefined);
+    if (indexes.length === 0) return;
+
+    const batch = indexes.slice(0, MAX_BATCH_SUB_CALLS);
+    setFullOutputs((previous) => {
+      const next = { ...previous };
+      for (const index of batch) next[index] = { status: 'loading' };
+      return next;
+    });
+
+    void createSubCallOutputClient(gatewayUrl)
+      .readMany(token, { sessionId, toolCallId, indexes: batch })
+      .then((result) => {
+        setFullOutputs((previous) => {
+          const next = { ...previous };
+          for (const entry of result.entries) {
+            next[entry.index] =
+              entry.record === null
+                ? { status: 'missing' }
+                : { status: 'ready', text: entry.record.text };
+          }
+          // 撞上网关字节预算：剩下那些不能一直停在「加载中…」，标成 error
+          // 让用户能逐条重试（单条路径没有总预算）。
+          if (result.budgetExhausted) {
+            const returned = new Set(result.entries.map((entry) => entry.index));
+            for (const index of batch) {
+              if (!returned.has(index)) next[index] = { status: 'error' };
+            }
+          }
+          return next;
+        });
+        setBudgetExhausted(result.budgetExhausted);
+      })
+      .catch(() => {
+        // 整包失败：全部退回可重试态，而不是让它们停在加载中。
+        setFullOutputs((previous) => {
+          const next = { ...previous };
+          for (const index of batch) next[index] = { status: 'error' };
+          return next;
+        });
+      });
+  };
+
+  /**
+   * 拉取被 `CODE_RUN_RESULT_MAX_CHARS` 裁掉的**完整结论**。
+   *
+   * 网关只在结论超限时落盘（未超限时结论已原样在 output 里），所以 404 是正常状态：
+   * 标成 `missing` 并提示「已过保留期」，而不是当错误反复重试。
+   */
+  const loadFullResult = () => {
+    if (!sessionId || !toolCallId || !token) return;
+    setFullResult({ status: 'loading' });
+    void createSubCallOutputClient(gatewayUrl)
+      .readResult(token, { sessionId, toolCallId })
+      .then((record) => {
+        setFullResult(
+          record === null ? { status: 'missing' } : { status: 'ready', text: record.text },
+        );
+      })
+      .catch(() => {
+        setFullResult({ status: 'error' });
+      });
   };
 
   const resolvedVisualState = resolveToolVisualStatus({
@@ -152,6 +241,8 @@ export function RunCodeToolCallCard({
       callsTruncated={view.callsTruncated}
       fullOutputs={fullOutputs}
       onLoadFullOutput={loadFullOutput}
+      onLoadVisibleOutputs={loadVisibleOutputs}
+      budgetExhausted={budgetExhausted}
     />
   );
 
@@ -223,6 +314,8 @@ export function RunCodeToolCallCard({
             showFailureCard={showFailureCard}
             pendingApproval={view.pendingApproval}
             running={visualState === 'running'}
+            fullResult={fullResult}
+            onLoadFullResult={loadFullResult}
           />
 
           {/* 等待批准：常驻且与「失败」互斥。子调用撞审批时网关返回 `ok: false`，

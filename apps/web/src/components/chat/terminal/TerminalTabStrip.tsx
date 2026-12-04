@@ -22,7 +22,7 @@ import {
   isUserTerminal,
 } from '../../conversation-runtime/terminals/terminal-ownership.js';
 import { useHorizontalWheelScroll } from '../../../hooks/use-horizontal-wheel-scroll.js';
-import { CloseIcon } from './TerminalIcons.js';
+import { CloseIcon, PinIcon } from './TerminalIcons.js';
 
 /**
  * tab 显示标签的优先级：用户自定义名 > agent 描述 > 窗口标题 > 命令前三个词 > `终端 N`。
@@ -73,6 +73,26 @@ const CLOSED_TAB_STATUSES: ReadonlySet<string> = new Set([
   'spawn_error',
   'stale',
 ]);
+
+/**
+ * tab 的可访问名：把「已固定 / 已结束 / 我的终端」拼成括号后缀。
+ *
+ * 三者可以**并存**（固定的、用户自己的、已结束的终端），所以不能写成互斥的三元 ——
+ * 旧实现只有 `isClosed ? … : isUser ? … : undefined`，同时成立时只剩前者，
+ * 读屏用户会丢掉「这是我固定的那个」这条信息。
+ * 全为假时返回 `undefined`：普通 agent tab 不需要一个等于 label 的冗余名字。
+ */
+export function buildTabAriaLabel(
+  label: string,
+  state: { pinned: boolean; closed: boolean; user: boolean },
+): string | undefined {
+  const tags = [
+    state.pinned ? '已固定' : null,
+    state.closed ? '已结束，可重启' : null,
+    state.user ? '我的终端' : null,
+  ].filter((tag): tag is string => tag !== null);
+  return tags.length > 0 ? `${label}（${tags.join('，')}）` : undefined;
+}
 
 /**
  * T-12 tab 拖拽绑定（由 `TerminalPane` 注入）。
@@ -247,36 +267,31 @@ export function TerminalTabStrip({
               }
             >
               {/*
-                固定标识（📌 的极简矢量形态：圆环 + 斜柄）。
+                固定标识（accent 徽章块：底色 + 描边 + 实心图钉，形态与路径见
+                `TerminalIcons.PinIcon`）。
+
                 为什么不用 emoji：跨平台字形差异大、且会带颜色与行高抖动；
-                这里按设计 token 用 `currentColor` + 强调色，与其他装饰元素同一套规则。
-                语义只在视觉层（`aria-hidden`）：「已固定」的信息由菜单项文案与
-                `data-pinned` 承载，不给 tab 增加读屏噪音（label 已有一层 aria-label）。
+                这里用 `currentColor`，颜色交给 CSS 的 accent 变量。
+
+                形态与尺寸都是被用户反馈推着改的：首版 11px `fill="none"` 细描边，
+                第二版 12px「圆 + 斜线」（在 22px 高的深色 tab 里像一颗气球），
+                第三版 13px 实心图钉裸图标 —— 三版都被读成「固定了跟没固定一样」。
+                现在改成**徽章块**：15px 图标 + 1px 描边 + 14% accent 底，合计 17px。
+                裸图标只提供「一个点」，徽章块提供一个**形状** —— 扫视一排 tab 时
+                先看到块、再看到块里是什么，这才是一眼可辨。
+
+                尺寸上限由 tab 高度决定：22px 的 tab 里 17px 已占去 77%，再大就顶到
+                上下边缘（CSS 侧不再加 padding 也是同一原因）。
+
+                语义只在视觉层（`aria-hidden`）：状态已进 label 的 aria-label（见
+                `buildTabAriaLabel`）与 `data-pinned`，不给 tab 叠一层重复的读屏噪音。
               */}
               {term.pinned === true ? (
-                <svg
+                <PinIcon
+                  size={15}
                   className="terminal-tab__pin"
-                  data-testid={`terminal-tab-pin-${term.terminalId}`}
-                  aria-hidden="true"
-                  viewBox="0 0 16 16"
-                  width="11"
-                  height="11"
-                >
-                  <circle
-                    cx="10.4"
-                    cy="5.6"
-                    r="3.4"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="1.7"
-                  />
-                  <path
-                    d="M7.9 8.1 2.9 13.1"
-                    stroke="currentColor"
-                    strokeWidth="1.7"
-                    strokeLinecap="round"
-                  />
-                </svg>
+                  testId={`terminal-tab-pin-${term.terminalId}`}
+                />
               ) : null}
               {isClosed ? (
                 <span
@@ -314,14 +329,14 @@ export function TerminalTabStrip({
                   type="button"
                   className="terminal-tab__label"
                   aria-current={isActive ? 'true' : undefined}
-                  aria-label={
-                    isClosed
-                      ? `${label}（已结束，可重启）`
-                      : isUser
-                        ? `${label}（我的终端）`
-                        : undefined
-                  }
-                  title={`${isUser ? '我的终端 · ' : ''}${term.command} · ${term.cwd}\n${
+                  aria-label={buildTabAriaLabel(label, {
+                    pinned: term.pinned === true,
+                    closed: isClosed,
+                    user: isUser,
+                  })}
+                  title={`${term.pinned === true ? '已固定（不会被「关闭其他 / 关闭全部」关掉）· ' : ''}${
+                    isUser ? '我的终端 · ' : ''
+                  }${term.command} · ${term.cwd}\n${
                     isClosed ? '已结束（可重启）· ' : ''
                   }双击重命名 · 拖拽可移动 / 拆分`}
                 >

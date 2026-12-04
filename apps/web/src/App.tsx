@@ -69,6 +69,7 @@ import OnboardingModal from './components/onboarding/OnboardingModal.js';
 import PageTransitionLoader from './components/common/feedback/PageTransitionLoader.js';
 import { ToastContainer } from './components/common/feedback/ToastNotification.js';
 import UpdateBanner from './components/common/feedback/UpdateBanner.js';
+import { PluginOverlayHost } from './components/plugins/PluginOverlayHost.js';
 import { usePrefersReducedMotion } from './hooks/ui/usePrefersReducedMotion.js';
 import { PRELOADABLE_ROUTE_MODULES } from './routes/preloadable-route-modules.js';
 import { IslandReporter } from './island/island-reporter.js';
@@ -832,6 +833,8 @@ export default function App() {
     <FileIconThemeProvider theme={effectiveFileIconTheme} mode={theme}>
       <CloseConfirmDialog />
       <AppDialogHost />
+      {/* 插件声明的界面挂件（声明式，不执行插件前端代码）。 */}
+      <PluginOverlayHost />
       <AboutDialog />
       {showOnboarding && (
         <OnboardingModal

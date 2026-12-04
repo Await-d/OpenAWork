@@ -398,6 +398,7 @@ export function ChatComposerEvaluate({
         <button
           type="button"
           onClick={() => onApplyPatch(patchPreview.text)}
+          data-optimize-action="apply"
           style={{
             border: '1px solid color-mix(in oklch, var(--accent) 45%, var(--border-subtle))',
             borderRadius: 8,

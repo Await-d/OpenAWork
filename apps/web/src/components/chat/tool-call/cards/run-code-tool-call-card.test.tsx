@@ -23,10 +23,18 @@ vi.mock('../shared/tool-approval-actions.js', () => ({
   ToolApprovalActions: () => null,
 }));
 
-const { readMock } = vi.hoisted(() => ({ readMock: vi.fn() }));
+const { readMock, readManyMock, readResultMock } = vi.hoisted(() => ({
+  readMock: vi.fn(),
+  readManyMock: vi.fn(),
+  readResultMock: vi.fn(),
+}));
 
 vi.mock('@openAwork/web-client', () => ({
-  createSubCallOutputClient: () => ({ read: readMock }),
+  createSubCallOutputClient: () => ({
+    read: readMock,
+    readMany: readManyMock,
+    readResult: readResultMock,
+  }),
 }));
 
 describe('RunCodeToolCallCard', () => {
@@ -655,5 +663,86 @@ describe('RunCodeToolCallCard 失败说明', () => {
       />,
     );
     expect(container.querySelector('.tool-call-run-code-failure')).toBeNull();
+  });
+});
+
+/**
+ * 完整结论入口。
+ *
+ * 结论超过 `CODE_RUN_RESULT_MAX_CHARS`（20 000 字符）时网关把它裁成「头部 + 提示」
+ * 并把全文落盘。这里锁三件事：**只有裁过才给入口**（结论完整时按钮只会点了看到
+ * 同一段文本）、点击后把落盘全文展示出来、没有全文时提示已过保留期而不是报错。
+ */
+describe('RunCodeToolCallCard 完整结论', () => {
+  beforeEach(() => {
+    useAuthStore.setState({ accessToken: 'test-token', gatewayUrl: 'http://gateway' });
+  });
+
+  afterEach(() => {
+    cleanup();
+    readResultMock.mockReset();
+  });
+
+  const truncatedOutput = {
+    ok: true,
+    result: '{"rows":[1,2,3…（结论已截断，共 30000 字符）',
+    // 关键信号：非 0 才说明网关裁过，且已把全文落盘。
+    resultTruncated: 30_000,
+    logs: [],
+    calls: [],
+    totalCalls: 0,
+    degradedCalls: 0,
+  };
+
+  const renderCard = (output: Record<string, unknown> = truncatedOutput) =>
+    render(
+      <RunCodeToolCallCard
+        input={{ code: 'return 1;' }}
+        output={output}
+        status="completed"
+        sessionId="session-1"
+        toolCallId="call-1"
+      />,
+    );
+
+  it('结论被裁剪时给入口，点击后展示落盘全文', async () => {
+    readResultMock.mockResolvedValue({ kind: 'json', text: '{"rows":[1,2,3]}' });
+    renderCard();
+
+    fireEvent.click(screen.getByRole('button', { name: '查看完整结论' }));
+
+    expect(await screen.findByText(/完整结论（30000 字符）/)).toBeTruthy();
+    expect(screen.getByText('{"rows":[1,2,3]}')).toBeTruthy();
+    // 请求必须带会话与父调用 id：落盘键以它们为准，传错就拉到别人的文件。
+    expect(readResultMock.mock.calls[0]?.[1]).toMatchObject({
+      sessionId: 'session-1',
+      toolCallId: 'call-1',
+    });
+  });
+
+  it('结论完整时不给入口（点了只会看到同一段文本）', () => {
+    renderCard({ ...truncatedOutput, resultTruncated: undefined, result: '{"rows":[1]}' });
+
+    expect(screen.queryByRole('button', { name: '查看完整结论' })).toBeNull();
+  });
+
+  it('没有落盘时提示已过保留期，而不是报错', async () => {
+    readResultMock.mockResolvedValue(null);
+    renderCard();
+
+    fireEvent.click(screen.getByRole('button', { name: '查看完整结论' }));
+
+    expect(await screen.findByText(/已过保留期/)).toBeTruthy();
+  });
+
+  it('拉取失败时提示可重试，且按钮回到可点状态', async () => {
+    readResultMock.mockRejectedValue(new Error('boom'));
+    renderCard();
+
+    fireEvent.click(screen.getByRole('button', { name: '查看完整结论' }));
+
+    expect(await screen.findByText(/拉取失败/)).toBeTruthy();
+    // 失败后必须还能再点 —— 否则用户唯一的出路是刷新页面。
+    expect(screen.getByRole('button', { name: '查看完整结论' })).toBeTruthy();
   });
 });

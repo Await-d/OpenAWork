@@ -146,6 +146,12 @@ export function buildResultFieldShape(value: unknown): RunCodeResultField[] | nu
     ([, item]) => item !== null && typeof item === 'object' && !Array.isArray(item),
   );
   if (hasNestedObject) return null;
+  // **数组也不能占多数**。`{ a: 1, b: [1], c: [2], d: [3] }` 是 1 标量 + 3 数组，
+  // 进 fields 会渲染成三行「数组 · 1 项」——比键值树更差：数组内容全藏起来，
+  // 只剩计数。fields 的价值在于「标量一眼可读」，一旦容器占多数，这份结论的
+  // 主体就成了那些容器，应该交回键值树让用户展开来看。
+  const arrayCount = entries.filter(([, item]) => Array.isArray(item)).length;
+  if (arrayCount > entries.length - arrayCount) return null;
   // 纯容器对象（0 个标量）同样交回键值树：每行都只是「数组 · N 项」，没有可读的值。
   if (!entries.some(([, item]) => item === null || typeof item !== 'object')) return null;
 

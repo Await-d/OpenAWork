@@ -178,45 +178,14 @@ export function ChatComposerOptimize({
             background: 'var(--bg-overlay)',
             overflow: 'hidden',
             flexShrink: 0,
-            // 夹在消息区与输入框之间：再高就会把消息区挤没。
-            maxHeight: 'min(62vh, 560px)',
+            // 高度上限由 `.composer-optimize-popover`（index.css）承载，不写内联：
+            // 内联样式重复声明同一属性只保留最后一条，无法做 `vh` → `dvh` 的兜底。
             display: 'flex',
             flexDirection: 'column',
             minHeight: 0,
           }}
         >
           <PanelHeader candidateCount={candidates.length} onClose={onClose} />
-
-          {optimizeResult.originalPrompt.trim().length > 0 && (
-            <OriginalPromptBar
-              text={optimizeResult.originalPrompt}
-              expanded={originalExpanded}
-              onToggle={() =>
-                setOriginalExpandedFor(originalExpanded ? null : optimizeResult.requestId)
-              }
-            />
-          )}
-
-          {optimizeResult.rationale.trim().length > 0 && (
-            <div
-              style={{
-                padding: '5px 10px',
-                fontSize: 10,
-                color: 'var(--fg-muted)',
-                lineHeight: 1.5,
-                borderBottom: '1px solid var(--border-subtle)',
-                // 理由最多两行：它是背景说明，不该抢候选正文的位置。
-                display: '-webkit-box',
-                overflow: 'hidden',
-                WebkitBoxOrient: 'vertical',
-                WebkitLineClamp: 2,
-                flexShrink: 0,
-              }}
-              title={optimizeResult.rationale}
-            >
-              {optimizeResult.rationale}
-            </div>
-          )}
 
           {/* 评估结果接管正文后，必须留一条显式回去的路：
               切候选虽然也会退出评估，但用户可能只是想看回候选正文、并不想换候选。 */}
@@ -297,6 +266,43 @@ export function ChatComposerOptimize({
                   padding: '8px 10px',
                 }}
               >
+                {/* 原文对照与优化理由**放在滚动区内**，不作为固定 chrome。
+                    它们的高度是「内容相关」的：原文展开后约 146px、理由两行约 40px，
+                    与 header / tabs / footer 叠加可达 298px —— 而横屏 390px 高时面板
+                    上限只有 62dvh ≈ 242px。固定 chrome 全是 `flexShrink: 0`（不可收缩），
+                    超出部分会被面板的 `overflow: hidden` 从**尾部**裁掉，尾部正是
+                    「评估此候选 / 使用此候选」两个按钮 —— 用户点不到。
+                    移进滚动区后固定 chrome 降到约 112px，任何视口都容纳得下。 */}
+                {optimizeResult.originalPrompt.trim().length > 0 && (
+                  <OriginalPromptBar
+                    text={optimizeResult.originalPrompt}
+                    expanded={originalExpanded}
+                    onToggle={() =>
+                      setOriginalExpandedFor(originalExpanded ? null : optimizeResult.requestId)
+                    }
+                  />
+                )}
+
+                {optimizeResult.rationale.trim().length > 0 && (
+                  <div
+                    style={{
+                      padding: '5px 0 6px',
+                      fontSize: 10,
+                      color: 'var(--fg-muted)',
+                      lineHeight: 1.5,
+                      borderBottom: '1px solid var(--border-subtle)',
+                      // 理由最多两行：它是背景说明，不该抢候选正文的位置。
+                      display: '-webkit-box',
+                      overflow: 'hidden',
+                      WebkitBoxOrient: 'vertical',
+                      WebkitLineClamp: 2,
+                    }}
+                    title={optimizeResult.rationale}
+                  >
+                    {optimizeResult.rationale}
+                  </div>
+                )}
+
                 <PromptSectionList sections={activeSections} />
               </div>
               {evaluatePanel}
@@ -362,6 +368,9 @@ function PanelHeader({ candidateCount, onClose }: { candidateCount: number; onCl
       <button
         type="button"
         onClick={onClose}
+        // 图标按钮必须显式给 accessible name：只有 title 时屏幕阅读器读到的是
+        // 字形本身（「✕」），测试的 getByRole('button', { name: '关闭' }) 也找不到。
+        aria-label="关闭"
         style={{
           border: 'none',
           background: 'transparent',
@@ -606,14 +615,26 @@ function CandidateFooter({
           ))}
         </div>
       )}
-      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+      {/* 窄屏兜底：320px 宽下「N 字」+「评估此候选」+「使用此候选」会挤成一行溢出，
+          flex 默认不换行 → 右侧按钮被推出可视区。允许换行后按钮整体落到下一行，
+          始终完整可见。按钮自身 flexShrink: 0，不会被压成图标。 */}
+      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
         <span style={{ fontSize: 9.5, color: 'var(--fg-subtle)' }}>{charCount} 字</span>
-        <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 6 }}>
+        <div
+          style={{
+            marginLeft: 'auto',
+            display: 'flex',
+            alignItems: 'center',
+            gap: 6,
+            flexWrap: 'wrap',
+          }}
+        >
           {onEvaluate && (
             <button
               type="button"
               onClick={onEvaluate}
               disabled={evaluating}
+              data-optimize-action="evaluate"
               style={{
                 border: '1px solid var(--border-subtle)',
                 borderRadius: 6,

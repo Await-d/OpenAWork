@@ -52,12 +52,23 @@ export function RunCodeCallList({
   callsTruncated,
   fullOutputs,
   onLoadFullOutput,
+  onLoadVisibleOutputs,
+  budgetExhausted = false,
 }: {
   calls: readonly RunCodeCallRow[];
   /** 明细被封顶省略的条数（网关 `callsTruncated`）。 */
   callsTruncated: number;
   fullOutputs: Record<number, FullOutputState>;
   onLoadFullOutput: (row: RunCodeCallRow) => void;
+  /**
+   * 批量加载这些行的全文（一次往返）。
+   *
+   * 与 `onLoadFullOutput` 并存而不是替换：批量有 50 条 / 2 MiB 的双上限，超出时
+   * 仍然只能逐条点。两条路径共用同一份 `fullOutputs` 状态。
+   */
+  onLoadVisibleOutputs: (rows: readonly RunCodeCallRow[]) => void;
+  /** 上一次批量加载撞上网关字节预算：剩余项需要逐条加载。 */
+  budgetExhausted?: boolean;
 }) {
   const [filter, setFilter] = useState<RunCodeCallFilter>(DEFAULT_RUN_CODE_CALL_FILTER);
   const [showAll, setShowAll] = useState(false);
@@ -70,6 +81,8 @@ export function RunCodeCallList({
   const shown = showAll ? visible : visible.slice(0, DEFAULT_VISIBLE_CALLS);
   const hidden = visible.length - shown.length;
   const filtered = filter.tool !== null || filter.onlyErrors;
+  /** 当前可见行里还没拉过全文的条数；为 0 时批量入口没有意义。 */
+  const loadableCount = shown.filter((row) => fullOutputs[row.index] === undefined).length;
 
   const updateFilter = (next: RunCodeCallFilter) => {
     setFilter(next);
@@ -139,6 +152,25 @@ export function RunCodeCallList({
             </button>
           )}
         </div>
+      )}
+
+      {loadableCount > 0 && (
+        <div className="tool-call-run-code-call-filters" role="group" aria-label="批量加载全文">
+          <button
+            type="button"
+            className="tool-call-run-code-filter"
+            onClick={() => onLoadVisibleOutputs(shown)}
+            title="一次请求取回这些子调用的完整输出（最多 50 条 / 2 MiB）"
+          >
+            {`加载这 ${loadableCount} 条的完整输出`}
+          </button>
+        </div>
+      )}
+
+      {budgetExhausted && (
+        <p className="tool-call-run-code-calls-empty">
+          其余输出体积过大，未一次性加载，请逐条点「完整输出」。
+        </p>
       )}
 
       {visible.length === 0 ? (

@@ -8,6 +8,7 @@ import {
   ChatTodoFloatingPanel,
   ChatTopBarTodoSlot,
   type ChatTodoController,
+  type TodoPanelDensity,
 } from '../../conversation-runtime/views/todo-bar.js';
 import { useDisplayPreferencesStore } from '../../../stores/settings/display-preferences.js';
 import { MEDIA } from '../../../styles/breakpoints.js';
@@ -315,6 +316,15 @@ export function ChatTopBar({
 
   const compactByViewport = useMediaQuery(MEDIA.compactMobile);
   const narrowByViewport = useMediaQuery(MEDIA.narrowMobile);
+  /**
+   * 待办浮层的宽度档位。
+   *
+   * 判据是**视口宽度**（`MEDIA.belowDesktop`，≤1179），不是上面的
+   * `compactViewport`（顶栏实测宽度）—— 两者语义不同：768px 平板收起侧栏时
+   * 顶栏有 768px，入口按钮仍是完整摘要，但浮层必须走紧凑档，否则按
+   * `max-content` 撑到 440px 会占掉平板一屏的 44%，在手机上更会越出视口左边。
+   */
+  const todoDensity: TodoPanelDensity = useMediaQuery(MEDIA.belowDesktop) ? 'compact' : 'roomy';
 
   /**
    * 测量前（首帧 / 无 ResizeObserver 环境）回落到视口档位。
@@ -614,6 +624,7 @@ export function ChatTopBar({
             controller={todoController}
             detailsId={todoDetailsId}
             anchorRef={todoAnchorRef}
+            density={todoDensity}
           />
         </div>
       ) : null}

@@ -31,6 +31,7 @@ import {
   filterSessionTerminals,
   useSessionTerminalFilter,
 } from './TerminalListToolbar.js';
+import { PinIcon } from './TerminalIcons.js';
 
 interface SessionTerminalsPanelProps {
   open: boolean;
@@ -245,6 +246,37 @@ function TerminalRow({
         }}
       >
         <StatusBadge status={terminal.status} />
+        {/*
+          固定标识：与 tab 条同源（`PinIcon` + accent 语义），否则用户在 tab 条上固定后
+          打开本面板会看不到任何区别 —— 而列表正是按 `pinned_at_ms` 置顶的，没有标记时
+          「为什么它排在最前」就完全无解。
+
+          这里只做**只读**标识，不提供固定 / 取消固定按钮：固定是「把常驻终端钉住」的
+          低频操作，入口统一收在 tab 条的右键菜单里，两处各放一份会让「哪个才是权威入口」
+          变得含糊。
+        */}
+        {terminal.pinned === true ? (
+          <span
+            title="已固定：置顶显示，且不会被「关闭其他 / 关闭全部」关掉"
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 3,
+              flexShrink: 0,
+              padding: '1px 6px',
+              border: '1px solid var(--accent-border)',
+              borderRadius: 4,
+              background: 'var(--accent-muted)',
+              color: 'var(--accent)',
+              fontSize: 10,
+              fontWeight: 600,
+              whiteSpace: 'nowrap',
+            }}
+          >
+            <PinIcon size={10} />
+            固定
+          </span>
+        ) : null}
         <code
           style={{
             flex: 1,

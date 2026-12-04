@@ -1,8 +1,17 @@
 import { useActionState, useEffect, useRef, useState } from 'react';
 import { useAuthStore } from '../../stores/auth/auth.js';
-import { getPairingQr, login, type PairingQrResponse } from '@openAwork/web-client';
+import {
+  getPairingQr,
+  login,
+  loginWithPairingToken,
+  TwoFactorRequiredError,
+  TwoFactorSetupRequiredError,
+  type PairingQrResponse,
+  type TokenPair,
+} from '@openAwork/web-client';
 import { PairingPanel } from '@openAwork/shared-ui';
 import { logger } from '../../utils/log/logger.js';
+import { parsePairingCode, readEmailFromAccessToken } from './pairing-code.js';
 import type { PairingMode } from '@openAwork/shared-ui';
 import {
   type DesktopGatewayMode,
@@ -91,6 +100,50 @@ async function verifyAndLoginRemoteGateway(
   }
 
   return login(url, remoteEmail, remotePassword);
+}
+
+// 配对码解析与账号提取见 `./pairing-code.js`（纯函数，单独可测）。
+
+/** 一次配对登录尝试的结果（成功 / 失败都是值，不抛错）。 */
+type PairingLoginOutcome =
+  | { kind: 'ok'; tokens: TokenPair; gatewayUrl: string; email: string }
+  | { kind: 'error'; message: string };
+
+/**
+ * 用配对码换令牌。
+ *
+ * 必须留在模块级：try/catch 内的值块会让 React Compiler 放弃优化整个弹窗
+ * （同本文件其它 `start*` / `verify*` 函数的注释）。
+ */
+async function completePairingLogin(input: {
+  rawCode: string;
+  fallbackUrl: string;
+}): Promise<PairingLoginOutcome> {
+  const parsed = parsePairingCode(input.rawCode);
+  if (parsed.token.length === 0) {
+    return { kind: 'error', message: '请粘贴配对码，或扫描已登录设备上的配对二维码。' };
+  }
+  const gatewayUrl = normalizeGatewayUrl(parsed.hostUrl ?? input.fallbackUrl);
+  if (!gatewayUrl) {
+    return { kind: 'error', message: '请先填写网关地址，或使用带网关地址的配对二维码。' };
+  }
+  try {
+    const tokens = await loginWithPairingToken(gatewayUrl, parsed.token, {
+      deviceName: 'Web',
+      platform: 'web',
+    });
+    return {
+      kind: 'ok',
+      tokens,
+      gatewayUrl,
+      email: readEmailFromAccessToken(tokens.accessToken),
+    };
+  } catch (error) {
+    return {
+      kind: 'error',
+      message: error instanceof Error ? error.message : '配对登录失败，请重试。',
+    };
+  }
 }
 
 export default function OnboardingModal(props: Props) {
@@ -594,9 +647,17 @@ function BrowserOnboardingModal({ onComplete }: Props) {
   const [pairingQr, setPairingQr] = useState<PairingQrResponse | null>(null);
   const [pairingError, setPairingError] = useState<string | null>(null);
   const [pairingLoading, setPairingLoading] = useState(false);
+  // host 模式「刷新二维码」用的重拉计数器（effect 依赖它）。
+  const [pairingReloadKey, setPairingReloadKey] = useState(0);
+  // 登录场景下用户需要的是「客户端」——粘配对码换令牌；host（展示二维码）
+  // 要求已登录（`/pairing/qr` 未登录返回 401），未登录时不给这个选项。
+  const [pairingMode, setPairingMode] = useState<PairingMode>('client');
+  const [pairingBusy, setPairingBusy] = useState(false);
+  const [pairingLoginError, setPairingLoginError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (step !== 'pairing') {
+    // 未登录时 `/pairing/qr` 会 401（生成二维码需要已登录），不必白跑一次。
+    if (step !== 'pairing' || !accessToken) {
       return;
     }
 
@@ -604,7 +665,7 @@ function BrowserOnboardingModal({ onComplete }: Props) {
     const url = normalizeGatewayUrl(urlInput);
     setPairingLoading(true);
     setPairingError(null);
-    void getPairingQr(url, accessToken ?? undefined)
+    void getPairingQr(url, accessToken)
       .then((data) => {
         if (!cancelled) {
           setPairingQr(data);
@@ -624,7 +685,33 @@ function BrowserOnboardingModal({ onComplete }: Props) {
     return () => {
       cancelled = true;
     };
-  }, [accessToken, step, urlInput]);
+  }, [accessToken, pairingReloadKey, step, urlInput]);
+
+  /** 用配对码登录（扫码与手动粘贴走同一条路径）。 */
+  function handlePairingCode(rawCode: string) {
+    if (pairingBusy) return;
+    setPairingBusy(true);
+    setPairingLoginError(null);
+    void completePairingLogin({ rawCode, fallbackUrl: urlInput }).then((outcome) => {
+      setPairingBusy(false);
+      if (outcome.kind === 'error') {
+        setPairingLoginError(outcome.message);
+        return;
+      }
+      setGatewayUrl(outcome.gatewayUrl);
+      setAuth(
+        outcome.tokens.accessToken,
+        outcome.email,
+        outcome.tokens.refreshToken,
+        outcome.tokens.expiresIn,
+      );
+      localStorage.setItem('onboarded', '1');
+      if (desktopRuntime && mode) {
+        writeDesktopGatewayMode(mode);
+      }
+      onComplete();
+    });
+  }
 
   async function testConnection() {
     setTestStatus('testing');
@@ -836,21 +923,37 @@ function BrowserOnboardingModal({ onComplete }: Props) {
             }}
             onBack={() => setStep(desktopRuntime && mode === 'local' ? 'mode' : 'connect')}
             onPair={() => setStep('pairing')}
+            onUseLoginPage={() => {
+              // 引导弹窗没有验证码 / 绑定二维码的界面，把它关掉后用户会落在
+              // `path="/"` 的完整登录页（无 token 时渲染），那里两个阶段都能走完。
+              // 顺手置 onboarded：网关地址与密码都已经验证过了，只差第二因子，
+              // 再让用户下次进来重看一遍引导没有意义。
+              localStorage.setItem('onboarded', '1');
+              onComplete();
+            }}
           />
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-            <p className="onboarding-tagline">将另一台设备与此工作区配对。</p>
+            <p className="onboarding-tagline">
+              在已登录的设备上打开「设置 → 设备配对」，扫描二维码或粘贴配对码即可直接登录。
+            </p>
             <PairingPanel
-              mode="host"
+              mode={pairingMode}
+              allowedModes={accessToken ? ['host', 'client'] : ['client']}
+              onModeChange={setPairingMode}
               host={{
                 qrData: pairingQr?.qrData ?? '',
                 expiresAt: pairingQr?.expiresAt ?? Date.now(),
                 pairedDevices: [],
-                onRefreshToken: () => {},
+                onRefreshToken: () => setPairingReloadKey((key) => key + 1),
                 onDisconnect: () => {},
               }}
-              client={{ onScanned: () => {}, onManualCode: () => {} }}
-              onModeChange={(_mode: PairingMode) => {}}
+              client={{
+                onScanned: handlePairingCode,
+                onManualCode: handlePairingCode,
+                connecting: pairingBusy,
+                error: pairingLoginError ?? undefined,
+              }}
             />
             {pairingLoading && (
               <p style={{ fontSize: 12, color: 'var(--fg-muted)', margin: 0 }}>
@@ -904,6 +1007,22 @@ interface BrowserOnboardingLoginFormProps {
   onAuthenticated: (data: BrowserLoginAuthData, email: string) => void;
   onBack: () => void;
   onPair: () => void;
+  /** 关闭引导、回到完整登录页（两步验证的两个中间态只能在那边完成）。 */
+  onUseLoginPage: () => void;
+}
+
+/**
+ * 引导弹窗里的一次登录尝试结果。
+ *
+ * 两步验证的中间态**不是失败**：服务端已经通过了密码校验，只是还需要动态码或
+ * 完成绑定。把它们当成普通错误展示时，用户看到的是 `TwoFactorRequiredError`
+ * 那句「请在 Web 端登录页完成验证后重试」——而他本来就在 Web 端，界面上也没有
+ * 任何可以点的地方，只能反复点登录。这里单独标出来，渲染成「去登录页」的出口。
+ */
+interface BrowserLoginFailure {
+  message: string;
+  /** true 表示该状态需要完整登录页才能继续（本弹窗没有对应输入界面）。 */
+  requiresLoginPage: boolean;
 }
 
 /**
@@ -915,21 +1034,40 @@ function BrowserOnboardingLoginForm({
   onAuthenticated,
   onBack,
   onPair,
+  onUseLoginPage,
 }: BrowserOnboardingLoginFormProps) {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
 
   // React 19 Actions：表单提交由 useActionState 管理 pending / error。
-  const [loginError, loginAction, logging] = useActionState<string | null>(async () => {
-    const url = normalizeGatewayUrl(urlInput);
-    try {
-      const data = await login(url, email, password);
-      onAuthenticated(data, email.trim().toLowerCase());
-      return null;
-    } catch (err) {
-      return err instanceof Error ? err.message : '网络错误 — Gateway 是否正在运行？';
-    }
-  }, null);
+  const [loginError, loginAction, logging] = useActionState<BrowserLoginFailure | null>(
+    async () => {
+      const url = normalizeGatewayUrl(urlInput);
+      try {
+        const data = await login(url, email, password);
+        onAuthenticated(data, email.trim().toLowerCase());
+        return null;
+      } catch (err) {
+        if (err instanceof TwoFactorRequiredError) {
+          return {
+            message: '该账号已启用两步验证，需要输入一次动态验证码才能登录。',
+            requiresLoginPage: true,
+          };
+        }
+        if (err instanceof TwoFactorSetupRequiredError) {
+          return {
+            message: '当前访问来源要求先绑定两步验证，需要扫码完成绑定才能登录。',
+            requiresLoginPage: true,
+          };
+        }
+        return {
+          message: err instanceof Error ? err.message : '网络错误 — Gateway 是否正在运行？',
+          requiresLoginPage: false,
+        };
+      }
+    },
+    null,
+  );
 
   return (
     <form action={loginAction} style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
@@ -937,9 +1075,14 @@ function BrowserOnboardingLoginForm({
       {loginError && (
         <div className="onboarding-error" style={{ display: 'flex', gap: 8 }}>
           <ErrorIcon />
-          <span>{loginError}</span>
+          <span>{loginError.message}</span>
         </div>
       )}
+      {loginError?.requiresLoginPage ? (
+        <button type="button" className="onboarding-link-btn" onClick={onUseLoginPage}>
+          前往登录页完成验证 →
+        </button>
+      ) : null}
       <div className="onboarding-form-field">
         <label className="onboarding-form-label" htmlFor="browser-onboarding-email">
           账号

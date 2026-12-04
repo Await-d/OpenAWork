@@ -7,7 +7,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import type { SessionTerminalView } from '../../conversation-runtime/terminals/terminals-api.js';
-import { TerminalTabStrip } from './TerminalTabStrip.js';
+import { TerminalTabStrip, buildTabAriaLabel } from './TerminalTabStrip.js';
 
 afterEach(() => {
   cleanup();
@@ -255,6 +255,88 @@ describe('tab 右键 / 键盘菜单入口', () => {
     const tab = screen.getByTestId('terminal-tab-live');
     expect(tab.getAttribute('data-status')).toBeNull();
     expect(tab.querySelector('.terminal-tab__status')).toBeNull();
+  });
+});
+
+/**
+ * 固定标识的回归。
+ *
+ * 这组用例的存在理由是一条真实的用户反馈：**「固定了跟没固定一样，看不到跟普通 tab
+ * 有啥区别」**。根因有两层，任何一层退化都会让反馈重现：
+ *  ① 视觉强度（`data-pinned` 的 accent 底色 / 描边、图钉尺寸与形态）—— jsdom 不算样式，
+ *     只能由 CSS 承担，这里锁住「标记确实被渲染出来」这个前提；
+ *  ② 可访问名与提示（`buildTabAriaLabel` / `title`）—— 首版写成互斥三元，固定 + 已结束
+ *     同时成立时「已固定」被吃掉，读屏用户因此完全感知不到固定态。
+ */
+describe('TerminalTabStrip 固定标识', () => {
+  it('固定的 tab 带 data-pinned 与图钉，未固定的两者都没有', () => {
+    renderStrip({
+      terminals: [
+        makeTerminal({ terminalId: 'pinned', pinned: true }),
+        makeTerminal({ terminalId: 'plain' }),
+      ],
+      activeId: 'pinned',
+    });
+
+    const pinnedTab = screen.getByTestId('terminal-tab-pinned');
+    expect(pinnedTab.getAttribute('data-pinned')).toBe('true');
+    expect(screen.getByTestId('terminal-tab-pin-pinned')).toBeTruthy();
+
+    const plainTab = screen.getByTestId('terminal-tab-plain');
+    expect(plainTab.getAttribute('data-pinned')).toBeNull();
+    expect(screen.queryByTestId('terminal-tab-pin-plain')).toBeNull();
+  });
+
+  it('固定态与激活态正交：激活的固定 tab 仍然带固定标记', () => {
+    // 用户固定的往往就是当前激活的那个（⋯ 菜单作用于 active），
+    // 旧 CSS 在这里写 `outline: none` 把它变成唯一看不出固定的 tab。
+    renderStrip({
+      terminals: [makeTerminal({ terminalId: 'pinned', pinned: true })],
+      activeId: 'pinned',
+    });
+
+    const tab = screen.getByTestId('terminal-tab-pinned');
+    expect(tab.getAttribute('data-active')).toBe('true');
+    expect(tab.getAttribute('data-pinned')).toBe('true');
+    expect(screen.getByTestId('terminal-tab-pin-pinned')).toBeTruthy();
+  });
+
+  it('「已固定 / 已结束 / 我的终端」三者并存时全部进可访问名', () => {
+    renderStrip({
+      terminals: [
+        makeTerminal({
+          terminalId: 'pinned-closed-user',
+          pinned: true,
+          source: 'user',
+          status: 'exited',
+          name: '构建产物',
+        }),
+      ],
+      activeId: 'pinned-closed-user',
+    });
+
+    expect(
+      screen.getByRole('button', { name: '构建产物（已固定，已结束，可重启，我的终端）' }),
+    ).toBeTruthy();
+  });
+
+  it('固定 tab 的 title 前置「已固定」并说明免批量关闭', () => {
+    renderStrip({
+      terminals: [makeTerminal({ terminalId: 'pinned', pinned: true })],
+      activeId: 'pinned',
+    });
+
+    const title = screen.getByRole('button', { name: '终端 1（已固定）' }).getAttribute('title');
+    expect(title).toContain('已固定（不会被「关闭其他 / 关闭全部」关掉）');
+  });
+
+  it('buildTabAriaLabel 在三个标记全为假时返回 undefined（不产生冗余可访问名）', () => {
+    expect(buildTabAriaLabel('终端 1', { pinned: false, closed: false, user: false })).toBe(
+      undefined,
+    );
+    expect(buildTabAriaLabel('终端 1', { pinned: true, closed: false, user: false })).toBe(
+      '终端 1（已固定）',
+    );
   });
 });
 

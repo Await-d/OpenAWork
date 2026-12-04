@@ -2328,6 +2328,49 @@ textarea {
 }
 .composer-optimize-popover {
   animation: composer-optimize-enter 220ms ease-out;
+  /*
+   * 高度上限：三项取最小。
+   *
+   * - `62vh` / `62dvh`：常规上限。`dvh` 会随移动端地址栏收起 / 展开变化，`vh` 不会。
+   *   写两行是为了降级——不支持 `dvh` 的浏览器会整条忽略第二行，回落到第一行。
+   *   这也是本规则必须放在 CSS 而不是内联的原因：内联样式重复声明同一属性
+   *   只保留最后一条，做不出 vh → dvh 的兜底。
+   *
+   * - `100dvh - 200px`：**矮视口兜底**。200px ≈ 顶栏 44 + composer 自身
+   *   （textarea min 56 + 工具条 26 + 内边距 34 + 余量 40）。没有这一项时，
+   *   390px 高的横屏上面板仍按 62dvh ≈ 242px 要空间，会把消息区挤没，
+   *   并让自身底部被祖先 `CONVERSATION_STREAM_STYLE` 的 `overflow: hidden` 裁掉。
+   *
+   * 软键盘弹出只改 visualViewport、不改 `vh` / `dvh`，因此键盘场景靠的不是这里，
+   * 而是「固定 chrome 只保留 header / tabs / footer」——正文区可收缩到 0，
+   * 操作按钮永远在面板内可见（见 ChatComposerOptimize 的结构注释）。
+   */
+  max-height: min(62vh, 560px);
+  max-height: min(62dvh, 560px, calc(100dvh - 200px));
+}
+
+/*
+ * 弹层底部的落地操作（评估此候选 / 使用此候选 / 应用修复到输入框）：
+ * 内联字号 9px、padding `2px 9px`，实际高度约 20px —— 远低于触屏 44px 的命中区，
+ * 而这里恰恰是「选哪个候选」的唯一入口，误触代价高。
+ *
+ * 只提视觉高度到 34px，再用 `::after` 把命中区补到 44px：直接画 44px 会让固定
+ * 底栏长高 24px，在矮视口里又变成挤压正文的因素。水平不扩，避免与相邻按钮
+ * （gap 6px）的命中区重叠。
+ */
+@media (hover: none), (pointer: coarse) {
+  .composer-optimize-popover [data-optimize-action],
+  .composer-optimize-popover [data-optimize-use] {
+    position: relative;
+    min-height: 34px;
+  }
+
+  .composer-optimize-popover [data-optimize-action]::after,
+  .composer-optimize-popover [data-optimize-use]::after {
+    content: '';
+    position: absolute;
+    inset: -5px 0;
+  }
 }
 
 @keyframes composer-queue-enter {

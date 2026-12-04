@@ -750,11 +750,57 @@
   animation: chat-todo-floating-rise 160ms ease-out;
 }
 
-/* 顶部 popover：浮层挂在 ChatTopBar 内 slot 下方右对齐弹出。
+/* 顶部 popover：浮层挂在 ChatTopBar 内 slot 下方弹出。
  * 位置由 ChatTodoFloatingPanel 用 fixed + getBoundingClientRect 在 inline
- * style 中赋值（绕开 ChatTopBar 父级的 overflow:hidden 截断）。这里
- * 只兜底尺寸约束。 */
+ * style 中赋值（绕开 ChatTopBar 父级的 overflow:hidden 截断）。这里只管尺寸。
+ *
+ * 宽度分两档，判据是 `data-density`（由 ChatTopBar 按 MEDIA.belowDesktop 决定）：
+ * - compact（≤1179）：宽度由 `resolveTodoPanelPlacement` 给定确定值，这里的
+ *   `width: auto` 就是给它让位 —— 若留着 `max-content`，内联 width 虽胜出，
+ *   但 `min-width: 320px` / `max-width` 仍会参与约束，窄屏上算出负的左边缘。
+ * - roomy（≥1180）：按内容宽度、右对齐到触发按钮，保持改造前的观感。
+ *
+ * 高度用 `--todo-panel-top`（内联写入）算：底边至少留 8px，横屏 / 软键盘弹出
+ * 时自动收紧。`vh` 在前、`dvh` 在后，老浏览器忽略后者。 */
 .chat-todo-floating-panel[data-anchor='topbar'] {
+  max-height: min(60vh, 420px);
+  max-height: min(60dvh, 420px, calc(100dvh - var(--todo-panel-top, 0px) - 8px));
+}
+
+/* 紧凑档：宽度交给 JS，这里只收紧排版。 */
+.chat-todo-floating-panel[data-anchor='topbar'][data-density='compact'] {
+  width: auto;
+  min-width: 0;
+  max-width: none;
+  padding: 8px 8px 8px;
+  gap: 5px;
+  max-height: min(52vh, 320px);
+  max-height: min(52dvh, 320px, calc(100dvh - var(--todo-panel-top, 0px) - 8px));
+}
+
+.chat-todo-floating-panel[data-anchor='topbar'][data-density='compact'] .chat-todo-floating-body {
+  gap: 6px;
+}
+
+.chat-todo-floating-panel[data-anchor='topbar'][data-density='compact'] .chat-todo-row {
+  min-height: 24px;
+  padding: 3px 6px;
+  gap: 6px;
+}
+
+.chat-todo-floating-panel[data-anchor='topbar'][data-density='compact'] .chat-todo-row-title {
+  font-size: 11px;
+}
+
+/* 状态文字（「进行中」/「已完成」）在紧凑档让位给标题：
+ * 340px 宽里它固定吃掉 32px，且状态已由左侧 marker 与行底色表达。 */
+.chat-todo-floating-panel[data-anchor='topbar'][data-density='compact']
+  .chat-todo-row-status-label {
+  display: none;
+}
+
+/* 宽松档：按内容宽度、右对齐到触发按钮。 */
+.chat-todo-floating-panel[data-anchor='topbar'][data-density='roomy'] {
   width: max-content;
   min-width: 320px;
   max-width: min(440px, calc(100vw - 24px));
@@ -994,6 +1040,9 @@
   font-weight: 600;
 }
 
+/* ≤480px 只剩旧 composer 档需要收边。topbar 档的窄屏形态由上面的
+ * `[data-density='compact']` 承担 —— 它是 ≤1179px 全程生效的，比这里的
+ * 480px 单点更完整，也不依赖内联 `right` 与 CSS `left/right` 的优先级博弈。 */
 @media (max-width: 480px) {
   .chat-todo-floating-panel[data-anchor='composer'] {
     left: 8px;
@@ -1002,22 +1051,12 @@
     padding: 8px 8px 10px;
   }
 
-  .chat-todo-floating-panel[data-anchor='topbar'] {
-    /* 窄屏下右对齐 popover 容易被裁剪，改为贴左右边距、不再固定 width。 */
-    left: 8px;
-    right: 8px;
-    width: auto;
-    min-width: 0;
-    max-width: none;
-    padding: 8px 8px 10px;
-  }
-
-  .chat-todo-row {
+  .chat-todo-floating-panel[data-anchor='composer'] .chat-todo-row {
     padding: 4px 6px;
     gap: 6px;
   }
 
-  .chat-todo-row-status-label {
+  .chat-todo-floating-panel[data-anchor='composer'] .chat-todo-row-status-label {
     display: none;
   }
 }
@@ -1585,16 +1624,39 @@
   justify-content: flex-end;
 }
 
+/*
+ * 宽度契约（小屏不出现横向滚动条的根）：
+ *
+ * `overflow-wrap: anywhere` 而不是 `word-break: break-word` —— 两者在「能不能断」上
+ * 接近，但在 **min-content 尺寸计算**上不同：`break-word` 不参与收缩尺寸计算，
+ * `anywhere` 会。这直接决定了 `inline-block`（行内代码）与 `min-width: auto` 的
+ * flex / grid 子项会不会按「整串长路径」撑开：
+ *
+ * - `break-word`：元素仍按长串的完整宽度算 preferred-minimum → 超过父宽 → 溢出；
+ * - `anywhere`：preferred-minimum 变成「一个字符」→ 元素老老实实收在父宽内。
+ *
+ * 继承性：`overflow-wrap` 可继承，所以这里设一次，p / li / a / strong / h1-h3 全部
+ * 生效。`<pre>` 与行号栏靠 `white-space: pre` 免疫（`pre` 不允许软换行），表格的
+ * `th` / `td` 靠自己的显式 `overflow-wrap: break-word` 覆盖继承值——三处都不受影响。
+ */
 .chat-markdown {
   display: flex;
   flex-direction: column;
   gap: 4px;
   color: var(--fg-default);
+  /* 列方向 flex 的默认 min-width 是 auto：一旦宿主把它放进 row flex / grid，
+     整块会按内容撑开而不是收缩。显式归零，与 `.chat-message-content` 同口径。 */
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 .chat-markdown .katex-display {
   margin: 8px 0;
   overflow-x: auto;
+  /* 保留 `hidden`：块级公式的高度由内容撑开、纵向本就不溢出，这里只是把
+   * `overflow-x: auto` 传染出来的 `auto` 钉死，避免某些引擎画出无意义的竖条。
+   * 行内公式**不能**照搬这个组合（会裁掉上下标），见下面的 `:has(.katex)`。 */
   overflow-y: hidden;
   padding: 2px 4px;
   text-align: left;
@@ -1603,6 +1665,32 @@
 .chat-markdown .katex {
   color: var(--fg-strong);
   font-size: 1.05em;
+}
+
+/*
+ * 行内公式的溢出兑底。
+ *
+ * KaTeX 只对 `.katex-display > .katex` 设 `display: block`，行内 `.katex` 保持
+ * `display: inline`（所以 `max-width` 对它无效），而它内部 `.katex-html` 的
+ * mord / mbin / … 全是 `white-space: nowrap`。于是一条长推导（长矩阵、长等式链）
+ * 会整串排出去，把消息列撑出横向滚动条。
+ *
+ * **不改 `.katex` 自身**：把它改成 `inline-block` + `overflow-x: auto` 会让它的
+ * baseline 变成 bottom margin edge（CSS 规范：overflow 非 visible 时），也就是
+ * **所有**行内公式相对正文下沉——为罕见的长公式牺牲常见场景的对齐是错的取舍。
+ *
+ * 所以改在块级：只有真的含公式的段落 / 列表才建立横向滚动容器。
+ * - `li` 刻意不在列表里：`overflow` 裁切到 padding box，会把 outside 的
+ *   `::marker` 圆点一起裁掉；交给它所在的 `ul` / `ol` 承接。
+ * - 纵向不写 `overflow-y`：它会被计算成 `auto`，但段落高度本来就由行盒撑开、
+ *   纵向没有溢出，因此不会冒出竖条；写 `hidden` 反而会裁掉上下标。
+ * - `:has()` 的浏览器基线（Chrome 111 / Safari 16.2 / Firefox 121）本项目已依赖，
+ *   见 `pages/chat-page/panels/TerminalPanel.css` 的同名说明。
+ */
+.chat-markdown-p:has(.katex),
+.chat-markdown-ul:has(.katex),
+.chat-markdown-ol:has(.katex) {
+  overflow-x: auto;
 }
 
 .chat-markdown-streaming {
@@ -1693,6 +1781,9 @@
   line-height: 1.62;
   color: var(--fg-default);
   white-space: pre-wrap;
+  /* `pre-wrap` 只在「换行机会」处断行，长 URL / 长标识符没有机会就一路排出去。
+     显式再声明一次（虽有继承）是因为这一段是全站最容易出现裸链接的地方。 */
+  overflow-wrap: anywhere;
 }
 
 .chat-markdown-ul,
@@ -1779,6 +1870,10 @@
 }
 
 /* 行内代码 — 紫色背景框 (Aurora 亮色) / 靛青 (暗色) */
+/* 行内代码是「主动撑宽」的高危元素：`inline-block` 的 shrink-to-fit 在内容不可断
+ * 时直接取 max-content，长路径（`packages/agent-core/src/tools/hash-edit.ts` 这类）
+ * 会整串排出去，把整条消息撑出横向滚动条。`word-break: break-all` 比 `anywhere` 更
+ * 激进（任意字符间都可断），对路径 / hash / base64 才是真正需要的。 */
 .chat-markdown-inline-code {
   display: inline-block;
   margin: 0 0.1em;
@@ -1792,6 +1887,9 @@
   font-family:
     'JetBrains Mono', 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-weight: 500;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-all;
 }
 
 /* 代码块容器 */
@@ -2005,8 +2103,11 @@
 /* Two-column body: line-number gutter + code. */
 .chat-markdown-code-body {
   display: grid;
+  /* `minmax(0, 1fr)` 的第二列最小值是 0：长代码行只让 `<pre>` 内部横滚，
+     不会把 grid 轨道顶宽。第一列 `auto` 按行号栏的 max-content 算（只有数字）。 */
   grid-template-columns: auto minmax(0, 1fr);
   align-items: stretch;
+  min-width: 0;
   font-family:
     'JetBrains Mono', 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
@@ -2036,6 +2137,10 @@
   border-radius: 4px;
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
+  /* 继承来的 `overflow-wrap: anywhere` 会把「1,234 行」拆成两行——
+     这个 chip 是计数，断了就读不出来。 */
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 /* Copy button confirmation state — green text + soft green tint

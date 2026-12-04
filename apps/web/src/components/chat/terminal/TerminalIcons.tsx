@@ -256,3 +256,38 @@ export function TrashIcon({ size }: IconProps) {
     </Svg>
   );
 }
+
+/**
+ * 固定标识（实心图钉：钉帽 + 钉身 + 针，正面视角）。
+ *
+ * 与上方所有图标的风格差异是**刻意的**：其余图标是 24×24 描边，而「固定」是用户
+ * 主动做的一次设置，标记必须比周围元素更醒目。首版用 11px 描边图钉时被用户读成
+ * 「固定了跟没固定一样」（在 22px 高的深色 tab 里几乎看不见），所以这里固定用
+ * 16×16 viewBox + `fill`，并在调用处配 accent 色。
+ *
+ * 对称、无旋转：斜放的「圆 + 斜线」在 12px 下会被读成气球或字母 Q。
+ *
+ * `className` / `testId` 只给 tab 条用（它需要 CSS 着色与测试定位），管理面板直接
+ * 用默认值即可 —— 两个消费方共用同一份路径数据，避免图钉形态各写一遍后走样。
+ */
+export function PinIcon({
+  size = 13,
+  className,
+  testId,
+}: IconProps & { className?: string; testId?: string }) {
+  return (
+    <svg
+      aria-hidden="true"
+      className={className}
+      data-testid={testId}
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      fill="currentColor"
+    >
+      <rect x="5.2" y="2.2" width="5.6" height="1.8" rx="0.9" />
+      <rect x="6.3" y="4" width="3.4" height="4.4" rx="0.4" />
+      <rect x="7.1" y="8.4" width="1.8" height="5.4" rx="0.9" />
+    </svg>
+  );
+}

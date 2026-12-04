@@ -284,6 +284,27 @@
   border-radius: var(--radius-xs);
 }
 
+/* 窄屏：左侧功能组从「横向滚动」改成「换行」。
+ *
+ * 基类（index.css 的 .composer-toolbar-left）是 `overflow-x: auto` +
+ * `scrollbar-width: none` —— 溢出时按钮被滚出可视区，且**没有任何视觉提示**
+ * （没有滚动条、没有渐隐、没有手势暗示）。用户唯一的线索是「按钮少了一个」，
+ * 现场反馈就是「输入框里有的功能按钮看不见了」。
+ *
+ * 窄屏改成换行后按钮始终可见。代价是工具条可能变高一行（约 26px）——只在
+ * 真的放不下时发生；375px 下左侧组需求约 238px、可用约 295px，仍然单行。
+ * 宽屏保持原样（滚动 + 隐藏滚动条是刻意的视觉取舍，鼠标可以横向拖动）。
+ *
+ * 特异性必须带 `.composer-toolbar` 前缀（0,2,0 > 0,1,0），否则会被
+ * index.css 的基类规则压掉 —— 与本文件其他窄屏规则同一约定。
+ */
+@media (max-width: 767px) {
+  .composer-toolbar .composer-toolbar-left {
+    flex-wrap: wrap;
+    overflow-x: visible;
+  }
+}
+
 @media (max-width: 520px) {
   .chat-composer {
     /* 安全区必须一起带上：简写 padding 会覆盖基线的四值写法，

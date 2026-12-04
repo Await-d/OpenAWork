@@ -29,6 +29,15 @@ export interface PairingClientProps {
 export interface PairingPanelProps {
   mode?: PairingMode;
   onModeChange?: (mode: PairingMode) => void;
+  /**
+   * 允许切换的模式。只给一个时**不渲染切换条**。
+   *
+   * 存在的理由：宿主不一定两种能力都具备——例如「未登录的登录弹窗」里
+   * `/pairing/qr` 会返回 401（生成二维码需要已登录），此时渲染「主机（桌面端）」
+   * 按钮就是一张点不动的死按钮；而登录场景下用户真正需要的是「客户端」——
+   * 粘贴配对码换令牌。默认两种都允许，保持既有宿主行为不变。
+   */
+  allowedModes?: readonly PairingMode[];
   host?: PairingHostProps;
   client?: PairingClientProps;
 }
@@ -110,7 +119,9 @@ function ClientView({ client }: { client: PairingClientProps }) {
       <div style={{ fontSize: 12, color: 'var(--fg-muted)', textAlign: 'center' }}>
         扫描主机设备上显示的二维码
       </div>
-      <QRCodeScanner onScan={client.onScanned ?? (() => undefined)} />
+      {/* 关掉扫码器自带的手动输入：下面那一行是本组件提供的，而且接受纯 token
+          （扫码器内置那份只收 JSON）。两份并存会让用户不知道该往哪个框里粘。 */}
+      <QRCodeScanner onScan={client.onScanned ?? (() => undefined)} showManualInput={false} />
       <div style={{ display: 'flex', gap: 6 }}>
         <input
           value={manualCode}
@@ -157,40 +168,51 @@ function ClientView({ client }: { client: PairingClientProps }) {
   );
 }
 
-export function PairingPanel({ mode = 'host', onModeChange, host, client }: PairingPanelProps) {
+export function PairingPanel({
+  mode = 'host',
+  onModeChange,
+  allowedModes,
+  host,
+  client,
+}: PairingPanelProps) {
+  const modes: readonly PairingMode[] =
+    allowedModes && allowedModes.length > 0 ? allowedModes : (['host', 'client'] as const);
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 12, padding: 16, maxWidth: 360 }}>
-      <div
-        style={{
-          display: 'flex',
-          gap: 0,
-          background: 'var(--bg-overlay)',
-          borderRadius: 6,
-          padding: 2,
-          border: '1px solid var(--border-default, hsla(215, 18%, 50%, 0.12))',
-        }}
-      >
-        {(['host', 'client'] as PairingMode[]).map((m) => (
-          <button
-            key={m}
-            type="button"
-            onClick={() => onModeChange?.(m)}
-            style={{
-              flex: 1,
-              padding: '4px 0',
-              border: 'none',
-              borderRadius: 4,
-              cursor: 'pointer',
-              fontSize: 12,
-              fontWeight: mode === m ? 600 : 400,
-              background: mode === m ? 'var(--accent)' : 'transparent',
-              color: mode === m ? color.fgOnAccent : 'var(--fg-muted)',
-            }}
-          >
-            {m === 'host' ? '主机（桌面端）' : '客户端（移动端）'}
-          </button>
-        ))}
-      </div>
+      {modes.length > 1 && (
+        <div
+          style={{
+            display: 'flex',
+            gap: 0,
+            background: 'var(--bg-overlay)',
+            borderRadius: 6,
+            padding: 2,
+            border: '1px solid var(--border-default, hsla(215, 18%, 50%, 0.12))',
+          }}
+        >
+          {modes.map((m) => (
+            <button
+              key={m}
+              type="button"
+              onClick={() => onModeChange?.(m)}
+              style={{
+                flex: 1,
+                padding: '4px 0',
+                border: 'none',
+                borderRadius: 4,
+                cursor: 'pointer',
+                fontSize: 12,
+                fontWeight: mode === m ? 600 : 400,
+                background: mode === m ? 'var(--accent)' : 'transparent',
+                color: mode === m ? color.fgOnAccent : 'var(--fg-muted)',
+              }}
+            >
+              {m === 'host' ? '主机（桌面端）' : '客户端（移动端）'}
+            </button>
+          ))}
+        </div>
+      )}
       {mode === 'host' && host && <HostView host={host} />}
       {mode === 'client' && client && <ClientView client={client} />}
     </div>

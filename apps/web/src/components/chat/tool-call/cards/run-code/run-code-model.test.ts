@@ -60,6 +60,33 @@ describe('buildRunCodeResultView 结论形态', () => {
     expect(buildRunCodeResultView(42).summary).toBe('42');
     expect(buildRunCodeResultView('done').summary).toBe('done');
   });
+
+  /**
+   * 断串结论：出口已会修一次并写 `resultRecovered`，但老数据与绕过出口的读取
+   * 路径（直接读 `part_v2`）拿到的仍是断串。前端必须自己再修一次，否则整份结论
+   * 退化成 `<pre>` 里的一坨半截 JSON —— 这正是「很多 PTC 内容直接是原始报文」的来源。
+   */
+  it('被截断的 JSON 字符串修复成 json 形态并标记 recovered', () => {
+    const full = JSON.stringify({ rows: [{ a: 1 }, { b: 2 }, { c: 3 }], total: 3 });
+    const view = buildRunCodeResultView(full.slice(0, 20));
+
+    expect(view.kind).toBe('json');
+    expect(view.recovered).toBe(true);
+    // 结构可读：至少拿到 rows 的前几项，而不是纯文本。
+    expect(Array.isArray((view.value as { rows?: unknown }).rows)).toBe(true);
+    expect(view.summary.length).toBeGreaterThan(0);
+  });
+
+  it('修不回来的断串仍退化成纯文本（不假装是结构）', () => {
+    const view = buildRunCodeResultView(`not a container ${'x'.repeat(200)}`);
+
+    expect(view.kind).toBe('text');
+    expect(view.recovered).toBeUndefined();
+  });
+
+  it('正常 JSON 不带 recovered 标记（不误报「内容不完整」）', () => {
+    expect(buildRunCodeResultView('{"a":1}').recovered).toBeUndefined();
+  });
 });
 
 describe('looksLikeMarkdown 判据', () => {

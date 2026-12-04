@@ -42,6 +42,7 @@ import { buildWorkspacePickerDataSource } from '../common/modal/workspace-picker
 import { buildTeamSessionRoute } from '../../utils/session/team-session-route.js';
 import type { ClassicSidebarPresentation } from './app-sidebar/use-classic-sidebar-presentation.js';
 import { resolveSidebarMenuPosition } from './app-sidebar/app-sidebar-menu-metrics.js';
+import { resolveRailTogglePlan } from './app-sidebar/app-sidebar-rail-toggle.js';
 import './app-sidebar/classic-sidebar.css';
 
 const SIDEBAR_WIDTH = 260;
@@ -93,7 +94,7 @@ export default function AppSidebar({
   );
 
   const navRailExpandedPref = useUIStateStore((state) => state.navRailExpanded);
-  const toggleNavRailExpanded = useUIStateStore((state) => state.toggleNavRailExpanded);
+  const setNavRailExpanded = useUIStateStore((state) => state.setNavRailExpanded);
   const leftSidebarOpen = useUIStateStore((state) => state.leftSidebarOpen);
   const setLeftSidebarOpen = useUIStateStore((state) => state.setLeftSidebarOpen);
   const togglePinSession = useUIStateStore((state) => state.togglePinSession);
@@ -138,16 +139,24 @@ export default function AppSidebar({
     [accessToken, gatewayUrl],
   );
 
+  /**
+   * 折叠 / 展开侧栏。
+   *
+   * **必须按 `expanded`（最终状态）判断，不能按 `leftSidebarOpen`**。
+   * `expanded` 是「`navRailExpanded ?? wideViewport` **且** `leftSidebarOpen`」的
+   * 组合结果，而旧实现只翻转后者：一旦 `navRailExpanded` 被写成 `false`
+   * （用户折叠过一次就会落盘），`expanded` 恒为 false，于是按钮在
+   * 「收起 → 收起」之间空转，侧栏**再也打不开**——现场就是「看不见会话列表，
+   * 只能靠顶部标签滚动切会话」。
+   *
+   * 展开时只清掉残留的 `false`，不主动写 `true`：`null` 要继续跟随视口默认值
+   * （`?? wideViewport`），无谓落盘会改变桌面端「跟随视口」的语义。
+   */
   const handleToggleRail = () => {
-    if (leftSidebarOpen) {
-      setLeftSidebarOpen(false);
-      return;
-    }
-    setLeftSidebarOpen(true);
-    // 浮层模式下「展开」是瞬态动作，不落盘：写进 navRailExpanded 会让用户
-    // 回到桌面端时继承一个来自手机的展开态。
-    if (!isOverlayPresentation && navRailExpandedPref === null && !wideViewport) {
-      toggleNavRailExpanded(wideViewport);
+    const plan = resolveRailTogglePlan({ expanded, isOverlayPresentation });
+    setLeftSidebarOpen(plan.nextLeftSidebarOpen);
+    if (plan.nextNavRailExpanded !== null) {
+      setNavRailExpanded(plan.nextNavRailExpanded);
     }
   };
 
@@ -438,8 +447,14 @@ export default function AppSidebar({
         <div
           style={{
             display: 'flex',
+            // 折叠态（56px 图标 rail）横向塞不下：22px logo + 8px gap + 24px 按钮 = 54px，
+            // 而可用宽度只有 56 − 8（块 padding）− 8（行 padding）≈ 40px。按钮会被根
+            // nav 的 `overflow: hidden` 裁到只剩几像素 —— 用户点不到「展开」，
+            // 于是「看不见会话列表，只能靠顶部标签滚动切会话」。
+            // 改为纵向堆叠后两者各占一行，命中区完整。
+            flexDirection: expanded ? 'row' : 'column',
             alignItems: 'center',
-            gap: 8,
+            gap: expanded ? 8 : 4,
             padding: expanded ? '2px 6px 6px' : '2px 4px 6px',
             minHeight: 32,
           }}
