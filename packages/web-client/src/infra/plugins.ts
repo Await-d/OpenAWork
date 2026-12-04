@@ -54,6 +54,31 @@ export interface PluginReloadResponse {
   readonly error?: string;
 }
 
+/** One state asset of a plugin-declared overlay (absolute gateway URL). */
+export interface PluginUiOverlayState {
+  readonly url: string;
+  readonly loop: boolean;
+  readonly frames?: number;
+}
+
+/** A UI overlay declared by an installed plugin (`openawork.ui.overlays`). */
+export interface PluginUiOverlay {
+  readonly installId: string;
+  readonly pluginId: string;
+  readonly pluginName: string;
+  readonly id: string;
+  readonly label: string;
+  readonly kind: 'video' | 'sprite' | 'image';
+  readonly anchor: 'bottom-right' | 'bottom-left' | 'top-right' | 'top-left';
+  readonly size: { readonly width: number; readonly height: number };
+  readonly interaction: { readonly draggable: boolean; readonly clickBubble: boolean };
+  readonly states: Readonly<Record<string, PluginUiOverlayState>>;
+}
+
+export interface PluginUiOverlaysResponse {
+  readonly overlays: PluginUiOverlay[];
+}
+
 export interface PluginMarketSource {
   readonly id: string;
   readonly name: string;
@@ -101,6 +126,15 @@ export interface PluginGithubInstallResponse {
 
 export interface PluginsClient {
   list(token: string, options?: { signal?: AbortSignal }): Promise<GatewayPluginInfo[]>;
+  /** UI 扩展：当前激活插件声明的 overlay 描述符（含绝对素材 URL）。 */
+  getUiOverlays(token: string, options?: { signal?: AbortSignal }): Promise<PluginUiOverlay[]>;
+  /**
+   * UI 扩展：取回一个 overlay 素材的字节。
+   *
+   * 素材路由需要 Bearer 鉴权，而 `<img>` / `<video>` 无法带自定义头，
+   * 所以由调用方先取 Blob 再转 object URL——**不要**把 token 拼进素材 URL。
+   */
+  fetchUiAsset(token: string, url: string, options?: { signal?: AbortSignal }): Promise<Blob>;
   install(
     token: string,
     payload: { path: string; force?: boolean },
@@ -213,6 +247,29 @@ export function createPluginsClient(baseUrl: string): PluginsClient {
           }),
       });
       return data.plugins ?? [];
+    },
+
+    async getUiOverlays(token, options) {
+      const data = await performPluginsRequest<PluginUiOverlaysResponse>({
+        actionLabel: '读取插件界面挂件',
+        request: () =>
+          fetchWithTimeout(`${baseUrl}/plugins/ui`, {
+            headers: authHeader(token),
+            signal: options?.signal,
+          }),
+      });
+      return data.overlays ?? [];
+    },
+
+    async fetchUiAsset(token, url, options) {
+      const response = await fetchWithTimeout(url, {
+        headers: authHeader(token),
+        signal: options?.signal,
+      });
+      if (!response.ok) {
+        throw new HttpError('读取插件素材失败。', response.status);
+      }
+      return response.blob();
     },
 
     async install(token, payload) {

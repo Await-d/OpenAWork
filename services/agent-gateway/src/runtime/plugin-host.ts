@@ -250,8 +250,8 @@ export function stopPluginHotReload(): void {
 // -----------------------------------------------------------------
 
 /** @internal Test only — register a synthetic V1 plugin in-process. */
-export function _registerPluginForTest(source: string, hooks: PluginHooks): void {
-  getPluginRegistry().activateV1(source, hooks);
+export function _registerPluginForTest(source: string, hooks: PluginHooks): Promise<void> {
+  return getPluginRegistry().activateV1(source, hooks);
 }
 
 /** @internal Test only — clear all loaded plugins (and reset init flag). */

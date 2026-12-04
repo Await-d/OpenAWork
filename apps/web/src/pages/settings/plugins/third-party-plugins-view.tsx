@@ -7,6 +7,7 @@
 import { useState } from 'react';
 import type { ReactElement, ReactNode } from 'react';
 import type { GatewayPluginInfo } from '@openAwork/web-client';
+import { PluginOverlayToggles } from './plugin-overlay-toggles.js';
 
 export interface ThirdPartyPluginsViewProps {
   /** 第三方插件清单（内置组已由容器过滤）。 */
@@ -280,6 +281,10 @@ function PluginRow({
           {plugin.source}
         </div>
       ) : null}
+
+      {/* 界面挂件开关：描述符来自 `GET /plugins/ui`（Host 已拉过），这里只过滤。
+          没装挂件 / 还没拉到 / 插件已停用时组件自己返回 null，不留空标题。 */}
+      {installId ? <PluginOverlayToggles installId={installId} /> : null}
     </li>
   );
 }

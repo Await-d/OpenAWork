@@ -55,6 +55,8 @@ export interface TrackedPlugin {
   readonly options: Readonly<Record<string, unknown>>;
   /** Local entrypoint file to watch for hot reload. */
   readonly watchPath?: string;
+  /** Local plugin root; enables `openawork.ui.overlays` for this plugin. */
+  readonly installDir?: string;
   /** Whether activation succeeded. */
   readonly active: boolean;
   /** True when the user disabled the plugin (activation skipped). */
@@ -129,6 +131,8 @@ async function activateResolvedSource(
 
   const definition = mod.default;
   const watchPath = watchTargetFor(resolved)?.path;
+  // 供 UI 扩展与热重载使用：包根目录（package 型 source 没有本地根）。
+  const installDir = resolved.installDir;
 
   if (isEffectOrPromisePlugin(definition)) {
     if (registry.hasActive(definition.id)) {
@@ -141,6 +145,7 @@ async function activateResolvedSource(
           entrypoint: resolved.entrypoint,
           options,
           ...(watchPath === undefined ? {} : { watchPath }),
+          ...(installDir === undefined ? {} : { installDir }),
           active: true,
         },
       };
@@ -155,12 +160,17 @@ async function activateResolvedSource(
           entrypoint: resolved.entrypoint,
           options,
           ...(watchPath === undefined ? {} : { watchPath }),
+          ...(installDir === undefined ? {} : { installDir }),
           active: false,
           disabled: true,
         },
       };
     }
-    await registry.activate(definition, { source: resolved.spec, options });
+    await registry.activate(definition, {
+      source: resolved.spec,
+      options,
+      ...(installDir === undefined ? {} : { installDir }),
+    });
     const failure = registry
       .list()
       .find(
@@ -190,6 +200,7 @@ async function activateResolvedSource(
           entrypoint: resolved.entrypoint,
           options,
           ...(watchPath === undefined ? {} : { watchPath }),
+          ...(installDir === undefined ? {} : { installDir }),
           active: true,
         },
       };
@@ -202,6 +213,7 @@ async function activateResolvedSource(
           entrypoint: resolved.entrypoint,
           options,
           ...(watchPath === undefined ? {} : { watchPath }),
+          ...(installDir === undefined ? {} : { installDir }),
           active: false,
           disabled: true,
         },
@@ -216,7 +228,14 @@ async function activateResolvedSource(
     if (!hooks || typeof hooks !== 'object') {
       return { error: 'factory returned no hooks' };
     }
-    registry.activateV1(resolved.spec, hooks);
+    // `installId` 与 `installIdForSource` 同口径：落盘目录名就是 installId。
+    // 没有它 `deactivate` 不会注销 UI 描述符（`plugin.installId` 为空），
+    // 而且 `tryRegisterUiExtensions` 会直接早退（它要求两者都有值）。
+    const v1InstallId = installDir === undefined ? undefined : basename(installDir);
+    await registry.activateV1(resolved.spec, hooks, {
+      ...(v1InstallId === undefined ? {} : { installId: v1InstallId }),
+      ...(installDir === undefined ? {} : { installDir }),
+    });
     return {
       tracked: {
         spec: resolved.spec,
@@ -224,6 +243,7 @@ async function activateResolvedSource(
         entrypoint: resolved.entrypoint,
         options,
         ...(watchPath === undefined ? {} : { watchPath }),
+        ...(installDir === undefined ? {} : { installDir }),
         active: true,
       },
     };
@@ -415,6 +435,7 @@ async function reloadTrackedPlugin(plugin: TrackedPlugin): Promise<void> {
     kind: plugin.entrypoint.startsWith('file://') ? 'file' : 'package',
     entrypoint: plugin.entrypoint,
     ...(plugin.watchPath === undefined ? {} : { watchPath: plugin.watchPath }),
+    ...(plugin.installDir === undefined ? {} : { installDir: plugin.installDir }),
   };
   const attempt = await activateResolvedSource(resolved, plugin.options, registry, true);
   if ('error' in attempt) {

@@ -8,6 +8,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { createPluginsClient } from '@openAwork/web-client';
 import type { GatewayPluginInfo } from '@openAwork/web-client';
+import { usePluginOverlaysStore } from '../../../stores/plugin-overlays.js';
 
 interface UseThirdPartyPluginsArgs {
   gatewayUrl: string;
@@ -35,6 +36,20 @@ export interface UseThirdPartyPluginsResult {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * 通知挂件宿主重新拉取描述符。
+ *
+ * **每个改变插件集合的操作都必须调它**（安装 / 卸载 / 重载 / 启停）。宿主只在
+ * 挂载与 token 变化时拉 `/plugins/ui`，而这些操作都不改 token——漏调的现场是
+ * 「插件列表显示 active，页面上却始终没有挂件」，只有整页刷新才出现。
+ *
+ * 停用 / 启用也要调：`/plugins/ui` 只聚合**已启用**插件的描述符，停用后挂件
+ * 必须消失、启用后必须回来。
+ */
+function notifyOverlaysChanged(): void {
+  usePluginOverlaysStore.getState().requestRefresh();
 }
 
 /**
@@ -115,6 +130,7 @@ export function useThirdPartyPlugins({
               : `已安装 ${result.install.installId}，但激活失败：${state.error ?? '未知错误'}`,
         );
         await load();
+        notifyOverlaysChanged();
         return true;
       },
     });
@@ -132,6 +148,7 @@ export function useThirdPartyPlugins({
         await createPluginsClient(gatewayUrl).remove(token, installId);
         setStatusMessage(`已卸载 ${installId}。`);
         await load();
+        notifyOverlaysChanged();
         return true;
       },
     });
@@ -153,6 +170,7 @@ export function useThirdPartyPlugins({
             : `重载 ${installId} 未激活：${result.error ?? '未知错误'}`,
         );
         await load();
+        notifyOverlaysChanged();
       },
     });
   }
@@ -169,6 +187,7 @@ export function useThirdPartyPlugins({
         await createPluginsClient(gatewayUrl).disable(token, pluginId);
         setStatusMessage(`已停用 ${pluginId}，可随时启用恢复。`);
         await load();
+        notifyOverlaysChanged();
       },
     });
   }
@@ -189,6 +208,7 @@ export function useThirdPartyPlugins({
             : `启用 ${pluginId} 未激活：${result.error ?? '未知错误'}`,
         );
         await load();
+        notifyOverlaysChanged();
       },
     });
   }

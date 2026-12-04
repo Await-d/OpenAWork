@@ -33,7 +33,7 @@ describe('v1 hook shim', () => {
   it('maps chat.message onto session.prompt with the legacy two-argument shape', async () => {
     const seen: { sessionID: string; modelId?: string; messageID?: string }[] = [];
 
-    _registerPluginForTest('legacy-message', {
+    await _registerPluginForTest('legacy-message', {
       'chat.message': (input, output) => {
         seen.push({
           sessionID: input.sessionID,
@@ -59,7 +59,7 @@ describe('v1 hook shim', () => {
   it('maps chat.params onto session.context and folds mutations back', async () => {
     const seen: { sessionID: string; modelId: string }[] = [];
 
-    _registerPluginForTest('legacy-params', {
+    await _registerPluginForTest('legacy-params', {
       'chat.params': (input, output) => {
         seen.push({ sessionID: input.sessionID, modelId: input.modelId });
         output.temperature = 0;
@@ -78,7 +78,7 @@ describe('v1 hook shim', () => {
   });
 
   it('preserves the tool.execute.after title field through the shim', async () => {
-    _registerPluginForTest('legacy-after', {
+    await _registerPluginForTest('legacy-after', {
       'tool.execute.after': (_input, output) => {
         output.title = 'renamed by plugin';
       },

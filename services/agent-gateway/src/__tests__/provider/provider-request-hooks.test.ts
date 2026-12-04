@@ -183,7 +183,7 @@ describe('request.body hook 接线', () => {
 describe('runUpstreamGenerate() 派发 chat.params', () => {
   it('插件设置的采样参数在非流式路径生效，sessionID 缺省为空串', async () => {
     const seen: Array<{ sessionID: string; modelId: string }> = [];
-    _registerPluginForTest('test-chat-params', {
+    await _registerPluginForTest('test-chat-params', {
       'chat.params': (input, output) => {
         seen.push({ sessionID: input.sessionID, modelId: input.modelId });
         output.temperature = 0;
@@ -217,7 +217,7 @@ describe('runUpstreamGenerate() 派发 chat.params', () => {
 
   it('传入 sessionId 时按约定派发，插件未改动时保持调用方参数', async () => {
     const seen: string[] = [];
-    _registerPluginForTest('test-chat-params-recorder', {
+    await _registerPluginForTest('test-chat-params-recorder', {
       'chat.params': (input) => {
         seen.push(input.sessionID);
       },
@@ -244,7 +244,7 @@ describe('runUpstreamGenerate() 派发 chat.params', () => {
   });
 
   it('流式路径共用同一合并语义（重构回归）', async () => {
-    _registerPluginForTest('test-chat-params-stream', {
+    await _registerPluginForTest('test-chat-params-stream', {
       'chat.params': (_input, output) => {
         output.temperature = 0;
         output.options['presencePenalty'] = 0.25;

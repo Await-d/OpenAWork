@@ -46,7 +46,7 @@ describe('plugin-host', () => {
   });
 
   it('dispatches tool.execute.before and propagates mutated args back', async () => {
-    _registerPluginForTest('test-plugin', {
+    await _registerPluginForTest('test-plugin', {
       'tool.execute.before': (_input, output) => {
         // Plugin redacts the `secret` field of the rawInput.
         const args = output.args as Record<string, unknown>;
@@ -62,14 +62,14 @@ describe('plugin-host', () => {
 
   it('runs hooks in registration order so later plugins see earlier mutations', async () => {
     const trace: string[] = [];
-    _registerPluginForTest('plugin-A', {
+    await _registerPluginForTest('plugin-A', {
       'tool.execute.before': (_input, output) => {
         trace.push('A');
         const args = output.args as Record<string, unknown>;
         output.args = { ...args, level: 'A' };
       },
     });
-    _registerPluginForTest('plugin-B', {
+    await _registerPluginForTest('plugin-B', {
       'tool.execute.before': (_input, output) => {
         trace.push('B');
         const args = output.args as Record<string, unknown>;
@@ -90,12 +90,12 @@ describe('plugin-host', () => {
     const downstream = vi.fn();
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     try {
-      _registerPluginForTest('crashy', {
+      await _registerPluginForTest('crashy', {
         'tool.execute.before': () => {
           throw new Error('plugin oops');
         },
       });
-      _registerPluginForTest('downstream', {
+      await _registerPluginForTest('downstream', {
         'tool.execute.before': downstream,
       });
 
@@ -115,7 +115,7 @@ describe('plugin-host', () => {
   });
 
   it('dispatches tool.execute.after with the final output and metadata mutable', async () => {
-    _registerPluginForTest('test', {
+    await _registerPluginForTest('test', {
       'tool.execute.after': (_input, output) => {
         output.output = `${String(output.output)} [via plugin]`;
         output.metadata['plugin-touched'] = true;
@@ -134,7 +134,7 @@ describe('plugin-host', () => {
   });
 
   it('dispatches chat.params with mutable temperature/options', async () => {
-    _registerPluginForTest('test', {
+    await _registerPluginForTest('test', {
       'chat.params': (_input, output) => {
         // Force determinism.
         output.temperature = 0;

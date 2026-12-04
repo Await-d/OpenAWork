@@ -12,7 +12,7 @@
  */
 
 import { readdir, stat } from 'node:fs/promises';
-import { isAbsolute, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { resolveGatewayDataDir } from '../infra/storage-paths.js';
 
@@ -26,6 +26,14 @@ export interface ResolvedPluginSource {
   readonly entrypoint: string;
   /** Local file/directory to watch for hot reload. */
   readonly watchPath?: string;
+  /**
+   * Plugin package root, when the source is local.
+   *
+   * UI extensions resolve `package.json` and asset files relative to this
+   * directory; package-specifier sources have no local root and therefore
+   * cannot declare overlays.
+   */
+  readonly installDir?: string;
 }
 
 /** Entrypoint candidates checked inside a plugin directory, in order. */
@@ -98,8 +106,15 @@ export async function resolvePluginSpec(
       kind: 'directory',
       entrypoint: pathToFileURL(entry).href,
       watchPath: absolute,
+      installDir: absolute,
     };
   }
 
-  return { spec, kind: 'file', entrypoint: pathToFileURL(absolute).href, watchPath: absolute };
+  return {
+    spec,
+    kind: 'file',
+    entrypoint: pathToFileURL(absolute).href,
+    watchPath: absolute,
+    installDir: dirname(absolute),
+  };
 }

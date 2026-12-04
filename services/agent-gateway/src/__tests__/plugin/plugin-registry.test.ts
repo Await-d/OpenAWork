@@ -189,7 +189,7 @@ describe('plugin registry (v2 runtime)', () => {
     const registry = getPluginRegistry();
     const trace: string[] = [];
 
-    _registerPluginForTest('legacy', {
+    await _registerPluginForTest('legacy', {
       'tool.execute.before': (_input, output) => {
         trace.push('v1');
         (output.args as Record<string, unknown>)['legacy'] = true;
