@@ -19,6 +19,13 @@ packages/resources/resources/skills/reference/
 # 改写它就等于动设计稿本身，收益不及「让门禁稳定通过」。
 apps/web/harness/design-proposals/dispatch-layouts.html
 
+# CLI fork 的上游快照（Rust 源码 + 第三方 vendored 目录）：保留上游格式，
+# 由本仓库的 Prettier 改写只会制造与上游的永久 diff，并在每次升级时冲突。
+# `cli/target/` 已被 `cli/.gitignore` 忽略、不会入库，但 **Prettier 不读
+# .gitignore**，只能在这里显式排除，否则 `format:check` 会扫到 Rust 构建产物
+# 直接报上千条 warn（并因读二进制文件报 Invalid string length）。
+cli/
+
 # 本地部署目录（不在版本控制中，见 .gitignore 的 deploy/）
 deploy/
 
