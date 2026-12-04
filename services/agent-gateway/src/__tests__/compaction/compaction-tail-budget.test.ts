@@ -136,9 +136,14 @@ describe('selectTailByTokenBudget', () => {
 });
 
 describe('estimateMessageTokens', () => {
-  it('counts ~1 token per 4 characters of text content', () => {
+  it('counts Latin text at about 4 characters per token', () => {
     const m = userMsg('u1', 'a'.repeat(40));
     expect(estimateMessageTokens(m)).toBe(10);
+  });
+
+  it('counts CJK text consistently with request budgeting', () => {
+    const m = userMsg('u2', '中'.repeat(40));
+    expect(estimateMessageTokens(m)).toBe(40);
   });
 });
 

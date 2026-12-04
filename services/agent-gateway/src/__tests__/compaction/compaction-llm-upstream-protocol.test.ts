@@ -13,6 +13,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Effect } from 'effect';
 import type { ModelRouteConfig } from '../../provider/model-router.js';
+import { createCompactionRequestPrefix } from '../../compaction/compaction-request-prefix.js';
+import { createMessagePrefixFingerprints } from '../../routes/stream-model-request.js';
 
 const mocks = vi.hoisted(() => ({
   runUpstreamGenerate: vi.fn(),
@@ -45,6 +47,96 @@ function createRoute(overrides?: Partial<ModelRouteConfig>): ModelRouteConfig {
 }
 
 describe('callCompactionLlm — upstreamProtocol forwarding', () => {
+  it('reuses the original system, tool declarations and conversation prefix when they fit', async () => {
+    mocks.runUpstreamGenerate.mockReturnValue(
+      Effect.succeed({
+        text: 'summary text',
+        inputTokens: 2,
+        outputTokens: 1,
+        finishReason: 'stop',
+      }),
+    );
+    const system = [
+      {
+        type: 'text' as const,
+        text: 'Stable system prefix',
+        cache: { type: 'ephemeral' as const },
+      },
+    ];
+    const tools = {
+      read: { name: 'read', description: 'Read files', inputSchema: { type: 'object' } },
+    };
+    const nativeMessage = {
+      role: 'user' as const,
+      content: [{ type: 'text' as const, text: 'Original conversation' }],
+    };
+    await callCompactionLlm({
+      route: createRoute(),
+      conversationMessages: [{ role: 'user', content: 'model fallback' }],
+      nativePrefix: {
+        ...createCompactionRequestPrefix({
+          system,
+          tools,
+          thinking: undefined,
+          messageFingerprints: createMessagePrefixFingerprints([nativeMessage]),
+          firstHistoryMessageId: 'turn-1',
+          route: createRoute(),
+        }),
+        messages: [nativeMessage],
+      },
+    });
+    const request = mocks.runUpstreamGenerate.mock.calls[0]?.[0] as
+      | {
+          system?: unknown;
+          messages?: unknown[];
+          tools?: unknown;
+          preserveRequestPrefix?: boolean;
+        }
+      | undefined;
+    expect(request?.system).toEqual([...system, { type: 'text', text: expect.any(String) }]);
+    expect(JSON.stringify(request?.system)).toContain('上下文压缩助手');
+    expect(request?.messages?.[0]).toBe(nativeMessage);
+    expect(request?.messages?.[1]).toMatchObject({ role: 'user' });
+    expect(request?.tools).toBe(tools);
+    expect(request?.preserveRequestPrefix).toBe(true);
+  });
+
+  it('rejects mismatched cache prefixes and uses the history-reconstruction fallback', async () => {
+    mocks.runUpstreamGenerate.mockReturnValue(
+      Effect.succeed({
+        text: 'summary text',
+        inputTokens: 2,
+        outputTokens: 1,
+        finishReason: 'stop',
+      }),
+    );
+    await callCompactionLlm({
+      route: createRoute(),
+      conversationMessages: [{ role: 'user', content: 'safe reconstructed history' }],
+      nativePrefix: {
+        ...createCompactionRequestPrefix({
+          system: [{ type: 'text', text: 'stale system prefix', cache: { type: 'ephemeral' } }],
+          tools: undefined,
+          thinking: undefined,
+          messageFingerprints: ['stale-fingerprint'],
+          firstHistoryMessageId: 'turn-1',
+          route: createRoute(),
+        }),
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'different user history' }] }],
+      },
+    });
+    const request = mocks.runUpstreamGenerate.mock.calls[0]?.[0] as
+      | {
+          system?: unknown;
+          preserveRequestPrefix?: boolean;
+          messages?: readonly { content?: unknown }[];
+        }
+      | undefined;
+    expect(JSON.stringify(request?.system)).not.toContain('stale system prefix');
+    expect(request?.preserveRequestPrefix).toBeUndefined();
+    expect(JSON.stringify(request?.messages)).toContain('safe reconstructed history');
+  });
+
   beforeEach(() => {
     mocks.runUpstreamGenerate.mockReset();
   });

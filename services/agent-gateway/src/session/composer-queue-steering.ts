@@ -34,6 +34,12 @@
  *    不动，这条消息会卡在 `steering` 上：回合内插入点跳过它、回合收尾的 auto-run 也不会
  *    轮到它（不是队首时），用户看到的就是「点了立刻发送，永远不发」。降级之后它会走
  *    客户端发送路径（客户端手上有真实 Blob，能正常上传附件）。
+ * 5. **每次真的动了队列都要发 `composer_queue.changed`**：客户端面板里的条目是它自己
+ *    水合出来的副本，只有收到脏标记才会重读。落库成功那条 `user_message` 事件只能覆盖
+ *    「本端正挂在流上」的情形——客户端没 attach（WS 抖动 / 换端）、或这条被降级 / 丢弃时
+ *    都收不到，于是面板会一直挂着一条服务端早已不在的待发行（现场：消息明明发出去了，
+ *    界面还显示「待发」，必须切会话或刷新才消失）。脏标记走的是通知 WS，与会话流是否
+ *    连着无关，是这条链路的兜底。
  *
  * ## 已知边界
  *
@@ -47,6 +53,7 @@
 import type { InputImageContent } from '@openAwork/shared';
 import { describeError, logGatewayWarn } from '../infra/gateway-logger.js';
 import { MESSAGE_HARD_MAX_CHARS } from '../infra/message-limits-store.js';
+import { publishComposerQueueDirty } from './composer-queue-events-bus.js';
 import {
   claimComposerQueueItem,
   COMPOSER_QUEUE_CLAIM_LEASE_MS,
@@ -155,20 +162,37 @@ export function takeComposerQueueSteeringMessage(input: {
   const payload = resolveSteeringPayload(head);
   if (payload.kind === 'unusable') {
     if (payload.drop) {
-      removeComposerQueueItem({
+      const removed = removeComposerQueueItem({
         itemId: head.id,
         sessionId: input.sessionId,
         userId: input.userId,
       });
+      if (removed) {
+        publishComposerQueueDirty({
+          reason: 'removed',
+          sessionId: input.sessionId,
+          userId: input.userId,
+        });
+      }
       return null;
     }
     // 网关侧装配不出来 → 降级为普通排队，交给客户端发送路径（见文件头不变量 4）。
-    setComposerQueueItemDeliveryMode({
+    const downgraded = setComposerQueueItemDeliveryMode({
       deliveryMode: 'queued',
       itemId: head.id,
       sessionId: input.sessionId,
       userId: input.userId,
     });
+    if (downgraded) {
+      // 投递语义是队列的**可见状态**（面板上「排队」与「立刻发送」是两个 chip），别端
+      // 必须跟着改。reason 复用 `enqueued`：脏标记只表达「队列变了」，与 HTTP 的
+      // delivery 路由同一口径。
+      publishComposerQueueDirty({
+        reason: 'enqueued',
+        sessionId: input.sessionId,
+        userId: input.userId,
+      });
+    }
     logGatewayWarn('待发队列立刻发送：附件无法在网关侧重建，已降级为排队发送', {
       itemId: head.id,
       sessionId: input.sessionId,
@@ -208,6 +232,14 @@ export function takeComposerQueueSteeringMessage(input: {
     return null;
   }
 
+  // 出队成功即广播（见文件头不变量 5）。必须**在删除之后**发：客户端收到脏标记会立刻
+  // 重读全量队列，早于删除发会让它读回一条马上就不存在的条目。
+  publishComposerQueueDirty({
+    reason: 'removed',
+    sessionId: input.sessionId,
+    userId: input.userId,
+  });
+
   return {
     inputParts: payload.inputParts,
     itemId: head.id,
@@ -241,10 +273,17 @@ export function takeComposerQueueSteeringMessage(input: {
  */
 export function restoreConsumedSteeringMessage(
   message: ComposerQueueSteeringMessage,
-  context: { sessionId: string },
+  context: { sessionId: string; userId: string },
 ): void {
   try {
     message.restore();
+    // 取走时已经广播过 `removed`，各端本地副本早已被摘掉；回填成功必须再广播一次
+    // `enqueued`，否则这条消息在别的端会「凭空消失」（服务端有、面板没有）。
+    publishComposerQueueDirty({
+      reason: 'enqueued',
+      sessionId: context.sessionId,
+      userId: context.userId,
+    });
   } catch (error) {
     logGatewayWarn('待发队列立刻发送：条目回填失败（消息可能丢失）', {
       itemId: message.itemId,

@@ -40,7 +40,7 @@ import { parseBody, parseParams } from '../infra/parse-request.js';
 import { startRequestWorkflow } from '../runtime/request-workflow.js';
 import { purgeComposerQueueAttachments } from '../session/composer-queue-artifact-purge.js';
 import {
-  publishComposerQueueChanged,
+  publishComposerQueueDirty,
   type ComposerQueueChangeReason,
 } from '../session/composer-queue-events-bus.js';
 import {
@@ -170,13 +170,7 @@ function publishQueueChanged(input: {
   sessionId: string;
   userId: string;
 }): void {
-  publishComposerQueueChanged({
-    reason: input.reason,
-    sessionId: input.sessionId,
-    timestamp: Date.now(),
-    type: 'composer_queue.changed',
-    userId: input.userId,
-  });
+  publishComposerQueueDirty(input);
 }
 
 function toAttachmentPayload(attachments: ComposerQueueAttachment[]): unknown[] {

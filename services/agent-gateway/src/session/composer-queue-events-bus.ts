@@ -85,6 +85,31 @@ export function publishComposerQueueChanged(event: ComposerQueueChangedEvent): v
   bus.publish(event);
 }
 
+/**
+ * 发布一次「队列变了」脏标记（补齐 `timestamp` 与 `type` 的便捷封装）。
+ *
+ * 收敛到这里而不是各调用方内联：`type` 字面量写错一处就是「客户端永远收不到该变化」，
+ * 而 TypeScript 只能校验字面量类型、拦不住「忘了发」。HTTP 写路由与**服务端消费方**
+ * （回合内插入 / 自动续跑）共用它，口径只有一份。
+ *
+ * ⚠️ 服务端消费也必须发：客户端面板的条目来自它自己水合出来的快照，只有收到脏标记才会
+ * 重读。少了这一帧，条目就永远挂在面板上——而服务端早已把它出队（现场表现：消息明明
+ * 发出去了，界面还显示「待发」，必须切会话 / 刷新才消失）。
+ */
+export function publishComposerQueueDirty(input: {
+  reason: ComposerQueueChangeReason;
+  sessionId: string;
+  userId: string;
+}): void {
+  publishComposerQueueChanged({
+    reason: input.reason,
+    sessionId: input.sessionId,
+    timestamp: Date.now(),
+    type: 'composer_queue.changed',
+    userId: input.userId,
+  });
+}
+
 export function subscribeToComposerQueueEvents(listener: ComposerQueueEventsListener): () => void {
   return bus.subscribe(listener);
 }

@@ -1,10 +1,4 @@
-/**
- * 未配置专职压缩模型时，压缩应优先落到 fast 通道，而不是主对话模型。
- *
- * 压缩读的正是接近窗口上限的历史：用最慢最贵的主模型去读它，是最容易撞上
- * 120s 总时限与限流的组合。`active_selection` 里的 `fast` 本来就是为辅助调用
- * 准备的通道，压缩属于同一类负载。
- */
+/** 自动压缩必须使用当前回合实际使用的主路由。 */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Message } from '@openAwork/shared';
 
@@ -94,8 +88,6 @@ const mainRoute = {
   requestOverrides: {},
   supportsThinking: false,
 };
-const fastRoute = { ...mainRoute, model: 'fast-model' };
-const auxiliaryRoute = { ...mainRoute, model: 'compaction-model' };
 
 const message = (id: string, role: Message['role']): Message => ({
   id,
@@ -137,9 +129,6 @@ beforeEach(() => {
     provider: { id: 'p' },
     modelId: 'fast-model',
   });
-  mocks.resolveCompactionRoute.mockImplementation((_provider: unknown, modelId: string) =>
-    modelId === 'fast-model' ? fastRoute : auxiliaryRoute,
-  );
   mocks.executeSessionCompaction.mockResolvedValue({
     durableSummary: { newlySummarizedMessages: 1, totalRepresentedMessages: 1, signature: 'sig' },
     metadataJson: '{"compacted":true}',
@@ -148,35 +137,17 @@ beforeEach(() => {
   });
 });
 
-describe('压缩模型的回退链', () => {
-  it('falls back to the fast channel when no dedicated compaction model is configured', async () => {
-    const result = await orchestrateAutomaticCompaction(proactiveInput());
-
-    expect(result).toMatchObject({ triggered: true });
-    expect(mocks.executeSessionCompaction).toHaveBeenCalledTimes(1);
-    const input = mocks.executeSessionCompaction.mock.calls[0]?.[0] as { route: { model: string } };
-    expect(input.route.model).toBe('fast-model');
-  });
-
-  it('prefers the dedicated compaction model over the fast channel', async () => {
-    mocks.getCompactionProviderConfig.mockResolvedValue({
-      provider: { id: 'p' },
-      modelId: 'compaction-model',
-    });
-
-    await orchestrateAutomaticCompaction(proactiveInput());
-
-    const input = mocks.executeSessionCompaction.mock.calls[0]?.[0] as { route: { model: string } };
-    expect(input.route.model).toBe('compaction-model');
-    expect(mocks.getFastProviderConfig).not.toHaveBeenCalled();
-  });
-
-  it('keeps the main route when neither selection exists', async () => {
-    mocks.getFastProviderConfig.mockResolvedValue(null);
-
-    await orchestrateAutomaticCompaction(proactiveInput());
-
-    const input = mocks.executeSessionCompaction.mock.calls[0]?.[0] as { route: { model: string } };
-    expect(input.route.model).toBe('main-model');
-  });
+describe('自动压缩模型路由', () => {
+  it.each([null, { provider: { id: 'dedicated' }, modelId: 'compaction-model' }])(
+    '不使用专用或 fast 模型：%j',
+    async (selection) => {
+      mocks.getCompactionProviderConfig.mockResolvedValue(selection);
+      const result = await orchestrateAutomaticCompaction(proactiveInput());
+      expect(result.triggered).toBe(true);
+      expect(mocks.executeSessionCompaction).toHaveBeenCalledTimes(1);
+      expect(mocks.executeSessionCompaction.mock.calls[0]?.[0]?.route).toBe(mainRoute);
+      expect(mocks.getFastProviderConfig).not.toHaveBeenCalled();
+      expect(mocks.getCompactionProviderConfig).not.toHaveBeenCalled();
+    },
+  );
 });

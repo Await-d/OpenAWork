@@ -11,10 +11,10 @@ function usage(inputTokens: number): StreamUsageSummary {
 }
 
 describe('生产 V2 overflow gate parity seam', () => {
-  it('128K context 在 107,999 不触发、108,000 触发', () => {
+  it('128K context 在 89,599 不触发、89,600 触发', () => {
     expect(
       resolveModelRoundOverflow({
-        usage: usage(107_999),
+        usage: usage(89_599),
         effectiveContextWindow: 128_000,
         modelMaxOutputTokens: 32_000,
         contextLimitError: null,
@@ -23,7 +23,7 @@ describe('生产 V2 overflow gate parity seam', () => {
 
     expect(
       resolveModelRoundOverflow({
-        usage: usage(108_000),
+        usage: usage(89_600),
         effectiveContextWindow: 128_000,
         modelMaxOutputTokens: 32_000,
         contextLimitError: null,
@@ -32,16 +32,16 @@ describe('生产 V2 overflow gate parity seam', () => {
   });
 
   it('compactionBuffer 抬高预留余量后，同一用量更早触发', () => {
-    // 默认余量 = max(128K×15%, 16K) 再抬到输出预留 20K → 阈值 108K。
+    // 默认余量 = max(128K×30%, 16K) = 38.4K → 阈值 89.6K。
     const defaultBuffer = resolveModelRoundOverflow({
-      usage: usage(107_999),
+      usage: usage(89_599),
       effectiveContextWindow: 128_000,
       modelMaxOutputTokens: 32_000,
       contextLimitError: null,
     });
     // 余量 50K → 阈值 78K，同一用量已越过阈值。
     const wideBuffer = resolveModelRoundOverflow({
-      usage: usage(107_999),
+      usage: usage(89_599),
       effectiveContextWindow: 128_000,
       modelMaxOutputTokens: 32_000,
       compactionBuffer: 50_000,

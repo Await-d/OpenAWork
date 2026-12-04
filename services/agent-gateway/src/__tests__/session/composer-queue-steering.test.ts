@@ -8,8 +8,12 @@
  * 循环的一部分；这里只保证「取走哪一条、取不到时怎么收场」这两件事不会错。
  */
 
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import type * as DbModule from '../../infra/db.js';
+import {
+  subscribeToComposerQueueEvents,
+  type ComposerQueueChangedEvent,
+} from '../../session/composer-queue-events-bus.js';
 import {
   enqueueComposerQueueItem,
   getComposerQueueItem,
@@ -221,5 +225,74 @@ describe('takeComposerQueueSteeringMessage', () => {
     });
     expect(restored?.deliveryMode).toBe('steering');
     expect(restored?.enqueuedAt).toBe(10);
+  });
+});
+
+/**
+ * 广播契约：服务端消费同样必须发 `composer_queue.changed`。
+ *
+ * 现场缺陷：网关把 steering 条目取走并落库后，客户端面板仍显示那条待发消息，
+ * 必须切会话 / 刷新才消失——因为客户端面板里的条目是它自己水合出来的副本，
+ * 只有收到脏标记才会重读。回合内插入成功时 `user_message` 事件恰好替它兜了一次，
+ * 但「客户端没 attach」「条目被降级 / 丢弃」「由 auto-run 消费」这几种情形都没有那条
+ * 事件，于是面板停在旧值上，且没有任何报错可循。
+ */
+describe('composer_queue.changed 广播', () => {
+  let received: ComposerQueueChangedEvent[] = [];
+  let unsubscribe: (() => void) | null = null;
+
+  beforeEach(() => {
+    received = [];
+    unsubscribe = subscribeToComposerQueueEvents((event) => received.push(event));
+  });
+
+  afterEach(() => {
+    unsubscribe?.();
+    unsubscribe = null;
+  });
+
+  it('出队成功发 removed（且只发一次）', () => {
+    seed({ deliveryMode: 'steering', enqueuedAt: 10, itemId: 'steer', text: '立刻发送' });
+
+    expect(take()?.itemId).toBe('steer');
+
+    expect(received).toHaveLength(1);
+    expect(received[0]).toMatchObject({
+      reason: 'removed',
+      sessionId: SESSION_ID,
+      type: 'composer_queue.changed',
+      userId: OWNER_ID,
+    });
+  });
+
+  it('没有可插条目时不发（避免各端白拉一次全量）', () => {
+    seed({ enqueuedAt: 10, itemId: 'queued-only', text: '普通排队' });
+
+    expect(take()).toBeNull();
+    expect(received).toHaveLength(0);
+  });
+
+  it('降级为排队发 enqueued（别端的面板要改回「待发」chip）', () => {
+    seed({
+      attachmentItems: [{ id: 'f1', name: 'report.pdf', sizeBytes: 10, type: 'file' }],
+      deliveryMode: 'steering',
+      enqueuedAt: 10,
+      itemId: 'with-file',
+      text: '看这个文件',
+    });
+
+    expect(take()).toBeNull();
+
+    expect(received).toHaveLength(1);
+    expect(received[0]).toMatchObject({ reason: 'enqueued', sessionId: SESSION_ID });
+  });
+
+  it('空条目被丢弃发 removed（条目真的没了，别端必须摘掉）', () => {
+    seed({ deliveryMode: 'steering', enqueuedAt: 10, itemId: 'empty', text: '   ' });
+
+    expect(take()).toBeNull();
+
+    expect(received).toHaveLength(1);
+    expect(received[0]).toMatchObject({ reason: 'removed', sessionId: SESSION_ID });
   });
 });

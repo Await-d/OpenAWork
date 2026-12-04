@@ -3,8 +3,15 @@ import type { UnifiedMessage } from '../message/message-to-model-messages.js';
 import { Effect } from 'effect';
 import {
   runUpstreamGenerate,
+  type RunUpstreamGenerateInput,
   unifiedConversationToNativeMessages,
 } from '../v2-runtime/upstream/index.js';
+import { estimateProviderRequestTokens } from '../routes/stream-model-request.js';
+import {
+  matchCompactionRequestPrefix,
+  type CompactionRequestPrefix,
+} from './compaction-request-prefix.js';
+import type { Message } from '@openAwork/opencode-llm';
 import {
   COMPACTION_SYSTEM_PROMPT,
   buildCompactionUserPrompt,
@@ -189,6 +196,9 @@ function buildRetryTranscript(messages: UnifiedMessage[]): string {
 
 export interface CompactionLlmInput {
   conversationMessages: UnifiedMessage[];
+  nativePrefix?: CompactionRequestPrefix & {
+    messages: Message[];
+  };
   route: ModelRouteConfig;
   /** Session ID for prompt cache key routing. */
   sessionId?: string;
@@ -376,6 +386,53 @@ export async function callCompactionLlm(input: CompactionLlmInput): Promise<Comp
   const work = Promise.resolve().then(async () => {
     remainingMs();
     const callBudget = resolveCompactionCallBudget(input.route);
+    if (
+      input.nativePrefix &&
+      matchCompactionRequestPrefix(
+        input.nativePrefix,
+        input.route,
+        input.nativePrefix.messages,
+        input.nativePrefix.firstHistoryMessageId,
+      )
+    ) {
+      const { system, tools, thinking, messages: prefix } = input.nativePrefix;
+      const messages = [
+        ...prefix,
+        ...unifiedConversationToNativeMessages([
+          {
+            role: 'user',
+            content: [
+              COMPACTION_SYSTEM_PROMPT,
+              buildCompactionUserPrompt({ previousSummary: input.previousSummary }),
+            ].join('\n\n'),
+          },
+        ]),
+      ];
+      const window =
+        positiveInteger(input.route.contextWindowOverride) ??
+        positiveInteger(input.route.contextWindow) ??
+        DEFAULT_COMPACTION_CONTEXT_WINDOW;
+      const headroom = Math.min(2_048, Math.ceil(window * 0.02));
+      if (
+        estimateProviderRequestTokens({ system, messages, tools: tools ?? [] }) +
+          callBudget.outputTokens +
+          headroom <=
+        window
+      ) {
+        try {
+          return await generateCompactionSummary(input, budget, callBudget, {
+            system: [...system, { type: 'text', text: COMPACTION_SYSTEM_PROMPT }],
+            messages,
+            tools,
+            thinking,
+            preserveRequestPrefix: true,
+          });
+        } catch (error: unknown) {
+          remainingMs();
+          if (!isPtlError(error)) throw error;
+        }
+      }
+    }
     const chunks = splitConversationForCompaction(
       filterSystemMessages(input.conversationMessages),
       callBudget.inputTokens,
@@ -443,6 +500,21 @@ async function callCompactionLlmOnce(
     : [...(compactedMessages?.messages ?? []), { role: 'user', content: userPrompt }];
   const messages = unifiedConversationToNativeMessages(conversation);
 
+  return generateCompactionSummary(input, budget, callBudget, {
+    system: COMPACTION_SYSTEM_PROMPT,
+    messages,
+  });
+}
+
+async function generateCompactionSummary(
+  input: CompactionLlmInput,
+  budget: CompactionBudget,
+  callBudget: CompactionCallBudget,
+  request: Pick<
+    RunUpstreamGenerateInput,
+    'system' | 'messages' | 'tools' | 'thinking' | 'preserveRequestPrefix'
+  >,
+): Promise<CompactionLlmResult> {
   const timeoutMs = budget.remainingMs();
   const result = await Effect.runPromise(
     runUpstreamGenerate({
@@ -460,8 +532,7 @@ async function callCompactionLlmOnce(
         : {}),
       model: input.route.model,
       ...(input.sessionId ? { sessionId: input.sessionId } : {}),
-      system: COMPACTION_SYSTEM_PROMPT,
-      messages,
+      ...request,
       // 输出上限必须收敛：直接透传主模型的 `maxTokens` 会让「输入 + 输出」顶穿窗口，
       // 压缩请求自己先 PTL。这里改用压缩调用自己的预算。
       maxOutputTokens: callBudget.outputTokens,
@@ -477,6 +548,10 @@ async function callCompactionLlmOnce(
     { signal: budget.signal },
   );
   budget.remainingMs();
+
+  if (request.preserveRequestPrefix && result.finishReason === 'tool-calls') {
+    throw new Error('Compaction LLM returned tool calls instead of a summary');
+  }
 
   const summary = result.text.trim();
   if (!summary) {

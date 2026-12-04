@@ -1,4 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import type { RunEvent } from '@openAwork/shared';
+import { deriveRunEventBookend } from '../../session/run-event-envelope.js';
 import { appendSessionMessageV2 } from '../../message/message-v2-adapter.js';
 import {
   resumeAnsweredQuestionRequest,
@@ -237,6 +239,7 @@ describe('任务5权限/问题恢复真实 stream seam', { timeout: 30_000 }, ()
     if (!sessionContext) {
       throw new Error('任务 5 空历史会话未能从 SQLite 重载');
     }
+    const events: RunEvent[] = [];
     const result = await handleStreamRequest({
       headers: {},
       ip: '127.0.0.1',
@@ -254,10 +257,13 @@ describe('任务5权限/问题恢复真实 stream seam', { timeout: 30_000 }, ()
       sessionId: SESSION_ID,
       transport: 'SSE',
       user: { email: `${USER_ID}@test`, sub: USER_ID },
-      writeChunk: () => undefined,
+      writeChunk: (event) => events.push(event),
     });
 
-    // 本用例只关心一件事：首次 413 后必须停下，同一超限上下文不得重发。
+    expect(events.filter((event) => deriveRunEventBookend(event)?.terminal === true)).toEqual([
+      expect.objectContaining({ type: 'error' }),
+    ]);
+    // 首次 413 后必须停下，同一超限上下文不得重发。
     // 标题生成是独立的 fire-and-forget 辅助请求（且会话已有标题时不发），
     // 把它计入总请求数会让门禁依赖时序，因此直接过滤掉。
     const nonTitleRequests = upstream.requests.filter(

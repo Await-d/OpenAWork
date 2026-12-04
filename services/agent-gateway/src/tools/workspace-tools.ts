@@ -1,6 +1,6 @@
 import { promises as fsp, type Dirent, type Stats } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
-import { defaultIgnoreManager } from '@openAwork/agent-core';
+import { assertNotPolicyFilePath, defaultIgnoreManager } from '@openAwork/agent-core';
 import type { ToolDefinition } from '@openAwork/agent-core';
 import { formatAgentIgnoreDenial } from '../workspace/agentignore-denial.js';
 import type { FileBackupRef } from '@openAwork/shared';
@@ -287,6 +287,9 @@ function assertWritableWorkspacePath(
   if (defaultIgnoreManager.shouldProtect(safePath)) {
     throw new Error(formatAgentIgnoreDenial(target, safePath));
   }
+  // 策略文件自身需单独拒绝（`shouldProtect` 只回答「受不受策略保护」）。
+  // 本函数同时服务 `write` 与 `workspace_create_directory`。
+  assertNotPolicyFilePath(target, safePath);
 
   return safePath;
 }
@@ -339,15 +342,36 @@ function pickPathInput(input: { path?: string; filePath?: string; file_path?: st
   return pickToolPathInput(input);
 }
 
-async function assertDirectory(path: string): Promise<void> {
-  const stat = await fsp.stat(path);
+/**
+ * 目标不存在时的错误消息由 `buildMissingTargetMessage` 统一产出（含同目录实际
+ * 条目）。裸 `ENOENT: ... stat '<path>'` 对模型没有可操作性 —— `list` / `glob` /
+ * review 系列与 `read` / `grep` 必须同口径，否则同一类错误在不同工具上会有两种
+ * 可操作性。
+ *
+ * `tool` 刻意**没有默认值**：新增调用点必须显式声明自己，否则措辞会静默错位。
+ */
+async function assertDirectory(path: string, tool: MissingTargetTool): Promise<void> {
+  const stat = await fsp.stat(path).catch(async (error: unknown) => {
+    const code = (error as NodeJS.ErrnoException).code;
+    // `ENOTDIR` 与 `ENOENT` 对调用方是同一件事：目标不存在（路径中间某一级是文件）。
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
+      throw new Error(await buildMissingTargetMessage(path, tool));
+    }
+    throw error;
+  });
   if (!stat.isDirectory()) {
     throw new Error(`Path is not a directory: ${path}`);
   }
 }
 
-async function assertFile(path: string): Promise<Stats> {
-  const stat = await fsp.stat(path);
+async function assertFile(path: string, tool: MissingTargetTool): Promise<Stats> {
+  const stat = await fsp.stat(path).catch(async (error: unknown) => {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
+      throw new Error(await buildMissingTargetMessage(path, tool));
+    }
+    throw error;
+  });
   if (!stat.isFile()) {
     throw new Error(`Path is not a file: ${path}`);
   }
@@ -408,11 +432,35 @@ async function assertExistingParentDirectory(parentPath: string): Promise<void> 
   }
 }
 
-async function readDirectoryListing(path: string): Promise<string> {
+/**
+ * 「显式指定目录」的 Git 排除豁免范围。
+ *
+ * 返回非 `undefined` 时，该目录**整棵子树**跳过 `.gitignore`（内置敏感模式与
+ * `.agentignore` 仍然生效）；返回 `undefined` 时保持既有过滤。
+ *
+ * 判据必须是「这个目录**本身**被 Git 排除」，不能是「调用方传了 path」：
+ * `list` 的 path 是必填项，按后者口径会让 `list <工作区根>` 把 `dist/` / `temp/`
+ * 一并展开，`MAX_TREE_ENTRIES = 500` 的预算被构建产物吃光，真正的源码反而看不见。
+ * 用户真正需要的是「我点名了一个被藏起来的目录，就让我看见它」。
+ */
+function resolveExplicitGitIgnoreScopeRoot(directoryPath: string): string | undefined {
+  return defaultIgnoreManager.shouldIgnore(directoryPath) ? directoryPath : undefined;
+}
+
+async function readDirectoryListing(path: string, explicitScopeRoot?: string): Promise<string> {
   const entries = await fsp.readdir(path, { withFileTypes: true });
   return entries
     .filter((entry) => !IGNORED_NAMES.has(entry.name))
-    .filter((entry) => !defaultIgnoreManager.shouldIgnore(join(path, entry.name)))
+    .filter((entry) => {
+      const fullPath = join(path, entry.name);
+      if (defaultIgnoreManager.shouldProtect(fullPath)) return false;
+      const explicitScope =
+        explicitScopeRoot !== undefined && fullPath.startsWith(`${explicitScopeRoot}/`);
+      return !defaultIgnoreManager.shouldIgnore(
+        fullPath,
+        explicitScope ? { scope: 'explicit-directory' } : undefined,
+      );
+    })
     .sort((left, right) => {
       if (left.isDirectory() === right.isDirectory()) {
         return left.name.localeCompare(right.name);
@@ -427,6 +475,7 @@ async function readTree(
   dirPath: string,
   depth: number,
   counter: { count: number },
+  explicitScopeRoot?: string,
 ): Promise<WorkspaceTreeNode[]> {
   if (depth <= 0 || counter.count >= MAX_TREE_ENTRIES) {
     return [];
@@ -451,7 +500,14 @@ async function readTree(
     }
 
     const fullPath = join(dirPath, entry.name);
-    if (defaultIgnoreManager.shouldIgnore(fullPath)) {
+    const explicitGitIgnoreScope =
+      explicitScopeRoot !== undefined && fullPath.startsWith(`${explicitScopeRoot}/`);
+    if (
+      defaultIgnoreManager.shouldIgnore(
+        fullPath,
+        explicitGitIgnoreScope ? { scope: 'explicit-directory' } : undefined,
+      )
+    ) {
       continue;
     }
 
@@ -464,7 +520,7 @@ async function readTree(
     };
 
     if (isDirectory) {
-      node.children = await readTree(fullPath, depth - 1, counter);
+      node.children = await readTree(fullPath, depth - 1, counter, explicitScopeRoot);
     }
 
     nodes.push(node);
@@ -564,14 +620,69 @@ export function resolveWorkspaceReviewFilePath(rootPath: string, filePath: strin
   return resolvedFilePath.slice(normalizedRootPath.length).replace(/^\//u, '');
 }
 
+/**
+ * 把绝对 glob 模式相对化成「搜索根之下」的模式。
+ *
+ * 匹配侧用的路径一律是 `fullPath.slice(root.length)` 得到的**相对路径**，因此以 `/`
+ * 开头的绝对模式永远命中 0 条 —— 但工具不会报错，只会如实返回 `No files found`。
+ * 而 `glob` 自己的输出恰好是绝对路径（`read` 也吃绝对路径），模型很自然会把上一轮
+ * 的结果原样当模式传回来，于是「刚刚列出来的文件，再 glob 一次就没有了」。
+ *
+ * 这是**静默给出错误答案**，比报错危险得多（模型会据此断定文件不存在）。因此绝对
+ * 模式只允许两种结局：落在搜索根内就相对化（写法不同、语义完全等价）；落在根外则
+ * 返回 `null`，由调用方报错说明该怎么写。
+ *
+ * 非绝对模式原样返回，行为与历史一致。
+ */
+function relativizeAbsoluteGlobPattern(pattern: string, root: string): string | null {
+  if (!isAbsolute(pattern)) {
+    return pattern;
+  }
+
+  const normalizedPattern = pattern.replace(/\\/g, '/');
+  const normalizedRoot = root.replace(/\\/g, '/').replace(/\/+$/u, '');
+  if (normalizedPattern === normalizedRoot) {
+    // 指向搜索根本身：模型的意思通常是「这个目录下的全部文件」。
+    // 用 `**/*` 而不是 `*`——后者只覆盖根下第一层，会静默少给结果。
+    return '**/*';
+  }
+
+  const rootPrefix = `${normalizedRoot}/`;
+  if (normalizedPattern.startsWith(rootPrefix)) {
+    return normalizedPattern.slice(rootPrefix.length);
+  }
+
+  return null;
+}
+
+function describeAbsoluteGlobPatternError(
+  parameter: 'pattern' | 'include',
+  pattern: string,
+  root: string,
+): string {
+  return (
+    `${parameter} 必须是相对搜索根的模式，不能是绝对路径：${pattern}。` +
+    `当前搜索根为 ${root}；若目标在其内部，请改用相对写法（例如 \`src/**/*.ts\`），` +
+    '若目标在别处，请把 `path` 设为它所在的目录。'
+  );
+}
+
 async function runGlobTool(input: z.infer<typeof globToolInputSchema>) {
   const safePath = assertSearchablePath(input.path ?? WORKSPACE_ROOT, undefined, {
     allowSkillResourceRead: true,
   });
   await ensureIgnoreRulesLoadedForPath(safePath);
-  await assertDirectory(safePath);
-  const patternRegex = globPatternToRegex(input.pattern);
+  if (defaultIgnoreManager.shouldProtect(safePath)) {
+    throw new Error(formatAgentIgnoreDenial('directory', safePath));
+  }
+  await assertDirectory(safePath, 'glob');
+  const relativePattern = relativizeAbsoluteGlobPattern(input.pattern, safePath);
+  if (relativePattern === null) {
+    throw new Error(describeAbsoluteGlobPatternError('pattern', input.pattern, safePath));
+  }
+  const patternRegex = globPatternToRegex(relativePattern);
   const matches: string[] = [];
+  const explicitGitIgnoreScopeRoot = resolveExplicitGitIgnoreScopeRoot(safePath);
   const deadline = Date.now() + GLOB_TIME_BUDGET_MS;
   let budgetExceeded = false;
 
@@ -599,7 +710,16 @@ async function runGlobTool(input: z.infer<typeof globToolInputSchema>) {
       }
 
       const fullPath = join(dirPath, entry.name);
-      if (!isPathWithinRoot(fullPath, safePath) || defaultIgnoreManager.shouldIgnore(fullPath)) {
+      const explicitGitIgnoreScope =
+        explicitGitIgnoreScopeRoot !== undefined &&
+        fullPath.startsWith(`${explicitGitIgnoreScopeRoot}/`);
+      if (
+        !isPathWithinRoot(fullPath, safePath) ||
+        defaultIgnoreManager.shouldIgnore(
+          fullPath,
+          explicitGitIgnoreScope ? { scope: 'explicit-directory' } : undefined,
+        )
+      ) {
         continue;
       }
 
@@ -633,11 +753,68 @@ async function runGlobTool(input: z.infer<typeof globToolInputSchema>) {
   return budgetExceeded ? `${result}\n${TIME_BUDGET_TRUNCATION_NOTICE}` : result;
 }
 
+/**
+ * grep 的 `pattern` 是**正则**，但模型极容易写成「字面量」形态——最典型的是想表达
+ * 「这些任一」却直接写 `a(|b(|c`，忘了分组也忘了转义。
+ *
+ * 原生 `new RegExp` 抛的只有一句引擎报错（V8：`Invalid regular expression: missing )`；
+ * JavaScriptCore / Bun：`Invalid regular expression: /…/: Unterminated group`）：它只说
+ * 「括号有问题」，不说是哪一处、也不提该怎么改。模型拿到这句话只能再猜一次，实测
+ * 同一回合会连续失败 3~4 次（2026-12-03 排障包里 9 条同类记录，占「需人工判断」的
+ * 近一半）。
+ *
+ * 这里补上可执行线索：引擎原因（中段省略）+ 原始 pattern（截断）+ 元字符清单 +
+ * 两种正确写法。错误类型仍是 `Error`，与同文件的 `buildMissingTargetMessage` 一致
+ * ——工具层统一按 Error 上抛，不引入新的错误类。
+ */
+const GREP_PATTERN_SNIPPET_MAX_CHARS = 200;
+
+/**
+ * 引擎原始报错的上限。
+ *
+ * **必须截断**：JavaScriptCore（Bun 运行时）会把整个 pattern 回显在 reason 里——
+ * `Invalid regular expression: /<整段 pattern>/: Unterminated group`。模型偶尔会写出
+ * 几百字符的长正则，不截断的话错误消息本身就有几百字符，把「该怎么改」的指引挤到
+ * 视野之外。
+ *
+ * 截断方式取**中段省略**而不是截尾：前缀（`Invalid regular expression:`）说明这是
+ * 语法错误、尾部（`Unterminated group` / `missing )`）是具体错因，两者都不能丢。
+ */
+const GREP_PATTERN_REASON_MAX_CHARS = 300;
+
+function truncateMiddle(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  const headChars = Math.floor(maxChars / 3);
+  const tailChars = maxChars - headChars;
+  return `${text.slice(0, headChars)}…（省略 ${text.length - maxChars} 字符）…${text.slice(-tailChars)}`;
+}
+
+function describeGrepPatternError(source: string, error: unknown): string {
+  const reason = truncateMiddle(
+    error instanceof Error ? error.message : String(error),
+    GREP_PATTERN_REASON_MAX_CHARS,
+  );
+  const snippet =
+    source.length > GREP_PATTERN_SNIPPET_MAX_CHARS
+      ? `${source.slice(0, GREP_PATTERN_SNIPPET_MAX_CHARS)}…（共 ${source.length} 字符）`
+      : source;
+  return [
+    `正则编译失败：${reason}。`,
+    'pattern 是正则不是字面量：()[]{}.*+?|^$ 都是元字符，匹配字面量要加反斜杠（如 \\( 匹配左括号）；',
+    '想表达「任一」请写成 (a|b|c)。',
+    `当前 pattern：${snippet}`,
+  ].join('');
+}
+
 function createGrepMatcher(pattern: string): RegExp {
   const caseInsensitivePrefix = '(?i)';
   const ignoreCase = pattern.startsWith(caseInsensitivePrefix);
   const source = ignoreCase ? pattern.slice(caseInsensitivePrefix.length) : pattern;
-  return new RegExp(source, ignoreCase ? 'i' : undefined);
+  try {
+    return new RegExp(source, ignoreCase ? 'i' : undefined);
+  } catch (error) {
+    throw new Error(describeGrepPatternError(source, error));
+  }
 }
 
 async function runCanonicalGrep(input: z.infer<typeof grepInputSchema>) {
@@ -645,19 +822,45 @@ async function runCanonicalGrep(input: z.infer<typeof grepInputSchema>) {
     allowSkillResourceRead: true,
   });
   await ensureIgnoreRulesLoadedForPath(safePath);
-  const targetStat = await fsp.stat(safePath);
+  if (defaultIgnoreManager.shouldProtect(safePath)) {
+    throw new Error(formatAgentIgnoreDenial('directory', safePath));
+  }
+  // 目标不存在时必须给出同目录的实际条目：裸 `ENOENT: ... stat '<path>'` 让模型
+  // 没有任何线索可以自纠（2026-12-02 排障：`grep` 传了 PascalCase 的
+  // `ChatRightPanel.tsx`，实际文件是 `chat-right-panel.tsx`，模型只能再猜一次）。
+  // `read` 走的是同一份消息构造，两个入口的提示必须一致。
+  const targetStat = await fsp.stat(safePath).catch(async (error: unknown) => {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
+      throw new Error(await buildMissingTargetMessage(safePath, 'grep'));
+    }
+    throw error;
+  });
   const matcher = createGrepMatcher(input.pattern);
-  const includeRegex = input.include ? globPatternToRegex(input.include) : null;
   const matches: Array<{ path: string; line: number; text: string }> = [];
   const counts = new Map<string, number>();
   const deadline = Date.now() + GREP_TIME_BUDGET_MS;
   let budgetExceeded = false;
 
   const searchRoot = targetStat.isDirectory() ? safePath : dirname(safePath);
+  const explicitGitIgnoreScopeRoot = targetStat.isDirectory()
+    ? resolveExplicitGitIgnoreScopeRoot(safePath)
+    : undefined;
+
+  // `include` 与 `glob` 的 `pattern` 同构：都按**相对搜索根**的路径匹配，绝对写法
+  // 会让过滤条件永远为假 —— 表现为「明明有匹配，却返回 No files found」。
+  // 与 glob 使用同一条判据：根内相对化，根外报错，绝不静默丢弃。
+  const includePattern = input.include
+    ? relativizeAbsoluteGlobPattern(input.include, searchRoot)
+    : undefined;
+  if (input.include !== undefined && includePattern === null) {
+    throw new Error(describeAbsoluteGlobPatternError('include', input.include, searchRoot));
+  }
+  const includeRegex = includePattern ? globPatternToRegex(includePattern) : null;
 
   async function searchFile(fullPath: string): Promise<void> {
     const relativePath = fullPath.slice(searchRoot.length).replace(/^\//u, '').replace(/\\/g, '/');
-    if (includeRegex && !matchesGlobLikePath(input.include ?? '', includeRegex, relativePath)) {
+    if (includeRegex && !matchesGlobLikePath(includePattern ?? '', includeRegex, relativePath)) {
       return;
     }
     let stat: Stats;
@@ -719,7 +922,15 @@ async function runCanonicalGrep(input: z.infer<typeof grepInputSchema>) {
         continue;
       }
       const fullPath = join(dirPath, entry.name);
-      if (defaultIgnoreManager.shouldIgnore(fullPath)) {
+      const explicitGitIgnoreScope =
+        explicitGitIgnoreScopeRoot !== undefined &&
+        fullPath.startsWith(`${explicitGitIgnoreScopeRoot}/`);
+      if (
+        defaultIgnoreManager.shouldIgnore(
+          fullPath,
+          explicitGitIgnoreScope ? { scope: 'explicit-directory' } : undefined,
+        )
+      ) {
         continue;
       }
       if (entry.isDirectory()) {
@@ -803,9 +1014,15 @@ export const listTool: ToolDefinition<
     const safePath = assertSearchablePath(pickToolPathInput(input), undefined, {
       allowSkillResourceRead: true,
     });
-    await assertDirectory(safePath);
+    await ensureIgnoreRulesLoadedForPath(safePath);
+    await assertDirectory(safePath, 'list');
     const counter = { count: 0 };
-    const nodes = await readTree(safePath, input.depth, counter);
+    const nodes = await readTree(
+      safePath,
+      input.depth,
+      counter,
+      resolveExplicitGitIgnoreScopeRoot(safePath),
+    );
     return {
       path: safePath,
       depth: input.depth,
@@ -822,9 +1039,15 @@ export async function executeListTool(
   const safePath = assertSearchablePath(pickToolPathInput(input), sessionId, {
     allowSkillResourceRead: true,
   });
-  await assertDirectory(safePath);
+  await ensureIgnoreRulesLoadedForPath(safePath);
+  await assertDirectory(safePath, 'list');
   const counter = { count: 0 };
-  const nodes = await readTree(safePath, input.depth, counter);
+  const nodes = await readTree(
+    safePath,
+    input.depth,
+    counter,
+    resolveExplicitGitIgnoreScopeRoot(safePath),
+  );
   return {
     path: safePath,
     depth: input.depth,
@@ -880,7 +1103,7 @@ async function readWorkspaceFileWithWindow(
   safePath: string,
   input: { offset?: number; limit?: number },
 ): Promise<z.infer<typeof workspaceReadFileOutputSchema>> {
-  const stat = await assertFile(safePath);
+  const stat = await assertFile(safePath, 'read');
   const byteLimitReached = stat.size > MAX_FILE_BYTES;
   const fd = await fsp.open(safePath, 'r');
   let raw: string;
@@ -919,15 +1142,50 @@ export const readTool: ToolDefinition<typeof readInputSchema, typeof readOutputS
 };
 
 /**
- * `read` 目标不存在时，错误消息里最多列多少个同目录条目。
+ * 需要「目标不存在」提示的入口。
+ *
+ * `read` 是文件语义（说「文件不存在」），其余是路径语义（`path` 可以是目录，
+ * 说「文件不存在」会误导）。`review` 代表 `workspace_review_*` 三个工具。
+ */
+type MissingTargetTool = 'read' | 'grep' | 'glob' | 'list' | 'review';
+
+/**
+ * `read` / `grep` 目标不存在时，错误消息里最多列多少个同目录条目。
  *
  * 20 是「足够让模型认出自己写错哪个词」与「不把错误消息本身变成一屏文件列表」
  * 之间的取舍：真实目录动辄几百个文件，全列出来只会把关键信息（目标路径）挤出视野。
  */
-const MAX_MISSING_READ_TARGET_LISTING = 20;
+const MAX_MISSING_TARGET_LISTING = 20;
 
 /**
- * `read` 目标不存在时的错误消息：**必须给出同目录的实际条目**。
+ * `glob` / `grep` 无匹配时返回的**哨兵文本**（不是路径）。
+ *
+ * 来源是网关自己写入的固定串：本地 `runGlobTool` / `runCanonicalGrep` 与远端
+ * `ssh-remote-execution.ts` 的搜索族工具，无匹配时一律返回 `No files found`。
+ *
+ * 模型把工具返回值直接当路径传进来时（2026-12-04 排障包：`filePath: "No files found"`），
+ * 只列父目录条目无法让它自纠 —— 清单里不可能有叫 `No files found` 的条目，它只能
+ * 继续猜一个路径。
+ *
+ * 刻意**不收** `No files matching pattern`：全仓只有前端预览的防御性判断用到它
+ * （`file-path-list-preview.tsx`），网关从未产生过。按猜测放宽判据，会让这个常量
+ * 变成后来者眼中的「网关契约」。
+ */
+const NO_MATCH_SENTINELS: readonly string[] = ['No files found'];
+
+/**
+ * 判断「目标不存在」的路径其实是工具返回值哨兵。
+ *
+ * 用 `startsWith` 而非全等：`glob` 撞时间预算时返回 `No files found` + 换行 +
+ * `TIME_BUDGET_TRUNCATION_NOTICE`，整串被当成路径时 `basename` 拿到的就是这一整段。
+ */
+function detectNoMatchSentinelPath(safePath: string): string | null {
+  const name = basename(safePath);
+  return NO_MATCH_SENTINELS.find((sentinel) => name.startsWith(sentinel)) ?? null;
+}
+
+/**
+ * `read` / `grep` 目标不存在时的错误消息：**必须给出同目录的实际条目**。
  *
  * 裸 `ENOENT: no such file or directory, stat '<path>'` 对模型没有可操作性 ——
  * 它只能原样重试，或凭猜测再写一个路径。现场（2026-12-02 排障）：模型把
@@ -939,20 +1197,45 @@ const MAX_MISSING_READ_TARGET_LISTING = 20;
  * 到某个文件、错误提示却把它列出来」这种自相矛盾。
  *
  * 列目录失败（父目录也不存在 / 权限不足）时退回一句无候选的说明，**不得**让
- * 这个辅助函数自己抛错盖掉原始的「文件不存在」语义。
+ * 这个辅助函数自己抛错盖掉原始的「目标不存在」语义。
+ *
+ * `tool` 只影响措辞（`grep` 的 `path` 可以是目录，说「文件不存在」会误导），
+ * 候选条目的取法与 `read` 完全一致 —— 两个入口必须给出同一份清单，否则
+ * 「read 一个目录看不到某个文件、grep 的错误提示却把它列出来」会自相矛盾。
  */
-async function buildMissingReadTargetMessage(safePath: string): Promise<string> {
+async function buildMissingTargetMessage(
+  safePath: string,
+  tool: MissingTargetTool,
+): Promise<string> {
+  const label = tool === 'read' ? '文件' : '路径';
+  // `review` 系列的工具名太长，提示语里用「对应工具」代替 —— 把
+  // `workspace_review_status` 塞进一句错误消息只会把关键信息挤出去。
+  const toolName = tool === 'review' ? '对应工具' : tool;
+  // 首行必须保持 `${label}不存在：` 前缀：排障面板靠 `TOOL_GUARD_MESSAGE_PREFIXES`
+  // 的「文件不存在」/「路径不存在」归类，改掉首行会让这类记录退回「需人工判断」。
+  const sentinel = detectNoMatchSentinelPath(safePath);
+  if (sentinel !== null) {
+    return [
+      `${label}不存在：${safePath}`,
+      `传入的 \`${sentinel}\` 是 glob / grep 的「无匹配」返回值，不是路径。`,
+      '它们无匹配时返回字符串 `No files found`（不是空串，也不是空数组）；' +
+        '撞时间预算或远端超时时还会追加一段 `...[truncated: ...]` 提示，整串同样不是路径。',
+      `请先判断返回值：命中时它才是换行分隔的路径列表，再把其中一条传给 ${toolName}。`,
+    ].join('\n');
+  }
+  const retryHint =
+    tool === 'read'
+      ? '请先用 glob 或 grep 确认实际路径，再调用 read。'
+      : `请先用 glob 或 list 确认实际路径，再调用 ${toolName}。`;
   const parent = dirname(safePath);
   const listing = await readDirectoryListing(parent).catch(() => null);
   if (listing === null) {
-    return [
-      `文件不存在：${safePath}`,
-      '（其上级目录也不存在或不可读。）',
-      '请先用 glob 或 grep 确认实际路径，再调用 read。',
-    ].join('');
+    return [`${label}不存在：${safePath}`, '（其上级目录也不存在或不可读。）', retryHint].join(
+      '\n',
+    );
   }
   const entries = listing.length === 0 ? [] : listing.split('\n');
-  const shown = entries.slice(0, MAX_MISSING_READ_TARGET_LISTING);
+  const shown = entries.slice(0, MAX_MISSING_TARGET_LISTING);
   const rest = entries.length - shown.length;
   const suffix =
     shown.length === 0
@@ -961,9 +1244,11 @@ async function buildMissingReadTargetMessage(safePath: string): Promise<string> 
           '\n',
         );
   return [
-    `文件不存在：${safePath}`,
+    `${label}不存在：${safePath}`,
     suffix,
-    '请按上面的实际条目改正路径，或用 glob / grep 定位目标文件。',
+    tool === 'read'
+      ? '请按上面的实际条目改正路径，或用 glob / grep 定位目标文件。'
+      : '请按上面的实际条目改正 path，或用 glob / list 定位目标。',
   ].join('\n');
 }
 
@@ -978,12 +1263,15 @@ export async function executeReadTool(
     // `ENOTDIR` 与 `ENOENT` 对调用方是同一件事：目标不存在（路径中间某一级是
     // 文件时 Node 报 ENOTDIR）。两者都走「给出同目录实际条目」的同一份消息。
     if (code === 'ENOENT' || code === 'ENOTDIR') {
-      throw new Error(await buildMissingReadTargetMessage(safePath));
+      throw new Error(await buildMissingTargetMessage(safePath, 'read'));
     }
     throw error;
   });
   if (stat.isDirectory()) {
-    const listing = await readDirectoryListing(safePath);
+    const listing = await readDirectoryListing(
+      safePath,
+      resolveExplicitGitIgnoreScopeRoot(safePath),
+    );
     const window = applyLineWindow(listing, false, input);
     return {
       path: safePath,
@@ -1002,7 +1290,9 @@ export const globTool: ToolDefinition<typeof globToolInputSchema, typeof globToo
   name: 'glob',
   // NOTE: keep in sync with `timeout` below — this used to say "60s" while
   // the actual ToolDefinition.timeout was 10000ms.
-  description: '快速文件 glob 模式匹配（带安全限制：10s 超时、最多 100 个文件）。',
+  description:
+    '快速文件 glob 模式匹配（带安全限制：10s 超时、最多 100 个文件）。' +
+    '`pattern` 按相对 `path`（默认工作区根）的路径匹配：绝对路径若落在搜索根内会被自动相对化，落在根外则报错。',
   inputSchema: globToolInputSchema,
   outputSchema: globToolOutputSchema,
   timeout: 10000,
@@ -1059,7 +1349,7 @@ export async function executeWorkspaceReviewStatus(
 ): Promise<z.infer<typeof workspaceReviewStatusOutputSchema>> {
   const safePath = assertSearchablePath(input.path, sessionId);
   await ensureIgnoreRulesLoadedForPath(safePath);
-  await assertDirectory(safePath);
+  await assertDirectory(safePath, 'review');
   const changes = await listWorkspaceReviewChanges(safePath);
   return {
     path: safePath,
@@ -1085,7 +1375,7 @@ export async function executeWorkspaceReviewDiff(
 ): Promise<z.infer<typeof workspaceReviewDiffOutputSchema>> {
   const safePath = assertSearchablePath(input.path, sessionId);
   await ensureIgnoreRulesLoadedForPath(safePath);
-  await assertDirectory(safePath);
+  await assertDirectory(safePath, 'review');
   const relativeFilePath = resolveWorkspaceReviewFilePath(safePath, input.filePath);
   const absoluteFilePath = join(safePath, relativeFilePath);
   // 精确访问单文件用 `shouldProtect`：`.gitignore` 只表达「不进版本库」，
@@ -1116,7 +1406,7 @@ export async function executeWorkspaceWriteFile(
 ): Promise<z.infer<typeof workspaceWriteFileOutputSchema>> {
   const safePath = assertWritableWorkspacePath(pickPathInput(input), 'file', options?.sessionId);
   await ensureIgnoreRulesLoadedForPath(safePath);
-  await assertFile(safePath);
+  await assertFile(safePath, 'read');
   const previousContent = await fsp.readFile(safePath, 'utf8');
   const backupBeforeRef = options?.beforeWriteBackup
     ? await options.beforeWriteBackup({
@@ -1286,13 +1576,23 @@ export async function executeWorkspaceReviewRevert(
   // 第一道 FILE_TOOLS 闸的写工具，因此这里的标注就是唯一那道闸。
   const safePath = assertWritableWorkspacePath(input.path, 'directory', sessionId);
   await ensureIgnoreRulesLoadedForPath(safePath);
-  await assertDirectory(safePath);
+  await assertDirectory(safePath, 'review');
   const relativeFilePath = resolveWorkspaceReviewFilePath(safePath, input.filePath);
   const absoluteFilePath = join(safePath, relativeFilePath);
   // 与 review diff 同口径：精确访问单文件用 shouldProtect（跳过 .gitignore）。
   if (defaultIgnoreManager.shouldProtect(absoluteFilePath)) {
     throw new Error(formatAgentIgnoreDenial('file', absoluteFilePath));
   }
+  // 策略文件自身必须单独拒绝（`shouldProtect` 只回答「受不受策略保护」）。
+  //
+  // 这条曾漏掉过，而它是**最容易忽略**的一处：上面的
+  // `assertWritableWorkspacePath(input.path, ...)` 校验的是**工作区根**（`input.path`），
+  // 真正落盘的目标是 `absoluteFilePath`（`input.path` + `input.filePath`）——两者不是同一个
+  // 路径，前者的守卫完全覆盖不到后者。缺了这条，agent 只要调一次
+  // `workspace_review_revert({ path: <root>, filePath: '.agentignore' })` 就能
+  // `git restore` 回 HEAD，把用户收紧过的保护规则整段抹掉——与「持久化提权」同构。
+  // 路由版同一动作（`POST /workspace/review/revert`）早已守卫，两条路径必须同口径。
+  assertNotPolicyFilePath('file', absoluteFilePath);
 
   await revertWorkspaceReviewPath(safePath, relativeFilePath);
   return {

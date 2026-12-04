@@ -88,13 +88,26 @@ export class HeldSummaryCache<T> {
   get(sessionId: string, signature: HeldSummarySignature): T | undefined {
     const entry = this.entries.get(sessionId);
     if (!entry) return undefined;
-    if (entry.expiresAt <= this.now() || !sameSignature(entry.signature, signature)) {
+    if (entry.expiresAt <= this.now()) {
+      this.entries.delete(sessionId);
+      return undefined;
+    }
+    if (!sameSignature(entry.signature, signature)) return undefined;
+    this.entries.delete(sessionId);
+    this.entries.set(sessionId, entry);
+    return entry.value;
+  }
+
+  getCandidate(sessionId: string): { signature: HeldSummarySignature; value: T } | undefined {
+    const entry = this.entries.get(sessionId);
+    if (!entry) return undefined;
+    if (entry.expiresAt <= this.now()) {
       this.entries.delete(sessionId);
       return undefined;
     }
     this.entries.delete(sessionId);
     this.entries.set(sessionId, entry);
-    return entry.value;
+    return { signature: { ...entry.signature }, value: entry.value };
   }
 
   async prepare(
@@ -107,7 +120,7 @@ export class HeldSummaryCache<T> {
 
     const existing = this.flights.get(sessionId);
     if (existing && sameSignature(existing.signature, signature)) return existing.promise;
-    if (existing) this.invalidate(sessionId);
+    if (existing) this.cancelFlight(sessionId);
 
     const failure = this.failures.get(sessionId);
     if (failure && failure.expiresAt > this.now() && sameSignature(failure.signature, signature)) {
@@ -169,6 +182,10 @@ export class HeldSummaryCache<T> {
   invalidate(sessionId: string): void {
     this.entries.delete(sessionId);
     this.failures.delete(sessionId);
+    this.cancelFlight(sessionId);
+  }
+
+  private cancelFlight(sessionId: string): void {
     const flight = this.flights.get(sessionId);
     if (flight) {
       this.flights.delete(sessionId);

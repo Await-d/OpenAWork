@@ -202,7 +202,7 @@ describe('provider 无关自动压缩统一编排', () => {
     mocks.prepareSessionCompaction.mockImplementation(() => new Promise(() => {}));
     const result = await orchestrateAutomaticCompaction({
       kind: 'proactive',
-      input: { ...context(), round: 1, lastRoundUsage: { inputTokens: 76_000 } },
+      input: { ...context(), round: 1, lastRoundUsage: { inputTokens: 60_000 } },
     });
     expect(result).toEqual({ triggered: false, metadataJson: '{}' });
     await vi.waitFor(() =>
@@ -217,7 +217,7 @@ describe('provider 无关自动压缩统一编排', () => {
         ...context(),
         requestKind: 'compaction',
         round: 1,
-        lastRoundUsage: { inputTokens: 76_000 },
+        lastRoundUsage: { inputTokens: 60_000 },
       },
     });
     expect(mocks.heldSessionCompactionCache.prepare).toHaveBeenCalledTimes(1);
@@ -241,13 +241,11 @@ describe('provider 无关自动压缩统一编排', () => {
       input: { ...context(), round: 1, lastRoundUsage: { inputTokens: 90_000 } },
     });
 
-    expect(mocks.heldSessionCompactionCache.get).toHaveBeenCalledTimes(1);
+    expect(mocks.heldSessionCompactionCache.get).not.toHaveBeenCalled();
     expect(mocks.executeSessionCompaction).toHaveBeenCalledWith(
       expect.objectContaining({
-        prepared: {
-          signature: { history: 'h', tail: 't', model: 'm', config: expect.any(String) },
-          value: held,
-        },
+        messages: expect.any(Array),
+        route,
       }),
     );
   });
@@ -316,6 +314,26 @@ describe('provider 无关自动压缩统一编排', () => {
     });
     expect(calls).toEqual(['reactive', 'aggressive', 'session-memory', 'full']);
   });
+
+  it.each(['end_turn', 'error'] as const)(
+    '沿用模型轮的 %s 溢出结论，即使用量低于自动压缩阈值',
+    async (stopReason) => {
+      const result = await orchestrateAutomaticCompaction({
+        kind: 'overflow',
+        input: {
+          ...context(),
+          round: 1,
+          roundResult: {
+            overflow: true,
+            stopReason,
+            usage: { inputTokens: 5_000, outputTokens: 100, totalTokens: 5_100 },
+          },
+        },
+      });
+
+      expect(result).toMatchObject({ triggered: true, recovered: true });
+    },
+  );
 
   it('session-memory 的同一持久化 reservation 只发布一次完成事件', async () => {
     const sessionMemoryResult = {

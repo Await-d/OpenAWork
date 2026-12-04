@@ -4,10 +4,23 @@ const MAX_SUMMARY_OUTPUT_TOKENS = 20_000;
 /**
  * 自动压缩前预留的余量份额与绝对下限。
  *
- * 对齐 opencode `session/compaction.ts` 的 `RESERVE_SHARE = 0.15` / `RESERVE_MIN = 16_000`：
- * 默认在「窗口 − max(15%, 16K)」处触发，而不是等到几乎占满窗口。
+ * 默认在「窗口 − max(30%, 16K)」处触发，即**窗口用量到 70% 就开始压缩**。
+ *
+ * **为什么从 15% 收紧到 30%（D2「溢出高风险」决策）**：15% 让触发点落在 85%
+ * 附近，而单条超大 tool_result（子代理摘要与定时任务产出均已不设长度上限，
+ * 见 `DELEGATION_TOOLS` 与 `cron/delivery.ts`）是**在本轮就发出去**的——
+ * proactive 判定发生在下一轮之前，等 85% 再压意味着很容易在下一轮直接撞上游
+ * 413，然后才走 reactive 补救。70% 把预留从 15% 提到 30%，代价是压缩更频繁
+ * （D1 已确认「宁可多一次往返，不牺牲质量」）。
+ *
+ * **不要为了「与上游对齐」改回 0.15**：`RESERVE_SHARE = 0.15` 是 opencode 的
+ * 默认值，本仓是按 D2 主动收紧的；改回等于放弃这条防护。
+ *
+ * 与 `autoCompactThresholdRatio` 的关系不变：三者取 `min`，即 ratio 只能
+ * **收紧**、不能突破本余量（`lets the reserve win over a high threshold ratio`
+ * 这条不变量仍然成立）。
  */
-const COMPACTION_BUFFER_SHARE = 0.15;
+const COMPACTION_BUFFER_SHARE = 0.3;
 const COMPACTION_BUFFER_MIN_TOKENS = 16_000;
 
 /** 用户可配置的余量：百分比字符串（`"20%"`）或 token 数。 */
@@ -29,7 +42,7 @@ export interface CompactionThresholdInput {
   readonly modelMaxOutputTokens?: number;
   readonly autoCompactPercentOverride?: number;
   readonly autoCompactThresholdRatio?: number;
-  /** 自动压缩前预留的余量：`"20%"` 或 token 数；缺省按 15% / 16K。 */
+  /** 自动压缩前预留的余量：`"20%"` 或 token 数；缺省按 30% / 16K（窗口 70% 触发）。 */
   readonly autoCompactBuffer?: CompactionBufferSetting;
 }
 
@@ -105,7 +118,7 @@ export function resolveCompactionBufferTokens(
   return tokens;
 }
 
-/** 默认余量：`max(窗口 × 15%, 16K)`；窗口不足 32K 时只按份额算。 */
+/** 默认余量：`max(窗口 × 30%, 16K)`；窗口不足 32K 时只按份额算。 */
 function defaultCompactionBufferTokens(contextWindow: number): number {
   const share = Math.floor(contextWindow * COMPACTION_BUFFER_SHARE);
   const floor =
@@ -133,11 +146,10 @@ export function resolveCompactionThreshold(
   // `effectiveContextWindow` 的语义保持不变：窗口减去必须留给回复的输出空间，
   // 即「可用请求预算」。它是窗口上限，不是触发点。
   const effectiveContextWindow = Math.max(0, contextWindow - summaryOutputTokens);
-  // 触发点由「预留余量」决定，默认 `max(15%, 16K)`（对齐 opencode 的
-  // `calculateCeiling`）。此前直接把 `effectiveContextWindow` 当触发点，等于把
-  // 「给回复留的空间」误当成「提前压缩的余量」——`maxOutputTokens` 越小时触发
-  // 越晚（200K 窗口 / 8K 输出时落在 96%），现场表现就是「快爆满才压缩」。
-  // 余量不得小于输出预留，否则提前压缩会把回复空间吃掉。
+  // 触发点由「预留余量」决定，默认 `max(30%, 16K)`（即窗口 70% 处触发）。此前直接把
+  // `effectiveContextWindow` 当触发点，等于把「给回复留的空间」误当成「提前压缩的余量」
+  // ——`maxOutputTokens` 越小时触发越晚（200K 窗口 / 8K 输出时落在 96%），现场表现就是
+  // 「快爆满才压缩」。余量不得小于输出预留，否则提前压缩会把回复空间吃掉。
   const configuredBuffer = resolveCompactionBufferTokens(input.autoCompactBuffer, contextWindow);
   const autoCompactBuffer = Math.max(
     configuredBuffer ?? defaultCompactionBufferTokens(contextWindow),

@@ -5,11 +5,7 @@ import {
   readCompactionSettings,
 } from '../compaction/compaction-policy.js';
 import { sqliteGet, sqliteRun } from '../infra/db.js';
-import { resolveCompactionRoute, type ModelRouteConfig } from '../provider/model-router.js';
-import {
-  getCompactionProviderConfig,
-  getProviderConfigForSelection,
-} from '../provider/provider-config.js';
+import { resolveSessionCompactionRoute } from './stream-model-route.js';
 import { executeSessionCompaction } from '../session/session-compaction.js';
 import { classifyCompactionFailureMessage } from '../compaction/compaction-failure-reason.js';
 import { syncCompactionFailureNotification } from '../session/compaction-failure-notification.js';
@@ -60,31 +56,6 @@ export function requireCompactionSummary(result: SessionCompactionResult): strin
     return '没有新增可压缩内容。';
   }
   throw ApiError.internal(message);
-}
-
-async function resolveCompactCommandRoute(userId: string): Promise<ModelRouteConfig | null> {
-  const providerRow = sqliteGet<{ value: string }>(
-    `SELECT value FROM user_settings WHERE user_id = ? AND key = 'providers'`,
-    [userId],
-  );
-  const selectionRow = sqliteGet<{ value: string }>(
-    `SELECT value FROM user_settings WHERE user_id = ? AND key = 'active_selection'`,
-    [userId],
-  );
-
-  const providers = parseStoredJson(providerRow?.value);
-  const activeSelection = parseStoredJson(selectionRow?.value);
-  const compactionConfig = await getCompactionProviderConfig(providers, activeSelection);
-  if (compactionConfig) {
-    return resolveCompactionRoute(compactionConfig.provider, compactionConfig.modelId);
-  }
-
-  const chatConfig = await getProviderConfigForSelection(providers, activeSelection);
-  if (!chatConfig) {
-    return null;
-  }
-
-  return resolveCompactionRoute(chatConfig.provider, chatConfig.modelId);
 }
 
 interface CompactCommandParams {
@@ -147,7 +118,7 @@ async function runCompactCommand(
     tags: ['command', 'compaction'],
   });
   taskManager.startTask(params.graph, task.id);
-  const compactionRoute = await resolveCompactCommandRoute(params.userId);
+  const compactionRoute = await resolveSessionCompactionRoute(params.sessionId, params.userId);
   const compactionSettingsRow = sqliteGet<{ value: string }>(
     `SELECT value FROM user_settings WHERE user_id = ? AND key = ?`,
     [params.userId, COMPACTION_SETTINGS_KEY],

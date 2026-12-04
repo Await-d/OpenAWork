@@ -1,6 +1,6 @@
 import { promises as fsp } from 'node:fs';
 import type { ToolDefinition } from '@openAwork/agent-core';
-import { defaultIgnoreManager } from '@openAwork/agent-core';
+import { assertNotPolicyFilePath, defaultIgnoreManager } from '@openAwork/agent-core';
 import { formatAgentIgnoreDenial } from '../workspace/agentignore-denial.js';
 import { z } from 'zod';
 import { buildFileDiff, fileDiffSchema } from './file-diff-format.js';
@@ -25,12 +25,7 @@ import {
   getSessionWorkspaceRoot,
 } from '../workspace/workspace-safety.js';
 import { getProjectWideDiagnostics } from './project-diagnostics.js';
-
-// Edit error recovery suffix (oh-my-opencode editErrorRecovery pattern)
-// Injected into edit tool error messages to guide the LLM to read the file
-// before retrying, preventing repeated edit failures.
-const EDIT_ERROR_RECOVERY_SUFFIX =
-  'STOP: Read the file immediately to see its actual current state before retrying the edit. Your assumption about the file content was wrong.';
+import { EDIT_ERROR_RECOVERY_SUFFIX } from './edit-error-hint.js';
 
 export const editInputSchema = z.object({
   filePath: z.string().min(1),
@@ -67,6 +62,10 @@ function assertEditableWorkspaceFilePath(sessionId: string, filePath: string): s
   if (defaultIgnoreManager.shouldProtect(safePath)) {
     throw new Error(formatAgentIgnoreDenial('file', safePath));
   }
+  // 策略文件自身不在 `shouldProtect` 的判定范围内（那回答的是「这个路径受不受策略保护」），
+  // 必须单独拒绝写入：否则 agent 可以改写 `.agentignore` / `.openawork.permissions.json`，
+  // 把 `ask` 改成 `allow`、或删掉 `.env` 的保护规则，构成持久化自我提权。
+  assertNotPolicyFilePath('file', safePath);
 
   return safePath;
 }

@@ -1,4 +1,5 @@
 import type { CompactionSettings } from './compaction-policy.js';
+import type { CompactionRequestPrefix } from './compaction-request-prefix.js';
 import type { ModelRouteConfig } from '../provider/model-router.js';
 import type { StreamCompactionChunk, Message } from '@openAwork/shared';
 import {
@@ -22,17 +23,16 @@ import {
   recordDiscoveredContextWindow,
   resolveEffectiveContextWindow,
 } from './context-window-resolver.js';
-import { resolveCompactionRoute } from '../provider/model-router.js';
-import { getCompactionProviderConfig, getFastProviderConfig } from '../provider/provider-config.js';
-import { sqliteGet } from '../infra/db.js';
 import { listSessionMessagesV2 } from '../message/message-v2-adapter.js';
 import { publishSessionRunEvent } from '../session/session-run-events.js';
 import { reactiveCompactByTokenGap } from './reactive-compact.js';
 import { trySessionMemoryCompaction } from './session-memory-compact.js';
 import {
-  isCompactionThresholdReached,
+  hasReachedAutoCompactionThreshold,
   parsePercentageOverride,
+  resolveCompactionThreshold,
   type CompactionBufferSetting,
+  type CompactionThresholdContract,
   type CompactionTokenUsage,
 } from './compaction-parity-contract.js';
 import {
@@ -99,6 +99,7 @@ export interface AutoCompactionContext {
 
 export interface ProactiveCompactionInput extends AutoCompactionContext {
   readonly round: number;
+  readonly requestPrefix?: CompactionRequestPrefix;
   readonly lastRoundUsage: {
     readonly inputTokens: number;
     readonly outputTokens?: number;
@@ -158,14 +159,21 @@ function readLastResortClientRequestId(metadataJson: string): string | undefined
   return typeof value === 'string' && value.length > 0 ? value : undefined;
 }
 
-function shouldAutomaticallyCompact(input: {
-  readonly usage: CompactionTokenUsage;
+/**
+ * 解析本次回合实际生效的自动压缩阈值契约。
+ *
+ * 单独抽出是因为它有两个消费方，且两者必须用**同一份**参数：
+ *   1. `shouldAutomaticallyCompact`（是否已达阈值）；
+ *   2. `runProactive` 的 lead 窗口判定（离阈值还差多少）。
+ * 各写一份参数构造必然漂移，而漂移的后果是「阈值提前了、lead 窗口没跟上」。
+ */
+function resolveAutomaticThreshold(input: {
   readonly contextWindow: number;
   readonly modelMaxOutputTokens: number | undefined;
   readonly autoCompactThresholdRatio?: number;
   readonly autoCompactBuffer?: CompactionBufferSetting;
-}): boolean {
-  return isCompactionThresholdReached(input.usage, {
+}): CompactionThresholdContract {
+  return resolveCompactionThreshold({
     modelContextWindow: input.contextWindow,
     modelMaxOutputTokens: input.modelMaxOutputTokens,
     autoCompactPercentOverride: parsePercentageOverride(
@@ -176,6 +184,16 @@ function shouldAutomaticallyCompact(input: {
       ? { autoCompactBuffer: input.autoCompactBuffer }
       : {}),
   });
+}
+
+function shouldAutomaticallyCompact(input: {
+  readonly usage: CompactionTokenUsage;
+  readonly contextWindow: number;
+  readonly modelMaxOutputTokens: number | undefined;
+  readonly autoCompactThresholdRatio?: number;
+  readonly autoCompactBuffer?: CompactionBufferSetting;
+}): boolean {
+  return hasReachedAutoCompactionThreshold(input.usage, resolveAutomaticThreshold(input));
 }
 
 function resolveAutomaticPreserveRecentTokens(
@@ -192,41 +210,6 @@ function resolveAutomaticPreserveRecentTokens(
     return DEFAULT_AUTOMATIC_PRESERVE_RECENT_TOKENS;
   }
   return boundPreserveTokens(Math.floor(contextWindow * targetRatio));
-}
-
-async function resolveCompactionRouteForUser(
-  userId: string,
-  fallbackRoute: ModelRouteConfig,
-): Promise<ModelRouteConfig> {
-  const providerRow = sqliteGet<{ value: string }>(
-    `SELECT value FROM user_settings WHERE user_id = ? AND key = 'providers'`,
-    [userId],
-  );
-  const selectionRow = sqliteGet<{ value: string }>(
-    `SELECT value FROM user_settings WHERE user_id = ? AND key = 'active_selection'`,
-    [userId],
-  );
-  const compactionProviderConfig = await getCompactionProviderConfig(
-    parseStoredJson(providerRow?.value),
-    parseStoredJson(selectionRow?.value),
-  );
-  if (compactionProviderConfig) {
-    return resolveCompactionRoute(
-      compactionProviderConfig.provider,
-      compactionProviderConfig.modelId,
-    );
-  }
-  // 未配置专职压缩模型时优先用 fast 通道：压缩读的正是接近窗口上限的历史，
-  // 而 120s 总时限 + 大 prompt 恰恰最容易被主模型/主渠道撞穿。`fast` 本就是
-  // 为辅助调用准备的通道，压缩属于同一类负载。
-  const fastProviderConfig = await getFastProviderConfig(
-    parseStoredJson(providerRow?.value),
-    parseStoredJson(selectionRow?.value),
-  );
-  if (fastProviderConfig) {
-    return resolveCompactionRoute(fastProviderConfig.provider, fastProviderConfig.modelId);
-  }
-  return fallbackRoute;
 }
 
 function publishStarted(
@@ -444,6 +427,7 @@ async function runProactive(input: ProactiveCompactionInput): Promise<ProactiveC
     prune: input.compactionSettings.prune,
     recentMessagesKept: input.compactionSettings.recentMessagesKept,
     preserveRecentTokens: resolveAutomaticPreserveRecentTokens(input.route, effectiveContextWindow),
+    requestPrefix: input.requestPrefix,
     route,
     sessionId: input.sessionId,
     trigger: 'automatic' as const,
@@ -451,7 +435,24 @@ async function runProactive(input: ProactiveCompactionInput): Promise<ProactiveC
     userId: input.userId,
   });
 
-  const remainingTokens = effectiveContextWindow - input.lastRoundUsage.inputTokens;
+  // lead 窗口必须按「到自动压缩阈值的剩余距离」算，**不能**按窗口比例算。
+  //
+  // `COMPACTION_PREPARE_LEAD_RATIO` 是相对**可用窗口**的比例，而阈值是按
+  // 「窗口 − 预留余量」算的。D2 把余量从 15% 收紧到 30% 后两者会**倒挂**：
+  // 100K 窗口下 lead 要 75K 才进（窗口 25%），而阈值已是 70K —— 于是 lead 分支
+  // 永远被 `shouldAutomaticallyCompact` 短路，`held` 预生成**永不触发**，
+  // 每次压缩都退化成同步 LLM 往返。那正是 D1 明确接受成本、但**不该白付**的部分。
+  const leadThreshold = resolveAutomaticThreshold({
+    contextWindow: effectiveContextWindow,
+    modelMaxOutputTokens: input.route.maxOutputTokens,
+    ...(input.route.autoCompactThresholdRatio !== undefined
+      ? { autoCompactThresholdRatio: input.route.autoCompactThresholdRatio }
+      : {}),
+    ...(input.compactionSettings.buffer !== undefined
+      ? { autoCompactBuffer: input.compactionSettings.buffer }
+      : {}),
+  });
+  const remainingTokens = leadThreshold.autoCompactThreshold - input.lastRoundUsage.inputTokens;
   if (
     !isAutoCompactCircuitBreakerTripped(input.metadataJson) &&
     !shouldAutomaticallyCompact({
@@ -478,8 +479,7 @@ async function runProactive(input: ProactiveCompactionInput): Promise<ProactiveC
             userId: input.userId,
             statuses: ['final'],
           });
-          const compactionRoute = await resolveCompactionRouteForUser(input.userId, input.route);
-          const preparedInput = prepareInput(messages, compactionRoute);
+          const preparedInput = prepareInput(messages, input.route);
           const signature = buildPreparedSessionCompactionSignature(preparedInput);
           await heldSessionCompactionCache.prepare(
             input.sessionId,
@@ -545,7 +545,6 @@ async function runProactive(input: ProactiveCompactionInput): Promise<ProactiveC
   }
 
   try {
-    const compactionRoute = await resolveCompactionRouteForUser(input.userId, input.route);
     input.signal.throwIfAborted();
     const allMessages = listSessionMessagesV2({
       sessionId: input.sessionId,
@@ -555,6 +554,7 @@ async function runProactive(input: ProactiveCompactionInput): Promise<ProactiveC
     publishStarted(input, input.round, 'proactive_near_overflow', RUNTIME_REPLACE_STRATEGY);
     const executionInput = {
       clientRequestId: input.clientRequestId,
+      requestPrefix: input.requestPrefix,
       metadataJson: input.metadataJson,
       messages: allMessages,
       prune: input.compactionSettings.prune,
@@ -564,21 +564,14 @@ async function runProactive(input: ProactiveCompactionInput): Promise<ProactiveC
         effectiveContextWindow,
       ),
       round: input.round,
-      route: compactionRoute,
+      route: input.route,
       sessionId: input.sessionId,
       signal: input.signal,
       trigger: 'automatic' as const,
       tailTurns: DEFAULT_AUTOMATIC_TAIL_TURNS,
       userId: input.userId,
     };
-    const preparedSignature = buildPreparedSessionCompactionSignature(executionInput);
-    const prepared = hasPendingSessionInteraction(input.sessionId)
-      ? undefined
-      : heldSessionCompactionCache.get(input.sessionId, preparedSignature);
-    const compactionResult = await executeSessionCompaction({
-      ...executionInput,
-      ...(prepared ? { prepared: { signature: preparedSignature, value: prepared } } : {}),
-    });
+    const compactionResult = await executeSessionCompaction(executionInput);
     input.signal.throwIfAborted();
     const compactedCount =
       compactionResult.durableSummary?.newlySummarizedMessages ?? allMessages.length;
@@ -674,23 +667,8 @@ async function runOverflow(input: OverflowCompactionInput): Promise<OverflowComp
       );
     }
   }
-  const shouldAutoCompact =
-    !isCompactionSubrequest(input) &&
-    input.compactionSettings.auto &&
-    roundResult.overflow === true &&
-    ((roundResult.usage &&
-      typeof effectiveContextWindow === 'number' &&
-      shouldAutomaticallyCompact({
-        usage: roundResult.usage,
-        contextWindow: effectiveContextWindow,
-        modelMaxOutputTokens: input.route.maxOutputTokens,
-        autoCompactThresholdRatio: input.route.autoCompactThresholdRatio,
-        ...(input.compactionSettings.buffer !== undefined
-          ? { autoCompactBuffer: input.compactionSettings.buffer }
-          : {}),
-      })) ||
-      (!roundResult.usage && roundResult.stopReason === 'error'));
-  if (!shouldAutoCompact) {
+  // 模型轮已按实测锚点和阈值判定。原始 usage 仅供恢复阶段估算裁剪量。
+  if (isCompactionSubrequest(input) || !input.compactionSettings.auto || !roundResult.overflow) {
     return { triggered: false, recovered: false, metadataJson: input.metadataJson };
   }
 
@@ -977,7 +955,6 @@ async function runOverflow(input: OverflowCompactionInput): Promise<OverflowComp
     return { triggered: false, recovered: false, metadataJson: input.metadataJson };
   }
   try {
-    const compactionRoute = await resolveCompactionRouteForUser(input.userId, input.route);
     input.signal.throwIfAborted();
     const latestFinalMessage = allMessages.at(-1);
     const replayMessage =
@@ -1007,21 +984,14 @@ async function runOverflow(input: OverflowCompactionInput): Promise<OverflowComp
         effectiveContextWindow,
       ),
       round: input.round,
-      route: compactionRoute,
+      route: input.route,
       sessionId: input.sessionId,
       signal: input.signal,
       trigger: 'automatic' as const,
       tailTurns: DEFAULT_AUTOMATIC_TAIL_TURNS,
       userId: input.userId,
     };
-    const preparedSignature = buildPreparedSessionCompactionSignature(executionInput);
-    const prepared = hasPendingSessionInteraction(input.sessionId)
-      ? undefined
-      : heldSessionCompactionCache.get(input.sessionId, preparedSignature);
-    const compactionResult = await executeSessionCompaction({
-      ...executionInput,
-      ...(prepared ? { prepared: { signature: preparedSignature, value: prepared } } : {}),
-    });
+    const compactionResult = await executeSessionCompaction(executionInput);
     input.signal.throwIfAborted();
     const compactedCount =
       compactionResult.durableSummary?.newlySummarizedMessages ?? messagesForCompaction.length;

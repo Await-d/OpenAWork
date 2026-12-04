@@ -3,7 +3,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WorkflowLogger, createRequestContext } from '@openAwork/logger';
-import { appendSessionMessageV2 } from '../../message/message-v2-adapter.js';
+import type { ToolCallRequest, ToolCallResult } from '@openAwork/agent-core';
+import type { RunEvent, StreamChunk } from '@openAwork/shared';
+import type * as ToolSandboxModule from '../../tools/tool-sandbox.js';
+import { deriveRunEventBookend } from '../../session/run-event-envelope.js';
+import { subscribeSessionRunEvents } from '../../session/session-run-events.js';
+import { appendSessionMessageV2, listSessionMessagesV2 } from '../../message/message-v2-adapter.js';
 import { runModelRound } from '../../routes/stream-model-round.js';
 import {
   handleStreamRequest,
@@ -43,6 +48,7 @@ const streamStub = vi.hoisted(() => {
     calls,
     emitContextLimitOnFirst: false,
     emitHighUsageOnFirst: false,
+    firstChunks: undefined as StreamChunk[] | undefined,
   };
 });
 
@@ -62,6 +68,22 @@ vi.mock('../../compaction/auto-compaction-trigger.js', () => ({
 }));
 
 vi.mock('../../provider/provider-catalog.js', () => providerCatalogStub);
+
+const executeTool = vi.hoisted(() =>
+  vi.fn<(request: ToolCallRequest) => Promise<ToolCallResult>>(),
+);
+
+vi.mock('../../tools/tool-sandbox.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof ToolSandboxModule>();
+  return {
+    ...actual,
+    createDefaultSandbox: (...args: Parameters<typeof actual.createDefaultSandbox>) => {
+      const sandbox = actual.createDefaultSandbox(...args);
+      vi.spyOn(sandbox, 'execute').mockImplementation(executeTool);
+      return sandbox;
+    },
+  };
+});
 
 vi.mock('../../v2-runtime/upstream/index.js', async () => {
   // eslint-disable-next-line @typescript-eslint/consistent-type-imports -- typeof import() 是 vitest mock 常见模式
@@ -88,10 +110,12 @@ vi.mock('../../v2-runtime/upstream/index.js', async () => {
       }
       const inputTokens = streamStub.emitHighUsageOnFirst && callIndex === 0 ? 1_000_000 : 2;
       input.onFinish?.({ usage: { inputTokens, outputTokens: 1, totalTokens: inputTokens + 1 } });
-      return Stream.fromIterable([
-        { type: 'text_delta' as const, delta: 'ok' },
-        { type: 'done' as const, stopReason: 'end_turn' as const },
-      ]);
+      return Stream.fromIterable<StreamChunk>(
+        (callIndex === 0 ? streamStub.firstChunks : undefined) ?? [
+          { type: 'text_delta', delta: 'ok' },
+          { type: 'done', stopReason: 'end_turn' },
+        ],
+      );
     },
   };
 });
@@ -234,8 +258,12 @@ async function capturePreflightTokens(
   return renderedTokens;
 }
 
+function isTerminal(event: RunEvent): boolean {
+  return deriveRunEventBookend(event)?.terminal === true;
+}
+
 async function runHandleStreamRequest(signal?: AbortSignal) {
-  const chunks: unknown[] = [];
+  const chunks: RunEvent[] = [];
   const result = await handleStreamRequest({
     headers: {},
     ip: '127.0.0.1',
@@ -251,6 +279,49 @@ async function runHandleStreamRequest(signal?: AbortSignal) {
   });
   return { chunks, result };
 }
+
+async function runEntry(entry: 'stream' | 'resume'): Promise<RunEvent[]> {
+  const events: RunEvent[] = [];
+  const unsubscribe = subscribeSessionRunEvents(sessionId, (event) => events.push(event));
+  try {
+    if (entry === 'stream') {
+      await runHandleStreamRequest();
+    } else {
+      await resumeAnsweredQuestionRequest({
+        answerOutput: 'answer',
+        payload: {
+          clientRequestId: 'task-5-request',
+          nextRound: 1,
+          rawInput: {},
+          requestData: requestData(),
+          toolCallId: 'q',
+          toolName: 'question',
+        },
+        sessionId,
+        userId,
+      });
+    }
+    return events;
+  } finally {
+    unsubscribe();
+  }
+}
+
+function stubOverflowRecovery(): void {
+  compactionStub.overflow.mockResolvedValue({
+    metadataJson: '{}',
+    syntheticContinuationPrompt: '<task5-overflow-continuation>',
+    triggered: true,
+    recovered: true,
+  });
+}
+
+const toolCall: StreamChunk = {
+  type: 'tool_call_delta',
+  toolCallId: 'task5-file-call',
+  toolName: 'read',
+  inputDelta: '{"filePath":"task5-fixture.txt"}',
+};
 
 beforeAll(async () => {
   previousDatabasePath = process.env['OPENAWORK_DATABASE_PATH'];
@@ -275,6 +346,15 @@ beforeEach(() => {
   streamStub.calls.length = 0;
   streamStub.emitContextLimitOnFirst = false;
   streamStub.emitHighUsageOnFirst = false;
+  streamStub.firstChunks = undefined;
+  executeTool.mockReset();
+  executeTool.mockImplementation(async (request) => ({
+    toolCallId: request.toolCallId,
+    toolName: request.toolName,
+    output: '<task5-tool-result>',
+    isError: false,
+    durationMs: 0,
+  }));
   seedSession();
   appendUserMessage({ clientRequestId: 'task-5-request', text: 'hello' });
 });
@@ -408,28 +488,161 @@ describe('任务5 stream preflight seam', { timeout: 60_000 }, () => {
     expect(streamStub.calls).toHaveLength(2);
     expect(streamStub.calls[1]?.messages).toContain(continuationMarker);
     expect(result).toMatchObject({ statusCode: 200, stopReason: 'end_turn' });
-    expect(chunks).toContainEqual(
-      expect.objectContaining({ type: 'done', stopReason: 'end_turn' }),
+    expect(chunks).toEqual(
+      expect.arrayContaining([expect.objectContaining({ type: 'text_delta', round: 2 })]),
     );
+    expect(chunks.filter(isTerminal)).toEqual([
+      expect.objectContaining({ type: 'done', stopReason: 'end_turn' }),
+    ]);
+    expect(chunks.at(-1)).toMatchObject({ type: 'done' });
   });
 
-  it('handleStreamRequest 在 413 context overflow replay 后以第二次主对话完成', async () => {
-    streamStub.emitContextLimitOnFirst = true;
-    compactionStub.overflow.mockResolvedValue({
-      metadataJson: '{}',
-      triggered: true,
-      recovered: true,
-    });
+  it.each(['stream', 'resume'] as const)(
+    '%s 溢出恢复后只执行一次已完成的工具调用，下一轮拿到调用和结果',
+    async (entry) => {
+      streamStub.emitHighUsageOnFirst = true;
+      streamStub.firstChunks = [toolCall, { type: 'done', stopReason: 'tool_use' }];
+      stubOverflowRecovery();
 
-    const { chunks, result } = await runHandleStreamRequest();
+      const events = await runEntry(entry);
 
-    expect(compactionStub.overflow).toHaveBeenCalledTimes(1);
-    expect(streamStub.calls).toHaveLength(2);
-    expect(result).toMatchObject({ statusCode: 200, stopReason: 'end_turn' });
-    expect(chunks).toContainEqual(
-      expect.objectContaining({ type: 'done', stopReason: 'end_turn' }),
-    );
-  });
+      expect(compactionStub.overflow).toHaveBeenCalledTimes(1);
+      expect(executeTool).toHaveBeenCalledTimes(1);
+      expect(events.filter((event) => event.type === 'tool_result')).toContainEqual(
+        expect.objectContaining({ toolCallId: 'task5-file-call', isError: false }),
+      );
+      expect(streamStub.calls).toHaveLength(2);
+      expect(streamStub.calls[1]?.messages).toContain('task5-fixture.txt');
+      expect(streamStub.calls[1]?.messages).toContain('<task5-tool-result>');
+      expect(events.filter(isTerminal)).toEqual([
+        expect.objectContaining({ type: 'done', stopReason: 'end_turn' }),
+      ]);
+    },
+  );
+
+  it.each(['stream', 'resume'] as const)(
+    '%s 溢出恢复后的工具需要审批时暂停，等待用户决定后才开下一轮',
+    async (entry) => {
+      streamStub.emitHighUsageOnFirst = true;
+      streamStub.firstChunks = [toolCall, { type: 'done', stopReason: 'tool_use' }];
+      stubOverflowRecovery();
+      executeTool.mockResolvedValueOnce({
+        toolCallId: 'task5-file-call',
+        toolName: 'read',
+        output: 'Approval required',
+        isError: true,
+        durationMs: 0,
+        pendingPermissionRequestId: 'task5-pending-approval',
+      });
+
+      const events = await runEntry(entry);
+
+      expect(compactionStub.overflow).toHaveBeenCalledTimes(1);
+      expect(executeTool).toHaveBeenCalledTimes(1);
+      expect(streamStub.calls).toHaveLength(1);
+      expect(events.at(-1)).toMatchObject({ type: 'done', stopReason: 'tool_permission' });
+      expect(events.filter(isTerminal)).toHaveLength(0);
+    },
+  );
+
+  it.each([
+    ['stream', true],
+    ['stream', false],
+    ['resume', true],
+    ['resume', false],
+  ] as const)(
+    '%s 保留失败轮的部分正文且不执行未完成的工具调用（恢复成功：%s）',
+    async (entry, recovered) => {
+      const partialText = '<task5-partial-text>';
+      const partialToolId = 'task5-incomplete-call';
+      streamStub.firstChunks = [
+        { type: 'text_delta', delta: partialText },
+        {
+          type: 'tool_call_delta',
+          toolCallId: partialToolId,
+          toolName: 'read',
+          inputDelta: '{"filePath":"',
+        },
+        { type: 'error', code: 'MODEL_ERROR', message: 'context length 1,000 maximum 100' },
+        { type: 'done', stopReason: 'tool_use' },
+      ];
+      if (recovered) stubOverflowRecovery();
+
+      const events = await runEntry(entry);
+
+      expect(compactionStub.overflow).toHaveBeenCalledTimes(1);
+      expect(executeTool).not.toHaveBeenCalled();
+      expect(streamStub.calls).toHaveLength(recovered ? 2 : 1);
+      if (recovered) {
+        expect(streamStub.calls[1]?.messages).not.toContain(partialToolId);
+        expect(streamStub.calls[1]?.messages).not.toContain(partialText);
+      }
+      expect(events.filter(isTerminal)).toEqual([
+        recovered
+          ? expect.objectContaining({ type: 'done', stopReason: 'end_turn' })
+          : expect.objectContaining({ type: 'error', code: 'MODEL_ERROR' }),
+      ]);
+      const content = listSessionMessagesV2({ sessionId, userId })
+        .filter((message) => message.role === 'assistant')
+        .flatMap((message) => message.content);
+      expect(content).toContainEqual({ type: 'text', text: partialText });
+      expect(content).not.toContainEqual(
+        expect.objectContaining({ type: 'tool_call', toolCallId: partialToolId }),
+      );
+      expect(content).toContainEqual(
+        recovered
+          ? { type: 'text', text: 'ok' }
+          : expect.objectContaining({
+              type: 'text',
+              text: expect.stringContaining('[错误: V2_MODEL_ERROR]'),
+            }),
+      );
+    },
+  );
+
+  it.each(['stream', 'resume'] as const)(
+    '%s 在上游拒绝上下文后恢复，第二轮输出之后才发布终态',
+    async (entry) => {
+      streamStub.emitContextLimitOnFirst = true;
+      compactionStub.overflow.mockResolvedValue({
+        metadataJson: '{}',
+        triggered: true,
+        recovered: true,
+      });
+      const events: RunEvent[] = [];
+      const unsubscribe = subscribeSessionRunEvents(sessionId, (event) => events.push(event));
+      try {
+        if (entry === 'stream') {
+          const { result } = await runHandleStreamRequest();
+          expect(result).toMatchObject({ statusCode: 200, stopReason: 'end_turn' });
+        } else {
+          await resumeAnsweredQuestionRequest({
+            answerOutput: 'answer',
+            payload: {
+              clientRequestId: 'task-5-request',
+              nextRound: 1,
+              rawInput: {},
+              requestData: requestData(),
+              toolCallId: 'q',
+              toolName: 'question',
+            },
+            sessionId,
+            userId,
+          });
+        }
+      } finally {
+        unsubscribe();
+      }
+
+      expect(compactionStub.overflow).toHaveBeenCalledTimes(1);
+      expect(streamStub.calls).toHaveLength(2);
+      expect(events).toContainEqual(expect.objectContaining({ type: 'text_delta', round: 2 }));
+      expect(events.filter(isTerminal)).toEqual([
+        expect.objectContaining({ type: 'done', stopReason: 'end_turn' }),
+      ]);
+      expect(events.at(-1)).toMatchObject({ type: 'done' });
+    },
+  );
 
   it.each(['stream', 'resume'] as const)(
     '%s overflow 失败不因 triggered 继续运行且采用最新 metadata',

@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { WorkflowLogger, createRequestContext } from '@openAwork/logger';
+import type { RunEvent } from '@openAwork/shared';
 import { appendSessionMessageV2 } from '../../message/message-v2-adapter.js';
 import { runModelRound } from '../../routes/stream-model-round.js';
 import { streamRequestSchema } from '../../routes/stream.js';
@@ -60,8 +61,12 @@ function requestData() {
   });
 }
 
-async function runRound(currentRoute: ModelRouteConfig, signal = new AbortController().signal) {
-  const chunks: unknown[] = [];
+async function runRound(
+  currentRoute: ModelRouteConfig,
+  signal = new AbortController().signal,
+  onChunk?: (chunk: RunEvent) => void,
+) {
+  const chunks: RunEvent[] = [];
   return runModelRound({
     clientRequestId: 'task-5-http-request',
     enabledTools: [],
@@ -78,7 +83,10 @@ async function runRound(currentRoute: ModelRouteConfig, signal = new AbortContro
     wl: new WorkflowLogger(),
     ctx: createRequestContext('POST', '/stream', {}, '127.0.0.1'),
     workspaceCtx: null,
-    writeChunk: (chunk) => chunks.push(chunk),
+    writeChunk: (chunk) => {
+      chunks.push(chunk);
+      onChunk?.(chunk);
+    },
   }).then((result) => ({ chunks, result }));
 }
 
@@ -182,5 +190,26 @@ describe('任务5真实 HTTP/SSE stream seam', () => {
     expect(result.stopReason).toBe('cancelled');
     expect(result.shouldStop).toBe(true);
     expect(upstream.requests).toHaveLength(0);
+  });
+
+  it('收到部分输出后主动停止，只发送取消终态且不重试', async () => {
+    upstream.enqueue({
+      body: 'data: {"choices":[{"index":0,"delta":{"content":"partial answer"}}]}\n\n',
+      contentType: 'text/event-stream',
+      keepOpen: true,
+      status: 200,
+    });
+    const controller = new AbortController();
+    const { chunks, result } = await runRound(route(), controller.signal, (chunk) => {
+      if (chunk.type === 'text_delta') controller.abort();
+    });
+
+    expect(chunks).toContainEqual(expect.objectContaining({ type: 'text_delta' }));
+    expect(result.stopReason).toBe('cancelled');
+    expect(result.shouldStop).toBe(true);
+    expect(chunks.filter((chunk) => chunk.type === 'done' || chunk.type === 'error')).toEqual([
+      expect.objectContaining({ type: 'done', stopReason: 'cancelled' }),
+    ]);
+    expect(upstream.requests).toHaveLength(1);
   });
 });

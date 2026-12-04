@@ -11,9 +11,10 @@
  * 与 `src/session/composer-queue-auto-run.ts` 内部 import 相同的模块。
  */
 
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type * as DbModule from '../../infra/db.js';
 import {
+  MAX_COMBINED_QUEUE_ITEMS,
   MAX_CONSECUTIVE_QUEUE_AUTO_RUNS,
   readConsecutiveQueueAutoRunCount,
   resetComposerQueueAutoRunBudgetForTests,
@@ -22,6 +23,10 @@ import {
   takeComposerQueueAutoRun,
   tryConsumeQueueAutoRunBudget,
 } from '../../session/composer-queue-auto-run.js';
+import {
+  subscribeToComposerQueueEvents,
+  type ComposerQueueChangedEvent,
+} from '../../session/composer-queue-events-bus.js';
 import type { ComposerQueueAttachment } from '../../session/composer-queue-store.js';
 import {
   claimComposerQueueItem,
@@ -281,7 +286,16 @@ describe('takeComposerQueueAutoRun 的可消费性判定', () => {
 describe('restore（起轮失败幂等回填）', () => {
   it('按原 enqueuedAt 回填，FIFO 位置不被打乱', () => {
     enqueue({ enqueuedAt: 100, itemId: 'head', text: '队首' });
-    enqueue({ enqueuedAt: 200, itemId: 'tail', text: '队尾' });
+    // 第二条带图片附件 → **不参与合并**（合并只发生在连续纯文本之间），
+    // 因此这个用例仍然只验证「回填保 FIFO」这一件事。
+    enqueue({
+      attachmentItems: [
+        { artifactId: 'art-fifo', id: 'att-fifo', name: 'a.png', sizeBytes: 1, type: 'image' },
+      ],
+      enqueuedAt: 200,
+      itemId: 'tail',
+      text: '队尾',
+    });
 
     const task = take();
     expect(task?.clientRequestId).toBe('head');
@@ -618,5 +632,276 @@ describe('「立刻发送」条目的消费优先级', () => {
     const task = takeComposerQueueAutoRun({ sessionId: SESSION_ID, userId: OWNER_ID });
 
     expect(task?.clientRequestId).toBe('first');
+  });
+});
+
+describe('合并连续纯文本条目', () => {
+  it('队首与后面的纯文本合并成一条，队列被清空', () => {
+    enqueue({ enqueuedAt: 1, itemId: 'merge-a', text: '先看下这个报错' });
+    enqueue({ enqueuedAt: 2, itemId: 'merge-b', text: '顺便跑一下测试' });
+    enqueue({ enqueuedAt: 3, itemId: 'merge-c', text: '完了告诉我' });
+
+    const task = take();
+
+    // clientRequestId 仍取队首 id：幂等键与「这一轮由哪条触发」保持一一对应。
+    expect(task?.clientRequestId).toBe('merge-a');
+    expect(task?.text).toBe('先看下这个报错\n\n顺便跑一下测试\n\n完了告诉我');
+    expect(task?.inputParts).toEqual([]);
+    expect(countRows()).toBe(0);
+  });
+
+  it('合并只扣一次预算（连发三条不再吃掉三格）', () => {
+    enqueue({ enqueuedAt: 1, itemId: 'budget-a', text: '一' });
+    enqueue({ enqueuedAt: 2, itemId: 'budget-b', text: '二' });
+    enqueue({ enqueuedAt: 3, itemId: 'budget-c', text: '三' });
+
+    expect(take()).not.toBeNull();
+
+    expect(readConsecutiveQueueAutoRunCount({ sessionId: SESSION_ID, userId: OWNER_ID })).toBe(1);
+  });
+
+  it('遇到带附件的条目就停，不跨过它去合并后面的', () => {
+    enqueue({ enqueuedAt: 1, itemId: 'head-text', text: '第一句' });
+    enqueue({
+      attachmentItems: [
+        {
+          artifactId: 'art-blocker',
+          id: 'att-blocker',
+          name: 'b.png',
+          sizeBytes: 1,
+          type: 'image',
+        },
+      ],
+      enqueuedAt: 2,
+      itemId: 'middle-image',
+      text: '带图的第二句',
+    });
+    enqueue({ enqueuedAt: 3, itemId: 'tail-text', text: '第三句' });
+
+    const task = take();
+
+    // 只合并了队首自己（第二条不可合并 → 立即停止）。
+    expect(task?.text).toBe('第一句');
+    // 后两条原样留在队列，顺序不变。
+    expect(
+      listComposerQueueItems({ sessionId: SESSION_ID, userId: OWNER_ID }).map((item) => item.id),
+    ).toEqual(['middle-image', 'tail-text']);
+  });
+
+  it('steering 条目不被合并（它有「下一个工具边界」的语义）', () => {
+    enqueue({ enqueuedAt: 1, itemId: 'plain-head', text: '普通排队' });
+    enqueue({ enqueuedAt: 2, itemId: 'steer-follower', text: '立刻发送' });
+    setComposerQueueItemDeliveryMode({
+      deliveryMode: 'steering',
+      itemId: 'steer-follower',
+      sessionId: SESSION_ID,
+      userId: OWNER_ID,
+    });
+
+    // steering 优先：本轮的 head 就是它，而不是队列第一条。
+    const task = takeComposerQueueAutoRun({ sessionId: SESSION_ID, userId: OWNER_ID });
+
+    expect(task?.clientRequestId).toBe('steer-follower');
+    expect(task?.text).toBe('立刻发送');
+    // 普通条目仍在队列，未被吞并。
+    expect(
+      listComposerQueueItems({ sessionId: SESSION_ID, userId: OWNER_ID }).map((item) => item.id),
+    ).toEqual(['plain-head']);
+  });
+
+  it('队首带图片时不合并（哪怕后面全是纯文本）', () => {
+    enqueue({
+      attachmentItems: [
+        { artifactId: 'art-head', id: 'att-head', name: 'a.png', sizeBytes: 1, type: 'image' },
+      ],
+      enqueuedAt: 1,
+      itemId: 'image-head',
+      text: '看图',
+    });
+    enqueue({ enqueuedAt: 2, itemId: 'text-follower', text: '再补充一句' });
+
+    const task = take();
+
+    expect(task?.text).toBe('看图');
+    expect(task?.inputParts).toEqual([
+      { artifactId: 'art-head', fileName: 'a.png', type: 'input_image' },
+    ]);
+    // 后面那条是独立的一轮，不能被拼进带图的这一条。
+    expect(
+      listComposerQueueItems({ sessionId: SESSION_ID, userId: OWNER_ID }).map((item) => item.id),
+    ).toEqual(['text-follower']);
+  });
+
+  it('合并条数有上限，超出的留在队列里', () => {
+    const total = MAX_COMBINED_QUEUE_ITEMS + 3;
+    for (let index = 0; index < total; index += 1) {
+      enqueue({ enqueuedAt: index + 1, itemId: `bulk-${index}`, text: `第${index}条` });
+    }
+
+    const task = take();
+
+    expect(task).not.toBeNull();
+    // 一次最多吞 10 条：用户排 30 条时不该让界面看起来只发了一条。
+    expect(task?.text.split('\n\n')).toHaveLength(MAX_COMBINED_QUEUE_ITEMS);
+    expect(countRows()).toBe(total - MAX_COMBINED_QUEUE_ITEMS);
+  });
+
+  it('合并后起轮失败时，所有被合并的条目都回填且保 FIFO 顺序', () => {
+    enqueue({ enqueuedAt: 100, itemId: 'restore-a', text: 'A' });
+    enqueue({ enqueuedAt: 200, itemId: 'restore-b', text: 'B' });
+
+    const task = take();
+    expect(countRows()).toBe(0);
+
+    task?.restore();
+
+    // 只回填队首会让被合并的那几条永久丢失——这正是合并引入的新失败模式。
+    expect(
+      listComposerQueueItems({ sessionId: SESSION_ID, userId: OWNER_ID }).map((item) => item.id),
+    ).toEqual(['restore-a', 'restore-b']);
+    expect(listTexts()).toEqual(['A', 'B']);
+  });
+
+  it('另一端正持有后续条目的租约时，只合并到它之前', () => {
+    enqueue({ enqueuedAt: 1, itemId: 'free-a', text: 'A' });
+    enqueue({ enqueuedAt: 2, itemId: 'locked-b', text: 'B' });
+    enqueue({ enqueuedAt: 3, itemId: 'free-c', text: 'C' });
+    // 另一个标签页正拿着 B 的租约。
+    expect(
+      claimComposerQueueItem({
+        clientId: 'other-tab',
+        itemId: 'locked-b',
+        leaseMs: COMPOSER_QUEUE_CLAIM_LEASE_MS,
+        now: NOW,
+        sessionId: SESSION_ID,
+        userId: OWNER_ID,
+      }),
+    ).toBe(true);
+
+    const task = take();
+
+    // 只拿到 A；B 被占 → 合并到此为止，**不跳过它去拿 C**（顺序不能乱）。
+    expect(task?.text).toBe('A');
+    expect(
+      listComposerQueueItems({ sessionId: SESSION_ID, userId: OWNER_ID }).map((item) => item.id),
+    ).toEqual(['locked-b', 'free-c']);
+  });
+
+  /**
+   * 预算检查必须排在**删除之前**。
+   *
+   * 合并把「一条条目」变成了「一组条目」，而删除是逐条的。若预算检查被挪到删除之后
+   * （或与删除交错），预算耗尽时被合并的那几条**已经从队列里消失**——消息永久丢失，
+   * 且没有任何报错可循：用户只会发现「我排的几条没了」。
+   */
+  it('预算耗尽时所有被合并的条目都留在队列里，一条都不能少', () => {
+    enqueue({ enqueuedAt: 1, itemId: 'budget-head', text: '一' });
+    enqueue({ enqueuedAt: 2, itemId: 'budget-follower-a', text: '二' });
+    enqueue({ enqueuedAt: 3, itemId: 'budget-follower-b', text: '三' });
+    for (let index = 0; index < MAX_CONSECUTIVE_QUEUE_AUTO_RUNS; index += 1) {
+      expect(tryConsumeQueueAutoRunBudget({ sessionId: SESSION_ID, userId: OWNER_ID })).toBe(true);
+    }
+
+    expect(take()).toBeNull();
+
+    // 三条全在，顺序不变。
+    expect(
+      listComposerQueueItems({ sessionId: SESSION_ID, userId: OWNER_ID }).map((item) => item.id),
+    ).toEqual(['budget-head', 'budget-follower-a', 'budget-follower-b']);
+  });
+
+  /**
+   * 后续条目是 steering 的用例**刻意不写**：`takeComposerQueueAutoRun` 选 head 时
+   * `items.find(deliveryMode === 'steering') ?? items[0]`，所以只要有 steering 条目，
+   * 它就是 head，不可能落进 followers。`isCombinableQueueItem` 里的
+   * `deliveryMode !== 'queued'` 是防御性判据（防止将来 head 选择逻辑改动后静默把
+   * steering 并进来），不是当前可达路径——为它写用例只会让人误以为该场景存在。
+   */
+
+  it('后续条目需要重新绑定附件时合并到此为止', () => {
+    enqueue({ enqueuedAt: 1, itemId: 'plain-head-2', text: 'A' });
+    enqueue({
+      attachmentItems: [{ id: 'att-rebind-2', name: 'x.png', sizeBytes: 1, type: 'image' }],
+      enqueuedAt: 2,
+      itemId: 'rebind-blocker',
+      requiresAttachmentRebind: true,
+      text: 'B',
+    });
+
+    const task = take();
+
+    // 只合并 A：B 的附件状态未知，并入会让「附件缺失」这件事静默消失。
+    expect(task?.text).toBe('A');
+    expect(
+      listComposerQueueItems({ sessionId: SESSION_ID, userId: OWNER_ID }).map((item) => item.id),
+    ).toEqual(['rebind-blocker']);
+  });
+});
+
+/**
+ * 广播契约：服务端消费也必须发 `composer_queue.changed`。
+ *
+ * 现场缺陷：自动轮把条目取走并起了一轮（消息确实发出去了），客户端面板却仍显示
+ * 那条待发消息，必须切会话 / 刷新才消失。原因是客户端面板里的条目来自它自己水合的
+ * 快照，只有收到脏标记才会重读；而自动轮**没有** `user_message` 事件可用（那条只属于
+ * 回合内插入），于是「消息已发出」这件事在客户端完全不可见。
+ */
+describe('composer_queue.changed 广播', () => {
+  let received: ComposerQueueChangedEvent[] = [];
+  let unsubscribe: (() => void) | null = null;
+
+  beforeEach(() => {
+    received = [];
+    unsubscribe = subscribeToComposerQueueEvents((event) => received.push(event));
+  });
+
+  afterEach(() => {
+    unsubscribe?.();
+    unsubscribe = null;
+  });
+
+  it('出队成功发 removed', () => {
+    enqueue({ itemId: 'broadcast-1', text: '自动续跑' });
+
+    expect(take()?.clientRequestId).toBe('broadcast-1');
+
+    expect(received).toHaveLength(1);
+    expect(received[0]).toMatchObject({
+      reason: 'removed',
+      sessionId: SESSION_ID,
+      type: 'composer_queue.changed',
+      userId: OWNER_ID,
+    });
+  });
+
+  it('合并发送时整批只发一次（脏标记不携带内容）', () => {
+    enqueue({ enqueuedAt: 1, itemId: 'merge-a', text: 'A' });
+    enqueue({ enqueuedAt: 2, itemId: 'merge-b', text: 'B' });
+
+    expect(take()?.text).toBe('A\n\nB');
+
+    expect(received).toHaveLength(1);
+    expect(received[0]).toMatchObject({ reason: 'removed' });
+  });
+
+  it('不可消费时不发（避免各端白拉一次全量）', () => {
+    enqueue({ itemId: 'not-consumed', text: '等待审批中' });
+    probes.pendingInteraction = true;
+
+    expect(take()).toBeNull();
+    expect(received).toHaveLength(0);
+  });
+
+  it('回填后发 enqueued（取走时已通知过 removed，别端不能「凭空少一条」）', async () => {
+    enqueue({ itemId: 'restore-broadcast', text: '起轮失败' });
+
+    scheduleComposerQueueAutoRun(
+      { now: NOW, sessionId: SESSION_ID, userId: OWNER_ID },
+      { startRun: async () => false },
+    );
+    await flushScheduledAutoRun();
+
+    expect(received.map((event) => event.reason)).toEqual(['removed', 'enqueued']);
+    expect(countRows()).toBe(1);
   });
 });

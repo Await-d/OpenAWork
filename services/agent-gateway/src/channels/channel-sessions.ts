@@ -5,11 +5,7 @@ import {
 } from '../compaction/compaction-policy.js';
 import { sqliteGet, sqliteRun, sqliteTransaction } from '../infra/db.js';
 import { listSessionMessagesV2 } from '../message/message-v2-adapter.js';
-import {
-  getCompactionProviderConfig,
-  getProviderConfigForSelection,
-} from '../provider/provider-config.js';
-import { resolveCompactionRoute, type ModelRouteConfig } from '../provider/model-router.js';
+import { resolveSessionCompactionRoute } from '../routes/stream-model-route.js';
 import { executeSessionCompaction } from '../session/session-compaction.js';
 import { acquireCompactionSessionBusy } from '../session/compaction-session-busy.js';
 import {
@@ -51,30 +47,6 @@ function parseStoredJson<T>(value: string | undefined): T | undefined {
   } catch {
     return undefined;
   }
-}
-
-async function resolveCompactCommandRoute(userId: string): Promise<ModelRouteConfig | null> {
-  const providerRow = sqliteGet<{ readonly value: string }>(
-    `SELECT value FROM user_settings WHERE user_id = ? AND key = 'providers'`,
-    [userId],
-  );
-  const selectionRow = sqliteGet<{ readonly value: string }>(
-    `SELECT value FROM user_settings WHERE user_id = ? AND key = 'active_selection'`,
-    [userId],
-  );
-
-  const providers = parseStoredJson(providerRow?.value);
-  const activeSelection = parseStoredJson(selectionRow?.value);
-  if (!providers) {
-    return null;
-  }
-  const compactionConfig = await getCompactionProviderConfig(providers, activeSelection);
-  if (compactionConfig) {
-    return resolveCompactionRoute(compactionConfig.provider, compactionConfig.modelId);
-  }
-
-  const chatConfig = await getProviderConfigForSelection(providers, activeSelection);
-  return chatConfig ? resolveCompactionRoute(chatConfig.provider, chatConfig.modelId) : null;
 }
 
 function readSessionMetadata(sessionId: string, userId: string): string {
@@ -246,7 +218,7 @@ export async function compactChannelConversation(
       messages,
       prune: compactionSettings.prune,
       recentMessagesKept: compactionSettings.recentMessagesKept,
-      route: await resolveCompactCommandRoute(userId),
+      route: await resolveSessionCompactionRoute(sessionId, userId),
       sessionId,
       // 网关关闭 / 用户从 Web 端点「停止」时能中断压缩，不留半成品标记。
       signal: busy.signal,

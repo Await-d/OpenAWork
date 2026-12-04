@@ -56,7 +56,7 @@ const EMPTY_SUMMARY_PATTERN = /empty summary/i;
  * 被刷成「自动压缩失败 / 本次压缩未能完成」——把用户唯一能据以行动的信息抹掉。
  *
  * 为什么会撞上（熔断状态在编排层与执行层各读一次）：编排层判熔断用的是手里的
- * `metadataJson`，判完还要 `await resolveCompactionRouteForUser`，期间并发路径
+ * `metadataJson`，提交前的并发路径
  * （另一条流 / 另一轮）完全可能已把会话推进到熔断并落库；执行层读的是新鲜 metadata。
  */
 export const COMPACTION_CIRCUIT_BREAKER_SKIP_MESSAGE =

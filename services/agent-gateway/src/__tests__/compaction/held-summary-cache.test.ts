@@ -56,6 +56,25 @@ describe('HeldSummaryCache', () => {
     expect(cache.get('session-a', SIGNATURE)).toBeUndefined();
   });
 
+  it('retains an unexpired candidate after an exact-signature miss', async () => {
+    const cache = new HeldSummaryCache<string>();
+    await cache.prepare('session-a', SIGNATURE, async () => 'held');
+    expect(cache.get('session-a', { ...SIGNATURE, history: 'changed-history' })).toBeUndefined();
+    expect(cache.getCandidate('session-a')).toEqual({ signature: SIGNATURE, value: 'held' });
+  });
+
+  it('replaces a preparation flight without discarding a valid candidate', async () => {
+    const cache = new HeldSummaryCache<string>();
+    await cache.prepare('session-a', SIGNATURE, async () => 'held');
+    const pending = deferred<string | null>();
+    const changed = { ...SIGNATURE, history: 'new-history' };
+    const replacement = cache.prepare('session-a', changed, () => pending.promise);
+    expect(cache.getCandidate('session-a')).toEqual({ signature: SIGNATURE, value: 'held' });
+    pending.resolve('replacement');
+    await expect(replacement).resolves.toBe('replacement');
+    expect(cache.getCandidate('session-a')).toEqual({ signature: changed, value: 'replacement' });
+  });
+
   it('invalidates on explicit invalidation or any changed signature field', async () => {
     const cache = new HeldSummaryCache<string>();
     let calls = 0;

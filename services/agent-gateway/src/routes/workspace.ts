@@ -6,7 +6,12 @@ import type { JwtPayload } from '../infra/auth.js';
 import { requireAuth } from '../infra/auth.js';
 import { ApiError } from '../infra/error-response.js';
 import { parseBody, parseQuery } from '../infra/parse-request.js';
-import { createSSHToolProxy, defaultIgnoreManager } from '@openAwork/agent-core';
+import {
+  createSSHToolProxy,
+  defaultIgnoreManager,
+  formatPolicyFileDenial,
+  isPolicyFilePath,
+} from '@openAwork/agent-core';
 import {
   WORKSPACE_ACCESS_MODE,
   WORKSPACE_ACCESS_RESTRICTED,
@@ -33,6 +38,7 @@ import {
   resolveWorkspaceRootForPath,
 } from '../workspace/workspace-safety.js';
 import {
+  collectExplicitWorkspaceFileIndex,
   getWorkspaceFileIndex,
   getWorkspaceFileIndexVersion,
   getWorkspaceIgnoreManager,
@@ -43,13 +49,18 @@ import {
   WORKSPACE_FILE_SEARCH_DEFAULT_LIMIT,
   WORKSPACE_FILE_SEARCH_MAX_LIMIT,
 } from '../workspace/workspace-file-search.js';
+import { evaluateFileConditionalRequest } from '../workspace/workspace-file-etag.js';
+import { readIfNoneMatchHeader } from '../infra/http-etag.js';
 import {
   resolveRemotePath,
   resolveSshRemoteExecutionContext,
   type SshRemoteExecutionContext,
 } from '../tools/ssh-remote-execution.js';
 import { searchSshWorkspaceFileIndex } from '../workspace/ssh-workspace-file-index.js';
-import { WORKSPACE_TREE_IGNORED_DIRS } from '../workspace/workspace-ignored-dirs.js';
+import {
+  WORKSPACE_SEARCH_IGNORED_DIRS,
+  WORKSPACE_TREE_IGNORED_DIRS,
+} from '../workspace/workspace-ignored-dirs.js';
 import {
   classifySshPreviewError,
   contentTypeForPath,
@@ -164,6 +175,20 @@ const WORKSPACE_ERROR_MESSAGES = {
  * 工具侧早已是 `目标路径超出当前工作区范围：/path（当前工作区：/root）` 的形态
  * （`tools/sandbox/context.ts`），HTTP 侧在这里对齐。
  */
+/**
+ * 写端点的策略文件闸。
+ *
+ * `shouldProtect` 回答的是「这个路径受不受策略保护」，而策略文件自身
+ * （`.agentignore` / `.openawork.permissions.json`）需要**单独**拒绝 —— 否则直连
+ * `PUT /workspace/file` 就能改写访问控制与审批规则，构成持久化自我提权。
+ *
+ * 返回 `null` 表示放行；返回字符串表示应作为 403 的 `error` 文案。
+ * 与工具层（`assertNotPolicyFilePath`）共用同一套判据与文案，不另写一份。
+ */
+function policyFileWriteDenial(path: string, target: 'file' | 'directory'): string | null {
+  return isPolicyFilePath(path) ? formatPolicyFileDenial(target, path) : null;
+}
+
 function describePathOutsideWorkspace(targetPath: string, root: string): string {
   return `目标路径超出当前工作区范围：${targetPath}（当前工作区：${root}）`;
 }
@@ -913,7 +938,10 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
       if (!usesDefaultWorkspace && !checkUserWorkspaceAccess(request, reply, safePath)) return;
       const ignoreRoot = resolveWorkspaceRootForPath(safePath);
       const ignoreRules = await getWorkspaceIgnoreManager(ignoreRoot);
-      if (ignoreRules.shouldIgnore(safePath)) {
+      if (
+        ignoreRules.shouldProtect(safePath) ||
+        ignoreRules.shouldIgnore(safePath, { scope: 'explicit-directory' })
+      ) {
         step.fail('ignored path');
         return reply.status(403).send({
           files: [],
@@ -966,7 +994,43 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
       }
 
       const searchStep = child('search-files', undefined, { limit });
-      const index = await getWorkspaceFileIndex({ rootPath: safePath, ignoreRoot });
+      // `@dir/` 这类明确目录前缀可临时检索 Git 忽略目录；不缓存进默认索引，
+      // 且仅在路径被 Git 忽略、但不被 Agent / builtin 规则阻止时启用。
+      const querySegments = query.split('/').filter(Boolean);
+      let explicitIndex: Awaited<ReturnType<typeof collectExplicitWorkspaceFileIndex>> | null =
+        null;
+      for (let length = querySegments.length; length > 0; length -= 1) {
+        const relativePrefix = querySegments.slice(0, length).join('/');
+        if (
+          relativePrefix.split('/').some((segment) => WORKSPACE_SEARCH_IGNORED_DIRS.has(segment))
+        ) {
+          continue;
+        }
+        const candidatePath = resolve(safePath, relativePrefix);
+        if (!isPathWithinRoot(candidatePath, safePath)) continue;
+        const candidateStat = await fsp.lstat(candidatePath).catch(() => null);
+        if (
+          candidateStat === null ||
+          !candidateStat.isDirectory() ||
+          candidateStat.isSymbolicLink()
+        ) {
+          continue;
+        }
+        if (
+          !ignoreRules.shouldIgnore(candidatePath) ||
+          ignoreRules.shouldIgnore(candidatePath, { scope: 'explicit-directory' })
+        ) {
+          break;
+        }
+        explicitIndex = await collectExplicitWorkspaceFileIndex({
+          rootPath: safePath,
+          ignoreRoot,
+          relativePrefix,
+        });
+        break;
+      }
+      const index =
+        explicitIndex ?? (await getWorkspaceFileIndex({ rootPath: safePath, ignoreRoot }));
       const { files, directories } = searchWorkspaceFileIndex({ index, query, limit });
       searchStep.succeed(undefined, {
         returnedFiles: files.length,
@@ -1186,6 +1250,25 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
         return reply.status(413).send({ error: WORKSPACE_ERROR_MESSAGES.fileTooLargeForPreview });
       }
 
+      // ── 条件请求：内容未变直接 304 ─────────────────────────────────────────
+      // 放在体积上限判定**之后**（超限文件必须照旧 413，客户端手里没有可复用内容）、
+      // 并发门控**之前**（304 不读文件，不该占用大文件预览的预算，否则一次缓存
+      // 命中会被排在真正要读大文件的请求后面白等）。
+      //
+      // `no-cache` = 允许缓存但每次使用前必须回源验证（≠ `no-store` 不缓存）：
+      // 浏览器仍会存下响应体，304 时直接复用，省掉的正是响应体传输。文本是用户
+      // 可能正在编辑的内容，新鲜度优先于省一次往返——详见 workspace-file-etag.ts。
+      const conditional = evaluateFileConditionalRequest({
+        ifNoneMatch: readIfNoneMatchHeader(request.headers),
+        stat,
+      });
+      reply.header('etag', conditional.etag);
+      reply.header('cache-control', 'private, no-cache');
+      if (conditional.notModified) {
+        step.succeed(undefined, { notModified: true, size: stat.size });
+        return reply.code(304).send();
+      }
+
       const readStep = child('read', undefined, { size: stat.size });
       // 只有大文件计入并发预算：小文件不排队，避免给日常浏览平白增加延迟。
       const needsGate = stat.size > LARGE_PREVIEW_FILE_BYTES;
@@ -1352,6 +1435,21 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
 
       const contentType = contentTypeForPath(safePath);
 
+      // ── 条件请求：内容未变直接 304 ─────────────────────────────────────────
+      // 与文本端点同一份判定（`workspace-file-etag.ts`），但 `Cache-Control` 刻意
+      // 不同：二进制是图片 / PDF / 字体这类几乎只读的内容，保留既有 `max-age=30`
+      // ——30 s 内浏览器连请求都不发（最快），30 s 后才走条件请求拿 304。
+      const conditional = evaluateFileConditionalRequest({
+        ifNoneMatch: readIfNoneMatchHeader(request.headers),
+        stat,
+      });
+      reply.header('etag', conditional.etag);
+      reply.header('cache-control', 'private, max-age=30');
+      if (conditional.notModified) {
+        step.succeed(undefined, { notModified: true, size: stat.size });
+        return reply.code(304).send();
+      }
+
       // 与文本端点同一套并发预算（见 largeFilePreviewGate 注释）。
       const needsGate = stat.size > LARGE_PREVIEW_FILE_BYTES;
       const gateResult = needsGate
@@ -1375,9 +1473,8 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
         step.succeed(undefined, { bytesRead: buffer.length, contentType });
         reply.header('Content-Type', contentType);
         reply.header('Content-Length', String(buffer.length));
-        // Cache-Control: short cache so repeated previews of the
-        // same file (e.g. switching between tabs) don't re-fetch.
-        reply.header('Cache-Control', 'private, max-age=30');
+        // Cache-Control 已在条件请求判定处设好（`private, max-age=30`），
+        // 这里不再重复设置——两处各写一份迟早会改一处漏一处。
         return reply.send(buffer);
       } finally {
         await fd.close();
@@ -1444,6 +1541,11 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
       if (defaultIgnoreManager.shouldProtect(safePath)) {
         step.fail('ignored path');
         return reply.status(403).send({ error: WORKSPACE_ERROR_MESSAGES.forbiddenByIgnoreRules });
+      }
+      const policyDenial = policyFileWriteDenial(safePath, 'file');
+      if (policyDenial) {
+        step.fail('policy file');
+        return reply.status(403).send({ error: policyDenial });
       }
       const writeStep = child('write');
       try {
@@ -1519,6 +1621,11 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
       if (defaultIgnoreManager.shouldProtect(safePath)) {
         step.fail('ignored path');
         return reply.status(403).send({ error: WORKSPACE_ERROR_MESSAGES.forbiddenByIgnoreRules });
+      }
+      const policyDenial = policyFileWriteDenial(safePath, 'file');
+      if (policyDenial) {
+        step.fail('policy file');
+        return reply.status(403).send({ error: policyDenial });
       }
       const parentPath = resolve(join(safePath, '..'));
       const parentStep = child('parent-directory');
@@ -1630,6 +1737,11 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
         step.fail('ignored path');
         return reply.status(403).send({ error: WORKSPACE_ERROR_MESSAGES.forbiddenByIgnoreRules });
       }
+      const policyDenial = policyFileWriteDenial(safePath, 'directory');
+      if (policyDenial) {
+        step.fail('policy file');
+        return reply.status(403).send({ error: policyDenial });
+      }
       const mkdirStep = child('mkdir');
       try {
         await fsp.mkdir(safePath);
@@ -1729,6 +1841,11 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
       if (defaultIgnoreManager.shouldProtect(safePath)) {
         step.fail('ignored path');
         return reply.status(403).send({ error: WORKSPACE_ERROR_MESSAGES.forbiddenByIgnoreRules });
+      }
+      const policyDenial = policyFileWriteDenial(safePath, 'file');
+      if (policyDenial) {
+        step.fail('policy file');
+        return reply.status(403).send({ error: policyDenial });
       }
 
       const statStep = child('stat');
@@ -1846,6 +1963,14 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
       ) {
         step.fail('ignored path');
         return reply.status(403).send({ error: WORKSPACE_ERROR_MESSAGES.forbiddenByIgnoreRules });
+      }
+      // 重命名的两端都要过策略文件闸：既能改掉一个策略文件，也能把任意文件
+      // 改名为 `.agentignore` 覆盖它。
+      const policyDenial =
+        policyFileWriteDenial(safeOldPath, 'file') ?? policyFileWriteDenial(safeNewPath, 'file');
+      if (policyDenial) {
+        step.fail('policy file');
+        return reply.status(403).send({ error: policyDenial });
       }
 
       if (!isSamePath(safeOldPath, safeNewPath)) {
@@ -2005,6 +2130,11 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
           ok: false,
           error: WORKSPACE_ERROR_MESSAGES.forbiddenByIgnoreRules,
         });
+      }
+      const policyDenial = policyFileWriteDenial(join(safePath, relativeFilePath), 'file');
+      if (policyDenial) {
+        step.fail('policy file');
+        return reply.status(403).send({ ok: false, error: policyDenial });
       }
       pathStep.succeed();
       if (!checkUserWorkspaceAccess(request, reply, safePath)) return;

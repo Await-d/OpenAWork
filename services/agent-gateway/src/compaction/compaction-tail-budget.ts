@@ -16,6 +16,7 @@
 
 import type { Message } from '@openAwork/shared';
 import { MEDIA_PAYLOAD_CHARS } from './media-payload-estimate.js';
+import { estimateTokensWithCjkWeight } from '../routes/stream-model-request.js';
 
 /** Default token preserve budget when caller does not supply one.
  * Increased from 2K/8K to 10K/40K to align with Claude Code's
@@ -28,51 +29,47 @@ export const DEFAULT_AUTOMATIC_PRESERVE_RECENT_TOKENS = 13_000;
 export const DEFAULT_AUTOMATIC_TAIL_TURNS = 4;
 
 /**
- * Default token estimator. ~4 characters per token is a coarse but
- * reliable approximation for English / code mixed payloads when no
- * provider tokenizer is available, which matches the resolution at
- * which opencode's `Token.estimate` operates.
+ * Estimate tail tokens using the same CJK weighting as request budgeting.
+ * Inline media uses the protocol-normalized fixed payload estimate.
  */
 export function estimateMessageTokens(message: Message): number {
-  let chars = 0;
+  let estimated = 0;
   for (const content of message.content) {
     switch (content.type) {
       case 'text':
-        chars += content.text.length;
+        estimated += estimateTokensWithCjkWeight(content.text);
         break;
       case 'reasoning':
-        chars += (content.text ?? '').length;
+        estimated += estimateTokensWithCjkWeight(content.text ?? '');
         break;
       case 'tool_call':
-        chars += content.toolCallId.length + (content.toolName?.length ?? 0);
-        chars += JSON.stringify(content.input ?? {}).length;
+        estimated += estimateTokensWithCjkWeight(
+          content.toolCallId + (content.toolName ?? '') + JSON.stringify(content.input ?? {}),
+        );
         break;
       case 'tool_result': {
-        chars += content.toolCallId.length;
-        chars += typeof content.output === 'string' ? content.output.length : 0;
-        // Screenshot/tool images live on `attachments`, not in `output`.
+        estimated += estimateTokensWithCjkWeight(
+          content.toolCallId + (typeof content.output === 'string' ? content.output : ''),
+        );
         for (const _attachment of content.attachments ?? []) {
-          chars += MEDIA_PAYLOAD_CHARS;
+          estimated += Math.ceil(MEDIA_PAYLOAD_CHARS / 4);
         }
         break;
       }
       case 'input_image':
       case 'input_audio':
       case 'input_video':
-        // Provider protocols normalize media to a flat token cost; the inlined
-        // base64 payload must never be billed by its encoded length.
-        chars += MEDIA_PAYLOAD_CHARS;
+        estimated += Math.ceil(MEDIA_PAYLOAD_CHARS / 4);
         break;
       default:
-        // Unknown variant — fall back to JSON length.
         try {
-          chars += JSON.stringify(content).length;
+          estimated += estimateTokensWithCjkWeight(JSON.stringify(content));
         } catch {
           // ignore
         }
     }
   }
-  return Math.ceil(chars / 4);
+  return estimated;
 }
 
 /**

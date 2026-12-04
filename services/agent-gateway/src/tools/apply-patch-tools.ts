@@ -3,7 +3,7 @@ import { promises as fsp } from 'node:fs';
 import { dirname } from 'node:path';
 import type { ToolDefinition } from '@openAwork/agent-core';
 import type { FileBackupRef } from '@openAwork/shared';
-import { defaultIgnoreManager } from '@openAwork/agent-core';
+import { assertNotPolicyFilePath, defaultIgnoreManager } from '@openAwork/agent-core';
 import { formatAgentIgnoreDenial } from '../workspace/agentignore-denial.js';
 import { z } from 'zod';
 import { buildFileDiff, fileBackupRefSchema, fileDiffSchema } from './file-diff-format.js';
@@ -70,6 +70,8 @@ function assertPatchPath(path: string, sessionId: string): string {
   if (defaultIgnoreManager.shouldProtect(safePath)) {
     throw new Error(formatAgentIgnoreDenial('file', safePath));
   }
+  // 策略文件自身需单独拒绝（`shouldProtect` 只回答「受不受策略保护」）。
+  assertNotPolicyFilePath('file', safePath);
   return safePath;
 }
 

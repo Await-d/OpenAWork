@@ -91,13 +91,23 @@ function countOf(text: string, needle: string): number {
 }
 
 describe('静态守护：精确访问点只能走 shouldProtect', () => {
-  it('routes/workspace.ts 的精确访问端点为 8 处，搜索/遍历保留 3 处', () => {
+  it('routes/workspace.ts 的精确访问端点只走 shouldProtect', () => {
     const text = sourceOf('routes/workspace.ts');
     // validate / 文本读 / 二进制读 / delete / rename(旧+新) / review-diff / review-revert
     expect(countOf(text, 'defaultIgnoreManager.shouldProtect(')).toBe(11);
-    // 仅 tree 遍历与 tree 根路径两处；file-search 走独立的 ignoreRules 实例。
-    expect(countOf(text, 'defaultIgnoreManager.shouldIgnore(')).toBe(2);
-    expect(countOf(text, 'ignoreRules.shouldIgnore(')).toBe(1);
+    // `defaultIgnoreManager.shouldIgnore` 在这里**一处真实调用都不该有**。
+    // 树遍历刻意只按 `WORKSPACE_TREE_IGNORED_DIRS`（即 `node_modules`）剪枝：
+    // `.gitignore` 表达的是「不进版本库」，不是「用户不该看见」，拿它当树的可见性
+    // 判据会让 `dist/` / `temp/` / `deploy/` 这类目录凭空消失且界面毫无提示。
+    //
+    // 用**带参数**的正则匹配真实调用点：不带参数的那次出现在解释这条决策的注释里，
+    // 按字面量计数会把注释也算进去，下次改注释就会误报。
+    expect(text).not.toMatch(/defaultIgnoreManager\.shouldIgnore\([^)]/);
+    // 端点自己的 ignoreRules 实例仍要过滤（那是用户显式配的、语义明确的那一份）。
+    // 3 处：检索根的准入判定，以及显式 `@dir/` 前缀候选的两次比较（一次默认语义、
+    // 一次 `explicit-directory`）——后者只放开 `.gitignore`，`.agentignore` 与
+    // 内置敏感规则仍然生效，所以这里依然是「精确访问」的同一套闸门。
+    expect(countOf(text, 'ignoreRules.shouldIgnore(')).toBe(3);
   });
 
   it('文件类工具不再用 shouldIgnore 做读写闸', () => {
@@ -112,12 +122,16 @@ describe('静态守护：精确访问点只能走 shouldProtect', () => {
     }
   });
 
-  it('workspace-tools.ts 读写闸 4 处、搜索/列表 5 处', () => {
+  it('workspace-tools.ts 读写闸 4 处、搜索/列表 6 处', () => {
     const text = sourceOf('tools/workspace-tools.ts');
-    // assertAccessible / assertWritable / review-diff / review-revert
-    expect(countOf(text, 'shouldProtect(')).toBe(4);
-    // 目录列举 / readTree / glob / grep / review 变更列表
-    expect(countOf(text, 'shouldIgnore(')).toBe(5);
+    // assertAccessible / assertWritable / review-diff / review-revert（精确读写）
+    // + 目录列举 readDirectoryListing / glob / grep 的**根准入**判定。
+    // 后三处是「显式目录放宽」的必要配套：放宽只针对 `.gitignore`，若不在入口先
+    // 用 `shouldProtect` 拦一道，`glob <被 .agentignore 保护的目录>` 会从搜索侧
+    // 把内容漏出来，访问控制等于被搜索绕开。
+    expect(countOf(text, 'shouldProtect(')).toBe(7);
+    // 目录列举 / readTree / glob / grep / review 变更列表 + 显式目录范围的根判定
+    expect(countOf(text, 'shouldIgnore(')).toBe(6);
   });
 });
 

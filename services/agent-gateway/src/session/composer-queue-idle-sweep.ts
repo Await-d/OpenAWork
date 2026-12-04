@@ -24,6 +24,17 @@
  * 条目的会话」，逐个唤醒 drain。drain 内部自己会判「在跑 / 等审批 / 队首不可自动消费」，
  * 所以这里**不需要**重复这些判据，也不该复制一份（两套口径必然漂移）。
  *
+ * ## 第四层：僵尸回合自愈（唤醒之前的一步）
+ *
+ * drain 的准入依赖「该会话没有在途请求」。若某个回合的 `execution` 卡在 `await` 上永不
+ * settle，那个 entry 会永久占位：drain 与 `reconcileSessionStateStatus` 都会把它当成
+ * 「还在跑」，于是队列停摆到用户手动点「重新同步」为止。因此唤醒之前先让
+ * `stale-turn-recovery` 判一次「这一轮是不是僵尸」，命中就由它接管（abort + 收尾），
+ * 本轮**跳过 drain**——否则会与 abort 竞争，还会在恢复完成的瞬间重复唤醒一次。
+ *
+ * 该判定有独立且严格的判据（无产出超阈值 + 最后事件不是工具执行态），本模块不复制、
+ * 也不放宽它。
+ *
  * ## 三条刻意不做的事
  *
  * - **不建新协议、不发通知**：唤醒是纯内部动作。真正需要用户知道的阻塞（附件缺失 /
@@ -44,6 +55,7 @@ import { describeError, logGatewayWarn } from '../infra/gateway-logger.js';
 import { isGatewayShuttingDown } from '../infra/gateway-lifecycle.js';
 import { scheduleComposerQueueAutoRun } from './composer-queue-auto-run.js';
 import { listComposerQueueScopes } from './composer-queue-store.js';
+import { recoverStaleTurnBlockingComposerQueue } from './stale-turn-recovery.js';
 
 /**
  * 扫描间隔。
@@ -91,7 +103,10 @@ export function resolveComposerQueueIdleSweepIntervalMs(): number {
 }
 
 /**
- * 执行一轮扫描，返回本轮唤醒的会话数。
+ * 执行一轮扫描，返回本轮扫描到的会话数。
+ *
+ * 返回值含「被僵尸回合自愈接管」的会话——它们本轮**没有** drain（由 abort 后回合自己的
+ * `finally` 或下一轮扫描负责），因此不能读成「唤醒了几条」。
  *
  * 同步、绝不抛错：调用点是定时器回调与启动路径，异常逃逸会变成 unhandled rejection /
  * 进程级报错，而这里做的事情本身是「兜底」，失败只应记日志等下轮。
@@ -99,7 +114,10 @@ export function resolveComposerQueueIdleSweepIntervalMs(): number {
  * @param deps 仅测试注入用；生产不传。
  */
 export function runComposerQueueIdleSweepOnce(
-  deps: { drain?: typeof scheduleComposerQueueAutoRun } = {},
+  deps: {
+    drain?: typeof scheduleComposerQueueAutoRun;
+    recover?: typeof recoverStaleTurnBlockingComposerQueue;
+  } = {},
 ): number {
   // 关闭中：不起新的一轮（与 `scheduleComposerQueueAutoRun` 同一口径，这里提前短路是
   // 为了连「读库」都省掉——关闭期数据库可能已被 `closeDb()`）。
@@ -121,7 +139,14 @@ export function runComposerQueueIdleSweepOnce(
   }
 
   const drain = deps.drain ?? scheduleComposerQueueAutoRun;
+  const recover = deps.recover ?? recoverStaleTurnBlockingComposerQueue;
   for (const scope of scopes) {
+    // 先判僵尸：命中说明这一轮的 entry 是死锁残留，本轮由自愈接管（abort 后它的 finally
+    // 会自己 drain）。此时**必须**跳过 drain —— drain 一定会因为同一个 entry 返回 null，
+    // 而 abort 与 drain 同时进行只会让恢复完成的瞬间多一次无意义的唤醒。
+    if (recover({ sessionId: scope.sessionId, userId: scope.userId })) {
+      continue;
+    }
     // fire-and-forget：drain 内部自己判在跑 / 等审批 / 附件不可自动发，
     // 并把起轮失败幂等回填。这里逐条调用即可，不 await、不收集结果。
     drain({ sessionId: scope.sessionId, userId: scope.userId });

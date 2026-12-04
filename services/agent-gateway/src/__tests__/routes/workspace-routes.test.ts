@@ -1,5 +1,5 @@
 import Fastify, { type FastifyInstance } from 'fastify';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -783,6 +783,201 @@ describe('workspace routes', () => {
       const body = response.json() as { content: string; truncated: boolean };
       expect(body.truncated).toBe(false);
       expect(body.content.length).toBe(10 * 1024 * 1024);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('GET /workspace/file 首次返回弱 ETag，且文本端点用 no-cache 允许回源验证', async () => {
+    const filePath = join(projectRoot, 'etag-first.txt');
+    writeFileSync(filePath, 'first version\n', 'utf8');
+
+    const app = await buildApp();
+    try {
+      const response = await app.inject({
+        method: 'GET',
+        url: `/workspace/file?path=${encodeURIComponent(filePath)}`,
+        headers: { authorization: bearer(app) },
+      });
+
+      expect(response.statusCode).toBe(200);
+      const etag = response.headers['etag'];
+      expect(typeof etag).toBe('string');
+      // 弱校验标签：来自 stat 元数据（size + mtime），不是内容哈希。
+      expect(etag as string).toMatch(/^W\/"f-\d+-\d+"$/);
+      // `no-cache` = 允许缓存但每次使用前必须回源验证（≠ `no-store`）：
+      // 文本是用户可能正在编辑的内容，新鲜度优先于省一次往返。
+      expect(response.headers['cache-control']).toBe('private, no-cache');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('GET /workspace/file 携带匹配的 If-None-Match 时返回 304 且无响应体', async () => {
+    const filePath = join(projectRoot, 'etag-304.txt');
+    writeFileSync(filePath, 'stable content\n', 'utf8');
+
+    const app = await buildApp();
+    try {
+      const url = `/workspace/file?path=${encodeURIComponent(filePath)}`;
+      const headers = { authorization: bearer(app) };
+
+      const first = await app.inject({ method: 'GET', url, headers });
+      expect(first.statusCode).toBe(200);
+      const etag = first.headers['etag'] as string;
+
+      const second = await app.inject({
+        method: 'GET',
+        url,
+        headers: { ...headers, 'if-none-match': etag },
+      });
+
+      expect(second.statusCode).toBe(304);
+      // 304 必须没有响应体：省下的正是这一整份文件内容。
+      expect(second.body).toBe('');
+      expect(second.headers['etag']).toBe(etag);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('GET /workspace/file 客户端去掉 W/ 前缀回传时仍命中 304（弱比较）', async () => {
+    const filePath = join(projectRoot, 'etag-weak-compare.txt');
+    writeFileSync(filePath, 'weak compare\n', 'utf8');
+
+    const app = await buildApp();
+    try {
+      const url = `/workspace/file?path=${encodeURIComponent(filePath)}`;
+      const headers = { authorization: bearer(app) };
+      const first = await app.inject({ method: 'GET', url, headers });
+      const etag = first.headers['etag'] as string;
+
+      const second = await app.inject({
+        method: 'GET',
+        url,
+        headers: { ...headers, 'if-none-match': etag.replace('W/', '') },
+      });
+
+      expect(second.statusCode).toBe(304);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('GET /workspace/file 文件被改写后同一个 If-None-Match 不再命中', async () => {
+    const filePath = join(projectRoot, 'etag-changed.txt');
+    writeFileSync(filePath, 'before\n', 'utf8');
+    // 显式固定 mtime，避免「同一毫秒内两次写入」让本用例偶发失效。
+    utimesSync(filePath, new Date(1_700_000_000_000), new Date(1_700_000_000_000));
+
+    const app = await buildApp();
+    try {
+      const url = `/workspace/file?path=${encodeURIComponent(filePath)}`;
+      const headers = { authorization: bearer(app) };
+      const first = await app.inject({ method: 'GET', url, headers });
+      const etag = first.headers['etag'] as string;
+
+      writeFileSync(filePath, 'after\n', 'utf8');
+      utimesSync(filePath, new Date(1_700_000_001_000), new Date(1_700_000_001_000));
+
+      const second = await app.inject({
+        method: 'GET',
+        url,
+        headers: { ...headers, 'if-none-match': etag },
+      });
+
+      // 内容已变必须回完整响应，否则客户端会一直用旧内容（数据损坏级后果）。
+      expect(second.statusCode).toBe(200);
+      expect(second.json()).toMatchObject({ content: 'after\n' });
+      expect(second.headers['etag']).not.toBe(etag);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('GET /workspace/file 超过 10MB 时 413 优先于 304', async () => {
+    const filePath = join(projectRoot, 'etag-too-large.txt');
+    writeFileSync(filePath, Buffer.alloc(10 * 1024 * 1024 + 1, 97));
+
+    const app = await buildApp();
+    try {
+      const response = await app.inject({
+        method: 'GET',
+        url: `/workspace/file?path=${encodeURIComponent(filePath)}`,
+        // `*` 对任何当前表示都算命中：若实现把 304 判定放在体积检查之前，
+        // 这里会错误地回 304，客户端就会以为自己手里有这份超限文件的内容。
+        headers: { authorization: bearer(app), 'if-none-match': '*' },
+      });
+
+      expect(response.statusCode).toBe(413);
+      expect(response.json()).toMatchObject({
+        error: '文件超过 10MB 预览上限，暂不支持预览与编辑。请下载后用本地应用打开。',
+      });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('GET /workspace/file/binary 命中 If-None-Match 时返回 304，且保留 max-age=30', async () => {
+    const filePath = join(projectRoot, 'etag-binary.bin');
+    const payload = Buffer.from([0x00, 0x01, 0x02, 0x03, 0xff]);
+    writeFileSync(filePath, payload);
+
+    const app = await buildApp();
+    try {
+      const url = `/workspace/file/binary?path=${encodeURIComponent(filePath)}`;
+      const headers = { authorization: bearer(app) };
+
+      const first = await app.inject({ method: 'GET', url, headers });
+      expect(first.statusCode).toBe(200);
+      expect(first.rawPayload.equals(payload)).toBe(true);
+      const etag = first.headers['etag'] as string;
+      expect(etag).toMatch(/^W\/"f-\d+-\d+"$/);
+      // 二进制是图片 / PDF / 字体这类几乎只读的内容：30s 内连请求都不发最快，
+      // 30s 后才走条件请求拿 304。与文本端点的 `no-cache` 刻意不同。
+      expect(first.headers['cache-control']).toBe('private, max-age=30');
+
+      const second = await app.inject({
+        method: 'GET',
+        url,
+        headers: { ...headers, 'if-none-match': etag },
+      });
+
+      expect(second.statusCode).toBe(304);
+      expect(second.rawPayload.length).toBe(0);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('304 不占用大文件预览的并发预算', async () => {
+    const filePath = join(projectRoot, 'etag-big-cached.txt');
+    writeFileSync(filePath, Buffer.alloc(2 * 1024 * 1024, 97));
+
+    const app = await buildApp();
+    try {
+      const url = `/workspace/file?path=${encodeURIComponent(filePath)}`;
+      const headers = { authorization: bearer(app) };
+      const first = await app.inject({ method: 'GET', url, headers });
+      const etag = first.headers['etag'] as string;
+
+      // 占满该 key 的两个槽位：命中 304 时不该读文件，也就不该排队。
+      const held = [
+        await largeFilePreviewGate.acquire(`${USER_ID}::`),
+        await largeFilePreviewGate.acquire(`${USER_ID}::`),
+      ];
+      try {
+        const cached = await app.inject({
+          method: 'GET',
+          url,
+          headers: { ...headers, 'if-none-match': etag },
+        });
+        // 槽位全满时仍然 304：证明条件请求分支在门控之前返回。若哪天有人把
+        // 304 判定挪到 gate 之后，这里会变成 429（排队 8s 后超时）。
+        expect(cached.statusCode).toBe(304);
+      } finally {
+        for (const slot of held) slot.release?.();
+      }
     } finally {
       await app.close();
     }

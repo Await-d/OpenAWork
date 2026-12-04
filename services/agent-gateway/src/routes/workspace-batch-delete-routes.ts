@@ -5,7 +5,11 @@ import type { JwtPayload } from '../infra/auth.js';
 import { requireAuth } from '../infra/auth.js';
 import { parseBody } from '../infra/parse-request.js';
 import { startRequestWorkflow } from '../runtime/request-workflow.js';
-import { defaultIgnoreManager } from '@openAwork/agent-core';
+import {
+  defaultIgnoreManager,
+  formatPolicyFileDenial,
+  isPolicyFilePath,
+} from '@openAwork/agent-core';
 import { invalidateWorkspaceFileIndex } from '../workspace/workspace-file-index.js';
 import type { SshPreviewResolution } from '../workspace/ssh-workspace-preview.js';
 import { SshPreviewError } from '../workspace/ssh-workspace-preview.js';
@@ -191,6 +195,13 @@ export async function workspaceBatchDeleteRoutes(
         await ensureIgnoreRulesLoadedForPath(safePath);
         if (defaultIgnoreManager.shouldProtect(safePath)) {
           results.push({ path, ok: false, error: messages.forbiddenByIgnoreRules });
+          continue;
+        }
+        // 策略文件自身不在 shouldProtect 的判定范围内（那是「受不受策略保护」）。
+        // 批量删除走的是逐条 push 结果的模式，因此这里也 push 一条失败结果而不是
+        // 直接回包 —— 否则一条被拒会把整批的汇总结果吞掉。
+        if (isPolicyFilePath(safePath)) {
+          results.push({ path, ok: false, error: formatPolicyFileDenial('file', safePath) });
           continue;
         }
 

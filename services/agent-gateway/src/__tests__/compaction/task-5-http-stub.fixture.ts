@@ -3,6 +3,7 @@ import { createServer, type Server } from 'node:http';
 export type HttpStubResponse = {
   readonly body: string;
   readonly contentType?: string;
+  readonly keepOpen?: boolean;
   readonly status: number;
 };
 
@@ -67,7 +68,11 @@ export async function startHttpSseStub(): Promise<HttpSseStub> {
         'Content-Type': next.contentType ?? 'application/json',
         'Cache-Control': 'no-cache',
       });
-      response.end(next.body);
+      if (next.keepOpen) {
+        response.write(next.body);
+      } else {
+        response.end(next.body);
+      }
     })().catch((error: unknown) => {
       response.destroy(error instanceof Error ? error : new Error(String(error), { cause: error }));
     });
@@ -97,5 +102,6 @@ async function closeServer(server: Server): Promise<void> {
   if (!server.listening) return;
   await new Promise<void>((resolve, reject) => {
     server.close((error) => (error ? reject(error) : resolve()));
+    server.closeAllConnections();
   });
 }

@@ -471,7 +471,7 @@ export const __EFFECTIVE_CONTEXT_WINDOW_CACHE_TTL_MS_FOR_TEST = CACHE_TTL_MS;
 export const AGGRESSIVE_TRUNCATION_CONFIG = {
   /** Target ratio of maxTokens to reduce to (0.5 = reduce to 50% of max). */
   targetTokenRatio: 0.5,
-  /** Approximate characters per token for estimation. */
+  /** Approximate characters per token used by the recovery estimator. */
   charsPerToken: 4,
   /** Minimum output size (chars) worth truncating. */
   minOutputSizeToTruncate: 500,

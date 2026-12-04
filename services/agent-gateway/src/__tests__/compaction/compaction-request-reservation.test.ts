@@ -5,6 +5,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
 
 import type { Message } from '@openAwork/shared';
 import type { CompactionLlmResult } from '../../compaction/compaction-llm.js';
+import { heldSessionCompactionCache } from '../../compaction/held-session-compaction-cache.js';
 import { closeDb, connectDb, migrate, sqliteGet, sqliteRun } from '../../infra/db.js';
 import type { ModelRouteConfig } from '../../provider/model-router.js';
 
@@ -15,6 +16,7 @@ vi.mock('../../compaction/compaction-llm.js', () => ({
 }));
 
 import {
+  buildPreparedSessionCompactionSignature,
   executeSessionCompaction,
   isAutoCompactCircuitBreakerTripped,
   prepareSessionCompaction,
@@ -146,6 +148,150 @@ describe('compaction request reservation', () => {
     ).toBe(metadataJson);
     expect(sqliteGet<{ count: number }>('SELECT COUNT(*) AS count FROM message_v2')?.count).toBe(0);
     expect(sqliteGet('SELECT * FROM compaction_requests')).toBeUndefined();
+  });
+
+  it.each(['upstream error', 'empty summary'])(
+    'summarizes again when background preparation produces %s',
+    async (failure) => {
+      const request = input('recover-background', 1);
+      callCompactionLlmMock.mockImplementationOnce(async () => {
+        if (failure === 'empty summary') return { summary: ' ', inputTokens: 0, outputTokens: 0 };
+        throw new Error('upstream 503');
+      });
+      callCompactionLlmMock.mockResolvedValueOnce({
+        summary: 'fresh summary',
+        inputTokens: 10,
+        outputTokens: 5,
+      });
+      const signature = buildPreparedSessionCompactionSignature(request);
+      await expect(
+        heldSessionCompactionCache.prepare(SESSION_ID, signature, (signal) =>
+          prepareSessionCompaction({ ...request, signal }),
+        ),
+      ).rejects.toThrow(failure === 'empty summary' ? 'empty summary' : 'upstream 503');
+
+      const result = await executeSessionCompaction(request);
+
+      expect(result).toMatchObject({ committed: true, llmSummary: 'fresh summary' });
+      expect(result.metadata['nextAutoCompactionAt']).toBeUndefined();
+      expect(callCompactionLlmMock).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it('reuses a matching prepared history prefix and summarizes only the newly appended tail', async () => {
+    const request = input('two-pass-prefix', 1);
+    const originalMessages = messages();
+    callCompactionLlmMock
+      .mockResolvedValueOnce({ summary: 'prefix note', inputTokens: 10, outputTokens: 5 })
+      .mockResolvedValueOnce({ summary: 'combined note', inputTokens: 8, outputTokens: 4 });
+
+    const preparedSignature = buildPreparedSessionCompactionSignature({
+      ...request,
+      messages: originalMessages,
+    });
+    await heldSessionCompactionCache.prepare(SESSION_ID, preparedSignature, (signal) =>
+      prepareSessionCompaction({ ...request, messages: originalMessages, signal }),
+    );
+
+    const appendedTail = [
+      ...originalMessages,
+      {
+        id: 'message-new-user',
+        role: 'user' as const,
+        content: [{ type: 'text' as const, text: '新增的当前请求' }],
+        createdAt: 3,
+      },
+      {
+        id: 'message-new-assistant',
+        role: 'assistant' as const,
+        content: [{ type: 'text' as const, text: '新增的执行进展' }],
+        createdAt: 4,
+      },
+    ];
+    const result = await executeSessionCompaction({ ...request, messages: appendedTail });
+
+    expect(result).toMatchObject({ committed: true, llmSummary: 'combined note' });
+    expect(callCompactionLlmMock).toHaveBeenCalledTimes(2);
+    expect(callCompactionLlmMock.mock.calls[1]?.[0]).toMatchObject({
+      previousSummary: 'prefix note',
+      conversationMessages: expect.arrayContaining([
+        expect.objectContaining({ content: '新增的当前请求' }),
+        expect.objectContaining({ content: '新增的执行进展' }),
+      ]),
+    });
+    expect(
+      JSON.stringify(callCompactionLlmMock.mock.calls[1]?.[0]?.conversationMessages),
+    ).not.toContain('请总结本轮会话');
+  });
+
+  it('summarizes the remaining history even when the preparation request matches exactly', async () => {
+    const request = input('two-pass-exact-match', 1);
+    callCompactionLlmMock
+      .mockResolvedValueOnce({ summary: 'prefix note', inputTokens: 10, outputTokens: 5 })
+      .mockResolvedValueOnce({ summary: 'complete note', inputTokens: 8, outputTokens: 4 });
+    await heldSessionCompactionCache.prepare(
+      SESSION_ID,
+      buildPreparedSessionCompactionSignature(request),
+      (signal) => prepareSessionCompaction({ ...request, signal }),
+    );
+
+    const result = await executeSessionCompaction(request);
+
+    expect(result).toMatchObject({ committed: true, llmSummary: 'complete note' });
+    expect(callCompactionLlmMock).toHaveBeenCalledTimes(2);
+    expect(callCompactionLlmMock.mock.calls[1]?.[0]).toMatchObject({
+      previousSummary: 'prefix note',
+      conversationMessages: [expect.objectContaining({ content: '会话包含待办和执行结果。' })],
+    });
+  });
+
+  it('does not reuse a prepared summary when its source prefix has changed', async () => {
+    const request = input('two-pass-stale-prefix', 1);
+    const originalMessages = messages();
+    callCompactionLlmMock
+      .mockResolvedValueOnce({ summary: 'stale prefix note', inputTokens: 10, outputTokens: 5 })
+      .mockResolvedValueOnce({ summary: 'fresh full summary', inputTokens: 12, outputTokens: 6 });
+    const signature = buildPreparedSessionCompactionSignature({
+      ...request,
+      messages: originalMessages,
+    });
+    await heldSessionCompactionCache.prepare(SESSION_ID, signature, (signal) =>
+      prepareSessionCompaction({ ...request, messages: originalMessages, signal }),
+    );
+
+    const changedMessages = [
+      { ...originalMessages[0]!, content: [{ type: 'text' as const, text: 'rewritten prefix' }] },
+      ...originalMessages.slice(1),
+    ];
+    await executeSessionCompaction({ ...request, messages: changedMessages });
+
+    expect(callCompactionLlmMock).toHaveBeenCalledTimes(2);
+    expect(callCompactionLlmMock.mock.calls[1]?.[0]).not.toHaveProperty('previousSummary');
+    expect(
+      JSON.stringify(callCompactionLlmMock.mock.calls[1]?.[0]?.conversationMessages),
+    ).toContain('rewritten prefix');
+  });
+
+  it('uses a fresh summary when a question becomes pending after background preparation', async () => {
+    const request = input('pending-question', 1);
+    callCompactionLlmMock
+      .mockResolvedValueOnce({ summary: 'held summary', inputTokens: 10, outputTokens: 5 })
+      .mockResolvedValueOnce({ summary: 'fresh after question', inputTokens: 10, outputTokens: 5 });
+    await heldSessionCompactionCache.prepare(
+      SESSION_ID,
+      buildPreparedSessionCompactionSignature(request),
+      (signal) => prepareSessionCompaction({ ...request, signal }),
+    );
+    sqliteRun(
+      `INSERT INTO question_requests (id, session_id, user_id, tool_name, title, questions_json, status)
+       VALUES (?, ?, ?, 'question', 'Confirm', '[]', 'pending')`,
+      ['pending-question', SESSION_ID, USER_ID],
+    );
+
+    const result = await executeSessionCompaction(request);
+
+    expect(result).toMatchObject({ committed: true, llmSummary: 'fresh after question' });
+    expect(callCompactionLlmMock).toHaveBeenCalledTimes(2);
   });
 
   it('preserves concurrent settings on success and rejects a concurrently moved boundary', async () => {

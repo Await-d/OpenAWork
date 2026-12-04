@@ -7,6 +7,14 @@ import {
 } from '../compaction/compaction-token-estimate.js';
 import { callCompactionLlm } from '../compaction/compaction-llm.js';
 import {
+  matchCompactionRequestPrefix,
+  readCompactionRequestPrefix,
+  type CompactionRequestPrefix,
+} from '../compaction/compaction-request-prefix.js';
+import { filterCompacted, toModelMessages } from '../message/message-to-model-messages.js';
+import { streamMessagesWithParts } from '../message/message-store-v2.js';
+import { unifiedConversationToNativeMessages } from '../v2-runtime/upstream/native-message-bridge.js';
+import {
   classifyCompactionFailureMessage,
   COMPACTION_CIRCUIT_BREAKER_SKIP_MESSAGE,
 } from '../compaction/compaction-failure-reason.js';
@@ -30,6 +38,7 @@ import {
 } from './session-message-store.js';
 import { appendCompactionMarkerMessageV2 as appendCompactionMarkerMessage } from '../message/message-v2-adapter.js';
 import { extractToolResultContentsFromMessage } from '../tools/tool-result-contract.js';
+import { hasPendingSessionInteraction } from './session-runtime-state.js';
 import {
   selectTailByTokenBudget,
   boundPreserveTokens,
@@ -44,6 +53,7 @@ const COMPACTION_RESERVATION_LEASE_MINUTES = 5;
 
 export interface ExecuteSessionCompactionInput {
   clientRequestId?: string;
+  requestPrefix?: CompactionRequestPrefix;
   metadataJson: string;
   messages: Message[];
   prune?: boolean;
@@ -76,8 +86,6 @@ export interface ExecuteSessionCompactionInput {
   signal?: AbortSignal;
   trigger: CompactionTrigger;
   userId: string;
-  /** Prepared result is an optimization only; it is accepted only with its current signature. */
-  prepared?: { signature: HeldSummarySignature; value: PreparedSessionCompaction };
 }
 
 export interface ExecuteSessionCompactionResult {
@@ -98,6 +106,8 @@ export interface PreparedSessionCompaction {
   llmErrorMessage?: string;
   llmSummary?: string;
   messagesToKeep: Message[];
+  prefixMessages: Message[];
+  prefixSignature: HeldSummarySignature;
   summary: string;
 }
 
@@ -121,6 +131,25 @@ function hash(value: string): string {
 export function buildPreparedSessionCompactionSignature(
   input: ExecuteSessionCompactionInput,
 ): HeldSummarySignature {
+  const tailSelection =
+    typeof input.preserveRecentTokens === 'number' && input.preserveRecentTokens > 0
+      ? selectTailByTokenBudget({
+          messages: input.messages,
+          preserveRecentTokens: boundPreserveTokens(input.preserveRecentTokens),
+          maxTurns: input.tailTurns ?? 2,
+        })
+      : undefined;
+  const cutoff =
+    tailSelection && tailSelection.boundary < input.messages.length
+      ? tailSelection.boundary
+      : calculateKeepBoundary(input.messages, input.recentMessagesKept ?? 0);
+  return buildPreparedPrefixSignature(input, input.messages.slice(0, cutoff));
+}
+
+function buildPreparedPrefixSignature(
+  input: ExecuteSessionCompactionInput,
+  prefixMessages: readonly Message[],
+): HeldSummarySignature {
   const boundary = compactionBoundary(input.metadataJson);
   const parsedMetadata = parseCompactionRequestMetadata(input.metadataJson);
   const route = input.route
@@ -137,10 +166,9 @@ export function buildPreparedSessionCompactionSignature(
         maxOutputTokens: input.route.maxOutputTokens,
       }
     : null;
-  const cutoff = Math.max(0, input.messages.length - (input.recentMessagesKept ?? 0));
   return {
-    history: hash(stableJson(input.messages.slice(0, cutoff))),
-    tail: hash(stableJson(input.messages.slice(cutoff))),
+    history: hash(stableJson(prefixMessages)),
+    tail: 'prepared-prefix',
     model: hash(stableJson(route)),
     config: hash(
       stableJson({
@@ -150,7 +178,6 @@ export function buildPreparedSessionCompactionSignature(
         settings: {
           trigger: input.trigger,
           prune: input.prune,
-          recentMessagesKept: input.recentMessagesKept ?? 0,
           preserveRecentTokens: input.preserveRecentTokens,
           tailTurns: input.tailTurns,
         },
@@ -477,6 +504,48 @@ function throwIfCancelled(signal?: AbortSignal): void {
   if (signal?.aborted) throw new DOMException('compaction aborted', 'AbortError');
 }
 
+function resolveNativeCompactionPrefix(
+  input: ExecuteSessionCompactionInput,
+  messagesToSummarize: readonly Message[],
+) {
+  const { userId, sessionId, route } = input;
+  const prefix = input.requestPrefix ?? readCompactionRequestPrefix(userId, sessionId);
+  if (!prefix || !route) return undefined;
+
+  const history = filterCompacted(streamMessagesWithParts({ userId, sessionId }));
+  const selectedIds = new Set(messagesToSummarize.map((message) => message.id));
+  // The stream reorders a prior summary before its retained tail. Apply the
+  // current keep boundary to that same ordering, not to a flattened transcript.
+  const retained = new Set(
+    input.messages.slice(messagesToSummarize.length).map((message) => message.id),
+  );
+  const end = history.findIndex((message) => retained.has(message.info.id));
+  const head = end < 0 ? history : history.slice(0, end);
+  const headIds = new Set(head.map((message) => message.info.id));
+  // A prior summary can stand in for already-compacted rows; selected active
+  // rows must not disappear, and rows outside this operation's snapshot must not leak in.
+  if (
+    history.some((message) => selectedIds.has(message.info.id) && !headIds.has(message.info.id))
+  ) {
+    return undefined;
+  }
+  const selected = head.filter((message) => selectedIds.has(message.info.id));
+  const messages = unifiedConversationToNativeMessages(
+    toModelMessages(selected, {
+      currentModel: {
+        providerID: route.providerId ?? route.providerType ?? 'unknown',
+        modelID: route.model,
+      },
+    }),
+  );
+  if (!matchCompactionRequestPrefix(prefix, route, messages, selected[0]?.info.id))
+    return undefined;
+  return {
+    ...prefix,
+    messages,
+  };
+}
+
 /**
  * Prepare a summary without reserving a request or writing any session state.
  * This phase may call the configured LLM, but has no persistence or busy-lease
@@ -502,6 +571,9 @@ export async function prepareSessionCompaction(
       : calculateKeepBoundary(input.messages, recentMessagesKept);
   const messagesToSummarize = input.messages.slice(0, keepBoundary);
   if (messagesToSummarize.length === 0) return null;
+  const prefixBoundary = Math.floor(messagesToSummarize.length * 0.6);
+  const prefixMessages = messagesToSummarize.slice(0, prefixBoundary);
+  if (prefixMessages.length === 0) return null;
 
   const existingMemory = readPersistedCompactionMemory(input.metadataJson);
   const durableSummary = buildDurableCompactionSummary({
@@ -512,61 +584,38 @@ export async function prepareSessionCompaction(
   });
   if (!durableSummary || durableSummary.newlySummarizedMessages === 0) return null;
 
-  const fallbackSummary =
-    durableSummary.structuredSummary ??
-    buildStructuredCompactionSummary({
-      messages: messagesToSummarize,
-      recentMessagesKept,
-      trigger: input.trigger,
-    });
-  const tripsAutomaticCircuitBreaker =
-    input.trigger === 'automatic' && isAutoCompactCircuitBreakerTripped(input.metadataJson);
-  let llmErrorMessage = tripsAutomaticCircuitBreaker
-    ? COMPACTION_CIRCUIT_BREAKER_SKIP_MESSAGE
-    : input.route
-      ? undefined
-      : 'compaction LLM route unavailable';
-  let llmSummary: string | undefined;
+  if (
+    !input.route ||
+    (input.trigger === 'automatic' && isAutoCompactCircuitBreakerTripped(input.metadataJson))
+  )
+    return null;
 
-  if (input.route && !tripsAutomaticCircuitBreaker) {
-    const prunedMessages =
-      input.prune === false ? messagesToSummarize : pruneMessagesForCompaction(messagesToSummarize);
-    const conversationMessages: UnifiedMessage[] = buildPreparedUpstreamConversation(
-      prunedMessages,
-      {
-        contextWindow: 1,
-        metadataJson: input.metadataJson,
-        persistedMemory: existingMemory,
-      },
-    ).normalizedMessages;
-    try {
-      const result = await callCompactionLlm({
-        conversationMessages,
-        route: input.route,
-        sessionId: input.sessionId,
-        signal: input.signal,
-        ...(readLastCompactionLlmSummary(input.metadataJson)
-          ? { previousSummary: readLastCompactionLlmSummary(input.metadataJson) }
-          : {}),
-      });
-      llmSummary = result.summary;
-      if (!llmSummary?.trim()) {
-        llmSummary = undefined;
-        llmErrorMessage = 'compaction LLM returned an empty summary';
-      }
-    } catch (error: unknown) {
-      if (isMetadataRecord(error) && error['name'] === 'AbortError') throw error;
-      llmErrorMessage = error instanceof Error ? error.message : 'unknown compaction llm error';
-    }
-  }
+  const prunedMessages =
+    input.prune === false ? prefixMessages : pruneMessagesForCompaction(prefixMessages);
+  const conversationMessages = buildPreparedUpstreamConversation(prunedMessages, {
+    contextWindow: 1,
+    metadataJson: input.metadataJson,
+    persistedMemory: existingMemory,
+  }).normalizedMessages;
+  const previousSummary = readLastCompactionLlmSummary(input.metadataJson);
+  const { summary } = await callCompactionLlm({
+    conversationMessages,
+    nativePrefix: resolveNativeCompactionPrefix(input, prefixMessages),
+    route: input.route,
+    sessionId: input.sessionId,
+    signal: input.signal,
+    ...(previousSummary ? { previousSummary } : {}),
+  });
   throwIfCancelled(input.signal);
+  if (!summary?.trim()) throw new Error('compaction LLM returned an empty summary');
 
   return {
     durableSummary,
-    ...(llmErrorMessage ? { llmErrorMessage } : {}),
-    ...(llmSummary ? { llmSummary } : {}),
+    llmSummary: summary,
     messagesToKeep: keepBoundary > 0 ? input.messages.slice(keepBoundary) : [],
-    summary: llmSummary ?? fallbackSummary,
+    prefixMessages,
+    prefixSignature: buildPreparedPrefixSignature(input, prefixMessages),
+    summary,
   };
 }
 
@@ -704,43 +753,73 @@ export async function executeSessionCompaction(
       : input.route
         ? undefined
         : 'compaction LLM route unavailable';
-    const preparedSignature = buildPreparedSessionCompactionSignature(input);
-    const cachedPrepared =
-      input.prepared && stableJson(input.prepared.signature) === stableJson(preparedSignature)
-        ? input.prepared.value
-        : heldSessionCompactionCache.get(input.sessionId, preparedSignature);
-    if (cachedPrepared) {
-      llmSummary = cachedPrepared.llmSummary;
-      llmErrorMessage = cachedPrepared.llmErrorMessage;
-    } else if (input.route && !tripsAutomaticCircuitBreaker) {
-      const prunedMessages =
-        input.prune === false
-          ? messagesToSummarize
-          : pruneMessagesForCompaction(messagesToSummarize);
-      const conversationMessages: UnifiedMessage[] = buildPreparedUpstreamConversation(
-        prunedMessages,
-        {
-          contextWindow: 1,
-          metadataJson: input.metadataJson,
-          persistedMemory: existingMemory,
-        },
-      ).normalizedMessages;
-      try {
-        const result = await callCompactionLlm({
-          conversationMessages,
-          route: input.route,
-          sessionId: input.sessionId,
-          signal: input.signal,
-          ...(previousLlmSummary ? { previousSummary: previousLlmSummary } : {}),
-        });
-        llmSummary = result.summary;
-        if (!llmSummary?.trim()) {
-          llmSummary = undefined;
-          llmErrorMessage = 'compaction LLM returned an empty summary';
+    let preparedPrefixSummary: PreparedSessionCompaction | undefined;
+    if (
+      input.route &&
+      !tripsAutomaticCircuitBreaker &&
+      !hasPendingSessionInteraction(input.sessionId)
+    ) {
+      const candidate = heldSessionCompactionCache.getCandidate(input.sessionId)?.value;
+      const prefixLength = candidate?.prefixMessages.length ?? 0;
+      // A preparation request can match exactly while its summary covers only part
+      // of the commit boundary. Validate the summarized prefix on every hit.
+      if (
+        candidate &&
+        prefixLength > 0 &&
+        prefixLength <= messagesToSummarize.length &&
+        !candidate.llmErrorMessage &&
+        candidate.llmSummary?.trim() &&
+        stableJson(candidate.prefixSignature) ===
+          stableJson(
+            buildPreparedPrefixSignature(input, messagesToSummarize.slice(0, prefixLength)),
+          )
+      ) {
+        preparedPrefixSummary = candidate;
+      }
+    }
+    if (input.route && !tripsAutomaticCircuitBreaker) {
+      const summarizedMessages = preparedPrefixSummary
+        ? messagesToSummarize.slice(preparedPrefixSummary.prefixMessages.length)
+        : messagesToSummarize;
+      if (summarizedMessages.length === 0 && preparedPrefixSummary?.llmSummary) {
+        llmSummary = preparedPrefixSummary.llmSummary;
+      } else {
+        const prunedMessages =
+          input.prune === false
+            ? summarizedMessages
+            : pruneMessagesForCompaction(summarizedMessages);
+        const conversationMessages: UnifiedMessage[] = buildPreparedUpstreamConversation(
+          prunedMessages,
+          {
+            contextWindow: 1,
+            metadataJson: input.metadataJson,
+            persistedMemory: existingMemory,
+          },
+        ).normalizedMessages;
+        try {
+          const result = await callCompactionLlm({
+            conversationMessages,
+            nativePrefix: preparedPrefixSummary
+              ? undefined
+              : resolveNativeCompactionPrefix(input, messagesToSummarize),
+            route: input.route,
+            sessionId: input.sessionId,
+            signal: input.signal,
+            ...(preparedPrefixSummary?.llmSummary
+              ? { previousSummary: preparedPrefixSummary.llmSummary }
+              : previousLlmSummary
+                ? { previousSummary: previousLlmSummary }
+                : {}),
+          });
+          llmSummary = result.summary;
+          if (!llmSummary?.trim()) {
+            llmSummary = undefined;
+            llmErrorMessage = 'compaction LLM returned an empty summary';
+          }
+        } catch (error: unknown) {
+          if (isMetadataRecord(error) && error['name'] === 'AbortError') throw error;
+          llmErrorMessage = error instanceof Error ? error.message : 'unknown compaction llm error';
         }
-      } catch (error: unknown) {
-        if (isMetadataRecord(error) && error['name'] === 'AbortError') throw error;
-        llmErrorMessage = error instanceof Error ? error.message : 'unknown compaction llm error';
       }
     }
 

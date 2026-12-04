@@ -365,6 +365,7 @@ describe('任务 2 真实 route runtime 微压缩', () => {
     const { result } = await runRound(
       route({
         apiBaseUrl: upstreamOrigin,
+        contextWindow: 16_000,
         providerType: 'anthropic',
         upstreamProtocol: 'anthropic_messages',
       }),
@@ -388,6 +389,7 @@ describe('任务 2 真实 route runtime 微压缩', () => {
     const { result } = await runRound(
       route({
         apiBaseUrl: upstreamOrigin,
+        contextWindow: 16_000,
         providerType: 'anthropic',
         upstreamProtocol: 'anthropic_messages',
       }),

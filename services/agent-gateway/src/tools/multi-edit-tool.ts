@@ -8,7 +8,7 @@
 
 import { promises as fsp } from 'node:fs';
 import type { ToolDefinition } from '@openAwork/agent-core';
-import { defaultIgnoreManager } from '@openAwork/agent-core';
+import { assertNotPolicyFilePath, defaultIgnoreManager } from '@openAwork/agent-core';
 import { formatAgentIgnoreDenial } from '../workspace/agentignore-denial.js';
 import { z } from 'zod';
 import { buildFileDiff, fileDiffSchema } from './file-diff-format.js';
@@ -33,9 +33,7 @@ import {
   getSessionWorkspaceRoot,
 } from '../workspace/workspace-safety.js';
 import { getProjectWideDiagnostics } from './project-diagnostics.js';
-
-const EDIT_ERROR_RECOVERY_SUFFIX =
-  'STOP: Read the file immediately to see its actual current state before retrying the edit. Your assumption about the file content was wrong.';
+import { EDIT_ERROR_RECOVERY_SUFFIX } from './edit-error-hint.js';
 
 export const multiEditInputSchema = z.object({
   filePath: z.string().min(1),
@@ -78,6 +76,8 @@ function assertEditableWorkspacePath(sessionId: string, filePath: string): strin
   if (defaultIgnoreManager.shouldProtect(safePath)) {
     throw new Error(formatAgentIgnoreDenial('file', safePath));
   }
+  // 策略文件自身需单独拒绝（`shouldProtect` 只回答「受不受策略保护」）。
+  assertNotPolicyFilePath('file', safePath);
   return safePath;
 }
 

@@ -195,6 +195,82 @@ describe('partial results on time-budget exhaustion', () => {
   });
 });
 
+describe('absolute patterns are relativized instead of silently matching nothing', () => {
+  it('treats an absolute glob pattern inside the search root like its relative form', async () => {
+    const globRoot = join(fixtureRoot, 'normal-glob');
+    const relativeResult = await executeGlobTool({ path: globRoot, pattern: '*.txt' });
+
+    expect(relativeResult).toBe(join(globRoot, 'only.txt'));
+
+    // 用工具自己返回的绝对目录构造模式：路径前缀必须与本机实际解析出的搜索根
+    // 完全一致，否则这个用例会退化成「验证根外报错」。
+    const onlyFile = relativeResult.split('\n')[0] ?? '';
+    const absoluteResult = await executeGlobTool({
+      path: globRoot,
+      pattern: join(dirname(onlyFile), '*.txt'),
+    });
+
+    // 回归：绝对模式曾按相对路径匹配，永远命中 0 条并静默返回 `No files found`。
+    expect(absoluteResult).toBe(relativeResult);
+  });
+
+  it('treats a pattern pointing at the search root itself as everything under it', async () => {
+    const binRoot = join(fixtureRoot, 'bin-committed');
+
+    // 该目录下只有嵌套文件（bin/hello.js、src/app.ts），根下第一层为空 ——
+    // 用 `*` 会得到 `No files found`，是「静默少给结果」。
+    expect(await executeGlobTool({ path: binRoot, pattern: binRoot })).toBe(
+      await executeGlobTool({ path: binRoot, pattern: '**/*' }),
+    );
+    expect(await executeGlobTool({ path: binRoot, pattern: binRoot })).not.toBe('No files found');
+  });
+
+  it('rejects an absolute glob pattern that falls outside the search root', async () => {
+    const globRoot = join(fixtureRoot, 'normal-glob');
+
+    await expect(
+      executeGlobTool({ path: globRoot, pattern: join(fixtureRoot, 'normal-grep', '*.txt') }),
+    ).rejects.toThrow(/必须是相对搜索根的模式/u);
+  });
+
+  it('relativizes an absolute grep include the same way', async () => {
+    const grepRoot = join(fixtureRoot, 'normal-grep');
+    const matchFile = await executeGrepTool({
+      path: grepRoot,
+      pattern: 'hello',
+      output_mode: 'files_with_matches',
+      head_limit: 10,
+    });
+
+    expect(matchFile).toBe(join(grepRoot, 'sample.txt'));
+
+    // 回归：绝对 include 会让过滤条件永远为假，把「有匹配」报成 `No files found`。
+    expect(
+      await executeGrepTool({
+        path: grepRoot,
+        pattern: 'hello',
+        include: join(dirname(matchFile.split('\n')[0] ?? ''), '*.txt'),
+        output_mode: 'files_with_matches',
+        head_limit: 10,
+      }),
+    ).toBe(matchFile);
+  });
+
+  it('rejects an absolute grep include outside the search root', async () => {
+    const grepRoot = join(fixtureRoot, 'normal-grep');
+
+    await expect(
+      executeGrepTool({
+        path: grepRoot,
+        pattern: 'hello',
+        include: join(fixtureRoot, 'normal-glob', '*.txt'),
+        output_mode: 'files_with_matches',
+        head_limit: 10,
+      }),
+    ).rejects.toThrow(/必须是相对搜索根的模式/u);
+  });
+});
+
 describe('normal completion output is unchanged', () => {
   it('returns the legacy exact outputs when no budget is exceeded', async () => {
     const emptyDir = join(fixtureRoot, 'empty-dir');
