@@ -67,8 +67,25 @@ function scanFile(
 ): void {
   const lines = readFileSync(file, 'utf8').split('\n');
   let insideKeyBuilder = false;
+  let insideBlockComment = false;
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index] ?? '';
+    const trimmed = line.trim();
+    // 注释行不参与扫描：JSDoc 里常出现 `xxx-changes.ts` 这种反引号包住的文件名，
+    // 与模板字面量前缀同形。实测 tools/modified-files-summary.ts 的注释
+    // `affected-changes.ts` 被当成未登记前缀 `affected-`，让本守卫整条失败。
+    // 注释不可能构造请求键，整行跳过是安全的；块注释状态必须跨行维护。
+    if (insideBlockComment) {
+      if (trimmed.includes('*/')) insideBlockComment = false;
+      continue;
+    }
+    if (trimmed.startsWith('//')) {
+      continue;
+    }
+    if (trimmed.startsWith('/*')) {
+      if (!trimmed.includes('*/')) insideBlockComment = true;
+      continue;
+    }
     const declaration =
       /(?:export\s+)?(?:async\s+)?function\s+(\w+)|(?:export\s+)?const\s+(\w+)\s*[:=(]/.exec(line);
     if (declaration) {

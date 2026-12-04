@@ -23,15 +23,18 @@
  *     父会话自动续跑 / 决策请求。**前两者已无生产者**（旧「伪造用户请求 + 定时重试」机制随单通道交付退役），
  *     保留在此仅为**存量数据的只读兼容**：历史会话里这些 clientRequestId 仍需被识别为网关内部键。
  *     `task-parent-decision:` 仍在生产（子代理中途停顿时由父代理决策）；
- *   - `command:` / `command-card:` / `loop:` / `ulw-verify:` / `permission:` ——
- *     斜杠命令运行、命令卡片、命令循环、ULW 验证与权限兜底键；
+ *   - `command:` / `command-card:` / `compaction:` / `loop:` / `ulw-verify:` /
+ *     `permission:` —— 斜杠命令运行、命令卡片、/compact 的压缩占用租约键、
+ *     命令循环、ULW 验证与权限兜底键；
  *   - `team-inbound:` / `start-work:` / `workflow-plan:` —— 团队反向消息、start-work
  *     子任务幂等键与工作流计划标签。
  *     **注意**：`team-inbound:user_input:` 虽然是内部键，但并发闸门把它当 interactive
  *     （用户真的在团队会话里打字，见 `session/session-run-priority.ts`）。不要为了「让它
  *     不排队」把这条前缀从这里删掉——本函数还负责回合回退归属、唤醒预算重置与标题守卫，
  *     删前缀会把这些语义一并改掉；要调并发优先级请改那个收口函数；
- *   - `restore-apply:` / `restore-apply-` / `file-revert-` —— 会话恢复应用与文件回滚键；
+ *   - `restore-apply:` / `restore-apply-` / `file-revert-` / `file-block-revert-` ——
+ *     会话恢复应用、整文件回滚与块级回滚键（后两者是**两族**：整文件按 diff 行哈希，
+ *     块级按「会话 + 文件 + 目标内容」哈希，前缀不可互相覆盖）；
  *   - `cron-` —— 计划任务触发的后台运行。
  *
  * 会话存在活跃父 handoff 时，这些后台运行仍继承父回合键（回退父回合可连带清理它们）。
@@ -110,6 +113,14 @@ export const GATEWAY_INTERNAL_REQUEST_KEY_SHAPES: readonly GatewayInternalReques
   },
   { prefix: 'command-card:', sample: `command-card:${SAMPLE_UUID}`, source: 'routes/commands' },
   {
+    // /compact 的压缩占用租约键：`compaction:<sessionId>:<executionId>`。
+    // 它既做 clientRequestId 也做 `compaction-session-busy` 的租约身份，必须落在
+    // 保留命名空间内，否则会被当成「用户在该会话发起的新回合」参与回退归属。
+    prefix: 'compaction:',
+    sample: `compaction:${SAMPLE_UUID}:${SAMPLE_UUID}`,
+    source: 'routes/compact-command',
+  },
+  {
     prefix: 'loop:',
     sample: `loop:start-work:${SAMPLE_UUID}:iteration:1`,
     source: 'routes/command-loop-runtime',
@@ -138,6 +149,14 @@ export const GATEWAY_INTERNAL_REQUEST_KEY_SHAPES: readonly GatewayInternalReques
   { prefix: 'restore-apply:', sample: `restore-apply:${SAMPLE_UUID}`, source: 'routes/sessions' },
   { prefix: 'restore-apply-', sample: `restore-apply-${SAMPLE_UUID}`, source: 'routes/sessions' },
   { prefix: 'file-revert-', sample: `file-revert-${'b'.repeat(32)}`, source: 'routes/sessions' },
+  {
+    // 块级回滚的确定性 id：`file-block-revert-<digest>`，digest 由「会话 + 文件 +
+    // 目标内容」哈希得到。与整文件回滚的 `file-revert-` 是两族（后者按 diff 行哈希），
+    // 且 `file-block-revert-` 不以 `file-revert-` 开头，必须单独登记。
+    prefix: 'file-block-revert-',
+    sample: `file-block-revert-${'c'.repeat(32)}`,
+    source: 'routes/sessions',
+  },
   { prefix: 'cron-', sample: `cron-job-123-${SAMPLE_UUID}`, source: 'cron/agent-handler' },
 ];
 
