@@ -24,6 +24,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { ExecResult, SSHToolProxy } from '@openAwork/agent-core';
 import { closeDb, connectDb, migrate, sqliteRun } from '../../infra/db.js';
 import type { BashExecutionResult } from '../../tools/bash-tools.js';
+import { buildPartialFailureHint } from '../../tools/bash-tools.js';
 import type { SandboxHandlerContext } from '../../tools/sandbox/context.js';
 import { handleBashTool } from '../../tools/sandbox/handlers/bash.js';
 import { executeSshRemoteTool } from '../../tools/ssh-remote-execution.js';
@@ -170,6 +171,85 @@ describe('本地 bash：benignExit 参与 isError 判定', () => {
   );
 
   it.skipIf(process.platform === 'win32')(
+    'grep 退出码 2 且 stderr 是正则语法错误时，归因到 pattern 而不是路径',
+    async () => {
+      // 现场原形（2026-12-04）：`grep -n 'setGroupNodes([])' f.ts` 里的 `[]` 是
+      // 空字符类，GNU grep 报 `Unmatched [`、BSD grep 报 `brackets ([ ]) not
+      // balanced`，两者都以 2 退出。旧实现一律断言「有输入路径不存在或不可读」，
+      // 模型据此去核对一个确实存在的文件。
+      const { isError, execution } = await runLocalBash("grep -n 'setGroupNodes([])' /dev/null");
+
+      expect(execution.exitCode).toBe(2);
+      expect(isError).toBe(true);
+      expect(execution.output).toContain('正则语法错误');
+      // 回归底线：不得再把成因说死成路径问题。
+      expect(execution.output).not.toContain('有输入路径不存在或不可读');
+    },
+  );
+
+  it.skipIf(process.platform === 'win32')(
+    'grep 退出码 2 且 stderr 是选项错误时，归因到 flag',
+    async () => {
+      const { execution } = await runLocalBash(GREP_BROKEN_COMMAND);
+
+      expect(execution.exitCode).toBe(2);
+      expect(execution.output).toContain('选项 / 参数错误');
+      expect(execution.output).not.toContain('有输入路径不存在或不可读');
+    },
+  );
+
+  it.skipIf(process.platform === 'win32')(
+    'grep 退出码 2 且 stderr 无已知特征时，给中性归因（不猜成因）',
+    async () => {
+      // 直接喂纯函数，不真跑 shell：真实 grep 的退出码 2 几乎总带可识别特征
+      // （正则 / 路径 / 选项），造不出「未知成因」这个分支——用真命令写的用例
+      // 会静默变成一条永远不会失败的假测试。
+      const hint = buildPartialFailureHint({
+        command: 'grep -n probe notes.md',
+        exitCode: 2,
+        kind: 'exit',
+        isPowerShell: false,
+        output: 'grep: something went wrong',
+      });
+
+      expect(hint).toContain('执行过程中有错误');
+      expect(hint).toContain('按上面的 stderr 原文判断');
+      // 中性文案会**列举**三种成因，所以不能用 `not.toContain('正则语法错误')`：
+      // 那会把「列举」误判成「断言」。要钉的是断言句式。
+      expect(hint).not.toContain('报的是**正则语法错误**');
+      expect(hint).not.toContain('有输入路径不存在或不可读');
+    },
+  );
+
+  it('BSD grep（macOS）的正则错误特征同样归因到 pattern', () => {
+    // CI 跑 Linux（GNU grep），BSD 的文案永远碰不到；单独钉一条纯函数用例，
+    // 否则那几条 `not balanced` / `invalid repetition count` 特征没人守。
+    const hint = buildPartialFailureHint({
+      command: "grep -n 'setGroupNodes([])' notes.md",
+      exitCode: 2,
+      kind: 'exit',
+      isPowerShell: false,
+      output: 'grep: brackets ([ ]) not balanced',
+    });
+
+    expect(hint).toContain('正则语法错误');
+    expect(hint).not.toContain('有输入路径不存在或不可读');
+  });
+
+  it('拿不到 output 时不猜成因（老调用方 / 未接线）', () => {
+    const hint = buildPartialFailureHint({
+      command: 'grep -n probe notes.md',
+      exitCode: 2,
+      kind: 'exit',
+      isPowerShell: false,
+    });
+
+    expect(hint).toContain('执行过程中有错误');
+    expect(hint).not.toContain('报的是**正则语法错误**');
+    expect(hint).not.toContain('有输入路径不存在或不可读');
+  });
+
+  it.skipIf(process.platform === 'win32')(
     '非搜索类命令的退出码 2 不追加该解释（避免噪音）',
     async () => {
       // `ls` 两个不存在的路径同样以 2 退出，但它不是「部分输入」语义：
@@ -226,8 +306,8 @@ function createRemoteContext(proxy: SSHToolProxy): SshRemoteExecutionContext {
   };
 }
 
-async function runRemoteBash(command: string, exitCode: number) {
-  const proxy = createProxy(async () => ({ stdout: '', stderr: '', exitCode }));
+async function runRemoteBash(command: string, exitCode: number, stderr = '') {
+  const proxy = createProxy(async () => ({ stdout: '', stderr, exitCode }));
   const result = await executeSshRemoteTool({
     request: { toolCallId: 'call-remote-bash', toolName: 'bash', rawInput: { command } },
     sessionId: 'benign-exit-iserror-session',
@@ -267,5 +347,34 @@ describe('SSH 远端 bash：benignExit 参与 isError 判定', () => {
 
     expect(execution.output).toContain('<bash_metadata>');
     expect(execution.output).toContain(BENIGN_EXIT_HINT);
+  });
+
+  /**
+   * 远端退出码 2 的成因分叉必须与本地同源。
+   *
+   * 远端曾整段缺失这条提示，于是同一条 `grep 'x('` 在本地能拿到成因、在远端只
+   * 得到一句「工具返回错误」——两侧分类口径当场分叉。
+   */
+  it('远端 grep 退出码 2 的成因分叉与本地同源', async () => {
+    const { isError, execution } = await runRemoteBash(
+      "grep -n 'setGroupNodes([])' notes.md",
+      2,
+      'grep: Unmatched [, [^, [:, [., or [=',
+    );
+
+    expect(isError).toBe(true);
+    expect(execution.output).toContain('正则语法错误');
+    expect(execution.output).not.toContain('有输入路径不存在或不可读');
+  });
+
+  it('远端 grep 退出码 2 且 stderr 是路径不存在时，仍归因到路径', async () => {
+    const { execution } = await runRemoteBash(
+      'grep -n probe missing.ts',
+      2,
+      'grep: missing.ts: No such file or directory',
+    );
+
+    expect(execution.output).toContain('有输入路径不存在或不可读');
+    expect(execution.output).not.toContain('正则语法错误');
   });
 });

@@ -14,6 +14,13 @@
  * 其余成功且快的请求不落库。stdout 的结构化 workflow 日志**不受影响**（
  * `WorkflowLogger.flush` 仍对每个请求打印），所以「实时看日志」的排障方式不退化。
  *
+ * **唯一例外是 499（客户端在响应写回前关闭连接）**。它不是失败：SPA 切会话 /
+ * effect 清理 / 取消轮询都会走到它，容器（nginx 等）也用它表示「上游还在写、
+ * 对端已走」。按 `error-status` 落库意味着**每次切换会话都写一行 SQLite**（同步
+ * `bun:sqlite`，与 agent 回合的 run-event 抢同一把 WAL 写锁），全部收益为零。
+ * 但它仍参与慢请求判定——真正「服务端慢到客户端放弃」的记录会因为
+ * `durationMs` 超标而保留下来，那才是需要排查的那一类。
+ *
  * 为什么不用随机采样率：随机会让「我刚操作了，日志里却没有」变成无法解释的现象。
  * 这里的两条规则是确定性的、可预期的——要么它失败了，要么它慢，否则它一定不在表里。
  *
@@ -34,7 +41,17 @@ export const DEFAULT_REQUEST_WORKFLOW_LOG_SLOW_MS = 200;
 export const MAX_REQUEST_WORKFLOW_LOG_SLOW_MS = 60_000;
 
 export type RequestWorkflowLogReason =
-  'mode-all' | 'mode-off' | 'error-status' | 'slow' | 'sampled-out';
+  'mode-all' | 'mode-off' | 'error-status' | 'slow' | 'client-closed' | 'sampled-out';
+
+/**
+ * 客户端在响应写回前关闭了连接。
+ *
+ * 这个值是 **HTTP 状态码层面的惯例**（nginx 起的头，现为事实标准），不是本项目
+ * 自定义的错误码：它描述的是传输层事实（对端不再接收），与「服务端处理失败」
+ * 完全不同。两处必须共用同一个常量：`onRequestAbort` → `flushRequestWorkflow`
+ * 写它，落库策略读它判定「不要按失败留档」。
+ */
+export const CLIENT_CLOSED_REQUEST_STATUS = 499;
 
 export interface RequestWorkflowLogDecision {
   readonly persist: boolean;
@@ -99,7 +116,10 @@ export function decideRequestWorkflowLogPersistence(input: {
     return { persist: true, reason: 'mode-all' };
   }
 
-  if (Number.isInteger(input.statusCode) && input.statusCode >= 400) {
+  // 499 不得走 `error-status` 分支：它是高频的正常动作（切会话 / 取消轮询），
+  // 而每次落库都是一次同步 SQLite 写事务。慢的 499 仍会被下面的 `slow` 收下。
+  const isClientClosed = input.statusCode === CLIENT_CLOSED_REQUEST_STATUS;
+  if (!isClientClosed && Number.isInteger(input.statusCode) && input.statusCode >= 400) {
     return { persist: true, reason: 'error-status' };
   }
 
@@ -108,7 +128,7 @@ export function decideRequestWorkflowLogPersistence(input: {
     return { persist: true, reason: 'slow' };
   }
 
-  return { persist: false, reason: 'sampled-out' };
+  return { persist: false, reason: isClientClosed ? 'client-closed' : 'sampled-out' };
 }
 
 /** 供诊断接口 / 运维自检展示当前生效策略。 */

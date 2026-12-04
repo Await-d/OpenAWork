@@ -19,7 +19,7 @@
  *     databases also stop seeing the same arity-prefix command re-prompt).
  */
 import { wildcardMatch } from '@openAwork/agent-core';
-import { collectScopeSegments } from '../tools/bash-arity.js';
+import { collectScopeSegments, containsCommandSubstitution } from '../tools/bash-arity.js';
 import { parsePermissionAlwaysJson, type PermissionDecision } from './permission-contract.js';
 
 export interface PermissionApprovalCandidateRow {
@@ -40,6 +40,18 @@ export interface ApprovalScopeMatchOptions {
    * 这类命令必须每一条都单独获批，因此只认「用户刚好批准了这条完整命令」。
    */
   exactOnly?: boolean;
+
+  /**
+   * 对**含命令替换**的 scope 关闭 `'*'` 这条「该工具任意调用」的逃生门。
+   *
+   * 那类命令的作用域锚定在字面命令串上，而 `'*'` 会把 `echo $(rm -rf ~)` 一并
+   * 放行（历史上 `bash: *` 永久授权就这么放过了任意子命令）。
+   *
+   * **必须由调用方按工具给出**，不能在函数内部无条件自判：`run_code` 的 scope 是
+   * `run_code:<JS 源码>`，模板字符串里几乎必然有反引号，拿它去判会把 `run_code`
+   * 的 `'*'` 授权也一并废掉。只有 shell 执行类工具才传这个开关。
+   */
+  denyWildcardForDynamicEvaluation?: boolean;
 }
 
 /**
@@ -58,9 +70,11 @@ export function scopeCoveredByPatterns(scope: string, patterns: readonly string[
   // 少了它，`echo *` 会直接命中 `echo $(id)` 这一整串（单语句走整串通配），
   // 等于「批准一个前缀就批准任意子命令」。
   const segments = collectScopeSegments(scope);
-  // `null` = 命令替换无法可靠拆解（全都藏在单引号里 / 括号未闭合 / 嵌套过深）。
-  // 此时任何前缀匹配都可能覆盖到**未展开**的内容（`bash -c 'echo $(id)'` 会在
-  // 下一层真的执行），一律视为不覆盖——退回「只能按完整命令授权」。
+  // `null` = 命令替换**结构无法拆解**（括号 / 反引号未闭合、嵌套过深）。
+  // 此时任何前缀匹配都可能覆盖到未展开的内容，一律视为不覆盖——退回「只能按完整
+  // 命令授权」。注意「替换全在单引号里」不在此列：当前层不展开，按普通语句处理
+  // （与 `collectApprovalPatternGroups` 同一口径，否则会出现「候选给了、校验却
+  // 判不覆盖」的永久重问）。
   if (segments === null) return false;
   if (segments.length <= 1) {
     return patterns.some((pattern) => wildcardMatch(scope, pattern));
@@ -75,7 +89,11 @@ export function approvalCoversScope(
 ): boolean {
   if (row.scope === scope) return true;
   if (options.exactOnly) return false;
-  if (row.scope === '*') return true;
+  if (row.scope === '*') {
+    return !(
+      options.denyWildcardForDynamicEvaluation === true && containsCommandSubstitution(scope)
+    );
+  }
   if (row.decision === 'once') return false;
   // `row.scope` 自身作为 glob：覆盖历史 synthetic 行（把 `ls *` 直接存成 scope）
   // 与用户手写的通配规则。多语句 scope 走逐段校验，因此这里不会跨段放大。

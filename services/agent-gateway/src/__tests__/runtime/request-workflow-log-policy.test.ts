@@ -95,6 +95,34 @@ describe('decideRequestWorkflowLogPersistence', () => {
     ).toEqual({ persist: false, reason: 'sampled-out' });
   });
 
+  /**
+   * 499 = 客户端在响应写回前关掉连接。
+   *
+   * 它不是服务端失败：SPA 切会话 / effect 清理 / 取消轮询都会走到这里。按
+   * `error-status` 落库意味着**每次切换会话**都写一行 `request_workflow_logs`
+   * （同步 bun:sqlite，与 run-event 抢 WAL 写锁），并把噪声顶进排障面板。
+   */
+  it('sampled：499 不按失败落库（客户端断开不是服务端故障）', () => {
+    expect(
+      decideRequestWorkflowLogPersistence({ ...sampled, durationMs: 155, statusCode: 499 }),
+    ).toEqual({ persist: false, reason: 'client-closed' });
+  });
+
+  it('sampled：慢的 499 仍按慢请求落库（服务端慢到客户端放弃才是真问题）', () => {
+    expect(
+      decideRequestWorkflowLogPersistence({ ...sampled, durationMs: 5_000, statusCode: 499 }),
+    ).toEqual({ persist: true, reason: 'slow' });
+  });
+
+  it('sampled：499 的例外不外溢，相邻 4xx 仍按失败落库', () => {
+    expect(
+      decideRequestWorkflowLogPersistence({ ...sampled, durationMs: 1, statusCode: 498 }),
+    ).toEqual({ persist: true, reason: 'error-status' });
+    expect(
+      decideRequestWorkflowLogPersistence({ ...sampled, durationMs: 1, statusCode: 500 }),
+    ).toEqual({ persist: true, reason: 'error-status' });
+  });
+
   it('all：任意请求都落库', () => {
     expect(
       decideRequestWorkflowLogPersistence({

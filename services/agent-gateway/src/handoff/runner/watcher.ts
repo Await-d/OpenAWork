@@ -23,6 +23,7 @@
 import { randomUUID } from 'node:crypto';
 import { resolveSessionPermissionMode } from '@openAwork/agent-core';
 import { sqliteAll, sqliteGet, sqliteRun } from '../../infra/db.js';
+import { resolveInheritedRunCodeDisabled } from '../../session/session-runtime-policy.js';
 import { buildSqlitePlaceholders, chunkSqliteBindValues } from '../../infra/sqlite-batch.js';
 import {
   claimHandoff,
@@ -496,6 +497,15 @@ export class HandoffWatcher {
               }
               if (parentMeta['yoloMode'] === true) {
                 inherited['yoloMode'] = true;
+              }
+              // 继承会话级「PTC 模式」关闭态：与 `dialogueMode` / `run_code` 的可见性判定
+              // （`session-tool-visibility.ts`）和 PTC 指导段（`isRunCodePromptEnabled`）同口径，
+              // 都读会话自身 metadata。不继承时团队会话关掉 PTC，handoff 派生的成员会话
+              // 照旧有 `run_code`、照旧被注入 PTC 指导段。
+              // 只继承「关闭」（该键存禁用、缺席 = 可用），父会话未关闭时保持键缺席。
+              const inheritedRunCodeDisabled = resolveInheritedRunCodeDisabled(parentMeta);
+              if (inheritedRunCodeDisabled !== undefined) {
+                inherited['runCodeDisabled'] = inheritedRunCodeDisabled;
               }
               if (Object.keys(inherited).length > 0) {
                 childMetadataJson = JSON.stringify(inherited);

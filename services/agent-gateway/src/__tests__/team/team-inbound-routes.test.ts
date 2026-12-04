@@ -175,7 +175,8 @@ describe('POST /team/sessions/:sessionId/inbound-messages', () => {
       const app = await buildApp();
       const image = {
         type: 'input_image',
-        imageUrl: 'data:image/png;base64,aW1hZ2U=',
+        imageUrl:
+          'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACXBIWXMAAAAAAAAAAQCEeRdzAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==',
         mimeType: 'image/png',
       };
       const payload = {
@@ -223,7 +224,11 @@ describe('POST /team/sessions/:sessionId/inbound-messages', () => {
     const dir = mkdtempSync(join(tmpdir(), 'team-inbound-images-'));
     const imagePath = join(dir, 'image.png');
     const indexPath = join(dir, 'artifacts.json');
-    writeFileSync(imagePath, 'fixture');
+    const imageBytes = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACXBIWXMAAAAAAAAAAQCEeRdzAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==',
+      'base64',
+    );
+    writeFileSync(imagePath, imageBytes);
     writeFileSync(
       indexPath,
       JSON.stringify([
@@ -259,7 +264,7 @@ describe('POST /team/sessions/:sessionId/inbound-messages', () => {
       ).toContainEqual(
         expect.objectContaining({
           artifactId: 'owned-image',
-          imageUrl: `data:image/png;base64,${Buffer.from('fixture').toString('base64')}`,
+          imageUrl: `data:image/png;base64,${imageBytes.toString('base64')}`,
         }),
       );
       expect((await submit('foreign-image')).statusCode).toBe(400);

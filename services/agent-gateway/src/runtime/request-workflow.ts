@@ -8,6 +8,7 @@ import {
 } from '@openAwork/logger';
 import { persistRequestWorkflowLog } from './request-workflow-log-store.js';
 import {
+  CLIENT_CLOSED_REQUEST_STATUS,
   decideRequestWorkflowLogPersistence,
   resolveRequestWorkflowLogMode,
   resolveRequestWorkflowLogSlowThresholdMs,
@@ -139,7 +140,7 @@ function createRequestWorkflowStep<TName extends string>(
 function settlePendingWorkflowStep(
   workflowLogger: WorkflowLogger,
   step: WorkflowStep,
-  outcome: 'success' | 'error',
+  outcome: 'success' | 'error' | 'cancelled',
   message?: string,
   fields?: WorkflowFields,
 ): void {
@@ -158,7 +159,26 @@ function settlePendingWorkflowStep(
     return;
   }
 
+  if (outcome === 'cancelled') {
+    workflowLogger.cancel(step, message, fields);
+    return;
+  }
+
   workflowLogger.succeed(step, message, fields);
+}
+
+/**
+ * 请求收尾时该把未结算的步骤标成什么。
+ *
+ * 499 单独归一档：它由 `onRequestAbort` 写入，语义是「客户端不再接收响应」，
+ * 不是「服务端处理失败」。归成 `error` 会把每次切会话 / 取消轮询都记成失败，
+ * 而失败记录会被落库策略判为「必须留」并顶进排障面板。
+ */
+function resolveSettleOutcome(statusCode: number): 'success' | 'error' | 'cancelled' {
+  if (statusCode === CLIENT_CLOSED_REQUEST_STATUS) {
+    return 'cancelled';
+  }
+  return statusCode >= 400 ? 'error' : 'success';
 }
 
 export function startRequestWorkflow<const TRoot extends string>(
@@ -198,7 +218,7 @@ function flushRequestWorkflow(request: FastifyRequest, statusCode: number, messa
   settlePendingWorkflowStep(
     workflow.workflowLogger,
     workflow.workflowRequestStep,
-    statusCode >= 400 ? 'error' : 'success',
+    resolveSettleOutcome(statusCode),
     message,
     fields,
   );
@@ -301,7 +321,9 @@ const requestWorkflowPluginImpl: FastifyPluginAsync = async (app): Promise<void>
   );
 
   app.addHook('onRequestAbort', async (request: FastifyRequest): Promise<void> => {
-    flushRequestWorkflow(request, 499, 'request aborted');
+    // 文案保留 `request aborted`：排障包的「客户端主动断开」分类按 `/aborted/i`
+    // 匹配 message，改措辞会让存量与新增记录分成两套判据。
+    flushRequestWorkflow(request, CLIENT_CLOSED_REQUEST_STATUS, 'request aborted');
   });
 };
 

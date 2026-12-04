@@ -68,15 +68,37 @@ describe('buildBashApprovalPatternGroups — 逐段候选产出', () => {
     expect(groups.length).toBeGreaterThanOrEqual(3);
   });
 
-  it('替换全藏在单引号里时不下发候选（无法与 bash -c 重入区分）', () => {
-    // 单引号内当前层不展开，但 `bash -c 'echo $(id)'` 会把整串当脚本在下一层
-    // 重新解析并真的执行（实测输出 1000）。静态无法把这种重入与 `awk` 的
-    // `$(NF-1)` 语法区分开，所以只能整体退回「仅本次指令」。
+  it('替换全藏在单引号里时按普通语句下发候选（不再连坐整条命令）', () => {
+    // 单引号内当前层不展开：`awk '{print $(NF-1)}'` 的 `$(` 只是 awk 语法，
+    // `node -e '…`…`…'` 的反引号只是 JS 模板串。把它们当成「结构无法拆解」会让
+    // **整条命令**（含完全无关的 `cd /a` 段）一起退回精确授权——现场就是
+    // `cd … && node -e '…`…`…'` 三档全灰，而 cd 段本来完全可放宽。
     //
-    // 已知代价：`awk '{print $(NF-1)}'` 这类合法用法也拿不到放宽档位。这是
-    // 有意的——放宽判错的后果是越权，收紧只会多要一次审批。
-    expect(buildBashApprovalPatternGroups("awk '{print $(NF-1)}' file.txt")).toEqual([]);
-    expect(buildBashApprovalPatternGroups("echo 'literal $(x)'")).toEqual([]);
+    // 重入风险（`bash -c 'echo $(id)'`）由**外层命令名**承担：`bash *` 本来就是
+    // 「任意 bash 调用」，不会因为多了一对引号而变宽；逐段校验则保证真存在的内层
+    // 命令各自被批准过的 pattern 命中。
+    expect(buildBashApprovalPatternGroups("awk '{print $(NF-1)}' file.txt")).toEqual([
+      {
+        statement: "awk '{print $(NF-1)}' file.txt",
+        partial: 'awk {print $(NF-1)} *',
+        base: 'awk *',
+      },
+    ]);
+    expect(buildBashApprovalPatternGroups("echo 'literal $(x)'")).toEqual([
+      { statement: "echo 'literal $(x)'", partial: 'echo *', base: 'echo *' },
+    ]);
+  });
+
+  it('node -e 里的模板字符串反引号不再作废整条命令的候选（现场回归）', () => {
+    const nodeSegment =
+      'node -e \'const fs=require("fs");fs.readFileSync(`src/i18n/${loc}.json`)\'';
+    const command = `cd /home/await/project/AILinkMarket && ${nodeSegment}`;
+    const groups = buildBashApprovalPatternGroups(command);
+
+    expect(groups).toEqual([
+      { statement: 'cd /home/await/project/AILinkMarket', partial: 'cd *', base: 'cd *' },
+      { statement: nodeSegment, partial: 'node -e *', base: 'node *' },
+    ]);
   });
 
   it('单引号与双引号混用时，只提取会展开的那部分', () => {
@@ -161,6 +183,16 @@ describe('scopeCoveredByPatterns — 逐段匹配', () => {
     // 多了一段 `rm -rf ~`，它没有被任何 pattern 覆盖。
     expect(scopeCoveredByPatterns('cd /x && dotnet build y && rm -rf ~', approved)).toBe(false);
   });
+
+  it('单引号内反引号的命令按普通语句逐段匹配', () => {
+    // 与候选产出同一口径：不把引号内的反引号当内层命令，所以不额外拆段。
+    // 两边判据一旦分叉，就会变成「候选给了、校验却判不覆盖」的永久重问。
+    const command = "cd /a && node -e 'fs.readFileSync(`x/${loc}.json`)'";
+
+    expect(scopeCoveredByPatterns(command, ['cd *', 'node -e *'])).toBe(true);
+    expect(scopeCoveredByPatterns(command, ['cd *'])).toBe(false);
+    expect(scopeCoveredByPatterns(command, ['cd *', 'node *'])).toBe(true);
+  });
 });
 
 describe('approvalCoversScope — 逐段校验接入后仍保持原有阶梯', () => {
@@ -216,6 +248,18 @@ describe('approvalCoversScope — 逐段校验接入后仍保持原有阶梯', (
         options,
       ),
     ).toBe(true);
+  });
+
+  it('denyWildcardForDynamicEvaluation 挡住 `*` 逃生门（含命令替换时启用）', () => {
+    const row = { id: 'r1', decision: 'permanent' as const, scope: '*', always_json: null };
+    const options = { denyWildcardForDynamicEvaluation: true };
+
+    // 含替换：`*` 不得覆盖（历史 `bash: *` 永久授权曾把 `echo $(rm -rf ~)` 放行）。
+    expect(approvalCoversScope(row, 'echo $(rm -rf ~)', options)).toBe(false);
+    // 不含替换：行为与改动前一致，`*` 照常覆盖。
+    expect(approvalCoversScope(row, 'ls -la', options)).toBe(true);
+    // 不传该选项时（非 bash 类工具，例如 run_code 的 scope 里带反引号）保持原语义。
+    expect(approvalCoversScope(row, 'echo $(rm -rf ~)')).toBe(true);
   });
 
   it('历史裸数组格式的 always_json 仍可解析（零迁移）', () => {

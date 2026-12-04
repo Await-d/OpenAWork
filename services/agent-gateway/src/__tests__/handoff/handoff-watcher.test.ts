@@ -946,7 +946,7 @@ describe('HandoffWatcher.tickOnce', () => {
 
   // 权限档位继承守卫：父会话未表达档位时不得凭空写入 permissionMode:'ask'
   // （否则 Object.keys(inherited).length > 0 恒为真，且违背 metadata 模块「不凭空写 ask」的约定）。
-  it('子会话仅在父会话表达过档位时继承 permissionMode', async () => {
+  it('子会话仅在父会话表达过档位时继承 permissionMode，并继承 PTC 关闭态', async () => {
     const watcher = new watcherModule.HandoffWatcher({
       taskRunner: async () => {},
       scheduler: new InProcessScheduler(),
@@ -1009,6 +1009,21 @@ describe('HandoffWatcher.tickOnce', () => {
     const yoloMetadata = readChildMetadata(yolo.id);
     expect(yoloMetadata['permissionMode']).toBe('yolo');
     expect(yoloMetadata['yoloMode']).toBe(true);
+
+    // ④ 会话级 PTC 开关（`run_code` 工具面控制）同构：父会话关闭才继承「关闭」，
+    //    父会话未表达时不写 `false` 脏键（该键存禁用、缺席 = 可用）。
+    expect('runCodeDisabled' in absentMetadata).toBe(false);
+
+    seedParentWithMetadata('s-watcher-inherit-ptc-off', { runCodeDisabled: true });
+    const ptcOff = store.createHandoff({
+      userId: USER_ID,
+      fromSessionId: 's-watcher-inherit-ptc-off',
+      fromRoleLayer: 'reception',
+      toRoleLayer: 'pm1',
+      payload: { intent: '继承 PTC 关闭态回归' },
+    });
+    await watcher.tickOnce();
+    expect(readChildMetadata(ptcOff.id)['runCodeDisabled']).toBe(true);
   });
 });
 

@@ -52,7 +52,8 @@ describe('requestWorkflowLlmCompletion — wall-clock timeout', () => {
   it('规划重试中图片实际进入上游media消息', async () => {
     const { requestPlanningCompletion } =
       await import('../../handoff/runner/planning-completion.js');
-    const imageUrl = 'data:image/png;base64,aW1hZ2U=';
+    const imageUrl =
+      'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACXBIWXMAAAAAAAAAAQCEeRdzAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==';
     mocks.runUpstreamGenerate
       .mockReturnValueOnce(Effect.succeed({ text: '', finishReason: 'length', outputTokens: 8192 }))
       .mockReturnValueOnce(

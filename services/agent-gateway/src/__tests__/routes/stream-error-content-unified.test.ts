@@ -63,13 +63,30 @@ describe('两条路径共用同一实现（源码级钉住）', () => {
     expect(roundSource).toMatch(
       /content: buildErrorContent\(input\.code, input\.message, input\.technicalDetail\)/,
     );
-    // 三条失败路径（流内 error chunk / 上游抛错 / 兜底 catch）都走该入口。
-    const calls = roundSource.match(/persistFailedRoundMessage\(\{[\s\S]*?\n\s*\}\);/g) ?? [];
-    expect(calls).toHaveLength(3);
-    // 每条路径都必须把技术详情传下去，否则前端折叠区丢失。
-    for (const call of calls) {
-      expect(call).toMatch(/\btechnicalDetail:/);
+    // 三条失败路径（流内 error chunk / 上游抛错 / 兜底 catch）都必须落库并带技术详情。
+    // 前两条走 `publishFailedRound`（落库 + 发 chunk 的组合，含延后执行的 publishTerminal），
+    // 兜底 catch 直接调用 `persistFailedRoundMessage` —— 结构可重构，但「三条路径都带
+    // technicalDetail」是不变量，所以按调用点邻域断言，而不是锁死具体写法。
+    const lines = roundSource.split('\n');
+    const wrappedCalls = lines
+      .map((line, index) => ({ line, index }))
+      .filter(
+        ({ line }) =>
+          /publishFailedRound\(/.test(line) && !/const\s+publishFailedRound\s*=/.test(line),
+      );
+    expect(wrappedCalls).toHaveLength(2);
+    for (const { index } of wrappedCalls) {
+      expect(lines.slice(index, index + 24).join('\n')).toMatch(/\btechnicalDetail:/);
     }
+    const directCalls = lines
+      .map((line, index) => ({ line, index }))
+      .filter(({ line }) => /^\s*persistFailedRoundMessage\(\{/.test(line));
+    // 两处直接调用：唯一入口内部以 `...failure` 展开转发（failure 类型含 technicalDetail），
+    // 兜底 catch 则传字面 technicalDetail。
+    expect(directCalls).toHaveLength(2);
+    const directWindows = directCalls.map(({ index }) => lines.slice(index, index + 12).join('\n'));
+    expect(directWindows.filter((window) => window.includes('...failure'))).toHaveLength(1);
+    expect(directWindows.filter((window) => /\btechnicalDetail:/.test(window))).toHaveLength(1);
   });
 
   it('失败不得回溯改写已成功的轮次（整轮 status 标记已撤除）', () => {

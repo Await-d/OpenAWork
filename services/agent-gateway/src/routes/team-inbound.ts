@@ -12,7 +12,8 @@ import { logGatewayWarn } from '../infra/gateway-logger.js';
 import { inputImageContentSchema } from '../message/input-image-content.js';
 import { submitInboundWithHistory } from '../handoff/store/inbound-delivery.js';
 import { dispatchInboundDeliveries } from '../handoff/workflow/inbound-delivery-dispatcher.js';
-import { isInlineInputImage, resolveSessionInputImage } from '../message/input-image-resolver.js';
+import { validateInlineInputImages } from '../message/input-image-resolver.js';
+import { resolveSessionInputImage } from '../message/input-image-resolver.js';
 
 // L1.3 §1.3 反向消息通道载荷 schema（与 packages/web-client/src/team-inbound.ts 协议对齐）
 const inboundSubmitSchema = z.object({
@@ -146,7 +147,7 @@ export async function teamInboundRoutes(app: FastifyInstance): Promise<void> {
       sessionStep.succeed();
       if (inputParts) {
         inputParts = inputParts.map((part) => resolveSessionInputImage(sessionId, part));
-        if (inputParts.some((part) => !isInlineInputImage(part))) {
+        if (!(await validateInlineInputImages(inputParts))) {
           return reply.status(400).send({ error: '图片无法读取，请重新上传到当前会话后重试。' });
         }
         bodyPayload['inputParts'] = inputParts;

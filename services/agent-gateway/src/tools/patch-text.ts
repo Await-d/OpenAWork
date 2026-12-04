@@ -12,6 +12,8 @@
  * 失败一律抛 `PatchTextError`，其 message 直接面向模型（英文，便于按格式自查重试）。
  */
 
+import { EDIT_ERROR_RECOVERY_SUFFIX } from './edit-error-hint.js';
+
 const PATCH_BEGIN = '*** Begin Patch';
 const PATCH_END = '*** End Patch';
 const ADD_FILE_PREFIX = '*** Add File: ';
@@ -353,7 +355,9 @@ function computeReplacements(
     if (chunk.anchor !== undefined) {
       const anchorIndex = seek(lines, [chunk.anchor], lineIndex, false);
       if (anchorIndex === -1) {
-        throw new PatchTextError(`Failed to find context '${chunk.anchor}' in ${path}`);
+        throw new PatchTextError(
+          `Failed to find context '${chunk.anchor}' in ${path}\n\n${EDIT_ERROR_RECOVERY_SUFFIX}`,
+        );
       }
       lineIndex = anchorIndex + 1;
     }
@@ -381,7 +385,7 @@ function computeReplacements(
     }
     if (found === -1) {
       throw new PatchTextError(
-        `Failed to find expected lines in ${path}:\n${chunk.oldLines.join('\n')}`,
+        `Failed to find expected lines in ${path}:\n${chunk.oldLines.join('\n')}\n\n${EDIT_ERROR_RECOVERY_SUFFIX}`,
       );
     }
 

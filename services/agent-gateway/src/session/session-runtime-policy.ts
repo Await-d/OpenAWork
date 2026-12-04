@@ -55,6 +55,27 @@ export function resolveInheritedDialogueMode(
   return typeof dialogueMode === 'string' ? dialogueMode : undefined;
 }
 
+/**
+ * 子代理会话应从父会话继承的 `runCodeDisabled`（会话级「PTC 模式」关闭态）。
+ *
+ * 为什么必须继承：`run_code` 是**工具面**控制（`session-tool-visibility.ts` 的
+ * `isGatewayToolEnabledForSessionMetadata` 读**会话自身** metadata），而子会话 metadata
+ * 由 `tools/sandbox/handlers/delegation.ts` 逐键构造。缺了这条继承时，「父会话关掉 PTC」
+ * 只收敛父会话自己，派出去的整棵委派子树照旧有 `run_code`、照旧被注入 PTC 指导段
+ *（`routes/stream-system-prompts.ts` 的 `isRunCodePromptEnabled` 同样读会话自身 metadata）。
+ *
+ * 只继承「关闭」：`false` / 缺席一律返回 undefined（保持键缺席），沿用该键
+ * 「存禁用、缺席 = 可用」的语义，不给存量会话留 `false` 脏键。部署级
+ * `OPENAWORK_DISABLE_RUN_CODE` 与它无关——那是进程级开关，两侧天然同时生效。
+ *
+ * 返回 undefined 表示不继承（保持该键缺席），而不是写一个兜底值。
+ */
+export function resolveInheritedRunCodeDisabled(
+  parentMetadata: Record<string, unknown>,
+): true | undefined {
+  return parentMetadata['runCodeDisabled'] === true ? true : undefined;
+}
+
 export function resolveSessionRuntimePolicy(
   _metadata: Record<string, unknown>,
 ): SessionRuntimePolicy {

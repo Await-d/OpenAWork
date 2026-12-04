@@ -24,8 +24,8 @@ import type { UpstreamProtocolKind } from '../v2-runtime/upstream/native-model.j
 import { runUpstreamGenerate } from '../v2-runtime/upstream/index.js';
 import { persistMonthlyUsageRecord } from '../session/usage-records-store.js';
 import { logGatewayWarn } from '../infra/gateway-logger.js';
+import { validateInlineInputImages } from '../message/input-image-resolver.js';
 import type { InputImageContent } from '@openAwork/shared';
-import { isInlineInputImage } from '../message/input-image-resolver.js';
 import { WorkflowLlmTimeoutError } from './workflow-llm-errors.js';
 
 const WORKFLOW_MAX_OUTPUT_TOKENS = 2048;
@@ -174,6 +174,24 @@ function parseHostname(value: string): string | null {
   }
 }
 
+async function buildWorkflowImageContent(
+  prompt: string,
+  images: readonly InputImageContent[],
+  signal: AbortSignal,
+) {
+  if (!(await validateInlineInputImages(images, signal))) {
+    throw new Error('图片无法读取，请重新上传后重试。');
+  }
+  return [
+    { type: 'text' as const, text: prompt },
+    ...images.map((image) => ({
+      type: 'media' as const,
+      mediaType: image.mimeType ?? /^data:([^;]+);/i.exec(image.imageUrl!)?.[1] ?? 'image/png',
+      data: image.imageUrl!,
+    })),
+  ];
+}
+
 export async function requestWorkflowLlmCompletion(
   input: WorkflowLlmRequestConfig,
 ): Promise<string> {
@@ -225,21 +243,7 @@ export async function requestWorkflowLlmCompletion(
           {
             role: 'user',
             content: input.inputParts?.length
-              ? [
-                  { type: 'text', text: input.prompt },
-                  ...input.inputParts.map((image) => {
-                    if (!isInlineInputImage(image))
-                      throw new Error('图片无法读取，请重新上传后重试。');
-                    return {
-                      type: 'media' as const,
-                      mediaType:
-                        image.mimeType ??
-                        /^data:([^;]+);/i.exec(image.imageUrl!)?.[1] ??
-                        'image/png',
-                      data: image.imageUrl!,
-                    };
-                  }),
-                ]
+              ? await buildWorkflowImageContent(input.prompt, input.inputParts, signal)
               : input.prompt,
           },
         ],

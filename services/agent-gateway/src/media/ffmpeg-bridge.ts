@@ -25,6 +25,22 @@ const FFMPEG_PATH =
     bundledPath: ffmpegStaticModule.default,
   })?.path ?? null;
 
+const MAX_IMAGE_DECODE_PIXELS = 16_000_000;
+const IMAGE_DECODE_TIMEOUT_MS = 5_000;
+const MAX_CONCURRENT_IMAGE_DECODES = 2;
+const MAX_QUEUED_IMAGE_DECODES = 4;
+let activeImageDecodes = 0;
+
+export type ImageBufferValidationResult = 'valid' | 'invalid' | 'unavailable';
+
+const IMAGE_DEMUXERS = new Map([
+  ['image/png', 'png_pipe'],
+  ['image/jpeg', 'mjpeg'],
+  ['image/gif', 'gif'],
+  ['image/webp', 'webp_pipe'],
+]);
+const imageDecodeQueue: Array<() => void> = [];
+
 export interface ConvertMediaOptions {
   targetFormat: string;
   /** 视频编码质量: CRF 值（0-51，越低质量越高，默认 23） */
@@ -76,6 +92,104 @@ async function removeTempPath(path: string): Promise<void> {
   } catch (error) {
     logGatewayWarn(`[ffmpeg-bridge] 清理临时文件失败: ${path}`, error);
   }
+}
+
+/** 校验首帧像素；不保证动画后续帧的完整性。 */
+export async function validateImageBuffer(
+  buffer: Buffer,
+  inputMimeType: string,
+  signal?: AbortSignal,
+): Promise<ImageBufferValidationResult> {
+  signal?.throwIfAborted();
+  const demuxer = IMAGE_DEMUXERS.get(inputMimeType);
+  if (!demuxer || !buffer.length || buffer.length > 20 * 1024 * 1024) return 'invalid';
+  const binary = FFMPEG_PATH;
+  if (!binary) return 'unavailable';
+  if (activeImageDecodes >= MAX_CONCURRENT_IMAGE_DECODES) {
+    if (imageDecodeQueue.length >= MAX_QUEUED_IMAGE_DECODES) return 'invalid';
+    return new Promise((resolve, reject) => {
+      const cleanup = () => signal?.removeEventListener('abort', onAbort);
+      const resume = () => {
+        cleanup();
+        void validateImageBuffer(buffer, inputMimeType, signal).then(resolve, reject);
+      };
+      const onAbort = () => {
+        const index = imageDecodeQueue.indexOf(resume);
+        if (index >= 0) imageDecodeQueue.splice(index, 1);
+        cleanup();
+        reject(new Error('Image validation aborted', { cause: signal?.reason }));
+      };
+      imageDecodeQueue.push(resume);
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+
+  activeImageDecodes += 1;
+  try {
+    return await runImageDecode(binary, demuxer, buffer, signal);
+  } finally {
+    activeImageDecodes -= 1;
+    imageDecodeQueue.shift()?.();
+  }
+}
+
+function runImageDecode(
+  binary: string,
+  demuxer: string,
+  buffer: Buffer,
+  signal?: AbortSignal,
+): Promise<ImageBufferValidationResult> {
+  return new Promise((resolve, reject) => {
+    const args = [
+      '-nostdin',
+      '-v',
+      'error',
+      '-xerror',
+      '-abort_on',
+      'empty_output',
+      '-protocol_whitelist',
+      'pipe',
+      '-max_pixels',
+      String(MAX_IMAGE_DECODE_PIXELS),
+      '-threads',
+      '1',
+      '-err_detect',
+      'crccheck+explode',
+      '-f',
+      demuxer,
+      '-i',
+      'pipe:0',
+      '-map',
+      '0:v:0',
+      '-frames:v',
+      '1',
+      '-threads',
+      '1',
+      '-f',
+      'null',
+      '-',
+    ];
+    const child = spawn(binary, args, { stdio: ['pipe', 'ignore', 'ignore'] });
+    const stop = () => {
+      child.kill('SIGKILL');
+    };
+    const timer = setTimeout(stop, IMAGE_DECODE_TIMEOUT_MS);
+    timer.unref?.();
+    let unavailable = false;
+    signal?.addEventListener('abort', stop, { once: true });
+    child.on('error', (error: NodeJS.ErrnoException) => {
+      unavailable = error.code === 'ENOENT';
+    });
+    child.once('close', (code) => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', stop);
+      if (signal?.aborted) reject(new Error('Image validation aborted', { cause: signal.reason }));
+      else if (unavailable) resolve('unavailable');
+      else resolve(code === 0 ? 'valid' : 'invalid');
+    });
+    child.stdin.on('error', () => undefined);
+    child.stdin.end(buffer);
+  });
 }
 
 /**

@@ -303,6 +303,59 @@ describe('deriveUpdatedText', () => {
       /Failed to find expected lines in .*sample\.ts:\nnot-here/,
     );
   });
+
+  /**
+   * 失败消息必须带上「你的假设已过期」这句结论。
+   *
+   * 2026-12-04 排障现场：同一会话 28 分钟内连续 18 次 `patch` 失败。它每次只看到
+   * 「找不到这些行」——还是它自己期望的那几行——于是猜一个更早的版本再试。
+   * `edit` / `multi_edit` 早已带这句提示，`patch` 缺了它，这正是循环的成因。
+   */
+  it('匹配失败时提示先读文件（与 edit / multi_edit 同源）', () => {
+    const chunks = updateChunksOf(
+      [
+        '*** Begin Patch',
+        `*** Update File: ${FILE}`,
+        '@@',
+        '-not-here',
+        '+x',
+        '*** End Patch',
+      ].join('\n'),
+    );
+
+    let message = '';
+    try {
+      deriveUpdatedText({ chunks, original: 'a\n', path: FILE });
+    } catch (error) {
+      message = error instanceof Error ? error.message : String(error);
+    }
+
+    expect(message).toMatch(/STOP: Read the file immediately/);
+    expect(message).toMatch(/Your assumption about the file content was wrong/);
+  });
+
+  it('锚点找不到时同样提示先读文件', () => {
+    const chunks = updateChunksOf(
+      [
+        '*** Begin Patch',
+        `*** Update File: ${FILE}`,
+        '@@ missing-anchor',
+        ' a',
+        '+b',
+        '*** End Patch',
+      ].join('\n'),
+    );
+
+    let message = '';
+    try {
+      deriveUpdatedText({ chunks, original: 'a\n', path: FILE });
+    } catch (error) {
+      message = error instanceof Error ? error.message : String(error);
+    }
+
+    expect(message).toMatch(/Failed to find context/);
+    expect(message).toMatch(/STOP: Read the file immediately/);
+  });
 });
 
 describe('ensureTrailingNewline', () => {

@@ -98,7 +98,7 @@ export const BUILT_IN_PROMPT_CATALOG: readonly BuiltInPromptRecord[] = [
     '只读澄清、决策树提问与方案审批门控',
     'routes/dialogue-mode-prompts/clarify.ts#CLARIFY_DIALOGUE_MODE_PROMPT',
     DIALOGUE_MODE_SYSTEM_PROMPTS.clarify,
-    '1.0.0',
+    '1.1.0',
   ),
   definePrompt(
     'dialogue.coding',
@@ -106,7 +106,7 @@ export const BUILT_IN_PROMPT_CATALOG: readonly BuiltInPromptRecord[] = [
     '快速实现导向的工程执行模式',
     'routes/dialogue-mode-prompts/coding.ts#CODING_DIALOGUE_MODE_PROMPT',
     DIALOGUE_MODE_SYSTEM_PROMPTS.coding,
-    '1.0.0',
+    '1.1.0',
   ),
   definePrompt(
     'dialogue.programmer',
@@ -114,7 +114,7 @@ export const BUILT_IN_PROMPT_CATALOG: readonly BuiltInPromptRecord[] = [
     '分析、设计、实现、验证闭环的工程协作模式',
     'routes/dialogue-mode-prompts/programmer.ts#PROGRAMMER_DIALOGUE_MODE_PROMPT',
     DIALOGUE_MODE_SYSTEM_PROMPTS.programmer,
-    '1.0.0',
+    '1.1.0',
   ),
   definePrompt(
     'shared.instruction-priority',
@@ -122,7 +122,7 @@ export const BUILT_IN_PROMPT_CATALOG: readonly BuiltInPromptRecord[] = [
     '多来源提示词冲突时的优先级',
     'routes/dialogue-mode-prompts/shared.ts#DIALOGUE_MODE_INSTRUCTION_PRIORITY_SYSTEM_PROMPT',
     DIALOGUE_MODE_INSTRUCTION_PRIORITY_SYSTEM_PROMPT,
-    '1.0.0',
+    '1.1.0',
   ),
   definePrompt(
     'shared.executable-discipline',
@@ -683,20 +683,20 @@ export const BUILT_IN_PROMPT_BASELINES: Readonly<
   Record<string, { version: string; sha256: string }>
 > = {
   'dialogue.clarify': {
-    version: '1.0.0',
-    sha256: 'a8341244f493678b3f2eee308072c3f33184824b56af5c70bd9cd9b1f1a0de7d',
+    version: '1.1.0',
+    sha256: 'e44ad59b284627bb7598f1f26cd29fb881972f2692645d8700fc44327987cce4',
   },
   'dialogue.coding': {
-    version: '1.0.0',
-    sha256: '6bc27ffebe692137e941ff8322008781c3c0f2b4a047b38ce440a8e5c5712c43',
+    version: '1.1.0',
+    sha256: 'c11967ed76f5cd82f71f5a8a8ab319f2386a223ba950840386509c6ace476a3d',
   },
   'dialogue.programmer': {
-    version: '1.0.0',
-    sha256: 'd59e32549c8095ab8b2504cf2fe9990a86b019c4c14d2fe0628dbf4fdeae5fb1',
+    version: '1.1.0',
+    sha256: '01d6d929d87bc145099d09ecca1313719a20e553c9a8d30201c4e2f897e7b4e4',
   },
   'shared.instruction-priority': {
-    version: '1.0.0',
-    sha256: '604fb773ea26eaabd3119a25334c5c56c78f333af1ed9fad36e80534694cb1b2',
+    version: '1.1.0',
+    sha256: '7e808c4b5eee1f71858d92de419eb3b1a82f23987c7459d3920896beec33a4ca',
   },
   'shared.executable-discipline': {
     version: '1.0.0',

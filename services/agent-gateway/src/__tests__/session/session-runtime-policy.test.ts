@@ -3,6 +3,7 @@ import {
   isChannelManagedSessionMetadata,
   isSourceManagedSessionMetadata,
   resolveInheritedDialogueMode,
+  resolveInheritedRunCodeDisabled,
   resolveSessionRuntimePolicy,
 } from '../../session/session-runtime-policy.js';
 
@@ -81,5 +82,29 @@ describe('resolveInheritedDialogueMode', () => {
     expect(resolveInheritedDialogueMode({})).toBeUndefined();
     expect(resolveInheritedDialogueMode({ dialogueMode: null })).toBeUndefined();
     expect(resolveInheritedDialogueMode({ dialogueMode: 42 })).toBeUndefined();
+  });
+});
+
+/**
+ * `run_code` 与 `dialogueMode` 同为**工具面**控制，判定都读会话自身 metadata。
+ * 子会话 metadata 由 `delegation.ts` 逐键构造，早先没有这条继承：父会话关掉 PTC 后，
+ * 派出去的子代理照旧有 `run_code`、照旧被注入 PTC 指导段（`isRunCodePromptEnabled` 同口径），
+ * 用户在顶栏做的收敛对整棵委派子树无效。这里锁死继承侧。
+ */
+describe('resolveInheritedRunCodeDisabled', () => {
+  it('父会话关闭 PTC 时继承「关闭」', () => {
+    expect(resolveInheritedRunCodeDisabled({ runCodeDisabled: true })).toBe(true);
+  });
+
+  it('键缺席（历史行为 / 父会话开着 PTC）与显式 false 都不继承', () => {
+    // 该键语义是「存禁用、缺席 = 可用」：把缺席当成关闭会让所有存量会话突然失去 run_code。
+    expect(resolveInheritedRunCodeDisabled({})).toBeUndefined();
+    expect(resolveInheritedRunCodeDisabled({ runCodeDisabled: false })).toBeUndefined();
+  });
+
+  it('非布尔脏值不继承（只认严格 true）', () => {
+    expect(resolveInheritedRunCodeDisabled({ runCodeDisabled: 'true' })).toBeUndefined();
+    expect(resolveInheritedRunCodeDisabled({ runCodeDisabled: 1 })).toBeUndefined();
+    expect(resolveInheritedRunCodeDisabled({ runCodeDisabled: null })).toBeUndefined();
   });
 });

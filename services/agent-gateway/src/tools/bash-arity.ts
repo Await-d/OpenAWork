@@ -251,8 +251,15 @@ const PARTIAL_SCOPE_SKIP_TOKENS = new Set(['--']);
  *
  * 为什么这两者要绑在一起：命令替换的作用域锚定在字面命令串上（审批模式由
  * `buildBashApprovalPatterns` 按 token 前缀推导，如 `echo *`），而 `$()` 会把
- * 任意子命令带进这个字面串。因此「不生成 always 模式」与「必须逐次人工审批」
- * 是同一条性质的两个侧面。
+ * 任意子命令带进这个字面串。因此「必须逐次人工审批」（`requestNeedsFreshHumanApproval`）
+ * 与「放宽范围必须逐段校验」是同一条性质的两个侧面。
+ *
+ * **本函数只回答「要不要额外人工审批」，不回答「能不能放宽」**——后者由引号感知的
+ * `extractCommandSubstitutionContents` + 逐段校验（`collectScopeSegments`）决定。
+ * 两者判据刻意不同：`node -e '…`…${loc}…`…'` 里的反引号是 JS 模板字符串，当前
+ * 这层 shell 不展开，但静态无法把它与 `bash -c 'echo `id`'` 区分开，所以审批仍
+ * 逐次走；而放宽只针对「当前层真的会展开」的内层命令，反引号在引号里时没有内层
+ * 命令可校验，按普通语句处理即可。
  */
 export function containsCommandSubstitution(command: string): boolean {
   // **故意不区分引号**（粗判据）。看起来「单引号内的 `$(` 不会展开、应该放过」，
@@ -390,6 +397,22 @@ function comparePatternSpecificity(left: string, right: string): number {
 }
 
 /**
+ * 该语句是否含**会真的展开**的命令替换（引号感知）。
+ *
+ * 与粗判 `containsCommandSubstitution` 的分工必须分清：粗判回答「要不要额外人工
+ * 审批」（引号无关，`bash -c 'echo $(id)'` 会在下一层真的执行），本函数回答
+ * 「这段的前缀能不能按普通语句推导」。
+ *
+ * 典型差异是 `node -e 'const p = `…${loc}…`'`：反引号在单引号里，当前层 shell
+ * 不展开，按普通语句处理才能拿到 `node -e *` / `node *` 两档；若用粗判，partial
+ * 会被压成 `node *`，与 base 重合，弹窗里两档变成一模一样的卡片。
+ */
+function statementHasRealSubstitution(statement: string): boolean {
+  const contents = extractCommandSubstitutionContents(statement);
+  return contents !== null && contents.length > 0;
+}
+
+/**
  * 单条语句的两档前缀。返回 `null` 表示这段取不出任何候选（空语句 / 无法 tokenize）。
  *
  * 候选来源三个，与旧 `buildBashApprovalPatterns` 保持同一口径，只是**限定在本段内**：
@@ -405,14 +428,19 @@ function deriveStatementPatterns(statement: string): { partial: string; base: st
 
   const base = `${firstToken} *`;
 
-  // 含命令替换的语句只保留首命令名，不推导更长的字面前缀。
+  // 含**会真的展开**的命令替换的语句只保留首命令名，不推导更长的字面前缀。
   //
   // 原因：tokenizer 会把 `$(rm` 当成一个 token，于是「去掉末尾参数」得到的是
   // `echo $(rm -rf *` —— 这类 pattern **既匹配不到任何真实命令**（真实命令里是
   // 展开后的结果，不是这串字面量），又会在弹窗的「同子命令」档里展示半截语法。
   // 这类语句的**实际宽度由内层段共同决定**（内层 `rm` 段自带自己的 partial/base），
   // 外层只需要首命令名即可。
-  if (containsCommandSubstitution(trimmed)) {
+  //
+  // 判据必须是**引号感知**的（`statementHasRealSubstitution`），不能用粗判
+  // `containsCommandSubstitution`：`node -e '…`…${loc}…`…'` 里的反引号是 JS
+  // 模板字符串，当前层不展开，把它当替换会把 partial 压成 `node *`（与 base 重合），
+  // 用户看到的「同子命令」与「同类指令」就成了两张一模一样的卡片。
+  if (statementHasRealSubstitution(trimmed)) {
     return { partial: base, base };
   }
 
@@ -463,8 +491,9 @@ function deriveStatementPatterns(statement: string): { partial: string; base: st
  * 会跨语句命中 `cd x && rm -rf ~`，属于越权。本函数让每段各自成组，配合
  * `approvalCoversScope` 的逐段校验，既保留放宽能力又不跨段放大。
  *
- * 含命令替换（`$()` / 反引号）时返回空数组：这类命令的作用域锚定在字面串上，
- * 任何前缀放宽都会把任意子命令带进来（详见 `containsCommandSubstitution` 的注释）。
+ * **结构无法拆解**（括号 / 反引号未闭合、嵌套超过 `MAX_SUBSTITUTION_DEPTH` 层）时
+ * 返回空数组：任何前缀放宽都可能覆盖到未展开的内容。替换全在单引号里不算拆解失败
+ * ——当前层不展开，按普通语句处理（详见 `collectApprovalPatternGroups` 的注释）。
  */
 /** 命令替换的最大递归拆解层数；超过即视为「无法可靠拆解」。 */
 const MAX_SUBSTITUTION_DEPTH = 3;
@@ -617,16 +646,27 @@ function collectApprovalPatternGroups(
   appendFrom(command);
 
   if (!containsCommandSubstitution(command)) return groups;
-  if (depth >= MAX_SUBSTITUTION_DEPTH) return null;
 
   const contents = extractCommandSubstitutionContents(command);
+  // 结构无法解析（括号 / 反引号未闭合）：任何前缀放宽都可能覆盖到未展开的内容。
   if (contents === null) return null;
 
-  // 粗判命中但**引号感知一个都没提取到**：说明所有替换都在单引号里，
-  // 当前这层 shell 确实不展开，但 `bash -c 'echo $(id)'` 会把整串当脚本
-  // 在下一层重新解析并真的执行（实测输出 1000）。这种重入形式无法静态判定，
-  // 只能当「不可可靠拆解」→ 退回精确授权（与改动前行为一致）。
-  if (contents.length === 0) return null;
+  // 粗判命中但**引号感知一个都没提取到**：替换全在单引号里，当前这层 shell
+  // 确实不展开，按普通语句处理即可（照常下发该段的 partial/base）。
+  //
+  // 曾经的实现是「一律退回精确授权」，理由是 `bash -c 'echo $(id)'` 会把整串当
+  // 脚本在下一层重新解析并真的执行（实测输出 1000）。但那个重入风险**不在反引号
+  // 本身，而在外层命令**：外层是 `bash` 时，它的 `bash *` 本来就是「任意 bash
+  // 调用」，不会因为这条命令多了一对引号而变宽；外层是 `node -e` 时反引号只是 JS
+  // 模板字符串，根本不会被求值。一律锁死只会让 `cd /a && node -e '…`…`…'` 这类
+  // 命令连 `cd *` 都拿不到（连坐）。
+  //
+  // 真正的越权防线是**逐段校验**（`collectScopeSegments` + `scopeCoveredByPatterns`）：
+  // 内层命令必须各自被批准过的 pattern 命中。单引号内的替换在当前层不展开，
+  // 本来就没有内层命令可校验，因此这里不再额外设限。
+  if (contents.length === 0) return groups;
+
+  if (depth >= MAX_SUBSTITUTION_DEPTH) return null;
 
   for (const content of contents) {
     const inner = collectApprovalPatternGroups(content, depth + 1);
@@ -687,10 +727,15 @@ export function collectScopeSegments(command: string, depth = 0): string[] | nul
   appendFrom(command);
 
   if (!containsCommandSubstitution(command)) return segments;
-  if (depth >= MAX_SUBSTITUTION_DEPTH) return null;
 
   const contents = extractCommandSubstitutionContents(command);
-  if (contents === null || contents.length === 0) return null;
+  if (contents === null) return null;
+  // 替换全在单引号里：当前层不展开，没有内层命令要校验。
+  // 判据必须与 `collectApprovalPatternGroups` 完全一致——两处一旦分叉，就会出现
+  // 「候选给了、校验却判不覆盖」的永久重问（批准了下次还问）。
+  if (contents.length === 0) return segments;
+
+  if (depth >= MAX_SUBSTITUTION_DEPTH) return null;
 
   for (const content of contents) {
     const inner = collectScopeSegments(content, depth + 1);

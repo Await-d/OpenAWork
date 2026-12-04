@@ -11,7 +11,7 @@
  */
 
 import { promises as fsp, type Dirent } from 'node:fs';
-import { join, relative, resolve } from 'node:path';
+import { basename, join, relative, resolve } from 'node:path';
 import { createAgentIgnoreManager, defaultIgnoreManager } from '@openAwork/agent-core';
 import type { AgentIgnoreManager } from '@openAwork/agent-core';
 import { WORKSPACE_SEARCH_IGNORED_DIRS } from './workspace-ignored-dirs.js';
@@ -173,6 +173,84 @@ export async function collectWorkspaceFileIndex(
   }
 
   return { files, truncated: false, visited };
+}
+
+/** 显式 `@dir/` 前缀的临时索引：不读写根索引缓存，也不把 gitignored 文件并入默认索引。 */
+export async function collectExplicitWorkspaceFileIndex(input: {
+  rootPath: string;
+  ignoreRoot: string;
+  relativePrefix: string;
+}): Promise<CachedWorkspaceFileIndex> {
+  const normalizedPrefix = input.relativePrefix.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  const prefixRoot = resolve(input.rootPath, normalizedPrefix);
+  if (
+    !isSamePathOrAncestor(input.rootPath, prefixRoot) ||
+    isSamePathOrAncestor(prefixRoot, input.rootPath)
+  ) {
+    throw new Error('Explicit workspace search prefix must be a child directory of the workspace.');
+  }
+
+  let stat;
+  try {
+    stat = await fsp.stat(prefixRoot);
+  } catch {
+    return {
+      rootPath: prefixRoot,
+      files: [],
+      directories: [],
+      truncated: false,
+      builtAt: Date.now(),
+    };
+  }
+  if (!stat.isDirectory()) {
+    return {
+      rootPath: prefixRoot,
+      files: [],
+      directories: [],
+      truncated: false,
+      builtAt: Date.now(),
+    };
+  }
+
+  const [canonicalRoot, canonicalPrefix] = await Promise.all([
+    fsp.realpath(input.rootPath),
+    fsp.realpath(prefixRoot),
+  ]);
+  if (
+    !isSamePathOrAncestor(canonicalRoot, canonicalPrefix) ||
+    isSamePathOrAncestor(canonicalPrefix, canonicalRoot)
+  ) {
+    throw new Error('Explicit workspace search prefix resolves outside its workspace root.');
+  }
+
+  const ignoreManager = await getWorkspaceIgnoreManager(input.ignoreRoot);
+  const collected = await collectWorkspaceFileIndex({
+    rootPath: canonicalPrefix,
+    maxEntries: WORKSPACE_FILE_INDEX_MAX_ENTRIES,
+    shouldIgnore: (absolutePath) => {
+      if (WORKSPACE_SEARCH_IGNORED_DIRS.has(basename(absolutePath))) return true;
+      if (ignoreManager.shouldProtect(absolutePath)) return true;
+      return ignoreManager.shouldIgnore(absolutePath, { scope: 'explicit-directory' });
+    },
+  });
+  const entries = buildWorkspaceFileIndexEntries(collected.files);
+  const rootRelative = relative(input.rootPath, prefixRoot).replaceAll('\\', '/');
+  const withWorkspacePrefix = (path: string): string => `${rootRelative}/${path}`;
+  return {
+    rootPath: input.rootPath,
+    files: entries.files.map((entry) => {
+      const relativePath = withWorkspacePrefix(entry.relativePath);
+      return {
+        ...entry,
+        relativePath,
+        lowerPath: relativePath.toLowerCase(),
+        depth: relativePath.split('/').length,
+      };
+    }),
+    directories: entries.directories.map(withWorkspacePrefix),
+    truncated: collected.truncated,
+    builtAt: Date.now(),
+  };
 }
 
 export interface WorkspaceFileIndexEntry {
