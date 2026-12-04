@@ -40,9 +40,9 @@
     "prepare": "husky"
   },
   "devDependencies": {
-    "@babel/core": "^7.29.13",
-    "@babel/preset-react": "^7.29.7",
-    "@babel/preset-typescript": "^7.29.7",
+    "@babel/core": "^7.29.17",
+    "@babel/preset-react": "^7.29.17",
+    "@babel/preset-typescript": "^7.29.17",
     "@commitlint/cli": "^19.8.1",
     "@commitlint/config-conventional": "^19.8.1",
     "@eslint/js": "^9.39.5",
@@ -53,8 +53,8 @@
     "eslint-plugin-import": "^2.32.0",
     "husky": "^9.1.7",
     "lint-staged": "^15.5.2",
-    "prettier": "^3.10.1",
-    "typescript": "^5.9.3",
+    "prettier": "^3.10.2",
+    "typescript": "^6.0.3",
     "vitest": "^4.1.12"
   },
   "trustedDependencies": [

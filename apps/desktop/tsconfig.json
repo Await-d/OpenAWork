@@ -1,11 +1,12 @@
 {
   "extends": "../../tsconfig.base.json",
   "compilerOptions": {
+    "types": ["node"],
+    "rootDir": "../..",
     "target": "ES2020",
     "module": "ESNext",
     "moduleResolution": "Bundler",
     "jsx": "react-jsx",
-    "baseUrl": ".",
     "outDir": "./dist",
     "lib": ["ES2022", "ES2023.Array", "DOM", "DOM.Iterable"],
     "paths": {
