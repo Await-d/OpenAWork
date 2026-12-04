@@ -315,9 +315,23 @@ jobs:
           node -e '
             const fs = require("node:fs");
             const raw = fs.readFileSync(process.argv[1], "utf8");
-            const start = raw.indexOf("{");
+            // 从末尾向前做括号配平，取**最后一个**完整 JSON 对象。
+            // 不能取第一个 "{"：sidecar 启动日志里会有 "SQLite journal 模式：WAL {"
+            // 这类行（DB 在 import 阶段就初始化，早于 --print-browser-plan 的拦截点），
+            // 从日志中间开始 parse 会报 position 4 (line 2 column 3)。
             const end = raw.lastIndexOf("}");
-            if (start === -1 || end === -1) {
+            let start = -1;
+            if (end !== -1) {
+              let depth = 0;
+              for (let i = end; i >= 0; i -= 1) {
+                if (raw[i] === "}") depth += 1;
+                else if (raw[i] === "{") {
+                  depth -= 1;
+                  if (depth === 0) { start = i; break; }
+                }
+              }
+            }
+            if (start === -1) {
               console.error("browser plan: no JSON object found in sidecar output");
               process.exit(1);
             }
