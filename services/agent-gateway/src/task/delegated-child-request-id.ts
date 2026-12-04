@@ -7,8 +7,8 @@ import { createHash } from 'node:crypto';
  * `task` / `subagent` 派发（`tools/sandbox/task-reference.ts`）同样依赖它。因此
  * 在移除 `call_omo_agent` 入口时，该函数必须**搬迁**到 task 域，而非随文件删除。
  *
- * 键形状恒为 `task:<parentClientRequestId>:child:<childSessionId>`；一旦超过
- * 128 字符即收敛为摘要，保证结果恒 <= 128。
+ * 有工具调用 ID 时，同一父轮里的不同委派使用独立键。键保留 `task:` 内部前缀，
+ * 并限制在 128 字符内。
  */
 
 const MAX_CLIENT_REQUEST_ID_LENGTH = 128;
@@ -21,8 +21,15 @@ function digestPrefix(value: string): string {
 export function buildDelegatedChildClientRequestId(input: {
   childSessionId: string;
   parentClientRequestId?: string;
+  toolCallId?: string;
 }): string {
   const parentClientRequestId = input.parentClientRequestId ?? 'child';
+  if (input.toolCallId) {
+    const dispatchDigest = digestPrefix(
+      JSON.stringify([parentClientRequestId, input.childSessionId, input.toolCallId]),
+    );
+    return `task:${dispatchDigest}:child:${digestPrefix(input.childSessionId)}`;
+  }
   const legacyId = `task:${parentClientRequestId}:child:${input.childSessionId}`;
   if (legacyId.length <= MAX_CLIENT_REQUEST_ID_LENGTH) {
     return legacyId;

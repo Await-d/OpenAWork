@@ -60,7 +60,7 @@ describe('bash-output-truncator', () => {
 
   it('writes truncated full output under a writable truncation dir', async () => {
     const big = `${'line\n'.repeat(3000)}tail-marker`;
-    const result = await truncateBashOutput(big, 'tail');
+    const result = await truncateBashOutput(big);
     expect(result.truncated).toBe(true);
     expect(result.outputPath).toBeTruthy();
     expect(result.content).toContain('Output truncated');
@@ -78,7 +78,7 @@ describe('bash-output-truncator', () => {
     expect(dir).not.toBe(TRUNCATION_DIR);
     expect(dir).toBe(path.join(SECOND_WORKSPACE_ROOT, '.openAwork', 'tool-output'));
 
-    const result = await truncateBashOutput(`${'x'.repeat(60_000)}`, 'tail');
+    const result = await truncateBashOutput(`${'x'.repeat(60_000)}`);
     expect(result.truncated).toBe(true);
     expect(result.outputPath?.startsWith(dir)).toBe(true);
   });
@@ -98,7 +98,7 @@ describe('bash-output-truncator', () => {
     const dir = await resolveWritableTruncationDir();
     expect(dir).toBe(path.join(SECOND_WORKSPACE_ROOT, '.openAwork', 'tool-output'));
 
-    const result = await truncateBashOutput(`${'x'.repeat(60_000)}`, 'tail');
+    const result = await truncateBashOutput(`${'x'.repeat(60_000)}`);
     expect(result.truncated).toBe(true);
     expect(result.outputPath?.startsWith(dir)).toBe(true);
     expect(result.outputPath?.startsWith(path.join(DATA_DIR, 'tool-output'))).toBe(false);

@@ -359,7 +359,7 @@ describe('权限阶梯出口枚举——每出口恰好一条审计', () => {
 
   it('出口14: 插件在 ask 阶段拒绝 → plugin_denied（恰好一条）', async () => {
     mocks.metadataJson = JSON.stringify({ workingDirectory: TEST_WORKSPACE });
-    _registerPluginForTest('deny-ask', {
+    await _registerPluginForTest('deny-ask', {
       'permission.evaluate': (event) => {
         event.effect = 'deny';
         event.message = '插件拒绝询问阶段';
@@ -378,7 +378,7 @@ describe('权限阶梯出口枚举——每出口恰好一条审计', () => {
       permissionMode: 'yolo',
       workingDirectory: TEST_WORKSPACE,
     });
-    _registerPluginForTest('deny-yolo', {
+    await _registerPluginForTest('deny-yolo', {
       'permission.evaluate': (event) => {
         event.effect = 'deny';
         event.message = '插件覆盖 yolo';

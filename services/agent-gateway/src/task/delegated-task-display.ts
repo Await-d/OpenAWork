@@ -74,22 +74,20 @@ export function toSubagentWireState(state: 'done' | 'failed' | 'cancelled'): str
 }
 
 /**
- * 同步 task 结果正文上限（字符）。
+ * 同步 task 结果正文**不做长度截断**。
  *
  * 参考库前台路径只回传子代理最后一条 assistant 文本（`SubagentCompletion.text`），
- * 但不设长度上限；本上限是**额外防护**——防止单条超长总结（例如把整个文件
- * 贴进回复）直接吃掉父会话上下文。超出时截断并引导按 `task_id` / sessionID
- * 去子会话读全文。
+ * 且不设长度上限。本仓曾额外加 20k 字符上限，结果是父代理只拿到结论的**前半截**：
+ * 句子被砍断，而结论的后半段（通常是「注意事项 / 未完成项 / 下一步」）整段丢失；
+ * 截断标记虽然指引去子会话读全文，但父代理往往直接把半截当成完整结论使用。
+ *
+ * 语义约定（不可回退）：委派工具的正文是「父代理据以决策的唯一信息」，
+ * 必须**完整**送达。长度失控的代价由会话级自动压缩（`compaction/`）兜底，
+ * 而不是在传输层切片——切片切掉的恰好是模型最需要的那部分。
+ *
+ * 若将来确需限制，正确做法是约束子代理的最终回复本身（提示词层），
+ * **不要**在这里恢复 head-keep 截断。
  */
-const MAX_DELEGATED_RESULT_CHARS = 20_000;
-
-function clampDelegatedResultBody(body: string, sessionId: string): string {
-  if (body.length <= MAX_DELEGATED_RESULT_CHARS) {
-    return body;
-  }
-
-  return `${body.slice(0, MAX_DELEGATED_RESULT_CHARS)}\n\n[子代理结果过长，已截断 — 完整内容见子会话 sessionID: ${sessionId}]`;
-}
 
 /**
  * 同步 task 工具结果（前台/等待路径）——形态对齐参考库 `subagent` 工具的
@@ -108,10 +106,8 @@ export function buildTaskToolTerminalMessage(input: {
 }): string {
   const fallback =
     input.status === 'failed' ? '任务失败。' : input.status === 'cancelled' ? '任务已取消。' : '';
-  const body = clampDelegatedResultBody(
-    input.errorMessage?.trim() || input.resultText?.trim() || fallback,
-    input.sessionId,
-  );
+  // 正文原样送出，不做任何长度截断（理由见上方 `不做长度截断` 注释）。
+  const body = input.errorMessage?.trim() || input.resultText?.trim() || fallback;
 
   return [
     `task_id: ${input.sessionId}（如需继续本任务可用来 resume）`,

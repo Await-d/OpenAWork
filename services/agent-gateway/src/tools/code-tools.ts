@@ -66,6 +66,19 @@ export const CODE_RUN_MAX_READ_TOOL_CALLS = 400;
 export const CODE_RUN_MAX_CALL_RECORDS = 200;
 
 /**
+ * 超出 `CODE_RUN_MAX_CALL_RECORDS` 之后，还允许保留多少条**仅元数据**记录。
+ *
+ * 完整记录带 300 字符 preview（模型可见），200 条已经是 ~70KB；但**完全丢弃**会让
+ * 「第 201 次调用跑了什么、成没成」彻底不可见 —— 用户只剩「另有 N 条明细已省略」
+ * 这一个数字。降级记录只留 `tool` / `status` / `durationMs`（约 120 字节），
+ * 200 条才 ~24KB，换来的是「整条执行链可审计」。
+ *
+ * 与 `CODE_RUN_MAX_READ_TOOL_CALLS`（400）同量级：只读额度放宽到 400 的意义就在于
+ * 「一次能跑完几百次读」，那么这几百次读至少要能在明细里被数出来。
+ */
+export const CODE_RUN_MAX_METADATA_CALLS = 200;
+
+/**
  * `run_code` 子调用的**只读额度档**。
  *
  * 清单本体在 `./side-effect-free-tools.js` —— 与「审批并行的安全兄弟工具」
@@ -344,6 +357,16 @@ const codeRunToolOutputSchema = z.object({
   ok: z.boolean(),
   /** 代码 `return` 的值（已按 `CODE_RUN_RESULT_MAX_CHARS` 裁剪）。 */
   result: z.unknown(),
+  /**
+   * 结论被裁剪时的**原始**字符数（缺席 = 未裁剪）。
+   *
+   * 存在的理由：`result` 被裁成字符串后，调用方无从判断「这是结论的全部」还是
+   * 「只是头部 + 一句提示」。有了它，前端才能给出「查看完整结论」入口
+   * （全文由 `GET /sessions/:id/sub-call-results/:toolCallId` 按需取回）。
+   *
+   * 不参与模型上下文体积预算：它只是一个数字。
+   */
+  resultTruncated: z.number().int().min(0).optional(),
   /** 代码里 `console.*` 的输出。 */
   logs: z.array(z.string()),
   /**

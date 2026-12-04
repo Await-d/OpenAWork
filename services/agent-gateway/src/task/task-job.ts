@@ -27,6 +27,8 @@ export interface TaskJobRecovery {
   childSessionId: string;
   agent: string;
   description: string;
+  childClientRequestId?: string;
+  sourceToolCallId?: string;
 }
 
 export interface TaskJobInfo {
@@ -389,6 +391,12 @@ function parseRecovery(value: string): TaskJobRecovery | undefined {
       childSessionId: parsed.childSessionId,
       agent: parsed.agent,
       description: parsed.description,
+      ...(typeof parsed.childClientRequestId === 'string'
+        ? { childClientRequestId: parsed.childClientRequestId }
+        : {}),
+      ...(typeof parsed.sourceToolCallId === 'string'
+        ? { sourceToolCallId: parsed.sourceToolCallId }
+        : {}),
     };
   } catch {
     // 脏数据不阻断恢复扫描：跳过该条继续处理其余记录。

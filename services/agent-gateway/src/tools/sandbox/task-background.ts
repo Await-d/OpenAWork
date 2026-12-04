@@ -10,8 +10,14 @@ import { AgentTaskManagerImpl } from '@openAwork/agent-core';
 import type { RunEvent } from '@openAwork/shared';
 import { sqliteGet, sqliteRun } from '../../infra/db.js';
 import { logGatewayWarn } from '../../infra/gateway-logger.js';
-import { listSessionMessagesV2 as listSessionMessages } from '../../message/message-v2-adapter.js';
-import { stopAnyInFlightStreamRequestForSession } from '../../routes/stream-cancellation.js';
+import {
+  getSessionMessageByRequestId,
+  listSessionMessagesV2 as listSessionMessages,
+} from '../../message/message-v2-adapter.js';
+import {
+  stopAnyInFlightStreamRequestForSession,
+  stopInFlightStreamRequest,
+} from '../../routes/stream-cancellation.js';
 import { publishSessionRunEvent } from '../../session/session-run-events.js';
 import { parseSessionMetadataJson } from '../../session/session-workspace-metadata.js';
 import {
@@ -39,6 +45,7 @@ import {
   mapTaskStatusToToolOutputStatus,
   readChildSessionTerminalReason,
   readChildSessionTimeoutSource,
+  readTaskChildRequestId,
   readTaskParentToolReference,
   readTaskRequestedSkills,
   settleChildTaskNotification,
@@ -72,6 +79,7 @@ function mapTaskStatusToUpdateStatus(
 }
 export async function reconcileResumedTaskChildSession(input: {
   childSessionId: string;
+  clientRequestId?: string;
   pendingInteraction: boolean;
   statusCode: number;
   userId: string;
@@ -95,6 +103,14 @@ export async function reconcileResumedTaskChildSession(input: {
     return;
   }
 
+  const childClientRequestId = readTaskChildRequestId(metadata);
+  if (
+    input.clientRequestId &&
+    childClientRequestId &&
+    input.clientRequestId !== childClientRequestId
+  ) {
+    return;
+  }
   const taskManager = new AgentTaskManagerImpl();
   const graph = await loadTaskGraphForSession(taskManager, parentSessionId);
   const task = findTaskBySessionId(graph, input.childSessionId);
@@ -107,6 +123,7 @@ export async function reconcileResumedTaskChildSession(input: {
       task.assignedAgent ??
       (typeof metadata.subagentType === 'string' ? metadata.subagentType : 'task'),
     childSessionId: input.childSessionId,
+    childClientRequestId,
     childTaskId: task.id,
     parentToolReference: readTaskParentToolReference(metadata),
     parentSessionId,
@@ -114,7 +131,14 @@ export async function reconcileResumedTaskChildSession(input: {
     result: {
       pendingInteraction: input.pendingInteraction,
       statusCode: input.statusCode,
-      summary: getChildSessionSummary(input.childSessionId, input.userId),
+      summary:
+        input.statusCode >= 400
+          ? '子代理续跑失败。'
+          : getChildRequestSummary({
+              sessionId: input.childSessionId,
+              userId: input.userId,
+              clientRequestId: input.clientRequestId ?? childClientRequestId,
+            }),
     },
     taskCategory: readTaskCategory(metadata),
     taskManager,
@@ -143,6 +167,22 @@ export function getChildSessionSummary(sessionId: string, userId: string): strin
   return extractLatestChildSessionSummary(
     listSessionMessages({ sessionId, userId, statuses: ['final'] }),
   );
+}
+
+function getChildRequestSummary(input: {
+  sessionId: string;
+  userId: string;
+  clientRequestId?: string;
+}): string {
+  if (!input.clientRequestId) return '';
+  const result = getSessionMessageByRequestId({
+    ...input,
+    clientRequestId: input.clientRequestId,
+    role: 'assistant',
+  });
+  return result?.message.status === 'final'
+    ? extractLatestChildSessionSummary([result.message])
+    : '';
 }
 
 function stripThinkingBlocks(value: string): string {
@@ -350,10 +390,12 @@ export async function cancelBackgroundTaskEntry(input: {
     userId: input.userId,
   });
   await settleChildTaskNotification({
-    agent: taskEntry.assignedAgent ?? 'task',
+    agent: assignedAgent,
     childSessionId,
+    childClientRequestId: readTaskChildRequestId(childMetadata),
     error: '子代理已被取消。',
     parentSessionId: input.graphSessionId,
+    sourceToolCallId: readTaskParentToolReference(childMetadata)?.toolCallId,
     status: 'cancelled',
     taskTitle: taskEntry.title ?? taskEntry.id,
     taskUpdatedAt: input.graph.tasks[input.taskId]?.updatedAt ?? Date.now(),
@@ -389,18 +431,31 @@ export async function cancelBackgroundTaskEntry(input: {
 export function registerBackgroundChildTask(input: {
   assignedAgent: string;
   childSessionId: string;
+  childClientRequestId?: string;
   parentSessionId: string;
+  sourceToolCallId?: string;
   taskTitle: string;
 }): void {
   startBackgroundTaskJob({
     id: input.childSessionId,
     title: input.taskTitle,
+    ...(input.childClientRequestId
+      ? {
+          notificationId: buildTaskJobNotificationId({
+            childSessionId: input.childSessionId,
+            childClientRequestId: input.childClientRequestId,
+            taskUpdatedAt: 0,
+          }),
+        }
+      : {}),
     recovery: {
       kind: 'subagent',
       parentSessionId: input.parentSessionId,
       childSessionId: input.childSessionId,
       agent: input.assignedAgent,
       description: input.taskTitle,
+      childClientRequestId: input.childClientRequestId,
+      sourceToolCallId: input.sourceToolCallId,
     },
   });
 }
@@ -426,9 +481,11 @@ export async function runChildTaskSessionInBackground(input: {
   const firstResponseRetryMaxRetries = getTaskChildFirstResponseRetryMaxRetries(input.requestData);
 
   const existingJob = getTaskJob(input.childSessionId);
-  if (existingJob && existingJob.status !== 'running') {
-    return;
-  }
+  const isSameJob =
+    existingJob && existingJob.recovery?.childClientRequestId === requestClientRequestId;
+  const isCurrentDispatch = () =>
+    readTaskChildRequestId(getSessionMetadata(input.childSessionId)) === requestClientRequestId;
+  if (!isCurrentDispatch() || (isSameJob && existingJob.status !== 'running')) return;
   // try 从「加载任务图」之前就生效：派发方（新建路径 / resume 路径）已先把子会话
   // 置为 `running`，此前的准备阶段一旦抛错逃出本函数，子会话会永久残留 `running`
   // —— 既不再有任何执行、也无 reconcile 触发点，持续占用任务树的活跃子代理名额
@@ -436,6 +493,7 @@ export async function runChildTaskSessionInBackground(input: {
   try {
     const graph = await loadTaskGraphForSession(taskManager, input.parentSessionId);
     const task = graph.tasks[input.childTaskId];
+    if (!isCurrentDispatch()) return;
     // 查不到自己时**不得**静默 return（261130）：那是「任务图写入被并发覆盖 / 任务已删除」
     // 的表象，不归位子会话就会永久停在 `running`（占活跃名额、`background_output`
     // 永远报 running），也不 settle job，日志里一个字都看不到。
@@ -458,29 +516,32 @@ export async function runChildTaskSessionInBackground(input: {
       });
       return;
     }
-    if (
-      task.status !== 'running' ||
-      (existingJob && getTaskJob(input.childSessionId)?.status !== 'running')
-    ) {
-      return;
-    }
-    if (!existingJob) {
-      registerBackgroundChildTask(input);
+    if (task.status !== 'running') return;
+    if (isSameJob && getTaskJob(input.childSessionId)?.status !== 'running') return;
+    if (!isSameJob) {
+      registerBackgroundChildTask({
+        ...input,
+        childClientRequestId: requestClientRequestId,
+        sourceToolCallId: input.parentToolReference?.toolCallId,
+      });
     }
 
     const { runSessionInBackground } = await import('../../routes/stream-runtime.js');
     let finalResult: TaskBackgroundRunResult | null = null;
 
     for (let attempt = 0; attempt <= firstResponseRetryMaxRetries; attempt += 1) {
+      if (!isCurrentDispatch() || getTaskJob(input.childSessionId)?.status !== 'running') return;
       let pendingInteraction = false;
       let firstActivityReceived = false;
       let firstActivityTimedOut = false;
       const firstResponseTimer = setTimeout(() => {
         firstActivityTimedOut = true;
-        void stopAnyInFlightStreamRequestForSession({
-          sessionId: input.childSessionId,
-          userId: input.userId,
-        });
+        const stream = { sessionId: input.childSessionId, userId: input.userId };
+        if (requestClientRequestId) {
+          void stopInFlightStreamRequest({ ...stream, clientRequestId: requestClientRequestId });
+        } else if (isCurrentDispatch()) {
+          void stopAnyInFlightStreamRequestForSession(stream);
+        }
       }, firstResponseTimeoutMs);
       const markFirstActivityReceived = () => {
         if (firstActivityReceived) {
@@ -531,12 +592,6 @@ export async function runChildTaskSessionInBackground(input: {
             continue;
           }
 
-          writeChildSessionTerminalReason({
-            childSessionId: input.childSessionId,
-            reason: 'timeout',
-            timeoutSource: 'first_response',
-            userId: input.userId,
-          });
           finalResult = {
             pendingInteraction: false,
             reason: 'timeout',
@@ -548,9 +603,13 @@ export async function runChildTaskSessionInBackground(input: {
 
         const statusCode =
           result.stopReason === 'error' && result.statusCode < 400 ? 500 : result.statusCode;
-        const childSummary = getChildSessionSummary(input.childSessionId, input.userId);
+        const childSummary = getChildRequestSummary({
+          sessionId: input.childSessionId,
+          userId: input.userId,
+          clientRequestId: requestClientRequestId,
+        });
         finalResult = {
-          pendingInteraction,
+          pendingInteraction: pendingInteraction || result.stopReason === 'tool_permission',
           statusCode,
           summary:
             statusCode >= 400
@@ -572,12 +631,6 @@ export async function runChildTaskSessionInBackground(input: {
             continue;
           }
 
-          writeChildSessionTerminalReason({
-            childSessionId: input.childSessionId,
-            reason: 'timeout',
-            timeoutSource: 'first_response',
-            userId: input.userId,
-          });
           finalResult = {
             pendingInteraction: false,
             reason: 'timeout',
@@ -598,6 +651,7 @@ export async function runChildTaskSessionInBackground(input: {
 
     await finalizeChildTaskRunSafely({
       childSessionId: input.childSessionId,
+      childClientRequestId: requestClientRequestId,
       childTaskId: input.childTaskId,
       assignedAgent: input.assignedAgent,
       parentToolReference: input.parentToolReference,
@@ -616,6 +670,7 @@ export async function runChildTaskSessionInBackground(input: {
   } catch (error) {
     await finalizeChildTaskRunSafely({
       childSessionId: input.childSessionId,
+      childClientRequestId: requestClientRequestId,
       childTaskId: input.childTaskId,
       assignedAgent: input.assignedAgent,
       parentToolReference: input.parentToolReference,
@@ -685,6 +740,7 @@ export async function finalizeChildTaskRunSafely(
 async function finalizeChildTaskRun(input: {
   assignedAgent: string;
   childSessionId: string;
+  childClientRequestId?: string;
   childTaskId: string;
   parentToolReference?: TaskParentToolReference;
   parentSessionId: string;
@@ -695,26 +751,8 @@ async function finalizeChildTaskRun(input: {
   taskTitle: string;
   userId: string;
 }): Promise<void> {
-  if (input.result.reason) {
-    writeChildSessionTerminalReason({
-      childSessionId: input.childSessionId,
-      reason: input.result.reason,
-      timeoutSource:
-        input.result.reason === 'timeout'
-          ? readChildSessionTimeoutSource(getSessionMetadata(input.childSessionId))
-          : undefined,
-      userId: input.userId,
-    });
-  }
-  const summary = input.result.summary || '子代理执行已结束。';
-  sqliteRun(
-    "UPDATE sessions SET state_status = ?, updated_at = datetime('now') WHERE id = ? AND user_id = ?",
-    [input.result.pendingInteraction ? 'paused' : 'idle', input.childSessionId, input.userId],
-  );
-
-  if (getSessionOwnerUserId(input.parentSessionId) !== input.userId) {
-    return;
-  }
+  const summary = input.result.summary;
+  const timeoutSource = input.result.reason === 'timeout' ? 'first_response' : undefined;
 
   // ── 任务图互斥（261130）───────────────────────────────────────────────
   // 「load → 改 → save」必须原子：并发的派发 / 结算各自读到同一份旧图后写回，
@@ -724,9 +762,27 @@ async function finalizeChildTaskRun(input: {
   await withTaskGraphMutex(input.parentSessionId, async () => {
     const graph = await loadTaskGraphForSession(input.taskManager, input.parentSessionId);
     const task = graph.tasks[input.childTaskId];
-    if (!task) {
-      return;
+    const childMetadata = getSessionMetadata(input.childSessionId);
+    if (readTaskChildRequestId(childMetadata) !== input.childClientRequestId) return;
+    if (getSessionOwnerUserId(input.childSessionId) !== input.userId) return;
+    if (input.result.reason) {
+      writeChildSessionTerminalReason({
+        childSessionId: input.childSessionId,
+        reason: input.result.reason,
+        timeoutSource,
+        userId: input.userId,
+      });
     }
+    sqliteRun(
+      "UPDATE sessions SET state_status = ?, updated_at = datetime('now') WHERE id = ? AND user_id = ?",
+      [input.result.pendingInteraction ? 'paused' : 'idle', input.childSessionId, input.userId],
+    );
+    if (
+      !task ||
+      task.sessionId !== input.childSessionId ||
+      getSessionOwnerUserId(input.parentSessionId) !== input.userId
+    )
+      return;
 
     if (task.status === 'cancelled' || task.status === 'failed' || task.status === 'completed') {
       const assignedAgent = task.assignedAgent ?? input.assignedAgent;
@@ -734,6 +790,7 @@ async function finalizeChildTaskRun(input: {
       const terminalUpdateStatus = mapTaskStatusToUpdateStatus(task.status);
       const notificationId = buildTaskJobNotificationId({
         childSessionId: input.childSessionId,
+        childClientRequestId: input.childClientRequestId,
         taskUpdatedAt: task.updatedAt,
       });
       settleTaskJob(input.childSessionId, {
@@ -755,6 +812,7 @@ async function finalizeChildTaskRun(input: {
           description: input.taskTitle,
           notificationId,
           parentSessionId: input.parentSessionId,
+          sourceToolCallId: input.parentToolReference?.toolCallId,
           ...(task.status === 'cancelled' ? { resume: false } : {}),
           state:
             task.status === 'completed'
@@ -873,6 +931,7 @@ async function finalizeChildTaskRun(input: {
     );
     const notificationId = buildTaskJobNotificationId({
       childSessionId: input.childSessionId,
+      childClientRequestId: input.childClientRequestId,
       taskUpdatedAt: nextTask?.updatedAt ?? task.updatedAt,
     });
     if (
@@ -905,6 +964,7 @@ async function finalizeChildTaskRun(input: {
       sessionId: input.childSessionId,
       status: terminalToolOutputStatus,
       taskId: task.id,
+      timeoutSource,
       userId: input.userId,
     });
     if (
@@ -922,6 +982,7 @@ async function finalizeChildTaskRun(input: {
           description: input.taskTitle,
           notificationId,
           parentSessionId: input.parentSessionId,
+          sourceToolCallId: input.parentToolReference?.toolCallId,
           ...(terminalToolOutputStatus === 'cancelled' ? { resume: false } : {}),
           state:
             terminalToolOutputStatus === 'done'
@@ -957,6 +1018,7 @@ async function finalizeChildTaskRun(input: {
         status: eventStatus,
         taskId: task.id,
         taskTitle: input.taskTitle,
+        timeoutSource,
       }),
     );
   });

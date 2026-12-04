@@ -31,7 +31,7 @@ import { parseSessionMetadataJson } from '../../session/session-workspace-metada
 import { buildTaskToolTerminalMessage } from '../../task/delegated-task-display.js';
 import { resolveTaskGraphProjectRoot } from '../../task/task-graph-root.js';
 import { buildTaskJobNotificationId, deliverTaskCompletion } from '../../task/task-job-delivery.js';
-import { settle as settleTaskJob } from '../../task/task-job.js';
+import { get as getTaskJob, settle as settleTaskJob } from '../../task/task-job.js';
 import { buildToolResultContent, buildToolResultRunEvent } from '../tool-result-contract.js';
 
 export type TaskToolOutputStatus = 'pending' | 'running' | 'done' | 'failed' | 'cancelled';
@@ -43,7 +43,7 @@ export type ChildSessionTerminalReason = 'timeout' | 'cancelled';
 export type ChildSessionTimeoutSource = 'first_response';
 
 export const CHILD_SESSION_TERMINAL_REASON_KEY = 'terminalReason';
-const CHILD_SESSION_TIMEOUT_SOURCE_KEY = 'timeoutSource';
+export const CHILD_SESSION_TIMEOUT_SOURCE_KEY = 'timeoutSource';
 const DEFAULT_TASK_CHILD_FIRST_RESPONSE_TIMEOUT_MS = 30_000;
 
 export interface TaskParentToolReference {
@@ -53,6 +53,12 @@ export interface TaskParentToolReference {
 
 export const TASK_PARENT_TOOL_CALL_ID_KEY = 'taskParentToolCallId';
 export const TASK_PARENT_TOOL_REQUEST_ID_KEY = 'taskParentToolRequestId';
+export const TASK_CHILD_REQUEST_ID_KEY = 'taskChildRequestId';
+
+export function readTaskChildRequestId(metadata: Record<string, unknown>): string | undefined {
+  const value = metadata[TASK_CHILD_REQUEST_ID_KEY];
+  return typeof value === 'string' ? value : undefined;
+}
 
 export async function loadTaskGraphForSession(
   taskManager: AgentTaskManagerImpl,
@@ -248,7 +254,7 @@ export function buildTaskToolOutput(input: {
     ...(input.requestedSkills && input.requestedSkills.length > 0
       ? { requestedSkills: input.requestedSkills }
       : {}),
-    ...(input.result ? { result: input.result } : {}),
+    ...(input.result !== undefined ? { result: input.result } : {}),
     ...(input.errorMessage ? { errorMessage: input.errorMessage } : {}),
     ...(input.message ? { message: input.message } : {}),
     ...(input.reason ? { reason: input.reason } : {}),
@@ -388,8 +394,10 @@ export function buildTaskUpdateEvent(input: {
 export async function settleChildTaskNotification(input: {
   agent: string;
   childSessionId: string;
+  childClientRequestId?: string;
   error: string;
   parentSessionId: string;
+  sourceToolCallId?: string;
   status: 'failed' | 'cancelled';
   taskTitle: string;
   taskUpdatedAt: number;
@@ -397,19 +405,24 @@ export async function settleChildTaskNotification(input: {
 }): Promise<void> {
   const notificationId = buildTaskJobNotificationId({
     childSessionId: input.childSessionId,
+    childClientRequestId: input.childClientRequestId,
     taskUpdatedAt: input.taskUpdatedAt,
   });
-  settleTaskJob(input.childSessionId, {
-    notificationId,
-    status: input.status === 'cancelled' ? 'cancelled' : 'error',
-    error: input.error,
-  });
+  const job = getTaskJob(input.childSessionId);
+  if (job && job.recovery?.childClientRequestId === input.childClientRequestId) {
+    settleTaskJob(input.childSessionId, {
+      notificationId,
+      status: input.status === 'cancelled' ? 'cancelled' : 'error',
+      error: input.error,
+    });
+  }
   await deliverTaskCompletion({
     agent: input.agent,
     childSessionId: input.childSessionId,
     description: input.taskTitle,
     notificationId,
     parentSessionId: input.parentSessionId,
+    ...(input.sourceToolCallId ? { sourceToolCallId: input.sourceToolCallId } : {}),
     ...(input.status === 'cancelled' ? { resume: false } : {}),
     state: input.status,
     text: input.error,
@@ -435,7 +448,7 @@ export async function terminateChildSession(input: {
   const termination = await withTaskGraphMutex(input.graphSessionId, async () => {
     const graph = await loadTaskGraphForSession(taskManager, input.graphSessionId);
     const taskEntry = graph.tasks[input.taskId];
-    if (!taskEntry) {
+    if (!taskEntry || taskEntry.sessionId !== input.childSessionId) {
       return null;
     }
 
@@ -451,6 +464,11 @@ export async function terminateChildSession(input: {
     const nextTerminalErrorMessage =
       input.reason === 'timeout' ? '子代理执行已超时,已被终止。' : '子代理已被取消。';
 
+    const childSession = sqliteGet<{ metadata_json: string }>(
+      'SELECT metadata_json FROM sessions WHERE id = ? AND user_id = ? LIMIT 1',
+      [input.childSessionId, input.userId],
+    );
+    const childMetadata = childSession ? parseSessionMetadataJson(childSession.metadata_json) : {};
     graph.tasks[input.taskId] = {
       ...taskEntry,
       status: nextTaskStatus,
@@ -458,8 +476,27 @@ export async function terminateChildSession(input: {
       completedAt: Date.now(),
       updatedAt: Date.now(),
     };
+    childMetadata[CHILD_SESSION_TERMINAL_REASON_KEY] = input.reason;
+    if (input.reason === 'timeout') {
+      if (input.timeoutSource) {
+        childMetadata[CHILD_SESSION_TIMEOUT_SOURCE_KEY] = input.timeoutSource;
+      }
+    } else {
+      delete childMetadata[CHILD_SESSION_TIMEOUT_SOURCE_KEY];
+    }
+    sqliteRun(
+      "UPDATE sessions SET state_status = 'idle', metadata_json = ?, updated_at = datetime('now') WHERE id = ? AND user_id = ?",
+      [JSON.stringify(childMetadata), input.childSessionId, input.userId],
+    );
     await taskManager.save(graph);
+    // 在锁内捕获并中止当前流，锁外等待它收尾。
+    const stopPromise = stopAnyInFlightStreamRequestForSession({
+      sessionId: input.childSessionId,
+      userId: input.userId,
+    });
     return {
+      childMetadata,
+      stopPromise,
       taskEntry,
       terminalErrorMessage: nextTerminalErrorMessage,
       taskUpdatedAt: graph.tasks[input.taskId]?.updatedAt ?? Date.now(),
@@ -468,36 +505,9 @@ export async function terminateChildSession(input: {
   if (!termination) {
     return { stopped: false, terminated: false };
   }
-  const { taskEntry, terminalErrorMessage } = termination;
+  const { childMetadata, taskEntry, terminalErrorMessage } = termination;
   const taskStatus = input.reason === 'timeout' ? 'failed' : 'cancelled';
-
-  sqliteRun(
-    "UPDATE sessions SET state_status = 'idle', updated_at = datetime('now') WHERE id = ? AND user_id = ?",
-    [input.childSessionId, input.userId],
-  );
-
-  const childSession = sqliteGet<{ metadata_json: string }>(
-    'SELECT metadata_json FROM sessions WHERE id = ? AND user_id = ? LIMIT 1',
-    [input.childSessionId, input.userId],
-  );
-  const childMetadata = childSession ? parseSessionMetadataJson(childSession.metadata_json) : {};
-  childMetadata[CHILD_SESSION_TERMINAL_REASON_KEY] = input.reason;
-  if (input.reason === 'timeout') {
-    if (input.timeoutSource) {
-      childMetadata[CHILD_SESSION_TIMEOUT_SOURCE_KEY] = input.timeoutSource;
-    }
-  } else {
-    delete childMetadata[CHILD_SESSION_TIMEOUT_SOURCE_KEY];
-  }
-  sqliteRun(
-    "UPDATE sessions SET metadata_json = ?, updated_at = datetime('now') WHERE id = ? AND user_id = ?",
-    [JSON.stringify(childMetadata), input.childSessionId, input.userId],
-  );
-
-  const stopped = await stopAnyInFlightStreamRequestForSession({
-    sessionId: input.childSessionId,
-    userId: input.userId,
-  });
+  const stopped = await termination.stopPromise;
 
   const assignedAgent =
     taskEntry.assignedAgent ??
@@ -525,10 +535,12 @@ export async function terminateChildSession(input: {
   });
 
   await settleChildTaskNotification({
-    agent: taskEntry.assignedAgent ?? 'task',
+    agent: assignedAgent,
     childSessionId: input.childSessionId,
+    childClientRequestId: readTaskChildRequestId(childMetadata),
     error: terminalErrorMessage,
     parentSessionId: input.graphSessionId,
+    sourceToolCallId: parentToolReference?.toolCallId,
     status: taskStatus,
     taskTitle: taskEntry.title ?? taskEntry.id,
     taskUpdatedAt: termination.taskUpdatedAt,

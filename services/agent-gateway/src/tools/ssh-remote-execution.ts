@@ -49,6 +49,8 @@ import {
   MAX_BASH_TIMEOUT_MS,
   bashToolDefinition,
   buildBenignExitHint,
+  buildEsmRequireHint,
+  buildPartialFailureHint,
   buildSuppressedStderrHint,
   deriveBashDescription,
   isBenignExitOne,
@@ -57,6 +59,7 @@ import {
 } from './bash-tools.js';
 import { MAX_OUTPUT_BYTES, MAX_OUTPUT_LINES } from './bash-output-truncator.js';
 import { editInputSchema } from './edit-tools.js';
+import { EDIT_ERROR_RECOVERY_SUFFIX } from './edit-error-hint.js';
 import {
   convertToLineEnding,
   detectLineEnding,
@@ -707,6 +710,10 @@ async function executeRemoteBash(
     kind: result.timedOut ? 'timeout' : 'exit',
     // 远端固定走 POSIX shell：PowerShell 下「退出码 1 不具未匹配语义」不适用。
     isPowerShell: false,
+    // 与本地 `runBashCommand` 同口径：退出码 2 的成因只能从 stderr 原文读出
+    // （正则语法错误 / 路径不可用 / 选项错误共用同一个退出码）。漏传会让提示
+    // 回落到中性文案——不说错，但也帮不上模型定位。
+    output: truncated.content,
   };
   const benignExit = isBenignExitOne(benignExitInput);
   const benignExitHint = benignExit ? buildBenignExitHint(benignExitInput) : null;
@@ -714,6 +721,12 @@ async function executeRemoteBash(
     metadataLines.push(benignExitHint);
   } else {
     // 形状与本地 `runBashCommand` 保持一致（函数内另有一道互斥兜底）。
+    // 退出码 2 的解释曾经整段缺失，于是同一条 `grep 'x('` 在本地能拿到成因、
+    // 在远端只得到一句「工具返回错误」——两侧分类口径当场分叉。
+    const partialFailureHint = buildPartialFailureHint(benignExitInput);
+    if (partialFailureHint) {
+      metadataLines.push(partialFailureHint);
+    }
     const suppressedStderrHint = buildSuppressedStderrHint({
       command: input.command,
       exitCode: result.exitCode,
@@ -722,6 +735,17 @@ async function executeRemoteBash(
     if (suppressedStderrHint) {
       metadataLines.push(suppressedStderrHint);
     }
+  }
+  // 与本地 `runBashCommand` 同口径：脚本跟着仓库走，远端的 `"type": "module"`
+  // 项目同样会把 `.js` 脚本当 ESM 执行。漏掉这一条，远端节点上的 ESM 失败
+  // 只会给模型一句「命令失败」，而本地同样失败却带改法——两侧分类当场分叉。
+  const esmRequireHint = buildEsmRequireHint({
+    output: truncated.content,
+    exitCode: result.exitCode,
+    kind: benignExitInput.kind,
+  });
+  if (esmRequireHint) {
+    metadataLines.push(esmRequireHint);
   }
   const commandNotFoundHint = buildRemoteCommandNotFoundHint({
     exitCode: result.exitCode,
@@ -1089,9 +1113,6 @@ async function executeRemoteWrite(
 
 // ─── edit / multi_edit ──────────────────────────────────────────────────────
 
-const REMOTE_EDIT_ERROR_SUFFIX =
-  'STOP: Read the file immediately to see its actual current state before retrying the edit. Your assumption about the file content was wrong.';
-
 interface RemoteLoadedFile {
   exists: boolean;
   content: string;
@@ -1137,7 +1158,7 @@ async function executeRemoteEdit(
   const remotePath = resolveRemotePath(context, input.filePath);
 
   if (input.oldString === input.newString) {
-    throw new Error('newString must be different from oldString. ' + REMOTE_EDIT_ERROR_SUFFIX);
+    throw new Error('newString must be different from oldString. ' + EDIT_ERROR_RECOVERY_SUFFIX);
   }
 
   await assertRemoteRegularFileIfExists(context, remotePath);
@@ -1185,7 +1206,7 @@ async function executeRemoteEdit(
     replacements = replaced.replacements;
   } catch (error) {
     throw new Error(
-      (error instanceof Error ? error.message : String(error)) + ' ' + REMOTE_EDIT_ERROR_SUFFIX,
+      (error instanceof Error ? error.message : String(error)) + ' ' + EDIT_ERROR_RECOVERY_SUFFIX,
     );
   }
 
@@ -1236,7 +1257,7 @@ async function executeRemoteMultiEdit(
   for (const edit of input.edits) {
     if (edit.oldString === edit.newString) {
       throw new Error(
-        `Edit #${appliedCount + 1}: newString must be different from oldString. ${REMOTE_EDIT_ERROR_SUFFIX}`,
+        `Edit #${appliedCount + 1}: newString must be different from oldString. ${EDIT_ERROR_RECOVERY_SUFFIX}`,
       );
     }
 
@@ -1253,7 +1274,7 @@ async function executeRemoteMultiEdit(
       ).content;
     } catch (error) {
       throw new Error(
-        `Edit #${appliedCount + 1}: ${error instanceof Error ? error.message : String(error)} ${REMOTE_EDIT_ERROR_SUFFIX}`,
+        `Edit #${appliedCount + 1}: ${error instanceof Error ? error.message : String(error)} ${EDIT_ERROR_RECOVERY_SUFFIX}`,
       );
     }
     appliedCount += 1;

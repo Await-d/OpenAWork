@@ -43,6 +43,17 @@ describe('PTC 触发引导 · 工具描述守卫', () => {
     expect(description).toContain('No files found');
   });
 
+  it('run_code 描述写明子调用失败会抛错（避免模型把编排当成不会中断）', () => {
+    const description = codeRunToolDefinition.description ?? '';
+
+    // 失败语义必须显式写出：子调用 `isError` 会抛错并中断整段脚本，
+    // 已完成的子调用结果不会回到上下文。漏掉这段，模型会在信息收集阶段
+    // 被一个 `wc` / `grep` 的非零退出打断整段编排（2026-12-02 排障现场）。
+    expect(description).toContain('抛错');
+    expect(description).toContain('中断');
+    expect(description).toContain('try/catch');
+  });
+
   it('batch 描述把「结果要处理」的场景分流给 run_code', () => {
     const description = batchToolDefinition.description ?? '';
 

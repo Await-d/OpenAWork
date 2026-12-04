@@ -206,18 +206,20 @@ describe('formatSubagentNoticeText（纯函数）', () => {
     ).toBe(['<subagent sessionID="sess-child" state="cancelled">', 'x', '</subagent>'].join('\n'));
   });
 
-  it('超长正文截断并保留去子会话读全文的指引', () => {
+  it('超长正文**完整保留**（不截断，父代理不能只收到一半）', () => {
+    const body = '长'.repeat(5_000);
     const rendered = delivery.formatSubagentNoticeText({
       childSessionId: 'sess-child',
       state: 'done',
-      text: '长'.repeat(5_000),
+      text: body,
     });
 
-    expect(rendered).toContain('[子代理完成通知过长，已截断');
-    expect(rendered).toContain('sessionID: sess-child');
+    expect(rendered).toContain(body);
+    expect(rendered).not.toContain('[子代理完成通知过长，已截断');
+    expect(rendered).toContain('<subagent sessionID="sess-child" state="completed">');
     expect(rendered).toContain('</subagent>');
-    // 截断后的正文远小于原文（4_000 上限 + 标签 / 提示开销）。
-    expect(rendered.length).toBeLessThan(5_000);
+    // 5k 正文原样保留（标签与换行开销另计）。
+    expect(rendered.length).toBeGreaterThan(5_000);
   });
 });
 

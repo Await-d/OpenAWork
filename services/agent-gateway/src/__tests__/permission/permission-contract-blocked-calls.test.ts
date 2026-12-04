@@ -89,10 +89,23 @@ describe('isPermissionSafeSiblingTool', () => {
       'webfetch',
       'websearch',
       'look_at',
-      'lsp',
+      // 这里原先是裸 `'lsp'` —— 它从来不是真实工具名（`TOOL_WHITELIST` 里只有
+      // `lsp_diagnostics` / `lsp_touch` 等具体工具，`normalizeToolNameAlias` 也不产出
+      // 这个名字），断言一个死条目等于在测「一个永远不会被调用的名字」。
+      // 清单已收口到 `SIDE_EFFECT_FREE_TOOL_NAMES`，改用真实名字。
+      'lsp_diagnostics',
+      'lsp_goto_definition',
+      // 收口后覆盖范围变大：只读的会话 / 任务 / 索引查询同样可以继续执行。
+      'session_read',
+      'codegraph_search',
     ]) {
       expect(sandbox.isPermissionSafeSiblingTool(tool)).toBe(true);
     }
+  });
+
+  it('does not keep a bare "lsp" entry alive', () => {
+    // 死条目的回归守卫：它不会命中任何真实调用，只会让清单看起来「已覆盖 LSP」。
+    expect(sandbox.isPermissionSafeSiblingTool('lsp')).toBe(false);
   });
 
   it('holds back state-mutating tools so tool_use order is preserved', () => {

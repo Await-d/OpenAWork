@@ -2,6 +2,8 @@ import { AgentTaskManagerImpl } from '@openAwork/agent-core';
 import { withTaskGraphMutex } from './task-graph-mutex.js';
 import type { SubagentNoticeState } from '@openAwork/shared';
 import { sqliteGet } from '../infra/db.js';
+import { parseSessionMetadataJson } from '../session/session-workspace-metadata.js';
+import { readTaskChildRequestId } from '../tools/sandbox/child-session.js';
 import { resolveTaskGraphProjectRoot } from './task-graph-root.js';
 import {
   completeBackground,
@@ -96,7 +98,7 @@ export async function recoverPendingTaskDeliveries(): Promise<TaskJobRecoverySum
     try {
       if (job.status === 'running') {
         const interruptedError = '子代理执行被网关重启中断。';
-        if (parent) {
+        if (parent?.user_id === child.user_id) {
           // 与派发 / 结算互斥：整份图覆写会覆盖并发的 task 新增。
           await withTaskGraphMutex(job.recovery.parentSessionId, async () => {
             const manager = new AgentTaskManagerImpl();
@@ -104,6 +106,17 @@ export async function recoverPendingTaskDeliveries(): Promise<TaskJobRecoverySum
               resolveTaskGraphProjectRoot(job.recovery.parentSessionId),
               job.recovery.parentSessionId,
             );
+            const current = sqliteGet<{ metadata_json: string }>(
+              'SELECT metadata_json FROM sessions WHERE id = ? AND user_id = ? LIMIT 1',
+              [job.recovery.childSessionId, child.user_id],
+            );
+            if (
+              !current ||
+              readTaskChildRequestId(parseSessionMetadataJson(current.metadata_json)) !==
+                job.recovery.childClientRequestId
+            ) {
+              return;
+            }
             const task = Object.values(graph.tasks).find(
               (entry) => entry.sessionId === job.recovery.childSessionId,
             );
@@ -130,8 +143,14 @@ export async function recoverPendingTaskDeliveries(): Promise<TaskJobRecoverySum
         notificationId: job.notificationId,
         parentSessionId: job.recovery.parentSessionId,
         ...(job.status === 'cancelled' ? { resume: false } : {}),
+        sourceToolCallId: job.recovery.sourceToolCallId,
         state: mapStatusToNoticeState(job.status),
-        text: job.error?.trim() || job.output?.trim() || RECOVERY_NOTICE_FALLBACK,
+        text:
+          job.error?.trim() ||
+          job.output?.trim() ||
+          (job.recovery.childClientRequestId && job.status === 'completed'
+            ? '子代理执行已结束。'
+            : RECOVERY_NOTICE_FALLBACK),
         userId: child.user_id,
       });
 

@@ -93,23 +93,25 @@ import { scheduleManageToolDefinition } from '../cron/schedule-admin-tools.js';
 import { agentManageToolDefinition } from '../agent/agent-admin-tools.js';
 import { teamWorkspaceManageToolDefinition } from '../team/team-workspace-admin-tools.js';
 import type { EffectiveSkill } from '../skill/skill-selection.js';
+import { getVisibleToolName } from './tool-visible-names.js';
 
 // Claude Code 兼容呈报名：`Agent` 的 canonical 收敛为 `subagent` 后由
 // `claude-code/claude-code-tool-surface-profiles.ts` 的 `Agent: 'subagent'`
-// 映射承担（配合输入适配层的白名单校验），此处不再登记
-// `call_omo_agent: 'Agent'`——该工具入口已从模型可见面移除（261102 T-22）。
-const CLAUDE_FIRST_VISIBLE_NAME_OVERRIDES = {
-  skill: 'Skill',
-  question: 'AskUserQuestion',
-} as const;
-
-export function getVisibleToolName(toolName: string): string {
-  return (
-    CLAUDE_FIRST_VISIBLE_NAME_OVERRIDES[
-      toolName as keyof typeof CLAUDE_FIRST_VISIBLE_NAME_OVERRIDES
-    ] ?? toolName
-  );
-}
+// 映射承担（配合输入适配层的白名单校验），此处不再登记 `call_omo_agent: 'Agent'`
+// ——该工具入口已从模型可见面移除（261102 T-22）。
+/**
+ * 规范名 ↔ 模型可见名的映射在 `./tool-visible-names.js`（单一来源）。
+ *
+ * 这里只做 re-export：既有消费方（工具面构建、白名单校验、`run_code` 的禁止清单）
+ * 都从这里取，但**表本身不能在这里维护** —— `code-tools.ts` 也要用它，而
+ * `tool-definitions.ts` 反过来 import 了 `codeRunToolDefinition`，两边各写一份会
+ * 立刻形成循环依赖。
+ *
+ * 注意用 `import` + `export` 两行而不是 `export ... from`：本文件内部
+ * （`setReservedNames` / `buildGatewayToolDefinitions`）也要调用它，而
+ * `export ... from` **不会**在当前作用域创建绑定。
+ */
+export { getVisibleToolName };
 
 type GatewayToolLike = {
   name: string;

@@ -16,18 +16,22 @@ describe('buildTaskToolTerminalMessage', () => {
     );
   });
 
-  it('结果超长时截断并保留去子会话读全文的指引', () => {
+  it('结果超长时**完整保留**（不做 head-keep 截断，父代理不能只收到一半）', () => {
+    const body = 'x'.repeat(25_000);
     const message = buildTaskToolTerminalMessage({
       agent: 'explore',
-      resultText: 'x'.repeat(25_000),
+      resultText: body,
       sessionId: 'sess-child',
       status: 'done',
     });
 
-    expect(message).toContain('[子代理结果过长，已截断');
-    expect(message).toContain('sessionID: sess-child');
-    // 20_000 上限 + task_id 头部 / 标签 / 提示开销。
-    expect(message.length).toBeLessThan(21_000);
+    // 正文逐字完整：父代理拿到的必须是子代理的完整结论。
+    expect(message).toContain(body);
+    expect(message).not.toContain('[子代理结果过长，已截断');
+    expect(message).toContain('<subagent sessionID="sess-child" state="completed">');
+    expect(message).toContain('</subagent>');
+    // 25k 正文 + task_id 头部 / 标签，全部保留。
+    expect(message.length).toBeGreaterThan(25_000);
   });
 
   it('失败回退为「任务失败。」（state=error），取消回退为「任务已取消。」', () => {

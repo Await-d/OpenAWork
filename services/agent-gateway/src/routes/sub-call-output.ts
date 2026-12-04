@@ -46,7 +46,7 @@ import type { FastifyInstance } from 'fastify';
 import type { JwtPayload } from '../infra/auth.js';
 import { requireAuth } from '../infra/auth.js';
 import { getSessionOwnerUserId } from '../tools/sandbox/session-context.js';
-import { readSubCallOutput } from '../tools/sandbox/sub-call-output-spill.js';
+import { readCodeRunResult, readSubCallOutput } from '../tools/sandbox/sub-call-output-spill.js';
 
 /**
  * 对外错误文案。
@@ -56,6 +56,36 @@ import { readSubCallOutput } from '../tools/sandbox/sub-call-output-spill.js';
  */
 const SUB_CALL_OUTPUT_NOT_FOUND = '目标子调用结果不存在。';
 const SUB_CALL_OUTPUT_INDEX_INVALID = '子调用序号必须是非负整数。';
+/**
+ * `run_code` 结论全文缺失时的文案。
+ *
+ * 与子调用全文分开写（而不是复用上面那条）：两者是**不同的对象**，混成一句会让
+ * 排查时分不清「子调用 3 没有全文」与「结论没有全文」。它们都不是泄漏面 ——
+ * 归属判定先于读取，只有会话所有者能走到这一步。
+ */
+const SUB_CALL_RESULT_NOT_FOUND = '目标结论全文不存在。';
+
+/**
+ * 批量读取的条数上限。
+ *
+ * 前端「加载可见项全文」一次最多拉当前分页的 40 条（`DEFAULT_VISIBLE_CALLS`），
+ * 留到 50 是给「显示全部」后的下一批留余量。上限存在是为了让一次请求的磁盘 IO
+ * 与响应体积可预测 —— 不设上限时，一个 200 条子调用的会话可以被单次请求拖成
+ * 几百次 `readFileSync` 同步读。
+ */
+const MAX_BATCH_INDEXES = 50;
+
+const SUB_CALL_OUTPUT_BATCH_TOO_LARGE = `一次最多批量读取 ${MAX_BATCH_INDEXES} 条子调用全文。`;
+
+/**
+ * 批量响应的总字节预算（2 MiB）。
+ *
+ * 全文落盘**没有单条上限**（一条 `bash` 的完整输出可以是几十 MB），因此批量接口
+ * 必须自己设总预算：否则「加载 40 条全文」会把几十 MB 塞进一次 HTTP 响应，主线程
+ * 与标签页内存一起被打满。超预算时**停止继续读**并置 `budgetExhausted`，由前端
+ * 提示改用逐条加载 —— 静默截断单条正文会让用户以为那条输出本来就这么短。
+ */
+const BATCH_TOTAL_BUDGET_BYTES = 2 * 1024 * 1024;
 
 /**
  * 解析路径里的序号。
@@ -116,6 +146,117 @@ export async function subCallOutputRoutes(app: FastifyInstance): Promise<void> {
       const record = readSubCallOutput({ index, sessionId, toolCallId });
       if (record === null) {
         return reply.status(404).send({ error: SUB_CALL_OUTPUT_NOT_FOUND });
+      }
+
+      return reply.send({ kind: record.kind, text: serializeRecordText(record) });
+    },
+  );
+
+  /**
+   * 批量读取：`?indexes=0,1,2`。
+   *
+   * 存在的唯一理由是「一次点开详情就看到全部可见子调用的全文」—— 逐条点 40 次
+   * 是当前卡片最劝退的交互。它**不改变**单条路径的任何语义：归属判定、404 折叠、
+   * 可丢弃语义全部沿用。
+   *
+   * 缺全文的序号返回 `{ index, missing: true }` 而不是省略该项：省略会让前端无法
+   * 区分「这条没有全文」与「请求里根本没要它」，前者要显示「已过保留期」，后者
+   * 应该什么都不做。
+   */
+  app.get<{
+    Params: { sessionId: string; toolCallId: string };
+    Querystring: { indexes?: string };
+  }>(
+    '/sessions/:sessionId/sub-call-outputs/:toolCallId',
+    { preHandler: requireAuth },
+    async (request, reply) => {
+      const user = request.user as JwtPayload;
+      const { sessionId, toolCallId } = request.params;
+      const rawIndexes = request.query.indexes;
+
+      if (typeof rawIndexes !== 'string' || rawIndexes.trim().length === 0) {
+        return reply.status(400).send({ error: SUB_CALL_OUTPUT_INDEX_INVALID });
+      }
+
+      // 逐个校验后去重再排序：前端可能把「当前筛选结果」的下标直接拼上来，
+      // 重复项不致命但会让响应白多一条；排序让 `budgetExhausted` 的截断位置
+      // 稳定在「序号较大」的一侧，前端提示「后面的没加载」才符合直觉。
+      const indexes: number[] = [];
+      const seen = new Set<number>();
+      for (const part of rawIndexes.split(',')) {
+        const parsed = parseSubCallIndex(part.trim());
+        if (parsed === null) {
+          return reply.status(400).send({ error: SUB_CALL_OUTPUT_INDEX_INVALID });
+        }
+        if (seen.has(parsed)) continue;
+        seen.add(parsed);
+        indexes.push(parsed);
+      }
+      if (indexes.length > MAX_BATCH_INDEXES) {
+        return reply.status(400).send({ error: SUB_CALL_OUTPUT_BATCH_TOO_LARGE });
+      }
+      indexes.sort((left, right) => left - right);
+
+      // 归属判定先于读取（同单条路径：不给未授权请求留可测量的时间侧信道）。
+      const ownerUserId = getSessionOwnerUserId(sessionId);
+      if (ownerUserId === null || ownerUserId !== user.sub) {
+        return reply.status(404).send({ error: SUB_CALL_OUTPUT_NOT_FOUND });
+      }
+
+      const records: Array<
+        { index: number; kind: 'string' | 'json'; text: string } | { index: number; missing: true }
+      > = [];
+      let usedBytes = 0;
+      let budgetExhausted = false;
+
+      for (const index of indexes) {
+        const record = readSubCallOutput({ index, sessionId, toolCallId });
+        if (record === null) {
+          records.push({ index, missing: true });
+          continue;
+        }
+        const text = serializeRecordText(record);
+        // 预算判断放在 push **之前**：把一条已经读出来的超大正文塞进响应，等于让
+        // 「预算」只约束后面那几条，最大的那条照样打满内存。
+        if (usedBytes + Buffer.byteLength(text, 'utf8') > BATCH_TOTAL_BUDGET_BYTES) {
+          budgetExhausted = true;
+          break;
+        }
+        usedBytes += Buffer.byteLength(text, 'utf8');
+        records.push({ index, kind: record.kind, text });
+      }
+
+      return reply.send({ records, budgetExhausted });
+    },
+  );
+
+  /**
+   * `run_code` **结论**全文：`/sessions/:sessionId/sub-call-results/:toolCallId`。
+   *
+   * 只有结论被 `CODE_RUN_RESULT_MAX_CHARS`（20 000 字符）截断时才有落盘 —— 未截断
+   * 时结论原样在 `tool_result.result` 里，前端不需要第二条通道。因此 404 在这里
+   * 的含义是「这条调用没有完整结论可看」，属于正常状态，不是错误。
+   *
+   * **为什么用独立路径而不是 `sub-call-outputs/:toolCallId/result`**：后者会与
+   * `:index` 参数段共处同一前缀，能否正确命中取决于 Fastify 路由树的静态段优先级
+   * —— 那是实现细节，不该成为对外契约的一部分。独立前缀让两条路径互不干扰。
+   */
+  app.get<{ Params: { sessionId: string; toolCallId: string } }>(
+    '/sessions/:sessionId/sub-call-results/:toolCallId',
+    { preHandler: requireAuth },
+    async (request, reply) => {
+      const user = request.user as JwtPayload;
+      const { sessionId, toolCallId } = request.params;
+
+      // 归属判定先于读取（与上面两条同口径）。
+      const ownerUserId = getSessionOwnerUserId(sessionId);
+      if (ownerUserId === null || ownerUserId !== user.sub) {
+        return reply.status(404).send({ error: SUB_CALL_RESULT_NOT_FOUND });
+      }
+
+      const record = readCodeRunResult({ sessionId, toolCallId });
+      if (record === null) {
+        return reply.status(404).send({ error: SUB_CALL_RESULT_NOT_FOUND });
       }
 
       return reply.send({ kind: record.kind, text: serializeRecordText(record) });

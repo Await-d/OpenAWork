@@ -1298,9 +1298,14 @@ describe('tool-sandbox 会话权限阶梯（permissionMode / yoloMode）', () =>
     expect(permissionInsertCalls()).toHaveLength(0);
   });
 
-  it('已注册但未映射类别的工具不会被静默放行：必须进入审批且类别回退为 custom', async () => {
+  it('已注册但未映射类别的工具不会被静默放行：必须进入审批且类别回退为 unclassified', async () => {
     // fail-closed 的核心语义：已注册（白名单放行）但未登记权限类别的工具必须进入
-    // 审批链路，类别回退为 custom，绝不允许静默执行。
+    // 审批链路，类别回退为 `unclassified`，绝不允许静默执行。
+    //
+    // 兜底类别是 `unclassified` 而不是 `custom`：`custom` 是**已登记**的「其他类工具」，
+    // 用户可以对它整体 allow；两者共用一个名字时，今天为某个 custom 工具加的 allow
+    // 会在明天把新工具一起放行。`unclassified` 刻意不写进 `PERMISSION_CATEGORIES`，
+    // 因此无法被批量授权（见 `resolvePermissionCategory` 的注释）。
     mocks.metadataJson = JSON.stringify({ workingDirectory: TEST_WORKSPACE });
     const futureToolExecute = vi.fn(async () => ({ output: 'must-not-run', isError: false }));
 
@@ -1327,7 +1332,7 @@ describe('tool-sandbox 会话权限阶梯（permissionMode / yoloMode）', () =>
     expect(result.isError).toBe(true);
     expect(String(result.output)).toContain('requires approval');
     expect(result.pendingPermissionRequestId).toBeDefined();
-    expect(permissionInsertParams()?.[2]).toBe('custom');
+    expect(permissionInsertParams()?.[2]).toBe('unclassified');
     expect(futureToolExecute).not.toHaveBeenCalled();
   });
 });

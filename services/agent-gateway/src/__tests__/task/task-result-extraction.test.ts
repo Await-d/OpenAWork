@@ -86,6 +86,17 @@ describe('extractLatestChildSessionSummary', () => {
     expect(extractLatestChildSessionSummary(messages)).toBe('窗口内的总结。');
   });
 
+  it('本轮最后一条 assistant 没有正文时不回退到过程说明或历史结论', () => {
+    expect(
+      extractLatestChildSessionSummary([
+        assistantMessage('old', '上轮结论。'),
+        userMessage('u-2', '继续任务'),
+        assistantMessage('a-2', '本轮过程说明。'),
+        assistantMessage('a-3', ''),
+      ]),
+    ).toBe('');
+  });
+
   it('没有可用文本时返回空字符串', () => {
     expect(extractLatestChildSessionSummary([userMessage('u-1', '只有用户消息')])).toBe('');
     expect(extractLatestChildSessionSummary([assistantMessage('a-1', '')])).toBe('');

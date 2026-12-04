@@ -76,6 +76,12 @@ vi.mock('../../tools/sandbox/whitelist.js', async () => {
         pattern: '*',
         action: cat.defaultAction,
       })),
+      // 兜底类别必须显式 ask，且必须与 `whitelist.ts` 的 `DEFAULT_PERMISSION_RULES`
+      // **逐条对应**（last-match-wins，位置也在最后）。`unclassified` 刻意不在
+      // `PERMISSION_CATEGORIES` 里，所以上面那段 filter 不会替它生成规则 —— 漏了这一条，
+      // 未登记的工具会直接命中首条通配符 `allow`，也就是本文件最后一条用例
+      // （`unknown_tool` 期望 pending）要防的「静默免审批」。
+      { permission: 'unclassified', pattern: '*', action: 'ask' },
     ],
   };
 });

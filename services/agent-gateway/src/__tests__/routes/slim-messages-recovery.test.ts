@@ -398,3 +398,166 @@ describe('slimMessagesForRecovery — modified_files_summary 剥离全文', () =
     expect(() => slimMessagesForRecovery([malformed])).not.toThrow();
   });
 });
+
+/**
+ * `run_code`（PTC）的结构保留。
+ *
+ * 这类输出的体量来自「短叶子很多」：一次正常调用有几十上百条子调用，每条只有
+ * 300 字符 preview（网关 `CODE_RUN_CALL_PREVIEW_CHARS`）。它既不在 batch / bash /
+ * 整文件快照的白名单里，也不满足 `applyOutputByteLimit` 的叶子计数判据（> 512），
+ * 于是修复前必然落进通用分支的 4000 字符整体上限，被折叠成截断 JSON 字符串 ——
+ * 前端只能靠 `output-parse.ts` 的括号栈修复救回前几条，卡片上显示「输出在落库时
+ * 被体积上限截断」。而 batch 同样体量下结构完好，PTC 不该比它更差。
+ */
+describe('slimMessagesForRecovery — run_code（PTC）结构保留', () => {
+  function runCodeMessage(output: unknown): Message {
+    return {
+      id: 'tool-msg-run-code',
+      role: 'tool',
+      createdAt: 1,
+      content: [
+        {
+          type: 'tool_result',
+          toolCallId: 'call-run-code',
+          toolName: 'run_code',
+          output,
+          isError: false,
+        },
+      ],
+    } as Message;
+  }
+
+  /** 一条与网关 `CodeRunCallRecord` 同形的子调用记录（preview 取满 300 字符）。 */
+  function runCodeCall(index: number) {
+    return {
+      tool: 'read',
+      identity: `read#${index}`,
+      status: 'completed',
+      isError: false,
+      preview: 'p'.repeat(300),
+      durationMs: 12,
+    };
+  }
+
+  function runCodeOutput(callCount: number, logCount = 0) {
+    return {
+      ok: true,
+      result: { total: callCount },
+      logs: Array.from({ length: logCount }, (_, index) => `log line ${index}`),
+      logsTruncated: 0,
+      calls: Array.from({ length: callCount }, (_, index) => runCodeCall(index)),
+      callsTruncated: 0,
+      totalCalls: callCount,
+      degradedCalls: 0,
+    };
+  }
+
+  function readOutput(message: Message): unknown {
+    return (message.content[0] as { output: unknown }).output;
+  }
+
+  it('200 条子调用时保持对象结构，并把被裁掉的条数累加进 callsTruncated', () => {
+    const [slimMsg] = slimMessagesForRecovery([runCodeMessage(runCodeOutput(200))]);
+    const slimmed = readOutput(slimMsg!) as Record<string, unknown>;
+
+    // 关键：不是被折叠成截断 JSON 字符串。
+    expect(typeof slimmed).toBe('object');
+    expect(Array.isArray(slimmed['calls'])).toBe(true);
+
+    const calls = slimmed['calls'] as unknown[];
+    expect(calls.length).toBeGreaterThan(0);
+    expect(calls.length).toBeLessThan(200);
+    // 头部仍报真实总数：前端据此显示「共 200 次」，不会退化成「共 N 次」。
+    expect(slimmed['totalCalls']).toBe(200);
+    // 被裁掉的条数必须计入 callsTruncated，不能静默丢失。
+    expect(slimmed['callsTruncated']).toBe(200 - calls.length);
+    // 其余结构字段原样保留，view-model 才能继续走「结论 + 子调用」的正常路径。
+    expect(slimmed['ok']).toBe(true);
+    expect(slimmed['result']).toEqual({ total: 200 });
+  });
+
+  it('保留结构的同时仍受 64KB 字节上限约束', () => {
+    const [slimMsg] = slimMessagesForRecovery([runCodeMessage(runCodeOutput(200, 200))]);
+    const serialized = JSON.stringify(readOutput(slimMsg!));
+    expect(Buffer.byteLength(serialized, 'utf8')).toBeLessThanOrEqual(OUTPUT_HARD_CAP_BYTES);
+  });
+
+  it('小体量 run_code 输出原样保留（不裁子调用，也不加截断标记）', () => {
+    const [slimMsg] = slimMessagesForRecovery([runCodeMessage(runCodeOutput(3))]);
+    const slimmed = readOutput(slimMsg!) as Record<string, unknown>;
+
+    expect((slimmed['calls'] as unknown[]).length).toBe(3);
+    expect(slimmed['callsTruncated']).toBe(0);
+    expect(JSON.stringify(slimmed)).not.toContain('truncated');
+  });
+
+  it('不误伤：只有 calls 而没有 ok / totalCalls 的对象仍走通用折叠', () => {
+    // 插件工具可能自带 `calls` 键；判据要求三字段同时成立，这类对象不该被
+    // 当成 PTC 套上 64KB 结构化预算。
+    const generic = {
+      calls: Array.from({ length: 200 }, (_, index) => ({
+        index,
+        preview: 'x'.repeat(200),
+      })),
+    };
+    const [slimMsg] = slimMessagesForRecovery([toolResultMessage(generic)]);
+    expect(typeof readOutput(slimMsg!)).toBe('string');
+  });
+
+  /**
+   * 结论的预算必须由 `CODE_RUN_RESULT_MAX_CHARS`（20000）说了算。
+   *
+   * `slimObjectFields` 对**所有**超过 `SLIM_STRING_MAX`（8000）的字符串叶子一律裁，
+   * 而 `result` 在落库前已被 `clipResult` 按 20000 裁过。出口再按 8000 压一次，
+   * 前端就只能看到 8000，而库里明明有 20000 —— 白丢一半可展示内容。
+   */
+  it('未被标记截断的长结论不按 8000 通用预算二次裁剪', () => {
+    const long = 'y'.repeat(15_000);
+    const [slimMsg] = slimMessagesForRecovery([
+      runCodeMessage({ ...runCodeOutput(1), result: long }),
+    ]);
+    const slimmed = readOutput(slimMsg!) as Record<string, unknown>;
+
+    // 15000 在 8000 与 20000 之间：按通用预算会被砍到 8000，按结论预算原样保留。
+    expect(slimmed['result']).toBe(long);
+    expect(slimmed['resultRecovered']).toBeUndefined();
+  });
+
+  it('被截断的结论在出口补闭合成功时标记 resultRecovered，且不丢切点之前的字段', () => {
+    const full = JSON.stringify({
+      rows: Array.from({ length: 800 }, (_unused, index) => ({ id: index, name: `row-${index}` })),
+    });
+    const cut = full.slice(0, 15_000);
+    const [slimMsg] = slimMessagesForRecovery([
+      runCodeMessage({ ...runCodeOutput(1), result: cut, resultTruncated: full.length }),
+    ]);
+    const slimmed = readOutput(slimMsg!) as Record<string, unknown>;
+
+    // 修复成合法容器（前端可直接铺键值树），而不是一坨断串。
+    expect(typeof slimmed['result']).toBe('object');
+    expect(slimmed['resultRecovered']).toBe(true);
+    // 8000 字符大约只装得下 285 条；15000 字符能装 500+ 条。用条数锁住「没被压到 8000」。
+    const rows = (slimmed['result'] as { rows: unknown[] }).rows;
+    expect(rows.length).toBeGreaterThan(450);
+  });
+
+  it('被截断但修不回来的结论原样传给前端（由前端做纯文本兜底）', () => {
+    const broken = `not a json container ${'z'.repeat(15_000)}`;
+    const [slimMsg] = slimMessagesForRecovery([
+      runCodeMessage({ ...runCodeOutput(1), result: broken, resultTruncated: 20_000 }),
+    ]);
+    const slimmed = readOutput(slimMsg!) as Record<string, unknown>;
+
+    expect(slimmed['result']).toBe(broken);
+    expect(slimmed['resultRecovered']).toBeUndefined();
+  });
+
+  it('结论是对象时原样保留（修复只针对断串，不改动正常结构）', () => {
+    const result = { total: 3, items: [{ a: 1 }, { b: 2 }] };
+    const [slimMsg] = slimMessagesForRecovery([runCodeMessage({ ...runCodeOutput(1), result })]);
+    const slimmed = readOutput(slimMsg!) as Record<string, unknown>;
+
+    expect(slimmed['result']).toEqual(result);
+    expect(slimmed['resultRecovered']).toBeUndefined();
+  });
+});

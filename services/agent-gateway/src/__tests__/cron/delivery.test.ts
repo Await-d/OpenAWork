@@ -6,6 +6,7 @@
 import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import type * as dbModule from '../../infra/db.js';
 import type * as deliveryModule from '../../cron/delivery.js';
+import type * as adapterModule from '../../message/message-v2-adapter.js';
 import type { CronJobRecord } from '../../cron/types.js';
 
 process.env['DATABASE_URL'] = ':memory:';
@@ -46,12 +47,14 @@ function cronJob(overrides: Partial<CronJobRecord> = {}): CronJobRecord {
 describe('cron delivery', () => {
   let db: typeof dbModule;
   let delivery: typeof deliveryModule;
+  let adapter: typeof adapterModule;
 
   beforeAll(async () => {
     db = await import('../../infra/db.js');
     await db.connectDb();
     await db.migrate();
     delivery = await import('../../cron/delivery.js');
+    adapter = await import('../../message/message-v2-adapter.js');
   });
 
   beforeEach(() => {
@@ -109,6 +112,36 @@ describe('cron delivery', () => {
     // description 再放任务名会显示成「每日新闻 已完成 · 每日新闻」。
     expect(metadata['agent']).toBe('每日新闻');
     expect(message.description).toBe('定时任务');
+  });
+
+  it('session 模式：超长正文**完整保留**（不截断，模型不能只收到一半）', () => {
+    insertSession('long-session');
+    const job = cronJob({ delivery_mode: 'session', delivery_target: 'long-session' });
+    // 5k 字符远超历史 2,000 字符 head-keep 上限。
+    const body = '长'.repeat(5_000);
+
+    delivery.deliverCronResult(job, {
+      executionSessionId: 'exec-session',
+      executionStartedAt: 1_700_000_000_500,
+      resultText: body,
+      succeeded: true,
+    });
+
+    const notice = adapter
+      .listSessionMessagesV2({ sessionId: 'long-session', userId: USER_ID })
+      .find((message) => message.role === 'synthetic');
+    expect(notice).toBeDefined();
+
+    const text = (notice?.content ?? [])
+      .filter((part) => part.type === 'text')
+      .map((part) => part.text)
+      .join('\n');
+
+    // 正文逐字完整：切片会让模型只看到结论前半截，而它往往不会再去执行会话读全文。
+    expect(text).toContain(body);
+    expect(text).not.toContain('内容过长已截断');
+    expect(text).toContain('<cron sessionID="exec-session"');
+    expect(text.endsWith('</cron>')).toBe(true);
   });
 
   it('session 模式：未指定 delivery_target 时回落到 job.session_id', () => {

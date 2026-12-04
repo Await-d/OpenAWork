@@ -162,11 +162,14 @@ describe('工具结果正常模型投影', () => {
     expect(tool.state.attachments[0]?.url).toBe(oversizedUrl);
   });
 
-  it('错误结果同样完整投影并保留错误状态', () => {
+  it('超长错误结果使用有界预览、保留回读提示与错误状态', () => {
     const output = '失败信息'.repeat(50_000);
     const projected = toModelMessages([fixture('batch', output, 'error')]);
     const result = projected.find((entry) => entry.role === 'tool');
-    expect(result?.content).toBe(output);
+    expect(result?.content).not.toBe(output);
+    expect(Buffer.byteLength(result?.content ?? '', 'utf8')).toBeLessThanOrEqual(50 * 1024 + 512);
+    expect(result?.content).toContain('[输出已截断');
+    expect(result?.content).toContain('read_tool_output');
     expect(result?.isError).toBe(true);
   });
   it('小结果保持逐字不变', () => {

@@ -36,7 +36,6 @@ import {
   cancelBackgroundTaskEntry,
   formatBackgroundOutputMessages,
   formatValidationIssues,
-  getChildSessionSummary,
   reconcileResumedTaskChildSession,
   waitForTaskTerminalState,
 } from '../task-background.js';
@@ -215,15 +214,13 @@ export async function handleBackgroundOutputTool(
     }
   }
 
-  const childMessages = listSessionMessages({
-    sessionId: childSessionId,
-    userId,
-  });
-  // 默认只回摘要（对齐参考库 `SubagentCompletion.text` 口径：子代理最后
-  // 一条最终 assistant 文本），不再把整个子会话文本 + 工具输出拼进父会话
-  // 工具结果。需要逐条消息时显式传 full_session: true。
-  const childSummary = getChildSessionSummary(childSessionId, userId) || task.result || '';
-  const latestChildMessage = extractLatestDelegatedSessionMessage(childMessages);
+  const childSummary = task.result ?? '';
+  const latestChildMessage =
+    parsed.data.full_session && task.status !== 'completed'
+      ? extractLatestDelegatedSessionMessage(
+          listSessionMessages({ sessionId: childSessionId, userId }),
+        )
+      : undefined;
   const taskMessage =
     task.status === 'completed'
       ? buildBackgroundTaskResultMessage({

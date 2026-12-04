@@ -1,31 +1,12 @@
-/**
- * Bash Output Truncator — port of opencode's `tool/truncate.ts`.
- *
- * When bash command output exceeds line/byte limits, truncates the output and
- * writes the full content to a tool-output directory so that follow-up `read` /
- * `grep` calls can still inspect it. This mirrors opencode's `Truncate.write()`
- * + `Truncate.output()` contract while matching opencode's UTF-8 boundary-safe
- * `tail` algorithm in `bash.ts`.
- *
- * Behaviour highlights kept aligned with opencode:
- *   - `MAX_OUTPUT_LINES = 2000`, `MAX_OUTPUT_BYTES = 50 * 1024`
- *   - When exceeding either bound, the saved file path is referenced in the
- *     truncation hint so the model can read it back.
- *   - `direction: 'head' | 'tail'` selects which end of the output to keep.
- *   - The single-line-too-long edge case is handled by walking back to the
- *     nearest UTF-8 codepoint boundary.
- *
- * Directory selection:
- *   In restricted mode we only write under configured workspace roots so the
- *   returned `outputPath` remains reachable by `Read` / `Grep`. In
- *   unrestricted mode we still prefer workspace storage first, then fall back
- *   to `{OPENAWORK_DATA_DIR}/tool-output`, then
- *   `os.tmpdir()/openAwork/tool-output`.
- */
+/** Bash preview and best-effort full-output storage. Restricted mode uses only workspace roots. */
 
+import { randomUUID } from 'node:crypto';
 import { promises as fsp } from 'node:fs';
+import type { FileHandle } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
+import { logGatewayWarn } from '../infra/gateway-logger.js';
 import { WORKSPACE_ACCESS_RESTRICTED, WORKSPACE_ROOT, WORKSPACE_ROOTS } from '../infra/db.js';
 import { resolveGatewayDataDir } from '../infra/storage-paths.js';
 
@@ -129,101 +110,160 @@ export function resetTruncationDirCacheForTests(): void {
   cachedWritableDir = undefined;
 }
 
-async function writeFullOutput(text: string): Promise<string> {
-  const dir = await resolveWritableTruncationDir();
-  const ts = Date.now();
-  const rand = Math.random().toString(36).slice(2, 8);
-  const file = path.join(dir, `bash_${ts}_${rand}.txt`);
-  await fsp.writeFile(file, text, 'utf-8');
-  return file;
+const HALF_PREVIEW_BYTES = MAX_OUTPUT_BYTES / 2;
+const HALF_PREVIEW_LINES = MAX_OUTPUT_LINES / 2;
+
+export function utf8Start(bytes: Buffer, offset: number): number {
+  while (offset < bytes.length && (bytes[offset]! & 0xc0) === 0x80) offset += 1;
+  return offset;
 }
 
-export interface TruncationResult {
+function previewPart(bytes: Buffer, side: 'head' | 'tail'): { text: string; bytes: number } {
+  if (side === 'head') {
+    const decoder = new StringDecoder('utf8');
+    const bounded = bytes.subarray(0, HALF_PREVIEW_BYTES);
+    const decoded = decoder.write(bounded);
+    const text = decoded.split('\n', HALF_PREVIEW_LINES).join('\n');
+    return { text, bytes: Math.min(bounded.length, Buffer.byteLength(text)) };
+  }
+  const start = utf8Start(bytes, Math.max(0, bytes.length - HALF_PREVIEW_BYTES));
+  let cut = bytes.length;
+  for (let lines = 0; lines < HALF_PREVIEW_LINES; lines += 1) {
+    cut = cut > start ? bytes.lastIndexOf(0x0a, cut - 1) : -1;
+    if (cut < start) break;
+  }
+  const suffix = bytes.subarray(Math.max(start, cut + 1));
+  return { text: suffix.toString('utf8'), bytes: suffix.length };
+}
+
+export interface BashCapturedOutput {
   content: string;
+  rawOutput: string;
   truncated: boolean;
   outputPath?: string;
 }
 
-/**
- * UTF-8 boundary-safe single-line truncator. Mirrors opencode's `tail()`
- * fallback when an individual line exceeds `maxBytes`: take the trailing
- * `maxBytes` portion, then walk forward until the start byte is no longer
- * a UTF-8 continuation byte (`0b10xxxxxx`) so we never split mid-codepoint.
- */
-function trimLineToBytes(line: string, maxBytes: number): string {
-  const buf = Buffer.from(line, 'utf-8');
-  if (buf.length <= maxBytes) return line;
-  let start = buf.length - maxBytes;
-  if (start < 0) start = 0;
-  while (start < buf.length && (buf[start]! & 0xc0) === 0x80) start += 1;
-  return buf.subarray(start).toString('utf-8');
+class BashOutputSpill {
+  private file?: { handle: FileHandle; path: string };
+  private failure?: string;
+  private pending = Promise.resolve();
+
+  write(chunks: Buffer[]): Promise<void> {
+    this.pending = this.pending.then(async () => {
+      if (this.failure) return;
+      try {
+        this.file ??= await this.open();
+        for (const chunk of chunks) await this.file.handle.writeFile(chunk);
+      } catch (error) {
+        this.fail(error);
+        await this.discard();
+      }
+    });
+    return this.pending;
+  }
+
+  private async open(): Promise<{ handle: FileHandle; path: string }> {
+    const dir = await resolveWritableTruncationDir();
+    const file = path.join(dir, `bash_${Date.now()}_${randomUUID()}.txt`);
+    return { handle: await fsp.open(file, 'wx', 0o600), path: file };
+  }
+
+  private fail(error: unknown): void {
+    cachedWritableDir = undefined;
+    this.failure = 'Full output could not be saved.';
+    logGatewayWarn('[bash] Failed to save command output', { error });
+  }
+
+  private async discard(): Promise<void> {
+    if (!this.file) return;
+    await this.file.handle.close().catch(() => undefined);
+    await fsp.rm(this.file.path, { force: true }).catch(() => undefined);
+    delete this.file;
+  }
+
+  async finish(): Promise<{ path?: string; hint: string }> {
+    await this.pending;
+    if (this.file) {
+      try {
+        await this.file.handle.close();
+        return {
+          path: this.file.path,
+          hint: `Full output saved to: ${this.file.path}\nUse Grep to search the full content or Read with offset/limit to view specific sections.`,
+        };
+      } catch (error) {
+        this.fail(error);
+        await this.discard();
+      }
+    }
+    return { hint: this.failure ?? 'Full output could not be saved.' };
+  }
+
+  get failed(): boolean {
+    return this.failure !== undefined;
+  }
 }
 
-/**
- * Truncate bash output if it exceeds line/byte limits.
- *
- * Returns the (possibly truncated) content and, when truncated, saves the
- * full output to a writable truncation dir and returns the path. The returned
- * hint tells the model how to inspect the saved file with workspace-safe tools.
- */
-export async function truncateBashOutput(
-  text: string,
-  direction: 'head' | 'tail' = 'tail',
-  maxLines = MAX_OUTPUT_LINES,
-  maxBytes = MAX_OUTPUT_BYTES,
-): Promise<TruncationResult> {
-  const lines = text.split('\n');
-  const totalBytes = Buffer.byteLength(text, 'utf-8');
+export class BashOutputCapture {
+  private readonly spill = new BashOutputSpill();
+  private readonly tail: Buffer[] = [];
+  private tailBytes = 0;
+  private totalBytes = 0;
+  private head?: Buffer;
 
-  if (lines.length <= maxLines && totalBytes <= maxBytes) {
-    return { content: text, truncated: false };
+  // The caller pauses both pipes until this write settles, bounding the disk queue.
+  append(chunk: Buffer): Promise<void> | undefined {
+    const previousBytes = this.totalBytes;
+    this.totalBytes += chunk.length;
+    let write: Promise<void> | undefined;
+    if (this.totalBytes > MAX_OUTPUT_BYTES && !this.spill.failed) {
+      if (previousBytes <= MAX_OUTPUT_BYTES) {
+        const prefix = Buffer.concat(this.tail, this.tailBytes).subarray(0, HALF_PREVIEW_BYTES);
+        this.head = Buffer.concat([prefix, chunk.subarray(0, HALF_PREVIEW_BYTES - prefix.length)]);
+        write = this.spill.write([...this.tail, chunk]);
+      } else {
+        write = this.spill.write([chunk]);
+      }
+    }
+    this.tail.push(chunk);
+    this.tailBytes += chunk.length;
+    while (this.tailBytes > MAX_OUTPUT_BYTES) {
+      const first = this.tail[0]!;
+      const drop = Math.min(first.length, this.tailBytes - MAX_OUTPUT_BYTES);
+      if (drop === first.length) this.tail.shift();
+      else this.tail[0] = first.subarray(drop);
+      this.tailBytes -= drop;
+    }
+    return write;
   }
 
-  const out: string[] = [];
-  let bytes = 0;
-  let hitBytes = false;
-
-  if (direction === 'head') {
-    for (let i = 0; i < lines.length && i < maxLines; i += 1) {
-      const size = Buffer.byteLength(lines[i]!, 'utf-8') + (i > 0 ? 1 : 0);
-      if (bytes + size > maxBytes) {
-        hitBytes = true;
-        break;
-      }
-      out.push(lines[i]!);
-      bytes += size;
-    }
-  } else {
-    for (let i = lines.length - 1; i >= 0 && out.length < maxLines; i -= 1) {
-      const size = Buffer.byteLength(lines[i]!, 'utf-8') + (out.length > 0 ? 1 : 0);
-      if (bytes + size > maxBytes) {
-        // opencode parity: when the *first* candidate line is itself larger
-        // than maxBytes, keep its tail slice (UTF-8 boundary-aligned) so we
-        // surface *something* rather than returning an empty preview.
-        if (out.length === 0) {
-          out.unshift(trimLineToBytes(lines[i]!, maxBytes));
-        }
-        hitBytes = true;
-        break;
-      }
-      out.unshift(lines[i]!);
-      bytes += size;
-    }
+  livePreview(): string {
+    const bytes = Buffer.concat(this.tail, this.tailBytes);
+    const decoder = new StringDecoder('utf8');
+    return decoder.write(bytes.subarray(this.head ? utf8Start(bytes, 0) : 0));
   }
 
-  const removed = hitBytes ? totalBytes - bytes : lines.length - out.length;
-  const unit = hitBytes ? 'bytes' : 'lines';
-  const preview = out.join('\n');
+  async finish(): Promise<BashCapturedOutput> {
+    const bytes = Buffer.concat(this.tail, this.tailBytes);
+    const rawOutput = bytes.subarray(this.head ? utf8Start(bytes, 0) : 0).toString('utf8');
+    if (!this.head && rawOutput.split('\n', MAX_OUTPUT_LINES + 1).length <= MAX_OUTPUT_LINES) {
+      return { content: rawOutput, rawOutput, truncated: false };
+    }
+    if (!this.head) await this.spill.write([bytes]);
+    const first = previewPart(this.head ?? bytes, 'head');
+    const last = previewPart(bytes, 'tail');
+    const omitted = this.totalBytes - first.bytes - last.bytes;
+    const spill = await this.spill.finish();
+    return {
+      content: `${first.text}\n\nOutput truncated (${omitted} bytes omitted). ${spill.hint}\n\n${last.text}`,
+      truncated: true,
+      rawOutput,
+      ...(spill.path ? { outputPath: spill.path } : {}),
+    };
+  }
+}
 
-  const file = await writeFullOutput(text);
-  const hint =
-    `Output truncated (${removed} ${unit} omitted). Full output saved to: ${file}\n` +
-    `Use Grep to search the full content or Read with offset/limit to view specific sections.`;
-
-  const content =
-    direction === 'head'
-      ? `${preview}\n\n...${removed} ${unit} truncated...\n\n${hint}`
-      : `...${removed} ${unit} truncated...\n\n${hint}\n\n${preview}`;
-
-  return { content, truncated: true, outputPath: file };
+export async function truncateBashOutput(text: string): Promise<BashCapturedOutput> {
+  const capture = new BashOutputCapture();
+  await capture.append(Buffer.from(text, 'utf8'));
+  return capture.finish();
 }

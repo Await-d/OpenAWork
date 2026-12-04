@@ -12,12 +12,9 @@
  *     -NonInteractive -Command` for environment isolation. **No `-l`** —
  *     the previous `bash -lc` form depended on user `~/.bashrc`/`~/.profile`
  *     and was both slow and unpredictable across machines.
- *   - Output handling: stdout & stderr merge into a single chunk stream;
- *     accumulated chunks are kept up to `maxBytes * 2` (older chunks dropped
- *     once over budget) and the final tail-truncated transcript is what the
- *     model sees. When raw output exceeds `maxBytes`, the surplus spills to
- *     a workspace-internal file via `truncateBashOutput`, whose path the
- *     model can subsequently `read`/`grep`.
+ *   - Output handling: stdout & stderr merge into a bounded preview capture;
+ *     complete output spills to a workspace-internal file after the
+ *     model-facing limit is exceeded, and its path is returned for `read`/`grep`.
  *   - Three-way termination race: process `exit` vs `signal.aborted` vs
  *     `timeout`. Timeout / abort kill the child with SIGTERM, then SIGKILL
  *     after a grace period, and append a `<bash_metadata>` block to the
@@ -50,6 +47,7 @@ import { stat } from 'node:fs/promises';
 import { constants as osConstants } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { StringDecoder } from 'node:string_decoder';
 import type { ToolDefinition } from '@openAwork/agent-core';
 import type { FileDiffContent, SessionTerminalKind } from '@openAwork/shared';
 import { z } from 'zod';
@@ -63,10 +61,10 @@ import {
   type ShellSelectionEnv,
   type ShellSelectionOptions,
 } from './shell-choice.js';
-import { MAX_OUTPUT_BYTES, MAX_OUTPUT_LINES, truncateBashOutput } from './bash-output-truncator.js';
+import { BashOutputCapture, MAX_OUTPUT_BYTES, MAX_OUTPUT_LINES } from './bash-output-truncator.js';
 import { WORKSPACE_ROOT } from '../infra/db.js';
 import {
-  appendTerminalOutput,
+  appendTerminalOutputDelta,
   markTerminalExited,
   registerTerminal,
   setTerminalPid,
@@ -707,6 +705,7 @@ interface SpawnOutcome {
   kind: 'exit' | 'timeout' | 'aborted' | 'spawn_error';
   code: number;
   rawOutput: string;
+  capturedOutput: Awaited<ReturnType<BashOutputCapture['finish']>>;
   spawnError?: Error;
   /** POSIX 信号名，仅在子进程被信号终止时出现。 */
   signal?: NodeJS.Signals;
@@ -715,10 +714,8 @@ interface SpawnOutcome {
 /**
  * Spawn the command under the chosen shell, stream-merge stdout+stderr,
  * and resolve once the process ends or one of the termination conditions
- * (timeout / abort) fires. Mirrors opencode's `run()` accumulator pattern:
- *   - `chunks` keep the running window of output (capped at `maxBytes * 2`)
- *   - `full` accumulates until `maxBytes` is exceeded, at which point we
- *     spill to disk via a write-stream sink so memory stays bounded.
+ * (timeout / abort) fires. Output capture keeps a bounded preview and spills
+ * complete output once it exceeds the model-facing limit.
  */
 function spawnAndCollect(
   command: string,
@@ -728,6 +725,7 @@ function spawnAndCollect(
   onPartialOutput: ((text: string) => void) | undefined,
   onPidAssigned?: (pid: number | undefined) => void,
   shellChoice?: ShellChoice,
+  trackingTerminalId?: string,
 ): Promise<SpawnOutcome> {
   return new Promise((resolve) => {
     const choice = shellChoice ?? pickShell();
@@ -764,6 +762,7 @@ function spawnAndCollect(
         kind: 'spawn_error',
         code: 1,
         rawOutput: '',
+        capturedOutput: { content: '', rawOutput: '', truncated: false },
         spawnError: error instanceof Error ? error : new Error(String(error)),
       });
       return;
@@ -786,9 +785,10 @@ function spawnAndCollect(
     let processClosed = false;
     let escalationHandle: NodeJS.Timeout | null = null;
     let kind: SpawnOutcome['kind'] = 'exit';
-    const chunks: Buffer[] = [];
-    let totalSize = 0;
-    const KEEP_BYTES = MAX_OUTPUT_BYTES * 2;
+    const capture = new BashOutputCapture();
+    const registryDecoder = trackingTerminalId ? new StringDecoder('utf8') : undefined;
+    let capturePending = Promise.resolve();
+    let captureFinalized: Promise<Awaited<ReturnType<BashOutputCapture['finish']>>> | undefined;
     let timeoutHandle: NodeJS.Timeout | null = null;
 
     // Throttle partial output emission: at most one snapshot every
@@ -801,15 +801,7 @@ function spawnAndCollect(
     const emitPartial = () => {
       if (!onPartialOutput || exited) return;
       lastEmitMs = Date.now();
-      // Only ship up to MAX_OUTPUT_BYTES of the rolling window — the
-      // model-facing tail truncation runs only at the end, but the live
-      // preview must stay bounded too.
-      const merged = Buffer.concat(chunks);
-      const slice =
-        merged.length > MAX_OUTPUT_BYTES
-          ? merged.subarray(merged.length - MAX_OUTPUT_BYTES)
-          : merged;
-      onPartialOutput(slice.toString('utf-8'));
+      onPartialOutput(capture.livePreview());
     };
     const scheduleEmit = () => {
       if (!onPartialOutput) return;
@@ -830,12 +822,33 @@ function spawnAndCollect(
       }, PARTIAL_THROTTLE_MS - elapsed);
     };
 
+    let captureStopped = false;
+    const appendRegistryDelta = (delta: string) => {
+      if (!trackingTerminalId || !delta) return;
+      try {
+        appendTerminalOutputDelta(trackingTerminalId, delta);
+      } catch {
+        /* swallow — terminal tracking must not disrupt the output stream */
+      }
+    };
+    const flushRegistryDecoder = () => {
+      if (registryDecoder) appendRegistryDelta(registryDecoder.end());
+    };
     const appendChunk = (chunk: Buffer) => {
-      chunks.push(chunk);
-      totalSize += chunk.length;
-      while (totalSize > KEEP_BYTES && chunks.length > 1) {
-        const dropped = chunks.shift();
-        if (dropped) totalSize -= dropped.length;
+      if (captureStopped) return;
+      const pendingWrite = capture.append(chunk);
+      if (registryDecoder) appendRegistryDelta(registryDecoder.write(chunk));
+      if (pendingWrite) {
+        child.stdout?.pause();
+        child.stderr?.pause();
+        capturePending = capturePending
+          .then(() => pendingWrite)
+          .finally(() => {
+            if (!processClosed) {
+              child.stdout?.resume();
+              child.stderr?.resume();
+            }
+          });
       }
       scheduleEmit();
     };
@@ -888,6 +901,8 @@ function spawnAndCollect(
     const finalize = (next: SpawnOutcome['kind'], code: number, signal?: NodeJS.Signals) => {
       if (exited) return;
       exited = true;
+      captureStopped = true;
+      flushRegistryDecoder();
       kind = next;
       cleanup();
       // Cancel any pending trailing partial emit — the final value will
@@ -897,15 +912,36 @@ function spawnAndCollect(
         clearTimeout(trailingTimer);
         trailingTimer = null;
       }
-      // Wait one tick for trailing stdout/stderr drain before resolving.
-      setImmediate(() => {
-        resolve({
-          kind,
-          code,
-          rawOutput: Buffer.concat(chunks).toString('utf-8'),
-          ...(signal ? { signal } : {}),
-        });
+      // Wait for buffered output and spill writes before closing the capture.
+      captureFinalized ??= Promise.resolve().then(async () => {
+        await capturePending;
+        return capture.finish();
       });
+      void captureFinalized.then(
+        (captured) => {
+          resolve({
+            kind,
+            code,
+            rawOutput: captured.rawOutput,
+            capturedOutput: captured,
+            ...(signal ? { signal } : {}),
+          });
+        },
+        (error: unknown) => {
+          logGatewayWarn('[bash] Failed to finalize command output capture', { error });
+          resolve({
+            kind,
+            code,
+            rawOutput: capture.livePreview(),
+            capturedOutput: {
+              content: capture.livePreview(),
+              rawOutput: capture.livePreview(),
+              truncated: false,
+            },
+            ...(signal ? { signal } : {}),
+          });
+        },
+      );
     };
 
     const killTree = (signal: NodeJS.Signals) => {
@@ -953,12 +989,34 @@ function spawnAndCollect(
       cleanup();
       if (exited) return;
       exited = true;
-      resolve({
-        kind: 'spawn_error',
-        code: 1,
-        rawOutput: Buffer.concat(chunks).toString('utf-8'),
-        spawnError: error,
+      captureStopped = true;
+      flushRegistryDecoder();
+      captureFinalized ??= Promise.resolve().then(async () => {
+        await capturePending;
+        return capture.finish();
       });
+      void captureFinalized.then(
+        (captured) => {
+          resolve({
+            kind: 'spawn_error',
+            code: 1,
+            rawOutput: captured.rawOutput,
+            capturedOutput: captured,
+            spawnError: error,
+          });
+        },
+        (captureError: unknown) => {
+          logGatewayWarn('[bash] Failed to finalize command output capture', { captureError });
+          const rawOutput = capture.livePreview();
+          resolve({
+            kind: 'spawn_error',
+            code: 1,
+            rawOutput,
+            capturedOutput: { content: rawOutput, rawOutput, truncated: false },
+            spawnError: error,
+          });
+        },
+      );
     });
 
     child.on('close', (code, signal) => {
@@ -1030,17 +1088,7 @@ export async function runBashCommand(
   // When tracking is on, wrap the user-supplied onPartialOutput so the
   // registry sees every snapshot the model would see. The original
   // callback (e.g. the batch tool live preview) still fires unchanged.
-  const wrappedPartialOutput =
-    trackingTerminalId !== undefined
-      ? (text: string) => {
-          try {
-            appendTerminalOutput(trackingTerminalId, text);
-          } catch {
-            /* swallow — never disrupt the hot stream */
-          }
-          options.onPartialOutput?.(text);
-        }
-      : options.onPartialOutput;
+  const wrappedPartialOutput = options.onPartialOutput;
 
   const onPidAssigned =
     trackingTerminalId !== undefined
@@ -1055,6 +1103,7 @@ export async function runBashCommand(
     wrappedPartialOutput,
     onPidAssigned,
     shellChoice,
+    trackingTerminalId,
   );
 
   let diffs: FileDiffContent[] | undefined;
@@ -1071,11 +1120,8 @@ export async function runBashCommand(
     }
   }
 
-  // Combined-stream output (stdout + stderr interleaved as the kernel
-  // delivered them). Truncated identically for both success and failure
-  // — opencode does the same: `tail()` runs after the process exits,
-  // regardless of exitCode.
-  const truncated = await truncateBashOutput(outcome.rawOutput, 'tail');
+  // Combined-stream output was captured before any rolling-window bytes were discarded.
+  const truncated = outcome.capturedOutput;
 
   // <bash_metadata> footer mirrors opencode's run() epilogue: append a
   // structured note when the run was killed by timeout / abort or never
@@ -1124,6 +1170,10 @@ export async function runBashCommand(
     exitCode: outcome.code,
     kind: outcome.kind,
     isPowerShell: shellChoice.isPowerShell,
+    // 退出码 2 的成因只能从 stderr 原文读出来（正则语法错误 / 路径不可用 / 选项
+    // 错误共用同一个退出码）。漏传这一项会让 `buildPartialFailureHint` 回落到
+    // 中性文案——不会说错，但也帮不上模型定位。
+    output: outcome.rawOutput,
   };
   const benignExit = isBenignExitOne(benignExitInput);
   const benignExitHint = benignExit ? buildBenignExitHint(benignExitInput) : null;
@@ -1147,6 +1197,16 @@ export async function runBashCommand(
     if (suppressedStderrHint) {
       metadataLines.push(suppressedStderrHint);
     }
+  }
+  // ESM / CommonJS 互操作错误与上面几条互不影响：它解释的是「脚本为什么跑不起来」，
+  // 而不是退出码语义。放在最后，让最具体的错误解释紧贴输出。
+  const esmRequireHint = buildEsmRequireHint({
+    output: outcome.rawOutput,
+    exitCode: outcome.code,
+    kind: outcome.kind,
+  });
+  if (esmRequireHint) {
+    metadataLines.push(esmRequireHint);
   }
 
   let finalOutput = truncated.content || '(no output)';
@@ -1434,6 +1494,79 @@ const GIT_DIFF_EXIT_FLAGS = /(?:^|[;&|]\s*)git\s+diff\b[^;&|]*\s--(?:exit-code|q
  */
 const PARTIAL_FAILURE_EXIT_TWO_COMMANDS = /(?:^|[;&|]\s*)(?:grep|rg|git\s+grep)\b/u;
 
+/**
+ * grep / rg 退出码 2 的成因。
+ *
+ * 三种成因共用一个退出码，**只有 stderr 原文能区分**；把原因说死成任何一种都会
+ * 把排查方向带偏。2026-12-04 排障现场就是反例——`grep -n 'setGroupNodes([])' f.ts`
+ * 因空字符类报 `Unmatched [`，而提示写的是「有输入路径不存在或不可读」，模型据此
+ * 去核对一个确实存在的文件，白烧一轮。
+ */
+type PartialFailureCause = 'regex' | 'path' | 'option' | 'unknown';
+
+/**
+ * 正则语法错误的 stderr 特征。
+ *
+ * GNU grep 打 `Unmatched [` / `Unmatched ( or \(` / `Invalid regular expression` /
+ * `Invalid range end` / `Invalid back reference` / `Trailing backslash`；
+ * BSD grep（macOS）打 `brackets ([ ]) not balanced` / `invalid repetition count(s)`；
+ * ripgrep 打 `regex parse error`。三套都收，不按实现分叉。
+ */
+const REGEX_SYNTAX_ERROR_PATTERNS: readonly RegExp[] = [
+  /Unmatched\s+[[(){}]/u,
+  /Invalid regular expression/iu,
+  /Invalid range end/iu,
+  /Invalid character class/iu,
+  /Invalid back reference/iu,
+  /Trailing backslash/iu,
+  /Invalid preceding regular expression/iu,
+  /regex parse error/iu,
+  /not balanced/iu,
+  /invalid repetition count/iu,
+  /empty \(sub\)expression/iu,
+];
+
+/** 输入路径不可用的 stderr 特征（GNU / BSD / ripgrep 共用这几句）。 */
+const MISSING_PATH_PATTERNS: readonly RegExp[] = [
+  /No such file or directory/iu,
+  /cannot access/iu,
+  /Is a directory/iu,
+  /Permission denied/iu,
+];
+
+/** 选项 / 参数不被支持的 stderr 特征。 */
+const BAD_OPTION_PATTERNS: readonly RegExp[] = [
+  /unrecognized option/iu,
+  /invalid option/iu,
+  /unknown option/iu,
+  /invalid argument/iu,
+];
+
+/**
+ * 按 stderr 原文归类退出码 2 的成因。
+ *
+ * 判定顺序是 `option → regex → path`：选项错误会让命令根本跑不起来（GNU grep 打
+ * usage 后直接退出），此时 pattern 里的元字符还没被编译，先判它才不会把
+ * `grep --bogus '[' x` 归成正则问题。
+ *
+ * 拿不到 output（未接线 / 空输出）时返回 `unknown`——给中性文案，不猜原因。
+ */
+function classifyPartialFailureOutput(output: string | undefined): PartialFailureCause {
+  if (output === undefined || output.length === 0) {
+    return 'unknown';
+  }
+  if (BAD_OPTION_PATTERNS.some((pattern) => pattern.test(output))) {
+    return 'option';
+  }
+  if (REGEX_SYNTAX_ERROR_PATTERNS.some((pattern) => pattern.test(output))) {
+    return 'regex';
+  }
+  if (MISSING_PATH_PATTERNS.some((pattern) => pattern.test(output))) {
+    return 'path';
+  }
+  return 'unknown';
+}
+
 /** 「退出码 1 = 正常语义」判定的入参。 */
 export interface BenignExitInput {
   command: string;
@@ -1441,6 +1574,16 @@ export interface BenignExitInput {
   kind: BashExecutionResult['kind'];
   /** 当前 shell 是否为 PowerShell；为 true 时退出码 1 不具“未匹配”语义。 */
   isPowerShell?: boolean;
+  /**
+   * 命令的原始输出（stdout + stderr 合并，**不含** `<bash_metadata>`）。
+   *
+   * 退出码 2 的原因不止一种——pattern 正则语法错误、输入路径不存在、选项不被支持
+   * 都以 2 退出。只有读到 stderr 原文才能区分（见 `classifyPartialFailureOutput`）；
+   * 缺席时 `buildPartialFailureHint` 回落到中性文案，**不猜**具体成因。
+   *
+   * 退出码 1 的判定（`isBenignExitOne`）不读该字段：那一档的语义只由命令名决定。
+   */
+  output?: string;
 }
 
 /**
@@ -1482,18 +1625,20 @@ export function buildBenignExitHint(input: BenignExitInput): string | null {
 }
 
 /**
- * 为 `grep` / `rg` / `git grep` 的退出码 2 追加解释：**部分输入路径有问题**。
+ * 为 `grep` / `rg` / `git grep` 的退出码 2 追加解释，**按 stderr 原文分叉成因**。
  *
- * 退出码语义是 0=有匹配 / 1=无匹配 / 2=有错误。多文件搜索时写错其中一个路径极
- * 常见，此时 grep 仍会把其余路径的匹配写进 stdout，然后以 2 退出。而
- * `isBenignExitOne` 只覆盖退出码 1，所以这条会走 `isError` 分支
- * （`exitCode !== 0 && !benignExit`）——模型只收到一句「工具返回错误」，既不知道
- * 错在哪个路径，也不知道 stdout 里已有的匹配仍然可用（现场：`run_code` 里一条
- * `grep a.ts b.ts c.ts` 因其中一个文件不存在而整段编排被打断）。
+ * 退出码语义是 0=有匹配 / 1=无匹配 / 2=有错误。而「有错误」至少有三种互不相干的
+ * 来源：pattern 正则语法错误、输入路径不可用、选项不被支持。它们要的修法完全不同
+ * （改 pattern / 改路径 / 改 flag），所以**不能只说一种**。
  *
- * **不得**把退出码 2 判成 benign：它确实有错误（路径不存在），只是错误范围局限在
- * 部分输入。`__tests__/tools/benign-exit-iserror.test.ts` 已把「退出码 2 仍是失败」
- * 钉死，这里只补模型可见的解释，不改 `isError`。
+ * 这一档必须走 `isError` 分支（`exitCode !== 0 && !benignExit`，`isBenignExitOne`
+ * 只覆盖退出码 1），模型本来只收到一句「工具返回错误」；把成因说错比不说更糟——
+ * 2026-12-04 现场：`grep -n 'setGroupNodes([])' f.ts` 报 `Unmatched [`（空字符类），
+ * 而提示断言「有输入路径不存在或不可读」，模型据此去核对一个确实存在的文件。
+ *
+ * **不得**把退出码 2 判成 benign：它确实有错误，只是错误范围可能局限在部分输入。
+ * `__tests__/tools/benign-exit-iserror.test.ts` 已把「退出码 2 仍是失败」钉死，
+ * 这里只补模型可见的解释，不改 `isError`。
  */
 export function buildPartialFailureHint(input: BenignExitInput): string | null {
   if (input.kind !== 'exit' || input.exitCode !== 2) {
@@ -1507,12 +1652,37 @@ export function buildPartialFailureHint(input: BenignExitInput): string | null {
   if (!PARTIAL_FAILURE_EXIT_TWO_COMMANDS.test(input.command)) {
     return null;
   }
-  return [
-    '命令退出码为 2；对 grep / rg 来说，这表示**有输入路径不存在或不可读**',
-    '（不是“没有匹配”，那是退出码 1）。',
-    'stdout 中可能仍包含其余路径的匹配结果；请先确认列出的路径都存在，',
-    '或用 glob 找到真实文件名后再搜。',
-  ].join('');
+  switch (classifyPartialFailureOutput(input.output)) {
+    case 'regex':
+      return [
+        '命令退出码为 2；grep / rg 报的是**正则语法错误**，不是路径问题。',
+        'pattern 按正则解释：()[]{}.*+?|^$ 都是元字符，匹配字面量要转义',
+        '（`\\(` 匹配左括号，`\\[\\]` 匹配一对空方括号）；想表达「任一」写成 `(a|b|c)`。',
+        '要按纯文本搜索，用 `grep -F` / `rg -F`。',
+      ].join('');
+    case 'option':
+      return [
+        '命令退出码为 2；grep / rg 报的是**选项 / 参数错误**',
+        '（不是“没有匹配”，也不是路径问题）。',
+        '同一个 flag 在不同实现（GNU grep / BSD grep / ripgrep）上不一定都支持，',
+        '请按上面的 stderr 原文核对后再重试。',
+      ].join('');
+    case 'path':
+      return [
+        '命令退出码为 2；对 grep / rg 来说，这表示**有输入路径不存在或不可读**',
+        '（不是“没有匹配”，那是退出码 1）。',
+        'stdout 中可能仍包含其余路径的匹配结果；请先确认列出的路径都存在，',
+        '或用 glob 找到真实文件名后再搜。',
+      ].join('');
+    default:
+      return [
+        '命令退出码为 2；对 grep / rg 来说，2 表示**执行过程中有错误**',
+        '（不是“没有匹配”，那是退出码 1）。',
+        '常见成因有三种：pattern 正则语法错误、输入路径不可用、选项不被支持。',
+        'stdout 中可能仍包含其余路径的匹配结果；',
+        '请按上面的 stderr 原文判断该改 pattern、改路径还是改 flag。',
+      ].join('');
+  }
 }
 
 /**
@@ -1569,6 +1739,44 @@ export function buildSuppressedStderrHint(input: {
     '请去掉 stderr 抑制后重试(如改为 `2>&1 | tail -n 20`),',
     '或先用 `[ -e <path> ]` 判断路径是否存在再统计。',
   ].join(' ');
+}
+
+/**
+ * Node 在 ESM 项目里执行 CommonJS 脚本时给出的固定错误文案。
+ *
+ * 判据用**固定文案**而不是「命令里有 node」：错误由 Node 自己打印，与命令写法
+ * 无关（`node script.js` / `node -e` / 经 `npx` 都会命中）；误报方向只是多一句
+ * 提示，不会改 `isError`。
+ */
+const ESM_REQUIRE_ERROR = /require is not defined in ES module scope/u;
+
+/**
+ * `node` 在 `"type": "module"` 的项目里执行 CommonJS 脚本时的提示。
+ *
+ * 现场（2026-12-02 排障）：模型写了 `const fs = require('fs')` 的 `.js` 脚本，
+ * node 以 `ReferenceError: require is not defined in ES module scope` 退出。
+ * 错误文案本身已经说清原因，但模型往往只看到「命令失败」就重试同一个写法，
+ * 因此把「怎么改」补进 metadata，省掉一轮无效重试。
+ *
+ * 三条判据：① `kind === 'exit'`（超时 / 中止有自己的解释）；② 退出码非零
+ * （正常退出时输出里出现这句话，例如 `grep` 日志，不应触发）；③ 命中固定文案。
+ */
+export function buildEsmRequireHint(input: {
+  output: string;
+  exitCode: number;
+  kind: BashExecutionResult['kind'];
+}): string | null {
+  if (input.kind !== 'exit' || input.exitCode === 0) {
+    return null;
+  }
+  if (!ESM_REQUIRE_ERROR.test(input.output)) {
+    return null;
+  }
+  return [
+    '脚本被当作 ES module 执行（项目 package.json 含 "type": "module"），因此 `require` 不可用。',
+    '改用 `import ... from ...`，或把脚本命名为 `.cjs`，',
+    '或用 `node --input-type=commonjs` 显式声明 CommonJS。',
+  ].join('');
 }
 
 // ---------- Tool registration ----------

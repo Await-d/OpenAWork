@@ -10,6 +10,8 @@ import {
 import { toSubagentWireState } from './delegated-task-display.js';
 import { completeBackground } from './task-job.js';
 import { tryConsumeWakeBudget } from './task-wake-budget.js';
+// 用户级 `SubagentStop`。fire-and-forget——它挂在这条投递路径上，父会话的唤醒不该被拖住。
+import { dispatchSubagentStopHook } from '../hooks/lifecycle-hooks.js';
 
 /**
  * 子代理完成结果的**单通道交付**。
@@ -24,10 +26,10 @@ import { tryConsumeWakeBudget } from './task-wake-budget.js';
  *   - 通知已落库，因此「延后」永不丢——用户下一次自然发言时模型仍能看到它。
  *
  * 通知正文由 `formatSubagentNoticeText` 统一渲染为参考库的
- * `<subagent sessionID="..." state="..." description="...">…</subagent>` 标签形态，
- * 并带一道**长度防护**（`MAX_SUBAGENT_NOTICE_CHARS`）：`description` / `metadata`
- * 是客户端字段、不下发模型（见 `message-to-model-messages.ts`），因此来源信息
- * 必须写在正文里；超长正文截断并引导模型去子会话读全文。
+ * `<subagent sessionID="..." state="..." description="...">…</subagent>` 标签形态：
+ * `description` / `metadata` 是客户端字段、不下发模型（见 `message-to-model-messages.ts`），
+ * 因此来源信息必须写在正文里。正文**原样送达、不做长度截断**——父代理必须拿到
+ * 子代理的完整结论（理由见 `formatSubagentNoticeText` 上方注释）。
  */
 
 export type TaskJobWakeDeferReason =
@@ -75,16 +77,16 @@ export function resolveTaskJobWakeDecision(facts: {
 }
 
 /**
- * 通知身份：对同一 `(子会话, 任务更新时间)` 稳定，保证重复结算幂等。
- *
- * 用 `updatedAt` 参与构造，使「任务被恢复后再次终态」能产生**新的**通知，
- * 而同一终态的重复结算仍然是同一条。
+ * 通知身份对同一次派发稳定。旧任务没有派发键时保留更新时间键。
  */
 export function buildTaskJobNotificationId(input: {
   childSessionId: string;
+  childClientRequestId?: string;
   taskUpdatedAt: number;
 }): string {
-  return `task-job:${input.childSessionId}:${input.taskUpdatedAt}`;
+  return input.childClientRequestId
+    ? `task-job:${input.childClientRequestId}`
+    : `task-job:${input.childSessionId}:${input.taskUpdatedAt}`;
 }
 
 /** 通知正文：错误信息优先，其次任务结果，再次结算摘要；保证非空（读取侧会过滤空正文）。 */
@@ -98,13 +100,16 @@ export function buildTaskJobNoticeText(input: {
 }
 
 /**
- * 通知正文上限（字符）。
+ * 通知正文**不做长度截断**。
  *
- * 参考库（`SubagentCompletion.deliver`）对通知正文不设上限；本上限是**额外防护**：
- * 子代理若把整段文件内容塞进最终回复，通知会把父会话上下文吃掉一大块。
- * 超出时截断并引导去子会话读全文（通知已落库，「留库待消费」语义不受影响）。
+ * 参考库（`SubagentCompletion.deliver`）对通知正文不设上限，本仓曾额外加 4k 字符
+ * 上限，代价是父代理只看到结论的前半截：句子被砍断，而结论的后半段（通常是
+ * 「注意事项 / 未完成项 / 下一步」）整段丢失。截断标记虽然指引去子会话读全文，
+ * 但父代理往往直接把半截当成完整结论使用——**「收到一半」比「收到长文」更糟**。
+ *
+ * 语义约定（不可回退）：通知正文是父代理据以决策的唯一信息，必须**完整**送达。
+ * 长度失控的代价由会话级自动压缩（`compaction/`）兜底，不在传输层切片。
  */
-const MAX_SUBAGENT_NOTICE_CHARS = 4_000;
 
 /** `<subagent>` 标签属性净化：双引号 / 换行会破坏标签结构（参考库不净化，此处更严格）。 */
 function sanitizeNoticeAttribute(value: string): string {
@@ -127,16 +132,12 @@ export function formatSubagentNoticeText(input: {
   text: string;
 }): string {
   const description = input.description ? sanitizeNoticeAttribute(input.description) : '';
-  const body =
-    input.text.length <= MAX_SUBAGENT_NOTICE_CHARS
-      ? input.text
-      : `${input.text.slice(0, MAX_SUBAGENT_NOTICE_CHARS)}\n\n[子代理完成通知过长，已截断 — 完整内容见子会话 sessionID: ${input.childSessionId}]`;
 
   return [
     `<subagent sessionID="${sanitizeNoticeAttribute(input.childSessionId)}" state="${toSubagentWireState(input.state)}"${
       description.length > 0 ? ` description="${description}"` : ''
     }>`,
-    body,
+    input.text,
     '</subagent>',
   ].join('\n');
 }
@@ -161,6 +162,8 @@ export interface TaskJobDeliveryInput {
    */
   deferWake?: boolean;
   state: SubagentNoticeState;
+  /** 父会话中的委派调用 ID，用于关联完成通知和已经回写的工具结果。 */
+  sourceToolCallId?: string;
   /** 通知正文；必须非空，否则读取侧会过滤掉该消息。 */
   text: string;
   agent: string;
@@ -213,11 +216,26 @@ export async function deliverTaskCompletion(
       childID: input.childSessionId,
       agent: input.agent,
       state: effectiveState,
+      ...(input.sourceToolCallId ? { sourceToolCallId: input.sourceToolCallId } : {}),
     },
   });
   // 降级只作用于这一次投递，通知已入库后即可释放标记（避免集合无界增长）。
   if (downgradedByStop) {
     clearChildCancelledByStop({ childSessionId: input.childSessionId, userId: input.userId });
+  }
+
+  // 用户级 `SubagentStop`：**只在首次投递时派发**。
+  //
+  // 重复投递是恢复路径（进程重启后 `task-job-recovery` 会再投一次），不是新的结算——
+  // 拿它去触发用户的外部同步脚本会让同一次子代理完成被上报两次。
+  // fire-and-forget：它挂在这条投递路径上，父会话的唤醒不该被一个验证脚本拖住。
+  if (injected.created) {
+    dispatchSubagentStopHook({
+      parentSessionId: input.parentSessionId,
+      childSessionId: input.childSessionId,
+      state: effectiveState,
+      ...(input.description ? { description: input.description } : {}),
+    });
   }
 
   const decision = resolveTaskJobWakeDecision({

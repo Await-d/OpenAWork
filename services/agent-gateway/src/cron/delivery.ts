@@ -26,9 +26,6 @@ import { listSessionMessagesV2 } from '../message/message-v2-adapter.js';
 import { extractLatestChildSessionSummary } from '../task/task-result-extraction.js';
 import type { CronExecutionRecord, CronJobRecord } from './types.js';
 
-/** 投递正文上限：通知行是紧凑摘要，超长内容引导用户点进执行现场看全文。 */
-const MAX_DELIVERY_BODY_CHARS = 2_000;
-
 /**
  * 标签属性转义。
  *
@@ -44,17 +41,31 @@ function escapeAttribute(value: string): string {
     .replace(/"/gu, '&quot;');
 }
 
+/**
+ * session 通道的投递正文：**原样完整送出、不做长度截断**。
+ *
+ * 这条正文经 `injectSyntheticSessionMessage` 落成 `role: 'synthetic'` 消息，
+ * 是**模型可见**的（`message-to-model-messages.ts` 的 synthetic 分支）——它就是
+ * 模型据以判断「定时任务跑出了什么」的唯一信息。
+ *
+ * 历史上这里带 2,000 字符 head-keep，与子代理通知链路的旧口径一致；两处都已移除，
+ * 理由相同：切片会让模型只看到结论前半截（句子被砍断，后半段的「注意事项 /
+ * 未完成项」整段丢失），而模型往往不会再去执行会话读全文，直接把半截当完整结论用。
+ * **「收到一半」比「收到长文」更糟**。
+ *
+ * 注意与另外两个**不同语义**的截断区分，它们都不动投递正文：
+ *   - `EXECUTION_PREVIEW_CHARS`（400）：执行历史列表的 `outputPreview`，纯 UI 预览；
+ *   - `buildDeliveryBody`（desktop 通道）：本来就完整，只是走 `notifications` 表。
+ *
+ * 长度失控的代价由会话级自动压缩兜底（`compaction/`），不在传输层切片。
+ */
 function buildCronNoticeText(input: {
   jobName: string;
   body: string;
   executionSessionId: string;
 }): string {
-  const truncated =
-    input.body.length > MAX_DELIVERY_BODY_CHARS
-      ? `${input.body.slice(0, MAX_DELIVERY_BODY_CHARS)}\n…（内容过长已截断，点击标题查看完整执行现场）`
-      : input.body;
   // 与子代理通知同形：带标签包裹，客户端解析时剥离；模型侧直接读正文。
-  return `<cron sessionID="${escapeAttribute(input.executionSessionId)}" job="${escapeAttribute(input.jobName)}">\n${truncated}\n</cron>`;
+  return `<cron sessionID="${escapeAttribute(input.executionSessionId)}" job="${escapeAttribute(input.jobName)}">\n${input.body}\n</cron>`;
 }
 
 interface SessionOwnerRow {

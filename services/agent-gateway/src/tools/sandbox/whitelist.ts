@@ -58,6 +58,7 @@ import {
   sessionMoveToolDefinition,
   sessionRenameToolDefinition,
 } from '../session-management-tools.js';
+import { SIDE_EFFECT_FREE_TOOL_NAMES } from '../side-effect-free-tools.js';
 import { subTodoReadTool, subTodoWriteTool, todoReadTool, todoWriteTool } from '../todo-tools.js';
 import { websearchTool } from '../tool-aliases.js';
 import {
@@ -355,18 +356,18 @@ export const READ_ONLY_WORKSPACE_TOOLS = new Set(['read', 'list', 'glob', 'grep'
  * Everything else (write / edit / bash / task / MCP side effects …) is held back
  * until the pending approval resolves, preserving the model's `tool_use` order
  * semantics for anything that mutates state.
+ *
+ * 清单本体在 `../side-effect-free-tools.js` —— 与 `run_code` 的只读额度档**共用
+ * 同一份判据**。历史实现两处各写一份，结果 `websearch` / `webfetch` /
+ * `permission_get` 在审批并行侧被认定无副作用、在 `run_code` 侧却按有副作用计。
+ * **不要**在这里重新展开成字面量清单：那正是分叉的起点。
+ *
+ * 顺带修正：旧清单里有一个裸 `'lsp'`，而 `TOOL_WHITELIST` 与 `normalizeToolNameAlias`
+ * 都不会产出这个名字（只有 `lsp_diagnostics` / `lsp_touch` 等具体工具），它是永不命中
+ * 的死条目。现在由单一来源派生，`lsp_*` 的只读成员（除 `lsp_touch` / `lsp_rename`）
+ * 都已在表内，覆盖范围比原来更大也更准确。
  */
-const PERMISSION_SAFE_SIBLING_TOOLS = new Set([
-  'permission_get',
-  'read',
-  'list',
-  'glob',
-  'grep',
-  'webfetch',
-  'websearch',
-  'look_at',
-  'lsp',
-]);
+const PERMISSION_SAFE_SIBLING_TOOLS = SIDE_EFFECT_FREE_TOOL_NAMES;
 
 export function isPermissionSafeSiblingTool(
   normalizedToolName: string,

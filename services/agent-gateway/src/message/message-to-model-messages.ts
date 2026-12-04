@@ -53,6 +53,10 @@ export interface SyntheticMessageUnified {
   content: string;
   /** Origin tag, mirroring `UserMessageUnified.syntheticKind`. */
   syntheticKind?: 'subagent-notice';
+  /** Parent tool call that produced this delivery, when known. */
+  sourceToolCallId?: string;
+  /** Exact persisted parent notice, for request-local references. */
+  noticeLocation?: { sessionId: string; messageId: string };
 }
 
 export interface UserMessageUnified {
@@ -664,17 +668,29 @@ export function toModelMessages(
     }
 
     if (msg.info.role === 'synthetic') {
-      // D-1: synthetic notices stay model-visible, but they must not be
-      // rendered as user input on the client. `info.description` /
-      // `info.metadata` are client-facing notice fields only and are
-      // deliberately not forwarded upstream; the body lives in text parts.
+      // Retain only the identity needed for request assembly. The native bridge
+      // forwards the text and leaves this metadata out of the provider request.
       const text = msg.parts
         .filter((p): p is TextPart => p.type === 'text' && p.ignored !== true)
         .map((p) => p.text)
         .join('\n')
         .trim();
       if (text.length > 0) {
-        result.push({ role: 'synthetic', content: text, syntheticKind: 'subagent-notice' });
+        const metadata = msg.info.metadata;
+        const sourceToolCallId = metadata?.sourceToolCallId;
+        result.push({
+          role: 'synthetic',
+          content: text,
+          syntheticKind: 'subagent-notice',
+          ...(metadata?.source === 'subagent' && text.startsWith('<subagent ')
+            ? {
+                noticeLocation: { sessionId: msg.info.sessionID, messageId: msg.info.id },
+                ...(typeof sourceToolCallId === 'string' && sourceToolCallId
+                  ? { sourceToolCallId }
+                  : {}),
+              }
+            : {}),
+        });
       }
     }
   }
@@ -1019,14 +1035,11 @@ function resolveToolOutput(
 }
 
 function resolveToolErrorOutput(part: ToolPart & { state: { status: 'error' } }): string | null {
-  // If the tool was interrupted, use the partial output if available
-  const interrupted = part.state.metadata?.interrupted === true;
-  if (interrupted) {
-    const output = part.state.metadata?.output;
-    if (typeof output === 'string') {
-      return projectToolOutput(part.callID, output);
-    }
-  }
-  // Otherwise, return the error text as the tool result
-  return part.state.error ? projectToolOutput(part.callID, part.state.error) : null;
+  const partialOutput = part.state.metadata?.output;
+  const output =
+    part.state.metadata?.interrupted === true && typeof partialOutput === 'string'
+      ? partialOutput
+      : part.state.error;
+  if (output === undefined || output === '') return null;
+  return truncateToolOutput(part.tool, projectToolOutput(part.callID, output), { isError: true });
 }

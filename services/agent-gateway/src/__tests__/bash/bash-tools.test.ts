@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -46,6 +46,7 @@ const {
   bashToolDefinition,
   buildBashPermissionScope,
   buildBenignExitHint,
+  buildEsmRequireHint,
   buildShellCompatibilityHint,
   buildSuppressedStderrHint,
   deriveBashDescription,
@@ -419,13 +420,16 @@ describe('bash-tools', () => {
       expect(redirected).toContain('dotnet *');
     });
 
-    it('单引号内的 $() 也被判成命令替换（权限层有意保守）', () => {
-      // 看起来 `awk '{print $(NF-1)}'` 里的 `$(` 是 awk 语法、外层单引号不会展开，
-      // 但 `bash -c 'echo $(id)'` 证明**内层 shell 会真的求值它**（实测输出 1000）。
-      // 「哪些字符串会被二次求值」无法可靠静态判定（`sh -c` / `eval` / `xargs` /
-      // `find -exec` 变体无穷），所以权限层用粗判据：多要一次审批不会放宽权限，
-      // 反过来才会。代价是这类命令只能按完整命令授权。
-      expect(buildBashApprovalPatterns("awk -F'\\\\' '{print $(NF-1)}'")).toEqual([]);
+    it('单引号内的 $() 仍需逐次审批，但不再作废整条命令的放宽候选', () => {
+      // **审批**仍逐次走：粗判（引号无关）把它当命令替换，因为 `bash -c 'echo $(id)'`
+      // 证明内层 shell 会真的求值它，而 `sh -c` / `eval` / `xargs` / `find -exec`
+      // 变体无穷，无法可靠静态判定「哪些字符串会被二次求值」——多要一次审批不会
+      // 放宽权限，反过来才会。
+      //
+      // 但**放宽候选**由引号感知的判据决定：`$(` 在单引号里当前层不展开，按普通
+      // 语句处理即可。一律退回「只认完整命令」会把同一行里完全无关的相邻语句
+      // （`cd /a && node -e '…`…`…'` 的 `cd` 段）一起锁死——那是另一类缺陷。
+      expect(buildBashApprovalPatterns("awk -F'\\\\' '{print $(NF-1)}'")).not.toEqual([]);
       // 不含 `$(` / 反引号的同类命令不受影响。
       expect(buildBashApprovalPatterns("awk -F'\\\\' '{print $NF}'")).not.toEqual([]);
     });
@@ -763,6 +767,53 @@ describe('bash-tools', () => {
         buildSuppressedStderrHint({
           command: 'grep -c "foo" notes.md 2>/dev/null',
           exitCode: 1,
+          kind: 'exit',
+        }),
+      ).toBeNull();
+    });
+  });
+
+  describe('buildEsmRequireHint', () => {
+    // 与 Node 22 的真实输出同形：模型最容易只看到「命令失败」就去重试同一个写法。
+    const nodeEsmError = [
+      'file:///tmp/probe.js:1',
+      "const fs = require('fs');",
+      '           ^',
+      '',
+      'ReferenceError: require is not defined in ES module scope, you can use import instead',
+      'This file is being treated as an ES module because it has a .js file extension and',
+      'package.json contains "type": "module".',
+    ].join('\n');
+
+    it('命中 Node 的 ESM require 错误时给出 import / .cjs 的改法', () => {
+      const hint = buildEsmRequireHint({
+        output: nodeEsmError,
+        exitCode: 1,
+        kind: 'exit',
+      });
+      expect(hint).toContain('ES module');
+      expect(hint).toContain('import');
+      expect(hint).toContain('.cjs');
+    });
+
+    it('正常退出时不提示（输出里出现同样文案也不触发）', () => {
+      expect(buildEsmRequireHint({ output: nodeEsmError, exitCode: 0, kind: 'exit' })).toBeNull();
+    });
+
+    it('超时 / 中止不提示，避免与既有的终止原因混淆', () => {
+      expect(
+        buildEsmRequireHint({ output: nodeEsmError, exitCode: 1, kind: 'timeout' }),
+      ).toBeNull();
+      expect(
+        buildEsmRequireHint({ output: nodeEsmError, exitCode: 1, kind: 'aborted' }),
+      ).toBeNull();
+    });
+
+    it('输出里没有该错误文案时不提示（不误伤普通非零退出）', () => {
+      expect(
+        buildEsmRequireHint({
+          output: 'grep: nope.ts: No such file or directory',
+          exitCode: 2,
           kind: 'exit',
         }),
       ).toBeNull();
@@ -1172,6 +1223,26 @@ describe('bash-tools', () => {
       // Hint is in the output so the model knows where to look.
       expect(result.output).toContain('Output truncated');
       expect(result.output).toContain('Full output saved to:');
+    });
+    it('preserves both ends and saves the entire output after the rolling window fills', async () => {
+      const expected = `开始\n${'中'.repeat(100_000)}\n结束\n`;
+      const result = await runBashCommand({
+        command: `node -e 'process.stdout.write("开始\\n" + "中".repeat(100000) + "\\n结束\\n")'`,
+        description: 'large output probe',
+        workdir,
+      });
+      expect(result.exitCode).toBe(0);
+      expect(result.truncated).toBe(true);
+      expect(result.output).toContain('开始\n');
+      expect(result.output).toContain('\n结束\n');
+      expect(result.output).not.toContain('\uFFFD');
+      expect(result.outputPath).toBeDefined();
+      if (!result.outputPath) throw new Error('expected full output path');
+      try {
+        expect(await readFile(result.outputPath, 'utf-8')).toBe(expected);
+      } finally {
+        await rm(result.outputPath, { force: true });
+      }
     });
   });
 

@@ -90,7 +90,7 @@ describe('tool-sandbox plugin hook integration (PR-D-Plugin)', () => {
   });
 
   it('tool.execute.before mutations to args reach the underlying tool', async () => {
-    _registerPluginForTest('test', {
+    await _registerPluginForTest('test', {
       'tool.execute.before': (_input, output) => {
         const args = output.args as Record<string, unknown>;
         // Plugin redacts a sensitive field before the tool sees it.
@@ -131,7 +131,7 @@ describe('tool-sandbox plugin hook integration (PR-D-Plugin)', () => {
   });
 
   it('tool.execute.after mutations to output flow back to the caller', async () => {
-    _registerPluginForTest('test', {
+    await _registerPluginForTest('test', {
       'tool.execute.after': (_input, output) => {
         // Plugin appends a marker to whatever the tool returned.
         output.output = { wrapped: true, original: output.output };
@@ -167,7 +167,7 @@ describe('tool-sandbox plugin hook integration (PR-D-Plugin)', () => {
   });
 
   it('tool.execute.after can flip isError to true via metadata', async () => {
-    _registerPluginForTest('test', {
+    await _registerPluginForTest('test', {
       'tool.execute.after': (_input, output) => {
         output.metadata['isError'] = true;
       },
@@ -197,7 +197,7 @@ describe('tool-sandbox plugin hook integration (PR-D-Plugin)', () => {
   });
 
   it('a throwing plugin does not break the tool call', async () => {
-    _registerPluginForTest('crashy', {
+    await _registerPluginForTest('crashy', {
       'tool.execute.before': () => {
         throw new Error('plugin crashed');
       },

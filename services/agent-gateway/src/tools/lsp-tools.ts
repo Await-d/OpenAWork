@@ -2,6 +2,7 @@ import { promises as fsp } from 'node:fs';
 import { dirname } from 'node:path';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { assertNotPolicyFilePath } from '@openAwork/agent-core';
 import type { ToolDefinition } from '@openAwork/agent-core';
 import {
   gotoDefinitionInputSchema,
@@ -224,6 +225,21 @@ async function applyTextEdits(filePath: string, edits: TextEdit[]): Promise<numb
   return edits.length;
 }
 
+/**
+ * 每个落盘路径都必须过策略文件判据。
+ *
+ * `lsp_rename` 是唯一一个「写盘路径由**外部进程**（语言服务器）决定」的工具：
+ * `WorkspaceEdit.changes` / `documentChanges` 的路径完全来自 LSP 响应，网关只做
+ * 「是否在工作区内」的校验（`assertWorkspacePathWithinRoot`）就无条件落盘。
+ *
+ * 正常情况下 `.agentignore` 不会进 LSP 工程，但它是唯一一个「写盘目标不受本仓库
+ * 代码约束」的入口，纵深防御上必须与其他五个写工具同口径——否则一个被诱导的
+ * 语言服务器（或恶意扩展）就能借 `lsp_rename` 改写策略文件。
+ */
+function assertNotPolicyEditPath(filePath: string): void {
+  assertNotPolicyFilePath('file', filePath);
+}
+
 async function applyWorkspaceEdit(edit: WorkspaceEdit | null): Promise<string> {
   if (!edit) {
     return 'No changes';
@@ -233,6 +249,7 @@ async function applyWorkspaceEdit(edit: WorkspaceEdit | null): Promise<string> {
   if (edit.changes) {
     for (const [uri, edits] of Object.entries(edit.changes)) {
       const filePath = uriToPath(uri);
+      assertNotPolicyEditPath(filePath);
       totalEdits += await applyTextEdits(filePath, edits);
       filesModified.push(filePath);
     }
@@ -242,23 +259,29 @@ async function applyWorkspaceEdit(edit: WorkspaceEdit | null): Promise<string> {
       if ('kind' in change) {
         if (change.kind === 'create') {
           const filePath = uriToPath(change.uri);
+          assertNotPolicyEditPath(filePath);
           await fsp.mkdir(dirname(filePath), { recursive: true });
           await fsp.writeFile(filePath, '', 'utf8');
           filesModified.push(filePath);
         } else if (change.kind === 'rename') {
           const oldPath = uriToPath(change.oldUri);
           const newPath = uriToPath(change.newUri);
+          // 两端都要判：改名到策略文件名，或从策略文件名改走，都会改变策略面。
+          assertNotPolicyEditPath(oldPath);
+          assertNotPolicyEditPath(newPath);
           await fsp.mkdir(dirname(newPath), { recursive: true });
           await fsp.rename(oldPath, newPath);
           filesModified.push(newPath);
         } else if (change.kind === 'delete') {
           const filePath = uriToPath(change.uri);
+          assertNotPolicyEditPath(filePath);
           await fsp.rm(filePath, { force: true });
           filesModified.push(filePath);
         }
         continue;
       }
       const filePath = uriToPath(change.textDocument.uri);
+      assertNotPolicyEditPath(filePath);
       totalEdits += await applyTextEdits(filePath, change.edits);
       filesModified.push(filePath);
     }

@@ -24,7 +24,6 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { z, type ZodTypeAny } from 'zod';
 import type { ToolDefinition } from '@openAwork/agent-core';
-import { truncateToolOutputUniversal } from './tool-output-truncator.js';
 import type { GatewayToolDefinition } from './tool-definitions.js';
 import { logGatewayWarn } from '../infra/gateway-logger.js';
 
@@ -228,9 +227,9 @@ async function loadToolModule(
         const result = await exportValue.execute(parsed, ctx);
         const output = typeof result === 'string' ? result : result.output;
 
-        // 落盘用存储上限（200k）；模型视图的 50k 上限在渲染历史时统一施加，
-        // 这样超限部分仍可经 read_tool_output 取回。
-        return truncateToolOutputUniversal(toolName, output);
+        // 不在执行入口截断：buildToolResultContent 会按会话和 toolCallId
+        // 将超过存储上限的全文 spill，模型视图在历史投影时再统一限额。
+        return output;
       },
     });
   }

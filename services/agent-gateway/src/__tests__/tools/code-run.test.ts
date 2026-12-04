@@ -1,4 +1,7 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
   CODE_RUN_ADMIN_TOOL_CALLS,
   CODE_RUN_CALL_PREVIEW_CHARS,
@@ -7,6 +10,7 @@ import {
   CODE_RUN_MAX_CODE_CHARS,
   CODE_RUN_MAX_TOOL_CALLS,
   CODE_RUN_REINDEX_TOOL_CALLS,
+  CODE_RUN_RESULT_MAX_CHARS,
   codeRunToolDefinition,
 } from '../../tools/code-tools.js';
 import type { SandboxHandlerContext } from '../../tools/sandbox/context.js';
@@ -21,6 +25,11 @@ import {
   resetShadowMarkers,
 } from '../../tools/sandbox/code-runtime/parked-run-shadow.js';
 import { buildSubCallIdentity } from '../../tools/sandbox/sub-call-identity.js';
+import {
+  readCodeRunResult,
+  codeRunResultSpillKey,
+} from '../../tools/sandbox/sub-call-output-spill.js';
+import { resolveToolOutputSpillPath } from '../../tools/tool-output-spill.js';
 import type { SandboxExecutionContext } from '../../tools/sandbox/session-context.js';
 
 /**
@@ -38,6 +47,8 @@ import type { SandboxExecutionContext } from '../../tools/sandbox/session-contex
 interface CodeRunOutput {
   ok: boolean;
   result: unknown;
+  /** 结论被裁剪时的原始字符数（未裁剪时缺席）。 */
+  resultTruncated?: number;
   logs: string[];
   logsTruncated: number;
   callsTruncated: number;
@@ -977,7 +988,7 @@ describe('run_code 调用额度分档', () => {
     expect(executed).toHaveLength(100);
   });
 
-  it('明细超过上限时封顶并回报省略条数', async () => {
+  it('明细超过完整档后降级成元数据保底（不丢条目）', async () => {
     const total = CODE_RUN_MAX_CALL_RECORDS + 10;
     const body = Array.from(
       { length: total },
@@ -990,10 +1001,17 @@ describe('run_code 调用额度分档', () => {
     const output = readOutput(result);
 
     expect(output.ok).toBe(true);
-    // 总量仍是真实的 210 —— 封顶只砍明细，不改事实。
+    // 总量仍是真实的 210 —— 封顶只砍明细正文，不改事实。
     expect(output.totalCalls).toBe(total);
-    expect(output.calls).toHaveLength(CODE_RUN_MAX_CALL_RECORDS);
-    expect(output.callsTruncated).toBe(10);
+    // 前 200 条是完整记录（带 preview），其余 10 条降级成元数据但**仍保留**：
+    // 用户要能看到「第 201 次跑了什么」，而不是只剩一个省略数字。
+    expect(output.calls).toHaveLength(total);
+    expect(output.callsTruncated).toBe(0);
+    expect(output.calls[0]!.preview).not.toContain('明细超出上限');
+    expect(output.calls[CODE_RUN_MAX_CALL_RECORDS]!.preview).toContain('明细超出上限');
+    // 降级记录仍带 tool / status，足以审计。
+    expect(output.calls[CODE_RUN_MAX_CALL_RECORDS]!.tool).toBe('read');
+    expect(output.calls[CODE_RUN_MAX_CALL_RECORDS]!.status).toBe('completed');
   });
 
   it('未超上限时明细完整、省略条数为 0', async () => {
@@ -1619,5 +1637,72 @@ describe('run_code 的 read 行窗口', () => {
     );
 
     expect(readOutput(result).calls[0]?.preview ?? '').not.toContain('truncated=true');
+  });
+});
+
+/**
+ * 结论超限的落盘通道。
+ *
+ * 20 000 字符以上的结论会被裁成「头部 + 提示」，网关同时把**完整序列化串**落盘，
+ * 前端据此提供「查看完整结论」（`GET /sessions/:id/sub-call-results/:toolCallId`）。
+ * 这里锁三件事：只有超限才落盘（未超限时写一份等于白花磁盘）、`resultTruncated`
+ * 报的是**裁剪前**的长度、读取面能原样取回。
+ */
+describe('结论超限时落盘', () => {
+  let dataDir = '';
+  const PREVIOUS_DATA_DIR = process.env['OPENAWORK_DATA_DIR'];
+
+  beforeAll(() => {
+    dataDir = mkdtempSync(join(tmpdir(), 'code-run-result-spill-'));
+    process.env['OPENAWORK_DATA_DIR'] = dataDir;
+  });
+
+  afterAll(() => {
+    if (PREVIOUS_DATA_DIR === undefined) {
+      delete process.env['OPENAWORK_DATA_DIR'];
+    } else {
+      process.env['OPENAWORK_DATA_DIR'] = PREVIOUS_DATA_DIR;
+    }
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  // 两条用例共用同一个 `toolCallId`（`makeCtx` 固定成 `call-code`），不先清掉
+  // 上一条的落盘，「未超限不落盘」会读到上一条写的文件而假失败。
+  beforeEach(() => {
+    const spillPath = resolveToolOutputSpillPath('session-1', codeRunResultSpillKey('call-code'));
+    if (spillPath !== null) rmSync(spillPath, { force: true });
+  });
+
+  it('超过上限时裁结论、报原始字符数，并把全文落盘', async () => {
+    const big = 'x'.repeat(CODE_RUN_RESULT_MAX_CHARS + 5_000);
+
+    const result = await handleCodeRunTool(
+      makeCtx({
+        code: `return ${JSON.stringify(big)};`,
+        executeNestedTool: makeEchoExecutor([]),
+      }),
+    );
+    const output = readOutput(result);
+
+    // 结论本体退化成「头部 + 提示」字符串，但类型仍是可读文本。
+    expect(typeof output.result).toBe('string');
+    expect(String(output.result)).toContain('结论已截断');
+    // 报的是裁剪前的长度（序列化后 = 内容 + 2 个引号）。
+    expect(output.resultTruncated).toBe(big.length + 2);
+
+    const stored = readCodeRunResult({ sessionId: 'session-1', toolCallId: 'call-code' });
+    expect(stored?.kind).toBe('json');
+    // 取回的是**原始值**，不是被裁剪的头部。
+    expect(stored?.value).toBe(big);
+  });
+
+  it('未超限时不落盘（读取面返回 null）', async () => {
+    const result = await handleCodeRunTool(
+      makeCtx({ code: 'return { ok: 1 };', executeNestedTool: makeEchoExecutor([]) }),
+    );
+    const output = readOutput(result);
+
+    expect(output.resultTruncated).toBeUndefined();
+    expect(readCodeRunResult({ sessionId: 'session-1', toolCallId: 'call-code' })).toBeNull();
   });
 });

@@ -49,6 +49,28 @@ const DESKTOP_CONTROL_MAX_BYTES = 8_000;
 const UNIVERSAL_MAX_BYTES = 50 * 1024;
 
 /**
+ * 委派工具：模型视图**豁免截断**（不是「更大的上限」，是完全不截）。
+ *
+ * 这三个名字是同一个工具（规范名 `subagent` + 历史别名 `task` / `delegate_task`）。
+ * 它们的输出正文是子代理的**最终结论**，是父代理据以决策的唯一信息，因此必须
+ * **完整**送达：head-keep 截断会让父代理只看到结论的前半截（句子被砍断，
+ * 「注意事项 / 未完成项 / 下一步」整段丢失），而截断标记虽然指引 `read_tool_output`，
+ * 父代理却往往直接把半截当成完整结论使用。
+ *
+ * 代价（已知且有意接受）：子代理若把整份文件贴进最终回复，父会话上下文会被这条
+ * 结果显著挤占。兜底是会话级自动压缩（`compaction/`），不是在传输层砍正文。
+ *
+ * **不要**把它们放回 `TRUNCATABLE_TOOLS`，也不要把「不截断」改成「提高上限」——
+ * 只要还有上限，就仍会出现「只收到一半」。
+ */
+const DELEGATION_TOOLS = new Set(['task', 'subagent', 'delegate_task']);
+
+/** 该工具的输出是否需要经过模型视图截断。 */
+function isExemptFromModelViewTruncation(toolName: string): boolean {
+  return DELEGATION_TOOLS.has(toolName.toLowerCase());
+}
+
+/**
  * Storage ceiling for the persisted tool result (pre-persist truncation).
  *
  * This is intentionally larger than the model-view ceiling: "超限落盘" means
@@ -78,10 +100,8 @@ const TRUNCATABLE_TOOLS = new Set([
   'skill_mcp',
   'webfetch',
   'web_fetch',
-  // 委派工具：历史别名 `task` 与规范名 `subagent` 同属一个工具，共用同一截断上限。
-  'task',
-  'subagent',
-  'delegate_task',
+  // 委派工具（`subagent` / 历史别名 `task` / `delegate_task`）**不在**此集合内：
+  // 它们不参与模型视图截断，见 `DELEGATION_TOOLS`。
   'mcp_call',
   'workspace_review_diff',
   'desktop_automation',
@@ -223,7 +243,13 @@ function truncateByLinesAndBytes(
  * Model-view only: the truncated form is what the model reads from history.
  * Storage keeps the larger pre-persist form (see `truncateToolOutputUniversal`).
  */
-export function truncateToolOutput(toolName: string, output: string): string {
+export function truncateToolOutput(
+  toolName: string,
+  output: string,
+  options?: { isError?: boolean },
+): string {
+  // 结构化委派结论在请求组装时按预算替换为引用，错误文本仍走通用预览。
+  if (!options?.isError && isExemptFromModelViewTruncation(toolName)) return output;
   const maxBytes = getToolMaxBytes(toolName);
   const result = truncateByLinesAndBytes(output, maxBytes);
   return result.truncated ? result.text + TRUNCATION_NOTICE : output;
@@ -277,6 +303,8 @@ export function truncateToolOutputDynamic(
   output: string,
   context: { userId: string; modelId: string; presetContextWindow?: number },
 ): string {
+  // 委派工具不受动态缩放影响（同 `truncateToolOutput`）。
+  if (isExemptFromModelViewTruncation(toolName)) return output;
   const maxBytes = getToolMaxBytesDynamic(
     toolName,
     context.userId,
@@ -288,8 +316,8 @@ export function truncateToolOutputDynamic(
 }
 
 /**
- * Dynamic truncation for both string and object types.
- * Combines `truncateToolOutputUniversal` with dynamic context-aware scaling.
+ * Dynamic truncation for both string and object types in the model view.
+ * Persisted output remains untouched; `buildToolResultContent` owns spill and storage limits.
  */
 export function truncateToolOutputDynamicUniversal(
   toolName: string,

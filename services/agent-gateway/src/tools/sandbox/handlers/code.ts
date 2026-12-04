@@ -24,27 +24,29 @@ import type { BatchSubToolProgress } from '@openAwork/shared';
 import { logGatewayInfo, logGatewayWarn } from '../../../infra/gateway-logger.js';
 import {
   CODE_RUN_CALL_PREVIEW_CHARS,
-  CODE_RUN_DISALLOWED,
   CODE_RUN_LOG_LINE_MAX_CHARS,
   CODE_RUN_LOG_MAX_ENTRIES,
   CODE_RUN_MAX_CALL_RECORDS,
+  CODE_RUN_MAX_METADATA_CALLS,
   CODE_RUN_MAX_CODE_CHARS,
-  CODE_RUN_MAX_READ_TOOL_CALLS,
-  CODE_RUN_MAX_TOOL_CALLS,
+  CODE_RUN_QUOTA_TIER_LABEL,
   CODE_RUN_READ_ONLY_TOOLS,
   type CodeRunFailureKind,
   CODE_RUN_RESULT_MAX_CHARS,
   CODE_RUN_TIMEOUT_DEFAULT_MS,
   CODE_RUN_TIMEOUT_MAX_MS,
   isCodeRunDisabled,
+  isCodeRunDisallowedTool,
+  resolveCodeRunCallQuota,
 } from '../../code-tools.js';
+import { getCanonicalToolName } from '../../tool-visible-names.js';
 import { getCodeRuntimeProvider } from '../code-runtime/index.js';
 import type { CodeRuntimeRunResult } from '../code-runtime/index.js';
 import { consumePendingCodeRun, recordPendingCodeRun } from '../code-runtime/parked-run-shadow.js';
 import { grantCodeRunDelegation } from '../code-runtime/code-run-delegation.js';
 import { revokeCodeRunDelegation } from '../code-runtime/code-run-delegation.js';
 import { scanCodeSubCalls } from '../code-runtime/sub-call-scan.js';
-import { spillSubCallOutput } from '../sub-call-output-spill.js';
+import { spillCodeRunResult, spillSubCallOutput } from '../sub-call-output-spill.js';
 import type { SandboxHandlerContext } from '../context.js';
 import {
   buildReplayDivergenceNotice,
@@ -163,6 +165,35 @@ function reorderBashResultForPreview(output: unknown): unknown {
   };
 }
 
+/** 元数据保底记录的 preview 占位。
+ *
+ * 不用空串：空串与「这条调用真的没有输出」不可区分，用户会以为工具跑出了空结果。
+ * 也不报错——它是正常的封顶降级，不是异常。
+ */
+const OMITTED_CALL_PREVIEW = '（明细超出上限，仅保留工具名、状态与耗时）';
+
+/**
+ * 把一条子调用记录收进 `calls[]`，超出明细上限时降级成「仅元数据」。
+ *
+ * 返回 false 表示连元数据档都满了，调用方负责累加 `callsTruncated`。
+ *
+ * 两档上限而不是一档：完整记录带 300 字符 preview（模型可见，200 条 ≈ 70KB），
+ * 元数据记录只留 tool / status / 耗时（200 条 ≈ 24KB）。只做第一档时，第 201 次
+ * 调用在界面上就只剩一个数字 —— 而「跑了几百次 read」恰恰是 PTC 的主力场景，
+ * 那几百次读至少要能在明细里被数出来。
+ */
+function pushCallRecord(calls: CodeRunCallRecord[], record: CodeRunCallRecord): boolean {
+  if (calls.length < CODE_RUN_MAX_CALL_RECORDS) {
+    calls.push(record);
+    return true;
+  }
+  if (calls.length < CODE_RUN_MAX_CALL_RECORDS + CODE_RUN_MAX_METADATA_CALLS) {
+    calls.push({ ...record, preview: OMITTED_CALL_PREVIEW });
+    return true;
+  }
+  return false;
+}
+
 /** 把任意值压成一行预览；超过 `CODE_RUN_CALL_PREVIEW_CHARS` 截断并标注。 */
 function buildPreview(output: unknown): string {
   const text = stringifyUnknown(shrinkOpaquePreviewFields(reorderBashResultForPreview(output)));
@@ -235,7 +266,21 @@ function buildSubCallPreview(tool: string, output: unknown): string {
  * 前端与模型都依赖 `result` 的实际类型（对象/数组/数字），统一转成字符串会
  * 让「返回了 3 条」变成「返回了 "3"」。
  */
-function clipResult(value: unknown): { value: unknown; invalid: boolean } {
+interface ClippedResult {
+  value: unknown;
+  invalid: boolean;
+  /**
+   * 被截断时的**完整**序列化串（供落盘）。
+   *
+   * 只有超限才出现：未截断时不需要落盘（结论已经原样在 output 里），
+   * 无法序列化时也没有可落盘的东西。
+   */
+  truncatedSerialized?: string;
+  /** 被截断时的原始字符数（前端据此决定要不要给「完整结论」入口）。 */
+  truncatedChars?: number;
+}
+
+function clipResult(value: unknown): ClippedResult {
   if (value === undefined) return { value: null, invalid: false };
   let serialized: string;
   try {
@@ -249,6 +294,8 @@ function clipResult(value: unknown): { value: unknown; invalid: boolean } {
   return {
     value: `${serialized.slice(0, CODE_RUN_RESULT_MAX_CHARS)}…（结论已截断，共 ${serialized.length} 字符）`,
     invalid: false,
+    truncatedSerialized: serialized,
+    truncatedChars: serialized.length,
   };
 }
 
@@ -258,10 +305,84 @@ function formatLogArg(value: unknown): string {
   return stringifyUnknown(value);
 }
 
-/** `tools.call(name, params)` 的入参归一：非对象一律当空参数，而不是报错。 */
-function toParameters(value: unknown): Record<string, unknown> {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
-  return value as Record<string, unknown>;
+/**
+ * 单主参数工具：字符串入参映射到哪个字段。
+ *
+ * 只收「第一个参数就是全部语义」的工具。`write` / `edit` 需要多个字段，把字符串
+ * 塞进 `path` 只会掩盖真正的缺参错误 —— 那类工具保持「非对象即空参数」。
+ */
+const PRIMARY_ARGUMENT_KEY: Readonly<Record<string, string>> = {
+  read: 'path',
+  list: 'path',
+  glob: 'pattern',
+  grep: 'pattern',
+  bash: 'command',
+  interactive_bash: 'tmux_command',
+  webfetch: 'url',
+  websearch: 'query',
+  codesearch: 'query',
+  ast_grep_search: 'pattern',
+  look_at: 'file_path',
+};
+
+/**
+ * `tools.call(name, params)` 的入参归一。
+ *
+ * 三种形态：
+ * - **对象** → 原样使用。
+ * - **字符串** → 映射到该工具的主参数（`tools.read('a.ts')` → `{ path: 'a.ts' }`）。
+ *   模型很自然会这么写，而旧实现把非对象一律当空参数，于是 `tools.read('a.ts')`
+ *   变成 `read({})` 并报「path: Required」—— 错误信息指向「你忘了传 path」，
+ *   真实原因是「你把参数直接传了」，模型通常要试错一两轮才学会。
+ * - 其它（null / undefined / 数组 / 数字）→ 空对象，保持旧的保守行为。
+ */
+function toParameters(tool: string, value: unknown): Record<string, unknown> {
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    return value as Record<string, unknown>;
+  }
+  if (typeof value === 'string') {
+    const key = PRIMARY_ARGUMENT_KEY[tool];
+    if (key !== undefined) return { [key]: value };
+  }
+  return {};
+}
+
+/**
+ * 禁止子工具的拒绝理由。
+ *
+ * 五种原因不可混用 —— 说错原因会让模型照着错误的指引重试，白丢一整轮：
+ * - 嵌套编排（`batch` / `run_code`）：审批上下文无法追踪
+ * - 续跑机制不兼容（`question`）：回答由 `/questions/reply` 续跑，回填不到代码里
+ * - 必然超时（`subagent` / `task`）：子代理几分钟 vs `run_code` 的 120s 预算
+ * - 会话级副作用（`EnterPlanMode` / `ExitPlanMode`）：UI 上没有可追溯的工具卡
+ * - 其余（`mcp_*`）：需要独立的权限审计与审批流
+ */
+function describeDisallowedSubTool(tool: string, canonical: string): string {
+  if (canonical === 'run_code' || canonical === 'batch') {
+    return `${tool} 不能作为 run_code 的子调用：嵌套编排会让审批上下文无法追踪。请把它拆到顶层单独发起。`;
+  }
+  if (canonical === 'question') {
+    return (
+      `${tool} 不能在 run_code 内提问：它的回答由网关侧独立续跑（/questions/reply），` +
+      '而 run_code 的子调用 id 在历史里没有对应的 tool_use，回答无法回填到代码里，' +
+      '这次执行也不会继续。请把提问拆到顶层单独发起，拿到答案后再决定是否用 run_code 编排后续步骤。'
+    );
+  }
+  if (canonical === 'subagent' || canonical === 'task') {
+    return (
+      `${tool} 不能在 run_code 内委派：子代理通常要跑几分钟，而 run_code 的默认预算是 120s —— ` +
+      '在这里等待必然超时中止，子代理却仍在后台继续，结束后以通知形式回到会话。' +
+      '请把委派拆到顶层单独发起，用 run_in_background: true 启动后靠 background_output 轮询。'
+    );
+  }
+  if (canonical === 'EnterPlanMode' || canonical === 'ExitPlanMode') {
+    return (
+      `${tool} 不能在 run_code 内切换计划模式：它会修改会话级设置（metadata），` +
+      '而 run_code 的子调用只留一行摘要，用户无法在界面上判断模式为什么变了。' +
+      '请把它拆到顶层单独发起。'
+    );
+  }
+  return `${tool} 需要独立的权限审计与审批流，不能在 run_code 内执行。请把它拆到顶层单独发起。`;
 }
 
 /**
@@ -291,6 +412,36 @@ function readRestoredFullValue(value: unknown): unknown {
   const shaped = value as { kind?: unknown; value?: unknown };
   if (shaped.kind !== 'string' && shaped.kind !== 'json') return undefined;
   return shaped.value;
+}
+
+/**
+ * 子调用返回值统一成「纯 JSON 值」再交给脚本。
+ *
+ * 脚本侧与 `calls[].preview` 必须看到**同一份数据**：preview 是 `JSON.stringify`
+ * 的头部，而脚本拿到的是 output 的原始对象。类实例、跨 realm 包装对象、带
+ * `toJSON` / getter 的结构在 stringify 时正常，按字段访问却可能取不到值 ——
+ * 归一化把两边拉到同一表示上；不可序列化（循环引用 / BigInt）时抛明确错误。
+ * `undefined` 原样保留（工具可以合法地不返回内容）。
+ *
+ * **它挡不住「字段值本身被污染」**：2026-12 那次 `JSON.parse(res.content)` 抛
+ * `Unable to parse JSON string`，根因是 `read` 的 `content` 被追加了目录级
+ * AGENTS.md（见 `tool-sandbox.ts` 注入点的 `scriptConsumedOutput` 判据），而 JSON 往返
+ * 会**原样保留**那段尾巴。排查同类症状时看 `calls[].preview` 的**尾部**，不要
+ * 只看头部 —— 追加内容总是落在末尾，300 字符的头部与真实文件开头逐字相同。
+ */
+function normalizeSubCallOutput(tool: string, output: unknown): unknown {
+  if (output === undefined) return undefined;
+  let serialized: string | undefined;
+  try {
+    serialized = JSON.stringify(output);
+  } catch (error) {
+    throw new Error(
+      `子工具 ${tool} 的返回值无法序列化为 JSON（脚本只能消费 JSON 值）：` +
+        `${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  if (serialized === undefined) return undefined;
+  return JSON.parse(serialized);
 }
 
 /** 宿主计时器句柄。按 `clear*` 的入参类型取，DOM / Node 两种 lib 下都对得上。 */
@@ -486,6 +637,14 @@ export async function handleCodeRunTool(
   /** 只读 / 有副作用分开计数：两者额度不同，混在一起就退化成统一上限。 */
   let readOnlyCallCount = 0;
   let sideEffectCallCount = 0;
+  /**
+   * 管理类 / 重索引的**专项**计数。
+   *
+   * 它们同时占副作用总账（`sideEffectCallCount`）**且**另受更紧的专项上限约束：
+   * 只算专项会让「5 个管理 + 50 个 bash」变成 55 次副作用，超出原设计。
+   */
+  let adminCallCount = 0;
+  let reindexCallCount = 0;
   /** 因明细封顶而未落 `calls[]` 的条数。 */
   let droppedCallRecords = 0;
   let degradedCalls = 0;
@@ -553,25 +712,42 @@ export async function handleCodeRunTool(
     const tool = typeof toolNameRaw === 'string' ? toolNameRaw.trim() : '';
     if (!tool) throw new Error('tools.call(name, parameters) 需要一个非空的工具名。');
     if (abortedReason) throw new Error(`run_code 已中止：${abortedReason}`);
-    // 预算按副作用分档：未登记的工具一律按有副作用算（fail-closed），
-    // 因此新增工具不会静默继承放宽后的只读额度。
+    // 额度分两层：**总账**（只读 400 / 副作用 50）与**专项**（管理类 5 / 重索引 1）。
+    // 未登记的工具一律按有副作用算（fail-closed），因此新增工具不会静默继承放宽后的额度。
     const isReadOnly = CODE_RUN_READ_ONLY_TOOLS.has(tool);
-    const usedCalls = isReadOnly ? readOnlyCallCount : sideEffectCallCount;
-    const callBudget = isReadOnly ? CODE_RUN_MAX_READ_TOOL_CALLS : CODE_RUN_MAX_TOOL_CALLS;
-    if (usedCalls >= callBudget) {
+    const quota = resolveCodeRunCallQuota(tool);
+    const usedLedger = isReadOnly ? readOnlyCallCount : sideEffectCallCount;
+    if (usedLedger >= quota.ledgerBudget) {
+      const ledgerLabel = isReadOnly
+        ? CODE_RUN_QUOTA_TIER_LABEL.read
+        : CODE_RUN_QUOTA_TIER_LABEL.sideEffect;
       failureKind ??= 'call-limit';
       throw new Error(
-        `单次 run_code 最多 ${callBudget} 次${isReadOnly ? '只读' : '有副作用'}工具调用，已用尽。` +
+        `单次 run_code 最多 ${quota.ledgerBudget} 次${ledgerLabel}工具调用，已用尽。` +
           '请收敛循环条件后重试，或改用 batch 分批执行。',
       );
     }
+    if (quota.tierBudget !== undefined) {
+      const usedTier = quota.tier === 'admin' ? adminCallCount : reindexCallCount;
+      if (usedTier >= quota.tierBudget) {
+        const tierLabel = CODE_RUN_QUOTA_TIER_LABEL[quota.tier];
+        failureKind ??= 'call-limit';
+        throw new Error(
+          `单次 run_code 最多 ${quota.tierBudget} 次${tierLabel}工具调用，已用尽。` +
+            '这类操作影响的是长期配置或整库索引（不在审查面板里、事后没有 diff 可看），' +
+            '请把它们拆到顶层逐个发起，而不是在循环里重复调用。',
+        );
+      }
+    }
     if (isReadOnly) readOnlyCallCount += 1;
     else sideEffectCallCount += 1;
+    if (quota.tier === 'admin') adminCallCount += 1;
+    else if (quota.tier === 'reindex') reindexCallCount += 1;
     if (!isReadOnly) sideEffectOrdinal += 1;
 
     const index = callCount;
     callCount += 1;
-    const parameters = withRunCodeReadDefaults(tool, toParameters(parametersRaw));
+    const parameters = withRunCodeReadDefaults(tool, toParameters(tool, parametersRaw));
     const identity = buildSubCallIdentity(tool, parameters);
     progressStates[index] = { index, tool, status: 'running' };
     inFlightCalls.set(index, { tool, identity, startedAt: Date.now() });
@@ -584,12 +760,9 @@ export async function handleCodeRunTool(
       // 结算即离开「在途」表：再晚到的 settle 不应把同一条重复计入收尾补录。
       inFlightCalls.delete(index);
       // 明细封顶：这些记录会原样进 tool_result（模型可见）。只读额度放宽到 400 后，
-      // 不封顶就是 ~120KB 的上下文炸弹。超出部分只计数，总量仍由 `totalCalls` 表达。
-      if (calls.length < CODE_RUN_MAX_CALL_RECORDS) {
-        calls.push(record);
-      } else {
-        droppedCallRecords += 1;
-      }
+      // 不封顶就是 ~120KB 的上下文炸弹。超出的先降级成元数据（仍可审计），
+      // 再超才真正丢弃并计入 `callsTruncated`（总量仍由 `totalCalls` 表达）。
+      if (!pushCallRecord(calls, record)) droppedCallRecords += 1;
       progressStates[index] = {
         index,
         tool,
@@ -604,11 +777,10 @@ export async function handleCodeRunTool(
       emitProgress();
     };
 
-    if (CODE_RUN_DISALLOWED.has(tool)) {
-      const reason =
-        tool === 'run_code' || tool === 'batch'
-          ? `${tool} 不能作为 run_code 的子调用：嵌套编排会让审批上下文无法追踪。请把它拆到顶层单独发起。`
-          : `${tool} 需要独立的权限审计与审批流，不能在 run_code 内执行。请把它拆到顶层单独发起。`;
+    // 判定必须经名字归一：模型写的是可见名（`AskUserQuestion`），而清单登记的是
+    // 规范名（`question`）。直接 `has(tool)` 会让禁止静默失效。
+    if (isCodeRunDisallowedTool(tool)) {
+      const reason = describeDisallowedSubTool(tool, getCanonicalToolName(tool));
       settle({ tool, identity, status: 'skipped', isError: true, preview: reason });
       failureKind ??= 'blocked-tool';
       throw new Error(reason);
@@ -652,6 +824,11 @@ export async function handleCodeRunTool(
             : '';
       const isError = cached.isError === true || prior.isError;
       // 落盘命中时**不算降级**：拿回的是真值，不是预览。
+      //
+      // 真值缺失时返回 preview 包（带 `__resumed` 标记）是**刻意契约**，不要改成
+      // 抛错：序号复用只服务副作用工具，重跑会做第二遍，而中止会让「用户批准后
+      // 继续」整段失败。代价是脚本可能把缺字段的对象当成正常输出 —— 消费方必须
+      // 先判 `__resumed`，`calls[].preview` 与它同源、可用来核对拿到了什么。
       if (restoredFull === undefined) degradedCalls += 1;
       settle({
         tool,
@@ -710,6 +887,10 @@ export async function handleCodeRunTool(
       result = await ctx.executeNestedTool({
         executionContext: nestedExecutionContext,
         request: subRequest,
+        // 子结果只被代码消费、不进模型上下文：注入类机制（目录级 AGENTS.md）必须
+        // 跳过，否则脚本拿到的 `content` 不再是文件原文。
+        // `batch` 不传这个标记 —— 它的子结果回到模型上下文，注入对它同样有用。
+        scriptConsumedOutput: true,
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -770,7 +951,7 @@ export async function handleCodeRunTool(
       // 的结果就是「预览里看得见、错误里看不见」。
       throw new Error(`工具 ${tool} 返回错误：${buildSubCallPreview(tool, result.output)}`);
     }
-    return result.output;
+    return normalizeSubCallOutput(tool, result.output);
   };
 
   /**
@@ -779,7 +960,14 @@ export async function handleCodeRunTool(
    * 两种写法都要支持：`tools.call('read', {...})` 与 `tools.read({...})`。
    * **必须显式挡掉 `then`**：否则 `await tools`（或任何 await 到该对象的路径）
    * 会把它当成 thenable 去调用 `tools.then(...)`，返回一个函数后 await 永远不落定。
+   *
+   * **自省**：`ownKeys` / `has` / `getOwnPropertyDescriptor` 三个 trap 必须一起实现，
+   * 模型才能在代码里发现「有哪些工具可用」（`Object.keys(tools)` / `'read' in tools`）。
+   * 只实现 `ownKeys` 不够 —— `Object.keys` 还会读 descriptor 的 `enumerable`，缺了它
+   * 依然返回空数组；只实现 `has` 也不够 —— 模型写不出名字就无从探测。
    */
+  const availableSubTools = ctx.listAvailableSubTools?.() ?? [];
+  const availableSubToolSet = new Set(availableSubTools);
   const toolsProxy = new Proxy(
     {},
     {
@@ -790,6 +978,22 @@ export async function handleCodeRunTool(
           return (name: unknown, parameters?: unknown) => invokeTool(name, parameters);
         }
         return (parameters?: unknown) => invokeTool(property, parameters);
+      },
+      has(_target, property) {
+        if (typeof property !== 'string') return false;
+        return property === 'call' || availableSubToolSet.has(property);
+      },
+      ownKeys() {
+        // `call` 也要出现在列表里：它是唯一能传「动态工具名」的入口，
+        // 模型从 `Object.keys` 看不出它就只能靠猜。
+        return [...new Set([...availableSubTools, 'call'])];
+      },
+      getOwnPropertyDescriptor(_target, property) {
+        if (typeof property !== 'string') return undefined;
+        if (property === 'call' || availableSubToolSet.has(property)) {
+          return { configurable: true, enumerable: true, writable: true, value: undefined };
+        }
+        return undefined;
       },
     },
   );
@@ -857,6 +1061,17 @@ export async function handleCodeRunTool(
   if (clipped?.invalid === true) {
     failureKind ??= 'invalid-output';
   }
+  // 结论超限：把完整序列化串落盘，前端才能提供「查看完整结论」入口。
+  //
+  // 与子调用全文同一套生命周期（7 天过期、会话删除即清），写失败只告警 ——
+  // 落盘不成功只代表前端少了那个按钮，不能让一次已经成功的执行变成失败。
+  if (clipped?.truncatedSerialized !== undefined) {
+    spillCodeRunResult({
+      sessionId: ctx.sessionId,
+      toolCallId: request.toolCallId,
+      serialized: clipped.truncatedSerialized,
+    });
+  }
 
   // 重放不一致：上次已完成的副作用调用这次没被取回，而是重新执行了。
   // 判据要求「残留 + 本轮真的执行过同名副作用工具」，两条同时成立才报，
@@ -909,8 +1124,7 @@ export async function handleCodeRunTool(
         'run_code 结束时该子调用仍未结算（预算耗尽或代码未 await），结果未被记录：副作用可能已发生，重试前请先核实。',
       durationMs: Date.now() - entry.startedAt,
     };
-    if (calls.length < CODE_RUN_MAX_CALL_RECORDS) calls.push(record);
-    else droppedCallRecords += 1;
+    if (!pushCallRecord(calls, record)) droppedCallRecords += 1;
   }
 
   return {
@@ -919,6 +1133,9 @@ export async function handleCodeRunTool(
     output: {
       ok: !isError,
       result: resultValue,
+      // 结论被截断时带上原始字符数：前端据此显示「共 N 字符」并给「查看完整结论」入口。
+      // 缺席 = 未截断（绝大多数调用），不需要额外判断文案。
+      ...(clipped?.truncatedChars === undefined ? {} : { resultTruncated: clipped.truncatedChars }),
       logs,
       logsTruncated: droppedLogs,
       // 快照：迟到结算会继续改内部数组，回执必须是确定的（否则同一份结果会随时序变化）。

@@ -270,7 +270,26 @@ export interface SandboxHandlerContext {
   readonly executeNestedTool: (input: {
     request: ToolCallRequest;
     executionContext?: SandboxExecutionContext | undefined;
+    /**
+     * 子结果由**脚本**消费（`run_code`），不注入任何「给模型看的上下文」。
+     *
+     * **`batch` 不传**：它的子结果会原样回到模型上下文，注入目录级 AGENTS.md 对模型
+     * 同样有用。两者共用本方法，但「结果给谁看」不同 —— 注入类机制按这个区分，
+     * 而不是按「是不是嵌套」。
+     */
+    scriptConsumedOutput?: boolean;
   }) => Promise<ToolCallResult>;
+  /**
+   * 当前会话**可以**作为 `run_code` 子调用发起的工具名。
+   *
+   * 由门面注入（它持有实例白名单），`run_code` 用它实现 `Object.keys(tools)` /
+   * `'read' in tools` 的自省 —— 没有它，模型在代码里根本发现不了「有哪些工具可用」，
+   * 只能靠外部 system prompt 的目录硬猜。
+   *
+   * 未注入时自省为空（模型仍可直接调用，只是看不见清单）。排除 `CODE_RUN_DISALLOWED`
+   * 是必须的：否则模型从 `Object.keys` 看到 `batch` 可用、调用却失败，两处口径矛盾。
+   */
+  readonly listAvailableSubTools?: () => readonly string[];
 }
 
 export async function applyToolExecuteBeforeHook(

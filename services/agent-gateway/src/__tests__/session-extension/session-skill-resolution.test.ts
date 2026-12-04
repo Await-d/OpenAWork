@@ -328,3 +328,52 @@ describe('会话技能当前性判定（生产共用实现）', () => {
     ).toBeNull();
   });
 });
+
+/**
+ * 会话技能读路径的纵深防御。
+ *
+ * 与 MCP 侧同口径：手里有 caller 身份时按 user_id 过滤。另加一条**不变量守卫**——
+ * 读路径不得依赖「设置行存在」，因为 readSessionOwnerUserId 在缺行时返回 '-'
+ * 这个资源身份哨兵而不是用户 id，把它当 owner 去过滤会让整个技能层静默清空。
+ */
+describe('会话技能读路径的 user_id 纵深防御', () => {
+  const OTHER_USER = 'u-skill-layer-other';
+  const REF = 'skill:session:guarded';
+
+  beforeEach(() => {
+    db.sqliteRun("INSERT OR IGNORE INTO users (id, email, password_hash) VALUES (?, ?, 'x')", [
+      OTHER_USER,
+      OTHER_USER + '@example.com',
+    ]);
+    const manifest = JSON.parse(manifestFor('guarded')) as unknown;
+    store.upsertSessionSkill({
+      sessionId: SESSION,
+      ownerUserId: USER,
+      resourceRef: REF,
+      skillId: 'guarded',
+      sourceId: 'builtin',
+      version: '1.0.0',
+      manifest,
+      contentDigest: store.computeSessionExtensionDigest(manifest),
+      expectedRevision: 0,
+    });
+  });
+
+  it('传错 ownerUserId 时读不到条目，传对时读得到', () => {
+    expect(store.listSessionSkills(SESSION, USER).map((row) => row.resourceRef)).toEqual([REF]);
+    expect(store.listSessionSkills(SESSION, OTHER_USER)).toEqual([]);
+    expect(store.getSessionSkill(SESSION, REF, USER)?.skillId).toBe('guarded');
+    expect(store.getSessionSkill(SESSION, REF, OTHER_USER)).toBeUndefined();
+  });
+
+  it('设置行缺失时技能层仍完整解析（读路径不得依赖设置行存在）', () => {
+    // 「有技能行、无设置行」今天不可达：upsert 会顺带建设置行，删除路径也把两者一起清。
+    // 但它正是「将来新增独立重置 / 迁移清理路径」时的默认形态，且后果是静默清空，
+    // 所以把这条不变量钉在测试里，而不是只写在注释里。
+    db.sqliteRun('DELETE FROM session_extension_settings WHERE session_id = ?', [SESSION]);
+    expect(store.listSessionSkills(SESSION)).toHaveLength(1);
+    expect(layer.resolveSessionSkillLayer(SESSION).entries.map((entry) => entry.skillId)).toContain(
+      'guarded',
+    );
+  });
+});

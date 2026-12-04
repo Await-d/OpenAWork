@@ -211,6 +211,101 @@ describe('injectDirectoryAgentsIntoReadResult', () => {
     expect(onError).toHaveBeenCalledTimes(1);
     expect(result).toEqual(original);
   });
+
+  /**
+   * `workspaceRoot === null` 是**未绑定工作目录会话**的常态（渠道会话不写
+   * `workingDirectory`，`getSessionWorkspaceRoot` 因此返回 null）。
+   *
+   * 两条用例一起锁住新契约：① 文件同目录的 AGENTS.md 仍然注入（该给的规则不能丢）；
+   * ② 不向上越界 —— 否则 `findNearestAgentsFile` 在无 stopAt 时把 `stopDir` 设成
+   * 文件系统根，会把 `/home/user/AGENTS.md` 或别的项目的规则塞进上下文。
+   */
+  it('工作区根为 null 时仍注入文件同目录的 AGENTS.md', async () => {
+    const workspaceRoot = await createWorkspace();
+    const subDirectory = join(workspaceRoot, 'sub');
+    await mkdir(subDirectory, { recursive: true });
+    await writeFile(join(subDirectory, 'AGENTS.md'), 'SUB RULES', 'utf8');
+    const filePath = join(subDirectory, 'file.ts');
+    await writeFile(filePath, 'body\n', 'utf8');
+
+    const result = await injectDirectoryAgentsIntoReadResult(makeReadResult(filePath), {
+      sessionId: 'session-1',
+      workspaceRoot: null,
+      injector: new DirectoryAgentsInjectorImpl(),
+      tracker: new DirectoryAgentsInjectionTracker(),
+    });
+
+    expect(readContent(result)).toContain('SUB RULES');
+  });
+
+  it('工作区根为 null 时不向上越界（祖先目录的 AGENTS.md 不注入）', async () => {
+    const workspaceRoot = await createWorkspace();
+    await writeFile(join(workspaceRoot, 'AGENTS.md'), 'ANCESTOR RULES', 'utf8');
+    const subDirectory = join(workspaceRoot, 'sub');
+    await mkdir(subDirectory, { recursive: true });
+    const filePath = join(subDirectory, 'file.ts');
+    await writeFile(filePath, 'body\n', 'utf8');
+
+    const result = await injectDirectoryAgentsIntoReadResult(makeReadResult(filePath), {
+      sessionId: 'session-1',
+      workspaceRoot: null,
+      injector: new DirectoryAgentsInjectorImpl(),
+      tracker: new DirectoryAgentsInjectionTracker(),
+    });
+
+    // 完全未改写：既不注入祖先的规则，也不留下任何附加文字。
+    expect(readContent(result)).toBe('file body');
+  });
+
+  /**
+   * 第二条越界路径：**文件在工作区之外**（渠道 `readablePathPrefixes` / `allowReadHome`、
+   * ACL 放宽都允许读到工作区以外的文件）。
+   *
+   * `findNearestAgentsFile` 的循环出口只有 `currentDir === stopDir` 与
+   * `parent === currentDir`，文件不在工作区下时前者永远不成立 —— 于是它同样一路扫到
+   * 文件系统根，把沿途遇到的任意 AGENTS.md 注入进上下文。
+   */
+  it('文件在工作区之外时不向上越界（工作区外的祖先 AGENTS.md 不注入）', async () => {
+    const workspaceRoot = await createWorkspace();
+    await writeFile(join(workspaceRoot, 'AGENTS.md'), 'ROOT RULES', 'utf8');
+
+    const outside = await createWorkspace();
+    await writeFile(join(outside, 'AGENTS.md'), 'OUTSIDE ANCESTOR RULES', 'utf8');
+    const outsideSub = join(outside, 'sub');
+    await mkdir(outsideSub, { recursive: true });
+    const filePath = join(outsideSub, 'file.ts');
+    await writeFile(filePath, 'body\n', 'utf8');
+
+    const result = await injectDirectoryAgentsIntoReadResult(makeReadResult(filePath), {
+      sessionId: 'session-1',
+      workspaceRoot,
+      injector: new DirectoryAgentsInjectorImpl(),
+      tracker: new DirectoryAgentsInjectionTracker(),
+    });
+
+    // 旧实现：从 outside/sub 向上命中 outside/AGENTS.md 并注入（越界）。
+    // 新实现：边界收敛到 outside/sub，什么都不注入。
+    expect(readContent(result)).toBe('file body');
+  });
+
+  it('文件在工作区之外时仍注入其同目录的 AGENTS.md', async () => {
+    const workspaceRoot = await createWorkspace();
+    const outside = await createWorkspace();
+    const outsideSub = join(outside, 'sub');
+    await mkdir(outsideSub, { recursive: true });
+    await writeFile(join(outsideSub, 'AGENTS.md'), 'OUTSIDE SUB RULES', 'utf8');
+    const filePath = join(outsideSub, 'file.ts');
+    await writeFile(filePath, 'body\n', 'utf8');
+
+    const result = await injectDirectoryAgentsIntoReadResult(makeReadResult(filePath), {
+      sessionId: 'session-1',
+      workspaceRoot,
+      injector: new DirectoryAgentsInjectorImpl(),
+      tracker: new DirectoryAgentsInjectionTracker(),
+    });
+
+    expect(readContent(result)).toContain('OUTSIDE SUB RULES');
+  });
 });
 
 describe('DirectoryAgentsInjectionTracker', () => {

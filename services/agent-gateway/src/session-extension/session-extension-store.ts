@@ -331,6 +331,39 @@ function safeParseJson(raw: string): unknown {
 }
 
 /**
+ * 会话级读路径的 owner 过滤片段。
+ *
+ * 统一在这里拼，避免两类漂移：
+ *   1. 「技能带过滤、MCP 不带」——同一个响应里两套口径；
+ *   2. 同一个函数里的两个 SQL 分支被改漏一个（例如只给过滤分支补了 `ORDER BY`）。
+ *
+ * `clause` 只可能是 `''` 或 `' AND user_id = ?'` 两个字面量，不接受任何外部输入，
+ * 因此字符串拼接是安全的。**不要**把它改成接收任意 SQL 片段的通用拼装器。
+ *
+ * 空身份（`undefined` / `''`）一律退化为**不过滤**：过滤成 `user_id = ''` 会命中
+ * 零行，等于把整层资源静默清空——比少一道防御糟糕得多。
+ *
+ * **这是纯防御性设计，不是实时鉴权**：当前所有生产调用点传的身份都是可信的
+ * （网关注入的 `ctx.sessionId` + `getSessionOwnerUserId`，或路由层 `ownsSession`
+ * 校验过的 JWT 用户），而 `session_id` 本身已经是隔离边界，所以过滤今天恒真。
+ * 真正的鉴权在 `ownsSession` / `getSessionOwnerUserId`，不要指望这层 SQL 拦住越权。
+ * 它的用途只有一个：将来新增「把外部 `session_id` 传进来」的路径时，不至于直接
+ * 读到别人的行。
+ *
+ * **新增调用点请一律传身份，不要逐个判断「这个 session_id 可不可信」**：判断本身
+ * 容易错、review 时也无从验证，而这一层的成本只是一个 SQL 条件。统一传 = 无论
+ * `session_id` 从哪来都安全。反过来，**不要因为这里过滤了就省掉真正的鉴权**——
+ * 越权拦截仍然必须在 `ownsSession` / `getSessionOwnerUserId` 那一层做完。
+ */
+function sessionOwnerClause(ownerUserId: string | undefined): {
+  readonly clause: string;
+  readonly params: readonly string[];
+} {
+  if (!ownerUserId) return { clause: '', params: [] };
+  return { clause: ' AND user_id = ?', params: [ownerUserId] };
+}
+
+/**
  * 列出会话的技能条目。
  *
  * 与 `listSessionMcpServers` 同口径：传入 `ownerUserId` 时额外按 `user_id` 过滤，
@@ -341,15 +374,11 @@ export function listSessionSkills(
   sessionId: string,
   ownerUserId?: string,
 ): SessionSkillInstallation[] {
-  const rows = ownerUserId
-    ? sqliteAll<SessionSkillRow>(
-        'SELECT * FROM session_skill_installations WHERE session_id = ? AND user_id = ? ORDER BY updated_at DESC',
-        [sessionId, ownerUserId],
-      )
-    : sqliteAll<SessionSkillRow>(
-        'SELECT * FROM session_skill_installations WHERE session_id = ? ORDER BY updated_at DESC',
-        [sessionId],
-      );
+  const scope = sessionOwnerClause(ownerUserId);
+  const rows = sqliteAll<SessionSkillRow>(
+    `SELECT * FROM session_skill_installations WHERE session_id = ?${scope.clause} ORDER BY updated_at DESC`,
+    [sessionId, ...scope.params],
+  );
   return rows.map(rowToSessionSkill);
 }
 
@@ -358,15 +387,11 @@ export function getSessionSkill(
   resourceRef: string,
   ownerUserId?: string,
 ): SessionSkillInstallation | undefined {
-  const row = ownerUserId
-    ? sqliteGet<SessionSkillRow>(
-        'SELECT * FROM session_skill_installations WHERE session_id = ? AND resource_ref = ? AND user_id = ? LIMIT 1',
-        [sessionId, resourceRef, ownerUserId],
-      )
-    : sqliteGet<SessionSkillRow>(
-        'SELECT * FROM session_skill_installations WHERE session_id = ? AND resource_ref = ? LIMIT 1',
-        [sessionId, resourceRef],
-      );
+  const scope = sessionOwnerClause(ownerUserId);
+  const row = sqliteGet<SessionSkillRow>(
+    `SELECT * FROM session_skill_installations WHERE session_id = ? AND resource_ref = ?${scope.clause} LIMIT 1`,
+    [sessionId, resourceRef, ...scope.params],
+  );
   return row ? rowToSessionSkill(row) : undefined;
 }
 
@@ -537,15 +562,11 @@ export function listSessionMcpServers(
   sessionId: string,
   ownerUserId?: string,
 ): SessionMcpServerRecord[] {
-  const rows = ownerUserId
-    ? sqliteAll<SessionMcpRow>(
-        'SELECT * FROM session_mcp_servers WHERE session_id = ? AND user_id = ? ORDER BY updated_at DESC',
-        [sessionId, ownerUserId],
-      )
-    : sqliteAll<SessionMcpRow>(
-        'SELECT * FROM session_mcp_servers WHERE session_id = ? ORDER BY updated_at DESC',
-        [sessionId],
-      );
+  const scope = sessionOwnerClause(ownerUserId);
+  const rows = sqliteAll<SessionMcpRow>(
+    `SELECT * FROM session_mcp_servers WHERE session_id = ?${scope.clause} ORDER BY updated_at DESC`,
+    [sessionId, ...scope.params],
+  );
   return rows.map(rowToSessionMcp);
 }
 
@@ -554,15 +575,11 @@ export function getSessionMcpServer(
   resourceRef: string,
   ownerUserId?: string,
 ): SessionMcpServerRecord | undefined {
-  const row = ownerUserId
-    ? sqliteGet<SessionMcpRow>(
-        'SELECT * FROM session_mcp_servers WHERE session_id = ? AND resource_ref = ? AND user_id = ? LIMIT 1',
-        [sessionId, resourceRef, ownerUserId],
-      )
-    : sqliteGet<SessionMcpRow>(
-        'SELECT * FROM session_mcp_servers WHERE session_id = ? AND resource_ref = ? LIMIT 1',
-        [sessionId, resourceRef],
-      );
+  const scope = sessionOwnerClause(ownerUserId);
+  const row = sqliteGet<SessionMcpRow>(
+    `SELECT * FROM session_mcp_servers WHERE session_id = ? AND resource_ref = ?${scope.clause} LIMIT 1`,
+    [sessionId, resourceRef, ...scope.params],
+  );
   return row ? rowToSessionMcp(row) : undefined;
 }
 

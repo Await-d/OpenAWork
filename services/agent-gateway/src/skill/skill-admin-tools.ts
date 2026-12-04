@@ -320,7 +320,9 @@ export async function runSkillManageTool(params: RunSkillManageInput): Promise<s
 }
 
 async function runSessionScopedSkillAction(params: RunSkillManageInput): Promise<string> {
-  const context = { sessionId: params.sessionId };
+  // 必须带上 caller 身份：会话级技能的读取据此做 `user_id` 纵深防御过滤。
+  // 漏掉它不会报错，只会让过滤静默失效（`userId` 是可选参数）。
+  const context = { sessionId: params.sessionId, userId: params.userId };
   const { input } = params;
   switch (input.action) {
     case 'list':

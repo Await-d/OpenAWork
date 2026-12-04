@@ -203,18 +203,45 @@ describe('tool-sandbox workspace path alias and skill resource boundary', () => 
     expect(outputText(result.output)).not.toContain('overwritten');
   });
 
-  it('工作区外的新文件不落盘、不发起审批，并指引用户从工作区导出', async () => {
+  it('工作区外的新文件不落盘、不发起审批，并给出可写位置清单', async () => {
     const target = join(OUTSIDE_ROOT, 'report.md');
     const result = await runTool('write', { path: target, content: '# 报告' });
 
     expect(result.isError).toBe(true);
-    expect(outputText(result.output)).toContain('另存为或下载');
+    expect(outputText(result.output)).toContain('目标路径超出当前工作区范围');
+    // 越界文案必须给出**可写位置**（由 `describeWritableLocations` 产出，列出的每个
+    // 位置都真的能写）。写一个会被拒的路径比不给建议更糟：模型会照着重试再失败。
+    expect(outputText(result.output)).toContain('可写入的位置');
+    expect(outputText(result.output)).toContain('不要用其他工具绕过限制');
+    // 安全核心：拒绝发生在**落盘之前**，也不会转成一条待审批请求。
     expect(existsSync(target)).toBe(false);
     expect(
       mocks.sqliteRunMock.mock.calls.some(
         ([query]) => typeof query === 'string' && query.includes('INSERT INTO permission_requests'),
       ),
     ).toBe(false);
+  });
+
+  it('显式打开临时目录放行后，同一越界路径不再被拒绝（锁住分级放行的接线）', async () => {
+    // 全局 setup 默认把 `OPENAWORK_SCRATCH_ACCESS` 关掉，让本文件其余用例专注
+    // 「边界本身」。但那只测得到**拒绝**这一侧：如果 `validateSessionWorkspacePath`
+    // 里调用 `evaluateOutsidePathAccess` 的那一段被删掉（它看起来像一段可选放宽），
+    // 纯函数测试（`workspace-path-tiers.test.ts`）仍然全绿，而真实行为已经退化。
+    // 这条用例是那段接线唯一的守卫：打开放行 → 同一路径必须能读到内容。
+    const previous = process.env['OPENAWORK_SCRATCH_ACCESS'];
+    process.env['OPENAWORK_SCRATCH_ACCESS'] = 'write';
+    try {
+      const result = await runTool('read', { file_path: OUTSIDE_FILE });
+
+      expect(result.isError).toBe(false);
+      expect(outputText(result.output)).toContain('outside-content');
+    } finally {
+      if (previous === undefined) {
+        delete process.env['OPENAWORK_SCRATCH_ACCESS'];
+      } else {
+        process.env['OPENAWORK_SCRATCH_ACCESS'] = previous;
+      }
+    }
   });
 
   it('edit 与 multi_edit 对技能资源保持阻断', async () => {

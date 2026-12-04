@@ -110,7 +110,7 @@ describe('tool-sandbox permission.evaluate（deny-only 后置裁决）', () => {
       workingDirectory: TEST_WORKSPACE,
     });
     const seen: PermissionEvaluateEvent[] = [];
-    _registerPluginForTest('deny-bash', {
+    await _registerPluginForTest('deny-bash', {
       'permission.evaluate': (event) => {
         seen.push(event);
         if (event.permission !== 'bash') return;
@@ -154,7 +154,7 @@ describe('tool-sandbox permission.evaluate（deny-only 后置裁决）', () => {
       workingDirectory: TEST_WORKSPACE,
     });
     const seen: PermissionEvaluateEvent[] = [];
-    _registerPluginForTest('deny-write', {
+    await _registerPluginForTest('deny-write', {
       'permission.evaluate': (event) => {
         seen.push(event);
         if (event.permission !== 'write') return;
@@ -197,7 +197,7 @@ describe('tool-sandbox permission.evaluate（deny-only 后置裁决）', () => {
         : [],
     );
     const seen: PermissionEvaluateEvent[] = [];
-    _registerPluginForTest('deny-approved-write', {
+    await _registerPluginForTest('deny-approved-write', {
       'permission.evaluate': (event) => {
         seen.push(event);
         event.effect = 'deny';
@@ -258,7 +258,7 @@ describe('tool-sandbox permission.evaluate（deny-only 后置裁决）', () => {
         : [],
     );
     const seen: PermissionEvaluateEvent[] = [];
-    _registerPluginForTest('deny-permanent-grant', {
+    await _registerPluginForTest('deny-permanent-grant', {
       'permission.evaluate': (event) => {
         seen.push(event);
         event.effect = 'deny';
@@ -328,7 +328,7 @@ describe('tool-sandbox permission.evaluate（deny-only 后置裁决）', () => {
   it('插件不设置 effect（或设置非 deny 值）时决策不变：write 仍进入 pending 审批', async () => {
     mocks.metadataJson = '{}';
     const seen: PermissionEvaluateEvent[] = [];
-    _registerPluginForTest('no-veto', {
+    await _registerPluginForTest('no-veto', {
       'permission.evaluate': (event) => {
         seen.push(event);
         // 插件只能拒绝：把 effect 改成非 'deny' 的取值必须被忽略。
@@ -362,7 +362,7 @@ describe('tool-sandbox permission.evaluate（deny-only 后置裁决）', () => {
     });
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     try {
-      _registerPluginForTest('crashy-permission', {
+      await _registerPluginForTest('crashy-permission', {
         'permission.evaluate': () => {
           throw new Error('plugin evaluate crashed');
         },
@@ -404,7 +404,7 @@ describe('tool-sandbox permission.evaluate（deny-only 后置裁决）', () => {
       'utf8',
     );
     const seen: PermissionEvaluateEvent[] = [];
-    _registerPluginForTest('allow-attempt', {
+    await _registerPluginForTest('allow-attempt', {
       'permission.evaluate': (event) => {
         seen.push(event);
         (event as { effect?: string }).effect = 'allow';

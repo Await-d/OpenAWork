@@ -37,11 +37,14 @@ import {
 import { findMatchingPermissionGrant } from '../../permission/permission-grants-store.js';
 import {
   evaluatePermissionRules,
-  loadWorkspacePermissionRules,
   wildcardMatch,
   type PermissionAction,
   type PermissionRule,
 } from '../../permission/permission-rules.js';
+// 规则加载必须走 `loadGuardedWorkspacePermissionRules`：它会在返回前做 L2 策略文件
+// 篡改检测，命中时把 `allow` 降级为 `ask`。直接调 agent-core 的
+// `loadWorkspacePermissionRules` 会绕过检测，让被 agent 改过的规则照常放行。
+import { loadGuardedWorkspacePermissionRules } from '../../workspace/guarded-permission-rules.js';
 import { type PermissionRequestContext } from '../../permission/tool-permission-derivers.js';
 import {
   dispatchPermissionEvaluate,
@@ -462,7 +465,15 @@ export async function ensurePermissionForTool(
     : isTaskCreatedSession
       ? null
       : getSessionWorkspaceRoot(sessionId);
-  const workspaceRules = workspaceRoot ? loadWorkspacePermissionRules(workspaceRoot) : [];
+  // 规则加载走带 L2 检测的入口（见 import 处说明）。`userId` 只在需要投递
+  // 篡改提醒时用得上，但降级本身不依赖它——拿不到收件人也要降级。
+  const workspaceRules = workspaceRoot
+    ? loadGuardedWorkspacePermissionRules({
+        sessionId,
+        userId: getSessionOwnerUserId(sessionId),
+        workspaceRoot,
+      })
+    : [];
 
   // Use category ID for all permission lookup/storage so that tools in the
   // same category (e.g. edit, patch, workspace_review_revert → 'edit')
@@ -795,21 +806,28 @@ export async function ensurePermissionForTool(
     sessionId,
     category,
     context.scope,
-    // 动态求值命令只认「用户刚好批准了这条完整命令」，不接受任何通配命中；
-    // 否则 `echo *`（或历史遗留的 `bash: *` 永久授权）会把任意 `$()` 子命令
-    // 一并放行。精确匹配本身不会自锁——批准后续跑正是命中的那一行。
-    // 动态求值命令的**放宽**靠逐段候选保证，不能整体禁用通配：只有当命令替换
-    // 无法静态拆解（括号 / 反引号未闭合、嵌套超过层数上限）时才退回「只认完整命令」。
+    // 动态求值命令（`$()` / 反引号）的两道额外限制，与「能不能放宽」是两件事：
     //
-    // 能拆解时，内层命令已作为独立段进入候选（`buildBashApprovalPatternGroups`），
-    // `scopeCoveredByPatterns` 会要求**每一段**都命中。于是 `echo *` 单独存在
-    // 不再能覆盖 `echo $(rm -rf ~)`：内层段 `rm -rf ~` 没有任何已批准 pattern 命中，
-    // 整条重新询问。反过来，用户若真的批准过 `rm *`，那本来就是他授权过的范围。
+    // 1. `denyWildcardForDynamicEvaluation`：`'*'` 这条「该工具任意调用」的逃生门
+    //    不得覆盖含命令替换的 scope。
+    //    历史 `bash: *` 永久授权曾把 `echo $(rm -rf ~)` 一并放行 —— 作用域锚定在
+    //    字面命令串上，而 `$()` 会把任意子命令带进这个字面串。
+    // 2. `exactOnly`：只在命令替换**结构无法拆解**（括号 / 反引号未闭合、嵌套超过
+    //    层数上限）时启用，退回「只认完整命令」。
     //
-    // 仍然必须保留 `requiresFreshHumanApproval` 本身（含 `$()` 一律不得被 yolo /
-    // auto-edit 等快捷档跳过），这里只是**批准之后**是否允许放宽的开关。
-    requiresFreshHumanApproval && !hasDecomposableApprovalScope(context.scope)
-      ? { exactOnly: true }
+    // 能拆解时（含「替换全在单引号里」——当前层不展开，按普通语句处理），放宽靠
+    // 逐段候选 + `scopeCoveredByPatterns` 的逐段校验：内层命令已作为独立段进入候选
+    // （`buildBashApprovalPatternGroups`），要求**每一段**都命中。于是 `echo *` 单独
+    // 存在不再能覆盖 `echo $(rm -rf ~)`：内层段 `rm -rf ~` 没有任何已批准 pattern
+    // 命中，整条重新询问。反过来，用户若真的批准过 `rm *`，那本来就是他授权过的范围。
+    //
+    // `requiresFreshHumanApproval` 本身必须保留（含 `$()` 一律不得被 yolo / auto-edit
+    // 等快捷档跳过），上面两条只是**批准之后**是否允许放宽的开关。
+    requiresFreshHumanApproval
+      ? {
+          denyWildcardForDynamicEvaluation: true,
+          ...(hasDecomposableApprovalScope(context.scope) ? {} : { exactOnly: true }),
+        }
       : {},
   );
   if (approved) {

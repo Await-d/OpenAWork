@@ -32,14 +32,19 @@ function isIgnorableAssistantUiEventMessage(message: Message): boolean {
     return false;
   }
 
-  return message.content.every((content) => {
+  let hasUiEvent = false;
+  const onlyUiEventsOrWhitespace = message.content.every((content) => {
     if (content.type !== 'text') {
       return false;
     }
 
     const text = content.text.trim();
-    return text.length === 0 || isAssistantUiEventTextForMessage(text, message);
+    if (text.length === 0) return true;
+    if (!isAssistantUiEventTextForMessage(text, message)) return false;
+    hasUiEvent = true;
+    return true;
   });
+  return onlyUiEventsOrWhitespace && hasUiEvent;
 }
 
 function isAssistantUiEventTextForMessage(value: string, message: Message): boolean {
@@ -79,21 +84,11 @@ function normalizeExtractedChildSummary(value: string): string {
 }
 
 /**
- * 扫描窗口（与参考库一致）。
- *
- * 参考库 `subagent-job.ts:44-52` 用 `sessions.messages({ order:'desc', limit:20 })`
- * 只在**最近 20 条**消息里找最终 assistant 文本；这里保持同一窗口，
- * 避免回溯到与本次运行无关的更早历史消息。
+ * 调用方传入本轮请求的消息。先选中最后一条已完成的真实 assistant 消息，
+ * 再提取正文。该条没有正文时，结果为空。
  */
 const RECENT_MESSAGE_SCAN_LIMIT = 20;
 
-/**
- * 提取子会话的最终总结（对齐参考库 `SubagentCompletion.text` 的选取口径）：
- * 在**最近 20 条**消息里从后往前找第一条有文本的 assistant 消息。
- *
- * 调用方应传已完成的消息集合（`statuses: ['final']`）——参考库同样跳过
- * `error !== undefined` 的 assistant 消息，失败场景由 `errorSummary` 兜底。
- */
 export function extractLatestChildSessionSummary(messages: Message[]): string {
   const recent = messages.slice(-RECENT_MESSAGE_SCAN_LIMIT);
   for (let index = recent.length - 1; index >= 0; index -= 1) {
@@ -106,10 +101,7 @@ export function extractLatestChildSessionSummary(messages: Message[]): string {
       continue;
     }
 
-    const text = extractMessageText(message);
-    if (text.length > 0) {
-      return normalizeExtractedChildSummary(text);
-    }
+    return normalizeExtractedChildSummary(extractMessageText(message));
   }
 
   return '';

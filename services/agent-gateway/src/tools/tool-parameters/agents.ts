@@ -171,6 +171,17 @@ export function buildAgentParameters(name: string): ToolParameters | undefined {
         type: 'object',
         properties: {
           session_id: { type: 'string' },
+          message_id: {
+            type: 'string',
+            minLength: 1,
+            description: '仅按 ID 读取指定会话内的一条消息，忽略会话分页、待办和审计选项。',
+          },
+          offset: {
+            type: 'integer',
+            minimum: 0,
+            description:
+              '仅用于 message_id + full: true。消息过长时，照抄续读提示给出的正文偏移量。',
+          },
           include_todos: { type: 'boolean' },
           include_transcript: { type: 'boolean' },
           limit: {

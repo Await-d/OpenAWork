@@ -34,7 +34,10 @@ import {
   UPSTREAM_RETRY_MAX_RETRIES_KEY,
 } from '../../../provider/upstream-retry-policy.js';
 import { publishSessionRunEvent } from '../../../session/session-run-events.js';
-import { resolveInheritedDialogueMode } from '../../../session/session-runtime-policy.js';
+import {
+  resolveInheritedDialogueMode,
+  resolveInheritedRunCodeDisabled,
+} from '../../../session/session-runtime-policy.js';
 import {
   hasTeamDefinition,
   parseSessionMetadataJson,
@@ -62,6 +65,9 @@ import {
   mapTaskStatusToToolOutputStatus,
   readChildSessionTerminalReason,
   readChildSessionTimeoutSource,
+  CHILD_SESSION_TERMINAL_REASON_KEY,
+  CHILD_SESSION_TIMEOUT_SOURCE_KEY,
+  TASK_CHILD_REQUEST_ID_KEY,
   TASK_PARENT_TOOL_CALL_ID_KEY,
   TASK_PARENT_TOOL_REQUEST_ID_KEY,
 } from '../child-session.js';
@@ -69,7 +75,6 @@ import type { SandboxHandlerContext } from '../context.js';
 import { getSessionMetadata, getSessionOwnerUserId } from '../session-context.js';
 import {
   finalizeChildTaskRunSafely,
-  getChildSessionSummary,
   registerBackgroundChildTask,
   releaseChildSessionActiveSlot,
   runChildTaskSessionInBackground,
@@ -100,7 +105,7 @@ type DelegationPlan =
       childTaskId: string;
       canExecuteImmediately: boolean;
       shouldRunInBackground: boolean;
-      childRequestData: Record<string, unknown> | null;
+      childRequestData: ReturnType<typeof buildDelegatedChildRequestData>;
       status: string;
     };
 
@@ -115,6 +120,7 @@ type DelegationPlan =
 interface DispatchRollbackState {
   childSessionId: string | null;
   childTaskId: string | null;
+  childClientRequestId?: string;
 }
 
 export async function handleTaskTool(ctx: SandboxHandlerContext): Promise<ToolCallResult | null> {
@@ -304,7 +310,9 @@ export async function handleTaskTool(ctx: SandboxHandlerContext): Promise<ToolCa
     registerBackgroundChildTask({
       assignedAgent: resolvedAgent.agentId,
       childSessionId: plan.childSessionId,
+      childClientRequestId: plan.childRequestData.clientRequestId,
       parentSessionId: sessionId,
+      sourceToolCallId: parentToolReference?.toolCallId,
       taskTitle: effectiveTaskDescription,
     });
     setTimeout(() => {
@@ -350,9 +358,7 @@ export async function handleTaskTool(ctx: SandboxHandlerContext): Promise<ToolCa
           category,
           completedAt: refreshedTask?.completedAt,
           errorMessage: refreshedTask?.errorMessage,
-          // 对齐参考库前台路径（`SubagentCompletion.text`）：只回传子代理最后一条
-          // assistant 文本，不再把整个子会话的文本 + 工具输出全量拼进父会话。
-          resultText: getChildSessionSummary(plan.childSessionId, userId) || refreshedTask?.result,
+          resultText: refreshedTask?.result,
           sessionId: plan.childSessionId,
           startedAt: refreshedTask?.startedAt,
           status:
@@ -482,7 +488,9 @@ async function planDelegation(input: PlanDelegationInput): Promise<DelegationPla
     modelSelection: effectiveDelegatedModel,
     prompt: parsedData.prompt,
     systemPrompt: resolvedAgent.systemPrompt,
+    toolCallId: requestToolCallId,
   });
+  const childClientRequestId = childRequestData?.clientRequestId;
   const canExecuteImmediately = childRequestData !== null;
   const shouldRunInBackground = canExecuteImmediately && parsedData.run_in_background === true;
 
@@ -521,6 +529,17 @@ async function planDelegation(input: PlanDelegationInput): Promise<DelegationPla
   const inheritedDialogueMode = resolveInheritedDialogueMode(parentSessionMetadata);
   if (inheritedDialogueMode !== undefined) {
     childSessionMetadata.dialogueMode = inheritedDialogueMode;
+  }
+  // 继承会话级「PTC 模式」关闭态：`run_code` 与 `dialogueMode` 同为**工具面**控制，
+  // 判定读的是会话自身 metadata（`session-tool-visibility.ts` 与
+  // `stream-system-prompts.ts` 的 `isRunCodePromptEnabled` 都走这一口径）。不继承会让
+  // 「父会话关掉 PTC」对整棵委派子树失效——子代理照旧有 `run_code`、照旧被注入 PTC
+  // 指导段，用户在顶栏做的收敛只覆盖自己。
+  //
+  // 只继承「关闭」（该键存禁用、缺席 = 可用），父会话未关闭时保持键缺席，不留 `false` 脏键。
+  const inheritedRunCodeDisabled = resolveInheritedRunCodeDisabled(parentSessionMetadata);
+  if (inheritedRunCodeDisabled !== undefined) {
+    childSessionMetadata.runCodeDisabled = inheritedRunCodeDisabled;
   }
   // 继承权限档位：子代理 session 在后台运行，无法与用户交互审批。
   // permissionMode 是规范键，仅在父会话确实表达过档位时才继承（已写规范键，
@@ -563,31 +582,6 @@ async function planDelegation(input: PlanDelegationInput): Promise<DelegationPla
   });
   if (taskSessionLimitError) {
     return { kind: 'error', output: taskSessionLimitError };
-  }
-
-  if (existingChildSession) {
-    let mergedMetadata = childSessionMetadata;
-    try {
-      const parsedExistingMetadata = JSON.parse(existingChildSession.metadata_json) as Record<
-        string,
-        unknown
-      >;
-      mergedMetadata = {
-        ...parsedExistingMetadata,
-        ...childSessionMetadata,
-      };
-    } catch {
-      mergedMetadata = childSessionMetadata;
-    }
-    sqliteRun(
-      "UPDATE sessions SET metadata_json = ?, title = COALESCE(title, ?), updated_at = datetime('now') WHERE id = ? AND user_id = ?",
-      [JSON.stringify(mergedMetadata), childSessionTitle, childSessionId, userId],
-    );
-  } else {
-    sqliteRun(
-      `INSERT INTO sessions (id, user_id, messages_json, metadata_json, title) VALUES (?, ?, '[]', ?, ?)`,
-      [childSessionId, userId, JSON.stringify(childSessionMetadata), childSessionTitle],
-    );
   }
 
   const buildCurrentTaskOutput = (taskState: {
@@ -640,7 +634,45 @@ async function planDelegation(input: PlanDelegationInput): Promise<DelegationPla
         }),
       };
     }
+  }
 
+  const metadata = {
+    ...parseSessionMetadataJson(existingChildSession?.metadata_json ?? '{}'),
+    ...childSessionMetadata,
+  };
+  // PTC 开关必须跟随**本次**父会话状态，而不是只做一次写入：resume 既有子会话时
+  // 上面的展开是 `{ ...存量, ...本次 }`，父会话已重新开启 PTC（键缺席）时本次不写该键，
+  // 存量里的 `true` 会原地留下——表现为「父会话恢复了 PTC，resume 的子代理仍然没有」。
+  // 故父会话未关闭时显式删键（仍不写 `false`，保持「缺席 = 可用」语义）。
+  if (inheritedRunCodeDisabled === undefined) {
+    delete metadata['runCodeDisabled'];
+  }
+  delete metadata[CHILD_SESSION_TERMINAL_REASON_KEY];
+  delete metadata[CHILD_SESSION_TIMEOUT_SOURCE_KEY];
+  delete metadata[TASK_CHILD_REQUEST_ID_KEY];
+  delete metadata[TASK_PARENT_TOOL_REQUEST_ID_KEY];
+  delete metadata[TASK_PARENT_TOOL_CALL_ID_KEY];
+  if (typeof childClientRequestId === 'string') {
+    metadata[TASK_CHILD_REQUEST_ID_KEY] = childClientRequestId;
+    rollbackState.childClientRequestId = childClientRequestId;
+  }
+  if (parentToolReference) {
+    metadata[TASK_PARENT_TOOL_REQUEST_ID_KEY] = parentToolReference.clientRequestId;
+    metadata[TASK_PARENT_TOOL_CALL_ID_KEY] = parentToolReference.toolCallId;
+  }
+  if (existingChildSession) {
+    sqliteRun(
+      "UPDATE sessions SET metadata_json = ?, title = COALESCE(title, ?), updated_at = datetime('now') WHERE id = ? AND user_id = ?",
+      [JSON.stringify(metadata), childSessionTitle, childSessionId, userId],
+    );
+  } else {
+    sqliteRun(
+      `INSERT INTO sessions (id, user_id, messages_json, metadata_json, title) VALUES (?, ?, '[]', ?, ?)`,
+      [childSessionId, userId, JSON.stringify(metadata), childSessionTitle],
+    );
+  }
+
+  if (resumableTask?.sessionId) {
     sqliteRun(
       "UPDATE sessions SET state_status = ?, updated_at = datetime('now') WHERE id = ? AND user_id = ?",
       [canExecuteImmediately ? 'running' : 'idle', childSessionId, userId],
@@ -817,6 +849,7 @@ async function rollbackDispatchFailure(input: {
       await finalizeChildTaskRunSafely({
         assignedAgent: input.resolvedAgent.agentId,
         childSessionId,
+        childClientRequestId: rollbackState.childClientRequestId,
         childTaskId: rollbackState.childTaskId,
         ...(input.parentToolReference ? { parentToolReference: input.parentToolReference } : {}),
         parentSessionId: input.parentSessionId,

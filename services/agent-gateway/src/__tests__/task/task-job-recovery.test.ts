@@ -140,6 +140,44 @@ describe('recoverPendingTaskDeliveries', () => {
 
     expect(summary.woken).toBe(1);
   });
+  it('旧派发的运行记录恢复时保留当前派发，并投递关联旧工具调用的通知', async () => {
+    seedPersistedPendingJob();
+    dbModule.sqliteRun(
+      "UPDATE task_jobs SET status = 'running', output = NULL, recovery_json = json_set(recovery_json, '$.childClientRequestId', ?, '$.sourceToolCallId', ?) WHERE id = ?",
+      ['previous-dispatch', 'previous-call', CHILD_SESSION_ID],
+    );
+    dbModule.sqliteRun(
+      "UPDATE sessions SET metadata_json = json_set(metadata_json, '$.taskChildRequestId', ?) WHERE id = ?",
+      ['current-dispatch', CHILD_SESSION_ID],
+    );
+    const { resolveTaskGraphProjectRoot } = await import('../../task/task-graph-root.js');
+    const manager = new AgentTaskManagerImpl();
+    const root = resolveTaskGraphProjectRoot(PARENT_SESSION_ID);
+    const graph = await manager.loadOrCreate(root, PARENT_SESSION_ID);
+    const task = manager.addTask(graph, {
+      title: '当前派发',
+      status: 'running',
+      blockedBy: [],
+      priority: 'medium',
+      sessionId: CHILD_SESSION_ID,
+      tags: [],
+    });
+    await manager.save(graph);
+
+    await recovery.recoverPendingTaskDeliveries();
+
+    const current = await manager.loadOrCreate(root, PARENT_SESSION_ID);
+    expect(current.tasks[task.id]?.status).toBe('running');
+    const notice = dbModule.sqliteGet<{ data: string }>(
+      'SELECT data FROM message_v2 WHERE id = ?',
+      [NOTIFICATION_ID],
+    );
+    expect(JSON.parse(notice?.data ?? '{}').metadata).toMatchObject({
+      sourceToolCallId: 'previous-call',
+      state: 'failed',
+    });
+  });
+
   it('运行中的任务在重启后不会被误报完成', async () => {
     seedPersistedPendingJob();
     dbModule.sqliteRun("UPDATE task_jobs SET status = 'running', output = NULL WHERE id = ?", [

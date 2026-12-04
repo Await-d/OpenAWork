@@ -54,6 +54,7 @@ import {
 import { applyPatchToolDefinition } from './apply-patch-tools.js';
 import { astGrepReplaceToolDefinition } from './ast-grep-tools.js';
 import { CHANNEL_TOOL_NAME_SET, executeChannelTool } from './channel-tools.js';
+import { isCodeRunDisallowedTool } from './code-tools.js';
 import { CODEGRAPH_TOOL_NAME_SET, executeCodegraphTool } from './codegraph-tools.js';
 import { convertMediaToolDefinition } from './convert-media-tool.js';
 import { desktopAutomationToolDefinition } from './desktop-automation.js';
@@ -278,6 +279,10 @@ import { handleTaskTool } from './sandbox/handlers/delegation.js';
 
 import { consumeOncePermission, ensurePermissionForTool } from './sandbox/permission-ladder.js';
 
+// 用户级 hooks（`PreToolUse` / `PostToolUse`）。与上面的 `applyToolExecuteBeforeHook`
+// **不是一回事**：那是已安装插件在进程内订阅的事件总线，这里是用户写 JSON 声明的 shell 命令。
+import { runPostToolUseHook, runPreToolUseHook } from '../hooks/tool-hooks.js';
+
 import {
   buildToolObservability,
   getSessionMetadata,
@@ -361,6 +366,7 @@ export async function executeGatewayManagedTool(
   observability: PermissionRequestPayload['observability'] | undefined,
   executionContext?: SandboxExecutionContext,
   sshResolution?: SshRemoteResolution | null,
+  options?: SandboxExecuteOptions,
 ): Promise<ToolCallResult | null> {
   const result = await executeGatewayManagedToolImpl(
     sandbox,
@@ -374,7 +380,17 @@ export async function executeGatewayManagedTool(
 
   if (!result) return null;
 
-  return applyToolExecuteAfterHook(sessionId, request, result);
+  // 插件 `tool.execute.after` 钩子会**原地改写** output（`applyToolExecuteAfterHook`
+  // 把改写结果回填到 `ToolCallResult`）。对 `run_code` 的子调用必须跳过：
+  // 它改写的是脚本要按字段消费的数据，不是给模型看的文本 —— 与目录级 AGENTS.md
+  // 注入、用户级 `PostToolUse` 钩子同一类污染，**三处都必须过同一道门禁**。
+  //
+  // `batch`（子结果回模型上下文）与 `task` 委派（结果回模型上下文）不传该标记，
+  // 钩子改写对它们是有用的。
+  if (options?.scriptConsumedOutput !== true) {
+    return applyToolExecuteAfterHook(sessionId, request, result);
+  }
+  return result;
 }
 
 async function executeGatewayManagedToolImpl(
@@ -423,8 +439,17 @@ async function executeGatewayManagedToolImpl(
         input.executionContext,
       ),
     // batch 子工具递归:`ToolSandbox.execute` 全路径,不跑后置钩子。
+    //
+    // `scriptConsumedOutput` 由**调用方**决定：`run_code` 传 true（结果只给脚本，
+    // 注入类机制必须跳过），`batch` 不传（结果回到模型上下文，注入同样有用）。
+    // 这里不能用「是不是嵌套」一刀切 —— 那会把 batch 的输出也变成纯数据。
     executeNestedTool: (input) =>
-      sandbox.execute(input.request, signal, sessionId, input.executionContext),
+      sandbox.execute(input.request, signal, sessionId, input.executionContext, {
+        scriptConsumedOutput: input.scriptConsumedOutput === true,
+      }),
+    // `run_code` 的 `Object.keys(tools)` 自省：用**实例白名单**（含运行时注册的
+    // 动态 / 插件工具）并排除禁止项，避免「看得见却调不动」。
+    listAvailableSubTools: () => sandbox.listSubCallableTools(),
   };
 
   try {
@@ -714,6 +739,30 @@ export interface SandboxConfig {
   defaultTimeoutMs?: number;
 }
 
+/**
+ * `execute` 的**调用级选项**。
+ *
+ * 与 `executionContext` 分开：后者是**执行语义**上下文（权限阶梯 / 续跑要一路透传），
+ * 这里只是「本次调用长什么形状」的标记。
+ */
+export interface SandboxExecuteOptions {
+  /**
+   * 子结果由**脚本**消费（`run_code`），不注入任何「给模型看的上下文」。
+   *
+   * **判据是「结果给谁看」，不是「是不是嵌套」**：`batch` 的子结果会原样回到模型
+   * 上下文，注入目录级 AGENTS.md 对它同样有用；只有 `run_code` 的输出不进上下文、
+   * 只被代码按字段读取，往 `content` 里塞说明文字会让脚本拿到被污染的值。
+   *
+   * 现场（2026-12）：`read` 的 `content` 被追加 `\n\nInstructions from: …/AGENTS.md`
+   * 加全文，脚本 `JSON.parse(res.content)` 直接失败；而 `calls[].preview` 只取 300
+   * 字符头部，看起来完全正常。注入按「会话 + AGENTS.md 路径」去重，所以只有**第一次**
+   * 读该目录时中招 —— 这是它能长期隐藏的原因。
+   *
+   * 与后置钩子 / `fileDiffs` 采集 / 产物登记同口径：只作用于「结果给模型看」的调用。
+   */
+  readonly scriptConsumedOutput?: boolean;
+}
+
 export class ToolSandbox {
   private readonly registry: ToolRegistry;
   private readonly whitelist: Set<string>;
@@ -754,14 +803,52 @@ export class ToolSandbox {
     this.whitelist.add(name);
   }
 
+  /**
+   * 当前实例白名单里**可以作为 `run_code` 子调用发起**的工具名。
+   *
+   * 用实例白名单而不是静态 `TOOL_WHITELIST`：`register()` / `registerDynamicTools()` /
+   * `registerPluginToolName()` 都会在运行时补充条目，静态表看不到它们。
+   *
+   * 必须排除 `CODE_RUN_DISALLOWED`：否则模型从 `Object.keys(tools)` 看到 `batch`
+   * 「可用」、调用却被拒，两处口径自相矛盾 —— 自省的价值就是让模型少试错。
+   */
+  listSubCallableTools(): readonly string[] {
+    return [...this.whitelist].filter((name) => !isCodeRunDisallowedTool(name));
+  }
+
   async execute(
     request: ToolCallRequest,
     signal: AbortSignal,
     sessionId: string,
     executionContext?: SandboxExecutionContext,
+    options?: SandboxExecuteOptions,
   ): Promise<ToolCallResult> {
     try {
-      return await this.executeToolCall(request, signal, sessionId, executionContext);
+      const result = await this.executeToolCall(
+        request,
+        signal,
+        sessionId,
+        executionContext,
+        options,
+      );
+      // 用户级 `PostToolUse`（验证门：lint / typecheck / 测试）。
+      //
+      // 放在这里而不是 `executeToolCall` 内部：这是**唯一**能覆盖全部返回分支的位置
+      // （早期拒绝 / handler 分支 / 注册表分支都会经过 `execute` 的返回值）。放进
+      // `executeToolCall` 就得在每个 `return` 前各加一次，必然漏。
+      //
+      // `scriptConsumedOutput` 时跳过：`run_code` 的子结果只给脚本消费，往 `content`
+      // 里追加任何文字都会让脚本的 `JSON.parse` 失败（同一理由见该字段的注释）。
+      if (options?.scriptConsumedOutput !== true) {
+        await runPostToolUseHook({
+          sessionId,
+          toolName: request.toolName,
+          toolCallId: request.toolCallId,
+          toolInput: request.rawInput,
+          result,
+        });
+      }
+      return result;
     } finally {
       // 唯一的工具执行入口：agent 工具直接写盘，不经过 HTTP 路由，需在此按
       // 工具名补一次索引失效（含报错 / 取消路径）；只对可写工具生效，避免只读
@@ -780,6 +867,7 @@ export class ToolSandbox {
     signal: AbortSignal,
     sessionId: string,
     executionContext?: SandboxExecutionContext,
+    options?: SandboxExecuteOptions,
   ): Promise<ToolCallResult> {
     // Rewrite legacy `workspace_*` names to their canonical equivalents
     // before any other dispatch step. The canonical tools are the only
@@ -1260,6 +1348,36 @@ export class ToolSandbox {
       return result;
     }
 
+    // 用户级 `PreToolUse`：**只能在权限阶梯判 allow 之后**跑。
+    //
+    // 这个位置不是随手选的：上面两个 `return` 已经处理掉 `denied` 与 `pending`，走到这里
+    // 一定是「权限层已放行」。hooks 在此只能**追加**一道拒绝（exit 2），永远不能把一次
+    // 本该被拒的调用变成放行——hooks 文件是仓库内容（`.openawork/hooks.json` 随 clone
+    // 而来），允许它授权等于给陌生仓库一个绕过审批的后门。
+    //
+    // 反过来接（先跑 hook、hook 放行就跳过权限阶梯）是这块唯一不可犯的错误。
+    const hookDenial = await runPreToolUseHook({
+      sessionId,
+      toolName: effectiveRequest.toolName,
+      toolCallId: request.toolCallId,
+      toolInput: effectiveRequest.rawInput,
+      signal,
+    });
+    if (hookDenial !== null) {
+      writeAuditLog({
+        sessionId,
+        category: 'tool',
+        sourceName: auditToolName,
+        requestId: request.toolCallId,
+        input: effectiveRequest.rawInput,
+        output: hookDenial.output,
+        isError: true,
+        durationMs: 0,
+      });
+      // 呈报名回填：模型看到的是它自己写的那个名字（`tool_invoke` 场景下与内层不同）。
+      return { ...hookDenial, toolName: request.toolName };
+    }
+
     // 兜底计时起点：handler 分支普遍硬编码 `durationMs: 0`，直接采信会让排障包把
     // 真正跑了数十秒才失败的调用显示成 0ms（与通用执行分支的 `||` 兜底同口径）。
     const managedStartAt = Date.now();
@@ -1281,6 +1399,7 @@ export class ToolSandbox {
       toolObservability,
       executionContext,
       sshResolution,
+      options,
     );
     if (gatewayManagedResult) {
       gatewayManagedResult.toolName = request.toolName;
@@ -1373,15 +1492,22 @@ export class ToolSandbox {
     if (!result.isError && effectiveRequest.toolName === readTool.name) {
       // 编辑前置校验的证据记账（见 session/session-file-reads.ts）。
       // 必须在**成功**分支：失败的 read 不能当证据，否则模型会以为读过。
+      // 嵌套子调用同样记账：脚本读过文件，后续 edit 的「先读后改」校验应当认。
       recordFileReadFromToolOutput(sessionId, result.output);
-      try {
-        result = await injectDirectoryAgentsIntoReadResult(result, {
-          sessionId,
-          workspaceRoot: getSessionWorkspaceRoot(sessionId),
-        });
-      } catch (error) {
-        // 兜底：解析工作区根等前置步骤异常也不能让 read 失败。
-        logGatewayWarn('[tool-sandbox] read 注入 AGENTS.md 失败，已跳过：', error);
+      // AGENTS.md 注入**跳过「结果给脚本消费」的子调用**（`run_code`）：往 `content`
+      // 里追加说明文字会让它不再是文件原文（现场：`JSON.parse(res.content)` 直接
+      // 失败，而 `calls[].preview` 看起来完全正常）。
+      // `batch` 不跳过 —— 它的子结果回到模型上下文，注入对模型同样有用。
+      if (options?.scriptConsumedOutput !== true) {
+        try {
+          result = await injectDirectoryAgentsIntoReadResult(result, {
+            sessionId,
+            workspaceRoot: getSessionWorkspaceRoot(sessionId),
+          });
+        } catch (error) {
+          // 兜底：解析工作区根等前置步骤异常也不能让 read 失败。
+          logGatewayWarn('[tool-sandbox] read 注入 AGENTS.md 失败，已跳过：', error);
+        }
       }
     }
 

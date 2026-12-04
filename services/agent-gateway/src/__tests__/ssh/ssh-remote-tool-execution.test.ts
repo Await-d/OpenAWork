@@ -226,6 +226,32 @@ describe('executeSshRemoteTool：远端 bash 的 benignExit', () => {
   });
 });
 
+describe('executeSshRemoteTool：远端 bash 的 ESM 提示', () => {
+  it('远端 Node 的 ESM require 错误同样给出改法（与本地同口径）', async () => {
+    // 脚本跟着仓库走：远端 `"type": "module"` 的项目同样会把 `.js` 当 ESM 执行。
+    // 漏掉这条，远端只回一句「命令失败」，而本地同样失败却带改法，两侧分叉。
+    const proxy = createProxy({
+      execCommand: async () => ({
+        stdout: '',
+        stderr: [
+          'file:///repo/probe.js:1',
+          "const fs = require('fs');",
+          '           ^',
+          '',
+          'ReferenceError: require is not defined in ES module scope, you can use import instead',
+        ].join('\n'),
+        exitCode: 1,
+      }),
+    });
+
+    const result = await runTool('bash', { command: 'node probe.js' }, proxy);
+
+    const execution = result?.output as BashExecutionResult;
+    expect(execution.output).toContain('ES module');
+    expect(execution.output).toContain('.cjs');
+  });
+});
+
 describe('buildRemoteCommandNotFoundHint', () => {
   it('退出码 127 或输出含 command not found 时给出提示', () => {
     expect(buildRemoteCommandNotFoundHint({ exitCode: 127, output: '' })).toContain(

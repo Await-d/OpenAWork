@@ -95,21 +95,23 @@ describe('truncateToolOutput（模型视图：2000 行 / 50 KiB 字节语义）'
   });
 
   /**
-   * G-07（261102 修复规范名 subagent 静默漏点）：委派工具的规范名 `subagent` 与
-   * 历史别名 `task` 必须走**同一截断路径**（同属一个可截断工具）。
+   * 委派工具（`subagent` / 历史别名 `task` / `delegate_task`）**完全豁免**模型视图截断。
    *
-   * 注意（诚实标注）：`DEFAULT_MAX_BYTES` 与 `UNIVERSAL_MAX_BYTES` 当前**同为 50 KiB**，
-   * 且两者都无 `TOOL_SPECIFIC_MAX_BYTES` 覆盖 → 本断言在修复前后**都会通过**，
-   * 因此**不是历史行为回归证明**，而是**前瞻性不变量**：锁定"规范名与别名同路径"，
-   * 当未来给 `task` 单独加 `TOOL_SPECIFIC_*` 覆盖却漏掉 `subagent` 时，本断言会失败报警。
+   * 语义：委派工具的正文是子代理的最终结论，父代理必须**完整**收到——head-keep
+   * 截断会让父代理只看到结论前半截（句子被砍断、后半段的「注意事项 / 未完成项」
+   * 整段丢失），而父代理往往不会再去 `read_tool_output`，直接把半截当完整结论用。
+   *
+   * 因此这里锁的是「**不截断**」而不是「上限一致」：三个名字都必须原样返回，
+   * 且不得出现截断标记。**不要**把断言改回「有上限但一致」——只要还有上限，
+   * 就仍会出现「只收到一半」。
    */
-  it('subagent 与 task 走同一截断路径（模型视图上限一致）', () => {
+  it('委派工具（subagent / task / delegate_task）豁免模型视图截断', () => {
     const output = 't'.repeat(250_000);
-    const viaTask = truncateToolOutput('task', output);
-    const viaSubagent = truncateToolOutput('subagent', output);
-    expect(viaSubagent).toBe(viaTask);
-    expect(viaSubagent.startsWith('t'.repeat(DEFAULT_CAP))).toBe(true);
-    expect(viaSubagent).toContain(NOTICE_FRAGMENT);
+    for (const toolName of ['subagent', 'task', 'delegate_task', 'SUBAGENT']) {
+      const result = truncateToolOutput(toolName, output);
+      expect(result).toBe(output);
+      expect(result).not.toContain(NOTICE_FRAGMENT);
+    }
   });
 });
 
