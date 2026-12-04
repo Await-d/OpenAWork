@@ -51,6 +51,13 @@ import { describe, expect, it } from 'vitest';
  * `apps/web/src` + `apps/desktop/src` + `packages` + `services` 里同样零命中，属导出级也全死。
  * 删完实测该目录 36 个非测试模块**零孤儿**，是扩根的最低成本时机。
  *
+ * **扫描根再扩到 `runtime/shell/header/`（2026-12-05）**：`header/` 此前完全在守护范围外，
+ * `TeamTopBar.tsx`（215 行）因此躺到今天 —— 它的文件头自述「取代原 `TeamTabBar variant="single"`
+ * 的三行超级栏」，而事实上 `TeamTabBar` 仍是 V2 唯一入口（`views/TeamPageV2.tsx` 引用它），
+ * 想取代的那个东西活得好好的、它自己从未被挂载。这类「重构写了新件、旧件没下线、新件没人接线」
+ * 的中间态最容易被误读成待接线代码，删掉后该目录 5 个非测试模块零孤儿，是扩根的最低成本时机。
+ * 同目录 `WorkspaceSwitcher.tsx` 属 TB-015 死子树（唯一引用者是自己的单测），本轮只登记不删。
+ *
  * **扫描根再扩到 `runtime/tabs/{tasks,overview}`（2026-12-03）**：`runtime/tabs/**`
  * 此前完全在守护范围外，这正是 `runtime/tabs/tasks/ArtifactMarkers.tsx`（180 行）与
  * `runtime/tabs/overview/artifact-phase-icons.tsx`（177 行）能躺到今天的原因 —— 两个目录从来没人扫过。
@@ -69,6 +76,7 @@ const CONTROLS_DIR = join(TEAM_DIR, 'runtime', 'shell', 'controls');
 const DATA_DIR = join(TEAM_DIR, 'runtime', 'data');
 const TASKS_DIR = join(TEAM_DIR, 'runtime', 'tabs', 'tasks');
 const OVERVIEW_DIR = join(TEAM_DIR, 'runtime', 'tabs', 'overview');
+const HEADER_DIR = join(TEAM_DIR, 'runtime', 'shell', 'header');
 
 /**
  * 守卫覆盖的目录。
@@ -77,7 +85,7 @@ const OVERVIEW_DIR = join(TEAM_DIR, 'runtime', 'tabs', 'overview');
  * 「零引用集合恰等于 `KNOWN_ORPHANS`」，扩根等于一次性把这批孤儿摊到台面上，
  * 处置不完就得登记进 `KNOWN_ORPHANS` —— 而那份清单一旦变成大杂烩，就失去「施工队列表」的意义。
  */
-const SCANNED_DIRS = [SHARED_DIR, CONTROLS_DIR, DATA_DIR, TASKS_DIR, OVERVIEW_DIR];
+const SCANNED_DIRS = [SHARED_DIR, CONTROLS_DIR, DATA_DIR, TASKS_DIR, OVERVIEW_DIR, HEADER_DIR];
 
 /**
  * 已知零引用模块（相对 `TEAM_DIR`，正斜杠）→ 待处置原因。
@@ -110,6 +118,12 @@ const TEST_ONLY_MODULES: string[] = [
   // 连根拔需要连同视图侧的接线判断与对应测试一起处理，不在「零引用模块清理」这一档里。
   'runtime/tabs/overview/graph/knowledge-graph-capacity.ts',
   'runtime/tabs/overview/graph/knowledge-graph-relax.ts',
+  // 2026-12-05 扩根 `runtime/shell/header/` 时查出：`WorkspaceSwitcher.tsx`（21183 字节）在
+  // `pages/team/**` 内的唯一引用者是自己的 `WorkspaceSwitcher.test.tsx`，生产入口为零 ——
+  // 属台账 TB-015 登记的死子树（`TeamWorkspaceSidebarShell` 那棵的一环）。本轮只让事实显性化，
+  // 不删：连根拔要跟 TB-015 的整棵子树一起做，且卡在 `demo/sidebar-file-preview-demo.html`
+  // 的人工决策上（见台账「四」）。
+  'runtime/shell/header/WorkspaceSwitcher.tsx',
 ];
 
 /** NodeNext 口径下 import 说明符带 `.js`，候选扩展名要同时覆盖 `.ts` / `.tsx`。 */
@@ -196,7 +210,7 @@ function collectScannedModules(dir: string, referencedBy: Map<string, Set<string
     .map((file) => ({ file, referrers: referencedBy.get(file) ?? new Set<string>() }));
 }
 
-describe('runtime/shared + runtime/shell/controls + runtime/data + runtime/tabs 模块存活守卫', () => {
+describe('runtime/shared + runtime/shell/{controls,header} + runtime/data + runtime/tabs 模块存活守卫', () => {
   const referencedBy = buildReferenceMap(collectSourceFiles(TEAM_DIR));
   const modules = SCANNED_DIRS.flatMap((dir) => collectScannedModules(dir, referencedBy));
 
