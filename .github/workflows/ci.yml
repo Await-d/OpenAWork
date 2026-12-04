@@ -117,7 +117,11 @@ jobs:
   test:
     name: Unit Tests
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # 20 分钟在 2026-12 撞线：本轮新增 hooks / plugin / mcp / compaction 等测试后，
+    # gateway 的 test 脚本（test:unit + 18 个 verification）单包就要 15 分钟以上，
+    # 加上 web 的 9k+ 用例，全量稳定超过 20 分钟。超时会被 GitHub 标成 cancelled
+    # （不是 failure），auto-release 因此判定 CI 未成功而跳过发布。
+    timeout-minutes: 40
     needs: quality
     steps:
       - uses: actions/checkout@v7
