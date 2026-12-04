@@ -182,6 +182,8 @@ import { mergeRuntimeSafeSessionMessages } from '../session/runtime-safe-message
 import { buildWorkflowRuntimeState } from '../session/workflow-runtime-state.js';
 import { logGatewayError, logGatewayWarn } from '../infra/gateway-logger.js';
 import { resolveCreatedSessionModelConfig } from '../session/created-session-model-config.js';
+// 用户级 hooks 的 `SessionStart`。fire-and-forget——建会话的按钮不该等一条脚本跑完。
+import { dispatchSessionStartHook } from '../hooks/lifecycle-hooks.js';
 
 const createSessionSchema = z.object({
   metadata: z.record(z.unknown()).optional().default({}),
@@ -2428,6 +2430,10 @@ export async function sessionsRoutes(app: FastifyInstance): Promise<void> {
       // the freshly-created session.
       invalidateUserWorkspaceAllowlist(user.sub);
       trackEvent(user.sub, 'session_created', { sessionSource: 'manual' });
+      // 用户级 `SessionStart`：放在 INSERT 之后、响应之前——此刻会话已落库，
+      // 后面的步骤都不会再失败，派发出去的 `SessionStart` 一定对应一个真实存在的会话。
+      // fire-and-forget：新建会话的按钮不该等一条脚本跑完才转完圈。
+      dispatchSessionStartHook({ sessionId: id });
       step.succeed(undefined, { sessionId: id });
       return reply.status(201).send({ sessionId: id, ...(modelConfig ? { modelConfig } : {}) });
     },

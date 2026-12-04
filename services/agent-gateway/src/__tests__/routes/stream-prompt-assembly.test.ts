@@ -63,6 +63,10 @@ vi.mock('../../workspace/workspace-safety.js', () => ({
 }));
 vi.mock('../../infra/gateway-logger.js', () => ({
   logGatewayWarn: mocks.logGatewayWarn,
+  // 源码在这条链路上新增了 info 级日志（拼装结果的可观测性）。冻结 mock 必须同步：
+  // 少一个导出会让**整份文件**在收集阶段就以
+  // `No "logGatewayInfo" export is defined` 失败，看上去像模块坏了。
+  logGatewayInfo: vi.fn(),
 }));
 
 import {

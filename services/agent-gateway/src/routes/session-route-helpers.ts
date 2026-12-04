@@ -5,8 +5,13 @@ import type {
   RunEvent,
   WorkflowRuntimeState,
 } from '@openAwork/shared';
-import { formatToolOutputTruncationMarker, SLIM_STRING_MAX_CHARS } from '@openAwork/shared';
+import {
+  formatToolOutputTruncationMarker,
+  repairTruncatedJson,
+  SLIM_STRING_MAX_CHARS,
+} from '@openAwork/shared';
 import type { SessionTodo } from '../tools/todo-tools.js';
+import { CODE_RUN_RESULT_MAX_CHARS } from '../tools/code-tools.js';
 import { buildWorkflowRuntimeState } from '../session/workflow-runtime-state.js';
 
 /**
@@ -185,6 +190,180 @@ function applyOutputByteLimit(value: unknown, maxBytes: number): unknown {
   return truncStrToBytes(serialized, maxBytes);
 }
 
+/** `run_code` 子调用 / 日志在出口瘦身时的字节预算（见 `slimRunCodeOutput`）。 */
+const RUN_CODE_SLIM_CALLS_BYTES = 40 * 1024;
+const RUN_CODE_SLIM_LOGS_BYTES = 12 * 1024;
+
+/**
+ * `run_code` 结论在出口的专属预算。
+ *
+ * **不能沿用 `SLIM_STRING_MAX_CHARS`（8000）**：那个数字是给「普通字符串叶子」定的，
+ * 而 `result` 的设计上限已经是 `CODE_RUN_RESULT_MAX_CHARS`（20000）—— `clipResult`
+ * 在**落库前**就按它裁过。出口再压一次，前端便只能看到 8000，而存储里明明有
+ * 20000，等于白丢一半可展示内容（实测真实故障路径就是这个）。
+ */
+const RUN_CODE_RESULT_MAX = CODE_RUN_RESULT_MAX_CHARS;
+
+/**
+ * `run_code` 结论的出口处理：**不二次截断**，并尝试把断串修复成合法结构。
+ *
+ * 返回 `{ value, recovered }`：`recovered` 为 true 表示原字符串是被截断的 JSON，
+ * 这里把它补闭合成了合法容器。前端据此提示「内容不完整」，**绝不能**当作完整结论。
+ *
+ * 判据用 `resultTruncated`（`clipResult` 写入的原始字符数）而不是「字符串里有没有
+ * 『已截断』几个字」：前者是结构化事实，后者依赖文案，改一个字就失效。
+ *
+ * 为什么在出口做而不是让前端各自修：`/recovery` 是**只读展示层**，模型视图走
+ * `toModelMessages`（读 `message_v2`），两者数据源不同，出口做转换不会污染模型。
+ * 而在出口做一次，Web / 桌面 / 移动 / 第三方脚本全部受益；让各端各自实现，移动端
+ * 到今天都只会显示纯文本。
+ */
+function slimRunCodeResult(obj: Record<string, unknown>): { value: unknown; recovered: boolean } {
+  const value = obj['result'];
+
+  // 非字符串 = 未截断的正常结论（`clipResult` 保证序列化后 ≤ 上限），原样传。
+  if (typeof value !== 'string') return { value, recovered: false };
+
+  // 字符串有两种来源：模型 return 的字符串（正常），或超限后被裁成的断串。
+  // 只有后者带 `resultTruncated`。
+  if (typeof obj['resultTruncated'] !== 'number') {
+    return {
+      value: value.length > RUN_CODE_RESULT_MAX ? truncStr(value, RUN_CODE_RESULT_MAX) : value,
+      recovered: false,
+    };
+  }
+
+  const repaired = repairTruncatedJson(value);
+  if (repaired !== null) return { value: repaired, recovered: true };
+
+  // 修不回来（单个值就超上限 / 顶层是标量）：原样传断串，由前端走纯文本兜底。
+  return { value, recovered: false };
+}
+
+/**
+ * 逐字段瘦身：长字符串截到 `SLIM_STRING_MAX`，`diffs` / `results` 走各自的
+ * 结构保留分支，其余原样。
+ *
+ * 从 `slimOutputValue` 里提出来是为了让 `run_code` 能复用同一份字段规则、再叠加
+ * 自己的数组裁剪 —— 两处各写一份必然漂移（改了一处忘另一处，表现为「同一个工具在
+ * 两种形状下截断口径不同」）。
+ */
+function slimObjectFields(obj: Record<string, unknown>): Record<string, unknown> {
+  const slimmed: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(obj)) {
+    if (key === 'diffs' && Array.isArray(value)) {
+      slimmed[key] = slimDiffArray(value);
+    } else if (key === 'results' && Array.isArray(value)) {
+      slimmed[key] = value.map((item) => {
+        if (item && typeof item === 'object' && 'output' in item) {
+          return { ...item, output: slimOutputValue((item as Record<string, unknown>).output) };
+        }
+        return item;
+      });
+    } else if (typeof value === 'string' && value.length > SLIM_STRING_MAX) {
+      slimmed[key] = truncStr(value, SLIM_STRING_MAX);
+    } else {
+      slimmed[key] = value;
+    }
+  }
+  return slimmed;
+}
+
+/**
+ * `run_code`（PTC）的输出形状。
+ *
+ * 判据要求三个字段**同时**成立（`ok` 布尔 / `calls` 数组 / `totalCalls` 数字），
+ * 不能只看 `calls`：那个键名太通用，插件工具自带 `calls` 时会被误判成 PTC，而误判
+ * 的代价是给它套上 64KB 结构化预算（本该整体折叠的通用输出反而变大）。
+ */
+function isRunCodeShape(obj: Record<string, unknown>): boolean {
+  return (
+    typeof obj['ok'] === 'boolean' &&
+    Array.isArray(obj['calls']) &&
+    typeof obj['totalCalls'] === 'number'
+  );
+}
+
+/**
+ * 按字节预算保留数组的**连续前缀**，返回保留项与被丢弃的条数。
+ *
+ * 必须 `break` 而不是 `continue`：前端 `normalizeCalls` 的 `index` 是数组下标，
+ * 而「完整输出」端点用同一个下标寻址落盘文件（`<toolCallId>__c<index>`）。只保留
+ * 前缀才能保证「第 N 行」在截断前后指向同一条子调用；跳过中间项会让下标整体错位，
+ * 用户点开第 3 行的全文会拿到第 5 行的内容。
+ */
+function trimArrayToByteBudget(
+  items: readonly unknown[],
+  budgetBytes: number,
+): { kept: unknown[]; dropped: number } {
+  const kept: unknown[] = [];
+  let used = 0;
+  for (const item of items) {
+    const size = utf8ByteLength(safeStringify(item) ?? '');
+    if (used + size > budgetBytes) break;
+    kept.push(item);
+    used += size;
+  }
+  return { kept, dropped: items.length - kept.length };
+}
+
+/**
+ * `run_code` 输出的出口瘦身。
+ *
+ * ## 为什么不能交给通用分支
+ *
+ * 通用分支的判据是「序列化 > 4000 字符就折叠成截断 JSON 字符串」。一次正常的 PTC
+ * 调用有几十条子调用（每条 300 字符 preview），序列化必然过万 —— 整份输出于是变成
+ * 半截报文，前端只能靠 `output-parse.ts` 的括号栈修复救回前几条，卡片上显示「输出在
+ * 落库时被体积上限截断」。而 `batch` / `bash` 因为在那份形状白名单里，同样体量下结构
+ * 完好。PTC 不该比它们更差。
+ *
+ * ## 为什么不能只加白名单
+ *
+ * `applyOutputByteLimit` 的预算摊派按「长度 > 512 的字符串叶子」计数，而 PTC 的体量
+ * 恰恰来自**短叶子的数量**（200 条 × 300 字符，单条都不到 512）。叶子被数成 0~1 个，
+ * 预算从整个 64KB 起算，四次减半都裁不到那些短 preview，最终仍会退化成分截字符串。
+ * 因此这里先按字节预算裁掉数组尾部，让总量真正落进上限，再交给字节上限兜底。
+ *
+ * ## 为什么裁尾部
+ *
+ * 顺序即执行顺序：前缀是「最先跑的、最可能是后续前提」的那几条，尾部通常是大批量的
+ * 同类调用（几十次 `read`）。裁掉的条数累加进 `callsTruncated`，前端照常显示「另有 N
+ * 条明细已省略」，不假装完整。
+ */
+function slimRunCodeOutput(obj: Record<string, unknown>): unknown {
+  const slimmed = slimObjectFields(obj);
+
+  // `result` 从**原对象**取：`slimObjectFields` 已经把它按 8000 通用预算裁过了，
+  // 而结论的预算应由 `RUN_CODE_RESULT_MAX` 说了算（见 `slimRunCodeResult`）。
+  const result = slimRunCodeResult(obj);
+  slimmed['result'] = result.value;
+  if (result.recovered) slimmed['resultRecovered'] = true;
+
+  const calls = Array.isArray(slimmed['calls']) ? slimmed['calls'] : null;
+  if (calls !== null) {
+    const { kept, dropped } = trimArrayToByteBudget(calls, RUN_CODE_SLIM_CALLS_BYTES);
+    slimmed['calls'] = kept;
+    if (dropped > 0) {
+      const reported =
+        typeof slimmed['callsTruncated'] === 'number' ? slimmed['callsTruncated'] : 0;
+      slimmed['callsTruncated'] = reported + dropped;
+    }
+  }
+
+  const logs = Array.isArray(slimmed['logs']) ? slimmed['logs'] : null;
+  if (logs !== null) {
+    const { kept, dropped } = trimArrayToByteBudget(logs, RUN_CODE_SLIM_LOGS_BYTES);
+    slimmed['logs'] = kept;
+    if (dropped > 0) {
+      const reported = typeof slimmed['logsTruncated'] === 'number' ? slimmed['logsTruncated'] : 0;
+      slimmed['logsTruncated'] = reported + dropped;
+    }
+  }
+
+  return applyOutputByteLimit(slimmed, OUTPUT_HARD_CAP_BYTES);
+}
+
 function slimToolCallInput(input: Record<string, unknown>): Record<string, unknown> {
   const result: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(input)) {
@@ -277,23 +456,17 @@ function slimOutputValue(output: unknown): unknown {
    * 判据取得很窄（顶层同时有字符串 before/after），不会误伤其它输出。
    */
   const isFileSnapshotShape = typeof obj['before'] === 'string' && typeof obj['after'] === 'string';
-  const slimmed: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(obj)) {
-    if (key === 'diffs' && Array.isArray(value)) {
-      slimmed[key] = slimDiffArray(value);
-    } else if (key === 'results' && Array.isArray(value)) {
-      slimmed[key] = value.map((item) => {
-        if (item && typeof item === 'object' && 'output' in item) {
-          return { ...item, output: slimOutputValue((item as Record<string, unknown>).output) };
-        }
-        return item;
-      });
-    } else if (typeof value === 'string' && value.length > SLIM_STRING_MAX) {
-      slimmed[key] = truncStr(value, SLIM_STRING_MAX);
-    } else {
-      slimmed[key] = value;
-    }
+  /**
+   * `run_code`（PTC）走自己的瘦身分支。
+   *
+   * 它的体量来自「短叶子很多」（几十上百条 300 字符 preview），通用分支的 4000
+   * 字符整体上限必然命中、把整份输出折叠成截断 JSON 字符串；而 `applyOutputByteLimit`
+   * 的预算摊派又数不到这些短叶子（判据是「长度 > 512」）。详见 `slimRunCodeOutput`。
+   */
+  if (isRunCodeShape(obj)) {
+    return slimRunCodeOutput(obj);
   }
+  const slimmed = slimObjectFields(obj);
   // Batch (`{ results: [...] }`) and bash (`{ command, exitCode, ... }`)
   // outputs MUST keep their object shape so the frontend cards can recover
   // per-sub status / terminal panes. The generic total-size guard below

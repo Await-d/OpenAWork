@@ -52,6 +52,7 @@ import {
   cancelPendingQuestionRequestsForSession,
 } from './questions.js';
 import { installWsHeartbeat } from './ws-heartbeat.js';
+import { withReplayRound } from '../session/replay-round.js';
 
 export const STREAM_PLUGIN_ERROR_MESSAGES = {
   invalidJson: '请求数据不是合法 JSON。',
@@ -843,10 +844,13 @@ export async function streamRoutes(app: FastifyInstance): Promise<void> {
             endsStream: ({ event }: ReplayEvent) => isStreamEndingRunEvent(event),
           }
         : {}),
-      encode: ({ event, cursor }) => {
+      encode: ({ event, cursor, clientRequestId }) => {
+        const replayedEvent = withReplayRound(event, clientRequestId);
         const envelope = buildAttachRunEnvelope({
           clientRequestId: query.data.clientRequestId,
-          event,
+          // 用**重放行**自带的 clientRequestId（可能是 `<req>:assistant:<n>`）解析轮次，
+          // 而不是 query 里的请求 base——后者没有派生后缀，永远解析不出轮次。
+          event: replayedEvent,
           seq: cursor,
         });
         return `id: ${query.data.clientRequestId}:${cursor}\ndata: ${JSON.stringify(envelope)}\n\n`;
@@ -955,7 +959,11 @@ export async function streamRoutes(app: FastifyInstance): Promise<void> {
           }),
         encode: ({ event, cursor, clientRequestId }) =>
           `id: ${cursor}\ndata: ${JSON.stringify(
-            buildMultiAttachRunEnvelope({ event, seq: cursor, clientRequestId }),
+            buildMultiAttachRunEnvelope({
+              event: withReplayRound(event, clientRequestId),
+              seq: cursor,
+              clientRequestId,
+            }),
           )}\n\n`,
         ...(!currentActiveThread
           ? {

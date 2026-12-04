@@ -281,7 +281,7 @@ async function continueFromApprovedToolResult(input: {
   resumedAfterApproval?: boolean;
   sessionId: string;
   userId: string;
-}): Promise<{ pendingInteraction: boolean; statusCode: number }> {
+}): Promise<{ pendingInteraction: boolean; statusCode: number; skippedContinuation?: boolean }> {
   const sessionContext = loadSessionContext(input.sessionId, input.userId);
   if (!sessionContext) {
     throw new Error('目标会话不存在。');
@@ -411,15 +411,26 @@ async function continueFromApprovedToolResult(input: {
       if (!isFlatMcpToolsDisabled()) {
         const { listMcpToolsForSession } = await import('../mcp/mcp-runtime.js');
         const { buildFlatMcpToolDefinitions } = await import('../mcp/mcp-flat-tool-defs.js');
-        const allowedMcp = Array.isArray(sessionMeta['requestedMcpServers'])
-          ? (sessionMeta['requestedMcpServers'] as unknown[]).filter(
-              (v): v is string => typeof v === 'string' && v.length > 0,
-            )
-          : [];
         // team 最小授权（同 stream.ts）：此分支恒为 team 层，未显式绑定 MCP 时传空
         // 白名单（defined []）只暴露内置 MCP，不继承用户私有 MCP。
+        // 会话未显式声明时回落到本工作区默认白名单（工作区级只是白名单，不改变
+        // server 归属 / 凭据 / 连接池键，见 workspace-mcp-defaults.ts）。
+        const { resolveSessionMcpAllowlistForSession } =
+          await import('../mcp/workspace-mcp-defaults.js');
+        const allowedServerIds =
+          resolveSessionMcpAllowlistForSession({
+            explicit: sessionMeta['requestedMcpServers'],
+            isTeamSession: true,
+            userId: input.userId,
+            resolveWorkspaceRoot: () =>
+              resolveSessionWorkspacePath({
+                metadataJson: sessionContext.metadataJson,
+                sessionId: input.sessionId,
+                userId: input.userId,
+              }),
+          }) ?? [];
         const catalogs = await listMcpToolsForSession(input.sessionId, {
-          allowedServerIds: allowedMcp,
+          allowedServerIds,
         });
         const flat = buildFlatMcpToolDefinitions(catalogs).definitions;
         if (flat.length > 0) {
@@ -536,7 +547,11 @@ async function continueFromApprovedToolResult(input: {
     'local',
   );
 
-  const execution = (async (): Promise<{ pendingInteraction: boolean; statusCode: number }> => {
+  const execution = (async (): Promise<{
+    pendingInteraction: boolean;
+    statusCode: number;
+    skippedContinuation?: boolean;
+  }> => {
     let shouldKeepPausedState = false;
     const runtimeThreadStartedAt = Date.now();
     setPersistedSessionStateStatus({
@@ -767,7 +782,7 @@ async function continueFromApprovedToolResult(input: {
           userId: input.userId,
         });
         wl.flush(ctx, 200);
-        return { pendingInteraction: false, statusCode: 200 };
+        return { pendingInteraction: false, statusCode: 200, skippedContinuation: true };
       }
 
       unsubscribeSessionEvents = subscribeSessionRunEvents(input.sessionId, (event) => {
@@ -832,7 +847,7 @@ async function continueFromApprovedToolResult(input: {
           teamStatusPrompt,
           ...(round === resumeStartRound || previousRoundUsedTools
             ? {
-                beforeUpstreamCall: async (renderedMessageTokens: number) => {
+                beforeUpstreamCall: async (renderedMessageTokens, requestPrefix) => {
                   const proactiveResult = await triggerProactiveCompaction({
                     userId: input.userId,
                     sessionId: input.sessionId,
@@ -844,6 +859,7 @@ async function continueFromApprovedToolResult(input: {
                     signal: abortController.signal,
                     round,
                     lastRoundUsage: { inputTokens: renderedMessageTokens },
+                    requestPrefix,
                     requestKind: 'conversation',
                   });
                   sessionContext.metadataJson = proactiveResult.metadataJson;
@@ -852,6 +868,18 @@ async function continueFromApprovedToolResult(input: {
               }
             : {}),
           syntheticContinuationPrompt,
+          /**
+           * **轮次号由 `runModelRound` 的唯一出口注入（见其 `buildClientChunk`）。**
+           *
+           * 这里曾经自己包一层（`chunk.type === 'text_delta' || 'thinking_delta'` 时补上
+           * `round`，其余原样透传）：回答续跑走的是本文件、而不是 `stream.ts` 的轮次
+           * 循环，所以当时必须单独补。但那样「哪些路径带 `round`」取决于每个调用方是否
+           * 记得包 —— 新增一条（审批续跑 / 未来的分支）就会漏，而漏掉的后果是客户端把
+           * 新输出当成网关重放丢掉（现场：回答完提问，新输出不出现 / 旧内容被再提交
+           * 一遍）。
+           *
+           * 收口到 `runModelRound` 之后，这里只需原样透传；**不要**再包一层。
+           */
           writeChunk,
         });
         syntheticContinuationPrompt = undefined;
@@ -945,14 +973,16 @@ async function continueFromApprovedToolResult(input: {
           }
         }
 
-        if (result.overflow === true && overflowTriggered && round < MAX_CONTINUATION_ROUNDS) {
+        const shouldContinueAfterOverflowRecovery =
+          result.overflow === true && overflowTriggered && round < MAX_CONTINUATION_ROUNDS;
+
+        if (shouldContinueAfterOverflowRecovery && !result.shouldContinue) {
           continue;
         }
 
         if (result.stopReason === 'error' || result.shouldStop) {
-          if (result.stopReason !== 'error') {
-            wl.flush(ctx, 200);
-          }
+          result.publishTerminal?.();
+          wl.flush(ctx, result.statusCode);
           if (!shouldKeepPausedState) {
             setPersistedSessionStateStatus({
               sessionId: input.sessionId,
@@ -1187,7 +1217,11 @@ export async function resumeApprovedPermissionRequest(input: {
     }
   }, SESSION_RUNTIME_THREAD_HEARTBEAT_MS);
 
-  let resumeResult: { pendingInteraction: boolean; statusCode: number };
+  let resumeResult: {
+    pendingInteraction: boolean;
+    statusCode: number;
+    skippedContinuation?: boolean;
+  };
   try {
     blockedCalls = resolveBlockedCalls(input.payload);
 
@@ -1199,16 +1233,20 @@ export async function resumeApprovedPermissionRequest(input: {
       sessionId: input.sessionId,
       userId: input.userId,
     });
-    await reconcileResumedTaskChildSession({
-      childSessionId: input.sessionId,
-      pendingInteraction: resumeResult.pendingInteraction,
-      statusCode: resumeResult.statusCode,
-      userId: input.userId,
-    });
+    if (!resumeResult.skippedContinuation) {
+      await reconcileResumedTaskChildSession({
+        childSessionId: input.sessionId,
+        clientRequestId: input.payload.clientRequestId,
+        pendingInteraction: resumeResult.pendingInteraction,
+        statusCode: resumeResult.statusCode,
+        userId: input.userId,
+      });
+    }
   } catch (error) {
     clearInternalTeamResumeRequest(input.payload.clientRequestId);
     await reconcileResumedTaskChildSession({
       childSessionId: input.sessionId,
+      clientRequestId: input.payload.clientRequestId,
       pendingInteraction: false,
       statusCode: 500,
       userId: input.userId,
@@ -1278,16 +1316,20 @@ export async function resumeRejectedPermissionRequest(input: {
       sessionId: input.sessionId,
       userId: input.userId,
     });
-    await reconcileResumedTaskChildSession({
-      childSessionId: input.sessionId,
-      pendingInteraction: resumeResult.pendingInteraction,
-      statusCode: resumeResult.statusCode,
-      userId: input.userId,
-    });
+    if (!resumeResult.skippedContinuation) {
+      await reconcileResumedTaskChildSession({
+        childSessionId: input.sessionId,
+        clientRequestId: input.payload.clientRequestId,
+        pendingInteraction: resumeResult.pendingInteraction,
+        statusCode: resumeResult.statusCode,
+        userId: input.userId,
+      });
+    }
   } catch (error) {
     clearInternalTeamResumeRequest(input.payload.clientRequestId);
     await reconcileResumedTaskChildSession({
       childSessionId: input.sessionId,
+      clientRequestId: input.payload.clientRequestId,
       pendingInteraction: false,
       statusCode: 500,
       userId: input.userId,
@@ -1452,7 +1494,11 @@ export async function resumeAnsweredQuestionRequest(input: {
   // 归并到所属 assistant 消息并去重，旧轮的 pending part 先占位成「被中断」，迟到的
   // 那条不会再被 emit。因此不需要额外守卫，只需保证不跑模型。
 
-  let resumeResult: { pendingInteraction: boolean; statusCode: number };
+  let resumeResult: {
+    pendingInteraction: boolean;
+    statusCode: number;
+    skippedContinuation?: boolean;
+  };
   try {
     // 回答替代提问锚点的执行结果；迟到回答只入库，不重放已经翻篇的兄弟调用。
     resumeResult = await continueFromApprovedToolResult({
@@ -1477,16 +1523,20 @@ export async function resumeAnsweredQuestionRequest(input: {
   } catch (error) {
     await reconcileResumedTaskChildSession({
       childSessionId: input.sessionId,
+      clientRequestId: input.payload.clientRequestId,
       pendingInteraction: false,
       statusCode: 500,
       userId: input.userId,
     });
     throw error;
   }
-  await reconcileResumedTaskChildSession({
-    childSessionId: input.sessionId,
-    pendingInteraction: resumeResult.pendingInteraction,
-    statusCode: resumeResult.statusCode,
-    userId: input.userId,
-  });
+  if (!resumeResult.skippedContinuation) {
+    await reconcileResumedTaskChildSession({
+      childSessionId: input.sessionId,
+      clientRequestId: input.payload.clientRequestId,
+      pendingInteraction: resumeResult.pendingInteraction,
+      statusCode: resumeResult.statusCode,
+      userId: input.userId,
+    });
+  }
 }

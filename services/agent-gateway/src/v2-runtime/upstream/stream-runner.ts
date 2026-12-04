@@ -92,6 +92,19 @@ export function sortToolsByName(tools: NativeToolSet | undefined): NativeToolSet
   return Object.fromEntries(entries);
 }
 
+export function resolveUpstreamToolDeclarations(
+  input: Pick<RunUpstreamStreamInput, 'tools' | 'providerType' | 'litellmProxy'>,
+  messages: readonly Message[],
+): ToolDefinition[] {
+  if (
+    (input.tools === undefined || Object.keys(input.tools).length === 0) &&
+    hasToolCallsInHistory(messages) &&
+    shouldInjectNoopStub(input)
+  )
+    return [NOOP_TOOL_DEFINITION];
+  return Object.values(sortToolsByName(input.tools) ?? {});
+}
+
 const FINISH_REASON_TO_STOP: Record<string, StreamDoneChunk['stopReason']> = {
   stop: 'end_turn',
   length: 'max_tokens',
@@ -644,14 +657,7 @@ export function runUpstreamStream(input: RunUpstreamStreamInput): NativeUpstream
           ...part,
           text: sanitizeSurrogates(part.text),
         }));
-  const incomingTools = input.tools;
-  const needsStub =
-    (incomingTools === undefined || Object.keys(incomingTools).length === 0) &&
-    hasToolCallsInHistory(transformedMessages) &&
-    shouldInjectNoopStub({ litellmProxy: input.litellmProxy, providerType: input.providerType });
-  const effectiveTools = needsStub
-    ? { _noop: NOOP_TOOL_DEFINITION }
-    : sortToolsByName(incomingTools);
+  const toolDeclarations = resolveUpstreamToolDeclarations(input, transformedMessages);
   const diagnosticsReport = () => input.onDiagnostics?.(diagnosticsSnapshot(diagnostics));
   const mapper = makeMapper(input, state, diagnostics);
   const generation = buildGeneration(input);
@@ -696,7 +702,7 @@ export function runUpstreamStream(input: RunUpstreamStreamInput): NativeUpstream
           model: input.model,
           ...(system === undefined ? {} : { system }),
           messages: transformedMessages,
-          tools: effectiveTools === undefined ? [] : Object.values(effectiveTools),
+          tools: toolDeclarations,
           ...(input.sessionId === undefined ? {} : { promptCacheKey: input.sessionId }),
           ...(resolvedGeneration === undefined ? {} : { generation: resolvedGeneration }),
           ...(providerOptions === undefined ? {} : { providerOptions }),

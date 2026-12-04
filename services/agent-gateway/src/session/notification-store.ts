@@ -61,6 +61,25 @@ export const QUEUE_BLOCKED_NOTIFICATION_EVENT_TYPE = 'composer_queue_blocked';
  */
 export const COMPACTION_FAILED_NOTIFICATION_EVENT_TYPE = 'compaction_failed';
 
+/**
+ * 策略文件被 agent 篡改提醒的 event_type。
+ *
+ * 语义是 actionable：用户的审批规则被改过、规则已降级为 `ask`，必须由用户决定
+ * 「信任当前内容」还是「改回去」。与 `composer_queue_blocked` / `compaction_failed`
+ * 一样**没有** `permission_requests` / `question_requests` 对照实体，因此不参与
+ * `reconcileActionableNotifications` 的对账，只由
+ * `expirePolicyTamperNotificationsForWorkspace`（用户显式确认 / 重新保存规则）与 TTL 收口。
+ *
+ * **不提供收口路径就等于给自己埋一条「红点自己灭掉」的静默缺陷**——`reconcileActionableNotifications`
+ * 会跳过未知类型（保持原状），但用户点了也没有任何 `acted` 路径可走，红点只能等 TTL。
+ */
+export const POLICY_TAMPERED_NOTIFICATION_EVENT_TYPE = 'policy_file_tampered';
+
+/** 策略篡改提醒的 dedupe_key：每个工作区一条，重复检测只刷新同一条未读项。 */
+export function buildPolicyTamperedDedupeKey(workspaceRoot: string): string {
+  return `${POLICY_TAMPERED_NOTIFICATION_EVENT_TYPE}:${workspaceRoot}`;
+}
+
 export function resolveNotificationKind(eventType: string): NotificationKind {
   return ACTIONABLE_EVENT_TYPES.has(eventType) ? 'actionable' : 'informational';
 }
@@ -729,6 +748,12 @@ export function markNotificationRead(input: { id: string; userId: string }): voi
  * 这里按 `kind = 'actionable'` 而不是硬编码 `event_type = 'permission_asked'`：
  * `question_asked` 同样是等用户回答的待办，此前完全没有收口通路，是「未处理通知
  * 永久滞留」的主要泄漏点。`informational` 是结果播报，不该被会话终止牵连。
+ *
+ * **但必须排除 `policy_file_tampered`**：它是**工作区级**事件，只是恰好由某个会话
+ * 触发时带上了 `session_id`。降级本身与那个会话无关——用户停止 / 删除该会话后，
+ * 审批规则仍然是 `ask`，而解释「为什么突然什么都要审批」的唯一一条提醒会被这里
+ * 收成 `expired`，用户只能把它当系统故障。它的收口只有两条：设置页重新保存规则
+ * （`markPolicyTamperNotificationsActed`）与 24h TTL。
  */
 export function expireActionableNotificationsForSession(input: {
   sessionId: string;
@@ -740,8 +765,9 @@ export function expireActionableNotificationsForSession(input: {
      WHERE user_id = ?
        AND session_id = ?
        AND kind = 'actionable'
-       AND status = 'unread'`,
-    [input.userId, input.sessionId],
+       AND status = 'unread'
+       AND event_type <> ?`,
+    [input.userId, input.sessionId, POLICY_TAMPERED_NOTIFICATION_EVENT_TYPE],
   );
   publishNotificationChanged({ reason: 'expired', userId: input.userId });
 }
@@ -795,6 +821,39 @@ export function expireCompactionFailedNotificationsForSession(input: {
     return;
   }
   publishNotificationChanged({ reason: 'expired', userId: input.userId });
+}
+
+/**
+ * 收口某工作区的「策略文件被篡改」提醒。
+ *
+ * 语义是 `acted` 而不是 `expired`：用户确实看到了并做了动作（在设置页重新保存规则
+ * / 显式信任当前内容），与「系统把过期待办清掉」不是一回事。这也决定了它在
+ * `view=all` 里可回溯——`expired` 会被归到「过期」分组，而用户其实处理过。
+ *
+ * 按 `dedupe_key` 精确匹配而不是 `session_id`：策略篡改是**工作区级**事件，同一条
+ * 提醒可能由不同会话触发，`session_id` 只是「最近一次触发它的会话」。
+ */
+export function markPolicyTamperNotificationsActed(input: {
+  userId: string;
+  workspaceRoot: string;
+}): void {
+  const changed = sqliteRunWithChanges(
+    `UPDATE notifications
+        SET status = 'acted', acted_at = COALESCE(acted_at, datetime('now'))
+      WHERE user_id = ?
+        AND event_type = ?
+        AND dedupe_key = ?
+        AND status = 'unread'`,
+    [
+      input.userId,
+      POLICY_TAMPERED_NOTIFICATION_EVENT_TYPE,
+      buildPolicyTamperedDedupeKey(input.workspaceRoot),
+    ],
+  );
+  if (changed === 0) {
+    return;
+  }
+  publishNotificationChanged({ reason: 'acted', userId: input.userId });
 }
 
 export function markAllNotificationsRead(input: { userId: string }): void {

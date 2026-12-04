@@ -51,6 +51,7 @@ describe('OpenAI Chat 流内错误体兼容', () => {
     const error = events.find(LLMEvent.is.providerError);
     expect(error?.message).toContain('上游在返回完整响应前关闭了流式连接，请重试');
     expect(error?.message).toContain('502');
+    expect(error?.retryable).toBe(true);
   });
 
   it('字符串 code 的既有标签格式不变', async () => {

@@ -9,6 +9,7 @@ import {
   listSessionRunEventsByRequest,
 } from '../session/session-run-events.js';
 import { deriveRunEventBookend } from '../session/run-event-envelope.js';
+import { withReplayRound } from '../session/replay-round.js';
 import { clearRequestArtifacts } from './stream-persistence.js';
 import {
   buildToolResultRunEvent,
@@ -88,7 +89,15 @@ export function replayPersistedAssistantResponse(input: {
       };
 
       if (message.role === 'assistant' && content.type === 'text' && content.text.length > 0) {
-        input.writeChunk({ type: 'text_delta', delta: redactText(content.text), ...meta });
+        // 接管 / 重建路径与 attach 重放同属「重放已生成内容」，必须同样带上轮次：
+        // 否则消费端无法区分「已提交轮的补发」与「当前轮的输出」，同一段回复
+        // 会被重新累积一遍（判据见 `replay-round.ts`）。
+        input.writeChunk(
+          withReplayRound(
+            { type: 'text_delta', delta: redactText(content.text), ...meta },
+            message.clientRequestId,
+          ),
+        );
         return;
       }
 

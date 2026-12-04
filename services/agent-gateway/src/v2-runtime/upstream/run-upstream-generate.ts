@@ -31,7 +31,7 @@
  */
 
 import { normalizeTokenCount, type RequestOverrides } from '@openAwork/agent-core';
-import type { Message, SystemPart } from '@openAwork/opencode-llm';
+import type { Message, SystemPart, ToolDefinition } from '@openAwork/opencode-llm';
 import { Effect, Layer, Option } from 'effect';
 import * as OpenCodeLLM from '@openAwork/opencode-llm';
 import { buildNativeModel } from './native-model.js';
@@ -40,7 +40,6 @@ import {
   buildBaseProviderOptions,
   buildProviderOptions,
   mergeProviderOptions,
-  type ThinkingConfig,
 } from './provider-options.js';
 import { applyProviderMessageTransforms } from './message-transforms.js';
 import { sanitizeSurrogates } from './message-transforms.js';
@@ -48,7 +47,11 @@ import { guardNativeToolContext } from './tool-context-guard.js';
 import { withOpencodeSessionHeader } from './session-affinity.js';
 import { resolveToolContextPolicy } from '../../compaction/tool-context-policy.js';
 import { dispatchChatParams, type ChatParamsOutput } from '../../runtime/plugin-host.js';
-import { resolveGenerationFromChatParams, seedChatParamsOutput } from './stream-runner.js';
+import {
+  resolveGenerationFromChatParams,
+  seedChatParamsOutput,
+  resolveUpstreamToolDeclarations,
+} from './stream-runner.js';
 
 export interface RunUpstreamGenerateInput {
   /** OpenAWork-side provider type (`openai`, `anthropic`, `gemini`, ...). */
@@ -74,6 +77,9 @@ export interface RunUpstreamGenerateInput {
   /** Model identifier passed to the native OpenCode provider route. */
   model: string;
   sessionId?: string;
+  /** Declarations only; generate does not dispatch tools. */
+  tools?: Record<string, ToolDefinition>;
+  preserveRequestPrefix?: boolean;
   /**
    * Optional system prompt(s). Supports a plain string (single prompt)
    * or an array of native system parts (multi-segment prompts).
@@ -105,7 +111,7 @@ export interface RunUpstreamGenerateInput {
    * Optional thinking / reasoning configuration. When present we
    * derive native `providerOptions` automatically.
    */
-  thinking?: ThinkingConfig;
+  thinking?: Parameters<typeof buildProviderOptions>[0]['thinking'];
   /** Abort signal forwarded to the native Effect runtime. */
   signal?: AbortSignal;
   /**
@@ -335,7 +341,12 @@ export function runUpstreamGenerate(
       model: buildNativeModel(input),
       system: systemMessages,
       messages: transformedMessages,
-      tools: [],
+      tools: input.preserveRequestPrefix
+        ? resolveUpstreamToolDeclarations(input, transformedMessages)
+        : [],
+      ...(input.preserveRequestPrefix && input.sessionId
+        ? { promptCacheKey: input.sessionId }
+        : {}),
       ...(generation === undefined ? {} : { generation }),
       ...(providerOptions ? { providerOptions } : {}),
       ...(http ? { http } : {}),

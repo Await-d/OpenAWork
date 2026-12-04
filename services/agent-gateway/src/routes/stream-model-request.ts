@@ -1,4 +1,8 @@
-import { resolveCompactionThreshold } from '../compaction/compaction-parity-contract.js';
+import {
+  parsePercentageOverride,
+  resolveCompactionThreshold,
+  type CompactionBufferSetting,
+} from '../compaction/compaction-parity-contract.js';
 import { resolveEffectiveContextWindow } from '../compaction/context-window-resolver.js';
 import { stripMediaPayloadsForEstimate } from '../compaction/media-payload-estimate.js';
 import { createHash } from 'node:crypto';
@@ -166,31 +170,44 @@ export function buildBudgetedModelRequest(input: {
     contextWindowOverride?: number;
     maxOutputTokens?: number;
     maxTokens?: number;
+    autoCompactThresholdRatio?: number;
   };
+  compactionBuffer?: CompactionBufferSetting;
 }): ReturnType<typeof extractNativeSystemFromUnifiedMessages> {
   const { route } = input;
-  const bounded = boundSubagentNotices(input.messages, (ordinaryMessages) => {
-    const contextWindow = resolveEffectiveContextWindow(
-      input.userId,
-      route.model,
-      route.contextWindow,
-      route.contextWindowOverride,
-    );
-    const { effectiveContextWindow } = resolveCompactionThreshold({
-      modelContextWindow: contextWindow,
-      modelMaxOutputTokens: route.maxOutputTokens,
-    });
-    const inputLimit = Math.min(effectiveContextWindow, contextWindow - (route.maxTokens ?? 0));
-    // Tokenization and wire framing differ by provider; do not fill the window
-    // to the last estimated token with optional notifications.
-    const headroom = Math.min(2_048, Math.ceil(contextWindow * 0.02));
-    const ordinaryRequest = extractNativeSystemFromUnifiedMessages(ordinaryMessages);
-    const ordinaryTokens = estimateProviderRequestTokensForBudget({
-      ...ordinaryRequest,
-      tools: input.tools,
-    });
-    return Math.max(0, inputLimit - headroom - ordinaryTokens);
-  });
+  const bounded = boundSubagentNotices(
+    input.messages,
+    (baseline, hasOrdinaryToolOutputs) => {
+      const contextWindow = resolveEffectiveContextWindow(
+        input.userId,
+        route.model,
+        route.contextWindow,
+        route.contextWindowOverride,
+      );
+      const { effectiveContextWindow, autoCompactThreshold } = resolveCompactionThreshold({
+        modelContextWindow: contextWindow,
+        modelMaxOutputTokens: route.maxOutputTokens,
+        autoCompactThresholdRatio: route.autoCompactThresholdRatio,
+        autoCompactBuffer: input.compactionBuffer,
+        autoCompactPercentOverride: parsePercentageOverride(
+          process.env['CLAUDE_AUTOCOMPACT_PCT_OVERRIDE'],
+        ),
+      });
+      const inputLimit = Math.min(
+        effectiveContextWindow,
+        contextWindow - (route.maxTokens ?? 0),
+        hasOrdinaryToolOutputs ? autoCompactThreshold : contextWindow,
+      );
+      const headroom = Math.min(2_048, Math.ceil(contextWindow * 0.02));
+      const baselineTokens = estimateProviderRequestTokensForBudget({
+        ...extractNativeSystemFromUnifiedMessages(baseline),
+        tools: input.tools,
+      });
+      return Math.max(0, inputLimit - headroom - baselineTokens);
+    },
+    (content) =>
+      estimateTokensWithCjkWeight(JSON.stringify(stripMediaPayloadsForEstimate(content))),
+  );
 
   // Keep leading system prompts in the native client's dedicated system slot.
   return extractNativeSystemFromUnifiedMessages(bounded);

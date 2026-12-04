@@ -82,6 +82,75 @@ const writeChatCompletionsStream = (response: ServerResponse): void => {
 const expectedPath = (protocol: UpstreamProtocolKind): string =>
   protocol === 'responses' ? '/v1/responses' : '/v1/chat/completions';
 
+describe('OpenAI Chat 上游断流恢复', () => {
+  it.each([
+    { reasoningStarted: false, expectedAttempts: 2 },
+    { reasoningStarted: true, expectedAttempts: 1 },
+  ])(
+    '收到中断错误帧后仅在没有可见输出时重试（已输出思考：$reasoningStarted）',
+    async ({ reasoningStarted, expectedAttempts }) => {
+      let attempts = 0;
+      const server = createServer((request, response) => {
+        request.resume();
+        if (++attempts > 1) {
+          writeChatCompletionsStream(response);
+          return;
+        }
+        response.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        if (reasoningStarted) {
+          response.write(
+            'data: {"choices":[{"index":0,"delta":{"reasoning_content":"partial"}}]}\n\n',
+          );
+        }
+        // 上游保留连接，不发送 [DONE]，让测试覆盖真实 HTTP body 的收尾。
+        response.write(
+          'data: {"error":{"type":"upstream_error","message":"Upstream response stream was interrupted"}}\n\n',
+        );
+      });
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      try {
+        const address = server.address();
+        if (address === null || typeof address === 'string') {
+          throw new Error('local upstream fixture did not expose a TCP port');
+        }
+        const model = buildNativeModel({
+          providerType: 'custom',
+          upstreamProtocol: 'chat_completions',
+          apiKey: 'fixture-key',
+          baseURL: `http://127.0.0.1:${address.port}/v1`,
+          allowInsecureLocalhost: true,
+          model: 'gpt-5.4',
+        });
+        const chunks = await Effect.runPromise(
+          runUpstreamStream({
+            model,
+            messages: [OpenCodeLLM.Message.user('ping')],
+            maxRetries: 1,
+          }).pipe(Stream.runCollect, Effect.timeout('4 seconds')),
+        );
+        expect(attempts).toBe(expectedAttempts);
+        if (reasoningStarted) {
+          expect(chunks.filter((chunk) => chunk.type === 'thinking_delta')).toHaveLength(1);
+          expect(chunks.at(-1)).toMatchObject({
+            type: 'error',
+            code: 'MODEL_ERROR',
+            message: 'upstream_error: Upstream response stream was interrupted',
+          });
+        } else {
+          expect(chunks.some((chunk) => chunk.type === 'error')).toBe(false);
+          expect(chunks.at(-1)).toMatchObject({ type: 'done', stopReason: 'end_turn' });
+        }
+      } finally {
+        const closed = once(server, 'close');
+        server.close();
+        server.closeAllConnections();
+        await closed;
+      }
+    },
+  );
+});
+
 describe('OpenAI upstream parameter forwarding', () => {
   it.each([
     { providerType: 'openai', upstreamProtocol: 'responses' },

@@ -27,7 +27,12 @@ import { assignTeamModels, pickAnalysisModels } from '../team/team-model-assignm
 import { logGatewayWarn } from '../infra/gateway-logger.js';
 
 type ErrorConstructor<T extends Error = Error> = new (...args: unknown[]) => T;
-type PromptOptimizerErrorLike = Error & { kind?: string };
+type PromptOptimizerErrorLike = Error & {
+  kind?: string;
+  retryable?: boolean;
+  /** 失败时回传的原始输出摘要（仅用于服务端日志，不进入响应体）。 */
+  rawPreview?: string;
+};
 
 function isErrorInstance<T extends Error>(
   error: unknown,
@@ -490,6 +495,12 @@ export async function workflowRoutes(app: FastifyInstance): Promise<void> {
           ...(llmConfig.openaiFastMode === true ? { openaiFastMode: true } : {}),
           prompt,
           temperature: 0.7,
+          // 默认 2048 对「多候选 × 完整提示词」必然不够：3 个中文候选
+          // （每个几百到上千字）+ JSON 外壳很容易越过 2048，结果是 JSON 在
+          // 中途被截断、解析层只能报「格式无效」，而用户重试同一个请求仍然超。
+          // 4096 是主流模型都支持的安全值——再往上（如 8192）会让输出上限
+          // 较低的模型直接 400，那比截断更难解释。
+          maxOutputTokens: 4096,
           signal: deadline.signal,
           timeoutMs: deadline.remainingMs(),
         });
@@ -527,10 +538,16 @@ export async function workflowRoutes(app: FastifyInstance): Promise<void> {
           (isErrorInstance(err, PromptOptimizerError) && err.kind === 'invalid_response')
         ) {
           step.fail('prompt optimizer invalid response');
+          // 文案与可重试性由错误类自己决定：「格式无效」与「输出被截断」
+          // 的处理方式不同（后者要减少候选数或换模型），写死在路由里会把
+          // 两者抹成同一句话，用户只能反复重试一个必然失败的请求。
+          if (err.rawPreview) {
+            logGatewayWarn(`[workflow] 优化提示词输出无法解析（${err.name}）：${err.rawPreview}`);
+          }
           return reply.status(502).send({
             code: 'invalid_response',
-            error: '优化提示词失败：模型返回结果格式无效，请重试。',
-            retryable: false,
+            error: `优化提示词失败：${err.message}`,
+            retryable: err.retryable !== false,
           });
         }
 

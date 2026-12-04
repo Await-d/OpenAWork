@@ -1,3 +1,4 @@
+import { isNonTerminalStreamErrorCode } from '@openAwork/shared';
 import type {
   DialogueMode,
   FileDiffContent,
@@ -30,6 +31,11 @@ import {
   type CompactionBufferSetting,
 } from '../compaction/compaction-parity-contract.js';
 import { isMicrocompactEnabled, microcompactMessages } from '../compaction/microcompact.js';
+import {
+  createCompactionRequestPrefix,
+  rememberCompactionRequestPrefix,
+  type CompactionRequestPrefix,
+} from '../compaction/compaction-request-prefix.js';
 import { boundInlineImages } from '../message/image-request-budget.js';
 import {
   buildBudgetedModelRequest,
@@ -1065,10 +1071,49 @@ function createIntermediateAssistantRequestId(clientRequestId: string, round: nu
 }
 
 /**
+ * 把上游 chunk 收口成「下发给客户端」的形态。
+ *
+ * ## 正文 / 思考增量必须带轮次号
+ *
+ * 客户端靠 `round` 区分「重放已提交轮」（丢弃）与「新一轮内容」（接受）——
+ * `run-session-attach-effect.ts` 的 `isReplayedCommittedRound` 与
+ * `use-conversation-stream.ts` 的 `event.round <= committedRoundIndex` 都以它为判据。
+ * 缺失时只能退回「`accumulated` 是否已落库」这类启发式，而启发式一旦误判就是
+ * **丢内容**（现场：回答提问后的续跑正文整段不进本地缓冲，界面只剩旧内容）。
+ *
+ * ## 为什么收口在这里，而不是各个调用方
+ *
+ * 这条包装原先写在 `stream.ts` 的轮次循环里（只覆盖**普通发送**）。回答续跑走的是
+ * `stream-runtime.ts` 的 `continueFromApprovedToolResult`，它的 `writeChunk` 直接
+ * `publishSessionRunEvent`，于是「回答提问后的续跑」整段没有轮次号；而
+ * `withReplayRound` 也补不出来 —— `session_run_events.client_request_id` 存的是
+ * 请求 base，没有 `:assistant:<n>` 后缀（`replay-round.ts` 有实测记录）。
+ *
+ * 放在 `runModelRound` 的唯一出口后，**所有**调用方（普通发送 / 回答续跑 / 审批
+ * 续跑 / 未来新增路径）自动获得轮次号，不需要各自记得包一层。
+ *
+ * `error` 分支保持原有行为：`message` 是给用户看的短句，真正的上游原因只在
+ * `technicalDetail` 里，缺失时用 `message` 兜底。
+ */
+// 导出给单测直接驱动（生产路径只经 `runModelRound` 的唯一出口调用）。
+export function buildClientChunk(chunk: StreamChunk, round: number): StreamChunk {
+  if (chunk.type === 'error') {
+    return {
+      ...chunk,
+      technicalDetail: chunk.technicalDetail ?? chunk.message,
+    };
+  }
+  if (chunk.type === 'text_delta' || chunk.type === 'thinking_delta') {
+    return { ...chunk, round };
+  }
+  return chunk;
+}
+
+/**
  * 请求失败时落一条 `status: 'error'` 的终轮消息。
  *
- * 失败轮本身从未落库（`finalizeAssistant` 只在正常结束 / 取消时调用），所以这里
- * 只需要**新增一条**错误消息，绝不能回溯改写本请求下已完成的中间轮与工具结果：
+ * 失败轮的部分输出使用独立的轮次 ID。这里仅写请求级错误消息，
+ * 绝不能回溯改写本请求下的中间轮与工具结果：
  * 那些轮次是成功的，改写只会让用户看到「每条工具卡片下面都挂着错误」，而工具其实
  * 全都成功了（2026-11-26 现场：上游 `502: Proxy error` 让 15 个成功的工具轮全部
  * 变成 error，真正的错误原因反而因为没落库而在刷新后消失）。
@@ -1291,7 +1336,10 @@ export async function runModelRound(input: {
   /** Agent ID for the current stream round (for per-agent color rendering). */
   agentId?: string;
   writeChunk: (chunk: RunEvent) => void;
-  beforeUpstreamCall?: (renderedMessageTokens: number) => Promise<boolean>;
+  beforeUpstreamCall?: (
+    renderedMessageTokens: number,
+    requestPrefix?: CompactionRequestPrefix,
+  ) => Promise<boolean>;
 }): Promise<{
   overflow: boolean;
   shouldContinue: boolean;
@@ -1302,6 +1350,8 @@ export async function runModelRound(input: {
   upstreamError?: UpstreamErrorDescriptor;
   usage?: StreamUsageSummary;
   usageOccurredAt?: number;
+  /** Publish the final event and persist any terminal failure once the caller decides to stop. */
+  publishTerminal?: () => void;
 }> {
   const compactionAutoEnabled = input.compactionAutoEnabled ?? true;
   let streamDiagnostics = createEmptyStreamDiagnosticsSummary();
@@ -1621,6 +1671,21 @@ export async function runModelRound(input: {
       // Swallow — best-effort persistence.
     }
   };
+  const publishFailedRound = (
+    chunk: Extract<StreamChunk, { type: 'error' }>,
+    failure: { code: string; message: string; technicalDetail?: string },
+  ): void => {
+    persistFailedRoundMessage({
+      ...failure,
+      sessionId: input.sessionId,
+      userId: input.userId,
+      clientRequestId: input.clientRequestId,
+      modelID: input.route.model,
+      ...(routeProviderId ? { providerID: routeProviderId } : {}),
+      ...(input.agentId ? { agentId: input.agentId } : {}),
+    });
+    input.writeChunk(chunk);
+  };
   let stepStream: WorkflowStepHandle | undefined;
   const finalizeAssistant = (reason: StreamStopReason, usage?: StreamUsageSummary) => {
     const hasAssistantContent =
@@ -1636,19 +1701,24 @@ export async function runModelRound(input: {
     // emitting `thinking_end` for every active reasoning block, close them now
     // so persisted history reflects the true end state.
     state.assistantThinkingBlocks = closeAllOpenReasoningBlocks(state.assistantThinkingBlocks);
-    const assistantContent = buildAssistantContent(
+    const isIntermediate = reason === 'tool_use' || reason === 'error';
+    const assistantRequestId = isIntermediate
+      ? createIntermediateAssistantRequestId(input.clientRequestId, input.round)
+      : input.clientRequestId;
+    let assistantContent = buildAssistantContent(
       state,
-      reason === 'tool_use' ? undefined : input.turnFileDiffs,
+      isIntermediate ? undefined : input.turnFileDiffs,
     );
+    if (reason === 'error') {
+      assistantContent = assistantContent.filter((part) => part.type !== 'tool_call');
+      if (assistantContent.length === 0) return;
+    }
     const assistantMessage = appendSessionMessageV2({
       sessionId: input.sessionId,
       userId: input.userId,
       role: 'assistant',
       content: assistantContent,
-      clientRequestId:
-        reason === 'tool_use'
-          ? createIntermediateAssistantRequestId(input.clientRequestId, input.round)
-          : input.clientRequestId,
+      clientRequestId: assistantRequestId,
       createdAt: stepStartedAt,
       completedAt: Date.now(),
       firstContentAt: state.firstContentAt,
@@ -1668,12 +1738,8 @@ export async function runModelRound(input: {
         userId: input.userId,
       });
     }
-    if (input.turnFileDiffs && input.turnFileDiffs.size > 0) {
-      const snapshotRef = createRequestSnapshotRef(
-        reason === 'tool_use'
-          ? createIntermediateAssistantRequestId(input.clientRequestId, input.round)
-          : input.clientRequestId,
-      );
+    if (reason !== 'error' && input.turnFileDiffs && input.turnFileDiffs.size > 0) {
+      const snapshotRef = createRequestSnapshotRef(assistantRequestId);
 
       // Persist snapshot summary to DB (end_turn only, for backward compat)
       if (reason !== 'tool_use') {
@@ -1766,6 +1832,7 @@ export async function runModelRound(input: {
       tools: v2Tools ?? [],
       userId: input.userId,
       route: input.route,
+      compactionBuffer: input.compactionBuffer,
     });
 
     const requestShape = createRequestShapeFingerprint({
@@ -1815,8 +1882,28 @@ export async function runModelRound(input: {
         tools: v2Tools ?? [],
       });
 
+    const upstreamThinking =
+      shouldApplyThinkingConfig && input.route.providerType && thinkingConfig
+        ? ({
+            config: thinkingConfig,
+            effort: input.requestData.reasoningEffort,
+            providerType: input.route.providerType,
+            supportsThinking: input.route.supportsThinking ?? true,
+          } satisfies ExtendedThinkingConfig)
+        : undefined;
+    // A task thread only sees a subset of the session; don't use it for whole-session compaction.
+    const requestPrefix = input.requestData.teamTaskThreadId
+      ? undefined
+      : createCompactionRequestPrefix({
+          system: systemMessages,
+          tools: v2Tools,
+          thinking: upstreamThinking,
+          messageFingerprints: messagePrefixShapes,
+          firstHistoryMessageId: messagesV2[0]?.info.id,
+          route: input.route,
+        });
     if (input.beforeUpstreamCall) {
-      const compacted = await input.beforeUpstreamCall(requestInputTokens);
+      const compacted = await input.beforeUpstreamCall(requestInputTokens, requestPrefix);
       if (compacted) {
         return runModelRound({ ...input, beforeUpstreamCall: undefined });
       }
@@ -1831,8 +1918,8 @@ export async function runModelRound(input: {
       round: input.round,
     });
 
-    let stopReason: StreamStopReason = 'end_turn';
-    let doneEmitted = false;
+    let upstreamStopReason: StreamStopReason | undefined;
+    let roundErrorChunk: Extract<StreamChunk, { type: 'error' }> | undefined;
     let v2Usage: StreamUsageSummary | undefined;
     let v2UsageOccurredAt: number | undefined;
     let streamedUpstreamError: UpstreamErrorDescriptor | undefined;
@@ -1871,16 +1958,7 @@ export async function runModelRound(input: {
         ...(typeof input.requestData.upstreamRetryMaxRetries === 'number'
           ? { maxRetries: input.requestData.upstreamRetryMaxRetries }
           : {}),
-        ...(shouldApplyThinkingConfig && input.route.providerType && thinkingConfig
-          ? {
-              thinking: {
-                config: thinkingConfig,
-                effort: input.requestData.reasoningEffort,
-                providerType: input.route.providerType,
-                supportsThinking: input.route.supportsThinking ?? true,
-              } satisfies ExtendedThinkingConfig,
-            }
-          : {}),
+        ...(upstreamThinking ? { thinking: upstreamThinking } : {}),
         onDiagnostics: (info) => {
           streamDiagnostics = info;
         },
@@ -1940,8 +2018,13 @@ export async function runModelRound(input: {
         },
       });
       await Effect.runPromise(
-        Stream.runForEach(streamProgram, (chunk) =>
-          Effect.sync(() => {
+        Stream.runForEach(streamProgram, (chunk) => {
+          // ABORTED is emitted by the runner when the run's own signal fires.
+          // Reuse the cancellation handler before persisting a model error.
+          if (chunk.type === 'error' && chunk.code === 'ABORTED' && input.signal.aborted) {
+            return Effect.fail(new DOMException('Aborted', 'AbortError'));
+          }
+          return Effect.sync(() => {
             input.eventSequence.value += 1;
             const meta = createRunEventMeta(input.runId, input.eventSequence);
             const chunkWithMeta = {
@@ -1949,57 +2032,32 @@ export async function runModelRound(input: {
               requestId: input.clientRequestId,
               ...meta,
             } as StreamChunk;
-            const clientChunk: StreamChunk =
-              chunkWithMeta.type === 'error'
-                ? {
-                    ...chunkWithMeta,
-                    technicalDetail: chunkWithMeta.technicalDetail ?? chunkWithMeta.message,
-                  }
-                : chunkWithMeta;
+            /**
+             * 唯一出口：正文 / 思考增量在这里注入 `round`（见 `buildClientChunk`）。
+             *
+             * **不要**把这条注入挪回调用方的轮次循环。普通发送的循环里包一层只能覆盖
+             * 它自己；回答续跑（`stream-runtime.ts` 的 `continueFromApprovedToolResult`）
+             * 与审批续跑的 `writeChunk` 直接 `publishSessionRunEvent`，挪回去它们就整段
+             * 没有轮次号 —— 客户端只能退回启发式抑制，误判即丢内容。
+             */
+            const clientChunk: StreamChunk = buildClientChunk(chunkWithMeta, input.round);
 
             if (chunkWithMeta.type === 'done') {
-              doneEmitted = true;
-              stopReason = chunkWithMeta.stopReason;
-              if (chunkWithMeta.stopReason !== 'tool_use') {
-                input.writeChunk({
-                  ...chunkWithMeta,
-                  upstreamSummary: toUpstreamStreamSummary(
-                    chunkWithMeta.stopReason,
-                    streamDiagnostics,
-                    input.route,
-                  ),
-                });
-              }
+              upstreamStopReason = chunkWithMeta.stopReason;
               return;
             }
 
-            if (chunkWithMeta.type === 'error') {
-              doneEmitted = true;
-              stopReason = 'error';
-              streamedContextLimitError = parseContextLimitError({
-                message: chunkWithMeta.message,
-              });
-              // 流内 error 事件已带 `technicalDetail` 时以它为准：`message` 是给
-              // 用户看的短句，真正的上游原因只在这份技术详情里。
+            if (clientChunk.type === 'error' && !isNonTerminalStreamErrorCode(clientChunk.code)) {
+              roundErrorChunk = clientChunk;
+              const technicalDetail = clientChunk.technicalDetail ?? clientChunk.message;
               streamedUpstreamError = {
-                code: `V2_${chunkWithMeta.code}`,
-                message: chunkWithMeta.message,
-                userMessage: chunkWithMeta.technicalDetail ?? chunkWithMeta.message,
-                technicalDetail: chunkWithMeta.technicalDetail ?? chunkWithMeta.message,
+                code: `V2_${clientChunk.code}`,
+                message: clientChunk.message,
+                userMessage: technicalDetail,
+                technicalDetail,
               };
-              // 只落这一条失败轮的消息：历史轮次是成功的，任何「按请求族回溯
-              // 改写 status」都会让用户看到满屏「错误」而工具其实全都成功。
-              persistFailedRoundMessage({
-                sessionId: input.sessionId,
-                userId: input.userId,
-                clientRequestId: input.clientRequestId,
-                code: streamedUpstreamError.code,
-                message: streamedUpstreamError.userMessage ?? streamedUpstreamError.message,
-                technicalDetail: streamedUpstreamError.technicalDetail,
-                modelID: input.route.model,
-                ...(routeProviderId ? { providerID: routeProviderId } : {}),
-                ...(input.agentId ? { agentId: input.agentId } : {}),
-              });
+              streamedContextLimitError = parseContextLimitError(streamedUpstreamError);
+              return;
             }
 
             accumulateChunk(state, clientChunk);
@@ -2012,8 +2070,8 @@ export async function runModelRound(input: {
               chunk: clientChunk,
               state: streamSessionEventState,
             });
-          }),
-        ).pipe(Effect.provide(nativeLLMLayer)),
+          });
+        }).pipe(Effect.provide(nativeLLMLayer)),
       );
     } catch (err) {
       // Re-throw cancellation so the outer try/catch handles it
@@ -2052,28 +2110,19 @@ export async function runModelRound(input: {
         classificationMessage: classification.message,
         fallbackMessage: message,
       });
-      persistFailedRoundMessage({
-        sessionId: input.sessionId,
-        userId: input.userId,
-        clientRequestId: input.clientRequestId,
-        code: 'V2_UPSTREAM_ERROR',
-        message: userFacingMessage,
-        technicalDetail: message,
-        modelID: input.route.model,
-        ...(routeProviderId ? { providerID: routeProviderId } : {}),
-        ...(input.agentId ? { agentId: input.agentId } : {}),
-      });
-      input.writeChunk(
-        createStreamErrorChunk(
-          'V2_UPSTREAM_ERROR',
-          userFacingMessage,
-          input.runId,
-          toUpstreamStreamSummary('error', streamDiagnostics, input.route),
-          input.clientRequestId,
-          message,
-        ),
-      );
-      input.wl.flush(input.ctx, 502);
+      const publishTerminal = () =>
+        publishFailedRound(
+          createStreamErrorChunk(
+            'V2_UPSTREAM_ERROR',
+            userFacingMessage,
+            input.runId,
+            toUpstreamStreamSummary('error', streamDiagnostics, input.route),
+            input.clientRequestId,
+            message,
+          ),
+          { code: 'V2_UPSTREAM_ERROR', message: userFacingMessage, technicalDetail: message },
+        );
+      finalizeAssistant('error', v2Usage);
       emitStepEnded('error');
       return {
         overflow: contextLimitError !== null,
@@ -2091,28 +2140,17 @@ export async function runModelRound(input: {
             ? { retryAfterMs: classification.retryAfterMs }
             : {}),
         },
-        usage: undefined,
-        usageOccurredAt: undefined,
+        publishTerminal,
       };
     }
 
-    // Synthesise a `done` chunk if the runner finished without
-    // emitting one (e.g. AbortSignal triggered before finish-step).
-    if (!doneEmitted) {
-      stopReason = input.signal.aborted ? 'cancelled' : 'end_turn';
-      input.writeChunk({
-        type: 'done',
-        stopReason,
-        requestId: input.clientRequestId,
-        upstreamSummary: toUpstreamStreamSummary(stopReason, streamDiagnostics, input.route),
-        ...createRunEventMeta(input.runId, input.eventSequence),
-      });
-    }
+    input.signal.throwIfAborted();
 
+    const roundStopReason = roundErrorChunk ? 'error' : (upstreamStopReason ?? 'end_turn');
     if (stepStream && stepStream.status === 'pending') {
       input.wl.succeed(stepStream, undefined, {
         round: input.round,
-        stopReason,
+        stopReason: roundStopReason,
         textDeltaCount: streamDiagnostics.textDeltaCount,
         reasoningDeltaCount: streamDiagnostics.reasoningDeltaCount,
         toolCallDeltaCount: streamDiagnostics.toolCallDeltaCount,
@@ -2125,7 +2163,7 @@ export async function runModelRound(input: {
       model: input.route.model,
       round: input.round,
       upstreamProtocol: input.route.upstreamProtocol,
-      stopReason,
+      stopReason: roundStopReason,
       diagnostics: streamDiagnostics,
     });
     writeAuditLog({
@@ -2137,13 +2175,22 @@ export async function runModelRound(input: {
       output: streamSummaryLog.output,
       isError: streamSummaryLog.isError,
     });
+    if (
+      requestPrefix &&
+      v2Usage?.source === 'provider' &&
+      !streamDiagnostics.sawError &&
+      !input.signal.aborted
+    ) {
+      rememberCompactionRequestPrefix(input.userId, input.sessionId, requestPrefix);
+    }
+    const shouldContinue = isToolUseStopReason(roundStopReason) && state.toolCalls.size > 0;
+    const stopReason =
+      roundStopReason === 'tool_use' && !shouldContinue ? 'end_turn' : roundStopReason;
     finalizeAssistant(stopReason, v2Usage);
     emitStepEnded(stopReason, {
       input: v2Usage?.inputTokens ?? 0,
       output: v2Usage?.outputTokens ?? 0,
     });
-
-    const shouldContinue = isToolUseStopReason(stopReason) ? state.toolCalls.size > 0 : false;
     const effectiveCtxWindow = resolveEffectiveContextWindow(
       input.userId,
       input.route.model,
@@ -2171,6 +2218,23 @@ export async function runModelRound(input: {
       ...(streamedUpstreamError ? { upstreamError: streamedUpstreamError } : {}),
       ...(v2Usage ? { usage: v2Usage } : {}),
       ...(v2UsageOccurredAt !== undefined ? { usageOccurredAt: v2UsageOccurredAt } : {}),
+      publishTerminal: () => {
+        if (roundErrorChunk && streamedUpstreamError) {
+          publishFailedRound(roundErrorChunk, {
+            code: streamedUpstreamError.code,
+            message: streamedUpstreamError.userMessage ?? streamedUpstreamError.message,
+            technicalDetail: streamedUpstreamError.technicalDetail,
+          });
+        } else {
+          input.writeChunk({
+            type: 'done',
+            stopReason,
+            requestId: input.clientRequestId,
+            upstreamSummary: toUpstreamStreamSummary(stopReason, streamDiagnostics, input.route),
+            ...createRunEventMeta(input.runId, input.eventSequence),
+          });
+        }
+      },
     };
   } catch (err) {
     if (input.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {

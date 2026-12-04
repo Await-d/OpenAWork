@@ -82,7 +82,12 @@ interface ReadToolOutput {
 
 export interface DirectoryAgentsInjectionOptions {
   sessionId: string;
-  /** 工作区根绝对路径；null 表示无法确定，此时向上发现会一直走到文件系统根。 */
+  /**
+   * 工作区根绝对路径；`null` 表示无法确定（**未绑定工作目录，渠道会话的常态**）。
+   *
+   * `null` 时向上发现只收敛到「被读文件所在目录」，不越界 —— 理由见
+   * `resolveDiscoveryBoundary`。
+   */
   workspaceRoot: string | null;
   /** 可注入依赖，便于单测；默认使用进程级单例。 */
   injector?: DirectoryAgentsInjector;
@@ -106,6 +111,47 @@ function isSameDirectory(left: string, right: string): boolean {
   return path.resolve(left) === path.resolve(right);
 }
 
+/**
+ * 向上发现的边界。
+ *
+ * `workspaceRoot` 有值时直接用它：发现到工作区根为止，根自身的 AGENTS.md 由会话
+ * 初始指令负责、read 不重复注入。
+ *
+ * **`workspaceRoot` 为 null 时必须收敛到「被读文件所在目录」**，不能交给
+ * `findNearestAgentsFile` 的默认行为 —— 它在无 `stopAt` 时把 `stopDir` 设成
+ * `path.parse(currentDir).root`，也就是**一路走到文件系统根**。而未绑定工作目录是
+ * 渠道会话的常态（`buildChannelSessionMetadata` 不写 `workingDirectory`，
+ * `getSessionWorkspaceRoot` 因此返回 null），于是 agent 在渠道里读任何文件，都可能
+ * 把 `/home/user/AGENTS.md` 或别的项目的规则注入进上下文：既是噪声，也是把用户
+ * 家目录的私人指令塞给模型。
+ *
+ * 这里用「收敛边界」而不是「给根豁免补一个分支」来解：没有工作区根，就不存在
+ * 「哪一层算根」这个概念，于是「根自身不重复注入」的豁免无从判断（`workspaceRoot && …`
+ * 恒为假）。只检查文件自己那一层，问题在源头消失，同一会话的 tracker 去重仍然生效。
+ *
+ * **第二条越界路径：文件在工作区之外**。`findNearestAgentsFile` 的循环只有两个出口
+ * （`currentDir === stopDir` 与 `parent === currentDir`），文件不在工作区下时前者
+ * **永远不成立**，于是它照样一路扫到文件系统根 —— 与「没有工作区根」同一类越界。
+ * 读工作区外的文件是允许的（渠道 `readablePathPrefixes` / `allowReadHome`、SSH 之外的
+ * ACL 放宽），所以这不是假想场景。同样收敛到文件自身目录。
+ */
+function resolveDiscoveryBoundary(filePath: string, workspaceRoot: string | null): string {
+  const fileDirectory = path.dirname(path.resolve(filePath));
+  if (!workspaceRoot) {
+    return fileDirectory;
+  }
+  const root = path.resolve(workspaceRoot);
+  const relativePath = path.relative(root, fileDirectory);
+  // 空串 = 文件就在根目录；不以 `..` 开头且不是绝对路径 = 在根之内。
+  // 跨盘符（Windows）时 `path.relative` 返回绝对路径，因此那条也要判掉。
+  const insideWorkspace =
+    relativePath === '' ||
+    (relativePath !== '..' &&
+      !relativePath.startsWith(`..${path.sep}`) &&
+      !path.isAbsolute(relativePath));
+  return insideWorkspace ? root : fileDirectory;
+}
+
 function logInjectionFailure(error: unknown): void {
   const message = error instanceof Error ? error.message : String(error);
   console.warn('[directory-agents-injection] 注入 AGENTS.md 上下文失败，已跳过：', message);
@@ -117,7 +163,7 @@ function logInjectionFailure(error: unknown): void {
  * 仅在以下条件同时满足时改写输出，否则原样返回：
  * 1. `result.isError` 为 false（失败 / 校验失败 / 超时一律不注入）；
  * 2. 输出是带 `path` 与 `content` 的 read 结构；
- * 3. 向上发现命中非工作区根自身的 AGENTS.md；
+ * 3. 向上发现（边界见 `resolveDiscoveryBoundary`）命中可注入的 AGENTS.md；
  * 4. 该 AGENTS.md 在本会话尚未注入过。
  *
  * 注入只追加 `content` 字段，不新增未知字段，保持 read 的 outputSchema 可校验。
@@ -136,7 +182,10 @@ export async function injectDirectoryAgentsIntoReadResult(
     const tracker = options.tracker ?? defaultTracker;
     const { sessionId, workspaceRoot } = options;
 
-    const entry = await injector.findNearestAgentsFile(output.path, workspaceRoot ?? undefined);
+    const entry = await injector.findNearestAgentsFile(
+      output.path,
+      resolveDiscoveryBoundary(output.path, workspaceRoot),
+    );
     if (!entry) {
       return result;
     }

@@ -119,12 +119,14 @@ describe('webStaticPlugin 与根 404 处理器共存', () => {
     await app.close();
   });
 
-  it('静态托管初始化失败时降级为 API-only，不拖垮启动', async () => {
-    // index.html 是目录而非文件：existsSync 通过、readFileSync 抛 EISDIR，
-    // 用来模拟静态资源损坏 / 权限异常等初始化失败场景。
-    const indexHtmlPath = join(webDistDir, 'index.html');
-    await rm(indexHtmlPath, { recursive: true, force: true });
-    await mkdir(indexHtmlPath);
+  it('缺少 index.html 时降级为 API-only，不拖垮启动', async () => {
+    // 只有 `assets/` 没有 `index.html`：资源能托管但没有 SPA 入口，深链接刷新会 404。
+    // 插件据此跳过静态 handler 并降级为 API-only。
+    //
+    // **不要**再用「把 index.html 改成目录」来造错：实现早已不读它的内容（只把**路径**
+    // 注入根 404 处理器，让前端重建后无需重启网关即可生效），而 `existsSync` 对目录同样
+    // 返回 true —— 那条 fixture 会走「正常注册」分支，测不到任何降级。
+    await rm(join(webDistDir, 'index.html'), { force: true });
 
     const { app, entries } = await buildApp();
     const response = await app.inject({
@@ -134,7 +136,9 @@ describe('webStaticPlugin 与根 404 处理器共存', () => {
     });
 
     expect(
-      entries.some((entry) => entry.level === LEVEL_WARN && entry.msg.includes('初始化失败')),
+      entries.some(
+        (entry) => entry.level === LEVEL_WARN && entry.msg.includes('skipping static handler'),
+      ),
     ).toBe(true);
     // 降级后回到 JSON 404（无 SPA 兜底），而不是把 HTML 或异常抛给客户端。
     expect(response.statusCode).toBe(404);

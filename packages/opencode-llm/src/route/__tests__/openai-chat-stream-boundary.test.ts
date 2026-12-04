@@ -72,6 +72,8 @@ const reasoning = (text: string) =>
 const finish = (reason: string) =>
   `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: reason }] })}\n\n`;
 const DONE = 'data: [DONE]\n\n';
+const errorFrame = (error: { type?: string; code?: string | number; message: string }) =>
+  `data: ${JSON.stringify({ error })}\n\n`;
 
 describe('OpenAI Chat 流边界（对齐参考库）', () => {
   it('忽略流中间的 retry: 控制帧，不丢后续正文与终态', async () => {
@@ -117,6 +119,45 @@ describe('OpenAI Chat 流边界（对齐参考库）', () => {
 
     expect(events.some((event) => event.type === 'finish')).toBe(true);
     expect(events.filter((event) => event.type === 'text-delta')).toHaveLength(1);
+  });
+
+  it('上游中断错误帧不等连接关闭，并标记为可重试', async () => {
+    const events = await Effect.runPromise(
+      streamChat(
+        [
+          errorFrame({
+            type: 'upstream_error',
+            message: 'Upstream response stream was interrupted',
+          }),
+        ],
+        { close: false },
+      ),
+    );
+    expect(events.at(-1)).toMatchObject({
+      type: 'provider-error',
+      message: 'upstream_error: Upstream response stream was interrupted',
+      retryable: true,
+    });
+    expect(events.some((event) => event.type === 'finish')).toBe(false);
+  });
+
+  it('确定性错误仍不可重试，并保留错误类别', async () => {
+    const events = await Effect.runPromise(
+      streamChat(
+        [
+          errorFrame({
+            code: 'context_length_exceeded',
+            message: 'Maximum context length exceeded',
+          }),
+        ],
+        { close: false },
+      ),
+    );
+    expect(events.at(-1)).toMatchObject({
+      type: 'provider-error',
+      classification: 'context-overflow',
+      retryable: false,
+    });
   });
 
   it('流在终态前结束仍以 incomplete-stream 失败（严格语义保留）', async () => {

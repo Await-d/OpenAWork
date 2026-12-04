@@ -7,6 +7,7 @@ import {
 } from '../message/message-v2-adapter.js';
 import { subscribeSessionRunEvents } from '../session/session-run-events.js';
 import { reconcileSessionRuntime } from '../session/session-runtime-reconciler.js';
+import { isTaskToolName } from '../task/task-tools.js';
 import { createDefaultSandbox } from '../tools/tool-sandbox.js';
 import {
   assert,
@@ -19,6 +20,7 @@ import {
   createDelayedChatCompletionsStream,
   readFetchBody,
   readFetchSignal,
+  readLastUserMessage,
   waitFor,
   withMockFetch,
   withTempEnv,
@@ -36,50 +38,162 @@ const THINKING_BUDGET_BY_LEVEL = {
 /** Anthropic 协议允许的最小思考预算（`MIN_THINKING_BUDGET`）。 */
 const MIN_THINKING_BUDGET = 1_024;
 
-/** 读上游请求体里实际下发的思考预算；未下发思考时为 null。 */
-function readUpstreamThinkingBudget(body: unknown): number | null {
-  if (!body || typeof body !== 'object') {
-    return null;
-  }
-
-  const thinking = (body as Record<string, unknown>)['thinking'];
-  if (!thinking || typeof thinking !== 'object' || Array.isArray(thinking)) {
-    return null;
-  }
-
-  const budget = (thinking as Record<string, unknown>)['budget_tokens'];
-  return typeof budget === 'number' ? budget : null;
+interface UpstreamThinkingRequest {
+  max_tokens?: number;
+  thinking?: { type?: string; budget_tokens?: number };
+  output_config?: { effort?: string };
 }
 
-/**
- * 断言子会话落下的思考档位。
- *
- * 思考预算必须 ≤ 输出上限的一半（`fitThinkingBudget`），而子会话继承的输出上限
- * 常常只有几百到几千 token——此时**任何**档位都会被压到下半区的钳制值。直接比
- * 档位名会把「钳制」误判成「档位丢失」，让整条 verification 在低上限配置下永久
- * 红灯。因此这里按同一规则换算期望预算，再与实际上发的值比对。
- *
- * 副作用要说清：上限很小时不同档位会收敛到同一个钳制值，断言只再保证「思考
- * 配置存在且预算合法」，无法区分档位高低——这是输出上限的物理约束，不是实现问题。
- */
 function assertThinkingLevel(
-  body: unknown,
+  body: UpstreamThinkingRequest,
   level: keyof typeof THINKING_BUDGET_BY_LEVEL,
   message: string,
 ): void {
-  const maxTokens =
-    body && typeof body === 'object'
-      ? ((body as Record<string, unknown>)['max_tokens'] as number | undefined)
-      : undefined;
+  if (body.thinking?.type === 'adaptive') {
+    const effort = body.output_config?.effort;
+    assert(effort === level, `${message}（期望 effort ${level}，实际 ${String(effort)}）`);
+    return;
+  }
+
+  // 旧的手动预算形态会受输出上限钳制。上限较小时，不同档位可能对应同一预算。
+  const maxTokens = body.max_tokens;
   const budget = THINKING_BUDGET_BY_LEVEL[level];
   const expectedBudget =
     typeof maxTokens !== 'number' || budget <= maxTokens / 2
       ? budget
       : Math.max(MIN_THINKING_BUDGET, Math.floor(maxTokens / 2));
-
+  const actualBudget = body.thinking?.budget_tokens;
   assert(
-    readUpstreamThinkingBudget(body) === expectedBudget,
-    `${message}（期望预算 ${expectedBudget}，实际 ${String(readUpstreamThinkingBudget(body))}）`,
+    body.thinking?.type === 'enabled' && actualBudget === expectedBudget,
+    `${message}（期望 enabled 预算 ${expectedBudget}，实际 ${String(body.thinking?.type)} / ${String(actualBudget)}）`,
+  );
+}
+
+const FIRST_SYNC_PROMPT = '同一父轮：请返回第一份结论';
+const RESUMED_SYNC_PROMPT = '同一父轮：请继续任务并结束';
+const FIRST_SYNC_RESULT = '首次同步委派的正文。';
+
+function readSyncPrompt(body: string): string {
+  // 夹具的委派提示词只有一行。网关可能在后续段落追加回复语言提示。
+  return readLastUserMessage(body).split('\n', 1)[0] ?? '';
+}
+
+async function verifySameRoundSynchronousResume(input: {
+  fetchCalls: string[];
+  parentSessionId: string;
+  sandbox: ReturnType<typeof createDefaultSandbox>;
+  userId: string;
+}): Promise<void> {
+  const { fetchCalls, parentSessionId, sandbox, userId } = input;
+  const firstToolCallId = 'same-round-subagent-first';
+  const resumedToolCallId = 'same-round-subagent-resume';
+  const clientRequestId = 'parent-req-same-round';
+  const executionContext = {
+    clientRequestId,
+    nextRound: 2,
+    requestData: {
+      clientRequestId,
+      message: '请在同一轮继续子代理任务',
+      model: 'o3',
+      maxTokens: 512,
+      upstreamRetryMaxRetries: 1,
+      webSearchEnabled: false,
+    },
+  };
+  const execute = async (toolCallId: string, prompt: string, taskId?: string) => {
+    const result = await sandbox.execute(
+      {
+        toolCallId,
+        toolName: 'subagent',
+        rawInput: {
+          description: '同一父轮内同步委派',
+          prompt,
+          subagent_type: 'explore',
+          load_skills: [],
+          run_in_background: false,
+          ...(taskId ? { task_id: taskId } : {}),
+        },
+      },
+      new AbortController().signal,
+      parentSessionId,
+      executionContext,
+    );
+    assert(
+      !result.isError,
+      `同步委派 ${toolCallId} 应成功，实际为 ${JSON.stringify(result.output)}`,
+    );
+    assert(result.output && typeof result.output === 'object', '同步委派应返回结构化结果');
+    const output = result.output as Record<string, unknown>;
+    assert(output['status'] === 'done', `同步委派 ${toolCallId} 应返回已完成结果`);
+    return output;
+  };
+
+  const fetchStart = fetchCalls.length;
+  const first = await execute(firstToolCallId, FIRST_SYNC_PROMPT);
+  const taskId = first['taskId'];
+  const childSessionId = first['sessionId'];
+  assert(
+    typeof taskId === 'string' && typeof childSessionId === 'string',
+    '首次委派应返回任务和子会话 ID',
+  );
+  const listChildNotices = () =>
+    listSessionMessages({ sessionId: parentSessionId, userId }).filter(
+      (message) => message.role === 'synthetic' && message.metadata?.['childID'] === childSessionId,
+    );
+  const initialNotices = listChildNotices();
+  const resumed = await execute(resumedToolCallId, RESUMED_SYNC_PROMPT, taskId);
+  const prompts = fetchCalls.slice(fetchStart).map(readSyncPrompt);
+  assert(
+    prompts.length === 2 && prompts[0] === FIRST_SYNC_PROMPT && prompts[1] === RESUMED_SYNC_PROMPT,
+    `同一父轮的两次同步委派应分别运行自己的 prompt，实际为 ${JSON.stringify(prompts)}`,
+  );
+  assert(
+    resumed['taskId'] === taskId && resumed['sessionId'] === childSessionId,
+    '续跑应复用任务及子会话',
+  );
+  assert(
+    first['result'] === FIRST_SYNC_RESULT,
+    `首次同步委派应完整返回正文，实际为 ${JSON.stringify(first['result'])}`,
+  );
+  assert(
+    typeof first['message'] === 'string' && first['message'].includes(FIRST_SYNC_RESULT),
+    '首次同步委派给父代理的结果应包含正文',
+  );
+  assert(
+    resumed['result'] === '',
+    `空正文终态应返回空 result，实际为 ${JSON.stringify(resumed['result'])}`,
+  );
+  assert(
+    typeof resumed['message'] === 'string' && !resumed['message'].includes(FIRST_SYNC_RESULT),
+    '续跑的模型可见结果不得带入首次委派的正文',
+  );
+
+  const initialNotice = initialNotices[0];
+  assert(initialNotices.length === 1 && initialNotice, '首次同步委派应落库一条完成通知');
+  assert(readSingleTextMessage(initialNotice).includes(FIRST_SYNC_RESULT), '首次通知应保存正文');
+  const notices = listChildNotices();
+  const firstNotice = notices.find((notice) => notice.id === initialNotice.id);
+  const resumedNotice = notices.find((notice) => notice.id !== initialNotice.id);
+  assert(notices.length === 2 && firstNotice && resumedNotice, '两次委派应各有一条完成通知');
+  assert(
+    readSingleTextMessage(firstNotice).includes(FIRST_SYNC_RESULT),
+    '续跑后首次通知应保留正文',
+  );
+  assert(
+    firstNotice.metadata?.['sourceToolCallId'] === firstToolCallId &&
+      firstNotice.metadata?.['source'] === 'subagent' &&
+      firstNotice.metadata?.['state'] === 'done',
+    '首次通知应关联首次工具调用，并标记完成',
+  );
+  assert(
+    resumedNotice.metadata?.['sourceToolCallId'] === resumedToolCallId &&
+      resumedNotice.metadata?.['source'] === 'subagent' &&
+      resumedNotice.metadata?.['state'] === 'done',
+    '续跑通知应关联复用子会话及本次工具调用，并标记完成',
+  );
+  assert(
+    !readSingleTextMessage(resumedNotice).includes(FIRST_SYNC_RESULT),
+    '续跑通知不得带入首次正文',
   );
 }
 
@@ -101,6 +215,13 @@ async function main(): Promise<void> {
           // 排除它以保持下方 fetchCalls 下标 / 计数断言的语义稳定。
           if (!isSessionTitleGenerationRequest(body)) {
             fetchCalls.push(body);
+            const prompt = readSyncPrompt(body);
+            if (prompt === FIRST_SYNC_PROMPT) {
+              return createProtocolAwareStream(_url, FIRST_SYNC_RESULT);
+            }
+            if (prompt === RESUMED_SYNC_PROMPT) {
+              return createProtocolAwareStream(_url, '');
+            }
           }
           return createProtocolAwareStream(_url, '子代理已经执行完成。');
         },
@@ -309,26 +430,25 @@ async function main(): Promise<void> {
                 backgroundTaskOutput?.['status'] === 'done',
                 'background_output full_session should report done',
               );
-              const upstreamBody = JSON.parse(fetchCalls[0] ?? '{}') as {
-                tools?: Array<{ function?: { name?: string } }>;
+              const upstreamBody = JSON.parse(fetchCalls[0] ?? '{}') as UpstreamThinkingRequest & {
+                tools?: Array<{ name?: string; function?: { name?: string } }>;
               };
               assertThinkingLevel(
                 upstreamBody,
                 'medium',
                 'delegated child session should always carry a valid default thinking level',
               );
-              const visibleToolNames = Array.isArray(upstreamBody.tools)
-                ? upstreamBody.tools
-                    .map((tool) => tool.function?.name)
-                    .filter((name): name is string => typeof name === 'string')
-                : [];
+              const visibleToolNames = (upstreamBody.tools ?? [])
+                .map((tool) => tool.name ?? tool.function?.name)
+                .filter((name): name is string => typeof name === 'string');
+              assert(visibleToolNames.length > 0, 'delegated child session should expose tools');
               assert(
-                !visibleToolNames.includes('task'),
-                'delegated child session should not expose task by default',
+                !visibleToolNames.some((name) => isTaskToolName(name) || name === 'Agent'),
+                'delegated child session should not expose subagent tools by default',
               );
               assert(
-                !visibleToolNames.includes('question'),
-                'delegated child session should not expose question by default',
+                !visibleToolNames.some((name) => name === 'question' || name === 'AskUserQuestion'),
+                'delegated child session should not expose question tools by default',
               );
 
               const parentMessages = listSessionMessages({ sessionId: parentSessionId, userId });
@@ -743,6 +863,13 @@ async function main(): Promise<void> {
                 'medium',
                 'delegated child session should fall back to a default thinking level for an unmatched category',
               );
+
+              await verifySameRoundSynchronousResume({
+                fetchCalls,
+                parentSessionId,
+                sandbox,
+                userId,
+              });
 
               console.log('verify-task-tool-auto-run: ok');
             } finally {

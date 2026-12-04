@@ -26,13 +26,7 @@ import {
 import { writeAuditLog } from '../infra/audit-log.js';
 import { describeError, logGatewayError, logGatewayWarn } from '../infra/gateway-logger.js';
 import { isGatewayShuttingDown } from '../infra/gateway-lifecycle.js';
-import {
-  modelRequestSchema,
-  type ModelRouteConfig,
-  resolveModelRoute,
-  resolveModelRouteFromProvider,
-} from '../provider/model-router.js';
-import { getProviderForSelection } from '../provider/provider-catalog.js';
+import { modelRequestSchema, type ModelRouteConfig } from '../provider/model-router.js';
 import { WorkflowLogger, createRequestContext } from '@openAwork/logger';
 import {
   appendSessionMessageV2,
@@ -44,6 +38,7 @@ import {
   triggerOverflowCompaction,
 } from '../compaction/auto-compaction-trigger.js';
 import { persistStreamUserMessage } from '../session/stream-session-title.js';
+import { validateInlineInputImages } from '../message/input-image-resolver.js';
 import {
   restoreConsumedSteeringMessage,
   takeComposerQueueSteeringMessage,
@@ -84,6 +79,7 @@ import { buildGatewayToolDefinitions } from '../tools/tool-definitions.js';
 import { filterPluginControlledToolsForUser } from '../plugin/builtin-groups.js';
 import { buildFlatMcpToolDefinitions } from '../mcp/mcp-flat-tool-defs.js';
 import { listMcpToolsForSession } from '../mcp/mcp-runtime.js';
+import { resolveSessionMcpAllowlistForSession } from '../mcp/workspace-mcp-defaults.js';
 import { isFlatMcpToolsDisabled } from '../mcp/mcp-tool-naming.js';
 import { getEffectiveSkillsFromSessionContext } from '../skill/skill-selection-context.js';
 import type { EffectiveSkill } from '../skill/skill-selection.js';
@@ -109,10 +105,10 @@ import {
 } from './stream-replay.js';
 export { replayPersistedAssistantResponse } from './stream-replay.js';
 import {
-  type StreamAgentSelection,
-  normalizeRequestedProviderId,
-  resolveStreamAgentSelection,
-} from './stream-agent-resolution.js';
+  hasTeamDefinition,
+  isTeamRoleLayer,
+  resolveStreamModelRoute as resolveModelRouteForSession,
+} from './stream-model-route.js';
 import {
   assembleStreamPromptContext,
   type AssembledStreamPromptContext,
@@ -138,7 +134,6 @@ import {
   isSourceManagedSessionMetadata,
 } from '../session/session-runtime-policy.js';
 import { resolveCanonicalName } from '../claude-code/claude-code-tool-surface.js';
-import { resolveChannelPersonaSystemPrompt } from '../channels/channel-persona-prompt.js';
 import {
   clearInFlightStreamRequest,
   getAnyInFlightStreamRequestForSession,
@@ -163,6 +158,9 @@ import {
   noteManualSessionInteractionForComposerQueue,
   scheduleComposerQueueAutoRun,
 } from '../session/composer-queue-auto-run.js';
+// 用户级 hooks 的会话事件（`Stop` 等）。全部 fire-and-forget——它们是记录性事件，
+// 跑几分钟的验证脚本不该拖住回合响应返回。判据与取舍见 `hooks/lifecycle-hooks.ts`。
+import { dispatchStopHook, dispatchUserPromptSubmitHook } from '../hooks/lifecycle-hooks.js';
 import { completeConsumedBackgroundJobs } from '../task/task-job.js';
 import {
   detectRecoveryErrorType,
@@ -384,41 +382,56 @@ export async function buildWorkspaceContext(
       if (IGNORED.has(e.name)) continue;
       lines.push((e.isDirectory() ? '📁 ' : '📄 ') + e.name);
     }
+    const fileTree = limitWorkspaceListing(lines, MAX_WORKSPACE_LISTING_CHARS);
 
-    // Read project rule files, AGENTS.md, and README.md
-    // (integrating oh-my-opencode's rulesInjector, directoryAgentsInjector,
-    //  and directoryReadmeInjector patterns into workspace context)
+    // Inject bounded project rules and agent instructions; README stays on demand.
     const contextSections: string[] = [];
 
     // 1. Rule files (.cursor/rules, .github/instructions, .claude/rules, .github/copilot-instructions.md)
-    const ruleFiles = await collectRuleFiles(safeWorkingDirectory);
+    const contextBudget: WorkspacePathIndexBudget = {
+      remainingChars: MAX_WORKSPACE_PATH_INDEX_CHARS,
+      remainingFiles: MAX_WORKSPACE_CONTEXT_FILES,
+      omittedPaths: [],
+      omittedCount: 0,
+    };
+    const agentsFiles = await collectAgentsFiles(safeWorkingDirectory, contextBudget);
+    const ruleFiles = await collectRuleFiles(safeWorkingDirectory, contextBudget);
     if (ruleFiles.length > 0) {
-      contextSections.push('<project_rules>');
+      contextSections.push(
+        '<project_rules mode="path-index">项目规则文件路径索引。仅在当前任务需要时用工具读取对应文件；未读取前不得假设其内容：',
+      );
       for (const rule of ruleFiles) {
-        contextSections.push(`[Rule: ${rule.relativePath}]\n${rule.content}`);
+        contextSections.push(`- ${escapeWorkspaceContextAttribute(rule)}`);
       }
       contextSections.push('</project_rules>');
     }
 
     // 2. AGENTS.md files (oh-my-opencode directoryAgentsInjector pattern)
-    const agentsFiles = await collectAgentsFiles(safeWorkingDirectory);
     if (agentsFiles.length > 0) {
-      contextSections.push('<directory_agents>');
+      contextSections.push(
+        '<directory_agents mode="path-index">项目指令文件路径索引。仅在当前任务需要时用工具读取对应文件；路径本身不是规则内容：',
+      );
       for (const entry of agentsFiles) {
-        contextSections.push(`[Context: ${entry.relativePath}]\n${entry.content}`);
+        contextSections.push(`- ${escapeWorkspaceContextAttribute(entry)}`);
       }
       contextSections.push('</directory_agents>');
     }
+    if (contextBudget.omittedCount > 0) {
+      contextSections.push(
+        formatOmittedWorkspaceContext(contextBudget.omittedPaths, contextBudget.omittedCount),
+      );
+    }
 
-    // 3. Root README.md (oh-my-opencode directoryReadmeInjector pattern)
-    const readmeContent = await readRootReadme(safeWorkingDirectory);
-    if (readmeContent) {
-      contextSections.push(`<project_readme>\n${readmeContent}\n</project_readme>`);
+    // README is discoverable on demand; do not spend the initial prompt budget on general documentation.
+    if (await hasRootReadme(safeWorkingDirectory)) {
+      contextSections.push(
+        '<project_readme>README.md 可按需读取；当前上下文未注入其全文。</project_readme>',
+      );
     }
 
     const contextBlock = contextSections.length > 0 ? '\n' + contextSections.join('\n\n') : '';
 
-    return `<workspace path="${safeWorkingDirectory}">\n<file_tree>\n${lines.join('\n')}\n</file_tree>${contextBlock}\n</workspace>`;
+    return `<workspace path="${safeWorkingDirectory}">\n<file_tree>\n${fileTree}\n</file_tree>${contextBlock}\n</workspace>`;
   } catch {
     return null;
   }
@@ -428,48 +441,48 @@ export async function buildWorkspaceContext(
 // Project rule file collection (oh-my-opencode rulesInjector pattern)
 // ---------------------------------------------------------------------------
 
-// Per-file ceiling for workspace context-injection reads (rule files,
-// AGENTS.md, README.md). These run on EVERY turn inside buildWorkspaceContext
-// and their content is concatenated verbatim into the system prompt, so a
-// pathological multi-MB rule/README/AGENTS file would balloon both gateway
-// memory and every upstream request. `look_at` (stat guard) and the workspace
-// search (MAX_SEARCH_FILE_BYTES) already bound their reads; this closes the
-// last unbounded workspace-file read on the hot path. Override via
-// OPENAWORK_CONTEXT_FILE_MAX_BYTES; <=0 disables the guard.
-const DEFAULT_CONTEXT_FILE_MAX_BYTES = 1024 * 1024;
-function resolveContextFileMaxBytes(): number {
-  const raw = globalThis.process?.env?.['OPENAWORK_CONTEXT_FILE_MAX_BYTES'];
-  if (raw === undefined || raw === null || raw.trim() === '') {
-    return DEFAULT_CONTEXT_FILE_MAX_BYTES;
-  }
-  const parsed = Number(raw);
-  if (!Number.isFinite(parsed) || parsed <= 0) return 0;
-  return Math.floor(parsed);
+// The initial prompt includes paths rather than project-rule bodies. Cap the
+// path index and entry count to keep large workspaces predictable.
+const MAX_WORKSPACE_PATH_INDEX_CHARS = 8_000;
+const MAX_WORKSPACE_LISTING_CHARS = 8_000;
+const MAX_WORKSPACE_CONTEXT_FILES = 32;
+const MAX_OMITTED_CONTEXT_PATHS = 12;
+
+interface WorkspacePathIndexBudget {
+  remainingChars: number;
+  remainingFiles: number;
+  omittedPaths: string[];
+  omittedCount: number;
 }
 
-/**
- * Read a workspace context file as UTF-8, but `stat` first and skip (return
- * null) any file larger than the cap BEFORE buffering it into memory. A stat
- * failure (missing / unreadable) also yields null so the caller degrades
- * gracefully. Returns null for an empty/whitespace-only body too.
- */
-async function readContextFileWithinLimit(filePath: string): Promise<string | null> {
-  const maxBytes = resolveContextFileMaxBytes();
-  try {
-    if (maxBytes > 0) {
-      const stat = await fsp.stat(filePath);
-      if (stat.size > maxBytes) {
-        console.warn(
-          `[stream] 跳过超限的工作区上下文文件（${stat.size} 字节 > ${maxBytes}）：${filePath}`,
-        );
-        return null;
-      }
-    }
-    const content: string = await fsp.readFile(filePath, 'utf-8');
-    return content || null;
-  } catch {
-    return null;
+function limitWorkspaceListing(lines: string[], budgetChars: number): string {
+  const selected: string[] = [];
+  let usedChars = 0;
+  for (const line of lines) {
+    if (usedChars + line.length + 1 > budgetChars) break;
+    selected.push(line);
+    usedChars += line.length + 1;
   }
+  if (selected.length < lines.length) selected.push('…（目录列表因上下文预算省略其余项目）');
+  return selected.join('\n');
+}
+
+function formatOmittedWorkspaceContext(paths: string[], omittedCount: number): string {
+  const shown = paths
+    .slice(0, MAX_OMITTED_CONTEXT_PATHS)
+    .map((path) => escapeWorkspaceContextAttribute(path.slice(-160)));
+  const remaining = omittedCount - shown.length;
+  const suffix = remaining > 0 ? `，另有 ${remaining} 个文件未列出` : '';
+  return `<workspace_context_omitted reason="path_index_budget">路径索引预算不足，省略至少 ${omittedCount} 个文件：${shown.join(', ')}${suffix}</workspace_context_omitted>`;
+}
+
+function escapeWorkspaceContextAttribute(value: string): string {
+  return value
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
 }
 
 const RULE_EXTENSIONS = ['.md', '.mdc'];
@@ -480,31 +493,28 @@ const PROJECT_RULE_SUBDIRS: [string, string][] = [
 ];
 const PROJECT_RULE_FILES = ['.github/copilot-instructions.md'];
 
-interface RuleFileEntry {
-  relativePath: string;
-  content: string;
-}
-
-async function collectRuleFiles(workspaceRoot: string): Promise<RuleFileEntry[]> {
-  const results: RuleFileEntry[] = [];
+async function collectRuleFiles(
+  workspaceRoot: string,
+  budget: WorkspacePathIndexBudget,
+): Promise<string[]> {
+  const results: string[] = [];
   const seen = new Set<string>();
 
-  // Read rule subdirectories
+  // Scan rule subdirectories
   for (const [parent, subdir] of PROJECT_RULE_SUBDIRS) {
     const ruleDir = join(workspaceRoot, parent, subdir);
-    await collectRuleFilesRecursive(ruleDir, workspaceRoot, seen, results);
+    await collectRuleFilesRecursive(ruleDir, workspaceRoot, seen, results, budget);
+    if (budget.remainingFiles <= 0 || budget.remainingChars <= 0) break;
   }
 
-  // Read single-file rules at project root
+  // Scan single-file rules at project root
   for (const ruleFile of PROJECT_RULE_FILES) {
+    if (budget.remainingFiles <= 0 || budget.remainingChars <= 0) break;
     const filePath = join(workspaceRoot, ruleFile);
-    const content = await readFileIfExists(filePath);
-    if (content) {
-      const relativePath = relative(workspaceRoot, filePath);
-      if (!seen.has(relativePath)) {
-        seen.add(relativePath);
-        results.push({ relativePath, content });
-      }
+    const relativePath = relative(workspaceRoot, filePath);
+    if ((await isRegularFile(filePath)) && !seen.has(relativePath)) {
+      seen.add(relativePath);
+      addWorkspacePathToIndex(join(workspaceRoot, relativePath), results, budget);
     }
   }
 
@@ -515,8 +525,10 @@ async function collectRuleFilesRecursive(
   dir: string,
   workspaceRoot: string,
   seen: Set<string>,
-  results: RuleFileEntry[],
+  results: string[],
+  budget: WorkspacePathIndexBudget,
 ): Promise<void> {
+  if (budget.remainingFiles <= 0 || budget.remainingChars <= 0) return;
   let entries;
   try {
     entries = await fsp.readdir(dir, { withFileTypes: true });
@@ -536,21 +548,22 @@ async function collectRuleFilesRecursive(
     return a.name.localeCompare(b.name);
   });
 
-  for (const entry of sortedEntries) {
+  for (const [index, entry] of sortedEntries.entries()) {
+    if (budget.remainingFiles <= 0 || budget.remainingChars <= 0) {
+      noteOmittedWorkspacePaths(
+        sortedEntries.slice(index).map((remaining) => join(dir, remaining.name)),
+        budget,
+      );
+      return;
+    }
     const fullPath = join(dir, entry.name);
     if (entry.isDirectory()) {
-      await collectRuleFilesRecursive(fullPath, workspaceRoot, seen, results);
+      await collectRuleFilesRecursive(fullPath, workspaceRoot, seen, results, budget);
     } else if (entry.isFile() && RULE_EXTENSIONS.some((ext) => entry.name.endsWith(ext))) {
       const relativePath = relative(workspaceRoot, fullPath);
       if (seen.has(relativePath)) continue;
       seen.add(relativePath);
-      const content = await readContextFileWithinLimit(fullPath);
-      if (content === null) continue;
-      // Strip frontmatter (YAML between --- delimiters)
-      const stripped = content.replace(/^---\n[\s\S]*?\n---\n?/, '').trim();
-      if (stripped.length > 0) {
-        results.push({ relativePath, content: stripped });
-      }
+      addWorkspacePathToIndex(fullPath, results, budget);
     }
   }
 }
@@ -561,43 +574,73 @@ async function collectRuleFilesRecursive(
 
 const AGENTS_FILE_NAMES = ['AGENTS.md', 'CRUSH.md', 'CLAUDE.md', 'GEMINI.md'];
 
-interface AgentsFileEntry {
-  relativePath: string;
-  content: string;
-}
-
-async function collectAgentsFiles(workspaceRoot: string): Promise<AgentsFileEntry[]> {
-  const results: AgentsFileEntry[] = [];
+async function collectAgentsFiles(
+  workspaceRoot: string,
+  budget: WorkspacePathIndexBudget,
+): Promise<string[]> {
+  const results: string[] = [];
   for (const fileName of AGENTS_FILE_NAMES) {
     const filePath = join(workspaceRoot, fileName);
-    const content = await readFileIfExists(filePath);
-    if (content) {
-      results.push({ relativePath: fileName, content });
+    if (!(await isRegularFile(filePath))) continue;
+    if (budget.remainingFiles <= 0 || budget.remainingChars <= 0) {
+      noteOmittedWorkspacePaths([filePath], budget);
+      continue;
     }
+    addWorkspacePathToIndex(filePath, results, budget);
   }
   return results;
+}
+
+async function isRegularFile(filePath: string): Promise<boolean> {
+  try {
+    return (await fsp.stat(filePath)).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function addWorkspacePathToIndex(
+  filePath: string,
+  results: string[],
+  budget: WorkspacePathIndexBudget,
+): void {
+  const cost = filePath.length + 4;
+  if (budget.remainingFiles <= 0 || cost > budget.remainingChars) {
+    noteOmittedWorkspacePaths([filePath], budget);
+    return;
+  }
+  results.push(filePath);
+  budget.remainingFiles -= 1;
+  budget.remainingChars -= cost;
+}
+
+function noteOmittedWorkspacePaths(paths: string[], budget: WorkspacePathIndexBudget): void {
+  budget.omittedCount += paths.length;
+  for (const path of paths) {
+    if (budget.omittedPaths.length >= MAX_OMITTED_CONTEXT_PATHS) break;
+    budget.omittedPaths.push(path);
+  }
 }
 
 // ---------------------------------------------------------------------------
 // Root README.md (oh-my-opencode directoryReadmeInjector pattern)
 // ---------------------------------------------------------------------------
 
-async function readRootReadme(workspaceRoot: string): Promise<string | null> {
+async function hasRootReadme(workspaceRoot: string): Promise<boolean> {
   for (const name of ['README.md', 'README.MD', 'readme.md']) {
-    const content = await readFileIfExists(join(workspaceRoot, name));
-    if (content) return content;
+    try {
+      const stat = await fsp.stat(join(workspaceRoot, name));
+      if (stat.isFile()) return true;
+    } catch {
+      // Try the next supported case variant.
+    }
   }
-  return null;
+  return false;
 }
 
 // ---------------------------------------------------------------------------
 // Shared helpers
 // ---------------------------------------------------------------------------
-
-async function readFileIfExists(filePath: string): Promise<string | null> {
-  const content = await readContextFileWithinLimit(filePath);
-  return content?.trim() || null;
-}
 
 export function isWebSearchEnabled(metadataJson: string): boolean {
   try {
@@ -746,6 +789,14 @@ export const stopStreamSchema = z.object({
 
 export type StreamRequest = z.infer<typeof streamRequestSchema>;
 
+export function resolveStreamModelRoute(
+  input: Omit<Parameters<typeof resolveModelRouteForSession>[0], 'requestData'> & {
+    requestData: StreamRequest;
+  },
+) {
+  return resolveModelRouteForSession(input);
+}
+
 export function buildStreamUserContent(input: {
   inputParts?: InputImageContent[];
   message: string;
@@ -820,7 +871,10 @@ export function applyComposerQueueSteeringInsertion(input: {
       userId: input.userId,
     });
   } catch (error) {
-    restoreConsumedSteeringMessage(consumed, { sessionId: input.sessionId });
+    restoreConsumedSteeringMessage(consumed, {
+      sessionId: input.sessionId,
+      userId: input.userId,
+    });
     logGatewayWarn('待发队列立刻发送：落库失败，已回填队列', {
       itemId: consumed.itemId,
       sessionId: input.sessionId,
@@ -920,24 +974,6 @@ export function buildStreamToolObservability(input: {
 interface StreamInteractionModes {
   dialogueMode?: DialogueMode;
   yoloMode: boolean;
-}
-
-type ResolvedStreamModelRoute = ModelRouteConfig & StreamAgentSelection;
-
-function isTeamRoleLayer(value: string | null | undefined): boolean {
-  return (
-    value === 'reception' ||
-    value === 'pm1' ||
-    value === 'pm2' ||
-    value === 'executor' ||
-    value === 'reviewer'
-  );
-}
-
-function hasTeamDefinition(metadataJson: string): boolean {
-  const metadata = parseSessionMetadataJson(metadataJson);
-  const teamDefinition = metadata['teamDefinition'];
-  return typeof teamDefinition === 'object' && teamDefinition !== null;
 }
 
 interface StreamAccumulationState {
@@ -1171,14 +1207,6 @@ function isMissingRequiredToolArguments(
   return Object.keys(rawInput).length === 0;
 }
 
-function normalizeRequestedModelId(modelId: string | undefined): string | undefined {
-  if (!modelId || modelId === 'default') {
-    return undefined;
-  }
-
-  return modelId;
-}
-
 function isDialogueMode(value: unknown): value is DialogueMode {
   return value === 'clarify' || value === 'coding' || value === 'programmer';
 }
@@ -1218,121 +1246,6 @@ export function resolveStreamInteractionModes(input: {
   return {
     dialogueMode: input.requestData.dialogueMode ?? metadataDialogueMode,
     yoloMode,
-  };
-}
-
-export async function resolveStreamModelRoute(input: {
-  metadataJson: string;
-  requestData: StreamRequest;
-  roleLayer?: string | null;
-  userId: string;
-}): Promise<ResolvedStreamModelRoute> {
-  const sessionSelection = parseSessionProviderSelection(input.metadataJson);
-  const agentSelection = await resolveStreamAgentSelection({
-    requestedAgentId: input.requestData.agentId,
-    sessionAgentId: sessionSelection.agentId,
-    userId: input.userId,
-  });
-  const requestedProviderId = normalizeRequestedProviderId(input.requestData.providerId);
-  const requestedModelId = normalizeRequestedModelId(input.requestData.model);
-  // 渠道会话没有 Agent 绑定，角色提示词来自渠道人设 SOUL（未绑定时是内置默认
-  // 人设）。放在 systemPrompt 的最后一级：显式请求 / Agent / 会话绑定仍然优先。
-  const channelPersonaSystemPrompt =
-    resolveChannelPersonaSystemPrompt(input.metadataJson) ?? undefined;
-  const hasAuthoritativeTeamModel =
-    (isTeamRoleLayer(input.roleLayer) || hasTeamDefinition(input.metadataJson)) &&
-    Boolean(sessionSelection.providerId && sessionSelection.modelId);
-  const resolvedRequestData: StreamRequest = {
-    ...input.requestData,
-    model:
-      hasAuthoritativeTeamModel && sessionSelection.modelId
-        ? sessionSelection.modelId
-        : (requestedModelId ??
-          agentSelection.modelId ??
-          sessionSelection.modelId ??
-          input.requestData.model),
-    providerId:
-      hasAuthoritativeTeamModel && sessionSelection.providerId
-        ? sessionSelection.providerId
-        : (requestedProviderId ?? agentSelection.providerId ?? sessionSelection.providerId),
-    variant:
-      hasAuthoritativeTeamModel && sessionSelection.variant
-        ? sessionSelection.variant
-        : (input.requestData.variant ?? agentSelection.variant ?? sessionSelection.variant),
-    systemPrompt:
-      sessionSelection.delegatedSystemPrompt ??
-      input.requestData.systemPrompt ??
-      agentSelection.systemPrompt ??
-      sessionSelection.systemPrompt ??
-      channelPersonaSystemPrompt,
-    // 团队模板思考模式配置：当 session metadata 中显式设置了 thinking 字段时，
-    // 覆盖请求中的默认值（模板优先于全局默认）。
-    thinkingEnabled:
-      hasAuthoritativeTeamModel && sessionSelection.thinkingEnabled !== undefined
-        ? sessionSelection.thinkingEnabled
-        : input.requestData.thinkingEnabled,
-    reasoningEffort:
-      hasAuthoritativeTeamModel && sessionSelection.reasoningEffort
-        ? (sessionSelection.reasoningEffort as StreamRequest['reasoningEffort'])
-        : input.requestData.reasoningEffort,
-  };
-  const hasExplicitRequestSelection =
-    requestedProviderId !== undefined && requestedModelId !== undefined;
-
-  /**
-   * 会话级上下文挡位优先于模型级配置。
-   *
-   * 「上下文长度」的作用域是**会话**：模型级 `contextWindowOverride`
-   * （`user_settings.providers`）只是该用户下所有会话共享的默认值，会话
-   * metadata 里一旦写了 `contextWindowOverride`，本轮就必须用它。
-   * 未写时保持模型级 / preset 的既有行为。
-   */
-  const sessionContextWindowOverride = sessionSelection.contextWindowOverride;
-  const withSessionContextWindowOverride = <T extends { contextWindowOverride?: number }>(
-    route: T,
-  ): T =>
-    sessionContextWindowOverride === undefined
-      ? route
-      : { ...route, contextWindowOverride: sessionContextWindowOverride };
-  const providerConfig = await getProviderForSelection(
-    input.userId,
-    {
-      providerId: resolvedRequestData.providerId,
-      modelId: resolvedRequestData.model,
-    },
-    {
-      fallbackToChat: !hasAuthoritativeTeamModel,
-      honorRequestedModel: !hasAuthoritativeTeamModel && hasExplicitRequestSelection,
-    },
-  );
-
-  if (providerConfig) {
-    // 未显式指定 maxTokens 时不注入任何额度：`undefined` 会一路传到协议层，
-    // 请求体里不含 `max_tokens` / `max_output_tokens`，由上游按模型自身默认
-    // 上限决定（对齐 opencode 的 `generation.maxTokens === undefined`）。
-    // 显式请求值与模型 / Provider 级 `requestOverrides.maxTokens` 原样生效。
-    const route = resolveModelRouteFromProvider(
-      providerConfig.provider,
-      providerConfig.modelId,
-      resolvedRequestData,
-    );
-    return {
-      ...agentSelection,
-      ...withSessionContextWindowOverride(route),
-    };
-  }
-
-  if (hasAuthoritativeTeamModel) {
-    throw new TeamModelBindingUnavailableError();
-  }
-
-  const route = resolveModelRoute({
-    ...resolvedRequestData,
-    model: resolvedRequestData.model ?? 'default',
-  });
-  return {
-    ...agentSelection,
-    ...withSessionContextWindowOverride(route),
   };
 }
 
@@ -1994,7 +1907,7 @@ export async function handleStreamRequest(input: {
     ? (requestData.displayMessage ?? '恢复团队会话')
     : requestData.message;
   const stepRoute = wl.start('stream.model-resolve');
-  let route: ResolvedStreamModelRoute | undefined;
+  let route: Awaited<ReturnType<typeof resolveStreamModelRoute>> | undefined;
   try {
     route = await resolveStreamModelRoute({
       metadataJson: input.sessionContext.metadataJson,
@@ -2122,6 +2035,13 @@ export async function handleStreamRequest(input: {
     } catch (error) {
       return failReservation(error);
     }
+    // 用户级 `UserPromptSubmit`：与上面的插件事件同一判据（唤醒不算用户提交）。
+    // 放在 try 之外——插件事件失败不该让「用户提交过」这个事实丢失。
+    // fire-and-forget：它挂起轮之前，一条卡住的脚本不能让用户按了 Enter 没反应。
+    dispatchUserPromptSubmitHook({
+      sessionId: input.sessionId,
+      prompt: userVisibleMessage,
+    });
   }
 
   const workspacePath = resolveSessionWorkspacePath({
@@ -2210,6 +2130,32 @@ export async function handleStreamRequest(input: {
   if (replayStopReason) {
     wl.flush(ctx, 200);
     return finishReservation({ statusCode: 200, stopReason: replayStopReason });
+  }
+
+  const inlineImages =
+    !input.continueFromHistory && !input.teamResumeRootSessionId
+      ? requestData.inputParts?.filter((part) => /^data:/i.test(part.imageUrl?.trim() ?? ''))
+      : undefined;
+  if (inlineImages?.length) {
+    let validImages: boolean;
+    try {
+      validImages = await validateInlineInputImages(inlineImages, abortController.signal);
+    } catch (error) {
+      return failReservation(error);
+    }
+    if (!validImages) {
+      input.writeChunk(
+        createStreamErrorChunk(
+          'INVALID_IMAGE',
+          '图片无法读取，请重新上传后重试。',
+          runId,
+          undefined,
+          requestData.clientRequestId,
+        ),
+      );
+      wl.flush(ctx, 400);
+      return finishReservation({ statusCode: 400, errorSummary: '图片无法读取（INVALID_IMAGE）' });
+    }
   }
 
   // 会话挂着未消解的待审批 / 待回答时，**新的用户轮不得开跑**。
@@ -2636,12 +2582,6 @@ export async function handleStreamRequest(input: {
         flatModeOn && runtimePolicy.includeFlatMcpToolDefinitions;
       if (flatMcpToolDefinitionsEnabled) {
         try {
-          // 模板初始 MCP 绑定：会话 metadata 里的 requestedMcpServers 作为白名单。
-          const allowedMcp = Array.isArray(sessionMeta['requestedMcpServers'])
-            ? (sessionMeta['requestedMcpServers'] as unknown[]).filter(
-                (v): v is string => typeof v === 'string' && v.length > 0,
-              )
-            : [];
           // team 五层的最小授权：成员没有显式绑定 MCP（requestedMcpServers 为空）时，
           // **不应**继承用户账号下的全部 MCP（那是 chat 个人会话的语义）。team 子会话只
           // 能用「被明确派发/配置」的 MCP。这里对 team 层强制传一个 defined 白名单
@@ -2654,12 +2594,21 @@ export async function handleStreamRequest(input: {
             ['reception', 'pm1', 'pm2', 'executor', 'reviewer'].includes(
               input.sessionContext.roleLayer,
             );
-          const mcpFilter =
-            allowedMcp.length > 0
-              ? { allowedServerIds: allowedMcp }
-              : isTeamSession
-                ? { allowedServerIds: [] as string[] }
-                : undefined;
+          // 模板初始 MCP 绑定：会话 metadata 里的 requestedMcpServers 优先；
+          // 会话未显式声明时回落到「本工作区默认白名单」。工作区级只是白名单，
+          // 不改变 server 归属 / 凭据 / 连接池键（见 workspace-mcp-defaults.ts）。
+          const allowedServerIds = resolveSessionMcpAllowlistForSession({
+            explicit: sessionMeta['requestedMcpServers'],
+            isTeamSession,
+            userId: input.user.sub,
+            resolveWorkspaceRoot: () =>
+              resolveSessionWorkspacePath({
+                metadataJson: input.sessionContext.metadataJson,
+                sessionId: input.sessionId,
+                userId: input.user.sub,
+              }),
+          });
+          const mcpFilter = allowedServerIds === undefined ? undefined : { allowedServerIds };
           const catalogs = await listMcpToolsForSession(input.sessionId, mcpFilter);
           const built = buildFlatMcpToolDefinitions(catalogs);
           flatMcpDefs = built.definitions;
@@ -2913,7 +2862,7 @@ export async function handleStreamRequest(input: {
           agentId: route.effectiveAgentId ?? requestData.agentId,
           ...(round === 1 || previousRoundUsedTools
             ? {
-                beforeUpstreamCall: async (renderedMessageTokens: number) => {
+                beforeUpstreamCall: async (renderedMessageTokens, requestPrefix) => {
                   const proactiveResult = await triggerProactiveCompaction({
                     userId: input.user.sub,
                     sessionId: input.sessionId,
@@ -2925,6 +2874,7 @@ export async function handleStreamRequest(input: {
                     signal: abortController.signal,
                     round,
                     lastRoundUsage: { inputTokens: renderedMessageTokens },
+                    requestPrefix,
                     requestKind: 'conversation',
                   });
                   input.sessionContext.metadataJson = proactiveResult.metadataJson;
@@ -3047,7 +2997,10 @@ export async function handleStreamRequest(input: {
           }
         }
 
-        if (result.overflow === true && overflowTriggered && round < MAX_CONTINUATION_ROUNDS) {
+        const shouldContinueAfterOverflowRecovery =
+          result.overflow === true && overflowTriggered && round < MAX_CONTINUATION_ROUNDS;
+
+        if (shouldContinueAfterOverflowRecovery && !result.shouldContinue) {
           continue;
         }
 
@@ -3159,9 +3112,8 @@ export async function handleStreamRequest(input: {
             }
           }
 
-          if (result.stopReason !== 'error') {
-            wl.flush(ctx, 200);
-          }
+          result.publishTerminal?.();
+          wl.flush(ctx, result.statusCode);
           console.log(
             '[STREAM_DONE] session',
             input.sessionId,
@@ -3264,6 +3216,17 @@ export async function handleStreamRequest(input: {
             runId,
             sessionId: input.sessionId,
             userId: input.user.sub,
+            /**
+             * 正文 / 思考增量的轮次号由 `runModelRound` 统一注入（见其
+             * `buildClientChunk`）。**不要**在这里再包一层。
+             *
+             * 曾经这条包装写在这个轮次循环里，只覆盖「普通发送」；回答提问后的
+             * 续跑走 `stream-runtime.ts` 的 `continueFromApprovedToolResult`，
+             * 它的 `writeChunk` 直接 `publishSessionRunEvent`，于是续跑整段没有
+             * `round` —— 而 `withReplayRound` 也补不出来（`session_run_events`
+             * 存的是请求 base，没有 `:assistant:<n>` 后缀）。客户端只好退回启发式
+             * 抑制，误判即丢内容。收口到 `runModelRound` 后，所有调用路径自动一致。
+             */
             writeChunk: emitChunk,
           });
         }
@@ -3504,8 +3467,20 @@ export async function handleStreamRequest(input: {
   });
 
   void execution.then(reservation.resolve, reservation.reject);
+  // 回合终态：`Stop` hook 需要它——用户在 hook 里要能区分「跑完了 / 被停了 / 出错了」，
+  // 只给一个「回合结束」等于把三种完全不同的处置方式混成一种。
+  //
+  // 必须声明在 `try` **之外**：`finally` 读不到 `catch` 里的局部变量，而在 `finally` 里
+  // 重新判断「是否被取消」只能看到信号、看不到实际抛出的错误类型。
+  let turnOutcome: 'completed' | 'cancelled' | 'error' = 'completed';
   try {
     return await execution;
+  } catch (error) {
+    turnOutcome =
+      input.signal?.aborted === true || (error instanceof Error && error.name === 'AbortError')
+        ? 'cancelled'
+        : 'error';
+    throw error;
   } finally {
     clearReservation();
     // 回合收尾（含失败）：尝试消费下一条待发消息并起下一轮。
@@ -3513,6 +3488,9 @@ export async function handleStreamRequest(input: {
     // 「会话是否仍在跑」，早于释放会被自己挡下。fire-and-forget：这里属于请求返回路径，
     // await 一整轮会把上一轮的响应拖住。
     scheduleComposerQueueAutoRun({ sessionId: input.sessionId, userId: input.user.sub });
+    // `Stop` hook：与 drain 同一位置、同一理由（必须在 `clearReservation()` 之后）。
+    // fire-and-forget：它是记录性事件，跑几分钟的验证脚本不该拖住响应返回。
+    dispatchStopHook({ sessionId: input.sessionId, outcome: turnOutcome });
   }
 }
 

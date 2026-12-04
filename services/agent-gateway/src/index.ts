@@ -10,6 +10,7 @@ import { registerErrorHandler } from './infra/error-handler.js';
 import { bindGatewayLogger, logGatewayInfo } from './infra/gateway-logger.js';
 import { markGatewayShuttingDown } from './infra/gateway-lifecycle.js';
 import { runShutdownStep } from './infra/shutdown-step.js';
+import { acquireDataDirLock, type DataDirLock } from './infra/file-lock.js';
 import { abortAllInFlightStreamRequests } from './routes/stream-cancellation.js';
 import { killAllPersistentTerminals } from './session/persistent-terminals.js';
 import { makeGatewayMetrics } from './infra/gateway-metrics.js';
@@ -39,7 +40,10 @@ import { startParentProcessWatch } from './infra/parent-watch.js';
 import { installProcessSafetyHandlers } from './infra/process-safety.js';
 import { resolveWsMaxPayloadBytes } from './infra/ws-payload-limit.js';
 import { GATEWAY_MAX_PARAM_LENGTH } from './infra/router-options.js';
-import { resolveGatewayCodegraphDatabasePath } from './infra/storage-paths.js';
+import {
+  resolveGatewayCodegraphDatabasePath,
+  resolveGatewayDataDir,
+} from './infra/storage-paths.js';
 import { readBootstrapConfigCached } from './infra/gateway-bootstrap-config.js';
 import {
   resolveCodegraphStartupAutoInstall,
@@ -107,6 +111,7 @@ import { localSkillsRoutes } from './routes/local-skills.js';
 import { systemSkillsRoutes } from './routes/system-skills.js';
 import { capabilitiesRoutes } from './routes/capabilities.js';
 import { sessionsRoutes } from './routes/sessions.js';
+import { sessionCompactionTranscriptRoutes } from './routes/session-compaction-transcript.js';
 import { diagnosticsRoutes } from './routes/diagnostics.js';
 import { permissionsRoutes } from './routes/permissions.js';
 import { questionsRoutes } from './routes/questions.js';
@@ -150,6 +155,8 @@ import qrcodeTerminal from 'qrcode-terminal';
 import { pairingManager, pairingRoutes } from './routes/pairing.js';
 import { memoriesRoutes } from './routes/memories.js';
 import { pluginsRoutes } from './routes/plugins.js';
+import { pluginUiRoutes } from './routes/plugin-ui.js';
+import { hooksRoutes } from './routes/hooks.js';
 import { promptSnippetsRoutes } from './routes/prompt-snippets.js';
 import { notificationsRoutes } from './routes/notifications.js';
 import { notificationEventsRoutes } from './routes/notification-events.js';
@@ -315,6 +322,7 @@ const errorHandlerControls = registerErrorHandler(app);
 await app.register(requestWorkflowPlugin);
 await app.register(authPlugin);
 await app.register(sessionsRoutes);
+await app.register(sessionCompactionTranscriptRoutes);
 await app.register(diagnosticsRoutes);
 await app.register(permissionsRoutes);
 await app.register(questionsRoutes);
@@ -358,6 +366,8 @@ await app.register(capabilitiesRoutes);
 await app.register(pairingRoutes);
 await app.register(memoriesRoutes);
 await app.register(pluginsRoutes);
+await app.register(pluginUiRoutes);
+await app.register(hooksRoutes);
 await app.register(promptSnippetsRoutes);
 await app.register(notificationsRoutes);
 await app.register(notificationEventsRoutes);
@@ -407,6 +417,14 @@ app.get(
     return reply.send(app.swagger());
   },
 );
+
+/**
+ * 数据目录锁句柄（启动时取得，关闭路径释放）。
+ *
+ * 声明在 `onClose` 之前：钩子体在关闭时才执行，但模块级的 `let` 必须先存在——否则
+ * 钩子闭包会落在 TDZ 里。启动失败时它保持 `null`，关闭路径据此跳过释放。
+ */
+let dataDirLock: DataDirLock | null = null;
 
 app.addHook('onClose', async () => {
   // §0.156 关闭顺序的第一条不变量：**先立关闭标志、先中止在飞回合，再拆任何子系统**。
@@ -511,6 +529,14 @@ app.addHook('onClose', async () => {
   } catch (err) {
     app.log.error({ err }, 'closeDb failed');
   }
+  // 数据目录锁**必须在 `closeDb()` 之后**才放：先放锁会让另一个实例立刻拿到锁并打开
+  // 同一个库，而我们手里还有未关闭的句柄（WAL 收尾没做完）。这是关闭路径的最后一步，
+  // 用 `runShutdownStep` 包一层以免 unlink 卡在网络盘上把退出挂死。
+  if (dataDirLock !== null) {
+    const lock = dataDirLock;
+    dataDirLock = null;
+    await runShutdownStep('dataDirLock.release', () => lock.release(), { logger: app.log });
+  }
 });
 
 let shutdownPromise: Promise<void> | undefined;
@@ -563,7 +589,32 @@ const bootContext = {
 };
 
 try {
-  let step = bootLogger.start('gateway.connect-db');
+  // 跨进程数据目录锁：必须是**第一条**启动步骤。
+  //
+  // 库句柄在 `infra/db.ts` 模块求值时就已经打开（早于本文件任何语句），所以这道锁
+  // 实际守住的是「跑迁移 / 写库 / 起服务」这一段：第二个实例拿不到锁就在这里失败退出，
+  // 不会去改 schema、不会去写同一个库。拿不到锁**必须**是硬失败——两个进程写同一个
+  // SQLite 文件比不启动危险得多（各自的 WAL 恢复会互相覆盖）。
+  let step = bootLogger.start('gateway.data-dir-lock');
+  // 等待日志只打一次：5s 预算 / 200ms 间隔意味着最多 25 次重试，逐次打日志会把启动
+  // 日志刷成噪音，而「被谁占着、等了多久」这一个事实只需要说一遍。
+  let loggedLockWait = false;
+  try {
+    const lock = await acquireDataDirLock(resolveGatewayDataDir(), {
+      onWait: ({ holder, waitedMs }) => {
+        if (loggedLockWait) return;
+        loggedLockWait = true;
+        app.log.warn({ holder, waitedMs }, '数据目录锁被占用，正在等待另一个网关实例释放');
+      },
+    });
+    dataDirLock = lock;
+    bootLogger.succeed(step, undefined, { lockPath: lock.path });
+  } catch (error) {
+    bootLogger.fail(step, error instanceof Error ? error.message : String(error));
+    throw error;
+  }
+
+  step = bootLogger.start('gateway.connect-db');
   await connectDb();
   bootLogger.succeed(step);
 

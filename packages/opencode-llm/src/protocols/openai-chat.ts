@@ -1114,6 +1114,10 @@ const mapUsage = (
   });
 };
 
+// Compatible gateways can send a terminal error frame while keeping the HTTP body open.
+const chatError = ({ error }: OpenAIChatEvent) =>
+  error && (error.type != null || error.code != null || error.message != null) ? error : undefined;
+
 const step = (state: ParserState, event: OpenAIChatEvent) =>
   Effect.gen(function* () {
     const events: LLMEvent[] = [];
@@ -1129,38 +1133,36 @@ const step = (state: ParserState, event: OpenAIChatEvent) =>
     const serviceTier = OpenAIOptions.isServiceTier(event.service_tier)
       ? event.service_tier
       : state.serviceTier;
-    // 200-with-error body: OpenAI-compatible gateways report rate limits and
-    // quota errors as a top-level `error` object instead of an HTTP failure.
-    if (event.error) {
-      const type = event.error.type ?? undefined;
-      const code = event.error.code ?? undefined;
-      const message = event.error.message ?? undefined;
-      if (type !== undefined || code !== undefined || message !== undefined) {
-        // 数字错误码也要进标签：只留原话会丢掉最能定位问题的那个码。
-        const codeLabel = code === undefined ? undefined : String(code);
-        const label = [codeLabel ?? type, message]
-          .filter((value): value is string => typeof value === 'string' && value.length > 0)
-          .join(': ');
-        return [
-          // 记录「已失败」：`finishEvents` 据此跳过 incomplete-stream 检查
-          // （参考库在此抛错让流直接失败，移植版以事件表达，语义等价）。
-          { ...state, providerFailed: true },
-          [
-            LLMEvent.providerError({
-              message: label || 'OpenAI Chat provider error',
-              classification: providerFailureClassification(
-                label,
-                code === undefined ? undefined : Number(code),
-              ),
-              retryable:
-                code === 'rate_limit_exceeded' ||
-                code === 'insufficient_quota' ||
-                code === 'server_error' ||
-                type === 'server_error',
-            }),
-          ],
-        ] as const;
-      }
+    const error = chatError(event);
+    if (error) {
+      const { type, code, message } = error;
+      const label = [code == null ? type : String(code), message].filter(Boolean).join(': ');
+      const classification = providerFailureClassification(
+        label,
+        code == null ? undefined : Number(code),
+      );
+      const upstreamInterrupted =
+        type === 'upstream_error' &&
+        (code === 502 ||
+          code === '502' ||
+          ((code == null || code === 'upstream_error') &&
+            message?.trim().toLowerCase() === 'upstream response stream was interrupted'));
+      return [
+        // 已收到上游终态错误，不再补报 incomplete-stream。
+        { ...state, providerFailed: true },
+        [
+          LLMEvent.providerError({
+            message: label || 'OpenAI Chat provider error',
+            classification,
+            retryable:
+              code === 'rate_limit_exceeded' ||
+              code === 'insufficient_quota' ||
+              code === 'server_error' ||
+              type === 'server_error' ||
+              (classification === undefined && upstreamInterrupted),
+          }),
+        ],
+      ] as const;
     }
 
     const choice = event.choices?.[0];
@@ -1475,7 +1477,7 @@ export const protocol = Protocol.make({
       providerFailed: false,
     }),
     step: stepEvent,
-    terminal: (event) => event === DONE,
+    terminal: (event) => event === DONE || chatError(event) !== undefined,
     onHalt: finishEvents,
   },
 });

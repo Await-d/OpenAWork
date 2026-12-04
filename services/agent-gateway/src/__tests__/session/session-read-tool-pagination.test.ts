@@ -166,6 +166,29 @@ describe('resolveSessionReadWindow', () => {
   });
 });
 
+it('按消息 ID 回读时仍限制会话和用户归属', () => {
+  const otherSessionId = `${SESSION_ID}-other`;
+  dbModule.sqliteRun(
+    `INSERT INTO sessions (id, user_id, title, messages_json, metadata_json, state_status)
+     VALUES (?, ?, 'other', '[]', '{}', 'idle')`,
+    [otherSessionId, USER_ID],
+  );
+  const input = {
+    session_id: SESSION_ID,
+    message_id: `${SESSION_ID}:seed:1`,
+    before: 0,
+    include_todos: false,
+    include_transcript: false,
+    limit: 1,
+    full: true,
+  };
+  expect(runSessionReadTool(USER_ID, input)).toContain('[msg-1]');
+  expect(runSessionReadTool(USER_ID, { ...input, session_id: otherSessionId })).toBe(
+    `Message not found: ${input.message_id}`,
+  );
+  expect(runSessionReadTool('another-user', input)).toBe(`Session not found: ${SESSION_ID}`);
+});
+
 describe('runSessionReadTool 分页', () => {
   it('默认视图不变：取最近 limit 条并标已到最新', () => {
     const output = read({ limit: 10 });

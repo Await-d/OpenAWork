@@ -3,7 +3,13 @@ import type { Message, MessageContent } from '@openAwork/shared';
 import { z } from 'zod';
 import { sqliteAll, sqliteGet } from '../infra/db.js';
 import { extractMessageText } from './session-message-store.js';
-import { listSessionMessagesV2 } from '../message/message-v2-adapter.js';
+import { listSessionMessagesV2, v2ToV1Message } from '../message/message-v2-adapter.js';
+import {
+  tryMessageInfoFromRow,
+  tryPartFromRow,
+  type MessageV2Row,
+  type PartV2Row,
+} from '../message/message-v2-schema.js';
 import { parseSessionMetadataJson } from './session-workspace-metadata.js';
 import { listSessionTodoLanes } from '../tools/todo-tools.js';
 import { listSessionFileDiffs } from './session-file-diff-store.js';
@@ -59,6 +65,9 @@ const SESSION_READ_TRANSCRIPT_ROW_LIMIT = 200;
  * 也基于真实边界给出续读参数。取值低于外层 50 KiB，是给头部元信息与截断提示留余量。
  */
 const SESSION_READ_OUTPUT_BUDGET_BYTES = 40 * 1024;
+
+/** 为 2000 行的外层模型视图上限预留头部和续读提示的行数。 */
+const SESSION_READ_BODY_MAX_LINES = 1_900;
 
 /**
  * `session_read` 的分页窗口。
@@ -142,6 +151,9 @@ const sessionListInputSchema = z.object({
 
 const sessionReadInputSchema = z.object({
   session_id: z.string().min(1),
+  message_id: z.string().min(1).optional(),
+  // 单条全文的正文偏移量（UTF-16），跟随输出提示续读。
+  offset: z.number().int().min(0).optional(),
   include_todos: z.boolean().optional().default(false),
   include_transcript: z.boolean().optional().default(false),
   // 单页条数上限。默认 20；分页后不需要靠调大它来读长会话。
@@ -181,7 +193,7 @@ export const sessionReadToolDefinition: ToolDefinition<typeof sessionReadInputSc
   {
     name: 'session_read',
     description:
-      '读取 OpenAWork 会话的消息与历史。默认返回最近 20 条消息并折叠长文本（摘要视图）；需要完整文本时传 full: true。分页用 before / after（值是输出里 [Message N/M] 的 N）：往前翻传 before=<本页第一条的 N>，往后翻传 after=<本页最后一条的 N>，输出头部的 Pagination 行会直接给出下一步该传什么。',
+      '读取 OpenAWork 会话的消息与历史。可用 message_id 精确读取一条；传 full: true 读取全文，长消息按输出头部提示传 offset 续读。默认返回最近 20 条消息并折叠长文本。会话分页使用 before / after（值是 [Message N/M] 的 N），输出头部的 Pagination 行会给出下一步参数。',
     inputSchema: sessionReadInputSchema,
     outputSchema: z.string(),
     timeout: 30000,
@@ -313,8 +325,7 @@ function formatMessageParts(message: Message): string {
       }
       return '';
     })
-    .join('\n')
-    .trim();
+    .join('\n');
 }
 
 function listUserSessions(userId: string): SessionRow[] {
@@ -443,6 +454,64 @@ export async function runSessionListTool(
   ].join('\n');
 }
 
+function readSessionMessageById(
+  userId: string,
+  session: SessionRow,
+  messageId: string,
+  full: boolean,
+  offset = 0,
+): string {
+  // 按主键精确命中，同时保留会话列表读取使用的两层范围。
+  const row = sqliteGet<MessageV2Row>(
+    'SELECT * FROM message_v2 WHERE id = ? AND session_id = ? AND user_id = ?',
+    [messageId, session.id, userId],
+  );
+  const info = row ? tryMessageInfoFromRow(row) : null;
+  if (!info) return `Message not found: ${messageId}`;
+
+  const parts = sqliteAll<PartV2Row>(
+    'SELECT * FROM part_v2 WHERE message_id = ? AND session_id = ? AND user_id = ? ORDER BY id ASC',
+    [info.id, session.id, userId],
+  ).flatMap((partRow) => {
+    const part = tryPartFromRow(partRow);
+    return part ? [part] : [];
+  });
+  const message = v2ToV1Message({ info, parts });
+  const body = formatMessageParts(message);
+  let page = truncateText(body, SESSION_READ_MESSAGE_PREVIEW_CHARS);
+  let hint = page !== body ? '需要完整文本时传 full: true。' : '';
+  if (full) {
+    let start = Math.min(offset, body.length);
+    // 容忍手填游标落在代理对中间，续读提示生成的游标总是完整字符的边界。
+    if (start > 0 && (body.codePointAt(start - 1) ?? 0) > 0xffff) start -= 1;
+    let end = start;
+    let bytes = 0;
+    let lines = 1;
+    for (const char of body.slice(start)) {
+      bytes += Buffer.byteLength(char, 'utf8');
+      if (char === '\n') lines += 1;
+      if (bytes > SESSION_READ_OUTPUT_BUDGET_BYTES || lines > SESSION_READ_BODY_MAX_LINES) break;
+      end += char.length;
+    }
+    page = body.slice(start, end);
+    hint =
+      end < body.length
+        ? `当前仅返回部分正文，续读请调用 session_read(${JSON.stringify({ session_id: session.id, message_id: messageId, full: true, offset: end })})。`
+        : '';
+  }
+
+  const channelSource = buildChannelSourceLine(parseSessionMetadataJson(session.metadata_json));
+  return [
+    `Session: ${session.id}`,
+    ...(channelSource ? [channelSource] : []),
+    'Messages: 1（按 ID 读取）',
+    ...(hint ? [`提示：${hint}`] : []),
+    '',
+    `[Message 1/1] ${message.role} (${formatDate(message.createdAt)}${buildNoticeSuffix(message)})`,
+    page || '(empty)',
+  ].join('\n');
+}
+
 export function runSessionReadTool(
   userId: string,
   input: z.infer<typeof sessionReadInputSchema>,
@@ -450,6 +519,9 @@ export function runSessionReadTool(
   const session = getUserSession(userId, input.session_id);
   if (!session) {
     return `Session not found: ${input.session_id}`;
+  }
+  if (input.message_id !== undefined) {
+    return readSessionMessageById(userId, session, input.message_id, input.full, input.offset);
   }
 
   const allMessages = listSessionMessagesV2({ sessionId: session.id, userId });
@@ -471,7 +543,7 @@ export function runSessionReadTool(
   let budgetUsed = 0;
   for (const message of sliced) {
     const header = `[Message ${window.start + emitted + 1}/${total}] ${message.role} (${formatDate(message.createdAt)}${buildNoticeSuffix(message)})`;
-    const rawBody = formatMessageParts(message);
+    const rawBody = formatMessageParts(message).trim();
     const body =
       rawBody.length === 0
         ? '(empty)'
