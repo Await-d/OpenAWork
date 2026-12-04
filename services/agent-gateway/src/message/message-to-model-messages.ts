@@ -466,6 +466,25 @@ export function toModelMessages(
 ): UnifiedMessage[] {
   const result: UnifiedMessage[] = [];
   const emittedToolResultIds = new Set<string>();
+  /**
+   * 整请求失败的 base 请求 id 集合（终轮 `status: 'error'`）。
+   *
+   * 失败请求下的中间轮（`<req>:assistant:<n>`，带 tool_call）与工具结果**不得**
+   * 回放：上游会把 `assistant(tool_calls) + tool(结果)` 当成「工具真的跑过」，
+   * 而那一轮整体是失败的（典型形态：工具结果发回上游后上游 502）。恢复请求带着
+   * 这段从未生效的工具历史，轻则让模型重复调用同一个工具、重则被上游判成非法
+   * 历史直接 502 —— `verification/verify-openai-responses.ts` 的「工具错误后
+   * 恢复」场景锁的就是这条契约。
+   *
+   * **只影响下发，不影响落库**：消息原样保留，界面照常显示工具卡与错误气泡。
+   * 用户消息不在此列 —— 用户的输入永远保留。
+   */
+  const failedRequestIds = new Set<string>();
+  for (const msg of input) {
+    if (msg.info.role !== 'assistant' || msg.info.status !== 'error') continue;
+    const base = toBaseRequestId(msg.info.clientRequestId);
+    if (base.length > 0) failedRequestIds.add(base);
+  }
   let latestUserMessageIndex = -1;
   for (let index = input.length - 1; index >= 0; index -= 1) {
     if (input[index]?.info.role === 'user') {
@@ -552,6 +571,12 @@ export function toModelMessages(
 
       // Skip error-status messages (failed upstream responses should not replay in recovery)
       if (msg.info.status === 'error') {
+        continue;
+      }
+      // 整请求失败：该请求下的中间轮（含 tool_call）与工具结果一并跳过。
+      // 顺序必须在 error 状态判定之后：终轮自身已被上一条拦下，这里处理的是
+      // 同一请求下 status 仍为 final 的中间轮。
+      if (failedRequestIds.has(toBaseRequestId(msg.info.clientRequestId))) {
         continue;
       }
       // Skip messages with structured error field but no valid content
@@ -699,6 +724,20 @@ export function toModelMessages(
 }
 
 // ─── Helpers ───
+
+/**
+ * `<req>:assistant:<n>` → `<req>`；其它形态原样返回。
+ *
+ * 中间轮的 id 由 `createIntermediateAssistantRequestId` 生成（`stream-model-round.ts`），
+ * 两处必须同口径：这里只剥最后一个 `:assistant:` 后缀，避免把用户请求 id 里
+ * 本身带冒号的形态误截断。
+ */
+function toBaseRequestId(clientRequestId: string | undefined): string {
+  if (typeof clientRequestId !== 'string' || clientRequestId.length === 0) return '';
+  const marker = ':assistant:';
+  const index = clientRequestId.lastIndexOf(marker);
+  return index > 0 ? clientRequestId.slice(0, index) : clientRequestId;
+}
 
 type UnifiedImageBlock = NonNullable<UserMessageUnified['images']>[number];
 
