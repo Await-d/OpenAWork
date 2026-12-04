@@ -372,6 +372,10 @@ export interface ChatRenderDataInput {
    */
   activeStreamRoundStartedAt?: number | null;
   visibleReportedStreamUsage: ChatBackendUsageSnapshot | null;
+  /** Latest completed compaction's estimated post-compaction history token count. */
+  compactionTokensAfter?: number;
+  /** Completion time for the compaction estimate, used to expire it after newer usage reports. */
+  compactionOccurredAt?: number;
   activeStreamClientRequestId: string | null;
   activeStreamFirstTokenLatencyMs: number | null;
   activeStreamMessageId: string | null;
@@ -580,6 +584,8 @@ export function useChatRenderData(input: ChatRenderDataInput): ChatRenderDataRet
     visibleStreamStartedAt,
     activeStreamRoundStartedAt,
     visibleReportedStreamUsage,
+    compactionTokensAfter,
+    compactionOccurredAt,
     activeStreamClientRequestId,
     activeStreamFirstTokenLatencyMs,
     activeStreamMessageId,
@@ -650,16 +656,6 @@ export function useChatRenderData(input: ChatRenderDataInput): ChatRenderDataRet
     }, 0);
   }, [effectiveContextMessages]);
 
-  const latestHistoricalReportedTotalTokens = useMemo(() => {
-    for (let index = messages.length - 1; index >= 0; index -= 1) {
-      const message = messages[index];
-      if (message?.role === 'assistant' && message.providerUsage?.totalTokens) {
-        return message.providerUsage.totalTokens;
-      }
-    }
-    return 0;
-  }, [messages]);
-
   const streamingOutputTokens = useMemo(() => {
     return visibleStreamBuffer.length > 0 ? estimateTokenCount(visibleStreamBuffer) : 0;
   }, [visibleStreamBuffer]);
@@ -672,13 +668,13 @@ export function useChatRenderData(input: ChatRenderDataInput): ChatRenderDataRet
     [visibleReportedStreamUsage],
   );
 
-  const shouldPreferHistoricalContextEstimate = useMemo(() => {
-    if (visibleStreaming) {
-      return false;
-    }
-
-    let latestCompactionAt = -1;
+  const contextUsageHistory = useMemo(() => {
+    let latestCompactionAt =
+      compactionOccurredAt !== undefined && Number.isFinite(compactionOccurredAt)
+        ? compactionOccurredAt
+        : -1;
     let latestUsageAssistantAt = -1;
+    let latestUsageAssistantTokens = 0;
     for (const message of messages) {
       const createdAt =
         typeof message.createdAt === 'number'
@@ -697,14 +693,30 @@ export function useChatRenderData(input: ChatRenderDataInput): ChatRenderDataRet
       if (
         message.role === 'assistant' &&
         message.providerUsage &&
-        message.providerUsage.totalTokens > 0
+        message.providerUsage.totalTokens > 0 &&
+        createdAt >= latestUsageAssistantAt
       ) {
-        latestUsageAssistantAt = Math.max(latestUsageAssistantAt, createdAt);
+        latestUsageAssistantAt = createdAt;
+        latestUsageAssistantTokens = message.providerUsage.totalTokens;
       }
     }
 
-    return latestCompactionAt >= 0 && latestCompactionAt >= latestUsageAssistantAt;
-  }, [messages, visibleStreaming]);
+    const hasCompletedCompaction = latestCompactionAt >= 0;
+    const hasNewerUsage =
+      latestUsageAssistantAt > latestCompactionAt ||
+      (effectiveReportedStreamUsage?.receivedAt !== undefined &&
+        Number.isFinite(effectiveReportedStreamUsage.receivedAt) &&
+        effectiveReportedStreamUsage.receivedAt > latestCompactionAt);
+    return {
+      preferHistoricalEstimate: !visibleStreaming && hasCompletedCompaction && !hasNewerUsage,
+      latestUsageAssistantAt,
+      latestUsageAssistantTokens,
+    };
+  }, [compactionOccurredAt, effectiveReportedStreamUsage?.receivedAt, messages, visibleStreaming]);
+
+  const shouldPreferHistoricalContextEstimate = contextUsageHistory.preferHistoricalEstimate;
+  const latestHistoricalReportedTotalTokens = contextUsageHistory.latestUsageAssistantTokens;
+  const latestHistoricalReportedAt = contextUsageHistory.latestUsageAssistantAt;
 
   const streamingUsageDetails = useMemo<ChatUsageDetails | undefined>(() => {
     if (!visibleStreaming || (visibleStreamBuffer.length === 0 && !effectiveReportedStreamUsage)) {
@@ -787,40 +799,55 @@ export function useChatRenderData(input: ChatRenderDataInput): ChatRenderDataRet
     ],
   );
 
-  const contextUsageSnapshot = useMemo(
-    () =>
-      buildChatContextUsageSnapshot({
-        contextWindow:
-          visibleReportedStreamUsage?.contextBudget?.windowTokens ??
-          resolveEffectiveContextWindow(
-            activeModelOption?.contextWindow,
-            activeModelOption?.contextWindowOverride,
-          ),
-        autoCompactThresholdTokens:
-          visibleReportedStreamUsage?.contextBudget?.autoCompactThresholdTokens,
-        historicalTokens: shouldPreferHistoricalContextEstimate
-          ? messageInputTokens
-          : Math.max(messageInputTokens, latestHistoricalReportedTotalTokens),
-        preferHistoricalEstimate: shouldPreferHistoricalContextEstimate,
-        reportedTotalTokens:
-          effectiveReportedStreamUsage?.peakTotalTokens ??
-          effectiveReportedStreamUsage?.totalTokens,
-        streamingTotalTokens: streamingUsageDetails?.totalTokens,
-        inflightTokens: contextInflightTokens,
-      }),
-    [
-      activeModelOption?.contextWindow,
-      activeModelOption?.contextWindowOverride,
-      visibleReportedStreamUsage?.contextBudget,
-      effectiveReportedStreamUsage?.totalTokens,
-      effectiveReportedStreamUsage?.peakTotalTokens,
-      contextInflightTokens,
-      latestHistoricalReportedTotalTokens,
-      messageInputTokens,
-      shouldPreferHistoricalContextEstimate,
-      streamingUsageDetails?.totalTokens,
-    ],
-  );
+  const contextUsageSnapshot = useMemo(() => {
+    const hasFresherReportedUsage =
+      compactionOccurredAt !== undefined &&
+      Number.isFinite(compactionOccurredAt) &&
+      ((effectiveReportedStreamUsage?.receivedAt !== undefined &&
+        Number.isFinite(effectiveReportedStreamUsage.receivedAt) &&
+        effectiveReportedStreamUsage.receivedAt >= compactionOccurredAt) ||
+        latestHistoricalReportedAt >= compactionOccurredAt);
+    const historicalTokens =
+      shouldPreferHistoricalContextEstimate || hasFresherReportedUsage
+        ? messageInputTokens
+        : Math.max(messageInputTokens, latestHistoricalReportedTotalTokens);
+    return buildChatContextUsageSnapshot({
+      contextWindow:
+        visibleReportedStreamUsage?.contextBudget?.windowTokens ??
+        resolveEffectiveContextWindow(
+          activeModelOption?.contextWindow,
+          activeModelOption?.contextWindowOverride,
+        ),
+      autoCompactThresholdTokens:
+        visibleReportedStreamUsage?.contextBudget?.autoCompactThresholdTokens,
+      historicalTokens,
+      preferHistoricalEstimate: shouldPreferHistoricalContextEstimate,
+      preferReportedUsage: hasFresherReportedUsage,
+      reportedTotalTokens: hasFresherReportedUsage
+        ? effectiveReportedStreamUsage?.receivedAt !== undefined &&
+          Number.isFinite(effectiveReportedStreamUsage.receivedAt) &&
+          effectiveReportedStreamUsage.receivedAt >= (compactionOccurredAt ?? -1)
+          ? effectiveReportedStreamUsage.totalTokens
+          : latestHistoricalReportedTotalTokens
+        : (effectiveReportedStreamUsage?.peakTotalTokens ??
+          effectiveReportedStreamUsage?.totalTokens),
+      streamingTotalTokens: streamingUsageDetails?.totalTokens,
+      compactionTokensAfter: hasFresherReportedUsage ? undefined : compactionTokensAfter,
+      inflightTokens: contextInflightTokens,
+    });
+  }, [
+    activeModelOption?.contextWindow,
+    activeModelOption?.contextWindowOverride,
+    compactionOccurredAt,
+    compactionTokensAfter,
+    contextInflightTokens,
+    effectiveReportedStreamUsage,
+    latestHistoricalReportedTotalTokens,
+    messageInputTokens,
+    shouldPreferHistoricalContextEstimate,
+    streamingUsageDetails?.totalTokens,
+    visibleReportedStreamUsage?.contextBudget,
+  ]);
 
   const sanitizedHistoricalMessages = useMemo(() => {
     const activePendingPermissionIds = new Set(

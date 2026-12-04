@@ -698,3 +698,89 @@ describe('重新生成恢复码', () => {
     }
   });
 });
+
+/**
+ * 关闭两步验证必须**连带**关闭「远程访问强制绑定」。
+ *
+ * 两个开关是两条独立策略：`totp_enabled` 决定「登录要不要动态码」，
+ * `require_totp_for_remote` 决定「未绑定 + 远程访问要不要先绑定」。只关前者会留下
+ * 一个自相矛盾的状态：用户刚关掉验证器，下一条远程登录立刻被判成 `enforce-setup`、
+ * 被要求重新绑定——而远程设备上他再也拿不到动态码，等于把自己锁在门外（现场就是
+ * 「不管我是否设置了都提示两步验证」）。这组用例锁住「关闭即连带」这条语义。
+ */
+describe('关闭两步验证的连带效果', () => {
+  it('本机关闭（只需密码）会把远程强制绑定一并置 0，之后远程登录直接放行', async () => {
+    const app = await buildApp();
+    try {
+      const token = await loginAndGetToken(app);
+      await enableTotp(app, token);
+
+      const disable = await app.inject({
+        method: 'POST',
+        url: '/auth/2fa/disable',
+        headers: { authorization: `Bearer ${token}` },
+        payload: { password: PASSWORD },
+        remoteAddress: LOCAL_IP,
+      });
+      expect(disable.statusCode).toBe(200);
+      expect((disable.json() as { requireForRemote?: boolean }).requireForRemote).toBe(false);
+
+      const row = dbModule.sqliteGet<{ require_totp_for_remote: number }>(
+        'SELECT require_totp_for_remote FROM users WHERE id = ?',
+        [TEST_USER_ID],
+      );
+      expect(row?.require_totp_for_remote).toBe(0);
+
+      // 关键：远程登录不能再落到 enforce-setup，否则「关闭」等于没关。
+      const after = await loginAs(app, '203.0.113.30');
+      expect(after.statusCode).toBe(200);
+      const body = after.json() as LoginResponse;
+      expect(body.twoFactorSetupRequired).toBeUndefined();
+      expect(body.accessToken).toBeTruthy();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('远程关闭（密码 + 第二因子）同样连带关闭，且不再要求重新绑定', async () => {
+    const app = await buildApp();
+    try {
+      const token = await loginAndGetToken(app);
+      await enableTotp(app, token);
+      resetTotpWatermark();
+
+      // 已启用后远程登录必须验码。
+      const remoteLogin = await loginAs(app, '203.0.113.40');
+      const remoteBody = remoteLogin.json() as LoginResponse;
+      expect(remoteBody.twoFactorRequired).toBe(true);
+      const verify = await app.inject({
+        method: 'POST',
+        url: '/auth/login/totp',
+        payload: { challengeToken: remoteBody.challengeToken ?? '', code: currentCode() },
+      });
+      expect(verify.statusCode).toBe(200);
+      const remoteToken = (verify.json() as LoginResponse).accessToken ?? '';
+      expect(remoteToken.length).toBeGreaterThan(0);
+
+      // 同一时间步的码已被上一步用掉，关闭前重置水位才能再次使用。
+      resetTotpWatermark();
+      const disable = await app.inject({
+        method: 'POST',
+        url: '/auth/2fa/disable',
+        headers: { authorization: `Bearer ${remoteToken}` },
+        payload: { password: PASSWORD, code: currentCode() },
+        remoteAddress: '203.0.113.40',
+      });
+      expect(disable.statusCode).toBe(200);
+      expect((disable.json() as { requireForRemote?: boolean }).requireForRemote).toBe(false);
+
+      const after = await loginAs(app, '203.0.113.41');
+      expect(after.statusCode).toBe(200);
+      const afterBody = after.json() as LoginResponse;
+      expect(afterBody.twoFactorSetupRequired).toBeUndefined();
+      expect(afterBody.accessToken).toBeTruthy();
+    } finally {
+      await app.close();
+    }
+  });
+});

@@ -1,6 +1,13 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { changePassword, login, logout, refreshAccessToken } from './auth.js';
+import {
+  changePassword,
+  disableTwoFactor,
+  login,
+  logout,
+  refreshAccessToken,
+  TwoFactorRequiredError,
+} from './auth.js';
 
 const originalFetch = globalThis.fetch;
 
@@ -149,5 +156,40 @@ describe('gateway auth helpers', () => {
     await expect(
       changePassword('http://localhost:3000', 'access', 'old-password', 'new-password-123'),
     ).rejects.toThrow('网络异常，修改密码失败。');
+  });
+
+  it('login 在 twoFactorRequired 时抛 TwoFactorRequiredError（不是普通失败）', async () => {
+    globalThis.fetch = vi.fn(async () => {
+      return {
+        ok: true,
+        json: async () => ({
+          twoFactorRequired: true,
+          challengeToken: 'challenge-1',
+          expiresInSeconds: 300,
+        }),
+      } as unknown as Response;
+    }) as unknown as typeof fetch;
+
+    // 调用方据此切到验证码阶段，而不是把 message 当登录失败展示。
+    await expect(login('http://localhost:3000', 'a@example.com', 'secret')).rejects.toBeInstanceOf(
+      TwoFactorRequiredError,
+    );
+  });
+
+  it('disableTwoFactor 回传服务端联动关闭的 requireForRemote', async () => {
+    const fetchMock = vi.fn(async (_input: string | URL, _init?: RequestInit) => {
+      return {
+        ok: true,
+        json: async () => ({ ok: true, requireForRemote: false }),
+      } as unknown as Response;
+    });
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    const result = await disableTwoFactor('http://localhost:3000', 'access-1', 'password-123');
+    expect(result).toEqual({ requireForRemote: false });
+
+    const init = fetchMock.mock.calls[0]?.[1];
+    expect(init?.method).toBe('POST');
+    expect(JSON.parse(String(init?.body))).toEqual({ password: 'password-123' });
   });
 });

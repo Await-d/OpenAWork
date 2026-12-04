@@ -56,6 +56,7 @@ import {
   shouldStartNewRound,
 } from './stream-round-boundary.js';
 import { createRoundAssistantRequestId } from './round-request-id.js';
+import { resolveTrailingRequestRoundIndex } from '../messages/request-id.js';
 import {
   applyPermissionDecisionToLocalAssistantMessages,
   applyToolResultToLocalAssistantMessages,
@@ -159,7 +160,18 @@ export interface ConversationStreamHandlers {
    */
   handleEvent: (event: RunEvent) => void;
   /** Reset all streaming buffers and refs. Call between rounds. */
-  resetRoundAccumulators: () => void;
+  /**
+   * 清空本轮累加器。
+   *
+   * `preserveDeliveredEventIds` 专给 **attach / 重连** 用：那条路径重放的是
+   * **同一个 run** 的事件，`eventId`（`${runId}:evt:${seq}`）与之前完全相同。
+   * 默认清空会让幂等闸完全失效 —— 重放的每个 chunk 都「看起来是全新的」，
+   * 正文于是被无条件再累加一遍。
+   *
+   * 开新流（`startStream`）/ 收尾（`onDone` / `onError`）保持默认清空：那是
+   * 真正的下一回合，`runId` 已换，留着旧集合只会白白占内存。
+   */
+  resetRoundAccumulators: (options?: { preserveDeliveredEventIds?: boolean }) => void;
   /**
    * Commit the current round into a finalized assistant message.
    *
@@ -206,6 +218,16 @@ interface RoundAccumulator {
   currentRoundIndex: number;
   /** Highest round the gateway reported as finished via `usage.round`. */
   lastCompletedRound: number | null;
+  /**
+   * 重放抑制的基准：attach 时从已落库历史反推出的「已提交到第几轮」。
+   *
+   * 只在 `resetRoundAccumulators({ preserveDeliveredEventIds: true })`（即 attach /
+   * 重连）时计算，其余场景为 `null`（开新流没有「已提交轮」可言）。
+   *
+   * `null` 时抑制**不生效** —— 与「`round === undefined` 不抑制」是两条独立的
+   * 保护：前者是「不知道基准」，后者是「不知道轮次」，任一缺失都退回既有行为。
+   */
+  committedRoundIndex: number | null;
   startedAt: number;
   firstTokenObservedAt: number | null;
   firstTokenLatencyAttached: boolean;
@@ -247,6 +269,7 @@ function makeAccumulator(startedAt: number): RoundAccumulator {
     toolCallIds: new Set(),
     currentRoundIndex: 1,
     lastCompletedRound: null,
+    committedRoundIndex: null,
     startedAt,
     firstTokenObservedAt: null,
     firstTokenLatencyAttached: false,
@@ -288,24 +311,45 @@ export function useConversationStream(
     configRef.current = config;
   }, [config]);
 
-  const resetRoundAccumulators = useCallback(() => {
-    const acc = accumulatorRef.current;
-    acc.text = '';
-    acc.thinkingText = '';
-    acc.thinkingBlocks = [];
-    acc.segments = [];
-    acc.reasoningMeta.clear();
-    acc.liveToolCalls.clear();
-    acc.toolCallIds.clear();
-    acc.deliveredEventIds.clear();
-    acc.currentRoundIndex = 1;
-    acc.lastCompletedRound = null;
-    acc.startedAt = Date.now();
-    setters.setStreamBuffer('');
-    setters.setStreamThinkingBuffer('');
-    setters.setStreamThinkingBlocks([]);
-    setters.setStreamingSegments([]);
-  }, [setters]);
+  const resetRoundAccumulators = useCallback(
+    (options?: { preserveDeliveredEventIds?: boolean }) => {
+      const acc = accumulatorRef.current;
+      acc.text = '';
+      acc.thinkingText = '';
+      acc.thinkingBlocks = [];
+      acc.segments = [];
+      acc.reasoningMeta.clear();
+      acc.liveToolCalls.clear();
+      acc.toolCallIds.clear();
+      // attach / 重连时保留：重放的是同一个 run 的事件，`eventId` 与之前完全相同。
+      // 清空会让幂等闸失效，重放的每个 chunk 都被当成全新内容再累加一遍。
+      if (options?.preserveDeliveredEventIds !== true) {
+        acc.deliveredEventIds.clear();
+      }
+      // 只在 attach / 重连时反推「已提交到第几轮」：此刻历史里已有落库的助手消息，
+      // 而重放即将把这些轮次的增量再推一遍。开新流时历史里没有本请求的轮次，
+      // 留着旧值只会在下一轮误抑制。
+      const committedRoundIndex =
+        options?.preserveDeliveredEventIds === true
+          ? resolveTrailingRequestRoundIndex(configRef.current.getMessages?.() ?? [])
+          : null;
+      acc.committedRoundIndex = committedRoundIndex;
+      // **当前累积轮必须接在已提交轮之后**：`commitCurrentRound` 用它在
+      // `clientRequestId` 上拼派生后缀（`${rid}:assistant:${round}`）。从 1 重来会
+      // 生成 `req:assistant:1`，而网关按真实轮次落库 `req:assistant:3` —— 两侧身份
+      // 对不上，快照对账只能退回内容匹配，那正是「重复渲染」那条老路。
+      // 与 chat 侧同口径（`run-session-attach-effect.ts` 的
+      // `(lastCompletedRoundIndex ?? 0) + 1`）。
+      acc.currentRoundIndex = (committedRoundIndex ?? 0) + 1;
+      acc.lastCompletedRound = null;
+      acc.startedAt = Date.now();
+      setters.setStreamBuffer('');
+      setters.setStreamThinkingBuffer('');
+      setters.setStreamThinkingBlocks([]);
+      setters.setStreamingSegments([]);
+    },
+    [setters],
+  );
 
   const commitCurrentRound = useCallback(
     (timestamp: number, roundKind: 'intermediate' | 'final') => {
@@ -492,6 +536,16 @@ export function useConversationStream(
 
       // ─── text_delta ───────────────────────────────────────────────
       if (event.type === 'text_delta') {
+        // 重放已提交轮的正文：`round` 有值且不高于「已提交轮次」⇒ 这是补发。
+        // 两条保护缺一不可：`round === undefined`（实时流）不抑制；
+        // `committedRoundIndex === null`（未接线 / 开新流）也不抑制。
+        if (
+          typeof event.round === 'number' &&
+          acc.committedRoundIndex !== null &&
+          event.round <= acc.committedRoundIndex
+        ) {
+          return;
+        }
         observeFirstToken(event.occurredAt);
         // Text arriving after the gateway finished the previous round belongs to
         // the next model round (one persisted assistant message per round).
@@ -515,6 +569,15 @@ export function useConversationStream(
 
       // ─── thinking_delta ───────────────────────────────────────────
       if (event.type === 'thinking_delta') {
+        // 与 `text_delta` 同口径：已提交轮的思考内容同样是补发，不得再累加。
+        // 两条保护缺一不可（`round` 缺失 / 基准缺失都不抑制）。
+        if (
+          typeof event.round === 'number' &&
+          acc.committedRoundIndex !== null &&
+          event.round <= acc.committedRoundIndex
+        ) {
+          return;
+        }
         observeFirstToken(event.occurredAt);
         // Mirror the `text_delta` boundary so streams that never emit an
         // explicit `thinking_start` (or attach replays) still split rounds the

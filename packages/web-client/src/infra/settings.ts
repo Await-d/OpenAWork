@@ -152,6 +152,21 @@ export interface SettingsWorkspaceStateResponse {
   updatedAt: string | null;
 }
 
+/**
+ * 工作台现场的**写入**响应：刻意不回传快照。
+ *
+ * 请求体就是客户端的完整现场（正常几十 KB，上限 512 KiB），把它原样发回去只是
+ * 一份纯重复的下行 —— 写入方（`stores/ui/workspace-state-sync.ts`）从来不读它，
+ * 而浏览器还得把这份 JSON 再解析成一整棵对象树。真正需要的信息只有两个时间 / 体积
+ * 字段，见下。
+ */
+export interface SettingsWorkspaceStateWriteResponse {
+  /** 本次落库时间（ISO 串），用于另一端的「最近同步时间」展示。 */
+  updatedAt: string;
+  /** 落库快照的 UTF-8 字节数，用于观测现场膨胀 / 逼近上限。 */
+  byteSize: number;
+}
+
 /** User-wide automatic compaction policy stored by the gateway. */
 export interface SettingsCompactionPolicy {
   readonly auto: boolean;
@@ -196,7 +211,7 @@ export interface SettingsClient {
   putWorkspaceState(
     token: string,
     payload: SettingsWorkspaceStatePayload,
-  ): Promise<SettingsWorkspaceStateResponse>;
+  ): Promise<SettingsWorkspaceStateWriteResponse>;
   getCompactionSettings(
     token: string,
     options?: { signal?: AbortSignal },
@@ -267,6 +282,20 @@ export interface SettingsClient {
   getMcpStatus(
     token: string,
     options?: { includeTools?: boolean; signal?: AbortSignal },
+  ): Promise<unknown>;
+  /**
+   * 工作区级 MCP 默认白名单。
+   *
+   * 语义是**白名单**而不是**配置层**：只决定本工作区下、会话未显式声明绑定时
+   * 默认能看到哪些 server，不改变 server 归属 / 凭据 / 连接池键。
+   */
+  getMcpWorkspaceDefaults(
+    token: string,
+    options?: { workspaceRoot?: string; signal?: AbortSignal },
+  ): Promise<unknown>;
+  putMcpWorkspaceDefaults(
+    token: string,
+    payload: { workspaceRoot: string; serverIds: string[] },
   ): Promise<unknown>;
   // 价格 / 文件 patterns / dev logs / workers / diagnostics
   getModelPrices(token: string, options?: { signal?: AbortSignal }): Promise<unknown>;
@@ -561,7 +590,7 @@ export function createSettingsClient(baseUrl: string): SettingsClient {
     },
 
     async putWorkspaceState(token, payload) {
-      return performSettingsRequest<SettingsWorkspaceStateResponse>({
+      return performSettingsRequest<SettingsWorkspaceStateWriteResponse>({
         actionLabel: '保存工作台状态',
         request: () =>
           fetchWithTimeout(`${baseUrl}/settings/workspace-state`, {
@@ -792,6 +821,32 @@ export function createSettingsClient(baseUrl: string): SettingsClient {
           fetchWithTimeout(`${baseUrl}${path}`, {
             headers: authHeader(token),
             signal: options?.signal,
+          }),
+      });
+    },
+
+    async getMcpWorkspaceDefaults(token, options) {
+      const params = new URLSearchParams();
+      if (options?.workspaceRoot) params.set('workspaceRoot', options.workspaceRoot);
+      const path = withQuery('/settings/mcp-workspace-defaults', params);
+      return performSettingsRequest<unknown>({
+        actionLabel: '读取工作区 MCP 默认配置',
+        request: () =>
+          fetchWithTimeout(`${baseUrl}${path}`, {
+            headers: authHeader(token),
+            signal: options?.signal,
+          }),
+      });
+    },
+
+    async putMcpWorkspaceDefaults(token, payload) {
+      return performSettingsRequest<unknown>({
+        actionLabel: '保存工作区 MCP 默认配置',
+        request: () =>
+          fetchWithTimeout(`${baseUrl}/settings/mcp-workspace-defaults`, {
+            method: 'PUT',
+            headers: jsonAuthHeaders(token),
+            body: JSON.stringify(payload),
           }),
       });
     },

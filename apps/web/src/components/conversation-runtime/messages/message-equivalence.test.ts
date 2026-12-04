@@ -4,7 +4,10 @@
  * 这组判定函数决定"两条消息是不是同一条逻辑消息"，是快照协调与流式合并的
  * 判定基础。核心不变量：
  *
- * - 双方都带 `clientRequestId` 且不一致 → 一定是不同轮次，模糊等价不得合并；
+ * - 双方都带 `clientRequestId` 且**字面不一致** → 一定是不同轮次，模糊等价不得合并；
+ *   方向性放行（`canAdoptSnapshotRound`）**只属于快照对账的调用方**，不得下沉到这里
+ *   （`compareSnapshotMessages` 是对称函数，套用非对称判据会反转语义；
+ *   `areSameAssistantMessageContent` 是折叠判据，放行会让同文的中间轮吞掉终轮）；
  * - 正文一致的配对允许最多 15s 的落库时间漂移；
  * - 助理 trace 的正文本前缀匹配放宽到 4 倍容差（长工具调用可能跨分钟）。
  *
@@ -463,11 +466,46 @@ describe('areSameAssistantMessageContent', () => {
     ).toBe(true);
   });
 
-  it('请求 ID 不同时返回 false', () => {
+  it('不同 base 请求的回答即使正文相同也返回 false', () => {
     expect(
       areSameAssistantMessageContent(
         { id: 'a', role: 'assistant', content: '相同的回答', clientRequestId: 'req:1' },
         { id: 'b', role: 'assistant', content: '相同的回答', clientRequestId: 'req:2' },
+      ),
+    ).toBe(false);
+  });
+
+  /**
+   * 折叠判据必须保守：**正文相同不能证明是同一轮**。
+   *
+   * `snapshot-reconciliation.ts` 的候选准入已经放行「本地 base ↔ 快照中间轮派生」，
+   * 本条函数是它之后的**折叠**步骤 —— 再在这里放行一次，本地终轮（base）与快照里
+   * 的中间轮（`:assistant:1`）只要正文恰好相同就会被当成同一条，**本地终轮被中间轮
+   * 吞掉**（实测：对账后只剩中间轮，终轮内容消失）。
+   */
+  it('本地终轮与同文的快照中间轮不折叠（否则终轮被吞）', () => {
+    expect(
+      areSameAssistantMessageContent(
+        { id: 'a', role: 'assistant', content: '相同的回答', clientRequestId: 'req-A' },
+        { id: 'b', role: 'assistant', content: '相同的回答', clientRequestId: 'req-A:assistant:1' },
+      ),
+    ).toBe(false);
+  });
+
+  it('反方向（本地派生 vs 快照 base）同样返回 false', () => {
+    expect(
+      areSameAssistantMessageContent(
+        { id: 'a', role: 'assistant', content: '相同的回答', clientRequestId: 'req-A:assistant:1' },
+        { id: 'b', role: 'assistant', content: '相同的回答', clientRequestId: 'req-A' },
+      ),
+    ).toBe(false);
+  });
+
+  it('同请求的两个中间轮（派生↔派生）仍返回 false', () => {
+    expect(
+      areSameAssistantMessageContent(
+        { id: 'a', role: 'assistant', content: '相同的回答', clientRequestId: 'req-A:assistant:1' },
+        { id: 'b', role: 'assistant', content: '相同的回答', clientRequestId: 'req-A:assistant:2' },
       ),
     ).toBe(false);
   });

@@ -6,13 +6,14 @@ import type { RecoveredActiveAssistantStream } from '../../../../components/conv
 /**
  * 条目上限：只保留最近用过的几个会话视图。
  *
- * 原先为 10，而 ChatPage 在切会话时**不会 unmount**（同一条路由只换 params），
- * 所以这份缓存会在一次浏览中持续持有 N 个会话的完整消息数组（含工具输出全文）
- * 与流式快照。开 5～10 个会话来回切时会直接压到上限 —— 内存只增不减，切会话也越来越慢。
- * 降到 4 后，超出部分退化为「切回时重新拉取」（本来也是有限窗口的 recovery），
- * 换来的是明确的内存上界。
+ * ChatPage 在切会话时**不会 unmount**（同一条路由只换 params），所以这份缓存会在
+ * 一次浏览中持续持有 N 个会话的完整消息数组（含工具输出全文）与流式快照。
+ * 该值从 10 降到 4，现在再降到 3：缓存命中的收益只是「省掉一次 `/recovery` 往返 +
+ * 一次骨架屏」，而切回本来就要重建整棵渲染树（数百条消息 + 工具卡），因此**多留
+ * 一个会话的边际收益很低，边际成本却是一整份转录**。超出部分退化为「切回时重新
+ * 拉取」（recovery 自己也有 10 轮窗口），换来的是明确的内存上界。
  */
-const MAX_CACHE_SIZE = 4;
+const MAX_CACHE_SIZE = 3;
 
 /**
  * 缓存的消息总条数预算。
@@ -57,6 +58,21 @@ const MAX_CACHED_CONTENT_CHARS = 8_000_000;
  */
 const MAX_CACHED_SINGLE_ENTRY_CONTENT_CHARS = MAX_CACHED_CONTENT_CHARS / 2;
 
+/**
+ * 条目空闲多久后视为失效（惰性淘汰，**不挂定时器**）。
+ *
+ * 上面的三条预算都只约束「同时驻留多少」，管不住「驻留多久」：开着标签页把三个
+ * 中等会话切一遍然后放着不动，这三份转录会一直占着内存直到用户切到别的路由或刷新。
+ * 而缓存的全部价值就是「切走 → 马上切回」这一小段时间——超过几分钟没回来，用户
+ * 再切回来时本来也要重新拉 recovery 才能看到最新内容（缓存命中同样会立刻被
+ * `invalidate` 掉并触发一次全量快照）。
+ *
+ * 判据是**惰性**的：只在 `save` / `restore` 时顺带清理。刻意不挂 `setInterval`——
+ * 这是纯优化缓存，为它引入后台任务既无必要，也会让「切回时是否重新加载」变成
+ * 一个依赖定时器精度的不可预期行为。
+ */
+const MAX_CACHE_IDLE_MS = 5 * 60 * 1000;
+
 export interface SessionViewStreamingSnapshot {
   recoveredStream: RecoveredActiveAssistantStream;
   rightPanelState: ChatRightPanelState;
@@ -81,10 +97,13 @@ export interface SessionViewCacheEntry {
   distanceFromBottom: number;
   timestamp: number;
   /**
-   * 该条目的字符体量（`messages[].content.length` 之和）。
+   * 该条目的字符体量 = `messages[].content.length` 之和 **+** 流式快照的估算体量。
    *
    * 在 `save` 时算一次并存下来，而不是每次预算判定都重算：预算判定在淘汰
    * 循环里每轮都要跑，重算会退化成「淘汰一次遍历全表一遍」。
+   *
+   * **它总是完整估算**：超限（含遍历跑不完）的条目根本不会进缓存，所以这里
+   * 不会出现 `CharEstimate.exhausted` 那种下界值——总预算累加因此不会被低估。
    */
   contentChars: number;
   streamingSnapshot?: SessionViewStreamingSnapshot;
@@ -120,13 +139,116 @@ function exceedsCacheBudget(cache: ReadonlyMap<string, SessionViewCacheEntry>): 
   return false;
 }
 
-/** 估算一组消息的字符体量（`content` 是每条消息的 trace 序列化）。 */
+/**
+ * 估算一组消息的字符体量（`content` 是每条消息的 trace 序列化）。
+ *
+ * 只量 `content`、**不量 `rawContent`**：后者是同一份内容反序列化出来的对象，
+ * 量它等于双算，而 `content` 是「这条消息有多重」最廉价且单调的信号。代价是
+ * 估算值是**下界**（对象自身的开销不在内）——配合单条上限使用已经足够，因为
+ * 它只需要在「小得可以缓存」与「大到不该缓存」之间分开。
+ */
 function estimateContentChars(messages: readonly ChatMessage[]): number {
   let total = 0;
   for (const message of messages) {
     total += message.content.length;
   }
   return total;
+}
+
+interface CharEstimate {
+  /** 累计的字符串长度（`exhausted` 为 true 时只是**下界**）。 */
+  chars: number;
+  /**
+   * 遍历是否因**节点上限**而中止。
+   *
+   * 为 true 时 `chars` 只是下界，调用方**必须按超限处理**：结构复杂度到这个量级
+   * 本身就说明这份快照不该进缓存，而不是「它恰好很轻」。早先的实现直接返回
+   * 偏低值，于是一个「海量短字符串」的超大快照会被当成小条目缓存下来——那正是
+   * 这条判据要防的东西。
+   */
+  exhausted: boolean;
+}
+
+/**
+ * 有界估算一组未知结构的字符体量（累计字符串长度）。
+ *
+ * 遍历用**显式栈**而不是递归：快照里嵌套很深（part → input → 多层参数对象），
+ * 递归会爆栈。也正因为是显式栈，**不需要深度上限**——真正要防的是「遍历工作量
+ * 失控」，而那是节点数的事；加一个深度上限只会让深层结构静默低估。
+ *
+ * 两个退出点：
+ * - `charBudget`：累计已超预算就立即返回。调用方只关心「是否超限」，而大会话
+ *   正是最需要快速判定的场景（实测活跃会话的单条快照可达 17–24 MiB）。
+ *   实测（934 part × 18KB 的快照）：命中预算时只访问 2211 个节点 / **1.16ms**，
+ *   而不带预算的完整遍历要跑完 934 个 part——这条提前退出是主要的性能保障；
+ * - `MAX_NODES`：防「海量短字符串 / 数字」的病态结构把遍历拖长。命中时返回
+ *   `exhausted: true`，**不得**当作真实体量使用（见 `CharEstimate`）。
+ *   取 10 万：真实快照在命中预算前只用到 2～3 千个节点（普通会话 639、
+ *   轻量会话 152），留了 30 倍以上余量；而 30 万元素的数组实测要 27ms，
+ *   这个上限把最坏开销压在 ~14ms。
+ *
+ * `seen` 按对象身份去重，因此同一个 `output` 对象被两处引用时只计一次。
+ */
+function estimateUnknownChars(roots: readonly unknown[], charBudget: number): CharEstimate {
+  const MAX_NODES = 100_000;
+  const seen = new WeakSet<object>();
+  const stack: unknown[] = [...roots];
+  let total = 0;
+  let visited = 0;
+  while (stack.length > 0) {
+    visited += 1;
+    if (visited > MAX_NODES) return { chars: total, exhausted: true };
+    const value = stack.pop();
+    if (typeof value === 'string') {
+      total += value.length;
+      if (total > charBudget) return { chars: total, exhausted: false };
+      continue;
+    }
+    if (value === null || typeof value !== 'object') continue;
+    if (seen.has(value)) continue;
+    seen.add(value);
+    const children: unknown[] = Array.isArray(value)
+      ? value
+      : Object.values(value as Record<string, unknown>);
+    for (const child of children) {
+      stack.push(child);
+    }
+  }
+  return { chars: total, exhausted: false };
+}
+
+/**
+ * 估算流式快照的字符体量。
+ *
+ * 快照里有两大块**不在 `messages` 里**的持有量，此前完全不受单条上限约束：
+ * - `recoveredStream.parts` / `text` / `thinkingBlocks`：正在流式的那一条消息还没落进
+ *   `messages`，这份是它唯一的持有者；
+ * - `rightPanelState.toolCalls[].input` / `output` / `attachments`：工具输出全文与
+ *   `computer_use` 的截图 base64。
+ *
+ * 两者放进**同一次**遍历（共享 `WeakSet`）：`getToolCallCards` 只重建外层卡片对象，
+ * 卡片里的 `output` 与 tool part 的 `output` 是同一个引用，共享引用因此只计一次。
+ * 仍有重复的部分只会让估算偏高，方向是安全的（宁可不缓存，也不撑爆内存）。
+ */
+function estimateStreamingSnapshotChars(
+  snapshot: SessionViewStreamingSnapshot,
+  charBudget: number,
+): CharEstimate {
+  return estimateUnknownChars([snapshot.recoveredStream, snapshot.rightPanelState], charBudget);
+}
+
+/**
+ * 惰性清理空闲超时的条目。
+ *
+ * 只在 `save` / `restore` 时顺带跑一遍（理由见 `MAX_CACHE_IDLE_MS`）：
+ * 不挂定时器，也就不会出现「放着不动的标签页自己跑一个后台任务」。
+ */
+function pruneIdleEntries(cache: Map<string, SessionViewCacheEntry>, now: number): void {
+  for (const [sessionId, entry] of cache) {
+    if (now - entry.timestamp > MAX_CACHE_IDLE_MS) {
+      cache.delete(sessionId);
+    }
+  }
 }
 
 export function useSessionViewCache(): SessionViewCacheReturn {
@@ -142,11 +264,29 @@ export function useSessionViewCache(): SessionViewCacheReturn {
       // Allow saving when there's at least messages OR an in-flight streaming snapshot.
       if (!sessionId || (messages.length === 0 && !streamingSnapshot)) return;
 
-      const contentChars = estimateContentChars(messages);
+      const now = Date.now();
+      pruneIdleEntries(cacheRef.current, now);
+
+      // 单条上限必须把流式快照算进来：一个「消息很小、工具输出巨大」的会话，
+      // 其快照可能比 `messages` 还重，只量 messages 等于对它完全不设防。
+      // 消息本身已超限时不必再估快照（判定已经成立），省掉一次无意义的深走。
+      const messageChars = estimateContentChars(messages);
+      let contentChars = messageChars;
+      // 快照结构复杂到跑不完遍历时**同样不缓存**：那时 `chars` 只是下界，
+      // 拿它做判断会把一个超大快照当成小条目留下。
+      let snapshotExhausted = false;
+      if (streamingSnapshot && messageChars <= MAX_CACHED_SINGLE_ENTRY_CONTENT_CHARS) {
+        const estimate = estimateStreamingSnapshotChars(
+          streamingSnapshot,
+          MAX_CACHED_SINGLE_ENTRY_CONTENT_CHARS - messageChars,
+        );
+        contentChars = messageChars + estimate.chars;
+        snapshotExhausted = estimate.exhausted;
+      }
       // 大会话不缓存：一份就能吃掉整个预算，而切回本来也要重建渲染树。
       // 注意要**先把已有条目清掉**——否则上一次（体量还小时）存进去的旧条目
       // 会留在缓存里继续占着内存，而这个会话已经不该被缓存了。
-      if (contentChars > MAX_CACHED_SINGLE_ENTRY_CONTENT_CHARS) {
+      if (snapshotExhausted || contentChars > MAX_CACHED_SINGLE_ENTRY_CONTENT_CHARS) {
         cacheRef.current.delete(sessionId);
         return;
       }
@@ -161,7 +301,7 @@ export function useSessionViewCache(): SessionViewCacheReturn {
         // 拿不到滚动区时按「在最新处」记录（0），恢复即贴底；按 0 距离而不是
         // 「不记录」是为了让恢复路径永远有一条明确裁决，不依赖缺省值语义。
         distanceFromBottom: scrollRegion ? Math.max(0, scrollHeight - clientHeight - scrollTop) : 0,
-        timestamp: Date.now(),
+        timestamp: now,
         contentChars,
         ...(streamingSnapshot ? { streamingSnapshot } : {}),
       };
@@ -183,7 +323,16 @@ export function useSessionViewCache(): SessionViewCacheReturn {
   );
 
   const restore = useCallback((sessionId: string): SessionViewCacheEntry | null => {
-    return cacheRef.current.get(sessionId) ?? null;
+    const entry = cacheRef.current.get(sessionId);
+    if (!entry) return null;
+    // 空闲超时：切走太久没回来，这份快照的命中价值已经低于它占的内存。
+    // 惰性判定（而不是等下一次 `save` 才清）——否则「放着不动 + 只切回这一个」
+    // 的场景永远不会触发清理。
+    if (Date.now() - entry.timestamp > MAX_CACHE_IDLE_MS) {
+      cacheRef.current.delete(sessionId);
+      return null;
+    }
+    return entry;
   }, []);
 
   const invalidate = useCallback((sessionId: string) => {

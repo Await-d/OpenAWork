@@ -2,6 +2,10 @@
 import { renderHook } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import type { ChatMessage } from '../../../../components/conversation-runtime/messages/support.js';
+import {
+  applyChatRightPanelEvent,
+  createInitialChatRightPanelState,
+} from '../../state/chat-stream-state.js';
 import { useChatRenderData, type ChatRenderDataInput } from './use-chat-render-data.js';
 
 vi.mock('../../../../components/chat/session/ChatPageSections.js', () => ({
@@ -54,6 +58,80 @@ function setup(messages: ChatMessage[], overrides: Partial<ChatRenderDataInput> 
 }
 
 describe('历史 usage 和 entry 精确复用', () => {
+  it('手动压缩完成事件经右侧面板 reducer 后立即更新上下文快照', () => {
+    const event = {
+      type: 'compaction' as const,
+      summary: '压缩完成',
+      trigger: 'manual' as const,
+      phase: 'completed' as const,
+      historyTokenEstimate: { before: 48_000, after: 18_500 },
+      occurredAt: 2_000,
+      runId: 'command:session-1:slash-compact:run-1',
+      eventId: 'session-1:slash-compact:run-1:compaction:completed',
+    };
+    const panel = applyChatRightPanelEvent(createInitialChatRightPanelState(), event);
+    const latestCompleted = panel.compactions.find((item) => item.phase === 'completed');
+    const { result } = setup([], {
+      activeModelOption: { id: 'model', label: 'Model', contextWindow: 100_000 },
+      compactionTokensAfter: latestCompleted?.historyTokenEstimate?.after,
+      compactionOccurredAt: latestCompleted?.occurredAt,
+      visibleReportedStreamUsage: {
+        round: 1,
+        receivedAt: 1_000,
+        totalTokens: 48_000,
+        inputTokens: 42_000,
+        outputTokens: 6_000,
+      },
+    });
+
+    expect(result.current.contextUsageSnapshot).toEqual({
+      estimated: true,
+      maxTokens: 100_000,
+      usedTokens: 18_500,
+    });
+  });
+
+  it('压缩后的实时用量和落库用量都可以低于压缩估算', () => {
+    const { result, initial, rerender } = setup([], {
+      activeModelOption: { id: 'model', label: 'Model', contextWindow: 100_000 },
+      compactionTokensAfter: 18_500,
+      compactionOccurredAt: 2_000,
+    });
+    const usage = { totalTokens: 12_000, inputTokens: 11_000, outputTokens: 1_000 };
+    const snapshot = { estimated: false, maxTokens: 100_000, usedTokens: 12_000 };
+    rerender({
+      ...initial,
+      visibleStreaming: true,
+      visibleReportedStreamUsage: {
+        ...usage,
+        peakTotalTokens: 48_000,
+        round: 2,
+        receivedAt: 3_000,
+      },
+    });
+    expect(result.current.contextUsageSnapshot).toEqual(snapshot);
+
+    rerender({
+      ...initial,
+      visibleReportedStreamUsage: {
+        totalTokens: 48_000,
+        peakTotalTokens: 48_000,
+        inputTokens: 42_000,
+        outputTokens: 6_000,
+        round: 1,
+        receivedAt: 1_000,
+      },
+      messages: [
+        {
+          ...assistant,
+          createdAt: 3_000,
+          providerUsage: { ...usage, totalTokens: 12_000 },
+        },
+      ],
+    });
+    expect(result.current.contextUsageSnapshot).toEqual(snapshot);
+  });
+
   it('追加消息复用已有 usage/entry/前缀组，且不调用已有 actions 工厂', () => {
     const { result, rerender, initial } = setup([user, assistant]);
     const before = result.current;

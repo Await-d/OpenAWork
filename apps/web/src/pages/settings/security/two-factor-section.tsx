@@ -156,12 +156,24 @@ export function TwoFactorSection() {
         pendingPassword,
         pendingCode.length > 0 ? pendingCode : undefined,
       ).then(
-        () => {
+        (result) => {
           setBusy(false);
           setPendingAction(null);
           setPendingPassword('');
           setPendingCode('');
-          setNotice('两步验证已关闭。');
+          // 服务端关闭 2FA 时会**连带**把「远程访问强制绑定」置 0（否则用户刚关掉
+          // 验证器，下一次远程登录立刻又被要求重新绑定，远程设备上根本走不完）。
+          // 这里把两件事一起说清楚，避免用户以为还得再去关下面那个开关。
+          setStatus((prev) =>
+            prev === null
+              ? prev
+              : { ...prev, enabled: false, requireForRemote: result.requireForRemote },
+          );
+          setNotice(
+            result.requireForRemote
+              ? '两步验证已关闭。'
+              : '两步验证已关闭；「远程访问强制绑定」也已一并关闭，远程登录不会再被要求重新绑定。',
+          );
           refreshStatus();
         },
         (err: unknown) => {

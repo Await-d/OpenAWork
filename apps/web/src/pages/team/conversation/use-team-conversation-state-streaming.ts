@@ -74,6 +74,14 @@ export interface UseTeamConversationStreamingOptions {
   streamingRef: React.MutableRefObject<boolean>;
   stoppingStreamRef: React.MutableRefObject<boolean>;
   currentAssistantStreamMessageIdRef: React.MutableRefObject<string | null>;
+  /**
+   * 已提交消息的读取器（读 ref，不是渲染期闭包）。
+   *
+   * 流层用它做两件事：① `tool_result` 判断该 `toolCallId` 是否已随某轮提交
+   * （避免续跑时插占位段）；② attach 时反推「已提交到第几轮」，抑制重放。
+   * 未提供时两条能力都退回既有行为（不抑制、插占位）。
+   */
+  getMessages?: () => ChatMessage[];
   reload: () => Promise<void>;
 }
 
@@ -160,6 +168,7 @@ export function useTeamConversationStreaming(
     childSessions,
     setChildSessions,
     setMessages,
+    getMessages,
     setSessionStateStatus,
     setPendingPermissions,
     setPendingQuestions,
@@ -292,10 +301,10 @@ export function useTeamConversationStreaming(
     {
       sessionId,
       requestStartedAt,
-      // 本 hook 只收到 `setMessages`、没有 messages 快照，因此暂不提供 `getMessages`：
-      // 未提供时流层退回「插占位 + 等 tool_call_delta 补齐」的既有行为（无回归）。
-      // chat 侧已接线；待本层能读到 messages 后补齐，否则 team 会话续跑仍会出现
-      // 与历史条目并存的占位段。
+      // 已接线：`use-team-conversation-state` 把 messages 的 ref 读取器传进来。
+      // 流层用它做两件事：① `tool_result` 判断该 `toolCallId` 是否已随某轮提交
+      // （避免续跑时插占位段）；② attach 时反推「已提交到第几轮」，抑制重放。
+      getMessages,
       onChatOnlyEvent: (event) => onChatOnlyEventRef.current?.(event),
       onStreamDone: () => {
         // Mirror finalized assistant message back through reload so the
@@ -528,7 +537,13 @@ export function useTeamConversationStreaming(
     writeRefCurrent(requestProviderIdRef, activeProviderId || undefined);
     writeRefCurrent(requestModelLabelRef, activeModelId || undefined);
     writeRefCurrent(requestAgentIdRef, effectiveAgentId || undefined);
-    stream.resetRoundAccumulators();
+    // attach 重放的是**同一个 run** 的事件，`eventId`（`${runId}:evt:${seq}`）与
+    // 之前完全相同 —— 必须保留幂等闸记录，否则重放的每个 chunk 都会被当成全新
+    // 内容再累加一遍，同一条气泡里的正文成倍变长。
+    //
+    // 其余调用点（startStream / onDone / onError）保持默认清空：那是真正的下一
+    // 回合，`runId` 已换，留着旧集合只会白白占内存。
+    stream.resetRoundAccumulators({ preserveDeliveredEventIds: true });
     setStreaming(true);
     writeRefCurrent(streamingRef, true);
     setActiveStreamStartedAt(Date.now());

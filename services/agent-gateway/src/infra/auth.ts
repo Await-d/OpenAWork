@@ -656,6 +656,13 @@ async function authPlugin(app: FastifyInstance): Promise<void> {
    * 本机请求只验密码是刻意保留的逃生口：它与 `/auth/desktop-default` 的
    * 「本机进程已认证」语义一致，也是用户同时丢失验证器与恢复码时唯一的自助出路
    * （物理接触本机本来就是最高权限，不该被一个自己忘了的验证器锁死）。
+   *
+   * **关闭是连带的**：成功后同时把 `require_totp_for_remote` 置 0。两个开关
+   * （`totp_enabled` / `require_totp_for_remote`）看起来是一件事，实际是两条独立
+   * 策略；只关前者会让「关闭两步验证」在远程访问下变成一句空话——下一次登录立刻
+   * 被判成 `enforce-setup`、被要求重新绑定，而用户此刻往往正因为验证器丢了才来关，
+   * 在远程设备上再也走不完绑定流程，只能改库自救。响应里回传 `requireForRemote:false`
+   * 供设置页把「远程强制绑定也已一并关闭」说清楚。
    */
   app.post(
     '/auth/2fa/disable',
@@ -713,11 +720,24 @@ async function authPlugin(app: FastifyInstance): Promise<void> {
       }
 
       disableTotp(user.id);
+      // 联动关闭「远程访问强制绑定」。
+      //
+      // 这是**两个独立策略**：`totp_enabled` 决定「登录要不要动态码」，
+      // `require_totp_for_remote` 决定「未绑定 + 远程访问要不要先绑定」。只关前者
+      // 会留下一个自相矛盾的状态：用户刚关掉两步验证，下一条远程登录立刻被判成
+      // `enforce-setup`、被要求重新绑定——现场表现就是「关了也提示、不关也提示，
+      // 怎么都进不去」，而用户此刻往往正是因为验证器丢了才来关（远程设备上尤其
+      // 无解：关掉之后再也拿不到验证码，也就再也没法完成强制绑定）。
+      //
+      // 关闭两步验证的语义就是「不再用第二因子」，策略必须跟着退场；想保留
+      // 「远程必须 2FA」的用户可以在设置页重新打开，那时会走强制绑定流程，语义
+      // 自洽。本机访问不受影响——它本来就不看这条策略。
+      setRemoteRequirement(user.id, false);
       // 在途的挑战令牌必须一起作废：否则一条在关闭前签发的 `totp` 令牌还能
       // 换出正式登录态，而账号此刻已经没有第二因子了。
       revokeLoginChallengesForUser(user.id);
       loginRateLimiter.recordSuccess(rateLimitKey);
-      return reply.send({ ok: true });
+      return reply.send({ ok: true, requireForRemote: false });
     },
   );
 

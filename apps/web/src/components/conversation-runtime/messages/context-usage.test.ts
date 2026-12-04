@@ -24,6 +24,37 @@ describe('resolveEffectiveContextWindow', () => {
 });
 
 describe('buildChatContextUsageSnapshot', () => {
+  it('压缩完成事件的压后估算可立即覆盖旧历史快照和压缩前 usage', () => {
+    expect(
+      buildChatContextUsageSnapshot({
+        contextWindow: 100_000,
+        historicalTokens: 2_400,
+        compactionTokensAfter: 18_500,
+        reportedTotalTokens: 48_000,
+        preferHistoricalEstimate: true,
+      }),
+    ).toEqual({
+      estimated: true,
+      maxTokens: 100_000,
+      usedTokens: 18_500,
+    });
+  });
+
+  it('压缩后新消息估算高于压后基线时不让仪表回退', () => {
+    expect(
+      buildChatContextUsageSnapshot({
+        contextWindow: 100_000,
+        historicalTokens: 22_000,
+        compactionTokensAfter: 18_500,
+        preferHistoricalEstimate: true,
+      }),
+    ).toEqual({
+      estimated: true,
+      maxTokens: 100_000,
+      usedTokens: 22_000,
+    });
+  });
+
   it('压缩完成后可强制使用有效历史估算，避免沿用压缩前 usage', () => {
     expect(
       buildChatContextUsageSnapshot({
@@ -36,6 +67,21 @@ describe('buildChatContextUsageSnapshot', () => {
       estimated: true,
       maxTokens: 100_000,
       usedTokens: 2_400,
+    });
+  });
+
+  it('压缩后的新 provider usage 即使低于历史估算也立即生效', () => {
+    expect(
+      buildChatContextUsageSnapshot({
+        contextWindow: 100_000,
+        historicalTokens: 48_000,
+        reportedTotalTokens: 12_000,
+        preferReportedUsage: true,
+      }),
+    ).toEqual({
+      estimated: false,
+      maxTokens: 100_000,
+      usedTokens: 12_000,
     });
   });
 

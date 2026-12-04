@@ -30,8 +30,8 @@ import {
 type UseChatSessionRuntimeViewDeps = {
   readonly activeStreamRoundStartedAt: number | null;
   readonly activeStreamStartedAt: number | null;
-  readonly attachRetryScheduledSessionId: string | null;
-  readonly client: GatewayClient;
+  readonly attachRetryReconnectingSessionId: string | null;
+  readonly client: Pick<GatewayClient, 'getActiveStreamSessionId'>;
   readonly currentAssistantStreamMessageIdRef: MutableRefObject<string | null>;
   readonly currentSessionId: string | null;
   readonly inlinePermissionPendingDecision: { readonly requestId: string } | null;
@@ -65,7 +65,7 @@ export function useChatSessionRuntimeView(deps: UseChatSessionRuntimeViewDeps) {
   const {
     activeStreamRoundStartedAt,
     activeStreamStartedAt,
-    attachRetryScheduledSessionId,
+    attachRetryReconnectingSessionId,
     client,
     currentAssistantStreamMessageIdRef,
     currentSessionId,
@@ -169,11 +169,9 @@ export function useChatSessionRuntimeView(deps: UseChatSessionRuntimeViewDeps) {
     sessionStateStatus,
   ]);
 
-  // 有 attach 重试待触发且归属当前会话 = 客户端正在重新接入；用于状态条显示「恢复中」。
+  // 静默等待也会排期，但只有当前会话的真实重连才显示「恢复中」。
   const sessionReconnecting =
-    currentSessionId !== null &&
-    attachRetryScheduledSessionId !== null &&
-    attachRetryScheduledSessionId === currentSessionId;
+    currentSessionId !== null && attachRetryReconnectingSessionId === currentSessionId;
   const activeGatewayStreamSessionId = client.getActiveStreamSessionId();
   const isCurrentSessionRunning = sessionStateStatus === 'running';
   const canStopCurrentSessionStream = Boolean(

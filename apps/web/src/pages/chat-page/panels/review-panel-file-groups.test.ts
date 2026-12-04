@@ -72,6 +72,26 @@ describe('groupReviewPanelFiles 按文件合并', () => {
     expect(groups[0]?.reviewableEntries.map((entry) => entry.requestId)).toEqual(['req:1']);
   });
 
+  it('聚合组内所有已知记录来源，不把来源误称为 diff 块归属', () => {
+    const groups = groupReviewPanelFiles([
+      makeReviewPanelDiffEntry('src/a.ts', {
+        sourceKind: 'workspace_reconcile',
+        requestId: 'req:2',
+      }),
+      makeReviewPanelDiffEntry('src/a.ts', {
+        sourceKind: 'structured_tool_diff',
+        requestId: 'req:1',
+      }),
+      makeReviewPanelDiffEntry('src/a.ts', { sourceKind: 'manual_revert', requestId: 'revert:1' }),
+    ]);
+
+    expect(groups[0]?.sourceKinds).toEqual([
+      'manual_revert',
+      'structured_tool_diff',
+      'workspace_reconcile',
+    ]);
+  });
+
   it('保证等级取组内最弱，不沿用最新一条', () => {
     const groups = groupReviewPanelFiles([
       // 最新一条是强保证，最早那条是弱保证——文件里仍有弱保证的变更。

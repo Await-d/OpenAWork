@@ -11,7 +11,7 @@ export interface ScheduleStreamAttachRetryInput {
    */
   progressLabel?: string;
   /**
-   * 静默重试：不展示任何进度横幅。
+   * 静默重试：不展示自动重连进度或会话恢复提示。
    *
    * 用于「服务端暂时没有新事件可推」的场景（工具执行 / 长思考）。此时连接本身是
    * 健康的，只是没有数据可收——而 `retryProgress` 是渲染在**错误条**里的（warning
@@ -29,16 +29,22 @@ export const MAX_ATTACH_RETRY_DEFERS = 10;
 
 const MAX_ATTACH_RETRY_DELAY_MS = 30_000;
 
+type PendingAttachRetry =
+  | { kind: 'silent_wait'; sessionId: string }
+  | { kind: 'reconnect'; sessionId: string; progressLabel: string };
+
 export interface StreamAttachRetryReturn {
   /** 重试次数耗尽后为 true；cancelAttachRetry 会重置。 */
   attachRetryExhausted: boolean;
   attachRetryNonce: number;
   /**
-   * Non-null while a scheduled attach retry is pending. Surfaced in the
+   * Non-null while a visible reconnect is pending. Surfaced in the
    * stream-error bar so users can see exponential-backoff reconnects
    * instead of a silent freeze.
    */
   attachRetryProgress: string | null;
+  /** 需要显示恢复提示的会话 id；正常静默等待不计。 */
+  attachRetryReconnectingSessionId: string | null;
   /** 待触发的重试所属会话 id；无待触发重试时为 null。 */
   attachRetryScheduledSessionId: string | null;
   cancelAttachRetry: () => void;
@@ -66,24 +72,20 @@ export function useStreamAttachRetry(): StreamAttachRetryReturn {
   const deferCountRef = useRef(0);
   const [attachRetryExhausted, setAttachRetryExhausted] = useState(false);
   const [attachRetryNonce, setAttachRetryNonce] = useState(0);
-  const [attachRetryProgress, setAttachRetryProgress] = useState<string | null>(null);
-  const [attachRetryScheduledSessionId, setAttachRetryScheduledSessionId] = useState<string | null>(
-    null,
-  );
+  const [pendingRetry, setPendingRetry] = useState<PendingAttachRetry | null>(null);
 
   const clearPendingRetry = useCallback(() => {
     if (timeoutRef.current !== null) {
       window.clearTimeout(timeoutRef.current);
       timeoutRef.current = null;
     }
-    setAttachRetryProgress(null);
   }, []);
 
   const cancelAttachRetry = useCallback(() => {
     clearPendingRetry();
     retryAttemptRef.current = 0;
     deferCountRef.current = 0;
-    setAttachRetryScheduledSessionId(null);
+    setPendingRetry(null);
     setAttachRetryExhausted(false);
   }, [clearPendingRetry]);
 
@@ -99,7 +101,7 @@ export function useStreamAttachRetry(): StreamAttachRetryReturn {
       // 耗尽与退避都只针对**非静默**重试，也就是真正的传输中断。
       if (!input.silent) {
         if (retryAttemptRef.current >= MAX_ATTACH_RETRY_ATTEMPTS) {
-          setAttachRetryScheduledSessionId(null);
+          setPendingRetry(null);
           setAttachRetryExhausted(true);
           return;
         }
@@ -135,16 +137,20 @@ export function useStreamAttachRetry(): StreamAttachRetryReturn {
             armTimer();
             return;
           }
-          setAttachRetryProgress(null);
-          setAttachRetryScheduledSessionId(null);
+          setPendingRetry(null);
           setAttachRetryNonce((current) => current + 1);
         }, delayMs);
       };
 
-      setAttachRetryScheduledSessionId(input.sessionId);
-      if (!input.silent) {
-        setAttachRetryProgress(input.progressLabel ?? defaultProgressLabel(delayMs));
-      }
+      setPendingRetry(
+        input.silent
+          ? { kind: 'silent_wait', sessionId: input.sessionId }
+          : {
+              kind: 'reconnect',
+              sessionId: input.sessionId,
+              progressLabel: input.progressLabel ?? defaultProgressLabel(delayMs),
+            },
+      );
       armTimer();
     },
     [cancelAttachRetry, clearPendingRetry],
@@ -156,11 +162,13 @@ export function useStreamAttachRetry(): StreamAttachRetryReturn {
     };
   }, [cancelAttachRetry]);
 
+  const reconnect = pendingRetry?.kind === 'reconnect' ? pendingRetry : null;
   return {
     attachRetryExhausted,
     attachRetryNonce,
-    attachRetryProgress,
-    attachRetryScheduledSessionId,
+    attachRetryProgress: reconnect?.progressLabel ?? null,
+    attachRetryReconnectingSessionId: reconnect?.sessionId ?? null,
+    attachRetryScheduledSessionId: pendingRetry?.sessionId ?? null,
     cancelAttachRetry,
     scheduleAttachRetry,
   };

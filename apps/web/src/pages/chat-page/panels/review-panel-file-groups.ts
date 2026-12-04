@@ -13,6 +13,8 @@ import { formatGuaranteeLevel, isReviewPanelManualRevert } from './review-panel-
 export interface ReviewPanelFileGroup {
   /** 真实修改次数（不含回滚记录）；用于卡片上的「N 次修改」。 */
   readonly editCount: number;
+  /** 组内出现的记录来源；仅描述记录来源，不表示最终 diff 块的归属。 */
+  readonly sourceKinds: readonly NonNullable<SessionFileDiffEntry['sourceKind']>[];
   /** 该文件的全部记录，按时间升序（最早在前）。 */
   readonly entries: readonly SessionFileDiffEntry[];
   /** 合并键：文件路径。 */
@@ -66,9 +68,14 @@ function buildReviewPanelFileGroup(
   const summary = summarizeSnapshotDiff(before, after);
   const reviewableEntries = chronological.filter(isReviewPanelReviewableEntry);
 
+  const sourceKinds = [
+    ...new Set(chronological.flatMap((entry) => (entry.sourceKind ? [entry.sourceKind] : []))),
+  ].sort();
+
   return {
     editCount: chronological.filter((entry) => !isReviewPanelManualRevert(entry)).length,
     entries: chronological,
+    sourceKinds,
     file,
     merged: {
       ...(latest ?? earliest ?? {}),

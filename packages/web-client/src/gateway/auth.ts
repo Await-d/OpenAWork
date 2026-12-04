@@ -472,6 +472,11 @@ export async function enableTwoFactor(
  * 服务端要求密码；已启用且**非本机**访问时还要求第二因子（动态码或恢复码）。
  * 是否本机由服务端判定（它才看得到真实来源地址），前端只需在拿不到结果时
  * 按返回文案引导用户补一个验证码即可。
+ *
+ * **返回值里的 `requireForRemote` 恒为 `false`**：服务端在关闭两步验证时会把
+ * 「远程访问强制绑定」一并关掉（否则用户刚关掉验证器，下一次远程登录立刻又被
+ * 要求重新绑定，形成死锁）。调用方据此把这件事告诉用户，而不是让用户以为
+ * 还需要再去关一个开关。
  */
 export async function disableTwoFactor(
   gatewayUrl: string,
@@ -479,8 +484,8 @@ export async function disableTwoFactor(
   password: string,
   code?: string,
   timeoutMs?: number,
-): Promise<void> {
-  await requestAuthJson<{ ok: boolean }>({
+): Promise<{ requireForRemote: boolean }> {
+  const result = await requestAuthJson<{ ok: boolean; requireForRemote: boolean }>({
     actionLabel: '关闭两步验证',
     url: `${gatewayUrl}/auth/2fa/disable`,
     method: 'POST',
@@ -491,6 +496,7 @@ export async function disableTwoFactor(
     },
     timeoutMs,
   });
+  return { requireForRemote: result.requireForRemote === true };
 }
 
 /** 重新生成恢复码（旧的立即作废）。需要密码。 */

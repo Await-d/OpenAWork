@@ -19,6 +19,7 @@ import { AccountNameSection } from './account-name-section.js';
 import { AccountPasswordSection } from './account-password-section.js';
 import { TwoFactorSection } from './two-factor-section.js';
 import { NotificationPreferencePanel } from './notification-preference-panel.js';
+import { HooksTrustSection } from './hooks-trust-section.js';
 import { useTelemetry } from '../../../hooks/use-telemetry.js';
 
 interface SecurityTabContentProps {
@@ -54,6 +55,7 @@ export function SecurityTabContent({
       <AccountPasswordSection />
       <TwoFactorSection />
       <NotificationPreferencePanel />
+      <HooksTrustSection />
       <section style={SS}>
         <h3 style={ST}>权限规则</h3>
         <div style={UV}>

@@ -29,9 +29,13 @@ import {
 import {
   listEffectiveWorkspacePermissionRules,
   loadWorkspacePermissionConfig,
+  WORKSPACE_PERMISSION_FILE,
   writeWorkspacePermissionConfig,
   PERMISSION_CATEGORIES,
 } from '@openAwork/agent-core';
+import { recordPolicyFileFingerprintByName } from '../workspace/policy-file-fingerprint.js';
+import { markPolicyTamperNotificationsActed } from '../session/notification-store.js';
+import { logGatewayWarn } from '../infra/gateway-logger.js';
 import { z } from 'zod';
 import { checkLatestReleaseVersion } from '../app/release-version-check.js';
 import { loadAppVersion } from '../app/app-version.js';
@@ -158,6 +162,26 @@ export async function registerSettingsAdminRoutes(app: FastifyInstance): Promise
       // to keep is round-tripped through `parsed.rules`.
       const next = { ...config, rules: parsed.rules, permanentGrants: [] };
       writeWorkspacePermissionConfig(workspaceRoot, next);
+      // 设置页保存是**唯一**能推进策略文件指纹基线的路径，因此也是「解除 L2 降级」的
+      // 唯一入口：`loadGuardedWorkspacePermissionRules` 检测到 `agent-tamper` 时不会
+      // 自己刷新基线（刷新等于把被篡改的内容收编为可信），必须由用户显式确认。
+      // 两件事必须成对：推进基线（规则恢复生效）+ 收口那条提醒（红点消失）。
+      //
+      // **必须 best-effort**：规则已经写进文件了，那是本次请求的主操作。这两步都是
+      // 后续补偿，任何一处失败都不该让用户看到「保存失败」——他会重试，而重试仍然
+      // 会先写文件再在同一个地方失败，形成死循环。
+      // 失败后果都可接受：基线没推进 → 下次检测判成 `user-edit`（audit 里没有 agent
+      // 写调用），同样不降级；通知没收口 → 24h TTL 兜底。
+      try {
+        recordPolicyFileFingerprintByName(workspaceRoot, WORKSPACE_PERMISSION_FILE);
+        markPolicyTamperNotificationsActed({ userId: user.sub, workspaceRoot });
+      } catch (error) {
+        logGatewayWarn(
+          `[settings-admin-routes] 保存规则后推进策略文件基线失败（workspace=${workspaceRoot}）：${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      }
       // Revoke any durable user-scoped grant the user removed in this panel.
       // 只回收**本工作区**的授权：拿一个工作区的 rules 去删全局 grant，会让用户在
       // 别的工作区里「明明批准过却又要重新点一遍」。历史行（workspace_root=''）不动。

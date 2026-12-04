@@ -703,6 +703,64 @@ describe('summarizeIssues 性质拆分', () => {
     expect(summary.breakdown.other).toBe(1);
   });
 
+  it('路径不存在 / 文件不存在归入工具守卫（模型把路径写错了）', () => {
+    // 2026-12-04 排障包现场：模型把 `packages/agent-core/src/settings` 写成
+    // `services/agent-gateway/src/settings`，grep 报「路径不存在：…」并列出父目录
+    // 的真实条目。这是参数错误，不是产品缺陷——不收的话它就是那份包里唯一一条
+    // 「需人工判断」。
+    const summary = summarizeIssues({
+      diagnostics: [
+        {
+          filePath: 'grep',
+          message: [
+            '路径不存在：/repo/services/agent-gateway/src/settings',
+            '同目录（/repo/services/agent-gateway/src）下有：',
+            'dir agent',
+            '请按上面的实际条目改正 path，或用 glob / list 定位目标。',
+          ].join('\n'),
+          severity: 'error',
+          requestId: 'call_grep_missing_dir',
+        },
+        {
+          filePath: 'read',
+          message: [
+            '文件不存在：/repo/a.ts',
+            '（其上级目录也不存在或不可读。）',
+            '请先用 glob 或 grep 确认实际路径，再调用 read。',
+          ].join('\n'),
+          severity: 'error',
+          requestId: 'call_read_missing_file',
+        },
+      ],
+      errorLogs: [],
+      workers: [],
+    });
+
+    expect(summary.breakdown.toolGuard).toBe(2);
+    expect(summary.breakdown.other).toBe(0);
+  });
+
+  it('workspace 业务拒绝「目标路径不存在。」不被误归入工具守卫', () => {
+    // 那是批量删除路由的 404 语义业务拒绝（`routes/workspace.ts` 的
+    // `pathDoesNotExist`），与「模型把工具参数 path 写错」不是同一类事实。
+    // 前缀必须收窄，否则真接线问题会被藏进「可忽略」。
+    const summary = summarizeIssues({
+      diagnostics: [
+        {
+          filePath: 'workspace_delete',
+          message: '目标路径不存在。',
+          severity: 'error',
+          requestId: 'req-delete-missing',
+        },
+      ],
+      errorLogs: [],
+      workers: [],
+    });
+
+    expect(summary.breakdown.toolGuard).toBe(0);
+    expect(summary.breakdown.other).toBe(1);
+  });
+
   it('多行命令拒绝归入工具守卫拒绝（与 sudo 同口径）', () => {
     const summary = summarizeIssues({
       diagnostics: [
@@ -772,6 +830,70 @@ describe('summarizeIssues 性质拆分', () => {
 
     expect(summary.breakdown.toolGuard).toBe(4);
     expect(summary.breakdown.other).toBe(0);
+  });
+
+  it('run_code 自身的超时归入网络 / 超时，不再算需人工判断', () => {
+    // 2026-12-04 排障包现场：`run_code` 预算耗尽落进「需人工判断」，而同一份包里
+    // `sleep 120` 的 bash 超时已按顶层 `kind: 'timeout'` 正确归入 transport。
+    // `run_code` 的超时写在 `output.failure.kind`，顶层没有 `kind` —— 必须补读这一层。
+    const summary = summarizeIssues({
+      diagnostics: [
+        {
+          filePath: 'run_code',
+          message: 'Tool error: run_code',
+          severity: 'error',
+          requestId: 'call_timeout',
+          toolName: 'run_code',
+          output: {
+            ok: false,
+            result: { error: 'Error: run_code 执行超过 119999ms 预算，已中止' },
+            calls: [{ tool: 'bash', status: 'aborted', isError: true }],
+            failure: { kind: 'timeout', message: 'Error: run_code 执行超过 119999ms 预算，已中止' },
+          },
+        },
+        {
+          // 对照组：bash 自身的超时走顶层 `kind`。两条必须落在同一类别，
+          // 否则「同类事实不同归类」会让概览的拆分失去意义。
+          filePath: 'bash',
+          message: 'Tool error: bash',
+          severity: 'error',
+          requestId: 'call_bash_timeout',
+          toolName: 'bash',
+          output: { kind: 'timeout', exitCode: 124 },
+        },
+      ],
+      errorLogs: [],
+      workers: [],
+    });
+
+    expect(summary.breakdown.transport).toBe(2);
+    expect(summary.breakdown.other).toBe(0);
+  });
+
+  it('run_code 的 failure.kind=exception 不误判成超时', () => {
+    // 反向守卫：`failure` 这一层只在 kind 逐字等于 'timeout' 时才归 transport。
+    // 子调用抛异常的 run_code 仍要留在「需人工判断」——那才是真需要读的错误。
+    const summary = summarizeIssues({
+      diagnostics: [
+        {
+          filePath: 'run_code',
+          message: 'Tool error: run_code',
+          severity: 'error',
+          requestId: 'call_exception',
+          toolName: 'run_code',
+          output: {
+            ok: false,
+            calls: [{ tool: 'bash', status: 'error', isError: true }],
+            failure: { kind: 'exception', message: 'Error: 工具 bash 返回错误：boom' },
+          },
+        },
+      ],
+      errorLogs: [],
+      workers: [],
+    });
+
+    expect(summary.breakdown.transport).toBe(0);
+    expect(summary.breakdown.other).toBe(1);
   });
 
   it('不含 run_code 信封的守卫文案仍留在需人工判断（不得放宽成包含匹配）', () => {
@@ -904,5 +1026,130 @@ describe('诊断明细的性质标注', () => {
     // 概览说「客户端主动断开：1 项」，明细里必须能对上号——否则读者只能回头数。
     expect(markdown).toContain('  - 客户端主动断开：1 项');
     expect(markdown).toContain('- 性质：客户端主动断开（切会话 / 取消轮询 / 等待超时）');
+  });
+});
+
+/**
+ * 2026-12-03 的排障包里 25 项有 20 项落在「需人工判断」，逐条核对后**全部**是
+ * 模型把工具参数写错：正则未转义（9 条）、参数校验失败（5 条）、猜错路径（2 条）、
+ * 假设 git 文件已提交（2 条）、沙箱里用宿主全局（1 条）、环境缺 CLI（1 条）。
+ * 没有一项是产品缺陷。
+ *
+ * 前两类是「参数不合工具契约」，必须能自动归类——否则每次导出的排障包都会显得
+ * 「问题很多」，真缺陷被淹掉。
+ */
+describe('模型参数错误的归类', () => {
+  it.each([
+    ['Validation failed for tool "grep": pattern: Expected string, received object'],
+    ['Validation failed for tool "read": limit: Number must be less than or equal to 2000'],
+    ['Invalid regular expression: missing )'],
+    ['正则编译失败：Invalid regular expression: missing )。pattern 是正则不是字面量：…'],
+  ])('直接调用时的参数错误归入 tool-guard：%s', (message) => {
+    const summary = summarizeIssues({
+      diagnostics: [
+        { filePath: 'grep', message, severity: 'error', requestId: 'call-1', toolName: 'grep' },
+      ],
+      errorLogs: [],
+      workers: [],
+    });
+
+    expect(summary.breakdown.toolGuard).toBe(1);
+    expect(summary.breakdown.other).toBe(0);
+    expect(summary.total).toBe(1);
+  });
+
+  it('经 run_code 转述的同类错误同样归入 tool-guard（两层信封都要剥）', () => {
+    const summary = summarizeIssues({
+      diagnostics: [
+        {
+          filePath: 'run_code',
+          message:
+            'Error: 工具 grep 返回错误：Validation failed for tool "grep": pattern: Expected string',
+          severity: 'error',
+          requestId: 'call-code',
+          toolName: 'run_code',
+        },
+      ],
+      errorLogs: [],
+      workers: [],
+    });
+
+    expect(summary.breakdown.toolGuard).toBe(1);
+    expect(summary.breakdown.other).toBe(0);
+  });
+});
+
+/**
+ * `batch` 与 `run_code` 的子调用失败都会各留一条诊断：子调用（真实错误）与父调用
+ * （转述同一句话）。`batch` 早有 `hasRecordedBatchFailures` 去重，`run_code` 的
+ * `calls[]` 结构同构却没有对应逻辑——2026-12-03 的排障包里 5 组这样的重复把
+ * 「需人工判断」从 15 顶到 20。
+ */
+describe('run_code 包装层去重', () => {
+  /** 真实形态（`tools/sandbox/handlers/code.ts`）：失败时 `failure.kind = 'exception'`。 */
+  function runCodeOutput(overrides: Record<string, unknown> = {}) {
+    return {
+      ok: false,
+      calls: [{ tool: 'grep', status: 'error', isError: true }],
+      totalCalls: 1,
+      callsTruncated: 0,
+      failure: { kind: 'exception', message: 'Error: 工具 grep 返回错误：…' },
+      ...overrides,
+    };
+  }
+
+  const parentDiagnostic = (output: unknown) => ({
+    filePath: 'run_code',
+    message: 'Error: 工具 grep 返回错误：Invalid regular expression: missing )',
+    severity: 'error' as const,
+    requestId: 'call-code',
+    toolName: 'run_code',
+    output,
+  });
+  const childDiagnostic = {
+    filePath: 'grep',
+    message: 'Invalid regular expression: missing )',
+    severity: 'error' as const,
+    requestId: 'call-code:code:0',
+    toolName: 'grep',
+  };
+
+  it('子调用失败已有独立记录时，run_code 父错误不再单独计数', () => {
+    const summary = summarizeIssues({
+      diagnostics: [parentDiagnostic(runCodeOutput()), childDiagnostic],
+      errorLogs: [],
+      workers: [],
+    });
+
+    // 一次模型错误只算一项（子调用那条），父记录是转述。
+    expect(summary.total).toBe(1);
+    expect(summary.breakdown.toolGuard).toBe(1);
+  });
+
+  it('子调用没被单独记录时保留父错误（父记录是唯一线索）', () => {
+    const summary = summarizeIssues({
+      diagnostics: [parentDiagnostic(runCodeOutput())],
+      errorLogs: [],
+      workers: [],
+    });
+
+    expect(summary.total).toBe(1);
+  });
+
+  it.each<[string, Record<string, unknown>]>([
+    ['子调用账本被截断', { callsTruncated: 1 }],
+    ['totalCalls 与 calls 长度不符', { totalCalls: 2 }],
+    ['失败是 run_code 自身的（非 exception）', { failure: { kind: 'timeout', message: '…' } }],
+    ['缺少 calls 账本', { calls: undefined }],
+    ['没有失败子项', { calls: [{ tool: 'read', status: 'completed', isError: false }] }],
+  ])('保留 run_code 父错误：%s', (_case, overrides) => {
+    const summary = summarizeIssues({
+      diagnostics: [parentDiagnostic(runCodeOutput(overrides)), childDiagnostic],
+      errorLogs: [],
+      workers: [],
+    });
+
+    // 父记录未被剔除：两条都在。
+    expect(summary.total).toBe(2);
   });
 });

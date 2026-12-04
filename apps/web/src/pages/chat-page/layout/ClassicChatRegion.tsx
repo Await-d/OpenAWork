@@ -11,6 +11,8 @@
  */
 
 import type { ReactElement } from 'react';
+import { useClassicSidebarPresentation } from '../../../components/layout/app-sidebar/use-classic-sidebar-presentation.js';
+import { useUIStateStore } from '../../../stores/ui/uiState.js';
 import { ChatTopBar } from '../../../components/chat/session/ChatTopBar.js';
 import { SessionTerminalsChip } from '../../../components/chat/terminal/SessionTerminalsChip.js';
 import { QuickTerminalToggle } from '../../../components/chat/terminal/QuickTerminalToggle.js';
@@ -29,6 +31,20 @@ export interface ClassicChatRegionProps {
 }
 
 export function ClassicChatRegion({ model }: ClassicChatRegionProps): ReactElement {
+  /**
+   * 窄视口（≤1179）下侧栏是浮层抽屉、默认收起，顶栏必须有一个可见入口 ——
+   * 否则用户只能看到 56px 的图标 rail，找不到会话列表（现场反馈：
+   * 「只能通过顶部的已打开会话滚动切换，没法看见会话列表」）。
+   *
+   * `ChatTopBar` 早已备好这个按钮（`title="展开会话列表"`），只是**从未接线**
+   * （条件渲染 `{onToggleSidebar && …}`）。桌面档不传：那里侧栏 260px 常驻，
+   * 多一个开关只会挤占顶栏。
+   */
+  const sidebarPresentation = useClassicSidebarPresentation();
+  const showSidebarToggle = sidebarPresentation === 'overlay';
+  const leftSidebarOpen = useUIStateStore((s) => s.leftSidebarOpen);
+  const toggleLeftSidebar = useUIStateStore((s) => s.toggleLeftSidebar);
+
   const { chrome, ...view } = model;
   const {
     sessionId,
@@ -112,6 +128,9 @@ export function ClassicChatRegion({ model }: ClassicChatRegionProps): ReactEleme
             workspaceBinding={chrome.workspaceBinding}
             reviewPanelOpened={chrome.reviewPanelOpened}
             onToggleReviewPanel={chrome.onToggleReviewPanel}
+            {...(showSidebarToggle
+              ? { sidebarOpen: leftSidebarOpen, onToggleSidebar: toggleLeftSidebar }
+              : {})}
           />
           {chrome.multiSelect.multiSelect.enabled && (
             <MultiSelectToolbar

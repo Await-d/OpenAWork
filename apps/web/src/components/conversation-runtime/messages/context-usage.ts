@@ -51,16 +51,22 @@ export function buildChatContextUsageSnapshot({
   autoCompactThresholdTokens,
   historicalTokens,
   preferHistoricalEstimate = false,
+  preferReportedUsage = false,
   reportedTotalTokens,
   streamingTotalTokens,
   inflightTokens,
+  compactionTokensAfter,
 }: {
   contextWindow?: number;
   autoCompactThresholdTokens?: number | null;
   historicalTokens: number;
   preferHistoricalEstimate?: boolean;
+  /** Use a provider report known to be newer than the last compaction boundary. */
+  preferReportedUsage?: boolean;
   reportedTotalTokens?: number;
   streamingTotalTokens?: number;
+  /** Estimated post-compaction history from the latest completed compaction event. */
+  compactionTokensAfter?: number;
   /**
    * 当前轮已生成、且**尚未**被 `reportedTotalTokens` 覆盖的 token 增量。
    *
@@ -79,14 +85,22 @@ export function buildChatContextUsageSnapshot({
     reportedTotalTokens !== undefined ? Math.max(0, reportedTotalTokens) : undefined;
   const safeStreamingTotalTokens =
     streamingTotalTokens !== undefined ? Math.max(0, streamingTotalTokens) : undefined;
+  const safeCompactionTokensAfter =
+    compactionTokensAfter !== undefined && Number.isFinite(compactionTokensAfter)
+      ? Math.max(0, compactionTokensAfter)
+      : 0;
   const safeInflightTokens = inflightTokens !== undefined ? Math.max(0, inflightTokens) : 0;
-  const estimatedUsedTokens = Math.max(safeHistoricalTokens, safeStreamingTotalTokens ?? 0);
+  const estimatedUsedTokens = Math.max(
+    safeHistoricalTokens,
+    safeStreamingTotalTokens ?? 0,
+    safeCompactionTokensAfter,
+  );
   const budget = autoCompactThresholdTokens === undefined ? {} : { autoCompactThresholdTokens };
 
   if (
     !preferHistoricalEstimate &&
     safeReportedTotalTokens !== undefined &&
-    safeReportedTotalTokens >= estimatedUsedTokens &&
+    (preferReportedUsage || safeReportedTotalTokens >= estimatedUsedTokens) &&
     (safeReportedTotalTokens > 0 || estimatedUsedTokens === 0)
   ) {
     return {

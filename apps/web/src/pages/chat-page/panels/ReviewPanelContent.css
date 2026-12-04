@@ -240,6 +240,15 @@
   white-space: nowrap;
 }
 
+.review-panel-file-button__source {
+  color: var(--fg-subtle);
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .review-panel-diff-preview {
   background: var(--bg-base);
   border: 1px solid var(--border-subtle);

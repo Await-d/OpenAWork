@@ -223,8 +223,10 @@ import { useMobileViewport } from './layout/use-mobile-viewport.js';
 import { resolveClassicConversationLayoutState } from './layout/conversation-layout-state.js';
 import { resolveTerminalsSyncEnabled } from './layout/terminal-sync-visibility.js';
 import { FusionMobileBottomPanel } from './panels/FusionMobileBottomPanel.js';
+import { MobileSessionSwitcherSheet } from './panels/MobileSessionSwitcherSheet.js';
 import { useFusionWorkspaceBrowserSurface } from './panels/use-fusion-workspace-browser-surface.js';
 import { useOpenFusionBrowserPreview } from './hooks/use-fusion-browser-preview.js';
+import { useMobileReviewPanelCollapse } from './hooks/use-mobile-review-panel-collapse.js';
 
 const DEFAULT_VISIBLE_MESSAGE_COUNT = 20;
 
@@ -494,6 +496,14 @@ export default function ChatPage() {
     [gatewayUrl, token, setPendingQuestions],
   );
 
+  /**
+   * 手机端「会话」切换面板是否展开。
+   *
+   * 刻意**不**进 `useUIStateStore`：它是纯瞬态的浮层。持久化下来会让用户下次进页面
+   * 就被一块盖住对话的面板挡住（与 `reviewPanelOpened` 不同 —— 那个是用户对面板
+   * 开合的长期偏好）。切会话 / 切 tab / 打开侧面板都会主动收起它。
+   */
+  const [sessionSwitcherOpen, setSessionSwitcherOpen] = useState(false);
   const [childSessions, setChildSessions] = useState<Session[]>([]);
   const [selectedChildSessionId, setSelectedChildSessionId] = useState<string | null>(null);
   /**
@@ -617,6 +627,9 @@ export default function ChatPage() {
   const isFusionLayout = layoutMode === 'fusion';
   const canDockFusionSidePanel = useFusionDockedPanelViewport();
   const isMobileViewport = useMobileViewport();
+  // 移动端面板是「临时查看」语义：不继承桌面持久化下来的停靠偏好，否则一进
+  // 会话就被 65vh 面板 + 全屏遮罩盖住对话区（跨断点 / 跨端时尤其明显）。
+  useMobileReviewPanelCollapse({ isMobileViewport, setReviewPanelOpened });
   // 窄视口必须降级为底部渲染（与 TerminalPanel 共用同一个判据），否则外壳会按
   // 持久化的侧停靠切进横向分栏，而面板自己已经退回底部抽屉。
   // 收起时不切横向分栏：收起态是横跨整宽的 rail，落到行布局里会变成一条不可用的竖条；
@@ -753,6 +766,16 @@ export default function ChatPage() {
   // 无法表达「传输仍属于哪个会话」，而 runSessionAttachEffect 的 cleanup 需要
   // 据此区分「token delta 重跑」（保留传输）与「切走会话」（掐断传输）。
   const attachOwnerSessionIdRef = useRef<string | null>(null);
+  /**
+   * attach 收尾提交时使用的身份（`base` + 轮次号）。
+   *
+   * 重连后会重新 attach 并再收尾一次，而身份里的轮次号是从**已落库历史**反推的
+   * ——历史每多一条，反推出的号就更大，于是同一段回复会被追加成两条 / 三条。
+   * 记录上次身份后，从「已开始的一轮」接续的 attach 会沿用它，让收尾命中
+   * `replaceOrAppendStreamedAssistantMessage` 的同身份替换分支。
+   * 详见 `session-attach-deps.ts` 里同名字段的注释。
+   */
+  const attachCommitCursorRef = useRef<{ base: string; round: number } | null>(null);
   // Tracks the last logged attach-eligibility signature so the diagnostic
   // [ATTACH_ELIGIBILITY] line in the effect below only prints when the
   // decision-relevant inputs actually change (not on every token delta).
@@ -870,6 +893,7 @@ export default function ChatPage() {
     attachRetryExhausted,
     attachRetryNonce,
     attachRetryProgress,
+    attachRetryReconnectingSessionId,
     attachRetryScheduledSessionId,
     cancelAttachRetry,
     scheduleAttachRetry,
@@ -886,6 +910,7 @@ export default function ChatPage() {
       scheduleAttachRetry({
         sessionId,
         delayMs: 100,
+        silent: true,
         beforeRetry: () => {
           if (activeSessionRef.current !== sessionId) {
             return 'abort';
@@ -1663,7 +1688,7 @@ export default function ChatPage() {
   } = useChatSessionRuntimeView({
     activeStreamRoundStartedAt,
     activeStreamStartedAt,
-    attachRetryScheduledSessionId,
+    attachRetryReconnectingSessionId,
     client,
     currentAssistantStreamMessageIdRef,
     currentSessionId,
@@ -2065,7 +2090,10 @@ export default function ChatPage() {
   }, [currentSessionId, gatewayUrl, token]);
 
   const staleRunningResync = useStaleRunningResync({
-    hasActiveStream: recoveryActiveStream !== null,
+    // 传**游标**而不是「有没有活跃流」：僵尸回合的 in-flight 占位仍在，`/recovery`
+    // 会一直返回 activeStream，按布尔值判定会让「重新同步」永不出现（用户失去唯一
+    // 的权威收敛入口）。游标只有真的产出新事件才前进，停滞才是「没有进展」的证据。
+    activeStreamLastSeq: recoveryActiveStream?.lastSeq ?? null,
     isPageActive,
     onResync: handleStaleRunningResync,
     // 会话级待办数：paused + 有待办是「等待审批 / 等待回答」的正常态，不能亮恢复入口；
@@ -2593,6 +2621,7 @@ export default function ChatPage() {
       attachTerminalReloadRef,
       attachEligibilitySignatureRef,
       attachOwnerSessionIdRef,
+      attachCommitCursorRef,
       attachRetryExhausted,
       attachRetryScheduledSessionId,
       cancelAttachRetry,
@@ -3017,6 +3046,19 @@ export default function ChatPage() {
     toggleMessageSelection,
   });
 
+  const latestCompletedCompaction = useMemo(() => {
+    let latest: (typeof rightPanelState.compactions)[number] | undefined;
+    for (const compaction of rightPanelState.compactions) {
+      if (
+        compaction.phase === 'completed' &&
+        (!latest || compaction.occurredAt > latest.occurredAt)
+      ) {
+        latest = compaction;
+      }
+    }
+    return latest;
+  }, [rightPanelState.compactions]);
+
   const {
     assistantUsageDetails,
     effectiveReportedStreamUsage,
@@ -3049,6 +3091,8 @@ export default function ChatPage() {
     visibleStreamStartedAt,
     activeStreamRoundStartedAt: activeStreamRoundStart,
     visibleReportedStreamUsage,
+    compactionTokensAfter: latestCompletedCompaction?.historyTokenEstimate?.after,
+    compactionOccurredAt: latestCompletedCompaction?.occurredAt,
     activeStreamClientRequestId: activeGatewayStreamClientRequestId,
     activeStreamFirstTokenLatencyMs,
     activeStreamMessageId,
@@ -3683,36 +3727,67 @@ export default function ChatPage() {
             hasSession={currentSessionId !== null}
             mobilePanel={
               isMobileViewport && currentSessionId !== null ? (
-                <FusionMobileBottomPanel
-                  activeEditorFilePath={fileEditor.activeFilePath}
-                  activeTab={sidePanelActiveTab}
-                  currentSessionId={currentSessionId}
-                  editorMode={editorMode}
-                  editorFileState={fileEditor}
-                  editorOpenFilePaths={fileEditor.openFiles.map((file) => file.path)}
-                  effectiveWorkingDirectory={effectiveWorkingDirectory}
-                  fileBrowseRoot={fileBrowseRoot}
-                  fetchTree={workspace.fetchTree}
-                  gatewayUrl={gatewayUrl}
-                  handleSaveFile={handleSaveFile}
-                  isOpen={reviewPanelOpened}
-                  onClose={() => {
-                    setReviewPanelOpened(false);
-                  }}
-                  onOpen={() => {
-                    setReviewPanelOpened(true);
-                  }}
-                  onOpenFileInEditor={handleOpenFusionEditorFile}
-                  onOpenWorkspace={requestWorkspaceBindingChange}
-                  onShowEditor={handleShowFusionEditor}
-                  onTabChange={setSidePanelActiveTab}
-                  overview={fusionContextOverview}
-                  reviewRevision={reviewRefreshRevision}
-                  runtimeSummary={fusionContextRuntimeSummary}
-                  saving={saving}
-                  token={token}
-                  workspaceFileItems={workspaceFileItems}
-                />
+                <>
+                  <FusionMobileBottomPanel
+                    activeEditorFilePath={fileEditor.activeFilePath}
+                    activeTab={sidePanelActiveTab}
+                    currentSessionId={currentSessionId}
+                    editorMode={editorMode}
+                    editorFileState={fileEditor}
+                    editorOpenFilePaths={fileEditor.openFiles.map((file) => file.path)}
+                    effectiveWorkingDirectory={effectiveWorkingDirectory}
+                    fileBrowseRoot={fileBrowseRoot}
+                    fetchTree={workspace.fetchTree}
+                    gatewayUrl={gatewayUrl}
+                    handleSaveFile={handleSaveFile}
+                    isOpen={reviewPanelOpened}
+                    onClose={() => {
+                      setReviewPanelOpened(false);
+                    }}
+                    onOpen={() => {
+                      // 两块浮层共用底部区域：打开侧面板前必须先收起会话面板，
+                      // 否则遮罩与面板互相压住，用户既看不清也点不准。
+                      setSessionSwitcherOpen(false);
+                      setReviewPanelOpened(true);
+                    }}
+                    onOpenSessionSwitcher={() => {
+                      // 反方向同理：会话面板打开时侧面板让位。
+                      setReviewPanelOpened(false);
+                      setSessionSwitcherOpen(true);
+                    }}
+                    sessionSwitcherOpen={sessionSwitcherOpen}
+                    onOpenFileInEditor={handleOpenFusionEditorFile}
+                    onOpenWorkspace={requestWorkspaceBindingChange}
+                    onShowEditor={handleShowFusionEditor}
+                    onTabChange={(tab) => {
+                      // 点任何一个面板 tab 都表示「我要看那个面板」，会话面板让位。
+                      setSessionSwitcherOpen(false);
+                      setSidePanelActiveTab(tab);
+                    }}
+                    overview={fusionContextOverview}
+                    reviewRevision={reviewRefreshRevision}
+                    runtimeSummary={fusionContextRuntimeSummary}
+                    saving={saving}
+                    token={token}
+                    workspaceFileItems={workspaceFileItems}
+                  />
+
+                  {/* 常驻挂载、`open` 只控制 DOM：组件内部的 `useSessions` 一旦
+                      跟着开合反复重建，每次点开「会话」都要重新拉一次 `/sessions`，
+                      首帧必然闪「正在加载」。这里多一个 hook 实例的代价远小于那个闪烁。 */}
+                  <MobileSessionSwitcherSheet
+                    open={sessionSwitcherOpen}
+                    currentSessionId={currentSessionId}
+                    onClose={() => setSessionSwitcherOpen(false)}
+                    onSelectSession={(nextSessionId) => {
+                      // 只在真的换了会话时导航：点当前会话只是「收起面板」，
+                      // 不该重新走一次路由（那会触发一次多余的 attach）。
+                      if (nextSessionId !== currentSessionId) {
+                        void navigate(`/chat/${nextSessionId}`);
+                      }
+                    }}
+                  />
+                </>
               ) : null
             }
             sidePanelPresentation={fusionChatLayout.sidePanelPresentation}
@@ -3901,9 +3976,13 @@ export default function ChatPage() {
           <ChatRightPanel
             // 经典布局此前完全没有视口门控：`width: clamp(300px,30vw,380px)` +
             // `flexShrink: 0` 在 375px 上（叠加 56px 侧栏）会把对话区压到几十像素。
-            // 档位与融合布局的 `resolveFusionSidePanelPresentation` 同源：
-            // ≤767 全屏、768–1179 浮层、≥1180 停靠。
-            presentation={isMobileViewport ? 'fullscreen' : isNarrowViewport ? 'overlay' : 'docked'}
+            //
+            // **平板档（768–1179）刻意保持 docked，不用 overlay**：overlay 是
+            // `position: absolute` + `width: min(520px, 88%)` 覆盖在右侧，768px 上
+            // 会盖掉 520px —— 可见对话区从 412px 掉到 192px，composer 的模型控件与
+            // 发送按钮被面板**物理遮挡**（比 docked 的挤压更糟：挤压至少还能横向滚动，
+            // 遮挡是点不到）。docked 的挤压是该档的既有行为，不在本次修复范围。
+            presentation={isMobileViewport ? 'fullscreen' : 'docked'}
             onRequestClose={() => setRightOpen(false)}
             rightOpen={rightOpen && !(editorMode && editorFullScreen)}
             rightTab={rightTab}

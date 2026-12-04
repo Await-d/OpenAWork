@@ -1,4 +1,20 @@
-import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import React, {
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import {
+  resolveTodoPanelPlacement,
+  type TodoPanelDensity,
+  type TodoPanelPlacement,
+} from './todo-panel-geometry.js';
+
+/** 浮层宽度档位对外可见：宿主（`ChatTopBar`）需要按视口算出来再传回来。 */
+export type { TodoPanelDensity } from './todo-panel-geometry.js';
 
 interface SessionTodoItem {
   content: string;
@@ -400,25 +416,46 @@ export function ChatTodoFloatingPanel(props: {
    * 浮层贴在它的下方右对齐。
    */
   anchorRef?: React.RefObject<HTMLElement | null>;
+  /**
+   * 浮层宽度档位，**仅顶部 popover 模式**生效。
+   *
+   * - `compact`（≤1179px）：宽度由 `resolveTodoPanelPlacement` 给定确定值，
+   *   排版同步收紧（`chat-message.css` 的 `[data-density='compact']`）。
+   * - `roomy`（≥1180px，默认）：宽度交给 CSS 的 `max-content`，右对齐到按钮。
+   *
+   * 缺省 `roomy` 是为了让旧调用方（composer anchor 路径）行为完全不变。
+   */
+  density?: TodoPanelDensity;
 }): React.ReactElement | null {
-  const { controller, detailsId, editorMode, anchorRef } = props;
+  const { controller, detailsId, editorMode, anchorRef, density = 'roomy' } = props;
   const { expanded, collapse, summary, laneGroups, sessionTodos } = controller;
   const panelRef = useRef<HTMLDivElement | null>(null);
-  const [fixedPosition, setFixedPosition] = useState<{ top: number; right: number } | null>(null);
+  const [placement, setPlacement] = useState<TodoPanelPlacement | null>(null);
 
-  // 顶部 popover 模式下,根据 anchor 实时计算视口坐标。
-  useEffect(() => {
+  /**
+   * 顶部 popover 模式下，根据 anchor 实时计算视口坐标。
+   *
+   * 用 `useLayoutEffect` 而不是 `useEffect`：首帧 `placement` 为 null 时浮层退回
+   * CSS 的 `position: absolute`，而 `ChatTopBar` 根节点是 `overflow: hidden`，
+   * 展开瞬间会被裁掉一截（闪烁）。layout effect 在 paint 之前同步跑完，首帧就
+   * 已经带上了 fixed 坐标。
+   */
+  useLayoutEffect(() => {
     if (!expanded || editorMode !== undefined || !anchorRef?.current) {
-      setFixedPosition(null);
+      setPlacement(null);
       return;
     }
     const update = (): void => {
       const rect = anchorRef.current?.getBoundingClientRect();
       if (!rect) return;
-      setFixedPosition({
-        top: rect.bottom + 6,
-        right: Math.max(8, window.innerWidth - rect.right),
-      });
+      setPlacement(
+        resolveTodoPanelPlacement({
+          anchorRect: { bottom: rect.bottom, right: rect.right },
+          viewportWidth: window.innerWidth,
+          viewportHeight: window.innerHeight,
+          density,
+        }),
+      );
     };
     update();
     window.addEventListener('resize', update);
@@ -427,7 +464,7 @@ export function ChatTodoFloatingPanel(props: {
       window.removeEventListener('resize', update);
       window.removeEventListener('scroll', update, true);
     };
-  }, [expanded, editorMode, anchorRef]);
+  }, [expanded, editorMode, anchorRef, density]);
 
   // Esc 关闭。
   useEffect(() => {
@@ -475,16 +512,24 @@ export function ChatTodoFloatingPanel(props: {
       aria-label="会话待办详情"
       data-testid="chat-todo-floating-panel"
       data-anchor={editorMode === undefined ? 'topbar' : 'composer'}
+      data-density={editorMode === undefined ? density : undefined}
       style={
         editorMode === undefined
           ? // 顶部 popover 模式:fixed 定位,通过 anchor 计算的视口坐标
             // 摆放,绕开 ChatTopBar 的 overflow:hidden 截断。
-            fixedPosition
-            ? {
+            placement
+            ? ({
                 position: 'fixed',
-                top: fixedPosition.top,
-                right: fixedPosition.right,
-              }
+                top: placement.top,
+                right: placement.right,
+                // 紧凑档由 JS 给定确定宽度（CSS 里那条 `width: auto` 就是给它让位的）；
+                // 宽松档保持 `null`，宽度继续由 CSS 的 `max-content` 决定。
+                ...(placement.width !== null
+                  ? { width: placement.width, minWidth: 0, maxWidth: 'none' }
+                  : {}),
+                // 供 CSS 算 max-height：底边至少留 8px（横屏 / 软键盘弹出时收紧）。
+                '--todo-panel-top': `${placement.top}px`,
+              } as React.CSSProperties)
             : undefined
           : { maxWidth: getTodoMaxWidth(editorMode) }
       }

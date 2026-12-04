@@ -8,12 +8,15 @@
  *   - L1.4 §1.4.4 退出策略：旧路径已删除，本 client 保留接口形状但永远返回 `null`
  *
  * 为什么还保留这个文件：
- *   - apps/web 的 team-runtime-shell（老 UI）仍在用 `interaction-agent-flow.ts` /
- *     `team-leader-flow.ts` 调用本 client。删除会引发大面积级联破坏。
+ *   - `apps/web/src/pages/team/runtime/data/interaction-agent-flow.ts` 仍在调用
+ *     `rewriteIntent`（本 client 当前的**唯一**生产调用方）。删除本文件前必须先处理它。
+ *   - `team-leader-flow.ts` 已于 2026-12-02 删除（team-backlog TB-014 第一刀），
+ *     因此 `team-leader/dispatch` 一侧**已无任何调用方** —— 本 client 的
+ *     `dispatch` 方法只剩接口形状，不要再引用那个文件的「级联破坏」说法。
  *   - 新 UI（TeamSessionView）不依赖本 client，它走 inbound + 后端编排。
  *   - 本 stub 让老 UI 优雅降级（fallback 路径已存在，会落到 ack 消息）
  *
- * 长期规划：迁移老 UI → 删除本 client（连同 `*-flow.ts`）。
+ * 长期规划：迁移 `interaction-agent-flow.ts` 的调用方 → 删除本 client。
  */
 
 export interface InteractionAgentRewriteRequest {

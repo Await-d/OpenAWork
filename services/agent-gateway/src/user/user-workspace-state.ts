@@ -69,36 +69,54 @@ const browserTabsByWorkspaceSchema = z
     message: '工作区键过长',
   });
 
+/**
+ * 快照的**结构**校验：读写共用。
+ *
+ * 刻意不含体积判定 —— 那一项要 `JSON.stringify` 整包才能算出，只对「写入」有意义。
+ * 读路径（`loadUserWorkspaceState`）若复用带体积判定的 schema，每次 GET 都会为了
+ * 算一个读出来根本用不到的字节数而把整包序列化一遍；而库里的内容在写入时已经过
+ * 同一道体积校验，重算不会带来任何新信息。
+ */
+const workspaceStateShapeSchema = z.object({
+  /** 快照结构版本：留给客户端做向后兼容，服务端只透传。 */
+  version: z.number().int().min(1).max(100),
+  /** 前端 UI store 的持久化版本，回灌时用于跑迁移。 */
+  uiStateVersion: z.number().int().min(1).max(10_000),
+  uiState: z.record(z.unknown()),
+  bookmarks: z.array(bookmarkSchema).max(WORKSPACE_STATE_MAX_BOOKMARKS),
+  browserTabsByWorkspace: browserTabsByWorkspaceSchema,
+});
+
 /** 快照载荷：客户端 PUT 的完整现场。 */
-export const workspaceStateSchema = z
-  .object({
-    /** 快照结构版本：留给客户端做向后兼容，服务端只透传。 */
-    version: z.number().int().min(1).max(100),
-    /** 前端 UI store 的持久化版本，回灌时用于跑迁移。 */
-    uiStateVersion: z.number().int().min(1).max(10_000),
-    uiState: z.record(z.unknown()),
-    bookmarks: z.array(bookmarkSchema).max(WORKSPACE_STATE_MAX_BOOKMARKS),
-    browserTabsByWorkspace: browserTabsByWorkspaceSchema,
-  })
-  .superRefine((value, ctx) => {
-    const bytes = Buffer.byteLength(JSON.stringify(value), 'utf8');
-    if (bytes > WORKSPACE_STATE_MAX_BYTES) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: `工作台快照过大（${bytes} 字节），上限 ${WORKSPACE_STATE_MAX_BYTES} 字节`,
-      });
-    }
-  });
+export type WorkspaceStatePayload = z.infer<typeof workspaceStateShapeSchema>;
 
-export type WorkspaceStatePayload = z.infer<typeof workspaceStateSchema>;
+/** 写入校验：结构 + 整包体积上限（超限按请求体错误拒绝，与其它字段级校验同一出口）。 */
+export const workspaceStateSchema = workspaceStateShapeSchema.superRefine((value, ctx) => {
+  const bytes = Buffer.byteLength(JSON.stringify(value), 'utf8');
+  if (bytes > WORKSPACE_STATE_MAX_BYTES) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: `工作台快照过大（${bytes} 字节），上限 ${WORKSPACE_STATE_MAX_BYTES} 字节`,
+    });
+  }
+});
 
-const storedWorkspaceStateSchema = workspaceStateSchema.and(
+const storedWorkspaceStateSchema = workspaceStateShapeSchema.and(
   z.object({ updatedAt: z.string().optional() }),
 );
 
 export interface StoredUserWorkspaceState {
   state: WorkspaceStatePayload;
   updatedAt: string | null;
+  /**
+   * 落库快照的 UTF-8 字节数（`Buffer.byteLength`），与 `WORKSPACE_STATE_MAX_BYTES` 同一口径。
+   *
+   * 由落库那次序列化顺带得到 —— 调用方（路由 / 日志）需要「这份快照多大」时不要
+   * 再 `JSON.stringify` 一遍：那是每次推送都要整包序列化一次的重复开销。
+   * 注意它量的是最终落库串，比写入校验时量到的多一个 `updatedAt` 尾巴（几十字节），
+   * 因此贴着上限的现场可能看到略大于 `WORKSPACE_STATE_MAX_BYTES` 的数字 —— 不是超限。
+   */
+  byteSize: number;
 }
 
 /** 读取快照；无记录 / 校验失败返回 `null`（客户端回落到本机缓存）。 */
@@ -118,7 +136,9 @@ export function loadUserWorkspaceState(userId: string): StoredUserWorkspaceState
       return null;
     }
     const { updatedAt, ...state } = result.data;
-    return { state, updatedAt: updatedAt ?? null };
+    // 落库的就是 `row.value` 这个字符串，直接量它即可：`Buffer.byteLength` 只是一次
+    // UTF-8 扫描（200 KiB 约 0.02 ms），比「为了算大小再 stringify 一遍对象」便宜一个量级。
+    return { state, updatedAt: updatedAt ?? null, byteSize: Buffer.byteLength(row.value, 'utf8') };
   } catch {
     return null;
   }
@@ -130,12 +150,14 @@ export function saveUserWorkspaceState(
   state: WorkspaceStatePayload,
 ): StoredUserWorkspaceState {
   const updatedAt = new Date().toISOString();
+  // 序列化只做一次：落库要用这个字符串，体积统计也直接从它算。
+  const serialized = JSON.stringify({ ...state, updatedAt });
 
   sqliteRun(
     `INSERT INTO user_settings (user_id, key, value) VALUES (?, ?, ?)
      ON CONFLICT(user_id, key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`,
-    [userId, USER_WORKSPACE_STATE_KEY, JSON.stringify({ ...state, updatedAt })],
+    [userId, USER_WORKSPACE_STATE_KEY, serialized],
   );
 
-  return { state, updatedAt };
+  return { state, updatedAt, byteSize: Buffer.byteLength(serialized, 'utf8') };
 }

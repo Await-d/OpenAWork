@@ -15,7 +15,7 @@ import {
   hasUserMessageBetween,
 } from './message-equivalence.js';
 import { buildReadableAssistantText } from './reasoning-content.js';
-import { canAdoptSnapshotRound } from './request-id.js';
+import { canAdoptSnapshotRound, resolveBaseRequestId } from './request-id.js';
 import { SnapshotDuplicateIndex } from './snapshot-duplicate-index.js';
 import { extractInputImages } from './message-content.js';
 import {
@@ -67,6 +67,55 @@ export function reconcileSnapshotChatMessages(
   // A recent-turn snapshot can start partway through the locally loaded transcript.
   // An exact match for its first row anchors the older prefix without relying on timestamps.
   const previousWindowStart = previousById.get(snapshotMessages[0]!.id)?.index ?? 0;
+
+  /**
+   * 本地 **base** 副本 ↔ 快照**中间轮派生**：同一轮的两份副本。
+   *
+   * ## 为什么不放进 `areSameAssistantMessageContent`
+   *
+   * 那个函数是对账层之外的**折叠**判据，方向信息在那里不存在：放行「base ↔ 派生」
+   * 会让「本地终轮 vs 快照中间轮」也被折叠 —— 两轮正文恰好相同时终轮被吞。
+   * 方向性放行只允许出现在**这里**（调用方传的是 `(本地, 快照)`，且方向写在名字里）。
+   *
+   * ## 安全边界只有一条：**正文必须完全相同**
+   *
+   * 三种形态里只有第一种该折叠，后两种都是误判：
+   *
+   * 1. 本地 base 是那一轮的副本（网关把它存成了 `:assistant:N`）⇒ 该折叠；
+   * 2. 本地 base 是**终轮**、快照里的 `:assistant:N` 是**另一轮**，但两轮正文恰好
+   *    相同（助手常以上一句开头）⇒ 折叠会把两轮压成一条，少一个气泡；
+   * 3. 本地 base 是纯工具轮 / 只有思考 ⇒ 复用会让工具卡被正文顶掉。
+   *
+   * 第 2、3 种在「正文逐字相同」的前提下无法从 id 或内容区分（试过「快照里是否已
+   * 有同 base 的助手消息」这条存在性判据，对渲染结果没有任何可观测差异，故不引入
+   * 无法被用例钉住的复杂度）。真正的护栏在生成侧：本地提交的轮次号必须与网关一致
+   * （`round-request-id.ts` 的 `resolveAttachCommitRoundIndex`）。这里只做「文本一字
+   * 不差」这一层，误判的最坏结果是少一个重复气泡，而不是丢一段不同的内容。
+   */
+  const isAdoptedLocalBaseRoundTwin = (
+    candidate: ChatMessage,
+    snapshotMessage: ChatMessage,
+  ): boolean => {
+    if (candidate.role !== 'assistant' || snapshotMessage.role !== 'assistant') return false;
+    const candidateBase = resolveBaseRequestId(candidate.clientRequestId);
+    if (!candidateBase || candidateBase !== candidate.clientRequestId) return false;
+    if (resolveBaseRequestId(snapshotMessage.clientRequestId) !== candidateBase) return false;
+    // 快照侧必须是派生（`:assistant:N`），base 形态由其它判据负责。
+    if (snapshotMessage.clientRequestId === candidateBase) return false;
+    if (
+      parseAssistantEventContent(candidate.content) ||
+      parseAssistantEventContent(snapshotMessage.content)
+    ) {
+      return false;
+    }
+    const candidateTrace = readAssistantTracePayload(candidate);
+    const snapshotTrace = readAssistantTracePayload(snapshotMessage);
+    const candidateText = (candidateTrace?.text ?? candidate.content).replace(/\s+/g, ' ').trim();
+    const snapshotText = (snapshotTrace?.text ?? snapshotMessage.content)
+      .replace(/\s+/g, ' ')
+      .trim();
+    return candidateText.length > 0 && candidateText === snapshotText;
+  };
 
   // Track which previous messages have been matched so we can preserve unmatched
   // assistant event cards near their original anchors without duplicating them later.
@@ -156,10 +205,9 @@ export function reconcileSnapshotChatMessages(
             candidate,
             snapshotMessage,
           );
-          const matchedByAssistantContent = areSameAssistantMessageContent(
-            candidate,
-            snapshotMessage,
-          );
+          const matchedByAssistantContent =
+            areSameAssistantMessageContent(candidate, snapshotMessage) ||
+            isAdoptedLocalBaseRoundTwin(candidate, snapshotMessage);
           if (
             matchedByUserRequest ||
             matchedByParts ||
@@ -397,7 +445,90 @@ export function reconcileSnapshotChatMessages(
     duplicateIndexLookup.replace(duplicateIndex, existing, replacement);
   }
 
+  debugReconcileSummary({
+    matchedPreviousIndices,
+    preservedPreviousIndices,
+    previousMessages,
+    result: deduplicated,
+    snapshotMessages,
+  });
+
   return recycleUnchangedMessageReferences(previousMessages, deduplicated);
+}
+
+const RECONCILE_DEBUG_KEY = 'openawork:debug:reconcile';
+
+/**
+ * 快照对账的诊断出口（默认关闭，关闭时只多一次 `getItem`）。
+ *
+ * ## 为什么需要它
+ *
+ * 这里的匹配是一串启发式（id → part 重叠 → 同一用户请求 → 相邻用户消息 → 正文等价），
+ * 出问题时的现场——本地 id / `clientRequestId` 与快照到底差在哪——**无法从渲染结果
+ * 反推**。排查「提交交互后整段历史被追加」时必须看到「哪些本地消息没被匹配、它们的
+ * 请求 id 是什么、快照尾部又是什么」。
+ *
+ * 典型判断：
+ * - `unmatchedLocal` 里多条且 `rid` 与 `snapshotTail` 的 base 相同、轮次号不同
+ *   ⇒ 轮次号算源不一致，要修 `round-request-id.ts` 的生成侧；
+ * - `rid` 完全相同却仍未匹配 ⇒ 问题在内容 / 分片判据，不在这四条 id 判据上；
+ * - `unmatchedLocal` 全是本地事件卡（`rid` 为 null）⇒ 属预期，不是缺陷。
+ *
+ * 开启：控制台 `localStorage.setItem('openawork:debug:reconcile', '1')` 后刷新。
+ * 关闭：`localStorage.removeItem('openawork:debug:reconcile')`。
+ */
+function debugReconcileSummary(input: {
+  previousMessages: readonly ChatMessage[];
+  snapshotMessages: readonly ChatMessage[];
+  matchedPreviousIndices: ReadonlySet<number>;
+  preservedPreviousIndices: ReadonlySet<number>;
+  result: readonly ChatMessage[];
+}): void {
+  if (typeof localStorage === 'undefined') {
+    return;
+  }
+  let enabled = false;
+  try {
+    enabled = localStorage.getItem(RECONCILE_DEBUG_KEY) === '1';
+  } catch {
+    // 隐私模式 / 被禁用的存储：当作关闭，绝不让诊断影响对账。
+    return;
+  }
+  if (!enabled) {
+    return;
+  }
+
+  const describe = (message: ChatMessage) => {
+    const trace = readAssistantTracePayload(message);
+    const text = (trace?.text ?? message.content).replace(/\s+/g, ' ').trim();
+    return {
+      id: message.id,
+      rid: message.clientRequestId ?? null,
+      role: message.role,
+      status: message.status ?? null,
+      textHead: text.slice(0, 24),
+    };
+  };
+
+  const unmatchedLocal: ReturnType<typeof describe>[] = [];
+  for (let index = 0; index < input.previousMessages.length; index += 1) {
+    if (input.matchedPreviousIndices.has(index)) continue;
+    if (input.preservedPreviousIndices.has(index)) continue;
+    const message = input.previousMessages[index];
+    if (message === undefined) continue;
+    unmatchedLocal.push(describe(message));
+    if (unmatchedLocal.length >= 8) break;
+  }
+
+  console.log('[RECONCILE-DIAG]', {
+    matched: input.matchedPreviousIndices.size,
+    preserved: input.preservedPreviousIndices.size,
+    previous: input.previousMessages.length,
+    result: input.result.length,
+    snapshot: input.snapshotMessages.length,
+    snapshotTail: input.snapshotMessages.slice(-3).map(describe),
+    unmatchedLocal,
+  });
 }
 
 /**

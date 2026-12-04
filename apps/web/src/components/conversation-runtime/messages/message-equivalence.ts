@@ -333,6 +333,21 @@ function compareSnapshotMessages(
 
 export function areSameAssistantMessageContent(left: ChatMessage, right: ChatMessage): boolean {
   if (left.role !== 'assistant' || right.role !== 'assistant') return false;
+  /**
+   * **两侧都有请求 id 且字面不等 ⇒ 判不同，不得靠正文折叠。**
+   *
+   * 这里**不能**换成 `canAdoptSnapshotRound`（那是快照对账的准入判据，方向性、
+   * 非对称）：它放行「本地 base ↔ 快照派生」，而本条函数的作用是**折叠**。
+   * 一旦放行，本地终轮（base）与快照里的中间轮（`:assistant:1`）只要正文恰好
+   * 相同就会被当成同一条，**本地终轮被中间轮吞掉**（实测：对账后只剩中间轮）。
+   *
+   * 与 `areLogicalMessageDuplicates` / `compareSnapshotMessages` 同口径：正文相同
+   * 不能证明是同一轮，轮次身份必须由 id 决定。放宽只允许发生在**调用方**（
+   * `snapshot-reconciliation.ts` 的候选准入与未匹配项保留判断），那里方向是明确的。
+   *
+   * 回归：`不同轮次共享分片时不得由附近匹配吞掉本地轮次`、
+   * `本地终轮不得被同文的快照中间轮吞掉`。
+   */
   if (
     left.clientRequestId &&
     right.clientRequestId &&

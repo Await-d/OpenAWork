@@ -1,5 +1,5 @@
 /**
- * 「running 但持续无活跃流」的检测与恢复入口（"批准后卡住"的客户端兜底）。
+ * 「running 但长时间没有进展」的检测与恢复入口（"批准后卡住" / 僵尸回合的客户端兜底）。
  *
  * 背景：权限 reply 路由把会话置为 running 后以 fire-and-forget 触发 resume；若 resume
  * 早期失败未能把状态收敛回 idle（网关侧已由 `stream-runtime.ts` 的
@@ -12,11 +12,17 @@
  * 语义安全；阈值（60s）覆盖 attach 重试（8 次指数退避）的正常上限，正常续跑不会
  * 误触发。
  *
+ * **「没有进展」的判据是活跃流游标是否前进，不是「有没有活跃流」**：僵尸回合的
+ * in-flight 占位仍在，`/recovery` 会一直返回 `activeStream`，按布尔值判定会让本 hook
+ * 永不进入候选态——而状态条上的「重新同步」是用户唯一的权威收敛入口。有活跃流时
+ * 阈值放宽到 {@link STALLED_ACTIVE_STREAM_THRESHOLD_MS}，因为长工具执行期间游标本来
+ * 就不动（见该常量注释）。
+ *
  * **`paused` 也同样需要兜底**：除了「真的在等用户处理」，`paused` 也可能是残留——
  * 交互已被别端裁决 / 自动裁决，但 `permission_requests`、`question_requests` 已无
  * pending，而 `sessions.state_status` 仍停在 paused。这种形态下会话既不会自己收敛，
  * 也不会因为「无活跃流」而被 attach 逻辑修正，用户只能整页刷新。区分依据是**会话级
- * 待办数**（`pendingInteractionCount`）：只有当它为 0 且无活跃流时，`paused` 才算候选；
+ * 待办数**（`pendingInteractionCount`）：只有当它为 0 时，`paused` 才算候选；
  * 有待办时一律视为正常等待，绝不展示恢复入口。
  *
  * 实现要点：计时与复位必须住在**同一个** effect 里。拆成两个 effect 时，后声明的
@@ -34,16 +40,42 @@ import { useCallback, useEffect, useRef, useState } from 'react';
  */
 export const STALE_RUNNING_THRESHOLD_MS = 60_000;
 
+/**
+ * 活跃流存在但**游标停止前进**的判定阈值。
+ *
+ * 比「无活跃流」那条宽松得多，因为「有活跃流 + 长时间没有新事件」是长工具执行的
+ * 常态：前台 `bash` 跑几分钟到十几分钟（现场有 `sleep 560`），期间网关不产生任何
+ * run event。用 60s 会把正在跑的命令判成卡住，用户点「重新同步」等于直接 abort 它。
+ *
+ * 5 分钟是取舍点：覆盖绝大多数构建 / 测试 / 安装，同时让真僵尸不至于要等到网关
+ * 进程重启（`stale-turn-recovery` 在最后事件是工具执行态时不会自愈）。按钮本身不
+ * 自动 abort，用户看到「疑似卡住」仍可自行判断。
+ */
+export const STALLED_ACTIVE_STREAM_THRESHOLD_MS = 300_000;
+
 const STALE_RUNNING_TICK_MS = 1_000;
 
 interface StaleRunningEntry {
+  /**
+   * 进展指纹：`会话 id + 活跃流游标`。任一变化都视为「有进展」并重新起算——
+   * 会话切换如此，活跃流真的产出新事件（`lastSeq` 前进）同样如此。
+   */
+  progressKey: string;
   sessionId: string | null;
   since: number;
 }
 
 export interface UseStaleRunningResyncOptions {
-  /** 当前会话是否存在活跃流（`recoveryActiveStream !== null`）。 */
-  hasActiveStream: boolean;
+  /**
+   * 活跃流当前的事件游标（`recoveryActiveStream.lastSeq`）；无活跃流时传 `null`。
+   *
+   * **判据不能用「有没有活跃流」**：僵尸回合的 in-flight 占位仍在，`/recovery` 会一直
+   * 返回 `activeStream`，于是「无活跃流才判定」这条永远不成立——用户既看不到
+   * 「重新同步」，也没有别的权威收敛入口（`session-run-state-bar` 只在 `stale` 时
+   * 渲染那个按钮）。只有真的产出新事件 `lastSeq` 才会前进，**停滞才是「没有进展」
+   * 的证据**。
+   */
+  activeStreamLastSeq: number | null;
   /** 页面是否可见；不可见时不累计计时（回到前台重新起算）。 */
   isPageActive: boolean;
   /**
@@ -89,8 +121,14 @@ async function runResyncOnce(ctx: {
 }
 
 export function useStaleRunningResync(options: UseStaleRunningResyncOptions): StaleRunningResync {
-  const { hasActiveStream, isPageActive, onResync, pendingInteractionCount, sessionId, status } =
-    options;
+  const {
+    activeStreamLastSeq,
+    isPageActive,
+    onResync,
+    pendingInteractionCount,
+    sessionId,
+    status,
+  } = options;
   const [stale, setStale] = useState(false);
   const staleSinceRef = useRef<StaleRunningEntry | null>(null);
   const resyncingRef = useRef(false);
@@ -99,12 +137,16 @@ export function useStaleRunningResync(options: UseStaleRunningResyncOptions): St
   // paused + 待办为 0 则只可能是状态残留，与 running 同等对待。
   const isStaleCandidateStatus =
     status === 'running' || (status === 'paused' && pendingInteractionCount === 0);
-  const isCandidate = isPageActive && isStaleCandidateStatus && !hasActiveStream;
+  const isCandidate = isPageActive && isStaleCandidateStatus;
+  // 无活跃流 → 60s；有活跃流但游标停滞 → 5 分钟（长工具执行的常态，见常量注释）。
+  const thresholdMs =
+    activeStreamLastSeq === null ? STALE_RUNNING_THRESHOLD_MS : STALLED_ACTIVE_STREAM_THRESHOLD_MS;
+  const progressKey = `${sessionId ?? ''}:${activeStreamLastSeq ?? 'none'}`;
 
   // 计时 + 全部复位路径合并且仅此一个 effect：
-  //   - 候选态中断（活跃流出现 / 状态变化 / 页面切后台）→ 清空起点、stale 归位；
-  //   - 会话切换 → 同样重新起算（即使新旧会话同为候选态）；
-  //   - 依赖 [isCandidate, sessionId]：任一变化都会重跑，无需第二个 effect。
+  //   - 候选态中断（状态变化 / 页面切后台）→ 清空起点、stale 归位；
+  //   - 会话切换 / 活跃流游标前进 → 同样重新起算（即使新旧会话同为候选态）；
+  //   - 依赖 [isCandidate, progressKey, sessionId, thresholdMs]：任一变化都会重跑。
   useEffect(() => {
     if (!isCandidate) {
       staleSinceRef.current = null;
@@ -112,26 +154,24 @@ export function useStaleRunningResync(options: UseStaleRunningResyncOptions): St
       return;
     }
 
-    if (staleSinceRef.current !== null && staleSinceRef.current.sessionId !== sessionId) {
-      // 会话切换：起点作废重新起算，已置位的 stale 也必须归位（否则旧会话的
-      // 「重新同步」按钮会继续挂在新会话上）。
-      staleSinceRef.current = null;
+    const entry = staleSinceRef.current;
+    // 会话切换、或活跃流游标前进（真的有新事件）→ 起点作废重新起算，已置位的
+    // stale 也必须归位：否则旧会话 / 上一段进展留下的「重新同步」会继续挂着。
+    if (entry === null || entry.sessionId !== sessionId || entry.progressKey !== progressKey) {
+      staleSinceRef.current = { progressKey, sessionId, since: Date.now() };
       setStale(false);
-    }
-    if (staleSinceRef.current === null) {
-      staleSinceRef.current = { sessionId, since: Date.now() };
     }
 
     const timer = window.setInterval(() => {
-      const entry = staleSinceRef.current;
-      if (entry !== null && Date.now() - entry.since >= STALE_RUNNING_THRESHOLD_MS) {
+      const current = staleSinceRef.current;
+      if (current !== null && Date.now() - current.since >= thresholdMs) {
         setStale(true);
       }
     }, STALE_RUNNING_TICK_MS);
     return () => {
       window.clearInterval(timer);
     };
-  }, [isCandidate, sessionId]);
+  }, [isCandidate, progressKey, sessionId, thresholdMs]);
 
   const resync = useCallback(() => {
     if (resyncingRef.current) {
@@ -144,7 +184,7 @@ export function useStaleRunningResync(options: UseStaleRunningResyncOptions): St
         onFinally: () => {
           resyncingRef.current = false;
           // 重新计时：给服务端收敛与随后几轮刷新留出窗口，避免按钮秒级重现。
-          staleSinceRef.current = { sessionId, since: Date.now() };
+          staleSinceRef.current = { progressKey, sessionId, since: Date.now() };
           setStale(false);
         },
         run: async () => {
@@ -152,7 +192,7 @@ export function useStaleRunningResync(options: UseStaleRunningResyncOptions): St
         },
       });
     })();
-  }, [onResync, sessionId]);
+  }, [onResync, progressKey, sessionId]);
 
   return { resync, stale };
 }

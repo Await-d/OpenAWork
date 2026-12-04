@@ -76,6 +76,24 @@ export interface SessionAttachDeps {
    * 必须保留传输，后者必须掐断它。
    */
   readonly attachOwnerSessionIdRef: RefObject<string | null>;
+  /**
+   * 上一次 attach 收尾提交时使用的身份（`base` + 轮次号）。
+   *
+   * ## 为什么需要跨 attach 持久化
+   *
+   * attach 收尾走 `finalizeStreamMessage` → `replaceOrAppendStreamedAssistantMessage`，
+   * 而后者按「同 `clientRequestId` 强身份」判重：**身份相同才替换，不同就追加**。
+   * 身份里的轮次号由 `resolveCommitRoundIndex` 从**已落库历史**反推——历史每多一条，
+   * 反推出的号就更大。
+   *
+   * 于是「连接抖动 → 重连 → 重新 attach → 再提交一次」会得到**递增的不同身份**，
+   * 同一条回复被追加成两条、三条（现场：一次交互后历史整段重复）。
+   *
+   * 记录上次身份后，**从「已开始的一轮」接续**的 attach（`initialText` 非空，即重连）
+   * 会沿用同一个号，让收尾命中替换分支。正常推进到下一轮时 `initialText` 为空，
+   * 仍然走反推，不会把不同轮次压成同一个号。
+   */
+  readonly attachCommitCursorRef: RefObject<{ base: string; round: number } | null>;
   readonly attachRetryExhausted: boolean;
   readonly attachRetryScheduledSessionId: string | null;
   readonly cancelAttachRetry: () => void;

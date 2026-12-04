@@ -1,5 +1,11 @@
 import React from 'react';
-import { createSettingsClient, login } from '@openAwork/web-client';
+import {
+  createSettingsClient,
+  login,
+  TwoFactorRequiredError,
+  TwoFactorSetupRequiredError,
+  type TokenPair,
+} from '@openAwork/web-client';
 import { logger } from '../../../utils/log/logger.js';
 import {
   authenticateDesktopGateway,
@@ -37,6 +43,39 @@ interface UseSettingsEnvironmentInput {
 
 function hostForExposeLan(exposeLan: boolean): '127.0.0.1' | '0.0.0.0' {
   return exposeLan ? '0.0.0.0' : '127.0.0.1';
+}
+
+/**
+ * 桌面端「连接远程网关」的管理员登录。
+ *
+ * 这个入口**没有验证码 / 绑定二维码的界面**，所以两步验证的两个中间态必须翻译成
+ * 可操作的说明，而不是把 `TwoFactorRequiredError` 那句「请在 Web 端登录页完成验证
+ * 后重试」原样摊出来——桌面端用户在设置页看到「去 Web 端」只会更困惑：他要么已经
+ * 在 Web 端（用的是 Web 版设置页），要么根本不知道怎么让桌面端带上第二因子。
+ *
+ * 必须留在模块级：React Compiler 1.0.0 不支持 try/catch 内的值块，放进 hook 会让
+ * 整个 `useSettingsEnvironment` 脱靶（同 `runEnvironmentActionOnce` 的注释）。
+ */
+async function loginRemoteAdminForDesktop(
+  gatewayUrl: string,
+  email: string,
+  password: string,
+): Promise<TokenPair> {
+  try {
+    return await login(gatewayUrl, email, password);
+  } catch (error) {
+    if (error instanceof TwoFactorRequiredError) {
+      throw new Error(
+        `该远程账号已启用两步验证。桌面端无法输入动态验证码：请先在浏览器打开 ${gatewayUrl} 完成一次登录验证，或在该账号的设置里关闭两步验证后重试。`,
+      );
+    }
+    if (error instanceof TwoFactorSetupRequiredError) {
+      throw new Error(
+        `远程网关要求先绑定两步验证。请先在浏览器打开 ${gatewayUrl} 完成绑定，再回到这里保存连接。`,
+      );
+    }
+    throw error;
+  }
 }
 
 interface UseSettingsEnvironmentResult {
@@ -206,7 +245,11 @@ export function useSettingsEnvironment(
         throw new Error('网关健康检查失败，请确认地址可访问。');
       }
 
-      const tokenPair = await login(gatewayUrl, remoteAdminEmail, remoteAdminPassword);
+      const tokenPair = await loginRemoteAdminForDesktop(
+        gatewayUrl,
+        remoteAdminEmail,
+        remoteAdminPassword,
+      );
       input.setAuth(
         tokenPair.accessToken,
         remoteAdminEmail,

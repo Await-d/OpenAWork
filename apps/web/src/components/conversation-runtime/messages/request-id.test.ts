@@ -3,8 +3,10 @@ import { resolveNextAssistantRoundIndex } from '../stream/round-request-id.js';
 import {
   canAdoptSnapshotRound,
   isDerivedAssistantRequestId,
+  resolveAssistantRoundIndex,
   resolveBaseRequestId,
   resolveTrailingRequestBaseId,
+  resolveTrailingRequestRoundIndex,
 } from './request-id.js';
 
 describe('isDerivedAssistantRequestId', () => {
@@ -187,5 +189,62 @@ describe('resolveTrailingRequestBaseId：首条提问 vs 新请求', () => {
 
   it('首条 user 自身没有 clientRequestId ⇒ undefined（不凭空造 id）', () => {
     expect(resolveTrailingRequestBaseId([{ role: 'user' }])).toBeUndefined();
+  });
+});
+
+/**
+ * 回归：**从派生 id 解析轮次号**，用于 attach 重放期间判断「已提交到第几轮」。
+ *
+ * 现场（用户提问 / 审批暂停后提交）：暂停清掉网关 runtime thread，`/recovery` 的
+ * `usage.round` 随之缺失；attach 从 `seq 0` 重放时，已提交轮的 `text_delta` 会被
+ * 再推一遍。`text_delta` 事件本身不带轮次字段，而 `usage` 只在轮**结束**时下发 ——
+ * 没有本地轮次兜底，重放内容会被当成新输出重新累积，收尾时提交成第二条消息。
+ */
+describe('resolveAssistantRoundIndex', () => {
+  it('从派生 id 取出轮次号', () => {
+    expect(resolveAssistantRoundIndex('req-1:assistant:3')).toBe(3);
+    expect(resolveAssistantRoundIndex('req-1:assistant:12')).toBe(12);
+  });
+
+  it('非派生形态 / 缺值 / 非数字轮次返回 null', () => {
+    expect(resolveAssistantRoundIndex('req-1')).toBeNull();
+    expect(resolveAssistantRoundIndex('req-1:assistant:')).toBeNull();
+    expect(resolveAssistantRoundIndex('req-1:assistant:x')).toBeNull();
+    expect(resolveAssistantRoundIndex(undefined)).toBeNull();
+    expect(resolveAssistantRoundIndex('')).toBeNull();
+  });
+});
+
+describe('resolveTrailingRequestRoundIndex', () => {
+  it('取尾部助手消息的轮次号', () => {
+    expect(
+      resolveTrailingRequestRoundIndex([
+        { role: 'user', clientRequestId: 'req-1' },
+        { role: 'assistant', clientRequestId: 'req-1:assistant:2' },
+      ]),
+    ).toBe(2);
+  });
+
+  it('遇到用户轮立即放弃：不跨用户轮取旧请求的轮次号', () => {
+    expect(
+      resolveTrailingRequestRoundIndex([
+        { role: 'assistant', clientRequestId: 'req-1:assistant:5' },
+        { role: 'user', clientRequestId: 'req-2' },
+      ]),
+    ).toBeNull();
+  });
+
+  it('跳过无 id 的助手侧条目（本地事件卡）继续往前找', () => {
+    expect(
+      resolveTrailingRequestRoundIndex([
+        { role: 'assistant', clientRequestId: 'req-1:assistant:4' },
+        { role: 'assistant' },
+      ]),
+    ).toBe(4);
+  });
+
+  it('空历史 / 全是无 id 的助手消息返回 null', () => {
+    expect(resolveTrailingRequestRoundIndex([])).toBeNull();
+    expect(resolveTrailingRequestRoundIndex([{ role: 'assistant' }])).toBeNull();
   });
 });

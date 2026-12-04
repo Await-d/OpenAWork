@@ -262,8 +262,14 @@ export interface ChatRightPanelProps {
    * 呈现形态。缺省 `'docked'` —— 不传时行为与引入该 prop 之前逐字一致（零回归）。
    *
    * - `docked`     ：静态 flex 项，占位挤压（≥1180，桌面唯一形态）
-   * - `overlay`    ：`position: absolute` 浮层，覆盖在对话区右侧、不挤压（768–1179）
+   * - `overlay`    ：`position: absolute` 浮层，覆盖在对话区右侧、不挤压
    * - `fullscreen` ：`position: fixed; inset: 0` 全屏覆盖（≤767）
+   *
+   * ⚠ **`overlay` 目前没有调用方**（经典布局只在 ≤767 用 `fullscreen`、其余 `docked`）。
+   * 启用前必须验证「不遮挡 composer」：面板宽 `min(520px, 88%)` 且 `z-index` 高于
+   * 对话区，768px 上会盖掉 520px —— 实测可见对话区只剩 192px，composer 的模型控件
+   * 与发送按钮被物理遮挡（点不到，比 docked 的挤压更糟）。要启用就得先把宽度改成
+   * 「保证对话区至少留 N px」的约束，而不是按视口百分比。
    *
    * 为什么必须有：`width: clamp(300px, 30vw, 380px)` 配 `flexShrink: 0` 在 375px
    * 屏幕上（叠加 56px 侧栏）会把对话区压到几十像素，而父级 `overflow: hidden`

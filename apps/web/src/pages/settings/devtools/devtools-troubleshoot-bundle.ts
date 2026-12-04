@@ -181,6 +181,33 @@ const TOOL_GUARD_MESSAGE_PREFIXES: readonly string[] = [
   // 多行命令拒绝（`DISALLOWED_PATTERNS` 的 `[\r\n]` 条目）：与 sudo 同类，
   // 模型给了不合契约的参数、被守卫拦下，不是产品故障。
   'Multi-line commands are not allowed',
+  // 工具参数校验失败（`packages/agent-core/src/tools/tool-contract.ts` 的
+  // `ToolValidationError`，由各工具的 Zod schema 抛出）：这是最纯粹的「参数不合
+  // 契约」，与「守卫拦下」是同一类事实，只是拦截点更早。典型形态是模型把整个
+  // 参数对象塞进某个字符串字段（`pattern: { pattern, output_mode }`）或给出超限
+  // 数值（`limit: 2080` 而 schema 上限 2000）。
+  //
+  // 2026-12-03 的排障包里 5 条这类记录全部落在「需人工判断」，把噪音顶高。
+  'Validation failed for tool',
+  // grep 的正则编译失败。**两条都要**：`正则编译失败` 是网关侧改写后的可自纠
+  // 文案（`tools/workspace-tools.ts` 的 `createGrepMatcher`），
+  // `Invalid regular expression` 是改写前落库的存量记录（V8 原生报错）。
+  //
+  // 典型形态是未转义的括号（`a(|b(|c`），2026-12-03 的排障包里 9 条记录全部是它。
+  '正则编译失败',
+  'Invalid regular expression',
+  // 目标不存在（`tools/workspace-tools.ts` 的 `buildMissingTargetMessage`）：
+  // `read` 说「文件不存在：」，其余（grep / glob / list / review）说「路径不存在：」。
+  //
+  // 这是**模型把路径写错了**，不是产品缺陷：同一处文案已经列出父目录的真实条目并
+  // 提示「请按上面的实际条目改正 path」。2026-12-04 的排障包里那条
+  // `services/agent-gateway/src/settings`（真实位置在 `packages/agent-core/src/settings`）
+  // 就是它，也是那份包里唯一一条「需人工判断」。
+  //
+  // 不收 `目标路径不存在。`：那是 workspace 批量删除路由的业务拒绝（404 语义），
+  // 前缀不同，落在 `other` 是有意的。
+  '路径不存在',
+  '文件不存在',
 ];
 
 /**
@@ -217,23 +244,31 @@ function stripRunCodeToolErrorEnvelope(message: string): string {
 }
 
 /**
- * 读取 `run_code` 输出的 `failure.message`（结构化契约，见 `code.ts`）。
- *
- * 只为**存量记录**兜底：网关的 `extractAuditSummary` 修好之前，`run_code` 诊断的
- * `message` 一律是 `Tool error: run_code`，真实错误只留在 `output.failure.message`。
- * 排障包的用途是回看过去，不能只让新数据正确。
+ * 读取 `run_code` 输出的 `failure.<field>`（结构化契约：`kind` 取自
+ * `tools/code-tools.ts` 的 `CODE_RUN_FAILURE_KINDS`，`message` 是人读说明）。
  *
  * 判据是 `calls` 数组（run_code 的子调用账本）：只有它会出现这个形状，因此不会
- * 把其它工具返回的 `failure` 字段误当错误文本。
+ * 把其它工具返回的 `failure` 字段误当 run_code 的失败信封。
  */
-function readCodeRunFailureMessage(output: unknown): string | null {
+function readCodeRunFailureField(output: unknown, field: string): string | null {
   if (output === null || typeof output !== 'object') return null;
   const record = output as Record<string, unknown>;
   if (!Array.isArray(record['calls'])) return null;
   const failure = record['failure'];
   if (failure === null || typeof failure !== 'object') return null;
-  const message = (failure as Record<string, unknown>)['message'];
-  return typeof message === 'string' && message.trim().length > 0 ? message : null;
+  const value = (failure as Record<string, unknown>)[field];
+  return typeof value === 'string' && value.trim().length > 0 ? value : null;
+}
+
+/**
+ * 读取 `run_code` 输出的 `failure.message`。
+ *
+ * 只为**存量记录**兜底：网关的 `extractAuditSummary` 修好之前，`run_code` 诊断的
+ * `message` 一律是 `Tool error: run_code`，真实错误只留在 `output.failure.message`。
+ * 排障包的用途是回看过去，不能只让新数据正确。
+ */
+function readCodeRunFailureMessage(output: unknown): string | null {
+  return readCodeRunFailureField(output, 'message');
 }
 
 /**
@@ -400,6 +435,16 @@ function classifyIssue(record: { message: string; output?: unknown }): IssueCate
   // 必须在这一步拦住，否则会漏进「需人工判断」。
   if (isInterruptedBySignal(record.output)) return 'user-abort';
   if (kind === 'timeout') return 'transport';
+  // `run_code` 的超时写在 `output.failure.kind`（`tools/code-tools.ts` 的
+  // `CODE_RUN_FAILURE_KINDS` 之一；预算耗尽时 runtime 基底返回 `timeout`），
+  // 顶层**没有** `kind` 字段：不补读这一层，同一次超时经 run_code 转述后就会
+  // 落进「需人工判断」——2026-12-04 排障包里 `run_code` 预算耗尽那条正是如此，
+  // 而同一份包里的 `sleep 120` 超时已按顶层 `kind` 正确归入 transport。同类事实
+  // 必须落在同一类别，否则「需人工判断」的信噪比会被分类规则自己稀释。
+  //
+  // 只收 `timeout`：`call-limit` / `blocked-tool` / `pending-approval` /
+  // `replay-divergence` / `invalid-output` 都是模型侧写法问题，仍留在 `other`。
+  if (readCodeRunFailureField(record.output, 'kind') === 'timeout') return 'transport';
 
   // 客户端断开必须在「传输标记」之前判：workflow 记录的 output 是数组，
   // 下面所有读字段的助手都拿不到东西，只能落到 `other`。
@@ -543,6 +588,57 @@ function hasRecordedBatchFailures(
 }
 
 /**
+ * `run_code` 的包装层错误是否已被它的子调用记录解释掉。
+ *
+ * 与 `hasRecordedBatchFailures` 是**同一个问题、同一套判据**，只是容器字段不同：
+ * `batch` 的子调用账本是 `results[]`、子调用 requestId 是 `${id}:${index}`；
+ * `run_code` 的是 `calls[]`、requestId 是 `${id}:code:${index}`
+ * （`tools/sandbox/handlers/code.ts` 的 `buildSubCallIdentity`）。
+ *
+ * 不补这一支的现场：一次 `grep` 参数写错会留下**两条** error ——
+ * 子调用（`call_x:code:0`，真实的 `Invalid regular expression`）与 run_code
+ * 本身（`call_x`，转述同一句话）。2026-12-03 的排障包里 5 组这样的重复把
+ * 「需人工判断」从 15 顶到 20。
+ *
+ * 三条保守边界（与 batch 一致，宁可多报不可误藏）：
+ * - `callsTruncated > 0` 或 `totalCalls !== calls.length` → 账本不完整，保留父记录；
+ * - 有失败子项但其 requestId 不在 `errorRequestIds` 里 → 说明它没被单独记成诊断，
+ *   父记录是唯一线索，保留；
+ * - `failure.kind !== 'exception'` → 这是 run_code **自身**的失败（超时 / 预算耗尽 /
+ *   审批中断），与子调用无关，必须保留。
+ */
+function hasRecordedCodeRunFailures(
+  output: unknown,
+  requestId: string,
+  errorRequestIds: ReadonlySet<string>,
+): boolean {
+  if (!output || typeof output !== 'object') return false;
+  const record = output as Record<string, unknown>;
+  if (!Array.isArray(record['calls'])) return false;
+  // 只有「代码被异常中断」才是子调用失败向上传播的形态；其余（timeout / budget /
+  // aborted）是 run_code 自己的问题，父记录不可删。
+  const failure = record['failure'];
+  if (failure === null || typeof failure !== 'object') return false;
+  if ((failure as Record<string, unknown>)['kind'] !== 'exception') return false;
+
+  const calls = record['calls'] as readonly unknown[];
+  // 审计接口可能截断子调用账本；未展示的子项也可能失败。
+  const truncated = record['callsTruncated'];
+  if (typeof truncated === 'number' && truncated > 0) return false;
+  const totalCalls = record['totalCalls'];
+  if (typeof totalCalls === 'number' && totalCalls !== calls.length) return false;
+
+  let hasFailure = false;
+  for (const [index, call] of calls.entries()) {
+    if (call && typeof call === 'object' && (call as Record<string, unknown>)['isError'] === true) {
+      if (!errorRequestIds.has(`${requestId}:code:${index}`)) return false;
+      hasFailure = true;
+    }
+  }
+  return hasFailure;
+}
+
+/**
  * 统计待排查问题。
  *
  * 「直接相加」会系统性虚高：诊断记录筛 `is_error = 1`，而错误日志是同一张表
@@ -585,20 +681,27 @@ export function summarizeIssues(input: {
   const errorRequestIds = new Set(
     errors.map((record) => record.requestId?.trim()).filter((id) => id !== undefined),
   );
-  const batchWrappers = new Set<string>();
-  const retainedBatches = new Set<string>();
+  // 包装层错误：`batch` 与 `run_code` 的子调用失败会各自独立成一条诊断，
+  // 父记录只是转述同一句话。两边的账本字段与子调用 requestId 前缀不同，
+  // 判据各自实现；共同点是「同一 requestId 只要有一条记录判『保留』就不能删」。
+  const wrapperDroppable = new Set<string>();
+  const wrapperRetained = new Set<string>();
   for (const record of errors) {
     const tool = 'filePath' in record ? (record.toolName ?? record.filePath) : record.source;
     const requestId = record.requestId?.trim();
-    if (tool !== 'batch' || !requestId) continue;
-    if (hasRecordedBatchFailures(record.output, requestId, errorRequestIds)) {
-      batchWrappers.add(requestId);
-    } else {
-      retainedBatches.add(requestId);
-    }
+    if (!requestId) continue;
+    const explainedByChildren =
+      tool === 'batch'
+        ? hasRecordedBatchFailures(record.output, requestId, errorRequestIds)
+        : tool === 'run_code'
+          ? hasRecordedCodeRunFailures(record.output, requestId, errorRequestIds)
+          : null;
+    if (explainedByChildren === null) continue;
+    if (explainedByChildren) wrapperDroppable.add(requestId);
+    else wrapperRetained.add(requestId);
   }
-  for (const requestId of batchWrappers) {
-    if (!retainedBatches.has(requestId)) categoriesByIdentity.delete(`request:${requestId}`);
+  for (const requestId of wrapperDroppable) {
+    if (!wrapperRetained.has(requestId)) categoriesByIdentity.delete(`request:${requestId}`);
   }
 
   const errorWorkers = input.workers.filter((worker) => worker.status === 'error').length;

@@ -33,7 +33,17 @@ export interface StreamCallbacks {
   inputParts?: InputImageContent[];
   providerId?: string;
   onEvent?: (event: RunEvent | StreamChunk) => void;
-  onDelta: (delta: string) => void;
+  /**
+   * 正文增量。
+   *
+   * 第二个参数携带该增量所属的**轮次**（`round`），仅当网关能确定时存在：
+   * attach 重放会把重放行的 `client_request_id`（`<req>:assistant:<n>`）解析成
+   * 轮次号下发；实时流的增量没有派生后缀，因此 `round` 为 `undefined`。
+   *
+   * 消费侧必须把 `undefined` 当成「未知」并退回启发式，**不得**当成第 0 轮 ——
+   * 否则实时输出会被误判成已提交轮而整段丢弃。
+   */
+  onDelta: (delta: string, event?: { round?: number }) => void;
   onThinkingStart?: (chunk: StreamThinkingStartChunk) => void;
   onThinkingDelta?: (chunk: StreamThinkingChunk) => void;
   onThinkingEnd?: (chunk: StreamThinkingEndChunk) => void;
@@ -577,9 +587,18 @@ export function createGatewayChunkDispatcher(input: {
     }
 
     switch (chunk.type) {
-      case 'text_delta':
-        callbacks.onDelta(extractRuntimeTextDelta(chunk.delta));
+      case 'text_delta': {
+        // 只在网关确实给出轮次时才传第二个参数：实时流没有派生后缀、`round` 为
+        // `undefined`，此时必须保持 `onDelta(delta)` 的**原样调用**（连 `undefined`
+        // 都不多传）——多传一个实参就会改变所有既有调用方看到的参数个数。
+        const deltaText = extractRuntimeTextDelta(chunk.delta);
+        if (chunk.round === undefined) {
+          callbacks.onDelta(deltaText);
+        } else {
+          callbacks.onDelta(deltaText, { round: chunk.round });
+        }
         return;
+      }
       case 'tool_call_delta':
         callbacks.onToolCall?.(chunk);
         callbacks.onEvent?.(chunk);

@@ -51,6 +51,7 @@ import { useTeamComposerDraft } from './use-team-composer-draft.js';
 import { useTeamConversationProviders } from './use-team-conversation-state-providers.js';
 import { useTeamConversationSnapshot } from './use-team-conversation-state-snapshot.js';
 import { useTeamConversationStreaming } from './use-team-conversation-state-streaming.js';
+import { writeRefCurrent } from '../../../utils/ref/ref-current.js';
 import type {
   TeamConversationState,
   UseTeamConversationStateOptions,
@@ -290,7 +291,10 @@ export function useTeamConversationState(
   }, [gatewayUrl, reload, sessionId, token]);
 
   const staleRunningResync = useStaleRunningResync({
-    hasActiveStream: recoveryActiveStream !== null,
+    // 与 chat 端同口径：传游标而不是布尔值。僵尸回合的 in-flight 占位仍在，
+    // `/recovery` 会一直返回 activeStream，按「有没有活跃流」判定会让「重新同步」
+    // 永不出现——而 team 的轮次本来就常由后台成员 / 其他端驱动，更需要这个出口。
+    activeStreamLastSeq: recoveryActiveStream?.lastSeq ?? null,
     isPageActive,
     onResync: handleStaleRunningResync,
     pendingInteractionCount: pendingPermissions.length + pendingQuestions.length,
@@ -343,6 +347,18 @@ export function useTeamConversationState(
     },
   );
 
+  /**
+   * `messages` 的 ref 镜像。
+   *
+   * 流层需要「读最新已提交消息」：① `tool_result` 判断该 `toolCallId` 是否已随
+   * 某轮提交（避免续跑时插占位段）；② attach 时反推「已提交到第几轮」，抑制重放。
+   * 传值闭包读到的是**渲染期快照**，而 attach 发生在 effect / 回调里，必须走 ref。
+   */
+  const messagesRef = useRef(messages);
+  useEffect(() => {
+    writeRefCurrent(messagesRef, messages);
+  }, [messages]);
+
   const {
     startStream,
     stopStream,
@@ -368,6 +384,7 @@ export function useTeamConversationState(
     childSessions,
     setChildSessions,
     setMessages,
+    getMessages: () => messagesRef.current,
     setSessionStateStatus,
     setPendingPermissions,
     setPendingQuestions,

@@ -33,12 +33,18 @@ import type {
   ChatMessagePart,
 } from '../../../components/conversation-runtime/messages/support.js';
 import { shouldShowRunEventInTranscript } from '../../../components/conversation-runtime/messages/transcript-visibility.js';
+import { readAssistantTracePayload } from '../../../components/conversation-runtime/messages/trace-codec.js';
 import { isAutoAcceptEnabled } from '../../../components/conversation-runtime/session/permission-auto-respond.js';
 import {
   createRoundAssistantRequestId,
-  resolveNextAssistantRoundIndex,
+  hasMatchingPersistedToolCallIds,
+  resolveAttachCommitRoundIndex,
 } from '../../../components/conversation-runtime/stream/round-request-id.js';
-import { resolveTrailingRequestBaseId } from '../../../components/conversation-runtime/messages/request-id.js';
+import {
+  resolveBaseRequestId,
+  resolveTrailingRequestBaseId,
+  resolveTrailingRequestRoundIndex,
+} from '../../../components/conversation-runtime/messages/request-id.js';
 import type { RecoveredActiveAssistantStream } from '../../../components/conversation-runtime/stream/stream-recovery.js';
 import {
   hasGatewayAdvancedRound,
@@ -69,6 +75,7 @@ import {
 } from '../../../hooks/gateway/useGatewayClient.js';
 import type { ChatSettingsModel } from '../../../utils/chat/chat-session-defaults.js';
 import { logger } from '../../../utils/log/logger.js';
+import { writeRefCurrent } from '../../../utils/ref/ref-current.js';
 import { reconcileToolSettlement } from './tool-settlement-reconciliation.js';
 import { hasRenderableRoundContent } from './final-round-confirmation.js';
 import { resolveStreamTerminalStatus } from '../state/resolve-stream-terminal-status.js';
@@ -166,6 +173,7 @@ export function runSessionAttachEffect(deps: SessionAttachDeps): (() => void) | 
     attachTerminalReloadRef,
     attachEligibilitySignatureRef,
     attachOwnerSessionIdRef,
+    attachCommitCursorRef,
     attachRetryExhausted,
     attachRetryScheduledSessionId,
     cancelAttachRetry,
@@ -457,6 +465,28 @@ export function runSessionAttachEffect(deps: SessionAttachDeps): (() => void) | 
   attachOwnerSessionIdRef.current = sid;
   const attachSessionViewEpoch = currentSessionViewRef.current.epoch;
   const initialText = recoveredStreamSnapshot?.text ?? '';
+  /**
+   * 本次 attach 是否从「已开始的一轮」接续（重连 / 重新附着）。
+   *
+   * 判据是 recovery 快照里已经带了正文：那说明这一轮在断开前就已在生成，
+   * 本次 attach 是**继续它**，而不是开新轮。只有这种情形才该沿用上次提交的
+   * 轮次号（见 `resolveCommitRoundIndex`）——正常推进到下一轮时快照为空，
+   * 沿用会把两个不同轮次压成同一个号。
+   */
+  const attachResumedMidRound = initialText.trim().length > 0;
+  /**
+   * 本次 attach 期间收到过「网关已在重放已落库内容」的证据（有 delta 被抑制）。
+   *
+   * 它与 `sawFreshAttachContent` 一起回答一个只靠 `accumulated` 答不出的问题：
+   * 收尾时手里这段正文，是**本次新生成的**，还是**网关早就落库、只是重放了一遍**？
+   * 仅看 `accumulated` 非空就提交，会把后者再提交一次 —— 每接一次多一条副本，
+   * 而副本的轮次号又从历史反推（越推越大），于是重复逐次累积（现场：一次交互后
+   * 整段历史重复，刷新才恢复）。
+   */
+  let sawReplayedAttachContent = false;
+  const replayedToolCallIds = new Set<string>();
+  /** 本次 attach 期间收到过**未被抑制**的新内容（正文或思考）。 */
+  let sawFreshAttachContent = false;
   const initialThinkingBlocks = recoveredStreamSnapshot?.thinkingBlocks ?? [];
   const initialThinking = joinStreamingThinkingTexts(initialThinkingBlocks);
   const initialUsage = recoveredStreamSnapshot?.usage ?? null;
@@ -510,8 +540,30 @@ export function runSessionAttachEffect(deps: SessionAttachDeps): (() => void) | 
   let accumulatedSegments: ChatMessagePart[] = [];
   // 轮次边界状态：恢复快照里的 usage.round 属于「已完成的轮次」，因此当前正在
   // 累积的是它的下一轮。
-  let lastCompletedRoundIndex: number | null = initialUsage?.round ?? null;
+  //
+  // **usage.round 缺失时必须用本地历史兜底**：暂停（等审批 / 等回答）会清掉网关
+  // runtime thread，`/recovery` 的 usage 随之缺失。此时若让 lastCompletedRoundIndex
+  // 停在 null，重放补发的「已提交轮」`text_delta` 就完全无法按轮切分 —— 它们会被
+  // 重新攒进 accumulated，收尾时再提交成一条，同一段回复于是出现两次。
+  const persistedTrailingRoundIndex = resolveTrailingRequestRoundIndex(messagesRef.current);
+  let lastCompletedRoundIndex: number | null = initialUsage?.round ?? persistedTrailingRoundIndex;
   let currentRoundIndex = (lastCompletedRoundIndex ?? 0) + 1;
+  /**
+   * 重放抑制：attach 从 `seq 0` 重放时，网关会把**已提交轮**的增量再推一遍。
+   *
+   * `text_delta` 事件不带轮次字段（见 `packages/shared/src/index.ts` 的
+   * `RunStreamTextDeltaChunk`），而 `usage` 只在轮**结束**时下发 —— 客户端在轮结束
+   * 前拿不到任何「这段属于第几轮」的标签。于是暂停续跑的场景里，重放内容会被
+   * 当成新输出重新累积，收尾时提交成第二条消息。
+   *
+   * 判据：usage 缺失（说明刚经历暂停）且本地已有已提交轮。此时先丢弃增量，直到
+   * 收到 `usage.round >= 已提交轮次` —— 那证明重放已经追上落库进度，之后的内容
+   * 才是真正的新轮次。
+   *
+   * 抑制期间用户不会看到空白：已提交轮由恢复快照 / 本地历史正常渲染。
+   */
+  let suppressReplayedRoundContent =
+    initialUsage?.round === undefined && persistedTrailingRoundIndex !== null;
   /**
    * 提交轮次消息时用来构造/反推身份的 base 请求 id。
    *
@@ -564,16 +616,93 @@ export function runSessionAttachEffect(deps: SessionAttachDeps): (() => void) | 
    * 因此提交时再从已落库消息里反推一次（与网关 `deriveResumeRound` 同一语义），
    * 取两者较大值：既不重复历史轮次，也不回退已推进的本地轮次。
    */
-  const resolveCommitRoundIndex = (baseRequestId: string | null): number => {
-    const fallbackRound = Math.max((lastCompletedRoundIndex ?? 0) + 1, currentRoundIndex);
-    if (!baseRequestId) {
-      return fallbackRound;
+  /**
+   * 本次 attach 是否已经提交过轮次。
+   *
+   * `attachResumedMidRound` 是 effect 内的常量，整个 attach 生命周期都不变；而一次
+   * attach 期间完全可能因工具调用推进多轮。没有这道栅栏时，第二轮的提交会看到上一轮
+   * 刚写进 `attachCommitCursorRef` 的同 base 记录并把它复用 —— 两轮被压成同一个
+   * `clientRequestId`，后一轮直接覆盖前一轮（**丢内容**，比重复更糟）。
+   *
+   * 所以「沿用上次提交的号」只对**本次 attach 的第一次提交**开放：那正是「重连后
+   * 重新走一遍收尾」的场景，也是重复的唯一来源。
+   */
+  let committedInThisAttach = false;
+  /**
+   * 取历史里 `base:assistant:<round>` 那条消息的正文。
+   *
+   * 用途见 `resolveAttachCommitRoundIndex` 的「四个条件」最后一条：复用轮次号前
+   * 必须确认本次正文包含上次提交的那份，否则会把「同一请求的下一轮」写成上一轮的
+   * 号并**覆盖**它。历史里找不到时返回 `null`（不复用）。
+   */
+  const findCommittedRoundText = (base: string, round: number): string | null => {
+    const target = createRoundAssistantRequestId(base, round);
+    for (const message of messagesRef.current ?? []) {
+      if (message.clientRequestId !== target) continue;
+      return readAssistantTracePayload(message)?.text ?? '';
     }
-    return resolveNextAssistantRoundIndex({
-      clientRequestId: baseRequestId,
-      fallbackRound,
+    return null;
+  };
+  /**
+   * 提交轮次号。判定逻辑全部在 `resolveAttachCommitRoundIndex`（纯函数、有单测），
+   * 这里只负责取现场：轮次下界、历史、上次提交身份与正文、是否从已开始的一轮接续。
+   */
+  const resolveCommitRoundIndex = (baseRequestId: string | null): number => {
+    const previousCommit = attachCommitCursorRef.current;
+    const previousCommittedText =
+      baseRequestId !== null && previousCommit !== null && previousCommit.base === baseRequestId
+        ? findCommittedRoundText(baseRequestId, previousCommit.round)
+        : null;
+    return resolveAttachCommitRoundIndex({
+      baseRequestId,
+      committedInThisAttach,
+      fallbackRound: Math.max((lastCompletedRoundIndex ?? 0) + 1, currentRoundIndex),
       messages: messagesRef.current,
+      pendingText: accumulated,
+      previousCommittedText,
+      previousCommit,
+      resumedMidRound: attachResumedMidRound,
     });
+  };
+  /**
+   * 这段增量是否属于「已提交轮的补发」。
+   *
+   * ## 优先用网关下发的 `round`
+   *
+   * attach 重放时网关会从重放行的 `client_request_id`（`<req>:assistant:<n>`）
+   * 解析出轮次号并注入 `text_delta` / `thinking_delta`（见网关
+   * `stream-routes-plugin.ts` 的 `withReplayRound`）。这是**精确**判据：重放已提交轮
+   * 时 `round <= 已提交轮次` 恒成立，不存在内容相似度的误判。
+   *
+   * ## 没有 `round` 时退回启发式
+   *
+   * 实时流（非重放）的增量没有派生后缀，网关不注入 `round` ⇒ `undefined`。
+   * 此时必须退回 `suppressReplayedRoundContent`（基于「usage 缺失 + 本地已有
+   * 已提交轮」的保守估计）。
+   *
+   * **绝不能把 `undefined` 当成第 0 轮**：那会把实时输出整段当成重放内容丢弃。
+   */
+  const isReplayedCommittedRound = (round: number | undefined): boolean => {
+    if (round !== undefined) {
+      if (persistedTrailingRoundIndex === null || round > persistedTrailingRoundIndex) {
+        /**
+         * 网关明确说「这是新轮」⇒ 立刻解除启发式抑制。
+         *
+         * 这一步**不能省**：`suppressReplayedRoundContent` 原本只有一个解除点
+         * （收到 `usage.round >= 已提交轮次`）。而 `usage` 并非每轮都下发 ——
+         * 纯文本回复、上游不回传用量时它根本不出现，开关就会**永久为 true**，
+         * 此后所有实时 delta（`round === undefined`）都被当成重放内容丢弃，
+         * 用户看到的是「attach 之后内容永远不动」。
+         *
+         * 有了这一条，「新轮已开始」这个事实由**带轮次的 delta** 直接证明，
+         * 不再依赖 `usage` 是否到达。
+         */
+        suppressReplayedRoundContent = false;
+        return false;
+      }
+      return true;
+    }
+    return suppressReplayedRoundContent;
   };
   const reasoningSegmentMeta = new Map<string, { blockKey: string }>();
   let pendingThinkingFlushFrame: number | null = null;
@@ -694,6 +823,62 @@ export function runSessionAttachEffect(deps: SessionAttachDeps): (() => void) | 
       toolCalls: liveToolCalls,
     });
 
+  /**
+   * 手里的这段正文是否**已经在历史里落库**（同一 base 请求 + 正文完全相同）。
+   *
+   * 这是「纯重放不提交」的**内容级**判据。它与 `sawReplayedAttachContent` /
+   * `sawFreshAttachContent` 回答同一个问题（这段是新的还是网关早就有的），但两者
+   * 的证据强度不同：
+   *
+   * - 过程级（`sawFreshAttachContent`）只能证明「有没有一条 delta 没被抑制」。而抑制
+   *   本身是启发式（`suppressReplayedRoundContent`）—— 它误伤时会把**真正的新输出**
+   *   全部丢掉，于是过程级判据得出「本次没有新内容」，进而跳过提交 ⇒ **丢内容**。
+   * - 内容级直接看历史：库里已经有逐字相同的这一段 ⇒ 提交它只会产生副本；库里没有
+   *   ⇒ 不管过程级怎么判，都必须提交。
+   *
+   * 三条收窄缺一不可：
+   * - **同一 base 请求**：不同请求恰好正文相同（模型重复同一句话）时不得判成已落库；
+   * - **正文完全相同**（trim 后）：前缀 / 部分重叠都可能说明本轮还在生成，不算已落库；
+   * - **base 必须已知**：推不出请求身份时返回 false（保守提交）。
+   */
+  const isAccumulatedAlreadyPersisted = (): boolean => {
+    const history = messagesRef.current ?? [];
+    const text = accumulated.trim();
+    if (text.length === 0) {
+      return hasMatchingPersistedToolCallIds(
+        collectCommittedToolCallIds(history),
+        new Set([...liveToolCalls.keys(), ...replayedToolCallIds]),
+      );
+    }
+    const base = attachStreamClientRequestId;
+    if (!base) return false;
+    for (const message of history) {
+      if (message.role !== 'assistant') continue;
+      if (resolveBaseRequestId(message.clientRequestId) !== base) continue;
+      if ((readAssistantTracePayload(message)?.text ?? '').trim() === text) return true;
+    }
+    return false;
+  };
+
+  /**
+   * 本次 attach 手里的内容是否**全部来自网关重放 / recovery 快照**，因而无需再提交。
+   *
+   * 四条同时成立才判定为纯重放，任一条不成立就保守提交（宁可重复，不可丢内容）：
+   * - `sawReplayedAttachContent`：确实看到过被抑制的重放增量；
+   * - `!sawFreshAttachContent`：本次没有收到未被抑制的新内容；
+   * - 无待处理交互：等审批 / 等回答时那一轮必须落成消息，否则气泡一消失正文就丢了；
+   * - `isAccumulatedAlreadyPersisted()`：**并且**库里确实已有逐字相同的这一段。
+   *
+   * 最后一条是安全网：前三条是启发式，单独使用会在「抑制误伤」时静默丢内容；
+   * 加上内容级证据后，只有「确认已落库」才跳过。
+   */
+  const isReplayedOnlyAttachContent = (): boolean =>
+    sawReplayedAttachContent &&
+    !sawFreshAttachContent &&
+    !pausedForPermission &&
+    !pausedForQuestion &&
+    isAccumulatedAlreadyPersisted();
+
   // Mirror the main stream handler's round-boundary commit logic so attach
   // (session-recovery) keeps the same per-round assistant-message structure
   // the gateway persists.
@@ -706,6 +891,16 @@ export function runSessionAttachEffect(deps: SessionAttachDeps): (() => void) | 
     // Cancel pending RAF before resetting thinking buffers below.
     cancelThinkingFlush();
     cancelSegmentsFlush();
+    /**
+     * **纯重放不提交（轮边界出口）。**
+     *
+     * `onDelta` / `onThinkingDelta` 会把「已提交轮的重放增量」丢掉，但 `accumulated`
+     * 的初值是 `recoveredStreamSnapshot.text` —— 收尾时它仍然非空，于是每次 attach
+     * 都把网关早就落库的那段再提交一遍。判据见 `isReplayedOnlyAttachContent`。
+     */
+    if (isReplayedOnlyAttachContent()) {
+      return null;
+    }
     // base 只算一次：轮次号与提交身份必须来自同一个请求，否则会出现
     // 「轮次号按 A 请求反推、身份按 B 请求写入」的撕裂。
     const commitBaseRequestId = resolveAttachBaseRequestId();
@@ -742,6 +937,15 @@ export function runSessionAttachEffect(deps: SessionAttachDeps): (() => void) | 
       timestamp,
     });
     if (!committed) return null;
+    committedInThisAttach = true;
+    // 记住本次提交身份：重连后的 attach 会沿用它，让收尾命中同身份替换
+    // 而不是追加一条（见 `resolveCommitRoundIndex` 的注释）。
+    if (commitBaseRequestId) {
+      writeRefCurrent(attachCommitCursorRef, {
+        base: commitBaseRequestId,
+        round: commitRoundIndex,
+      });
+    }
     // 该轮的工具 id 从此属于「已提交」（必须在 `liveToolCalls.clear()` 之前取）。
     for (const toolCallId of liveToolCalls.keys()) {
       committedToolCallIds.add(toolCallId);
@@ -1012,6 +1216,11 @@ export function runSessionAttachEffect(deps: SessionAttachDeps): (() => void) | 
               firstTokenObservedAt = event.occurredAt ?? Date.now();
               setActiveStreamFirstTokenLatencyMs(firstTokenObservedAt - requestStartedAt);
             }
+            if (committedToolCallIds.has(event.toolCallId)) {
+              sawReplayedAttachContent = true;
+              replayedToolCallIds.add(event.toolCallId);
+              return;
+            }
             // 与主链路一致：新一轮可能以裸工具调用开头，只用网关轮次信号切轮。
             closeRoundIfGatewayAdvanced({ gatewayOnly: true });
             const previous = liveToolCalls.get(event.toolCallId);
@@ -1084,6 +1293,16 @@ export function runSessionAttachEffect(deps: SessionAttachDeps): (() => void) | 
           if (event.type === 'usage') {
             // 与主链路一致：记录网关回报的已完成轮次，边界在下一轮内容到达时应用。
             lastCompletedRoundIndex = Math.max(lastCompletedRoundIndex ?? 0, event.round);
+            // 重放已追上落库进度：解除抑制，之后的内容才是真正的新轮次。
+            // 判据用 `>=`（而不是 `>`）：重放到「已提交轮」这一拍时，该轮内容已经
+            // 全部补发完毕，后续增量必然属于下一轮。
+            if (
+              suppressReplayedRoundContent &&
+              persistedTrailingRoundIndex !== null &&
+              event.round >= persistedTrailingRoundIndex
+            ) {
+              suppressReplayedRoundContent = false;
+            }
             // `accumulatedUsage` 是恢复快照的重建材料（语义偏历史），刻意不带到达时刻；
             // 下面这份是本端 UI 状态，必须带——否则 attach 期间的上下文仪表会一直
             // 冻结在上一轮（`resolveContextInflightTokens` 拿不到时刻就返回 0）。
@@ -1259,11 +1478,19 @@ export function runSessionAttachEffect(deps: SessionAttachDeps): (() => void) | 
             appendAssistantEventMessages([event]);
           }
         },
-        onDelta: (delta) => {
+        onDelta: (delta, deltaMeta) => {
           if (!isCurrentSessionRequest(sid, attachSessionViewEpoch) || stoppingStreamRef.current) {
             return;
           }
           noteAttachActivity();
+          // 重放已提交轮的内容：不累积（判据见 `isReplayedCommittedRound`）。
+          // 放在 ensureAttachStateInitialized 之前，避免为一段不会渲染的内容建流式状态。
+          const replayedDelta = isReplayedCommittedRound(deltaMeta?.round);
+          if (replayedDelta) {
+            sawReplayedAttachContent = true;
+            return;
+          }
+          sawFreshAttachContent = true;
           ensureAttachStateInitialized();
           if (firstTokenObservedAt === null) {
             firstTokenObservedAt = Date.now();
@@ -1302,6 +1529,12 @@ export function runSessionAttachEffect(deps: SessionAttachDeps): (() => void) | 
             return;
           }
           noteAttachActivity();
+          // 重放已提交轮的思考内容：与 `onDelta` 同口径丢弃（判据见 `isReplayedCommittedRound`）。
+          if (isReplayedCommittedRound(chunk.round)) {
+            sawReplayedAttachContent = true;
+            return;
+          }
+          sawFreshAttachContent = true;
           ensureAttachStateInitialized();
           // Mirror the main stream handler: reasoning chunks are real model
           // output, so capturing first-token latency here keeps the assistant
@@ -1421,7 +1654,27 @@ export function runSessionAttachEffect(deps: SessionAttachDeps): (() => void) | 
             : resolvedStopReason === 'error'
               ? 'error'
               : 'completed';
-          if (hasRenderableAssistantReply || !wasCancelled) {
+          /**
+           * **纯重放不提交（收尾出口）。**
+           *
+           * `closeCurrentAttachRoundIntoMessage`（轮边界出口）已有同一条守卫，但
+           * `onDone` **不走那里** —— 它直接 `finalizeStreamMessage`。于是「本次
+           * attach 只是重放了网关早已落库的内容」这个事实在收尾出口完全没被利用：
+           * `accumulated` 的初值是 recovery 快照正文，收尾时它仍然非空，
+           * `finalizeStreamMessage` 就再落一条副本。多次 attach（切会话回来、
+           * 断线重连、审批续跑）会逐次累积 —— 现场就是「一次交互后整段历史重复，
+           * 刷新才恢复」（刷新不再有本地副本，网关的 orderedParts 是完整的）。
+           *
+           * 两条额外排除（与轮边界出口同口径，都是「宁可重复，不可丢内容」）：
+           * - `wasCancelled`：「已停止」是必须留痕的终态，不适用「内容已落库」；
+           * - `isPausedForPermission`：`stopReason === 'tool_permission'` 时这一轮
+           *   必须落成消息，否则气泡一消失、正文与工具卡整段丢失。注意它**不能**
+           *   只靠闭包变量 `pausedForPermission` —— attach 接上时流可能已经处于暂停，
+           *   `onDone` 直接带 `tool_permission` 而没先发过 permission 事件。
+           */
+          const skipFinalizeForReplayedOnly =
+            !wasCancelled && !isPausedForPermission && isReplayedOnlyAttachContent();
+          if ((hasRenderableAssistantReply || !wasCancelled) && !skipFinalizeForReplayedOnly) {
             const attachMsgId =
               currentAssistantStreamMessageIdRef.current ?? makeOrderedMessageId();
             const finalized = finalizeStreamMessage({
@@ -1579,9 +1832,23 @@ export function runSessionAttachEffect(deps: SessionAttachDeps): (() => void) | 
           // 结束（idle + 无恢复流）时 disposition 会转入 terminal 并取消重试，
           // 因此重试天然有界，不会形成空转循环。
           if (sessionStateStatus === 'running') {
+            // 「网关说没有活跃流」与「attach 打开后 0 事件 EOF」是同一类等待：这一轮
+            // attach 没有产出任何事件。两者共用 `silentCloses` 计数器并递增退避到 10s
+            // 封顶——固定 1s 会在长工具执行期间形成每秒一次的建连 / 断开，界面持续抖动。
+            const silentProgress = attachProgressRef.current;
+            if (silentProgress.sessionId !== sid) {
+              attachProgressRef.current = {
+                ...createInitialAttachProgressState(),
+                sessionId: sid,
+              };
+            }
+            attachProgressRef.current.silentCloses += 1;
             scheduleAttachRetry({
               sessionId: sid,
-              delayMs: 1000,
+              delayMs: resolveSilentCloseRetryDelayMs(attachProgressRef.current.silentCloses),
+              // 网关尚未暴露活跃流是续跑接管期间的正常等待，不是传输故障；
+              // 不应把等待状态显示成持续的黄色重连提示。
+              silent: true,
               beforeRetry: () => {
                 if (getActiveSessionId() !== sid) {
                   return 'abort';
@@ -1595,10 +1862,9 @@ export function runSessionAttachEffect(deps: SessionAttachDeps): (() => void) | 
             cancelAttachRetry();
           }
           setStreamError(null);
-          void loadCurrentSessionSnapshot(sid, {
-            expectedSessionViewEpoch: attachSessionViewEpoch,
-            messageLimit: INITIAL_TURN_LIMIT,
-          }).catch(() => undefined);
+          // 等待运行线程可 attach 时不要反复重载转录：已有消息与恢复快照继续呈现，
+          // 避免快照对账在每次重试间造成列表高度/滚动位置跳动。运行态由既有轮询更新，
+          // 新增流事件则由 attach 在成功后补齐。
           return;
         }
 

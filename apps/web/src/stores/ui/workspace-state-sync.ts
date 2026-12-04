@@ -78,6 +78,16 @@ let applyingRemote = false;
  */
 let localDirty = false;
 let lastPushed = '';
+/**
+ * 本地现场的改动代次：`schedulePush` 每被触发一次就 +1。
+ *
+ * 用途是回答「这次推送在途期间现场又变了吗」—— 原先的写法在推送成功后重新
+ * `buildSnapshot()` + `JSON.stringify` 再比一次，而 `buildSnapshot` 会枚举整个
+ * localStorage 并对每个工作区的标签逐个 `JSON.parse`。推送是高频动作（拖面板、
+ * 切标签、开文件都会触发），这份重复开销落在主线程上。代次比较是 O(1) 的等价判据：
+ * 只要订阅路径（store + `BROWSER_STATE_CHANGED_EVENT`）任一触发过，代次就不同。
+ */
+let localRevision = 0;
 let pushTimer: ReturnType<typeof setTimeout> | null = null;
 let pushSeq = 0;
 /**
@@ -228,6 +238,7 @@ function resetModuleState(): void {
   applyingRemote = false;
   localDirty = false;
   lastPushed = '';
+  localRevision = 0;
   pushSeq = 0;
   // 让队列里尚未执行的推送失效（它们属于上一个 scope，执行时不能读新账号的状态）。
   scopeGeneration += 1;
@@ -239,6 +250,7 @@ function schedulePush(): void {
   // 首次 GET 完成前的改动可能只是应用启动自身写入的状态，是否算「用户意图」交给
   // bootstrap 的内容对比判定；只有决策完成后的改动才无条件标记 dirty。
   if (remoteReady) localDirty = true;
+  localRevision += 1;
   if (pushTimer !== null) clearTimeout(pushTimer);
   pushTimer = setTimeout(() => {
     pushTimer = null;
@@ -274,6 +286,8 @@ async function pushNow(generation: number): Promise<void> {
   // 重则把本机现场写进另一个账号的记录。等新 bootstrap 重置 scope 之后再推。
   if (authState.email !== scope.email) return;
 
+  // 先记代次再取快照：之后任何变化都会让它不等，从而把 dirty 留到下一次推送。
+  const revisionAtSnapshot = localRevision;
   const payload = buildSnapshot();
   // 动作函数已被 `readPersistedUiStateSnapshot` 剔除；这里比较的是真正会落库的内容。
   const serialized = JSON.stringify(payload);
@@ -288,11 +302,13 @@ async function pushNow(generation: number): Promise<void> {
   const requestSeq = pushSeq + 1;
   pushSeq = requestSeq;
   try {
+    // 写入响应刻意不回传快照（只有 `updatedAt` / `byteSize`），这里不需要它。
     await createSettingsClient(scope.gatewayUrl).putWorkspaceState(token, payload);
     if (requestSeq !== pushSeq || currentScope !== scope) return;
     lastPushed = serialized;
-    // 推送在途期间又改过本地：内容已经不同，dirty 要保留到下一次推送成功。
-    if (JSON.stringify(buildSnapshot()) === serialized) {
+    // 推送在途期间又改过本地：代次已前进，dirty 要保留到下一次推送成功。
+    // （旧实现这里重新 `buildSnapshot()` + 全量序列化再比一次，属于纯重复开销。）
+    if (revisionAtSnapshot === localRevision) {
       localDirty = false;
     }
     writeMeta({ ownerEmail: scope.email, pendingPush: false });

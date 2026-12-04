@@ -41,7 +41,7 @@ describe('useStaleRunningResync', () => {
 
   it('running 且持续无活跃流超过阈值后才标记 stale', () => {
     const { hook } = renderStaleHook({
-      hasActiveStream: false,
+      activeStreamLastSeq: null,
       isPageActive: true,
       pendingInteractionCount: 0,
       onResync: vi.fn(),
@@ -62,9 +62,30 @@ describe('useStaleRunningResync', () => {
     expect(hook.result.current.stale).toBe(true);
   });
 
-  it('出现活跃流后不标记 stale，并复位已开始的计时', () => {
+  it('活跃流游标持续推进时不标记 stale（长工具执行不算卡住）', () => {
     const { hook, rerenderWith } = renderStaleHook({
-      hasActiveStream: false,
+      activeStreamLastSeq: 1,
+      isPageActive: true,
+      pendingInteractionCount: 0,
+      onResync: vi.fn(),
+      sessionId: 's1',
+      status: 'running',
+    });
+
+    // 每 30s 前进一格：累计远超 5 分钟，但每一格都重置了停滞计时。
+    for (let seq = 2; seq <= 14; seq += 1) {
+      act(() => {
+        vi.advanceTimersByTime(30_000);
+      });
+      rerenderWith({ activeStreamLastSeq: seq });
+    }
+
+    expect(hook.result.current.stale).toBe(false);
+  });
+
+  it('活跃流存在但游标停滞超过 5 分钟后给出恢复入口', () => {
+    const { hook } = renderStaleHook({
+      activeStreamLastSeq: 7,
       isPageActive: true,
       pendingInteractionCount: 0,
       onResync: vi.fn(),
@@ -73,19 +94,19 @@ describe('useStaleRunningResync', () => {
     });
 
     act(() => {
-      vi.advanceTimersByTime(59_000);
-    });
-    rerenderWith({ hasActiveStream: true });
-
-    act(() => {
-      vi.advanceTimersByTime(120_000);
+      vi.advanceTimersByTime(299_000);
     });
     expect(hook.result.current.stale).toBe(false);
+
+    act(() => {
+      vi.advanceTimersByTime(2_000);
+    });
+    expect(hook.result.current.stale).toBe(true);
   });
 
   it('paused 且有亟待处理交互时是正常等待态，不参与判定', () => {
     const { hook } = renderStaleHook({
-      hasActiveStream: false,
+      activeStreamLastSeq: null,
       isPageActive: true,
       pendingInteractionCount: 1,
       onResync: vi.fn(),
@@ -101,7 +122,7 @@ describe('useStaleRunningResync', () => {
 
   it('paused 且无待办交互（状态残留）超过阈值后依然给出恢复入口', () => {
     const { hook } = renderStaleHook({
-      hasActiveStream: false,
+      activeStreamLastSeq: null,
       isPageActive: true,
       pendingInteractionCount: 0,
       onResync: vi.fn(),
@@ -119,7 +140,7 @@ describe('useStaleRunningResync', () => {
 
   it('页面切后台时不累计计时', () => {
     const { hook, rerenderWith } = renderStaleHook({
-      hasActiveStream: false,
+      activeStreamLastSeq: null,
       isPageActive: true,
       pendingInteractionCount: 0,
       onResync: vi.fn(),
@@ -144,7 +165,7 @@ describe('useStaleRunningResync', () => {
   it('resync 调用 onResync 并复位 stale 与计时', async () => {
     const onResync = vi.fn(async () => undefined);
     const { hook } = renderStaleHook({
-      hasActiveStream: false,
+      activeStreamLastSeq: null,
       isPageActive: true,
       pendingInteractionCount: 0,
       onResync,
@@ -172,7 +193,7 @@ describe('useStaleRunningResync', () => {
 
   it('会话切换时复位 stale', () => {
     const { hook, rerenderWith } = renderStaleHook({
-      hasActiveStream: false,
+      activeStreamLastSeq: null,
       isPageActive: true,
       pendingInteractionCount: 0,
       onResync: vi.fn(),

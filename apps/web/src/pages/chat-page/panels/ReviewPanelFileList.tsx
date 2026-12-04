@@ -21,6 +21,14 @@ function formatScopeLabel(changeScope: ChangeScope): string {
  */
 const MAX_DIR_SEGMENTS = 1;
 
+const SOURCE_KIND_LABELS: Record<string, string> = {
+  structured_tool_diff: '工具记录',
+  session_snapshot: '会话快照',
+  restore_replay: '恢复记录',
+  workspace_reconcile: '工作区扫描',
+  manual_revert: '手动回滚',
+};
+
 function splitFilePath(filePath: string): { readonly dir: string; readonly name: string } {
   const segments = filePath.split(/[/\\]+/).filter((segment) => segment.length > 0);
   const name = segments.at(-1);
@@ -92,6 +100,16 @@ function ReviewPanelFileButton({
         ) : null}
         {merged.toolName ? (
           <span className="review-panel-file-button__tool">{merged.toolName}</span>
+        ) : null}
+        {group.sourceKinds.length > 0 ? (
+          <span
+            className="review-panel-file-button__source"
+            title="变更记录来源类别，不代表最终 diff 块的归属"
+          >
+            {group.sourceKinds
+              .map((sourceKind) => SOURCE_KIND_LABELS[sourceKind] ?? sourceKind)
+              .join(' · ')}
+          </span>
         ) : null}
       </span>
     </button>

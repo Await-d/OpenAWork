@@ -278,7 +278,12 @@ export {
 } from './session/composer-input-history.js';
 export type { ComposerInputHistoryClient } from './session/composer-input-history.js';
 export { createSubCallOutputClient } from './session/sub-call-output.js';
-export type { SubCallOutputClient, SubCallOutputRecord } from './session/sub-call-output.js';
+export type {
+  SubCallOutputBatchEntry,
+  SubCallOutputBatchResult,
+  SubCallOutputClient,
+  SubCallOutputRecord,
+} from './session/sub-call-output.js';
 export { createComposerQueueClient } from './session/composer-queue.js';
 export type {
   ComposerQueueAttachment,
@@ -427,8 +432,21 @@ export type {
   PluginMarketListing,
   PluginMarketSource,
   PluginReloadResponse,
+  PluginUiOverlay,
+  PluginUiOverlayState,
+  PluginUiOverlaysResponse,
   PluginsClient,
 } from './infra/plugins.js';
+
+export { createHooksClient } from './infra/hooks.js';
+export type {
+  GatewayHookSourceLayer,
+  GatewayHooksDiscovery,
+  GatewayHooksTrust,
+  GatewayHookSpec,
+  HooksClient,
+  HooksClientOptions,
+} from './infra/hooks.js';
 
 export { createHealthClient, isGatewayHealthy } from './infra/health.js';
 export { createMessageLimitsClient } from './infra/message-limits.js';
@@ -652,6 +670,7 @@ export type {
   SettingsWorkspaceBookmark,
   SettingsWorkspaceStatePayload,
   SettingsWorkspaceStateResponse,
+  SettingsWorkspaceStateWriteResponse,
 } from './infra/settings.js';
 
 export { createSkillsClient } from './infra/skills.js';

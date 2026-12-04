@@ -6,12 +6,25 @@ import {
 } from './run-session-attach-effect.js';
 import type { SessionAttachDeps } from './session-attach-deps.js';
 
-function createHarness() {
+type AttachToActiveStream = SessionAttachDeps['client']['attachToActiveStream'];
+
+function createHarness(
+  attachResult: Awaited<ReturnType<AttachToActiveStream>> = { status: 'attached' },
+) {
   const ref = <T>(current: T) => ({ current });
-  let handlers: Parameters<SessionAttachDeps['client']['attachToActiveStream']>[1] | undefined;
+  let handlers: Parameters<AttachToActiveStream>[1] | undefined;
   const openBrowserPreview = vi.fn();
   const setBrowserPreviewUrl = vi.fn();
   const setEditorMode = vi.fn();
+  const scheduleAttachRetry = vi.fn<SessionAttachDeps['scheduleAttachRetry']>();
+  const cancelAttachRetry = vi.fn();
+  const loadCurrentSessionSnapshot = vi
+    .fn<SessionAttachDeps['loadCurrentSessionSnapshot']>()
+    .mockResolvedValue(undefined);
+  const attachToActiveStream = vi.fn<AttachToActiveStream>(async (_sid, callbacks) => {
+    handlers = callbacks;
+    return attachResult;
+  });
   const activeSessionRef = ref<string | null>('session-1');
   const values = {
     activeGatewayStreamSessionId: null,
@@ -31,11 +44,16 @@ function createHarness() {
     attachRetryScheduledSessionId: null,
     attachRetryExhausted: false,
     attachAttemptedSessionRef: ref(null),
+    attachTerminalReloadRef: ref(null),
     attachOwnerSessionIdRef: ref(null),
     attachEligibilitySignatureRef: ref(null),
     attachAttemptWindowRef: ref({ sessionId: 'session-1', count: 0, startedAt: 0 }),
     attachProgressRef: ref(createInitialAttachProgressState()),
     lastAttachAttemptTimestampRef: ref(0),
+    messagesRef: ref([]),
+    scheduleAttachRetry,
+    cancelAttachRetry,
+    loadCurrentSessionSnapshot,
     currentAssistantStreamMessageIdRef: ref(null),
     stoppingStreamRef: ref(false),
     streamRevealTargetRef: ref(''),
@@ -52,20 +70,34 @@ function createHarness() {
     setEditorMode,
     sessionTerminals: { applyRunEvent: vi.fn() },
     client: {
-      attachToActiveStream: vi.fn((_sid: string, callbacks: NonNullable<typeof handlers>) => {
-        handlers = callbacks;
-        return Promise.resolve(false);
-      }),
+      attachToActiveStream,
       getActiveStreamClientRequestId: () => null,
     },
   };
-  // 未参与本用例的状态 setter 仍为 spy；实际路由、检测及会话守卫运行真实代码。
-  const deps = new Proxy(values, {
-    get: (target, key) => (Reflect.has(target, key) ? Reflect.get(target, key) : vi.fn()),
-  }) as unknown as SessionAttachDeps;
-  runSessionAttachEffect(deps);
+  function runEffect(overrides: Partial<SessionAttachDeps> = {}) {
+    // 用真实 attach effect，未参与场景的 setter 用 spy 代替。
+    const deps = new Proxy(
+      { ...values, ...overrides },
+      {
+        get: (target, key) => (Reflect.has(target, key) ? Reflect.get(target, key) : vi.fn()),
+      },
+    ) as unknown as SessionAttachDeps;
+    runSessionAttachEffect(deps);
+  }
+  runEffect();
   if (!handlers) throw new Error('attach 未启动');
-  return { handlers, openBrowserPreview, setBrowserPreviewUrl, setEditorMode, activeSessionRef };
+  return {
+    handlers,
+    openBrowserPreview,
+    setBrowserPreviewUrl,
+    setEditorMode,
+    activeSessionRef,
+    runEffect,
+    scheduleAttachRetry,
+    cancelAttachRetry,
+    loadCurrentSessionSnapshot,
+    attachToActiveStream,
+  };
 }
 
 describe('attach 浏览器预览路由', () => {
@@ -97,5 +129,23 @@ describe('attach 浏览器预览路由', () => {
       outputTail: 'Local: http://localhost:5173/',
     });
     expect(h.openBrowserPreview).not.toHaveBeenCalled();
+  });
+});
+
+describe('attach 等待续跑的活跃流', () => {
+  it('连续没有活跃流时静默退避，不重载转录', async () => {
+    const h = createHarness({ status: 'no_active_stream' });
+    await Promise.resolve();
+
+    for (const delayMs of [1000, 2000, 4000, 8000, 10000, 10000]) {
+      expect(h.scheduleAttachRetry).toHaveBeenLastCalledWith(
+        expect.objectContaining({ sessionId: 'session-1', delayMs, silent: true }),
+      );
+      h.scheduleAttachRetry.mock.lastCall?.[0].beforeRetry?.();
+      h.runEffect();
+      await Promise.resolve();
+    }
+
+    expect(h.loadCurrentSessionSnapshot).not.toHaveBeenCalled();
   });
 });

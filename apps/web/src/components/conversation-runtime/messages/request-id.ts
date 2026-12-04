@@ -107,6 +107,69 @@ export function resolveBaseRequestId(value: string | undefined): string | undefi
 }
 
 /**
+ * 从派生 id 里取出轮次号（`req:assistant:3` → `3`）；非派生形态返回 `null`。
+ *
+ * 用途：attach 重放期间判断「这段内容属于第几轮」。`text_delta` 事件**不带轮次
+ * 字段**（见 `packages/shared/src/index.ts` 的 `RunStreamTextDeltaChunk`），而
+ * `usage` 只在轮**结束**时下发，因此重放已提交轮时客户端拿不到任何轮次标签 ——
+ * 只能靠本地历史里已落库消息的派生 id 反推「已经提交到第几轮」。
+ */
+export function resolveAssistantRoundIndex(value: string | undefined): number | null {
+  if (value === undefined || value.length === 0) {
+    return null;
+  }
+  const markerIndex = value.lastIndexOf(DERIVED_ASSISTANT_INFIX);
+  if (markerIndex <= 0) {
+    return null;
+  }
+  const round = value.slice(markerIndex + DERIVED_ASSISTANT_INFIX.length);
+  if (round.length === 0) {
+    return null;
+  }
+  for (const character of round) {
+    if (character < '0' || character > '9') {
+      return null;
+    }
+  }
+  return Number(round);
+}
+
+/**
+ * 从本地历史尾部还原「已提交到第几轮」。
+ *
+ * 与 `resolveTrailingRequestBaseId` 同结构（遇 user 即停、跳过无 id 的事件卡），
+ * 但返回**轮次号**而不是 base：attach 初始化 `lastCompletedRoundIndex` 时用它兜底。
+ *
+ * ## 为什么需要这个兜底
+ *
+ * 暂停（等审批 / 等回答）会清掉网关 runtime thread，`/recovery` 的 `usage.round`
+ * 随之缺失。此时若把 `lastCompletedRoundIndex` 初始化成 `null`，重放补发的已提交
+ * 轮 `text_delta` 就完全无法按轮切分：它们会被重新攒进 `accumulated`，在收尾时
+ * 提交成**又一条**消息 —— 现场就是「同一段回复出现两次，第二份跟着新的思考块
+ * 一起在生成中」。
+ *
+ * 本地历史里的 `:assistant:<n>` 由网关派生、可信，用它兜底就能让重放内容被正确
+ * 归到已提交轮。
+ */
+export function resolveTrailingRequestRoundIndex(
+  messages: readonly { role: string; clientRequestId?: string | undefined }[] | null | undefined,
+): number | null {
+  // `messagesRef.current` 在组件初始化 / 快照未就绪时是 null（`RefObject<ChatMessage[]>`
+  // 允许），调用点又发生在 attach effect 的最早期，必须在这里兜住而不是要求每个
+  // 调用方各写一遍 `?? []`。
+  if (!messages) return null;
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+    if (!message) continue;
+    if (message.role === 'user') return null;
+    if (message.role !== 'assistant') continue;
+    const round = resolveAssistantRoundIndex(message.clientRequestId);
+    if (round !== null) return round;
+  }
+  return null;
+}
+
+/**
  * 从本地历史**尾部**还原当前续跑所属的 base 请求 id。
  *
  * ## 用途
@@ -140,8 +203,9 @@ export function resolveBaseRequestId(value: string | undefined): string | undefi
  * `shouldReleaseStaleActiveStreamHint` 负责清理。
  */
 export function resolveTrailingRequestBaseId(
-  messages: readonly { role: string; clientRequestId?: string | undefined }[],
+  messages: readonly { role: string; clientRequestId?: string | undefined }[] | null | undefined,
 ): string | undefined {
+  if (!messages) return undefined;
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index];
     if (!message) continue;

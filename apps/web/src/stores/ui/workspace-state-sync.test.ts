@@ -66,7 +66,11 @@ beforeEach(() => {
   localStorage.clear();
   settingsMocks.getWorkspaceState.mockReset();
   settingsMocks.putWorkspaceState.mockReset();
-  settingsMocks.putWorkspaceState.mockResolvedValue({ state: null, updatedAt: null });
+  // 写入响应刻意不回传快照（只有 `updatedAt` / `byteSize`），mock 与新契约保持一致。
+  settingsMocks.putWorkspaceState.mockResolvedValue({
+    updatedAt: '2026-01-01T00:00:00.000Z',
+    byteSize: 0,
+  });
 });
 
 afterEach(() => {

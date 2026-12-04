@@ -4,6 +4,7 @@
  * 覆盖：写入后回读一致、无记录返回 `null`、脏数据 / 超限被拒、认证契约。
  */
 
+import { Buffer } from 'node:buffer';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type * as AuthModule from '../../infra/auth.js';
@@ -224,6 +225,82 @@ describe('settings workspace-state routes', () => {
       });
       expect(response.statusCode).toBeGreaterThanOrEqual(400);
       expect(response.statusCode).toBeLessThan(500);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('PUT 只回传写入元信息，不回传整包快照', async () => {
+    const app = await buildApp();
+    try {
+      const putResponse = await app.inject({
+        method: 'PUT',
+        url: '/settings/workspace-state',
+        headers: { authorization: bearer(app) },
+        payload: SAMPLE_STATE,
+      });
+      expect(putResponse.statusCode).toBe(200);
+
+      const body = putResponse.json() as Record<string, unknown>;
+      // 客户端提交的就是自己的完整现场：把它再发回去是纯冗余下行。
+      expect(body['state']).toBeUndefined();
+      expect(typeof body['updatedAt']).toBe('string');
+      expect(typeof body['byteSize']).toBe('number');
+      // 响应体只剩元信息，比请求体小两个数量级以上。
+      expect(putResponse.body.length).toBeLessThan(512);
+      expect(putResponse.body.length).toBeLessThan(JSON.stringify(SAMPLE_STATE).length / 4);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('byteSize 按 UTF-8 字节计（中文现场不会被按 UTF-16 码元数低估）', async () => {
+    const app = await buildApp();
+    try {
+      const chineseState = {
+        ...SAMPLE_STATE,
+        uiState: { ...SAMPLE_STATE.uiState, note: '中文标题'.repeat(100) },
+      };
+      const response = await app.inject({
+        method: 'PUT',
+        url: '/settings/workspace-state',
+        headers: { authorization: bearer(app) },
+        payload: chineseState,
+      });
+      expect(response.statusCode).toBe(200);
+
+      const row = dbModule.sqliteGet<{ value: string }>(
+        'SELECT value FROM user_settings WHERE user_id = ? AND key = ?',
+        [USER_ID, USER_WORKSPACE_STATE_KEY],
+      );
+      expect(row).not.toBeNull();
+      const stored = row?.value ?? '';
+      const byteSize = (response.json() as { byteSize: number }).byteSize;
+      expect(byteSize).toBe(Buffer.byteLength(stored, 'utf8'));
+      // 中文每字符 3 字节：与 `String#length` 口径必须能区分开。
+      expect(byteSize).toBeGreaterThan(stored.length);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('大快照下写入响应也不随体积增长（不回传整包）', async () => {
+    const app = await buildApp();
+    try {
+      const bigState = {
+        ...SAMPLE_STATE,
+        uiState: { ...SAMPLE_STATE.uiState, padding: 'x'.repeat(200_000) },
+      };
+      const response = await app.inject({
+        method: 'PUT',
+        url: '/settings/workspace-state',
+        headers: { authorization: bearer(app) },
+        payload: bigState,
+      });
+      expect(response.statusCode).toBe(200);
+      expect(JSON.stringify(bigState).length).toBeGreaterThan(200_000);
+      // 响应体与快照体量解耦：始终只有元信息。
+      expect(response.body.length).toBeLessThan(512);
     } finally {
       await app.close();
     }

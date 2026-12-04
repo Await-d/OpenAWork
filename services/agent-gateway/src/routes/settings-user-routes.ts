@@ -223,13 +223,17 @@ export async function registerSettingsUserRoutes(app: FastifyInstance): Promise<
 
       const saveStep = child('save');
       const saved = saveUserWorkspaceState(user.sub, body);
-      const byteSize = JSON.stringify(saved.state).length;
-      saveStep.succeed(undefined, { byteSize });
-      step.succeed(undefined, { byteSize });
+      saveStep.succeed(undefined, { byteSize: saved.byteSize });
+      step.succeed(undefined, { byteSize: saved.byteSize });
 
+      // **不回传 `state`**：客户端提交的就是它自己的完整现场，把整包再发回去只是
+      // 几十 ~ 512 KiB 的重复下行（浏览器还要再 parse 一遍建出一整棵对象树），而
+      // 这份接口的唯一写入方（`stores/ui/workspace-state-sync.ts`）从头就没有读过
+      // 返回值。调用方真正需要的是 `updatedAt`（另一端的「最近同步时间」）与
+      // `byteSize`（观测现场膨胀），两者都是几十字节。
       return reply.send({
-        state: saved.state,
         updatedAt: saved.updatedAt,
+        byteSize: saved.byteSize,
       });
     },
   );
