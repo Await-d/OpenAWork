@@ -126,6 +126,7 @@ export interface ChatUsageDetails {
   inputTokens: number;
   outputTokens: number;
   totalTokens: number;
+  reasoningTokens?: number;
   cacheReadTokens?: number;
   cacheWriteTokens?: number;
   estimatedCostUsd?: number;

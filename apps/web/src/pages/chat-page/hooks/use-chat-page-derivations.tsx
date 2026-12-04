@@ -228,12 +228,24 @@ export function useChatPageDerivations(deps: ChatPageDerivationsDeps) {
     let totalInputTokens = 0;
     let totalOutputTokens = 0;
     let totalDurationMs = 0;
+    let totalCacheReadTokens = 0;
+    let totalCacheWriteTokens = 0;
+    let totalReasoningTokens = 0;
+    let firstTokenLatencySum = 0;
+    let firstTokenLatencySamples = 0;
 
     for (const details of usageDetails.values()) {
       totalCostUsd += details.estimatedCostUsd ?? 0;
       totalInputTokens += details.inputTokens;
       totalOutputTokens += details.outputTokens;
       totalDurationMs += details.durationMs ?? 0;
+      totalCacheReadTokens += details.cacheReadTokens ?? 0;
+      totalCacheWriteTokens += details.cacheWriteTokens ?? 0;
+      totalReasoningTokens += details.reasoningTokens ?? 0;
+      if (details.firstTokenLatencyMs !== undefined && details.firstTokenLatencyMs > 0) {
+        firstTokenLatencySum += details.firstTokenLatencyMs;
+        firstTokenLatencySamples += 1;
+      }
     }
 
     // 流式中的实时数据叠加
@@ -244,6 +256,17 @@ export function useChatPageDerivations(deps: ChatPageDerivationsDeps) {
         totalCostUsd += streamingUsageDetails.estimatedCostUsd ?? 0;
         totalInputTokens += streamingUsageDetails.inputTokens;
         totalOutputTokens += streamingUsageDetails.outputTokens;
+        totalDurationMs += streamingUsageDetails.durationMs ?? 0;
+        totalCacheReadTokens += streamingUsageDetails.cacheReadTokens ?? 0;
+        totalCacheWriteTokens += streamingUsageDetails.cacheWriteTokens ?? 0;
+        totalReasoningTokens += streamingUsageDetails.reasoningTokens ?? 0;
+        if (
+          streamingUsageDetails.firstTokenLatencyMs !== undefined &&
+          streamingUsageDetails.firstTokenLatencyMs > 0
+        ) {
+          firstTokenLatencySum += streamingUsageDetails.firstTokenLatencyMs;
+          firstTokenLatencySamples += 1;
+        }
       }
       currentRoundCostUsd = streamingUsageDetails.estimatedCostUsd ?? 0;
     } else {
@@ -263,9 +286,9 @@ export function useChatPageDerivations(deps: ChatPageDerivationsDeps) {
       currentRoundCostUsd,
       totalInputTokens,
       totalOutputTokens,
-      reasoningTokens: effectiveReportedStreamUsage?.reasoningTokens,
-      cacheReadTokens: effectiveReportedStreamUsage?.cacheReadTokens,
-      cacheWriteTokens: effectiveReportedStreamUsage?.cacheWriteTokens,
+      reasoningTokens: totalReasoningTokens,
+      cacheReadTokens: totalCacheReadTokens,
+      cacheWriteTokens: totalCacheWriteTokens,
       contextUsedTokens,
       contextMaxTokens,
       contextIsEstimated,
@@ -280,7 +303,11 @@ export function useChatPageDerivations(deps: ChatPageDerivationsDeps) {
       childSessionCount: childSessions.length,
       sessionTaskCount: sessionTasks.length,
       tokensPerSecond: streamingUsageDetails?.tokensPerSecond,
+      averageTokensPerSecond:
+        totalDurationMs > 0 ? totalOutputTokens / (totalDurationMs / 1000) : undefined,
       firstTokenLatencyMs: streamingUsageDetails?.firstTokenLatencyMs,
+      averageFirstTokenLatencyMs:
+        firstTokenLatencySamples > 0 ? firstTokenLatencySum / firstTokenLatencySamples : undefined,
       currentRoundDurationMs: streamingUsageDetails?.durationMs,
       totalDurationMs,
       streaming: visibleStreaming,

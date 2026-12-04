@@ -272,17 +272,20 @@ describe('ChatPage — 手动压缩上下文用量', () => {
     render(<RouterProvider router={router} />);
 
     const stats = await screen.findByRole('group', { name: '会话统计' });
-    const contextStat = () =>
-      Array.from(stats.querySelectorAll('.composer-stats-bar__item')).find(
-        (item) => item.querySelector('.composer-stats-bar__label')?.textContent === '上下文',
-      );
-    expect(contextStat()?.textContent).toContain('48.0K');
+    /**
+     * 单行统计条只显示上下文百分比（绝对 token 数收进 tooltip 与详情面板），
+     * 因此这里断言 tooltip 文本而不是可见数字。
+     */
+    const contextTitle = () =>
+      stats.querySelector('.composer-stats-bar__tail[title*="上下文"]')?.getAttribute('title') ??
+      '';
+    expect(contextTitle()).toContain('48,000');
 
     fireEvent.change(screen.getByRole('textbox'), { target: { value: '/compact' } });
     fireEvent.click(screen.getByRole('button', { name: '发送' }));
 
-    await waitFor(() => expect(contextStat()?.textContent).toContain('18.5K'));
-    expect(contextStat()?.textContent).not.toContain('48.0K');
+    await waitFor(() => expect(contextTitle()).toContain('18,500'));
+    expect(contextTitle()).not.toContain('48,000');
   });
 });
 

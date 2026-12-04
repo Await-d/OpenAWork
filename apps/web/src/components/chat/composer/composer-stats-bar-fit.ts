@@ -2,17 +2,17 @@
  * ComposerStatsBar 单行适配的纯计算层。
  *
  * 统计栏强制单行展示：宽度不足时按「优先级」从低到高裁掉统计项；仍不足时
- * 进入紧凑模式（隐藏文字标签，仅保留图标 + 数值）；极端窄容器下只保留优先级
- * 最高的一项。宽度采用文本估算而非 DOM 实测——统计栏随流式输出高频变化，
- * 实测会带来额外布局抖动与 ResizeObserver 循环。
+ * 进入紧凑模式（隐藏文字标签、收窄堆叠条）；极端窄容器下只保留优先级最高的
+ * 一项。宽度采用文本估算而非 DOM 实测——统计栏随流式输出高频变化，实测会带来
+ * 额外布局抖动与 ResizeObserver 循环。
  *
  * 容器层另有一层 `overflow-x: auto` 兜底，确保任何情况下都不会换成两行。
  */
 
-export type StatsBarItemKind = 'stat' | 'separator' | 'note';
+export type StatsBarItemKind = 'stack' | 'legend' | 'tail' | 'separator' | 'note';
 
 export interface StatsBarItemMetrics {
-  /** 渲染形态：普通统计项 / 分隔线 / 脚注。 */
+  /** 渲染形态：堆叠条 / 图例 / 尾部指标 / 分隔线 / 脚注。 */
   readonly kind?: StatsBarItemKind;
   /** 标签文本（紧凑模式下隐藏）。 */
   readonly label: string;
@@ -35,18 +35,23 @@ export interface StatsBarFitInput {
 export interface StatsBarFit {
   /** 与 `items` 等长的可见性标记。 */
   readonly visible: boolean[];
-  /** 是否进入紧凑模式（隐藏标签文字）。 */
+  /** 是否进入紧凑模式（隐藏标签文字、收窄堆叠条）。 */
   readonly compact: boolean;
 }
 
-const ITEM_FONT_SIZE = 10;
+const ITEM_FONT_SIZE = 11;
 const NOTE_FONT_SIZE = 9;
-const ICON_SIZE = 12;
+/** 图例色块边长。 */
+const SWATCH_SIZE = 5;
 const ITEM_GAP = 4;
-const METER_BAR_WIDTH = 36;
-const METER_GAP = 3;
+/** 上下文占用条：轨道 + 百分比文本。 */
+const METER_BAR_WIDTH = 34;
+const METER_GAP = 5;
 const SEPARATOR_WIDTH = 1;
-const DEFAULT_COLUMN_GAP = 6;
+/** 堆叠条固定宽度：足够看清四段比例，又不至于挤掉图例。 */
+const STACK_BAR_WIDTH = 112;
+const STACK_BAR_WIDTH_COMPACT = 76;
+const DEFAULT_COLUMN_GAP = 8;
 /** 估算误差余量：宁可少显示一项，也不要让统计栏出现横向滚动。 */
 const SAFETY_RATIO = 0.96;
 /** 非 ASCII 可打印字符按全角计（CJK / 全角标点）。 */
@@ -62,25 +67,29 @@ export function estimateTextWidth(text: string, fontSize: number = ITEM_FONT_SIZ
   return units * fontSize;
 }
 
-function statItemWidth(item: StatsBarItemMetrics, compact: boolean): number {
+function labeledItemWidth(item: StatsBarItemMetrics, compact: boolean): number {
   const label = compact ? 0 : estimateTextWidth(item.label) + ITEM_GAP;
-  // 紧凑模式同时舍弃标签文字与占用条（百分比仍在 tooltip 里），否则核心项本身就放不下。
+  // 图例的色块与标签同进退：紧凑模式只留色块 + 数值，仍能对上堆叠条的分段。
+  const swatch = item.kind === 'legend' ? SWATCH_SIZE + ITEM_GAP : 0;
+  // 紧凑模式同时舍弃占用条（百分比仍在 tooltip 里），否则核心项本身就放不下。
   const meter =
     item.hasMeter && !compact
       ? METER_GAP + METER_BAR_WIDTH + METER_GAP + estimateTextWidth('100%')
       : 0;
-  return ICON_SIZE + ITEM_GAP + label + estimateTextWidth(item.value) + meter;
+  return swatch + label + estimateTextWidth(item.value) + meter;
 }
 
 function itemWidth(item: StatsBarItemMetrics, compact: boolean): number {
   switch (item.kind) {
+    case 'stack':
+      return compact ? STACK_BAR_WIDTH_COMPACT : STACK_BAR_WIDTH;
     case 'separator':
-      // 紧凑模式是「图标 + 数值」的极简一排，分隔线只会制造视觉噪声。
+      // 紧凑模式是「色块 + 数值」的极简一排，分隔线只会制造视觉噪声。
       return compact ? 0 : SEPARATOR_WIDTH;
     case 'note':
       return estimateTextWidth(item.value, NOTE_FONT_SIZE);
     default:
-      return statItemWidth(item, compact);
+      return labeledItemWidth(item, compact);
   }
 }
 

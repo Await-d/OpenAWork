@@ -751,6 +751,7 @@ export function useChatRenderData(input: ChatRenderDataInput): ChatRenderDataRet
       inputTokens,
       outputTokens,
       totalTokens,
+      reasoningTokens: effectiveReportedStreamUsage?.reasoningTokens,
       cacheReadTokens,
       cacheWriteTokens,
       estimatedCostUsd,

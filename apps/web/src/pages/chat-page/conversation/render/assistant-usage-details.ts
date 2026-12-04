@@ -33,6 +33,7 @@ export function buildAssistantUsageDetails(
       requestIndex += 1;
       const inputTokens = providerUsage?.inputTokens ?? contextTokens;
       const outputTokens = providerUsage?.outputTokens ?? messageTokens;
+      const reasoningTokens = providerUsage?.reasoningTokens;
       const cacheReadTokens = providerUsage?.cacheReadTokens ?? 0;
       const cacheWriteTokens = providerUsage?.cacheWriteTokens ?? 0;
       const matchedPrice = resolveModelPriceEntry(input.modelPrices, [
@@ -63,6 +64,7 @@ export function buildAssistantUsageDetails(
         Object.is(cached.inputTokens, inputTokens) &&
         Object.is(cached.outputTokens, outputTokens) &&
         Object.is(cached.totalTokens, totalTokens) &&
+        Object.is(cached.reasoningTokens, reasoningTokens) &&
         Object.is(cached.cacheReadTokens, cacheReadTokens) &&
         Object.is(cached.cacheWriteTokens, cacheWriteTokens) &&
         Object.is(cached.estimatedCostUsd, estimatedCostUsd) &&
@@ -75,6 +77,7 @@ export function buildAssistantUsageDetails(
               inputTokens,
               outputTokens,
               totalTokens,
+              reasoningTokens,
               cacheReadTokens,
               cacheWriteTokens,
               estimatedCostUsd,

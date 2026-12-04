@@ -5,23 +5,49 @@ import {
   type StatsBarItemMetrics,
 } from './composer-stats-bar-fit.js';
 
-function stat(label: string, value: string, priority: number, hasMeter = false) {
-  return { kind: 'stat', label, value, priority, hasMeter } as const satisfies StatsBarItemMetrics;
+function stack(priority = 0): StatsBarItemMetrics {
+  return { kind: 'stack', label: '', value: '', priority };
 }
 
+function legend(label: string, value: string, priority: number): StatsBarItemMetrics {
+  return { kind: 'legend', label, value, priority };
+}
+
+function tail(value: string, priority: number, hasMeter = false): StatsBarItemMetrics {
+  return { kind: 'tail', label: '', value, priority, hasMeter };
+}
+
+function note(value: string, priority: number): StatsBarItemMetrics {
+  return { kind: 'note', label: '', value, priority };
+}
+
+/** 与 `composer-stats-bar-entries.ts` 的 PRIORITY 表同构的一组项。 */
 const ITEMS: StatsBarItemMetrics[] = [
-  stat('Token', '543.8K', 60),
-  stat('输入', '536.9K', 0),
-  stat('输出', '6.9K', 0),
-  stat('推理', '1.2K', 40),
-  { kind: 'separator', label: '', value: '', priority: 0 },
-  stat('上下文', '110.3K', 0, true),
-  stat('窗口', '272.0K', 20),
-  { kind: 'separator', label: '', value: '', priority: 0 },
-  stat('轮数', '28', 0),
-  stat('隐藏', '11', 45),
-  { kind: 'note', label: '', value: '* 估算', priority: 80 },
+  stack(0),
+  legend('缓存', '57%', 6),
+  legend('未命中', '259.3K', 10),
+  legend('输出', '41.9K', 14),
+  tail('4.9%', 0, true),
+  tail('15 轮', 22),
+  tail('132 tok/s', 28),
+  note('* 估算', 80),
 ];
+
+/**
+ * 裁剪不变量：任何被裁掉的项，其优先级都不得低于任何保留下来的项。
+ *
+ * 这条比「断言某个具体下标被裁」稳健得多——后者会把测试绑死在
+ * 字体估算常量上，改一个 gap 就要重算全套期望值。
+ */
+function expectPriorityOrderRespected(visible: boolean[]): void {
+  const dropped: number[] = [];
+  const kept: number[] = [];
+  ITEMS.forEach((item, index) => {
+    (visible[index] ? kept : dropped).push(item.priority);
+  });
+  if (dropped.length === 0 || kept.length === 0) return;
+  expect(Math.min(...dropped)).toBeGreaterThanOrEqual(Math.max(...kept));
+}
 
 describe('resolveStatsBarFit', () => {
   it('宽度充足时全部可见且不进入紧凑模式', () => {
@@ -31,35 +57,28 @@ describe('resolveStatsBarFit', () => {
     expect(fit.visible.every(Boolean)).toBe(true);
   });
 
-  it('宽度收窄时按优先级从低到高裁项，并保留核心项', () => {
-    const fit = resolveStatsBarFit({ availableWidth: 420, items: ITEMS });
+  it('宽度收窄时按优先级从低到高裁项，并保留堆叠条与上下文', () => {
+    const fit = resolveStatsBarFit({ availableWidth: 500, items: ITEMS });
 
     expect(fit.compact).toBe(false);
-    // 脚注（80）→ 隐藏（45）→ 推理（40）→ 总 Token（60 之后按索引）→ 窗口（20）
-    expect(fit.visible[10]).toBe(false); // * 估算
-    expect(fit.visible[9]).toBe(false); // 隐藏
-    expect(fit.visible[3]).toBe(false); // 推理
-    expect(fit.visible[0]).toBe(false); // Token 合计
-    expect(fit.visible[6]).toBe(false); // 窗口
-    // 核心项永不隐藏。
-    expect(fit.visible[1]).toBe(true); // 输入
-    expect(fit.visible[2]).toBe(true); // 输出
-    expect(fit.visible[5]).toBe(true); // 上下文
-    expect(fit.visible[8]).toBe(true); // 轮数
+    // 脚注与速度是最先让位的两项。
+    expect(fit.visible[7]).toBe(false); // * 估算
+    expect(fit.visible[6]).toBe(false); // 速度
+    // 两个 anchor 永不隐藏。
+    expect(fit.visible[0]).toBe(true); // 堆叠条
+    expect(fit.visible[4]).toBe(true); // 上下文
+    expectPriorityOrderRespected(fit.visible);
   });
 
-  it('窄容器下进入紧凑模式并保留全部核心项', () => {
-    const fit = resolveStatsBarFit({ availableWidth: 340, items: ITEMS });
+  it('窄容器下进入紧凑模式并保留堆叠条与上下文', () => {
+    // 阈值来自实测：非紧凑态下「堆叠条 + 上下文」已需约 209px，
+    // 因此只有容器再窄一档（≈180px）才会切到紧凑形态。
+    const fit = resolveStatsBarFit({ availableWidth: 180, items: ITEMS });
 
     expect(fit.compact).toBe(true);
-    expect(fit.visible[1]).toBe(true); // 输入
-    expect(fit.visible[2]).toBe(true); // 输出
-    expect(fit.visible[5]).toBe(true); // 上下文
-    expect(fit.visible[8]).toBe(true); // 轮数
-    // 紧凑模式放不下更高优先级的项。
-    expect(fit.visible[10]).toBe(false); // * 估算
-    expect(fit.visible[9]).toBe(false); // 隐藏
-    expect(fit.visible[0]).toBe(false); // Token 合计
+    expect(fit.visible[0]).toBe(true); // 堆叠条
+    expect(fit.visible[4]).toBe(true); // 上下文
+    expectPriorityOrderRespected(fit.visible);
   });
 
   it('极窄容器下退化为单项展示', () => {

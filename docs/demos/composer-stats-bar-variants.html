@@ -1,0 +1,1265 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Composer 统计条 · 四方案对比</title>
+    <style>
+      /* ─────────────────────────────────────────────────────────────
+   调色板：直接照抄 apps/web/src/index.css 的真实变量值，
+   保证 demo 与线上观感一致（深色为默认主题）。
+   ───────────────────────────────────────────────────────────── */
+
+      :root,
+      [data-theme='dark'] {
+        --bg-base: #060818;
+        --bg-raised: #0a0c1f;
+        --bg-overlay: #11142a;
+        --bg-surface: #161938;
+        --bg-elevated: #1d2144;
+        --fg-strong: #f3f4ff;
+        --fg-default: #c8ccea;
+        --fg-muted: #8e94b8;
+        --accent: #8b9dff;
+        --contrast: #a06bff;
+        --complement: #ff6f9c;
+        --aux: #3aa0ff;
+        --success: #38e2c1;
+        --warning: #a06bff;
+        --danger: #ff6f9c;
+        --border-subtle: hsl(215 20% 50% / 0.03);
+        --border-default: hsl(215 18% 50% / 0.06);
+        --border-emphasis: hsl(215 16% 55% / 0.13);
+        --border-strong: hsl(215 14% 60% / 0.2);
+        --page-bg: #05060f;
+      }
+
+      [data-theme='light'] {
+        --bg-base: #f4f6ff;
+        --bg-raised: #ffffff;
+        --bg-overlay: #eef0fc;
+        --bg-surface: #e4e7fa;
+        --bg-elevated: #dde1f6;
+        --fg-strong: #0a0e2e;
+        --fg-default: #252b58;
+        --fg-muted: #545b88;
+        --accent: #6471f0;
+        --contrast: #a06bff;
+        --complement: #e0497a;
+        --aux: #3aa0ff;
+        --success: #16a37a;
+        --warning: #a06bff;
+        --danger: #e0497a;
+        --border-subtle: rgb(15 23 60 / 0.034);
+        --border-default: rgb(15 23 60 / 0.065);
+        --border-emphasis: rgb(15 23 60 / 0.14);
+        --border-strong: rgb(15 23 60 / 0.22);
+        --page-bg: #eef1fb;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        padding: 0 0 80px;
+        background: var(--page-bg);
+        color: var(--fg-default);
+        font-family:
+          ui-sans-serif,
+          -apple-system,
+          BlinkMacSystemFont,
+          'Segoe UI',
+          'PingFang SC',
+          'Hiragino Sans GB',
+          'Microsoft YaHei',
+          sans-serif;
+        font-size: 13px;
+        -webkit-font-smoothing: antialiased;
+      }
+
+      /* ── 工具栏 ───────────────────────────────────────────── */
+
+      .toolbar {
+        position: sticky;
+        top: 0;
+        z-index: 20;
+        display: flex;
+        align-items: center;
+        gap: 14px;
+        padding: 14px 28px;
+        background: color-mix(in oklab, var(--page-bg) 88%, transparent);
+        backdrop-filter: blur(12px);
+        border-bottom: 1px solid var(--border-default);
+        flex-wrap: wrap;
+      }
+
+      .toolbar__title {
+        font-size: 13px;
+        font-weight: 650;
+        color: var(--fg-strong);
+        letter-spacing: 0.01em;
+      }
+
+      .toolbar__sub {
+        font-size: 11px;
+        color: var(--fg-muted);
+        margin-left: -4px;
+      }
+
+      .toolbar__spacer {
+        flex: 1;
+      }
+
+      .seg {
+        display: inline-flex;
+        padding: 2px;
+        border-radius: 8px;
+        background: var(--bg-surface);
+        gap: 2px;
+      }
+
+      .seg button {
+        appearance: none;
+        border: 0;
+        background: transparent;
+        color: var(--fg-muted);
+        font: inherit;
+        font-size: 11px;
+        padding: 4px 11px;
+        border-radius: 6px;
+        cursor: pointer;
+        transition:
+          background 140ms ease,
+          color 140ms ease;
+        white-space: nowrap;
+      }
+
+      .seg button:hover {
+        color: var(--fg-default);
+      }
+
+      .seg button[aria-pressed='true'] {
+        background: var(--bg-elevated);
+        color: var(--fg-strong);
+        font-weight: 600;
+        box-shadow: 0 1px 2px rgb(0 0 0 / 0.18);
+      }
+
+      /* ── 方案卡 ───────────────────────────────────────────── */
+
+      .stage {
+        max-width: 940px;
+        margin: 0 auto;
+        padding: 26px 28px 0;
+        display: flex;
+        flex-direction: column;
+        gap: 22px;
+      }
+
+      .variant {
+        border: 1px solid var(--border-default);
+        border-radius: 14px;
+        background: var(--bg-raised);
+        overflow: hidden;
+      }
+
+      /* 落地状态条 */
+      .landed {
+        display: flex;
+        align-items: flex-start;
+        gap: 10px;
+        padding: 11px 14px;
+        border-radius: 12px;
+        border: 1px solid
+          var(--success-border, color-mix(in oklab, var(--success) 32%, transparent));
+        background: color-mix(in oklab, var(--success) 8%, transparent);
+        font-size: 11.5px;
+        line-height: 1.6;
+        color: var(--fg-muted);
+      }
+
+      .landed b {
+        color: var(--fg-default);
+        font-weight: 600;
+      }
+
+      .landed__badge {
+        flex-shrink: 0;
+        padding: 1px 7px;
+        border-radius: 999px;
+        background: var(--success);
+        color: var(--bg-base);
+        font-size: 10px;
+        font-weight: 700;
+        letter-spacing: 0.03em;
+        transform: translateY(1px);
+      }
+
+      .variant__head {
+        display: flex;
+        align-items: baseline;
+        gap: 10px;
+        padding: 15px 18px 0;
+        flex-wrap: wrap;
+      }
+
+      .variant__tag {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 20px;
+        height: 20px;
+        border-radius: 6px;
+        background: var(--accent);
+        color: var(--bg-base);
+        font-size: 11px;
+        font-weight: 750;
+        flex-shrink: 0;
+        transform: translateY(1px);
+      }
+
+      .variant__name {
+        margin: 0;
+        font-size: 14px;
+        font-weight: 650;
+        color: var(--fg-strong);
+        letter-spacing: 0.01em;
+      }
+
+      .variant__idea {
+        margin: 0;
+        font-size: 11.5px;
+        color: var(--fg-muted);
+      }
+
+      .variant__body {
+        padding: 18px;
+        display: flex;
+        flex-direction: column;
+        gap: 14px;
+      }
+
+      .variant__notes {
+        margin: 0;
+        padding: 0 18px 16px;
+        list-style: none;
+        display: flex;
+        flex-direction: column;
+        gap: 5px;
+        font-size: 11.5px;
+        line-height: 1.55;
+        color: var(--fg-muted);
+      }
+
+      .variant__notes li::before {
+        content: '';
+        display: inline-block;
+        width: 4px;
+        height: 4px;
+        border-radius: 50%;
+        background: var(--border-strong);
+        margin-right: 8px;
+        transform: translateY(-2px);
+      }
+
+      .variant__notes b {
+        color: var(--fg-default);
+        font-weight: 600;
+      }
+      .variant__notes .good {
+        color: var(--success);
+        font-weight: 600;
+      }
+      .variant__notes .bad {
+        color: var(--complement);
+        font-weight: 600;
+      }
+
+      /* ── 模拟 composer ─────────────────────────────────────── */
+
+      .mock {
+        width: var(--w, 720px);
+        max-width: 100%;
+        margin: 0 auto;
+        border: 1px solid var(--border-emphasis);
+        border-radius: 14px;
+        background: var(--bg-overlay);
+        padding: 10px 12px 8px;
+        container-type: inline-size;
+        transition: width 220ms cubic-bezier(0.4, 0, 0.2, 1);
+      }
+
+      .mock__row {
+        display: flex;
+        align-items: flex-end;
+        gap: 10px;
+        min-height: 30px;
+      }
+
+      .mock__placeholder {
+        flex: 1;
+        font-size: 12.5px;
+        color: var(--fg-muted);
+        opacity: 0.75;
+        padding: 4px 0;
+      }
+
+      .mock__send {
+        width: 26px;
+        height: 26px;
+        border-radius: 8px;
+        background: var(--accent);
+        display: grid;
+        place-items: center;
+        flex-shrink: 0;
+        opacity: 0.9;
+      }
+
+      .mock__send svg {
+        width: 13px;
+        height: 13px;
+      }
+
+      /* ═══════════════════════════════════════════════════════
+   方案 A · 静默刻度
+   ═══════════════════════════════════════════════════════ */
+
+      .sA {
+        display: flex;
+        align-items: center;
+        margin-top: 6px;
+        font-size: 11px;
+        line-height: 1.5;
+        white-space: nowrap;
+        overflow: hidden;
+      }
+
+      .sA__item {
+        display: inline-flex;
+        align-items: baseline;
+        gap: 5px;
+        padding: 0 10px;
+        flex-shrink: 0;
+      }
+
+      .sA__item:first-child {
+        padding-left: 1px;
+      }
+
+      .sA__item + .sA__item {
+        border-left: 1px solid var(--border-emphasis);
+      }
+
+      .sA__label {
+        color: var(--fg-muted);
+        font-weight: 400;
+        font-size: 10.5px;
+      }
+
+      .sA__val {
+        color: var(--fg-default);
+        font-weight: 550;
+        font-variant-numeric: tabular-nums;
+        letter-spacing: 0.005em;
+      }
+
+      .sA__val--dim {
+        color: var(--fg-muted);
+        font-weight: 500;
+      }
+      .sA__val--warn {
+        color: var(--warning);
+      }
+
+      .sA__meter {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+      }
+
+      .sA__track {
+        display: inline-block;
+        width: 42px;
+        height: 2px;
+        border-radius: 999px;
+        background: var(--border-emphasis);
+        overflow: hidden;
+        transform: translateY(-2px);
+      }
+
+      .sA__fill {
+        display: block;
+        height: 100%;
+        border-radius: 999px;
+        background: var(--accent);
+        transition: width 320ms ease;
+      }
+
+      .sA__note {
+        margin-left: auto;
+        padding-left: 10px;
+        font-size: 10px;
+        color: var(--fg-muted);
+        opacity: 0.6;
+        font-style: italic;
+        flex-shrink: 0;
+      }
+
+      /* ═══════════════════════════════════════════════════════
+   方案 B · 胶囊分组
+   ═══════════════════════════════════════════════════════ */
+
+      .sB {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        margin-top: 7px;
+        flex-wrap: nowrap;
+        overflow: hidden;
+      }
+
+      .sB__group {
+        display: inline-flex;
+        align-items: center;
+        gap: 7px;
+        padding: 3px 10px;
+        border-radius: 999px;
+        background: var(--bg-surface);
+        flex-shrink: 0;
+      }
+
+      .sB__pair {
+        display: inline-flex;
+        align-items: baseline;
+        gap: 4px;
+      }
+
+      .sB__label {
+        font-size: 9.5px;
+        color: var(--fg-muted);
+        font-weight: 400;
+        letter-spacing: 0.015em;
+      }
+
+      .sB__val {
+        font-size: 11px;
+        font-weight: 620;
+        color: var(--fg-strong);
+        font-variant-numeric: tabular-nums;
+      }
+
+      .sB__val--accent {
+        color: var(--accent);
+      }
+      .sB__val--success {
+        color: var(--success);
+      }
+
+      .sB__dot {
+        width: 3px;
+        height: 3px;
+        border-radius: 50%;
+        background: var(--border-strong);
+        flex-shrink: 0;
+      }
+
+      .sB__track {
+        display: inline-block;
+        width: 30px;
+        height: 3px;
+        border-radius: 999px;
+        background: color-mix(in oklab, var(--fg-muted) 22%, transparent);
+        overflow: hidden;
+      }
+
+      .sB__fill {
+        display: block;
+        height: 100%;
+        border-radius: 999px;
+        background: var(--accent);
+      }
+
+      /* ═══════════════════════════════════════════════════════
+   方案 C · 堆叠条
+   ═══════════════════════════════════════════════════════ */
+
+      .sC {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        margin-top: 7px;
+        overflow: hidden;
+      }
+
+      .sC__bar {
+        display: flex;
+        height: 5px;
+        border-radius: 999px;
+        overflow: hidden;
+        width: 116px;
+        flex-shrink: 0;
+        background: var(--bg-surface);
+        gap: 1px;
+      }
+
+      .sC__seg {
+        height: 100%;
+        transition: width 320ms ease;
+      }
+
+      .sC__legend {
+        display: flex;
+        align-items: center;
+        gap: 11px;
+        font-size: 10.5px;
+        white-space: nowrap;
+        overflow: hidden;
+      }
+
+      .sC__li {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        flex-shrink: 0;
+      }
+
+      .sC__swatch {
+        width: 5px;
+        height: 5px;
+        border-radius: 1.5px;
+        flex-shrink: 0;
+      }
+
+      .sC__k {
+        color: var(--fg-muted);
+        font-size: 10px;
+      }
+      .sC__v {
+        color: var(--fg-default);
+        font-weight: 550;
+        font-variant-numeric: tabular-nums;
+      }
+
+      .sC__tail {
+        margin-left: auto;
+        display: inline-flex;
+        align-items: center;
+        gap: 10px;
+        font-size: 10.5px;
+        color: var(--fg-muted);
+        flex-shrink: 0;
+      }
+
+      .sC__tail b {
+        color: var(--fg-default);
+        font-weight: 550;
+        font-variant-numeric: tabular-nums;
+      }
+
+      /* ═══════════════════════════════════════════════════════
+   方案 D · 折叠抽屉
+   ═══════════════════════════════════════════════════════ */
+
+      .sD {
+        position: relative;
+        display: flex;
+        align-items: center;
+        gap: 9px;
+        margin-top: 7px;
+        font-size: 11px;
+        white-space: nowrap;
+      }
+
+      .sD__item {
+        display: inline-flex;
+        align-items: baseline;
+        gap: 4px;
+        flex-shrink: 0;
+      }
+
+      .sD__label {
+        color: var(--fg-muted);
+        font-size: 10px;
+      }
+      .sD__val {
+        color: var(--fg-default);
+        font-weight: 550;
+        font-variant-numeric: tabular-nums;
+      }
+
+      .sD__sep {
+        width: 1px;
+        height: 9px;
+        background: var(--border-emphasis);
+        flex-shrink: 0;
+      }
+
+      .sD__meter {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        flex-shrink: 0;
+      }
+
+      .sD__track {
+        width: 34px;
+        height: 3px;
+        border-radius: 999px;
+        background: var(--border-emphasis);
+        overflow: hidden;
+        display: inline-block;
+        transform: translateY(-1px);
+      }
+
+      .sD__fill {
+        display: block;
+        height: 100%;
+        border-radius: 999px;
+        background: var(--accent);
+      }
+
+      .sD__more {
+        margin-left: auto;
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        padding: 2px 7px;
+        border: 0;
+        border-radius: 6px;
+        background: transparent;
+        color: var(--fg-muted);
+        font: inherit;
+        font-size: 10px;
+        cursor: pointer;
+        transition:
+          background 140ms ease,
+          color 140ms ease;
+        flex-shrink: 0;
+      }
+
+      .sD__more:hover {
+        background: var(--bg-surface);
+        color: var(--fg-default);
+      }
+      .sD__more[aria-expanded='true'] {
+        background: var(--bg-surface);
+        color: var(--fg-strong);
+      }
+
+      .sD__panel {
+        position: absolute;
+        bottom: calc(100% + 8px);
+        right: 0;
+        width: 268px;
+        padding: 12px 13px;
+        border-radius: 12px;
+        border: 1px solid var(--border-emphasis);
+        background: var(--bg-elevated);
+        box-shadow:
+          0 12px 32px rgb(0 0 0 / 0.32),
+          0 2px 6px rgb(0 0 0 / 0.18);
+        opacity: 0;
+        transform: translateY(4px) scale(0.985);
+        pointer-events: none;
+        transition:
+          opacity 150ms ease,
+          transform 150ms ease;
+        z-index: 10;
+        white-space: normal;
+      }
+
+      .sD__panel[data-open='true'] {
+        opacity: 1;
+        transform: translateY(0) scale(1);
+        pointer-events: auto;
+      }
+
+      .sD__group-title {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        font-size: 10px;
+        font-weight: 650;
+        color: var(--fg-strong);
+        letter-spacing: 0.04em;
+        padding-bottom: 7px;
+        margin-bottom: 3px;
+        border-bottom: 1px solid var(--border-default);
+      }
+
+      .sD__group-title span {
+        font-weight: 450;
+        color: var(--fg-muted);
+        letter-spacing: 0;
+        font-variant-numeric: tabular-nums;
+      }
+
+      .sD__kv {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 3px 0;
+        font-size: 11px;
+      }
+
+      .sD__kv dt {
+        color: var(--fg-muted);
+        font-size: 10.5px;
+      }
+      .sD__kv dd {
+        margin: 0;
+        color: var(--fg-default);
+        font-weight: 550;
+        font-variant-numeric: tabular-nums;
+      }
+
+      .sD__kv dd em {
+        font-style: normal;
+        color: var(--fg-muted);
+        font-weight: 450;
+        font-size: 10px;
+      }
+
+      .sD__new {
+        display: inline-block;
+        margin-left: 5px;
+        padding: 0 4px;
+        border-radius: 3px;
+        background: var(--contrast);
+        color: var(--bg-base);
+        font-size: 8px;
+        font-weight: 750;
+        letter-spacing: 0.04em;
+        vertical-align: 1px;
+      }
+
+      .sD__section + .sD__section {
+        margin-top: 10px;
+      }
+
+      /* ── 容器查询：窄宽度下的降级行为 ─────────────────────── */
+
+      @container (max-width: 470px) {
+        .sA__label {
+          display: none;
+        }
+        .sA__item {
+          padding: 0 8px;
+        }
+        .sA__note {
+          display: none;
+        }
+
+        .sB__group:nth-child(3) {
+          display: none;
+        }
+
+        .sC__legend .sC__li:nth-child(n + 3) {
+          display: none;
+        }
+        .sC__tail {
+          display: none;
+        }
+
+        .sD__item--optional {
+          display: none;
+        }
+      }
+
+      @container (max-width: 340px) {
+        .sA__item--optional {
+          display: none;
+        }
+        .sB__group:nth-child(2) .sB__label {
+          display: none;
+        }
+        .sC__bar {
+          width: 80px;
+        }
+        .sC__legend .sC__li:nth-child(n + 2) {
+          display: none;
+        }
+      }
+
+      /* ── 页脚说明 ─────────────────────────────────────────── */
+
+      .legend-bar {
+        max-width: 940px;
+        margin: 6px auto 0;
+        padding: 0 28px;
+        font-size: 11px;
+        color: var(--fg-muted);
+        line-height: 1.7;
+      }
+
+      .legend-bar code {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 10.5px;
+        padding: 1px 5px;
+        border-radius: 4px;
+        background: var(--bg-surface);
+        color: var(--fg-default);
+      }
+
+      .swatch-row {
+        display: flex;
+        gap: 14px;
+        flex-wrap: wrap;
+        margin-top: 6px;
+      }
+
+      .swatch-row span {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        font-size: 10.5px;
+      }
+
+      .swatch-row i {
+        width: 8px;
+        height: 8px;
+        border-radius: 2px;
+        display: inline-block;
+      }
+    </style>
+  </head>
+  <body>
+    <header class="toolbar">
+      <span class="toolbar__title">Composer 统计条 · 四方案对比</span>
+      <span class="toolbar__sub">数据取自真实会话（638.5K token / 15 轮）</span>
+      <span class="toolbar__spacer"></span>
+
+      <div class="seg" id="theme-seg" role="group" aria-label="主题">
+        <button type="button" data-theme-val="dark" aria-pressed="true">深色</button>
+        <button type="button" data-theme-val="light" aria-pressed="false">浅色</button>
+      </div>
+
+      <div class="seg" id="width-seg" role="group" aria-label="容器宽度">
+        <button type="button" data-width="720" aria-pressed="true">宽 720</button>
+        <button type="button" data-width="520" aria-pressed="false">中 520</button>
+        <button type="button" data-width="360" aria-pressed="false">窄 360</button>
+      </div>
+    </header>
+
+    <main class="stage">
+      <div class="landed">
+        <span class="landed__badge">已落地</span>
+        <span
+          >最终实现 = <b>C 的堆叠条单行</b> + <b>D 的详情抽屉</b>。下面四个方案保留作设计记录，
+          线上效果请看 C 与 D 的组合：单行是「堆叠条 + 图例 + 尾部指标 +
+          详情」，点「详情」向上展开完整账单。</span
+        >
+      </div>
+
+      <!-- ═══════════ A ═══════════ -->
+      <section class="variant">
+        <div class="variant__head">
+          <span class="variant__tag">A</span>
+          <h2 class="variant__name">静默刻度</h2>
+          <p class="variant__idea">去掉全部图标与语义色，只留「标签 + 数值」，像 IDE 状态栏</p>
+        </div>
+        <div class="variant__body">
+          <div class="mock">
+            <div class="mock__row">
+              <div class="mock__placeholder">给这个模块补一组回归测试…</div>
+              <div class="mock__send">
+                <svg
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2.5"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                >
+                  <path d="M12 19V5M5 12l7-7 7 7" />
+                </svg>
+              </div>
+            </div>
+            <div class="sA">
+              <div class="sA__item">
+                <span class="sA__label">Token</span>
+                <span class="sA__val">638.5K</span>
+              </div>
+              <div class="sA__item">
+                <span class="sA__label">上下文</span>
+                <span class="sA__meter">
+                  <span class="sA__track"><span class="sA__fill" style="width: 4.9%"></span></span>
+                  <span class="sA__val">4.9%</span>
+                </span>
+              </div>
+              <div class="sA__item sA__item--optional">
+                <span class="sA__label">输出</span>
+                <span class="sA__val">41.9K</span>
+              </div>
+              <div class="sA__item">
+                <span class="sA__label">轮</span>
+                <span class="sA__val">15</span>
+              </div>
+              <div class="sA__item sA__item--optional">
+                <span class="sA__label">首token</span>
+                <span class="sA__val sA__val--dim">4.0s</span>
+              </div>
+              <div class="sA__item">
+                <span class="sA__label">速度</span>
+                <span class="sA__val sA__val--dim">132 tok/s</span>
+              </div>
+              <span class="sA__note">* 估算</span>
+            </div>
+          </div>
+        </div>
+        <ul class="variant__notes">
+          <li>
+            <span class="good">改动最小</span>：纯 CSS 重写，`composer-stats-bar-entries.ts`
+            的数据层完全不动，只把 `icon` 置空。
+          </li>
+          <li>
+            噪声从 18 个图标 + 6 种彩色降到 <b>0 图标 + 1 种强调色</b>，信息靠字重和留白区分层级。
+          </li>
+          <li>分隔符从 10px 硬竖线改成 <b>通高细线</b>（`border-left`），基线对齐更稳。</li>
+          <li>
+            <span class="bad">代价</span
+            >：图标是当前唯一的「秒认」锚点，去掉后新用户需要一次学习成本；建议配 `title` tooltip
+            补偿。
+          </li>
+        </ul>
+      </section>
+
+      <!-- ═══════════ B ═══════════ -->
+      <section class="variant">
+        <div class="variant__head">
+          <span class="variant__tag">B</span>
+          <h2 class="variant__name">胶囊分组</h2>
+          <p class="variant__idea">按语义分成 Token / 上下文 / 性能三个胶囊，组间留白，组内紧凑</p>
+        </div>
+        <div class="variant__body">
+          <div class="mock">
+            <div class="mock__row">
+              <div class="mock__placeholder">给这个模块补一组回归测试…</div>
+              <div class="mock__send">
+                <svg
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2.5"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                >
+                  <path d="M12 19V5M5 12l7-7 7 7" />
+                </svg>
+              </div>
+            </div>
+            <div class="sB">
+              <div class="sB__group">
+                <span class="sB__pair">
+                  <span class="sB__label">输入</span>
+                  <span class="sB__val">597K</span>
+                </span>
+                <span class="sB__dot"></span>
+                <span class="sB__pair">
+                  <span class="sB__label">输出</span>
+                  <span class="sB__val sB__val--accent">41.9K</span>
+                </span>
+                <span class="sB__dot"></span>
+                <span class="sB__pair">
+                  <span class="sB__label">缓存</span>
+                  <span class="sB__val sB__val--success">57%</span>
+                </span>
+              </div>
+              <div class="sB__group">
+                <span class="sB__label">上下文</span>
+                <span class="sB__track"><span class="sB__fill" style="width: 4.9%"></span></span>
+                <span class="sB__val">4.9%</span>
+              </div>
+              <div class="sB__group">
+                <span class="sB__pair">
+                  <span class="sB__label">15 轮</span>
+                </span>
+                <span class="sB__dot"></span>
+                <span class="sB__pair">
+                  <span class="sB__val">132</span>
+                  <span class="sB__label">tok/s</span>
+                </span>
+              </div>
+            </div>
+          </div>
+        </div>
+        <ul class="variant__notes">
+          <li>
+            三个胶囊天然对应「成本 / 容量 / 速度」三问，<span class="good">扫读成本最低</span
+            >，不需要逐个数字读。
+          </li>
+          <li>胶囊底用 `--bg-surface`，几乎不可见但提供了<b>分组锚点</b>，比竖线分隔更柔和。</li>
+          <li>
+            顺手补上了截图里最缺的 <b>缓存命中率 57%</b>——`cacheRead / (cacheRead + input)`
+            前端可直接推导，零后端改动。
+          </li>
+          <li>
+            <span class="bad">代价</span>：胶囊有 padding，横向占用比 A 多约
+            15%；窄屏必须整组隐藏（demo 里 520px 以下先掉「性能」组）。
+          </li>
+        </ul>
+      </section>
+
+      <!-- ═══════════ C ═══════════ -->
+      <section class="variant">
+        <div class="variant__head">
+          <span class="variant__tag">C</span>
+          <h2 class="variant__name">堆叠条</h2>
+          <p class="variant__idea">用一条堆叠色条表达 token 构成比例，数值退成图例</p>
+        </div>
+        <div class="variant__body">
+          <div class="mock">
+            <div class="mock__row">
+              <div class="mock__placeholder">给这个模块补一组回归测试…</div>
+              <div class="mock__send">
+                <svg
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2.5"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                >
+                  <path d="M12 19V5M5 12l7-7 7 7" />
+                </svg>
+              </div>
+            </div>
+            <div class="sC">
+              <div class="sC__bar">
+                <span class="sC__seg" style="width: 52.8%; background: var(--success)"></span>
+                <span class="sC__seg" style="width: 40.6%; background: var(--aux)"></span>
+                <span class="sC__seg" style="width: 6.6%; background: var(--accent)"></span>
+              </div>
+              <div class="sC__legend">
+                <span class="sC__li">
+                  <span class="sC__swatch" style="background: var(--success)"></span>
+                  <span class="sC__k">缓存</span><span class="sC__v">337K</span>
+                </span>
+                <span class="sC__li">
+                  <span class="sC__swatch" style="background: var(--aux)"></span>
+                  <span class="sC__k">未命中</span><span class="sC__v">259K</span>
+                </span>
+                <span class="sC__li">
+                  <span class="sC__swatch" style="background: var(--accent)"></span>
+                  <span class="sC__k">输出</span><span class="sC__v">41.9K</span>
+                </span>
+              </div>
+              <div class="sC__tail">
+                <span><b>4.9%</b> 上下文</span>
+                <span><b>15</b> 轮</span>
+                <span><b>132</b> tok/s</span>
+              </div>
+            </div>
+          </div>
+        </div>
+        <ul class="variant__notes">
+          <li>
+            <span class="good">唯一能一眼看出「钱花在哪」的形态</span
+            >：缓存命中占一半以上，用户立刻知道 prompt cache 生效了。
+          </li>
+          <li>
+            色彩有<b>明确语义</b>（绿=省钱、蓝=全价、靛=产出），不是装饰性配色，不违反「色不轻用」。
+          </li>
+          <li>比例条宽度固定 116px，剩余空间给图例和尾部指标，横向弹性最好。</li>
+          <li>
+            <span class="bad">代价</span>：精确数值需要读图例，比 A/B
+            多一次视线移动；堆叠条在小比例（如输出 6.6%）时几乎看不见，需要最小宽度兜底。
+          </li>
+        </ul>
+      </section>
+
+      <!-- ═══════════ D ═══════════ -->
+      <section class="variant">
+        <div class="variant__head">
+          <span class="variant__tag">D</span>
+          <h2 class="variant__name">折叠抽屉</h2>
+          <p class="variant__idea">默认只留 4 个核心指标，其余收进右上角「⋯」展开的详情面板</p>
+        </div>
+        <div class="variant__body">
+          <div class="mock">
+            <div class="mock__row">
+              <div class="mock__placeholder">给这个模块补一组回归测试…</div>
+              <div class="mock__send">
+                <svg
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2.5"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                >
+                  <path d="M12 19V5M5 12l7-7 7 7" />
+                </svg>
+              </div>
+            </div>
+            <div class="sD">
+              <div class="sD__item">
+                <span class="sD__label">Token</span>
+                <span class="sD__val">638.5K</span>
+              </div>
+              <span class="sD__sep"></span>
+              <div class="sD__meter">
+                <span class="sD__track"><span class="sD__fill" style="width: 4.9%"></span></span>
+                <span class="sD__val">4.9%</span>
+              </div>
+              <span class="sD__sep"></span>
+              <div class="sD__item">
+                <span class="sD__label">轮</span>
+                <span class="sD__val">15</span>
+              </div>
+              <span class="sD__sep"></span>
+              <div class="sD__item sD__item--optional">
+                <span class="sD__val">132 tok/s</span>
+              </div>
+              <button type="button" class="sD__more" id="d-more" aria-expanded="false">
+                详情
+                <svg
+                  width="9"
+                  height="9"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="3"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                >
+                  <path d="M6 15l6-6 6 6" />
+                </svg>
+              </button>
+
+              <div class="sD__panel" id="d-panel" data-open="false">
+                <div class="sD__section">
+                  <div class="sD__group-title">Token 用量 <span>638,514</span></div>
+                  <dl style="margin: 0">
+                    <div class="sD__kv">
+                      <dt>上下文</dt>
+                      <dd>49.32K / 1M <em>4.9%</em></dd>
+                    </div>
+                    <div class="sD__kv">
+                      <dt>缓存命中</dt>
+                      <dd>57% <em>337.3K</em></dd>
+                    </div>
+                    <div class="sD__kv">
+                      <dt>未命中</dt>
+                      <dd>259.3K</dd>
+                    </div>
+                    <div class="sD__kv">
+                      <dt>缓存写入</dt>
+                      <dd>0</dd>
+                    </div>
+                    <div class="sD__kv">
+                      <dt>输出</dt>
+                      <dd>41.9K <em>推理 16.0K</em></dd>
+                    </div>
+                    <div class="sD__kv">
+                      <dt>非增量未命中</dt>
+                      <dd>207.5K <span class="sD__new">NEW</span></dd>
+                    </div>
+                  </dl>
+                </div>
+                <div class="sD__section">
+                  <div class="sD__group-title">会话统计 <span>15 轮 · 16 步</span></div>
+                  <dl style="margin: 0">
+                    <div class="sD__kv">
+                      <dt>模型用时</dt>
+                      <dd>6 分 23 秒</dd>
+                    </div>
+                    <div class="sD__kv">
+                      <dt>工具调用用时</dt>
+                      <dd>3.8 秒 <span class="sD__new">NEW</span></dd>
+                    </div>
+                    <div class="sD__kv">
+                      <dt>首 token 平均</dt>
+                      <dd>4.0 秒 <em>TTFT</em></dd>
+                    </div>
+                    <div class="sD__kv">
+                      <dt>输出速度</dt>
+                      <dd>132 tok/s <em>TPS</em></dd>
+                    </div>
+                  </dl>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <ul class="variant__notes">
+          <li>
+            信息架构<b>与截图完全对齐</b>：单行 = 摘要，展开 =
+            完整账单，用户不需要在三个页面之间跳。
+          </li>
+          <li>默认状态比现在<b>还简</b>（4 项 vs 现在的 8~10 项），宽度压力最小，窄屏不用裁项。</li>
+          <li>
+            带 <b>NEW</b> 标记的两项需要后端补埋点：`工具调用用时`（tool call
+            起止时间戳）与`非增量未命中`（Anthropic 缓存口径）。
+          </li>
+          <li>
+            <span class="bad">代价</span>：多一层交互，需要处理点外关闭 / Esc /
+            焦点管理；面板要防止被 composer 容器 `overflow: hidden` 裁掉。
+          </li>
+        </ul>
+      </section>
+    </main>
+
+    <div class="legend-bar">
+      <div class="swatch-row">
+        <span><i style="background: var(--success)"></i>缓存命中（省钱）</span>
+        <span><i style="background: var(--aux)"></i>未命中（全价）</span>
+        <span><i style="background: var(--accent)"></i>输出 / 上下文</span>
+        <span><i style="background: var(--contrast)"></i>需新增数据</span>
+      </div>
+      <p style="margin: 10px 0 0">
+        宽度切换用于验证降级行为：<code>宽 720</code> 完整展示 → <code>中 520</code> 裁掉次要项 →
+        <code>窄 360</code> 只留核心。 所有方案都遵守现有「恒定单行」契约，不会换行成两行。
+      </p>
+    </div>
+
+    <script>
+      // 主题切换
+      document.getElementById('theme-seg').addEventListener('click', (e) => {
+        const btn = e.target.closest('button');
+        if (!btn) return;
+        document.documentElement.dataset.theme = btn.dataset.themeVal;
+        for (const b of e.currentTarget.querySelectorAll('button')) {
+          b.setAttribute('aria-pressed', String(b === btn));
+        }
+      });
+
+      // 宽度切换
+      document.getElementById('width-seg').addEventListener('click', (e) => {
+        const btn = e.target.closest('button');
+        if (!btn) return;
+        document.querySelectorAll('.mock').forEach((el) => {
+          el.style.setProperty('--w', btn.dataset.width + 'px');
+        });
+        for (const b of e.currentTarget.querySelectorAll('button')) {
+          b.setAttribute('aria-pressed', String(b === btn));
+        }
+      });
+
+      // 方案 D 的抽屉
+      const more = document.getElementById('d-more');
+      const panel = document.getElementById('d-panel');
+
+      function setDrawer(open) {
+        more.setAttribute('aria-expanded', String(open));
+        panel.dataset.open = String(open);
+      }
+
+      more.addEventListener('click', (e) => {
+        e.stopPropagation();
+        setDrawer(panel.dataset.open !== 'true');
+      });
+
+      document.addEventListener('click', (e) => {
+        if (panel.dataset.open === 'true' && !panel.contains(e.target)) setDrawer(false);
+      });
+
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') setDrawer(false);
+      });
+    </script>
+  </body>
+</html>

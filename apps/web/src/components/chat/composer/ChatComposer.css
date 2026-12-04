@@ -420,67 +420,118 @@
 }
 
 /* ── 统计信息栏 ─────────────────────────────────────────────
-   恒定单行：宽度不足时按优先级裁项（见 composer-stats-bar-fit.ts），
-   仍不足则进入紧凑模式隐藏标签文字。overflow-x 只作为极端情况兜底，
-   正常路径下统计栏永远不会换成两行，也不需要出现滚动条。 */
+   恒定单行：堆叠条 + 图例 + 尾部指标 + 详情入口。
+   宽度不足时按优先级裁项（见 composer-stats-bar-fit.ts），仍不足则进入紧凑
+   模式——隐藏文字标签、收窄堆叠条。overflow-x 只作为极端情况兜底，正常路径下
+   统计栏永远不会换成两行，也不需要出现滚动条。
+
+   配色语义收敛到三种：success=命中缓存（省钱）、aux=未命中（全价）、
+   accent=输出 / 上下文。不再有图标，信息层级靠字重与留白区分。 */
 
 .composer-stats-bar {
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 2px var(--spacing-1) 0;
+  gap: 8px;
+  padding: 3px var(--spacing-1) 0;
   flex-wrap: nowrap;
   overflow-x: auto;
   overflow-y: hidden;
   scrollbar-width: none;
   user-select: none;
+  font-size: 11px;
+  line-height: 1.45;
 }
 
 .composer-stats-bar::-webkit-scrollbar {
   display: none;
 }
 
-.composer-stats-bar__item {
+/* ── 堆叠条：token 构成 ─────────────────────────────────── */
+
+.composer-stats-bar__stack {
+  display: inline-flex;
+  align-items: stretch;
+  gap: 1px;
+  width: 112px;
+  height: 5px;
+  border-radius: 9999px;
+  overflow: hidden;
+  background: var(--bg-surface);
+  flex-shrink: 0;
+  transition: width 200ms ease;
+}
+
+.composer-stats-bar__stack--compact {
+  width: 76px;
+}
+
+.composer-stats-bar__stack-seg {
+  display: block;
+  height: 100%;
+  min-width: 2px;
+  transition: width 300ms ease;
+}
+
+/* ── 图例 ───────────────────────────────────────────────── */
+
+.composer-stats-bar__legend {
   display: inline-flex;
   align-items: center;
   gap: 4px;
   flex-shrink: 0;
-  font-size: 10px;
-  line-height: 1.4;
   white-space: nowrap;
-  transition: color 200ms ease;
   cursor: default;
 }
 
-.composer-stats-bar__icon {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 12px;
-  height: 12px;
+.composer-stats-bar__swatch {
+  display: inline-block;
+  width: 5px;
+  height: 5px;
+  border-radius: 1.5px;
   flex-shrink: 0;
 }
 
-.composer-stats-bar__label {
+.composer-stats-bar__legend-label {
+  font-size: 10px;
   font-weight: 400;
+  color: var(--fg-muted);
 }
 
-.composer-stats-bar__value {
-  font-weight: 600;
+.composer-stats-bar__legend-value {
+  font-size: 11px;
+  font-weight: 550;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.005em;
+}
+
+/* ── 尾部指标 ───────────────────────────────────────────── */
+
+.composer-stats-bar__tail {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+  white-space: nowrap;
+  cursor: default;
+}
+
+.composer-stats-bar__tail-value {
+  font-size: 11px;
+  font-weight: 550;
+  font-variant-numeric: tabular-nums;
 }
 
 .composer-stats-bar__meter {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
 }
 
 .composer-stats-bar__meter-track {
   display: inline-block;
-  width: 36px;
+  width: 34px;
   height: 3px;
   border-radius: 9999px;
-  background: var(--border-subtle);
+  background: var(--border-emphasis);
   overflow: hidden;
   flex-shrink: 0;
 }
@@ -492,19 +543,6 @@
   transition: width 300ms ease;
 }
 
-.composer-stats-bar__meter-pct {
-  font-size: 9px;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-}
-
-.composer-stats-bar__separator {
-  width: 1px;
-  height: 10px;
-  background: var(--border-subtle);
-  flex-shrink: 0;
-}
-
 .composer-stats-bar__note {
   font-size: 9px;
   color: var(--fg-subtle);
@@ -512,10 +550,143 @@
   flex-shrink: 0;
 }
 
-/* 紧凑模式：只留图标 + 数值，完整数值与百分比仍可悬停查看 tooltip。 */
-.composer-stats-bar--compact .composer-stats-bar__label,
+/* ── 详情入口 ───────────────────────────────────────────── */
+
+.composer-stats-bar__detail-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-left: auto;
+  padding: 2px 7px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--fg-muted);
+  font: inherit;
+  font-size: 10px;
+  line-height: 1.4;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition:
+    background 140ms ease,
+    color 140ms ease;
+}
+
+.composer-stats-bar__detail-trigger:hover {
+  background: var(--bg-surface);
+  color: var(--fg-default);
+}
+
+.composer-stats-bar__detail-trigger[aria-expanded='true'] {
+  background: var(--bg-surface);
+  color: var(--fg-strong);
+}
+
+.composer-stats-bar__detail-trigger:focus-visible {
+  outline: 2px solid var(--accent-border);
+  outline-offset: 1px;
+}
+
+/* 紧凑模式：只留色块 + 数值，完整数值与百分比仍可悬停查看 tooltip。 */
+.composer-stats-bar--compact .composer-stats-bar__legend-label,
 .composer-stats-bar--compact .composer-stats-bar__meter {
   display: none;
+}
+
+/* ── 详情面板（portal 到 body，fixed 定位） ───────────────── */
+
+.composer-stats-detail {
+  position: fixed;
+  z-index: 60;
+  width: 286px;
+  padding: 12px 13px;
+  border-radius: 12px;
+  border: 1px solid var(--border-emphasis);
+  background: var(--bg-elevated);
+  box-shadow:
+    0 12px 32px rgb(0 0 0 / 0.32),
+    0 2px 6px rgb(0 0 0 / 0.18);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  transition: opacity 150ms ease;
+}
+
+.composer-stats-detail:focus {
+  outline: none;
+}
+
+.composer-stats-detail__group + .composer-stats-detail__group {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-default);
+}
+
+.composer-stats-detail__title {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 0 0 5px;
+  font-size: 10px;
+  font-weight: 650;
+  letter-spacing: 0.04em;
+  color: var(--fg-strong);
+}
+
+.composer-stats-detail__summary {
+  font-size: 10px;
+  font-weight: 450;
+  letter-spacing: 0;
+  color: var(--fg-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.composer-stats-detail__rows {
+  margin: 0;
+}
+
+.composer-stats-detail__row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 3px 0;
+  font-size: 11px;
+}
+
+.composer-stats-detail__row dt {
+  color: var(--fg-muted);
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+
+.composer-stats-detail__row dd {
+  margin: 0;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.composer-stats-detail__value {
+  color: var(--fg-default);
+  font-weight: 550;
+  font-variant-numeric: tabular-nums;
+}
+
+.composer-stats-detail__row[data-tone='success'] .composer-stats-detail__value {
+  color: var(--success);
+}
+
+.composer-stats-detail__row[data-tone='warning'] .composer-stats-detail__value {
+  color: var(--warning);
+}
+
+.composer-stats-detail__hint {
+  font-size: 10px;
+  font-weight: 450;
+  color: var(--fg-muted);
+  font-variant-numeric: tabular-nums;
 }
 
 /* ── 紧凑摘要（统计栏关闭时的降级形态） ──────────────────────── */
