@@ -29,6 +29,16 @@
 
     #[test]
     fn settings_api_key_keeps_voice_despite_remote_false() {
+        // 本 build 扣留了 Voice（见 `xai-grok-config::Distribution::current()`），
+        // 于是 `resolve_voice_mode_live` 恒返回 false，这条「voice 应当开着」的断言
+        // 失去前提。扣留时的正确行为已由 `voice_gate_tests` 与
+        // `a_withheld_capability_turns_its_feature_off_over_every_source` 覆盖，
+        // 这里跳过而不是把它改成断言 false —— 那会让测试名与内容不符。
+        if !xai_grok_config::Distribution::current()
+            .allows(xai_grok_config::Capability::Voice)
+        {
+            return;
+        }
         // Remote false alone must not disable an already API-key session.
         let mut app = make_app_with_agent("sess-api-key");
         app.is_api_key_auth = true;
@@ -61,6 +71,16 @@
 
     #[test]
     fn settings_non_api_key_tier_clears_stale_api_key_flag() {
+        // 本 build 扣留了 Voice（见 `xai-grok-config::Distribution::current()`），
+        // 于是 `resolve_voice_mode_live` 恒返回 false，这条「voice 应当开着」的断言
+        // 失去前提。扣留时的正确行为已由 `voice_gate_tests` 与
+        // `a_withheld_capability_turns_its_feature_off_over_every_source` 覆盖，
+        // 这里跳过而不是把它改成断言 false —— 那会让测试名与内容不符。
+        if !xai_grok_config::Distribution::current()
+            .allows(xai_grok_config::Capability::Voice)
+        {
+            return;
+        }
         let mut app = make_app_with_agent("sess-stale-key");
         assert!(handle_ext_notification(
             &tier_settings_update("API Key"),
@@ -99,6 +119,16 @@
 
     #[test]
     fn voice_remote_true_re_enables_after_kill_switch() {
+        // 本 build 扣留了 Voice（见 `xai-grok-config::Distribution::current()`），
+        // 于是 `resolve_voice_mode_live` 恒返回 false，这条「voice 应当开着」的断言
+        // 失去前提。扣留时的正确行为已由 `voice_gate_tests` 与
+        // `a_withheld_capability_turns_its_feature_off_over_every_source` 覆盖，
+        // 这里跳过而不是把它改成断言 false —— 那会让测试名与内容不符。
+        if !xai_grok_config::Distribution::current()
+            .allows(xai_grok_config::Capability::Voice)
+        {
+            return;
+        }
         let mut app = make_app_with_agent("sess-1");
         app.apply_voice_mode_enabled(false);
         assert!(!app.voice_mode_enabled);

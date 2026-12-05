@@ -305,12 +305,15 @@ fn resolve_voice_mode_enabled_as(
     if !distribution.allows(xai_grok_config::Capability::Voice) {
         return false;
     }
-    let resolved = Feature::VoiceMode.resolve(FeatureSources {
-        pin: requirement,
-        config,
-        remote,
-        ..FeatureSources::from_process_env(Feature::VoiceMode)
-    });
+    let resolved = Feature::VoiceMode.resolve_as(
+        distribution,
+        FeatureSources {
+            pin: requirement,
+            config,
+            remote,
+            ..FeatureSources::from_process_env(Feature::VoiceMode)
+        },
+    );
     if resolved.value {
         return true;
     }
@@ -350,18 +353,38 @@ mod voice_gate_tests {
     }
     #[test]
     fn api_key_force_on_over_remote_kill_only() {
-        assert!(resolve_voice_mode_enabled(None, None, Some(false), true));
-        assert!(!resolve_voice_mode_enabled(None, None, Some(false), false));
+        // 显式注入 `Distribution::STOCK`：这两条测的是「api_key 把 remote-only off 强制开」
+        // 这条**规则**本身，与当前 build 是否扣留 Voice 无关。本仓扣留了 Voice，走
+        // `resolve_voice_mode_enabled`（读全局）会恒为 false —— 断言 `!...` 那条会
+        // 侥幸通过，测试却已空转，什么都没测到。
+        let stock = Distribution::STOCK;
+        assert!(resolve_voice_mode_enabled_as(
+            stock,
+            None,
+            None,
+            Some(false),
+            true
+        ));
+        assert!(!resolve_voice_mode_enabled_as(
+            stock,
+            None,
+            None,
+            Some(false),
+            false
+        ));
     }
     #[test]
     fn policy_false_outranks_api_key_force_on() {
-        assert!(!resolve_voice_mode_enabled(
+        let stock = Distribution::STOCK;
+        assert!(!resolve_voice_mode_enabled_as(
+            stock,
             Some(false),
             Some(true),
             Some(true),
             true
         ));
-        assert!(!resolve_voice_mode_enabled(
+        assert!(!resolve_voice_mode_enabled_as(
+            stock,
             None,
             Some(false),
             Some(false),
@@ -2289,9 +2312,12 @@ mod tests {
         assert!(!args.no_alt_screen);
     }
     #[test]
-    fn cli_command_name_is_grok() {
+    fn cli_command_name_is_oaw() {
         use clap::CommandFactory;
-        assert_eq!(PagerArgs::command().get_name(), "grok");
+        // 断言字面量而不是 `brand::CLI_NAME`：`PagerArgs` 的 `#[command(name = ...)]`
+        // 本身就是字面量（clap derive 对表达式求值的支持随版本变化），这条测试的作用
+        // 正是**锁住那个字面量**，逼改品牌的人同时改两处。
+        assert_eq!(PagerArgs::command().get_name(), "oaw");
     }
     #[test]
     fn cli_help_output_header() {
@@ -2301,9 +2327,9 @@ mod tests {
         assert_eq!(
             first_5,
             vec![
-                "Grok Build TUI",
+                "OpenAWork CLI",
                 "",
-                "Usage: grok [OPTIONS] [PROMPT] [COMMAND]",
+                "Usage: oaw [OPTIONS] [PROMPT] [COMMAND]",
                 "",
                 "Arguments:",
             ]

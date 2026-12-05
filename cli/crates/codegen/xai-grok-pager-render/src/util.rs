@@ -20,8 +20,8 @@ pub fn pager_toml_path() -> PathBuf {
     grok_home().join("pager.toml")
 }
 
-/// `~/.grok` or `$GROK_HOME`, decided by the resolved home rather than by
-/// whether `GROK_HOME` is set in the environment.
+/// `~/.oaw` or `$OAW_HOME`, decided by the resolved home rather than by
+/// whether the home env var is set in the environment.
 pub fn display_grok_home_prefix() -> String {
     display_grok_home_prefix_for(&grok_home())
 }
@@ -29,9 +29,13 @@ pub fn display_grok_home_prefix() -> String {
 pub fn display_grok_home_prefix_for(home: &Path) -> String {
     let default = xai_grok_config::default_grok_home();
     if home == default || home == dunce::canonicalize(&default).unwrap_or(default) {
-        "~/.grok".to_string()
+        // 这两个前缀会**打印给用户看**（`oaw disk-usage` 里的 `~/.oaw/config.toml`），
+        // 所以必须是真实的目录名与环境变量名。写死字面量曾经让它们在品牌改造后
+        // 仍显示 `~/.grok` / `$GROK_HOME` —— T-12 只扫了 `std::env::var` 直读，
+        // 漏掉了这种「长得不像配置读取」的字符串。
+        format!("~/{}", xai_dirs::brand::HOME_DIR_NAME)
     } else {
-        "$GROK_HOME".to_string()
+        format!("${}_HOME", xai_dirs::brand::ENV_PREFIX)
     }
 }
 
@@ -400,14 +404,14 @@ mod tests {
         if std::env::var("GROK_HOME").is_ok() {
             return;
         }
-        assert_eq!(display_grok_home_prefix(), "~/.grok");
+        assert_eq!(display_grok_home_prefix(), "~/.oaw");
     }
 
     #[test]
     fn display_user_grok_path_joins_relative() {
         let path = display_user_grok_path(xai_grok_config::USER_CONFIG_FILENAME);
         assert!(path.ends_with("/config.toml") || path.ends_with("\\config.toml"));
-        assert!(path.contains(".grok") || path.contains("$GROK_HOME"));
+        assert!(path.contains(".oaw") || path.contains("$OAW_HOME"));
     }
 
     #[test]
@@ -415,11 +419,11 @@ mod tests {
         let custom = std::env::temp_dir().join("grok-home-display-regression");
         assert_eq!(
             display_user_grok_path_for(&custom, xai_grok_config::USER_CONFIG_FILENAME),
-            "$GROK_HOME/config.toml"
+            "$OAW_HOME/config.toml"
         );
         assert_eq!(
             display_user_grok_path_for(&custom, xai_grok_config::SANDBOX_CONFIG_FILENAME),
-            format!("$GROK_HOME/{}", xai_grok_config::SANDBOX_CONFIG_FILENAME)
+            format!("$OAW_HOME/{}", xai_grok_config::SANDBOX_CONFIG_FILENAME)
         );
     }
 

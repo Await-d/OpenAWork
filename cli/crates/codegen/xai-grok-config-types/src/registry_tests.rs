@@ -85,7 +85,21 @@ fn registered_settings() {
 /// A row wired to a neighbour's field type-checks, so each case sets one field and a wrong projection reads nothing.
 #[test]
 fn every_registered_feature_reads_its_own_remote_setting() {
+    // 这个 build 扣留了某些 capability（`xai-grok-config` 的 `distribution::current()`
+    // 扣留 Telemetry / ErrorReporting / Voice）。`Feature::resolve` 在 capability 不被
+    // 允许时**提前返回** `(false, ConfigSource::Default)`，根本不读 remote tier ——
+    // 那是 distribution 的语义，不是 registry 接错线。
+    //
+    // 所以这里必须跳过被扣留的那些：否则「每个 feature 都读自己的 remote」这条
+    // 不变量会被「扣留的 capability 一律关掉」那条推翻，而后者才是对的 ——
+    // 它已由 `a_withheld_capability_turns_its_feature_off_over_every_source` 精确锁住。
+    let distribution = xai_grok_config::Distribution::current();
     for spec in FEATURES {
+        if let Some(capability) = spec.capability
+            && !distribution.allows(capability)
+        {
+            continue;
+        }
         let value = !spec.default_enabled;
         let mut settings = RemoteSettings::default();
         match spec.id {

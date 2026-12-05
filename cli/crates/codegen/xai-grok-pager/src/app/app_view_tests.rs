@@ -2138,6 +2138,16 @@ fn apply_auth_meta_clears_api_key_flag_and_restores_billing_on_personal_login() 
 }
 #[test]
 fn apply_auth_meta_api_key_enables_voice_and_skips_tier_gate() {
+        // 本 build 扣留了 Voice（见 `xai-grok-config::Distribution::current()`），
+        // 于是 `resolve_voice_mode_live` 恒返回 false，这条「voice 应当开着」的断言
+        // 失去前提。扣留时的正确行为已由 `voice_gate_tests` 与
+        // `a_withheld_capability_turns_its_feature_off_over_every_source` 覆盖，
+        // 这里跳过而不是把它改成断言 false —— 那会让测试名与内容不符。
+        if !xai_grok_config::Distribution::current()
+            .allows(xai_grok_config::Capability::Voice)
+        {
+            return;
+        }
     let mut app = test_app();
     advertise_media_tools(&mut app);
     assert!(!app.voice_mode_enabled);

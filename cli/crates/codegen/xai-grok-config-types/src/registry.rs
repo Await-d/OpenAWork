@@ -451,7 +451,16 @@ impl Feature {
         self.resolve_as(Distribution::current(), sources)
     }
 
-    fn resolve_as(self, distribution: Distribution, sources: FeatureSources) -> Resolved<bool> {
+    /// Parameterised form of [`Self::resolve`], for callers that hold the distribution
+    /// explicitly instead of reading the process-global one.
+    ///
+    /// 为什么必须公开：`resolve` 读的是 `Distribution::current()`，而本仓的 build 扣留了
+    /// Voice（`distribution.rs::current()`），于是任何「想验证 STOCK 分布下行为」的调用方
+    /// 都绕不过扣留 —— 它拿到的永远是当前 build 的答案。pager 的
+    /// `resolve_voice_mode_enabled_as` 就踩过这个坑：参数传了 `Distribution::STOCK`，
+    /// 内部却仍走 `resolve`，于是「api_key 强制开」这条规则在扣留 Voice 的 build 上
+    /// 永远测不出来。参数化要么到底，要么别开这个口子。
+    pub fn resolve_as(self, distribution: Distribution, sources: FeatureSources) -> Resolved<bool> {
         if let Some(capability) = self.spec().capability
             && !distribution.allows(capability)
         {
