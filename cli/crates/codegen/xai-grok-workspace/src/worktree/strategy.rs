@@ -892,9 +892,25 @@ mod tests {
         })
     }
 
+    /// 本 build 的 `NfsWorktreeClient` 是空壳：`lib.rs` 把 `nfs` 模块写死指向
+    /// `nfs_off.rs`，`from_opts` 忽略入参、`redirect_events` 直接 `bail!`。
+    /// 于是 `drain_redirect_events_sync` 必定走 `Err` 分支返回 `(0, 0)`，而且
+    /// 一个请求都不发 —— 下面四条 drain 测试的前提（fake daemon 收到并应答）
+    /// 根本不成立，断言里那些事件永远读不到。
+    ///
+    /// 跳过而不是把断言改成恒 `(0, 0)`：那会让测试名与内容不符，也失去 NFS
+    /// 打开时的回归价值。`NFS_ENABLED` 就是为这件事加的（见它的定义处）。
+    #[cfg(unix)]
+    fn skip_without_nfs() -> bool {
+        !xai_fast_worktree::NFS_ENABLED
+    }
+
     #[cfg(unix)]
     #[test]
     fn drain_translates_ring_events_to_telemetry_structs_and_acks() {
+        if skip_without_nfs() {
+            return;
+        }
         use xai_grok_telemetry::events::{
             LimitDisposition, RedirectDemoteReason, RedirectDemoted, RedirectLimitHit,
             RedirectLimitKind, RedirectMechanismKind, RedirectTransport,
@@ -950,6 +966,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn drain_still_reports_logged_events_when_the_ack_fails() {
+        if skip_without_nfs() {
+            return;
+        }
         use xai_grok_telemetry::events::{
             RedirectDemoteReason, RedirectDemoted, RedirectMechanismKind, RedirectTransport,
         };
@@ -1095,6 +1114,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn drain_on_empty_ring_is_a_noop() {
+        if skip_without_nfs() {
+            return;
+        }
         let tmp = tempfile::TempDir::new().unwrap();
         let sock = tmp.path().join("control.sock");
         let daemon = fake_daemon(
@@ -1118,6 +1140,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn drain_against_an_old_daemon_logs_nothing() {
+        if skip_without_nfs() {
+            return;
+        }
         let tmp = tempfile::TempDir::new().unwrap();
         let sock = tmp.path().join("control.sock");
         let daemon = fake_daemon(

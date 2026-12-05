@@ -1450,7 +1450,23 @@ async fn ensure_binding_forks_conv_branch_off_base_and_is_idempotent() {
             .await
             .unwrap()
     );
-    assert_eq!(Some(main_sha.clone()), res.head_sha);
+    // 不能直接比 sha 相等：`ensure_binding` 在 fork 出 conv 分支之后会调
+    // `seed_default_gitignore`，而那个函数会写入并**提交**默认 `.gitignore`
+    // （`git.rs` 里 add + commit 一整套），HEAD 因此前进一格。夹具仓库只有
+    // `README.md`、没有 `.gitignore`，所以每次都走 seed 分支。
+    //
+    // 这条测试要钉的是「conv 分支从 base fork 出来」，那就断言 base 是 HEAD
+    // 的祖先 —— 既保住意图，又不会因为 seed 提交而误报。
+    let head_sha = res.head_sha.clone().expect("head_sha");
+    assert!(
+        git_cli(
+            &work,
+            &["merge-base", "--is-ancestor", main_sha.as_str(), head_sha.as_str()]
+        )
+        .await
+        .is_ok(),
+        "conv branch must descend from {main_sha}, got {head_sha}"
+    );
     std::fs::write(work.join("f.txt"), "x").unwrap();
     git_cli(&work, &["add", "-A"]).await.unwrap();
     git_cli(&work, &["commit", "-m", "conv work"])

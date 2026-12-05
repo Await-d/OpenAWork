@@ -4039,7 +4039,12 @@ mod tests {
             ),
             "unexpected resolved strategy: {resolved}"
         );
-        if resolved == "copy" {
+        // 本 build 的 grove 整条链路是关的（`lib.rs` 把 `nfs` 模块写死指向
+        // `nfs_off.rs`）：`source_keeps_grove_create` 恒 false、`NfsWorktreeClient`
+        // 是空壳，grove arm 根本没被 dispatch，也就不会留下 skip 记录 ——
+        // `fallback_reason` 按设计为 None。所以「copy 必须带一条 grove 理由」
+        // 这个前提只在 NFS 打开时成立。
+        if resolved == "copy" && xai_fast_worktree::NFS_ENABLED {
             assert!(
                 strategy.fallback_reason.as_deref().is_some_and(|r| {
                     r.contains("grove-") || r.contains("Grove") || r.contains("daemon")
@@ -4064,7 +4069,11 @@ mod tests {
                 .as_deref()
                 .and_then(xai_grok_telemetry::events::CloneStrategy::from_strategy_str)
         );
-        if ended.resolved_strategy == Some(xai_grok_telemetry::events::CloneStrategy::Copy) {
+        // 同上面的理由：grove 没被 dispatch 就没有 skip 记录，`fallback_reason`
+        // 按设计为 None，这条断言的前提只在 NFS 打开时成立。
+        if ended.resolved_strategy == Some(xai_grok_telemetry::events::CloneStrategy::Copy)
+            && xai_fast_worktree::NFS_ENABLED
+        {
             assert!(ended.fallback_reason.is_some());
         }
         let text = serde_json::to_string(&ended).unwrap();

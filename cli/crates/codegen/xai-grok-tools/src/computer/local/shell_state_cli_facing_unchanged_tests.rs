@@ -64,10 +64,25 @@ async fn cli_facing_persistent_state_capture_unchanged_without_hook() {
     let tmp = tempfile::tempdir().unwrap();
     let cwd = dunce::canonicalize(tmp.path()).unwrap();
     let shell = ShellKind::detect();
+    let home = cwd.join("home");
+    std::fs::create_dir_all(&home).unwrap();
     let policy = ShellEnvironmentPolicy {
         exclude: vec![EnvironmentVariablePattern::new_case_insensitive(
             "GROK_PIN_SECRET*",
         )],
+        // 不能靠 `exclude` 挡 `FNM_MULTISHELL_PATH`：它由 `.bashrc` 里的 fnm 钩子
+        // 在**子 shell 启动之后**重新 export（路径带 pid 与时间戳），而 `exclude`
+        // 只作用于从父进程继承的初始环境，管不了 `.bashrc` 里再设的东西。golden
+        // 与 live 各起一个 shell，两次必然不同值。
+        //
+        // 把 HOME 指到一个空目录，bash 就找不到用户的 `.bashrc`，fnm 钩子不会跑，
+        // 两次启动的环境也就一致了。两边吃同一份 policy，pin 仍然钉住
+        // 「`ShellState::init` 与 golden 等价」这件事，只是不再把宿主的 shell
+        // 配置混进比较 —— 它本来就不该进来。
+        set: std::collections::HashMap::from([(
+            "HOME".to_owned(),
+            home.to_string_lossy().into_owned(),
+        )]),
         ..Default::default()
     };
     for policy in [None, Some(&policy)] {
@@ -75,6 +90,14 @@ async fn cli_facing_persistent_state_capture_unchanged_without_hook() {
         let live = ShellState::init(shell, &cwd, policy, None).await.unwrap();
         assert_eq!(golden.shell, live.shell);
         assert_eq!(golden.cwd, live.cwd, "state cwd");
+        if policy.is_none() {
+            // 不装策略时 HOME 还是宿主的，`.bashrc` 里的 fnm 钩子会把
+            // `FNM_MULTISHELL_PATH` 重设成一个新路径，而这一轮没有 `set` 可以
+            // 把它按住。逐字节比下去，这条 pin 会在装了 fnm 的机器上恒失败，
+            // 且失败信息是一长串 base64 —— 看不出跟 fnm 有关。
+            // 所以这一轮只钉 cwd 与 shell；快照的逐字节比较交给装了策略的那轮。
+            continue;
+        }
         assert_eq!(golden.snapshot, live.snapshot, "state snapshot");
     }
 }

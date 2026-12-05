@@ -1069,7 +1069,11 @@ mod tests {
         for key in ["REMOTE_URL", "MALFORMED_URL", "HTTPS_PROXY"] {
             assert!(summary.contains(&format!("{key}=<redacted>")), "{summary}");
         }
-        for secret in ["user", "password", "token=secret", "fragment", "pass@"] {
+        // 别把 `user` 单独放进这个列表：`diagnostic_summary` 会把子进程的整个环境
+        // dump 出来，而 `PATH` 里天然含 `/run/user/1000/...`（Linux 的 XDG runtime
+        // dir）。断言的本意是「URL 的 userinfo 不泄漏」，那就该用只在凭据里成对出现
+        // 的形态 —— 四个用例的 userinfo 全是 `user:password`，拆开反而误伤环境本身。
+        for secret in ["user:password", "password", "token=secret", "fragment", "pass@"] {
             assert!(!summary.contains(secret), "{summary}");
         }
         assert!(!summary.contains(TEST_API_KEY), "{summary}");
