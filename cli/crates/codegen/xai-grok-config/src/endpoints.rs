@@ -3,7 +3,9 @@
 //! The auxiliary services (feedback, trace upload, managed config, telemetry) resolve to the cli-chat-proxy.
 //! Only API-key inference uses `xai_api_base_url`.
 use serde::{Deserialize, Serialize};
-use xai_grok_env::{PROD_CLI_CHAT_PROXY_BASE_URL, env_bool, env_string};
+use xai_grok_env::{
+    PROD_CLI_CHAT_PROXY_BASE_URL, brand_env_bool, brand_env_string, env_string,
+};
 pub const CLI_CHAT_PROXY_BASE_URL_DEFAULT: &str = PROD_CLI_CHAT_PROXY_BASE_URL;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -270,27 +272,31 @@ fn parse_otlp_header_list(raw: &str) -> Vec<(String, String)> {
 const XAI_API_BASE_URL_DEFAULT: &str = "https://api.x.ai/v1";
 impl Default for EndpointsConfig {
     fn default() -> Self {
+        // 这些是「指向自有网关」的真正开关：`OAW_CLI_CHAT_PROXY_BASE_URL` /
+        // `OAW_MODELS_BASE_URL` 等。之前它们只读 `GROK_*`，运维脚本里 export 的
+        // `OAW_*` 全部静默失效 —— 只剩改 `config.toml` 一条路。
+        // `OTEL_*` 不是品牌变量，继续用 `env_string` 原样读。
         Self {
-            cli_chat_proxy_base_url: std::env::var("GROK_CLI_CHAT_PROXY_BASE_URL").ok(),
-            xai_api_base_url: std::env::var("GROK_XAI_API_BASE_URL")
-                .unwrap_or_else(|_| XAI_API_BASE_URL_DEFAULT.to_owned()),
+            cli_chat_proxy_base_url: brand_env_string("CLI_CHAT_PROXY_BASE_URL"),
+            xai_api_base_url: brand_env_string("XAI_API_BASE_URL")
+                .unwrap_or_else(|| XAI_API_BASE_URL_DEFAULT.to_owned()),
             alpha_test_key: None,
-            models_base_url: env_string("GROK_MODELS_BASE_URL"),
-            models_list_url: env_string("GROK_MODELS_LIST_URL"),
-            feedback_base_url: env_string("GROK_FEEDBACK_BASE_URL"),
-            trace_upload_url: env_string("GROK_TRACE_UPLOAD_URL"),
-            trace_upload_bucket: env_string("GROK_TRACE_UPLOAD_BUCKET"),
-            trace_upload_region: env_string("GROK_TRACE_UPLOAD_REGION"),
-            trace_upload_credentials_file: env_string("GROK_TRACE_UPLOAD_CREDENTIALS_FILE"),
+            models_base_url: brand_env_string("MODELS_BASE_URL"),
+            models_list_url: brand_env_string("MODELS_LIST_URL"),
+            feedback_base_url: brand_env_string("FEEDBACK_BASE_URL"),
+            trace_upload_url: brand_env_string("TRACE_UPLOAD_URL"),
+            trace_upload_bucket: brand_env_string("TRACE_UPLOAD_BUCKET"),
+            trace_upload_region: brand_env_string("TRACE_UPLOAD_REGION"),
+            trace_upload_credentials_file: brand_env_string("TRACE_UPLOAD_CREDENTIALS_FILE"),
             trace_upload_credentials: None,
-            trace_upload_endpoint_url: env_string("GROK_TRACE_UPLOAD_ENDPOINT_URL"),
-            deployment_key: env_string("GROK_DEPLOYMENT_KEY"),
-            managed_config_url: env_string("GROK_MANAGED_CONFIG_URL"),
+            trace_upload_endpoint_url: brand_env_string("TRACE_UPLOAD_ENDPOINT_URL"),
+            deployment_key: brand_env_string("DEPLOYMENT_KEY"),
+            managed_config_url: brand_env_string("MANAGED_CONFIG_URL"),
             otel_exporter_otlp_endpoint: env_string("OTEL_EXPORTER_OTLP_ENDPOINT"),
             otel_exporter_otlp_traces_endpoint: env_string("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"),
             otel_exporter_otlp_headers: env_string("OTEL_EXPORTER_OTLP_HEADERS"),
-            grok_internal_otlp_traces_endpoint: env_string("GROK_INTERNAL_OTLP_TRACES_ENDPOINT"),
-            grok_internal_otlp_headers: env_string("GROK_INTERNAL_OTLP_HEADERS"),
+            grok_internal_otlp_traces_endpoint: brand_env_string("INTERNAL_OTLP_TRACES_ENDPOINT"),
+            grok_internal_otlp_headers: brand_env_string("INTERNAL_OTLP_HEADERS"),
             external_otel_master_switch: external_otel_master_switch_resolved(),
             otel_traces_exporter: env_string("OTEL_TRACES_EXPORTER"),
             otel_traces_export_interval: env_string("OTEL_BSP_SCHEDULE_DELAY")
@@ -308,7 +314,7 @@ impl Default for EndpointsConfig {
 fn external_otel_master_switch_resolved() -> bool {
     external_otel_master_switch_from(
         crate::load_merged_requirements().as_ref(),
-        env_bool("GROK_EXTERNAL_OTEL"),
+        brand_env_bool("EXTERNAL_OTEL"),
         crate::effective_config::load_effective_config()
             .ok()
             .as_ref(),

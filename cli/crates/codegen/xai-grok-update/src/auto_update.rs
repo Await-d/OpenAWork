@@ -639,7 +639,11 @@ pub async fn check_update_background(update_config: &UpdateConfig) -> Background
     }
 
     let current_config = config::load_config().await;
-    if current_config.cli.auto_update == Some(false) {
+    // 我们自己的分发**默认关闭自更新**：二进制由我们发布，不应向原厂端点拉取更新。
+    // 上游语义是「`None` 视为开启（首次运行自动开）」；这里反过来：
+    // 只有用户显式写 `[cli] auto_update = true` 才会检查。
+    // `!= Some(true)` 同时覆盖 `None` 与 `Some(false)`。
+    if current_config.cli.auto_update != Some(true) {
         return BackgroundUpdateCheck::none();
     }
 
@@ -726,24 +730,14 @@ pub async fn run_update_if_available(
 
     let current_config = config::load_config().await;
 
-    if current_config.cli.auto_update == Some(false) {
+    // 默认关闭（理由见 `check_update_background`）。
+    // 上游在这里还有一段「`is_none()` 时把 `Some(true)` 写回用户 config」的首次运行
+    // 持久化逻辑，已删除：那会让用户在毫不知情的情况下被永久开启自更新。
+    if current_config.cli.auto_update != Some(true) {
         return Ok(false);
     }
 
-    // Resolve effective auto_update: None defaults to true (first-run).
-    let auto_update = current_config.cli.auto_update.unwrap_or(true);
-
-    if current_config.cli.auto_update.is_none()
-        && inst != WINGET
-        && let Err(e) = config::update_config(|st| {
-            if st.cli.auto_update.is_none() {
-                st.cli.auto_update = Some(true);
-            }
-        })
-        .await
-    {
-        tracing::warn!("Failed to save auto-update setting: {}", e);
-    }
+    let auto_update = true;
 
     let current_version = get_installed_grok_version();
     let policy = config::VersionPolicy::resolve();

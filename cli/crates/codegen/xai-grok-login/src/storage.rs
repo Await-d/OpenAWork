@@ -52,7 +52,8 @@ fn resolve_auth_json_path(grok_auth_path: Option<OsString>, grok_home: &Path) ->
 }
 
 pub fn auth_json_path(grok_home: &Path) -> PathBuf {
-    resolve_auth_json_path(std::env::var_os("GROK_AUTH_PATH"), grok_home)
+    // `OAW_AUTH_PATH` 优先，回退 `GROK_AUTH_PATH`（过渡期兼容）。
+    resolve_auth_json_path(xai_dirs::brand_env_os("AUTH_PATH"), grok_home)
 }
 
 pub fn read_auth_json(auth_file: &Path) -> std::io::Result<AuthStore> {

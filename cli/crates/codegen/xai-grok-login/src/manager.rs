@@ -123,6 +123,13 @@ struct ScopedRefreshFailure {
 /// Independent of `BACKOFF_INTERVAL` (equal value is coincidental). Measured on both clocks: it expires once *either* the monotonic or the wall clock passes the bound.
 /// It therefore means "5 real minutes", not "5 awake minutes" (a suspend doesn't extend it).
 const PERMANENT_FAILURE_TTL: StdDuration = StdDuration::from_secs(300);
+/// 品牌环境变量的字符串值，未设置时返回 `"(unset)"` —— 仅用于诊断日志。
+fn brand_env_string(suffix: &str) -> String {
+    xai_dirs::brand_env_os(suffix)
+        .map(|v| v.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "(unset)".into())
+}
+
 /// Redacted `Debug` so `AuthManager` (held via `Arc` inside `Debug`-derived types like `PersistenceMsg`) never leaks credentials into logs or panics.
 impl std::fmt::Debug for AuthManager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -329,20 +336,23 @@ impl AuthManager {
                 "scope": &scope,
                 "grok_home": grok_home.display().to_string(),
                 "HOME": std::env::var("HOME").unwrap_or_else(|_| "(unset)".into()),
-                "GROK_HOME": std::env::var("GROK_HOME").unwrap_or_else(|_| "(unset)".into()),
-                "GROK_AUTH_PATH": std::env::var("GROK_AUTH_PATH").unwrap_or_else(|_| "(unset)".into()),
-                "GROK_AUTH": match std::env::var("GROK_AUTH") {
-                    Err(_) => "(unset)",
-                    Ok(_) if !Distribution::current().allows(Capability::AccountLogin) => "(ignored)",
-                    Ok(_) => "(set)",
+                // 以下三个走双读（`OAW_*` 优先，回退 `GROK_*`）；键名保留上游写法便于日志检索。
+                // `HOME` 不在此列 —— 它是系统变量，不是品牌变量。
+                "GROK_HOME": brand_env_string("HOME"),
+                "GROK_AUTH_PATH": brand_env_string("AUTH_PATH"),
+                "GROK_AUTH": match xai_dirs::brand_env_os("AUTH") {
+                    None => "(unset)",
+                    Some(_) if !Distribution::current().allows(Capability::AccountLogin) => "(ignored)",
+                    Some(_) => "(set)",
                 },
             })),
         );
         let path = auth_json_path(grok_home);
         let inline_auth = Distribution::current()
             .allows(Capability::AccountLogin)
-            .then(|| std::env::var("GROK_AUTH").ok())
-            .flatten();
+            .then(|| xai_dirs::brand_env_os("AUTH"))
+            .flatten()
+            .map(|value| value.to_string_lossy().into_owned());
         if let Some(inline_json) = inline_auth {
             if let Ok(auth) = serde_json::from_str::<GrokAuth>(&inline_json) {
                 return Self::assemble(

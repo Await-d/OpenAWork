@@ -299,9 +299,12 @@ pub(crate) fn session_token_auth_gate(
 }
 
 pub const AUTH_ERROR_SESSION_EXPIRED: &str =
-    "Session expired. Run `grok login` to re-authenticate.";
+    "Session expired. Run `oaw login` to re-authenticate.";
 
-pub const AUTH_ERROR_API_KEY: &str = "Authentication failed. Run `grok login`, set XAI_API_KEY, or add api_key to ~/.grok/config.toml.";
+/// 这两条文案是用户**直接看到并照着执行**的，所以命令名和路径必须是真的：
+/// 二进制叫 `oaw`，home 是 `~/.oaw`。写成 `grok login` 会让人去敲一个不存在的命令，
+/// 而报错本身又不会告诉他这一点 —— 用户只会以为没装好。
+pub const AUTH_ERROR_API_KEY: &str = "Authentication failed. Run `oaw login`, set XAI_API_KEY, or add api_key to ~/.oaw/config.toml.";
 
 /// Next ACP method id when `cached_token` cannot proceed (missing / expired / legacy WebLogin), or `None` when fallthrough is forbidden.
 /// Unpinned: prefer non-interactive `xai.api_key` when advertiseable, else interactive `grok.com`. Pinned `oidc`: **no** fallthrough to api_key; return `None` so the caller fails auth.
@@ -325,7 +328,7 @@ pub const PREFERRED_API_KEY_UNAVAILABLE: &str = "preferred_method=api_key but no
 
 /// Error when `preferred_method=oidc` but the session path cannot proceed.
 pub const PREFERRED_OIDC_UNAVAILABLE: &str =
-    "preferred_method=oidc but no session is available. Run `grok login` to authenticate.";
+    "preferred_method=oidc but no session is available. Run `oaw login` to authenticate.";
 
 pub const XAI_API_KEY_METHOD_ID: &str = "xai.api_key";
 pub(crate) fn xai_api_key_auth_method() -> acp::AuthMethod {
@@ -347,7 +350,7 @@ pub(crate) fn cached_token_auth_method() -> acp::AuthMethod {
             acp::AuthMethodId::new(CACHED_TOKEN_AUTH_METHOD_ID),
             "cached_token".to_string(),
         )
-        .description(Some("Cached token from ~/.grok/auth.json".to_string())),
+        .description(Some("Cached token from ~/.oaw/auth.json".to_string())),
     )
 }
 
@@ -358,7 +361,10 @@ pub(crate) fn grok_com_auth_method(
     label: Option<&str>,
     has_auth_provider_command: bool,
 ) -> acp::AuthMethod {
-    let name = label.unwrap_or("Grok");
+    // 方法 id `"grok.com"` 保留（ACP wire 兼容，改了客户端会认不出），但展示名
+    // 不能跟着叫 Grok —— 那是上游的名字，用户在 ACP 客户端的登录菜单里会看到它。
+    // 没有配 `auth_provider_label` 时用品牌显示名。
+    let name = label.unwrap_or(xai_dirs::brand::DISPLAY_NAME);
     let meta = if has_auth_provider_command {
         let mut m = acp::Meta::new();
         m.insert("external_provider".to_owned(), serde_json::json!(true));

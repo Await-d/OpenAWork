@@ -104,6 +104,9 @@ xai-grok-active-sessions = { workspace = true }
 xai-grok-config = { workspace = true }
 xai-grok-external-agent-migration = { workspace = true }
 xai-grok-feedback = { workspace = true }
+# `gateway models` 的轻量探测复用共享 HTTP client（超时/代理/UA 已配好），
+# 而不是另起一个裸 client —— 否则探测到的连通性不代表真实流量。
+xai-grok-http = { workspace = true }
 xai-grok-sampling-types = { path = "../xai-grok-sampling-types", optional = true }
 xai-tool-types = { workspace = true }
 xai-dirs = { workspace = true }

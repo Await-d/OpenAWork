@@ -772,6 +772,10 @@ mod tests {
             show_model_fingerprint: Some(true),
             stream_tool_calls: Some(false),
             reasoning_summary: Some(ReasoningSummary::None),
+            // 用全路径而不是 `AuthScheme::` 直接写：本文件不引入该类型，
+            // 而 `fully_populated_override` 的意义就是「每个字段都给非默认值」，
+            // 所以不能图省事写 `None` —— 那会让这条镜像测试对新字段失明。
+            auth_scheme: Some(xai_grok_sampler::AuthScheme::XApiKey),
         }
     }
 

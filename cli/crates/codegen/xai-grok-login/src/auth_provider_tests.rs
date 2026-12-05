@@ -740,6 +740,10 @@ async fn provider_output_over_cap_fails_closed() {
 #[tokio::test]
 async fn provider_helper_env_scrubs_first_party_credentials() {
     const EXPECTED: &[&str] = &[
+        // 我们的品牌前缀。`brand_env_os` 优先读 `OAW_*` 并回退 `GROK_*`，所以同一个
+        // 凭据有两个变量名；只脱敏旧名会让用户在 `OAW_AUTH` 里放的 token 漏给 BYOK helper。
+        "OAW_AUTH",
+        "OAW_AUTH_PATH",
         "GROK_AUTH",
         "GROK_AUTH_PATH",
         "XAI_API_KEY",

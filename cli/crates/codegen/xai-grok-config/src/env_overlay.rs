@@ -38,7 +38,12 @@ pub struct ResolvedOverlay {
 }
 
 fn env_overlay_inputs() -> (Option<String>, Option<PathBuf>) {
-    let inline = match std::env::var_os(GROK_CONFIG_ENV) {
+    // `OAW_CONFIG` / `OAW_CONFIG_PATH` 优先，回退上游的 `GROK_*`。
+    //
+    // 这两个变量走的是 `brand_env_os` 而不是 `std::env::var_os`：它们是运维在 CI /
+    // 容器启动脚本里 export 的那一类值。只认 `GROK_*` 的话，`OAW_CONFIG=...` 会被
+    // 静默忽略 —— overlay 不生效，而且没有任何报错，最难查。
+    let inline = match xai_dirs::brand_env_os(GROK_CONFIG_ENV.trim_start_matches("GROK_")) {
         Some(raw) => match raw.into_string() {
             Ok(s) => Some(s),
             Err(_) => {
@@ -48,7 +53,7 @@ fn env_overlay_inputs() -> (Option<String>, Option<PathBuf>) {
         },
         None => None,
     };
-    let path = std::env::var_os(GROK_CONFIG_PATH_ENV)
+    let path = xai_dirs::brand_env_os(GROK_CONFIG_PATH_ENV.trim_start_matches("GROK_"))
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
     (inline, path)

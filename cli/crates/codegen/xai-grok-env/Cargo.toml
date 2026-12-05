@@ -14,6 +14,9 @@ default-bazel = ["test-support"]
 [dependencies]
 tracing = { workspace = true }
 url = { workspace = true }
+# `brand_env_string` / `brand_env_bool` 走 `xai_dirs::brand_env_os`，品牌前缀只在 `xai-dirs`
+# 定义一处。`xai-dirs` 是叶子 crate（仅 dunce + tracing），无循环依赖。
+xai-dirs = { workspace = true }
 
 [lints]
 workspace = true

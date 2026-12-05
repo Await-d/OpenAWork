@@ -139,8 +139,10 @@ pub struct PromptContext {
     #[serde(default = "default_system_prompt_label")]
     pub system_prompt_label: String,
 }
-/// Default identity on trim-tool-descriptions (`You are Grok released by xAI`).
-pub const DEFAULT_SYSTEM_PROMPT_LABEL: &str = "Grok";
+/// Default identity rendered into `prompt.md` as `You are <label>`.
+///
+/// 这是模型对「你是谁」的回答来源。改成产品名后，模型自称 OpenAWork 而非上游名。
+pub const DEFAULT_SYSTEM_PROMPT_LABEL: &str = "OpenAWork";
 fn default_system_prompt_label() -> String {
     DEFAULT_SYSTEM_PROMPT_LABEL.to_string()
 }

@@ -410,17 +410,24 @@ fn auto_respond_to_permissions(
     None
 }
 /// "Not signed in" error message, tailored to the session type.
+///
+/// 命令名走 `xai_dirs::brand::CLI_NAME` 而不是字面量：这段文案会打印给用户，
+/// 让他照着去执行。写死旧名会让用户敲一个不存在的命令，而报错本身又不会告诉他
+/// 这一点 —— 他只会以为没装好。
 fn auth_required_message(interactive: bool) -> String {
+    let cli = xai_dirs::brand::CLI_NAME;
     if interactive {
-        "Not signed in. Run `grok login` to authenticate \
-         (or `grok login --device-code` if no browser is available)."
-            .to_string()
+        format!(
+            "Not signed in. Run `{cli} login` to authenticate \
+             (or `{cli} login --device-code` if no browser is available)."
+        )
     } else {
-        "Not signed in. To authenticate without a browser, run:\n  \
-         grok login --device-code\n\n\
-         Alternatively, set the XAI_API_KEY environment variable \
-         or run `grok login` on a machine with a browser."
-            .to_string()
+        format!(
+            "Not signed in. To authenticate without a browser, run:\n  \
+             {cli} login --device-code\n\n\
+             Alternatively, set the XAI_API_KEY environment variable \
+             or run `{cli} login` on a machine with a browser."
+        )
     }
 }
 /// The same backend switch the TUI applies; the shell unless another backend is enabled.

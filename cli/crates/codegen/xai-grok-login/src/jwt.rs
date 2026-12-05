@@ -9,7 +9,26 @@ struct Claims {
     sub: Option<String>,
 }
 
+/// Install the process-level `jsonwebtoken` CryptoProvider exactly once.
+///
+/// 为什么需要它：本 crate 同时启用了 `jsonwebtoken` 的 `rust_crypto`（自己的声明）与
+/// `aws_lc_rs`（`xai-file-utils → gcloud-storage → gcloud-auth` 的 `jwt-aws-lc-rs`
+/// 拉进来的）。`jsonwebtoken` 10.x 的 `get_default()` 只在**恰好一个** crypto 特性
+/// 开启时才自动选 provider；两个都开时它退化成 panic stub，除非有人显式
+/// `install_default()`。症状是「单独跑某个测试模块能过、全量跑必挂」—— 谁先碰到 JWT
+/// 谁决定命运。
+///
+/// 放在这里而不是各调用点：`install_default` 全进程只能成功一次（重复调用返回 `Err`，
+/// 无害），用一个 `Once` 统一兜住，比在每个调用点各写一遍可靠。
+pub fn ensure_crypto_provider() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = jsonwebtoken::crypto::rust_crypto::DEFAULT_PROVIDER.install_default();
+    });
+}
+
 pub fn parse_jwt_expiration(token: &str) -> Option<DateTime<Utc>> {
+    ensure_crypto_provider();
     jsonwebtoken::dangerous::insecure_decode::<Claims>(token)
         .ok()
         .and_then(|data| data.claims.exp)
@@ -18,6 +37,7 @@ pub fn parse_jwt_expiration(token: &str) -> Option<DateTime<Utc>> {
 
 /// The `sub` claim, the account id the issuer knows the user by. `None` for a token that is not a JWT or has no subject
 pub fn parse_jwt_subject(token: &str) -> Option<String> {
+    ensure_crypto_provider();
     jsonwebtoken::dangerous::insecure_decode::<Claims>(token)
         .ok()
         .and_then(|data| data.claims.sub)

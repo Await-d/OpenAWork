@@ -585,6 +585,9 @@ pub(super) async fn run_auth_flow_steps(
                 &oauth2_cfg.scopes,
                 auth_manager,
                 &mut channels,
+                // `OAW_OAUTH2_REFERRER` / `[grok_com_config.oauth2].referrer`：
+                // 与 loopback flow 共用同一个值，避免 device flow 静默回落成上游归因值。
+                oauth2_cfg.referrer.as_deref(),
             )
             .await
             {
@@ -612,7 +615,7 @@ pub(super) async fn run_auth_flow_steps(
         "auth: no OAuth2 configuration available (neither enterprise OIDC nor xAI OAuth2 configured)"
     );
     anyhow::bail!(
-        "No OAuth2 configuration available. Run `grok login` to authenticate, or contact your administrator if you use enterprise SSO."
+        "No OAuth2 configuration available. Run `oaw login` to authenticate, or contact your administrator if you use enterprise SSO."
     )
 }
 /// Non-interactive auth refresh: returns valid credentials if available without ever triggering interactive login (browser, device code, etc.).

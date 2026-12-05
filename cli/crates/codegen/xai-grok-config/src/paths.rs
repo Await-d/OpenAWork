@@ -8,21 +8,28 @@ const CLAUDE_MANAGED_SETTINGS_PATH: &str =
 #[cfg(target_os = "linux")]
 const CLAUDE_MANAGED_SETTINGS_PATH: &str = "/etc/claude-code/managed-settings.json";
 
-/// Canonical grok application path: `$GROK_HOME/bin/grok` (Unix) or `grok.exe` (Windows).
+/// Canonical application path: `<home>/bin/oaw` (Unix) or `oaw.exe` (Windows).
+///
+/// 名字取自 [`xai_dirs::brand::CLI_NAME`]，必须与 `[[bin]]` 保持一致：
+/// 自更新会把新版本写到这个路径，名字对不上就会出现「更新成功但 `oaw` 还是旧文件」。
 pub fn grok_application() -> PathBuf {
     grok_application_in(&grok_home())
 }
 
 /// [`grok_application`] under an explicit home instead of `$GROK_HOME`.
 pub fn grok_application_in(home: &std::path::Path) -> PathBuf {
-    let name = if cfg!(windows) { "grok.exe" } else { "grok" };
+    let name = if cfg!(windows) {
+        format!("{}.exe", xai_dirs::brand::CLI_NAME)
+    } else {
+        xai_dirs::brand::CLI_NAME.to_string()
+    };
     home.join("bin").join(name)
 }
 
-/// System-wide config directory: `/etc/grok/` on Unix, `None` on Windows.
+/// System-wide config directory: `/etc/oaw/` on Unix, `None` on Windows.
 pub fn system_config_dir() -> Option<PathBuf> {
     if cfg!(unix) {
-        Some(PathBuf::from("/etc/grok"))
+        Some(PathBuf::from("/etc").join(xai_dirs::brand::SYSTEM_DIR_NAME))
     } else {
         None
     }

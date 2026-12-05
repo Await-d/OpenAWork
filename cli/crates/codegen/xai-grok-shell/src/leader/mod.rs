@@ -1574,9 +1574,16 @@ fn resolve_exe_for_spawn() -> Result<std::path::PathBuf, ConnectionError> {
 fn resolve_binary_with_home(grok_home: &Path) -> Result<std::path::PathBuf, ConnectionError> {
     resolve_binary_impl(grok_home, std::env::current_exe().ok())
 }
-/// Binary file name for the managed grok install (`grok` / `grok.exe`).
-fn managed_grok_bin_name() -> &'static str {
-    if cfg!(windows) { "grok.exe" } else { "grok" }
+/// Binary file name for the managed install (`<CLI_NAME>` / `<CLI_NAME>.exe`).
+///
+/// 必须与 `[[bin]]` 和自更新写入目标一致：auto-update 用这个名字原子替换 symlink，
+/// 名字对不上时 leader spawn 会去启动一个并不存在的旧名二进制。
+fn managed_grok_bin_name() -> String {
+    if cfg!(windows) {
+        format!("{}.exe", xai_dirs::brand::CLI_NAME)
+    } else {
+        xai_dirs::brand::CLI_NAME.to_string()
+    }
 }
 /// Core leader-binary resolution with the current-exe path injected, for testability.
 fn resolve_binary_impl(

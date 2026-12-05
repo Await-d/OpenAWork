@@ -26,7 +26,7 @@ const MIN_DEVICE_CODE_EXPIRY_FALLBACK_SECS: i64 = 10 * 60;
 pub enum DeviceCodeError {
     #[error(
         "Device-code login is not available for this deployment. \
-         Try `grok login` or set XAI_API_KEY instead."
+         Try `oaw login` or set XAI_API_KEY instead."
     )]
     NotEnabled,
 }
@@ -107,15 +107,20 @@ struct IdTokenClaims {
 /// Request a device code and user code from the OAuth2 provider.
 /// This is a single HTTP POST.
 /// The caller displays `DeviceCode::verification_uri` and `DeviceCode::user_code` to the user before calling `complete_device_code_login`.
+/// `referrer` 来自 `[grok_com_config.oauth2].referrer` / `OAW_OAUTH2_REFERRER`，与 loopback
+/// flow（`oidc::protocol`）读同一个值。传 `None` 时回落到上游契约默认值 —— 指向 x.ai 的
+/// issuer 必须发 `grok-build`，所以**不能**把它换成我们的品牌名。
 pub async fn request_device_code(
     issuer: &str,
     client_id: &str,
     scopes: &[String],
     surface: ClientSurface,
+    referrer: Option<&str>,
 ) -> anyhow::Result<DeviceCode> {
     let client = xai_grok_http::shared_client();
     let url = format!("{}/oauth2/device/code", issuer.trim_end_matches('/'));
     let scope_str = scopes.join(" ");
+    let referrer = referrer.unwrap_or(crate::config::DEFAULT_OAUTH2_REFERRER);
 
     let resp = with_alpha_test_key(
         client
@@ -127,7 +132,7 @@ pub async fn request_device_code(
             .form(&[
                 ("client_id", client_id),
                 ("scope", scope_str.as_str()),
-                ("referrer", "grok-build"),
+                ("referrer", referrer),
             ]),
         &url,
     )
@@ -174,7 +179,7 @@ pub async fn request_device_code(
 // --- Phase 2: Poll until approved ---
 
 /// Poll the token endpoint until the user approves (or denies, or the code expires).
-/// On success, persists credentials to `~/.grok/auth.json` and returns the authenticated `GrokAuth`.
+/// On success, persists credentials to `<home>/auth.json` (`~/.oaw/auth.json` by default) and returns the authenticated `GrokAuth`.
 /// Callers should have already displayed `device_code.verification_uri` and `device_code.user_code` to the user before calling this.
 pub async fn complete_device_code_login(
     issuer: &str,
@@ -198,7 +203,7 @@ pub async fn complete_device_code_login(
         tokio::time::sleep(poll_interval).await;
 
         if tokio::time::Instant::now() > deadline {
-            anyhow::bail!("Device code expired. Run `grok login --device-auth` again.");
+            anyhow::bail!("Device code expired. Run `oaw login --device-auth` again.");
         }
 
         let resp = with_alpha_test_key(
@@ -239,7 +244,7 @@ pub async fn complete_device_code_login(
             }
             "expired_token" => {
                 tracing::warn!(description = detail, "device auth token expired");
-                anyhow::bail!("Device code expired. Run `grok login --device-auth` again.");
+                anyhow::bail!("Device code expired. Run `oaw login --device-auth` again.");
             }
             other => {
                 tracing::warn!(
@@ -256,12 +261,15 @@ pub async fn complete_device_code_login(
 /// Device-code login shared by the TUI and CLI. With `channels` (TUI) the verification URL goes to `url_tx` and the browser opens automatically; on failure the copyable URL is the fallback.
 /// Without `channels` (CLI) the URL and code are printed to stderr via `prompt_and_poll`. `code_rx` is unused here. The caller reports success (`✓ Signed in`).
 /// Takes `channels` by `&mut`, consuming it only after the device code is obtained, so callers can reuse it for a loopback fallback on `NotEnabled`.
+/// `referrer` 透传给 [`request_device_code`]；调用方传 `oauth2_cfg.referrer.as_deref()`，
+/// 让 `OAW_OAUTH2_REFERRER` 对 device flow 与 loopback flow 同时生效。
 pub async fn run_device_code_login_channels(
     issuer: &str,
     client_id: &str,
     scopes: &[String],
     auth_manager: &Arc<AuthManager>,
     channels: &mut Option<AuthChannels>,
+    referrer: Option<&str>,
 ) -> anyhow::Result<(GrokAuth, bool)> {
     // A front-end (TUI/IDE) listening on `url_tx` renders the URL to a human, so it's `Ui`
     // Without one we're on the CLI: a TTY means a human can act (`Cli`), no TTY means headless automation (`Headless`) that will never complete
@@ -272,7 +280,7 @@ pub async fn run_device_code_login_channels(
         detect_cli_surface()
     };
 
-    let device_code = request_device_code(issuer, client_id, scopes, surface).await?;
+    let device_code = request_device_code(issuer, client_id, scopes, surface, referrer).await?;
 
     let Some(channels) = channels.take() else {
         // CLI: print the URL and code to stderr

@@ -65,6 +65,7 @@ fn process_identity(command: Option<&Command>, is_interactive: bool) -> Option<P
             | Command::Plugin(_)
             | Command::Memory(_)
             | Command::Models
+            | Command::Gateway(_)
             | Command::Sessions(_)
             | Command::Usage(_)
             | Command::Setup { .. }
@@ -105,6 +106,7 @@ fn command_needs_pre_sandbox_policy_heal(command: Option<&Command>) -> bool {
             | Command::Mcp(_)
             | Command::Plugin(_)
             | Command::Memory(_)
+            | Command::Gateway(_)
             | Command::Sessions(_)
             | Command::Usage(_)
             | Command::Setup { .. }
@@ -1989,8 +1991,10 @@ fn install_heap_profile_hooks() {
     });
 }
 fn version_text(channel_label: &str) -> String {
+    // 品牌名与 `xai_dirs::brand::CLI_NAME` 保持一致（此处无法直接引用：
+    // main.rs 不依赖 xai-dirs 的非 optional feature，且 clap 的 name 也是字面量）。
     format!(
-        "grok {}\n",
+        "oaw {}\n",
         xai_grok_version::display_version_with_commit(
             xai_grok_version::full_version(),
             channel_label,
@@ -2270,6 +2274,13 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
                 init_tracing_simple("cli");
                 let _otel_guard = xai_grok_telemetry::otel_layer::otel_guard();
                 return xai_grok_pager::plugin_cmd::run(plugin_args).await;
+            }
+            Command::Gateway(gateway_args) => {
+                init_tracing_simple("cli");
+                let _otel_guard = xai_grok_telemetry::otel_layer::otel_guard();
+                let agent_config = xai_grok_shell::config::load_agent_config_disk_only()
+                    .map_err(|e| anyhow::anyhow!("Failed to create agent config: {e}"))?;
+                return xai_grok_pager::gateway_cmd::run(gateway_args, &agent_config).await;
             }
             Command::Models => {
                 init_tracing_simple("cli");

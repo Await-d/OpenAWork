@@ -408,10 +408,20 @@ impl acp::Agent for MvpAgent {
                 "startup.acp_initialize.silent_refresh",
             );
             let _s = region!("startup.acp_initialize.silent_refresh", Parent::Inherit);
-            has_cached_token = match self.auth_manager.silent_refresh().await {
-                SilentRefresh::Renewed(_) => true,
-                SilentRefresh::Failed(remedy) => remedy.is_self_healing(),
-            };
+            // `has_cached_token` 的语义是「磁盘上有没有凭据」，与这次刷新成不成功无关。
+            // 走到这个分支的前提就是 `init_is_expired` —— 已经存在一份过期凭据，所以
+            // 它本来就是 `true`。
+            //
+            // 原实现写的是 `remedy.is_self_healing()`。那个谓词的语义是「下次再试可能
+            // 成功」，不是「有凭据」。两者被混淆的后果很具体：「刷新失败但可自愈」会被
+            // 报成「没有缓存 token」，日志与实际相反 —— 排查的人会去查凭据文件在不在，
+            // 而不是查刷新为什么失败。反过来「刷新失败且不可自愈」又会被报成没有凭据，
+            // 而凭据其实就在磁盘上，只是被撤销了。
+            //
+            // 刷新本身仍然要跑：成功就把新 token 落盘，失败则由下游的 remedy 分支给出
+            // 处置建议。它的结果不该再冒充「凭据存在性」。
+            has_cached_token = true;
+            let _ = self.auth_manager.silent_refresh().await;
         }
         let (
             login_label,

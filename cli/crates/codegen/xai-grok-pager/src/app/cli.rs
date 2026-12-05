@@ -6,26 +6,26 @@ use std::path::PathBuf;
 /// Top-level commands for the pager binary.
 #[derive(Debug, Clone, Subcommand)]
 pub enum Command {
-    /// Run Grok without the interactive UI
+    /// Run OpenAWork without the interactive UI
     Agent(Box<AgentArgs>),
-    /// Show the configuration Grok discovers for this directory
+    /// Show the configuration OpenAWork discovers for this directory
     Inspect {
         /// Emit machine-readable JSON output.
         #[arg(long)]
         json: bool,
     },
-    /// Check terminal, clipboard, color, and input support without starting Grok
+    /// Check terminal, clipboard, color, and input support without starting OpenAWork
     Doctor(crate::doctor_cmd::DoctorArgs),
     /// Manage running leader processes
     Leader(LeaderMgmtArgs),
     /// Sign out and clear cached credentials
     Logout,
-    /// Sign in to Grok
+    /// Sign in to OpenAWork
     Login {
         /// Ignored (kept for backwards compatibility). OAuth2 is now the only auth method.
         #[arg(long, hide = true)]
         legacy: bool,
-        /// Use Grok OAuth via auth.x.ai.
+        /// Use OAuth via the configured issuer.
         #[arg(long = "oauth", alias = "oidc", conflicts_with_all = ["device_auth"])]
         oauth: bool,
         /// Use device-code authentication for headless/remote environments.
@@ -48,13 +48,15 @@ pub enum Command {
     Memory(crate::memory_cmd::MemoryArgs),
     /// List available models and exit
     Models,
+    /// Show or probe the gateway this CLI talks to
+    Gateway(GatewayArgs),
     /// List, search, or restore sessions
     Sessions(crate::sessions_cmd::SessionsArgs),
     /// Print persisted token and cost usage for a session
     Usage(crate::usage_cmd::UsageArgs),
     /// Fetch and install managed configuration
     Setup {
-        /// Print the fetched configuration as JSON instead of installing it; writes nothing to ~/.grok.
+        /// Print the fetched configuration as JSON instead of installing it; writes nothing to ~/.oaw.
         #[arg(long)]
         json: bool,
     },
@@ -78,7 +80,7 @@ Examples:
   grok wrap docker exec -it my-container bash
   grok wrap kubectl exec -it my-pod -- bash
 
-See ~/.grok/README.md for more information.
+See ~/.oaw/README.md for more information.
 ")]
     Wrap(WrapArgs),
     /// Export a session transcript as Markdown
@@ -108,7 +110,7 @@ See ~/.grok/README.md for more information.
         /// Switch to the enterprise release channel.
         #[arg(long, conflicts_with_all = ["alpha", "stable"], hide = true)]
         enterprise: bool,
-        /// Internal: what spawned this `grok update` (`user_command`, `auto_background`, `leader_converge`). Hidden.
+        /// Internal: what spawned this `oaw update` (`user_command`, `auto_background`, `leader_converge`). Hidden.
         #[arg(long, hide = true)]
         trigger: Option<String>,
         /// Internal compat alias for `--trigger=auto_background` (older parents still spawn children with it).
@@ -130,7 +132,7 @@ See ~/.grok/README.md for more information.
     },
     /// Manage git worktrees
     Worktree(crate::worktree_cmd::WorktreeArgs),
-    /// Show what the grok home (~/.grok) uses on disk
+    /// Show what the oaw home (~/.oaw) uses on disk
     #[command(name = "du", visible_alias = "disk-usage")]
     DiskUsage(crate::disk_usage_cmd::DiskUsageArgs),
     /// Expose this workspace to the Computer Hub (via the leader).
@@ -140,8 +142,29 @@ See ~/.grok/README.md for more information.
     Workspace(WorkspaceMgmtArgs),
     /// Open the Agent Dashboard view at startup.
     /// The dashboard shows every session, top-level and subagents.
-    /// Disabled when `[dashboard].enabled = false` in `~/.grok/config.toml` or when the `GROK_AGENT_DASHBOARD=0` env var is set.
+    /// Disabled when `[dashboard].enabled = false` in `~/.oaw/config.toml` or when the `OAW_AGENT_DASHBOARD=0` env var is set.
     Dashboard,
+}
+/// Arguments for the `gateway` subcommand: inspect or probe the configured gateway.
+#[derive(Debug, clap::Args, Clone)]
+pub struct GatewayArgs {
+    #[command(subcommand)]
+    pub command: GatewayCommand,
+}
+#[derive(Debug, Subcommand, Clone)]
+pub enum GatewayCommand {
+    /// Show the gateway this CLI will talk to, with each value's source
+    Status {
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Probe the gateway's model list (`GET {models_list_url}`) without starting the agent
+    Models {
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
 }
 /// Arguments for the `wrap` subcommand: the command to run, then its args.
 #[derive(Debug, clap::Args, Clone)]
@@ -156,10 +179,10 @@ pub struct WrapArgs {
     )]
     pub command: Vec<String>,
 }
-/// Targets a running leader process by PID (used by `grok leader` / `grok workspace`).
+/// Targets a running leader process by PID (used by `oaw leader` / `oaw workspace`).
 #[derive(Debug, clap::Args, Clone, Default)]
 pub struct LeaderTargetArgs {
-    /// Leader process ID from `grok leader list`.
+    /// Leader process ID from `oaw leader list`.
     #[arg(long)]
     pub pid: Option<u32>,
 }
@@ -330,7 +353,7 @@ impl AgentArgs {
 pub enum AgentCmd {
     /// Run the agent over stdio
     Stdio,
-    /// Run the agent headlessly over the Grok WebSocket relay
+    /// Run the agent headlessly over the relay WebSocket
     Headless(HeadlessArgs),
     /// Run the agent as a WebSocket server
     Serve(ServeArgs),
@@ -352,7 +375,13 @@ pub struct ServeArgs {
     #[arg(long, default_value = "127.0.0.1:2419")]
     pub bind: SocketAddr,
     /// Secret token for client authentication (auto-generated if not provided)
-    #[arg(long, env = "GROK_AGENT_SECRET")]
+    // `env` 写新前缀，`--help` 里就显示 `[env: OAW_AGENT_SECRET=]` —— clap 的 `env`
+    // 只能挂一个变量名，没法挂两个，所以旧名靠 `get_secret` 里的回退读。
+    // 若只改这里不补回退，存量部署里 export 了 `GROK_AGENT_SECRET` 的会**静默**变成
+    // 随机生成的密钥，症状是客户端连不上、而服务端看起来一切正常。
+    //
+    // 以上用普通 `//`：`///` 会进 `--help`。
+    #[arg(long, env = "OAW_AGENT_SECRET")]
     pub secret: Option<String>,
     /// Remote agent URL for proxy mode
     #[arg(long)]
@@ -363,11 +392,24 @@ pub struct ServeArgs {
 }
 impl ServeArgs {
     /// Get the secret, generating a random one if not provided.
+    ///
+    /// 回退顺序：`--secret` / `OAW_AGENT_SECRET`（clap 已合进 `self.secret`）→
+    /// 过渡期的 `GROK_AGENT_SECRET` → 随机生成。
     pub fn get_secret(&self) -> String {
-        self.secret
-            .clone()
-            .unwrap_or_else(|| generate_random_key(12))
+        let legacy = xai_dirs::brand_env_os("AGENT_SECRET")
+            .map(|v| v.to_string_lossy().into_owned());
+        pick_secret(self.secret.clone(), legacy).unwrap_or_else(|| generate_random_key(12))
     }
+}
+/// [`ServeArgs::get_secret`] 的纯优先级部分。
+///
+/// 抽成纯函数是为了能测：`get_secret` 要读进程环境，而 `std::env::set_var` 在
+/// edition 2024 是 unsafe，且进程环境是全局的 —— 在测试里改它会把同进程的其它
+/// 测试一起带偏。优先级顺序本身才是要锁住的行为。
+fn pick_secret(flag_or_new_env: Option<String>, legacy_env: Option<String>) -> Option<String> {
+    flag_or_new_env
+        .filter(|v| !v.is_empty())
+        .or_else(|| legacy_env.filter(|v| !v.is_empty()))
 }
 /// Generate a random alphanumeric key of the given length.
 fn generate_random_key(len: usize) -> String {
@@ -380,7 +422,7 @@ pub struct LeaderArgs {
     /// Keep the leader running after the last client disconnects.
     #[arg(long)]
     pub no_exit_on_disconnect: bool,
-    /// Defer the grok.com relay WebSocket until the first headless IPC client registers.
+    /// Defer the relay WebSocket until the first headless IPC client registers.
     /// Without this flag the leader connects the relay eagerly at startup.
     /// Passed by leaders auto-spawned from interactive clients (TUI/IDE), which only need the relay if a headless client appears.
     #[arg(long)]
@@ -394,9 +436,12 @@ pub struct LeaderArgs {
 }
 #[derive(Debug, Clone, Parser)]
 #[command(
-    name = "grok",
+    // 品牌名与 `xai_dirs::brand::CLI_NAME` 保持一致。这里用字面量而非路径常量：
+    // clap derive 的 `name` 属性对表达式求值的支持随版本变化，字面量最稳，
+    // 代价是改品牌时要同时改两处（本行 + `xai-dirs/src/lib.rs` 的 brand 模块）。
+    name = "oaw",
     version = xai_grok_version::full_version(),
-    about = "Grok Build TUI",
+    about = "OpenAWork CLI",
     disable_version_flag = true,
     next_display_order = None,
     help_template = "\
@@ -420,9 +465,9 @@ pub struct PagerArgs {
     /// Working directory.
     #[arg(long)]
     pub cwd: Option<PathBuf>,
-    /// Use a custom leader socket path instead of the default `~/.grok/leader.sock`.
+    /// Use a custom leader socket path instead of the default `~/.oaw/leader.sock`.
     /// A local/branch build can thus run an isolated leader without colliding with the default one already running on the machine
-    /// Name it `~/.grok/leader-*.sock` to keep `grok leader list/kill` able to find it; any other location works but won't be auto-discovered
+    /// Name it `~/.oaw/leader-*.sock` to keep `oaw leader list/kill` able to find it; any other location works but won't be auto-discovered
     #[arg(
         long = "leader-socket",
         value_name = "PATH",
@@ -698,6 +743,16 @@ pub struct PagerArgs {
     )]
     pub background_wait_timeout_secs: u64,
     /// Sandbox profile for filesystem and network access.
+    // 这里**故意**保留 `GROK_SANDBOX`，不做品牌改名。名字本身是运维接口，而它已经
+    // 被三处硬耦合住：① `xai-grok-tools` 在给 agent 子 shell 做环境清洗时按
+    // `GROK_SANDBOX` 前缀过滤，改名会让新名变量漏进子进程；② `GROK_SANDBOX_MODE`
+    // 是同一族的另一个变量（`xai-grok-config/src/sandbox_mode.rs`）；③ 上游
+    // user-guide 与 `sandbox.auto_allow_bash` 的文档都按旧名写。
+    // 只改这一个 `env` 属性会得到一个「一半新一半旧」的变量族 —— 比留着旧名更糟，
+    // 真要改这一族的品牌，得连过滤器和全部文档一起改。
+    //
+    // 注意：以上必须是普通 `//` 注释。写成 `///` 会被 clap derive 当 help 文本，
+    // 于是 `oaw --help` 里直接印出这段中文 —— 我自己踩过一次。
     #[arg(long, env = "GROK_SANDBOX", value_name = "PROFILE")]
     pub sandbox: Option<String>,
     /// Session storage mode: local or writeback.
@@ -742,7 +797,7 @@ pub struct PagerArgs {
     /// Fullscreen-vs-inline still follows the alt-screen policy (--no-alt-screen, [terminal] alt_screen, terminal auto-detection).
     #[arg(long = "fullscreen", conflicts_with = "minimal")]
     pub fullscreen: bool,
-    /// Write sampling events to ~/.grok/logs/sampling.jsonl.
+    /// Write sampling events to ~/.oaw/logs/sampling.jsonl.
     #[arg(long = "log-sampling", env = "GROK_LOG_SAMPLING", hide = true)]
     pub log_sampling: bool,
     /// Show the login screen even when credentials are already available.
@@ -757,7 +812,7 @@ pub struct PagerArgs {
     /// Run standalone even when leader mode is configured.
     #[arg(long, conflicts_with = "leader", hide = true)]
     pub no_leader: bool,
-    /// Initial prompt for the interactive session, e.g. `grok "fix the bug"` or `grok --worktree=feat "create this feature"`.
+    /// Initial prompt for the interactive session, e.g. `oaw "fix the bug"` or `oaw --worktree=feat "create this feature"`.
     #[arg(
         value_name = "PROMPT",
         conflicts_with_all = &["single",
@@ -824,14 +879,17 @@ impl PagerArgs {
     }
     /// Parse CLI arguments without applying side effects.
     pub fn parse_cli() -> Self {
+        // usage 行显示的二进制名取自 argv[0]；只认已知名字，其余（测试 harness、
+        // 被包装脚本改名调用）统一回落到品牌名。`grok` 与 `agent` 保留是为了
+        // 过渡期兼容：老的 wrapper / 编辑器集成仍按旧名调用。
         let bin_name = std::env::args()
             .next()
             .as_deref()
             .map(std::path::Path::new)
             .and_then(|p| p.file_name())
             .and_then(|n| n.to_str())
-            .filter(|n| *n == "grok" || *n == "agent")
-            .unwrap_or("grok")
+            .filter(|n| *n == "oaw" || *n == "grok" || *n == "agent")
+            .unwrap_or("oaw")
             .to_owned();
         Self::parse_from(std::iter::once(bin_name).chain(std::env::args().skip(1)))
     }
@@ -1022,7 +1080,7 @@ impl PagerArgs {
     }
     /// The initial interactive prompt from the positional argument, trimmed.
     /// Returns `None` when no positional prompt was given or it is only whitespace.
-    /// This is the `grok "<prompt>"` launch form; the headless `-p`/`--single` path is handled separately.
+    /// This is the `oaw "<prompt>"` launch form; the headless `-p`/`--single` path is handled separately.
     pub fn initial_prompt(&self) -> Option<&str> {
         self.prompt
             .as_deref()
@@ -1154,6 +1212,32 @@ mod tests {
                 .resume_target(),
             ResumeTarget::SessionId("old".to_string())
         );
+    }
+    /// `agent serve` 的密钥优先级：显式/新前缀 > 旧前缀 > 生成随机值。
+    ///
+    /// 这条测试盯的是**旧前缀仍可读**。改名时最容易漏的就是回退：只把 clap 的
+    /// `env` 改成 `OAW_AGENT_SECRET`，存量部署里 export 了 `GROK_AGENT_SECRET`
+    /// 的就会静默变成随机密钥 —— 服务端起来一切正常，只是所有客户端都连不上。
+    #[test]
+    fn serve_secret_prefers_the_new_prefix_and_falls_back_to_the_legacy_one() {
+        use super::pick_secret;
+        assert_eq!(
+            pick_secret(Some("from-flag".into()), Some("from-legacy".into())).as_deref(),
+            Some("from-flag"),
+            "explicit --secret / OAW_AGENT_SECRET must win"
+        );
+        assert_eq!(
+            pick_secret(None, Some("from-legacy".into())).as_deref(),
+            Some("from-legacy"),
+            "a legacy GROK_AGENT_SECRET must still be honoured"
+        );
+        assert_eq!(pick_secret(None, None), None);
+        // 空串等同未设置，否则 `OAW_AGENT_SECRET=` 会把旧值遮掉。
+        assert_eq!(
+            pick_secret(Some(String::new()), Some("from-legacy".into())).as_deref(),
+            Some("from-legacy")
+        );
+        assert_eq!(pick_secret(Some(String::new()), Some(String::new())), None);
     }
     /// The screen-mode flags are mutually exclusive.
     /// The pair exists so one can override the other's sticky config value; accepting both in one invocation would be ambiguous.

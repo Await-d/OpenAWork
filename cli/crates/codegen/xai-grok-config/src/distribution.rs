@@ -44,8 +44,27 @@ impl Distribution {
         Self { withheld }
     }
     /// This build's distribution.
+    ///
+    /// 我们自己的 CLI 扣留遥测与错误上报：两者都向原厂端点发数据
+    /// （`api.x.ai` / Mixpanel / Sentry），而本产品不提供这些服务。
+    ///
+    /// 为什么改这里而不是改 `[features] telemetry` 的默认值：
+    /// `Distribution` 是**编译期**闸门，`resolve_telemetry_mode()` 的第一步就查它，
+    /// 命中即返回 `Disabled`。用户配置、`requirements.toml` 的企业 pin、`GROK_TELEMETRY_ENABLED`
+    /// 环境变量、以及远端 settings 全都无法把它打开 —— 这正是「品牌方强制关闭」需要的语义。
+    /// 改配置默认值只能影响「没显式设置时」，远端 settings 仍可打开。
+    ///
+    /// 未扣留 `RemoteFetch`：它管 `/v1/models` 与 `/v1/settings` 拉取，
+    /// 扣留会让自定义端点（`[model.*]` + `[endpoints]`）的模型发现也一起失效。
+    /// 是否彻底断联留待 P2 结合自有网关形态再定。
     pub const fn current() -> Self {
-        Self::STOCK
+        Self::withholding(&[
+            Capability::Telemetry,
+            Capability::ErrorReporting,
+            // 语音默认走原厂 `wss://api.x.ai/v1/stt`。`VoiceConfig::api_base` 虽可配置，
+            // 但默认值指向原厂，而自定义网关不提供 STT —— 不扣留的话用户按 `/voice` 会直连 x.ai。
+            Capability::Voice,
+        ])
     }
     pub const fn allows(self, capability: Capability) -> bool {
         self.withheld & capability.bit() == 0

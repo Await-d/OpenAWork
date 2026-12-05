@@ -1593,7 +1593,12 @@ fn unix_file_id_ignores_mode_and_ctime() {
     std::fs::write(&path, "x").expect("seed");
     let meta1 = std::fs::metadata(&path).expect("m1");
     let id1 = file_id_from_unix_meta(&meta1);
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    // 目标模式必须**与种子文件实际模式不同**，否则 chmod 是空操作，下面的
+    // `assert_ne!` 会挂。不能硬编码 0o600：`umask 0077` 的环境里新文件本来就是
+    // 0o600（本仓 CI 之外的默认 umask 常是 0022 → 0o644，两者都要能跑）。
+    let seed_mode = meta1.permissions().mode() & 0o777;
+    let flipped = if seed_mode == 0o600 { 0o644 } else { 0o600 };
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(flipped)).expect("chmod");
     std::fs::write(&path, "xy").expect("grow ctime");
     let meta2 = std::fs::metadata(&path).expect("m2");
     assert_eq!(meta1.dev(), meta2.dev());

@@ -3043,9 +3043,123 @@ pub(crate) fn resolve_model_list(
     }
     resolved
 }
+/// The `api_backend` each model will actually be routed to, in catalog order.
+///
+/// `oaw gateway status` 用它回答「这个 model 会打哪条路径」—— 三条路径
+/// （`/v1/chat/completions` / `/v1/responses` / `/v1/messages`）的请求头与请求体上限
+/// 都不一样，猜错了排查方向就全歪。
+///
+/// 为什么不把 [`resolve_model_list`] 提成 `pub`：它返回 `IndexMap<String, ModelEntry>`，
+/// 而 `ModelEntry` 里带着凭据 provider、extra headers 等一大堆调用方根本不需要的东西，
+/// 提成 `pub` 等于把它们变成半公开 API。这里只交出 (名字, backend 名) 两个字符串。
+///
+/// `prefetched: None`：本函数只描述**静态配置**会怎么路由，不去拉远端模型列表。
+/// 对接自建网关时 `has_custom_endpoint()` 为真，`resolve_model_list` 会跳过内建默认值，
+/// 所以结果就是用户在 `[model.*]` 里声明的那批。
+///
+/// **重要前提**：这套 `[model.*]` 只在目录源为 `Standard` 时生效。一旦同时配了
+/// `auth_provider_command`（BYOK 外部命令）与自建 models 端点，`CatalogSource::for_config`
+/// 会返回 `ModelsEndpoint`，而 `drop_model_tables_under_external_auth` 会把整张
+/// `[model.*]` 丢掉 —— 那时目录完全来自网关的 `/models`，本函数的结果与真实路由无关。
+/// 调用方（`oaw gateway status`）必须自己判这个条件并告知用户，见 `gateway_cmd.rs`。
+pub fn effective_model_backends(cfg: &Config) -> Vec<(String, String)> {
+    resolve_model_list(cfg, None)
+        .into_iter()
+        .map(|(key, entry)| {
+            // 字面量与 `ApiBackend` 的 serde 表示一一对应（见
+            // `effective_model_backends_labels_match_the_wire_literals` 的不变量测试）。
+            let backend = match entry.info.api_backend {
+                ApiBackend::ChatCompletions => "chat_completions",
+                ApiBackend::Responses => "responses",
+                ApiBackend::Messages => "messages",
+            };
+            (key, backend.to_owned())
+        })
+        .collect()
+}
 /// A nonempty menu counts as explicit even when the scalar equals the parser fallback `default_cw`.
 fn has_explicit_context_window(info: &ModelInfo, default_cw: u64) -> bool {
     info.context_window.get() != default_cw || !info.context_windows.is_empty()
+}
+#[cfg(test)]
+mod effective_model_backends_tests {
+    use super::*;
+
+    /// 手写的三个字面量必须与 `ApiBackend` 的 serde 表示一致。
+    ///
+    /// 为什么值得一条独立测试：`gateway status` 打印的是这些字符串，而用户会照着它
+    /// 往 `[model.<id>] api_backend = "..."` 里填。一旦上游改了 `rename_all` 或某个
+    /// 变体名，这里不会编译失败（字符串是独立的），只会让文档和实际行为悄悄错开。
+    #[test]
+    fn effective_model_backends_labels_match_the_wire_literals() {
+        for (backend, label) in [
+            (ApiBackend::ChatCompletions, "chat_completions"),
+            (ApiBackend::Responses, "responses"),
+            (ApiBackend::Messages, "messages"),
+        ] {
+            let wire = serde_json::to_value(&backend).expect("ApiBackend must serialize");
+            assert_eq!(
+                wire.as_str(),
+                Some(label),
+                "`effective_model_backends` 的字面量与 serde 表示不一致（{backend:?}）；\
+                 用户照 `gateway status` 的输出写配置会解析失败"
+            );
+        }
+    }
+
+    /// 走自建网关（`has_custom_endpoint()`）时，`resolve_model_list` 会跳过内建默认值，
+    /// 于是结果里只有用户在 `[model.*]` 声明的那批 —— `gateway status` 展示的就是这些。
+    #[test]
+    fn custom_endpoint_lists_only_configured_models() {
+        let mut cfg = Config::default();
+        cfg.endpoints.models_base_url = Some("https://gateway.example/v1".to_owned());
+        let backends = effective_model_backends(&cfg);
+        let names: Vec<&str> = backends.iter().map(|(k, _)| k.as_str()).collect();
+        assert!(
+            names.is_empty(),
+            "未声明 [model.*] 时不应凭空出现内建模型（自建网关会跳过默认值），实际: {names:?}"
+        );
+    }
+
+    /// `[model.<id>] auth_scheme = "x_api_key"` 必须能被解析。
+    ///
+    /// 为什么单独立一条：`auth_scheme` 与 `api_backend` 是**两条独立链路**
+    /// （`xai_grok_sampler::config` 的注释明写「Auth is selected separately via
+    /// `auth_scheme`, while `api_backend` controls only the request/response protocol
+    /// shape」）。所以报文层看到「messages 路径打对了」**不能**推出「认证头也对」——
+    /// 实测正是这样：`/v1/messages` 命中了，但发的是 `Authorization: Bearer`。
+    ///
+    /// 根因是**类型不对称**：`config.toml` 的 `[model.*]` 由 [`ConfigModelOverride`]
+    /// 解析，而它原先没有 `auth_scheme` 字段（只有 `api_backend`）。未识别的键只产生
+    /// 警告、不报错，所以写了 `auth_scheme` 会被静默丢弃、永远回落成 `Bearer`。
+    /// `auth_scheme` 当时只存在于 [`ModelEntryConfig`]（网关 `/models` 响应行的类型），
+    /// 于是「这个 model 讲 messages」能配、「它用 x-api-key 认证」配不了 ——
+    /// 对 Anthropic 风格上游来说这两件事必须成对。
+    #[test]
+    fn model_override_accepts_auth_scheme() {
+        // 注意类型：这里是 `ConfigModelOverride`，不是 `ModelEntryConfig`。
+        // 后者要求 `base_url`，因为它是网关返回的行，不是用户的配置项。
+        let ovr: ConfigModelOverride = toml::from_str(
+            r#"
+model = "m"
+api_backend = "messages"
+auth_scheme = "x_api_key"
+"#,
+        )
+        .expect("[model.*] 的 api_backend / auth_scheme 必须可解析");
+
+        assert_eq!(
+            ovr.api_backend,
+            Some(ApiBackend::Messages),
+            "api_backend 没解析出来"
+        );
+        assert_eq!(
+            ovr.auth_scheme,
+            Some(AuthScheme::XApiKey),
+            "`auth_scheme` 没进 ConfigModelOverride —— 写进 config.toml 也会被静默忽略，\
+             结果是 messages 路径带 Bearer、上游 401，而 401 会把人引向排查网关"
+        );
+    }
 }
 /// Layer 6 of [`resolve_model_list`]: fold the global `[models].extra_headers` into every model as a base. The presence check is case-insensitive because the sampler lowers these into an `http::HeaderMap`.
 /// A global `X-Foo` must not shadow a per-model `x-foo`. A per-model `[model.<id>].extra_headers` (applied earlier) therefore wins per key.
@@ -3481,6 +3595,20 @@ pub struct ConfigModelOverride {
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
     pub api_backend: Option<ApiBackend>,
+    /// 认证头方案（`bearer` / `x_api_key`），与 `api_backend` **互相独立**。
+    ///
+    /// 为什么必须能配：两者是分开的链路（`xai_grok_sampler::config` 的注释明写
+    /// 「Auth is selected separately via `auth_scheme`, while `api_backend`
+    /// controls only the request/response protocol shape」）。而 Anthropic 风格上游
+    /// 的 `messages` 路径要求 `x-api-key` 而不是 `Authorization: Bearer` —— 只配
+    /// `api_backend = "messages"` 会打对路径、却带错认证头，症状是 401，
+    /// 而 401 把人引向「网关坏了」而不是「这个开关没设」。
+    ///
+    /// 本字段之前只存在于 [`ModelEntryConfig`]（网关 `/models` 响应行的类型），
+    /// 所以 `config.toml` 里写 `auth_scheme` 会被**静默忽略**（未识别的键只警告、
+    /// 不报错），永远回落成默认的 `Bearer`。这里把它补上，让两条声明位置对齐。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_scheme: Option<AuthScheme>,
     #[serde(default)]
     pub extra_headers: IndexMap<String, String>,
     #[serde(default)]
@@ -3559,6 +3687,11 @@ impl ConfigModelOverride {
         }
         if let Some(ref v) = self.api_backend {
             entry.info.api_backend = v.clone();
+        }
+        // 与 `api_backend` 同一层：若不在这里搬进 `ModelInfo`，`sampling_config_for_model`
+        // 拿到的永远是 `Default::default()`（Bearer），配置写了也等于没写。
+        if let Some(ref v) = self.auth_scheme {
+            entry.info.auth_scheme = *v;
         }
         if !self.extra_headers.is_empty() {
             entry.info.extra_headers = self.extra_headers.clone();

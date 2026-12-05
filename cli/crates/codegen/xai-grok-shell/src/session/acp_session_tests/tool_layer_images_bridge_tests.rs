@@ -1,4 +1,7 @@
 //! Wiring tests for MCP tool-layer images through `handle_bridge_tool_success`.
+// `Engine` 是 trait，`.encode()` 靠它在作用域内才可见。缺这一行不会只让本文件报错 ——
+// 整个 `xai-grok-shell` 的 lib-test 目标都编译不过，于是它的全部测试一个都跑不了。
+use base64::Engine;
 use super::support::*;
 use super::*;
 use xai_grok_sampling_types::{ContentPart, ConversationItem};

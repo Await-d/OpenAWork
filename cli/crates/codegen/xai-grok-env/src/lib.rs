@@ -7,7 +7,9 @@
 )]
 #![deny(clippy::indexing_slicing)]
 mod registry;
-pub use registry::{FIRST_PARTY_CREDENTIAL_ENV_VARS, env_bool, env_string};
+pub use registry::{
+    FIRST_PARTY_CREDENTIAL_ENV_VARS, brand_env_bool, brand_env_string, env_bool, env_string,
+};
 /// The endpoint set for one backend environment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GrokBuildEndpoints {
@@ -47,9 +49,17 @@ impl GrokBuildEnvironment {
     pub fn is_production(&self) -> bool {
         matches!(self, GrokBuildEnvironment::Production)
     }
-    fn env_prefix(&self) -> &'static str {
+    /// 环境名后缀（`PRODUCTION`），**不带品牌前缀**。
+    ///
+    /// 品牌前缀由 [`crate::brand_env_string`] 决定（`OAW_` 优先、`GROK_` 回退），
+    /// 这里只负责 `PRODUCTION` 这一段。原先这里返回的是拼好的
+    /// `"GROK_PRODUCTION"`，`resolve` 再拿它去做 `std::env::var` —— 绕过了品牌回退，
+    /// 于是运维脚本里 export 的 `OAW_PRODUCTION_WS_URL` 静默失效：leader/relay
+    /// 模式照旧连 grok.com，而变量明明设了。这条路径只影响 relay/leader
+    /// （普通会话走 `[endpoints]` 的 `proxy_url()`），所以症状很窄、更难发现。
+    fn env_suffix(&self) -> &'static str {
         match self {
-            GrokBuildEnvironment::Production => "GROK_PRODUCTION",
+            GrokBuildEnvironment::Production => "PRODUCTION",
         }
     }
     /// Compiled endpoint set for this environment (production by default).
@@ -59,9 +69,17 @@ impl GrokBuildEnvironment {
         }
     }
     /// Env-var override when set, else the compiled endpoint.
+    ///
+    /// 两种拼写都认：`OAW_PRODUCTION<suffix>`（新，品牌一致）与
+    /// `GROK_PRODUCTION<suffix>`（存量部署的过渡兼容）。
+    ///
+    /// `var_suffix` **自带前导下划线**（调用点传的是 `"_WS_URL"`），所以这里只拼
+    /// 后缀、不再补 `_` —— 补了就变成 `OAW_PRODUCTION__WS_URL`（双下划线），
+    /// 变量名对不上，覆盖静默失效。这个错抓得很晚：单元测试断言「只设新前缀必须
+    /// 生效」时才会红，而没有任何一处读旧名会因此报错。
     fn resolve(&self, var_suffix: &str, compiled: &'static str) -> String {
-        std::env::var(format!("{}{var_suffix}", self.env_prefix()))
-            .unwrap_or_else(|_| compiled.to_string())
+        crate::brand_env_string(&format!("{}{var_suffix}", self.env_suffix()))
+            .unwrap_or_else(|| compiled.to_string())
     }
     pub fn cli_chat_proxy_base_url(&self) -> String {
         self.resolve(
@@ -178,13 +196,42 @@ impl Drop for EnvVarGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
-    /// The env-var prefixes are an operator interface; do not rename.
+    /// 环境变量的两套拼写都是运维接口，必须都读得到。
+    ///
+    /// 这条测试原来断言的是 `env_prefix() == "GROK_PRODUCTION"` —— 用字面量锁住前缀。
+    /// 那种写法能过，却测不出真正要保证的东西：`resolve` 当时走的是裸
+    /// `std::env::var("GROK_PRODUCTION_...")`，`OAW_PRODUCTION_*` 完全不生效。
+    /// 改成断言**行为**（新前缀生效、旧前缀仍兼容、都没设时回落编译期默认）。
     #[test]
-    fn test_env_prefix() {
+    fn endpoint_overrides_accept_both_brand_spellings() {
+        let env = GrokBuildEnvironment::Production;
+        assert_eq!(env.env_suffix(), "PRODUCTION");
+
+        // 都没设 → 编译期默认。
+        let guard = EnvVarGuard::remove("OAW_PRODUCTION_WS_URL")
+            .and_remove("GROK_PRODUCTION_WS_URL");
+        assert_eq!(env.relay_ws_url(), PROD_RELAY_WS_URL);
+
+        // 只设新前缀 → 必须生效。
+        let guard = guard.and_set("OAW_PRODUCTION_WS_URL", "wss://oaw.example/ws");
+        assert_eq!(env.relay_ws_url(), "wss://oaw.example/ws");
+
+        // 两个都设 → 新前缀优先，不能被残留的旧值盖掉。
+        let guard = guard.and_set("GROK_PRODUCTION_WS_URL", "wss://legacy.example/ws");
         assert_eq!(
-            GrokBuildEnvironment::Production.env_prefix(),
-            "GROK_PRODUCTION"
+            env.relay_ws_url(),
+            "wss://oaw.example/ws",
+            "OAW_* must win over GROK_*"
         );
+
+        // 只留旧前缀 → 过渡期必须仍可读，否则存量部署全部失去覆盖能力。
+        let guard = guard.and_remove("OAW_PRODUCTION_WS_URL");
+        assert_eq!(env.relay_ws_url(), "wss://legacy.example/ws");
+        drop(guard);
+
+        // 每个端点各自独立解析，别把 ws_url 的覆盖串到 gateway 上。
+        assert_eq!(env.gateway_ws_url(), PROD_GATEWAY_WS_URL);
+        assert_eq!(env.ws_origin(), PROD_WS_ORIGIN);
     }
     #[test]
     fn env_var_guard_set_value_updates_then_restores_on_drop() {

@@ -19,6 +19,42 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+/// 品牌标识的唯一真相源。
+///
+/// rebrand 时**只改这里**：二进制名、显示名、环境变量前缀、home 目录名。
+/// 其余 crate 一律引用本模块，不要在新代码里再写字面量 `"oaw"` / `".oaw"`。
+///
+/// 内部 crate 命名空间（`xai-*`）刻意不改：它们对终端用户不可见，
+/// 改名会制造 2000+ 文件 diff 并让上游同步全部冲突。
+pub mod brand {
+    /// 二进制名，同时用作 clap 的 `name`（决定 `--help` 的 usage 行）。
+    pub const CLI_NAME: &str = "oaw";
+    /// 人类可读产品名（`--help` 的 about、状态栏、窗口标题）。
+    pub const DISPLAY_NAME: &str = "OpenAWork CLI";
+    /// 环境变量前缀：`OAW_HOME`、`OAW_CONFIG`、`OAW_AUTH_PATH` …
+    pub const ENV_PREFIX: &str = "OAW";
+    /// `<home>/<HOME_DIR_NAME>`：默认用户数据目录。
+    pub const HOME_DIR_NAME: &str = ".oaw";
+    /// 系统级配置目录名：`/etc/<SYSTEM_DIR_NAME>`。
+    pub const SYSTEM_DIR_NAME: &str = "oaw";
+    /// 过渡期兼容：仍接受 `GROK_*` 环境变量与 `~/.grok`。下个大版本删除。
+    pub const LEGACY_ENV_PREFIX: &str = "GROK";
+}
+
+/// 读取品牌环境变量：`OAW_<suffix>` 优先，回退 `GROK_<suffix>`（过渡期兼容）。
+///
+/// 空字符串视为未设置 —— 否则 `OAW_HOME=` 会把 home 解析成空路径而不是回退。
+pub fn brand_env_os(suffix: &str) -> Option<std::ffi::OsString> {
+    for prefix in [brand::ENV_PREFIX, brand::LEGACY_ENV_PREFIX] {
+        if let Some(value) = std::env::var_os(format!("{prefix}_{suffix}")) {
+            if !value.is_empty() {
+                return Some(value);
+            }
+        }
+    }
+    None
+}
+
 /// Where a resolved grok home came from, so "why did grok pick this
 /// directory?" is answerable in diagnostics without re-reading the
 /// environment at the asking site.
@@ -43,7 +79,7 @@ pub fn home_dir() -> Option<PathBuf> {
 fn grok_home_in(home: &Path) -> PathBuf {
     dunce::canonicalize(home)
         .unwrap_or_else(|_| home.to_path_buf())
-        .join(".grok")
+        .join(brand::HOME_DIR_NAME)
 }
 
 /// `$GROK_HOME` verbatim when non-empty, else `<home>/.grok`.
@@ -65,10 +101,8 @@ pub fn resolve_grok_home() -> Option<PathBuf> {
 
 /// [`resolve_grok_home`] plus the [`GrokHomeSource`] the path came from.
 pub fn resolve_grok_home_with_source() -> Option<(PathBuf, GrokHomeSource)> {
-    resolve_grok_home_from(
-        std::env::var_os("GROK_HOME").as_deref(),
-        home_dir().as_deref(),
-    )
+    let env_home = brand_env_os("HOME");
+    resolve_grok_home_from(env_home.as_deref(), home_dir().as_deref())
 }
 
 /// The default `<home>/.grok`, used when `$GROK_HOME` is unset.
@@ -131,7 +165,7 @@ mod tests {
         assert_eq!(
             resolved,
             Some((
-                dunce::canonicalize(tmp.path()).unwrap().join(".grok"),
+                dunce::canonicalize(tmp.path()).unwrap().join(brand::HOME_DIR_NAME),
                 GrokHomeSource::HomeDefault
             ))
         );
@@ -144,7 +178,7 @@ mod tests {
         // comparisons. No-op assertion on Unix.
         let home = default_grok_home();
         assert!(!home.to_string_lossy().starts_with(r"\\?\"));
-        assert!(home.ends_with(".grok"));
+        assert!(home.ends_with(brand::HOME_DIR_NAME));
     }
 
     #[test]

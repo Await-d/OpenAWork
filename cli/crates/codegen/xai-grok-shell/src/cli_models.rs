@@ -22,7 +22,22 @@ impl AuthStatus {
         if crate::agent::auth_method::has_xai_api_key_env() {
             return Self::ApiKey;
         }
-        if agent_config.create_auth_manager().current().is_some() {
+        // 用 `current_or_expired()` 而不是 `current()`。
+        //
+        // `current()` 的语义是「这个 token 现在能直接发出去吗」—— 它先按
+        // `is_token_expired`（含 early-invalidation buffer）过滤，再 vet。而 banner 要答的是
+        // 「用户有没有登录」。用前者会让「刚过期、但带 refresh_token、一刷就好」的用户看到
+        // `You are not authenticated.`，于是去重新登录 —— 其实一次刷新就够了。
+        //
+        // 安全性：`expired_auth()` 同样过 `vet_cached`（登录策略校验），所以这里不会把
+        // 被策略拒绝的凭据误报成已登录。`manager.rs` 对 `current_or_expired()` 的原注释是
+        // 「A token still inside the buffer is sent (and accepted) on the wire via
+        // `current_or_expired()`, so it must not count as unusable」—— 正是这个语义。
+        if agent_config
+            .create_auth_manager()
+            .current_or_expired()
+            .is_some()
+        {
             let backend = xai_grok_login::backend::ActiveAuthBackend::default();
             return Self::LoggedIn(xai_grok_login::backend::AuthBackend::login_host(
                 &backend,
