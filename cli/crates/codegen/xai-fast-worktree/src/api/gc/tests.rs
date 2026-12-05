@@ -394,6 +394,12 @@ fn effective_max_age_precedence() {
 
 #[test]
 fn run_pass_prunes_orphan_grove_pins_after_grace() {
+    // 这个 build 的 `nfs` 模块是 `nfs_off.rs` stub，NFS 能力整体关闭
+    // （见 `crate::nfs::NFS_ENABLED` 的说明）。下面断言的前提是「能从 grove
+    // 目录的 backing marker 认出 NFS 工作树」，在这个 build 里不成立。
+    if !crate::nfs::NFS_ENABLED {
+        return;
+    }
     xai_test_utils::require_git!();
     use xai_test_utils::git::{git_commit_all, init_git_repo};
 

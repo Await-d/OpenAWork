@@ -16,6 +16,15 @@ pub(crate) use crate::grove_api::{default_grove_creation_mode, nfs_error_blocks_
 
 pub const WORKTREE_BACKING_DIR: &str = "worktree-backing";
 
+/// 这个 build 是否带 NFS 工作树能力。
+///
+/// `lib.rs` 把 `nfs` 模块写死指向本文件（`#[path = "nfs_off.rs"] mod nfs;`，
+/// 上游快照原样），于是 NFS 整条链路关闭：`collect_identities` 返回空表、
+/// `merge_nfs_identities` / `gc_orphan_pins` 是空操作、`dest_is_nfs_mount`
+/// 恒 `false`。依赖 NFS 行为的测试用这个常量跳过 —— 跳过而不是把断言改成
+/// 「恒为空」，因为那会让测试名与内容不符，也失去 NFS 打开时的回归价值。
+pub const NFS_ENABLED: bool = false;
+
 pub fn dest_is_nfs_mount(_path: &Path) -> bool {
     false
 }

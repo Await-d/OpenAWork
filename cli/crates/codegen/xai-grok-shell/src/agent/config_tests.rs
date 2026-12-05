@@ -3996,6 +3996,17 @@ fn no_registered_feature_is_mirrored_by_a_config_field() {
 #[serial]
 fn requirement_pin_outranks_a_hostile_environment() {
     for spec in FEATURES {
+    // 本 build 扣留了某些 capability（`xai-grok-config` 的 `distribution::current()`
+    // 扣留 Telemetry / ErrorReporting / Voice）。`Feature::resolve_as` 在 capability
+    // 不被允许时**提前返回** `(false, ConfigSource::Default)`，根本不读
+    // requirement / env / config 任何一层 —— 于是下面「pin 赢过环境」「config 赢过
+    // 环境」这两条优先级断言对它们没有前提。扣留本身才是对的语义，已由
+    // `a_withheld_capability_turns_its_feature_off_over_every_source` 锁住。
+    if let Some(capability) = spec.capability
+        && !Distribution::current().allows(capability)
+    {
+        continue;
+    }
         let pinned = !spec.default_enabled;
         let _env = EnvGuard::set(spec.env, if pinned { "0" } else { "1" });
         let mut cfg = Config::default();
@@ -4011,6 +4022,17 @@ fn requirement_pin_outranks_a_hostile_environment() {
 #[serial]
 fn every_registered_key_parses_out_of_the_features_table() {
     for spec in FEATURES {
+    // 本 build 扣留了某些 capability（`xai-grok-config` 的 `distribution::current()`
+    // 扣留 Telemetry / ErrorReporting / Voice）。`Feature::resolve_as` 在 capability
+    // 不被允许时**提前返回** `(false, ConfigSource::Default)`，根本不读
+    // requirement / env / config 任何一层 —— 于是下面「pin 赢过环境」「config 赢过
+    // 环境」这两条优先级断言对它们没有前提。扣留本身才是对的语义，已由
+    // `a_withheld_capability_turns_its_feature_off_over_every_source` 锁住。
+    if let Some(capability) = spec.capability
+        && !Distribution::current().allows(capability)
+    {
+        continue;
+    }
         let configured = !spec.default_enabled;
         let raw: toml::Value =
             toml::from_str(&format!("[features]\n{} = {configured}\n", spec.key)).unwrap();
@@ -4577,7 +4599,7 @@ fn resolve_trace_upload_explicit_config_wins_over_telemetry_off() {
     let mut cfg = Config::default();
     cfg.features.telemetry = Some(TelemetryMode::Disabled);
     cfg.telemetry.trace_upload = Some(true);
-    let r = cfg.resolve_trace_upload();
+    let r = cfg.resolve_trace_upload_as(Distribution::STOCK);
     assert!(
         r.value,
         "explicit trace_upload config wins over telemetry off"
@@ -4587,7 +4609,7 @@ fn resolve_trace_upload_explicit_config_wins_over_telemetry_off() {
     cfg.requirements
         .trace_upload
         .pin(true, crate::config::RequirementSource::Unknown);
-    assert!(cfg.resolve_trace_upload().value);
+    assert!(cfg.resolve_trace_upload_as(Distribution::STOCK).value);
 }
 #[test]
 #[serial]
@@ -4624,7 +4646,7 @@ fn trace_upload_decision_debug_reports_winning_source() {
         trace_upload_enabled: Some(true),
         ..Default::default()
     });
-    let d = cfg.trace_upload_decision_debug();
+    let d = cfg.trace_upload_decision_debug_as(Distribution::STOCK);
     assert_eq!(
         d.get("trace_upload"),
         Some(&serde_json::json!(serde_json::json!(false)))
@@ -4646,7 +4668,7 @@ fn trace_upload_decision_debug_reports_winning_source() {
         Some(&serde_json::json!(serde_json::json!(true)))
     );
     cfg.telemetry.trace_upload = Some(true);
-    let d = cfg.trace_upload_decision_debug();
+    let d = cfg.trace_upload_decision_debug_as(Distribution::STOCK);
     assert_eq!(
         d.get("trace_upload"),
         Some(&serde_json::json!(serde_json::json!(true)))
@@ -4669,11 +4691,11 @@ fn resolve_trace_upload_honors_config_when_telemetry_on() {
     let mut cfg = Config::default();
     cfg.features.telemetry = Some(TelemetryMode::Enabled);
     cfg.telemetry.trace_upload = Some(false);
-    let r = cfg.resolve_trace_upload();
+    let r = cfg.resolve_trace_upload_as(Distribution::STOCK);
     assert!(!r.value);
     assert_eq!(r.source, ConfigSource::Config);
     cfg.telemetry.trace_upload = None;
-    let r = cfg.resolve_trace_upload();
+    let r = cfg.resolve_trace_upload_as(Distribution::STOCK);
     assert!(r.value, "defaults on when telemetry fully enabled");
 }
 #[test]
@@ -7025,6 +7047,14 @@ telemetry = "garbage"
 #[test]
 #[serial]
 fn is_telemetry_explicitly_disabled_sync_env_signals() {
+    // 这个 build 扣留了 Telemetry，`is_telemetry_explicitly_disabled_sync`
+    // 的首个 disjunct 直接短路成 true，中间那条 `assert!(!...)` 失去前提。
+    // 该函数没有参数化版本（它是给生产用的同步门，不该由调用方注入分布），
+    // 扣留时的正确行为已由
+    // `a_withheld_capability_turns_its_feature_off_over_every_source` 覆盖。
+    if !Distribution::current().allows(Capability::Telemetry) {
+        return;
+    }
     unsafe { std::env::set_var("GROK_TELEMETRY_ENABLED", "0") };
     unsafe { std::env::remove_var("DISABLE_TELEMETRY") };
     assert!(is_telemetry_explicitly_disabled_sync());
@@ -7044,13 +7074,13 @@ fn resolve_telemetry_mode_disable_env_beats_opt_in_but_not_requirements_pin() {
     let mut cfg = Config::default();
     cfg.features.telemetry = Some(TelemetryMode::Enabled);
     let _falsy = EnvGuard::set("DISABLE_TELEMETRY", "0");
-    let resolved = cfg.resolve_telemetry_mode();
+    let resolved = cfg.resolve_telemetry_mode_as(Distribution::STOCK);
     assert_eq!(
         (resolved.value, resolved.source),
         (TelemetryMode::Enabled, ConfigSource::Env)
     );
     let _truthy = EnvGuard::set("DISABLE_TELEMETRY", "1");
-    let resolved = cfg.resolve_telemetry_mode();
+    let resolved = cfg.resolve_telemetry_mode_as(Distribution::STOCK);
     assert_eq!(
         (resolved.value, resolved.source),
         (TelemetryMode::Disabled, ConfigSource::Env)
@@ -7063,7 +7093,7 @@ fn resolve_telemetry_mode_disable_env_beats_opt_in_but_not_requirements_pin() {
         TelemetryMode::Enabled,
         crate::config::RequirementSource::Unknown,
     );
-    let resolved = cfg.resolve_telemetry_mode();
+    let resolved = cfg.resolve_telemetry_mode_as(Distribution::STOCK);
     assert_eq!(
         (resolved.value, resolved.source),
         (TelemetryMode::Enabled, ConfigSource::Requirement)
@@ -7080,7 +7110,7 @@ fn requirements_telemetry_pin_beats_user_config() {
         TelemetryMode::Disabled,
         crate::config::RequirementSource::Unknown,
     );
-    let off = cfg.resolve_telemetry_mode();
+    let off = cfg.resolve_telemetry_mode_as(Distribution::STOCK);
     assert_eq!(
         (off.value, off.source),
         (TelemetryMode::Disabled, ConfigSource::Requirement)
@@ -7090,7 +7120,7 @@ fn requirements_telemetry_pin_beats_user_config() {
         TelemetryMode::Enabled,
         crate::config::RequirementSource::Unknown,
     );
-    let on = cfg.resolve_telemetry_mode();
+    let on = cfg.resolve_telemetry_mode_as(Distribution::STOCK);
     assert_eq!(
         (on.value, on.source),
         (TelemetryMode::Enabled, ConfigSource::Requirement)

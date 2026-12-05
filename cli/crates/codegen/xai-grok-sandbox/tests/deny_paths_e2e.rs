@@ -1141,6 +1141,16 @@ fn devbox_genuine_reexec_applies_enforcement() {
     if skip_if_enforcement_unavailable() {
         return;
     }
+    // devbox profile 的写保护对象就是 `/data`：`requires_data_write_deny_for`
+    // 的定义是 `is_devbox_based(profile) && /data 存在`。没有 `/data` 的机器
+    // 上 deny 计划为空，`bwrap_reexec_for_profile` 按设计返回 `None`（没有
+    // 需要 deny 的东西就不必 re-exec），本测试报的
+    // 「returned None outside bwrap」正是这个空计划，而不是缺陷。
+    // 真正的 devbox 主机才有 `/data`，其余环境跳过。
+    if !std::path::Path::new("/data").exists() {
+        eprintln!("skipping: /data not present (not a devbox host)");
+        return;
+    }
     let (home, grok, workspace, _ch, _cg, _cw) = fixture_homes("devbox-genuine");
     let exe = std::env::current_exe().expect("current_exe");
     let mut cmd = Command::new(exe);

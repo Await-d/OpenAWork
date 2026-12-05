@@ -467,8 +467,14 @@ fn install_scripts_refuse_bad_proxy_url_for_deployment_key() {
         eprintln!("skipping: install.sh not found relative to crate; run under cargo");
         return;
     };
-    let desktop = desktop_install_sh_path()
-        .expect("desktop install.sh must resolve when pager install.sh is present");
+    // 本仓只带 CLI，`frontend/apps/grok-desktop/` 不存在，所以这里跳过而不是
+    // `.expect()`。测试要比的是「两份 install.sh 在恶意 proxy URL 下都 fail
+    // closed」，desktop 缺失时没有第二份可比 —— 同文件对 `install.sh` 缺失
+    // 也是 skip，desktop 却写成 expect，那是上游「desktop 与 CLI 同仓」的假设。
+    let Some(desktop) = desktop_install_sh_path() else {
+        eprintln!("skipping: desktop install.sh not in this workspace");
+        return;
+    };
 
     let mut scripts: Vec<(&str, PathBuf)> = vec![
         ("install.sh", pager_install),
@@ -549,8 +555,14 @@ fn install_scripts_allow_custom_https_proxy_url() {
         eprintln!("skipping: install.sh not found relative to crate; run under cargo");
         return;
     };
-    let desktop = desktop_install_sh_path()
-        .expect("desktop install.sh must resolve when pager install.sh is present");
+    // 本仓只带 CLI，`frontend/apps/grok-desktop/` 不存在，所以这里跳过而不是
+    // `.expect()`。测试要比的是「两份 install.sh 在恶意 proxy URL 下都 fail
+    // closed」，desktop 缺失时没有第二份可比 —— 同文件对 `install.sh` 缺失
+    // 也是 skip，desktop 却写成 expect，那是上游「desktop 与 CLI 同仓」的假设。
+    let Some(desktop) = desktop_install_sh_path() else {
+        eprintln!("skipping: desktop install.sh not in this workspace");
+        return;
+    };
 
     let mut scripts: Vec<(&str, PathBuf)> = vec![
         ("install.sh", pager_install),

@@ -1853,7 +1853,20 @@ impl Config {
         self.is_feature_enabled(Feature::TwoPassCompaction)
     }
     pub(crate) fn resolve_telemetry_mode(&self) -> Resolved<TelemetryMode> {
-        if !Distribution::current().allows(Capability::Telemetry) {
+        self.resolve_telemetry_mode_as(Distribution::current())
+    }
+    /// 参数化形式，给「想验证 STOCK 分布下行为」的调用方用。
+    ///
+    /// 为什么必须有：本仓的 build 扣留了 Telemetry（`distribution.rs::current()`），
+    /// 于是 `resolve_telemetry_mode` 恒返回 `(Disabled, Default)`，任何断言
+    /// 「telemetry 应当开启」的测试都失去前提 —— 而它测的其实是下面的优先级链，
+    /// 与当前 build 扣留了什么无关。`resolve_trace_upload_as` 也踩过同一个坑：
+    /// 参数收下了 `distribution`，内部却仍调读全局的 `resolve_telemetry_mode`。
+    fn resolve_telemetry_mode_as(
+        &self,
+        distribution: Distribution,
+    ) -> Resolved<TelemetryMode> {
+        if !distribution.allows(Capability::Telemetry) {
             return Resolved::new(TelemetryMode::Disabled, ConfigSource::Default);
         }
         if let Some(mode) = self.requirements.telemetry.pinned() {
@@ -1887,7 +1900,11 @@ impl Config {
         if !distribution.allows(Capability::Telemetry) {
             return Resolved::new(false, ConfigSource::Default);
         }
-        let mode = self.resolve_telemetry_mode();
+        // 必须用参数化版本：这里已经确认了 `distribution` 允许 Telemetry，
+        // 若改回读全局的 `resolve_telemetry_mode`，本仓（扣留 Telemetry）会让
+        // mode 恒为 Disabled，于是下面 `default(mode.is_enabled())` 与 remote
+        // feature_flag 双双失效 —— 参数传了等于没传。
+        let mode = self.resolve_telemetry_mode_as(distribution);
         let ff = if mode.value.is_disabled() {
             None
         } else {
@@ -1935,8 +1952,17 @@ impl Config {
         )
     }
     pub(crate) fn trace_upload_decision_debug(&self) -> serde_json::Value {
-        let telemetry = self.resolve_telemetry_mode();
-        let trace_upload = self.resolve_trace_upload();
+        self.trace_upload_decision_debug_as(Distribution::current())
+    }
+    /// 参数化形式，给「想验证 STOCK 分布下行为」的调用方用。
+    ///
+    /// 这个诊断输出是给用户排障看的（`oaw` 的 trace-upload 决策来源），
+    /// 生产路径必须读当前 build 的分布；但测试要验证的是**下面两个 resolve
+    /// 的优先级链**，与当前 build 扣留了什么无关。把两者混在一个函数里，
+    /// 扣留 Telemetry 的 build 上就只剩「恒 false / 恒 default」一种答案。
+    fn trace_upload_decision_debug_as(&self, distribution: Distribution) -> serde_json::Value {
+        let telemetry = self.resolve_telemetry_mode_as(distribution);
+        let trace_upload = self.resolve_trace_upload_as(distribution);
         let req = &self.requirements.trace_upload;
         serde_json::json!({
             "trace_upload": trace_upload.value,

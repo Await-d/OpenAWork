@@ -661,6 +661,12 @@ mod tests {
 
     #[test]
     fn rebuild_nfs_under_managed_roots_is_not_labeled_linked() {
+        // 这个 build 的 `nfs` 模块是 `nfs_off.rs` stub，NFS 能力整体关闭
+        // （见 `crate::nfs::NFS_ENABLED` 的说明）。下面断言的前提是「能从 grove
+        // 目录的 backing marker 认出 NFS 工作树」，在这个 build 里不成立。
+        if !crate::nfs::NFS_ENABLED {
+            return;
+        }
         let tmp = tempfile::TempDir::new().unwrap();
         let grok_home = tmp.path().join("grok");
         let data = tmp.path().join("grove");
@@ -733,6 +739,12 @@ mod tests {
 
     #[test]
     fn rebuild_registers_nfs_from_backing_marker() {
+        // 这个 build 的 `nfs` 模块是 `nfs_off.rs` stub，NFS 能力整体关闭
+        // （见 `crate::nfs::NFS_ENABLED` 的说明）。下面断言的前提是「能从 grove
+        // 目录的 backing marker 认出 NFS 工作树」，在这个 build 里不成立。
+        if !crate::nfs::NFS_ENABLED {
+            return;
+        }
         let tmp = tempfile::TempDir::new().unwrap();
         let grok_home = tmp.path().join("grok");
         let data = tmp.path().join("grove");
@@ -892,6 +904,12 @@ mod tests {
 
     #[test]
     fn rebuild_scans_xdg_grove_without_grove_data_dir() {
+        // 这个 build 的 `nfs` 模块是 `nfs_off.rs` stub，NFS 能力整体关闭
+        // （见 `crate::nfs::NFS_ENABLED` 的说明）。下面断言的前提是「能从 grove
+        // 目录的 backing marker 认出 NFS 工作树」，在这个 build 里不成立。
+        if !crate::nfs::NFS_ENABLED {
+            return;
+        }
         let mut fx = crate::db::GrokHomeFixture::new();
         let grove = fx.isolate_xdg_grove_data();
         assert!(

@@ -1794,6 +1794,25 @@ pub(crate) fn relative_symlink_target(
     target.to_path_buf()
 }
 
+/// 托管入口的文件名，与 `grok_application()` 同源（`<home>/bin/<CLI_NAME>`）。
+///
+/// 上游把这里写死成 `grok` / `grok.exe`，而 `installed_on_disk_version()` 走
+/// `grok_application()` 读 `bin/<CLI_NAME>`。品牌改造后两者对不上，后果不是
+/// 「更新失败」而是「每次都说没装过」：磁盘探测恒 `None`，于是每一轮
+/// `oaw update` 都重新下载、重新换软链，`relaunch_needed` 也永远算不出来。
+///
+/// 只改 `bin/` 下的入口名。`downloads/grok-<version>-<platform>` 保持原样 ——
+/// 那是上游 GCS 的产物命名，`version_from_versioned_binary_name` 也按 `grok-`
+/// 前缀解析它，改了会让版本号读不出来。
+fn managed_cli_name() -> std::ffi::OsString {
+    let name = xai_dirs::brand::CLI_NAME;
+    if cfg!(windows) {
+        format!("{name}.exe").into()
+    } else {
+        name.into()
+    }
+}
+
 /// The bootstrap installers (`install.sh`, `install.ps1`, `install-enterprise.sh`) maintain `grok` and `agent` in
 /// lockstep, and so must the updater. Otherwise `grok update` leaves `agent` pinned at the previous version. Any earlier
 /// successful swaps are rolled back if a later one fails, including *removing* a link that didn't exist before.
@@ -1801,9 +1820,8 @@ async fn swap_managed_bin_links(
     binary_path: &std::path::Path,
     bin_dir: &std::path::Path,
 ) -> Result<std::path::PathBuf> {
-    let grok_name = if cfg!(windows) { "grok.exe" } else { "grok" };
+    let grok_link = bin_dir.join(managed_cli_name());
     let agent_name = if cfg!(windows) { "agent.exe" } else { "agent" };
-    let grok_link = bin_dir.join(grok_name);
     let pairs = [
         (binary_path.to_path_buf(), grok_link.clone()),
         (binary_path.to_path_buf(), bin_dir.join(agent_name)),
@@ -2191,7 +2209,7 @@ async fn heal_managed_install(installer: &str) {
 
 #[cfg(unix)]
 async fn reconcile_agent_to_grok(bin_dir: &std::path::Path) {
-    let grok_link = bin_dir.join("grok");
+    let grok_link = bin_dir.join(managed_cli_name());
     let agent_link = bin_dir.join("agent");
 
     let Ok(grok_target) = tokio::fs::read_link(&grok_link).await else {
@@ -2216,7 +2234,7 @@ async fn reconcile_agent_to_grok(bin_dir: &std::path::Path) {
 
 #[cfg(windows)]
 async fn reconcile_agent_exe_to_grok(bin_dir: &std::path::Path) {
-    let grok_exe = bin_dir.join("grok.exe");
+    let grok_exe = bin_dir.join(managed_cli_name());
     let agent_exe = bin_dir.join("agent.exe");
 
     if tokio::fs::metadata(&grok_exe).await.is_err() {

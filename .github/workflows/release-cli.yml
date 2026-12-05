@@ -303,6 +303,42 @@ jobs:
           tar -czf "dist/${name}.tar.gz" -C dist "${name}"
           ls -l "dist/${name}.tar.gz"
 
+      # 归档那条线是给人手动下载的（带 LICENSE / THIRD-PARTY-NOTICES）。
+      # 安装器那条线是给 `curl … | sh` 用的，两者形态不同，必须都发：
+      #   cli/install.sh 期望  <base>/v<version>/oaw-<version>-<os>-<arch>
+      #   cli/install.ps1 期望  …/<同名>.exe
+      # 外加同名 `.sha256` sidecar（安装器只读第一字段，两种写法都认）。
+      # `matrix.label` 恰好就是安装器要的 `<os>-<arch>`，直接复用，别再维护一张映射表。
+      - name: Package installer artifacts (unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/installer
+          name="oaw-${VERSION}-${{ matrix.label }}"
+          cp "cli/target/${{ matrix.target }}/release/oaw" "dist/installer/${name}"
+          chmod +x "dist/installer/${name}"
+          ( cd dist/installer && sha256sum "${name}" > "${name}.sha256" )
+          ls -l "dist/installer/${name}" "dist/installer/${name}.sha256"
+
+      - name: Package installer artifacts (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path 'dist\installer' | Out-Null
+          $name = "oaw-$env:VERSION-${{ matrix.label }}.exe"
+          $dst  = Join-Path 'dist\installer' $name
+          Copy-Item "cli\target\${{ matrix.target }}\release\oaw.exe" $dst
+          $hex = (Get-FileHash -Algorithm SHA256 -Path $dst).Hash.ToLower()
+          # 与 sha256sum 同格式（<hex>  <filename>）；安装器只读第一个字段。
+          Set-Content -Path "$dst.sha256" -Value "$hex  $name" -Encoding ascii -NoNewline
+          Get-Item $dst, "$dst.sha256" | Format-List Name, Length
+
       - name: Package archive (windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -329,6 +365,7 @@ jobs:
           path: |
             dist/*.tar.gz
             dist/*.zip
+            dist/installer/*
           if-no-files-found: error
           retention-days: 14
 
@@ -376,6 +413,33 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      - name: Verify installer artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          # 安装器那条线单独校验，理由与 SHA256SUMS 的 expected=5 相同：
+          # 少一个平台就等于「某个 OS 的 curl | sh 会 404」，而这在发版后
+          # 很久才会被用户发现。宁可整批不发。
+          mapfile -t bins < <(
+            find installer -maxdepth 1 -type f ! -name '*.sha256' -printf '%f\n' | LC_ALL=C sort
+          )
+          expected=5
+          if [ "${#bins[@]}" -ne "${expected}" ]; then
+            echo "::error::期望 ${expected} 个安装器产物，实际 ${#bins[@]} 个"
+            printf '  %s\n' "${bins[@]:-<none>}"
+            exit 1
+          fi
+          for f in "${bins[@]}"; do
+            if [ ! -f "installer/${f}.sha256" ]; then
+              echo "::error::${f} 缺少同名 .sha256 sidecar"
+              exit 1
+            fi
+          done
+          # 用安装器自己的消费方式校验：cd 到所在目录跑 `sha256sum -c`。
+          ( cd installer && sha256sum -c ./*.sha256 )
+          ls -l installer
+
       - name: Attach assets to GitHub release
         shell: bash
         env:
@@ -401,7 +465,10 @@ jobs:
             gh release create "${TAG}" "${args[@]}"
           fi
 
-          gh release upload "${TAG}" dist/*.tar.gz dist/*.zip dist/SHA256SUMS --clobber
+          # 两条线一起发：归档给人手动下载，`dist/installer/*` 给 install.sh / install.ps1。
+          # 上传到 release 后 installer 里的文件会落在 /releases/download/<tag>/ 下平铺，
+          # 正好是安装器拼 URL 的位置（它不感知目录）。
+          gh release upload "${TAG}" dist/*.tar.gz dist/*.zip dist/SHA256SUMS dist/installer/* --clobber
 
       - name: Write job summary
         if: always()
