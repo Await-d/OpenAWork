@@ -437,3 +437,93 @@ Verify with `oaw gateway status` on a machine that has one before relying on it.
 6. Duplicate requests or `serialization error: missing field …`? Check §6.2.
 
 Then read [`troubleshooting.md`](./troubleshooting.md) for the full symptom list.
+
+---
+
+## 10. Wiring `oaw` to an OpenAWork agent-gateway (status)
+
+The gateway in `services/agent-gateway` is **not** an OpenAI-compatible inference endpoint. This
+section records what it actually serves and what `oaw` would need, so nobody has to re-derive it.
+Every claim below comes from reading route registration and the CLI's fetch code, not from a live
+request — the facade described in §10.3 does not exist yet, so there is nothing to probe.
+
+### 10.1 The one channel that already exists: `GET /settings`
+
+`crates/codegen/xai-grok-cloud-config/src/settings_fetch.rs` already talks to a first-party
+service, and it is fully wired:
+
+```
+GET {cli_chat_proxy_base_url}/settings
+```
+
+| Aspect | Value |
+|---|---|
+| Default base | `https://cli-chat-proxy.grok.com/v1`, so the real URL is `.../v1/settings` |
+| Override | `OAW_CLI_CHAT_PROXY_BASE_URL` (legacy `GROK_…` still read) |
+| Headers | `Authorization: Bearer <key>`, `X-XAI-Token-Auth`, `x-userid`, `x-grok-client-version`, `x-grok-client-identifier`, plus `x-email` when one is present |
+| Retry | 5xx and network errors retry with linear backoff; **401 stops immediately**; other non-2xx and parse failures stop |
+| Outcomes | `Fetched` / `Rejected` (401) / `Retry` (everything else) |
+
+The payload is `RemoteSettings` (`xai-grok-config/src/remote_settings.rs`). Every field is
+`Option` with `#[serde(default)]`, so a partial JSON body is valid and anything you omit falls
+back to local config.
+
+It carries **policy, not data**: `leader_mode`, `sandbox_mode`, `release_channel`,
+`folder_trust_enabled`, `max_upload_file_bytes`, `file_toolset`, `lsp_tools_enabled`,
+`inference_idle_timeout_secs`, `mcp_startup_timeout_secs`, `session_registry_enabled`,
+`doom_loop_recovery`, worktree GC policy, and the memory/pruning knobs.
+
+**There is no model catalogue field in it.** Serving `GET /settings` gets you fleet policy, not
+the model list.
+
+### 10.2 Login: the issuer is a compile-time constant
+
+Three facts, in order of how surprising they are:
+
+1. **`RemoteSettings` declares `oauth2_issuer`, `oauth2_client_id` and `grok_oauth_enabled` — and
+   all three have zero consumers.** A `grep` across `cli/crates` finds only the declaration site.
+   They are schema, not behaviour: serving them today changes nothing. Do not design around them.
+2. **`xai_oauth2_issuer()` returns one of two statics** — the production xAI issuer, or
+   `http://localhost:22255` when `OAW_LOCAL_AUTH` is set to a non-empty, non-`"0"` value. Nothing
+   else can move it.
+3. **The gateway has no OIDC surface.** It authenticates with JWT (`@fastify/jwt`) over
+   password/TOTP, and exposes no device-code flow and no `.well-known` discovery document.
+
+Consequence: `oaw login` cannot log in to the gateway. You can **bypass** login instead — put a
+token in `[model.<id>].api_key` or `[endpoints].deployment_key`. The header shape
+(`Authorization: Bearer …`) is the same one the gateway expects, so the transport works; only
+issuance does not.
+
+### 10.3 Models and inference
+
+- The gateway serves **no** `/v1/*` route and **no** bare `/models`. The `/v1/chat/completions`,
+  `/v1/responses` and `/models` strings you find in that codebase are what it sends **upstream**
+  (`provider/upstream-models.ts`, `verification/verify-openai-responses.ts`), not what it serves.
+- Its model data sits behind `/settings/providers/upstream-models` — a JWT-protected management
+  route shaped for the web UI, not an OpenAI `/models` response.
+- So pointing `models_base_url` at the gateway yields a 404, and `oaw gateway models` has nothing
+  to read.
+
+To make `oaw` work against it, the gateway needs an OpenAI-compatible facade:
+`GET /models` plus `POST /v1/chat/completions`. **On the CLI side no code change is required** —
+`[model.<id>]` already carries `base_url`, `api_backend`, `auth_scheme` and `api_key`.
+
+### 10.4 Sessions and workspaces
+
+There is no client for them. Searching `cli/crates` for `api/sessions` or `api/workspaces` returns
+nothing. The CLI keeps sessions under `~/.oaw/`; the gateway keeps them in SQLite. Two storage
+models, no bridge.
+
+Before writing one, decide the direction: upload local sessions to the gateway, or resume gateway
+sessions in the CLI. The data models differ (event stream vs message table), so the mapping has to
+be designed first — this is not a plumbing task.
+
+### 10.5 Summary
+
+| Goal | Status | Cheapest path |
+|---|---|---|
+| Fleet policy from the gateway | channel exists, gateway does not serve it | implement `GET /settings` returning `RemoteSettings`; CLI unchanged |
+| Model catalogue | not connected | `GET /models` on the gateway; CLI unchanged |
+| Inference | not connected | OpenAI-compatible facade on the gateway; CLI unchanged |
+| `oaw login` against the gateway | not possible | gateway has no OIDC; use `api_key` / `deployment_key` |
+| Session / workspace sync | not implemented | new work on both sides; settle semantics first |
