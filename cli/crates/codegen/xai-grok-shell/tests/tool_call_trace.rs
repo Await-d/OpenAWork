@@ -100,6 +100,19 @@ fn product_row<'a>(rows: &'a [Value], invocation: &str) -> Option<&'a Value> {
 
 #[tokio::test]
 async fn span_and_product_row_agree_and_product_gate_is_independent() {
+    // 本 build 扣留了 Telemetry（`xai-grok-config` 的 `distribution::current()`），
+    // 而 `is_telemetry_explicitly_disabled_sync` 的**第一个**判断就是
+    // `!Distribution::current().allows(Capability::Telemetry)` —— 短路发生在读
+    // 环境变量与 TOML 之前。于是 `build_default_otel_layer_config` 的 exporter
+    // 恒 `enabled: false`，OTLP 从不启动，下面 `wait_for_spans` 只能等到超时
+    // （失败信息是 `spans_recorded: 0`，看不出跟 distribution 有关）。
+    //
+    // 扣留时的正确行为已由 `resolve_telemetry_mode_as` 的单测覆盖，这里跳过。
+    if !xai_grok_config::Distribution::current()
+        .allows(xai_grok_config::Capability::Telemetry)
+    {
+        return;
+    }
     let home = std::env::temp_dir().join(format!("tool-call-trace-{}", std::process::id()));
     std::fs::create_dir_all(&home).unwrap();
     set_env("GROK_HOME", home.to_str().unwrap());

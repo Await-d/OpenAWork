@@ -86,3 +86,18 @@ AARCH64_APPLE_DARWIN_JEMALLOC_SYS_WITH_LG_PAGE = "14"
 AARCH64_UNKNOWN_LINUX_GNU_JEMALLOC_SYS_WITH_LG_PAGE = "16"
 AARCH64_UNKNOWN_LINUX_MUSL_JEMALLOC_SYS_WITH_LG_PAGE = "16"
 AARCH64_UNKNOWN_LINUX_MUSL_JEMALLOC_SYS_WITH_BACKGROUND_THREADS = "0"
+# debug 构建下 `xai-grok-shell` 的 `MvpAgent` 相关测试会撞 libtest 默认的 2 MiB
+# 线程栈：`build_minimal_agent_for_tests()` 造出的 `MvpAgent` 是个巨型 struct，
+# 叠上 `load_session_inner` 的 async 状态机，在 unoptimized + 带 debuginfo 的产物
+# 里要的栈远超默认值。实测
+# `agent::mvp_agent::tests::a_cancelled_installer_retires_its_thread_when_a_reinstall_takes_the_slot`
+# 会直接 `fatal runtime error: stack overflow`。
+#
+# 溢出的表现很糟：它 abort 整个测试进程，`--no-fail-fast` 下同批后面所有测试都不
+# 再执行，报告里只剩一条 abort —— 看起来像「某条测试挂了」而不是「栈不够」。
+#
+# 也不能指望跑测试的人自己 export `RUST_MIN_STACK`：CI 与本机一旦不一致就复现
+# 不了。放在这里，cargo 启动的每个子进程（含测试二进制）都会继承。
+#
+# 对生产无副作用：它只改 `std::thread` 的默认栈大小，而这个 CLI 的线程数很少。
+RUST_MIN_STACK = "8388608"

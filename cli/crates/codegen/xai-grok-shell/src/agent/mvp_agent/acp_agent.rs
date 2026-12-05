@@ -408,20 +408,22 @@ impl acp::Agent for MvpAgent {
                 "startup.acp_initialize.silent_refresh",
             );
             let _s = region!("startup.acp_initialize.silent_refresh", Parent::Inherit);
-            // `has_cached_token` 的语义是「磁盘上有没有凭据」，与这次刷新成不成功无关。
-            // 走到这个分支的前提就是 `init_is_expired` —— 已经存在一份过期凭据，所以
-            // 它本来就是 `true`。
+            // `has_cached_token` 的唯一消费方是 `build_auth_methods`，它拿这个布尔
+            // 决定要不要把 `cached_token` 作为 auth method 广告出去。广告的含义是
+            // 「用户可以用这个方式完成认证」，所以这里必须问「刷新之后手上有没有一份
+            // **可用**的凭据」。
             //
-            // 原实现写的是 `remedy.is_self_healing()`。那个谓词的语义是「下次再试可能
-            // 成功」，不是「有凭据」。两者被混淆的后果很具体：「刷新失败但可自愈」会被
-            // 报成「没有缓存 token」，日志与实际相反 —— 排查的人会去查凭据文件在不在，
-            // 而不是查刷新为什么失败。反过来「刷新失败且不可自愈」又会被报成没有凭据，
-            // 而凭据其实就在磁盘上，只是被撤销了。
+            // 曾经这里写死 `true`，论证是「凭据存在性与刷新成败无关」。那个论证对
+            // 日志成立，对 `build_auth_methods` 不成立：过期场景下两者结论正好相反。
+            // 磁盘上那份已经过期、provider 又铸不出新的，广告出去只会让用户点一下
+            // 再吃一次 401 —— `external_auth_expired_credential` 钉的就是这件事
+            // （「the dead bearer must not be offered at all」）。
             //
-            // 刷新本身仍然要跑：成功就把新 token 落盘，失败则由下游的 remedy 分支给出
-            // 处置建议。它的结果不该再冒充「凭据存在性」。
-            has_cached_token = true;
+            // 刷新本身仍然要跑：成功就把新 token 落盘，失败则由下游的 remedy 分支
+            // 给出处置建议。区别只在于它的结果**确实**决定凭据可用不可用。
             let _ = self.auth_manager.silent_refresh().await;
+            has_cached_token =
+                matches!(self.auth_manager.cached_token_state(), CachedTokenState::Valid(_));
         }
         let (
             login_label,
