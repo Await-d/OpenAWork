@@ -1,0 +1,432 @@
+name: Release CLI
+
+# OpenAWork CLI（`cli/` 下的 Rust workspace，产物 `oaw`）的发布流水线。
+#
+# 与既有流水线的关系（本文件是**新增**，不修改任何既有工作流）：
+# - release-desktop.yml  → Tauri 桌面端（apps/desktop），产物是 dmg/nsis/AppImage；
+# - release-mobile.yml   → Expo 移动端，产物是 OTA/ipa/apk；
+# - release-docker.yml   → agent-gateway 容器镜像，产物是 GHCR tag；
+# - release-cli.yml（本文件）→ cli/ 的 Rust 二进制，产物是 tar.gz / zip + SHA256SUMS。
+# 四者的构建系统（Tauri CLI / EAS / docker buildx / cargo）、产物形态、runner 集合
+# 完全不同，硬塞进 release-desktop.yml 只会让那份已经 893 行的文件更难维护，
+# 因此单独建文件。命名沿用既有 `release-<渠道>.yml` 家族；改造方案文档里写的
+# `.github/workflows/release.yml` 会让人误以为它发布“全部产物”，故取 release-cli.yml。
+#
+# 触发：push tag `v*`，或 workflow_dispatch + version 输入（补发/重发）。
+# `v*` 不会与既有 tag 冲突：desktop 用 `desktop-v*`、mobile 用 `mobile-v*`，
+# 都不以 `v` 开头。
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '要发布的版本号（x.y.z，可带前导 v；预发布用 1.2.3-rc.1）'
+        required: true
+        type: string
+
+# 同一 tag 的两次构建（例如 tag 推送 + 手动重跑）必须串行：
+# 两者都会 `gh release upload --clobber`，并发会让同一份 SHA256SUMS 与归档
+# 出现“校验和与资产不匹配”的窗口。cancel-in-progress 必须为 false ——
+# 发布流程被中途取消会留下半个 release。
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+# 默认只读；只有真正写 release 的 publish job 提权到 contents: write。
+permissions:
+  contents: read
+
+env:
+  # protoc 版本与 `cli/bin/protoc` 的 DotSlash 描述符对齐（该描述符 pin 的是 v29.3，
+  # 三个平台的 digest 都写在里面）。CI 不能依赖 DotSlash 描述符：它不是二进制，
+  # 而是 `#!/usr/bin/env dotslash` 脚本，runner 上没有 dotslash 就执行失败。
+  # 详见 cli/crates/build/xai-proto-build/src/find_protoc.rs 的三级回退。
+  PROTOC_VERSION: '29.3'
+  # 必须与 cli/rust-toolchain.toml 的 channel 一致（下面有一步专门校验漂移）。
+  RUST_TOOLCHAIN: '1.94.0'
+  CARGO_TERM_COLOR: always
+
+jobs:
+  resolve:
+    name: Resolve version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      # 刻意不 checkout：本 job 只读 GITHUB_REF_* 与 inputs，没有任何文件操作。
+      - name: Resolve version from tag or input
+        id: meta
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+
+          if [ "${GITHUB_REF_TYPE}" = 'tag' ]; then
+            tag="${GITHUB_REF_NAME}"
+            version="${tag#v}"
+          else
+            raw="${INPUT_VERSION}"
+            if [ -z "${raw}" ]; then
+              echo '::error::workflow_dispatch 必须提供 version 输入'
+              exit 1
+            fi
+            version="${raw#v}"
+            tag="v${version}"
+          fi
+
+          # 版本号会直接进资产文件名与 GROK_VERSION 编译期常量，先做白名单校验，
+          # 免得非法字符污染 shell / tar / gh。
+          if ! printf '%s' "${version}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.]+)?$'; then
+            echo "::error::版本号不合法：${version}（期望 x.y.z，可带 -rc.1 之类后缀）"
+            exit 1
+          fi
+
+          prerelease='false'
+          case "${version}" in
+            *-*) prerelease='true' ;;
+          esac
+
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+          echo "prerelease=${prerelease}" >> "${GITHUB_OUTPUT}"
+          echo "发布目标：tag=${tag} version=${version} prerelease=${prerelease}"
+
+  build:
+    name: Build ${{ matrix.label }}
+    needs: resolve
+    runs-on: ${{ matrix.runner }}
+    # 107 个 crate 的冷构建 + 若干构建脚本要联网下载 rg/fd，90 分钟是留余量的上限。
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    env:
+      # 上游发行版的版本戳。xai-grok-version 用 option_env!("GROK_VERSION") 判定
+      # IS_DEV_BUILD，并把它作为 `oaw --version` 的输出版本；不注入的话产物会被
+      # 当成“源码自建”，folder-trust 会对任意目录自动放行。
+      GROK_VERSION: ${{ needs.resolve.outputs.version }}
+      # CI 每次都是冷构建，release profile 里 incremental = true 只会额外占用
+      # 缓存体积与链接时间。
+      CARGO_INCREMENTAL: '0'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 5 个目标平台。第 6 个“产物”是 publish job 汇总出的 SHA256SUMS
+          # （覆盖全部 5 个归档），见下方 publish。
+          - label: linux-x86_64
+            runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            protoc_asset: linux-x86_64
+            # 原生构建，可以真跑一次 --version 冒烟。
+            native: true
+          - label: linux-aarch64
+            # 用原生 ARM runner 而不是 x64 交叉编译：交叉编译要装 aarch64 交叉
+            # 链接器，且 xai-grok-shell / xai-grok-tools 的 build.rs 会按目标
+            # triple 下载 rg/fd 预编译包，原生 runner 少一层变量。
+            # 与 release-desktop.yml 的 linux-aarch64 选择一致。
+            runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+            protoc_asset: linux-aarch_64
+            native: true
+          - label: macos-aarch64
+            runner: macos-latest
+            target: aarch64-apple-darwin
+            protoc_asset: osx-aarch_64
+            native: true
+          - label: macos-x86_64
+            # 不用 macos-13：Intel runner 容量极稀缺，常排队数小时（release-desktop.yml
+            # 的同一处结论）。在 macos-latest（Apple Silicon）上交叉编译 x86_64。
+            runner: macos-latest
+            target: x86_64-apple-darwin
+            protoc_asset: osx-x86_64
+            # 交叉产物在本机跑需要 Rosetta，不保证存在，故跳过冒烟。
+            native: false
+          - label: windows-x86_64
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            protoc_asset: win64
+            native: true
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            cmake \
+            pkg-config \
+            libssl-dev
+          # cmake：aws-lc-sys（rustls 的 crypto provider）用 cmake 构建。
+          # libssl-dev + pkg-config：Cargo.lock 里存在 openssl-sys，若某个
+          # feature 打开它，缺这两个会直接编译失败（release-desktop.yml 同样装了它们）。
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          # 固定版本，不用 @stable：上游由 cli/rust-toolchain.toml pin 到 1.94.0，
+          # 用 stable 会让 rustup 在 cargo 启动时再下载第二套工具链。
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          # 显式声明目标，macOS 的 x86_64 交叉编译依赖它。
+          # 注意：cargo 在 cli/ 下运行时还会读到 cli/rust-toolchain.toml 里声明的
+          # components / targets（含两个 linux gnu target），rustup 会补装它们。
+          # 这属于可接受的额外下载，不改变构建结果，故不做覆盖。
+          targets: ${{ matrix.target }}
+
+      - name: Verify toolchain matches cli/rust-toolchain.toml
+        shell: bash
+        run: |
+          set -euo pipefail
+          # workflow 里没法引用文件内容做 pin（toolchain 输入在 rustup 选链时就生效），
+          # 所以改成“漂移即失败”：rust-toolchain.toml 一改，这里立刻报错，
+          # 强制同步 RUST_TOOLCHAIN。
+          declared="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' cli/rust-toolchain.toml)"
+          actual="$(rustc --version | awk '{print $2}')"
+          echo "declared=${declared:-<none>} actual=${actual}"
+          if [ "${declared}" != "${actual}" ]; then
+            echo "::error::工具链漂移：cli/rust-toolchain.toml 声明 ${declared:-<none>}，本 workflow 固定 ${actual}"
+            exit 1
+          fi
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # 缓存 cli/target 与 ~/.cargo/registry、~/.cargo/git。
+          workspaces: cli
+          # rust-cache 本来就会哈希工作区内的 Cargo.lock；这里显式再挂一次，
+          # 保证 key 明确以 cli/Cargo.lock 为准。
+          key: ${{ hashFiles('cli/Cargo.lock') }}
+
+      - name: Install protoc (unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # 官方 release 包内是 `bin/protoc` + `include/`（well-known types）。
+          # 必须保留 include/：xai-proto-build 的 find_protoc_include_dir() 会去
+          # $PROTOC 的 ../../include 找它并加 -I。
+          dest="${RUNNER_TEMP}/protoc-${PROTOC_VERSION}"
+          mkdir -p "${dest}"
+          curl -fsSL --retry 3 --retry-delay 2 \
+            -o "${RUNNER_TEMP}/protoc.zip" \
+            "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/protoc-${PROTOC_VERSION}-${{ matrix.protoc_asset }}.zip"
+          unzip -q -o "${RUNNER_TEMP}/protoc.zip" -d "${dest}"
+          "${dest}/bin/protoc" --version
+          echo "PROTOC=${dest}/bin/protoc" >> "${GITHUB_ENV}"
+
+      - name: Install protoc (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dest = Join-Path $env:RUNNER_TEMP "protoc-$env:PROTOC_VERSION"
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          $zip = Join-Path $env:RUNNER_TEMP 'protoc.zip'
+          $url = "https://github.com/protocolbuffers/protobuf/releases/download/v$env:PROTOC_VERSION/protoc-$env:PROTOC_VERSION-${{ matrix.protoc_asset }}.zip"
+          Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
+          Expand-Archive -Path $zip -DestinationPath $dest -Force
+          $protoc = Join-Path $dest 'bin\protoc.exe'
+          & $protoc --version
+          Add-Content -Path $env:GITHUB_ENV -Value "PROTOC=$protoc"
+
+      - name: Build release binary
+        shell: bash
+        working-directory: cli
+        run: |
+          set -euo pipefail
+          # 用 --release 而不是 --profile release-dist：xai-grok-shell 与
+          # xai-grok-tools 的 build.rs 只在 `PROFILE == "release"` 时把 rg/fd
+          # 打进二进制（见 crates/codegen/xai-grok-shell/build.rs 的 is_release）。
+          # 换成 release-dist 会静默丢掉内嵌的搜索二进制。
+          cargo build --release --locked -p xai-grok-pager-bin --target ${{ matrix.target }}
+
+      - name: Strip binary
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="cli/target/${{ matrix.target }}/release/oaw"
+          if [ ! -f "${bin}" ]; then
+            echo "::error::未找到构建产物 ${bin}"
+            exit 1
+          fi
+          if [ "${RUNNER_OS}" = 'macOS' ]; then
+            # cctools 的 strip 没有 --strip-unneeded；-x 去掉局部符号即可。
+            strip -x "${bin}"
+          else
+            strip --strip-unneeded "${bin}"
+          fi
+
+      - name: Smoke test binary
+        if: matrix.native == true
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="cli/target/${{ matrix.target }}/release/oaw"
+          if [ "${RUNNER_OS}" = 'Windows' ]; then
+            bin="${bin}.exe"
+          fi
+          # --version 走 main.rs 的 dispatch_version_if_requested，只往 stdout
+          # 写一行就退出，不需要 TTY / 网络 / 认证。
+          out="$("${bin}" --version)"
+          echo "产物自报版本：${out}"
+          case "${out}" in
+            *"${{ needs.resolve.outputs.version }}"*) ;;
+            *)
+              echo "::error::产物版本与发布版本不一致（期望 ${{ needs.resolve.outputs.version }}）"
+              exit 1
+              ;;
+          esac
+
+      - name: Package archive (unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          name="oaw-v${VERSION}-${{ matrix.target }}"
+          mkdir -p "dist/${name}"
+          cp "cli/target/${{ matrix.target }}/release/oaw" "dist/${name}/oaw"
+          # 法务：cli/UPSTREAM.md §6 要求分发时保留这四个声明文件。
+          cp cli/LICENSE "dist/${name}/LICENSE"
+          cp cli/THIRD-PARTY-NOTICES "dist/${name}/THIRD-PARTY-NOTICES"
+          cp cli/crates/codegen/xai-grok-tools/THIRD_PARTY_NOTICES.md "dist/${name}/THIRD_PARTY_NOTICES.md"
+          cp cli/third_party/NOTICE "dist/${name}/NOTICE"
+          tar -czf "dist/${name}.tar.gz" -C dist "${name}"
+          ls -l "dist/${name}.tar.gz"
+
+      - name: Package archive (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $name = "oaw-v$env:VERSION-${{ matrix.target }}"
+          $stage = Join-Path 'dist' $name
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "cli\target\${{ matrix.target }}\release\oaw.exe" (Join-Path $stage 'oaw.exe')
+          Copy-Item 'cli\LICENSE' (Join-Path $stage 'LICENSE')
+          Copy-Item 'cli\THIRD-PARTY-NOTICES' (Join-Path $stage 'THIRD-PARTY-NOTICES')
+          Copy-Item 'cli\crates\codegen\xai-grok-tools\THIRD_PARTY_NOTICES.md' (Join-Path $stage 'THIRD_PARTY_NOTICES.md')
+          Copy-Item 'cli\third_party\NOTICE' (Join-Path $stage 'NOTICE')
+          $zip = "dist\$name.zip"
+          Compress-Archive -Path $stage -DestinationPath $zip -Force
+          Get-Item $zip | Format-List Name, Length
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: oaw-${{ matrix.label }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Publish Release
+    needs: [resolve, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      # 唯一需要写权限的地方。
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          # 各 matrix 腿的产物平铺到 dist/，不保留 artifact 名目录。
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          mapfile -t files < <(
+            find . -maxdepth 1 -type f \( -name '*.tar.gz' -o -name '*.zip' \) -printf '%f\n' | LC_ALL=C sort
+          )
+          # 必须与 build.matrix.include 的条目数一致：少一个就说明有腿没产物，
+          # 宁可整批不发，也不要发一个“校验和只覆盖一半资产”的 release。
+          expected=5
+          if [ "${#files[@]}" -ne "${expected}" ]; then
+            echo "::error::期望 ${expected} 个归档，实际 ${#files[@]} 个"
+            printf '  %s\n' "${files[@]:-<none>}"
+            exit 1
+          fi
+          sha256sum "${files[@]}" > SHA256SUMS
+          # 自校验：确保清单与文件一一对应且可被 `sha256sum -c` 消费。
+          sha256sum -c SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Upload SHA256SUMS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: oaw-sha256sums
+          path: dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Attach assets to GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          PRERELEASE: ${{ needs.resolve.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            # 幂等：重跑同一 tag 只补传资产，不重建 release。
+            echo "release ${TAG} 已存在，仅补传资产"
+          else
+            args=(--title "OpenAWork CLI ${TAG}" --generate-notes)
+            if [ "${GITHUB_REF_TYPE}" != 'tag' ]; then
+              # dispatch 场景下 tag 可能还不存在：把 release 锚定到本次运行的 commit，
+              # 而不是仓库默认分支的 HEAD。
+              args+=(--target "${GITHUB_SHA}")
+            fi
+            if [ "${PRERELEASE}" = 'true' ]; then
+              args+=(--prerelease)
+            fi
+            gh release create "${TAG}" "${args[@]}"
+          fi
+
+          gh release upload "${TAG}" dist/*.tar.gz dist/*.zip dist/SHA256SUMS --clobber
+
+      - name: Write job summary
+        if: always()
+        shell: bash
+        env:
+          TAG: ${{ needs.resolve.outputs.tag }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+          BUILD_RESULT: ${{ needs.build.result }}
+        run: |
+          {
+            echo "## OpenAWork CLI ${TAG}"
+            echo
+            echo "| 项 | 值 |"
+            echo "|----|----|"
+            echo "| 版本 | \`${VERSION}\` |"
+            echo "| 标签 | \`${TAG}\` |"
+            echo "| 构建结果 | \`${BUILD_RESULT}\` |"
+            echo
+            echo '### 产物'
+            echo
+            echo '```text'
+            if [ -f dist/SHA256SUMS ]; then
+              cat dist/SHA256SUMS
+            else
+              echo '(SHA256SUMS 未生成)'
+            fi
+            echo '```'
+          } >> "${GITHUB_STEP_SUMMARY}"
