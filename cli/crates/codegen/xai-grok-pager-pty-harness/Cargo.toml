@@ -62,7 +62,16 @@ tracing-subscriber = { workspace = true }
 tracing = { workspace = true }
 # Fixture helpers for the spawn tests. All of these are already in the pager
 # binary's graph the tests exec, so they add no crate compiles.
-git2 = { workspace = true }
+#
+# git2 必须显式声明，**不能**用 `git2 = { workspace = true }`：
+# workspace 里写的是 `git2 = "0.20"`（默认 features，含 https → openssl-sys），
+# 而 pager 自己的声明是 default-features=false + vendored-libgit2。feature
+# unification 之后整个 graph 都会吃默认 features，把 openssl-sys 拉进来 ——
+# 于是任何没有 libssl-dev 的机器上 `cargo test --workspace` 直接编译失败
+# （症状是 openssl-sys 的 build script 报 "Could not find directory of
+# OpenSSL installation"）。而这个 crate 对 git2 的唯一用法是
+# `Repository::init`（7 处，全在 tests/ 下造本地夹具），根本不需要 https。
+git2 = { version = "0.20", default-features = false, features = ["vendored-libgit2"] }
 serial_test = { workspace = true }
 toml = { workspace = true }
 unicode-width = { workspace = true }
