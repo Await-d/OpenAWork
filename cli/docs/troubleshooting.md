@@ -371,6 +371,57 @@ yourself. `gateway status` says so explicitly:
 
 ---
 
+## 11. The folder-trust question never appears
+
+**Symptom**
+
+You expect `Do you trust the contents of this directory?` and instead go straight to the
+hero box. It looks like the gate is broken.
+
+**Cause**
+
+It is not broken — three things have to hold, and a build from source fails the first one
+by design.
+
+1. **The binary must carry a version stamp.** `folder_trust_inert()` returns true when
+   `option_env!("GROK_VERSION")` is `None`, i.e. for any locally built binary. That turns
+   the whole feature off, and `decide()` rule 1 (`feature off -> trusted`) resolves every
+   folder as trusted. Developers would otherwise be prompted on every run, so this is
+   deliberate — but it means **a build from source silently trusts every directory**.
+2. **The folder must contain repo-local code-exec config.** Rule 4 also resolves to
+   trusted when nothing is there to protect. `AGENTS.md` / `CLAUDE.md` do **not** count;
+   `.mcp.json`, `.grok/config.toml` (non-empty `[mcp_servers]` / `[plugins].paths` /
+   contributing `[permission]`), `.claude/settings*.json`, hooks, plugins, agents, skills
+   and rules dirs do.
+3. **You must be signed in.** The question renders *after* `AuthState::Done`; while the
+   login screen is up it never appears. With no credential, all you see is the login screen.
+
+**Fix**
+
+To see the gate in a from-source build, simulate a release build and give the folder
+something to protect:
+
+```bash
+mkdir -p /tmp/trust-demo && cd /tmp/trust-demo
+git init -q && echo '{}' > .mcp.json
+
+GROK_TEST_VERSION=0.0.0-sim GROK_FOLDER_TRUST=1 oaw
+```
+
+`GROK_TEST_VERSION` is the load-bearing switch: it makes `folder_trust_inert()` return
+false. `GROK_FOLDER_TRUST=1` is only explicit intent — the default is already on once the
+build is not local. Note the ordering: the `is_local_build` early-return happens *before*
+the env tier is read, so `GROK_FOLDER_TRUST=1` alone does nothing for a self-built binary.
+`GROK_FOLDER_TRUST=0` is an effective opt-out in either case.
+
+To skip the prompt for a folder you already trust, use `--trust` or answer `y` once; the
+grant is persisted to `~/.oaw/trusted_folders.toml`.
+
+> `GROK_FOLDER_TRUST` has no `OAW_`-prefixed alias — it is read through a plain
+> `std::env::var`, so `OAW_FOLDER_TRUST` has no effect.
+
+---
+
 ## Getting more signal
 
 ```bash

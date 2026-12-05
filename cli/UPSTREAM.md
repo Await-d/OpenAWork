@@ -100,6 +100,9 @@ python3 scripts/encrypt_templates.py
 | **保留** | `GROK_SANDBOX`（clap `--sandbox` 的 `env`）**不改名**。三处硬耦合：`xai-grok-tools` 给 agent 子 shell 清洗环境时按该前缀过滤、`GROK_SANDBOX_MODE` 同族变量、上游 user-guide 与 `sandbox.auto_allow_bash` 文档。只改这一个 `env` 属性会得到「一半新一半旧」的变量族 —— 比留旧名更糟，因为它看起来改完了。vendor 同步时**不要**顺手改 | ⛔ 刻意保留 |
 | **保留** | 59 处 `BoolFlag::env("GROK_…")` / `env_bool("GROK_…")` 特性开关**不做品牌双读**：它们不是 `cli/docs/` 承诺过的运维接口，改名要连同每组开关语义一起审，属独立议题 | ⛔ 刻意保留 |
 
+| **保留** | `crates/codegen/xai-grok-permission-rules/src/folder_trust.rs` 的 `folder_trust_inert()`（`option_env!("GROK_VERSION").is_none()` → feature 关闭）**不要改**。这是上游有意的设计：自建二进制若也弹信任屏，开发者每次运行都要回答一次。代价是**自建二进制会静默信任任意目录**，所以 release 流水线必须注入 `GROK_VERSION`（`release-cli.yml` 已如此）。运行时可用 `GROK_TEST_VERSION` 模拟 release 来验证这道门 —— 注意 `is_local_build` 的早退在 env 层之前，只设 `GROK_FOLDER_TRUST=1` 对自建二进制无效。验证记录：`temp/folder-trust-conclusion.md` | ⛔ 刻意保留 |
+| brand | `crates/codegen/xai-grok-pager/assets/logo/logo07.txt` / `logo05.txt`（把上游的抽象标记换成 `oaw` 字标；**行数与最大宽度必须保持 7/14 与 5/10**，否则 `full_logo_line_count()` / `full_logo_visual_width()` 与 `hero_box.rs` 的列宽计算要跟着改） | ✅ 已改 |
+
 ## 6. 法务（不可删）
 
 - `LICENSE`（Apache-2.0）
