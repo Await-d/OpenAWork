@@ -85,6 +85,18 @@ function Fail([string]$Message) {
     exit 1
 }
 
+# install.sh 的镜像。那边遇到 Windows 会明确拒绝并指向本脚本（`MINGW*|MSYS*|CYGWIN*`
+# 分支），这边遇到非 Windows 也要明确拒绝并指回去 —— 否则 `pwsh install.ps1` 在 Linux
+# 上会一路走到下载 `oaw-<ver>-windows-x86_64.exe`，然后在 Linux 上装一个 .exe，
+# 失败点落在离原因很远的地方。
+#
+# 不能直接写 `if (-not $IsWindows)`：`$IsWindows` 是 PowerShell Core 才有的变量，
+# Windows PowerShell 5.1 里它是 $null，而 `-not $null` 为真 —— 那样会把每一个 5.1
+# 用户都挡在门外。先确认 PSEdition 是 Core，再判平台。
+if ($PSVersionTable.PSEdition -eq 'Core' -and -not $IsWindows) {
+    Fail 'this is the PowerShell installer for Windows; on Linux or macOS run install.sh instead'
+}
+
 if ($Help) {
     # Self-contained on purpose: `irm ... | iex` has no $PSCommandPath to feed Get-Help.
     @'
