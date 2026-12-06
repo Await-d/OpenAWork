@@ -444,6 +444,14 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # 这个 job 没有 actions/checkout —— 它只需要下载好的产物，不需要源码。
+          # 但 `gh release view/create/upload` 不带 `--repo` 时会去读本地 git remote
+          # 来推断仓库，而这里没有 git 仓库，于是会以「no git remotes found」失败。
+          #
+          # 不能靠「加个 checkout」解决：`actions/checkout` 默认 `clean: true`，
+          # 会 `git clean -ffdx` 把 download-artifact 刚铺好的 dist/ 一起删掉。
+          # 给 gh 一个显式的 GH_REPO 才是最小且安全的做法。
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.resolve.outputs.tag }}
           PRERELEASE: ${{ needs.resolve.outputs.prerelease }}
         run: |
