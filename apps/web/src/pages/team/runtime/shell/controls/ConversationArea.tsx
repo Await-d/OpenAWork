@@ -16,7 +16,8 @@
  *   - 删除内置 textarea：复用 UnifiedComposer（在 TeamConversationView 内部）
  *   - 推送消息卡片 (`PushMessageCard`) 改为通过 SessionConversationView 的
  *     afterMessages slot 渲染，不再侵入主消息流
- *   - SuggestionBar 仅在没有任何会话时显示（idle empty state）
+ *   - 空态引导由 `TeamWelcomeScreen` 承担（Path 3，且仅在「没有 session 且无 loading / error」时渲染）；
+ *     原 `SuggestionBar` 从未被本组件挂载，已于 2026-12-07 按台账 TB-014 删除
  *
  * 关联文档：
  *   - `docs/chat-conversation-reuse-plan.md` Phase 2a / 步骤 1+2

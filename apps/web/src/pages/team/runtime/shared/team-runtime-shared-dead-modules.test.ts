@@ -65,6 +65,18 @@ import { describe, expect, it } from 'vitest';
  * 但其中 2 个「只被自己的单测引用」（见 `TEST_ONLY_MODULES`）。扩根之所以一次加两个目录，
  * 是因为它们的孤儿数都恰好为 1，删完即达「零孤儿」门槛。
  *
+ * **6 个扫描根全部清零（2026-12-07）**：`runtime/shell/controls/` 的最后一条登记项
+ * `SuggestionBar.tsx`（48 行，空态建议条）已删除 —— 它想占的空态位早由 `TeamWelcomeScreen`
+ * 接走（`ConversationArea.tsx:202`），自己从未被任何组件挂载。至此 6 个扫描根目录**全部零孤儿**，
+ * `KNOWN_ORPHANS` 成为空表：判据 1 的含义从「允许 N 条登记」变成「一条都不许攒」，
+ * 在这些目录新攒出一个零引用模块会立刻报红。登记表**保留**（不删代码），后续若某目录清理受
+ * 名额 / 依赖关系限制，仍按原语义登记待处置项。
+ *
+ * 下一步扩根（台账 TB-017）**不能无脑加目录**：本守卫的引用图只扫 `pages/team/**`，
+ * 被 `pages/team/**` 之外（路由 / 其它页面）引用的模块会被误判成孤儿 —— 实测反例：
+ * `views/TeamPageV2.tsx` / `views/TeamTemplatesPage.tsx` 在本口径下「零引用」，
+ * 实际由 `apps/web/src` 的路由挂载。扩根前先确认「该目录所有模块的引用者都在 team 内」。
+ *
  * 本文件名里的 `shared` 是历史包袱（它一开始只守 `runtime/shared/`），改名要连带改路径引用，
  * 归入台账 TB-013 的命名债，暂不动。
  */
@@ -93,12 +105,13 @@ const SCANNED_DIRS = [SHARED_DIR, CONTROLS_DIR, DATA_DIR, TASKS_DIR, OVERVIEW_DI
  * 这份清单**不是**「永久豁免」：它是「已经查实为死代码、但本轮名额/依赖关系不允许删」的
  * 施工队列表。删掉任何一个都必须同步删掉对应登记项（否则判据 1 双向比对报红）。
  * 写原因时必须说清「被谁取代」或「卡在哪个前置条件」，不要只写「待处理」。
+ *
+ * **2026-12-07 起为空**：最后一个登记项 `runtime/shell/controls/SuggestionBar.tsx` 已删除
+ * （它渲染的建议按钮早由 `TeamWelcomeScreen` 承担，`ConversationArea.tsx:19` 那句「仅在没有任何
+ * 会话时显示」的注释是错的，已一并修正）。空表是**正常状态**，不要为了「让表看起来有用」往里塞
+ * 东西；只有真的查实为死代码、但本轮不能删时，才登记。
  */
-const KNOWN_ORPHANS: Record<string, string> = {
-  'runtime/shell/controls/SuggestionBar.tsx':
-    '零引用：空态引导条，现由 TeamWelcomeScreen 承担（ConversationArea.tsx:202 渲染的是后者）。' +
-    '删除时须同步修 ConversationArea.tsx:19 那句「SuggestionBar 仅在没有任何会话时显示」的过期注释。',
-};
+const KNOWN_ORPHANS: Record<string, string> = {};
 
 /**
  * 允许「只被测试引用」的模块（相对 `TEAM_DIR`，正斜杠）。
