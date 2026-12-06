@@ -28,6 +28,47 @@ export const MAX_PRESERVE_RECENT_TOKENS = 40_000;
 export const DEFAULT_AUTOMATIC_PRESERVE_RECENT_TOKENS = 13_000;
 export const DEFAULT_AUTOMATIC_TAIL_TURNS = 4;
 
+type ToolResultContent = Extract<Message['content'][number], { type: 'tool_result' }>;
+
+/**
+ * 单条 `tool_result` content 的 token 估算（toolCallId + 输出正文 + 附件固定开销）。
+ *
+ * 与 {@link estimateMessageTokens} 共用同一公式：`estimateToolRatio` 这类
+ * **分项统计**必须与总量口径一致，否则两处公式漂移会让占比算错。
+ */
+export function estimateToolResultTokens(content: ToolResultContent): number {
+  let estimated = estimateTokensWithCjkWeight(
+    content.toolCallId + (typeof content.output === 'string' ? content.output : ''),
+  );
+  for (const _attachment of content.attachments ?? []) {
+    estimated += Math.ceil(MEDIA_PAYLOAD_CHARS / 4);
+  }
+  return estimated;
+}
+
+/**
+ * 工具结果 token 占整个窗口的比例 [0,1]，窗口为空时返回 `undefined`。
+ *
+ * 供自适应压缩的 `tool-density` 判定使用：工具密集会话（单条 tool_result
+ * 数十 K）比纯文本会话更容易「一轮就涨满」，值得提前压。
+ *
+ * 返回 `undefined`（而不是 0）表示「无从判断」—— 与「确实是 0%」区分开，
+ * 调用方据此决定是否设门槛。
+ */
+export function estimateToolRatio(messages: readonly Message[]): number | undefined {
+  let totalTokens = 0;
+  let toolResultTokens = 0;
+  for (const message of messages) {
+    totalTokens += estimateMessageTokens(message);
+    for (const content of message.content) {
+      if (content.type === 'tool_result') {
+        toolResultTokens += estimateToolResultTokens(content);
+      }
+    }
+  }
+  return totalTokens > 0 ? Math.min(1, toolResultTokens / totalTokens) : undefined;
+}
+
 /**
  * Estimate tail tokens using the same CJK weighting as request budgeting.
  * Inline media uses the protocol-normalized fixed payload estimate.
@@ -48,12 +89,7 @@ export function estimateMessageTokens(message: Message): number {
         );
         break;
       case 'tool_result': {
-        estimated += estimateTokensWithCjkWeight(
-          content.toolCallId + (typeof content.output === 'string' ? content.output : ''),
-        );
-        for (const _attachment of content.attachments ?? []) {
-          estimated += Math.ceil(MEDIA_PAYLOAD_CHARS / 4);
-        }
+        estimated += estimateToolResultTokens(content);
         break;
       }
       case 'input_image':

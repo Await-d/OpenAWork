@@ -37,6 +37,7 @@ import {
   type CompactionTokenUsage,
 } from './compaction-parity-contract.js';
 import {
+  TOOL_DENSE_PRESSURE,
   readRoundGrowth,
   resolveAdaptiveCompactionDecision,
   resolveAdaptivePreserveTokens,
@@ -45,6 +46,7 @@ import {
   DEFAULT_AUTOMATIC_TAIL_TURNS,
   boundPreserveTokens,
   estimateMessageTokens,
+  estimateToolRatio,
 } from './compaction-tail-budget.js';
 import { persistCompactionProjection } from './compaction-projection.js';
 import { buildLastResortProjection } from './last-resort-compaction.js';
@@ -231,6 +233,12 @@ function shouldAutomaticallyCompact(input: {
   readonly autoCompactBuffer?: CompactionBufferSetting;
   readonly sessionId: string;
   readonly messageCount?: number;
+  /**
+   * 工具结果 token 占比。缺省表示「未采集」—— `tool-density` 分支因此不命中。
+   * 采集成本是一次全量历史扫描，所以调用方只在压力跨过
+   * `TOOL_DENSE_PRESSURE` 时才去算它。
+   */
+  readonly toolRatio?: number;
 }): boolean {
   const threshold = resolveAutomaticThreshold(input);
   if (hasExplicitThresholdConfig(input)) {
@@ -245,6 +253,7 @@ function shouldAutomaticallyCompact(input: {
     // 差值就是必须留给回复的输出空间。
     outputReserve: Math.max(0, threshold.contextWindow - threshold.effectiveContextWindow),
     messageCount: input.messageCount,
+    ...(input.toolRatio !== undefined ? { toolRatio: input.toolRatio } : {}),
     growthTokens: readRoundGrowth(input.sessionId),
   }).shouldCompact;
 }
@@ -487,6 +496,25 @@ async function runProactive(input: ProactiveCompactionInput): Promise<ProactiveC
     return { triggered: false, metadataJson: input.metadataJson };
   }
 
+  /**
+   * 只在压力可能进入 `tool-density` 区间时才预取历史。
+   *
+   * `tool-density` 要求 `pressure ≥ TOOL_DENSE_PRESSURE`，低于它时即便工具占比
+   * 100% 也不会提前压 —— 没必要为它付一次全量扫描。取到的快照同时供后面的
+   * `allMessages` 复用，所以判定通过时不会二次查询。
+   */
+  const usagePressure =
+    effectiveContextWindow > 0 ? input.lastRoundUsage.inputTokens / effectiveContextWindow : 0;
+  const prefetchedMessages =
+    usagePressure >= TOOL_DENSE_PRESSURE
+      ? listSessionMessagesV2({
+          sessionId: input.sessionId,
+          userId: input.userId,
+          statuses: ['final'],
+        })
+      : undefined;
+  const toolRatio = prefetchedMessages ? estimateToolRatio(prefetchedMessages) : undefined;
+
   const prepareInput = (messages: Message[], route: ModelRouteConfig) => ({
     metadataJson: input.metadataJson,
     messages,
@@ -544,6 +572,7 @@ async function runProactive(input: ProactiveCompactionInput): Promise<ProactiveC
       ...(input.requestPrefix
         ? { messageCount: input.requestPrefix.messageFingerprints.length }
         : {}),
+      ...(toolRatio !== undefined ? { toolRatio } : {}),
     }) &&
     isWithinCompactionLeadWindow(
       remainingTokens,
@@ -627,6 +656,7 @@ async function runProactive(input: ProactiveCompactionInput): Promise<ProactiveC
       ...(input.requestPrefix
         ? { messageCount: input.requestPrefix.messageFingerprints.length }
         : {}),
+      ...(toolRatio !== undefined ? { toolRatio } : {}),
     })
   ) {
     return { triggered: false, metadataJson: input.metadataJson };
@@ -634,11 +664,14 @@ async function runProactive(input: ProactiveCompactionInput): Promise<ProactiveC
 
   try {
     input.signal.throwIfAborted();
-    const allMessages = listSessionMessagesV2({
-      sessionId: input.sessionId,
-      userId: input.userId,
-      statuses: ['final'],
-    });
+    // 复用判定前那次预取，避免同一轮扫两遍全量历史。
+    const allMessages =
+      prefetchedMessages ??
+      listSessionMessagesV2({
+        sessionId: input.sessionId,
+        userId: input.userId,
+        statuses: ['final'],
+      });
     publishStarted(input, input.round, 'proactive_near_overflow', RUNTIME_REPLACE_STRATEGY);
     const executionInput = {
       clientRequestId: input.clientRequestId,

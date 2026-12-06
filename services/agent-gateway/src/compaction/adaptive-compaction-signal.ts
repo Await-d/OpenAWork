@@ -54,7 +54,13 @@ const HARD_PRESSURE_RATIO = 0.9;
 
 /** 工具密集会话的提前触发点：占比高说明单条结果就够撑满一轮。 */
 const TOOL_DENSE_RATIO = 0.6;
-const TOOL_DENSE_PRESSURE = 0.65;
+/**
+ * `tool-density` 分支生效所需的最低压力。
+ *
+ * 导出供调用方做「预取门槛」：低于它时即便工具占比 100% 也不会提前压，
+ * 因此没必要为算 `toolRatio` 付一次全量历史查询。
+ */
+export const TOOL_DENSE_PRESSURE = 0.65;
 
 /** preserve 预算的密度缩放区间。 */
 const PRESERVE_SHARE_MIN = 0.08;
