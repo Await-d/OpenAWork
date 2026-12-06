@@ -1799,6 +1799,9 @@ mod tests {
         #[allow(clippy::disallowed_methods)] // test: exercises ProcessGroup + grandchild kill
         let mut child = cmd.spawn().expect("spawn leader");
         group.attach(&child).expect("attach leader to group");
+        // kill 之后 `child` 会被 `wait()` 消费掉，所以先把 leader pid 存下来 ——
+        // 它就是组号，下面要靠它问「这个组空了没」。
+        let leader_pid = child.id().expect("leader pid") as i32;
 
         // Grandchild PID from the leader's stdout.
         let stdout = child.stdout.take().expect("piped stdout");
@@ -1809,8 +1812,14 @@ mod tests {
             .expect("read grandchild pid");
         let gc_pid: i32 = line.trim().parse().expect("parse grandchild pid");
 
-        let alive =
-            |pid: i32| nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok();
+        // 「这个 pid 还在不在」和「这个 pid 还是不是那个孙进程」是两个问题，
+        // 混用哪一个都会出错，所以分开问。
+        //
+        // 纯存活：`kill(pid, 0)`。kill **之前**只能用这个 —— `$!` 拿到的 pid 是
+        // `sh` fork 出来那一刻的，`sleep` 可能还没 exec 完，`/proc/<pid>/cmdline`
+        // 此刻还是 `sh` 的，按身份校验会误判成「不存活」。
+        let alive = |pid: i32| nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok();
+
         assert!(
             alive(gc_pid),
             "grandchild should be running before the kill"
@@ -1825,14 +1834,34 @@ mod tests {
 
         // The grandchild (same group) must ALSO be reaped by the killpg — poll
         // until gone (orphan → reparented to init → reaped → ESRCH).
+        //
+        // 判据问的是「这个**组**里还有没有成员」，不是「那个 pid 还在不在」。
+        // pid 会被复用：同 crate 的 `schedule_reap_reaps_grandchild_when_we_are_subreaper`
+        // 也 spawn 一个 `sleep 60`，孙进程被回收后它的 pid 完全可能落到那个同名
+        // sleep 上，于是「整棵树都没了」被读成「还活着」。pgid 不会被复用 ——
+        // 组里没有成员时 killpg 返回 ESRCH，这才是「整棵树都没了」的直接证据。
+        // 判据是「孙进程不再运行」，两种情形都算：
+        //   ① 它已经消失（`/proc/<pid>` 读不到）；
+        //   ② 它成了僵尸等回收（`/proc/<pid>/stat` 的 state == 'Z'）。
+        // 不能只判 pid 存在性：容器里 PID 1 常常不是会回收孤儿的 init，被
+        // SIGKILL 打死的孙进程会一直挂着当僵尸，既占着 pid 也占着进程组 ——
+        // 于是「已经杀掉」被读成「还活着」。`process_not_running` 正是为这件事
+        // 写的（见它的文档：gone or zombie awaiting reap）。
+        //
+        // 也不能只靠 pid：pid 会被复用（同 crate 另一条测试同样 spawn `sleep 60`），
+        // 所以「组已经空了」同样算数 —— pgid 不会被复用。
+        let group_has_members = || {
+            nix::sys::signal::killpg(nix::unistd::Pid::from_raw(leader_pid), None).is_ok()
+        };
+        let grandchild_gone = || process_not_running(gc_pid as u32) || !group_has_members();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while alive(gc_pid) && std::time::Instant::now() < deadline {
+        while !grandchild_gone() && std::time::Instant::now() < deadline {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         assert!(
-            !alive(gc_pid),
+            grandchild_gone(),
             "killpg must reap the WHOLE group incl. the grandchild (tree-kill), not just the \
-             leader; grandchild pid {gc_pid} still alive after group kill"
+             leader; grandchild pid {gc_pid} is still running in group {leader_pid}"
         );
     }
 
