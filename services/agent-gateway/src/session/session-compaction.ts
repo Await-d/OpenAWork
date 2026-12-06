@@ -59,10 +59,10 @@ export const MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES = 3;
  * 这三类都是**活状态**，不在对话历史里，摘要抓不到 —— 尤其在 full_replace
  * 下只剩最后一个 user turn 及其后：
  * - 还在跑的后台任务（`session_terminals`）
- * - TODO 的 pending / in_progress 项
- * - 还在跑的子代理（**暂未接**，见下）
+ * - TODO 的 pending / in_progress 项（todo store）
+ * - 还在跑的子代理（`task-job` 进程内注册表）
  *
- * 两个在用数据源都是同步 SQLite 查询，不引入异步开销。
+ * 前两个是同步 SQLite 查询，子代理走进程内 Map —— 三者都不引入异步开销。
  *
  * 子代理状态来自 `task-job` 的进程内注册表（`listActive`）。注意它**不是**
  * `session_terminals`——那里只有 bash / tmux 等终端类型；子代理走的是
