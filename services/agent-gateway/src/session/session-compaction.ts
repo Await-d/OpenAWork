@@ -48,6 +48,7 @@ import {
 import { appendReminderBlock, buildCompactionReminder } from '../compaction/compaction-reminder.js';
 import { listSessionTerminals } from './session-terminal-registry.js';
 import { listSessionTodos } from '../tools/todo-tools.js';
+import { listActive as listActiveTaskJobs } from '../task/task-job.js';
 
 /** Maximum consecutive auto-compaction failures before circuit-breaker trips. */
 export const MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES = 3;
@@ -63,9 +64,12 @@ export const MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES = 3;
  *
  * 两个在用数据源都是同步 SQLite 查询，不引入异步开销。
  *
- * **subagent 段暂不接**：当前代码库没有子代理状态的查询接口 ——
- * `session_terminals` 只有 bash / tmux 等终端类型（无 `kind: 'subagent'`），
- * `parent_session_id` 只属于 handoff 团队会话。宁可整段省略，也不指向错误数据源。
+ * 子代理状态来自 `task-job` 的进程内注册表（`listActive`）。注意它**不是**
+ * `session_terminals`——那里只有 bash / tmux 等终端类型；子代理走的是
+ * child session + task job 这条路（`TaskJobInfo.recovery.kind === 'subagent'`）。
+ *
+ * 只取**本会话**发起的（`recovery.parentSessionId`），否则会把别的会话的子代理
+ * 也列进来 —— 那会让模型去 poll 一个不属于它的任务。
  */
 function buildSessionCompactionReminder(input: {
   readonly sessionId: string;
@@ -92,6 +96,17 @@ function buildSessionCompactionReminder(input: {
       status: todo.status,
       ...(todo.priority ? { priority: todo.priority } : {}),
     })),
+    subagents: listActiveTaskJobs()
+      // 只要本会话发起的子代理。
+      .filter((job) => job.recovery?.parentSessionId === input.sessionId)
+      .map((job) => ({
+        subagentId: job.id,
+        status: job.status,
+        ...(job.recovery?.agent ? { kind: job.recovery.agent } : {}),
+        ...(job.recovery?.description || job.title
+          ? { description: job.recovery?.description ?? job.title }
+          : {}),
+      })),
     // OpenAWork 的子代理通过后台任务工具 poll / cancel。
     subagentTools: { poll: 'background_output', cancel: 'background_cancel' },
   });
