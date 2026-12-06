@@ -15,6 +15,7 @@ import type { Message } from '@openAwork/opencode-llm';
 import {
   COMPACTION_SYSTEM_PROMPT,
   buildCompactionUserPrompt,
+  neutralizeCompactionControlTokens,
   stripAnalysisBlock,
 } from './compaction-prompt.js';
 import { microcompactMessages } from './microcompact.js';
@@ -426,6 +427,12 @@ export async function callCompactionLlm(input: CompactionLlmInput): Promise<Comp
             tools,
             thinking,
             preserveRequestPrefix: true,
+            // 前缀直通分支的 `messages` 是 native 形态，质量校验的分母仍用
+            // 「待压历史」的 unified 估算（与 map-reduce 分支同口径）。
+            compactedHistoryTokens: input.conversationMessages.reduce(
+              (sum, message) => sum + estimateUnifiedMessageTokens(message, 2_000),
+              0,
+            ),
           });
         } catch (error: unknown) {
           remainingMs();
@@ -499,12 +506,54 @@ async function callCompactionLlmOnce(
       ]
     : [...(compactedMessages?.messages ?? []), { role: 'user', content: userPrompt }];
   const messages = unifiedConversationToNativeMessages(conversation);
+  // 分母只算「真正送压的历史」：`conversation` 里除历史外只有压缩指令本身
+  // （几十 token，可忽略），system / 工具声明不在这里。
+  const compactedHistoryTokens = conversation.reduce(
+    (sum, message) => sum + estimateUnifiedMessageTokens(message, 2_000),
+    0,
+  );
 
   return generateCompactionSummary(input, budget, callBudget, {
     system: COMPACTION_SYSTEM_PROMPT,
     messages,
+    compactedHistoryTokens,
   });
 }
+
+/**
+ * 退化摘要检测（对齐 grok 的 `is_degenerate_summary`，但改用 token 比例而非字符数）。
+ *
+ * 为什么不用绝对字符数：grok 的 `MIN_SUMMARY_SEED_CHARS = 500` 针对的是「整会话
+ * full-replace」，压缩对象必然很长；OpenAWork 可能只压 6 条消息，绝对下限会误杀
+ * 正常摘要。改用「输出不足输入的 1%」这个相对判据，并对**短输入不设判据**
+ * —— 短对话的摘要本来就短，判它退化没有意义。
+ */
+const DEGENERATE_CHECK_MIN_INPUT_TOKENS = 1_000;
+const DEGENERATE_OUTPUT_RATIO = 0.01;
+const DEGENERATE_MIN_OUTPUT_TOKENS = 8;
+
+/**
+ * 压缩率下限（对齐 grok 的 `max_reduction_ratio = 0.8`）。
+ *
+ * 压完没变小 = 白付一次往返且没释放空间：模型返回一份与原文等长的「摘要」，
+ * 上下文窗口一点没松，下一轮还会再触发一次。
+ *
+ * **分母必须是「被压缩历史的 token」，不能用上游返回的 `inputTokens`。**
+ * 后者含 system prompt（团队指令栈 + 工具目录可达数十 K），于是
+ * `0.8 × inputTokens` 往往远大于「被压历史」本身 —— 例如 system 30K + 历史 50K
+ * 时上限是 64K，而历史只压了 10%（输出 45K）也照样通过，**校验形同虚设**。
+ */
+const MAX_SUMMARY_REDUCTION_RATIO = 0.8;
+
+/**
+ * 低于该输入量时**不做**压缩率校验。
+ *
+ * 小批量压不动是正常的：摘要正文有固定开销（section 标题、marker 行），
+ * 而 `floor(input × 0.8)` 在 input 很小时会退化成 0 —— 于是「1 token 输入、
+ * 1 token 输出」这种完全正常的响应会被判成 insufficient reduction。
+ * 1K 以下的历史压不压都无所谓，校验只在真正值得压的规模上生效。
+ */
+const MIN_REDUCTION_CHECK_INPUT_TOKENS = 1_000;
 
 async function generateCompactionSummary(
   input: CompactionLlmInput,
@@ -513,7 +562,14 @@ async function generateCompactionSummary(
   request: Pick<
     RunUpstreamGenerateInput,
     'system' | 'messages' | 'tools' | 'thinking' | 'preserveRequestPrefix'
-  >,
+  > & {
+    /**
+     * 本次真正送压的历史 token（不含 system / 工具声明）。
+     * 退化检测与压缩率检测的分母都用它 —— 用上游 `inputTokens` 会让分母
+     * 随 system 变大而膨胀，两个检测的方向都会失准。
+     */
+    readonly compactedHistoryTokens: number;
+  },
 ): Promise<CompactionLlmResult> {
   const timeoutMs = budget.remainingMs();
   const result = await Effect.runPromise(
@@ -560,10 +616,34 @@ async function generateCompactionSummary(
   // Strip the <analysis> drafting scratchpad — it improves summary quality
   // but has no informational value once the summary is written.
   // Also extracts content from <summary> tags if present.
-  const cleanedSummary = stripAnalysisBlock(summary);
+  const cleanedSummary = neutralizeCompactionControlTokens(stripAnalysisBlock(summary));
   if (!cleanedSummary) {
     throw new Error('Compaction LLM returned empty summary after analysis stripping');
   }
+
+  // 退化摘要：输出远小于输入，说明模型没真的总结（返回了「以上是对话摘要」这类废话）。
+  // 必须当失败：写进 marker 会把整段历史换成一句废话，且下一次压缩会以它为锚点继续退化。
+  const historyTokens = request.compactedHistoryTokens;
+  if (historyTokens >= DEGENERATE_CHECK_MIN_INPUT_TOKENS) {
+    const degenerateFloor = Math.max(
+      DEGENERATE_MIN_OUTPUT_TOKENS,
+      Math.floor(historyTokens * DEGENERATE_OUTPUT_RATIO),
+    );
+    if (result.outputTokens < degenerateFloor) {
+      throw new Error(
+        `Compaction LLM returned a degenerate summary (${result.outputTokens} tokens < ${degenerateFloor} floor for ${historyTokens} history tokens)`,
+      );
+    }
+  }
+
+  // 压缩率下限：压完没变小等于没释放空间。
+  const reductionLimit = Math.floor(historyTokens * MAX_SUMMARY_REDUCTION_RATIO);
+  if (historyTokens >= MIN_REDUCTION_CHECK_INPUT_TOKENS && result.outputTokens > reductionLimit) {
+    throw new Error(
+      `Compaction LLM returned insufficient reduction (${result.outputTokens} tokens > ${reductionLimit} = ${historyTokens} × ${MAX_SUMMARY_REDUCTION_RATIO})`,
+    );
+  }
+
   return {
     summary: cleanedSummary,
     inputTokens: result.inputTokens,

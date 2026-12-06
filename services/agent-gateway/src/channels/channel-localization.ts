@@ -441,6 +441,25 @@ export function buildNoChannelOwnerMessage(language: ChannelReplyLanguage): stri
       ]);
 }
 
+export function buildNoChannelSessionToCompressMessage(language: ChannelReplyLanguage): string {
+  return isEnglishChannelReplyLanguage(language)
+    ? buildMessagePanel('Context compression', [
+        {
+          heading: 'Result',
+          items: [
+            '- Status: `no session`',
+            '- Note: this conversation has no session yet, so there is nothing to compress.',
+          ],
+        },
+      ])
+    : buildMessagePanel('上下文压缩', [
+        {
+          heading: '结果',
+          items: ['- 状态：`无会话`', '- 说明：当前对话还没有对应会话，没有可压缩的内容。'],
+        },
+      ]);
+}
+
 export function buildTooFewMessagesToCompressMessage(language: ChannelReplyLanguage): string {
   return isEnglishChannelReplyLanguage(language)
     ? buildMessagePanel('Context compression', [

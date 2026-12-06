@@ -42,6 +42,7 @@ import { makeSessionEventId } from '../session/session-event.js';
 // the events emitted below into INSERT/UPDATE/DELETE on message_v2/part_v2.
 // Without this the unified SyncEvent write path would silently no-op.
 import './message-v2-projectors.js';
+import { COMPACTION_BOUNDARY_USER_TEXT } from '../compaction/compaction-marker.js';
 
 // ─── Corrupt-row-tolerant row mappers ───
 // Map DB rows to the read model while skipping any row whose `data` column is
@@ -773,7 +774,7 @@ export function toUIMessages(input: MessageWithParts[]): UIMessage[] {
           });
         }
         if (part.type === 'compaction') {
-          userMessage.parts.push({ type: 'text', text: 'What did we do so far?' });
+          userMessage.parts.push({ type: 'text', text: COMPACTION_BOUNDARY_USER_TEXT });
         }
         if (part.type === 'subtask') {
           userMessage.parts.push({

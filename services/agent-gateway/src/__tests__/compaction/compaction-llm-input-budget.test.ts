@@ -54,7 +54,7 @@ function bigMessage(index: number): UnifiedMessage {
 }
 
 function summaryFor(index: number) {
-  return { text: `summary-${index}`, inputTokens: 100, outputTokens: 20 };
+  return { text: `summary-${index}`, inputTokens: 100, outputTokens: 200 };
 }
 
 function forwardedMessages(call: number): string {
@@ -113,7 +113,7 @@ describe('compaction LLM input budget', () => {
     // 汇总结果取最后一批，token 用量按批次累加。
     expect(result.summary).toBe(`summary-${calls}`);
     expect(result.inputTokens).toBe(100 * calls);
-    expect(result.outputTokens).toBe(20 * calls);
+    expect(result.outputTokens).toBe(200 * calls);
   });
 
   it('keeps a single call for history that already fits the budget', async () => {

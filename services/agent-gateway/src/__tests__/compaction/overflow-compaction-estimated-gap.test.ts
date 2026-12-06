@@ -87,7 +87,7 @@ const route = {
   requestOverrides: {},
   supportsThinking: false,
 };
-const settings = { auto: true, prune: true, recentMessagesKept: 2 };
+const settings = { auto: true, strategy: 'tail_keep' as const, prune: true, recentMessagesKept: 2 };
 
 /** 每条 10K token 的文本消息，便于用估算值稳定超过窗口。 */
 const bigMessage = (id: string, role: Message['role']): Message => ({
@@ -208,11 +208,14 @@ describe('溢出恢复：解析不出数字时不得跳过本地兜底', () => {
     await orchestrateAutomaticCompaction(overflowInput());
 
     expect(mocks.reactiveCompactByTokenGap.mock.calls[0]?.[1]).toBe(30_000);
+    // 第 5 个参数是挡位：探底值必须按挡位分桶，否则会压过同模型其它会话的挡位。
+    // 本用例的 route 未设挡位，因此为 undefined。
     expect(mocks.recordDiscoveredContextWindow).toHaveBeenCalledWith(
       'u',
       'model',
       100_000,
       100_000,
+      undefined,
     );
   });
 

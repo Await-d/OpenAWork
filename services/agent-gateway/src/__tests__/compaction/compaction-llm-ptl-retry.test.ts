@@ -49,7 +49,7 @@ function succeed() {
   return Effect.succeed({
     text: 'complete summary',
     inputTokens: 100,
-    outputTokens: 20,
+    outputTokens: 200,
     finishReason: 'stop' as const,
   });
 }

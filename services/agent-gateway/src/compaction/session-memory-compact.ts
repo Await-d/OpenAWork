@@ -378,21 +378,31 @@ export async function trySessionMemoryCompaction(input: {
 
 /**
  * Build the compaction summary from session memory content.
- * Adds continuation instructions similar to Claude Code's
- * `getCompactUserSummaryMessage`.
+ *
+ * **只产出「来源 + 精度」元信息**，不再拼接续前言与续跑指令 —— 另外两件事各有
+ * 更正确的位置：
+ *
+ * - **接续语义**由 marker 投影的 `COMPACTION_BOUNDARY_USER_TEXT`
+ *   （"What did we do so far?"）表达，那是 user+assistant 对的 user 侧。
+ * - **续跑指令**由 `CONTEXT_RECOVERY_CONTINUATION_PROMPT` 以**尾部 user 消息**
+ *   注入：`orchestrator.ts` 的四条 overflow 降级路径都设它，session memory
+ *   成功时在 `smResult.success` 分支无条件返回，覆盖全部出口。
+ *
+ * 原先这两句都写在 assistant 正文里，造成两个真问题：
+ * 1. 续跑指令落在 **assistant 角色**上 —— 模型会读成「我之前说过这句话」，
+ *    而不是「现在要求我这么做」（角色错位）；
+ * 2. 同一条续跑指令与尾部 user 消息**重复**，白占 token 且可能互相干扰。
  */
 function buildSessionMemorySummary(
   sessionMemory: string,
   recentMessagesPreserved: boolean,
 ): string {
-  let summary = `This session is being continued from a previous conversation that ran out of context. The summary below was extracted from session memory.\n\n${sessionMemory}`;
+  let summary = `[source: session memory — extracted, not LLM-summarized]\n\n${sessionMemory}`;
 
   if (recentMessagesPreserved) {
-    summary += '\n\nRecent messages are preserved verbatim.';
+    // 这条是真正有信息量的元信息：告知模型后面还有逐字保留的消息。
+    summary += '\n\nRecent messages preserved verbatim.';
   }
-
-  summary +=
-    '\n\nContinue the conversation from where it left off without asking the user any further questions. Resume directly — do not acknowledge the summary, do not recap what was happening. Pick up the last task as if the break never happened.';
 
   return summary;
 }

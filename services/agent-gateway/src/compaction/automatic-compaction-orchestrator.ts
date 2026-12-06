@@ -29,6 +29,7 @@ import { reactiveCompactByTokenGap } from './reactive-compact.js';
 import { trySessionMemoryCompaction } from './session-memory-compact.js';
 import {
   hasReachedAutoCompactionThreshold,
+  normalizeCompactionUsage,
   parsePercentageOverride,
   resolveCompactionThreshold,
   type CompactionBufferSetting,
@@ -36,7 +37,11 @@ import {
   type CompactionTokenUsage,
 } from './compaction-parity-contract.js';
 import {
-  DEFAULT_AUTOMATIC_PRESERVE_RECENT_TOKENS,
+  readRoundGrowth,
+  resolveAdaptiveCompactionDecision,
+  resolveAdaptivePreserveTokens,
+} from './adaptive-compaction-signal.js';
+import {
   DEFAULT_AUTOMATIC_TAIL_TURNS,
   boundPreserveTokens,
   estimateMessageTokens,
@@ -83,7 +88,15 @@ const CONTEXT_RECOVERY_CONTINUATION_PROMPT = [
 type CompactionCause = NonNullable<StreamCompactionChunk['cause']>;
 type CompactionStrategy = NonNullable<StreamCompactionChunk['strategy']>;
 
-export type AutomaticRequestKind = 'conversation' | 'compaction' | 'session_memory';
+/**
+ * 这一轮请求的种类。
+ *
+ * 刻意**没有** `'compaction'`：压缩 LLM 调用走的是 `callCompactionLlm` 的独立
+ * `runUpstreamGenerate`，不经过 `runModelRound`，因此不存在「压缩请求再触发压缩」
+ * 这条路径 —— 保留该取值只会留下一个永远不成立的守卫。真正需要挡的是
+ * `session_memory`：它在 `trySessionMemoryCompaction` 内部会再次进入编排入口。
+ */
+export type AutomaticRequestKind = 'conversation' | 'session_memory';
 
 export interface AutoCompactionContext {
   readonly userId: string;
@@ -141,7 +154,7 @@ export type AutomaticCompactionRequest =
   | { readonly kind: 'overflow'; readonly input: OverflowCompactionInput };
 
 function isCompactionSubrequest(input: AutoCompactionContext): boolean {
-  return input.requestKind === 'compaction' || input.requestKind === 'session_memory';
+  return input.requestKind === 'session_memory';
 }
 
 function parseStoredJson<T>(value: string | undefined): T | undefined {
@@ -186,30 +199,83 @@ function resolveAutomaticThreshold(input: {
   });
 }
 
+/**
+ * 用户是否显式配置了任何阈值项。
+ *
+ * 三个来源任一存在即视为「用户已表达意图」：走原有的窗口派生阈值，行为零变化。
+ * 全都没有时才用自适应判定（见 `adaptive-compaction-signal.ts`）。
+ */
+function hasExplicitThresholdConfig(input: {
+  readonly autoCompactThresholdRatio?: number;
+  readonly autoCompactBuffer?: CompactionBufferSetting;
+}): boolean {
+  return (
+    input.autoCompactThresholdRatio !== undefined ||
+    input.autoCompactBuffer !== undefined ||
+    parsePercentageOverride(process.env['CLAUDE_AUTOCOMPACT_PCT_OVERRIDE']) !== undefined
+  );
+}
+
+/**
+ * 是否已达自动压缩触发点。
+ *
+ * **用户配置优先**：任一阈值项被显式配置 → 完全走原有的
+ * `hasReachedAutoCompactionThreshold`（已配置用户行为零变化）。
+ * 全部未配置 → 走自适应（增长趋势 / 信息密度 / 轮次），这是「未配置用户的默认值」。
+ */
 function shouldAutomaticallyCompact(input: {
   readonly usage: CompactionTokenUsage;
   readonly contextWindow: number;
   readonly modelMaxOutputTokens: number | undefined;
   readonly autoCompactThresholdRatio?: number;
   readonly autoCompactBuffer?: CompactionBufferSetting;
+  readonly sessionId: string;
+  readonly messageCount?: number;
 }): boolean {
-  return hasReachedAutoCompactionThreshold(input.usage, resolveAutomaticThreshold(input));
+  const threshold = resolveAutomaticThreshold(input);
+  if (hasExplicitThresholdConfig(input)) {
+    return hasReachedAutoCompactionThreshold(input.usage, threshold);
+  }
+
+  const normalized = normalizeCompactionUsage(input.usage);
+  return resolveAdaptiveCompactionDecision({
+    usedTokens: normalized.totalTokens,
+    contextWindow: threshold.contextWindow,
+    // 契约里 `effectiveContextWindow = contextWindow − summaryOutputTokens`，
+    // 差值就是必须留给回复的输出空间。
+    outputReserve: Math.max(0, threshold.contextWindow - threshold.effectiveContextWindow),
+    messageCount: input.messageCount,
+    growthTokens: readRoundGrowth(input.sessionId),
+  }).shouldCompact;
 }
 
+/**
+ * 解析自动压缩保留的近期 token 预算。
+ *
+ * **用户配置优先**：`route.autoCompactTargetRatio` 合法时按它算（既有语义不变）。
+ * 未配置时改用自适应：窗口比例 × 密度缩放，替代常量 `13_000`
+ * —— 那个常量让 1M 窗口只保留 1.3%、128K 窗口保留 10%，同一策略在两种窗口下
+ * 语义完全不同，且小窗口反而更慷慨。
+ */
 function resolveAutomaticPreserveRecentTokens(
   route: ModelRouteConfig,
   contextWindow: number,
+  adaptiveSignals?: { readonly messageCount?: number; readonly usedTokens?: number },
 ): number {
   const targetRatio = route.autoCompactTargetRatio;
   if (
-    targetRatio === undefined ||
-    !Number.isFinite(targetRatio) ||
-    targetRatio <= 0 ||
-    targetRatio >= 1
+    targetRatio !== undefined &&
+    Number.isFinite(targetRatio) &&
+    targetRatio > 0 &&
+    targetRatio < 1
   ) {
-    return DEFAULT_AUTOMATIC_PRESERVE_RECENT_TOKENS;
+    return boundPreserveTokens(Math.floor(contextWindow * targetRatio));
   }
-  return boundPreserveTokens(Math.floor(contextWindow * targetRatio));
+  return resolveAdaptivePreserveTokens({
+    contextWindow,
+    messageCount: adaptiveSignals?.messageCount ?? 1,
+    usedTokens: adaptiveSignals?.usedTokens ?? 0,
+  });
 }
 
 function publishStarted(
@@ -426,10 +492,18 @@ async function runProactive(input: ProactiveCompactionInput): Promise<ProactiveC
     messages,
     prune: input.compactionSettings.prune,
     recentMessagesKept: input.compactionSettings.recentMessagesKept,
-    preserveRecentTokens: resolveAutomaticPreserveRecentTokens(input.route, effectiveContextWindow),
+    preserveRecentTokens: resolveAutomaticPreserveRecentTokens(
+      input.route,
+      effectiveContextWindow,
+      {
+        messageCount: input.requestPrefix?.messageFingerprints.length,
+        usedTokens: input.lastRoundUsage.inputTokens,
+      },
+    ),
     requestPrefix: input.requestPrefix,
     route,
     sessionId: input.sessionId,
+    strategy: input.compactionSettings.strategy,
     trigger: 'automatic' as const,
     tailTurns: DEFAULT_AUTOMATIC_TAIL_TURNS,
     userId: input.userId,
@@ -462,6 +536,13 @@ async function runProactive(input: ProactiveCompactionInput): Promise<ProactiveC
       autoCompactThresholdRatio: input.route.autoCompactThresholdRatio,
       ...(input.compactionSettings.buffer !== undefined
         ? { autoCompactBuffer: input.compactionSettings.buffer }
+        : {}),
+      sessionId: input.sessionId,
+      // 零成本的消息条数：`requestPrefix` 的逐条指纹数组长度即当前窗口消息数。
+      // 刻意**不传** `turns`：`input.round` 是「本回合内的模型轮次」而非对话轮数，
+      // 而 proactive 恰好挂在 round 1 —— 用它当门槛会让首轮永远不压缩。
+      ...(input.requestPrefix
+        ? { messageCount: input.requestPrefix.messageFingerprints.length }
         : {}),
     }) &&
     isWithinCompactionLeadWindow(
@@ -539,6 +620,13 @@ async function runProactive(input: ProactiveCompactionInput): Promise<ProactiveC
       ...(input.compactionSettings.buffer !== undefined
         ? { autoCompactBuffer: input.compactionSettings.buffer }
         : {}),
+      sessionId: input.sessionId,
+      // 零成本的消息条数：`requestPrefix` 的逐条指纹数组长度即当前窗口消息数。
+      // 刻意**不传** `turns`：`input.round` 是「本回合内的模型轮次」而非对话轮数，
+      // 而 proactive 恰好挂在 round 1 —— 用它当门槛会让首轮永远不压缩。
+      ...(input.requestPrefix
+        ? { messageCount: input.requestPrefix.messageFingerprints.length }
+        : {}),
     })
   ) {
     return { triggered: false, metadataJson: input.metadataJson };
@@ -562,6 +650,10 @@ async function runProactive(input: ProactiveCompactionInput): Promise<ProactiveC
       preserveRecentTokens: resolveAutomaticPreserveRecentTokens(
         input.route,
         effectiveContextWindow,
+        {
+          messageCount: input.requestPrefix?.messageFingerprints.length ?? allMessages.length,
+          usedTokens: input.lastRoundUsage.inputTokens,
+        },
       ),
       round: input.round,
       route: input.route,
@@ -569,6 +661,7 @@ async function runProactive(input: ProactiveCompactionInput): Promise<ProactiveC
       signal: input.signal,
       trigger: 'automatic' as const,
       tailTurns: DEFAULT_AUTOMATIC_TAIL_TURNS,
+      strategy: input.compactionSettings.strategy,
       userId: input.userId,
     };
     const compactionResult = await executeSessionCompaction(executionInput);
@@ -664,6 +757,9 @@ async function runOverflow(input: OverflowCompactionInput): Promise<OverflowComp
         // 以有效窗口（含挡位）为参照：挡位抬高后，高于模型预设但低于挡位的
         // 真实上游限制同样需要缓存，否则每轮都会重复撞同一个错误。
         effectiveContextWindow,
+        // 探底值按挡位分桶：不带上它就会把本会话的实测限额写进「无挡位」桶，
+        // 进而压过同模型其它会话的显式挡位。
+        input.route.contextWindowOverride,
       );
     }
   }
@@ -982,6 +1078,10 @@ async function runOverflow(input: OverflowCompactionInput): Promise<OverflowComp
       preserveRecentTokens: resolveAutomaticPreserveRecentTokens(
         input.route,
         effectiveContextWindow,
+        {
+          messageCount: messagesForCompaction.length,
+          usedTokens: input.roundResult.usage?.inputTokens ?? 0,
+        },
       ),
       round: input.round,
       route: input.route,
@@ -989,6 +1089,7 @@ async function runOverflow(input: OverflowCompactionInput): Promise<OverflowComp
       signal: input.signal,
       trigger: 'automatic' as const,
       tailTurns: DEFAULT_AUTOMATIC_TAIL_TURNS,
+      strategy: input.compactionSettings.strategy,
       userId: input.userId,
     };
     const compactionResult = await executeSessionCompaction(executionInput);

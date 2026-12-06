@@ -292,6 +292,28 @@ function findReusableChannelSession(userId: string, sessionKey: string): Reusabl
   );
 }
 
+/**
+ * 只读查找渠道会话 id —— **绝不创建**。
+ *
+ * 只读命令（/compact、/usage 之类）必须用它，不能复用 upsertChannelSession：
+ * 后者在找不到可复用会话时会 INSERT INTO sessions，于是「用户点了一次压缩」就多出
+ * 一条空会话 —— 表现为「压缩另起了一个新会话」，且该空会话带着刚写入的 channel
+ * metadata 立刻出现在侧边栏。
+ *
+ * 命中口径与 upsertChannelSession 的 title 契约一致（buildChannelSessionKey 生成
+ * channel:{pluginId}:chat:{chatId}，天然按 chat 隔离，不会误命中普通会话）。
+ */
+export function findChannelSessionId(input: {
+  readonly sessionKey: string;
+  readonly userId: string;
+}): string | null {
+  const row = sqliteGet<{ id: string }>(
+    'SELECT id FROM sessions WHERE user_id = ? AND title = ? ORDER BY updated_at DESC LIMIT 1',
+    [input.userId, input.sessionKey],
+  );
+  return row?.id ?? null;
+}
+
 export function upsertChannelSession(input: {
   readonly actor?: ChannelSessionActorContext;
   readonly chatId: string;

@@ -18,6 +18,7 @@ import {
   COMPACTION_SETTINGS_KEY,
   readCompactionSettings,
 } from '../compaction/compaction-policy.js';
+import { recordRoundUsageFromUsage } from '../compaction/adaptive-compaction-signal.js';
 import { sqliteGet, sqliteRun } from '../infra/db.js';
 import {
   publishSessionStateChangedEvent,
@@ -2889,6 +2890,8 @@ export async function handleStreamRequest(input: {
         if (result.stopReason !== 'error') sessionRecoveryRetryCount = 0;
 
         if (result.usage) {
+          // 采样每轮用量增量（EWMA）：自适应触发点的唯一输入来源。
+          recordRoundUsageFromUsage(input.sessionId, result.usage);
           emitChunk(
             buildStreamUsageChunk({
               eventSequence,

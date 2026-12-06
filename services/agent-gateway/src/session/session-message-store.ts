@@ -4,6 +4,7 @@ import {
   readLastCompactionLlmSummary,
   readPersistedCompactionMemory,
   renderPersistedCompactionMemory,
+  type CompactionDroppedRef,
   type CompactionSummaryFields,
   type CompactionTrigger,
   type PersistedCompactionMemory,
@@ -15,6 +16,7 @@ import {
   stringifyToolResultOutput,
 } from '../tools/tool-result-contract.js';
 import {
+  buildCompactionBoundaryPair,
   isCompactionMarkerMessageWithOptions,
   readLatestCompactionMarkerWithOptions,
 } from '../compaction/compaction-marker.js';
@@ -452,10 +454,7 @@ export function buildPreparedUpstreamConversation(
   const hasMarkerInHistory = microcompactedHistory.some((msg) => isCompactionMarkerMessage(msg));
   const finalNormalizedMessages = [...normalizedMessages];
   if (compactSummaryInjected && !hasMarkerInHistory && compactionContext.summary) {
-    finalNormalizedMessages.unshift(
-      { role: 'user', content: 'What did we do so far?' },
-      { role: 'assistant', content: compactionContext.summary },
-    );
+    finalNormalizedMessages.unshift(...buildCompactionBoundaryPair(compactionContext.summary));
   }
   const report = buildPreparedUpstreamConversationReport({
     compactSummaryInjected,
@@ -654,15 +653,8 @@ export function buildNormalizedConversationFromHistory(
     if (isCompactionMarkerMessage(message)) {
       const markerRecord = readLatestCompactionMarker([message]);
       if (markerRecord && markerRecord.summary.trim().length > 0) {
-        // Inject as user+assistant pair in conversation flow
-        normalizedMessages.push({
-          role: 'user',
-          content: 'What did we do so far?',
-        });
-        normalizedMessages.push({
-          role: 'assistant',
-          content: markerRecord.summary,
-        });
+        // 唯一真相源：角色顺序与文本见 `buildCompactionBoundaryPair`。
+        normalizedMessages.push(...buildCompactionBoundaryPair(markerRecord.summary));
       }
       return;
     }
@@ -833,30 +825,34 @@ export function buildStructuredCompactionSummary(input: {
 
 export function buildCompactionSummaryFields(messages: Message[]): CompactionSummaryFields {
   const normalizedMessages = messages.filter((message) => !isContextArtifactMessage(message));
-  const latestUserRequest = collectCompactSummaryLines(
-    normalizedMessages
-      .filter((message) => message.role === 'user')
-      .slice(-1)
-      .map((message) => summarizeCompactMessage(message)),
-    1,
-  )[0];
+  const userCandidates = normalizedMessages
+    .filter((message) => message.role === 'user')
+    .map((message) => ({ id: message.id, text: summarizeCompactMessage(message) }));
+  const assistantCandidates = normalizedMessages
+    .filter((message) => message.role === 'assistant')
+    .map((message) => ({ id: message.id, text: summarizeCompactMessage(message) }));
+
+  const userGoals = collectCompactSummaryLines(userCandidates, 3);
+  const assistantProgress = collectCompactSummaryLines(assistantCandidates, 4);
+  const latestUserRequest = collectCompactSummaryLines(userCandidates.slice(-1), 1).lines[0];
+
+  // 被折叠项必须留下可回溯指针（`coveredUntilMessageId` 只给区间，无法定点取回）。
+  const droppedRefs: CompactionDroppedRef[] = [
+    ...(userGoals.droppedIds.length > 0
+      ? [{ field: 'userGoals' as const, messageIds: userGoals.droppedIds }]
+      : []),
+    ...(assistantProgress.droppedIds.length > 0
+      ? [{ field: 'assistantProgress' as const, messageIds: assistantProgress.droppedIds }]
+      : []),
+  ];
 
   return {
-    userGoals: collectCompactSummaryLines(
-      normalizedMessages
-        .filter((message) => message.role === 'user')
-        .map((message) => summarizeCompactMessage(message)),
-      3,
-    ),
-    assistantProgress: collectCompactSummaryLines(
-      normalizedMessages
-        .filter((message) => message.role === 'assistant')
-        .map((message) => summarizeCompactMessage(message)),
-      4,
-    ),
+    userGoals: userGoals.lines,
+    assistantProgress: assistantProgress.lines,
     toolActivity: collectToolActivitySummary(normalizedMessages),
     filesReferenced: collectModifiedFilesForSummary(normalizedMessages),
     ...(latestUserRequest ? { latestUserRequest } : {}),
+    ...(droppedRefs.length > 0 ? { droppedRefs } : {}),
   };
 }
 
@@ -989,21 +985,40 @@ function summarizeCompactMessage(message: Message): string {
   return normalizeCompactText(extractMessageText(message), 220);
 }
 
-function collectCompactSummaryLines(items: string[], limit: number): string[] {
+interface CompactLineCandidate {
+  readonly id: string;
+  readonly text: string;
+}
+
+/**
+ * 从最新往旧收集最多 `limit` 条去重摘要行，并**记录被折叠项的 messageId**。
+ *
+ * 原来的实现满额即 `break`，被丢弃的内容连指针都没有——`coveredUntilMessageId`
+ * 只给区间，无法定点取回。现在继续走完（O(n) 不变）把丢弃项记下来，
+ * 由 `renderPersistedCompactionMemory` 渲染成可回溯指针。
+ */
+function collectCompactSummaryLines(
+  items: readonly CompactLineCandidate[],
+  limit: number,
+): { lines: string[]; droppedIds: string[] } {
   const deduped = new Set<string>();
   const lines: string[] = [];
+  const droppedIds: string[] = [];
   for (let index = items.length - 1; index >= 0; index -= 1) {
-    const value = items[index]?.trim();
-    if (!value || deduped.has(value)) {
+    const candidate = items[index];
+    const value = candidate?.text.trim();
+    if (!candidate || !value || deduped.has(value)) {
       continue;
     }
     deduped.add(value);
-    lines.unshift(value);
-    if (lines.length >= limit) {
-      break;
+    if (lines.length < limit) {
+      lines.unshift(value);
+      continue;
     }
+    droppedIds.push(candidate.id);
   }
-  return lines;
+  // 从早到晚：与摘要正文的时序一致，读的人不用自己反转。
+  return { lines, droppedIds: droppedIds.reverse() };
 }
 
 function collectToolActivitySummary(messages: Message[]): string[] {

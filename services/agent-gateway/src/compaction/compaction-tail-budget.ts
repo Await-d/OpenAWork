@@ -211,6 +211,37 @@ export interface TailBudgetSelection {
  *
  * Mirrors opencode's `select` in `session/compaction.ts`.
  */
+/**
+ * full-replace 的边界选择（对齐 grok 的 `assemble_compacted_history` 形态）。
+ *
+ * **重要更正**：grok 的 full-replace 并不是「丢弃一切」。它的产出结构是
+ * `[SP, UP', AGENTS_MD?, UQ_last?, recent…, summary, reminder?]` ——
+ * system / 项目指令 / **最后一条真实用户提问** / 该提问之后的 recent 消息都保留，
+ * 只把「中间的历史」换成一份摘要。
+ *
+ * OpenAWork 的 marker 机制**已经能表达这个形态**（`filterCompactedMessages` 按
+ * `tailStartMessageId` 切分、投影成 user+assistant 对），所以 full-replace 与现行
+ * tail-keep 的唯一差别是**边界选择**：
+ *
+ *   - tail-keep：边界由 preserve 预算决定（13K~40K，可能保留多轮）
+ *   - full-replace：边界 = 最后一条真实 user 消息（只保留当前这一轮）
+ *
+ * 无 user 消息时返回 `{ boundary: 0 }`（不压）：那时没有「当前任务」可锚定，
+ * 全压只剩摘要，模型会丢失正在做什么。
+ */
+export function selectFullReplaceBoundary(messages: readonly Message[]): {
+  readonly boundary: number;
+  readonly lastUserMessageId: string | null;
+} {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+    if (message?.role === 'user') {
+      return { boundary: index, lastUserMessageId: message.id };
+    }
+  }
+  return { boundary: 0, lastUserMessageId: null };
+}
+
 export function selectTailByTokenBudget(input: {
   messages: Message[];
   preserveRecentTokens: number;

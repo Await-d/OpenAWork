@@ -28,6 +28,22 @@ export const compactionSettingsSchema = z.object({
   auto: z.boolean().default(true),
   prune: z.boolean().default(true),
   recentMessagesKept: z.number().int().min(0).default(6),
+  /**
+   * 压缩边界策略。
+   *
+   * - `tail_keep`：边界由 preserve 预算决定，保留最近若干轮（可能多轮）。
+   * - `full_replace`：边界 = **最后一条真实 user 消息**，只保留当前这一轮。
+   *   对齐 grok-build 的 `assemble_compacted_history` 形态
+   *   （system / 项目指令 / 当前提问 / 当前轮 recent 保留，中间历史换成摘要）。
+   *
+   * **默认 `full_replace`**：长任务里中间的工具调试历史对「继续做下去」的边际价值
+   * 很低，而它占掉的是窗口的大头。
+   *
+   * 配套硬约束：full_replace 下 **LLM 摘要失败即放弃整次压缩**，绝不回退到
+   * `buildStructuredCompactionSummary` —— 那份流水账只有 5 段且硬截断
+   * （userGoals 3 条 / assistantProgress 4 条），用它替换全部中间历史等于信息毁灭。
+   */
+  strategy: z.enum(['tail_keep', 'full_replace']).default('full_replace'),
   buffer: compactionBufferSchema.optional(),
   /**
    * @deprecated 使用 `buffer`。保留仅为兼容既有 `user_settings` 行——
@@ -43,6 +59,7 @@ export const DEFAULT_COMPACTION_SETTINGS: CompactionSettings = {
   auto: true,
   prune: true,
   recentMessagesKept: 6,
+  strategy: 'full_replace',
 };
 
 export function readCompactionSettings(value: unknown): CompactionSettings {

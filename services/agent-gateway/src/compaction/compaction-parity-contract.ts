@@ -4,23 +4,26 @@ const MAX_SUMMARY_OUTPUT_TOKENS = 20_000;
 /**
  * 自动压缩前预留的余量份额与绝对下限。
  *
- * 默认在「窗口 − max(30%, 16K)」处触发，即**窗口用量到 70% 就开始压缩**。
+ * 默认在「窗口 − max(15%, 16K)」处触发，即**窗口用量到 85% 才开始压缩**
+ * （对齐 grok 的 `DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT = 85`）。
  *
- * **为什么从 15% 收紧到 30%（D2「溢出高风险」决策）**：15% 让触发点落在 85%
- * 附近，而单条超大 tool_result（子代理摘要与定时任务产出均已不设长度上限，
- * 见 `DELEGATION_TOOLS` 与 `cron/delivery.ts`）是**在本轮就发出去**的——
- * proactive 判定发生在下一轮之前，等 85% 再压意味着很容易在下一轮直接撞上游
- * 413，然后才走 reactive 补救。70% 把预留从 15% 提到 30%，代价是压缩更频繁
- * （D1 已确认「宁可多一次往返，不牺牲质量」）。
+ * **这是一次有意的策略回调，代价已知。** 本仓曾按 D2「溢出高风险」决策把余量
+ * 从 15% 收紧到 30%（70% 触发），理由是：单条超大 tool_result（子代理摘要与定时
+ * 任务产出均不设长度上限，见 `DELEGATION_TOOLS` 与 `cron/delivery.ts`）是
+ * **在本轮就发出去**的，而 proactive 判定发生在下一轮之前 —— 等 85% 再压意味着
+ * 更容易在下一轮直接撞上游 413，然后才走 reactive 补救。
  *
- * **不要为了「与上游对齐」改回 0.15**：`RESERVE_SHARE = 0.15` 是 opencode 的
- * 默认值，本仓是按 D2 主动收紧的；改回等于放弃这条防护。
+ * 现在按产品要求回到 85%：收益是压缩次数显著减少、上下文可用区间更长；代价是
+ * 上述 413 风险回升。兜底仍在 —— 溢出路径有零 LLM 四级降级链（reactive 投影 →
+ * 工具截断 → session memory → last-resort），撞 413 不等于丢整轮对话。
+ *
+ * 若要重新收紧，把本常量改回 `0.3`（触发点回到 70%）。
  *
  * 与 `autoCompactThresholdRatio` 的关系不变：三者取 `min`，即 ratio 只能
  * **收紧**、不能突破本余量（`lets the reserve win over a high threshold ratio`
  * 这条不变量仍然成立）。
  */
-const COMPACTION_BUFFER_SHARE = 0.3;
+const COMPACTION_BUFFER_SHARE = 0.15;
 const COMPACTION_BUFFER_MIN_TOKENS = 16_000;
 
 /** 用户可配置的余量：百分比字符串（`"20%"`）或 token 数。 */
@@ -118,8 +121,13 @@ export function resolveCompactionBufferTokens(
   return tokens;
 }
 
-/** 默认余量：`max(窗口 × 30%, 16K)`；窗口不足 32K 时只按份额算。 */
-function defaultCompactionBufferTokens(contextWindow: number): number {
+/**
+ * 默认余量：`max(窗口 × 30%, 16K)`；窗口不足 32K 时只按份额算。
+ *
+ * 导出给 `adaptive-compaction-signal.ts` 复用：自适应缓冲**不得小于**这份既有余量，
+ * 否则等于放弃 D2「窗口 70% 触发」的防护。
+ */
+export function defaultCompactionBufferTokens(contextWindow: number): number {
   const share = Math.floor(contextWindow * COMPACTION_BUFFER_SHARE);
   const floor =
     contextWindow >= 2 * COMPACTION_BUFFER_MIN_TOKENS ? COMPACTION_BUFFER_MIN_TOKENS : 0;

@@ -44,11 +44,11 @@ describe('auto compaction parity contract baseline', () => {
     expect(contextWindow).toBe(272_000);
   });
 
-  it('lets the runtime-discovered limit tighten the override when the preset is missing', () => {
-    // Given
+  it('探底值按挡位分桶：无挡位上下文的探底值不压过显式挡位', () => {
+    // Given：一次「无挡位」上下文里的探底（preset 缺失）
     recordDiscoveredContextWindow('user-relay-2', 'relay-model', 100_000, undefined);
 
-    // When
+    // When：另一个设了 400K 挡位的上下文解析窗口
     const contextWindow = resolveEffectiveContextWindow(
       'user-relay-2',
       'relay-model',
@@ -56,8 +56,18 @@ describe('auto compaction parity contract baseline', () => {
       400_000,
     );
 
-    // Then
-    expect(contextWindow).toBe(100_000);
+    // Then：两个上下文互不污染 —— 挡位是用户显式声明的上限，不能被别的上下文的
+    // 探底值压过去（历史实现按 `userId:modelId` 共享，这里会拿到 100_000，进而让
+    // 「压缩过一次之后，别的对话莫名开始频繁触发压缩」）。
+    // 代价是「未知 preset + 显式挡位」要多付一轮溢出：那一轮溢出后
+    // `recordDiscoveredContextWindow` 会把 100K 记进**本挡位桶**，之后即正确。
+    expect(contextWindow).toBe(400_000);
+
+    // 同挡位下探底值照常生效（即自愈后的形态）
+    recordDiscoveredContextWindow('user-relay-2', 'relay-model', 100_000, undefined, 400_000);
+    expect(resolveEffectiveContextWindow('user-relay-2', 'relay-model', undefined, 400_000)).toBe(
+      100_000,
+    );
   });
 
   it('counts the normalized cache breakdown once when checking the threshold', () => {
@@ -82,7 +92,7 @@ describe('auto compaction parity contract baseline', () => {
 });
 
 describe('auto compaction reference threshold', () => {
-  it('让 V2 stream gate 在 89.6K 进入 overflow recovery，而 89,599 保持当前 round', () => {
+  it('让 V2 stream gate 在 108K 进入 overflow recovery，而 107,999 保持当前 round', () => {
     // Given
     const input = {
       modelContextWindow: 128_000,
@@ -90,17 +100,17 @@ describe('auto compaction reference threshold', () => {
     };
 
     // When
-    const belowThreshold = isCompactionThresholdReached({ inputTokens: 89_599 }, input);
-    const atThreshold = isCompactionThresholdReached({ inputTokens: 89_600 }, input);
+    const belowThreshold = isCompactionThresholdReached({ inputTokens: 107_999 }, input);
+    const atThreshold = isCompactionThresholdReached({ inputTokens: 108_000 }, input);
 
     // Then
     expect(belowThreshold).toBe(false);
     expect(atThreshold).toBe(true);
   });
 
-  it('V2 stream gate 不让 legacy reserved 设置改写 89.6K 阈值', () => {
+  it('V2 stream gate 不让 legacy reserved 设置改写 108K 阈值', () => {
     // Given
-    const usage = { inputTokens: 89_600 };
+    const usage = { inputTokens: 108_000 };
 
     // When
     const reached = isCompactionThresholdReached(usage, {
@@ -112,14 +122,14 @@ describe('auto compaction reference threshold', () => {
     expect(reached).toBe(true);
   });
 
-  it('triggers at exactly 70% for a 128K context', () => {
+  it('triggers at exactly 85% for a 128K context', () => {
     // Given
     const threshold = resolveCompactionThreshold({
       modelContextWindow: 128_000,
       modelMaxOutputTokens: 32_000,
     });
-    const belowThreshold = { inputTokens: 89_599 };
-    const atThreshold = { inputTokens: 89_600 };
+    const belowThreshold = { inputTokens: 107_999 };
+    const atThreshold = { inputTokens: 108_000 };
 
     // When
     const belowTriggers = hasReachedAutoCompactionThreshold(belowThreshold, threshold);
@@ -129,8 +139,8 @@ describe('auto compaction reference threshold', () => {
     expect(threshold).toEqual({
       contextWindow: 128_000,
       effectiveContextWindow: 108_000,
-      autoCompactThreshold: 89_600,
-      autoCompactBuffer: 38_400,
+      autoCompactThreshold: 108_000,
+      autoCompactBuffer: 20_000,
     });
     expect(belowTriggers).toBe(false);
     expect(atThresholdTriggers).toBe(true);
@@ -163,8 +173,8 @@ describe('auto compaction reference threshold', () => {
     expect(threshold).toEqual({
       contextWindow: 272_000,
       effectiveContextWindow: 252_000,
-      autoCompactThreshold: 190_400,
-      autoCompactBuffer: 81_600,
+      autoCompactThreshold: 231_200,
+      autoCompactBuffer: 40_800,
     });
   });
 
@@ -192,7 +202,7 @@ describe('auto compaction reference threshold', () => {
     const threshold = resolveCompactionThreshold(input);
 
     // Then
-    expect(threshold.autoCompactThreshold).toBe(89_600);
+    expect(threshold.autoCompactThreshold).toBe(108_000);
   });
 
   it('user contextWindowOverride replaces the model preset; runtime discovery can still tighten it', () => {
@@ -222,14 +232,14 @@ describe('auto compaction reference threshold', () => {
     expect(raised).toEqual({
       contextWindow: 200_000,
       effectiveContextWindow: 180_000,
-      autoCompactThreshold: 140_000,
-      autoCompactBuffer: 60_000,
+      autoCompactThreshold: 170_000,
+      autoCompactBuffer: 30_000,
     });
     expect(lowered).toEqual({
       contextWindow: 150_000,
       effectiveContextWindow: 130_000,
       autoCompactThreshold: 104_000,
-      autoCompactBuffer: 45_000,
+      autoCompactBuffer: 22_500,
     });
   });
 
@@ -250,27 +260,27 @@ describe('auto compaction reference threshold', () => {
     expect(threshold).toEqual({
       contextWindow: 128_000,
       effectiveContextWindow: 108_000,
-      autoCompactThreshold: 89_600,
-      autoCompactBuffer: 38_400,
+      autoCompactThreshold: 108_000,
+      autoCompactBuffer: 20_000,
     });
     expect(parsePositiveOverride('invalid')).toBeUndefined();
     expect(parsePercentageOverride('-10')).toBeUndefined();
   });
 
-  it('triggers at 70% of the window by default instead of waiting for the output reserve', () => {
+  it('triggers at 85% of the window by default instead of waiting for the output reserve', () => {
     // Given：200K 窗口 / 8K 输出预留。旧公式把「输出预留」当成触发余量，触发点落在
-    // 192K（96%）——现场表现就是「快爆满才压缩」。现按 D2 高风险决策预留窗口 30%，
-    // 触发点前移到 140K（70%）。
+    // 192K（96%）——现场表现就是「快爆满才压缩」。现按产品要求对齐 grok 预留窗口 15%，
+    // 触发点落在 170K（85%）。
     const threshold = resolveCompactionThreshold({
       modelContextWindow: 200_000,
       modelMaxOutputTokens: 8_000,
     });
 
     // Then
-    expect(threshold.autoCompactBuffer).toBe(60_000);
-    expect(threshold.autoCompactThreshold).toBe(140_000);
+    expect(threshold.autoCompactBuffer).toBe(30_000);
+    expect(threshold.autoCompactThreshold).toBe(170_000);
     expect(threshold.effectiveContextWindow).toBe(192_000);
-    expect(threshold.autoCompactThreshold / threshold.contextWindow).toBeCloseTo(0.7, 2);
+    expect(threshold.autoCompactThreshold / threshold.contextWindow).toBeCloseTo(0.85, 2);
   });
 
   it('lets the reserve win over a high threshold ratio instead of stacking both', () => {
@@ -282,9 +292,9 @@ describe('auto compaction reference threshold', () => {
       autoCompactThresholdRatio: 0.95,
     });
 
-    // reference = 200K − max(60K, 16K) = 140K；倍率阈值 = 192K × 0.95 = 182.4K。
-    expect(threshold.autoCompactBuffer).toBe(60_000);
-    expect(threshold.autoCompactThreshold).toBe(140_000);
+    // reference = 200K − max(30K, 16K) = 170K；倍率阈值 = 192K × 0.95 = 182.4K。
+    expect(threshold.autoCompactBuffer).toBe(30_000);
+    expect(threshold.autoCompactThreshold).toBe(170_000);
   });
 
   it('accepts a percentage buffer that overrides the default share', () => {
@@ -316,7 +326,7 @@ describe('auto compaction reference threshold', () => {
       modelMaxOutputTokens: 8_000,
       autoCompactBuffer: 200_000,
     });
-    expect(tooLarge.autoCompactBuffer).toBe(60_000);
+    expect(tooLarge.autoCompactBuffer).toBe(30_000);
 
     // 余量小于输出预留时抬到输出预留，否则提前压缩会把回复空间吃掉。
     const tooSmall = resolveCompactionThreshold({
@@ -337,13 +347,13 @@ describe('auto compaction reference threshold', () => {
     expect(atFloor.autoCompactBuffer).toBe(16_000);
     expect(atFloor.autoCompactThreshold).toBe(16_000);
 
-    // 24K 窗口低于 2×16K → 只按 30% 份额算（7200）。
+    // 24K 窗口低于 2×16K → 只按 15% 份额算（3600）。
     const belowFloor = resolveCompactionThreshold({
       modelContextWindow: 24_000,
       modelMaxOutputTokens: 1_000,
     });
-    expect(belowFloor.autoCompactBuffer).toBe(7_200);
-    expect(belowFloor.autoCompactThreshold).toBe(16_800);
+    expect(belowFloor.autoCompactBuffer).toBe(3_600);
+    expect(belowFloor.autoCompactThreshold).toBe(20_400);
   });
 
   it('rejects malformed or degenerate buffer settings', () => {

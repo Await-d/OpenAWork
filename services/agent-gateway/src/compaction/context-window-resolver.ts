@@ -290,16 +290,21 @@ function getEnvContextOverride(modelId: string): number | undefined {
  * error with `maxTokens < presetContextWindow`, we cache the lower value
  * so subsequent rounds use the correct limit for compaction decisions.
  *
- * Key: `${userId}:${modelId}` — shared across sessions for the same user+model
- * because the provider limit is model-specific, not session-specific.
+ * Key: `${userId}:${modelId}:${挡位}` —— 同模型**同挡位**才共享。
+ *
+ * 为什么必须把挡位并进键：`resolveCompactionThreshold` 让「探底值」优先于用户挡位，
+ * 而探底值来自一次上游溢出错。若只按 `userId:modelId` 缓存，会话 A（未设挡位）撞到
+ * 中转渠道的临时限额后，同用户同模型的会话 B（显式设了挡位）会被这个探底值压过去 ——
+ * 表现为「压缩过一次之后，别的对话莫名开始频繁触发压缩 / 报溢出」。
+ * 加上挡位后：探底收益保留（同挡位仍共享），不同挡位互不污染。
  */
 const effectiveContextWindowCache = new Map<string, { maxTokens: number; discoveredAt: number }>();
 
 /** Cache entries expire after 1 hour to allow re-discovery if limits change. */
 const CACHE_TTL_MS = 60 * 60 * 1000;
 
-function cacheKey(userId: string, modelId: string): string {
-  return `${userId}:${modelId}`;
+function cacheKey(userId: string, modelId: string, contextWindowOverride?: number): string {
+  return `${userId}:${modelId}:${contextWindowOverride ?? 'none'}`;
 }
 
 /**
@@ -343,12 +348,13 @@ export function recordDiscoveredContextWindow(
   modelId: string,
   discoveredMaxTokens: number,
   presetContextWindow: number | undefined,
+  contextWindowOverride?: number,
 ): void {
   if (discoveredMaxTokens <= 0) return;
   // Only cache if the discovered limit is meaningfully lower than the preset
   if (presetContextWindow && discoveredMaxTokens >= presetContextWindow) return;
 
-  const key = cacheKey(userId, modelId);
+  const key = cacheKey(userId, modelId, contextWindowOverride);
   effectiveContextWindowCache.set(key, {
     maxTokens: discoveredMaxTokens,
     discoveredAt: Date.now(),
@@ -387,7 +393,7 @@ export function resolveEffectiveContextWindow(
   presetContextWindow: number | undefined,
   contextWindowOverride?: number,
 ): number {
-  const key = cacheKey(userId, modelId);
+  const key = cacheKey(userId, modelId, contextWindowOverride);
   const cached = effectiveContextWindowCache.get(key);
   let discoveredContextWindow: number | undefined;
   if (cached) {
@@ -419,8 +425,14 @@ export function hasDiscoveredLowerContextWindow(
   userId: string,
   modelId: string,
   presetContextWindow: number | undefined,
+  contextWindowOverride?: number,
 ): boolean {
-  const effective = resolveEffectiveContextWindow(userId, modelId, presetContextWindow);
+  const effective = resolveEffectiveContextWindow(
+    userId,
+    modelId,
+    presetContextWindow,
+    contextWindowOverride,
+  );
   return presetContextWindow !== undefined && effective < presetContextWindow;
 }
 
@@ -429,7 +441,12 @@ export function hasDiscoveredLowerContextWindow(
  * Useful when the user changes provider configuration.
  */
 export function clearDiscoveredContextWindow(userId: string, modelId: string): void {
-  effectiveContextWindowCache.delete(cacheKey(userId, modelId));
+  // 挡位是多维键的一部分：改配置时必须把所有挡位桶一起清掉，否则用户把挡位改回
+  // 原值后，旧桶里的探底值会立刻复活（他刚改完配置，行为却回到改之前）。
+  const prefix = `${userId}:${modelId}:`;
+  for (const key of [...effectiveContextWindowCache.keys()]) {
+    if (key.startsWith(prefix)) effectiveContextWindowCache.delete(key);
+  }
 }
 
 /** Clear all cached entries (e.g. on server restart). */
@@ -446,8 +463,9 @@ export function __seedEffectiveContextWindowForTest(
   modelId: string,
   discoveredMaxTokens: number,
   discoveredAtMs: number,
+  contextWindowOverride?: number,
 ): void {
-  effectiveContextWindowCache.set(cacheKey(userId, modelId), {
+  effectiveContextWindowCache.set(cacheKey(userId, modelId, contextWindowOverride), {
     maxTokens: discoveredMaxTokens,
     discoveredAt: discoveredAtMs,
   });

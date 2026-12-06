@@ -107,7 +107,12 @@ function overflowInput(upstreamError: unknown) {
       clientRequestId: 'c',
       runId: 'r',
       route,
-      compactionSettings: { auto: true, prune: true, recentMessagesKept: 2 },
+      compactionSettings: {
+        auto: true,
+        strategy: 'tail_keep' as const,
+        prune: true,
+        recentMessagesKept: 2,
+      },
       signal: new AbortController().signal,
       round: 1,
       requestKind: 'conversation' as const,

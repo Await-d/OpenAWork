@@ -161,3 +161,40 @@ export function buildCompactionMarkerContent(
     content: [{ type: 'text', text: built.text }],
   };
 }
+
+/**
+ * compaction 边界的合成 user 文本 —— **唯一真相源**。
+ *
+ * 这条文本表示「更早的对话已在上方被摘要」，是上下文边界标记，**不是用户指令**。
+ * 历史上它在 5 处独立硬编码（`session-message-store.ts` 两处、
+ * `message-to-model-messages.ts` 两处、`message-store-v2.ts` 一处）：改文案、改角色
+ * 或改格式时漏一处就是口径漂移，而漂移会随「合成 user 被下一次压缩当成用户目标」
+ * 跨轮累积。
+ *
+ * 不变量（由 `__tests__/compaction/compaction-boundary-single-source.test.ts` 守护）：
+ * 该字面量只允许出现在本文件。
+ */
+export const COMPACTION_BOUNDARY_USER_TEXT = 'What did we do so far?';
+
+/**
+ * 把 marker 摘要投影成上游要求的 user+assistant 对。
+ *
+ * 三处「投影」调用点必须共用本函数，以保证角色顺序、文本与数量完全一致：
+ * - `session/session-message-store.ts` 的 `buildNormalizedConversationFromHistory`
+ * - `session/session-message-store.ts` 的 fallback 头部注入（无 marker 时）
+ * - `message/message-to-model-messages.ts` 的 `toModelMessages`
+ *
+ * 其余两处（`toModelMessages` 的 segments 拼接、`message-store-v2.ts` 的 part 降级）
+ * 只引用 {@link COMPACTION_BOUNDARY_USER_TEXT}，不产出消息对。
+ */
+export function buildCompactionBoundaryPair(
+  summary: string,
+): readonly [
+  { readonly role: 'user'; readonly content: string },
+  { readonly role: 'assistant'; readonly content: string },
+] {
+  return [
+    { role: 'user', content: COMPACTION_BOUNDARY_USER_TEXT },
+    { role: 'assistant', content: summary },
+  ];
+}

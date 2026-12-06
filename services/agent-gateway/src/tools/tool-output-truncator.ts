@@ -160,6 +160,19 @@ function getToolStorageMaxChars(toolName: string): number {
  *
  * This prevents a single tool output from consuming too large a fraction of
  * the available context when the actual limit is lower than expected.
+ *
+ * @deprecated **不要接线。** 参考基准是 1M 窗口，导致几乎所有真实模型都被大幅
+ * 缩放：200K 模型的工具输出上限会从 50 KiB 掉到 10 KiB（见上方示例），400K 掉到
+ * 20 KiB —— 5 倍量级的模型视图收缩，模型会看不到本该看到的输出。收益（少占上下文）
+ * 已被静态 50 KiB 上限 + 请求级图片预算覆盖。
+ *
+ * 现状：本函数与它的两个调用方（`truncateToolOutputDynamic` /
+ * `truncateToolOutputDynamicUniversal`）**全仓零生产调用方**，生产走静态
+ * `truncateToolOutput`。保留实现仅为历史参考，由
+ * `__tests__/tools/tool-output-truncator-single-path.test.ts` 守住「不得误接」。
+ *
+ * 若确实要为小窗口会话缩短工具输出，正确做法是按**本会话有效窗口**线性缩放
+ * （例如 `min(50 KiB, effectiveWindow × 5%)`），而不是以 1M 为分母。
  */
 function getToolMaxBytesDynamic(
   toolName: string,
@@ -297,6 +310,9 @@ export function truncateToolOutputUniversal(toolName: string, output: unknown): 
  * a single output from consuming too much of the available context.
  *
  * Mirrors oh-my-opencode's `dynamicTruncate` pattern.
+ *
+ * @deprecated 见 `getToolMaxBytesDynamic` 的说明：全仓零生产调用方，且接线会让
+ * 200K 模型的工具输出上限从 50 KiB 掉到 10 KiB。不要接线。
  */
 export function truncateToolOutputDynamic(
   toolName: string,
@@ -318,6 +334,8 @@ export function truncateToolOutputDynamic(
 /**
  * Dynamic truncation for both string and object types in the model view.
  * Persisted output remains untouched; `buildToolResultContent` owns spill and storage limits.
+ *
+ * @deprecated 同 `truncateToolOutputDynamic`：零生产调用方，不要接线。
  */
 export function truncateToolOutputDynamicUniversal(
   toolName: string,

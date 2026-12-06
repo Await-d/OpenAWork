@@ -87,6 +87,7 @@ import {
   COMPACTION_SETTINGS_KEY,
   readCompactionSettings,
 } from '../compaction/compaction-policy.js';
+import { recordRoundUsageFromUsage } from '../compaction/adaptive-compaction-signal.js';
 import {
   triggerOverflowCompaction,
   triggerProactiveCompaction,
@@ -886,6 +887,8 @@ async function continueFromApprovedToolResult(input: {
         previousRoundUsedTools = result.stopReason === 'tool_use';
 
         if (result.usage) {
+          // 采样每轮用量增量（EWMA）：自适应触发点的唯一输入来源。
+          recordRoundUsageFromUsage(input.sessionId, result.usage);
           writeChunk(
             buildStreamUsageChunk({
               eventSequence,

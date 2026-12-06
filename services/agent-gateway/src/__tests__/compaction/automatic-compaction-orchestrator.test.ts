@@ -117,7 +117,7 @@ const route = {
   requestOverrides: {},
   supportsThinking: false,
 };
-const settings = { auto: true, prune: true, recentMessagesKept: 2 };
+const settings = { auto: true, strategy: 'tail_keep' as const, prune: true, recentMessagesKept: 2 };
 const message = (id: string, role: Message['role']): Message => ({
   id,
   role,
@@ -215,7 +215,7 @@ describe('provider 无关自动压缩统一编排', () => {
       kind: 'proactive',
       input: {
         ...context(),
-        requestKind: 'compaction',
+        requestKind: 'session_memory',
         round: 1,
         lastRoundUsage: { inputTokens: 60_000 },
       },
@@ -368,10 +368,10 @@ describe('provider 无关自动压缩统一编排', () => {
     expect(compactionPhases).toEqual(['started', 'completed']);
   });
 
-  it('压缩子请求被统一入口拒绝重入，辅助模型失败返回 failed 并保留结构化回退', async () => {
+  it('压缩子请求（session_memory）被统一入口拒绝重入，辅助模型失败返回 failed 并保留结构化回退', async () => {
     const input = {
       ...context(),
-      requestKind: 'compaction' as const,
+      requestKind: 'session_memory' as const,
       round: 1,
       lastRoundUsage: { inputTokens: 100_000 },
     };

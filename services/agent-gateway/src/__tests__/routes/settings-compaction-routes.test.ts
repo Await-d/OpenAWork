@@ -58,7 +58,7 @@ describe('会话压缩设置路由', () => {
     const response = await app.inject({ url: '/settings/compaction', headers: authHeaders() });
     expect(response.statusCode).toBe(200);
     expect(response.json()).toEqual({
-      settings: { auto: true, prune: true, recentMessagesKept: 6 },
+      settings: { auto: true, strategy: 'full_replace', prune: true, recentMessagesKept: 6 },
     });
   });
 
@@ -71,13 +71,21 @@ describe('会话压缩设置路由', () => {
     });
     expect(response.statusCode).toBe(200);
     expect(response.json()).toEqual({
-      settings: { auto: false, prune: false, recentMessagesKept: 4, buffer: '20%' },
+      settings: {
+        auto: false,
+        strategy: 'full_replace',
+        prune: false,
+        recentMessagesKept: 4,
+        buffer: '20%',
+      },
     });
     expect(
       (
         await app.inject({ url: '/settings/compaction', headers: authHeaders('other-user') })
       ).json(),
-    ).toEqual({ settings: { auto: true, prune: true, recentMessagesKept: 6 } });
+    ).toEqual({
+      settings: { auto: true, strategy: 'full_replace', prune: true, recentMessagesKept: 6 },
+    });
   });
 
   it.each([
@@ -107,7 +115,14 @@ describe('会话压缩设置路由', () => {
     const response = await app.inject({ url: '/settings/compaction', headers: authHeaders() });
     expect(response.statusCode).toBe(200);
     expect(response.json()).toEqual({
-      settings: { auto: true, prune: true, recentMessagesKept: 6, reserved: 24000, buffer: 24000 },
+      settings: {
+        auto: true,
+        strategy: 'full_replace',
+        prune: true,
+        recentMessagesKept: 6,
+        reserved: 24000,
+        buffer: 24000,
+      },
     });
   });
 });

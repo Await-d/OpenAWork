@@ -90,7 +90,12 @@ describe('任务4 runtime requestKind seam', () => {
 
       const compacted = await triggerOverflowCompaction({
         clientRequestId: 'task4-reload-request',
-        compactionSettings: { auto: true, prune: true, recentMessagesKept: 2 },
+        compactionSettings: {
+          auto: true,
+          strategy: 'tail_keep' as const,
+          prune: true,
+          recentMessagesKept: 2,
+        },
         metadataJson: '{}',
         route: ROUTE,
         round: 1,
@@ -181,53 +186,60 @@ describe('任务4 runtime requestKind seam', () => {
     }
   });
 
-  it.each(['compaction', 'session_memory'] as const)(
-    '真实 runModelRound 在 %s 子请求被拒绝后只继续一次正常上游调用',
-    async (requestKind) => {
-      let preflightCalls = 0;
-      await runModelRound({
+  // `'compaction'` 这一档已删除：压缩 LLM 调用走 `callCompactionLlm` 的独立
+  // `runUpstreamGenerate`，不经过 `runModelRound`，不存在「压缩再触发压缩」的路径。
+  // 仍然需要挡住的是 `session_memory`（它在 `trySessionMemoryCompaction` 内部会
+  // 再次进入编排入口）。
+  it('真实 runModelRound 在 session_memory 子请求被拒绝后只继续一次正常上游调用', async () => {
+    const requestKind = 'session_memory' as const;
+    let preflightCalls = 0;
+    await runModelRound({
+      clientRequestId: 'task4-runtime-request',
+      enabledTools: [],
+      eventSequence: { value: 0 },
+      requestData: streamRequestSchema.parse({
+        message: '继续执行当前任务',
         clientRequestId: 'task4-runtime-request',
-        enabledTools: [],
-        eventSequence: { value: 0 },
-        requestData: streamRequestSchema.parse({
-          message: '继续执行当前任务',
+        model: ROUTE.model,
+      }),
+      round: 1,
+      route: ROUTE,
+      runId: 'task4-runtime-run',
+      signal: new AbortController().signal,
+      sessionContext: { metadataJson: '{}' },
+      sessionId: SESSION_ID,
+      transport: 'SSE',
+      userId: USER_ID,
+      wl: new WorkflowLogger(),
+      ctx: createRequestContext('POST', '/stream', {}, '127.0.0.1'),
+      workspaceCtx: null,
+      beforeUpstreamCall: async () => {
+        preflightCalls += 1;
+        const result = await triggerProactiveCompaction({
           clientRequestId: 'task4-runtime-request',
-          model: ROUTE.model,
-        }),
-        round: 1,
-        route: ROUTE,
-        runId: 'task4-runtime-run',
-        signal: new AbortController().signal,
-        sessionContext: { metadataJson: '{}' },
-        sessionId: SESSION_ID,
-        transport: 'SSE',
-        userId: USER_ID,
-        wl: new WorkflowLogger(),
-        ctx: createRequestContext('POST', '/stream', {}, '127.0.0.1'),
-        workspaceCtx: null,
-        beforeUpstreamCall: async () => {
-          preflightCalls += 1;
-          const result = await triggerProactiveCompaction({
-            clientRequestId: 'task4-runtime-request',
-            compactionSettings: { auto: true, prune: true, recentMessagesKept: 2 },
-            lastRoundUsage: { inputTokens: 99_000 },
-            metadataJson: '{}',
-            requestKind,
-            route: ROUTE,
-            round: 1,
-            runId: 'task4-runtime-run',
-            sessionId: SESSION_ID,
-            signal: new AbortController().signal,
-            userId: USER_ID,
-          });
-          return result.triggered;
-        },
-        writeChunk: () => undefined,
-      });
+          compactionSettings: {
+            auto: true,
+            strategy: 'tail_keep' as const,
+            prune: true,
+            recentMessagesKept: 2,
+          },
+          lastRoundUsage: { inputTokens: 99_000 },
+          metadataJson: '{}',
+          requestKind,
+          route: ROUTE,
+          round: 1,
+          runId: 'task4-runtime-run',
+          sessionId: SESSION_ID,
+          signal: new AbortController().signal,
+          userId: USER_ID,
+        });
+        return result.triggered;
+      },
+      writeChunk: () => undefined,
+    });
 
-      expect(preflightCalls).toBe(1);
-      expect(calls.executeSessionCompaction).not.toHaveBeenCalled();
-      expect(calls.upstream).toBe(1);
-    },
-  );
+    expect(preflightCalls).toBe(1);
+    expect(calls.executeSessionCompaction).not.toHaveBeenCalled();
+    expect(calls.upstream).toBe(1);
+  });
 });

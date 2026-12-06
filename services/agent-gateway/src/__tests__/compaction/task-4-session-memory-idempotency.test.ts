@@ -26,6 +26,7 @@ const ROUTE: ModelRouteConfig = {
 
 const SETTINGS: CompactionSettings = {
   auto: true,
+  strategy: 'tail_keep',
   prune: true,
   recentMessagesKept: 2,
 };

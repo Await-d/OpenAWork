@@ -10,6 +10,7 @@ import { executeSessionCompaction } from '../session/session-compaction.js';
 import { acquireCompactionSessionBusy } from '../session/compaction-session-busy.js';
 import {
   buildAlreadyCompactMessage,
+  buildNoChannelSessionToCompressMessage,
   buildContextCompressedMessage,
   buildNoChannelOwnerMessage,
   buildNoTokenUsageDataMessage,
@@ -19,7 +20,11 @@ import {
   buildUsageStatisticsMessage,
 } from './channel-localization.js';
 import { normalizeChannelReplyLanguage } from './channel-reply-language.js';
-import { buildChannelSessionKey, upsertChannelSession } from './channel-session-store.js';
+import {
+  buildChannelSessionKey,
+  findChannelSessionId,
+  upsertChannelSession,
+} from './channel-session-store.js';
 import { deleteSessionMessageSearchDocumentsForSession } from '../session/session-search-store.js';
 import type { ChannelInstance, ChannelReplyLanguage } from './types.js';
 
@@ -183,12 +188,16 @@ export async function compactChannelConversation(
   }
 
   const userId = input.channel.ownerUserId;
-  const sessionId = upsertChannelSession({
-    chatId: input.chatId,
-    channel: input.channel,
+  // 压缩是**主会话内**的操作：这里只读查找既有会话，绝不 upsert。
+  // 历史实现调用 `upsertChannelSession`，没有会话时会 INSERT 一条新 sessions 行，
+  // 表现为「点一次压缩就多出一个会话」——正是「压缩另起会话」的机制级成因。
+  const sessionId = findChannelSessionId({
     sessionKey: buildChannelSessionKey(input.channel.id, input.chatId),
     userId,
   });
+  if (!sessionId) {
+    return { content: buildNoChannelSessionToCompressMessage(language) };
+  }
   const messages = listSessionMessagesV2({ sessionId, userId });
   if (messages.length < 6) {
     return { content: buildTooFewMessagesToCompressMessage(language) };
@@ -222,6 +231,7 @@ export async function compactChannelConversation(
       sessionId,
       // 网关关闭 / 用户从 Web 端点「停止」时能中断压缩，不留半成品标记。
       signal: busy.signal,
+      strategy: compactionSettings.strategy,
       trigger: 'manual',
       userId,
     });

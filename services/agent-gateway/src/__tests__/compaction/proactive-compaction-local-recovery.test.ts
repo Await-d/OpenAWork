@@ -92,7 +92,7 @@ const route = {
   requestOverrides: {},
   supportsThinking: false,
 };
-const settings = { auto: true, prune: true, recentMessagesKept: 2 };
+const settings = { auto: true, strategy: 'tail_keep' as const, prune: true, recentMessagesKept: 2 };
 
 const bigMessage = (id: string, role: Message['role']): Message => ({
   id,

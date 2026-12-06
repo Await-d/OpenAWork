@@ -150,7 +150,7 @@ describe('callCompactionLlm — upstreamProtocol forwarding', () => {
       Effect.succeed({
         text: 'summary text',
         inputTokens: 100,
-        outputTokens: 20,
+        outputTokens: 200,
         finishReason: 'stop',
       }),
     );
@@ -197,7 +197,10 @@ describe('callCompactionLlm — upstreamProtocol forwarding', () => {
       Effect.succeed({
         text: 'summary',
         inputTokens: 0,
-        outputTokens: 0,
+        // 质量校验的分母是「被压历史 token」，这条用例的历史有数千 token，
+        // 输出必须是合理量级，否则会先被退化检测拦下、验不到本用例真正关心的
+        // 「大工具结果先被压缩再发送」。
+        outputTokens: 200,
         finishReason: 'stop',
       }),
     );

@@ -21,7 +21,11 @@ import type {
   CompactionPart,
   FilePart,
 } from './message-v2-schema.js';
-import { parseCompactionMarkerText } from '../compaction/compaction-marker.js';
+import {
+  COMPACTION_BOUNDARY_USER_TEXT,
+  buildCompactionBoundaryPair,
+  parseCompactionMarkerText,
+} from '../compaction/compaction-marker.js';
 import { buildMicrocompactedToolOutputReference } from './tool-output-reference.js';
 import { projectToolOutput } from './tool-output-model-view.js';
 import { DEFAULT_TOOL_CONTEXT_POLICY } from '../compaction/tool-context-policy.js';
@@ -549,14 +553,7 @@ export function toModelMessages(
       const legacyMarker = readLegacyCompactionMarker(msg);
       if (legacyMarker) {
         if (legacyMarker.summary.trim().length > 0) {
-          result.push({
-            role: 'user',
-            content: 'What did we do so far?',
-          });
-          result.push({
-            role: 'assistant',
-            content: legacyMarker.summary,
-          });
+          result.push(...buildCompactionBoundaryPair(legacyMarker.summary));
         }
         continue;
       }
@@ -840,7 +837,7 @@ function buildUserInput(parts: MessagePart[]): {
         ...(p.mime ? { mimeType: p.mime } : {}),
       });
     } else if (p.type === 'compaction') {
-      segments.push('What did we do so far?');
+      segments.push(COMPACTION_BOUNDARY_USER_TEXT);
     } else if (p.type === 'subtask') {
       segments.push('The following tool was executed by the user');
     }

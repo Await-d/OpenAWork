@@ -38,6 +38,27 @@ export function stripAnalysisBlock(text: string): string {
   return result.trim();
 }
 
+/**
+ * 中和摘要正文里回显的压缩控制标签（对齐 grok 的 `neutralize_compaction_control_tokens`）。
+ *
+ * 为什么必须做：清理后的正文会被**原样写进 marker**，并在下一轮作为
+ * `previous-summary` 锚点再次送进压缩 prompt。若模型在正文里回显了
+ * `</summary>` / `<analysis>` 这类标签，下一轮 `stripAnalysisBlock` 会把它们
+ * 当成**活的**分段标记解析 —— 正文会被切错段或整段吞掉。
+ *
+ * 零宽空格（U+200B）对人是不可见的、对解析器能断开标签词法。
+ * **闭合标签先替换**：反过来的话，先插入的哨兵会被后一次替换再次命中。
+ */
+export function neutralizeCompactionControlTokens(text: string): string {
+  return text
+    .replaceAll('</summary>', '<​/summary>')
+    .replaceAll('<summary>', '<​summary>')
+    .replaceAll('</analysis>', '<​/analysis>')
+    .replaceAll('<analysis>', '<​analysis>')
+    .replaceAll('</summary_request>', '<​/summary_request>')
+    .replaceAll('<summary_request>', '<​summary_request>');
+}
+
 // ─── System Prompt ───────────────────────────────────────────────────────────
 
 export const COMPACTION_SYSTEM_PROMPT = `你是一个针对编程会话的上下文压缩助手。

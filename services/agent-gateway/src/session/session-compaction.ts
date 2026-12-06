@@ -40,13 +40,62 @@ import { appendCompactionMarkerMessageV2 as appendCompactionMarkerMessage } from
 import { extractToolResultContentsFromMessage } from '../tools/tool-result-contract.js';
 import { hasPendingSessionInteraction } from './session-runtime-state.js';
 import {
+  selectFullReplaceBoundary,
   selectTailByTokenBudget,
   boundPreserveTokens,
   MIN_PRESERVE_RECENT_TOKENS,
 } from '../compaction/compaction-tail-budget.js';
+import { appendReminderBlock, buildCompactionReminder } from '../compaction/compaction-reminder.js';
+import { listSessionTerminals } from './session-terminal-registry.js';
+import { listSessionTodos } from '../tools/todo-tools.js';
 
 /** Maximum consecutive auto-compaction failures before circuit-breaker trips. */
 export const MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES = 3;
+
+/**
+ * 收集压缩产物的「运行时状态提醒」（对齐 grok 的 `reminder.rs`）。
+ *
+ * 这三类都是**活状态**，不在对话历史里，摘要抓不到 —— 尤其在 full_replace
+ * 下只剩最后一个 user turn 及其后：
+ * - 还在跑的后台任务（`session_terminals`）
+ * - TODO 的 pending / in_progress 项
+ * - 还在跑的子代理（**暂未接**，见下）
+ *
+ * 两个在用数据源都是同步 SQLite 查询，不引入异步开销。
+ *
+ * **subagent 段暂不接**：当前代码库没有子代理状态的查询接口 ——
+ * `session_terminals` 只有 bash / tmux 等终端类型（无 `kind: 'subagent'`），
+ * `parent_session_id` 只属于 handoff 团队会话。宁可整段省略，也不指向错误数据源。
+ */
+function buildSessionCompactionReminder(input: {
+  readonly sessionId: string;
+  readonly userId: string;
+}): string | null {
+  const terminals = listSessionTerminals({
+    sessionId: input.sessionId,
+    userId: input.userId,
+    // 只要还在跑的；已退出的对「接下来做什么」没有指导意义。
+    includeClosed: false,
+  });
+  const todos = listSessionTodos(input.sessionId);
+
+  return buildCompactionReminder({
+    backgroundTasks: terminals.map((terminal) => ({
+      taskId: terminal.terminalId,
+      // description 是发起时给人看的一句话，比裸命令更省 token、更可读。
+      command: terminal.description?.trim() || terminal.command,
+      status: terminal.status,
+      ...(terminal.toolName ? { toolName: terminal.toolName } : {}),
+    })),
+    todos: todos.map((todo) => ({
+      content: todo.content,
+      status: todo.status,
+      ...(todo.priority ? { priority: todo.priority } : {}),
+    })),
+    // OpenAWork 的子代理通过后台任务工具 poll / cancel。
+    subagentTools: { poll: 'background_output', cancel: 'background_cancel' },
+  });
+}
 
 const PRUNED_TOOL_RESULT_PLACEHOLDER = '[Old tool result content cleared by compaction prune]';
 const COMPACTION_RESERVATION_LEASE_MINUTES = 5;
@@ -80,6 +129,11 @@ export interface ExecuteSessionCompactionInput {
    * to consider. Defaults to 2 (matches opencode's `tail_turns`).
    */
   tailTurns?: number;
+  /**
+   * 压缩边界策略（见 `compactionSettingsSchema.strategy`）。
+   * 缺省按 `tail_keep` 处理，保持旧调用方语义不变。
+   */
+  strategy?: 'tail_keep' | 'full_replace';
   route: ModelRouteConfig | null;
   round?: number;
   sessionId: string;
@@ -123,14 +177,25 @@ function stableJson(value: unknown): string {
   return JSON.stringify(value) ?? 'null';
 }
 
-function hash(value: string): string {
-  return createHash('sha256').update(value).digest('hex');
-}
+/**
+ * 统一的压缩边界解析 —— 签名 / 预生成 / 执行三处**必须**共用。
+ *
+ * 签名与执行边界不一致时，held 预生成产出的签名永远对不上，缓存 100% miss，
+ * 每次压缩都退化成同步 LLM 往返。
+ */
+function resolveCompactionBoundary(input: ExecuteSessionCompactionInput): {
+  readonly boundary: number;
+  readonly tailStartMessageId: string | undefined;
+} {
+  if (input.strategy === 'full_replace') {
+    const { boundary } = selectFullReplaceBoundary(input.messages);
+    return {
+      boundary,
+      tailStartMessageId:
+        boundary > 0 && boundary < input.messages.length ? input.messages[boundary]?.id : undefined,
+    };
+  }
 
-/** Complete deterministic identity for a preparation, including both history and preserved tail. */
-export function buildPreparedSessionCompactionSignature(
-  input: ExecuteSessionCompactionInput,
-): HeldSummarySignature {
   const tailSelection =
     typeof input.preserveRecentTokens === 'number' && input.preserveRecentTokens > 0
       ? selectTailByTokenBudget({
@@ -139,11 +204,28 @@ export function buildPreparedSessionCompactionSignature(
           maxTurns: input.tailTurns ?? 2,
         })
       : undefined;
-  const cutoff =
+  const boundary =
     tailSelection && tailSelection.boundary < input.messages.length
       ? tailSelection.boundary
       : calculateKeepBoundary(input.messages, input.recentMessagesKept ?? 0);
-  return buildPreparedPrefixSignature(input, input.messages.slice(0, cutoff));
+  return {
+    boundary,
+    tailStartMessageId:
+      tailSelection?.tailStartMessageId ??
+      (boundary > 0 && boundary < input.messages.length ? input.messages[boundary]?.id : undefined),
+  };
+}
+
+function hash(value: string): string {
+  return createHash('sha256').update(value).digest('hex');
+}
+
+/** Complete deterministic identity for a preparation, including both history and preserved tail. */
+export function buildPreparedSessionCompactionSignature(
+  input: ExecuteSessionCompactionInput,
+): HeldSummarySignature {
+  const { boundary } = resolveCompactionBoundary(input);
+  return buildPreparedPrefixSignature(input, input.messages.slice(0, boundary));
 }
 
 function buildPreparedPrefixSignature(
@@ -557,18 +639,7 @@ export async function prepareSessionCompaction(
 ): Promise<PreparedSessionCompaction | null> {
   throwIfCancelled(input.signal);
   const recentMessagesKept = input.recentMessagesKept ?? 0;
-  const tailSelection =
-    typeof input.preserveRecentTokens === 'number' && input.preserveRecentTokens > 0
-      ? selectTailByTokenBudget({
-          messages: input.messages,
-          preserveRecentTokens: boundPreserveTokens(input.preserveRecentTokens),
-          maxTurns: input.tailTurns ?? 2,
-        })
-      : undefined;
-  const keepBoundary =
-    tailSelection && tailSelection.boundary < input.messages.length
-      ? tailSelection.boundary
-      : calculateKeepBoundary(input.messages, recentMessagesKept);
+  const { boundary: keepBoundary } = resolveCompactionBoundary(input);
   const messagesToSummarize = input.messages.slice(0, keepBoundary);
   if (messagesToSummarize.length === 0) return null;
   const prefixBoundary = Math.floor(messagesToSummarize.length * 0.6);
@@ -637,23 +708,7 @@ export async function executeSessionCompaction(
   // Prefer the opencode-style token-budget tail selection when the
   // caller passes `preserveRecentTokens`. Falls back to the legacy
   // message-count walker if no tail fits or the budget is unset.
-  const tailSelection =
-    typeof input.preserveRecentTokens === 'number' && input.preserveRecentTokens > 0
-      ? selectTailByTokenBudget({
-          messages: input.messages,
-          preserveRecentTokens: boundPreserveTokens(input.preserveRecentTokens),
-          maxTurns: input.tailTurns ?? 2,
-        })
-      : undefined;
-  const keepBoundary =
-    tailSelection && tailSelection.boundary < input.messages.length
-      ? tailSelection.boundary
-      : calculateKeepBoundary(input.messages, recentMessagesKept);
-  const tailStartMessageId =
-    tailSelection?.tailStartMessageId ??
-    (keepBoundary > 0 && keepBoundary < input.messages.length
-      ? input.messages[keepBoundary]?.id
-      : undefined);
+  const { boundary: keepBoundary, tailStartMessageId } = resolveCompactionBoundary(input);
   const messagesToSummarize = input.messages.slice(0, keepBoundary);
   const messagesToKeep = keepBoundary > 0 ? input.messages.slice(keepBoundary) : [];
   // Suppress lint: kept for telemetry surface even when not yet exported in the result.
@@ -825,7 +880,12 @@ export async function executeSessionCompaction(
 
     throwIfCancelled(input.signal);
 
-    const summary = llmSummary ?? fallbackSummary;
+    // **只在这里追加**（首次生成）。重放路径读回的 `reservation.row.summary`
+    // 已经是含提醒的完整版，再追加会重复。
+    const summary = appendReminderBlock(
+      llmSummary ?? fallbackSummary,
+      buildSessionCompactionReminder(input),
+    );
 
     return sqliteTransaction(() => {
       throwIfCancelled(input.signal);
@@ -865,6 +925,18 @@ export async function executeSessionCompaction(
         return { ...unchanged(), llmErrorMessage: 'compaction boundary changed during request' };
       }
       if (tripsAutomaticCircuitBreaker) return { ...unchanged(), llmErrorMessage };
+      // full_replace 下**禁止**回退到零 LLM 的结构化摘要。
+      //
+      // `buildStructuredCompactionSummary` 只有 5 段且硬截断（userGoals 3 条 /
+      // assistantProgress 4 条），而 full_replace 会把**全部中间历史**整体换掉 ——
+      // 用一份流水账替换 20 轮工具调试等于信息毁灭，且没有指针可回溯。
+      // 宁可这次不压（上下文照涨，交给 overflow 的 reactive 投影兜底），也不静默降级。
+      //
+      // 只拦非 automatic 路径：automatic 的失败已由下面那段熔断 + 退避处理，
+      // 让它继续走，避免「每轮重试同一次失败」。
+      if (input.strategy === 'full_replace' && llmErrorMessage && input.trigger !== 'automatic') {
+        return { ...unchanged(), llmErrorMessage };
+      }
       if (llmErrorMessage && input.trigger === 'automatic') {
         const previousFailures = readConsecutiveCompactionFailures(freshJson);
         const nextFailures = Math.min(Math.max(0, previousFailures) + 1, 100);
