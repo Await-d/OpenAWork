@@ -152,10 +152,31 @@ impl XaiProtoBuilder {
 
         // Can only process one input file when using --dependency_out=FILE.
         for proto in protos {
+            // Windows 没有 `/dev/stdout` 与 `/dev/null`：它们会被当成
+            // `\dev\stdout` 这样的相对路径，protoc 写不进去就直接失败，而报出来的
+            // 只是一句 `protoc command failed`，完全看不出跟路径有关。
+            //
+            // protoc 的 `--dependency_out` 只接受真实文件路径、不支持 `-`，所以
+            // Windows 上走临时文件（写完读回来即删）；其余平台保持原来的 /dev
+            // 语义，一行行为都不变。
+            #[cfg(windows)]
+            let (dep_out, desc_out, read_from_file) = {
+                let tag = proto.file_name().and_then(|n| n.to_str()).unwrap_or("proto");
+                let dep = std::env::temp_dir()
+                    .join(format!("xai-proto-dep-{}-{tag}.txt", std::process::id()));
+                (dep, PathBuf::from("NUL"), true)
+            };
+            #[cfg(not(windows))]
+            let (dep_out, desc_out, read_from_file) = (
+                PathBuf::from("/dev/stdout"),
+                PathBuf::from("/dev/null"),
+                false,
+            );
+
             let mut command = Command::new(protoc.unwrap_or(Path::new("protoc")));
             command
-                .arg("--dependency_out=/dev/stdout")
-                .arg("--descriptor_set_out=/dev/null");
+                .arg(format!("--dependency_out={}", dep_out.display()))
+                .arg(format!("--descriptor_set_out={}", desc_out.display()));
 
             // Add protoc's well-known types include directory first (if found).
             // This is needed for Bazel sandboxed builds where protoc and its
@@ -181,14 +202,23 @@ impl XaiProtoBuilder {
                 return Err(anyhow::anyhow!("protoc command failed"));
             }
 
-            let output =
-                String::from_utf8(output.stdout).context("protoc command output not UTF-8")?;
+            let output = if read_from_file {
+                let text = fs::read_to_string(&dep_out)
+                    .with_context(|| format!("read dependency file {}", dep_out.display()))?;
+                let _ = fs::remove_file(&dep_out);
+                text
+            } else {
+                String::from_utf8(output.stdout).context("protoc command output not UTF-8")?
+            };
 
             let mut lines = output.lines();
             let first_line = lines.next().context("protoc command output is empty")?;
-            let prefix = "/dev/null:";
-            let rem = first_line.strip_prefix(prefix).with_context(|| {
-                format!("protoc command output must start with /dev/null: {output:?}")
+            // 前缀跟着 `--descriptor_set_out` 走：protoc 的 dependency file 格式是
+            // `<descriptor_set_out>: <dep1> \ <dep2> \ ...`，首行前缀是**那份
+            // descriptor 的输出路径**，不是 dependency_out 自己的路径。
+            let prefix = format!("{}:", desc_out.display());
+            let rem = first_line.strip_prefix(prefix.as_str()).with_context(|| {
+                format!("protoc command output must start with {prefix}: {output:?}")
             })?;
             for line in iter::once(rem).chain(lines) {
                 let line = line.trim();
