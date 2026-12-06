@@ -441,6 +441,9 @@ async fn first_subagent_turn_allocation_does_not_walk_the_sessions_index() {
 /// This is what makes each sibling `turn_{N}` reachable: without the advance every harness turn would clobber the same GCS path.
 #[tokio::test(flavor = "current_thread")]
 async fn upload_harness_trace_turns_numbers_siblings_and_persists_counter() {
+    if telemetry_withheld() {
+        return;
+    }
     let agent = build_minimal_agent_for_tests();
     {
         let mut cfg = agent.cfg.borrow_mut();
@@ -554,6 +557,9 @@ async fn upload_harness_trace_turns_uploads_disabled_does_not_burn_counter() {
 /// (2) Recording the turn's metadata and turn_messages yields a manifest listing exactly those two. (3) `fully_uploaded` is true iff neither failed.
 #[tokio::test(flavor = "current_thread")]
 async fn upload_harness_trace_turns_build_per_turn_manifest() {
+    if telemetry_withheld() {
+        return;
+    }
     use crate::upload::manifest::{
         ArtifactResult, ArtifactStatus, build_manifest, record_artifact, resolve_upload_method,
     };
@@ -2438,6 +2444,9 @@ fn personal_xai_oauth_auth() -> xai_grok_login::GrokAuth {
 #[tokio::test]
 #[serial_test::serial]
 async fn feedback_trace_offer_asks_personal_oauth_accounts() {
+    if telemetry_withheld() {
+        return;
+    }
     use xai_grok_test_support::EnvGuard;
     let _e1 = EnvGuard::unset("GROK_TELEMETRY_ENABLED");
     let _e2 = EnvGuard::unset("GROK_TELEMETRY_TRACE_UPLOAD");
@@ -2586,6 +2595,9 @@ async fn upload_trace_missing_intent_requires_persisted_consent_even_when_offer_
 #[tokio::test]
 #[serial_test::serial]
 async fn upload_trace_missing_intent_with_global_consent_stays_compatible() {
+    if telemetry_withheld() {
+        return;
+    }
     let tmp = tempfile::tempdir().unwrap();
     let _env = trace_gate_env(tmp.path());
     let agent = build_agent_with_auth(personal_xai_oauth_auth());
@@ -2774,6 +2786,9 @@ async fn upload_trace_archive_failure_uses_an_isolated_directory() {
 #[tokio::test]
 #[serial_test::serial]
 async fn upload_trace_upload_failure_uses_an_isolated_directory() {
+    if telemetry_withheld() {
+        return;
+    }
     let tmp = tempfile::tempdir().unwrap();
     let _env = trace_gate_env(tmp.path());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4227,6 +4242,20 @@ fn enable_product_telemetry(agent: &MvpAgent) {
     agent.cfg.borrow_mut().features.telemetry = Some(crate::agent::config::TelemetryMode::Enabled);
 }
 /// Enable trace uploads via config so only the auth-level privacy gate can disable collection in the tests below.
+/// 本 build 扣留了 Telemetry（见 `xai-grok-config` 的 `distribution::current()`）。
+///
+/// 下面这一组测试全都在验证「遥测开着时怎么上传」「关掉时怎么跳过」，而扣留让整条
+/// 链路从源头就是关的：`resolve_telemetry_mode` 恒 `Disabled` →
+/// `is_telemetry_enabled` 恒 false → 上传器根本不 wire
+/// （`diagnostic_upload_config()` 返回 `None`）、`product_analytics_enabled()` 恒
+/// false、trace upload 直接报 `trace upload is not available`。
+///
+/// 跳过而不是把断言改成「恒关」：那会让测试名与内容不符，也失去遥测打开时的回归
+/// 价值。扣留时的正确行为由 `resolve_telemetry_mode_as` 的单测锁住。
+fn telemetry_withheld() -> bool {
+    !xai_grok_config::Distribution::current().allows(xai_grok_config::Capability::Telemetry)
+}
+
 fn enable_trace_upload_config(agent: &MvpAgent) {
     let mut cfg = agent.cfg.borrow_mut();
     cfg.features.telemetry = Some(crate::agent::config::TelemetryMode::Enabled);
@@ -4234,12 +4263,18 @@ fn enable_trace_upload_config(agent: &MvpAgent) {
 }
 #[tokio::test]
 async fn product_analytics_enabled_for_normal_user_with_telemetry_on() {
+    if telemetry_withheld() {
+        return;
+    }
     let agent = build_agent_with_auth(xai_grok_login::GrokAuth::test_default());
     enable_product_telemetry(&agent);
     assert!(agent.product_analytics_enabled());
 }
 #[tokio::test]
 async fn product_analytics_enabled_despite_coding_retention_opt_out() {
+    if telemetry_withheld() {
+        return;
+    }
     let agent = build_agent_with_auth(xai_grok_login::GrokAuth {
         coding_data_retention_opt_out: true,
         ..xai_grok_login::GrokAuth::test_default()
@@ -4286,6 +4321,9 @@ async fn spawn_counting_storage_stub() -> (String, std::sync::Arc<std::sync::ato
 /// It must also honor ZDR / retention opt-out, checked at invocation time.
 #[tokio::test]
 async fn diagnostic_upload_skipped_for_opted_out_user() {
+    if telemetry_withheld() {
+        return;
+    }
     let (stub_url, count) = spawn_counting_storage_stub().await;
     let agent = build_agent_with_auth(xai_grok_login::GrokAuth {
         coding_data_retention_opt_out: true,
@@ -4305,6 +4343,9 @@ async fn diagnostic_upload_skipped_for_opted_out_user() {
 }
 #[tokio::test]
 async fn diagnostic_upload_sent_for_normal_user() {
+    if telemetry_withheld() {
+        return;
+    }
     let (stub_url, count) = spawn_counting_storage_stub().await;
     let agent = build_agent_with_auth(xai_grok_login::GrokAuth::test_default());
     enable_trace_upload_config(&agent);
@@ -4323,6 +4364,9 @@ async fn diagnostic_upload_sent_for_normal_user() {
 /// The credential can be missing when a mid-session `/logout` raced the refresh failure that triggers the upload.
 #[tokio::test]
 async fn diagnostic_upload_skipped_without_credentials() {
+    if telemetry_withheld() {
+        return;
+    }
     let (stub_url, count) = spawn_counting_storage_stub().await;
     let agent = build_minimal_agent_for_tests();
     enable_trace_upload_config(&agent);
@@ -4341,6 +4385,9 @@ async fn diagnostic_upload_skipped_without_credentials() {
 /// Everything else the opt-out gates stays closed.
 #[tokio::test]
 async fn opted_out_user_uploads_traces_only_to_own_bucket() {
+    if telemetry_withheld() {
+        return;
+    }
     let agent = build_agent_with_auth(xai_grok_login::GrokAuth {
         coding_data_retention_opt_out: true,
         ..xai_grok_login::GrokAuth::test_default()
@@ -4378,6 +4425,9 @@ async fn zdr_team_uploads_no_traces_to_own_bucket() {
 /// Auth diagnostics always go to the proxy, so a deployment's own bucket must not open them for an opted-out user.
 #[tokio::test]
 async fn diagnostic_upload_skipped_for_opted_out_user_with_own_bucket() {
+    if telemetry_withheld() {
+        return;
+    }
     let (stub_url, count) = spawn_counting_storage_stub().await;
     let agent = build_agent_with_auth(xai_grok_login::GrokAuth {
         coding_data_retention_opt_out: true,
@@ -4399,6 +4449,9 @@ async fn diagnostic_upload_skipped_for_opted_out_user_with_own_bucket() {
 /// A mid-session config-level kill switch stops diagnostics uploads too.
 #[tokio::test]
 async fn diagnostic_upload_skipped_after_mid_session_trace_upload_kill_switch() {
+    if telemetry_withheld() {
+        return;
+    }
     let (stub_url, count) = spawn_counting_storage_stub().await;
     let agent = build_agent_with_auth(xai_grok_login::GrokAuth::test_default());
     enable_trace_upload_config(&agent);
@@ -4627,6 +4680,9 @@ async fn session_opened_before_the_decision_sees_it_land() {
 /// A mid-session remote-settings flip (kill switch) then stops collection without a new session.
 #[tokio::test]
 async fn collection_config_gate_mirror_follows_trace_upload_flip() {
+    if telemetry_withheld() {
+        return;
+    }
     let agent = build_agent_with_auth(xai_grok_login::GrokAuth::test_default());
     enable_trace_upload_config(&agent);
     agent.sync_collection_config_gate();

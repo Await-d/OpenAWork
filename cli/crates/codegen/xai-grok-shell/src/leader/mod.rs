@@ -2575,11 +2575,14 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let bin_dir = temp.path().join("bin");
         std::fs::create_dir_all(&bin_dir).unwrap();
-        let new_target = bin_dir.join("grok-v2");
+        // 同文件里另外两条都用 `managed_grok_bin_name()`，只有这一条写死了 `"grok"`。
+        // 品牌改名后 `resolve_binary_impl` 找的是 `bin/<CLI_NAME>`（`oaw`），于是
+        // 它看不见这里建的 `bin/grok` 软链，转而回落到 `stale_target` —— 断言失败。
+        let new_target = bin_dir.join(format!("{}-v2", managed_grok_bin_name()));
         std::fs::write(&new_target, "new-binary").unwrap();
-        let managed = bin_dir.join("grok");
+        let managed = bin_dir.join(managed_grok_bin_name());
         std::os::unix::fs::symlink(&new_target, &managed).unwrap();
-        let stale_target = bin_dir.join("grok-v1");
+        let stale_target = bin_dir.join(format!("{}-v1", managed_grok_bin_name()));
         std::fs::write(&stale_target, "old-binary").unwrap();
         let result = resolve_binary_impl(temp.path(), Some(stale_target)).unwrap();
         assert_eq!(result, managed);

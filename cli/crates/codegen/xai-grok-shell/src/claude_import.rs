@@ -27,6 +27,39 @@ pub(crate) fn is_claude_import_marked() -> bool {
 
 pub(crate) fn refresh_marker_cache(value: bool) {
     *MARKER_CACHE.write().expect("MARKER_CACHE poisoned") = Some(value);
+    #[cfg(test)]
+    sync_marker_override_env(value);
+}
+
+/// 把 shell 内部的内存缓存同步到跨 crate 的 escape hatch 上。
+///
+/// `refresh_marker_cache` 改的 `MARKER_CACHE` 只在本 crate 可见，而真正的 gate
+/// （`xai-grok-permission-rules` 的 `is_claude_import_marked`）在另一个 crate，
+/// 它读不到这份缓存 —— 只认 `_GROK_CLAUDE_MARKER_OVERRIDE`。
+///
+/// 两者不同步的后果很具体：`refresh_marker_cache(true)` 之后，shell 自己的
+/// `import_marker()` 说「已导入、别再读 `.claude/`」，而
+/// `load_claude_env_with_project` 仍然照读不误，于是
+/// `gate_load_claude_env_returns_empty_when_marker_set` 拿到非空 env。
+///
+/// `MarkerGuard::drop` 本来就会清这个变量，说明「测试负责它的生命周期」是既有
+/// 约定；这里补上写的那一半。`value == false` 也要写，否则上一条测试留下的
+/// `1` 会让「marker 关掉」的那组测试全部失效。
+///
+/// 只在测试构建里生效：`mark_claude_imported()` 也会调
+/// `refresh_marker_cache`，而那个 env 是给测试用的 escape hatch，绝不能让生产
+/// 进程写它。
+#[cfg(test)]
+fn sync_marker_override_env(value: bool) {
+    // SAFETY: 碰这个变量的测试全都带 `#[serial]`（同文件的 12 处 + 这里），
+    // 不会并发读写同一进程的环境。
+    unsafe {
+        if value {
+            std::env::set_var("_GROK_CLAUDE_MARKER_OVERRIDE", "1");
+        } else {
+            std::env::remove_var("_GROK_CLAUDE_MARKER_OVERRIDE");
+        }
+    }
 }
 
 #[cfg(test)]
