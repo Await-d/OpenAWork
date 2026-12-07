@@ -72,6 +72,18 @@ import { describe, expect, it } from 'vitest';
  * 在这些目录新攒出一个零引用模块会立刻报红。登记表**保留**（不删代码），后续若某目录清理受
  * 名额 / 依赖关系限制，仍按原语义登记待处置项。
  *
+ * **扫描根再扩到 `conversation/ops/`（2026-12-08）**：`conversation/**` 此前完全在守护范围外，
+ * 于是 `conversation/ops/index.ts`（21 行的 barrel）能长期零引用而无人发现 —— 它再导出 6 个模块，
+ * 自己却一个引用者都没有；同目录 `TeamChatOpsBar.tsx`（198 行）的唯一引用者**就是那个死 barrel**，
+ * 属标准死子树（台账 TB-015）。删之前逐个查过同目录另 5 个模块，它们另有活引用者
+ * （`views/TeamPageMiddleArea.tsx` 与 `ops/ClassicTeamConversation{OpsChrome,InlineCards}.tsx`），
+ * 所以删 barrel 不会造出新孤儿。删完该目录 5 个非测试模块零孤儿、零「仅测试引用」，
+ * 且引用者全在 `pages/team/**` 内，符合本守卫的扫描口径，故无需改 `KNOWN_ORPHANS` / `TEST_ONLY_MODULES`。
+ *
+ * **删 barrel / 删中间层之前必须先查「它是不是某个死模块的最后一个引用者」**：是 → 要么连根拔，
+ * 要么别动。`conversation/ops/index.ts` 正是这种「自己死了、却还在给另一个死模块供引用」的中间层，
+ * 只删它会让 `TeamChatOpsBar.tsx` 从「有 1 个引用者」掉成零引用孤儿（台账 TB-014 遗留边界）。
+ *
  * 下一步扩根（台账 TB-017）**不能无脑加目录**：本守卫的引用图只扫 `pages/team/**`，
  * 被 `pages/team/**` 之外（路由 / 其它页面）引用的模块会被误判成孤儿 —— 实测反例：
  * `views/TeamPageV2.tsx` / `views/TeamTemplatesPage.tsx` 在本口径下「零引用」，
@@ -89,6 +101,7 @@ const DATA_DIR = join(TEAM_DIR, 'runtime', 'data');
 const TASKS_DIR = join(TEAM_DIR, 'runtime', 'tabs', 'tasks');
 const OVERVIEW_DIR = join(TEAM_DIR, 'runtime', 'tabs', 'overview');
 const HEADER_DIR = join(TEAM_DIR, 'runtime', 'shell', 'header');
+const CONVERSATION_OPS_DIR = join(TEAM_DIR, 'conversation', 'ops');
 
 /**
  * 守卫覆盖的目录。
@@ -97,7 +110,15 @@ const HEADER_DIR = join(TEAM_DIR, 'runtime', 'shell', 'header');
  * 「零引用集合恰等于 `KNOWN_ORPHANS`」，扩根等于一次性把这批孤儿摊到台面上，
  * 处置不完就得登记进 `KNOWN_ORPHANS` —— 而那份清单一旦变成大杂烩，就失去「施工队列表」的意义。
  */
-const SCANNED_DIRS = [SHARED_DIR, CONTROLS_DIR, DATA_DIR, TASKS_DIR, OVERVIEW_DIR, HEADER_DIR];
+const SCANNED_DIRS = [
+  SHARED_DIR,
+  CONTROLS_DIR,
+  DATA_DIR,
+  TASKS_DIR,
+  OVERVIEW_DIR,
+  HEADER_DIR,
+  CONVERSATION_OPS_DIR,
+];
 
 /**
  * 已知零引用模块（相对 `TEAM_DIR`，正斜杠）→ 待处置原因。
@@ -223,7 +244,7 @@ function collectScannedModules(dir: string, referencedBy: Map<string, Set<string
     .map((file) => ({ file, referrers: referencedBy.get(file) ?? new Set<string>() }));
 }
 
-describe('runtime/shared + runtime/shell/{controls,header} + runtime/data + runtime/tabs 模块存活守卫', () => {
+describe('runtime/shared + runtime/shell/{controls,header} + runtime/data + runtime/tabs + conversation/ops 模块存活守卫', () => {
   const referencedBy = buildReferenceMap(collectSourceFiles(TEAM_DIR));
   const modules = SCANNED_DIRS.flatMap((dir) => collectScannedModules(dir, referencedBy));
 
