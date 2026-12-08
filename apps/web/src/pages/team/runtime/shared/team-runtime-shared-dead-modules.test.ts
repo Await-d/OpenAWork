@@ -291,14 +291,21 @@ describe('runtime/shared + runtime/shell/{controls,header} + runtime/data + runt
  * 真实使用者，再改登记表 —— 那条断言就是变更审阅点。登记项文件必须存在、`reason` 非空
  * （与 `KNOWN_ORPHANS` 同口径），否则改名 / 删文件会让登记表悄悄失效、守着一段不存在的代码。
  *
- * **为什么不一次性推广到全目录（2026-12-04 实测）**：按「import 说明符 + 具名绑定 + barrel
- * 再导出传递」的口径扫 `runtime/shared/**`（排除 `*Props` 类型导出 —— props 类型由组件签名
- * 内联推导，不需要具名引用），零引用导出共 **52 个**：`TeamIcons.tsx` 38/60（图标库，未接线）、
- * `content-kit/content-kit-tokens.ts` 11/20（token 全集）、`content-kit/MetricGrid.tsx` 1
- * （组件级真死）、`team-runtime-shared.tsx` 2（`SURFACE_STYLE` 只被同文件 `PANEL_STYLE` 展开、
- * `CONV_TYPE_META` 全死）。这些要先回答「保留待接线 / 删除」，且 `content-kit/index.ts` 是
- * **显式 barrel**：跳过 barrel 传递的朴素实现会把 `MiniBar` / `Sparkline` / `StatCard`
- * 三个活组件误判成死代码（本轮实测踩到）。见台账 TB-016。
+ * **为什么暂不一次性推广到全目录（2026-12-04 首测 → 2026-12-09 复核纠错）**：首测按
+ * 「import 说明符 + 具名绑定 + barrel 再导出传递」扫出 `runtime/shared/**` 零引用导出 52 个，
+ * 但**那一版统计把「被 `content-kit/index.ts` 再导出」当成了消费者**，三项明细是错的。
+ * 2026-12-09 用 `grep -lw <标识符>` 排除定义文件 / `*.test.*` / barrel 后实测：
+ * - `content-kit/MetricGrid.tsx` 原记「组件级真死」→ 实际 **12 个真实消费者**
+ *   （`tabs/metrics/{UsageView,TimingView,SessionStatsPanel,shared-session-usage-view,…}`、
+ *   `tabs/overview/{OverviewTab,SharedSessionHealthView,…}`、`tabs/conversation/shared-session-flow-view`）；
+ * - `content-kit/content-kit-tokens.ts` 原记「11/20 死」→ 实际 **3/20 死**
+ *   （`CK_ACCENT_SOFT` / `CK_ACCENT_BORDER` / `ckToneSoftBg`）；
+ * - `content-kit/StatCard.tsx`（11 个消费者）/ `MiniBar.tsx`（1 个消费者）原记「只有自己单测在跑」→ 两者都活。
+ * 复核后仍成立的死导出：`content-kit/Sparkline.tsx`（唯一引用者是 barrel + 自己的单测）、
+ * `team-runtime-shared.tsx` 的 `SURFACE_STYLE`（仅同文件展开）与 `CONV_TYPE_META`（零引用，已删）、
+ * 以及 `TeamIcons.tsx` 的 38 个未接线图标（抽样复核成立）。见台账 TB-016。
+ * **教训**：barrel 自身**不是**消费者 —— 跳过 barrel 会把活组件误判成死代码（首测踩到的坑），
+ * 把 barrel 当消费者则会漏掉真死导出，两个方向都得防。
  *
  * 另一个坑：**不要**用按名 grep 代替具名绑定解析 —— import **路径字符串**
  * （`'…/AdapterConfigPanel.js'`）会让同名导出看起来有引用，这正是 TB-009 / TB-012 连错两次的原因。
@@ -310,6 +317,23 @@ const EXPORT_CONVERGENCE: Record<string, { allowed: string[]; reason: string }> 
       '原 `WorkflowEditor.tsx`，2026-12-04 按 TB-013 改名（原名与唯一导出不符，且历史上与已删的 ' +
       '`shared/AdapterConfigPanel.tsx` 撞过同名导出）。另两个导出 `WorkflowSelector` / ' +
       '`WorkflowEditor` 已于 TB-012 实测全仓零具名引用后删除；要再加导出必须先确认真实使用者。',
+  },
+  'runtime/shared/team-runtime-shared.tsx': {
+    allowed: [
+      'MSG_TYPE_META',
+      'PANEL_STYLE',
+      'PRIORITY_META',
+      'REVIEW_STATUS_META',
+      'REVIEW_TYPE_META',
+      'SHELL_BACKGROUND',
+      'TREND_META',
+    ],
+    reason:
+      '2026-12-09 按 TB-016 收敛：`CONV_TYPE_META` 全仓零具名引用已删除（会话卡片类型元信息实际由 ' +
+      '`MSG_TYPE_META` 承担），`SURFACE_STYLE` 去掉 `export`（唯一消费者是同文件 `PANEL_STYLE` 展开）。' +
+      '剩余 7 个导出在 `pages/team/**` 都有真实消费者（`PANEL_STYLE` 9 处、`SHELL_BACKGROUND` / ' +
+      '`PRIORITY_META` / `MSG_TYPE_META` / `REVIEW_*_META` / `TREND_META` 各在 tabs 或 views 里被 import）；' +
+      '要再加导出必须先确认真实使用者，再改本登记表。',
   },
 };
 

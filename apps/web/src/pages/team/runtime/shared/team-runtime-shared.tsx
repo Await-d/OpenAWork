@@ -1,6 +1,13 @@
+/**
+ * team 运行时共享的样式 / 元信息常量。
+ *
+ * 导出面由 `team-runtime-shared-dead-modules.test.ts` 的 `EXPORT_CONVERGENCE` 锁住：
+ * 每个导出都必须在 `pages/team/**` 内有真实消费者，新增导出要先确认真实使用者再改登记表。
+ * （`CONV_TYPE_META` 已于 2026-12-09 按台账 TB-016 删除 —— 全仓零具名引用，
+ *  会话卡片类型元信息实际由下面的 `MSG_TYPE_META` 承担，别再“补全”回来。）
+ */
 import type { CSSProperties } from 'react';
 import type {
-  AgentTeamsConversationCard,
   AgentTeamsMessageCard,
   AgentTeamsReviewCard,
   AgentTeamsTaskCard,
@@ -9,7 +16,8 @@ import type { IconKey } from './TeamIcons.js';
 
 export const SHELL_BACKGROUND = 'var(--bg-base)';
 
-export const SURFACE_STYLE: CSSProperties = {
+/** 只供本文件 `PANEL_STYLE` 展开；外部零引用，故不再导出（TB-016，2026-12-09）。 */
+const SURFACE_STYLE: CSSProperties = {
   border: '1px solid var(--border-default)',
   background: 'var(--bg-overlay)',
   boxShadow: 'var(--shadow-sm)',
@@ -18,16 +26,6 @@ export const SURFACE_STYLE: CSSProperties = {
 export const PANEL_STYLE: CSSProperties = {
   ...SURFACE_STYLE,
   borderRadius: 10,
-};
-
-export const CONV_TYPE_META: Record<
-  AgentTeamsConversationCard['type'],
-  { color: string; icon: IconKey; label: string }
-> = {
-  broadcast: { color: 'var(--accent)', icon: 'broadcast', label: '广播' },
-  direct: { color: 'var(--accent)', icon: 'direct', label: '单播' },
-  question: { color: 'var(--warning)', icon: 'question', label: '提问' },
-  result: { color: 'var(--success)', icon: 'check', label: '结果' },
 };
 
 export const PRIORITY_META: Record<
