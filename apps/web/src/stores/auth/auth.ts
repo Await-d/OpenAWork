@@ -113,6 +113,12 @@ function parseExpiresIn(expiresIn: string): number {
   return n * 60 * 1000;
 }
 
+/**
+ * access token 剩余有效期低于该阈值时主动刷新。
+ * 定时器巡检与冷启动 rehydrate 共用同一个阈值。
+ */
+const EARLY_REFRESH_WINDOW_MS = 2 * 60 * 1000;
+
 export const useAuthStore = create<AuthState>()(
   persist(
     (set, get) => ({
@@ -200,9 +206,17 @@ export const useAuthStore = create<AuthState>()(
         webExposeLan: s.webExposeLan,
         customBaseUrl: s.customBaseUrl,
       }),
-      onRehydrateStorage: () => (_state, error) => {
+      onRehydrateStorage: () => (state, error) => {
         void error;
-        void _state;
+        // 冷启动时 rehydrate 出来的 access token 可能早已过期（页面关了一夜再打开）。
+        // 旧实现要等首次请求吃回 401、或 60s 定时器到点才刷新，这中间首屏并发打出
+        // 的十几条请求会全部 401。这里拿到登录态后立即补一次刷新；
+        // acquireRefresh 是全局单飞，与随后的 401 被动刷新共享同一个 promise。
+        if (!state) return;
+        if (!state.refreshToken || state.tokenExpiresAt === null) return;
+        if (state.tokenExpiresAt - Date.now() <= EARLY_REFRESH_WINDOW_MS) {
+          void state.refreshAccessToken();
+        }
       },
     },
   ),
@@ -211,7 +225,7 @@ export const useAuthStore = create<AuthState>()(
 setInterval(() => {
   const state = useAuthStore.getState();
   if (!state.accessToken || !state.refreshToken || !state.tokenExpiresAt) return;
-  if (state.tokenExpiresAt - Date.now() < 2 * 60 * 1000) {
+  if (state.tokenExpiresAt - Date.now() < EARLY_REFRESH_WINDOW_MS) {
     void state.refreshAccessToken();
   }
 }, 60_000);

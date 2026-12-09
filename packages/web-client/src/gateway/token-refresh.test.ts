@@ -175,3 +175,72 @@ describe('acquireRefresh', () => {
     expect(store.clearAuth).not.toHaveBeenCalled();
   });
 });
+
+describe('withTokenRefresh 的前置等待（在飞刷新）', () => {
+  beforeEach(() => {
+    vi.resetModules();
+  });
+
+  it('已有刷新在飞时先等它，用刷新后的 token 发一次请求，而不是先吃 401', async () => {
+    const { acquireRefresh, withTokenRefresh } = await import('./token-refresh.js');
+
+    vi.spyOn(await import('./auth.js'), 'refreshAccessToken').mockImplementation(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      return { accessToken: 'fresh-access', refreshToken: 'fresh-refresh', expiresIn: '15m' };
+    });
+
+    const store = {
+      getAccessToken: () => 'stale-access',
+      getRefreshToken: () => 'old-refresh',
+      setTokens: vi.fn(),
+      clearAuth: vi.fn(),
+    };
+
+    // 模拟 rehydrate / 定时器已经触发了一轮刷新
+    const pending = acquireRefresh('http://localhost:3000', store);
+
+    const seen: string[] = [];
+    const result = await withTokenRefresh('http://localhost:3000', store, async (token) => {
+      seen.push(token);
+      return 'ok';
+    });
+
+    expect(result).toBe('ok');
+    // 关键：请求只发一次，且带的是刷新后的 token。
+    // 改动前这里会拿到 'stale-access'，等于先上线吃一个 401 再回头重试。
+    expect(seen).toEqual(['fresh-access']);
+    await expect(pending).resolves.toBe('fresh-access');
+  });
+
+  it('在飞刷新瞬态失败时仍用当前 token 发出请求，不阻断也不清登录态', async () => {
+    const { acquireRefresh, withTokenRefresh } = await import('./token-refresh.js');
+
+    vi.spyOn(await import('./auth.js'), 'refreshAccessToken').mockRejectedValue(
+      new Error('网络异常，刷新凭证失败。'),
+    );
+
+    const store = {
+      getAccessToken: () => 'stale-access',
+      getRefreshToken: () => 'old-refresh',
+      setTokens: vi.fn(),
+      clearAuth: vi.fn(),
+    };
+
+    const pending = acquireRefresh('http://localhost:3000', store);
+    // 自己先挂一个 rejection 处理器，避免 vitest 报 unhandled rejection；
+    // withTokenRefresh 内部 await 同一个 promise 并吞掉瞬态错误。
+    const settled = pending.catch(() => 'rejected');
+
+    const seen: string[] = [];
+    const result = await withTokenRefresh('http://localhost:3000', store, async (token) => {
+      seen.push(token);
+      return 'ok';
+    });
+
+    expect(result).toBe('ok');
+    // 回落到当前 token 照常发出，行为与改动前一致。
+    expect(seen).toEqual(['stale-access']);
+    expect(store.clearAuth).not.toHaveBeenCalled();
+    await expect(settled).resolves.toBe('rejected');
+  });
+});

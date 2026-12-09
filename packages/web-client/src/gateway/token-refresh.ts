@@ -68,16 +68,18 @@ export async function acquireRefresh(
   return refreshPromise;
 }
 
-export async function withTokenRefresh<T>(
+/**
+ * 发一次请求；遇到 401 时共享单飞刷新后重试一次。
+ *
+ * 刻意保持为独立函数：`withTokenRefresh` 的同步快路径要能在第一个 `await` 之前
+ * 就把 `fn(token)` 调用出去（见下），把重试逻辑拆出来才不至于引入额外的 await。
+ */
+async function dispatchWithRetry<T>(
   gatewayUrl: string,
   store: TokenStore,
+  token: string,
   fn: (token: string) => Promise<T>,
 ): Promise<T> {
-  const token = store.getAccessToken();
-  if (!token) {
-    store.clearAuth();
-    throw new HttpError('当前未登录或访问令牌已失效。', 401);
-  }
   try {
     return await fn(token);
   } catch (err) {
@@ -86,4 +88,46 @@ export async function withTokenRefresh<T>(
     if (!newToken) throw new HttpError('登录态已过期，请重新登录。', 401);
     return await fn(newToken);
   }
+}
+
+/**
+ * 带 token 刷新兜底的请求包装。
+ *
+ * **同步派发是硬契约**：函数体在第一个 `await` 之前必须把 `fn(token)` 调用出去。
+ * `useSessions` 的「同参在途请求合并」依赖它——两个实例在同一次提交里挂载时，
+ * 先挂载的那个必须在 `renderUseSessions()` 返回之前就完成 in-flight 登记，否则
+ * 第二个实例会另发一条请求，合并失效。因此这里不能写成「先 await 取 token 再发」。
+ *
+ * 唯一的前置等待发生在**已经有一轮刷新在飞**时：页面刚加载（access token 已过期、
+ * rehydrate 刚触发刷新）会并发打出十几条请求，旧实现让它们全部带着过期 token
+ * 上线、各自吃一个 401 再回头共享同一次刷新。这里等同一个单飞 promise，只发一次
+ * 刷新请求，其余请求直接用刷新后的 token 发出。
+ *
+ * 刷新瞬态失败（网络 / 超时 / 5xx）时既不阻断请求也不清登录态：回落到当前 token
+ * 照常发出，交给下面的 401 被动刷新分支处理（与改动前行为一致）。
+ */
+export async function withTokenRefresh<T>(
+  gatewayUrl: string,
+  store: TokenStore,
+  fn: (token: string) => Promise<T>,
+): Promise<T> {
+  if (refreshPromise) {
+    // 有刷新在飞：先等它。`.catch(() => null)` 既吞掉瞬态失败（回落到当前 token），
+    // 也顺手消费掉这次 rejection，避免留下 unhandled rejection。
+    const refreshed = await refreshPromise.catch(() => null);
+    const pendingToken = refreshed ?? store.getAccessToken();
+    if (!pendingToken) {
+      store.clearAuth();
+      throw new HttpError('当前未登录或访问令牌已失效。', 401);
+    }
+    return dispatchWithRetry(gatewayUrl, store, pendingToken, fn);
+  }
+
+  // 同步快路径：无在飞刷新时行为与改动前完全一致（`fn` 在 await 之前被调用）。
+  const token = store.getAccessToken();
+  if (!token) {
+    store.clearAuth();
+    throw new HttpError('当前未登录或访问令牌已失效。', 401);
+  }
+  return dispatchWithRetry(gatewayUrl, store, token, fn);
 }
