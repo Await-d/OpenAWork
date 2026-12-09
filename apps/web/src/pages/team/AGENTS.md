@@ -29,7 +29,7 @@ team/
     │   ├── session-view/    #   session 内部视图（层级对话抽屉）
     │   ├── sidebar/         #   侧边栏（工作区文件树 / session 卡片）
     │   ├── header/          #   顶部导航 + 工作区布局
-    │   ├── controls/        #   交互控件（对话区 / 暂停 / 建议条 / 动态条）
+    │   ├── controls/        #   交互控件（对话区 / 暂停恢复 / 失败流指示器 / 动态条 / 欢迎屏）
     │   └── modals/          #   弹窗组件
     ├── data/                # 数据流 + 类型 + 派生（纯逻辑为 .ts，React 上下文层为 .tsx）
     ├── hooks/               # 运行时 hook
@@ -78,7 +78,7 @@ team/
 
 ### controls/ — 交互控件
 
-**放什么**：对话输入区及其状态视图、暂停/恢复、失败流指示器、建议条、子 tab 栏、动态条、欢迎屏、快捷概览、可resize分隔条等交互控件与其 hook。
+**放什么**：对话输入区及其状态视图、暂停/恢复、失败流指示器、动态条、欢迎屏、智能输入引导（`SmartInputGuide`）、错误诊断面板（`ErrorDiagnosticsPanel`）等交互控件与其 hook。
 
 **不放什么**：完整页面布局（属 header/）；弹窗（属 modals/）。
 

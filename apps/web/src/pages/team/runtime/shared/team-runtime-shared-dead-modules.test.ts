@@ -84,10 +84,26 @@ import { describe, expect, it } from 'vitest';
  * 要么别动。`conversation/ops/index.ts` 正是这种「自己死了、却还在给另一个死模块供引用」的中间层，
  * 只删它会让 `TeamChatOpsBar.tsx` 从「有 1 个引用者」掉成零引用孤儿（台账 TB-014 遗留边界）。
  *
- * 下一步扩根（台账 TB-017）**不能无脑加目录**：本守卫的引用图只扫 `pages/team/**`，
- * 被 `pages/team/**` 之外（路由 / 其它页面）引用的模块会被误判成孤儿 —— 实测反例：
+ * 扩根**不能无脑加目录**：本守卫的引用图只扫 `pages/team/**`，被 `pages/team/**` 之外
+ * （路由 / 其它页面）引用的模块会被误判成孤儿 —— 实测反例：
  * `views/TeamPageV2.tsx` / `views/TeamTemplatesPage.tsx` 在本口径下「零引用」，
- * 实际由 `apps/web/src` 的路由挂载。扩根前先确认「该目录所有模块的引用者都在 team 内」。
+ * 实际由 `apps/web/src/routes/preloadable-route-modules.ts` 挂载。扩根前先确认「该目录所有模块的引用者都在 team 内」。
+ *
+ * **扫描根扩到 team 全域（2026-12-10，台账 TB-017）**：把 7 个根重组为 12 个**互不重叠**的根
+ * （递归目录一律上提到父级，否则同一模块会被统计两次、孤儿列表出现重复项）：
+ * `conversation/`（递归含 `extras` `ops` `submit`）、`hooks/`、`runtime/data/`、`runtime/hooks/`、
+ * `runtime/shared/`、`runtime/shell/{controls,header,modals,session-view}/`、`runtime/tabs/`（递归含
+ * 6 个子目录，替代原先单列的 `tasks/` `overview/`）、`views/{templates,workbench}/`。
+ * 覆盖非测试模块 142 → **332 个**，`KNOWN_ORPHANS` 仍为空表。
+ *
+ * **仍未纳入的三个落点（逐目录实测过，不是懒得加）**：
+ * - `runtime/shell/sidebar/`：`TeamSidebarWithFileTree.tsx` 零生产引用（台账 TB-015 死子树，卡
+ *   `demo/sidebar-file-preview-demo.html` 的人工决策），加进来就得往 `KNOWN_ORPHANS` 里塞一条；
+ * - `views/` 顶层：`TeamPageV2.tsx` / `TeamTemplatesPage.tsx` 由路由挂载（团队外引用 → 本口径误判孤儿），
+ *   且 `TeamFusionSidePanel.tsx` 仅测试引用（TB-015）；
+ * - `runtime/shell/` 顶层：`collectSourceFiles` 是递归的，加它会顺带把 `sidebar/` 拉进来。
+ *   要覆盖这一层，得先给守卫加「非递归」模式（另立条目，不要在这里硬塞）。
+ * 另：`conversation/extras` 的 2 条仅测试引用模块已登记进 `TEST_ONLY_MODULES`（同属 TB-015 死子树）。
  *
  * 本文件名里的 `shared` 是历史包袱（它一开始只守 `runtime/shared/`），改名要连带改路径引用，
  * 归入台账 TB-013 的命名债，暂不动。
@@ -95,13 +111,18 @@ import { describe, expect, it } from 'vitest';
 
 const WEB_SRC = resolve(process.cwd(), 'src');
 const TEAM_DIR = join(WEB_SRC, 'pages', 'team');
+const CONVERSATION_DIR = join(TEAM_DIR, 'conversation');
+const HOOKS_DIR = join(TEAM_DIR, 'hooks');
+const DATA_DIR = join(TEAM_DIR, 'runtime', 'data');
+const RUNTIME_HOOKS_DIR = join(TEAM_DIR, 'runtime', 'hooks');
 const SHARED_DIR = join(TEAM_DIR, 'runtime', 'shared');
 const CONTROLS_DIR = join(TEAM_DIR, 'runtime', 'shell', 'controls');
-const DATA_DIR = join(TEAM_DIR, 'runtime', 'data');
-const TASKS_DIR = join(TEAM_DIR, 'runtime', 'tabs', 'tasks');
-const OVERVIEW_DIR = join(TEAM_DIR, 'runtime', 'tabs', 'overview');
 const HEADER_DIR = join(TEAM_DIR, 'runtime', 'shell', 'header');
-const CONVERSATION_OPS_DIR = join(TEAM_DIR, 'conversation', 'ops');
+const MODALS_DIR = join(TEAM_DIR, 'runtime', 'shell', 'modals');
+const SESSION_VIEW_DIR = join(TEAM_DIR, 'runtime', 'shell', 'session-view');
+const TABS_DIR = join(TEAM_DIR, 'runtime', 'tabs');
+const VIEWS_TEMPLATES_DIR = join(TEAM_DIR, 'views', 'templates');
+const VIEWS_WORKBENCH_DIR = join(TEAM_DIR, 'views', 'workbench');
 
 /**
  * 守卫覆盖的目录。
@@ -111,13 +132,18 @@ const CONVERSATION_OPS_DIR = join(TEAM_DIR, 'conversation', 'ops');
  * 处置不完就得登记进 `KNOWN_ORPHANS` —— 而那份清单一旦变成大杂烩，就失去「施工队列表」的意义。
  */
 const SCANNED_DIRS = [
+  CONVERSATION_DIR,
+  HOOKS_DIR,
+  DATA_DIR,
+  RUNTIME_HOOKS_DIR,
   SHARED_DIR,
   CONTROLS_DIR,
-  DATA_DIR,
-  TASKS_DIR,
-  OVERVIEW_DIR,
   HEADER_DIR,
-  CONVERSATION_OPS_DIR,
+  MODALS_DIR,
+  SESSION_VIEW_DIR,
+  TABS_DIR,
+  VIEWS_TEMPLATES_DIR,
+  VIEWS_WORKBENCH_DIR,
 ];
 
 /**
@@ -158,6 +184,13 @@ const TEST_ONLY_MODULES: string[] = [
   // 不删：连根拔要跟 TB-015 的整棵子树一起做，且卡在 `demo/sidebar-file-preview-demo.html`
   // 的人工决策上（见台账「四」）。
   'runtime/shell/header/WorkspaceSwitcher.tsx',
+  // 2026-12-10 扩根 `conversation/`（递归含 `extras/`）时查出：两件在 `pages/team/**` 内的
+  // 引用者只有各自的 `*.test.tsx`，生产入口为零 —— 属台账 TB-015 登记的 `conversation/extras`
+  // 死子树。同子树的 `TeamAssistantProcessOutline.tsx` **不**在此列：它的引用者是
+  // `TeamAssistantReplyCard.tsx`，属「被死模块引用」的二级形态（判据 1 的已知盲区），
+  // 连根拔时必须三件一起删，单删 ReplyCard 会把它变成新孤儿。
+  'conversation/extras/TeamAssistantReplyCard.tsx',
+  'conversation/extras/TeamMessageRoleHeader.tsx',
 ];
 
 /** NodeNext 口径下 import 说明符带 `.js`，候选扩展名要同时覆盖 `.ts` / `.tsx`。 */
@@ -244,7 +277,7 @@ function collectScannedModules(dir: string, referencedBy: Map<string, Set<string
     .map((file) => ({ file, referrers: referencedBy.get(file) ?? new Set<string>() }));
 }
 
-describe('runtime/shared + runtime/shell/{controls,header} + runtime/data + runtime/tabs + conversation/ops 模块存活守卫', () => {
+describe('pages/team 全域模块存活守卫（12 个扫描根）', () => {
   const referencedBy = buildReferenceMap(collectSourceFiles(TEAM_DIR));
   const modules = SCANNED_DIRS.flatMap((dir) => collectScannedModules(dir, referencedBy));
 
