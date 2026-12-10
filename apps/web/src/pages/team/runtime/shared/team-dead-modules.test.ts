@@ -3,9 +3,14 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 /**
- * 守卫：`runtime/shared/**` 不允许攒死代码。
+ * 守卫：`pages/team/**` 全域不允许攒死代码。
  *
- * 为什么需要这个测试：`runtime/shared/` 是「跨 tab 共享组件」目录，删掉最后一个使用者时
+ * **当前范围（2026-12-11 核）**：`SCANNED_DIRS` 12 个扫描根、覆盖 332 个非测试模块；
+ * `runtime/shell/sidebar/`、`views/` 顶层、`runtime/shell/` 顶层**尚未纳入**（原因见文末
+ * 「仍未纳入的三个落点」，缺的非递归扫描能力归台账 TB-020）。所以「本守卫全绿」**不等于**
+ * 「全 team 无死代码」—— 判全仓仍要「从 `main.tsx` 做可达性遍历」。
+ *
+ * 为什么需要这个测试：它起初只守 `runtime/shared/`（「跨 tab 共享组件」目录），删掉最后一个使用者时
  * 没有任何机制会提醒你，于是它悄悄攒了一批零引用模块 —— 2026-11-30 实测清出四个：
  * `WorkflowPackageSelector.tsx`（116 行）/ `BuddyCard.tsx`（81 行）/
  * `WorkflowTemplateEditor.tsx`（148 行）/ `AdapterConfigPanel.tsx`（78 行）。
@@ -105,8 +110,15 @@ import { describe, expect, it } from 'vitest';
  *   要覆盖这一层，得先给守卫加「非递归」模式（另立条目，不要在这里硬塞）。
  * 另：`conversation/extras` 的 2 条仅测试引用模块已登记进 `TEST_ONLY_MODULES`（同属 TB-015 死子树）。
  *
- * 本文件名里的 `shared` 是历史包袱（它一开始只守 `runtime/shared/`），改名要连带改路径引用，
- * 归入台账 TB-013 的命名债，暂不动。
+ * **文件名（2026-12-11，台账 TB-018）**：本文件原名把「只守 `runtime/shared/`」那个旧范围编进了
+ * 文件名（含 `shared` 与 `dead-modules` 两段），扩到 12 个根后文件名与职责差了一个数量级、按职责
+ * 搜不到它，故改名为 `team-dead-modules.test.ts`。旧名不再写在这里 —— 保留字面量会让
+ * 「`grep` 旧名是否还有残留」永远查不干净；改名溯源看台账 TB-018 与当日方案文档。
+ * 位置仍在 `runtime/shared/`：按 `team/AGENTS.md:14`，`team/` 根目录只允许放 `AGENTS.md`，
+ * 不要为了「看起来更配名字」把守卫挪到 team 根。
+ *
+ * 上面是它**唯一**的演进记录。加根 / 加登记时请在对应段落后**追加**，不要就地改写历史结论 ——
+ * 历史结论一旦被改写，后来人无法判断某条边界是「当时未知」还是「后来被推翻」。
  */
 
 const WEB_SRC = resolve(process.cwd(), 'src');
@@ -277,7 +289,8 @@ function collectScannedModules(dir: string, referencedBy: Map<string, Set<string
     .map((file) => ({ file, referrers: referencedBy.get(file) ?? new Set<string>() }));
 }
 
-describe('pages/team 全域模块存活守卫（12 个扫描根）', () => {
+// 标题由 SCANNED_DIRS 派生：加根时标题自动跟着变，避免又出现「标题写 12、实际 13」的漂移（TB-018）。
+describe(`pages/team 全域模块存活守卫（${SCANNED_DIRS.length} 个扫描根）`, () => {
   const referencedBy = buildReferenceMap(collectSourceFiles(TEAM_DIR));
   const modules = SCANNED_DIRS.flatMap((dir) => collectScannedModules(dir, referencedBy));
 

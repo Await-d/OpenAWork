@@ -12,7 +12,7 @@
  * `AdapterConfigPanel.tsx` 与 `WorkflowEditor.tsx` 两份**同名导出**的重复实现，按组件名 grep
  * 会数出虚假引用、并让人改到死的那一份；文件名对齐后这个混淆点消失。
  *
- * **不要往本文件加新导出**：`team-runtime-shared-dead-modules.test.ts` 的
+ * **不要往本文件加新导出**：`team-dead-modules.test.ts` 的
  * `EXPORT_CONVERGENCE` 登记表断言这里只允许 `AdapterConfigPanel`。要加导出，请先确认真实
  * 使用者再改登记表 —— 那条断言就是变更审阅点。
  */

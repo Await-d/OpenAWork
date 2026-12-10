@@ -1,7 +1,7 @@
 /**
  * team 运行时共享的样式 / 元信息常量。
  *
- * 导出面由 `team-runtime-shared-dead-modules.test.ts` 的 `EXPORT_CONVERGENCE` 锁住：
+ * 导出面由 `team-dead-modules.test.ts` 的 `EXPORT_CONVERGENCE` 锁住：
  * 每个导出都必须在 `pages/team/**` 内有真实消费者，新增导出要先确认真实使用者再改登记表。
  * （`CONV_TYPE_META` 已于 2026-12-09 按台账 TB-016 删除 —— 全仓零具名引用，
  *  会话卡片类型元信息实际由下面的 `MSG_TYPE_META` 承担，别再“补全”回来。）
