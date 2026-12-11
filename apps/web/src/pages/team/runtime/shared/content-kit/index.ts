@@ -34,7 +34,6 @@ export { MetricGrid, type MetricGridProps } from './MetricGrid.js';
 export { SectionPanel, type SectionPanelProps } from './SectionPanel.js';
 export { EmptyState, type EmptyStateProps } from './EmptyState.js';
 export { MiniBar, type MiniBarProps } from './MiniBar.js';
-export { Sparkline, type SparklineProps } from './Sparkline.js';
 export {
   SegmentedToggle,
   type SegmentedToggleProps,

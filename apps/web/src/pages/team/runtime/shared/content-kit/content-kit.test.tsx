@@ -6,7 +6,6 @@
  *   - StatCard：值/标签渲染、可点击下钻、active 态 aria-pressed、active 切换不触发样式告警
  *   - MiniBar：percent clamp（>100 / <0）
  *   - EmptyState：标题 + 说明渲染、SVG 图标优先级
- *   - Sparkline：空数组与正常数组都能渲染出 <svg>
  */
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -14,7 +13,6 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { StatCard } from './StatCard.js';
 import { MiniBar } from './MiniBar.js';
 import { EmptyState } from './EmptyState.js';
-import { Sparkline } from './Sparkline.js';
 
 afterEach(() => cleanup());
 
@@ -107,18 +105,5 @@ describe('content-kit · EmptyState', () => {
     expect(screen.getByTestId('empty-state-icon')).toBeTruthy();
     expect(screen.getByText('暂无工具调用数据')).toBeTruthy();
     expect(container.textContent).not.toContain('🗂️');
-  });
-});
-
-describe('content-kit · Sparkline', () => {
-  it('空数组也能渲染 svg', () => {
-    const { container } = render(<Sparkline values={[]} ariaLabel="趋势" />);
-    expect(container.querySelector('svg')).toBeTruthy();
-  });
-
-  it('正常数组渲染折线 path', () => {
-    const { container } = render(<Sparkline values={[1, 5, 2, 8, 3]} />);
-    const paths = container.querySelectorAll('path');
-    expect(paths.length).toBeGreaterThan(0);
   });
 });

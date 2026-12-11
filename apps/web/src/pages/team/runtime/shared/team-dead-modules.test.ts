@@ -347,9 +347,13 @@ describe(`pages/team 全域模块存活守卫（${SCANNED_DIRS.length} 个扫描
  * - `content-kit/content-kit-tokens.ts` 原记「11/20 死」→ 实际 **3/20 死**
  *   （`CK_ACCENT_SOFT` / `CK_ACCENT_BORDER` / `ckToneSoftBg`）；
  * - `content-kit/StatCard.tsx`（11 个消费者）/ `MiniBar.tsx`（1 个消费者）原记「只有自己单测在跑」→ 两者都活。
- * 复核后仍成立的死导出：`content-kit/Sparkline.tsx`（唯一引用者是 barrel + 自己的单测）、
- * `team-runtime-shared.tsx` 的 `SURFACE_STYLE`（仅同文件展开）与 `CONV_TYPE_META`（零引用，已删）、
- * 以及 `TeamIcons.tsx` 的 38 个未接线图标（抽样复核成立）。见台账 TB-016。
+ * 复核后仍成立的死导出中，`content-kit/` 那个零消费者的迷你折线图组件（唯一引用者是 barrel +
+ * 自己的单测）**已于 2026-12-12 按 TB-019 连根拔**：文件 + barrel 再导出 + 自己单测一并删除
+ * —— 组件名不写在这里，理由同 TB-018 处理旧文件名：保留字面量会让「按名 grep 是否还有残留」
+ * 永远查不干净，溯源看台账 TB-019 与 `team-20261212-TB019-*` 方案文档。它是「barrel 不是消费者」
+ * 这条判据的第一个实际战果 —— 文件级守卫全程判 `content-kit/` 存活，完全没看见它。余下仍成立的
+ * 死导出：`team-runtime-shared.tsx` 的 `SURFACE_STYLE`（仅同文件展开）与 `CONV_TYPE_META`
+ * （零引用，已删）、以及 `TeamIcons.tsx` 的 38 个未接线图标（抽样复核成立）。见台账 TB-016。
  * **教训**：barrel 自身**不是**消费者 —— 跳过 barrel 会把活组件误判成死代码（首测踩到的坑），
  * 把 barrel 当消费者则会漏掉真死导出，两个方向都得防。
  *
