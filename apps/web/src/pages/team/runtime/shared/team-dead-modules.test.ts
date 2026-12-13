@@ -5,10 +5,10 @@ import { describe, expect, it } from 'vitest';
 /**
  * 守卫：`pages/team/**` 全域不允许攒死代码。
  *
- * **当前范围（2026-12-11 核）**：`SCANNED_DIRS` 12 个扫描根、覆盖 332 个非测试模块；
- * `runtime/shell/sidebar/`、`views/` 顶层、`runtime/shell/` 顶层**尚未纳入**（原因见文末
- * 「仍未纳入的三个落点」，缺的非递归扫描能力归台账 TB-020）。所以「本守卫全绿」**不等于**
- * 「全 team 无死代码」—— 判全仓仍要「从 `main.tsx` 做可达性遍历」。
+ * **当前范围（2026-12-13 核）**：`SCANNED_DIRS` 14 个扫描根、覆盖 345 个非测试模块；
+ * 仅 `runtime/shell/sidebar/` 的 4 个模块**尚未纳入**（TB-015 死子树卡 `demo/**` 决策，见文末
+ * 「仍未纳入的落点」）。所以「本守卫全绿」**不等于**「全 team 无死代码」—— 判全仓仍要
+ * 「从 `main.tsx` 做可达性遍历」。
  *
  * 为什么需要这个测试：它起初只守 `runtime/shared/`（「跨 tab 共享组件」目录），删掉最后一个使用者时
  * 没有任何机制会提醒你，于是它悄悄攒了一批零引用模块 —— 2026-11-30 实测清出四个：
@@ -101,13 +101,27 @@ import { describe, expect, it } from 'vitest';
  * 6 个子目录，替代原先单列的 `tasks/` `overview/`）、`views/{templates,workbench}/`。
  * 覆盖非测试模块 142 → **332 个**，`KNOWN_ORPHANS` 仍为空表。
  *
- * **仍未纳入的三个落点（逐目录实测过，不是懒得加）**：
+ * **仍未纳入的三个落点（2026-12-10 状态；其中两条已于 2026-12-13 落地，见下一段）**：
  * - `runtime/shell/sidebar/`：`TeamSidebarWithFileTree.tsx` 零生产引用（台账 TB-015 死子树，卡
  *   `demo/sidebar-file-preview-demo.html` 的人工决策），加进来就得往 `KNOWN_ORPHANS` 里塞一条；
  * - `views/` 顶层：`TeamPageV2.tsx` / `TeamTemplatesPage.tsx` 由路由挂载（团队外引用 → 本口径误判孤儿），
  *   且 `TeamFusionSidePanel.tsx` 仅测试引用（TB-015）；
  * - `runtime/shell/` 顶层：`collectSourceFiles` 是递归的，加它会顺带把 `sidebar/` 拉进来。
  *   要覆盖这一层，得先给守卫加「非递归」模式（另立条目，不要在这里硬塞）。
+ *
+ * **2026-12-13（台账 TB-020）：上段三个落点解决了两个，根数 12 → 14** ——
+ * - 加了「非递归扫描根」能力：`SCANNED_DIRS` 的元素可以是 `string`（递归，原行为）或
+ *   `{ dir, recursive: false }`（只扫一层）。没有这个能力，`runtime/shell/` 顶层就永远纳不进守护：
+ *   递归加它会顺带扫进 `sidebar/`，那里的 TB-015 孤儿会立刻污染 `KNOWN_ORPHANS`。
+ *   扩根后 `runtime/shell/` 顶层 1 个模块（`team-runtime-shell-primitives.tsx`，3 处 team 内引用）
+ *   存活，`KNOWN_ORPHANS` 仍为空表。
+ * - `views/` 顶层 12 个模块用同一个非递归根纳管。其中 `TeamPageV2.tsx` / `TeamTemplatesPage.tsx`
+ *   在 team 内**确实零引用**（唯一挂载点是 `apps/web/src/routes/preloadable-route-modules.ts:125`
+ *   / `:130` 的动态 import），于是新增 `EXTERNAL_REFERENCED_MODULES` 登记表表达「团队外引用」——
+ *   这是「团队外引用口径」的落地方式：**登记而不是记成孤儿，且登记项必须确实零 team 内引用**
+ *   （双向判定）。`TeamFusionSidePanel.tsx` 仅测试引用，按 TB-015 登记进 `TEST_ONLY_MODULES`。
+ * - 仍未纳入：只剩 `runtime/shell/sidebar/`（4 个模块，卡 TB-015 的 `demo/**` 人工决策）。
+ *   加它之前必须先解决那些孤儿归属，否则 `KNOWN_ORPHANS` 会被迫塞进 4 条。
  * 另：`conversation/extras` 的 2 条仅测试引用模块已登记进 `TEST_ONLY_MODULES`（同属 TB-015 死子树）。
  *
  * **文件名（2026-12-11，台账 TB-018）**：本文件原名把「只守 `runtime/shared/`」那个旧范围编进了
@@ -128,13 +142,28 @@ const HOOKS_DIR = join(TEAM_DIR, 'hooks');
 const DATA_DIR = join(TEAM_DIR, 'runtime', 'data');
 const RUNTIME_HOOKS_DIR = join(TEAM_DIR, 'runtime', 'hooks');
 const SHARED_DIR = join(TEAM_DIR, 'runtime', 'shared');
+const SHELL_DIR = join(TEAM_DIR, 'runtime', 'shell');
 const CONTROLS_DIR = join(TEAM_DIR, 'runtime', 'shell', 'controls');
 const HEADER_DIR = join(TEAM_DIR, 'runtime', 'shell', 'header');
 const MODALS_DIR = join(TEAM_DIR, 'runtime', 'shell', 'modals');
 const SESSION_VIEW_DIR = join(TEAM_DIR, 'runtime', 'shell', 'session-view');
 const TABS_DIR = join(TEAM_DIR, 'runtime', 'tabs');
+const VIEWS_DIR = join(TEAM_DIR, 'views');
 const VIEWS_TEMPLATES_DIR = join(TEAM_DIR, 'views', 'templates');
 const VIEWS_WORKBENCH_DIR = join(TEAM_DIR, 'views', 'workbench');
+
+/**
+ * 扫描根。`string` = 递归扫描该目录（原行为）；`{ dir, recursive: false }` = **只扫该目录一层**。
+ *
+ * 为什么需要非递归形态（2026-12-13，台账 TB-020）：`runtime/shell/` 顶层与 `views/` 顶层都曾是
+ * 「加不进来」的落点 —— 递归加 `runtime/shell/` 会顺带把 `sidebar/` 扫进来（那里有 TB-015 的
+ * 孤儿 `TeamSidebarWithFileTree.tsx`，卡 `demo/**` 人工决策），扫进来就得往 `KNOWN_ORPHANS` 里塞；
+ * 递归加 `views/` 则会重复统计 `templates/` `workbench/` 两个已有递归根。
+ *
+ * 非递归根与已有递归根**不重叠**（前者不进子目录），所以同一模块不会被统计两次、孤儿列表
+ * 也不会出现重复项。
+ */
+type ScanRoot = string | { dir: string; recursive: false };
 
 /**
  * 守卫覆盖的目录。
@@ -143,7 +172,7 @@ const VIEWS_WORKBENCH_DIR = join(TEAM_DIR, 'views', 'workbench');
  * 「零引用集合恰等于 `KNOWN_ORPHANS`」，扩根等于一次性把这批孤儿摊到台面上，
  * 处置不完就得登记进 `KNOWN_ORPHANS` —— 而那份清单一旦变成大杂烩，就失去「施工队列表」的意义。
  */
-const SCANNED_DIRS = [
+const SCANNED_DIRS: ScanRoot[] = [
   CONVERSATION_DIR,
   HOOKS_DIR,
   DATA_DIR,
@@ -156,6 +185,9 @@ const SCANNED_DIRS = [
   TABS_DIR,
   VIEWS_TEMPLATES_DIR,
   VIEWS_WORKBENCH_DIR,
+  // 2026-12-13（台账 TB-020）：只扫一层 —— 递归会连 `sidebar/` 一起拉进来。
+  { dir: SHELL_DIR, recursive: false },
+  { dir: VIEWS_DIR, recursive: false },
 ];
 
 /**
@@ -171,6 +203,32 @@ const SCANNED_DIRS = [
  * 东西；只有真的查实为死代码、但本轮不能删时，才登记。
  */
 const KNOWN_ORPHANS: Record<string, string> = {};
+
+/**
+ * 「团队外引用」登记表（相对 `TEAM_DIR`，正斜杠）→ 外部引用者说明。
+ *
+ * 本守卫的引用图**只扫 `pages/team/**`**（口径见文件头），所以由路由 / 其它页面挂载的模块
+ * 在本口径下会显示成零引用。这类模块**不是**死代码，但也不能因此把判据放宽成「零引用即放过」：
+ * 于是单独登记 —— `KNOWN_ORPHANS` 记「真死、待处置」，本表记「活、但引用源在 team 外」。
+ *
+ * 判据是**双向**的（两条都成立才算绿）：
+ * 1. 每个登记项必须确实零 team 内引用 —— 一旦 team 内出现真实 import，这条豁免理由就不存在了，
+ *    留着登记会永久掩盖内部引用，必须删掉该条；
+ * 2. 零引用集合扣掉本表后必须恰等于 `KNOWN_ORPHANS`。
+ * 两个方向都卡住，才不会有「新攒一个零引用模块、往本表里一塞就变绿」的橡皮章路径。
+ *
+ * 加登记项的最低要求：能指出 `pages/team/**` 之外的**具体**引用点（文件 + 行号），
+ * 只写「路由挂载」而不给位置的一律视为无效登记。
+ */
+const EXTERNAL_REFERENCED_MODULES: Record<string, string> = {
+  'views/TeamPageV2.tsx':
+    'team 页面主入口，由路由表动态挂载：`apps/web/src/routes/preloadable-route-modules.ts:125`' +
+    "（`() => import('../pages/team/views/TeamPageV2.js')`）。team 内没有 import 它是**正确**的 ——" +
+    '它是入口，不是被组装件。',
+  'views/TeamTemplatesPage.tsx':
+    '模板管理页，同样由路由表动态挂载：`apps/web/src/routes/preloadable-route-modules.ts:130`。' +
+    '与 `TeamPageV2.tsx` 同属路由级入口，team 内零引用属预期。',
+};
 
 /**
  * 允许「只被测试引用」的模块（相对 `TEAM_DIR`，正斜杠）。
@@ -203,6 +261,10 @@ const TEST_ONLY_MODULES: string[] = [
   // 连根拔时必须三件一起删，单删 ReplyCard 会把它变成新孤儿。
   'conversation/extras/TeamAssistantReplyCard.tsx',
   'conversation/extras/TeamMessageRoleHeader.tsx',
+  // 2026-12-13 扩根 `views/`（非递归）时查出：`TeamFusionSidePanel.tsx` 在 `pages/team/**` 内的
+  // 唯一引用者是自己的 `TeamFusionSidePanel.test.tsx`，生产入口为零 —— 同属台账 TB-015 的死子树。
+  // 本轮只让事实显性化，不删：连根拔要与 `views/` 那棵子树的接线判断一起做。
+  'views/TeamFusionSidePanel.tsx',
 ];
 
 /** NodeNext 口径下 import 说明符带 `.js`，候选扩展名要同时覆盖 `.ts` / `.tsx`。 */
@@ -217,12 +279,12 @@ function isTestFile(file: string): boolean {
   return TEST_FILE_PATTERN.test(file);
 }
 
-function collectSourceFiles(dir: string): string[] {
+function collectSourceFiles(dir: string, recursive = true): string[] {
   const files: string[] = [];
   for (const entry of readdirSync(dir)) {
     const fullPath = join(dir, entry);
     if (statSync(fullPath).isDirectory()) {
-      files.push(...collectSourceFiles(fullPath));
+      if (recursive) files.push(...collectSourceFiles(fullPath, true));
       continue;
     }
     if (fullPath.endsWith('.ts') || fullPath.endsWith('.tsx')) {
@@ -283,8 +345,17 @@ function toTeamRelative(file: string): string {
   return relative(TEAM_DIR, file).split('\\').join('/');
 }
 
-function collectScannedModules(dir: string, referencedBy: Map<string, Set<string>>) {
-  return collectSourceFiles(dir)
+interface ResolvedScanRoot {
+  dir: string;
+  recursive: boolean;
+}
+
+function collectScanRoots(roots: ScanRoot[]): ResolvedScanRoot[] {
+  return roots.map((root) => (typeof root === 'string' ? { dir: root, recursive: true } : root));
+}
+
+function collectScannedModules(root: ResolvedScanRoot, referencedBy: Map<string, Set<string>>) {
+  return collectSourceFiles(root.dir, root.recursive)
     .filter((file) => !isTestFile(file))
     .map((file) => ({ file, referrers: referencedBy.get(file) ?? new Set<string>() }));
 }
@@ -292,15 +363,37 @@ function collectScannedModules(dir: string, referencedBy: Map<string, Set<string
 // 标题由 SCANNED_DIRS 派生：加根时标题自动跟着变，避免又出现「标题写 12、实际 13」的漂移（TB-018）。
 describe(`pages/team 全域模块存活守卫（${SCANNED_DIRS.length} 个扫描根）`, () => {
   const referencedBy = buildReferenceMap(collectSourceFiles(TEAM_DIR));
-  const modules = SCANNED_DIRS.flatMap((dir) => collectScannedModules(dir, referencedBy));
+  const modules = collectScanRoots(SCANNED_DIRS).flatMap((root) =>
+    collectScannedModules(root, referencedBy),
+  );
 
-  it('零引用模块集合必须恰等于 KNOWN_ORPHANS 登记', () => {
-    const orphans = modules
+  it('零引用模块集合必须恰等于 KNOWN_ORPHANS 登记（团队外引用已登记的先扣除）', () => {
+    const zeroReferenced = modules
       .filter(({ referrers }) => referrers.size === 0)
       .map(({ file }) => toTeamRelative(file))
       .sort();
 
+    const externallyReferenced = new Set(Object.keys(EXTERNAL_REFERENCED_MODULES));
+    const orphans = zeroReferenced.filter((entry) => !externallyReferenced.has(entry));
+
     expect(orphans).toEqual(Object.keys(KNOWN_ORPHANS).sort());
+  });
+
+  it('EXTERNAL_REFERENCED_MODULES 登记项必须确实零团队内引用且写明外部引用者', () => {
+    const zeroReferenced = new Set(
+      modules
+        .filter(({ referrers }) => referrers.size === 0)
+        .map(({ file }) => toTeamRelative(file)),
+    );
+
+    for (const [entry, externalReferrer] of Object.entries(EXTERNAL_REFERENCED_MODULES)) {
+      expect(existsSync(join(TEAM_DIR, entry)), `登记项已不存在：${entry}`).toBe(true);
+      expect(externalReferrer.trim().length, `登记项缺外部引用者说明：${entry}`).toBeGreaterThan(0);
+      // 反向判定：一旦 team 内出现真实 import，这条登记就过期了 —— 留着会永久掩盖内部引用。
+      expect(zeroReferenced.has(entry), `登记项已在 team 内被引用，请删除过期登记：${entry}`).toBe(
+        true,
+      );
+    }
   });
 
   it('KNOWN_ORPHANS 登记项必须仍然存在且写明原因', () => {
