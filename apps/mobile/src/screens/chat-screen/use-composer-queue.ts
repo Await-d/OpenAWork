@@ -21,6 +21,7 @@ import { createComposerQueueClient, createRandomUuid } from '@openAwork/web-clie
 import {
   appendQueuedMessage,
   headOfQueue,
+  moveQueuedMessage,
   QUEUE_FLUSH_RETRY_MS,
   removeQueuedMessage,
   resolveMobileSessionBusyState,
@@ -29,6 +30,7 @@ import {
   shouldFlushQueue,
   toQueuedComposerMessage,
   type QueueClaimOutcome,
+  type QueueMoveDirection,
   type QueuedComposerMessage,
 } from './composer-queue';
 
@@ -78,6 +80,13 @@ export interface ComposerQueue {
   items: QueuedComposerMessage[];
   /** 撤回一条（本地先摘、服务端 best-effort）。 */
   remove: (itemId: string) => void;
+  /**
+   * 上移 / 下移一条，并把整队顺序同步给网关。
+   *
+   * 顺序决定「空闲后先发哪一条」，因此真相源必须是网关：本地先重排给出即时反馈，
+   * 网关拒绝即回滚、快照过期（409）即重读。
+   */
+  move: (itemId: string, direction: QueueMoveDirection) => void;
 }
 
 export function useComposerQueue(options: UseComposerQueueOptions): ComposerQueue {
@@ -211,6 +220,60 @@ export function useComposerQueue(options: UseComposerQueueOptions): ComposerQueu
     [accessToken, client, sessionId],
   );
 
+  const move = useCallback(
+    (itemId: string, direction: QueueMoveDirection) => {
+      // 先算目标顺序再落地：reorder 要的是**整队**顺序，而 setState 的 updater 不一定同步执行。
+      const previous = items;
+      const next = moveQueuedMessage(previous, itemId, direction);
+      if (next === previous) {
+        return;
+      }
+      const previousIds = previous.map((entry) => entry.id);
+      const nextIds = next.map((entry) => entry.id);
+      setItems(next);
+      if (!client || !accessToken) {
+        return;
+      }
+      void client
+        .reorder(accessToken, sessionId, nextIds)
+        .then((applied) => {
+          // null = 网关回 409：本地快照与当前队列不同集（另一端刚入队 / 消费过）。
+          // 重读一次用服务端顺序覆盖，而不是把这份乐观顺序留在界面上。
+          if (applied) {
+            return;
+          }
+          return client
+            .list(accessToken, sessionId)
+            .then((remote) => {
+              if (canApplySessionMutation(sessionId)) {
+                setItems(remote.map(toQueuedComposerMessage));
+              }
+            })
+            .catch((error: unknown) => {
+              console.warn('移动端待发队列重水合失败', error);
+            });
+        })
+        .catch((error: unknown) => {
+          console.warn('移动端待发队列顺序同步失败，回滚本地顺序', error);
+          if (!canApplySessionMutation(sessionId)) {
+            return;
+          }
+          // 按 id 顺序回滚：期间新入队的条目（不在 previousIds 里）保留在队尾，
+          // 直接写回整个旧数组会把它们丢掉。
+          setItems((prev) => {
+            const byId = new Map(prev.map((entry) => [entry.id, entry]));
+            const known = new Set(previousIds);
+            const restored = previousIds.flatMap((id) => {
+              const entry = byId.get(id);
+              return entry ? [entry] : [];
+            });
+            return [...restored, ...prev.filter((entry) => !known.has(entry.id))];
+          });
+        });
+    },
+    [accessToken, canApplySessionMutation, client, items, sessionId],
+  );
+
   /**
    * 消费队首：claim → 发送 → 出队，一次一条。
    *
@@ -307,5 +370,5 @@ export function useComposerQueue(options: UseComposerQueueOptions): ComposerQueu
     void flush();
   }, [flush, retryTick]);
 
-  return { enqueue, items, remove };
+  return { enqueue, items, move, remove };
 }

@@ -15,16 +15,22 @@ import { ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-nati
 import { colors } from '../../theme/colors';
 import { radii } from '../../theme/radii';
 import { textPresets } from '../../theme/typography';
-import type { QueuedComposerMessage } from './composer-queue';
+import type { QueueMoveDirection, QueuedComposerMessage } from './composer-queue';
 
 interface ComposerQueueListProps {
   /** 已排队的消息（FIFO，第一条会最先发出）。 */
   items: QueuedComposerMessage[];
+  /**
+   * 上移 / 下移一条（缺省时不渲染移位按钮）。
+   *
+   * 顺序决定「空闲后先发哪一条」，落库由宿主经网关「PATCH /composer-queue/order」完成。
+   */
+  onMove?: (itemId: string, direction: QueueMoveDirection) => void;
   /** 撤回某一条（按 id）。空文本条目也必须能撤——否则它会永远占着队首。 */
   onRemove: (itemId: string) => void;
 }
 
-export function ComposerQueueList({ items, onRemove }: ComposerQueueListProps) {
+export function ComposerQueueList({ items, onMove, onRemove }: ComposerQueueListProps) {
   if (items.length === 0) {
     return null;
   }
@@ -46,6 +52,32 @@ export function ComposerQueueList({ items, onRemove }: ComposerQueueListProps) {
             <Text style={styles.rowText} numberOfLines={2}>
               {item.text.trim().length > 0 ? item.text : '（无文本内容）'}
             </Text>
+            {onMove && items.length > 1 && (
+              <>
+                <TouchableOpacity
+                  accessibilityLabel={`把第 ${index + 1} 条提前`}
+                  accessibilityRole="button"
+                  accessibilityState={{ disabled: index === 0 }}
+                  disabled={index === 0}
+                  hitSlop={{ top: 8, bottom: 8, left: 6, right: 6 }}
+                  onPress={() => onMove(item.id, 'up')}
+                  style={[styles.rowMove, index === 0 && styles.rowMoveDisabled]}
+                >
+                  <Ionicons name="chevron-up" size={14} color={colors.textMuted} />
+                </TouchableOpacity>
+                <TouchableOpacity
+                  accessibilityLabel={`把第 ${index + 1} 条延后`}
+                  accessibilityRole="button"
+                  accessibilityState={{ disabled: index === items.length - 1 }}
+                  disabled={index === items.length - 1}
+                  hitSlop={{ top: 8, bottom: 8, left: 6, right: 6 }}
+                  onPress={() => onMove(item.id, 'down')}
+                  style={[styles.rowMove, index === items.length - 1 && styles.rowMoveDisabled]}
+                >
+                  <Ionicons name="chevron-down" size={14} color={colors.textMuted} />
+                </TouchableOpacity>
+              </>
+            )}
             <TouchableOpacity
               accessibilityLabel={`撤回第 ${index + 1} 条待发送消息`}
               accessibilityRole="button"
@@ -109,4 +141,12 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
+  rowMove: {
+    width: 20,
+    height: 20,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  /** 队首不可上移 / 队尾不可下移：保留可见（用户能看到有这个操作）但弱化。 */
+  rowMoveDisabled: { opacity: 0.28 },
 });

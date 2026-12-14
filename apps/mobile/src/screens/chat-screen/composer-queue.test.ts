@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   appendQueuedMessage,
   headOfQueue,
+  moveQueuedMessage,
   QUEUE_FLUSH_RETRY_MS,
   removeQueuedMessage,
   resolveMobileSessionBusyState,
@@ -124,6 +125,41 @@ describe('removeQueuedMessage', () => {
   it('可以移除队首，剩下的仍然是 FIFO', () => {
     const next = removeQueuedMessage(queueOf('a', 'b', 'c'), 'a');
     expect(headOfQueue(next)?.id).toBe('b');
+  });
+});
+
+describe('moveQueuedMessage', () => {
+  it('上移 / 下移交换相邻两条，其余顺序不变', () => {
+    const up = moveQueuedMessage(queueOf('a', 'b', 'c'), 'b', 'up');
+    expect(up.map((entry) => entry.id)).toEqual(['b', 'a', 'c']);
+
+    const down = moveQueuedMessage(queueOf('a', 'b', 'c'), 'b', 'down');
+    expect(down.map((entry) => entry.id)).toEqual(['a', 'c', 'b']);
+  });
+
+  it('移动到队首后它就是下一个被发出的条目', () => {
+    const next = moveQueuedMessage(queueOf('a', 'b', 'c'), 'c', 'up');
+    const head = moveQueuedMessage(next, 'c', 'up');
+    expect(headOfQueue(head)?.id).toBe('c');
+  });
+
+  it('队首上移 / 队尾下移返回原引用（不触发重渲染与 flush 重入）', () => {
+    const original = queueOf('a', 'b', 'c');
+    expect(moveQueuedMessage(original, 'a', 'up')).toBe(original);
+    expect(moveQueuedMessage(original, 'c', 'down')).toBe(original);
+  });
+
+  it('id 不存在 / 单条队列返回原引用', () => {
+    const original = queueOf('a', 'b');
+    expect(moveQueuedMessage(original, 'zzz', 'up')).toBe(original);
+    const single = queueOf('only');
+    expect(moveQueuedMessage(single, 'only', 'up')).toBe(single);
+  });
+
+  it('不修改入参数组', () => {
+    const original = queueOf('a', 'b');
+    moveQueuedMessage(original, 'b', 'up');
+    expect(original.map((entry) => entry.id)).toEqual(['a', 'b']);
   });
 });
 

@@ -5,7 +5,7 @@ import { MobileAttachmentBar } from '../../components/MobileAttachmentBar';
 import type { MobileAttachmentItem } from '../../components/MobileAttachmentBar';
 import { MOBILE_PROMPT_TEMPLATES } from '../chat-message-actions';
 import { colors } from '../../theme/colors';
-import type { QueuedComposerMessage } from './composer-queue';
+import type { QueueMoveDirection, QueuedComposerMessage } from './composer-queue';
 import { ComposerQueueList } from './composer-queue-ui';
 import { styles } from './styles';
 
@@ -46,6 +46,8 @@ interface ChatComposerProps {
   queueInsteadOfSend: boolean;
   /** 撤回某一条待发消息。 */
   removeQueuedMessage: (itemId: string) => void;
+  /** 上移 / 下移一条待发消息（顺序落库在网关）。 */
+  moveQueuedMessage: (itemId: string, direction: QueueMoveDirection) => void;
 }
 
 export function ChatComposer({
@@ -65,6 +67,7 @@ export function ChatComposer({
   handleQueueMessage,
   queuedMessages,
   removeQueuedMessage,
+  moveQueuedMessage,
   queueInsteadOfSend,
 }: ChatComposerProps) {
   return (
@@ -76,7 +79,11 @@ export function ChatComposer({
         />
       )}
 
-      <ComposerQueueList items={queuedMessages} onRemove={removeQueuedMessage} />
+      <ComposerQueueList
+        items={queuedMessages}
+        onMove={moveQueuedMessage}
+        onRemove={removeQueuedMessage}
+      />
 
       <View style={styles.inputRow}>
         <TouchableOpacity style={styles.iconBtn} onPress={handleAddAttachment}>

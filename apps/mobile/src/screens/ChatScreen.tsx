@@ -1457,6 +1457,7 @@ export function ChatScreen({ sessionId }: ChatScreenProps) {
           queueInsteadOfSend={queueInsteadOfSend}
           queuedMessages={composerQueue.items}
           removeQueuedMessage={composerQueue.remove}
+          moveQueuedMessage={composerQueue.move}
         />
 
         <MobileCompanionStage

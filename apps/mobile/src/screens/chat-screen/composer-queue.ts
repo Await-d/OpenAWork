@@ -142,6 +142,42 @@ export function removeQueuedMessage(
   return next.length === queue.length ? queue : next;
 }
 
+/** 队列条目的可移动方向。 */
+export type QueueMoveDirection = 'down' | 'up';
+
+/**
+ * 上下移动一条待发消息（返回新数组）。
+ *
+ * 三个「无变化」都返回**原数组引用**：找不到条目、越界（队首上移 / 队尾下移）、
+ * 以及调用方写作 `setQueue((prev) => move(prev, id, dir))` 时——那些是用户点到了
+ * 边界按钮，不该触发一次重渲染，更不该触发 flush 重入。
+ *
+ * 网关侧顺序由 `client.reorder` 落库；本函数只负责本地那份缓存的即时反馈。
+ */
+export function moveQueuedMessage(
+  queue: QueuedComposerMessage[],
+  itemId: string,
+  direction: QueueMoveDirection,
+): QueuedComposerMessage[] {
+  const fromIndex = queue.findIndex((item) => item.id === itemId);
+  if (fromIndex < 0) {
+    return queue;
+  }
+  const toIndex = direction === 'up' ? fromIndex - 1 : fromIndex + 1;
+  if (toIndex < 0 || toIndex >= queue.length) {
+    return queue;
+  }
+  const next = [...queue];
+  const moved = next[fromIndex];
+  const displaced = next[toIndex];
+  if (moved === undefined || displaced === undefined) {
+    return queue;
+  }
+  next[fromIndex] = displaced;
+  next[toIndex] = moved;
+  return next;
+}
+
 /** 队首条目（FIFO：只发队首，顺序不可打乱）。 */
 export function headOfQueue(queue: QueuedComposerMessage[]): QueuedComposerMessage | null {
   return queue[0] ?? null;
