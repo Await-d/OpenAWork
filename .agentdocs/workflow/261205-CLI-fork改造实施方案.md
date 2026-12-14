@@ -240,13 +240,32 @@ crates/codegen/
 
 **处置**：T-01 优先选「复制到独立目录后再改」，保持 `temp/grok-build` 只读不变，261202 的约定继续成立。
 
-### 6.2 决策门记录（待填）
+### 6.2 决策门记录
 
-| 决策 | 待定值 | 状态 |
+| 决策 | 取值 | 状态 |
 |---|---|---|
-| D-01 改造落点 | — | 🟡 Pending |
-| D-02 品牌名 / 二进制名 / 前缀 | — | 🟡 Pending |
-| D-03 网关协议细节 | — | 🟡 Pending |
+| **D-01 改造落点** | `cli/`（`rsync` 自 `temp/grok-build`，排除 `.git` 与 `target`；`temp/grok-build` 保持只读） | ✅ 已定 |
+| **D-02 品牌命名** | 二进制 `oaw` / 显示名 `OpenAWork CLI` / env 前缀 `OAW_` / home `~/.oaw` / 系统配置 `/etc/oaw` | ✅ 已定（**可一键替换**：只改 `xai-dirs::brand` 与 `cli.rs` 两处） |
+| **D-03 网关协议细节** | 假设 SSE + 自定义 JSON 帧，P3 用 fixture 驱动；真实协议待补 | 🟡 假设值（不阻塞 P1/P2） |
+
+**落点选择的理由**：`261202` 已把 `temp/grok-build` 声明为「只读参考库」。原地改会破坏那个约定；
+复制到 `cli/` 后两条工作流互不干扰。代价是没有 `.git` 历史，用 `cli/UPSTREAM.md` 记录上游来源与
+vendor-style 同步策略。
+
+### 6.6 执行记录（2026-12-04）
+
+| 任务 | 结果 | 证据 |
+|---|---|---|
+| T-04 | ✅ | `cli/UPSTREAM.md` 记录 `SOURCE_REV 559751f` + 上游 HEAD `2bdd1d6` + 同步策略（无 `.git`，改为文档溯源） |
+| T-05 | ✅ | `cargo check -p xai-grok-pager-bin` exit 0，`Finished dev profile in 3m 48s` |
+| T-06 | ✅ | protoc 28.3 经 `$PROTOC` 生效；未装 dotslash（`find_protoc()` 三级软回退，仅 `build.rs:47` 是硬失败） |
+| T-08 | ✅ | `[[bin]] name = "oaw"`、`default-run = "oaw"` |
+| T-09 | ✅ | `#[command(name = "oaw", about = "OpenAWork CLI")]` |
+| T-10 | ✅ | 新增 `xai_dirs::brand` 模块 + `brand_env_os()` 双读；`~/.grok` → `~/.oaw` |
+
+**T-09 的隐藏坑（已修）**：`parse_cli()` 里另有一处硬编码白名单
+`.filter(|n| *n == "grok" || *n == "agent").unwrap_or("grok")`。只改 `#[command(name)]` 而不改它，
+`--help` 的 usage 行仍会显示 `grok`（因为 argv[0] 是 `oaw` 不匹配白名单 → fallback 到 `grok`）。
 
 ### 6.3 风险登记
 

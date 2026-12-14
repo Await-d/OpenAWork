@@ -30,9 +30,8 @@ apps/web/src/pages/team/runtime/shared/team-dead-modules.test.ts:350          �
 
 | 模块 | 真实消费者 | 处置 |
 | --- | --- | --- |
-| `content-kit/MetricGrid.tsx` | 12 个（metrics / overview 两个 tab） | **保留**，删它会打断两个 tab |
-| `content-kit/StatCard.tsx` | 11 个 | 保留 |
-| `content-kit/MiniBar.tsx` | 1 个 | 保留 |
+| `MetricGrid.tsx` | 12 个（metrics / overview 两个 tab） | **保留**，删它会打断两个 tab |
+| `StatCard.tsx` / `MiniBar.tsx` | 11 个 / 1 个 | 保留 |
 
 ---
 
@@ -43,10 +42,8 @@ apps/web/src/pages/team/runtime/shared/team-dead-modules.test.ts:350          �
 1. **删文件** `runtime/shared/content-kit/Sparkline.tsx`（94 行）
 2. **去再导出** `runtime/shared/content-kit/index.ts:37`
    `export { Sparkline, type SparklineProps } from './Sparkline.js';`
-3. **清测试** `runtime/shared/content-kit/content-kit.test.tsx`
-   - `:17` 的 `import { Sparkline } from './Sparkline.js';`
-   - `:113-124` 的 `describe('content-kit · Sparkline', …)` 整块（2 例）
-   - `:9` 文件头注释里 `- Sparkline：空数组与正常数组都能渲染出 <svg>` 一行
+3. **清测试** `runtime/shared/content-kit/content-kit.test.tsx` 三处：`:17` 的 import、
+   `:113-124` 的 `describe('content-kit · Sparkline', …)` 整块（2 例）、`:9` 文件头那行覆盖说明
 
 附带同步一处**文档性**内容（同目录、同一 commit）：
 
@@ -94,15 +91,29 @@ apps/web/src/pages/team/runtime/shared/team-dead-modules.test.ts:350          �
 1. **不动** `TeamIcons.tsx` 的 38 个未接线图标、`content-kit-tokens.ts` 的 3 个死 token
    —— 属产品 / 设计侧决定，见台账「四」。
 2. **不动** `MetricGrid` / `StatCard` / `MiniBar` —— 三者均有真实消费者。
-3. **不推广** `EXPORT_CONVERGENCE` 到全 `content-kit/` —— `content-kit/index.ts` 里
-   `CK_ACCENT_SOFT` / `CK_ACCENT_BORDER` / `ckToneSoftBg` 仍在等待产品定性，硬套断言
-   只会逼出一段白名单橡皮章。
+3. **不推广** `EXPORT_CONVERGENCE` 到全 `content-kit/`：`CK_ACCENT_SOFT` / `CK_ACCENT_BORDER` /
+   `ckToneSoftBg` 三个 token 仍等产品定性，硬套断言只会逼出白名单橡皮章。
 4. **不改** `packages/**` 里任何注释（`packages/web-client/src/team/team-runtime.ts:12` 的
    失真注释仍挂「四、需要人工决策」）。
 5. **不碰** TB-015 卡在 demo 决策上的侧边栏死子树。
 
 ---
 
-## 六、执行记录
+## 六、执行记录（2026-12-12 实测）
 
-（执行后回填）
+| 判据 | 结论与证据 |
+| --- | --- |
+| 5 反证 | ✅ 只删文件、留 barrel → **恰好两条** `TS2307: Cannot find module './Sparkline.js'`，落在 `index.ts(37,48)` 与 `content-kit.test.tsx(17,27)` |
+| 4 typecheck | ✅ 0 错误（基线与改后各跑一次，均 0） |
+| 1 grep 零命中 | ✅ 首次还剩 1 条（守卫注释字面量），按 TB-018 惯例改成不带名字 → `GREP_EXIT=1` |
+| 2 content-kit 单测 | ✅ 8 例全绿（原 10 例，减的正是那 2 例） |
+| 3 守卫单测 | ✅ 5 例全绿（`team-dead-modules.test.ts`） |
+| 全量测试 | ⚠️ 915/916 文件、9821 passed / 2 failed；2 条全在 `components/conversation-runtime/messages/support.test.ts`，属**他人进行中**的 `snapshot-reconciliation.ts`（`M`，+105/-13），该测试与实现本身零改动、`grep pages/team` 零命中 ⇒ 与本轮无关，与台账「四」既有失败逐字一致 |
+
+**计划外发现**：判据表原写「8 例 → 6 例」是笔误，基线实为 **10 例**（StatCard 4 + MiniBar 2 +
+EmptyState 2 + Sparkline 2），删后 8 例，已更正。**浏览器验收不做**：纯删除、零像素变化，
+不属「布局 / 尺寸 / 省略号 / 主题变量解析 / 三视口」五类。
+
+**巡检结论（未新增条目）**：同口径复核 `content-kit/` 余下 6 个组件 —— `EmptyState`（29 处引用）/
+`StatCard`（11）/ `MetricGrid`（12）/ `SectionPanel`（4）/ `SegmentedToggle`（7）/ `MiniBar`（1）
+**全部有真实生产消费者**，无第二个同类死角，这条线到此为止。

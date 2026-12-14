@@ -113,14 +113,16 @@ totalTokens  = inputTokens + outputTokens
 
 压缩请求本身是链路上最大的一次请求（它读的正是接近窗口上限的历史），因此有**独立预算**：
 
-| 参数         | 公式                                                    |
-| ------------ | ------------------------------------------------------- |
-| 输出上限     | `min(route.maxTokens, 8_000, max(1_024, 窗口 × 0.15))`  |
-| 输入单批上限 | `max(min(4_000, 窗口×0.5), 窗口 × 0.6 − 输出 − 2_000)`  |
-| 超预算处理   | map-reduce 贪心分批（`splitConversationForCompaction`） |
-| 超时         | 120s（上限 240s，**压在 5 分钟 reservation 租约以内**） |
-| 瞬时重试     | 2 次，500ms 指数退避封顶 8s                             |
-| 图片折算     | 1_000 tokens / 张                                       |
+| 参数           | 公式                                                               |
+| -------------- | ------------------------------------------------------------------ |
+| 输出上限       | `min(route.maxTokens, 8_000, max(1_024, 窗口 × 0.15))`             |
+| 输入单批上限   | `max(min(4_000, 窗口×0.5), 窗口 × 0.6 − 输出 − 2_000)`             |
+| 超预算处理     | map-reduce 贪心分批（`splitConversationForCompaction`）            |
+| 超时（单批）   | 120s（`OPENAWORK_COMPACTION_TIMEOUT_MS` 可覆盖，夹取到 600s 上限） |
+| 超时（总截止） | 单批 × 批次数，被 `MAX_COMPACTION_LLM_TIMEOUT_MS = 600s` 夹住      |
+| 帧间隔超时     | 单批 × 75%，夹在 `[30s, 180s]`（默认 120s 单批 → 90s）             |
+| 瞬时重试       | 2 次，500ms 指数退避封顶 8s                                        |
+| 图片折算       | 1_000 tokens / 张                                                  |
 
 ### 4.3 各层次级阈值
 
@@ -512,7 +514,9 @@ preserveRecentTokens > 0  →  selectTailByTokenBudget
 | `existing` + `status === 'completed'` | 校验 `compactionBoundary`（`lastCompactionSignature` + `lastCompactionAt` + `lastCompactionLlmSummary` + `compactionMemory`）是否与完成时一致；不一致 → `committed: false` |
 | 无                                    | 新建 `status = 'reserved'`                                                                                                                                                 |
 
-`COMPACTION_RESERVATION_LEASE_MINUTES = 5` —— 这解释了为什么 `MAX_COMPACTION_LLM_TIMEOUT_MS = 240_000`（4 分钟）：**必须压在 5 分钟租约以内**，否则一次慢压缩会先被自己的租约判成过期。
+`COMPACTION_RESERVATION_LEASE_MINUTES = 5` 是租约的**基础时长**，但已被 `COMPACTION_RESERVATION_HEARTBEAT_MS = 60_000` 的心跳续期改写成「活性信号」：只要执行还在跑就续期，进程死了才自然过期。因此 `MAX_COMPACTION_LLM_TIMEOUT_MS = 600_000`（10 分钟）**不再受 5 分钟租约限制**——租约的职责是回收崩溃进程的僵尸 reservation，不是给压缩时长设上限（推理模型在长上下文压缩上思考几分钟是正常行为）。
+
+历史值 `240_000`（4 分钟）来自租约还是固定墙钟的年代，当时必须留 60s 余量压在 5 分钟内；心跳落地后该约束已解除。
 
 ---
 

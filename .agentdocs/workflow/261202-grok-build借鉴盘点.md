@@ -141,7 +141,7 @@ OpenAWork 只有应用层 `tool-sandbox`。策略文件方案已把它登记为*
 
 | Grok crate | Grok 能力 | OpenAWork 现状 | 差什么 |
 | --- | --- | --- | --- |
-| `xai-prompt-queue` | 排队消息**合并发送**（`CombineGate` 按 `is_plain_prompt` / `is_synthetic` 判可合并性，`\n\n` 分隔，`COMBINED_DISPLAY_TEXTS_META` 保留原文展示） | ✅ 已落地（`composer-queue-auto-run.ts` 的 `collectCombinableFollowers`） | **只合并发送、不拆气泡**（见下） |
+| `xai-prompt-queue` | 排队消息**合并发送**（`CombineGate` 按 `is_plain_prompt` / `is_synthetic` 判可合并性，`\n\n` 分隔，`COMBINED_DISPLAY_TEXTS_META` 保留原文展示） | ⛔ **已回退**（曾落地 `composer-queue-auto-run.ts` 的 `collectCombinableFollowers`） | 产品要求**不合并**：队列消息一条一条发出（见下） |
 | `xai-hunk-tracker` | 文件 hunk 级**归因**（agent 改的 vs 外部改的），`HunkTrackerActor` 独占 tokio 任务 | 有块级回滚（`buildRevertedFileContent`），无归因 | 审查面板现在把「agent 改的」和「你在编辑器里改的」混在一起 |
 | `xai-grok-mermaid` | Mermaid 源码 → PNG，**无 Node / 无 headless browser / 无网络**，`MermaidEngine` trait 可换引擎 | `packages/artifacts/src/artifact-content.ts` 只**识别** `.mmd` / `.mermaid` 类型，不渲染 | 真正的渲染 |
 | `xai-grok-image` | 图片字节校验：嗅探格式 + MIME 白名单 + **可选全像素解码**（抓只查文件头会漏的 CRC/IDAT 损坏） | 有 MIME 白名单 | 全像素解码校验 |
@@ -168,7 +168,17 @@ OpenAWork 只有应用层 `tool-sandbox`。策略文件方案已把它登记为*
 
 验收：`__tests__/compaction/compaction-transcript.test.ts`（16 例：两次压缩不重复统计 / 缺字段退化 / 空段 / 截断 / 索引表顺序）、`__tests__/routes/compaction-transcript-routes.test.ts`（6 例：401 / 404 / 无压缩 / 读到被压缩消息 / attachment / 非法 format 400）。
 
-### 落地细节：队列合并发送
+### 已回退：队列合并发送（按产品要求移除）
+
+> **2026-11 回退**：待发队列的消息必须**一条一条**追加发送，多条排队不得被合并成一条消息。
+> `collectCombinableFollowers` / `combineQueueItemTexts` 与 `MAX_COMBINED_QUEUE_ITEMS` /
+> `COMBINED_QUEUE_ITEM_SEPARATOR` 已从 `composer-queue-auto-run.ts` 删除，
+> `takeComposerQueueAutoRun` 恒为「一次只出队一条」。下面保留当时的落地记录作为历史，
+> **不要再照它实现**——排队顺序调整（`PATCH /sessions/:id/composer-queue/order`）
+> 只有在一对一发送时才有意义，合并会把界面上的先后边界在发送那一刻抹平。
+>
+> 回归护栏：`__tests__/session/composer-queue-auto-run.test.ts` 的「严格逐条消费（不合并发送）」
+> ——队首出队后其余条目必须留在队列里，且每条各扣一次预算。
 
 落点在 `session/composer-queue-auto-run.ts` 的 `collectCombinableFollowers` / `combineQueueItemTexts`，接在 `takeComposerQueueAutoRun` 的「claim 队首之后、扣预算之前」。
 
@@ -184,7 +194,7 @@ OpenAWork 只有应用层 `tool-sandbox`。策略文件方案已把它登记为*
 
 **与参考库的差异**：Grok 用 `COMBINED_DISPLAY_TEXTS_META` 保留原文分条展示；本项目只合并**发送**，界面上是一条消息（正文空行分隔，内容完整可读）。拆成多个气泡需要改消息渲染链路，收益与风险不成比例。
 
-验收：`__tests__/session/composer-queue-auto-run.test.ts` 的「合并连续纯文本条目」（12 例：合并正文 / 只扣一次预算 / 遇附件即停 / steering 作为 head 不被合并 / 队首带图不合并 / 条数上限 / restore 全量回填 / 他端持租约时只合并到它之前 / **预算耗尽时一条都不能少** / 后续条目 rebind 时停）。
+验收（回退前）：`__tests__/session/composer-queue-auto-run.test.ts` 的「合并连续纯文本条目」（当时 12 例：合并正文 / 只扣一次预算 / 遇附件即停 / steering 作为 head 不被合并 / 队首带图不合并 / 条数上限 / restore 全量回填 / 他端持租约时只合并到它之前 / **预算耗尽时一条都不能少** / 后续条目 rebind 时停）。
 
 > 后两条是复查时补的：代码本来是对的，但「预算检查必须排在删除之前」这条不变量没有用例钉住——将来谁把检查挪到删除之后，被合并的那几条会静默消失。
 > 「后续条目是 steering」刻意**不写**用例：选 head 时 `items.find(steering) ?? items[0]` 保证只要有 steering 它就是 head，不可能落进 followers。判据保留是防御，不是可达路径。

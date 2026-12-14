@@ -90,7 +90,7 @@
 
 - **职责**：流式输出全生命周期（发起、token 接收、恢复、停止）
 - **包含 state**：`streaming`、`stoppingStream`、`streamBuffer`、`streamThinkingBuffer`、`streamThinkingBlocks`、`streamingSegments`、`reportedStreamUsage`、`recoveryActiveStream`、`recoveredStreamSnapshot`、`activeStreamStartedAt`、`activeStreamFirstTokenLatencyMs`、`streamError`
-- **包含 ref**：上述所有的 `*Ref` 镜像、`attachAttemptedSessionRef`、`attachEligibilitySignatureRef`、`currentAssistantStreamMessageIdRef`
+- **包含 ref**：上述所有的 `*Ref` 镜像、`attachAttemptedSessionRef`、`currentAssistantStreamMessageIdRef`
 - **包含核心函数**：`sendMessage`（300+ 行）、`stopActiveMessage`、流恢复 effect 链
 - **预估**：1500-2000 行
 - **依赖**：`useStreamReveal`、`useStreamAttachRetry`、`useChatDataLoaders`、`useAssistantMessageProcessing`、`useChatRenderData`

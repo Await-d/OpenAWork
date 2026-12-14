@@ -9,31 +9,35 @@
 页面、查看控制台 / 网络瀑布、检查 DOM 与样式、拾取元素引用进对话。它有三种本质不同的
 渲染引擎，能力边界完全不同：
 
-| 引擎             | 实现                                                          | 本质                                                    |
-| ---------------- | ------------------------------------------------------------- | ------------------------------------------------------- |
-| **CDP 实时引擎** | 网关侧 Playwright + Chromium，screencast 帧渲染到 DOM `<img>` | 真浏览器，可编程、可采集、可输入                        |
-| **iframe**       | Web 端 `<iframe>`（`engines/browser-content-area.tsx`）       | 只能显示；同源时可注入脚本采集控制台                    |
-| **原生 webview** | 桌面端 Tauri 原生 `Webview`（`hooks/use-tauri-webview.ts`）   | 画面只能显示；控制台 / 网络由网关侧 CDP 采集（见 §2.2） |
+| 引擎             | 实现                                                          | 本质                                        |
+| ---------------- | ------------------------------------------------------------- | ------------------------------------------- |
+| **CDP 实时引擎** | 网关侧 Playwright + Chromium，screencast 帧渲染到 DOM `<img>` | 真浏览器，可编程、可采集、可输入            |
+| **iframe**       | Web 端 `<iframe>`（`engines/browser-content-area.tsx`）       | 只能显示；同源时可注入脚本采集控制台        |
+| **原生 webview** | 桌面端 Tauri 原生 `Webview`（`hooks/use-tauri-webview.ts`）   | 实时引擎不可用时的兜底；只能显示（见 §2.2） |
 
-面板从不「猜」用哪个引擎：`liveView` 为真时 CDP 实时引擎接管内容区（iframe 保留为回退），
-否则按平台回退到 iframe / 原生 webview。
+面板从不「猜」用哪个引擎：`liveView` 为真时 CDP 实时引擎接管内容区（Web 与桌面端一致，
+原生表面保留为回退），否则按平台回退到 iframe / 原生 webview。
 
 ## 2. 引擎 × 能力矩阵
 
 ### 2.1 能力总表
 
-| 能力                                | CDP 实时引擎（Chromium） | Web iframe（同源）     | Web iframe（跨域）    | Tauri 原生 webview                      |
-| ----------------------------------- | ------------------------ | ---------------------- | --------------------- | --------------------------------------- |
-| 显示页面                            | ✅ screencast 帧         | ✅                     | ✅（多数站点禁嵌）    | ✅                                      |
-| 实时画面（screencast）              | ✅                       | ❌                     | ❌                    | ❌                                      |
-| 控制台 `console.*`                  | ✅ 网关侧 CDP 采集       | ✅ 注入脚本            | ❌ 注入被同源策略拒绝 | ✅ 网关侧 CDP 采集（独立页面，见 §2.2） |
-| 网络瀑布                            | ✅（无 body，见 §6）     | ✅ 注入（body 有截断） | ❌                    | ✅ 同上（无 body）                      |
-| DOM 树 / 无障碍树 / computed styles | ✅ 网关侧 CDP            | ❌                     | ❌                    | ❌                                      |
-| 元素拾取（引用进输入框）            | ✅                       | ❌                     | ❌                    | ❌                                      |
-| 截图                                | ✅                       | ❌                     | ❌                    | ❌                                      |
-| 设备预设（视口 / UA）               | ✅ CDP Emulation         | ✅ 容器尺寸（无 UA）   | ✅ 容器尺寸           | ❌（工具条隐藏）                        |
-| 纯前端缩放                          | ✅ CSS transform         | ✅ CSS transform       | ✅ CSS transform      | ❌                                      |
+| 能力                                | CDP 实时引擎（Chromium） | Web iframe（同源）     | Web iframe（跨域）    | Tauri 原生 webview |
+| ----------------------------------- | ------------------------ | ---------------------- | --------------------- | ------------------ |
+| 显示页面                            | ✅ screencast 帧         | ✅                     | ✅（多数站点禁嵌）    | ✅                 |
+| 实时画面（screencast）              | ✅                       | ❌                     | ❌                    | ✅                 |
+| 控制台 `console.*`                  | ✅ 网关侧 CDP 采集       | ✅ 注入脚本            | ❌ 注入被同源策略拒绝 | ✅ 网关侧 CDP 采集 |
+| 网络瀑布                            | ✅（无 body，见 §6）     | ✅ 注入（body 有截断） | ❌                    | ✅（无 body）      |
+| DOM 树 / 无障碍树 / computed styles | ✅ 网关侧 CDP            | ❌                     | ❌                    | ✅ 网关侧 CDP      |
+| 元素拾取（引用进输入框）            | ✅                       | ❌                     | ❌                    | ✅                 |
+| 截图                                | ✅                       | ❌                     | ❌                    | ✅                 |
+| 设备预设（视口 / UA）               | ✅ CDP Emulation         | ✅ 容器尺寸（无 UA）   | ✅ 容器尺寸           | ✅ CDP Emulation   |
+| 纯前端缩放                          | ✅ CSS transform         | ✅ CSS transform       | ✅ CSS transform      | ✅ CSS transform   |
 
+> Tauri 列的取值 = 「实时引擎可用时的 CDP 列」。**实时引擎不可用时整列降级为「只能显示」**：
+> 画面由系统 webview 渲染，`domEval` / `screenshot` / `liveView` 一律为 false，UI 自动回退到
+> 原生 webview 表面（见 §2.2）。
+>
 > 表格里的「❌」不只是体验缺省，而是能力判定结果：UI 一律以
 > `apps/web/src/components/chat/misc/browser/hooks/use-engine-capability.ts` 的
 > `computeEngineCapability()` 输出为准（见 §2.3）。
@@ -49,16 +53,18 @@
   但控制台 / 网络仍由网关采集，检查器仍可读 DOM、仍可截图——只是没有实时画面。
 - 当前探测只会解析到 Chromium（`engine: 'chromium'`），所以该降级态主要出现在协议契约与
   测试注入里；UI 仍必须显式消费 `screencast`，不得假定 Chromium。
-- **Tauri 原生 webview：画面与采集分离**。画面由系统 webview 渲染，但实时通道同样接入
-  （`use-browser-live-wiring` 不再按平台关闭）：控制台 / 网络由网关侧 CDP 采集，导航由
-  `use-browser-live-navigation` 把当前标签页 URL / 刷新信号下发给远端采集页面（预览不可见时
-  不下发，重新可见时补发）。
-- **采集页面是一个独立页面实例**：它由 sidecar 的 Chromium 打开，与系统 webview 不共享
-  cookie / 登录态，窗口内的点击等交互不会同步过去——采集到的是「同一 URL 的另一次加载」。
-  站内跳转（页面内点链接）同样不会同步：导航同步只跟随地址栏 / 标签页层面的 URL 变化。
-  本地开发服务器（无需登录、加载即产生日志）是主要受益场景。
-- 能力矩阵对 `tauri-webview` 仍不解锁 `domEval` / `screenshot` / `liveView`（元素拾取依赖
-  DOM 上的 overlay，截图与实时画面依赖 CDP 视图），这些能力只在 Web 模式下可用。
+- **Tauri 桌面端：实时引擎可用时由 CDP 接管画面**。内容区优先级是「CDP 实时画面 → 原生
+  webview → iframe」（`engines/browser-content-area.tsx`）：实时引擎可用时，窗口里看到的、
+  控制台采集的、拾取到的都是网关侧**同一份** DOM，不再有「画面一个页面、采集另一个页面」
+  的分裂。此时不创建原生 webview 表面（`use-tauri-webview` 的 `enabled` 因 `liveRendering`
+  为真而关闭），导航由 `CdpLiveEngine` 自己下发，`use-browser-live-navigation` 让位，
+  避免同一次导航被两处各发一遍。
+- **降级路径**：实时引擎不可用（或用户显式切到原生渲染）时，桌面端回退到系统 webview，
+  能力位整列降为「只能显示」。此时 `use-browser-live-navigation` 负责把标签页 URL / 刷新
+  信号下发给网关侧采集页面，控制台 / 网络仍能采到——但采集的是**独立页面实例**，与系统
+  webview 不共享 cookie / 登录态，窗口内的点击等交互不会同步过去。站内跳转（页面内点链接）
+  同样不会同步：导航同步只跟随地址栏 / 标签页层面的 URL 变化。本地开发服务器（无需登录、
+  加载即产生日志）是这条降级路径的主要受益场景。
 
 ### 2.3 能力判定的单一入口
 
@@ -78,8 +84,8 @@
 - 内容区接管：`liveView`（`BuiltInBrowser` → `BrowserContentArea` 的 `liveActive`）；
 - 元素拾取按钮：`liveView`（拾取器只存在于实时引擎的 DOM 视图里）；
 - 控制台 / 检查器：宿主从网关状态派生一次的 `available`（它们吃的是采集与 DOM 读取，
-  不需要 screencast），同一份派生值透传给三个消费点。控制台 / 网络对两种引擎都生效
-  （含 Tauri 原生窗口）；检查器仍只在 Web 模式可用。
+  不需要 screencast），同一份派生值透传给三个消费点。控制台 / 网络 / 检查器对两种引擎
+  都生效——读 DOM 的是网关侧那份页面，与本地用什么表面无关。
 
 ## 3. 让实时预览真正跑起来
 
@@ -350,14 +356,14 @@ FPS 对照必须使用持续产生 damage 的动画页；`about:blank` 或纯静
 
 |                 | 实时画面（缺省）                             | 原生渲染                                                   |
 | --------------- | -------------------------------------------- | ---------------------------------------------------------- |
-| 画面            | 网关 Chromium 的 screencast，画进 canvas     | 本地 iframe，浏览器原生合成                                |
+| 画面            | 网关 Chromium 的 screencast，画进 canvas     | 本地 iframe / Tauri 原生 webview，浏览器原生合成           |
 | 帧率 / 输入     | 受编码 + 传输 + 解码限制，输入多一次往返     | 60fps，输入直达页面                                        |
 | 地址同步        | CDP `nav` 事件，跨域页面也准确               | 跨域页面读不到 `location`，地址栏不跟随                    |
 | 后退 / 前进     | CDP `goBack` / `goForward`（保留 SPA state） | 前端历史定向导航（整页重载；跨域 iframe 禁止访问 history） |
 | 拾取 / 设备模拟 | 可用                                         | 不可用（画面不经过 canvas）                                |
 
 原生渲染下网关侧页面仍由 `useBrowserLiveNavigation` 跟随 URL，因此**控制台 / 网络采集**继续
-可用。实时画面连续 3 个采样窗口低于 8fps 时，画面顶部会出现「切换原生渲染」提示条——这是
+可用——但采集的是独立页面实例，与本地表面不共享 cookie / 登录态（§2.2）。实时画面连续 3 个采样窗口低于 8fps 时，画面顶部会出现「切换原生渲染」提示条——这是
 「卡到不可用」时的确定性出路，不必让用户自己猜。
 
 - **切标签：清空 + 拉闸门，等远端真到目标地址才放行**。实时分支只有一块 canvas + 一个远端
@@ -401,6 +407,20 @@ FPS 对照必须使用持续产生 damage 的动画页；`about:blank` 或纯静
 
 ## 6. 已知限制
 
+- **iframe 注入路径覆盖 console 全家桶**：`log/info/warn/error/debug` +
+  `table/trace/dir` + `group/groupCollapsed/groupEnd`（两级缩进，深度上限 8）+
+  `assert`（仅失败时输出，成功静默）+ `count/countReset` + `time/timeLog/timeEnd`。
+  漏接一个的表现是「这条日志就是不出现」，没有任何报错——所以
+  `console-proxy.test.ts` 用清单式断言把覆盖面钉住，而不是靠注释提醒。
+  脚本刻意保持 **ES5 写法**：注入到页面后一旦出现语法错误，**整个 IIFE 都不执行**，
+  连 console 代理一起失效，且页面上没有任何线索。
+- **iframe 注入路径的长连接只报连接生命周期**：`WebSocket` / `EventSource` 只上报
+  open / close / error，**不逐条上报 message**。这是刻意的取舍：它们本就是流式高频
+  （一个聊天页每秒几十条），逐条塞进网络面板会把它打死——面板是「列表 + 按
+  `networkId` 归并」模型，不是日志流。用户需要从面板回答的是「为什么没数据」，
+  那 99% 是连接没建立或中途断了。消息内容若要可视化，应当是独立功能（需要 UI
+  支持展开流），而不是把 `addEventListener('message')` 加回注入脚本。
+  `navigator.sendBeacon` 同样接上了（只有请求侧，它没有响应）。
 - **CDP 路径不采集响应体**：网络仅上报方法 / URL / 状态 / 耗时 / 已脱敏头，`requestBody` /
   `responseBody` 为空（注入路径才读 body，且 8KB 截断）。`NetworkExchange.responseBody`
   因此只可能来自同源 iframe 注入。
@@ -424,6 +444,11 @@ FPS 对照必须使用持续产生 damage 的动画页；`about:blank` 或纯静
   （默认 120s）再关闭浏览器。
 - WS 的 `control.screenshot` 回传**内联 base64**（不落 artifact）；需要 artifact 的截图走
   REST `POST /browser-live/screenshot`。
+- **console 正文由 CDP `args` 本地序列化，对象不展开深层结构**：为了不逐条发
+  `Runtime.callFunctionOn`（会把网关 CPU 与 WS 带宽吃掉、直接压低画面帧率），只用 CDP
+  随事件送来的 `value` / `unserializableValue` / `preview` / `description`。因此
+  `console.log(someBigObject)` 只能看到 `preview` 那一层（默认前 20 个属性），拿不到嵌套
+  展开或 getter 求值结果；循环引用退化为 `[unserializable]` 而不是抛错。
 
 ## 7. 故障排查
 
@@ -458,6 +483,12 @@ FPS 对照必须使用持续产生 damage 的动画页；`about:blank` 或纯静
 
 所以：切换后 1–2 秒内未更新属正常收敛窗口；持续停在旧尺寸时，检查连接是否仍是已连接状态
 （掉线重连会由 `hello` 重新拉起 screencast），并确认预设下拉确实发出了变更。
+
+**收敛期间元素拾取会被拒绝**（`nodeAtPoint` 抛 `BrowserAutomationError`）。这不是保守过头：
+调用方给的坐标是按**旧画面**换算出来的，而服务端 DOM 已按新视口布局，两者不是同一个坐标系。
+等收敛完成也不会让旧坐标变正确，只会把偏移的结果推迟几百毫秒再返回。用户看到「画面同步中，
+请稍后再试」比拿到旁边元素的引用好——后者会让人怀疑整个拾取功能。收敛结束（通常几百毫秒，
+上限是控制器的 3.5s 预算）后重试即可。
 
 ### 7.3 拖动面板 / 拖拽窗口时画面明显卡
 
@@ -542,8 +573,11 @@ body；Fastify 5 对「JSON content-type + 空 body」直接返回 400，而不�
 
 ### 7.7 控制台条目没有调用栈
 
-控制台条目的 `stack` / `sourceMappedStack` 由 CDP `Runtime.consoleAPICalled` /
-`Runtime.exceptionThrown` 提供，再经网关 source map 解析：
+控制台的**正文与调用栈来自同一个 CDP 事件**（`Runtime.consoleAPICalled` 单通道）：
+正文由 `args` 本地序列化（`formatConsoleArgs`），栈来自同一事件的 `stackTrace`，
+不存在「text 与 stack 分属两条通道、靠 level 猜配对」的错配风险。
+`Runtime.exceptionThrown` 同理：消息取自 `exceptionDetails.exception.description`
+的首行，栈取自 `exceptionDetails.stackTrace`。两者再经网关 source map 解析：
 
 - **`sourceMappedStack` 只对 `error` 级别生成**（`shouldResolveSourceMap`）：解析要抓脚本、
   抓 map、跑 `SourceMap.findEntry`，一次最多 12 帧；而 `log` / `info` / `debug` 在真实页面上
