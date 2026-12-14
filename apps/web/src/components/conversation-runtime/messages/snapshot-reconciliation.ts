@@ -79,6 +79,20 @@ export function reconcileSnapshotChatMessages(
   const previousWindowStart = previousById.get(snapshotMessages[0]!.id)?.index ?? 0;
 
   /**
+   * 快照与本地视图是否有 id 交集。
+   *
+   * 这个信号只在「尾部未匹配本地消息如何落位」时使用，语义是**这份快照是否覆盖到了
+   * 本地已有的同一段历史**：
+   *
+   *  - 有交集（切会话后用缓存渲染、`/recovery` 又把同一批 id 带回来）：尾部残留的
+   *    更早消息（如子代理总结）可以按 `createdAt` 插回它真正的位置；
+   *  - 无交集（本地刚发了一轮、快照还没持久化它）：尾部那条就是「最新一轮」本身，
+   *    它的本地乐观时间戳早于快照里更晚的轮次是常态，按时间戳插会把最新一轮搬到
+   *    前面 —— 必须沿用「追加到末尾」的既有行为。
+   */
+  const snapshotOverlapsLocalIds = snapshotMessages.some((message) => previousById.has(message.id));
+
+  /**
    * 压缩事件的**跨来源身份** → 本地下标。
    *
    * 同一次压缩在两侧 id 不同源（见 `resolveCompactionTranscriptIdentity`），按 id
@@ -460,7 +474,7 @@ export function reconcileSnapshotChatMessages(
       // it from appearing after the later final response. Missing timestamps are
       // deliberately ambiguous and keep the established append behavior.
       //
-      // **快照里有「别的请求」时必须一律追加**（`!snapshotHasDifferentRequest`）：
+      // **快照与本地视图没有 id 交集时必须一律追加**（`snapshotOverlapsLocalIds`）：
       // 那种形态正是「快照尚未持久化的最新一轮」，它的 `createdAt` 往往早于快照里
       // 已存在的更晚轮次（本地乐观时间戳 / 派生 id 轮次），按时间戳插会把最新一轮
       // 搬到更早的位置。只有「快照里仍有该轮的采纳副本」（尾部是残留旧副本）时，
@@ -474,7 +488,7 @@ export function reconcileSnapshotChatMessages(
         });
       const canPlaceTrailingByTimestamp =
         isTrailingLocalMessage &&
-        !snapshotHasDifferentRequest &&
+        snapshotOverlapsLocalIds &&
         previousMessage.role === 'assistant' &&
         previousMessage.clientRequestId !== undefined &&
         hasLaterSnapshotMessage;
