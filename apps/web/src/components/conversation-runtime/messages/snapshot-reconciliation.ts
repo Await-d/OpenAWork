@@ -459,6 +459,12 @@ export function reconcileSnapshotChatMessages(
       // tail after a session switch; placing that row by its timestamp prevents
       // it from appearing after the later final response. Missing timestamps are
       // deliberately ambiguous and keep the established append behavior.
+      //
+      // **快照里有「别的请求」时必须一律追加**（`!snapshotHasDifferentRequest`）：
+      // 那种形态正是「快照尚未持久化的最新一轮」，它的 `createdAt` 往往早于快照里
+      // 已存在的更晚轮次（本地乐观时间戳 / 派生 id 轮次），按时间戳插会把最新一轮
+      // 搬到更早的位置。只有「快照里仍有该轮的采纳副本」（尾部是残留旧副本）时，
+      // 时间戳才是可信的排序依据。
       const isTrailingLocalMessage = index === previousMessages.length - 1;
       const hasLaterSnapshotMessage =
         previousCreatedAt !== null &&
@@ -468,6 +474,7 @@ export function reconcileSnapshotChatMessages(
         });
       const canPlaceTrailingByTimestamp =
         isTrailingLocalMessage &&
+        !snapshotHasDifferentRequest &&
         previousMessage.role === 'assistant' &&
         previousMessage.clientRequestId !== undefined &&
         hasLaterSnapshotMessage;
