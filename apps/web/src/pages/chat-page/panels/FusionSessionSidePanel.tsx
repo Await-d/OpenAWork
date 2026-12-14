@@ -14,6 +14,7 @@ import type {
   FusionContextRuntimeSummary,
 } from './FusionContextTab.js';
 import { FusionReviewTab } from './FusionReviewTab.js';
+import { SourceControlPanel } from './SourceControlPanel.js';
 import { BackgroundTaskPanel } from './background-task-panel.js';
 import { FusionSubAgentSwitcher } from './FusionSubAgentSwitcher.js';
 import { FusionWorkspaceTab } from './FusionWorkspaceTab.js';
@@ -25,10 +26,10 @@ import { SubSessionDetailPanel } from './sub-session-detail-panel.js';
 import { useReviewPanelFileChanges } from './use-review-panel-file-changes.js';
 
 export type FusionDesktopPanelTab =
-  'review' | 'agent' | 'background' | 'code' | 'preview' | 'context';
+  'review' | 'source' | 'agent' | 'background' | 'code' | 'preview' | 'context';
 
 /**
- * 桌面停靠面板一级 tab（审查 / 子代理 / 代码 / 预览 / Context）；移动端专属 tab
+ * 桌面停靠面板一级 tab（审查 / 源代码 / 子代理 / 代码 / 预览 / Context）；移动端专属 tab
  * 收敛到桌面近义 tab：`files` → `code`、`browser` → `preview`（移动端「浏览器」
  * 与桌面「预览」是同一浏览器工作区），其余未知脏值 → `review`，保证永远有可渲染
  * 内容。
@@ -37,6 +38,8 @@ export function resolveFusionDesktopPanelTab(tab: SidePanelTabId): FusionDesktop
   switch (tab) {
     case 'agent':
       return 'agent';
+    case 'source':
+      return 'source';
     case 'background':
       return 'background';
     case 'code':
@@ -180,8 +183,8 @@ export function FusionSessionSidePanel({
     onTabChange('review');
   };
 
-  // 四个 pane 常驻挂载、用 hidden 切换：工作区里的浏览器实时会话（以及审查 /
-  // 子代理 / Context 各自的滚动与展开状态）不会因切 tab 而重建。hidden 同时
+  // 五个 pane 常驻挂载、用 hidden 切换：工作区里的浏览器实时会话（以及审查 /
+  // 源代码 / 子代理 / Context 各自的滚动与展开状态）不会因切 tab 而重建。hidden 同时
   // 覆盖 a11y（不可聚焦、不进可访问性树），见 FusionSessionSidePanel.css。
   return (
     <SessionSidePanel
@@ -214,6 +217,23 @@ export function FusionSessionSidePanel({
           sessionId={currentSessionId}
           state={reviewState}
           token={token}
+        />
+      </div>
+      <div
+        className="fusion-side-panel__pane"
+        data-testid="fusion-panel-pane-source"
+        hidden={desktopTab !== 'source'}
+      >
+        {/*
+          源代码管理用 `effectiveWorkingDirectory` 而不是 `workspacePath`：
+          后者可能是 `__session__:<id>` 这种 UI 作用域键（未绑定工作区时的占位），
+          不是文件系统路径，交给 git 会直接报「路径不存在」。
+        */}
+        <SourceControlPanel
+          enabled={desktopTab === 'source'}
+          gatewayUrl={gatewayUrl}
+          token={token}
+          workspacePath={effectiveWorkingDirectory}
         />
       </div>
       <div

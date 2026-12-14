@@ -46,7 +46,6 @@ function createHarness(
     attachAttemptedSessionRef: ref(null),
     attachTerminalReloadRef: ref(null),
     attachOwnerSessionIdRef: ref(null),
-    attachEligibilitySignatureRef: ref(null),
     attachAttemptWindowRef: ref({ sessionId: 'session-1', count: 0, startedAt: 0 }),
     attachProgressRef: ref(createInitialAttachProgressState()),
     lastAttachAttemptTimestampRef: ref(0),

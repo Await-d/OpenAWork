@@ -140,12 +140,33 @@ function hasSettledToolDetailMissingFrom(
  * 续跑窗口）。用更短的气泡顶掉已落定的正文等于把内容删掉，必须保留历史那份。
  * 只在**放宽**路径上使用：id / 请求 id 精确相等时的既有替换语义不受影响。
  */
+function hasApprovedToolRegression(
+  settled: ChatRenderEntry['message'],
+  overlay: ChatRenderEntry['message'],
+): boolean {
+  const overlayToolsByCallId = new Map(
+    (overlay.parts ?? [])
+      .filter((part): part is ChatToolPart => part.type === 'tool')
+      .map((part) => [part.toolCallId, part]),
+  );
+  return (settled.parts ?? []).some((part) => {
+    if (part.type !== 'tool' || !part.resumedAfterApproval || part.status !== 'running') {
+      return false;
+    }
+    const overlayPart = overlayToolsByCallId.get(part.toolCallId);
+    return overlayPart?.status === 'paused' && overlayPart.pendingPermissionRequestId !== undefined;
+  });
+}
+
 function isSettledRoundMoreComplete(
   settled: ChatRenderEntry['message'],
   overlay: ChatRenderEntry['message'],
 ): boolean {
   if (settled.status === 'streaming') {
     return false;
+  }
+  if (hasApprovedToolRegression(settled, overlay)) {
+    return true;
   }
   const settledText = visibleAssistantText(settled).trim();
   const overlayText = visibleAssistantText(overlay).trim();
@@ -313,7 +334,33 @@ export function mergeStreamingEntryIntoHistoricalEntries(
       !!overlayRequestId &&
       matchedBy.clientRequestId !== overlayRequestId;
     if (matchedViaDerivedRound && isSettledRoundMoreComplete(matchedBy, streamingMessage)) {
-      return historicalRenderedMessageEntries;
+      if (!hasApprovedToolRegression(matchedBy, streamingMessage)) {
+        return historicalRenderedMessageEntries;
+      }
+      const settledToolsByCallId = new Map(
+        (matchedBy.parts ?? [])
+          .filter((part): part is ChatToolPart => part.type === 'tool')
+          .map((part) => [part.toolCallId, part]),
+      );
+      const message = streamingMessage;
+      const parts = message.parts?.map((part) => {
+        if (part.type !== 'tool') return part;
+        const settledTool = settledToolsByCallId.get(part.toolCallId);
+        return settledTool?.resumedAfterApproval &&
+          settledTool.status === 'running' &&
+          part.status === 'paused' &&
+          part.pendingPermissionRequestId !== undefined
+          ? settledTool
+          : part;
+      });
+      const mergedEntry: ChatRenderEntry = {
+        ...streamingRenderedMessageEntry,
+        message: parts ? { ...message, parts } : message,
+      };
+      return historicalRenderedMessageEntries.flatMap((entry, index) => {
+        if (index === firstMatchIndex) return [mergedEntry];
+        return matchingIndices.has(index) ? [] : [entry];
+      });
     }
     return historicalRenderedMessageEntries.flatMap((entry, index) => {
       if (index === firstMatchIndex) {

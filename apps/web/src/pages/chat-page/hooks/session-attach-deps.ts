@@ -66,7 +66,6 @@ export interface SessionAttachDeps {
    * 会一轮接一轮地跑数百毫秒的长任务，直接表现为页面卡死。
    */
   readonly attachTerminalReloadRef: MutableRefObject<string | null>;
-  readonly attachEligibilitySignatureRef: RefObject<string | null>;
   /**
    * 当前已建立 attach 传输的会话 id；无 attach 在途时为 null。
    *

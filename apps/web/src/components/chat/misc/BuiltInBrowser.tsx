@@ -758,9 +758,10 @@ export function BuiltInBrowser({
     setPickArmed(true);
   }, []);
   // 元素检查器：与控制台共用同一条实时通道（订阅是扇出的，不新开连接）。
+  // 开关只看实时引擎是否可用——读 DOM 的是网关侧那份页面，桌面端与 Web 端没有区别。
   const inspector = useBrowserInspector({
     session: liveWiring.session,
-    enabled: !isTauri,
+    enabled: liveEngineAvailable,
     armPickForStyles,
   });
   const armPickForComposer = useCallback(() => {
@@ -943,14 +944,14 @@ export function BuiltInBrowser({
     // 缺身份时远端路径被判本机越界 → 预览自动刷新永久失效。
     readIdentity: workspaceReadIdentity,
   });
-  // Tauri 原生窗口没有 `CdpLiveEngine` 来同步 URL：由这个 hook 把当前标签页的
-  // 地址 / 刷新信号下发给远端采集页面，否则采集到的永远是空白页。不可见时不下发
-  // （不为没人在看的预览白白拉起采集页面），重新可见时补发。
+  // 原生表面（Tauri webview / 原生渲染的 iframe）不会自己通知网关：由这个 hook 把
+  // 当前标签页的地址 / 刷新信号下发给远端采集页面，否则采集到的永远是空白页。
+  // 不可见时不下发（不为没人在看的预览白白拉起采集页面），重新可见时补发。
   useBrowserLiveNavigation({
     session: liveWiring.session,
-    // 原生渲染时画面由 iframe 自己加载，但网关侧页面仍要跟随 URL：控制台 / 网络
-    // 采集与元素拾取都跑在网关侧那份页面上。
-    enabled: (isTauri || nativeRender) && !hidden,
+    // CDP 实时画面由 `CdpLiveEngine` 自己下发 navigate，这里必须让位，否则同一次
+    // 导航会被两处各发一遍。原生表面才需要这个桥。
+    enabled: (isTauri || nativeRender) && !liveRendering && !hidden,
     url: activeUrl,
     refreshKey,
   });
@@ -960,7 +961,8 @@ export function BuiltInBrowser({
   const previewShortcuts = useBrowserPreviewShortcutsWiring({
     hidden,
     surfaceRef: containerRef,
-    devicePreviewEnabled: !isTauri,
+    // 设备预览走 `Emulation.setDeviceMetricsOverride`，由网关侧执行，与本地表面无关。
+    devicePreviewEnabled: !isTauri || liveRendering,
     setRefreshKey,
     setConsoleOpen,
     setZoom,
@@ -996,7 +998,9 @@ export function BuiltInBrowser({
   const { webviewReady, webviewError } = useTauriWebview({
     isTauri,
     // 开始页不创建原生表面：它永远盖在 HTML 之上，会连开始页一起挡掉。
-    enabled: !showStartPage,
+    // CDP 实时画面接管时同样不能留原生表面——它是绘制在 HTML 之上的系统层，
+    // 会盖住 screencast 画布。
+    enabled: !showStartPage && !liveRendering,
     activeUrl,
     refreshKey,
     hidden,
@@ -1090,7 +1094,12 @@ export function BuiltInBrowser({
       a11yStatus: inspector.a11yStatus,
       nodeStatus: inspector.nodeStatus,
       errorMessage: inspector.errorMessage,
-      unavailable: isTauri || liveUnavailable,
+      // 只在**明确探测到**引擎不可用时才算不可用。`liveAvailability === null` 是「还没
+      // 探测完」：此时置 true 会让检查器短暂显示「实时引擎不可用」，而 `unavailableHint`
+      // 也是 null，于是渲染出那句「Tauri 原生窗口的页面由系统 webview 渲染…」的兜底
+      // 文案——在 Web 模式下完全是错误信息。（引擎可用时 `enabled: liveEngineAvailable`
+      // 已保证不发请求，不需要再用 unavailable 重复拦一次。）
+      unavailable: liveUnavailable,
       unavailableHint: liveWiring.unavailableHint,
       pickArmed,
       onRequestDom: inspector.requestDom,
@@ -1110,7 +1119,6 @@ export function BuiltInBrowser({
       inspector.requestDom,
       inspector.requestA11y,
       inspector.requestFullStyles,
-      isTauri,
       liveUnavailable,
       liveWiring.unavailableHint,
       pickArmed,
@@ -1193,7 +1201,7 @@ export function BuiltInBrowser({
         onQualityPresetChange={setQualityPreset}
         zoom={zoom}
         onZoomChange={setZoom}
-        devicePreviewEnabled={!isTauri}
+        devicePreviewEnabled={!isTauri || liveRendering}
       />
 
       {!hidden && <BrowserShortcutHints shortcuts={previewShortcuts.active} />}
@@ -1261,7 +1269,7 @@ export function BuiltInBrowser({
           endRef={consoleEndRef}
           onClear={clearActiveTabConsole}
           onClose={closeConsole}
-          tauriMode={isTauri}
+          tauriMode={isTauri && !liveRendering}
           liveAvailable={liveEngineAvailable}
           pageUrl={activeUrl}
           pageTitle={activeTab?.title ?? null}

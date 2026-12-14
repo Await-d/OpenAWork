@@ -39,6 +39,11 @@ export interface BuildFusionChatGroupsParams {
   groupedSessionTrees: readonly WorkspaceSessionTreeGroup<Session>[];
   sessionCountByWorkspace: ReadonlyMap<string, number>;
   isSearching: boolean;
+  /**
+   * 置顶工作区键列表（顺序即优先级）。命中项整组排到最前；
+   * 未传 / 空数组时行为与历史一致（活跃分组优先 → 名称字母序）。
+   */
+  pinnedWorkspaceKeys?: readonly string[];
 }
 
 export function buildFusionChatGroups({
@@ -46,6 +51,7 @@ export function buildFusionChatGroups({
   groupedSessionTrees,
   sessionCountByWorkspace,
   isSearching,
+  pinnedWorkspaceKeys = [],
 }: BuildFusionChatGroupsParams): FusionChatGroupRow[] {
   const findTreeGroup = (groupKey: string) =>
     groupedSessionTrees.find((candidate) => candidate.groupKey === groupKey);
@@ -78,9 +84,22 @@ export function buildFusionChatGroups({
     };
   });
 
-  // 活跃工作区排前面；同为活跃（或同为闲置）时按名称字母序，
-  // 让列表位置稳定可预期，不随会话更新而跳动。
-  rows.sort(compareWorkspaceGroups);
+  // 置顶工作区整组最前（顺序 = 用户置顶顺序），其余按「活跃优先 → 名称字母序」。
+  // 置顶是用户显式意图，必须压过活跃度：否则后台跑任务的工作区会把置顶组顶下去。
+  const pinRank = new Map<string, number>();
+  pinnedWorkspaceKeys.forEach((key, index) => {
+    if (!pinRank.has(key)) {
+      pinRank.set(key, index);
+    }
+  });
+  rows.sort((a, b) => {
+    const aPin = pinRank.get(a.key) ?? Number.POSITIVE_INFINITY;
+    const bPin = pinRank.get(b.key) ?? Number.POSITIVE_INFINITY;
+    if (aPin !== bPin) {
+      return aPin - bPin;
+    }
+    return compareWorkspaceGroups(a, b);
+  });
 
   return rows;
 }

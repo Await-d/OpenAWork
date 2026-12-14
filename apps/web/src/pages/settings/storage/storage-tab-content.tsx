@@ -1,5 +1,8 @@
 import type { CSSProperties } from 'react';
 import { SessionAutoDeleteSection } from './session-auto-delete-section.js';
+import { StorageCompactionSection } from './storage-compaction-section.js';
+import { StorageMaintenanceSection } from './storage-maintenance-section.js';
+import { StorageUsageSection } from './storage-usage-section.js';
 
 const GROUP_TITLE: CSSProperties = {
   fontSize: 13,
@@ -44,6 +47,9 @@ const LIST: CSSProperties = {
 export function StorageTabContent() {
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+      <StorageUsageSection />
+      <StorageMaintenanceSection />
+      <StorageCompactionSection />
       <SessionAutoDeleteSection />
       <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 1, padding: '0 2px' }}>

@@ -16,9 +16,13 @@
  * 覆盖伪类样式导致 hover 失效。
  */
 
-import type { MouseEvent as ReactMouseEvent } from 'react';
+import { memo, type MouseEvent as ReactMouseEvent } from 'react';
 import type { SessionTab } from '../../../stores/ui/uiState.js';
 import type { SessionDialogueMode } from '../../../utils/session/session-metadata.js';
+import {
+  formatSessionStatusDotLabel,
+  resolveSessionStatusDot,
+} from '../../../utils/session/session-state-label.js';
 
 export interface TitlebarTabProps {
   tab: SessionTab;
@@ -27,28 +31,46 @@ export interface TitlebarTabProps {
   sessionIcon?: string;
   sessionDialogueMode?: SessionDialogueMode;
   sessionStateStatus?: 'idle' | 'running' | 'paused';
+  /**
+   * 最近一轮的终态结果（与 `sessionStateStatus` 正交）。
+   *
+   * `state_status` 只表达「此刻在不在跑」，失败后回落到 `idle`，只看它会让
+   * 「刚炸过一轮」和「一直空闲」在标签上长得一模一样。侧栏会话行
+   * （`SessionRowIcon`）早就有这个红点，顶栏没有——同一条会话在两个地方
+   * 显示两种状态。
+   */
+  lastTurnStatus?: 'completed' | 'cancelled' | 'error' | null;
   isPinned?: boolean;
   /** 该标签的右键菜单是否正在展示（用于高亮当前操作的标签）。 */
   menuOpen?: boolean;
-  onClick: () => void;
-  onClose: () => void;
-  onContextMenu: (event: ReactMouseEvent<HTMLDivElement>) => void;
+  /**
+   * 交互回调全部以「标签 id」为参数，由父级传**引用稳定**的函数（`useCallback`），
+   * 子组件内部再包一层闭包。
+   *
+   * 这么做完全是为了 `memo`：父级若写 `onClick={() => handleClickTab(tab.id)}`，
+   * 每次渲染都会造一个新函数，`memo` 逐 prop 比较必然失效，标签栏在 20+ 标签时
+   * 会随任意 store 变动全量重渲染。
+   */
+  onSelect: (tabId: string) => void;
+  onCloseTab: (tabId: string) => void;
+  onContextMenu: (tabId: string, event: ReactMouseEvent<HTMLDivElement>) => void;
   onDragStart: (index: number) => void;
   onDragOver: (index: number) => void;
   onDrop: () => void;
 }
 
-export function TitlebarTab({
+function TitlebarTabComponent({
   tab,
   active,
   index,
   sessionIcon,
   sessionDialogueMode,
   sessionStateStatus,
+  lastTurnStatus,
   isPinned = false,
   menuOpen = false,
-  onClick,
-  onClose,
+  onSelect,
+  onCloseTab,
   onContextMenu,
   onDragStart,
   onDragOver,
@@ -56,8 +78,16 @@ export function TitlebarTab({
 }: TitlebarTabProps) {
   const isDraft = tab.type === 'draft';
   const isStreaming = tab.streaming === true;
-  const isRunning = sessionStateStatus === 'running';
-  const isPaused = sessionStateStatus === 'paused';
+  // 状态点的判定与文案只认 `resolveSessionStatusDot`：侧栏会话行
+  // （`SessionRowIcon`）读的是同一份，两处各写一段判断必然漂移。
+  const dotTone = resolveSessionStatusDot(sessionStateStatus, lastTurnStatus);
+  const isRunning = dotTone === 'running';
+  const isPaused = dotTone === 'paused';
+  const isFailed = dotTone === 'error';
+  // 置顶与运行态是正交的两件事：图钉占掉图标位，但读屏仍要能听出这个会话
+  // 在跑 / 在等审批 / 刚失败，否则「已固定」会把真实状态整个吞掉。
+  const statusText = formatSessionStatusDotLabel(dotTone);
+  const statusLabel = isPinned ? `已固定 · ${statusText}` : statusText;
 
   return (
     <div
@@ -78,8 +108,8 @@ export function TitlebarTab({
         e.preventDefault();
         onDrop();
       }}
-      onClick={onClick}
-      onContextMenu={onContextMenu}
+      onClick={() => onSelect(tab.id)}
+      onContextMenu={(event) => onContextMenu(tab.id, event)}
       onMouseDown={(event) => {
         // 中键按下会触发浏览器自动滚动，这里拦截；关闭动作交给 onAuxClick。
         if (event.button === 1) {
@@ -91,7 +121,7 @@ export function TitlebarTab({
           return;
         }
         event.preventDefault();
-        onClose();
+        onCloseTab(tab.id);
       }}
       title={tab.title}
       style={{
@@ -117,8 +147,8 @@ export function TitlebarTab({
           className="titlebar-tab-strip__tab-icon"
           data-active={active ? 'true' : 'false'}
           data-pinned={isPinned ? 'true' : 'false'}
-          aria-label={isPinned ? '已固定' : isRunning ? '运行中' : isPaused ? '等待处理' : '空闲'}
-          title={isPinned ? '已固定' : isRunning ? '运行中' : isPaused ? '等待处理' : '空闲'}
+          aria-label={statusLabel}
+          title={statusLabel}
           style={{
             position: 'relative',
             flexShrink: 0,
@@ -228,6 +258,22 @@ export function TitlebarTab({
               }}
             />
           )}
+          {/* Failed indicator：与侧栏会话行的红点同源（`last_turn_status`） */}
+          {isFailed && (
+            <span
+              aria-hidden="true"
+              style={{
+                position: 'absolute',
+                bottom: -1,
+                right: -1,
+                width: 5,
+                height: 5,
+                borderRadius: '50%',
+                background: 'var(--danger)',
+                boxShadow: '0 0 4px var(--danger)',
+              }}
+            />
+          )}
         </span>
       )}
       {/* Draft indicator dot */}
@@ -302,7 +348,7 @@ export function TitlebarTab({
         className="titlebar-tab-strip__tab-close"
         onClick={(e) => {
           e.stopPropagation();
-          onClose();
+          onCloseTab(tab.id);
         }}
         onMouseDown={(e) => {
           e.stopPropagation();
@@ -329,3 +375,10 @@ export function TitlebarTab({
     </div>
   );
 }
+
+/**
+ * 标签栏在 20+ 标签时，任意一次 store 变动（例如别的会话的 `state_status` 变化）
+ * 都会重渲整个标签栏；包一层 `memo` 后只有 props 真变了的标签才重建 DOM。
+ * 前提是父级所有回调都引用稳定（见 `TitlebarTabProps` 的说明）。
+ */
+export const TitlebarTab = memo(TitlebarTabComponent);

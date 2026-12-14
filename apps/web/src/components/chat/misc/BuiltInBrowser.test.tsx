@@ -893,7 +893,9 @@ describe('BuiltInBrowser · Tauri 原生窗口采集', () => {
         previewUrl="https://example.test/app"
       />,
     );
-    // Tauri 模式必须走原生 webview 分支，不渲染 iframe。
+    // 不渲染 iframe：画面由实时引擎（或原生 webview）接管。
+    // 这条断言区分不了两者——原生 webview 分支同样不渲染 iframe。「谁在接管」由
+    // 下面那条用例（`getByLabelText('浏览器实时预览')`）单独钉住。
     expect(screen.queryByTitle('内置浏览器')).toBeNull();
 
     fireEvent.click(screen.getByTitle(consoleTitleOpen));
@@ -946,5 +948,35 @@ describe('BuiltInBrowser · Tauri 原生窗口采集', () => {
     await waitFor(() => expect(screen.getAllByTestId('console-entry').length).toBe(2));
     expect(screen.getByText(/tauri-boom/)).toBeTruthy();
     expect(screen.getByText(/example\.test\/api\/data/)).toBeTruthy();
+  });
+
+  /**
+   * 桌面端在实时引擎可用时由 CDP 实时画面接管，而不是继续用原生 webview。
+   *
+   * 上面那条用例只断言「不渲染 iframe」——但**原生 webview 分支同样不渲染 iframe**，
+   * 所以它区分不了两个分支。必须直接确认接管者就是实时画面本身（`aria-label`
+   * 是 `CdpLiveEngine` 的 surface）。
+   *
+   * 为什么这是硬契约：画面与采集必须是**同一份** DOM。原生 webview 与网关侧采集页
+   * 是两个独立页面实例，不共享 cookie / 登录态——用户会看到「窗口里一个页面、
+   * 控制台里另一个页面的日志」，这正是桌面端「采集不对」的根因。
+   */
+  it('实时引擎可用时由实时画面接管，不再走原生 webview 分支', async () => {
+    liveMocks.getStatus.mockResolvedValue({
+      available: true,
+      engine: 'chromium',
+      screencast: true,
+    } satisfies BrowserLiveStatus);
+    installFakeLiveConnections();
+    useAuthStore.setState({ accessToken: 'live-token', gatewayUrl: 'http://gateway.test' });
+
+    render(
+      <BuiltInBrowser
+        workspacePath="E:\\01.Projects\\OpenAWork"
+        previewUrl="https://example.test/app"
+      />,
+    );
+
+    await waitFor(() => expect(screen.getByLabelText('浏览器实时预览')).toBeTruthy());
   });
 });

@@ -171,7 +171,6 @@ export function runSessionAttachEffect(deps: SessionAttachDeps): (() => void) | 
     attachAttemptWindowRef,
     attachProgressRef,
     attachTerminalReloadRef,
-    attachEligibilitySignatureRef,
     attachOwnerSessionIdRef,
     attachCommitCursorRef,
     attachRetryExhausted,
@@ -253,20 +252,6 @@ export function runSessionAttachEffect(deps: SessionAttachDeps): (() => void) | 
     streaming: streaming || streamingRef.current,
   };
   const shouldAttemptAttach = shouldAttemptAttachToSession(attachEligibility);
-  // The effect re-runs on every token delta because `streaming` /
-  // `sessionStateStatus` mutate frequently, so log only when the decision
-  // surface actually changes — otherwise the console becomes unreadable
-  // during normal streams. Track the last signature on the ref attached
-  // earlier in this component instead of allocating a new ref per render.
-  const eligibilitySignature = `${currentSessionId ?? 'none'}|${shouldAttemptAttach ? 1 : 0}|${attachEligibility.sessionStateStatus ?? 'null'}|${attachEligibility.streaming ? 1 : 0}|${attachEligibility.recoveryActiveStreamPresent ? 1 : 0}|${attachEligibility.activeGatewayStreamSessionId ?? 'null'}|${attachEligibility.isSessionSnapshotReady ? 1 : 0}|${attachEligibility.sessionModesHydrated ? 1 : 0}|${attachEligibility.isPageActive ? 1 : 0}|${attachAttemptedSessionRef.current ?? 'none'}`;
-  if (attachEligibilitySignatureRef.current !== eligibilitySignature) {
-    attachEligibilitySignatureRef.current = eligibilitySignature;
-    console.log('[ATTACH_ELIGIBILITY]', currentSessionId, {
-      shouldAttemptAttach,
-      ...attachEligibility,
-      attachAttempted: attachAttemptedSessionRef.current,
-    });
-  }
 
   /**
    * 本次 effect 运行的清理：只在「用户真的切走了会话」时掐断 attach 传输。
@@ -458,7 +443,6 @@ export function runSessionAttachEffect(deps: SessionAttachDeps): (() => void) | 
   attachAttemptedSessionRef.current = currentSessionId;
   attachTerminalReloadRef.current = null;
   lastAttachAttemptTimestampRef.current = Date.now();
-  console.log('[ATTACH_ELIGIBILITY] proceeding with attach for', currentSessionId);
 
   const sid = currentSessionId;
   // 传输归属登记：cleanup 依赖它区分「delta 重跑」与「切走会话」。
@@ -1819,8 +1803,6 @@ export function runSessionAttachEffect(deps: SessionAttachDeps): (() => void) | 
           attachProgressRef.current.attachedAt = Date.now();
           cancelAttachRetry();
           setStreamError(null);
-          // 标记这个会话的 attach 已成功完成，防止后续重复触发
-          console.log('[ATTACH_ELIGIBILITY] attach succeeded for', sid);
           return;
         }
 

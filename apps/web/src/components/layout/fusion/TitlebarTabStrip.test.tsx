@@ -21,6 +21,9 @@ const tauriWindowControls = vi.hoisted(() => ({
 
 const sessionFixtures = vi.hoisted(() => ({
   firstTitle: 'Chat 会话一',
+  secondTitle: 'Chat 会话二',
+  firstTurnStatus: null as 'completed' | 'cancelled' | 'error' | null,
+  firstStateStatus: 'idle' as 'idle' | 'running' | 'paused',
 }));
 
 const newSessionMock = vi.hoisted(() => vi.fn(async () => undefined));
@@ -32,8 +35,14 @@ vi.mock('@tauri-apps/api/window', () => ({
 vi.mock('../../../hooks/workspace/useSessions.js', () => ({
   useSessions: () => ({
     sessions: [
-      { id: 'chat-session-1', title: sessionFixtures.firstTitle, workspacePath: null },
-      { id: 'chat-session-2', title: 'Chat 会话二', workspacePath: null },
+      {
+        id: 'chat-session-1',
+        title: sessionFixtures.firstTitle,
+        workspacePath: null,
+        state_status: sessionFixtures.firstStateStatus,
+        last_turn_status: sessionFixtures.firstTurnStatus,
+      },
+      { id: 'chat-session-2', title: sessionFixtures.secondTitle, workspacePath: null },
     ],
     groupedSessions: [],
     groupedSessionTrees: [],
@@ -104,18 +113,44 @@ describe('TitlebarTabStrip — 手机档会话侧栏入口', () => {
   });
 });
 
+describe('TitlebarTabStrip — 标签区与右侧工具簇分组', () => {
+  it('有标签时在标签区与齿轮之间渲染分组线', () => {
+    resetUiState();
+    useUIStateStore.getState().addSessionTab('chat-session-1', 'Chat 会话一');
+
+    const { container } = renderTitlebar('/chat/chat-session-1');
+
+    const toolsMenu = screen
+      .getByRole('button', { name: '工具菜单' })
+      .closest('.titlebar-tab-strip__global-actions');
+
+    expect(toolsMenu).not.toBeNull();
+    // 标签列表是横向滚动的裁剪容器：宽度不够时最后一个标签会被硬切在容器边缘，
+    // 与齿轮只隔 8px，读起来就是「齿轮压住了标签」。齿轮左边必须有一条分组线。
+    expect(toolsMenu?.previousElementSibling?.className).toContain('titlebar-tab-strip__divider');
+    expect(toolsMenu?.previousElementSibling?.getAttribute('aria-hidden')).toBe('true');
+
+    // 左侧「首页 | 标签」+ 右侧「标签 | 工具」共两条，缺一条就说明分组被拆掉了。
+    expect(container.querySelectorAll('.titlebar-tab-strip__divider').length).toBe(2);
+  });
+});
+
 function LocationProbe() {
   const location = useLocation();
   return <div data-testid="location-probe">{`${location.pathname}${location.search}`}</div>;
 }
 
-function renderTitlebar(initialPath: string) {
-  return render(
+function titlebarTree(initialPath: string) {
+  return (
     <MemoryRouter initialEntries={[initialPath]}>
       <TitlebarTabStrip />
       <LocationProbe />
-    </MemoryRouter>,
+    </MemoryRouter>
   );
+}
+
+function renderTitlebar(initialPath: string) {
+  return render(titlebarTree(initialPath));
 }
 
 function installDesktopRuntime(platform: string, userAgent: string): () => void {
@@ -190,6 +225,9 @@ beforeEach(() => {
   cleanup();
   resetUiState();
   sessionFixtures.firstTitle = 'Chat 会话一';
+  sessionFixtures.secondTitle = 'Chat 会话二';
+  sessionFixtures.firstTurnStatus = null;
+  sessionFixtures.firstStateStatus = 'idle';
   newSessionMock.mockClear();
   tauriWindowControls.close.mockClear();
   tauriWindowControls.minimize.mockClear();
@@ -455,5 +493,57 @@ describe('TitlebarTabStrip', () => {
       restoreLayout();
       scroll.restore();
     }
+  });
+});
+
+describe('TitlebarTabStrip — 标签标题跟随会话数据', () => {
+  it('非激活标签的标题随会话列表刷新，而不是停在创建时', () => {
+    useUIStateStore.getState().addSessionTab('chat-session-1', '会话 chat-ses');
+    useUIStateStore.getState().addSessionTab('chat-session-2', 'Chat 会话二');
+
+    // 路由停在会话二：会话一是一条非激活标签。
+    const view = renderTitlebar('/chat/chat-session-2');
+    expect(screen.getByText('Chat 会话一')).not.toBeNull();
+
+    // 会话一在后台被网关生成 / 改名为新标题（会话列表刷新），路由没动。
+    sessionFixtures.firstTitle = '网关生成的标题';
+    view.rerender(titlebarTree('/chat/chat-session-2'));
+
+    expect(screen.getByText('网关生成的标题')).not.toBeNull();
+    expect(screen.queryByText('Chat 会话一')).toBeNull();
+  });
+});
+
+describe('TitlebarTabStrip — 标签状态与会话列表同源', () => {
+  it('上一轮失败的标签给出「上次运行失败」标识（与侧栏红点同一个来源）', () => {
+    sessionFixtures.firstTurnStatus = 'error';
+    useUIStateStore.getState().addSessionTab('chat-session-1', 'Chat 会话一');
+
+    renderTitlebar('/chat/chat-session-1');
+
+    // `state_status` 失败后已回落到 idle：只靠它的话「刚炸过」与「一直空闲」同形。
+    // 侧栏 `SessionRowIcon` 早就在读 `last_turn_status`，顶栏必须跟上。
+    expect(screen.getByLabelText('上次运行失败')).not.toBeNull();
+  });
+
+  it('运行中时失败标识让位给运行态，不叠加两个状态点', () => {
+    sessionFixtures.firstTurnStatus = 'error';
+    sessionFixtures.firstStateStatus = 'running';
+    useUIStateStore.getState().addSessionTab('chat-session-1', 'Chat 会话一');
+
+    renderTitlebar('/chat/chat-session-1');
+
+    expect(screen.getByLabelText('运行中')).not.toBeNull();
+    expect(screen.queryByLabelText('上次运行失败')).toBeNull();
+  });
+
+  it('置顶不会吞掉运行态（图钉与状态是正交的两件事）', () => {
+    sessionFixtures.firstStateStatus = 'running';
+    useUIStateStore.setState({ pinnedSessions: ['chat-session-1'] });
+    useUIStateStore.getState().addSessionTab('chat-session-1', 'Chat 会话一');
+
+    renderTitlebar('/chat/chat-session-1');
+
+    expect(screen.getByLabelText('已固定 · 运行中')).not.toBeNull();
   });
 });

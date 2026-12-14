@@ -1,0 +1,982 @@
+/**
+ * 源代码管理面板样式
+ * ──────────────────
+ *
+ * 只使用全局 token（`--bg-*` / `--fg-*` / `--border-*` / `--accent` / `--danger`），
+ * 不写死色值、不写内联样式 —— 与 `console-surfaces.css` 的约定一致。
+ *
+ * 布局：面板整体是「头 / 主体 / 提交」三段纵向 flex。**主体在「更改」视图里左右分栏**
+ * ——左列是文件列表，右列是选中文件的差异，与 VS Code 的 SCM 布局一致。
+ *
+ * **分栏方向按容器宽度决定，不是视口宽度。** 侧栏可拖拽（`PanelResizeHandle`），
+ * 宽度与视口无关 —— 1500px 的屏幕上侧栏完全可能只有 380px。用 `@media` 会出现
+ * 「大屏 + 窄侧栏」时断点不触发、左右两列被挤成一团（已用真实 Chromium 截图复现）。
+ * 所以主判据是 `@container`，`@media` 只作为不支持容器查询时的降级。
+ *
+ * 差异区吃满剩余高度。这条链上**每一层**都要写 `min-height: 0` —— flex 项的默认值是
+ * `auto`（不小于内容高度），任意一层漏掉，长 diff 就会把整行撑破、把提交框挤出可视区，
+ * 而滚动会跑到整页上。已用真实 Chromium 量化过（见 §7.20）。
+ */
+
+.sc-panel {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  height: 100%;
+  background: var(--bg-surface);
+  color: var(--fg-default);
+  font-size: 12px;
+  /*
+   * 让 `@container` 能按「面板自己有多宽」判断，而不是按视口。
+   * `inline-size` 只约束行内轴，纵向仍由内容撑开（面板本来就是 height:100%）。
+   */
+  container-type: inline-size;
+}
+
+.sc-panel--empty {
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 24px 16px;
+  text-align: center;
+}
+
+.sc-empty__title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--fg-strong);
+}
+
+.sc-empty__detail {
+  margin: 0;
+  color: var(--fg-muted);
+  line-height: 1.5;
+}
+
+/* ── 头部 ─────────────────────────────────────────────────────────────── */
+
+.sc-panel__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.sc-panel__branch {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+
+.sc-panel__branch-name {
+  font-weight: 600;
+  color: var(--fg-strong);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sc-panel__branch-track,
+.sc-panel__branch-upstream {
+  color: var(--fg-muted);
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sc-panel__header-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.sc-panel__count {
+  min-width: 18px;
+  padding: 0 5px;
+  border-radius: 9px;
+  background: var(--bg-raised);
+  color: var(--fg-muted);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  line-height: 18px;
+}
+
+.sc-panel__icon-button {
+  border: none;
+  background: transparent;
+  color: var(--fg-muted);
+  cursor: pointer;
+  border-radius: 4px;
+  padding: 2px 6px;
+  font-size: 13px;
+  line-height: 1;
+}
+
+.sc-panel__icon-button:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--fg-strong);
+}
+
+.sc-panel__icon-button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+/* ── 提示 / 反馈 ──────────────────────────────────────────────────────── */
+
+.sc-panel__notice {
+  margin: 0;
+  padding: 6px 10px;
+  color: var(--warning);
+  background: var(--bg-raised);
+  border-bottom: 1px solid var(--border-subtle);
+  line-height: 1.45;
+  /*
+   * 不参与收缩：它是固定的一段说明文字，被压扁只会变成一条看不清的细线。
+   * 缺这条时，长 diff 会把它的高度抢光（flex 项默认可收缩）。
+   */
+  flex: 0 0 auto;
+}
+
+.sc-panel__feedback {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.sc-panel__feedback[data-tone='success'] {
+  color: var(--success);
+}
+
+.sc-panel__feedback[data-tone='error'] {
+  color: var(--danger);
+}
+
+/* 文案占满剩余宽度，动作组固定在右侧：撤销 + 关闭两个按钮不该把提示挤成窄条。 */
+.sc-panel__feedback-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.sc-panel__feedback-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+/* 撤销：与提示同色（成功态是绿、错误态是红），只用描边区分可点。 */
+.sc-panel__feedback-action {
+  border: 1px solid currentColor;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  padding: 0 6px;
+  font-size: 11px;
+  line-height: 1.6;
+}
+
+.sc-panel__feedback-action:hover:not(:disabled) {
+  background: color-mix(in oklch, currentColor 12%, transparent);
+}
+
+.sc-panel__feedback-action:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.sc-panel__feedback-close {
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  padding: 0 2px;
+  line-height: 1;
+}
+
+/* ── 列表 ─────────────────────────────────────────────────────────────── */
+
+.sc-panel__body {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+
+.sc-panel__lists {
+  max-height: 45%;
+  overflow: auto;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.sc-panel__clean {
+  margin: 0;
+  padding: 12px 10px;
+  color: var(--fg-muted);
+}
+
+.sc-section__header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  background: var(--bg-raised);
+  border-bottom: 1px solid var(--border-subtle);
+  position: sticky;
+  top: 0;
+  z-index: 1;
+}
+
+.sc-section__title {
+  font-weight: 600;
+  color: var(--fg-strong);
+}
+
+.sc-section__count {
+  color: var(--fg-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.sc-section__action {
+  margin-left: auto;
+  border: none;
+  background: transparent;
+  color: var(--accent);
+  cursor: pointer;
+  padding: 0;
+  font-size: 12px;
+}
+
+.sc-section__action:hover:not(:disabled) {
+  color: var(--accent-hover);
+  text-decoration: underline;
+}
+
+.sc-section__action:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.sc-section__list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.sc-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding-right: 6px;
+}
+
+.sc-row:hover,
+.sc-row[data-selected='true'] {
+  background: var(--bg-hover);
+}
+
+/* 提交文件清单里的行是可点的（点开看单文件 diff）。
+ * 用 button 而不是给 li 挂 onClick：键盘可达与 aria 语义都是免费的。 */
+.sc-row__main--action {
+  width: 100%;
+  background: none;
+  border: 0;
+  color: inherit;
+  cursor: pointer;
+  font: inherit;
+  padding: 0;
+  text-align: left;
+}
+
+.sc-row__main--action:hover {
+  background: var(--bg-hover, rgb(255 255 255 / 4%));
+}
+
+.sc-row__main--action[data-active='true'] {
+  background: var(--bg-selected, rgb(255 255 255 / 8%));
+}
+
+/*
+ * 变更树现在直接复用文件目录面板的 `FileTreeView`（缩进 / 引导线 / 展开箭头 /
+ * 图标 / 行高全部来自那边），所以这里不再需要 `data-depth` 缩进、`sc-row__caret`、
+ * `sc-row__path--dir`、`sc-row__count` 这些自绘样式 —— 已随改造删除。
+ *
+ * 保留的只有**git 特有**的行尾内容：徽标、行数、行内按钮（`sc-row__badge` 起），
+ * 它们通过节点的 `trailing` 注入，与树的渲染解耦。
+ */
+
+/* 树的容器：撑满并允许滚动。 */
+.sc-section__tree {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  padding: 2px 4px 6px;
+}
+
+.sc-row__main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  padding: 4px 10px;
+  text-align: left;
+  font: inherit;
+}
+
+.sc-row__badge {
+  flex: none;
+  min-width: 22px;
+  padding: 0 3px;
+  border-radius: 3px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-raised);
+  color: var(--fg-muted);
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 11px;
+  line-height: 16px;
+  text-align: center;
+}
+
+.sc-row__badge[data-tone='conflict'] {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.sc-row__badge[data-tone='staged'] {
+  border-color: var(--success-border);
+  color: var(--success);
+}
+
+/*
+ * 行尾内容（徽标 / 行数 / 按钮）全部 `flex: none`：
+ * 它们宽度固定，允许被压缩只会让按钮变成一条看不清的窄边，而文件名还是被截断。
+ * 空间不够时宁可让树横向滚动（`.sc-section__tree` 已 overflow:auto）。
+ */
+.sc-tree-row__badge,
+.sc-row__badge,
+.sc-row__stats,
+.sc-row__actions {
+  flex: 0 0 auto;
+}
+
+/* 行内按钮组不换行，且靠右。 */
+.sc-row__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.sc-row__path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  direction: rtl;
+  text-align: left;
+}
+
+.sc-row__old-path {
+  color: var(--fg-muted);
+}
+
+.sc-row__stats {
+  flex: none;
+  color: var(--fg-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.sc-row__actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+
+.sc-row__action {
+  border: none;
+  background: transparent;
+  color: var(--fg-muted);
+  cursor: pointer;
+  border-radius: 4px;
+  width: 20px;
+  height: 20px;
+  line-height: 1;
+  font-size: 13px;
+}
+
+.sc-row__action:hover:not(:disabled) {
+  background: var(--bg-elevated);
+  color: var(--fg-strong);
+}
+
+.sc-row__action--danger:hover:not(:disabled) {
+  color: var(--danger);
+}
+
+.sc-row__action:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+/* ── 差异 ─────────────────────────────────────────────────────────────── */
+
+.sc-panel__diff {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+
+.sc-panel__diff-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.sc-panel__diff-path {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-strong);
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 11px;
+}
+
+/*
+ * 差异内容区：必须是 **flex 容器**，而不是 block。
+ *
+ * `UnifiedCodeDiff` 的根节点带 `flex: 1 1 auto; min-height: 0`，它只有在 flex 父容器
+ * 里才生效。父级是 block 时（这里原来就是），`flex` 属性被忽略，根节点按内容撑开
+ * —— 实测 300 行 patch 会撑到 4950px，超出本层 4677px；而它内部的滚动容器
+ * `maxHeight: 100%` 相对这个 4950px 的盒子计算，永远不产生滚动条。
+ *
+ * 表现就是「右侧变更内容怎么都滚不动」。补上 display:flex 后高度真正传下去，
+ * 内部滚动容器拿到 273px 的确定高度，滚动恢复。
+ */
+.sc-panel__diff-body {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.sc-panel__diff-hint {
+  margin: 0;
+  padding: 12px 10px;
+  color: var(--fg-muted);
+  line-height: 1.5;
+}
+
+/* ── 提交 ─────────────────────────────────────────────────────────────── */
+
+.sc-panel__commit {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-raised);
+}
+
+.sc-panel__commit-input {
+  width: 100%;
+  resize: vertical;
+  min-height: 52px;
+  padding: 6px 8px;
+  border: 1px solid var(--border-default);
+  border-radius: 4px;
+  background: var(--bg-surface);
+  color: var(--fg-default);
+  font: inherit;
+  line-height: 1.45;
+}
+
+.sc-panel__commit-input:focus {
+  outline: none;
+  border-color: var(--border-emphasis);
+}
+
+.sc-panel__commit-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.sc-panel__amend {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--fg-muted);
+  cursor: pointer;
+}
+
+.sc-panel__primary {
+  border: 1px solid var(--accent);
+  border-radius: 4px;
+  background: var(--accent);
+  color: var(--fg-on-accent, #fff);
+  padding: 4px 12px;
+  cursor: pointer;
+  font: inherit;
+  font-weight: 600;
+}
+
+.sc-panel__primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
+
+.sc-panel__primary:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+/* ─── 分支名按钮 & 视图分段 ─────────────────────────────────────────────── */
+
+.sc-panel__branch-name {
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-weight: 600;
+  padding: 1px 4px;
+  margin-left: -4px;
+  cursor: pointer;
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sc-panel__branch-name:hover:not(:disabled) {
+  background: var(--bg-hover, color-mix(in srgb, var(--fg-default) 8%, transparent));
+}
+
+.sc-panel__segment {
+  display: inline-flex;
+  border: 1px solid var(--border-default);
+  border-radius: 4px;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.sc-panel__segment-item {
+  border: 0;
+  background: transparent;
+  color: var(--fg-muted);
+  font: inherit;
+  padding: 2px 8px;
+  cursor: pointer;
+}
+
+.sc-panel__segment-item[aria-selected='true'] {
+  background: var(--bg-raised, color-mix(in srgb, var(--fg-default) 12%, transparent));
+  color: var(--fg-default);
+}
+
+.sc-panel__segment-item + .sc-panel__segment-item {
+  border-left: 1px solid var(--border-default);
+}
+
+/* ─── 分支抽屉 ──────────────────────────────────────────────────────────── */
+
+.sc-drawer {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  border-bottom: 1px solid var(--border-default);
+  background: var(--bg-raised, var(--bg-surface));
+  padding: 6px 8px;
+  max-height: 46%;
+  min-height: 0;
+}
+
+.sc-drawer__header {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.sc-drawer__title {
+  flex: 1;
+  min-width: 0;
+  font-weight: 600;
+  color: var(--fg-default);
+}
+
+.sc-drawer__icon {
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--fg-muted);
+  font: inherit;
+  width: 20px;
+  height: 20px;
+  cursor: pointer;
+}
+
+.sc-drawer__icon:hover:not(:disabled) {
+  background: var(--bg-hover, color-mix(in srgb, var(--fg-default) 8%, transparent));
+  color: var(--fg-default);
+}
+
+.sc-drawer__search,
+.sc-drawer__create-input {
+  border: 1px solid var(--border-default);
+  border-radius: 3px;
+  background: var(--bg-input, var(--bg-surface));
+  color: var(--fg-default);
+  font: inherit;
+  padding: 3px 6px;
+  min-width: 0;
+}
+
+.sc-drawer__list {
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+  min-height: 0;
+}
+
+.sc-drawer__row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--fg-default);
+  font: inherit;
+  text-align: left;
+  padding: 3px 4px;
+  cursor: pointer;
+}
+
+.sc-drawer__row:hover:not(:disabled) {
+  background: var(--bg-hover, color-mix(in srgb, var(--fg-default) 8%, transparent));
+}
+
+.sc-drawer__row:disabled {
+  cursor: default;
+  opacity: 0.75;
+}
+
+.sc-drawer__row[data-current='true'] {
+  font-weight: 600;
+}
+
+.sc-drawer__check {
+  width: 12px;
+  flex-shrink: 0;
+  color: var(--accent);
+}
+
+.sc-drawer__name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sc-drawer__upstream {
+  flex-shrink: 0;
+  color: var(--fg-muted);
+  font-size: 11px;
+}
+
+.sc-drawer__commit {
+  flex-shrink: 0;
+  color: var(--fg-subtle, var(--fg-muted));
+  font-family: var(--font-mono, monospace);
+  font-size: 11px;
+}
+
+.sc-drawer__create {
+  display: flex;
+  gap: 4px;
+}
+
+.sc-drawer__create-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.sc-drawer__create-button {
+  border: 1px solid var(--border-default);
+  border-radius: 3px;
+  background: transparent;
+  color: var(--fg-default);
+  font: inherit;
+  padding: 0 8px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.sc-drawer__create-button:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.sc-drawer__create-button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.sc-drawer__empty,
+.sc-drawer__note {
+  margin: 0;
+  color: var(--fg-muted);
+  font-size: 11px;
+}
+
+.sc-drawer__note--warn {
+  color: var(--danger, #d9534f);
+}
+
+/* ─── 提交历史 ──────────────────────────────────────────────────────────── */
+
+.sc-history {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow-y: auto;
+  gap: 2px;
+}
+
+.sc-history__scope {
+  margin: 0 0 4px;
+  color: var(--fg-muted);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sc-history__list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.sc-history__row {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  width: 100%;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--fg-default);
+  font: inherit;
+  text-align: left;
+  padding: 4px 6px;
+  cursor: pointer;
+}
+
+.sc-history__row:hover:not(:disabled) {
+  background: var(--bg-hover, color-mix(in srgb, var(--fg-default) 8%, transparent));
+}
+
+.sc-history__row:disabled {
+  cursor: default;
+}
+
+.sc-history__row[data-active='true'] {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+}
+
+.sc-history__subject {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sc-history__refs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+}
+
+.sc-history__ref {
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  color: var(--accent);
+  font-size: 10px;
+  padding: 0 4px;
+}
+
+.sc-history__meta {
+  display: flex;
+  gap: 8px;
+  color: var(--fg-muted);
+  font-size: 11px;
+}
+
+.sc-history__author {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 90px;
+}
+
+.sc-history__hash {
+  font-family: var(--font-mono, monospace);
+  margin-left: auto;
+}
+
+.sc-history__empty,
+.sc-history__more {
+  margin: 0;
+  color: var(--fg-muted);
+  font-size: 11px;
+  padding: 4px 0;
+}
+
+.sc-history__more--done {
+  text-align: center;
+}
+
+/* ─── 冲突段（合并更改） ────────────────────────────────────────────────── */
+
+/* 段顶部的操作说明：告诉用户「现在在合并还是变基」，因为两者的左右含义相反。 */
+.sc-panel__conflict-hint {
+  margin: 0;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-raised);
+  color: var(--fg-muted);
+  line-height: 1.45;
+}
+
+/* 文字动作按钮（「我的」/「对方」）：图标按钮放不下两个字，用文字更直白。 */
+.sc-row__action--text {
+  width: auto;
+  min-width: 32px;
+  padding: 0 6px;
+  font-size: 11px;
+}
+
+/* 冲突行的两个选边按钮之间留一点距离，避免误点。 */
+.sc-row__action--text + .sc-row__action--text {
+  margin-left: 2px;
+}
+
+/* ─── 左右分栏（更改视图） ──────────────────────────────────────────────── */
+
+/*
+ * 左列定宽、右列吃满：列表宽度是「够读文件名」而不是按比例分 ——
+ * 按比例分在宽面板里会把列表拉得离谱（一半屏宽只放几个文件名）。
+ */
+.sc-panel__body[data-view='changes'] {
+  flex-direction: row;
+  align-items: stretch;
+}
+
+.sc-panel__body[data-view='changes'] .sc-panel__lists {
+  /*
+   * 宽度由内联 style 给（可拖拽），这里**不写死** —— 写死会把 style 覆盖掉。
+   * `flex: 0 0 auto` 让它按 width 取值，不参与剩余空间分配。
+   */
+  flex: 0 0 auto;
+  min-width: 0;
+  /* 横排后高度由行高决定，不再占 45%（那是上下分栏时给差异留空间的规则）。 */
+  max-height: none;
+  min-height: 0;
+  overflow: auto;
+  /* 分隔线从「底边」改到「右边」：分栏方向变了，线也要跟着变。 */
+  border-bottom: none;
+  border-right: 1px solid var(--border-subtle);
+}
+
+.sc-panel__body[data-view='changes'] .sc-panel__diff {
+  flex: 1 1 0;
+  min-width: 0;
+  /*
+   * 纵向约束必须显式给出，否则长 diff 会把整行撑高、把提交框挤出可视区。
+   *
+   * 三条缺一不可（已用真实 Chromium 对比验证）：
+   *  - `min-height: 0`：flex 项的默认值是 `auto`，等于「不小于内容高度」，
+   *    于是一个 5000 行的 diff 就有 5000 行那么高，`overflow` 永远不触发；
+   *  - `height: 100%`：横排时父级是 `align-items: stretch`，高度虽被拉伸，
+   *    但子级内部只有拿到确定高度才能把 `100%` 传给下游的滚动容器；
+   *  - `overflow: hidden`：兜住任何可能的溢出，让滚动只发生在最内层。
+   *
+   * 截图上表现为「右侧内容不能滚动」—— 实际滚动跑到了整页上。
+   */
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
+}
+
+/*
+ * 窄容器回退上下。断点与 `fusion-side-panel__review-split` 保持一致（1180px）：
+ * 同一块侧栏里两种分栏布局不该用两套断点，否则拖拽到中间宽度会出现「一个已经竖排、
+ * 另一个还是横排」的错位观感。
+ */
+@media (max-width: 1180px) {
+  .sc-panel__body[data-view='changes'] {
+    flex-direction: column;
+  }
+
+  .sc-panel__body[data-view='changes'] .sc-panel__lists {
+    flex: 1 1 40%;
+    max-height: 45%;
+    min-height: 160px;
+    /* 竖排后列表独占整行宽，取消横排时的定宽与右边框。 */
+    max-width: none;
+    min-width: 0;
+    border-right: none;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+}
+
+/*
+ * 窄**容器**回退上下。
+ *
+ * 560px 的来源：左列 260px + 右侧至少 ~300px 才放得下一行 diff。
+ * 比这更窄时左右分栏只会让两边都不可读 —— 竖排至少让文件列表完整可读。
+ */
+@container (max-width: 560px) {
+  .sc-panel__body[data-view='changes'] {
+    flex-direction: column;
+  }
+
+  .sc-panel__body[data-view='changes'] .sc-panel__lists {
+    flex: 1 1 40%;
+    max-height: 45%;
+    min-height: 160px;
+    max-width: none;
+    min-width: 0;
+    border-right: none;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+}

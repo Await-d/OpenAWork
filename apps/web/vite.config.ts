@@ -58,6 +58,19 @@ const materialIconThemeDir = path.dirname(
  * 深度分析（按原因分类 / 与基线对比 / CI 门禁）请用：
  *   bun run check:react-compiler
  */
+/**
+ * dev server 的 API 代理目标。
+ *
+ * **不能写死 3000**：桌面宿主给网关 sidecar 注入的 `GATEWAY_PORT` 与 `.env` 里
+ * 写的值可以不同（实测宿主注入 8000、`.env` 写 3000）。写死会让 dev 模式下所有
+ * `/api` `/auth` `/sessions` 请求打到空端口，界面表现是「会话列表空、新建会话点了
+ * 没反应、刷新也一样」，而网关本身完全健康（`curl 127.0.0.1:8000/health` 返回 ok）。
+ *
+ * 启动 dev server 时把同一个 `GATEWAY_PORT` 传进来即可（`GATEWAY_PORT=8000 bun run dev`）；
+ * 不传时沿用历史上的 3000。
+ */
+const GATEWAY_ORIGIN = `http://localhost:${process.env.GATEWAY_PORT ?? '3000'}`;
+
 const COMPILER_LOG_TARGET = process.env.OPENAWORK_COMPILER_LOG?.trim() ?? '';
 const COMPILER_LOG_VERBOSE = COMPILER_LOG_TARGET === '1';
 const COMPILER_REPORT_PATH =
@@ -261,13 +274,13 @@ export default defineConfig({
     },
     proxy: {
       '/api': {
-        target: 'http://localhost:3000',
+        target: GATEWAY_ORIGIN,
         changeOrigin: true,
         rewrite: (p) => p.replace(/^\/api/, ''),
       },
-      '/auth': { target: 'http://localhost:3000', changeOrigin: true },
+      '/auth': { target: GATEWAY_ORIGIN, changeOrigin: true },
       '/sessions': {
-        target: 'http://localhost:3000',
+        target: GATEWAY_ORIGIN,
         changeOrigin: true,
         bypass(req) {
           const accept = req.headers['accept'] ?? '';

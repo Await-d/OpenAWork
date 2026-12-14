@@ -6,6 +6,7 @@ import {
   normalizeCreatedAt,
 } from './message-coercion.js';
 import { parseAssistantEventContent } from './card-codec.js';
+import { resolveCompactionTranscriptIdentity } from './compaction.js';
 import {
   areLikelySameNearbyUserMessage,
   areMessagesSeparatedByUserTurn,
@@ -64,9 +65,33 @@ export function reconcileSnapshotChatMessages(
     const message = previousMessages[index]!;
     previousById.set(message.id, { message, index });
   }
-  // A recent-turn snapshot can start partway through the locally loaded transcript.
-  // An exact match for its first row anchors the older prefix without relying on timestamps.
+  /**
+   * 快照窗口起点在本地转录里的锚点。
+   *
+   * 精确 id 命中时它就是窗口边界；认不出时保持旧行为 0 —— 那种情况下没有任何可靠
+   * 信号能说明快照覆盖到哪里，交给下面的匹配启发式判断更安全。
+   *
+   * 压缩提示跑到会话最顶部**不是**这里的问题：它在本地与服务端的 id 不同源（本地
+   * `assistant_event:compaction:<runId>` / 服务端 `msg_xxx` + 同名 clientRequestId），
+   * 快照首条恰好是它时必然认不出。真正的修复在下面按**压缩事件身份**认亲
+   * （`resolveCompactionTranscriptIdentity`），不能让这里的锚点承担那件事。
+   */
   const previousWindowStart = previousById.get(snapshotMessages[0]!.id)?.index ?? 0;
+
+  /**
+   * 压缩事件的**跨来源身份** → 本地下标。
+   *
+   * 同一次压缩在两侧 id 不同源（见 `resolveCompactionTranscriptIdentity`），按 id
+   * 永远认不出。不按身份认亲，服务端那份就会被当成「全新消息」插进转录，而它的
+   * 位置取决于快照窗口，不是压缩真正发生的位置。
+   */
+  const previousCompactionIndexByIdentity = new Map<string, number>();
+  for (let index = 0; index < previousMessages.length; index += 1) {
+    const identity = resolveCompactionTranscriptIdentity(previousMessages[index]!);
+    if (identity !== null && !previousCompactionIndexByIdentity.has(identity)) {
+      previousCompactionIndexByIdentity.set(identity, index);
+    }
+  }
 
   /**
    * 本地 **base** 副本 ↔ 快照**中间轮派生**：同一轮的两份副本。
@@ -121,6 +146,14 @@ export function reconcileSnapshotChatMessages(
   // assistant event cards near their original anchors without duplicating them later.
   const matchedPreviousIndices = new Set<number>();
   const preservedPreviousIndices = new Set<number>();
+  /**
+   * 压缩卡：本地下标 → 快照副本。
+   *
+   * 位置必须跟本地那条走（它才是「压缩发生处」的真实位置），内容用快照的
+   * （服务端可能已推进到 completed）。登记进 `matchedPreviousIndices` 只为阻止
+   * 别处重复追加，尾部循环会显式放行。
+   */
+  const compactionSnapshotByLocalIndex = new Map<number, ChatMessage>();
   const reconciledSnapshotEntries: Array<{
     matchedPreviousIndex: number | null;
     message: ChatMessage;
@@ -178,6 +211,31 @@ export function reconcileSnapshotChatMessages(
       // Use a wider forward window (+5) to skip over locally-appended event
       // cards (permission events, compaction cards, etc.) that the server
       // snapshot does not include.
+      /**
+       * 压缩事件先按**身份**认亲（`compaction:<runId>`）。
+       *
+       * 它在本地是 `assistant_event:compaction:<runId>`、在服务端是 `msg_xxx` +
+       * 同名 clientRequestId，按 id 永远认不出。不认亲就会被当成「全新消息」push 到
+       * 当前位置 —— 快照首条恰好是它时，压缩提示被顶到整个会话最顶部。
+       *
+       * 命中后**不**在这里 push：位置由本地那份决定（压缩真正发生的地方），尾部循环
+       * 会把快照内容放回那个位置。
+       */
+      const snapshotCompactionIdentity = resolveCompactionTranscriptIdentity(snapshotMessage);
+      const snapshotCompactionLocalIndex =
+        snapshotCompactionIdentity === null
+          ? undefined
+          : previousCompactionIndexByIdentity.get(snapshotCompactionIdentity);
+      if (
+        snapshotCompactionLocalIndex !== undefined &&
+        !matchedPreviousIndices.has(snapshotCompactionLocalIndex) &&
+        !preservedPreviousIndices.has(snapshotCompactionLocalIndex)
+      ) {
+        matchedPreviousIndices.add(snapshotCompactionLocalIndex);
+        compactionSnapshotByLocalIndex.set(snapshotCompactionLocalIndex, snapshotMessage);
+        continue;
+      }
+
       let foundEquivalent = false;
       for (let offset = -1; offset <= 5 && !foundEquivalent; offset++) {
         const candidateIndex = previousWindowStart + snapshotIndex + offset;
@@ -350,8 +408,21 @@ export function reconcileSnapshotChatMessages(
   // the reconciled list — this prevents duplication when the server snapshot assigns
   // a different ID to the same logical message the client created locally.
   for (let index = 0; index < previousMessages.length; index++) {
-    if (!matchedPreviousIndices.has(index) && !preservedPreviousIndices.has(index)) {
-      const previousMessage = previousMessages[index]!;
+    /**
+     * 压缩卡的快照副本：位置跟本地那条走，内容用快照的。
+     *
+     * 它已被登记进 `matchedPreviousIndices`（阻止别处重复追加），所以这里不能沿用
+     * 下面的 `!matched` 守卫，必须显式放行。
+     */
+    const compactionSnapshot = compactionSnapshotByLocalIndex.get(index);
+    if (
+      (compactionSnapshot === undefined && matchedPreviousIndices.has(index)) ||
+      preservedPreviousIndices.has(index)
+    ) {
+      continue;
+    }
+    {
+      const previousMessage = compactionSnapshot ?? previousMessages[index]!;
       // Only preserve completed local messages; skip streaming placeholders
       // that should have been replaced by the snapshot.
       if (previousMessage.status === 'streaming') {
@@ -382,15 +453,29 @@ export function reconcileSnapshotChatMessages(
         (snapshotMessage) =>
           !canAdoptSnapshotRound(previousMessage.clientRequestId, snapshotMessage.clientRequestId),
       );
-      // A *trailing* local message is either the newest turn the snapshot has
-      // not persisted yet, or — when the snapshot re-issued that turn under a
-      // new id (recovery re-projection) — a stale copy of it. In both shapes the
-      // snapshot's tail order stays authoritative, so append it. Only interior
-      // unmatched messages (an earlier round the snapshot omitted entirely) are
-      // positioned by `createdAt`, otherwise they would render after turns that
-      // came later.
+      // A trailing local message is normally the newest turn not yet persisted,
+      // so preserve that behavior unless the snapshot contains a provably later
+      // message. Cached views can retain an earlier child-agent summary at their
+      // tail after a session switch; placing that row by its timestamp prevents
+      // it from appearing after the later final response. Missing timestamps are
+      // deliberately ambiguous and keep the established append behavior.
       const isTrailingLocalMessage = index === previousMessages.length - 1;
-      if (previousCreatedAt === null || snapshotHasDifferentRequest || isTrailingLocalMessage) {
+      const hasLaterSnapshotMessage =
+        previousCreatedAt !== null &&
+        snapshotMessages.some((snapshotMessage) => {
+          const snapshotCreatedAt = getComparableCreatedAt(snapshotMessage.createdAt);
+          return snapshotCreatedAt !== null && snapshotCreatedAt > previousCreatedAt;
+        });
+      const canPlaceTrailingByTimestamp =
+        isTrailingLocalMessage &&
+        previousMessage.role === 'assistant' &&
+        previousMessage.clientRequestId !== undefined &&
+        hasLaterSnapshotMessage;
+      if (
+        previousCreatedAt === null ||
+        (snapshotHasDifferentRequest && !canPlaceTrailingByTimestamp) ||
+        (isTrailingLocalMessage && !canPlaceTrailingByTimestamp)
+      ) {
         reconciled.push(previousMessage);
         continue;
       }
@@ -608,6 +693,14 @@ function preserveUserImagePreviews(previous: ChatMessage, snapshot: ChatMessage)
  * 让用量 / 模型标签 / 耗时展示停在旧值。
  *
  * `rawContent` 在 isSameMessageRevision 中逐项浅比较，避免序列化大型媒体。
+ *
+ * **`tokenEstimate` 刻意不在此列**：它是纯派生估算，且两侧用**不同公式**算同一条消息
+ * ——本地收尾（`finalize-stream-message` / `commit-streaming-round`）用
+ * `estimateTokenCount([thinking, 正文].join())`，快照归一化用
+ * `estimateTokenCount(buildReadableAssistantText(text, reasoningBlocks))`，后者给每个
+ * 思考块加了 `_Thinking:_` 前缀。于是任何带思考的回复在每次 `/recovery` 后都会被判成
+ * 「变了」而换成新对象，整表重画（提交后 4~5 次闪屏的直接来源）。`content` 已经参与
+ * 比对，而估算值是 `content` 的纯函数，放它进来只会制造假差异、不会带来任何新信息。
  */
 const RECYCLED_SCALAR_FIELDS = [
   'role',
@@ -619,7 +712,6 @@ const RECYCLED_SCALAR_FIELDS = [
   'durationMs',
   'firstTokenLatencyMs',
   'stopReason',
-  'tokenEstimate',
   'providerUsage',
   'toolCallCount',
   'modifiedFilesSummary',

@@ -1085,29 +1085,9 @@ export function useGatewayClient(token: string | null): GatewayClient {
 
       const startSse = () => {
         if (fallbackStarted || settled) {
-          console.log(
-            '[STREAM] startSse skipped: fallback=',
-            fallbackStarted,
-            'settled=',
-            settled,
-            'gen=',
-            streamGeneration,
-            'current=',
-            streamGenerationRef.current,
-          );
           return;
         }
         if (streamGenerationRef.current !== streamGeneration) {
-          console.log(
-            '[STREAM] startSse skipped: fallback=',
-            fallbackStarted,
-            'settled=',
-            settled,
-            'gen=',
-            streamGeneration,
-            'current=',
-            streamGenerationRef.current,
-          );
           // 世代号已变：要么请求已发出（交给新世代续接），要么根本没发出。
           // 后者必须显式结算成错误，不能静默放弃回退。
           failUndispatchedRequest();
@@ -1137,12 +1117,6 @@ export function useGatewayClient(token: string | null): GatewayClient {
             fallbackDeferredByStop = true;
             return;
           }
-          console.log(
-            '[STREAM] startSse fallback initiated for session',
-            sessionId,
-            'attempt=',
-            sseAttempt,
-          );
           const requestedAfterSeq =
             activeRequestRef.current?.clientRequestId === clientRequestId
               ? activeRequestRef.current.lastSeq
@@ -1198,18 +1172,6 @@ export function useGatewayClient(token: string | null): GatewayClient {
             handleChunk(chunk);
           };
           es.onerror = () => {
-            console.log(
-              '[STREAM] SSE onerror: settled=',
-              settled,
-              'gen=',
-              streamGeneration,
-              'current=',
-              streamGenerationRef.current,
-              'stopReq=',
-              stopRequestedRef.current,
-              'attempt=',
-              sseAttempt,
-            );
             if (settled || streamGenerationRef.current !== streamGeneration) {
               return;
             }
@@ -1365,12 +1327,6 @@ export function useGatewayClient(token: string | null): GatewayClient {
         };
 
         ws.onerror = () => {
-          console.log(
-            '[STREAM] WS onerror: gen=',
-            streamGeneration,
-            'current=',
-            streamGenerationRef.current,
-          );
           ws.close();
           if (streamGenerationRef.current === streamGeneration) {
             startSse();
@@ -1382,16 +1338,6 @@ export function useGatewayClient(token: string | null): GatewayClient {
         };
 
         ws.onclose = () => {
-          console.log(
-            '[STREAM] WS onclose: settled=',
-            settled,
-            'gen=',
-            streamGeneration,
-            'current=',
-            streamGenerationRef.current,
-            'stopReq=',
-            stopRequestedRef.current,
-          );
           if (settled) {
             return;
           }

@@ -29,7 +29,15 @@ export type ConsoleSourceMappedStackFrame = NonNullable<
 export interface NetworkExchange {
   /** 注入脚本生成的一次请求唯一 id，用于把三段合并成一条记录。 */
   networkId: string;
-  source: 'fetch' | 'xhr';
+  /**
+   * 上报来源。
+   *
+   * `fetch` / `xhr` 是请求-响应型（request → response → body 三段归并）；
+   * `websocket` / `eventsource` 是长连接，**只上报连接生命周期**
+   * （open / close / error），不含消息体 —— 流式消息逐条上报会直接打死面板；
+   * `beacon` 只有请求侧（`sendBeacon` 没有响应）。
+   */
+  source: 'fetch' | 'xhr' | 'websocket' | 'eventsource' | 'beacon';
   method: string;
   url: string;
   /** CDP 上报的资源类型（`document` / `script` / `xhr` / `fetch` 等）；iframe 注入路径没有该字段。 */

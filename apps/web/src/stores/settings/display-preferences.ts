@@ -28,9 +28,36 @@ export type ThemeMode = 'system' | 'light' | 'dark';
  * - `sakura`：樱花粉墨 + 玫红
  * - `sunset`：暮光紫橙 + 落日金
  * - `ocean`：深海青蓝 + 珊瑚
+ * - `spring`：春 · 新芽绿 + 桃花粉
+ * - `summer`：夏 · 海盐青 + 阳光金
+ * - `autumn`：秋 · 枫叶橙 + 麦穗金
+ * - `winter`：冬 · 冰蓝灰 + 霜青
+ * - `new-year`：新年 · 午夜蓝 + 香槟金
+ * - `spring-festival`：春节 · 中国红 + 鎏金
+ * - `valentine`：情人节 · 酒红 + 玫瑰粉
+ * - `mid-autumn`：中秋 · 黛蓝月夜 + 桂金
+ * - `halloween`：万圣节 · 暗夜紫 + 南瓜橙
+ * - `christmas`：圣诞 · 松绿 + 圣诞红
  */
 export type ThemeStyle =
-  'nebula' | 'aurora' | 'linear' | 'forest' | 'sakura' | 'carbon' | 'sunset' | 'ocean';
+  | 'nebula'
+  | 'aurora'
+  | 'linear'
+  | 'forest'
+  | 'sakura'
+  | 'carbon'
+  | 'sunset'
+  | 'ocean'
+  | 'spring'
+  | 'summer'
+  | 'autumn'
+  | 'winter'
+  | 'new-year'
+  | 'spring-festival'
+  | 'valentine'
+  | 'mid-autumn'
+  | 'halloween'
+  | 'christmas';
 
 /**
  * 工具折叠类别——按用户可感知的工具类型分组，控制聊天页面中各类型工具调用的默认展开/折叠行为。
@@ -54,6 +81,55 @@ export type ToolExpandOverrides = Record<ToolExpandCategory, boolean>;
  * - `split`：左右分列——user 消息靠右对齐，assistant 消息靠左对齐，各自有最大宽度限制。
  */
 export type MessageLayoutMode = 'unified' | 'split';
+
+/**
+ * 消息列宽偏好——语义是**可读宽度上限(cap)**,不是固定宽度。
+ *
+ * 容器比 `px` 窄时内容列自动跟随容器,比它宽时居中留白。这样「自适应」与
+ * 「手动」不再互斥:用户覆盖的是 cap,`auto` 管的是 cap 以下的流体。
+ *(对齐 Obsidian `--file-line-width` / VS Code `min(800, width - 80)` 的做法。)
+ *
+ * - `mode: 'auto'`  → 按容器占比自适应(72% / split 96%,即改动前的行为)
+ * - `mode: 'fixed'` → 用 `px` 作为 cap
+ *
+ * `px` 在 `auto` 下仍保留,作为「切回 fixed 时的记忆值」。
+ *
+ * 与 `conversation-layout-state.ts` 的 `ContentWidthPreference` 结构一致:
+ * 那边是渲染层的纯函数入参,这边是持久化的权威值。刻意**不互相 import**
+ * (`stores/` 不依赖 `pages/chat-page/`),靠结构化类型自动兼容。
+ */
+export interface ChatColumnWidth {
+  readonly mode: 'auto' | 'fixed';
+  readonly px: number;
+}
+
+/** 合法档位清单(供远端取值校验 / 设置页渲染迭代)。 */
+export const CHAT_COLUMN_WIDTH_MODES = [
+  'auto',
+  'fixed',
+] as const satisfies readonly ChatColumnWidth['mode'][];
+
+/**
+ * 列宽下限。**必须与 `conversation-layout-state.ts` 的
+ * `CONTENT_MAX_WIDTH_FLOOR_PX` 同值**——那里是 CSS 求值下限,这里是存储归一
+ * 下限,两处漂移会让「界面显示 500、实际渲染 420」这类双口径重现。
+ */
+export const CHAT_COLUMN_WIDTH_MIN_PX = 420;
+
+/**
+ * 列宽上限。
+ *
+ * 1600px 只用来挡住「拖飞了」的极端值,不承担产品语义:真正生效的上限永远是
+ * 容器宽度(`min(100%, …)`)。取 1600 是因为 2K 屏(2560)去掉双侧栏后内容列
+ * 自然宽度就在这个量级,再大必然被容器截断。
+ */
+export const CHAT_COLUMN_WIDTH_MAX_PX = 1600;
+
+/**
+ * 出厂默认。`px: 900` 是「切到固定宽度时」的起点,不是默认渲染宽度
+ * (默认 `mode: 'auto'`,渲染仍是 72% 自适应)。
+ */
+export const DEFAULT_CHAT_COLUMN_WIDTH: ChatColumnWidth = { mode: 'auto', px: 900 };
 
 /**
  * 消息统计信息（meta 行）的展示范围。
@@ -231,6 +307,13 @@ export interface DisplayPreferencesStore {
   messageLayout: MessageLayoutMode;
   setMessageLayout: (v: MessageLayoutMode) => void;
 
+  /**
+   * 消息列的可读宽度上限。与 `messageLayout` 正交:切换布局时宽度保持不变,
+   * 两种布局共用同一份 cap。
+   */
+  chatColumnWidth: ChatColumnWidth;
+  setChatColumnWidth: (v: ChatColumnWidth) => void;
+
   // ── 推理与工具调用 ────────────────────────────────────────
 
   showReasoningBlock: boolean;
@@ -301,7 +384,14 @@ export interface DisplayPreferencesStore {
   resetToDefaults: () => void;
 }
 
-type DisplayPreferenceValues = Omit<
+/**
+ * 显示偏好的纯值字段集合（不含 setter）。
+ *
+ * **导出是给 `display-preferences-sync.ts` 用的**：那边需要一个「去掉 setter 的
+ * 同一份形状」来做远端载荷的类型标注。两处各写一份 Omit 会漂移，所以只保留
+ * 这一份定义。
+ */
+export type DisplayPreferenceValues = Omit<
   DisplayPreferencesStore,
   | 'setShowMessageTimestamps'
   | 'setShowProviderLabel'
@@ -317,6 +407,7 @@ type DisplayPreferenceValues = Omit<
   | 'setExecutionTraceMode'
   | 'setShowPinnedQuestion'
   | 'setMessageLayout'
+  | 'setChatColumnWidth'
   | 'setShowReasoningBlock'
   | 'setReasoningExpandedByDefault'
   | 'setToolCallsExpandedByDefault'
@@ -339,7 +430,7 @@ const DISPLAY_PREFERENCES_STORAGE_KEY = 'openAwork-display-preferences';
  * 持久化结构版本号（persist 声明与手工备份写入必须共用同一常量，
  * 两处漂移会让 migrate 在每次刷新时误判旧数据）。
  */
-const DISPLAY_PREFERENCES_STORAGE_VERSION = 10;
+const DISPLAY_PREFERENCES_STORAGE_VERSION = 11;
 
 /**
  * 工具类别折叠默认值。
@@ -390,6 +481,11 @@ const DEFAULTS: DisplayPreferenceValues = {
   // 吸顶条默认开启：它是「读长回复时我在答哪一问」的唯一提示，关掉需要用户明确选择。
   showPinnedQuestion: true,
   messageLayout: 'unified',
+  // 列宽默认 `auto`:存量用户与全新用户的观感都保持改动前的 72% / 96% 自适应。
+  // **必须新建对象字面量**,不能直接引用 `DEFAULT_CHAT_COLUMN_WIDTH`——
+  // `resetToDefaults` 展开 DEFAULTS 时会让 store 与模块常量共享同一引用,
+  // 任何「就地改 px」都会污染默认值(themeStyle 踩过同款坑)。
+  chatColumnWidth: { mode: 'auto', px: DEFAULT_CHAT_COLUMN_WIDTH.px },
   showReasoningBlock: true,
   reasoningExpandedByDefault: false,
   toolCallsExpandedByDefault: false,
@@ -428,6 +524,7 @@ export function pickDisplayPreferenceValues(
     executionTraceMode: state.executionTraceMode,
     showPinnedQuestion: state.showPinnedQuestion,
     messageLayout: state.messageLayout,
+    chatColumnWidth: state.chatColumnWidth,
     showReasoningBlock: state.showReasoningBlock,
     reasoningExpandedByDefault: state.reasoningExpandedByDefault,
     toolCallsExpandedByDefault: state.toolCallsExpandedByDefault,
@@ -532,6 +629,14 @@ export const useDisplayPreferencesStore = create<DisplayPreferencesStore>()(
       },
       setMessageLayout: (v) => {
         set({ messageLayout: v });
+        void persistToLocalStorage();
+      },
+      setChatColumnWidth: (v) => {
+        // 拷贝而非持有外部对象:调用方可能复用同一个对象字面量,直接存引用会让
+        // 「改 A 处影响 B 处」的别名问题从 store 里漏出去。字段顺序固定为
+        // `{ mode, px }`——远端同步用 `JSON.stringify` 比较载荷,顺序漂移会产生
+        // 等值不同串,导致每次 apply 都多发一次 PUT。
+        set({ chatColumnWidth: { mode: v.mode, px: v.px } });
         void persistToLocalStorage();
       },
       setShowReasoningBlock: (v) => {
@@ -641,6 +746,26 @@ export const useDisplayPreferencesStore = create<DisplayPreferencesStore>()(
           next = {
             ...next,
             executionTraceMode: expandedByDefault ? 'never-collapse' : 'collapse-after-answer',
+          };
+        }
+        if (version < 11) {
+          // v11：新增「消息列宽」（`chatColumnWidth`）。
+          //
+          // 这个分支**不搬数据**——zustand persist 的默认 merge 是浅合并
+          // `{ ...current, ...persisted }`，旧 blob 里没有该键，`DEFAULTS` 的
+          // `{ mode: 'auto' }` 自动兜底。保留显式分支只是为了让「哪一版加了哪个
+          // 字段」在 migrate 里可读，并给将来「该字段变成带子键的对象」留位置。
+          //
+          // 守卫必须钉死 `< 11`，**绝不能**写 `< DISPLAY_PREFERENCES_STORAGE_VERSION`：
+          // 后者会在每次未来提版本时重跑，把用户已经调好的固定宽度重置回 auto，
+          // 而且没有任何测试会红（现有 migrate 用例只喂固定的旧版本号）。
+          // `??` 同样不能省：显式分支要保证「已有值不覆盖」。
+          next = {
+            ...next,
+            chatColumnWidth: next.chatColumnWidth ?? {
+              mode: 'auto',
+              px: DEFAULT_CHAT_COLUMN_WIDTH.px,
+            },
           };
         }
         return next;

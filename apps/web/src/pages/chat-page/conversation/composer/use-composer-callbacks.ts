@@ -30,7 +30,11 @@ export interface ComposerCallbacksOptions {
   remoteSessionBusyState: 'running' | 'paused' | null;
   stopActiveMessage: () => void;
   enqueueComposerMessage: () => Promise<boolean>;
-  sendMessage: () => Promise<boolean>;
+  /**
+   * 提交一次发送。`overrideText` 用于菜单「选中即发送」：那条路径不等 input 回写，
+   * 直接以条目文本提交（否则会与 setState 的异步提交抢时序）。
+   */
+  sendMessage: (overrideText?: string) => Promise<boolean>;
   appendFiles: (files: File[]) => void;
   navigateInputHistory: (direction: 'older' | 'newer') => boolean;
   isBrowsingInputHistory: boolean;
@@ -74,17 +78,26 @@ export function useComposerCallbacks(opts: ComposerCallbacksOptions): ComposerCa
     exitInputHistoryBrowsing,
   } = opts;
 
+  /**
+   * 菜单里的命令 label 不一定带前导斜杠（`compact` 就是刻意省掉 `/` 的展示名），
+   * 而用户输入必然是 `/compact`。比较前统一去掉前导斜杠 —— 否则「输入 `/compact`
+   * 按回车」会被判成非精确命令，只补全一个空格、不发送，现场表现就是回车没反应。
+   */
+  function normalizeSlashLabel(value: string): string {
+    return value.trim().toLowerCase().replace(/^\/+/, '');
+  }
+
   function isExactSlashCommandInput(): boolean {
     if (!composerMenu || composerMenu.type !== 'slash') {
       return false;
     }
 
-    const trimmedInput = input.trim().toLowerCase();
-    if (trimmedInput.length === 0) {
+    const normalizedInput = normalizeSlashLabel(input);
+    if (normalizedInput.length === 0) {
       return false;
     }
 
-    return slashCommandItems.some((item) => item.label.toLowerCase() === trimmedInput);
+    return slashCommandItems.some((item) => normalizeSlashLabel(item.label) === normalizedInput);
   }
 
   function replaceComposerToken(
@@ -115,7 +128,16 @@ export function useComposerCallbacks(opts: ComposerCallbacksOptions): ComposerCa
     if (!composerMenu) return;
     if (item.kind === 'slash') {
       if (item.type === 'insert') {
-        replaceComposerToken(composerMenu.start, composerMenu.end, item.insertText ?? '');
+        const insertText = item.insertText ?? '';
+        replaceComposerToken(composerMenu.start, composerMenu.end, insertText);
+        // 「选中即发送」：服务端斜杠命令没有参数补全，点选就等于执行。先把文本写回
+        // 输入框（保持点选后可见的痕迹），再以 overrideText 立即提交一次。
+        if (item.sendOnSelect === true) {
+          const commandText = insertText.trim();
+          if (commandText.length > 0) {
+            await sendMessage(commandText);
+          }
+        }
         return;
       }
       setComposerMenu(null);

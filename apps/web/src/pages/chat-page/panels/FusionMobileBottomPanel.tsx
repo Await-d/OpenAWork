@@ -199,9 +199,24 @@ interface TabDef {
 
 const MOBILE_PANEL_TAB_IDS: readonly SidePanelTabId[] = ['files', 'browser', 'review', 'context'];
 
-/** 共享 store 在跨断点 / 布局切换后可能残留桌面 tab；渲染前收敛到审查，避免空面板。 */
+/**
+ * 桌面 tab → 移动端 tab 的收敛表。
+ *
+ * 共享 store 在跨断点 / 布局切换后会残留桌面 tab，渲染前必须收敛，否则面板内容
+ * 与底部 tab 条高亮不一致（甚至渲染出一块没有对应 tab 的空白面板）。
+ *
+ * `code` / `preview` 有明确的移动端承载，不能一律丢给审查：
+ *   - `code` → `files`：代码面板在移动端由文件 tab 承接（点文件再进编辑器）；
+ *   - `preview` → `browser`：浏览器预览由浏览器 tab 承接。
+ *
+ * 少了这两条映射，「命令面板里打开代码 / 预览」在手机上会跳到审查面板——用户看到
+ * 的就是「点了没反应，还弹出一堆 diff」。
+ */
 export function resolveMobilePanelTab(tab: SidePanelTabId): SidePanelTabId {
-  return MOBILE_PANEL_TAB_IDS.includes(tab) ? tab : 'review';
+  if (MOBILE_PANEL_TAB_IDS.includes(tab)) return tab;
+  if (tab === 'code') return 'files';
+  if (tab === 'preview') return 'browser';
+  return 'review';
 }
 
 export function FusionMobileBottomPanel({

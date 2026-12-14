@@ -107,7 +107,11 @@ export function useTeamEditorOverlay(input: {
 
   // team 页没有内置分屏编辑器，这里自己持有一份 useFileEditor 状态；不能依赖只有
   // ChatPage 才会填充的全局 FileEditorContext（/team 路由下那个 ref 永远是 null）。
-  const fileEditor = useFileEditor(input.workspacePath);
+  const fileEditor = useFileEditor(input.workspacePath, undefined, {
+    // 浮层收起时只保留路径记忆、不预读：`EditorBrowserWorkspace` 挂载在浮层里，
+    // 收起后仍然挂载，不门控就会在进页面时把上次打开的文件全读一遍。
+    restoreEnabled: editorOverlayOpen,
+  });
   const [savingFile, setSavingFile] = useState(false);
 
   // 浮层布局模式 / split 宽度是全局工作台设置（非按会话记忆），只服务本浮层。

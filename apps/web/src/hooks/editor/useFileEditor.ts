@@ -25,6 +25,20 @@ export interface OpenFile {
   truncated?: boolean;
 }
 
+export interface FileEditorOptions {
+  /**
+   * 是否允许「恢复上次打开的文件」时预读内容，默认 `true`。
+   *
+   * 传 `false` 只是**推迟**恢复，不丢路径：持久化桶里的路径原样保留，等调用方
+   * 把它置回 `true`（宿主真正可见）时，恢复 effect 会照常补读。
+   *
+   * 用于 keep-alive 宿主：`EditorBrowserWorkspace` 常驻挂载、隐藏只靠 CSS
+   * （`width: 0` + `aria-hidden`），组件挂载不代表用户在看它。没有这道门，
+   * 进会话就会把上次打开的文件全部预读一遍（每个文件一条 `GET /workspace/file`）。
+   */
+  restoreEnabled?: boolean;
+}
+
 export interface OpenFileOptions {
   /** 1-based line to scroll to / position the cursor on after the file opens. */
   line?: number;
@@ -175,7 +189,13 @@ async function loadRestoredOpenFileOnce(
   }
 }
 
-export function useFileEditor(workspacePath?: string | null, uiWorkspaceScope?: string | null) {
+export function useFileEditor(
+  workspacePath?: string | null,
+  uiWorkspaceScope?: string | null,
+  options?: FileEditorOptions,
+) {
+  // 只取布尔：调用方每次渲染新建 options 对象不应让恢复 effect 重跑。
+  const restoreEnabled = options?.restoreEnabled ?? true;
   const token = useAuthStore((s) => s.accessToken);
   const gatewayUrl = useAuthStore((s) => s.gatewayUrl);
   const workspaceClient = useMemo(() => createWorkspaceClient(gatewayUrl), [gatewayUrl]);
@@ -417,6 +437,9 @@ export function useFileEditor(workspacePath?: string | null, uiWorkspaceScope?: 
     // 「无边界成功」，写回桶后等根到达就变成必然的 403。
     if (boundaryRoot === null) return;
     if (hasInvalidPersistedPaths || restorablePaths.length === 0 || openFiles.length > 0) return;
+    // 宿主不可见时只推迟、不预读（见 `FileEditorOptions.restoreEnabled`）。
+    // 路径留在桶里，可见后本 effect 因 `restoreEnabled` 变化重跑，自然补读。
+    if (!restoreEnabled) return;
     let cancelled = false;
     void (async () => {
       setLoading(true);
@@ -450,6 +473,7 @@ export function useFileEditor(workspacePath?: string | null, uiWorkspaceScope?: 
     restorablePaths,
     openFiles.length,
     readIdentity,
+    restoreEnabled,
     token,
     workspaceClient,
   ]);

@@ -1,7 +1,12 @@
 import type { TerminalLayout } from '../../components/chat/terminal/layout/types.js';
 import { createRandomUuid } from '@openAwork/web-client';
 import type { WorkspaceIdentity } from '../../utils/session/session-grouping.js';
-import type { SessionTab, SessionTabType, WorkbenchLayoutMode } from './ui-state-types.js';
+import type {
+  SessionTab,
+  SessionTabType,
+  TitlebarTabSortMode,
+  WorkbenchLayoutMode,
+} from './ui-state-types.js';
 
 export function normalizeWorkspacePath(path: string | null): string | null {
   const normalized = path?.trim() ?? '';
@@ -151,6 +156,7 @@ export function isTerminalPanelPosition(value: unknown): value is TerminalPanelP
 
 export const SIDE_PANEL_ACTIVE_TABS = [
   'review',
+  'source',
   'agent',
   'background',
   'code',
@@ -362,6 +368,40 @@ export function isWorkbenchLayoutMode(value: unknown): value is WorkbenchLayoutM
   return value === 'classic' || value === 'fusion';
 }
 
+/**
+ * 标签栏排序模式的同源校验。
+ *
+ * 载入期（`merge`）与远端回灌（`applyRemoteValues`）都要用它挡脏值：
+ * 非法值一律回落 `manual`，而不是让渲染层拿到一个未知字符串后「看起来像
+ * 没排序」——那种静默降级比报错更难排查。
+ */
+export function isTitlebarTabSortMode(value: unknown): value is TitlebarTabSortMode {
+  return value === 'manual' || value === 'recency';
+}
+
+/**
+ * 置顶工作区键列表归一：非字符串 / 空串丢弃，去重且保留首次出现的顺序。
+ *
+ * 顺序即「置顶优先级」，不能排序；去重是为了防手改存储把同一工作区叠两次
+ * （会让标签栏分组前置出现两个槽位，视觉上像丢了排序）。
+ */
+export function normalizePinnedWorkspaceKeys(value: unknown): string[] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+
+  const seen = new Set<string>();
+  const next: string[] = [];
+  for (const entry of value) {
+    if (typeof entry !== 'string') continue;
+    const key = entry.trim();
+    if (key.length === 0 || seen.has(key)) continue;
+    seen.add(key);
+    next.push(key);
+  }
+  return next;
+}
+
 export const SESSIONS_LIST_PANE_MIN_WIDTH = 260;
 export const SESSIONS_LIST_PANE_MAX_WIDTH = 520;
 export const SESSIONS_LIST_PANE_DEFAULT_WIDTH = 320;
@@ -403,23 +443,28 @@ export function createSessionTab(
   title: string,
   workspacePath: string | undefined,
 ): SessionTab {
+  const now = Date.now();
   const baseTab = {
     id,
     type: 'session',
     sessionId,
     title: normalizeTabTitle(title, `会话 ${sessionId.slice(0, 8)}`),
-    createdAt: Date.now(),
+    createdAt: now,
+    // 新建即激活：上限淘汰要靠它判断「谁最久没用过」。
+    lastActiveAt: now,
   } satisfies SessionTab;
 
   return workspacePath ? { ...baseTab, workspacePath } : baseTab;
 }
 
 export function createDraftTab(id: string, workspacePath: string | undefined): SessionTab {
+  const now = Date.now();
   const baseTab = {
     id,
     type: 'draft',
     title: '新会话',
-    createdAt: Date.now(),
+    createdAt: now,
+    lastActiveAt: now,
   } satisfies SessionTab;
 
   return workspacePath ? { ...baseTab, workspacePath } : baseTab;
@@ -454,12 +499,104 @@ export function isSessionTab(value: unknown): value is SessionTab {
   return typeof workspacePath === 'undefined' || typeof workspacePath === 'string';
 }
 
-export function normalizePersistedTabs(value: unknown): SessionTab[] {
+/**
+ * 顶部标签栏同时打开的标签上限（**唯一来源**）。
+ *
+ * 这个数字过去只写在 `normalizePersistedTabs` 的 `slice(0, 12)` 里，运行时
+ * `addSessionTab` 完全不认它 —— 一次会话里能开到 20+ 个标签，刷新后只剩前 12 个，
+ * 第 13 个起静默消失，`activeTabId` 还会被重置成第一个标签（观感：标签被吞 + 跳到
+ * 别的会话）。同一份数据在「内存」和「存储」两套上限，用户看到的行为就是随机的。
+ *
+ * 现在的语义：12 是**软上限**，运行时与恢复期同源（都读这个常量）。超限时淘汰
+ * 「最久未激活、且不是当前激活、且未被置顶」的标签（见 `enforceTitlebarTabLimit`）；
+ * 没有可淘汰的候选时（全被置顶 / 只剩激活标签）允许暂时超出 —— 绝不踢掉用户明确
+ * 表达过意愿的标签，也不让新标签无处安放。
+ */
+export const TITLEBAR_MAX_OPEN_TABS = 12;
+
+/**
+ * 持久化标签的恢复口径：保结构、保顺序、保激活项。
+ *
+ * 超过上限时优先保住 `activeTabId` 指向的那个标签 —— 它被截掉的话，调用方的兜底
+ * 逻辑只能把激活态落到第一个标签上，用户刷新一次就「换个会话继续」，比丢一个后台
+ * 标签更糟。被牺牲的是 kept 里最靠后的非激活标签。
+ */
+export function normalizePersistedTabs(value: unknown, activeTabId?: string | null): SessionTab[] {
   if (!Array.isArray(value)) {
     return [];
   }
 
-  return value.filter(isSessionTab).slice(0, 12);
+  const tabs = value.filter(isSessionTab);
+  if (tabs.length <= TITLEBAR_MAX_OPEN_TABS) {
+    return tabs;
+  }
+
+  const kept = tabs.slice(0, TITLEBAR_MAX_OPEN_TABS);
+  const active = activeTabId ? tabs.find((tab) => tab.id === activeTabId) : undefined;
+  if (!active || kept.some((tab) => tab.id === active.id)) {
+    return kept;
+  }
+
+  const dropped = [...kept].reverse().find((tab) => tab.id !== active.id);
+  if (!dropped) {
+    return kept;
+  }
+
+  const keepIds = new Set(kept.map((tab) => tab.id));
+  keepIds.delete(dropped.id);
+  keepIds.add(active.id);
+  // 按原数组顺序回填：截断不该打乱「打开顺序」，那是 reorderTabs 的下标语义。
+  return tabs.filter((tab) => keepIds.has(tab.id));
+}
+
+/** 标签的「最近激活时刻」；旧持久化数据 / 从未激活过时退化为创建时刻。 */
+function tabRecency(tab: SessionTab): number {
+  return typeof tab.lastActiveAt === 'number' && Number.isFinite(tab.lastActiveAt)
+    ? tab.lastActiveAt
+    : tab.createdAt;
+}
+
+export interface TitlebarTabLimitOptions {
+  /** 刚打开 / 即将激活的标签 id：永不淘汰（否则新标签自己会被自己的加入挤掉）。 */
+  readonly keepTabId: string;
+  /**
+   * 受保护标签判定（置顶会话等用户明确表达过意愿的标签）。
+   * 返回 true 的标签不参与淘汰。
+   */
+  readonly isProtected?: (tab: SessionTab) => boolean;
+}
+
+export interface TitlebarTabLimitResult {
+  readonly tabs: SessionTab[];
+  /** 本次被淘汰的标签（按「越旧越先」排列），调用方据此提示用户。 */
+  readonly evicted: SessionTab[];
+}
+
+/**
+ * 把标签数量收敛到 `TITLEBAR_MAX_OPEN_TABS` 之内（软上限）。
+ *
+ * 淘汰顺序固定为「最久未激活优先」，且跳过 `keepTabId` 与受保护标签。候选不足时
+ * 允许超出而不是报错或强行踢人 —— 上限的目的是控规模，不是替用户关掉他在意的会话。
+ */
+export function enforceTitlebarTabLimit(
+  tabs: readonly SessionTab[],
+  { keepTabId, isProtected }: TitlebarTabLimitOptions,
+): TitlebarTabLimitResult {
+  if (tabs.length <= TITLEBAR_MAX_OPEN_TABS) {
+    return { tabs: [...tabs], evicted: [] };
+  }
+
+  const candidates = tabs
+    .filter((tab) => tab.id !== keepTabId && !isProtected?.(tab))
+    .sort((left, right) => tabRecency(left) - tabRecency(right));
+
+  const evicted = candidates.slice(0, tabs.length - TITLEBAR_MAX_OPEN_TABS);
+  if (evicted.length === 0) {
+    return { tabs: [...tabs], evicted: [] };
+  }
+
+  const evictedIds = new Set(evicted.map((tab) => tab.id));
+  return { tabs: tabs.filter((tab) => !evictedIds.has(tab.id)), evicted };
 }
 
 interface TabClosure {

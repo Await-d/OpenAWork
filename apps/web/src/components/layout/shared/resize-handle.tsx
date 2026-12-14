@@ -14,6 +14,16 @@ export interface ResizeHandleBounds {
   default: number;
 }
 
+/**
+ * 提交原因。
+ *
+ * 调用方往往需要区分「用户拖到了某个宽度」与「用户要求恢复默认」——两者的
+ * 持久化语义不同：前者是一个具体值，后者可能意味着「回到自适应」这种非数值
+ * 状态。不区分就只能把复位当成一次普通赋值，用户会得到「视觉没变、但从此
+ * 不再随容器自适应」的隐性状态。
+ */
+export type ResizeHandleCommitReason = 'drag' | 'keyboard' | 'reset';
+
 export interface ResizeHandleProps {
   width: number;
   bounds: ResizeHandleBounds;
@@ -22,7 +32,7 @@ export interface ResizeHandleProps {
   /** 拖拽过程中持续回调（不持久化，保证顺滑） */
   onWidthChange: (width: number) => void;
   /** 拖拽结束 / 键盘调整 / 复位时回调（用于持久化） */
-  onWidthCommit: (width: number) => void;
+  onWidthCommit: (width: number, reason: ResizeHandleCommitReason) => void;
   /**
    * 手柄相对容器边缘的定位：`outside` 会向容器外溢出 3px（更易抓取），
    * `inside` 完全落在容器内（用于 `overflow: hidden` 的容器）。
@@ -110,14 +120,14 @@ export function ResizeHandle({
       }
       dragStateRef.current = null;
       setActive(false);
-      onWidthCommit(clamp(drag.startWidth + (event.clientX - drag.startX)));
+      onWidthCommit(clamp(drag.startWidth + (event.clientX - drag.startX)), 'drag');
     },
     [clamp, onWidthCommit],
   );
 
   const resetToDefault = useCallback(() => {
     onWidthChange(bounds.default);
-    onWidthCommit(bounds.default);
+    onWidthCommit(bounds.default, 'reset');
   }, [bounds.default, onWidthChange, onWidthCommit]);
 
   const onKeyDown = useCallback(
@@ -128,19 +138,19 @@ export function ResizeHandle({
         const delta = event.key === 'ArrowRight' ? step : -step;
         const next = clamp(width + delta);
         onWidthChange(next);
-        onWidthCommit(next);
+        onWidthCommit(next, 'keyboard');
         return;
       }
       if (event.key === 'Home') {
         event.preventDefault();
         onWidthChange(bounds.min);
-        onWidthCommit(bounds.min);
+        onWidthCommit(bounds.min, 'keyboard');
         return;
       }
       if (event.key === 'End') {
         event.preventDefault();
         onWidthChange(bounds.max);
-        onWidthCommit(bounds.max);
+        onWidthCommit(bounds.max, 'keyboard');
         return;
       }
       if (event.key === 'Enter') {

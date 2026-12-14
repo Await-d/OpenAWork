@@ -56,6 +56,17 @@ interface SyncScope {
 interface SyncMeta {
   ownerEmail?: string;
   pendingPush?: boolean;
+  /**
+   * 本机是否**读到过**该账号的远端快照（或确认它没有记录）。
+   *
+   * 与显示偏好通道（`display-preferences-sync`）的 `aligned` 同一语义：它回答的是
+   * 「本机这份现场可信吗」。新设备 / 清过缓存 / 换过 WebView 数据目录的机器上，
+   * 本地现场是空的，它不承载任何用户意图——此时若跳过 GET 直接推，等于把另一台
+   * 设备的标签页 / 面板布局 / 书签整片清空。
+   *
+   * 跨重启保留：一台「从没成功读到过远端快照」的机器不会因为重启一次就变成可信。
+   */
+  aligned?: boolean;
 }
 
 let currentScope: SyncScope | null = null;
@@ -117,6 +128,7 @@ function readMeta(): SyncMeta {
     return {
       ...(typeof record['ownerEmail'] === 'string' ? { ownerEmail: record['ownerEmail'] } : {}),
       ...(typeof record['pendingPush'] === 'boolean' ? { pendingPush: record['pendingPush'] } : {}),
+      ...(typeof record['aligned'] === 'boolean' ? { aligned: record['aligned'] } : {}),
     };
   } catch {
     return {};
@@ -126,7 +138,10 @@ function readMeta(): SyncMeta {
 function writeMeta(meta: SyncMeta): void {
   if (typeof window === 'undefined') return;
   try {
-    window.localStorage.setItem(SYNC_META_KEY, JSON.stringify(meta));
+    // **合并**而不是整体替换：调用点只关心自己改的那个字段（pendingPush / aligned），
+    // 整体替换会让「只改 pendingPush」的写入顺手抹掉 aligned，把已对齐的机器降级成
+    // 「不可信」，于是下次启动白跑一次 GET（或反过来，让未对齐的机器看起来可信）。
+    window.localStorage.setItem(SYNC_META_KEY, JSON.stringify({ ...readMeta(), ...meta }));
   } catch {
     // 元信息写不进去只影响自愈策略，不阻塞同步本身。
   }
@@ -168,9 +183,9 @@ function applyBrowserTabsByWorkspace(
 }
 
 /**
- * 「每端现场」字段：不参与跨端快照。
+ * 不进「工作台现场」整包快照的字段：语义不是「这一端的现场」。
  *
- * 这份快照是**整包 LWW**（谁最后推谁赢），而下面两类字段的语义不是「现场」：
+ * 这份快照是**整包 LWW**（谁最后推谁赢），下面三类键放进去都会出问题：
  *
  * - `pinnedSessions` 是**用户意图**（我要一直看到这几条会话）。放进整包快照后，
  *   另一端的任意一次 UI 变化（切 tab、拖面板宽度、点开文件）都会把整包推上去，
@@ -180,22 +195,34 @@ function applyBrowserTabsByWorkspace(
  * - `reviewPanelOpened` 是**这一端**的现场（一端并排看面板、另一端全屏看对话都是
  *   合理的）。跨端覆盖会让用户觉得「面板自己关掉了」，在窄视口下还会叠加成
  *   「点了也打不开」。
+ * - `workbenchLayoutMode` 是**跨端偏好**，但它的权威通道是显示偏好
+ *   （`buildCurrentPayload` 里带它）。留在整包快照里会变成**两条通道写同一个键**：
+ *   回灌工作台现场时 `applyPersistedUiStateSnapshot` → rehydrate 会改掉它，
+ *   display 通道的订阅把它当成「用户刚改了布局」→ `schedulePush` 置 `localDirty`。
+ *   于是一次正常的启动回灌就能把显示偏好同步推进「本地优先」分支，而新设备的
+ *   本地值是出厂默认 —— 它随后会覆盖服务端的置顶与全部偏好。
  *
- * 两者仍留在本端 localStorage（`uiState` 的 partialize 照旧保留，刷新后生效），
+ * 三者仍留在本端 localStorage（`uiState` 的 partialize 照旧保留，刷新后生效），
  * 只是不再出现在 `/settings/workspace-state` 的读写两侧：
  * - 写侧（`buildSnapshot`）：不推送，避免被另一端覆盖；
  * - 读侧（`applySnapshot`）：回灌前剔除，避免**历史快照**里的旧值覆盖本端当前值
- *   （服务端记录是逐版本累积的，旧快照里一定带着这两个键）。
+ *   （服务端记录是逐版本累积的，旧快照里一定带着这些键）。
  *
  * 回灌走的是 `applyPersistedUiStateSnapshot` → 整体替换 localStorage + rehydrate，
  * 而 `merge` 是 `{...currentState, ...persistedState}`：剔除后 persistedState 里没有
- * 这两个键，当前内存值原样保留，正是我们要的语义。
+ * 这些键，当前内存值原样保留，正是我们要的语义。
  */
-const PER_DEVICE_UI_STATE_KEYS = ['pinnedSessions', 'reviewPanelOpened'] as const;
+const UI_STATE_KEYS_OUTSIDE_WORKSPACE_SNAPSHOT = [
+  'pinnedSessions',
+  'pinnedWorkspaces',
+  'titlebarTabSortMode',
+  'reviewPanelOpened',
+  'workbenchLayoutMode',
+] as const;
 
 function stripPerDeviceUiState(state: Record<string, unknown>): Record<string, unknown> {
   let next = state;
-  for (const key of PER_DEVICE_UI_STATE_KEYS) {
+  for (const key of UI_STATE_KEYS_OUTSIDE_WORKSPACE_SNAPSHOT) {
     if (!(key in next)) continue;
     // 只在实际命中的那一支才复制，避免每次快照都白拷一份大对象。
     if (next === state) next = { ...state };
@@ -347,9 +374,16 @@ async function bootstrapRemoteSync(
 
   const meta = readMeta();
   const ownerMismatch = meta.ownerEmail !== undefined && meta.ownerEmail !== ctx.email;
+  // 本机是否读到过该账号的远端快照（或确认它没有记录）。只有为真时，本地现场才
+  // 承载「基线 + 用户改动」，才敢在跳过 GET 的情况下直接推。
+  const alignedWithRemote = meta.aligned === true && meta.ownerEmail === ctx.email;
 
   // 上次推送失败：跳过 GET，以本地为准直接推（对齐显示偏好的本地优先自愈语义）。
-  if (meta.pendingPush === true && meta.ownerEmail === ctx.email) {
+  //
+  // **但只在已对齐时才可以跳过 GET**：一台从没读到过远端快照的设备（新设备 /
+  // 清过缓存 / 换过 WebView 数据目录）本地现场是空的，跳过 GET 直接推等于把另一台
+  // 设备的标签页 / 面板布局 / 书签整片清空——而它只是「这台机器还不知道远端有什么」。
+  if (meta.pendingPush === true && meta.ownerEmail === ctx.email && alignedWithRemote) {
     remoteReady = true;
     await enqueuePush();
     return;
@@ -365,34 +399,51 @@ async function bootstrapRemoteSync(
     if (result.state !== null) {
       // 本会话已有未推成功的本地改动（例如上一次推送失败后重新 bootstrap）：
       // 以本地为准推上去，不用远端把用户刚做的操作回滚掉。
+      //
+      // 已经读到远端记录 → 本机自此掌握基线，标记对齐（后续的「本地优先」才可信）。
       if (localDirty) {
+        writeMeta({ ownerEmail: ctx.email, aligned: true });
         await enqueuePush();
         return;
       }
       // 内容已经一致（常见于 token 刷新重跑 bootstrap）：不必整棵 UI 重新水合。
       if (JSON.stringify(result.state) === JSON.stringify(buildSnapshot())) {
         lastPushed = JSON.stringify(result.state);
-        writeMeta({ ownerEmail: ctx.email, pendingPush: false });
+        writeMeta({ ownerEmail: ctx.email, pendingPush: false, aligned: true });
         return;
       }
       await applySnapshot(result.state);
       // 刚回灌的内容不回推：否则每次启动都会白打一次 PUT。
       lastPushed = JSON.stringify(buildSnapshot());
-      writeMeta({ ownerEmail: ctx.email, pendingPush: false });
+      writeMeta({ ownerEmail: ctx.email, pendingPush: false, aligned: true });
       return;
     }
 
     // 服务端无记录：首次迁移，把本机现场作为种子推上去。
     // 账号刚切换时本机可能是上一个账号的现场，不能推给新账号。
     if (ownerMismatch) {
-      writeMeta({ ownerEmail: ctx.email, pendingPush: false });
+      // 本机现场属于另一个账号：不推，但「服务端没有这个账号的记录」已是确定事实。
+      writeMeta({ ownerEmail: ctx.email, pendingPush: false, aligned: true });
       return;
     }
+    // 服务端确实没有记录 → 本机就是唯一来源，种子可以推上去，且此后本机算对齐。
+    writeMeta({ ownerEmail: ctx.email, aligned: true });
     await enqueuePush();
   } catch (error) {
     if (ctx.signal.aborted) return;
-    // 拉取失败时同步方向未知：不覆盖远端，标记待推送，下次启动本地优先自愈。
-    writeMeta({ ownerEmail: ctx.email, pendingPush: true });
+    // 拉取失败时同步方向未知：不覆盖远端。
+    //
+    // **只在确实有本地改动时**才标记 pendingPush。旧实现无条件标记，代价是：新设备
+    // 首次登录只要网关抖一下，下次启动就跳过 GET、拿本机的空现场把远端覆盖成空——
+    // 用户什么都没做，标签页 / 面板布局 / 书签全没了。没有本地改动时清掉标记，
+    // 下次启动重新 GET（远端仍是权威）。
+    if (ownerMismatch) {
+      writeMeta({ ownerEmail: ctx.email, pendingPush: false, aligned: false });
+    } else if (localDirty) {
+      writeMeta({ ownerEmail: ctx.email, pendingPush: true });
+    } else {
+      writeMeta({ ownerEmail: ctx.email, pendingPush: false });
+    }
     console.warn('[workspace-state-sync] 读取工作台状态失败，本次以本地为准:', error);
   }
 }

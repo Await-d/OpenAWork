@@ -76,6 +76,7 @@ describe('server composer slash commands', () => {
     expect(compactItem).toMatchObject({
       label: 'compact',
       insertText: '/compact ',
+      sendOnSelect: true,
       description: '压缩当前会话上下文',
     });
   });

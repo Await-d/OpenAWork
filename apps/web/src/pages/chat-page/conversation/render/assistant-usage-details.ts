@@ -3,8 +3,21 @@ import type {
   ChatUsageDetails,
 } from '../../../../components/conversation-runtime/messages/support.js';
 import { estimateTokenCount } from '../../../../components/conversation-runtime/messages/support.js';
+import { readCompactionTranscriptState } from '../../../../components/conversation-runtime/messages/compaction.js';
 import type { ModelPriceEntry } from './chat-page-utils.js';
 import { estimateModelUsageCost, resolveModelPriceEntry } from './chat-page-utils.js';
+
+/**
+ * 这条消息是否是「压缩相关」的助手消息（marker / 显示副本）。
+ *
+ * 三者都落库为 `role: 'assistant'`，但都不是模型真的一轮回复：
+ * `marker` 是模型面向的摘要锚点，`assistant_event` / `card` 是它在转录里的显示副本。
+ * 计入轮次会让**每次压缩把轮数 +1**，其摘要正文还会被 `estimateTokenCount`
+ * 当成输出 token 累加，进而污染平均输出速率。
+ */
+function isCompactionNotice(message: ChatMessage): boolean {
+  return message.role === 'assistant' && readCompactionTranscriptState(message) !== null;
+}
 
 interface AssistantUsageInput {
   messages: ChatMessage[];
@@ -29,7 +42,7 @@ export function buildAssistantUsageDetails(
     const messageTokens =
       providerUsage?.outputTokens ?? message.tokenEstimate ?? estimateTokenCount(message.content);
 
-    if (message.role === 'assistant') {
+    if (message.role === 'assistant' && !isCompactionNotice(message)) {
       requestIndex += 1;
       const inputTokens = providerUsage?.inputTokens ?? contextTokens;
       const outputTokens = providerUsage?.outputTokens ?? messageTokens;

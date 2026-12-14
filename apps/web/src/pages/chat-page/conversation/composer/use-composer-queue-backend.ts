@@ -132,6 +132,16 @@ export interface ComposerQueueBackend {
     deliveryMode: ComposerQueueDeliveryMode,
   ) => Promise<'failed' | 'missing' | 'updated'>;
   /**
+   * 调整排队顺序（整队 id 顺序下发）。
+   *
+   * 三态：
+   * - `updated`：网关已按新顺序落库（它决定回合收尾先发哪一条）；
+   * - `stale`：本地队列是过期快照（另一端刚入队 / 消费过，409），调用方应重新水合；
+   * - `failed`：没问成（网关不可达），调用方应把本地顺序回滚到调整前——留着错位的
+   *   顺序会让用户以为「点了没生效」，而下一次「上移」又会把这份错位整队下发给网关。
+   */
+  reorder: (itemIds: readonly string[]) => Promise<'failed' | 'stale' | 'updated'>;
+  /**
    * 认领一条待发消息的发送权（多端互斥 + 会话空闲校验，两者同源于网关）。
    *
    * 三态语义，调用方必须区分：
@@ -466,6 +476,26 @@ export function useComposerQueueBackend(
     [resolveTarget],
   );
 
+  const reorder = useCallback(
+    async (itemIds: readonly string[]): Promise<'failed' | 'stale' | 'updated'> => {
+      const target = resolveTarget();
+      if (!target) {
+        return 'failed';
+      }
+      let items: Awaited<ReturnType<typeof target.client.reorder>> | undefined;
+      try {
+        items = await target.client.reorder(target.activeToken, target.activeSessionId, itemIds);
+      } catch (error) {
+        logger.warn('待发队列顺序同步失败', error);
+        return 'failed';
+      }
+      // null = 网关回 409：本地快照与当前队列不同集，交给调用方重新水合而不是重试
+      // （重试必然再次 409）。
+      return items ? 'updated' : 'stale';
+    },
+    [resolveTarget],
+  );
+
   const releaseClaim = useCallback(
     async (itemId: string): Promise<void> => {
       const target = resolveTarget();
@@ -661,6 +691,7 @@ export function useComposerQueueBackend(
     hydrate,
     releaseClaim,
     remove,
+    reorder,
     setDeliveryMode,
     updateQueuedAttachments,
     uploadQueuedAttachments,

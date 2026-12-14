@@ -4,7 +4,23 @@ import { act, cleanup, renderHook } from '@testing-library/react';
 import { useRef, useState } from 'react';
 import { useChatStopActiveMessage } from './use-chat-stop-active-message.js';
 
-const stopActiveStream = vi.fn<(...args: unknown[]) => Promise<boolean>>();
+interface StopActiveStreamResultLike {
+  stopped: boolean;
+  stoppedVia: 'in_flight' | 'runtime_handle' | null;
+  staleRuntimeThread: boolean;
+}
+
+const stopActiveStream = vi.fn<(...args: unknown[]) => Promise<StopActiveStreamResultLike>>();
+
+/** 网关 stop-active 的默认「停住了」结果；按需覆盖单项。 */
+const sessionStopped = (
+  overrides: Partial<StopActiveStreamResultLike> = {},
+): StopActiveStreamResultLike => ({
+  stopped: true,
+  stoppedVia: 'in_flight',
+  staleRuntimeThread: false,
+  ...overrides,
+});
 
 vi.mock('@openAwork/web-client', () => ({
   createSessionsClient: vi.fn(() => ({ stopActiveStream })),
@@ -72,7 +88,7 @@ function renderStopHook(overrides: Partial<Parameters<typeof useChatStopActiveMe
 
 describe('useChatStopActiveMessage', () => {
   it('best_effort 停止失败时会刷新快照并写入错误', async () => {
-    stopActiveStream.mockResolvedValue(false);
+    stopActiveStream.mockResolvedValue(sessionStopped({ stopped: false, stoppedVia: null }));
     const { hook, loadCurrentSessionSnapshot, requestSessionListRefresh, client } =
       renderStopHook();
 
@@ -116,7 +132,7 @@ describe('useChatStopActiveMessage', () => {
    * 精确停止失败必须回退到会话级停止，而不是把内部记账问题当成用户可见的失败。
    */
   it('precise 停止失败时回退到会话级停止，成功后不报错并刷新快照', async () => {
-    stopActiveStream.mockResolvedValue(true);
+    stopActiveStream.mockResolvedValue(sessionStopped());
     const { hook, client, logger, loadCurrentSessionSnapshot, requestSessionListRefresh } =
       renderStopHook({ stopCapability: 'precise', streaming: true });
     client.stopStream.mockResolvedValue(false);
@@ -129,7 +145,7 @@ describe('useChatStopActiveMessage', () => {
     expect(stopActiveStream).toHaveBeenCalledWith('tok', 's1');
     expect(logger.warn).toHaveBeenCalledWith(
       'precise stop failed; fell back to session-scoped stop',
-      { sessionId: 's1', sessionScopedStopped: true },
+      { sessionId: 's1', sessionScopedStopped: true, sessionStopAttempted: true },
     );
     // 回退成功同样算「停住了」：不写错误、复位 stopping、并做一次快照对账。
     expect(hook.result.current.state.streamError).toBeNull();
@@ -143,7 +159,7 @@ describe('useChatStopActiveMessage', () => {
   });
 
   it('精确与会话级都停不下时才提示「没有可停止的活动运行」', async () => {
-    stopActiveStream.mockResolvedValue(false);
+    stopActiveStream.mockResolvedValue(sessionStopped({ stopped: false, stoppedVia: null }));
     const { hook, client, logger, loadCurrentSessionSnapshot } = renderStopHook({
       stopCapability: 'precise',
       streaming: true,
@@ -157,7 +173,7 @@ describe('useChatStopActiveMessage', () => {
     expect(stopActiveStream).toHaveBeenCalledWith('tok', 's1');
     expect(logger.warn).toHaveBeenCalledWith(
       'precise stop failed; fell back to session-scoped stop',
-      { sessionId: 's1', sessionScopedStopped: false },
+      { sessionId: 's1', sessionScopedStopped: false, sessionStopAttempted: true },
     );
     expect(hook.result.current.state.streamError).toBe(
       '当前会话没有可停止的活动运行，正在刷新状态。',
@@ -183,7 +199,7 @@ describe('useChatStopActiveMessage', () => {
   });
 
   it('切走会话后仍会停掉发起时的会话，但丢弃界面状态写入', async () => {
-    stopActiveStream.mockResolvedValue(true);
+    stopActiveStream.mockResolvedValue(sessionStopped());
     const { hook, client, loadCurrentSessionSnapshot, requestSessionListRefresh } = renderStopHook({
       stopCapability: 'precise',
       streaming: true,
@@ -271,4 +287,53 @@ describe('useChatStopActiveMessage', () => {
       expect(hook.result.current.state.stoppingStream).toBe(false);
     },
   );
+
+  /**
+   * 缺会话 / 凭证时**一条请求都不发**，文案必须指向真实原因。
+   *
+   * 旧实现用 Boolean(currentSessionId && token && ...) 把「本端没发请求」与
+   * 「网关说没有可停的运行」折叠成同一个 false，用户看到的永远是后者。
+   */
+  it('缺少 token 时不发请求，并报「会话尚未就绪」而非「没有可停止的活动运行」', async () => {
+    const { hook, logger } = renderStopHook({ token: null });
+
+    await act(async () => {
+      await hook.result.current.api.stopActiveMessage();
+    });
+
+    expect(stopActiveStream).not.toHaveBeenCalled();
+    expect(hook.result.current.state.streamError).toBe(
+      '会话尚未就绪（缺少会话或登录凭证），请刷新后重试。',
+    );
+    expect(logger.warn).not.toHaveBeenCalled();
+  });
+
+  it('会话级停止命中线程级句柄时留痕（内存表未命中的唯一可观测证据）', async () => {
+    stopActiveStream.mockResolvedValue(sessionStopped({ stoppedVia: 'runtime_handle' }));
+    const { hook, logger } = renderStopHook();
+
+    await act(async () => {
+      await hook.result.current.api.stopActiveMessage();
+    });
+
+    expect(logger.warn).toHaveBeenCalledWith(
+      'session-scoped stop hit runtime handle (in-flight table missed)',
+      { sessionId: 's1' },
+    );
+    expect(hook.result.current.state.streamError).toBeNull();
+  });
+
+  it('网关只清理残留运行标记时如实提示，而不是当成正常停止', async () => {
+    stopActiveStream.mockResolvedValue(sessionStopped({ staleRuntimeThread: true }));
+    const { hook, requestSessionListRefresh } = renderStopHook();
+
+    await act(async () => {
+      await hook.result.current.api.stopActiveMessage();
+    });
+
+    expect(requestSessionListRefresh).toHaveBeenCalledTimes(1);
+    expect(hook.result.current.state.streamError).toBe(
+      '已清理该会话的残留运行标记；若内容仍在增长，请刷新页面。',
+    );
+  });
 });

@@ -484,6 +484,39 @@ describe('reconcilePartsById', () => {
     expect(merged[1]).toMatchObject({ text: 'hello world' });
   });
 
+  it('批准后的本地运行态不被旧快照里的待审批状态覆盖', () => {
+    const merged = reconcilePartsById(
+      [
+        tool('tool-approval', {
+          resumedAfterApproval: true,
+          status: 'running',
+        }),
+      ],
+      [
+        tool('tool-approval', {
+          output: 'waiting for approval',
+          pendingPermissionRequestId: 'permission-1',
+          status: 'paused',
+        }),
+      ],
+    );
+
+    expect(merged[0]).toMatchObject({
+      resumedAfterApproval: true,
+      status: 'running',
+    });
+    expect(merged[0]).not.toHaveProperty('pendingPermissionRequestId');
+  });
+
+  it('较新的终态快照仍会结算批准中的本地工具', () => {
+    const merged = reconcilePartsById(
+      [tool('tool-approval', { resumedAfterApproval: true, status: 'running' })],
+      [tool('tool-approval', { output: 'done', status: 'completed' })],
+    );
+
+    expect(merged[0]).toMatchObject({ output: 'done', status: 'completed' });
+  });
+
   it('快照工具段缺 attachments 时沿用实时值（computer_use 截图不因合并丢失）', () => {
     const merged = reconcilePartsById(
       [tool('tool-gui', { status: 'running', attachments: [GUI_SNAPSHOT] })],

@@ -393,16 +393,17 @@ export function useChatPendingActions(options: UseChatPendingActionsOptions): Ch
   );
 
   // ── 提交 inline 权限决策 ──────────────────────────────────────────────
-  // refreshSessionsAfterInlinePermissionReply：成功 / 404 / 409 后重复触发
-  // sessionList + currentSession refresh,2 秒后再补一发,确保侧栏 / 任务
-  // 面板的 badge 同步。closure-only,只在这里使用。
+  // 权限成功时本地已乐观更新当前消息，只刷新会话列表，避免重载整段转录导致跳动；
+  // 拒绝与 404/409 冲突路径仍刷新当前会话以确认工具状态收敛。closure-only。
   const refreshSessionsAfterInlinePermissionReply = useCallback(
-    (targetSessionId: string) => {
+    (targetSessionId: string, { refreshCurrentSession = true } = {}) => {
       const refreshTargets = new Set<string>();
-      if (currentSessionId) {
+      if (refreshCurrentSession && currentSessionId) {
         refreshTargets.add(currentSessionId);
       }
-      refreshTargets.add(targetSessionId);
+      if (refreshCurrentSession) {
+        refreshTargets.add(targetSessionId);
+      }
 
       const flushRefresh = () => {
         refreshTargets.forEach((sessionIdItem) => {
@@ -509,7 +510,9 @@ export function useChatPendingActions(options: UseChatPendingActionsOptions): Ch
           // 收敛到 idle，continue-on-deny 则会保持 running 并继续后台续跑。
           setSessionStateStatus('running');
           toast(successMessage, decision === 'reject' ? 'warning' : 'success', 2200);
-          refreshSessionsAfterInlinePermissionReply(request.sessionId);
+          refreshSessionsAfterInlinePermissionReply(request.sessionId, {
+            refreshCurrentSession: decision === 'reject',
+          });
         },
       });
     },

@@ -21,6 +21,7 @@ import type { StreamingThinkingBlock } from '../../../components/conversation-ru
 import type { StreamFrameHandle } from '../../../components/conversation-runtime/stream/stream-frame-controller.js';
 import { useDisplayPreferencesStore } from '../../../stores/settings/display-preferences.js';
 import type { SavedChatDefaults } from '../../../utils/chat/chat-session-defaults.js';
+import { logger } from '../../../utils/log/logger.js';
 import { readRefCurrent, writeRefCurrent } from '../../../utils/ref/ref-current.js';
 import { extractWorkingDirectory } from '../../../utils/session/session-metadata.js';
 import { buildSessionOriginBadgeLabel } from '../../../utils/session/session-origin.js';
@@ -380,6 +381,27 @@ export function runChatSessionSwitchEffect(deps: ChatSessionSwitchDeps): (() => 
       ? activateSessionView(requestedSessionId, { incrementEpoch: false })
       : activateSessionView(requestedSessionId);
 
+  /**
+   * 收敛「本次切换的加载态」。
+   *
+   * **每一个结束本轮切换的分支都必须调用它。** `isSessionLoading` 与
+   * `showSkeletonAfterDelay` 此前只在部分分支被清理过，漏掉一个就会把「正在加载」
+   * 永久留在界面上：`ChatPage` 的 `showSessionSwitchSkeleton` 以
+   * `isSessionLoading` 为判据之一，而三条快照轮询全部要求 `!isSessionLoading`，
+   * 于是卡住后**没有任何自愈路径**，只能刷新页面（刷新重建组件才清零这些内存态）。
+   *
+   * 骨架延迟定时器也在这里清：它的回调只是 `setShowSkeletonAfterDelay(true)`，
+   * 早退分支不设 `false` 的话，300ms 后骨架会盖在已经渲染好的内容上。
+   */
+  const settleSessionSwitchLoading = () => {
+    if (skeletonDelayTimerRef.current !== null) {
+      window.clearTimeout(skeletonDelayTimerRef.current);
+      skeletonDelayTimerRef.current = null;
+    }
+    setIsSessionLoading(false);
+    setShowSkeletonAfterDelay(false);
+  };
+
   if (!requestedSessionId || !token) {
     cancelAttachRetry();
     attachAttemptedSessionRef.current = null;
@@ -427,6 +449,11 @@ export function runChatSessionSwitchEffect(deps: ChatSessionSwitchDeps): (() => 
   }
 
   if (sameSessionLocalStream) {
+    // 同会话的本地流仍在跑：本轮不重载，但**必须**收口上一轮可能留下的加载态。
+    // 上一轮若已 abort 掉在途 recovery（cleanup 里 cancelled=true），它永远不会
+    // 再调用 setIsSessionLoading(false)；漏掉这一句就会把「正在加载」永久挂在
+    // 界面上（骨架屏判据之一），而三条轮询都要求 !isSessionLoading，没有自愈路径。
+    settleSessionSwitchLoading();
     if (chatView !== 'session') {
       navigateToSession();
     }
@@ -571,9 +598,24 @@ export function runChatSessionSwitchEffect(deps: ChatSessionSwitchDeps): (() => 
             recovery.runEventCursor ?? null,
           );
           setIsSessionSnapshotReady(true);
+          // 软重载同样结束本轮切换：必须与内容同一批收口加载态。
+          // 它此前只置 snapshotReady，于是「先走 no-cache 正式分支（loading=true）
+          // → 重跑命中本分支」会把 loading 永久留在 true，骨架屏盖住已上屏的内容。
+          settleSessionSwitchLoading();
         });
       })
-      .catch(() => undefined);
+      .catch((error: unknown) => {
+        // 失败也要收口：否则 loading / 骨架同样永久挂着。此前这里 `() => undefined`
+        // 把错误整体吞掉，是「切了没反应」最难定位的一类。
+        if (cancelled || !isCurrentSessionView(requestedSessionId, sessionViewEpoch)) {
+          return;
+        }
+        logger.error('[SESSION_SWITCH] 软重载会话快照失败', {
+          sessionId: requestedSessionId,
+          error,
+        });
+        settleSessionSwitchLoading();
+      });
 
     return () => {
       cancelled = true;
@@ -736,12 +778,7 @@ export function runChatSessionSwitchEffect(deps: ChatSessionSwitchDeps): (() => 
     signal: runtimeSnapshotController.signal,
   })
     .then((recovery) => {
-      console.log('[RECOVERY]', requestedSessionId, {
-        activeStream: recovery.activeStream,
-        sessionStateStatus: (recovery.session as unknown as Record<string, unknown>)?.state_status,
-      });
       if (cancelled || !isCurrentSessionView(requestedSessionId, sessionViewEpoch)) {
-        console.log('[RECOVERY] skipped — cancelled or view mismatch');
         return;
       }
       const prepared = prepareSessionRecoveryState(recovery);
@@ -755,7 +792,23 @@ export function runChatSessionSwitchEffect(deps: ChatSessionSwitchDeps): (() => 
         // - `isFollowEngaged` 读滚动管理器当前状态，提交后视口已随新内容变化；
         // - `messagesRef.current` 是缓存视图的条数，提交后就是并入结果了。
         const followingBeforeApply = isFollowEngaged();
-        const previousMessagesBeforeApply = messagesRef.current;
+        /**
+         * 合流用的 previous 必须是**本会话**的内容。
+         *
+         * `messagesRef` 是 `rawMessages` 的**提交后**镜像，而切换把「身份」
+         * （`setCurrentSessionId`，紧急 lane）与「内容」（`setMessages`，transition lane）
+         * 分到了两条通道：本次切换的 transition 尚未提交时，它装的还是上一个会话的
+         * 转录。`reconcileSnapshotChatMessages` 是**并集**语义（快照里没有的本地消息
+         * 一律保留），拿旧会话内容当 previous 就是把 A 的正文并进 B；这份混合结果
+         * 随后还会被写进 B 的缓存槽，形成只有刷新才能解除的永久串会话。
+         *
+         * 归属不匹配时退回缓存视图：它本来就是本会话的内容，既不串会话也不丢合流收益。
+         * 大会话会让 transition 的重渲染拖到几百毫秒，正是这个窗口被放大的场景。
+         */
+        const previousMessagesBeforeApply =
+          readRefCurrent(messagesOwnerSessionIdRef) === requestedSessionId
+            ? messagesRef.current
+            : (cachedView?.messages ?? []);
         // 与下面 setMessages 的写入严格同源：只有非流式才会替换 / 合流消息。
         // （流式期间 stream 是权威，快照不覆盖消息，也不需要提示「新消息」。）
         const nextMessagesForApply = streamingRef.current
@@ -934,6 +987,12 @@ export function runChatSessionSwitchEffect(deps: ChatSessionSwitchDeps): (() => 
     if (pendingSessionNormalizeTimeoutRef.current !== null) {
       window.clearTimeout(pendingSessionNormalizeTimeoutRef.current);
       pendingSessionNormalizeTimeoutRef.current = null;
+    }
+    // 骨架延迟定时器同样属于「本轮切换」：下一轮会按自己的分支重新决定是否排程，
+    // 留着它只会在组件卸载 / 重跑后写一次过期的 setState。
+    if (skeletonDelayTimerRef.current !== null) {
+      window.clearTimeout(skeletonDelayTimerRef.current);
+      skeletonDelayTimerRef.current = null;
     }
   };
 }

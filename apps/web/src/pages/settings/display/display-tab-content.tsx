@@ -7,15 +7,18 @@ import {
   FolderTypeIcon,
   type FileIconThemeId,
 } from '@openAwork/shared-ui';
-import { SS, ST } from '../shared/settings-section-styles.js';
+import { SS, ST, IS, BS_GHOST } from '../shared/settings-section-styles.js';
 import { SettingsOptionCardRow } from '../shared/settings-option-card-row.js';
 import type { SettingsOptionCard } from '../shared/settings-option-card-row.js';
 import { SettingsToggle } from '../shared/settings-toggle.js';
 import { SettingsListRow } from '../shared/settings-row.js';
 import {
   useDisplayPreferencesStore,
+  CHAT_COLUMN_WIDTH_MAX_PX,
+  CHAT_COLUMN_WIDTH_MIN_PX,
   EXECUTION_TRACE_DISPLAY_MODE_LABELS,
   EXECUTION_TRACE_DISPLAY_MODES,
+  type ChatColumnWidth,
   type ExecutionTraceDisplayMode,
   type ThemeMode,
   type ThemeStyle,
@@ -26,7 +29,8 @@ import {
 } from '../../../stores/settings/display-preferences.js';
 import { DIALOGUE_MODE_OPTIONS } from '../../../pages/chat-page/mode/dialogue-mode.js';
 import { useUIStateStore } from '../../../stores/ui/uiState.js';
-import type { WorkbenchLayoutMode } from '../../../stores/ui/uiState.js';
+import type { TitlebarTabSortMode, WorkbenchLayoutMode } from '../../../stores/ui/uiState.js';
+import { SettingsSegmentedRow } from '../shared/settings-segmented-row.js';
 import { CurrentUserProfileSection } from './current-user-profile-section.js';
 import { DisplayPreferencesSyncStatusRow } from './display-preferences-sync-status.js';
 import { DialogueModePromptOverridesSection } from './dialogue-mode-prompt-overrides-section.js';
@@ -148,6 +152,66 @@ const THEME_STYLE_OPTIONS: {
     description: '深海青蓝 · 珊瑚 · 清冷通透',
     swatches: ['#050e12', '#22d3ee', '#fb923c'],
   },
+  {
+    value: 'spring',
+    label: 'Spring',
+    description: '春 · 新芽绿 + 桃花粉 · 清新生长',
+    swatches: ['#09110d', '#31c681', '#e686ae'],
+  },
+  {
+    value: 'summer',
+    label: 'Summer',
+    description: '夏 · 海盐青 + 阳光金 · 明亮通透',
+    swatches: ['#081214', '#1cc0e1', '#d39c1a'],
+  },
+  {
+    value: 'autumn',
+    label: 'Autumn',
+    description: '秋 · 枫叶橙 + 麦穗金 · 温暖沉静',
+    swatches: ['#110c09', '#ef995f', '#cc9c17'],
+  },
+  {
+    value: 'winter',
+    label: 'Winter',
+    description: '冬 · 冰蓝灰 + 霜青 · 清冷克制',
+    swatches: ['#0c0f13', '#87b1f0', '#20b5c5'],
+  },
+  {
+    value: 'new-year',
+    label: 'New Year',
+    description: '新年 · 午夜蓝 + 香槟金 · 烟花夜',
+    swatches: ['#090b13', '#b8911c', '#eb8293'],
+  },
+  {
+    value: 'spring-festival',
+    label: 'Spring Festival',
+    description: '春节 · 中国红 + 鎏金 · 年味',
+    swatches: ['#120808', '#f22e3f', '#c89d1e'],
+  },
+  {
+    value: 'valentine',
+    label: 'Valentine',
+    description: '情人节 · 酒红 + 玫瑰粉 · 浪漫',
+    swatches: ['#10090b', '#ed6e98', '#e580bb'],
+  },
+  {
+    value: 'mid-autumn',
+    label: 'Mid-Autumn',
+    description: '中秋 · 黛蓝月夜 + 月白 · 团圆',
+    swatches: ['#080b12', '#bdb18f', '#de9042'],
+  },
+  {
+    value: 'halloween',
+    label: 'Halloween',
+    description: '万圣节 · 暗夜紫 + 南瓜橙 · 诡趣',
+    swatches: ['#0b070d', '#ec7f20', '#ad75df'],
+  },
+  {
+    value: 'christmas',
+    label: 'Christmas',
+    description: '圣诞 · 松绿 + 圣诞红 · 节日暖光',
+    swatches: ['#080e0c', '#1fb275', '#f58078'],
+  },
 ];
 
 // ── 主组件 ──────────────────────────────────────────────────
@@ -266,6 +330,8 @@ export function DisplayTabContent() {
 
       <MessageLayoutSection />
 
+      <ChatColumnWidthSection />
+
       <MessageDisplaySection />
 
       <section style={SS}>
@@ -356,6 +422,7 @@ export function DisplayTabContent() {
         />
         <FileIconThemeRow />
         <LayoutModeRow />
+        <TabSortModeRow />
       </section>
 
       <section style={SS}>
@@ -406,6 +473,29 @@ function LayoutModeRow() {
       options={options}
       value={layoutMode}
       onChange={setLayoutMode}
+    />
+  );
+}
+
+// ── 标签栏排序 ────────────────────────────────────────────
+
+const TAB_SORT_OPTIONS: { value: TitlebarTabSortMode; label: string }[] = [
+  { value: 'manual', label: '手动' },
+  { value: 'recency', label: '按最近活跃' },
+];
+
+function TabSortModeRow() {
+  const sortMode = useUIStateStore((s) => s.titlebarTabSortMode);
+  const setSortMode = useUIStateStore((s) => s.setTitlebarTabSortMode);
+
+  return (
+    <SettingsSegmentedRow
+      title="标签栏排序"
+      description="手动 = 保持打开顺序与拖拽结果；按最近活跃 = 有活动的会话排到前面。置顶工作区的标签始终在最前。"
+      options={TAB_SORT_OPTIONS}
+      value={sortMode}
+      onChange={setSortMode}
+      ariaLabel="标签栏排序方式"
     />
   );
 }
@@ -1016,6 +1106,132 @@ function MessageLayoutSection() {
         onChange={setMessageLayout}
         minCardWidth={180}
       />
+    </section>
+  );
+}
+
+// ── 可读宽度（内容列宽度上限）──────────────────────────────
+
+type ChatColumnWidthMode = ChatColumnWidth['mode'];
+
+const CHAT_COLUMN_WIDTH_MODE_OPTIONS: {
+  value: ChatColumnWidthMode;
+  label: string;
+  description: string;
+}[] = [
+  {
+    value: 'auto',
+    label: '自适应',
+    description: '随容器宽度铺开并居中，宽屏下正文行长会拉长（默认）',
+  },
+  {
+    value: 'fixed',
+    label: '固定上限',
+    description: '超过设定宽度后居中留白，把行长收窄到更易读的范围',
+  },
+];
+
+/**
+ * 常用宽度快捷档。
+ *
+ * 520px 是排版学上的一个硬锚点：正文 13px 时约 40 个中文字符/行，正好是
+ * WCAG 2.1 SC 1.4.8（AAA）对 CJK 的上限（`80 chars, 40 if CJK`）；
+ * 720 / 900 则覆盖「要看代码 / diff」与「宽屏但不想太窄」两种常见取舍。
+ */
+const CHAT_COLUMN_WIDTH_QUICK_PICKS = [
+  { px: 520, label: '可读 520' },
+  { px: 720, label: '标准 720' },
+  { px: 900, label: '宽松 900' },
+] as const;
+
+function ChatColumnWidthSection() {
+  const chatColumnWidth = useDisplayPreferencesStore((s) => s.chatColumnWidth);
+  const setChatColumnWidth = useDisplayPreferencesStore((s) => s.setChatColumnWidth);
+
+  // 数字输入用本地草稿：`<input type="number">` 在清空 / 半输入（"-"、"1"）时
+  // 不能立刻写 store——clamp 会把中间态反写成下限，用户连删带打会被自己的
+  // 输入顶回来。只在失焦 / Enter / 点快捷档时提交。
+  const [draftPx, setDraftPx] = useState(() => String(chatColumnWidth.px));
+
+  // 外部值变化（远端下发 / 恢复默认 / 点快捷档）时同步草稿。
+  useEffect(() => {
+    setDraftPx(String(chatColumnWidth.px));
+  }, [chatColumnWidth.px]);
+
+  const commitPx = (raw: string) => {
+    const parsed = Number.parseInt(raw, 10);
+    if (!Number.isFinite(parsed)) {
+      setDraftPx(String(chatColumnWidth.px));
+      return;
+    }
+    const clamped = Math.min(CHAT_COLUMN_WIDTH_MAX_PX, Math.max(CHAT_COLUMN_WIDTH_MIN_PX, parsed));
+    setDraftPx(String(clamped));
+    setChatColumnWidth({ mode: 'fixed', px: clamped });
+  };
+
+  const options: SettingsOptionCard<ChatColumnWidthMode>[] = CHAT_COLUMN_WIDTH_MODE_OPTIONS.map(
+    (opt) => ({
+      value: opt.value,
+      label: opt.label,
+      description: opt.description,
+    }),
+  );
+
+  return (
+    <section style={SS}>
+      <h3 style={ST}>可读宽度</h3>
+      <SettingsOptionCardRow
+        description="控制消息流的行长。选「固定上限」后，容器比设定值窄时自动跟随容器，比它宽时居中留白"
+        options={options}
+        value={chatColumnWidth.mode}
+        onChange={(mode) => setChatColumnWidth({ mode, px: chatColumnWidth.px })}
+        minCardWidth={180}
+      />
+      {chatColumnWidth.mode === 'fixed' ? (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <label
+              htmlFor="chat-column-width-px"
+              style={{ fontSize: 12, color: 'var(--fg-default)' }}
+            >
+              宽度上限
+            </label>
+            <input
+              id="chat-column-width-px"
+              type="number"
+              inputMode="numeric"
+              min={CHAT_COLUMN_WIDTH_MIN_PX}
+              max={CHAT_COLUMN_WIDTH_MAX_PX}
+              step={20}
+              value={draftPx}
+              onChange={(event) => setDraftPx(event.target.value)}
+              onBlur={(event) => commitPx(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter') commitPx(event.currentTarget.value);
+              }}
+              style={{ ...IS, width: 96 }}
+            />
+            <span style={{ fontSize: 11, color: 'var(--fg-muted)' }}>px</span>
+            {CHAT_COLUMN_WIDTH_QUICK_PICKS.map((pick) => (
+              <button
+                key={pick.px}
+                type="button"
+                onClick={() => {
+                  setDraftPx(String(pick.px));
+                  setChatColumnWidth({ mode: 'fixed', px: pick.px });
+                }}
+                style={BS_GHOST}
+              >
+                {pick.label}
+              </button>
+            ))}
+          </div>
+          <p style={{ margin: 0, fontSize: 11, lineHeight: 1.5, color: 'var(--fg-muted)' }}>
+            可设范围 {CHAT_COLUMN_WIDTH_MIN_PX}–{CHAT_COLUMN_WIDTH_MAX_PX}px。520px 约等于中文一行
+            40 字，是长文阅读较舒适的上限。
+          </p>
+        </div>
+      ) : null}
     </section>
   );
 }

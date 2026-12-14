@@ -2,6 +2,7 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ChatTopBar, type ChatTopBarProps } from './ChatTopBar.js';
+import { useDisplayPreferencesStore } from '../../../stores/settings/display-preferences.js';
 
 function installMatchMedia(width: number): () => void {
   const originalMatchMedia = window.matchMedia;
@@ -423,6 +424,42 @@ describe('ChatTopBar — 手机档顶栏收敛', () => {
       expect(screen.getByTitle('展开会话面板').textContent).toContain('会话面板');
     } finally {
       restoreMatchMedia();
+    }
+  });
+});
+
+describe('ChatTopBar — 右侧控件簇分组', () => {
+  it('终端计数 chip 后面还有面板开关时插一条分组线', () => {
+    renderTopBar({
+      terminalsChip: <span>16</span>,
+      onToggleTerminalPanel: vi.fn(),
+      onToggleReviewPanel: vi.fn(),
+    });
+
+    // 两个控件都用 `>_` 字形（一个开终端列表、一个开终端面板），只靠间距分不开：
+    // 少了这条线，现场观感就是「右上角一簇挤在一起、分不清彼此」。
+    expect(screen.getByTestId('chat-top-bar-pill-divider')).not.toBeNull();
+  });
+
+  it('只有终端 chip、没有后续操作按钮时不插孤立分组线', () => {
+    renderTopBar({ terminalsChip: <span>16</span>, hideRightPanelToggle: true });
+
+    expect(screen.getByText('16')).not.toBeNull();
+    expect(screen.queryByTestId('chat-top-bar-pill-divider')).toBeNull();
+  });
+
+  it('偏好关掉终端按钮时不渲染 chip，也不留分组线', () => {
+    useDisplayPreferencesStore.setState({ showTerminalButton: false });
+
+    try {
+      renderTopBar({ terminalsChip: <span>16</span>, onToggleTerminalPanel: vi.fn() });
+
+      expect(screen.queryByText('16')).toBeNull();
+      expect(screen.queryByTestId('chat-top-bar-pill-divider')).toBeNull();
+      // 面板开关本身仍在：分组线只是「分组」，不能把控件一起藏掉。
+      expect(screen.getByTitle('展开终端面板')).not.toBeNull();
+    } finally {
+      useDisplayPreferencesStore.setState({ showTerminalButton: true });
     }
   });
 });

@@ -52,9 +52,14 @@ describe('侧栏最近活跃窗口：两套布局同口径', () => {
     const source = readSource(path);
 
     // 服务端分页（游标）是本地窗口之外的第二级：少了它，>100 条的会话永远取不到。
-    expect(source).toContain('hasMoreSessions');
+    //
+    // 而且必须是**分组作用域**：按钮渲染在每个工作区分组底部，续页若不带上该分组的
+    // 工作区，在 A 组底下点一下拉回来的是全局更早一页——A 可能一条都不多，新行全落到
+    // B / C 分组里。这条断言锁住「分组的 workspacePath 真的被传进续页」。
+    expect(source).toContain('hasMoreSessionsFor');
     expect(source).toContain('<SessionLoadMoreToggle');
     expect(source).toContain('isLoadingMoreSessions');
+    expect(source).toContain('workspacePath: group.workspacePath');
   });
 
   it('会话管理页同样接了服务端分页（不是只有侧栏能翻历史）', () => {
@@ -69,10 +74,15 @@ describe('侧栏最近活跃窗口：两套布局同口径', () => {
     const source = readSource('../../../hooks/workspace/useSessions.ts');
 
     // 只用 `list()` 永远拿不到第二页——续页必须走 `listPage` + cursor。
-    expect(source).toContain('listPage(token');
-    expect(source).toContain('cursor,');
+    // 两个作用域的游标（列表级 `nextSessionListCursor` / 分组级 `sessionListCursorByScope`）
+    // 都汇进 `cursorToken` 再交给 `listPage`，这里锁住那条通道还在。
+    expect(source).toContain('listPage(');
+    expect(source).toContain('cursorToken');
     expect(source).toContain('hasMoreSessions:');
     expect(source).toContain('loadMoreSessions,');
+    // 分组级游标与列表级续页分开存：一条全局游标表达不了「A 组还有、B 组到底了」。
+    expect(source).toContain('sessionListCursorByScope');
+    expect(source).toContain('hasMoreSessionsFor');
     // 历史页与第一页分开存：混在一起会被每 15s 的兜底刷新整段收回。
     expect(source).toContain('extraSessions');
     expect(source).toContain('mergeSessionPages(');

@@ -457,9 +457,13 @@ describe('display preferences remote sync', () => {
 
     ui.useUIStateStore.getState().setWorkbenchLayoutMode('classic');
 
-    await waitUntil(() => expect(mocks.putDisplayPreferences).toHaveBeenCalledTimes(1));
-    const payload = mocks.putDisplayPreferences.mock.calls[0]?.[1] as Record<string, unknown>;
-    expect(payload['workbenchLayoutMode']).toBe('classic');
+    // 用「最后一次载荷含 classic」而不是「第一次调用」：上一条用例可能留下未到期的
+    // 500ms 防抖推送，它会先打进本用例的 mock。断言目标不变——布局变更必须被推上去。
+    await waitUntil(() => {
+      const payload = mocks.putDisplayPreferences.mock.calls.at(-1)?.[1] as
+        Record<string, unknown> | undefined;
+      expect(payload?.['workbenchLayoutMode']).toBe('classic');
+    });
   });
 
   it('同 scope 重新 bootstrap 时，GET 在途期间已成功推送的改动不会被旧响应回滚', async () => {
@@ -493,15 +497,15 @@ describe('display preferences remote sync', () => {
     await waitUntil(() => expect(mocks.putDisplayPreferences).toHaveBeenCalledTimes(1), 3000);
 
     // 旧 GET 响应（推送前的服务端数据）此刻才返回：不得回滚本地。
+    // 计数用相对基线：前序用例可能留下未到期的防抖推送，绝对次数会把它算进来。
+    const putsBeforeResolve = mocks.putDisplayPreferences.mock.calls.length;
     deferred.resolve({
       preferences: { themeStyle: 'ocean' },
       updatedAt: '2026-10-12T00:00:00.000Z',
     });
-    await waitUntil(() =>
-      expect(sync.useDisplayPreferencesSyncStore.getState().status).toBe('synced'),
-    );
+    await new Promise((resolve) => setTimeout(resolve, 50));
     expect(display.useDisplayPreferencesStore.getState().themeStyle).toBe('sakura');
-    expect(mocks.putDisplayPreferences).toHaveBeenCalledTimes(1);
+    expect(mocks.putDisplayPreferences.mock.calls.length).toBe(putsBeforeResolve);
   });
 
   it('改回快照值后走快进分支时会清除 pendingPush 标记', async () => {
@@ -712,5 +716,228 @@ describe('display preferences remote sync', () => {
     await waitUntil(() => expect(mocks.putDisplayPreferences).toHaveBeenCalledTimes(2), 3000);
     const pinPayload = mocks.putDisplayPreferences.mock.calls[1]?.[1] as Record<string, unknown>;
     expect(pinPayload['pinnedSessions']).toEqual(['s-9']);
+  });
+
+  it('跨重启遗留的 pendingPush 没有脏键时以远端为准，绝不拿本机默认值覆盖', async () => {
+    // 现场：老版本客户端留下的 pendingPush 只有布尔、没有 dirtyKeys；本机 localStorage
+    // 里没有任何显示偏好（新设备 / 清过缓存）——整片是出厂默认值。旧实现会跳过 GET 或
+    // 走本地优先分支，把这份默认值整包写进服务端，另一台设备的真实配置就此消失。
+    window.localStorage.setItem(
+      SYNC_META_KEY,
+      JSON.stringify({ ownerEmail: EMAIL, pendingPush: true, aligned: true }),
+    );
+    const { auth, display, sync } = await loadModules();
+    setAuth(auth);
+    mocks.getDisplayPreferences.mockResolvedValue({
+      preferences: completeRecord({
+        themeStyle: 'ocean',
+        themeMode: 'dark',
+        showMetaLine: false,
+        messageLayout: 'split',
+      }),
+      updatedAt: '2026-10-12T00:00:00.000Z',
+    });
+
+    startBootstrap(sync);
+
+    await waitUntil(() =>
+      expect(sync.useDisplayPreferencesSyncStore.getState().status).toBe('synced'),
+    );
+    // 没有任何可归因到用户的字段：一次 PUT 都不该发生。
+    expect(mocks.putDisplayPreferences).not.toHaveBeenCalled();
+    // 本机被远端值填充（而不是停在默认值）。
+    const state = display.useDisplayPreferencesStore.getState();
+    expect(state.themeStyle).toBe('ocean');
+    expect(state.themeMode).toBe('dark');
+    expect(state.showMetaLine).toBe(false);
+    expect(state.messageLayout).toBe('split');
+    // 遗留标记被清掉，下次启动不会再来一遍。
+    const meta = JSON.parse(window.localStorage.getItem(SYNC_META_KEY) ?? '{}') as {
+      pendingPush?: boolean;
+    };
+    expect(meta.pendingPush).toBe(false);
+  });
+
+  it('本地优先推送只带用户改过的字段，其余字段回到远端基线', async () => {
+    const { auth, display, sync } = await loadModules();
+    setAuth(auth);
+    const deferred = createDeferred<{
+      preferences: Record<string, unknown> | null;
+      updatedAt: string | null;
+    }>();
+    mocks.getDisplayPreferences.mockReturnValue(deferred.promise);
+    mocks.putDisplayPreferences.mockResolvedValue({
+      preferences: {},
+      updatedAt: '2026-10-12T00:00:03.000Z',
+    });
+
+    startBootstrap(sync);
+    await waitUntil(() => expect(mocks.getDisplayPreferences).toHaveBeenCalledTimes(1));
+
+    // 用户在 GET 返回前只改了主题风格，其余字段仍是出厂默认值。
+    display.useDisplayPreferencesStore.getState().setThemeStyle('sakura');
+
+    deferred.resolve({
+      preferences: completeRecord({
+        themeStyle: 'carbon',
+        themeMode: 'dark',
+        showMetaLine: false,
+        messageLayout: 'split',
+        showVoiceInputButton: false,
+      }),
+      updatedAt: '2026-10-12T00:00:00.000Z',
+    });
+
+    await waitUntil(() => expect(mocks.putDisplayPreferences).toHaveBeenCalledTimes(1));
+    const payload = mocks.putDisplayPreferences.mock.calls[0]?.[1] as Record<string, unknown>;
+    // 载荷只带用户真改过的键——其余默认值一个都不许出现（否则就是覆盖远端老配置）。
+    expect(payload['themeStyle']).toBe('sakura');
+    expect(payload).not.toHaveProperty('themeMode');
+    expect(payload).not.toHaveProperty('showMetaLine');
+    expect(payload).not.toHaveProperty('messageLayout');
+    expect(payload).not.toHaveProperty('showVoiceInputButton');
+    // 本机未改过的字段回到远端基线，不能停在出厂默认值（否则两端显示不一致）。
+    const state = display.useDisplayPreferencesStore.getState();
+    expect(state.themeMode).toBe('dark');
+    expect(state.showMetaLine).toBe(false);
+    expect(state.messageLayout).toBe('split');
+    expect(state.showVoiceInputButton).toBe(false);
+    // 用户改过的值保留。
+    expect(state.themeStyle).toBe('sakura');
+  });
+
+  it('新设备 GET 失败后改一项、重启再同步：只推那一项，远端老配置不被默认值覆盖', async () => {
+    // 用户抱怨的现场：换客户端 / 清缓存后网关还没起，GET 失败；此时顺手改了一项设置。
+    // 旧实现会在下次启动走「本地优先」全量推本机——而本机其余字段全是出厂默认值，
+    // 于是另一台设备精心调好的主题 / 布局 / 消息展示被整片写成默认。
+    const first = await loadModules();
+    setAuth(first.auth);
+    mocks.getDisplayPreferences.mockRejectedValue(new Error('网关未就绪'));
+    startBootstrap(first.sync);
+    await waitUntil(() =>
+      expect(first.sync.useDisplayPreferencesSyncStore.getState().status).toBe('error'),
+    );
+
+    // 用户在失败状态下只改了一项，其余仍是出厂默认值。
+    first.display.useDisplayPreferencesStore.getState().setShowMetaLine(false);
+
+    // 模拟重启：模块状态清零，localStorage（sync meta + 本地偏好）保留。
+    vi.resetModules();
+    mocks.getDisplayPreferences.mockReset();
+    mocks.putDisplayPreferences.mockReset();
+    mocks.getDisplayPreferences.mockResolvedValue({
+      preferences: completeRecord({
+        themeStyle: 'ocean',
+        themeMode: 'dark',
+        messageLayout: 'split',
+        showVoiceInputButton: false,
+      }),
+      updatedAt: '2026-10-12T00:00:00.000Z',
+    });
+    mocks.putDisplayPreferences.mockResolvedValue({
+      preferences: {},
+      updatedAt: '2026-10-12T00:00:05.000Z',
+    });
+
+    const second = await loadModules();
+    setAuth(second.auth);
+    startBootstrap(second.sync);
+
+    await waitUntil(() =>
+      expect(second.sync.useDisplayPreferencesSyncStore.getState().status).toBe('synced'),
+    );
+    await waitUntil(() => expect(mocks.putDisplayPreferences).toHaveBeenCalledTimes(1));
+
+    const payload = mocks.putDisplayPreferences.mock.calls[0]?.[1] as Record<string, unknown>;
+    // 只有用户真改过的那一项被推上去；其余默认值一个都不许出现。
+    expect(payload['showMetaLine']).toBe(false);
+    expect(payload).not.toHaveProperty('themeStyle');
+    expect(payload).not.toHaveProperty('themeMode');
+    expect(payload).not.toHaveProperty('messageLayout');
+    expect(payload).not.toHaveProperty('showVoiceInputButton');
+
+    // 本机未改过的字段回到远端老配置（而不是停在默认值）。
+    const state = second.display.useDisplayPreferencesStore.getState();
+    expect(state.themeStyle).toBe('ocean');
+    expect(state.themeMode).toBe('dark');
+    expect(state.messageLayout).toBe('split');
+    expect(state.showVoiceInputButton).toBe(false);
+  });
+
+  it('GET 在途期间推送成功后用户又改：新改动继续推，不被收尾丢掉', async () => {
+    // 这条守的是「以本机为准」那条分支的边界：它不能顺手把推送成功之后的新改动一起
+    // 收尾掉（`finishSyncWithoutPush` 会清空脏键，那些改动既没落库也不会再重试）。
+    const { auth, display, sync } = await loadModules();
+    setAuth(auth);
+    mocks.getDisplayPreferences.mockResolvedValueOnce({
+      preferences: completeRecord({ themeStyle: 'ocean' }),
+      updatedAt: '2026-10-12T00:00:00.000Z',
+    });
+    mocks.putDisplayPreferences.mockResolvedValue({
+      preferences: {},
+      updatedAt: '2026-10-12T00:00:07.000Z',
+    });
+
+    startBootstrap(sync);
+    await waitUntil(() =>
+      expect(sync.useDisplayPreferencesSyncStore.getState().status).toBe('synced'),
+    );
+
+    // 第二次 bootstrap：GET 挂起。
+    const deferred = createDeferred<{
+      preferences: Record<string, unknown> | null;
+      updatedAt: string | null;
+    }>();
+    mocks.getDisplayPreferences.mockReturnValueOnce(deferred.promise);
+    startBootstrap(sync);
+    await waitUntil(() => expect(mocks.getDisplayPreferences).toHaveBeenCalledTimes(2));
+
+    // 改动 A → 推送成功（服务端此刻已是 sakura）。
+    display.useDisplayPreferencesStore.getState().setThemeStyle('sakura');
+    await waitUntil(() => expect(mocks.putDisplayPreferences).toHaveBeenCalledTimes(1), 3000);
+
+    // 推送成功后用户又改了 B，随后旧 GET 才返回（脏键集合此刻非空）。
+    display.useDisplayPreferencesStore.getState().setShowMetaLine(false);
+    deferred.resolve({
+      preferences: { themeStyle: 'ocean' },
+      updatedAt: '2026-10-12T00:00:00.000Z',
+    });
+
+    // B 必须被推上去，而不是被「以本机为准」的收尾静默丢掉。
+    await waitUntil(() => {
+      const payload = mocks.putDisplayPreferences.mock.calls.at(-1)?.[1] as
+        Record<string, unknown> | undefined;
+      expect(payload?.['showMetaLine']).toBe(false);
+    });
+    // 本机两项都在：A 没被旧快照回滚，B 没被收尾清掉。
+    const state = display.useDisplayPreferencesStore.getState();
+    expect(state.themeStyle).toBe('sakura');
+    expect(state.showMetaLine).toBe(false);
+  });
+
+  it('脏键集合缺 pinnedSessions 时，远端置顶仍不得覆盖本机置顶', async () => {
+    // 跨版本 / 手改可能留下「pinnedDirty 为真但脏键集合里没有 pinnedSessions」的不一致
+    // 状态。此时「无脏键」分支若走无守卫的 applyRemoteValues，会绕过置顶守卫把远端
+    // 旧置顶盖到本机——用户的置顶就白改了。
+    const { auth, ui, sync } = await loadModules();
+    setAuth(auth);
+    ui.useUIStateStore.getState().setPinnedSessions(['local-pin']);
+    // 模拟不一致：meta 里 pinnedDirty 为真，但脏键集合丢了。
+    const meta = JSON.parse(window.localStorage.getItem(SYNC_META_KEY) ?? '{}') as Record<
+      string,
+      unknown
+    >;
+    window.localStorage.setItem(SYNC_META_KEY, JSON.stringify({ ...meta, dirtyKeys: [] }));
+    mocks.getDisplayPreferences.mockResolvedValue({
+      preferences: completeRecord({ pinnedSessions: ['remote-pin'] }),
+      updatedAt: '2026-10-12T00:00:00.000Z',
+    });
+
+    startBootstrap(sync);
+    await waitUntil(() =>
+      expect(sync.useDisplayPreferencesSyncStore.getState().status).toBe('synced'),
+    );
+
+    expect(ui.useUIStateStore.getState().pinnedSessions).toEqual(['local-pin']);
   });
 });

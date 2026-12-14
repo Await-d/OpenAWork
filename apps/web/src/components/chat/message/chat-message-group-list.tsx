@@ -119,6 +119,18 @@ interface ChatMessageGroupListProps {
   currentUserEmail: string;
   groups: ChatRenderGroup[];
   /**
+   * 布局「纪元」：宽度相关输入（消息布局 / 可读宽度 / 容器语义）变化时由宿主递增。
+   *
+   * 虚拟列表的块高签名**不含宽度**（`getGroupLayoutSignature` 只看内容与折叠档），
+   * 因此宽度一变，离屏块的高度缓存不会失效——它们没有 DOM 节点，ResizeObserver
+   * 也看不到。不主动清就会留下「旧宽度实测 + 新宽度实测」混合算出的偏移表，
+   * 表现为滚动到该区域时块重叠或大段空隙，且**只要不重挂载就一直错**。
+   *
+   * 已挂载块不在此列：它们由 ResizeObserver 实测纠正，清掉反而会让布局退回估高
+   * （估高按 90 字符/行算，窄列下会低估约一倍）。
+   */
+  layoutEpoch?: number;
+  /**
    * 一次性「滚动到指定历史消息」请求（`nonce` 变化即视为新请求）。虚拟化下
    * 目标组可能仍在挂载窗口之外——此时调用方的 `scrollIntoView` 会因查不到
    * 节点而静默失效，本组件按目标组偏移先粗滚动一次，把目标带进 overscan 窗口。
@@ -182,6 +194,7 @@ export function ChatMessageGroupList({
   currentUserDisplayName,
   currentUserEmail,
   groups: allGroups,
+  layoutEpoch,
   pendingMessageScroll,
   pendingPermissions,
   providerCatalog,
@@ -276,6 +289,7 @@ export function ChatMessageGroupList({
       currentUserEmail={currentUserEmail}
       dividerLabels={dividerLabels}
       groups={groups}
+      layoutEpoch={layoutEpoch}
       latestAssistantMessageId={latestAssistantMessageId}
       pendingMessageScroll={pendingMessageScroll}
       pendingPermissions={activePendingPermissions}
@@ -328,6 +342,7 @@ function VirtualizedChatGroupViewport({
   currentUserEmail,
   dividerLabels,
   groups,
+  layoutEpoch,
   latestAssistantMessageId,
   pendingMessageScroll,
   pendingPermissions,
@@ -521,6 +536,45 @@ function VirtualizedChatGroupViewport({
       setMeasuredVersion((value) => value + 1);
     }
   }, [blocks, layout, blockExtras, collapseProcess]);
+
+  /**
+   * 宽度变化后失效离屏块的高度缓存。
+   *
+   * 为什么不并进上面那个签名 effect：那条路径的判据是「签名失配」，而宽度
+   * **不能**进签名——进了会让每次宽度 tick 都对全表做 `getBoundingClientRect`，
+   * 60fps 拖拽下必炸。宽度变化只能由宿主显式告知，代价是一次 O(离屏块数)
+   * 的估高重算，无强制布局。
+   */
+  const previousLayoutEpochRef = useRef(layoutEpoch);
+  useEffect(() => {
+    const previousEpoch = previousLayoutEpochRef.current;
+    previousLayoutEpochRef.current = layoutEpoch;
+    // 首次挂载 / 宿主未提供纪元：没有「旧宽度下的实测」要清。
+    if (previousEpoch === undefined || previousEpoch === layoutEpoch) return;
+
+    for (const block of blocks) {
+      const { key, group, entryOffset, groupIndex } = block;
+      // 已挂载块交给 ResizeObserver：它们下一帧就有新实测。
+      if (nodeCache.has(key)) continue;
+      groupHeightsCache.delete(key);
+      const divider = entryOffset === 0 && dividerLabels[groupIndex] ? TIME_DIVIDER_HEIGHT_PX : 0;
+      layout.update(
+        key,
+        estimateGroupHeight(group, collapseProcess) + divider + (blockExtras.get(key) ?? 0),
+      );
+    }
+
+    setMeasuredVersion((value) => value + 1);
+  }, [
+    layoutEpoch,
+    blocks,
+    layout,
+    blockExtras,
+    collapseProcess,
+    dividerLabels,
+    groupHeightsCache,
+    nodeCache,
+  ]);
 
   // 实测只更新对应块的前缀和；滚动时不再遍历全表或解析消息内容。
   const layoutView = useMemo(() => layout.readView(measuredVersion), [layout, measuredVersion]);

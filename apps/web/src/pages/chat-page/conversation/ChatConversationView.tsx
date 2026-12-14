@@ -23,7 +23,7 @@
  *    可观测性 / 埋点；不参与业务分支（team 接入应由父级控制 props）。
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { SubagentLoadMore } from '../../../components/chat/subagent-progress.js';
 import { ShellLoadMore } from '../../../components/chat/shell-progress.js';
 import type { CSSProperties, ReactNode, RefObject } from 'react';
@@ -41,6 +41,16 @@ import type {
 } from '@openAwork/web-client';
 import type { ModelReasoningOption } from '@openAwork/shared-ui';
 import { useDisplayPreferencesStore } from '../../../stores/settings/display-preferences.js';
+import {
+  CHAT_COLUMN_WIDTH_MAX_PX,
+  CHAT_COLUMN_WIDTH_MIN_PX,
+  DEFAULT_CHAT_COLUMN_WIDTH,
+} from '../../../stores/settings/display-preferences.js';
+import {
+  ResizeHandle,
+  type ResizeHandleCommitReason,
+} from '../../../components/layout/shared/resize-handle.js';
+import { setElementMaxWidth, setElementRightOffset } from '../../../utils/dom/style-write.js';
 import './ChatConversationView.css';
 import { ChatMessageGroupList } from '../../../components/chat/message/chat-message-group-list.js';
 import type {
@@ -77,7 +87,8 @@ import {
   CHAT_SCROLL_BOTTOM_SPACER_HEIGHT,
 } from './render/chat-page-utils.js';
 import {
-  resolveResponsiveContentMaxWidth,
+  resolveContentMaxWidth,
+  resolveFixedContentMaxWidth,
   SPLIT_CONTENT_MAX_WIDTH_RATIO_PERCENT,
 } from '../layout/conversation-layout-state.js';
 import type { ChatImageGenerationReferenceArtifact } from '../../../components/chat/image/ChatImageGenerationControls.js';
@@ -86,6 +97,11 @@ import RetryModeDialog from './views/retry-mode-dialog.js';
 import { useSnapshotAwareAction } from '../../../components/chat/snapshot/useSnapshotAwareAction.js';
 import { SnapshotRestoreConfirmDialog } from '../../../components/chat/snapshot/SnapshotRestoreConfirmDialog.js';
 import { ChatScrollBottomButton } from '../../../components/conversation-runtime/views/scroll-bottom-button.js';
+import {
+  captureScrollAnchor,
+  restoreScrollAnchor,
+  type ScrollAnchorSnapshot,
+} from '../../../components/conversation-runtime/scroll/scroll-anchor.js';
 import { ChatPinnedQuestionLayer } from '../../../components/conversation-runtime/views/chat-pinned-question-layer.js';
 import {
   PINNED_QUESTION_EMPTY_PREVIEW,
@@ -541,6 +557,24 @@ function buildComposerFeatures(
 /** 稳定的空数组：无待发队列时复用同一引用，避免把下游的 memo 全部打穿。 */
 const EMPTY_QUEUED_PREVIEWS: QueuedComposerPreview[] = [];
 
+/**
+ * 视口内最靠上的消息元素，用作宽度变化前后的滚动锚点。
+ *
+ * 直接查 `[data-message-id]` 而不是消息组：一条组里可能有多条消息，锚点越细恢复
+ * 越准。`MergedToolAnchor` 那种零高度锚点也带该属性，但 `captureScrollAnchor`
+ * 对 `height === 0` 的元素本来就不取几何（`anchorTop` 保持 null），不会误用。
+ *
+ * 用逐项比对而不是 `querySelector('[...="id"]')`：消息 id 来自服务端，不确定
+ * 是否含需转义字符，拼选择器一旦命中特殊字符会直接抛错（而这里在 layout 阶段）。
+ */
+function resolveVisibleMessageAnchor(region: HTMLDivElement): Element | null {
+  const regionTop = region.getBoundingClientRect().top;
+  for (const element of region.querySelectorAll('[data-message-id]')) {
+    if (element.getBoundingClientRect().bottom > regionTop) return element;
+  }
+  return null;
+}
+
 export function ChatConversationView(props: ChatConversationViewProps): React.ReactElement {
   const {
     sessionId,
@@ -709,8 +743,105 @@ export function ChatConversationView(props: ChatConversationViewProps): React.Re
   });
 
   const messageLayout = useDisplayPreferencesStore((s) => s.messageLayout);
+  // 「可读宽度上限」（设置 → 显示 → 消息布局 → 可读宽度）。
+  // 语义是**上限**而不是固定宽度：容器比它窄时内容列跟随容器，比它宽时居中留白，
+  // 因此 `auto` 与「手动」不互斥——默认 `auto` 下渲染结果与改动前逐字一致。
+  const chatColumnWidth = useDisplayPreferencesStore((s) => s.chatColumnWidth);
+  const setChatColumnWidth = useDisplayPreferencesStore((s) => s.setChatColumnWidth);
   // 吸顶提问条的用户开关（设置 → 显示 → 消息展示）。缺省开启。
   const showPinnedQuestion = useDisplayPreferencesStore((s) => s.showPinnedQuestion);
+
+  // 宽度相关输入一旦变化，虚拟列表的离屏块高度缓存就整体过期——块高签名**不含宽度**
+  // （见 `chat-message-group-list.tsx` 的 `getGroupLayoutSignature`），离屏块没有 DOM
+  // 节点、ResizeObserver 看不到，只能由宿主显式告知。
+  //
+  // 用字符串 key 而不是直接监听宽度值：只有真正影响宽度的输入才该触发全表重算，
+  // 时间戳显隐之类的无关偏好变化不该顺带清一遍布局。
+  const contentWidthKey = [
+    chatColumnWidth.mode,
+    chatColumnWidth.px,
+    messageLayout,
+    contentMaxWidth ?? 'auto',
+    compact === true ? 'compact' : 'full',
+  ].join('|');
+  const [layoutEpoch, setLayoutEpoch] = useState(0);
+  const previousWidthKeyRef = useRef(contentWidthKey);
+  useEffect(() => {
+    if (previousWidthKeyRef.current === contentWidthKey) return;
+    previousWidthKeyRef.current = contentWidthKey;
+    setLayoutEpoch((value) => value + 1);
+  }, [contentWidthKey]);
+
+  /**
+   * 宽度变化时的滚动锚点。
+   *
+   * 宽度一变，整条时间线的高度就变了（换行重排），而 `overflowAnchor: 'none'`
+   * 明确关掉了浏览器的滚动锚定——于是「用户正在读的那一行」会随内容上移或下移，
+   * `scrollTop` 却纹丝不动。`useScrollManager` 只在「已贴底」时补位，翻历史的
+   * 场景它按设计让位，不会补偿。
+   *
+   * 复用 prepend-load 的同一套锚点：`anchorBaselineRef` 保存的是**上一次**宽度下
+   * 捕获的几何（视口顶部那条消息 + 它的绝对偏移），本次变化后按它落位。
+   * 用 `useLayoutEffect` 而不是 `useEffect`：要在浏览器绘制前把位置摆好，
+   * 否则用户会先看到一帧错位再跳回来。
+   */
+  const anchorBaselineRef = useRef<{
+    snapshot: ScrollAnchorSnapshot;
+    messageId: string | null;
+  } | null>(null);
+  const cancelAnchorRestoreRef = useRef<(() => void) | null>(null);
+
+  useLayoutEffect(() => {
+    const region = scrollRegionRef.current;
+    if (!region) return;
+
+    const baseline = anchorBaselineRef.current;
+
+    // 贴底判据必须用**变化前**的几何：本 effect 运行时 DOM 已是新宽度，
+    // `region.scrollHeight` 已经变了。若用新几何判断「是否贴底」，贴底用户在内容
+    // 变矮后会被算成「离底部很远」→ 又走锚点恢复 → 正是这条要避免的。
+    const wasAtBottom =
+      baseline !== null &&
+      baseline.snapshot.scrollHeight - baseline.snapshot.scrollTop - region.clientHeight <= 4;
+
+    if (baseline !== null && !wasAtBottom && baseline.messageId !== null) {
+      const resolveAnchor = (): Element | null => {
+        const targetId = baseline.messageId;
+        for (const element of region.querySelectorAll('[data-message-id]')) {
+          if (element.getAttribute('data-message-id') === targetId) return element;
+        }
+        return null;
+      };
+
+      // 锚点不在当前挂载窗口（会话已切换 / 该消息被分页裁掉）时**不做任何事**：
+      // 此时交给 `restoreScrollAnchor` 的「距底部距离不变」回退会把视口推到
+      // 一个毫无关系的位，而那些场景自有其他机制（会话切换恢复 / 分页扩窗）负责。
+      if (resolveAnchor() !== null) {
+        cancelAnchorRestoreRef.current?.();
+        cancelAnchorRestoreRef.current = restoreScrollAnchor(
+          region,
+          baseline.snapshot,
+          resolveAnchor,
+        );
+      }
+    }
+
+    // 记录「本帧宽度下」的基线，供下一次变化使用。
+    const topAnchor = resolveVisibleMessageAnchor(region);
+    anchorBaselineRef.current = {
+      snapshot: captureScrollAnchor(region, topAnchor),
+      messageId: topAnchor?.getAttribute('data-message-id') ?? null,
+    };
+  }, [contentWidthKey, scrollRegionRef]);
+
+  // 卸载时清掉悬挂的双层 rAF（否则它会在已卸载的节点上写 scrollTop）。
+  useEffect(
+    () => () => {
+      cancelAnchorRestoreRef.current?.();
+      cancelAnchorRestoreRef.current = null;
+    },
+    [],
+  );
 
   // 「骨架 → 真实内容」的交接淡入：只在骨架真实出现过的那次切换上播一次
   // （下降沿）；缓存命中的瞬时渲染不播——那是本页面的快速路径，不该被
@@ -822,14 +953,27 @@ export function ChatConversationView(props: ChatConversationViewProps): React.Re
     minHeight: 0,
     scrollPaddingBottom: CHAT_SCROLL_BOTTOM_SPACER_HEIGHT,
   };
-  // 内容列宽度 = 容器占比 + 420px 下限(见 resolveResponsiveContentMaxWidth),不设上限。
-  // fluid(停靠分栏)与 compact(team 嵌入)铺满容器;其余按占比居中(行长可控)。
-  const effectiveContentMaxWidth: CSSProperties['maxWidth'] =
-    contentMaxWidth === 'fluid' || (contentMaxWidth === undefined && compact === true)
-      ? '100%'
-      : resolveResponsiveContentMaxWidth(
-          messageLayout === 'split' ? SPLIT_CONTENT_MAX_WIDTH_RATIO_PERCENT : undefined,
-        );
+  // 内容列宽度 = 用户设定的「可读宽度上限」× 布局模式（见 resolveContentMaxWidth）。
+  // - `auto`：沿用容器占比 + 420px 下限（72% / split 96%），即改动前的行为；
+  // - `fixed`：用用户设定的 px 作为 cap，并保留 420px 下限与 `min(100%, …)` 防溢出。
+  //
+  // **「铺满容器」的判据必须与手柄可见性共用同一个**（`isContentWidthFluid`）：
+  // 只要铺满，就没有「右边缘」可拖，也就不能把用户上限套上去。两边判据一旦分叉，
+  // 就会出现「手柄能拖、但 React 侧恒为 100%」——命令式写入的 `max-width` 再也
+  // 不会被 React 纠正（字符串没变，`setValueForStyles` 会跳过）。
+  //
+  // `compact` 不是「嵌入窄面板」而是 fusion 外壳的紧凑间距（padding / gap），因此
+  // 它**不**单独触发铺满；`contentMaxWidth === undefined && compact` 分支只是给
+  // 「未接布局状态的调用方」的防御性兼容（chat 链路恒传 `contentMaxWidth`）。
+  const isContentWidthFluid =
+    contentMaxWidth === 'fluid' || (contentMaxWidth === undefined && compact === true);
+
+  const effectiveContentMaxWidth: CSSProperties['maxWidth'] = isContentWidthFluid
+    ? '100%'
+    : resolveContentMaxWidth(
+        chatColumnWidth,
+        messageLayout === 'split' ? SPLIT_CONTENT_MAX_WIDTH_RATIO_PERCENT : undefined,
+      );
 
   const shouldCenterContent = centerContent ?? !compact;
   const scrollRegionClassName = showWelcome
@@ -861,6 +1005,131 @@ export function ChatConversationView(props: ChatConversationViewProps): React.Re
     // 观测路径。
     flexShrink: 0,
   };
+
+  // ── 列宽拖拽手柄 ─────────────────────────────────────────────
+  //
+  // 手柄要贴在**内容列右边缘**，而内容列是居中的、宽度是 `max(72%, 420px)` 这类
+  // 表达式——`calc()` 无法从它推导出右边缘坐标。所以这里走「测一次、写一次」：
+  // ResizeObserver 观测内容列与滚动区，把差值命令式写到手柄容器的 `right` 上。
+  //
+  // 拖拽中的宽度**不经过 React**：`onWidthChange` 直接写内容列的 `max-width`。
+  // 否则每帧一次 store 写入会连带 persist 落盘、远端 500ms 防抖反复重置，以及
+  // 整棵消息树 re-render。松手（`onWidthCommit`）才落库。
+  const columnResizeHandleRef = useRef<HTMLDivElement>(null);
+  const isColumnResizingRef = useRef(false);
+  // 手柄 `width` prop 的起始值必须是**当前实际渲染宽度**，否则 auto 模式下按下
+  // 手柄的第一帧会从记忆值（默认 900）跳一下。
+  const [renderedColumnWidth, setRenderedColumnWidth] = useState(0);
+
+  // 铺满容器时「内容列右边缘」没有意义——它等于容器右缘，拖拽只会把列压窄或
+  // 溢出。判据与 `effectiveContentMaxWidth` 共用 `isContentWidthFluid`。
+  //
+  // **不要**把 `compact` 单独排除在这里：`compact` 在 fusion（默认工作台布局，
+  // `uiState.ts` 的 `workbenchLayoutMode: 'fusion'`）下恒为 true，但 fusion 的内容
+  // 列仍是居中的（`contentMaxWidth='centered'`），右边缘明确存在。早期版本排除了
+  // compact，导致**默认布局下根本没有手柄**（三个入口只剩两个）。
+  const canResizeColumn = !isContentWidthFluid && !chatSearch.isOpen;
+
+  const clampColumnWidth = useCallback(
+    (px: number) =>
+      Math.min(CHAT_COLUMN_WIDTH_MAX_PX, Math.max(CHAT_COLUMN_WIDTH_MIN_PX, Math.round(px))),
+    [],
+  );
+
+  const handleColumnWidthChange = useCallback(
+    (px: number) => {
+      isColumnResizingRef.current = true;
+      const element = contentColumnRef.current;
+      if (!element) return;
+      // 写入走模块级收敛函数：直接在回调里写 `el.style.*` 会被 React Compiler
+      // 判成「Updating a value used previously in JSX」，让本组件退出优化。
+      setElementMaxWidth(element, resolveFixedContentMaxWidth(clampColumnWidth(px)));
+    },
+    [clampColumnWidth, contentColumnRef],
+  );
+
+  const handleColumnWidthCommit = useCallback(
+    (px: number, reason: ResizeHandleCommitReason) => {
+      isColumnResizingRef.current = false;
+      const next = clampColumnWidth(px);
+
+      // 双击 / Enter 是「恢复默认」，而本功能的默认是**自适应**（72% / 96%），
+      // 不是一个恰好等于 900 的固定 px。
+      if (reason === 'reset') {
+        // `onWidthChange` 已经把 DOM 命令式写成了「固定 px」。这里若只改 store 的
+        // `mode`，React 算出的 `maxWidth` 字符串与上一次渲染完全相同（都是
+        // `max(72%, 420px)`），`setValueForStyles` 逐键 diff 会直接跳过 → DOM 永久
+        // 停在拖拽时的 px 上，而设置里写着「自适应」。必须显式写回。
+        const element = contentColumnRef.current;
+        if (element) {
+          setElementMaxWidth(
+            element,
+            resolveContentMaxWidth(
+              { mode: 'auto', px: next },
+              messageLayout === 'split' ? SPLIT_CONTENT_MAX_WIDTH_RATIO_PERCENT : undefined,
+            ),
+          );
+        }
+        // 记忆值保持不变：复位是「回到自适应」，不该顺手把用户调过的 px 冲成
+        // 手柄的 `bounds.default`（900）。
+        setChatColumnWidth({ mode: 'auto', px: chatColumnWidth.px });
+        return;
+      }
+
+      // 记**实测**宽度而不是请求值：cap 可能大于容器（手柄就在容器右缘，很容易
+      // 拖过头），此时实际列宽没变。若把 cap 写进 `renderedColumnWidth`，下一次
+      // 按下手柄的起始值就比真实宽度大一截，拖拽会先「空走一段」——死区。
+      const element = contentColumnRef.current;
+      if (element) {
+        const measured = Math.round(element.getBoundingClientRect().width);
+        if (measured > 0) setRenderedColumnWidth(measured);
+      }
+      setChatColumnWidth({ mode: 'fixed', px: next });
+    },
+    [chatColumnWidth.px, clampColumnWidth, contentColumnRef, messageLayout, setChatColumnWidth],
+  );
+
+  /**
+   * `canResizeColumn` 翻假时手柄会被卸载：`pointerup` 不会再来，拖拽态必须手动
+   * 复位——否则 `isColumnResizingRef` 恒 true（`renderedColumnWidth` 从此不再同步），
+   * 且 DOM 上的临时 `max-width` 也没人交还给 React。
+   */
+  useEffect(() => {
+    if (canResizeColumn) return;
+    isColumnResizingRef.current = false;
+    setRenderedColumnWidth(0);
+  }, [canResizeColumn]);
+
+  useLayoutEffect(() => {
+    if (!canResizeColumn) return;
+    const contentColumn = contentColumnRef.current;
+    const scrollRegion = scrollRegionRef.current;
+    const handleHost = columnResizeHandleRef.current;
+    if (!contentColumn || !scrollRegion || !handleHost) return;
+
+    const sync = () => {
+      const columnRect = contentColumn.getBoundingClientRect();
+      const regionRect = scrollRegion.getBoundingClientRect();
+      if (columnRect.width <= 0 || regionRect.width <= 0) return;
+      // 滚动区右边框 → 内容列右边框的距离（含右 padding 与居中留白）。
+      setElementRightOffset(
+        handleHost,
+        Math.max(0, Math.round(regionRect.right - columnRect.right)),
+      );
+      // 拖拽中不同步：`onWidthChange` 已在写 DOM，再 setState 会把每帧变成一次
+      // 重渲染，正是这套设计要避免的。
+      if (!isColumnResizingRef.current) {
+        setRenderedColumnWidth(Math.round(columnRect.width));
+      }
+    };
+
+    sync();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(sync);
+    observer.observe(contentColumn);
+    observer.observe(scrollRegion);
+    return () => observer.disconnect();
+  }, [canResizeColumn, contentColumnRef, scrollRegionRef]);
 
   // 待办 controller 与浮层都由 ChatTopBar 一侧挂载（顶部右侧 popover）；本组件不再
   // 渲染浮层。chat-todo-composer-anchor 已移除。
@@ -968,6 +1237,7 @@ export function ChatConversationView(props: ChatConversationViewProps): React.Re
               ref={contentColumnRef}
               data-testid="chat-content-column"
               data-message-layout={messageLayout}
+              data-content-width-mode={chatColumnWidth.mode}
               className={handoffFadeActive ? 'omo-content-handoff-in' : undefined}
               style={contentColumnStyle}
             >
@@ -1020,6 +1290,7 @@ export function ChatConversationView(props: ChatConversationViewProps): React.Re
                     currentUserDisplayName={currentUserDisplayName}
                     currentUserEmail={currentUserEmail}
                     groups={groupsWithHistoryEdit}
+                    layoutEpoch={layoutEpoch}
                     pendingPermissions={pendingPermissions}
                     providerCatalog={providerCatalog}
                     resolveInlinePermissionActions={resolveInlinePermissionActions}
@@ -1041,6 +1312,35 @@ export function ChatConversationView(props: ChatConversationViewProps): React.Re
               )}
             </div>
           </div>
+
+          {canResizeColumn ? (
+            <div
+              ref={columnResizeHandleRef}
+              data-testid="chat-column-resize-handle"
+              style={{
+                position: 'absolute',
+                top: 0,
+                bottom: 0,
+                width: 8,
+                // 首帧同步前先藏起来，避免在错误位置闪一下。
+                visibility: renderedColumnWidth > 0 ? 'visible' : 'hidden',
+              }}
+            >
+              <ResizeHandle
+                ariaLabel="消息列宽度"
+                bounds={{
+                  min: CHAT_COLUMN_WIDTH_MIN_PX,
+                  max: CHAT_COLUMN_WIDTH_MAX_PX,
+                  default: DEFAULT_CHAT_COLUMN_WIDTH.px,
+                }}
+                clamp={clampColumnWidth}
+                onWidthChange={handleColumnWidthChange}
+                onWidthCommit={handleColumnWidthCommit}
+                placement="inside"
+                width={renderedColumnWidth}
+              />
+            </div>
+          ) : null}
 
           {showScrollToBottom && (
             <ChatScrollBottomButton

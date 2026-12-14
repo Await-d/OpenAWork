@@ -139,7 +139,19 @@ export function isCompactionMessage(message: Pick<ChatMessage, 'content' | 'role
   return readCompactionTranscriptState(message) !== null;
 }
 
-function resolveCompactionTranscriptIdentity(message: ChatMessage): string | null {
+/**
+ * 压缩事件的**跨来源身份**（`compaction:<runId>`）。
+ *
+ * 同一次压缩在两侧的 id 不同源：本地流式插入的那条 id 是
+ * `assistant_event:compaction:<runId>`（前端自己铸的），服务端持久化的是 `msg_xxx`
+ * 加 `clientRequestId: assistant_event:compaction:<runId>`。因此任何**按 id** 认亲的
+ * 逻辑都认不出它们是同一条 —— `snapshot-reconciliation` 的快照对账就是一例（会把
+ * 服务端那份当成「全新消息」插到转录最前，压缩提示因此跑到会话最顶部）。
+ *
+ * 返回 null 表示这条消息不是压缩事件，或它是上游持久化 marker（marker 是模型侧
+ * 边界，客户端不渲染，也不参与对账）。
+ */
+export function resolveCompactionTranscriptIdentity(message: ChatMessage): string | null {
   const state = readCompactionTranscriptState(message);
   if (!state || state.source === 'marker') {
     return null;

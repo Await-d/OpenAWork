@@ -1,4 +1,4 @@
-import { formatCanonicalRole } from '@openAwork/shared';
+import { dedupeCapabilitiesByLabel, formatCanonicalRole } from '@openAwork/shared';
 import type { CommandDescriptor } from '@openAwork/shared';
 import type {
   ComposerAgentTool,
@@ -74,5 +74,15 @@ export function buildComposerSlashItems(params: BuildComposerSlashItemsParams): 
     onSelect: async () => undefined,
   }));
 
-  return [...commandItems, ...skillItems, ...toolItems, ...agentItems, ...mcpItems];
+  // 兜底去重：网关侧已按同一判定标准折叠过能力目录，但这里还会再拼上客户端
+  // 快捷命令（/dispatch 等），并且不同 kind 之间仍可能撞名。用同一份 shared
+  // 实现收口（分组键 = kind + 归一化 label），保证「界面展示」这一环不再出现
+  // 同名双行。全组同优先级 → 保留先出现者，即命令 → 技能 → 工具 → Agent → MCP。
+  return dedupeCapabilitiesByLabel([
+    ...commandItems,
+    ...skillItems,
+    ...toolItems,
+    ...agentItems,
+    ...mcpItems,
+  ]);
 }

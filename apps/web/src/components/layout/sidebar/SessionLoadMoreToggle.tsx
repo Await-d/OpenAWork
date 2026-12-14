@@ -11,23 +11,40 @@
  * 渲染顺序固定：**先放本地窗口外的，本地放完才提示去服务端拉**。两者同时出现会让
  * 用户分不清「点了会发生什么」，而且先拉服务端会白白多一次网络往返。
  *
- * 服务端还有没有更多由 `useSessions().hasMoreSessions` 决定（`nextCursor !== null`）；
- * 续页返回空数组时它会自动变 false，因此这个按钮不会永远停在「点不出结果」的状态。
+ * 服务端还有没有更多由调用方决定（本组件只管渲染与禁用）：
+ * - 侧栏 / 管理页的分组按钮用 `useSessions().hasMoreSessionsFor(scope)`——**按工作区分组**，
+ *   未探测过 → true（给出口），该组探测到底 / 该组没有工作区 → false；
+ * - 手机端会话面板底部那个整列表按钮用 `hasMoreSessions`（列表级 `nextCursor !== null`）。
+ *
+ * 两条路径在续页返回空页时都会把**对应作用域**的游标置空，因此按钮不会永远停在
+ * 「点不出结果」的状态。
  */
 
 export interface SessionLoadMoreToggleProps {
-  /** 是否正在拉取下一页（禁用按钮并给出「加载中」反馈）。 */
+  /** 是否正在拉取**这个作用域**的下一页（禁用按钮并给出「加载中」反馈）。 */
   isLoading: boolean;
+  /**
+   * 额外禁用（不显示加载态）。
+   *
+   * 分组级续页是**串行**的（一次只允许一页在飞）：别的分组正在拉时，本组按钮必须点不动，
+   * 但文案不能跟着变成「正在加载更早的会话…」——那是别的分组在加载。
+   */
+  disabled?: boolean;
   onLoadMore: () => void;
 }
 
-export function SessionLoadMoreToggle({ isLoading, onLoadMore }: SessionLoadMoreToggleProps) {
+export function SessionLoadMoreToggle({
+  isLoading,
+  disabled = false,
+  onLoadMore,
+}: SessionLoadMoreToggleProps) {
+  const isDisabled = isLoading || disabled;
   return (
     <button
       type="button"
       className="sidebar-older-toggle"
       onClick={onLoadMore}
-      disabled={isLoading}
+      disabled={isDisabled}
       title={isLoading ? '正在加载更早的会话…' : '从服务端加载更早的会话'}
       aria-label={isLoading ? '正在加载更早的会话' : '从服务端加载更早的会话'}
       aria-busy={isLoading}
@@ -41,8 +58,8 @@ export function SessionLoadMoreToggle({ isLoading, onLoadMore }: SessionLoadMore
         borderRadius: 6,
         fontSize: 11,
         textAlign: 'left',
-        cursor: isLoading ? 'progress' : 'pointer',
-        opacity: isLoading ? 0.72 : 1,
+        cursor: isDisabled ? (isLoading ? 'progress' : 'not-allowed') : 'pointer',
+        opacity: isDisabled ? 0.72 : 1,
       }}
     >
       <svg

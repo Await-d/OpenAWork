@@ -6,7 +6,24 @@
  */
 
 export type ThemeStyle =
-  'nebula' | 'aurora' | 'linear' | 'forest' | 'sakura' | 'carbon' | 'sunset' | 'ocean';
+  | 'nebula'
+  | 'aurora'
+  | 'linear'
+  | 'forest'
+  | 'sakura'
+  | 'carbon'
+  | 'sunset'
+  | 'ocean'
+  | 'spring'
+  | 'summer'
+  | 'autumn'
+  | 'winter'
+  | 'new-year'
+  | 'spring-festival'
+  | 'valentine'
+  | 'mid-autumn'
+  | 'halloween'
+  | 'christmas';
 
 export type ThemeMode = 'system' | 'light' | 'dark';
 
@@ -24,6 +41,16 @@ const VALID_STYLES: ThemeStyle[] = [
   'carbon',
   'sunset',
   'ocean',
+  'spring',
+  'summer',
+  'autumn',
+  'winter',
+  'new-year',
+  'spring-festival',
+  'valentine',
+  'mid-autumn',
+  'halloween',
+  'christmas',
 ];
 
 const VALID_MODES: ThemeMode[] = ['system', 'light', 'dark'];

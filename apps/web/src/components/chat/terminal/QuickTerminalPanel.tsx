@@ -42,7 +42,10 @@ import {
   type SessionTerminalView,
   type ShellProfileOption,
 } from '../../conversation-runtime/terminals/terminals-api.js';
-import { isUserTerminal } from '../../conversation-runtime/terminals/terminal-ownership.js';
+import {
+  compareTerminalDisplayPriority,
+  isTerminalProducing,
+} from '../../conversation-runtime/terminals/terminal-ownership.js';
 import {
   insertTerminalIntoPane,
   moveTerminal as applyMoveTerminal,
@@ -154,6 +157,17 @@ const NARROW_VIEWPORT_QUERY = MEDIA.mobile;
 
 /** 「分屏已达上限」提示的停留时长：够看清，又不长期占位。 */
 const SPLIT_HINT_DURATION_MS = 2_400;
+
+/**
+ * 终端 tab 条同时保留的终端上限（软上限，与顶栏会话标签同一套机制）。
+ *
+ * 为什么比标签的 12 宽：agent 一次对话可能同时挂十几个 bash / 后台任务终端，12 会把
+ * 正常作业提前压掉；16 仍能靠 overflow 收纳菜单覆盖窄屏下的可见性。
+ *
+ * 淘汰**只在数量增长时**发生（见 autoEvict effect），所以「刷新后打开一个早就有 30
+ * 个终端的会话」不会被一次性大批关掉；用户 / agent 继续新建时才逐步收敛。
+ */
+export const TERMINAL_MAX_VISIBLE_TABS = 16;
 
 /**
  * 窄视口（<768px）检测：面板内**唯一的** matchMedia 订阅 —— 拆分方向默认值
@@ -309,20 +323,10 @@ export function QuickTerminalPanel(props: QuickTerminalPanelProps) {
             ACTIVE_STATUSES.has(t.status) ||
             (t.kind === 'foreground' && RETAINED_CLOSED_STATUSES.has(t.status)),
         )
-        // 固定项置顶 → 用户终端在前 → 组内按创建时间正序（旧 → 新，新 tab 加在右侧）。
-        //
-        // **固定必须排在最前一层**：服务端列表已按 `pinned_at_ms DESC` 排序，但这份
-        // sort 会把它抹平（用户终端优先那一档会把「固定但是 agent 终端」推到后面）。
-        // 而且排序只在本页有效——列表接口有取数上限，能排到这里的都是已加载的行。
-        .sort((a, b) => {
-          const aPinned = a.pinned === true ? 1 : 0;
-          const bPinned = b.pinned === true ? 1 : 0;
-          if (aPinned !== bPinned) return bPinned - aPinned;
-          const aUser = isUserTerminal(a) ? 1 : 0;
-          const bUser = isUserTerminal(b) ? 1 : 0;
-          if (aUser !== bUser) return bUser - aUser;
-          return a.startedAtMs - b.startedAtMs;
-        }),
+        // 固定 → 用户终端 → 正在产出 → 创建时间正序（旧 → 新，新 tab 加在右侧）。
+        // 判据的唯一来源是 `compareTerminalDisplayPriority`（三档为什么这样排、与列表
+        // 视图的差异都写在它的注释里）—— 这里不要再写第二份排序。
+        .sort(compareTerminalDisplayPriority),
     [terminals],
   );
   /**
@@ -810,6 +814,84 @@ export function QuickTerminalPanel(props: QuickTerminalPanelProps) {
     }
     onReload();
   };
+
+  /**
+   * 超过上限时自动收敛（仅数量**增长**时触发）。
+   *
+   * 淘汰候选：未固定、非当前激活、**不在产出**（`running`）、按 `startedAtMs` 最旧优先。
+   * 三条保护都是必要的：固定是用户明确要求一直看得见；激活项关掉会让界面直接跳走；
+   * 正在跑的终端关掉等于中断 agent 的作业。若候选不足（全被保护）则允许暂时超出。
+   *
+   * 为什么只在一份 effect 里串行关：`closeSingleTerminal` 每次都会 `onReload()`，并发关
+   * 多个会让多份 reload 互相覆盖错误条；依次等待也让失败项停在原处（下一轮再评判）。
+   */
+  /**
+   * 超限收敛的执行体：逐个请求关闭，成功后**一次性**把树里的条目摘掉。
+   *
+   * 为什么不能循环调 `closeSingleTerminal`：它每次都用**同一份**闭包 `layout` 做
+   * `applyRemoveTerminal` 再 `commitLayout`，第二次提交会把第一次移除的节点又写回树里
+   * （树是纯函数产出，但 commit 的是全量快照）。这里先收齐成功项，再算一次终态。
+   */
+  const evictTerminals = async (terminalIds: readonly string[]): Promise<void> => {
+    if (!sessionId || !token) return;
+    const closedIds: string[] = [];
+    for (const terminalId of terminalIds) {
+      try {
+        await closeOrDiscardTerminal(terminalId);
+        closedIds.push(terminalId);
+      } catch (error) {
+        setCreateError(error instanceof Error ? error.message : String(error));
+      }
+    }
+    if (closedIds.length === 0) return;
+    let next: TerminalLayout = layout;
+    for (const terminalId of closedIds) next = applyRemoveTerminal(next, terminalId);
+    if (next !== layout) commitLayout(next);
+    onReload();
+  };
+
+  const lastVisibleCountRef = useRef<number | null>(null);
+  const autoEvictingRef = useRef(false);
+
+  useEffect(() => {
+    const previousCount = lastVisibleCountRef.current;
+    lastVisibleCountRef.current = visibleTerminals.length;
+
+    // 首次挂载只记录基线：刷新后打开一个「早就有 30 个终端」的会话时不能批量关掉，
+    // 只有用户 / agent 继续新建（数量相对基线增长）才收敛。
+    if (previousCount === null) return;
+
+    if (visibleTerminals.length <= TERMINAL_MAX_VISIBLE_TABS) return;
+    if (visibleTerminals.length <= previousCount) return;
+    if (autoEvictingRef.current) return;
+
+    const overflow = visibleTerminals.length - TERMINAL_MAX_VISIBLE_TABS;
+    const victims = visibleTerminals
+      .filter(
+        (terminal) =>
+          terminal.pinned !== true &&
+          terminal.terminalId !== implicitActiveId &&
+          !isTerminalProducing(terminal),
+      )
+      .sort((left, right) => left.startedAtMs - right.startedAtMs)
+      .slice(0, overflow);
+    if (victims.length === 0) return;
+
+    const first = victims[0];
+    if (first === undefined) return;
+    const firstLabel =
+      first.name?.trim() || first.command.trim().slice(0, 24) || `终端 ${first.terminalId}`;
+    setHint(
+      victims.length === 1
+        ? `终端超过 ${TERMINAL_MAX_VISIBLE_TABS} 个，已关闭最久未活跃的「${firstLabel}」`
+        : `终端超过 ${TERMINAL_MAX_VISIBLE_TABS} 个，已关闭 ${victims.length} 个最久未活跃的终端`,
+    );
+
+    autoEvictingRef.current = true;
+    void evictTerminals(victims.map((victim) => victim.terminalId)).finally(() => {
+      autoEvictingRef.current = false;
+    });
+  }, [visibleTerminals, implicitActiveId]);
 
   const renameTerminalById = (terminalId: string, name: string | null): void => {
     if (!onRenameTerminal) return;

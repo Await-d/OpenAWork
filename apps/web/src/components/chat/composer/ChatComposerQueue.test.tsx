@@ -93,6 +93,65 @@ it('会话等待审批 / 回答时按钮仍在，但点击不触发回调且 ari
   expect(steer).not.toHaveBeenCalled();
 });
 
+it('上移 / 下移在队首队尾外可用，点击回调携带条目 id 与方向', () => {
+  const move = vi.fn();
+  const view = render(
+    <ChatComposerQueue
+      queuedMessages={[
+        { id: 'a', label: '第一条' },
+        { id: 'b', label: '第二条' },
+      ]}
+      onMoveQueuedMessage={move}
+      onRemoveQueuedMessage={() => undefined}
+    />,
+  );
+
+  const ups = view.getAllByLabelText('上移一位');
+  const downs = view.getAllByLabelText('下移一位');
+  expect(ups).toHaveLength(2);
+  expect(downs).toHaveLength(2);
+
+  // 队首不可上移、队尾不可下移：按钮仍在（保留 hover 提示），但 aria-disabled 且吞点击。
+  expect(ups[0]?.getAttribute('aria-disabled')).toBe('true');
+  expect((ups[0] as HTMLButtonElement).disabled).toBe(false);
+  fireEvent.click(ups[0] as HTMLElement);
+  expect(downs[1]?.getAttribute('aria-disabled')).toBe('true');
+  fireEvent.click(downs[1] as HTMLElement);
+  expect(move).not.toHaveBeenCalled();
+
+  fireEvent.click(ups[1] as HTMLElement);
+  expect(move).toHaveBeenCalledWith('b', 'up');
+  fireEvent.click(downs[0] as HTMLElement);
+  expect(move).toHaveBeenCalledWith('a', 'down');
+});
+
+it('单条队列不渲染移位操作（无「一位」可移）', () => {
+  const view = render(
+    <ChatComposerQueue
+      queuedMessages={[{ id: 'only', label: '唯一一条' }]}
+      onMoveQueuedMessage={() => undefined}
+      onRemoveQueuedMessage={() => undefined}
+    />,
+  );
+
+  expect(view.queryByLabelText('上移一位')).toBeNull();
+  expect(view.queryByLabelText('下移一位')).toBeNull();
+});
+
+it('未注入移位回调时不渲染（team 端等未接入的宿主）', () => {
+  const view = render(
+    <ChatComposerQueue
+      queuedMessages={[
+        { id: 'a', label: '第一条' },
+        { id: 'b', label: '第二条' },
+      ]}
+      onRemoveQueuedMessage={() => undefined}
+    />,
+  );
+
+  expect(view.queryByLabelText('上移一位')).toBeNull();
+});
+
 it('未注入立刻发送回调时不渲染该操作（team 端等纯排队宿主）', () => {
   const view = render(
     <ChatComposerQueue

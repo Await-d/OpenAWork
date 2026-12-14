@@ -135,7 +135,9 @@ describe('FusionMobileBottomPanel', () => {
     expect(screen.getByTestId('browser-tab-stub')).not.toBeNull();
   });
 
-  it('桌面专属 tab（代码/预览）落到移动端时收敛为审查，移动端 tab 清单不变', () => {
+  it('桌面专属 tab 落到移动端时收敛到对应承载，移动端 tab 清单不变', () => {
+    // `code` → 文件：代码面板在移动端由文件 tab 承接，不是审查。
+    // 少了这条映射，命令面板里「打开代码」在手机上会弹出一堆 diff（点了没反应）。
     render(<FusionMobileBottomPanel {...createMobileProps()} activeTab="code" isOpen />);
 
     expect(screen.getAllByRole('tab').map((tab) => tab.textContent)).toEqual([
@@ -144,6 +146,18 @@ describe('FusionMobileBottomPanel', () => {
       '审查',
       '会话概览',
     ]);
+    expect(screen.getByTestId('files-tab-stub')).not.toBeNull();
+    expect(screen.getByRole('tab', { name: '文件' }).getAttribute('aria-selected')).toBe('true');
+    cleanup();
+
+    // `preview` → 浏览器：预览由浏览器 tab 承接。
+    render(<FusionMobileBottomPanel {...createMobileProps()} activeTab="preview" isOpen />);
+    expect(screen.getByTestId('browser-tab-stub')).not.toBeNull();
+    expect(screen.getByRole('tab', { name: '浏览器' }).getAttribute('aria-selected')).toBe('true');
+    cleanup();
+
+    // 其余桌面专属 tab（`agent` / `background` / `source`）没有移动端承载，仍落到审查。
+    render(<FusionMobileBottomPanel {...createMobileProps()} activeTab="agent" isOpen />);
     expect(screen.getByTestId('review-tab-stub')).not.toBeNull();
     expect(screen.getByRole('tab', { name: '审查' }).getAttribute('aria-selected')).toBe('true');
   });

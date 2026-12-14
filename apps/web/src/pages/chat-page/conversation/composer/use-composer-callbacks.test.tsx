@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type {
   ComposerMenuState,
   MentionItem,
+  SlashCommandItem,
 } from '../../../../components/conversation-runtime/messages/support.js';
 import { detectComposerTrigger } from '../../../../components/conversation-runtime/messages/support.js';
 import { useComposerCallbacks } from './use-composer-callbacks.js';
@@ -147,6 +148,35 @@ describe('useComposerCallbacks', () => {
     expect(setComposerMenu).toHaveBeenCalledWith(null);
   });
 
+  it('菜单 label 省略前导斜杠时（/compact 展示为 compact），输入 /compact 按 Enter 仍然直接发送', () => {
+    const { sendMessage, textarea } = renderHarness('/compact', {
+      composerMenu: {
+        type: 'slash',
+        query: 'compact',
+        start: 0,
+        end: 8,
+        selectedIndex: 0,
+      },
+      slashCommandItems: [
+        {
+          id: 'slash-compact',
+          kind: 'slash',
+          source: 'command',
+          type: 'insert',
+          label: 'compact',
+          description: '压缩当前会话上下文',
+          badgeLabel: '命令',
+          insertText: '/compact ',
+          onSelect: async () => undefined,
+        },
+      ],
+    });
+
+    fireEvent.keyDown(textarea, { key: 'Enter' });
+
+    expect(sendMessage).toHaveBeenCalledTimes(1);
+  });
+
   it('单行输入按 ArrowUp 会进入历史浏览', () => {
     const { navigateInputHistory, textarea } = renderHarness('继续跟进这个问题');
 
@@ -207,9 +237,11 @@ describe('useComposerCallbacks @ 提及选择', () => {
   function renderSelectionHarness(options: {
     initialInput: string;
     initialMenu: NonNullable<ComposerMenuState>;
-    item: MentionItem;
+    item: MentionItem | SlashCommandItem;
+    sendMessage?: (text?: string) => Promise<boolean>;
   }) {
-    let applySelection: ((item: MentionItem) => Promise<void>) | null = null;
+    let applySelection: ((item: MentionItem | SlashCommandItem) => Promise<void>) | null = null;
+    const sendMessage = options.sendMessage ?? (async () => true);
     let latestMenu: ComposerMenuState = options.initialMenu;
 
     function Harness() {
@@ -226,15 +258,15 @@ describe('useComposerCallbacks @ 提及选择', () => {
         input: value,
         setInput: setValue,
         textareaRef,
-        slashCommandItems: [],
-        mentionItems: [options.item],
+        slashCommandItems: options.item.kind === 'slash' ? [options.item] : [],
+        mentionItems: options.item.kind === 'mention' ? [options.item] : [],
         stopCapability: 'none',
         streaming: false,
         canStopCurrentSessionStream: false,
         remoteSessionBusyState: null,
         stopActiveMessage: () => undefined,
         enqueueComposerMessage: async () => true,
-        sendMessage: async () => true,
+        sendMessage,
         appendFiles: () => undefined,
         navigateInputHistory: () => false,
         isBrowsingInputHistory: false,
@@ -255,6 +287,7 @@ describe('useComposerCallbacks @ 提及选择', () => {
     return {
       getInput: () => view.getByTestId('composer-input').textContent ?? '',
       getMenu: () => latestMenu,
+      sendMessage,
       applySelection: async () => {
         const selection = applySelection;
         if (!selection) {
@@ -302,5 +335,56 @@ describe('useComposerCallbacks @ 提及选择', () => {
 
     expect(harness.getInput()).toBe('@src/a.ts ');
     expect(harness.getMenu()).toBeNull();
+  });
+
+  it('选中服务端斜杠命令会直接发送，而不是停在补全态', async () => {
+    const sendMessage = vi.fn(async () => true);
+    const harness = renderSelectionHarness({
+      initialInput: '/comp',
+      initialMenu: { type: 'slash', query: 'comp', start: 0, end: 5, selectedIndex: 0 },
+      sendMessage,
+      item: {
+        id: 'slash-compact',
+        kind: 'slash',
+        source: 'command',
+        type: 'insert',
+        label: 'compact',
+        description: '压缩当前会话上下文',
+        badgeLabel: '命令',
+        insertText: '/compact ',
+        sendOnSelect: true,
+        onSelect: async () => undefined,
+      },
+    });
+
+    await harness.applySelection();
+
+    expect(harness.sendMessage).toHaveBeenCalledTimes(1);
+    expect(harness.sendMessage).toHaveBeenCalledWith('/compact');
+    expect(harness.getMenu()).toBeNull();
+  });
+
+  it('技能类斜杠条目仍然只补全，不自动发送', async () => {
+    const sendMessage = vi.fn(async () => true);
+    const harness = renderSelectionHarness({
+      initialInput: '/git',
+      initialMenu: { type: 'slash', query: 'git', start: 0, end: 4, selectedIndex: 0 },
+      sendMessage,
+      item: {
+        id: 'skill:git-master',
+        kind: 'slash',
+        source: 'skill',
+        type: 'insert',
+        label: 'git-master',
+        description: 'git 工作流',
+        insertText: '使用技能「git-master」：',
+        onSelect: async () => undefined,
+      },
+    });
+
+    await harness.applySelection();
+
+    expect(harness.sendMessage).not.toHaveBeenCalled();
+    expect(harness.getInput()).toBe('使用技能「git-master」：');
   });
 });

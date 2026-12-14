@@ -15,12 +15,14 @@ import {
   extractSessionIcon,
   extractDialogueMode,
   isSourceManagedSessionMetadata,
+  type SessionDialogueMode,
 } from '../../../utils/session/session-metadata.js';
 import { toast } from '../../common/feedback/ToastNotification.js';
 import { copyTextToClipboard } from '../file-tree/file-tree-actions.js';
 import { TitlebarHomeButton } from './TitlebarHomeButton.js';
 import { TeamTitlebarSummary } from '../shared/TeamTitlebarSummary.js';
 import { TitlebarTab } from './TitlebarTab.js';
+import { TitlebarTabOverflowMenu } from './TitlebarTabOverflowMenu.js';
 import { TitlebarTabContextMenu } from './TitlebarTabContextMenu.js';
 import { TitlebarToolsMenu } from './TitlebarToolsMenu.js';
 import { isTauriRuntime } from '../../../utils/gateway/desktop-gateway.js';
@@ -31,7 +33,13 @@ import {
 import { useTitlebarKeyboardShortcuts } from './useTitlebarKeyboardShortcuts.js';
 import { useTitlebarResponsiveState } from './useTitlebarResponsiveState.js';
 import { useHorizontalWheelScroll } from '../../../hooks/use-horizontal-wheel-scroll.js';
+import { useHorizontalOverflow } from '../../../hooks/use-horizontal-overflow.js';
 import { useScrollActiveTitlebarTab } from './use-scroll-active-titlebar-tab.js';
+import { orderTitlebarTabs } from './titlebar-tab-order.js';
+import {
+  createSessionWorkspaceBindingResolver,
+  getWorkspaceGroupKey,
+} from '../../../utils/session/session-grouping.js';
 import './TitlebarTabStrip.css';
 import { loadTauriWindowOnce } from '../../../utils/lazy/lazy-assets.js';
 
@@ -69,6 +77,7 @@ export function TitlebarTabStrip({ theme, onToggleTheme }: TitlebarTabStripProps
   const addSessionTab = useUIStateStore((s) => s.addSessionTab);
   const navigateToHome = useUIStateStore((s) => s.navigateToHome);
   const updateTabTitle = useUIStateStore((s) => s.updateTabTitle);
+  const syncSessionTabTitles = useUIStateStore((s) => s.syncSessionTabTitles);
   // 订阅数组而不是 store 上的 `isPinned`：后者是固定引用的闭包，selector 结果
   // 永远不变（Zustand 按 Object.is 比较），置顶后不会重渲染——标签上的图钉要
   // 刷新页面才出现。
@@ -95,7 +104,126 @@ export function TitlebarTabStrip({ theme, onToggleTheme }: TitlebarTabStripProps
       : '',
   );
 
-  const { sessions, newSession, quickDeleteSession, isDeletingSession } = useSessions();
+  const { sessions, newSession, quickDeleteSession, isDeletingSession, isLoadingSessions } =
+    useSessions();
+  const titlebarTabSortMode = useUIStateStore((s) => s.titlebarTabSortMode);
+  const pinnedWorkspaces = useUIStateStore((s) => s.pinnedWorkspaces);
+  const setTitlebarTabSortMode = useUIStateStore((s) => s.setTitlebarTabSortMode);
+  const applyTabOrder = useUIStateStore((s) => s.applyTabOrder);
+  const togglePinnedWorkspace = useUIStateStore((s) => s.togglePinnedWorkspace);
+
+  const sessionsById = useMemo(
+    () => new Map(sessions.map((session) => [session.id, session])),
+    [sessions],
+  );
+
+  // 会话 tab 的 SSH 绑定只能从会话数据反查（SessionTab 只带 workspacePath），
+  // 因此工作区键在这里解析。解析器按 sessions 建一次索引，避免逐 tab 重建。
+  const tabWorkspaces = useMemo(() => {
+    const resolveBinding = createSessionWorkspaceBindingResolver(sessions);
+    const result = new Map<string, { key: string; label: string }>();
+    for (const tab of tabs) {
+      const binding =
+        tab.type === 'session' && tab.sessionId ? resolveBinding(tab.sessionId) : undefined;
+      const workspacePath = binding?.workspacePath ?? tab.workspacePath ?? null;
+      if (!workspacePath) {
+        continue;
+      }
+      const sshConnectionId = binding?.sshConnectionId ?? null;
+      result.set(tab.id, {
+        key: getWorkspaceGroupKey(workspacePath, sshConnectionId),
+        label: resolveWorkspaceDisplayName(workspacePath, sshConnectionId),
+      });
+    }
+    return result;
+  }, [sessions, tabs]);
+
+  // 渲染顺序：置顶工作区整组前置 + 按排序模式决定分区内顺序。
+  // 只派生渲染视图，不动 tabs 数组（拖拽下标与持久化顺序都绑定在它上面）。
+  const orderedTabs = useMemo(
+    () =>
+      orderTitlebarTabs({
+        tabs,
+        sortMode: titlebarTabSortMode,
+        pinnedWorkspaces,
+        resolveWorkspaceKey: (tab) => tabWorkspaces.get(tab.id)?.key ?? null,
+        resolveSessionUpdatedAt: (sessionId) => sessionsById.get(sessionId)?.updated_at ?? null,
+        // 运行中的会话在 recency 模式下置顶：它的 updated_at 在长回合里不推进，
+        // 只按时间排会被刚聊过的空闲会话顶到后面（详见 titlebar-tab-order 的说明）。
+        resolveSessionRunning: (sessionId) =>
+          sessionsById.get(sessionId)?.state_status === 'running',
+      }),
+    [pinnedWorkspaces, sessionsById, tabWorkspaces, tabs, titlebarTabSortMode],
+  );
+  const pinnedWorkspaceSet = useMemo(() => new Set(pinnedWorkspaces), [pinnedWorkspaces]);
+
+  /**
+   * 剔除「会话已不存在」的幽灵标签。
+   *
+   * store 里的标签是持久化的，而会话可以被多种途径删掉（会话列表删除、批量删除、
+   * 另一个标签页删除），只有**本端发起**的删除会走 `closeSessionTabs` 同步标签；
+   * 其余途径会留一条点进去 404 / 空白页的标签。渲染层按会话列表兜一层，是能覆盖
+   * 全部来源的唯一位置。
+   *
+   * 首帧（`isLoadingSessions`）**不过滤**：那时 `sessions` 还是空数组，过滤会让整排
+   * 标签先消失再出现。判据写成 `!== false` 而不是 `if (isLoadingSessions)`：取数失败 /
+   * 宿主没提供该字段时也保守地不删标签 —— 宁多一个可见标签，也不把用户的标签吞掉。
+   * 草稿标签没有 sessionId，不受影响。
+   */
+  const visibleOrderedTabs = useMemo(() => {
+    if (isLoadingSessions !== false) {
+      return orderedTabs;
+    }
+    return orderedTabs.filter(
+      (entry) =>
+        entry.tab.type !== 'session' ||
+        entry.tab.sessionId === undefined ||
+        sessionsById.has(entry.tab.sessionId),
+    );
+  }, [isLoadingSessions, orderedTabs, sessionsById]);
+
+  // 置顶会话集合：给「全部标签」菜单的图钉标记用（顶栏用的是下面的 `isPinned`）。
+  const pinnedSessionSet = useMemo(() => new Set(pinnedSessions), [pinnedSessions]);
+
+  // 渲染顺序对应的标签数组：菜单需要与顶栏完全一致的顺序（同样不含幽灵标签）。
+  const orderedTabList = useMemo(
+    () => visibleOrderedTabs.map((entry) => entry.tab),
+    [visibleOrderedTabs],
+  );
+
+  // 每个标签的会话派生视觉信息（图标 / 对话模式 / 运行态 / 置顶）一次算完。
+  // 这段之前写在渲染的 map 里，任意一次 store 变动都要为每个标签重跑一遍；
+  // 收进 useMemo 后，配合 `TitlebarTab` 的 memo 才是真的“只重渲变了的那个”。
+  const tabVisuals = useMemo(() => {
+    const result = new Map<
+      string,
+      {
+        readonly sessionIcon?: string;
+        readonly sessionDialogueMode?: SessionDialogueMode;
+        readonly sessionStateStatus?: 'idle' | 'running' | 'paused';
+        readonly lastTurnStatus?: 'completed' | 'cancelled' | 'error' | null;
+        readonly pinned: boolean;
+      }
+    >();
+    for (const { tab } of visibleOrderedTabs) {
+      const session =
+        tab.type === 'session' && tab.sessionId ? sessionsById.get(tab.sessionId) : undefined;
+      result.set(tab.id, {
+        sessionIcon: session ? extractSessionIcon(session.metadata_json) : undefined,
+        // 来源会话（渠道 / 定时任务）没有对话模式：不用假模式的字形冒充。
+        sessionDialogueMode:
+          session && !isSourceManagedSessionMetadata(session.metadata_json)
+            ? extractDialogueMode(session.metadata_json)
+            : undefined,
+        sessionStateStatus: session?.state_status,
+        // 侧栏红点的同一个来源：失败后 `state_status` 已回落到 idle，只能看这一列。
+        lastTurnStatus: session?.last_turn_status,
+        pinned: tab.type === 'session' && tab.sessionId ? isPinned(tab.sessionId) : false,
+      });
+    }
+    return result;
+  }, [isPinned, visibleOrderedTabs, sessionsById]);
+
   const [dragFromIndex, setDragFromIndex] = useState<number | null>(null);
   const [tabMenu, setTabMenu] = useState<{ tabId: string; x: number; y: number } | null>(null);
   const { stackedTeamTitlebar, compactSidebarEntry } = useTitlebarResponsiveState();
@@ -105,6 +233,21 @@ export function TitlebarTabStrip({ theme, onToggleTheme }: TitlebarTabStripProps
   // 切换会话时把激活标签滚进标签栏可视区：标签一多就只剩手动滚动，
   // 否则用户看不到「我当前在哪个会话上」。
   useScrollActiveTitlebarTab(tabListRef, activeTabId);
+
+  // 标签列表溢出（超出可视宽度）时挂「全部标签」收纳入口。
+  const tabListOverflowing = useHorizontalOverflow(tabListRef, visibleOrderedTabs.length);
+
+  // 打开上限淘汰发生在 store 里，提示只能在这里发一次：读到后立即清空，
+  // 避免组件重挂载 / 路由切换时把同一条「标签已自动关闭」重复播报。
+  const lastEvictedTab = useUIStateStore((s) => s.lastEvictedTab);
+  const clearLastEvictedTab = useUIStateStore((s) => s.clearLastEvictedTab);
+  useEffect(() => {
+    if (!lastEvictedTab) {
+      return;
+    }
+    toast(`已关闭最久未使用的标签「${lastEvictedTab.title}」`, 'info');
+    clearLastEvictedTab();
+  }, [clearLastEvictedTab, lastEvictedTab]);
 
   const currentSessionId = location.pathname.split('/chat/')[1]?.split('/')[0] ?? null;
   const isTeamRoute = location.pathname.startsWith('/team');
@@ -182,6 +325,31 @@ export function TitlebarTabStrip({ theme, onToggleTheme }: TitlebarTabStripProps
     updateTabTitle,
   ]);
 
+  /**
+   * 标签标题跟随会话数据实时对齐（**不只当前会话**）。
+   *
+   * 上面那个路由同步 effect 只处理「路由正落在这个会话上」的那一个标签：用户
+   * 发完首条消息就切走时，标题还是网关生成之前的占位名（`会话 1a2b3c4d`），
+   * 而且再也不会更新 —— 会话标题由网关异步生成，只有重新点回这个标签才会
+   * 被写一次。会话列表重命名、别的端改名同理。
+   *
+   * 这里在每次会话列表变化时把全部标签对齐一次；store 内部逐项比较，没有
+   * 实际变化时不产生新的 tabs 数组，因此 15s 兜底刷新不会引起重渲染。
+   */
+  useEffect(() => {
+    const titles = new Map<string, string>();
+    for (const session of sessions) {
+      const title = session.title?.trim();
+      if (title) {
+        titles.set(session.id, title);
+      }
+    }
+    if (titles.size === 0) {
+      return;
+    }
+    syncSessionTabTitles(titles);
+  }, [sessions, syncSessionTabTitles]);
+
   // 路由已离开被外部关闭的会话后放行，避免标记长期压制同名会话的标签重建。
   useEffect(() => {
     if (closedSessionTabIds.length === 0) {
@@ -242,14 +410,16 @@ export function TitlebarTabStrip({ theme, onToggleTheme }: TitlebarTabStripProps
 
   const handleCloseTab = useCallback(
     (tabId: string) => {
-      const closingTab = tabs.find((tab) => tab.id === tabId);
+      // 从 store 读当前标签，而不是让 `tabs` 进依赖：任意标签变动都会重造这个
+      // 回调，`TitlebarTab` 的 memo 随之全量失效（等于白做）。
+      const closingTab = useUIStateStore.getState().tabs.find((tab) => tab.id === tabId);
       if (closingTab?.type === 'session' && closingTab.sessionId === currentSessionId) {
         pendingCloseSessionIdRef.current = closingTab.sessionId;
       }
 
       navigateToTab(closeTab(tabId));
     },
-    [closeTab, currentSessionId, navigateToTab, tabs],
+    [closeTab, currentSessionId, navigateToTab],
   );
 
   const handleOpenTabMenu = useCallback((tabId: string, event: ReactMouseEvent<HTMLDivElement>) => {
@@ -306,9 +476,30 @@ export function TitlebarTabStrip({ theme, onToggleTheme }: TitlebarTabStripProps
     onNewTab: handleNewTab,
   });
 
-  const handleDragStart = useCallback((index: number) => {
-    setDragFromIndex(index);
-  }, []);
+  // 拖拽开始时需要「当前视觉顺序」，但它随 tabs 每次变动重建；放进 ref 后
+  // `handleDragStart` 的引用保持稳定，不会把整排标签的重渲全部拖下水。
+  // 拖拽是事件回调，总发生在 effect 之后，ref 一定已是最新一帧的值。
+  //
+  // 这里刻意用**未过滤**的 `orderedTabs`：`applyTabOrder` 要求 id 数量等于 store 里的
+  // 标签总数（含幽灵标签），否则会直接拒绝，导致「切到手动排序但顺序没固化」。
+  const orderedTabIdsRef = useRef<readonly string[]>([]);
+  useEffect(() => {
+    orderedTabIdsRef.current = orderedTabs.map((entry) => entry.tab.id);
+  }, [orderedTabs]);
+
+  const handleDragStart = useCallback(
+    (index: number) => {
+      // 自动排序下拖拽 = 用户要接管顺序。先把「当前视觉顺序」固化进 tabs 数组，
+      // 再切回手动模式：否则 reorderTabs 的下标仍指向数组里的旧位置，拖一下会跳两格。
+      if (titlebarTabSortMode !== 'manual') {
+        applyTabOrder(orderedTabIdsRef.current);
+        setTitlebarTabSortMode('manual');
+        toast('已切换为手动排序', 'success');
+      }
+      setDragFromIndex(index);
+    },
+    [applyTabOrder, setTitlebarTabSortMode, titlebarTabSortMode],
+  );
 
   const handleDragOver = useCallback(
     (index: number) => {
@@ -463,34 +654,26 @@ export function TitlebarTabStrip({ theme, onToggleTheme }: TitlebarTabStripProps
               aria-label="Chat 会话标签"
               className="titlebar-tab-strip__tab-list"
             >
-              {tabs.map((tab, index) => {
-                const session =
-                  tab.type === 'session' && tab.sessionId
-                    ? sessions.find((s) => s.id === tab.sessionId)
-                    : undefined;
-                const sessionIcon = session ? extractSessionIcon(session.metadata_json) : undefined;
-                // 来源会话（渠道 / 定时任务）没有对话模式：不用假模式的字形冒充。
-                const sessionDialogueMode =
-                  session && !isSourceManagedSessionMetadata(session.metadata_json)
-                    ? extractDialogueMode(session.metadata_json)
-                    : undefined;
-                const sessionPinned =
-                  tab.type === 'session' && tab.sessionId ? isPinned(tab.sessionId) : false;
+              {visibleOrderedTabs.map(({ tab, originalIndex }) => {
+                const visual = tabVisuals.get(tab.id);
 
                 return (
                   <TitlebarTab
                     key={tab.id}
                     tab={tab}
                     active={tab.id === activeTabId}
-                    index={index}
-                    sessionIcon={sessionIcon}
-                    sessionDialogueMode={sessionDialogueMode}
-                    sessionStateStatus={session?.state_status}
-                    isPinned={sessionPinned}
+                    // 拖拽下标必须用 store 数组里的原始位置：渲染顺序可能已被
+                    // 置顶分区 / 活跃排序打乱，用视觉下标会把标签搬到错误的位置。
+                    index={originalIndex}
+                    sessionIcon={visual?.sessionIcon}
+                    sessionDialogueMode={visual?.sessionDialogueMode}
+                    sessionStateStatus={visual?.sessionStateStatus}
+                    lastTurnStatus={visual?.lastTurnStatus}
+                    isPinned={visual?.pinned ?? false}
                     menuOpen={tabMenu?.tabId === tab.id}
-                    onClick={() => handleClickTab(tab.id)}
-                    onClose={() => handleCloseTab(tab.id)}
-                    onContextMenu={(event) => handleOpenTabMenu(tab.id, event)}
+                    onSelect={handleClickTab}
+                    onCloseTab={handleCloseTab}
+                    onContextMenu={handleOpenTabMenu}
                     onDragStart={handleDragStart}
                     onDragOver={handleDragOver}
                     onDrop={handleDrop}
@@ -501,12 +684,32 @@ export function TitlebarTabStrip({ theme, onToggleTheme }: TitlebarTabStripProps
           ) : (
             <TeamTitlebarSummary pathname={location.pathname} />
           )}
+          {!isTeamRoute && tabListOverflowing ? (
+            <TitlebarTabOverflowMenu
+              tabs={orderedTabList}
+              activeTabId={activeTabId}
+              pinnedSessionIds={pinnedSessionSet}
+              onSelectTab={handleClickTab}
+              onCloseTab={handleCloseTab}
+            />
+          ) : null}
+          {/* 标签区与右侧工具簇（••• / 齿轮）之间的分组线。
+              标签列表是横向滚动的裁剪容器：宽度不够时最后一个标签会被硬切在容器
+              边缘，与齿轮之间只隔一个 flex gap（8px），读起来就像「齿轮压住了标签」。
+              这条竖线给出明确边界（与左侧「首页 | 标签」的分隔线同一套语言），
+              窄屏（520px 档）由样式表里的媒体查询统一隐藏。 */}
+          {tabs.length > 0 || isTeamRoute ? (
+            <div aria-hidden="true" className="titlebar-tab-strip__divider" />
+          ) : null}
           {layoutControls}
         </>
       )}
       <TitlebarTabMenuLayer
         tabMenu={tabMenu}
         tabs={tabs}
+        tabWorkspaces={tabWorkspaces}
+        pinnedWorkspaceSet={pinnedWorkspaceSet}
+        onToggleWorkspacePin={togglePinnedWorkspace}
         isPinned={isPinned}
         isDeletingSession={isDeletingSession}
         onClose={() => setTabMenu(null)}
@@ -524,6 +727,10 @@ export function TitlebarTabStrip({ theme, onToggleTheme }: TitlebarTabStripProps
 interface TitlebarTabMenuLayerProps {
   readonly tabMenu: { tabId: string; x: number; y: number } | null;
   readonly tabs: readonly SessionTab[];
+  /** 每个标签解析出的工作区键与展示名（无工作区的标签不在表里）。 */
+  readonly tabWorkspaces: ReadonlyMap<string, { key: string; label: string }>;
+  readonly pinnedWorkspaceSet: ReadonlySet<string>;
+  readonly onToggleWorkspacePin: (workspaceKey: string) => void;
   readonly isPinned: (sessionId: string) => boolean;
   readonly isDeletingSession: (sessionId: string) => boolean;
   readonly onClose: () => void;
@@ -542,6 +749,9 @@ interface TitlebarTabMenuLayerProps {
 function TitlebarTabMenuLayer({
   tabMenu,
   tabs,
+  tabWorkspaces,
+  pinnedWorkspaceSet,
+  onToggleWorkspacePin,
   isPinned,
   isDeletingSession,
   onClose,
@@ -558,6 +768,7 @@ function TitlebarTabMenuLayer({
   }
 
   const menuSessionId = menuTab.type === 'session' ? menuTab.sessionId : undefined;
+  const menuWorkspace = tabWorkspaces.get(menuTab.id);
 
   return (
     <TitlebarTabContextMenu
@@ -568,6 +779,13 @@ function TitlebarTabMenuLayer({
       tabCount={tabs.length}
       isSessionTab={menuSessionId !== undefined}
       isPinned={menuSessionId !== undefined && isPinned(menuSessionId)}
+      workspaceLabel={menuWorkspace?.label}
+      isWorkspacePinned={menuWorkspace ? pinnedWorkspaceSet.has(menuWorkspace.key) : false}
+      onToggleWorkspacePin={() => {
+        if (menuWorkspace) {
+          onToggleWorkspacePin(menuWorkspace.key);
+        }
+      }}
       deleting={menuSessionId !== undefined && isDeletingSession(menuSessionId)}
       onClose={onClose}
       onCloseTab={() => onCloseTab(menuTab.id)}

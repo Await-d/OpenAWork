@@ -13,6 +13,16 @@ export interface FileTreeNode {
   name: string;
   type: 'file' | 'directory';
   children?: FileTreeNode[];
+  /**
+   * 行尾的自定义内容（徽标 / 行内按钮）。
+   *
+   * 目前只有「源代码管理」的变更树用到：它需要在文件名右侧显示 `M` / `A` 徽标、
+   * 行数与暂存按钮。文件浏览场景不传，渲染结果与改造前逐字一致。
+   *
+   * **不放交互状态**：节点本身仍由树组件持有（展开 / 选中 / 拖拽都在 `FileTreeRow`），
+   * 这里只挂「展示 + 行内动作」这类与该行数据强绑定的东西。
+   */
+  trailing?: React.ReactNode;
 }
 
 export interface WorkspacePickerModalProps {

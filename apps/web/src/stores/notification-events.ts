@@ -21,6 +21,7 @@ import {
   type NotificationEventsConnection,
   type NotificationEventsSnapshot,
   type NotificationEventsStatus,
+  type WorkspaceFilesChangedFrame,
 } from '@openAwork/web-client';
 import { publishSessionRunState } from '../utils/session/session-list-events.js';
 
@@ -34,6 +35,13 @@ export interface NotificationEventsSubscription {
    * 多个会话页，别的会话的队列变更与当前页无关。
    */
   onComposerQueueChanged?(event: ComposerQueueChangedFrame): void;
+  /**
+   * 工作区文件脏标记（面板可见时重读 git status）。
+   *
+   * 订阅方必须**自己按 `workspaceRoot` 过滤**：这条通道是 user 级的，同一用户可能同时
+   * 开着多个工作区的会话，别的工作区的写盘与当前面板无关。
+   */
+  onWorkspaceFilesChanged?(event: WorkspaceFilesChangedFrame): void;
   /** 握手 / 每次重连成功后由服务端下发的全量快照。 */
   onSnapshot?(snapshot: NotificationEventsSnapshot): void;
 }
@@ -147,6 +155,16 @@ function ensureConnection(gatewayUrl: string, token: string): void {
        */
       onComposerQueueChanged: (event) => {
         dispatch((subscription) => subscription.onComposerQueueChanged?.(event));
+      },
+      /**
+       * 工作区文件变化（面板写操作 / agent 直接写盘）。
+       *
+       * 与待发队列同口径：这里只转发，过滤（按 `workspaceRoot`）与去抖属于消费方语义 ——
+       * 一次 agent 回合可能连发十几个写工具，每个都重读 status 是纯浪费，节流策略应当由
+       * 面板自己定。
+       */
+      onWorkspaceFilesChanged: (event) => {
+        dispatch((subscription) => subscription.onWorkspaceFilesChanged?.(event));
       },
       onSnapshot: (snapshot) => {
         /**

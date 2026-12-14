@@ -405,6 +405,78 @@
   }
 }
 
+/* 平板 / 笔记本（宽度 ≥768 且视口高 ≤1100）：整体高度收一档。
+ *
+ * 现场：1600×1068 的平板横屏上，输入框圆角容器实测 225px 高（占视口 21%），
+ * 其中空输入区 96px 里只有一行占位符，而它下面还压着统计条与消息区。
+ * 这一档**不是**「更小屏的手机适配」——手机走宽度断点（≤520 / ≤480），
+ * 这里针对的是「屏幕够宽、但竖直方向紧张」的设备，因此必须带上宽度下界，
+ * 否则竖屏手机（如 400×900）会被误伤成比手机档更紧的规格。
+ *
+ * 四处一起收，缺一个都看不出效果：
+ *  ① 空态输入区 96 → 56（多行时仍按内容长高，上限 280 → 140）；
+ *  ② 外壳内边距 / 行距：6+6 → 4+4、gap 4 → 2，两行间距省 4px；
+ *  ③ 底部留白 12 → 8、内层上留白 12 → 4；
+ *  ④ 工具条保持单行（基类 `flex-wrap: wrap` 会把「发送 / 停止」挤到第二行）。
+ * 合计约 86px（225 → ~140），换回消息区可见高度。
+ *
+ * 常驻的「0 / 200,000 字符」也在这里让位：它是工具条里最宽的一项，
+ * 空输入时恒为 0 却一直占位，会把工具条挤成两行；接近 / 超过上限的提示
+ * 由 textarea 右上角的 composer-char-counter 与超限态本身承担，不丢信息。
+ */
+@media (min-width: 768px) and (max-height: 1100px) {
+  .chat-composer {
+    /* 安全区必须一起带上：简写 padding 会覆盖基线的四值写法。 */
+    padding: 0 calc(var(--spacing-4) + env(safe-area-inset-right, 0px))
+      calc(var(--spacing-2) + env(safe-area-inset-bottom, 0px))
+      calc(var(--spacing-4) + env(safe-area-inset-left, 0px));
+  }
+
+  .chat-composer__inner {
+    padding-top: var(--spacing-1);
+  }
+
+  .composer-shell {
+    padding: 4px;
+    gap: 2px;
+  }
+
+  .composer-input-area {
+    gap: 2px;
+  }
+
+  .chat-composer__textarea {
+    min-height: 56px;
+    --composer-textarea-max-height: 140px;
+  }
+
+  .composer-toolbar-right .composer-character-count:not(.composer-character-count--over-limit) {
+    display: none;
+  }
+
+  /* 工具条保持单行：基类 .composer-toolbar 带 `flex-wrap: wrap`，左侧组按
+     max-content 参与换行，所以即使容器够宽也会把右侧「发送 / 停止」挤到第二行
+     （现场：1600×1068 上多出一整行，约 26px）。改成 nowrap 后左侧组按
+     `flex: 1 1 auto` 收缩并可横向滚动，右侧主操作恒在可视区。
+
+     代价是溢出时按钮会被滚出右边缘，而基类把滚动条藏掉了（`scrollbar-width: none`）
+     —— 这正是当初给窄屏加 wrap 要修的那个缺陷。因此溢出时必须把滚动条还给用户：
+     `data-overflowing` 由 ChatComposerToolbar 的 useHorizontalOverflow 写入，
+     没溢出时仍然是一条干净的工具栏（不占高度）。
+
+     刻意不用 mask 渐隐：快捷提示词面板是 `position: fixed` 且挂在左侧组内，
+     mask 会连它一起淡掉（popover 右缘出现一条虚边）。滚动条只影响本元素的滚动
+     容器，没有这类副作用。 */
+  .composer-toolbar {
+    flex-wrap: nowrap;
+  }
+
+  .composer-toolbar-left[data-overflowing='true'] {
+    scrollbar-width: thin;
+    scrollbar-color: var(--border-default) transparent;
+  }
+}
+
 /* 矮视口（手机横屏 / 分屏窄高窗口）：宽度断点在这里不命中（横屏通常 > 520px），
    但 280px 的输入框会吃掉大半屏高。按高度再收一档。
    放在宽度断点之后，同时命中时以「更矮的那一档」为准。 */

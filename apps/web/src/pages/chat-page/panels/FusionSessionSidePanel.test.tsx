@@ -292,7 +292,7 @@ describe('FusionSessionSidePanel', () => {
     expect(screen.getByText(/export const layout/)).not.toBeNull();
   });
 
-  it('桌面停靠面板提供 代码/预览/审查/子代理/后台/会话概览 六个一级 tab 并上报切换动作', () => {
+  it('桌面停靠面板提供 代码/预览/审查/源代码/子代理/后台/会话概览 七个一级 tab 并上报切换动作', () => {
     getFileChangesMock.mockResolvedValue(makeReviewPanelProjection([]));
     const onTabChange = vi.fn();
 
@@ -306,6 +306,7 @@ describe('FusionSessionSidePanel', () => {
 
     const tablist = screen.getByRole('tablist', { name: '会话侧面板' });
     const reviewTab = screen.getByRole('tab', { name: '审查' });
+    const sourceTab = screen.getByRole('tab', { name: '源代码' });
     const agentTab = screen.getByRole('tab', { name: '子代理' });
     const backgroundTab = screen.getByRole('tab', { name: '后台' });
     const codeTab = screen.getByRole('tab', { name: '代码' });
@@ -317,6 +318,7 @@ describe('FusionSessionSidePanel', () => {
       '代码',
       '预览',
       '审查',
+      '源代码',
       '子代理',
       '后台',
       '会话概览',
@@ -330,6 +332,9 @@ describe('FusionSessionSidePanel', () => {
 
     fireEvent.click(agentTab);
     expect(onTabChange).toHaveBeenCalledWith('agent');
+
+    fireEvent.click(sourceTab);
+    expect(onTabChange).toHaveBeenLastCalledWith('source');
 
     fireEvent.click(backgroundTab);
     expect(onTabChange).toHaveBeenLastCalledWith('background');
@@ -470,7 +475,7 @@ describe('FusionSessionSidePanel', () => {
     expect(activePane.querySelector('[data-testid="background-task-empty"]')).not.toBeNull();
   });
 
-  it('侧栏 tab 支持方向键按 代码→预览→审查→子代理→后台→会话概览 顺序切换焦点与激活目标', () => {
+  it('侧栏 tab 支持方向键按 代码→预览→审查→源代码→子代理→后台→会话概览 顺序切换焦点与激活目标', () => {
     getFileChangesMock.mockResolvedValue(makeReviewPanelProjection([]));
     const onTabChange = vi.fn();
 
@@ -485,6 +490,7 @@ describe('FusionSessionSidePanel', () => {
     const codeTab = screen.getByRole('tab', { name: '代码' });
     const previewTab = screen.getByRole('tab', { name: '预览' });
     const reviewTab = screen.getByRole('tab', { name: '审查' });
+    const sourceTab = screen.getByRole('tab', { name: '源代码' });
     const agentTab = screen.getByRole('tab', { name: '子代理' });
     const backgroundTab = screen.getByRole('tab', { name: '后台' });
     const contextTab = screen.getByRole('tab', { name: '会话概览' });
@@ -492,7 +498,12 @@ describe('FusionSessionSidePanel', () => {
     reviewTab.focus();
     fireEvent.keyDown(reviewTab, { key: 'ArrowRight' });
 
-    expect(onTabChange).toHaveBeenCalledWith('agent');
+    expect(onTabChange).toHaveBeenCalledWith('source');
+    expect(document.activeElement).toBe(sourceTab);
+
+    fireEvent.keyDown(sourceTab, { key: 'ArrowRight' });
+
+    expect(onTabChange).toHaveBeenLastCalledWith('agent');
     expect(document.activeElement).toBe(agentTab);
 
     fireEvent.keyDown(agentTab, { key: 'ArrowRight' });
@@ -1114,6 +1125,7 @@ describe('FusionSessionSidePanel', () => {
       '代码',
       '预览',
       '审查',
+      '源代码',
       '子代理',
       '后台',
       '会话概览',

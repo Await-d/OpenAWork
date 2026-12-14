@@ -138,14 +138,33 @@ describe('useChatRenderData · 审批回调变化时的 entry 复用', () => {
     rerender({
       input: createInput({
         resolveInlinePermissionActions: OTHER_ACTIONS,
-        // 其它闭包依赖：不能让旧 entry 继续持有过期闭包。
-        visibleStreaming: true,
+        // 真正被 `renderContent` 闭包捕获的依赖（会话选中态）：不能让旧 entry
+        // 继续持有过期闭包，必须整表重建。
+        selectedChildSessionId: 'child-session',
       }),
     });
 
     const after = result.current.historicalRenderedMessageEntries;
     expect(after[0]).not.toBe(before[0]);
     expect(after[1]).not.toBe(before[1]);
+  });
+
+  it('只有 visibleStreaming 翻转时不再整表重建（它只通过 streamingMessageId 生效）', () => {
+    // 提交 / 收流各翻转一次；此前它进 closureDeps，两次都整表重建。
+    // 现在 entry 层只关心「哪条消息在流」（逐条 `streamingMessageId` 比较），
+    // 没有流式历史消息时整表沿用。
+    const { result, rerender } = renderHook(
+      ({ input }: { input: ChatRenderDataInput }) => useChatRenderData(input),
+      { initialProps: { input: createInput() } },
+    );
+
+    const before = result.current.historicalRenderedMessageEntries;
+
+    rerender({ input: createInput({ visibleStreaming: true }) });
+
+    const after = result.current.historicalRenderedMessageEntries;
+    expect(after[0]).toBe(before[0]);
+    expect(after[1]).toBe(before[1]);
   });
 
   it('依赖都未变化时整表沿用旧数组', () => {

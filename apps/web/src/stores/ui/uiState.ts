@@ -40,8 +40,10 @@ export * from './ui-state-helpers.js';
 import { EMPTY_READ_IDENTITY } from './ui-state-types.js';
 import type {
   ChatView,
+  EvictedTitlebarTabNotice,
   SessionTab,
   SessionTabType,
+  TitlebarTabSortMode,
   UIStateStore,
   WorkbenchLayoutMode,
   WorkspaceReadIdentity,
@@ -81,6 +83,8 @@ import {
   isValidTerminalLayoutShape,
   normalizeTerminalLayoutBySession,
   isWorkbenchLayoutMode,
+  isTitlebarTabSortMode,
+  normalizePinnedWorkspaceKeys,
   SESSIONS_LIST_PANE_MIN_WIDTH,
   SESSIONS_LIST_PANE_MAX_WIDTH,
   SESSIONS_LIST_PANE_DEFAULT_WIDTH,
@@ -107,6 +111,7 @@ import {
   createDraftTab,
   isSessionTab,
   normalizePersistedTabs,
+  enforceTitlebarTabLimit,
   computeTabClosure,
   mergeClosedSessionTabIds,
   clampSessionsListPaneWidth,
@@ -130,6 +135,51 @@ import {
 
 export function uiStateHasHydrated(): boolean {
   return useUIStateStore.persist.hasHydrated();
+}
+
+/**
+ * 标记某个标签「刚刚被激活」。
+ *
+ * `lastActiveAt` 只有一个消费方：标签打开上限的淘汰决策（见
+ * `enforceTitlebarTabLimit`）。不做「值没变就返回原数组」的优化——只要激活项换了，
+ * 新时间戳就是必要信息。
+ */
+function touchTabActivity(tabs: readonly SessionTab[], tabId: string): SessionTab[] {
+  const now = Date.now();
+  return tabs.map((tab) => (tab.id === tabId ? { ...tab, lastActiveAt: now } : tab));
+}
+
+/**
+ * 置顶会话的标签不参与上限淘汰。
+ *
+ * 置顶是用户对单个会话的明确表态；自动收回它比「让标签栏多一个」更让用户意外。
+ */
+function isPinnedSessionTab(tab: SessionTab, pinnedSessions: readonly string[]): boolean {
+  return (
+    tab.type === 'session' &&
+    typeof tab.sessionId === 'string' &&
+    pinnedSessions.includes(tab.sessionId)
+  );
+}
+
+/**
+ * 上限汰汱的「不许动」判定：置顶会话 + **正在生成的标签**。
+ *
+ * `tab.streaming` 是 store 侧唯一能看到的活跃信号（由 ChatPage 按当前会话的流式
+ * 状态写入）。网关侧起轮（定时任务 / 渠道消息 / 子代理唤醒）在 store 里没有痕迹，
+ * 这层只能保守：宁可少汰汱一个空闲标签，也不把正在跑的会话关掉。
+ */
+function isProtectedTitlebarTab(tab: SessionTab, pinnedSessions: readonly string[]): boolean {
+  if (tab.streaming === true) {
+    return true;
+  }
+  return isPinnedSessionTab(tab, pinnedSessions);
+}
+
+/** 把一次淘汰收敛成 UI 可消费的提示载荷（取最旧的那个作为提示对象）。 */
+function toEvictedTabNotice(evicted: readonly SessionTab[]): EvictedTitlebarTabNotice | null {
+  const oldest = evicted[0];
+  return oldest ? { tabId: oldest.id, title: oldest.title, nonce: Date.now() } : null;
 }
 
 /**
@@ -234,13 +284,22 @@ export const useUIStateStore = create<UIStateStore>()(
         );
         const tabId = existingTab?.id ?? createTabId('session');
         const nextTab = createSessionTab(tabId, sessionId, title, workspacePath);
+        const nextTabs = existingTab
+          ? state.tabs.map((tab) =>
+              tab.id === tabId ? { ...nextTab, createdAt: tab.createdAt } : tab,
+            )
+          : [...state.tabs, nextTab];
+        // 打开上限：新标签永不被淘汰，优先没收「最久未激活且未置顶」的那一个。
+        // 上限与恢复期同源（`TITLEBAR_MAX_OPEN_TABS`），否则刷新后依然会静默丢标签。
+        const { tabs: limitedTabs, evicted } = enforceTitlebarTabLimit(nextTabs, {
+          keepTabId: tabId,
+          isProtected: (tab) => isProtectedTitlebarTab(tab, state.pinnedSessions),
+        });
+        const evictionNotice = toEvictedTabNotice(evicted);
         set({
-          tabs: existingTab
-            ? state.tabs.map((tab) =>
-                tab.id === tabId ? { ...nextTab, createdAt: tab.createdAt } : tab,
-              )
-            : [...state.tabs, nextTab],
+          tabs: limitedTabs,
           activeTabId: tabId,
+          lastEvictedTab: evictionNotice ?? state.lastEvictedTab,
         });
         return tabId;
       },
@@ -273,10 +332,22 @@ export const useUIStateStore = create<UIStateStore>()(
         }
 
         const tabId = createTabId('draft');
-        set((currentState) => ({
-          tabs: [...currentState.tabs, createDraftTab(tabId, workspacePath ?? undefined)],
-          activeTabId: tabId,
-        }));
+        set((currentState) => {
+          // 草稿标签同样计入上限：上限只认「标签总数」，不区分草稿与真实会话。
+          const { tabs: limitedTabs, evicted } = enforceTitlebarTabLimit(
+            [...currentState.tabs, createDraftTab(tabId, workspacePath ?? undefined)],
+            {
+              keepTabId: tabId,
+              isProtected: (tab) => isProtectedTitlebarTab(tab, currentState.pinnedSessions),
+            },
+          );
+          const evictionNotice = toEvictedTabNotice(evicted);
+          return {
+            tabs: limitedTabs,
+            activeTabId: tabId,
+            lastEvictedTab: evictionNotice ?? currentState.lastEvictedTab,
+          };
+        });
         return tabId;
       },
       openDraftSession: (workspacePath, sshConnectionId) => {
@@ -376,11 +447,23 @@ export const useUIStateStore = create<UIStateStore>()(
         set((state) =>
           state.closedSessionTabIds.length === 0 ? state : { closedSessionTabIds: [] },
         ),
+      lastEvictedTab: null,
+      clearLastEvictedTab: () =>
+        set((state) => (state.lastEvictedTab === null ? state : { lastEvictedTab: null })),
       selectTab: (tabId) => {
-        const tab = get().tabs.find((entry) => entry.id === tabId) ?? null;
-        if (tab) {
-          set({ activeTabId: tab.id });
+        const state = get();
+        const tab = state.tabs.find((entry) => entry.id === tabId) ?? null;
+        if (!tab) {
+          return null;
         }
+
+        // 重试同一个标签不刷新活跃时间：否则「点着不动的标签」永远不会被淘汰，
+        // 上限淘汰就失去了「最久未激活」的意义。
+        if (state.activeTabId === tab.id) {
+          return tab;
+        }
+
+        set({ activeTabId: tab.id, tabs: touchTabActivity(state.tabs, tab.id) });
         return tab;
       },
       selectAdjacentTab: (direction) => {
@@ -397,7 +480,7 @@ export const useUIStateStore = create<UIStateStore>()(
         const nextIndex = (currentIndex + offset + state.tabs.length) % state.tabs.length;
         const tab = state.tabs[nextIndex] ?? null;
         if (tab) {
-          set({ activeTabId: tab.id });
+          set({ activeTabId: tab.id, tabs: touchTabActivity(state.tabs, tab.id) });
         }
         return tab;
       },
@@ -421,6 +504,26 @@ export const useUIStateStore = create<UIStateStore>()(
           nextTabs.splice(toIndex, 0, movingTab);
           return { tabs: nextTabs };
         }),
+      applyTabOrder: (orderedTabIds) =>
+        set((state) => {
+          if (orderedTabIds.length !== state.tabs.length) {
+            return state;
+          }
+          const byId = new Map(state.tabs.map((tab) => [tab.id, tab]));
+          const nextTabs: SessionTab[] = [];
+          for (const id of orderedTabIds) {
+            const tab = byId.get(id);
+            if (!tab) {
+              return state;
+            }
+            byId.delete(id);
+            nextTabs.push(tab);
+          }
+          if (byId.size > 0) {
+            return state;
+          }
+          return { tabs: nextTabs };
+        }),
       updateTabTitle: (tabId, title) =>
         set((state) => {
           const currentTab = state.tabs.find((tab) => tab.id === tabId);
@@ -436,6 +539,32 @@ export const useUIStateStore = create<UIStateStore>()(
           return {
             tabs: state.tabs.map((tab) => (tab.id === tabId ? { ...tab, title: nextTitle } : tab)),
           };
+        }),
+      /**
+       * 批量对齐会话标签标题（见 `ui-state-types` 的说明）。
+       *
+       * 逐项比较后无变化返回原 state：会话列表每 15s 有一次兜底刷新，若每次都
+       * 造一份新 tabs 数组，整排标签的 memo 会跟着全量失效。
+       */
+      syncSessionTabTitles: (titles) =>
+        set((state) => {
+          let changed = false;
+          const nextTabs = state.tabs.map((tab) => {
+            if (tab.type !== 'session' || !tab.sessionId) {
+              return tab;
+            }
+            const nextTitle = titles.get(tab.sessionId);
+            if (nextTitle === undefined) {
+              return tab;
+            }
+            const normalized = normalizeTabTitle(nextTitle, tab.title);
+            if (normalized === tab.title) {
+              return tab;
+            }
+            changed = true;
+            return { ...tab, title: normalized };
+          });
+          return changed ? { tabs: nextTabs } : state;
         }),
       updateTabStreaming: (sessionId, streaming) =>
         set((state) => ({
@@ -499,6 +628,33 @@ export const useUIStateStore = create<UIStateStore>()(
       // 刷新页面才出现。组件里请用 `stores/ui/use-pinned-sessions.ts` 的
       // `useIsPinnedSession()` / `usePinnedSessionSet()`。
       isPinned: (id) => get().pinnedSessions.includes(id),
+
+      // 顶部标签栏排序（跨端偏好：字段级部分更新，走显示偏好通道）
+      titlebarTabSortMode: 'manual',
+      setTitlebarTabSortMode: (mode) =>
+        set((state) =>
+          state.titlebarTabSortMode === mode ? state : { titlebarTabSortMode: mode },
+        ),
+
+      // 置顶工作区（用户意图，跨端恢复）
+      pinnedWorkspaces: [],
+      togglePinnedWorkspace: (workspaceKey) =>
+        set((state) => {
+          const key = workspaceKey.trim();
+          if (key.length === 0) {
+            return state;
+          }
+          const next = state.pinnedWorkspaces.includes(key)
+            ? state.pinnedWorkspaces.filter((entry) => entry !== key)
+            : [...state.pinnedWorkspaces, key];
+          return { pinnedWorkspaces: next };
+        }),
+      // 远端回灌 / 跨标签页同步的写入口：整包替换语义，去重但保留顺序
+      // （顺序即置顶优先级）。不要改成并集合并——取消置顶无法用并集表达。
+      setPinnedWorkspaces: (keys) => set({ pinnedWorkspaces: normalizePinnedWorkspaceKeys(keys) }),
+      // 非 React 代码可直接用；React 组件请订阅 pinnedWorkspaces 数组本身再派生判断，
+      // 理由与 isPinned 相同（闭包引用恒定，selector 结果永远不变）。
+      isWorkspacePinned: (workspaceKey) => get().pinnedWorkspaces.includes(workspaceKey),
 
       // 会话列表折叠分组
       collapsedSessionGroups: [],
@@ -1037,6 +1193,9 @@ export const useUIStateStore = create<UIStateStore>()(
           closedSessionTabIds: _cs,
           browserPreviewSurface: _bps,
           readIdentity: _ri,
+          // 淘汰提示是「刚刚发生了什么的通报」，不是状态：持久化它会让下次启动
+          // 弹一个与当下无关的标签被关提示。
+          lastEvictedTab: _let,
           // 最大化是瞬态视图模式：高度偏好单独存在 terminalPanelHeight，
           // 这个标记绝不能泄漏进存储（否则下次启动会直接回到占满态）。
           terminalPanelMaximized: _tpm,
@@ -1083,6 +1242,9 @@ export const useUIStateStore = create<UIStateStore>()(
         );
         merged.editorMode = false;
         merged.closedSessionTabIds = [];
+        // 淘汰提示是「刚刚发生了什么」的一次性通报：无论存储里出现什么，启动态一律
+        // 清空，避免下次启动弹出一颗与当下无关的「标签已被关闭」。
+        merged.lastEvictedTab = null;
         // 瞬态身份：无论存储里出现什么（旧数据 / 手改 / 上一个标签页残留），
         // 启动态一律回到空身份，避免跨会话把上一会话的 SSH 绑定带进来。
         merged.readIdentity = EMPTY_READ_IDENTITY;
@@ -1111,6 +1273,12 @@ export const useUIStateStore = create<UIStateStore>()(
         if (!isTerminalPanelPosition(merged.terminalPanelPosition)) {
           merged.terminalPanelPosition = 'bottom';
         }
+        // 标签栏排序模式：非法值回落 manual（历史行为），不让未知字符串穿到渲染期。
+        if (!isTitlebarTabSortMode(merged.titlebarTabSortMode)) {
+          merged.titlebarTabSortMode = 'manual';
+        }
+        // 置顶工作区键：远端回灌 / 手改存储都可能带脏值，统一归一（去重 + 丢空串）。
+        merged.pinnedWorkspaces = normalizePinnedWorkspaceKeys(merged.pinnedWorkspaces);
         return merged as typeof currentState;
       },
       // Throttle storage writes to avoid JSON.stringify+setItem on
@@ -1430,7 +1598,11 @@ export const useUIStateStore = create<UIStateStore>()(
         // 旧键搬完即删，不再持久化（见 ui-state-types 的 @deprecated 说明）。
         delete nextState.quickTerminalActiveIdByWorkspace;
 
-        nextState.tabs = normalizePersistedTabs(nextState.tabs);
+        // 带上激活标签 id：超限截断时优先保住它，否则刷新后用户会被甩到第一个标签上。
+        nextState.tabs = normalizePersistedTabs(
+          nextState.tabs,
+          typeof nextState.activeTabId === 'string' ? nextState.activeTabId : null,
+        );
         if (
           typeof nextState.activeTabId !== 'string' ||
           !(nextState.tabs as SessionTab[]).some((tab) => tab.id === nextState.activeTabId)

@@ -122,6 +122,9 @@ export function createServerSlashCommandItem(command: CommandDescriptor): SlashC
     description: command.description ?? '',
     badgeLabel: '命令',
     insertText: `${command.label} `,
+    // 服务端命令没有参数补全，选中即等于「执行它」。不这样标，菜单点选就只是把
+    // `/xxx ` 补进输入框，用户看到「输入框多了一行、什么也没发生」，会当成点了没反应。
+    sendOnSelect: true,
     onSelect: async () => undefined,
   };
 }

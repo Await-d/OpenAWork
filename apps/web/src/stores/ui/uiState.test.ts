@@ -1882,3 +1882,54 @@ describe('resetBrowserPreviewView（会话切换时收起预览）', () => {
     expect(useUIStateStore.getState().sidePanelActiveTab).toBe('review');
   });
 });
+
+describe('标签栏排序与置顶工作区（跨端偏好状态）', () => {
+  beforeEach(() => {
+    useUIStateStore.setState({ titlebarTabSortMode: 'manual', pinnedWorkspaces: [] });
+  });
+
+  it('setTitlebarTabSortMode 写入排序模式；相同值不产生新状态', () => {
+    const store = useUIStateStore.getState();
+    store.setTitlebarTabSortMode('recency');
+    expect(useUIStateStore.getState().titlebarTabSortMode).toBe('recency');
+
+    const before = useUIStateStore.getState();
+    useUIStateStore.getState().setTitlebarTabSortMode('recency');
+    // 引用不变 = 没有多余的订阅通知与同步推送。
+    expect(useUIStateStore.getState()).toBe(before);
+  });
+
+  it('togglePinnedWorkspace 追加 / 移除，空键被忽略', () => {
+    const store = useUIStateStore.getState();
+    store.togglePinnedWorkspace('/repo/a');
+    store.togglePinnedWorkspace('/repo/b');
+    expect(useUIStateStore.getState().pinnedWorkspaces).toEqual(['/repo/a', '/repo/b']);
+
+    useUIStateStore.getState().togglePinnedWorkspace('/repo/a');
+    expect(useUIStateStore.getState().pinnedWorkspaces).toEqual(['/repo/b']);
+
+    const before = useUIStateStore.getState();
+    useUIStateStore.getState().togglePinnedWorkspace('   ');
+    expect(useUIStateStore.getState()).toBe(before);
+  });
+
+  it('setPinnedWorkspaces 保留顺序并去重（远端回灌的整包写入）', () => {
+    useUIStateStore.getState().setPinnedWorkspaces(['/repo/b', '/repo/a', '/repo/b']);
+    expect(useUIStateStore.getState().pinnedWorkspaces).toEqual(['/repo/b', '/repo/a']);
+  });
+
+  it('applyTabOrder 按给定 id 顺序重写 tabs；集合不一致时整体忽略', () => {
+    const store = useUIStateStore.getState();
+    store.addSessionTab('s1', '会话一');
+    store.addSessionTab('s2', '会话二');
+    const ids = useUIStateStore.getState().tabs.map((tab) => tab.id);
+
+    useUIStateStore.getState().applyTabOrder([ids[1]!, ids[0]!]);
+    expect(useUIStateStore.getState().tabs.map((tab) => tab.id)).toEqual([ids[1], ids[0]]);
+
+    const before = useUIStateStore.getState();
+    // 少一个 id：不是一次完整的重排，整体忽略（防御脏调用）。
+    useUIStateStore.getState().applyTabOrder([ids[1]!]);
+    expect(useUIStateStore.getState().tabs).toBe(before.tabs);
+  });
+});

@@ -210,7 +210,8 @@ export default function AppSidebar({
     quickExportSession,
     exportSessionAsMarkdown,
     exportSessionAsJson,
-    hasMoreSessions,
+    hasMoreSessionsFor,
+    isLoadingMoreSessionsFor,
     isLoadingMoreSessions,
     loadMoreSessions,
   } = useSessions();
@@ -1036,10 +1037,22 @@ export default function AppSidebar({
                           hiddenCount={recencyTrim.hiddenCount}
                           onLoadOlder={() => loadOlder(groupKey)}
                         />
-                      ) : hasMoreSessions ? (
+                      ) : hasMoreSessionsFor({
+                          workspacePath: group.workspacePath,
+                          sshConnectionId: group.sshConnectionId ?? null,
+                        }) ? (
                         <SessionLoadMoreToggle
-                          isLoading={isLoadingMoreSessions}
-                          onLoadMore={() => void loadMoreSessions()}
+                          isLoading={isLoadingMoreSessionsFor({
+                            workspacePath: group.workspacePath,
+                            sshConnectionId: group.sshConnectionId ?? null,
+                          })}
+                          disabled={isLoadingMoreSessions}
+                          onLoadMore={() =>
+                            void loadMoreSessions({
+                              workspacePath: group.workspacePath,
+                              sshConnectionId: group.sshConnectionId ?? null,
+                            })
+                          }
                         />
                       ) : null}
                     </div>

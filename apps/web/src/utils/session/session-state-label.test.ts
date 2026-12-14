@@ -11,7 +11,9 @@ import { describe, expect, it } from 'vitest';
 import {
   formatSessionBusyLabel,
   formatSessionStateLabel,
+  formatSessionStatusDotLabel,
   isSessionBusyState,
+  resolveSessionStatusDot,
 } from './session-state-label.js';
 
 describe('formatSessionStateLabel', () => {
@@ -65,5 +67,47 @@ describe('isSessionBusyState', () => {
     expect(isSessionBusyState('error')).toBe(false);
     expect(isSessionBusyState(null)).toBe(false);
     expect(isSessionBusyState(undefined)).toBe(false);
+  });
+});
+
+/**
+ * 状态点是「侧栏会话行」与「顶栏标签」共用的唯一判定
+ * （`SessionRowIcon` / `TitlebarTab`），所以这里锁的是**两侧共同的行为**，
+ * 不是某一个组件的实现细节。
+ */
+describe('resolveSessionStatusDot', () => {
+  it('running / paused 优先于上一轮失败', () => {
+    // 上一轮失败过、但用户已经重试并在跑：显示「运行中」而不是红点。
+    expect(resolveSessionStatusDot('running', 'error')).toBe('running');
+    expect(resolveSessionStatusDot('paused', 'error')).toBe('paused');
+  });
+
+  it('没在跑时，上一轮失败亮红点', () => {
+    // 失败后 state_status 已回落到 idle —— 只看状态列会让「刚炸过」和「一直空闲」同形。
+    expect(resolveSessionStatusDot('idle', 'error')).toBe('error');
+  });
+
+  it('未知状态值按「没在跑」处理，不吞掉失败标识', () => {
+    expect(resolveSessionStatusDot('stopping', 'error')).toBe('error');
+    expect(resolveSessionStatusDot(undefined, 'error')).toBe('error');
+    expect(resolveSessionStatusDot(null, 'error')).toBe('error');
+  });
+
+  it('其余组合都不亮状态点', () => {
+    expect(resolveSessionStatusDot('idle', null)).toBeNull();
+    expect(resolveSessionStatusDot('idle', 'completed')).toBeNull();
+    expect(resolveSessionStatusDot('idle', 'cancelled')).toBeNull();
+    expect(resolveSessionStatusDot(undefined, undefined)).toBeNull();
+  });
+});
+
+describe('formatSessionStatusDotLabel', () => {
+  it('三档文案 + 空闲文案', () => {
+    expect(formatSessionStatusDotLabel('running')).toBe('运行中');
+    expect(formatSessionStatusDotLabel('paused')).toBe('等待处理');
+    // 与 `formatSessionStateLabel('error')` 的「失败」有意不同：状态点没有上下文，
+    // 必须说清是「上一轮」。
+    expect(formatSessionStatusDotLabel('error')).toBe('上次运行失败');
+    expect(formatSessionStatusDotLabel(null)).toBe('空闲');
   });
 });

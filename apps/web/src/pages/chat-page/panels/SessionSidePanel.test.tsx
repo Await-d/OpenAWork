@@ -8,7 +8,7 @@ afterEach(() => {
 });
 
 describe('SessionSidePanel', () => {
-  it('桌面停靠面板渲染 代码/预览/审查/子代理/后台/会话概览 六个一级 tab', () => {
+  it('桌面停靠面板渲染 代码/预览/审查/源代码/子代理/后台/会话概览 七个一级 tab', () => {
     const onTabChange = vi.fn();
 
     render(
@@ -21,6 +21,7 @@ describe('SessionSidePanel', () => {
       '代码',
       '预览',
       '审查',
+      '源代码',
       '子代理',
       '后台',
       '会话概览',
@@ -41,7 +42,7 @@ describe('SessionSidePanel', () => {
     expect(onTabChange).toHaveBeenLastCalledWith('preview');
   });
 
-  it('键盘左右循环按 代码→预览→审查→子代理→后台→会话概览 顺序移动', () => {
+  it('键盘左右循环按 代码→预览→审查→源代码→子代理→后台→会话概览 顺序移动', () => {
     const onTabChange = vi.fn();
 
     render(
@@ -53,6 +54,7 @@ describe('SessionSidePanel', () => {
     const codeTab = screen.getByRole('tab', { name: '代码' });
     const previewTab = screen.getByRole('tab', { name: '预览' });
     const reviewTab = screen.getByRole('tab', { name: '审查' });
+    const sourceTab = screen.getByRole('tab', { name: '源代码' });
     const agentTab = screen.getByRole('tab', { name: '子代理' });
     const backgroundTab = screen.getByRole('tab', { name: '后台' });
     const contextTab = screen.getByRole('tab', { name: '会话概览' });
@@ -90,8 +92,13 @@ describe('SessionSidePanel', () => {
     expect(onTabChange).toHaveBeenLastCalledWith('review');
     expect(document.activeElement).toBe(reviewTab);
 
-    // 新增「后台」一级 tab：审查 → 子代理 → 后台 → 会话概览（末位再右移回到代码）。
+    // 新增「后台」一级 tab：审查 → 源代码 → 子代理 → 后台 → 会话概览（末位再右移回到代码）。
     fireEvent.keyDown(reviewTab, { key: 'ArrowRight' });
+
+    expect(onTabChange).toHaveBeenLastCalledWith('source');
+    expect(document.activeElement).toBe(sourceTab);
+
+    fireEvent.keyDown(sourceTab, { key: 'ArrowRight' });
 
     expect(onTabChange).toHaveBeenLastCalledWith('agent');
     expect(document.activeElement).toBe(agentTab);

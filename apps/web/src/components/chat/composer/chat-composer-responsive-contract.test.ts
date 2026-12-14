@@ -27,6 +27,11 @@ const optimizeSource = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), 'ChatComposerOptimize.tsx'),
   'utf8',
 );
+// 工具条：矮视口档要保持单行，溢出提示由组件写 data-overflowing —— 两侧必须接线。
+const toolbarSource = readFileSync(
+  join(dirname(fileURLToPath(import.meta.url)), 'ChatComposerToolbar.tsx'),
+  'utf8',
+);
 
 /** 取出某个 `@media (...)` 块的正文（到下一个同层 `@media` 或文件结尾）。 */
 function readMediaBlock(query: string): string {
@@ -58,6 +63,38 @@ describe('composer 小屏适配契约', () => {
     const block = readMediaBlock('(max-width: 480px)');
     expect(block).toContain('.composer-workspace-trigger');
     expect(block).toContain('.composer-toolbar .composer-permission-trigger');
+  });
+
+  it('平板 / 笔记本（宽 ≥768 且高 ≤1100）整体高度收一档', () => {
+    const block = readMediaBlock('(min-width: 768px) and (max-height: 1100px)');
+    // 空态输入区与高度上限同时下调：只改 min-height 时，内容多行仍会顶到 280px。
+    expect(block).toMatch(/min-height:\s*56px/);
+    expect(block).toMatch(/--composer-textarea-max-height:\s*140px/);
+    // 外壳内边距 / 行距必须一起收，否则整框只矮 40px，观感几乎不变。
+    expect(block).toContain('.composer-shell');
+    expect(block).toContain('.composer-input-area');
+    expect(block).toContain('.chat-composer__inner');
+    // 常驻字符计数必须让位：它是工具条里最宽的一项，不让位就把工具条挤成两行，
+    // 把省下来的高度又吃回去。超限态必须保留（:not 选择器是这条断言的一部分）。
+    expect(block).toContain('.composer-character-count:not(.composer-character-count--over-limit)');
+  });
+
+  it('矮视口档工具条保持单行，并给溢出留可见提示', () => {
+    const block = readMediaBlock('(min-width: 768px) and (max-height: 1100px)');
+
+    // 基类 .composer-toolbar 带 flex-wrap: wrap，左侧组按 max-content 参与换行，
+    // 会把「发送 / 停止」挤到第二行 —— 这一档必须显式 nowrap 才真的省下那一行。
+    expect(block).toMatch(/\.composer-toolbar\s*\{\s*flex-wrap:\s*nowrap/);
+    // nowrap 的代价是溢出按钮被滚出右边缘，而基类把滚动条藏掉了；
+    // 溢出时把滚动条还给用户，是唯一的可视提示，必须挂在溢出判据上。
+    // 刻意不用 mask 渐隐：快捷提示词面板是 position: fixed 且挂在左侧组内，
+    // mask 会连它一起淡掉。
+    expect(block).toContain(".composer-toolbar-left[data-overflowing='true']");
+    expect(block).toContain('scrollbar-width: thin');
+    expect(block).not.toContain('mask-image');
+    // 判据来源必须接在组件上，否则渐隐永远不会出现（静默失效）。
+    expect(toolbarSource).toContain('useHorizontalOverflow');
+    expect(toolbarSource).toContain('data-overflowing');
   });
 
   it('矮视口断点按高度再收一档', () => {

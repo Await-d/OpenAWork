@@ -2,7 +2,7 @@
  * SessionSidePanel — 会话侧面板的 Tab 条（桌面停靠面板 + 键盘导航的唯一事实来源）。
  *
  * 信息架构（一级扁平化）：
- *   [代码] [预览] [审查 N] [子代理 N] [会话概览]
+ *   [代码] [预览] [审查 N] [源代码] [子代理 N] [后台] [会话概览]
  *
  * 桌面端不再有第二层「工作区」tab：代码编辑器与浏览器预览是一级 tab，共享同一个
  * 常驻工作区 pane（见 `FusionSessionSidePanel`）。
@@ -23,7 +23,15 @@ import {
 import './SessionSidePanel.css';
 
 export type SidePanelTabId =
-  'review' | 'agent' | 'background' | 'code' | 'preview' | 'context' | 'files' | 'browser';
+  | 'review'
+  | 'source'
+  | 'agent'
+  | 'background'
+  | 'code'
+  | 'preview'
+  | 'context'
+  | 'files'
+  | 'browser';
 
 export interface SessionSidePanelProps {
   readonly reviewCount?: number;
@@ -51,6 +59,7 @@ const PANEL_TAB_ORDER: readonly SidePanelTabId[] = [
   'code',
   'preview',
   'review',
+  'source',
   'agent',
   'background',
   'context',
@@ -87,11 +96,13 @@ export function SessionSidePanel({
     files: null,
     preview: null,
     review: null,
+    source: null,
   });
   const tabs: TabDef[] = [
     { id: 'code', label: '代码' },
     { id: 'preview', label: '预览' },
     { id: 'review', label: '审查', badge: reviewCount || undefined },
+    { id: 'source', label: '源代码' },
     { id: 'agent', label: '子代理', badge: subAgentCount || undefined },
     { id: 'background', label: '后台' },
     { id: 'context', label: '会话概览' },

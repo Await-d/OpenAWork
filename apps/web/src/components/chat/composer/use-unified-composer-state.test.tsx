@@ -86,6 +86,12 @@ const { fakeInputHistory, fakeQueue } = vi.hoisted(() => ({
     updateAttachmentsCalls: [] as Array<{ itemId: string; sessionId: string }>,
     /** 置 true 后 claim 返回 session_running:模拟「会话仍被单飞锁占用」。 */
     claimSessionRunning: false,
+    /** 顺序调整（PATCH /order）的调用记录，断言「下发的是整队顺序」。 */
+    reorderCalls: [] as Array<{ itemIds: string[]; sessionId: string }>,
+    /** 置 true 后 reorder 抛错，用于验证本地顺序必须回滚。 */
+    reorderShouldFail: false,
+    /** 置 true 后 reorder 返回 null（网关 409：客户端快照已过期）。 */
+    reorderStale: false,
   },
 }));
 
@@ -232,6 +238,24 @@ vi.mock('@openAwork/web-client', async (importOriginal) => {
       releaseClaim: async (_token: string, sessionId: string, itemId: string, clientId: string) => {
         fakeQueue.releaseCalls.push({ clientId, itemId, sessionId });
         return true;
+      },
+      reorder: async (_token: string, sessionId: string, itemIds: readonly string[]) => {
+        fakeQueue.reorderCalls.push({ itemIds: [...itemIds], sessionId });
+        if (fakeQueue.reorderShouldFail) {
+          throw new Error('网关不可达');
+        }
+        if (fakeQueue.reorderStale) {
+          return null;
+        }
+        const items = fakeQueue.itemsBySession.get(sessionId) ?? [];
+        const byId = new Map(items.map((item) => [item.id, item]));
+        // 与网关一致：按 id 顺序整体重排，名单外的条目不会凭空出现。
+        const next = itemIds.flatMap((id) => {
+          const item = byId.get(id);
+          return item ? [item] : [];
+        });
+        fakeQueue.itemsBySession.set(sessionId, next);
+        return next.map((item) => ({ ...item }));
       },
       remove: async (_token: string, sessionId: string, itemId: string) => {
         fakeQueue.removeCalls.push({ itemId, sessionId });
@@ -401,6 +425,10 @@ function UnifiedComposerStateHarness(props: HarnessProps) {
       <span data-testid="attachment-count">{state.attachmentItems.length}</span>
       {/* 队列条数探针：断言「条目是否还在」比匹配文本更稳，也不会被输入框残留干扰。 */}
       <span data-testid="queue-count">{state.queuedComposerPreviews.length}</span>
+      {/* 顺序探针：断言「谁先发」只需要这一串 id。 */}
+      <span data-testid="queue-order">
+        {state.queuedComposerPreviews.map((preview) => preview.id).join(',')}
+      </span>
       <span data-testid="queue-limit-paused">
         {String(state.queuedComposerPreviews[0]?.exceedsMessageLimit ?? false)}
       </span>
@@ -422,6 +450,14 @@ function UnifiedComposerStateHarness(props: HarnessProps) {
             type="button"
             onClick={() => state.removeQueuedComposerMessage(preview.id)}
           >{`remove:${preview.id}`}</button>
+          <button
+            type="button"
+            onClick={() => state.moveQueuedMessage(preview.id, 'up')}
+          >{`up:${preview.id}`}</button>
+          <button
+            type="button"
+            onClick={() => state.moveQueuedMessage(preview.id, 'down')}
+          >{`down:${preview.id}`}</button>
         </span>
       ))}
     </div>
@@ -448,6 +484,9 @@ afterEach(() => {
   fakeQueue.releaseCalls.length = 0;
   fakeQueue.updateAttachmentsCalls.length = 0;
   fakeQueue.claimSessionRunning = false;
+  fakeQueue.reorderCalls.length = 0;
+  fakeQueue.reorderShouldFail = false;
+  fakeQueue.reorderStale = false;
   fakeQueue.messageMaxChars = 32768;
   fakeArtifacts.downloadContentByArtifactId.clear();
   fakeArtifacts.downloadCalls.length = 0;
@@ -1427,5 +1466,99 @@ describe('useUnifiedComposerState', () => {
       (call) => call[0] === '待发队列水合失败，保留本地数据',
     );
     expect(hydrationWarns).toHaveLength(1);
+  });
+});
+
+describe('待发队列的顺序调整', () => {
+  const SESSION_ID = 'reorder-session';
+
+  function seedThree(): void {
+    seedBackendQueue(SESSION_ID, [
+      { attachmentItems: [], enqueuedAt: 1, id: 'a', requiresAttachmentRebind: false, text: 'A' },
+      { attachmentItems: [], enqueuedAt: 2, id: 'b', requiresAttachmentRebind: false, text: 'B' },
+      { attachmentItems: [], enqueuedAt: 3, id: 'c', requiresAttachmentRebind: false, text: 'C' },
+    ]);
+  }
+
+  /**
+   * 会话保持 streaming：否则 flush effect 会把队首真的发出去，
+   * 队列在断言前就被消费光了。
+   */
+  async function renderQueue(): Promise<ReturnType<typeof render>> {
+    seedThree();
+    const view = render(
+      <UnifiedComposerStateHarness initialInput="" sessionId={SESSION_ID} streaming />,
+    );
+    await waitFor(() => {
+      expect(view.getByTestId('queue-order').textContent).toBe('a,b,c');
+    });
+    return view;
+  }
+
+  function order(view: ReturnType<typeof render>): string | null {
+    return view.getByTestId('queue-order').textContent;
+  }
+
+  it('上移 / 下移把整队顺序同步给网关', async () => {
+    const view = await renderQueue();
+
+    fireEvent.click(view.getByText('up:b'));
+    await waitFor(() => {
+      expect(order(view)).toBe('b,a,c');
+    });
+    // 下发的是整队顺序（不是「把 b 移到第 1 位」），网关据此做同集校验 + 全量赋值。
+    expect(fakeQueue.reorderCalls.at(-1)?.itemIds).toEqual(['b', 'a', 'c']);
+    expect(fakeQueue.reorderCalls.at(-1)?.sessionId).toBe(SESSION_ID);
+    // 网关侧也真的换了顺序：另一端与自动续跑读到的就是它。
+    expect(backendQueue(SESSION_ID).map((item) => item.id)).toEqual(['b', 'a', 'c']);
+
+    fireEvent.click(view.getByText('down:b'));
+    await waitFor(() => {
+      expect(order(view)).toBe('a,b,c');
+    });
+    expect(fakeQueue.reorderCalls.at(-1)?.itemIds).toEqual(['a', 'b', 'c']);
+  });
+
+  it('队首上移 / 队尾下移不发请求（本地也不抖动）', async () => {
+    const view = await renderQueue();
+
+    fireEvent.click(view.getByText('up:a'));
+    fireEvent.click(view.getByText('down:c'));
+    await flushRejection();
+
+    expect(fakeQueue.reorderCalls).toHaveLength(0);
+    expect(order(view)).toBe('a,b,c');
+  });
+
+  it('网关写入失败时回滚本地顺序并提示', async () => {
+    const view = await renderQueue();
+    fakeQueue.reorderShouldFail = true;
+
+    fireEvent.click(view.getByText('up:c'));
+
+    await waitFor(() => {
+      expect(view.getByTestId('stream-error').textContent).toContain('队列顺序没能同步到网关');
+    });
+    // 回滚：留着错位的顺序会让用户以为「点了没生效」，而下一次「上移」又会把
+    // 这份错位顺序整队下发给网关。
+    expect(order(view)).toBe('a,b,c');
+    expect(backendQueue(SESSION_ID).map((item) => item.id)).toEqual(['a', 'b', 'c']);
+  });
+
+  it('409（本地快照过期）触发重新水合，用服务端顺序覆盖', async () => {
+    const view = await renderQueue();
+    const listCallsBefore = fakeQueue.listCalls;
+    fakeQueue.reorderStale = true;
+
+    fireEvent.click(view.getByText('up:c'));
+
+    await waitFor(() => {
+      expect(fakeQueue.listCalls).toBeGreaterThan(listCallsBefore);
+    });
+    // 服务端顺序未变（这次调整没生效），本地必须收敛回去而不是停在乐观结果上。
+    await waitFor(() => {
+      expect(order(view)).toBe('a,b,c');
+    });
+    expect(view.getByTestId('stream-error').textContent).toBe('');
   });
 });

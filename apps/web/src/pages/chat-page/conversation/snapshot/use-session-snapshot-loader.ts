@@ -42,6 +42,7 @@ import {
   settleRunEventBuffer,
   type RunEventPrefixBuffer,
 } from '../../../../utils/session/recovery-run-event-buffer.js';
+import { traceSnapshotMessageUpdate } from '../../../../utils/perf/chat-message-update-trace.js';
 
 export interface SessionSnapshotLoaderRefs {
   currentSessionViewRef: React.MutableRefObject<{ epoch: number; sessionId: string | null }>;
@@ -463,9 +464,13 @@ export function useSessionSnapshotLoader(
         } else if (prepared.normalizedMessages.length === 0) {
           // skip — server returned empty snapshot, don't wipe local messages
         } else {
-          setMessages((previous) =>
-            reconcileSnapshotChatMessages(previous, prepared.normalizedMessages),
-          );
+          setMessages((previous) => {
+            const next = reconcileSnapshotChatMessages(previous, prepared.normalizedMessages);
+            // 默认关闭的诊断（`localStorage['openawork:debug:chat-perf']='1'`）：
+            // 直接回答「这一拍到底换掉了多少条消息、因为哪个字段变了」。
+            traceSnapshotMessageUpdate({ next, previous, source: 'snapshot:reconcile' });
+            return next;
+          });
         }
         // 以下 setter 统一走「值等则沿用旧引用」，与上面 `loadSessionRuntimeSnapshot`
         // 的 3s 轻量轮询同构。此前这条 1s 路径上只有 setMessages / setChildSessions

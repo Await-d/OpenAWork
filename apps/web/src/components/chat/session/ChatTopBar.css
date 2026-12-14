@@ -49,6 +49,21 @@
   box-shadow: 0 0 0 4px color-mix(in oklch, var(--accent) 22%, transparent);
 }
 
+/**
+ * 右 pill 内「状态 chip（终端计数）」与「面板开关」之间的分组线。
+ *
+ * 两个控件用的是同一个 `>_` 字形（一个开终端列表、一个开终端面板），只靠 4px 间距
+ * 分不开；这条 1px 竖线把它们读成「状态 | 操作」两组，与顶栏左半段
+ * 「会话信息 | 分隔线 | 模式切换器」的分组语言保持一致。
+ */
+.chat-top-bar__pill-divider {
+  width: 1px;
+  height: 14px;
+  flex-shrink: 0;
+  margin: 0 1px;
+  background: var(--border-subtle);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .chat-top-bar__workspace-chip {
     transition: none;

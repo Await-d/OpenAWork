@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { useAuthStore } from '../../../stores/auth/auth.js';
 import { useUIStateStore } from '../../../stores/ui/uiState.js';
 import type { Session } from '../../../hooks/workspace/useSessions.js';
 import type {
@@ -14,6 +15,7 @@ import {
 import {
   getFusionSidebarMocks,
   MARKET_PATH,
+  MOCK_SSH_CONNECTION_ID,
   OPENAWORK_PATH,
   prepareFusionSidebarMocks,
   renderFusionSidebar,
@@ -31,6 +33,41 @@ function createSession(id: string, title: string, workspacePath: string): Sessio
     // 写死的历史日期会让会话行被窗口收进「显示更早的会话」按钮后面。
     updated_at: new Date().toISOString(),
   };
+}
+
+/**
+ * 单个远端工作区分组（列表与树同形）。
+ *
+ * SSH 连接身份统一取 mock 预置连接：分组头徽标的断言要以它的 id 为身份，
+ * 否则标签表里查不到连接，徽标会退化成纯 `SSH`。
+ */
+function createRemoteAppGroups(): [
+  WorkspaceSessionGroup<Session>[],
+  WorkspaceSessionTreeGroup<Session>[],
+] {
+  const groupKey = getWorkspaceGroupKey('/remote/app', MOCK_SSH_CONNECTION_ID);
+
+  return [
+    [
+      {
+        groupKey,
+        sessions: [],
+        workspaceLabel: 'app',
+        workspacePath: '/remote/app',
+        sshConnectionId: MOCK_SSH_CONNECTION_ID,
+      },
+    ],
+    [
+      {
+        groupKey,
+        roots: [],
+        sessions: [],
+        workspaceLabel: 'app',
+        workspacePath: '/remote/app',
+        sshConnectionId: MOCK_SSH_CONNECTION_ID,
+      },
+    ],
+  ];
 }
 
 function installPointerCaptureStubs(): void {
@@ -86,6 +123,9 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   resetFusionSidebarUiState(false);
+  // `useSshConnectionLabels` 读的是认证 store（不是 FusionSidebar 的 props），
+  // 单个用例临时注入的 token 不能泄露到后续用例。
+  useAuthStore.setState({ accessToken: null });
 });
 
 describe('FusionSidebar 展开 Panel', () => {
@@ -301,6 +341,61 @@ describe('FusionSidebar 展开 Panel', () => {
 
     // 漏掉连接会让新会话以裸路径落库，丢掉 SSH 绑定。
     expect(sessionsResult.newSession).toHaveBeenCalledWith('/remote/app', 'ssh-a');
+  });
+
+  it('远端工作区分组头展示 SSH 连接别名，同名远端目录才分得清', async () => {
+    // `useSshConnectionLabels` 只在有登录态时才拉连接列表，否则徽标退化为纯 SSH。
+    useAuthStore.setState({ accessToken: 'token-ssh' });
+    setFusionSidebarChatGroups(
+      [
+        {
+          groupKey: getWorkspaceGroupKey('/remote/app', MOCK_SSH_CONNECTION_ID),
+          sessions: [],
+          workspaceLabel: 'app',
+          workspacePath: '/remote/app',
+          sshConnectionId: MOCK_SSH_CONNECTION_ID,
+        },
+      ],
+      [
+        {
+          groupKey: getWorkspaceGroupKey('/remote/app', MOCK_SSH_CONNECTION_ID),
+          roots: [],
+          sessions: [],
+          workspaceLabel: 'app',
+          workspacePath: '/remote/app',
+          sshConnectionId: MOCK_SSH_CONNECTION_ID,
+        },
+      ],
+    );
+
+    renderFusionSidebar('/chat/open-session');
+
+    // 只写 `SSH` 时，同一主机上的多个连接 / 同名远端目录在列表里长得完全一样；
+    // 分组头必须把连接名（mock 里是 dev-box）一并展示出来。
+    expect(await screen.findByText('SSH · dev-box')).not.toBeNull();
+  });
+
+  it('手机档不压缩 SSH 别名（抽屉接近全宽，没有让位压力）', async () => {
+    const restoreMatchMedia = installMatchMedia(640);
+    useAuthStore.setState({ accessToken: 'token-ssh' });
+    const [groups, trees] = createRemoteAppGroups();
+    setFusionSidebarChatGroups(groups, trees);
+
+    try {
+      renderFusionSidebar('/chat/open-session');
+      act(() => {
+        useUIStateStore.getState().setLeftSidebarOpen(true);
+      });
+
+      const label = await screen.findByText('SSH · dev-box');
+      const badge = label.closest('[data-ssh-connection-id]') as HTMLElement;
+
+      // 桌面侧栏最窄 244px，徽标得收到 120px 给分组标题让位；手机档的分组头在
+      // 近全宽抽屉里，别名没有让位压力，不该被无谓截断成「SSH · dev…」。
+      expect(badge.style.maxWidth).toBe('160px');
+    } finally {
+      restoreMatchMedia();
+    }
   });
 
   it('选择团队会话时保留 Team 工作台上下文', async () => {

@@ -340,6 +340,23 @@ export function ChatTopBar({
   const narrowViewport =
     barWidth === null ? narrowByViewport : barWidth < NARROW_BAR_WIDTH_THRESHOLD;
 
+  /**
+   * 右侧 pill 里「状态 chip」与「操作按钮」必须分组。
+   *
+   * 终端计数 chip（`>_ 16`，打开会话终端列表）和终端面板开关（`>_ 终端`）用的是
+   * **同一个 `>_` 字形**，两者只隔 2px 并排时会读成同一个控件——现场观感就是
+   * 「右上角一簇挤在一起，分不清彼此」。因此只要 chip 后面还有任何操作按钮，
+   * 就在两者之间插一条分隔线，把这一簇读成「状态 | 操作」两组。
+   */
+  const showTerminalsChip = showTerminalButton && terminalsChip != null;
+  const rightPillHasActions =
+    Boolean(onToggleTerminalPanel) ||
+    Boolean(onToggleReviewPanel) ||
+    Boolean(onToggleEditorMode) ||
+    Boolean(onOpenBrowser) ||
+    Boolean(onToggleEditorFullScreen) ||
+    !hideRightPanelToggle;
+
   return (
     <div
       ref={barRef}
@@ -352,7 +369,9 @@ export function ChatTopBar({
         // 一定不换行 — 一旦换行右侧 pill 会跑到下一行,而 SessionTerminalsPanel
         // 等 popover 是相对 pill 定位的,跟随换行就会显示在错乱位置。
         flexWrap: 'nowrap',
-        padding: sessionInfo ? '4px 8px' : compactDensity ? '4px 8px' : '6px 12px',
+        // 最右的「会话面板」原本只有 8px 内边距打底，紧挨着 pill 描边读起来像贴边；
+        // 10px 让最右按钮与面板边缘之间留出可辨的呼吸。
+        padding: sessionInfo ? '4px 10px' : compactDensity ? '4px 10px' : '6px 12px',
         borderBottom: '1px solid var(--border-subtle)',
         flexShrink: 0,
         background: 'var(--bg-overlay)',
@@ -629,23 +648,33 @@ export function ChatTopBar({
         </div>
       ) : null}
 
-      {/* Right group: terminal + panel — unified pill container */}
+      {/* Right group: 状态 chip + 面板开关 — unified pill container */}
       <div
         style={{
           display: 'flex',
           alignItems: 'center',
-          gap: 2,
+          // 这一簇原来只有 2px 间距 + 7px 内边距，四个 26px 的小控件连成一片，
+          // 现场观感是「挤成一排、分不清彼此」。4px 间距让每个控件的可点区域读得出来。
+          gap: 4,
           // todo anchor 存在时由其 margin-left:auto 把右 pill 一起推到右侧；
           // anchor 不存在时右 pill 自己负责对齐。
           marginLeft: todoController && todoDetailsId ? undefined : 'auto',
           flexShrink: 0,
-          padding: '2px 3px',
+          padding: '2px 4px',
           borderRadius: 8,
           background: 'var(--bg-overlay)',
           border: '1px solid var(--border-subtle)',
         }}
       >
-        {showTerminalButton && terminalsChip}
+        {showTerminalsChip ? terminalsChip : null}
+        {/* 状态 chip 与面板开关之间的分组线：两者都用 `>_` 字形，不分隔会读成一个控件。 */}
+        {showTerminalsChip && rightPillHasActions ? (
+          <span
+            aria-hidden="true"
+            data-testid="chat-top-bar-pill-divider"
+            className="chat-top-bar__pill-divider"
+          />
+        ) : null}
         {/* 终端面板切换 */}
         {onToggleTerminalPanel && (
           <button

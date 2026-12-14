@@ -400,6 +400,110 @@ describe('mergeStreamingEntryIntoHistoricalEntries', () => {
     ).toEqual([streamingEntry]);
   });
 
+  it('审批已乐观续跑时不被旧的暂停 attach 快照回退', () => {
+    const settledEntry = createEntry({
+      id: 'settled-permission-round',
+      role: 'assistant',
+      content: '处理中',
+      clientRequestId: 'request-1:assistant:1',
+      parts: [
+        {
+          id: 'tool-part',
+          type: 'tool',
+          toolCallId: 'tool-1',
+          toolName: 'bash',
+          input: { command: 'bun test' },
+          resumedAfterApproval: true,
+          status: 'running',
+        },
+      ],
+      status: 'completed',
+    });
+    const staleAttachEntry = createEntry({
+      id: 'live-attach',
+      role: 'assistant',
+      content: '处理中',
+      clientRequestId: 'request-1',
+      parts: [
+        {
+          id: 'tool-part',
+          type: 'tool',
+          toolCallId: 'tool-1',
+          toolName: 'bash',
+          input: { command: 'bun test' },
+          pendingPermissionRequestId: 'permission-1',
+          status: 'paused',
+        },
+      ],
+      status: 'streaming',
+    });
+
+    const liveEntryWithFreshContent = createEntry({
+      ...staleAttachEntry.message,
+      content: '处理中，任务正在继续',
+    });
+    const [mergedEntry] = mergeStreamingEntryIntoHistoricalEntries(
+      [settledEntry],
+      liveEntryWithFreshContent,
+      'live-attach',
+      'request-1',
+    );
+
+    expect(mergedEntry?.message.content).toBe('处理中，任务正在继续');
+    expect(mergedEntry?.message.parts?.find((part) => part.type === 'tool')).toMatchObject({
+      resumedAfterApproval: true,
+      status: 'running',
+    });
+  });
+
+  it('审批续跑后收到新工具结果时仍用已结算的实时卡片更新历史', () => {
+    const settledEntry = createEntry({
+      id: 'settled-permission-round',
+      role: 'assistant',
+      content: '处理中',
+      clientRequestId: 'request-1:assistant:1',
+      parts: [
+        {
+          id: 'tool-part',
+          type: 'tool',
+          toolCallId: 'tool-1',
+          toolName: 'bash',
+          input: { command: 'bun test' },
+          resumedAfterApproval: true,
+          status: 'running',
+        },
+      ],
+      status: 'completed',
+    });
+    const finalizedAttachEntry = createEntry({
+      id: 'live-attach',
+      role: 'assistant',
+      content: '完成',
+      clientRequestId: 'request-1',
+      parts: [
+        {
+          id: 'tool-part',
+          type: 'tool',
+          toolCallId: 'tool-1',
+          toolName: 'bash',
+          input: { command: 'bun test' },
+          output: '通过',
+          status: 'completed',
+        },
+      ],
+      status: 'streaming',
+    });
+
+    expect(
+      mergeStreamingEntryIntoHistoricalEntries(
+        [settledEntry],
+        finalizedAttachEntry,
+        'live-attach',
+        'request-1',
+      ),
+    ).toEqual([finalizedAttachEntry]);
+  });
+
   it('工具轮之后的实时消息插入到同请求派生轮之后且早于后续事件', () => {
     const toolRoundEntry = createEntry({
       id: 'tool-round-assistant-1',

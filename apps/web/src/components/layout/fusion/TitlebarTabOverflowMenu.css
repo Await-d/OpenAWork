@@ -1,0 +1,173 @@
+/* TitlebarTabOverflowMenu —— 顶栏「全部标签」收纳菜单。 */
+
+.titlebar-tab-overflow {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.titlebar-tab-overflow__trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  height: calc(var(--spacing-3) * 2 + var(--spacing-1));
+  padding: 0 var(--spacing-1);
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--fg-muted);
+  cursor: pointer;
+  transition:
+    background var(--dur-micro) var(--ease-micro),
+    border-color var(--dur-micro) var(--ease-micro),
+    color var(--dur-micro) var(--ease-micro),
+    transform var(--dur-micro) var(--ease-micro);
+}
+
+.titlebar-tab-overflow__trigger:hover,
+.titlebar-tab-overflow__trigger[aria-expanded='true'] {
+  border-color: var(--border-emphasis);
+  background: var(--bg-hover);
+  color: var(--fg-default);
+}
+
+.titlebar-tab-overflow__trigger:active {
+  transform: translateY(1px);
+}
+
+.titlebar-tab-overflow__trigger:focus-visible,
+.titlebar-tab-overflow__item:focus-visible,
+.titlebar-tab-overflow__close:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 4px var(--accent-subtle);
+}
+
+.titlebar-tab-overflow__count {
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+
+.titlebar-tab-overflow__panel {
+  position: absolute;
+  top: calc(100% + var(--spacing-1));
+  right: 0;
+  width: min(320px, calc(100vw - var(--spacing-4)));
+  padding: var(--spacing-1);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-md);
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-1);
+  z-index: 100;
+}
+
+.titlebar-tab-overflow__hint {
+  padding: var(--spacing-1) var(--spacing-2);
+  color: var(--fg-muted);
+  font-size: 11px;
+  font-weight: 560;
+}
+
+/* 标签多时面板不能无上界：超过半屏就内部滚动，避免面板比窗口还高。 */
+.titlebar-tab-overflow__list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  max-height: 50vh;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+
+.titlebar-tab-overflow__row {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-1);
+  border-radius: var(--radius-sm);
+}
+
+.titlebar-tab-overflow__row:hover {
+  background: var(--bg-hover);
+}
+
+.titlebar-tab-overflow__item {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-2);
+  flex: 1;
+  min-width: 0;
+  min-height: calc(var(--spacing-3) * 2 + var(--spacing-1));
+  padding: 0 var(--spacing-2);
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--fg-default);
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 560;
+  text-align: left;
+}
+
+.titlebar-tab-overflow__item[data-active='true'] {
+  color: var(--fg-strong);
+  font-weight: 680;
+}
+
+.titlebar-tab-overflow__pin {
+  flex-shrink: 0;
+  color: var(--accent);
+}
+
+.titlebar-tab-overflow__draft-dot {
+  flex-shrink: 0;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--fg-muted);
+  opacity: 0.6;
+}
+
+.titlebar-tab-overflow__label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 关闭按钮默认淡出，hover / 键盘聚焦时浮现：列表本身是「切换」为主的操作。 */
+.titlebar-tab-overflow__close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--fg-muted);
+  cursor: pointer;
+  opacity: 0;
+  transition:
+    opacity var(--dur-micro) var(--ease-micro),
+    color var(--dur-micro) var(--ease-micro),
+    background var(--dur-micro) var(--ease-micro);
+}
+
+.titlebar-tab-overflow__row:hover .titlebar-tab-overflow__close,
+.titlebar-tab-overflow__close:focus-visible {
+  opacity: 1;
+}
+
+.titlebar-tab-overflow__close:hover {
+  background: var(--bg-overlay);
+  color: var(--fg-default);
+}

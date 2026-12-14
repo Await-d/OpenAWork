@@ -6,6 +6,16 @@ export type ChatView = 'home' | 'session';
 export type SessionTabType = 'session' | 'draft';
 export type WorkbenchLayoutMode = 'classic' | 'fusion';
 
+/**
+ * 顶部标签栏排序模式。
+ *
+ * - `manual`：打开顺序 + 用户拖拽结果（历史行为，默认值）；
+ * - `recency`：按会话最近活跃（`updated_at` 降序）自动排列。
+ *
+ * 两种模式都受「置顶工作区」影响：置顶工作区的标签整组前置，模式只决定组内顺序。
+ */
+export type TitlebarTabSortMode = 'manual' | 'recency';
+
 export interface SessionTab {
   readonly id: string;
   readonly type: SessionTabType;
@@ -14,6 +24,26 @@ export interface SessionTab {
   readonly workspacePath?: string;
   readonly createdAt: number;
   readonly streaming?: boolean;
+  /**
+   * 最近一次被激活（或被打开）的时刻（毫秒）。
+   *
+   * 只服务于「标签打开上限」的淘汰决策：超限时淘汰最久未激活的那一个。旧持久化
+   * 数据没有这个字段，读取端退化为 `createdAt`（见 `ui-state-helpers` 的 tabRecency），
+   * 因此不需要 migrate。
+   */
+  readonly lastActiveAt?: number;
+}
+
+/**
+ * 「标签因打开上限被自动关闭」的提示载荷（瞬态，不进持久化）。
+ *
+ * `nonce` 不可省：连续淘汰同名标签（比如两个工作区里同名的会话）时，只有载荷
+ * 本身变化才会重新触发一次 toast，否则第二次淘汰会被当成同一个状态直接吞掉。
+ */
+export interface EvictedTitlebarTabNotice {
+  readonly tabId: string;
+  readonly title: string;
+  readonly nonce: number;
 }
 
 /**
@@ -128,8 +158,33 @@ export interface UIStateStore {
   selectTab: (tabId: string) => SessionTab | null;
   selectAdjacentTab: (direction: 'previous' | 'next') => SessionTab | null;
   reorderTabs: (fromIndex: number, toIndex: number) => void;
+  /**
+   * 按给定 id 顺序**整体重写** `tabs` 数组。
+   *
+   * 只有一个正当用途：自动排序（recency）下用户开始拖拽时，先把「当前视觉顺序」
+   * 固化进数组，再切回手动模式——否则 `reorderTabs` 的下标会指向数组里的旧位置，
+   * 拖一下跳两格。id 集合与现有 `tabs` 不一致时整体忽略（防御脏调用）。
+   */
+  applyTabOrder: (orderedTabIds: readonly string[]) => void;
   updateTabTitle: (tabId: string, title: string) => void;
+  /**
+   * 按会话 id 批量对齐会话标签的标题（键为 sessionId）。
+   *
+   * `updateTabTitle` 按标签 id 单点更新、只服务「当前路由会话」；非激活标签没有
+   * 任何调用点，于是它们永远停在创建时 / 离开时的标题上（会话标题是首条消息之后
+   * 由网关异步生成的）。这个入口让标签栏在会话列表刷新时一次对齐全部标签。
+   */
+  syncSessionTabTitles: (titles: ReadonlyMap<string, string>) => void;
   updateTabStreaming: (sessionId: string, streaming: boolean) => void;
+
+  /**
+   * 最近一次因「打开上限」被自动关闭的标签（瞬态，不持久化）。
+   *
+   * 淘汰发生在 store 里，但提示只能由 UI 发（store 不碰 toast）。顶层标签栏
+   * 订阅它，弹一次提示后立即调 `clearLastEvictedTab`，避免刷新 / 重挂载时重放。
+   */
+  lastEvictedTab: EvictedTitlebarTabNotice | null;
+  clearLastEvictedTab: () => void;
 
   teamNewSessionSignal: { teamWorkspaceId: string; nonce: number } | null;
   triggerTeamNewSession: (teamWorkspaceId: string) => void;
@@ -162,6 +217,32 @@ export interface UIStateStore {
    */
   setPinnedSessions: (ids: string[]) => void;
   isPinned: (id: string) => boolean;
+
+  // 顶部标签栏排序（跨端偏好，走显示偏好通道）
+  /**
+   * 标签栏排序模式：
+   * - `manual`（默认）：保持打开顺序 + 用户拖拽结果，与历史行为一致；
+   * - `recency`：按会话最近活跃（`updated_at` 降序）自动排列，活跃的排前面。
+   *
+   * 排序只影响**渲染顺序**，不改 `tabs` 数组本身——拖拽索引、持久化顺序与
+   * `reorderTabs` 的语义都绑定在数组上。
+   */
+  titlebarTabSortMode: TitlebarTabSortMode;
+  setTitlebarTabSortMode: (mode: TitlebarTabSortMode) => void;
+
+  // 置顶工作区（用户意图，跨端恢复）
+  /**
+   * 置顶工作区键列表，键为 `getWorkspaceGroupKey(workspacePath, sshConnectionId)`
+   * 的输出（与侧栏分组键同源，本地工作区是裸路径、远端是 `连接id::路径`）。
+   *
+   * 语义：命中的工作区在**标签栏**里整组前置（组内顺序由排序模式决定），
+   * 在**侧栏**里整组排到最前；未绑定工作区的分组不参与置顶。
+   */
+  pinnedWorkspaces: string[];
+  togglePinnedWorkspace: (workspaceKey: string) => void;
+  /** 整体写入置顶工作区列表（远端回灌用，整包替换语义）。 */
+  setPinnedWorkspaces: (keys: string[]) => void;
+  isWorkspacePinned: (workspaceKey: string) => boolean;
 
   /** 会话侧栏中被折叠的工作区分组键（持久化，跨会话保留折叠状态）。 */
   collapsedSessionGroups: string[];

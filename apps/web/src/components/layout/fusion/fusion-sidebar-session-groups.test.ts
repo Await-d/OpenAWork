@@ -285,3 +285,57 @@ describe('countRunningSessions', () => {
     expect(countRunningSessions([])).toBe(0);
   });
 });
+
+describe('buildFusionChatGroups — 置顶工作区排序', () => {
+  const EMPTY_A = makeGroup('/repo/a', []);
+  const EMPTY_B = makeGroup('/repo/b', []);
+  const EMPTY_C = makeGroup('/repo/c', []);
+
+  function build(pinnedWorkspaceKeys?: readonly string[]) {
+    return buildFusionChatGroups({
+      groupedSessions: [EMPTY_A, EMPTY_B, EMPTY_C],
+      groupedSessionTrees: [
+        makeTreeGroup('/repo/a', []),
+        makeTreeGroup('/repo/b', []),
+        makeTreeGroup('/repo/c', []),
+      ],
+      sessionCountByWorkspace: new Map([
+        ['/repo/a', 0],
+        ['/repo/b', 0],
+        ['/repo/c', 0],
+      ]),
+      isSearching: false,
+      ...(pinnedWorkspaceKeys ? { pinnedWorkspaceKeys } : {}),
+    });
+  }
+
+  it('置顶工作区整组排到最前，顺序 = 置顶顺序', () => {
+    // 基线：三个空组按名称字母序 a / b / c。
+    expect(build().map((row) => row.key)).toEqual(['/repo/a', '/repo/b', '/repo/c']);
+
+    expect(build(['/repo/c', '/repo/a']).map((row) => row.key)).toEqual([
+      '/repo/c',
+      '/repo/a',
+      '/repo/b',
+    ]);
+  });
+
+  it('置顶压过「活跃分组优先」：有会话的未置顶组不能把置顶组顶下去', () => {
+    const activeB = makeGroup('/repo/b', [ROOT_A]);
+    const rows = buildFusionChatGroups({
+      groupedSessions: [EMPTY_A, activeB],
+      groupedSessionTrees: [
+        makeTreeGroup('/repo/a', []),
+        makeTreeGroup('/repo/b', [makeNode(ROOT_A)]),
+      ],
+      sessionCountByWorkspace: new Map([
+        ['/repo/a', 0],
+        ['/repo/b', 1],
+      ]),
+      isSearching: false,
+      pinnedWorkspaceKeys: ['/repo/a'],
+    });
+
+    expect(rows.map((row) => row.key)).toEqual(['/repo/a', '/repo/b']);
+  });
+});

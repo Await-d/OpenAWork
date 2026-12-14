@@ -24,6 +24,7 @@ function resetUiState(): void {
 
 interface OpenerSpies {
   readonly collapseWorkspaceToPanel: Mock<() => void>;
+  readonly openMobileBrowserPanel: Mock<() => void>;
   readonly openPreviewPanel: Mock<() => void>;
   readonly setBrowserPreviewUrl: Mock<(url: string | null) => void>;
   readonly setEditorMode: Mock<(value: boolean) => void>;
@@ -37,8 +38,15 @@ function renderOpener(
   const openPreviewPanel = vi.fn(() => {
     useUIStateStore.getState().setSidePanelActiveTab('preview');
   });
+  // 与 ChatPage 的 openMobileBrowserPanel 同语义：切到移动端底部面板的「浏览器」tab。
+  // 必须是 `browser` —— 移动端 tab 集不含 `preview`，写 `preview` 会被收敛成 `review`。
+  const openMobileBrowserPanel = vi.fn(() => {
+    useUIStateStore.getState().setSidePanelActiveTab('browser');
+    useUIStateStore.getState().setReviewPanelOpened(true);
+  });
   const spies: OpenerSpies = {
     collapseWorkspaceToPanel: vi.fn<() => void>(),
+    openMobileBrowserPanel,
     openPreviewPanel,
     setBrowserPreviewUrl: vi.fn<(url: string | null) => void>(),
     setEditorMode: vi.fn<(value: boolean) => void>(),
@@ -48,13 +56,15 @@ function renderOpener(
     browserPreviewUrl: null,
     dockOwnsWorkspacePanels: true,
     editorMode: false,
+    isMobileViewport: false,
     ...spies,
     ...overrides,
+    openMobileBrowserPanel,
     openPreviewPanel,
   };
 
   const { result } = renderHook(() => useOpenFusionBrowserPreview(options));
-  return { ...spies, openPreviewPanel, result };
+  return { ...spies, openMobileBrowserPanel, openPreviewPanel, result };
 }
 
 beforeEach(() => {
@@ -72,6 +82,7 @@ describe('resolveFusionBrowserPreviewRoute', () => {
     expect(
       resolveFusionBrowserPreviewRoute({
         dockOwnsWorkspacePanels: true,
+        isMobileViewport: false,
         hasPreviewUrl: false,
         workspacePromoted: false,
       }),
@@ -80,15 +91,41 @@ describe('resolveFusionBrowserPreviewRoute', () => {
     expect(
       resolveFusionBrowserPreviewRoute({
         dockOwnsWorkspacePanels: true,
+        isMobileViewport: false,
         hasPreviewUrl: false,
         workspacePromoted: true,
       }),
     ).toEqual({ kind: 'dock', returnToPanel: true });
   });
 
-  it('经典布局 / 移动端走主内容区，仅在无地址时填兜底地址', () => {
+  it('移动端优先路由到底部面板的浏览器 tab，压过停靠 / 主内容区两种承载', () => {
+    // `dockOwnsWorkspacePanels` 在移动端恒为 false，两个取值都验一遍防回归：
+    // 一旦有人把移动端重新并进桌面分支，这条会立刻失败。
+    for (const dockOwnsWorkspacePanels of [true, false]) {
+      expect(
+        resolveFusionBrowserPreviewRoute({
+          dockOwnsWorkspacePanels,
+          isMobileViewport: true,
+          hasPreviewUrl: false,
+          workspacePromoted: false,
+        }),
+      ).toEqual({ kind: 'mobile-panel', returnToPanel: false });
+    }
+
+    expect(
+      resolveFusionBrowserPreviewRoute({
+        dockOwnsWorkspacePanels: false,
+        isMobileViewport: true,
+        hasPreviewUrl: true,
+        workspacePromoted: true,
+      }),
+    ).toEqual({ kind: 'mobile-panel', returnToPanel: true });
+  });
+
+  it('经典布局走主内容区，仅在无地址时填兜底地址', () => {
     const routeWithoutUrl = resolveFusionBrowserPreviewRoute({
       dockOwnsWorkspacePanels: false,
+      isMobileViewport: false,
       hasPreviewUrl: false,
       workspacePromoted: false,
     });
@@ -98,6 +135,7 @@ describe('resolveFusionBrowserPreviewRoute', () => {
     expect(
       resolveFusionBrowserPreviewRoute({
         dockOwnsWorkspacePanels: false,
+        isMobileViewport: false,
         hasPreviewUrl: true,
         workspacePromoted: true,
       }),
@@ -132,6 +170,7 @@ describe('useOpenFusionBrowserPreview', () => {
 
     expect(useUIStateStore.getState().sidePanelActiveTab).toBe('preview');
     expect(spies.openPreviewPanel).toHaveBeenCalledTimes(1);
+    expect(spies.openMobileBrowserPanel).not.toHaveBeenCalled();
     expect(spies.collapseWorkspaceToPanel).not.toHaveBeenCalled();
     expect(spies.setBrowserPreviewUrl).not.toHaveBeenCalled();
     expect(useUIStateStore.getState().browserPreviewUrlByWorkspace).toEqual({});
@@ -163,7 +202,59 @@ describe('useOpenFusionBrowserPreview', () => {
     expect(useUIStateStore.getState().browserPreviewUrlByWorkspace).toEqual({});
   });
 
-  it('经典布局 / 移动端无地址：保留兜底地址并打开主内容区浏览器', () => {
+  it('移动端无地址：切到底部面板的浏览器 tab，绝不开主内容区大屏', () => {
+    const { result, ...spies } = renderOpener({ isMobileViewport: true });
+
+    result.current();
+
+    expect(spies.openMobileBrowserPanel).toHaveBeenCalledTimes(1);
+    expect(useUIStateStore.getState().sidePanelActiveTab).toBe('browser');
+    expect(useUIStateStore.getState().reviewPanelOpened).toBe(true);
+    // 关键回归点：不得回落到桌面那套承载，也不得伪造地址。
+    expect(spies.openPreviewPanel).not.toHaveBeenCalled();
+    expect(spies.setEditorMode).not.toHaveBeenCalled();
+    expect(spies.setEditorPaneTab).not.toHaveBeenCalled();
+    expect(spies.setBrowserPreviewUrl).not.toHaveBeenCalled();
+  });
+
+  it('移动端已有地址：同样只切底部面板，不写地址', () => {
+    const { result, ...spies } = renderOpener({
+      isMobileViewport: true,
+      browserPreviewUrl: PREVIEW_URL,
+    });
+
+    result.current();
+
+    expect(spies.openMobileBrowserPanel).toHaveBeenCalledTimes(1);
+    expect(spies.setBrowserPreviewUrl).not.toHaveBeenCalled();
+    expect(spies.setEditorMode).not.toHaveBeenCalled();
+  });
+
+  it('移动端显式地址：写入地址桶并切底部面板（agent 打开浏览器的主路径）', () => {
+    const { result, ...spies } = renderOpener({ isMobileViewport: true });
+
+    result.current('http://localhost:5173/');
+
+    expect(spies.setBrowserPreviewUrl).toHaveBeenCalledWith('http://localhost:5173/');
+    expect(spies.openMobileBrowserPanel).toHaveBeenCalledTimes(1);
+    expect(useUIStateStore.getState().sidePanelActiveTab).toBe('browser');
+    expect(spies.setEditorMode).not.toHaveBeenCalled();
+  });
+
+  it('移动端提升态：先收回主内容区再切底部面板', () => {
+    const { result, ...spies } = renderOpener({ isMobileViewport: true, editorMode: true });
+
+    result.current();
+
+    expect(spies.collapseWorkspaceToPanel).toHaveBeenCalledTimes(1);
+    expect(spies.openMobileBrowserPanel).toHaveBeenCalledTimes(1);
+    expect(spies.collapseWorkspaceToPanel.mock.invocationCallOrder[0]).toBeLessThan(
+      spies.openMobileBrowserPanel.mock.invocationCallOrder[0] ?? 0,
+    );
+    expect(spies.setEditorMode).not.toHaveBeenCalled();
+  });
+
+  it('经典布局无地址：保留兜底地址并打开主内容区浏览器', () => {
     const { result, ...spies } = renderOpener({ dockOwnsWorkspacePanels: false });
 
     result.current();
@@ -172,10 +263,11 @@ describe('useOpenFusionBrowserPreview', () => {
     expect(spies.setEditorMode).toHaveBeenCalledWith(true);
     expect(spies.setEditorPaneTab).toHaveBeenCalledWith('browser');
     expect(spies.openPreviewPanel).not.toHaveBeenCalled();
+    expect(spies.openMobileBrowserPanel).not.toHaveBeenCalled();
     expect(useUIStateStore.getState().sidePanelActiveTab).toBe('review');
   });
 
-  it('经典布局 / 移动端已有地址：不再填入兜底地址', () => {
+  it('经典布局已有地址：不再填入兜底地址', () => {
     const { result, ...spies } = renderOpener({
       browserPreviewUrl: PREVIEW_URL,
       dockOwnsWorkspacePanels: false,

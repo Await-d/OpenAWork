@@ -13,6 +13,14 @@ export interface QueuedComposerMessage {
 
 export interface ChatComposerQueueProps {
   readonly queuedMessages: readonly QueuedComposerMessage[];
+  /**
+   * 上移 / 下移一位。
+   *
+   * 缺省时不渲染该操作（team 端等未接入此能力的宿主仍按纯排队语义展示）。
+   * 顺序的**真相源在网关**：这里只发起调整，落库与跨端广播都由网关完成，
+   * 因此另一个端与网关自己的自动续跑拿到的是同一份顺序。
+   */
+  readonly onMoveQueuedMessage?: (id: string, direction: 'down' | 'up') => void;
   readonly onRemoveQueuedMessage: (id: string) => void;
   readonly onRestoreQueuedMessage?: (id: string) => void;
   /**
@@ -37,13 +45,19 @@ export interface ChatComposerQueueProps {
  * 展开态是默认：用户刚按下 Enter 排了一条消息，最想知道的就是「它还在不在、什么时候
  * 发」。折叠头始终显示条数，收起后仍能一眼看到队列规模。
  *
- * 每一行的三个操作对应三种**完全不同**的意图，缺一不可：
+ * 每一行的四个操作对应**完全不同**的意图，缺一不可：
+ * - 「上移 / 下移」：只改先后次序（谁先发），不动条目本身；
  * - 「立刻发送」：插到当前回合中间（网关在下个工具边界落库）；
  * - 「编辑」：恢复到输入框，改完再发（条目同时出队，避免出现两份）；
  * - 「移除」：不要了。
+ *
+ * 上移 / 下移刻意做成按钮而不是拖拽：队列面板同时出现在桌面端与触屏 Web 上，
+ * 原生 HTML5 拖放在触屏不可用，而引入拖拽库只为几行文本不值当。按钮还有额外好处
+ * ——键盘可达、边界状态（队首 / 队尾）能显式表达。
  */
 export function ChatComposerQueue({
   queuedMessages,
+  onMoveQueuedMessage,
   onRemoveQueuedMessage,
   onRestoreQueuedMessage,
   onSteerQueuedMessage,
@@ -94,8 +108,10 @@ export function ChatComposerQueue({
 
       {expanded && (
         <ul className="composer-queue-list">
-          {queuedMessages.map((item) => {
+          {queuedMessages.map((item, index) => {
             const steering = item.deliveryMode === 'steering';
+            const atFirst = index === 0;
+            const atLast = index === queuedMessages.length - 1;
             return (
               <li
                 key={item.id}
@@ -123,6 +139,56 @@ export function ChatComposerQueue({
                   </span>
                 )}
                 <span className="composer-queue-item-actions">
+                  {onMoveQueuedMessage && queuedMessages.length > 1 && (
+                    <>
+                      <button
+                        type="button"
+                        className={`composer-queue-icon-button${atFirst ? ' unavailable' : ''}`}
+                        onClick={() => {
+                          // 队首不可再上移：与「立刻发送」同一处理——保留可见与 hover 提示，
+                          // 只吞掉点击（真 disabled 在部分浏览器不触发 hover，提示就看不到了）。
+                          if (atFirst) return;
+                          onMoveQueuedMessage(item.id, 'up');
+                        }}
+                        title={atFirst ? '已经在队首' : '上移一位，更早发出'}
+                        aria-label="上移一位"
+                        aria-disabled={atFirst ? true : undefined}
+                      >
+                        <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
+                          <path
+                            d="M4 10l4-4 4 4"
+                            fill="none"
+                            stroke="currentColor"
+                            strokeWidth="1.6"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                          />
+                        </svg>
+                      </button>
+                      <button
+                        type="button"
+                        className={`composer-queue-icon-button${atLast ? ' unavailable' : ''}`}
+                        onClick={() => {
+                          if (atLast) return;
+                          onMoveQueuedMessage(item.id, 'down');
+                        }}
+                        title={atLast ? '已经在队尾' : '下移一位，更晚发出'}
+                        aria-label="下移一位"
+                        aria-disabled={atLast ? true : undefined}
+                      >
+                        <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
+                          <path
+                            d="M4 6l4 4 4-4"
+                            fill="none"
+                            stroke="currentColor"
+                            strokeWidth="1.6"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                          />
+                        </svg>
+                      </button>
+                    </>
+                  )}
                   {onSteerQueuedMessage && !steering && (
                     <button
                       type="button"

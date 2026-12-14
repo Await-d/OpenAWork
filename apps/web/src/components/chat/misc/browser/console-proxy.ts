@@ -14,10 +14,18 @@
  *     一律脱敏成 `***` 再上报——控制台内容可能被用户复制粘贴到别处。
  *  3. **不能撑爆内存**：请求/响应体各截断到 8KB，并标记 truncated。
  */
-export function injectConsoleProxy(iframeWindow: Window): void {
-  try {
-    const script = iframeWindow.document.createElement('script');
-    script.textContent = `
+/**
+ * 生成注入到 iframe 的代理脚本。
+ *
+ * 抽成纯函数只为一件事：**让「劫持了哪些 API」可被测试断言**。脚本要跑在被观测页面的
+ * window 里，node 环境无法执行它；而漏加一个 API（比如忘了 `console.table`）在运行时
+ * 表现为「这条日志就是不出现」，没有任何报错、没有任何控制台警告。用清单式断言把覆盖面
+ * 钉住，是这类字符串注入唯一可自动化的一部分。
+ *
+ * 行为级验证仍需真实浏览器（见 `harness/` 与 `docs/browser-preview.md`）。
+ */
+export function buildConsoleProxyScript(): string {
+  return `
       (function() {
         // 防御策略:每段独立 try-catch,任何一段失败都不影响其他;
         // 不覆盖 history.pushState/replaceState(很多 userscript 也猴补丁这俩,
@@ -28,14 +36,29 @@ export function injectConsoleProxy(iframeWindow: Window): void {
         catch(e) { window[marker] = true; }
 
         // ── console 代理 ────────────────────────────────────────────
+        // 覆盖 DevTools 里用户真正会用的那些方法。漏掉一个的表现是「这条日志
+        // 就是不出现」，没有任何报错——所以宁可多接，也不要让用户怀疑工具。
         try {
           var origConsole = {
             log: console.log,
             info: console.info,
             warn: console.warn,
             error: console.error,
-            debug: console.debug
+            debug: console.debug,
+            table: console.table,
+            trace: console.trace,
+            dir: console.dir,
+            group: console.group,
+            groupCollapsed: console.groupCollapsed,
+            groupEnd: console.groupEnd,
+            assert: console.assert,
+            count: console.count,
+            countReset: console.countReset,
+            time: console.time,
+            timeEnd: console.timeEnd,
+            timeLog: console.timeLog
           };
+
           function stringify(args) {
             return Array.from(args).map(function(a) {
               if (a === null) return 'null';
@@ -46,15 +69,212 @@ export function injectConsoleProxy(iframeWindow: Window): void {
               return String(a);
             }).join(' ');
           }
+
+          /**
+           * 分组缩进。group 之后的所有输出缩进两格，groupEnd 收回。
+           *
+           * 深度上限 8 层：页面里写出递归 group（忘了 groupEnd）时不至于把单条日志
+           * 撑成几百个空格，也不会让 indented() 变成 O(深度) 的字符串拼接热点。
+           */
+          var groupDepth = 0;
+          var GROUP_INDENT = '  ';
+          var GROUP_DEPTH_LIMIT = 8;
+          function indented(text) {
+            if (groupDepth <= 0) return text;
+            var prefix = '';
+            var depth = groupDepth < GROUP_DEPTH_LIMIT ? groupDepth : GROUP_DEPTH_LIMIT;
+            for (var i = 0; i < depth; i++) prefix += GROUP_INDENT;
+            return prefix + text;
+          }
+
+          function emit(level, message) {
+            try {
+              parent.postMessage(
+                { type: 'oaw-console', level: level, message: indented(message) },
+                '*'
+              );
+            } catch(e) {}
+          }
+
+          // 基础五档
           ['log','info','warn','error','debug'].forEach(function(level) {
             var orig = origConsole[level];
             console[level] = function() {
               try { orig.apply(console, arguments); } catch(e) {}
-              try {
-                parent.postMessage({ type: 'oaw-console', level: level, message: stringify(arguments) }, '*');
-              } catch(e) {}
+              emit(level, stringify(arguments));
             };
           });
+
+          /**
+           * console.table：按 DevTools 的「(index) + 列名」TSV 口径输出。
+           *
+           * 不用 JSON —— 表格的价值就是「一行一个对象、列对齐」，摊平成嵌套 JSON
+           * 反而看不出哪一列是什么。列名取所有行的并集（首见顺序），与 DevTools 一致。
+           */
+          function stringifyTable(data, columns) {
+            try {
+              if (data === null || data === undefined) return String(data);
+              var rows;
+              if (Array.isArray(data)) {
+                rows = data;
+              } else if (typeof data === 'object') {
+                rows = [];
+                for (var key in data) {
+                  if (!Object.prototype.hasOwnProperty.call(data, key)) continue;
+                  rows.push(data[key]);
+                }
+              } else {
+                return String(data);
+              }
+              if (rows.length === 0) return '(empty table)';
+
+              var cols = [];
+              if (Array.isArray(columns) && columns.length > 0) {
+                for (var c = 0; c < columns.length; c++) cols.push(String(columns[c]));
+              } else {
+                var seen = {};
+                for (var r = 0; r < rows.length; r++) {
+                  var row = rows[r];
+                  if (row === null || typeof row !== 'object') continue;
+                  for (var name in row) {
+                    if (!Object.prototype.hasOwnProperty.call(row, name)) continue;
+                    if (seen[name]) continue;
+                    seen[name] = true;
+                    cols.push(name);
+                  }
+                }
+              }
+              if (cols.length === 0) return '(index) ' + rows.length + ' items';
+
+              var lines = ['(index)\\t' + cols.join('\\t')];
+              for (var i = 0; i < rows.length; i++) {
+                var item = rows[i];
+                var cells = [String(i)];
+                for (var j = 0; j < cols.length; j++) {
+                  var value;
+                  try {
+                    value = item === null || item === undefined ? undefined : item[cols[j]];
+                  } catch(e) {
+                    // getter 抛错不该让整张表消失
+                    value = '[getter threw]';
+                  }
+                  cells.push(value === undefined ? '' : String(value));
+                }
+                lines.push(cells.join('\\t'));
+              }
+              return lines.join('\\n');
+            } catch(e) {
+              return '[table]';
+            }
+          }
+
+          console.table = function(data, columns) {
+            try { origConsole.table.apply(console, arguments); } catch(e) {}
+            emit('log', stringifyTable(data, columns));
+          };
+
+          /**
+           * console.trace：正文之后附调用栈。
+           *
+           * 栈取自 new Error().stack，首行是 Error 本身（去掉以免与正文混淆），
+           * 只留前 10 帧 —— 注入脚本拿不到 source map，长栈对用户没有额外价值，
+           * 反而把一条日志撑成几十行。
+           */
+          console.trace = function() {
+            try { origConsole.trace.apply(console, arguments); } catch(e) {}
+            var text = stringify(arguments);
+            var stack = '';
+            try {
+              var raw = new Error().stack || '';
+              var frames = raw.split('\\n');
+              if (frames.length > 1) {
+                stack = frames.slice(1, 11).join('\\n');
+              }
+            } catch(e) {}
+            emit('log', 'Trace:' + (text ? ' ' + text : '') + (stack ? '\\n' + stack : ''));
+          };
+
+          // console.dir：与 log 同口径（对象走 JSON）。单独接是因为它默认不在
+          // 上面那五档里，不接就完全不显示。
+          console.dir = function() {
+            try { origConsole.dir.apply(console, arguments); } catch(e) {}
+            emit('log', stringify(arguments));
+          };
+
+          // 分组：开组时把组名当一条日志，其后的输出缩进
+          console.group = function() {
+            try { origConsole.group.apply(console, arguments); } catch(e) {}
+            var label = stringify(arguments);
+            if (label) emit('log', label);
+            if (groupDepth < GROUP_DEPTH_LIMIT) groupDepth += 1;
+          };
+          console.groupCollapsed = function() {
+            try { origConsole.groupCollapsed.apply(console, arguments); } catch(e) {}
+            var label = stringify(arguments);
+            if (label) emit('log', label);
+            if (groupDepth < GROUP_DEPTH_LIMIT) groupDepth += 1;
+          };
+          console.groupEnd = function() {
+            try { origConsole.groupEnd.apply(console, arguments); } catch(e) {}
+            if (groupDepth > 0) groupDepth -= 1;
+          };
+
+          /**
+           * assert：只在断言失败时输出，且必须是 error 级。
+           *
+           * 成功时静默是 assert 的语义 —— 每次都发一条「通过了」会让面板被淹没，
+           * 而那正是用户开 assert 想避免的噪声。
+           */
+          console.assert = function(condition) {
+            try { origConsole.assert.apply(console, arguments); } catch(e) {}
+            if (condition) return;
+            var rest = Array.prototype.slice.call(arguments, 1);
+            emit('error', 'Assertion failed' + (rest.length > 0 ? ': ' + stringify(rest) : ''));
+          };
+
+          // count / countReset：标签缺省为 'default'，与 DevTools 一致
+          var counters = {};
+          function counterKey(label) {
+            return label === undefined ? 'default' : String(label);
+          }
+          console.count = function(label) {
+            try { origConsole.count.apply(console, arguments); } catch(e) {}
+            var key = counterKey(label);
+            counters[key] = (counters[key] || 0) + 1;
+            emit('log', key + ': ' + counters[key]);
+          };
+          console.countReset = function(label) {
+            try { origConsole.countReset.apply(console, arguments); } catch(e) {}
+            counters[counterKey(label)] = 0;
+          };
+
+          // time / timeLog / timeEnd：未 start 就 end 时静默（DevTools 也只警告）
+          var timers = {};
+          console.time = function(label) {
+            try { origConsole.time.apply(console, arguments); } catch(e) {}
+            timers[counterKey(label)] = Date.now();
+          };
+          console.timeLog = function(label) {
+            try { origConsole.timeLog.apply(console, arguments); } catch(e) {}
+            var key = counterKey(label);
+            var startedAt = timers[key];
+            if (startedAt === undefined) return;
+            var rest = Array.prototype.slice.call(arguments, 1);
+            emit(
+              'log',
+              key + ': ' + (Date.now() - startedAt) + 'ms' +
+                (rest.length > 0 ? ' ' + stringify(rest) : '')
+            );
+          };
+          console.timeEnd = function(label) {
+            try { origConsole.timeEnd.apply(console, arguments); } catch(e) {}
+            var key = counterKey(label);
+            var startedAt = timers[key];
+            if (startedAt === undefined) return;
+            var elapsed = Date.now() - startedAt;
+            delete timers[key];
+            emit('log', key + ': ' + elapsed + 'ms');
+          };
         } catch(e) {}
 
         // ── 错误捕获(addEventListener 而非 onerror,避免覆盖现有 handler)──
@@ -421,8 +641,173 @@ export function injectConsoleProxy(iframeWindow: Window): void {
             }
           }
         } catch(e) {}
+
+        /**
+         * ── WebSocket 钩子 ──────────────────────────────────────────
+         *
+         * **只上报连接生命周期（open / close / error），不上报 message。**
+         *
+         * 这不是偷懒：WS 本来就是流式高频，一个聊天类页面每秒几十条消息，逐条
+         * 塞进网络面板会直接把它打死（面板是"列表 + 归并"模型，不是日志流）。
+         * 而用户真正需要从面板里回答的问题是「为什么没数据」—— 那 99% 是连接
+         * 没建立或中途断了。消息内容属于另一个功能（需要 UI 支持展开流），
+         * 不该用半成品的形式塞进来。
+         */
+        try {
+          if (typeof window.WebSocket === 'function') {
+            var OrigWS = window.WebSocket;
+            var WrappedWS = function(url, protocols) {
+              var socket = protocols === undefined
+                ? new OrigWS(url)
+                : new OrigWS(url, protocols);
+              var networkId = nextNetworkId();
+              var startedAt = Date.now();
+              var targetUrl = String(url);
+              try {
+                socket.addEventListener('open', function() {
+                  postNetwork({
+                    networkId: networkId,
+                    source: 'websocket',
+                    method: 'WS',
+                    url: targetUrl,
+                    status: 101,
+                    statusText: 'Switching Protocols',
+                    ok: true,
+                    durationMs: Date.now() - startedAt
+                  });
+                });
+                socket.addEventListener('error', function() {
+                  postNetwork({
+                    networkId: networkId,
+                    source: 'websocket',
+                    method: 'WS',
+                    url: targetUrl,
+                    durationMs: Date.now() - startedAt,
+                    errorMessage: 'WebSocket error'
+                  });
+                });
+                socket.addEventListener('close', function(event) {
+                  var payload = {
+                    networkId: networkId,
+                    source: 'websocket',
+                    method: 'WS',
+                    url: targetUrl,
+                    statusText: (event && event.reason) || 'Closed',
+                    durationMs: Date.now() - startedAt
+                  };
+                  // 不用对象展开（spread）：本脚本整体是 ES5 写法，注入到页面后一旦
+                  // 出现语法错误，**整个 IIFE 都不会执行**，连 console 代理一起失效。
+                  var code = event && typeof event.code === 'number' ? event.code : undefined;
+                  if (code !== undefined) payload.status = code;
+                  postNetwork(payload);
+                });
+              } catch(e) {}
+              return socket;
+            };
+            // 原型共享：socket instanceof WebSocket 必须仍然成立，否则页面里
+            // 那些 if (x instanceof WebSocket) 的分支会全部走错。
+            WrappedWS.prototype = OrigWS.prototype;
+            ['CONNECTING', 'OPEN', 'CLOSING', 'CLOSED'].forEach(function(key) {
+              try { WrappedWS[key] = OrigWS[key]; } catch(e) {}
+            });
+            window.WebSocket = WrappedWS;
+          }
+        } catch(e) {}
+
+        /**
+         * ── EventSource 钩子 ────────────────────────────────────────
+         *
+         * 与 WebSocket 同一口径：只上报 open / error，不逐条上报 message。
+         * SSE 的 error 事件语义特殊 —— 浏览器会自动重连，因此它同时代表
+         * 「连接失败」与「正在重连」，这里如实标注而不擅自判定为失败。
+         */
+        try {
+          if (typeof window.EventSource === 'function') {
+            var OrigES = window.EventSource;
+            var WrappedES = function(url, config) {
+              var source = config === undefined ? new OrigES(url) : new OrigES(url, config);
+              var networkId = nextNetworkId();
+              var startedAt = Date.now();
+              var targetUrl = String(url);
+              try {
+                source.addEventListener('open', function() {
+                  postNetwork({
+                    networkId: networkId,
+                    source: 'eventsource',
+                    method: 'SSE',
+                    url: targetUrl,
+                    status: 200,
+                    statusText: 'OK',
+                    ok: true,
+                    durationMs: Date.now() - startedAt
+                  });
+                });
+                source.addEventListener('error', function() {
+                  postNetwork({
+                    networkId: networkId,
+                    source: 'eventsource',
+                    method: 'SSE',
+                    url: targetUrl,
+                    durationMs: Date.now() - startedAt,
+                    errorMessage: 'EventSource error (浏览器会自动重连)'
+                  });
+                });
+              } catch(e) {}
+              return source;
+            };
+            WrappedES.prototype = OrigES.prototype;
+            ['CONNECTING', 'OPEN', 'CLOSED'].forEach(function(key) {
+              try { WrappedES[key] = OrigES[key]; } catch(e) {}
+            });
+            window.EventSource = WrappedES;
+          }
+        } catch(e) {}
+
+        /**
+         * ── navigator.sendBeacon 钩子 ───────────────────────────────
+         *
+         * 埋点 / 页面卸载上报的常用通道，也是最容易"看起来没发出去"的一条：
+         * 它没有响应、不返回 Promise，失败时只有布尔 false。面板里能看到
+         * 请求本身，就已经解决了大部分排查需求。
+         *
+         * 属性可能是只读的（部分浏览器），失败就静默跳过 —— 观测手段不该
+         * 因为装不上而影响页面。
+         */
+        try {
+          if (navigator && typeof navigator.sendBeacon === 'function') {
+            var origSendBeacon = navigator.sendBeacon;
+            var newSendBeacon = function(url, data) {
+              try {
+                var body = truncateBody(bodyToString(data));
+                postNetwork({
+                  networkId: nextNetworkId(),
+                  source: 'beacon',
+                  method: 'POST',
+                  url: String(url),
+                  requestBody: body.text,
+                  requestBodyTruncated: body.truncated
+                });
+              } catch(e) {}
+              return origSendBeacon.apply(navigator, arguments);
+            };
+            try { newSendBeacon.__oawWrapped = true; } catch(e) {}
+            navigator.sendBeacon = newSendBeacon;
+          }
+        } catch(e) {}
       })();
     `;
+}
+
+/**
+ * 把代理脚本注入 iframe 的文档。
+ *
+ * 跨域时 `contentWindow.document` 会抛 `SecurityError` —— 这是浏览器同源策略的硬限制，
+ * 调用方据此回退（见 `browser-content-area.tsx` 的 `injectConsoleProxyOnce`）。
+ */
+export function injectConsoleProxy(iframeWindow: Window): void {
+  try {
+    const script = iframeWindow.document.createElement('script');
+    script.textContent = buildConsoleProxyScript();
     iframeWindow.document.head.appendChild(script);
   } catch {
     // Cross-origin — can't inject

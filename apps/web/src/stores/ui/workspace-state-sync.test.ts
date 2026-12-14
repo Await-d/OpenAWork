@@ -205,9 +205,11 @@ describe('workspace state bootstrap', () => {
   });
 
   it('上次推送失败（pendingPush）时跳过 GET，以本地为准推送', async () => {
+    // `aligned: true` 是这条自愈路径的**前提**：只有读到过远端快照的机器，本地现场
+    // 才等于「基线 + 用户改动」，跳过 GET 直接推才安全（未对齐的机器见下一条用例）。
     localStorage.setItem(
       'openAwork-workspace-state-sync',
-      JSON.stringify({ ownerEmail: 'ada@example.com', pendingPush: true }),
+      JSON.stringify({ ownerEmail: 'ada@example.com', pendingPush: true, aligned: true }),
     );
     localStorage.setItem(TABS_KEY, JSON.stringify(SAMPLE_TABS));
 
@@ -222,6 +224,39 @@ describe('workspace state bootstrap', () => {
       browserTabsByWorkspace: Record<string, { activeTabId: string }>;
     };
     expect(payload.browserTabsByWorkspace[WORKSPACE]?.activeTabId).toBe('tab-1');
+  });
+
+  it('新设备 pendingPush 但从未对齐：不得跳过 GET，也不得把空现场推上去', async () => {
+    // 现场：网关首次启动失败留下了 pendingPush（旧实现无条件标记），本机没有任何现场。
+    // 旧实现会在这里跳过 GET、把空快照推上去，把另一台设备的标签页 / 面板布局 / 书签
+    // 整片清空——用户从头到尾什么都没做。
+    localStorage.setItem(
+      'openAwork-workspace-state-sync',
+      JSON.stringify({ ownerEmail: 'ada@example.com', pendingPush: true }),
+    );
+    settingsMocks.getWorkspaceState.mockResolvedValue({
+      state: {
+        version: 1,
+        uiStateVersion: 28,
+        uiState: { browserPreviewUrlByWorkspace: { [WORKSPACE]: 'http://localhost:5173' } },
+        bookmarks: [],
+        browserTabsByWorkspace: {},
+      },
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    });
+
+    const { sync, ui } = await loadHarness();
+    renderHook(() => sync.useWorkspaceStateSyncBootstrap(true));
+
+    // 未对齐 → 必须先 GET 建立基线，再决定要不要推。
+    await waitFor(() => expect(settingsMocks.getWorkspaceState).toHaveBeenCalledTimes(1));
+    await waitFor(() =>
+      expect(ui.useUIStateStore.getState().browserPreviewUrlByWorkspace[WORKSPACE]).toBe(
+        'http://localhost:5173',
+      ),
+    );
+    // 空现场绝不能推上去：那等于把远端的标签页 / 布局 / 书签清空。
+    expect(settingsMocks.putWorkspaceState).not.toHaveBeenCalled();
   });
 
   it('本机没有持久化现场（换设备 / 清缓存）：无条件采用远端，启动噪声不回推', async () => {
@@ -308,13 +343,14 @@ describe('workspace state bootstrap', () => {
     expect(settingsMocks.putWorkspaceState).toHaveBeenCalledTimes(1);
   });
 
-  it('推送的工作台快照不携带置顶与会话面板开关（每端现场不跨端覆盖）', async () => {
+  it('推送的工作台快照不携带置顶、面板开关与工作台布局（各有权威通道）', async () => {
     settingsMocks.getWorkspaceState.mockResolvedValue({ state: null, updatedAt: null });
 
     const { sync, ui } = await loadHarness();
     act(() => {
       ui.useUIStateStore.getState().togglePinSession('session-keep');
       ui.useUIStateStore.getState().setReviewPanelOpened(true);
+      ui.useUIStateStore.getState().setWorkbenchLayoutMode('classic');
     });
     renderHook(() => sync.useWorkspaceStateSyncBootstrap(true));
 
@@ -326,12 +362,16 @@ describe('workspace state bootstrap', () => {
     // 否则另一端的任意一次 UI 变化就会把它们覆盖成旧值。
     expect(payload.uiState).not.toHaveProperty('pinnedSessions');
     expect(payload.uiState).not.toHaveProperty('reviewPanelOpened');
+    // 工作台布局同样由显示偏好通道负责。留在整包快照里会变成「两条通道写同一个键」：
+    // 现场回灌会改掉它，display 通道的订阅又把它当成用户改动，把同步推进「本地优先」
+    // 分支——新设备随后就会用默认值覆盖服务端的置顶与全部偏好。
+    expect(payload.uiState).not.toHaveProperty('workbenchLayoutMode');
     // 其余现场字段照旧同步（不是把整份快照清空）。
     expect(payload.uiState).toHaveProperty('browserPreviewUrlByWorkspace');
   });
 
-  it('回灌历史快照时不得覆盖本端的置顶与会话面板开关', async () => {
-    // 服务端记录是逐版本累积的：旧快照里仍然带着这两个键。
+  it('回灌历史快照时不得覆盖本端的置顶、面板开关与工作台布局', async () => {
+    // 服务端记录是逐版本累积的：旧快照里仍然带着这三个键。
     settingsMocks.getWorkspaceState.mockResolvedValue({
       state: {
         version: 1,
@@ -340,6 +380,7 @@ describe('workspace state bootstrap', () => {
           browserPreviewUrlByWorkspace: { [WORKSPACE]: 'http://localhost:5173' },
           pinnedSessions: ['session-from-old-snapshot'],
           reviewPanelOpened: true,
+          workbenchLayoutMode: 'classic',
         },
         bookmarks: [],
         browserTabsByWorkspace: {},
@@ -364,5 +405,7 @@ describe('workspace state bootstrap', () => {
     // 置顶 / 面板开关保留本端值，不被历史快照回滚。
     expect(ui.useUIStateStore.getState().pinnedSessions).toEqual(['session-local']);
     expect(ui.useUIStateStore.getState().reviewPanelOpened).toBe(false);
+    // 布局同理：权威是显示偏好通道，历史现场快照不能把它改回 classic。
+    expect(ui.useUIStateStore.getState().workbenchLayoutMode).toBe('fusion');
   });
 });

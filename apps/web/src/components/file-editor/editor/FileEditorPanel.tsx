@@ -29,6 +29,9 @@ import { FileBreadcrumb } from '../tabs/FileBreadcrumb.js';
 import { FilePreviewPane } from '../preview/FilePreviewPane.js';
 import { MonacoErrorBoundary } from './MonacoErrorBoundary.js';
 import { WorkspaceFileExportButton } from './workspace-file-export-button.js';
+import { useFileBlame } from './use-file-blame.js';
+import { createGitClient } from '@openAwork/web-client';
+import { useAuthStore } from '../../../stores/auth/auth.js';
 
 const MonacoEditor = lazy(() =>
   import('@monaco-editor/react').then((m) => ({ default: m.default })),
@@ -228,6 +231,37 @@ export function FileEditorPanel({
   workspacePath?: string | null;
 }) {
   const [panelMode, setPanelMode] = useState<'code' | 'preview'>('code');
+
+  // ─── blame 栏 ──────────────────────────────────────────────────────────
+  //
+  // 默认关闭：blame 是「查一下这行谁写的」的能力，绝大多数编辑时刻不需要它，
+  // 而它每次可见区变化都会打一次网关。开关状态按工作区记忆（和 panelMode 同源
+  // 思路：同一个仓库里用户的选择应当延续）。
+  const [blameEnabled, setBlameEnabled] = useState(false);
+  const gatewayUrl = useAuthStore((state) => state.gatewayUrl);
+  const token = useAuthStore((state) => state.accessToken);
+  // GitClient 只做请求，不持有凭据（见 web-client/infra/git.ts 的约定），
+  // 所以这里可以按 gatewayUrl 稳定复用一个实例。
+  const gitClient = useMemo(() => createGitClient(gatewayUrl), [gatewayUrl]);
+  /** blame 栏的清理函数；Monaco 实例被 key 重挂时旧的必须摘掉。 */
+  const attachBlameRef = useRef<(() => void) | null>(null);
+  const blame = useFileBlame({
+    client: gitClient,
+    enabled: blameEnabled && panelMode === 'code' && activeFile !== null,
+    filePath: activeFile?.path ?? null,
+    token,
+    workspacePath,
+  });
+
+  // Monaco 用 `${path}::${mountKey}` 做 key：换文件 / 错误边界重挂都会换实例，
+  // 旧实例上的 widget 与滚动监听必须显式摘掉，否则会留下一层不跟随的浮层。
+  useEffect(
+    () => () => {
+      attachBlameRef.current?.();
+      attachBlameRef.current = null;
+    },
+    [activeFile?.path],
+  );
 
   // Monaco instance for the active file, captured on mount. Used to scroll
   // to a `revealTarget` line once the file is open. Reset whenever the file
@@ -786,6 +820,37 @@ export function FileEditorPanel({
                   {`文件超过 ${FILE_PREVIEW_MAX_LABEL} 预览上限,预览已截断 · 保存已禁用`}
                 </span>
               )}
+              {/* blame 开关：只在代码视图可用（预览视图没有行号，标了也没处挂）。 */}
+              {effectivePanelMode === 'code' && (
+                <button
+                  type="button"
+                  aria-pressed={blameEnabled}
+                  onClick={() => setBlameEnabled((enabled) => !enabled)}
+                  title="显示每行的提交人与时间（需要读取 git 历史）"
+                  style={{
+                    height: 24,
+                    padding: '0 8px',
+                    borderRadius: 6,
+                    border: '1px solid var(--border-subtle)',
+                    background: blameEnabled ? 'var(--bg-overlay)' : 'transparent',
+                    color: blameEnabled ? 'var(--fg-strong)' : 'var(--fg-muted)',
+                    fontSize: 11,
+                    fontWeight: blameEnabled ? 600 : 500,
+                    cursor: 'pointer',
+                  }}
+                >
+                  归属
+                </button>
+              )}
+              {/* blame 的失败 / 未跟踪状态就地说明，不弹窗（它是辅助信息）。 */}
+              {blameEnabled && blame.error !== null ? (
+                <span style={{ fontSize: 11, color: 'var(--danger)' }} title={blame.error}>
+                  归属读取失败
+                </span>
+              ) : null}
+              {blameEnabled && blame.untracked ? (
+                <span style={{ fontSize: 11, color: 'var(--fg-muted)' }}>该文件未提交</span>
+              ) : null}
               {saveError && (
                 <span style={{ fontSize: 11, color: 'var(--danger)' }}>{saveError}</span>
               )}
@@ -860,6 +925,10 @@ export function FileEditorPanel({
                         theme={theme === 'light' ? 'vs' : 'vs-dark'}
                         onMount={(editor) => {
                           editorRef.current = editor;
+                          // blame 栏挂到实例上；返回的清理函数交给下面的 effect 收口。
+                          // 必须在这里挂而不是在 effect 里：effect 跑的时候 Monaco 可能
+                          // 还没 mount（它是 lazy + Suspense 的）。
+                          attachBlameRef.current = blame.attach(editor);
                           // If a reveal was queued before the editor mounted
                           // (the common case for a fresh open), apply it now
                           // that the instance exists.

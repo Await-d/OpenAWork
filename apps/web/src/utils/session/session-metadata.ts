@@ -11,6 +11,15 @@ export type SessionDialogueMode = 'clarify' | 'coding' | 'programmer';
 export type { SessionOrigin, SessionOriginSource } from './session-origin.js';
 
 interface ParsedSessionMetadata {
+  /**
+   * 创建该会话的工具（`metadata.createdByTool`）。
+   *
+   * 目前只有两类：`task`（`subagent` / `delegate_task` 派生的子代理会话）与
+   * `look_at`（多模态解读的辅助会话）。**这是判定「子代理会话」的权威标记**：
+   * `parentSessionId` 不能单独用作判据——对话分支（`use-chat-branch-session`）
+   * 同样写 `parentSessionId`，但它是用户主动创建的一等会话。
+   */
+  createdByTool?: string;
   dialogueMode: SessionDialogueMode;
   icon?: string;
   modelId?: string;
@@ -117,6 +126,24 @@ export function hasParentSession(metadataJson?: string): boolean {
   return extractParentSessionId(metadataJson) !== null;
 }
 
+/**
+ * 该会话是否**子代理会话**（由 `task` 工具派生的子会话）。
+ *
+ * 判据只认 `createdByTool === 'task'`，**不得**退化成「有 parentSessionId 就是子代理」：
+ * 对话分支（`use-chat-branch-session` 的 `importSession` + `updateMetadata`）同样写
+ * `parentSessionId`，但它是用户主动创建的一等会话，必须继续出现在主会话列表里。
+ *
+ * `look_at` 派生的辅助会话（`createdByTool: 'look_at'`）刻意**不算**子代理会话：它没有
+ * 对应的「子代理」语义（不跑独立回合、不出现在子代理面板），归到子代理会让它从列表里
+ * 消失且无处可去。
+ *
+ * 注意这是**历史遗留口径**：`look_at` 现在不再派生辅助会话（`runLookAtTool` 直接复用
+ * 归属会话 id 上送），但库里已有的旧行仍按此口径保留在主列表中，别把它们判成子代理。
+ */
+export function isSubagentSession(metadataJson?: string): boolean {
+  return parseSessionMetadata(metadataJson).createdByTool === 'task';
+}
+
 export function hasTeamWorkspace(metadataJson?: string): boolean {
   return parseSessionMetadata(metadataJson).teamWorkspaceId != null;
 }
@@ -154,6 +181,7 @@ function parseSessionMetadata(metadataJson?: string): ParsedSessionMetadata {
   try {
     const parsed = JSON.parse(metadataJson) as {
       channel?: unknown;
+      createdByTool?: unknown;
       dialogueMode?: unknown;
       icon?: unknown;
       modelId?: unknown;
@@ -178,6 +206,7 @@ function parseSessionMetadata(metadataJson?: string): ParsedSessionMetadata {
           : 'ask';
 
     const metadata: ParsedSessionMetadata = {
+      createdByTool: normalizeOptionalString(parsed.createdByTool),
       dialogueMode:
         parsed.dialogueMode === 'clarify' ||
         parsed.dialogueMode === 'coding' ||

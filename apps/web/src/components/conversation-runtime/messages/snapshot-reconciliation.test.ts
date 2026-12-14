@@ -228,6 +228,33 @@ describe('reconcileSnapshotChatMessages', () => {
     ]);
   });
 
+  it('缓存尾部的较早子代理总结不能排到快照中更新的后续回复之后', () => {
+    const user: ChatMessage = { id: 'user', role: 'user', content: '检查并总结' };
+    const earlierSubagentSummary = assistantMessage({
+      id: 'local-subagent-summary',
+      clientRequestId: 'req-subagent',
+      content: '子代理总结：完成检查。',
+      createdAt: 2_000,
+    });
+    const laterFinalAnswer = assistantMessage({
+      id: 'server-final-answer',
+      clientRequestId: 'req-final',
+      content: '最终总结：所有检查已完成。',
+      createdAt: 3_000,
+    });
+
+    const reconciled = reconcileSnapshotChatMessages(
+      [user, laterFinalAnswer, earlierSubagentSummary],
+      [user, laterFinalAnswer],
+    );
+
+    expect(reconciled.map((message) => message.id)).toEqual([
+      'user',
+      'local-subagent-summary',
+      'server-final-answer',
+    ]);
+  });
+
   it('快照中两条同文同时间的独立快照消息都被保留', () => {
     const previous: ChatMessage[] = [{ id: 'u-1', role: 'user', content: '同一个问题' }];
     const snapshot: ChatMessage[] = [
@@ -867,5 +894,85 @@ describe('reconcileSnapshotChatMessages 的引用回收', () => {
       'tool',
       'text',
     ]);
+  });
+
+  /**
+   * 压缩提示（「已自动压缩上下文」）的位置回归。
+   *
+   * 同一次压缩在两侧 id 不同源：本地流式插入的那条 id 是
+   * `assistant_event:compaction:<runId>`，服务端持久化的是 `msg_xxx` +
+   * `clientRequestId: assistant_event:compaction:<runId>`。按 id 认不出时，旧实现把
+   * 服务端那份当成「全新消息」push 到对账结果的最前面 —— 快照首条恰好是它时，压缩
+   * 提示就跑到整个会话最顶部（刷新时 previous 为空、直接用快照顺序，所以只有实时态
+   * 错位）。
+   */
+  it('快照首条是压缩卡片（id 与服务端不同源）时不得被顶到转录最前面', () => {
+    const runId = '9ef41a21-23c2-4cb9-985b-1aae5299441c';
+    const user: ChatMessage = { id: 'user-1', role: 'user', content: '继续', createdAt: 1_000 };
+    const reply = assistantMessage({ id: 'reply-1', content: '好', createdAt: 1_500 });
+    const localCompaction: ChatMessage = {
+      id: `assistant_event:compaction:${runId}`,
+      role: 'assistant',
+      content: JSON.stringify({
+        source: 'openawork_internal',
+        type: 'assistant_event',
+        payload: {
+          kind: 'compaction',
+          title: 'compact',
+          message: '已压缩 12 条',
+          status: 'success',
+        },
+      }),
+      status: 'completed',
+      createdAt: 2_000,
+    };
+    const snapshotCompaction: ChatMessage = {
+      id: 'msg_server_compaction',
+      clientRequestId: `assistant_event:compaction:${runId}`,
+      role: 'assistant',
+      content: JSON.stringify({
+        type: 'compaction',
+        payload: {
+          title: 'compact',
+          summary: '已压缩 12 条',
+          trigger: 'automatic',
+          phase: 'completed',
+        },
+      }),
+      status: 'completed',
+      createdAt: 2_000,
+    };
+
+    const reconciled = reconcileSnapshotChatMessages(
+      [user, reply, localCompaction],
+      [snapshotCompaction, user, reply],
+    );
+
+    // 第一位必须还是用户提问：压缩提示不能被顶到整个会话最前面。
+    expect(reconciled[0]?.id).toBe('user-1');
+    // 只保留一条压缩提示（本地与服务端是同一事件的两份副本）。
+    expect(reconciled.filter((message) => message.content.includes('compaction'))).toHaveLength(1);
+    // 位置跟本地那条走 —— 压缩发生在最近一轮之后。
+    expect(reconciled[reconciled.length - 1]?.id).toBe('msg_server_compaction');
+  });
+});
+
+describe('快照引用回收：派生字段不应阻断复用', () => {
+  it('同一条已落库回复的 tokenEstimate 由不同公式算出时，仍然复用本地对象', () => {
+    // 本地（finalize / commit）用「原始 thinking + 正文」估算，快照归一化用
+    // `buildReadableAssistantText`（每个思考块前缀 `_Thinking:_`），两者对同一条消息
+    // 必然算出不同的数字。若把它算进「是否同一条消息」的判定，任何带思考的回复都会
+    // 在每次 /recovery 后被换成新对象 —— 列表整表重画，表现为提交后反复闪屏。
+    //
+    // 必须让两侧都带 parts：真实持久化消息都走 `buildFinalizedMessage`（新对象 +
+    // 快照的 tokenEstimate），只有那条路径才会真正经过引用回收的字段比对。
+    const parts: ChatMessagePart[] = [{ id: 'p1', type: 'text', text: '回答' }];
+    const content = contentFromParts(parts);
+    const local = assistantMessage({ id: 'a-1', content, parts, tokenEstimate: 42 });
+    const snapshot = assistantMessage({ id: 'a-1', content, parts, tokenEstimate: 57 });
+
+    const reconciled = reconcileSnapshotChatMessages([local], [snapshot]);
+
+    expect(reconciled[0]).toBe(local);
   });
 });

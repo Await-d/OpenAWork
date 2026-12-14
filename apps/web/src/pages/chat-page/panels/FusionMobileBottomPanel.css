@@ -20,13 +20,15 @@
   background: var(--bg-surface);
   border-radius: var(--radius-lg) var(--radius-lg) 0 0;
   border-top: 1px solid var(--border-default);
-  bottom: 48px;
+  /* 抽屉贴在底部条上方：底部条高度含安全区，这里必须同步扣除，否则刘海屏上
+     抽屉会被 home indicator 压住一截（内容底部按钮点不到）。 */
+  bottom: calc(48px + env(safe-area-inset-bottom, 0px));
   box-shadow: var(--shadow-raised);
   display: flex;
   flex-direction: column;
   height: 65vh;
   left: 0;
-  max-height: calc(100dvh - 96px);
+  max-height: calc(100dvh - 96px - env(safe-area-inset-bottom, 0px));
   overflow: hidden;
   position: fixed;
   right: 0;
@@ -68,9 +70,18 @@
   bottom: 0;
   display: flex;
   gap: 2px;
-  height: 48px;
+  /*
+   * 高度必须把底部安全区算进来。
+   *
+   * 只写 `height: 48px` 时，iOS Safari 的 home indicator 会覆盖掉最下面约
+   * 34px——48px 的条实际只剩 14px 可点，右侧「关闭」按钮几乎点不中，现场表现
+   * 就是「面板打开了关不掉」。`padding-bottom` 把内容顶到安全区之上，
+   * `border-box`（全局基线）保证 padding 不会把 48px 的内容区挤扁。
+   */
+  height: calc(48px + env(safe-area-inset-bottom, 0px));
   left: 0;
   padding: 0 var(--spacing-3);
+  padding-bottom: env(safe-area-inset-bottom, 0px);
   position: fixed;
   right: 0;
   z-index: 401;

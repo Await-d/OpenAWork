@@ -11,9 +11,11 @@
  * - 「可实时画面」（`liveView`）：还要求 screencast 受支持——只有 Chromium 有
  *   （`BrowserLiveSession.supportsScreencast()`），非 Chromium 引擎能截图但不能推流。
  *
- * Tauri 原生 webview 是「只显示」表面：画面由系统 webview 渲染，实时通道只用于
- * 控制台 / 网络采集、不接管画面，所以即使探测到实时引擎，也不能在这里宣称可读
- * DOM / 截图 / 实时预览。
+ * 实时能力全部由**网关侧**那份页面提供，与本地用哪种渲染表面无关。因此 `engine` 只
+ * 决定「没有实时引擎时还能做什么」：iframe 同源可注入脚本读 DOM，tauri-webview 是
+ * 只显示表面。一旦 `liveAvailable` 为真，两个引擎都按实时引擎的能力走——桌面端不能被
+ * 排除在外，否则窗口里的页面与网关侧采集页会是两个不同实例（不共享 cookie / 登录态），
+ * 日志与拾取结果对不上窗口里看到的内容。
  */
 
 export type BrowserEngineKind = 'tauri-webview' | 'iframe';
@@ -64,7 +66,8 @@ function resolveOrigin(url: string | null, base: string): string | null {
  *   （元素拾取 / computed styles），因此 `liveAvailable` 为真时同样视为可用；
  * - `screenshot`：由实时引擎提供（Playwright `page.screenshot`，不依赖 screencast）；
  * - `liveView`：由 screencast 提供，仅 Chromium（`liveScreencast`）；
- * - `tauri-webview`：实时通道不接管画面（仅采集控制台 / 网络），三个实时能力位一律为 false。
+ * - `tauri-webview`：没有实时引擎时只是「只显示」表面（三个实时能力位为 false）；
+ *   实时引擎可用时与 iframe 完全等价——两个引擎消费的是网关侧同一份页面。
  */
 export function computeEngineCapability(
   engine: BrowserEngineKind,
@@ -75,7 +78,9 @@ export function computeEngineCapability(
 ): BrowserEngineCapability {
   const targetOrigin = resolveOrigin(url, appOrigin);
   const sameOrigin = appOrigin.length > 0 && targetOrigin !== null && targetOrigin === appOrigin;
-  const liveUsable = liveAvailable && engine === 'iframe';
+  // 实时能力全部在网关侧那份页面上执行，与本地渲染表面无关：桌面端同样可以消费。
+  const liveUsable = liveAvailable;
+  // 没有实时引擎时的兜底：只有同源 iframe 能注入脚本。
   const iframeDomEval = sameOrigin && engine === 'iframe';
   const domEval = iframeDomEval || liveUsable;
 

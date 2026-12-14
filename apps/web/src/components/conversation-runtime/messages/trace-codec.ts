@@ -313,12 +313,16 @@ function mergePartWithSnapshot(
     };
   }
   if (existingPart.type === 'tool' && snapshotPart.type === 'tool') {
-    // 快照优先（它有落定后的 status / output），但图片附件不能因此丢失：
-    // computer_use 的最终截图只在 attachments 通道，若快照侧缺字段则沿用实时值。
+    // 快照可结算工具结果，但旧 pending 快照不得撤销本地已批准的续跑状态。
+    const localApprovalIsNewer =
+      existingPart.resumedAfterApproval === true &&
+      existingPart.status === 'running' &&
+      snapshotPart.pendingPermissionRequestId !== undefined &&
+      snapshotPart.status === 'paused';
     const snapshotHasAttachments =
       snapshotPart.attachments !== undefined && snapshotPart.attachments.length > 0;
     return {
-      ...snapshotPart,
+      ...(localApprovalIsNewer ? existingPart : snapshotPart),
       ...(!snapshotHasAttachments && existingPart.attachments
         ? { attachments: existingPart.attachments }
         : {}),

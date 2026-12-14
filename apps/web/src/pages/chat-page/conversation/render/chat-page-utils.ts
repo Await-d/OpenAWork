@@ -64,7 +64,14 @@ export interface LiveToolCallState {
 }
 
 export type SessionsClientWithActiveStop = ReturnType<typeof createSessionsClient> & {
-  stopActiveStream: (token: string, sessionId: string) => Promise<boolean>;
+  stopActiveStream: (
+    token: string,
+    sessionId: string,
+  ) => Promise<{
+    stopped: boolean;
+    stoppedVia: 'in_flight' | 'runtime_handle' | null;
+    staleRuntimeThread: boolean;
+  }>;
 };
 
 export const SESSION_SWITCH_DEFER_THRESHOLD = 32;

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, describe, expect, it } from 'vitest';
-import { ComposerStatsBar } from './ComposerStatsBar.js';
+import { ComposerStatsBar, CompactComposerStatsSummary } from './ComposerStatsBar.js';
 import type { ComposerStatsData } from './ComposerStatsBar.js';
 
 // 项目未开启 vitest globals，testing-library 的自动清理不会生效，这里显式清理。
@@ -100,6 +100,26 @@ describe('ComposerStatsBar', () => {
     expect(within(dialog).getByText('132 tok/s')).toBeTruthy();
   });
 
+  it('详情面板把「用户回合」与助手轮数分开标注', () => {
+    render(<ComposerStatsBar data={makeStats({ messageTurns: 15, serverTotalTurnCount: 16 })} />);
+
+    fireEvent.click(screen.getByRole('button', { name: /详情/ }));
+    const dialog = screen.getByRole('dialog');
+
+    // 助手轮数走 group.summary，用户回合是独立一行（两者不是同一维度）。
+    expect(within(dialog).getByText('15 轮')).toBeTruthy();
+    expect(within(dialog).getByText('用户回合')).toBeTruthy();
+    expect(within(dialog).getByText('16')).toBeTruthy();
+  });
+
+  it('没有服务端回合数时不渲染「用户回合」行', () => {
+    render(<ComposerStatsBar data={makeStats({ serverTotalTurnCount: null })} />);
+
+    fireEvent.click(screen.getByRole('button', { name: /详情/ }));
+
+    expect(within(screen.getByRole('dialog')).queryByText('用户回合')).toBeNull();
+  });
+
   it('Escape 关闭详情面板', () => {
     render(<ComposerStatsBar data={makeStats({ totalDurationMs: 1000 })} />);
 
@@ -116,5 +136,40 @@ describe('ComposerStatsBar', () => {
     );
 
     expect(container.querySelector('.composer-stats-bar')).toBeNull();
+  });
+});
+
+describe('CompactComposerStatsSummary（统计栏关闭时的降级形态）', () => {
+  it('上下文项只显百分比，但 tooltip 可补查绝对用量与窗口上限', () => {
+    render(<CompactComposerStatsSummary data={makeStats()} />);
+
+    expect(screen.getByText('20%')).toBeTruthy();
+    expect(screen.getByTitle('估算上下文：200,000 / 1,000,000 (20%)')).toBeTruthy();
+  });
+
+  it('本轮已生成增量在 tooltip 里拆成两段，不让下界冒充精确值', () => {
+    render(
+      <CompactComposerStatsSummary
+        data={makeStats({ contextInflightTokens: 5_000, contextIsEstimated: false })}
+      />,
+    );
+
+    expect(
+      screen.getByTitle('上下文：195,000 + 本轮已生成 5,000（估算） / 1,000,000 (20%)'),
+    ).toBeTruthy();
+  });
+
+  it('耗时与轮数同样带 tooltip', () => {
+    render(<CompactComposerStatsSummary data={makeStats({ totalDurationMs: 383_000 })} />);
+
+    expect(screen.getByTitle('会话累计耗时：6m23s')).toBeTruthy();
+  });
+
+  it('模型未配 contextWindow 时不渲染上下文项', () => {
+    render(<CompactComposerStatsSummary data={makeStats({ contextMaxTokens: 0 })} />);
+
+    expect(screen.queryByText('上下文')).toBeNull();
+    // 兜底回落到轮数，而不是渲染一块空白。
+    expect(screen.getByTitle('助手回复轮数：1')).toBeTruthy();
   });
 });

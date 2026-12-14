@@ -5,10 +5,16 @@ import {
   disableTwoFactor,
   enableTwoFactor,
   getTwoFactorStatus,
+  getTwoFactorTrustedSources,
   regenerateTwoFactorRecoveryCodes,
   setRemoteTwoFactorPolicy,
+  setTwoFactorTrustedSources,
 } from '@openAwork/web-client';
-import type { TwoFactorStatus, TotpSetupBundle } from '@openAwork/web-client';
+import type {
+  TwoFactorStatus,
+  TwoFactorTrustedSources,
+  TotpSetupBundle,
+} from '@openAwork/web-client';
 import { useAuthStore } from '../../../stores/auth/auth.js';
 import { logger } from '../../../utils/log/logger.js';
 import { BP, BS, IS, SS, ST } from '../shared/settings-section-styles.js';
@@ -72,6 +78,13 @@ export function TwoFactorSection() {
   const [pendingCode, setPendingCode] = useState('');
   const [pendingAction, setPendingAction] = useState<'disable' | 'regenerate' | null>(null);
 
+  // 可信来源白名单（网关级配置）。`trustedAvailable` 为 false 时整块不渲染：
+  // 接口对非主管理员返回 403，这一节本来就不属于普通账号的可见面。
+  const [trusted, setTrusted] = useState<TwoFactorTrustedSources | null>(null);
+  const [trustedAvailable, setTrustedAvailable] = useState(false);
+  const [trustedDraft, setTrustedDraft] = useState('');
+  const [trustedBusy, setTrustedBusy] = useState(false);
+
   useEffect(() => {
     if (!accessToken) return;
     let cancelled = false;
@@ -81,6 +94,27 @@ export function TwoFactorSection() {
       },
       (err: unknown) => {
         if (!cancelled) setError(err instanceof Error ? err.message : '读取两步验证状态失败。');
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [accessToken, gatewayUrl]);
+
+  useEffect(() => {
+    if (!accessToken) return;
+    let cancelled = false;
+    void getTwoFactorTrustedSources(gatewayUrl, accessToken).then(
+      (next) => {
+        if (cancelled) return;
+        setTrusted(next);
+        setTrustedDraft(next.entries.join('\n'));
+        setTrustedAvailable(true);
+      },
+      () => {
+        // 403（非主管理员）或接口不可用时整块隐藏，不当作错误上报——
+        // 这一节是网关级配置，普通账号本就不该看到。
+        if (!cancelled) setTrustedAvailable(false);
       },
     );
     return () => {
@@ -215,6 +249,44 @@ export function TwoFactorSection() {
         setBusy(false);
         setError(err instanceof Error ? err.message : '保存远程访问策略失败。');
         logger.error('two_factor_remote_policy failed', err);
+      },
+    );
+  }
+
+  /**
+   * 保存白名单。
+   *
+   * 按行拆分（用户习惯一行一个网段），空行自动丢弃。**有非法条目时服务端整体
+   * 拒绝**并把不合法的几条写在错误文案里，所以这里不需要再做前端校验——
+   * 前端算一套、后端算一套只会两边对不上。
+   */
+  function saveTrustedSources() {
+    if (!accessToken || trustedBusy) return;
+    const entries = trustedDraft
+      .split('\n')
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0);
+    setTrustedBusy(true);
+    setError(null);
+    setNotice(null);
+    void setTwoFactorTrustedSources(gatewayUrl, accessToken, entries).then(
+      (next) => {
+        setTrustedBusy(false);
+        setTrusted(next);
+        setTrustedDraft(next.entries.join('\n'));
+        setNotice(
+          next.entries.length === 0
+            ? '可信来源白名单已清空：现在只信任本机访问。'
+            : `已保存 ${next.entries.length} 条可信来源。`,
+        );
+        // 必须重拉状态：`isTrustedSource` 是服务端按「当前来源 + 新白名单」算的，
+        // 不重拉就会继续显示保存前的结论（把本机自己加进/移出白名单时最明显）。
+        refreshStatus();
+      },
+      (err: unknown) => {
+        setTrustedBusy(false);
+        setError(err instanceof Error ? err.message : '保存可信来源白名单失败。');
+        logger.error('two_factor_trusted_sources failed', err);
       },
     );
   }
@@ -484,8 +556,8 @@ export function TwoFactorSection() {
             >
               <div style={{ fontSize: 11, color: 'var(--fg-muted)', lineHeight: 1.6 }}>
                 {pendingAction === 'disable'
-                  ? status.isLocal
-                    ? '当前是本机访问：只需输入密码即可关闭。'
+                  ? status.isTrustedSource
+                    ? '当前来源被信任（本机或白名单）：只需输入密码即可关闭。'
                     : '当前不是本机访问：除密码外还需输入一枚动态验证码或恢复码。'
                   : '重新生成会立即作废现有全部恢复码。'}
               </div>
@@ -508,7 +580,7 @@ export function TwoFactorSection() {
                     onChange={(event) => setPendingPassword(event.target.value)}
                   />
                 </label>
-                {pendingAction === 'disable' && !status.isLocal ? (
+                {pendingAction === 'disable' && !status.isTrustedSource ? (
                   <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
                     <span style={FIELD_LABEL}>动态验证码或恢复码</span>
                     <input
@@ -589,8 +661,91 @@ export function TwoFactorSection() {
             </span>
           </label>
           <span style={{ fontSize: 10, color: 'var(--fg-muted)' }}>
-            {status.isLocal ? '当前是本机访问，因此本次登录未触发远程策略。' : '当前不是本机访问。'}
+            {status.isLocal
+              ? '当前是本机访问，因此本次登录未触发远程策略。'
+              : status.isTrustedSource
+                ? '当前来源在网关可信白名单内，因此本次登录未触发远程策略。'
+                : '当前不是本机访问。'}
           </span>
+        </div>
+      ) : null}
+
+      {/* ── 可信来源白名单 ── */}
+      {trustedAvailable ? (
+        <div
+          style={{
+            borderRadius: 12,
+            border: '1px solid var(--border-default)',
+            background: 'var(--bg-overlay)',
+            padding: '12px 14px',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 8,
+          }}
+        >
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+            <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--fg-strong)' }}>
+              可信来源白名单
+            </span>
+            <span style={{ fontSize: 11, color: 'var(--fg-muted)', lineHeight: 1.6 }}>
+              命中这些地址的访问被<strong>视同本机</strong>：登录不会触发上面的「非本机需先绑定」，
+              关闭两步验证也不再要求验证码。每行一条，支持网段（192.168.1.0/24）或单个地址
+              （10.0.0.5）；留空表示只信任本机。只填自己控制的内网网段。
+            </span>
+          </div>
+          <textarea
+            value={trustedDraft}
+            disabled={trustedBusy}
+            rows={4}
+            spellCheck={false}
+            aria-label="可信来源白名单"
+            placeholder={'192.168.1.0/24\n10.0.0.5'}
+            onChange={(event) => setTrustedDraft(event.target.value)}
+            style={{
+              ...IS,
+              minHeight: 84,
+              resize: 'vertical',
+              fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
+              fontSize: 12,
+              lineHeight: 1.6,
+            }}
+          />
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              style={{ ...BP, opacity: trustedBusy ? 0.4 : 1 }}
+              disabled={trustedBusy}
+              onClick={saveTrustedSources}
+            >
+              {trustedBusy ? '保存中…' : '保存白名单'}
+            </button>
+            <button
+              type="button"
+              style={BS}
+              disabled={trustedBusy}
+              onClick={() => setTrustedDraft('')}
+            >
+              清空输入
+            </button>
+            <span style={{ fontSize: 10, color: 'var(--fg-muted)' }}>
+              {trusted !== null && trusted.entries.length > 0
+                ? `当前生效 ${trusted.entries.length} 条`
+                : '当前未配置（只信任本机）'}
+            </span>
+          </div>
+          {trusted !== null && trusted.invalid.length > 0 ? (
+            <div
+              role="alert"
+              style={{
+                ...NOTICE_BASE,
+                border: '1px solid color-mix(in srgb, var(--danger) 35%, transparent)',
+                background: 'color-mix(in srgb, var(--danger) 8%, transparent)',
+                color: 'var(--danger)',
+              }}
+            >
+              库里存在无法解析的条目（不参与匹配）：{trusted.invalid.join('、')}
+            </div>
+          ) : null}
         </div>
       ) : null}
     </section>

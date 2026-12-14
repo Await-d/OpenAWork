@@ -36,6 +36,18 @@ export interface SlashCommandItem {
   onSelect: () => Promise<void>;
   badgeLabel?: string;
   insertText?: string;
+  /**
+   * 选中即发送：`type: 'insert'` 的条目命中时，先把 `insertText` 写回输入框，
+   * 再**立即**以该文本提交一次，而不是停在「已补全、等用户回车」的状态。
+   *
+   * 只有**服务端斜杠命令**用它（`server-command-item.ts`）：它们没有参数补全，
+   * 选中就等于「我要执行它」。技能 / 工具 / Agent / MCP 条目仍是纯插入
+   * ——那些条目的语义是「起个话头」，用户还要接着写需求。
+   *
+   * 为什么需要它：菜单点选原本只补全文本，用户点完看到的只是输入框多了一行，
+   * 会被当成「点了没反应」；显式的点选意图应当等价于回车。
+   */
+  sendOnSelect?: boolean;
 }
 
 export interface InstalledComposerSkill {

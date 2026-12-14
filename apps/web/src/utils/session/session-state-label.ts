@@ -58,3 +58,45 @@ export function isSessionBusyState(state: string | null | undefined): boolean {
 export function formatSessionBusyLabel(state: string | null | undefined): string {
   return state === 'paused' ? '等待处理' : '进行中';
 }
+
+/**
+ * 会话状态点（图标槽右下角那个圆点）的三档取值。
+ */
+export type SessionStatusDotTone = 'running' | 'paused' | 'error';
+
+/**
+ * 「这个会话现在该亮什么颜色的点」的**唯一判定**。
+ *
+ * 侧栏会话行（`SessionRowIcon`）与顶栏标签（`TitlebarTab`）都从这里取，
+ * 两处各写一段判断必然漂移——曾经侧栏是 `state === 'idle' && error`、顶栏是
+ * 「非 running/paused 且 error」，同一个会话在两个位置可能一个亮红点一个不亮。
+ *
+ * 三条口径：
+ * ① **`running` / `paused` 优先**：它们描述「此刻」，上一轮的结论让位；
+ * ② 失败只在「此刻没在跑」时才有意义——失败后 `state_status` 已回落到 `idle`，
+ *    只看状态列会让「刚炸过一轮」和「一直空闲」长得一模一样；
+ * ③ 未知状态值按「没在跑」处理，不吞掉失败标识（网关新增状态时也不会漏红点）。
+ */
+export function resolveSessionStatusDot(
+  state: string | null | undefined,
+  lastTurnStatus: 'completed' | 'cancelled' | 'error' | null | undefined,
+): SessionStatusDotTone | null {
+  if (state === 'running') return 'running';
+  if (state === 'paused') return 'paused';
+  if (lastTurnStatus === 'error') return 'error';
+  return null;
+}
+
+/**
+ * 状态点的读屏 / tooltip 文案。
+ *
+ * 与 `formatSessionStateLabel('error')` 的「失败」**有意不同**：状态点挂在图标角上，
+ * 没有上下文，必须说清是「上一轮」而不是「这次操作失败了」。两处都写全称
+ * （「上次运行失败」）比让读屏只听到「失败」更不容易误读。
+ */
+export function formatSessionStatusDotLabel(tone: SessionStatusDotTone | null): string {
+  if (tone === 'running') return '运行中';
+  if (tone === 'paused') return '等待处理';
+  if (tone === 'error') return '上次运行失败';
+  return '空闲';
+}

@@ -39,6 +39,7 @@ import { CompanionStage } from '../../components/chat/companion/companion-stage.
 import { useAppendImageGenerationSummary } from './hooks/use-append-image-generation-summary.js';
 import { useChatComposerShortcuts } from './hooks/use-chat-composer-shortcuts.js';
 import { useChatPageWindowEvents } from './hooks/use-chat-page-window-events.js';
+import { useTitlebarTabStreamingSync } from './hooks/use-titlebar-tab-streaming-sync.js';
 import { useChatComposerActions } from './hooks/use-chat-composer-actions.js';
 import { useChatImageResultSelection } from './hooks/use-chat-image-result-selection.js';
 import { useChatPageCoreState } from './hooks/use-chat-page-core-state.js';
@@ -604,7 +605,6 @@ export default function ChatPage() {
   // 最大化只在面板可见时折叠工作台行：面板收起后如果仍然折叠，聊天区会凭空消失；
   // 重新展开时 store 的瞬态标记还在，面板会自动回到最大化。
   const terminalMaximizedForLayout = terminalPanelMaximized && terminalPanelOpened;
-  const updateTabStreaming = useUIStateStore((s) => s.updateTabStreaming);
   const sidePanelActiveTab = useUIStateStore((s) => s.sidePanelActiveTab);
   const setSidePanelActiveTab = useUIStateStore((s) => s.setSidePanelActiveTab);
   const resetBrowserPreviewView = useUIStateStore((s) => s.resetBrowserPreviewView);
@@ -711,9 +711,6 @@ export default function ChatPage() {
     },
     [clearReadIdentity],
   );
-  // useFileEditor 按 workspace 隔离打开的文件:跨 workspace 切换时自动加载对应 workspace
-  // 上次留下的文件,而不是共享一个全局文件列表。
-  const fileEditor = useFileEditor(effectiveWorkingDirectory, uiWorkspaceScope);
   const ui = useChatUiState({ effectiveWorkingDirectory, uiWorkspaceScope });
   const {
     // 右侧面板
@@ -760,6 +757,25 @@ export default function ChatPage() {
     showScrollToBottom,
     setShowScrollToBottom,
   } = ui;
+
+  /**
+   * 文件内容宿主此刻是否真的在屏幕上：分屏 / 全屏编辑器（`editorMode` 且停在代码 tab），
+   * 或侧面板停在代码 / 文件 tab 且面板已打开（桌面看 `rightOpen`，移动端看底部面板）。
+   *
+   * `EditorBrowserWorkspace` 是 keep-alive 常驻挂载的（隐藏只靠 CSS `width: 0` +
+   * `aria-hidden`），**挂载 ≠ 可见**。`useFileEditor` 的「恢复上次打开的文件」会逐个发
+   * `GET /workspace/file`，必须用这个判据门控：否则进会话就把上次打开的文件全预读一遍，
+   * 哪怕用户根本没打开面板（线上观察到的 `AGENTS.md` 预读即此）。
+   */
+  const fileContentVisible =
+    (editorMode && editorPaneTab === 'code') ||
+    ((isMobileViewport ? reviewPanelOpened : rightOpen) &&
+      (sidePanelActiveTab === 'code' || sidePanelActiveTab === 'files'));
+  // useFileEditor 按 workspace 隔离打开的文件:跨 workspace 切换时自动加载对应 workspace
+  // 上次留下的文件,而不是共享一个全局文件列表。恢复预读只在宿主可见时发生（见上）。
+  const fileEditor = useFileEditor(effectiveWorkingDirectory, uiWorkspaceScope, {
+    restoreEnabled: fileContentVisible,
+  });
   const attachAttemptedSessionRef = useRef<string | null>(null);
   // 当前已建立 attach 传输的会话 id（无在途 attach 时为 null）。
   // 与 attachAttemptedSessionRef 分开：后者在重试调度 / 终态复位时会被置空，
@@ -776,17 +792,9 @@ export default function ChatPage() {
    * 详见 `session-attach-deps.ts` 里同名字段的注释。
    */
   const attachCommitCursorRef = useRef<{ base: string; round: number } | null>(null);
-  // Tracks the last logged attach-eligibility signature so the diagnostic
-  // [ATTACH_ELIGIBILITY] line in the effect below only prints when the
-  // decision-relevant inputs actually change (not on every token delta).
-  const attachEligibilitySignatureRef = useRef<string | null>(null);
 
-  // 同步当前会话的 streaming 状态到 Titlebar tab
-  useEffect(() => {
-    if (currentSessionId) {
-      updateTabStreaming(currentSessionId, streaming);
-    }
-  }, [currentSessionId, streaming, updateTabStreaming]);
+  // 同步当前会话的生成状态到顶部标签（切走 / 卸载时的收尾见 hook 内的注释）。
+  useTitlebarTabStreamingSync(currentSessionId, streaming);
 
   // useSessionSettingsCallbacks 刻意声明在此处（而非原先靠后位置）：
   // 其 clearSessionMetadataDirty 在下方 reset-to-welcome effect 与
@@ -1790,19 +1798,9 @@ export default function ChatPage() {
               // 额外保护：如果协调后的消息为空，但本地有消息，保留本地消息
               // 这防止在对话完成后消息被意外清空
               if (reconciled.length === 0 && previous.length > 0) {
-                console.log('[RECOVERY] 跳过清空消息，保护本地状态', {
-                  previousLength: previous.length,
-                  reconciledLength: reconciled.length,
-                  snapshotLength: prepared.normalizedMessages.length,
-                });
                 return previous;
               }
               return reconciled;
-            });
-          } else {
-            console.log('[RECOVERY] 跳过消息协调，保护本地流式状态', {
-              streaming: streamingRef.current,
-              timeSinceStreamStart,
             });
           }
           setMessageRatings(prepared.messageRatings);
@@ -2519,14 +2517,27 @@ export default function ChatPage() {
     });
   };
 
-  // 命令面板与 `/browser` 事件共用：桌面 Fusion 落到面板的「预览」一级 tab
-  // （空态带地址输入，绝不伪造默认地址）；经典布局 / 移动端保持原行为。
+  // 移动端：底部 tab 面板的「浏览器」tab 承接预览（`mobile-panel` 分支）。
+  //
+  // tab id 必须是 `browser` 而不是 `preview`：移动端底部面板的 tab 集是
+  // files / browser / review / context，桌面那个 `preview` 会被
+  // `resolveMobilePanelTab` 收敛成 `review` —— 写 `preview` 等于点了没反应。
+  const openMobileBrowserPanel = () => {
+    setSidePanelActiveTab('browser');
+    setReviewPanelOpened(true);
+  };
+
+  // 命令面板 / `/browser` 事件 / agent 浏览器工具调用共用：桌面 Fusion 落到面板的
+  // 「预览」一级 tab（空态带地址输入，绝不伪造默认地址）；移动端落到下方底部面板
+  // 的「浏览器」tab；经典布局保持原分屏行为。
   const openBrowserPreview = useOpenFusionBrowserPreview({
     workspacePath: uiWorkspaceScope,
     browserPreviewUrl,
     collapseWorkspaceToPanel,
     dockOwnsWorkspacePanels,
     editorMode,
+    isMobileViewport,
+    openMobileBrowserPanel,
     openPreviewPanel: () => openWorkspacePanelTab('preview'),
     setBrowserPreviewUrl,
     setEditorMode,
@@ -2619,7 +2630,6 @@ export default function ChatPage() {
       attachAttemptWindowRef,
       attachProgressRef,
       attachTerminalReloadRef,
-      attachEligibilitySignatureRef,
       attachOwnerSessionIdRef,
       attachCommitCursorRef,
       attachRetryExhausted,
@@ -3261,7 +3271,15 @@ export default function ChatPage() {
     currentSessionId !== null &&
     // 内容归属尚未确认（切换的 transition 还没提交）也按「正在切换」处理：
     // 这段窗口里消息区拿不到任何内容，不挂骨架就会看起来像「切了但没反应」。
-    (!isMessagesOwnerResolved || isSessionLoading) &&
+    //
+    // `isSessionLoading` 必须**叠加** `!isSessionSnapshotReady` 才算数：它表达的
+    // 是「本轮切换还在加载」，而 `isSessionSnapshotReady` 是「快照已应用」的权威
+    // 事实（每个结束本轮切换的分支都会维护它）。只认 loading 的话，任何一个分支
+    // 漏清这个标志就会把骨架永久盖在已经渲染好的正文上——而三条快照轮询又都要求
+    // `!isSessionLoading`，界面没有任何自愈路径，只能刷新页面。叠加之后，
+    // 「loading 残留但内容已就绪」不再触发骨架，`run-chat-session-switch-effect`
+    // 里各分支的 `settleSessionSwitchLoading()` 成为第一道防线而非唯一防线。
+    (!isMessagesOwnerResolved || (isSessionLoading && !isSessionSnapshotReady)) &&
     !streaming &&
     showSkeletonAfterDelay &&
     timeSinceStreamStart > 5000;

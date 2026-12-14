@@ -1,5 +1,7 @@
+import { useRef } from 'react';
 import type React from 'react';
 import type { PromptOptimizerResult } from '@openAwork/web-client';
+import { useHorizontalOverflow } from '../../../hooks/use-horizontal-overflow.js';
 import type { ReasoningEffort } from '../../conversation-runtime/messages/support.js';
 import type { SavedChatImageDefaults } from '../../../utils/chat/chat-session-defaults.js';
 import type { ComposerOptimizeError } from './composer-optimize-error.js';
@@ -79,9 +81,33 @@ export interface ChatComposerToolbarProps {
 }
 
 export function ChatComposerToolbar(props: ChatComposerToolbarProps) {
+  /**
+   * 左侧功能组在「平板 / 矮视口」档是**单行横向滚动**（见 ChatComposer.css 的
+   * min-width:768 + max-height:1100 档）。基类本来就把滚动条藏掉了
+   * （`scrollbar-width: none`），溢出时按钮会静默消失在右边缘——现场反馈就是
+   * 「输入框里有的功能按钮看不见了」。这里只负责给出「已经溢出」这个判据，
+   * 由样式挂右侧渐隐，让用户知道还能往右拖。
+   *
+   * 重测依据（revision）取左侧组的可见条目数：显示偏好一改，条目数变化，
+   * 而容器宽度不变，ResizeObserver 收不到通知。
+   */
+  const toolbarLeftRef = useRef<HTMLDivElement>(null);
+  const toolbarLeftItemCount =
+    1 +
+    (props.showWebSearchButton ? 1 : 0) +
+    (props.showImageGenerationButton ? 1 : 0) +
+    (props.showVoiceButton ? 1 : 0) +
+    (props.showAttachmentButton ? 1 : 0) +
+    (props.gatewayUrl && props.onInsertAtCursor ? 1 : 0);
+  const toolbarLeftOverflowing = useHorizontalOverflow(toolbarLeftRef, toolbarLeftItemCount);
+
   return (
     <div className="composer-toolbar">
-      <div className="composer-toolbar-left">
+      <div
+        className="composer-toolbar-left"
+        ref={toolbarLeftRef}
+        data-overflowing={toolbarLeftOverflowing ? 'true' : 'false'}
+      >
         {props.permissionModeControl}
         <ChatComposerFeatureToggles
           showWebSearchButton={props.showWebSearchButton}

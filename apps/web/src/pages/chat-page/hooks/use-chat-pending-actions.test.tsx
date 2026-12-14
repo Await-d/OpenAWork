@@ -314,6 +314,7 @@ describe('useChatPendingActions — handleInlinePermissionDecision', () => {
   it('成功路径：reply 返回后 pending 队列移除并通知右栏与 messages', async () => {
     const fetchMock = vi.fn(async () => new Response(null, { status: 204 }));
     vi.stubGlobal('fetch', fetchMock);
+    const dispatchSpy = vi.spyOn(window, 'dispatchEvent');
 
     const setMessages = vi.fn();
     const setRightPanelState = vi.fn();
@@ -338,6 +339,12 @@ describe('useChatPendingActions — handleInlinePermissionDecision', () => {
     expect(result.current.pendingPermissions).toEqual([]);
     expect(setMessages).toHaveBeenCalled();
     expect(setRightPanelState).toHaveBeenCalled();
+    expect(
+      dispatchSpy.mock.calls.some(
+        ([event]) =>
+          event instanceof CustomEvent && event.type === 'openAwork:current-session-refresh',
+      ),
+    ).toBe(false);
   });
 
   it('批准权限后立即把会话乐观切到 running', async () => {

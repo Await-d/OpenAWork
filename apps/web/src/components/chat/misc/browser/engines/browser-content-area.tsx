@@ -1,6 +1,12 @@
 /**
- * 内置浏览器的内容区：Tauri 原生 webview 的加载 / 错误占位，或 iframe 预览
- * （就绪状态条 + iframe + 跨域提示）。
+ * 内置浏览器的内容区：CDP 实时画面、Tauri 原生 webview 的加载 / 错误占位，或 iframe
+ * 预览（就绪状态条 + iframe + 跨域提示）。
+ *
+ * 三个分支的优先级是有意的：**CDP 实时画面优先于原生表面**。实时引擎可用时内容区由
+ * 网关侧那份页面接管，窗口里看到的、控制台采集的、拾取到的都是同一份 DOM；原生
+ * webview / iframe 只在没有实时引擎、或用户显式切到原生渲染时兜底。反过来（原生优先）
+ * 会让桌面端出现「画面是这个页面、采集是另一个页面」的分裂——两者不共享 cookie 与
+ * 登录态，日志和拾取结果对不上眼前看到的内容。
  *
  * 页面就绪探测与"iframe 已加载 URL"标记跟内容区强相关，因此一并收在这里由本
  * 组件持有；宿主只提供 URL、刷新信号与日志上报回调。
@@ -158,7 +164,25 @@ export function BrowserContentArea({
         overflow: 'hidden',
       }}
     >
-      {isTauri ? (
+      {liveActive && liveSession !== null ? (
+        <CdpLiveEngine
+          session={liveSession}
+          url={activeUrl}
+          tabId={activeTabId}
+          hidden={hidden}
+          pickArmed={pickArmed}
+          onPickConsumed={onPickConsumed}
+          onPickCancel={onPickCancel}
+          pickIntent={pickIntent}
+          onPickPoint={onPickPoint}
+          refreshKey={refreshKey}
+          devicePresetId={devicePresetId}
+          qualityPresetId={qualityPresetId}
+          zoom={zoom}
+          {...(onRequestNativeRender !== undefined ? { onRequestNativeRender } : {})}
+          {...(minGenerationRef !== undefined ? { minGenerationRef } : {})}
+        />
+      ) : isTauri ? (
         <>
           {!webviewReady && !webviewError && (
             <div
@@ -196,24 +220,6 @@ export function BrowserContentArea({
             </div>
           )}
         </>
-      ) : liveActive && liveSession !== null ? (
-        <CdpLiveEngine
-          session={liveSession}
-          url={activeUrl}
-          tabId={activeTabId}
-          hidden={hidden}
-          pickArmed={pickArmed}
-          onPickConsumed={onPickConsumed}
-          onPickCancel={onPickCancel}
-          pickIntent={pickIntent}
-          onPickPoint={onPickPoint}
-          refreshKey={refreshKey}
-          devicePresetId={devicePresetId}
-          qualityPresetId={qualityPresetId}
-          zoom={zoom}
-          {...(onRequestNativeRender !== undefined ? { onRequestNativeRender } : {})}
-          {...(minGenerationRef !== undefined ? { minGenerationRef } : {})}
-        />
       ) : (
         <>
           <BrowserReadinessBar

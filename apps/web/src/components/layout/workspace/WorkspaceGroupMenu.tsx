@@ -87,6 +87,23 @@ const TrashIcon = () => (
   </svg>
 );
 
+const PinIcon = () => (
+  <svg
+    aria-hidden="true"
+    width="14"
+    height="14"
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="2"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+  >
+    <path d="M12 17v5" />
+    <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 1 1 0 0 0 1-1V4a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v1a1 1 0 0 0 1 1 1 1 0 0 1 1 1Z" />
+  </svg>
+);
+
 const PencilIcon = () => (
   <svg
     width="14"
@@ -128,6 +145,13 @@ export interface WorkspaceGroupMenuProps {
   onEditPath?: () => void;
   /** 工作区是否已设置自定义名称：用于把菜单项文案区分为「重命名 / 清除名称」。 */
   hasCustomName?: boolean;
+  /** 该工作区是否已置顶。未传 `onTogglePin` 时不展示置顶入口。 */
+  isPinned?: boolean;
+  /**
+   * 切换置顶状态。与标签右键菜单共用同一份 `pinnedWorkspaces` 状态，
+   * 因此两端看到的顺序始终一致（跨端也一致）。
+   */
+  onTogglePin?: () => void;
 }
 
 const menuStyle: React.CSSProperties = {
@@ -223,6 +247,8 @@ export default function WorkspaceGroupMenu({
   onRename,
   onEditPath,
   hasCustomName = false,
+  isPinned = false,
+  onTogglePin,
 }: WorkspaceGroupMenuProps) {
   const menuRef = useRef<HTMLDivElement | null>(null);
   const { canOpen: canOpenSystem, unavailableReason, openInSystem } = useOpenPathInSystem();
@@ -269,6 +295,16 @@ export default function WorkspaceGroupMenu({
             onClose();
           }}
         />
+        {onTogglePin && workspacePath !== null && (
+          <MenuItem
+            label={isPinned ? '取消置顶此工作区' : '置顶此工作区'}
+            icon={<PinIcon />}
+            onClick={() => {
+              onTogglePin();
+              onClose();
+            }}
+          />
+        )}
         {showCollapseAction && (
           <>
             <MenuItem

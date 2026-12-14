@@ -3,9 +3,11 @@
  * 引擎能力矩阵覆盖。
  *
  * 这里钉住几件容易悄悄坏掉的事：同源判定（决定 iframe 能否执行脚本）、实时引擎
- * 「可用」与「可实时画面（screencast，仅 Chromium）」的区分、Tauri 原生 webview 的
- * 只显示语义，以及截图 / 实时预览的可用性必须如实出现在 capabilities 与
- * limitations 里。
+ * 「可用」与「可实时画面（screencast，仅 Chromium）」的区分，以及**实时引擎可用时
+ * 两个引擎必须等价**——实时能力跑在网关侧那份页面上，桌面端不能因为用的是原生
+ * webview 就被排除在外（否则画面与采集会是两个不同页面实例）。
+ *
+ * `tauri-webview` 的「只显示」语义只在没有实时引擎时成立，两条路径都钉住。
  */
 
 import { afterEach, describe, expect, it } from 'vitest';
@@ -40,7 +42,7 @@ describe('computeEngineCapability', () => {
     expect(capability.limitations).toContain('跨域页面无法读取 DOM');
   });
 
-  it('tauri-webview 即使同源也不支持 DOM 求值', () => {
+  it('tauri-webview 在没有实时引擎时只显示：即使同源也不支持 DOM 求值', () => {
     const capability = computeEngineCapability('tauri-webview', APP_ORIGIN, APP_ORIGIN);
 
     expect(capability.sameOrigin).toBe(true);
@@ -135,16 +137,47 @@ describe('computeEngineCapability', () => {
     expect(capability.limitations).toEqual([]);
   });
 
-  it('Tauri 原生 webview 只显示：即使探测到实时引擎也不可读 DOM / 截图 / 实时预览', () => {
+  it('Tauri 原生 webview + 实时引擎可用：与 iframe 完全等价，解锁 DOM / 截图 / 实时预览', () => {
     const capability = computeEngineCapability('tauri-webview', APP_ORIGIN, APP_ORIGIN, true, true);
 
     expect(capability.sameOrigin).toBe(true);
-    expect(capability.domEval).toBe(false);
-    expect(capability.screenshot).toBe(false);
+    expect(capability.domEval).toBe(true);
+    expect(capability.screenshot).toBe(true);
+    expect(capability.liveView).toBe(true);
+    expect(capability.limitations).toEqual([]);
+  });
+
+  it('Tauri 原生 webview + 实时引擎可用：跨域页同样可读 DOM（不受同源策略限制）', () => {
+    const capability = computeEngineCapability(
+      'tauri-webview',
+      'https://other.example/x',
+      APP_ORIGIN,
+      true,
+      true,
+    );
+
+    expect(capability.sameOrigin).toBe(false);
+    expect(capability.domEval).toBe(true);
+    expect(capability.screenshot).toBe(true);
+    expect(capability.liveView).toBe(true);
+    expect(capability.limitations).toEqual([]);
+  });
+
+  it('Tauri 原生 webview + 实时引擎可用但无 screencast：可读 DOM / 截图，liveView 仍为 false', () => {
+    const capability = computeEngineCapability(
+      'tauri-webview',
+      APP_ORIGIN,
+      APP_ORIGIN,
+      true,
+      false,
+    );
+
+    expect(capability.domEval).toBe(true);
+    expect(capability.screenshot).toBe(true);
     expect(capability.liveView).toBe(false);
-    expect(capability.limitations).toContain('当前引擎（tauri-webview）不支持 DOM 求值');
-    expect(capability.limitations).toContain('当前引擎不支持截图');
-    expect(capability.limitations).toContain('实时 CDP 调试尚未接入');
+    expect(capability.limitations).toEqual([
+      '当前实时引擎不支持 screencast（仅 Chromium 可实时预览）',
+    ]);
   });
 });
 
@@ -158,7 +191,7 @@ describe('useEngineCapability', () => {
     expect(result.current.domEval).toBe(true);
   });
 
-  it('tauri-webview 下虽同源但 domEval 为 false', () => {
+  it('tauri-webview 下虽同源但无实时引擎时 domEval 为 false', () => {
     const { result } = renderHook(() =>
       useEngineCapability({ engine: 'tauri-webview', url: window.location.origin }),
     );
@@ -198,7 +231,7 @@ describe('useEngineCapability', () => {
     expect(result.current.domEval).toBe(true);
   });
 
-  it('Tauri 原生 webview 下 liveAvailable 也不解锁实时能力', () => {
+  it('Tauri 原生 webview 下 liveAvailable 同样解锁实时能力（与 iframe 等价）', () => {
     const { result } = renderHook(() =>
       useEngineCapability({
         engine: 'tauri-webview',
@@ -208,8 +241,23 @@ describe('useEngineCapability', () => {
       }),
     );
 
-    expect(result.current.domEval).toBe(false);
-    expect(result.current.screenshot).toBe(false);
+    expect(result.current.domEval).toBe(true);
+    expect(result.current.screenshot).toBe(true);
+    expect(result.current.liveView).toBe(true);
+  });
+
+  it('Tauri 原生 webview 下 liveAvailable 但无 screencast：可截图不可实时预览', () => {
+    const { result } = renderHook(() =>
+      useEngineCapability({
+        engine: 'tauri-webview',
+        url: window.location.origin,
+        liveAvailable: true,
+        liveScreencast: false,
+      }),
+    );
+
+    expect(result.current.domEval).toBe(true);
+    expect(result.current.screenshot).toBe(true);
     expect(result.current.liveView).toBe(false);
   });
 });

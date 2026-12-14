@@ -191,4 +191,40 @@ describe('useFileEditor', () => {
       useUIStateStore.getState().setOpenFilePathsForWorkspace(scope, []);
     });
   });
+
+  /**
+   * 门控（线上观察到的 `/workspace/file` 预读）：`EditorBrowserWorkspace` 是
+   * keep-alive 常驻挂载的，隐藏只靠 CSS（`width: 0` + `aria-hidden`），挂载不等于
+   * 用户在看它。调用方传 `restoreEnabled: false` 时不得发起任何读取；转为可见后
+   * 必须照常补读，且持久化路径不能丢（否则刷新后面板里的标签会凭空消失）。
+   */
+  it('restoreEnabled=false 时不预读，转为可见后才恢复上次打开的文件', async () => {
+    const { result, rerender } = renderHook(
+      ({ enabled }: { enabled: boolean }) =>
+        useFileEditor(WORKSPACE_ROOT, undefined, { restoreEnabled: enabled }),
+      { initialProps: { enabled: false } },
+    );
+
+    // 等清理 effect 跑完（它只写 store、不发请求），确认「没读」不是「还没来得及读」。
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(workspaceClientMocks.readFile).not.toHaveBeenCalled();
+    expect(result.current.openFiles).toEqual([]);
+
+    rerender({ enabled: true });
+
+    await waitFor(() => {
+      expect(result.current.openFiles.map((file) => file.path)).toEqual([VALID_PATH]);
+    });
+    expect(workspaceClientMocks.readFile).toHaveBeenCalledTimes(1);
+    expect(workspaceClientMocks.readFile).toHaveBeenCalledWith('token-test', VALID_PATH, {
+      workspaceRoot: WORKSPACE_ROOT,
+    });
+
+    act(() => {
+      useUIStateStore.getState().setOpenFilePathsForWorkspace(WORKSPACE_ROOT, []);
+    });
+  });
 });

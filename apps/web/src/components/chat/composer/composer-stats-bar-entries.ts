@@ -262,7 +262,7 @@ export function buildComposerStatsStack(data: ComposerStatsData): ComposerStatsS
  * 2. `contextIsEstimated`：整段都是估算（还没有上报值，或压缩后改用历史估算）。
  * 3. 其余：单一来源的上报值，可以直接给全量数字。
  */
-function buildContextTitle(data: ComposerStatsData, contextPct: number): string {
+export function buildContextTitle(data: ComposerStatsData, contextPct: number): string {
   const maxText = data.contextMaxTokens.toLocaleString();
   const inflight = data.contextInflightTokens ?? 0;
   if (inflight > 0) {
@@ -468,6 +468,21 @@ export function buildComposerStatsDetailGroups(
   }
 
   const sessionRows: ComposerStatsDetailRow[] = [];
+  /**
+   * 服务端的「用户回合」计数。
+   *
+   * 与 group.summary 里的助手轮数是**两个维度**：后者数 `role === 'assistant'`
+   * 的消息（含压缩标记的排除逻辑），这里数 `role === 'user'` 的消息。
+   * 只有客户端带 `messageLimit` 请求转录时网关才计算，因此可能为 null。
+   */
+  if (data.serverTotalTurnCount != null && data.serverTotalTurnCount > 0) {
+    sessionRows.push({
+      key: 'user-turns',
+      label: '用户回合',
+      value: String(data.serverTotalTurnCount),
+      hint: '服务端',
+    });
+  }
   if (data.totalDurationMs > 0) {
     sessionRows.push({
       key: 'model-time',

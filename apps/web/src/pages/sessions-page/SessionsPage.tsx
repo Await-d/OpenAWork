@@ -19,12 +19,16 @@ import {
   listWorkspaceIdentitiesFromSessions,
   UNBOUND_WORKSPACE_GROUP_KEY,
 } from '../../utils/session/session-grouping.js';
-import { subscribeSessionListRefresh } from '../../utils/session/session-list-events.js';
+import {
+  requestSessionListRefresh,
+  subscribeSessionListRefresh,
+} from '../../utils/session/session-list-events.js';
 import {
   applySessionDisplayStates,
   buildSessionDisplayStateMap,
 } from '../../utils/session/session-subtree-state.js';
 import { mergeSessionPages } from '../../utils/session/session-page-merge.js';
+import { scopeSessionsToMainHistory } from '../../utils/session/session-list-scope.js';
 import { SessionLoadMoreToggle } from '../../components/layout/sidebar/SessionLoadMoreToggle.js';
 import { resolveNewSessionWorkspace } from '../../utils/session/new-session-workspace.js';
 import {
@@ -411,6 +415,8 @@ export default function SessionsPage() {
             setSessions((prev) => prev.filter((s) => s.id !== id));
             if (selectedId === id) setSelectedId(null);
             void loadSessions(true);
+            // 删除是全局事实：侧栏 / 顶栏标签栏各有自己的列表实例。
+            requestSessionListRefresh();
             if (!options?.suppressToast) {
               toast('会话已删除', 'success');
             }
@@ -449,6 +455,10 @@ export default function SessionsPage() {
           if (selectedId && deletedSessionIds.has(selectedId)) {
             setSelectedId(null);
           }
+          // 删除是全局事实：侧栏 / 顶栏标签栏各有自己的列表实例，只改本页
+          // state 会让它们继续渲染已删除的行（标签虽已 `closeSessionTabs`，
+          // 侧栏行还在）。
+          requestSessionListRefresh();
           if (!options?.suppressToast) {
             toast('会话已删除', 'success');
           }
@@ -574,6 +584,9 @@ export default function SessionsPage() {
           setSessions((prev) =>
             prev.map((session) => (session.id === id ? { ...session, title: trimmed } : session)),
           );
+          // 改名是全局事实：侧栏与顶栏标签各有一个 `useSessions` 实例，
+          // 只改本页 state 会让它们继续显示旧标题。
+          requestSessionListRefresh();
           toast('已重命名', 'success');
         },
       });
@@ -620,10 +633,20 @@ export default function SessionsPage() {
   const toggleCollapsedScope = useUIStateStore((s) => s.toggleSessionsCollapsedScope);
   const collapsedScopeSet = useMemo(() => new Set(collapsedScopes), [collapsedScopes]);
 
+  /**
+   * 主会话历史列表的范围：挂不上父会话的子代理会话不作为主会话卡片出现。
+   *
+   * 与侧栏（`useSessions` 的出口）同口径——管理页也有「加载更早的会话」，续页同样会带回
+   * 一批父会话被过滤掉的子代理会话；只改侧栏会让同一批会话在两个页面显示不同。
+   * 必须在**合并后的全量 `sessions`** 上过滤：按页过滤会误删「父在上页、子在本页」的
+   * 正常会话。
+   */
+  const mainHistorySessions = useMemo(() => scopeSessionsToMainHistory(sessions), [sessions]);
+
   const partitionedSessions = useMemo(() => {
     const personal: SessionRow[] = [];
     const team: SessionRow[] = [];
-    for (const session of sessions) {
+    for (const session of mainHistorySessions) {
       if (teamSessionIds.has(session.id)) {
         team.push(session);
       } else {
@@ -631,7 +654,7 @@ export default function SessionsPage() {
       }
     }
     return { personal, team };
-  }, [sessions, teamSessionIds]);
+  }, [mainHistorySessions, teamSessionIds]);
 
   const personalCollections = useMemo(
     () => buildWorkspaceSessionCollections(partitionedSessions.personal, savedWorkspaces),

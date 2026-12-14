@@ -486,6 +486,15 @@ interface ChatRenderFrameEntryCache {
    * 精确失效即可。
    */
   permissionResolve: ChatRenderDataInput['resolveInlinePermissionActions'];
+  /**
+   * 上一帧的「本轮活跃请求 id」（`activeStreamClientRequestId`）。
+   *
+   * 与 `permissionResolve` 同一套「按消息粒度失效」的理由：这个值每次提交（起流）
+   * 与收流都会翻转，而它只影响 `turnActive` 的判定结果——也就是**只影响属于本轮**
+   * 的那几条消息。放进 `closureDeps` 会让每次起流 / 收流都重建全表 entry（长会话
+   * 下每次都是整段 Markdown 重新解析，叠加 4~5 次收尾对账就是反复闪屏）。
+   */
+  streamTurnScope: string | null;
 }
 
 /** 每个 hook 实例的渲染帧缓存集合（成对更新，见下）。 */
@@ -920,6 +929,13 @@ export function useChatRenderData(input: ChatRenderDataInput): ChatRenderDataRet
     // `renderContent` 闭包捕获的全部依赖。签名不变才允许复用上一帧的 entry 对象。
     // `resolveInlinePermissionActions` 单独记录（见 `ChatRenderFrameEntryCache`）：
     // 它随待审批请求的出现 / 消失高频变化，按消息粒度精确失效即可。
+    //
+    // **`visibleStreaming` / `activeStreamClientRequestId` 刻意不在此列**：两者在
+    // 每次提交（起流）与收流都会翻转，计入全表依赖 = 每次翻转重建整段历史 entry。
+    // 它们的影响都能按消息粒度精确判定：
+    // - `visibleStreaming` 只通过 `streamingMessageId` 影响 entry，下面已有逐条
+    //   `streamingMessageId === message.id` 的比较；
+    // - `activeStreamClientRequestId` 只影响 `turnActive`，见 `turnScopeChanged`。
     const closureDeps: readonly unknown[] = [
       buildMessageActions,
       openChildSessionInspector,
@@ -927,14 +943,19 @@ export function useChatRenderData(input: ChatRenderDataInput): ChatRenderDataRet
       // sessionId 被 renderContent 闭包捕获（磁盘型附件按会话取流），换会话必须失效缓存，
       // 否则会复用上一个会话的 entry、把旧会话的卡片留在新会话里。
       sessionId,
-      visibleStreaming,
       taskToolRuntimeLookup,
-      // `renderContent` 闭包按它算每条消息的 `turnActive`：起流 / 收流时必须让
-      // 全部 entry 失效重建，否则「回合结束折叠」靠旧闭包永远不会生效。
-      activeStreamClientRequestId,
     ];
 
     const previousCache = renderFrameCaches.historicalEntry;
+    /**
+     * 本轮活跃请求 id 变了吗。变了也只重建「属于旧本轮或新本轮」的消息：
+     * 其余消息的 `turnActive` 前后都是 false，重建只会白重解析 Markdown。
+     */
+    const turnScopeChanged = previousCache?.streamTurnScope !== activeStreamClientRequestId;
+    const needsTurnScopeRebuild = (message: ChatMessage): boolean =>
+      turnScopeChanged &&
+      (isMessageInActiveTurn(message.clientRequestId, activeStreamClientRequestId) ||
+        isMessageInActiveTurn(message.clientRequestId, previousCache?.streamTurnScope ?? null));
     let canReuse =
       previousCache !== null && previousCache.closureDeps.length === closureDeps.length;
     if (canReuse && previousCache !== null) {
@@ -961,7 +982,8 @@ export function useChatRenderData(input: ChatRenderDataInput): ChatRenderDataRet
         previousEntry?.message === message &&
         previousEntry.usageDetails === usageDetails &&
         (previousCache?.streamingMessageId === message.id) === isStreaming &&
-        (!permissionResolveChanged || !messageCarriesLivePermissionRequest(message));
+        (!permissionResolveChanged || !messageCarriesLivePermissionRequest(message)) &&
+        !needsTurnScopeRebuild(message);
       const entry: ChatRenderEntry = reusable
         ? previousEntry
         : {
@@ -1013,6 +1035,7 @@ export function useChatRenderData(input: ChatRenderDataInput): ChatRenderDataRet
       entriesById,
       streamingMessageId,
       permissionResolve: resolveInlinePermissionActions,
+      streamTurnScope: activeStreamClientRequestId,
     });
 
     if (import.meta.env.DEV) {

@@ -14,7 +14,9 @@ import { resolveContextMenuPosition } from '../../common/display/context-menu-po
 import './TitlebarTabContextMenu.css';
 
 const MENU_MIN_WIDTH = 200;
-const ESTIMATED_MENU_HEIGHT = 272;
+// 估高按「标题 + 置顶会话 + 复制 ID + 置顶工作区 + 关闭三项」的最大形态取，
+// 只用于把菜单夹在视口内，多算一项比少算安全（少算会让菜单底部出屏）。
+const ESTIMATED_MENU_HEIGHT = 312;
 const MENU_ITEM_SELECTOR = '[role="menuitem"]:not(:disabled)';
 
 const PinIcon = () => (
@@ -132,6 +134,14 @@ export interface TitlebarTabContextMenuProps {
   /** 是否为已绑定会话的标签（草稿标签不支持置顶 / 复制 ID / 删除会话）。 */
   readonly isSessionTab: boolean;
   readonly isPinned: boolean;
+  /**
+   * 标签所属工作区的展示名。缺省表示这个标签没有工作区（未绑定），
+   * 此时不展示「置顶此工作区」入口。
+   */
+  readonly workspaceLabel?: string;
+  /** 该工作区是否已在置顶列表里。 */
+  readonly isWorkspacePinned?: boolean;
+  readonly onToggleWorkspacePin?: () => void;
   /** 会话是否正在删除中。 */
   readonly deleting: boolean;
   readonly onClose: () => void;
@@ -150,6 +160,9 @@ export function TitlebarTabContextMenu({
   tabCount,
   isSessionTab,
   isPinned,
+  workspaceLabel,
+  isWorkspacePinned = false,
+  onToggleWorkspacePin,
   deleting,
   onClose,
   onCloseTab,
@@ -274,6 +287,23 @@ export function TitlebarTabContextMenu({
           </button>
           <hr className="titlebar-tab-menu__separator" />
         </>
+      ) : null}
+
+      {workspaceLabel && onToggleWorkspacePin ? (
+        <button
+          type="button"
+          role="menuitem"
+          className="titlebar-tab-menu__item"
+          title={workspaceLabel}
+          onClick={() => runAction(onToggleWorkspacePin)}
+        >
+          <span className="titlebar-tab-menu__icon">
+            <PinIcon />
+          </span>
+          <span className="titlebar-tab-menu__label">
+            {isWorkspacePinned ? '取消置顶此工作区' : '置顶此工作区'}
+          </span>
+        </button>
       ) : null}
 
       <button

@@ -135,6 +135,26 @@ export function formatEntryForComposer(entry: ConsoleEntry): string {
 }
 
 /**
+ * 上报来源的**白名单**归一化。
+ *
+ * 旧实现是 `payload.source === 'xhr' ? 'xhr' : 'fetch'` —— 非 xhr 一律当 fetch。
+ * 新增 `websocket` / `eventsource` / `beacon` 后，那个写法会把它们静默显示成 fetch：
+ * 用户看到一条「fetch 的 101 响应」，比不显示更误导。这里改成显式白名单：
+ * 认识的原样保留，不认识的退回 fetch（保持旧行为，不让脏数据凭空多出新分类）。
+ */
+function toNetworkSource(value: unknown): NetworkExchange['source'] {
+  switch (value) {
+    case 'xhr':
+    case 'websocket':
+    case 'eventsource':
+    case 'beacon':
+      return value;
+    default:
+      return 'fetch';
+  }
+}
+
+/**
  * 把注入脚本上报的字段解析成 `NetworkExchange`。
  *
  * 脚本运行在被控页面里，字段类型不可信（用户代码可能 monkey-patch 掉
@@ -148,7 +168,7 @@ export function parseNetworkPayload(payload: NetworkMessagePayload): NetworkExch
 
   const exchange: NetworkExchange = {
     networkId,
-    source: payload.source === 'xhr' ? 'xhr' : 'fetch',
+    source: toNetworkSource(payload.source),
     method: typeof payload.method === 'string' && payload.method ? payload.method : 'GET',
     url,
   };

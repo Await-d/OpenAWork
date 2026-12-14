@@ -33,6 +33,8 @@ afterEach(() => {
     messageLayout: 'unified',
     // 语音入口用例会改这个用户级偏好，必须复位避免污染同文件后续用例。
     showVoiceInputButton: true,
+    // 可读宽度用例会改这个偏好；漏复位会让后面所有宽度断言拿到 fixed 分支。
+    chatColumnWidth: { mode: 'auto', px: 900 },
   });
 });
 
@@ -221,6 +223,85 @@ describe('ChatConversationView — 基础骨架', () => {
     render(<ChatConversationView {...createViewProps({ contentMaxWidth: 'fluid' })} />);
 
     expect(screen.getByTestId('chat-content-column').style.maxWidth).toBe('100%');
+  });
+
+  it('可读宽度设为固定上限时，内容列用该 px 作为 cap（保留 420px 下限与 100% 防溢出）', () => {
+    useDisplayPreferencesStore.setState({ chatColumnWidth: { mode: 'fixed', px: 520 } });
+
+    render(<ChatConversationView {...createViewProps({ contentMaxWidth: 'centered' })} />);
+
+    const contentColumn = screen.getByTestId('chat-content-column');
+    expect(contentColumn.style.maxWidth).toBe('min(100%, max(420px, 520px))');
+    expect(contentColumn.getAttribute('data-content-width-mode')).toBe('fixed');
+  });
+
+  it('split 布局下固定上限同样生效——上限与分列是两个正交维度', () => {
+    useDisplayPreferencesStore.setState({
+      messageLayout: 'split',
+      chatColumnWidth: { mode: 'fixed', px: 720 },
+    });
+
+    render(<ChatConversationView {...createViewProps({ contentMaxWidth: 'centered' })} />);
+
+    expect(screen.getByTestId('chat-content-column').style.maxWidth).toBe(
+      'min(100%, max(420px, 720px))',
+    );
+  });
+
+  it('fluid（停靠分栏）优先于用户上限：面板已可能比 cap 窄，不再叠一层限制', () => {
+    useDisplayPreferencesStore.setState({ chatColumnWidth: { mode: 'fixed', px: 520 } });
+
+    render(<ChatConversationView {...createViewProps({ contentMaxWidth: 'fluid' })} />);
+
+    expect(screen.getByTestId('chat-content-column').style.maxWidth).toBe('100%');
+  });
+
+  it('列宽拖拽手柄只在居中布局下渲染：fluid 铺满容器时没有「右边缘」可拖', () => {
+    const centered = render(
+      <ChatConversationView {...createViewProps({ contentMaxWidth: 'centered' })} />,
+    );
+    expect(screen.queryByTestId('chat-column-resize-handle')).not.toBeNull();
+    centered.unmount();
+
+    render(<ChatConversationView {...createViewProps({ contentMaxWidth: 'fluid' })} />);
+    expect(screen.queryByTestId('chat-column-resize-handle')).toBeNull();
+  });
+
+  it('compact（fusion 外壳）下仍然渲染手柄——fusion 的真实组合是 compact + centered', () => {
+    // `FusionChatRegion` 直接写 `compact`，而 `ChatPage` 恒传
+    // `contentMaxWidth='centered'`，两者合起来才是默认布局的真实组合。
+    // 早期版本把 compact 排除在手柄之外，结果**默认布局下根本没有手柄**。
+    // 注意不能只传 `compact` 而不传 `contentMaxWidth`：那种组合会被
+    // `isContentWidthFluid` 判成铺满（生产链路不可达），手柄本就不该渲染。
+    render(
+      <ChatConversationView {...createViewProps({ compact: true, contentMaxWidth: 'centered' })} />,
+    );
+
+    expect(screen.queryByTestId('chat-column-resize-handle')).not.toBeNull();
+  });
+
+  it('手柄 Enter / 双击复位回到「自适应」，而不是钉在固定的 900px', () => {
+    useDisplayPreferencesStore.setState({ chatColumnWidth: { mode: 'fixed', px: 520 } });
+
+    render(<ChatConversationView {...createViewProps({ contentMaxWidth: 'centered' })} />);
+
+    const handle = screen
+      .getByTestId('chat-column-resize-handle')
+      .querySelector('[role="separator"]');
+    expect(handle).not.toBeNull();
+
+    fireEvent.keyDown(handle as Element, { key: 'Enter' });
+
+    // 复位语义是「回到默认」，而本功能的默认是**自适应**。若按普通提交处理
+    // （`mode: 'fixed', px: 900`），用户会得到「视觉没变、但从此不再随容器
+    // 自适应」的隐性状态，且界面上没有任何提示。
+    //
+    // `px` 必须保持 520（用户上次设的值）：复位只改 `mode`，不能把记忆值顺手
+    // 冲成手柄的 `bounds.default`（900）——否则下次切回固定宽度时会跳回 900。
+    expect(useDisplayPreferencesStore.getState().chatColumnWidth).toEqual({
+      mode: 'auto',
+      px: 520,
+    });
   });
 
   it('topBar / beforeMessages / afterMessages 三个 slot 都挂在预期位置', () => {

@@ -12,3 +12,48 @@
   min-width: 0;
   overflow: hidden;
 }
+
+/* ─── blame 栏（文件编辑器） ──────────────────────────────────────────────
+ *
+ * 一个覆盖可见区的 content widget，内部逐行绝对定位。三条约束：
+ *
+ *  1. **不吃指针事件**：它盖在正文上方，`pointer-events: none` 让选区与
+ *     右键菜单照常工作（悬停提示靠 title 属性，不需要指针）。
+ *  2. **不改变正文位置**：它是浮层，不参与 Monaco 的行内布局，所以正文
+ *     一行都不会右移。
+ *  3. **宽度固定 + 省略号**：作者名长度不可控（中文 2 字 / 英文 8 字符），
+ *     固定宽度让整栏对齐，超长截断并靠 title 补全。
+ */
+
+.fe-blame-layer {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 92px;
+  pointer-events: none;
+  overflow: hidden;
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 11px;
+  line-height: 1.5;
+  user-select: none;
+}
+
+.fe-blame-row {
+  position: absolute;
+  left: 0;
+  right: 0;
+  padding-right: 6px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: right;
+  color: var(--fg-muted);
+  /* 底色与编辑器一致：它是浮层，不能透出下面的代码。 */
+  background: var(--bg-base, var(--bg-surface));
+}
+
+/* 未提交行：颜色区分，但不做成红色（未提交是常态，不是错误）。 */
+.fe-blame-row--dirty {
+  color: var(--warning, var(--fg-muted));
+  font-style: italic;
+}

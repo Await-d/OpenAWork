@@ -46,7 +46,14 @@ import type { Session } from '../../../hooks/workspace/useSessions.js';
 import { useSessions } from '../../../hooks/workspace/useSessions.js';
 import { useUIStateStore } from '../../../stores/ui/uiState.js';
 import { BaseSessionRow } from '../../../components/layout/sidebar/BaseSessionRow.js';
+import { SessionRowIcon } from '../../../components/layout/sidebar/SessionRowIcon.js';
+import { WorkspaceSshBadge } from '../../../components/layout/workspace/WorkspaceSshBadge.js';
+import { useSshConnectionLabels } from '../../../hooks/workspace/useSshConnectionLabels.js';
 import type { WorkspaceSessionTreeNode } from '../../../utils/session/session-grouping.js';
+import {
+  formatSessionBusyLabel,
+  isSessionBusyState,
+} from '../../../utils/session/session-state-label.js';
 import './MobileSessionSwitcherSheet.css';
 
 /**
@@ -58,6 +65,24 @@ import './MobileSessionSwitcherSheet.css';
 const WORKSPACE_FILTER_STORAGE_KEY = 'openawork:mobile-session-workspace-filter';
 
 const ALL_WORKSPACES = 'all';
+
+/**
+ * 分组头 SSH 徽标的宽度上限。
+ *
+ * 手机面板宽度有限，且同一行还要放工作区名与计数：别名不给上限就会把组名
+ * 挤成省略号，而组名才是这个列表的主信息。超长别名先截断，完整连接名与
+ * 端点仍在 `title` 提示里。
+ */
+const GROUP_SSH_BADGE_MAX_WIDTH = 140;
+
+/**
+ * 工作区 chips 上 SSH 徽标的宽度上限。
+ *
+ * chip 是横向滚动的筛选条，一枚 chip 要同时装下工作区名、远端标识与计数。
+ * 别名口径与分组头一致（`SSH · 别名`），但上限更紧：一条 chip 占满屏宽就
+ * 把剩下的工作区推到屏幕外，筛选反而变难。完整连接名仍在 `title` 提示里。
+ */
+const CHIP_SSH_BADGE_MAX_WIDTH = 96;
 
 function readStoredWorkspaceFilter(): string {
   if (typeof window === 'undefined') return ALL_WORKSPACES;
@@ -153,6 +178,11 @@ export function MobileSessionSwitcherSheet({
     newSession,
   } = useSessions();
   const pinnedSessions = useUIStateStore((s) => s.pinnedSessions);
+  // 只在列表里确实有远端工作区时才拉连接列表：无 SSH 用户不应为这个徽标
+  // 多打一次网关（同 `FusionSidebarChatGroupSection` 的口径）。
+  const sshConnections = useSshConnectionLabels(
+    sessionTreeGroups.some((group) => (group.sshConnectionId ?? null) !== null),
+  );
 
   const [query, setQuery] = useState('');
   const [workspaceFilter, setWorkspaceFilter] = useState(readStoredWorkspaceFilter);
@@ -313,10 +343,18 @@ export function MobileSessionSwitcherSheet({
           >
             <h3 className="mobile-session-switcher__group-head">
               <span className="mobile-session-switcher__group-name">{group.workspaceLabel}</span>
+              {(group.sshConnectionId ?? null) !== null && (
+                <WorkspaceSshBadge
+                  connectionId={group.sshConnectionId ?? null}
+                  connections={sshConnections}
+                  showConnectionName
+                  maxWidth={GROUP_SSH_BADGE_MAX_WIDTH}
+                />
+              )}
               <span className="mobile-session-switcher__group-count">{rows.length}</span>
             </h3>
             {rows.map(({ session, depth }) => {
-              const busy = session.state_status === 'running' || session.state_status === 'paused';
+              const isActive = session.id === currentSessionId;
               return (
                 <div
                   key={session.id}
@@ -327,9 +365,14 @@ export function MobileSessionSwitcherSheet({
                     sessionId={session.id}
                     title={session.title?.trim() || '未命名会话'}
                     timeValue={session.updated_at}
-                    running={busy}
-                    stateLabel={session.state_status === 'paused' ? '等待处理' : '进行中'}
-                    active={session.id === currentSessionId}
+                    running={isSessionBusyState(session.state_status)}
+                    stateLabel={formatSessionBusyLabel(session.state_status)}
+                    active={isActive}
+                    // 图标槽同时承载**会话标识**（emoji / 对话模式字形）与**运行态状态点**
+                    // （绿=运行中 / 黄=等待处理 / 红=上次失败）。漏传它的后果不只是少个
+                    // 图标：`running` / `stateLabel` 只改**时间槽位**的文案，状态点整块
+                    // 消失，面板看起来像「不支持状态」。
+                    icon={<SessionRowIcon session={session} active={isActive} />}
                     pinned={pinned.has(session.id)}
                     density="cozy"
                     onSelect={handleSelect}
@@ -451,6 +494,14 @@ export function MobileSessionSwitcherSheet({
                 onClick={() => handleWorkspaceFilterChange(group.groupKey)}
               >
                 {group.workspaceLabel}
+                {(group.sshConnectionId ?? null) !== null && (
+                  <WorkspaceSshBadge
+                    connectionId={group.sshConnectionId ?? null}
+                    connections={sshConnections}
+                    showConnectionName
+                    maxWidth={CHIP_SSH_BADGE_MAX_WIDTH}
+                  />
+                )}
                 <span className="mobile-session-switcher__chip-count">{group.sessions.length}</span>
               </button>
             );

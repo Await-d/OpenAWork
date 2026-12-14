@@ -18,6 +18,7 @@ import {
   buildComposerStatEntries,
   buildComposerStatsDetailGroups,
   buildComposerStatsStack,
+  buildContextTitle,
   formatDuration,
   formatDurationLong,
   type ComposerStatEntry,
@@ -314,6 +315,12 @@ export const CompactComposerStatsSummary = ({ data }: ComposerStatsBarProps) => 
     readonly label: string;
     readonly value: string;
     readonly valueColor: string;
+    /**
+     * 悬停补查通道。降级形态只显示一个百分比 / 一个计数，绝对值、窗口上限、
+     * 可信度（估算 / 本轮增量拆分）全部收在这里——不挂 `title` 就等于把
+     * 「上下文 4.9%」变成一句无从追问的结论。
+     */
+    readonly title: string;
   }> = [];
 
   if (contextPct != null) {
@@ -321,6 +328,7 @@ export const CompactComposerStatsSummary = ({ data }: ComposerStatsBarProps) => 
       label: '上下文',
       value: `${contextPct}%`,
       valueColor: contextColor,
+      title: buildContextTitle(data, contextPct),
     });
   }
 
@@ -329,12 +337,14 @@ export const CompactComposerStatsSummary = ({ data }: ComposerStatsBarProps) => 
       label: '摘要',
       value: `${data.latestCompactionRepresentedMessages} 条`,
       valueColor: 'var(--warning)',
+      title: `最近一次压缩后，摘要覆盖 ${data.latestCompactionRepresentedMessages} 条历史消息`,
     });
   } else if (data.compactionCount > 0) {
     summaryItems.push({
       label: '压缩',
       value: data.latestCompactionTrigger === 'manual' ? '手动' : '已生效',
       valueColor: 'var(--warning)',
+      title: `当前会话已发生 ${data.compactionCount} 次上下文压缩`,
     });
   }
 
@@ -343,12 +353,14 @@ export const CompactComposerStatsSummary = ({ data }: ComposerStatsBarProps) => 
       label: data.streaming ? '本轮' : '耗时',
       value: formatDuration(data.currentRoundDurationMs),
       valueColor: data.streaming ? 'var(--accent)' : 'var(--fg-default)',
+      title: `本轮耗时：${formatDuration(data.currentRoundDurationMs)}`,
     });
   } else if (data.totalDurationMs > 0) {
     summaryItems.push({
       label: '总耗时',
       value: formatDurationLong(data.totalDurationMs),
       valueColor: 'var(--fg-default)',
+      title: `会话累计耗时：${formatDurationLong(data.totalDurationMs)}`,
     });
   }
 
@@ -357,13 +369,18 @@ export const CompactComposerStatsSummary = ({ data }: ComposerStatsBarProps) => 
       label: '轮数',
       value: String(data.messageTurns),
       valueColor: 'var(--aux)',
+      title: `助手回复轮数：${data.messageTurns}`,
     });
   }
 
   return (
     <div className="composer-stats-summary">
       {summaryItems.map((item) => (
-        <span key={`${item.label}-${item.value}`} className="composer-stats-summary__item">
+        <span
+          key={`${item.label}-${item.value}`}
+          className="composer-stats-summary__item"
+          title={item.title}
+        >
           <span>{item.label}</span>
           <span style={{ color: item.valueColor, fontWeight: 600 }}>{item.value}</span>
         </span>

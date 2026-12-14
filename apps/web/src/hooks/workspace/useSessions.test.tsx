@@ -24,6 +24,7 @@ import {
   publishSessionRunState,
   refreshSessionListsNow,
   requestSessionListRefresh,
+  subscribeSessionListRefresh,
 } from '../../utils/session/session-list-events.js';
 
 const sessionsClientMocks = vi.hoisted(() => ({
@@ -41,6 +42,16 @@ const sessionsClientMocks = vi.hoisted(() => ({
   delete: vi.fn(async (_token: string, sessionId: string): Promise<unknown> => ({
     deletedSessionIds: [sessionId],
   })),
+  // `GET /sessions/:id`：置顶会话补齐与父会话补齐共用。默认返回同 id 的空壳，
+  // 需要精确断言的用例再单独 mockResolvedValueOnce。
+  get: vi.fn(async (_token: string, sessionId: string): Promise<unknown> => ({
+    id: sessionId,
+    title: sessionId,
+    updated_at: '2026-01-01T00:00:00.000Z',
+  })),
+  rename: vi.fn(async (_token: string, _sessionId: string, _title: string): Promise<unknown> => ({
+    ok: true,
+  })),
 }));
 
 vi.mock('@openAwork/web-client', async (importOriginal) => {
@@ -52,6 +63,8 @@ vi.mock('@openAwork/web-client', async (importOriginal) => {
       list: sessionsClientMocks.list,
       listPage: sessionsClientMocks.listPage,
       delete: sessionsClientMocks.delete,
+      get: sessionsClientMocks.get,
+      rename: sessionsClientMocks.rename,
     }),
   };
 });
@@ -92,8 +105,20 @@ beforeEach(() => {
   capturedNavigate = null;
   sessionsClientMocks.create.mockClear();
   sessionsClientMocks.list.mockClear();
-  sessionsClientMocks.listPage.mockClear();
+  // 逐用例重装默认实现：置顶补齐用例会临时覆盖 `get` / `listPage` 的返回值，
+  // 而 `mockClear` 只清调用记录、不清实现队列（残留的 Once 实现会串到下一个用例）。
+  sessionsClientMocks.listPage.mockReset();
+  sessionsClientMocks.listPage.mockImplementation(async (token: string, options?: unknown) => ({
+    sessions: (await sessionsClientMocks.list(token, options)) as unknown[],
+    nextCursor: null as string | null,
+  }));
   sessionsClientMocks.delete.mockClear();
+  sessionsClientMocks.get.mockReset();
+  sessionsClientMocks.get.mockImplementation(async (_token: string, sessionId: string) => ({
+    id: sessionId,
+    title: sessionId,
+    updated_at: '2026-01-01T00:00:00.000Z',
+  }));
   useAuthStore.setState({ accessToken: 'test-token', gatewayUrl: 'http://localhost:3000' });
   useUIStateStore.setState({
     activeSessionWorkspace: null,
@@ -102,6 +127,8 @@ beforeEach(() => {
     collapsedSubagentParentIds: [],
     collapsedSubagentRunListBySession: {},
     activeChildSessionIdBySession: {},
+    // 置顶是纯客户端状态：不重置会让上一个用例的置顶把补齐请求带进下一个用例。
+    pinnedSessions: [],
     savedWorkspaces: [],
     selectedWorkspacePath: null,
     // 草稿的 SSH 连接是独立字段，跨用例不重置会残留上一轮的远端绑定。
@@ -736,6 +763,147 @@ describe('useSessions — 加载更早的会话（游标分页）', () => {
   });
 });
 
+/**
+ * 分组级续页：侧栏（经典 / 融合）把「从服务端加载更早的会话」渲染在**每个工作区分组**
+ * 底部，所以续页必须跟着分组走。旧实现一律按列表级拉（不带该分组的 path），在 A 组底下
+ * 点一下拉回来的是全局更早一页：A 可能一条都没多，新行全落到 B / C 分组里。
+ */
+describe('useSessions — 分组级「加载更早的会话」（按工作区作用域）', () => {
+  function sessionRow(id: string) {
+    return { id, title: id, updated_at: '2026-01-02T00:00:00.000Z' };
+  }
+
+  interface CapturedOptions {
+    cursor?: string;
+    path?: string;
+    sshConnectionId?: string;
+    includeDescendants?: boolean;
+  }
+
+  function lastListPageOptions(): CapturedOptions {
+    const calls = sessionsClientMocks.listPage.mock.calls;
+    const last = calls[calls.length - 1];
+    return (last?.[1] ?? {}) as CapturedOptions;
+  }
+
+  it('首跳不带 cursor，并带上该分组的 path / sshConnectionId（精确匹配）', async () => {
+    sessionsClientMocks.listPage
+      .mockResolvedValueOnce({ sessions: [sessionRow('session-new')], nextCursor: 'global-cursor' })
+      .mockResolvedValueOnce({
+        sessions: [sessionRow('group-a-old')],
+        nextCursor: 'group-a-cursor',
+      });
+
+    const { result } = renderUseSessions();
+    await waitFor(() => expect(result.current.sessions).toHaveLength(1));
+
+    const scope = { workspacePath: '/repo/app', sshConnectionId: 'ssh-1' };
+    // 未探测过的分组给出口，否则用户永远点不到服务端历史。
+    expect(result.current.hasMoreSessionsFor(scope)).toBe(true);
+
+    await act(async () => {
+      await result.current.loadMoreSessions(scope);
+    });
+
+    // 首跳**不带 cursor**：该分组本地已有的会话都来自「全局最近 limit 条」，必然落在该
+    // 分组自己的前 limit 条之内，拿该分组第一页一定覆盖它们并向更早延伸（不跳过任何一条）。
+    expect(lastListPageOptions()).toMatchObject({
+      path: '/repo/app',
+      sshConnectionId: 'ssh-1',
+      includeDescendants: false,
+    });
+    expect(lastListPageOptions().cursor).toBeUndefined();
+    // 追加而不是替换
+    expect(result.current.sessions.map((session) => session.id)).toEqual([
+      'session-new',
+      'group-a-old',
+    ]);
+
+    sessionsClientMocks.listPage.mockResolvedValueOnce({
+      sessions: [sessionRow('group-a-oldest')],
+      nextCursor: null,
+    });
+    await act(async () => {
+      await result.current.loadMoreSessions(scope);
+    });
+
+    // 第二次带**该分组**的游标（不是全局游标）
+    expect(lastListPageOptions()).toMatchObject({ cursor: 'group-a-cursor', path: '/repo/app' });
+    // 到底后该分组的入口收起
+    expect(result.current.hasMoreSessionsFor(scope)).toBe(false);
+  });
+
+  it('各分组的游标互不影响，也不污染列表级游标', async () => {
+    sessionsClientMocks.listPage
+      .mockResolvedValueOnce({ sessions: [sessionRow('session-new')], nextCursor: 'global-cursor' })
+      .mockResolvedValueOnce({
+        sessions: [sessionRow('group-a-old')],
+        nextCursor: 'group-a-cursor',
+      })
+      .mockResolvedValueOnce({ sessions: [sessionRow('group-b-old')], nextCursor: null })
+      .mockResolvedValueOnce({ sessions: [], nextCursor: null });
+
+    const { result } = renderUseSessions();
+    await waitFor(() => expect(result.current.sessions).toHaveLength(1));
+
+    const scopeA = { workspacePath: '/repo/a', sshConnectionId: null };
+    const scopeB = { workspacePath: '/repo/b', sshConnectionId: null };
+
+    await act(async () => {
+      await result.current.loadMoreSessions(scopeA);
+    });
+    await act(async () => {
+      await result.current.loadMoreSessions(scopeB);
+    });
+
+    expect(result.current.hasMoreSessionsFor(scopeA)).toBe(true);
+    expect(result.current.hasMoreSessionsFor(scopeB)).toBe(false);
+    // 列表级游标不受分组续页影响：手机端整列表按钮仍可继续翻。
+    expect(result.current.hasMoreSessions).toBe(true);
+
+    await act(async () => {
+      await result.current.loadMoreSessions(scopeA);
+    });
+    expect(lastListPageOptions()).toMatchObject({ cursor: 'group-a-cursor', path: '/repo/a' });
+  });
+
+  it('整份列表已到底时，未探测过的分组也不给入口', async () => {
+    sessionsClientMocks.listPage.mockResolvedValueOnce({
+      sessions: [sessionRow('session-new')],
+      nextCursor: null,
+    });
+
+    const { result } = renderUseSessions();
+    await waitFor(() => expect(result.current.sessions).toHaveLength(1));
+
+    // 列表级游标为空 = 服务端该作用域的会话已全部返回；分组集合是它的子集，
+    // 不可能还有更早的会话。
+    expect(result.current.hasMoreSessions).toBe(false);
+    expect(result.current.hasMoreSessionsFor({ workspacePath: '/repo/a' })).toBe(false);
+  });
+
+  it('未绑定工作区的分组不给入口，也不发请求', async () => {
+    sessionsClientMocks.listPage.mockResolvedValueOnce({
+      sessions: [sessionRow('session-new')],
+      nextCursor: 'global-cursor',
+    });
+
+    const { result } = renderUseSessions();
+    await waitFor(() => expect(result.current.sessions).toHaveLength(1));
+    sessionsClientMocks.listPage.mockClear();
+
+    // 服务端的 `filterSessionsByPath` 只认得出 `workingDirectory` 非空的会话：给这个分组
+    // 一个按钮，点下去只能拉到别的工作区更早的会话。
+    expect(result.current.hasMoreSessionsFor({ workspacePath: null })).toBe(false);
+
+    await act(async () => {
+      await result.current.loadMoreSessions({ workspacePath: null });
+    });
+
+    expect(sessionsClientMocks.listPage).not.toHaveBeenCalled();
+  });
+});
+
 describe('useSessions — 上一轮失败标识的生命周期', () => {
   function failedRow(id: string) {
     return {
@@ -817,6 +985,274 @@ describe('useSessions — 上一轮失败标识的生命周期', () => {
     const byId = new Map(result.current.sessions.map((session) => [session.id, session]));
     expect(byId.get('s1')?.last_turn_status).toBeNull();
     expect(byId.get('s2')?.last_turn_status).toBe('error');
+  });
+});
+
+/**
+ * 回归：主会话历史列表的**范围**（子代理会话不得冒充主会话）与**置顶会话的默认加载**。
+ *
+ * 两个现场缺陷：
+ *  ① 点「加载更早的会话」后，侧栏里冒出几条以子代理任务标题命名的会话——它们是
+ *     `createdByTool: 'task'` 的子代理会话，父会话被 `excludeTeam` / 游标窗口 / 删除
+ *     挡在集合外，渲染层把子节点提升成了根节点。
+ *  ② 置顶一条更早的历史会话后，列表里根本看不到它：置顶 id 只在客户端，而列表只拉第一页
+ *     （100 条最近活跃），`trimSessionRecencyRoots` 的「置顶恒在窗口内」没有数据可作用。
+ */
+describe('useSessions — 子代理会话不得冒充主会话', () => {
+  function mainRow(id: string, updatedAt = '2026-01-02T00:00:00.000Z') {
+    return {
+      id,
+      title: id,
+      updated_at: updatedAt,
+      metadata_json: JSON.stringify({ workingDirectory: '/repo' }),
+    };
+  }
+
+  function subagentRow(id: string, parentSessionId: string) {
+    return {
+      id,
+      title: id,
+      updated_at: '2026-01-02T00:00:00.000Z',
+      metadata_json: JSON.stringify({
+        parentSessionId,
+        subagentType: 'explore',
+        createdByTool: 'task',
+      }),
+    };
+  }
+
+  it('续页里父会话不存在的子代理会话不进入主列表，且分页入口不因过滤提前收掉', async () => {
+    sessionsClientMocks.listPage
+      .mockResolvedValueOnce({ sessions: [mainRow('session-new')], nextCursor: 'cursor-1' })
+      .mockResolvedValueOnce({
+        sessions: [subagentRow('orphan-child', 'team-parent-filtered-out'), mainRow('session-old')],
+        nextCursor: 'cursor-2',
+      });
+    // 父会话确实取不到（team 会话被列表过滤 / 已删除）。
+    sessionsClientMocks.get.mockRejectedValueOnce(new HttpError('会话不存在', 404));
+
+    const { result } = renderUseSessions();
+    await waitFor(() => expect(result.current.sessions).toHaveLength(1));
+
+    await act(async () => {
+      await result.current.loadMoreSessions();
+    });
+
+    // 续页里的普通会话照常追加，挂不上的子代理会话被剔除。
+    expect(result.current.sessions.map((session) => session.id)).toEqual([
+      'session-new',
+      'session-old',
+    ]);
+    // 过滤不影响服务端游标：还有下一页，入口不能被收掉。
+    expect(result.current.hasMoreSessions).toBe(true);
+  });
+
+  it('续页里的子代理会话在父会话已加载时保留（作为嵌套子节点）', async () => {
+    sessionsClientMocks.listPage
+      .mockResolvedValueOnce({ sessions: [mainRow('parent-1')], nextCursor: 'cursor-1' })
+      .mockResolvedValueOnce({ sessions: [subagentRow('child-1', 'parent-1')], nextCursor: null });
+
+    const { result } = renderUseSessions();
+    await waitFor(() => expect(result.current.sessions).toHaveLength(1));
+
+    await act(async () => {
+      await result.current.loadMoreSessions();
+    });
+
+    expect(result.current.sessions.map((session) => session.id)).toEqual(['parent-1', 'child-1']);
+    // 仍是「父行 + 一个子节点」的树，而不是两条并列的主会话行。
+    const group = result.current.groupedSessionTrees[0];
+    expect(group?.roots).toHaveLength(1);
+    expect(group?.roots[0]?.children.map((node) => node.session.id)).toEqual(['child-1']);
+  });
+
+  it('第一页里父会话被过滤掉的子代理会话同样不出现在主列表', async () => {
+    sessionsClientMocks.listPage.mockResolvedValueOnce({
+      sessions: [mainRow('session-new'), subagentRow('orphan-child', 'gone-parent')],
+      nextCursor: null,
+    });
+    sessionsClientMocks.get.mockRejectedValueOnce(new HttpError('会话不存在', 404));
+
+    const { result } = renderUseSessions();
+    await waitFor(() => expect(result.current.sessions).toHaveLength(1));
+
+    expect(result.current.sessions.map((session) => session.id)).toEqual(['session-new']);
+  });
+});
+
+describe('useSessions — 置顶会话的默认加载与首屏可见', () => {
+  function sessionRow(id: string, updatedAt: string) {
+    return {
+      id,
+      title: id,
+      updated_at: updatedAt,
+      metadata_json: JSON.stringify({ workingDirectory: '/repo' }),
+    };
+  }
+
+  it('置顶但不在第一页的会话在默认加载时按 id 补齐，并排在组内最前', async () => {
+    sessionsClientMocks.listPage.mockResolvedValueOnce({
+      sessions: [sessionRow('session-new', '2026-02-01T00:00:00.000Z')],
+      nextCursor: 'cursor-1',
+    });
+    sessionsClientMocks.get.mockResolvedValueOnce({
+      id: 'session-pinned',
+      title: '置顶的历史会话',
+      updated_at: '2025-06-01T00:00:00.000Z',
+      metadata_json: JSON.stringify({ workingDirectory: '/repo' }),
+    });
+    useUIStateStore.setState({ pinnedSessions: ['session-pinned'] });
+
+    const { result } = renderUseSessions();
+
+    await waitFor(() =>
+      expect(result.current.sessions.map((session) => session.id)).toEqual([
+        'session-new',
+        'session-pinned',
+      ]),
+    );
+    // 默认加载阶段就发起了补齐请求（不是等用户点「加载更早」）。
+    expect(sessionsClientMocks.get).toHaveBeenCalledWith('test-token', 'session-pinned', {
+      includeMessages: false,
+    });
+    // 置顶排序：组内最前，即便它的 updated_at 更早。
+    expect(result.current.groupedSessions[0]?.sessions[0]?.id).toBe('session-pinned');
+    // 置顶补齐不参与服务端分页：游标仍来自第一页。
+    expect(result.current.hasMoreSessions).toBe(true);
+  });
+
+  it('置顶会话已不存在（404）时列表照常渲染，不进入错误态', async () => {
+    sessionsClientMocks.listPage.mockResolvedValueOnce({
+      sessions: [sessionRow('session-new', '2026-02-01T00:00:00.000Z')],
+      nextCursor: null,
+    });
+    sessionsClientMocks.get.mockRejectedValue(new HttpError('会话不存在', 404));
+    useUIStateStore.setState({ pinnedSessions: ['deleted-pinned'] });
+
+    const { result } = renderUseSessions();
+    await waitFor(() => expect(result.current.sessions).toHaveLength(1));
+
+    expect(result.current.sessions.map((session) => session.id)).toEqual(['session-new']);
+    expect(result.current.sessionsError).toBeNull();
+    // 确认不存在就摘掉置顶：否则每拍刷新都会再补一次 404。只靠 5 分钟负缓存挡不住——
+    // 那是进程内 ref，组件重挂载（移动端切面板 / 路由缓存淘汰）就清空，线上实测单个
+    // id 76 分钟打了 788 次。摘除后补齐目标里不再有它，请求只发一次。
+    expect(useUIStateStore.getState().pinnedSessions).toEqual([]);
+    expect(sessionsClientMocks.get).toHaveBeenCalledTimes(1);
+  });
+
+  it('周期刷新覆盖第一页时，置顶补齐的会话不会被收回', async () => {
+    sessionsClientMocks.listPage.mockResolvedValue({
+      sessions: [sessionRow('session-new', '2026-02-01T00:00:00.000Z')],
+      nextCursor: null,
+    });
+    sessionsClientMocks.get.mockResolvedValueOnce({
+      id: 'session-pinned',
+      title: '置顶的历史会话',
+      updated_at: '2025-06-01T00:00:00.000Z',
+      metadata_json: JSON.stringify({ workingDirectory: '/repo' }),
+    });
+    useUIStateStore.setState({ pinnedSessions: ['session-pinned'] });
+
+    const { result } = renderUseSessions();
+    await waitFor(() => expect(result.current.sessions).toHaveLength(2));
+
+    await act(async () => {
+      requestSessionListRefresh();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(result.current.sessions.map((session) => session.id)).toContain('session-pinned');
+  });
+
+  it('取消置顶后补齐的那条立刻从列表消失（不等下一次刷新）', async () => {
+    sessionsClientMocks.listPage.mockResolvedValueOnce({
+      sessions: [sessionRow('session-new', '2026-02-01T00:00:00.000Z')],
+      nextCursor: null,
+    });
+    sessionsClientMocks.get.mockResolvedValueOnce({
+      id: 'session-pinned',
+      title: '置顶的历史会话',
+      updated_at: '2025-06-01T00:00:00.000Z',
+      metadata_json: JSON.stringify({ workingDirectory: '/repo' }),
+    });
+    useUIStateStore.setState({ pinnedSessions: ['session-pinned'] });
+
+    const { result } = renderUseSessions();
+    await waitFor(() => expect(result.current.sessions).toHaveLength(2));
+
+    act(() => {
+      useUIStateStore.getState().togglePinSession('session-pinned');
+    });
+
+    await waitFor(() =>
+      expect(result.current.sessions.map((session) => session.id)).toEqual(['session-new']),
+    );
+  });
+
+  /**
+   * 删除一条「置顶补齐」的会话：行必须立刻消失。
+   *
+   * 现场缺陷：删除只剪第一页（`sessions`），而这条会话根本不在第一页——它在
+   * `pinnedExtraSessions`（按 id 补齐的那份）。于是行还在列表里（而且因为置顶排在组内
+   * 最前），要刷新页面把这份内存态丢掉才消失。
+   */
+  it('删除置顶补齐的会话后立刻从列表消失，并摘掉已失效的置顶 id', async () => {
+    sessionsClientMocks.listPage.mockResolvedValue({
+      sessions: [sessionRow('session-new', '2026-02-01T00:00:00.000Z')],
+      nextCursor: null,
+    });
+    sessionsClientMocks.get.mockResolvedValueOnce({
+      id: 'session-pinned',
+      title: '置顶的历史会话',
+      updated_at: '2025-06-01T00:00:00.000Z',
+      metadata_json: JSON.stringify({ workingDirectory: '/repo' }),
+    });
+    useUIStateStore.setState({ pinnedSessions: ['session-pinned'] });
+
+    const { result } = renderUseSessions();
+    await waitFor(() => expect(result.current.sessions).toHaveLength(2));
+
+    await act(async () => {
+      await result.current.quickDeleteSession('session-pinned');
+    });
+
+    expect(result.current.sessions.map((session) => session.id)).toEqual(['session-new']);
+    // 置顶 id 指向已不存在的会话：留着只会在其它设备 / 下一拍补齐里继续打 404。
+    expect(useUIStateStore.getState().pinnedSessions).toEqual([]);
+  });
+
+  it('删除「加载更早」页里的会话后立刻从列表消失（自定义字段页段同样要剪）', async () => {
+    sessionsClientMocks.listPage
+      .mockResolvedValueOnce({
+        sessions: [sessionRow('session-new', '2026-02-01T00:00:00.000Z')],
+        nextCursor: 'cursor-1',
+      })
+      .mockResolvedValueOnce({
+        sessions: [sessionRow('session-old', '2025-01-01T00:00:00.000Z')],
+        nextCursor: null,
+      })
+      .mockResolvedValue({
+        sessions: [sessionRow('session-new', '2026-02-01T00:00:00.000Z')],
+        nextCursor: null,
+      });
+
+    const { result } = renderUseSessions();
+    await waitFor(() => expect(result.current.sessions).toHaveLength(1));
+
+    await act(async () => {
+      await result.current.loadMoreSessions();
+    });
+    expect(result.current.sessions.map((session) => session.id)).toEqual([
+      'session-new',
+      'session-old',
+    ]);
+
+    await act(async () => {
+      await result.current.quickDeleteSession('session-old');
+    });
+
+    expect(result.current.sessions.map((session) => session.id)).toEqual(['session-new']);
   });
 });
 
@@ -902,5 +1338,56 @@ describe('useSessions — 新建会话的列表可见性', () => {
     });
 
     expect(result.current.sessions.map((session) => session.id)).toEqual(['session-new']);
+  });
+});
+
+describe('useSessions — 重命名后两侧列表一起对齐', () => {
+  it('改名成功会广播刷新，并同步第一页 / 置顶补齐 / 历史页三段列表', async () => {
+    // 第一页没有这条会话：它只存在于「置顶补齐」段（按 id 补回来的）。
+    sessionsClientMocks.listPage.mockResolvedValueOnce({
+      sessions: [{ id: 'session-new', title: '新会话', updated_at: '2026-02-01T00:00:00.000Z' }],
+      nextCursor: null,
+    });
+    sessionsClientMocks.get.mockResolvedValueOnce({
+      id: 'session-pinned',
+      title: '旧标题',
+      updated_at: '2025-06-01T00:00:00.000Z',
+      metadata_json: JSON.stringify({ workingDirectory: '/repo' }),
+    });
+    useUIStateStore.setState({ pinnedSessions: ['session-pinned'] });
+
+    const refreshListener = vi.fn();
+    const unsubscribe = subscribeSessionListRefresh(refreshListener);
+
+    try {
+      const { result } = renderUseSessions();
+      await waitFor(() => expect(result.current.sessions).toHaveLength(2));
+
+      act(() => {
+        result.current.startRename(
+          result.current.sessions.find((session) => session.id === 'session-pinned')!,
+        );
+      });
+      act(() => {
+        result.current.setRenameValue('新标题');
+      });
+      await act(async () => {
+        await result.current.commitRename('session-pinned');
+      });
+
+      expect(sessionsClientMocks.rename).toHaveBeenCalledWith(
+        'test-token',
+        'session-pinned',
+        '新标题',
+      );
+      // 置顶补齐段里那一行也必须换名（旧实现只 setSessions，这一行会留在旧标题）。
+      expect(
+        result.current.sessions.find((session) => session.id === 'session-pinned')?.title,
+      ).toBe('新标题');
+      // 顶栏标签栏 / 会话管理页各有自己的 useSessions 实例，只能靠广播对齐。
+      await waitFor(() => expect(refreshListener).toHaveBeenCalled());
+    } finally {
+      unsubscribe();
+    }
   });
 });

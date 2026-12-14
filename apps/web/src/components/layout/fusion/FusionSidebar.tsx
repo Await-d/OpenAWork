@@ -314,6 +314,8 @@ export function FusionSidebar({
   // 永远不变（Zustand 按 Object.is 比较），置顶后不会重渲染——行上的图标要刷新
   // 页面才出现。重建闭包并让引用随数组变化，memo 的行组件才会更新。
   const pinnedSessions = useUIStateStore((s) => s.pinnedSessions);
+  // 置顶工作区：侧栏分组排序与「置顶此工作区」菜单共用同一份状态。
+  const pinnedWorkspaceKeys = useUIStateStore((s) => s.pinnedWorkspaces);
   const isPinned = useMemo(() => {
     const pinned = new Set(pinnedSessions);
     return (sessionId: string) => pinned.has(sessionId);
@@ -444,7 +446,8 @@ export function FusionSidebar({
     hoveredSessionId,
     setHoveredSessionId,
     isDeletingSession,
-    hasMoreSessions,
+    hasMoreSessionsFor,
+    isLoadingMoreSessionsFor,
     isLoadingMoreSessions,
     loadMoreSessions,
     sessionSearch,
@@ -639,6 +642,7 @@ export function FusionSidebar({
     groupedSessionTrees: searchedSessionTreeGroups,
     sessionCountByWorkspace,
     isSearching: isSearchingSessions,
+    pinnedWorkspaceKeys,
   });
   const chatSessionNodes = chatGroups.flatMap((group) => group.roots);
   const peekGroupKey = getWorkspaceGroupKey(peekWorkspacePath);
@@ -1229,9 +1233,10 @@ export function FusionSidebar({
                 }}
                 onCancelWorkspaceDeletion={cancelWorkspaceGroupDeletion}
                 onConfirmWorkspaceDeletion={confirmWorkspaceGroupDeletion}
-                hasMoreSessions={hasMoreSessions}
+                hasMoreSessionsFor={hasMoreSessionsFor}
+                isLoadingMoreSessionsFor={isLoadingMoreSessionsFor}
                 isLoadingMoreSessions={isLoadingMoreSessions}
-                onLoadMoreSessions={() => void loadMoreSessions()}
+                onLoadMoreSessions={(scope) => void loadMoreSessions(scope)}
               />
             </>
           )}

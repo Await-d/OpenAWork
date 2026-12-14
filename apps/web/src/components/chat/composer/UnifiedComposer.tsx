@@ -471,6 +471,7 @@ export function UnifiedComposer(props: UnifiedComposerProps) {
     handleFileChange,
     removeAttachment,
     enqueueComposerMessage,
+    moveQueuedMessage,
     removeQueuedComposerMessage,
     requestQueuedMessageSteering,
     restoreQueuedComposerMessage,
@@ -667,6 +668,7 @@ export function UnifiedComposer(props: UnifiedComposerProps) {
             ? (overrideText) => void enqueueComposerMessage(overrideText)
             : undefined
         }
+        onMoveQueuedMessage={features.queuedMessages ? moveQueuedMessage : undefined}
         onRemoveQueuedMessage={removeQueuedComposerMessage}
         onRestoreQueuedMessage={restoreQueuedComposerMessage}
         onSteerQueuedMessage={

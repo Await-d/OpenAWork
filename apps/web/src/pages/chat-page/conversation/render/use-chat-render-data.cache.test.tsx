@@ -314,4 +314,24 @@ describe('历史 usage 和 entry 精确复用', () => {
     expect(result.current.historicalRenderedMessageEntries[0]).toBe(before[0]);
     expect(result.current.historicalRenderedMessageEntries[1]).not.toBe(before[1]);
   });
+
+  it('起流 / 收流翻转 activeStreamClientRequestId 时只重建属于本轮的消息', () => {
+    // 提交（起流）与收流各翻转一次。若它进 closureDeps，两次都整表重建 ——
+    // 长会话每次都是整段 Markdown 重新解析，叠加收尾对账的 4 拍就是反复闪屏。
+    const reply: ChatMessage = { ...assistant, clientRequestId: 'req-1' };
+    const { result, rerender, initial } = setup([user, reply]);
+    const before = result.current.historicalRenderedMessageEntries;
+
+    rerender({ ...initial, activeStreamClientRequestId: 'req-1' });
+    const streaming = result.current.historicalRenderedMessageEntries;
+    // 与本轮无关的消息：turnActive 前后都是 false，必须原样复用。
+    expect(streaming[0]).toBe(before[0]);
+    // 属于本轮的消息：turnActive false → true，必须换新闭包。
+    expect(streaming[1]).not.toBe(before[1]);
+
+    rerender({ ...initial, activeStreamClientRequestId: null });
+    const settled = result.current.historicalRenderedMessageEntries;
+    expect(settled[0]).toBe(before[0]);
+    expect(settled[1]).not.toBe(streaming[1]);
+  });
 });

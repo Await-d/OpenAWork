@@ -11,6 +11,7 @@
 
 import {
   useEffect,
+  useMemo,
   useRef,
   type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
@@ -22,7 +23,9 @@ import {
   isUserTerminal,
 } from '../../conversation-runtime/terminals/terminal-ownership.js';
 import { useHorizontalWheelScroll } from '../../../hooks/use-horizontal-wheel-scroll.js';
+import { useHorizontalOverflow } from '../../../hooks/use-horizontal-overflow.js';
 import { CloseIcon, PinIcon } from './TerminalIcons.js';
+import { TerminalTabOverflowMenu } from './TerminalTabOverflowMenu.js';
 
 /**
  * tab 显示标签的优先级：用户自定义名 > agent 描述 > 窗口标题 > 命令前三个词 > `终端 N`。
@@ -67,7 +70,7 @@ export function terminalTabLabel(
  * 不在，用户敲键盘不会有任何反应。只靠内容区的「[终端已结束]」提示太晚 —— 必须在
  * tab 上一眼可辨，否则会被读成「终端卡住了」。
  */
-const CLOSED_TAB_STATUSES: ReadonlySet<string> = new Set([
+export const CLOSED_TAB_STATUSES: ReadonlySet<string> = new Set([
   'exited',
   'timeout',
   'spawn_error',
@@ -164,7 +167,42 @@ export function TerminalTabStrip({
   const renameInputRef = useRef<HTMLInputElement | null>(null);
   // tab 条是单行横向滚动容器：终端一多就只剩横向滚动条，而鼠标滚轮只产生纵向增量，
   // 不接管的话用户只能去拖那条 35px 高、细到几乎点不中的滚动条。
-  const { attachRef: attachTabListRef } = useHorizontalWheelScroll<HTMLDivElement>();
+  const { ref: tabListRef, attachRef: attachTabListRef } =
+    useHorizontalWheelScroll<HTMLDivElement>();
+
+  // 溢出（超出可视宽度）时挂「全部终端」收纳入口：agent 一次对话可能同时挂十几个
+  // 终端，只有滚轮才能找到后面那些。判据与顶栏会话标签同一个 hook。
+  const tabListOverflowing = useHorizontalOverflow(tabListRef, terminals.length);
+
+  /**
+   * 每个 tab 的派生信息（文案 / 已结束 / 产出中 / 归属）一次算完。
+   *
+   * 这段以前写在渲染的 `map` 里：任意一次重渲（终端输出、面板尺寸变化、父级
+   * 任意 state）都要为每个 tab 重跑 `terminalTabLabel`（内含多次 `trim` / `slice` /
+   * 字符串拼接）。收进 `useMemo` 后，只有终端列表或标题缓变动才重算。
+   *
+   * 为什么**不**把 tab 抽成 `memo` 子组件：上游 `terminals` 每次列表刷新都会重建
+   * 数组项对象（SSE 事件 + 轮询合并），`term` 的引用身份不稳定，`memo` 命中率不可靠；
+   * 而把回调等下推到 `TerminalPane` 稳定化会动到拖拽绑定的引用契约（见上方 T-12
+   * 注释），收益不抵风险。
+   */
+  const tabVisuals = useMemo(() => {
+    const result = new Map<
+      string,
+      { label: string; closed: boolean; user: boolean; producing: boolean }
+    >();
+    terminals.forEach((term, index) => {
+      const closed = CLOSED_TAB_STATUSES.has(term.status);
+      result.set(term.terminalId, {
+        label: terminalTabLabel(term, index, terminalTitles?.get(term.terminalId)),
+        closed,
+        user: isUserTerminal(term),
+        // 已结束的终端不再产出：脉冲点与排序用的是同一个 `isTerminalProducing`。
+        producing: !closed && isTerminalProducing(term),
+      });
+    });
+    return result;
+  }, [terminalTitles, terminals]);
 
   useEffect(() => {
     if (renamingId === null) return;
@@ -175,98 +213,100 @@ export function TerminalTabStrip({
   }, [renamingId]);
 
   return (
-    <div
-      className="terminal-tab-strip__list"
-      ref={attachTabListRef}
-      data-testid="terminal-tab-strip"
-      data-pane-id={paneId}
-      data-drop-strip={drag?.dropOnStrip ? 'true' : undefined}
-    >
-      {terminals.length === 0 ? (
-        <span className="terminal-tab-strip__empty">暂无运行中的终端 · 点击 ＋ 新建</span>
-      ) : (
-        terminals.map((term, index) => {
-          const isActive = term.terminalId === activeId;
-          const label = terminalTabLabel(term, index, terminalTitles?.get(term.terminalId));
-          const isRenaming = renamingId === term.terminalId;
-          const isClosed = CLOSED_TAB_STATUSES.has(term.status);
-          // 归属与活跃度：tab 条上要能一眼分出「我的终端」与 agent 的后台终端，
-          // 并看出哪个正在产出（判据与列表排序共用 `terminal-ownership`）。
-          const isUser = isUserTerminal(term);
-          const producing = !isClosed && isTerminalProducing(term);
-          return (
-            <div
-              key={term.terminalId}
-              className="terminal-tab"
-              data-active={isActive ? 'true' : 'false'}
-              data-status={isClosed ? 'closed' : undefined}
-              data-pinned={term.pinned === true ? 'true' : undefined}
-              data-source={isUser ? 'user' : 'agent'}
-              data-producing={producing ? 'true' : undefined}
-              data-testid={`terminal-tab-${term.terminalId}`}
-              data-terminal-id={term.terminalId}
-              data-dragging={drag?.draggingTerminalId === term.terminalId ? 'true' : undefined}
-              onKeyDown={
-                drag === undefined && onTabContextMenu === undefined
-                  ? undefined
-                  : (event) => {
-                      // Shift+F10 / ContextMenu 键 = 键盘版右键（VS Code 同款）：
-                      // 锚点取 tab 自身矩形，菜单贴着该 tab 弹出。
-                      // 行内重命名时让位给输入框（与 onContextMenu 同一抑制口径）。
-                      if (onTabContextMenu !== undefined && !isRenaming) {
-                        const wantsMenu =
-                          event.key === 'ContextMenu' || (event.key === 'F10' && event.shiftKey);
-                        if (wantsMenu) {
-                          event.preventDefault();
-                          const rect = event.currentTarget.getBoundingClientRect();
-                          onTabContextMenu(term.terminalId, { x: rect.left, y: rect.bottom });
-                          return;
+    <>
+      <div
+        className="terminal-tab-strip__list"
+        ref={attachTabListRef}
+        data-testid="terminal-tab-strip"
+        data-pane-id={paneId}
+        data-drop-strip={drag?.dropOnStrip ? 'true' : undefined}
+      >
+        {terminals.length === 0 ? (
+          <span className="terminal-tab-strip__empty">暂无运行中的终端 · 点击 ＋ 新建</span>
+        ) : (
+          terminals.map((term) => {
+            const isActive = term.terminalId === activeId;
+            const isRenaming = renamingId === term.terminalId;
+            // 归属与活跃度：tab 条上要能一眼分出「我的终端」与 agent 的后台终端，
+            // 并看出哪个正在产出（判据与列表排序共用 `terminal-ownership`）。
+            const visual = tabVisuals.get(term.terminalId);
+            const label = visual?.label ?? term.terminalId;
+            const isClosed = visual?.closed ?? false;
+            const isUser = visual?.user ?? false;
+            const producing = visual?.producing ?? false;
+            return (
+              <div
+                key={term.terminalId}
+                className="terminal-tab"
+                data-active={isActive ? 'true' : 'false'}
+                data-status={isClosed ? 'closed' : undefined}
+                data-pinned={term.pinned === true ? 'true' : undefined}
+                data-source={isUser ? 'user' : 'agent'}
+                data-producing={producing ? 'true' : undefined}
+                data-testid={`terminal-tab-${term.terminalId}`}
+                data-terminal-id={term.terminalId}
+                data-dragging={drag?.draggingTerminalId === term.terminalId ? 'true' : undefined}
+                onKeyDown={
+                  drag === undefined && onTabContextMenu === undefined
+                    ? undefined
+                    : (event) => {
+                        // Shift+F10 / ContextMenu 键 = 键盘版右键（VS Code 同款）：
+                        // 锚点取 tab 自身矩形，菜单贴着该 tab 弹出。
+                        // 行内重命名时让位给输入框（与 onContextMenu 同一抑制口径）。
+                        if (onTabContextMenu !== undefined && !isRenaming) {
+                          const wantsMenu =
+                            event.key === 'ContextMenu' || (event.key === 'F10' && event.shiftKey);
+                          if (wantsMenu) {
+                            event.preventDefault();
+                            const rect = event.currentTarget.getBoundingClientRect();
+                            onTabContextMenu(term.terminalId, { x: rect.left, y: rect.bottom });
+                            return;
+                          }
                         }
+                        drag?.onTabKeyDown(term.terminalId, event);
                       }
-                      drag?.onTabKeyDown(term.terminalId, event);
-                    }
-              }
-              onContextMenu={
-                onTabContextMenu === undefined
-                  ? undefined
-                  : (event) => {
-                      // 行内重命名期间保留浏览器原生编辑菜单（剪切 / 复制 / 粘贴 / 全选）：
-                      // 输入框有焦点时它的文本语义优先于 tab 菜单。
-                      if (isRenaming) return;
-                      event.preventDefault();
-                      onTabContextMenu(term.terminalId, { x: event.clientX, y: event.clientY });
-                    }
-              }
-              /**
-               * 点选 / 双击重命名挂在**容器**上，而不是 label 按钮上：
-               * 拖拽的 `pointerdown` 调了 `preventDefault()`（阻断原生拖拽），
-               * 且 tab 内还有独立的关闭按钮 —— 容器级处理能让「点空白处」也不落空，
-               * 并与拖拽后的 click 抑制（onSelect 内的 takeClickSuppression）串在同一条链上。
-               * jsdom 与真实浏览器下都能拿到这条事件。
-               */
-              onClick={(event) => {
-                if (isRenaming) return;
-                // 关闭按钮有自己的语义（并且它的 pointerdown 不起拖、不捕获），交给它自己处理。
-                if ((event.target as HTMLElement).closest('.terminal-tab__close')) return;
-                // 双击的第二下只服务重命名，避免顺带多切一次 active。
-                if (event.detail > 1) return;
-                onSelect(term.terminalId);
-              }}
-              onDoubleClick={() => {
-                if (isRenaming) return;
-                onStartRename(term.terminalId, label);
-              }}
-              onPointerDown={
-                drag === undefined || isRenaming
-                  ? undefined
-                  : (event) => {
-                      // 关闭按钮与重命名输入框有自己的语义，不在它们身上起拖。
-                      if ((event.target as HTMLElement).closest('.terminal-tab__close')) return;
-                      drag.onTabPointerDown(term.terminalId, event);
-                    }
-              }
-            >
-              {/*
+                }
+                onContextMenu={
+                  onTabContextMenu === undefined
+                    ? undefined
+                    : (event) => {
+                        // 行内重命名期间保留浏览器原生编辑菜单（剪切 / 复制 / 粘贴 / 全选）：
+                        // 输入框有焦点时它的文本语义优先于 tab 菜单。
+                        if (isRenaming) return;
+                        event.preventDefault();
+                        onTabContextMenu(term.terminalId, { x: event.clientX, y: event.clientY });
+                      }
+                }
+                /**
+                 * 点选 / 双击重命名挂在**容器**上，而不是 label 按钮上：
+                 * 拖拽的 `pointerdown` 调了 `preventDefault()`（阻断原生拖拽），
+                 * 且 tab 内还有独立的关闭按钮 —— 容器级处理能让「点空白处」也不落空，
+                 * 并与拖拽后的 click 抑制（onSelect 内的 takeClickSuppression）串在同一条链上。
+                 * jsdom 与真实浏览器下都能拿到这条事件。
+                 */
+                onClick={(event) => {
+                  if (isRenaming) return;
+                  // 关闭按钮有自己的语义（并且它的 pointerdown 不起拖、不捕获），交给它自己处理。
+                  if ((event.target as HTMLElement).closest('.terminal-tab__close')) return;
+                  // 双击的第二下只服务重命名，避免顺带多切一次 active。
+                  if (event.detail > 1) return;
+                  onSelect(term.terminalId);
+                }}
+                onDoubleClick={() => {
+                  if (isRenaming) return;
+                  onStartRename(term.terminalId, label);
+                }}
+                onPointerDown={
+                  drag === undefined || isRenaming
+                    ? undefined
+                    : (event) => {
+                        // 关闭按钮与重命名输入框有自己的语义，不在它们身上起拖。
+                        if ((event.target as HTMLElement).closest('.terminal-tab__close')) return;
+                        drag.onTabPointerDown(term.terminalId, event);
+                      }
+                }
+              >
+                {/*
                 固定标识（accent 徽章块：底色 + 描边 + 实心图钉，形态与路径见
                 `TerminalIcons.PinIcon`）。
 
@@ -286,76 +326,90 @@ export function TerminalTabStrip({
                 语义只在视觉层（`aria-hidden`）：状态已进 label 的 aria-label（见
                 `buildTabAriaLabel`）与 `data-pinned`，不给 tab 叠一层重复的读屏噪音。
               */}
-              {term.pinned === true ? (
-                <PinIcon
-                  size={15}
-                  className="terminal-tab__pin"
-                  testId={`terminal-tab-pin-${term.terminalId}`}
-                />
-              ) : null}
-              {isClosed ? (
-                <span
-                  className="terminal-tab__status"
-                  data-testid={`terminal-tab-status-${term.terminalId}`}
-                  aria-hidden="true"
-                />
-              ) : null}
-              {producing ? (
-                <span
-                  className="terminal-tab__pulse"
-                  data-testid={`terminal-tab-pulse-${term.terminalId}`}
-                  aria-hidden="true"
-                />
-              ) : null}
-              {isRenaming ? (
-                <input
-                  ref={renameInputRef}
-                  className="terminal-tab__rename"
-                  type="text"
-                  aria-label="重命名终端"
-                  // 重命名期间不接管面板级快捷键（同上）
-                  data-terminal-ui-input=""
-                  value={renameValue}
-                  onChange={(event) => onRenameValueChange(event.target.value)}
-                  onBlur={onCommitRename}
-                  onKeyDown={(event) => {
-                    if (isImeComposingKeyboardEvent(event)) return;
-                    if (event.key === 'Enter') onCommitRename();
-                    if (event.key === 'Escape') onCancelRename();
-                  }}
-                />
-              ) : (
+                {term.pinned === true ? (
+                  <PinIcon
+                    size={15}
+                    className="terminal-tab__pin"
+                    testId={`terminal-tab-pin-${term.terminalId}`}
+                  />
+                ) : null}
+                {isClosed ? (
+                  <span
+                    className="terminal-tab__status"
+                    data-testid={`terminal-tab-status-${term.terminalId}`}
+                    aria-hidden="true"
+                  />
+                ) : null}
+                {producing ? (
+                  <span
+                    className="terminal-tab__pulse"
+                    data-testid={`terminal-tab-pulse-${term.terminalId}`}
+                    aria-hidden="true"
+                  />
+                ) : null}
+                {isRenaming ? (
+                  <input
+                    ref={renameInputRef}
+                    className="terminal-tab__rename"
+                    type="text"
+                    aria-label="重命名终端"
+                    // 重命名期间不接管面板级快捷键（同上）
+                    data-terminal-ui-input=""
+                    value={renameValue}
+                    onChange={(event) => onRenameValueChange(event.target.value)}
+                    onBlur={onCommitRename}
+                    onKeyDown={(event) => {
+                      if (isImeComposingKeyboardEvent(event)) return;
+                      if (event.key === 'Enter') onCommitRename();
+                      if (event.key === 'Escape') onCancelRename();
+                    }}
+                  />
+                ) : (
+                  <button
+                    type="button"
+                    className="terminal-tab__label"
+                    aria-current={isActive ? 'true' : undefined}
+                    aria-label={buildTabAriaLabel(label, {
+                      pinned: term.pinned === true,
+                      closed: isClosed,
+                      user: isUser,
+                    })}
+                    title={`${term.pinned === true ? '已固定（不会被「关闭其他 / 关闭全部」关掉）· ' : ''}${
+                      isUser ? '我的终端 · ' : ''
+                    }${term.command} · ${term.cwd}\n${
+                      isClosed ? '已结束（可重启）· ' : ''
+                    }双击重命名 · 拖拽可移动 / 拆分`}
+                  >
+                    {label}
+                  </button>
+                )}
                 <button
                   type="button"
-                  className="terminal-tab__label"
-                  aria-current={isActive ? 'true' : undefined}
-                  aria-label={buildTabAriaLabel(label, {
-                    pinned: term.pinned === true,
-                    closed: isClosed,
-                    user: isUser,
-                  })}
-                  title={`${term.pinned === true ? '已固定（不会被「关闭其他 / 关闭全部」关掉）· ' : ''}${
-                    isUser ? '我的终端 · ' : ''
-                  }${term.command} · ${term.cwd}\n${
-                    isClosed ? '已结束（可重启）· ' : ''
-                  }双击重命名 · 拖拽可移动 / 拆分`}
+                  className="terminal-tab__close"
+                  aria-label={`关闭终端 ${label}`}
+                  title={`关闭 ${label}`}
+                  onClick={() => onClose(term.terminalId)}
                 >
-                  {label}
+                  <CloseIcon size={12} />
                 </button>
-              )}
-              <button
-                type="button"
-                className="terminal-tab__close"
-                aria-label={`关闭终端 ${label}`}
-                title={`关闭 ${label}`}
-                onClick={() => onClose(term.terminalId)}
-              >
-                <CloseIcon size={12} />
-              </button>
-            </div>
-          );
-        })
-      )}
-    </div>
+              </div>
+            );
+          })
+        )}
+      </div>
+      {/*
+      收纳入口放在 tab 条**同级**（而不是容器内部）：容器是 `overflow-x: auto`，
+      放进去会跟着一起横向滚动、被裁在可视区外。
+    */}
+      {terminals.length > 1 && tabListOverflowing ? (
+        <TerminalTabOverflowMenu
+          terminals={terminals}
+          activeId={activeId}
+          terminalTitles={terminalTitles}
+          onSelect={onSelect}
+          onClose={onClose}
+        />
+      ) : null}
+    </>
   );
 }

@@ -21,13 +21,14 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import { SessionSidebarSessionRow } from '../sidebar/SessionSidebarSessionRow.js';
-import type { Session } from '../../../hooks/workspace/useSessions.js';
+import type { Session, SessionLoadMoreScope } from '../../../hooks/workspace/useSessions.js';
 import { useSshConnectionLabels } from '../../../hooks/workspace/useSshConnectionLabels.js';
 import {
   renameWorkspaceDisplay,
   useWorkspaceDisplayName,
 } from '../../../hooks/workspace/useWorkspaceAlias.js';
 import { readWorkspaceAlias } from '../../../utils/workspace-alias.js';
+import { useUIStateStore } from '../../../stores/ui/uiState.js';
 import {
   isWorkspaceGroupCollapsed,
   resolveWorkspaceGroupDisplayName,
@@ -57,6 +58,23 @@ import { useMediaQuery } from '../../../styles/use-media-query.js';
  */
 const GROUP_LONG_PRESS_DELAY_MS = 500;
 const GROUP_LONG_PRESS_MOVE_TOLERANCE_PX = 8;
+
+/**
+ * 分组头 SSH 徽标的宽度上限。
+ *
+ * 侧栏可缩到 244px：减去内边距 / 箭头 / 文件夹图标 / 两个计数后，标题与徽标
+ * 共享不到 200px。徽标占默认 160px 会把工作区名压成省略号，所以侧栏让它先让位
+ * （显示成 `SSH · 别名` 的截断形态，完整连接名与端点仍在悬浮提示里）。
+ */
+const GROUP_SSH_BADGE_MAX_WIDTH = 120;
+
+/**
+ * 手机抽屉（≤640px）的徽标宽度上限。
+ *
+ * 抽屉近乎全宽，不受桌面 244px 侧栏的挤压，别名可以多留一点；仍然设上限是为了
+ * 给工作区名留出可读宽度（长别名优先截断）。
+ */
+const MOBILE_GROUP_SSH_BADGE_MAX_WIDTH = 160;
 
 /** 会话行共享回调：由主组件一次性构造，避免逐行透传。 */
 export interface FusionChatSessionRowHandlers {
@@ -116,10 +134,19 @@ export interface FusionSidebarChatGroupSectionProps {
   onRequestWorkspacePathEdit: (target: WorkspaceGroupPathEditTarget) => void;
   onCancelWorkspaceDeletion: () => void;
   onConfirmWorkspaceDeletion: () => void;
-  /** 服务端还有更早的会话可加载（游标分页，见 useSessions 的 hasMoreSessions）。 */
-  hasMoreSessions: boolean;
+  /**
+   * **该分组**是否还能「从服务端加载更早的会话」（按工作区作用域，见 useSessions 的
+   * `hasMoreSessionsFor`：未探测过 → true；已探测到底 / 该分组没有工作区 → false）。
+   *
+   * 不能再用列表级的 `hasMoreSessions`：分组建组键是工作区，续页也必须按工作区拉，
+   * 否则在 A 分组底下点一下会把 B / C 的更早会话拉进来（A 可能一条都不多）。
+   */
+  hasMoreSessionsFor: (scope: SessionLoadMoreScope) => boolean;
+  /** 该分组是否**正在**续页（只让被点的那一组转加载态）。 */
+  isLoadingMoreSessionsFor: (scope: SessionLoadMoreScope) => boolean;
+  /** 是否有续页在飞（串行加载：其它分组的按钮要禁用）。 */
   isLoadingMoreSessions: boolean;
-  onLoadMoreSessions: () => void;
+  onLoadMoreSessions: (scope: SessionLoadMoreScope) => void;
 }
 
 export function FusionSidebarChatGroupSection({
@@ -136,7 +163,8 @@ export function FusionSidebarChatGroupSection({
   onRequestWorkspacePathEdit,
   onCancelWorkspaceDeletion,
   onConfirmWorkspaceDeletion,
-  hasMoreSessions,
+  hasMoreSessionsFor,
+  isLoadingMoreSessionsFor,
   isLoadingMoreSessions,
   onLoadMoreSessions,
 }: FusionSidebarChatGroupSectionProps) {
@@ -148,6 +176,9 @@ export function FusionSidebarChatGroupSection({
   const groupHeaderPadding = compactViewport ? '10px 6px 10px 8px' : '6px 6px 6px 8px';
   const groupActionSize = compactViewport ? 32 : 20;
   const resolveWorkspaceName = useWorkspaceDisplayName();
+  // 置顶工作区：与顶部标签右键菜单共用同一份状态（跨端同步）。
+  const pinnedWorkspaceKeys = useUIStateStore((s) => s.pinnedWorkspaces);
+  const togglePinnedWorkspace = useUIStateStore((s) => s.togglePinnedWorkspace);
   const sshConnections = useSshConnectionLabels(
     groups.some((group) => group.sshConnectionId !== null),
   );
@@ -342,6 +373,10 @@ export function FusionSidebarChatGroupSection({
                   <WorkspaceSshBadge
                     connectionId={group.sshConnectionId}
                     connections={sshConnections}
+                    showConnectionName
+                    maxWidth={
+                      compactViewport ? MOBILE_GROUP_SSH_BADGE_MAX_WIDTH : GROUP_SSH_BADGE_MAX_WIDTH
+                    }
                   />
                 )}
                 {runningCount > 0 ? (
@@ -460,10 +495,22 @@ export function FusionSidebarChatGroupSection({
                   hiddenCount={recencyTrim.hiddenCount}
                   onLoadOlder={() => loadOlder(groupKey)}
                 />
-              ) : hasMoreSessions ? (
+              ) : hasMoreSessionsFor({
+                  workspacePath: group.workspacePath,
+                  sshConnectionId: group.sshConnectionId ?? null,
+                }) ? (
                 <SessionLoadMoreToggle
-                  isLoading={isLoadingMoreSessions}
-                  onLoadMore={onLoadMoreSessions}
+                  isLoading={isLoadingMoreSessionsFor({
+                    workspacePath: group.workspacePath,
+                    sshConnectionId: group.sshConnectionId ?? null,
+                  })}
+                  disabled={isLoadingMoreSessions}
+                  onLoadMore={() =>
+                    onLoadMoreSessions({
+                      workspacePath: group.workspacePath,
+                      sshConnectionId: group.sshConnectionId ?? null,
+                    })
+                  }
                 />
               ) : null}
             </div>
@@ -483,6 +530,8 @@ export function FusionSidebarChatGroupSection({
             }
             x={workspaceMenuTarget.x}
             y={workspaceMenuTarget.y}
+            isPinned={pinnedWorkspaceKeys.includes(workspaceMenuTarget.group.key)}
+            onTogglePin={() => togglePinnedWorkspace(workspaceMenuTarget.group.key)}
             isCollapsed={isWorkspaceGroupCollapsed(
               collapsedGroups,
               workspaceMenuTarget.group.workspacePath,

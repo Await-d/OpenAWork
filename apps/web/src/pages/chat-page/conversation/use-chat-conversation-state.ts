@@ -405,6 +405,20 @@ export function useChatConversationState(
   // editorPaneRef is reused as an inert sentinel because session-conversation
   // does not host an editor pane; the scroll manager just needs a stable ref.
   const editorPaneRef = useRef<HTMLDivElement>(null);
+  /**
+   * `sessionId` 的 ref 镜像。
+   *
+   * 流回调（`onDone` / `onError`）与 `stopStream` 都是**异步完成**的：闭包里的
+   * `sessionId` 是发起时的会话，而用户可能已经切走。迟到的结束 / 错误信号若不加
+   * 归属判断，会把**新会话**的 `streaming` 清成 false —— 新会话可能正在首轮流式
+   * 或 attach 中，界面会表现为「回答不再增长 / 卡住」。
+   *
+   * 只用于归属比较，不参与任何渲染派生。
+   */
+  const sessionIdRef = useRef(sessionId);
+  useEffect(() => {
+    sessionIdRef.current = sessionId;
+  }, [sessionId]);
 
   // ─── 消息 + 流式 ────────────────────────────────────────────────
   const [messages, setMessagesState] = useState<ChatMessage[]>([]);
@@ -871,6 +885,9 @@ export function useChatConversationState(
           stream.handleEvent(event as RunEvent);
         },
         onDone: () => {
+          // 会话已切走：这份结束信号属于上一个会话，不得清掉新会话的流式态
+          // （新会话可能正在首轮流式或 attach 中）。
+          if (sessionIdRef.current !== sessionId) return;
           writeRefCurrent(streamingRef, false);
           setStreaming(false);
           setStoppingStream(false);
@@ -878,6 +895,8 @@ export function useChatConversationState(
           // Trigger reload (also called inside the consumer's onStreamDone).
         },
         onError: (code, message, technicalDetail) => {
+          // 同上：迟到的错误属于上一个会话，串到新会话会挂出错误的红条。
+          if (sessionIdRef.current !== sessionId) return;
           writeRefCurrent(streamingRef, false);
           setStreaming(false);
           setStoppingStream(false);
@@ -924,12 +943,16 @@ export function useChatConversationState(
         writeRefCurrent(stoppingStreamRef, false);
       },
       run: async () => {
+        const targetSessionId = sessionIdRef.current;
         const ok = await gatewayClient.stopStream();
         if (ok) {
           // The stream's `done` event will reset state shortly; meanwhile mark
           // streaming false eagerly so the UI reflects the user's intent.
-          writeRefCurrent(streamingRef, false);
-          setStreaming(false);
+          // `await` 期间可能已切走：新会话的流式态与这次 stop 无关。
+          if (sessionIdRef.current === targetSessionId) {
+            writeRefCurrent(streamingRef, false);
+            setStreaming(false);
+          }
         }
         return ok;
       },

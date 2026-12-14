@@ -58,3 +58,46 @@ export function compareTerminalPriority(
 export function isTerminalProducing(terminal: { status: string }): boolean {
   return terminal.status === 'running';
 }
+
+/** `compareTerminalDisplayPriority` 需要的最小字段集合。 */
+export interface TerminalDisplayOrderLike extends TerminalOwnershipLike {
+  readonly startedAtMs: number;
+  readonly status: string;
+  readonly pinned?: boolean;
+}
+
+/**
+ * 终端 **tab 条**的显示顺序：固定 → 用户终端 → 正在产出 → 创建时间正序（旧 → 新）。
+ *
+ * 与上面的 `compareTerminalPriority` 有三处刻意的差异，改动前先读完：
+ *
+ * 1. **多了 `pinned` 与「正在产出」两档。** 固定是用户明确要求「一直看得见」；而在
+ *    同一组里，正在跑的终端（`status === 'running'`）是用户此刻最可能要看的东西 ——
+ *    按创建时间排会把它埋在一堆已结束的条目后面。
+ * 2. **`producing` 排在「用户终端」之后。** 归属是**稳定的分组**（保证 agent 终端再多
+ *    也不会把你自己的终端顶出视野），活跃度只在组内生效 —— 与侧栏「组间固定位、组内
+ *    按活跃度」同一套哲学。
+ * 3. **组内是正序（旧 → 新）。** tab 条与 VS Code 一致：新终端加在**右侧**；而
+ *    `compareTerminalPriority` 服务的是「最新在前」的列表视图。
+ *
+ * 抽成导出函数是为了让面板排序与测试共用同一份判据：排序写错时表现只是「某类终端
+ * 忽上忽下」，靠肉眼看代码几乎发现不了。
+ */
+export function compareTerminalDisplayPriority(
+  left: TerminalDisplayOrderLike,
+  right: TerminalDisplayOrderLike,
+): number {
+  const leftPinned = left.pinned === true ? 1 : 0;
+  const rightPinned = right.pinned === true ? 1 : 0;
+  if (leftPinned !== rightPinned) return rightPinned - leftPinned;
+
+  const leftUser = isUserTerminal(left) ? 1 : 0;
+  const rightUser = isUserTerminal(right) ? 1 : 0;
+  if (leftUser !== rightUser) return rightUser - leftUser;
+
+  const leftProducing = isTerminalProducing(left) ? 1 : 0;
+  const rightProducing = isTerminalProducing(right) ? 1 : 0;
+  if (leftProducing !== rightProducing) return rightProducing - leftProducing;
+
+  return left.startedAtMs - right.startedAtMs;
+}

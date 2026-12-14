@@ -378,6 +378,7 @@ export function useUnifiedComposerState(opts: UseUnifiedComposerStateOptions) {
     hydrate: hydrateQueueFromBackend,
     releaseClaim: releaseQueueClaimOnBackend,
     remove: removeQueueItemFromBackend,
+    reorder: reorderQueueItemsOnBackend,
     setDeliveryMode: setQueueDeliveryModeOnBackend,
     updateQueuedAttachments: updateQueuedAttachmentsOnBackend,
     uploadQueuedAttachments,
@@ -617,6 +618,78 @@ export function useUnifiedComposerState(opts: UseUnifiedComposerStateOptions) {
       void removeQueueItemFromBackend(messageId);
     },
     [restoreQueuedComposerMessageDirect, removeQueueItemFromBackend],
+  );
+
+  /**
+   * 按 id 顺序重排本地队列（乐观更新与失败回滚共用）。
+   *
+   * 传 id 顺序而不是「新数组」：并发场景下（水合、跨端广播、附件回填同时在改 items）
+   * 调用方手里的数组可能是旧快照，按 id 重排只改先后次序、不会把条目内容写回旧值。
+   * 名单之外的条目（水合刚追加 / 另一端刚入队）一律保留在队尾，绝不因为一次「上移」丢掉。
+   */
+  const applyQueuedOrder = useCallback(
+    (orderedIds: readonly string[]) => {
+      setQueuedComposerMessages((previous) => {
+        const byId = new Map(previous.map((item) => [item.id, item]));
+        const known = new Set(orderedIds);
+        const reordered = orderedIds.flatMap((id) => {
+          const item = byId.get(id);
+          return item ? [item] : [];
+        });
+        const next = [...reordered, ...previous.filter((item) => !known.has(item.id))];
+        const unchanged =
+          next.length === previous.length && next.every((item, index) => item === previous[index]);
+        // 顺序真没变就返回原引用：上移 / 下移发生在队首队尾时会走到这里，
+        // 白重建数组只会让整列白重渲染一次。
+        return unchanged ? previous : next;
+      });
+    },
+    [setQueuedComposerMessages],
+  );
+
+  /**
+   * 上移 / 下移一条待发消息。
+   *
+   * 本地先重排（点一下必须立刻动，不能等一次往返），随后把**整队顺序**同步给网关：
+   * 服务端是顺序的真相源，另一端与网关自己的自动续跑都按它决定先发哪一条。
+   * 三态收敛见 `ComposerQueueBackend.reorder`：`stale` 触发一次重新水合（用服务端顺序
+   * 覆盖，不重试），`failed` 回滚到调整前的顺序并提示。
+   */
+  const moveQueuedMessage = useCallback(
+    (messageId: string, direction: 'down' | 'up') => {
+      const currentIds = queuedComposerMessages.map((item) => item.id);
+      const fromIndex = currentIds.indexOf(messageId);
+      if (fromIndex < 0) {
+        return;
+      }
+      const toIndex = direction === 'up' ? fromIndex - 1 : fromIndex + 1;
+      if (toIndex < 0 || toIndex >= currentIds.length) {
+        return;
+      }
+      const nextIds = [...currentIds];
+      const movedId = nextIds[fromIndex];
+      const displacedId = nextIds[toIndex];
+      if (movedId === undefined || displacedId === undefined) {
+        return;
+      }
+      nextIds[fromIndex] = displacedId;
+      nextIds[toIndex] = movedId;
+
+      applyQueuedOrder(nextIds);
+      void reorderQueueItemsOnBackend(nextIds).then((outcome) => {
+        if (outcome === 'updated') {
+          return;
+        }
+        if (outcome === 'stale') {
+          // 本地是过期快照：交给水合 effect 用服务端顺序覆盖。
+          setQueueResyncNonce((nonce) => nonce + 1);
+          return;
+        }
+        applyQueuedOrder(currentIds);
+        setStreamError('队列顺序没能同步到网关，已恢复原顺序，请稍后重试。');
+      });
+    },
+    [applyQueuedOrder, queuedComposerMessages, reorderQueueItemsOnBackend, setStreamError],
   );
 
   /**
@@ -1281,6 +1354,7 @@ export function useUnifiedComposerState(opts: UseUnifiedComposerStateOptions) {
     removeAttachment,
     clearComposerDraft,
     enqueueComposerMessage,
+    moveQueuedMessage,
     removeQueuedComposerMessage,
     requestQueuedMessageSteering,
     restoreQueuedComposerMessage,

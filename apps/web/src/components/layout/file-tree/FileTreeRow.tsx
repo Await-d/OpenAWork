@@ -347,6 +347,8 @@ export function FileTreeRow({
           {filter ? highlightMatch(node.name, filter) : node.name}
         </span>
 
+        {node.trailing}
+
         {isDir && !expanded && childCount > 0 && (
           <span
             style={{

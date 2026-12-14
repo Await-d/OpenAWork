@@ -18,12 +18,29 @@ import { FusionSidebar } from './FusionSidebar.js';
 export const OPENAWORK_PATH = '/home/await/project/OpenAWork';
 export const MARKET_PATH = '/home/await/project/MarketAgent';
 
+/** 「加载更早的会话」的作用域：一个工作区分组（与 useSessions 的 `SessionLoadMoreScope` 同形）。 */
+interface FusionSidebarLoadMoreScope {
+  readonly workspacePath: string | null;
+  readonly sshConnectionId?: string | null;
+}
+
 interface FusionSidebarSessionsResult {
   readonly collapsedGroups: Set<string>;
   readonly commitRename: (sessionId: string) => Promise<void>;
   readonly exportSessionAsJson: (sessionId: string) => Promise<void>;
   readonly exportSessionAsMarkdown: (sessionId: string) => Promise<void>;
   readonly fetchSessions: () => Promise<void>;
+  /**
+   * 分组级「从服务端加载更早的会话」的入口判据（见 useSessions 的 `hasMoreSessionsFor`）。
+   *
+   * 侧栏在渲染每个工作区分组时**直接调用**它，缺字段会让整个 Panel 渲染抛
+   * `hasMoreSessionsFor is not a function`——列表级 `hasMoreSessions` 不够用，
+   * 那条路径只覆盖手机端整列表按钮。
+   */
+  readonly hasMoreSessionsFor: (scope: FusionSidebarLoadMoreScope) => boolean;
+  readonly isLoadingMoreSessionsFor: (scope: FusionSidebarLoadMoreScope) => boolean;
+  readonly isLoadingMoreSessions: boolean;
+  readonly loadMoreSessions: (scope?: FusionSidebarLoadMoreScope) => Promise<void>;
   readonly groupedSessionTrees: WorkspaceSessionTreeGroup<Session>[];
   readonly groupedSessions: WorkspaceSessionGroup<Session>[];
   readonly sessionTreeGroups: WorkspaceSessionTreeGroup<Session>[];
@@ -102,8 +119,8 @@ interface FusionSidebarMocks {
 
 /** 与 OPENAWORK_PATH 同值的字面量：vi.hoisted 不能引用模块级常量。 */
 const MOCK_WORKSPACE_ROOT = '/home/await/project/OpenAWork';
-/** SSH 来源唯一预置连接：远端 create / select 的断言都以它的 id 为身份。 */
-const MOCK_SSH_CONNECTION_ID = 'ssh-conn-1';
+/** SSH 来源唯一预置连接：远端 create / select / 分组头徽标的断言都以它的 id 为身份。 */
+export const MOCK_SSH_CONNECTION_ID = 'ssh-conn-1';
 
 /**
  * 三个网关客户端都返回**稳定的 stub 单例**：`createXxxClient()` 每次调用都造新对象
@@ -261,6 +278,12 @@ function createSessionsResult(): FusionSidebarSessionsResult {
     exportSessionAsJson: vi.fn(async () => undefined),
     exportSessionAsMarkdown: vi.fn(async () => undefined),
     fetchSessions: vi.fn(async () => undefined),
+    // 默认「没有更早的会话」：分组底部不出现续页按钮，渲染路径与既有断言一致；
+    // 需要覆盖时由 `setFusionSidebarChatGroups` 的 overrides 注入。
+    hasMoreSessionsFor: () => false,
+    isLoadingMoreSessionsFor: () => false,
+    isLoadingMoreSessions: false,
+    loadMoreSessions: vi.fn(async () => undefined),
     groupedSessionTrees: chatTreeGroups,
     groupedSessions: chatGroups,
     sessionTreeGroups: chatTreeGroups,

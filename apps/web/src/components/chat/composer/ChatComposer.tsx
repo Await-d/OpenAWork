@@ -176,6 +176,12 @@ interface ChatComposerProps {
   onVoiceRecordingComplete?: (blob: Blob) => void;
   /** 传入 overrideText 时以该文本入队，用于合并折叠的粘贴内容。 */
   onQueueMessage?: (overrideText?: string) => void | Promise<void>;
+  /**
+   * 上移 / 下移待发消息（队列顺序的真相源在网关）。
+   *
+   * 缺省时不渲染该操作：team 端等未接入此能力的宿主仍按纯排队语义展示。
+   */
+  onMoveQueuedMessage?: (id: string, direction: 'down' | 'up') => void;
   onRemoveQueuedMessage: (id: string) => void;
   onRestoreQueuedMessage?: (id: string) => void;
   /** 立刻发送：交给网关插进当前回合（缺省时不渲染该操作）。 */
@@ -302,6 +308,7 @@ export function ChatComposer({
   onVoiceTranscript,
   onVoiceRecordingComplete,
   onQueueMessage,
+  onMoveQueuedMessage,
   onRemoveQueuedMessage,
   onRestoreQueuedMessage,
   onSteerQueuedMessage,
@@ -801,6 +808,7 @@ export function ChatComposer({
 
             <ChatComposerQueue
               queuedMessages={queuedMessages}
+              onMoveQueuedMessage={onMoveQueuedMessage}
               onRemoveQueuedMessage={onRemoveQueuedMessage}
               onRestoreQueuedMessage={onRestoreQueuedMessage}
               onSteerQueuedMessage={onSteerQueuedMessage}

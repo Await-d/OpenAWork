@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MobileSessionSwitcherSheet } from './MobileSessionSwitcherSheet.js';
+import { useUIStateStore } from '../../../stores/ui/uiState.js';
 
 /**
  * `useSessions` 的真实实现会拉 `/sessions` 并启动 15s 兜底刷新 —— 单测里既慢又不稳定。
@@ -14,6 +15,25 @@ vi.mock('../../../hooks/workspace/useSessions.js', () => ({
   useSessions: () => mockSessions.current,
 }));
 
+/**
+ * SSH 连接名表：真实 hook 会打网关，单测里固定一份。
+ *
+ * 只预置一台连接（`dev-box`）——用例要验的就是「分组头把这个名字显示出来」
+ * 以及「chip 里不显示它」。
+ */
+const mockSshLabels = vi.hoisted(() => ({
+  map: new Map([
+    [
+      'ssh-conn-1',
+      { id: 'ssh-conn-1', label: 'dev-box', endpoint: 'deploy@10.0.0.9:22', status: 'connected' },
+    ],
+  ]),
+}));
+
+vi.mock('../../../hooks/workspace/useSshConnectionLabels.js', () => ({
+  useSshConnectionLabels: () => mockSshLabels.map,
+}));
+
 type MockSessionState = 'idle' | 'running' | 'paused';
 
 interface MockSession {
@@ -21,6 +41,10 @@ interface MockSession {
   title: string;
   updated_at: string;
   state_status: MockSessionState;
+  /** `SessionRowIcon` 从这里解析 emoji / 对话模式字形。 */
+  metadata_json?: string;
+  /** `idle` + `error` 会在图标槽右下角渲染红点（上一轮失败）。 */
+  last_turn_status?: 'completed' | 'cancelled' | 'error' | null;
 }
 
 function makeSession(id: string, title: string, state: MockSessionState = 'idle'): MockSession {
@@ -40,7 +64,9 @@ function buildSessionsState() {
         groupKey: 'group-alpha',
         workspacePath: '/repo/alpha',
         workspaceLabel: 'alpha',
-        sshConnectionId: null,
+        // 显式放宽成 `string | null`：全部为 null 时字面量类型会被推成 `null`，
+        // 后面往树组里放远端分组就赋不进去。
+        sshConnectionId: null as string | null,
         sessions: [alphaOne, alphaTwo, alphaChild],
         roots: [
           { session: alphaOne, children: [] },
@@ -51,7 +77,9 @@ function buildSessionsState() {
         groupKey: 'group-beta',
         workspacePath: '/repo/beta',
         workspaceLabel: 'beta',
-        sshConnectionId: null,
+        // 显式放宽成 `string | null`：全部为 null 时字面量类型会被推成 `null`，
+        // 后面往树组里放远端分组就赋不进去。
+        sshConnectionId: null as string | null,
         sessions: [betaOne],
         roots: [{ session: betaOne, children: [] }],
       },
@@ -95,9 +123,27 @@ function findChip(container: HTMLElement, label: string): HTMLElement {
 
 let state: SessionsState;
 
+/**
+ * 取夹具里的会话对象。
+ *
+ * 直接改字段比给每个变体重建一整棵树可读：`sessions` 与
+ * `sessionTreeGroups[].roots[].session` 是**同一批对象引用**，改一处两边都生效。
+ * 走 `find` 而不是下标，是因为 `noUncheckedIndexedAccess` 下 `roots[0]` 的类型
+ * 是 `T | undefined`，用下标会让测试满屏非空断言。
+ */
+function findMockSession(id: string): MockSession {
+  const found = state.sessions.find((session) => session.id === id);
+  if (!found) {
+    throw new Error(`mock session not found: ${id}`);
+  }
+  return found;
+}
+
 beforeEach(() => {
   // chips 的选中值写 localStorage；用例之间必须清掉，否则前一条的筛选会带进来。
   window.localStorage.clear();
+  // 置顶存在全局 store 里：不清会让上一条的置顶标识渗到下一条。
+  useUIStateStore.getState().setPinnedSessions([]);
   state = buildSessionsState();
   mockSessions.current = state;
 });
@@ -256,5 +302,73 @@ describe('MobileSessionSwitcherSheet', () => {
     expect(screen.getByRole('alert')).toBeTruthy();
     // 一次网络抖动不该把用户正在找的会话整段抹掉。
     expect(view.container.querySelectorAll('[data-session-id]')).toHaveLength(4);
+  });
+
+  it('图标槽渲染 emoji，无 icon 的会话有字形兜底', () => {
+    findMockSession('s1').metadata_json = JSON.stringify({ icon: '🐙' });
+    const { container } = renderSheet();
+
+    expect(container.querySelector('[data-session-id="s1"]')?.textContent).toContain('🐙');
+
+    // 没 icon 的会话必须至少有字形（svg）：空槽会让整行标题左移，与有图标的行错位。
+    expect(container.querySelector('[data-session-id="s3"]')?.querySelector('svg')).not.toBeNull();
+  });
+
+  it('状态点寄生在图标槽：running / paused / 上次失败各有独立标识', () => {
+    // s2 已 running；把 s3 改成 paused、s1 改成「空闲但上一轮失败」。
+    findMockSession('s3').state_status = 'paused';
+    findMockSession('s1').last_turn_status = 'error';
+    const { container } = renderSheet();
+
+    const dot = (sessionId: string, label: string) => {
+      const row = container.querySelector(`[data-session-id="${sessionId}"]`) as HTMLElement;
+      return within(row).queryByLabelText(label);
+    };
+
+    // 三档一起断言：`running` / `stateLabel` 只改**时间槽位**的文案，状态点整块
+    // 在图标槽里 —— 只补其中一档是这条缺陷最常见的复发形态。
+    expect(dot('s2', '运行中')).not.toBeNull();
+    expect(dot('s3', '等待处理')).not.toBeNull();
+    expect(dot('s1', '上次运行失败')).not.toBeNull();
+  });
+
+  it('置顶会话渲染置顶标识，未置顶的没有', () => {
+    useUIStateStore.getState().setPinnedSessions(['s1']);
+    const { container } = renderSheet();
+
+    const pinnedRow = container.querySelector('[data-session-id="s1"]') as HTMLElement;
+    expect(within(pinnedRow).queryByLabelText('已置顶')).not.toBeNull();
+
+    // 未置顶行不得出现该标识，否则「置顶」在列表里就没有区分度了。
+    const plainRow = container.querySelector('[data-session-id="s3"]') as HTMLElement;
+    expect(within(plainRow).queryByLabelText('已置顶')).toBeNull();
+  });
+
+  it('远端工作区分组头与 chip 都展示 SSH 连接别名', () => {
+    const remoteSession = makeSession('s5', 'remote 一');
+    state.sessions.push(remoteSession);
+    state.sessionTreeGroups.push({
+      groupKey: 'group-remote',
+      workspacePath: '/srv/app',
+      workspaceLabel: 'app',
+      sshConnectionId: 'ssh-conn-1',
+      sessions: [remoteSession],
+      roots: [{ session: remoteSession, children: [] }],
+    });
+
+    const { container } = renderSheet();
+
+    // 分组头是列表主信息：只写 `SSH` 时，同名远端目录与本地目录在手机上完全分不开。
+    const remoteGroup = container.querySelector('section[aria-label="app"]');
+    expect(
+      remoteGroup?.querySelector('.mobile-session-switcher__group-head')?.textContent,
+    ).toContain('SSH · dev-box');
+
+    // chips 同样要带别名：只看图标时，两台主机上的同名目录在筛选条上完全一样。
+    const remoteChip = findChip(container, 'app');
+    expect(remoteChip.textContent).toContain('SSH · dev-box');
+    const chipBadge = remoteChip.querySelector('[data-ssh-connection-id="ssh-conn-1"]');
+    // chip 上限比分组头更紧（一条 chip 占满屏宽会把其他工作区推出屏幕）。
+    expect((chipBadge as HTMLElement).style.maxWidth).toBe('96px');
   });
 });
