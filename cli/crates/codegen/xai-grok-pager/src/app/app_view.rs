@@ -495,6 +495,37 @@ impl AuthIdentity {
         self.email.is_some() && self == other
     }
 }
+/// The first-run card, when this install has never expressed a backend preference.
+///
+/// Resolved once at startup: `dispatch` is kept I/O-free, and re-reading the config every
+/// frame would be wasteful. A malformed config resolves to `None` — the card is a
+/// convenience, and refusing to start over it would be worse than skipping it.
+fn initial_onboarding() -> Option<crate::views::welcome::onboarding::OnboardingState> {
+    let config = match xai_grok_config::effective_config::load_effective_config() {
+        Ok(config) => config,
+        Err(error) => {
+            tracing::warn!(%error, "onboarding: could not read the effective config");
+            return None;
+        }
+    };
+    let settings = match xai_grok_config::gateway_mode::resolve(&config) {
+        Ok(settings) => settings,
+        Err(error) => {
+            tracing::warn!(%error, "onboarding: [cli]/[gateway] did not resolve");
+            return None;
+        }
+    };
+    // A custom endpoint or model table means the user already made a deliberate backend
+    // choice; asking again would be noise.
+    let has_custom_models = config.get("model").is_some()
+        || config
+            .get("endpoints")
+            .and_then(|endpoints| endpoints.get("models_base_url"))
+            .is_some();
+    xai_grok_config::gateway_mode::needs_onboarding(&settings, has_custom_models)
+        .then(crate::views::welcome::onboarding::OnboardingState::default)
+}
+
 /// Root view component: owns all application state.
 pub struct AppView {
     /// Taken by whichever path reaches a usable session (or interactive idle) first.
@@ -697,6 +728,9 @@ pub struct AppView {
     pub(crate) minimal_state: crate::minimal_api::MinimalState,
     /// Currently highlighted menu item on the welcome screen (arrow keys / hover).
     pub welcome_menu_index: Option<usize>,
+    /// First-run onboarding card: `Some` while the user has not chosen a backend yet.
+    /// Cleared once the choice is persisted, or skipped with Esc.
+    pub welcome_onboarding: Option<crate::views::welcome::onboarding::OnboardingState>,
     /// Hit-test rects for welcome menu items (populated during render).
     pub welcome_menu_rects: Vec<ratatui::layout::Rect>,
     /// Whether the welcome menu currently includes a "Changelog" row (above Quit).
@@ -1406,6 +1440,7 @@ impl AppView {
             pending_pager_ansi: false,
             minimal_state: crate::minimal_api::MinimalState::default(),
             welcome_menu_index: None,
+            welcome_onboarding: initial_onboarding(),
             welcome_menu_rects: Vec::new(),
             welcome_show_changelog_action: false,
             welcome_import_banner_rect: None,
@@ -2341,6 +2376,7 @@ impl AppView {
                     prompt_focused: &mut self.welcome_prompt_focused,
                     new_worktree_dialog: &mut self.new_worktree_dialog,
                     menu_index: &mut self.welcome_menu_index,
+        onboarding: &mut self.welcome_onboarding,
                     menu_rects: &self.welcome_menu_rects,
                     menu_count: if zdr_blocked {
                         2
@@ -2998,6 +3034,8 @@ struct WelcomeInputCtx<'a> {
     prompt_focused: &'a mut bool,
     new_worktree_dialog: &'a mut Option<NewWorktreeDialogState>,
     menu_index: &'a mut Option<usize>,
+    /// First-run onboarding card. `Some` while the user has not chosen a backend yet.
+    onboarding: &'a mut Option<crate::views::welcome::onboarding::OnboardingState>,
     menu_rects: &'a [ratatui::layout::Rect],
     menu_count: usize,
     prompt_rect: Option<&'a ratatui::layout::Rect>,
@@ -3556,6 +3594,38 @@ fn handle_welcome_input(ev: &Event, ctx: &mut WelcomeInputCtx<'_>) -> InputOutco
     if let Event::Key(key) = ev {
         if key.kind == KeyEventKind::Release {
             return InputOutcome::Unchanged;
+        }
+        // The first-run card owns the arrow keys, Enter and Esc while it is up and the
+        // composer is not focused. Everything else falls through, so a user who would rather
+        // just start typing is never blocked by it.
+        if let Some(state) = ctx.onboarding.as_mut()
+            && matches!(ctx.auth_state, AuthState::Done)
+            && ctx.has_access
+            && !ctx.is_zdr_blocked
+            && !*ctx.prompt_focused
+        {
+            match key.code {
+                KeyCode::Up => {
+                    state.move_by(-1);
+                    return InputOutcome::Changed;
+                }
+                KeyCode::Down => {
+                    state.move_by(1);
+                    return InputOutcome::Changed;
+                }
+                KeyCode::Enter if key.modifiers.is_empty() => {
+                    return InputOutcome::Action(Action::OnboardingChoose(state.choice()));
+                }
+                KeyCode::Esc => {
+                    // Esc is "later", and `local` is the honest equivalent. It has to be
+                    // recorded: an unset mode is exactly what brings the card back, so a
+                    // silent clear would re-ask on every launch.
+                    return InputOutcome::Action(Action::OnboardingChoose(
+                        crate::views::welcome::onboarding::OnboardingChoice::Local,
+                    ));
+                }
+                _ => {}
+            }
         }
         if ctx.is_zdr_blocked && matches!(ctx.auth_state, AuthState::Done) {
             return handle_menu_shortcuts(
@@ -4471,6 +4541,7 @@ impl AppView {
                                 welcome_announcement_expanded: self.welcome_announcement.expanded,
                                 upgrade_cta: hero_cta.map(|(_owner, label, _)| label),
                                 privacy_banner,
+                                onboarding: self.welcome_onboarding.as_ref(),
                                 #[cfg(feature = "local-workspace")]
                                 workspace_mode: self.welcome_workspace_mode,
                                 #[cfg(feature = "local-workspace")]

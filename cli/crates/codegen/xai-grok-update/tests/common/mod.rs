@@ -50,6 +50,9 @@ pub fn test_home() -> &'static PathBuf {
             std::env::remove_var("GROK_INSTALLER");
             std::env::remove_var("GROK_MANAGED_BY_NPM");
             std::env::remove_var("GROK_MANAGED_BY_INTERNAL");
+            // 激活目录钉在 <GROK_HOME>/bin：生产代码默认写回「当前运行二进制
+            // 所在目录」，而测试进程是 target/debug/deps 下的测试二进制。
+            std::env::set_var("OAW_UPDATE_BIN_DIR", path.join("bin"));
         }
         path
     })
@@ -83,7 +86,7 @@ pub fn set_test_version(v: &str) {
 // Install-test fixtures (shared by the blitz + convergence suites)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Host `{os}-{arch}` string matching the versioned binary naming scheme (`grok-{version}-{platform}`).
+/// Host `{os}-{arch}` string matching the versioned binary naming scheme (`oaw-{version}-{platform}`).
 pub fn host_platform() -> String {
     let os = if cfg!(target_os = "macos") {
         "macos"

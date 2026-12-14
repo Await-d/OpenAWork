@@ -17,6 +17,7 @@ use tokio::sync::mpsc;
 use xai_grok_paths::AbsPathBuf;
 use xai_grok_workspace::file_system::MockFs;
 use xai_grok_workspace::permission::PermissionHandle;
+use xai_grok_test_support::EnvGuard;
 #[derive(Debug)]
 struct DummyTerminal;
 #[async_trait::async_trait]
@@ -1554,7 +1555,15 @@ async fn compaction_keeps_last_user_turn_images_and_paths() {
 /// Paths of earlier attachments come back as one note listing only regular files inside the session
 /// assets dir, and a second compaction re-harvests that note instead of losing it.
 #[tokio::test(flavor = "current_thread")]
+// 必须隔离 `GROK_HOME` 并进默认 serial 域。
+//
+// `ensure_owner_only_session_dir` 读的是**进程全局** `grok_home()`，不隔离就会落到
+// 真实的 `~/.oaw/sessions/` 下（既是测试污染用户数据，也会与并发改 `GROK_HOME`
+// 的测试互相踩）：先拿到路径 A，compaction 内部再取一次时变成路径 B，
+// 「文件存在」的判断在 A/B 之间就不一致了。
 async fn compaction_paths_note_survives_second_compaction_and_filters_missing_files() {
+    let home = tempfile::tempdir().expect("grok home");
+    let _home = EnvGuard::set("GROK_HOME", home.path());
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {

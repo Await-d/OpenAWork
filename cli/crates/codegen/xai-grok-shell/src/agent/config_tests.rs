@@ -451,6 +451,7 @@ fn hidden_default_web_search_resolution_is_explicit_and_responses_only() {
         crate::models::default_web_search_model(),
         &IndexMap::new(),
         Some("session-token"),
+        None,
         false,
         None,
         None,
@@ -513,6 +514,7 @@ fn resolve_aux_model_honors_grok_build_override() {
         &catalog,
         &endpoints,
         None,
+        None,
         false,
         None,
         None,
@@ -546,6 +548,7 @@ async fn aux_model_with_auth_provider_never_reroutes() {
             &catalog,
             &endpoints,
             Some("session-jwt"),
+            None,
             false,
             None,
             None,
@@ -559,6 +562,7 @@ async fn aux_model_with_auth_provider_never_reroutes() {
         &catalog,
         &endpoints,
         Some("session-jwt"),
+        None,
         false,
         None,
         None,
@@ -638,6 +642,7 @@ async fn web_search_with_auth_provider_requires_warm_cache() {
             "proxied-search",
             &catalog,
             Some("session-jwt"),
+            None,
             false,
             None,
             None,
@@ -651,6 +656,7 @@ async fn web_search_with_auth_provider_requires_warm_cache() {
         "proxied-search",
         &catalog,
         Some("session-jwt"),
+        None,
         false,
         None,
         None,
@@ -869,6 +875,7 @@ fn web_search_disable_api_key_auth_swaps_first_party_key_for_session() {
         "ws-model",
         &models,
         Some("session-token"),
+        None,
         true,
         None,
         None,
@@ -976,7 +983,7 @@ async fn static_key_shadows_defined_provider_through_pipeline() {
     );
     let provider = model.auth_provider.as_ref().unwrap().clone();
     let _ = provider.ensure_fresh_token(None).await;
-    let creds = resolve_credentials(model, Some("session-jwt"));
+    let creds = resolve_credentials(model, Some("session-jwt"), None);
     assert_eq!(creds.api_key.as_deref(), Some("sk-house-key"));
     assert_eq!(creds.auth_type, xai_chat_state::AuthType::ApiKey);
     assert_eq!(creds.base_url, "https://switchboard.example/v1");
@@ -1003,7 +1010,7 @@ fn undefined_auth_provider_fails_closed() {
         "undefined provider keeps an empty command"
     );
     assert!(model.has_own_credentials());
-    let creds = resolve_credentials(model, Some("session-jwt"));
+    let creds = resolve_credentials(model, Some("session-jwt"), None);
     assert_eq!(creds.api_key, None);
 }
 #[tokio::test]
@@ -1021,10 +1028,10 @@ async fn resolve_credentials_serves_cached_provider_token() {
         },
     );
     model.auth_provider = Some(provider.clone());
-    let creds = resolve_credentials(&model, Some("session-jwt"));
+    let creds = resolve_credentials(&model, Some("session-jwt"), None);
     assert_eq!(creds.api_key, None, "cold cache must not run the command");
     let _ = provider.ensure_fresh_token(None).await;
-    let creds = resolve_credentials(&model, Some("session-jwt"));
+    let creds = resolve_credentials(&model, Some("session-jwt"), None);
     assert_eq!(creds.api_key.as_deref(), Some("provider-minted-token"));
     assert_eq!(creds.auth_type, AuthType::ApiKey);
     assert_eq!(creds.base_url, "https://litellm.example/v1");
@@ -1053,7 +1060,7 @@ async fn set_env_key_shadows_warm_provider_at_resolve_time() {
         None,
         "a resolvable env_key shadows the provider"
     );
-    let creds = resolve_credentials(&model, Some("session-jwt"));
+    let creds = resolve_credentials(&model, Some("session-jwt"), None);
     assert_eq!(
         creds.api_key.as_deref(),
         Some("env-token"),
@@ -1077,7 +1084,7 @@ fn prefetched_entry_provider_config_comes_from_trusted_tables_only() {
     };
     let provider = cached.auth_provider.as_ref().unwrap();
     assert_eq!(
-        resolve_credentials(cached, Some("session-jwt")).api_key,
+        resolve_credentials(cached, Some("session-jwt"), None).api_key,
         None,
         "an unusable provider fails closed"
     );
@@ -1130,7 +1137,7 @@ fn provider_model_fails_closed_on_prefetched_custom_base_url() {
         )
     });
     assert_eq!(
-        resolve_credentials(m, Some("session-jwt")).api_key,
+        resolve_credentials(m, Some("session-jwt"), None).api_key,
         None,
         "a prefetched custom base_url must fail closed, not leak the session token",
     );
@@ -1170,7 +1177,7 @@ fn sampling_config_uses_model_api_key_over_fallback() {
     );
     let sampling_config = sampling_config_for_model(
         &model,
-        resolve_credentials(&model, None),
+        resolve_credentials(&model, None, None),
         None,
         None,
         None,
@@ -1235,7 +1242,7 @@ fn sampling_config_scopes_no_inline_citations_include() {
         model.info.api_backend = backend;
         let config = sampling_config_for_model(
             &model,
-            resolve_credentials(&model, None),
+            resolve_credentials(&model, None, None),
             None,
             None,
             None,
@@ -1256,7 +1263,7 @@ fn default_models_dual_endpoint_routing() {
         if entry.api_base_url.is_none() {
             continue;
         }
-        let session_creds = resolve_credentials(&entry, Some("tok"));
+        let session_creds = resolve_credentials(&entry, Some("tok"), None);
         assert_eq!(
             session_creds.base_url,
             endpoints.proxy_url(),
@@ -1382,7 +1389,7 @@ fn resolve_credentials_multi_env_key_uses_lc_alias() {
         model.has_own_credentials(),
         "alias alone should satisfy has_own_credentials"
     );
-    let creds = resolve_credentials(&model, None);
+    let creds = resolve_credentials(&model, None, None);
     assert_eq!(creds.auth_type, AuthType::ApiKey);
     assert_eq!(creds.api_key.as_deref(), Some("token-via-lc-alias"));
     unsafe {
@@ -1390,7 +1397,7 @@ fn resolve_credentials_multi_env_key_uses_lc_alias() {
         std::env::set_var(primary, "token-via-primary");
         std::env::set_var(alias, "token-via-lc-alias");
     }
-    let creds = resolve_credentials(&model, None);
+    let creds = resolve_credentials(&model, None, None);
     assert_eq!(
         creds.api_key.as_deref(),
         Some("token-via-primary"),
@@ -1413,7 +1420,7 @@ fn resolve_credentials_empty_env_key_falls_through_to_session() {
     let mut model = test_model_entry("m", "https://api.x.ai/v1", None, None, None);
     model.env_key = Some(EnvKeys::new([primary, alias]));
     assert!(!model.has_own_credentials());
-    let creds = resolve_credentials(&model, Some("session-jwt"));
+    let creds = resolve_credentials(&model, Some("session-jwt"), None);
     assert_eq!(creds.auth_type, AuthType::SessionToken);
     assert_eq!(creds.api_key.as_deref(), Some("session-jwt"));
 }
@@ -1433,7 +1440,7 @@ fn resolve_credentials_empty_env_key_falls_through_to_global_key() {
     let mut model = test_model_entry("m", "https://inference.example/v1", None, None, None);
     model.env_key = Some(EnvKeys::new([primary, alias]));
     assert!(!model.has_own_credentials());
-    let creds = resolve_credentials(&model, None);
+    let creds = resolve_credentials(&model, None, None);
     assert_eq!(creds.auth_type, AuthType::ApiKey);
     assert_eq!(creds.api_key.as_deref(), Some(sentinel));
 }
@@ -1442,7 +1449,7 @@ fn resolve_credentials_empty_api_key_falls_through_to_session() {
     use xai_chat_state::AuthType;
     let model = test_model_entry("m", "https://api.x.ai/v1", Some(""), None, None);
     assert!(!model.has_own_credentials());
-    let creds = resolve_credentials(&model, Some("session-jwt"));
+    let creds = resolve_credentials(&model, Some("session-jwt"), None);
     assert_eq!(creds.auth_type, AuthType::SessionToken);
     assert_eq!(creds.api_key.as_deref(), Some("session-jwt"));
 }
@@ -1471,10 +1478,10 @@ fn config_toml_env_key_array_parses() {
 fn resolve_credentials_sets_auth_type() {
     use xai_chat_state::AuthType;
     let model = test_model_entry("m", "https://api.x.ai/v1", None, None, None);
-    let creds = resolve_credentials(&model, Some("tok"));
+    let creds = resolve_credentials(&model, Some("tok"), None);
     assert_eq!(creds.auth_type, AuthType::SessionToken);
     let byok = test_model_entry("m", "https://example.com/v1", Some("key"), None, None);
-    let creds = resolve_credentials(&byok, Some("tok"));
+    let creds = resolve_credentials(&byok, Some("tok"), None);
     assert_eq!(creds.auth_type, AuthType::ApiKey);
 }
 /// Regression: BYOK env-var auth must stay ApiKey even when signed in, otherwise the bearer resolver overwrites the BYOK key with a session JWT. `#[serial]`: mutates the process env. A unique var name is NOT enough.
@@ -1495,7 +1502,7 @@ fn resolve_credentials_env_key_byok_keeps_api_key_auth_with_session() {
         None,
     );
     assert!(model.has_own_credentials());
-    let creds = resolve_credentials(&model, Some("session-jwt"));
+    let creds = resolve_credentials(&model, Some("session-jwt"), None);
     assert_eq!(
         creds.auth_type,
         AuthType::ApiKey,
@@ -1522,7 +1529,7 @@ fn proxy_messages_models_use_bearer_auth_scheme() {
     model.info.api_backend = ApiBackend::Messages;
     let config = sampling_config_for_model(
         &model,
-        resolve_credentials(&model, Some("tok")),
+        resolve_credentials(&model, Some("tok"), None),
         None,
         None,
         None,
@@ -1545,7 +1552,7 @@ fn proxy_messages_models_use_bearer_auth_scheme() {
 #[test]
 fn resolve_credentials_no_session_key_returns_api_key() {
     let model = test_model_entry("m", "https://example.com/v1", None, None, None);
-    let creds = resolve_credentials(&model, None);
+    let creds = resolve_credentials(&model, None, None);
     assert_eq!(creds.auth_type, xai_chat_state::AuthType::ApiKey);
 }
 fn api_key_creds(base_url: &str) -> ResolvedCredentials {
@@ -1596,7 +1603,7 @@ fn try_resolve_model_credentials_swaps_first_party_own_key_under_kill_switch() {
         None,
         None,
     );
-    let mut creds = resolve_credentials(&entry, Some("session-jwt"));
+    let mut creds = resolve_credentials(&entry, Some("session-jwt"), None);
     assert_eq!(
         creds.auth_type,
         AuthType::ApiKey,
@@ -1617,7 +1624,7 @@ fn try_resolve_model_credentials_swaps_first_party_own_key_under_kill_switch() {
         None,
         None,
     );
-    let mut byok_creds = resolve_credentials(&byok, Some("session-jwt"));
+    let mut byok_creds = resolve_credentials(&byok, Some("session-jwt"), None);
     enforce_disable_api_key_auth(&mut byok_creds, true, Some("session-jwt"));
     assert_eq!(byok_creds.auth_type, AuthType::ApiKey);
     assert_eq!(byok_creds.api_key.as_deref(), Some("sk-byok"));
@@ -1633,7 +1640,7 @@ fn x_api_key_auth_scheme_flows_from_config_to_sampler() {
     );
     model.info.api_backend = ApiBackend::Messages;
     model.info.auth_scheme = AuthScheme::XApiKey;
-    let creds = resolve_credentials(&model, None);
+    let creds = resolve_credentials(&model, None, None);
     assert_eq!(creds.auth_scheme, AuthScheme::XApiKey);
     assert_eq!(creds.auth_type, xai_chat_state::AuthType::ApiKey);
     assert_eq!(creds.api_key, Some("sk-ant-test-key".to_string()));
@@ -1654,7 +1661,7 @@ fn auth_scheme_defaults_to_bearer_when_not_set_in_config() {
         None,
     );
     assert_eq!(model.info.auth_scheme, AuthScheme::Bearer);
-    let creds = resolve_credentials(&model, None);
+    let creds = resolve_credentials(&model, None, None);
     assert_eq!(creds.auth_scheme, AuthScheme::Bearer);
     let config = sampling_config_for_model(&model, creds, None, None, None, None);
     assert_eq!(config.auth_scheme, AuthScheme::Bearer);
@@ -2002,7 +2009,7 @@ fn sampling_config_context_window_from_entry_or_default() {
     let model = test_model_entry("any-model", "https://api.x.ai/v1", None, None, None);
     let config = sampling_config_for_model(
         &model,
-        resolve_credentials(&model, None),
+        resolve_credentials(&model, None, None),
         None,
         None,
         None,
@@ -2013,7 +2020,7 @@ fn sampling_config_context_window_from_entry_or_default() {
     model.info.context_window = NonZeroU64::new(256_000).unwrap();
     let config = sampling_config_for_model(
         &model,
-        resolve_credentials(&model, None),
+        resolve_credentials(&model, None, None),
         None,
         None,
         None,
@@ -2058,7 +2065,7 @@ fn unset_max_request_bytes_defaults_from_api_backend() {
         let model = resolved.get(key).expect("model should exist");
         sampling_config_for_model(
             model,
-            resolve_credentials(model, None),
+            resolve_credentials(model, None, None),
             None,
             None,
             None,
@@ -2212,7 +2219,7 @@ fn sampling_config_uses_model_api_backend() {
     model.info.api_backend = ApiBackend::Responses;
     let sampling_config = sampling_config_for_model(
         &model,
-        resolve_credentials(&model, None),
+        resolve_credentials(&model, None, None),
         None,
         None,
         None,
@@ -3286,7 +3293,7 @@ fn resolve_models_from_toml(
     (cfg, resolved)
 }
 fn resolve_sampling(model: &ModelEntry, session_key: Option<&str>) -> SamplerConfig {
-    let credentials = resolve_credentials(model, session_key);
+    let credentials = resolve_credentials(model, session_key, None);
     sampling_config_for_model(model, credentials, None, None, None, None)
 }
 #[test]
@@ -8348,6 +8355,12 @@ fn mcp_recursive_config_watch_feature_flag_used_when_no_higher_layer() {
 #[test]
 #[serial_test::serial(remote_sig_disarm)]
 fn remote_settings_disarm_managed_config_signatures() {
+    // 隔离 `GROK_HOME`，否则会读到开发者本机 `~/.oaw/config.toml` 里**合法**的
+    // `[endpoints] cli_chat_proxy_base_url`（例如指向本地网关）。那样
+    // `apply_remote_settings_side_effects` 内部的 `origin_trusted` 为 false，
+    // 产品就会（正确地）拒绝 disarm —— 断言失败，但错的是测试没隔离，不是产品。
+    let home = tempfile::tempdir().expect("home");
+    let _home = EnvGuard::set("GROK_HOME", home.path());
     let prod = crate::env::PROD_CLI_CHAT_PROXY_BASE_URL;
     let _env = crate::env::EnvVarGuard::remove("GROK_CLI_CHAT_PROXY_BASE_URL");
     xai_grok_config::signed_policy::apply_remote_managed_config_signature_verification(
@@ -8421,7 +8434,7 @@ fn sampling_config_compresses_only_toward_the_advertising_proxy() {
         let model = test_model_entry("test-model", base_url, None, None, None);
         sampling_config_for_model(
             &model,
-            resolve_credentials(&model, None),
+            resolve_credentials(&model, None, None),
             None,
             None,
             None,
@@ -8463,6 +8476,10 @@ fn sampling_config_compresses_only_toward_the_advertising_proxy() {
 #[test]
 #[serial_test::serial(remote_sig_disarm)]
 fn remote_settings_disarm_requires_prod_proxy_when_keys_embedded() {
+    // 同 `remote_settings_disarm_managed_config_signatures`：本机 `[endpoints]`
+    // 覆盖会让「prod proxy 才允许 disarm」这个前提不成立，必须隔离 `GROK_HOME`。
+    let home = tempfile::tempdir().expect("home");
+    let _home = EnvGuard::set("GROK_HOME", home.path());
     let prod = crate::env::PROD_CLI_CHAT_PROXY_BASE_URL;
     xai_grok_config::signed_policy::apply_remote_managed_config_signature_verification(
         Some(true),
@@ -8623,4 +8640,438 @@ fn test_model_entry(
         auth_provider: None,
         api_base_url: api_base_url.map(|s| s.to_string()),
     }
+}
+
+// ---------------------------------------------------------------------------
+// `[gateway] base_url` → 推理
+//
+// 这几条钉死的是同一个 bug：`[cli] mode` / `[gateway]` 是「推理去哪」的粗开关，但此前只有
+// session 镜像、首启卡片和 `oaw gateway status` 读它们，**推理路径一次都没读过**。结果是配置
+// 生效、状态命令说一切正常、流量却去了上游默认端点 —— 静默，且诊断命令自证清白。
+//
+// 回落做在 `Config::new_from_toml_cfg` 里（`Config` 的唯一装配点），优先级写在
+// `Config::apply_gateway_base_url_fallback` 的文档注释里。
+// ---------------------------------------------------------------------------
+
+/// 清掉会干扰这组断言的环境变量。
+///
+/// `gateway_mode::resolve` 与 `EndpointsConfig::default` 都读环境（`OAW_*` 优先、`GROK_*` 兜底），
+/// 不清的话开发机 shell 里一个 `export OAW_CLI_MODE=...` 就能让结论翻转。返回的 guard 必须在
+/// 测试函数作用域里活着 —— drop 时恢复原值。
+fn clear_gateway_env() -> Vec<EnvGuard> {
+    [
+        "OAW_CLI_MODE",
+        "GROK_CLI_MODE",
+        "OAW_GATEWAY_BASE_URL",
+        "GROK_GATEWAY_BASE_URL",
+        "OAW_GATEWAY_API_KEY",
+        "GROK_GATEWAY_API_KEY",
+        "OAW_MODELS_BASE_URL",
+        "GROK_MODELS_BASE_URL",
+        "OAW_MODELS_LIST_URL",
+        "GROK_MODELS_LIST_URL",
+        "OAW_CLI_CHAT_PROXY_BASE_URL",
+        "GROK_CLI_CHAT_PROXY_BASE_URL",
+    ]
+    .into_iter()
+    .map(EnvGuard::unset)
+    .collect()
+}
+
+fn assembled_config(raw: &str) -> Config {
+    let value: toml::Value = toml::from_str(raw).expect("test config must be valid TOML");
+    Config::new_from_toml_cfg(&value).expect("config must assemble")
+}
+
+/// `[cli] mode` 与 `[gateway]` 都是文档里写着的开关，不能报「未识别键」。
+///
+/// 为什么值得一条测试：这两张表不经过 `Config` serde（由 `gateway_mode` 直接读原始合并文档），
+/// 所以一旦 `NON_SERDE_CONFIG_PATHS` 漏了它们，用户会看到「unrecognized config key: gateway」——
+/// 而这条警告的意思恰好是「你这行配置没生效」。一个真正生效的开关配上这句话，比不报警告更糟。
+#[test]
+#[serial]
+fn gateway_tables_do_not_warn_as_unrecognized() {
+    let _env = clear_gateway_env();
+    let unused = unused_keys_from_toml(
+        r#"
+[cli]
+mode = "byok"
+
+[gateway]
+base_url = "https://third.example/v1"
+api_key = "sk-test"
+mirror_sessions = false
+"#,
+    );
+    assert!(
+        unused.is_empty(),
+        "[cli]/[gateway] 不得报未识别键，实际: {unused:?}"
+    );
+}
+
+#[test]
+#[serial]
+fn byok_mode_routes_inference_to_the_gateway_base_url() {
+    let _env = clear_gateway_env();
+    let cfg = assembled_config(
+        r#"
+[cli]
+mode = "byok"
+
+[gateway]
+base_url = "https://third.example/v1"
+"#,
+    );
+    assert_eq!(
+        cfg.endpoints.resolve_inference_base_url(),
+        "https://third.example/v1",
+        "byok 模式必须把推理打到 [gateway] base_url —— 否则配置生效、流量去别处，\
+         而 `oaw gateway status` 还会说一切正常（这正是这个 bug 的形态）"
+    );
+}
+
+#[test]
+#[serial]
+fn explicit_endpoints_base_url_wins_over_gateway_base_url() {
+    let _env = clear_gateway_env();
+    let cfg = assembled_config(
+        r#"
+[cli]
+mode = "byok"
+
+[gateway]
+base_url = "https://third.example/v1"
+
+[endpoints]
+models_base_url = "https://fine-grained.example/v1"
+"#,
+    );
+    assert_eq!(
+        cfg.endpoints.resolve_inference_base_url(),
+        "https://fine-grained.example/v1",
+        "[endpoints] 是细粒度开关、[gateway] 是粗开关；两个都配了，是具体的那个说了算"
+    );
+}
+
+#[test]
+#[serial]
+fn local_mode_is_unaffected() {
+    let _env = clear_gateway_env();
+    let plain = assembled_config("");
+    let explicit_local = assembled_config("[cli]\nmode = \"local\"\n");
+    // 极端一点：local 模式下即使残留一张 [gateway] 表也不能改变任何解析结果。
+    let local_with_leftover_gateway = assembled_config(
+        r#"
+[cli]
+mode = "local"
+
+[gateway]
+base_url = "https://leftover.example/v1"
+"#,
+    );
+
+    for (label, cfg) in [
+        ("[cli] mode = local", &explicit_local),
+        ("local + 残留 [gateway]", &local_with_leftover_gateway),
+    ] {
+        assert!(
+            cfg.endpoints.models_base_url.is_none(),
+            "{label}: local 模式不得被 [gateway] 填上 models_base_url"
+        );
+        assert_eq!(
+            cfg.endpoints.resolve_inference_base_url(),
+            plain.endpoints.resolve_inference_base_url(),
+            "{label}: local 是每个既有安装的默认值，解析结果必须与改动前逐字一致"
+        );
+        assert_eq!(
+            serde_json::to_value(&cfg.endpoints).expect("endpoints serializes"),
+            serde_json::to_value(&plain.endpoints).expect("endpoints serializes"),
+            "{label}: 整张 endpoints 表都要一致，不能只对上一个 URL"
+        );
+    }
+}
+
+#[test]
+#[serial]
+fn gateway_mode_also_uses_the_gateway_base_url() {
+    let _env = clear_gateway_env();
+    let cfg = assembled_config(
+        r#"
+[cli]
+mode = "gateway"
+
+[gateway]
+base_url = "https://gw.example/v1"
+"#,
+    );
+    assert_eq!(
+        cfg.endpoints.resolve_inference_base_url(),
+        "https://gw.example/v1",
+        "网关用户的推理本来就该走网关；此前它走的是上游默认端点"
+    );
+    // 同一份 base 也决定模型列表从哪儿取 —— 这是 `has_custom_endpoint()` 的既有语义，
+    // 这里钉住它是为了让「目录来自网关」这件事是写下来的，而不是碰巧的。
+    assert!(
+        cfg.endpoints.has_custom_endpoint(),
+        "[gateway] base_url 生效后，端点就是自定义端点"
+    );
+    assert_eq!(
+        cfg.endpoints.resolve_models_list_url(),
+        "https://gw.example/v1/models"
+    );
+}
+
+/// 优先级最高的一档：`[model.<id>].base_url`。回落只写 `endpoints.models_base_url`，
+/// 而 per-model 覆盖在 `resolve_model_list` 里更晚发生，所以这一档必须原样胜出。
+#[test]
+#[serial]
+fn per_model_base_url_still_wins_over_the_gateway_base_url() {
+    let _env = clear_gateway_env();
+    let cfg = assembled_config(
+        r#"
+[cli]
+mode = "byok"
+
+[gateway]
+base_url = "https://third.example/v1"
+
+[model.hand-pinned]
+model = "hand-pinned"
+base_url = "https://pinned.example/v1"
+"#,
+    );
+    assert_eq!(
+        cfg.endpoints.resolve_inference_base_url(),
+        "https://third.example/v1"
+    );
+    let models = resolve_model_list(&cfg, None);
+    let entry = models
+        .get("hand-pinned")
+        .expect("[model.hand-pinned] must be in the catalog");
+    assert_eq!(
+        entry.info.base_url, "https://pinned.example/v1",
+        "per-model base_url 是最高优先级，[gateway] 回落不得盖过它"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// `[gateway] api_key` → 推理凭据
+//
+// 上面那组钉的是「请求去对的主机」，这一组钉的是「请求带上对的凭据」。两者是同一个
+// 粗开关的两半，也遵守同一条规则：`local` 模式下残留的 `[gateway]` 表完全无效。
+//
+// 优先级（高 → 低）：
+//   [model.<id>].api_key / env_key / auth_provider   ← 用户对单个模型的显式选择，永不被覆盖
+//     > [gateway] api_key                            ← 模式级的默认凭据
+//       > session token                              ← 仅第一方主机
+//         > XAI_API_KEY
+//           > none
+// ---------------------------------------------------------------------------
+
+/// 一份只有 `[gateway] api_key`、没有任何 per-model 凭据的配置。
+///
+/// `[model.hand-pinned]` 是必须的：`[gateway] base_url` 让端点成为「自定义端点」，
+/// 于是内置目录被跳过 —— 这正是文档里要求用户自己声明 `[model.*]` 的原因。
+fn gateway_only_config(mode: &str) -> Config {
+    assembled_config(&format!(
+        r#"
+[cli]
+mode = "{mode}"
+
+[gateway]
+base_url = "https://third.example/v1"
+api_key = "sk-gateway-shared"
+
+[model.hand-pinned]
+model = "hand-pinned"
+"#
+    ))
+}
+
+/// 断言 `mode` 下 `[gateway] api_key` 真的成了推理凭据。
+fn assert_gateway_key_reaches_inference(mode: &str) {
+    let cfg = gateway_only_config(mode);
+    assert_eq!(
+        cfg.gateway_api_key.as_deref(),
+        Some("sk-gateway-shared"),
+        "[gateway] api_key 必须落到 Config 上，否则它永远进不了凭据链"
+    );
+    let models = resolve_model_list(&cfg, None);
+    let entry = models
+        .get("hand-pinned")
+        .expect("[model.hand-pinned] must be in the catalog");
+    assert!(
+        entry.own_credential().is_none(),
+        "前提：这个模型没有任何自己的凭据"
+    );
+    let creds = resolve_credentials(entry, None, cfg.gateway_api_key.as_deref());
+    assert_eq!(
+        creds.api_key.as_deref(),
+        Some("sk-gateway-shared"),
+        "mode = {mode}: 只配 [gateway] api_key 的请求必须带上它 —— 否则打对了主机却是 401"
+    );
+    assert_eq!(
+        creds.base_url, "https://third.example/v1",
+        "凭据和它要去的地址必须是同一个来源"
+    );
+    assert_eq!(creds.auth_type, xai_chat_state::AuthType::ApiKey);
+    // 网关 token 不是 BYOK 的 per-model key：`has_own_credentials` 必须保持 false，
+    // 否则 `ModelByok` 会翻成 `Byok`，`session_token_auth_gate` 就不再刷新 session token，
+    // 而 `oaw gateway status` 会报出一个用户从没配过的模型凭据。
+    assert!(
+        !entry.has_own_credentials(),
+        "网关 token 不得把模型变成 BYOK 模型"
+    );
+}
+
+#[test]
+#[serial]
+fn gateway_api_key_reaches_inference_in_byok_mode() {
+    let _env = clear_gateway_env();
+    assert_gateway_key_reaches_inference("byok");
+}
+
+#[test]
+#[serial]
+fn gateway_api_key_reaches_inference_in_gateway_mode() {
+    let _env = clear_gateway_env();
+    assert_gateway_key_reaches_inference("gateway");
+}
+
+/// 最高优先级：用户对单个模型的显式选择。模式级的默认值不得盖过它。
+#[test]
+#[serial]
+fn explicit_model_api_key_wins_over_gateway_api_key() {
+    let _env = clear_gateway_env();
+    let cfg = assembled_config(
+        r#"
+[cli]
+mode = "byok"
+
+[gateway]
+base_url = "https://third.example/v1"
+api_key = "sk-gateway-shared"
+
+[model.hand-pinned]
+model = "hand-pinned"
+api_key = "sk-model-own"
+"#,
+    );
+    let models = resolve_model_list(&cfg, None);
+    let entry = models
+        .get("hand-pinned")
+        .expect("[model.hand-pinned] must be in the catalog");
+    assert_eq!(
+        cfg.gateway_api_key.as_deref(),
+        Some("sk-gateway-shared"),
+        "前提：[gateway] api_key 确实被读到了"
+    );
+    assert_eq!(
+        entry.own_credential().as_deref(),
+        Some("sk-model-own"),
+        "前提：模型自己的 key 也在"
+    );
+    let creds = resolve_credentials(entry, None, cfg.gateway_api_key.as_deref());
+    assert_eq!(
+        creds.api_key.as_deref(),
+        Some("sk-model-own"),
+        "[model.<id>].api_key 是显式选择，[gateway] api_key 只是模式级默认，不能盖过它"
+    );
+}
+
+/// 同上，但凭据来自 `[auth_provider]`：一个已经 mint 出 token 的 provider 也胜出。
+///
+/// 冷缓存时 provider 返回 `None`，此时 `[gateway] api_key` 才顶上 —— 这里测的是热缓存，
+/// 也就是用户真正发请求时的形态。
+#[tokio::test]
+#[serial]
+async fn auth_provider_wins_over_gateway_api_key() {
+    let _env = clear_gateway_env();
+    let mut model = test_model_entry("m", "https://third.example/v1", None, None, None);
+    let provider = xai_grok_login::AuthProviderRef::new(
+        "gateway-precedence-test".into(),
+        xai_grok_login::AuthProviderConfig {
+            command: "printf provider-minted-token".into(),
+            args: None,
+            token_ttl_secs: Some(3600),
+            timeout_secs: None,
+            cwd: None,
+        },
+    );
+    model.auth_provider = Some(provider.clone());
+    let _ = provider.ensure_fresh_token(None).await;
+    let creds = resolve_credentials(&model, None, Some("sk-gateway-shared"));
+    assert_eq!(
+        creds.api_key.as_deref(),
+        Some("provider-minted-token"),
+        "auth_provider 是用户在 [model.*] 里点名的，[gateway] api_key 不得盖过它"
+    );
+    assert_eq!(creds.auth_type, xai_chat_state::AuthType::ApiKey);
+}
+
+/// `local` 是每个既有安装的默认值：残留的 `[gateway] api_key` 必须完全无效。
+///
+/// 断言方式是拿「今天的行为」（`gateway_key = None`）逐字段对比，而不是写死一个期望值 ——
+/// 后者会被 `XAI_API_KEY` 之类的环境噪声影响，前者才是「和改动前逐字一致」这句话本身。
+#[test]
+#[serial]
+fn local_mode_ignores_a_leftover_gateway_api_key() {
+    let _env = clear_gateway_env();
+    let plain = assembled_config("");
+    let local_with_leftover = assembled_config(
+        r#"
+[cli]
+mode = "local"
+
+[gateway]
+base_url = "https://leftover.example/v1"
+api_key = "sk-gateway-shared"
+"#,
+    );
+    assert_eq!(
+        plain.gateway_api_key, None,
+        "没有 [cli]/[gateway] 表的安装，这个字段必须是空的"
+    );
+    assert_eq!(
+        local_with_leftover.gateway_api_key, None,
+        "local 模式必须忽略残留的 [gateway] api_key，和它忽略残留的 base_url 是同一条规则"
+    );
+
+    let model = test_model_entry("m", "https://api.x.ai/v1", None, None, None);
+    for session_key in [None, Some("session-jwt")] {
+        let today = resolve_credentials(&model, session_key, None);
+        let after = resolve_credentials(
+            &model,
+            session_key,
+            local_with_leftover.gateway_api_key.as_deref(),
+        );
+        assert_eq!(
+            after.api_key, today.api_key,
+            "local 模式的凭据解析必须与改动前逐字一致"
+        );
+        assert_eq!(after.base_url, today.base_url);
+        assert_eq!(after.auth_type, today.auth_type);
+    }
+}
+
+/// 密钥不能出现在任何序列化输出里：`oaw inspect`、配置转储、trace 都会经过它。
+#[test]
+#[serial]
+fn gateway_api_key_is_not_serialized() {
+    let _env = clear_gateway_env();
+    let cfg = gateway_only_config("byok");
+    assert_eq!(
+        cfg.gateway_api_key.as_deref(),
+        Some("sk-gateway-shared"),
+        "前提：字段确实被填上了，否则这条测试什么也没证明"
+    );
+    let json = serde_json::to_string(&cfg).expect("Config must serialize");
+    assert!(
+        !json.contains("sk-gateway-shared"),
+        "密钥出现在 Config 的序列化输出里了：{json}"
+    );
+    assert!(
+        !json.contains("gateway_api_key"),
+        "字段名也不该出现 —— #[serde(skip)] 失效了"
+    );
 }

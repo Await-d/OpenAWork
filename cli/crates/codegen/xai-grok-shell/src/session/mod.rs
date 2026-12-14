@@ -584,6 +584,7 @@ pub use telemetry::{complete_projected_call, grep_output, tool_execution_span};
 pub mod testkit;
 pub mod tool_definitions_artifact;
 pub mod tool_index;
+pub(crate) mod gateway_mirror;
 pub mod turn_completion;
 pub mod unified_list;
 pub(crate) mod user_message;

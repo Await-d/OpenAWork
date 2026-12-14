@@ -5,6 +5,7 @@ use tokio::sync::{mpsc, watch};
 
 use xai_acp_lib::AcpAgentGatewaySender as GatewaySender;
 
+use crate::session::gateway_mirror::MirrorSlot;
 use crate::session::persistence::PersistenceMsg;
 
 /// Session-scoped client gates shared by [`NotificationSender`] and [`crate::session::SessionHandle`].
@@ -31,6 +32,14 @@ pub(crate) struct NotificationSender {
     pub persistence_tx: mpsc::UnboundedSender<PersistenceMsg>,
     pub disk_full: watch::Receiver<bool>,
     pub client_caps: SessionClientCaps,
+    /// L2 session mirroring to the OpenAWork agent-gateway.
+    ///
+    /// Lives here rather than on [`crate::session::SessionActor`] because it is a third
+    /// notification sink beside `persistence_tx` and `gateway`, and because every
+    /// `SessionActor` literal in the tree would otherwise need a new field.
+    /// `None` (the default) costs three branch checks per update — see
+    /// [`MirrorSlot`].
+    pub mirror: MirrorSlot,
 }
 
 impl NotificationSender {
@@ -55,6 +64,8 @@ impl NotificationSender {
             persistence_tx,
             disk_full: idle_disk_full_rx(),
             client_caps: SessionClientCaps::new(false, true),
+            // Tests never mirror: a real gateway target would need env + config.
+            mirror: MirrorSlot::default(),
         }
     }
 }

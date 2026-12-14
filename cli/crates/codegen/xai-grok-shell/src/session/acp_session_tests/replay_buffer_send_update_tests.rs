@@ -109,6 +109,7 @@ pub(super) async fn make_replay_send_update_fixture() -> ReplaySendUpdateFixture
             persistence_tx,
             disk_full: crate::session::notifications::idle_disk_full_rx(),
             client_caps: crate::session::notifications::SessionClientCaps::new(false, true),
+            mirror: Default::default(),
         },
         permissions: PermissionHandle::allow_all(),
         tool_context,

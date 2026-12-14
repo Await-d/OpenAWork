@@ -26,6 +26,7 @@ mod consent;
 mod hero_box;
 pub(crate) mod logo;
 mod menu;
+pub(crate) mod onboarding;
 mod prompt;
 mod toast;
 mod top_bar;
@@ -745,6 +746,9 @@ pub struct WelcomeRenderParams<'a> {
     pub upgrade_cta: Option<&'a str>,
     /// Non-blocking welcome privacy banner above the prompt.
     pub privacy_banner: bool,
+    /// First-run onboarding card. When `Some`, the hero box's right column shows the
+    /// three-way backend choice instead of the menu rows.
+    pub onboarding: Option<&'a onboarding::OnboardingState>,
     /// Chat-mode workspace picker selection (`local-workspace` feature).
     #[cfg(feature = "local-workspace")]
     pub workspace_mode: WelcomeWorkspaceMode,
@@ -1814,8 +1818,13 @@ fn render_welcome_done(
     #[cfg(not(feature = "local-workspace"))]
     let workspace_picker_rows = 0u16;
 
+    // First-run onboarding replaces the menu rows entirely: the card needs more vertical room
+    // than the menu, and mixing the two would make the right column scroll on short terminals.
+    let onboarding_active = p.onboarding.is_some() && !show_picker;
     let menu_height = if show_picker {
         0
+    } else if onboarding_active {
+        onboarding::ONBOARDING_HEIGHT
     } else {
         menu_items.len() as u16 + workspace_picker_rows
     };
@@ -1940,6 +1949,7 @@ fn render_welcome_done(
             p.changelog_bullets,
             p.changelog_has_full_notes,
             p.upgrade_cta,
+            p.onboarding,
             #[cfg(feature = "local-workspace")]
             show_workspace_picker.then_some((
                 p.workspace_mode,
@@ -2882,6 +2892,7 @@ mod tests {
         session_picker: Option<&'a [SessionPickerEntry]>,
     ) -> WelcomeRenderParams<'a> {
         WelcomeRenderParams {
+            onboarding: None,
             prompt_focus: WelcomePromptFocus::Unfocused,
             auth_state,
             trust_state,
@@ -3765,6 +3776,63 @@ mod tests {
         assert_eq!(layout.logo_tier, LogoTier::Full);
         assert_eq!(layout.logo.y, 1);
         assert_eq!(layout.prompt.height, 0);
+    }
+
+    /// 首启卡片必须真的画进 hero box 的右栏并顶替菜单 —— 这是 L1-3 接线的核心。
+    /// 之前只测了卡片自身（onboarding.rs）和键盘路由，没测「渲染路径真的走到了卡片」。
+    #[test]
+    fn onboarding_card_replaces_the_menu_inside_the_hero_box() {
+        let auth = AuthState::Done;
+        let trust = TrustState::Done;
+        let state = super::onboarding::OnboardingState::default();
+        let mut params = render_params(&auth, &trust, None);
+        params.onboarding = Some(&state);
+
+        let area = Rect::new(0, 0, 120, 40);
+        let mut picker = PickerState::default();
+        let mut prompt = PromptWidget::new();
+        let mut buf = Buffer::empty(area);
+        let result = render_welcome(area, &mut buf, &params, &mut prompt, &mut picker);
+
+        let text = buffer_text(&buf);
+        // 宽字符占两列、第二列是空白，直接 contains 匹配不到中文。
+        let flat: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(flat.contains("首次使用"), "卡片标题必须出现:\n{text}");
+        for choice in super::onboarding::OnboardingChoice::ALL {
+            let want: String = choice
+                .label()
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            assert!(flat.contains(&want), "{} 必须出现:\n{text}", choice.label());
+        }
+        assert_eq!(
+            result.menu_rects.len(),
+            3,
+            "三行 hit-rect 要交给点击/悬停，否则卡片点不动"
+        );
+    }
+
+    /// 反向断言：没有卡片时菜单照旧。少了这条，接线一旦把菜单永久吃掉也不会被发现。
+    #[test]
+    fn menu_is_painted_when_no_card_is_active() {
+        let auth = AuthState::Done;
+        let trust = TrustState::Done;
+        let params = render_params(&auth, &trust, None);
+
+        let area = Rect::new(0, 0, 120, 40);
+        let mut picker = PickerState::default();
+        let mut prompt = PromptWidget::new();
+        let mut buf = Buffer::empty(area);
+        let result = render_welcome(area, &mut buf, &params, &mut prompt, &mut picker);
+
+        let text = buffer_text(&buf);
+        let flat: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(
+            !flat.contains("首次使用"),
+            "没有卡片时不该出现卡片标题:\n{text}"
+        );
+        assert!(!result.menu_rects.is_empty(), "菜单项必须有 hit-rect");
     }
 
     /// End to end: the draft measured in `render_welcome` is what sizes the box, not a hand-fed `prompt_height`.

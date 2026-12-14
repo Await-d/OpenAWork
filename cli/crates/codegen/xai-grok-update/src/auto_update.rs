@@ -13,7 +13,7 @@ use tokio::io::AsyncWriteExt;
 use crate::cleanup_downloads::cleanup_old_downloads;
 use crate::version::{
     UpdateConfig, fetch_latest_version, get_installed_grok_version, get_latest_version,
-    is_stable_channel, is_version_cache_fresh, try_fetch_stable_pointer, write_version_cache,
+    is_version_cache_fresh, try_fetch_stable_pointer, write_version_cache,
 };
 use crate::winget::{UPGRADE_COMMAND, WINGET};
 use xai_grok_shell::util::config;
@@ -31,45 +31,39 @@ pub enum UpdateRunMode {
 
 const PROMPT_UPDATE_NOW: &str = "Update now? [Y/n/d]";
 const MSG_AUTO_UPDATE_BACKGROUND: &str = "Auto-update running in background.";
-const MSG_RUN_UPDATE_MANUAL: &str = "Run `grok update` to get the latest version.";
+const MSG_RUN_UPDATE_MANUAL: &str = "Run `oaw update` to get the latest version.";
 
-/// Manual-install one-liner for this platform's bootstrap installer. On Unix the variable must prefix `bash` (which runs
-/// install.sh), not `curl`. In `VAR=x curl … | bash` the assignment applies to `curl` only and install.sh would fall back
-/// to stable.
-fn manual_install_cmd(channel: &str) -> String {
-    // Only interpolate a well-formed channel ([A-Za-z0-9._-]) into the shell one-liner
-    // Anything else falls back to stable (a working installer beats a broken quoted command)
-    let channel = channel.trim();
-    let safe = !channel.is_empty()
-        && channel
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
-    if channel == "enterprise" {
-        // Enterprise has its own bootstrap script; it needs no channel env.
-        return if cfg!(windows) {
-            "irm https://x.ai/cli/enterprise-install.ps1 | iex".to_string()
-        } else {
-            "curl -fsSL https://x.ai/cli/enterprise-install.sh | bash".to_string()
-        };
-    }
-    if is_stable_channel(channel) || !safe {
-        return if cfg!(windows) {
-            "irm https://x.ai/cli/install.ps1 | iex".to_string()
-        } else {
-            "curl -fsSL https://x.ai/cli/install.sh | bash".to_string()
-        };
-    }
+/// Bootstrap 安装脚本的地址。
+///
+/// 走仓库 raw 而不是 release 资产：`.github/workflows/release-cli.yml` 只发布
+/// 二进制、归档和 SHA256SUMS，不发布 install.sh / install.ps1。
+const INSTALL_SCRIPT_SH: &str =
+    "https://raw.githubusercontent.com/Await-d/OpenAWork/main/cli/install.sh";
+const INSTALL_SCRIPT_PS1: &str =
+    "https://raw.githubusercontent.com/Await-d/OpenAWork/main/cli/install.ps1";
+
+/// 给「自更新不可用」场景的手动安装一行命令。
+///
+/// 上游这里会按 channel 插值 `GROK_CHANNEL`；OpenAWork 的 install.sh 不认这个
+/// 变量（用 `--version` 指定版本），所以不再插值，避免给出跑不通的命令。
+fn manual_install_cmd(_channel: &str) -> String {
     if cfg!(windows) {
-        format!("$env:GROK_CHANNEL='{channel}'; irm https://x.ai/cli/install.ps1 | iex")
+        format!("irm {INSTALL_SCRIPT_PS1} | iex")
     } else {
-        format!("curl -fsSL https://x.ai/cli/install.sh | GROK_CHANNEL='{channel}' bash")
+        format!("curl -fsSL {INSTALL_SCRIPT_SH} | sh")
     }
 }
 
 fn reinstall_hint(installer: &str, channel: &str) -> String {
     match installer {
-        "npm" => "Please reinstall via npm:\n  npm i -g @xai-official/grok".to_string(),
-        "gh-release" => "Please reinstall via GitHub Releases:\n  gh release download --repo xai-org-shared/grok-build --pattern 'grok-*' --output grok && chmod +x grok".to_string(),
+        "npm" => format!(
+            "OpenAWork is not published to npm. Please reinstall via:\n  {}",
+            manual_install_cmd(channel)
+        ),
+        "gh-release" => format!(
+            "Please reinstall via GitHub Releases:\n  gh release download --repo {} --pattern 'oaw-*' --output oaw && chmod +x oaw",
+            crate::version::GH_RELEASE_REPO
+        ),
         WINGET => format!("Update with WinGet:\n  {UPGRADE_COMMAND}"),
         _ => format!("Please reinstall via:\n  {}", manual_install_cmd(channel)),
     }
@@ -886,7 +880,7 @@ async fn run_update_subcommand(
             // The atomic install protocol makes mid-download kills safe
             let status = cmd.status().await?;
             if !status.success() {
-                anyhow::bail!("grok update failed with {}", status);
+                anyhow::bail!("oaw update failed with {}", status);
             }
             Ok(None)
         }
@@ -1645,8 +1639,7 @@ async fn download_verified_from_base(
             v.to_string()
         }
         None => {
-            crate::version::fetch_gcs_version_from_base(&update_config.channel, gcs_base_url)
-                .await?
+            crate::version::resolve_version_for_base(&update_config.channel, gcs_base_url).await?
         }
     };
 
@@ -1654,13 +1647,16 @@ async fn download_verified_from_base(
     let download_dir = grok_home.join("downloads");
     tokio::fs::create_dir_all(&download_dir).await?;
 
-    let binary_name = format!("grok-{}-{}", version, platform);
+    let binary_name = format!("oaw-{}-{}", version, platform);
     let binary_path = download_dir.join(&binary_name);
 
-    eprintln!("  Downloading grok v{} ({})...", version, platform);
+    eprintln!("  Downloading OpenAWork CLI v{} ({})...", version, platform);
 
     // The downloaded binary is already +x (see `publish_downloaded_artifact`)
-    download_cli_artifact_from_gcs(gcs_base_url, &binary_name, &binary_path, true).await?;
+    // GitHub Release 的资产在 tag 子目录下（`<base>/v<version>/<asset>`），
+    // 与上游 GCS 的平铺布局不同，必须先拼前缀。
+    let artifact_base = crate::version::release_artifact_base(gcs_base_url, &version);
+    download_cli_artifact_from_gcs(&artifact_base, &binary_name, &binary_path, true).await?;
 
     // Smoke-test: run the binary before activating it
     // A truncated or corrupt download is caught here and never becomes the active grok
@@ -1703,23 +1699,30 @@ async fn activate_verified_download(download: &VerifiedDownload) -> Result<()> {
     let activate_started = Instant::now();
     let grok_home = grok_home();
     let download_dir = grok_home.join("downloads");
-    let bin_dir = grok_home.join("bin");
+    let (bin_dir, managed_layout) = activation_target();
     tokio::fs::create_dir_all(&bin_dir).await?;
 
-    // Atomic swap of ~/.grok/bin/{grok,agent} -> downloaded binary.
-    let link_path = swap_managed_bin_links(&download.binary_path, &bin_dir).await?;
+    // Atomic swap of <bin_dir>/oaw -> downloaded binary. The `agent` companion
+    // entrypoint is upstream's second name for the same binary; only maintain it
+    // in the managed ~/.oaw/bin layout, never in a user's PATH directory.
+    let link_path = swap_managed_bin_links(&download.binary_path, &bin_dir, managed_layout).await?;
 
-    remove_stale_pager(&bin_dir).await;
+    if managed_layout {
+        remove_stale_pager(&bin_dir).await;
+    }
 
-    // Hook exes beside grok.exe and the bundled MinGit; grok is already live, so a failure here is only logged.
+    // Hook exes beside oaw.exe and the bundled MinGit; oaw is already live, so a failure here is only logged.
+    // 同样只在托管布局落地：这些附带可执行文件不该出现在用户的 PATH 目录里。
     #[cfg(windows)]
-    windows_payload::activate(&download.payload, &bin_dir, &download.version).await;
+    if managed_layout {
+        windows_payload::activate(&download.payload, &bin_dir, &download.version).await;
+    }
 
     eprintln!();
 
     // Current, N-1, and any leftover a live process is still executing.
-    cleanup_old_downloads(&download_dir, "grok", &download.version).await;
-    cleanup_old_downloads(&download_dir, "grok-pager", &download.version).await;
+    cleanup_old_downloads(&download_dir, "oaw", &download.version).await;
+    cleanup_old_downloads(&download_dir, "oaw-pager", &download.version).await;
 
     // Persist installer to config.toml so future runs auto-detect internal.
     let _ = config::update_config(|st| {
@@ -1742,10 +1745,14 @@ async fn regenerate_completions(binary: &std::path::Path, grok_home: &std::path:
     // Derive $HOME independently: grok_home may be overridden via GROK_HOME env var, so grok_home.parent() isn't necessarily the user's home dir
     let user_home = xai_dirs::home_dir().unwrap_or_default();
 
+    let cli = xai_dirs::brand::CLI_NAME;
     let completions: &[(&str, std::path::PathBuf)] = &[
-        ("bash", grok_home.join("completions/bash/grok.bash")),
-        ("zsh", grok_home.join("completions/zsh/_grok")),
-        ("fish", user_home.join(".config/fish/completions/grok.fish")),
+        ("bash", grok_home.join(format!("completions/bash/{cli}.bash"))),
+        ("zsh", grok_home.join(format!("completions/zsh/_{cli}"))),
+        (
+            "fish",
+            user_home.join(format!(".config/fish/completions/{cli}.fish")),
+        ),
     ];
 
     for (shell, dest) in completions {
@@ -1794,6 +1801,51 @@ pub(crate) fn relative_symlink_target(
     target.to_path_buf()
 }
 
+/// 环境变量：强制指定 `oaw update` 的激活目录。
+///
+/// 测试夹具用它把激活目录钉在 `<GROK_HOME>/bin`，这样断言与生产路径解耦；
+/// 自定义安装布局（例如系统级目录需要 root）也可以用它显式指定。
+const BIN_DIR_OVERRIDE_ENV: &str = "OAW_UPDATE_BIN_DIR";
+
+/// `oaw update` 应该把新二进制写到哪个目录，以及该目录是否是托管布局。
+///
+/// 优先级：
+/// 1. `OAW_UPDATE_BIN_DIR`（测试 / 显式覆盖）
+/// 2. 当前运行二进制所在目录（`install.sh` 装在 `~/.local/bin` 的用户，
+///    自更新必须落在同一个文件上）
+/// 3. `~/.oaw/bin`（托管布局；源码自建、只读系统目录等无法写回原位时的落点）
+///
+/// 返回的 bool 表示是否托管布局：只有托管布局才维护 `agent` 入口和清理
+/// `*-pager` 残留，避免往用户的 PATH 目录里塞多余文件。
+fn activation_target() -> (std::path::PathBuf, bool) {
+    if let Some(dir) = std::env::var_os(BIN_DIR_OVERRIDE_ENV)
+        && !dir.is_empty()
+    {
+        // 显式指定即视为托管布局：调用方要的是完整的 bin 语义（含 `agent` 别名）。
+        return (std::path::PathBuf::from(dir), true);
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+        && is_writable_dir(dir)
+    {
+        return (dir.to_path_buf(), false);
+    }
+    (grok_home().join("bin"), true)
+}
+
+/// 目录存在且当前用户能创建文件。不替用户创建 PATH 目录 —— 悄悄 mkdir 一个
+/// 不在 PATH 里的目录，等于让更新「成功」但用户拿不到新版本。
+fn is_writable_dir(dir: &std::path::Path) -> bool {
+    let probe = dir.join(format!(".oaw-write-probe.{}", std::process::id()));
+    match std::fs::File::create(&probe) {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 /// 托管入口的文件名，与 `grok_application()` 同源（`<home>/bin/<CLI_NAME>`）。
 ///
 /// 上游把这里写死成 `grok` / `grok.exe`，而 `installed_on_disk_version()` 走
@@ -1801,9 +1853,9 @@ pub(crate) fn relative_symlink_target(
 /// 「更新失败」而是「每次都说没装过」：磁盘探测恒 `None`，于是每一轮
 /// `oaw update` 都重新下载、重新换软链，`relaunch_needed` 也永远算不出来。
 ///
-/// 只改 `bin/` 下的入口名。`downloads/grok-<version>-<platform>` 保持原样 ——
-/// 那是上游 GCS 的产物命名，`version_from_versioned_binary_name` 也按 `grok-`
-/// 前缀解析它，改了会让版本号读不出来。
+/// 下载目录里的版本化文件名同样用 `oaw-<version>-<platform>`：
+/// `version_from_versioned_binary_name` 按 `CLI_NAME` 前缀解析它，
+/// 两者必须同源，否则磁盘版本号读不出来。
 fn managed_cli_name() -> std::ffi::OsString {
     let name = xai_dirs::brand::CLI_NAME;
     if cfg!(windows) {
@@ -1819,15 +1871,19 @@ fn managed_cli_name() -> std::ffi::OsString {
 async fn swap_managed_bin_links(
     binary_path: &std::path::Path,
     bin_dir: &std::path::Path,
+    also_agent: bool,
 ) -> Result<std::path::PathBuf> {
-    let grok_link = bin_dir.join(managed_cli_name());
-    let agent_name = if cfg!(windows) { "agent.exe" } else { "agent" };
-    let pairs = [
-        (binary_path.to_path_buf(), grok_link.clone()),
-        (binary_path.to_path_buf(), bin_dir.join(agent_name)),
-    ];
+    let cli_link = bin_dir.join(managed_cli_name());
+    let mut pairs = vec![(binary_path.to_path_buf(), cli_link.clone())];
+    // `agent` 是上游给同一份二进制的第二个入口名。只在托管布局
+    // （~/.oaw/bin）里维护它；装进用户的 PATH 目录（~/.local/bin）时不该
+    // 凭空多出一个 agent 可执行文件。
+    if also_agent {
+        let agent_name = if cfg!(windows) { "agent.exe" } else { "agent" };
+        pairs.push((binary_path.to_path_buf(), bin_dir.join(agent_name)));
+    }
     replace_managed_bins(&pairs).await?;
-    Ok(grok_link)
+    Ok(cli_link)
 }
 
 /// Point every `dest` in `pairs` at its `src` (a symlink on Unix, a copy through
@@ -2345,16 +2401,16 @@ async fn install_gh_release(target: Option<&str>) -> Result<()> {
 
     let grok_home = grok_home();
     let download_dir = grok_home.join("downloads");
-    let bin_dir = grok_home.join("bin");
+    let (bin_dir, managed_layout) = activation_target();
     tokio::fs::create_dir_all(&download_dir).await?;
     tokio::fs::create_dir_all(&bin_dir).await?;
 
-    let binary_name = format!("grok-{}-{}", version, platform);
+    let binary_name = format!("oaw-{}-{}", version, platform);
     let binary_path = download_dir.join(&binary_name);
     let tag = format!("v{}", version);
 
     eprintln!(
-        "  Downloading grok v{} ({}) from GitHub Releases...",
+        "  Downloading OpenAWork CLI v{} ({}) from GitHub Releases...",
         version, platform
     );
 
@@ -2367,42 +2423,43 @@ async fn install_gh_release(target: Option<&str>) -> Result<()> {
         tokio::fs::set_permissions(&binary_path, std::fs::Permissions::from_mode(0o755)).await?;
     }
 
-    // Atomic swap of ~/.grok/bin/{grok,agent} -> downloaded binary.
-    swap_managed_bin_links(&binary_path, &bin_dir).await?;
+    // Atomic swap of <bin_dir>/oaw -> downloaded binary.
+    swap_managed_bin_links(&binary_path, &bin_dir, managed_layout).await?;
 
-    // Update grok-latest -> versioned binary so any existing symlinks that route
-    // through it (e.g. /usr/local/bin/grok -> ~/.grok/downloads/grok-latest)
-    // resolve to the newly installed version.
+    // Update oaw-latest -> versioned binary so any existing symlinks that route
+    // through it resolve to the newly installed version.
     #[cfg(unix)]
     {
-        let latest_path = download_dir.join("grok-latest");
+        let latest_path = download_dir.join("oaw-latest");
         let rel_target = relative_symlink_target(&binary_path, &latest_path);
         if let Err(e) = atomic_symlink_swap(&rel_target, &latest_path).await {
-            tracing::warn!("Failed to update grok-latest symlink: {e}");
+            tracing::warn!("Failed to update oaw-latest symlink: {e}");
         }
     }
 
-    // Also update /usr/local/bin/{grok,agent} if either points directly into
-    // ~/.grok/downloads/ (legacy layout — skips the grok-latest indirection).
+    // Also update /usr/local/bin/oaw if it points directly into
+    // ~/.oaw/downloads/ (legacy layout — skips the oaw-latest indirection).
     // Permission errors are ignored
     #[cfg(unix)]
-    for name in ["grok", "agent"] {
-        let system_link = std::path::PathBuf::from(format!("/usr/local/bin/{name}"));
+    {
+        let system_link = std::path::PathBuf::from("/usr/local/bin/oaw");
         if let Ok(existing_target) = tokio::fs::read_link(&system_link).await {
             let target_str = existing_target.to_string_lossy();
-            if target_str.contains(".grok/downloads/") && !target_str.ends_with("grok-latest") {
+            if target_str.contains(".oaw/downloads/") && !target_str.ends_with("oaw-latest") {
                 let _ = atomic_symlink_swap(&binary_path, &system_link).await;
             }
         }
     }
 
-    remove_stale_pager(&bin_dir).await;
+    if managed_layout {
+        remove_stale_pager(&bin_dir).await;
+    }
 
     eprintln!();
 
     // Current, N-1, and any leftover a live process is still executing.
-    cleanup_old_downloads(&download_dir, "grok", &version).await;
-    cleanup_old_downloads(&download_dir, "grok-pager", &version).await;
+    cleanup_old_downloads(&download_dir, "oaw", &version).await;
+    cleanup_old_downloads(&download_dir, "oaw-pager", &version).await;
 
     // Persist installer to config.toml so future runs auto-detect gh-release.
     let _ = config::update_config(|st| {
@@ -2488,8 +2545,10 @@ fn install_npm(target: Option<&str>, channel: &str, npm_registry: Option<&str>) 
     #[cfg(target_os = "macos")]
     warn_if_other_grok_processes_running();
 
+    // 包名与 `version::fetch_npm_tag` 共用同一个常量：两处写死不同名字会让
+    // 「查版本用一个包、装用另一个包」，装出来的东西和检查的结果对不上。
     let version_arg = match target {
-        Some(ver) => format!("@xai-official/grok@{ver}"),
+        Some(ver) => format!("{}@{}", crate::version::NPM_PACKAGE, ver),
         None => {
             // All current callers resolve the version via get_latest_version (max(stable, alpha) for the alpha channel) before reaching here
             // Falling back to a raw dist-tag would bypass that logic, so warn loudly if this path is ever hit
@@ -2498,7 +2557,8 @@ fn install_npm(target: Option<&str>, channel: &str, npm_registry: Option<&str>) 
                 "install_npm called without a resolved version, falling back to dist-tag"
             );
             format!(
-                "@xai-official/grok@{}",
+                "{}@{}",
+                crate::version::NPM_PACKAGE,
                 if channel == "alpha" {
                     "alpha"
                 } else {

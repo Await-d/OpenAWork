@@ -440,6 +440,11 @@ pub struct CompactionConfig {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CliConfig {
+    /// Backend mode chosen on the first-run card: `gateway` / `byok` / `local`.
+    /// Read by [`xai_grok_config::gateway_mode`]; written by the welcome onboarding card.
+    /// Absent means "never chose", which is what re-triggers the card on a fresh install.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_update: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -896,6 +901,18 @@ pub struct Config {
     /// Used for upload limits (replaces on-demand /v1/storage/limits fetch).
     #[serde(skip)]
     pub remote_settings: Option<crate::util::config::RemoteSettings>,
+    /// `[gateway] api_key` (or `OAW_GATEWAY_API_KEY` / `GROK_GATEWAY_API_KEY`), resolved off the
+    /// raw merged document by [`Config::apply_gateway_api_key`] in [`Config::new_from_toml_cfg`].
+    /// Fed to [`resolve_credentials`] between the model's own credentials and the session token.
+    ///
+    /// `None` in `local` mode, so a leftover `[gateway] api_key` on a `local` install is as inert
+    /// as a leftover `base_url`.
+    ///
+    /// `#[serde(skip)]` for the same reason as `remote_settings`: it must never reach
+    /// `oaw inspect` or a config dump. And it is a `Config` field rather than a `ModelEntry` one
+    /// on purpose — see [`resolve_credentials`].
+    #[serde(skip)]
+    pub gateway_api_key: Option<String>,
     #[serde(skip)]
     pub cli_agents: Vec<xai_grok_agent::config::AgentDefinition>,
     #[serde(skip)]
@@ -1188,6 +1205,7 @@ impl Default for Config {
             client_version: Some(xai_grok_version::VERSION.to_string()),
             mode: AgentMode::default(),
             remote_settings: None,
+            gateway_api_key: None,
             cli_agents: Vec::new(),
             cli_agent_overrides: CliAgentOverrides::default(),
             subagents_enabled: true,
@@ -1266,6 +1284,10 @@ const NON_SERDE_CONFIG_PATHS: &[&str] = &[
     "cli.grove",
     "cli.grove_worktree",
     "cli.nfs_worktree",
+    // [gateway] is read by xai_grok_config::gateway_mode straight off the raw merged
+    // document, not through Config serde. Without this entry a user who configures the
+    // documented switch is told the key is unrecognized, which reads as "this did nothing".
+    "gateway",
 ];
 /// [`NON_SERDE_CONFIG_PATHS`] plus the multi-path groups, every registered feature, every
 /// [`UNMIRRORED_BOOLEAN_FEATURES`] key, and the managed policy pins (no-op in plain config.toml).
@@ -1400,6 +1422,47 @@ impl Config {
         };
         Ok((config, unrecognized_keys))
     }
+    /// Let `[gateway] base_url` reach inference.
+    ///
+    /// `[cli] mode = "gateway" | "byok"` is the coarse switch that says "my inference goes
+    /// somewhere else", and `[gateway] base_url` is the address it names. Neither reaches
+    /// [`EndpointsConfig::resolve_inference_base_url`] on its own: that function is three lines
+    /// over a pure endpoint struct, and giving it a `[cli] mode` dependency would put a mode
+    /// read in every caller. So the fallback is applied here — the one place where the merged
+    /// document becomes a [`Config`], which every assembly path (TUI, headless, `oaw models`,
+    /// `oaw inspect`, the config reloader, the credential helpers) goes through.
+    ///
+    /// Precedence, highest first:
+    ///
+    /// 1. `[model.<id>].base_url` — applied per model, later, in [`resolve_model_list`]
+    /// 2. `[endpoints] models_base_url` — the existing fine-grained control; also covers
+    ///    `OAW_MODELS_BASE_URL`, since [`EndpointsConfig::default`] seeds the field from env
+    /// 3. `[gateway] base_url` — this fallback
+    /// 4. the compiled-in default — untouched
+    ///
+    /// `local` mode returns before touching anything, so an install that never wrote `[cli]`
+    /// or `[gateway]` resolves byte-for-byte what it resolved before.
+    fn apply_gateway_base_url_fallback(&mut self, raw_config: &toml::Value) {
+        xai_grok_config::gateway_mode::apply_inference_base_url_fallback(
+            &mut self.endpoints,
+            raw_config,
+        );
+    }
+    /// Let `[gateway] api_key` reach inference.
+    ///
+    /// Sibling of [`Config::apply_gateway_base_url_fallback`], applied at the same point and for
+    /// the same reason: `[cli] mode` is the coarse switch, and a mode that names a base URL also
+    /// names the secret that base URL authenticates with. Both land on [`Config`] here because
+    /// this is the one place where the merged document becomes a `Config`, which every assembly
+    /// path (TUI, headless, `oaw models`, `oaw inspect`, the config reloader, the credential
+    /// helpers) goes through.
+    ///
+    /// `local` mode leaves the field `None`. That is the whole of the "a `local` install behaves
+    /// exactly as it did before" guarantee: nothing downstream ever sees a key it did not see
+    /// before.
+    fn apply_gateway_api_key(&mut self, raw_config: &toml::Value) {
+        self.gateway_api_key = xai_grok_config::gateway_mode::resolve_inference_api_key(raw_config);
+    }
     pub fn new_from_toml_cfg(raw_config: &toml::Value) -> Result<Self, String> {
         let raw_config = &xai_grok_login::expand_auth_alias(raw_config);
         let super::config_model_override_parse::ParsedModelOverrides {
@@ -1489,6 +1552,11 @@ impl Config {
         config.config_warnings = config_warnings;
         config.auth_providers = auth_providers;
         config.model_providers = model_providers;
+        // `[gateway] base_url` is the coarse inference switch; it can only be applied once the
+        // merged document is a `Config`, so it happens here rather than in the endpoint resolver.
+        config.apply_gateway_base_url_fallback(raw_config);
+        // Same switch, one layer over: the mode that names the host also names its credential.
+        config.apply_gateway_api_key(raw_config);
         for spec in FEATURES {
             let Some(&value) = config.features.entries.flags.get(spec.key) else {
                 continue;
@@ -4451,10 +4519,28 @@ pub(crate) fn first_own_credential(
         .map(str::to_owned)
         .or_else(|| env_key.and_then(EnvKeys::resolve_value))
 }
-/// Priority: model api_key/env_key > cached auth-provider token > session token > XAI_API_KEY.
+/// Priority: model api_key/env_key > cached auth-provider token > `[gateway] api_key` >
+/// session token > XAI_API_KEY.
+///
+/// `gateway_key` is [`Config::gateway_api_key`] — the secret for the endpoint a `gateway` /
+/// `byok` mode named. It is `None` in `local` mode and on every install with no `[cli]` /
+/// `[gateway]` tables, so those resolve exactly what they resolved before this parameter existed.
+///
+/// It sits **below** the model's own credentials because those are the user's explicit per-model
+/// choice, and this one is a mode-wide default that must never override them. It sits **above**
+/// the session token and `XAI_API_KEY` because a user who named a gateway meant that host to
+/// authenticate with that secret: `may_receive_session` is already first-party-only, so the
+/// session step is inert on a custom `base_url`, and a stray `XAI_API_KEY` must not beat a
+/// gateway the user named explicitly.
+///
+/// Deliberately **not** folded into `ModelEntry::api_key` / `has_own_credentials()`: a gateway
+/// token is not a BYOK model key. Claiming it were would flip `ModelByok` to `Byok` (which stops
+/// session-token refresh) and make `oaw gateway status` name a per-model credential the user
+/// never configured.
 pub(crate) fn resolve_credentials(
     model: &ModelEntry,
     session_key: Option<&str>,
+    gateway_key: Option<&str>,
 ) -> ResolvedCredentials {
     let info = model.info();
     let (api_key, base_url, auth_type) = if let Some(key) = model.own_credential() {
@@ -4467,6 +4553,16 @@ pub(crate) fn resolve_credentials(
         debug_assert!(model.effective_auth_provider().is_some());
         (
             provider.cached_token(),
+            info.base_url.clone(),
+            xai_chat_state::AuthType::ApiKey,
+        )
+    } else if let Some(key) = gateway_key.filter(|key| !key.trim().is_empty()) {
+        // `info.base_url`, not `api_base_url`: the key belongs to the host `[gateway] base_url`
+        // named. `api_base_url` is a per-model "send API-key traffic somewhere else" knob, and
+        // posting a gateway shared secret to a host the user pointed at separately would be a
+        // leak, not a convenience.
+        (
+            Some(key.to_owned()),
             info.base_url.clone(),
             xai_chat_state::AuthType::ApiKey,
         )
@@ -4547,8 +4643,9 @@ fn resolve_credentials_enforced(
     entry: &ModelEntry,
     session_key: Option<&str>,
     disable_api_key_auth: bool,
+    gateway_key: Option<&str>,
 ) -> ResolvedCredentials {
-    let mut credentials = resolve_credentials(entry, session_key);
+    let mut credentials = resolve_credentials(entry, session_key, gateway_key);
     enforce_disable_api_key_auth(&mut credentials, disable_api_key_auth, session_key);
     credentials
 }
@@ -4568,7 +4665,8 @@ pub(crate) fn try_resolve_model_credentials(
         .ok()?;
     let models = resolve_model_list(&cfg, None);
     let entry = find_model_by_id(&models, model_id)?;
-    let mut credentials = resolve_credentials(entry, session_key);
+    let mut credentials =
+        resolve_credentials(entry, session_key, cfg.gateway_api_key.as_deref());
     enforce_disable_api_key_auth(
         &mut credentials,
         cfg.grok_com_config.api_key_auth_disabled(),
@@ -4650,13 +4748,14 @@ pub(crate) fn resolve_aux_model_sampling_config(
     models: &IndexMap<String, ModelEntry>,
     endpoints: &EndpointsConfig,
     session_key: Option<&str>,
+    gateway_key: Option<&str>,
     disable_api_key_auth: bool,
     alpha_test_key: Option<String>,
     client_version: Option<String>,
 ) -> Option<SamplerConfig> {
     let catalog_entry = find_model_by_id(models, model_id).cloned();
     if let Some(entry) = &catalog_entry {
-        let credentials = resolve_credentials_enforced(entry, session_key, disable_api_key_auth);
+        let credentials = resolve_credentials_enforced(entry, session_key, disable_api_key_auth, gateway_key);
         let sampler = sampling_config_for_model(
             entry,
             credentials,
@@ -4733,7 +4832,7 @@ pub(crate) fn resolve_aux_model_sampling_config(
             auth_provider: None,
             api_base_url: None,
         };
-        let credentials = resolve_credentials_enforced(&entry, session_key, disable_api_key_auth);
+        let credentials = resolve_credentials_enforced(&entry, session_key, disable_api_key_auth, gateway_key);
         let sampler = sampling_config_for_model(
             &entry,
             credentials,
@@ -4913,6 +5012,7 @@ pub(crate) fn inject_url_derived_headers(
 fn resolve_hidden_default_web_search_sampling_config(
     model_id: &str,
     session_key: Option<&str>,
+    gateway_key: Option<&str>,
     disable_api_key_auth: bool,
     alpha_test_key: Option<String>,
     client_version: Option<String>,
@@ -4968,7 +5068,7 @@ fn resolve_hidden_default_web_search_sampling_config(
         auth_provider: None,
         api_base_url: None,
     };
-    let credentials = resolve_credentials_enforced(&entry, session_key, disable_api_key_auth);
+    let credentials = resolve_credentials_enforced(&entry, session_key, disable_api_key_auth, gateway_key);
     sampling_config_for_model(
         &entry,
         credentials,
@@ -4982,13 +5082,14 @@ pub(crate) fn resolve_web_search_sampling_config(
     model_id: &str,
     models: &IndexMap<String, ModelEntry>,
     session_key: Option<&str>,
+    gateway_key: Option<&str>,
     disable_api_key_auth: bool,
     alpha_test_key: Option<String>,
     client_version: Option<String>,
     endpoints: &EndpointsConfig,
 ) -> Option<SamplerConfig> {
     let resolved = if let Some(entry) = find_model_by_id(models, model_id).cloned() {
-        let credentials = resolve_credentials_enforced(&entry, session_key, disable_api_key_auth);
+        let credentials = resolve_credentials_enforced(&entry, session_key, disable_api_key_auth, gateway_key);
         if credentials.api_key.is_none() && entry.effective_auth_provider().is_some() {
             tracing::warn!(
                 web_search_model = %model_id,
@@ -5008,6 +5109,7 @@ pub(crate) fn resolve_web_search_sampling_config(
         Some(resolve_hidden_default_web_search_sampling_config(
             model_id,
             session_key,
+            gateway_key,
             disable_api_key_auth,
             alpha_test_key,
             client_version,

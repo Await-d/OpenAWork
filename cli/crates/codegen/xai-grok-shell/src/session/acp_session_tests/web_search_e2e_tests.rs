@@ -62,7 +62,7 @@ async fn web_search_uses_model_override_from_config_end_to_end() {
     let entry = models.get(web_search_model.as_str()).unwrap();
     let resolved = crate::agent::config::sampling_config_for_model(
         entry,
-        crate::agent::config::resolve_credentials(entry, None),
+        crate::agent::config::resolve_credentials(entry, None, None),
         None,
         None,
         None,

@@ -16,24 +16,25 @@
 #   OAW_SKIP_VERIFY       Set to 1 to install even when no checksum can be found.
 #                         A *mismatching* checksum always aborts.
 #
-# Artifact naming (invented here, no release workflow exists yet — align CI to this)
+# Artifact naming (emitted by .github/workflows/release-cli.yml)
 #   <base>/v<version>/oaw-<version>-<os>-<arch>
 #   <base>/v<version>/oaw-<version>-<os>-<arch>.sha256   (optional sidecar)
 #     <os>   ∈ linux | macos
 #     <arch> ∈ x86_64 | aarch64
 #   The `.sha256` file is either a bare hex digest or `sha256sum`-style
 #   "<hex>  <filename>"; only the first field is read.
-#   This mirrors the naming the vendored upstream updater already uses
-#   (`grok-<version>-<os>-<arch>`, tag `v<version>`), so a future CI job can emit
-#   both names from one build step.
+#   The built-in updater (`oaw update`) resolves the same layout through the
+#   GitHub Releases API, so the two install paths can never drift apart.
 #
 # Notes
 #   - POSIX sh, `set -eu`, never escalates privileges. If the target directory is
 #     not writable, this script tells you what to do and exits non-zero.
 #   - Re-running is safe: the new binary is staged next to the target and renamed
 #     over it, so an interrupted run never leaves a truncated `oaw`.
-#   - The CLI also ships a built-in updater (`oaw update`) that manages
-#     ~/.oaw/bin/oaw. That is a *separate* location; see the warning below.
+#   - The CLI also ships a built-in updater (`oaw update`). It writes the new binary
+#     over the one it is running from, so it upgrades this script's ~/.local/bin/oaw
+#     in place (falling back to ~/.oaw/bin/oaw when that directory is not writable).
+#     Both paths download from the same GitHub Releases, so they are interchangeable.
 
 set -eu
 
@@ -350,8 +351,9 @@ fi
 MANAGED_HOME="${OAW_HOME:-${HOME:-}/.oaw}"
 MANAGED_BIN="$MANAGED_HOME/bin/$BINARY_NAME"
 if [ -f "$MANAGED_BIN" ] && [ "$MANAGED_BIN" != "$TARGET" ]; then
-    warn "a second copy exists at $MANAGED_BIN (managed by \`oaw update\`)"
-    warn "whichever directory comes first on PATH wins; remove one to avoid confusion"
+    warn "a second copy exists at $MANAGED_BIN (the managed fallback used by \`oaw update\`)"
+    warn "\`oaw update\` now rewrites the binary it is running from, so this one is stale"
+    warn "remove it to avoid confusion about which copy you are running"
 fi
 
 printf '\nDone. Verify with:\n  %s --version\n' "$TARGET"

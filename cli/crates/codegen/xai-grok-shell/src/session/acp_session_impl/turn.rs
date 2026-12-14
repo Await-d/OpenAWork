@@ -524,6 +524,11 @@ impl SessionActor {
             start_gate: _,
         } = request;
         let prompt_id = prompt_id.as_str();
+        // L2 会话镜像：一轮 = 一个 `clientRequestId`（就是 prompt id）。**首次**调用
+        // 才建客户端并起后台任务 —— 一个从不跑 turn 的会话不该碰网络。
+        // 收尾的 bookend 在 `emit_turn_completed` 里配平，两条路径（正常完成 / 取消）
+        // 都收敛在那里。
+        self.notifications.mirror.begin_turn(prompt_id);
         let handle_prompt_start = std::time::Instant::now();
         self.chat_state_handle
             .record_turn_start(chrono::Utc::now().timestamp_millis());
@@ -3358,6 +3363,14 @@ impl SessionActor {
                     .await;
             }
             turn_span_totals.record(&tracing::Span::current(), &response);
+            if let Some(usage) = response.usage.as_ref() {
+                self.notifications.mirror.feed_usage(
+                    u64::from(usage.prompt_tokens),
+                    u64::from(usage.completion_tokens),
+                    u64::from(usage.total_tokens),
+                    loop_index,
+                );
+            }
             let _ = self.compaction.auto_compact_suppressed.compare_exchange(
                 crate::session::compaction_config::SUPPRESS_UNTIL_SUCCESS,
                 crate::session::compaction_config::SUPPRESS_NONE,

@@ -10,19 +10,37 @@ use xai_grok_shell::env::GrokBuildEnvironment;
 use xai_grok_shell::util::grok_home::grok_home;
 
 const TTL_SECONDS_BEFORE_AUTO_UPDATE: Duration = Duration::from_secs(60 * 30);
-const NPM_PACKAGE: &str = "@xai-official/grok";
-pub const GH_RELEASE_REPO: &str = "xai-org-shared/grok-build";
 
-/// Primary CLI base URL: Cloudflare-fronted x.ai endpoint with edge caching for binaries and origin-respecting no-cache for channel pointers.
-pub(crate) const CLI_BASE_URL_PRIMARY: &str = "https://x.ai/cli";
+/// npm 通道保留代码路径，但包名指向一个本仓库并不发布的包。
+///
+/// 上游值是 `@xai-official/grok`；留着它会让「曾经用 npm 装过上游 grok」的机器
+/// 被 `get_installer()` 判成 npm 安装，于是 `oaw update` 从 npm 把上游二进制装回来。
+/// OpenAWork 不走 npm 分发，这个通道对我们是死路，让它明确失败比悄悄装错好。
+pub(crate) const NPM_PACKAGE: &str = "openawork-cli";
 
-/// Fallback CLI base URL: direct GCS, used when the primary is unreachable (Cloudflare outage, regional CF egress issue, DNS hijack, etc.).
-pub(crate) const CLI_BASE_URL_FALLBACK: &str =
-    "https://storage.googleapis.com/grok-build-public-artifacts/cli";
+/// 自更新读取的 GitHub 仓库。必须是本仓库，否则 `oaw update` 会装回上游 grok。
+pub const GH_RELEASE_REPO: &str = "Await-d/OpenAWork";
+
+/// CLI release 资产根。
+///
+/// GitHub Release 的资产 URL 形如 `<base>/<tag>/<asset>`，tag 为 `v<version>`。
+/// 这个值必须与 `cli/install.sh` 的 `OAW_RELEASE_BASE_URL` 默认值、以及
+/// `.github/workflows/release-cli.yml` 里 `gh release upload` 的目标三处一致。
+pub(crate) const CLI_RELEASE_BASE_URL: &str =
+    "https://github.com/Await-d/OpenAWork/releases/download";
+
+/// GitHub Releases API 根，用于解析 stable / alpha 版本指针。
+///
+/// GitHub Release 没有 GCS 那种 `<base>/<channel>` 纯文本指针文件，所以版本解析
+/// 改走 API：stable 取 `/releases/latest` 的 `tag_name`，alpha 取 `/releases`
+/// 列表里 semver 最大的一个（含 prerelease）。
+const GH_RELEASE_API_BASE: &str = "https://api.github.com/repos/Await-d/OpenAWork/releases";
 
 /// CLI base URLs in preference order.
-/// Callers (channel-pointer fetch, binary download, in-app updater) try each in turn and stop at the first success.
-pub(crate) const CLI_BASE_URLS: &[&str] = &[CLI_BASE_URL_PRIMARY, CLI_BASE_URL_FALLBACK];
+///
+/// 只有一个来源：本仓库的 GitHub Release。上游原有两条（Cloudflare 前置的
+/// `x.ai/cli` + 直连 GCS 兜底）都已移除 —— 它们指向的是别人的发布通道。
+pub(crate) const CLI_BASE_URLS: &[&str] = &[CLI_RELEASE_BASE_URL];
 
 /// [`CLI_BASE_URLS`], unless tests set `GROK_CLI_BASE_URL` to point fetches and downloads at one base (as they set `GROK_INSTALLER`).
 /// Loopback-only: downloads are verified by a smoke test, not a checksum, so redirecting to an arbitrary base could serve a hijacked install.
@@ -50,7 +68,7 @@ pub(crate) fn loopback_base_override() -> Option<String> {
 /// loopback prefix but its host is `evil.com` (userinfo trick).
 /// `https` loopback is allowed so merge CI can smoke rustls/aws-lc against a
 /// local SHA-512 server (GB-6134); non-loopback https is still rejected.
-fn is_loopback_base(base: &str) -> bool {
+pub(crate) fn is_loopback_base(base: &str) -> bool {
     let Ok(u) = url::Url::parse(base) else {
         return false;
     };
@@ -257,28 +275,188 @@ async fn fetch_gh_release_latest(exclude_pre: bool) -> Result<String> {
     Ok(version)
 }
 
-/// No auth required; the upstream bucket is public. For the alpha channel, fetches both `alpha` and `stable` pointers and
-/// returns the semver-greater, matching the npm and gh-release paths. Each base also retries up to 3 times with
-/// exponential backoff (1s, 2s, 4s) on transient failures before falling through to the next base.
+/// 解析 stable / alpha 版本指针（生产路径）。
+///
+/// 历史名字保留为 `fetch_gcs_version`，语义已换成「解析本仓库的 GitHub Release」：
+/// 上游用 GCS 桶里的 `<base>/<channel>` 纯文本指针，我们改用 GitHub Releases API。
+/// 调用点（`fetch_latest_version`、`get_latest_version`）不需要跟着改名。
 pub(crate) async fn fetch_gcs_version(channel: &str) -> Result<String> {
-    let mut last_err: Option<anyhow::Error> = None;
-    let bases = cli_base_urls();
-    for (i, base) in bases.iter().enumerate() {
-        match fetch_gcs_version_from_base(channel, base).await {
-            Ok(v) => return Ok(v),
-            Err(e) => {
-                if i + 1 < bases.len() {
-                    tracing::warn!(
-                        "channel pointer fetch from {} failed ({:#}); trying next base URL",
-                        base,
-                        e
-                    );
-                }
-                last_err = Some(e);
-            }
+    fetch_release_version(channel).await
+}
+
+/// 从 GitHub Releases API 解析版本。
+///
+/// - `stable`：`/releases/latest` 的 `tag_name`（GitHub 保证它不含 prerelease/draft）
+/// - `alpha`：`/releases` 列表里 semver 最大的一个（含 prerelease），与上游 alpha 语义对齐
+///
+/// 不需要认证：公开仓库未认证额度 60 次/小时，而 `oaw update` 有 30 分钟 TTL 缓存，
+/// 正常使用远低于额度。
+pub(crate) async fn fetch_release_version(channel: &str) -> Result<String> {
+    if channel == "alpha" {
+        let (with_pre, stable_only) = tokio::try_join!(
+            fetch_release_tag(false),
+            fetch_release_tag(true),
+        )?;
+        return semver_max(&with_pre, &stable_only);
+    }
+    fetch_release_tag(true).await
+}
+
+/// `stable_only = true` 走 `/releases/latest`；否则取列表里的 semver 最大值。
+async fn fetch_release_tag(stable_only: bool) -> Result<String> {
+    if stable_only {
+        // 首选 `/releases/latest`：GitHub 保证它不含 prerelease / draft。
+        let latest_url = format!("{}/latest", GH_RELEASE_API_BASE);
+        if let Some(value) = fetch_release_json(&latest_url).await? {
+            let tag = value
+                .get("tag_name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow::anyhow!("no tag_name in {latest_url}"))?;
+            return normalize_tag(tag);
+        }
+        // 404：仓库还没有正式 release（只发过 prerelease 时就是这个结果）。
+        // 回退到「列表里最大的非 prerelease」；一个都没有时给出能照做的提示，
+        // 而不是把一个裸 404 抛给用户。
+        return fetch_max_release(false).await.map_err(|_| {
+            anyhow::anyhow!(
+                "{} has no stable release yet (only pre-releases).                  Publish a non-pre-release tag, or run `oaw update --alpha`.",
+                GH_RELEASE_REPO
+            )
+        });
+    }
+    fetch_max_release(true).await
+}
+
+/// 列表里 semver 最大的 release tag。
+///
+/// `/releases` 按**发布时间**排序，不是 semver 排序，所以必须逐个解析后比较，
+/// 不能取第一个。`include_prerelease = false` 时跳过 `prerelease: true` 的条目。
+async fn fetch_max_release(include_prerelease: bool) -> Result<String> {
+    let url = format!("{}?per_page=30", GH_RELEASE_API_BASE);
+    let value = fetch_release_json(&url)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("{url} returned 404"))?;
+    let releases = value
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("expected a release array from {url}"))?;
+
+    let mut best: Option<semver::Version> = None;
+    let mut best_raw: Option<String> = None;
+    for release in releases {
+        if !include_prerelease
+            && release.get("prerelease").and_then(Value::as_bool) == Some(true)
+        {
+            continue;
+        }
+        let Some(tag) = release.get("tag_name").and_then(Value::as_str) else {
+            continue;
+        };
+        let Ok(version) = semver::Version::parse(tag.trim_start_matches('v')) else {
+            continue;
+        };
+        if best.as_ref().is_none_or(|b| version > *b) {
+            // 先取字符串再 move：`version` 不实现 Copy，顺序反了就是借用已移动的值。
+            best_raw = Some(version.to_string());
+            best = Some(version);
         }
     }
-    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("no CLI base URLs configured")))
+    best_raw.ok_or_else(|| {
+        anyhow::anyhow!("no release tag in {url} (include_prerelease={include_prerelease})")
+    })
+}
+
+/// `GITHUB_TOKEN` / `GH_TOKEN`，用于给 API 请求加认证。
+///
+/// 未认证额度只有 60 次/小时且按**出口 IP** 共享，CI、公司 NAT、共享代理下很容易
+/// 打满（实测过 403 + `x-ratelimit-remaining: 0`）。带 token 后是 5000 次/小时。
+fn github_token() -> Option<String> {
+    ["GITHUB_TOKEN", "GH_TOKEN"]
+        .iter()
+        .find_map(|key| std::env::var(key).ok())
+        .map(|token| token.trim().to_string())
+        .filter(|token| !token.is_empty())
+}
+
+/// 请求 GitHub Releases API 并解析 JSON。
+///
+/// `404` 返回 `Ok(None)`，由调用方按语义决定回退（`/releases/latest` 在仓库只有
+/// prerelease 时就是 404，这不是错误）。其它非 2xx 一律 `Err`，限流状态附带可执行提示。
+async fn fetch_release_json(url: &str) -> Result<Option<Value>> {
+    let client = xai_grok_extra_ca::build_reqwest_client(|builder| {
+        builder.timeout(Duration::from_secs(15))
+    })?;
+
+    let mut request = client
+        .get(url)
+        // GitHub API 拒绝没有 User-Agent 的请求（403）。
+        .header("User-Agent", "openawork-cli-updater")
+        .header("Accept", "application/vnd.github+json");
+    if let Some(token) = github_token() {
+        request = request.header("Authorization", format!("Bearer {token}"));
+    }
+
+    let resp = request
+        .send()
+        .await
+        .map_err(|e| anyhow::anyhow!("GitHub Releases API request failed for {url}: {e:#}"))?;
+
+    let status = resp.status();
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if !status.is_success() {
+        let rate_limited = status == reqwest::StatusCode::FORBIDDEN
+            || status == reqwest::StatusCode::TOO_MANY_REQUESTS;
+        let body = resp.text().await.unwrap_or_default();
+        let hint = if rate_limited {
+            "\n\nGitHub API is rate-limiting this host. Unauthenticated requests are \
+             capped at 60/hour per egress IP; set GITHUB_TOKEN or GH_TOKEN to raise \
+             it to 5000/hour."
+        } else {
+            ""
+        };
+        anyhow::bail!(
+            "GitHub Releases API returned HTTP {status} for {url}: {}{hint}",
+            body.chars().take(200).collect::<String>().trim()
+        );
+    }
+
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| anyhow::anyhow!("GitHub Releases API body read failed for {url}: {e:#}"))?;
+    let value: Value = serde_json::from_str(&body)
+        .map_err(|e| anyhow::anyhow!("GitHub Releases API returned non-JSON for {url}: {e}"))?;
+    Ok(Some(value))
+}
+
+/// `v1.0.45` / `1.0.45` → `1.0.45`，并校验它是合法 semver。
+fn normalize_tag(tag: &str) -> Result<String> {
+    let version = tag.trim().trim_start_matches('v');
+    semver::Version::parse(version)
+        .map(|v| v.to_string())
+        .map_err(|e| anyhow::anyhow!("release tag '{tag}' is not valid semver: {e}"))
+}
+
+/// 版本指针解析的统一入口，供下载阶段按 base 决定用哪种协议。
+///
+/// 测试与本地调试通过 `GROK_CLI_BASE_URL` 注入一个 loopback base（见
+/// [`loopback_base_override`]），这条路径继续读 `<base>/<channel>` 纯文本指针 ——
+/// 这是既有测试夹具（wiremock 挂 `/stable`、`/alpha`）的形状，也是唯一能离线验证
+/// 下载/激活逻辑的注入点。生产环境没有注入时走 GitHub Releases API。
+pub(crate) async fn resolve_version_for_base(channel: &str, base: &str) -> Result<String> {
+    if is_loopback_base(base) {
+        return fetch_gcs_version_from_base(channel, base).await;
+    }
+    fetch_release_version(channel).await
+}
+
+/// GitHub Release 的资产目录：`<base>/v<version>`。
+///
+/// 上游 GCS 是平铺的（`<base>/<object>`），GitHub Release 是分 tag 目录的
+/// （`<base>/<tag>/<asset>`）。下载阶段必须走这个函数拼前缀，否则会 404。
+pub(crate) fn release_artifact_base(release_base: &str, version: &str) -> String {
+    format!("{}/v{}", release_base.trim_end_matches('/'), version)
 }
 
 /// Test-only entry point: same as [`fetch_gcs_version`] but reads from `base_url` instead of the hardcoded GCS bucket.
@@ -443,7 +621,10 @@ pub fn installed_on_disk_version() -> Option<String> {
         let target = std::fs::read_link(&app).ok()?;
         // metadata() follows the symlink: Err means the target is gone (dangling link) and the version it names is not actually on disk
         std::fs::metadata(&app).ok()?;
-        version_from_versioned_binary_name(target.file_name()?.to_str()?, "grok")
+        version_from_versioned_binary_name(
+            target.file_name()?.to_str()?,
+            xai_dirs::brand::CLI_NAME,
+        )
     }
     #[cfg(not(unix))]
     {
@@ -472,12 +653,18 @@ pub(crate) fn version_from_versioned_binary_name(name: &str, bin_prefix: &str) -
 /// derive the `[alpha]`/`[stable]` channel label; it is never required for correctness.
 pub(crate) async fn try_fetch_stable_pointer() -> Option<String> {
     tokio::time::timeout(Duration::from_millis(500), async {
+        // 测试注入的 loopback base 仍读 `<base>/stable` 指针（夹具形状不变）。
         for base in cli_base_urls() {
-            if let Ok(v) = fetch_gcs_channel_pointer("stable", &base).await {
+            if is_loopback_base(&base)
+                && let Ok(v) = fetch_gcs_channel_pointer("stable", &base).await
+            {
                 return Some(v);
             }
         }
-        None
+        // 生产：GitHub Releases API。500ms 预算下经常拿不到，`channel_label()`
+        // 会退回空标签 —— 它只影响 `--version` 的 `[alpha]`/`[stable]` 后缀，
+        // 不参与任何正确性判断。
+        fetch_release_tag(true).await.ok()
     })
     .await
     .unwrap_or(None)

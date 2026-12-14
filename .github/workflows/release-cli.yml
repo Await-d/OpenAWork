@@ -309,6 +309,11 @@ jobs:
       #   cli/install.ps1 期望  …/<同名>.exe
       # 外加同名 `.sha256` sidecar（安装器只读第一字段，两种写法都认）。
       # `matrix.label` 恰好就是安装器要的 `<os>-<arch>`，直接复用，别再维护一张映射表。
+      #
+      # **内建更新器（`oaw update`）读的就是这条线**：xai-grok-update 里
+      # `CLI_RELEASE_BASE_URL` + `release_artifact_base()` 拼出的 URL 与这里逐字对齐，
+      # 资产前缀 `oaw-` 由 `auto_update.rs` 的 `format!("oaw-{}-{}", version, platform)`
+      # 决定。改这里的命名必须同步改那边，否则 `oaw update` 会 404。
       - name: Package installer artifacts (unix)
         if: runner.os != 'Windows'
         shell: bash

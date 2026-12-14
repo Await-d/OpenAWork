@@ -22,15 +22,15 @@
     .\install.ps1 -Version v1.0.45
 
 .NOTES
-    Artifact naming (invented here, no release workflow exists yet — align CI to this):
+    Artifact naming (emitted by .github/workflows/release-cli.yml):
         <base>/v<version>/oaw-<version>-<os>-<arch>.exe
         <base>/v<version>/oaw-<version>-<os>-<arch>.exe.sha256   (optional sidecar)
           <os>   in  linux | macos | windows
           <arch> in  x86_64 | aarch64
     The `.sha256` file is either a bare hex digest or `sha256sum`-style
     "<hex>  <filename>"; only the first field is read.
-    This mirrors the naming the vendored upstream updater already uses
-    (`grok-<version>-<os>-<arch>`, tag `v<version>`).
+    The built-in updater (`oaw update`) resolves the same layout through the
+    GitHub Releases API, so the two install paths can never drift apart.
 
     Environment:
         OAW_INSTALL_DIR       Install directory. Default: $HOME\.local\bin, then $HOME\bin.
@@ -40,8 +40,10 @@
         OAW_SKIP_VERIFY=1     Install without a checksum when none is published.
                               A *mismatching* checksum always aborts.
 
-    The CLI also ships a built-in updater (`oaw update`) that manages
-    $HOME\.oaw\bin\oaw.exe. That is a separate location; see the warning at the end.
+    The CLI also ships a built-in updater (`oaw update`). It writes the new binary
+    over the one it is running from, so it upgrades this script's install in place
+    (falling back to $HOME\.oaw\bin\oaw.exe when that directory is not writable).
+    Both paths download from the same GitHub Releases, so they are interchangeable.
 #>
 
 #Requires -Version 5.1
@@ -360,13 +362,16 @@ if (-not $onPath) {
 }
 
 # --- shadowing check ------------------------------------------------------------
-# `oaw update` (the built-in updater) owns $HOME\.oaw\bin\oaw.exe.
+# `oaw update` (the built-in updater) rewrites the binary it is running from, and
+# only falls back to $HOME\.oaw\bin\oaw.exe when that directory is not writable.
+# A leftover copy there is stale.
 
 $ManagedHome = if ($env:OAW_HOME) { $env:OAW_HOME } else { Join-Path $HOME '.oaw' }
 $ManagedBin  = Join-Path $ManagedHome "bin\$BinaryName.exe"
 if ((Test-Path -LiteralPath $ManagedBin) -and ($ManagedBin -ne $Target)) {
-    Write-Warn "a second copy exists at $ManagedBin (managed by ``oaw update``)"
-    Write-Warn 'whichever directory comes first on PATH wins; remove one to avoid confusion'
+    Write-Warn "a second copy exists at $ManagedBin (the managed fallback used by ``oaw update``)"
+    Write-Warn '``oaw update`` now rewrites the binary it is running from, so this one is stale'
+    Write-Warn 'remove it to avoid confusion about which copy you are running'
 }
 
 Write-Host ''

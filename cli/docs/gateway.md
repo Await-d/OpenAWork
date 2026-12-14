@@ -3,17 +3,248 @@
 By default `oaw` talks to the vendor's hosted cli-chat-proxy. Everything in this document is
 about replacing that with a gateway you control.
 
-There are exactly **three** independent decisions, and mixing them up is where most of the
+There are exactly **four** independent decisions, and mixing them up is where most of the
 debugging time goes:
 
 | Decision | Config knob | Values |
 |---|---|---|
+| Which backend am I on at all? | `[cli] mode` | `gateway` \| `byok` \| `local` |
 | Where do requests go? | `[endpoints] models_base_url` / `cli_chat_proxy_base_url` / `models_list_url` | any base URL |
 | Which wire protocol does this model speak? | `[model.<id>] api_backend` | `chat_completions` \| `responses` \| `messages` |
 | Which auth header does this model need? | `[model.<id>] auth_scheme` | `bearer` \| `x_api_key` |
 
-`api_backend` and `auth_scheme` are **independent**. See
-[§3](#3-api_backend-and-auth_scheme-are-independent).
+The first row decides whether the other three even apply — see
+[Which backend](#which-backend-cli-mode). `api_backend` and `auth_scheme` are **independent**;
+see [§3](#3-api_backend-and-auth_scheme-are-independent).
+
+---
+
+## Which backend: `[cli] mode`
+
+The first row of that table is the one that decides whether the rest even apply. `[cli] mode`
+is the top-level switch; it says which backend you are on, and therefore where the
+`[endpoints]` and `[model.*]` values are read from.
+
+| `mode` | Inference goes to | Needs |
+|---|---|---|
+| `gateway` | your team gateway's `/v1/*` | `[gateway] base_url` + a credential |
+| `byok` | a third party you name | `[gateway] base_url` + a credential |
+| `local` | the compiled-in upstream (default) | nothing |
+
+`local` is the default and changes nothing for existing installs.
+
+### Choosing it
+
+Two entry points, both writing the same key.
+
+**First run.** On an install that has never expressed a preference, the welcome screen shows a
+three-row card where the menu normally sits:
+
+```
+╭──────────────────────────────────────────────────────────╮
+│ 首次使用 · 选择连接方式                                   │
+│ 稍后可改 ~/.oaw/config.toml                              │
+│ ▸ 团队网关   推理与会话走网关                              │
+│   自己的 API Key  直连第三方，不经网关                    │
+│   本地模式   保持当前行为                                  │
+│ ↑↓ 切换　Enter 确认　Esc 稍后                             │
+╰──────────────────────────────────────────────────────────╯
+```
+
+`↑`/`↓` to move, `Enter` to confirm, `Esc` to skip. Skipping records `local` — an unset mode
+is exactly what brings the card back, so "later" has to be written down somewhere. Any other
+keypress falls through to the prompt, so the card never blocks you from just typing.
+
+The card is suppressed when `[model.*]` or `[endpoints] models_base_url` is already set: those
+mean you already made a deliberate choice, and asking again would be noise. It also never
+appears on non-first-run launches once any mode is recorded.
+
+**The config file.** Set it by hand and the card never appears:
+
+```toml
+[cli]
+mode = "gateway"
+```
+
+### Precedence
+
+Environment wins over the file, matching `[endpoints]`. Both prefixes are accepted
+(`OAW_` is canonical, `GROK_` is the legacy fallback):
+
+| Knob | Env |
+|---|---|
+| `[cli] mode` | `OAW_CLI_MODE` / `GROK_CLI_MODE` |
+| `[gateway] base_url` | `OAW_GATEWAY_BASE_URL` / `GROK_GATEWAY_BASE_URL` |
+| `[gateway] api_key` | `OAW_GATEWAY_API_KEY` / `GROK_GATEWAY_API_KEY` |
+| `[gateway] mirror_sessions` | — (config only) |
+
+### Fail-closed parsing
+
+A misspelled mode is an **error**, never a silent fallback to `local`. Falling back would send
+your traffic to the upstream default while you believe you configured a gateway — a failure
+that stays invisible until someone audits the egress. The same rule applies to `gateway` and
+`byok` with no `base_url`.
+
+Resolve what actually took effect with `oaw gateway status` — see [§7](#7-diagnostics), which
+prints the mode, its source, and the base URL's source on one screen.
+
+### Where `base_url` points, and where it does not
+
+Write `base_url` **up to and including `/v1`** — `https://gateway.internal/v1`. Two consumers
+depend on that:
+
+| Consumer | URL |
+|---|---|
+| Inference | `{base_url}/chat/completions` (or `/responses`, `/messages`) |
+| Model list (`oaw gateway models --probe`) | `{base_url}/models` |
+
+Session mirroring is the exception. The event ingress
+(`POST /sessions/:sessionId/external-events`) is registered on the **site root**, with no
+prefix, so the client strips a trailing `/v1` before building that URL:
+
+```
+base_url  = https://gateway.internal/v1
+events    = https://gateway.internal/sessions/<id>/external-events
+```
+
+The failure mode if this were wrong is worth spelling out, because nothing reports it: a
+`/v1/sessions/...` request returns 404, the client classifies 404 as `Fatal` (retrying a wrong
+path cannot help), and mirroring stops silently. Unit tests stay green because they never make
+a real request. That is why the stripping lives in `GatewaySettings::events_base_url()` with a
+test per URL shape, rather than being inlined at the call site.
+
+Only a **trailing** `/v1` is stripped: `https://host/api/v1` → `https://host/api`, and
+`https://host/v1/proxy` is left alone. A `base_url` that omits `/v1` is passed through
+unchanged — the client does not guess a missing version segment.
+
+### The credential has to match on both sides
+
+`[gateway] api_key` is not a model credential. It is the token the CLI presents to **your
+gateway**, sent as `Authorization: Bearer <api_key>`. The gateway compares it against its own
+`OPENAWORK_CLI_API_KEY` environment variable.
+
+Both sides must carry the **same string**:
+
+```toml
+# ~/.oaw/config.toml  (CLI side)
+[gateway]
+api_key = "the-shared-secret"
+```
+
+```bash
+# gateway environment
+OPENAWORK_CLI_API_KEY="the-shared-secret"
+```
+
+Two different failures, and they mean opposite things:
+
+| Gateway config | CLI sends | Result | Whose problem |
+|---|---|---|---|
+| `OPENAWORK_CLI_API_KEY` unset | anything | **503** `cli_key_absent` | deployment — the gateway is refusing all CLI traffic, not rejecting your key |
+| set, differs from CLI | wrong key | **401** `unauthorized` | configuration — the two sides disagree |
+
+The 503 is deliberate. The gateway listens on `0.0.0.0` by default, so an unset key must mean
+"closed", never "open" — otherwise every reachable deployment would accept event writes from
+anyone. That is also why the CLI classifies 503 as `Fatal` and does **not** retry: retrying a
+misconfiguration just spins.
+
+Session mirroring additionally needs an owner account. The gateway resolves it from
+`OPENAWORK_CLI_USER_EMAIL` when set, otherwise from the single account that has a provider
+configured; with several accounts and no email it answers 409 `cli_user_unresolved`. The mirror
+record must land under the same owner as the events, so a mismatch shows up as 403
+`session_owned_by_other_user` rather than a silently orphaned session.
+
+### `byok`: where the base URL and the credential go
+
+`[gateway] base_url` **does** route inference in `byok` mode — it becomes the fallback for
+`[endpoints] models_base_url`. Priority:
+
+```
+[model.<id>].base_url            (per-model, highest)
+  > [endpoints] models_base_url  (explicit)
+  > [gateway] base_url           (this fallback)
+  > built-in default
+```
+
+So a `byok` config with only `[gateway] base_url` set does send requests to that host.
+
+`[gateway] api_key` reaches inference the same way. It joins the credential chain here:
+
+```
+[model.<id>].api_key
+  > [model.<id>].env_key
+  > [model.<id>].auth_provider
+  > [gateway] api_key              ← the mode-wide credential
+  > session token                  ← first-party hosts only
+  > XAI_API_KEY
+  > none
+```
+
+The three tiers above `[gateway] api_key` are your explicit per-model choice and are never
+overridden by it. The two below lose to it: a user who named a gateway meant that host to
+authenticate with that secret, so a leftover login or a stray `XAI_API_KEY` does not win.
+
+So a complete `byok` config is the base URL plus one credential, and the credential can live on
+the mode instead of on every model:
+
+```toml
+[cli]
+mode = "byok"
+
+[gateway]
+base_url = "https://third-party.example/v1"
+api_key  = "sk-..."          # ← reaches inference for every model without its own key
+
+[model.my-model]
+model       = "some-model-id"
+api_backend = "chat_completions"
+```
+
+Putting the key on `[model.my-model]` instead works too, and wins if you set both — that is how
+you point two models at two different upstreams under one `[gateway] base_url`.
+
+`local` mode ignores `[gateway] api_key` entirely, exactly as it ignores `[gateway] base_url`: a
+leftover key on an install that never opted in changes nothing.
+
+Two things this deliberately does **not** do:
+
+- It does not make the model "BYOK" in the CLI's own bookkeeping. `has_own_credentials()` stays
+  `false`, so session-token refresh and the `ModelByok` gate behave exactly as they did before.
+  A gateway token is a mode-wide secret, not a per-model key.
+- It does not change `auth.status` in `oaw gateway status`. That line reports a *model*
+  credential (`byok (<model>)`), and a gateway user still has none — which is the truth, not a
+  missing feature.
+
+### What gets mirrored, and how to stop it
+
+`[gateway] mirror_sessions` defaults to **`true`** in `gateway` mode. A user who only set
+`mode = "gateway"` to route inference through the gateway is also, without asking, sending the
+session's event stream to it. That default is intentional — a gateway user almost always wants
+the Web/Desktop to see the session — but it should not be a surprise, so it is written down
+here and printed by `oaw gateway status`.
+
+What is mirrored:
+
+- The run's **event stream**: assistant text, thinking, tool calls and their results, plans,
+  permission prompts, and the run's terminal bookend.
+- **Not** your workspace. No files are uploaded, no diffs, no directory listings.
+
+Turn it off:
+
+```toml
+[gateway]
+mirror_sessions = false
+```
+
+Inference still goes through the gateway; only the event mirroring stops. In `byok` and `local`
+modes the value is forced to `false` regardless of what the file says — there is no gateway to
+mirror to, and silently honouring `true` would imply a target that does not exist.
+
+One consequence worth knowing: if the buffer that holds undelivered events overflows, that
+run's mirror is abandoned rather than renumbered. The gateway's dedupe key is
+`(sessionId, clientRequestId, seq)` and it does not backfill gaps, so renumbering would make
+the gateway accept old events as new ones — the timeline would shift wholesale instead of
+showing a gap. A dropped mirror is visible; a shifted one is not.
 
 ---
 
@@ -348,6 +579,32 @@ Two commands, both offline-safe for `status`:
 ### `oaw gateway status`
 
 Effective values plus the source of each. Already shown in [§1](#1-minimal-working-config).
+
+The `mode` block comes first, because it decides how everything below should be read:
+
+```console
+mode ([cli] / [gateway])
+  cli_mode               gateway   [config]
+  gateway_base_url       https://gw.example/v1   [config]
+  mirror_sessions        true   [default]
+  credential             configured
+  reachability           (not probed — 加 --probe 检测)
+```
+
+The source tag is one of `[default]` (nothing configured), `[config]` (from
+`~/.oaw/config.toml`), or `[env]` (from an `OAW_*` / `GROK_*` variable). It names the layer,
+not the file or the variable — set both and you get `[env]`, because environment wins.
+
+- `cli_mode` — `gateway` / `byok` / `local`. `[default]` here means the first-run card was never
+  answered **and** no `[cli] mode` was written — i.e. the next launch will show the card.
+- `gateway_base_url` — printed as `(unset — …)` when the mode requires one and none is set,
+  and as `(none — …)` when the mode does not need one. A missing required URL is an error at
+  resolve time, but `status` still prints everything else so you get a full picture.
+- `credential` — `configured` or `none`. The value and its source are **never** printed; this
+  output is routinely pasted into issues.
+- `reachability` — only with `--probe`; issues `GET {base_url}/models` with a 3-second budget
+  and prints either `ok  GET <url> → N models in Nms` or `FAILED  GET <url> → <reason>`.
+
 Also reports:
 
 - `auth.status` — `api_key`, `session`, `byok`, `deployment_key`, or `none`, with a detail
@@ -417,6 +674,32 @@ Two consequences worth internalising:
 - **`OAW_CONFIG` / `OAW_CONFIG_PATH` do not affect `[endpoints]`.** They are honoured
   elsewhere in the configuration, but this table is resolved without them. Do not rely on
   the overlay to repoint a gateway.
+
+### Where `[gateway] base_url` sits in that order
+
+In `gateway` and `byok` mode, `[gateway] base_url` is a **fallback for
+`[endpoints] models_base_url`**, not a fourth independent knob. When the process assembles its
+config, a mode that requires a base URL writes its `base_url` into `models_base_url` — but only
+if `models_base_url` is unset. So the full order, strongest first, is:
+
+```
+[model.<id>].base_url              per model, always wins
+  [endpoints] models_base_url      explicit, wins over [gateway]
+    [gateway] base_url             the coarse switch (gateway / byok only)
+      compiled-in default
+```
+
+Because `models_base_url` is also seeded from `OAW_MODELS_BASE_URL`, an environment value there
+counts as "set" and therefore beats a `[gateway] base_url` from the file. That is the one place
+where the specific knob beats the coarse one even when it came from the environment.
+
+Two things follow that are easy to trip over:
+
+- **`local` mode ignores `[gateway]` entirely.** A leftover `[gateway] base_url` on a `local`
+  install changes nothing.
+- **A mode with a base URL makes the endpoint "custom"** (`has_custom_endpoint()`), which means
+  the built-in model catalogue is skipped and the list comes from `{base_url}/models`. Declare
+  your own `[model.<id>]` entries, exactly as for a hand-configured gateway.
 
 **TBD:** whether `/etc/oaw/managed_config.toml` and `/etc/oaw/requirements.toml` participate
 in `[endpoints]` resolution at all, and at which position in the order above. The code path

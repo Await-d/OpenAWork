@@ -13896,6 +13896,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "xai-grok-gateway-client"
+version = "0.1.0"
+dependencies = [
+ "agent-client-protocol",
+ "pretty_assertions",
+ "reqwest 0.12.24",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "xai-grok-extra-ca",
+]
+
+[[package]]
 name = "xai-grok-gboom"
 version = "0.1.0"
 dependencies = [
@@ -14795,6 +14809,7 @@ dependencies = [
  "xai-grok-feedback",
  "xai-grok-file-lock",
  "xai-grok-foreign-sessions",
+ "xai-grok-gateway-client",
  "xai-grok-hooks",
  "xai-grok-http",
  "xai-grok-login",

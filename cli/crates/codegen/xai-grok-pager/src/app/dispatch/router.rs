@@ -282,6 +282,7 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
         Action::ImportClaudeConfirm => dispatch_import_claude_confirm(app),
         Action::ImportClaudeCancel => dispatch_import_claude_cancel(app),
         Action::DismissClaudeImport => dispatch_dismiss_claude_import(app),
+        Action::OnboardingChoose(choice) => dispatch_onboarding_choose(app, choice),
         Action::LoadSession(session_id, session_cwd, chat_kind) => {
             dispatch_load_session(app, session_id, session_cwd, chat_kind)
         }
@@ -1634,6 +1635,26 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
     app.reconcile_foreign_resume_launch();
     sync_sleep_inhibitor(app);
     effects
+}
+/// First-run onboarding: record the choice and dismiss the card.
+///
+/// The card only decides *which* backend the user wants. The credential step and the config
+/// write are separate work; until they land the choice is echoed back so the intent is never
+/// silently dropped.
+fn dispatch_onboarding_choose(
+    app: &mut AppView,
+    choice: crate::views::welcome::onboarding::OnboardingChoice,
+) -> Vec<Effect> {
+    use crate::views::welcome::onboarding::OnboardingChoice;
+    app.welcome_onboarding = None;
+    app.show_toast(match choice {
+        OnboardingChoice::Gateway => "已保存：团队网关（稍后填写 base_url 与 api_key）",
+        OnboardingChoice::Byok => "已保存：自有 API Key（稍后填写 base_url 与 api_key）",
+        OnboardingChoice::Local => "已保存：本地模式",
+    });
+    vec![Effect::PersistCliMode {
+        mode: choice.mode_str().to_owned(),
+    }]
 }
 /// Show the image notices queued so far as one message on the visible surface; true when a surface
 /// changed. The command that queued them may have navigated away (`/home`, `/new`), so the

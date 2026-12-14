@@ -442,15 +442,24 @@ impl SessionActor {
                     crate::session::storage::SessionUpdate::Acp(Box::new(notification.clone())),
                 ));
         }
+        let is_replay = notification
+            .meta
+            .as_ref()
+            .and_then(|m| m.get("isReplay"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let suppress_live_user_echo =
             matches!(notification.update, acp::SessionUpdate::UserMessageChunk(_))
                 && !self.notifications.live_user_message_echo()
-                && !notification
-                    .meta
-                    .as_ref()
-                    .and_then(|m| m.get("isReplay"))
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
+                && !is_replay;
+        // L2 会话镜像：只投递**实时**事件。`isReplay` 的补发是历史回放，不是这一轮
+        // run 里新发生的事 —— 镜像过去会让 Web 时间线把旧内容再画一遍。
+        //
+        // 这一步只是往有界通道里 `try_send`：不 await、不碰网络、满了就丢。
+        // 镜像失败绝不能影响本地执行（不变量 1）。
+        if !is_replay {
+            self.notifications.mirror.feed(&notification.update);
+        }
         if self
             .notifications
             .gateway_enabled

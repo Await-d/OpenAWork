@@ -228,6 +228,7 @@ fn test_app() -> AppView {
         optimistic_home_husk: None,
         welcome_tip_typing_dismissed: false,
         welcome_menu_index: None,
+        welcome_onboarding: None,
         welcome_menu_rects: Vec::new(),
         welcome_show_changelog_action: false,
         welcome_import_banner_rect: None,

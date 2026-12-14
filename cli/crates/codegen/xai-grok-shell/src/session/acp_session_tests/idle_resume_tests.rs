@@ -156,6 +156,7 @@ async fn test_e2e_idle_resume_refreshes_model_metadata() {
                     persistence_tx,
                     disk_full: crate::session::notifications::idle_disk_full_rx(),
                     client_caps: crate::session::notifications::SessionClientCaps::new(false, true),
+                    mirror: Default::default(),
                 },
                 permissions: xai_grok_workspace::permission::PermissionHandle::allow_all(),
                 tool_context,

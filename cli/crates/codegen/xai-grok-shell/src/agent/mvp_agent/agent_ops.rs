@@ -98,12 +98,13 @@ impl MvpAgent {
         let session_key = self.auth_manager.current_or_expired().map(|a| a.key.clone());
         let models = self.models_manager.models();
         let endpoints = self.models_manager.endpoints();
-        let (disable_api_key_auth, alpha_test_key, client_version) = {
+        let (disable_api_key_auth, alpha_test_key, client_version, gateway_api_key) = {
             let cfg = self.cfg.borrow();
             (
                 cfg.grok_com_config.api_key_auth_disabled(),
                 cfg.endpoints.alpha_test_key.clone(),
                 cfg.client_version.clone(),
+                cfg.gateway_api_key.clone(),
             )
         };
         let config = match crate::agent::config::resolve_aux_model_sampling_config(
@@ -111,6 +112,7 @@ impl MvpAgent {
             &models,
             &endpoints,
             session_key.as_deref(),
+            gateway_api_key.as_deref(),
             disable_api_key_auth,
             alpha_test_key,
             client_version,
@@ -2081,6 +2083,7 @@ impl MvpAgent {
         let mut credentials = resolve_credentials(
             model,
             session.as_ref().map(|a| a.key.as_str()),
+            self.cfg.borrow().gateway_api_key.as_deref(),
         );
         if prefers_oidc && !model.has_own_credentials()
             && credentials.auth_type == xai_chat_state::AuthType::ApiKey
@@ -2262,6 +2265,7 @@ impl MvpAgent {
             &model_id,
             &models,
             session.as_ref().map(|a| a.key.as_str()),
+            self.cfg.borrow().gateway_api_key.as_deref(),
             self.cfg.borrow().grok_com_config.api_key_auth_disabled(),
             alpha_test_key.clone(),
             client_version,

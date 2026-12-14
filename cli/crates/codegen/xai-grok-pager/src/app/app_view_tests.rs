@@ -214,6 +214,7 @@ pub(crate) fn test_app() -> AppView {
         optimistic_home_husk: None,
         welcome_tip_typing_dismissed: false,
         welcome_menu_index: None,
+        welcome_onboarding: None,
         welcome_menu_rects: Vec::new(),
         welcome_show_changelog_action: false,
         welcome_import_banner_rect: None,
@@ -3136,6 +3137,91 @@ fn welcome_consent_quit_works_while_the_body_is_unreadable() {
         app.handle_input(&left_mouse(MouseEventKind::Down(MouseButton::Left), 12, 20)),
         InputOutcome::Action(Action::Quit)
     ));
+}
+/// Welcome with the first-run card up and nothing else competing for input.
+fn onboarding_app() -> AppView {
+    let mut app = test_app();
+    app.auth_state = AuthState::Done;
+    // `has_access()` derives from `gate.is_none()`, which `test_app()` already satisfies.
+    app.welcome_prompt_focused = false;
+    app.welcome_onboarding = Some(crate::views::welcome::onboarding::OnboardingState::default());
+    app
+}
+#[test]
+fn onboarding_arrows_move_the_selection_and_clamp() {
+    let mut app = onboarding_app();
+    let press = |app: &mut AppView, code| app.handle_input(&key_event(code, KeyModifiers::NONE));
+
+    assert!(matches!(press(&mut app, KeyCode::Down), InputOutcome::Changed));
+    assert_eq!(app.welcome_onboarding.map(|s| s.selected), Some(1));
+    assert!(matches!(press(&mut app, KeyCode::Down), InputOutcome::Changed));
+    assert_eq!(app.welcome_onboarding.map(|s| s.selected), Some(2));
+    // Clamped: a third Down must not wrap back to the top.
+    assert!(matches!(press(&mut app, KeyCode::Down), InputOutcome::Changed));
+    assert_eq!(app.welcome_onboarding.map(|s| s.selected), Some(2));
+    assert!(matches!(press(&mut app, KeyCode::Up), InputOutcome::Changed));
+    assert_eq!(app.welcome_onboarding.map(|s| s.selected), Some(1));
+}
+#[test]
+fn onboarding_enter_dispatches_the_choice() {
+    use crate::views::welcome::onboarding::OnboardingChoice;
+    let mut app = onboarding_app();
+    app.handle_input(&key_event(KeyCode::Down, KeyModifiers::NONE));
+    let outcome = app.handle_input(&key_event(KeyCode::Enter, KeyModifiers::NONE));
+    match outcome {
+        InputOutcome::Action(Action::OnboardingChoose(choice)) => {
+            assert_eq!(choice, OnboardingChoice::Byok, "Enter takes the highlighted row");
+        }
+        other => panic!("expected OnboardingChoose, got {other:?}"),
+    }
+}
+#[test]
+fn onboarding_choice_persists_the_mode_and_dismisses() {
+    use crate::views::welcome::onboarding::OnboardingChoice;
+    let mut app = onboarding_app();
+    let effects = crate::app::dispatch::dispatch(
+        Action::OnboardingChoose(OnboardingChoice::Gateway),
+        &mut app,
+    );
+    match effects.as_slice() {
+        [crate::app::actions::Effect::PersistCliMode { mode }] => {
+            assert_eq!(mode, "gateway", "the written mode must be the wire literal");
+        }
+        other => panic!("expected one PersistCliMode, got {other:?}"),
+    }
+    assert!(
+        app.welcome_onboarding.is_none(),
+        "a confirmed choice must clear the card"
+    );
+}
+#[test]
+fn onboarding_esc_records_local_instead_of_clearing() {
+    use crate::views::welcome::onboarding::OnboardingChoice;
+    let mut app = onboarding_app();
+    match app.handle_input(&key_event(KeyCode::Esc, KeyModifiers::NONE)) {
+        InputOutcome::Action(Action::OnboardingChoose(choice)) => assert_eq!(
+            choice,
+            OnboardingChoice::Local,
+            "Esc is \"later\", recorded as local so the card does not re-ask"
+        ),
+        other => panic!("expected OnboardingChoose(Local), got {other:?}"),
+    }
+}
+#[test]
+fn onboarding_steps_aside_once_the_composer_is_focused() {
+    let mut app = onboarding_app();
+    app.welcome_prompt_focused = true;
+    // A focused composer owns the arrows; the card must not swallow them.
+    let outcome = app.handle_input(&key_event(KeyCode::Down, KeyModifiers::NONE));
+    assert!(
+        !matches!(outcome, InputOutcome::Action(Action::OnboardingChoose(_))),
+        "focused composer must win over the card"
+    );
+    assert_eq!(
+        app.welcome_onboarding.map(|s| s.selected),
+        Some(0),
+        "the card's selection must not move while the composer has focus"
+    );
 }
 #[test]
 fn welcome_consent_hover_tracks_the_menu_row_and_the_link() {

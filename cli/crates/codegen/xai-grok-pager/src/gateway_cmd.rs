@@ -36,12 +36,161 @@ fn show(label: &str, configured: Option<&String>, effective: &str) {
 
 pub async fn run(args: GatewayArgs, agent_config: &AgentConfig) -> Result<()> {
     match args.command {
-        GatewayCommand::Status { json } => status(agent_config, json),
+        GatewayCommand::Status { json, probe } => status(agent_config, json, probe).await,
         GatewayCommand::Models { json } => models(agent_config, json).await,
     }
 }
 
-fn status(agent_config: &AgentConfig, json: bool) -> Result<()> {
+/// `[cli]` / `[gateway]` 的生效值。
+///
+/// 凭据只报「有没有」，**来源和值都不打印** —— 本命令的输出经常被整段贴进 issue，
+/// 泄露 key 的位置没有诊断价值，只有风险。
+struct GatewayModeReport {
+    mode: xai_grok_config::gateway_mode::CliMode,
+    mode_source: String,
+    base_url: Option<(String, String)>,
+    /// 事件入口的根地址 —— 已剥掉结尾的 `/v1`。
+    ///
+    /// 与 `base_url` 分开报，是因为两者**指向不同层级**：`base_url` 填到 `/v1`
+    /// （推理与 `/models` 都在它下面），而 `POST /sessions/:id/external-events`
+    /// 挂在站点根。用户排查 404 时需要看见这个区别，否则会以为两者是同一个地址。
+    events_base_url: Option<String>,
+    mirror_sessions: bool,
+    mirror_source: String,
+    /// 只用于 `--probe` 发请求；从不打印。
+    api_key: Option<String>,
+}
+
+impl GatewayModeReport {
+    /// 解析失败时返回原因字符串，而不是让整条命令退出：`status` 的其余部分
+    /// （endpoints / models / auth）仍然有诊断价值，用户不该因为一个拼错的 mode
+    /// 就拿不到任何信息。
+    fn load() -> std::result::Result<Self, String> {
+        let config = xai_grok_config::effective_config::load_effective_config()
+            .map_err(|error| format!("读不到生效配置: {error}"))?;
+        let settings = xai_grok_config::gateway_mode::resolve(&config)
+            .map_err(|error| format!("[cli]/[gateway] 无法解析: {error}"))?;
+        Ok(Self {
+            mode: settings.mode.value,
+            mode_source: settings.mode.source.to_string(),
+            base_url: settings
+                .base_url
+                .as_ref()
+                .map(|base| (base.value.clone(), base.source.to_string())),
+            mirror_sessions: settings.mirror_sessions.value,
+            mirror_source: settings.mirror_sessions.source.to_string(),
+            api_key: settings.api_key.clone(),
+            events_base_url: settings.events_base_url(),
+        })
+    }
+}
+
+/// `--probe` 的探测预算：够自建网关冷启动，又不至于把 `status` 卡成脚本里的超时。
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// `--probe` 的结果。
+enum Probe {
+    Reachable {
+        url: String,
+        models: usize,
+        elapsed_ms: u128,
+    },
+    Failed {
+        url: String,
+        reason: String,
+    },
+}
+
+impl Probe {
+    fn render(&self) -> String {
+        match self {
+            Self::Reachable {
+                url,
+                models,
+                elapsed_ms,
+            } => format!("ok  GET {url} → {models} models in {elapsed_ms}ms"),
+            Self::Failed { url, reason } => format!("FAILED  GET {url} → {reason}"),
+        }
+    }
+
+    fn to_json(&self) -> serde_json::Value {
+        match self {
+            Self::Reachable {
+                url,
+                models,
+                elapsed_ms,
+            } => serde_json::json!({
+                "state": "reachable",
+                "url": url,
+                "models": models,
+                "elapsed_ms": elapsed_ms,
+            }),
+            Self::Failed { url, reason } => serde_json::json!({
+                "state": "failed",
+                "url": url,
+                "reason": reason,
+            }),
+        }
+    }
+}
+
+/// 探测 `{base_url}/models`。
+///
+/// **带凭据发请求**：`--probe` 是用户显式要求回答「这个网关加这个 key 能不能用」。
+/// 不带凭据只会稳定拿到 401，答不了那个问题。地址是用户自己配的，风险边界与
+/// 正常推理请求完全一致。
+async fn probe_gateway(report: &GatewayModeReport) -> Option<Probe> {
+    let (base_url, _) = report.base_url.as_ref()?;
+    let url = format!("{}/models", base_url.trim_end_matches('/'));
+    let started = std::time::Instant::now();
+    let mut request = xai_grok_http::shared_client()
+        .get(&url)
+        .header("x-grok-client-version", xai_grok_version::VERSION);
+    if let Some(key) = &report.api_key {
+        request = request.bearer_auth(key);
+    }
+    Some(
+        match tokio::time::timeout(PROBE_TIMEOUT, request.send()).await {
+            Err(_) => Probe::Failed {
+                url,
+                reason: format!("超时（{}s）", PROBE_TIMEOUT.as_secs()),
+            },
+            Ok(Err(error)) => Probe::Failed {
+                url,
+                reason: error.to_string(),
+            },
+            Ok(Ok(response)) => {
+                let status = response.status();
+                let body = response.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    Probe::Failed {
+                        url,
+                        reason: format!("HTTP {status}"),
+                    }
+                } else {
+                    let models = serde_json::from_str::<serde_json::Value>(&body)
+                        .ok()
+                        .map(|value| {
+                            value
+                                .get("data")
+                                .and_then(|data| data.as_array())
+                                .map(Vec::len)
+                                .or_else(|| value.as_array().map(Vec::len))
+                                .unwrap_or(0)
+                        })
+                        .unwrap_or(0);
+                    Probe::Reachable {
+                        url,
+                        models,
+                        elapsed_ms: started.elapsed().as_millis(),
+                    }
+                }
+            }
+        },
+    )
+}
+
+async fn status(agent_config: &AgentConfig, json: bool, probe: bool) -> Result<()> {
     let ep = &agent_config.endpoints;
     let distribution = Distribution::current();
 
@@ -98,8 +247,33 @@ fn status(agent_config: &AgentConfig, json: bool) -> Result<()> {
     let catalog_from_endpoint = agent_config.grok_com_config.auth_provider_command.is_some()
         && agent_config.endpoints.has_custom_endpoint();
 
+    // `[cli] mode` 决定上面所有值该怎么读，所以先算好：JSON 与文本两条路都用它。
+    let gateway = GatewayModeReport::load();
+    let probe_result = if probe {
+        match &gateway {
+            Ok(report) => probe_gateway(report).await,
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+
     if json {
         let payload = serde_json::json!({
+            "mode": match &gateway {
+                Ok(report) => serde_json::json!({
+                    "cli_mode": report.mode.as_str(),
+                    "cli_mode_source": report.mode_source,
+                    "base_url": report.base_url.as_ref().map(|(url, _)| url),
+                    "base_url_source": report.base_url.as_ref().map(|(_, source)| source),
+                    "events_base_url": report.events_base_url,
+                    "mirror_sessions": report.mirror_sessions,
+                    "mirror_sessions_source": report.mirror_source,
+                    "has_credential": report.api_key.is_some(),
+                    "reachability": probe_result.as_ref().map(Probe::to_json),
+                }),
+                Err(error) => serde_json::json!({ "error": error }),
+            },
             "home": xai_grok_config::grok_home().display().to_string(),
             "endpoints": {
                 "inference_base_url": inference,
@@ -162,6 +336,66 @@ fn status(agent_config: &AgentConfig, json: bool) -> Result<()> {
         for (name, backend) in &per_model {
             println!("  {name:<22} {backend}");
         }
+    }
+    println!();
+    println!("mode ([cli] / [gateway])");
+    match &gateway {
+        Ok(report) => {
+            println!(
+                "  {:<22} {}   [{}]",
+                "cli_mode",
+                report.mode.as_str(),
+                report.mode_source
+            );
+            match &report.base_url {
+                Some((url, source)) => {
+                    println!("  {:<22} {url}   [{source}]", "gateway_base_url");
+                }
+                None if report.mode.requires_base_url() => {
+                    println!(
+                        "  {:<22} (unset — {} 模式必须有 base_url)",
+                        "gateway_base_url",
+                        report.mode.as_str()
+                    );
+                }
+                None => {
+                    println!(
+                        "  {:<22} (none — {} 模式不需要)",
+                        "gateway_base_url",
+                        report.mode.as_str()
+                    );
+                }
+            }
+            // 只在有网关时打印：`local` / `byok` 没有事件入口，打一行 `(none)`
+            // 只会让输出变长而不提供信息。
+            if let Some(events) = &report.events_base_url {
+                println!(
+                    "  {:<22} {events}/sessions/<id>/external-events",
+                    "events_base_url"
+                );
+            }
+            println!(
+                "  {:<22} {}   [{}]",
+                "mirror_sessions", report.mirror_sessions, report.mirror_source
+            );
+            println!(
+                "  {:<22} {}",
+                "credential",
+                if report.api_key.is_some() { "configured" } else { "none" }
+            );
+            if !probe {
+                println!("  {:<22} (not probed — 加 --probe 检测)", "reachability");
+            } else {
+                match &probe_result {
+                    Some(outcome) => println!("  {:<22} {}", "reachability", outcome.render()),
+                    None if report.base_url.is_none() => {
+                        println!("  {:<22} (skipped — 未配置 base_url)", "reachability");
+                    }
+                    None => println!("  {:<22} (skipped — 配置无法解析)", "reachability"),
+                }
+            }
+        }
+        Err(error) => println!("  ⚠ {error}"),
     }
     println!();
     println!("auth");
@@ -329,7 +563,51 @@ async fn models(agent_config: &AgentConfig, json: bool) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::env_hint;
+    use super::{Probe, env_hint};
+
+    /// `--probe` 的文本行是用户判断「网关通不通」的唯一依据，两种状态各锁一条。
+    #[test]
+    fn probe_render_reports_reachable() {
+        let probe = Probe::Reachable {
+            url: "https://gw.example/v1/models".into(),
+            models: 7,
+            elapsed_ms: 42,
+        };
+        assert_eq!(
+            probe.render(),
+            "ok  GET https://gw.example/v1/models → 7 models in 42ms"
+        );
+    }
+
+    #[test]
+    fn probe_render_reports_failure_with_the_reason() {
+        let probe = Probe::Failed {
+            url: "https://gw.example/v1/models".into(),
+            reason: "connection refused".into(),
+        };
+        let rendered = probe.render();
+        assert!(rendered.starts_with("FAILED"), "{rendered}");
+        assert!(
+            rendered.contains("connection refused"),
+            "失败原因必须原样透出，否则用户只能靠猜: {rendered}"
+        );
+    }
+
+    /// JSON 消费者（脚本、CI）按 `state` 分支，值不能漂。
+    #[test]
+    fn probe_json_state_matches_the_variant() {
+        let ok = Probe::Reachable {
+            url: "u".into(),
+            models: 1,
+            elapsed_ms: 2,
+        };
+        assert_eq!(ok.to_json()["state"], "reachable");
+        let bad = Probe::Failed {
+            url: "u".into(),
+            reason: "boom".into(),
+        };
+        assert_eq!(bad.to_json()["state"], "failed");
+    }
 
     /// 两个前缀都必须出现在提示里 —— 用户可能只认得其中一个。
     #[test]

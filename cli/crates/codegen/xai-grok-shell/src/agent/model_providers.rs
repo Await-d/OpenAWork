@@ -277,7 +277,7 @@ mod tests {
             "a custom endpoint without a credential is BYOK, not session-authed"
         );
         assert_eq!(
-            resolve_credentials(model, Some("session-jwt")).api_key,
+            resolve_credentials(model, Some("session-jwt"), None).api_key,
             None,
             "the session token must not leak to the provider's custom endpoint"
         );
@@ -336,7 +336,7 @@ mod tests {
             let model = resolved.get(key).expect("model should exist");
             sampling_config_for_model(
                 model,
-                resolve_credentials(model, None),
+                resolve_credentials(model, None, None),
                 None,
                 None,
                 None,
@@ -430,7 +430,7 @@ mod tests {
             None,
             "the model's own key shadows the provider's auth"
         );
-        let creds = resolve_credentials(model, Some("session-jwt"));
+        let creds = resolve_credentials(model, Some("session-jwt"), None);
         assert_eq!(creds.api_key.as_deref(), Some("sk-model-own"));
     }
 
@@ -472,7 +472,7 @@ mod tests {
             model.has_own_credentials(),
             "an undefined provider leaves the model BYOK, not session-authed"
         );
-        let creds = resolve_credentials(model, Some("session-jwt"));
+        let creds = resolve_credentials(model, Some("session-jwt"), None);
         assert_eq!(
             creds.api_key, None,
             "no credential resolves and the session token does not leak to the model's base_url"
@@ -496,7 +496,7 @@ mod tests {
         let cfg = Config::new_from_toml_cfg(&raw_config).expect("config should parse");
         let resolved = resolve_model_list(&cfg, None);
         let model = resolved.get("own-key").expect("model should exist");
-        let creds = resolve_credentials(model, Some("session-jwt"));
+        let creds = resolve_credentials(model, Some("session-jwt"), None);
         assert_eq!(creds.api_key.as_deref(), Some("sk-model-own"));
     }
 
@@ -752,7 +752,7 @@ mod tests {
         let resolved = resolve_model_list(&cfg, None);
         let model = resolved.get("via-gateway").expect("model should exist");
         assert_eq!(
-            resolve_credentials(model, Some("session-jwt"))
+            resolve_credentials(model, Some("session-jwt"), None)
                 .api_key
                 .as_deref(),
             Some("sk-provider"),
@@ -779,7 +779,7 @@ mod tests {
         let resolved = resolve_model_list(&cfg, None);
         let model = resolved.get("via-gateway").expect("model should exist");
         assert_eq!(
-            resolve_credentials(model, Some("session-jwt")).api_key,
+            resolve_credentials(model, Some("session-jwt"), None).api_key,
             None,
             "an unresolved declared credential must not fall back to the session token"
         );
@@ -849,7 +849,7 @@ mod tests {
             "the fail-closed ref is unusable"
         );
         assert_eq!(
-            resolve_credentials(model, Some("session-jwt")).api_key,
+            resolve_credentials(model, Some("session-jwt"), None).api_key,
             None,
             "must not fall back to the session token"
         );
@@ -877,7 +877,7 @@ mod tests {
         let resolved = resolve_model_list(&cfg, None);
         let model = resolved.get("via-gateway").expect("model should exist");
         assert_eq!(
-            resolve_credentials(model, Some("session-jwt")).api_key,
+            resolve_credentials(model, Some("session-jwt"), None).api_key,
             None,
             "a fail-closed ref must never resolve a colliding auth_provider table"
         );

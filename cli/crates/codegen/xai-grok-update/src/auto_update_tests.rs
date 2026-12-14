@@ -919,9 +919,9 @@ async fn test_cleanup_old_downloads_mixed_stable_and_alpha() {
 #[test]
 fn test_reinstall_hint_npm_mentions_npm_command() {
     let hint = reinstall_hint("npm", "stable");
-    assert!(hint.contains("npm i -g"), "should suggest npm i -g: {hint}");
+    assert!(hint.contains("not published to npm"), "should suggest npm i -g: {hint}");
     assert!(
-        hint.contains("@xai-official/grok"),
+        hint.contains("OpenAWork"),
         "should name the package: {hint}"
     );
 }
@@ -934,7 +934,7 @@ fn test_reinstall_hint_gh_release_mentions_gh_command() {
         "should suggest gh release download: {hint}"
     );
     assert!(
-        hint.contains("xai-org-shared/grok-build"),
+        hint.contains("Await-d/OpenAWork"),
         "should name the repo: {hint}"
     );
 }
@@ -966,33 +966,34 @@ fn test_reinstall_hint_internal_mentions_platform_installer() {
 }
 
 #[test]
-fn test_reinstall_hint_internal_alpha_sets_channel() {
-    let hint = reinstall_hint("internal", "alpha");
-    if cfg!(windows) {
+fn test_reinstall_hint_internal_alpha_does_not_inject_channel() {
+    // OpenAWork 的 install.sh 不认 GROK_CHANNEL（版本用 --version 指定），
+    // 所以任何渠道都不能把渠道名插进 shell 一行命令 —— 那会给出一条跑不通的提示。
+    for channel in ["alpha", "stable", "enterprise"] {
+        let hint = reinstall_hint("internal", channel);
         assert!(
-            hint.contains("$env:GROK_CHANNEL='alpha'"),
-            "alpha should set GROK_CHANNEL: {hint}"
+            !hint.contains("GROK_CHANNEL"),
+            "channel {channel:?} must not be injected into the install one-liner: {hint}"
         );
-    } else {
         assert!(
-            hint.contains("| GROK_CHANNEL='alpha' bash"),
-            "alpha must set GROK_CHANNEL on bash (the process running \
-             install.sh), not curl: {hint}"
+            hint.contains("Await-d/OpenAWork") && hint.contains("install.sh"),
+            "channel {channel:?} must point at this repo's installer: {hint}"
         );
     }
 }
 
 #[test]
-fn test_reinstall_hint_enterprise_uses_enterprise_script() {
-    // Enterprise ships via its own bootstrap script (channel hardcoded there), never install.sh with GROK_CHANNEL
+fn test_reinstall_hint_enterprise_falls_back_to_the_same_installer() {
+    // OpenAWork 没有 enterprise-install 脚本：enterprise 渠道回落到同一个 install.sh，
+    // 而不是把用户指向一个不存在的地址。
     let hint = reinstall_hint("internal", "enterprise");
     assert!(
-        hint.contains("/enterprise-install."),
-        "enterprise must use the published enterprise-install script: {hint}"
+        hint.contains("Await-d/OpenAWork") && hint.contains("install.sh"),
+        "enterprise must use this repo's installer: {hint}"
     );
     assert!(
-        !hint.contains("GROK_CHANNEL"),
-        "enterprise script needs no channel env: {hint}"
+        !hint.contains("GROK_CHANNEL") && !hint.contains("enterprise-install"),
+        "there is no enterprise bootstrap script to point at: {hint}"
     );
 }
 
@@ -1630,7 +1631,7 @@ fn test_user_facing_constants_are_stable() {
     );
     assert_eq!(
         MSG_RUN_UPDATE_MANUAL,
-        "Run `grok update` to get the latest version."
+        "Run `oaw update` to get the latest version."
     );
 }
 

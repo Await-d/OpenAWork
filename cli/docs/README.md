@@ -103,10 +103,11 @@ Both install to `~/.local/bin` (Windows: `$HOME\.local\bin`), falling back to `~
 If the release publishes a `.sha256` sidecar, the installer verifies it and refuses to
 install on a mismatch. If no sidecar exists, it warns and proceeds.
 
-> **One caveat.** `oaw update` — the built-in updater — manages its own copy at
-> `~/.oaw/bin/oaw`. That is a different path from the installer's `~/.local/bin/oaw`. Both
-> installers warn when they detect the other copy; whichever directory comes first on
-> `PATH` wins. Pick one mechanism and stick to it.
+> **Both mechanisms share one target.** `oaw update` (the built-in updater) writes the new
+> binary over the one you are actually running, so an `install.sh` install at
+> `~/.local/bin/oaw` is upgraded in place. When that directory is not writable it falls
+> back to the managed layout at `~/.oaw/bin/oaw`. Both download from this repository's
+> GitHub Releases (`oaw-<version>-<os>-<arch>`), so the two paths stay interchangeable.
 
 **Build from source** (requires the Rust toolchain pinned in `../rust-toolchain.toml`):
 
@@ -114,6 +115,12 @@ install on a mismatch. If no sidecar exists, it warns and proceeds.
 cargo build --release -p xai-grok-pager-bin
 # binary lands at target/release/oaw
 ```
+
+A build without `GROK_VERSION=<x.y.z>` is treated as a source build
+(`xai_grok_version::IS_DEV_BUILD`), which turns off the folder-trust prompt and marks
+telemetry as dev. The release pipeline always injects it. `oaw update` works on source
+builds too — it resolves versions from this repository's GitHub Releases, the same place
+`install.sh` reads.
 
 ---
 

@@ -40,7 +40,18 @@ account = "other@example.com"
 }
 
 #[tokio::test]
-#[serial_test::serial(GROK_HOME)]
+// 必须进**默认域**（无 key），不能是 `serial(GROK_HOME)`。
+//
+// `serial_test` 的互斥域按 key 划分，不同 key 之间**不互斥**。这个测试改的是
+// 进程全局的 `GROK_HOME`，而同一个 test 二进制里还有一百多个 `#[serial]`
+// （默认域）的测试也在改它（`config_tests.rs` / `folder_trust.rs` /
+// `worktree_heal_tests.rs` / `mcp.rs` …）。用一个具名域等于把自己隔离出去，
+// 与它们并发跑，`set_consent_answer` 写到的目录和 `answers()` 读到的目录
+// 就会不是同一个 —— 表现为约一半概率失败，且报错是误导性的
+// 「a stale replay must not lower the record」，看起来像单调性逻辑 bug。
+//
+// `remote_sig_disarm` 那种具名域是对的：它守的是自己的全局状态，不碰 GROK_HOME。
+#[serial_test::serial]
 async fn set_consent_answer_is_monotonic_per_account() {
     let home = tempfile::tempdir().expect("home");
     let _guard = xai_grok_test_support::env::EnvGuard::set("GROK_HOME", home.path());

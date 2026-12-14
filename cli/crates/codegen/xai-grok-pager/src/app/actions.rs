@@ -137,6 +137,9 @@ pub enum Action {
     /// Doesn't import anything, doesn't change runtime fallback behavior.
     /// The menu reappears only if `.claude/` content changes.
     DismissClaudeImport,
+    /// First-run onboarding: the user picked a backend mode on the welcome card.
+    /// The credential step and the config write are separate; this only records the choice.
+    OnboardingChoose(crate::views::welcome::onboarding::OnboardingChoice),
     /// Load (resume) an existing session by ID (strict: never create).
     /// `chat_kind` is the **conversation-entry** bit only (`source == "conversation"` / restore preserve), **not** sticky `--chat`.
     /// Under `--chat`, local Build disk rows are refused in dispatch (never coerced).
@@ -1629,6 +1632,12 @@ pub enum Effect {
     /// Result is cached on `AppView` so `/release-notes` and the welcome screen share it.
     FetchChangelog,
     /// Persist the hidden announcement ids to disk.
+    /// Write `[cli] mode` to the user config after the first-run card's choice.
+    /// Routed through `update_config` so the write takes the same lock, symlink guard and
+    /// unparseable-file refusal every other settings write takes.
+    PersistCliMode {
+        mode: String,
+    },
     PersistAnnouncementsHidden {
         hidden_ids: std::collections::BTreeSet<String>,
     },

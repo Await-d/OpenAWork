@@ -417,6 +417,15 @@ impl SessionActor {
         )
         .await;
 
+        // L2 会话镜像的收尾。`emit_turn_completed` 是 `handle_completion` 与
+        // `cancel_running_task` 唯一共享的终点，所以 bookend 在这里配平最稳：
+        // 一轮恰好一条，且一定排在本轮所有 `feed` 之后。
+        self.notifications.mirror.end_turn(match mapped {
+            Err(_) => "run_failed",
+            Ok(acp::StopReason::Cancelled) => "run_cancelled",
+            Ok(_) => "run_completed",
+        });
+
         // Behind the finalization lease, so a turn posts exactly one delta whichever path settles it.
         let turn_outcome = match mapped {
             Ok(acp::StopReason::Cancelled) => feedback_types::TurnOutcome::Cancelled,

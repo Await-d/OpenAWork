@@ -1738,9 +1738,12 @@ pub(crate) async fn spawn_session_actor(
         xai_computer_hub_sdk::ObservabilityBridge::new(None, sid)
     };
     let config_load = spawn_step!("config_load");
-    let mut effective_config = crate::config::load_effective_config()
-        .ok()
-        .and_then(|raw| crate::agent::config::Config::new_from_toml_cfg(&raw).ok())
+    // Kept alive past the typed conversion: the L2 session mirror resolves its own
+    // `[cli]` / `[gateway]` view from the same raw document instead of re-reading disk.
+    let raw_effective_config = crate::config::load_effective_config().ok();
+    let mut effective_config = raw_effective_config
+        .as_ref()
+        .and_then(|raw| crate::agent::config::Config::new_from_toml_cfg(raw).ok())
         .unwrap_or_default();
     effective_config.remote_settings = remote_settings.clone();
     let goal_classifier_max_runs = effective_config.resolve_goal_classifier_max_runs().value;
@@ -1823,6 +1826,21 @@ pub(crate) async fn spawn_session_actor(
             persistence_tx: persistence.tx.clone(),
             disk_full: persistence.subscribe_disk_full(),
             client_caps: client_caps.clone(),
+            // Resolved once here, not per turn. `[cli] mode` not being "gateway"
+            // (or a missing key) yields the disabled slot: three branch checks
+            // per update and nothing else.
+            mirror: if is_subagent_spawn {
+                // 子代理会话不是用户视角的「一次会话」。给每个子代理建一条网关镜像
+                // 记录，只会在 Web 的会话列表里堆出一批孤儿 —— 它们的内容已经由父会话
+                // 的 `tool_result` 承载了。
+                Default::default()
+            } else {
+                crate::session::gateway_mirror::MirrorSlot::from_raw_config(
+                    raw_effective_config.as_ref(),
+                    session_info.id.0.to_string(),
+                    Some(session_info.cwd.clone()),
+                )
+            },
         },
         permissions,
         tool_context,

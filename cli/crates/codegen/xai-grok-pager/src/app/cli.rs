@@ -158,6 +158,10 @@ pub enum GatewayCommand {
         /// Emit machine-readable JSON output.
         #[arg(long)]
         json: bool,
+        /// Also probe the configured gateway (`GET {base_url}/models`) and report reachability.
+        /// Off by default: `status` is a pure-local config report and has to stay scriptable.
+        #[arg(long)]
+        probe: bool,
     },
     /// Probe the gateway's model list (`GET {models_list_url}`) without starting the agent
     Models {

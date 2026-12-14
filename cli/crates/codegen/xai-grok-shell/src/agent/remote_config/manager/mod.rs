@@ -399,6 +399,15 @@ impl ModelsManager {
         self.inner.cfg.read().endpoints.clone()
     }
 
+    /// The `[gateway] api_key` this manager's config carries, for the auxiliary samplers that
+    /// resolve their own credentials instead of reusing the session's.
+    ///
+    /// `None` in `local` mode, so callers that thread it into `resolve_credentials` behave
+    /// exactly as they did before the field existed.
+    pub(crate) fn gateway_api_key(&self) -> Option<String> {
+        self.inner.cfg.read().gateway_api_key.clone()
+    }
+
     /// [`models_fetch_enabled`] for this manager's endpoints and current login.
     pub(crate) fn is_models_fetch_enabled(&self) -> bool {
         models_fetch_enabled(
@@ -1038,8 +1047,11 @@ impl ModelsManager {
         };
 
         let session_auth = auth_manager.current_or_expired();
-        let credentials =
-            resolve_credentials(current_model, session_auth.as_ref().map(|a| a.key.as_str()));
+        let credentials = resolve_credentials(
+            current_model,
+            session_auth.as_ref().map(|a| a.key.as_str()),
+            config.gateway_api_key.as_deref(),
+        );
 
         sampling_config_for_model(
             current_model,

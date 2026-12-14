@@ -2121,6 +2121,19 @@ pub(crate) fn execute(
                     }
                 });
         }
+        Effect::PersistCliMode { mode } => {
+            tasks
+                .spawn(async move {
+                    if let Err(e) = xai_grok_shell::util::config::update_config(|cfg| {
+                            cfg.cli.mode = Some(mode);
+                        })
+                        .await
+                    {
+                        tracing::warn!(error = %e, "failed to persist [cli] mode");
+                    }
+                    TaskResult::CancelComplete
+                });
+        }
         Effect::PersistAnnouncementsHidden { hidden_ids } => {
             tasks
                 .spawn(async move {

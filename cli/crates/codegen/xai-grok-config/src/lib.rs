@@ -28,6 +28,7 @@ pub mod effective_config;
 mod endpoints;
 mod env_overlay;
 pub mod fs_atomic;
+pub mod gateway_mode;
 pub mod global_hook_sources;
 mod loader;
 mod macos_managed;
@@ -70,6 +71,10 @@ pub use config_layers::{
 pub use display_refresh::DisplayRefreshSettings;
 pub use distribution::{Capability, Distribution};
 pub use endpoints::{CLI_CHAT_PROXY_BASE_URL_DEFAULT, EndpointsConfig};
+pub use gateway_mode::{
+    CliMode, GatewayModeError, GatewaySettings, needs_onboarding, resolve as resolve_gateway_mode,
+    resolve_with as resolve_gateway_mode_with,
+};
 pub use env_overlay::{
     GROK_CONFIG_ENV, GROK_CONFIG_PATH_ENV, OverlaySource, ResolvedOverlay, resolved_env_overlay,
 };

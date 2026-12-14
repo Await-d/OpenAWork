@@ -161,6 +161,9 @@ xai-grok-cloud-config = { workspace = true }
 xai-grok-config = { workspace = true }
 xai-grok-external-agent-migration = { workspace = true }
 xai-grok-feedback = { workspace = true }
+# L2 会话镜像：把本地 run 事件投递到 OpenAWork agent-gateway。
+# 只在 `[cli] mode = "gateway"` 时启用，且整条链路挂在 `Option` 后面。
+xai-grok-gateway-client = { workspace = true }
 xai-grok-config-types = { workspace = true }
 xai-grok-env = { workspace = true }
 xai-dirs = { workspace = true }
@@ -342,6 +345,10 @@ required-features = ["test-support"]
 
 [lints]
 workspace = true
+[[test]]
+name = "gateway_mirror_e2e"
+required-features = ["test-support"]
+
 [build-dependencies]
 # build.rs only downloads ripgrep — no rmcp involvement. Workspace reqwest
 # (0.12) is plenty.

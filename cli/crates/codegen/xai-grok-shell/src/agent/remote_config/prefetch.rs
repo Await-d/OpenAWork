@@ -19,8 +19,13 @@ pub(crate) struct PrefetchInputs {
 }
 
 /// Resolves startup endpoints from the effective config rather than env vars alone, so the prefetch cannot leak the bearer to api.x.ai.
+///
+/// Goes through `gateway_mode::startup_endpoints` so `[gateway] base_url` reaches the catalogue
+/// fetch too: every fetched row carries `resolve_inference_base_url()` as its `base_url`, so a
+/// prefetch pointed at the upstream proxy would hand the session a catalogue that routes back to
+/// the upstream — the same bug, one layer down.
 pub(in crate::agent::remote_config) fn resolve_startup_endpoints() -> config::EndpointsConfig {
-    let mut endpoints = config::EndpointsConfig::from_effective_config();
+    let mut endpoints = xai_grok_config::gateway_mode::startup_endpoints();
     if endpoints.deployment_key.is_none() {
         endpoints.deployment_key = xai_grok_cloud_config::managed_config::resolve_deployment_key();
     }

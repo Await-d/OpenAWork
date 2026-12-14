@@ -76,7 +76,7 @@ async fn mount_gcs_with_channels(
     }
 
     Mock::given(method("GET"))
-        .and(path(format!("/grok-{binary_version}-{platform}")))
+        .and(path(format!("/v{binary_version}/oaw-{binary_version}-{platform}")))
         .respond_with(ResponseTemplate::new(200).set_body_bytes(b"#!/bin/sh\nexit 0\n".to_vec()))
         .mount(&server)
         .await;
@@ -105,7 +105,7 @@ async fn internal_install_stable_rollback_0_2_7_to_0_2_5() {
     let home = test_home();
     let downloaded = home
         .join("downloads")
-        .join(format!("grok-0.2.5-{platform}"));
+        .join(format!("oaw-0.2.5-{platform}"));
     assert!(downloaded.exists(), "rolled-back binary must be downloaded");
 
     let symlink = home.join("bin").join("oaw");
@@ -164,15 +164,15 @@ async fn internal_install_rollback_then_upgrade_sequence() {
     // Cleanup retains the current and the highest-semver non-current binary (N-1 by version, not install order)
     let downloads = test_home().join("downloads");
     assert!(
-        downloads.join(format!("grok-0.2.8-{platform}")).exists(),
+        downloads.join(format!("oaw-0.2.8-{platform}")).exists(),
         "current"
     );
     assert!(
-        downloads.join(format!("grok-0.2.7-{platform}")).exists(),
+        downloads.join(format!("oaw-0.2.7-{platform}")).exists(),
         "N-1 by semver"
     );
     assert!(
-        !downloads.join(format!("grok-0.2.5-{platform}")).exists(),
+        !downloads.join(format!("oaw-0.2.5-{platform}")).exists(),
         "lowest cleaned up"
     );
 }
@@ -200,7 +200,7 @@ async fn internal_install_alpha_rollback_pointer_resolves_correctly() {
     // The resolved version is max(0.2.7, 0.2.8-alpha.1) = 0.2.8-alpha.1.
     // Semver considers 0.2.8-alpha.1 < 0.2.8 but > 0.2.7
     Mock::given(method("GET"))
-        .and(path(format!("/grok-0.2.8-alpha.1-{platform}")))
+        .and(path(format!("/v0.2.8-alpha.1/oaw-0.2.8-alpha.1-{platform}")))
         .respond_with(ResponseTemplate::new(200).set_body_bytes(b"#!/bin/sh\nexit 0\n".to_vec()))
         .mount(&server)
         .await;
@@ -212,7 +212,7 @@ async fn internal_install_alpha_rollback_pointer_resolves_correctly() {
 
     let downloaded = test_home()
         .join("downloads")
-        .join(format!("grok-0.2.8-alpha.1-{platform}"));
+        .join(format!("oaw-0.2.8-alpha.1-{platform}"));
     assert!(
         downloaded.exists(),
         "alpha rollback target must be installed"
@@ -240,7 +240,7 @@ async fn internal_install_alpha_user_gets_newer_stable_after_stable_passes_alpha
         .mount(&server)
         .await;
     Mock::given(method("GET"))
-        .and(path(format!("/grok-0.2.7-{platform}")))
+        .and(path(format!("/v0.2.7/oaw-0.2.7-{platform}")))
         .respond_with(ResponseTemplate::new(200).set_body_bytes(b"#!/bin/sh\nexit 0\n".to_vec()))
         .mount(&server)
         .await;
@@ -253,7 +253,7 @@ async fn internal_install_alpha_user_gets_newer_stable_after_stable_passes_alpha
     assert!(
         test_home()
             .join("downloads")
-            .join(format!("grok-0.2.7-{platform}"))
+            .join(format!("oaw-0.2.7-{platform}"))
             .exists(),
         "alpha user should get the newer stable"
     );
@@ -427,14 +427,14 @@ async fn auto_update_target_npm_rollback_returns_none() {
 // installed is never downloaded a second time, but a stale running process still gets the relaunch signal
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Lay down what `install_internal_from_base` produces in the test GROK_HOME: `bin/grok -> ../downloads/grok-<version>-<platform>`.
+/// Lay down what `install_internal_from_base` produces in the test GROK_HOME: `bin/oaw -> ../downloads/oaw-<version>-<platform>`.
 fn fake_managed_install(version: &str) {
     let home = test_home();
     let downloads = home.join("downloads");
     let bin = home.join("bin");
     std::fs::create_dir_all(&downloads).unwrap();
     std::fs::create_dir_all(&bin).unwrap();
-    let name = format!("grok-{version}-{}", host_platform());
+    let name = format!("oaw-{version}-{}", host_platform());
     std::fs::write(downloads.join(&name), b"#!/bin/sh\nexit 0\n").unwrap();
     std::os::unix::fs::symlink(
         std::path::Path::new("../downloads").join(&name),

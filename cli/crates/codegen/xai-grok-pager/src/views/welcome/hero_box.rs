@@ -293,6 +293,9 @@ pub(super) fn render_hero_box(
     changelog_bullets: &[String],
     changelog_has_full_notes: bool,
     upgrade_cta: Option<&str>,
+    // First-run onboarding card. `Some` replaces the menu rows with the backend-choice card;
+    // the info slot above it keeps its own content so an announcement is never hidden by it.
+    onboarding: Option<&super::onboarding::OnboardingState>,
     #[cfg(feature = "local-workspace")] workspace_mode: Option<(
         super::WelcomeWorkspaceMode,
         bool,
@@ -393,15 +396,22 @@ pub(super) fn render_hero_box(
     #[cfg(not(feature = "local-workspace"))]
     let menu_area = layout.hero_menu;
 
-    let menu_rects = super::menu::render_menu(
-        menu_area,
-        buf,
-        theme,
-        menu_items,
-        selected,
-        mouse_pos,
-        menu_area.width,
-    );
+    let menu_rects = if let Some(state) = onboarding {
+        // The card owns the menu rows while first-run setup is pending. The caller sized
+        // `hero_menu` to `ONBOARDING_HEIGHT`, so it fits without further layout work; the
+        // returned rects feed the same click/hover hit-testing the menu uses.
+        super::onboarding::render_onboarding(menu_area, buf, theme, state.selected)
+    } else {
+        super::menu::render_menu(
+            menu_area,
+            buf,
+            theme,
+            menu_items,
+            selected,
+            mouse_pos,
+            menu_area.width,
+        )
+    };
     HeroBoxRects {
         menu_rects,
         changelog_cta_rect,

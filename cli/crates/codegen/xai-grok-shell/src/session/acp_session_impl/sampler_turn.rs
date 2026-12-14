@@ -969,11 +969,13 @@ impl SessionActor {
             .as_ref()
             .map(|am| am.grok_com_config().api_key_auth_disabled())
             .unwrap_or(false);
+        let gateway_api_key = self.models_manager.gateway_api_key();
         crate::agent::config::resolve_aux_model_sampling_config(
             slug,
             &models,
             &endpoints,
             session_key.as_deref(),
+            gateway_api_key.as_deref(),
             disable_api_key_auth,
             creds.alpha_test_key.clone(),
             creds.client_version.clone(),
