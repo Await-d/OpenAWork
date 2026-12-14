@@ -2,17 +2,28 @@ import type { CSSProperties } from 'react';
 
 /* ── tone config ─────────────────────────────────────────────── */
 
-const TONE_TINT: Record<string, string> = {
-  progress: 'var(--color-info, #3b82f6)',
-  block: 'var(--color-warning, #eab308)',
-  fail: 'var(--color-danger, #ef4444)',
-  done: 'var(--color-success, #22c55e)',
+/**
+ * 语义色 token 必须用 **实际存在** 的自定义属性名。
+ *
+ * 历史实现给这四档各写了一个「带 hex 兜底的 `var()`」，而兜底里引用的自定义属性在
+ * `apps/web/src/index.css` 的 36 个主题块中**从未定义过** ⇒ 按 CSS 规范兜底永远生效，
+ * 四个状态色实际等于硬编码色值：换主题不变，亮色主题下观感尤其错位。
+ * 仓库里真实可用的名字是 `--info` / `--warning` / `--danger` / `--success`。
+ *
+ * 同时刻意**不写兜底值**：兜底会把「token 改名 / 漏定义」这类问题静默吞掉，
+ * 让下一次改造又得靠肉眼在浏览器里发现。缺 token 就该露出原色，而不是伪装成正确。
+ */
+const TONE_TINT: Record<TeamInlineOpsCardProps['tone'], string> = {
+  progress: 'var(--info)',
+  block: 'var(--warning)',
+  fail: 'var(--danger)',
+  done: 'var(--success)',
 };
 
 /* ── style constants ─────────────────────────────────────────── */
 
-function cardStyle(tone: string): CSSProperties {
-  const tint = TONE_TINT[tone] ?? 'var(--fg-muted)';
+function cardStyle(tone: TeamInlineOpsCardProps['tone']): CSSProperties {
+  const tint = TONE_TINT[tone];
   return {
     display: 'flex',
     gap: 0,
@@ -30,8 +41,8 @@ const COLOR_BAR_STYLE: CSSProperties = {
   borderRadius: '10px 0 0 10px',
 };
 
-function colorBarTint(tone: string): CSSProperties {
-  return { background: TONE_TINT[tone] ?? 'var(--fg-muted)' };
+function colorBarTint(tone: TeamInlineOpsCardProps['tone']): CSSProperties {
+  return { background: TONE_TINT[tone] };
 }
 
 const BODY_WRAP: CSSProperties = {
@@ -108,9 +119,9 @@ function btnStyle(variant?: string): CSSProperties {
   if (variant === 'danger') {
     return {
       ...base,
-      background: 'color-mix(in srgb, var(--color-danger, #ef4444) 12%, transparent)',
-      color: 'var(--color-danger, #ef4444)',
-      borderColor: 'color-mix(in srgb, var(--color-danger, #ef4444) 25%, transparent)',
+      background: 'color-mix(in srgb, var(--danger) 12%, transparent)',
+      color: 'var(--danger)',
+      borderColor: 'color-mix(in srgb, var(--danger) 25%, transparent)',
     };
   }
   // ghost：颜色 / 边框 / 背景 / 光标与 :hover / :active / :focus-visible 状态交给
@@ -151,7 +162,7 @@ const ARTIFACT_BTN_STYLE: CSSProperties = {
 const DONE_NOTE_STYLE: CSSProperties = {
   fontSize: 10.5,
   fontWeight: 500,
-  color: 'var(--color-success, #22c55e)',
+  color: 'var(--success)',
   whiteSpace: 'nowrap',
 };
 
