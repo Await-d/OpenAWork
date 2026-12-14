@@ -111,6 +111,11 @@ const AUTH_MARKERS: readonly string[] = [
   'could not read username',
   'terminal prompts disabled',
   'permission denied (publickey)',
+  // 「读不到远端」：git 把「无凭据 / 无权限 / SSH 连不上」统一收敛成这句话
+  // （`fatal: Could not read from remote repository.`）。归到 `unknown` 会让面板
+  // 显示「服务器错误」，而用户唯一能做的动作其实是检查凭据 / 仓库权限 —— 所以
+  // 与 `auth_required` 同档（回归：`__tests__/workspace/git/remote.test.ts`）。
+  'could not read from remote repository',
 ];
 
 const REPO_CORRUPT_MARKERS: readonly string[] = [
