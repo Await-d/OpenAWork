@@ -216,7 +216,12 @@ export async function streamRoutes(app: FastifyInstance): Promise<void> {
         expireActionableNotificationsForSession({ sessionId, userId: user.sub });
       }
       // 作废交互后把状态收敛回真实值：无在途流 + 无 pending ⇒ idle。
-      await reconcileSessionRuntime({ sessionId, userId: user.sub });
+      // 停止路径必须跳过「刚派发」宽限期：宽限期会把刚 abort 的会话继续留在 paused。
+      await reconcileSessionRuntime({
+        sessionId,
+        userId: user.sub,
+        skipDispatchGrace: true,
+      });
       return reply.status(200).send({ stopped, cancelledPermissions, cancelledQuestions });
     },
   );
@@ -330,7 +335,12 @@ export async function streamRoutes(app: FastifyInstance): Promise<void> {
       // No in-flight request found — the stream may have ended without cleaning
       // up state_status；有在途流时刚停止的流也已结算。两种情况都在这里把
       // 状态收敛回真实值（无在途流 + 无 pending ⇒ idle），前端可直接恢复。
-      await reconcileSessionRuntime({ sessionId, userId: user.sub });
+      // 停止路径必须跳过「刚派发」宽限期：宽限期会把刚 abort 的会话继续留在 paused。
+      await reconcileSessionRuntime({
+        sessionId,
+        userId: user.sub,
+        skipDispatchGrace: true,
+      });
 
       return reply.status(200).send({
         stopped,
