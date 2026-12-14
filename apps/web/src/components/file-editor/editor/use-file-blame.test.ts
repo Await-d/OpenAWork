@@ -212,6 +212,50 @@ describe('useFileBlame', () => {
     expect(blameMock).toHaveBeenCalledTimes(1);
   });
 
+  it('失败后再滚动不重试（失败锁）', async () => {
+    blameMock.mockRejectedValue(new Error('请求体参数无效。'));
+    const { result } = renderBlame();
+    const fake = createFakeEditor({ lineCount: 400, visibleEnd: 30, visibleStart: 1 });
+    act(() => {
+      result.current.attach(fake.editor);
+    });
+    await waitFor(() => expect(result.current.error).toBe('请求体参数无效。'));
+    expect(blameMock).toHaveBeenCalledTimes(1);
+
+    // 滚到完全不同的区间：区间键变了，旧实现会再打一次必被拒绝的请求。
+    act(() => {
+      fake.scrollTo(300, 330);
+    });
+    expect(blameMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('绝对路径的 filePath 折算成工作区相对路径再请求', async () => {
+    const { result } = renderBlame({ filePath: '/repo/src/a.ts', workspacePath: '/repo' });
+    const fake = createFakeEditor({ lineCount: 100, visibleEnd: 30, visibleStart: 1 });
+    act(() => {
+      result.current.attach(fake.editor);
+    });
+    await waitFor(() => expect(blameMock).toHaveBeenCalledTimes(1));
+    // 网关 /workspace/git/blame 只收工作区相对路径，绝对路径会被 400。
+    expect(blameMock).toHaveBeenCalledWith('token-1', '/repo', 'src/a.ts', 1, 60);
+  });
+
+  it('工作区之外的 filePath 不请求（折不出相对路径）', () => {
+    for (const overrides of [
+      { filePath: '/other/src/a.ts', workspacePath: '/repo' },
+      { filePath: '/repo', workspacePath: '/repo' },
+      { filePath: '   ', workspacePath: '/repo' },
+    ] as const) {
+      blameMock.mockClear();
+      const { result } = renderBlame(overrides);
+      const fake = createFakeEditor({});
+      act(() => {
+        result.current.attach(fake.editor);
+      });
+      expect(blameMock).not.toHaveBeenCalled();
+    }
+  });
+
   it('切换文件后清空旧文件的注解（防串号）', async () => {
     const { result, rerender } = renderBlame();
     const fake = createFakeEditor({});

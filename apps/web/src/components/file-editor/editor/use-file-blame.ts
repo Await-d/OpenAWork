@@ -34,6 +34,7 @@ import {
   type BlameAnnotation,
   type BlameCoverage,
 } from './blame-model.js';
+import { getRelativePath, isAbsolutePath } from '../../../utils/workspace-path.js';
 
 export interface UseFileBlameOptions {
   readonly client: GitClient;
@@ -69,6 +70,37 @@ type BlameVisibleRangeKey = string;
 // 类型仍然来自 `monaco-editor` 的类型声明（`import type` 不产生运行时求值）。
 const EDITOR_OPTION_LINE_HEIGHT = 66;
 const CONTENT_WIDGET_POSITION_EXACT = 0;
+
+/**
+ * 归一下发给网关的 `filePath`。
+ *
+ * `/workspace/git/blame` **只接受工作区相对路径**：`routes/git.ts:2471` 的
+ * `sanitizeWorkspaceRelativePath` 对绝对路径一律返回 `null`，路由随即 400。
+ * 而 `OpenFile.path` 完全可能是绝对路径——聊天里点开一个绝对路径文件时
+ * `resolve-bare-filename.ts:158`（`if (isAbsolutePath(rawPath)) return rawPath;`）
+ * 会把它原样留在 `OpenFile.path` 上，`FileEditorPanel` 再原样传给本 hook。
+ *
+ * 不归一的后果不是「blame 不显示」而是「打开 blame 之后每个可见区都打一次必被
+ * 拒绝的请求」——开发日志里 23 条 `/workspace/git/blame` 400（其中 18 条挤在
+ * 同一秒）就是它。
+ *
+ * 折不出相对路径（跨工作区 / `~/` 家目录 / `.` 目录本身）时返回 `null`，调用方
+ * 据此**不请求**：宁可不显示 blame，也不发一条注定被拒的请求。
+ */
+function resolveBlameFilePath(filePath: string, workspacePath: string): string | null {
+  const trimmed = filePath.trim();
+  if (trimmed.length === 0) {
+    return null;
+  }
+  if (!isAbsolutePath(trimmed)) {
+    return trimmed;
+  }
+  const relative = getRelativePath(trimmed, workspacePath);
+  if (relative === null || relative.length === 0 || relative === '.') {
+    return null;
+  }
+  return relative;
+}
 
 const IDLE: FileBlameState = {
   annotations: new Map(),
@@ -203,6 +235,16 @@ export function useFileBlame({
   const widgetRef = useRef<{ refresh: () => void } | null>(null);
   /** 请求序号：切文件 / 关开关后，旧响应必须作废。 */
   const requestSeqRef = useRef(0);
+  /**
+   * 失败锁：本文件在本次开关周期内已经失败过，不再发任何请求。
+   *
+   * 文件头「3. 失败不重试」原本只有 `inflightRef`（单槽位、只在**完全相同的**
+   * 区间并发时生效）挡着，失败后区间既没进 `coverageRef`、也没留下「试过了」的
+   * 痕迹，于是下一次 `onDidScrollChange` 只要算出不同区间就再打一次——滚动不停，
+   * 请求不停。用户重新拨一次「行级归属」开关会走到下面的 reset effect，锁随之
+   * 解开，所以「失败后想再看一眼」仍然可行。
+   */
+  const failedRef = useRef(false);
 
   // 换文件 / 换工作区 / 关开关 → 全部清空。留着上一个文件的作者名比空白糟得多。
   useEffect(() => {
@@ -210,12 +252,16 @@ export function useFileBlame({
     linesRef.current = new Map();
     coverageRef.current = [];
     inflightRef.current = null;
+    failedRef.current = false;
     setState(IDLE);
   }, [enabled, filePath, workspacePath]);
 
   const ensureRange = useCallback(
     (range: { start: number; end: number }): void => {
       if (!enabled || !token || !workspacePath || !filePath) return;
+      if (failedRef.current) return;
+      const resolvedFilePath = resolveBlameFilePath(filePath, workspacePath);
+      if (resolvedFilePath === null) return;
       if (isRangeCovered(coverageRef.current, range)) return;
       const key = `${range.start}-${range.end}`;
       if (inflightRef.current === key) return;
@@ -225,7 +271,13 @@ export function useFileBlame({
 
       void (async () => {
         try {
-          const result = await client.blame(token, workspacePath, filePath, range.start, range.end);
+          const result = await client.blame(
+            token,
+            workspacePath,
+            resolvedFilePath,
+            range.start,
+            range.end,
+          );
           if (seq !== requestSeqRef.current) return;
           for (const line of result.lines) linesRef.current.set(line.line, line);
           coverageRef.current = mergeCoverage(coverageRef.current, range);
@@ -236,6 +288,9 @@ export function useFileBlame({
           widgetRef.current?.refresh();
         } catch (error) {
           if (seq !== requestSeqRef.current) return;
+          // 失败即锁定本文件（含「未提交」这类正常 4xx：整个文件都拿不到归属，
+          // 换个区间重试同样拿不到）。解绑见 reset effect。
+          failedRef.current = true;
           // 「文件还没提交」在网关侧是一个正常的 4xx，不是故障。这类文案有三种真实形态，
           // 都按「未跟踪」处理，避免把正常状态渲染成红色错误：
           //   - `fatal: no such ref: HEAD`（空仓库，git 原文）
