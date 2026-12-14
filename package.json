@@ -30,6 +30,7 @@
     "check:gateway-binary": "node scripts/check-gateway-binary-name-alignment.mjs",
     "check:doc-truncation": "node scripts/check-doc-truncation.mjs",
     "check:react-compiler": "node scripts/check-react-compiler-bailout.mjs",
+    "browser:plan": "bun services/agent-gateway/src/index.ts --print-browser-plan",
     "perf:session-list": "node scripts/perf/session-list-baseline.mjs",
     "typecheck": "bun run --workspaces --if-present typecheck",
     "test": "bun run --workspaces --if-present test",

@@ -2,7 +2,7 @@
 /**
  * 生成「多主题富内容矩阵」预览页：demo/markdown-theme-matrix.html
  *
- * 用途：把 Markdown 表格与 Mermaid 图表（含思维导图）在 8 套主题 × 明暗模式下的
+ * 用途：把 Markdown 表格与 Mermaid 图表（含思维导图）在 18 套主题 × 明暗模式下的
  * 真实渲染结果摆在一起，用于人工核对配色是否与主题协调。
  *
  * 关键点是**不复制任何样式或配色逻辑**：
@@ -48,6 +48,16 @@ const THEME_STYLES = [
   'carbon',
   'sunset',
   'ocean',
+  'spring',
+  'summer',
+  'autumn',
+  'winter',
+  'new-year',
+  'spring-festival',
+  'valentine',
+  'mid-autumn',
+  'halloween',
+  'christmas',
 ];
 const THEME_LABELS = {
   nebula: 'Nebula · 靛青琥珀',
@@ -58,6 +68,16 @@ const THEME_LABELS = {
   carbon: 'Carbon · 碳灰电光蓝',
   sunset: 'Sunset · 暮光紫橙',
   ocean: 'Ocean · 深海青蓝',
+  spring: 'Spring · 新芽桃花',
+  summer: 'Summer · 海盐阳光',
+  autumn: 'Autumn · 枫叶麦金',
+  winter: 'Winter · 冰蓝霜青',
+  'new-year': 'New Year · 午夜香槟',
+  'spring-festival': 'Spring Festival · 中国红',
+  valentine: 'Valentine · 酒红玫瑰',
+  'mid-autumn': 'Mid-Autumn · 月夜桂金',
+  halloween: 'Halloween · 暗夜南瓜',
+  christmas: 'Christmas · 松绿圣诞红',
 };
 
 /** token 字段 → CSS 变量名，与 theme-tokens.ts 的读取顺序保持一致。 */
@@ -502,7 +522,7 @@ ${markdownCss}
 </head>
 <body>
 <h1>富内容多主题渲染矩阵</h1>
-<p class="lead">同一份 Markdown 表格与 Mermaid 图表，在 8 套主题 × 明暗模式下的真实渲染结果。
+<p class="lead">同一份 Markdown 表格与 Mermaid 图表，在 18 套主题 × 明暗模式下的真实渲染结果。
 主题变量取自 <code>index.css</code>，富内容样式取自 <code>chat-message.css</code>，
 图表配色由 <code>buildMermaidTheme()</code> 实时计算，均非手写副本。</p>
 

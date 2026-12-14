@@ -313,21 +313,67 @@ native_stage_cleanup() {
   build_stage=''
 }
 
+# 暂存同步的排除清单——**唯一来源**。
+#
+# 预检（`--dry-run --stats`）与真实同步必须用同一份清单：两处各写一份时，预检
+# 估出的字节数会与实际拷贝脱节，出现「预检说够、同步照样把盘写满」，比不预检更糟。
+#
+# `cli/` 整体排除：它是上游 Rust crate（cargo 工程，不在 bun workspaces 里），
+# 网关的构建、发布、回滚都不依赖它。而一次 `cargo build` 的 target 目录实测 68 GB，
+# 留在同步范围里会让暂存拷贝直接超出剩余磁盘——现场就是 73.5 GB 要拷进 31 GB，
+# rsync 接收端写满磁盘后退出，发送端只报一句 `write error: Broken pipe (32)`。
+NATIVE_STAGE_RSYNC_EXCLUDES=(
+  --exclude '/.git/'
+  --exclude '/.builds/'
+  --exclude '/temp/'
+  --exclude '/deploy/'
+  --exclude '/.native-build-*'
+  --exclude 'node_modules/'
+  --exclude 'dist/'
+  --exclude '.expo/'
+  --exclude '/apps/desktop/src-tauri/target/'
+  --exclude '/cli/'
+  --exclude '*.tsbuildinfo'
+)
+
+# 同步前算清「要拷多少、能装多少」。
+#
+# 写满磁盘的代价不止本次构建失败：网关日志与 SQLite 的 WAL 也在同一分区，盘满时
+# 它们会一起写失败。而 rsync 在这种情形下给出的是一句 `Broken pipe (32)`——接收端
+# 写满即退出，发送端只看得到管道断开，根因和差额都不可见。这里用同一份排除清单做
+# 一次 `--dry-run --stats`，把「Total file size」当需求下限，另加 512 MiB 余量
+# 覆盖目录项、rsync 临时文件与同步期间的其他写入者。
+native_stage_reserve_space() {
+  local stage="$1" required_kb free_kb
+  # `|| true` 不可省：pipefail 下 rsync 非零退出会让整条赋值返回非零，
+  # `set -e` 随即终止脚本，下面的兜底分支就永远走不到。
+  required_kb="$(LC_ALL=C rsync -a --dry-run --stats \
+    "${NATIVE_STAGE_RSYNC_EXCLUDES[@]}" \
+    "${NATIVE_GATEWAY_REPO}/" "${stage}/" 2>/dev/null |
+    sed -n 's/^ *Total file size: *\([0-9][0-9,]*\) bytes$/\1/p' | tr -d ',')" || true
+  if [ -z "$required_kb" ]; then
+    # 估不出来不该拦住构建：让真实同步去暴露 rsync 的原始报错更有信息量。
+    native_log '无法估算同步体积，跳过磁盘空间预检。'
+    return 0
+  fi
+  required_kb=$((required_kb / 1024 + 1 + 512 * 1024))
+  free_kb="$(native_free_kb "$stage")"
+  if ((free_kb < required_kb)); then
+    native_log "同步需要 $((required_kb / 1024)) MiB（含 512 MiB 余量），可用 $((free_kb / 1024)) MiB，差 $(((required_kb - free_kb) / 1024)) MiB。"
+    native_log '可选出路：'
+    native_log "  ① 清理 Rust 构建缓存：cargo clean --manifest-path \"${NATIVE_GATEWAY_REPO}/cli/Cargo.toml\""
+    native_log "  ② 清理历史备份与构建暂存：${NATIVE_GATEWAY_BACKUP_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/OpenAWork/native-backups}、${NATIVE_GATEWAY_REPO}/.native-build-*"
+    native_die '磁盘空间不足，已放弃本次构建（线上产物未改动）。'
+  fi
+  native_log "同步体积预检：需要 $((required_kb / 1024)) MiB，可用 $((free_kb / 1024)) MiB。"
+}
+
 # 复制源码到暂存目录，排除必须从零生成或体积过大的内容。
 # 暂存目录放在仓库内部，因此与线上产物同一文件系统，后续 rename 才是瞬时完成的。
 native_stage_sync() {
   native_require rsync
-  rsync -a \
-    --exclude '/.git/' \
-    --exclude '/.builds/' \
-    --exclude '/temp/' \
-    --exclude '/deploy/' \
-    --exclude '/.native-build-*' \
-    --exclude 'node_modules/' \
-    --exclude 'dist/' \
-    --exclude '.expo/' \
-    --exclude '/apps/desktop/src-tauri/target/' \
-    --exclude '*.tsbuildinfo' \
+  native_stage_reserve_space "$build_stage"
+  rsync -a "${NATIVE_STAGE_RSYNC_EXCLUDES[@]}" \
     "${NATIVE_GATEWAY_REPO}/" "${build_stage}/"
 }
 

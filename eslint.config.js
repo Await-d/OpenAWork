@@ -220,6 +220,9 @@ export default [
         clearInterval: 'readonly',
         URL: 'readonly',
         URLSearchParams: 'readonly',
+        // 运维脚本用 `AbortSignal.timeout()` 给 fetch 设上界（cli-egress.mjs 等）；
+        // Node 18+ 是全局，浏览器同名。不登记会被 no-undef 判错。
+        AbortSignal: 'readonly',
         // 测量耗时必须用单调时钟（见 services/agent-gateway/AGENTS.md 的
         // 「SQL 慢语句探针用单调时钟」）：墙上时钟会被系统时间调整影响。
         // 这是 Node 全局，不是浏览器专有，脚本里用它是对的。
@@ -262,6 +265,8 @@ export default [
       // 独立运行的运维脚本（`bun scripts/db/shrink-session-logs.ts`），不在任何 tsconfig
       // 的 project service 范围内；与 `scripts/diagnose-mcp-tools.ts` 同类，故不入类型感知 lint。
       'scripts/db/shrink-session-logs.ts',
+      // 一次性运维脚本（整库 VACUUM / 行数截断），同样独立于工作区 tsconfig。
+      'scripts/compact-gateway-db.ts',
     ],
   },
 ];
