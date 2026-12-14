@@ -1,14 +1,6 @@
 import { Buffer } from 'node:buffer';
 
-import type {
-  CDPSession,
-  ConsoleMessage,
-  Frame,
-  Page,
-  PageScreenshotOptions,
-  Request,
-  Response,
-} from 'playwright';
+import type { CDPSession, Frame, Page, PageScreenshotOptions, Request, Response } from 'playwright';
 
 import {
   BrowserAutomationError,
@@ -54,24 +46,26 @@ const NAVIGATION_SETTLE_DELAY_MS = 150;
 const NAVIGATION_TITLE_RETRY_DELAY_MS = 50;
 
 /**
- * 关联 CDP 原始栈时的 FIFO 上限。
+ * console 采集只走 CDP 一条通道（`Runtime.consoleAPICalled`）。
  *
- * Playwright 的 `page.on('console')` 不暴露栈，而 CDP 的 `Runtime.consoleAPICalled`
- * 有；两侧事件在同一轮 I/O 中先后到达，因此以「最近 64 条 CDP console 样本」的 FIFO
- * 按 level 顺序匹配。溢出时淘汰最旧样本，被淘汰调用对应的 console 事件将退化为
- * 不带栈下发（宁缺毋滥，避免把错误的栈安到别的调用上）。
+ * 早期实现是双通道：Playwright 的 `page.on('console')` 提供 text、CDP 提供 stack，
+ * 两者靠「按 level 从 64 条 FIFO 里找第一条同 level 的样本」配对。那本质上是启发式——
+ * 同 level 连续多条时可能错配或退化为无栈，`Runtime.enable` 的重放还会往 FIFO 里
+ * 混入旧样本。CDP 事件本身就同时携带 `type` / `args` / `stackTrace`，因此改为单通道：
+ * 自己在本地把 `args` 序列化成 text，text 与 stack 天然属于同一条消息，不存在配对。
  */
-const CDP_CONSOLE_FIFO_LIMIT = 64;
-
-/** 未捕获异常样本的 FIFO 上限（异常频率低，取更小值即可）。 */
-const CDP_EXCEPTION_FIFO_LIMIT = 16;
 
 /**
- * 关联重试上限。两侧事件偶发落在不同的 I/O 轮次，因此匹配失败时最多重试
- * `CORRELATION_RETRY_LIMIT` 次、每次间隔 `CORRELATION_RETRY_DELAY_MS`；仍失败才回退为无栈。
+ * 单条 console 参数的文本上限（字符）。CDP 的 `preview` / `description` 对大对象可能
+ * 给出几 KB 的串，而一条日志里通常有多个参数；不截断会让单条日志撑爆 WS 帧。
  */
-const CORRELATION_RETRY_LIMIT = 3;
-const CORRELATION_RETRY_DELAY_MS = 10;
+const CONSOLE_ARG_MAX_CHARS = 400;
+
+/** 单条 console 日志拼装后的总长度上限。 */
+const CONSOLE_TEXT_MAX_CHARS = 8_000;
+
+/** `preview.properties` 最多展开几项，超出用 `…` 收尾。 */
+const CONSOLE_PREVIEW_MAX_PROPS = 20;
 
 /** 「不可滚动」的兜底指标：读取失败 / 页面还没有文档时返回。 */
 const EMPTY_SCROLL_METRICS: BrowserLiveScrollMetrics = {
@@ -159,13 +153,46 @@ interface CdpStackTrace {
 
 interface CdpConsoleApiCalledEvent {
   type?: string;
+  /** 调用参数；序列化后就是日志正文。 */
+  args?: CdpRemoteObject[];
   stackTrace?: CdpStackTrace;
 }
 
 interface CdpExceptionThrownEvent {
   exceptionDetails?: {
+    /** `Uncaught` / `Uncaught (in promise)` 这类描述，没有 `exception` 时的兜底。 */
+    text?: string;
     stackTrace?: CdpStackTrace;
+    /** 抛出的异常对象；`description` 形如 `Error: boom\n    at …`。 */
+    exception?: CdpRemoteObject;
   };
+}
+
+/**
+ * CDP `Runtime.RemoteObject` 的子集：只声明序列化用得到的字段。
+ *
+ * 不引入 `devtools-protocol` 的类型包——这里的契约是「CDP 可能不给我们任何字段」，
+ * 全部按可选处理，缺失时退化为可读占位而不是抛错。
+ */
+interface CdpRemoteObject {
+  type?: string;
+  subtype?: string;
+  className?: string;
+  value?: unknown;
+  /** `NaN` / `Infinity` / `-0` / bigint 这类 JSON 表达不了的值。 */
+  unserializableValue?: string;
+  description?: string;
+  preview?: CdpObjectPreview;
+}
+
+interface CdpObjectPreview {
+  overflow?: boolean;
+  properties?: Array<{
+    name?: string;
+    type?: string;
+    subtype?: string;
+    value?: string;
+  }>;
 }
 
 /** 把 CDP 栈归一为线路/解析器共用的 `RawStackFrame`（保持 0-based）。 */
@@ -184,22 +211,18 @@ function normalizeCdpCallFrames(stackTrace: CdpStackTrace | undefined): RawStack
   return frames;
 }
 
-interface CdpConsoleSample {
-  level: BrowserLiveConsoleLevel;
-  stack: RawStackFrame[] | null;
-}
-
 interface PendingConsoleEvent {
   level: BrowserLiveConsoleLevel;
   text: string;
   timestamp: number;
-  attempts: number;
+  /** 与 `text` 同源的调用栈：单通道下不存在配对，拿到即属于这条日志。 */
+  stack: RawStackFrame[] | null;
 }
 
 interface PendingPageErrorEvent {
   message: string;
   timestamp: number;
-  attempts: number;
+  stack: RawStackFrame[] | null;
 }
 
 function normalizeConsoleLevel(type: string): BrowserLiveConsoleLevel {
@@ -216,6 +239,101 @@ function normalizeConsoleLevel(type: string): BrowserLiveConsoleLevel {
     default:
       return 'log';
   }
+}
+
+/** 按字符数截断并补省略号；不处理代理对——只求不把 WS 帧撞爆。 */
+function truncateText(value: string, max: number): string {
+  return value.length <= max ? value : `${value.slice(0, max)}…`;
+}
+
+/**
+ * 把一个 CDP `RemoteObject` 转成可读文本。
+ *
+ * **纯本地拼装，不额外发 CDP 命令**：对象的详细结构需要 `Runtime.callFunctionOn`
+ * 才能拿到，而一条日志里可能带多个对象、日志又是成百上千条的量级——逐条往返会把
+ * 网关 CPU 与 WS 带宽一起吃掉，直接压低实时画面帧率。因此只用 CDP 随事件送来的
+ * `value` / `unserializableValue` / `preview` / `description` 三档信息。
+ */
+function formatRemoteObject(remote: CdpRemoteObject | undefined): string {
+  if (remote === undefined) return 'undefined';
+  if (remote.type === 'undefined') return 'undefined';
+  // `typeof null === 'object'`，只能靠 subtype 区分。
+  if (remote.type === 'object' && remote.subtype === 'null') return 'null';
+  if (remote.unserializableValue !== undefined) return remote.unserializableValue;
+
+  const value = remote.value;
+  if (typeof value === 'string') return truncateText(value, CONSOLE_ARG_MAX_CHARS);
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+  if (value !== undefined) {
+    try {
+      const serialized = JSON.stringify(value);
+      // `JSON.stringify` 对函数 / symbol 返回 `undefined`：这类值没有 JSON 形态。
+      if (typeof serialized === 'string') {
+        return truncateText(serialized, CONSOLE_ARG_MAX_CHARS);
+      }
+    } catch {
+      // 循环引用 / BigInt：CDP 一般已用 `preview` 表达结构，这里只需一个明确占位，
+      // 不要退回 `String(value)`——那会得到没有信息量的 `[object Object]`。
+    }
+    return '[unserializable]';
+  }
+
+  // 没有 `value` 的对象：优先用 preview 拼一个 `{a: 1, b: "x"}` 形状，
+  // 它与 DevTools 控制台看到的一致，且不需要额外往返。
+  const properties = remote.preview?.properties;
+  if (properties !== undefined && properties.length > 0) {
+    const shown = properties.slice(0, CONSOLE_PREVIEW_MAX_PROPS);
+    const parts = shown.map((property) => {
+      const name = property.name ?? '?';
+      const rendered = property.value ?? property.subtype ?? property.type ?? '';
+      return `${name}: ${rendered}`;
+    });
+    const overflow = properties.length > shown.length || remote.preview?.overflow === true;
+    const body = `${parts.join(', ')}${overflow ? ', …' : ''}`;
+    return truncateText(`{${body}}`, CONSOLE_ARG_MAX_CHARS);
+  }
+
+  if (typeof remote.description === 'string' && remote.description.length > 0) {
+    return truncateText(remote.description, CONSOLE_ARG_MAX_CHARS);
+  }
+  if (typeof remote.className === 'string' && remote.className.length > 0) {
+    return truncateText(remote.className, CONSOLE_ARG_MAX_CHARS);
+  }
+  return remote.type ?? 'unknown';
+}
+
+/**
+ * 把 `Runtime.consoleAPICalled` 的 `args` 拼成日志正文。
+ *
+ * 多参数用空格连接，与浏览器 DevTools 与 Playwright 的 `message.text()` 一致；
+ * 字符串不加引号（否则最常见的 `console.log('hello')` 会变成 `'hello'`）。
+ */
+function formatConsoleArgs(args: CdpRemoteObject[] | undefined): string {
+  if (args === undefined || args.length === 0) return '';
+  const joined = args.map((arg) => formatRemoteObject(arg)).join(' ');
+  return truncateText(joined, CONSOLE_TEXT_MAX_CHARS);
+}
+
+/**
+ * 从 `Runtime.exceptionThrown` 提取异常消息。
+ *
+ * `exception.description` 形如 `Error: boom\n    at foo (x.js:2:9)`，取第一行就是
+ * Playwright `pageerror` 的 `error.message`；没有 `exception` 时回落到 `text`
+ * （`Uncaught` / `Uncaught (in promise)`）。
+ */
+function formatExceptionMessage(details: CdpExceptionThrownEvent['exceptionDetails']): string {
+  const description = details?.exception?.description;
+  if (typeof description === 'string' && description.length > 0) {
+    const firstLine = description.split('\n')[0]?.trim();
+    if (firstLine !== undefined && firstLine.length > 0) {
+      return truncateText(firstLine, CONSOLE_TEXT_MAX_CHARS);
+    }
+  }
+  const text = details?.text;
+  if (typeof text === 'string' && text.length > 0) {
+    return truncateText(text, CONSOLE_TEXT_MAX_CHARS);
+  }
+  return 'Uncaught error';
 }
 
 function toAttributeRecord(attributes: string[] | undefined): Record<string, string> {
@@ -517,8 +635,6 @@ export class BrowserLiveSession {
   /** 弹窗接管串行化：连点多个链接时按出现顺序导航，避免互相打断。 */
   private popupChain: Promise<void> = Promise.resolve();
 
-  private readonly cdpConsoleFifo: CdpConsoleSample[] = [];
-  private readonly cdpExceptionFifo: Array<RawStackFrame[] | null> = [];
   private readonly pendingConsoleEvents: PendingConsoleEvent[] = [];
   private readonly pendingPageErrorEvents: PendingPageErrorEvent[] = [];
   private consoleFlushTimer: ReturnType<typeof setTimeout> | null = null;
@@ -850,6 +966,16 @@ export class BrowserLiveSession {
     options: BrowserLiveNodeAtPointOptions = {},
   ): Promise<BrowserLiveNodeInfo | null> {
     const cdp = this.requireCdp();
+    // 视口刚覆写、画面还在收敛时，调用方给的坐标是按**旧画面**换算出来的：服务端此刻
+    // 的 DOM 已按新视口布局，两者不是同一个坐标系。此时**不能等**——等收敛完成也不会
+    // 让旧坐标变正确，只会把「偏移的结果」推迟几百毫秒再返回。直接拒绝，让用户等画面
+    // 稳定后重新点一次，比给一个对不上的元素好。
+    const convergence = this.deviceConvergence;
+    if (convergence !== null && !convergence.isSettled()) {
+      throw new BrowserAutomationError(
+        'Element picking is paused while the preview viewport is still converging; retry once the picture settles.',
+      );
+    }
     await cdp.send('DOM.enable');
     await cdp.send('CSS.enable');
     await cdp.send('DOM.getDocument', { depth: 0 });
@@ -971,7 +1097,6 @@ export class BrowserLiveSession {
     this.clearConsoleFlushTimer();
     this.pendingConsoleEvents.length = 0;
     this.pendingPageErrorEvents.length = 0;
-    this.resetCdpStackBuffers();
     this.stopDeviceConvergence();
 
     const automation = this.automation;
@@ -1023,29 +1148,9 @@ export class BrowserLiveSession {
   }
 
   private attachPageListeners(page: Page): void {
-    const onConsole = (message: ConsoleMessage): void => {
-      this.pendingConsoleEvents.push({
-        level: normalizeConsoleLevel(message.type()),
-        text: message.text(),
-        timestamp: Date.now(),
-        attempts: 0,
-      });
-      this.scheduleConsoleFlush();
-    };
-    page.on('console', onConsole);
-    this.detachers.push(() => page.off('console', onConsole));
-
-    const onPageError = (error: Error): void => {
-      this.pendingPageErrorEvents.push({
-        message: error.message,
-        timestamp: Date.now(),
-        attempts: 0,
-      });
-      this.scheduleConsoleFlush();
-    };
-    page.on('pageerror', onPageError);
-    this.detachers.push(() => page.off('pageerror', onPageError));
-
+    // console / pageerror 不在这里采：它们是 `Runtime.consoleAPICalled` /
+    // `Runtime.exceptionThrown` 的职责（见 `attachCdpListeners`）。两条通道并存时
+    // text 与 stack 分属不同事件、只能靠 level 猜配对，因此已收归 CDP 单通道。
     const onRequest = (request: Request): void => {
       this.requestStartTimes.set(request, Date.now());
       this.emitRequest(request);
@@ -1110,18 +1215,28 @@ export class BrowserLiveSession {
     this.detachers.push(() => cdp.off('Page.screencastFrame', onScreencastFrame));
 
     const onRuntimeConsole = (payload: CdpConsoleApiCalledEvent): void => {
+      // text 与 stack 来自同一个 CDP 事件，天然属于同一条日志：不需要 FIFO 配对，
+      // 也不存在「同 level 连续多条时错配」这类失败模式。
       const stack = normalizeCdpCallFrames(payload.stackTrace);
-      this.pushConsoleSample({
+      this.pendingConsoleEvents.push({
         level: normalizeConsoleLevel(payload.type ?? 'log'),
+        text: formatConsoleArgs(payload.args),
+        timestamp: Date.now(),
         stack: stack.length > 0 ? stack : null,
       });
+      this.scheduleConsoleFlush();
     };
     cdp.on('Runtime.consoleAPICalled', onRuntimeConsole);
     this.detachers.push(() => cdp.off('Runtime.consoleAPICalled', onRuntimeConsole));
 
     const onRuntimeException = (payload: CdpExceptionThrownEvent): void => {
       const stack = normalizeCdpCallFrames(payload.exceptionDetails?.stackTrace);
-      this.pushExceptionSample(stack.length > 0 ? stack : null);
+      this.pendingPageErrorEvents.push({
+        message: formatExceptionMessage(payload.exceptionDetails),
+        timestamp: Date.now(),
+        stack: stack.length > 0 ? stack : null,
+      });
+      this.scheduleConsoleFlush();
     };
     cdp.on('Runtime.exceptionThrown', onRuntimeException);
     this.detachers.push(() => cdp.off('Runtime.exceptionThrown', onRuntimeException));
@@ -1138,58 +1253,21 @@ export class BrowserLiveSession {
     }
   }
 
-  private pushConsoleSample(sample: CdpConsoleSample): void {
-    this.cdpConsoleFifo.push(sample);
-    if (this.cdpConsoleFifo.length > CDP_CONSOLE_FIFO_LIMIT) {
-      this.cdpConsoleFifo.shift();
-    }
-  }
-
-  private pushExceptionSample(stack: RawStackFrame[] | null): void {
-    this.cdpExceptionFifo.push(stack);
-    if (this.cdpExceptionFifo.length > CDP_EXCEPTION_FIFO_LIMIT) {
-      this.cdpExceptionFifo.shift();
-    }
-  }
-
   /**
-   * 按 level 从 CDP console FIFO 取一条样本并移除。
-   * `undefined` = 尚未拿到（等延迟 flush 重试）；`null` = 命中但无栈；数组 = 命中且有栈。
-   * 若 FIFO 非空但没有任何同 level 样本，则视为无法可靠关联，返回 `undefined`。
+   * 把 console / pageerror 的 emit 推到下一个宏任务。
+   *
+   * 单通道之后不再需要「等配对」，延迟的唯一作用是**批量**：首屏日志洪峰时把成百条
+   * 事件合并成一轮 `Promise.all`，避免逐条 `await resolveStackFrames` 把网关事件循环
+   * 切碎。
    */
-  private takeConsoleSample(level: BrowserLiveConsoleLevel): RawStackFrame[] | null | undefined {
-    const index = this.cdpConsoleFifo.findIndex((sample) => sample.level === level);
-    if (index === -1) {
-      return undefined;
-    }
-    const [sample] = this.cdpConsoleFifo.splice(index, 1);
-    return sample?.stack ?? null;
-  }
-
-  /** 取最早的未捕获异常样本；`undefined` = 尚未拿到，`null` = 命中但无栈。 */
-  private takeExceptionSample(): RawStackFrame[] | null | undefined {
-    const [sample] = this.cdpExceptionFifo.splice(0, 1);
-    return sample;
-  }
-
-  private resetCdpStackBuffers(): void {
-    this.cdpConsoleFifo.length = 0;
-    this.cdpExceptionFifo.length = 0;
-  }
-
-  /**
-   * Playwright 的事件先于本会话的 CDP 事件到达（同一轮 I/O），因此把 emit 延迟到
-   * 下一个宏任务：此时 `Runtime.consoleAPICalled` / `Runtime.exceptionThrown` 已入 FIFO，
-   * 可以一次性发出带完整栈的事件（单一 emit，不重复、不重排 console 序列）。
-   */
-  private scheduleConsoleFlush(delayMs = 0): void {
+  private scheduleConsoleFlush(): void {
     if (this.consoleFlushTimer !== null) {
       return;
     }
     this.consoleFlushTimer = setTimeout(() => {
       this.consoleFlushTimer = null;
       void this.flushPendingEvents();
-    }, delayMs);
+    }, 0);
   }
 
   private clearConsoleFlushTimer(): void {
@@ -1206,6 +1284,9 @@ export class BrowserLiveSession {
     }
     this.flushingPendingEvents = true;
     try {
+      // 循环而不是单次：flush 期间新到达的事件会在下一轮被吃掉，不会滞留在队列里
+      // 等下一次 timer（那可能永远不会来——`scheduleConsoleFlush` 在 timer 已存在时
+      // 会早退）。
       for (;;) {
         const consoles = this.pendingConsoleEvents.splice(0, this.pendingConsoleEvents.length);
         const pageErrors = this.pendingPageErrorEvents.splice(
@@ -1216,65 +1297,19 @@ export class BrowserLiveSession {
           return;
         }
 
-        // 从队首按顺序关联；一旦某条尚未拿到 CDP 样本，就把它及其后的全部挂起，
-        // 保证不会让后续事件越过它、也不会把栈错配到别的调用上。
-        const matchedConsoles: Array<{
-          pending: PendingConsoleEvent;
-          stack: RawStackFrame[] | null;
-        }> = [];
-        let consoleHoldFrom = -1;
-        for (let index = 0; index < consoles.length; index += 1) {
-          const pending = consoles[index];
-          if (pending === undefined) continue;
-          const sample = this.takeConsoleSample(pending.level);
-          if (sample === undefined && pending.attempts < CORRELATION_RETRY_LIMIT) {
-            pending.attempts += 1;
-            consoleHoldFrom = index;
-            break;
-          }
-          matchedConsoles.push({ pending, stack: sample ?? null });
-        }
-        if (consoleHoldFrom >= 0) {
-          this.pendingConsoleEvents.unshift(...consoles.slice(consoleHoldFrom));
-        }
-
-        const matchedErrors: Array<{
-          pending: PendingPageErrorEvent;
-          stack: RawStackFrame[] | null;
-        }> = [];
-        let errorHoldFrom = -1;
-        for (let index = 0; index < pageErrors.length; index += 1) {
-          const pending = pageErrors[index];
-          if (pending === undefined) continue;
-          const sample = this.takeExceptionSample();
-          if (sample === undefined && pending.attempts < CORRELATION_RETRY_LIMIT) {
-            pending.attempts += 1;
-            errorHoldFrom = index;
-            break;
-          }
-          matchedErrors.push({ pending, stack: sample ?? null });
-        }
-        if (errorHoldFrom >= 0) {
-          this.pendingPageErrorEvents.unshift(...pageErrors.slice(errorHoldFrom));
-        }
-
+        // `Promise.all` 保序：source map 解析是并发的，emit 顺序仍是产生顺序。
         const consoleEvents = await Promise.all(
-          matchedConsoles.map(({ pending, stack }) => this.buildConsoleEvent(pending, stack)),
+          consoles.map((pending) => this.buildConsoleEvent(pending)),
         );
         for (const event of consoleEvents) {
           this.emit(event);
         }
 
         const pageErrorEvents = await Promise.all(
-          matchedErrors.map(({ pending, stack }) => this.buildPageErrorEvent(pending, stack)),
+          pageErrors.map((pending) => this.buildPageErrorEvent(pending)),
         );
         for (const event of pageErrorEvents) {
           this.emit(event);
-        }
-
-        if (this.pendingConsoleEvents.length > 0 || this.pendingPageErrorEvents.length > 0) {
-          this.scheduleConsoleFlush(CORRELATION_RETRY_DELAY_MS);
-          return;
         }
       }
     } finally {
@@ -1292,7 +1327,6 @@ export class BrowserLiveSession {
    */
   private async buildConsoleEvent(
     pending: PendingConsoleEvent,
-    stack: RawStackFrame[] | null | undefined,
   ): Promise<Extract<BrowserLiveEvent, { type: 'console' }>> {
     const event: Extract<BrowserLiveEvent, { type: 'console' }> = {
       type: 'console',
@@ -1302,10 +1336,10 @@ export class BrowserLiveSession {
       // 带上产出这条日志时的页面代次：客户端据此丢弃「属于上一个页面」的迟到日志。
       generation: this.navigationGeneration,
     };
-    if (stack && stack.length > 0) {
-      event.stack = stack;
+    if (pending.stack !== null && pending.stack.length > 0) {
+      event.stack = pending.stack;
       if (shouldResolveSourceMap(pending.level)) {
-        event.sourceMappedStack = await resolveStackFrames(stack);
+        event.sourceMappedStack = await resolveStackFrames(pending.stack);
       }
     }
     return event;
@@ -1313,16 +1347,15 @@ export class BrowserLiveSession {
 
   private async buildPageErrorEvent(
     pending: PendingPageErrorEvent,
-    stack: RawStackFrame[] | null | undefined,
   ): Promise<Extract<BrowserLiveEvent, { type: 'pageerror' }>> {
     const event: Extract<BrowserLiveEvent, { type: 'pageerror' }> = {
       type: 'pageerror',
       message: pending.message,
       timestamp: pending.timestamp,
     };
-    if (stack && stack.length > 0) {
-      event.stack = stack;
-      event.sourceMappedStack = await resolveStackFrames(stack);
+    if (pending.stack !== null && pending.stack.length > 0) {
+      event.stack = pending.stack;
+      event.sourceMappedStack = await resolveStackFrames(pending.stack);
     }
     return event;
   }
@@ -1403,9 +1436,6 @@ export class BrowserLiveSession {
   private scheduleNavigation(frame: Frame): void {
     const page = this.page;
     if (!page || frame !== page.mainFrame()) return;
-
-    // 主文档提交后旧文档的 CDP 样本不再可信（含 Runtime.enable 的重放），清空避免错配。
-    this.resetCdpStackBuffers();
 
     this.navigationGeneration += 1;
     const generation = this.navigationGeneration;

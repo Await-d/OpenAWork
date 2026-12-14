@@ -68,8 +68,37 @@ const EXTRACTION_PATTERNS: ExtractionPattern[] = [
   },
 ];
 
+/**
+ * 同 pattern 的多条候选需要各自不同的 key 才能共存于正式记忆表，因此保留历史后缀语义
+ * （首条无后缀、后续 `_N`）。
+ *
+ * 注意：**去重不能依赖 key**——后缀由「本 pattern 内第几个匹配」决定，同一句话在不同
+ * 轮次里只要前后多/少一条匹配就会在 `user_instruction` 与 `user_instruction_1` 之间漂移。
+ * 内容级去重统一在 `createMemoryProposal` 里按 type + 规范化 value 判定。
+ */
 function makeKeyUnique(baseKey: string, index: number): string {
   return index === 0 ? baseKey : `${baseKey}_${index}`;
+}
+
+const MIN_VALUE_LENGTH = 2;
+const MAX_VALUE_LENGTH = 500;
+
+/**
+ * 候选值收口。
+ *
+ * `(.+)` 抓到的是「触发词之后的整段文字」，很容易把一段粘贴内容、代码块或纯符号当成
+ * 一条记忆。这里只做低风险的硬性过滤：单行、长度在区间内、含至少一个文字/数字字符。
+ * 语义层面的「值不值得问」仍由 `shouldAskForMemoryConfirmation` 负责。
+ */
+function normalizeExtractedValue(raw: string): string | null {
+  const firstLine = raw.split(/\r?\n/)[0]?.trim() ?? '';
+  if (firstLine.length < MIN_VALUE_LENGTH || firstLine.length > MAX_VALUE_LENGTH) {
+    return null;
+  }
+  if (!/[\p{L}\p{N}]/u.test(firstLine)) {
+    return null;
+  }
+  return firstLine;
 }
 
 export function extractMemoriesFromText(text: string): ExtractedMemoryCandidate[] {
@@ -86,8 +115,8 @@ export function extractMemoriesFromText(text: string): ExtractedMemoryCandidate[
     let matchIndex = 0;
 
     while ((match = regex.exec(text)) !== null) {
-      const value = pattern.valueExtractor(match);
-      if (!value || value.length < 2 || value.length > 500) {
+      const value = normalizeExtractedValue(pattern.valueExtractor(match));
+      if (value === null) {
         continue;
       }
 

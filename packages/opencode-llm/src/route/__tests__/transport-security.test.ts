@@ -74,10 +74,10 @@ describe('transport security boundaries', () => {
     'http://[fe80::1]/v1',
     'http://100.100.100.200/latest',
     'http://metadata.google.internal/v1',
-  ])('rejects unsafe provider baseURL %s', (baseURL) => {
-    expect(() =>
-      OpenAI.configure({ apiKey: 'fixture-key', baseURL }).model('fixture-model'),
-    ).toThrow(/受限制的本地或内网地址/);
+  ])('allows local/private provider baseURL %s without any opt-in', (baseURL) => {
+    const model = OpenAI.configure({ apiKey: 'fixture-key', baseURL }).model('fixture-model');
+
+    expect(model.route.endpoint.baseURL).toBe(baseURL);
   });
 
   it('allows a public HTTPS proxy with the provider API prefix', () => {
@@ -87,37 +87,42 @@ describe('transport security boundaries', () => {
     expect(model.route.endpoint.baseURL).toBe(baseURL);
   });
 
-  it('rejects unsafe legacy provider configuration before model creation', () => {
-    expect(() =>
+  it('accepts a localhost base URL in legacy provider configuration', () => {
+    expect(
       ProviderConfigSchema.parse({
         apiKey: 'sk-fixture-key',
         baseUrl: 'https://localhost/v1',
-      }),
-    ).toThrow(/受限制的本地或内网地址/);
+      }).baseUrl,
+    ).toBe('https://localhost/v1');
   });
 
-  it('rejects unsafe generic provider HTTP configuration', () => {
-    expect(() => HttpConfigSchema.parse({ baseURL: 'https://[::1]/v1' })).toThrow(
-      /受限制的本地或内网地址/,
+  it('still rejects non-http(s) base URLs in legacy provider configuration', () => {
+    expect(() =>
+      ProviderConfigSchema.parse({
+        apiKey: 'sk-fixture-key',
+        baseUrl: 'ftp://provider.example/v1',
+      }),
+    ).toThrow(/必须使用 http 或 https 协议/);
+  });
+
+  it('accepts a loopback generic provider HTTP configuration', () => {
+    expect(HttpConfigSchema.parse({ baseURL: 'https://[::1]/v1' }).baseURL).toBe(
+      'https://[::1]/v1',
     );
   });
 
-  it('allows an explicitly opted-in loopback fixture without allowing RFC1918 hosts', () => {
-    const baseURL = 'http://127.0.0.1:8080/v1';
-    const model = OpenAI.configure({
-      apiKey: 'fixture-key',
-      baseURL,
-      allowInsecureLocalhost: true,
-    }).model('fixture-model');
+  it('allows loopback and RFC1918 hosts without any opt-in', () => {
+    const loopback = 'http://127.0.0.1:8080/v1';
+    const lan = 'http://192.168.1.10/v1';
 
-    expect(model.route.endpoint.baseURL).toBe(baseURL);
-    expect(() =>
-      OpenAI.configure({
-        apiKey: 'fixture-key',
-        baseURL: 'http://192.168.1.10/v1',
-        allowInsecureLocalhost: true,
-      }),
-    ).toThrow(/受限制的本地或内网地址/);
+    expect(
+      OpenAI.configure({ apiKey: 'fixture-key', baseURL: loopback }).model('fixture-model').route
+        .endpoint.baseURL,
+    ).toBe(loopback);
+    expect(
+      OpenAI.configure({ apiKey: 'fixture-key', baseURL: lan }).model('fixture-model').route
+        .endpoint.baseURL,
+    ).toBe(lan);
   });
 
   it.each([
@@ -135,8 +140,8 @@ describe('transport security boundaries', () => {
       }),
     () => OpenRouter.configure({ apiKey: 'fixture-key', baseURL: 'https://localhost/v1' }),
     () => XAI.configure({ apiKey: 'fixture-key', baseURL: 'https://localhost/v1' }),
-  ])('rejects unsafe provider route baseURL during configuration', (configure) => {
-    expect(configure).toThrow(/受限制的本地或内网地址/);
+  ])('accepts local baseURL during provider route configuration', (configure) => {
+    expect(configure).not.toThrow();
   });
 
   it('disables fetch redirects for provider requests', async () => {

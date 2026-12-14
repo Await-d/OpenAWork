@@ -2095,6 +2095,23 @@ export {
   resolveChannelCapabilityToolGroup,
 } from './channel-capability-tool-groups.js';
 
+// 能力目录去重：**唯一实现**。网关（`/capabilities`、提示词能力目录、会话概览）
+// 与前端（`/` 触发的能力候选列表）都从这里取同一套判定标准，避免两端各写一份
+// 归一化/优先级、随后漂移成「同一技能在两个视图里是两行」。
+export type {
+  CapabilityDedupeOptions,
+  CapabilityDedupeResult,
+  CapabilityDedupeDroppedEntry,
+} from './capability-dedupe.js';
+export {
+  CAPABILITY_SOURCE_PRIORITY,
+  UNKNOWN_CAPABILITY_SOURCE_PRIORITY,
+  dedupeCapabilities,
+  dedupeCapabilitiesByLabel,
+  normalizeCapabilityLabel,
+  resolveCapabilitySourcePriority,
+} from './capability-dedupe.js';
+
 export type { ServerTimestampInput } from './server-timestamp.js';
 export {
   SQLITE_UTC_DATETIME_PATTERN,

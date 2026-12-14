@@ -556,6 +556,24 @@ const toolCallIDNormalizer = (input: {
   return (id) => id;
 };
 
+/**
+ * 累积的参数文本是否已经是**完整**的 JSON 对象。
+ *
+ * 用于识别「代理重试把第二个 completion 接在同一流上」。一次工具调用的参数分片
+ * 在流中途不可能自成完整 JSON，所以「已完整 + 又收到以 `{` 开头的分片」只可能来自
+ * 第二个调用，不可能是同一个调用的续片。
+ */
+const isCompleteJsonObjectText = (text: string): boolean => {
+  const trimmed = text.trim();
+  if (trimmed.length === 0 || !trimmed.startsWith('{')) return false;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed);
+  } catch {
+    return false;
+  }
+};
+
 const lowerTool = (
   tool: ToolDefinition,
   inputSchema: JsonSchema,
@@ -936,10 +954,54 @@ const lowerOptions = Effect.fnUntraced(function* (request: LLMRequest, supportsS
   };
 });
 
-const lowerCompatibleProviderOptions = (request: LLMRequest) =>
-  request.model.route.id === 'openai-compatible-chat'
-    ? (request.providerOptions?.[request.model.provider] ?? {})
-    : {};
+/**
+ * 厂商专属 body 字段：Gemini（`google.thinking_config`）、DeepSeek / Moonshot /
+ * MiMo（`thinking`）、Qwen（`enable_thinking` / `thinking_budget`）等 OpenAI 兼容
+ * 端点使用的扩展键。
+ *
+ * 这些键**只会**由 `buildProviderOptions` 的非 OpenAI 风格分支产出——原生
+ * OpenAI 的 providerOptions 全为 camelCase（`reasoningEffort` / `reasoningSummary`
+ * / `include` / `store` / `promptCacheKey`），不会与它们相撞。因此可以安全地拿
+ * 「记录里是否出现这些键」作为「该 provider 其实是厂商兼容端点」的判据。
+ */
+const VENDOR_BODY_FIELDS: ReadonlySet<string> = new Set([
+  'google',
+  'thinking',
+  'enable_thinking',
+  'thinking_budget',
+  'reasoning_effort',
+]);
+
+const pickVendorBodyFields = (record: Record<string, unknown>): Record<string, unknown> => {
+  const picked: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(record)) {
+    if (VENDOR_BODY_FIELDS.has(key)) picked[key] = value;
+  }
+  return picked;
+};
+
+/**
+ * 把 providerOptions 展开进 chat body。
+ *
+ * `openai-compatible-chat` 是 OpenAI 兼容家族的原生 route，整条记录都可以展开
+ * （`providerOptions()` 已在产出时把 `body` 信封拍平）。
+ *
+ * 原生 `openai-chat` route 过去一律丢弃 providerOptions。但 providerType 是
+ * `openai` 而 baseUrl 指向 Gemini / 其它兼容端点时，`resolveThinkingStyle` 会按
+ * modelId 反推出厂商风格，`buildProviderOptions` **只**产出 `google.thinking_config`
+ * 这类厂商字段（不再产出 `reasoning_effort`）——整块丢弃等于思考等级从未设置，
+ * 上游回到自己的默认思考行为（实测：Gemini 收到的是「什么都没设」）。
+ *
+ * 这里只挑厂商专属字段放行：原生 OpenAI 严格端点不会收到未知键（400 风险不变），
+ * 而 `store` / `promptCacheKey` 之类 OpenAI 语义字段仍按 `lowerOptions` 单独下发。
+ */
+const lowerCompatibleProviderOptions = (request: LLMRequest) => {
+  const scoped = request.providerOptions?.[request.model.provider];
+  if (scoped === null || scoped === undefined || typeof scoped !== 'object') return {};
+  const record = scoped as Record<string, unknown>;
+  if (request.model.route.id === 'openai-compatible-chat') return record;
+  return pickVendorBodyFields(record);
+};
 
 export const fromRequest = Effect.fnUntraced(function* (
   request: LLMRequest,
@@ -1299,12 +1361,40 @@ const step = (state: ParserState, event: OpenAIChatEvent) =>
         nextToolIndex = Math.max(nextToolIndex, index + 1);
         continue;
       }
-      const bufferedArguments = pendingToolArguments[index] ?? '';
-      delete pendingToolArguments[index];
+      // 代理重试会把第二个 completion 接在同一流上：`tool_calls` 从 index 0 重新
+      // 开始、id 全新、arguments 是**完整** JSON。此时 index 相同但 id 不同，照旧
+      // 追加就会把两段完整 JSON 拼进同一个调用——下游只能看到 `{...}{...}` 这种解
+      // 不出来的入参（审计日志里是 `{"raw":"{...}{...}"}`，工具以「参数校验失败」告终，
+      // 而两个调用一个都没执行）。
+      //
+      // 判据「已有入参已完整 + 新分片以 `{` 开头」：单次调用的参数分片在流中途不可能
+      // 自成完整 JSON，所以一旦完整就说明这个调用已经结束，再来的 `{` 必属另一个调用。
+      // 由此不会把正常的分片流误拆成两个调用。
+      const replayedCompletion =
+        current !== undefined &&
+        toolId !== undefined &&
+        current.id !== toolId &&
+        Boolean(toolName?.trim()) &&
+        isCompleteJsonObjectText(current.input) &&
+        toolArguments.trimStart().startsWith('{');
+      // 重放时把**已完成**的旧调用挪到新槽位，让新调用接管 index：OpenAI Chat 只在
+      // 首个分片带 id/name，后续分片不带 id，只有让它们继续落到 index 上才能追加到
+      // 新调用（否则又会串回旧调用）。
+      const slotIndex = replayedCompletion ? nextToolIndex : index;
+      const displaced = replayedCompletion ? current : undefined;
+      if (displaced !== undefined) {
+        const movedTools = { ...tools };
+        delete movedTools[index];
+        movedTools[slotIndex] = displaced;
+        tools = movedTools;
+        toolIndexById[displaced.id] = slotIndex;
+      }
+      const bufferedArguments = pendingToolArguments[slotIndex] ?? '';
+      delete pendingToolArguments[slotIndex];
       const result = ToolStream.appendOrStart(
         ADAPTER,
         tools,
-        index,
+        slotIndex,
         {
           id: tool.id ?? undefined,
           name: toolName ?? undefined,

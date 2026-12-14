@@ -39,7 +39,7 @@ describe('Gemini thinkingConfig 预算钳制', () => {
     input: {
       providerOptions?: Record<string, unknown>;
       maxTokens?: number;
-      system?: string[];
+      system?: Array<{ type: 'text'; text: string }>;
     } = {},
   ) => {
     const { Effect } = await import('effect');
@@ -58,7 +58,13 @@ describe('Gemini thinkingConfig 预算钳制', () => {
         : { providerOptions: { gemini: input.providerOptions } }),
     } as never);
     return (await Effect.runPromise(Gemini.protocol.body.from(prepared))) as {
-      generationConfig?: { thinkingConfig?: { thinkingBudget?: number } };
+      generationConfig?: {
+        thinkingConfig?: {
+          thinkingBudget?: number;
+          includeThoughts?: boolean;
+          thinkingLevel?: string;
+        };
+      };
       systemInstruction?: { parts: Array<{ text: string }> };
     };
   };
@@ -98,5 +104,54 @@ describe('Gemini thinkingConfig 预算钳制', () => {
     });
 
     expect(body.systemInstruction?.parts).toEqual([{ text: '第一段' }, { text: '第二段' }]);
+  });
+
+  // 网关 `buildProviderOptions` 产出的是 OpenAI 兼容形态的 snake_case
+  // `google.thinking_config`。原生协议必须也能消费——否则从网关那套
+  // providerOptions 过来的请求，思考配置会被静默丢弃（上游一个字段都收不到）。
+  it('消费网关形态的 snake_case google.thinking_config', async () => {
+    const body = await geminiBody({
+      providerOptions: {
+        google: { thinking_config: { thinking_budget: 8_192, include_thoughts: true } },
+      },
+    });
+
+    expect(body.generationConfig?.thinkingConfig).toMatchObject({
+      thinkingBudget: 8_192,
+      includeThoughts: true,
+    });
+  });
+
+  it('snake_case thinking_level 透传（gemini-3 的开关形态）', async () => {
+    const body = await geminiBody({
+      providerOptions: {
+        google: { thinking_config: { thinking_level: 'high', include_thoughts: true } },
+      },
+    });
+
+    expect(body.generationConfig?.thinkingConfig).toMatchObject({
+      thinkingLevel: 'high',
+      includeThoughts: true,
+    });
+  });
+
+  it('snake_case 预算同样受输出上限钳制', async () => {
+    const body = await geminiBody({
+      providerOptions: { google: { thinking_config: { thinking_budget: 20_000 } } },
+      maxTokens: 8_000,
+    });
+
+    expect(body.generationConfig?.thinkingConfig?.thinkingBudget).toBe(4_000);
+  });
+
+  it('camelCase thinkingConfig 优先于 snake_case', async () => {
+    const body = await geminiBody({
+      providerOptions: {
+        thinkingConfig: { thinkingBudget: 1_024 },
+        google: { thinking_config: { thinking_budget: 9_999 } },
+      },
+    });
+
+    expect(body.generationConfig?.thinkingConfig?.thinkingBudget).toBe(1_024);
   });
 });

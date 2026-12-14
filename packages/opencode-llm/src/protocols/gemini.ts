@@ -365,26 +365,52 @@ const geminiOptions = (request: LLMRequest) => request.providerOptions?.gemini;
 // 取两者中较保守的一个，避免「预算合法但被上游拒掉」。
 const MIN_THINKING_BUDGET = 512;
 
+/**
+ * 网关 `buildProviderOptions` 走的是 OpenAI 兼容形态：思考配置被写成 snake_case 的
+ * `google.thinking_config`（落在 `providerOptions.gemini.google.thinking_config`），
+ * 而本协议的原生约定是 camelCase 的 `thinkingConfig`。
+ *
+ * 两种形状都要能消费：只认 camelCase 时，凡是从网关那套 providerOptions 过来的
+ * 请求，思考配置会被**静默丢弃**（上游一个字段都收不到，等于没设等级，界面上
+ * 却显示已选档位——比直接报错更难排查）。这里按「camelCase 优先、snake_case
+ * 回退」合并，字段级也做同样映射。
+ */
+const snakeCaseThinkingConfig = (options: Record<string, unknown> | undefined) => {
+  const google = options?.['google'];
+  if (!ProviderShared.isRecord(google)) return undefined;
+  const config = google['thinking_config'];
+  return ProviderShared.isRecord(config) ? config : undefined;
+};
+
 const thinkingConfig = (request: LLMRequest) => {
-  const value = geminiOptions(request)?.thinkingConfig;
+  const optionGroups = [geminiOptions(request), request.providerOptions?.['google']];
+  const camel = optionGroups
+    .map((group) => group?.['thinkingConfig'])
+    .find((value) => ProviderShared.isRecord(value));
+  const snake = optionGroups.map(snakeCaseThinkingConfig).find((value) => value !== undefined);
+  const value = camel ?? snake;
   if (!ProviderShared.isRecord(value)) return undefined;
+  // 同一语义两种命名：camelCase 是原生约定，snake_case 是 OpenAI 兼容形态。
+  const read = (camelKey: string, snakeKey: string) => value[camelKey] ?? value[snakeKey];
+  const budget = read('thinkingBudget', 'thinking_budget');
+  const includeThoughts = read('includeThoughts', 'include_thoughts');
+  const thinkingLevel = read('thinkingLevel', 'thinking_level');
   // Requesting a thinking budget implicitly asks for thoughts unless the caller
   // explicitly opts out; an empty thinkingConfig still enables thoughts.
   return {
     // 对齐参考库：Gemini 接受大于 maxOutputTokens 的预算，但那时思考会挤掉正文，
     // 因此按输出上限压到一半（下限 512）。
     thinkingBudget:
-      typeof value['thinkingBudget'] === 'number'
+      typeof budget === 'number'
         ? ProviderShared.fitThinkingBudget(
-            value['thinkingBudget'],
+            budget,
             request.generation?.maxTokens,
             MIN_THINKING_BUDGET,
           )
         : undefined,
-    includeThoughts:
-      typeof value['includeThoughts'] === 'boolean' ? value['includeThoughts'] : true,
+    includeThoughts: typeof includeThoughts === 'boolean' ? includeThoughts : true,
     // 对齐参考库：thinkingLevel 透传（与 budget 二选一，由调用方决定）。
-    thinkingLevel: typeof value['thinkingLevel'] === 'string' ? value['thinkingLevel'] : undefined,
+    thinkingLevel: typeof thinkingLevel === 'string' ? thinkingLevel : undefined,
   };
 };
 

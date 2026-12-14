@@ -642,9 +642,9 @@ export const PROVIDER_CATALOG: readonly ProviderCatalogEntry[] = [
         // gateway.http.endpoints.chatCompletions.enabled 才能用。
         //
         // 两个必知约束（都不是本平台特有的）：
-        // 1. 默认地址是 loopback，会被 validateProviderBaseUrl 的 SSRF 防护拦下
-        //    （与 ollama 同口径，那里也没有平台级豁免）。本机使用时需要设
-        //    OPENAWORK_ALLOW_INSECURE_LOCALHOST_PROVIDER=1，或改填网关的可达地址。
+        // 1. 默认地址是 loopback，可直接使用：validateProviderBaseUrl 不再按
+        //    主机名/网段设限（与 ollama 同口径），无需再设
+        //    OPENAWORK_ALLOW_INSECURE_LOCALHOST_PROVIDER。
         // 2. model 字段是「智能体目标」而非厂商模型名：openclaw / openclaw/default
         //    都是默认智能体，openclaw/<agentId> 选指定智能体。要固定 OpenClaw 侧的
         //    后端模型，用 provider 的 requestOverrides.headers 下发
@@ -682,6 +682,27 @@ export const getDefaultUpstream = (
   entry: ProviderCatalogEntry,
 ): ProviderUpstreamVariant | undefined =>
   entry.upstreams.find((u) => u.isDefault) ?? entry.upstreams[0];
+
+/**
+ * 归一化第三方 provider hint / 别名到内置 type(用于团队模型选择匹配、
+ * thinking 风格解析等所有「按 providerType 查 catalog」的入口)。
+ *
+ * 必须覆盖 `ui.aliases`：catalog 对外声明了 `google` / `claude` / `grok` 这类
+ * 别名，只按 `type` 精确匹配会让别名配置落到 `undefined` —— 表现为思考参数
+ * 整块不下发（`resolveThinkingStyle` 返回 `none`）。
+ */
+export const normalizeProviderAlias = (value: string): string => {
+  const normalized = value.trim().toLowerCase();
+  for (const entry of PROVIDER_CATALOG) {
+    if (entry.type === normalized) {
+      return entry.type;
+    }
+    if (entry.ui.aliases?.some((alias) => alias.toLowerCase() === normalized)) {
+      return entry.type;
+    }
+  }
+  return normalized;
+};
 
 function modelIdCandidates(modelId: string): string[] {
   const normalized = modelId.toLowerCase();
@@ -776,7 +797,9 @@ export const resolveThinkingStyle = (
   providerType: string,
   modelId?: string,
 ): ProviderThinkingStyle => {
-  const normalized = providerType.toLowerCase();
+  // 先归一化别名：`google` → `gemini`、`claude` → `anthropic`、`grok` → `xai`。
+  // 不做这一步时，别名形态的 providerType 会走到末尾返回 `none`，思考等级被静默丢弃。
+  const normalized = normalizeProviderAlias(providerType);
   if (normalized === 'claude') {
     return 'anthropic_budget';
   }
@@ -818,7 +841,9 @@ export const resolveThinkingStyle = (
 
 /** 该平台下某模型是否真正支持下发 thinking(用于 moonshot 这种部分模型场景)。 */
 export const catalogModelSupportsThinking = (providerType: string, modelId: string): boolean => {
-  const normalized = providerType.toLowerCase();
+  // 与 `resolveThinkingStyle` 同口径：别名必须先归一化，否则 `google` 这类
+  // 别名会查不到 catalog 条目，被判成「不支持思考」。
+  const normalized = normalizeProviderAlias(providerType);
 
   // OpenCode Go：先读本平台条目里为该模型显式声明的 supportsThinking（Qwen/MiniMax
   // 等走 anthropic 协议、MiMo 目录无 matcher，厂商反推判不出来，只能靠显式声明），
@@ -873,20 +898,6 @@ export const inferProviderTypeFromHostname = (hostname: string): string | undefi
     }
   }
   return undefined;
-};
-
-/** 归一化第三方 provider hint / 别名到内置 type(用于团队模型选择匹配)。 */
-export const normalizeProviderAlias = (value: string): string => {
-  const normalized = value.trim().toLowerCase();
-  for (const entry of PROVIDER_CATALOG) {
-    if (entry.type === normalized) {
-      return entry.type;
-    }
-    if (entry.ui.aliases?.some((alias) => alias.toLowerCase() === normalized)) {
-      return entry.type;
-    }
-  }
-  return normalized;
 };
 
 /** 由 modelId 前缀反推厂商显示名(用量页用)。 */

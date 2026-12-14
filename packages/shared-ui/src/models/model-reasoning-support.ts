@@ -75,9 +75,11 @@ function isAnthropicThinkingModel(modelId: string): boolean {
 }
 
 // Gemini：major.minor >= 2.5 视为支持 thinking_config（2.5 / 3.x / 未来 4.x...）。
+// minor 分隔符同时接受 `.` 与 `-`（`gemini-2-5-flash` 是中转/Vertex 常见写法），
+// 与后端 catalog.ts 的 isGeminiThinkingModel 保持同口径。
 function isGeminiThinkingModel(modelId: string): boolean {
   const id = modelId.toLowerCase();
-  const match = /gemini-(\d+)(?:\.(\d+))?/.exec(id);
+  const match = /gemini-(\d+)(?:[.-](\d+))?/.exec(id);
   if (!match) return false;
   const major = Number(match[1]);
   const minor = match[2] !== undefined ? Number(match[2]) : 0;
@@ -186,6 +188,11 @@ function inferVendorFromModelId(modelId: string): string | undefined {
 
 // 归一化 providerType：当是 openai/custom/siliconflow 时尝试通过 modelId 推断真实厂商。
 function resolveEffectiveProviderType(providerType: string, modelId: string): string {
+  // 别名归一化：`google` / `googlegemini` 是 catalog 里为 Gemini 声明的别名，
+  // 不归一化会落到函数末尾的默认分支，档位表退化成三档（与后端不一致）。
+  if (providerType === 'google' || providerType === 'googlegemini') {
+    return 'gemini';
+  }
   if (
     providerType === 'openai' ||
     providerType === 'custom' ||
@@ -246,7 +253,12 @@ export function inferSupportsThinking(
     if (inferredVendor === 'xai') {
       return isXaiThinkingModel(actualModelId);
     }
-    // deepseek / gemini / mimo：厂商级默认支持（具体模型细节由 canConfigure 再收窄）
+    if (inferredVendor === 'deepseek') {
+      // 与直连分支同口径：reasoner 模型自带思考，后端 `deepseek_thinking`
+      // 分支会跳过下发，前端也不该显示可调开关。
+      return !actualModelId.includes('reasoner');
+    }
+    // gemini / mimo：厂商级默认支持（具体模型细节由 canConfigure 再收窄）
     return true;
   }
 
@@ -271,10 +283,15 @@ export function inferSupportsThinking(
   if (providerType === 'moonshot') {
     return isMoonshotThinkingModel(actualModelId);
   }
-  if (providerType === 'mimo' || providerType === 'deepseek') {
+  if (providerType === 'mimo') {
     return true;
   }
-  if (providerType === 'gemini') {
+  if (providerType === 'deepseek') {
+    // reasoner 模型自带思考、后端会跳过下发（`deepseek_thinking` 分支），
+    // 前端也不该显示可调开关——与 `canConfigureThinkingForModel` 同口径。
+    return !actualModelId.includes('reasoner');
+  }
+  if (providerType === 'gemini' || providerType === 'google' || providerType === 'googlegemini') {
     return isGeminiThinkingModel(actualModelId);
   }
   if (providerType === 'anthropic' || providerType === 'claude') {
@@ -299,6 +316,12 @@ const OPENAI_REASONING_SUPPORT_RULES: readonly OpenAIReasoningSupportRule[] = [
   {
     efforts: ['medium', 'high', 'xhigh'],
     matches: (modelId) => modelId.includes('codex-max'),
+  },
+  // `gpt-5-*-chat` 系列只暴露 medium（网关 `GPT5_CHAT_EFFORTS` 同口径）。
+  // 不加这条会落到下面的 `gpt-5` 兜底规则、给出 4 档，实际全被 clamp 成 medium。
+  {
+    efforts: ['medium'],
+    matches: (modelId) => modelId.includes('-chat'),
   },
   // GPT-5.6 系列（Sol/Terra/Luna）及以上未来次版本：支持 none/low/medium/high/xhigh/max。
   // 未知的更高次版本（5.7、5.8...）继承已知最高档位，而不是掉回更窄的默认集合。
@@ -438,6 +461,50 @@ const GEMINI_REASONING_EFFORTS = [
   'xhigh',
 ] as const satisfies readonly SupportedReasoningEffort[];
 
+/**
+ * Gemini 3.x 的 `thinking_level` 子集按子型号不同，与网关
+ * `provider-options.ts` 的 `googleThinkingLevels` 一一对应：
+ *
+ *   gemini-3-*-flash-image → ['minimal', 'high']
+ *   gemini-3-*-pro-image   → ['high']
+ *   gemini-3-*-flash       → ['minimal', 'low', 'medium', 'high']
+ *   gemini-3 其它           → ['low', 'medium', 'high']
+ *
+ * 两边必须同口径：滑块展示超出子集的档位时，网关会 clamp（或上游 400），
+ * 用户看到的档位与实际生效的不一致。2.5 及以下走数值 budget（有 budget 表），
+ * 保持 `GEMINI_REASONING_EFFORTS` 的五档。
+ */
+interface GeminiReasoningSupportRule {
+  efforts: readonly SupportedReasoningEffort[];
+  matches: (modelId: string) => boolean;
+}
+
+function isGemini3Model(modelId: string): boolean {
+  const match = /gemini-(\d+)(?:[.-](\d+))?/.exec(modelId.toLowerCase());
+  if (!match) return false;
+  const major = Number(match[1]);
+  return Number.isFinite(major) && major >= 3;
+}
+
+const GEMINI_REASONING_SUPPORT_RULES: readonly GeminiReasoningSupportRule[] = [
+  {
+    efforts: ['minimal', 'high'],
+    matches: (modelId) => isGemini3Model(modelId) && modelId.includes('flash-image'),
+  },
+  {
+    efforts: ['high'],
+    matches: (modelId) => isGemini3Model(modelId) && modelId.includes('pro-image'),
+  },
+  {
+    efforts: ['minimal', 'low', 'medium', 'high'],
+    matches: (modelId) => isGemini3Model(modelId) && modelId.includes('flash'),
+  },
+  {
+    efforts: ['low', 'medium', 'high'],
+    matches: (modelId) => isGemini3Model(modelId),
+  },
+];
+
 const OPENROUTER_REASONING_EFFORTS = [
   'minimal',
   'low',
@@ -522,7 +589,8 @@ export function getSupportedReasoningEffortsForModel(
   }
 
   if (effectiveType === 'gemini') {
-    return GEMINI_REASONING_EFFORTS;
+    const matchedRule = GEMINI_REASONING_SUPPORT_RULES.find((rule) => rule.matches(actualModelId));
+    return matchedRule?.efforts ?? GEMINI_REASONING_EFFORTS;
   }
 
   if (effectiveType === 'openrouter') {

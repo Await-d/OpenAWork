@@ -265,3 +265,152 @@ describe('opencode-go 思考可配置性', () => {
     expect(inferSupportsThinking('opencode-go', 'longcat-2.0', true)).toBe(true);
   });
 });
+
+describe('gemini 档位按子型号切换', () => {
+  // 滑块档位必须与网关 provider-options.ts 的 googleThinkingLevels 同口径：
+  // 发超出子集的档位会被 clamp（或上游 400），用户看到的档位就与生效的不一致。
+  it('gemini-3-pro 只暴露 low/medium/high', () => {
+    expect(getSupportedReasoningEffortsForModel('gemini', 'gemini-3-pro')).toEqual([
+      'low',
+      'medium',
+      'high',
+    ]);
+  });
+
+  it('gemini-3-flash 支持 minimal/low/medium/high', () => {
+    expect(getSupportedReasoningEffortsForModel('gemini', 'gemini-3-flash')).toEqual([
+      'minimal',
+      'low',
+      'medium',
+      'high',
+    ]);
+  });
+
+  it('gemini-3-pro-image 只有 high（没有可调档位）', () => {
+    expect(getSupportedReasoningEffortsForModel('gemini', 'gemini-3-pro-image')).toEqual(['high']);
+  });
+
+  it('gemini-3-flash-image 只有 minimal/high', () => {
+    expect(getSupportedReasoningEffortsForModel('gemini', 'gemini-3-flash-image')).toEqual([
+      'minimal',
+      'high',
+    ]);
+  });
+
+  it('gemini-3.1 与 gemini-4 沿用同一套 level 子集', () => {
+    expect(getSupportedReasoningEffortsForModel('gemini', 'gemini-3.1-flash')).toEqual([
+      'minimal',
+      'low',
+      'medium',
+      'high',
+    ]);
+    expect(getSupportedReasoningEffortsForModel('gemini', 'gemini-4-flash')).toEqual([
+      'minimal',
+      'low',
+      'medium',
+      'high',
+    ]);
+  });
+
+  it('gemini-2.5 及以下保持五档（走数值 budget，minimal/xhigh 都有预算映射）', () => {
+    expect(getSupportedReasoningEffortsForModel('gemini', 'gemini-2.5-pro')).toEqual([
+      'minimal',
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+    ]);
+    expect(getSupportedReasoningEffortsForModel('gemini', 'gemini-2-5-flash')).toEqual([
+      'minimal',
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+    ]);
+  });
+
+  it('google 别名与 gemini 等价（含档位与思考开关）', () => {
+    expect(getSupportedReasoningEffortsForModel('google', 'gemini-3-pro')).toEqual([
+      'low',
+      'medium',
+      'high',
+    ]);
+    expect(inferSupportsThinking('google', 'gemini-3-pro', false)).toBe(true);
+    expect(inferSupportsThinking('googlegemini', 'gemini-2.5-flash', false)).toBe(true);
+  });
+
+  it('模型显式声明的 reasoningOptions 优先于子型号规则', () => {
+    expect(
+      getSupportedReasoningEffortsForModel('gemini', 'gemini-3-pro', [
+        { type: 'effort', values: ['minimal', 'low'] },
+      ]),
+    ).toEqual(['minimal', 'low']);
+  });
+});
+
+describe('其它厂商的档位是否随模型切换', () => {
+  it('gpt-5-*-chat 只有 medium（与网关 GPT5_CHAT_EFFORTS 同口径）', () => {
+    // 之前落到 gpt-5 兜底规则给出 4 档，但网关会把它们全部 clamp 成 medium。
+    expect(getSupportedReasoningEffortsForModel('openai', 'gpt-5-chat')).toEqual(['medium']);
+    expect(getSupportedReasoningEffortsForModel('openai', 'gpt-5.1-chat')).toEqual(['medium']);
+  });
+
+  it('gpt-5 家族其余子型号仍按各自子集展示', () => {
+    expect(getSupportedReasoningEffortsForModel('openai', 'gpt-5')).toEqual([
+      'minimal',
+      'low',
+      'medium',
+      'high',
+    ]);
+    expect(getSupportedReasoningEffortsForModel('openai', 'gpt-5.4-pro')).toEqual([
+      'medium',
+      'high',
+      'xhigh',
+    ]);
+    expect(getSupportedReasoningEffortsForModel('openai', 'gpt-5.6')).toEqual([
+      'none',
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+      'max',
+    ]);
+  });
+
+  it('deepseek-reasoner 不显示思考开关（后端会跳过下发）', () => {
+    expect(canConfigureThinkingForModel('deepseek', 'deepseek-reasoner')).toBe(false);
+    expect(inferSupportsThinking('deepseek', 'deepseek-reasoner', false)).toBe(false);
+    // 非 reasoner 的 deepseek 仍可配置。
+    expect(canConfigureThinkingForModel('deepseek', 'deepseek-chat')).toBe(true);
+    expect(inferSupportsThinking('deepseek', 'deepseek-chat', false)).toBe(true);
+  });
+
+  it('siliconflow 托管的 deepseek reasoner 同样不可配置', () => {
+    expect(inferSupportsThinking('siliconflow', 'deepseek-ai/DeepSeek-Reasoner', false)).toBe(
+      false,
+    );
+    expect(inferSupportsThinking('siliconflow', 'deepseek-ai/DeepSeek-V3', false)).toBe(true);
+  });
+
+  it('anthropic / moonshot / mimo / xai / 二值开关厂商保持固定档位（后端无子型号差异）', () => {
+    expect(getSupportedReasoningEffortsForModel('anthropic', 'claude-opus-4-6')).toEqual([
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+    ]);
+    expect(getSupportedReasoningEffortsForModel('moonshot', 'kimi-k2.5')).toEqual(['medium']);
+    expect(getSupportedReasoningEffortsForModel('mimo', 'mimo-v2.5-pro')).toEqual([
+      'low',
+      'medium',
+      'high',
+    ]);
+    expect(getSupportedReasoningEffortsForModel('xai', 'grok-4')).toEqual([
+      'low',
+      'medium',
+      'high',
+    ]);
+    expect(getSupportedReasoningEffortsForModel('zhipu', 'glm-4.6')).toEqual(['medium']);
+    expect(getSupportedReasoningEffortsForModel('doubao', 'doubao-seed-1.6')).toEqual(['medium']);
+  });
+});

@@ -267,6 +267,55 @@ describe.skipIf(!chromiumAvailable)('BrowserLiveSession chromium 集成测试', 
       expect(typeof event.timestamp).toBe('number');
     }, 30_000);
 
+    /**
+     * 正文由本会话自己从 CDP `args` 序列化（`Runtime.consoleAPICalled` 单通道）。
+     *
+     * 这里钉住口径：多参数空格连接、字符串不加引号、`undefined` / `null` / `NaN`
+     * 用字面量。改成 Playwright 的 `message.text()` 或换序列化策略都会让这条变红。
+     */
+    it('console 多参数按 DevTools 口径序列化', async () => {
+      const consolePromise = waitForEvent(
+        session,
+        (event) => event.type === 'console' && event.text.includes('live-args-probe'),
+      );
+      await session.goto(
+        dataUrl(
+          "<html><body><script>console.log('live-args-probe', 42, true, null, undefined, NaN)</script></body></html>",
+        ),
+      );
+
+      const event = await consolePromise;
+      if (event.type !== 'console') throw new Error('unexpected event type');
+      expect(event.level).toBe('log');
+      expect(event.text).toBe('live-args-probe 42 true null undefined NaN');
+    }, 30_000);
+
+    /**
+     * 对象参数只能靠 CDP 随事件送来的 `preview` / `description` 渲染，**不能** JSON 序列化：
+     * 循环引用会直接抛错，而页面上随手打一个自引用对象是常见操作。
+     *
+     * 断言只要求「有内容且不崩」，不锁具体形状——preview 的字段取舍属于 CDP 契约，
+     * 不该由本测试替它决定。
+     */
+    it('console 对象参数（含循环引用）退化为可读文本而不抛错', async () => {
+      const consolePromise = waitForEvent(
+        session,
+        (event) => event.type === 'console' && event.text.includes('live-object-probe'),
+      );
+      await session.goto(
+        dataUrl(
+          "<html><body><script>const o = { a: 1 }; o.self = o; console.log('live-object-probe', o, [1, 2])</script></body></html>",
+        ),
+      );
+
+      const event = await consolePromise;
+      if (event.type !== 'console') throw new Error('unexpected event type');
+      expect(event.text.startsWith('live-object-probe ')).toBe(true);
+      expect(event.text.length).toBeGreaterThan('live-object-probe '.length);
+      // 循环引用若被 JSON.stringify 处理会抛错并丢掉整条日志。
+      expect(event.text.includes('live-object-probe')).toBe(true);
+    }, 30_000);
+
     it('startScreencast 收到帧且 ackScreencastFrame 可解析', async () => {
       await session.goto(
         dataUrl('<html><body style="margin:0;background:#0af"><h1>screencast</h1></body></html>'),
@@ -365,6 +414,58 @@ describe.skipIf(!chromiumAvailable)('BrowserLiveSession chromium 集成测试', 
       const page = session.getCurrentPage();
       expect(await page.locator(node?.selectorHint ?? '').count()).toBe(1);
     }, 30_000);
+
+    /**
+     * 视口刚覆写时，调用方给的坐标是按**旧画面**换算出来的，而服务端 DOM 已按新视口
+     * 布局——两者不是同一个坐标系。此时必须拒绝，而不是返回偏移结果：等收敛完成也
+     * 不会让旧坐标变正确，只会把错的结果推迟几百毫秒再给出。
+     *
+     * 用百分比居中的元素才能暴露差异：固定定位（`left: 20px`）在两种视口下坐标相同，
+     * 拾取结果一样，测不出门禁。这里 1280×800 下元素中心是 (640, 400)，旧视口
+     * （默认 1280×720 之外的窄视口）中心是 (187, 333)。
+     */
+    it('设备覆写收敛期间拒绝拾取，收敛后按新视口坐标正常命中', async () => {
+      await session.goto(
+        dataUrl(
+          '<html><body style="margin:0">' +
+            '<div data-testid="pick-gate-probe" style="position:absolute;left:50%;top:50%;' +
+            'transform:translate(-50%,-50%);width:100px;height:100px;background:#123"></div>' +
+            '</body></html>',
+        ),
+      );
+      await session.startScreencast({ quality: 60 });
+
+      try {
+        await session.setDeviceMetricsOverride({
+          width: 1280,
+          height: 800,
+          deviceScaleFactor: 1,
+          mobile: false,
+        });
+
+        // 收敛必然尚未完成（要等异步收帧），此时旧坐标必须被拒绝。
+        await expect(session.nodeAtPoint(187, 333)).rejects.toBeInstanceOf(BrowserAutomationError);
+
+        // 收敛完成后，新视口下的元素中心应能正常命中——证明拒绝只是短暂的，不是永久失效。
+        let settled = false;
+        for (let attempt = 0; attempt < 40; attempt += 1) {
+          try {
+            const node = await session.nodeAtPoint(640, 400);
+            if (node?.attributes['data-testid'] === 'pick-gate-probe') {
+              settled = true;
+              break;
+            }
+          } catch (error) {
+            if (!(error instanceof BrowserAutomationError)) throw error;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+        expect(settled).toBe(true);
+      } finally {
+        await session.stopScreencast();
+        await session.clearDeviceMetricsOverride();
+      }
+    }, 60_000);
 
     it('domTree 返回根节点非空且属性已扁平化', async () => {
       await session.goto(
