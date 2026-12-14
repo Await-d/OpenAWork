@@ -14,7 +14,6 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type * as DbModule from '../../infra/db.js';
 import {
-  MAX_COMBINED_QUEUE_ITEMS,
   MAX_CONSECUTIVE_QUEUE_AUTO_RUNS,
   readConsecutiveQueueAutoRunCount,
   resetComposerQueueAutoRunBudgetForTests,
@@ -286,8 +285,7 @@ describe('takeComposerQueueAutoRun 的可消费性判定', () => {
 describe('restore（起轮失败幂等回填）', () => {
   it('按原 enqueuedAt 回填，FIFO 位置不被打乱', () => {
     enqueue({ enqueuedAt: 100, itemId: 'head', text: '队首' });
-    // 第二条带图片附件 → **不参与合并**（合并只发生在连续纯文本之间），
-    // 因此这个用例仍然只验证「回填保 FIFO」这一件事。
+    // 第二条带图片附件：附件类型不影响本条用例，它只验证「回填保 FIFO」这一件事。
     enqueue({
       attachmentItems: [
         { artifactId: 'art-fifo', id: 'att-fifo', name: 'a.png', sizeBytes: 1, type: 'image' },
@@ -635,32 +633,38 @@ describe('「立刻发送」条目的消费优先级', () => {
   });
 });
 
-describe('合并连续纯文本条目', () => {
-  it('队首与后面的纯文本合并成一条，队列被清空', () => {
-    enqueue({ enqueuedAt: 1, itemId: 'merge-a', text: '先看下这个报错' });
-    enqueue({ enqueuedAt: 2, itemId: 'merge-b', text: '顺便跑一下测试' });
-    enqueue({ enqueuedAt: 3, itemId: 'merge-c', text: '完了告诉我' });
+describe('严格逐条消费（不合并发送）', () => {
+  it('一次只出队队首一条，连续纯文本各自成轮', () => {
+    enqueue({ enqueuedAt: 1, itemId: 'single-a', text: '先看下这个报错' });
+    enqueue({ enqueuedAt: 2, itemId: 'single-b', text: '顺便跑一下测试' });
+    enqueue({ enqueuedAt: 3, itemId: 'single-c', text: '完了告诉我' });
 
     const task = take();
 
-    // clientRequestId 仍取队首 id：幂等键与「这一轮由哪条触发」保持一一对应。
-    expect(task?.clientRequestId).toBe('merge-a');
-    expect(task?.text).toBe('先看下这个报错\n\n顺便跑一下测试\n\n完了告诉我');
+    // 正文就是队首原文：不拼接、不插分隔符。
+    expect(task?.clientRequestId).toBe('single-a');
+    expect(task?.text).toBe('先看下这个报错');
     expect(task?.inputParts).toEqual([]);
-    expect(countRows()).toBe(0);
+    // 剩下两条按 FIFO 留在队列里，等后续回合各起一次。
+    expect(
+      listComposerQueueItems({ sessionId: SESSION_ID, userId: OWNER_ID }).map((item) => item.id),
+    ).toEqual(['single-b', 'single-c']);
   });
 
-  it('合并只扣一次预算（连发三条不再吃掉三格）', () => {
+  it('每条各扣一次预算（队列消息数 = 真实回合数）', () => {
     enqueue({ enqueuedAt: 1, itemId: 'budget-a', text: '一' });
     enqueue({ enqueuedAt: 2, itemId: 'budget-b', text: '二' });
     enqueue({ enqueuedAt: 3, itemId: 'budget-c', text: '三' });
 
     expect(take()).not.toBeNull();
+    expect(take()).not.toBeNull();
+    expect(take()).not.toBeNull();
 
-    expect(readConsecutiveQueueAutoRunCount({ sessionId: SESSION_ID, userId: OWNER_ID })).toBe(1);
+    // 合并曾经让「三条队列消息」只算 1 轮，用户排队几十条时估不出还会跑几轮。
+    expect(readConsecutiveQueueAutoRunCount({ sessionId: SESSION_ID, userId: OWNER_ID })).toBe(3);
   });
 
-  it('遇到带附件的条目就停，不跨过它去合并后面的', () => {
+  it('队首带附件时后面的纯文本不受影响（各走各的轮次）', () => {
     enqueue({ enqueuedAt: 1, itemId: 'head-text', text: '第一句' });
     enqueue({
       attachmentItems: [
@@ -680,7 +684,7 @@ describe('合并连续纯文本条目', () => {
 
     const task = take();
 
-    // 只合并了队首自己（第二条不可合并 → 立即停止）。
+    // 本轮只发队首；后面那条是独立的一轮，不会被并进来。
     expect(task?.text).toBe('第一句');
     // 后两条原样留在队列，顺序不变。
     expect(
@@ -688,7 +692,7 @@ describe('合并连续纯文本条目', () => {
     ).toEqual(['middle-image', 'tail-text']);
   });
 
-  it('steering 条目不被合并（它有「下一个工具边界」的语义）', () => {
+  it('steering 只决定「谁当队首」，不改变「只取一条」', () => {
     enqueue({ enqueuedAt: 1, itemId: 'plain-head', text: '普通排队' });
     enqueue({ enqueuedAt: 2, itemId: 'steer-follower', text: '立刻发送' });
     setComposerQueueItemDeliveryMode({
@@ -703,13 +707,13 @@ describe('合并连续纯文本条目', () => {
 
     expect(task?.clientRequestId).toBe('steer-follower');
     expect(task?.text).toBe('立刻发送');
-    // 普通条目仍在队列，未被吞并。
+    // 普通条目仍在队列：steering 抢的是队首位置，不是整队。
     expect(
       listComposerQueueItems({ sessionId: SESSION_ID, userId: OWNER_ID }).map((item) => item.id),
     ).toEqual(['plain-head']);
   });
 
-  it('队首带图片时不合并（哪怕后面全是纯文本）', () => {
+  it('队首带图片时只发它一条（后面全是纯文本也一样）', () => {
     enqueue({
       attachmentItems: [
         { artifactId: 'art-head', id: 'att-head', name: 'a.png', sizeBytes: 1, type: 'image' },
@@ -732,45 +736,43 @@ describe('合并连续纯文本条目', () => {
     ).toEqual(['text-follower']);
   });
 
-  it('合并条数有上限，超出的留在队列里', () => {
-    const total = MAX_COMBINED_QUEUE_ITEMS + 3;
+  it('队列很长时也只取一条（不做批量吞并）', () => {
+    const total = 13;
     for (let index = 0; index < total; index += 1) {
       enqueue({ enqueuedAt: index + 1, itemId: `bulk-${index}`, text: `第${index}条` });
     }
 
     const task = take();
 
-    expect(task).not.toBeNull();
-    // 一次最多吞 10 条：用户排 30 条时不该让界面看起来只发了一条。
-    expect(task?.text.split('\n\n')).toHaveLength(MAX_COMBINED_QUEUE_ITEMS);
-    expect(countRows()).toBe(total - MAX_COMBINED_QUEUE_ITEMS);
+    expect(task?.text).toBe('第0条');
+    // 一次只出队一条：界面上的「还剩几条」与实际剩余必须一致。
+    expect(countRows()).toBe(total - 1);
   });
 
-  it('合并后起轮失败时，所有被合并的条目都回填且保 FIFO 顺序', () => {
+  it('起轮失败只回填队首，其余条目原地不动', () => {
     enqueue({ enqueuedAt: 100, itemId: 'restore-a', text: 'A' });
     enqueue({ enqueuedAt: 200, itemId: 'restore-b', text: 'B' });
 
     const task = take();
-    expect(countRows()).toBe(0);
+    expect(listTexts()).toEqual(['B']);
 
     task?.restore();
 
-    // 只回填队首会让被合并的那几条永久丢失——这正是合并引入的新失败模式。
+    // 回填必须让它回到原位（原 enqueuedAt），而不是排到队尾。
     expect(
       listComposerQueueItems({ sessionId: SESSION_ID, userId: OWNER_ID }).map((item) => item.id),
     ).toEqual(['restore-a', 'restore-b']);
     expect(listTexts()).toEqual(['A', 'B']);
   });
 
-  it('另一端正持有后续条目的租约时，只合并到它之前', () => {
-    enqueue({ enqueuedAt: 1, itemId: 'free-a', text: 'A' });
-    enqueue({ enqueuedAt: 2, itemId: 'locked-b', text: 'B' });
-    enqueue({ enqueuedAt: 3, itemId: 'free-c', text: 'C' });
-    // 另一个标签页正拿着 B 的租约。
+  it('队首被另一端持有时本轮放弃，不越过它去发后面的', () => {
+    enqueue({ enqueuedAt: 1, itemId: 'locked-head', text: 'A' });
+    enqueue({ enqueuedAt: 2, itemId: 'free-tail', text: 'B' });
+    // 另一个标签页正拿着队首的租约。
     expect(
       claimComposerQueueItem({
         clientId: 'other-tab',
-        itemId: 'locked-b',
+        itemId: 'locked-head',
         leaseMs: COMPOSER_QUEUE_CLAIM_LEASE_MS,
         now: NOW,
         sessionId: SESSION_ID,
@@ -778,23 +780,21 @@ describe('合并连续纯文本条目', () => {
       }),
     ).toBe(true);
 
-    const task = take();
+    expect(take()).toBeNull();
 
-    // 只拿到 A；B 被占 → 合并到此为止，**不跳过它去拿 C**（顺序不能乱）。
-    expect(task?.text).toBe('A');
+    // 顺序不可跳过：队首还在别人手里，整队就等它（否则用户看到的顺序会变）。
     expect(
       listComposerQueueItems({ sessionId: SESSION_ID, userId: OWNER_ID }).map((item) => item.id),
-    ).toEqual(['locked-b', 'free-c']);
+    ).toEqual(['locked-head', 'free-tail']);
   });
 
   /**
    * 预算检查必须排在**删除之前**。
    *
-   * 合并把「一条条目」变成了「一组条目」，而删除是逐条的。若预算检查被挪到删除之后
-   * （或与删除交错），预算耗尽时被合并的那几条**已经从队列里消失**——消息永久丢失，
-   * 且没有任何报错可循：用户只会发现「我排的几条没了」。
+   * 若预算检查被挪到删除之后（或与删除交错），预算耗尽时那条**已经从队列里消失**
+   * ——消息永久丢失，且没有任何报错可循：用户只会发现「我排的那条没了」。
    */
-  it('预算耗尽时所有被合并的条目都留在队列里，一条都不能少', () => {
+  it('预算耗尽时条目留在队列里，一条都不能少', () => {
     enqueue({ enqueuedAt: 1, itemId: 'budget-head', text: '一' });
     enqueue({ enqueuedAt: 2, itemId: 'budget-follower-a', text: '二' });
     enqueue({ enqueuedAt: 3, itemId: 'budget-follower-b', text: '三' });
@@ -810,15 +810,7 @@ describe('合并连续纯文本条目', () => {
     ).toEqual(['budget-head', 'budget-follower-a', 'budget-follower-b']);
   });
 
-  /**
-   * 后续条目是 steering 的用例**刻意不写**：`takeComposerQueueAutoRun` 选 head 时
-   * `items.find(deliveryMode === 'steering') ?? items[0]`，所以只要有 steering 条目，
-   * 它就是 head，不可能落进 followers。`isCombinableQueueItem` 里的
-   * `deliveryMode !== 'queued'` 是防御性判据（防止将来 head 选择逻辑改动后静默把
-   * steering 并进来），不是当前可达路径——为它写用例只会让人误以为该场景存在。
-   */
-
-  it('后续条目需要重新绑定附件时合并到此为止', () => {
+  it('后续条目需要重新绑定附件也不影响本轮（只发队首）', () => {
     enqueue({ enqueuedAt: 1, itemId: 'plain-head-2', text: 'A' });
     enqueue({
       attachmentItems: [{ id: 'att-rebind-2', name: 'x.png', sizeBytes: 1, type: 'image' }],
@@ -830,7 +822,7 @@ describe('合并连续纯文本条目', () => {
 
     const task = take();
 
-    // 只合并 A：B 的附件状态未知，并入会让「附件缺失」这件事静默消失。
+    // 本轮只发 A；B 的附件状态由它自己那一轮处理。
     expect(task?.text).toBe('A');
     expect(
       listComposerQueueItems({ sessionId: SESSION_ID, userId: OWNER_ID }).map((item) => item.id),
@@ -874,14 +866,16 @@ describe('composer_queue.changed 广播', () => {
     });
   });
 
-  it('合并发送时整批只发一次（脏标记不携带内容）', () => {
-    enqueue({ enqueuedAt: 1, itemId: 'merge-a', text: 'A' });
-    enqueue({ enqueuedAt: 2, itemId: 'merge-b', text: 'B' });
+  it('单条出队只发一次 removed（脏标记不携带内容）', () => {
+    enqueue({ enqueuedAt: 1, itemId: 'broadcast-head', text: 'A' });
+    enqueue({ enqueuedAt: 2, itemId: 'broadcast-next', text: 'B' });
 
-    expect(take()?.text).toBe('A\n\nB');
+    expect(take()?.text).toBe('A');
 
     expect(received).toHaveLength(1);
     expect(received[0]).toMatchObject({ reason: 'removed' });
+    // 第二条仍在队列里，取它时才会再发一帧。
+    expect(countRows()).toBe(1);
   });
 
   it('不可消费时不发（避免各端白拉一次全量）', () => {

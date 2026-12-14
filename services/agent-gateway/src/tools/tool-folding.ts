@@ -416,11 +416,41 @@ export const toolInvokeDefinition = {
 export const toolSearchDefinition = {
   name: TOOL_SEARCH_TOOL_NAME,
   description:
-    '在折叠工具目录中检索工具（按工具名或描述关键词），返回匹配工具的完整描述与 JSON Schema，供随后 tool_invoke 使用。',
+    '分两步发现折叠工具：先传 query 搜索，获取精简候选（工具名、用途、参数签名）；再传候选的 tool 名获取完整描述与 JSON Schema，最后用 tool_invoke 调用。',
 } as const;
 
 /** `tool_search` 入参 schema（沙箱侧校验，与模型可见 JSON Schema 保持一致）。 */
-export const toolSearchInputSchema = z.object({
-  query: z.string().min(1),
-  limit: z.number().int().min(1).max(20).optional().default(8),
-});
+export const toolSearchInputSchema = z
+  .object({
+    query: z.string().trim().min(1).optional(),
+    tool: z.string().trim().min(1).optional(),
+    limit: z.number().int().min(1).max(20).optional().default(8),
+  })
+  .refine((input) => Boolean(input.query) !== Boolean(input.tool), {
+    message: 'query（搜索候选）与 tool（获取完整 schema）必须且只能提供一个。',
+  });
+
+/** 搜索折叠工具候选，优先精确名称，再按名称匹配度及描述命中排序。 */
+export function rankToolSearchCandidates<
+  T extends { function: { name: string; description?: string } },
+>(tools: readonly T[], query: string): T[] {
+  const normalizedQuery = query.trim().toLowerCase();
+  const terms = normalizedQuery.split(/\s+/).filter(Boolean);
+  if (terms.length === 0) return [];
+
+  const ranked = tools.flatMap((tool, index) => {
+    const name = tool.function.name.toLowerCase();
+    const description = (tool.function.description ?? '').toLowerCase();
+    let score = name === normalizedQuery ? 10_000 : name.startsWith(normalizedQuery) ? 5_000 : 0;
+    if (score === 0 && name.includes(normalizedQuery)) score = 3_000;
+    for (const term of terms) {
+      if (name === term) score = Math.max(score, 2_000);
+      else if (name.startsWith(term)) score = Math.max(score, 1_000);
+      else if (name.includes(term)) score = Math.max(score, 500);
+      else if (description.includes(term)) score = Math.max(score, 100);
+    }
+    return score > 0 ? [{ tool, score, index }] : [];
+  });
+
+  return ranked.sort((a, b) => b.score - a.score || a.index - b.index).map(({ tool }) => tool);
+}

@@ -59,6 +59,10 @@ import {
 } from '../session/notification-store.js';
 import { listActiveSessionStates } from '../session/session-active-states.js';
 import { logGatewayWarn } from '../infra/gateway-logger.js';
+import {
+  subscribeToWorkspaceFilesEvents,
+  type WorkspaceFilesChangedEvent,
+} from '../workspace/workspace-files-events-bus.js';
 
 const HEARTBEAT_INTERVAL_MS = 10_000;
 const IDLE_TIMEOUT_MS = 45_000;
@@ -203,10 +207,32 @@ export async function notificationEventsRoutes(app: FastifyInstance): Promise<vo
         },
       );
 
+      /**
+       * 工作区文件变化（脏标记），复用同一条连接。
+       *
+       * 为什么必须下发：`/workspace/git/*` 之外还有一条改盘路径 —— agent 在会话里直接写文件。
+       * 那条路径不经过任何 git 路由，面板只能靠 8s 轮询才知道「多了三个文件」，而这段
+       * 陈旧窗口正是「点丢弃连带丢掉 agent 刚写的改动」的成因。
+       *
+       * 只按 userId 过滤、**不按 workspaceRoot 过滤**：一条连接对应用户，他的工作区数量
+       * 是个位数，多发一帧的代价是客户端多一次 ETag 条件请求（未变化时 304 空体），
+       * 而在网关侧维护「这个用户此刻开着哪几个工作区」需要额外的会话状态，得不偿失。
+       * 客户端按 workspaceRoot 过滤是消费方语义（见 web 侧 store）。
+       */
+      const stopWorkspaceFilesSubscribing = subscribeToWorkspaceFilesEvents(
+        (event: WorkspaceFilesChangedEvent) => {
+          if (event.userId !== userId) return;
+          if (!safeSend(socket, event)) {
+            logGatewayWarn(`[notification-events] 工作区文件事件投递失败（user=${userId}）`);
+          }
+        },
+      );
+
       unsubscribe = () => {
         stopSubscribing();
         stopSessionStateSubscribing();
         stopComposerQueueSubscribing();
+        stopWorkspaceFilesSubscribing();
       };
 
       heartbeat = setInterval(() => {

@@ -112,9 +112,9 @@ type DelegationPlan =
 /**
  * 派发期已置位的状态，供锁外回滚使用。
  *
- * 子会话在 `state_status='running'` 之后还有若干可抛错的操作（消息落库 / 图 save /
- * 事件发布），一旦抛错逃出锁内段，子会话会永久残留 `running`——没有执行体、没有
- * reconcile 触发点，还会持续占用任务树的活跃子代理名额。回滚必须在**锁外**做：
+ * 子会话行与任务图落定之后还有若干可抛错的操作（消息落库 / 图 save / 事件发布），
+ * 一旦抛错逃出锁内段，子会话会残留成「有 task 记录、没有执行体」的孤儿，还会持续
+ * 占用任务树的活跃子代理名额。回滚必须在**锁外**做：
  * `finalizeChildTaskRun` 自己会再取一次图，锁内重入会死锁（互斥不可重入）。
  */
 interface DispatchRollbackState {
@@ -673,6 +673,18 @@ async function planDelegation(input: PlanDelegationInput): Promise<DelegationPla
   }
 
   if (resumableTask?.sessionId) {
+    // 派发即写 `running`（不能执行时写 `idle`），并且**必须**保持这个写法。
+    //
+    // 配额口径依赖它：`task/subagent-limits.ts` 的 `isActiveTaskChildSession` 用
+    // `state_status === 'running' || 'paused'` 统计活跃子代理，`idle` 被当作终态、
+    // 不占名额。若派发阶段不写 `running`，「已派发、执行体还没起来」的子代理就完全
+    // 不计入上限——同批派发时前一个尚未计数，`maxActivePerRoot` 会直接失守。
+    //
+    // 代价是它与「起流」之间有一个空窗（后台路径经 `setTimeout(..., 0)`，前台路径
+    // 也要先过一次任务图加载），期间没有在途流、没有运行时心跳。这个空窗由对账侧
+    // 兜底：`session-runtime-state.ts` 的 `SESSION_DISPATCH_GRACE_SECONDS` 把
+    // 「running + 无信号 + updated_at 在宽限期内」认作「执行体还没起来」，不改写、
+    // 不判残留。超过宽限期仍无信号才按异常残留清理。
     sqliteRun(
       "UPDATE sessions SET state_status = ?, updated_at = datetime('now') WHERE id = ? AND user_id = ?",
       [canExecuteImmediately ? 'running' : 'idle', childSessionId, userId],
@@ -739,6 +751,8 @@ async function planDelegation(input: PlanDelegationInput): Promise<DelegationPla
     };
   }
 
+  // 新建子会话同样写 `running`：理由见上方 resume 分支（配额口径依赖它，
+  // 空窗由对账侧的派发宽限期兜底）。`updated_at` 一并推进，宽限期正是读这一列。
   sqliteRun(
     "UPDATE sessions SET state_status = ?, updated_at = datetime('now') WHERE id = ? AND user_id = ?",
     [canExecuteImmediately ? 'running' : 'idle', childSessionId, userId],

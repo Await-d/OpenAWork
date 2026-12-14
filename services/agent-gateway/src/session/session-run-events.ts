@@ -896,13 +896,29 @@ export function listSessionRunEventsByRequestAfterSeq(input: {
   });
 }
 
+/**
+ * 读某会话某次请求的最新 run-event seq（客户端游标同步点）。
+ *
+ * `flush`（默认 true）保持 read-your-writes：调用方拿到值后**立刻**用它当 attach
+ * 游标，因此队列里那批延迟 delta 必须先落库并被计入，否则游标会比真相小一截。
+ *
+ * 传 `flush: false` 的语义是「只要一个**安全下界**」：跳过队列刷写，直接读库里已
+ * durable 的 `MAX(seq)`。代价是可能少算最近一个 flush 窗口（50ms）内的 delta，
+ * 于是客户端 attach 时游标偏小、**重收**几条它已经见过的 seq —— 客户端本来就按 seq
+ * 去重，重收幂等；而「少算」绝不会变成「跳过还没传的事件」。收益在于整条读路径
+ * 不再开写事务：`flushSessionRunEventQueue` 是这条路线上唯一的写，而网关是单进程 +
+ * 同步 `bun:sqlite`，它会和正在流式输出的回合抢同一把 WAL 写锁。
+ *
+ * 用在纯读端点上（`GET /sessions/:id/stream/active`）；attach 重放路径自己会 flush。
+ */
 export function getLatestSessionRunEventSeqByRequest(input: {
+  flush?: boolean;
   sessionId: string;
   clientRequestId: string;
 }): number {
-  // Read-your-writes: callers use this to sync a client cursor, so pending
-  // deltas must be visible (and counted) before answering.
-  flushSessionRunEventQueue(input.sessionId);
+  if (input.flush !== false) {
+    flushSessionRunEventQueue(input.sessionId);
+  }
   const row = sqliteGet<SessionRunEventSeqRow>(
     `SELECT MAX(seq) AS max_seq
      FROM session_run_events

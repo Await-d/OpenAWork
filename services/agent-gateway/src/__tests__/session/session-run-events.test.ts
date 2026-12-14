@@ -44,6 +44,9 @@ afterEach(() => {
     unsubscribe();
   }
   unsubscribeHandlers = [];
+  // 跨用例丢弃批量队列 / seq 游标：`flush: false` 的用例**故意**把 delta 留在队列里，
+  // 不清掉会让 50ms 定时器在下一个用例中途落库，污染行数与 seq 断言。
+  sessionRunEvents.__resetSessionRunEventBatchingForTesting();
   vi.restoreAllMocks();
 });
 
@@ -162,6 +165,96 @@ describe('session run events', () => {
       });
 
       expect(tail).toEqual([expect.objectContaining({ delta: '排队中的片段' })]);
+    });
+  });
+
+  describe('getLatestSessionRunEventSeqByRequest', () => {
+    function countPersistedRows(): number {
+      return (
+        dbModule.sqliteAll<{ cnt: number }>(
+          'SELECT COUNT(*) AS cnt FROM session_run_events WHERE session_id = ?',
+          [SESSION_ID],
+        )[0]?.cnt ?? 0
+      );
+    }
+
+    it('默认 flush：read-your-writes，排队中的 delta 计入后被落库', () => {
+      sessionRunEvents.queueSessionRunEvent(
+        SESSION_ID,
+        {
+          type: 'text_delta',
+          delta: '排队中的片段',
+          eventId: 'evt-queued-seq',
+          occurredAt: 1_700_000_010_000,
+        },
+        { clientRequestId: CLIENT_REQUEST_ID },
+      );
+      expect(countPersistedRows()).toBe(0);
+
+      expect(
+        sessionRunEvents.getLatestSessionRunEventSeqByRequest({
+          sessionId: SESSION_ID,
+          clientRequestId: CLIENT_REQUEST_ID,
+        }),
+      ).toBe(1);
+      expect(countPersistedRows()).toBe(1);
+    });
+
+    it('flush: false 只回 durable 下界：不刷队列、不开写事务', () => {
+      // 只读端点（`/stream/active`）的语义：要一个安全下界，不要写。
+      // 游标偏小最多让客户端重收几条已见过的 seq（它按 seq 去重），绝不会少收。
+      sessionRunEvents.queueSessionRunEvent(
+        SESSION_ID,
+        {
+          type: 'text_delta',
+          delta: '仍在队列里',
+          eventId: 'evt-queued-lower-bound',
+          occurredAt: 1_700_000_011_000,
+        },
+        { clientRequestId: CLIENT_REQUEST_ID },
+      );
+
+      expect(
+        sessionRunEvents.getLatestSessionRunEventSeqByRequest({
+          flush: false,
+          sessionId: SESSION_ID,
+          clientRequestId: CLIENT_REQUEST_ID,
+        }),
+      ).toBe(0);
+      // 关键不变量：调用没有把队列刷下去。
+      expect(countPersistedRows()).toBe(0);
+    });
+
+    it('flush: false 返回已落库的最大 seq，不受仍在队列里的新 delta 影响', () => {
+      sessionRunEvents.publishSessionRunEvent(
+        SESSION_ID,
+        {
+          type: 'error',
+          code: 'DURABLE_ANCHOR',
+          message: '已落库',
+          eventId: 'evt-durable',
+          occurredAt: 1_700_000_012_000,
+        },
+        { clientRequestId: CLIENT_REQUEST_ID },
+      );
+      sessionRunEvents.queueSessionRunEvent(
+        SESSION_ID,
+        {
+          type: 'text_delta',
+          delta: '未落库',
+          eventId: 'evt-pending',
+          occurredAt: 1_700_000_012_500,
+        },
+        { clientRequestId: CLIENT_REQUEST_ID },
+      );
+
+      expect(
+        sessionRunEvents.getLatestSessionRunEventSeqByRequest({
+          flush: false,
+          sessionId: SESSION_ID,
+          clientRequestId: CLIENT_REQUEST_ID,
+        }),
+      ).toBe(1);
     });
   });
 

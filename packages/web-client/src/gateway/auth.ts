@@ -304,8 +304,16 @@ export interface TwoFactorStatus {
   requireForRemote: boolean;
   /** 是否存在「已生成密钥但未确认」的残留绑定。 */
   pendingSetup: boolean;
-  /** 本次请求是否来自本机（决定远程策略是否生效）。 */
+  /** 本次请求是否来自纯回环地址（真本机）。 */
   isLocal: boolean;
+  /**
+   * 本次请求是否来自本机**或**网关可信来源白名单里的地址。
+   *
+   * 这是「远程策略是否生效」的**判定口径**：登录与关闭两步验证都按它判断，
+   * 因此 UI 也必须用它，否则会出现「页面不要求验证码、后端却拒绝」的死锁。
+   * 白名单本身在设置页维护（落库，仅主管理员可写），不走环境变量。
+   */
+  isTrustedSource: boolean;
 }
 
 /** 绑定确认后返回：令牌对 + 一次性恢复码明文。 */
@@ -328,7 +336,7 @@ export interface TotpConfirmResult extends TokenPair {
 async function requestAuthJson<T>(options: {
   actionLabel: string;
   url: string;
-  method: 'GET' | 'POST' | 'PATCH';
+  method: 'GET' | 'POST' | 'PUT' | 'PATCH';
   accessToken?: string;
   body?: unknown;
   timeoutMs?: number;
@@ -533,4 +541,55 @@ export async function setRemoteTwoFactorPolicy(
     timeoutMs,
   });
   return result.requireForRemote;
+}
+
+/**
+ * 可信来源白名单（网关级配置，仅主管理员可读写）。
+ *
+ * 命中白名单的来源被**视同本机**：登录不触发「非本机需先绑定」，关闭两步验证
+ * 也不要求第二因子。因此这条配置只该包含自己控制的内网网段。
+ *
+ * `invalid` 是服务端剔除的非法条目（只在手工改库后可能非空）；正常保存路径
+ * 会把非法条目当成 400 报回来，不会落库。
+ */
+export interface TwoFactorTrustedSources {
+  entries: string[];
+  invalid: string[];
+}
+
+/** 读取可信来源白名单。 */
+export async function getTwoFactorTrustedSources(
+  gatewayUrl: string,
+  accessToken: string,
+  timeoutMs?: number,
+): Promise<TwoFactorTrustedSources> {
+  return requestAuthJson<TwoFactorTrustedSources>({
+    actionLabel: '读取可信来源白名单',
+    url: `${gatewayUrl}/auth/2fa/trusted-sources`,
+    method: 'GET',
+    accessToken,
+    timeoutMs,
+  });
+}
+
+/**
+ * 覆盖整份可信来源白名单。
+ *
+ * 传空数组 = 清空（只信任回环），因此不需要单独的删除接口。
+ * 有非法条目时服务端返回 400，错误文案会直接点名哪几条不合法。
+ */
+export async function setTwoFactorTrustedSources(
+  gatewayUrl: string,
+  accessToken: string,
+  entries: string[],
+  timeoutMs?: number,
+): Promise<TwoFactorTrustedSources> {
+  return requestAuthJson<TwoFactorTrustedSources>({
+    actionLabel: '保存可信来源白名单',
+    url: `${gatewayUrl}/auth/2fa/trusted-sources`,
+    method: 'PUT',
+    accessToken,
+    body: { entries },
+    timeoutMs,
+  });
 }

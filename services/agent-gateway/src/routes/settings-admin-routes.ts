@@ -37,7 +37,10 @@ import { recordPolicyFileFingerprintByName } from '../workspace/policy-file-fing
 import { markPolicyTamperNotificationsActed } from '../session/notification-store.js';
 import { logGatewayWarn } from '../infra/gateway-logger.js';
 import { z } from 'zod';
-import { checkLatestReleaseVersion } from '../app/release-version-check.js';
+import {
+  checkLatestReleaseVersion,
+  RELEASE_VERSION_CACHE_TTL_MS,
+} from '../app/release-version-check.js';
 import { loadAppVersion } from '../app/app-version.js';
 
 import {
@@ -573,7 +576,15 @@ export async function registerSettingsAdminRoutes(app: FastifyInstance): Promise
 
       // Release channel is GitHub (desktop updater manifests), not npm.
       // @openAwork/agent-gateway is private and is never published to the registry.
-      const releaseCheck = await checkLatestReleaseVersion({ currentVersion, channel });
+      //
+      // 带上缓存 TTL：设置页反复打开时不再重复出网；单次调用的总耗时由
+      // `checkLatestReleaseVersion` 的内部预算（默认 12s）封顶，稳定低于
+      // 前端 `DEFAULT_FETCH_TIMEOUT_MS`（20s）—— 这里不再出现 499。
+      const releaseCheck = await checkLatestReleaseVersion({
+        currentVersion,
+        channel,
+        cacheTtlMs: RELEASE_VERSION_CACHE_TTL_MS,
+      });
 
       step.succeed(undefined, {
         currentVersion,

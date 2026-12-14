@@ -256,8 +256,15 @@ export async function extractSessionMemory(input: {
     });
     const conversationMessages: UnifiedMessage[] = deltaMessages.map((msg) => {
       if (msg.role === 'user') {
+        // 只取用户本人写的文本：网关把能力说明 / 关键词提醒 / companion 提示 / 记忆注入块
+        // 写成 `synthetic: true` 的 text part。它们若进摘要上下文，模型会把系统指令当成
+        // 用户说过的话记进会话记忆（与长期记忆抽取同源的污染面，见
+        // `memory-runtime.ts` 的 `buildMemoryExtractionTextFromMessages`）。
         const text = msg.content
-          .filter((c): c is Extract<typeof c, { type: 'text' }> => c.type === 'text')
+          .filter(
+            (c): c is Extract<typeof c, { type: 'text' }> =>
+              c.type === 'text' && c.synthetic !== true,
+          )
           .map((c) => c.text)
           .join('\n');
         return { role: 'user' as const, content: text || '(empty)' };

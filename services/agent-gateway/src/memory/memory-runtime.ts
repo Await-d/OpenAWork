@@ -31,12 +31,40 @@ function readWorkspaceRootFromMetadata(metadataJson: string): string | null {
   }
 }
 
+/**
+ * 网关注入的上下文块标记。
+ *
+ * 这些块会作为 user 消息的 text part 落库（`synthetic: true`）。若直接参与记忆抽取，
+ * 抽取器会从**系统提示**和**已注入的记忆正文**里再抽一遍：`<user-memory>` 里的旧条目
+ * 会被当成用户新说的话重新提议，形成「记忆 → 注入 → 再抽取 → 新提议」的自我复制闭环，
+ * 每轮都会产出同一条待确认。`synthetic` 标记是主判据，这里的标记剥离是兜底——
+ * 历史会话里早期写入的注入块没有该标记。
+ */
+const INJECTED_CONTEXT_BLOCK_PATTERNS: readonly RegExp[] = [
+  /<system-reminder>[\s\S]*?<\/system-reminder>/gi,
+  /<user-memory-rules(?:\s[^>]*)?>[\s\S]*?<\/user-memory-rules>/gi,
+  /<user-memory(?:\s[^>]*)?>[\s\S]*?<\/user-memory>/gi,
+];
+
+function stripInjectedContextBlocks(text: string): string {
+  let stripped = text;
+  for (const pattern of INJECTED_CONTEXT_BLOCK_PATTERNS) {
+    stripped = stripped.replace(pattern, '\n');
+  }
+  return stripped;
+}
+
 function extractTextContent(content: MessageContent): string | null {
   if (content.type !== 'text') {
     return null;
   }
+  // `synthetic` = 网关写进 user 消息的上下文（能力说明 / 关键词提醒 / companion 提示 /
+  // 记忆注入块），不是用户说的话，一律不进抽取输入。
+  if (content.synthetic === true) {
+    return null;
+  }
 
-  const normalized = content.text.trim();
+  const normalized = stripInjectedContextBlocks(content.text).trim();
   return normalized.length > 0 ? normalized : null;
 }
 

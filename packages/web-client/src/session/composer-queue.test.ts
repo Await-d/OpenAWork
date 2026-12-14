@@ -141,3 +141,78 @@ describe('createComposerQueueClient 的附件跨端字段', () => {
     ).rejects.toThrow('回填待发队列附件引用失败');
   });
 });
+
+describe('createComposerQueueClient.reorder', () => {
+  it('走 PATCH /order 并下发整队 id 顺序，返回权威顺序', async () => {
+    let calledUrl = '';
+    let calledMethod = '';
+    let calledBody = '';
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      calledUrl = String(input);
+      calledMethod = init?.method ?? 'GET';
+      calledBody = typeof init?.body === 'string' ? init.body : '';
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          items: [
+            {
+              attachmentItems: [],
+              enqueuedAt: 3,
+              id: 'c',
+              requiresAttachmentRebind: false,
+              text: '第三条',
+            },
+            {
+              attachmentItems: [],
+              enqueuedAt: 1,
+              id: 'a',
+              requiresAttachmentRebind: false,
+              text: '第一条',
+            },
+          ],
+        }),
+      } as unknown as Response;
+    }) as typeof fetch;
+
+    const client = createComposerQueueClient('http://localhost:3000');
+    const items = await client.reorder('token-1', 'session-1', ['c', 'a']);
+
+    expect(calledUrl).toBe('http://localhost:3000/sessions/session-1/composer-queue/order');
+    expect(calledMethod).toBe('PATCH');
+    // 下发的必须是整队顺序：服务端据此做同集校验 + 全量赋值。
+    expect(JSON.parse(calledBody)).toEqual({ itemIds: ['c', 'a'] });
+    expect(items?.map((item) => item.id)).toEqual(['c', 'a']);
+  });
+
+  it('409 返回 null（快照已过期，调用方应重新水合而不是重试）', async () => {
+    globalThis.fetch = vi.fn(async () => {
+      return {
+        ok: false,
+        status: 409,
+        json: async () => ({
+          code: 'COMPOSER_QUEUE_ORDER_STALE',
+          error: '待发队列顺序已变化，请重新读取后再调整。',
+        }),
+      } as unknown as Response;
+    }) as typeof fetch;
+
+    const client = createComposerQueueClient('http://localhost:3000');
+    const items = await client.reorder('token-1', 'session-1', ['a']);
+
+    expect(items).toBeNull();
+  });
+
+  it('其它错误照常抛出（保留动作文案）', async () => {
+    globalThis.fetch = vi.fn(async () => {
+      return { ok: false, status: 500, json: async () => ({}) } as unknown as Response;
+    }) as typeof fetch;
+
+    const client = createComposerQueueClient('http://localhost:3000');
+
+    await expect(client.reorder('token-1', 'session-1', ['a'])).rejects.toThrow(
+      '调整待发队列顺序失败',
+    );
+  });
+});

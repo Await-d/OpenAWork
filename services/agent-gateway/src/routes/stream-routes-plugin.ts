@@ -7,6 +7,7 @@ import { WorkflowLogger, createRequestContext } from '@openAwork/logger';
 import type { JwtPayload } from '../infra/auth.js';
 import { requireAuth } from '../infra/auth.js';
 import { sqliteGet } from '../infra/db.js';
+import { logGatewayWarn } from '../infra/gateway-logger.js';
 import { heldSessionCompactionCache } from '../compaction/held-session-compaction-cache.js';
 import { writeAuditLog } from '../infra/audit-log.js';
 import {
@@ -35,10 +36,14 @@ import {
 } from '../session/session-run-event-replay.js';
 import { runAttachEventStream } from './attach-event-stream.js';
 import { RunEventSizeError } from '../session/run-event-size-budget.js';
-import { getFreshSessionRuntimeThread } from '../session/session-runtime-thread-store.js';
+import {
+  clearSessionRuntimeThread,
+  getFreshSessionRuntimeThread,
+} from '../session/session-runtime-thread-store.js';
 import {
   stopAnyInFlightStreamRequestForSession,
   stopInFlightStreamRequest,
+  stopRuntimeExecutionHandleForSession,
 } from './stream-cancellation.js';
 import { reconcileSessionRuntime } from '../session/session-runtime-reconciler.js';
 import { markSessionStoppedByUser } from '../session/session-stop-state.js';
@@ -239,7 +244,14 @@ export async function streamRoutes(app: FastifyInstance): Promise<void> {
         active: {
           clientRequestId: activeThread.clientRequestId,
           heartbeatAtMs: activeThread.heartbeatAtMs,
+          // 只读路径：`/stream/active` 是 attach 断线复核时的高频读，不该为了
+          // ≤50ms 的新鲜度在 GET 里开写事务——`flushSessionRunEventQueue` 会和
+          // 正在流式输出的回合抢同一把 WAL 写锁（单进程 + 同步 `bun:sqlite`，
+          // 撞锁期间整个事件循环停摆）。这里要的只是**安全下界**：游标偏小
+          // 最多让客户端重收几条已见过的 seq（按 seq 去重，幂等），绝不会少收；
+          // attach 自身的重放路径在算窗口前会 flush（read-your-writes 仍在）。
           lastSeq: getLatestSessionRunEventSeqByRequest({
+            flush: false,
             sessionId,
             clientRequestId: activeThread.clientRequestId,
           }),
@@ -264,10 +276,41 @@ export async function streamRoutes(app: FastifyInstance): Promise<void> {
         return reply.status(404).send({ error: '目标会话不存在。' });
       }
 
-      const stopped = await stopAnyInFlightStreamRequestForSession({
+      let stopped = await stopAnyInFlightStreamRequestForSession({
         sessionId,
         userId: user.sub,
       });
+      /**
+       * 第二级判据：线程级执行句柄。
+       *
+       * 第一级只认 inFlightStreamRequests（进程内 Map），而前端显示「运行中 / 可停止」
+       * 的依据是 /stream/active 读的 session_runtime_threads（DB + 心跳）。两份真相源一旦
+       * 不一致，就会出现「内容还在增长、界面显示可停止、点停止却回 stopped:false」，且前端
+       * 没有任何备用停止通道（「重新同步」走的也是本端点）。
+       *
+       * 因此内存表 miss 时必须再按 sessionId + userId 找一次线程级句柄 —— 它与运行线程
+       * 同生命周期登记，命中即代表**确实有一条运行**，能真 abort，不是只改状态。
+       */
+      let stoppedVia: 'in_flight' | 'runtime_handle' | null = stopped ? 'in_flight' : null;
+      /**
+       * 线程表说「在跑」但本进程没有任何执行引用（进程重启后的残留行 / 由别的进程驱动）。
+       * 这时只能清掉线程标记把状态收敛回 idle，必须如实告诉前端「没找到可中断的执行」，
+       * 不能让 UI 把它显示成一次正常的停止。
+       */
+      let staleRuntimeThread = false;
+      if (!stopped) {
+        stopped = await stopRuntimeExecutionHandleForSession({ sessionId, userId: user.sub });
+        if (stopped) {
+          stoppedVia = 'runtime_handle';
+          logGatewayWarn('stop-active 内存表未命中，已按线程级句柄中断运行', { sessionId });
+        } else if (getFreshSessionRuntimeThread({ sessionId, userId: user.sub })) {
+          clearSessionRuntimeThread({ sessionId, userId: user.sub });
+          staleRuntimeThread = true;
+          logGatewayWarn('stop-active 未找到可中断的执行引用，仅清理了残留运行线程标记', {
+            sessionId,
+          });
+        }
+      }
       heldSessionCompactionCache.invalidate(sessionId);
       // 同 `/stream/stop`：无在飞流时也要抑制后续子代理唤醒。
       markSessionStoppedByUser({ sessionId, userId: user.sub });
@@ -289,7 +332,13 @@ export async function streamRoutes(app: FastifyInstance): Promise<void> {
       // 状态收敛回真实值（无在途流 + 无 pending ⇒ idle），前端可直接恢复。
       await reconcileSessionRuntime({ sessionId, userId: user.sub });
 
-      return reply.status(200).send({ stopped, cancelledPermissions, cancelledQuestions });
+      return reply.status(200).send({
+        stopped,
+        stoppedVia,
+        staleRuntimeThread,
+        cancelledPermissions,
+        cancelledQuestions,
+      });
     },
   );
 

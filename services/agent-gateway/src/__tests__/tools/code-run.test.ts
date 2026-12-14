@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import {
   CODE_RUN_ADMIN_TOOL_CALLS,
   CODE_RUN_CALL_PREVIEW_CHARS,
+  CODE_RUN_FILE_DIFF_MAX_FILES,
   CODE_RUN_LOG_MAX_ENTRIES,
   CODE_RUN_MAX_CALL_RECORDS,
   CODE_RUN_MAX_CODE_CHARS,
@@ -13,6 +14,14 @@ import {
   CODE_RUN_RESULT_MAX_CHARS,
   codeRunToolDefinition,
 } from '../../tools/code-tools.js';
+import type { FileDiffContent } from '@openAwork/shared';
+import { SLIM_DIFF_TEXT_MAX_CHARS } from '@openAwork/shared';
+import {
+  buildModifiedFilesSummaryContent,
+  collectFileDiffsFromToolOutput,
+  mergeFileDiffs,
+  traceFileDiffs,
+} from '../../tools/modified-files-summary.js';
 import type { SandboxHandlerContext } from '../../tools/sandbox/context.js';
 import { handleCodeRunTool } from '../../tools/sandbox/handlers/code.js';
 import {
@@ -62,6 +71,10 @@ interface CodeRunOutput {
   }>;
   totalCalls: number;
   degradedCalls: number;
+  /** 子调用改过的文件（由 handler 挂上来供路由层采集，见 `CODE_RUN_FILE_DIFF_MAX_FILES`）。 */
+  diffs?: Array<{ file: string; before: string; after: string }>;
+  /** 因封顶 / 文本预算未带 diff 的文件数。 */
+  fileDiffsTruncated?: number;
   /** 重放不一致时网关额外下发的证据块（calls + notice）。 */
   replayDivergence?: unknown;
 }
@@ -1704,5 +1717,235 @@ describe('结论超限时落盘', () => {
 
     expect(output.resultTruncated).toBeUndefined();
     expect(readCodeRunResult({ sessionId: 'session-1', toolCallId: 'call-code' })).toBeNull();
+  });
+});
+
+/**
+ * PTC 内的文件改动必须能被**路由层**采集到。
+ *
+ * 锁的是「run_code 顶层 output 与 `collectFileDiffsFromToolOutput` 的契约」：
+ * 顶层少了 `filediff` / `diffs` / `files` 里任何一个，`routes/stream.ts` 就拿不到
+ * diff → `session_file_diffs` 没有记录 → 会话里看不到「本轮修改了 N 个文件」、
+ * 工具卡没有 diff、单文件撤回没有基线（`before_write` 备份白建一份）。
+ *
+ * 断言直接用采集函数本身，而不是手写字段名：将来契约变了，测试会跟着红。
+ */
+describe('run_code 把子调用的文件改动带回顶层 output', () => {
+  /**
+   * `write` / `edit` 的真实输出形状（`executeWorkspaceWriteFile` 的返回值）：
+   * 顶层 `filediff` 带整份 `before` / `after` 与 `backupBeforeRef`。
+   */
+  const writeOutput = (input: {
+    after: string;
+    backupId?: string;
+    before: string;
+    file: string;
+  }) => ({
+    after: input.after,
+    before: input.before,
+    filediff: {
+      file: input.file,
+      before: input.before,
+      after: input.after,
+      additions: 1,
+      deletions: 1,
+      status: 'modified' as const,
+      ...(input.backupId === undefined
+        ? {}
+        : { backupBeforeRef: { backupId: input.backupId, kind: 'before_write' as const } }),
+    },
+    path: input.file,
+    success: true,
+  });
+
+  const staticExecutor = (output: unknown) =>
+    vi.fn(async ({ request }: { request: { toolCallId: string; toolName: string } }) => ({
+      toolCallId: request.toolCallId,
+      toolName: request.toolName,
+      output,
+      isError: false,
+      durationMs: 3,
+    }));
+
+  it('filediff 挂到 output.diffs，路由层采集得到（含备份引用）', async () => {
+    const before = 'const a = 1;' + String.fromCharCode(10);
+    const after = 'const a = 2;' + String.fromCharCode(10);
+
+    const result = await handleCodeRunTool(
+      makeCtx({
+        code: "await tools.write({ path: 'a.ts', content: 'const a = 2;' }); return 1;",
+        executeNestedTool: staticExecutor(
+          writeOutput({ file: '/ws/a.ts', before, after, backupId: 'backup-1' }),
+        ),
+      }),
+    );
+    const output = readOutput(result);
+
+    // 用路由层那份采集函数断言：非空 = `session_file_diffs` 会多一行。
+    const collected = collectFileDiffsFromToolOutput(output);
+    expect(collected).toHaveLength(1);
+    expect(collected[0]).toMatchObject({ file: '/ws/a.ts', before, after, status: 'modified' });
+    // 备份引用必须一起带出来：单文件撤回靠它找回改动前的正文。
+    expect(collected[0]?.backupBeforeRef?.backupId).toBe('backup-1');
+    expect(output.fileDiffsTruncated).toBeUndefined();
+  });
+
+  it('bash 的前后快照 diff 走同一条采集路径', async () => {
+    const result = await handleCodeRunTool(
+      makeCtx({
+        code: "await tools.bash({ command: 'echo hi > b.txt' }); return 1;",
+        executeNestedTool: staticExecutor({
+          command: 'echo hi > b.txt',
+          exitCode: 0,
+          kind: 'exit',
+          output: '',
+          diffs: [
+            {
+              file: '/ws/b.txt',
+              before: '',
+              after: 'hi' + String.fromCharCode(10),
+              additions: 1,
+              deletions: 0,
+              status: 'added',
+            },
+          ],
+        }),
+      }),
+    );
+
+    const collected = collectFileDiffsFromToolOutput(readOutput(result));
+    expect(collected).toHaveLength(1);
+    expect(collected[0]).toMatchObject({ file: '/ws/b.txt', status: 'added' });
+  });
+
+  it('before === after 的空改动不记录（bash 快照会给这种形态）', async () => {
+    const result = await handleCodeRunTool(
+      makeCtx({
+        code: "await tools.read({ path: 'c.ts' }); return 1;",
+        executeNestedTool: staticExecutor({
+          diffs: [{ file: '/ws/c.ts', before: 'same', after: 'same', additions: 0, deletions: 0 }],
+        }),
+      }),
+    );
+    const output = readOutput(result);
+
+    expect(output.diffs).toBeUndefined();
+    expect(collectFileDiffsFromToolOutput(output)).toHaveLength(0);
+  });
+
+  it('before / after 先按出口预算裁剪，不让 output 背传不出去的全量正文', async () => {
+    const long = 'x'.repeat(SLIM_DIFF_TEXT_MAX_CHARS + 500);
+
+    const result = await handleCodeRunTool(
+      makeCtx({
+        code: "await tools.write({ path: 'big.ts', content: 'y' }); return 1;",
+        executeNestedTool: staticExecutor(
+          writeOutput({ file: '/ws/big.ts', before: long, after: 'y' }),
+        ),
+      }),
+    );
+    const carried = readOutput(result).diffs?.[0]?.before ?? '';
+
+    expect(carried.length).toBeLessThan(long.length);
+    // 与出口同一个预算与同一个标记：库里存的、客户端能拿到的必须同一口径。
+    expect(carried.startsWith('x'.repeat(SLIM_DIFF_TEXT_MAX_CHARS))).toBe(true);
+    expect(carried).toContain('[truncated,');
+  });
+
+  it('超过文件数上限的部分计入 fileDiffsTruncated（不静默丢弃）', async () => {
+    let index = 0;
+    const executeNestedTool = vi.fn(
+      async ({ request }: { request: { toolCallId: string; toolName: string } }) => {
+        index += 1;
+        return {
+          toolCallId: request.toolCallId,
+          toolName: request.toolName,
+          output: writeOutput({ file: '/ws/f' + index + '.ts', before: 'a', after: 'b' }),
+          isError: false,
+          durationMs: 1,
+        };
+      },
+    );
+    const body = Array.from(
+      { length: CODE_RUN_FILE_DIFF_MAX_FILES + 2 },
+      () => "await tools.write({ path: 'x', content: 'y' });",
+    ).join(String.fromCharCode(10));
+
+    const result = await handleCodeRunTool(
+      makeCtx({ code: body + String.fromCharCode(10) + 'return 1;', executeNestedTool }),
+    );
+    const output = readOutput(result);
+
+    expect(output.diffs).toHaveLength(CODE_RUN_FILE_DIFF_MAX_FILES);
+    // 封顶必须显式回报：否则「只记了 30 个」与「只改了 30 个」不可区分。
+    expect(output.fileDiffsTruncated).toBe(2);
+  });
+
+  it('重放命中的子调用不重复采集（增删行数不得累加两遍）', async () => {
+    const priorParameters = { path: 'a.ts', content: 'x' };
+    const executionContext: SandboxExecutionContext = {
+      resumeSideEffectCalls: [
+        {
+          ordinal: 0,
+          tool: 'write',
+          identity: buildSubCallIdentity('write', priorParameters),
+          output: 'done',
+          isError: false,
+        },
+      ],
+      resumeCompletedSubCalls: [
+        {
+          identity: buildSubCallIdentity('write', priorParameters),
+          output: { preview: 'done', isError: false },
+          isError: false,
+        },
+      ],
+    };
+    const executed: string[] = [];
+
+    const result = await handleCodeRunTool(
+      makeCtx({
+        code: "await tools.write({ path: 'a.ts', content: 'x' }); return 1;",
+        executeNestedTool: makeEchoExecutor(executed),
+        executionContext,
+      }),
+    );
+    const output = readOutput(result);
+
+    // 副作用没有真的再执行 —— 那么它的 diff 也不能被再记一次。
+    expect(executed).toEqual([]);
+    expect(output.calls[0]).toMatchObject({ resumed: true });
+    expect(output.diffs).toBeUndefined();
+    expect(collectFileDiffsFromToolOutput(output)).toHaveLength(0);
+  });
+
+  it('采集结果能走完 route 层三步：traceFileDiffs → mergeFileDiffs → 变更卡片', async () => {
+    const result = await handleCodeRunTool(
+      makeCtx({
+        code: "await tools.write({ path: 'a.ts', content: 'y' }); return 1;",
+        executeNestedTool: staticExecutor(
+          writeOutput({ file: '/ws/a.ts', before: 'x', after: 'y', backupId: 'b-1' }),
+        ),
+      }),
+    );
+
+    // 与 `routes/stream.ts` 的收尾顺序一一对应：采集 → 按出口预算归一 → 并进回合累计表
+    // （`buildModifiedFilesSummaryContent` 就是「本轮修改了 N 个文件」那张卡片的数据）。
+    const traced = traceFileDiffs({
+      clientRequestId: 'req-1',
+      diffs: collectFileDiffsFromToolOutput(readOutput(result)),
+      requestId: 'req-1:tool:call-code',
+      toolCallId: 'call-code',
+      toolName: 'run_code',
+    });
+    const merged = new Map<string, FileDiffContent>();
+    mergeFileDiffs(merged, traced);
+    const summary = buildModifiedFilesSummaryContent(merged);
+
+    expect(traced).toHaveLength(1);
+    // 归属必须是 run_code：审查面板与卡片靠它区分「这笔改动是谁做的」。
+    expect(traced[0]?.toolName).toBe('run_code');
+    expect(summary?.title).toContain('1 个文件');
+    expect(summary?.files[0]?.file).toBe('/ws/a.ts');
   });
 });

@@ -695,3 +695,164 @@ describe('DELETE /sessions/:sessionId/composer-queue', () => {
     expect(other.json<QueueListBody>().items).toHaveLength(1);
   });
 });
+
+describe('PATCH /sessions/:sessionId/composer-queue/order', () => {
+  async function enqueue(itemId: string, text: string): Promise<void> {
+    const response = await app.inject({
+      headers: authHeaders(),
+      method: 'POST',
+      payload: { itemId, text },
+      url: queueUrl(),
+    });
+    expect(response.statusCode).toBe(200);
+  }
+
+  async function listIds(): Promise<string[]> {
+    const listed = await app.inject({ headers: authHeaders(), method: 'GET', url: queueUrl() });
+    return listed.json<QueueListBody>().items.map((item) => item.id);
+  }
+
+  it('按整队顺序重排，返回权威顺序并广播 reordered', async () => {
+    await enqueue('a', '第一条');
+    await enqueue('b', '第二条');
+    await enqueue('c', '第三条');
+
+    const bus = await import('../../session/composer-queue-events-bus.js');
+    const reasons: string[] = [];
+    const unsubscribe = bus.subscribeToComposerQueueEvents((event) => reasons.push(event.reason));
+
+    const response = await app.inject({
+      headers: authHeaders(),
+      method: 'PATCH',
+      payload: { itemIds: ['c', 'a', 'b'] },
+      url: queueUrl(SESSION_ID, '/order'),
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json<QueueListBody>().items.map((item) => item.id)).toEqual(['c', 'a', 'b']);
+    expect(await listIds()).toEqual(['c', 'a', 'b']);
+    // 顺序变了就是队列状态变了：漏了这帧广播，另一端会按旧顺序展示，
+    // 并在下一次「上移」时把已经错位的顺序再整队下发一次。
+    expect(reasons).toContain('reordered');
+    unsubscribe();
+  });
+
+  it('重排不改条目内容、投递语义与附件', async () => {
+    await app.inject({
+      headers: authHeaders(),
+      method: 'POST',
+      payload: {
+        attachmentItems: [{ id: 'att-1', name: '截图.png', sizeBytes: 3, type: 'image' }],
+        itemId: 'with-attachment',
+        requiresAttachmentRebind: false,
+        text: '带附件的那条',
+      },
+      url: queueUrl(),
+    });
+    await enqueue('plain', '纯文本');
+    await app.inject({
+      headers: authHeaders(),
+      method: 'PATCH',
+      payload: { deliveryMode: 'steering' },
+      url: queueUrl(SESSION_ID, '/with-attachment/delivery'),
+    });
+
+    await app.inject({
+      headers: authHeaders(),
+      method: 'PATCH',
+      payload: { itemIds: ['plain', 'with-attachment'] },
+      url: queueUrl(SESSION_ID, '/order'),
+    });
+
+    const listed = await app.inject({ headers: authHeaders(), method: 'GET', url: queueUrl() });
+    const items = listed.json<QueueListBody>().items;
+    expect(items.map((item) => item.id)).toEqual(['plain', 'with-attachment']);
+    expect(items[1]?.text).toBe('带附件的那条');
+    expect(items[1]?.deliveryMode).toBe('steering');
+    expect(items[1]?.attachmentItems).toHaveLength(1);
+  });
+
+  it('名单与当前队列不同集时返回 409（客户端快照过期）', async () => {
+    await enqueue('a', '第一条');
+    await enqueue('b', '第二条');
+
+    const partial = await app.inject({
+      headers: authHeaders(),
+      method: 'PATCH',
+      payload: { itemIds: ['b'] },
+      url: queueUrl(SESSION_ID, '/order'),
+    });
+    const withGhost = await app.inject({
+      headers: authHeaders(),
+      method: 'PATCH',
+      payload: { itemIds: ['ghost', 'a'] },
+      url: queueUrl(SESSION_ID, '/order'),
+    });
+
+    expect(partial.statusCode).toBe(409);
+    expect(withGhost.statusCode).toBe(409);
+    expect(partial.json<{ code: string }>().code).toBe('COMPOSER_QUEUE_ORDER_STALE');
+    // 409 之前不得写入任何顺序：残缺名单重排会把没列进去的条目甩到队尾。
+    expect(await listIds()).toEqual(['a', 'b']);
+  });
+
+  it('空名单 / 超长名单被 schema 拒成 400', async () => {
+    await enqueue('a', '第一条');
+
+    const empty = await app.inject({
+      headers: authHeaders(),
+      method: 'PATCH',
+      payload: { itemIds: [] },
+      url: queueUrl(SESSION_ID, '/order'),
+    });
+    const tooMany = await app.inject({
+      headers: authHeaders(),
+      method: 'PATCH',
+      payload: { itemIds: Array.from({ length: 201 }, (_, index) => `id-${index}`) },
+      url: queueUrl(SESSION_ID, '/order'),
+    });
+
+    expect(empty.statusCode).toBe(400);
+    expect(tooMany.statusCode).toBe(400);
+  });
+
+  it('越权：不拥有该会话一律 404，且不泄漏会话是否存在', async () => {
+    await enqueue('a', '第一条');
+    await enqueue('b', '第二条');
+
+    const response = await app.inject({
+      headers: authHeaders(OTHER_USER_ID),
+      method: 'PATCH',
+      payload: { itemIds: ['b', 'a'] },
+      url: queueUrl(SESSION_ID, '/order'),
+    });
+
+    expect(response.statusCode).toBe(404);
+    expect(await listIds()).toEqual(['a', 'b']);
+  });
+
+  it('只影响目标会话的顺序', async () => {
+    await enqueue('a', 'A1');
+    await enqueue('b', 'A2');
+    await app.inject({
+      headers: authHeaders(),
+      method: 'POST',
+      payload: { itemId: 'x', text: 'B1' },
+      url: queueUrl(OTHER_SESSION_ID),
+    });
+
+    await app.inject({
+      headers: authHeaders(),
+      method: 'PATCH',
+      payload: { itemIds: ['b', 'a'] },
+      url: queueUrl(SESSION_ID, '/order'),
+    });
+
+    const other = await app.inject({
+      headers: authHeaders(),
+      method: 'GET',
+      url: queueUrl(OTHER_SESSION_ID),
+    });
+    expect(other.json<QueueListBody>().items.map((item) => item.id)).toEqual(['x']);
+  });
+});

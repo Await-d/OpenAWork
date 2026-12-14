@@ -5,6 +5,7 @@ import {
   type SessionRuntimeReconciliationResult,
 } from './session-runtime-state.js';
 import { reconcileResumedTaskChildSession } from '../tools/tool-sandbox.js';
+import { listPersistedBackgroundJobs } from '../task/task-job.js';
 
 interface SessionRuntimeCandidateRow {
   id: string;
@@ -16,12 +17,22 @@ export interface SessionRuntimeBatchReconciliationResult {
   failedSessionIds: string[];
   pausedCount: number;
   resetCount: number;
+  /**
+   * 因为「有持久化的 running 子代理作业」而**跳过**对账的会话数。
+   *
+   * 这些会话不是遗留残留，而是等着被重启恢复扫描续跑的子代理——启动对账若先把
+   * 它们判成 `idle` 并结算成 `failed`，续跑就永远没有机会（见
+   * `task/task-job-recovery.ts` 的 `resumeInterruptedChild`）。
+   */
+  resumableCount: number;
 }
 
 export async function reconcileSessionRuntime(input: {
   nowMs?: number;
   /** 见 `reconcileSessionStateStatus` 的同名参数：批量读路径传 false 以免写放大。 */
   releaseStaleDeciding?: boolean;
+  /** 见 `reconcileSessionStateStatus` 的同名参数：启动对账 / 停止路径传 true。 */
+  skipDispatchGrace?: boolean;
   sessionId: string;
   userId: string;
 }): Promise<SessionRuntimeReconciliationResult> {
@@ -29,6 +40,9 @@ export async function reconcileSessionRuntime(input: {
   if (reconciliation.wasReset) {
     await reconcileResumedTaskChildSession({
       childSessionId: input.sessionId,
+      // 这里的 500 不是真实 HTTP 响应：它只是「异常残留」的占位码。
+      // 显式声明来源，避免摘要被读成「续跑失败」。
+      failureKind: 'stale-runtime-reset',
       pendingInteraction: false,
       statusCode: 500,
       userId: input.userId,
@@ -53,12 +67,30 @@ export async function reconcileAllSessionRuntimes(): Promise<SessionRuntimeBatch
 
   let pausedCount = 0;
   let resetCount = 0;
+  let resumableCount = 0;
   const failedSessionIds: string[] = [];
 
+  // 有持久化 running 作业的子会话交给重启恢复扫描续跑，这里不得先判死。
+  // 对齐 opencode `resumeSuspendedSessions`：它同样先把 `pendingBackground` 里的
+  // 子会话收进 `children` 集合、从 suspended 里排除，再统一恢复
+  //（restart.ts 的 `children` / `suspended` 两段）。
+  const resumableChildSessionIds = new Set(
+    listPersistedBackgroundJobs()
+      .filter((job) => job.status === 'running')
+      .map((job) => job.recovery.childSessionId),
+  );
+
   for (const candidate of candidates) {
+    if (resumableChildSessionIds.has(candidate.id)) {
+      resumableCount += 1;
+      continue;
+    }
     try {
       const reconciliation = await reconcileSessionRuntime({
         sessionId: candidate.id,
+        // 启动对账：此刻任何 running 都可能是上次进程遗留，必须立即收敛，
+        // 否则崩溃残留会一直占着子代理名额把任务树锁死。
+        skipDispatchGrace: true,
         userId: candidate.user_id,
       });
       if (reconciliation.wasReset) {
@@ -78,6 +110,7 @@ export async function reconcileAllSessionRuntimes(): Promise<SessionRuntimeBatch
     failedSessionIds,
     pausedCount,
     resetCount,
+    resumableCount,
   };
 }
 
@@ -120,6 +153,7 @@ export async function reconcileSessionRuntimesInBatch(input: {
   for (const childSessionId of reconciliation.resetSessionIds) {
     await reconcileResumedTaskChildSession({
       childSessionId,
+      failureKind: 'stale-runtime-reset',
       pendingInteraction: false,
       statusCode: 500,
       userId: input.userId,

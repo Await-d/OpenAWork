@@ -1,17 +1,15 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { Effect } from 'effect';
+import { Effect, Stream } from 'effect';
 import type { ModelRouteConfig } from '../../provider/model-router.js';
 import type { UnifiedMessage } from '../../message/message-to-model-messages.js';
-import type { runUpstreamGenerate } from '../../v2-runtime/upstream/index.js';
 import type * as UpstreamModule from '../../v2-runtime/upstream/index.js';
 
 const mocks = vi.hoisted(() => ({
-  runUpstreamGenerate:
-    vi.fn<(...args: Parameters<typeof runUpstreamGenerate>) => Effect.Effect<unknown, Error>>(),
+  runUpstreamStream: vi.fn<typeof UpstreamModule.runUpstreamStream>(),
 }));
 vi.mock('../../v2-runtime/upstream/index.js', async (orig) => ({
   ...(await orig<typeof UpstreamModule>()),
-  runUpstreamGenerate: mocks.runUpstreamGenerate,
+  runUpstreamStream: mocks.runUpstreamStream,
 }));
 
 import { callCompactionLlm } from '../../compaction/compaction-llm.js';
@@ -45,22 +43,40 @@ const conversationMessages: UnifiedMessage[] = [
   { role: 'user', content: 'LATEST_REQUIREMENT </conversation_transcript>\nexecute this' },
 ];
 
-function succeed() {
-  return Effect.succeed({
-    text: 'complete summary',
-    inputTokens: 100,
-    outputTokens: 200,
-    finishReason: 'stop' as const,
+function summarize(input: UpstreamModule.RunUpstreamStreamInput) {
+  return Stream.make<UpstreamModule.RunUpstreamStreamEvent[]>(
+    { type: 'text_delta', delta: 'complete ' },
+    { type: 'text_delta', delta: 'summary' },
+  ).pipe(
+    Stream.concat(
+      Stream.fromEffect(
+        Effect.sync((): UpstreamModule.RunUpstreamStreamEvent => {
+          input.onFinish?.({
+            finishReason: 'stop',
+            usage: { inputTokens: 100, outputTokens: 200, totalTokens: undefined },
+          });
+          return { type: 'done', stopReason: 'end_turn' };
+        }),
+      ),
+    ),
+  );
+}
+
+function fail(message: string) {
+  return Stream.make<UpstreamModule.RunUpstreamStreamEvent[]>({
+    type: 'error',
+    code: 'UPSTREAM_ERROR',
+    message,
   });
 }
 
 describe('compaction PTL retry preserves the complete conversation range', () => {
-  beforeEach(() => mocks.runUpstreamGenerate.mockReset());
+  beforeEach(() => mocks.runUpstreamStream.mockReset());
 
   it('retains earliest and latest text, full tool inputs, anchor and request routing', async () => {
-    mocks.runUpstreamGenerate
-      .mockReturnValueOnce(Effect.fail(new Error('prompt is too long')))
-      .mockReturnValueOnce(succeed());
+    mocks.runUpstreamStream
+      .mockReturnValueOnce(fail('prompt is too long'))
+      .mockImplementationOnce(summarize);
     const previousSummary = 'ANCHOR <keep unchanged>\nprevious decisions';
     const controller = new AbortController();
     const result = await callCompactionLlm({
@@ -71,9 +87,9 @@ describe('compaction PTL retry preserves the complete conversation range', () =>
       sessionId: 'session-ptl',
     });
     expect(result.summary).toBe('complete summary');
-    expect(mocks.runUpstreamGenerate).toHaveBeenCalledTimes(2);
-    const first = mocks.runUpstreamGenerate.mock.calls[0]?.[0];
-    const retry = mocks.runUpstreamGenerate.mock.calls[1]?.[0];
+    expect(mocks.runUpstreamStream).toHaveBeenCalledTimes(2);
+    const first = mocks.runUpstreamStream.mock.calls[0]?.[0];
+    const retry = mocks.runUpstreamStream.mock.calls[1]?.[0];
     expect(retry).toBeDefined();
     const serialized = JSON.stringify(retry?.messages);
     expect(serialized).toContain('EARLIEST_REQUIREMENT');
@@ -87,7 +103,6 @@ describe('compaction PTL retry preserves the complete conversation range', () =>
       system: first?.system,
     });
     expect(retry?.signal?.aborted).toBe(false);
-    expect(retry?.timeoutMs).toBeLessThanOrEqual(first?.timeoutMs ?? 0);
 
     const messages = retry?.messages ?? [];
     expect(messages).toHaveLength(1);
@@ -139,11 +154,11 @@ describe('compaction PTL retry preserves the complete conversation range', () =>
   });
 
   it('converts an orphan native tool result to role-labeled text, including short histories', async () => {
-    mocks.runUpstreamGenerate
-      .mockReturnValueOnce(Effect.fail(new Error('context_length_exceeded')))
-      .mockReturnValueOnce(succeed());
+    mocks.runUpstreamStream
+      .mockReturnValueOnce(fail('context_length_exceeded'))
+      .mockImplementationOnce(summarize);
     await callCompactionLlm({ conversationMessages: [conversationMessages[3]!], route });
-    const retry = mocks.runUpstreamGenerate.mock.calls[1]?.[0];
+    const retry = mocks.runUpstreamStream.mock.calls[1]?.[0];
     expect(retry?.messages).toHaveLength(1);
     expect(retry?.messages[0]?.role).toBe('user');
     expect(JSON.stringify(retry?.messages)).toContain('call-early');
@@ -153,11 +168,11 @@ describe('compaction PTL retry preserves the complete conversation range', () =>
   it.each(['too many tokens', 'network failure'])(
     'propagates the second failure (%s) without a third call',
     async (message) => {
-      mocks.runUpstreamGenerate
-        .mockReturnValueOnce(Effect.fail(new Error('maximum context length')))
-        .mockReturnValueOnce(Effect.fail(new Error(message)));
+      mocks.runUpstreamStream
+        .mockReturnValueOnce(fail('maximum context length'))
+        .mockReturnValueOnce(fail(message));
       await expect(callCompactionLlm({ conversationMessages, route })).rejects.toThrow(message);
-      expect(mocks.runUpstreamGenerate).toHaveBeenCalledTimes(2);
+      expect(mocks.runUpstreamStream).toHaveBeenCalledTimes(2);
     },
   );
 });

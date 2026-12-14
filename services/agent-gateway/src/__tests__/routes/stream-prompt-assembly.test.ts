@@ -138,8 +138,6 @@ describe('assembleStreamPromptContext · 默认组装', () => {
     // 「提示词槽位开关」中 `dialogueModePrompt` 的真实返回形状钉住，此处不再重复。
     expect(result.startWorkContext).toBeNull();
     expect(result.commandContext).toBeNull();
-    // 提示词模式全程未表态（无对话模式）时 LSP 指引不注入，与抽取前一致。
-    expect(result.lspGuidance).toBeNull();
     expect(result.dialogueModePrompt).toBeNull();
     expect(result.yoloModePrompt).toBeNull();
     expect(result.webSearchEnabled).toBe(false);
@@ -271,7 +269,6 @@ describe('assembleStreamPromptContext · 提示词槽位开关', () => {
     );
 
     expect(result.dialogueModePrompt).toBeTruthy();
-    expect(result.lspGuidance).toBeTruthy();
   });
 
   it('Given yoloMode When 组装 Then 注入 YOLO 提示词', async () => {
@@ -290,7 +287,6 @@ describe('assembleStreamPromptContext · 提示词槽位开关', () => {
       }),
     );
 
-    expect(result.lspGuidance).toBeNull();
     expect(result.capabilityContext).toBeNull();
   });
 

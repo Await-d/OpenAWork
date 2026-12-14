@@ -8,7 +8,21 @@
  *
  * 本文件锁定两条不变量：
  * 1. 根 404 处理器只注册一次，SPA 兜底经注入点合入，两者共存不再抛错；
- * 2. 静态托管这类可选能力初始化失败时降级为 API-only，不连带网关启动一起失败。
+ * 2. 静态托管这类可选能力不可用时降级为 API-only，不连带网关启动一起失败。
+ *
+ * **第 2 条的两条降级路径，覆盖是不对称的（改动前必读）**：
+ * - `index.html` 缺失 → warn `skipping static handler` → 返回。**已覆盖**，见最后一个用例。
+ * - `app.register(fastifyStatic)` 抛错 → catch → warn `初始化失败，降级为 API-only` → 返回。
+ *   **未覆盖，这是有意的。**
+ *
+ * catch 分支当前**无法构造真实触发条件**：实现已不在插件内调用 `setNotFoundHandler`
+ * （SPA 兜底改由根 404 处理器统一实现），而 `resolveWebDistPath` 已保证 `root` 是存在的
+ * 目录，`@fastify/static` 在正常输入下不会抛。要覆盖它只能 mock 模块、并按用例切换行为，
+ * 会牵连同文件另外三个用例 —— 收益与风险不成比例。
+ *
+ * 它保留为**纯防御代码**：一旦将来有新增的 register 期异常（例如又有谁想在这个插件里
+ * 注册 404 处理器），catch 会把「插件注册失败」降级成 API-only，而不是打挂 sidecar。
+ * 改动这段逻辑时请手工验证一次，**不要以为它被测着**。
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import Fastify, { type FastifyInstance } from 'fastify';

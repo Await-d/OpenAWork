@@ -4,6 +4,8 @@ export type HttpStubResponse = {
   readonly body: string;
   readonly contentType?: string;
   readonly keepOpen?: boolean;
+  readonly onResponseStarted?: () => void;
+  readonly onResponseClosed?: () => void;
   readonly status: number;
 };
 
@@ -68,11 +70,13 @@ export async function startHttpSseStub(): Promise<HttpSseStub> {
         'Content-Type': next.contentType ?? 'application/json',
         'Cache-Control': 'no-cache',
       });
+      if (next.onResponseClosed) response.once('close', next.onResponseClosed);
       if (next.keepOpen) {
         response.write(next.body);
       } else {
         response.end(next.body);
       }
+      next.onResponseStarted?.();
     })().catch((error: unknown) => {
       response.destroy(error instanceof Error ? error : new Error(String(error), { cause: error }));
     });

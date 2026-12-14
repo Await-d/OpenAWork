@@ -3,8 +3,10 @@ import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { WORKSPACE_ACCESS_RESTRICTED } from '../../infra/db.js';
+import { resolveGatewayDataDir } from '../../infra/storage-paths.js';
 import {
   classifyOutsidePath,
+  describeGatewayInternalPathNote,
   describeWritableLocations,
   evaluateOutsidePathAccess,
   resetPathTierCachesForTesting,
@@ -231,5 +233,22 @@ describe('resolveScratchRoots · 必须覆盖系统公共临时目录', () => {
     expect(
       evaluateOutsidePathAccess({ safePath: '/tmp/openawork-tiers-probe', access: 'write' }),
     ).toMatchObject({ allowed: true, tier: 'scratch' });
+  });
+});
+
+describe('describeGatewayInternalPathNote · 内部数据目录要指名正确的回滚入口', () => {
+  it('数据目录下的路径给出专门说明（而不只是「换个目录」）', () => {
+    const note = describeGatewayInternalPathNote(
+      join(resolveGatewayDataDir(), 'file-backups', 'text', 'abc123.ts'),
+    );
+
+    expect(note).not.toBeNull();
+    expect(note).toContain('内部数据目录');
+    // 必须指向真实存在的入口；否则模型会换个写法继续试。
+    expect(note).toContain('workspace_review_revert');
+  });
+
+  it('普通工作区路径不追加说明（不误伤普通越界拒绝）', () => {
+    expect(describeGatewayInternalPathNote(join(scratchRoot, 'a.txt'))).toBeNull();
   });
 });

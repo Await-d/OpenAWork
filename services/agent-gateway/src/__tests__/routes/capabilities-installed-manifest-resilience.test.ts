@@ -166,11 +166,11 @@ describe('listCapabilitiesForUser installed-manifest resilience', () => {
     expect(context).not.toContain('## 系统 Agents');
     expect(context).toContain('## 系统 Skills');
     expect(context).not.toContain('## 系统 MCP Servers');
-    expect(context).toContain('## 聊天可调用工具');
+    expect(context).not.toContain('## 聊天可调用工具');
     expect(context).not.toContain('## 系统 Commands');
   });
 
-  it('会按 tools 的细分组开关注入工具目录条目', () => {
+  it('工具组可见性由实际 tools 面控制，不重复注入工具目录', () => {
     const sessionId = 'session-capability-context-tool-groups';
     dbModule.sqliteRun(
       `INSERT INTO sessions (id, user_id, title, messages_json, state_status, metadata_json)
@@ -217,19 +217,14 @@ describe('listCapabilitiesForUser installed-manifest resilience', () => {
 
     const context = capabilities.buildCapabilityContext(USER_ID, sessionId);
 
-    expect(context).toContain('## 聊天可调用工具（仅名称）');
-    const toolsLine = context
-      .split('\n')
-      .find((line) => line.startsWith('- ') && line.includes('websearch'));
-    expect(toolsLine).toBeDefined();
-    expect(toolsLine).toContain('webfetch');
-    // 分组关闭的工具不出现在名称清单里；能力目录不再二次展开工具描述。
+    // 工具目录不在能力提示中重复注入；工具是否可用以本轮 tools 面为准。
+    expect(context).not.toContain('## 聊天可调用工具');
     expect(context).not.toContain('lsp_goto_definition');
     expect(context).not.toContain('PluginSendMessage');
     expect(context).not.toMatch(/(^|, )list(,|$)/m);
   });
 
-  it('工具与技能目录去重：工具只列名称，技能指向 Skill 工具描述', () => {
+  it('工具不重复列入能力目录，技能指向 Skill 工具描述', () => {
     const sessionId = 'session-capability-context-dedup';
     dbModule.sqliteRun(
       `INSERT INTO sessions (id, user_id, title, messages_json, state_status, metadata_json)
@@ -239,14 +234,9 @@ describe('listCapabilitiesForUser installed-manifest resilience', () => {
 
     const context = capabilities.buildCapabilityContext(USER_ID, sessionId);
 
-    // 工具区只列名称：不再二次展开完整描述。
-    expect(context).toContain('## 聊天可调用工具（仅名称）');
+    // 工具由本轮 tools 面提供，不在能力目录重复列名或描述。
+    expect(context).not.toContain('## 聊天可调用工具');
     expect(context).not.toContain('Fetch content from a specific URL');
-    const toolsLine = context
-      .split('\n')
-      .find((line) => line.startsWith('- ') && line.includes('webfetch'));
-    expect(toolsLine).toBeDefined();
-    expect(toolsLine).not.toContain(': ');
 
     // 技能区在 `Skill` 工具可见时只列名称 + 指向工具描述（描述不重复）。
     expect(context).toContain('`Skill` 工具描述');

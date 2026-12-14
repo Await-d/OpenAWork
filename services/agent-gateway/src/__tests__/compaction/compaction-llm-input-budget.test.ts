@@ -12,18 +12,18 @@
  * 3. 输出上限必须收敛（不能原样透传主模型的 maxTokens）。
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { Effect } from 'effect';
+import { Effect, Stream } from 'effect';
 import type { ModelRouteConfig } from '../../provider/model-router.js';
 import type { UnifiedMessage } from '../../message/message-to-model-messages.js';
 import type * as UpstreamModule from '../../v2-runtime/upstream/index.js';
 
 const mocks = vi.hoisted(() => ({
-  runUpstreamGenerate: vi.fn(),
+  runUpstreamStream: vi.fn<typeof UpstreamModule.runUpstreamStream>(),
 }));
 
 vi.mock('../../v2-runtime/upstream/index.js', async (orig) => ({
   ...(await orig<typeof UpstreamModule>()),
-  runUpstreamGenerate: mocks.runUpstreamGenerate,
+  runUpstreamStream: mocks.runUpstreamStream,
 }));
 
 import { callCompactionLlm } from '../../compaction/compaction-llm.js';
@@ -54,21 +54,35 @@ function bigMessage(index: number): UnifiedMessage {
 }
 
 function summaryFor(index: number) {
-  return { text: `summary-${index}`, inputTokens: 100, outputTokens: 200 };
+  return (input: UpstreamModule.RunUpstreamStreamInput) =>
+    Stream.make<UpstreamModule.RunUpstreamStreamEvent[]>(
+      { type: 'text_delta', delta: `summary-${index}` },
+      { type: 'done', stopReason: 'end_turn' },
+    ).pipe(
+      Stream.tap((event) =>
+        Effect.sync(() => {
+          if (event.type !== 'done') return;
+          input.onFinish?.({
+            finishReason: 'stop',
+            usage: { inputTokens: 100, outputTokens: 200, totalTokens: undefined },
+          });
+        }),
+      ),
+    );
 }
 
 function forwardedMessages(call: number): string {
-  return JSON.stringify(mocks.runUpstreamGenerate.mock.calls[call]?.[0]?.messages);
+  return JSON.stringify(mocks.runUpstreamStream.mock.calls[call]?.[0]?.messages);
 }
 
 function forwardedPromptText(call: number): string {
-  const messages = mocks.runUpstreamGenerate.mock.calls[call]?.[0]?.messages;
+  const messages = mocks.runUpstreamStream.mock.calls[call]?.[0]?.messages;
   return JSON.stringify(messages);
 }
 
 describe('compaction LLM input budget', () => {
   beforeEach(() => {
-    mocks.runUpstreamGenerate.mockReset();
+    mocks.runUpstreamStream.mockReset();
   });
 
   it('splits oversized history into ordered batches and anchors each batch on the previous summary', async () => {
@@ -76,7 +90,7 @@ describe('compaction LLM input budget', () => {
       bigMessage(index + 1),
     );
     for (let index = 0; index < 6; index += 1) {
-      mocks.runUpstreamGenerate.mockReturnValueOnce(Effect.succeed(summaryFor(index + 1)));
+      mocks.runUpstreamStream.mockImplementationOnce(summaryFor(index + 1));
     }
 
     const result = await callCompactionLlm({
@@ -85,7 +99,7 @@ describe('compaction LLM input budget', () => {
       sessionId: 'session-budget',
     });
 
-    const calls = mocks.runUpstreamGenerate.mock.calls.length;
+    const calls = mocks.runUpstreamStream.mock.calls.length;
     expect(calls).toBeGreaterThan(1);
 
     // 每个历史消息恰好出现在一个批次里，且批次顺序保持时间顺序。
@@ -117,34 +131,34 @@ describe('compaction LLM input budget', () => {
   });
 
   it('keeps a single call for history that already fits the budget', async () => {
-    mocks.runUpstreamGenerate.mockReturnValueOnce(Effect.succeed(summaryFor(1)));
+    mocks.runUpstreamStream.mockImplementationOnce(summaryFor(1));
     const result = await callCompactionLlm({
       conversationMessages: [{ role: 'user', content: 'short history' }],
       route: createRoute({ contextWindow: 128_000, maxTokens: 4_096 }),
     });
-    expect(mocks.runUpstreamGenerate).toHaveBeenCalledTimes(1);
+    expect(mocks.runUpstreamStream).toHaveBeenCalledTimes(1);
     expect(result.summary).toBe('summary-1');
   });
 
   it('caps the forwarded output budget instead of forwarding the main model maxTokens', async () => {
-    mocks.runUpstreamGenerate.mockReturnValue(Effect.succeed(summaryFor(1)));
+    mocks.runUpstreamStream.mockImplementation(summaryFor(1));
     await callCompactionLlm({
       conversationMessages: [{ role: 'user', content: 'short history' }],
       route: createRoute({ contextWindow: 128_000, maxTokens: 32_000 }),
     });
-    const forwarded = mocks.runUpstreamGenerate.mock.calls[0]?.[0];
+    const forwarded = mocks.runUpstreamStream.mock.calls[0]?.[0];
     expect(forwarded?.maxOutputTokens).toBeDefined();
     expect(forwarded?.maxOutputTokens).toBeLessThanOrEqual(COMPACTION_SUMMARY_MAX_OUTPUT_TOKENS);
     expect(forwarded?.maxOutputTokens).toBeLessThan(32_000);
   });
 
   it('scales the input budget with the effective window so small windows still leave output room', async () => {
-    mocks.runUpstreamGenerate.mockReturnValue(Effect.succeed(summaryFor(1)));
+    mocks.runUpstreamStream.mockImplementation(summaryFor(1));
     await callCompactionLlm({
       conversationMessages: [{ role: 'user', content: 'short history' }],
       route: createRoute({ contextWindow: 8_000, maxTokens: 32_000 }),
     });
-    const forwarded = mocks.runUpstreamGenerate.mock.calls[0]?.[0];
+    const forwarded = mocks.runUpstreamStream.mock.calls[0]?.[0];
     expect(forwarded?.maxOutputTokens).toBeLessThanOrEqual(1_200);
   });
 
@@ -160,18 +174,18 @@ describe('compaction LLM input budget', () => {
       },
       { role: 'tool', toolCallId: 'c1', toolName: 'read', content: 'T1:' + 'y'.repeat(4_000) },
     ];
-    mocks.runUpstreamGenerate.mockReturnValue(Effect.succeed(summaryFor(1)));
+    mocks.runUpstreamStream.mockImplementation(summaryFor(1));
 
     await callCompactionLlm({
       conversationMessages,
       route: createRoute({ contextWindow: 8_000, maxTokens: 32_000 }),
     });
 
-    for (const call of mocks.runUpstreamGenerate.mock.calls) {
+    for (const call of mocks.runUpstreamStream.mock.calls) {
       const messages = call[0]?.messages as Array<{ role?: string }>;
       expect(messages[0]?.role).not.toBe('tool');
     }
-    const batchesCarryingTheCall = mocks.runUpstreamGenerate.mock.calls.filter((call) =>
+    const batchesCarryingTheCall = mocks.runUpstreamStream.mock.calls.filter((call) =>
       JSON.stringify(call[0]?.messages).includes('c1'),
     );
     expect(batchesCarryingTheCall).toHaveLength(1);

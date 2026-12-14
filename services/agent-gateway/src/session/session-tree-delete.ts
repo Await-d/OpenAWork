@@ -15,12 +15,24 @@ import { enqueueSessionDeletionCleanup } from './session-deletion-cleanup.js';
 import { collectSessionBackupStoragePaths } from './session-file-backup-store.js';
 import { deleteSessionMessageSearchDocumentsForSession } from './session-search-store.js';
 import { heldSessionCompactionCache } from '../compaction/held-session-compaction-cache.js';
+import { disposeParkedRunsBySession } from '../tools/sandbox/code-runtime/parked-run.js';
+import { forgetCodeRunPreamble } from '../tools/sandbox/code-runtime/preamble-repeat.js';
 
 export function deleteSessionTree(input: {
   sessions: Array<{ id: string; taskGraphProjectRoot: string | null }>;
   userId: string;
 }): void {
   const { sessions, userId } = input;
+  // 会话删除 = 它的执行不可能再有合法用途。挂起的 `run_code` 必须在这里被打断，
+  // 否则 TTL（10 分钟）到期前它会继续跑完并继续产生副作用 —— 落在一个已经不该
+  // 再有动作的会话上，而且事后连会话行都没了，无从追查。
+  for (const { id } of sessions) {
+    disposeParkedRunsBySession(id, '会话已删除');
+    // 与 `forgetScopeRecency` / `resetDoomLoopHistory` 同一条惯例：删会话时把挂在
+    // 该 id 上的进程内状态一并释放。preamble 追踪本身有 512 条 LRU 上限、不会无限
+    // 增长，但「已删除的会话还留着条目」在排查时是纯粹的噪音。
+    forgetCodeRunPreamble(id);
+  }
   const backupPaths = new Set<string>();
   for (const { id } of sessions) {
     for (const path of collectSessionBackupStoragePaths({ sessionId: id, userId })) {

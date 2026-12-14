@@ -18,6 +18,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import type * as AuthModule from '../../infra/auth.js';
 import type * as DbModule from '../../infra/db.js';
 import type * as RequestWorkflowModule from '../../runtime/request-workflow.js';
+import type * as TrustedSourcesModule from '../../infra/trusted-sources.js';
 import { hashPassword } from '../../infra/password-hash.js';
 import { computeTotpCode } from '../../infra/totp.js';
 import { registerErrorHandler } from '../../infra/error-handler.js';
@@ -26,11 +27,21 @@ const TEST_EMAIL = 'two-factor-spec@openAwork.local';
 const TEST_USER_ID = 'two-factor-spec-user';
 const PASSWORD = 'two-factor-pass-1234';
 
+// 非主管理员账号：用于验证白名单接口的 403。`isPrimaryAdminUser` 按「最早创建的
+// 用户」回落，因此本文件必须先插入 TEST_USER_ID（rowid 更小），它才是主管理员。
+const SECONDARY_EMAIL = 'two-factor-spec-secondary@openAwork.local';
+const SECONDARY_USER_ID = 'two-factor-spec-secondary-user';
+
+// 密码不变，哈希只需算一次：`seedUser` 每个用例都跑，重复 scrypt 会把整个文件
+// 拖慢一倍。随机盐不影响正确性——同一个明文的任一合法哈希都能验证通过。
+const PASSWORD_HASH = hashPassword(PASSWORD);
+
 const LOCAL_IP = '127.0.0.1';
 
 let authPlugin: typeof AuthModule.default;
 let dbModule: typeof DbModule;
 let requestWorkflowPlugin: typeof RequestWorkflowModule.default;
+let trustedSourcesModule: typeof TrustedSourcesModule;
 
 async function buildApp(): Promise<FastifyInstance> {
   const app = Fastify();
@@ -44,10 +55,16 @@ async function buildApp(): Promise<FastifyInstance> {
 }
 
 function seedUser(): void {
+  // 顺序有意义：主管理员按「最早创建的用户」回落，TEST_USER_ID 必须先进。
   dbModule.sqliteRun(
     `INSERT INTO users (id, email, password_hash) VALUES (?, ?, ?)
      ON CONFLICT(id) DO UPDATE SET email = excluded.email, password_hash = excluded.password_hash`,
-    [TEST_USER_ID, TEST_EMAIL, hashPassword(PASSWORD)],
+    [TEST_USER_ID, TEST_EMAIL, PASSWORD_HASH],
+  );
+  dbModule.sqliteRun(
+    `INSERT INTO users (id, email, password_hash) VALUES (?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET email = excluded.email, password_hash = excluded.password_hash`,
+    [SECONDARY_USER_ID, SECONDARY_EMAIL, PASSWORD_HASH],
   );
   // 清干净两步验证状态与在途挑战，避免用例之间互相污染。
   dbModule.sqliteRun(
@@ -133,6 +150,7 @@ beforeAll(async () => {
   await dbModule.migrate();
   authPlugin = (await import('../../infra/auth.js')).default;
   requestWorkflowPlugin = (await import('../../runtime/request-workflow.js')).default;
+  trustedSourcesModule = await import('../../infra/trusted-sources.js');
 });
 
 afterAll(async () => {
@@ -141,6 +159,9 @@ afterAll(async () => {
 
 beforeEach(() => {
   seedUser();
+  // 白名单是**全局**配置（落 app_meta），用例之间必须清干净：上一个用例留下的
+  // `192.168.1.0/24` 会让下一个「远程应被拦」的用例静默通过。
+  trustedSourcesModule.replaceTrustedSources([]);
 });
 
 describe('未绑定账号的登录', () => {
@@ -190,6 +211,36 @@ describe('未绑定账号的登录', () => {
       const response = await loginAs(app, '203.0.113.11');
       expect(response.statusCode).toBe(200);
       expect((response.json() as LoginResponse).accessToken).toBeTruthy();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('来源命中可信白名单时直接签发令牌（免强制绑定）', async () => {
+    trustedSourcesModule.replaceTrustedSources(['192.168.1.0/24']);
+    const app = await buildApp();
+    try {
+      const response = await loginAs(app, '192.168.1.5');
+      expect(response.statusCode).toBe(200);
+      const body = response.json() as LoginResponse;
+      expect(body.accessToken).toBeTruthy();
+      // 白名单只放宽「来源判定」，不该把未绑定账号变成需要验码。
+      expect(body.twoFactorRequired).toBeUndefined();
+      expect(body.twoFactorSetupRequired).toBeUndefined();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('不在白名单内的远程地址仍被要求先绑定', async () => {
+    trustedSourcesModule.replaceTrustedSources(['192.168.1.0/24']);
+    const app = await buildApp();
+    try {
+      const response = await loginAs(app, '203.0.113.12');
+      expect(response.statusCode).toBe(200);
+      const body = response.json() as LoginResponse;
+      expect(body.twoFactorSetupRequired).toBe(true);
+      expect(body.accessToken).toBeUndefined();
     } finally {
       await app.close();
     }
@@ -628,6 +679,38 @@ describe('关闭两步验证', () => {
     }
   });
 
+  it('来源命中白名单时只凭密码即可关闭（与真本机同等待遇）', async () => {
+    trustedSourcesModule.replaceTrustedSources(['192.168.1.0/24']);
+    const app = await buildApp();
+    try {
+      const token = await loginAndGetToken(app);
+      await enableTotp(app, token);
+
+      // 状态接口要能把「白名单」与「真本机」分开说清楚，否则前端无法解释
+      // 为什么这台机器免掉了第二因子。
+      const status = await app.inject({
+        method: 'GET',
+        url: '/auth/2fa/status',
+        headers: { authorization: `Bearer ${token}` },
+        remoteAddress: '192.168.1.7',
+      });
+      const statusBody = status.json() as { isLocal: boolean; isTrustedSource: boolean };
+      expect(statusBody.isLocal).toBe(false);
+      expect(statusBody.isTrustedSource).toBe(true);
+
+      const disable = await app.inject({
+        method: 'POST',
+        url: '/auth/2fa/disable',
+        headers: { authorization: `Bearer ${token}` },
+        payload: { password: PASSWORD },
+        remoteAddress: '192.168.1.7',
+      });
+      expect(disable.statusCode).toBe(200);
+    } finally {
+      await app.close();
+    }
+  });
+
   it('密码错误时不关闭', async () => {
     const app = await buildApp();
     try {
@@ -779,6 +862,118 @@ describe('关闭两步验证的连带效果', () => {
       const afterBody = after.json() as LoginResponse;
       expect(afterBody.twoFactorSetupRequired).toBeUndefined();
       expect(afterBody.accessToken).toBeTruthy();
+    } finally {
+      await app.close();
+    }
+  });
+});
+
+/**
+ * 可信来源白名单接口。
+ *
+ * 这一节是**网关级**配置：谁能改它，谁就能把自己的来源加进去、从而关掉整条远程
+ * 强制策略。因此权限必须钉死（仅主管理员），而非法条目必须整体拒绝——否则用户
+ * 会以为存上了，然后在远程设备上被拦住时完全找不到原因。
+ */
+describe('可信来源白名单接口', () => {
+  const SOURCES_URL = '/auth/2fa/trusted-sources';
+
+  it('未登录一律 401', async () => {
+    const app = await buildApp();
+    try {
+      expect((await app.inject({ method: 'GET', url: SOURCES_URL })).statusCode).toBe(401);
+      expect(
+        (await app.inject({ method: 'PUT', url: SOURCES_URL, payload: { entries: [] } }))
+          .statusCode,
+      ).toBe(401);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('主管理员可读写，且保存后立刻影响登录判定', async () => {
+    const app = await buildApp();
+    try {
+      const token = await loginAndGetToken(app);
+      const auth = { authorization: `Bearer ${token}` };
+
+      const initial = await app.inject({ method: 'GET', url: SOURCES_URL, headers: auth });
+      expect(initial.statusCode).toBe(200);
+      expect(initial.json()).toEqual({ entries: [], invalid: [] });
+
+      const saved = await app.inject({
+        method: 'PUT',
+        url: SOURCES_URL,
+        headers: auth,
+        payload: { entries: ['192.168.1.0/24', '10.0.0.5'] },
+      });
+      expect(saved.statusCode).toBe(200);
+      expect((saved.json() as { entries: string[] }).entries).toEqual([
+        '192.168.1.0/24',
+        '10.0.0.5',
+      ]);
+
+      // 保存即生效（无需重启）：白名单来源的登录不再被要求绑定。
+      const remote = await loginAs(app, '192.168.1.5');
+      expect(remote.statusCode).toBe(200);
+      expect((remote.json() as LoginResponse).accessToken).toBeTruthy();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('非法条目返回 400 并点名，且不落库', async () => {
+    const app = await buildApp();
+    try {
+      const token = await loginAndGetToken(app);
+      const auth = { authorization: `Bearer ${token}` };
+
+      const response = await app.inject({
+        method: 'PUT',
+        url: SOURCES_URL,
+        headers: auth,
+        payload: { entries: ['192.168.1.0/24', 'abc', '0.0.0.0/0'] },
+      });
+      expect(response.statusCode).toBe(400);
+      const body = response.json() as { code: string; invalid: string[] };
+      expect(body.code).toBe('invalid_trusted_source');
+      expect(body.invalid).toEqual(['abc', '0.0.0.0/0']);
+
+      // 关键：失败不写库，之前的配置保持原样。
+      const after = await app.inject({ method: 'GET', url: SOURCES_URL, headers: auth });
+      expect((after.json() as { entries: string[] }).entries).toEqual([]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('非主管理员读写都被拒（403），且写入不生效', async () => {
+    const app = await buildApp();
+    try {
+      const login = await app.inject({
+        method: 'POST',
+        url: '/auth/login',
+        payload: { email: SECONDARY_EMAIL, password: PASSWORD },
+        remoteAddress: LOCAL_IP,
+      });
+      const token = (login.json() as LoginResponse).accessToken ?? '';
+      expect(token.length).toBeGreaterThan(0);
+      const auth = { authorization: `Bearer ${token}` };
+
+      expect(
+        (await app.inject({ method: 'GET', url: SOURCES_URL, headers: auth })).statusCode,
+      ).toBe(403);
+
+      const write = await app.inject({
+        method: 'PUT',
+        url: SOURCES_URL,
+        headers: auth,
+        payload: { entries: ['0.0.0.0/0'] },
+      });
+      expect(write.statusCode).toBe(403);
+
+      // 被拒的写绝不能留下痕迹。
+      expect(trustedSourcesModule.getTrustedSourceConfig().entries).toEqual([]);
     } finally {
       await app.close();
     }

@@ -44,7 +44,7 @@ import {
   markTerminalExited,
 } from '../session/session-terminal-registry.js';
 
-const DEFAULT_BACKGROUND_TIMEOUT_MS = (() => {
+export const DEFAULT_BACKGROUND_TIMEOUT_MS = (() => {
   const raw = process.env['OPENAWORK_BACKGROUND_BASH_DEFAULT_TIMEOUT_MS'];
   const parsed = raw ? Number.parseInt(raw, 10) : Number.NaN;
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 24 * 60 * 60 * 1000;
@@ -52,7 +52,7 @@ const DEFAULT_BACKGROUND_TIMEOUT_MS = (() => {
 
 const MAX_BACKGROUND_TIMEOUT_MS = 7 * 24 * 60 * 60 * 1000;
 
-const MAX_ACTIVE_BACKGROUND_PER_SESSION = (() => {
+export const MAX_ACTIVE_BACKGROUND_PER_SESSION = (() => {
   const raw = process.env['OPENAWORK_BACKGROUND_BASH_MAX_ACTIVE'];
   const parsed = raw ? Number.parseInt(raw, 10) : Number.NaN;
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 8;
@@ -60,7 +60,7 @@ const MAX_ACTIVE_BACKGROUND_PER_SESSION = (() => {
 
 // ---------- Schemas ----------
 
-const runBackgroundBashInputSchema = z.object({
+export const runBackgroundBashInputSchema = z.object({
   command: z.string().min(1).describe('要在后台执行的单行 shell 命令（不要嵌入换行）'),
   description: z
     .string()
@@ -186,7 +186,7 @@ export const bashKillToolDefinition: ToolDefinition<
 
 // ---------- Gateway-managed dispatchers ----------
 
-function generateBackgroundTerminalId(): string {
+export function generateBackgroundTerminalId(): string {
   return `term_${randomBytes(8).toString('hex')}`;
 }
 

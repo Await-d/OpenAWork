@@ -207,7 +207,7 @@ describe('readRemoteTextFile — SFTP 不可用时降级到 exec', () => {
     });
     await expect(
       readRemoteTextFile(missing.context, `${REMOTE_ROOT}/nope.ts`, MAX_BYTES),
-    ).rejects.toMatchObject({ statusCode: 404, message: '目标文件不存在。' });
+    ).rejects.toMatchObject({ statusCode: 404, message: '远端文件不存在。' });
   });
 
   it('含 NUL 的路径直接 400，绝不拼接进命令', async () => {
@@ -249,7 +249,7 @@ describe('readRemoteTextFile — 非 SFTP 缺失的错误不降级', () => {
 
     await expect(
       readRemoteTextFile(harness.context, `${REMOTE_ROOT}/nope.ts`, MAX_BYTES),
-    ).rejects.toMatchObject({ statusCode: 404, message: '目标文件不存在。' });
+    ).rejects.toMatchObject({ statusCode: 404, message: '远端文件不存在。' });
     expect(harness.execCommand).not.toHaveBeenCalled();
   });
 

@@ -320,7 +320,12 @@ export async function stopDirectChildSessions(
         userId: input.userId,
       });
 
-      await reconcileSessionRuntime({ sessionId: childSessionId, userId: input.userId });
+      // 用户明确要停：不走「刚派发」宽限期，立即归位并释放名额。
+      await reconcileSessionRuntime({
+        sessionId: childSessionId,
+        skipDispatchGrace: true,
+        userId: input.userId,
+      });
     } catch (error) {
       result.failed.push({ childSessionId, error: String(error) });
     }

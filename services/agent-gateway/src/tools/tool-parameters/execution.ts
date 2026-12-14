@@ -110,7 +110,12 @@ export function buildExecutionParameters(name: string): ToolParameters | undefin
         properties: {
           query: {
             type: 'string',
-            description: '检索关键词（工具名或能力描述，例如 "lsp" / "session" / "mcp"）。',
+            description:
+              '搜索候选工具用的关键词（例如 "lsp" / "session" / "mcp"）；与 tool 二选一。',
+          },
+          tool: {
+            type: 'string',
+            description: '候选工具名；返回该工具完整描述与 JSON Schema。与 query 二选一。',
           },
           limit: {
             type: 'integer',
@@ -119,7 +124,11 @@ export function buildExecutionParameters(name: string): ToolParameters | undefin
             description: '返回数量上限，默认 8。',
           },
         },
-        required: ['query'],
+        anyOf: [
+          { type: 'object', required: ['query'] },
+          { type: 'object', required: ['tool'] },
+        ],
+        required: [],
         additionalProperties: false,
       };
     case 'read_tool_output':

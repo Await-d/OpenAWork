@@ -31,7 +31,12 @@ import { appendSessionMessageV2 } from '../../message/message-v2-adapter.js';
 import { publishSessionRunEvent } from '../../session/session-run-events.js';
 import { logGatewayWarn } from '../../infra/gateway-logger.js';
 
-/** 子会话标题（与 `look_at` 的 `createLookAtChildSession` 同范式）。 */
+/**
+ * 子会话标题。
+ *
+ * 命名范式沿用 `look_at` 早期的辅助会话（title 固定为工具名）；但 `look_at` 现已
+ * **不再**创建子会话，只有 `computer_use` 还保留这层逐步进度会话。
+ */
 export const GUI_SESSION_TITLE = 'computer_use';
 
 /** 写进子会话 metadata 的溯源标记：由哪个工具创建。 */

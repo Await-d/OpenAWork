@@ -14,6 +14,7 @@ import { z } from 'zod';
 import { buildFileDiff, fileDiffSchema } from './file-diff-format.js';
 import { getPostWriteDiagnostics, postWriteDiagnosticSchema } from './lsp-tools.js';
 import { captureBeforeWriteBackup } from '../session/session-file-backup-store.js';
+import { toModelVisibleBackupRef } from './model-visible-file-backup-ref.js';
 import { lspManager } from '../lsp/router.js';
 import {
   fuzzyReplace,
@@ -186,7 +187,7 @@ export function createMultiEditTool(
         after: currentContent,
         filediff: {
           ...buildFileDiff({ file: safePath, before: originalContent, after: currentContent }),
-          backupBeforeRef,
+          ...(backupBeforeRef ? { backupBeforeRef: toModelVisibleBackupRef(backupBeforeRef) } : {}),
         },
         success: true,
         path: safePath,

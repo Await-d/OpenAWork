@@ -3,9 +3,12 @@
  * 拿不到 prompt cache key，OpenCode Go 还会因缺 `x-opencode-session` 直接返回
  * 400 MissingSessionID。
  *
- * 这里锁定两件事：
- * ① `runLookAtTool` 把本次调用创建的 look_at 子会话 id 透传给内层上游调用；
- * ② `requestLookAtText` 支持调用方（GUI 主循环）显式传入会话 id。
+ * 这里锁定三件事：
+ * ① `runLookAtTool` 把**归属会话（父会话）** id 透传给内层上游调用，并且**不再**派生
+ *    look_at 子会话（不建 sessions 行、不往子会话写消息）——侧栏里不该再出现
+ *    `look_at` 辅助会话；
+ * ② `requestLookAtText` 支持调用方（GUI 主循环）显式传入会话 id；
+ * ③ 未提供 sessionId 时不上送该字段（不编造会话 id）。
  */
 
 import { Effect } from 'effect';
@@ -132,7 +135,7 @@ describe('look_at 内层调用的 sessionId 透传', () => {
     vi.unstubAllGlobals();
   });
 
-  it('runLookAtTool 把 look_at 子会话 id 透传给内层上游调用', async () => {
+  it('runLookAtTool 把归属会话（父会话）id 透传给内层上游调用，且不派生 look_at 子会话', async () => {
     await runLookAtTool({
       filePath: TEXT_PATH,
       goal: '总结要点',
@@ -140,16 +143,13 @@ describe('look_at 内层调用的 sessionId 透传', () => {
       userId: 'user-1',
     });
 
-    // 子会话 id 由 look_at 内部生成：以落库的用户消息为准反查。
-    const appended = mocks.appendSessionMessageV2.mock.calls[0]?.[0] as { sessionId?: string };
     const sent = sentInput();
 
-    expect(typeof appended.sessionId).toBe('string');
-    expect(sent.sessionId).toBe(appended.sessionId);
-    expect(sent.sessionId).toMatch(
-      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
-    );
-    expect(sent.sessionId).not.toBe(PARENT_SESSION_ID);
+    // ① 归属会话 id 直接上送（prompt cache key / x-opencode-session 仍必须存在）。
+    expect(sent.sessionId).toBe(PARENT_SESSION_ID);
+    // ② 不再创建辅助会话：既没有 sessions 行，也没有往子会话写消息。
+    expect(mocks.sqliteRun).not.toHaveBeenCalled();
+    expect(mocks.appendSessionMessageV2).not.toHaveBeenCalled();
   });
 
   it('requestLookAtText 支持调用方显式传入 sessionId', async () => {

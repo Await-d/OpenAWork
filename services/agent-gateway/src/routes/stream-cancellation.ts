@@ -1,4 +1,5 @@
 import { logGatewayWarn } from '../infra/gateway-logger.js';
+import { disposeParkedRunsBySession } from '../tools/sandbox/code-runtime/parked-run.js';
 
 /**
  * Optional metadata attached to a stop call so the stream's abort
@@ -249,11 +250,79 @@ export async function stopAnyInFlightStreamRequestForSession(input: {
   return true;
 }
 
+/**
+ * 线程级执行句柄：与 `session_runtime_threads`（DB，持久、有心跳）**同生命周期**的第二份执行引用。
+ *
+ * 为什么需要它：`/stream/stop-active` 的判据一直只有 `inFlightStreamRequests`（进程内 Map，
+ * 按 `sessionId:clientRequestId` 索引），而 `/stream/active`（前端据此显示「运行中」与停止
+ * 按钮）读的是 DB 的 `session_runtime_threads`。两份真相源一旦不一致——内存表里那条 entry
+ * 先被某条清理路径摘掉、或该轮由不经 `handleStreamRequest` 的路径驱动——就会出现「内容还在
+ * 增长、界面显示可停止、点停止却回 `stopped:false`」，而前端**没有任何备用停止通道**
+ * （「重新同步」走的也是同一个端点），用户只能等它自己跑完。
+ *
+ * 这张表按 `userId:sessionId` 索引（与 `session_runtime_threads` 的主键口径一致），登记 /
+ * 清理点与运行线程完全对齐；因此只要 DB 里还有新鲜心跳，就一定找得到 `abortController`。
+ */
+interface RuntimeExecutionHandle {
+  abortController: AbortController;
+  clientRequestId: string;
+  execution: Promise<unknown>;
+  sessionId: string;
+  userId: string;
+}
+
+const runtimeExecutionHandles = new Map<string, RuntimeExecutionHandle>();
+
+function runtimeHandleKey(input: { sessionId: string; userId: string }): string {
+  return `${input.userId}:${input.sessionId}`;
+}
+
+export function registerRuntimeExecutionHandle(input: RuntimeExecutionHandle): void {
+  runtimeExecutionHandles.set(runtimeHandleKey(input), input);
+}
+
+export function clearRuntimeExecutionHandle(input: {
+  clientRequestId: string;
+  sessionId: string;
+  userId: string;
+}): void {
+  const key = runtimeHandleKey(input);
+  const current = runtimeExecutionHandles.get(key);
+  // 只有「仍是本次运行」才摘：同一会话先后两轮时，先结束的那一轮不得摘掉后一轮的句柄。
+  if (current?.clientRequestId === input.clientRequestId) {
+    runtimeExecutionHandles.delete(key);
+  }
+}
+
+/**
+ * 按会话 abort 线程级执行句柄 —— `inFlightStreamRequests` miss 时的第二级判据。
+ *
+ * 返回 true 表示**确实找到并中断了一条运行**（已 await 其收敛）；false 表示内存里也没有
+ * 任何该会话的执行引用（进程重启后的残留线程行 / 由别的进程驱动）。
+ */
+export async function stopRuntimeExecutionHandleForSession(input: {
+  sessionId: string;
+  userId: string;
+}): Promise<boolean> {
+  const current = runtimeExecutionHandles.get(runtimeHandleKey(input));
+  if (!current) {
+    return false;
+  }
+
+  current.abortController.abort();
+  await current.execution.catch(() => undefined);
+  return true;
+}
+
 export async function stopAllInFlightStreamRequestsForSession(input: {
   sessionId: string;
   userId: string;
   reason?: StreamCancelHint;
 }): Promise<number> {
+  // 停止运行同时丢弃该会话的挂起 `run_code`：用户按下「停止」的语义是「这个会话
+  // 现在不要有任何动作」，而挂起执行不受 HTTP 层取消影响（它挂在注册表里等审批）。
+  // 只停流不丢挂起，用户会看到「已停止」但副作用仍可能落地。
+  disposeParkedRunsBySession(input.sessionId, '会话运行已停止');
   let stoppedCount = 0;
 
   while (await stopAnyInFlightStreamRequestForSession(input)) {

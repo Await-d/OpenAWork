@@ -169,6 +169,53 @@ afterAll(async () => {
 });
 
 describe('GET /sessions 的 metadata 投影', () => {
+  /**
+   * `excludeTeam=true` 的 team 判定必须按 **JSON 路径**，不能按键名字符串匹配。
+   *
+   * 现场缺陷：`teamInstructionSnapshot.teamWorkspaceId` 在**普通 chat 会话**上恒为
+   * `null`，而旧口径是 `metadata_json NOT LIKE '%"teamWorkspaceId"%'` —— 只认键名
+   * 不认值，于是「新建的会话」（最近才开始写这个快照字段）全被当成 team 会话排除，
+   * 侧栏怎么刷新都看不到；旧会话没有该字段，一切正常。
+   */
+  it('带 teamInstructionSnapshot（teamWorkspaceId=null）的普通会话不会被 excludeTeam 过滤', async () => {
+    seedSession({
+      id: 'sess-plain-with-team-snapshot',
+      metadata: {
+        ...CLIENT_REQUIRED_KEYS,
+        teamInstructionSnapshot: {
+          workspacePath: '/repo/project',
+          teamWorkspaceId: null,
+          roleLayer: null,
+          forceApplyTag: 'never',
+          content: '<team-instruction />',
+          createdAt: 1_700_000_000_000,
+        },
+      },
+    });
+    // 真 team 会话：必须仍被排除，否则列表会混进团队节点。
+    seedSession({
+      id: 'sess-real-team',
+      metadata: { ...CLIENT_REQUIRED_KEYS, teamWorkspaceId: 'ws-team-1' },
+    });
+
+    const app = await buildApp();
+    try {
+      const response = await app.inject({
+        method: 'GET',
+        url: '/sessions?limit=100&excludeTeam=true',
+        headers: { authorization: bearer(app) },
+      });
+
+      expect(response.statusCode).toBe(200);
+      const body = response.json() as { sessions: Array<{ id: string }> };
+      const ids = body.sessions.map((session) => session.id);
+      expect(ids).toContain('sess-plain-with-team-snapshot');
+      expect(ids).not.toContain('sess-real-team');
+    } finally {
+      await app.close();
+    }
+  });
+
   it('列表不下发网关内部大字段，前端所需键一个不少', async () => {
     seedSession({ id: 'sess-proj-1', metadata: buildGatewayMetadata() });
     const app = await buildApp();

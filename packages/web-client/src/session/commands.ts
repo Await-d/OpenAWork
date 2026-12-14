@@ -27,7 +27,32 @@ export interface CommandsListResult {
   status?: number;
 }
 
+/** 通用命令的墙钟上限（与既有行为一致，不因压缩需求被连带拉长）。 */
 const DEFAULT_COMMAND_EXECUTE_TIMEOUT_MS = 120_000;
+
+/**
+ * 压缩命令（`/compact`）的墙钟上限。
+ *
+ * 必须**大于**网关侧压缩总预算的上限（`MAX_COMPACTION_LLM_TIMEOUT_MS` = 600s）：
+ * `/compact` 是一条同步命令，网关要等摘要生成完才返回。两侧数值一旦接近或相等
+ * 就构成竞态 —— 客户端先 abort 会关掉 TCP 连接，用户看到「执行命令超时」，而网关
+ * 那边可能仍在跑、甚至已提交摘要，现象与真实原因完全脱节。
+ *
+ * 留 120s 余量：网关侧 600s 只是**LLM 调用**的上限，请求本身还包含消息加载、
+ * durable summary 构建、提交事务与 marker 写入。**网关上限调整时这里必须同步**。
+ *
+ * 只对压缩放宽、不抬高通用命令的上限：一个挂住的普通命令不该让用户等 12 分钟。
+ */
+const COMPACTION_COMMAND_TIMEOUT_MS = 720_000;
+
+/** `/compact` 的服务端命令 id（见 `routes/command-descriptors.ts`）。 */
+const COMPACTION_COMMAND_ID = 'slash-compact';
+
+function resolveCommandTimeoutMs(commandId: string): number {
+  return commandId === COMPACTION_COMMAND_ID
+    ? COMPACTION_COMMAND_TIMEOUT_MS
+    : DEFAULT_COMMAND_EXECUTE_TIMEOUT_MS;
+}
 
 function authHeader(token: string): { Authorization: string } {
   return { Authorization: `Bearer ${token}` };
@@ -163,7 +188,7 @@ export function createCommandsClient(gatewayUrl: string): CommandsClient {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', ...authHeader(token) },
             body: JSON.stringify({ commandId, ...payload }),
-            timeoutMs: DEFAULT_COMMAND_EXECUTE_TIMEOUT_MS,
+            timeoutMs: resolveCommandTimeoutMs(commandId),
           }),
       });
       return data.result ?? { events: [] };

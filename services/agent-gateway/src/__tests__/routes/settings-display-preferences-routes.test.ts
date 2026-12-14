@@ -43,12 +43,15 @@ const USER_ID = 'u-display-preferences';
  * 客户端显示偏好的完整字段清单（手工台账）。
  *
  * 来源：`apps/web/src/stores/settings/display-preferences.ts` 的
- * `pickDisplayPreferenceValues`（27 项）+ `uiState` 的 `workbenchLayoutMode` /
- * `pinnedSessions`（2 项）。
+ * `pickDisplayPreferenceValues`，加上 `uiState` 的 `workbenchLayoutMode` /
+ * `pinnedSessions` / `titlebarTabSortMode` / `pinnedWorkspaces`。
  *
  * web 不反向依赖网关包、网关也不该 import web 的 store，所以只能手工维护。
  * 新增客户端显示偏好时**必须**同步这里与 schema —— 下面那条覆盖度断言是
  * 「客户端加了、网关忘了加」这类缺陷唯一的自动化防线。
+ *
+ * **刻意不写“共 N 项”**：数字靠手抄必然过期（此前注释里的 27 就已经与
+ * 列表实际长度不一致），而这条断言只关心集合包含关系。
  */
 const CLIENT_DISPLAY_PREFERENCE_KEYS = [
   'showMessageTimestamps',
@@ -65,6 +68,7 @@ const CLIENT_DISPLAY_PREFERENCE_KEYS = [
   'executionTraceMode',
   'showPinnedQuestion',
   'messageLayout',
+  'chatColumnWidth',
   'showReasoningBlock',
   'reasoningExpandedByDefault',
   'toolCallsExpandedByDefault',
@@ -80,6 +84,8 @@ const CLIENT_DISPLAY_PREFERENCE_KEYS = [
   'fileIconTheme',
   'workbenchLayoutMode',
   'pinnedSessions',
+  'titlebarTabSortMode',
+  'pinnedWorkspaces',
 ] as const;
 
 const FULL_PAYLOAD = {
@@ -95,6 +101,7 @@ const FULL_PAYLOAD = {
   showMetaLine: true,
   metaLineScope: 'all',
   messageLayout: 'split',
+  chatColumnWidth: { mode: 'fixed', px: 520 },
   showReasoningBlock: true,
   reasoningExpandedByDefault: true,
   toolCallsExpandedByDefault: false,
@@ -126,6 +133,8 @@ const FULL_PAYLOAD = {
   themeStyle: 'ocean',
   fileIconTheme: 'minimal',
   workbenchLayoutMode: 'classic',
+  titlebarTabSortMode: 'recency',
+  pinnedWorkspaces: ['/repo/a'],
 } as const;
 
 async function buildApp(): Promise<FastifyInstance> {
@@ -272,6 +281,47 @@ describe('settings display-preferences routes', () => {
 
       expect(response.statusCode).toBe(200);
       expect(response.json()).toEqual({ preferences: null, updatedAt: null });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('单个字段非法时逐字段回收：置顶等合法字段照常回读，不整条作废', async () => {
+    // 场景：某个枚举值随版本演进失效（例如主题风格被移除），但记录里其余字段都合法。
+    // 整条 safeParse 会失败；若直接返回 null，客户端会把「无记录」当成新账号，
+    // 用本机出厂默认值做种子覆盖——置顶列表与全部偏好一次抹掉。
+    dbModule.sqliteRun(
+      `INSERT OR REPLACE INTO user_settings (user_id, key, value) VALUES (?, 'user_display_preferences_v1', ?)`,
+      [
+        USER_ID,
+        JSON.stringify({
+          themeStyle: 'removed-style',
+          themeMode: 'dark',
+          pinnedSessions: ['s-1', 's-2'],
+          updatedAt: '2026-10-12T00:00:00.000Z',
+        }),
+      ],
+    );
+
+    const app = await buildApp();
+    try {
+      const response = await app.inject({
+        method: 'GET',
+        url: '/settings/display-preferences',
+        headers: { authorization: bearer(app) },
+      });
+
+      expect(response.statusCode).toBe(200);
+      const body = response.json() as {
+        preferences: Record<string, unknown> | null;
+        updatedAt: string | null;
+      };
+      // 非法字段被丢弃，合法字段保留。
+      expect(body.preferences).not.toBeNull();
+      expect(body.preferences?.['themeStyle']).toBeUndefined();
+      expect(body.preferences?.['themeMode']).toBe('dark');
+      expect(body.preferences?.['pinnedSessions']).toEqual(['s-1', 's-2']);
+      expect(body.updatedAt).toBe('2026-10-12T00:00:00.000Z');
     } finally {
       await app.close();
     }

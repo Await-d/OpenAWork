@@ -18,7 +18,13 @@
  */
 
 export type ComposerQueueChangeReason =
-  'attachments_bound' | 'claimed' | 'cleared' | 'enqueued' | 'removed';
+  | 'attachments_bound'
+  | 'claimed'
+  | 'cleared'
+  | 'enqueued'
+  | 'removed'
+  /** 用户调整了排队顺序（条目集合未变，仅先后次序变化）。 */
+  | 'reordered';
 
 export interface ComposerQueueChangedEvent {
   /** 变化的原因（诊断 / 客户端日志用；客户端一律按「脏标记」处理，不做分支）。 */

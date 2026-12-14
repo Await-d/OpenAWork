@@ -182,6 +182,62 @@ describe('createMemoryProposal', () => {
     expect(proposals.countPendingMemoryProposals(USER_ID)).toBe(1);
   });
 
+  it('同作用域内 payload 仅 workspaceRoot 不同 → duplicate（工作区是落库位置，不是内容）', () => {
+    const first = createProposal({
+      payload: { type: 'instruction', key: 'user_instruction', value: '以后都用中文' },
+    });
+    const second = createProposal({
+      payload: {
+        type: 'instruction',
+        key: 'user_instruction',
+        value: '以后都用中文',
+        workspaceRoot: '/repo',
+      },
+    });
+    expect(first.outcome).toBe('created');
+    expect(second.outcome).toBe('duplicate');
+    expect(second.proposal?.id).toBe(first.proposal?.id);
+    expect(proposals.countPendingMemoryProposals(USER_ID)).toBe(1);
+  });
+
+  it('同作用域内 key 后缀漂移（user_instruction / user_instruction_1）不产生第二条', () => {
+    const first = createProposal({
+      payload: { type: 'instruction', key: 'user_instruction', value: '以后都用中文' },
+    });
+    const second = createProposal({
+      payload: { type: 'instruction', key: 'user_instruction_1', value: '以后都用中文' },
+    });
+    expect(first.outcome).toBe('created');
+    expect(second.outcome).toBe('duplicate');
+    expect(proposals.countPendingMemoryProposals(USER_ID)).toBe(1);
+  });
+
+  it('同作用域已有同正文的 active 记忆 → duplicate（已生效的不再重复问）', () => {
+    store.createMemory(USER_ID, {
+      type: 'preference',
+      key: 'editor',
+      value: '以后统一用 vim',
+      scope: { type: 'user', id: USER_ID },
+    });
+
+    const result = createProposal();
+    expect(result.outcome).toBe('duplicate');
+    expect(result.detail).toContain('正式记忆');
+    expect(proposals.countPendingMemoryProposals(USER_ID)).toBe(0);
+  });
+
+  it('用户主动提交同内容（manual_extract）不被已生效记忆挡下', () => {
+    store.createMemory(USER_ID, {
+      type: 'preference',
+      key: 'editor',
+      value: '以后统一用 vim',
+      scope: { type: 'user', id: USER_ID },
+    });
+
+    const result = createProposal({ origin: 'manual_extract' });
+    expect(result.outcome).toBe('created');
+  });
+
   it('拒绝后同内容再次提议 → suppressed', async () => {
     const first = createProposal();
     if (!first.proposal) throw new Error('提议未创建');

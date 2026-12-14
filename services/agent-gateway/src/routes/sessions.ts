@@ -2530,8 +2530,14 @@ export async function sessionsRoutes(app: FastifyInstance): Promise<void> {
       const safeSessionCols = buildSafeSessionSelectColumns({ includeMessages: false });
       const hasRoleLayerColumn = safeSessionCols.includes('role_layer');
       const hasTeamParentColumn = safeSessionCols.includes('team_parent_session_id');
+      // 第三个标识**必须按 JSON 路径判断，不能用 `LIKE '%"teamWorkspaceId"%'`**：
+      // metadata 里还有一个 `teamInstructionSnapshot.teamWorkspaceId`（普通 chat 会话上
+      // 恒为 `null`），字符串匹配只认键名不认值，会把**每一条带团队指令快照的普通会话**
+      // 当成 team 会话排除掉。现场表现：旧会话正常、**新建的会话全都不在列表里**
+      // （`teamInstructionSnapshot` 是后来才写入 metadata 的字段）。
+      // `json_valid = 0` 时保守保留：脏数据不该被静默隐藏。
       const teamFilter = excludeTeam
-        ? ` AND (${hasRoleLayerColumn ? 'role_layer IS NULL AND ' : ''}${hasTeamParentColumn ? 'team_parent_session_id IS NULL AND ' : ''}metadata_json NOT LIKE '%"teamWorkspaceId"%')`
+        ? ` AND (${hasRoleLayerColumn ? 'role_layer IS NULL AND ' : ''}${hasTeamParentColumn ? 'team_parent_session_id IS NULL AND ' : ''}(json_valid(metadata_json) = 0 OR json_extract(metadata_json, '$.teamWorkspaceId') IS NULL))`
         : '';
 
       // When a path filter is requested we have to pull the full candidate

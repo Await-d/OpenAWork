@@ -11,6 +11,7 @@ import {
   DIRECT_TOOL_NAMES,
   isDeferrableToolName,
   isToolFoldingEnabled,
+  rankToolSearchCandidates,
   renderToolCatalog,
   renderToolSignature,
   resolveToolInvokeRequest,
@@ -18,6 +19,7 @@ import {
   TOOL_CATALOG_MAX_CHARS_DEFAULT,
   TOOL_INVOKE_TOOL_NAME,
   TOOL_SEARCH_TOOL_NAME,
+  toolSearchInputSchema,
 } from '../../tools/tool-folding.js';
 
 afterEach(() => {
@@ -63,6 +65,32 @@ describe('折叠划分', () => {
 });
 
 describe('目录渲染', () => {
+  it('tool_search 参数必须且只能指定 query 或 tool', () => {
+    expect(toolSearchInputSchema.safeParse({ query: 'lsp' }).success).toBe(true);
+    expect(toolSearchInputSchema.safeParse({ tool: 'lsp_symbols' }).success).toBe(true);
+    expect(toolSearchInputSchema.safeParse({}).success).toBe(false);
+    expect(toolSearchInputSchema.safeParse({ query: 'lsp', tool: 'lsp_symbols' }).success).toBe(
+      false,
+    );
+  });
+
+  it('搜索结果精确名称优先，名称匹配高于描述命中且稳定排序', () => {
+    const tools = [
+      { function: { name: 'repo_overview', description: 'lsp integration' } },
+      { function: { name: 'lsp_goto_definition', description: 'jump to symbol' } },
+      { function: { name: 'lsp_symbols', description: 'list symbols' } },
+    ];
+
+    expect(
+      rankToolSearchCandidates(tools, 'lsp_symbols').map((tool) => tool.function.name),
+    ).toEqual(['lsp_symbols']);
+    expect(rankToolSearchCandidates(tools, 'lsp').map((tool) => tool.function.name)).toEqual([
+      'lsp_goto_definition',
+      'lsp_symbols',
+      'repo_overview',
+    ]);
+  });
+
   it('签名渲染包含必填/可选标记与类型', () => {
     const signature = renderToolSignature('demo', {
       type: 'object',

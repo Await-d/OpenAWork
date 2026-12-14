@@ -1,6 +1,10 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { CapabilityDescriptor } from '@openAwork/shared';
-import { formatCanonicalRole } from '@openAwork/shared';
+import {
+  dedupeCapabilities,
+  formatCanonicalRole,
+  resolveCapabilitySourcePriority,
+} from '@openAwork/shared';
 import { z } from 'zod';
 import { requireAuth } from '../infra/auth.js';
 import { sqliteGet } from '../infra/db.js';
@@ -33,7 +37,7 @@ import { SUPPORTED_CHANNEL_PLATFORMS } from '../channels/types.js';
 import { parseSessionMetadataJson } from '../session/session-workspace-metadata.js';
 import { buildSessionMcpExecutionScope } from '../tools/sandbox/task-reference.js';
 import type { ChannelCapabilityContextPromptInjections } from '../channels/types.js';
-import { logGatewayWarn } from '../infra/gateway-logger.js';
+import { logGatewayDebug, logGatewayWarn } from '../infra/gateway-logger.js';
 
 interface SessionMetadataRow {
   metadata_json: string;
@@ -363,7 +367,7 @@ function buildCapabilitiesForUser(input: ListCapabilitiesForUserInput): Capabili
     }),
   );
 
-  return [
+  const assembled = [
     ...listEnabledAgentCapabilitiesForUser(userId),
     ...builtinSkills,
     ...installedSkills,
@@ -383,6 +387,32 @@ function buildCapabilitiesForUser(input: ListCapabilitiesForUserInput): Capabili
     if (kindDelta !== 0) return kindDelta;
     return left.label.localeCompare(right.label, 'zh-CN');
   });
+
+  // 去重：能力条目的「语义身份」是名字，而各来源的「存储身份」是安装实例
+  // （installed_skills.skill_id，系统扫描技能更直接是绝对目录路径）。两者粒度
+  // 不一致，于是同一个技能的两个副本会合法地变成两条能力 —— 表现为「/」候选
+  // 列表与系统提示词能力目录里的同名重复行。判定标准与优先级只此一份，见
+  // @openAwork/shared 的 capability-dedupe（前端菜单共用同一实现）。
+  //
+  // 放在这里而不是各来源各自的构造点，是为了让所有下游一次收敛：
+  // /capabilities（界面展示）、buildCapabilityContext（提示词注入）、
+  // /capabilities/session/:id（会话概览）以及渠道能力预览计数都经由本函数。
+  const { items: deduped, dropped } = dedupeCapabilities(assembled, {
+    priorityOf: (capability) => resolveCapabilitySourcePriority(capability.source),
+    idOf: (capability) => capability.id,
+  });
+
+  if (dropped.length > 0) {
+    logGatewayDebug('[capabilities] 已折叠同名能力条目', {
+      folded: dropped.length,
+      pairs: dropped.map(({ kept, dropped: removed }) => ({
+        kept: kept.kind + ':' + kept.label + '(' + kept.id + ')',
+        removed: removed.kind + ':' + removed.label + '(' + removed.id + ')',
+      })),
+    });
+  }
+
+  return deduped;
 }
 
 export function listCapabilitiesForUser(
@@ -484,29 +514,14 @@ export function buildCapabilityContext(
           ].join('\n')
         : renderDetailedSection('系统 Skills', skillItems);
 
-  // 工具只列名称：参数与说明以本轮 tools 列表为准。此前把 80+ 个工具的完整
-  // 描述在能力目录里二次展开（约 30k 字符/轮），是本目录最大的一处重复开销。
-  const toolsSection =
-    visibleToolItems.length === 0
-      ? ''
-      : [
-          '## 聊天可调用工具（仅名称）',
-          `- ${visibleToolItems.map((item) => item.label).join(', ')}`,
-        ].join('\n');
-
   const sectionsText = [
     sections.agents ? renderDetailedSection('系统 Agents', filterItems('agent')) : '',
     sections.skills ? skillsSection : '',
     sections.mcps ? renderDetailedSection('系统 MCP Servers', filterItems('mcp')) : '',
-    sections.tools ? toolsSection : '',
     sections.commands ? renderDetailedSection('系统 Commands', filterItems('command')) : '',
   ].filter((part) => part.length > 0);
 
-  if (sectionsText.length === 0) {
-    return '';
-  }
-
-  // 自助管理类工具提示：仅在工具对当前会话可见且「聊天可调用工具」区块启用时注入，
+  // 自助管理类工具提示：仅在工具对当前会话可见且工具能力区块启用时注入，
   // 避免 team / cron / channel 会话看到不可用工具的使用指引。
   const isToolVisible = (toolName: string): boolean =>
     Boolean(sections.tools) &&
@@ -515,30 +530,34 @@ export function buildCapabilityContext(
     );
   const managementHints = [
     isToolVisible(MCP_MANAGE_SERVERS_TOOL_NAME)
-      ? `需要新增、修改、启停或移除 MCP 服务器时，使用 \`${MCP_MANAGE_SERVERS_TOOL_NAME}\`；变更类操作会请求用户批准，写入后立即生效。`
+      ? `MCP 服务器管理使用 \`${MCP_MANAGE_SERVERS_TOOL_NAME}\`（变更需用户批准）。`
       : '',
     isToolVisible(MEMORY_MANAGE_TOOL_NAME)
-      ? `需要记住或维护用户的长期偏好 / 事实时，使用 \`${MEMORY_MANAGE_TOOL_NAME}\`；变更类操作会请求用户批准，写入后下一轮即时生效。`
+      ? `维护用户长期记忆使用 \`${MEMORY_MANAGE_TOOL_NAME}\`（变更需用户批准）。`
       : '',
     isToolVisible(SKILL_MANAGE_TOOL_NAME)
-      ? `需要安装、卸载或启停技能时，使用 \`${SKILL_MANAGE_TOOL_NAME}\`；变更类操作会请求用户批准（仅支持注册源技能）。`
+      ? `技能安装与管理使用 \`${SKILL_MANAGE_TOOL_NAME}\`（变更需用户批准）。`
       : '',
     isToolVisible(PLUGIN_MANAGE_TOOL_NAME)
-      ? `需要安装、卸载或启停插件时，使用 \`${PLUGIN_MANAGE_TOOL_NAME}\`（search 搜索市场、source_add 添加 GitHub 来源）；安装会从 GitHub 下载并以网关权限执行，变更类操作会请求用户批准且没有沙箱，务必向用户说明来源。`
+      ? `插件管理使用 \`${PLUGIN_MANAGE_TOOL_NAME}\`；安装会从来源下载并以网关权限执行、无沙箱，操作前说明来源并取得批准。`
       : '',
     isToolVisible(SCHEDULE_MANAGE_TOOL_NAME)
-      ? `需要新建、修改或查看定时任务时，使用 \`${SCHEDULE_MANAGE_TOOL_NAME}\`；变更类操作会请求用户批准，任务与执行历史重启后仍保留。`
+      ? `定时任务管理使用 \`${SCHEDULE_MANAGE_TOOL_NAME}\`（变更需用户批准）。`
       : '',
     isToolVisible(AGENT_MANAGE_TOOL_NAME)
-      ? `需要新建、修改或查看自定义 Agent 时，使用 \`${AGENT_MANAGE_TOOL_NAME}\`；变更类操作会请求用户批准（内置 Agent 仅允许改模型配置）。`
+      ? `自定义 Agent 管理使用 \`${AGENT_MANAGE_TOOL_NAME}\`（变更需用户批准）。`
       : '',
     isToolVisible(TEAM_WORKSPACE_MANAGE_TOOL_NAME)
-      ? `需要新建、修改或查看团队工作区时，使用 \`${TEAM_WORKSPACE_MANAGE_TOOL_NAME}\`；变更类操作会请求用户批准，roster 的能力绑定必须是已安装技能 / 已配置 MCP。`
+      ? `团队工作区管理使用 \`${TEAM_WORKSPACE_MANAGE_TOOL_NAME}\`（变更需用户批准；能力绑定限已安装技能 / 已配置 MCP）。`
       : '',
   ].filter((hint) => hint.length > 0);
 
+  if (sectionsText.length === 0 && managementHints.length === 0) {
+    return '';
+  }
+
   return [
-    '以下是当前系统的能力目录。“聊天可调用工具”只列名称、按本轮工具面实际可调用（直接暴露，或经可折叠工具目录 `tool_search` / `tool_invoke` 访问）；参数与说明以本轮 tools 列表或可折叠目录为准。“系统 Skills”同理以 `Skill` 工具描述为准；其余条目用于描述系统能力、命令入口、已安装技能以及参考目录能力，不应被视为本轮可直接调用的 tool。',
+    '以下是当前系统的能力目录。工具参数与说明以本轮实际 tools 列表为准；折叠工具通过 `tool_search` / `tool_invoke` 按需查询。“系统 Skills”同理以 `Skill` 工具描述为准；其余条目用于描述系统能力、命令入口、已安装技能以及参考目录能力，不应被视为本轮可直接调用的 tool。',
     ...sectionsText,
     ...managementHints,
   ]

@@ -14,6 +14,7 @@ import { acquireDataDirLock, type DataDirLock } from './infra/file-lock.js';
 import { abortAllInFlightStreamRequests } from './routes/stream-cancellation.js';
 import { killAllPersistentTerminals } from './session/persistent-terminals.js';
 import { makeGatewayMetrics } from './infra/gateway-metrics.js';
+import { requireMetricsAccess } from './infra/metrics-access.js';
 import { registerOpenApi } from './infra/openapi.js';
 import {
   connectDb,
@@ -111,6 +112,7 @@ import { localSkillsRoutes } from './routes/local-skills.js';
 import { systemSkillsRoutes } from './routes/system-skills.js';
 import { capabilitiesRoutes } from './routes/capabilities.js';
 import { sessionsRoutes } from './routes/sessions.js';
+import { externalEventsRoutes } from './routes/external-events.js';
 import { sessionCompactionTranscriptRoutes } from './routes/session-compaction-transcript.js';
 import { diagnosticsRoutes } from './routes/diagnostics.js';
 import { permissionsRoutes } from './routes/permissions.js';
@@ -120,6 +122,7 @@ import { commandsRoutes } from './routes/commands.js';
 import { resourcesRoutes } from './routes/resources.js';
 import { streamRoutes } from './routes/stream-routes-plugin.js';
 import { usageRoutes } from './routes/usage.js';
+import { openaiCompatRoutes } from './routes/openai-compat.js';
 import { agentsRoutes } from './routes/agents.js';
 import { promptOverridesRoutes } from './routes/prompt-overrides.js';
 import { teamRoutes } from './routes/team.js';
@@ -140,6 +143,7 @@ import { dispatchScheduler } from './dispatch/dispatch-scheduler.js';
 import { registerDispatchRoutes } from './routes/dispatches.js';
 import { githubRoutes, restoreGitHubTriggers } from './github/router.js';
 import { workspaceRoutes } from './routes/workspace.js';
+import { createGitRoutes } from './routes/git.js';
 import { desktopAutomationRoutes } from './routes/desktop-automation.js';
 import { desktopControlRoutes } from './routes/desktop-control.js';
 import { browserLiveRoutes } from './routes/browser-live.js';
@@ -268,6 +272,11 @@ app.addHook('onRequest', async (request) => {
 app.addHook('onResponse', async (request, reply) => {
   const startedAt = requestStartTimes.get(request);
   const durationMs = startedAt === undefined ? 0 : Math.max(0, performance.now() - startedAt);
+  // 每路由一份直方图：全局那条分不清「谁慢」——常驻 SSE 与几 MB 的快照响应会把
+  // p99 拉满，排障时只能说「整体有慢请求」。路由键用 Fastify 的**模板**
+  // （`request.routeOptions.url`，如 `/sessions/:id/stream/active`），静态有限集，
+  // 不会把 sessionId / token 这类变量带进标签。
+  gatewayMetrics.recordRouteResponse(request.routeOptions.url, durationMs);
   try {
     await effectRuntime.runPromise(gatewayMetrics.recordResponse(reply.statusCode, durationMs));
   } catch (error) {
@@ -322,6 +331,7 @@ const errorHandlerControls = registerErrorHandler(app);
 await app.register(requestWorkflowPlugin);
 await app.register(authPlugin);
 await app.register(sessionsRoutes);
+await app.register(externalEventsRoutes);
 await app.register(sessionCompactionTranscriptRoutes);
 await app.register(diagnosticsRoutes);
 await app.register(permissionsRoutes);
@@ -331,6 +341,9 @@ await app.register(commandsRoutes);
 await app.register(resourcesRoutes);
 await app.register(streamRoutes);
 await app.register(usageRoutes);
+// `/v1/*` 兼容出口：把已配置的 provider × model 暴露给 `oaw` 这类只认 OpenAI /
+// Anthropic 协议的客户端。缺 `OPENAWORK_CLI_API_KEY` 时整体 503。
+await app.register(openaiCompatRoutes);
 await app.register(agentsRoutes);
 await app.register(promptOverridesRoutes);
 await app.register(teamRoutes);
@@ -349,6 +362,7 @@ await app.register(cronRoutes);
 await app.register(registerDispatchRoutes);
 await app.register(githubRoutes);
 await app.register(workspaceRoutes);
+await app.register(createGitRoutes());
 await app.register(desktopAutomationRoutes);
 await app.register(desktopControlRoutes);
 await app.register(browserLiveRoutes);
@@ -400,6 +414,10 @@ app.get(
   '/metrics',
   {
     schema: { hide: true },
+    // 指标含按路由模板的端点清单与延迟分布：不该对匿名远程开放。只放行回环
+    // （本机 scrape / 桌面侧边栏），远程必须带有效 JWT。判定与理由见
+    // `infra/metrics-access.ts`。
+    preHandler: requireMetricsAccess,
   },
   async (_request, reply) => {
     const exposition = await effectRuntime.runPromise(gatewayMetrics.prometheus);

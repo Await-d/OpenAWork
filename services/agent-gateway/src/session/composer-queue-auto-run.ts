@@ -49,28 +49,23 @@
  *   实现了「ask 档撞审批就停在 paused，用户回来批准后自动继续」的预期语义。
  * - 计数器是进程内存储（与 `task-wake-budget` 一致）：重启即清零，属可接受语义。
  *
- * ## 合并发送（连续纯文本条目）
+ * ## 严格单条消费（不合并发送）
  *
- * 用户在流式期间按 Enter 连发几条短消息，队列里就是几条独立条目——每条起一轮意味着
- * 「一次往返一次上下文增长」，而它们本来是一句话的几段。现在队首是**纯文本**时，把后面
- * **连续的纯文本**条目一并 claim、拼成一条发出（`\n\n` 分隔，对齐参考库 `CombineGate`）。
+ * **每条队列消息各自起一轮、各自落一条用户消息**——即使它们都是纯文本，即使彼此相邻。
  *
- * 五条硬约束：
+ * 曾经实现过「队首之后连续的纯文本一并 claim、拼成一条发出」（借鉴参考库 `CombineGate`），
+ * 已按产品要求移除。三条理由：
  *
- * 1. **只合并纯文本**：带附件的条目不参与。图片要装配成 `inputParts`，与文本合并后
- *    「哪张图属于哪句话」会丢失，而收益只是省一次往返——不值得。
- * 2. **必须连续**：遇到第一条不可合并的条目就停，**不跨过它去合并后面的**。顺序是
- *    用户表达的语义，跨过等于把「先问 A 再补一句 B」变成「先问 B」。
- * 3. **逐条 claim**：合并意味着删掉多条，而另一端（另一个标签页 / 桌面端）可能正持有其中
- *    某条的租约。逐条 claim 到失败点为止——已拿到的合并、失败的那条留给对方。
- * 4. **预算只扣一次**：合并后确实只起了一轮。这是合并的额外收益（`MAX_CONSECUTIVE_QUEUE_AUTO_RUNS`
- *    不再被「连发五条」白吃五格）。
- * 5. **删除失败的条目不得并入本轮**：它还在队列里，并入就会在下一轮被再发一遍。
- *    此时交还它的租约并从合并集合剔除。
+ * 1. **队列的真实语义就是「一条一条追加」**：用户在流式期间连按 Enter 排三条，期望的是
+ *    三条独立消息依次发出，而不是被揉成一段。合并之后排队顺序的调整（`PATCH .../order`）
+ *    也失去意义——界面上的先后边界在发送那一刻被抹平了。
+ * 2. **合并扭曲了预算语义**：`MAX_CONSECUTIVE_QUEUE_AUTO_RUNS` 数的是真实回合数，
+ *    而合并让「5 条队列消息」只算 1 轮，用户排队几十条时根本估不出还会跑几轮。
+ * 3. **合并放大失败代价**：一条 claim / 删除失败就要处理「部分并入」的中间态；
+ *    单条消费下这些分支根本不存在。
  *
- * **与参考库的差异**：参考库用 `COMBINED_DISPLAY_TEXTS_META` 保留原文分条展示；本项目
- * 目前只合并**发送**，界面上是一条消息（正文里用空行分隔，内容完整可读）。要拆成多个
- * 气泡需要改消息渲染链路，收益与风险不成比例，暂不做。
+ * **不可回归**：`takeComposerQueueAutoRun` 一次只出队**一条**（`steering` 只影响
+ * 「选哪一条当队首」，不改变「只取一条」）。要提速只能调并发预算，别再动这里。
  */
 
 import { randomUUID } from 'node:crypto';
@@ -107,17 +102,6 @@ export const MAX_CONSECUTIVE_QUEUE_AUTO_RUNS = 20;
 
 /** 服务端消费方在 claim 中使用的固定标识，与客户端「每标签页一个 clientId」区分开。 */
 const GATEWAY_QUEUE_CLAIM_CLIENT_ID = 'gateway-composer-queue-pump';
-
-/**
- * 一次最多合并多少条（**含**队首）。
- *
- * 上限的意义不是性能，而是「不要一次吞掉整个队列」：用户排了 30 条时，一次合并 30 条
- * 会让界面看起来只发了一条、后面 29 条凭空消失。10 条足以覆盖「连发几句」的真实场景。
- */
-export const MAX_COMBINED_QUEUE_ITEMS = 10;
-
-/** 合并分隔符。用空行而不是单换行：几条独立消息拼在一起时，单换行读起来像同一条的续行。 */
-export const COMBINED_QUEUE_ITEM_SEPARATOR = '\n\n';
 
 const consecutiveAutoRunCounts = new Map<string, number>();
 
@@ -260,56 +244,6 @@ function resolveAutoRunPayload(item: ComposerQueueItem): AutoRunPayloadResult {
 /** 供提醒文案指代队首位置，例如 `队列第 1 条（共 3 条）`。 */
 function buildQueuePositionLabel(input: { position: number; total: number }): string {
   return `队列第 ${input.position} 条（共 ${input.total} 条）`;
-}
-
-/**
- * 这一条能否参与合并。
- *
- * 判据刻意保守：宁可少合并一次，也不要拼出一条丢附件或打乱顺序的消息。
- */
-function isCombinableQueueItem(item: ComposerQueueItem): boolean {
-  // `steering` 有自己的插入语义（下一个工具调用边界），合并它会把这个语义吃掉。
-  if (item.deliveryMode !== 'queued') return false;
-  if (item.requiresAttachmentRebind) return false;
-  if (item.attachmentItems.length > 0) return false;
-  if (item.text.trim().length === 0) return false;
-  return item.text.length <= MESSAGE_HARD_MAX_CHARS;
-}
-
-/**
- * 收集队首之后**连续**可合并的条目。
- *
- * 遇到第一条不可合并的条目立即停止——跨过它去合并后面的会打乱用户表达的顺序
- * （「先问 A 再补一句 B」会变成「先问 B」）。
- */
-function collectCombinableFollowers(input: {
-  head: ComposerQueueItem;
-  items: readonly ComposerQueueItem[];
-}): ComposerQueueItem[] {
-  const headIndex = input.items.findIndex((item) => item.id === input.head.id);
-  if (headIndex < 0) return [];
-
-  const followers: ComposerQueueItem[] = [];
-  let totalChars = input.head.text.length;
-  for (let index = headIndex + 1; index < input.items.length; index += 1) {
-    if (followers.length >= MAX_COMBINED_QUEUE_ITEMS - 1) break;
-    const candidate = input.items[index];
-    if (candidate === undefined) break;
-    if (!isCombinableQueueItem(candidate)) break;
-    const nextTotal = totalChars + COMBINED_QUEUE_ITEM_SEPARATOR.length + candidate.text.length;
-    if (nextTotal > MESSAGE_HARD_MAX_CHARS) break;
-    followers.push(candidate);
-    totalChars = nextTotal;
-  }
-  return followers;
-}
-
-/** 把若干条合并成一条正文。首尾空白各自 trim，空行由分隔符提供。 */
-function combineQueueItemTexts(items: readonly ComposerQueueItem[]): string {
-  return items
-    .map((item) => item.text.trim())
-    .filter((text) => text.length > 0)
-    .join(COMBINED_QUEUE_ITEM_SEPARATOR);
 }
 
 /**
@@ -457,28 +391,13 @@ export function takeComposerQueueAutoRun(input: {
     return null;
   }
 
-  // 合并：队首是**纯文本**时，把后面连续的纯文本条目一并 claim。
-  // 队首带图片时不合并——`inputParts` 与「哪句话配哪张图」的对应关系会丢失。
-  const followers =
-    payload.inputParts.length === 0 ? collectCombinableFollowers({ head, items }) : [];
-  const claimedFollowers: ComposerQueueItem[] = [];
-  for (const follower of followers) {
-    // 逐条 claim 到失败点为止：失败说明另一端正持有那条的租约，留给他。
-    // 已拿到的照常合并——**不做回滚**，否则「一条被抢」会让整次合并白做。
-    const followerClaimed = claimComposerQueueItem({ ...claimInput, itemId: follower.id });
-    if (!followerClaimed) break;
-    claimedFollowers.push(follower);
-  }
-
   const releaseClaimed = (): void => {
-    for (const item of [head, ...claimedFollowers]) {
-      releaseComposerQueueItem({
-        clientId: GATEWAY_QUEUE_CLAIM_CLIENT_ID,
-        itemId: item.id,
-        sessionId: input.sessionId,
-        userId: input.userId,
-      });
-    }
+    releaseComposerQueueItem({
+      clientId: GATEWAY_QUEUE_CLAIM_CLIENT_ID,
+      itemId: head.id,
+      sessionId: input.sessionId,
+      userId: input.userId,
+    });
   };
 
   if (!tryConsumeQueueAutoRunBudget(input)) {
@@ -504,27 +423,6 @@ export function takeComposerQueueAutoRun(input: {
     releaseClaimed();
     return null;
   }
-  const consumed: ComposerQueueItem[] = [head];
-  for (const follower of claimedFollowers) {
-    if (
-      removeComposerQueueItem({
-        itemId: follower.id,
-        sessionId: input.sessionId,
-        userId: input.userId,
-      })
-    ) {
-      consumed.push(follower);
-      continue;
-    }
-    // 删不掉：它还在队列里，**并入本轮就会在下一轮被再发一遍**。交还租约并从合并集合剔除。
-    releaseComposerQueueItem({
-      clientId: GATEWAY_QUEUE_CLAIM_CLIENT_ID,
-      itemId: follower.id,
-      sessionId: input.sessionId,
-      userId: input.userId,
-    });
-  }
-
   // 队首已发出：原先的阻塞提醒（若有）到此已不成立，立刻收口。
   syncQueueBlockedNotification({
     blockedReason: null,
@@ -533,43 +431,30 @@ export function takeComposerQueueAutoRun(input: {
     userId: input.userId,
   });
 
-  // 出队即广播（见文件头不变量 6）。合并发送时整批只发一次——脏标记不携带内容，
-  // 客户端重读到的就是出队后的全量队列，多发只会让各端白拉几次。
+  // 出队即广播（见文件头不变量 6）：脏标记不携带内容，客户端重读到的就是出队后的全量队列。
   publishComposerQueueDirty({
     reason: 'removed',
     sessionId: input.sessionId,
     userId: input.userId,
   });
 
-  if (consumed.length > 1) {
-    logGatewayInfo('待发队列自动续跑：合并连续纯文本条目后起轮', {
-      itemCount: consumed.length,
-      sessionId: input.sessionId,
-    });
-  }
-
   return {
     clientRequestId: head.id,
     inputParts: payload.inputParts,
     restore: () => {
       // 幂等回填：同一 itemId 不会产生第二条；原 enqueuedAt 保证 FIFO 位置不变。
-      // 合并过的条目要**逐条**回填——只回填 head 会让被合并的那几条永久丢失。
-      // 按 enqueuedAt 升序写回，否则回填后的顺序与用户排队的顺序不一致。
-      const ordered = [...consumed].sort((left, right) => left.enqueuedAt - right.enqueuedAt);
-      for (const item of ordered) {
-        enqueueComposerQueueItem({
-          attachmentItems: item.attachmentItems,
-          enqueuedAt: item.enqueuedAt,
-          itemId: item.id,
-          requiresAttachmentRebind: item.requiresAttachmentRebind,
-          sessionId: input.sessionId,
-          text: item.text,
-          userId: input.userId,
-        });
-      }
+      enqueueComposerQueueItem({
+        attachmentItems: head.attachmentItems,
+        enqueuedAt: head.enqueuedAt,
+        itemId: head.id,
+        requiresAttachmentRebind: head.requiresAttachmentRebind,
+        sessionId: input.sessionId,
+        text: head.text,
+        userId: input.userId,
+      });
     },
     sessionId: input.sessionId,
-    text: consumed.length > 1 ? combineQueueItemTexts(consumed) : head.text,
+    text: head.text,
     userId: input.userId,
   };
 }

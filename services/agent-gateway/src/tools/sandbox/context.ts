@@ -26,7 +26,10 @@ import {
   isChannelSourcedSession,
   resolveWorkspaceEntryPathForRequest,
 } from '../../workspace/workspace-safety.js';
-import { describeWritableLocations } from '../../workspace/workspace-path-tiers.js';
+import {
+  describeGatewayInternalPathNote,
+  describeWritableLocations,
+} from '../../workspace/workspace-path-tiers.js';
 import { rewriteLegacyToolRequest } from '../legacy-tool-name-rewrite.js';
 import { type SshRemoteResolution } from '../ssh-remote-execution.js';
 import { resolveToolInvokeRequest } from '../tool-folding.js';
@@ -111,8 +114,12 @@ export function formatSessionWorkspaceViolation(
   })
     .map((entry) => `  · ${entry}`)
     .join('\n');
+  // 内部数据目录（`<dataDir>/file-backups` 等）要单独说清：它不在任何可写位置内，
+  // 但模型看到的是一个普通绝对路径，只给「换个目录」的建议会让它继续换写法重试。
+  const internalNote = describeGatewayInternalPathNote(path);
   return (
     `${message}\n可写入的位置：\n${locations}\n` +
+    (internalNote ? `${internalNote}\n` : '') +
     '需要修改其它目录中的原文件时，请用户切换到有权访问的目标工作区。不要用其他工具绕过限制。'
   );
 }

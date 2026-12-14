@@ -88,6 +88,15 @@ import {
 
 /**
  * 已实现远程执行的工具。绑定会话下这些工具永远不会落到本地工作区。
+ *
+ * 分两类接入方式：
+ *
+ *   - 本模块的 `dispatchRemoteTool` 直接接管（bash / read / write / edit /
+ *     multi_edit / list / glob / grep）；
+ *   - `run_bash_in_background` 在 handler 层分流（`handlers/bash.ts` 读
+ *     `ctx.sshResolution` 后走 `ssh-background-bash.ts`）。它之所以也登记在
+ *     这里，是因为「绑定但连接不可用」必须与其它远程工具同口径拒绝 —— 归到
+ *     `unmanaged` 会让它在连接断开时静默落到本地 spawn。
  */
 export const SSH_REMOTE_EXECUTABLE_TOOLS: ReadonlySet<string> = new Set([
   'bash',
@@ -98,6 +107,7 @@ export const SSH_REMOTE_EXECUTABLE_TOOLS: ReadonlySet<string> = new Set([
   'list',
   'glob',
   'grep',
+  'run_bash_in_background',
 ]);
 
 /**
@@ -109,15 +119,16 @@ export const SSH_REMOTE_BLOCKED_TOOLS: ReadonlySet<string> = new Set([
   // `run_code` 的 JS 跑在**网关本机**（`node:vm` 上下文），只有它发起的子调用会
   // 走 SSH 解析。绑定远端会话时这种「代码在本地、副作用在远端」的错位最容易被
   // 误读成「一切都在远端」——而代码本身能通过 vm 逃逸碰到本机文件系统。与
-  // `interactive_bash` / `run_bash_in_background` 同口径：未实现远程执行就明确
-  // 拒绝，让用户改用 bash / read / write（它们有真正的远端通道）。
+  // `interactive_bash` 同口径：未实现远程执行就明确拒绝，让用户改用 bash /
+  // read / write（它们有真正的远端通道）。
+  //
+  // `bash_output` / `bash_kill` 不在本清单里，也不是 remote：它们操作的是
+  // `session_terminals` 注册表（抽象层），与命令跑在哪台机器无关 —— 归到
+  // `unmanaged` 才能在 SSH 连接断开时仍能读到已结束终端的输出。
   'run_code',
   'ast_grep_search',
   'ast_grep_replace',
   'interactive_bash',
-  'run_bash_in_background',
-  'bash_output',
-  'bash_kill',
   'look_at',
   'read_tool_output',
   'lsp_rename',

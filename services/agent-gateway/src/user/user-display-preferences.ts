@@ -37,6 +37,23 @@ export const userDisplayPreferencesPayloadSchema = z.object({
   metaLineScope: z.enum(['latest', 'all']),
   // 消息布局
   messageLayout: z.enum(['unified', 'split']),
+  /**
+   * 消息列的可读宽度上限（cap）。
+   *
+   * `mode: 'auto'` 走容器占比自适应，`'fixed'` 用 `px` 作上限；`px` 在 auto 下
+   * 只是「切回 fixed 时的记忆值」。语义与客户端 `ChatColumnWidth` 一一对应。
+   *
+   * `.int().min().max()` 是**纵深防御**：客户端 sanitizer 已经 clamp 过，这里再挡
+   * 一次脏值，避免别的客户端 / 手写请求把越界宽度写进记录。边界值必须与客户端
+   * `CHAT_COLUMN_WIDTH_MIN_PX` / `CHAT_COLUMN_WIDTH_MAX_PX` 同值。
+   *
+   * 不加 `.default()`：`.partial()` 已让整键可缺省，补默认会让「老客户端没上报」
+   * 与「用户显式选了 auto」在服务端变得不可区分。
+   */
+  chatColumnWidth: z.object({
+    mode: z.enum(['auto', 'fixed']),
+    px: z.number().int().min(420).max(1600),
+  }),
   // 推理与工具调用
   showReasoningBlock: z.boolean(),
   reasoningExpandedByDefault: z.boolean(),
@@ -98,6 +115,19 @@ export const userDisplayPreferencesPayloadSchema = z.object({
    * 客户端只在置顶真的变化时推送。
    */
   pinnedSessions: z.array(z.string()),
+  /**
+   * 顶部标签栏的排序模式：`manual` 保持打开顺序 + 拖拽结果，`recency` 按会话最近
+   * 活跃（`updated_at` 降序）自动排列。属于跨端偏好（同一账号在桌面 / 网页看到的
+   * 标签顺序应一致），因此与 `pinnedSessions` 同走本通道。
+   */
+  titlebarTabSortMode: z.enum(['manual', 'recency']),
+  /**
+   * 置顶工作区键列表（`getWorkspaceGroupKey(workspacePath, sshConnectionId)` 的输出）。
+   *
+   * 与 `pinnedSessions` 同为**整包替换**语义（取消置顶只能靠整包表达，服务端不做并集
+   * 合并），因此客户端推送前同样要过「本机是否可信」的守卫。
+   */
+  pinnedWorkspaces: z.array(z.string()),
 });
 
 /**
@@ -121,6 +151,37 @@ export interface StoredUserDisplayPreferences {
 }
 
 /**
+ * 整条记录校验失败时的兜底：逐字段回收合法值。
+ *
+ * 为什么需要：`storedDisplayPreferencesSchema` 是**整条**校验，任何单个字段值随版本
+ * 演进失效（例如某个主题风格被移除、某枚举改名）都会让整份记录 `safeParse` 失败，
+ * 于是 `loadUserDisplayPreferences` 返回 `null` —— 客户端会把「无记录」理解成新账号，
+ * 用本机的出厂默认值做种子全量覆盖，把置顶列表与所有偏好一次抹掉。
+ * 逐字段回收保证「坏一个字段只丢那一个」，其余照常恢复。
+ */
+function salvageDisplayPreferences(parsed: unknown): StoredUserDisplayPreferences | null {
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    return null;
+  }
+  const record = parsed as Record<string, unknown>;
+  const shape = userDisplayPreferencesPayloadSchema.shape;
+  const preferences: Record<string, unknown> = {};
+  for (const key of Object.keys(shape) as Array<keyof typeof shape>) {
+    if (!Object.prototype.hasOwnProperty.call(record, key)) continue;
+    const fieldResult = shape[key].safeParse(record[key]);
+    if (fieldResult.success) {
+      preferences[key] = fieldResult.data;
+    }
+  }
+  if (Object.keys(preferences).length === 0) {
+    // 一个可用字段都没有：等同「无记录」，交给客户端种子自愈。
+    return null;
+  }
+  const updatedAt = typeof record['updatedAt'] === 'string' ? record['updatedAt'] : null;
+  return { preferences, updatedAt };
+}
+
+/**
  * 读取显示偏好；无记录或存储行损坏时返回 `null`（由客户端种子自愈，不抛错）。
  */
 export function loadUserDisplayPreferences(userId: string): StoredUserDisplayPreferences | null {
@@ -136,7 +197,7 @@ export function loadUserDisplayPreferences(userId: string): StoredUserDisplayPre
     const parsed = JSON.parse(row.value) as unknown;
     const result = storedDisplayPreferencesSchema.safeParse(parsed);
     if (!result.success) {
-      return null;
+      return salvageDisplayPreferences(parsed);
     }
     const { updatedAt, ...preferences } = result.data;
     return { preferences, updatedAt: updatedAt ?? null };

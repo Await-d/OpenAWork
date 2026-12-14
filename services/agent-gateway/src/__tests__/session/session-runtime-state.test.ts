@@ -28,9 +28,14 @@ vi.mock('../../routes/stream-cancellation.js', () => ({
 vi.mock('../../session/session-runtime-thread-store.js', () => ({
   clearSessionRuntimeThreadIfPresent: mocks.clearSessionRuntimeThreadIfPresent,
   hasFreshSessionRuntimeThread: mocks.hasFreshSessionRuntimeThread,
+  // 批量对账的 collectRuntimeThreadPresence 会读这个阈值算「新鲜」边界。
+  SESSION_RUNTIME_THREAD_STALE_AFTER_MS: 45_000,
 }));
 
-import { reconcileSessionStateStatus } from '../../session/session-runtime-state.js';
+import {
+  reconcileSessionStateStatus,
+  reconcileSessionStateStatusBatch,
+} from '../../session/session-runtime-state.js';
 
 const SESSION_ID = 'sess-runtime-state-1';
 const USER_ID = 'u-runtime-state-1';
@@ -39,6 +44,8 @@ interface FakeState {
   pendingPermissions: number;
   pendingQuestions: number;
   persistStatus: string | null;
+  /** 是否仍在「刚派发」的宽限期内（决定 `isRecentlyDispatchedSession` 的结果）。 */
+  recentlyDispatched: boolean;
   /** 是否存在超时的僵尸 `deciding` 行（决定前置存在性探测的结果）。 */
   staleDeciding: boolean;
 }
@@ -52,6 +59,12 @@ function sqliteGetImpl(sql: string): unknown {
   // 按表名匹配的分支判断 —— 探测语句同样带表名。
   if (/^\s*SELECT\s+1\s+AS\s+id/i.test(sql)) {
     return state.staleDeciding ? { id: 'stale-1' } : undefined;
+  }
+
+  // 派发宽限期探测（`isRecentlyDispatchedSession`）。必须早于下面的 `FROM sessions`
+  // 分支，否则会被当成一次 state_status 读取。
+  if (/updated_at\s*>\s*datetime\('now',\s*\?\)/i.test(sql)) {
+    return state.recentlyDispatched ? { id: SESSION_ID } : undefined;
   }
 
   if (/FROM\s+sessions/i.test(sql)) {
@@ -105,6 +118,7 @@ function seed(input: {
   pendingPermissions?: number;
   pendingQuestions?: number;
   persistStatus: string | null;
+  recentlyDispatched?: boolean;
   staleDeciding?: boolean;
   streamInFlight: boolean;
   threadFresh: boolean;
@@ -113,6 +127,7 @@ function seed(input: {
     pendingPermissions: input.pendingPermissions ?? 0,
     pendingQuestions: input.pendingQuestions ?? 0,
     persistStatus: input.persistStatus,
+    recentlyDispatched: input.recentlyDispatched ?? false,
     staleDeciding: input.staleDeciding ?? false,
   };
   stateWrites.length = 0;
@@ -126,6 +141,8 @@ beforeEach(() => {
   mocks.clearSessionRuntimeThreadIfPresent.mockReset();
   mocks.getAnyInFlightStreamRequestForSession.mockReset();
   mocks.hasFreshSessionRuntimeThread.mockReset();
+  mocks.sqliteAll.mockReset();
+  mocks.sqliteAll.mockImplementation(() => []);
   mocks.sqliteGet.mockReset();
   mocks.sqliteRun.mockReset();
   mocks.sqliteGet.mockImplementation((sql: string) => sqliteGetImpl(sql));
@@ -191,6 +208,18 @@ describe('reconcileSessionStateStatus 活跃信号不变量', () => {
     expect(stateWrites).toEqual([{ sessionId: SESSION_ID, status: 'idle', userId: USER_ID }]);
   });
 
+  it('无活跃信号且持久态已是 idle 时保持静默（终态会话不该被反复改写）', () => {
+    // idle 是终态：既不写库，也不能回报 wasReset（那会顺手把子任务标成失败）。
+    seed({ persistStatus: 'idle', streamInFlight: false, threadFresh: false });
+
+    const result = reconcileSessionStateStatus({ sessionId: SESSION_ID, userId: USER_ID });
+
+    expect(result.status).toBe('idle');
+    expect(result.wasReset).toBe(false);
+    expect(result.sessionRowChanged).toBe(false);
+    expect(stateWrites).toEqual([]);
+  });
+
   it('无活跃信号但存在 pending 交互时，应保持 paused 分支行为', () => {
     seed({ pendingQuestions: 1, persistStatus: 'idle', streamInFlight: false, threadFresh: false });
 
@@ -200,6 +229,101 @@ describe('reconcileSessionStateStatus 活跃信号不变量', () => {
     expect(result.wasReset).toBe(false);
     expect(state.persistStatus).toBe('paused');
     expect(stateWrites).toEqual([{ sessionId: SESSION_ID, status: 'paused', userId: USER_ID }]);
+  });
+
+  it('刚派发的 running 会话在宽限期内不得被判成异常残留', () => {
+    // 现场回归：派发写入 running 后，后台起流被 setTimeout 推迟，此刻既无在途流
+    // 也无心跳。宽限期把这种会话认作「执行体还没起来」，保持原状。
+    seed({
+      persistStatus: 'running',
+      recentlyDispatched: true,
+      streamInFlight: false,
+      threadFresh: false,
+    });
+
+    const result = reconcileSessionStateStatus({ sessionId: SESSION_ID, userId: USER_ID });
+
+    expect(result.status).toBe('running');
+    expect(result.wasReset).toBe(false);
+    expect(result.sessionRowChanged).toBe(false);
+    expect(stateWrites).toEqual([]);
+  });
+
+  it('超出宽限期的 running 会话照旧重置（真僵尸不受宽限期保护）', () => {
+    seed({
+      persistStatus: 'running',
+      recentlyDispatched: false,
+      streamInFlight: false,
+      threadFresh: false,
+    });
+
+    const result = reconcileSessionStateStatus({ sessionId: SESSION_ID, userId: USER_ID });
+
+    expect(result.wasReset).toBe(true);
+    expect(state.persistStatus).toBe('idle');
+  });
+});
+
+/**
+ * 批量版是 `/sessions` 列表的实际入口（也就是本次事故的现场），宽限期必须同口径生效。
+ */
+describe('reconcileSessionStateStatusBatch 的派发宽限期', () => {
+  const FRESH_ID = 'sess-fresh-dispatch';
+  const STALE_ID = 'sess-stale-zombie';
+
+  function seedBatch(input: { freshSessionIds: readonly string[]; persistStatus: string }): void {
+    seed({ persistStatus: input.persistStatus, streamInFlight: false, threadFresh: false });
+    mocks.sqliteAll.mockImplementation((sql: string) => {
+      if (/FROM\s+session_runtime_threads/i.test(sql)) {
+        return [];
+      }
+      if (/FROM\s+(permission_requests|question_requests)/i.test(sql)) {
+        return [];
+      }
+      if (/updated_at\s*>\s*datetime\('now',\s*\?\)/i.test(sql)) {
+        return input.freshSessionIds.map((id) => ({ id }));
+      }
+      return [];
+    });
+  }
+
+  it('宽限期内的 running 会话不得进入 resetSessionIds', () => {
+    seedBatch({ freshSessionIds: [FRESH_ID], persistStatus: 'running' });
+
+    const result = reconcileSessionStateStatusBatch({
+      sessions: [{ sessionId: FRESH_ID, stateStatus: 'running' }],
+      userId: USER_ID,
+    });
+
+    expect(result.resetSessionIds).toEqual([]);
+    expect(result.changedSessionIds).toEqual([]);
+  });
+
+  it('超出宽限期的 running 会话照旧进入 resetSessionIds', () => {
+    seedBatch({ freshSessionIds: [], persistStatus: 'running' });
+
+    const result = reconcileSessionStateStatusBatch({
+      sessions: [{ sessionId: STALE_ID, stateStatus: 'running' }],
+      userId: USER_ID,
+    });
+
+    expect(result.resetSessionIds).toEqual([STALE_ID]);
+    expect(result.changedSessionIds).toEqual([STALE_ID]);
+  });
+
+  it('同批混合：只放行宽限期内的那个，另一个照旧重置', () => {
+    seedBatch({ freshSessionIds: [FRESH_ID], persistStatus: 'running' });
+
+    const result = reconcileSessionStateStatusBatch({
+      sessions: [
+        { sessionId: FRESH_ID, stateStatus: 'running' },
+        { sessionId: STALE_ID, stateStatus: 'running' },
+      ],
+      userId: USER_ID,
+    });
+
+    expect(result.resetSessionIds).toEqual([STALE_ID]);
+    expect(result.changedSessionIds).toEqual([STALE_ID]);
   });
 });
 

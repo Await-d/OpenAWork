@@ -32,6 +32,7 @@ import { realpathSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { WORKSPACE_ACCESS_RESTRICTED } from '../infra/db.js';
+import { resolveGatewayDataDir } from '../infra/storage-paths.js';
 import { isPathWithinRoot } from './workspace-paths.js';
 
 /** 单次 realpath 回溯的最大深度：够覆盖「/tmp/a/b/c/d」这种刚创建的新目录。 */
@@ -401,6 +402,29 @@ export function describeWritableLocations(options?: { includeTiered?: boolean })
     locations.push(`已配置的可写前缀：${prefix}`);
   }
   return locations;
+}
+
+/**
+ * 路径落在网关数据目录里时的专用说明（拒绝文案用）。
+ *
+ * 这一档本来就会被 `other` 拒掉，但「可写入位置」清单回答不了模型的真实疑问：
+ * 它手里的路径是工具结果里看到的 `file-backups/...`，看着像普通文件，于是会
+ * 反复尝试 `read`（诊断里就是这样连着产生两条「工具守卫拒绝」）。这里直接说清
+ * 它是什么、以及正确的回滚入口，避免模型照着清单换目录重试。
+ *
+ * 返回 `null` 表示该路径不在数据目录内，调用方不要追加任何说明。
+ */
+export function describeGatewayInternalPathNote(targetPath: string): string | null {
+  const dataDir = resolveGatewayDataDir();
+  const resolved = resolveRealPathClamped(targetPath) ?? resolve(targetPath);
+  if (!isPathWithinRoot(resolved, dataDir)) {
+    return null;
+  }
+  return (
+    '该路径位于 OpenAWork 的内部数据目录（会话库 / 文件备份 / 产物），不是工作区，' +
+    '模型不能直接读写。要回滚文件请用 workspace_review_revert 或 git；' +
+    '要查看某次改动的备份，请让用户在会话面板里使用恢复入口。'
+  );
 }
 
 /** 仅供测试：清掉进程级缓存，让下一次调用重新读环境变量 / 重算 realpath。 */

@@ -142,6 +142,7 @@ export function resolveModelRoundOverflowUsage(
     ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
   };
 }
+
 import {
   THINKING_LANGUAGE_HINT_MARKERS,
   buildSyntheticRequestContextBlock,
@@ -181,7 +182,7 @@ import type {
   ExtendedThinkingConfig,
   ThinkingConfig,
 } from '../v2-runtime/upstream/provider-options.js';
-import { anthropicThinkingBudgetForEffort } from '../v2-runtime/upstream/provider-options.js';
+import { resolveThinkingConfig } from './thinking-request-config.js';
 import { matchesRequestScope } from '../runtime/request-lineage.js';
 
 const nativeLLMLayer = OpenCodeLLM.LLMClient.layer.pipe(
@@ -480,9 +481,28 @@ function applyThinkingLanguageHintToUnifiedMessages(
 export function injectSyntheticRequestContextUnified(
   messages: UnifiedMessage[],
   context: SyntheticRequestContext,
+  options: {
+    /**
+     * 把合成上下文作为**独立的末尾 user 消息**追加，而不是就地改写最后一条
+     * user 消息。
+     *
+     * 唤醒轮（`continueFromHistory`）必须传 true：那一轮不落新用户消息，
+     * 「最后一条 user 消息」属于**上一轮**。就地注入等于改写历史字节——
+     * 那条消息之后的 prompt-cache 前缀失效，且下一轮用户再发言时注入的前缀又消失，
+     * 于是每轮都要重算。追加一条新消息则只动尾部（本来就是缓存断点）。
+     */
+    appendAsMessage?: boolean;
+  } = {},
 ): UnifiedMessage[] {
   const block = buildSyntheticRequestContextBlock(context);
   if (!block) return messages;
+
+  if (options.appendAsMessage === true) {
+    return [
+      ...messages,
+      { role: 'user', content: `<system-reminder>\n${block}\n</system-reminder>` },
+    ];
+  }
 
   const result: UnifiedMessage[] = messages.map((msg) => ({ ...msg }));
   for (let i = result.length - 1; i >= 0; i--) {
@@ -1333,6 +1353,13 @@ export async function runModelRound(input: {
   teamStatusPrompt?: string | null;
   syntheticContinuationPrompt?: string;
   memoryBlock?: string | null;
+  /**
+   * 把合成上下文作为末尾独立消息追加（唤醒轮专用）。
+   *
+   * 见 `injectSyntheticRequestContextUnified` 的同名选项：唤醒轮没有本轮用户消息，
+   * 就地注入会改写上一轮的历史字节，让该消息之后的 prompt-cache 前缀失效。
+   */
+  appendSyntheticContextAsMessage?: boolean;
   /** Agent ID for the current stream round (for per-agent color rendering). */
   agentId?: string;
   writeChunk: (chunk: RunEvent) => void;
@@ -1357,22 +1384,9 @@ export async function runModelRound(input: {
   let streamDiagnostics = createEmptyStreamDiagnosticsSummary();
 
   // ── 构建 ThinkingConfig（支持新版 + 旧版参数）──
-  // 优先使用新版 thinking 参数；如果不存在，则从旧版参数构建
-  const thinkingConfig: ThinkingConfig | undefined =
-    input.requestData.thinking ??
-    (input.requestData.thinkingEnabled !== undefined ||
-    input.requestData.reasoningEffort !== undefined
-      ? (() => {
-          if (input.requestData.thinkingEnabled === false) {
-            return { type: 'disabled' as const };
-          }
-          // 从 effort 推断 budgetTokens（Anthropic 表，唯一定义在 provider-options）
-          return {
-            type: 'enabled' as const,
-            budgetTokens: anthropicThinkingBudgetForEffort(input.requestData.reasoningEffort),
-          };
-        })()
-      : undefined);
+  // 判据收敛在 `resolveThinkingConfig`：`routes/stream.ts` 落用户消息时的
+  // `thinkingLanguageHint` 快照读同一个函数，两处不得各写一份。
+  const thinkingConfig: ThinkingConfig | undefined = resolveThinkingConfig(input.requestData);
 
   const shouldApplyThinkingConfig = thinkingConfig !== undefined;
   const isThinkingEnabled =
@@ -1484,6 +1498,9 @@ export async function runModelRound(input: {
   const messagesWithSynthetic = injectSyntheticRequestContextUnified(
     messagesWithHint,
     syntheticContext,
+    {
+      appendAsMessage: input.appendSyntheticContextAsMessage === true,
+    },
   );
 
   // Layer 2: 2-segment system prompt (opencode `[header, rest]` pattern)
@@ -1523,12 +1540,36 @@ export async function runModelRound(input: {
     dynamicSystemContent,
     channelRuntimePrompt,
     input.teamResumePrompt ?? null,
-    input.teamStatusPrompt ?? null,
   ]
     .filter((s): s is string => typeof s === 'string' && s.length > 0)
     .join('\n\n');
 
-  // Compose final message list: system prompts + conversation + optional continuation
+  /**
+   * 会话末尾的合成 user 消息（每轮重算的活状态）。
+   *
+   * `teamStatusPrompt` 是任务树快照（完成数 / 完成率 / 活动交接 / 最近完成任务），
+   * 团队运行时每推进一个任务就会变。它此前挂在 `system[1]`：system 段位于**所有**
+   * 对话历史之前，于是任务图每变一次，从这条 system 消息往后的全部历史缓存都失效
+   *（Anthropic 上等于丢掉整个对话前缀；OpenAI Chat / Responses 上 `system` 会被
+   * `joinText` 合并成单条，连 `system[0]` 的后半段一起失效）。
+   *
+   * 挂到末尾则只影响这一条：尾部本来就是每轮重写的缓存断点，前缀完全不动。
+   */
+  const trailingSyntheticMessages: UnifiedMessage[] = [
+    ...(input.teamStatusPrompt && input.teamStatusPrompt.trim().length > 0
+      ? [{ role: 'user' as const, content: input.teamStatusPrompt } satisfies UnifiedMessage]
+      : []),
+    ...(input.syntheticContinuationPrompt
+      ? [
+          {
+            role: 'user' as const,
+            content: input.syntheticContinuationPrompt,
+          } satisfies UnifiedMessage,
+        ]
+      : []),
+  ];
+
+  // Compose final message list: system prompts + conversation + trailing synthetic state
   const allUnifiedMessages: UnifiedMessage[] = [
     ...(stableSystemContent.length > 0
       ? [{ role: 'system' as const, content: stableSystemContent } satisfies UnifiedMessage]
@@ -1537,9 +1578,7 @@ export async function runModelRound(input: {
       ? [{ role: 'system' as const, content: dynamicSystemTail } satisfies UnifiedMessage]
       : []),
     ...messagesWithSynthetic,
-    ...(input.syntheticContinuationPrompt
-      ? [{ role: 'user' as const, content: input.syntheticContinuationPrompt } as UnifiedMessage]
-      : []),
+    ...trailingSyntheticMessages,
   ];
 
   // Thinking block validator (oh-my-opencode thinking-block-validator pattern):

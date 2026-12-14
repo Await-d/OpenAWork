@@ -54,6 +54,13 @@ export async function dispatchInboundDeliveries(
         userId: row.user_id,
         nowMs: now,
         releaseStaleDeciding: false,
+        // 「刚派发」宽限期在这里必须跳过，理由与 `reconcileAllSessionRuntimes` 相同：
+        // 候选集已经由上面的 SQL 收敛成「`running` + 有 pending / 租约过期的入站投递」，
+        // 而 `hasLiveSignal`（在途流 或 新鲜心跳）是「执行体是否真的在跑」的精确判据。
+        // 保留宽限期会让崩溃遗留的 `running` 在 60s 内继续挡住投递，表现为
+        // 「进程重启后入站消息一直 pending / 租约一直 processing」——这正是
+        // `__tests__/handoff/inbound-delivery.test.ts` 里两条恢复用例钉住的不变量。
+        skipDispatchGrace: true,
       });
   }
   sqliteTransaction(() => {

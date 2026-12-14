@@ -28,7 +28,17 @@ import { isPathWithinRoot } from './workspace-paths.js';
 const SSH_FILE_TOO_LARGE_MESSAGE =
   '文件超过 10MB 预览上限，暂不支持预览与编辑。请下载后用本地应用打开。';
 const SSH_PATH_NOT_FILE_MESSAGE = '目标路径不是文件。';
-const SSH_FILE_NOT_FOUND_MESSAGE = '目标文件不存在。';
+/**
+ * 远端 404 文案**必须**与本地端点的 `WORKSPACE_ERROR_MESSAGES.fileNotFound`
+ *（「目标文件不存在。」）区分开。
+ *
+ * 两条分支此前共用同一句文案，于是排障包里 `GET /workspace/file → 404`
+ * 完全无法判断是「网关本机 stat 失败」还是「远端 SFTP 返回 ENOENT」——
+ * 2026-12-04 那份排障包的 21 条 404 正是如此：文件在网关本机明明存在，
+ * 却看不出请求被改道去了远端。文案与 `/ssh/file`、`/ssh/files` 的
+ * 「远端文件不存在。」对齐后，一眼就能定位分支。
+ */
+const SSH_FILE_NOT_FOUND_MESSAGE = '远端文件不存在。';
 const SSH_SESSION_FORBIDDEN_MESSAGE = '会话不存在或无权访问。';
 const SSH_CONNECTION_FORBIDDEN_MESSAGE = 'SSH 连接不存在或无权访问。';
 const SSH_REMOTE_ROOT_INVALID_MESSAGE = 'SSH 远程工作区路径必须是绝对 POSIX 路径。';

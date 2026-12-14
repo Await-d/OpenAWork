@@ -233,6 +233,7 @@ describe('recoverPendingTaskDeliveries', () => {
     expect(summary).toEqual({
       attempted: 0,
       deferred: 0,
+      resumed: 0,
       dropped: 0,
       failed: 0,
       skipped: 0,

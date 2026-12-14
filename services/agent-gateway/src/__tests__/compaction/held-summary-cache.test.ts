@@ -105,6 +105,91 @@ describe('HeldSummaryCache', () => {
     expect(cache.get('session-a', SIGNATURE)).toBe('current');
   });
 
+  it('reports why an in-flight preparation was cancelled', () => {
+    // 被中断的 flight 对调用方只表现为「promise 永不落地 / resolve null」，而上游侧
+    // 看到的是连接被关闭 —— 不把原因报出来，这条路径在日志里完全不可见。
+    const events: Array<{ sessionId: string; reason: string }> = [];
+    const cache = new HeldSummaryCache<string>({
+      onFlightCancelled: (event) => events.push(event),
+    });
+    const never = () => new Promise<string | null>(() => undefined);
+
+    void cache.prepare('session-a', SIGNATURE, never);
+    // 同会话新签名到来 → 顶掉旧 flight。
+    void cache.prepare('session-a', { ...SIGNATURE, history: 'history-2' }, never);
+    void cache.prepare('session-b', SIGNATURE, never);
+    // 显式失效 → invalidated。
+    cache.invalidate('session-b');
+
+    expect(events).toEqual([
+      { reason: 'superseded', sessionId: 'session-a' },
+      { reason: 'invalidated', sessionId: 'session-b' },
+    ]);
+  });
+
+  it('reports capacity eviction separately from signature churn', () => {
+    const events: Array<{ sessionId: string; reason: string }> = [];
+    const cache = new HeldSummaryCache<string>({
+      capacity: 1,
+      onFlightCancelled: (event) => events.push(event),
+    });
+    const never = () => new Promise<string | null>(() => undefined);
+
+    void cache.prepare('session-a', SIGNATURE, never);
+    void cache.prepare('session-b', SIGNATURE, never);
+
+    expect(events).toEqual([{ reason: 'capacity', sessionId: 'session-a' }]);
+  });
+
+  it('detaches a superseded flight without aborting its upstream request', async () => {
+    // `detach` 语义：签名漂移时不掐断在飞请求（已付费的往返让它跑完），
+    // 结果因 generation 失配被丢弃。这是「预生成每轮重发 + 每轮被断开」的修复点。
+    const events: Array<{ sessionId: string; reason: string }> = [];
+    const cache = new HeldSummaryCache<string>({
+      supersedeInFlight: 'detach',
+      onFlightCancelled: (event) => events.push(event),
+    });
+    const first = deferred<string | null>();
+    let firstSignal: AbortSignal | undefined;
+    const firstResult = cache.prepare('session-a', SIGNATURE, (signal) => {
+      firstSignal = signal;
+      return first.promise;
+    });
+    await Promise.resolve();
+
+    const secondResult = cache.prepare(
+      'session-a',
+      { ...SIGNATURE, history: 'history-2' },
+      async () => 'replacement',
+    );
+
+    // 观测照旧上报 superseded，但信号没有被 abort。
+    expect(events).toEqual([{ reason: 'superseded', sessionId: 'session-a' }]);
+    expect(firstSignal?.aborted).toBe(false);
+
+    first.resolve('stale');
+    await expect(firstResult).resolves.toBeNull();
+    await expect(secondResult).resolves.toBe('replacement');
+    expect(cache.get('session-a', { ...SIGNATURE, history: 'history-2' })).toBe('replacement');
+  });
+
+  it('still aborts on invalidation even when supersede mode is detach', async () => {
+    // `invalidated` / `capacity` 是真正的资源回收，必须保持中断语义。
+    const cache = new HeldSummaryCache<string>({ supersedeInFlight: 'detach' });
+    const pending = deferred<string | null>();
+    let signal: AbortSignal | undefined;
+    const result = cache.prepare('session-a', SIGNATURE, (inner) => {
+      signal = inner;
+      return pending.promise;
+    });
+    await Promise.resolve();
+
+    cache.invalidate('session-a');
+    expect(signal?.aborted).toBe(true);
+    pending.resolve('late');
+    await expect(result).resolves.toBeNull();
+  });
+
   it('evicts the least-recently-used session when capacity is exceeded', async () => {
     const cache = new HeldSummaryCache<string>({ capacity: 2 });
     await cache.prepare('session-a', SIGNATURE, async () => 'a');

@@ -31,15 +31,15 @@ describe('native model protocol selection', () => {
     'http://192.168.1.10/v1',
     'http://169.254.169.254/latest',
     'http://metadata.google.internal/v1',
-  ])('rejects an unsafe native provider base URL: %s', (baseURL) => {
-    expect(() =>
-      buildNativeModel({
-        providerType: 'openai',
-        baseURL,
-        apiKey: 'fixture-key',
-        model: 'fixture-model',
-      }),
-    ).toThrow(/受限制的本地或内网地址/);
+  ])('accepts a local/private native provider base URL: %s', (baseURL) => {
+    const model = buildNativeModel({
+      providerType: 'openai',
+      baseURL,
+      apiKey: 'fixture-key',
+      model: 'fixture-model',
+    });
+
+    expect(model.route.endpoint.baseURL).toBe(baseURL);
   });
 
   it('permits an explicitly opted-in loopback fixture without rewriting its /v1 path', () => {

@@ -106,6 +106,66 @@ export function writeChildSessionTerminalReason(input: {
   );
 }
 
+/** 子代理「重启后续跑」已消耗的次数（存子会话 metadata，无需迁移）。 */
+export const TASK_RESUME_ATTEMPTS_KEY = 'taskResumeAttempts';
+
+/**
+ * 单个子代理最多被「重启续跑」几次。
+ *
+ * 对齐 opencode `SessionRestart` 的 `maxAttempts` 语义（计数持久化、只在终态重置），
+ * 但取 3 而非 10：那边计的是「一个回合被 resume 的次数」，这里每续跑一次就要重跑
+ * 一整个子代理回合，且只有网关重启才会触发——3 次足够覆盖真实重启，又能把
+ * 「每次启动都崩」的确定性 crash-loop 在三次内收敛成终态。
+ */
+export const MAX_TASK_RESUME_ATTEMPTS = 3;
+
+/** 读取已消耗的续跑次数；键缺席 / 非法值一律按 0 处理（存量会话不需要迁移）。 */
+export function readTaskResumeAttempts(metadata: Record<string, unknown>): number {
+  const value = metadata[TASK_RESUME_ATTEMPTS_KEY];
+  return typeof value === 'number' && Number.isInteger(value) && value > 0 ? value : 0;
+}
+
+/** 续跑前自增计数：必须**先落库再续跑**，否则崩在续跑里这一轮就不计数，预算形同虚设。 */
+export function writeTaskResumeAttempts(input: {
+  attempts: number;
+  childSessionId: string;
+  userId: string;
+}): void {
+  const childSession = sqliteGet<{ metadata_json: string }>(
+    'SELECT metadata_json FROM sessions WHERE id = ? AND user_id = ? LIMIT 1',
+    [input.childSessionId, input.userId],
+  );
+  if (!childSession) {
+    return;
+  }
+  const childMetadata = parseSessionMetadataJson(childSession.metadata_json);
+  childMetadata[TASK_RESUME_ATTEMPTS_KEY] = input.attempts;
+  sqliteRun(
+    "UPDATE sessions SET metadata_json = ?, updated_at = datetime('now') WHERE id = ? AND user_id = ?",
+    [JSON.stringify(childMetadata), input.childSessionId, input.userId],
+  );
+}
+
+/** 终态后清零：只有终态事件能重置预算，否则「续跑成功」会被下一次重启重复计数。 */
+export function clearTaskResumeAttempts(input: { childSessionId: string; userId: string }): void {
+  const childSession = sqliteGet<{ metadata_json: string }>(
+    'SELECT metadata_json FROM sessions WHERE id = ? AND user_id = ? LIMIT 1',
+    [input.childSessionId, input.userId],
+  );
+  if (!childSession) {
+    return;
+  }
+  const childMetadata = parseSessionMetadataJson(childSession.metadata_json);
+  if (!(TASK_RESUME_ATTEMPTS_KEY in childMetadata)) {
+    return;
+  }
+  delete childMetadata[TASK_RESUME_ATTEMPTS_KEY];
+  sqliteRun(
+    "UPDATE sessions SET metadata_json = ?, updated_at = datetime('now') WHERE id = ? AND user_id = ?",
+    [JSON.stringify(childMetadata), input.childSessionId, input.userId],
+  );
+}
+
 export function getTaskChildFirstResponseTimeoutMs(): number {
   const raw = process.env.OPENAWORK_TASK_CHILD_FIRST_RESPONSE_TIMEOUT_MS;
   if (!raw) {

@@ -551,25 +551,32 @@ describe('channel session commands', () => {
     expect(result.content).toContain('- Status: `session cleared`');
   });
 
-  it('/compress 为当前 channel conversation 写入压缩标记', async () => {
+  it('/compress 在无可用压缩模型时明确返回「已精简」，且不删历史', async () => {
     for (let index = 1; index <= 4; index += 1) {
       appendUserMessage(index);
       appendAssistantMessage(index);
     }
+    const before = messageAdapter.listSessionMessagesV2({
+      sessionId: currentSessionId(),
+      userId: USER_ID,
+    });
 
     const result = await channelSessions.compactChannelConversation({
       channel: makeChannel(),
       chatId: CHAT_ID,
     });
 
-    const messages = messageAdapter.listSessionMessagesV2({
+    const after = messageAdapter.listSessionMessagesV2({
       sessionId: currentSessionId(),
       userId: USER_ID,
     });
+    // 本用例没有可用的压缩模型 route（`AI_API_KEY` / `AI_DEFAULT_MODEL` 为空），而默认
+    // 边界策略 `full_replace` **明确禁止**回退到「零 LLM 的结构化摘要」——用几段硬截断
+    // 流水账替换全部中间历史等于信息毁灭且不可回溯。因此正确结果就是「什么都不做 +
+    // 给出可解释的已精简」，而不是静默删消息。
     expect(result.content).toContain('**上下文压缩**');
-    expect(result.content).toContain('**已完成**');
-    expect(result.content).toContain('整理消息');
-    expect(messages.length).toBeGreaterThan(8);
+    expect(result.content).toContain('状态：`已经精简`');
+    expect(after.length).toBeGreaterThanOrEqual(before.length);
   });
 
   it('英文回复语言下 /compress 返回英文文案', async () => {
@@ -585,6 +592,7 @@ describe('channel session commands', () => {
     });
 
     expect(result.content).toContain('**Context compression**');
-    expect(result.content).toContain('- Messages cleaned: `');
+    // 同一条不变量（`full_replace` 禁止零 LLM 兜底），只校验英文文案。
+    expect(result.content).toContain('- Status: `already compact`');
   });
 });

@@ -101,6 +101,7 @@ vi.mock('../../skill/skill-mcp-connection-pool.js', () => {
 
 import {
   callMcpToolForSession,
+  filterDisabledBuiltinMcpGatewayTools,
   getMcpPoolKey,
   isMcpServerConnectedForUser,
   listMcpToolsForUser,
@@ -163,6 +164,39 @@ describe('retryMcpConnectionForUser', () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+
+  it('filters native Codegraph/LSP tools when their built-in MCP is disabled', () => {
+    setUserMcpServers([
+      {
+        id: 'codegraph',
+        name: 'codegraph',
+        transport: 'stdio',
+        builtin: true,
+        builtinKind: 'virtual',
+        source: 'user',
+        enabled: false,
+      },
+      {
+        id: 'lsp',
+        name: 'lsp',
+        transport: 'stdio',
+        builtin: true,
+        builtinKind: 'virtual',
+        source: 'user',
+        enabled: true,
+        disabledTools: ['lsp_rename'],
+      },
+    ]);
+
+    const visible = filterDisabledBuiltinMcpGatewayTools('session-1', [
+      { function: { name: 'codegraph_status' } },
+      { function: { name: 'lsp_symbols' } },
+      { function: { name: 'lsp_rename' } },
+      { function: { name: 'read' } },
+    ]);
+
+    expect(visible.map((tool) => tool.function.name)).toEqual(['lsp_symbols', 'read']);
   });
 
   it("short-circuits with status 'disabled' when the server is opted out", async () => {

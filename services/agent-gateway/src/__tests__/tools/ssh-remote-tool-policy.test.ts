@@ -20,11 +20,35 @@ describe('SSH 远程工具策略', () => {
   });
 
   /**
+   * `run_bash_in_background` 的远端实现不在 `dispatchRemoteTool` 里，而在 handler
+   * 层分流（`handlers/bash.ts` 读 `ctx.sshResolution` → `ssh-background-bash.ts`）。
+   * 它仍必须归入 `remote`：归到 `unmanaged` 会让「绑定但连接不可用」时静默落到
+   * 本地 spawn，正是这套策略要防的事故。
+   */
+  it('run_bash_in_background 归入 remote（连接不可用时与其它远程工具同口径拒绝）', () => {
+    expect(SSH_REMOTE_EXECUTABLE_TOOLS.has('run_bash_in_background')).toBe(true);
+    expect(classifySshRemoteToolPolicy('run_bash_in_background')).toBe('remote');
+    expect(SSH_REMOTE_BLOCKED_TOOLS.has('run_bash_in_background')).toBe(false);
+  });
+
+  /**
+   * `bash_output` / `bash_kill` 操作的是 `session_terminals` 注册表，与命令跑在
+   * 哪台机器无关。归 `unmanaged` 才能在 SSH 连接断开时仍读到已结束终端的输出 ——
+   * 归 `remote` 会被「连接不可用」直接拒掉，归 `blocked` 则永远用不了。
+   */
+  it('bash_output / bash_kill 不参与 SSH 管辖（registry 抽象与执行位置无关）', () => {
+    for (const tool of ['bash_output', 'bash_kill']) {
+      expect(classifySshRemoteToolPolicy(tool)).toBe('unmanaged');
+      expect(SSH_REMOTE_BLOCKED_TOOLS.has(tool)).toBe(false);
+      expect(SSH_REMOTE_EXECUTABLE_TOOLS.has(tool)).toBe(false);
+    }
+  });
+
+  /**
    * `run_code` 的 JS 跑在网关本机（`node:vm`），只有它发起的子调用会走 SSH
    * 解析。绑定远端会话时这种「代码在本地、副作用在远端」的错位最容易被误读成
    * 「一切都在远端」，而代码本身能通过 vm 逃逸碰到本机文件系统——因此与
-   * `interactive_bash` / `run_bash_in_background` 同口径：未实现远程执行就明确
-   * 拒绝，而不是静默跑在本地。
+   * `interactive_bash` 同口径：未实现远程执行就明确拒绝，而不是静默跑在本地。
    */
   it('run_code 在 SSH 会话下被明确阻断，不静默跑在网关本机', () => {
     expect(SSH_REMOTE_BLOCKED_TOOLS.has('run_code')).toBe(true);

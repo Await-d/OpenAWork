@@ -122,6 +122,48 @@ describe('抽取存储 · 候选池', () => {
     expect(countByStatus('deferred')).toBe(0);
     expect(proposalStore.countPendingMemoryProposals(USER_ID)).toBe(1);
   });
+
+  it('低置信自动候选降级到候选池（不再进待确认）', () => {
+    const result = extractionStore.upsertExtractedMemories(
+      USER_ID,
+      [{ type: 'instruction', key: 'user_instruction', value: '以后都用中文', confidence: 0.5 }],
+      null,
+      SETTINGS,
+      { origin: 'auto_extract' },
+    );
+
+    expect(result.proposed).toBe(1);
+    expect(result.deferred).toBe(1);
+    expect(countByStatus('deferred')).toBe(1);
+    expect(countByStatus('pending')).toBe(0);
+  });
+
+  it('低置信候选在用户主动抽取（manual_extract）时仍进待确认', () => {
+    const result = extractionStore.upsertExtractedMemories(
+      USER_ID,
+      [{ type: 'instruction', key: 'user_instruction', value: '以后都用中文', confidence: 0.5 }],
+      null,
+      SETTINGS,
+      { origin: 'manual_extract' },
+    );
+
+    expect(result.proposed).toBe(1);
+    expect(result.deferred).toBe(0);
+    expect(countByStatus('pending')).toBe(1);
+  });
+
+  it('高置信自动候选仍进待确认（不被降级规则误伤）', () => {
+    const result = extractionStore.upsertExtractedMemories(
+      USER_ID,
+      [{ type: 'fact', key: 'user_name', value: '以后都叫我柏舟', confidence: 0.8 }],
+      null,
+      SETTINGS,
+      { origin: 'auto_extract' },
+    );
+
+    expect(result.deferred).toBe(0);
+    expect(countByStatus('pending')).toBe(1);
+  });
 });
 
 describe('提议列表路由 · 候选池筛选', () => {

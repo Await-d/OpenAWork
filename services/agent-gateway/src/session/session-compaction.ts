@@ -26,8 +26,10 @@ import {
   type CompactionTrigger,
 } from '../compaction/compaction-metadata.js';
 import { sqliteGet, sqliteRun, sqliteTransaction } from '../infra/db.js';
+import { logGatewayWarn } from '../infra/gateway-logger.js';
 import type { HeldSummarySignature } from '../compaction/held-summary-cache.js';
 import { heldSessionCompactionCache } from '../compaction/held-session-compaction-cache.js';
+import { heldPrepareThrottle } from '../compaction/held-prepare-throttle.js';
 import type { UnifiedMessage } from '../message/message-to-model-messages.js';
 import type { ModelRouteConfig } from '../provider/model-router.js';
 import {
@@ -114,6 +116,20 @@ function buildSessionCompactionReminder(input: {
 
 const PRUNED_TOOL_RESULT_PLACEHOLDER = '[Old tool result content cleared by compaction prune]';
 const COMPACTION_RESERVATION_LEASE_MINUTES = 5;
+
+/**
+ * 保留租约的心跳间隔。
+ *
+ * 租约原本是**固定 5 分钟**：超过就允许别的请求抢占，于是压缩的可用时长被硬绑在
+ * 5 分钟以内（`MAX_COMPACTION_LLM_TIMEOUT_MS` 历史上因此卡在 240s，只为留 60s 余量；
+ * 心跳落地后该约束解除，现值为 600s）。
+ * 但租约的真实目的是「进程崩溃后回收僵尸 reservation」，不是「限制压缩时长」——
+ * 推理模型在压缩这种长上下文任务上思考几分钟是正常行为，不该被当成崩溃。
+ *
+ * 心跳把租约从「绝对时长」改成「活性信号」：只要执行还在跑就续期，进程死了自然停。
+ * 取 60s 是为了让一次心跳丢失后仍有 4 个周期可恢复，不至于一次抖动就丢锁。
+ */
+const COMPACTION_RESERVATION_HEARTBEAT_MS = 60_000;
 
 export interface ExecuteSessionCompactionInput {
   clientRequestId?: string;
@@ -380,6 +396,44 @@ function reserveCompactionRequest(
     );
     return { kind: 'acquired', ownerToken };
   });
+}
+
+/**
+ * 启动保留租约心跳，返回停止句柄。
+ *
+ * 只续 `status = 'reserved'` 且 fencing token 仍是我们自己那一行：一旦被抢占或已
+ * 提交，心跳自然失效（UPDATE 影响 0 行），不需要额外判据。
+ */
+function startReservationHeartbeat(
+  identity: CompactionRequestIdentity,
+  ownerToken: string,
+): { stop: () => void } {
+  const timer = setInterval(() => {
+    try {
+      sqliteRun(
+        `UPDATE compaction_requests SET created_at = datetime('now')
+         WHERE session_id = ? AND user_id = ? AND client_request_id = ? AND round = ?
+           AND signature = ? AND status = 'reserved' AND llm_error_message = ?`,
+        [
+          identity.sessionId,
+          identity.userId,
+          identity.clientRequestId,
+          identity.round,
+          identity.signature,
+          ownerToken,
+        ],
+      );
+    } catch (error: unknown) {
+      // 心跳失败不中断压缩：最坏情况是租约到期后别的请求来抢占，而提交时还有
+      // fencing token 兵底（影响 0 行则不提交）。
+      logGatewayWarn('压缩保留租约心跳失败', {
+        message: error instanceof Error ? error.message : String(error),
+        sessionId: identity.sessionId,
+      });
+    }
+  }, COMPACTION_RESERVATION_HEARTBEAT_MS);
+  timer.unref?.();
+  return { stop: () => clearInterval(timer) };
 }
 
 function isMetadataRecord(value: unknown): value is Record<string, unknown> {
@@ -755,6 +809,11 @@ export async function executeSessionCompaction(
   const signature = durableSummary?.signature;
   const compactionRequest = getCompactionRequestIdentity(input, signature);
   const reservation = compactionRequest ? reserveCompactionRequest(compactionRequest) : undefined;
+  // 租约心跳：把「固定 5 分钟」变成「活性信号」，让压缩可以跑得比租约长。
+  const reservationHeartbeat =
+    compactionRequest && reservation?.kind === 'acquired'
+      ? startReservationHeartbeat(compactionRequest, reservation.ownerToken)
+      : undefined;
   try {
     const fallbackSummary =
       durableSummary?.structuredSummary ??
@@ -1024,6 +1083,9 @@ export async function executeSessionCompaction(
         estimateCompactionHistoryTokens(input),
       );
       heldSessionCompactionCache.invalidate(input.sessionId);
+      // 压缩已提交：同步清掉预生成配额。否则「刚压完、窗口回到低水位」之后的第一轮
+      // 会被上一轮的配额挡在节流窗口之外，重新爬升到 lead 区间时反而拿不到预生成。
+      heldPrepareThrottle.reset(input.sessionId);
       if (compactionRequest) {
         sqliteRun(
           `UPDATE compaction_requests
@@ -1058,6 +1120,7 @@ export async function executeSessionCompaction(
       };
     });
   } finally {
+    reservationHeartbeat?.stop();
     if (compactionRequest && reservation?.kind === 'acquired') {
       sqliteRun(
         `DELETE FROM compaction_requests WHERE session_id = ? AND user_id = ?

@@ -1,13 +1,11 @@
-import { randomUUID } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import { basename, extname } from 'node:path';
 import type { ToolDefinition } from '@openAwork/agent-core';
 import type { RequestOverrides } from '@openAwork/agent-core';
 import { z } from 'zod';
 import { Effect } from 'effect';
-import { sqliteGet, sqliteRun } from '../infra/db.js';
+import { sqliteGet } from '../infra/db.js';
 import { readPublicUrlError } from '../security/public-url-guard.js';
-import { appendSessionMessageV2 as appendSessionMessage } from '../message/message-v2-adapter.js';
 import { validateWorkspacePath } from '../workspace/workspace-paths.js';
 import { sniffImageMediaType } from '../media/image-signature.js';
 import { formatTextReadOutput } from '../artifacts/text-read-output.js';
@@ -698,9 +696,13 @@ export async function requestLookAtText(input: {
   prompt: string;
   requestOverrides: RequestOverrides;
   /**
-   * Session this request belongs to (the `look_at` / GUI child session).
+   * Session this request belongs to. `look_at` passes the **owning session**
+   * (`parentSessionId`) — it deliberately creates no child session; GUI
+   * (`computer_use`) passes its own progress child session.
+   *
    * Forwarded upstream so the call gets a prompt cache key and, on OpenCode Go,
-   * the required `x-opencode-session` affinity header.
+   * the required `x-opencode-session` affinity header (missing → 400
+   * `MissingSessionID`). Never drop it just because no child session exists.
    */
   sessionId?: string;
   systemPrompt?: string;
@@ -799,20 +801,6 @@ export async function requestLookAtText(input: {
   return text;
 }
 
-function createLookAtChildSession(
-  userId: string,
-  parentSessionId: string,
-  metadata: Record<string, unknown>,
-): string {
-  const sessionId = randomUUID();
-  sqliteRun(
-    'INSERT INTO sessions (id, user_id, messages_json, state_status, metadata_json, title) VALUES (?, ?, ?, ?, ?, ?)',
-    [sessionId, userId, '[]', 'idle', JSON.stringify(metadata), 'look_at'],
-  );
-  void parentSessionId;
-  return sessionId;
-}
-
 export async function runLookAtTool(input: {
   filePath?: string;
   goal: string;
@@ -845,21 +833,7 @@ export async function runLookAtTool(input: {
   const filename =
     resolvedImageSource?.filename ??
     (input.filePath ? basename(input.filePath) : buildClipboardFilename(mimeType));
-  const childSessionId = createLookAtChildSession(input.userId, input.parentSessionId, {
-    parentSessionId: input.parentSessionId,
-    createdByTool: 'look_at',
-    subagentType: 'multimodal-looker',
-    providerId: routeConfig.providerId,
-    modelId: routeConfig.modelId,
-    variant: routeConfig.route.variant,
-  });
   const prompt = buildLookAtPrompt(input.goal, filename, mimeType);
-  appendSessionMessage({
-    sessionId: childSessionId,
-    userId: input.userId,
-    role: 'user',
-    content: [{ type: 'text', text: prompt }],
-  });
 
   let analysisText: string;
   if (resolvedImageSource) {
@@ -869,8 +843,8 @@ export async function runLookAtTool(input: {
       imageDataUrl: resolvedImageSource.imageDataUrl,
       mimeType: resolvedImageSource.mimeType,
       model: routeConfig.route.model,
-      // Pass the child session so this call gets a prompt cache key + affinity header.
-      sessionId: childSessionId,
+      // 归属会话（不建子会话）：prompt cache key + OpenCode Go 的 x-opencode-session。
+      sessionId: input.parentSessionId,
       ...(routeConfig.route.providerType ? { providerType: routeConfig.route.providerType } : {}),
       ...(routeConfig.route.openaiFastMode === true ? { openaiFastMode: true } : {}),
       ...(routeConfig.route.upstreamProtocol
@@ -888,8 +862,8 @@ export async function runLookAtTool(input: {
       apiKey: routeConfig.route.apiKey,
       mimeType,
       model: routeConfig.route.model,
-      // Pass the child session so this call gets a prompt cache key + affinity header.
-      sessionId: childSessionId,
+      // 归属会话（不建子会话）：prompt cache key + OpenCode Go 的 x-opencode-session。
+      sessionId: input.parentSessionId,
       ...(routeConfig.route.providerType ? { providerType: routeConfig.route.providerType } : {}),
       ...(routeConfig.route.openaiFastMode === true ? { openaiFastMode: true } : {}),
       ...(routeConfig.route.upstreamProtocol
@@ -915,8 +889,8 @@ export async function runLookAtTool(input: {
       apiKey: routeConfig.route.apiKey,
       mimeType,
       model: routeConfig.route.model,
-      // Pass the child session so this call gets a prompt cache key + affinity header.
-      sessionId: childSessionId,
+      // 归属会话（不建子会话）：prompt cache key + OpenCode Go 的 x-opencode-session。
+      sessionId: input.parentSessionId,
       ...(routeConfig.route.providerType ? { providerType: routeConfig.route.providerType } : {}),
       ...(routeConfig.route.openaiFastMode === true ? { openaiFastMode: true } : {}),
       ...(routeConfig.route.upstreamProtocol
@@ -932,11 +906,5 @@ export async function runLookAtTool(input: {
     throw new Error(`Unsupported look_at mime type in this runtime: ${mimeType}`);
   }
 
-  appendSessionMessage({
-    sessionId: childSessionId,
-    userId: input.userId,
-    role: 'assistant',
-    content: [{ type: 'text', text: analysisText }],
-  });
   return analysisText;
 }

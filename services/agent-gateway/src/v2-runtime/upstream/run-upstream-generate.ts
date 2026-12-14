@@ -122,6 +122,18 @@ export interface RunUpstreamGenerateInput {
    * tighter deadline can leave this unset — whichever signal fires first wins.
    */
   timeoutMs?: number;
+  /**
+   * 传输层超时（区别于 `timeoutMs` 的 Effect 层预算）。
+   *
+   * - `totalMs`：整次请求硬墙（`request.http.timeout`），默认无限；
+   * - `chunkMs`：相邻响应帧的间隔上限（`request.http.chunkTimeout`）——**这是
+   *   「上游卡死」的正确判据**：只要上游还在发帧（含 `reasoning-delta`）就不会
+   *   触发，真正静默超过 `chunkMs` 才判失败。
+   *
+   * 对推理模型尤其重要：思考期间没有 `text-delta`，但从外部看与「挂死」无法区分，
+   * 只有帧间隔能把两者分开。
+   */
+  httpTimeouts?: { totalMs?: number; chunkMs?: number };
   contextWindowTokens?: number;
   contextWindowOverrideTokens?: number;
 }
@@ -239,9 +251,12 @@ function shouldOmit(upstreamKeys: string[] | undefined, ...candidates: string[])
  * an upstream socket connects-but-hangs. The streaming sibling
  * `runUpstreamStream` already bounds that with an idle watchdog; this gives the
  * non-streaming path an equivalent floor so a forgetful / future caller cannot
- * leave a half-open upstream call pending forever. Generous by default so it
- * never pre-empts the tighter per-caller deadlines (compaction 120s, title 15s,
- * connectivity 20s, ...) — `AbortSignal.any` means whichever fires first wins.
+ * leave a half-open upstream call pending forever.
+ *
+ * 180s 只是「忘了传 timeoutMs」的兜底，**不是业务预算**。任何预计会超过它的
+ * 调用方（压缩单批 300s、总上限 600s）必须显式传 `timeoutMs`，否则兜底会先于
+ * 业务预算触发 —— 那种情况下错误是 `upstream generate timeout (180000ms)`，
+ * 与调用方自己设的预算数字对不上，极容易误判。
  * Override via `OPENAWORK_UPSTREAM_GENERATE_TIMEOUT_MS`; `<=0` disables.
  */
 const DEFAULT_UPSTREAM_GENERATE_TIMEOUT_MS = 180_000;
@@ -330,12 +345,15 @@ export function runUpstreamGenerate(
       baseUrl: input.baseURL,
       sessionId: input.sessionId,
     });
+    const httpTimeouts = input.httpTimeouts;
     const http =
-      body === undefined && headers === undefined
+      body === undefined && headers === undefined && httpTimeouts === undefined
         ? undefined
         : new OpenCodeLLM.HttpOptions({
             ...(body === undefined ? {} : { body }),
             ...(headers === undefined ? {} : { headers }),
+            ...(httpTimeouts?.totalMs === undefined ? {} : { timeout: httpTimeouts.totalMs }),
+            ...(httpTimeouts?.chunkMs === undefined ? {} : { chunkTimeout: httpTimeouts.chunkMs }),
           });
     const request = new OpenCodeLLM.LLMRequest({
       model: buildNativeModel(input),

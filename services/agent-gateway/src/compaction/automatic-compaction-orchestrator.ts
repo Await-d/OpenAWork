@@ -11,6 +11,7 @@ import {
 } from '../session/session-compaction.js';
 import { isWithinCompactionLeadWindow } from './held-summary-cache.js';
 import { heldSessionCompactionCache } from './held-session-compaction-cache.js';
+import { heldPrepareThrottle } from './held-prepare-throttle.js';
 import { hasPendingSessionInteraction } from '../session/session-runtime-state.js';
 import {
   clearCompactionFailureNotification,
@@ -54,6 +55,7 @@ import {
   classifyCompactionFailureMessage,
   isCompactionCircuitBreakerSkip,
 } from './compaction-failure-reason.js';
+import { readLastCompactionAt } from './compaction-metadata.js';
 import { logGatewayWarn } from '../infra/gateway-logger.js';
 
 /**
@@ -68,6 +70,66 @@ const LAST_RESORT_CLIENT_REQUEST_KEY = 'lastResortCompactionClientRequestId';
 const RUNTIME_REPLACE_STRATEGY = 'runtime_replace' as const;
 const SUMMARY_ONLY_STRATEGY = 'summary_only' as const;
 const COMPACTION_PREPARE_LEAD_RATIO = 0.25;
+
+/**
+ * 自动压缩**成功之后**的冷却窗口。
+ *
+ * 解决的问题："压完两轮又压"。压缩把上下文降到目标水位（`autoCompactTargetRatio`
+ * 或自适应保留量）之后，只要接下来的几轮继续读文件 / 跑工具，很容易再次越过阈值。
+ * 而越过的这段时间里，上一份摘要还完全有效 —— 再压一次只是把同一批信息重新总结
+ * 一遍，白付一次 LLM 往返，并且新摘要以旧摘要为锚点，多压几轮后细节会逐次衰减。
+ *
+ * 与 `nextAutoCompactionAt` 的区别（两者不可混用）：
+ * - `nextAutoCompactionAt` 是**失败之后**的退避终点（`compaction-retry-policy.ts`）；
+ * - 本常量是**成功之后**的冷却，锚点是 `lastCompactionAt`。
+ *
+ * 取 5 分钟：压缩本身典型耗时 30~60s，用户在这段时间里通常能推进好几轮。短于这个
+ * 值会让冷却形同虚设（刚压完就可能到期），长于 10 分钟又会让窗口在冷却期内直接撞上
+ * 上游 413 —— 后者由 `AUTO_COMPACTION_COOLDOWN_BYPASS_PRESSURE` 兜底。
+ */
+export const AUTO_COMPACTION_COOLDOWN_MS = 5 * 60_000;
+
+/**
+ * 冷却期内允许**突破冷却**的硬压力阈值。
+ *
+ * 冷却不能把会话拖到溢出：一旦压力达到窗口的 90%，说明增长已经远超压缩目标水位，
+ * 再等下去就是下一轮直接 413。此时放弃冷却、允许再压一次。
+ *
+ * 取 0.9 而不是 `1 - buffer`：后者在默认配置下就是 0.85，等于冷却永不生效 ——
+ * 因为冷却只在「已达阈值」之后才会被问到，压力必然 ≥ 0.85。
+ */
+const AUTO_COMPACTION_COOLDOWN_BYPASS_PRESSURE = 0.9;
+
+/**
+ * 是否处于「刚压过、还不该再压」的冷却窗口。
+ *
+ * 三个前提同时成立才返回 `true`：
+ * 1. 本会话有过**成功**压缩（`lastCompactionAt` 存在）；
+ * 2. 距那次压缩不足 `AUTO_COMPACTION_COOLDOWN_MS`；
+ * 3. 当前压力仍低于 `AUTO_COMPACTION_COOLDOWN_BYPASS_PRESSURE`。
+ *
+ * 只挡**主动**压缩。溢出恢复（`runOverflow`）不经过这里 —— 上游已经报 413 时，
+ * 唯一的正确动作就是立刻压，没有冷却的余地。
+ */
+export function isWithinAutoCompactionCooldown(input: {
+  readonly metadataJson: string;
+  readonly usage: CompactionTokenUsage;
+  readonly contextWindow: number;
+}): boolean {
+  const lastCompactionAt = readLastCompactionAt(input.metadataJson);
+  if (lastCompactionAt === undefined) return false;
+
+  const elapsedMs = Date.now() - lastCompactionAt;
+  // 负数 = 系统时间被往回调过。此时"刚压过"的结论不可信，放行比误挡安全：
+  // 误挡会让上下文在冷却期里持续上涨，误放只是多压一次。
+  if (!Number.isFinite(elapsedMs) || elapsedMs < 0 || elapsedMs >= AUTO_COMPACTION_COOLDOWN_MS) {
+    return false;
+  }
+
+  if (input.contextWindow <= 0) return false;
+  const pressure = normalizeCompactionUsage(input.usage).totalTokens / input.contextWindow;
+  return pressure < AUTO_COMPACTION_COOLDOWN_BYPASS_PRESSURE;
+}
 
 /**
  * 上下文恢复后的强制续跑指令。
@@ -93,8 +155,8 @@ type CompactionStrategy = NonNullable<StreamCompactionChunk['strategy']>;
 /**
  * 这一轮请求的种类。
  *
- * 刻意**没有** `'compaction'`：压缩 LLM 调用走的是 `callCompactionLlm` 的独立
- * `runUpstreamGenerate`，不经过 `runModelRound`，因此不存在「压缩请求再触发压缩」
+ * 刻意**没有** `'compaction'`：`callCompactionLlm` 只复用底层 `runUpstreamStream`，
+ * 不经过 `runModelRound`，因此不存在「压缩请求再触发压缩」
  * 这条路径 —— 保留该取值只会留下一个永远不成立的守卫。真正需要挡的是
  * `session_memory`：它在 `trySessionMemoryCompaction` 内部会再次进入编排入口。
  */
@@ -581,7 +643,16 @@ async function runProactive(input: ProactiveCompactionInput): Promise<ProactiveC
   ) {
     // Pending approvals/questions make a history snapshot unsafe: the continuation is not yet
     // settled, and this orchestrator has no input describing that interaction. Stay conservative.
-    if (!hasPendingSessionInteraction(input.sessionId)) {
+    //
+    // `heldPrepareThrottle` 是这条分支的**唯一配额闸门**：预生成挂在 `beforeUpstreamCall`
+    // 上，只要上一轮用过工具就会进来，而窗口 45%~70% 这一整段都满足 lead 条件 —— 不节流
+    // 就是「每轮发一次完整历史压缩请求」，并且每次都把上一轮在飞的那次顶掉。实测上游侧
+    // 表现为同一会话 15 分钟内 27 次重发、17 次中途断开。跳过是静默的：它在 lead 区间
+    // 内每轮都会命中，打日志只会淹没真正的异常。
+    if (
+      !hasPendingSessionInteraction(input.sessionId) &&
+      heldPrepareThrottle.tryAcquire(input.sessionId)
+    ) {
       void (async () => {
         try {
           const messages = listSessionMessagesV2({
@@ -657,6 +728,19 @@ async function runProactive(input: ProactiveCompactionInput): Promise<ProactiveC
         ? { messageCount: input.requestPrefix.messageFingerprints.length }
         : {}),
       ...(toolRatio !== undefined ? { toolRatio } : {}),
+    })
+  ) {
+    return { triggered: false, metadataJson: input.metadataJson };
+  }
+
+  // 成功压缩后的冷却：已经到阈值，但上一份摘要还很新。再压一次只会把同一批信息
+  // 重新总结一遍（并以旧摘要为锚点，逐轮衰减细节）。压力顶到 90% 时冷却自动失效，
+  // 避免把会话拖到溢出。
+  if (
+    isWithinAutoCompactionCooldown({
+      metadataJson: input.metadataJson,
+      usage: input.lastRoundUsage,
+      contextWindow: effectiveContextWindow,
     })
   ) {
     return { triggered: false, metadataJson: input.metadataJson };

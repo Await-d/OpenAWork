@@ -128,6 +128,35 @@ describe('tool-sandbox · tool_invoke 解包与门控', () => {
     }
   });
 
+  it('tool_search 返回精简候选，完整 schema 仅按 allowlist 精确查询', async () => {
+    mocks.metadataJson = JSON.stringify({
+      workingDirectory: TEST_WORKSPACE,
+      toolInvokeAllowlist: ['lsp_symbols', 'repo_overview'],
+    });
+
+    const candidates = await executeTool(
+      'tool_search',
+      { query: 'lsp_symbols' },
+      'search-candidates',
+    );
+    const candidatePayload = JSON.parse(String(candidates.output)) as {
+      tools: Array<Record<string, unknown>>;
+    };
+    expect(candidatePayload.tools.map((tool) => tool.name)).toEqual(['lsp_symbols']);
+    expect(candidatePayload.tools[0]).toHaveProperty('signature');
+    expect(candidatePayload.tools[0]).not.toHaveProperty('parameters');
+
+    const details = await executeTool('tool_search', { tool: 'lsp_symbols' }, 'search-details');
+    const detailPayload = JSON.parse(String(details.output)) as {
+      tools: Array<Record<string, unknown>>;
+    };
+    expect(detailPayload.tools).toHaveLength(1);
+    expect(detailPayload.tools[0]).toHaveProperty('parameters');
+
+    const hiddenTool = await executeTool('tool_search', { tool: 'bash' }, 'search-hidden');
+    expect(String(hiddenTool.output)).toContain('not available in this session');
+  });
+
   it('内层工具的参数校验失败按内层工具名记账', async () => {
     // 修复前审计写成「呈报名 tool_invoke + 内层参数 {}」，排障面板因此显示
     // 「工具 tool_invoke / 输入 {} / 输出 工具 "look_at" 参数校验失败」。

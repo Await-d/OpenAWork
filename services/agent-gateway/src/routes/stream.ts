@@ -46,8 +46,10 @@ import {
   type ComposerQueueSteeringMessage,
 } from '../session/composer-queue-steering.js';
 import {
+  buildCodeIntelToolGuidance,
   detectThinkingLanguageHintFromText,
   ORCHESTRATOR_AGENT_IDS,
+  type SyntheticRequestContext,
 } from './stream-system-prompts.js';
 import { calculateTokenUsageCost, resolveSessionPermissionMode } from '@openAwork/agent-core';
 import {
@@ -78,24 +80,8 @@ import type { SandboxExecutionContext } from '../tools/tool-sandbox.js';
 import { cancelDescendantSessionStreams } from '../session/cancel-descendant-streams.js';
 import { buildGatewayToolDefinitions } from '../tools/tool-definitions.js';
 import { filterPluginControlledToolsForUser } from '../plugin/builtin-groups.js';
-import { buildFlatMcpToolDefinitions } from '../mcp/mcp-flat-tool-defs.js';
-import { listMcpToolsForSession } from '../mcp/mcp-runtime.js';
-import { resolveSessionMcpAllowlistForSession } from '../mcp/workspace-mcp-defaults.js';
-import { isFlatMcpToolsDisabled } from '../mcp/mcp-tool-naming.js';
-import { getEffectiveSkillsFromSessionContext } from '../skill/skill-selection-context.js';
 import type { EffectiveSkill } from '../skill/skill-selection.js';
-import { readSessionExtensionRevision } from '../session-extension/session-extension-store.js';
-import {
-  applyPinnedSnapshot,
-  buildPinnedSkillsPromptSection,
-  shouldRecapturePinnedSnapshot,
-  snapshotFromEffective,
-  type PinnedSkillsSnapshot,
-} from '../skill/pinned-skills-prompt.js';
-import {
-  buildDynamicGatewayToolDefinitions,
-  loadDynamicToolsForWorkspace,
-} from '../tools/dynamic-tool-loader.js';
+import { loadDynamicToolsForWorkspace } from '../tools/dynamic-tool-loader.js';
 import { buildStreamUsageChunk } from './stream-usage-event.js';
 import { isEnabledToolName, normalizeToolNameForEnablement } from './tool-name-compat.js';
 import {
@@ -114,6 +100,7 @@ import {
   assembleStreamPromptContext,
   type AssembledStreamPromptContext,
 } from './stream-prompt-assembly.js';
+import { assembleStreamToolSurface, resolveRoundSkillContext } from './stream-round-context.js';
 import { parseSessionProviderSelection, parseStoredJson } from './stream-auth.js';
 import type { SessionStreamContext } from './stream-auth.js';
 export { loadSessionContext, loadSessionUser } from './stream-auth.js';
@@ -125,20 +112,18 @@ import { validateWorkspacePath } from '../workspace/workspace-paths.js';
 import { resolveUnboundSessionWorkspaceFallback } from '../workspace/workspace-safety.js';
 import { resolveSessionWorkspacePath } from '../session/session-workspace-resolution.js';
 import { resolveFrozenWorkspaceContext } from '../session/workspace-context-snapshot.js';
-import {
-  filterEnabledGatewayToolsForDialogueMode,
-  filterEnabledGatewayToolsForSession,
-} from '../session/session-tool-visibility.js';
+import { resolveFrozenTeamInstructionStack } from '../session/team-instruction-snapshot.js';
 import {
   resolveSessionRuntimePolicy,
-  isChannelManagedSessionMetadata,
   isSourceManagedSessionMetadata,
 } from '../session/session-runtime-policy.js';
 import { resolveCanonicalName } from '../claude-code/claude-code-tool-surface.js';
 import {
   clearInFlightStreamRequest,
+  clearRuntimeExecutionHandle,
   getAnyInFlightStreamRequestForSession,
   readPendingCancelReason,
+  registerRuntimeExecutionHandle,
   reserveInFlightStreamRequest,
 } from './stream-cancellation.js';
 import { listSessionTodos } from '../tools/todo-tools.js';
@@ -173,13 +158,6 @@ import {
 import { waitForSessionRecoveryRetry } from '../session/session-retry-policy.js';
 import { detectDelegateTaskError, buildRetryGuidance } from '../task/delegate-task-retry.js';
 import {
-  buildFoldedToolSurface,
-  isToolFoldingEnabled,
-  TOOL_INVOKE_TOOL_NAME,
-  TOOL_SEARCH_TOOL_NAME,
-} from '../tools/tool-folding.js';
-import { writeToolInvokeAllowlist } from '../session/tool-invoke-allowlist.js';
-import {
   persistSessionRouteSelection,
   resolveEffectiveThinkingSelection,
   withUserDefaultThinkingFallback,
@@ -209,6 +187,7 @@ import {
   NOTEPAD_DIRECTIVE,
 } from '../session/sisyphus-junior-notepad.js';
 import { runModelRound, MAX_CONTINUATION_ROUNDS } from './stream-model-round.js';
+import { resolveRoundThinkingEnabled } from './thinking-request-config.js';
 import { resolveStreamFailureMessages } from './stream-failure-messages.js';
 
 // 错误消息映射表以 `stream-error-handler.ts` 为唯一真相源：此前此处另存一份逐字相同的副本，
@@ -248,7 +227,6 @@ import {
 import { buildTeamInstructionStack } from '../team/team-instruction-stack.js';
 import {
   appendTeamDynamicInstructionBlocks,
-  applyTeamLayerToolGate,
   resolveTeamSessionRoleLayer,
 } from '../handoff/capability/apply-team-layer-tools.js';
 import {
@@ -839,6 +817,20 @@ export function applyComposerQueueSteeringInsertion(input: {
   sessionId: string;
   userId: string;
   writeChunk: (chunk: RunEvent) => void;
+  /**
+   * 本回合已解析的合成上下文（`<system-reminder>` 段），与回合开始时的用户消息**同源**。
+   *
+   * 缺了它，插入的这条消息在写库时没有 envelope，而
+   * `injectSyntheticRequestContextUnified` 会在后续轮次把 envelope 补在**内存**里；
+   * 下一轮用户再发言时它不再是最后一条 user 消息，内存里那段前缀又消失——
+   * 该消息之后的 prompt-cache 前缀随之反复失效。
+   */
+  syntheticContext: Pick<
+    SyntheticRequestContext,
+    'injectedPrompt' | 'memoryBlock' | 'companionPrompt'
+  >;
+  /** 本轮是否启用思考：决定是否给插入的消息写语言提示（与首条消息同一判据）。 */
+  thinkingEnabled: boolean;
 }): void {
   let message: ComposerQueueSteeringMessage | null;
   try {
@@ -870,6 +862,12 @@ export function applyComposerQueueSteeringInsertion(input: {
       route: input.route,
       sessionId: input.sessionId,
       userId: input.userId,
+      syntheticContext: {
+        ...input.syntheticContext,
+        thinkingLanguageHint: input.thinkingEnabled
+          ? detectThinkingLanguageHintFromText(consumed.text)
+          : null,
+      },
     });
   } catch (error) {
     restoreConsumedSteeringMessage(consumed, {
@@ -1780,6 +1778,13 @@ export async function handleStreamRequest(input: {
       execution: reservation.execution,
       sessionId: input.sessionId,
     });
+    // 线程级句柄与运行线程同生命周期：漏了这一步会让 stop-active 的第二级判据
+    // 指向一条早已结束的运行（把「新起的一轮」误 abort）。
+    clearRuntimeExecutionHandle({
+      clientRequestId: requestData.clientRequestId,
+      sessionId: input.sessionId,
+      userId: input.user.sub,
+    });
     // 先释放单飞锁再交还并发槽位：drain 唤醒的下一个请求要靠这张注册表判断
     // 「会话是不是仍在跑」（`scheduleComposerQueueAutoRun` 同理），顺序颠倒会让
     // 它看到自己。release 幂等，多条退出路径重复调用无副作用。
@@ -2107,7 +2112,6 @@ export async function handleStreamRequest(input: {
     dynamicToolDefsPromise,
     dynamicAgentPrompt,
     injectedPrompt,
-    lspGuidance,
     startWorkContext,
     webSearchEnabled,
     workspaceRootForStartWork,
@@ -2412,10 +2416,15 @@ export async function handleStreamRequest(input: {
       // low-cache-hit root cause). Snapshotting at persist time freezes
       // the hint onto the user message that triggered it, so subsequent
       // rounds reload byte-identical content from the DB.
-      const thinkingLanguageHint =
-        requestData.thinkingEnabled === true
-          ? detectThinkingLanguageHintFromText(requestData.message)
-          : null;
+      //
+      // 判据必须与 `runModelRound` 渲染时**同源**：那边认 `requestData.thinking`
+      //（新参数）与 `thinkingEnabled` / `reasoningEffort`（旧参数）两条路径。这里只
+      // 认旧布尔就会出现「渲染时注入提示、写库时没写」的错配——下一轮该提示在历史里
+      // 消失，prompt-cache 前缀从那条消息起整段失效。
+      const turnThinkingEnabled = resolveRoundThinkingEnabled(requestData);
+      const thinkingLanguageHint = turnThinkingEnabled
+        ? detectThinkingLanguageHintFromText(requestData.message)
+        : null;
 
       // 用户长期记忆块：在写用户消息时就一并快照（与 thinking hint 同理）。
       // 挂到用户消息而非 system 尾段——记忆会被自动提取/管理工具更新，挂在
@@ -2424,6 +2433,21 @@ export async function handleStreamRequest(input: {
         input.user.sub,
         input.sessionContext.metadataJson,
       );
+
+      /**
+       * 本回合写入用户消息的合成上下文（`<system-reminder>` 段）。
+       *
+       * 抽成变量是因为它有**两个**落库点：回合开始时的用户消息，以及待发队列
+       * 「立刻发送」在工具边界插入的那条消息。两处必须写同一份内容——否则插入的
+       * 消息在写库时不带 envelope，而 `injectSyntheticRequestContextUnified` 会在
+       * 后续轮次把 envelope 内存里补到它身上，等下一轮用户再发言时又消失，
+       * 该消息之后的缓存前缀随之反复失效。
+       */
+      const turnSyntheticContext = {
+        injectedPrompt,
+        memoryBlock,
+        companionPrompt,
+      };
 
       // 唤醒请求不落用户轮：输入（合成通知）已在历史中，且对模型表现为 user 轮。
       if (!input.continueFromHistory) {
@@ -2445,9 +2469,7 @@ export async function handleStreamRequest(input: {
           // root cause of the websearch low-cache-hit bug, mirrors
           // opencode's `insertReminders` → `sessions.updatePart()` flow).
           syntheticContext: {
-            injectedPrompt,
-            memoryBlock,
-            companionPrompt,
+            ...turnSyntheticContext,
             thinkingLanguageHint,
           },
         });
@@ -2502,54 +2524,18 @@ export async function handleStreamRequest(input: {
       // Dynamic tool loading: scan workspace {tool,tools}/*.{js,ts} for custom tools
       const dynamicToolDefs = await dynamicToolDefsPromise;
 
-      const effectiveSkills = getEffectiveSkillsFromSessionContext({
+      // 技能上下文（effective skills + pinned 投影）与工具面组装收口在
+      // `stream-round-context.ts`：`stream-runtime.ts`（审批续跑 / 后台派遣）走同一份。
+      // 两条入口各写一遍就会漂移，而漂移的代价是同一个会话在相邻两次请求里拿到不同的
+      // `tools` / stable system 字节 —— 上游 prompt-cache 前缀整段失效（现场：点一次
+      // 「批准」之后 fresh input 暴涨），且没有任何测试会失败。
+      const { effectiveSkills, pinnedSkillsPrompt } = resolveRoundSkillContext({
         userId: input.user.sub,
         sessionId: input.sessionId,
         metadataJson: input.sessionContext.metadataJson,
+        sessionMeta,
+        includePinnedSkillsPrompt: runtimePolicy.includePinnedSkillsPrompt,
       });
-
-      // ── Pinned skills snapshot (PR3) ──
-      // Capture the pinned skill ids on the first turn we ever render. Once
-      // captured, the snapshot lives on `sessions.metadata.pinnedSkillsSnapshot`
-      // and is reused for every subsequent turn — UI changes to pinned only
-      // take effect for newly-created sessions, matching the toast contract.
-      //
-      // Persistence is unconditional (even an empty skillIds list is saved)
-      // so that mid-session pinning by the user does NOT leak into this
-      // session: `applyPinnedSnapshot` reads an empty snapshot as "session
-      // started without pinned, suppress any newly pinned entries".
-      let pinnedSkillsPrompt: string | null = null;
-      if (runtimePolicy.includePinnedSkillsPrompt) {
-        let pinnedSnapshot: PinnedSkillsSnapshot | null =
-          (sessionMeta['pinnedSkillsSnapshot'] as PinnedSkillsSnapshot | undefined) ?? null;
-        const extensionRevision = readSessionExtensionRevision(input.sessionId);
-        if (shouldRecapturePinnedSnapshot(pinnedSnapshot, extensionRevision)) {
-          const captured = snapshotFromEffective(effectiveSkills);
-          captured.extensionRevision = extensionRevision;
-          pinnedSnapshot = captured;
-          // Persist back to sessions.metadata_json so subsequent turns and
-          // any replay path reads the same list. Re-read the row first to
-          // avoid clobbering metadata mutations made between read and write.
-          const sessionRowForSnapshot = sqliteGet<{ metadata_json: string }>(
-            'SELECT metadata_json FROM sessions WHERE id = ? AND user_id = ?',
-            [input.sessionId, input.user.sub],
-          );
-          const currentMetadata = sessionRowForSnapshot
-            ? parseSessionMetadataJson(sessionRowForSnapshot.metadata_json)
-            : {};
-          currentMetadata['pinnedSkillsSnapshot'] = captured;
-          sqliteRun('UPDATE sessions SET metadata_json = ? WHERE id = ? AND user_id = ?', [
-            JSON.stringify(currentMetadata),
-            input.sessionId,
-            input.user.sub,
-          ]);
-        }
-
-        const pinnedSection = buildPinnedSkillsPromptSection(
-          applyPinnedSnapshot(effectiveSkills, pinnedSnapshot),
-        );
-        pinnedSkillsPrompt = pinnedSection.section;
-      }
 
       const baseTools = filterPluginControlledToolsForUser(
         getEnabledTools(webSearchEnabled, {
@@ -2568,135 +2554,35 @@ export async function handleStreamRequest(input: {
         toolCount: baseTools.length,
       });
 
-      // Flatten MCP tools into the LLM tool dictionary (PR-C).
-      // Mirrors opencode's `mcp.tools()` injection
-      // (`@/temp/opencode/packages/opencode/src/session/prompt.ts:458-525`):
-      // each MCP tool becomes its own top-level function under the
-      // `mcp__<server>__<tool>` namespace, eliminating the legacy
-      // `mcp_list_tools` → `mcp_call` two-step. We `await` the catalog
-      // warmup so this turn sees a stable surface; the connection
-      // pool keeps subsequent turns hot. Failures degrade gracefully
-      // — MCP outages must NOT block the assistant turn.
-      let flatMcpDefs: ReturnType<typeof buildFlatMcpToolDefinitions>['definitions'] = [];
-      const flatModeOn = !isFlatMcpToolsDisabled();
-      const flatMcpToolDefinitionsEnabled =
-        flatModeOn && runtimePolicy.includeFlatMcpToolDefinitions;
-      if (flatMcpToolDefinitionsEnabled) {
-        try {
-          // team 五层的最小授权：成员没有显式绑定 MCP（requestedMcpServers 为空）时，
-          // **不应**继承用户账号下的全部 MCP（那是 chat 个人会话的语义）。team 子会话只
-          // 能用「被明确派发/配置」的 MCP。这里对 team 层强制传一个 defined 白名单
-          // （即使为空），让 listMcpToolsForSession 走过滤分支——空白名单下只保留内置 MCP
-          // （websearch/grep_app 等，product 决策始终可用），不暴露用户私有 MCP。
-          // 非 team 会话（chat / roleLayer=null）保持原行为：无绑定 = 全部可用。
-          const isTeamSession =
-            input.sessionContext.roleLayer !== null &&
-            input.sessionContext.roleLayer !== undefined &&
-            ['reception', 'pm1', 'pm2', 'executor', 'reviewer'].includes(
-              input.sessionContext.roleLayer,
-            );
-          // 模板初始 MCP 绑定：会话 metadata 里的 requestedMcpServers 优先；
-          // 会话未显式声明时回落到「本工作区默认白名单」。工作区级只是白名单，
-          // 不改变 server 归属 / 凭据 / 连接池键（见 workspace-mcp-defaults.ts）。
-          const allowedServerIds = resolveSessionMcpAllowlistForSession({
-            explicit: sessionMeta['requestedMcpServers'],
-            isTeamSession,
-            userId: input.user.sub,
-            resolveWorkspaceRoot: () =>
-              resolveSessionWorkspacePath({
-                metadataJson: input.sessionContext.metadataJson,
-                sessionId: input.sessionId,
-                userId: input.user.sub,
-              }),
-          });
-          const mcpFilter = allowedServerIds === undefined ? undefined : { allowedServerIds };
-          const catalogs = await listMcpToolsForSession(input.sessionId, mcpFilter);
-          const built = buildFlatMcpToolDefinitions(catalogs);
-          flatMcpDefs = built.definitions;
-        } catch (err) {
-          logGatewayWarn(
-            `[stream] Failed to build flat MCP tool defs: ${err instanceof Error ? err.message : String(err)}`,
-          );
-        }
-      }
-
-      // PR-C.4 — compatibility window:
-      //   - When flat mode is ON: hide the legacy `mcp_list_tools` /
-      //     `mcp_call` wrapper tools from the LLM so the model sees a
-      //     single canonical entry point per MCP capability (no
-      //     duplicates, smaller prompt, stable cache prefix). The
-      //     sandbox keeps both execution paths registered so resumed
-      //     sessions whose history contains old `mcp_call` invocations
-      //     still replay cleanly.
-      //   - When flat mode is OFF: leave the wrappers in place — sites
-      //     that opted out via `OPENAWORK_DISABLE_MCP_FLAT_TOOLS=1`
-      //     continue with the pre-PR-C contract.
-      const baseToolsForTurn = flatMcpToolDefinitionsEnabled
-        ? baseTools.filter(
-            (tool) => tool.function.name !== 'mcp_list_tools' && tool.function.name !== 'mcp_call',
-          )
-        : baseTools;
-
-      const allTools = [
-        ...baseToolsForTurn,
-        ...flatMcpDefs,
-        ...(dynamicToolDefs.length > 0 ? buildDynamicGatewayToolDefinitions(dynamicToolDefs) : []),
-      ];
-      const filteredTools = filterEnabledGatewayToolsForDialogueMode(
-        filterEnabledGatewayToolsForSession(allTools, input.sessionContext.metadataJson),
-        // 与提示词同源：本轮对话模式以请求为准（元数据兜底），工具面必须跟它收敛。
-        // 典型场景：澄清共识确认后会话元数据已切到 coding，而客户端仍带着 clarify
-        // 发请求——此时若只按元数据过滤，就会出现"澄清提示词 + 写工具"的错配。
-        interactionModes.dialogueMode,
-      );
-
       // ─── L1.2.3 toolset-gate + 内置指令注入（与 stream-runtime 共享同一实现）──────
-      // team 五层：① 用 toolset 白名单过滤通用工具 ② 注入该层专属内置指令
-      //   （route_to_orchestrate / submit_artifact / ...）③ MCP 扁平工具直通
-      //   ④ fail-closed 退回只读。逻辑收敛到 applyTeamLayerToolGate 单一来源，避免
-      //   交互（本文件）与后台执行（stream-runtime）两条入口行为漂移。
+      // 组装顺序（flat MCP 展开 → 会话 / 模式过滤 → 内置 MCP 开关 → 团队层门控
+      // → deferLoading → 折叠 → allowlist）全部收敛在 `assembleStreamToolSurface`，
+      // 交互入口与后台执行入口只负责提供会话事实。
       const sessionRoleLayer = resolveTeamSessionRoleLayer(input.sessionContext.roleLayer);
-      const layerFilteredTools = await applyTeamLayerToolGate({
-        roleLayer: sessionRoleLayer,
-        metadataJson: input.sessionContext.metadataJson,
-        filteredTools,
-      });
-
-      const shouldDeferToolLoading =
-        route.deferToolLoading === true || sessionMeta['deferToolLoading'] === true;
-      const baseToolsForRound = shouldDeferToolLoading
-        ? layerFilteredTools.map((tool) => ({
-            ...tool,
-            function: { ...tool.function, deferLoading: true },
-          }))
-        : layerFilteredTools;
-
-      // ─── 工具折叠（对齐参考库 Code Mode 目录的模型可见面预算）────────────
-      // 普通 chat 会话启用；team / 渠道会话沿用完整工具面（这两类有各自显式
-      // 的工具清单与层级门控，折叠需要额外登记且收益有限）。
-      const foldedSurface =
-        isToolFoldingEnabled() &&
-        sessionRoleLayer === null &&
-        !isChannelManagedSessionMetadata(sessionMeta)
-          ? buildFoldedToolSurface(baseToolsForRound)
-          : undefined;
-      // 非折叠会话（team / 渠道 / 开关关闭）剥离折叠元工具，保持旧交互面；
-      // 折叠会话只保留直连工具（目录承载其余工具）。
-      const enabledTools = foldedSurface
-        ? foldedSurface.directTools
-        : baseToolsForRound.filter(
-            (tool) =>
-              tool.function.name !== TOOL_INVOKE_TOOL_NAME &&
-              tool.function.name !== TOOL_SEARCH_TOOL_NAME,
-          );
-      // 无论是否折叠都刷新 allowlist：名单始终等于「本轮实际可见工具名」，
-      // 防止会话在 chat ↔ team / channel 之间切换后残留过宽名单被 tool_invoke 越权。
-      const visibleToolNames = foldedSurface
-        ? foldedSurface.visibleNames
-        : enabledTools.map((tool) => tool.function.name);
-      writeToolInvokeAllowlist(input.sessionId, input.user.sub, visibleToolNames);
-      const toolCatalogPrompt = foldedSurface?.catalogPrompt ?? '';
+      const { enabledTools, visibleToolNames, flatMcpToolsEnabled, toolCatalogPrompt } =
+        await assembleStreamToolSurface({
+          userId: input.user.sub,
+          sessionId: input.sessionId,
+          metadataJson: input.sessionContext.metadataJson,
+          sessionMeta,
+          roleLayer: sessionRoleLayer,
+          runtimePolicy,
+          // 与提示词同源：本轮对话模式以请求为准（元数据兜底），工具面必须跟它收敛。
+          // 典型场景：澄清共识确认后会话元数据已切到 coding，而客户端仍带着 clarify
+          // 发请求——此时若只按元数据过滤，就会出现"澄清提示词 + 写工具"的错配。
+          dialogueMode: interactionModes.dialogueMode,
+          baseTools,
+          dynamicToolDefs,
+          deferToolLoading:
+            route.deferToolLoading === true || sessionMeta['deferToolLoading'] === true,
+        });
       const enabledToolNames = new Set(visibleToolNames);
+      const lspGuidance =
+        runtimePolicy.includeLspGuidance && interactionModes.dialogueMode !== undefined
+          ? buildCodeIntelToolGuidance(enabledToolNames, {
+              clarify: interactionModes.dialogueMode === 'clarify',
+            })
+          : null;
       const turnFileDiffs = new Map<string, FileDiffContent>();
 
       // 260515-team-phase-a · T-06：构建 7 层团队指令栈
@@ -2710,20 +2596,28 @@ export async function handleStreamRequest(input: {
         userId: input.user.sub,
       });
       const stepTeamStack = wl.start('stream.team-instruction-stack');
-      const teamInstructionStackResult = await buildTeamInstructionStack({
+      // 会话级冻结（对齐 `workspaceCtx` 的基线语义）：这一段进 **stable** system 前缀，
+      // 而它读的 `.agentdocs/*` / `user_memory_md` / workspace knowledge 在会话内
+      // 会被自己和用户改动。不冻结就等于「每写一次记忆，整段 prompt-cache 前缀失效」。
+      // ForceApply 的 cache-breaker tag 推进时快照会失效——那正是它存在的目的。
+      const teamInstructionStackResult = await resolveFrozenTeamInstructionStack({
+        sessionId: input.sessionId,
         userId: input.user.sub,
-        workspaceRoot: workingDirectoryForStack,
+        workspacePath: workingDirectoryForStack,
         teamWorkspaceId: teamWorkspaceIdForStack,
         roleLayer: sessionRoleLayer,
+        build: () =>
+          buildTeamInstructionStack({
+            userId: input.user.sub,
+            workspaceRoot: workingDirectoryForStack,
+            teamWorkspaceId: teamWorkspaceIdForStack,
+            roleLayer: sessionRoleLayer,
+          }).then((result) => result.stableBlock),
       });
       wl.succeed(stepTeamStack, undefined, {
-        // 非 team 会话也在跑这一段（无 roleLayer gate），故记录层命中情况以便判断
-        // 「为了团队栈付出了多少首 token 前的时间」。
-        layers:
-          Object.entries(teamInstructionStackResult.layers)
-            .filter(([, present]) => present)
-            .map(([name]) => name)
-            .join('|') || 'none',
+        // 非 team 会话也在跑这一段（无 roleLayer gate），故记录是否命中快照，
+        // 以便判断「为了团队栈付出了多少首 token 前的时间」。
+        cached: teamInstructionStackResult.cached,
       });
       let teamInstructionStack = teamInstructionStackResult.stableBlock;
       // 动态注入「团队编制清单」+「当前可用工具清单」（与 stream-runtime 共享同一实现，
@@ -2853,13 +2747,18 @@ export async function handleStreamRequest(input: {
           startWorkContext,
           commandContext: commandContext?.instruction ?? null,
           pinnedSkillsPrompt,
-          flatMcpToolsEnabled: flatMcpToolDefinitionsEnabled,
+          flatMcpToolsEnabled,
           teamInstructionStack,
           toolCatalogPrompt,
           teamResumePrompt,
           teamStatusPrompt,
           syntheticContinuationPrompt,
           memoryBlock,
+          // 唤醒轮（`continueFromHistory`）不落新用户消息，最后一条 user 消息属于
+          // **上一轮**。此时把合成上下文就地注入等于改写历史字节——那条消息之后的
+          // prompt-cache 前缀失效，且下一轮用户再发言时注入的前缀又消失。改为在会话
+          // 末尾追加一条独立的合成消息，只动尾部（尾部本来就是缓存断点）。
+          appendSyntheticContextAsMessage: input.continueFromHistory === true,
           agentId: route.effectiveAgentId ?? requestData.agentId,
           ...(round === 1 || previousRoundUsedTools
             ? {
@@ -3219,6 +3118,11 @@ export async function handleStreamRequest(input: {
             runId,
             sessionId: input.sessionId,
             userId: input.user.sub,
+            // 与首条用户消息同源：插入的消息必须带同一份 `<system-reminder>` 段与
+            // 语言提示，否则它会在后续轮次被内存补前缀、下一轮又消失，
+            // 该消息之后的 prompt-cache 前缀反复失效。
+            syntheticContext: turnSyntheticContext,
+            thinkingEnabled: turnThinkingEnabled,
             /**
              * 正文 / 思考增量的轮次号由 `runModelRound` 统一注入（见其
              * `buildClientChunk`）。**不要**在这里再包一层。
@@ -3469,6 +3373,17 @@ export async function handleStreamRequest(input: {
     throw err;
   });
 
+  // 线程级执行句柄：stop-active 在内存表 miss 时的第二级判据。
+  // 必须在这里登记（而不是更早）——execution 到这一步才存在；早退分支
+  // （finishReservation / failReservation）不会走到这里，因此不会登记到
+  // 一条已经结束的运行。
+  registerRuntimeExecutionHandle({
+    abortController,
+    clientRequestId: requestData.clientRequestId,
+    execution,
+    sessionId: input.sessionId,
+    userId: input.user.sub,
+  });
   void execution.then(reservation.resolve, reservation.reject);
   // 回合终态：`Stop` hook 需要它——用户在 hook 里要能区分「跑完了 / 被停了 / 出错了」，
   // 只给一个「回合结束」等于把三种完全不同的处置方式混成一种。

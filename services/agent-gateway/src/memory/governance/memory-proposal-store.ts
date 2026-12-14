@@ -176,6 +176,35 @@ function payloadContents(payload: MemoryProposalPayload): { key: string; value: 
 }
 
 /**
+ * 内容指纹：type + 规范化正文。
+ *
+ * **刻意不含 key**：自动抽取的 key 后缀由「本 pattern 内第几个匹配」决定，会随上下文漂移
+ * （`user_instruction` ↔ `user_instruction_1`），把 key 算进去等于让去重随机失效。
+ * **也不含 workspaceRoot**：那是「写到哪个工作区」，不是「要问用户什么」。
+ */
+function memoryProposalContentFingerprint(payload: MemoryProposalPayload): string {
+  const { value } = payloadContents(payload);
+  return `${payload.type ?? 'fact'}:${normalizeMemoryKey(value)}`;
+}
+
+/** 同作用域内是否已有同 type + 同正文的 active 记忆（已生效的不再重复问）。 */
+function hasActiveMemoryWithContent(
+  userId: string,
+  scope: MemoryScope,
+  payload: MemoryProposalPayload,
+): boolean {
+  const { value } = payloadContents(payload);
+  const normalizedValue = normalizeMemoryKey(value);
+  if (normalizedValue.length === 0) {
+    return false;
+  }
+  const type = payload.type ?? 'fact';
+  return listActiveMemoriesForScope(userId, scope).some(
+    (entry) => entry.type === type && normalizeMemoryKey(entry.value) === normalizedValue,
+  );
+}
+
+/**
  * 载荷是否满足该动作的最低结构要求。
  *
  * `create` / `update` / `merge` / `rule` 需要可写入的正文；`archive` / `restore` 只改
@@ -275,8 +304,46 @@ export function createMemoryProposal(input: CreateMemoryProposalInput): CreateMe
     return { outcome: 'suppressed', detail: '同内容已被用户拒绝或保留原状' };
   }
 
+  const contentFingerprint = memoryProposalContentFingerprint(payload);
+
+  // 同作用域已有同内容待确认 → 不再重复问（**只对 `create`**）。
+  //
+  // 这条读后判重不靠 `dedupe_key`：去重键的算法已改（不再含 key 后缀与 `workspaceRoot`），
+  // 升级前落库的 pending 行用的还是旧键——只靠唯一索引会让升级后对存量待确认内容再问
+  // 一遍。按内容指纹回扫同作用域的 pending 行（走 `idx_memory_proposals_scope`，单作用域
+  // 通常个位数），新旧键一律命中。
+  //
+  // 只查 `create`：`update` / `merge` 的语义是「把这份正文写到某个目标条目」，同正文在不同
+  // target 上是两件事（目标不同、expectedRevision 不同），必须由 `dedupe_key` 里的
+  // action + targetMemoryId 区分，不能按内容合并。
+  // 只查 `pending`，刻意不看 `deferred`：候选池与待确认面向不同处置路径，用户主动抽取时
+  // 新建一条待确认是被允许的（见下方 `deferred` 分支注释）。
+  if (!userInitiated && input.action === 'create') {
+    const existing = findPendingProposalByContentInScope(
+      input.userId,
+      input.scope,
+      contentFingerprint,
+    );
+    if (existing) {
+      return { outcome: 'duplicate', proposal: existing, detail: '已有同内容待确认提议' };
+    }
+  }
+
+  // 已生效的内容不再重复询问：同作用域里已有 active 且同 type + 正文的记忆时，自动抽取
+  // 再抽到同一句就是纯噪声（历史库里 100+ 条被拒提议主要来自这里）。
+  if (
+    !userInitiated &&
+    input.action === 'create' &&
+    hasActiveMemoryWithContent(input.userId, input.scope, payload)
+  ) {
+    return { outcome: 'duplicate', detail: '同内容已在正式记忆中生效' };
+  }
+
   const payloadJson = JSON.stringify(payload);
   const payloadDigest = computeMemoryProposalDigest(payload);
+  // 去重键只看「这条提议要问用户什么」：内容指纹不含 key 后缀漂移、不含 workspaceRoot。
+  // 作用域仍留在键里——不同作用域的记忆本来就是各自独立的（同正文可以同时存在于个人与
+  // 项目作用域），跨作用域合并属于另一回事。
   const dedupeKey = createHash('sha256')
     .update(
       JSON.stringify([
@@ -285,7 +352,7 @@ export function createMemoryProposal(input: CreateMemoryProposalInput): CreateMe
         input.action,
         input.targetMemoryId ?? null,
         frozenRevision,
-        payloadDigest,
+        contentFingerprint,
       ]),
     )
     .digest('hex');
@@ -376,6 +443,30 @@ function findPendingProposalByDedupeKey(
   );
   return row ? rowToProposal(row) : undefined;
 }
+
+/** 同作用域内按内容指纹找待确认提议（兼容升级前用旧去重键写入的行）。 */
+function findPendingProposalByContentInScope(
+  userId: string,
+  scope: MemoryScope,
+  contentFingerprint: string,
+): MemoryProposal | undefined {
+  const rows = sqliteAll<MemoryProposalRow>(
+    `SELECT * FROM memory_proposals
+     WHERE user_id = ? AND scope_type = ? AND scope_id = ? AND status = 'pending'
+     ORDER BY created_at DESC
+     LIMIT ?`,
+    [userId, scope.type, scope.id, OPEN_PROPOSAL_SCAN_LIMIT],
+  );
+  for (const row of rows) {
+    const proposal = rowToProposal(row);
+    if (memoryProposalContentFingerprint(proposal.payload) === contentFingerprint) {
+      return proposal;
+    }
+  }
+  return undefined;
+}
+
+const OPEN_PROPOSAL_SCAN_LIMIT = 500;
 
 /**
  * 找「仍未处置」的同内容提议（`pending` 或 `deferred`）。

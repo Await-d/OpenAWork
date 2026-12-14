@@ -356,6 +356,87 @@ export function setComposerQueueItemDeliveryMode(input: {
   return { ...existing, deliveryMode: input.deliveryMode };
 }
 
+/** 重排结果：`updated` 带回权威顺序；`stale` 表示客户端拿的是一份过期的队列快照。 */
+export type ComposerQueueReorderResult =
+  { items: ComposerQueueItem[]; status: 'updated' } | { status: 'stale' };
+
+/** 两个 id 序列是否「完全同集」——长度、去重后集合都必须一致。 */
+function isSameIdSet(currentIds: readonly string[], requestedIds: readonly string[]): boolean {
+  if (currentIds.length !== requestedIds.length) {
+    return false;
+  }
+  const requestedSet = new Set(requestedIds);
+  // 含重复 id 的请求必然是脏数据（长度相同但集合更小），不能按它重排。
+  if (requestedSet.size !== requestedIds.length) {
+    return false;
+  }
+  return currentIds.every((id) => requestedSet.has(id));
+}
+
+/** 待发队列重排的 id 数量上限。 */
+export const COMPOSER_QUEUE_REORDER_MAX_ITEMS = 200;
+
+/**
+ * 重排队列：按给定 id 顺序重写每行的 `enqueued_at`。
+ *
+ * **为什么复用 `enqueued_at` 而不是新增 `sort_order` 列**：排序键
+ * （`ORDER BY enqueued_at ASC, rowid ASC`）被四条路径共用——列表读取、steering 顺序、
+ * 空闲兜底扫描的「等最久」排序、以及「起轮失败时按原 `enqueuedAt` 幂等回填以保持原位」。
+ * 新增一列要求这四条路径全部改口径，且回填路径必须额外携带该列值；漏一处就是顺序
+ * 静默错乱（正是最难排查的一类缺陷）。把顺序编码进既有的时间列，上述路径**零改动**
+ * 即自动跟随。
+ *
+ * 四条不变量：
+ * - **`base = MIN(enqueued_at)`**：编号从本会话最早时间起算，因此该会话在空闲扫描里的
+ *   「等最久」优先级不变（MIN 不减，甚至更小）；
+ * - **步进 1 且整队同批重写** ⇒ 新值在一个会话内互不重复，`rowid` 兜底排序不再介入；
+ * - **`base + n - 1` 必须严格小于 `now`**：否则重排之后紧接着入队的新条目（`Date.now()`
+ *   落在这些编号中间）会排到队首之前。时间戳异常（未来时间、同毫秒批量入队）时把 base
+ *   收回到 `now - n`；
+ * - **`itemIds` 必须与当前队列完全同集**：客户端发来的是它水合时的快照，两端并发入队 /
+ *   消费会让快照过期。此时返回 `stale` 让调用方重读，而不是按一份残缺名单重排——那会把
+ *   没列进去的条目甩到队尾，且没有任何一方知道顺序已经错了。
+ *
+ * 单条 / 空队列视为成功且不写入：顺序无从调整，重复调用保持幂等。
+ */
+export function reorderComposerQueueItems(input: {
+  itemIds: readonly string[];
+  now: number;
+  sessionId: string;
+  userId: string;
+}): ComposerQueueReorderResult {
+  const scope = { sessionId: input.sessionId, userId: input.userId };
+  const current = listComposerQueueItems(scope);
+  const currentIds = current.map((item) => item.id);
+  if (!isSameIdSet(currentIds, input.itemIds)) {
+    return { status: 'stale' };
+  }
+  if (currentIds.length <= 1) {
+    return { items: current, status: 'updated' };
+  }
+
+  const minEnqueuedAt = current.reduce(
+    (min, item) => (item.enqueuedAt < min ? item.enqueuedAt : min),
+    current[0]?.enqueuedAt ?? input.now,
+  );
+  // `now - n` 而非 `now - n + 1`：最坏情况最后一个编号落在 `now - 1`，给下一次入队留出
+  // 至少 1ms 的余量（同毫秒入队不会插到重排结果中间）。
+  const base = Math.min(minEnqueuedAt, input.now - currentIds.length);
+
+  sqliteTransaction(() => {
+    input.itemIds.forEach((itemId, index) => {
+      sqliteRun(
+        `UPDATE session_composer_queue
+            SET enqueued_at = ?
+          WHERE id = ? AND session_id = ? AND user_id = ?`,
+        [base + index, itemId, input.sessionId, input.userId],
+      );
+    });
+  });
+
+  return { items: listComposerQueueItems(scope), status: 'updated' };
+}
+
 /**
  * 列出某会话里所有「立刻发送」条目（按入队时间升序）。
  *

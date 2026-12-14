@@ -163,6 +163,17 @@ interface LiveTerminalState {
   trailingTimer: NodeJS.Timeout | null;
   /** Process pid once known, for fallback kill path. */
   pid?: number;
+  /**
+   * 进程内终止钩子：给「进程不在本机」的终端（SSH 远程通道）用。
+   *
+   * `pid` 那条兜底路径的前提是进程属于网关本机 —— 远端进程的 pid 属于另一台
+   * 主机，`process.kill(pid)` 要么 ESRCH，要么**误杀本机同号进程**。因此远端
+   * 终端不写 pid，而是登记一个关闭自身通道的闭包，`killTerminal` 优先调用它。
+   *
+   * 只存在于内存（不落库）：它捕获的是当前进程内的 channel 句柄，跨重启即失效
+   * ——与 `abortController` 同口径。
+   */
+  terminate?: () => void;
   /** Already-finalized terminals are pruned from this map. */
   closed: boolean;
 }
@@ -618,6 +629,25 @@ export function setTerminalPid(terminalId: string, pid: number | undefined): voi
     pid ?? null,
     terminalId,
   ]);
+}
+
+/**
+ * 登记「非本机进程」终端的终止钩子（当前唯一调用方是 SSH 远端后台 bash）。
+ *
+ * 与 `setTerminalPid` 互斥：远端终端**不得**写 pid。两者同时存在时
+ * `killTerminal` 只走钩子，绝不会拿远端 pid 去 `process.kill` 本机。
+ */
+export function setTerminalTerminator(
+  terminalId: string,
+  terminate: (() => void) | undefined,
+): void {
+  const state = liveTerminals.get(terminalId);
+  if (!state) return;
+  if (terminate === undefined) {
+    delete state.terminate;
+    return;
+  }
+  state.terminate = terminate;
 }
 
 /**
@@ -1251,6 +1281,24 @@ export function killTerminal(input: { terminalId: string; userId: string }): Kil
     } catch {
       /* 已经 abort 过，忽略 */
     }
+  }
+  // 非本机进程（SSH 远端通道）：`record.pid` / `state.pid` 指的是**另一台主机**
+  // 上的进程号，走下面的 `process.kill` 只会 ESRCH，或者更糟 —— 撞上本机同号进程
+  // 把它误杀。远端终端一律登记 `terminate` 钩子（关闭自己的 channel），此处优先
+  // 调用它并直接收尾，绝不进入 pid 分支。
+  if (state?.terminate !== undefined) {
+    try {
+      state.terminate();
+    } catch (error) {
+      // 钩子失败（连接已断 / channel 已 destroy）不影响终态收敛：行必须变
+      // `killed`，否则界面永远停在 running。
+      logGatewayWarn(
+        '[session-terminal-registry] remote terminate hook failed:',
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+    markTerminalExited({ terminalId: input.terminalId, status: 'killed' });
+    return { found: true, alreadyClosed: false, killed: true };
   }
   const pid = state?.pid ?? record.pid;
   const signalSent =

@@ -96,10 +96,12 @@ describe('thinking wire protocol mapping', () => {
     expect(prepared.route).toBe('openai-compatible-chat');
     // 官方映射表：UI `high` → `reasoning_effort: 'high'`（`max` 只保留给
     // xhigh / max 两档）。早期实现把 high 抬成 max，会让用户为最高档付费。
-    expect(prepared.body).toMatchObject({
-      thinking: { type: 'enabled' },
-      reasoning_effort: 'high',
-    });
+    //
+    // 只发 `reasoning_effort`，不再硬发 `thinking: { type: 'enabled' }`：
+    // DeepSeek 默认 thinking 就是 enabled，显式开启没有语义增量，反而会让只认
+    // 标准 OpenAI 字段的第三方中转把请求判成非标形态。
+    expect(prepared.body).toMatchObject({ reasoning_effort: 'high' });
+    expect(prepared.body).not.toHaveProperty('thinking');
   });
 
   it('forwards a UI high effort to Gemini Chat Completions', async () => {

@@ -1,5 +1,6 @@
 import type { ToolDefinition } from '@openAwork/agent-core';
 import { z } from 'zod';
+import { fileDiffSchema } from './file-diff-format.js';
 import { SIDE_EFFECT_FREE_TOOL_NAMES } from './side-effect-free-tools.js';
 import { getCanonicalToolName } from './tool-visible-names.js';
 
@@ -117,6 +118,34 @@ export const CODE_RUN_LOG_MAX_ENTRIES = 200;
 
 /** 单条日志的长度上限。 */
 export const CODE_RUN_LOG_LINE_MAX_CHARS = 500;
+
+/**
+ * `run_code` 内子调用产生的文件改动，最多回传多少个文件的 diff。
+ *
+ * 这些 diff 挂在顶层 output 的 `diffs` 上，由 route 层按**与顶层工具完全相同的**
+ * 采集口径（`collectFileDiffsFromToolOutput`）落进 `session_file_diffs`。不做这一步，
+ * PTC 改的文件就只在 git 工作区审查里可见 —— 会话级「本轮修改了 N 个文件」、工具卡
+ * 的 diff 视图、单文件撤回全都看不到；`before_write` 备份白建（`backupBeforeRef` 挂在
+ * 采集不到的内层 `filediff` 上，没有任何 UI 入口能引用它）。
+ *
+ * 封顶理由与 `calls[]` 相同：这是模型可见的 tool_result 载荷。一次 PTC 批量改 200 个
+ * 文件时，全文 diff 会把 output 顶过 200k 的持久化上限，整份 output 被降级成字符串 ——
+ * 前端连 `calls` / `result` 都读不出来（`normalizeToolResultOutputForStorage`）。
+ *
+ * 另注意 `tool_result.fileDiffs` 侧还有一层 20 条上限（`normalizeFileDiffsForStorage`）：
+ * 第 21–30 个文件不会出现在工具卡的 diff 视图里，但 `session_file_diffs` 与
+ * `GET /sessions/:id/file-changes` 是完整的。
+ */
+export const CODE_RUN_FILE_DIFF_MAX_FILES = 30;
+
+/**
+ * 上述 diff 的 `before` / `after` 文本**合计**预算（字符）。
+ *
+ * 单项另有出口口径的裁剪（`SLIM_DIFF_TEXT_MAX_CHARS`，见 handler），这里控总账：
+ * 单个 4000 行的文件单侧就能吃满 3000 字符，只按**文件数**封顶挡不住「几个大文件 =
+ * 几十 KB」。超出预算的文件不挂 diff，计入 `fileDiffsTruncated`。
+ */
+export const CODE_RUN_FILE_DIFF_TEXT_BUDGET_CHARS = 30_000;
 
 /**
  * 不允许在 `run_code` 内部发起的工具（登记**规范名**）。
@@ -403,6 +432,19 @@ const codeRunToolOutputSchema = z.object({
     .optional(),
   /** 其中有多少条是「重放取回、未真正执行」的（>0 时结论可能基于预览）。 */
   degradedCalls: z.number().int().min(0),
+  /**
+   * 本次执行里子调用改过的文件（最多 `CODE_RUN_FILE_DIFF_MAX_FILES` 个）。
+   *
+   * **不是给模型读的**：它存在的唯一理由是让路由层沿用顶层工具那套采集口径
+   * （`collectFileDiffsFromToolOutput`）把改动写进 `session_file_diffs` —— 少了它，
+   * PTC 改的文件在会话里就没有 diff 记录（只有 git 工作区审查能看到）。
+   *
+   * 与 `calls[].preview` 同一条体积约束：`before` / `after` 已按
+   * `SLIM_DIFF_TEXT_MAX_CHARS` 裁剪，总量受 `CODE_RUN_FILE_DIFF_TEXT_BUDGET_CHARS` 约束。
+   */
+  diffs: z.array(fileDiffSchema).optional(),
+  /** 因文件数 / 文本预算封顶而未带 diff 的文件数（0 或缺席 = 全部记录）。 */
+  fileDiffsTruncated: z.number().int().min(0).optional(),
 });
 
 export const codeRunToolDefinition: ToolDefinition<

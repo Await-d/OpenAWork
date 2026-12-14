@@ -92,6 +92,24 @@ export function readLastCompactionLlmSummary(metadataJson: string): string | und
   return typeof summary === 'string' && summary.trim().length > 0 ? summary : undefined;
 }
 
+/**
+ * 最近一次**成功**压缩的落库时间（epoch ms）。
+ *
+ * 由 `mergeCompactionMetadata` 在提交成功时写入，失败路径不写 —— 失败后的等待
+ * 归 `nextAutoCompactionAt` 的退避策略管，两者语义不同、不可混用：
+ *
+ * - `lastCompactionAt`：**成功之后**的冷却锚点，用于压制「压完两轮又压」。
+ * - `nextAutoCompactionAt`：**失败之后**的退避终点，用于避开重复失败。
+ *
+ * 零 LLM 投影路径（`compaction-projection.ts` / `session-memory-compact.ts`）也会写它，
+ * 这是有意的：它们同样释放了窗口空间，同样应当计入冷却。
+ */
+export function readLastCompactionAt(metadataJson: string): number | undefined {
+  const metadata = parseMetadata(metadataJson);
+  const lastAt = metadata['lastCompactionAt'];
+  return typeof lastAt === 'number' && Number.isFinite(lastAt) && lastAt > 0 ? lastAt : undefined;
+}
+
 /** 每个字段最多保留多少条被折叠指针（跨轮累积的有界上限）。 */
 const MAX_DROPPED_REFS_PER_FIELD = 12;
 

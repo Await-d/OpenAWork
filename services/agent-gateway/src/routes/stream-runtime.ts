@@ -2,18 +2,24 @@ import { randomUUID } from 'node:crypto';
 import type { FileDiffContent, RunEvent } from '@openAwork/shared';
 import type { HandleStreamResult } from './stream-types.js';
 import { WorkflowLogger, createRequestContext } from '@openAwork/logger';
-import {
-  filterEnabledGatewayToolsForDialogueMode,
-  filterEnabledGatewayToolsForSession,
-} from '../session/session-tool-visibility.js';
-import {
-  resolveSessionRuntimePolicy,
-  isChannelManagedSessionMetadata,
-} from '../session/session-runtime-policy.js';
+import { resolveSessionRuntimePolicy } from '../session/session-runtime-policy.js';
 import { isTerminatedChildSession } from '../session/child-session-terminal-guard.js';
 import { parseSessionMetadataJson } from '../session/session-workspace-metadata.js';
 import { resolveSessionWorkspacePath } from '../session/session-workspace-resolution.js';
 import { resolveFrozenWorkspaceContext } from '../session/workspace-context-snapshot.js';
+import { resolveFrozenTeamInstructionStack } from '../session/team-instruction-snapshot.js';
+import {
+  assembleStreamToolSurface,
+  resolveRoundSkillContext,
+  resolveRoundThinkingSelection,
+} from './stream-round-context.js';
+import { buildDynamicOrchestratorPrompt } from '../agent/dynamic-agent-prompt-builder.js';
+import { detectActiveCommandContext } from '../tools/command-templates.js';
+import {
+  loadDynamicToolsForWorkspace,
+  type DynamicToolEntry,
+} from '../tools/dynamic-tool-loader.js';
+import { resolveUnboundSessionWorkspaceFallback } from '../workspace/workspace-safety.js';
 import {
   appendSessionMessageV2 as appendSessionMessage,
   listSessionMessagesV2 as listSessionMessages,
@@ -32,24 +38,18 @@ import {
 import { reconcileResumedTaskChildSession } from '../tools/tool-sandbox.js';
 import { buildToolResultContent, buildToolResultRunEvent } from '../tools/tool-result-contract.js';
 import {
-  CLARIFY_LSP_TOOL_GUIDANCE_SYSTEM_PROMPT,
-  LSP_TOOL_GUIDANCE_SYSTEM_PROMPT,
+  buildCodeIntelToolGuidance,
+  ORCHESTRATOR_AGENT_IDS,
   YOLO_MODE_SYSTEM_PROMPT,
 } from './stream-system-prompts.js';
 import { resolveDialogueModePromptForRequest } from '../prompt/resolve-dialogue-mode-prompt.js';
 import { calculateTokenUsageCost, KeywordDetectorImpl } from '@openAwork/agent-core';
 import { buildCapabilityContext } from './capabilities.js';
-import {
-  buildFoldedToolSurface,
-  isToolFoldingEnabled,
-  TOOL_INVOKE_TOOL_NAME,
-  TOOL_SEARCH_TOOL_NAME,
-} from '../tools/tool-folding.js';
-import { writeToolInvokeAllowlist } from '../session/tool-invoke-allowlist.js';
 import { filterPluginControlledToolsForUser } from '../plugin/builtin-groups.js';
 import {
   type ApprovedPermissionResumePayload,
   type BlockedToolCallResumeEntry,
+  type StreamRequest,
   buildRouteOnlyUpstreamSummary,
   buildWorkspaceContext,
   createRunEventMeta,
@@ -78,8 +78,10 @@ import {
 import { publishTeamUsageEvent } from './stream-team-events.js';
 import {
   clearInFlightStreamRequest,
+  clearRuntimeExecutionHandle,
   getAnyInFlightStreamRequestForSession,
   registerInFlightStreamRequest,
+  registerRuntimeExecutionHandle,
 } from './stream-cancellation.js';
 import { persistMonthlyUsageRecord } from '../session/usage-records-store.js';
 import { sqliteGet } from '../infra/db.js';
@@ -111,9 +113,7 @@ import {
   resolveTeamRootSessionId,
 } from '../team/team-resume-context.js';
 import {
-  applyTeamLayerToolGate,
   appendTeamDynamicInstructionBlocks,
-  isTeamRoleLayer,
   resolveTeamSessionRoleLayer,
 } from '../handoff/capability/apply-team-layer-tools.js';
 import {
@@ -356,10 +356,35 @@ async function continueFromApprovedToolResult(input: {
   });
   const effectiveDialogueMode = interactionModes.dialogueMode;
   const runtimePolicy = resolveSessionRuntimePolicy(sessionMeta);
+  const roleLayerForTools = resolveTeamSessionRoleLayer(sessionContext.roleLayer);
+
+  // 思考档位必须与正常轮（`routes/stream.ts`）同源解析：`thinkingLanguagePrompt` 是
+  // stable system 的一个槽位，续跑轮解析出不同档位就会让这个槽位翻转，整段
+  // prompt-cache 前缀失效。续跑不是用户轮，只读不写（落库只在正常轮做）。
+  const thinkingSelection = resolveRoundThinkingSelection({
+    userId: input.userId,
+    metadataJson: sessionContext.metadataJson,
+    roleLayer: roleLayerForTools,
+    requestData,
+  });
+  if (thinkingSelection.thinkingEnabled !== undefined) {
+    requestData.thinkingEnabled = thinkingSelection.thinkingEnabled;
+  }
+  if (thinkingSelection.reasoningEffort !== undefined) {
+    requestData.reasoningEffort =
+      thinkingSelection.reasoningEffort as StreamRequest['reasoningEffort'];
+  }
+
   const resumedUser = loadSessionUser(input.sessionId, input.userId);
   const companionPrompt = resumedUser
     ? buildCompanionPrompt(
-        loadCompanionSettingsForUser(resumedUser.sub, resumedUser.email, requestData.agentId),
+        // 用**生效**的 Agent（含会话绑定回退）：请求不带 agentId 的续跑轮否则会命中
+        // 另一份 companion 配置，与正常轮拿到不一样的提示词字节。
+        loadCompanionSettingsForUser(
+          resumedUser.sub,
+          resumedUser.email,
+          route.effectiveAgentId ?? requestData.agentId,
+        ),
         requestData.message,
       )
     : null;
@@ -369,11 +394,6 @@ async function continueFromApprovedToolResult(input: {
   const detector = new KeywordDetectorImpl();
   const detection = detector.detect(requestData.message);
   const injectedPrompt = detection.injectedPrompt ?? null;
-  const lspGuidance = runtimePolicy.includeLspGuidance
-    ? effectiveDialogueMode === 'clarify'
-      ? CLARIFY_LSP_TOOL_GUIDANCE_SYSTEM_PROMPT
-      : LSP_TOOL_GUIDANCE_SYSTEM_PROMPT
-    : null;
   const dialogueModePrompt = resolveDialogueModePromptForRequest({
     userId: input.userId,
     dialogueMode: effectiveDialogueMode,
@@ -382,108 +402,72 @@ async function continueFromApprovedToolResult(input: {
   // YOLO 档位复用上方同一次 `resolveStreamInteractionModes` 解析（请求 permissionMode 规范键
   // > 请求 yoloMode 旧布尔 > 会话 metadata 解析结果），避免两条入口的投影漂移。
   const yoloModePrompt = interactionModes.yoloMode ? YOLO_MODE_SYSTEM_PROMPT : null;
+  // 动态编排器提示词 / 命令模板：与正常轮同源（前者是纯函数，后者只读会话 metadata），
+  // 漏传就会让 stable / dynamic system 段在审批前后少两块内容，前缀整段失效。
+  const dynamicAgentPrompt = ORCHESTRATOR_AGENT_IDS.has(route.effectiveAgentId ?? '')
+    ? buildDynamicOrchestratorPrompt()
+    : null;
+  const commandContext = detectActiveCommandContext(sessionContext.metadataJson);
   const webSearchEnabled =
     requestData.webSearchEnabled ?? isWebSearchEnabled(sessionContext.metadataJson);
-  const filteredTools = filterEnabledGatewayToolsForDialogueMode(
-    filterEnabledGatewayToolsForSession(
-      // Per-turn model-aware tool filter (mirrors opencode
-      // `tool/registry.ts:303-315`). See routes/stream.ts getEnabledTools
-      // doc for the full GPT-5 vs edit/write split rationale.
-      filterPluginControlledToolsForUser(
-        getEnabledTools(webSearchEnabled, { modelId: route.model }),
-        input.userId,
-      ),
-      sessionContext.metadataJson,
-    ),
-    // 提示词与工具面按同一有效模式收敛。普通恢复沿用请求模式；方案批准触发切换时，
-    // 上方用服务端落库的新模式覆盖旧请求的澄清模式。
-    effectiveDialogueMode,
-  );
-  // 团队层（pm1/pm2/executor/reviewer 后台执行经此路径）：与 stream.ts 一致地
-  //   1) 注入按会话绑定的 flat MCP 工具，2) 施加 toolset 门控 + 内置指令注入。
-  //   早期本路径漏了这步，导致干活层拿不到 submit_artifact/submit_patch 等指令 + MCP。
-  const roleLayerForTools = resolveTeamSessionRoleLayer(sessionContext.roleLayer);
-  let toolsForSession = filteredTools;
-  let flatMcpToolsEnabled = false;
-  if (isTeamRoleLayer(roleLayerForTools)) {
-    // flat MCP（按 requestedMcpServers 白名单动态注入）
-    try {
-      const { isFlatMcpToolsDisabled } = await import('../mcp/mcp-tool-naming.js');
-      if (!isFlatMcpToolsDisabled()) {
-        const { listMcpToolsForSession } = await import('../mcp/mcp-runtime.js');
-        const { buildFlatMcpToolDefinitions } = await import('../mcp/mcp-flat-tool-defs.js');
-        // team 最小授权（同 stream.ts）：此分支恒为 team 层，未显式绑定 MCP 时传空
-        // 白名单（defined []）只暴露内置 MCP，不继承用户私有 MCP。
-        // 会话未显式声明时回落到本工作区默认白名单（工作区级只是白名单，不改变
-        // server 归属 / 凭据 / 连接池键，见 workspace-mcp-defaults.ts）。
-        const { resolveSessionMcpAllowlistForSession } =
-          await import('../mcp/workspace-mcp-defaults.js');
-        const allowedServerIds =
-          resolveSessionMcpAllowlistForSession({
-            explicit: sessionMeta['requestedMcpServers'],
-            isTeamSession: true,
-            userId: input.userId,
-            resolveWorkspaceRoot: () =>
-              resolveSessionWorkspacePath({
-                metadataJson: sessionContext.metadataJson,
-                sessionId: input.sessionId,
-                userId: input.userId,
-              }),
-          }) ?? [];
-        const catalogs = await listMcpToolsForSession(input.sessionId, {
-          allowedServerIds,
-        });
-        const flat = buildFlatMcpToolDefinitions(catalogs).definitions;
-        if (flat.length > 0) {
-          const base = toolsForSession.filter(
-            (t) => t.function.name !== 'mcp_list_tools' && t.function.name !== 'mcp_call',
-          );
-          toolsForSession = [...base, ...flat];
-          flatMcpToolsEnabled = true;
-        }
-      }
-    } catch (err) {
-      logGatewayWarn(
-        `[stream-runtime] flat MCP 注入失败（忽略，不阻塞）：${err instanceof Error ? err.message : String(err)}`,
-      );
-    }
-    toolsForSession = await applyTeamLayerToolGate({
-      roleLayer: roleLayerForTools,
-      metadataJson: sessionContext.metadataJson,
-      filteredTools: toolsForSession,
-    });
-  }
-  const shouldDeferToolLoading =
-    route.deferToolLoading === true || sessionMeta['deferToolLoading'] === true;
-  const baseToolsForRound = shouldDeferToolLoading
-    ? toolsForSession.map((tool) => ({
-        ...tool,
-        function: { ...tool.function, deferLoading: true },
-      }))
-    : toolsForSession;
 
-  // 工具折叠（与 stream.ts 同一实现）：team / 渠道会话沿用完整工具面。
-  const foldedSurface =
-    isToolFoldingEnabled() &&
-    roleLayerForTools === null &&
-    !isChannelManagedSessionMetadata(sessionMeta)
-      ? buildFoldedToolSurface(baseToolsForRound)
-      : undefined;
-  // 非折叠会话剥离折叠元工具；无论是否折叠都刷新 allowlist（= 本轮可见工具名），
-  // 防止会话切换形态后残留过宽名单被 tool_invoke 越权。
-  const enabledTools = foldedSurface
-    ? foldedSurface.directTools
-    : baseToolsForRound.filter(
-        (tool) =>
-          tool.function.name !== TOOL_INVOKE_TOOL_NAME &&
-          tool.function.name !== TOOL_SEARCH_TOOL_NAME,
-      );
-  const visibleToolNames = foldedSurface
-    ? foldedSurface.visibleNames
-    : enabledTools.map((tool) => tool.function.name);
-  writeToolInvokeAllowlist(input.sessionId, input.userId, visibleToolNames);
-  const toolCatalogPrompt = foldedSurface?.catalogPrompt ?? '';
+  // 技能上下文 + 工具面组装与正常轮走同一实现（`stream-round-context.ts`）。
+  // 两条入口各写一遍就会漂移，而漂移的代价是同一个会话在相邻两次请求里拿到不同的
+  // `tools` / stable system 字节 —— 上游 prompt-cache 前缀整段失效（现场：点一次
+  // 「批准」之后 fresh input 暴涨），且没有任何测试会失败。
+  const { effectiveSkills, pinnedSkillsPrompt } = resolveRoundSkillContext({
+    userId: input.userId,
+    sessionId: input.sessionId,
+    metadataJson: sessionContext.metadataJson,
+    sessionMeta,
+    includePinnedSkillsPrompt: runtimePolicy.includePinnedSkillsPrompt,
+  });
+  const dynamicToolDefs: DynamicToolEntry[] = runtimePolicy.includeDynamicWorkspaceTools
+    ? await loadDynamicToolsForWorkspace(
+        resolveSessionWorkspacePath({
+          metadataJson: sessionContext.metadataJson,
+          sessionId: input.sessionId,
+          userId: input.userId,
+        }) ?? resolveUnboundSessionWorkspaceFallback(),
+        input.sessionId,
+      ).catch((error: unknown) => {
+        logGatewayWarn(
+          `[stream-runtime] 动态工作区工具加载失败（忽略，不阻塞）：${error instanceof Error ? error.message : String(error)}`,
+        );
+        return [] as DynamicToolEntry[];
+      })
+    : [];
+
+  const baseTools = filterPluginControlledToolsForUser(
+    getEnabledTools(webSearchEnabled, {
+      effectiveSkills,
+      // Per-turn model-aware tool filter（与正常轮同源）：GPT-5 世代用 `patch`，
+      // 其余模型用 `edit / multi_edit / write`。
+      modelId: route.model,
+    }),
+    input.userId,
+  );
+
+  const { enabledTools, visibleToolNames, flatMcpToolsEnabled, toolCatalogPrompt } =
+    await assembleStreamToolSurface({
+      userId: input.userId,
+      sessionId: input.sessionId,
+      metadataJson: sessionContext.metadataJson,
+      sessionMeta,
+      roleLayer: roleLayerForTools,
+      runtimePolicy,
+      dialogueMode: effectiveDialogueMode,
+      baseTools,
+      dynamicToolDefs,
+      deferToolLoading: route.deferToolLoading === true || sessionMeta['deferToolLoading'] === true,
+    });
   const enabledToolNames = new Set(visibleToolNames);
+  const lspGuidance =
+    runtimePolicy.includeLspGuidance && effectiveDialogueMode !== undefined
+      ? buildCodeIntelToolGuidance(enabledToolNames, {
+          clarify: effectiveDialogueMode === 'clarify',
+        })
+      : null;
   const turnFileDiffs = new Map<string, FileDiffContent>();
   const abortController = new AbortController();
   const taskRuntimeGuardContext = createTaskRuntimeGuardContext(sessionContext.metadataJson);
@@ -500,11 +484,22 @@ async function continueFromApprovedToolResult(input: {
     userId: input.userId,
   });
   const roleLayerForStack = roleLayerForTools;
-  const teamInstructionStackResult = await buildTeamInstructionStack({
+  // 与正常轮共用同一份会话级冻结：这一段进 stable system 前缀，而它读的
+  // `.agentdocs/*` / `user_memory_md` / workspace knowledge 在会话内会被改动。
+  // ForceApply 的 cache-breaker tag 推进时快照会失效——那正是它存在的目的。
+  const teamInstructionStackResult = await resolveFrozenTeamInstructionStack({
+    sessionId: input.sessionId,
     userId: input.userId,
-    workspaceRoot: workingDirectoryForStack,
+    workspacePath: workingDirectoryForStack,
     teamWorkspaceId: teamWorkspaceIdForStack,
     roleLayer: roleLayerForStack,
+    build: () =>
+      buildTeamInstructionStack({
+        userId: input.userId,
+        workspaceRoot: workingDirectoryForStack,
+        teamWorkspaceId: teamWorkspaceIdForStack,
+        roleLayer: roleLayerForStack,
+      }).then((result) => result.stableBlock),
   });
   const teamInstructionStack = appendTeamDynamicInstructionBlocks({
     stableBlock: teamInstructionStackResult.stableBlock,
@@ -840,6 +835,11 @@ async function continueFromApprovedToolResult(input: {
           dialogueMode: effectiveDialogueMode,
           yoloModePrompt,
           companionPrompt,
+          // 与正常轮同源的三块动态段：漏传会让审批前后的 system 段不一致，
+          // 整段 prompt-cache 前缀在续跑时失效。
+          dynamicAgentPrompt,
+          commandContext: commandContext?.instruction ?? null,
+          pinnedSkillsPrompt,
           flatMcpToolsEnabled,
           toolCatalogPrompt,
           memoryBlock,
@@ -1108,6 +1108,14 @@ async function continueFromApprovedToolResult(input: {
     sessionId: input.sessionId,
     userId: input.userId,
   });
+  // 线程级句柄（stop-active 的第二级判据）：与运行线程同生命周期登记。
+  registerRuntimeExecutionHandle({
+    abortController,
+    clientRequestId: input.payload.clientRequestId,
+    execution,
+    sessionId: input.sessionId,
+    userId: input.userId,
+  });
 
   try {
     const result = await execution;
@@ -1123,6 +1131,11 @@ async function continueFromApprovedToolResult(input: {
       clientRequestId: input.payload.clientRequestId,
       execution,
       sessionId: input.sessionId,
+    });
+    clearRuntimeExecutionHandle({
+      clientRequestId: input.payload.clientRequestId,
+      sessionId: input.sessionId,
+      userId: input.userId,
     });
     void import('../handoff/workflow/inbound-delivery-dispatcher.js')
       .then(({ dispatchInboundDeliveries }) =>

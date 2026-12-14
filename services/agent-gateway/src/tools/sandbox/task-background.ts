@@ -77,11 +77,46 @@ function mapTaskStatusToUpdateStatus(
       return 'pending';
   }
 }
+/**
+ * 子任务失败摘要（按来源分档）。
+ *
+ * 为什么必须分档：`reconcileResumedTaskChildSession` 有两个来源完全不同的调用方——
+ *
+ * - `resume-request`：真实的续跑请求失败（`routes/stream-runtime.ts`），`statusCode`
+ *   是那一次 HTTP 响应的真实状态码；
+ * - `stale-runtime-reset`：运行时对账把「无活跃信号且持久态非 idle」的会话判成异常
+ *   残留后的补救（`session/session-runtime-reconciler.ts`）。那里的 `statusCode` 是
+ *   **硬编码的 500**，不是任何真实响应。
+ *
+ * 两者原先共用「子代理续跑失败。」，于是「子代理压根没启动」被读成「续跑失败」，
+ * 排查方向会一路跑到模型 / 网络上去，而真正的原因在状态对账时机。
+ */
+export const CHILD_TASK_FAILURE_SUMMARY = {
+  'resume-request': '子代理续跑失败。',
+  'stale-runtime-reset': '子代理未能启动（运行时对账重置）。',
+} as const;
+
+export type ChildTaskFailureKind = keyof typeof CHILD_TASK_FAILURE_SUMMARY;
+
 export async function reconcileResumedTaskChildSession(input: {
   childSessionId: string;
   clientRequestId?: string;
+  /**
+   * 失败来源。缺省按 `resume-request` 处理（既有调用方全是这一类）。
+   *
+   * 只影响失败摘要的文案，不参与任何状态判定。
+   */
+  failureKind?: ChildTaskFailureKind;
   pendingInteraction: boolean;
   statusCode: number;
+  /**
+   * 调用方已拿到更具体的失败原因时覆盖默认摘要。
+   *
+   * 默认口径是「按来源分档的固定文案」（见 `CHILD_TASK_FAILURE_SUMMARY`），
+   * 对「运行时对账重置」这类没有真实响应的情况是对的；但重启续跑拿到的是
+   * **真实**的 `errorSummary`，丢掉它会让排障重新回到猜谜。
+   */
+  summaryOverride?: string;
   userId: string;
 }): Promise<void> {
   const childSession = sqliteGet<{ metadata_json: string }>(
@@ -132,13 +167,14 @@ export async function reconcileResumedTaskChildSession(input: {
       pendingInteraction: input.pendingInteraction,
       statusCode: input.statusCode,
       summary:
-        input.statusCode >= 400
-          ? '子代理续跑失败。'
+        input.summaryOverride ??
+        (input.statusCode >= 400
+          ? CHILD_TASK_FAILURE_SUMMARY[input.failureKind ?? 'resume-request']
           : getChildRequestSummary({
               sessionId: input.childSessionId,
               userId: input.userId,
               clientRequestId: input.clientRequestId ?? childClientRequestId,
-            }),
+            })),
     },
     taskCategory: readTaskCategory(metadata),
     taskManager,

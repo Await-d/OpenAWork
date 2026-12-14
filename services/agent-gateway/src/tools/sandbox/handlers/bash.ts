@@ -18,6 +18,7 @@ import {
   dispatchBashOutput,
   dispatchRunBashInBackground,
 } from '../../run-background-bash-tools.js';
+import { dispatchRemoteRunBashInBackground } from '../../ssh-background-bash.js';
 import type { SandboxHandlerContext } from '../context.js';
 import { getSessionOwnerUserId } from '../session-context.js';
 import { formatValidationIssues } from '../task-background.js';
@@ -129,15 +130,40 @@ export async function handleRunBashInBackgroundTool(
       durationMs: 0,
     };
   }
-  const result = await dispatchRunBashInBackground({
-    context: {
-      sessionId,
-      userId: ownerUserId,
-      ...(executionContext?.clientRequestId
-        ? { clientRequestId: executionContext.clientRequestId }
-        : {}),
+
+  const dispatchContext = {
+    sessionId,
+    userId: ownerUserId,
+    ...(executionContext?.clientRequestId
+      ? { clientRequestId: executionContext.clientRequestId }
+      : {}),
+    toolCallId: request.toolCallId,
+  };
+
+  // SSH 绑定会话：命令必须起在远端 PTY 上。分类上 `run_bash_in_background` 属于
+  // `SSH_REMOTE_EXECUTABLE_TOOLS`，因此 `sshResolution` 一定是解析过的 —— ready 走
+  // 远端，unavailable 已在外层被拒（不会走到这里），`unbound` 落回本地。
+  //
+  // 这里不在 `ssh-remote-execution.ts` 的 `dispatchRemoteTool` 里分支，是为了
+  // 避免 `ssh-remote-execution → ssh-background-bash → ssh-remote-execution` 的
+  // 循环依赖（后者要用它的 `resolveRemotePath` / `SshRemoteExecutionContext`）。
+  if (ctx.sshResolution?.kind === 'ready') {
+    const remote = await dispatchRemoteRunBashInBackground({
+      context: dispatchContext,
+      ssh: ctx.sshResolution.context,
+      rawInput,
+    });
+    return {
       toolCallId: request.toolCallId,
-    },
+      toolName: request.toolName,
+      output: remote.ok ? remote.output : remote.error,
+      isError: !remote.ok,
+      durationMs: 0,
+    };
+  }
+
+  const result = await dispatchRunBashInBackground({
+    context: dispatchContext,
     rawInput,
   });
   return {

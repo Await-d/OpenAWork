@@ -20,10 +20,14 @@
  */
 
 import type { ToolCallRequest, ToolCallResult } from '@openAwork/agent-core';
-import type { BatchSubToolProgress } from '@openAwork/shared';
+import type { BatchSubToolProgress, FileDiffContent } from '@openAwork/shared';
+import { SLIM_DIFF_TEXT_MAX_CHARS, truncateToSlimBudget } from '@openAwork/shared';
 import { logGatewayInfo, logGatewayWarn } from '../../../infra/gateway-logger.js';
+import { collectFileDiffsFromToolOutput } from '../../modified-files-summary.js';
 import {
   CODE_RUN_CALL_PREVIEW_CHARS,
+  CODE_RUN_FILE_DIFF_MAX_FILES,
+  CODE_RUN_FILE_DIFF_TEXT_BUDGET_CHARS,
   CODE_RUN_LOG_LINE_MAX_CHARS,
   CODE_RUN_LOG_MAX_ENTRIES,
   CODE_RUN_MAX_CALL_RECORDS,
@@ -42,9 +46,16 @@ import {
 import { getCanonicalToolName } from '../../tool-visible-names.js';
 import { getCodeRuntimeProvider } from '../code-runtime/index.js';
 import type { CodeRuntimeRunResult } from '../code-runtime/index.js';
+import {
+  isParkedRunEnabled,
+  parkCodeRun,
+  takeParkedCodeRun,
+  type ParkedRunControls,
+} from '../code-runtime/parked-run.js';
 import { consumePendingCodeRun, recordPendingCodeRun } from '../code-runtime/parked-run-shadow.js';
 import { grantCodeRunDelegation } from '../code-runtime/code-run-delegation.js';
 import { revokeCodeRunDelegation } from '../code-runtime/code-run-delegation.js';
+import { recordCodeRunPreamble } from '../code-runtime/preamble-repeat.js';
 import { scanCodeSubCalls } from '../code-runtime/sub-call-scan.js';
 import { spillCodeRunResult, spillSubCallOutput } from '../sub-call-output-spill.js';
 import type { SandboxHandlerContext } from '../context.js';
@@ -578,10 +589,76 @@ function errorResult(request: ToolCallRequest, message: string): ToolCallResult 
   };
 }
 
+/**
+ * `run_code` 的编排层：决定「恢复已有执行 / 新建停放 / 走旧路径」。
+ *
+ * 三种形态的分工：
+ * - **恢复**（`takeParkedCodeRun` 命中）：投递批准结果，`await` 执行体拿最终结论。
+ * - **停放**（开关开 + `node-vm` 基底）：把执行体交给注册表，收到首个信号就返回。
+ *   撞审批时信号是 `pending`，用户看到的与旧路径没有差别；批准后执行体自己继续。
+ * - **旧路径**（其余情况）：与引入 parked-run 之前**完全一致**（重放 + 指纹去重）。
+ *
+ * 恢复必须排在最前，且**不受禁用开关影响**：已经开始的执行如果因为开关被关掉而
+ * 无法收尾，用户批准后就什么都拿不到 —— 而那次执行可能已经产生了副作用。
+ */
 export async function handleCodeRunTool(
   ctx: SandboxHandlerContext,
 ): Promise<ToolCallResult | null> {
+  const { request } = ctx;
+
+  const parkedResume = takeParkedCodeRun(request.toolCallId);
+  if (parkedResume !== undefined) {
+    // INV-1：`awaitApproval` 的 `finally` 会清空 gate，所以这次投递是唯一生效的一次。
+    parkedResume.deliver('approved');
+    // **不能直接 `await body`**：执行体可能又撞下一个审批点（脚本里两个 `write`
+    // 各撞一次）。那时它需要再次交出一个 pending 结果，而这个 HTTP 请求必须能返回
+    // —— 否则请求挂到超时，同时另一条恢复请求会走重放路径，两个执行体并存。
+    const resumeSignal = await parkedResume.nextSignal();
+    if (resumeSignal.kind === 'pending') return resumeSignal.result;
+    return parkedResume.body;
+  }
+
+  // 只在 `node-vm` 基底下停放：`bwrap` 是「spawn 一次跑完即 kill」，
+  // 保活要改成常驻进程 + 帧协议，是独立量级的工作（方案 §3.2.1 修正 2）。
+  if (isParkedRunEnabled() && getCodeRuntimeProvider().id === 'node-vm') {
+    const parked = parkCodeRun({
+      toolCallId: request.toolCallId,
+      sessionId: ctx.sessionId,
+      start: (controls) => executeCodeRun(ctx, controls),
+    });
+    if (parked !== undefined) {
+      const signal = await parked.nextSignal();
+      if (signal.kind === 'pending') return signal.result;
+      return parked.body;
+    }
+    // 并发已达上限：`parkCodeRun` 已打日志，这里降级到旧路径。
+  }
+
+  return executeCodeRun(ctx, undefined);
+}
+
+/**
+ * 执行层：`run_code` 的全部实际工作（校验 → 跑代码 → 组装结论）。
+ *
+ * `controls` 为 `undefined` 时是**旧路径**：撞审批一律抛错，等批准后重放整段代码。
+ * 非 `undefined` 时是**parked 路径**：撞审批挂起、批准后重试那一个子调用，
+ * 代码不会被重跑 —— 这正是 D1（重复副作用）从源头消失的原因。
+ */
+async function executeCodeRun(
+  ctx: SandboxHandlerContext,
+  controls: ParkedRunControls | undefined,
+): Promise<ToolCallResult> {
   const { request, rawInput, executionContext } = ctx;
+  /** 请求到达时刻。parked 快照用它算「已经等了多久」，与执行体开始时刻无关。 */
+  const requestReceivedAt = Date.now();
+  /**
+   * 这次是不是「批准后重放整段代码」。
+   *
+   * 判据只有一条：`executionContext` 带没带上一轮已完成的子调用 —— 那只会发生在
+   * `blocked-tool-call-resume` 重新派发时。与 `parked` 天然互斥：parked 的恢复走
+   * `handleCodeRunTool` 的 `takeParkedCodeRun` 分支，根本进不到这个函数。
+   */
+  const replayed = (executionContext?.resumeCompletedSubCalls?.length ?? 0) > 0;
 
   // 整体停用开关。必须与 `tool-definitions` 的工具面过滤同时存在：只隐藏定义
   // 挡不住手工构造的请求（历史会话重放、第三方客户端），只拦执行又会让模型
@@ -611,6 +688,14 @@ export async function handleCodeRunTool(
   grantCodeRunDelegation({
     toolCallId: request.toolCallId,
     tools: scanCodeSubCalls(codeValue).names,
+  });
+
+  // 埋点（T-08，零行为改动）：只统计「跨轮 preamble 重复率」，为「要不要做 REPL」
+  // 提供数据（方案 D-01 的 R-01）。不落库、不改输出、失败也不影响执行。
+  recordCodeRunPreamble({
+    sessionId: ctx.sessionId,
+    toolCallId: request.toolCallId,
+    code: codeValue,
   });
 
   const requestedTimeout =
@@ -648,6 +733,78 @@ export async function handleCodeRunTool(
   /** 因明细封顶而未落 `calls[]` 的条数。 */
   let droppedCallRecords = 0;
   let degradedCalls = 0;
+
+  /**
+   * 本次执行里子调用产生的文件改动，按文件去重（后写覆盖）。
+   *
+   * ## 为什么必须在这里收集
+   *
+   * diff 的持久化只发生在路由层：`routes/stream.ts` 在**顶层**工具结果收尾时用
+   * `collectFileDiffsFromToolOutput(result.output)` 取 `filediff` / `diffs` / `files`，
+   * 再 `traceFileDiffs` → `persistSessionFileDiffs` 落进 `session_file_diffs`。
+   * 而 `run_code` 的顶层 output 原本只有 `ok` / `result` / `logs` / `calls` ——
+   * 子调用（`tools.write` 等）的 `filediff` 留在代码内存里，**永远冒不上去**。
+   * 结果是 PTC 改的文件在会话里没有任何 diff 记录：「本轮修改了 N 个文件」不计数、
+   * 工具卡没有 diff、单文件撤回没有基线，而 `before_write` 备份已经白建了一份
+   * （`backupBeforeRef` 挂在没人读得到的 `filediff` 上）。
+   *
+   * 采集口径**复用同一个函数**，不要另写一套字段识别：唯一的判据来源是
+   * `collectFileDiffsFromToolOutput`，两处各写一份必然漂移（工具换了输出形态后，
+   * 顶层认得、这里认不出）。
+   */
+  const fileDiffs = new Map<string, FileDiffContent>();
+  /** 已挂 diff 的 `before` + `after` 字符总量（`CODE_RUN_FILE_DIFF_TEXT_BUDGET_CHARS` 的账）。 */
+  let fileDiffTextChars = 0;
+  /** 因封顶 / 预算未挂上 diff 的文件数；>0 时以 `fileDiffsTruncated` 显式回报。 */
+  let droppedFileDiffs = 0;
+
+  /**
+   * 收一条子调用产出的文件改动。
+   *
+   * 三条判据缺一不可：
+   * - `before === after`：没有真实改动（`bash` 的前后快照对同一文件可能给出这种空
+   *   diff），记下来只会在变更清单里多一条 `+0 / -0`。
+   * - **只在真正执行完的分支调用**：重放命中的子调用（序号复用 / 指纹复用）上一次
+   *   已经采集并落过库，再收一次会让 `additions / deletions` 重复累加。
+   * - **单侧按出口预算先裁**：`traceFileDiffs` 之后还会裁到 `SLIM_DIFF_TEXT_MAX_CHARS`，
+   *   这里先裁是为了让「output 体积」与「最终落库体积」同一口径 —— 否则 output 只是
+   *   白背一份传不出去的全量文本，还会把 output 顶过 200k 持久化上限。
+   */
+  const recordSubCallFileDiffs = (output: unknown): void => {
+    for (const diff of collectFileDiffsFromToolOutput(output)) {
+      if (diff.before === diff.after) continue;
+      const before = truncateToSlimBudget(diff.before, SLIM_DIFF_TEXT_MAX_CHARS);
+      const after = truncateToSlimBudget(diff.after, SLIM_DIFF_TEXT_MAX_CHARS);
+      const cost = before.length + after.length;
+      const existing = fileDiffs.get(diff.file);
+      const previousCost =
+        existing === undefined ? 0 : existing.before.length + existing.after.length;
+      if (existing === undefined && fileDiffs.size >= CODE_RUN_FILE_DIFF_MAX_FILES) {
+        droppedFileDiffs += 1;
+        continue;
+      }
+      // 覆盖同名文件时用新成本替换旧成本：`after` 是最终内容，虚报体积会让后面的
+      // 文件被无谓地挤掉。
+      if (fileDiffTextChars - previousCost + cost > CODE_RUN_FILE_DIFF_TEXT_BUDGET_CHARS) {
+        droppedFileDiffs += 1;
+        continue;
+      }
+      // 显式挑字段，不用 `{ ...diff }`：`output` 端由 `fileDiffSchema`（.strict()）描述，
+      // 采集器补上的 `clientRequestId` / `toolName` 之类一旦被序列化进 output，就会让
+      // 任何按 schema 校验这个 output 的调用方直接失败。
+      fileDiffs.set(diff.file, {
+        file: diff.file,
+        before,
+        after,
+        additions: diff.additions,
+        deletions: diff.deletions,
+        ...(diff.status === undefined ? {} : { status: diff.status }),
+        ...(diff.backupBeforeRef === undefined ? {} : { backupBeforeRef: diff.backupBeforeRef }),
+        ...(diff.backupAfterRef === undefined ? {} : { backupAfterRef: diff.backupAfterRef }),
+      });
+      fileDiffTextChars += cost - previousCost;
+    }
+  };
   /** 本次**真正执行过**（非续跑）的副作用工具名：重放不一致判定的第二个条件。 */
   const executedSideEffectTools = new Set<string>();
   /**
@@ -707,6 +864,47 @@ export async function handleCodeRunTool(
         : `${line.slice(0, CODE_RUN_LOG_LINE_MAX_CHARS)}…`,
     );
   };
+
+  /**
+   * 构造「请求 1 立即返回」的 pending 结果。
+   *
+   * 与正常收尾的三处差异，都是有意的：
+   * - **不 revoke 委派**：批准后还要继续跑，撤了会让整段代码被逐条重新询问。
+   * - **不落盘结论**：还没有结论。
+   * - **不判重放不一致**：执行还没结束，残留是正常的。
+   *
+   * `calls` 里**包含**当前挂起的那条（`status: 'pending'`），所以
+   * `totalCalls === calls.length + callsTruncated` 仍然成立；恢复路径会在重试前
+   * 把它摘掉（`dropLastPendingCallRecord`），因此不会出现同一次调用两条记录。
+   */
+  const buildPendingSnapshot = (pending: { tool: string; identity: string }): ToolCallResult => ({
+    toolCallId: request.toolCallId,
+    toolName: request.toolName,
+    output: {
+      ok: false,
+      result: { error: `子调用 ${pending.tool} 正在等待用户批准` },
+      logs,
+      logsTruncated: droppedLogs,
+      calls: [...calls],
+      callsTruncated: droppedCallRecords,
+      totalCalls: callCount,
+      degradedCalls,
+      ...(fileDiffs.size === 0 ? {} : { diffs: [...fileDiffs.values()] }),
+      ...(droppedFileDiffs === 0 ? {} : { fileDiffsTruncated: droppedFileDiffs }),
+      // 与 `replayed` 互斥：`parked` = 执行体还在，批准后自动继续；
+      // `replayed` = 执行体已丢弃，批准后重跑整段代码。
+      parked: true,
+      failure: {
+        kind: 'pending-approval',
+        message:
+          `子调用 ${pending.tool} 需要用户批准，run_code 已挂起等待。` +
+          '批准后会自动从挂起点继续，已完成的子调用不会重跑。',
+      },
+    },
+    isError: true,
+    durationMs: Date.now() - requestReceivedAt,
+    pendingPermissionRequestId: pendingRequestId,
+  });
 
   const invokeTool = async (toolNameRaw: unknown, parametersRaw?: unknown): Promise<unknown> => {
     const tool = typeof toolNameRaw === 'string' ? toolNameRaw.trim() : '';
@@ -775,6 +973,23 @@ export async function handleCodeRunTool(
         ...(record.durationMs === undefined ? {} : { durationMs: record.durationMs }),
       };
       emitProgress();
+    };
+
+    /**
+     * 摘掉最近一条 `pending` 记录。parked 路径专用。
+     *
+     * 撞审批时为了让「请求 1 的明细里看得见」而记了一条 pending；批准后这次子调用
+     * 会被**重试并真正结算一次** —— 不摘掉就会出现两条记录（一条 pending、一条
+     * completed），模型会以为这个工具被调用了两次。
+     *
+     * 只摘最近一条：每次挂起只对应一条，且脚本是顺序执行的。
+     */
+    const dropLastPendingCallRecord = (): void => {
+      for (let position = calls.length - 1; position >= 0; position -= 1) {
+        if (calls[position]?.status !== 'pending') continue;
+        calls.splice(position, 1);
+        return;
+      }
     };
 
     // 判定必须经名字归一：模型写的是可见名（`AskUserQuestion`），而清单登记的是
@@ -875,7 +1090,6 @@ export async function handleCodeRunTool(
 
     if (!isReadOnly) executedSideEffectTools.add(tool);
 
-    const startedAt = Date.now();
     const subRequest: ToolCallRequest = {
       toolCallId: `${request.toolCallId}:code:${index}`,
       toolName: tool,
@@ -883,35 +1097,70 @@ export async function handleCodeRunTool(
     };
 
     let result: ToolCallResult;
-    try {
-      result = await ctx.executeNestedTool({
-        executionContext: nestedExecutionContext,
-        request: subRequest,
-        // 子结果只被代码消费、不进模型上下文：注入类机制（目录级 AGENTS.md）必须
-        // 跳过，否则脚本拿到的 `content` 不再是文件原文。
-        // `batch` 不传这个标记 —— 它的子结果回到模型上下文，注入对它同样有用。
-        scriptConsumedOutput: true,
-      });
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      logGatewayWarn(`[run_code] 子工具 ${tool}（#${index}）执行抛错：${message}`);
-      settle({
-        tool,
-        identity,
-        status: 'error',
-        isError: true,
-        preview: message,
-        durationMs: Date.now() - startedAt,
-      });
-      throw new Error(`工具 ${tool} 执行失败：${message}`);
-    }
+    /**
+     * 撞审批后的重试循环。
+     *
+     * 只有 parked 路径会真的循环：批准后**重试同一个子调用**（批准已落库，
+     * 权限阶梯会放行），而不是让整段代码重跑 —— 这是 D1（重复副作用）消失的
+     * 根本原因，因为「参数是否漂移」这个问题不再存在。
+     * 旧路径（`controls === undefined`）必然在第一轮就 `throw`，行为与改动前一致。
+     */
+    for (;;) {
+      const startedAt = Date.now();
+      try {
+        result = await ctx.executeNestedTool({
+          executionContext: nestedExecutionContext,
+          request: subRequest,
+          // 子结果只被代码消费、不进模型上下文：注入类机制（目录级 AGENTS.md）必须
+          // 跳过，否则脚本拿到的 `content` 不再是文件原文。
+          // `batch` 不传这个标记 —— 它的子结果回到模型上下文，注入对它同样有用。
+          scriptConsumedOutput: true,
+        });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        logGatewayWarn(`[run_code] 子工具 ${tool}（#${index}）执行抛错：${message}`);
+        settle({
+          tool,
+          identity,
+          status: 'error',
+          isError: true,
+          preview: message,
+          durationMs: Date.now() - startedAt,
+        });
+        throw new Error(`工具 ${tool} 执行失败：${message}`);
+      }
 
-    if (result.pendingPermissionRequestId) {
-      pendingRequestId = result.pendingPermissionRequestId;
+      const pendingPermissionRequestId = result.pendingPermissionRequestId;
+      if (pendingPermissionRequestId === undefined) break;
+
+      pendingRequestId = pendingPermissionRequestId;
       failureKind ??= 'pending-approval';
-      // 记下来供下一次进入时验证 id 是否稳定（只是标记，不停放执行）。
-      recordPendingCodeRun(request.toolCallId);
-      abortedReason = `子调用 ${tool} 正在等待用户批准`;
+
+      if (controls === undefined) {
+        // 旧路径：抛错 → 整个 run_code 返回 pending → 批准后重放整段代码。
+        //
+        // 影子探针**只在这里记录**：它要验证的是「重放派发能否拿到同一个 toolCallId」，
+        // 而这条路径是唯一会走重放的路径。parked 路径下恢复请求直接命中注册表、
+        // 不经过 `executeCodeRun` 收尾（`consumePendingCodeRun` 在那里），记了也没人
+        // 消费 —— 只会留下一条 10 分钟才过期的残留标记，把 `readShadowMarkerCount`
+        // 的诊断值虚高，并让 T-01 的命中率统计失去意义。
+        recordPendingCodeRun(request.toolCallId);
+        abortedReason = `子调用 ${tool} 正在等待用户批准`;
+        settle({
+          tool,
+          identity,
+          status: 'pending',
+          isError: true,
+          preview: `${tool} 等待用户批准后才会执行。`,
+        });
+        throw new Error(
+          `${tool} 需要用户批准，run_code 已暂停。批准后重新提交即可继续；` +
+            '已完成的子调用不会重复执行 —— 前提是**参数与上次完全一致**（靠参数指纹识别）。' +
+            '用时间戳/随机数构造的参数会被当成新调用再执行一遍，重跑时请改成稳定值。',
+        );
+      }
+
+      // parked 路径：先让请求 1 的明细里看得见「有一条在等批准」，再挂起。
       settle({
         tool,
         identity,
@@ -919,11 +1168,31 @@ export async function handleCodeRunTool(
         isError: true,
         preview: `${tool} 等待用户批准后才会执行。`,
       });
-      throw new Error(
-        `${tool} 需要用户批准，run_code 已暂停。批准后重新提交即可继续；` +
-          '已完成的子调用不会重复执行 —— 前提是**参数与上次完全一致**（靠参数指纹识别）。' +
-          '用时间戳/随机数构造的参数会被当成新调用再执行一遍，重跑时请改成稳定值。',
-      );
+      const outcome = await controls.awaitApproval({
+        pending: { tool, identity, permissionRequestId: pendingPermissionRequestId },
+        buildPendingResult: () => buildPendingSnapshot({ tool, identity }),
+      });
+      if (outcome === 'denied') {
+        // 拒绝：把 pending 记录换成 error —— 「待批准」在这里已经不成立。
+        dropLastPendingCallRecord();
+        settle({
+          tool,
+          identity,
+          status: 'error',
+          isError: true,
+          preview: `${tool} 被用户拒绝，run_code 已中止。`,
+          durationMs: Date.now() - startedAt,
+        });
+        abortedReason = `子调用 ${tool} 被用户拒绝`;
+        throw new Error(`${tool} 被用户拒绝，run_code 已中止。`);
+      }
+      // 批准：把刚记下的 pending 记录摘掉 —— 这次子调用马上会被真正结算一次，
+      // 留着会让同一次调用在 `calls[]` 里出现两条（一条 pending、一条 completed）。
+      dropLastPendingCallRecord();
+      pendingRequestId = undefined;
+      failureKind = undefined;
+      progressStates[index] = { index, tool, status: 'running' };
+      emitProgress();
     }
 
     // 全文落盘（**不进模型上下文**）：重放时脚本才能拿回真值，而不是 300 字符预览。
@@ -934,6 +1203,11 @@ export async function handleCodeRunTool(
       index,
       output: result.output,
     });
+
+    // 采集本次子调用的文件改动（`write` / `edit` / `multi_edit` / `apply_patch` 的
+    // `filediff`，`bash` 的前后快照 diff）。位置必须在 `isError` 分支抛错**之前**：
+    // 工具可能已经落盘才失败（`bash` 命令写了文件但退出码非 0），漏了它就永远没有 diff。
+    recordSubCallFileDiffs(result.output);
 
     settle({
       tool,
@@ -1143,6 +1417,12 @@ export async function handleCodeRunTool(
       callsTruncated: droppedCallRecords,
       totalCalls: callCount,
       degradedCalls,
+      // 与 `parked` 互斥：`parked` = 执行体还在（批准后自动继续），
+      // `replayed` = 执行体已丢弃、这次是**重跑整段代码**（D1 的风险窗口就在这里）。
+      ...(replayed ? { replayed: true } : {}),
+      // 子调用改过的文件（路由层据此写 `session_file_diffs`）。空集合不占位。
+      ...(fileDiffs.size === 0 ? {} : { diffs: [...fileDiffs.values()] }),
+      ...(droppedFileDiffs === 0 ? {} : { fileDiffsTruncated: droppedFileDiffs }),
       ...(replayDivergence.length === 0
         ? {}
         : { replayDivergence: { calls: replayDivergence, notice: replayDivergenceNotice } }),

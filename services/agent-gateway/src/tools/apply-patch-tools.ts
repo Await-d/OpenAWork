@@ -3,6 +3,7 @@ import { promises as fsp } from 'node:fs';
 import { dirname } from 'node:path';
 import type { ToolDefinition } from '@openAwork/agent-core';
 import type { FileBackupRef } from '@openAwork/shared';
+import { toModelVisibleBackupRef } from './model-visible-file-backup-ref.js';
 import { assertNotPolicyFilePath, defaultIgnoreManager } from '@openAwork/agent-core';
 import { formatAgentIgnoreDenial } from '../workspace/agentignore-denial.js';
 import { z } from 'zod';
@@ -208,7 +209,7 @@ async function applyPlannedOperations(
         path: operation.path,
         before: previousContent,
         after: '',
-        ...(backupBeforeRef ? { backupBeforeRef } : {}),
+        ...(backupBeforeRef ? { backupBeforeRef: toModelVisibleBackupRef(backupBeforeRef) } : {}),
         additions: filediff.additions,
         deletions: filediff.deletions,
         status: filediff.status,
@@ -237,7 +238,7 @@ async function applyPlannedOperations(
         path: operation.targetPath,
         before: previousContent,
         after: operation.content,
-        ...(backupBeforeRef ? { backupBeforeRef } : {}),
+        ...(backupBeforeRef ? { backupBeforeRef: toModelVisibleBackupRef(backupBeforeRef) } : {}),
         additions: filediff.additions,
         deletions: filediff.deletions,
         status: filediff.status,

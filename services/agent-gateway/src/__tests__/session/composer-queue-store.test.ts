@@ -18,8 +18,11 @@ import {
   enqueueComposerQueueItem,
   getComposerQueueItem,
   listComposerQueueItems,
+  listComposerQueueSteeringItems,
   releaseComposerQueueItem,
   removeComposerQueueItem,
+  reorderComposerQueueItems,
+  setComposerQueueItemDeliveryMode,
   updateComposerQueueItemAttachments,
 } from '../../session/composer-queue-store.js';
 
@@ -477,5 +480,141 @@ describe('会话删除时的级联清理', () => {
     dbModule.sqliteRun('DELETE FROM sessions WHERE id = ?', [SESSION_ID]);
 
     expect(countComposerQueueItems({ sessionId: SESSION_ID, userId: OWNER_ID })).toBe(0);
+  });
+});
+
+describe('reorderComposerQueueItems', () => {
+  // 取「远早于 now」的基准，避免编号与 now 挨得太近让断言被时间收敛逻辑掩盖。
+  const NOW = 1_700_000_000_000;
+
+  function ids(sessionId = SESSION_ID, userId = OWNER_ID): string[] {
+    return listComposerQueueItems({ sessionId, userId }).map((item) => item.id);
+  }
+
+  it('按给定顺序重排，列表与 steering 顺序同时跟随', () => {
+    enqueue({ enqueuedAt: NOW - 30, itemId: 'a', text: '第一条' });
+    enqueue({ enqueuedAt: NOW - 20, itemId: 'b', text: '第二条' });
+    enqueue({ enqueuedAt: NOW - 10, itemId: 'c', text: '第三条' });
+    for (const itemId of ['a', 'b']) {
+      setComposerQueueItemDeliveryMode({
+        deliveryMode: 'steering',
+        itemId,
+        sessionId: SESSION_ID,
+        userId: OWNER_ID,
+      });
+    }
+
+    const result = reorderComposerQueueItems({
+      itemIds: ['c', 'a', 'b'],
+      now: NOW,
+      sessionId: SESSION_ID,
+      userId: OWNER_ID,
+    });
+
+    expect(result.status).toBe('updated');
+    expect(ids()).toEqual(['c', 'a', 'b']);
+    // steering 的插入顺序与 FIFO 位置共用同一个排序键：重排必须一并反映，
+    // 否则「上移一条立刻发送」会在下一个工具边界按旧顺序插入。
+    expect(
+      listComposerQueueSteeringItems({ sessionId: SESSION_ID, userId: OWNER_ID }).map(
+        (item) => item.id,
+      ),
+    ).toEqual(['a', 'b']);
+  });
+
+  it('重排之后新入队的条目仍排在队尾', () => {
+    enqueue({ enqueuedAt: NOW - 30, itemId: 'a', text: '第一条' });
+    enqueue({ enqueuedAt: NOW - 20, itemId: 'b', text: '第二条' });
+
+    reorderComposerQueueItems({
+      itemIds: ['b', 'a'],
+      now: NOW,
+      sessionId: SESSION_ID,
+      userId: OWNER_ID,
+    });
+    enqueue({ enqueuedAt: NOW, itemId: 'later', text: '后来排的' });
+
+    expect(ids()).toEqual(['b', 'a', 'later']);
+  });
+
+  it('时间戳异常（未来时间）时仍保证新入队排在队尾', () => {
+    // 现实里的来源：早期客户端把本地时钟写进了 enqueuedAt。若直接沿用这些值当编号，
+    // 之后入队（真实 now）就会插到重排结果中间——现场表现是「新消息抢到了队首」。
+    enqueue({ enqueuedAt: NOW + 5_000, itemId: 'future-1', text: '时钟在未来' });
+    enqueue({ enqueuedAt: NOW + 6_000, itemId: 'future-2', text: '时钟在未来' });
+
+    reorderComposerQueueItems({
+      itemIds: ['future-2', 'future-1'],
+      now: NOW,
+      sessionId: SESSION_ID,
+      userId: OWNER_ID,
+    });
+    enqueue({ enqueuedAt: NOW, itemId: 'next', text: '下一条' });
+
+    expect(ids()).toEqual(['future-2', 'future-1', 'next']);
+  });
+
+  it('id 集合与当前队列不一致时返回 stale 且不改动顺序', () => {
+    enqueue({ enqueuedAt: NOW - 20, itemId: 'a', text: '第一条' });
+    enqueue({ enqueuedAt: NOW - 10, itemId: 'b', text: '第二条' });
+
+    // 客户端只知道自己快照里的那一条（另一条刚被另一端入队）：按残缺名单重排会把
+    // 没列进去的条目静默甩到队尾，故一律判 stale。
+    const missing = reorderComposerQueueItems({
+      itemIds: ['b'],
+      now: NOW,
+      sessionId: SESSION_ID,
+      userId: OWNER_ID,
+    });
+    const duplicated = reorderComposerQueueItems({
+      itemIds: ['b', 'a', 'b'],
+      now: NOW,
+      sessionId: SESSION_ID,
+      userId: OWNER_ID,
+    });
+
+    expect(missing.status).toBe('stale');
+    expect(duplicated.status).toBe('stale');
+    expect(ids()).toEqual(['a', 'b']);
+  });
+
+  it('单条队列视为成功且不写入', () => {
+    enqueue({ enqueuedAt: NOW - 10, itemId: 'only', text: '唯一一条' });
+
+    const result = reorderComposerQueueItems({
+      itemIds: ['only'],
+      now: NOW,
+      sessionId: SESSION_ID,
+      userId: OWNER_ID,
+    });
+
+    expect(result.status).toBe('updated');
+    expect(ids()).toEqual(['only']);
+  });
+
+  it('越权：跨会话 / 跨用户一律 stale，且不碰他人顺序', () => {
+    enqueue({ enqueuedAt: NOW - 20, itemId: 'a', text: '第一条' });
+    enqueue({ enqueuedAt: NOW - 10, itemId: 'b', text: '第二条' });
+    enqueue({ enqueuedAt: NOW - 5, itemId: 'x', text: '别的会话', sessionId: OTHER_SESSION_ID });
+
+    expect(
+      reorderComposerQueueItems({
+        itemIds: ['b', 'a'],
+        now: NOW,
+        sessionId: OTHER_SESSION_ID,
+        userId: OWNER_ID,
+      }).status,
+    ).toBe('stale');
+    expect(
+      reorderComposerQueueItems({
+        itemIds: ['b', 'a'],
+        now: NOW,
+        sessionId: SESSION_ID,
+        userId: OTHER_USER_ID,
+      }).status,
+    ).toBe('stale');
+
+    expect(ids()).toEqual(['a', 'b']);
+    expect(ids(OTHER_SESSION_ID)).toEqual(['x']);
   });
 });

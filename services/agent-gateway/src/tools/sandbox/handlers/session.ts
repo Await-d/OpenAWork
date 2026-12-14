@@ -36,7 +36,12 @@ import {
   sessionRenameToolDefinition,
 } from '../../session-management-tools.js';
 import { buildGatewayToolDefinitions } from '../../tool-definitions.js';
-import { toolSearchInputSchema } from '../../tool-folding.js';
+import {
+  rankToolSearchCandidates,
+  renderToolSignature,
+  shouldFoldTool,
+  toolSearchInputSchema,
+} from '../../tool-folding.js';
 import { readSpilledToolOutput } from '../../tool-output-spill.js';
 import {
   buildReadToolOutputResponse,
@@ -358,31 +363,33 @@ export async function handleToolSearchTool(
     };
   }
   const allowlist = new Set(readToolInvokeAllowlist(sessionId, userId));
-  const terms = parsed.data.query
-    .trim()
-    .toLowerCase()
-    .split(/\s+/)
-    .filter((term) => term.length > 0);
-  const matches = buildGatewayToolDefinitions()
-    .filter((tool) => allowlist.has(tool.function.name))
-    .filter((tool) => {
-      const name = tool.function.name.toLowerCase();
-      const description = (tool.function.description ?? '').toLowerCase();
-      return terms.some((term) => name.includes(term) || description.includes(term));
-    })
-    .slice(0, parsed.data.limit)
-    .map((tool) => ({
-      name: tool.function.name,
-      description: tool.function.description,
-      parameters: tool.function.parameters,
-    }));
+  const foldedTools = buildGatewayToolDefinitions().filter(
+    (tool) => allowlist.has(tool.function.name) && shouldFoldTool(tool.function.name),
+  );
+  const matches = parsed.data.tool
+    ? foldedTools
+        .filter((tool) => tool.function.name === parsed.data.tool)
+        .map((tool) => ({
+          name: tool.function.name,
+          description: tool.function.description,
+          parameters: tool.function.parameters,
+        }))
+    : rankToolSearchCandidates(foldedTools, parsed.data.query ?? '')
+        .slice(0, parsed.data.limit)
+        .map((tool) => ({
+          name: tool.function.name,
+          description: (tool.function.description ?? '').split('\n', 1)[0]?.slice(0, 120),
+          signature: renderToolSignature(tool.function.name, tool.function.parameters),
+        }));
   return {
     toolCallId: request.toolCallId,
     toolName: request.toolName,
     output:
       matches.length > 0
         ? JSON.stringify({ tools: matches }, null, 2)
-        : `No folded tool matched "${parsed.data.query}". Try a broader keyword (e.g. "lsp", "session", "mcp", "media").`,
+        : parsed.data.tool
+          ? `Folded tool "${parsed.data.tool}" is not available in this session.`
+          : `No folded tool matched "${parsed.data.query}". Try a broader keyword (e.g. "lsp", "session", "mcp", "media").`,
     isError: false,
     durationMs: 0,
   };

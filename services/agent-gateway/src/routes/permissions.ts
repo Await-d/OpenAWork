@@ -55,6 +55,7 @@ import {
   resolveAlwaysPatterns,
   resolvePermissionReplyCategory,
 } from '../permission/permission-reply-always.js';
+import { disposeParkedRunsByPermissionRequests } from '../tools/sandbox/code-runtime/parked-run.js';
 
 const permissionRouteRiskLevelSchema = z.enum(['low', 'medium', 'high']);
 const permissionRouteDecisionSchema = z.enum(['once', 'session', 'permanent', 'reject']);
@@ -663,6 +664,16 @@ export async function permissionsRoutes(app: FastifyInstance): Promise<void> {
           );
           cascadedRequestIds.push(pending.id);
         }
+        // 用户拒绝后**不会再有恢复请求回来**：`replayBlockedToolCalls` 的
+        // `replayCalls` 只在批准路径填充。所以挂起的 `run_code` 执行体必须在这里
+        // 主动丢弃 —— 否则要等 TTL（10 分钟）才清，期间占住一个 vm context 与一个
+        // 并发名额（`PARKED_RUN_MAX_CONCURRENT` = 8）。连续拒绝几次就会把后续执行
+        // 全部挤到重放路径，那是功能退化而不是等价降级。
+        // 级联 reject 也要一起传：它们同样不会再被批准。
+        disposeParkedRunsByPermissionRequests(
+          new Set([body.requestId, ...cascadedRequestIds]),
+          '用户拒绝了该权限请求',
+        );
       }
       publishSessionRunEvent(
         sessionId,

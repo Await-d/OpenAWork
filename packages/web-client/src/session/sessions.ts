@@ -12,7 +12,7 @@ import type {
 import type { PendingPermissionRequest, PermissionDecision } from './permissions.js';
 import type { PendingQuestionRequest } from './questions.js';
 import { normalizePendingQuestionRequests } from './question-normalization.js';
-import { fetchWithTimeout, isGenericFetchErrorMessage } from '../gateway/http.js';
+import { fetchWithTimeout, HttpError, isGenericFetchErrorMessage } from '../gateway/http.js';
 
 export type SessionSnapshotScopeKind = 'request' | 'backup' | 'scope' | 'unknown';
 
@@ -748,6 +748,26 @@ export interface StopChildrenResult {
   interactions: { permissions: number; questions: number };
 }
 
+/**
+ * `POST /sessions/:id/stream/stop-active` 的结构化结果。
+ *
+ * 网关侧有两条停止通道：内存里的在飞流表（`in_flight`）与线程级执行句柄
+ * （`runtime_handle`，与 `session_runtime_threads` 同生命周期）。二者都可能单独失效，
+ * 因此「没停下」与「停在哪一级」必须分开表达 —— 只回一个 boolean 会让前端把
+ * 「找不到可中断的执行」和「停住了」混为一谈。
+ */
+export interface StopActiveStreamResult {
+  /** 是否已经停下（含「网关确认没有可中断的执行」）。 */
+  stopped: boolean;
+  /** 停在哪一级；null 表示未命中任何通道。 */
+  stoppedVia: 'in_flight' | 'runtime_handle' | null;
+  /**
+   * 网关发现「运行线程表说在跑、但本进程没有任何执行引用」（进程重启后的残留行 /
+   * 由别的进程驱动），只清理了残留标记。此时实际执行可能仍在别处继续。
+   */
+  staleRuntimeThread: boolean;
+}
+
 export interface SessionsClient {
   list(token: string, options?: SessionsListOptions): Promise<Session[]>;
   /**
@@ -998,7 +1018,7 @@ export interface SessionsClient {
     sessionId: string,
     input: { childSessionIds?: string[]; all?: boolean },
   ): Promise<StopChildrenResult>;
-  stopActiveStream(token: string, sessionId: string): Promise<boolean>;
+  stopActiveStream(token: string, sessionId: string): Promise<StopActiveStreamResult>;
   stopStream(token: string, sessionId: string, clientRequestId: string): Promise<boolean>;
   importSession(token: string, data: SessionImportInput): Promise<SessionImportResult>;
   /**
@@ -1017,16 +1037,18 @@ export interface SessionsClient {
   ): Promise<{ ok: true; workingDirectory: string | null; warped?: boolean }>;
 }
 
-export class HttpError<T = unknown> extends Error {
-  constructor(
-    message: string,
-    public readonly status: number,
-    public readonly data?: T,
-  ) {
-    super(message);
-    this.name = 'HttpError';
-  }
-}
+/**
+ * 复用 `gateway/http.js` 的 `HttpError`，**不得**在本文件再声明一份。
+ *
+ * 历史上这里是本地 class，而包入口 `index.ts` 导出的是 `gateway/http.js` 那一份。
+ * 两个 class 声明 = 两条原型链：上层 `error instanceof HttpError` 对本文件
+ * `performSessionRequest` 抛出的错误**恒为 false**，调用方的 404 / 401 分支全部失效。
+ * 现场表现：置顶会话被删后 404 摘不掉置顶，每次刷新都重新请求一遍，永不收敛
+ * （`apps/web` 的 `useSessions.ts` 里三处 `instanceof` 判定全部中招）。
+ *
+ * 共享版构造签名 `(message, status, data?, context?)` 与本文件全部调用点兼容。
+ */
+export { HttpError };
 
 function authHeader(token: string): { Authorization: string } {
   return { Authorization: `Bearer ${token}` };
@@ -2003,7 +2025,11 @@ export function createSessionsClient(gatewayUrl: string): SessionsClient {
     },
 
     async stopActiveStream(token, sessionId) {
-      const data = await performSessionRequest<{ stopped?: boolean }>({
+      const data = await performSessionRequest<{
+        stopped?: boolean;
+        stoppedVia?: 'in_flight' | 'runtime_handle' | null;
+        staleRuntimeThread?: boolean;
+      }>({
         actionLabel: '停止当前活跃流',
         request: () =>
           fetchWithTimeout(`${gatewayUrl}/sessions/${sessionId}/stream/stop-active`, {
@@ -2011,7 +2037,14 @@ export function createSessionsClient(gatewayUrl: string): SessionsClient {
             headers: authHeader(token),
           }),
       });
-      return data.stopped === true;
+      return {
+        stopped: data.stopped === true,
+        stoppedVia:
+          data.stoppedVia === 'in_flight' || data.stoppedVia === 'runtime_handle'
+            ? data.stoppedVia
+            : null,
+        staleRuntimeThread: data.staleRuntimeThread === true,
+      };
     },
 
     async cancelTask(token, sessionId, taskId) {

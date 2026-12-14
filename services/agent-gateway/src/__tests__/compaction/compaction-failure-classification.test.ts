@@ -3,6 +3,7 @@ import {
   classifyCompactionFailureMessage,
   COMPACTION_CIRCUIT_BREAKER_SKIP_MESSAGE,
   isCompactionCircuitBreakerSkip,
+  TRANSIENT_MESSAGE_PATTERNS,
 } from '../../compaction/compaction-failure-reason.js';
 
 describe('压缩失败原因分类', () => {
@@ -14,6 +15,29 @@ describe('压缩失败原因分类', () => {
     ['ECONNRESET', 'upstream_unavailable'],
   ] as const)('上游不可用：%s', (message, expected) => {
     expect(classifyCompactionFailureMessage(message)).toBe(expected);
+  });
+
+  it.each([
+    // 压缩链路三条超时来源的真实文案：总/单批截止、generate 兜底、HTTP 传输层。
+    // 它们都不含 429/5xx 措辞，旧实现会归成 `unknown`，通知退化成「本次压缩未能完成」。
+    ['compaction LLM timeout (120000ms)', 'upstream_unavailable'],
+    ['compaction LLM timeout (200000ms, chunk 2/3)', 'upstream_unavailable'],
+    ['upstream generate timeout (180000ms)', 'upstream_unavailable'],
+    ['Timed out waiting for response headers', 'upstream_unavailable'],
+    ['Timed out waiting for response data', 'upstream_unavailable'],
+  ] as const)('超时归入上游不可用（否则文案退化成 unknown）：%s', (message, expected) => {
+    expect(classifyCompactionFailureMessage(message)).toBe(expected);
+  });
+
+  it('超时文案不得进入重试白名单：超时重试只会重复计费', () => {
+    // 分类（给用户行动指引）与重试（预算决策）是两件事，必须分开维护。
+    for (const message of [
+      'compaction LLM timeout (120000ms)',
+      'upstream generate timeout (180000ms)',
+      'Timed out waiting for response headers',
+    ]) {
+      expect(TRANSIENT_MESSAGE_PATTERNS.some((pattern) => pattern.test(message))).toBe(false);
+    }
   });
 
   it.each([

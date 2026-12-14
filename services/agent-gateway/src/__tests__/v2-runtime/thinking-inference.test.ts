@@ -33,15 +33,14 @@ describe('thinking inference for matcher-based platforms', () => {
     expect(result?.moonshot).toMatchObject({ thinking: { type: 'enabled' } });
   });
 
-  it('infers MiMo thinking and effort from its catalog matcher', () => {
+  it('infers MiMo effort from its catalog matcher', () => {
     const result = buildProviderOptions({
       thinking: thinking('mimo', 'mimo-v2.5-pro', false),
       model: 'mimo-v2.5-pro',
     });
-    expect(result?.mimo).toMatchObject({
-      thinking: { type: 'enabled' },
-      reasoning_effort: 'medium',
-    });
+    // 开启思考只发力度，不硬发 `thinking: { type: 'enabled' }`（与 DeepSeek 一致）。
+    expect(result?.mimo).not.toHaveProperty('thinking');
+    expect(result?.mimo).toMatchObject({ reasoning_effort: 'medium' });
   });
 
   it('returns undefined for a model without thinking support', () => {

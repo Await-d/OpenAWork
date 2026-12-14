@@ -9,6 +9,8 @@
  * POST   /sessions/:sessionId/composer-queue/:itemId/claim   独占发送权（多端互斥）
  * DELETE /sessions/:sessionId/composer-queue/:itemId/claim   交还发送权（发送失败）
  * PATCH  /sessions/:sessionId/composer-queue/:itemId/attachments  回填附件跨端引用
+ * PATCH  /sessions/:sessionId/composer-queue/:itemId/delivery     设置投递语义（排队 / 立刻发送）
+ * PATCH  /sessions/:sessionId/composer-queue/order                调整排队顺序（整队下发）
  * ```
  *
  * 归属校验与会话子域保持一致：未拥有该会话一律 404 而非 403，避免会话 id 可探测。
@@ -58,8 +60,10 @@ import {
   enqueueComposerQueueItem,
   getComposerQueueItem,
   listComposerQueueItems,
+  COMPOSER_QUEUE_REORDER_MAX_ITEMS,
   releaseComposerQueueItem,
   removeComposerQueueItem,
+  reorderComposerQueueItems,
   setComposerQueueItemDeliveryMode,
   updateComposerQueueItemAttachments,
   type ComposerQueueAttachment,
@@ -141,6 +145,17 @@ const updateAttachmentsBodySchema = z.object({
  */
 const updateDeliveryBodySchema = z.object({
   deliveryMode: z.enum(['queued', 'steering']),
+});
+
+/**
+ * 重排队列的请求体。
+ *
+ * 传的是**整队 id 顺序**而不是「把 X 移动到第 N 位」：服务端据此做一次「同集校验 +
+ * 全量赋值」，既不会因为并发入队把某条甩到队尾，也让同一个请求天然可重放（客户端重试
+ * 幂等）。
+ */
+const reorderBodySchema = z.object({
+  itemIds: z.array(z.string().min(1).max(200)).min(1).max(COMPOSER_QUEUE_REORDER_MAX_ITEMS),
 });
 
 /**
@@ -357,6 +372,57 @@ export async function registerSessionComposerQueueRoutes(app: FastifyInstance): 
       publishQueueChanged({ reason: 'enqueued', sessionId, userId: user.sub });
       step.succeed(undefined, { deliveryMode: item.deliveryMode });
       return reply.send({ ok: true, item: toItemPayload(item) });
+    },
+  );
+
+  /**
+   * 调整排队顺序。
+   *
+   * 请求体是**整队 id 顺序**：客户端在面板上做「上移 / 下移」后把新顺序整体下发。服务端
+   * 校验它与当前队列**完全同集**（长度与元素都一致），不一致就回 409 —— 那意味着客户端
+   * 手里是一份过期快照（另一端刚入队 / 消费过），此时按残缺名单重排会把没列进去的条目
+   * 静默甩到队尾。客户端收到 409 应重新水合，而不是重试。
+   *
+   * 为什么值得一条独立路由：排队顺序直接决定「回合收尾先发哪一条」，而客户端此前只能
+   * 用「移除 + 重新入队」模拟（会丢附件跨端引用、会改 `enqueuedAt`、还会触发一次多余的
+   * 唤醒）。
+   */
+  app.patch(
+    '/sessions/:sessionId/composer-queue/order',
+    { onRequest: [requireAuth] },
+    async (request: FastifyRequest, reply: FastifyReply) => {
+      const user = request.user as JwtPayload;
+      const { sessionId } = parseParams(sessionParamsSchema, request.params);
+      const { step } = startRequestWorkflow(request, 'session.composer_queue.reorder', undefined, {
+        sessionId,
+      });
+      const body = parseBody(reorderBodySchema, request.body);
+
+      assertSessionOwnership(sessionId, user.sub);
+      const result = reorderComposerQueueItems({
+        itemIds: body.itemIds,
+        now: Date.now(),
+        sessionId,
+        userId: user.sub,
+      });
+      if (result.status === 'stale') {
+        // 409 而非 404：条目集合本身没问题，是**客户端快照**与当前队列不一致。
+        // 让调用方去重读，而不是把它当成「条目已消失」把本地队列清掉。
+        step.succeed(undefined, { stale: true });
+        return reply.status(409).send({
+          ok: false,
+          error: '待发队列顺序已变化，请重新读取后再调整。',
+          code: 'COMPOSER_QUEUE_ORDER_STALE',
+        });
+      }
+      // 顺序变了就是队列状态变了：另一端的面板必须跟着重排，否则它会按旧顺序展示、
+      // 并在下一次「上移」时把已经错位的顺序再发一遍。
+      publishQueueChanged({ reason: 'reordered', sessionId, userId: user.sub });
+      step.succeed(undefined, { count: result.items.length });
+      return reply.send({
+        ok: true,
+        items: result.items.map((item) => toItemPayload(item)),
+      });
     },
   );
 

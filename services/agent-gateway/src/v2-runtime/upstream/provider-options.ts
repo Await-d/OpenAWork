@@ -16,11 +16,13 @@
  *                   (works for both OpenAI-compatible chat completions and
  *                   native OpenAI Responses models.)
  *   - openrouter  → providerOptions.openrouter.body.reasoning
- *   - deepseek    → providerOptions.deepseek.body.thinking + reasoning_effort
+ *   - deepseek    → providerOptions.deepseek.body.reasoning_effort
+ *                   (开启不硬发 thinking；仅关闭时发 thinking.type='disabled')
  *   - gemini      → providerOptions.gemini.body.google.thinking_config
  *   - qwen        → providerOptions.qwen.body.enable_thinking + thinking_budget
  *   - moonshot    → providerOptions.moonshot.body.thinking
- *   - mimo        → providerOptions.mimo.body.thinking
+ *   - mimo        → providerOptions.mimo.body.reasoning_effort
+ *                   (开启不硬发 thinking；仅关闭时发 thinking.type='disabled')
  *
  * 注：自 catalog 化后，这些分支由 `resolveThinkingStyle(providerType)` 派生的
  * 「风格」驱动(见 `agent-core/provider/catalog.ts`)，新增平台复用已有风格时
@@ -112,10 +114,12 @@ const QWEN_THINKING_BUDGETS: Record<ReasoningEffort, number> = {
 
 // DeepSeek reasoning_effort 映射。
 //
-// 官方文档（OpenAI 格式）把思考控制拆成两个**独立**参数，两者要同时下发：
-//   - `thinking: { type: 'enabled' | 'disabled' }` —— 开关
-//   - `reasoning_effort: 'low' | 'high' | 'max'`  —— 力度
-// 关闭思考时只发 `thinking`、不叠加力度，因此本函数只负责力度这一半。
+// 力度是唯一需要下发的字段：`reasoning_effort: 'low' | 'high' | 'max'`。
+//
+// 开启思考时**不硬发** `thinking: { type: 'enabled' }`：官方默认就是 enabled，
+// 显式开启没有语义增量；而只认标准 OpenAI 字段的第三方中转会因此把请求判成
+// 非标形态（实测中转回显 `x-ailm-thinking-type` 并据此改走不同路由）。
+// 关闭语义仍由 `thinking: { type: 'disabled' }` 显式表达——那个必须发。
 //
 // **省略 `reasoning_effort` 不等于低档**：官方明确「thinking 默认开启，默认 effort
 // 为 high」，所以把 minimal/low 映射成「省略」会让低档位实际拿到 high（方向相反）。
@@ -151,7 +155,7 @@ function deepseekReasoningEffort(effort: ReasoningEffort): string | undefined {
 //                 thinking; gemini-2.5-pro requires a non-zero budget so we
 //                 send a tiny 128 to keep thinking nominally enabled.
 //
-//   gemini-3    → string `thinking_level`. Each sub-model exposes a different
+//   gemini-3+   → string `thinking_level`. Each sub-model exposes a different
 //                 subset:
 //                   gemini-3-flash-image → ['minimal', 'high']
 //                   gemini-3-pro-image   → ['high']
@@ -161,6 +165,12 @@ function deepseekReasoningEffort(effort: ReasoningEffort): string | undefined {
 // Sending a level outside the supported subset (e.g. `low` to pro-image, or
 // `medium` to flash-image) produces a 400 from the upstream. The helpers
 // below clamp the requested effort into the model's supported subset.
+//
+// Which knob applies is decided by the **parsed major version**, never by a
+// `includes('gemini-3')` substring: `gemini-3.1-*`, `gemini-3-*` and future
+// `gemini-4-*` all belong to the `thinking_level` family, while a name the
+// heuristic fails to parse (custom deployment alias, preview codename) must
+// stay on the 2.5 numeric path rather than emit a field upstream rejects.
 // ---------------------------------------------------------------------------
 
 type GeminiThinkingLevel = 'minimal' | 'low' | 'medium' | 'high';
@@ -172,8 +182,35 @@ const GEMINI_LEVEL_RANK: Record<GeminiThinkingLevel, number> = {
   high: 3,
 };
 
+interface GeminiModelVersion {
+  readonly major: number;
+  readonly minor: number;
+}
+
+/**
+ * 解析 Gemini 模型号里的版本（`gemini-3-pro` / `gemini-3.1-flash` /
+ * `models/gemini-2.5-pro` / `google/gemini-2-5-flash`）。解析不出来时返回
+ * `undefined`——调用方必须把「未知」当成「不是 3.x」，走保守的 2.5 分支。
+ */
+function googleModelVersion(apiId: string): GeminiModelVersion | undefined {
+  // 字符类里的 `-` 放在末尾就是字面量，无需转义（`[.\-]` 会触发
+  // `no-useless-escape`）。
+  const match = /gemini-(\d+)(?:[.-](\d+))?/.exec(apiId.toLowerCase());
+  if (!match) return undefined;
+  const major = Number(match[1]);
+  if (!Number.isFinite(major)) return undefined;
+  const minorRaw = match[2];
+  const minor = minorRaw === undefined ? 0 : Number(minorRaw);
+  return { major, minor: Number.isFinite(minor) ? minor : 0 };
+}
+
+/** 3.x 及以上用字符串 `thinking_level`；2.5 及以下、以及无法解析的模型用数值预算。 */
+function googleUsesThinkingLevel(apiId: string): boolean {
+  return (googleModelVersion(apiId)?.major ?? 0) >= 3;
+}
+
 function googleThinkingLevels(apiId: string): readonly GeminiThinkingLevel[] {
-  if (!apiId.includes('gemini-3')) {
+  if (!googleUsesThinkingLevel(apiId)) {
     // gemini-2.5 and below — fallback when callers ask "what level subset?"
     return ['low', 'high'];
   }
@@ -185,13 +222,18 @@ function googleThinkingLevels(apiId: string): readonly GeminiThinkingLevel[] {
 
 function googleThinkingBudgetMax(apiId: string): number {
   // gemini-2.5-pro (non-flash) accepts up to 32_768; everything else 24_576.
-  if (apiId.includes('2.5') && apiId.includes('pro') && !apiId.includes('flash')) {
-    return 32_768;
-  }
-  return 24_576;
+  const version = googleModelVersion(apiId);
+  const id = apiId.toLowerCase();
+  const is25Pro =
+    version?.major === 2 && version.minor === 5 && id.includes('pro') && !id.includes('flash');
+  return is25Pro ? 32_768 : 24_576;
 }
 
 function googleThinkingLevelForEffort(apiId: string, effort: ReasoningEffort): GeminiThinkingLevel {
+  // `none`（用户把思考等级拉到关闭）在 Gemini 上没有「零思考」档位：gemini-3+
+  // 只认 thinking_level 字符串，落到模型支持的最低档。此前 `none` 会掉进下面的
+  // else 分支被判成 `high`——「关闭思考」反而发最高档。
+  if (effort === 'none') return googleThinkingLowestLevel(apiId);
   const supported = googleThinkingLevels(apiId);
   // Map our 5-tier effort onto the 4-tier Gemini level scale.
   const requestedLevel: GeminiThinkingLevel =
@@ -212,6 +254,10 @@ function googleThinkingLevelForEffort(apiId: string, effort: ReasoningEffort): G
 }
 
 function googleThinkingBudgetForEffort(apiId: string, effort: ReasoningEffort): number {
+  // `none` 用模型能接受的最小预算：gemini-2.5-pro 不接受 0（回落 128），
+  // 其余 2.5 变体接受 0 作为「完全关闭」。直接查预算表会把 2.5-pro 发成 0，
+  // 被上游拒。
+  if (effort === 'none') return googleSmallThinkingBudget(apiId);
   const max = googleThinkingBudgetMax(apiId);
   if (effort === 'xhigh') return max;
   return Math.min(GEMINI_THINKING_BUDGETS[effort], max);
@@ -228,6 +274,35 @@ function googleSmallThinkingBudget(apiId: string): number {
   // gemini-2.5-pro doesn't support thinking_budget=0 — drop to the smallest
   // legal non-zero budget. Other 2.5 variants accept 0 as "off".
   return googleThinkingBudgetMax(apiId) === 32_768 ? 128 : 0;
+}
+
+/**
+ * Gemini OpenAI 兼容层接受的 `reasoning_effort` 档位（官方把 effort 映射到
+ * thinking_level / thinking_budget，但只暴露 low / medium / high 三档）。
+ *
+ * `minimal` 收敛到 low，`xhigh` / `max` 收敛到 high；`none` 返回 `undefined`——
+ * 关闭语义由 `google.thinking_config` 的最低档表达，再发一个 effort 反而会把
+ * 思考拉回来。
+ *
+ * 为什么要与 `google.thinking_config` **双发**：Gemini 官方端点两个字段都认，
+ * 但第三方中转（one-api / new-api 系）普遍只解析标准 OpenAI 字段，会把 `google`
+ * 这类顶层扩展静默丢掉。只发 `google` 时，中转后台会显示「未检测到思考档位」，
+ * 转发给 Gemini 的请求也可能不带任何思考配置。两者同源同值，直连与中转都能拿到。
+ */
+function geminiReasoningEffort(effort: ReasoningEffort): 'low' | 'medium' | 'high' | undefined {
+  switch (effort) {
+    case 'none':
+      return undefined;
+    case 'minimal':
+    case 'low':
+      return 'low';
+    case 'medium':
+      return 'medium';
+    case 'high':
+    case 'xhigh':
+    case 'max':
+      return 'high';
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -420,12 +495,9 @@ function isAnthropicReasoningModel(id: string): boolean {
 
 // Gemini major.minor >= 2.5 视为思考模型（2.5 / 3.x / 未来 4.x...）。
 function isGeminiReasoningModel(id: string): boolean {
-  const match = /gemini-(\d+)(?:\.(\d+))?/.exec(id);
-  if (!match) return false;
-  const major = Number(match[1]);
-  const minor = match[2] !== undefined ? Number(match[2]) : 0;
-  if (!Number.isFinite(major) || !Number.isFinite(minor)) return false;
-  return major > 2 || (major === 2 && minor >= 5);
+  const version = googleModelVersion(id);
+  if (!version) return false;
+  return version.major > 2 || (version.major === 2 && version.minor >= 5);
 }
 
 function supportsOpenRouterReasoning(model: string): boolean {
@@ -847,10 +919,14 @@ export function buildProviderOptions(input: {
           body: { thinking: { type: 'disabled' } },
         });
       }
-      // DeepSeek API 支持 thinking + reasoning_effort 两个参数：
-      //   - thinking: { type: 'enabled' } 开启思维链（开关）
-      //   - reasoning_effort: 'low' | 'high' | 'max' 控制推理力度
-      // 两者并存是官方 OpenAI 格式规范，不可只留其一。
+      // 力度：`reasoning_effort` 是唯一需要下发的字段。
+      //
+      // **不再硬发 `thinking: { type: 'enabled' }`**：DeepSeek 官方默认 thinking
+      // 就是 enabled，显式开启没有语义增量；反而会让「只认标准 OpenAI 字段」的
+      // 第三方中转把请求判成非标形态（实测中转会回显 `x-ailm-thinking-type`，
+      // 并据此走不同的路由/计费路径）。关闭语义仍由上面的
+      // `thinking: { type: 'disabled' }` 显式表达——那个必须发，否则上游按默认
+      // 开启处理，用户关不掉。
       const effort: ReasoningEffort =
         thinkingConfig.type === 'adaptive'
           ? 'medium'
@@ -858,11 +934,11 @@ export function buildProviderOptions(input: {
             ? thinking.effort
             : 'medium';
       const effortParam = deepseekReasoningEffort(effort);
+      if (effortParam === undefined) {
+        return undefined;
+      }
       return providerOptions(modelInfo, {
-        body: {
-          thinking: { type: 'enabled' },
-          ...(effortParam ? { reasoning_effort: effortParam } : {}),
-        },
+        body: { reasoning_effort: effortParam },
       });
     }
 
@@ -871,7 +947,7 @@ export function buildProviderOptions(input: {
       // 顶层字段 google.thinking_config 传递。注意：extra_body 是旧 OpenAI 客户端库
       // 客户端库的概念，原生 HTTP 请求不应包含 extra_body 包裹层。
       if (thinkingConfig.type === 'disabled') {
-        if (model.includes('gemini-3')) {
+        if (googleUsesThinkingLevel(model)) {
           // gemini-3 only accepts thinking_level (string), not numeric
           // thinking_budget. Use the lowest supported level for "off".
           return providerOptions(modelInfo, {
@@ -888,13 +964,15 @@ export function buildProviderOptions(input: {
           },
         });
       }
-      const effort: ReasoningEffort =
-        thinkingConfig.type === 'adaptive'
-          ? 'medium'
-          : isExtendedConfig && thinking.effort
-            ? thinking.effort
-            : 'medium';
-      if (model.includes('gemini-3')) {
+      // 力度来源优先级：显式 effort > 缺省 medium。
+      // `adaptive` 只是「开关形态」，不该吞掉用户选的具体档位——此前它被硬编码成
+      // `medium`，用户设 xhigh / high 时会被静默降成 medium（表现为「设了没生效」）。
+      const effort: ReasoningEffort = (isExtendedConfig ? thinking.effort : undefined) ?? 'medium';
+      // 与 `google.thinking_config` 双发：第三方中转只解析标准 OpenAI 字段，
+      // 只发 `google` 会被中转丢掉（实测中转回显的顶层键里有 `google`，
+      // 但它的档位解析为空）。两者同源同值，直连与中转都能拿到档位。
+      const reasoningEffort = geminiReasoningEffort(effort);
+      if (googleUsesThinkingLevel(model)) {
         return providerOptions(modelInfo, {
           body: {
             google: {
@@ -903,6 +981,7 @@ export function buildProviderOptions(input: {
                 thinking_level: googleThinkingLevelForEffort(model, effort),
               },
             },
+            ...(reasoningEffort === undefined ? {} : { reasoning_effort: reasoningEffort }),
           },
         });
       }
@@ -914,6 +993,7 @@ export function buildProviderOptions(input: {
               thinking_budget: googleThinkingBudgetForEffort(model, effort),
             },
           },
+          ...(reasoningEffort === undefined ? {} : { reasoning_effort: reasoningEffort }),
         },
       });
     }
@@ -947,8 +1027,11 @@ export function buildProviderOptions(input: {
       if (!catalogModelSupportsThinking(providerType, model)) {
         return undefined;
       }
-      // MiMo V2.5+ 支持 reasoning_effort 参数（low/medium/high），
-      // 在 thinking 开启时一并下发，与 DeepSeek "deepseek" 格式一致。
+      // MiMo V2.5+ 支持 reasoning_effort 参数（low/medium/high）。
+      //
+      // 与 DeepSeek 同一处理：**只发力度，不硬发 `thinking: { type: 'enabled' }`**。
+      // 开关字段冗余，且会让「只认标准 OpenAI 字段」的第三方中转把请求判成非标
+      // 形态。关闭语义仍由下面通用分支的 `thinking: { type: 'disabled' }` 表达。
       if (providerType === 'mimo' && thinkingConfig.type !== 'disabled') {
         const effort: ReasoningEffort =
           thinkingConfig.type === 'adaptive'
@@ -968,10 +1051,7 @@ export function buildProviderOptions(input: {
               return sorted[0] as ReasoningEffort;
             })();
         return providerOptions(modelInfo, {
-          body: {
-            thinking: { type: 'enabled' },
-            reasoning_effort: mimoEffort,
-          },
+          body: { reasoning_effort: mimoEffort },
         });
       }
       return providerOptions(modelInfo, {
@@ -1040,7 +1120,7 @@ export function buildBaseProviderOptions(input: {
       usage: { include: true },
       // OpenRouter expects snake_case `prompt_cache_key`.
       ...(input.sessionId ? { prompt_cache_key: input.sessionId } : {}),
-      ...(model.includes('gemini-3') ? { reasoning: { effort: 'high' } } : {}),
+      ...(googleUsesThinkingLevel(model) ? { reasoning: { effort: 'high' } } : {}),
     });
   }
 

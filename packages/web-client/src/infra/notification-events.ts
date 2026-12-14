@@ -111,6 +111,28 @@ export interface ComposerQueueChangedFrame {
   type: 'composer_queue.changed';
 }
 
+/**
+ * 工作区文件变化（脏标记）。
+ *
+ * 两个来源共用这一帧：`/workspace/git/*` 写路由（用户在面板里暂存 / 丢弃 / 提交）与
+ * agent 在会话里直接写盘。后者不经过任何 git 路由，是「面板列表陈旧 → 点丢弃连带丢掉
+ * agent 刚写的改动」那条数据损失路径的根源。
+ *
+ * 只带 `workspaceRoot` + `reason`，**不带 entries**：服务端是唯一真相源，客户端重读
+ * `GET /workspace/git/status`（ETag 未变时是 304 空体，成本接近零）。
+ */
+export type WorkspaceFilesChangeReason = 'git_write' | 'tool_write';
+
+export interface WorkspaceFilesChangedFrame {
+  reason: WorkspaceFilesChangeReason;
+  /** 变化涉及的工作区根；消费方按它过滤，别的会话的工作区与当前面板无关。 */
+  workspaceRoot: string;
+  /** 触发变化的会话；后台 / 无会话来源时为 `null`。 */
+  sessionId: string | null;
+  timestamp: number;
+  type: 'workspace.files.changed';
+}
+
 export interface NotificationEventsHandlers {
   onChange?(event: NotificationChangedEvent): void;
   /** 待发队列脏标记：调用方按 `sessionId` 过滤后重读该会话的队列全量。 */
@@ -118,6 +140,8 @@ export interface NotificationEventsHandlers {
   onError?(error: Error): void;
   onSessionStateChanged?(event: SessionStateChangedFrame): void;
   onSnapshot?(snapshot: NotificationEventsSnapshot): void;
+  /** 工作区文件脏标记：调用方按 `workspaceRoot` 过滤后重读 git status。 */
+  onWorkspaceFilesChanged?(event: WorkspaceFilesChangedFrame): void;
   onStatusChange?(status: NotificationEventsStatus): void;
 }
 
@@ -314,6 +338,17 @@ export function createNotificationEventsConnection(input: {
       // 待发队列脏标记：同样与 `notification.*` 无关，用宽化比较而不是往判别联合里加成员
       // （理由同上）。只校验 `sessionId` —— `reason` 是诊断字段，未识别的取值也应当转发：
       // 网关将来新增 reason 时，老客户端仍应触发一次重读，而不是默默丢掉事件。
+      // 工作区文件脏标记：同样用宽化比较（理由同上）。只校验 `workspaceRoot` ——
+      // `reason` 是诊断字段，未识别的取值也应当转发：网关将来新增来源时，老客户端仍应
+      // 触发一次重读，而不是默默丢掉事件。
+      if ((frame as { type: string }).type === 'workspace.files.changed') {
+        const filesFrame = frame as unknown as WorkspaceFilesChangedFrame;
+        if (typeof filesFrame.workspaceRoot === 'string' && filesFrame.workspaceRoot.length > 0) {
+          safeInvoke(() => handlers.onWorkspaceFilesChanged?.(filesFrame));
+        }
+        return;
+      }
+
       if ((frame as { type: string }).type === 'composer_queue.changed') {
         const queueFrame = frame as unknown as ComposerQueueChangedFrame;
         if (typeof queueFrame.sessionId === 'string' && queueFrame.sessionId.length > 0) {

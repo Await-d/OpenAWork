@@ -33,12 +33,7 @@ import {
 } from '../workspace/companion-settings.js';
 import { resolveUnboundSessionWorkspaceFallback } from '../workspace/workspace-safety.js';
 import { buildCapabilityContext } from './capabilities.js';
-import {
-  CLARIFY_LSP_TOOL_GUIDANCE_SYSTEM_PROMPT,
-  LSP_TOOL_GUIDANCE_SYSTEM_PROMPT,
-  ORCHESTRATOR_AGENT_IDS,
-  YOLO_MODE_SYSTEM_PROMPT,
-} from './stream-system-prompts.js';
+import { ORCHESTRATOR_AGENT_IDS, YOLO_MODE_SYSTEM_PROMPT } from './stream-system-prompts.js';
 import { resolveDialogueModePromptForRequest } from '../prompt/resolve-dialogue-mode-prompt.js';
 import type { SessionRuntimePolicy } from '../session/session-runtime-policy.js';
 
@@ -126,7 +121,6 @@ export interface AssembledStreamPromptContext {
   dynamicAgentPrompt: string | null;
   effectiveAgentId: string;
   injectedPrompt: string | null;
-  lspGuidance: string | null;
   runtimePolicy: SessionRuntimePolicy;
   startWorkContext: string | null;
   webSearchEnabled: boolean;
@@ -196,12 +190,6 @@ export async function assembleStreamPromptContext(
   // Command templates (oh-my-opencode builtin-commands pattern):
   // Detect active command context from session metadata and inject workflow instructions.
   const commandContext = detectActiveCommandContext(input.sessionContext.metadataJson);
-  const lspGuidance =
-    runtimePolicy.includeLspGuidance && input.interactionModes.dialogueMode !== undefined
-      ? input.interactionModes.dialogueMode === 'clarify'
-        ? CLARIFY_LSP_TOOL_GUIDANCE_SYSTEM_PROMPT
-        : LSP_TOOL_GUIDANCE_SYSTEM_PROMPT
-      : null;
   const dialogueModePrompt = resolveDialogueModePromptForRequest({
     userId: input.user.sub,
     dialogueMode: input.interactionModes.dialogueMode,
@@ -234,7 +222,6 @@ export async function assembleStreamPromptContext(
     dynamicAgentPrompt,
     effectiveAgentId,
     injectedPrompt,
-    lspGuidance,
     runtimePolicy,
     startWorkContext,
     webSearchEnabled,

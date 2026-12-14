@@ -113,11 +113,20 @@ describe('runUpstreamStream', () => {
         name: 'read',
         result: { type: 'json', value: { ok: true } },
       }),
-      OpenCodeLLM.LLMEvent.providerError({ message: 'provider failed' }),
+      OpenCodeLLM.LLMEvent.providerError({
+        message: 'provider failed',
+        retryable: true,
+        classification: 'payload-too-large',
+      }),
     ]);
+    const failures: Error[] = [];
 
     const chunks = await collect(
-      runUpstreamStream({ model, messages: [OpenCodeLLM.Message.user('q')] }),
+      runUpstreamStream({
+        model,
+        messages: [OpenCodeLLM.Message.user('q')],
+        onFailure: (error) => failures.push(error),
+      }),
     );
     const result = chunks.find((chunk) => chunk.type === 'tool_result');
     expect(result?.type).toBe('tool_result');
@@ -126,6 +135,32 @@ describe('runUpstreamStream', () => {
       expect(result.isError).toBe(false);
     }
     expect(chunks.some((chunk) => chunk.type === 'error')).toBe(true);
+    expect(failures).toHaveLength(1);
+    expect(failures[0]).toMatchObject({
+      name: 'UpstreamStreamProviderError',
+      message: 'provider failed',
+      retryable: true,
+      classification: 'payload-too-large',
+    });
+  });
+
+  it('maps missing and unknown finish reasons to error rather than success', async () => {
+    for (const reason of [undefined, 'unknown', 'other', 'unrecognized']) {
+      mockNativeStream([
+        {
+          type: 'finish',
+          ...(reason === undefined ? {} : { reason: { normalized: reason } }),
+        } as unknown as OpenCodeLLM.LLMEvent,
+      ]);
+
+      const chunks = await collect(
+        runUpstreamStream({ model, messages: [OpenCodeLLM.Message.user('q')] }),
+      );
+      expect(chunks.findLast((chunk) => chunk.type === 'done')).toMatchObject({
+        type: 'done',
+        stopReason: 'error',
+      });
+    }
   });
 
   it('emits a stable stall error after an idle native stream', async () => {

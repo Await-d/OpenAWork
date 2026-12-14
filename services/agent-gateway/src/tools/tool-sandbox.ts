@@ -43,6 +43,7 @@ import {
 import { isTaskToolName } from '../task/task-tools.js';
 import { teamWorkspaceManageToolDefinition } from '../team/team-workspace-admin-tools.js';
 import { invalidateWorkspaceFileIndexForToolCall } from '../workspace/workspace-file-index-invalidation.js';
+import { publishWorkspaceFilesDirtyForSession } from '../workspace/workspace-files-events-bus.js';
 import {
   ensureIgnoreRulesLoadedForPath,
   getSessionWorkingDirectory,
@@ -763,6 +764,22 @@ export interface SandboxExecuteOptions {
   readonly scriptConsumedOutput?: boolean;
 }
 
+/**
+ * 取「这次工具调用改动了哪个工作区根」—— 只用于发脏标记，不参与任何权限判定。
+ *
+ * 解析不出（无绑定 / 会话已删除）时返回空串，由 `publishWorkspaceFilesDirty` 直接跳过：
+ * 这条路径跑在工具执行的 `finally` 里，任何失败都不能覆盖工具本身的结果。
+ * SSH 绑定会话的「工作目录」是远端路径，本地没有对应仓库 —— 也会在 `stat` 失败时返回空串，
+ * 面板侧本来就不支持远端仓库（`ssh-guard`），因此不发是对的。
+ */
+function resolveDirtySignalWorkspaceRoot(sessionId: string): string {
+  try {
+    return getSessionWorkspaceRoot(sessionId) ?? '';
+  } catch {
+    return '';
+  }
+}
+
 export class ToolSandbox {
   private readonly registry: ToolRegistry;
   private readonly whitelist: Set<string>;
@@ -859,6 +876,14 @@ export class ToolSandbox {
           ? resolveInvokeEffectiveToolName(request, sessionId)
           : rewriteLegacyToolRequest(request.toolName, request.rawInput).toolName;
       invalidateWorkspaceFileIndexForToolCall(sessionId, effectiveToolName);
+      // 同一个判定再推一条「工作区文件变了」脏标记：源代码管理面板靠它把陈旧窗口
+      // 从 8s 轮询压到毫秒级。复用同一份可写工具名单，只读工具不发（否则等于把
+      // 轮询退化成「每次工具调用都读一次 status」）。
+      publishWorkspaceFilesDirtyForSession({
+        reason: 'tool_write',
+        sessionId,
+        workspaceRoot: resolveDirtySignalWorkspaceRoot(sessionId),
+      });
     }
   }
 

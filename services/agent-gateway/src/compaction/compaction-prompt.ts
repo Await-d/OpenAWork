@@ -10,7 +10,7 @@
  * - 9 structured sections matching Claude Code's prompt quality
  * - No `<analysis>` drafting scratchpad: it is stripped before injection, so
  *   asking for it only doubles output tokens and latency (the compaction call
- *   has a hard 120s budget). `stripAnalysisBlock` is kept for legacy output.
+ *   has a bounded per-chunk budget). `stripAnalysisBlock` is kept for legacy output.
  * - Anchor-update mode: when previousSummary exists, the model merges
  *   new facts into the existing summary instead of re-summarizing from
  *   scratch (prevents detail loss across multiple compaction rounds)
@@ -83,7 +83,7 @@ export const COMPACTION_SYSTEM_PROMPT = `你是一个针对编程会话的上下
  * 输出模板：九段结构化摘要。
  *
  * **不要求 `<analysis>` 草稿段**：那段内容在落库前会被 `stripAnalysisBlock`
- * 整段丢弃，写它等于把输出 token 与延迟白白翻倍；压缩调用已有 120s 总时限，
+ * 整段丢弃，写它等于把输出 token 与延迟白白翻倍；压缩调用有单批时限，
  * 慢 relay 上这段草稿正是超时的直接推手。信息密度靠九段本身保证，不靠草稿。
  */
 const COMPACTION_OUTPUT_TEMPLATE = `你的摘要应包含以下章节：

@@ -81,7 +81,7 @@ describe('createCommandsClient', () => {
     );
   });
 
-  it('execute 会为命令执行使用更长的超时时间', async () => {
+  it('execute 对普通命令使用默认墙钟上限', async () => {
     globalThis.fetch = vi.fn(async () => {
       return {
         ok: true,
@@ -95,7 +95,29 @@ describe('createCommandsClient', () => {
     expect(globalThis.fetch).toHaveBeenCalledWith(
       'http://localhost:3000/sessions/session-1/commands/execute',
       expect.objectContaining({
+        // 压缩的长预算不该连带抬高普通命令：挂住的命令不该让用户等 12 分钟。
         timeoutMs: 120000,
+      }),
+    );
+  });
+
+  it('execute 对 /compact 使用更长的墙钟上限（必须大于网关 600s 预算）', async () => {
+    globalThis.fetch = vi.fn(async () => {
+      return {
+        ok: true,
+        json: async () => ({ result: { events: [] } }),
+      } as unknown as Response;
+    }) as typeof fetch;
+
+    const client = createCommandsClient('http://localhost:3000');
+    await client.execute('token-1', 'session-1', 'slash-compact', { rawInput: '/compact' });
+
+    expect(globalThis.fetch).toHaveBeenCalledWith(
+      'http://localhost:3000/sessions/session-1/commands/execute',
+      expect.objectContaining({
+        // 网关 MAX_COMPACTION_LLM_TIMEOUT_MS = 600s；客户端必须留出余量，
+        // 否则 /compact 会被客户端先掐断，而网关仍在跑。
+        timeoutMs: 720000,
       }),
     );
   });

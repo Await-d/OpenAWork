@@ -30,6 +30,18 @@ import { logGatewayWarn } from '../../infra/gateway-logger.js';
 
 type NativeToolSet = Record<string, ToolDefinition>;
 
+class UpstreamStreamProviderError extends Error {
+  readonly retryable?: boolean;
+  readonly classification?: OpenCodeLLM.ProviderErrorEvent['classification'];
+
+  constructor(event: OpenCodeLLM.ProviderErrorEvent) {
+    super(event.message);
+    this.name = 'UpstreamStreamProviderError';
+    if (event.retryable !== undefined) this.retryable = event.retryable;
+    if (event.classification !== undefined) this.classification = event.classification;
+  }
+}
+
 export interface RunUpstreamStreamInput {
   readonly model: OpenCodeLLM.Model;
   readonly modelId?: string;
@@ -40,6 +52,9 @@ export interface RunUpstreamStreamInput {
   readonly sessionId?: string;
   readonly signal?: AbortSignal;
   readonly idleTimeoutMs?: number;
+  readonly httpChunkTimeoutMs?: number;
+  readonly includeToolDeclarations?: boolean;
+  readonly promptCacheKey?: string | false;
   readonly system?: string | SystemPart | SystemPart[];
   readonly temperature?: number;
   readonly maxOutputTokens?: number;
@@ -56,11 +71,13 @@ export interface RunUpstreamStreamInput {
   readonly thinking?: ThinkingConfig | ExtendedThinkingConfig;
   readonly litellmProxy?: boolean;
   readonly maxRetries?: number;
+  readonly onFailure?: (error: Error) => void;
   readonly onFinish?: (info: {
     readonly finishReason: string | undefined;
     readonly providerMetadata?: OpenCodeLLM.ProviderMetadata;
     readonly usage: {
       readonly inputTokens: number | undefined;
+      readonly nonCachedInputTokens?: number | undefined;
       readonly outputTokens: number | undefined;
       readonly totalTokens: number | undefined;
       readonly reasoningTokens?: number | undefined;
@@ -111,12 +128,11 @@ const FINISH_REASON_TO_STOP: Record<string, StreamDoneChunk['stopReason']> = {
   'tool-calls': 'tool_use',
   'content-filter': 'error',
   error: 'error',
-  other: 'end_turn',
-  unknown: 'end_turn',
+  unknown: 'error',
 };
 
 function mapFinishReason(value: string | undefined): StreamDoneChunk['stopReason'] {
-  return value === undefined ? 'end_turn' : (FINISH_REASON_TO_STOP[value] ?? 'end_turn');
+  return value === undefined ? 'error' : (FINISH_REASON_TO_STOP[value] ?? 'error');
 }
 
 function hasToolCallsInHistory(messages: readonly Message[]): boolean {
@@ -250,6 +266,9 @@ function reportFinish(
       ...(providerMetadata === undefined ? {} : { providerMetadata }),
       usage: {
         inputTokens: usage.inputTokens,
+        ...(usage.nonCachedInputTokens === undefined
+          ? {}
+          : { nonCachedInputTokens: usage.nonCachedInputTokens }),
         outputTokens: usage.outputTokens,
         totalTokens: usage.totalTokens,
         reasoningTokens: usage.reasoningTokens,
@@ -497,16 +516,16 @@ function makeMapper(
           'service_tier',
         );
         if (serviceTier !== undefined) diagnostics.openaiServiceTier = serviceTier;
-        reportFinish(input, state, event.reason.normalized, event.usage, event.providerMetadata);
+        const finishReason = event.reason?.normalized;
+        reportFinish(input, state, finishReason, event.usage, event.providerMetadata);
         if (state.doneEmitted) return [];
         state.doneEmitted = true;
         diagnostics.sawDone = true;
         input.onDiagnostics?.(diagnosticsSnapshot(diagnostics));
-        return [
-          { type: 'done', stopReason: mapFinishReason(event.reason.normalized), ...meta({}) },
-        ];
+        return [{ type: 'done', stopReason: mapFinishReason(finishReason), ...meta({}) }];
       }
       case 'provider-error':
+        input.onFailure?.(new UpstreamStreamProviderError(event));
         diagnostics.sawError = true;
         // provider-error 是终态（对齐 opencode 的 `providerFailed` 语义）：
         // 标记 done 后，流尾部的「无终态事件」兜底检查不会再叠加一条
@@ -657,7 +676,12 @@ export function runUpstreamStream(input: RunUpstreamStreamInput): NativeUpstream
           ...part,
           text: sanitizeSurrogates(part.text),
         }));
-  const toolDeclarations = resolveUpstreamToolDeclarations(input, transformedMessages);
+  const toolDeclarations =
+    input.includeToolDeclarations === false
+      ? []
+      : resolveUpstreamToolDeclarations(input, transformedMessages);
+  const promptCacheKey =
+    input.promptCacheKey === false ? undefined : (input.promptCacheKey ?? input.sessionId);
   const diagnosticsReport = () => input.onDiagnostics?.(diagnosticsSnapshot(diagnostics));
   const mapper = makeMapper(input, state, diagnostics);
   const generation = buildGeneration(input);
@@ -691,19 +715,21 @@ export function runUpstreamStream(input: RunUpstreamStreamInput): NativeUpstream
           baseUrl: input.baseURL,
           sessionId: input.sessionId,
         });
+        const chunkTimeout = input.httpChunkTimeoutMs;
         const http =
-          body === undefined && headers === undefined
+          body === undefined && headers === undefined && chunkTimeout === undefined
             ? undefined
             : {
                 ...(body === undefined ? {} : { body }),
                 ...(headers === undefined ? {} : { headers }),
+                ...(chunkTimeout === undefined ? {} : { chunkTimeout }),
               };
         const request = OpenCodeLLM.LLM.request({
           model: input.model,
           ...(system === undefined ? {} : { system }),
           messages: transformedMessages,
           tools: toolDeclarations,
-          ...(input.sessionId === undefined ? {} : { promptCacheKey: input.sessionId }),
+          ...(promptCacheKey === undefined ? {} : { promptCacheKey }),
           ...(resolvedGeneration === undefined ? {} : { generation: resolvedGeneration }),
           ...(providerOptions === undefined ? {} : { providerOptions }),
           ...(http === undefined ? {} : { http }),
@@ -720,6 +746,7 @@ export function runUpstreamStream(input: RunUpstreamStreamInput): NativeUpstream
   let translated: NativeUpstreamStream = retriedSource.pipe(
     Stream.flatMap((event) => Stream.fromIterable(mapper(event))),
     Stream.catch((error) => {
+      input.onFailure?.(error);
       diagnostics.sawError = true;
       state.doneEmitted = true;
       diagnosticsReport();

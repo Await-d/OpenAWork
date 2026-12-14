@@ -12,6 +12,7 @@ import {
 import { lspManager } from '../lsp/router.js';
 import { getPostWriteDiagnostics, postWriteDiagnosticSchema } from './lsp-tools.js';
 import { captureBeforeWriteBackup } from '../session/session-file-backup-store.js';
+import { toModelVisibleBackupRef } from './model-visible-file-backup-ref.js';
 import {
   fuzzyReplace,
   normalizeLineEndings,
@@ -156,7 +157,9 @@ export function createEditTool(
               before: currentContent,
               after: input.newString,
             }),
-            ...(backupBeforeRef ? { backupBeforeRef } : {}),
+            ...(backupBeforeRef
+              ? { backupBeforeRef: toModelVisibleBackupRef(backupBeforeRef) }
+              : {}),
           },
           success: true,
           path: safePath,
@@ -227,7 +230,7 @@ export function createEditTool(
         after: nextContent,
         filediff: {
           ...buildFileDiff({ file: safePath, before: currentContent, after: nextContent }),
-          backupBeforeRef,
+          ...(backupBeforeRef ? { backupBeforeRef: toModelVisibleBackupRef(backupBeforeRef) } : {}),
         },
         success: true,
         path: safePath,

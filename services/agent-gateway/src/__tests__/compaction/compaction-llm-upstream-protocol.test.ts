@@ -1,6 +1,6 @@
 /**
  * Regression: `callCompactionLlm` must forward the resolved
- * `upstreamProtocol` from its `ModelRouteConfig` to `runUpstreamGenerate`.
+ * `upstreamProtocol` from its `ModelRouteConfig` to `runUpstreamStream`.
  *
  * Prior to the fix, every compaction call silently degraded into the AI
  * SDK's default `chat_completions` protocol — breaking users on
@@ -11,13 +11,13 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { Effect } from 'effect';
+import { Stream } from 'effect';
 import type { ModelRouteConfig } from '../../provider/model-router.js';
 import { createCompactionRequestPrefix } from '../../compaction/compaction-request-prefix.js';
 import { createMessagePrefixFingerprints } from '../../routes/stream-model-request.js';
 
 const mocks = vi.hoisted(() => ({
-  runUpstreamGenerate: vi.fn(),
+  runUpstreamStream: vi.fn(),
 }));
 
 vi.mock('../../v2-runtime/upstream/index.js', async (orig) => {
@@ -25,7 +25,7 @@ vi.mock('../../v2-runtime/upstream/index.js', async (orig) => {
   const actual = await (orig() as Promise<UpstreamModule>);
   return {
     ...actual,
-    runUpstreamGenerate: mocks.runUpstreamGenerate,
+    runUpstreamStream: mocks.runUpstreamStream,
   };
 });
 
@@ -48,13 +48,11 @@ function createRoute(overrides?: Partial<ModelRouteConfig>): ModelRouteConfig {
 
 describe('callCompactionLlm — upstreamProtocol forwarding', () => {
   it('reuses the original system, tool declarations and conversation prefix when they fit', async () => {
-    mocks.runUpstreamGenerate.mockReturnValue(
-      Effect.succeed({
-        text: 'summary text',
-        inputTokens: 2,
-        outputTokens: 1,
-        finishReason: 'stop',
-      }),
+    mocks.runUpstreamStream.mockReturnValue(
+      Stream.fromIterable([
+        { type: 'text_delta', delta: 'summary text' },
+        { type: 'done', stopReason: 'end_turn' },
+      ]),
     );
     const system = [
       {
@@ -85,12 +83,12 @@ describe('callCompactionLlm — upstreamProtocol forwarding', () => {
         messages: [nativeMessage],
       },
     });
-    const request = mocks.runUpstreamGenerate.mock.calls[0]?.[0] as
+    const request = mocks.runUpstreamStream.mock.calls[0]?.[0] as
       | {
           system?: unknown;
           messages?: unknown[];
           tools?: unknown;
-          preserveRequestPrefix?: boolean;
+          includeToolDeclarations?: boolean;
         }
       | undefined;
     expect(request?.system).toEqual([...system, { type: 'text', text: expect.any(String) }]);
@@ -98,17 +96,15 @@ describe('callCompactionLlm — upstreamProtocol forwarding', () => {
     expect(request?.messages?.[0]).toBe(nativeMessage);
     expect(request?.messages?.[1]).toMatchObject({ role: 'user' });
     expect(request?.tools).toBe(tools);
-    expect(request?.preserveRequestPrefix).toBe(true);
+    expect(request?.includeToolDeclarations).toBe(true);
   });
 
   it('rejects mismatched cache prefixes and uses the history-reconstruction fallback', async () => {
-    mocks.runUpstreamGenerate.mockReturnValue(
-      Effect.succeed({
-        text: 'summary text',
-        inputTokens: 2,
-        outputTokens: 1,
-        finishReason: 'stop',
-      }),
+    mocks.runUpstreamStream.mockReturnValue(
+      Stream.fromIterable([
+        { type: 'text_delta', delta: 'summary text' },
+        { type: 'done', stopReason: 'end_turn' },
+      ]),
     );
     await callCompactionLlm({
       route: createRoute(),
@@ -125,20 +121,20 @@ describe('callCompactionLlm — upstreamProtocol forwarding', () => {
         messages: [{ role: 'user', content: [{ type: 'text', text: 'different user history' }] }],
       },
     });
-    const request = mocks.runUpstreamGenerate.mock.calls[0]?.[0] as
+    const request = mocks.runUpstreamStream.mock.calls[0]?.[0] as
       | {
           system?: unknown;
-          preserveRequestPrefix?: boolean;
+          includeToolDeclarations?: boolean;
           messages?: readonly { content?: unknown }[];
         }
       | undefined;
     expect(JSON.stringify(request?.system)).not.toContain('stale system prefix');
-    expect(request?.preserveRequestPrefix).toBeUndefined();
+    expect(request?.includeToolDeclarations).toBe(false);
     expect(JSON.stringify(request?.messages)).toContain('safe reconstructed history');
   });
 
   beforeEach(() => {
-    mocks.runUpstreamGenerate.mockReset();
+    mocks.runUpstreamStream.mockReset();
   });
 
   afterEach(() => {
@@ -146,13 +142,11 @@ describe('callCompactionLlm — upstreamProtocol forwarding', () => {
   });
 
   it('forwards anthropic_messages so the native upstream targets the native API', async () => {
-    mocks.runUpstreamGenerate.mockReturnValue(
-      Effect.succeed({
-        text: 'summary text',
-        inputTokens: 100,
-        outputTokens: 200,
-        finishReason: 'stop',
-      }),
+    mocks.runUpstreamStream.mockReturnValue(
+      Stream.fromIterable([
+        { type: 'text_delta', delta: 'summary text' },
+        { type: 'done', stopReason: 'end_turn' },
+      ]),
     );
 
     await callCompactionLlm({
@@ -165,21 +159,19 @@ describe('callCompactionLlm — upstreamProtocol forwarding', () => {
       conversationMessages: [{ role: 'user', content: 'hello' }],
     });
 
-    expect(mocks.runUpstreamGenerate).toHaveBeenCalledTimes(1);
-    const callArgs = mocks.runUpstreamGenerate.mock.calls[0]?.[0] as
+    expect(mocks.runUpstreamStream).toHaveBeenCalledTimes(1);
+    const callArgs = mocks.runUpstreamStream.mock.calls[0]?.[0] as
       { providerType?: string; upstreamProtocol?: string } | undefined;
     expect(callArgs?.providerType).toBe('anthropic');
     expect(callArgs?.upstreamProtocol).toBe('anthropic_messages');
   });
 
   it('forwards responses for OpenAI providers configured for the Responses API', async () => {
-    mocks.runUpstreamGenerate.mockReturnValue(
-      Effect.succeed({
-        text: 'summary',
-        inputTokens: 0,
-        outputTokens: 0,
-        finishReason: 'stop',
-      }),
+    mocks.runUpstreamStream.mockReturnValue(
+      Stream.fromIterable([
+        { type: 'text_delta', delta: 'summary' },
+        { type: 'done', stopReason: 'end_turn' },
+      ]),
     );
 
     await callCompactionLlm({
@@ -187,22 +179,26 @@ describe('callCompactionLlm — upstreamProtocol forwarding', () => {
       conversationMessages: [{ role: 'user', content: 'hi' }],
     });
 
-    const callArgs = mocks.runUpstreamGenerate.mock.calls[0]?.[0] as
+    const callArgs = mocks.runUpstreamStream.mock.calls[0]?.[0] as
       { upstreamProtocol?: string } | undefined;
     expect(callArgs?.upstreamProtocol).toBe('responses');
   });
 
   it('在公开入口压缩未经治理的大工具结果后再发送给上游', async () => {
-    mocks.runUpstreamGenerate.mockReturnValue(
-      Effect.succeed({
-        text: 'summary',
-        inputTokens: 0,
-        // 质量校验的分母是「被压历史 token」，这条用例的历史有数千 token，
-        // 输出必须是合理量级，否则会先被退化检测拦下、验不到本用例真正关心的
-        // 「大工具结果先被压缩再发送」。
-        outputTokens: 200,
-        finishReason: 'stop',
-      }),
+    // 上游返回足够长的摘要以通过输入规模对应的质量校验。
+    mocks.runUpstreamStream.mockImplementation(
+      (request: {
+        onFinish?: (info: {
+          finishReason: string;
+          usage: { inputTokens: number; outputTokens: number };
+        }) => void;
+      }) => {
+        request.onFinish?.({ finishReason: 'stop', usage: { inputTokens: 0, outputTokens: 200 } });
+        return Stream.fromIterable([
+          { type: 'text_delta', delta: 'summary '.repeat(200) },
+          { type: 'done', stopReason: 'end_turn' },
+        ]);
+      },
     );
     const conversationMessages = Array.from({ length: 8 }, (_, index) => ({
       role: 'tool' as const,
@@ -213,7 +209,7 @@ describe('callCompactionLlm — upstreamProtocol forwarding', () => {
 
     await callCompactionLlm({ route: createRoute(), conversationMessages });
 
-    const callArgs = mocks.runUpstreamGenerate.mock.calls[0]?.[0] as
+    const callArgs = mocks.runUpstreamStream.mock.calls[0]?.[0] as
       { messages?: readonly { content?: unknown }[] } | undefined;
     const serializedMessages = JSON.stringify(callArgs?.messages);
     expect(serializedMessages.length).toBeLessThan(50_000);

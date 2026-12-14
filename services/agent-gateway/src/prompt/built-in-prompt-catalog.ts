@@ -162,7 +162,7 @@ export const BUILT_IN_PROMPT_CATALOG: readonly BuiltInPromptRecord[] = [
     '并行调用、工具目录与调用边界',
     'routes/stream-system-prompts.ts#HARNESS_TOOL_CALL_DISCIPLINE_SYSTEM_PROMPT',
     HARNESS_TOOL_CALL_DISCIPLINE_SYSTEM_PROMPT,
-    '1.0.0',
+    '1.1.0',
   ),
   definePrompt(
     'system.tool-call-discipline-ptc',
@@ -170,7 +170,7 @@ export const BUILT_IN_PROMPT_CATALOG: readonly BuiltInPromptRecord[] = [
     'PTC 开启时的工具调用纪律（多步编排优先 run_code，batch 仅用于独立且需逐条查看的调用）',
     'routes/stream-system-prompts.ts#HARNESS_TOOL_CALL_DISCIPLINE_PTC_SYSTEM_PROMPT',
     HARNESS_TOOL_CALL_DISCIPLINE_PTC_SYSTEM_PROMPT,
-    '1.0.0',
+    '1.1.0',
   ),
   definePrompt(
     'system.ptc-tool-selection',
@@ -202,7 +202,7 @@ export const BUILT_IN_PROMPT_CATALOG: readonly BuiltInPromptRecord[] = [
     '默认模式的 Codegraph/LSP 查询与重命名纪律',
     'routes/stream-system-prompts.ts#LSP_TOOL_GUIDANCE_SYSTEM_PROMPT',
     LSP_TOOL_GUIDANCE_SYSTEM_PROMPT,
-    '1.0.0',
+    '1.1.0',
   ),
   definePrompt(
     'system.clarify-lsp-guidance',
@@ -210,7 +210,7 @@ export const BUILT_IN_PROMPT_CATALOG: readonly BuiltInPromptRecord[] = [
     '澄清模式下只读的 Codegraph/LSP 查询纪律',
     'routes/stream-system-prompts.ts#CLARIFY_LSP_TOOL_GUIDANCE_SYSTEM_PROMPT',
     CLARIFY_LSP_TOOL_GUIDANCE_SYSTEM_PROMPT,
-    '1.0.0',
+    '1.1.0',
   ),
   definePrompt(
     'system.yolo-mode',
@@ -715,12 +715,12 @@ export const BUILT_IN_PROMPT_BASELINES: Readonly<
     sha256: '4018d83de2c305ba6049f061c7362b400a62723e11b76d3a170b7c0852ec9ddf',
   },
   'system.tool-call-discipline': {
-    version: '1.0.0',
-    sha256: '747aa302ded76ed3757d71d9e5a30f6640cf072ac3d404d510e8ee3f1c8d2be6',
+    version: '1.1.0',
+    sha256: '1da9e9ea2f7a58fd1baff969b9e9d55b25bb56f45478c5882f26fb428fdeb8f8',
   },
   'system.tool-call-discipline-ptc': {
-    version: '1.0.0',
-    sha256: '2252cde18b8b7ea5e2ad1b5b8817d672ed9d60b0d7da4990b0e769a46ad46ef2',
+    version: '1.1.0',
+    sha256: '8dbc2dbc3ac45e9bfdd8ff6a71d154e5010abfc5ae698dfcd3b2f6b03785c021',
   },
   'system.ptc-tool-selection': {
     version: '1.0.0',
@@ -735,12 +735,12 @@ export const BUILT_IN_PROMPT_BASELINES: Readonly<
     sha256: '816b2ccd441ce43c86a9e826db38fdc9e413ba1745da4a82287fc0afeee2697e',
   },
   'system.lsp-guidance': {
-    version: '1.0.0',
-    sha256: '35aa4b45e7d78d3b7e520868442156d962c809c53d334495c381a90755a91dc4',
+    version: '1.1.0',
+    sha256: '4ec13b19c2bea3fbc92122361b42e4dd6054311ee40d58d08c5ab6c38f650964',
   },
   'system.clarify-lsp-guidance': {
-    version: '1.0.0',
-    sha256: 'bcec8e84cd70852e026f4aadb596a79e91e027d9293979b2403ddcee837dd045',
+    version: '1.1.0',
+    sha256: 'c96b3a1cfb54d5d03ec4f9384f3f2c981b54f8da527fd6fd3ef4f2192c2f4067',
   },
   'system.yolo-mode': {
     version: '1.0.0',

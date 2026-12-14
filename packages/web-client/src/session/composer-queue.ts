@@ -165,6 +165,21 @@ export interface ComposerQueueClient {
     options?: { signal?: AbortSignal },
   ): Promise<ComposerQueueItem | null>;
   /**
+   * 调整排队顺序（上移 / 下移后把整队 id 顺序下发）。
+   *
+   * 传整队顺序而不是「把 X 移到第 N 位」：服务端做一次「同集校验 + 全量赋值」，
+   * 因此同一个请求可安全重放，也不会因为并发入队把某条甩到队尾。
+   *
+   * 409 是**正常结果**（条目集合在两端之间已经变化，客户端手里是过期快照），
+   * 返回 `null` 让调用方重新水合，而不是抛错去重试——重试必然再次 409。
+   */
+  reorder(
+    token: string,
+    sessionId: string,
+    itemIds: readonly string[],
+    options?: { signal?: AbortSignal },
+  ): Promise<ComposerQueueItem[] | null>;
+  /**
    * 回填附件跨端引用（附件副本上传成功后调用）。
    *
    * 条目在两步之间可能已被消费 / 移出，网关对此回 404——本方法**不抛错**而是返回
@@ -188,6 +203,7 @@ const ACTION_CLAIM_MANY = '批量获取待发消息发送权';
 const ACTION_RELEASE = '交还待发消息发送权';
 const ACTION_UPDATE_ATTACHMENTS = '回填待发队列附件引用';
 const ACTION_SET_DELIVERY_MODE = '设置待发消息的发送时机';
+const ACTION_REORDER = '调整待发队列顺序';
 
 function authHeader(token: string): { Authorization: string } {
   return { Authorization: `Bearer ${token}` };
@@ -480,6 +496,34 @@ export function createComposerQueueClient(gatewayUrl: string): ComposerQueueClie
         return item;
       } catch (error) {
         throw normalizeError(ACTION_SET_DELIVERY_MODE, error);
+      }
+    },
+
+    async reorder(token, sessionId, itemIds, options) {
+      try {
+        const response = await fetchWithTimeout(`${base(sessionId)}/order`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json', ...authHeader(token) },
+          body: JSON.stringify({ itemIds }),
+          signal: options?.signal,
+        });
+        // 409 = 客户端快照与当前队列不同集（另一端的入队 / 消费刚发生过）：
+        // 按 null 交给调用方重新水合，不要当成失败去重试。
+        if (response.status === 409) {
+          return null;
+        }
+        const payload = (await readJsonOrThrow(response, ACTION_REORDER)) as {
+          items?: unknown;
+        } | null;
+        const rawItems = payload?.items;
+        if (!Array.isArray(rawItems)) {
+          throw new Error(`${ACTION_REORDER}失败：网关未返回可识别的队列条目。`);
+        }
+        return rawItems
+          .map(toComposerQueueItem)
+          .filter((item): item is ComposerQueueItem => item !== null);
+      } catch (error) {
+        throw normalizeError(ACTION_REORDER, error);
       }
     },
 

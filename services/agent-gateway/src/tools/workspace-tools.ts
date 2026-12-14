@@ -4,6 +4,7 @@ import { assertNotPolicyFilePath, defaultIgnoreManager } from '@openAwork/agent-
 import type { ToolDefinition } from '@openAwork/agent-core';
 import { formatAgentIgnoreDenial } from '../workspace/agentignore-denial.js';
 import type { FileBackupRef } from '@openAwork/shared';
+import { toModelVisibleBackupRef } from './model-visible-file-backup-ref.js';
 import { z } from 'zod';
 import { WORKSPACE_ROOT } from '../infra/db.js';
 import { formatFileAfterWrite } from './post-write-formatter.js';
@@ -151,7 +152,9 @@ const grepOutputSchema = z.string();
 
 const workspaceReviewChangeSchema = z.object({
   path: z.string(),
-  status: z.enum(['added', 'modified', 'deleted', 'renamed']),
+  // `conflicted` 是后加值：旧实现把未合并（`UU`）静默归进 modified，agent 因此
+  // 看不到「这里需要解冲突」。协议层扩展不影响既有消费方（它们只读前四个值）。
+  status: z.enum(['added', 'modified', 'deleted', 'renamed', 'conflicted']),
   oldPath: z.string().optional(),
   linesAdded: z.number().int().optional(),
   linesDeleted: z.number().int().optional(),
@@ -1432,7 +1435,7 @@ export async function executeWorkspaceWriteFile(
     created: false,
     filediff: {
       ...buildFileDiff({ file: safePath, before: previousContent, after: input.content }),
-      ...(backupBeforeRef ? { backupBeforeRef } : {}),
+      ...(backupBeforeRef ? { backupBeforeRef: toModelVisibleBackupRef(backupBeforeRef) } : {}),
     },
     success: true,
     path: safePath,

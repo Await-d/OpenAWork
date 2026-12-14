@@ -451,7 +451,9 @@ describe('GET /workspace/file — SSH 远程预览', () => {
       });
 
       expect(response.statusCode).toBe(404);
-      expect(response.json()).toMatchObject({ error: '目标文件不存在。' });
+      // 远端 404 必须与本地端点的「目标文件不存在。」区分开，否则排障包里
+      // 无法判断这条 404 是网关本机 stat 失败还是远端 SFTP 返回 ENOENT。
+      expect(response.json()).toMatchObject({ error: '远端文件不存在。' });
     } finally {
       await app.close();
     }

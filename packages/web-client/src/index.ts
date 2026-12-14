@@ -34,6 +34,8 @@ export {
   disableTwoFactor,
   regenerateTwoFactorRecoveryCodes,
   setRemoteTwoFactorPolicy,
+  getTwoFactorTrustedSources,
+  setTwoFactorTrustedSources,
 } from './gateway/auth.js';
 export type {
   AccountChangeResult,
@@ -41,6 +43,7 @@ export type {
   TotpSetupBundle,
   TwoFactorStatus,
   TotpConfirmResult,
+  TwoFactorTrustedSources,
 } from './gateway/auth.js';
 export { getPairingQr, loginWithDesktopDefault, loginWithPairingToken } from './gateway/pairing.js';
 export type { PairingQrResponse } from './gateway/pairing.js';
@@ -74,6 +77,8 @@ export type {
   NotificationEventsHandlers,
   NotificationEventsSnapshot,
   NotificationEventsStatus,
+  WorkspaceFilesChangeReason,
+  WorkspaceFilesChangedFrame,
   SessionStateChangedFrame,
   SessionTurnOutcomeFrameValue,
 } from './infra/notification-events.js';
@@ -400,6 +405,45 @@ export type {
   SessionWorkspaceUpdateResponse,
 } from './infra/workspace.js';
 
+export { createGitClient, DEFAULT_GIT_DIFF_SCOPE } from './infra/git.js';
+export type {
+  GitBlameLineView,
+  GitBlameResultView,
+  GitBranchEntryView,
+  GitBranchListView,
+  GitBranchView,
+  GitAbortResultView,
+  GitChangeEntryView,
+  GitCommitEntryView,
+  GitCommitFilesView,
+  GitCommitFileView,
+  GitConflictFileView,
+  GitConflictSideView,
+  GitConflictStateView,
+  GitClient,
+  GitCommitResultView,
+  GitConflictKindView,
+  GitDiffScopeView,
+  GitDiffView,
+  GitDiscardResultView,
+  GitDiscardUndoView,
+  GitFileStatusView,
+  GitHunkView,
+  GitFetchResultView,
+  GitIgnoreResultView,
+  GitRemoteListView,
+  GitRemoteView,
+  GitLogPageView,
+  GitOperationView,
+  GitPreflightView,
+  GitRepoView,
+  GitStatusAvailable,
+  GitStatusUnavailable,
+  GitStatusView,
+  GitSubmoduleStateView,
+  GitSwitchResultView,
+} from './infra/git.js';
+
 export { createUsageClient } from './infra/usage.js';
 export type {
   UsageBreakdownResponse,
@@ -451,6 +495,16 @@ export type {
 export { createHealthClient, isGatewayHealthy } from './infra/health.js';
 export { createMessageLimitsClient } from './infra/message-limits.js';
 export { createSessionAutoDeleteClient } from './infra/session-auto-delete.js';
+export { createStorageMaintenanceClient } from './infra/storage-maintenance.js';
+export type {
+  StorageDirectoryUsage,
+  StorageMaintenanceClient,
+  StorageOverview,
+  StoragePruneCounts,
+  StoragePrunePreview,
+  StoragePruneResult,
+  StorageTableUsage,
+} from './infra/storage-maintenance.js';
 export { createDispatchesClient } from './infra/dispatches.js';
 export type { DispatchesClient } from './infra/dispatches.js';
 export type { MessageLimitsClient, MessageLimitsSnapshot } from './infra/message-limits.js';

@@ -14,6 +14,12 @@ import { hashPassword, verifyPassword } from './password-hash.js';
 import { setRequestUserId } from './request-diagnostics.js';
 import { isLocalRequest } from './request-origin.js';
 import {
+  TRUSTED_SOURCES_MAX_ENTRIES,
+  getTrustedSourceConfig,
+  isTrustedSource,
+  replaceTrustedSources,
+} from './trusted-sources.js';
+import {
   consumeLoginChallenge,
   findLoginChallenge,
   issueLoginChallenge,
@@ -384,7 +390,7 @@ async function authPlugin(app: FastifyInstance): Promise<void> {
       enabled: twoFactor?.enabled === true,
       // 读不到状态时按「要求」处理（fail-closed），与 request-origin 同向。
       requireForRemote: twoFactor?.requireForRemote !== false,
-      isLocal: isLocalRequest(request),
+      isLocal: isTrustedSource(request),
     });
 
     if (policy === 'verify-totp') {
@@ -602,7 +608,16 @@ async function authPlugin(app: FastifyInstance): Promise<void> {
       }
       // `isLocal` 一并下发：设置页据此提示「当前是本机访问，远程访问会被要求绑定」，
       // 而不是让用户自己猜为什么远程登录多了一步。
-      return reply.send({ ...state, isLocal: isLocalRequest(request) });
+      //
+      // `isTrustedSource` 与 `isLocal` 分开下发而不是复用一个字段：前者含白名单，
+      // 是**策略判定**用的口径（与登录、关闭 2FA 的判定同源），后者是纯回环，
+      // 供需要区分「真本机」的展示使用。混用一个字段会让「白名单来源」在 UI 上
+      // 被描述成本机，用户看不出自己其实靠白名单才免掉的强制绑定。
+      return reply.send({
+        ...state,
+        isLocal: isLocalRequest(request),
+        isTrustedSource: isTrustedSource(request),
+      });
     },
   );
 
@@ -703,7 +718,7 @@ async function authPlugin(app: FastifyInstance): Promise<void> {
         return reply.status(404).send({ error: '账号不存在。' });
       }
 
-      if (state.enabled && !isLocalRequest(request)) {
+      if (state.enabled && !isTrustedSource(request)) {
         const code = body.data.code?.trim() ?? '';
         if (code.length === 0) {
           return reply.status(400).send({
@@ -796,6 +811,75 @@ async function authPlugin(app: FastifyInstance): Promise<void> {
       }
       setRemoteRequirement(payload.sub, body.data.requireForRemote);
       return reply.send({ ok: true, requireForRemote: body.data.requireForRemote });
+    },
+  );
+
+  /**
+   * 可信来源白名单（**网关级**配置，因此只允许主管理员读写）。
+   *
+   * 为什么不是 per-user：判定发生在登录时，那时还不知道是哪个账号（甚至可能
+   * 一个账号都没有），这份配置天然属于网关而不是某个用户。若允许普通账号修改，
+   * 任何一个能登录的人都能把「自己的来源」加进去，等于自行关闭远程强制策略。
+   *
+   * 权限按 **user id** 判定（`isPrimaryAdminUser`）而不是邮箱：登录账号可被
+   * 自助修改，按邮箱判定会在改账号后失效。
+   */
+  app.get(
+    '/auth/2fa/trusted-sources',
+    { onRequest: [requireAuth] },
+    async (request: FastifyRequest, reply: FastifyReply) => {
+      const payload = request.user as JwtPayload;
+      if (!isPrimaryAdminUser(payload.sub)) {
+        return reply.status(403).send({ error: '只有主管理员可以查看可信来源白名单。' });
+      }
+      return reply.send(getTrustedSourceConfig());
+    },
+  );
+
+  /**
+   * 覆盖整份白名单。
+   *
+   * **有非法条目时整体拒绝**（返回 400 + `invalid`）：设置页是「一次编辑一整个
+   * 列表」的语义，静默丢掉写错的那几行，用户会以为存上了，然后在远程设备上被
+   * 拦住时完全找不到原因。
+   *
+   * 空数组是合法输入，语义是「清空 → 只信任回环」，因此不需要单独的删除接口。
+   */
+  app.put(
+    '/auth/2fa/trusted-sources',
+    { onRequest: [requireAuth] },
+    async (request: FastifyRequest, reply: FastifyReply) => {
+      const payload = request.user as JwtPayload;
+      if (!isPrimaryAdminUser(payload.sub)) {
+        return reply.status(403).send({ error: '只有主管理员可以修改可信来源白名单。' });
+      }
+
+      const body = z
+        .object({
+          entries: z.array(z.string().max(128)).max(TRUSTED_SOURCES_MAX_ENTRIES),
+        })
+        .safeParse(request.body);
+      if (!body.success) {
+        return reply.status(400).send({ error: '请求参数无效。', issues: body.error.issues });
+      }
+
+      const result = replaceTrustedSources(body.data.entries);
+      if (!result.ok) {
+        // 两种失败分开报：「条数太多」与「格式不对」是不同用户错误，合并成一句会让
+        // 人对着合法的 IP 反复检查。
+        if (result.reason === 'too-many') {
+          return reply.status(400).send({
+            error: `可信来源最多 ${result.limit} 条，当前提交了 ${result.count} 条。`,
+            code: 'too_many_trusted_sources',
+          });
+        }
+        return reply.status(400).send({
+          error: `以下条目不是合法的 IP 或网段：${result.invalid.join('、')}`,
+          code: 'invalid_trusted_source',
+          invalid: result.invalid,
+        });
+      }
+      return reply.send(result.config);
     },
   );
 

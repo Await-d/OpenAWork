@@ -4,6 +4,7 @@ import type { RunEvent } from '@openAwork/shared';
 import { appendSessionMessageV2 } from '../../message/message-v2-adapter.js';
 import { runModelRound } from '../../routes/stream-model-round.js';
 import { streamRequestSchema } from '../../routes/stream.js';
+import { callCompactionLlm } from '../../compaction/compaction-llm.js';
 import type { ModelRouteConfig } from '../../provider/model-router.js';
 import * as db from '../../infra/db.js';
 import { createSseBody, startHttpSseStub, type HttpSseStub } from './task-5-http-stub.fixture.js';
@@ -148,6 +149,89 @@ describe('任务5真实 HTTP/SSE stream seam', () => {
     expect(renderedTokens).toBeGreaterThan(0);
     expect(upstream.requests).toHaveLength(1);
     expect(upstream.requests[0]).toContain('task 5 HTTP request');
+  });
+
+  it('压缩摘要通过普通流式上游入口聚合真实 SSE 分片', async () => {
+    upstream.enqueue({
+      body:
+        [
+          {
+            choices: [
+              {
+                index: 0,
+                delta: { role: 'assistant', content: 'summary part one' },
+                finish_reason: null,
+              },
+            ],
+          },
+          { choices: [{ index: 0, delta: { content: 'summary part two' }, finish_reason: null }] },
+          {
+            choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+            usage: { prompt_tokens: 10, completion_tokens: 4, total_tokens: 14 },
+          },
+        ]
+          .map((frame) => `data: ${JSON.stringify(frame)}\n\n`)
+          .join('') + 'data: [DONE]\n\n',
+      contentType: 'text/event-stream',
+      status: 200,
+    });
+
+    const result = await callCompactionLlm({
+      route: route(),
+      sessionId: SESSION_ID,
+      conversationMessages: [{ role: 'user', content: 'long conversation to summarize' }],
+    });
+
+    expect(result).toEqual({
+      summary: 'summary part onesummary part two',
+      inputTokens: 10,
+      outputTokens: 4,
+    });
+    expect(upstream.requests).toHaveLength(1);
+    expect(upstream.requests[0]).toContain('"stream":true');
+    expect(upstream.requests[0]).toContain('long conversation to summarize');
+  });
+
+  it('压缩遇到真实 HTTP 413 时保留状态码，改用文本转录重试', async () => {
+    upstream.enqueue({ body: 'Payload rejected', contentType: 'text/plain', status: 413 });
+    upstream.enqueue({
+      body: createSseBody('summary after 413'),
+      contentType: 'text/event-stream',
+      status: 200,
+    });
+
+    const result = await callCompactionLlm({
+      route: route(),
+      conversationMessages: [{ role: 'user', content: 'history for compaction' }],
+    });
+
+    expect(result.summary).toBe('summary after 413');
+    expect(upstream.requests).toHaveLength(2);
+    expect(upstream.requests[1]).toContain('<conversation_transcript>');
+  });
+
+  it('停止压缩会关闭正在等待的上游 SSE，不会重试', async () => {
+    const controller = new AbortController();
+    const closed = new Promise<void>((resolve) => {
+      upstream.enqueue({
+        body: 'data: {"choices":[{"index":0,"delta":{"content":"partial summary"}}]}\n\n',
+        contentType: 'text/event-stream',
+        keepOpen: true,
+        onResponseStarted: () => controller.abort(),
+        onResponseClosed: resolve,
+        status: 200,
+      });
+    });
+
+    await expect(
+      callCompactionLlm({
+        route: route(),
+        conversationMessages: [{ role: 'user', content: 'history for compaction' }],
+        signal: controller.signal,
+      }),
+    ).rejects.toMatchObject({ name: 'AbortError', cancelReason: 'caller_aborted' });
+    await closed;
+    expect(upstream.requests).toHaveLength(1);
   });
 
   it('真实 SSE usage 会归一化并进入 overflow 判定', async () => {

@@ -83,6 +83,24 @@ interface SessionStateRow {
   state_status: string;
 }
 
+/**
+ * 「刚派发」的宽限期（秒）。
+ *
+ * 子代理派发后到执行体真正起来之间有一个空窗：会话已被写成 `running`（配额与 UI
+ * 都需要它，见 `handlers/delegation.ts` 的说明），但后台路径的起流被
+ * `setTimeout(..., 0)` 推迟、前台路径也要先过一次任务图加载，此刻既没有在途流、
+ * 也没有 `session_runtime_threads` 心跳。
+ *
+ * 对账若把这种会话当成「无活跃信号 + 非 idle」的异常残留清理，会顺手把子任务标成
+ * 失败——现场是子代理 0 条消息、创建后 200ms 内报「子代理续跑失败。」，而那次
+ * statusCode 是 reconciler 硬编码的 500，并非真实 HTTP 响应。
+ *
+ * 60s 覆盖任何正常启动（含并发排队、冷启动时的模型 / Provider 解析，以及首响应
+ * 重试前的准备）；对真僵尸只是把清理推迟一个窗口——它们本来也要等下一次列表刷新
+ * 才会被扫到。
+ */
+export const SESSION_DISPATCH_GRACE_SECONDS = 60;
+
 const DECIDING_INTERACTION_TIMEOUT_SQL = "datetime('now', '-10 minutes')";
 export const DECIDING_INTERACTION_TIMEOUT_MS = 10 * 60 * 1000;
 
@@ -353,6 +371,16 @@ export function reconcileSessionStateStatus(input: {
    * 在入口调一次 `releaseStaleDecidingSessionRecordsForUser`。
    */
   releaseStaleDeciding?: boolean;
+  /**
+   * 跳过「刚派发」宽限期。
+   *
+   * 启动对账（`reconcileAllSessionRuntimes`）与停止路径必须传 true：它们处理的是
+   * 「已经确定没有执行体」的会话，宽限期会把崩溃遗留的 `running` 留在原地、继续
+   * 占用子代理名额（`__tests__/task/subagent-limits-boot-reconcile.test.ts` 钉的
+   * 正是这条不变量）。运行期的高频对账（`/sessions`、`/status`、`/recovery`）保持
+   * 默认 false——那里才是「刚派发、执行体还没起来」需要保护的地方。
+   */
+  skipDispatchGrace?: boolean;
   sessionId: string;
   userId: string;
 }): SessionRuntimeReconciliationResult {
@@ -449,6 +477,24 @@ export function reconcileSessionStateStatus(input: {
     };
   }
 
+  // 「刚派发」的会话保持原状：`running` 是派发方的意图，执行体还没起来。
+  // 宽限期内既不改写也不判残留；超期仍无信号才落到下面的清理分支。
+  if (
+    input.skipDispatchGrace !== true &&
+    isRecentlyDispatchedSession({ sessionId: input.sessionId, userId: input.userId })
+  ) {
+    return {
+      previousStatus,
+      sessionContext: buildSessionContextRecord({
+        sessionId: input.sessionId,
+        status: previousStatus,
+      }),
+      status: previousStatus,
+      wasReset: false,
+      sessionRowChanged: false,
+    };
+  }
+
   clearSessionRuntimeThreadIfPresent({ sessionId: input.sessionId, userId: input.userId });
   sqliteRun(
     "UPDATE sessions SET state_status = 'idle', updated_at = datetime('now') WHERE id = ? AND user_id = ?",
@@ -461,6 +507,46 @@ export function reconcileSessionStateStatus(input: {
     wasReset: true,
     sessionRowChanged: true,
   };
+}
+
+/**
+ * 会话是否仍在「刚派发」的宽限期内（按 `sessions.updated_at`）。
+ *
+ * 为什么用 `updated_at` 而不是 `created_at`：resume 既有子会话时 `created_at` 很旧，
+ * 但派发照样会推进 `updated_at`，它才是「最近一次被派发」的近似。任何其它 bump
+ * （重命名、发消息）只会让真僵尸晚一点被清理，不影响正确性。
+ *
+ * 只在「无活跃信号 + 持久态非 idle」这条罕见分支上调用，因此是一次额外的同表查询；
+ * 批量版见 `collectRecentlyDispatchedSessionIds`（只对候选集合查）。
+ */
+function isRecentlyDispatchedSession(input: { sessionId: string; userId: string }): boolean {
+  const row = sqliteGet<{ id: string }>(
+    `SELECT id FROM sessions
+      WHERE id = ? AND user_id = ? AND updated_at > datetime('now', ?)
+      LIMIT 1`,
+    [input.sessionId, input.userId, `-${SESSION_DISPATCH_GRACE_SECONDS} seconds`],
+  );
+  return row !== undefined;
+}
+
+/** 批量版的 `isRecentlyDispatchedSession`：只对 `toIdleSessionIds` 候选集合查。 */
+function collectRecentlyDispatchedSessionIds(input: {
+  sessionIds: readonly string[];
+  userId: string;
+}): ReadonlySet<string> {
+  const recent = new Set<string>();
+  for (const batch of chunkSqliteBindValues(input.sessionIds)) {
+    const placeholders = buildSqlitePlaceholders(batch.length, ', ');
+    const rows = sqliteAll<{ id: string }>(
+      `SELECT id FROM sessions
+        WHERE user_id = ? AND id IN (${placeholders}) AND updated_at > datetime('now', ?)`,
+      [input.userId, ...batch, `-${SESSION_DISPATCH_GRACE_SECONDS} seconds`],
+    );
+    for (const row of rows) {
+      recent.add(row.id);
+    }
+  }
+  return recent;
 }
 
 /**
@@ -646,6 +732,23 @@ export function reconcileSessionStateStatusBatch(input: {
     }
 
     toIdleSessionIds.push(session.sessionId);
+  }
+
+  // 宽限期内的「running 但无信号」是「刚派发、执行体还没起来」，不是残留：
+  // 从重置候选里剔除，保持原状（不改写、不回报 resetSessionIds）。
+  if (toIdleSessionIds.length > 0) {
+    const recentlyDispatched = collectRecentlyDispatchedSessionIds({
+      sessionIds: toIdleSessionIds,
+      userId: input.userId,
+    });
+    if (recentlyDispatched.size > 0) {
+      for (let index = toIdleSessionIds.length - 1; index >= 0; index -= 1) {
+        const candidate = toIdleSessionIds[index];
+        if (candidate !== undefined && recentlyDispatched.has(candidate)) {
+          toIdleSessionIds.splice(index, 1);
+        }
+      }
+    }
   }
 
   if (clearThreadSessionIds.length > 0) {

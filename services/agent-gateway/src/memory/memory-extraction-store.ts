@@ -36,8 +36,9 @@ export interface UpsertExtractedMemoriesResult {
   /**
    * 其中落入**候选池**（`status = 'deferred'`）的条数，是 `proposed` 的子集。
    *
-   * 非交互来源（渠道会话 / 定时任务 / 任务子会话 / 交接子会话）的候选只进候选池：
-   * 不进角标、不发通知、不出现在对话内联卡里，只有用户在设置页主动翻看时才会看到。
+   * 两类候选会进候选池：① 非交互来源（渠道会话 / 定时任务 / 任务子会话 / 交接子会话）
+   * 的候选；② 自动抽取里**置信度不足**的候选（见 `AUTO_EXTRACT_PENDING_MIN_CONFIDENCE`）。
+   * 两者都不进角标、不发通知、不出现在对话内联卡里，只有用户在设置页主动翻看时才会看到。
    */
   readonly deferred: number;
   /** 命中重复抑制（同作用域同内容已有 pending 提议）的候选数。 */
@@ -50,6 +51,16 @@ export interface UpsertExtractedMemoriesResult {
   readonly rejected: number;
   readonly decisions: readonly MemoryCandidateDecision[];
 }
+
+/**
+ * 自动抽取候选进入「待确认」的最低置信度。
+ *
+ * 低于该值的自动候选只进候选池（`deferred`）：不进角标、不发通知、不出现在对话内联卡，
+ * 用户仍可在设置页主动翻看。正则抽取器对 `instruction` 这类残句式候选只给 0.5，实测
+ * 拒绝率极高（真实库 152 rejected / 2 applied）——继续直接摆到待确认里只是噪声。
+ * 用户主动抽取（`manual_extract`）不受此限：那是用户自己要看。
+ */
+const AUTO_EXTRACT_PENDING_MIN_CONFIDENCE = 0.6;
 
 /**
  * 兼容壳：签名与历史实现一致（`userId, candidates, workspaceRoot, settings`）。
@@ -122,6 +133,11 @@ export function upsertExtractedMemories(
     }
 
     let outcome: CreateMemoryProposalOutcome;
+    // 低置信的**自动**候选降级到候选池：它们仍然落库可查，但不主动打断用户。
+    // 用户主动抽取（`manual_extract`）与非自动来源不受此限。
+    const deferByConfidence =
+      origin === 'auto_extract' && candidate.confidence < AUTO_EXTRACT_PENDING_MIN_CONFIDENCE;
+    const deferProposal = options?.deferProposal === true || deferByConfidence;
     try {
       outcome = createMemoryProposal({
         userId,
@@ -139,7 +155,7 @@ export function upsertExtractedMemories(
         confidence: candidate.confidence,
         provenance,
         sourceSessionId: options?.sessionId ?? null,
-        status: options?.deferProposal === true ? 'deferred' : 'pending',
+        status: deferProposal ? 'deferred' : 'pending',
       }).outcome;
     } catch (err) {
       logGatewayWarn(
@@ -154,7 +170,7 @@ export function upsertExtractedMemories(
       case 'created':
         proposed += 1;
         // 只有真的落了 deferred 行才算进候选池计数（`duplicate` / `suppressed` 都不算）。
-        if (options?.deferProposal === true) {
+        if (deferProposal) {
           deferred += 1;
         }
         break;

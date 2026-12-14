@@ -44,6 +44,22 @@ const PROMPT_TOO_LONG_PATTERNS = [
 const EMPTY_SUMMARY_PATTERN = /empty summary/i;
 
 /**
+ * 超时类文案 —— **只用于失败原因分类，不参与重试判定**。
+ *
+ * 压缩链路的三条超时来源各有不同文案：总/单批截止（`compaction LLM timeout (...)`）、
+ * 单次 generate 兜底（`upstream generate timeout (...)`）、HTTP 传输层
+ * （`Timed out waiting for ...`）。三者都不匹配 `TRANSIENT_MESSAGE_PATTERNS`
+ * ——那张表只认 429/5xx/连接失败的措辞，于是超时会被归成 `unknown`，通知文案退化成
+ * 「本次压缩未能完成」：用户既不知道是超时，也不知道该等一等还是换模型。
+ *
+ * 刻意**不**并入 `TRANSIENT_MESSAGE_PATTERNS`：那张表同时驱动
+ * `compaction-llm.ts` 的 `isRetryableTransientError`，而超时重试只会重复计费
+ * （该函数显式排除 `AbortError` 并注明「取消与超时不在此列」）。分类用于给用户
+ * 可行动的指引，重试用于预算决策，两者必须分开。
+ */
+const TIMEOUT_MESSAGE_PATTERNS = [/LLM timeout \(/i, /upstream generate timeout/i, /timed out\b/i];
+
+/**
  * 「本轮根本没发 LLM 摘要」的哨兵，**不是失败**。
  *
  * `executeSessionCompaction` 在自动压缩撞上熔断冷却时走这条返回：它借用
@@ -72,6 +88,11 @@ export type CompactionFailureReason =
 export function classifyCompactionFailureMessage(message: string): CompactionFailureReason {
   if (EMPTY_SUMMARY_PATTERN.test(message)) return 'empty_summary';
   if (PROMPT_TOO_LONG_PATTERNS.some((pattern) => pattern.test(message))) return 'prompt_too_long';
+  // 超时先于瞬时失败判定：超时文案（如 `Timed out waiting for ...`）不含 429/5xx 措辞，
+  // 但语义同属「上游这次没给出结果」，对用户而言行动建议一致（等 / 换模型）。
+  if (TIMEOUT_MESSAGE_PATTERNS.some((pattern) => pattern.test(message))) {
+    return 'upstream_unavailable';
+  }
   if (TRANSIENT_MESSAGE_PATTERNS.some((pattern) => pattern.test(message))) {
     return 'upstream_unavailable';
   }

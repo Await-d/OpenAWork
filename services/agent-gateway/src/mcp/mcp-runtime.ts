@@ -214,6 +214,26 @@ export function getConfiguredMcpServersForSession(sessionId: string): Configured
   return mergeBuiltinAndConfiguredMcps([...byId.values()]);
 }
 
+/** Apply virtual Codegraph/LSP MCP visibility to the equivalent native tools. */
+export function filterDisabledBuiltinMcpGatewayTools<T extends { function: { name: string } }>(
+  sessionId: string,
+  tools: readonly T[],
+): T[] {
+  const servers = getConfiguredMcpServersForSession(sessionId);
+  const byId = new Map(servers.map((server) => [server.id, server]));
+  return tools.filter((tool) => {
+    const name = tool.function.name;
+    const serverId = name.startsWith('codegraph_')
+      ? 'codegraph'
+      : name.startsWith('lsp_')
+        ? 'lsp'
+        : null;
+    if (!serverId) return true;
+    const server = byId.get(serverId);
+    return server?.enabled === true && !server.disabledTools?.includes(name);
+  });
+}
+
 /**
  * 从会话条目解析凭据三元组（引用 / 注入点 / 轮换版本）。
  *

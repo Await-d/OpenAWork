@@ -157,6 +157,62 @@ describe('ssh routes error mapping', () => {
     await app.close();
   });
 
+  it('POST /ssh/connections/:id/connect 目标主机拒绝连接时返回 502 + 可操作中文', async () => {
+    // 回归（2026-12-04 排障包）：`connect ECONNREFUSED 192.168.123.4:22` 曾落进
+    // 500 兜底并原样透出英文，前端「测试连接」把这句话直接展示给用户；而同一窗口
+    // 里 `/ssh/files` 对同一根因回的是 409「SSH 连接尚未建立」——一处说环境问题、
+    // 一处说网关故障。远端 sshd 没开 / 端口不通属用户可自修的环境问题。
+    sshServiceModule.__resetSshServiceForTests(
+      buildFakeService({
+        connections: [],
+        failConnect: () => {
+          const error = new Error('connect ECONNREFUSED 192.168.123.4:22') as NodeJS.ErrnoException;
+          error.code = 'ECONNREFUSED';
+          return error;
+        },
+      }),
+    );
+
+    const app = await buildApp();
+    const res = await app.inject({
+      method: 'POST',
+      url: '/ssh/connections/ssh-1/connect',
+      headers: { authorization: bearer(app) },
+    });
+
+    expect(res.statusCode).toBe(502);
+    const body = res.json() as { error: string };
+    expect(body.error).toContain('无法连接 SSH 主机');
+    expect(body.error).toContain('sshd');
+    // 原始 errno 文案不得透出（英文原文对用户没有可操作性）。
+    expect(body.error).not.toContain('ECONNREFUSED');
+    await app.close();
+  });
+
+  it('POST /ssh/connections/:id/connect 握手超时时返回 504', async () => {
+    sshServiceModule.__resetSshServiceForTests(
+      buildFakeService({
+        connections: [],
+        failConnect: () => {
+          const error = new Error('connect ETIMEDOUT') as NodeJS.ErrnoException;
+          error.code = 'ETIMEDOUT';
+          return error;
+        },
+      }),
+    );
+
+    const app = await buildApp();
+    const res = await app.inject({
+      method: 'POST',
+      url: '/ssh/connections/ssh-1/connect',
+      headers: { authorization: bearer(app) },
+    });
+
+    expect(res.statusCode).toBe(504);
+    expect(res.json()).toMatchObject({ error: expect.stringContaining('连接 SSH 主机超时') });
+    await app.close();
+  });
+
   it('GET /ssh/files 在连接未建立时返回 409', async () => {
     sshServiceModule.__resetSshServiceForTests(
       buildFakeService({

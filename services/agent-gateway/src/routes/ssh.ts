@@ -82,6 +82,50 @@ interface ClassifiedSshError {
   statusCode: number;
 }
 
+/**
+ * 网络层失败的可操作文案。
+ *
+ * 这三条覆盖了 SSH 连不上的绝大多数现场成因（sshd 没跑 / 端口不通 / 防火墙
+ * 拦截 / 主机名写错 / 握手超时）。它们都是**用户能自己修**的环境问题，不是网关
+ * 故障，所以既不能落进 500 兜底，也不能把 `connect ECONNREFUSED
+ * 192.168.123.4:22` 这样的英文原文直接摊给用户——前端
+ * （`SshWorkspacePickerModal` 的「测试连接」）展示的就是 `err.message`。
+ */
+const SSH_UNREACHABLE_MESSAGE =
+  '无法连接 SSH 主机（连接被拒绝或主机不可达）。请确认远端 sshd 正在运行、端口可达，且地址与端口填写正确。';
+const SSH_CONNECT_TIMEOUT_MESSAGE =
+  '连接 SSH 主机超时。请确认远端 sshd 正在运行，并检查网络与防火墙是否放行该端口。';
+const SSH_HOST_UNRESOLVED_MESSAGE =
+  '无法解析 SSH 主机地址。请检查主机名是否填写正确，以及网关所在网络的 DNS 是否可用。';
+
+/**
+ * 按 errno 归一网络层失败；非网络类错误返回 `null`，交回既有的文案判定链。
+ *
+ * 状态码取 502 / 504 而非 500：语义是「上游不可达 / 上游超时」，与同文件里
+ * SFTP 子系统缺失 501、SFTP 操作超时 504 的既有口径一致（2026-12-04 排障包：
+ * `POST /ssh/connections/:id/connect` → 500 `connect ECONNREFUSED
+ * 192.168.123.4:22`，与同一窗口里 `/ssh/files` 的 409「SSH 连接尚未建立」
+ * 自相矛盾——同一根因，一处说环境问题、一处说网关故障）。
+ */
+function classifySshNetworkFailure(errno: string | undefined): ClassifiedSshError | null {
+  switch (errno) {
+    case 'ECONNREFUSED':
+    case 'ECONNRESET':
+    case 'EHOSTUNREACH':
+    case 'ENETUNREACH':
+    case 'EADDRNOTAVAIL':
+      return { statusCode: 502, error: SSH_UNREACHABLE_MESSAGE };
+    case 'ETIMEDOUT':
+    case 'ESOCKETTIMEDOUT':
+      return { statusCode: 504, error: SSH_CONNECT_TIMEOUT_MESSAGE };
+    case 'ENOTFOUND':
+    case 'EAI_AGAIN':
+      return { statusCode: 502, error: SSH_HOST_UNRESOLVED_MESSAGE };
+    default:
+      return null;
+  }
+}
+
 function classifySshRouteError(error: unknown, actionLabel: string): ClassifiedSshError {
   if (error instanceof SshHostKeyError) return { statusCode: 409, error: error.message };
   if (error instanceof SshCredentialPolicyError) return { statusCode: 403, error: error.message };
@@ -151,6 +195,11 @@ function classifySshRouteError(error: unknown, actionLabel: string): ClassifiedS
   if (message.startsWith('SSH SFTP') && message.includes('timed out')) {
     return { statusCode: 504, error: 'SSH 操作超时,请稍后重试。' };
   }
+
+  // 网络层失败（拒绝连接 / 主机不可达 / DNS 失败 / 握手超时）：必须早于末尾的
+  // 500 兜底，否则一次「远端 sshd 没开」会被记成网关故障并透出英文原文。
+  const networkFailure = classifySshNetworkFailure(errno);
+  if (networkFailure) return networkFailure;
 
   return {
     statusCode: 500,

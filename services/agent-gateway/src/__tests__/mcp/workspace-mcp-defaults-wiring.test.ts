@@ -25,16 +25,30 @@ function readSource(relativePath: string): string {
   return readFileSync(new URL(relativePath, SRC_ROOT), 'utf8');
 }
 
-const ENTRY_FILES = [
-  'routes/stream.ts',
-  'routes/stream-runtime.ts',
-  'tools/sandbox/task-reference.ts',
-] as const;
+const ENTRY_FILES = ['routes/stream-round-context.ts', 'tools/sandbox/task-reference.ts'] as const;
+
+/**
+ * 流式两条入口（正常轮 / 审批续跑）**不再各自实现** flat MCP 展开：它们把工具面
+ * 组装整体委托给 `routes/stream-round-context.ts`。各自写一遍已经漂移过一次——
+ * 普通 chat 会话审批续跑后工具面回退成 `mcp_list_tools` / `mcp_call`，同时
+ * `flatMcpToolsEnabled` 翻成 false，stable system 里的 websearch 路由段跟着变，
+ * 整个 prompt-cache 前缀在「点一次批准」之后失效。因此这里锁的是「必须委托」。
+ */
+const TOOL_SURFACE_CALLERS = ['routes/stream.ts', 'routes/stream-runtime.ts'] as const;
 
 describe('工作区 MCP 白名单的入口同源', () => {
   for (const file of ENTRY_FILES) {
     it(`${file} 走 resolveSessionMcpAllowlistForSession`, () => {
       expect(readSource(file)).toMatch(/resolveSessionMcpAllowlistForSession/);
+    });
+  }
+
+  for (const file of TOOL_SURFACE_CALLERS) {
+    it(`${file} 委托 assembleStreamToolSurface 组装工具面`, () => {
+      const source = readSource(file);
+      expect(source).toMatch(/assembleStreamToolSurface\s*\(/);
+      // 自己再算一遍白名单 = 又出现第二个实现，漂移会从这里重新长出来。
+      expect(source).not.toMatch(/resolveSessionMcpAllowlistForSession/);
     });
   }
 

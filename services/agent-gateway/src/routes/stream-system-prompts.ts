@@ -41,7 +41,7 @@ export const TOOL_OUTPUT_REFERENCE_SYSTEM_PROMPT =
 const TOOL_CALL_DISCIPLINE_COMMON_LINES = [
   '- 只有下一步确实依赖上一步结果时才串行等待；信息收集阶段优先并行。',
   '- `mcp_call` / `mcp_list_tools` / `batch` 本身**不能**作为 batch 的子调用（MCP 调用需要独立审批流）。需要并行的 MCP 调用就在同一条回复里并列发出多个顶层调用。',
-  '- 折叠工具（见「可折叠工具目录」）先用 `tool_search` 查准参数再 `tool_invoke`，不要凭记忆猜参数。',
+  '- 折叠工具先用 `tool_search({query})` 找精简候选；再用 `tool_search({tool})` 获取所选工具的完整 JSON Schema，最后 `tool_invoke`。搜索与 schema 查询均只返回本会话 allowlist 内的折叠工具。',
   '- 命令行工具（bash）：parameter 里**禁止出现任何换行**——多行脚本 / heredoc / 多行 python -c 都会被直接拒绝。单行连写用 `&&`（PowerShell 5.1 用 `; if ($?) { ... }`）；需要多行逻辑时先用写文件工具落一个脚本，再用单行命令执行它。同一种写法被拒一次即改走脚本文件，不要原样重试。',
   '- `read_tool_output` 的 toolCallId 只在**当前会话**有效；子代理会话 / 历史会话的 toolCallId 一律不可用，跨会话取内容先在父会话里找到对应引用。',
   '- `websearch` 某个 provider 提示「需要 API Key（宿主配置）」后，该会话之内**不要**再指定这个 provider——重试不会凭空造出密钥，改用 duckduckgo 等免密钥提供商继续任务。',
@@ -195,13 +195,17 @@ export const YOLO_MODE_SYSTEM_PROMPT = [
   '优先少确认、快执行、直达结果；除非明显缺信息，否则不要反复征询。',
 ].join('\n');
 
-export const CLARIFY_LSP_TOOL_GUIDANCE_SYSTEM_PROMPT = [
-  'Codegraph / LSP 只读工具使用策略（澄清模式）：',
+export const CLARIFY_CODEGRAPH_TOOL_GUIDANCE_SYSTEM_PROMPT = [
+  'Codegraph 只读工具使用策略（澄清模式）：',
   '',
   '【发现缓存优先 codegraph】',
   '- 架构梳理、影响面调查、符号/调用关系探索：优先尝试 codegraph_status → codegraph_search/codegraph_node/codegraph_callers/codegraph_impact',
-  '- codegraph 是 gateway-owned 发现缓存；结果若显示 not_indexed、stale、degraded 或 not_available，必须回退到 lsp_*、ast_grep_search、grep、read',
-  '- codegraph 结果不能作为编辑/删除的正确性证明；涉及 stale 文件时用 read 或 LSP 读取真实当前内容',
+  '- codegraph 是 gateway-owned 发现缓存；结果若显示 not_indexed、stale、degraded 或 not_available，必须回退到 grep、read',
+  '- codegraph 结果不能作为编辑/删除的正确性证明；涉及 stale 文件时用 read 读取真实当前内容',
+].join('\n');
+
+export const CLARIFY_LSP_TOOL_GUIDANCE_SYSTEM_PROMPT = [
+  'LSP 只读工具使用策略（澄清模式）：',
   '',
   '【语义查询优先 LSP】',
   '- 查找符号定义 → lsp_goto_definition',
@@ -221,14 +225,18 @@ export const CLARIFY_LSP_TOOL_GUIDANCE_SYSTEM_PROMPT = [
   '- 不要每轮自动调用 LSP 工具，仅在需要理解项目结构时使用',
 ].join('\n');
 
-export const LSP_TOOL_GUIDANCE_SYSTEM_PROMPT = [
-  'Codegraph / LSP 工具使用策略：',
+export const CODEGRAPH_TOOL_GUIDANCE_SYSTEM_PROMPT = [
+  'Codegraph 工具使用策略：',
   '',
   '【发现缓存优先 codegraph】',
-  '- 架构梳理、重构影响面、符号/调用关系探索：优先尝试 codegraph_status → codegraph_search/codegraph_node/codegraph_callers/codegraph_impact',
-  '- codegraph 是 gateway-owned 发现缓存；结果若显示 not_indexed、stale、degraded 或 not_available，必须回退到 lsp_*、ast_grep_search、grep、read',
+  '- 架构梳理、重构影响面、符号/调用关系探索：优先尝试可用的 codegraph_status → codegraph_search/codegraph_node/codegraph_callers/codegraph_impact',
+  '- codegraph 是 gateway-owned 发现缓存；结果若显示 not_indexed、stale、degraded 或 not_available，必须回退到 grep、read',
   '- codegraph_index 只写 gateway data dir 下的缓存，不应在项目根创建 .codegraph，也不能替代测试、类型检查或源码读取',
-  '- codegraph 结果不能作为编辑/删除的正确性证明；涉及 stale 文件时用 read 或 LSP 读取真实当前内容',
+  '- codegraph 结果不能作为编辑/删除的正确性证明；涉及 stale 文件时用 read 读取真实当前内容',
+].join('\n');
+
+export const LSP_TOOL_GUIDANCE_SYSTEM_PROMPT = [
+  'LSP 工具使用策略：',
   '',
   '【语义查询优先 LSP】',
   '- 查找符号定义 → lsp_goto_definition（而非 grep）',
@@ -260,9 +268,61 @@ export const LSP_TOOL_GUIDANCE_SYSTEM_PROMPT = [
   '- lsp_diagnostics 用于查看当前诊断状态，不要作为常规轮次动作',
 ].join('\n');
 
+/** 按本轮最终可见工具集合组装 codegraph / LSP 指引，避免提示不存在的工具。 */
+export function buildCodeIntelToolGuidance(
+  enabledToolNames: ReadonlySet<string>,
+  options: { readonly clarify: boolean },
+): string | null {
+  const codegraphTools = [
+    'codegraph_status',
+    'codegraph_search',
+    'codegraph_node',
+    'codegraph_callers',
+    'codegraph_impact',
+    ...(!options.clarify ? ['codegraph_index'] : []),
+  ];
+  const hasCodegraphTools = codegraphTools.every((name) => enabledToolNames.has(name));
+  const lspTools = options.clarify
+    ? [
+        'lsp_goto_definition',
+        'lsp_goto_implementation',
+        'lsp_find_references',
+        'lsp_symbols',
+        'lsp_hover',
+        'lsp_call_hierarchy',
+      ]
+    : [
+        'lsp_goto_definition',
+        'lsp_goto_implementation',
+        'lsp_find_references',
+        'lsp_symbols',
+        'lsp_hover',
+        'lsp_call_hierarchy',
+        'lsp_prepare_rename',
+        'lsp_rename',
+        'lsp_diagnostics',
+        'lsp_touch',
+      ];
+  const hasLspTools = lspTools.every((name) => enabledToolNames.has(name));
+  const sections = [
+    hasCodegraphTools
+      ? options.clarify
+        ? CLARIFY_CODEGRAPH_TOOL_GUIDANCE_SYSTEM_PROMPT
+        : CODEGRAPH_TOOL_GUIDANCE_SYSTEM_PROMPT
+      : '',
+    hasLspTools
+      ? options.clarify
+        ? CLARIFY_LSP_TOOL_GUIDANCE_SYSTEM_PROMPT
+        : LSP_TOOL_GUIDANCE_SYSTEM_PROMPT
+      : '',
+  ].filter((section) => section.length > 0);
+  return sections.length > 0 ? sections.join('\n\n') : null;
+}
+
 interface RequestScopedPromptOptions {
   companionPrompt?: string | null;
   dialogueMode?: DialogueMode;
+  enabledToolNames?: ReadonlySet<string>;
   yoloMode?: boolean;
 }
 
@@ -283,10 +343,11 @@ export function buildRequestScopedSystemPrompts(
     options.dialogueMode !== undefined ? DIALOGUE_MODE_SYSTEM_PROMPTS[options.dialogueMode] : null;
   const yoloModePrompt = options.yoloMode === true ? YOLO_MODE_SYSTEM_PROMPT : null;
 
-  const lspGuidance =
-    options.dialogueMode === 'clarify'
-      ? CLARIFY_LSP_TOOL_GUIDANCE_SYSTEM_PROMPT
-      : LSP_TOOL_GUIDANCE_SYSTEM_PROMPT;
+  const lspGuidance = options.enabledToolNames
+    ? buildCodeIntelToolGuidance(options.enabledToolNames, {
+        clarify: options.dialogueMode === 'clarify',
+      })
+    : null;
 
   return [
     detection.injectedPrompt,
@@ -509,6 +570,14 @@ export interface SystemPromptChainInput {
  *
  * Modeled after opencode's system[] array pattern where prompts are
  * composed declaratively and then joined or kept separate for caching.
+ *
+ * @deprecated **禁止在生产路径使用。** 本函数把 `dynamicAgentPrompt` /
+ * `startWorkContext` / `commandContext` 放进同一条链的稳定槽位，与
+ * `buildTwoPartSystemPrompts` 的 stable/dynamic 分段口径**相反**：动态内容一旦进入
+ * 缓存前缀，每一轮前缀哈希都会失效，缓存命中率归零且**不会有任何测试失败**。
+ * 生产路径唯一允许的入口是 {@link buildTwoPartSystemPrompts}
+ * （`stream-model-round.ts:1499`）。仅保留给既有单测作为槽位顺序快照。
+ * 由 `__tests__/routes/system-prompt-builder-single-path.test.ts` 守护。
  */
 export function buildSystemPromptChain(input: SystemPromptChainInput): string[] {
   // Fixed-order chain: each slot is always present
@@ -629,6 +698,13 @@ export function buildTwoPartSystemPrompts(input: SystemPromptChainInput): {
  * user+assistant message pair (opencode pattern), not as a system message.
  * Per-request dynamic content (injectedPrompt, capabilityContext, companionPrompt)
  * is injected via injectSyntheticRequestContext() instead.
+ *
+ * @deprecated **禁止在生产路径使用。** 虽然本函数的注释描述的是 stable/dynamic
+ * 两段，但实现把 `dynamicAgentPrompt` / `startWorkContext` / `commandContext`
+ * 并进了 `stableParts`（只有 `memoryBlock` 进 dynamic），与
+ * `buildTwoPartSystemPrompts` 相反。接错会让每轮变化的动态内容进入缓存前缀。
+ * 生产路径唯一允许的入口是 {@link buildTwoPartSystemPrompts}。
+ * 由 `__tests__/routes/system-prompt-builder-single-path.test.ts` 守护。
  */
 export function buildRoundSystemMessages(input: RoundSystemMessagesInput) {
   // Part 1: Stable prefix — high cache hit rate

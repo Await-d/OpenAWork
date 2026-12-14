@@ -87,4 +87,22 @@ describe('injectSyntheticRequestContextUnified', () => {
     expect(result[2]!.content).toBe('second');
     expect(result[4]!.content).toBe('<system-reminder>\nCAPS\n</system-reminder>\n\nthird');
   });
+
+  // 唤醒轮（`continueFromHistory`）没有本轮用户消息：最后一条 user 消息属于**上一轮**。
+  // 就地注入等于改写历史字节，那条消息之后的 prompt-cache 前缀失效；下一轮用户再发言时
+  // 注入的前缀又消失。`appendAsMessage` 让注入变成「末尾追加一条新消息」，只动尾部。
+  it('appendAsMessage 时历史原样保留，只在末尾追加一条合成消息', () => {
+    const messages: UnifiedMessage[] = [
+      { role: 'user', content: '上一轮提问' },
+      { role: 'assistant', content: '上一轮回复' },
+    ];
+
+    const result = injectSyntheticRequestContextUnified(messages, ctx, { appendAsMessage: true });
+
+    expect(result).toHaveLength(3);
+    expect(result[0]!.content).toBe('上一轮提问');
+    expect(result[1]!.content).toBe('上一轮回复');
+    expect(result[2]!.role).toBe('user');
+    expect(result[2]!.content).toBe('<system-reminder>\nCAPS\n</system-reminder>');
+  });
 });
