@@ -34,7 +34,7 @@ OpenAWork 是一个面向 **连续工作场景** 的跨平台 AI Agent 工作台
   - 面向持续使用场景，而非一次性问答
 
 - **工作流与多 Agent 能力**
-  - 支持工作流页面、计划任务与 DAG 编排能力
+  - 支持工作流页面、计划任务与 handoff 分层编排；`packages/multi-agent` 的 DAG 为实验模块（未接线）
   - 适合需要多步骤执行、状态追踪与自动化的场景
 
 - **技能与工具系统**
@@ -183,7 +183,7 @@ flowchart TB
 
     subgraph CorePkgs["内核与扩展包"]
         AgentCore["packages/agent-core"]
-        MultiAgent["packages/multi-agent"]
+        MultiAgent["packages/multi-agent<br/>实验（未接线）"]
         SkillRegistry["packages/skill-registry"]
         MCP["packages/mcp-client"]
         LSP["packages/lsp-client"]
@@ -266,8 +266,8 @@ flowchart TB
 - **`packages/skill-registry`**
   - 技能安装、生命周期与安全隔离相关能力
 
-- **`packages/multi-agent`**
-  - 多 Agent 工作流 DAG 编排能力
+- **`packages/multi-agent`（实验）**
+  - 多 Agent 工作流 DAG；当前未接入生产主链路，生产编排走 gateway 的 handoff
 
 - **`packages/mcp-client` / `packages/lsp-client` / `packages/browser-automation`**
   - 分别扩展 MCP、语言服务与浏览器自动化能力
@@ -329,7 +329,7 @@ OpenAWork/
 │   ├── agent-core/           # Agent 内核
 │   ├── shared/               # 共享类型
 │   ├── shared-ui/            # 共享 UI 组件
-│   ├── multi-agent/          # 多 Agent 编排
+│   ├── multi-agent/          # 多 Agent DAG（实验，未接线）
 │   ├── skill-registry/       # 技能注册与生命周期
 │   ├── web-client/           # 前端网关客户端
 │   ├── mcp-client/           # MCP 客户端

@@ -25,7 +25,7 @@ OpenAWork/
 │   ├── agent-core/   # 核心 Agent 状态机、工具、会话、Provider 管理
 │   ├── shared/       # 仅含消息/流类型——零业务逻辑
 │   ├── shared-ui/    # 60+ React 组件，被所有应用使用
-│   ├── multi-agent/  # 多 Agent 工作流 DAG 编排器
+│   ├── multi-agent/  # 多 Agent 工作流 DAG（实验：未接入生产主链路）
 │   ├── skill-registry/ # 技能安装/生命周期/安全沙箱
 │   ├── web-client/   # 浏览器端 WS + SSE 客户端及认证辅助
 │   ├── platform-adapter/ # 平台路径解析（桌面 vs Web vs 移动端）
@@ -46,27 +46,27 @@ OpenAWork/
 
 ## 查找指引
 
-| 任务                | 位置                                                                                              |
-| ------------------- | ------------------------------------------------------------------------------------------------- |
-| Agent 状态机        | `packages/agent-core/src/state-machine.ts`                                                        |
-| LLM Provider 配置   | `packages/agent-core/src/provider/`                                                               |
-| 工具定义            | `packages/agent-core/src/tools/` + `tool-contract.ts`                                             |
-| 会话持久化          | `packages/agent-core/src/sqlite-session-store.ts`                                                 |
-| 多 Agent DAG        | `packages/multi-agent/src/dag.ts` + `orchestrator.ts`                                             |
-| 网关 HTTP 路由      | `services/agent-gateway/src/routes/`                                                              |
-| 网关 WS 流式        | `services/agent-gateway/src/routes/stream.ts`                                                     |
-| 消息渠道            | `services/agent-gateway/src/channels/`                                                            |
-| 待发队列（服务端）  | `services/agent-gateway/src/session/composer-queue-store.ts` + `routes/session-composer-queue.ts` |
-| 技能安装/安全       | `packages/skill-registry/src/`                                                                    |
-| 共享类型（消息/流） | `packages/shared/src/index.ts`                                                                    |
-| UI 组件             | `packages/shared-ui/src/`                                                                         |
-| Web 应用路由        | `apps/web/src/App.tsx`                                                                            |
-| 桌面 Tauri 命令     | `apps/desktop/src-tauri/src/`                                                                     |
-| 认证状态（Zustand） | `apps/web/src/stores/auth/auth.ts`                                                                |
-| 浏览器端网关客户端  | `packages/web-client/src/`                                                                        |
-| Docker 基础设施     | `docker-compose.yml`                                                                              |
-| CI 流水线           | `.github/workflows/ci.yml`                                                                        |
-| Agent 路由逻辑      | `packages/agent-core/src/routing.ts`                                                              |
+| 任务                 | 位置                                                                                              |
+| -------------------- | ------------------------------------------------------------------------------------------------- |
+| Agent 状态机         | `packages/agent-core/src/state-machine.ts`                                                        |
+| LLM Provider 配置    | `packages/agent-core/src/provider/`                                                               |
+| 工具定义             | `packages/agent-core/src/tools/` + `tool-contract.ts`                                             |
+| 会话持久化           | `packages/agent-core/src/sqlite-session-store.ts`                                                 |
+| 多 Agent DAG（实验） | `packages/multi-agent/src/dag.ts` + `orchestrator.ts`（未接线；生产编排见 handoff）               |
+| 网关 HTTP 路由       | `services/agent-gateway/src/routes/`                                                              |
+| 网关 WS 流式         | `services/agent-gateway/src/routes/stream.ts`                                                     |
+| 消息渠道             | `services/agent-gateway/src/channels/`                                                            |
+| 待发队列（服务端）   | `services/agent-gateway/src/session/composer-queue-store.ts` + `routes/session-composer-queue.ts` |
+| 技能安装/安全        | `packages/skill-registry/src/`                                                                    |
+| 共享类型（消息/流）  | `packages/shared/src/index.ts`                                                                    |
+| UI 组件              | `packages/shared-ui/src/`                                                                         |
+| Web 应用路由         | `apps/web/src/App.tsx`                                                                            |
+| 桌面 Tauri 命令      | `apps/desktop/src-tauri/src/`                                                                     |
+| 认证状态（Zustand）  | `apps/web/src/stores/auth/auth.ts`                                                                |
+| 浏览器端网关客户端   | `packages/web-client/src/`                                                                        |
+| Docker 基础设施      | `docker-compose.yml`                                                                              |
+| CI 流水线            | `.github/workflows/ci.yml`                                                                        |
+| Agent 路由逻辑       | `packages/agent-core/src/routing.ts`                                                              |
 
 ## 架构说明
 
