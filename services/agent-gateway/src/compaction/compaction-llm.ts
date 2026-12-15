@@ -23,7 +23,7 @@ import {
 import { microcompactMessages } from './microcompact.js';
 import { isContextOverflowErrorText } from './context-window-resolver.js';
 import { TRANSIENT_MESSAGE_PATTERNS } from './compaction-failure-reason.js';
-import { logGatewayWarn } from '../infra/gateway-logger.js';
+import { logGatewayDebug, logGatewayWarn } from '../infra/gateway-logger.js';
 
 // 分类函数与 patterns 的单一真相在 `compaction-failure-reason.ts`（零依赖纯函数）：
 // 通知模块也要用它，不应为了一个字符串分类把 Effect / 上游运行时拖进去。
@@ -230,6 +230,8 @@ export interface CompactionLlmInput {
 
 export interface CompactionLlmResult {
   summary: string;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
   inputTokens: number;
   outputTokens: number;
 }
@@ -627,7 +629,8 @@ export async function callCompactionLlm(input: CompactionLlmInput): Promise<Comp
         chunksTotal = 1;
         try {
           return await generateCompactionSummary(input, budget, callBudget, {
-            system: [...system, { type: 'text', text: COMPACTION_SYSTEM_PROMPT }],
+            // 压缩指令已在历史末尾；改动 system 会打断整段历史的前缀缓存。
+            system,
             messages,
             tools,
             thinking,
@@ -666,6 +669,10 @@ export async function callCompactionLlm(input: CompactionLlmInput): Promise<Comp
     let summary = '';
     let inputTokens = 0;
     let outputTokens = 0;
+    let cacheReadTokens = 0;
+    let cacheWriteTokens = 0;
+    let readsKnown = true;
+    let writesKnown = true;
     for (const [index, chunk] of chunks.entries()) {
       const chunksLeftAfterThis = chunks.length - index - 1;
       // 每批拿到自己的额度：既受总剩余约束，也为后续批次留保底。
@@ -683,10 +690,20 @@ export async function callCompactionLlm(input: CompactionLlmInput): Promise<Comp
       previousSummary = result.summary;
       inputTokens += result.inputTokens;
       outputTokens += result.outputTokens;
+      readsKnown &&= result.cacheReadTokens !== undefined;
+      writesKnown &&= result.cacheWriteTokens !== undefined;
+      cacheReadTokens += result.cacheReadTokens ?? 0;
+      cacheWriteTokens += result.cacheWriteTokens ?? 0;
       chunksDone = index + 1;
     }
     if (!summary) throw new Error('Compaction LLM returned empty summary');
-    return { summary, inputTokens, outputTokens };
+    return {
+      summary,
+      inputTokens,
+      outputTokens,
+      ...(readsKnown ? { cacheReadTokens } : {}),
+      ...(writesKnown ? { cacheWriteTokens } : {}),
+    };
   });
   try {
     const result = await Promise.race([stopPromise, work]);
@@ -811,6 +828,8 @@ async function generateCompactionSummary(
   const { headers, body, omitBodyKeys } = input.route.requestOverrides;
   let text = '';
   let inputTokens = 0;
+  let cacheReadTokens: number | undefined;
+  let cacheWriteTokens: number | undefined;
   let outputTokens: number | undefined;
   let completed = false;
   let upstreamFailure: Error | undefined;
@@ -827,7 +846,7 @@ async function generateCompactionSummary(
     messages: request.messages,
     ...(request.tools ? { tools: request.tools } : {}),
     includeToolDeclarations: request.preserveRequestPrefix === true,
-    ...(request.preserveRequestPrefix ? {} : { promptCacheKey: false }),
+    // 重建历史时也沿用会话路由；实际可复用长度由上游按内容判断。
     ...(input.sessionId ? { sessionId: input.sessionId } : {}),
     signal: budget.signal,
     idleTimeoutMs: 0,
@@ -855,7 +874,18 @@ async function generateCompactionSummary(
       upstreamFailure = error;
     },
     onFinish: ({ usage }) => {
-      inputTokens = positiveNumber(usage.nonCachedInputTokens ?? usage.inputTokens) ?? 0;
+      cacheReadTokens = usage.inputTokenDetails?.cacheReadTokens ?? usage.cachedInputTokens;
+      cacheWriteTokens = usage.inputTokenDetails?.cacheWriteTokens;
+      inputTokens =
+        usage.nonCachedInputTokens ??
+        Math.max(0, (usage.inputTokens ?? 0) - (cacheReadTokens ?? 0) - (cacheWriteTokens ?? 0));
+      logGatewayDebug('压缩请求缓存用量', {
+        sessionId: input.sessionId,
+        nativePrefix: !!request.preserveRequestPrefix,
+        inputTokens,
+        cacheReadTokens,
+        cacheWriteTokens,
+      });
       outputTokens = usage.outputTokens === 0 ? 0 : positiveNumber(usage.outputTokens);
     },
   };
@@ -936,6 +966,8 @@ async function generateCompactionSummary(
 
   return {
     summary: cleanedSummary,
+    ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
+    ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
     inputTokens,
     outputTokens: summaryTokens,
   };

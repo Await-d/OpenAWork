@@ -91,8 +91,8 @@ describe('callCompactionLlm — upstreamProtocol forwarding', () => {
           includeToolDeclarations?: boolean;
         }
       | undefined;
-    expect(request?.system).toEqual([...system, { type: 'text', text: expect.any(String) }]);
-    expect(JSON.stringify(request?.system)).toContain('上下文压缩助手');
+    expect(request?.system).toEqual(system);
+    expect(JSON.stringify(request?.messages?.[1])).toContain('上下文压缩助手');
     expect(request?.messages?.[0]).toBe(nativeMessage);
     expect(request?.messages?.[1]).toMatchObject({ role: 'user' });
     expect(request?.tools).toBe(tools);
@@ -131,6 +131,51 @@ describe('callCompactionLlm — upstreamProtocol forwarding', () => {
     expect(JSON.stringify(request?.system)).not.toContain('stale system prefix');
     expect(request?.includeToolDeclarations).toBe(false);
     expect(JSON.stringify(request?.messages)).toContain('safe reconstructed history');
+  });
+
+  it('尾部变动保留公共前缀并区分缓存读写和普通输入', async () => {
+    const first = { role: 'user' as const, content: [{ type: 'text' as const, text: 'stable' }] };
+    const tail = {
+      role: 'assistant' as const,
+      content: [{ type: 'text' as const, text: 'current' }],
+    };
+    mocks.runUpstreamStream.mockImplementationOnce((request) => {
+      request.onFinish({
+        usage: {
+          inputTokens: 1000,
+          inputTokenDetails: { cacheReadTokens: 900, cacheWriteTokens: 20 },
+        },
+      });
+      return Stream.fromIterable([
+        { type: 'text_delta', delta: 'summary text' },
+        { type: 'done', stopReason: 'end_turn' },
+      ]);
+    });
+    const result = await callCompactionLlm({
+      route: createRoute(),
+      sessionId: 'test',
+      conversationMessages: [{ role: 'user', content: 'stable' }],
+      nativePrefix: {
+        ...createCompactionRequestPrefix({
+          route: createRoute(),
+          system: [],
+          tools: undefined,
+          thinking: undefined,
+          firstHistoryMessageId: 'first',
+          messageFingerprints: createMessagePrefixFingerprints([
+            first,
+            { role: 'assistant', content: 'old' },
+          ]),
+        }),
+        messages: [first, tail],
+      },
+    });
+    expect(mocks.runUpstreamStream.mock.calls[0]?.[0]).toMatchObject({
+      includeToolDeclarations: true,
+      sessionId: 'test',
+    });
+    expect(mocks.runUpstreamStream.mock.calls[0]?.[0].messages[1]).toEqual(tail);
+    expect(result).toMatchObject({ inputTokens: 80, cacheReadTokens: 900, cacheWriteTokens: 20 });
   });
 
   beforeEach(() => {

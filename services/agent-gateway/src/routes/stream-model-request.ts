@@ -161,6 +161,7 @@ export function estimateRequestTokensFromMeasuredAnchor(input: {
 }
 
 export function buildBudgetedModelRequest(input: {
+  hasCompactionPreflight?: boolean;
   messages: UnifiedMessage[];
   tools: unknown;
   userId: string;
@@ -196,7 +197,10 @@ export function buildBudgetedModelRequest(input: {
       const inputLimit = Math.min(
         effectiveContextWindow,
         contextWindow - (route.maxTokens ?? 0),
-        hasOrdinaryToolOutputs ? autoCompactThreshold : contextWindow,
+        // 有预检时交给预检决定是否压缩，避免在软阈值前先改写已缓存的历史。
+        hasOrdinaryToolOutputs && !input.hasCompactionPreflight
+          ? autoCompactThreshold
+          : contextWindow,
       );
       const headroom = Math.min(2_048, Math.ceil(contextWindow * 0.02));
       const baselineTokens = estimateProviderRequestTokensForBudget({

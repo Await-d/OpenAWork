@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { logGatewayDebug } from '../infra/gateway-logger.js';
 import type { Message, SystemPart, ToolDefinition } from '@openAwork/opencode-llm';
 import type { ModelRouteConfig } from '../provider/model-router.js';
 import { createMessagePrefixFingerprints } from '../routes/stream-model-request.js';
@@ -84,16 +85,20 @@ export function matchCompactionRequestPrefix(
   firstHistoryMessageId: string | undefined,
 ): boolean {
   const sharedCount = Math.min(messages.length, prefix.messageFingerprints.length);
-  if (
-    sharedCount === 0 ||
-    firstHistoryMessageId === undefined ||
-    firstHistoryMessageId !== prefix.firstHistoryMessageId ||
-    prefix.routeFingerprint !== fingerprintRoute(route)
-  )
+  const sameHistory =
+    firstHistoryMessageId !== undefined && firstHistoryMessageId === prefix.firstHistoryMessageId;
+  const sameRoute = prefix.routeFingerprint === fingerprintRoute(route);
+  if (!sharedCount || !sameHistory || !sameRoute) {
+    logGatewayDebug('压缩前缀不可用', { sharedCount, sameHistory, sameRoute });
     return false;
+  }
   const fingerprints = createMessagePrefixFingerprints(messages.slice(0, sharedCount));
-  return (
-    fingerprints.length === sharedCount &&
-    fingerprints.every((fingerprint, index) => fingerprint === prefix.messageFingerprints[index])
+  const firstMismatch = fingerprints.findIndex(
+    (value, i) => value !== prefix.messageFingerprints[i],
   );
+  if (firstMismatch !== -1) {
+    logGatewayDebug('压缩历史指纹差异', { firstMismatch, sharedCount });
+  }
+  // 只复用请求配置，消息始终来自当前快照。尾部变化不影响上游复用连续相同的开头。
+  return fingerprints.length === sharedCount && firstMismatch !== 0;
 }

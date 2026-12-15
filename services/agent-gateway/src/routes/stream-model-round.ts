@@ -1867,6 +1867,7 @@ export async function runModelRound(input: {
         ? wrapGatewayToolsForNativeDeclarationsOnly(input.enabledTools)
         : undefined;
     const { system: systemMessages, messages: modelMessages } = buildBudgetedModelRequest({
+      hasCompactionPreflight: !!input.beforeUpstreamCall,
       messages: allUnifiedMessages,
       tools: v2Tools ?? [],
       userId: input.userId,
