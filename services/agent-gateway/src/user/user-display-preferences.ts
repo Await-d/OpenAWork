@@ -91,6 +91,21 @@ export const userDisplayPreferencesPayloadSchema = z.object({
   showPinnedQuestion: z.boolean(),
   // 外观
   themeMode: z.enum(['system', 'light', 'dark']),
+  /**
+   * 主题风格。成员必须与 Web 端 `theme-storage.ts` 的 `VALID_STYLES`
+   * （即 `ThemeStyle` 联合类型）**逐字同集同序**。
+   *
+   * 这不是普通枚举校验：`themeStyle` 的值非法会让**整个** PUT 载荷被拒绝（400），
+   * 连带这一次提交里的 `pinnedSessions` / `pinnedWorkspaces` / `titlebarTabSortMode`
+   * 一起不落库——表现为「换季主题后，主题和置顶在别的设备上一起丢了」，而客户端只会
+   * 把失败记成一次普通同步失败。
+   *
+   * 历史事故：前端从 8 套基础主题扩到 18 套（新增 spring / summer / autumn / winter /
+   * new-year / spring-festival / valentine / mid-autumn / halloween / christmas）时，
+   * 本 schema 没跟上，于是选中任一季节主题后每次偏好变更都稳定 400。
+   * **新增一套主题时必须同改此处**，与 `index.css` / `theme-storage.ts` /
+   * `display-preferences.ts` / 设置页 `THEME_STYLE_OPTIONS` / `index.html` 首屏一起同步。
+   */
   themeStyle: z.enum([
     'nebula',
     'aurora',
@@ -100,6 +115,16 @@ export const userDisplayPreferencesPayloadSchema = z.object({
     'carbon',
     'sunset',
     'ocean',
+    'spring',
+    'summer',
+    'autumn',
+    'winter',
+    'new-year',
+    'spring-festival',
+    'valentine',
+    'mid-autumn',
+    'halloween',
+    'christmas',
   ]),
   fileIconTheme: z.enum(['material', 'minimal']),
   // 工作台布局（存储于前端 uiState store）
