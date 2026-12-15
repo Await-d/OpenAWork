@@ -117,6 +117,10 @@ export const SESSION_DELETE_RECOVERY_STATEMENTS: ReadonlyArray<SessionDeleteReco
     params: ({ sessionId, userId }) => [sessionId, userId],
   },
   {
+    sql: 'DELETE FROM session_review_comments WHERE session_id = ? AND user_id = ?',
+    params: ({ sessionId, userId }) => [sessionId, userId],
+  },
+  {
     sql: 'DELETE FROM permission_decision_logs WHERE session_id = ?',
     params: ({ sessionId }) => [sessionId],
   },

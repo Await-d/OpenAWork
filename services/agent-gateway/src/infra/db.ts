@@ -670,6 +670,41 @@ export async function migrate(): Promise<void> {
     'CREATE INDEX IF NOT EXISTS idx_session_file_review_decisions_session ON session_file_review_decisions(session_id, user_id, created_at DESC)',
   );
 
+  // ─── Per-line review comments（行级批注） ───
+  // `session_file_diffs` 仍是 before/after 的唯一真相源；这张表只存用户对
+  // 某一行（或区间）的评论与处理状态。`anchor_hash` 是行内容 + 上下文的
+  // SHA-256，用来在 diff 漂移后重新锚定；`line_start/line_end` 只是最近
+  // 一次匹配到的位置，不能作为唯一依据。
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS session_review_comments (
+      id TEXT PRIMARY KEY,
+      session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      request_id TEXT NOT NULL,
+      file_path TEXT NOT NULL,
+      side TEXT NOT NULL CHECK(side IN ('old', 'new')),
+      line_start INTEGER NOT NULL CHECK(line_start >= 1),
+      line_end INTEGER NOT NULL CHECK(line_end >= line_start),
+      anchor_hash TEXT NOT NULL,
+      anchor_text TEXT NOT NULL,
+      body TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open', 'resolved')),
+      anchor_status TEXT NOT NULL DEFAULT 'ok' CHECK(anchor_status IN ('ok', 'stale')),
+      author_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      resolved_at TEXT,
+      resolved_by TEXT,
+      sent_at TEXT
+    )
+  `);
+  db.exec(
+    'CREATE INDEX IF NOT EXISTS idx_session_review_comments_session_file_status ON session_review_comments(session_id, user_id, file_path, status)',
+  );
+  db.exec(
+    'CREATE INDEX IF NOT EXISTS idx_session_review_comments_session_created ON session_review_comments(session_id, user_id, created_at DESC)',
+  );
+
   ensureColumn('session_messages', 'agent_id', 'TEXT');
 
   // ─── Session Recovery Enhancement (2026-08-14) ───
