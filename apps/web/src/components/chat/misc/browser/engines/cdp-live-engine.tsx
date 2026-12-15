@@ -663,8 +663,7 @@ export function CdpLiveEngine({
   const [slowFps, setSlowFps] = useState(false);
   const slowSamplesRef = useRef(0);
   useEffect(() => {
-    if (stats.fps <= 0) return;
-    if (stats.fps >= SLOW_FPS_THRESHOLD) {
+    if (stats.fps <= 0 || stats.fps >= SLOW_FPS_THRESHOLD) {
       slowSamplesRef.current = 0;
       setSlowFps(false);
       return;
@@ -673,7 +672,7 @@ export function CdpLiveEngine({
     if (slowSamplesRef.current >= SLOW_FPS_SAMPLES) {
       setSlowFps(true);
     }
-  }, [stats.fps]);
+  }, [stats]);
 
   // 指针输入按帧合并：既不淹没远端 CDP 的输入队列，也不让每次移动都变成一次 damage。
   // 这里手写 `useMemo` 不是为了省计算，而是**身份语义**：批次对象承载着「挂起未冲刷的

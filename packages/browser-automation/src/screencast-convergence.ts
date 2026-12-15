@@ -104,6 +104,21 @@ export function readJpegDimensions(base64: string): { width: number; height: num
   return null;
 }
 
+/** PNG 的宽高位于签名后的 IHDR 固定头部；只读 24 字节，不扫描图像数据。 */
+export function readPngDimensions(base64: string): { width: number; height: number } | null {
+  const bytes = Buffer.from(base64, 'base64');
+  if (
+    bytes.length < 24 ||
+    !bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])) ||
+    bytes.toString('ascii', 12, 16) !== 'IHDR'
+  ) {
+    return null;
+  }
+  const width = bytes.readUInt32BE(16);
+  const height = bytes.readUInt32BE(20);
+  return width > 0 && height > 0 ? { width, height } : null;
+}
+
 /**
  * 期望的帧位图尺寸：把目标视口按 `bitmapBounds` 等比缩进盒子里（与 CDP 的同一条
  * 规则：只缩不放、取两轴中最小的缩放比）。
@@ -134,18 +149,23 @@ function resolveExpectedBitmapSize(target: ScreencastConvergenceTarget): {
 
 export class ScreencastConvergence {
   private readonly options: ScreencastConvergenceOptions;
+  private target: ScreencastConvergenceTarget;
   private readonly maxAttempts: number;
   private readonly budgetMs: number;
   private readonly retryDelayMs: number;
   private readonly attemptTimeoutMs: number;
 
-  private timer: ReturnType<typeof setTimeout> | null = null;
+  private retryTimer: ReturnType<typeof setTimeout> | null = null;
+  private attemptTimer: ReturnType<typeof setTimeout> | null = null;
+  private deadlineTimer: ReturnType<typeof setTimeout> | null = null;
   private attempts = 0;
   private startedAt = 0;
   private stopped = false;
+  private attemptInProgress = false;
 
   constructor(options: ScreencastConvergenceOptions) {
     this.options = options;
+    this.target = options.target;
     this.maxAttempts = options.maxAttempts ?? DEFAULT_MAX_ATTEMPTS;
     this.budgetMs = options.budgetMs ?? DEFAULT_BUDGET_MS;
     this.retryDelayMs = options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS;
@@ -155,7 +175,14 @@ export class ScreencastConvergence {
   start(): void {
     if (this.stopped) return;
     this.startedAt = Date.now();
+    this.deadlineTimer = setTimeout(() => this.stop(), this.budgetMs);
+    this.deadlineTimer.unref?.();
     this.attempt();
+  }
+
+  /** 起流定档变了（客户端改画质 / 位图盒）：判定按新盒子推算，别拿旧盒子空转到预算耗尽。 */
+  updateBitmapBounds(bitmapBounds: ScreencastBitmapBounds): void {
+    if (!this.stopped) this.target = { ...this.target, bitmapBounds };
   }
 
   /** 每次收到 screencast 帧都调用；尺寸对上即收敛，否则安排下一轮重试。 */
@@ -165,7 +192,7 @@ export class ScreencastConvergence {
       this.stop();
       return;
     }
-    this.schedule(this.retryDelayMs);
+    this.scheduleRetry(this.retryDelayMs);
   }
 
   /** 是否已结束（收敛成功 / 预算耗尽 / 会话不再活跃）。 */
@@ -178,7 +205,7 @@ export class ScreencastConvergence {
   }
 
   private matchesTarget(dimensions: ScreencastFrameDimensions): boolean {
-    const { width, height } = this.options.target;
+    const { width, height } = this.target;
     if (dimensions.metadataWidth !== width || dimensions.metadataHeight !== height) {
       return false;
     }
@@ -186,7 +213,7 @@ export class ScreencastConvergence {
     if (bitmapWidth === null || bitmapHeight === null) {
       return false;
     }
-    const expected = resolveExpectedBitmapSize(this.options.target);
+    const expected = resolveExpectedBitmapSize(this.target);
     return (
       Math.abs(bitmapWidth - expected.width) <= expected.tolerance &&
       Math.abs(bitmapHeight - expected.height) <= expected.tolerance
@@ -195,6 +222,7 @@ export class ScreencastConvergence {
 
   private attempt(): void {
     if (this.stopped) return;
+    if (this.attemptInProgress) return;
     if (!this.options.isActive()) {
       this.stop();
       return;
@@ -205,29 +233,55 @@ export class ScreencastConvergence {
     }
 
     this.attempts += 1;
-    void this.options.rearm().catch(() => {
-      this.schedule(this.retryDelayMs);
-    });
-    this.schedule(this.attemptTimeoutMs);
+    this.attemptInProgress = true;
+    this.clearAttemptTimer();
+    this.attemptTimer = setTimeout(() => {
+      this.attemptTimer = null;
+      this.scheduleRetry(this.retryDelayMs);
+    }, this.attemptTimeoutMs);
+    this.attemptTimer.unref?.();
+    void this.options
+      .rearm()
+      .catch(() => {
+        this.scheduleRetry(this.retryDelayMs);
+      })
+      .finally(() => {
+        this.attemptInProgress = false;
+        if (!this.stopped && this.attemptTimer === null && this.retryTimer === null) {
+          this.scheduleRetry(this.retryDelayMs);
+        }
+      });
   }
 
-  private schedule(delayMs: number): void {
-    this.clearTimer();
-    this.timer = setTimeout(() => {
-      this.timer = null;
+  private scheduleRetry(delayMs: number): void {
+    this.clearAttemptTimer();
+    // 高频错误尺寸帧不能把已排定的下一次重试不断往后推。
+    if (this.retryTimer !== null) return;
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = null;
       this.attempt();
     }, delayMs);
+    this.retryTimer.unref?.();
   }
 
-  private clearTimer(): void {
-    if (this.timer === null) return;
-    clearTimeout(this.timer);
-    this.timer = null;
+  private clearAttemptTimer(): void {
+    if (this.attemptTimer === null) return;
+    clearTimeout(this.attemptTimer);
+    this.attemptTimer = null;
+  }
+
+  private clearTimers(): void {
+    for (const timer of [this.retryTimer, this.attemptTimer, this.deadlineTimer]) {
+      if (timer !== null) clearTimeout(timer);
+    }
+    this.retryTimer = null;
+    this.attemptTimer = null;
+    this.deadlineTimer = null;
   }
 
   private stop(): void {
     if (this.stopped) return;
     this.stopped = true;
-    this.clearTimer();
+    this.clearTimers();
   }
 }

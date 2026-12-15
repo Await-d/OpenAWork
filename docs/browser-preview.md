@@ -91,15 +91,19 @@
 
 ### 3.1 开关
 
-| 环境变量                            | 作用                                                                   |
-| ----------------------------------- | ---------------------------------------------------------------------- |
-| `OPENAWORK_BROWSER_LIVE=1`          | 只启用浏览器实时预览（Web / 服务器部署推荐）                           |
-| `DESKTOP_AUTOMATION=1`              | 兼容别名；桌面端 sidecar 一直注入它，同时会启用 Agent 的桌面自动化工具 |
-| `BROWSER_LIVE_IDLE_TTL_MS`          | 会话空闲回收毫秒数，默认 `120000`                                      |
-| `BROWSER_LIVE_FRAME_ACK_TIMEOUT_MS` | 单帧 ack watchdog **上限**毫秒数，默认 `4000`（实测往返低时自动收紧）  |
+| 环境变量                            | 作用                                                                                                               |
+| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `OPENAWORK_BROWSER_LIVE=1`          | 只启用浏览器实时预览（Web / 服务器部署推荐）                                                                       |
+| `DESKTOP_AUTOMATION=1`              | 兼容别名；桌面端 sidecar 一直注入它，同时会启用 Agent 的 `desktop_automation` 工具（Web / 服务器部署也可显式开启） |
+| `BROWSER_LIVE_IDLE_TTL_MS`          | 会话空闲回收毫秒数，默认 `120000`                                                                                  |
+| `BROWSER_LIVE_FRAME_ACK_TIMEOUT_MS` | 单帧 ack watchdog **上限**毫秒数，默认 `4000`（实测往返低时自动收紧）                                              |
 
 关闭时 `GET /browser-live/status` 返回 `available: false` + disabled-runtime reason，
 前端显示开关提示（见 §4），面板自动留在 iframe 回退。
+
+两个开关是**能力分级**而非等价关系：只开 `OPENAWORK_BROWSER_LIVE` 不会启用
+`desktop_automation`（写操作面：goto / click / type / evaluate），此时该工具**不会出现在
+工具面上**；反过来 `DESKTOP_AUTOMATION=1` 会连带启用实时预览。
 
 ### 3.2 浏览器解析顺序（只探测，不启动浏览器）
 
@@ -143,7 +147,7 @@ npx playwright install chromium
 - 进程环境里已有**非空**外部值时沿用外部值（开发机 / CI 常见）；
 - 否则落到 `<effective_data_root>/browsers`（跟随桌面端设置里的数据根目录）。
 
-`desktop_automation` 工具与实时预览共用同一个 sidecar 进程，因此注入一次、两处同时生效。
+`desktop_automation` 工具与实时预览共用**同一套浏览器底座**（同一个 `DesktopBrowserAutomation`、同一份 `probeLiveBrowserAvailability()` 探测），因此注入一次、两处同时生效——这与宿主是不是桌面端无关。
 以 `bun run --filter @openAwork/agent-gateway dev` 独立跑网关时不会注入，Playwright 按自身
 平台默认目录（如 `~/.cache/ms-playwright`）解析，也可以自己 export 该变量覆盖。
 
@@ -213,8 +217,21 @@ curl -s -H "Authorization: Bearer $TOKEN" http://localhost:3000/browser-live/sta
 - **自适应 watchdog**：队首在途帧超时即回收配额，耐心值为
   `clamp(4 × ack 往返 EMA, 500ms, BROWSER_LIVE_FRAME_ACK_TIMEOUT_MS)`。固定 4s 的代价是
   「丢一次 ack 就冻结 4 秒」，收紧后只损失几百毫秒；没有样本时仍用配置值（4s）；
+- **第三段背压：WS 发送缓冲**：路由层把 `ws` 的 `bufferedAmount` 经
+  `BrowserLiveSink.bufferedBytes()` 交给 hub，`pumpFrames` 见到它 ≥
+  `FRAME_SOCKET_HIGH_WATER_BYTES = 128 KiB` 就不再下发——只把**最新一帧**留在待发槽，
+  按 `FRAME_SOCKET_RETRY_MS = 50ms` 重试到缓冲腾出。`send()` 返回 true 只说明「交给内核
+  了」，真实排队长度只有这里看得见；不看它等于把拥塞全推给 TCP，现象是「画面越拖越久、
+  日志里一切正常」。**旁观者单独判定**：`publishFrame` 对非 controller 且缓冲超水位的
+  sink **跳过这一帧**（它仍会收到后续帧，`seq` 不断），只记一条
+  `browser live frame skipped for slow viewer` 并在恢复后复位——不按 sink 判断的话，一个
+  掉速的旁观者会在 controller 正常 ACK 时无限积压旧帧，表现为「另一块屏越看越延迟」。
 - 单帧 base64 超 `BROWSER_LIVE_MAX_FRAME_BYTES = 1_500_000` 直接丢弃但仍回 ack，
-  避免撑爆 WS 缓冲。
+  避免撑爆 WS 缓冲；**连续 3 帧超限**说明当前帧盒本身就产不出能过线的帧，会立即把帧盒
+  缩到 70%（`OVERSIZED_FRAME_ADJUST_COOLDOWN_MS = 500ms` 的短冷却，PNG 档同样缩），
+  否则页面一旦稳定在这类内容上就永远推不出一帧。这两条「一帧都出不来」的路径（超限 /
+  大帧积压）**允许缩到协商值的 25%**（`BROWSER_LIVE_OVERSIZED_MIN_FRAME_SCALE`），越过
+  常规的 50% 下限：画面糊但还在动，远好过永久停在最后一帧。常规慢帧仍受 50% 约束。
 
 ### 5.4 起流定档（帧尺寸 / 画质）与自适应
 
@@ -238,6 +255,16 @@ curl -s -H "Authorization: Bearer $TOKEN" http://localhost:3000/browser-live/sta
   **降档前提是「降了有用」**：还要 `isProduceRateLagging` 判定产帧间隔确实超过 ack 限速周期
   的 1.5 倍（即编码 / 页面渲染真的是瓶颈）。产帧正常而只是往返慢时不动质量——否则会形成
   把「产帧慢」误判成「消费慢」的降档螺旋：越降越糊、帧率还不回升。
+  **回升同样要求产帧跟得上**：`elapsedMs` 只是「网关发出 → 客户端 ack」，客户端用
+  `createImageBitmap` 解码只要十几毫秒，所以**编码慢的页面也会被判成「快帧」**。若只看往返
+  就回升，重 WebGL / 重动画站点（持续全屏 damage、产帧可能只有 5fps）会被一路升档，结果是
+  编码更慢、帧率更低——「越升越卡」。因此快帧分支同样先过 `isProduceRateLagging`，
+  产帧落后时直接放弃回升。
+  **大帧 + 待发积压是这条前置判定的例外**：刚 ack 的那帧 ≥ `LARGE_FRAME_PAYLOAD_CHARS`
+  （256 KiB）且待发槽里还压着新帧时，缩小位图能同时省传输与解码，即使 Chromium 产帧正常
+  也先缩帧盒（连续 3 帧即生效、冷却 500ms）。无损档（PNG）不接受 JPEG quality，这类档位
+  只缩帧盒、不重发 quality。发送缓冲积压（`pumpFrames`）走**同一套** 500ms 冷却与 25%
+  下限——聊天记录滚动时等满 10s 才允许下一次降档，卡顿早就过去了。
 - **二进制帧**：客户端声明 `binary: true` 后，网关直接发 WS binary
   （`[kind][headerLen][header JSON][JPEG]`，见 shared 的 `BROWSER_LIVE_BINARY_FRAME_KIND`），
   省掉 base64 的 33% 体积与前端 `atob` + 逐字节搬运；没有 `sendBinary` 的 sink 自动回退
@@ -252,7 +279,9 @@ curl -s -H "Authorization: Bearer $TOKEN" http://localhost:3000/browser-live/sta
   Playwright `page.screenshot`，仍是全分辨率；
 - 尺寸收敛（§7.2）必须与盒子保持一致：`ScreencastConvergence` 的 `target.bitmapBounds`
   按同一规则推算期望位图尺寸（带 2px 取整容差），否则位图永远「不等于视口尺寸」，
-  每次设备覆写都会空转到预算耗尽。
+  每次设备覆写都会空转到预算耗尽。位图尺寸按起流格式选解析器（JPEG 扫 SOF 段头、PNG 读
+  IHDR），解析失败**必须**按「未收敛」处理——把 `null` 当通过会让过渡帧直接定格；客户端
+  改定档时 `target.bitmapBounds` 要跟着更新，否则判定会拿旧盒子空转到预算耗尽。
 
 ### 5.5 不可见即停流
 
@@ -312,10 +341,34 @@ curl -s -H "Authorization: Bearer $TOKEN" http://localhost:3000/browser-live/sta
     一次 ack。取 16ms 而非更保守的值：限速只该拦掉「无意义的全速空转」，不该成为帧率主瓶颈
     ——实测客户端解码 2ms、单帧 10KB、带宽与 CPU 双双空闲仍只有 8fps 时，瓶颈在别处，
     把上限压到 25fps 只会白白损失流畅度。
-  - **但限速必须对交互让路**：限速的等待会原封不动加到「手动了、画面还没动」的感知延迟
-    上——这正是「拖动明显卡顿」。因此网关在 `BROWSER_LIVE_INTERACTIVE_WINDOW_MS = 250`
-    窗口内（自最近一次输入起算，由 `noteUserInput` 标记）**取消限速**：拖动 / 输入期间每
-    帧立即放行（追求跟手），空闲时恢复限速（把 CPU 让回页面）。
+  - **但限速只对「真正需要亚帧级响应」的输入让路**：限速的等待会原封不动加到「手动了、
+    画面还没动」的感知延迟上——这正是「拖动明显卡顿」。因此网关在
+    `BROWSER_LIVE_INTERACTIVE_WINDOW_MS = 250` 窗口内（自最近一次**有效**输入起算，由
+    `noteUserInput` 标记）**取消限速**。哪些输入算「有效」由
+    `shouldRelaxProduceThrottleForInput` 单点判定，两类明确**不算**：
+    - **滚轮**：滚动本身是页面最重的渲染操作之一（重排 + 重绘 + 合成），让编码器全速抢
+      CPU 会让页面滚得更慢、用户看到的帧反而更少——现场表现就是「静止时正常，一滚动就
+      明显卡顿」。限速上限本身是 16ms（≈60fps），对滚动已经够跟手；滚动产生的多余帧还会
+      被待发槽顶掉，属于纯浪费。
+    - **悬停移动**（未按下任何键的 `mouseMoved`）：页面 damage 通常只有 hover 样式变化，
+      而鼠标停在预览上读内容时的轻微抖动会让它持续触发。hover 反馈晚一帧人眼无法察觉。
+
+    仍然取消限速的是 `mousePressed` / `mouseReleased`（点击要有即时反馈）、
+    `mouseMoved` 且 `buttons > 0`（拖拽 / 拖选必须跟手）、`key` / `text`（打字要即时回显）。
+    键盘里的方向键 / PageDown 也算滚动，但键盘重复率只有 ~30Hz 且打字是主场景，统一按
+    「取消」处理更简单，代价可控。
+
+  - **编码已经跟不上的页面，连「有效输入」也不取消限速**：取消限速的前提是「限速在拖慢
+    画面」。产帧间隔已经明显超过限速周期时（`isProduceRateObservablyLagging`，判据
+    `produceIntervalEmaMs > 1.5 × cdpAckFloorMs`），瓶颈在编码 / 页面渲染，放开只会让
+    Chromium 更密集地抓帧编码，与页面自身（尤其 WebGL 的全屏渲染）抢同一个主线程 / GPU，
+    结果是页面更堵、**后续输入排在更长的队列后面**——现场描述就是「一点操作就卡爆」。
+    少 16ms 跟手，远好过整条链路被自己的编码压死。
+
+    这里必须用「可观测」变体：没有产帧样本（刚起流 / 页面刚静止下来）时**不**判定为落后，
+    否则会把「拖动跟手」这条主路径误杀。降档决策用的是相反口径的 `isProduceRateLagging`
+    （无样本时先降一档，便宜且可被回升窗口纠正）——两个调用方对「未知样本」的期望方向
+    相反，不能合并成一个函数。
 
 - **降档有两级杠杆，先质量后分辨率**（`hub.adjustScreencastQuality`）：JPEG 质量降到
   `BROWSER_LIVE_MIN_QUALITY = 40` 见底后，改按 15% 步长缩**帧盒**——编码成本与像素量成
@@ -332,6 +385,25 @@ curl -s -H "Authorization: Bearer $TOKEN" http://localhost:3000/browser-live/sta
   不使用 CDP 的 `everyNthFrame`：尺寸收敛（§7.2）依赖「每次 rearm 立即产出一帧」，而 Chromium
   对 `everyNthFrame` 的计数口径不在协议契约里，本机无 Chromium 可验证（`live-session` 集成
   测试 `skipIf(!chromiumAvailable)`）。
+
+- **上行输入在网关侧串行 + 合并**（`browser-live/input-dispatch.ts`）：客户端已经把指针输入
+  压到「每动画帧最多一条」（≈60 条/秒），但**重渲染页面**上一次
+  `Input.dispatchMouseEvent` 可能要 30–100ms 才返回。若每个 WS 消息各自 `await` 派发
+  （`@fastify/websocket` 不串行化 message handler），在飞的 CDP 命令会随「页面有多慢」线性
+  膨胀：页面卡 200ms 就多积 12 条，输入被按秒级延迟执行——现场是「鼠标已经停了，画面里的
+  指针还在慢慢追」。三条规则：
+
+  1. **同一时刻最多一条派发在飞**，队列深度由生产速率决定，不再由「页面有多慢」决定；
+  2. **只合并队尾同类消息**：`mouseMoved` 只留最新坐标（中间位置对远端无价值，Chrome 自己
+     的 pointer 事件合并就是这个语义），`wheel` **累加**增量（每一分增量都对应真实位移，
+     丢掉就是「滚了 100px、页面只走 20px」）；
+  3. `mousePressed` / `mouseReleased` / `key` / `text` 一律按原序追加——它们带状态语义
+     （按下建立选择锚点、按键顺序决定快捷键、文本是一条完整插入）。「只合并队尾」就是为
+     了保序：`[move(buttons=0), mousePressed]` 之后到来的 `move(buttons=1)` 是追加而不是
+     替换，不会把「按下之后」的移动排到「按下之前」。
+
+  派发失败只记一条 warn，不冒泡成连接错误——输入没有响应通道，一条失败不该把整条实时画面
+  弄断。输入派发器与帧链路完全解耦：不参与 `ack` / 配额 / 降档任何一环。
 
 ### 5.6.1 低帧率诊断口径
 

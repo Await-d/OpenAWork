@@ -360,7 +360,13 @@ export type BrowserLiveInputMessage =
       text: string;
     };
 
-/** 帧确认。服务端收到 ack 才放行下一帧 —— 这是整条通道的背压机制。 */
+/**
+ * 帧确认。
+ *
+ * 语义是「我（客户端）已经消费完这一帧」，只用于采样往返、降质 / 回升与回收在途配额；
+ * **不**再阻塞 CDP 产帧——CDP 侧的 `Page.screencastFrameAck` 在网关收到帧时就已发出，
+ * 否则帧率会被一个完整链路往返钉死（`fps ≈ 1 / RTT`）。
+ */
 export interface BrowserLiveAckMessage {
   ch: 'ack';
   frameSessionId: number;

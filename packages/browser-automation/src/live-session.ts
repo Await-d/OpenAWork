@@ -30,7 +30,11 @@ import {
   BROWSER_LIVE_DOM_MAX_DEPTH,
   BROWSER_LIVE_DOM_MAX_NODES,
 } from './live-session-types.js';
-import { ScreencastConvergence, readJpegDimensions } from './screencast-convergence.js';
+import {
+  ScreencastConvergence,
+  readJpegDimensions,
+  readPngDimensions,
+} from './screencast-convergence.js';
 import { resolveStackFrames, type RawStackFrame } from './source-map-resolver.js';
 
 const SENSITIVE_HEADERS = new Set([
@@ -803,6 +807,7 @@ export class BrowserLiveSession {
     });
     this.screencastActive = true;
     this.screencastOptions = { ...options };
+    this.deviceConvergence?.updateBitmapBounds(this.screencastOptions);
   }
 
   async ackScreencastFrame(frameSessionId: number): Promise<void> {
@@ -1186,7 +1191,10 @@ export class BrowserLiveSession {
           // Buffer 解码（O(帧大小)），每帧都跑纯属浪费，帧越大越伤。
           this.deviceConvergence = null;
         } else {
-          const bitmap = readJpegDimensions(payload.data);
+          const bitmap =
+            this.screencastOptions.format === 'png'
+              ? readPngDimensions(payload.data)
+              : readJpegDimensions(payload.data);
           convergence.noteFrame({
             metadataWidth: payload.metadata.deviceWidth,
             metadataHeight: payload.metadata.deviceHeight,

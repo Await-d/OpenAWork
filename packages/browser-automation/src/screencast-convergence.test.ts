@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   ScreencastConvergence,
   readJpegDimensions,
+  readPngDimensions,
   type ScreencastConvergenceTarget,
   type ScreencastFrameDimensions,
 } from './screencast-convergence.js';
@@ -35,12 +36,16 @@ function createHarness(
     active?: boolean;
     rearm?: () => Promise<void>;
     target?: ScreencastConvergenceTarget;
+    budgetMs?: number;
+    retryDelayMs?: number;
   } = {},
 ) {
   const rearm = vi.fn(options.rearm ?? (() => Promise.resolve()));
   let active = options.active ?? true;
   const convergence = new ScreencastConvergence({
     target: options.target ?? TARGET,
+    budgetMs: options.budgetMs,
+    retryDelayMs: options.retryDelayMs,
     rearm,
     isActive: () => active,
   });
@@ -127,6 +132,25 @@ describe('ScreencastConvergence', () => {
     expect(rearm).toHaveBeenCalledTimes(8);
     await vi.advanceTimersByTimeAsync(5_000);
     expect(rearm).toHaveBeenCalledTimes(8);
+  });
+
+  it('持续到达错误尺寸帧时仍按固定预算停止', async () => {
+    const { convergence, rearm } = createHarness({ budgetMs: 120, retryDelayMs: 50 });
+    convergence.start();
+
+    for (let index = 0; index < 16; index += 1) {
+      convergence.noteFrame({
+        metadataWidth: TARGET.width,
+        metadataHeight: TARGET.height,
+        bitmapWidth: null,
+        bitmapHeight: null,
+      });
+      await vi.advanceTimersByTimeAsync(15);
+    }
+
+    expect(convergence.isSettled()).toBe(true);
+    expect(rearm.mock.calls.length).toBeLessThanOrEqual(3);
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it('重开失败不抛出，并在 retryDelay 后重试', async () => {
@@ -254,5 +278,45 @@ describe('readJpegDimensions', () => {
     expect(
       readJpegDimensions(Buffer.from([0xff, 0xd8, 0xff, 0xc0, 0x00]).toString('base64')),
     ).toBeNull();
+  });
+});
+
+describe('readPngDimensions', () => {
+  function buildPng(width: number, height: number): string {
+    const bytes = Buffer.alloc(24);
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).copy(bytes);
+    bytes.write('IHDR', 12, 'ascii');
+    bytes.writeUInt32BE(width, 16);
+    bytes.writeUInt32BE(height, 20);
+    return bytes.toString('base64');
+  }
+
+  it('从 PNG IHDR 读出宽高', () => {
+    expect(readPngDimensions(buildPng(768, 480))).toEqual({ width: 768, height: 480 });
+  });
+
+  it('非 PNG、零尺寸或截断数据返回 null', () => {
+    expect(readPngDimensions('')).toBeNull();
+    expect(readPngDimensions(buildPng(0, 480))).toBeNull();
+    expect(readPngDimensions(Buffer.from('not-png').toString('base64'))).toBeNull();
+  });
+
+  it('PNG 位图按收敛目标的缩放盒判定', async () => {
+    vi.useFakeTimers();
+    const { convergence, rearm } = createHarness({
+      target: { width: 1920, height: 1080, bitmapBounds: { maxWidth: 1280, maxHeight: 1280 } },
+    });
+    convergence.start();
+    const dimensions = readPngDimensions(buildPng(1280, 720));
+    expect(dimensions).not.toBeNull();
+    convergence.noteFrame({
+      metadataWidth: 1920,
+      metadataHeight: 1080,
+      bitmapWidth: dimensions?.width ?? null,
+      bitmapHeight: dimensions?.height ?? null,
+    });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(rearm).toHaveBeenCalledTimes(1);
+    expect(convergence.isSettled()).toBe(true);
   });
 });

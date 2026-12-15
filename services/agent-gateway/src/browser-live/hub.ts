@@ -106,15 +106,57 @@ export const BROWSER_LIVE_SLOW_FRAME_STREAK = 15;
 export const BROWSER_LIVE_CDP_ACK_FLOOR_MS = 16;
 
 /**
- * 「交互中」窗口（毫秒）：最近一次用户输入之后这段时间内取消产帧限速。
+ * 「交互中」窗口（毫秒）：最近一次**需要低延迟响应的输入**之后这段时间内取消产帧限速。
  *
- * 拖动 / 输入对延迟极度敏感：限速本身要等一个间隔才放行编码，这段时间会原封不动加到
+ * 拖动 / 打字对延迟极度敏感：限速本身要等一个间隔才放行编码，这段时间会原封不动加到
  * 「手动了、画面却没动」的感知延迟上——用户描述为「拖动明显卡顿」。而空闲时没有交互，
  * 限速的价值（把 CPU 让回给页面）才最大。
+ *
+ * **注意「输入」不等于全部上行**：滚轮不算（见 `shouldRelaxProduceThrottleForInput`）——
+ * 滚动本身极吃 CPU，取消限速会让页面滚得更慢。
  *
  * 窗口取 250ms：覆盖一次拖动 / 连续输入的自然间隔，又不会在停手后长期占着 CPU。
  */
 export const BROWSER_LIVE_INTERACTIVE_WINDOW_MS = 250;
+
+/**
+ * 判定一条输入是否值得在交互窗口内**取消产帧限速**。
+ *
+ * 取消限速的收益是「手动了画面立刻跟」，代价是 Chromium 编码器全速运转——它和页面
+ * 自身的 JS / 布局 / 绘制在同一个进程里抢 CPU。因此只有「用户直接控制画面元素或
+ * 光标、且对延迟极度敏感」的输入才值得付这个代价。两类输入明确**不值得**：
+ *
+ * - **滚轮**：滚动本身是页面最重的渲染操作之一（重排 + 重绘 + 合成），此时让编码器
+ *   全速抢 CPU，结果是页面滚得更慢、用户看到的帧反而更少——现场表现就是「静止时正常，
+ *   一滚动就明显卡顿」。限速上限本身是 16ms（≈60fps），对滚动已经够跟手；滚动产生的
+ *   多余帧还会被待发槽顶掉，属于纯浪费。
+ * - **悬停移动**（未按下任何键的 `mouseMoved`）：页面 damage 通常只有 hover 样式变化，
+ *   而鼠标停在预览上读内容时的轻微抖动会让它持续触发。hover 反馈晚一帧（16ms）人眼
+ *   无法察觉，没有理由为此让编码器空转。
+ *
+ * 仍然取消限速的：`mousePressed` / `mouseReleased`（点击要有即时反馈）、
+ * `mouseMoved` 且 `buttons > 0`（拖拽 / 拖选必须跟手）、`key` / `text`（打字要即时回显）。
+ * 键盘里的方向键 / PageDown 也算滚动，但键盘重复率只有 ~30Hz 且打字是主场景，
+ * 统一按「取消」处理更简单，代价可控。
+ */
+export interface ProduceThrottleInputProbe {
+  readonly kind: 'mouse' | 'wheel' | 'key' | 'text';
+  /** `kind === 'mouse'` 时区分按下 / 松开 / 移动；其余 kind 忽略该字段。 */
+  readonly type?: string;
+  /** `kind === 'mouse'` 且 `type === 'mouseMoved'` 时：`> 0` 表示带按键的拖动。 */
+  readonly buttons?: number;
+}
+
+export function shouldRelaxProduceThrottleForInput(input: ProduceThrottleInputProbe): boolean {
+  if (input.kind === 'wheel') {
+    return false;
+  }
+  // 悬停（未按下任何键的移动）不算交互：它既不改变布局，也不产生有意义的 damage。
+  if (input.kind === 'mouse' && input.type === 'mouseMoved' && (input.buttons ?? 0) === 0) {
+    return false;
+  }
+  return true;
+}
 
 /**
  * 快帧判定：往返低于这个值视为「链路跟得上」。
@@ -156,9 +198,28 @@ export const BROWSER_LIVE_FRAME_SCALE_STEP = 0.15;
  */
 export const BROWSER_LIVE_MIN_FRAME_SCALE = 0.5;
 
+/**
+ * 超限 / 大帧拥堵专用的帧盒下限（相对协商值）。
+ *
+ * 常规下限 0.5 是为了「看得清」；但这两条路径的处境是**一帧都出不来**（超限帧被整帧
+ * 丢弃、滚动被待发槽卡住），画面完全静止，比糊严重得多。因此这一档允许继续缩到 25%，
+ * 先把链路恢复成「有画面」，再靠常规回升窗口（每 10s 一档）慢慢补回清晰度。
+ *
+ * 只在 `urgent`（连续超限）与 `congested`（大帧积压）时生效，普通慢帧仍受 0.5 约束。
+ */
+export const BROWSER_LIVE_OVERSIZED_MIN_FRAME_SCALE = 0.25;
+
+const FRAME_SOCKET_HIGH_WATER_BYTES = 128 * 1024;
+const LARGE_FRAME_PAYLOAD_CHARS = 256 * 1024;
+const CONGESTED_FRAME_STREAK = 3;
+const CONGESTED_FRAME_SCALE = 0.7;
+const OVERSIZED_FRAME_ADJUST_COOLDOWN_MS = 500;
+const FRAME_SOCKET_RETRY_MS = 50;
+
 export interface BrowserLiveSink {
   send(envelope: BrowserLiveEnvelope): boolean;
   isOpen(): boolean;
+  bufferedBytes?(): number;
   /**
    * 可选：直接发二进制帧（线路格式见 `BROWSER_LIVE_BINARY_FRAME_KIND`）。
    *
@@ -181,6 +242,7 @@ export interface BrowserLiveFrameDiagnostics {
   produceFps: number | null;
   sendMs: number;
   ackRttEmaMs: number | null;
+  socketBufferedBytes: number;
   inflightFrames: number;
   pendingFrame: boolean;
 }
@@ -242,9 +304,11 @@ export interface BrowserLiveHub {
    */
   ackFrame(userId: string, sink: BrowserLiveSink, frameSessionId: number): Promise<void>;
   /**
-   * 记录「用户刚刚有输入」：交互窗口内取消产帧限速，优先保证跟手。
+   * 记录「用户刚刚做了需要低延迟响应的输入」：交互窗口内取消产帧限速，优先保证跟手。
    *
-   * 由输入转发路径在 `dispatchInput` 之前调用（见 `routes/browser-live.ts`）。
+   * 由输入转发路径在 `dispatchInput` 之前调用，**但只对 `shouldRelaxProduceThrottleForInput`
+   * 为真的输入**（见 `routes/browser-live.ts`）——滚轮不走这里，否则滚动期间编码器会
+   * 与页面渲染抢 CPU。
    */
   noteUserInput(userId: string): void;
   subscriberCount(userId: string): number;
@@ -259,6 +323,7 @@ export interface BrowserLiveHub {
 interface InflightFrame {
   wireId: number;
   sentAt: number;
+  payloadChars: number;
 }
 
 interface UserFanout {
@@ -279,6 +344,8 @@ interface UserFanout {
   /** 单调递增的线路帧 id 计数器。 */
   frameCounter: number;
   ackTimer: ReturnType<typeof setTimeout> | null;
+  socketRetryTimer: ReturnType<typeof setTimeout> | null;
+  socketBacklogSince: number | null;
   screencastActive: boolean;
   /** 本次起流的定档参数（客户端协商值）；慢帧降档只改其中的 `quality`。 */
   screencast: BrowserLiveScreencastStartOptions;
@@ -292,6 +359,8 @@ interface UserFanout {
   baseScreencastBox: ScreencastBox;
   /** 连续慢帧 / 快帧计数，以及最近一次质量调整时刻。 */
   slowFrameStreak: number;
+  /** 连续超出线路帧大小上限的帧数；超限帧不会经过常规发送背压。 */
+  oversizedFrameStreak: number;
   fastFrameStreak: number;
   lastQualityChangeAt: number;
   /** ack 往返的指数滑动平均；没有样本时为 null（watchdog 用配置上限）。 */
@@ -309,6 +378,13 @@ interface UserFanout {
   dropBurstLogged: boolean;
   queueOverflowLogged: boolean;
   /**
+   * 是否已经为「慢旁观者被跳过」记过一条日志。
+   *
+   * 旁观者掉速是持续状态，逐帧记日志会把网关日志刷满；只在从「正常」转成「跳过」时
+   * 记一次，恢复到正常时复位。
+   */
+  passiveSinkBacklogLogged: boolean;
+  /**
    * 上一帧 ack 给 CDP 的时刻。
    *
    * 用来把「CDP ack」当成产帧速率限制器：Chromium 收到 ack 才编码下一帧，若 ack 之间
@@ -321,7 +397,10 @@ interface UserFanout {
   pendingCdpAckIds: number[];
   /** 待放行 ack 的定时器。 */
   cdpAckTimer: ReturnType<typeof setTimeout> | null;
-  /** 最近一次用户输入的时刻：交互窗口内取消产帧限速（见 scheduleCdpAck）。 */
+  /**
+   * 最近一次**需要低延迟响应的输入**的时刻（滚轮不算，见
+   * `shouldRelaxProduceThrottleForInput`）：交互窗口内取消产帧限速（见 `scheduleCdpAck`）。
+   */
   lastInputAt: number;
   /** 上一帧产出（收到 `Page.screencastFrame`）的时刻；`0` = 尚无样本。 */
   lastProducedAt: number;
@@ -345,20 +424,16 @@ function scaleScreencastBox(
   box: ScreencastBox,
   factor: number,
   base: ScreencastBox = box,
+  minScale: number = BROWSER_LIVE_MIN_FRAME_SCALE,
 ): ScreencastBox {
-  const minWidth = Math.max(1, Math.round(base.width * BROWSER_LIVE_MIN_FRAME_SCALE));
-  const minHeight = Math.max(1, Math.round(base.height * BROWSER_LIVE_MIN_FRAME_SCALE));
+  const minWidth = Math.max(1, Math.round(base.width * minScale));
+  const minHeight = Math.max(1, Math.round(base.height * minScale));
   const nextWidth = Math.max(minWidth, Math.min(base.width, Math.round(box.width * factor)));
   const nextHeight = Math.max(minHeight, Math.min(base.height, Math.round(box.height * factor)));
   if (nextWidth === box.width && nextHeight === box.height) {
     return box;
   }
   return { width: nextWidth, height: nextHeight };
-}
-
-/** 回升时判断帧盒是否还没回到协商上限（没回到就优先补分辨率）。 */
-function isBoxBelowCeiling(box: ScreencastBox, ceiling: ScreencastBox): boolean {
-  return box.width < ceiling.width || box.height < ceiling.height;
 }
 
 /** ack 往返 EMA 的权重：越大越跟手，越小越抗抖动。 */
@@ -538,6 +613,8 @@ class BrowserLiveHubImpl implements BrowserLiveHub {
         pending: null,
         frameCounter: 0,
         ackTimer: null,
+        socketRetryTimer: null,
+        socketBacklogSince: null,
         screencastActive: false,
         screencast: {},
         screencastQuality: BROWSER_LIVE_SCREENCAST_QUALITY,
@@ -552,6 +629,7 @@ class BrowserLiveHubImpl implements BrowserLiveHub {
           height: BROWSER_LIVE_SCREENCAST_MAX_EDGE,
         },
         slowFrameStreak: 0,
+        oversizedFrameStreak: 0,
         fastFrameStreak: 0,
         lastQualityChangeAt: 0,
         ackRttEmaMs: null,
@@ -559,6 +637,7 @@ class BrowserLiveHubImpl implements BrowserLiveHub {
         binaryFrames: false,
         dropBurstLogged: false,
         queueOverflowLogged: false,
+        passiveSinkBacklogLogged: false,
         lastCdpAckAt: 0,
         pendingCdpAckIds: [],
         cdpAckTimer: null,
@@ -583,6 +662,7 @@ class BrowserLiveHubImpl implements BrowserLiveHub {
       // controller 掉线：优先改选下一个订阅者，保持 screencast 不断。
       const next = fanout.subscribers.values().next();
       fanout.controller = next.done ? null : next.value;
+      this.clearSocketRetry(fanout);
     }
 
     if (fanout.subscribers.size === 0) {
@@ -594,6 +674,8 @@ class BrowserLiveHubImpl implements BrowserLiveHub {
       if (fanout.screencastActive) {
         void this.stopScreencast(fanout);
       }
+    } else {
+      this.pumpFrames(userId, fanout);
     }
   }
 
@@ -606,7 +688,10 @@ class BrowserLiveHubImpl implements BrowserLiveHub {
     if (!fanout) {
       return;
     }
-    fanout.controller = sink;
+    if (fanout.controller !== sink) {
+      this.clearSocketRetry(fanout);
+      fanout.controller = sink;
+    }
     // 二进制帧是传输层能力，与 CDP 的定档参数无关：只记录，不参与「是否重开」判定。
     fanout.binaryFrames = request?.binary === true;
     const next = resolveScreencastOptions(request);
@@ -619,6 +704,7 @@ class BrowserLiveHubImpl implements BrowserLiveHub {
       // 时候完全不生效，用户必须收起面板或断线重连才看得到变化——他要降档却降不下
       // 来，自然判定「又卡又糊、没救」。
       if (!hasScreencastOptionsChanged(fanout.screencast, next)) {
+        this.pumpFrames(userId, fanout);
         return;
       }
       this.applyScreencastOptions(fanout, next);
@@ -641,6 +727,7 @@ class BrowserLiveHubImpl implements BrowserLiveHub {
       // 起流失败必须回滚置位，否则会话停在「声称在推流、实际没有流」的状态，
       // 后续 `screencast.stop` 还会去停一条不存在的流。
       fanout.screencastActive = false;
+      this.clearSocketRetry(fanout);
       throw error;
     }
   }
@@ -685,7 +772,7 @@ class BrowserLiveHubImpl implements BrowserLiveHub {
     const acked = fanout.inflight[index];
     fanout.inflight.splice(index, 1);
     if (acked !== undefined) {
-      this.noteAckRoundTrip(userId, fanout, Date.now() - acked.sentAt);
+      this.noteAckRoundTrip(userId, fanout, Date.now() - acked.sentAt, acked.payloadChars);
     }
     // `armAckTimer` 自己会先清掉旧 timer，这里不必再清一次。
     this.armAckTimer(userId, fanout);
@@ -698,11 +785,17 @@ class BrowserLiveHubImpl implements BrowserLiveHub {
    * 两个消费者共用同一个样本，口径却不同：watchdog 要「刚刚的健康水平」，所以跟手
    * （α = 0.2）；降质判定要「连续多帧都慢」，仍走计数窗口，不被单帧抖动带偏。
    */
-  private noteAckRoundTrip(userId: string, fanout: UserFanout, elapsedMs: number): void {
+  private noteAckRoundTrip(
+    userId: string,
+    fanout: UserFanout,
+    elapsedMs: number,
+    payloadChars: number,
+  ): void {
     const previous = fanout.ackRttEmaMs;
     fanout.ackRttEmaMs =
       previous === null ? elapsedMs : previous + ACK_RTT_EMA_ALPHA * (elapsedMs - previous);
-    this.noteFrameLatency(userId, fanout, elapsedMs);
+    const largeFrameBacklog = payloadChars >= LARGE_FRAME_PAYLOAD_CHARS && fanout.pending !== null;
+    this.noteFrameLatency(userId, fanout, elapsedMs, largeFrameBacklog);
   }
 
   /** 把定档参数落到 fanout，并重置慢帧 / 快帧窗口与冷却期（重新定档是新的起点）。 */
@@ -721,6 +814,7 @@ class BrowserLiveHubImpl implements BrowserLiveHub {
     fanout.screencastBox = box;
     fanout.baseScreencastBox = box;
     fanout.slowFrameStreak = 0;
+    fanout.oversizedFrameStreak = 0;
     fanout.fastFrameStreak = 0;
     // 重新定档是一次新的开始：日志降噪标记复位，下一轮追赶能重新报一次。
     fanout.queueOverflowLogged = false;
@@ -735,17 +829,24 @@ class BrowserLiveHubImpl implements BrowserLiveHub {
    * 只降不升会让「一开始卡了几秒」的会话永久停在糊画面上；回升有独立的快帧窗口
    * 与冷却期，且不会越过客户端协商的初始质量，所以来回震荡被压得比较死。
    *
-   * **降档前提是「降了有用」**：真正决定画面是否流畅的是产帧速率，而不是 ack 往返。
-   * 产帧被 `BROWSER_LIVE_CDP_ACK_FLOOR_MS` 钳住后，往返里天然含排队时间——客户端明明
-   * 2ms 就解完一帧、帧率却只有 8fps 时，往返同样会超过任何合理阈值。这种情形下降档
-   * 只是让画面更糊、帧率不变（瓶颈在 Chromium 编码 / 页面自身渲染，不在像素量）。
-   *
-   * 因此这里额外要求「产帧间隔也确实慢」才降档；产帧快而消费慢时保持当前档位，
-   * 由在途配额与丢旧帧去兜底——那才是消费端慢的正确处理方式。
+   * 单凭 ACK 偏慢时要求产帧间隔也偏长。大帧和待发积压同时出现时，优先缩小位图。
    */
-  private noteFrameLatency(userId: string, fanout: UserFanout, elapsedMs: number): void {
+  private noteFrameLatency(
+    userId: string,
+    fanout: UserFanout,
+    elapsedMs: number,
+    largeFrameBacklog: boolean,
+  ): void {
     if (elapsedMs <= BROWSER_LIVE_FAST_FRAME_MS) {
       fanout.slowFrameStreak = 0;
+      // **产帧本身跟不上时不得回升**：`elapsedMs` 只是「网关发出 → 客户端 ack」，
+      // 客户端解码只要几十毫秒就会回，而编码慢的页面产帧可能是 5fps。只看往返会把
+      // 这种页面判成「快帧」并一路升档，结果是编码更慢、帧率更低——「越升越卡」。
+      // WebGL / 重动画站点（持续全屏 damage）最容易撞上这条。
+      if (this.isProduceRateLagging(fanout)) {
+        fanout.fastFrameStreak = 0;
+        return;
+      }
       fanout.fastFrameStreak += 1;
       if (fanout.fastFrameStreak >= BROWSER_LIVE_FAST_FRAME_STREAK) {
         fanout.fastFrameStreak = 0;
@@ -761,19 +862,27 @@ class BrowserLiveHubImpl implements BrowserLiveHub {
       return;
     }
 
-    // 往返慢，但产帧本身不慢 → 瓶颈在客户端排队 / 消费，不是像素量。
-    // 此时降档不会提升帧率，只会让画面更糊，因此不动质量。
-    if (!this.isProduceRateLagging(fanout)) {
+    // 大帧已经挤占待发槽时，缩小位图能同时降低传输与解码开销，即使 Chromium 产帧正常。
+    if (!largeFrameBacklog && !this.isProduceRateLagging(fanout)) {
       fanout.slowFrameStreak = 0;
       return;
     }
 
     fanout.slowFrameStreak += 1;
-    if (fanout.slowFrameStreak < BROWSER_LIVE_SLOW_FRAME_STREAK) {
+    const streak = largeFrameBacklog ? CONGESTED_FRAME_STREAK : BROWSER_LIVE_SLOW_FRAME_STREAK;
+    if (fanout.slowFrameStreak < streak) {
       return;
     }
     fanout.slowFrameStreak = 0;
-    this.adjustScreencastQuality(userId, fanout, -BROWSER_LIVE_QUALITY_STEP);
+    // 大帧积压是「正在掉画面」的拥塞信号，与超限帧同样走 500ms 短冷却：等满 10s 才允许
+    // 下一次降档，滚动过程早就已经卡完了。
+    this.adjustScreencastQuality(
+      userId,
+      fanout,
+      -BROWSER_LIVE_QUALITY_STEP,
+      largeFrameBacklog,
+      largeFrameBacklog,
+    );
   }
 
   /**
@@ -782,18 +891,37 @@ class BrowserLiveHubImpl implements BrowserLiveHub {
    * 判据要看**页面上确实有持续 damage** 时的产帧速率。静止页面的产帧间隔天然很长
    * （没有 damage 就不产帧），那不是「编码跟不上」，降档也换不来帧率。
    *
-   * 因此这里不直接比较间隔绝对值，而是判断「产帧间隔是否显著大于 ack 限速周期」并且
-   * 「帧是连续产出的」：
+   * 因此这里不直接比较间隔绝对值，而是判断「产帧间隔是否显著大于 ack 限速周期」：
    *
    * - 限速开启时，若产帧间隔已接近限速周期（`≤ 1.5 ×`），说明编码跟得上，瓶颈在别处；
    * - 间隔远大于限速周期，说明 Chromium 编码 / 页面渲染确实吃力，降档才有可能有效。
    *
    * 没有产出间隔样本（刚起流）时返回 true：先给一次降档机会，再靠回升窗口纠正。
+   * 注意这个「无样本 → true」只适合降档决策；交互窗口的取消限速用
+   * `isProduceRateObservablyLagging`，它在无样本时必须返回 false。
    */
   private isProduceRateLagging(fanout: UserFanout): boolean {
     const interval = fanout.produceIntervalEmaMs;
     if (interval === null || !Number.isFinite(interval) || interval <= 0) {
       return true;
+    }
+    return this.isProduceRateObservablyLagging(fanout);
+  }
+
+  /**
+   * 产帧是否**有证据表明**跟不上（无样本时返回 false）。
+   *
+   * 与 `isProduceRateLagging` 用同一判据，但「无样本」不当作「跟不上」。两个调用方对
+   * 未知样本的期望方向相反：
+   *
+   * - **降档**（`isProduceRateLagging`）：无样本时先降一档再说，便宜且可被回升纠正；
+   * - **取消限速**（交互窗口）：无样本时**不能**因此剥夺跟手——刚起流、页面刚静止下来，
+   *   产帧间隔本来就没有意义，拿它当依据会让拖动白付 16ms 延迟。
+   */
+  private isProduceRateObservablyLagging(fanout: UserFanout): boolean {
+    const interval = fanout.produceIntervalEmaMs;
+    if (interval === null || !Number.isFinite(interval) || interval <= 0) {
+      return false;
     }
     // 限速已关闭：没有任何人为节拍，任何慢于慢帧阈值的产出间隔都是真实吃力。
     if (this.cdpAckFloorMs <= 0) {
@@ -806,7 +934,7 @@ class BrowserLiveHubImpl implements BrowserLiveHub {
   /**
    * 按步长调整画质并重开 screencast；受冷却期与上下限约束。
    *
-   * 两级杠杆，先质量后分辨率：
+   * 常规慢帧先降质量后缩尺寸，拥堵时优先减少位图像素：
    * 1. **降 JPEG 质量**：直接减少每帧字节数（传输 / 解码变快），对编码耗时影响较小；
    * 2. **质量见底后降帧盒**：编码 / 缩放成本与像素量成正比，而像素量是**边长的平方**
    *    ——帧盒缩到 70% 就是砍掉一半像素，这是质量见底后唯一还有明显效果的手段。
@@ -815,14 +943,19 @@ class BrowserLiveHubImpl implements BrowserLiveHub {
    * 帧盒下限 `BROWSER_LIVE_MIN_FRAME_SCALE`（相对协商值的比例）保证不会糊到不可用；
    * 回升时优先把帧盒抬回去，再抬质量。
    */
-  private adjustScreencastQuality(userId: string, fanout: UserFanout, delta: number): void {
-    // PNG 是无损格式，不接受 JPEG quality；仅在 JPEG 模式下做自适应质量调整。
-    // 无损档位仍可通过帧盒背压保护稳定性，但不会因为无意义的 quality 变化而重启流。
-    if (fanout.screencast.format === 'png') {
-      return;
-    }
+  private adjustScreencastQuality(
+    userId: string,
+    fanout: UserFanout,
+    delta: number,
+    congested = false,
+    urgent = false,
+  ): void {
+    const jpeg = fanout.screencast.format !== 'png';
     const now = Date.now();
-    if (now - fanout.lastQualityChangeAt < BROWSER_LIVE_QUALITY_COOLDOWN_MS) {
+    const cooldownMs = urgent
+      ? OVERSIZED_FRAME_ADJUST_COOLDOWN_MS
+      : BROWSER_LIVE_QUALITY_COOLDOWN_MS;
+    if (now - fanout.lastQualityChangeAt < cooldownMs) {
       return;
     }
 
@@ -831,10 +964,19 @@ class BrowserLiveHubImpl implements BrowserLiveHub {
     let nextBox = fanout.screencastBox;
 
     if (wantsDown) {
-      // 先降质量；质量已经见底才动帧盒。
-      if (nextQuality > BROWSER_LIVE_MIN_QUALITY) {
+      if (congested) {
+        // 超限帧的处境是「一帧都出不来」，允许越过常规 0.5 下限继续缩到 0.25：
+        // 有画面但糊，远好过画面完全静止。
+        nextBox = scaleScreencastBox(
+          nextBox,
+          CONGESTED_FRAME_SCALE,
+          fanout.baseScreencastBox,
+          urgent ? BROWSER_LIVE_OVERSIZED_MIN_FRAME_SCALE : BROWSER_LIVE_MIN_FRAME_SCALE,
+        );
+      }
+      if (jpeg && nextBox === fanout.screencastBox && nextQuality > BROWSER_LIVE_MIN_QUALITY) {
         nextQuality = Math.max(BROWSER_LIVE_MIN_QUALITY, nextQuality + delta);
-      } else {
+      } else if (jpeg && !congested) {
         nextBox = scaleScreencastBox(
           nextBox,
           1 - BROWSER_LIVE_FRAME_SCALE_STEP,
@@ -848,9 +990,9 @@ class BrowserLiveHubImpl implements BrowserLiveHub {
         1 + BROWSER_LIVE_FRAME_SCALE_STEP,
         fanout.baseScreencastBox,
       );
-      if (restoredBox !== nextBox && isBoxBelowCeiling(restoredBox, fanout.baseScreencastBox)) {
+      if (restoredBox !== nextBox) {
         nextBox = restoredBox;
-      } else {
+      } else if (jpeg) {
         nextQuality = Math.min(fanout.baseQuality, nextQuality + delta);
       }
     }
@@ -865,10 +1007,12 @@ class BrowserLiveHubImpl implements BrowserLiveHub {
     fanout.screencastBox = nextBox;
     fanout.screencast = {
       ...fanout.screencast,
-      quality: nextQuality,
+      ...(jpeg ? { quality: nextQuality } : {}),
       maxWidth: nextBox.width,
       maxHeight: nextBox.height,
     };
+    // 参数变化会重新产出首帧；不要把这轮 resize 期间的超限记录继续累加。
+    fanout.oversizedFrameStreak = 0;
     // `Page.startScreencast` 幂等：重发即按新定档立即产出一帧，不需要先停流。
     void fanout.handle.session.startScreencast(fanout.screencast).catch((error: unknown) => {
       this.logger.warn(
@@ -992,6 +1136,13 @@ class BrowserLiveHubImpl implements BrowserLiveHub {
     }
 
     if (event.data.length > BROWSER_LIVE_MAX_FRAME_BYTES) {
+      // 超限帧不会进入 pending / 发送背压；仅在 pumpFrames 降档无法处理这一分支。
+      // 连续三帧超限才紧急缩小位图，且不受普通降档冷却期阻挡。
+      fanout.oversizedFrameStreak += 1;
+      if (fanout.oversizedFrameStreak >= CONGESTED_FRAME_STREAK) {
+        fanout.oversizedFrameStreak = 0;
+        this.adjustScreencastQuality(userId, fanout, -BROWSER_LIVE_QUALITY_STEP, true, true);
+      }
       if (!fanout.dropBurstLogged) {
         fanout.dropBurstLogged = true;
         this.logger.warn(
@@ -1006,6 +1157,7 @@ class BrowserLiveHubImpl implements BrowserLiveHub {
       return;
     }
 
+    fanout.oversizedFrameStreak = 0;
     fanout.dropBurstLogged = false;
 
     // 记录**产帧**间隔（与 ack 往返分开）：降档是否值得取决于 Chromium 多久编出一帧，
@@ -1040,8 +1192,7 @@ class BrowserLiveHubImpl implements BrowserLiveHub {
   /**
    * 尽量把「最新一帧」下发出去。
    *
-   * 同时受两个约束：未 ack 的在途帧不超过高水位（保证客户端不是在给过时的画面排队），
-   * 且每次只发 `pending` 里的那一帧——它永远是最新的。
+   * 在途帧数和主连接发送缓冲都低于高水位时，才发送最新的待发帧。
    */
   private pumpFrames(userId: string, fanout: UserFanout): void {
     if (!fanout.screencastActive) {
@@ -1058,9 +1209,39 @@ class BrowserLiveHubImpl implements BrowserLiveHub {
     if (next === null) {
       return;
     }
+    const socketBufferedBytes = fanout.controller?.bufferedBytes?.() ?? 0;
+    if (socketBufferedBytes >= FRAME_SOCKET_HIGH_WATER_BYTES) {
+      const now = Date.now();
+      fanout.socketBacklogSince ??= now;
+      if (
+        next.data.length >= LARGE_FRAME_PAYLOAD_CHARS &&
+        now - fanout.socketBacklogSince >= BROWSER_LIVE_SLOW_FRAME_MS
+      ) {
+        // 发送缓冲持续积压 = 帧确实传不出去，与超限帧同样走 500ms 短冷却。
+        this.adjustScreencastQuality(userId, fanout, -BROWSER_LIVE_QUALITY_STEP, true, true);
+      }
+      this.maybeTraceFrameDiagnostics(userId, fanout, next, {
+        sendMs: 0,
+        binaryBytes: null,
+      });
+      // 最后一次滚动也可能只剩这一帧，等缓冲腾出后主动重试。
+      if (fanout.socketRetryTimer === null) {
+        fanout.socketRetryTimer = setTimeout(() => {
+          fanout.socketRetryTimer = null;
+          this.pumpFrames(userId, fanout);
+        }, FRAME_SOCKET_RETRY_MS);
+        fanout.socketRetryTimer.unref?.();
+      }
+      return;
+    }
+    this.clearSocketRetry(fanout);
     fanout.pending = null;
 
-    fanout.inflight.push({ wireId: next.frameSessionId, sentAt: Date.now() });
+    fanout.inflight.push({
+      wireId: next.frameSessionId,
+      sentAt: Date.now(),
+      payloadChars: next.data.length,
+    });
     const publishResult = this.publishFrame(userId, fanout, next);
     this.maybeTraceFrameDiagnostics(userId, fanout, next, publishResult);
     this.armAckTimer(userId, fanout);
@@ -1152,7 +1333,18 @@ class BrowserLiveHubImpl implements BrowserLiveHub {
     const now = Date.now();
     // 交互中不做限速：限速的等待会原封不动加到「手动了、画面还没动」的感知延迟上，
     // 也就是用户说的「拖动明显卡顿」。空闲时限速才有价值（把 CPU 让回给页面）。
-    if (now - fanout.lastInputAt < BROWSER_LIVE_INTERACTIVE_WINDOW_MS) {
+    // 滚轮不写 `lastInputAt`（见 `shouldRelaxProduceThrottleForInput`），因此滚动期间
+    // 这里始终走下面的限速分支。
+    //
+    // **编码已经明确跟不上时不取消限速**：取消限速的前提是「限速在拖慢画面」，而产帧
+    // 间隔已经远大于限速周期时，瓶颈在编码 / 页面渲染——此时放开只会让 Chromium 更密集
+    // 地抓帧编码，与页面自身（尤其 WebGL 的全屏渲染）抢同一个主线程 / GPU，结果是
+    // 页面更堵、**后续输入要排队**，用户感受就是「一点操作就卡爆」。少 16ms 跟手远好过
+    // 整条链路被自己的编码压死。
+    if (
+      now - fanout.lastInputAt < BROWSER_LIVE_INTERACTIVE_WINDOW_MS &&
+      !this.isProduceRateObservablyLagging(fanout)
+    ) {
       // 已经挂起的定时器要撤掉：交互中每一帧都立即放行。
       if (fanout.cdpAckTimer !== null) {
         clearTimeout(fanout.cdpAckTimer);
@@ -1231,6 +1423,7 @@ class BrowserLiveHubImpl implements BrowserLiveHub {
     fanout.screencastActive = false;
     fanout.controller = null;
     this.clearAckTimer(fanout);
+    this.clearSocketRetry(fanout);
     // 待放行的 CDP ack 必须一起清掉：向已停止的 screencast 补 ack 会干扰下次起流的
     // 帧序号；同时重置速率基准，续流后第一帧立即放行（不必等一个间隔）。
     this.clearCdpAckState(fanout);
@@ -1260,6 +1453,14 @@ class BrowserLiveHubImpl implements BrowserLiveHub {
     fanout.ackTimer = null;
   }
 
+  private clearSocketRetry(fanout: UserFanout): void {
+    if (fanout.socketRetryTimer !== null) {
+      clearTimeout(fanout.socketRetryTimer);
+      fanout.socketRetryTimer = null;
+    }
+    fanout.socketBacklogSince = null;
+  }
+
   /**
    * 下发一帧：支持二进制的 sink 走原始字节，其余回退 JSON 信封。
    *
@@ -1267,7 +1468,7 @@ class BrowserLiveHubImpl implements BrowserLiveHub {
    * （例如另一个只读客户端）。编码结果按帧复用，避免为每个 sink 各解一次 base64。
    */
   private publishFrame(
-    _userId: string,
+    userId: string,
     fanout: UserFanout,
     payload: BrowserLiveFramePayload,
   ): { sendMs: number; binaryBytes: number | null } {
@@ -1280,8 +1481,19 @@ class BrowserLiveHubImpl implements BrowserLiveHub {
       payload,
     };
     let binary: Uint8Array | null = null;
+    let skippedSlowSink = 0;
     for (const sink of fanout.subscribers) {
       if (!sink.isOpen()) {
+        continue;
+      }
+      // 旁观者的发送缓冲由它自己的链路决定，与 controller 无关：controller 正常 ACK 时
+      // 一个掉速的旁观者仍会无限积压旧帧。这里跳过这一帧（它还会收到后续帧），把「只保
+      // 最新」的语义延伸到每个 sink；controller 自己走 `pumpFrames` 的高水位门控，不在此列。
+      if (
+        sink !== fanout.controller &&
+        (sink.bufferedBytes?.() ?? 0) >= FRAME_SOCKET_HIGH_WATER_BYTES
+      ) {
+        skippedSlowSink += 1;
         continue;
       }
       if (fanout.binaryFrames && sink.sendBinary) {
@@ -1291,6 +1503,17 @@ class BrowserLiveHubImpl implements BrowserLiveHub {
         }
       }
       sink.send(envelope);
+    }
+    if (skippedSlowSink > 0) {
+      if (!fanout.passiveSinkBacklogLogged) {
+        fanout.passiveSinkBacklogLogged = true;
+        this.logger.warn(
+          { userId, skippedSinks: skippedSlowSink, payloadChars: payload.data.length },
+          'browser live frame skipped for slow viewer',
+        );
+      }
+    } else {
+      fanout.passiveSinkBacklogLogged = false;
     }
     return { sendMs: Math.max(0, Date.now() - startedAt), binaryBytes: binary?.byteLength ?? null };
   }
@@ -1321,6 +1544,7 @@ class BrowserLiveHubImpl implements BrowserLiveHub {
           : null,
       sendMs: publishResult.sendMs,
       ackRttEmaMs: fanout.ackRttEmaMs,
+      socketBufferedBytes: fanout.controller?.bufferedBytes?.() ?? 0,
       inflightFrames: fanout.inflight.length,
       pendingFrame: fanout.pending !== null,
     };

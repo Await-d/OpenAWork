@@ -147,6 +147,30 @@ afterEach(() => {
 });
 
 describe('useCdpLiveFrames', () => {
+  it('按活跃窗口结算帧率，静止后重新从首帧计时', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    installCanvasStub();
+    vi.stubGlobal(
+      'createImageBitmap',
+      vi.fn().mockResolvedValue({ width: 640, height: 360, close: vi.fn() }),
+    );
+    const { session, emit } = createSessionHarness();
+    const { result } = renderHook(() => useCdpLiveFrames({ session }));
+    result.current.canvasRef.current = document.createElement('canvas');
+
+    await act(() => vi.advanceTimersByTimeAsync(3000));
+    await act(async () => emit(frameEnvelope()));
+    await act(() => vi.advanceTimersByTimeAsync(1000));
+    expect(result.current.stats.fps).toBe(1);
+
+    await act(() => vi.advanceTimersByTimeAsync(4000));
+    expect(result.current.stats.fps).toBe(0);
+
+    await act(async () => emit(frameEnvelope({ frameSessionId: 8 })));
+    await act(() => vi.advanceTimersByTimeAsync(1000));
+    expect(result.current.stats.fps).toBe(1);
+  });
+
   it('收帧后同步更新元数据与 hasFrame，解码完成后绘制并回 ack', async () => {
     const canvas = installCanvasStub();
     const bitmap = { width: 640, height: 360, close: vi.fn() };

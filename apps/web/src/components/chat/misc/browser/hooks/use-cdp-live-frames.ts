@@ -252,11 +252,9 @@ export function useCdpLiveFrames({
   useEffect(() => {
     let disposed = false;
     /** 帧率采样窗口：起算时刻与窗口内已收帧数。 */
-    let fpsWindowStartedAt =
-      typeof performance !== 'undefined' && typeof performance.now === 'function'
-        ? performance.now()
-        : Date.now();
+    let fpsWindowStartedAt = 0;
     let fpsWindowFrames = 0;
+    let fpsTimer: ReturnType<typeof setTimeout> | null = null;
     /** 窗口内最近一帧的体量与处理耗时（窗口结束时随 fps 一起刷新）。 */
     let lastFrameChars = 0;
     let lastProcessingMs = 0;
@@ -268,6 +266,25 @@ export function useCdpLiveFrames({
       typeof performance !== 'undefined' && typeof performance.now === 'function'
         ? performance.now()
         : Date.now();
+
+    const sampleFrames = (): void => {
+      const sampledAt = now();
+      setStats(
+        computeFrameStats({
+          frames: fpsWindowFrames,
+          elapsedMs: sampledAt - fpsWindowStartedAt,
+          lastFrameChars,
+          lastProcessingMs,
+          lastQueueMs,
+          lastDecodeMs,
+          lastPaintMs,
+        }),
+      );
+      // 静止页在空窗口结算后停止计时，下次绘制从新窗口开始。
+      fpsTimer = fpsWindowFrames > 0 ? setTimeout(sampleFrames, FPS_SAMPLE_WINDOW_MS) : null;
+      fpsWindowStartedAt = sampledAt;
+      fpsWindowFrames = 0;
+    };
 
     /**
      * 回 ack（背压信用）：消费完成即放行下一帧，不做任何额外等待。
@@ -285,7 +302,8 @@ export function useCdpLiveFrames({
     };
     ackRef.current = ack;
     resetSamplingRef.current = () => {
-      fpsWindowStartedAt = now();
+      if (fpsTimer !== null) clearTimeout(fpsTimer);
+      fpsTimer = null;
       fpsWindowFrames = 0;
       lastFrameChars = 0;
       lastProcessingMs = 0;
@@ -383,29 +401,9 @@ export function useCdpLiveFrames({
           lastFrameChars =
             payload.data instanceof ArrayBuffer ? payload.data.byteLength : payload.data.length;
           fpsWindowFrames += 1;
-          const windowElapsed = now() - fpsWindowStartedAt;
-          if (windowElapsed >= FPS_SAMPLE_WINDOW_MS) {
-            const nextStats = computeFrameStats({
-              frames: fpsWindowFrames,
-              elapsedMs: windowElapsed,
-              lastFrameChars,
-              lastProcessingMs,
-              lastQueueMs,
-              lastDecodeMs,
-              lastPaintMs,
-            });
-            setStats((previous) =>
-              previous.fps === nextStats.fps &&
-              previous.frameChars === nextStats.frameChars &&
-              previous.processingMs === nextStats.processingMs &&
-              previous.queueMs === nextStats.queueMs &&
-              previous.decodeMs === nextStats.decodeMs &&
-              previous.paintMs === nextStats.paintMs
-                ? previous
-                : nextStats,
-            );
-            fpsWindowFrames = 0;
+          if (fpsTimer === null) {
             fpsWindowStartedAt = now();
+            fpsTimer = setTimeout(sampleFrames, FPS_SAMPLE_WINDOW_MS);
           }
         }
       } else {
@@ -549,6 +547,7 @@ export function useCdpLiveFrames({
 
     return () => {
       disposed = true;
+      resetSamplingRef.current?.();
       // 卸载时把还没解码的排队帧一并归还配额：网关已经把它们算进在途列表，
       // 漏掉就要等 watchdog 才回收（重连后首帧会被这份历史拖慢）。
       const dropped = pendingFrame;

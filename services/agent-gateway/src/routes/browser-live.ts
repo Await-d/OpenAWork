@@ -42,8 +42,14 @@ import {
   BROWSER_INSTALL_CONFLICT_MESSAGE,
   browserInstaller,
 } from '../browser-live/browser-installer.js';
-import { browserLiveHub, toNodePayload } from '../browser-live/hub.js';
+import {
+  browserLiveHub,
+  shouldRelaxProduceThrottleForInput,
+  toNodePayload,
+} from '../browser-live/hub.js';
 import type { BrowserLiveSink } from '../browser-live/hub.js';
+import type { LiveInputDispatcher } from '../browser-live/input-dispatch.js';
+import { createLiveInputDispatcher } from '../browser-live/input-dispatch.js';
 import { installWsHeartbeat } from './ws-heartbeat.js';
 
 const WS_OPEN = 1;
@@ -556,8 +562,14 @@ async function handleClientMessage(input: {
   userId: string;
   handle: BrowserLiveHandle;
   sink: BrowserLiveSink;
+  /**
+   * 本连接的输入派发器（串行 + 合并，见 `browser-live/input-dispatch.ts`）。
+   *
+   * 必须由连接持有而不是每条消息新建：串行与队尾合并都依赖队列的持久性。
+   */
+  inputs: LiveInputDispatcher;
 }): Promise<void> {
-  const { raw, socket, userId, handle, sink } = input;
+  const { raw, socket, userId, handle, sink, inputs } = input;
 
   let parsed: unknown;
   try {
@@ -577,9 +589,17 @@ async function handleClientMessage(input: {
   try {
     switch (message.ch) {
       case 'input': {
-        // 先标记「正在交互」，再转发：交互窗口内取消产帧限速，拖动 / 输入才跟手。
-        browserLiveHub.noteUserInput(userId);
-        await handle.session.dispatchInput(message);
+        // 只有需要亚帧级响应的输入才取消产帧限速（详见 `shouldRelaxProduceThrottleForInput`）。
+        // 滚轮与「未按键的悬停移动」被排除在外：它们的 damage 很小，却会让编码器
+        // 与页面自身的渲染抢 CPU，反而更卡。
+        if (shouldRelaxProduceThrottleForInput(message)) {
+          browserLiveHub.noteUserInput(userId);
+        }
+        // **不 await 派发**：重渲染页面上单次 `Input.dispatchMouseEvent` 可能几十毫秒，
+        // 而客户端按动画帧（~60/s）上行。每条消息各自 await 会让在飞命令随«页面多慢»
+        // 线性堆积，用户感受是「鼠标停了，画面里的指针还在追」。交给派发器串行执行，
+        // 同一时刻最多一条在飞（详见 `browser-live/input-dispatch.ts`）。
+        inputs.enqueue(message);
         return;
       }
       case 'ack': {
@@ -816,6 +836,7 @@ export async function browserLiveRoutes(app: FastifyInstance): Promise<void> {
       const sink: BrowserLiveSink = {
         send: (envelope) => safeSendEnvelope(socket, envelope),
         isOpen: () => !closed && socket.readyState === WS_OPEN,
+        bufferedBytes: () => socket.bufferedAmount,
         // 二进制帧：`ws` 直接发 Buffer 走 binary opcode，不再套 JSON + base64。
         sendBinary: (data) => {
           try {
@@ -830,12 +851,23 @@ export async function browserLiveRoutes(app: FastifyInstance): Promise<void> {
 
       const stopHeartbeat = installWsHeartbeat(socket);
 
+      // 输入派发器：串行 + 合并（详见 `browser-live/input-dispatch.ts`）。
+      // 派发失败只记日志：输入没有响应通道，一条失败不该把整条实时画面弄断。
+      const inputs = createLiveInputDispatcher(
+        (message) => handle.session.dispatchInput(message),
+        (error) => {
+          request.log.warn({ err: error }, 'browser live input dispatch failed');
+        },
+      );
+
       const cleanup = () => {
         if (closed) {
           return;
         }
         closed = true;
         stopHeartbeat();
+        // 未派发的输入随连接作废；在飞那一条会自然跑完。
+        inputs.dispose();
         browserLiveHub.unsubscribe(userId, sink);
         browserLiveManager.release(handle);
       };
@@ -852,7 +884,7 @@ export async function browserLiveRoutes(app: FastifyInstance): Promise<void> {
       browserLiveHub.subscribe(userId, handle, sink);
 
       socket.on('message', (data: Buffer) => {
-        void handleClientMessage({ raw: data.toString(), socket, userId, handle, sink });
+        void handleClientMessage({ raw: data.toString(), socket, userId, handle, sink, inputs });
       });
       socket.on('close', cleanup);
       socket.on('error', cleanup);

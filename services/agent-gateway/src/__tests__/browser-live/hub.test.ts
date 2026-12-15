@@ -15,6 +15,7 @@ import {
   BROWSER_LIVE_SLOW_FRAME_MS,
   BROWSER_LIVE_SLOW_FRAME_STREAK,
   createBrowserLiveHub,
+  shouldRelaxProduceThrottleForInput,
 } from '../../browser-live/hub.js';
 import type { BrowserLiveHubLogger, BrowserLiveSink } from '../../browser-live/hub.js';
 import type {
@@ -136,6 +137,46 @@ function setup(
 
 afterEach(() => {
   vi.useRealTimers();
+});
+
+/**
+ * 哪种输入值得「取消产帧限速」。
+ *
+ * 这是「静止时正常、一滚动就明显卡顿」的根因所在：滚轮曾经和拖动一样取消限速，
+ * 于是滚动期间 Chromium 编码器全程全速运转，与页面自身的滚动渲染（重排 + 重绘 +
+ * 合成）在同一个进程里抢 CPU——编得越狠，页面滚得越慢，用户看到的帧反而更少。
+ *
+ * 悬停移动（未按键的 `mouseMoved`）是同一类问题：页面 damage 只有 hover 样式变化，
+ * 而鼠标停在预览上读内容时的轻微抖动会让它持续触发。
+ */
+describe('shouldRelaxProduceThrottleForInput', () => {
+  it('滚轮不取消限速', () => {
+    expect(shouldRelaxProduceThrottleForInput({ kind: 'wheel' })).toBe(false);
+  });
+
+  it('悬停移动（未按键）不取消限速', () => {
+    expect(shouldRelaxProduceThrottleForInput({ kind: 'mouse', type: 'mouseMoved' })).toBe(false);
+    expect(
+      shouldRelaxProduceThrottleForInput({ kind: 'mouse', type: 'mouseMoved', buttons: 0 }),
+    ).toBe(false);
+  });
+
+  it('拖拽移动（带按键）取消限速：拖选 / 拖元素必须跟手', () => {
+    expect(
+      shouldRelaxProduceThrottleForInput({ kind: 'mouse', type: 'mouseMoved', buttons: 1 }),
+    ).toBe(true);
+  });
+
+  it('按下 / 松开取消限速：点击要有即时反馈', () => {
+    expect(shouldRelaxProduceThrottleForInput({ kind: 'mouse', type: 'mousePressed' })).toBe(true);
+    expect(shouldRelaxProduceThrottleForInput({ kind: 'mouse', type: 'mouseReleased' })).toBe(true);
+  });
+
+  it('键盘与文本输入取消限速：打字要即时回显', () => {
+    expect(shouldRelaxProduceThrottleForInput({ kind: 'key', type: 'char' })).toBe(true);
+    expect(shouldRelaxProduceThrottleForInput({ kind: 'key', type: 'keyDown' })).toBe(true);
+    expect(shouldRelaxProduceThrottleForInput({ kind: 'text' })).toBe(true);
+  });
 });
 
 describe('createBrowserLiveHub', () => {
@@ -640,6 +681,73 @@ describe('createBrowserLiveHub', () => {
     expect(start).toHaveBeenCalledTimes(1);
   });
 
+  it('大帧传输拥堵时优先缩位图，恢复后发送最后一帧', async () => {
+    vi.useFakeTimers();
+    const { hub, handle, emit, start, ack } = setup();
+    const controller = createSink();
+    let bufferedBytes = 0;
+    controller.bufferedBytes = () => bufferedBytes;
+    hub.subscribe('u1', handle, controller);
+    await hub.beginScreencast('u1', controller, { maxWidth: 1000, maxHeight: 800, quality: 50 });
+
+    const large = 'A'.repeat(554 * 1024);
+    emit(frameEvent(1, large));
+    bufferedBytes = large.length;
+    emit(frameEvent(2, large));
+    emit(frameEvent(3, large));
+    await vi.advanceTimersByTimeAsync(BROWSER_LIVE_SLOW_FRAME_MS);
+    expect(start).toHaveBeenCalledTimes(2);
+    expect(start).toHaveBeenLastCalledWith({ maxWidth: 700, maxHeight: 560, quality: 50 });
+    expect(framesOf(controller)).toHaveLength(1);
+    expect(ack.mock.calls).toEqual([[1], [2], [3]]);
+
+    emit(frameEvent(4, 'latest-scroll-position'));
+    bufferedBytes = 0;
+    // 页面已停止变化，恢复发送不依赖下一帧或浏览器 ACK。
+    await vi.advanceTimersByTimeAsync(50);
+    expect(framesOf(controller)).toHaveLength(2);
+    expect(framesOf(controller).at(-1)?.payload).toMatchObject({ data: 'latest-scroll-position' });
+  });
+
+  it('在途大帧持续慢于产帧时缩位图，即使网关 socket 缓冲已清空', async () => {
+    vi.useFakeTimers();
+    const { hub, handle, emit, start } = setup({ cdpAckFloorMs: 40 });
+    const controller = createSink();
+    hub.subscribe('u1', handle, controller);
+    await hub.beginScreencast('u1', controller, { maxWidth: 1000, maxHeight: 800, quality: 50 });
+
+    const large = 'A'.repeat(554 * 1024);
+    for (let seq = 1; seq <= 9; seq += 1) {
+      emit(frameEvent(seq, large));
+      await vi.advanceTimersByTimeAsync(40);
+    }
+    for (const frame of framesOf(controller)) {
+      const wireId = (frame.payload as { frameSessionId: number }).frameSessionId;
+      // 每次 ACK 后补回待发帧，让接收方跟不上的状态持续存在。
+      await hub.ackFrame('u1', controller, wireId);
+      emit(frameEvent(100 + wireId, large));
+    }
+
+    expect(start).toHaveBeenCalledTimes(2);
+    expect(start).toHaveBeenLastCalledWith({ maxWidth: 700, maxHeight: 560, quality: 50 });
+  });
+
+  it('无损档位拥堵时缩位图并保留 PNG 编码', async () => {
+    vi.useFakeTimers();
+    const { hub, handle, emit, start } = setup();
+    const controller = createSink();
+    controller.bufferedBytes = () => 512 * 1024;
+    hub.subscribe('u1', handle, controller);
+    await hub.beginScreencast('u1', controller, { maxWidth: 1000, maxHeight: 800, format: 'png' });
+
+    emit(frameEvent(1, 'A'.repeat(554 * 1024)));
+    await vi.advanceTimersByTimeAsync(BROWSER_LIVE_SLOW_FRAME_MS);
+    expect(start).toHaveBeenCalledTimes(2);
+    expect(start).toHaveBeenLastCalledWith({ maxWidth: 700, maxHeight: 560, format: 'png' });
+    await hub.endScreencast('u1');
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   /**
    * 质量见底后必须改降**分辨率**。
    *
@@ -714,6 +822,40 @@ describe('createBrowserLiveHub', () => {
     // 下限是协商值的 50%。
     expect(lastCall.maxWidth).toBeGreaterThanOrEqual(500);
     expect(lastCall.maxHeight).toBeGreaterThanOrEqual(400);
+  });
+
+  /**
+   * 产帧慢但客户端解得快时，**不得**回升质量。
+   *
+   * 这是重 WebGL / 重动画站点（lusion.co 这类）帧率上不去的根因之一：页面持续全屏
+   * damage，编码是瓶颈（产帧可能只有 5fps），但客户端用 `createImageBitmap` 解码只要
+   * 十几毫秒，ack 往返远低于快帧阈值。旧实现只看往返，于是把这种页面判成「链路健康」
+   * 并一路升档——编码更慢、帧率更低，越升越卡。
+   */
+  it('产帧跟不上时，即使 ack 往返很短也不回升质量', async () => {
+    vi.useFakeTimers();
+    const { hub, handle, emit, start } = setup({ cdpAckFloorMs: 40 });
+    const controller = createSink();
+    hub.subscribe('u1', handle, controller);
+    await hub.beginScreencast('u1', controller);
+
+    // 编码慢：200ms 才产一帧；客户端解码很快，10ms 就回 ack。
+    for (let index = 0; index < BROWSER_LIVE_FAST_FRAME_STREAK + 10; index += 1) {
+      emit(frameEvent(index + 1));
+      await vi.advanceTimersByTimeAsync(10);
+      const frame = framesOf(controller).at(-1);
+      if (!frame) throw new Error('未下发帧');
+      await hub.ackFrame(
+        'u1',
+        controller,
+        (frame.payload as { frameSessionId: number }).frameSessionId,
+      );
+      await vi.advanceTimersByTimeAsync(190);
+    }
+
+    // 40 帧远超快帧窗口（30），但产帧间隔 200ms 远大于限速周期 40ms × 1.5 = 60ms，
+    // 说明编码跟不上——回升只会让画面更糊、帧率更低，因此全程只有起流那一次 start。
+    expect(start).toHaveBeenCalledTimes(1);
   });
 
   /** 链路恢复后质量必须能升回去，否则一次卡顿会让会话永久停在糊画面上。 */
@@ -816,9 +958,9 @@ describe('createBrowserLiveHub', () => {
     expect(framesOf(controller).length).toBeGreaterThan(before);
   });
 
-  it('drops oversized frames and logs at most once per drop-burst', async () => {
+  it('连续超限帧会紧急缩小位图，普通丢帧日志仍按突发去重', async () => {
     const logger = { warn: vi.fn() };
-    const { hub, handle, emit, ack } = setup({ logger });
+    const { hub, handle, emit, ack, start } = setup({ logger });
     const controller = createSink();
     hub.subscribe('u1', handle, controller);
     await hub.beginScreencast('u1', controller);
@@ -826,11 +968,91 @@ describe('createBrowserLiveHub', () => {
     const oversized = 'x'.repeat(BROWSER_LIVE_MAX_FRAME_BYTES + 1);
     emit(frameEvent(1, oversized));
     emit(frameEvent(2, oversized));
+    expect(start).toHaveBeenCalledTimes(1);
+    emit(frameEvent(3, oversized));
 
     expect(framesOf(controller)).toHaveLength(0);
-    expect(logger.warn).toHaveBeenCalledTimes(1);
+    // 突发去重仍然生效：三帧只留一条丢帧日志（缩图本身另有自己的日志，不能一起数）。
+    const dropWarnings = logger.warn.mock.calls.filter(
+      (call) => call[1] === 'browser live frame dropped: exceeds BROWSER_LIVE_MAX_FRAME_BYTES',
+    );
+    expect(dropWarnings).toHaveLength(1);
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        frameBytes: oversized.length,
+        limit: BROWSER_LIVE_MAX_FRAME_BYTES,
+      }),
+      'browser live frame dropped: exceeds BROWSER_LIVE_MAX_FRAME_BYTES',
+    );
     // 超限帧仍要 ack，否则 CDP 侧会因缺少 ack 停止产帧。
-    expect(ack).toHaveBeenCalledTimes(2);
+    expect(ack).toHaveBeenCalledTimes(3);
+    expect(start).toHaveBeenCalledTimes(2);
+    expect(start).toHaveBeenLastCalledWith({ maxWidth: 717, maxHeight: 717, quality: 50 });
+  });
+
+  /**
+   * 超限帧必须能缩到常规下限以下。
+   *
+   * 常规下限 0.5 是「看得清」的下限，但超限帧是「一帧都传不出去」：停在 0.5 就意味着
+   * 画面永久静止。这里断言连续超限会继续往 25% 缩，直到帧能过线。
+   */
+  it('超限帧持续存在时会越过常规下限继续缩到 25%', async () => {
+    vi.useFakeTimers();
+    const { hub, handle, emit, start } = setup();
+    const controller = createSink();
+    hub.subscribe('u1', handle, controller);
+    await hub.beginScreencast('u1', controller, { maxWidth: 1000, maxHeight: 800, quality: 40 });
+
+    const oversized = 'x'.repeat(BROWSER_LIVE_MAX_FRAME_BYTES + 1);
+    // 每轮三帧超限触发一次缩图，每次冷却 500ms。
+    for (let round = 0; round < 4; round += 1) {
+      emit(frameEvent(round * 3 + 1, oversized));
+      emit(frameEvent(round * 3 + 2, oversized));
+      emit(frameEvent(round * 3 + 3, oversized));
+      await vi.advanceTimersByTimeAsync(600);
+    }
+
+    const boxes = start.mock.calls.map(
+      (call) => call[0] as { maxWidth: number; maxHeight: number },
+    );
+    // 1000 → 700 → 490 → 343 → 250（1000 × 0.25 的下限）。
+    expect(boxes.map((box) => box.maxWidth)).toEqual([1000, 700, 490, 343, 250]);
+    expect(start).toHaveBeenCalledTimes(5);
+    await hub.endScreencast('u1');
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  /**
+   * 慢旁观者不得拖住 controller 的帧下发。
+   *
+   * 旁观者的缓冲只属于它自己那条连接；不按 sink 判断就会把积压全推给 TCP，表现为
+   * 「另一端越看越延迟」。这里断言超水位的旁观者被跳过，而 controller 照常收到帧。
+   */
+  it('旁观者发送缓冲超水位时跳过该帧，controller 不受影响', async () => {
+    const { hub, handle, emit } = setup();
+    const controller = createSink();
+    const viewer = createSink();
+    let viewerBuffered = 0;
+    viewer.bufferedBytes = () => viewerBuffered;
+    hub.subscribe('u1', handle, viewer);
+    hub.subscribe('u1', handle, controller);
+    await hub.beginScreencast('u1', controller);
+
+    emit(frameEvent(1, 'first'));
+    expect(framesOf(controller)).toHaveLength(1);
+    expect(framesOf(viewer)).toHaveLength(1);
+
+    viewerBuffered = 512 * 1024;
+    emit(frameEvent(2, 'second'));
+    // controller 照常收帧；积压的旁观者被跳过这一帧（后续帧仍会尝试）。
+    expect(framesOf(controller)).toHaveLength(2);
+    expect(framesOf(viewer)).toHaveLength(1);
+
+    // 缓冲恢复后重新跟上。
+    viewerBuffered = 0;
+    emit(frameEvent(3, 'third'));
+    expect(framesOf(viewer)).toHaveLength(2);
+    expect(framesOf(viewer).at(-1)?.payload).toMatchObject({ data: 'third' });
   });
 
   it('maps session events to wire envelopes and skips screencastEnd', async () => {

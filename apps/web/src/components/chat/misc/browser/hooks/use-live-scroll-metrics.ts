@@ -97,11 +97,14 @@ export function useLiveScrollMetrics({ session, enabled, resetKey }: UseLiveScro
         const payload = envelope.payload as { scrollOffsetY?: unknown } | null | undefined;
         const offset = readNonNegative(payload?.scrollOffsetY);
         if (offset === null) return;
-        setMetrics((previous) =>
-          previous === null
-            ? previous
-            : { ...previous, scrollY: Math.min(offset, previous.maxScrollY) },
-        );
+        setMetrics((previous) => {
+          if (previous === null) return previous;
+          const scrollY = Math.min(offset, previous.maxScrollY);
+          // 值没变就返回原对象：React 会跳过这次渲染。滚动期间这里每帧都会被调用，
+          // 而 `scrollOffsetY` 在静止 / 内容未变化时是常量（首屏还没拿到 metrics 时
+          // 更是恒为 0），不比较就等于把每个 screencast 帧都变成一次滚动条重渲染。
+          return previous.scrollY === scrollY ? previous : { ...previous, scrollY };
+        });
       }
     });
   }, [enabled, session]);
