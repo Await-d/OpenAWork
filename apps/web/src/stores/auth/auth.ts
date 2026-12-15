@@ -1,5 +1,6 @@
 import { create } from 'zustand';
-import { persist } from 'zustand/middleware';
+import { createJSONStorage, persist } from 'zustand/middleware';
+import type { StateStorage } from 'zustand/middleware';
 import { acquireRefresh } from '@openAwork/web-client';
 
 /**
@@ -119,6 +120,85 @@ function parseExpiresIn(expiresIn: string): number {
  */
 const EARLY_REFRESH_WINDOW_MS = 2 * 60 * 1000;
 
+/** zustand persist 的存储键（`persist({ name })` 同名），跨窗口同步靠它识别。 */
+const AUTH_STORAGE_KEY = 'auth-store';
+
+/**
+ * 正在把「别的窗口写进来的登录态」应用到本窗口内存时置为 true。
+ *
+ * zustand persist 会在每次 `set` 后同步回写存储，若采纳远端令牌时也回写，就会让
+ * 另一个窗口收到 storage 事件、再回写，形成跨窗口乒乓。采纳路径必须只改内存。
+ */
+let suppressPersistWrite = false;
+
+/** 带写抑制开关的存储适配器：只拦 `setItem`，读取与删除保持原语义。 */
+const authStoreStorage: StateStorage = {
+  getItem: (name) => (typeof localStorage === 'undefined' ? null : localStorage.getItem(name)),
+  setItem: (name, value) => {
+    if (typeof localStorage === 'undefined' || suppressPersistWrite) return;
+    localStorage.setItem(name, value);
+  },
+  removeItem: (name) => {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.removeItem(name);
+  },
+};
+
+interface PersistedAuthSnapshot {
+  accessToken?: string | null;
+  refreshToken?: string | null;
+  tokenExpiresAt?: number | null;
+}
+
+/** 读取当前持久化的登录态快照；缺失或损坏时返回 null。 */
+function readPersistedAuth(): PersistedAuthSnapshot | null {
+  if (typeof localStorage === 'undefined') return null;
+  const raw = localStorage.getItem(AUTH_STORAGE_KEY);
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as { state?: PersistedAuthSnapshot } | null;
+    return parsed?.state ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 采纳其它窗口（同源共享 localStorage）持有的登录态，返回是否真的换了令牌。
+ *
+ * 为什么需要：refresh token 是**单次轮换**的，而每个窗口的 JS 上下文各自持有一份
+ * 内存状态（`token-refresh` 的「全局单飞」只在单个上下文内成立）。窗口 A 轮换成功
+ * 后，窗口 B 手里那份旧令牌在网关侧已被删除，B 下一次刷新必然 401——旧实现会把
+ * 它当凭证失效直接登出，并把共享的 localStorage 写成空令牌，连带把 A 一起踢下线。
+ *
+ * **只升级、不登出**：持久化里令牌为空（别的窗口登出 / 被清）时不向本窗口采纳。
+ * 误采纳一次空的会把仍然有效的会话直接踢掉，而这正是要修的缺陷；真实登出由服务端
+ * 吊销 refresh token 自然收敛（下次刷新必然被拒）。
+ */
+function adoptPersistedTokens(): boolean {
+  const persisted = readPersistedAuth();
+  const nextAccessToken = persisted?.accessToken ?? null;
+  const nextRefreshToken = persisted?.refreshToken ?? null;
+  if (!nextAccessToken || !nextRefreshToken) return false;
+
+  const current = useAuthStore.getState();
+  if (current.accessToken === nextAccessToken && current.refreshToken === nextRefreshToken) {
+    return false;
+  }
+
+  suppressPersistWrite = true;
+  try {
+    useAuthStore.setState({
+      accessToken: nextAccessToken,
+      refreshToken: nextRefreshToken,
+      tokenExpiresAt: persisted?.tokenExpiresAt ?? null,
+    });
+  } finally {
+    suppressPersistWrite = false;
+  }
+  return true;
+}
+
 export const useAuthStore = create<AuthState>()(
   persist(
     (set, get) => ({
@@ -169,6 +249,12 @@ export const useAuthStore = create<AuthState>()(
             });
           },
           clearAuth: () => get().clearAuth(),
+          // 401 时先回读持久化存储：同一个浏览器的另一个窗口很可能已经把令牌
+          // 轮换过了，此时应该采用新令牌重试，而不是把两个窗口一起登出。
+          syncFromPersistentStorage: adoptPersistedTokens,
+          // 把到期时刻一起交出去：`acquireRefresh` 靠它判断「对端刚换出的那个
+          // access token 还能不能直接用」。缺了它就只能多发一次刷新请求。
+          getAccessTokenExpiresAt: () => get().tokenExpiresAt,
         };
         try {
           await acquireRefresh(gatewayUrl, tokenStore);
@@ -182,7 +268,8 @@ export const useAuthStore = create<AuthState>()(
       },
     }),
     {
-      name: 'auth-store',
+      name: AUTH_STORAGE_KEY,
+      storage: createJSONStorage(() => authStoreStorage),
       // 历史版本会往 localStorage 里写两类脏网关地址:空值(用户在登录页 / 连接面板
       // 清空输入框后未填回即离开),以及旧版同源推断把 dev server 端口(如 5180)当成
       // 网关地址。两者都会让 http 客户端把请求打到前端自身并被 SPA 兜底成 index.html,
@@ -222,10 +309,61 @@ export const useAuthStore = create<AuthState>()(
   ),
 );
 
-setInterval(() => {
+/**
+ * 定时巡检的基准间隔。
+ *
+ * 之前是一句裸 `setInterval(60_000)`：同一个浏览器的每个窗口都从**页面加载时刻**
+ * 起算，几乎同相；而持久化下来的 `tokenExpiresAt` 本来就相同 —— 于是所有窗口会在
+ * 同一秒进入「该刷新了」的分支，一起打出刷新请求（服务端只能靠宽限期缓存兜住，
+ * 客户端还要多轮往返）。这里改成「递归 setTimeout + 抖动」，让各窗口的巡检相位
+ * 逐渐散开；`acquireRefresh` 的跨窗口锁是第二道保险。
+ */
+const REFRESH_SWEEP_INTERVAL_MS = 60_000;
+
+/**
+ * 巡检间隔的抖动幅度（±15s）。
+ *
+ * 上限受 `EARLY_REFRESH_WINDOW_MS`（2 分钟）约束：提前量必须远小于提前刷新窗口，
+ * 否则「抖动提前」+「网络慢」叠起来会吃掉全部余量。15s 对 120s 余量是安全的。
+ */
+const REFRESH_SWEEP_JITTER_MS = 15_000;
+
+/**
+ * 巡检一次：剩余有效期进窗就主动刷新。
+ *
+ * 用递归 `setTimeout` 而不是 `setInterval`，是为了让每次间隔都能带不同的抖动 ——
+ * `setInterval` 的相位固定，抖动一次就永远是那个相位，多窗口仍会撞在一起。
+ */
+function runRefreshSweep(): void {
   const state = useAuthStore.getState();
-  if (!state.accessToken || !state.refreshToken || !state.tokenExpiresAt) return;
-  if (state.tokenExpiresAt - Date.now() < EARLY_REFRESH_WINDOW_MS) {
-    void state.refreshAccessToken();
+  if (state.accessToken && state.refreshToken && state.tokenExpiresAt) {
+    if (state.tokenExpiresAt - Date.now() < EARLY_REFRESH_WINDOW_MS) {
+      void state.refreshAccessToken();
+    }
   }
-}, 60_000);
+  scheduleRefreshSweep();
+}
+
+function scheduleRefreshSweep(): void {
+  const jitter = Math.round((Math.random() * 2 - 1) * REFRESH_SWEEP_JITTER_MS);
+  setTimeout(runRefreshSweep, REFRESH_SWEEP_INTERVAL_MS + jitter);
+}
+
+scheduleRefreshSweep();
+
+/**
+ * 跨窗口登录态同步：同一浏览器的其它窗口写入 `auth-store` 时，把新令牌采纳进
+ * 本窗口内存。
+ *
+ * 这是多窗口共存的基础——各窗口内存互不相通，只有 localStorage 是共享的；不监听
+ * 就意味着「A 刚刷的新令牌，B 完全不知道」，B 随后必然拿旧令牌吃 401。
+ *
+ * 只处理 `key` 命中的写入（`key === null` 是 `clear()`，不是登录态变更），
+ * 且采纳路径不回写存储（见 `suppressPersistWrite`），因此不会在窗口之间来回触发。
+ */
+if (typeof window !== 'undefined') {
+  window.addEventListener('storage', (event) => {
+    if (event.key !== AUTH_STORAGE_KEY) return;
+    adoptPersistedTokens();
+  });
+}

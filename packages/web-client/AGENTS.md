@@ -87,6 +87,40 @@ src/
 - [ ] 跑 `bun run --filter @openAwork/web-client build` 确认 dist 产出。
 - [ ] 在消费端用 `create<Domain>Client(gatewayUrl).<method>(token, ...)` 调用。
 
+## 认证 Token 的刷新与多窗口
+
+### refresh token 单次轮换 × 同源多窗口 = 必须容忍「同一枚令牌被并发使用」
+
+`/auth/refresh` 服务端是**单次轮换**（删旧行 → 插新行）。同一个浏览器的多个窗口/标签
+共享 `localStorage`，但**内存登录态互不相通**，各有一个到点刷新定时器（持久化的
+`tokenExpiresAt` 相同，因此几乎同时触发）。旧实现下后到的窗口必然 401，并把 401 当
+「凭证真失效」→ `clearAuth` → 把共享存储写成空令牌，把仍然正常的窗口一起踢下线。
+现场反馈就是「同一个浏览器开多个窗口，授权会失效」。
+
+四层口径，**缺任何一层都会退化成旧行为**：
+
+1. **网关宽限期**（`services/agent-gateway/src/infra/auth.ts` 的
+   `recentlyRotatedRefreshes`）：并发刷新返回**同一对**令牌，是唯一的正确性保证。
+2. **瞬态失败 ≠ 凭证失效**（`token-refresh.ts` 的 `isRefreshTokenRejected`）：只有
+   401/403 才清登录态；网络 / 10s 墙钟超时 / 5xx 保留 token 并抛出。混为一谈会让一次
+   网关卡顿把用户登出，此后所有请求在发出前直接 401，只能整页刷新恢复。
+3. **跨窗口锁 + 采纳对端令牌**（`cross-window-lock.ts` + `doRefresh`）：`navigator.locks`
+   优先、内网 HTTP / RN / SSR 降级 localStorage 租约、再不行**无锁直通**。锁只是效率
+   优化（省掉注定命中的刷新请求），拿不到锁也必须照常刷新。
+4. **store 侧双向同步**（`apps/web/src/stores/auth/auth.ts`）：监听 `storage` 事件采纳对端
+   令牌（采纳路径**不回写**存储，否则窗口间乒乓），并在 `TokenStore` 上实现
+   `syncFromPersistentStorage` / `getAccessTokenExpiresAt` 两个钩子。
+
+`TokenStore.syncFromPersistentStorage` 只该**升级、不该登出**：持久化里令牌为空（别的
+窗口登出 / 被清）时不向本窗口采纳——误采纳一次空值就会把仍然有效的会话踢掉，而这正是
+要修的缺陷。真实登出由服务端吊销 refresh token 自然收敛（下次刷新必然被拒）。
+
+`getAccessTokenExpiresAt` 缺失时**不得**直接使用采纳来的 access token：对端那份可能是
+几小时前换出、如今已过期的一堆。拿不到到期时刻就宁可多刷一次（服务端幂等）。
+
+回归：`src/gateway/cross-window-lock.test.ts`、`src/gateway/token-refresh.test.ts`、
+`apps/web/src/stores/auth/auth.test.ts`、`services/agent-gateway/src/__tests__/infra/refresh-concurrency.test.ts`。
+
 ## 禁止事项
 
 - 禁止在 Node.js/服务端上下文中使用此包——仅支持浏览器 API（`EventSource`、`WebSocket`、`fetch`）。

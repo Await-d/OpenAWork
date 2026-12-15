@@ -176,6 +176,315 @@ describe('acquireRefresh', () => {
   });
 });
 
+describe('acquireRefresh 的多窗口令牌采纳', () => {
+  beforeEach(() => {
+    vi.resetModules();
+  });
+
+  /**
+   * 同一浏览器的多个窗口共享 localStorage，但刷新令牌是单次轮换的、内存状态互不
+   * 相通：A 窗口轮换后，B 手里的旧令牌在网关侧已被删除。
+   *
+   * 修复后的顺序是「先采纳、再进锁、最后才发请求」，所以下面这些用例同时锁住两件事：
+   * ① 能省掉刷新就别发（对端已经换好）；② 省不掉时绝不因 401 把登录态一起清掉。
+   */
+  it('对端刚轮换过且 access token 仍新鲜时，直接采用、一次刷新请求都不发', async () => {
+    const { acquireRefresh } = await import('./token-refresh.js');
+
+    const refreshSpy = vi.spyOn(await import('./auth.js'), 'refreshAccessToken');
+
+    let currentRefreshToken = 'rotated-away-refresh';
+    const store = {
+      getAccessToken: () => 'stale-access',
+      getRefreshToken: () => currentRefreshToken,
+      setTokens: vi.fn(),
+      clearAuth: vi.fn(),
+      syncFromPersistentStorage: () => {
+        currentRefreshToken = 'peer-refresh';
+        return true;
+      },
+      // 对端刚换出来的一对，剩余有效期充足。
+      getAccessTokenExpiresAt: () => Date.now() + 10 * 60 * 1000,
+    };
+
+    await expect(acquireRefresh('http://localhost:3000', store)).resolves.toBe('stale-access');
+
+    // 关键：不再把注定 401 的那次刷新发出去。
+    expect(refreshSpy).not.toHaveBeenCalled();
+    expect(store.setTokens).not.toHaveBeenCalled();
+    expect(store.clearAuth).not.toHaveBeenCalled();
+  });
+
+  it('采纳到的 access token 剩余有效期不足时仍走刷新，且用的是采纳来的 refresh token', async () => {
+    const { acquireRefresh } = await import('./token-refresh.js');
+
+    const refreshSpy = vi.spyOn(await import('./auth.js'), 'refreshAccessToken').mockResolvedValue({
+      accessToken: 'peer-access-2',
+      refreshToken: 'peer-refresh-2',
+      expiresIn: '15m',
+    });
+
+    let currentRefreshToken = 'rotated-away-refresh';
+    const store = {
+      getAccessToken: () => 'stale-access',
+      getRefreshToken: () => currentRefreshToken,
+      setTokens: vi.fn(),
+      clearAuth: vi.fn(),
+      syncFromPersistentStorage: () => {
+        currentRefreshToken = 'peer-refresh';
+        return true;
+      },
+      // 只剩 5s：不敢直接用，宁可按正常路径再刷一次。
+      getAccessTokenExpiresAt: () => Date.now() + 5_000,
+    };
+
+    await expect(acquireRefresh('http://localhost:3000', store)).resolves.toBe('peer-access-2');
+
+    expect(refreshSpy).toHaveBeenCalledTimes(1);
+    expect(refreshSpy.mock.calls[0]?.[1]).toBe('peer-refresh');
+    expect(store.setTokens).toHaveBeenCalledWith('peer-access-2', 'peer-refresh-2', '15m');
+    expect(store.clearAuth).not.toHaveBeenCalled();
+  });
+
+  it('持久化存储里没有更新的令牌时仍然登出（真失效不能被当成并发）', async () => {
+    const { acquireRefresh } = await import('./token-refresh.js');
+    const authModule = await import('./auth.js');
+
+    const refreshSpy = vi
+      .spyOn(authModule, 'refreshAccessToken')
+      .mockRejectedValue(
+        new authModule.AuthRequestRejectedError('Invalid or expired refresh token', 401),
+      );
+
+    const store = {
+      getAccessToken: () => 'stale-access',
+      getRefreshToken: () => 'dead-refresh',
+      setTokens: vi.fn(),
+      clearAuth: vi.fn(),
+      syncFromPersistentStorage: () => false,
+    };
+
+    await expect(acquireRefresh('http://localhost:3000', store)).resolves.toBeNull();
+
+    expect(refreshSpy).toHaveBeenCalledTimes(1);
+    expect(store.clearAuth).toHaveBeenCalledOnce();
+    expect(store.setTokens).not.toHaveBeenCalled();
+  });
+
+  it('回读到的令牌与刚被拒的那份相同则不重试，直接登出', async () => {
+    const { acquireRefresh } = await import('./token-refresh.js');
+    const authModule = await import('./auth.js');
+
+    const refreshSpy = vi
+      .spyOn(authModule, 'refreshAccessToken')
+      .mockRejectedValue(
+        new authModule.AuthRequestRejectedError('Invalid or expired refresh token', 401),
+      );
+
+    const store = {
+      getAccessToken: () => 'stale-access',
+      getRefreshToken: () => 'same-dead-refresh',
+      setTokens: vi.fn(),
+      clearAuth: vi.fn(),
+      // 持久化里就是同一份（本窗口是唯一持有者），不构成「别的窗口已轮换」。
+      syncFromPersistentStorage: () => true,
+    };
+
+    await expect(acquireRefresh('http://localhost:3000', store)).resolves.toBeNull();
+
+    expect(refreshSpy).toHaveBeenCalledTimes(1);
+    expect(store.clearAuth).toHaveBeenCalledOnce();
+  });
+
+  /**
+   * 401 兜底分支必须继续存在：前置探测看不到更新的令牌，不代表对端不会在**刷新请求
+   * 往返期间**写完。这条用例把 sync 的前两次（锁外 + 锁内前置探测）挡掉，只在 401
+   * 之后的回读里才给出对端令牌。
+   */
+  it('刷新被拒后对端恰好写完新令牌 → 采纳并重试一次成功', async () => {
+    const { acquireRefresh } = await import('./token-refresh.js');
+    const authModule = await import('./auth.js');
+
+    const refreshSpy = vi
+      .spyOn(authModule, 'refreshAccessToken')
+      .mockRejectedValueOnce(
+        new authModule.AuthRequestRejectedError('Invalid or expired refresh token', 401),
+      )
+      .mockResolvedValueOnce({
+        accessToken: 'peer-access-2',
+        refreshToken: 'peer-refresh-2',
+        expiresIn: '15m',
+      });
+
+    let currentRefreshToken = 'rotated-away-refresh';
+    let syncCalls = 0;
+    const store = {
+      getAccessToken: () => 'stale-access',
+      getRefreshToken: () => currentRefreshToken,
+      setTokens: vi.fn(),
+      clearAuth: vi.fn(),
+      syncFromPersistentStorage: () => {
+        syncCalls += 1;
+        // 前置探测（锁外一次、锁内一次）时持久化里还没有更新的一对。
+        if (syncCalls <= 2) return false;
+        currentRefreshToken = 'peer-refresh';
+        return true;
+      },
+    };
+
+    await expect(acquireRefresh('http://localhost:3000', store)).resolves.toBe('peer-access-2');
+
+    expect(refreshSpy).toHaveBeenCalledTimes(2);
+    // 第二次请求必须用的是从持久化存储采纳来的令牌，而不是刚被拒的那份。
+    expect(refreshSpy.mock.calls[1]?.[1]).toBe('peer-refresh');
+    expect(store.setTokens).toHaveBeenCalledWith('peer-access-2', 'peer-refresh-2', '15m');
+    expect(store.clearAuth).not.toHaveBeenCalled();
+  });
+
+  it('采纳来的令牌同样被拒时才登出（不多次重试）', async () => {
+    const { acquireRefresh } = await import('./token-refresh.js');
+    const authModule = await import('./auth.js');
+
+    const refreshSpy = vi
+      .spyOn(authModule, 'refreshAccessToken')
+      .mockRejectedValue(
+        new authModule.AuthRequestRejectedError('Invalid or expired refresh token', 401),
+      );
+
+    let currentRefreshToken = 'rotated-away-refresh';
+    const store = {
+      getAccessToken: () => 'stale-access',
+      getRefreshToken: () => currentRefreshToken,
+      setTokens: vi.fn(),
+      clearAuth: vi.fn(),
+      syncFromPersistentStorage: () => {
+        currentRefreshToken = 'peer-refresh';
+        return true;
+      },
+    };
+
+    await expect(acquireRefresh('http://localhost:3000', store)).resolves.toBeNull();
+
+    // 只发一次：用的是采纳来的令牌，被拒即认定真失效。
+    expect(refreshSpy).toHaveBeenCalledTimes(1);
+    expect(refreshSpy.mock.calls[0]?.[1]).toBe('peer-refresh');
+    expect(store.clearAuth).toHaveBeenCalledOnce();
+  });
+
+  it('采纳来的令牌重试遇瞬态失败时保留登录态并抛出', async () => {
+    const { acquireRefresh } = await import('./token-refresh.js');
+    const authModule = await import('./auth.js');
+
+    vi.spyOn(authModule, 'refreshAccessToken')
+      .mockRejectedValueOnce(
+        new authModule.AuthRequestRejectedError('Invalid or expired refresh token', 401),
+      )
+      .mockRejectedValueOnce(new Error('网络异常，刷新凭证失败。'));
+
+    let currentRefreshToken = 'rotated-away-refresh';
+    let syncCalls = 0;
+    const store = {
+      getAccessToken: () => 'stale-access',
+      getRefreshToken: () => currentRefreshToken,
+      setTokens: vi.fn(),
+      clearAuth: vi.fn(),
+      syncFromPersistentStorage: () => {
+        syncCalls += 1;
+        if (syncCalls <= 2) return false;
+        currentRefreshToken = 'peer-refresh';
+        return true;
+      },
+    };
+
+    await expect(acquireRefresh('http://localhost:3000', store)).rejects.toThrow(
+      '网络异常，刷新凭证失败。',
+    );
+
+    expect(store.clearAuth).not.toHaveBeenCalled();
+  });
+});
+
+describe('acquireRefresh 的跨窗口锁接线', () => {
+  beforeEach(() => {
+    vi.resetModules();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  /**
+   * 锁不是正确性依赖，但接线错了会白等 2 秒或者干脆不刷新。这里用 `navigator.locks`
+   * 的替身直接观察「刷新是否真的发生在锁内」。
+   */
+  it('刷新在 Web Locks 的临界区内执行，且结束后释放锁', async () => {
+    const lockNames: string[] = [];
+    let held = false;
+    let refreshSawLockHeld = false;
+
+    vi.stubGlobal('navigator', {
+      locks: {
+        request: async <T>(name: string, callback: () => Promise<T>): Promise<T> => {
+          lockNames.push(name);
+          held = true;
+          try {
+            return await callback();
+          } finally {
+            held = false;
+          }
+        },
+      },
+    });
+
+    const { acquireRefresh } = await import('./token-refresh.js');
+    vi.spyOn(await import('./auth.js'), 'refreshAccessToken').mockImplementation(async () => {
+      refreshSawLockHeld = held;
+      return { accessToken: 'fresh-access', refreshToken: 'fresh-refresh', expiresIn: '15m' };
+    });
+
+    const store = {
+      getAccessToken: () => 'stale-access',
+      getRefreshToken: () => 'old-refresh',
+      setTokens: vi.fn(),
+      clearAuth: vi.fn(),
+    };
+
+    await expect(acquireRefresh('http://localhost:3000', store)).resolves.toBe('fresh-access');
+
+    expect(lockNames).toEqual(['openawork-auth-refresh']);
+    expect(refreshSawLockHeld).toBe(true);
+    // 释放后替身的 finally 才会跑：held 归位说明 handle 确实被 release 了。
+    expect(held).toBe(false);
+  });
+
+  it('锁请求本身失败时照常刷新（绝不因拿不到锁而失败）', async () => {
+    vi.stubGlobal('navigator', {
+      locks: {
+        request: async () => {
+          throw new Error('locks unavailable');
+        },
+      },
+    });
+
+    const { acquireRefresh } = await import('./token-refresh.js');
+    const refreshSpy = vi.spyOn(await import('./auth.js'), 'refreshAccessToken').mockResolvedValue({
+      accessToken: 'fresh-access',
+      refreshToken: 'fresh-refresh',
+      expiresIn: '15m',
+    });
+
+    const store = {
+      getAccessToken: () => 'stale-access',
+      getRefreshToken: () => 'old-refresh',
+      setTokens: vi.fn(),
+      clearAuth: vi.fn(),
+    };
+
+    await expect(acquireRefresh('http://localhost:3000', store)).resolves.toBe('fresh-access');
+    expect(refreshSpy).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('withTokenRefresh 的前置等待（在飞刷新）', () => {
   beforeEach(() => {
     vi.resetModules();

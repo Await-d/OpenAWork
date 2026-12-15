@@ -175,6 +175,81 @@ function generateRefreshToken(): string {
   return randomBytes(48).toString('base64url');
 }
 
+/**
+ * 刷新令牌轮换的幂等宽限期。
+ *
+ * `/auth/refresh` 是「查行 → 删行 → 插新行」的单次轮换，而同一个浏览器的多个窗口
+ * 各持一份内存登录态、各有一个到期巡检定时器（持久化下来的过期时间相同，因此几乎
+ * 同时触发刷新）。后到的那个窗口必然查不到刚被前一个删掉的行 —— 这不是概率问题：
+ * 处理器体从 SELECT 到 DELETE 之间没有任何 await（better-sqlite3 是同步驱动），
+ * 两个请求一定串行跑完，后一个必定 401。客户端把 401 当「凭证失效」处理，于是多开
+ * 窗口时整片登录态一起被清掉。
+ *
+ * 这里缓存「旧 token hash → 刚签发的那一对令牌」，宽限期内的重复请求直接返回**同一
+ * 对**令牌，让并发的第二个窗口收敛到与第一个完全一致的登录态，而不是 401。
+ *
+ * 为什么缓存令牌对而不仅是「放行已被删的行」：新 refresh token 的明文无法从库里存的
+ * hash 反推，只有把它留在这里才能让两个窗口拿到同一份凭证。同一个旧令牌在宽限期内
+ * 重复使用也只对应一对令牌，不会放大有效令牌数量。
+ *
+ * 网关是单实例（sqlite 落在本地 volume），进程内 Map 足够；进程重启导致缓存丢失只
+ * 意味着回到「迟到的那个窗口吃 401」的旧行为，不影响正确性。
+ */
+const ROTATED_REFRESH_REUSE_GRACE_MS = 30_000;
+
+interface RecentlyRotatedRefresh {
+  userId: string;
+  pair: TokenPair;
+  expiresAt: number;
+}
+
+const recentlyRotatedRefreshes = new Map<string, RecentlyRotatedRefresh>();
+
+function pruneRecentlyRotatedRefreshes(now = Date.now()): void {
+  for (const [hash, entry] of recentlyRotatedRefreshes) {
+    if (entry.expiresAt <= now) recentlyRotatedRefreshes.delete(hash);
+  }
+}
+
+/**
+ * 取宽限期内的轮换结果。命中即表示「这个旧令牌刚刚被某个窗口换过」。
+ */
+function takeRotatedRefresh(tokenHash: string): RecentlyRotatedRefresh | null {
+  const entry = recentlyRotatedRefreshes.get(tokenHash);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    recentlyRotatedRefreshes.delete(tokenHash);
+    return null;
+  }
+  return entry;
+}
+
+function rememberRotatedRefresh(tokenHash: string, userId: string, pair: TokenPair): void {
+  pruneRecentlyRotatedRefreshes();
+  recentlyRotatedRefreshes.set(tokenHash, {
+    userId,
+    pair,
+    expiresAt: Date.now() + ROTATED_REFRESH_REUSE_GRACE_MS,
+  });
+}
+
+/**
+ * 作废某用户全部 refresh token 时同步清掉宽限期缓存。
+ *
+ * 不清的话，登出 / 改密 / 改账号之后那个旧令牌还能在 30 秒内换回一对**仍然有效**的
+ * 令牌，等于给这些「立即让其它端失效」的语义开了个后门。
+ */
+export function forgetRotatedRefreshesForUser(userId: string): void {
+  for (const [hash, entry] of recentlyRotatedRefreshes) {
+    if (entry.userId === userId) recentlyRotatedRefreshes.delete(hash);
+  }
+}
+
+/** 仅测试用：清空宽限期缓存，避免用例之间互相污染。 */
+export function resetRotatedRefreshCache(): void {
+  recentlyRotatedRefreshes.clear();
+}
+
 function readHeaderValue(request: FastifyRequest, name: string): string | null {
   const value = request.headers[name];
   if (Array.isArray(value)) {
@@ -941,6 +1016,7 @@ async function authPlugin(app: FastifyInstance): Promise<void> {
     const newHash = hashPassword(body.data.newPassword);
     sqliteRun('UPDATE users SET password_hash = ? WHERE id = ?', [newHash, user.id]);
     sqliteRun('DELETE FROM refresh_tokens WHERE user_id = ?', [user.id]);
+    forgetRotatedRefreshesForUser(user.id);
     redis.del(`session:${user.id}:active`);
     return reply.send({ ok: true });
   });
@@ -979,6 +1055,18 @@ async function authPlugin(app: FastifyInstance): Promise<void> {
     }
 
     const tokenHash = hashToken(body.data.refreshToken);
+
+    // 并发窗口：同一个浏览器里另一个窗口刚刚用这枚 refresh token 换过令牌。
+    // 本轮换已经是「删除旧行 + 插入新行」的单次语义，迟到的那个窗口查不到旧行、
+    // 必然 401（处理器体内没有 await，两个请求一定串行跑完）。这里直接把先到者
+    // 换到的那一对原样返回，让两个窗口收敛到同一份登录态，而不是一起被登出。
+    //
+    // 必须在查库之前判断：此刻旧行已被先到者删掉，只能靠这份宽限期缓存兜住。
+    const rotated = takeRotatedRefresh(tokenHash);
+    if (rotated) {
+      step.succeed(undefined, { userId: rotated.userId, reused: true });
+      return reply.send(rotated.pair);
+    }
 
     const tokenLookupStep = child('lookup-token');
     const token = sqliteGet<{ user_id: string; expires_at: string }>(
@@ -1023,10 +1111,18 @@ async function authPlugin(app: FastifyInstance): Promise<void> {
     // Opportunistic cleanup of expired rows on this low-frequency write path.
     pruneExpiredRefreshTokens();
 
+    const pair: TokenPair = {
+      accessToken,
+      refreshToken: newRefreshToken,
+      expiresIn: JWT_EXPIRES_IN,
+    };
+    // 记在**旧** token 的 hash 上：并发窗口手里拿的正是那个已经被删掉的旧值。
+    rememberRotatedRefresh(tokenHash, user.id, pair);
+
     rotateTokenStep.succeed();
     step.succeed(undefined, { userId: user.id });
 
-    return reply.send({ accessToken, refreshToken: newRefreshToken, expiresIn: JWT_EXPIRES_IN });
+    return reply.send(pair);
   });
 
   app.post(
@@ -1036,6 +1132,8 @@ async function authPlugin(app: FastifyInstance): Promise<void> {
       const { step } = startRequestWorkflow(request, 'auth.logout');
       const payload = request.user as JwtPayload;
       sqliteRun('DELETE FROM refresh_tokens WHERE user_id = ?', [payload.sub]);
+      // 同步清掉轮换宽限期缓存，否则登出后旧令牌还能在 30 秒内换回有效令牌。
+      forgetRotatedRefreshesForUser(payload.sub);
       redis.del(`session:${payload.sub}:active`);
       step.succeed(undefined, { userId: payload.sub });
       return reply.send({ ok: true });
@@ -1105,6 +1203,9 @@ async function authPlugin(app: FastifyInstance): Promise<void> {
         user.id,
       ]);
       sqliteRun('DELETE FROM refresh_tokens WHERE user_id = ?', [user.id]);
+      // 改密 / 改账号会让其它端立即失效，宽限期缓存必须一起清，
+      // 否则刚被作废的旧令牌还能在 30 秒内换回一对有效令牌。
+      forgetRotatedRefreshesForUser(user.id);
       redis.del(`session:${user.id}:active`);
       loginRateLimiter.recordSuccess(rateLimitKey);
 
@@ -1191,6 +1292,9 @@ async function authPlugin(app: FastifyInstance): Promise<void> {
       }
 
       sqliteRun('DELETE FROM refresh_tokens WHERE user_id = ?', [user.id]);
+      // 改密 / 改账号会让其它端立即失效，宽限期缓存必须一起清，
+      // 否则刚被作废的旧令牌还能在 30 秒内换回一对有效令牌。
+      forgetRotatedRefreshesForUser(user.id);
       redis.del(`session:${user.id}:active`);
       loginRateLimiter.recordSuccess(rateLimitKey);
 

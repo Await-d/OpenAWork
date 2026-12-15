@@ -1,4 +1,5 @@
 import { AuthRequestRejectedError, refreshAccessToken } from './auth.js';
+import { withCrossWindowLock } from './cross-window-lock.js';
 import { HttpError } from '../session/sessions.js';
 
 export interface TokenStore {
@@ -6,9 +7,45 @@ export interface TokenStore {
   getRefreshToken: () => string | null;
   setTokens: (accessToken: string, refreshToken: string, expiresIn: string) => void;
   clearAuth: () => void;
+  /**
+   * 可选钩子：从持久化存储重读登录态，返回「是否采纳到了不同的 refresh token」。
+   *
+   * 存在的唯一理由是**同一个浏览器的多个窗口/标签页**：refresh token 是单次轮换的
+   * （服务端 `/auth/refresh` 会删掉旧行再发新行），而各窗口的内存状态互不相通。
+   * 窗口 A 轮换成功后，窗口 B 手里那份旧令牌在网关侧已经不存在——下一次刷新必然
+   * 401。没有这个钩子时 B 会把它当「凭证真的失效」直接 clearAuth，连带把共享的
+   * localStorage 写成空令牌，把仍然正常的 A 也一起踢下线。
+   *
+   * 有它之后，401 只是「先别急着登出」的信号：先回读持久化存储，如果别的窗口已经
+   * 换过令牌就直接采用并重试一次，只有确认无处可借时才清登录态。
+   */
+  syncFromPersistentStorage?: () => boolean;
+  /**
+   * 可选钩子：当前 access token 的到期时刻（epoch ms），无法判断时返回 `null`。
+   *
+   * 只服务于「从别的窗口采纳令牌」这一条优化路径——采纳来的 access token 可能已经是
+   * 几小时前由对端换出、如今早已过期的那一份。拿不到这个值就无法判断，此时宁可多发
+   * 一次刷新请求（服务端幂等），也不要让调用方带着过期令牌再吃一个 401。
+   */
+  getAccessTokenExpiresAt?: () => number | null;
 }
 
 let refreshPromise: Promise<string | null> | null = null;
+
+/**
+ * 跨窗口刷新的锁名。同一浏览器的所有窗口共用这一个名字，`navigator.locks` 与
+ * localStorage 租约都按它互斥。
+ */
+const AUTH_REFRESH_LOCK_NAME = 'openawork-auth-refresh';
+
+/**
+ * 采纳对端 access token 时要求的最低剩余有效期。
+ *
+ * 30s 是「够本窗口把在途请求发出去」的量级：采纳后紧接着就是若干条请求，留一点余量
+ * 避免刚采纳就过期。剩余不足时退回正常刷新路径——正好过期边缘的那份令牌刷新一次
+ * 更省事，也让两侧状态立刻收敛。
+ */
+const ADOPTED_ACCESS_MIN_TTL_MS = 30_000;
 
 /**
  * `/auth/refresh` 的失败必须分两类处理，混为一谈是「一次超时 = 全体登出」的根因：
@@ -26,7 +63,55 @@ function isRefreshTokenRejected(error: unknown): boolean {
   );
 }
 
-async function doRefresh(gatewayUrl: string, store: TokenStore): Promise<string | null> {
+/**
+ * 「先看看别的窗口有没有刚换好的令牌」，能省掉一次刷新时直接返回它的 access token。
+ *
+ * 返回 `null` 有两层含义，两者都由调用方按「照常刷新」处理：
+ * - 持久化里没有更新的令牌（本窗口就是最新持有者）；
+ * - 采纳到了更新的 refresh token，但**无法确认**它的 access token 仍可用
+ *   （没有 `getAccessTokenExpiresAt` 钩子，或剩余有效期不足
+ *   `ADOPTED_ACCESS_MIN_TTL_MS`）——此时代采后的令牌已写进内存，随后的正常刷新
+ *   用的就是它，请求次数不会增加。
+ *
+ * `syncFromPersistentStorage` 抛错必须吞掉：读持久化的失败不该让整轮刷新失败，
+ * 回落到正常路径即可。
+ */
+function adoptPeerAccessToken(store: TokenStore, knownRefreshToken: string): string | null {
+  const sync = store.syncFromPersistentStorage;
+  if (!sync) return null;
+
+  let adopted = false;
+  try {
+    adopted = sync() === true;
+  } catch {
+    return null;
+  }
+  if (!adopted) return null;
+
+  const nextRefreshToken = store.getRefreshToken();
+  if (!nextRefreshToken || nextRefreshToken === knownRefreshToken) return null;
+
+  const accessToken = store.getAccessToken();
+  if (!accessToken) return null;
+
+  // 拿不到到期时刻就不敢直接用：对端可能是几小时前换出的那一份，早已过期。
+  const expiresAt = store.getAccessTokenExpiresAt?.() ?? null;
+  if (expiresAt === null) return null;
+  if (expiresAt - Date.now() <= ADOPTED_ACCESS_MIN_TTL_MS) return null;
+
+  return accessToken;
+}
+
+/**
+ * 真正发一次 `/auth/refresh`，并把结果写回 store。
+ *
+ * 内部**现读** store 的 refresh token，而不是接收参数：前置采纳可能已经把内存换成
+ * 对端刚轮换出的那一份，沿用调用方手里的旧值会拿一枚服务端已删除的令牌去换 401。
+ */
+async function refreshWithCurrentToken(
+  gatewayUrl: string,
+  store: TokenStore,
+): Promise<string | null> {
   const refreshToken = store.getRefreshToken();
   if (!refreshToken) {
     store.clearAuth();
@@ -37,13 +122,68 @@ async function doRefresh(gatewayUrl: string, store: TokenStore): Promise<string 
     store.setTokens(data.accessToken, data.refreshToken, data.expiresIn);
     return data.accessToken;
   } catch (error) {
-    if (isRefreshTokenRejected(error)) {
+    if (!isRefreshTokenRejected(error)) {
+      // 瞬态失败：保留登录态，抛出可重试错误，交由调用方展示 / 重试。
+      throw error;
+    }
+
+    // 服务端明确拒绝。登出之前必须先排除「本窗口手里的 refresh token 已被同一个
+    // 浏览器的另一个窗口轮换掉」这一情形——那是并发写入，不是凭证失效。
+    const adopted = store.syncFromPersistentStorage?.() === true;
+    const latestRefreshToken = store.getRefreshToken();
+    if (adopted && latestRefreshToken && latestRefreshToken !== refreshToken) {
+      try {
+        const data = await refreshAccessToken(gatewayUrl, latestRefreshToken);
+        store.setTokens(data.accessToken, data.refreshToken, data.expiresIn);
+        return data.accessToken;
+      } catch (retryError) {
+        if (!isRefreshTokenRejected(retryError)) {
+          // 采纳来的令牌本身可用，只是这轮网络 / 服务端出了问题：登录态有效，交给
+          // 调用方按可重试失败处理，不要因为一次瞬态失败把刚接上的会话丢掉。
+          throw retryError;
+        }
+        // 采纳来的令牌同样被拒：真的失效了，落到下面的登出。
+      }
+    }
+
+    store.clearAuth();
+    return null;
+  }
+}
+
+/**
+ * 一轮刷新的完整编排：先看对端是否已换好，再进跨窗口锁串行刷新。
+ *
+ * 分三段，顺序不可调换：
+ *
+ * ① **锁外快路径**。多窗口时最常见的情形是「对端刚刷完、持久化里已经是新令牌」，
+ *    这时连锁都不用拿，直接采用即可。
+ * ② **进锁**。窗口 B 与 A 同时到点时，B 排在 A 后面；拿到锁时 A 大概率已经写完，
+ *    于是锁内的二次检查就能命中并跳过刷新请求。锁拿不到（超时 / 环境不支持）也继续
+ *    往下走，绝不因此失败——服务端宽限期缓存是并发安全的最终保证。
+ * ③ **真正刷新**。用**当前** store 里的 refresh token（可能已被 ①② 换成新的）。
+ */
+async function doRefresh(gatewayUrl: string, store: TokenStore): Promise<string | null> {
+  const initialRefreshToken = store.getRefreshToken();
+  if (!initialRefreshToken) {
+    store.clearAuth();
+    return null;
+  }
+
+  const immediate = adoptPeerAccessToken(store, initialRefreshToken);
+  if (immediate) return immediate;
+
+  return withCrossWindowLock(AUTH_REFRESH_LOCK_NAME, async () => {
+    // 进锁后重新读：等锁期间本窗口的令牌可能已被 storage 事件换成对端那一份。
+    const lockedRefreshToken = store.getRefreshToken();
+    if (!lockedRefreshToken) {
       store.clearAuth();
       return null;
     }
-    // 瞬态失败：保留登录态，抛出可重试错误，交由调用方展示 / 重试。
-    throw error;
-  }
+    const adopted = adoptPeerAccessToken(store, lockedRefreshToken);
+    if (adopted) return adopted;
+    return refreshWithCurrentToken(gatewayUrl, store);
+  });
 }
 
 /**
