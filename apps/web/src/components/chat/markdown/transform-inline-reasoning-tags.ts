@@ -1,3 +1,5 @@
+import { stripParameterEnvelopeTags } from '../message/strip-message-envelopes.js';
+
 /**
  * Some assistant providers (Anthropic Haiku/Sonnet variants, certain
  * agent prompts that ask the model to "think out loud") emit reasoning
@@ -81,15 +83,21 @@ const REASONING_TAG_GROUP = `(?:${REASONING_TAG_NAMES.map((name) =>
 // Probe pattern — used as a fast bail-out so the common case (no
 // reasoning tags anywhere in the message) skips the heavier
 // fence-aware splitting.
-const PROBE_RE = new RegExp(`<\\s*\\/?\\s*${REASONING_TAG_GROUP}\\b`, 'i');
+const PROBE_RE = new RegExp(`<\\s*\\/?\\s*(?:${REASONING_TAG_GROUP}|parameter)\\b`, 'i');
 
-// Open / close tag matchers. We allow surrounding whitespace inside
-// the angle brackets but no attributes — the assistant emits bare
-// tags in practice, and accepting attributes would risk swallowing
-// legitimate content like `<analysis-component>` should that ever
-// appear in user-provided markdown.
-const OPEN_TAG_RE = new RegExp(`<\\s*${REASONING_TAG_GROUP}\\s*>`, 'gi');
+// Open / close tag matchers. Attributes are tolerated on the open
+// tag (`<analysis id="1">`) because some providers decorate their
+// reasoning envelopes. The tag name itself must still terminate at
+// whitespace or `>`, so `<analysis-component>` keeps being treated
+// as a component instead of being swallowed.
+const OPEN_TAG_RE = new RegExp(`<\\s*${REASONING_TAG_GROUP}(?:\\s+[^>]*)?\\s*>`, 'gi');
 const CLOSE_TAG_RE = new RegExp(`<\\s*\\/\\s*${REASONING_TAG_GROUP}\\s*>`, 'gi');
+
+// `<parameter name="content">…</parameter>` is a *tool-argument
+// envelope*, not reasoning: the text inside it is the answer the
+// reader is supposed to see. Folding it into the thinking pane would
+// hide real content, so the envelope is only unwrapped (see
+// `strip-message-envelopes.ts`, shared with the plain-text user path).
 
 // Splits content on existing code fences so we can skip them. Even
 // indices in the result are non-fence segments (where we apply the
@@ -129,11 +137,11 @@ function transformOutsideFences(text: string): string {
   if (!text) return text;
   if (!PROBE_RE.test(text)) return text;
 
-  // Replace open tags first, then close tags. Order doesn't matter
-  // for correctness — we're working on a fence-free segment, so
-  // mixing them is fine — but doing opens first keeps the resulting
-  // string easy to reason about while debugging.
-  let result = text.replace(OPEN_TAG_RE, FENCE_OPEN);
+  // Unwrap the tool-argument envelope first: its body is ordinary
+  // message content, and stripping it before the reasoning pass keeps
+  // a stray `<parameter>` out of a `thinking` fence.
+  let result = stripParameterEnvelopeTags(text);
+  result = result.replace(OPEN_TAG_RE, FENCE_OPEN);
   result = result.replace(CLOSE_TAG_RE, FENCE_CLOSE);
   return result;
 }

@@ -1,4 +1,5 @@
 import { MessageFoldShell, shouldFoldMessageContent } from './message-fold-shell.js';
+import { stripMessageEnvelopes } from './strip-message-envelopes.js';
 
 /**
  * 用户消息正文的默认折叠。
@@ -15,16 +16,23 @@ import { MessageFoldShell, shouldFoldMessageContent } from './message-fold-shell
  *    解决的问题，所以不做最新一条豁免。
  * 2. **不参与围栏块折叠协商**：正文是纯文本，不存在需要让位的内部折叠控件，因此
  *    不提供 `MessageFoldContext`（那是给 markdown 里的代码块 / 思考块用的）。
+ *
+ * 正文先过 `stripMessageEnvelopes`：`<system-reminder>` / `<parameter name="…">`
+ * 这类外壳是网关注入的内部状态（工具参数信封里包的是**用户该看的正文**），用户侧
+ * 走的是 `white-space: pre-wrap` 纯文本渲染，不剥就会原样糊在气泡里。折叠判断也
+ * 必须基于剥完壳的文本，否则外壳长度会让短消息误触折叠。
  */
 export function CollapsibleUserContent({ content }: { content: string }) {
-  if (!shouldFoldMessageContent(content)) {
+  const body = stripMessageEnvelopes(content);
+
+  if (!shouldFoldMessageContent(body)) {
     // 未折叠时保持 inline 包裹：有附件的消息里正文原本就是 `<span>`，结构不变。
-    return <span>{content}</span>;
+    return <span>{body}</span>;
   }
 
   return (
-    <MessageFoldShell content={content} scope="user">
-      {content}
+    <MessageFoldShell content={body} scope="user">
+      {body}
     </MessageFoldShell>
   );
 }

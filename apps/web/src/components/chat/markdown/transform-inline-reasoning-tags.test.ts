@@ -146,4 +146,42 @@ describe('transformInlineReasoningTags', () => {
   it('returns empty string unchanged', () => {
     expect(transformInlineReasoningTags('')).toBe('');
   });
+
+  it('rewrites reasoning tags that carry attributes', () => {
+    const input = '<analysis id="turn-1" scope="inner">decorated block</analysis>\nbody.';
+    const output = transformInlineReasoningTags(input);
+    expect(output).toContain('````thinking');
+    expect(output).toContain('decorated block');
+    expect(output).not.toContain('<analysis id=');
+    expect(output).not.toContain('</analysis>');
+  });
+
+  it('unwraps a `<parameter name="…">` envelope without hiding its body', () => {
+    // Tool-argument envelopes hold *user-visible* content, so the tag
+    // must disappear while the body stays in the message flow. Folding
+    // it into the thinking pane would hide the answer.
+    const input = '<parameter name="content">\n关键信息：\n- bullet one\n</parameter>\n尾部说明。';
+    const output = transformInlineReasoningTags(input);
+    expect(output).not.toContain('<parameter');
+    expect(output).not.toContain('</parameter>');
+    expect(output).not.toContain('````thinking');
+    expect(output).toContain('关键信息：');
+    expect(output).toContain('- bullet one');
+    expect(output).toContain('尾部说明。');
+  });
+
+  it('unwraps a streaming `<parameter` envelope whose close tag has not arrived', () => {
+    const input = '<parameter name="content">still streaming body';
+    const output = transformInlineReasoningTags(input);
+    expect(output).not.toContain('<parameter');
+    expect(output).toContain('still streaming body');
+    expect(output).not.toContain('````thinking');
+  });
+
+  it('keeps `<analysis-component>` and `<parameters>` untouched', () => {
+    const cases = ['<parameters>x</parameters>', '<analysis-component>x</analysis-component>'];
+    for (const input of cases) {
+      expect(transformInlineReasoningTags(input), `should NOT rewrite: ${input}`).toBe(input);
+    }
+  });
 });
