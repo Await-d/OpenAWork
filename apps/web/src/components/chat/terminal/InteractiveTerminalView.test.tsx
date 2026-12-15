@@ -547,6 +547,54 @@ describe('InteractiveTerminalView', () => {
     expect(resizeCalls()).toHaveLength(settledCalls);
   });
 
+  /**
+   * 后台标签页 / 后台窗口不得改写共享 PTY 的宽度。
+   *
+   * PTY 的窗口尺寸是进程级单值（服务端 `resizeTerminal` 只透传给一个进程），
+   * 同一终端在两个窗口 / 两个标签同时打开时，后台那一份若照常上报，会把 PTY
+   * 改成它的宽度 —— 前台正在看的 TUI / 进度条被无声重绘。这里锁三条：
+   * ① 后台不上报；② 后台期间尺寸变化也不上报；③ 转回前台补发一次（否则
+   * PTY 会永久停在别人的宽度上，因为 ResizeObserver 只在尺寸变化时回调）。
+   */
+  it('后台标签页（hidden）不上报 resize，转回前台补发一次', async () => {
+    vi.useFakeTimers();
+    const setVisibility = (value: 'visible' | 'hidden'): void => {
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => value });
+    };
+    try {
+      setVisibility('hidden');
+      renderView();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(400);
+      });
+      expect(resizeCalls()).toHaveLength(0);
+
+      // 后台期间容器尺寸变了同样不上报（fit 与重绘照跑）。
+      const instance = lastTerminalInstance();
+      await act(async () => {
+        instance.cols = 120;
+        instance.rows = 40;
+        MockResizeObserver.fire();
+        await vi.advanceTimersByTimeAsync(400);
+      });
+      expect(resizeCalls()).toHaveLength(0);
+      expect(lastTerminal().refreshCalls.length).toBeGreaterThan(0);
+
+      setVisibility('visible');
+      await act(async () => {
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      const calls = resizeCalls();
+      expect(calls).toHaveLength(1);
+      expect(JSON.parse(String((calls[0]?.[1] as RequestInit).body))).toEqual({
+        cols: 120,
+        rows: 40,
+      });
+    } finally {
+      setVisibility('visible');
+    }
+  });
+
   it('fit() 之后刷新整个网格（WebGL 画布不会自己感知新尺寸）', () => {
     renderView();
 

@@ -655,6 +655,16 @@ export function useTerminalSession({
       if (cols < 2 || rows < 1) return;
       // pipe 后端 resize 是 no-op：显式 false 时省掉无意义往返（T-06）。
       if (!resizeSupportedRef.current) return;
+      // 后台标签页 / 后台窗口**不上报**尺寸。PTY 的窗口尺寸是进程级单值
+      // （`resizeTerminal` 只透传给一个进程），同一终端同时开在两个窗口或两个
+      // 浏览器标签时，后台那一份的 ResizeObserver 一旦回调就会把 PTY 改成它的
+      // 宽度 —— 前台正在看的 TUI / 进度条 / 表格被无声重绘一次，现场观感就是
+      // 「看着看着错位了」。本地 `fit()` 与重绘照跑（画布不能停在旧尺寸），但
+      // **不更新** lastCols / lastRows，因此转回前台时下面的 visibilitychange
+      // 监听会重新走完整流程补发一次。
+      // 非浏览器环境（无 visibilityState）按可见处理，与 `use-terminal-ports-feed`
+      // 同口径。
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       if (cols === lastCols && rows === lastRows) return;
       // lastCols/lastRows 在排期时更新：尺寸没变不会重复排期，连续拖拽则只
       // 保留最后一次 trailing POST（160ms），避免每帧一次请求。
@@ -676,6 +686,19 @@ export function useTerminalSession({
     const observer = new ResizeObserver(applyFit);
     observer.observe(container);
     applyFit();
+
+    /**
+     * 转回前台时补发一次尺寸：`applyFit` 在后台刻意不更新 lastCols / lastRows，
+     * 但 ResizeObserver 只在**尺寸变化**时回调 —— 切回前台时容器尺寸往往没变，
+     * 不补这一下，PTY 就会一直停在别的视图设定的宽度上（本次改动要防的正是这个）。
+     */
+    const handleVisibilityChange = (): void => {
+      if (document.visibilityState === 'hidden') return;
+      applyFit();
+    };
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
 
     const closeSocket = (): void => {
       const current = socket;
@@ -887,6 +910,9 @@ export function useTerminalSession({
       // 作废所有在途连接回调（close / error 的延迟投递）。
       socketGeneration += 1;
       observer.disconnect();
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
       if (resizeTimer !== null) {
         window.clearTimeout(resizeTimer);
         resizeTimer = null;
