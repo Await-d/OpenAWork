@@ -123,4 +123,119 @@ describe('runEnsureSession — 新建会话的本地通告', () => {
     expect(created).toHaveLength(0);
     expect(sessionsClientMocks.create).not.toHaveBeenCalled();
   });
+
+  /**
+   * 新建会话绑定的模型必须与**输入框显示**的一致。
+   *
+   * 旧实现用 `savedDefaults?.providerId || activeProviderId`（全局默认优先），而输入框
+   * 走 `resolveEffectiveChatModelSelection`（当前选型优先）—— 两套相反的优先级，
+   * 一旦两端不同源就会「界面显示 A、首条消息用 B」。
+   */
+  it('绑定输入框当前选型，而不是全局默认', async () => {
+    let captured: Record<string, unknown> | undefined;
+    await runEnsureSession(
+      buildDeps({
+        activeProviderId: 'provider-b',
+        activeModelId: 'model-b',
+        providers: [
+          {
+            id: 'provider-a',
+            name: 'Provider A',
+            type: 'openai',
+            enabled: true,
+            defaultModels: [{ id: 'model-a', label: 'Model A', enabled: true }],
+          },
+          {
+            id: 'provider-b',
+            name: 'Provider B',
+            type: 'anthropic',
+            enabled: true,
+            defaultModels: [{ id: 'model-b', label: 'Model B', enabled: true }],
+          },
+        ] as EnsureSessionDeps['providers'],
+        savedChatDefaultsRef: {
+          current: {
+            modelId: 'model-a',
+            providerId: 'provider-a',
+            reasoningEffort: 'medium',
+            thinkingEnabled: false,
+          },
+        },
+        sessionModelSelectionSourceRef: { current: null },
+        buildSessionMetadata: (overrides) => {
+          captured = overrides;
+          return { ...(overrides ?? {}) };
+        },
+      }),
+    );
+
+    expect(captured).toMatchObject({ providerId: 'provider-b', modelId: 'model-b' });
+    expect(sessionsClientMocks.create).toHaveBeenCalledWith(
+      'test-token',
+      expect.objectContaining({
+        metadata: expect.objectContaining({ providerId: 'provider-b', modelId: 'model-b' }),
+      }),
+    );
+  });
+
+  /**
+   * provider 与 model 必须**成对**解析。
+   *
+   * 旧实现两个字段各自 `||` 回落：默认值里 provider 有值、model 为空（或反过来）时，
+   * 会拼出「A 的 provider + B 的 model」这种不存在的组合，网关 `getProviderForSelection`
+   * 按显式选择原样路由 → 用错的凭据请求不存在的模型（上游 404）。
+   */
+  it('provider 与 model 成对取，不拼跨来源组合', async () => {
+    let captured: Record<string, unknown> | undefined;
+    await runEnsureSession(
+      buildDeps({
+        activeProviderId: 'provider-b',
+        activeModelId: '',
+        providers: [
+          {
+            id: 'provider-b',
+            name: 'Provider B',
+            type: 'anthropic',
+            enabled: true,
+            defaultModels: [{ id: 'model-b', label: 'Model B', enabled: true }],
+          },
+        ] as EnsureSessionDeps['providers'],
+        savedChatDefaultsRef: {
+          current: {
+            modelId: '',
+            providerId: 'provider-a',
+            reasoningEffort: 'medium',
+            thinkingEnabled: false,
+          },
+        },
+        sessionModelSelectionSourceRef: { current: null },
+        buildSessionMetadata: (overrides) => {
+          captured = overrides;
+          return { ...(overrides ?? {}) };
+        },
+      }),
+    );
+
+    expect(captured).toMatchObject({ providerId: 'provider-b', modelId: 'model-b' });
+    expect(captured).not.toMatchObject({ providerId: 'provider-a' });
+  });
+
+  /**
+   * 目录拿不到（`/settings/providers` 失败 / 尚未返回）时解析必然 unresolved。
+   * 这一档必须按上报值原样绑定：清成空绑定会被网关的全局默认接管，
+   * 而那份默认可能与输入框显示的完全不同 —— 正是本次要消除的路径。
+   */
+  it('目录不可用时按上报值原样绑定，不把选型清空', async () => {
+    let captured: Record<string, unknown> | undefined;
+    await runEnsureSession(
+      buildDeps({
+        buildSessionMetadata: (overrides) => {
+          captured = overrides;
+          return { ...(overrides ?? {}) };
+        },
+      }),
+    );
+
+    expect(captured).toMatchObject({ providerId: 'provider-a', modelId: 'model-a' });
+  });
 });

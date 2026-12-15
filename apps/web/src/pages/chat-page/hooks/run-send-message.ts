@@ -552,10 +552,32 @@ export async function runSendMessage(
   const requestModelLabel = newSessionModel
     ? newSessionModel.modelLabel || requestModelId || undefined
     : (activeModelOption?.label ?? requestModelId) || undefined;
-  const shouldSendExplicitSelection = shouldSendExplicitStreamModelSelection(
-    sessionModelSelectionSourceRef.current,
-    { sessionModesHydrated, effectiveModelId: requestModelId },
-  );
+  /**
+   * 首轮**必须**显式透传建会话时的选型，不能交给 `shouldSendExplicitStreamModelSelection`
+   * 的通用判定。
+   *
+   * 那个判定依赖两个此刻已经不可靠的输入：① `sessionModelSelectionSourceRef`——
+   * `runEnsureSession` 里 `navigate('/chat/<id>')` 之后，会话切换 effect
+   * （`run-chat-session-switch-effect.ts` 的进入会话分支）会把它清成 `null`；而本函数
+   * 在 `ensureSession()` 之后还有两次 await（附件准备 + `/settings/message-limits` 的
+   * 真实 fetch），React 必然已 flush 那个 effect。② `sessionModesHydrated` 是发送那一刻
+   * 的闭包值，欢迎页恒为 `false`（`setSessionModesHydrated(true)` 在 `runEnsureSession`
+   * 内部，改不到本闭包）。
+   *
+   * 两者叠加 → 判定落到 false → 首条消息以 `model: 'default'` 发出且**不带 providerId**，
+   * 网关只能按「会话 metadata → chat 默认 → `AI_DEFAULT_MODEL`/`gpt-4o`」兜底，
+   * 于是实际模型与输入框显示的可能毫无关系（用户没配那个 provider 就直接报错）。
+   *
+   * `newSessionModel` 是刚创建会话的服务端确认值，一定有效，且只在首条消息上存在。
+   * 只有同时带上 `providerId` 才能让网关 `hasExplicitRequestSelection` 成立、
+   * 走 `honorRequestedModel`，从而避免被静默替换成另一个模型。
+   */
+  const shouldSendExplicitSelection =
+    newSessionModel !== undefined ||
+    shouldSendExplicitStreamModelSelection(sessionModelSelectionSourceRef.current, {
+      sessionModesHydrated,
+      effectiveModelId: requestModelId,
+    });
   const requestAgentId = effectiveAgentId || undefined;
 
   const buildAssistantTraceMessage = (

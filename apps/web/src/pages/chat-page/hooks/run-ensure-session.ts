@@ -20,6 +20,7 @@ import {
 import { createSessionMetadataSnapshot } from '.././conversation/render/chat-page-utils.js';
 import { resolveModelSelectionSourceFromMetadata } from '.././conversation/settings/model-selection-source.js';
 import type { ModelSelectionSource } from '.././conversation/settings/model-selection-source.js';
+import { resolveEffectiveChatModelSelection } from '.././conversation/settings/resolve-effective-chat-model-selection.js';
 import { normalizeChatThinkingState } from '.././conversation/settings/resolve-chat-thinking-request.js';
 import type { ResolvedChatThinkingRequest } from '.././conversation/settings/resolve-chat-thinking-request.js';
 import { createSessionsClient } from '@openAwork/web-client';
@@ -143,7 +144,9 @@ export async function runEnsureSession(deps: EnsureSessionDeps): Promise<Ensured
   const useDefaultThinking = !draftThinkingOverrideRef.current;
   let savedDefaults = savedChatDefaultsRef.current;
   let availableProviders = providers;
-  if (!savedDefaults) {
+  // 目录为空时同样要拉一次：下面的成对解析要靠 provider 清单判断「当前选型是否
+  // 仍然有效」，只补默认值而不补目录会让解析恒为 unresolved，反而退化成空绑定。
+  if (!savedDefaults || availableProviders.length === 0) {
     try {
       const loadedDefaults = await loadSavedChatDefaults();
       if (loadedDefaults) {
@@ -156,14 +159,44 @@ export async function runEnsureSession(deps: EnsureSessionDeps): Promise<Ensured
         }
       }
     } catch {
-      savedDefaults = null;
+      // 读失败时保留 ref 里已有的默认值（可能是上一轮成功加载的结果），
+      // 不要清成 null —— 清空会让下面的解析退化成「空选型」，而空绑定随后又被
+      // 网关的全局默认接管，正是这次要消除的那类静默换模型。
+      savedDefaults = savedChatDefaultsRef.current;
     }
   }
 
-  const resolvedProviderId = useDefaultModel
-    ? savedDefaults?.providerId || activeProviderId
-    : activeProviderId;
-  const resolvedModelId = useDefaultModel ? savedDefaults?.modelId || activeModelId : activeModelId;
+  /**
+   * 会话绑定**必须**与输入框显示的是同一个东西。
+   *
+   * 输入框走 `resolveEffectiveChatModelSelection`（`当前选型 → 全局默认 → 目录第一个`），
+   * 这里原先用 `savedDefaults?.providerId || activeProviderId`（`全局默认 → 当前选型`）——
+   * 优先级正好相反，而且 provider 与 model 是**各自** `||` 求值的：一旦两端不同源，就会
+   * 拼出「A 的 provider + B 的 model」这种不存在的组合，网关 `getProviderForSelection`
+   * 会按「显式选择」原样路由，拿错的凭据去请求一个不存在的模型（上游 404）。
+   *
+   * 因此这里共用同一个纯函数、成对取值，从构造上保证「所见即所存」：用户在输入框里看到
+   * 哪个模型，新建会话绑定的就是哪个。
+   */
+  const effectiveSelection = resolveEffectiveChatModelSelection({
+    providers: availableProviders,
+    selectedProviderId: activeProviderId,
+    selectedModelId: activeModelId,
+    defaultProviderId: savedDefaults?.providerId,
+    defaultModelId: savedDefaults?.modelId,
+  });
+  /**
+   * 目录拿不到时（`/settings/providers` 失败或尚未返回）解析必然落到 `unresolved`，
+   * 此时**不能**把选型清空：空绑定随后会被网关的全局默认接管，而那份默认可能与
+   * 输入框显示的完全不同。这一档只能按上报值原样绑定（此刻也无从校验成对性）。
+   */
+  const catalogUnavailable = availableProviders.length === 0;
+  const resolvedProviderId =
+    effectiveSelection.providerId ||
+    (catalogUnavailable ? savedDefaults?.providerId || activeProviderId : '');
+  const resolvedModelId =
+    effectiveSelection.modelId ||
+    (catalogUnavailable ? savedDefaults?.modelId || activeModelId : '');
   const resolvedThinkingEnabled = useDefaultThinking
     ? (savedDefaults?.thinkingEnabled ?? thinkingEnabled)
     : thinkingEnabled;

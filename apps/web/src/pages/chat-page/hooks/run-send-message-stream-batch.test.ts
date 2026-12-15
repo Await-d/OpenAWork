@@ -138,6 +138,31 @@ const reason = (delta: string, eventId: string) => ({
 });
 
 describe('runSendMessage stream delta batching', () => {
+  it('新建会话的首条消息显式透传建会话选型，不依赖会被会话切换清空的 source ref', async () => {
+    const h = createHarness();
+    (h.deps as unknown as { ensureSession: SendMessageDeps['ensureSession'] }).ensureSession =
+      async () => ({
+        sessionId: 'session-1',
+        newSessionModel: {
+          modelId: 'model-confirmed',
+          providerId: 'provider-confirmed',
+          modelLabel: 'Confirmed Model',
+          thinkingRequest: { thinkingEnabled: false, reasoningEffort: undefined },
+        },
+      });
+    // 复现真实时序：`runEnsureSession` 里 `navigate('/chat/<id>')` 之后，会话切换
+    // effect 把 source 清成 null；而 `sessionModesHydrated` 仍是欢迎页那次渲染的
+    // 闭包值（false）。旧实现因此判定成「不显式发送」，退化到 `model: 'default'`，
+    // 让网关按「会话 metadata → chat 默认 → gpt-4o」自行兜底。
+    (h.deps.sessionModelSelectionSourceRef as { current: string | null }).current = null;
+    (h.deps as unknown as { sessionModesHydrated: boolean }).sessionModesHydrated = false;
+
+    await h.start();
+
+    expect(h.handlers().model).toBe('model-confirmed');
+    expect(h.handlers().providerId).toBe('provider-confirmed');
+  });
+
   it('发送流检测开发服务时通过布局入口打开预览且每个终端只打开一次', async () => {
     const h = createHarness();
     await h.start();
