@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { GatewayToolDefinition } from '../../tools/tool-definitions.js';
 
 const mocks = vi.hoisted(() => ({
@@ -14,7 +14,10 @@ import {
   isDesktopControlPluginEnabledForUser,
   readPluginSettingsForUser,
 } from '../../tools/plugin-tool-settings.js';
-import { filterPluginControlledToolsForUser } from '../../plugin/builtin-groups.js';
+import {
+  filterPluginControlledToolsForUser,
+  isBuiltinToolRuntimeAvailable,
+} from '../../plugin/builtin-groups.js';
 
 function tool(name: string): GatewayToolDefinition {
   return {
@@ -34,6 +37,16 @@ function tool(name: string): GatewayToolDefinition {
 }
 
 describe('plugin tool settings', () => {
+  // 本文件聚焦「用户级插件开关」语义；desktop_automation 另有一层运行环境门
+  // （DESKTOP_AUTOMATION=1），因此在这里把它固定为开，运行环境门的用例单独 stub。
+  beforeAll(() => {
+    vi.stubEnv('DESKTOP_AUTOMATION', '1');
+  });
+
+  afterAll(() => {
+    vi.unstubAllEnvs();
+  });
+
   beforeEach(() => {
     mocks.sqliteGet.mockReset();
   });
@@ -155,5 +168,38 @@ describe('plugin tool settings', () => {
     expect(filtered.map((entry) => entry.function.name)).toEqual(['desktop_automation']);
     expect(isDesktopControlPluginEnabledForUser('user-1')).toBe(false);
     expect(isDesktopAutomationPluginEnabledForUser('user-1')).toBe(true);
+  });
+
+  it('Given the runtime layer is off When the plugin is enabled Then desktop_automation is still hidden', () => {
+    mocks.sqliteGet.mockReturnValue({
+      value: JSON.stringify({ desktopAutomation: { enabled: true } }),
+    });
+    vi.stubEnv('DESKTOP_AUTOMATION', '0');
+    try {
+      const filtered = filterPluginControlledToolsForUser(
+        [tool('read'), tool('desktop_automation')],
+        'user-1',
+      );
+
+      // 环境关时不留「看得见、调不通」的死工具。
+      expect(filtered.map((entry) => entry.function.name)).toEqual(['read']);
+    } finally {
+      vi.stubEnv('DESKTOP_AUTOMATION', '1');
+    }
+  });
+
+  it('Given an env record When checking the runtime layer Then only DESKTOP_AUTOMATION counts', () => {
+    expect(isBuiltinToolRuntimeAvailable('desktop_automation', {})).toBe(false);
+    expect(isBuiltinToolRuntimeAvailable('desktop_automation', { DESKTOP_AUTOMATION: '0' })).toBe(
+      false,
+    );
+    expect(
+      isBuiltinToolRuntimeAvailable('desktop_automation', { OPENAWORK_BROWSER_LIVE: '1' }),
+    ).toBe(false);
+    expect(isBuiltinToolRuntimeAvailable('desktop_automation', { DESKTOP_AUTOMATION: '1' })).toBe(
+      true,
+    );
+    // 未被运行环境门治理的工具一律放行（门只能收紧，不能新增限制）。
+    expect(isBuiltinToolRuntimeAvailable('read', {})).toBe(true);
   });
 });

@@ -14,10 +14,13 @@
  * toggling in the UI still takes effect on the next agent turn.
  *
  * Gate semantics: gates can only RESTRICT. A built-in tool is visible
- * when every group that governs it reports enabled for the user; tools
- * no group mentions pass through untouched.
+ * when every group that governs it reports enabled for the user **and**
+ * the runtime layer (`isBuiltinToolRuntimeAvailable`) reports the
+ * capability available in this process; tools no group mentions pass
+ * through untouched.
  */
 
+import { isDesktopAutomationRuntimeEnabled } from '../tools/desktop-automation.js';
 import {
   isDesktopAutomationPluginEnabledForUser,
   isDesktopControlPluginEnabledForUser,
@@ -56,8 +59,27 @@ interface NamedTool {
   readonly function: { readonly name: string };
 }
 
+/**
+ * 运行环境层门：进程 env 里能力不可用时，工具直接不可见。
+ *
+ * 与用户级插件开关**正交**——插件开关管「用户是否允许」，这里管「这个进程有没有
+ * 能力跑」。留一个环境关却仍出现在工具面的工具，模型只会拿到
+ * `desktop-only automation is disabled in this runtime` 这种必败调用，属于
+ * 「看得见、调不通」的噪声，因此在此处一并收紧。
+ */
+export function isBuiltinToolRuntimeAvailable(
+  toolName: string,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): boolean {
+  if (toolName === 'desktop_automation') {
+    return isDesktopAutomationRuntimeEnabled(env);
+  }
+  return true;
+}
+
 /** True when every gate governing `toolName` allows it for the user. */
 export function isBuiltinToolAllowedForUser(toolName: string, userId: string): boolean {
+  if (!isBuiltinToolRuntimeAvailable(toolName)) return false;
   for (const group of BUILTIN_PLUGIN_GROUPS) {
     if (!group.tools.includes(toolName)) continue;
     if (!group.isEnabledForUser(userId)) return false;

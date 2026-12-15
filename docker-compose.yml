@@ -28,8 +28,9 @@ services:
       # 默认关闭；开启前需保证容器内有 Chromium（系统 Chrome/Edge，或 npx playwright install chromium），
       # 否则 /browser-live/status 返回 browser-missing，前端回退 iframe 预览。
       # OPENAWORK_BROWSER_LIVE: '1'
-      # 若确实要连 Agent 的桌面自动化工具一起开（会多暴露 goto/click/type 等工具），再叠加：
+      # 若确实要连 Agent 的桌面自动化工具一起开（会多暴露 goto/click/type 等工具面），再叠加：
       # DESKTOP_AUTOMATION: '1'
+      # 该工具与实时预览共用同一套浏览器底座，未开启时不会出现在工具面上。
       # 网关使用 fake-IP DNS（Clash/规则代理，域名解析到 198.18.0.0/15）时，
       # open_websearch 抓取会被判为私有网络而拒绝；按需放开该段：
       # FAKE_IP_CIDRS: '198.18.0.0/15'

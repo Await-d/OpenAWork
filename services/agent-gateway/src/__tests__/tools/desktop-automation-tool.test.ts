@@ -9,6 +9,7 @@ import {
   type DesktopAutomationNetworkInput,
   type DesktopAutomationNetworkRequest,
   type DesktopAutomationNetworkSnapshot,
+  isDesktopAutomationRuntimeEnabled,
   runDesktopAutomationTool,
 } from '../../tools/desktop-automation.js';
 
@@ -344,5 +345,15 @@ describe('runDesktopAutomationTool', () => {
     const schema = desktopAutomationToolDefinition.inputSchema;
     expect(schema.safeParse({ action: 'network_get', requestId: '' }).success).toBe(false);
     expect(schema.safeParse({ action: 'network_get' }).success).toBe(false);
+  });
+});
+
+describe('isDesktopAutomationRuntimeEnabled', () => {
+  it('只认 DESKTOP_AUTOMATION，不把兄弟开关 OPENAWORK_BROWSER_LIVE 当作等价', () => {
+    expect(isDesktopAutomationRuntimeEnabled({})).toBe(false);
+    expect(isDesktopAutomationRuntimeEnabled({ DESKTOP_AUTOMATION: '0' })).toBe(false);
+    expect(isDesktopAutomationRuntimeEnabled({ DESKTOP_AUTOMATION: 'true' })).toBe(false);
+    expect(isDesktopAutomationRuntimeEnabled({ OPENAWORK_BROWSER_LIVE: '1' })).toBe(false);
+    expect(isDesktopAutomationRuntimeEnabled({ DESKTOP_AUTOMATION: '1' })).toBe(true);
   });
 });

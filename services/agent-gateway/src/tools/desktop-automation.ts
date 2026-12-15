@@ -406,7 +406,9 @@ export const desktopAutomationToolDefinition: ToolDefinition<
 > = {
   name: 'desktop_automation',
   description:
-    '通过统一的 action 接口控制桌面端专属的浏览器自动化运行时。仅在 gateway 作为桌面 sidecar 运行时可用。' +
+    '通过统一的 action 接口控制网关侧的浏览器自动化运行时（Playwright 驱动 Chromium，与内置浏览器的实时预览同源、共用同一套浏览器探测）。' +
+    '启用条件：网关进程以 DESKTOP_AUTOMATION=1 启动，且在设置 → 插件中启用「浏览器自动化」，运行机器上还要有可用 Chromium（系统 Chrome/Edge，或 npx playwright install chromium）；' +
+    '任一条件不满足时该工具不会出现在工具面上。只开 OPENAWORK_BROWSER_LIVE（实时预览）不会启用本工具的写操作面。' +
     '页面类动作(goto/back/reload/click/type/press/hover/check/select/find/frames/evaluate/console/network/scroll/wait/content/snapshot/screenshot)' +
     '在浏览器尚未启动时会**自动先启动一次**(空白页;goto 则直接导航到目标 URL),无需手动先调用 start。' +
     'press 动作省略 selector 时执行全局（页面级）按键，提供 selector 时执行元素级按键。' +
@@ -807,8 +809,25 @@ export function createDesktopAutomationManager(
   return new DesktopAutomationManagerImpl(options);
 }
 
+/**
+ * 运行环境层开关：`DESKTOP_AUTOMATION=1`。
+ *
+ * 浏览器底座（Playwright + Chromium，经 `@openAwork/browser-automation`）与网关内置
+ * 浏览器的实时预览**完全同源**：同一个 `DesktopBrowserAutomation`、同一份
+ * `probeLiveBrowserAvailability()` 探测。因此这不是「桌面端专属」能力，Web / 容器部署
+ * 显式开启后同样可用。
+ *
+ * 姊妹开关 `OPENAWORK_BROWSER_LIVE` 只启用实时预览，**不隐含**本工具的写操作面
+ * （goto / click / type / evaluate）——两者是能力分级，不是等价关系。
+ */
+export function isDesktopAutomationRuntimeEnabled(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): boolean {
+  return env['DESKTOP_AUTOMATION'] === '1';
+}
+
 export const desktopAutomationManager = createDesktopAutomationManager({
-  enabled: process.env['DESKTOP_AUTOMATION'] === '1',
+  enabled: isDesktopAutomationRuntimeEnabled(),
 });
 
 /**

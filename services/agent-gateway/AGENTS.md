@@ -162,7 +162,7 @@ AI_API_BASE_URL=
 AI_DEFAULT_MODEL=
 OPENAWORK_BROWSER_LIVE=     # 1 = 启用网关侧浏览器实时预览（跨域页面也能采集控制台 / 网络）
 BROWSER_LIVE_IDLE_TTL_MS=   # 浏览器实时预览会话空闲回收毫秒数，默认 120000
-DESKTOP_AUTOMATION=         # 1 = 桌面自动化工具；同时兼容开启浏览器实时预览（桌面 sidecar 会注入）
+DESKTOP_AUTOMATION=         # 1 = desktop_automation 工具（未开则工具不入面）+ 兼容开启实时预览（sidecar 会注入）
 ```
 
 ## 常用命令
