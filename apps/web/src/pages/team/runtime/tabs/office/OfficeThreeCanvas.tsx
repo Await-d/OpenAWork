@@ -10,11 +10,11 @@ import { useOfficeLayerBinding } from '../../hooks/use-office-layer-binding.js';
 import type { OfficeSceneState } from './OfficeScene.js';
 import { buildOffice } from './office-scene-builder.js';
 import {
+  createCrownTexture,
   createLabelTexture,
   createMonitorTexture,
   createProjectionScreenTexture,
   formatOfficeRuntimeStatus,
-  makeCanvasTexture,
   OFFICE_PROJECTION_PAGE_COUNT,
   resolveOfficeAgentStatusLabel,
   resolveOfficeAgentStatusTone,
@@ -192,7 +192,6 @@ const COL = {
   textDim: 0x8b949e,
   warning: 0xf0883e,
   danger: 0xf85149,
-  crown: 0xffd700,
   bg: 0x1a1c2c,
 };
 
@@ -408,12 +407,7 @@ function createBuddy(
   // Crown (billboard above label)
   let crownMesh: THREE.Mesh | null = null;
   if (agent.crown) {
-    const crownTex = makeCanvasTexture(20, 20, (ctx) => {
-      ctx.font = '16px sans-serif';
-      ctx.textBaseline = 'top';
-      ctx.fillStyle = '#ffd700';
-      ctx.fillText('♛', 2, 1);
-    });
+    const crownTex = createCrownTexture();
     const crownGeo = new THREE.PlaneGeometry(0.3, 0.3);
     const crownMat = new THREE.MeshBasicMaterial({
       map: crownTex,

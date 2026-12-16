@@ -231,6 +231,33 @@ export function makeCanvasTexture(
   return texture;
 }
 
+const CROWN_TEXTURE_SIZE = 20;
+const CROWN_GLYPH_FONT = '16px sans-serif';
+
+/** 王冠字形绘制目标：只依赖 4 个成员，便于单测注入记录型实现（不用 any）。 */
+export type OfficeCrownGlyphTarget = Pick<
+  CanvasRenderingContext2D,
+  'font' | 'textBaseline' | 'fillStyle' | 'fillText'
+>;
+
+/**
+ * 把领队王冠字形画到给定 2D 上下文。
+ * 颜色由调用方注入，必须取自主题 token（`palette.warning`，与 OfficeScene 的 Leader 徽章同源）。
+ */
+export function drawOfficeCrownGlyph(ctx: OfficeCrownGlyphTarget, color: string): void {
+  ctx.font = CROWN_GLYPH_FONT;
+  ctx.textBaseline = 'top';
+  ctx.fillStyle = color;
+  ctx.fillText('♛', 2, 1);
+}
+
+export function createCrownTexture(): THREE.CanvasTexture {
+  const palette = resolveOfficeCanvasPalette();
+  return makeCanvasTexture(CROWN_TEXTURE_SIZE, CROWN_TEXTURE_SIZE, (ctx) => {
+    drawOfficeCrownGlyph(ctx, palette.warning);
+  });
+}
+
 function resolveOfficeCanvasPalette(): OfficeCanvasPalette {
   if (typeof window === 'undefined') {
     return { ...TOKEN_FALLBACKS };

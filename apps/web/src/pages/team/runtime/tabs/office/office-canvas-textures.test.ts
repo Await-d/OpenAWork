@@ -1,12 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildOfficeProjectionPages,
+  drawOfficeCrownGlyph,
   OFFICE_PROJECTION_PAGE_COUNT,
   resolveOfficeAgentStatusLabel,
   resolveOfficeRuntimeFooter,
   resolveOfficeRuntimeStatus,
   type OfficeCanvasDisplayData,
+  type OfficeCrownGlyphTarget,
 } from './office-canvas-textures.js';
+import texturesSource from './office-canvas-textures.ts?raw';
+import canvasSource from './OfficeThreeCanvas.tsx?raw';
 
 function buildData(): OfficeCanvasDisplayData {
   return {
@@ -112,5 +116,36 @@ describe('office runtime helpers', () => {
       '已暂停',
     );
     expect(resolveOfficeRuntimeFooter('failed')).toBe('当前会话出现失败，请检查运行链路。');
+  });
+});
+
+// 台账 TB-022 的判据口径包含「该目录 grep 旧金色常量零命中」，
+// 因此这里**不写字面量**：拼出来只是为了不把自己的断言变成那处命中。
+const LEGACY_CROWN_COLOR = ['ffd', '700'].join('');
+
+describe('office 王冠贴图颜色', () => {
+  it('颜色由调用方注入，不再写死在绘制函数里', () => {
+    const record: Array<{ text: string; x: number; y: number; color: unknown }> = [];
+    const ctx: OfficeCrownGlyphTarget = {
+      font: '',
+      textBaseline: 'alphabetic',
+      fillStyle: '',
+      fillText: (text: string, x: number, y: number) => {
+        record.push({ text, x, y, color: ctx.fillStyle });
+      },
+    };
+
+    drawOfficeCrownGlyph(ctx, 'var(--warning)');
+
+    expect(record).toEqual([{ text: '♛', x: 2, y: 1, color: 'var(--warning)' }]);
+    expect(ctx.font).toBe('16px sans-serif');
+    expect(ctx.textBaseline).toBe('top');
+  });
+
+  it('贴图取 palette.warning（与 OfficeScene 的 Leader 徽章同源），且不再出现旧金色常量', () => {
+    expect(texturesSource).toMatch(/drawOfficeCrownGlyph\(ctx, palette\.warning\)/);
+    expect(canvasSource).toContain('createCrownTexture()');
+    expect(texturesSource).not.toContain(LEGACY_CROWN_COLOR);
+    expect(canvasSource).not.toContain(LEGACY_CROWN_COLOR);
   });
 });
