@@ -136,3 +136,54 @@ describe('TeamInlineOpsCard · 状态色 token', () => {
     expect(cardSource).not.toMatch(HEX_COLOR_PATTERN);
   });
 });
+
+/**
+ * 尺寸标尺守卫（台账 TB-023）。
+ *
+ * TB-021 只收敛了颜色；本组锁住随后补齐的尺寸规范：
+ *  - 卡片内边距 `'7px 10px 7px 8px'` → `'8px 12px'`，头部行 `gap: 6` → `8`；
+ *  - 半像素字号（标题 `11.5` / 五处 `10.5`）全部收敛为整数档（`12` / `10`）；
+ *  - 状态色条 `width: 3` 是描边宽，不参与间距标尺，必须在常量处留注释说明。
+ * 判据同台账：grep 零命中 + 渲染态样式断言 + 真实浏览器三视口验收（见当日方案）。
+ */
+describe('TeamInlineOpsCard · 尺寸标尺', () => {
+  it('渲染态间距与字号落在标尺上', () => {
+    const { container } = render(
+      <TeamInlineOpsCard
+        {...createProps({
+          body: '正在构建前端产物',
+          timeLabel: '2m 30s',
+          code: 'exit code 1',
+          doneNote: '已完成',
+          actions: [{ id: 'retry', label: '重试', variant: 'ghost' }],
+          artifacts: [{ id: 'log', label: '查看日志' }],
+        })}
+      />,
+    );
+
+    const card = container.firstElementChild as HTMLElement;
+    const bodyWrap = card.children[1] as HTMLElement;
+    const headerRow = bodyWrap.children[0] as HTMLElement;
+    const title = headerRow.children[0] as HTMLElement;
+    const codeBlock = bodyWrap.querySelector('pre') as HTMLElement;
+    const buttons = [...bodyWrap.querySelectorAll('button')];
+    const doneNote = screen.getByText('已完成');
+
+    expect(bodyWrap.getAttribute('style')).toMatch(/padding:\s*8px 12px/);
+    expect(headerRow.getAttribute('style')).toMatch(/gap:\s*8px/);
+    expect(title.getAttribute('style')).toMatch(/font-size:\s*12px/);
+    expect(codeBlock.getAttribute('style')).toMatch(/font-size:\s*10px/);
+    expect(doneNote.getAttribute('style')).toMatch(/font-size:\s*10px/);
+    expect(buttons.length).toBe(2);
+    for (const button of buttons) {
+      expect(button.getAttribute('style')).toMatch(/font-size:\s*10px/);
+    }
+  });
+
+  it('源文件不再残留标尺外间距与半像素字号', () => {
+    expect(cardSource).not.toMatch(/gap:\s*6\b/);
+    expect(cardSource).not.toMatch(/padding:\s*'7px/);
+    expect(cardSource).not.toMatch(/fontSize:\s*\d+\.\d+/);
+    expect(cardSource).toMatch(/不参与 4\/8\/12\/16\/20\/24\/32\/48 间距标尺/);
+  });
+});

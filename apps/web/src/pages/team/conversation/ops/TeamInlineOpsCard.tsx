@@ -27,7 +27,7 @@ function cardStyle(tone: TeamInlineOpsCardProps['tone']): CSSProperties {
   return {
     display: 'flex',
     gap: 0,
-    borderRadius: 10,
+    borderRadius: 8,
     border: `1px solid color-mix(in srgb, ${tint} 25%, transparent)`,
     background: 'var(--bg-overlay)',
     overflow: 'hidden',
@@ -35,10 +35,11 @@ function cardStyle(tone: TeamInlineOpsCardProps['tone']): CSSProperties {
 }
 
 const COLOR_BAR_STYLE: CSSProperties = {
+  // 状态色条宽：这是描边宽、不参与 4/8/12/16/20/24/32/48 间距标尺。
   width: 3,
   flexShrink: 0,
   alignSelf: 'stretch',
-  borderRadius: '10px 0 0 10px',
+  borderRadius: '8px 0 0 8px',
 };
 
 function colorBarTint(tone: TeamInlineOpsCardProps['tone']): CSSProperties {
@@ -51,11 +52,11 @@ const BODY_WRAP: CSSProperties = {
   gap: 4,
   flex: 1,
   minWidth: 0,
-  padding: '7px 10px 7px 8px',
+  padding: '8px 12px',
 };
 
 const TITLE_STYLE: CSSProperties = {
-  fontSize: 11.5,
+  fontSize: 12,
   fontWeight: 600,
   lineHeight: '17px',
   color: 'var(--fg-default)',
@@ -74,7 +75,7 @@ const TIME_STYLE: CSSProperties = {
 };
 
 const CODE_STYLE: CSSProperties = {
-  fontSize: 10.5,
+  fontSize: 10,
   fontFamily: 'var(--font-mono, monospace)',
   padding: '2px 6px',
   borderRadius: 4,
@@ -99,7 +100,7 @@ function btnStyle(variant?: string): CSSProperties {
     alignItems: 'center',
     padding: '2px 8px',
     borderRadius: 6,
-    fontSize: 10.5,
+    fontSize: 10,
     fontWeight: 500,
     lineHeight: '18px',
     cursor: 'pointer',
@@ -132,7 +133,7 @@ function btnStyle(variant?: string): CSSProperties {
       alignItems: 'center',
       padding: '2px 8px',
       borderRadius: 6,
-      fontSize: 10.5,
+      fontSize: 10,
       fontWeight: 500,
       lineHeight: '18px',
       transition: 'background 160ms ease, color 120ms ease, border-color 160ms ease',
@@ -146,7 +147,7 @@ const ARTIFACT_BTN_STYLE: CSSProperties = {
   alignItems: 'center',
   padding: '2px 8px',
   borderRadius: 6,
-  fontSize: 10.5,
+  fontSize: 10,
   fontWeight: 500,
   lineHeight: '18px',
   cursor: 'pointer',
@@ -160,7 +161,7 @@ const ARTIFACT_BTN_STYLE: CSSProperties = {
 };
 
 const DONE_NOTE_STYLE: CSSProperties = {
-  fontSize: 10.5,
+  fontSize: 10,
   fontWeight: 500,
   color: 'var(--success)',
   whiteSpace: 'nowrap',
@@ -215,7 +216,7 @@ export function TeamInlineOpsCard({
       <div style={{ ...COLOR_BAR_STYLE, ...colorBarTint(tone) }} />
       <div style={BODY_WRAP}>
         {/* header row */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
           <span style={TITLE_STYLE}>{title}</span>
           {timeLabel != null && timeLabel !== '' && <span style={TIME_STYLE}>{timeLabel}</span>}
           {doneNote != null && doneNote !== '' && <span style={DONE_NOTE_STYLE}>{doneNote}</span>}
