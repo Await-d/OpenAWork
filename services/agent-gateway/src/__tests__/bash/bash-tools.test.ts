@@ -299,6 +299,35 @@ describe('bash-tools', () => {
       );
     });
 
+    it('单引号内的换行是字面量数据，不按多行拦截', () => {
+      // 现场：模型用 printf 把多行测试数据 / 多行提交信息写进文件时，换行落在
+      // 单引号内属于数据；旧实现拿原始命令串匹配，连数据换行一并拒绝，把模型逼向
+      // heredoc —— 而定界行本身就是换行，最后必然撞上同一条守卫。
+      expect(() =>
+        assertSafeShellCommand("printf '%s' 'line1\nline2'", { isPowerShell: false }),
+      ).not.toThrow();
+      expect(() =>
+        assertSafeShellCommand("git commit -m 'subject\n\nbody'", { isPowerShell: false }),
+      ).not.toThrow();
+    });
+
+    it('引号外的换行仍是命令分隔符，继续拦截', () => {
+      expect(() => assertSafeShellCommand('echo a\necho b', { isPowerShell: false })).toThrow(
+        /Multi-line/,
+      );
+      expect(() => assertSafeShellCommand("echo 'safe'\necho b", { isPowerShell: false })).toThrow(
+        /Multi-line/,
+      );
+    });
+
+    it('双引号内的换行仍按多行拦截（刻意保留的保守边界）', () => {
+      // 屏蔽函数只覆盖单引号（与 sudo / 命令替换同口径）。放开双引号需要改共享的
+      // maskShellSingleQuotedText，会同时放开 sudo 与命令替换，因此不在此处放宽。
+      expect(() => assertSafeShellCommand('printf "a\nb"', { isPowerShell: false })).toThrow(
+        /Multi-line/,
+      );
+    });
+
     it('仍然拒绝 bash 风格的命令替换', () => {
       expect(() => assertSafeShellCommand('echo $(whoami)', { isPowerShell: false })).toThrow(
         /Command substitution/,

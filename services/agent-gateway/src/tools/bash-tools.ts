@@ -189,6 +189,20 @@ const DISALLOWED_PATTERNS: ReadonlyArray<{
     message:
       'Multi-line commands are not allowed; chain with && (bash/pwsh) or `; if ($?) { ... }` (Windows PowerShell 5.1). For multi-line logic, write a script file with the write tool and then run it with a single-line command. A workspace path such as `temp/<name>.py` is writable — `.gitignore` alone does not block writes (only `.agentignore` and built-in sensitive patterns do); avoid `/tmp` (outside the workspace).',
     powerShellExempt: true,
+    /**
+     * 只拦「充当命令分隔符」的换行，与 sudo / 命令替换同口径。
+     *
+     * POSIX 下引号内的换行是**字面量数据**（`printf 'a\nb'`、多行提交信息、写文件
+     * 内容），不构成新命令；而引号外的换行与 `;` 完全等价。旧实现不屏蔽引号内容、
+     * 拿原始命令串匹配，于是把数据换行也一并拒掉，把模型逼向 heredoc —— 而定界行
+     * 本身就是换行，最后必然撞上这条守卫（`bash-tools.test.ts` 的「单引号内的 sudo
+     * 是字面量」注释记的就是这条碰撞）。屏蔽后行为回到「只拒分隔符」。
+     *
+     * 边界：`maskShellSingleQuotedText` 只屏蔽单引号（与 sudo / 命令替换一致），
+     * 因此双引号内的换行仍会被拒；这是刻意保留的保守边界，不要为了让
+     * `printf "a\nb"` 通过去放宽共享的屏蔽函数——那会同时放开 sudo 与命令替换。
+     */
+    expandableOnly: true,
   },
 ];
 
