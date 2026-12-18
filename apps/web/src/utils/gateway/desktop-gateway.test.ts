@@ -27,7 +27,9 @@ describe('isGatewayHealthy(本地双通道)', () => {
     });
     vi.stubGlobal(
       'fetch',
-      vi.fn(async () => ({ ok: true }) as Response),
+      vi.fn(
+        async () => ({ ok: true, json: async () => ({ status: 'ok' }) }) as unknown as Response,
+      ),
     );
 
     await expect(isGatewayHealthy('http://127.0.0.1:12000')).resolves.toBe(true);
@@ -38,10 +40,28 @@ describe('isGatewayHealthy(本地双通道)', () => {
     stubTauriInvoke(async () => false);
     vi.stubGlobal(
       'fetch',
-      vi.fn(async () => ({ ok: true }) as Response),
+      vi.fn(
+        async () => ({ ok: true, json: async () => ({ status: 'ok' }) }) as unknown as Response,
+      ),
     );
 
     await expect(isGatewayHealthy('http://127.0.0.1:12000')).resolves.toBe(true);
+  });
+
+  it('端口被其他程序占用且 /health 返回 200 非 OpenAWork 载荷时判定不健康', async () => {
+    // 复现 6666 端口被其他服务占用：对方 /health 返回 200 + {"status":"healthy"}，
+    // 旧实现只看 HTTP 状态码，会把它当成健康的 OpenAWork 网关继续走认证。
+    stubTauriInvoke(async () => false);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          ({ ok: true, json: async () => ({ status: 'healthy' }) }) as unknown as Response,
+      ),
+    );
+
+    await expect(isGatewayHealthy('http://127.0.0.1:6666')).resolves.toBe(false);
+    expect(readLastLocalGatewayProbeError()).toBe('原生探测判定网关不健康');
   });
 
   it('两条通道都失败时判定不健康,并留下原生侧原因', async () => {
@@ -59,7 +79,9 @@ describe('isGatewayHealthy(本地双通道)', () => {
 
   it('原生探测健康时不再发起 HTTP 探测', async () => {
     stubTauriInvoke(async () => true);
-    const fetchMock = vi.fn(async () => ({ ok: true }) as Response);
+    const fetchMock = vi.fn(
+      async () => ({ ok: true, json: async () => ({ status: 'ok' }) }) as unknown as Response,
+    );
     vi.stubGlobal('fetch', fetchMock);
 
     await expect(isGatewayHealthy('http://127.0.0.1:12000')).resolves.toBe(true);
@@ -96,7 +118,9 @@ describe('waitForGatewayHealth(固定总超时)', () => {
     // jsdom 的 window 没有 __TAURI__ → isTauriRuntime() 为 false,走 HTTP 探测分支。
     vi.stubGlobal(
       'fetch',
-      vi.fn(async () => ({ ok: true }) as Response),
+      vi.fn(
+        async () => ({ ok: true, json: async () => ({ status: 'ok' }) }) as unknown as Response,
+      ),
     );
 
     const before = Date.now();
@@ -146,7 +170,9 @@ describe('waitForGatewayHealth(固定总超时)', () => {
   it('预算已耗尽但网关其实已就绪时仍判定成功', async () => {
     vi.stubGlobal(
       'fetch',
-      vi.fn(async () => ({ ok: true }) as Response),
+      vi.fn(
+        async () => ({ ok: true, json: async () => ({ status: 'ok' }) }) as unknown as Response,
+      ),
     );
 
     await expect(

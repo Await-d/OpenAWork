@@ -874,6 +874,18 @@ fn loopback_client() -> reqwest::Client {
         .unwrap_or_else(|_| reqwest::Client::new())
 }
 
+/// 判断 `/health` 响应体是否来自 OpenAWork 网关。
+///
+/// 网关的健康端点固定返回 `{"status":"ok"}`。只看 HTTP 2xx 会把恰好同端口、
+/// 同路径返回 200 的其他服务（例如 `{"status":"healthy"}`）误判成健康网关，
+/// 导致桌面端把它当成「已有 OpenAWork 网关」去复用 / 请求优雅退出。
+fn health_response_is_openawork(body: &str) -> bool {
+    match serde_json::from_str::<serde_json::Value>(body) {
+        Ok(value) => value.get("status").and_then(|status| status.as_str()) == Some("ok"),
+        Err(_) => false,
+    }
+}
+
 /// 探测本机网关，成功返回 `Ok(())`，失败返回可读原因。
 ///
 /// 之所以返回原因而不是 `bool`：`bool` 会把「连接被拒 / 被代理拦截 / 返回非 2xx /
@@ -887,18 +899,63 @@ async fn probe_local_gateway(port: u16) -> Result<(), String> {
         .map_err(|error| format!("GET http://127.0.0.1:{port}/health 失败：{error}"))?;
 
     let status = response.status();
-    if status.is_success() {
+    if !status.is_success() {
+        return Err(format!(
+            "GET http://127.0.0.1:{port}/health 返回 HTTP {}",
+            status.as_u16()
+        ));
+    }
+
+    let body = response
+        .text()
+        .await
+        .map_err(|error| format!("读取 http://127.0.0.1:{port}/health 响应失败：{error}"))?;
+    if health_response_is_openawork(&body) {
         return Ok(());
     }
 
     Err(format!(
-        "GET http://127.0.0.1:{port}/health 返回 HTTP {}",
-        status.as_u16()
+        "http://127.0.0.1:{port}/health 返回了非 OpenAWork 网关响应（端口可能被其他程序占用）"
     ))
 }
 
 async fn is_local_gateway_healthy(port: u16) -> bool {
     probe_local_gateway(port).await.is_ok()
+}
+
+/// 判断 `127.0.0.1:port` 是否有进程在监听（用于 spawn 前的端口占用预检）。
+///
+/// 不用 `TcpListener::bind` 探测：在 Windows 上对 `0.0.0.0` 做试探绑定可能
+/// 触发防火墙弹窗（归属会记到桌面端而不是 sidecar），而且绑定后立即释放会与
+/// 随后 sidecar 的真实绑定形成竞态。`connect` 只读探测、无副作用。
+async fn port_has_listener(port: u16) -> bool {
+    match tokio::time::timeout(
+        Duration::from_millis(500),
+        tokio::net::TcpStream::connect(("127.0.0.1", port)),
+    )
+    .await
+    {
+        Ok(Ok(_)) => true,
+        // 连接被拒绝说明端口空闲；其它错误保守当作「可能有监听」，
+        // 避免防火墙等瞬态原因把已占用端口误判为空闲。
+        Ok(Err(error)) if error.kind() == std::io::ErrorKind::ConnectionRefused => false,
+        Ok(Err(_)) => true,
+        Err(_) => true,
+    }
+}
+
+/// 轮询等待端口上的监听消失（用于刚 kill 完旧 sidecar 后给它一点释放端口的时间）。
+async fn wait_for_port_free(port: u16, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if !port_has_listener(port).await {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 /// 请求 sidecar 通过 `/__internal/shutdown` 端点优雅退出。
@@ -1166,32 +1223,6 @@ async fn spawn_gateway_sidecar(
 
     update_gateway_health(&app, GatewayHealth::Starting);
 
-    // 端口已经被占用时，**不能**直接 adopt：adopt 只写 `guard.port`、不写 `guard.child`，
-    // 之后 `stop_gateway` 就没有 child 句柄可以 kill，表现为「关了还能访问 Web」。
-    // 正确做法：如果占用方是带我们 desktop auth token 的 sidecar（通常是上次崩溃残留
-    // 的孤儿），先请它通过 `/__internal/shutdown` 优雅退出；等端口释放后再 spawn 一个
-    // 由本次桌面持有 CommandChild 句柄的新 sidecar。其它 HTTP 服务占用本端口会导致
-    // shutdown 失败 → spawn 失败 → 前端看到错误，由用户换端口。
-    if is_local_gateway_healthy(port).await {
-        let existing_token = {
-            let state = app.state::<GatewayProcess>();
-            let guard = state.0.lock().map_err(|e| e.to_string())?;
-            guard.desktop_auth_token.clone()
-        };
-        let _ = request_sidecar_shutdown(port, &existing_token).await;
-        if !wait_for_port_released(port, Duration::from_secs(3)).await {
-            update_gateway_health(&app, GatewayHealth::Failed);
-            return Err(format!(
-                "端口 {port} 已被占用，无法启动网关。\n\n\
-                 可能原因：上一次 OpenAWork 未正常退出，残留进程仍在占用端口。\n\n\
-                 解决方案：\n\
-                 1. 关闭占用端口的程序\n\
-                 2. 重启电脑释放残留端口\n\
-                 3. 更换其他端口"
-            ));
-        }
-    }
-
     // 在拿 GatewayProcess 锁**之前**算数据目录，避免与 SettingsState 形成锁顺序耦合。
     let (data_dir, playwright_browsers_dir) = {
         let settings_state = app.state::<SettingsState>();
@@ -1227,6 +1258,44 @@ async fn spawn_gateway_sidecar(
 
     if previous_port == Some(port) {
         std::thread::sleep(Duration::from_millis(250));
+        // 旧 sidecar 刚被 kill，端口释放可能滞后于信号；给一点有界等待，
+        // 避免下面的端口预检把它误判成「被其他程序占用」。
+        let _ = wait_for_port_free(port, Duration::from_secs(2)).await;
+    }
+
+    // 端口预检 + 占用处理：
+    // - 端口空闲：正常 spawn；
+    // - 被健康 OpenAWork 网关占用：视为孤儿 sidecar，先请它优雅退出再 spawn；
+    // - 被其他程序占用：立即失败并给出可操作提示，避免 spawn 后等待超时，
+    //   最终只在前端看到误导性的「健康检查未通过」。
+    if port_has_listener(port).await {
+        if !is_local_gateway_healthy(port).await {
+            update_gateway_health(&app, GatewayHealth::Failed);
+            return Err(format!(
+                "端口 {port} 已被占用（该端口上不是健康的 OpenAWork 网关），无法启动本地网关。\n\n\
+                 请关闭占用该端口的程序，或在启动向导 / 桌面设置中改用其他端口（例如 3000）。"
+            ));
+        }
+
+        // 端口已经被占用时，**不能**直接 adopt：adopt 只写 `guard.port`、不写 `guard.child`，
+        // 之后 `stop_gateway` 就没有 child 句柄可以 kill，表现为「关了还能访问 Web」。
+        // 正确做法：如果占用方是带我们 desktop auth token 的 sidecar（通常是上次崩溃残留
+        // 的孤儿），先请它通过 `/__internal/shutdown` 优雅退出；等端口释放后再 spawn 一个
+        // 由本次桌面持有 CommandChild 句柄的新 sidecar。
+        let _ = request_sidecar_shutdown(port, &desktop_auth_token).await;
+        if !wait_for_port_released(port, Duration::from_secs(3)).await
+            || !wait_for_port_free(port, Duration::from_secs(2)).await
+        {
+            update_gateway_health(&app, GatewayHealth::Failed);
+            return Err(format!(
+                "端口 {port} 已被占用，无法启动网关。\n\n\
+                 可能原因：上一次 OpenAWork 未正常退出，残留进程仍在占用端口。\n\n\
+                 解决方案：\n\
+                 1. 关闭占用端口的程序\n\
+                 2. 重启电脑释放残留端口\n\
+                 3. 更换其他端口"
+            ));
+        }
     }
 
     // gateway 已编译为独立 Bun 二进制（binaries/openawork-gateway-<triple>），
@@ -3109,4 +3178,19 @@ pub fn run() {
             shutdown_gateway_child(app_handle);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::health_response_is_openawork;
+
+    #[test]
+    fn health_response_requires_openawork_ok_payload() {
+        assert!(health_response_is_openawork(r#"{"status":"ok"}"#));
+        // 同端口的其他服务（如 `{"status":"healthy"}`）不能算健康网关。
+        assert!(!health_response_is_openawork(r#"{"status":"healthy"}"#));
+        assert!(!health_response_is_openawork(r#"{"status":"OK"}"#));
+        assert!(!health_response_is_openawork("ok"));
+        assert!(!health_response_is_openawork(""));
+    }
 }

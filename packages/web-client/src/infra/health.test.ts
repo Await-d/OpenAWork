@@ -28,12 +28,43 @@ describe('createHealthClient', () => {
     globalThis.fetch = vi.fn(async () => {
       return {
         ok: true,
+        json: async () => ({ status: 'ok' }),
       } as unknown as Response;
     }) as typeof fetch;
 
     const client = createHealthClient('http://localhost:3000');
 
     await expect(client.check()).resolves.toBe(true);
+  });
+
+  it('HTTP 200 但响应体不是 OpenAWork 健康载荷时返回 false', async () => {
+    // 同端口的其他程序（如另一个 HTTP 服务）也可能在 /health 返回 200。
+    // 只看 response.ok 会把它们误判成 OpenAWork 网关。
+    globalThis.fetch = vi.fn(async () => {
+      return {
+        ok: true,
+        json: async () => ({ status: 'healthy', timestamp: '2026-12-18 14:58:07' }),
+      } as unknown as Response;
+    }) as typeof fetch;
+
+    const client = createHealthClient('http://localhost:6666');
+
+    await expect(client.check()).resolves.toBe(false);
+  });
+
+  it('HTTP 200 但响应体不是 JSON 时返回 false', async () => {
+    globalThis.fetch = vi.fn(async () => {
+      return {
+        ok: true,
+        json: async () => {
+          throw new SyntaxError('Unexpected token < in JSON');
+        },
+      } as unknown as Response;
+    }) as typeof fetch;
+
+    const client = createHealthClient('http://localhost:6666');
+
+    await expect(client.check()).resolves.toBe(false);
   });
 
   it('HTTP 非 2xx 时返回 false', async () => {
@@ -64,6 +95,7 @@ describe('createHealthClient', () => {
     globalThis.fetch = vi.fn(async () => {
       return {
         ok: true,
+        json: async () => ({ status: 'ok' }),
       } as unknown as Response;
     }) as typeof fetch;
 
@@ -83,6 +115,19 @@ describe('createHealthClient', () => {
         });
       });
     }) as unknown as typeof fetch;
+
+    await expect(isGatewayHealthy('http://192.168.1.20:3000', { timeoutMs: 30 })).resolves.toBe(
+      false,
+    );
+  });
+
+  it('响应体读取挂起时也在 timeoutMs 后返回 false', async () => {
+    globalThis.fetch = vi.fn(async () => {
+      return {
+        ok: true,
+        json: () => new Promise<never>(() => {}),
+      } as unknown as Response;
+    }) as typeof fetch;
 
     await expect(isGatewayHealthy('http://192.168.1.20:3000', { timeoutMs: 30 })).resolves.toBe(
       false,

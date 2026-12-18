@@ -63,7 +63,7 @@ async function startLocalDesktopGatewayWithHealthCheck(
     const probeError = readLastLocalGatewayProbeError();
     throw new Error(
       `本地网关健康检查未通过（${url.replace(/^https?:\/\//, '')}/health 无响应）。` +
-        '请确认该端口未被其他程序占用；若开启了代理软件，请把 127.0.0.1 / localhost 加入排除列表后重试。' +
+        '请确认该端口未被其他程序占用（可更换本地端口后重试）；若开启了代理软件，请把 127.0.0.1 / localhost 加入排除列表后重试。' +
         (probeError ? ` 原生探测失败原因：${probeError}` : ''),
     );
   }
