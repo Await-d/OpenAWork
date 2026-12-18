@@ -460,6 +460,36 @@ describe('任务5 stream preflight seam', { timeout: 60_000 }, () => {
     expect(result.statusCode).not.toBe(502);
   });
 
+  it('压缩未提交但补投了子任务时，当前请求重读通知且只调用一次模型', async () => {
+    const { deliverTaskCompletion } = await import('../../task/task-job-delivery.js');
+    const { beginCompactionSnapshot } =
+      await import('../../compaction/compaction-write-barrier.js');
+    const text = 'child-result-before-upstream';
+    compactionStub.proactive.mockImplementationOnce(async () => {
+      const release = beginCompactionSnapshot({ sessionId, userId });
+      let historyChanged: boolean;
+      try {
+        await deliverTaskCompletion({
+          agent: 'explore',
+          childSessionId: 'preflight-child',
+          notificationId: 'task-job:preflight-child',
+          parentSessionId: sessionId,
+          state: 'done',
+          text,
+          userId,
+        });
+      } finally {
+        historyChanged = release();
+      }
+      return { metadataJson: '{}', triggered: false, historyChanged };
+    });
+    const { result } = await runHandleStreamRequest();
+    expect(result.statusCode).toBe(200);
+    expect(compactionStub.proactive).toHaveBeenCalledTimes(1);
+    expect(streamStub.calls).toHaveLength(1);
+    expect(streamStub.calls[0]?.messages).toContain(text);
+  });
+
   it('handleStreamRequest 的首轮 compaction replay 只启动一次主对话 stream 并以 end_turn 完成', async () => {
     compactionStub.proactive.mockResolvedValue({ metadataJson: '{}', triggered: true });
 

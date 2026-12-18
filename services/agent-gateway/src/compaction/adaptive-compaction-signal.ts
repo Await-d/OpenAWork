@@ -125,7 +125,7 @@ function nonNegative(value: number): number {
  * 解析自适应触发点与判定。
  *
  * 不变量（由 `__tests__/compaction/adaptive-compaction-signal.test.ts` 守护）：
- * - `softCeiling ∈ [window − 0.50·window, window − max(0.15·window, 16K)]`
+ * - `softCeiling ∈ [window − 0.50·window, window − max(0.05·window, 6K)]`
  *   —— 即「不晚于既有 85% 阈值，最早不早于窗口一半」
  * - `growthTokens` 单调增 ⇒ `softCeiling` 单调不增（增长越快越早压）
  * - `growthTokens === 0` 时判定完全由 `pressure` / `toolRatio` 决定
@@ -151,8 +151,8 @@ export function resolveAdaptiveCompactionDecision(
     };
   }
 
-  // 既有余量（max(15%, 16K)）是**下界**：自适应只能更早压，不得更晚。
-  // 否则等于把 D2「窗口 70% 触发」的防护悄悄放松 —— 那条防护是为「单条超大
+  // 既有余量（max(5%, 6K)）是**下界**：自适应只能更早压，不得更晚。
+  // 否则等于把默认触发点（窗口 95%）的防护悄悄放松 —— 那条防护是为「单条超大
   // tool_result 在本轮就发出」准备的。
   const legacyBuffer = defaultCompactionBufferTokens(contextWindow);
   const adaptiveBuffer = Math.max(

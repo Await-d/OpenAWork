@@ -13,6 +13,7 @@ import { isGatewayInternalRequestKey } from '../handoff/store/handoff-store.js';
 import { appendSessionEvent } from './session-entry-store.js';
 import { maybePruneSessionInlineImages } from './inline-image-retention.js';
 import { makeSessionEventId } from './session-event.js';
+import { maybeOffloadUserInputContent } from './user-input-file-offload.js';
 import {
   buildSyntheticRequestContextBlock,
   type SyntheticRequestContext,
@@ -38,33 +39,39 @@ export interface PersistStreamUserMessageInput {
   syntheticContext?: SyntheticRequestContext;
 }
 
+/**
+ * 解析用户正文的基础 part 列表（未包 synthetic 前后块）。
+ *
+ * 从 `resolvePersistedUserContent` 拆出：长输入自动落盘（`maybeOffloadUserInputContent`）
+ * 必须在 `sqliteTransaction` **之外**做文件 I/O，所以基础 part 要先在事务外构造。
+ */
+export function resolvePersistedUserBaseContent(input: {
+  sessionId: string;
+  content: MessageContent[] | undefined;
+  text: string;
+}): MessageContent[] {
+  if (!input.content || input.content.length === 0) {
+    return [{ type: 'text', text: input.text }];
+  }
+  return input.content.map((item) =>
+    item.type === 'input_image' ? resolveSessionInputImage(input.sessionId, item) : item,
+  );
+}
+
 function resolvePersistedUserContent(
-  sessionId: string,
-  content: MessageContent[] | undefined,
-  text: string,
+  baseContent: MessageContent[],
   syntheticContext: SyntheticRequestContext | undefined,
 ) {
-  const baseContent: MessageContent[] =
-    !content || content.length === 0
-      ? [{ type: 'text', text }]
-      : content.map((item) =>
-          item.type === 'input_image' ? resolveSessionInputImage(sessionId, item) : item,
-        );
-
-  // Persist per-turn synthetic content as `synthetic: true` text parts
-  // surrounding the user's own content:
+  // Persist per-turn synthetic content as a leading `synthetic: true` text
+  // part (`<system-reminder>...</system-reminder>`): injectedPrompt +
+  // capabilityContext + memoryBlock + companionPrompt.
   //
-  //   - leading  block (`<system-reminder>...</system-reminder>`):
-  //       injectedPrompt + capabilityContext + companionPrompt
-  //   - trailing block (`[hint]`):
-  //       thinkingLanguageHint
-  //
-  // Both directions mirror opencode's `insertReminders` →
-  // `sessions.updatePart()` flow so the per-turn dynamic blocks become part
-  // of the message body and stay byte-stable across subsequent turns,
-  // instead of being mutated only on whichever message currently happens to
-  // be the latest user turn (which broke prompt-cache prefixes — see
-  // `injectSyntheticRequestContextUnified` history).
+  // Mirrors opencode's `insertReminders` → `sessions.updatePart()` flow so
+  // the per-turn dynamic block becomes part of the message body and stays
+  // byte-stable across subsequent turns, instead of being mutated only on
+  // whichever message currently happens to be the latest user turn (which
+  // broke prompt-cache prefixes — see `injectSyntheticRequestContextUnified`
+  // history).
   const leadingPart: MessageContent | null = (() => {
     if (!syntheticContext) return null;
     const block = buildSyntheticRequestContextBlock(syntheticContext);
@@ -75,25 +82,8 @@ function resolvePersistedUserContent(
       synthetic: true,
     };
   })();
-  // Trailing thinking-language hint: kept *after* the user's text so the
-  // final rendered string matches the legacy `${userText}\n\n[${hint}]`
-  // shape (the leading `\n` here combines with `buildUserInput`'s `\n`
-  // join separator to produce the expected `\n\n` gap).
-  const trailingPart: MessageContent | null =
-    syntheticContext?.thinkingLanguageHint &&
-    syntheticContext.thinkingLanguageHint.trim().length > 0
-      ? {
-          type: 'text',
-          text: `\n[${syntheticContext.thinkingLanguageHint}]`,
-          synthetic: true,
-        }
-      : null;
 
-  return [
-    ...(leadingPart ? [leadingPart] : []),
-    ...baseContent,
-    ...(trailingPart ? [trailingPart] : []),
-  ];
+  return [...(leadingPart ? [leadingPart] : []), ...baseContent];
 }
 
 export function persistStreamUserMessage(input: PersistStreamUserMessageInput): string {
@@ -124,8 +114,8 @@ export function persistStreamUserMessage(input: PersistStreamUserMessageInput): 
   let persistedMessageId = '';
 
   // 这批写入原本是 4–6 个独立事务：`appendSessionMessage` 对「消息」与「每个 part」
-  // 各发一次事件、每次各自开事务，用户消息常带 3 个 part（正文 + 前置 system-reminder
-  // + 尾块 hint），于是首 token 之前要抢 3 次 SQLite 写锁，再叠加 session event 与
+  // 各发一次事件、每次各自开事务，用户消息常带 2 个 part（正文 + 前置 system-reminder），
+  // 于是首 token 之前要抢 2 次 SQLite 写锁，再叠加 session event 与
   // 自动标题。
   //
   // 网关用**同步** `bun:sqlite` 且 `busy_timeout=5000`：每次 `BEGIN IMMEDIATE` 撞上
@@ -136,13 +126,23 @@ export function persistStreamUserMessage(input: PersistStreamUserMessageInput): 
   // 合并成一个事务后，这批写入只抢一次写锁。`sqliteTransaction` 支持嵌套（内部调用
   // 直接执行），所以包裹 `appendSessionMessage` 不会改变其内部逐 part 投影的语义。
   // 标题生成是 fire-and-forget，刻意留在事务外以免把上游调用纳入写事务。
+  // 用户长输入自动落盘：把超长正文写成工作区文件，模型视图只带文件索引。
+  //
+  // 必须在 `sqliteTransaction` **之前**做（文件 I/O 不进写锁）；失败 / 未绑定工作区 /
+  // SSH 远端工作区时 `maybeOffloadUserInputContent` 原样返回，模型照旧看到全文。
+  const baseContent = resolvePersistedUserBaseContent({
+    sessionId: input.sessionId,
+    content: input.content,
+    text,
+  });
+  const offloadedContent = maybeOffloadUserInputContent({
+    sessionId: input.sessionId,
+    userId: input.userId,
+    content: baseContent,
+  });
+
   sqliteTransaction(() => {
-    const content = resolvePersistedUserContent(
-      input.sessionId,
-      input.content,
-      text,
-      input.syntheticContext,
-    );
+    const content = resolvePersistedUserContent(offloadedContent, input.syntheticContext);
     const persisted = appendSessionMessage({
       sessionId: input.sessionId,
       userId: input.userId,

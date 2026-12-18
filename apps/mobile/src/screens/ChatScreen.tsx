@@ -16,7 +16,13 @@ import { useAuthStore } from '../store/auth';
 import { useGatewayClient } from '../hooks/useGatewayClient';
 import { useAuthErrorHandler } from '../hooks/use-auth-error-handler';
 import { useKeyboardHeight } from '../hooks/useKeyboardHeight';
-import { createSessionsClient, isNoopRollbackReceipt } from '@openAwork/web-client';
+import {
+  createPermissionsClient,
+  createQuestionsClient,
+  createSessionsClient,
+  isNoopRollbackReceipt,
+} from '@openAwork/web-client';
+import type { PendingPermissionRequest, PendingQuestionRequest } from '@openAwork/web-client';
 import { validateImageGenerationSize } from '@openAwork/shared';
 import type { DialogueMode, InputImageContent } from '@openAwork/shared';
 import {
@@ -35,6 +41,7 @@ import type { AgentActivity } from '../components/AgentActivityPanel';
 import { AgentActivityPanel } from '../components/AgentActivityPanel';
 import { SubagentNoticeList } from '../components/SubagentNoticeRow';
 import { MobileVoiceRecorder } from '../components/MobileVoiceRecorder';
+import { MobilePendingInteractions } from '../components/MobilePendingInteractions';
 import { MobileAttachmentBar } from '../components/MobileAttachmentBar';
 import type { MobileAttachmentItem } from '../components/MobileAttachmentBar';
 import { ChatMessageBubble } from '../components/chat-message-bubble';
@@ -93,6 +100,7 @@ import { useMobileImageGenerationSettings } from './chat-screen/use-mobile-image
 import { useRollbackFileChoice } from './chat-screen/use-rollback-file-choice';
 import { isMobileSessionRuntimeActive } from './chat-screen/mobile-status-activity';
 import { shouldAttachToActiveStream } from './chat-screen/stream-attach';
+import { readSessionHostBadge, type MobileSessionHostBadge } from '../utils/session-host';
 
 /**
  * `/status` 轮询档位。
@@ -118,6 +126,8 @@ export function ChatScreen({ sessionId }: ChatScreenProps) {
   });
   const { stream, disconnect, attach, detach } = useGatewayClient(gatewayUrl, accessToken);
   const sessionsClient = useMemo(() => createSessionsClient(gatewayUrl), [gatewayUrl]);
+  const permissionsClient = useMemo(() => createPermissionsClient(gatewayUrl), [gatewayUrl]);
+  const questionsClient = useMemo(() => createQuestionsClient(gatewayUrl), [gatewayUrl]);
   const persistence = useMemo(() => new ExpoPersistenceAdapter(), []);
   const [messages, setMessages] = useState<Message[]>([]);
   const [subagentNotices, setSubagentNotices] = useState<MobileSubagentNotice[]>([]);
@@ -148,12 +158,16 @@ export function ChatScreen({ sessionId }: ChatScreenProps) {
    * 定时任务会话会短暂显示出一个可点击的错误模式（与 Web 端的水合门控同一取舍）。
    */
   const [sessionOriginResolved, setSessionOriginResolved] = useState(false);
+  const [sessionHostBadge, setSessionHostBadge] = useState<MobileSessionHostBadge>('本机');
   const [imageGenerationMode, setImageGenerationMode] = useState(false);
   const [imageGenerationBusy, setImageGenerationBusy] = useState(false);
   const { hasConfiguredImageModel, imageDefaults, imageModelLabel, setImageDefaults } =
     useMobileImageGenerationSettings({ persistence, sessionId });
   const [todoCount, setTodoCount] = useState(0);
   const [pendingPermissionCount, setPendingPermissionCount] = useState(0);
+  const [pendingPermissions, setPendingPermissions] = useState<PendingPermissionRequest[]>([]);
+  const [pendingQuestions, setPendingQuestions] = useState<PendingQuestionRequest[]>([]);
+  const [pendingInteractionBusyId, setPendingInteractionBusyId] = useState<string | null>(null);
   /**
    * 服务端侧是否存在活跃运行时——由上一次 `/status` 响应的信号自持推导。
    *
@@ -415,8 +429,11 @@ export function ChatScreen({ sessionId }: ChatScreenProps) {
           (t) => t.status === 'pending' || t.status === 'in_progress',
         ).length;
         const pendingPermissions = status.pendingPermissions ?? [];
+        const pendingQuestions = status.pendingQuestions ?? [];
         setTodoCount(pendingTodos);
         setPendingPermissionCount(pendingPermissions.length);
+        setPendingPermissions(pendingPermissions);
+        setPendingQuestions(pendingQuestions);
         // 用响应自持地更新活跃判定：服务端自己都没有活跃流、也没有待处理项时，
         // 下一次轮询就可以退到低频，不必继续按运行中的节奏打网关。
         setServerRuntimeActive(
@@ -426,6 +443,7 @@ export function ChatScreen({ sessionId }: ChatScreenProps) {
             // 闭包里的副本会停在上一轮（见上方 ref 的注释）。
             hasRunningLocalWork: hasRunningSubagentsRef.current,
             pendingPermissionCount: pendingPermissions.length,
+            pendingQuestionCount: pendingQuestions.length,
             pendingTodoCount: pendingTodos,
             sending: sendingRef.current,
             taskStatuses: (status.tasks ?? []).map((task) => task.status),
@@ -445,6 +463,89 @@ export function ChatScreen({ sessionId }: ChatScreenProps) {
     // 定时器并立即补拉一次。它们通过 `statusSyncIntervalMs` 表达档位，回调内读
     // `sendingRef` / `hasRunningSubagentsRef` 拿最新值（见上方 ref 注释）。
   }, [accessToken, sessionId, sessionsClient, statusSyncIntervalMs]);
+
+  /**
+   * 移动端待处理交互：权限审批 / 提问回答。
+   *
+   * 回复成功后先从本地列表移除（即时反馈），网关的 `/status` 轮询会再对齐一次。
+   * 失败不乐观删除——否则用户会以为已经批准，而会话仍停在 `paused`。
+   */
+  const replyPendingPermission = useCallback(
+    async (
+      request: PendingPermissionRequest,
+      decision: 'once' | 'session' | 'reject',
+    ): Promise<void> => {
+      if (!accessToken) {
+        return;
+      }
+      setPendingInteractionBusyId(request.requestId);
+      try {
+        await permissionsClient.reply(accessToken, sessionId, {
+          decision,
+          requestId: request.requestId,
+        });
+        setPendingPermissions((previous) =>
+          previous.filter((item) => item.requestId !== request.requestId),
+        );
+        setPendingPermissionCount((previous) => Math.max(0, previous - 1));
+      } catch (error) {
+        Alert.alert('审批失败', error instanceof Error ? error.message : '请稍后重试。');
+      } finally {
+        setPendingInteractionBusyId(null);
+      }
+    },
+    [accessToken, permissionsClient, sessionId],
+  );
+
+  const replyPendingQuestion = useCallback(
+    async (request: PendingQuestionRequest, answers: string[][]): Promise<void> => {
+      if (!accessToken) {
+        return;
+      }
+      setPendingInteractionBusyId(request.requestId);
+      try {
+        const result = await questionsClient.reply(accessToken, sessionId, {
+          answers,
+          requestId: request.requestId,
+          status: 'answered',
+        });
+        if (result.dialogueMode) {
+          setDialogueMode(result.dialogueMode);
+        }
+        setPendingQuestions((previous) =>
+          previous.filter((item) => item.requestId !== request.requestId),
+        );
+      } catch (error) {
+        Alert.alert('提交回答失败', error instanceof Error ? error.message : '请稍后重试。');
+      } finally {
+        setPendingInteractionBusyId(null);
+      }
+    },
+    [accessToken, questionsClient, sessionId],
+  );
+
+  const dismissPendingQuestion = useCallback(
+    async (request: PendingQuestionRequest): Promise<void> => {
+      if (!accessToken) {
+        return;
+      }
+      setPendingInteractionBusyId(request.requestId);
+      try {
+        await questionsClient.reply(accessToken, sessionId, {
+          requestId: request.requestId,
+          status: 'dismissed',
+        });
+        setPendingQuestions((previous) =>
+          previous.filter((item) => item.requestId !== request.requestId),
+        );
+      } catch (error) {
+        Alert.alert('跳过提问失败', error instanceof Error ? error.message : '请稍后重试。');
+      } finally {
+        setPendingInteractionBusyId(null);
+      }
+    },
+    [accessToken, questionsClient, sessionId],
+  );
 
   /**
    * 接入「已在网关运行」的回合（后台切回 / 断线重连 / 重新进入会话）。
@@ -605,6 +706,7 @@ export function ChatScreen({ sessionId }: ChatScreenProps) {
         setSubagentNotices(collectMobileSubagentNotices(session.messages ?? []));
         // 来源随历史一起拿到：渠道 / 定时任务会话据此把模式栏切成只读。
         setSessionOrigin(readSessionOrigin(session.metadata_json));
+        setSessionHostBadge(readSessionHostBadge(session.metadata_json));
       } catch (error) {
         if (handleAuthError(error)) return;
         console.warn('Failed to load mobile chat history', error);
@@ -993,6 +1095,7 @@ export function ChatScreen({ sessionId }: ChatScreenProps) {
     // 图片生成期间同样不能 flush：它与对话轮次互斥，硬发会被 `startTextStream` 丢掉。
     isStreaming: sending || imageGenerationBusy,
     pendingPermissionCount,
+    pendingQuestionCount: pendingQuestions.length,
     sendQueuedMessage,
     sessionId,
   });
@@ -1009,6 +1112,7 @@ export function ChatScreen({ sessionId }: ChatScreenProps) {
     sessionBusyState: resolveMobileSessionBusyState({
       isStreaming: sending,
       pendingPermissionCount,
+      pendingQuestionCount: pendingQuestions.length,
     }),
   });
 
@@ -1160,6 +1264,23 @@ export function ChatScreen({ sessionId }: ChatScreenProps) {
     await startTextStream(draft, { appendUserMessage: false });
   }, [startTextStream]);
 
+  /**
+   * 错误条上的「继续对话」：发一条固定文本「继续」的新用户轮次，让 agent 接着往下做。
+   *
+   * 与 `retryLastTextRequest` 的区别是**不重放失败的那一轮**——失败轮次通常已经产出了
+   * 部分内容，用户想要的多半是「继续」而不是「从头再跑」。因此它也不需要
+   * `lastTextRequestRef` 里的草稿：首轮就失败（还没有草稿）时同样可用。
+   *
+   * 守卫交给 `startTextStream`（它在 `sending || imageGenerationBusy` 时静默 return），
+   * 错误条据此把按钮置灰（见 `resolveStreamErrorBarActions`）。
+   */
+  const continueConversation = useCallback(async () => {
+    await startTextStream(
+      { displayMessage: '继续', requestMessage: '继续', userContent: '继续' },
+      { appendUserMessage: true },
+    );
+  }, [startTextStream]);
+
   const moveSearchResult = useCallback(
     (direction: 'next' | 'previous') => {
       setActiveSearchResultIndex((current) =>
@@ -1269,6 +1390,7 @@ export function ChatScreen({ sessionId }: ChatScreenProps) {
     <Screen edges={['top', 'left', 'right']}>
       <View style={styles.container}>
         <ChatHeader
+          hostLabel={sessionHostBadge}
           onBack={() => router.back()}
           onOpenAnswerRetry={() => {
             const latestAssistant = [...messages]
@@ -1384,6 +1506,9 @@ export function ChatScreen({ sessionId }: ChatScreenProps) {
             hasRetryDraft={Boolean(lastTextRequestRef.current)}
             imageGenerationBusy={imageGenerationBusy}
             message={streamError}
+            onContinue={() => {
+              void continueConversation();
+            }}
             onDismiss={() => setStreamError(null)}
             onRetry={() => {
               void retryLastTextRequest();
@@ -1438,6 +1563,21 @@ export function ChatScreen({ sessionId }: ChatScreenProps) {
           />
         ) : null}
 
+        <MobilePendingInteractions
+          busyRequestId={pendingInteractionBusyId}
+          onAnswerQuestion={(request, answers) => {
+            void replyPendingQuestion(request, answers);
+          }}
+          onDismissQuestion={(request) => {
+            void dismissPendingQuestion(request);
+          }}
+          onReplyPermission={(request, decision) => {
+            void replyPendingPermission(request, decision);
+          }}
+          permissions={pendingPermissions}
+          questions={pendingQuestions}
+        />
+
         {/* Compact Composer — bottom inset tracks keyboard height */}
         <ChatComposer
           applyPromptTemplate={applyPromptTemplate}
@@ -1464,7 +1604,7 @@ export function ChatScreen({ sessionId }: ChatScreenProps) {
           input={input}
           sessionId={sessionId}
           streaming={sending}
-          pendingPermissionCount={pendingPermissionCount}
+          pendingPermissionCount={pendingPermissionCount + pendingQuestions.length}
           attachedCount={attachments.length}
           todoCount={todoCount}
           sessionBusyState={sending ? 'running' : null}

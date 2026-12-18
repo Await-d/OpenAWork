@@ -161,8 +161,14 @@ function BatchSubCallRow({
 }) {
   const shouldExpandByDefault = useToolExpandDefault()(tool);
   const visualState = batchSubVisualState(result, parentTerminalState);
+  // 瞬时槽固定 `false`：子行没有「必须立刻可见」的瞬时理由（运行中的进度由父卡的
+  // 进度条与子行状态点承担），形态完全由偏好决定。
+  //
+  // 曾经写成 `shouldAutoExpand: shouldExpandByDefault`：在 `useToolCallExpandState`
+  // 的语义下两者恒等，行为等价于 `false`，却把偏好伪装成「瞬时原因」——
+  // `canExpand` 翻转时会走「强制展开」分支，把用户刚手动折叠的子行弹回去。
   const [open, toggleOpen] = useToolCallExpandState({
-    shouldAutoExpand: shouldExpandByDefault,
+    shouldAutoExpand: false,
     shouldExpandByDefault,
   });
   // 去手写 memo，交由编译器自动 memoize（保留 useMemo 会让编译器报

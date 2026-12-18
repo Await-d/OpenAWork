@@ -623,6 +623,43 @@ describe('workspace routes', () => {
     }
   });
 
+  it('PUT /workspace/file 自上次读取后被改动返回 409，force 可覆盖', async () => {
+    const filePath = join(projectRoot, 'conflict-write.md');
+    writeFileSync(filePath, 'v1', 'utf8');
+    const fileReads = await import('../../session/session-file-reads.js');
+    fileReads.recordFileRead(SESSION_ID, filePath);
+    writeFileSync(filePath, 'v2-changed', 'utf8');
+
+    const app = await buildApp();
+    try {
+      const conflict = await app.inject({
+        method: 'PUT',
+        url: '/workspace/file',
+        payload: { path: filePath, content: 'v2-from-editor', sessionId: SESSION_ID },
+        headers: { authorization: bearer(app) },
+      });
+      expect(conflict.statusCode).toBe(409);
+      expect(conflict.json()).toMatchObject({ code: 'file_changed_since_read' });
+      expect(readFileSync(filePath, 'utf8')).toBe('v2-changed');
+
+      const forced = await app.inject({
+        method: 'PUT',
+        url: '/workspace/file',
+        payload: {
+          force: true,
+          path: filePath,
+          content: 'v2-from-editor',
+          sessionId: SESSION_ID,
+        },
+        headers: { authorization: bearer(app) },
+      });
+      expect(forced.statusCode).toBe(200);
+      expect(readFileSync(filePath, 'utf8')).toBe('v2-from-editor');
+    } finally {
+      await app.close();
+    }
+  });
+
   it('DELETE /workspace/entry 未绑定工作区会话可删除默认工作区内条目，但禁止删除根自身', async () => {
     const unboundSessionId = 's-workspace-routes-unbound-delete';
     seedUnboundSession(unboundSessionId);

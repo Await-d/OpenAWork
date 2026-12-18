@@ -65,6 +65,8 @@ export interface UseComposerQueueOptions {
   isStreaming: boolean;
   /** 待审批数量，用来区分 `paused`（等人工介入）与真正空闲。 */
   pendingPermissionCount: number;
+  /** 待回答问题数量；与审批同属 `paused`。 */
+  pendingQuestionCount?: number;
   sessionId: string;
   /**
    * 把队列里的一条文本真正发出去。返回 `false` 表示没发成——此时条目必须保留，
@@ -96,6 +98,7 @@ export function useComposerQueue(options: UseComposerQueueOptions): ComposerQueu
     gatewayUrl,
     isStreaming,
     pendingPermissionCount,
+    pendingQuestionCount = 0,
     sendQueuedMessage,
     sessionId,
   } = options;
@@ -290,7 +293,11 @@ export function useComposerQueue(options: UseComposerQueueOptions): ComposerQueu
     if (!canApplySessionMutation(sessionId)) {
       return;
     }
-    const sessionBusyState = resolveMobileSessionBusyState({ isStreaming, pendingPermissionCount });
+    const sessionBusyState = resolveMobileSessionBusyState({
+      isStreaming,
+      pendingPermissionCount,
+      pendingQuestionCount,
+    });
     if (!shouldFlushQueue({ isStreaming, queueLength: items.length, sessionBusyState })) {
       return;
     }
@@ -360,6 +367,7 @@ export function useComposerQueue(options: UseComposerQueueOptions): ComposerQueu
     isStreaming,
     items,
     pendingPermissionCount,
+    pendingQuestionCount,
     scheduleRetry,
     sendQueuedMessage,
     sessionId,

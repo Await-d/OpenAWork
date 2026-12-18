@@ -20,6 +20,7 @@ import {
   transformSubagentResultBlocks,
 } from '@openAwork/shared';
 import type { MobileChatMessage, MobileInputImage } from '../chat/chat-message-content';
+import { MessageActivitySummary } from './MessageActivitySummary';
 import { RunCodeCard } from './RunCodeCard';
 import {
   parseMobileMessageSegments,
@@ -70,6 +71,15 @@ export function ChatMessageBubble({
             total={message.reasoningBlocks?.length ?? 0}
           />
         ))}
+      {/* 活动折叠行（与 Web 紧凑统计行同口径）：流式期间展开、结算后收成一行
+          「+ N 命令 · M 编辑 · K 思考」，点击可展开工具名列表。 */}
+      {!isUser ? (
+        <MessageActivitySummary
+          tools={message.toolCalls ?? []}
+          thoughtCount={message.thoughtCount ?? message.reasoningBlocks?.length ?? 0}
+          streaming={isStreaming}
+        />
+      ) : null}
       {segments.map((segment, index) =>
         segment.kind === 'code' ? (
           <CodeBlock key={`code-${index}`} code={segment.code} language={segment.language} />

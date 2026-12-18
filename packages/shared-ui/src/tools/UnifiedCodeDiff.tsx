@@ -4,7 +4,7 @@ import { common, createLowlight } from 'lowlight';
 import type { Root, RootContent } from 'hast';
 import { tokens } from '../tokens.js';
 import { shouldShowChangeBlockHeader } from './diff/diff-types.js';
-import type { DiffChangeBlock } from './diff/diff-types.js';
+import type { DiffChangeBlock, UnifiedRowLineComment } from './diff/diff-types.js';
 import { ChangeBlockHeader, DiffSideCell, UnifiedRowCell } from './diff/diff-row-cells.js';
 import { collapseSnapshotRows } from './diff/collapse-rows.js';
 import { parseSnapshotDiffRows, parseUnifiedDiffRows } from './diff/parse-diff.js';
@@ -199,6 +199,26 @@ export interface UnifiedCodeDiffChangeNavigation {
   readonly onBlockCountChange?: (count: number) => void;
 }
 
+export interface UnifiedCodeDiffLineCommentTarget {
+  side: 'old' | 'new';
+  lineNumber: number;
+  /** 被评论行的原始文本（不含行号 / ± 标记），用于生成锚点哈希。 */
+  text: string;
+}
+
+/**
+ * 行级评论入口。
+ *
+ * 只在 unified 布局生效：split 布局消费的是 `DiffRow[]`，一行会同时承载旧侧与
+ * 新侧两个位置，「这一行是哪一侧」没有唯一答案。调用方在 split 下不传即可。
+ */
+export interface UnifiedCodeDiffLineComments {
+  /** 按 `${side}:${lineNumber}` 聚合的评论数；没有评论的行不出现。 */
+  counts: Readonly<Record<string, number>>;
+  disabled?: boolean;
+  onRequestComment: (target: UnifiedCodeDiffLineCommentTarget) => void;
+}
+
 export interface UnifiedCodeDiffProps {
   afterText?: string;
   beforeText?: string;
@@ -209,6 +229,8 @@ export interface UnifiedCodeDiffProps {
   filePath?: string;
   /** 隐藏内部头部（文件路径 + `+N / -M`）——由调用方渲染文件头时使用。 */
   hideHeader?: boolean;
+  /** 行级评论入口；只在 unified 布局生效。 */
+  lineComments?: UnifiedCodeDiffLineComments;
   /**
    * 滚动区高度上限。`'fill'` 表示撑满父容器可用高度（父容器需为 flex/grid 子项且 `min-height: 0`），
    * 用于「面板左右分栏」这类希望 diff 吃满剩余空间的场景——否则短 diff 下方会留大片空白。
@@ -289,6 +311,7 @@ export function UnifiedCodeDiff({
   diffText,
   filePath,
   hideHeader = false,
+  lineComments,
   maxHeight = 360,
   renderChangeBlockAction,
   revealFirstChange = false,
@@ -874,6 +897,25 @@ export function UnifiedCodeDiff({
                 const showBlockHead =
                   blockHead !== undefined &&
                   (shouldShowChangeBlockHeader(blockHead) || blockAction !== undefined);
+                const lineComment: UnifiedRowLineComment | undefined =
+                  lineComments !== undefined && row.kind !== 'hunk' && row.kind !== 'empty'
+                    ? (() => {
+                        const side: 'old' | 'new' = row.kind === 'removed' ? 'old' : 'new';
+                        const lineNumber = side === 'old' ? row.leftLine : row.rightLine;
+                        if (lineNumber === undefined) {
+                          return undefined;
+                        }
+                        const key = `${side}:${lineNumber}`;
+                        return {
+                          count: lineComments.counts[key] ?? 0,
+                          disabled: lineComments.disabled,
+                          lineNumber,
+                          onRequest: () =>
+                            lineComments.onRequestComment({ lineNumber, side, text: row.text }),
+                          side,
+                        };
+                      })()
+                    : undefined;
                 return (
                   <React.Fragment key={row.key}>
                     {showBlockHead && (
@@ -886,6 +928,7 @@ export function UnifiedCodeDiff({
                     <UnifiedRowCell
                       row={row}
                       anchor={index === anchorIndex}
+                      lineComment={lineComment}
                       minimal={isMinimalChrome}
                       tokens={rowTokens.get(row.key)}
                     />

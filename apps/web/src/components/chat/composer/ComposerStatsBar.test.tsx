@@ -43,6 +43,38 @@ describe('ComposerStatsBar', () => {
     expect(screen.queryByTitle('估算上下文：200,000 / 1,000,000 (20%)')).toBeNull();
   });
 
+  it('上下文项同时给出百分比与绝对用量，比例之外还能读到规模', () => {
+    render(<ComposerStatsBar data={makeStats()} />);
+
+    expect(screen.getByText('20%')).toBeTruthy();
+    // 200,000 / 1,000,000 → 整数不带零尾，避免 `200.0K/1.0M` 白吃单行预算。
+    expect(screen.getByText('· 200K/1M')).toBeTruthy();
+  });
+
+  it('大数保留一位有效小数，与图例精度对齐', () => {
+    render(
+      <ComposerStatsBar
+        data={makeStats({ contextUsedTokens: 4_300_000, contextMaxTokens: 6_500_000 })}
+      />,
+    );
+
+    expect(screen.getByText('· 4.3M/6.5M')).toBeTruthy();
+  });
+
+  it('已用量为 0 时不显示绝对用量，避免出现 `· 0/1M`', () => {
+    render(<ComposerStatsBar data={makeStats({ contextUsedTokens: 0, totalInputTokens: 0 })} />);
+
+    expect(screen.getByText('0%')).toBeTruthy();
+    expect(screen.queryByText('· 0/1M')).toBeNull();
+  });
+
+  it('模型未配置上下文窗口时整组上下文读数都不渲染', () => {
+    render(<ComposerStatsBar data={makeStats({ contextMaxTokens: 0 })} />);
+
+    expect(screen.queryByText('20%')).toBeNull();
+    expect(screen.queryByText('· 200K/1M')).toBeNull();
+  });
+
   it('按 token 构成渲染堆叠条分段，并用命中率替代原始缓存读数', () => {
     render(
       <ComposerStatsBar

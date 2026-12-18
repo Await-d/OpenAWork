@@ -1,8 +1,9 @@
 # Orca 对比与借鉴结论（速查）
 
-- **日期**: 2026-12-14
-- **状态**: 已定稿，作为后续讨论的唯一速查入口
-- **详细计划**: [`.agentdocs/workflow/261214-Orca借鉴实施计划.md`](../../.agentdocs/workflow/261214-Orca借鉴实施计划.md)
+- **日期**: 2026-12-14（2026-12-15 更新现状校准与收尾状态）
+- **状态**: 已定稿；P0 / P1 / P2 已全部落地并归档
+- **详细计划**: [`.agentdocs/workflow/done/261214-Orca借鉴实施计划.md`](../../.agentdocs/workflow/done/261214-Orca借鉴实施计划.md)
+- **执行记录**: [`.agentdocs/runtime/261214-Orca借鉴实施计划/master_plan.md`](../../.agentdocs/runtime/261214-Orca借鉴实施计划/master_plan.md)
 - **参考对象**: [Orca](https://orca.dev)（stablyai/orca，桌面 ADE）
 
 ---
@@ -17,15 +18,15 @@ Orca 是「桌面 IDE + 工作树调度器」，把 Claude Code / Codex 等外�
 
 ## 2. 定位对比
 
-| 维度       | Orca                                            | OpenAWork                                        |
-| ---------- | ----------------------------------------------- | ------------------------------------------------ |
-| 执行单元   | 每任务一个 git worktree + 分支 + 终端/浏览器    | 会话 + 共享工作区（`workspace_root`）            |
-| Agent 来源 | 外部 CLI，用户自备订阅                          | 自有 agent-core + provider 抽象                  |
-| 并行模型   | 同一任务多 agent 竞赛，人工选优                 | 多会话 / 子代理 / handoff 分层协作               |
-| 编排模型   | Run → Task → Dispatch → worker → message → gate | handoff 分层流水线 + `dispatch_package` + 任务图 |
-| 产品形态   | 桌面优先，SSH / remote server / cloud VM        | 服务端网关优先，Web / 桌面 sidecar / 移动端      |
-| 审查       | 行级批注 + 批量发回 + commit/PR                 | 文件级 accept/reject + 块回滚；**无行级评论**    |
-| 入口       | 桌面 / Slack / GitHub / Linear / CLI / 移动     | Web / 桌面 / 移动 / GitHub App / 9 个聊天渠道    |
+| 维度       | Orca                                            | OpenAWork                                                        |
+| ---------- | ----------------------------------------------- | ---------------------------------------------------------------- |
+| 执行单元   | 每任务一个 git worktree + 分支 + 终端/浏览器    | 会话 + 共享工作区（默认）；可选 worktree 导入/自动创建（WT）     |
+| Agent 来源 | 外部 CLI，用户自备订阅                          | 自有 agent-core + provider 抽象                                  |
+| 并行模型   | 同一任务多 agent 竞赛，人工选优                 | 多会话 / 子代理 / handoff；多模型只读对比 + worktree 隔离竞赛    |
+| 编排模型   | Run → Task → Dispatch → worker → message → gate | handoff 分层流水线 + `dispatch_package` + 任务池只读聚合（POOL） |
+| 产品形态   | 桌面优先，SSH / remote server / cloud VM        | 服务端网关优先，Web / 桌面 sidecar / 移动端                      |
+| 审查       | 行级批注 + 批量发回 + commit/PR                 | 行级评论 + 批量发回 + 文件级 accept/reject + 块回滚              |
+| 入口       | 桌面 / Slack / GitHub / Linear / CLI / 移动     | Web / 桌面 / 移动 / GitHub App / 9 个聊天渠道 / Bot MVP          |
 
 ---
 
@@ -41,33 +42,33 @@ Orca 是「桌面 IDE + 工作树调度器」，把 Claude Code / Codex 等外�
 
 ---
 
-## 4. 借鉴项（按优先级）
+## 4. 借鉴项（按优先级，已全部落地）
 
 ### P0：现在做（2–4 周，不改架构）
 
-| 项  | 补什么                                                        | 现状                              |
-| --- | ------------------------------------------------------------- | --------------------------------- |
-| REV | 行级评论 + 批量发回会话 + 漂移重锚定                          | 只有文件级 accept/reject + 块回滚 |
-| CHK | `session_checkpoint` 工具 + phase/note/nextStep/blockedReason | 只有运行态与终态                  |
-| MOB | 移动端权限审批 + 提问回复                                     | 只有 `pendingPermissions` 计数    |
-| DOC | 校准 multi-agent / worktree 表述                              | 文档把实验能力当核心              |
+| 项  | 补什么                                                        | 状态                                                                |
+| --- | ------------------------------------------------------------- | ------------------------------------------------------------------- |
+| REV | 行级评论 + 批量发回会话 + 漂移重锚定                          | ✅ 已落地：行级评论 / 批量发回 / 漂移重锚定（`review-comments.md`） |
+| CHK | `session_checkpoint` 工具 + phase/note/nextStep/blockedReason | ✅ 已落地：工具 + metadata + 侧栏/卡片/顶栏 + 通知收口              |
+| MOB | 移动端权限审批 + 提问回复                                     | ✅ 已落地：审批/提问卡片 + 状态同步；**真机验收待做**               |
+| DOC | 校准 multi-agent / worktree 表述                              | ✅ 已落地：AGENTS / README / 编排深度文档 / 本速查表                |
 
 ### P1：立项后（1–2 月）
 
-| 项   | 做法                                                                                 |
-| ---- | ------------------------------------------------------------------------------------ |
-| POOL | handoff / `dispatch_package` / 子代理 / `/dispatches` 的**只读聚合视图**，不迁移底层 |
-| LOCK | 乐观并发 + 内容门，跨会话写冲突返回 409，不引入全局互斥锁                            |
-| WT   | worktree **先导入外部 worktree**，自动创建独立评审；不改默认 `workspace_root`        |
-| HOST | 多 host 注册 + 会话绑定/切换；不做 per-task VM                                       |
+| 项   | 做法                                                                                  | 状态 |
+| ---- | ------------------------------------------------------------------------------------- | ---- |
+| POOL | handoff / `dispatch_package` / 子代理 / `/dispatches` 的**只读聚合视图**，不迁移底层  | ✅   |
+| LOCK | 乐观并发 + 内容门，跨会话写冲突返回 409，不引入全局互斥锁                             | ✅   |
+| WT   | worktree 导入 + 自动创建（后台任务/进度/取消/回滚）+ `.worktreeinclude`；不改默认模型 | ✅   |
+| HOST | 多 host 注册 + 会话绑定/切换；不做 per-task VM                                        | ✅   |
 
 ### P2：战略项（2–3 月+）
 
-| 项      | 做法                                                             |
-| ------- | ---------------------------------------------------------------- |
-| COMPARE | 先做「同 prompt 多模型只读对比」，再做「worktree 隔离竞赛」      |
-| BOT     | 团队共享数字同事（人格/记忆/Who can ask/Home），不做单机个人 bot |
-| SKILL   | 把已有 `oaw` CLI 包装成 skill，让外部 agent 接入，不重做 CLI     |
+| 项      | 做法                                                             | 状态   |
+| ------- | ---------------------------------------------------------------- | ------ |
+| COMPARE | 同 prompt 多模型只读对比 + worktree 隔离竞赛 / 选优合并 / 清理   | ✅     |
+| BOT     | 团队共享数字同事（人格/记忆/Who can ask/Home），不做单机个人 bot | ✅ MVP |
+| SKILL   | 把已有 `oaw` CLI 包装成 skill，让外部 agent 接入，不重做 CLI     | ✅     |
 
 ---
 
@@ -84,31 +85,37 @@ Orca 是「桌面 IDE + 工作树调度器」，把 Claude Code / Codex 等外�
 
 ## 6. 现状校准（避免后续重复误判）
 
-| 事实                          | 说明                                                                                                                                                              |
-| ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| worktree 能力在 `oaw` CLI     | `oaw worktree` / `--worktree` / 子代理 `isolation: worktree`；网关/Web 只有 `sessions.worktree_session` 列与路径校验，**无创建/管理**                             |
-| 生产编排是 `handoff`          | reception→pm1→pm2→executor/reviewer；`dispatch_package` 支持 `dependsOn` / `ownedPaths` / `[P]`；完成走 `submit_execution_result` / `submit_review_report` 硬契约 |
-| `packages/multi-agent` 未接线 | DAG/Orchestrator 是内存态，全仓无 `@openAwork/multi-agent` 生产 import                                                                                            |
-| `catwalk` 不是评测            | 只是模型元数据注册表（contextWindow/价格）；多模型对比完全缺失                                                                                                    |
-| 移动端缺审批 UI               | 有聊天/审查/队列，但权限与提问只能看到计数，不能处理                                                                                                              |
-| 渠道入口已有大半              | GitHub App webhook + 9 个聊天渠道；缺 Linear / 通用 webhook / Bot 产品层                                                                                          |
-| 远程是整会话绑定              | SSH 绑在会话上；桌面端是「整台网关指向远程 URL」；无按任务/工作区 runtime                                                                                         |
+| 事实                          | 说明                                                                                                                                                                                                                                                                                                                                                                                                            |
+| ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| worktree 能力：CLI + 网关/Web | `oaw worktree` / `--worktree` / 子代理 `isolation: worktree` 保留；网关/Web 已实现 WT-01…09（导入、自动创建、`.worktreeinclude`、列表/清理/GC、前端对话框与徽标）。默认会话仍是普通目录。自动创建在未填 `baseRef` 时默认复制源工作树未提交改动、显式 `baseRef` 干净检出（已对齐 CLI）；默认目录为仓库旁 `.openawork-worktrees`；`POST /workspace/worktrees/gc` 提供过期自动 worktree 回收（保留分支、多重保护） |
+| 生产编排是 `handoff`          | reception→pm1→pm2→executor/reviewer；`dispatch_package` 支持 `dependsOn` / `ownedPaths` / `[P]`；完成走 `submit_execution_result` / `submit_review_report` 硬契约；POOL 只读聚合任务池已落地                                                                                                                                                                                                                    |
+| `packages/multi-agent` 未接线 | DAG/Orchestrator 是内存态，全仓无 `@openAwork/multi-agent` 生产 import（保持不做）                                                                                                                                                                                                                                                                                                                              |
+| `catwalk` 不是评测            | 只是模型元数据注册表（contextWindow/价格）；多模型对比与隔离竞赛由 COMPARE 独立提供，不是 catwalk 的评测能力                                                                                                                                                                                                                                                                                                    |
+| 移动端审批已完成，真机待验收  | 移动端权限审批与提问回复卡片、`/status` 双列表同步已落地；`always allow` 后置；`MOB-05` 真机验收仍待做                                                                                                                                                                                                                                                                                                          |
+| 渠道 + Bot 产品层             | GitHub App webhook + 9 个聊天渠道；BOT MVP 已落地（Bot CRUD / 记忆 / Who can ask / Home / channel 与 schedule 触发 / 审计）。`github` / `webhook` 触发器目前只落库配置、未接分发运行时；Linear / 通用 webhook 仍未做                                                                                                                                                                                            |
+| 远程 host：local/SSH 已可选择 | SSH 仍绑定在会话上；已新增 `GET /hosts` 聚合与 `POST /sessions/:id/host`（空闲会话本地↔SSH 切换、能力置灰、移动端只读）；桌面端 remote 仍是「整台网关指向远程 URL」，不可按会话绑定；无 per-task VM                                                                                                                                                                                                             |
+| 写冲突防护（LOCK）与已知边界  | 会话级内容门已落地；SSH 不参与、>2MB 只用 stat、删除/重命名/批量删除路由未加门、`ast_grep_replace` 传目录不逐文件检查仍为已知边界                                                                                                                                                                                                                                                                               |
 
 ---
 
-## 7. 决策默认值（未正式拍板前按此执行）
+## 7. 决策默认值（已按此实现落地，待产品正式签收）
 
-| ID   | 问题          | 默认                                                            |
-| ---- | ------------- | --------------------------------------------------------------- |
-| D-01 | 目标用户      | 代码团队 + 通用知识工作者并存；WT / COMPARE 优先级中等，P0 不变 |
-| D-02 | worktree 路线 | 先导入，验证需求后再自动创建                                    |
-| D-03 | Bot 形态      | 团队共享版                                                      |
-| D-04 | 任务池        | 先只读聚合，不合并 dispatch 与 handoff                          |
-| D-05 | 移动端审批    | MVP 只做允许/拒绝，后置「总是允许」                             |
+| ID   | 问题          | 默认                                                            | 状态                                                 |
+| ---- | ------------- | --------------------------------------------------------------- | ---------------------------------------------------- |
+| D-01 | 目标用户      | 代码团队 + 通用知识工作者并存；WT / COMPARE 优先级中等，P0 不变 | ✅ 按默认实施，未正式拍板                            |
+| D-02 | worktree 路线 | 先导入，验证需求后再自动创建                                    | ✅ 先导入后自动创建，两者均已落地                    |
+| D-03 | Bot 形态      | 团队共享版                                                      | ✅ 团队共享版 MVP 已落地                             |
+| D-04 | 任务池        | 先只读聚合，不合并 dispatch 与 handoff                          | ✅ 只读聚合已落地                                    |
+| D-05 | 移动端审批    | MVP 只做允许/拒绝，后置「总是允许」                             | ✅ MVP 仅允许/拒绝已落地；总是允许后置，仍需真机验收 |
 
 ---
 
 ## 8. 后续
 
-- 启动 P0：见详细计划 §5，按 REV → CHK → MOB 顺序或并行。
-- 每次交付同步更新本文件的「现状校准」与详细计划的状态表。
+- **计划内**：全部代码任务已完成并归档；仅剩 `MOB-05` 真机/模拟器验收。
+- **可选深化（参考库对齐，不在原计划任务内）**：
+  1. ✅ `oaw worktree` 语义补齐：WT-05 已支持 `copyUncommitted`（无 `baseRef` 默认复制源工作树未提交改动，显式 `baseRef` 干净检出）与 `POST /workspace/worktrees/gc`（过期/无工作丢失回收、保留分支）；
+  2. BOT：`github` / `webhook` 触发器分发运行时与前端配置；
+  3. COMPARE 隔离竞赛：记录持久化、多轮 agent 实时成本预算熔断、取消后自动清理策略；
+  4. 已知边界收口：LOCK 的 SSH/删除重命名路由/大文件、HOST 的 remote-gateway 按会话绑定、MOB 的「总是允许」。
+- 每次交付同步更新本文件的「现状校准」与执行记录。

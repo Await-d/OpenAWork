@@ -186,12 +186,18 @@ curl -s -H "Authorization: Bearer $TOKEN" http://localhost:3000/browser-live/sta
 ### 5.1 传输
 
 - **WS**：`GET /browser-live`，token 走 `?token=<jwt>` 或 `Authorization: Bearer <jwt>`；
+  可选 `?scope=<浏览器作用域>`（前端传 `__session__:<id>`）——网关按 `userId + scope` 隔离
+  live session，**每个会话各有一页独立的 Chromium**。不带 scope 时退化为用户级会话
+  （REST / 老客户端兼容）。缺了它两个会话会共用同一页：A 会话一导航就把 B 会话的画面
+  顶掉，`nav` 事件还会写进 B 的标签（「视图被别的会话操作掉 / 标签乱套」）。
 - **REST**（前缀 `/browser-live`）：
   - `GET /status` —— 能力协商（`available` / `engine` / `screencast` / `reason` / `installable` / `source` / `expectedRevision` / `executablePath`）；
   - `POST /start` `{ url? }` —— 预热会话（不长期占订阅引用计数）；
   - `POST /stop` —— 停止会话；**必须发合法 JSON body（`{}`）**，见 §7.6；
   - `POST /screenshot` `{ sessionId, fullPage? }` —— 截图并落 artifact，返回
     `{ artifactId, fileName, mimeType, sizeBytes }`。
+  - `start` / `stop` / `screenshot` 三个端点同样接受可选的 `?scope=`（口径与 WS 一致）：
+    前端按会话截图时带上当前会话的作用域，才不会落到别的会话那页浏览器上。
 
 ### 5.2 信封
 
@@ -201,7 +207,7 @@ curl -s -H "Authorization: Bearer $TOKEN" http://localhost:3000/browser-live/sta
 **下行通道**：`hello`（握手一次，含可用性）、`frame`、`console`、`network`、`nav`、
 `node`、`dom`、`a11y`、`screenshot`、`error`、`pong`。
 
-**上行通道**：`ack`（帧确认）、`input`（mouse / wheel / key）、`device`（视口 + UA）、
+**上行通道**：`ack`（帧确认）、`input`（mouse / wheel / touch / key / text）、`device`（视口 + UA）、
 `control`（`navigate` / `reload` / `screencast.start` / `screencast.stop` / `pick` /
 `node.styles` / `screenshot` / `dom.tree` / `a11y.tree` / `ping`）。
 
@@ -258,13 +264,39 @@ curl -s -H "Authorization: Bearer $TOKEN" http://localhost:3000/browser-live/sta
   **回升同样要求产帧跟得上**：`elapsedMs` 只是「网关发出 → 客户端 ack」，客户端用
   `createImageBitmap` 解码只要十几毫秒，所以**编码慢的页面也会被判成「快帧」**。若只看往返
   就回升，重 WebGL / 重动画站点（持续全屏 damage、产帧可能只有 5fps）会被一路升档，结果是
-  编码更慢、帧率更低——「越升越卡」。因此快帧分支同样先过 `isProduceRateLagging`，
-  产帧落后时直接放弃回升。
-  **大帧 + 待发积压是这条前置判定的例外**：刚 ack 的那帧 ≥ `LARGE_FRAME_PAYLOAD_CHARS`
-  （256 KiB）且待发槽里还压着新帧时，缩小位图能同时省传输与解码，即使 Chromium 产帧正常
-  也先缩帧盒（连续 3 帧即生效、冷却 500ms）。无损档（PNG）不接受 JPEG quality，这类档位
-  只缩帧盒、不重发 quality。发送缓冲积压（`pumpFrames`）走**同一套** 500ms 冷却与 25%
-  下限——聊天记录滚动时等满 10s 才允许下一次降档，卡顿早就过去了。
+  编码更慢、帧率更低——「越升越卡」。因此快帧分支同样先过产帧判定，产帧落后时直接放弃回升。
+  这里用的是**可观测**口径（`isProduceRateObservablyLagging`：无产帧样本时不阻挠），而不是
+  降档用的保守口径——静止页 / 刚恢复画质后的首帧没有有效样本，把它当成「跟不上」会让回升
+  通道永久关闭。
+
+- **降档是应急，静置必须恢复到客户端选的档位**（`scheduleRecoverTick`）。降档只是「先保住
+  画面」，而用户在画质下拉框里已经明确选了档位；不补回去就等于把一次滚动瞬态当成了永久
+  结论，现象就是「选了『清晰』，滚一下变糊，然后一直糊」。
+
+  这条通道刻意**不看 ack 往返、也不看产帧速率**（重渲染页面在那里恒不满足），并且**不能
+  靠帧计数驱动**——screencast 只在页面产生 damage 时才产帧，**静止页滚完就不再产帧**，而
+  「滚完停在原地」正是最该恢复清晰的时刻。因此用定时器：每次**实际降档**后安排一拍，
+  到点若已安静 `BROWSER_LIVE_RECOVER_IDLE_MS = 800`，就**一次补回**协商质量与协商帧盒
+  （不是逐档补：逐档要 5–8 拍、十几秒，用户感受仍然是「一直糊」）。
+
+  跮荡用退避控制：若补回去之后 `2 × RECOVER_IDLE_MS` 内又被拥塞压回来，说明那一档确实
+  撑不住，把下一拍间隔翻倍（上限 30s）；「滚动时拥塞、滚完安静」不会触发退避。
+
+  三条配套不变量：
+  1. **`noteCongestion` 必须由「真的降档」触发**（在 `adjustScreencastQuality` 内部，确认
+     要改参数之后调用）。若在拥塞信号出现时就无条件记录，冷却期内的重复信号会不断刷新
+     `lastCongestionAt`，回升定时器每一拍都判「还没安静够」——滚动这种连续拥塞下画面永远糊。
+  2. **产帧间隔样本超过 1s 直接丢弃并置空**（`BROWSER_LIVE_PRODUCE_SAMPLE_MAX_GAP_MS`）。
+     静止页相邻两帧隔几秒是常态，那量的是「没东西可拍」而不是「编码拍不出来」；计入 EMA
+     就把「没有产帧需求」永久记成「编码吃力」，降档变单行道。停流时也显式置空。
+  3. 帧驱动的回升与定时器回升**语义必须一致**（都一次补回协商值），否则「谁先触发」会决定
+     画面回到 45 还是 50。
+     **大帧 + 待发积压是这条前置判定的例外**：刚 ack 的那帧 ≥ `LARGE_FRAME_PAYLOAD_CHARS`
+     （256 KiB）且待发槽里还压着新帧时，缩小位图能同时省传输与解码，即使 Chromium 产帧正常
+     也先缩帧盒（连续 3 帧即生效、冷却 500ms）。无损档（PNG）不接受 JPEG quality，这类档位
+     只缩帧盒、不重发 quality。发送缓冲积压（`pumpFrames`）走**同一套** 500ms 冷却与 25%
+     下限——聊天记录滚动时等满 10s 才允许下一次降档，卡顿早就过去了。
+
 - **二进制帧**：客户端声明 `binary: true` 后，网关直接发 WS binary
   （`[kind][headerLen][header JSON][JPEG]`，见 shared 的 `BROWSER_LIVE_BINARY_FRAME_KIND`），
   省掉 base64 的 33% 体积与前端 `atob` + 逐字节搬运；没有 `sendBinary` 的 sink 自动回退
@@ -376,6 +408,24 @@ curl -s -H "Authorization: Bearer $TOKEN" http://localhost:3000/browser-live/sta
   手段。帧盒下限是协商值的 `BROWSER_LIVE_MIN_FRAME_SCALE = 0.5`，再小就糊到看不清；回升
   时顺序相反（先补分辨率再补质量）。
 
+- **移动端触摸输入走 `kind: 'touch'`**：触屏设备上手指滑动既不产生 `mousemove`（只有点按
+  才合成鼠标事件）也不产生 `wheel`，旧实现只有鼠标 / 滚轮监听，移动端在实时画面上滑动会
+  完全没有反应。现在 `CdpLiveEngine` 用非 passive 的 `touchstart` / `touchmove` / `touchend` /
+  `touchcancel` 监听，把触点集合映射成设备坐标（复用 `toDevicePoint`；`touchmove` 传
+  `clamp: true`，手指滑出画面边缘时夹在边缘继续滑动）后经 `pointerInput` 上行：
+  `touchStart` / `touchEnd` / `touchCancel` 立即发送，`touchMove` 同帧合并为最新一组触点；
+  `touchEnd` 只携带**剩余**触点（单指抬起即空数组），与 CDP `Input.dispatchTouchEvent` 的
+  差集语义一致。网关侧白名单重建并校验（触点 ≤ 5、`id` 为 0–1024 的整数、`force` ∈ [0,1]），
+  经输入派发器串行（`touchMove` 只合并队尾）后由 `BrowserLiveSession.dispatchInput` 映射到
+  `Input.dispatchTouchEvent`。限速口径：`touchMove` 与滚轮同类**不**取消产帧限速（触摸滑动
+  就是滚动，取消只会与页面渲染抢 CPU），`touchStart` / `touchEnd` / `touchCancel` 取消（点按
+  要有即时反馈）。拾取模式下触摸点按（位移 ≤ 10px）触发 `pick`，滑动不触发；点按还会聚焦
+  透明输入框以弹出移动端软键盘。预览表面加 `touch-action: none`，防止本地滚动 / 双指缩放
+  抢走手势。触摸监听只在挂载时绑定一次（拾取模式 / 拾取回调 / 缩放都从 ref 读最新值），
+  宿主重渲染（流式消息、统计更新）不会重挂监听而丢掉进行中的触点；卸载时若手势仍未结束
+  会补发 `touchCancel`。落在自绘滚动条上的触摸不转发给远端（滚动条自己用 Pointer Events
+  拖拽）。
+
 - **拖动期间指针输入不走按帧合并**：合并要等下一个动画帧（0–16ms），而拖拽对这段延迟极
   其敏感。`pointerInput.moveImmediate()` 当帧直接上行（仍过 `POINTER_MOVE_MIN_DISTANCE_PX`
   阈值，亚像素抖动不产帧）；悬停移动仍走合并压噪声。拖动状态由 `mousedown`/`mouseup`
@@ -395,12 +445,13 @@ curl -s -H "Authorization: Bearer $TOKEN" http://localhost:3000/browser-live/sta
 
   1. **同一时刻最多一条派发在飞**，队列深度由生产速率决定，不再由「页面有多慢」决定；
   2. **只合并队尾同类消息**：`mouseMoved` 只留最新坐标（中间位置对远端无价值，Chrome 自己
-     的 pointer 事件合并就是这个语义），`wheel` **累加**增量（每一分增量都对应真实位移，
-     丢掉就是「滚了 100px、页面只走 20px」）；
-  3. `mousePressed` / `mouseReleased` / `key` / `text` 一律按原序追加——它们带状态语义
-     （按下建立选择锚点、按键顺序决定快捷键、文本是一条完整插入）。「只合并队尾」就是为
-     了保序：`[move(buttons=0), mousePressed]` 之后到来的 `move(buttons=1)` 是追加而不是
-     替换，不会把「按下之后」的移动排到「按下之前」。
+     的 pointer 事件合并就是这个语义），`touchMove` 同样只留最新一组触点，`wheel` **累加**
+     增量（每一分增量都对应真实位移，丢掉就是「滚了 100px、页面只走 20px」）；
+  3. `mousePressed` / `mouseReleased` / `touchStart` / `touchEnd` / `touchCancel` / `key` /
+     `text` 一律按原序追加——它们带状态语义（按下建立选择锚点、触点增减决定手势起止、按键
+     顺序决定快捷键、文本是一条完整插入）。「只合并队尾」就是为了保序：
+     `[move(buttons=0), mousePressed]` 之后到来的 `move(buttons=1)` 是追加而不是替换，不会
+     把「按下之后」的移动排到「按下之前」。
 
   派发失败只记一条 warn，不冒泡成连接错误——输入没有响应通道，一条失败不该把整条实时画面
   弄断。输入派发器与帧链路完全解耦：不参与 `ack` / 配额 / 降档任何一环。
@@ -512,8 +563,10 @@ FPS 对照必须使用持续产生 damage 的动画页；`about:blank` 或纯静
   大面板 / 桌面预设下放大观赏仍会偏糊、高帧率动画也不会完全跟随；要原始分辨率请用截图
   （不受限帧影响）。
 - **写盘后的自动刷新不是实时的**：最短 8s 一次（§5.6），Agent 连续写盘期间预览不会逐轮跟随。
-- **一个用户最多一条 live session**，引用计数归零后保温 `BROWSER_LIVE_IDLE_TTL_MS`
-  （默认 120s）再关闭浏览器。
+- **live session 按 `userId + 浏览器作用域` 隔离**：每个会话（`__session__:<id>`）各有一条
+  live session、各有一页 Chromium；同一作用域内复用同一份。不带 scope（REST / 老客户端）
+  走用户级会话。引用计数归零后保温 `BROWSER_LIVE_IDLE_TTL_MS`（默认 120s）再关闭浏览器
+  ——切会话再切回来，页面状态在这段时间内仍在。
 - WS 的 `control.screenshot` 回传**内联 base64**（不落 artifact）；需要 artifact 的截图走
   REST `POST /browser-live/screenshot`。
 - **console 正文由 CDP `args` 本地序列化，对象不展开深层结构**：为了不逐条发
@@ -544,6 +597,14 @@ FPS 对照必须使用持续产生 damage 的动画页；`about:blank` 或纯静
 
 - **预设**决定模拟视口（`device` 上行），是服务端行为；
 - **缩放**是纯前端 CSS `transform: scale()`，**不会改变帧内容**，画面看起来「没变」是预期。
+
+**预设选择本身是持久化的**：`browserDevicePresetId` 存在 UI store，随工作台现场快照
+（`/settings/workspace-state` 的 `uiState`）跨设备同步 —— 刷新 / 换设备 / 清缓存后仍是同一个
+预设。它是**用户意图**（「我要在手机视口下调布局」），不是某一端的现场，因此**不**进
+`UI_STATE_KEYS_OUTSIDE_WORKSPACE_SNAPSHOT` 剥离名单。存的是预设 **id** 而不是尺寸：读的
+时候一律过 `resolveDevicePreset` 收敛，已下线的 id 回落默认档（`responsive`）。不再另存一份
+`localStorage`（早先的 `openawork:builtin-browser:device-preset:v1` 已移除）——那种写法只
+在本机有效，换设备 / 清缓存就丢。
 
 预设本身有三段延迟/收敛逻辑（都在 `cdp-live-engine.tsx` 与 `live-session.ts` 内）：
 
@@ -579,10 +640,10 @@ FPS 对照必须使用持续产生 damage 的动画页；`about:blank` 或纯静
 
 **症状**：关掉应用再打开，内置浏览器的所有标签与网址都消失，只剩一个空白新标签。
 
-**原因**：标签按 workspace 存在 `localStorage`，key 为
-`openawork:builtin-browser:tabs:v1:<workspacePath>`。冷启动时 `workspacePath`
-（`uiWorkspaceScope`）往往**先以 `null` 出现**，等会话 / 工作目录解析完才变成真实路径。
-旧实现在 `null` 阶段就按 `__default__` 桶读写，于是：
+**原因**：标签按浏览作用域存在 `localStorage`，key 为
+`openawork:builtin-browser:tabs:v1:<browserScopeKey>`。冷启动时作用域
+（`workspacePath` / `browserScopeKey`）往往**先以 `null` 出现**，等会话 / 工作目录解析完
+才变成真实值。旧实现在 `null` 阶段就按 `__default__` 桶读写，于是：
 
 1. 读 `__default__` 读不到真实历史 → 界面回落成「一个空白新标签」；
 2. 真实路径到位后，持久化 effect 把这个占位标签**写进了真实 workspace 的 key**，
@@ -598,6 +659,15 @@ FPS 对照必须使用持续产生 damage 的动画页；`about:blank` 或纯静
 
 同时修掉了 `persistState` 漏写 `faviconUrl` 的问题（类型里声明了但实际没写，
 导致重启后所有标签图标消失）。
+
+**按会话隔离（v31 起）**：浏览器预览 URL（`browserPreviewUrlBySession`）、标签历史
+`localStorage` key 与一次性打开请求（`requestBrowserOpen`）都按**会话作用域**
+（`resolveBrowserPreviewScopeKey(sessionId)` → `__session__:<id>`，草稿页 `__default__`）
+分桶：同一 workspace 下的不同会话各自持有独立预览地址与标签历史，不再互相覆盖或
+恢复出别的会话打开过的页面。旧版本的 workspace 级 URL 桶在持久化迁移时丢弃（其中
+原本就按 `__session__:<id>` / `__default__` 归桶的条目会搬进新桶）、workspace 级标签桶
+不再被会话读取（`BuiltInBrowser` 显式收到 `browserScopeKey` 时跳过全局 `__default__`
+迁移）。`workspacePath` 仍用于预览自动刷新的文件索引轮询。
 
 **服务端持久化（跨设备 / 跨重装）**：标签另有一份存在服务端 `user_settings`
 （key `user_browser_tabs_v1`，`services/agent-gateway/src/user/user-browser-tabs.ts`），

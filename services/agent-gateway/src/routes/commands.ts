@@ -132,16 +132,22 @@ export async function commandsRoutes(app: FastifyInstance): Promise<void> {
         throw ApiError.badRequest('不支持的命令。');
       }
 
-      const storedMessages = listSessionMessagesV2({
-        sessionId,
-        userId: user.sub,
-      });
-      const messages =
-        storedMessages.length > 0
-          ? storedMessages
-          : body.messages
-            ? normalizeMessageSnapshots(body.messages)
-            : storedMessages;
+      const fallbackMessages = () => normalizeMessageSnapshots(body.messages ?? []);
+      if (command.action.kind === 'compact_session') {
+        // 手动压缩自行取租约后读快照，不能先读历史再等任务图 I/O。
+        const result = await executeCompactCommand({
+          commandId: command.id,
+          executionId: body.executionId,
+          fallbackMessages,
+          sessionId,
+          userId: user.sub,
+        });
+        step.succeed(undefined, { commandId: command.id });
+        return reply.send({ result });
+      }
+
+      const storedMessages = listSessionMessagesV2({ sessionId, userId: user.sub });
+      const messages = storedMessages.length > 0 ? storedMessages : fallbackMessages();
       const graph = await taskManager.loadOrCreate(
         resolveTaskGraphProjectRoot(sessionId),
         sessionId,
@@ -161,9 +167,6 @@ export async function commandsRoutes(app: FastifyInstance): Promise<void> {
 
       let result: CommandExecutionResult;
       switch (command.action.kind) {
-        case 'compact_session':
-          result = await executeCompactCommand(cmdParams);
-          break;
         case 'init_deep':
           result = await executeInitDeepCommand(cmdParams);
           break;

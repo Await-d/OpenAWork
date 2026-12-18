@@ -616,7 +616,7 @@ describe.skipIf(!chromiumAvailable)('BrowserLiveSession chromium 集成测试', 
       expect(await page.evaluate(() => navigator.userAgent)).toBe(original);
     }, 30_000);
 
-    it('dispatchInput 支持鼠标、滚轮与键盘事件', async () => {
+    it('dispatchInput 支持鼠标、滚轮、触摸与键盘事件', async () => {
       await expect(
         session.dispatchInput({
           kind: 'mouse',
@@ -642,6 +642,35 @@ describe.skipIf(!chromiumAvailable)('BrowserLiveSession chromium 集成测试', 
       ).resolves.toBeUndefined();
       await expect(
         session.dispatchInput({
+          kind: 'touch',
+          type: 'touchStart',
+          points: [{ id: 1, x: 20, y: 20 }],
+        }),
+      ).resolves.toBeUndefined();
+      await expect(
+        session.dispatchInput({
+          kind: 'touch',
+          type: 'touchMove',
+          points: [{ id: 1, x: 20, y: 60 }],
+        }),
+      ).resolves.toBeUndefined();
+      await expect(
+        session.dispatchInput({ kind: 'touch', type: 'touchEnd', points: [] }),
+      ).resolves.toBeUndefined();
+      // touchCancel 只能取消仍在进行的手势：CDP 在无活动触点时会报
+      // 「Must send a TouchStart first to start a new touch」。
+      await expect(
+        session.dispatchInput({
+          kind: 'touch',
+          type: 'touchStart',
+          points: [{ id: 2, x: 20, y: 20 }],
+        }),
+      ).resolves.toBeUndefined();
+      await expect(
+        session.dispatchInput({ kind: 'touch', type: 'touchCancel', points: [] }),
+      ).resolves.toBeUndefined();
+      await expect(
+        session.dispatchInput({
           kind: 'key',
           type: 'keyDown',
           key: 'a',
@@ -658,6 +687,106 @@ describe.skipIf(!chromiumAvailable)('BrowserLiveSession chromium 集成测试', 
           windowsVirtualKeyCode: 65,
         }),
       ).resolves.toBeUndefined();
+    }, 20_000);
+
+    /**
+     * 触摸滑动的端到端契约：touch 序列必须在远端页面真的变成滚动。
+     *
+     * 只断言 `dispatchInput` resolve 不够——CDP 接受 touch 事件不代表页面会滚。
+     * 这里发一段从下往上的滑动手势，验证页面收到了 touch 事件且 `window.scrollY` 前进。
+     */
+    it('触摸滑动在远端页面触发 touch 事件并驱动主文档滚动', async () => {
+      await session.goto(
+        dataUrl(
+          '<html><head><meta name="viewport" content="width=device-width,initial-scale=1"></head>' +
+            '<body style="margin:0"><div style="height:2400px;background:linear-gradient(#fff,#888)">tall</div>' +
+            '<script>window.__touchEvents=[];' +
+            "['touchstart','touchmove','touchend'].forEach((name) => {" +
+            'document.addEventListener(name, () => window.__touchEvents.push(name));' +
+            '});</script></body></html>',
+        ),
+      );
+      const page = session.getCurrentPage();
+      const before = await session.scrollMetrics();
+      expect(before.maxScrollY).toBeGreaterThan(0);
+
+      const startY = Math.min(before.viewportHeight - 40, 400);
+      await session.dispatchInput({
+        kind: 'touch',
+        type: 'touchStart',
+        points: [{ id: 1, x: 100, y: startY }],
+      });
+      for (let step = 1; step <= 6; step += 1) {
+        await session.dispatchInput({
+          kind: 'touch',
+          type: 'touchMove',
+          points: [{ id: 1, x: 100, y: startY - step * 40 }],
+        });
+      }
+      await session.dispatchInput({ kind: 'touch', type: 'touchEnd', points: [] });
+
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      const events = await page.evaluate(
+        () => (window as unknown as { __touchEvents?: string[] }).__touchEvents ?? [],
+      );
+      expect(events).toContain('touchstart');
+      expect(events).toContain('touchend');
+      const after = await session.scrollMetrics();
+      expect(after.scrollY).toBeGreaterThan(0);
+    }, 20_000);
+
+    /**
+     * 多指手势的差集语义：`touchEnd` 只携带**剩余**触点时，Chromium 应当只抬起
+     * 消失的那一指。若把「已抬起」的触点当成载荷，第二根手指会被一起结束，双指缩放
+     * 直接断掉。
+     */
+    it('多指触摸按剩余触点差集逐指结束', async () => {
+      await session.goto(
+        dataUrl(
+          '<html><body style="margin:0"><div style="height:2000px">tall</div>' +
+            '<script>window.__touchLog=[];' +
+            "['touchstart','touchmove','touchend'].forEach((name) => {" +
+            'document.addEventListener(name, (event) => window.__touchLog.push({' +
+            'name, touches: event.touches.length, changed: event.changedTouches.length }));' +
+            '});</script></body></html>',
+        ),
+      );
+      const page = session.getCurrentPage();
+
+      await session.dispatchInput({
+        kind: 'touch',
+        type: 'touchStart',
+        points: [{ id: 1, x: 100, y: 100 }],
+      });
+      await session.dispatchInput({
+        kind: 'touch',
+        type: 'touchStart',
+        points: [
+          { id: 1, x: 100, y: 100 },
+          { id: 2, x: 200, y: 100 },
+        ],
+      });
+      await session.dispatchInput({
+        kind: 'touch',
+        type: 'touchEnd',
+        points: [{ id: 1, x: 100, y: 100 }],
+      });
+      await session.dispatchInput({ kind: 'touch', type: 'touchEnd', points: [] });
+
+      const log = await page.evaluate(
+        () =>
+          (
+            window as unknown as {
+              __touchLog?: Array<{ name: string; touches: number; changed: number }>;
+            }
+          ).__touchLog ?? [],
+      );
+      expect(log).toEqual([
+        { name: 'touchstart', touches: 1, changed: 1 },
+        { name: 'touchstart', touches: 2, changed: 1 },
+        { name: 'touchend', touches: 1, changed: 1 },
+        { name: 'touchend', touches: 0, changed: 1 },
+      ]);
     }, 20_000);
 
     /**

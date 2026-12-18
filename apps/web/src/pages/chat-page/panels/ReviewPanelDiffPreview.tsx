@@ -4,6 +4,7 @@ import {
   SPLIT_MIN_CONTAINER_WIDTH,
   UnifiedCodeDiff,
   type DiffChangeBlock,
+  type UnifiedCodeDiffLineComments,
 } from '@openAwork/shared-ui';
 import type { ReviewPanelFileGroup } from './review-panel-file-groups.js';
 import type { DiffViewMode } from './review-panel-model.js';
@@ -18,6 +19,7 @@ export function ReviewPanelDiffPreview({
   canReject = true,
   diffViewMode,
   fileGroups,
+  lineComments,
   onAccept,
   onChangeViewMode,
   onReject,
@@ -42,6 +44,8 @@ export function ReviewPanelDiffPreview({
    * 其它宿主（工具卡内嵌 diff）不需要切文件。
    */
   readonly fileGroups?: readonly ReviewPanelFileGroup[];
+  /** 行级评论入口（仅 unified 布局生效）。 */
+  readonly lineComments?: UnifiedCodeDiffLineComments;
   /** 与左侧列表共用同一个选中态；两侧写的是同一份 `selectedFilePath`。 */
   readonly onSelectFile?: (file: string) => void;
   /** 「保留」= 接受该文件的全部变更。与 `onReject` / `onChangeViewMode` 同时传入才渲染浮条。 */
@@ -211,6 +215,7 @@ export function ReviewPanelDiffPreview({
         chrome="minimal"
         filePath={merged.file}
         hideHeader={fileSwitcher !== null}
+        lineComments={lineComments}
         maxHeight="fill"
         renderChangeBlockAction={renderBlockAction}
         revealFirstChange

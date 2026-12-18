@@ -61,10 +61,10 @@
 
 ```
 contextWindow           = min(用户挡位 ?? 模型预设 ?? 128_000, 运行时探底值)
-outputReserve           = min(modelMaxOutputTokens, 20_000)         ← 必须留给回复的空间
+outputReserve           = min(modelMaxOutputTokens, 8_000)          ← 必须留给回复的空间
 effectiveContextWindow  = contextWindow − outputReserve             ← 可用请求预算（窗口上限）
-buffer                  = max(用户配置 buffer ?? max(15%, 16K), outputReserve)
-referenceThreshold      = contextWindow − buffer                    ← 默认触发点（≈85%）
+buffer                  = max(用户配置 buffer ?? max(8%, 8K), outputReserve)
+referenceThreshold      = contextWindow − buffer                    ← 默认触发点（≈92%）
 autoCompactThreshold    = min(referenceThreshold, percentageThreshold, ratioThreshold)
 ```
 
@@ -77,15 +77,15 @@ autoCompactThreshold    = min(referenceThreshold, percentageThreshold, ratioThre
 | `ratioThreshold`      | 模型级 `autoCompactThresholdRatio`         | 0 < x < 1              | 只能提前                       |
 | `referenceThreshold`  | 公式默认                                   | —                      | 基准                           |
 
-`buffer` 是唯一能把触发点**推后**的项：`percentage` / `ratio` 与默认值取 `min`，设得再大也压不过默认的 85%。
+`buffer` 是唯一能把触发点**推后**的项：`percentage` / `ratio` 与默认值取 `min`，设得再大也压不过默认的 92%。
 
 窗口来源优先级：**会话级挡位 > 模型级挡位 > 模型预设 > 128K 兜底**，再与运行时探底值 `Math.min`。
 
-> **触发点与窗口上限是两个概念，不可混用。** `effectiveContextWindow` 是「窗口减去必须留给回复的空间」，是请求预算的上限；触发点由**预留余量 `buffer`** 决定，默认 `max(15%, 16K)`（对齐 opencode 的 `calculateCeiling`），200K 窗口落在 **170K（85%）**。
+> **触发点与窗口上限是两个概念，不可混用。** `effectiveContextWindow` 是「窗口减去必须留给回复的空间」，是请求预算的上限；触发点由**预留余量 `buffer`** 决定，默认 `max(8%, 8K)`，200K 窗口落在 **184K（92%）**。
 >
 > 此前把 `effectiveContextWindow` 直接当触发点，等于把「输出预留」误当成「提前压缩的余量」——`maxOutputTokens` 越小时触发越晚（200K / 8K 输出时落在 96%），现场表现就是「快爆满才压缩」。
 >
-> 余量不得小于输出预留，否则「提前压缩」会把回复空间吃掉。
+> 余量不得小于输出预留，否则「提前压缩」会把回复空间吃掉。**这也意味着 92% 必须与 `MAX_SUMMARY_OUTPUT_TOKENS = 8K` 同时成立**：沿用旧的 20K 输出预留会在 200K 窗口上把支点压回 90%（`max(16K, 20K) = 20K`）。
 
 计数口径（`normalizeCompactionUsage`）：
 
@@ -128,7 +128,7 @@ totalTokens  = inputTokens + outputTokens
 
 | 机制                 | 阈值                                                                                                       |
 | -------------------- | ---------------------------------------------------------------------------------------------------------- |
-| 自动压缩预留余量     | `max(窗口 × 15%, 16K)`，且不小于输出预留（`COMPACTION_BUFFER_SHARE` / `COMPACTION_BUFFER_MIN_TOKENS`）     |
+| 自动压缩预留余量     | `max(窗口 × 8%, 8K)`，且不小于输出预留（`COMPACTION_BUFFER_SHARE` / `COMPACTION_BUFFER_MIN_TOKENS`）       |
 | Microcompact 剪枝    | 保护最近 **40K** 工具 token；可回收量 **> 20K** 才真剪；count 模式 20 / 保留 8；time 模式 60 分钟 / 保留 5 |
 | Session Memory 提取  | 首次 **30K** tokens；后续 **≥15K tokens 且 ≥5 次工具调用**（AND）；单次 delta 预算 **20K**；输出上限 4_096 |
 | Session Memory 压缩  | 保留下限 10K、至少 5 条含文本消息、上限 40K                                                                |
@@ -146,7 +146,7 @@ totalTokens  = inputTokens + outputTokens
 
 `buffer` 是**自动压缩前预留的余量**：百分比字符串（`"20%"`，上限 99）或**正整数** token 数。`"100%"` 与 `0` 都被显式拒绝——前者等于「永不触发」（应改用 `auto: false`），后者会被 resolver 当「未配置」回落默认值，静默改配置比报错更难排查。`reserved` 已废弃，仅在 `buffer` 缺省且为正数时回退读取（历史行兼容）。
 
-**`buffer` 与 `autoCompactThresholdRatio` 的分工**：`ratio` 只能把触发点**提前**（它与默认值取 `min`，设 0.9 在 200K 窗口下仍被默认的 170K 压住），想**推后**必须用 `buffer`（可大可小）。两者都不设时按默认 15% / 16K。
+**`buffer` 与 `autoCompactThresholdRatio` 的分工**：`ratio` 只能把触发点**提前**（它与默认值取 `min`，设 0.9 在 200K 窗口下仍被默认的 184K 压住），想**推后**必须用 `buffer`（可大可小）。两者都不设时按默认 8% / 8K。
 
 `prune` 生效时保留最近 **2** 个工具结果（`pruneMessagesForCompaction` 的 `keepRecentToolResults` 默认值）。
 
@@ -593,7 +593,7 @@ const contextTokenCache = new WeakMap<object, number>();
 | `null`      | 明确关闭            | `自动压缩已关闭`                                 |
 | `undefined` | 还没拿到 usage 事件 | **什么都不显示**（不把「未知」说成「关闭」）     |
 
-`thresholdPercent = thresholdTokens / maxTokens`，分母是**窗口**；而网关的 `autoCompactThreshold` 相对 `effectiveContextWindow`（窗口 − 20K）。同一阈值 UI 显示 80%，网关侧实际约 `0.8 × (窗口−20K) / 窗口 ≈ 78.4%`。两者不冲突，但对照日志时别当成同一个分母。
+`thresholdPercent = thresholdTokens / maxTokens`，分母是**窗口**；而网关的 `autoCompactThreshold` 相对 `effectiveContextWindow`（窗口 − 8K）。同一阈值 UI 显示 80%，网关侧实际约 `0.8 × (窗口−8K) / 窗口 ≈ 79.2%`。两者不冲突，但对照日志时别当成同一个分母。
 
 ### 9.7 实测锚点与 held 摘要预生成
 
@@ -601,8 +601,14 @@ const contextTokenCache = new WeakMap<object, number>();
 - 轮前 estimated request tokens 可使用同 provider/model/variant/agent、同 system/tools 请求形状、同历史前缀的 `provider + final` usage 锚点；只估算锚点之后新增的消息。轮末 provider 有正向 input usage 时仍优先用 provider 数值；缺失时锚点增量仅作为 `estimated`，不得伪装成实测或重复加 cache tokens。
 - CJK 字符按约 1 token、其余字符沿用约 4 字符/token 的保守权重；媒体 payload 先按既有估算策略剥离/折算。
 - 自动压缩在 lead window 内可以异步调用 `prepareSessionCompaction`，它只构造摘要与 `PreparedSessionCompaction`，不写 `message_v2`、marker、metadata 或 reservation。Held 结果留在进程内有界 `HeldSummaryCache`，按 session single-flight，带 TTL、失败冷却与 generation fencing。
-- 正式 proactive / overflow 摘要入口会重新计算 history/tail/model/config/metadata-boundary 签名，只将匹配的 held result 交给 `executeSessionCompaction`；正式路径仍独占 reservation、边界复核与持久化提交。手动 `/compact` 与渠道压缩不消费 held cache。
-- 预生成在 pending permission/question 时保守跳过；历史、模型或配置变化会因签名不同而 miss。当前后台准备不持有主 stream lease，也不阻塞当前轮。
+- 预生成覆盖当前待压区间，不再按消息数二次切分；缓存只保留摘要、覆盖长度与签名，不持有原文或媒体。`executeSessionCompaction` 按当前快照重算边界和持久化状态，核对用户、会话、已覆盖内容、切点、路由、策略和上次压缩锚点。完全匹配直接复用；前缀不变且待压区间增长时仅合并增量；前缀被改写或覆盖范围超出当前边界时重新生成。动态保留预算只有改变实际覆盖范围时才影响复用。
+- pending permission/question 期间不预生成、不接管；正式路径独占 reservation、边界复核与持久化提交。回放只过滤保留区间中已被替代的旧摘要，显式作为保留起点的摘要仍保留。
+- 手动压缩先取得租约，再读历史；任务图更新使用短互斥区间，不跨模型请求保存旧图。手动、渠道、自动及溢出恢复共用进程内按用户和会话隔离的写入保护。子任务仍可结算并广播，任务卡镜像、父工具结果、合成通知按身份延迟到最外层释放后同步补投。同批只唤醒一次，普通运行中的父会话不额外唤醒。自动压缩前已组装的请求在压缩成功或补投改变模型输入时重建一次，单独的展示卡不触发重载。
+- `routes/conversation-request.ts` 统一构建主请求与压缩回放。按当前活跃历史的持久化消息 ID 选区间，再转换成原生消息；一个摘要标记可能产生两条消息，不能按原生条数反推切点。回放沿用主请求的合成上下文、思考语言提示、内联图片淘汰数、工具引用与通知预算决策。
+- `session_compaction_prefixes` 每个会话仅保留最近一次成功请求的配置、投影和连续指纹（上限 2 MiB，随会话删除）。不另存历史消息正文、内联媒体或路由密钥。优先复用同用户、同会话、同路由和相同历史起点的 system、tools 和 thinking；无可用连续前缀时才尝试当前预检配置。快照可跨 SQLite 重连使用，与进程内的 held 摘要分开管理。
+- 只有正式自动预检可以把已发送的保留区作为参考：待压区间从首条开始，最新用户未变化，原始请求的每条消息均能逐条重现，且追加指令、预留输出和余量后仍能放入窗口。摘要指令在末尾限定范围，保留区仍原样回放。未发送的新轮次、无法重建的动态尾部、预生成、手动压缩及溢出恢复不扩展区间。完整请求超窗先移除参考区，不能为了参考区缩短待压区间。
+- 连续指纹只说明本地请求一致，不证明供应商实际命中。按会话查看「压缩 LLM 用量汇总」：`modes` 按发送顺序列出完整历史（`full`）、待压前缀（`prefix`）、切批首段（`split`）及专用请求等；`cacheReadRatio` 是实报读取量除以总输入量。`retryUsage` 是总量中同一批次重试的子集，不能重复相加。任一请求缺报时对应汇总值为 `null`，不等同于零；缺少必要用量或单价时不推算 `costUsd`。
+- 原生整段超窗时，首批保留可容纳的最长完整消息组，摘要指令追加在尾部；后续只处理剩余消息并合并首批摘要。原生前缀与分批请求共用瞬时错误退避。前缀请求诱发工具调用或无效摘要时转为专用摘要请求；分批溢出先转无图片的文本转录，仍超长且能减少至少四分之一时才再缩减一次。缩减保留超长字段首尾与上一份摘要，不改数据库原文。
 
 ---
 

@@ -157,7 +157,9 @@ export type MetaLineScope = 'latest' | 'all';
  * - `never-collapse`：完全不折叠
  * - `collapse-after-answer`：回答完成后折叠（默认）
  * - `collapse-always`：过程折叠（始终收成一行摘要）
- * - `minimal`：简洁（不渲染过程，只保留运行中 / 待审批 / 失败等必须可见项）
+ * - `minimal`：简洁（过程按「连续同类」折成一行摘要、可展开，过渡语与最终回答
+ *   各自成行；运行中 / 待审批等必须可见项照常展开，**失败的工具不算必须可见**——
+ *   失败轮次照常合并、照常可折叠，折叠头标红「N 失败」）
  */
 export type ExecutionTraceDisplayMode =
   'never-collapse' | 'collapse-after-answer' | 'collapse-always' | 'minimal';
@@ -294,6 +296,17 @@ export interface DisplayPreferencesStore {
   setExecutionTraceMode: (v: ExecutionTraceDisplayMode) => void;
 
   /**
+   * 执行过程折叠头是否使用紧凑统计行（「+ N 命令 · M 编辑 · K 思考」）。
+   *
+   * 只换**折叠头的文案形态**，不改变折叠行为本身——展开 / 收起判定、
+   * 必须可见项白名单都仍由 `executionTraceMode` 决定。默认关：文字摘要
+   * （「运行了 5 次命令 · 读取了 3 个文件」）信息量更大，紧凑计数是
+   * 愿意牺牲细节换扫读速度的用户的显式选择。
+   */
+  executionTraceCompactStats: boolean;
+  setExecutionTraceCompactStats: (v: boolean) => void;
+
+  /**
    * 是否在聊天页顶部固定显示「当前提问」（吸顶条）。
    *
    * 只控制**显隐**：判据、测量与跳转链路一直存在，关掉后不返回任何坐标。
@@ -405,6 +418,7 @@ export type DisplayPreferenceValues = Omit<
   | 'setShowMetaLine'
   | 'setMetaLineScope'
   | 'setExecutionTraceMode'
+  | 'setExecutionTraceCompactStats'
   | 'setShowPinnedQuestion'
   | 'setMessageLayout'
   | 'setChatColumnWidth'
@@ -430,7 +444,7 @@ const DISPLAY_PREFERENCES_STORAGE_KEY = 'openAwork-display-preferences';
  * 持久化结构版本号（persist 声明与手工备份写入必须共用同一常量，
  * 两处漂移会让 migrate 在每次刷新时误判旧数据）。
  */
-const DISPLAY_PREFERENCES_STORAGE_VERSION = 11;
+const DISPLAY_PREFERENCES_STORAGE_VERSION = 12;
 
 /**
  * 工具类别折叠默认值。
@@ -478,6 +492,8 @@ const DEFAULTS: DisplayPreferenceValues = {
   // 默认「回答完成后折叠」：回合进行中能实时看到模型在做什么，回合结束后
   // 整段过程收成一行摘要，长会话不会被工具卡片刷屏。
   executionTraceMode: 'collapse-after-answer',
+  // 紧凑统计行默认关：文字摘要是对既有用户的观感不变量，新形态必须显式选择。
+  executionTraceCompactStats: false,
   // 吸顶条默认开启：它是「读长回复时我在答哪一问」的唯一提示，关掉需要用户明确选择。
   showPinnedQuestion: true,
   messageLayout: 'unified',
@@ -522,6 +538,7 @@ export function pickDisplayPreferenceValues(
     showMetaLine: state.showMetaLine,
     metaLineScope: state.metaLineScope,
     executionTraceMode: state.executionTraceMode,
+    executionTraceCompactStats: state.executionTraceCompactStats,
     showPinnedQuestion: state.showPinnedQuestion,
     messageLayout: state.messageLayout,
     chatColumnWidth: state.chatColumnWidth,
@@ -564,6 +581,7 @@ export const BOOLEAN_DISPLAY_PREFERENCE_KEYS = [
   'reasoningExpandedByDefault',
   'toolCallsExpandedByDefault',
   'showPinnedQuestion',
+  'executionTraceCompactStats',
   'showComposerStatsBar',
   'showVoiceInputButton',
   'showCommandPaletteButton',
@@ -621,6 +639,10 @@ export const useDisplayPreferencesStore = create<DisplayPreferencesStore>()(
       },
       setExecutionTraceMode: (v) => {
         set({ executionTraceMode: v });
+        void persistToLocalStorage();
+      },
+      setExecutionTraceCompactStats: (v) => {
+        set({ executionTraceCompactStats: v });
         void persistToLocalStorage();
       },
       setShowPinnedQuestion: (v) => {
@@ -766,6 +788,17 @@ export const useDisplayPreferencesStore = create<DisplayPreferencesStore>()(
               mode: 'auto',
               px: DEFAULT_CHAT_COLUMN_WIDTH.px,
             },
+          };
+        }
+        if (version < 12) {
+          // v12：新增「紧凑统计行」（`executionTraceCompactStats`，默认 false）。
+          //
+          // 与 v11 同理：不搬数据——zustand persist 的浅合并会让旧 blob 里缺失的
+          // 该键由 `DEFAULTS` 的 false 兔底。保留显式分支只是让「哪一版加了哪个
+          // 字段」在 migrate 里可读。守卫钉死 `< 12`，`??` 不能省。
+          next = {
+            ...next,
+            executionTraceCompactStats: next.executionTraceCompactStats ?? false,
           };
         }
         return next;

@@ -35,6 +35,13 @@ import {
 import { listChannelConversations } from './channel-conversations.js';
 import { createPartialTextQueue } from './partial-text-queue.js';
 import { resolveSendableChannel } from './channel-access.js';
+import {
+  authorizeBotAsk,
+  bindBotToSession,
+  findBotForChannelInbound,
+  logBotAudit,
+  type BotRecord,
+} from '../bot/bot-store.js';
 import { registerChannelInboundRoutes } from './channel-inbound-route.js';
 import { CHANNEL_DESCRIPTORS } from './descriptors.js';
 import { createDingTalkService } from './dingtalk.js';
@@ -148,6 +155,32 @@ const autoReply = new AutoReplyPipeline({
       senderName,
     });
 
+    // Bot 路由（BOT-02）：命中的渠道触发器按 who-can-ask 规则鉴权；拒绝也写审计，
+    // 未命中任何 Bot 时保持既有渠道会话行为完全不变。
+    const botMatch = findBotForChannelInbound({
+      ownerUserId: channelOwnerUserId,
+      channelId: pluginId,
+      chatId,
+      message,
+    });
+    let routedBot: BotRecord | null = null;
+    if (botMatch) {
+      const auth = authorizeBotAsk({ bot: botMatch.bot, actor: memberAcl.actor });
+      if (!auth.allowed) {
+        logBotAudit({
+          action: 'bot_denied',
+          botId: botMatch.bot.id,
+          ownerUserId: channelOwnerUserId,
+          summary: `拒绝 ${senderName} 触发 Bot ${botMatch.bot.name}`,
+          detail: `channel=${pluginId} chat=${chatId} platformUserId=${senderId} reason=${auth.reason}`,
+          actorUserId: memberAcl.actor.userId ?? null,
+          actorEmail: senderId,
+        });
+        throw new Error(`Bot「${botMatch.bot.name}」未授权当前用户触发（${auth.reason}）。`);
+      }
+      routedBot = botMatch.bot;
+    }
+
     let sessionId: string;
     try {
       sessionId = upsertChannelSession({
@@ -158,6 +191,23 @@ const autoReply = new AutoReplyPipeline({
         sessionKey: buildChannelSessionKey(pluginId, chatId),
         userId: channel.ownerUserId,
       });
+      if (routedBot) {
+        bindBotToSession({
+          bot: routedBot,
+          sessionId,
+          userId: channelOwnerUserId,
+        });
+        logBotAudit({
+          action: 'bot_ask',
+          botId: routedBot.id,
+          ownerUserId: channelOwnerUserId,
+          sessionId,
+          summary: `${senderName} 触发 Bot ${routedBot.name}`,
+          detail: `channel=${pluginId} chat=${chatId} platformUserId=${senderId}`,
+          actorUserId: memberAcl.actor.userId ?? null,
+          actorEmail: senderId,
+        });
+      }
     } catch (error) {
       recordChannelHealthIssue({
         channelId: pluginId,
@@ -224,6 +274,8 @@ const autoReply = new AutoReplyPipeline({
             requestData: {
               clientRequestId,
               displayMessage: message,
+              ...(routedBot?.agentId ? { agentId: routedBot.agentId } : {}),
+              ...(routedBot?.providerId ? { providerId: routedBot.providerId } : {}),
               ...(inputParts && inputParts.length > 0 ? { inputParts } : {}),
               message,
             },

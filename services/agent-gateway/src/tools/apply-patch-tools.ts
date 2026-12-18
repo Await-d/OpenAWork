@@ -11,6 +11,11 @@ import { buildFileDiff, fileBackupRefSchema, fileDiffSchema } from './file-diff-
 import { deriveUpdatedText, ensureTrailingNewline, parsePatchText } from './patch-text.js';
 import { lspManager } from '../lsp/router.js';
 import { getPostWriteDiagnostics, postWriteDiagnosticSchema } from './lsp-tools.js';
+import {
+  assertFileWriteBaseline,
+  clearFileBaseline,
+  recordFileBaseline,
+} from '../session/session-file-conflict-guard.js';
 import { assertSessionWorkspacePath } from '../workspace/workspace-safety.js';
 
 const applyPatchInputSchema = z.object({
@@ -149,6 +154,7 @@ async function applyPlannedOperations(
       content: string;
       filePath: string;
     }) => Promise<FileBackupRef | undefined>;
+    sessionId?: string;
   },
 ): Promise<
   Array<{
@@ -177,6 +183,9 @@ async function applyPlannedOperations(
     if (operation.type === 'add') {
       await fsp.mkdir(dirname(operation.path), { recursive: true });
       await fsp.writeFile(operation.path, operation.content, 'utf8');
+      if (options?.sessionId) {
+        await recordFileBaseline(options.sessionId, operation.path);
+      }
       const filediff = buildFileDiff({
         file: operation.path,
         before: '',
@@ -195,6 +204,7 @@ async function applyPlannedOperations(
     }
 
     if (operation.type === 'delete') {
+      await assertFileWriteBaseline({ sessionId: options?.sessionId, filePath: operation.path });
       const previousContent = await fsp.readFile(operation.path, 'utf8');
       const backupBeforeRef = options?.beforeWriteBackup
         ? await options.beforeWriteBackup({
@@ -203,6 +213,9 @@ async function applyPlannedOperations(
           })
         : undefined;
       await fsp.unlink(operation.path);
+      if (options?.sessionId) {
+        clearFileBaseline(options.sessionId, operation.path);
+      }
       const filediff = buildFileDiff({ file: operation.path, before: previousContent, after: '' });
       outputs.push({
         action: 'delete',
@@ -218,6 +231,10 @@ async function applyPlannedOperations(
     }
 
     if (operation.type === 'move') {
+      await assertFileWriteBaseline({
+        sessionId: options?.sessionId,
+        filePath: operation.sourcePath,
+      });
       const previousContent = await fsp.readFile(operation.sourcePath, 'utf8');
       const backupBeforeRef = options?.beforeWriteBackup
         ? await options.beforeWriteBackup({
@@ -228,6 +245,10 @@ async function applyPlannedOperations(
       await fsp.mkdir(dirname(operation.targetPath), { recursive: true });
       await fsp.writeFile(operation.targetPath, operation.content, 'utf8');
       await fsp.unlink(operation.sourcePath);
+      if (options?.sessionId) {
+        clearFileBaseline(options.sessionId, operation.sourcePath);
+        await recordFileBaseline(options.sessionId, operation.targetPath);
+      }
       const filediff = buildFileDiff({
         file: operation.targetPath,
         before: previousContent,
@@ -246,6 +267,7 @@ async function applyPlannedOperations(
       continue;
     }
 
+    await assertFileWriteBaseline({ sessionId: options?.sessionId, filePath: operation.path });
     const previousContent = await fsp.readFile(operation.path, 'utf8');
     const backupBeforeRef = options?.beforeWriteBackup
       ? await options.beforeWriteBackup({
@@ -254,6 +276,9 @@ async function applyPlannedOperations(
         })
       : undefined;
     await fsp.writeFile(operation.path, operation.content, 'utf8');
+    if (options?.sessionId) {
+      await recordFileBaseline(options.sessionId, operation.path);
+    }
     const filediff = buildFileDiff({
       file: operation.path,
       before: previousContent,

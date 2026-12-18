@@ -11,7 +11,8 @@ import { Effect, Layer, Stream } from 'effect';
 import * as OpenCodeLLM from '@openAwork/opencode-llm';
 import { normalizeTokenCount } from '@openAwork/agent-core';
 import type { WorkflowLogger, createRequestContext } from '@openAwork/logger';
-import { validateThinkingBlocks } from '../session/thinking-block-validator.js';
+import { buildConversationRequest } from './conversation-request.js';
+export { injectSyntheticRequestContextUnified } from './conversation-request.js';
 import {
   resolveEffectiveContextWindow,
   parseContextLimitError,
@@ -30,15 +31,12 @@ import {
   parsePercentageOverride,
   type CompactionBufferSetting,
 } from '../compaction/compaction-parity-contract.js';
-import { isMicrocompactEnabled, microcompactMessages } from '../compaction/microcompact.js';
 import {
   createCompactionRequestPrefix,
   rememberCompactionRequestPrefix,
   type CompactionRequestPrefix,
 } from '../compaction/compaction-request-prefix.js';
-import { boundInlineImages } from '../message/image-request-budget.js';
 import {
-  buildBudgetedModelRequest,
   estimateModelMessagesTokens,
   estimateProviderRequestTokens,
   estimateTokensFromText,
@@ -56,11 +54,7 @@ export {
   estimateRequestTokensFromMeasuredAnchor,
 } from './stream-model-request.js';
 import { classifyUpstreamError, describeUpstreamErrorForUser } from '../provider/retry-classify.js';
-import {
-  toModelMessages,
-  filterCompacted,
-  type UnifiedMessage,
-} from '../message/message-to-model-messages.js';
+import { filterCompacted, type UnifiedMessage } from '../message/message-to-model-messages.js';
 import { appendSessionMessageV2, markToolPartsCompactedV2 } from '../message/message-v2-adapter.js';
 import { streamMessagesWithParts } from '../message/message-store-v2.js';
 import { buildModifiedFilesSummaryContent } from '../tools/modified-files-summary.js';
@@ -144,12 +138,9 @@ export function resolveModelRoundOverflowUsage(
 }
 
 import {
-  THINKING_LANGUAGE_HINT_MARKERS,
-  buildSyntheticRequestContextBlock,
+  buildEnvironmentContextPrompt,
   buildTwoPartSystemPrompts,
-  detectThinkingLanguageHintFromText,
   isRunCodePromptEnabled,
-  type SyntheticRequestContext,
 } from './stream-system-prompts.js';
 import type { resolveModelRoute } from '../provider/model-router.js';
 import type { SessionStreamContext } from './stream.js';
@@ -423,104 +414,6 @@ type OrderedContentSegment =
       endedAt?: number;
     }
   | { kind: 'tool_call'; toolCallId: string; toolName: string };
-
-/**
- * UnifiedMessage version of applyThinkingLanguageHintToConversation.
- *
- * Legacy in-memory fallback for sessions whose user messages were stored
- * before persist-time thinking-hint injection landed. New user messages
- * carry the hint as a `synthetic: true` trailing text part written by
- * `persistStreamUserMessage` → `resolvePersistedUserContent`, which keeps
- * the prompt-cache prefix byte-stable across turns. When the latest user
- * message already contains a known hint marker (post-fix or already-
- * injected legacy session) we skip injection so we don't double-append
- * and re-introduce the byte-instability the caching fix was designed to
- * eliminate.
- */
-function applyThinkingLanguageHintToUnifiedMessages(
-  messages: UnifiedMessage[],
-  hint: string | null,
-): UnifiedMessage[] {
-  if (!hint) return messages;
-  const result: UnifiedMessage[] = messages.map((msg) => ({ ...msg }));
-  for (let i = result.length - 1; i >= 0; i--) {
-    const msg = result[i]!;
-    if (msg.role === 'user') {
-      const content = typeof msg.content === 'string' ? msg.content : '';
-      // Skip injection when the persisted user content already carries a
-      // recognised thinking-language hint (post-fix sessions write it as
-      // a `synthetic: true` trailing text part in DB).
-      const alreadyHasHint = THINKING_LANGUAGE_HINT_MARKERS.some((marker) =>
-        content.includes(marker),
-      );
-      if (alreadyHasHint) {
-        break;
-      }
-      msg.content = `${msg.content}\n\n[${hint}]`;
-      break;
-    }
-  }
-  return result;
-}
-
-/**
- * UnifiedMessage version of injectSyntheticRequestContext.
- *
- * Legacy in-memory fallback for sessions whose user messages were stored
- * before persist-time synthetic injection landed. New user messages get the
- * synthetic block stored as a `synthetic: true` text part by
- * `persistStreamUserMessage` → `resolvePersistedUserContent`, which keeps
- * the prompt-cache prefix byte-stable across turns (the websearch low-cache-
- * hit root cause). When the latest user message already starts with the
- * persisted `<system-reminder>` envelope we skip injection so we don't
- * double-prepend (and thus don't mutate the byte-identical prefix that the
- * upstream prompt cache is pointing at).
- */
-// Exported for unit tests; production code should keep going through
-// `runModelRound`. See `__tests__/inject-synthetic-request-context.test.ts`.
-export function injectSyntheticRequestContextUnified(
-  messages: UnifiedMessage[],
-  context: SyntheticRequestContext,
-  options: {
-    /**
-     * 把合成上下文作为**独立的末尾 user 消息**追加，而不是就地改写最后一条
-     * user 消息。
-     *
-     * 唤醒轮（`continueFromHistory`）必须传 true：那一轮不落新用户消息，
-     * 「最后一条 user 消息」属于**上一轮**。就地注入等于改写历史字节——
-     * 那条消息之后的 prompt-cache 前缀失效，且下一轮用户再发言时注入的前缀又消失，
-     * 于是每轮都要重算。追加一条新消息则只动尾部（本来就是缓存断点）。
-     */
-    appendAsMessage?: boolean;
-  } = {},
-): UnifiedMessage[] {
-  const block = buildSyntheticRequestContextBlock(context);
-  if (!block) return messages;
-
-  if (options.appendAsMessage === true) {
-    return [
-      ...messages,
-      { role: 'user', content: `<system-reminder>\n${block}\n</system-reminder>` },
-    ];
-  }
-
-  const result: UnifiedMessage[] = messages.map((msg) => ({ ...msg }));
-  for (let i = result.length - 1; i >= 0; i--) {
-    const msg = result[i]!;
-    if (msg.role === 'user') {
-      // Skip injection when the persisted user content already carries the
-      // `<system-reminder>` envelope (post-fix sessions). Mirrors the
-      // marker emitted by `resolvePersistedUserContent`.
-      const content = typeof msg.content === 'string' ? msg.content : '';
-      if (content.startsWith('<system-reminder>\n')) {
-        break;
-      }
-      msg.content = `<system-reminder>\n${block}\n</system-reminder>\n\n${msg.content}`;
-      break;
-    }
-  }
-  return result;
-}
 
 function createAccumulationState(): StreamAccumulationState {
   return {
@@ -1318,6 +1211,12 @@ export async function runModelRound(input: {
    */
   capabilityCatalogPrompt?: string | null;
   lspGuidance?: string | null;
+  /**
+   * 工具使用纪律章节（从 bash / todo 等工具描述迁出的行为指引）。
+   * 由调用方按本轮**最终可见工具集**生成（`buildToolDisciplineSections`），
+   * 只在对应工具进入工具面时注入 stable 段。
+   */
+  toolUsageSectionsPrompt?: string | null;
   dialogueModePrompt?: string | null;
   /**
    * 本轮**实际生效**的对话模式（请求优先、元数据兜底），与工具面同源。
@@ -1384,8 +1283,6 @@ export async function runModelRound(input: {
   let streamDiagnostics = createEmptyStreamDiagnosticsSummary();
 
   // ── 构建 ThinkingConfig（支持新版 + 旧版参数）──
-  // 判据收敛在 `resolveThinkingConfig`：`routes/stream.ts` 落用户消息时的
-  // `thinkingLanguageHint` 快照读同一个函数，两处不得各写一份。
   const thinkingConfig: ThinkingConfig | undefined = resolveThinkingConfig(input.requestData);
 
   const shouldApplyThinkingConfig = thinkingConfig !== undefined;
@@ -1411,97 +1308,7 @@ export async function runModelRound(input: {
       input.requestData.teamTaskThreadId,
     ),
   );
-  // Layer 1: MessageWithParts[] → UnifiedMessage[] (single conversion entry point).
-  // Intentionally no `stripOldToolResults` here. The previous wall-clock-based
-  // 10-minute strip rewrote tool outputs differently across rounds within the
-  // same session, which silently invalidated the Anthropic / OpenAI prompt
-  // cache prefix mid-conversation. opencode-parity: rendering is pure w.r.t.
-  // DB state; bounded context size is enforced by `filterCompacted` + the
-  // compaction summary path, plus (future) opencode-style prune that sets
-  // `part.state.time.compacted` persistently.
-  // opencode parity (message-v2.ts:840): assistant turns produced by a
-  // different (providerID, modelID) than the current call have their
-  // reasoning metadata (signature/encryptedContent/summary) stripped so
-  // we never replay an opaque payload an unrelated model cannot consume.
   const routeProviderId = resolveRouteProviderId(input.route);
-  const unifiedMessagesRaw = toModelMessages(messagesV2, {
-    currentModel: {
-      providerID: routeProviderId ?? 'unknown',
-      modelID: input.route.model,
-    },
-  });
-
-  // ── Layer 0.5: Microcompact（默认关闭；`OPENAWORK_ENABLE_MICROCOMPACT=1` 开启）──
-  // 每轮剪枝会改写历史靠前的工具结果字节，打断 prompt-cache 前缀（子代理等
-  // 工具密集场景实测命中率 10%~90% 抖动、甚至连续 0 命中）。参考库没有该机制
-  // （写时截断 + 只追加历史 + 接近上限才压缩），故生产默认关闭。
-  const microcompactResult = microcompactMessages(
-    unifiedMessagesRaw,
-    { enabled: isMicrocompactEnabled() },
-    {
-      ...getMicrocompactTimeContext(messagesV2, input.requestData.teamTaskThreadId),
-      ...(input.route.contextWindow ? { contextWindowTokens: input.route.contextWindow } : {}),
-      ...(input.route.contextWindowOverride
-        ? { contextWindowOverrideTokens: input.route.contextWindowOverride }
-        : {}),
-    },
-  );
-  if (microcompactResult.prunedToolCallIds.length > 0) {
-    markToolPartsCompactedV2({
-      sessionId: input.sessionId,
-      userId: input.userId,
-      toolCallIds: microcompactResult.prunedToolCallIds,
-    });
-  }
-  const contextBudgetStep = input.wl.start('context.tool-budget');
-  input.wl.succeed(contextBudgetStep, undefined, {
-    toolContextCharsBefore: microcompactResult.metrics.beforeChars,
-    toolContextCharsAfter: microcompactResult.metrics.afterChars,
-    toolContextEstimatedTokens: microcompactResult.metrics.estimatedAfterTokens,
-    toolResultsCompacted: microcompactResult.clearedCount,
-    toolImagesOmitted: microcompactResult.metrics.imagesOmitted,
-    largestToolResultChars: microcompactResult.metrics.largestResultChars,
-    microcompactTrigger: microcompactResult.trigger,
-  });
-
-  // ── Layer 0.6: Request-level inline image budget (opencode parity) ──
-  // 参考库 `boundImages`：请求内联图片超过 25 MiB 时，从最早开始淘汰到
-  // 15 MiB，防止单次历史回放把请求体撑爆（也避免图片相关的用量突刺）。
-  const imageBudgetResult = boundInlineImages(microcompactResult.messages);
-  if (imageBudgetResult.removedCount > 0) {
-    input.wl.succeed(input.wl.start('context.image-budget'), undefined, {
-      imagesRemoved: imageBudgetResult.removedCount,
-      imageBytesRemoved: imageBudgetResult.removedBytes,
-    });
-  }
-  const unifiedMessages = imageBudgetResult.messages;
-
-  // Legacy fallback: use only the current user message, never an earlier language.
-  const latestUserMessage = unifiedMessages.findLast((message) => message.role === 'user');
-  const thinkingUserHint =
-    isThinkingEnabled && typeof latestUserMessage?.content === 'string'
-      ? detectThinkingLanguageHintFromText(latestUserMessage.content)
-      : null;
-  const messagesWithHint = thinkingUserHint
-    ? applyThinkingLanguageHintToUnifiedMessages(unifiedMessages, thinkingUserHint)
-    : unifiedMessages;
-
-  // Apply synthetic request context（injectedPrompt / 用户记忆 / companionPrompt）
-  // 能力目录走 stable system 槽位（instructions 式）；用户记忆挂在最后一条
-  // 用户消息上（记忆更新只影响新增后缀，不会让 system + 全部历史的缓存失效）。
-  const syntheticContext: SyntheticRequestContext = {
-    injectedPrompt: input.injectedPrompt,
-    memoryBlock: input.memoryBlock,
-    companionPrompt: input.companionPrompt,
-  };
-  // Apply synthetic context using UnifiedMessage-aware helper
-  const messagesWithSynthetic = injectSyntheticRequestContextUnified(
-    messagesWithHint,
-    syntheticContext,
-    {
-      appendAsMessage: input.appendSyntheticContextAsMessage === true,
-    },
-  );
 
   // Layer 2: 2-segment system prompt (opencode `[header, rest]` pattern)
   // + UnifiedMessage[] → ProviderAdapter.render.
@@ -1517,6 +1324,10 @@ export async function runModelRound(input: {
     workspaceCtx: input.workspaceCtx,
     routeSystemPrompt: input.route.systemPrompt,
     lspGuidance: input.lspGuidance,
+    // 环境上下文（OS / Shell / 日期）：对齐 Codex `<environment_context>`，
+    // 从 bash 工具描述里抽出的 stable 段槽位。
+    environmentContextPrompt: buildEnvironmentContextPrompt(),
+    toolUsageSectionsPrompt: input.toolUsageSectionsPrompt,
     dialogueModePrompt: input.dialogueModePrompt,
     yoloModePrompt: input.yoloModePrompt,
     flatMcpToolsEnabled: input.flatMcpToolsEnabled,
@@ -1569,29 +1380,58 @@ export async function runModelRound(input: {
       : []),
   ];
 
-  // Compose final message list: system prompts + conversation + trailing synthetic state
-  const allUnifiedMessages: UnifiedMessage[] = [
-    ...(stableSystemContent.length > 0
-      ? [{ role: 'system' as const, content: stableSystemContent } satisfies UnifiedMessage]
-      : []),
-    ...(dynamicSystemTail.length > 0
-      ? [{ role: 'system' as const, content: dynamicSystemTail } satisfies UnifiedMessage]
-      : []),
-    ...messagesWithSynthetic,
-    ...trailingSyntheticMessages,
-  ];
-
-  // Thinking block validator (oh-my-opencode thinking-block-validator pattern):
-  // Proactively validate and fix message structure BEFORE sending to Anthropic API.
-  const modelId = input.route.model ?? '';
-  validateThinkingBlocks(
-    allUnifiedMessages as Array<{
-      role: string;
-      content?: string | unknown[];
-      [k: string]: unknown;
-    }>,
-    modelId,
-  );
+  const v2Tools =
+    input.enabledTools.length > 0
+      ? wrapGatewayToolsForNativeDeclarationsOnly(input.enabledTools)
+      : undefined;
+  const {
+    system: systemMessages,
+    messages: modelMessages,
+    projection,
+    budgetDecisions,
+    microcompactResult,
+    imageBudgetResult,
+    messageCount,
+  } = buildConversationRequest({
+    mode: 'live',
+    history: messagesV2,
+    userId: input.userId,
+    route: input.route,
+    tools: v2Tools,
+    system: [stableSystemContent, dynamicSystemTail],
+    trailing: trailingSyntheticMessages,
+    ...getMicrocompactTimeContext(messagesV2, input.requestData.teamTaskThreadId),
+    synthetic: {
+      injectedPrompt: input.injectedPrompt,
+      memoryBlock: input.memoryBlock,
+      companionPrompt: input.companionPrompt,
+    },
+    appendAsMessage: input.appendSyntheticContextAsMessage === true,
+    hasCompactionPreflight: !!input.beforeUpstreamCall,
+    compactionBuffer: input.compactionBuffer,
+  });
+  if (microcompactResult.prunedToolCallIds.length > 0) {
+    markToolPartsCompactedV2({
+      sessionId: input.sessionId,
+      userId: input.userId,
+      toolCallIds: microcompactResult.prunedToolCallIds,
+    });
+  }
+  input.wl.succeed(input.wl.start('context.tool-budget'), undefined, {
+    toolContextCharsBefore: microcompactResult.metrics.beforeChars,
+    toolContextCharsAfter: microcompactResult.metrics.afterChars,
+    toolContextEstimatedTokens: microcompactResult.metrics.estimatedAfterTokens,
+    toolResultsCompacted: microcompactResult.clearedCount,
+    toolImagesOmitted: microcompactResult.metrics.imagesOmitted,
+    largestToolResultChars: microcompactResult.metrics.largestResultChars,
+    microcompactTrigger: microcompactResult.trigger,
+  });
+  if (imageBudgetResult.removedCount > 0) {
+    input.wl.succeed(input.wl.start('context.image-budget'), undefined, {
+      imagesRemoved: imageBudgetResult.removedCount,
+      imageBytesRemoved: imageBudgetResult.removedBytes,
+    });
+  }
 
   // Audit-log the outbound transformation summary. The legacy v1 path
   // serialised a fully-rendered upstream body here; with v2 the native client
@@ -1607,7 +1447,7 @@ export async function runModelRound(input: {
       model: input.route.model,
       round: input.round,
       protocol: input.route.upstreamProtocol,
-      messageCount: allUnifiedMessages.length,
+      messageCount,
       injectedPromptActive: !!input.injectedPrompt,
       capabilityContextActive: !!input.capabilityCatalogPrompt,
       lspGuidanceActive: !!input.lspGuidance,
@@ -1857,24 +1697,6 @@ export async function runModelRound(input: {
       model: input.route.model,
     });
 
-    // Declarations-only ToolSet — the gateway's `enabledTools` are
-    // already JSON-schema'd, so we wrap them without an `execute` and
-    // let the existing OpenAWork agent loop in `routes/stream.ts`
-    // pick up `tool_call_delta` chunks and drive sandboxed execution
-    // out-of-band.
-    const v2Tools =
-      input.enabledTools.length > 0
-        ? wrapGatewayToolsForNativeDeclarationsOnly(input.enabledTools)
-        : undefined;
-    const { system: systemMessages, messages: modelMessages } = buildBudgetedModelRequest({
-      hasCompactionPreflight: !!input.beforeUpstreamCall,
-      messages: allUnifiedMessages,
-      tools: v2Tools ?? [],
-      userId: input.userId,
-      route: input.route,
-      compactionBuffer: input.compactionBuffer,
-    });
-
     const requestShape = createRequestShapeFingerprint({
       system: systemMessages,
       tools: v2Tools ?? [],
@@ -1939,12 +1761,14 @@ export async function runModelRound(input: {
           tools: v2Tools,
           thinking: upstreamThinking,
           messageFingerprints: messagePrefixShapes,
+          projection,
+          budgetDecisions,
           firstHistoryMessageId: messagesV2[0]?.info.id,
           route: input.route,
         });
     if (input.beforeUpstreamCall) {
-      const compacted = await input.beforeUpstreamCall(requestInputTokens, requestPrefix);
-      if (compacted) {
+      const shouldReload = await input.beforeUpstreamCall(requestInputTokens, requestPrefix);
+      if (shouldReload) {
         return runModelRound({ ...input, beforeUpstreamCall: undefined });
       }
     }
@@ -2217,7 +2041,7 @@ export async function runModelRound(input: {
     });
     if (
       requestPrefix &&
-      v2Usage?.source === 'provider' &&
+      streamDiagnostics.sawDone &&
       !streamDiagnostics.sawError &&
       !input.signal.aborted
     ) {

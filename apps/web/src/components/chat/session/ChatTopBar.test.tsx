@@ -137,6 +137,19 @@ describe('ChatTopBar — 工作区绑定 chip', () => {
     expect(onSelect).toHaveBeenCalledTimes(1);
   });
 
+  it('顶栏 chip 显示当前 host 标识与 tooltip', () => {
+    renderTopBar({
+      workspaceBinding: {
+        label: 'OpenAWork',
+        fullPath: '/home/await/project/OpenAWork',
+        hostLabel: 'SSH · dev-box',
+      },
+    });
+    const chip = screen.getByTestId('chat-top-bar-workspace-binding');
+    expect(screen.getByTestId('chat-top-bar-host-label').textContent).toBe('SSH · dev-box');
+    expect(chip.getAttribute('title')).toContain('Host：SSH · dev-box');
+  });
+
   it('对话开始后（无 onSelect）chip 转为只读锁定态，不再触发调整', () => {
     renderTopBar({
       workspaceBinding: { label: 'OpenAWork', fullPath: '/home/await/project/OpenAWork' },

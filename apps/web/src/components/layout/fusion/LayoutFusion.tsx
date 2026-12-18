@@ -12,6 +12,8 @@ import { TitlebarTabStrip } from './TitlebarTabStrip.js';
 import { useFusionLayout } from './useFusionLayout.js';
 import { CachedRouteOutlet } from '../../common/routing/CachedRouteOutlet.js';
 import type { LayoutSharedState } from '../shared/useLayoutShared.js';
+import { MEDIA } from '../../../styles/breakpoints.js';
+import { useMediaQuery } from '../../../styles/use-media-query.js';
 
 export interface LayoutFusionProps {
   readonly shared: LayoutSharedState;
@@ -21,6 +23,21 @@ export interface LayoutFusionProps {
 
 export function LayoutFusion({ shared, theme, onToggleTheme }: LayoutFusionProps) {
   const fusionLayout = useFusionLayout({ shared, theme, onToggleTheme });
+  const compactViewport = useMediaQuery(MEDIA.compactMobile);
+
+  /**
+   * team 路由 + 窄视口下 `hideGlobalSidebar` 会把整个 FusionSidebar 隐藏（team 页有自己
+   * 的侧栏），但**紧凑视口（≤640）下 FusionSidebar 本身是 `width: 0` 且只渲染抽屉** ——
+   * 不占任何宽度。隐藏它只会让标题栏那个 ☰ 变成死按钮：`leftSidebarOpen` 翻转了，却
+   * 没有任何组件消费它（现场反馈：「融合模式下打不开抽屉切换」——在 /team 页点 ☰
+   * 没反应，也就切不回 chat）。
+   *
+   * 所以紧凑视口下即使 `hideGlobalSidebar` 也照常渲染：Rail/Panel 分支在
+   * `compactViewport` 时本来就不渲染（见 FusionSidebar 的 `{!compactViewport ? ...}`），
+   * 出来的只有那个 width:0 的壳和抽屉。非紧凑（641–1179）仍然隐藏，那里 Rail 会真
+   * 的占 64px。
+   */
+  const showGlobalSidebar = !fusionLayout.hideGlobalSidebar || compactViewport;
 
   return (
     <div
@@ -47,7 +64,7 @@ export function LayoutFusion({ shared, theme, onToggleTheme }: LayoutFusionProps
           position: 'relative',
         }}
       >
-        {!fusionLayout.hideGlobalSidebar ? <FusionSidebar {...fusionLayout.sidebarProps} /> : null}
+        {showGlobalSidebar ? <FusionSidebar {...fusionLayout.sidebarProps} /> : null}
 
         <div
           style={{

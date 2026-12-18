@@ -38,6 +38,7 @@ import { UI_STATE_STORAGE_KEY, flushPending, throttledStorage } from './ui-state
 export * from './ui-state-types.js';
 export * from './ui-state-helpers.js';
 import { EMPTY_READ_IDENTITY } from './ui-state-types.js';
+import { DEFAULT_DEVICE_PRESET_ID } from '../../components/chat/misc/browser/device-presets.js';
 import type {
   ChatView,
   EvictedTitlebarTabNotice,
@@ -135,6 +136,20 @@ import {
 
 export function uiStateHasHydrated(): boolean {
   return useUIStateStore.persist.hasHydrated();
+}
+
+/** 浏览器预览 URL 的按会话桶结构校验：非字符串 / 空值条目整条丢弃。 */
+function normalizeBrowserPreviewUrls(value: unknown): Record<string, string> {
+  const normalized: Record<string, string> = {};
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return normalized;
+  }
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (key.trim().length > 0 && typeof entry === 'string' && entry.trim().length > 0) {
+      normalized[key] = entry;
+    }
+  }
+  return normalized;
 }
 
 /**
@@ -1003,10 +1018,31 @@ export const useUIStateStore = create<UIStateStore>()(
       setBrowserPreviewUrl: (url) => set({ browserPreviewUrl: url }),
       browserActive: false,
       setBrowserActive: (v) => set({ browserActive: v }),
+      browserPreviewUrlBySession: {},
+      setBrowserPreviewUrlForSession: (sessionKey, url) =>
+        set((state) => {
+          const key =
+            sessionKey && sessionKey.trim().length > 0 ? sessionKey.trim() : '__default__';
+          if (url) {
+            if (state.browserPreviewUrlBySession[key] === url) return state;
+            return {
+              browserPreviewUrlBySession: {
+                ...state.browserPreviewUrlBySession,
+                [key]: url,
+              },
+            };
+          }
+          if (!(key in state.browserPreviewUrlBySession)) return state;
+          const next = { ...state.browserPreviewUrlBySession };
+          delete next[key];
+          return { browserPreviewUrlBySession: next };
+        }),
+      // 以下是 v31 前的旧字段：只保留读写能力给迁移与测试，业务代码不得再消费
+      // （见 ui-state-types 的 @deprecated 说明）。
       browserPreviewUrlByWorkspace: {},
       setBrowserPreviewUrlForWorkspace: (workspacePath, url) =>
         set((state) => {
-          // 无 workspace 时归入 __default__ 桶,跟 BuiltInBrowser 的默认 storage key 一致。
+          // 无 workspace 时归入 __default__ 桶。
           const key =
             workspacePath && workspacePath.trim().length > 0 ? workspacePath : '__default__';
           const next = { ...state.browserPreviewUrlByWorkspace };
@@ -1045,6 +1081,13 @@ export const useUIStateStore = create<UIStateStore>()(
       sidePanelActiveTabBySession: {},
       browserPreviewSurface: 'editor',
       setBrowserPreviewSurface: (surface) => set({ browserPreviewSurface: surface }),
+      browserDevicePresetId: DEFAULT_DEVICE_PRESET_ID,
+      // 值没变就返回原 state（zustand 靠 Object.is 跳过通知）：挂载期 / 回灌期的重复
+      // 写入不该引起一次无意义的整包快照推送。
+      setBrowserDevicePresetId: (id) =>
+        set((state) =>
+          state.browserDevicePresetId === id ? state : { browserDevicePresetId: id },
+        ),
       resetBrowserPreviewView: () =>
         set((state) => {
           // 只把停在 browser 的桶拉回 code，保留每个工作区各自的代码 / 预览偏好。
@@ -1180,9 +1223,10 @@ export const useUIStateStore = create<UIStateStore>()(
     }),
     {
       name: UI_STATE_STORAGE_KEY,
-      // v30：快捷终端「上次激活的 tab」从按 workspace 改为按会话分桶
-      // （旧字段 `quickTerminalActiveIdByWorkspace` 见 ui-state-types 的 @deprecated 说明）。
-      version: 30,
+      // v30：快捷终端「上次激活的 tab」从按 workspace 改为按会话分桶；
+      // v31：浏览器预览 URL 从按 workspace 改为按会话分桶。
+      // （旧字段见 ui-state-types 的 @deprecated 说明）。
+      version: 31,
       // editorMode 不持久化——每次启动默认关闭；reviewPanelOpened 现已作为布局偏好
       // 持久化（刷新后保持上次展开态，缺省与脏数据回落 false，见 merge 兜底）。
       // closedSessionTabIds 属于瞬态标记（只在路由切走前有效），同样不持久化。
@@ -1203,6 +1247,9 @@ export const useUIStateStore = create<UIStateStore>()(
           // 的行为本身就是错的（按 workspace 存会话级 id），继续落盘只会在下一次
           // 升级时反复搬运它，且 `readPersistedUiStateSnapshot` 会把它同步到服务端。
           quickTerminalActiveIdByWorkspace: _qtaw,
+          // v31 起已被按会话分桶的 `browserPreviewUrlBySession` 取代：按 workspace
+          // 存的预览地址会让同工作区多会话互相覆盖，旧字段不再持久化 / 同步。
+          browserPreviewUrlByWorkspace: _bpw,
           ...rest
         } = state;
         return rest as typeof state;
@@ -1265,6 +1312,10 @@ export const useUIStateStore = create<UIStateStore>()(
         merged.quickTerminalActiveIdBySession = normalizeTerminalActiveIdBySession(
           merged.quickTerminalActiveIdBySession,
         );
+        // 浏览器预览 URL 按会话分桶后同样做结构校验：非字符串 / 空值条目丢弃。
+        merged.browserPreviewUrlBySession = normalizeBrowserPreviewUrls(
+          merged.browserPreviewUrlBySession,
+        );
         // 同 v26 脏数据（手改存储）也不能让非布尔值穿到渲染期。
         if (typeof merged.terminalPanelHeightCustomized !== 'boolean') {
           merged.terminalPanelHeightCustomized = false;
@@ -1321,9 +1372,9 @@ export const useUIStateStore = create<UIStateStore>()(
           nextState.leftSidebarOpen = true;
         }
 
-        // v9:浏览器预览 URL 的归属从 session 改为 workspace,避免跨 workspace 切会话
-        // 时看到上一个 workspace 的页面。旧字段 browserPreviewUrlBySession 不再使用,
-        // 这里清掉,users 重新打开浏览器时会按 workspace 重新建立映射。
+        // v9:浏览器预览 URL 的归属曾从 session 改为 workspace（v31 因同工作区多会话
+        // 互相串页又迁回按会话，见下方 v31 迁移）。这里只清理 v6 遗留的 session 桶，
+        // 与 v31 的新桶同名但后续会被 v31 重新初始化。
         if (version < 9) {
           delete nextState.browserPreviewUrlBySession;
           nextState.browserPreviewUrlByWorkspace = {};
@@ -1597,6 +1648,35 @@ export const useUIStateStore = create<UIStateStore>()(
         );
         // 旧键搬完即删，不再持久化（见 ui-state-types 的 @deprecated 说明）。
         delete nextState.quickTerminalActiveIdByWorkspace;
+
+        // v31：浏览器预览 URL 的粒度从 workspace 改为会话。
+        //
+        // 旧桶里以 workspace 路径为键的记录无法反推属于哪个会话——挑任意会话塞进去，
+        // 等于让另一个会话凭空恢复一个不属于它的页面，因此一律丢弃；但 `__session__:<id>`
+        // 与 `__default__` 键本来就是按会话 / 草稿归桶的，可以直接搬到新桶，避免把
+        // 无工作目录会话与草稿页的地址白白清零。
+        if (version < 31) {
+          const migratedPreviewUrls: Record<string, string> = {};
+          const legacyPreviewUrls = nextState.browserPreviewUrlByWorkspace;
+          if (typeof legacyPreviewUrls === 'object' && legacyPreviewUrls !== null) {
+            for (const [key, entry] of Object.entries(
+              legacyPreviewUrls as Record<string, unknown>,
+            )) {
+              if (
+                (key === '__default__' || key.startsWith('__session__:')) &&
+                typeof entry === 'string' &&
+                entry.trim().length > 0
+              ) {
+                migratedPreviewUrls[key] = entry;
+              }
+            }
+          }
+          nextState.browserPreviewUrlBySession = migratedPreviewUrls;
+        }
+        nextState.browserPreviewUrlBySession = normalizeBrowserPreviewUrls(
+          nextState.browserPreviewUrlBySession,
+        );
+        delete nextState.browserPreviewUrlByWorkspace;
 
         // 带上激活标签 id：超限截断时优先保住它，否则刷新后用户会被甩到第一个标签上。
         nextState.tabs = normalizePersistedTabs(

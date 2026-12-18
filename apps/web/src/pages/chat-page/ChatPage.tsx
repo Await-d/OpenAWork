@@ -172,7 +172,11 @@ import { runChatSessionSwitchEffect } from './hooks/run-chat-session-switch-effe
 import { useChatUiActions } from './hooks/use-chat-ui-actions.js';
 import { useChatFileOpen } from './hooks/use-chat-file-open.js';
 import { useCreatedWorkspaceSelection } from './hooks/use-created-workspace-selection.js';
-import { resolveChatUiWorkspaceScope, useChatUiState } from './hooks/use-chat-ui-state.js';
+import {
+  resolveBrowserPreviewScopeKey,
+  resolveChatUiWorkspaceScope,
+  useChatUiState,
+} from './hooks/use-chat-ui-state.js';
 import { useProviderModelInfo } from './conversation/settings/use-provider-model-info.js';
 import { useScrollManager } from '../../components/conversation-runtime/scroll/use-scroll-manager.js';
 import {} from '../../components/conversation-runtime/scroll/scroll-anchor.js';
@@ -671,6 +675,8 @@ export default function ChatPage() {
     [currentSessionId, fileBrowseRoot, selectedSshConnectionId, searchFileIndex],
   );
   const uiWorkspaceScope = resolveChatUiWorkspaceScope(effectiveWorkingDirectory, currentSessionId);
+  // 浏览器预览按会话隔离：不同会话（哪怕同一工作区）各有自己的预览 URL / 标签历史。
+  const browserScopeKey = resolveBrowserPreviewScopeKey(currentSessionId);
 
   // SSH 工作区文件读取身份：读取消费方（文件编辑器 / 预览）不带会话上下文，
   // 只能从这里读瞬态身份，所以会话 / 草稿远程选择一变就同步写入。
@@ -711,7 +717,11 @@ export default function ChatPage() {
     },
     [clearReadIdentity],
   );
-  const ui = useChatUiState({ effectiveWorkingDirectory, uiWorkspaceScope });
+  const ui = useChatUiState({
+    effectiveWorkingDirectory,
+    uiWorkspaceScope,
+    browserPreviewScopeKey: browserScopeKey,
+  });
   const {
     // 右侧面板
     rightTab,
@@ -1239,8 +1249,8 @@ export default function ChatPage() {
     setMessageRatings({});
     // 生成结果 / 参考图选中的会话级回收在 useChatImageResultSelection 内部
     // （同一个「真实切换才回收」判据），此处不再重复写入。
-    // browserPreviewUrl 是按 workspace 路径持久化的(browserPreviewUrlByWorkspace),
-    // 跨 workspace 切会话自动切到对应 workspace 的 url;同 workspace 内会话共享 url。
+    // browserPreviewUrl 按会话作用域持久化(browserPreviewUrlBySession)：不同会话
+    // 各自持有自己的预览地址，切会话时只收起当前可见的预览视图，不互相覆盖页面。
     if (previousSessionId !== null && previousSessionId !== currentSessionId) {
       resetBrowserPreviewView();
     }
@@ -2531,7 +2541,7 @@ export default function ChatPage() {
   // 「预览」一级 tab（空态带地址输入，绝不伪造默认地址）；移动端落到下方底部面板
   // 的「浏览器」tab；经典布局保持原分屏行为。
   const openBrowserPreview = useOpenFusionBrowserPreview({
-    workspacePath: uiWorkspaceScope,
+    browserScopeKey,
     browserPreviewUrl,
     collapseWorkspaceToPanel,
     dockOwnsWorkspacePanels,
@@ -2885,15 +2895,35 @@ export default function ChatPage() {
 
     openLocal();
   }, [openLocal, workspaceBindingLocked]);
+  const activeHostConnectionId = currentSessionId
+    ? workspace.sshConnectionId
+    : selectedSshConnectionId;
+  const workspaceHostLabel = useMemo(() => {
+    if (!activeHostConnectionId) {
+      return '本机';
+    }
+    const matched = sshConnections.find((connection) => connection.id === activeHostConnectionId);
+    if (!matched) {
+      return 'SSH';
+    }
+    const name = matched.name?.trim();
+    return `SSH · ${name && name.length > 0 ? name : `${matched.username}@${matched.host}:${matched.port}`}`;
+  }, [activeHostConnectionId, sshConnections]);
   const workspaceBindingChip = useMemo<WorkspaceBindingChipState>(
     () => ({
       label: effectiveWorkingDirectory
         ? getPathBasename(effectiveWorkingDirectory, effectiveWorkingDirectory)
         : UNBOUND_WORKSPACE_LABEL,
       fullPath: effectiveWorkingDirectory,
+      hostLabel: workspaceHostLabel,
       ...(canAdjustWorkspaceBinding ? { onSelect: requestWorkspaceBindingChange } : {}),
     }),
-    [canAdjustWorkspaceBinding, effectiveWorkingDirectory, requestWorkspaceBindingChange],
+    [
+      canAdjustWorkspaceBinding,
+      effectiveWorkingDirectory,
+      requestWorkspaceBindingChange,
+      workspaceHostLabel,
+    ],
   );
 
   /** 「不绑定工作区」：解除当前绑定；已有会话时同步清空网关侧 metadata。 */
@@ -3476,6 +3506,14 @@ export default function ChatPage() {
     latestCompaction: compactions[0] ?? null,
     onDismissStreamError: () => setStreamError(null),
     onRetryStreamError: handleRetryLastFailedTurn,
+    // 错误条上的「继续对话」：发一条新的用户轮次让 agent 接着往下做。
+    // 与「重试」的区别是**不重放失败的那一轮**——失败轮次通常已经产出了部分
+    // 内容，用户想要的多半是「继续」而不是「从头再跑」。发送本身会经
+    // `runSendMessage` 的 `setStreamError(null)` 把错误条收掉；被单飞闩挡下时
+    // 返回 false 并给出 toast，错误条保持可见（这正确：没有新轮次就不该消失）。
+    onContinueStreamError: () => {
+      void sendMessage('继续');
+    },
     streamRetryProgress: attachRetryProgress,
     sessionRunQueue,
     checkpointCount: compactions.length,
@@ -3724,6 +3762,7 @@ export default function ChatPage() {
                 browserPreviewUrl={browserPreviewUrl}
                 onBrowserPreviewUrlChange={setBrowserPreviewUrl}
                 workspacePath={uiWorkspaceScope}
+                browserScopeKey={browserScopeKey}
                 activeTab={editorPaneTab}
                 onTabChange={setEditorPaneTab}
                 fullScreen={editorFullScreen}
@@ -3949,6 +3988,7 @@ export default function ChatPage() {
                   browserPreviewUrl={browserPreviewUrl}
                   onBrowserPreviewUrlChange={setBrowserPreviewUrl}
                   workspacePath={uiWorkspaceScope}
+                  browserScopeKey={browserScopeKey}
                   activeTab={editorPaneTab}
                   onTabChange={setEditorPaneTab}
                   fullScreen={editorFullScreen}

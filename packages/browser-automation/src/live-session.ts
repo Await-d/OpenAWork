@@ -932,6 +932,23 @@ export class BrowserLiveSession {
         });
         return;
       }
+      case 'touch': {
+        // 触摸输入（移动端手指滑动 / 点按 / 多指）：直接透传当前触点集合，由
+        // Chromium 自己处理滚动、惯性、touch 事件与双指手势。`touchEnd` 的
+        // `points` 是抬手后剩余的触点（单指为空数组），CDP 按差集推断抬起的是谁。
+        await cdp.send('Input.dispatchTouchEvent', {
+          type: event.type,
+          touchPoints: event.points.map((point) => ({
+            x: point.x,
+            y: point.y,
+            ...(point.id !== undefined ? { id: point.id } : {}),
+            ...(point.radiusX !== undefined ? { radiusX: point.radiusX } : {}),
+            ...(point.radiusY !== undefined ? { radiusY: point.radiusY } : {}),
+            ...(point.force !== undefined ? { force: point.force } : {}),
+          })),
+        });
+        return;
+      }
       case 'key': {
         await cdp.send('Input.dispatchKeyEvent', {
           type: event.type,

@@ -44,6 +44,18 @@
  * 真正的 `.gitignore` / agentignore 语义由 `AgentIgnoreManager` 按工作区根处理，
  * 这里只处理与具体项目无关的通用依赖目录；committed 源码目录（如 `bin`、`obj`）
  * 绝不进入任一集合。
+ *
+ * ## `.gitignore` 只管「不提交」，不管「看不看得见」
+ *
+ * `@` 索引（`/workspace/files/search`）的剪枝判据是「硬编码集合 + 访问控制」
+ * （`shouldProtect`：内置敏感模式 + `.agentignore` + 全局 + runtime），
+ * **`.gitignore` 不参与**。它表达的是「这些内容不进版本库」，而不是「用户不该
+ * 在工作台里看到」——用前者推导后者，会让 `temp/`、`dist/`、`deploy/` 这类目录
+ * 在 `@` 里整片消失且没有任何解释。放开后产物目录会真的进索引（本仓库实测
+ * `temp/` 796 条、`apps/web/dist/` 1791 条），配额（默认 20000）因此更早被吃满、
+ * BFS 尾部的深层源码更早被截断——这是明确的取舍，不要为省配额把 `.gitignore`
+ * 加回来。访问控制不受影响：`.gitignore` 命中的文件仍然能被列出，但 content
+ * 的 read / write / edit 由 `shouldProtect` 那条链路决定。
  */
 
 /** agent 文件遍历工具的 denylist：仅 VCS 元数据与依赖目录，语义不得变更。 */

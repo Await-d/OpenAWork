@@ -42,8 +42,10 @@ import {
   listMessagesWithPartsByTurnLimit,
   listPartRowsByMessageIds,
   findToolPartByCallID,
+  streamMessagesWithParts,
   transitionToolToRunning,
 } from './message-store-v2.js';
+import { filterCompacted } from './message-to-model-messages.js';
 import {
   emitEvent,
   MessageEvents,
@@ -169,6 +171,7 @@ export function v2ToV1Message(withParts: MessageWithParts): Message {
           type: 'text',
           text: part.text,
           ...(part.synthetic ? { synthetic: true } : {}),
+          ...(part.metadata ? { metadata: part.metadata } : {}),
         });
         break;
       case 'reasoning': {
@@ -735,6 +738,7 @@ export function appendSessionMessageV2(input: {
         type: 'text',
         text: c.text,
         ...(c.synthetic ? { synthetic: true } : {}),
+        ...(c.metadata ? { metadata: c.metadata } : {}),
       };
       emitEvent({
         definition: MessageEvents.PartCreated,
@@ -1064,6 +1068,33 @@ export function listSessionMessagesV2(input: {
     .filter((message) => {
       if (!statusSet) return true;
       // message.info.status defaults to 'final' when unset for backward compatibility
+      const status = message.info.status ?? 'final';
+      return statusSet.has(status);
+    })
+    .map((message) => v2ToV1Message(message))
+    .filter((message) => message.content.length > 0);
+}
+
+/**
+ * 读取「当前活跃历史」的 V1 消息视图（已按最近压缩边界投影）。
+ *
+ * 压缩边界选择 / 摘要输入 / 原生前缀重建必须用这份视图，而不是
+ * `listSessionMessagesV2` 的原始全量历史：原始列表里已摘要过的旧消息与
+ * compaction marker 仍参与 tail 选择，边界会落到 marker 附近，导致压缩请求
+ * 无法复用会话前缀（prompt cache 命中归零）且反复重压旧历史。
+ */
+export function listActiveSessionMessagesV2(input: {
+  sessionId: string;
+  userId: string;
+  statuses?: string[];
+}): Message[] {
+  const statusSet = input.statuses ? new Set(input.statuses) : null;
+  const activeMessages = filterCompacted(
+    streamMessagesWithParts({ sessionId: input.sessionId, userId: input.userId }),
+  );
+  return activeMessages
+    .filter((message) => {
+      if (!statusSet) return true;
       const status = message.info.status ?? 'final';
       return statusSet.has(status);
     })

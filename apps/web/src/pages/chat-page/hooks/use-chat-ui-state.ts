@@ -7,7 +7,7 @@
  * - 编辑器分屏（splitPos / splitDragging / 容器 ref）
  * - 编辑器模式 + saving 标志
  * - 编辑器 pane 当前 tab（按 workspace 隔离）
- * - 内置浏览器预览 URL（按 workspace 隔离）+ active 标志
+ * - 内置浏览器预览 URL（按会话隔离）+ active 标志
  * - 快捷终端开关（按 workspace 隔离）
  * - 工作区选择器弹窗、伴侣面板触发信号
  * - 滚动相关 refs + 显示"回到底部"按钮的状态
@@ -49,6 +49,11 @@ export interface UseChatUiStateOptions {
    * 会话级作用域，避免读取欢迎页的 `__default__` 桶。
    */
   uiWorkspaceScope?: string | null;
+  /**
+   * 浏览器预览的会话作用域键（由 {@link resolveBrowserPreviewScopeKey} 生成）。
+   * 未传时（兼容旧调用 / 单测）归入 `__default__` 桶。
+   */
+  browserPreviewScopeKey?: string | null;
 }
 
 export interface ChatUiState extends ChatSidebarLayout {
@@ -92,11 +97,11 @@ export interface ChatUiState extends ChatSidebarLayout {
   editorPaneTab: ChatEditorPaneTab;
   setEditorPaneTab: (tab: ChatEditorPaneTab) => void;
 
-  // ─── 浏览器预览（按 workspace 持久化） ─────────────────────────────────
+  // ─── 浏览器预览（按会话持久化） ────────────────────────────────────────
   browserActive: boolean;
   setBrowserActive: (v: boolean) => void;
   browserPreviewUrl: string | null;
-  /** 写入当前 workspace 下的预览 URL；非 null 时同时把 browserActive 置 true。 */
+  /** 写入当前会话的预览 URL；非 null 时同时把 browserActive 置 true。 */
   setBrowserPreviewUrl: (url: string | null) => void;
 
   // ─── 快捷终端（按 workspace 持久化） ───────────────────────────────────
@@ -137,9 +142,25 @@ export function resolveChatUiWorkspaceScope(
   return sessionId ? `__session__:${sessionId}` : null;
 }
 
+/**
+ * 浏览器预览（预览 URL / 标签页历史 / 一次性打开请求）的会话作用域键。
+ *
+ * 不能再复用 workspaceScope：同一工作区下可能同时存在多个会话，按 workspace 归桶
+ * 会让不同会话共享同一个预览 URL 与标签历史（B 会话里看到 A 打开过的页面）。
+ * 没有会话 id 的草稿页落 `__default__`。
+ */
+export function resolveBrowserPreviewScopeKey(sessionId: string | null | undefined): string {
+  const normalized = typeof sessionId === 'string' ? sessionId.trim() : '';
+  return normalized.length > 0 ? `__session__:${normalized}` : '__default__';
+}
+
 export function useChatUiState(options: UseChatUiStateOptions): ChatUiState {
-  const { effectiveWorkingDirectory, uiWorkspaceScope } = options;
+  const { effectiveWorkingDirectory, uiWorkspaceScope, browserPreviewScopeKey } = options;
   const persistenceWorkspaceScope = uiWorkspaceScope ?? effectiveWorkingDirectory;
+  const browserPreviewScope =
+    typeof browserPreviewScopeKey === 'string' && browserPreviewScopeKey.trim().length > 0
+      ? browserPreviewScopeKey.trim()
+      : '__default__';
 
   // ── 右侧面板 ────────────────────────────────────────────────────────────
   // zustand 接口只接受具体值；这里用 useCallback 包一层，让消费方可以
@@ -205,21 +226,18 @@ export function useChatUiState(options: UseChatUiStateOptions): ChatUiState {
     [persistenceWorkspaceScope, setEditorPaneTabForWorkspace],
   );
 
-  // ── 浏览器预览（workspace-keyed） ──────────────────────────────────────
+  // ── 浏览器预览（session-keyed） ────────────────────────────────────────
   const browserActive = useUIStateStore((s) => s.browserActive);
   const setBrowserActive = useUIStateStore((s) => s.setBrowserActive);
-  const browserPreviewUrlByWorkspace = useUIStateStore((s) => s.browserPreviewUrlByWorkspace);
-  const setBrowserPreviewUrlForWorkspace = useUIStateStore(
-    (s) => s.setBrowserPreviewUrlForWorkspace,
-  );
-  const browserWorkspaceKey = editorPaneWorkspaceKey; // 同一桶语义
-  const browserPreviewUrl = browserPreviewUrlByWorkspace[browserWorkspaceKey] ?? null;
+  const browserPreviewUrlBySession = useUIStateStore((s) => s.browserPreviewUrlBySession);
+  const setBrowserPreviewUrlForSession = useUIStateStore((s) => s.setBrowserPreviewUrlForSession);
+  const browserPreviewUrl = browserPreviewUrlBySession[browserPreviewScope] ?? null;
   const setBrowserPreviewUrl = useCallback(
     (url: string | null) => {
-      setBrowserPreviewUrlForWorkspace(persistenceWorkspaceScope, url);
+      setBrowserPreviewUrlForSession(browserPreviewScope, url);
       if (url) setBrowserActive(true);
     },
-    [persistenceWorkspaceScope, setBrowserActive, setBrowserPreviewUrlForWorkspace],
+    [browserPreviewScope, setBrowserActive, setBrowserPreviewUrlForSession],
   );
 
   // ── 快捷终端（workspace-keyed） ────────────────────────────────────────

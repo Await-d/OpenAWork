@@ -15,8 +15,9 @@
  * 只有显式设 `OPENAWORK_ENABLE_READ_BEFORE_EDIT=1` 才启用。记账与查询本身保留——
  * 它们仍是「模型是否读过这个文件」的可用证据，取消强制不等于要把证据一起删掉。
  */
-import { sqliteAll, sqliteRun } from '../infra/db.js';
+import { sqliteAll } from '../infra/db.js';
 import { logGatewayWarn } from '../infra/gateway-logger.js';
+import { recordFileBaselineSync } from './session-file-conflict-guard.js';
 
 /**
  * 旧会话兜底窗口。
@@ -42,12 +43,8 @@ export function recordFileRead(sessionId: string, filePath: string): void {
     return;
   }
   try {
-    sqliteRun(
-      `INSERT INTO session_file_reads (session_id, path, read_at)
-       VALUES (?, ?, ?)
-       ON CONFLICT(session_id, path) DO UPDATE SET read_at = excluded.read_at`,
-      [sessionId, filePath, Date.now()],
-    );
+    // 同步记录读取基线（mtime/size/sha256）：它是跨会话写冲突门的比较依据。
+    recordFileBaselineSync(sessionId, filePath);
   } catch (error) {
     logGatewayWarn('[session-file-reads] 记录 read 证据失败，已跳过：', error);
   }

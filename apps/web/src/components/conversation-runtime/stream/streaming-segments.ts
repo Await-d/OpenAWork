@@ -357,9 +357,15 @@ export function applyToolResultToStreamingSegment(
       ...(toolResult.attachments && toolResult.attachments.length > 0
         ? { attachments: toolResult.attachments }
         : {}),
+      // 审批标记必须**随结果一起收口**：上一拍（撞审批）写下的
+      // `pendingPermissionRequestId` 若在新结果里被省略后仍原样保留（旧实现只在
+      // 「新结果带了」时才写），批准后续跑的终态分片就会永久带着它 ——
+      // `requiresVisibleToolPart` 因此恒为真，折叠段永远显示「进行中」且无法折叠
+      // （「执行完了但界面一直卡在正在执行」）。不带 = 不再等待审批，与
+      // `hasActivePendingPermissionRequest` 的判据同口径。
       ...(toolResult.pendingPermissionRequestId !== undefined
         ? { pendingPermissionRequestId: toolResult.pendingPermissionRequestId }
-        : {}),
+        : { pendingPermissionRequestId: undefined }),
       ...(toolResult.resumedAfterApproval ? { resumedAfterApproval: true } : {}),
     };
   }

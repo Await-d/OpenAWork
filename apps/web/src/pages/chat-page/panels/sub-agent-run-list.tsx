@@ -763,9 +763,26 @@ export function SubAgentRunList({
          * 让列表比消息区低一档，不误导也不抖动。
          */
         top: 'var(--chat-pinned-question-height, 34px)',
-        // 折叠后容器高度收缩为表头高度、宽度收缩为内容宽（迷你胶囊），
-        // 避免占满整列、遮挡消息区点击。
-        bottom: collapsed ? 'auto' : 0,
+        /*
+         * 高度只由内容决定，**任何状态都不拉伸到底部**（`bottom` 恒为 `auto`）。
+         *
+         * 曾经的展开态是 `bottom: 0`：浮层以 200px 宽占满消息区左栏的**整列高度**，
+         * 又带 `pointerEvents: auto`。指针落在这条竖带上时滚轮先被它吃掉；条目不满
+         * 一屏时它自身也无处可滚，而浏览器只在**祖先链**上做滚动衔接 —— 消息滚动区
+         * 是它的**兄弟**节点，永远收不到这次滚轮。表现就是「列表一展开消息就读不动，
+         * 收起才能滚」。
+         *
+         * 现在：条目少 → 只占列表自身那一块；条目多 → 由 `maxHeight` 封顶并在浮层
+         * 内部滚动（`overflowY: auto`，保留原有能滚长列表的能力），列的下方 / 右侧
+         * 始终留给消息区滚动。封顶取「可用高度的 70% 与（列高 − 顶部让位 − 内边距）
+         * 的较小值」：既不会顶到列底，也不会因为 34px 让位而在矮视口里溢出。
+         *
+         * 折叠态本来就只占表头高度、宽度收成内容宽（迷你胶囊），这里一并写清楚。
+         */
+        bottom: 'auto',
+        maxHeight: collapsed
+          ? undefined
+          : 'min(70%, calc(100% - var(--chat-pinned-question-height, 34px) - 24px))',
         width: collapsed ? 'auto' : 200,
         zIndex: 10,
         display: 'flex',

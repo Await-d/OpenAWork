@@ -90,6 +90,8 @@ export type {
   DiffChangeBlock,
   DiffToken,
   UnifiedCodeDiffChangeNavigation,
+  UnifiedCodeDiffLineCommentTarget,
+  UnifiedCodeDiffLineComments,
   UnifiedCodeDiffProps,
   UnifiedCodeDiffSummary,
 } from './tools/UnifiedCodeDiff.js';

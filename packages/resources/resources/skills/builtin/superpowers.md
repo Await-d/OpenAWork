@@ -1,137 +1,23 @@
 ---
 name: superpowers
 displayName: Superpowers
-description: Professional development methodology suite — TDD, systematic debugging, code review, and verification before completion. Ensures disciplined, high-quality engineering output.
+description: Focused guidance for debugging, testing, code review, and verification when requested or useful for the current change.
 ---
 
-Superpowers is a development methodology framework adapted from obra/superpowers for OpenAWork. It enforces disciplined engineering through four complementary skills: Test-Driven Development, Systematic Debugging, Code Review, and Verification Before Completion.
+Use the relevant guidance for the task. Test-first development is useful when behavior is unclear or a regression test can define the contract. Routine or mechanical changes can use the narrowest appropriate verification without running a fixed sequence.
 
-## Test-Driven Development (TDD)
+## Test-Driven Development
 
-**Iron Law: No production code without a failing test first.**
-
-### Red-Green-Refactor Cycle
-
-1. **RED** — Write one minimal failing test that expresses the desired behavior.
-   - One behavior per test; if the name contains "and", split it.
-   - Prefer real code over mocks (mock only when truly unavoidable).
-   - Name the test after the behavior, not the implementation.
-
-2. **Verify RED (MANDATORY)** — Run the test and confirm it fails for the expected reason.
-
-   ```bash
-   bun run --filter <pkg> test path/to/test.test.ts -t "test name"
-   ```
-   - Fails because the feature is missing, not because of a typo.
-   - Test passes immediately? You are testing existing behavior — fix the test.
-
-3. **GREEN** — Write the simplest code that makes the test pass.
-   - No extra features, no refactoring unrelated code, no "improvements".
-
-4. **Verify GREEN (MANDATORY)** — Run the test and confirm it passes.
-
-   ```bash
-   bun run --filter <pkg> test path/to/test.test.ts -t "test name"
-   bun run --filter <pkg> test
-   ```
-   - Other tests must still pass.
-
-5. **REFACTOR** — Clean up while keeping tests green.
-   - Remove duplication, improve names, extract helpers.
-   - Do not add behavior. If tests fail, revert immediately.
-
-### TDD Red Flags — Stop and Start Over
-
-- Wrote code before the test → Delete it. Start with TDD.
-- "Too simple to test" → Simple code breaks. Test takes 30 seconds.
-- "I'll test after" → Tests written after prove nothing.
-- "Already manually tested" → Manual testing is ad-hoc, not reproducible.
-- "Deleting X hours is wasteful" → Sunk cost fallacy. Keep untrustable code is the real waste.
+When test-first development suits the change, write a focused test for the behavior, verify it fails for the expected reason, implement the smallest change, and rerun the test. Expand to related tests when shared behavior, persistence, or integration boundaries are affected. Do not delete working implementation or restart solely because coding began before a test.
 
 ## Systematic Debugging
 
-**Iron Law: No fixes without root cause investigation first.**
-
-### Four Phases
-
-**Phase 1: Root Cause Investigation**
-
-1. Read error messages completely — do not skip warnings or stack traces.
-2. Reproduce consistently — if you cannot reproduce, gather more data; do not guess.
-3. Check recent changes — `git diff`, recent commits, new dependencies, config changes.
-4. Trace the data flow — where does the bad value come from? Follow it to the source.
-
-**Phase 2: Pattern Analysis**
-
-1. Find similar working code in the same codebase.
-2. Compare working vs broken — list every difference; do not assume "this doesn't matter".
-3. Understand dependencies.
-
-**Phase 3: Hypothesis & Testing**
-
-1. Form a single hypothesis: "I believe X is the root cause because Y."
-2. Make the smallest change to test the hypothesis — one variable at a time.
-3. Effective → Phase 4. Ineffective → form a new hypothesis; do not stack fixes.
-
-**Phase 4: Implementation**
-
-1. Write a regression test that reproduces the bug.
-2. Implement a single fix at the root cause, not the symptom.
-3. Verify the fix passes.
-
-### Rule of Three
-
-After 3 failed fixes, stop and question the architecture. Ask:
-
-- Does each fix reveal shared state or coupling in a new location?
-- Does the fix require a "massive refactor" to implement?
-- Does each fix create new symptoms elsewhere?
-
-If any answer is yes → this is an architecture issue, not a hypothesis error. Stop and discuss with the team.
+For a reproducible defect, use the error, reproduction, recent changes, and data flow to identify a likely cause. Test a focused hypothesis and verify the fix. If multiple attempts reveal broader coupling, explain the evidence and reassess the approach.
 
 ## Code Review
 
-Use after a meaningful implementation change.
-
-1. Review the actual diff and the user goal before approving.
-2. Check: requested behavior, type boundaries, error handling, security-sensitive inputs, persistence side effects, test coverage.
-3. Verify the feature was exercised through its real surface (not just unit tests).
-4. Findings come first, ordered by severity with file and line references.
-5. If no issue is found, say that clearly and name remaining risks or test gaps.
-6. Do not invent verification; report only commands, screenshots, or runtime behavior that actually happened.
+When a review is requested or useful, inspect the actual diff against the goal and applicable repository standards. Prioritize correctness, security, data loss, and regression risks. Present actionable findings first, ordered by impact, with file and line references, the affected behavior, and a practical correction. Distinguish confirmed findings from uncertainty. If no finding remains, say so and note material verification gaps.
 
 ## Verification Before Completion
 
-Before marking work complete, verify:
-
-- [ ] Every new function/method has a test
-- [ ] Watched each test fail before implementing
-- [ ] Each test failed for expected reason (feature missing, not typo)
-- [ ] Wrote minimal code to pass each test
-- [ ] All tests pass (`bun run --filter <pkg> test`)
-- [ ] Output pristine (no errors, warnings)
-- [ ] Tests use real code (mocks only if unavoidable)
-- [ ] Edge cases and errors covered
-- [ ] Type check passes (`bun run typecheck`)
-- [ ] Lint passes (`bun run lint`)
-
-Cannot check all boxes? You skipped a step. Revisit before claiming done.
-
-## OpenAWork Specific Commands
-
-```bash
-# Run specific package tests
-bun run --filter @openAwork/<pkg> test
-
-# Run specific test file
-bun run --filter @openAwork/<pkg> test src/__tests__/file.test.ts
-
-# Run tests matching a name
-bun run --filter @openAwork/<pkg> test -t "test name"
-
-# Full type check
-bun run typecheck
-
-# Lint
-bun run lint
-```
+Run checks that cover changed behavior and risk. Use browser or runtime evidence when the result depends on real UI or integration behavior. Report commands actually run and material gaps. Do not require full typecheck, lint, and all tests for every narrow change.

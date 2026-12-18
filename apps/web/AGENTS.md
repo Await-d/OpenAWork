@@ -100,6 +100,7 @@ src/
 - **会话的写操作必须走广播，不能只刷新自己那个 `useSessions` 实例**（`utils/session/session-list-events.ts` 的 `requestSessionListRefresh`）：`useSessions` 在工作台里是**多实例常驻**的（融合侧栏 / 顶栏标签栏 / 移动端面板 / 被无上限缓存的首页，最多 4 个），每个实例各自持有 `sessions` / `extraSessions` / `pinnedExtraSessions` 三份 state；`loadSessionListSingleFlight` 只合并「并发在途」的请求，**不共享结果**。所以任何写操作（重命名 / 删除）只 `setSessions` 本地、或只 `fetchSessions()` 本地，都会留下「侧栏已经改了名、顶部标签还是旧标题」「管理页删掉了、侧栏行还在」这类两侧不一致——轻则等下一拍 15s 兜底刷新，重则**永远不收敛**（历史页 `extraSessions` 只由 `loadMoreSessions` 写，兜底刷新根本不覆盖它）。四条口径：① 改名要同时改**三段**列表（`setSessions` / `setExtraSessions` / `setPinnedExtraSessions`）——置顶补齐段与历史页里的同一条会话否则会停在旧标题；② 写完调 `requestSessionListRefresh()`，**不要**再各自 `void fetchSessions()`：那只刷新自己（两侧仍不一致）且会多打一次请求；③ 会话管理页（`SessionsPage`）有独立的取数路径与独立的 `commitRename` / `deleteSession`，同样必须广播；④ 只读路径不受影响：`subscribeSessionCreated` / `subscribeSessionRunState` 本来就是全局总线，所有实例同帧收到。回归：`useSessions.test.tsx` 的「改名成功会广播刷新，并同步第一页 / 置顶补齐 / 历史页三段列表」。
 - **状态点（图标角上那个圆点）的判定只有一处**（`utils/session/session-state-label.ts` 的 `resolveSessionStatusDot` / `formatSessionStatusDotLabel`）：侧栏会话行（`SessionRowIcon`）与顶栏标签（`TitlebarTab`）共用同一份。曾经两处各写一段——侧栏是 `state === 'idle' && error`、顶栏是「非 running/paused 且 error」——同一条会话可能一个亮红点、一个不亮。口径：`running` / `paused` **优先**（它们描述「此刻」，上一轮结论让位）；失败只在「没在跑」时才有意义（失败后 `state_status` 已回落 `idle`）；未知状态值按「没在跑」处理，不吞掉红点。视觉（尺寸 / 阴影 / 动画）可以两处不同，**判定与 aria 文案必须同源**。回归：`session-state-label.test.ts`。
 - **折叠行标题必须中文，且「有专用卡片」不等于绕过摘要**：`naturalLanguageSummary`（`tool-call/shared/natural-language-summary.ts`）的通用回退是 `已执行了 <工具名>`，任何没写分支的工具都会把 `run_bash_in_background` / `subagent` 这样的英文名直接摊给用户。新增网关工具时的**固定顺序**：① 先在 `natural-language-summary-coverage.test.ts` 的清单里补名字（该清单是 `MODEL_VISIBLE_GATEWAY_TOOLS` 的手工台账——web 不反向依赖 gateway 服务包，无法自动同步）；② 再在实现里写分支。反过来就会漏。三条容易误判的边界：**有专用展开卡片的工具，折叠行标题仍出自这里**（`subagent` → Task 卡，`generate_image` / `generate_audio` / `convert_media` / `extract_video_frame` → 各自媒体卡）；`bash_output` / `bash_kill`（持久终端进程）与 `background_output` / `background_cancel`（子代理任务）是两套对象，文案不得互相套用；文案还要能被 `toolCallSummary` 的 `/^(?:已)?(运行)了?/` 进行时改写正则识别——写成「已在后台运行了命令」会让运行中显示成自相矛盾的「已在后台…了」，正确写法是「已运行了后台命令」。
+- **折叠段「进行中」只认运行态，审批标记必须随结果收口**：`summarizeExecutionSegment` 的 `active`（折叠头「进行中」标签）只能由 `hasRunningProcessItem`（`status === 'running' || 'paused'`）判定 —— 不能复用 `hasForcedVisibleProcessItem`（它把失败 / compaction / 已结算提问也算「必须可见」），否则段内出现过一次失败调用，折叠头就永久显示「进行中」。配套：`applyToolResultToStreamingSegment`（`conversation-runtime/stream/streaming-segments.ts`）应用 `tool_result` 时**必须显式清掉**上一拍留下的 `pendingPermissionRequestId`（新结果不带时置 `undefined`，不能「只增不减」）—— 残留会让 `requiresVisibleToolPart` 恒真（折叠段永远展开且不可折叠），并让 `clearResolvedPendingPermissionFromMessage` 把已结算的 tool part 整段删掉。回归：`streaming-segments.test.ts` 的「批准后的终态结果必须清掉上一拍的 pendingPermissionRequestId」、`summarize-execution-segment.test.ts` 的「失败的工具是终态，不得让摘要一直显示进行中」。
 - **提问工具的流内显隐只有一个裁决处**：`AskUserQuestion`（网关名 `question`）在**等待回答期间**不得在消息流里产出任何工具条目——包括入参未收全时的骨架卡，唯一入口是 composer 上方的 `InlineQuestionPanel`。判据收在 `tool-call/shared/question-tool-suppression.ts` 的 `shouldSuppressQuestionToolCall`，`tool-call-display.tsx`、`ChatPageSections.tsx` 的 `renderToolCallContent`（**必须早于 `isToolInputPending`**）与 `AssistantPartsContent` 的 parts 预过滤三处共用同一函数。**结算后必须恢复可见**（有 `output` / `isError` / `completed` / `failed` 任一信号即不再抑制）：历史会话没有 pending panel，那条只读问答摘要（`question-answer-preview`）是回看「当时问了什么、答了什么」的唯一依据，禁止为了「干净」把已结算的条目也藏掉。
 - **服务端命令的异步响应必须按会话归属落库**（`pages/chat-page/conversation/composer/server-command-item.ts`）：`/compact` 这类 server 命令的 `onEvents` / `onCard` 都在 `await` 之后才触发，而它们写的是**当前转录**——请求在途期间用户完全可以切到另一个会话，切走后落库就会把原会话的压缩卡片写进新会话（现场：切过去的会话从没压缩过，却挂着「已压缩上下文」；污染还会被 `sessionViewCache` 一起缓存，切回来仍在）。归属判定收在 `executeServerCommand` 的 `isSessionActive`，两个调用点各自传 `activeSessionRef.current === sessionId`（`use-chat-ui-actions.ts` 的菜单入口、`run-pre-stream-command.ts` 的输入框回车入口），`await` 之后的回调先问一次、false 就整段丢弃；**`await` 之前的乐观事件必须照常推送**（它属于发起会话，此刻仍是它）。新增 server 命令或新的调用点时不得绕过这个参数。
 - **新建会话必须本地先插入列表，且刷新不得复用过期的在途请求**（`utils/session/session-list-events.ts` + `hooks/workspace/useSessions.ts` + `pages/chat-page/hooks/run-ensure-session.ts`）：侧栏看见新会话**不能**只靠「创建后广播一次刷新 → 等 `GET /sessions` 回包」——该往返要对每条会话做 runtime reconcile，会话多 / 库大时可达数秒，用户看到的就是「发出首条消息后侧栏里没有这个会话」。两条不变量：① `runEnsureSession` 在创建成功后**先** `publishSessionCreated`（本地置顶插入，`title: null`），**再** `requestSessionListRefresh()`（权威刷新覆盖），顺序不可反；② 刷新事件携带 `requestedAtMs`（`performance.now()`），`loadSessionListSingleFlight` 只允许复用 `startedAtMs >= requestedAtMs` 的在途请求——复用一条「写入之前就发出」的请求等于把旧快照当刷新结果，窗口会一直延续到下一次兜底刷新（手写裸 `Event` 不带 detail 时按「此刻」处理，最保守）。另：`publishSessionCreated` 跑在发送路径上，非法 id 只能静默跳过，不能把「列表没刷新」升级成「发消息失败」。
@@ -175,6 +176,20 @@ bun run --filter @openAwork/web test       # 全量单测（必须走这个入�
 > 这个报错看起来像「仓库的 React 19 兼容性坏了」，实际只是调用方式不对。单文件调试同样要带：
 > `npx cross-env NODE_ENV=test vitest run <file>`。
 
+> **生产构建的 Node 堆上限是 5120 MB（不是 8192），改了要先在本机实测。**
+>
+> vite 构建（`tsc -b` + rollup + PWA）实测峰值约 **7.1 GB RSS**，而这台机器只有 20 GB：本机部署
+> 脚本在暂存目录里跑构建时，峰值叠加网关（约 1.7 GB）、AILinkMarket 的 .NET 进程（约 4 GB）后
+> 触发系统级 OOM，内核先杀网关 cgroup 里的 `chrome-headless`，再 SIGKILL 网关主进程 —— 现场就是
+> 「构建退出码 1，服务被 systemd 判 oom-kill 后重启」。把上限降到 5120 后峰值降到约 **5.9 GB**，
+> 少约 1.2 GB，构建结果与 8192 完全一致（chunk 名 / PWA 预缓存条目相同）。
+>
+> 不要继续往下压：3072 会在 rollup 阶段报
+> `FATAL ERROR: Ineffective mark-compacts near heap limit` 直接失败；4096 能过，但离堆耗尽只剩
+> 约 40 MB 余量（RSS 5.18 GB），任何一次依赖增大都会翻车。5120 是「实测最小可用值 + 一档余量」。
+> 上界仍是内存安全阀：它只限制 V8 老生代，进程真实 RSS（含 esbuild / rollup 的原生内存）恰好
+> 高出约 0.8–0.9 GB，因此 5120 对应的物理占用上限约 6 GB，不再把整机吃穿。
+
 ### 真实浏览器验收 harness（`harness/`）
 
 `harness/` 是**开发期验收目录**，不参与构建、不被 `src/` 导入，用于在**真实 Chromium** 里
@@ -209,64 +224,36 @@ NODE_PATH=packages/browser-automation/node_modules bun apps/web/harness/skills-c
 
 ## 代码组织规则
 
-### 文件体积限制
+### 文件体积与职责拆分
 
-- **单文件行数上限：1500 行**。1300–1500 行为预警区间，应主动评估拆分；超过 1500 行必须立即拆分，不得以任何理由豁免。
-- 拆分时优先按**职责边界**切分，而非随机截断：
-  - UI 渲染逻辑 → 独立子组件
-  - 数据获取 / 副作用 → 独立 hook（`use*.ts`）
-  - 纯计算 / 格式化 → `utils/` 工具函数
-  - 常量 / 枚举 → `constants/` 或同级 `*.constants.ts`
-
-### 组件提取原则
-
-- **复杂 UI 优先组件化**：单个渲染块超过 80 行、或包含 3 层以上嵌套 JSX，必须提取为独立组件。
-- **通用功能必须组件化**：在 2 个及以上页面/组件中重复出现的 UI 片段，提取到 `@openAwork/shared-ui` 或本地 `src/components/`。
-- 提取规则：
-  - 页面级子区域 → `src/components/<PageName>/` 子目录
-  - 跨页面通用组件 → `src/components/` 或上报至 `packages/shared-ui/src/`
-  - 与业务无关的纯展示组件 → 优先放 `shared-ui`
-
-### 拆分检查清单（提交前自查）
-
-在提交涉及页面/组件的改动前，确认以下各项：
-
-[ ] 当前文件是否超过 1500 行？→ 超过则必须拆分后再提交（1300–1500 行应主动评估）
-[ ] 是否有可提取为独立组件的渲染块（>80 行 或 >3 层嵌套）？
-[ ] 是否有在其他页面已存在的相似 UI 逻辑？→ 合并为共享组件
-[ ] 拆出的 hook/util 是否有对应单元测试？
-[ ] 若为大型页面（如 ChatPage），是否优先按自治状态域拆成 `hooks/` + `conversation/*` helper，而不是继续向主页面堆逻辑？
-
-### 反模式（禁止）
-
-- 禁止在单个页面文件中堆砌多个独立功能的完整实现——每个功能域独立文件。
-- 禁止用注释分隔替代文件拆分（`// ====== Section A ======`）——这是拆分信号，不是解决方案。
-- 禁止因"暂时"而跳过拆分——技术债从第一次妥协开始累积。
+- 单文件行数上限为 1500 行。1300 行起评估拆分，超过 1500 行必须拆分，不以例外登记豁免。
+- 按职责边界拆分：UI 渲染归独立子组件；数据获取与副作用归 `use*.ts` hook；纯计算与格式化归工具模块；常量、枚举与类型归对应的 `*.constants.ts`、`*.types.ts` 或现有目录约定。
+- 页面子区域放入对应页面组件目录；跨页面组件放入 `src/components/` 或 `packages/shared-ui/`；与业务无关的纯展示组件优先放在 `shared-ui`。
+- 单个渲染块超过 80 行或 JSX 嵌套超过 3 层时提取为独立组件。两个及以上页面或组件重复的 UI 片段按复用范围归并为共享组件。
+- 大型页面按自治状态域拆分到 `hooks/` 与相邻功能 helper。`ChatPage` 的主组装层保持职责清楚，具体拆分约束和既有登记见 `docs/architecture/chat-page-split-plan.md`。
+- 拆分出具有独立行为边界的 hook、工具或组件时，补充相称的单元测试。不要因为机械移动代码而要求每个文件必须先有独立测试。
+- 不用注释分隔代替职责拆分，也不因暂时原因跳过已经明确需要的拆分。
 
 ## UI 设计规范
 
 ### 核心原则
 
-- **设计质量优先**：UI 实现必须以用户体验和视觉美感为首要目标，功能完成不是降低设计标准的理由。
-- **专业工具强制使用**：所有涉及 UI 的任务必须加载专业 skill，禁止在不参考设计规范的情况下徒手堆砌样式。
-  - 视觉/布局/交互设计 → 加载 `frontend-design` skill
-  - 组件库使用（antd/shadcn）→ 加载对应 skill（`ant-design` 等）
-  - 响应式 / React 性能 → 加载 `vercel-react-best-practices` skill
-  - Web 标准与可访问性审查 → 加载 `web-design-guidelines` skill
+- 设计质量与功能完整性并重。所有 UI 延续 E · Nebula 产品视觉和现有设计系统。
+- 视觉方向、复杂布局或新的组件体系不明确时，查阅相关设计规范，并使用当前可用且适合任务的设计 skill。常规组件改动沿用现有模式和 token。
 
 ### 用户体验要求
 
-- **操作流畅性**：交互元素必须有明确的 hover / active / focus 状态，禁止裸样式按钮。
-- **视觉层次**：页面必须具备清晰的信息层级（主操作 > 次操作 > 辅助信息），禁止所有元素等权重平铺。
-- **空间节奏**：间距、字号、色彩必须遵循统一的 design token，禁止魔法数字（如 `margin: 13px`）。
-- **反馈完整性**：loading、empty、error 三态必须设计，禁止只实现 happy path。
+- 交互元素提供清晰的 hover、active、focus 状态。
+- 页面维持明确的信息层级，突出主操作，区分次级操作和辅助信息。
+- 间距、字号和色彩遵循既有 design token，不引入无依据的魔法值。
+- 为各功能实际涉及的状态提供 loading、empty、error 反馈，不能只覆盖 happy path。
+- Web 页面支持响应式布局，最低支持 375px 宽度；可交互元素具备可见的键盘焦点样式。
 
 ### 执行约束
 
-- 禁止以"先实现功能再优化样式"为由跳过设计——样式与功能同步交付。
-- 禁止复制粘贴通用 AI 生成的平庸布局——每个页面需结合实际场景做针对性设计。
-- 禁止忽略移动端适配——所有 Web 页面默认需响应式支持（最低 375px 宽度）。
-- UI 改动提交前必须经过视觉自查：对齐、间距、色彩对比度（WCAG AA 标准）。
+- 样式与功能同步交付，结合具体页面场景设计，不复制未经适配的通用布局。
+- UI 改动提交前进行视觉自查，检查对齐、间距、色彩对比度和 WCAG AA 可访问性要求。
+- 涉及共享 token、主题或基础组件时查阅 `packages/shared-ui/DESIGN-TOKENS.md`；其他改动优先检查目标组件及相邻实现。
 
 ## React 19 适配约定
 
@@ -568,6 +555,7 @@ function AgentList() {
 
 ## 禁止事项
 
+- **attach 的自动清理只清「瞬时传输错误」，不得抹掉持久化的轮次失败提示**（`pages/chat-page/hooks/use-persisted-stream-error.ts` 的 `preserveDurableStreamError`，接线在 `run-session-attach-effect.ts` 的 `terminal` / `attached` / `no_active_stream` 三处与 `attach-reconnect-handler.ts` 的 `settleAsEnded`）：错误条（含上「继续对话」按钮）是**会话级持久化**的（`sessionStorage` `chat_stream_error_<id>`，5 分钟 TTL，见 `usePersistedStreamError`），但 attach 生命周期的 `setStreamError(null)` 会顺手把它从盘里 `removeItem` —— 现场就是「错误条只在当屏可见，切换会话或刷新后连同继续对话一起消失」。判据只有两类：瞬时传输噪声（`TRANSIENT_STREAM_ERROR_PATTERNS`，如「实时流连接已断开」）由连接层清掉；其余（轮次失败）只由**用户动作**清（「知道了」/ 发送新一轮 / 重试 / 继续）。配套两条：`setStreamError` 对**同值写入**直接跳过（否则 attach 反复调用会把 5 分钟 TTL 一直续期）；新增 attach 出口时不得退回 `setStreamError(null)`。回归：`ChatPage.session-switch.test.tsx` 的「会话仍被判为 running 时，attach 流程不得清掉已持久化的轮次失败提示」「刷新后（重新挂载）仍能看到上一轮的错误提示条」「切到别的会话再切回来，错误提示条仍在」与 `use-persisted-stream-error-persistence.test.ts` 的 `preserveDurableStreamError` 三例。
 - 禁止移除 `useHasHydrated()` 守卫——会导致刷新时认证闪烁。
 - 禁止在页面文件中直接写业务逻辑——提取到 hooks 中。
 - 禁止从 `@openAwork/*/dist/` 导入——使用 workspace 入口点。

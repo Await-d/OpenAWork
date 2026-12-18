@@ -33,6 +33,53 @@ function notice(
 }
 
 describe('subagent notice request budget', () => {
+  it('replays the sent budget on a shorter prefix without expanding tools or borrowing retained messages', () => {
+    const budgetDecisions = new Map<string, 'reference' | 'drop'>();
+    const history: UnifiedMessage[] = [
+      { role: 'user', content: 'original task' },
+      {
+        role: 'assistant',
+        content: null,
+        toolCalls: [{ id: 'tool-1', name: 'read', arguments: '{}' }],
+      },
+      {
+        role: 'tool',
+        toolCallId: 'tool-1',
+        toolName: 'read',
+        content: 'large output '.repeat(5_000),
+      },
+      ...Array.from({ length: 20 }, () => notice('same-child', '任务结果'.repeat(1_000))),
+      { role: 'assistant', content: 'last selected reply' },
+    ];
+    const main = buildBudgetedModelRequest({
+      messages: [
+        { role: 'system', content: 'sent system' },
+        ...history,
+        { role: 'user', content: 'retained' },
+      ],
+      tools: [],
+      userId: 'test-user',
+      route: { model: 'test-model', contextWindow: 2_048, maxOutputTokens: 512 },
+      budgetDecisions,
+    });
+    const replay: UnifiedMessage[] = [];
+    buildBudgetedModelRequest({
+      messages: history,
+      tools: [],
+      userId: 'test-user',
+      route: { model: 'test-model', contextWindow: 128_000 },
+      replayBudget: budgetDecisions,
+      onConverted: (message) => replay.push(message),
+    });
+    expect(replay.length).toBeLessThan(history.length);
+    expect(replay[2]?.content).toContain('read_tool_output');
+    expect(replay.at(-1)?.content).toBe('last selected reply');
+    expect(extractNativeSystemFromUnifiedMessages(replay).messages).toEqual(
+      main.messages.slice(0, -1),
+    );
+    expect(JSON.stringify([...budgetDecisions])).not.toContain('任务结果');
+  });
+
   it('preserves messages and references when all notices fit', () => {
     const messages = [
       { role: 'user', content: 'Continue' },

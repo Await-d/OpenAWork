@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { isTaskToolName } from '../task/task-tools.js';
 import type {
   SyntheticMessageUnified,
@@ -82,10 +83,16 @@ function buildOmittedNotice(
   return `${openTag}\n${body}\n</${tag}>`;
 }
 
+// Only record budget decisions, never the body. Reapply them by identity, not by
+// array position: a notice can disappear and one DB turn can emit many messages.
+export type NoticeBudgetDecisions = Map<string, 'reference' | 'drop'>;
+
 export function boundSubagentNotices(
   messages: UnifiedMessage[],
   resolveBudget: (baseline: UnifiedMessage[], hasOrdinaryToolOutputs: boolean) => number,
   estimateToolOutputTokens?: (content: string) => number,
+  projection?:
+    { record: NoticeBudgetDecisions } | { replay: ReadonlyMap<string, 'reference' | 'drop'> },
 ): UnifiedMessage[] {
   let hasOrdinaryToolOutputs = false;
   const terminalByCall = new Map<string, NonNullable<ReturnType<typeof readTaskCompletion>>>();
@@ -158,6 +165,40 @@ export function boundSubagentNotices(
   if (deduplicated.some((message, index) => message !== messages[index])) messages = deduplicated;
   if (notices.length === 0 && toolCompletions.size === 0) return messages;
 
+  // Cron and legacy notices have no location. Distinguish repeated identical
+  // notices, because the budget retains the newest occurrences first.
+  const noticeKeys = new Map<number, string>();
+  if (projection) {
+    const occurrences = new Map<string, number>();
+    for (const { index, message } of notices) {
+      if (message.noticeLocation) {
+        noticeKeys.set(index, `notice:${message.noticeLocation.messageId}`);
+      } else {
+        const digest = createHash('sha256').update(message.content).digest('hex');
+        const occurrence = occurrences.get(digest) ?? 0;
+        occurrences.set(digest, occurrence + 1);
+        noticeKeys.set(index, `legacy:${digest}:${occurrence}`);
+      }
+    }
+  }
+  const budgetKey = (message: UnifiedMessage, index: number) =>
+    message.role === 'tool' ? `tool:${message.toolCallId}` : noticeKeys.get(index);
+  if (projection && 'replay' in projection) {
+    const noticeByIndex = new Map(notices.map((notice) => [notice.index, notice]));
+    return messages.flatMap((message, index) => {
+      const key = budgetKey(message, index);
+      const decision = key && projection.replay.get(key);
+      if (!decision) return [message];
+      const notice = noticeByIndex.get(index);
+      if (notice) {
+        if (decision === 'drop') return [];
+        return [
+          { ...message, content: buildOmittedNotice(notice.message, notice.openTag, notice.tag) },
+        ];
+      }
+      return [toolCompletions.get(index)?.reference ?? message];
+    });
+  }
   const noticeIndices = new Set(notices.map((notice) => notice.index));
   // Tool results cannot be dropped. Count their references in the ordinary
   // request so there is always one result for every retained tool call.
@@ -200,7 +241,11 @@ export function boundSubagentNotices(
   }
   return messages.flatMap((message, index) => {
     const replacement = selected.get(index);
-    if (replacement) return [replacement.message];
-    return noticeIndices.has(index) ? [] : [message];
+    const drop = !replacement && noticeIndices.has(index);
+    if (projection && (drop || (replacement && replacement.message !== message))) {
+      const key = budgetKey(message, index);
+      if (key) projection.record.set(key, drop ? 'drop' : 'reference');
+    }
+    return drop ? [] : [replacement?.message ?? message];
   });
 }

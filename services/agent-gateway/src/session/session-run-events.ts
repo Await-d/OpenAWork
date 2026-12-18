@@ -1,5 +1,6 @@
 import type { RunEvent, ToolCallObservabilityAnnotation } from '@openAwork/shared';
 import { buildAssistantEventMessageContent } from './assistant-event-message.js';
+import { deferCompactionWrite } from '../compaction/compaction-write-barrier.js';
 import {
   sqliteAll,
   sqliteGet,
@@ -593,15 +594,26 @@ function mirrorDisplayableRunEventAsMessage(input: {
     return;
   }
 
-  appendSessionMessage({
-    sessionId: input.sessionId,
-    userId: input.userId,
-    role: 'assistant',
-    clientRequestId: buildMirroredAssistantEventClientRequestId(input),
-    content,
-    createdAt: input.occurredAt,
-    replaceExisting: true,
-  });
+  const scope = { sessionId: input.sessionId, userId: input.userId };
+  const clientRequestId = buildMirroredAssistantEventClientRequestId(input);
+  const writeMirror = () => {
+    appendSessionMessage({
+      ...scope,
+      role: 'assistant',
+      clientRequestId,
+      content,
+      createdAt: input.occurredAt,
+      replaceExisting: true,
+    });
+  };
+  // 事件本身照常落库、广播；只有写入父会话历史的任务卡等待快照释放。
+  if (
+    input.event.type === 'task_update' &&
+    deferCompactionWrite(scope, `mirror:${clientRequestId}`, writeMirror)
+  ) {
+    return;
+  }
+  writeMirror();
 }
 
 function buildMirroredAssistantEventClientRequestId(input: {

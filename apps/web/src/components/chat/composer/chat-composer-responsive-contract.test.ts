@@ -146,6 +146,69 @@ describe('composer 小屏适配契约', () => {
   });
 });
 
+describe('图片附件预览限高（防止大图把输入框顶出视口）', () => {
+  it('预览图同时受宽度与高度约束，高度上限走可覆盖的 CSS 变量', () => {
+    expect(css).toContain('--composer-image-preview-max-height: 120px');
+    expect(css).toMatch(
+      /\.composer-image-previews img\s*\{\s*max-height:\s*var\(--composer-image-preview-max-height/,
+    );
+    // 多图横向滚动，不压缩单张缩略图。
+    expect(css).toMatch(/\.composer-image-previews > \*\s*\{\s*flex-shrink:\s*0/);
+  });
+
+  it('窄屏 / 矮视口断点逐级收紧预览高度上限', () => {
+    // 竖屏大图按宽度等比缩放后可以高达 500px+，会把输入框顶出视口；
+    // 这些断点覆盖必须存在，否则小屏上预览高度又回到桌面档的 120px。
+    const narrowBlock = readMediaBlock('(max-width: 520px)');
+    expect(narrowBlock).toContain('--composer-image-preview-max-height: 96px');
+    const compactBlock = readMediaBlock('(max-width: 480px)');
+    expect(compactBlock).toContain('--composer-image-preview-max-height: 88px');
+    const shortBlock = readMediaBlock('(max-height: 520px)');
+    expect(shortBlock).toContain('--composer-image-preview-max-height: 72px');
+    const tabletBlock = readMediaBlock('(min-width: 768px) and (max-height: 1100px)');
+    expect(tabletBlock).toContain('--composer-image-preview-max-height: 96px');
+  });
+});
+
+describe('窄屏工具条：模型控件与主操作分列两端', () => {
+  it('520 断点让左侧功能组独占一行，并拉开行 / 列间距', () => {
+    const block = readMediaBlock('(max-width: 520px)');
+    // 第一行只留左侧功能组，第二行才是「执行配置（代理 + 模型 / 思考等级）+ 主操作」。
+    expect(block).toMatch(/\.composer-toolbar \.composer-toolbar-left\s*\{\s*flex-basis:\s*100%/);
+    // 行距必须 ≥8px：模型按钮的 44px 命中区上下各扩 7px，原来的 4px 行距会让它
+    // 压到下一行的停止按钮上，点「思考等级」会误触「停止」。
+    expect(block).toMatch(
+      /\.chat-composer \.composer-toolbar\s*\{[^}]*row-gap:\s*var\(--spacing-2\)/,
+    );
+    expect(block).toMatch(
+      /\.chat-composer \.composer-toolbar\s*\{[^}]*column-gap:\s*var\(--spacing-2\)/,
+    );
+  });
+
+  it('窄屏隐藏非超限字符计数，避免把模型与主操作重新挤回上下两行', () => {
+    const block = readMediaBlock('(max-width: 520px)');
+    expect(block).toContain(
+      '.composer-toolbar-right .composer-character-count:not(.composer-character-count--over-limit)',
+    );
+  });
+
+  it('执行配置组（代理 + 模型控件）独立成组并位于主操作之前', () => {
+    const optionsStart = toolbarSource.indexOf('className="composer-toolbar-options"');
+    expect(optionsStart).toBeGreaterThanOrEqual(0);
+    const rightStart = toolbarSource.indexOf('composer-toolbar-right', optionsStart);
+    expect(rightStart).toBeGreaterThan(optionsStart);
+    const optionsBlock = toolbarSource.slice(optionsStart, rightStart);
+    expect(optionsBlock).toContain('<ComposerAgentChip');
+    expect(optionsBlock).toContain('<ChatComposerModelControls');
+  });
+
+  it('宽屏同样为模型控件与主操作留出额外间距', () => {
+    // 矮视口档会隐藏字符计数，模型设置按钮与发送 / 停止直接相邻：
+    // 基类必须给执行配置组留出右外边距，否则两者只剩工具条的 4px gap。
+    expect(css).toMatch(/\.composer-toolbar-options\s*\{[^}]*margin-right:\s*var\(--spacing-1\)/);
+  });
+});
+
 describe('窄屏模型 / 思考控件的可读性与命中区', () => {
   it('520 断点不再把模型按钮的文字整个藏掉', () => {
     // 只剩一个 provider 图标时，用户既看不出当前模型，也认不出这是切换入口 ——

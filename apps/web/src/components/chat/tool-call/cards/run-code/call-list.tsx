@@ -1,6 +1,7 @@
 import { useState } from 'react';
 
 import { formatElapsed } from '../../shared/format.js';
+import { useIsInsideExpandedToolCard } from '../../shared/tool-card-expansion.js';
 import {
   DEFAULT_RUN_CODE_CALL_FILTER,
   DEFAULT_VISIBLE_CALLS,
@@ -46,6 +47,14 @@ export type FullOutputState =
  *   冒泡成「展开 preview」。
  * - preview 展开是纯前端行为：`preview` 本身只有 300 字符（网关截断），拉全文是
  *   另一条按需网络路径，不能混为一谈。
+ *
+ * ## 卡片已展开时不再要求第二次点击
+ *
+ * 详情体外面包了 `ToolCardExpansionProvider`（见 `run-code-tool-call-card.tsx`）：
+ * 用户点开「展开详情」本身就是「我要看过程」的表达，此时每行再各点一次才有全文，
+ * 等于把「一次 40 行的展开」变成 41 次点击。所以这里在 `useIsInsideExpandedToolCard()`
+ * 为真时把**有更多内容**的预览直接铺全量；短预览仍走行内摘要——给它们套一个
+ * `<pre>` 只是把同一句话放大成块。
  */
 export function RunCodeCallList({
   calls,
@@ -73,6 +82,15 @@ export function RunCodeCallList({
   const [filter, setFilter] = useState<RunCodeCallFilter>(DEFAULT_RUN_CODE_CALL_FILTER);
   const [showAll, setShowAll] = useState(false);
   const [expandedPreviews, setExpandedPreviews] = useState<ReadonlySet<number>>(new Set());
+  /**
+   * 这个列表是否已经在「展开详情」里（`ToolCardExpansionProvider`，见
+   * `run-code-tool-call-card.tsx`）。
+   *
+   * 为真时行内预览直接铺全量、不再给逐行的展开入口：外层「展开详情」那一次点击已经
+   * 是唯一必要的披露动作（口径见 `shared/tool-card-expansion.tsx`，与 batch 子行 /
+   * grouped pill 一致）。否则一次「展开详情」之后还要 40 行 × 1 次点击。
+   */
+  const insideExpandedCard = useIsInsideExpandedToolCard();
 
   const groups = groupCallsByTool(calls);
   // 「失败」不含「在等批准」：见 `isCallFailure`。
@@ -178,12 +196,17 @@ export function RunCodeCallList({
       ) : (
         <ol className="tool-call-run-code-calls">
           {shown.map((call) => {
-            const previewExpanded = expandedPreviews.has(call.index);
             // 行内摘要与展开正文都走同一个解码器：`edit` / `write` 的 preview 是
             // 被截断的 JSON，里面的 `\n` 是**字面转义**（两个字符），直接渲染会把整段
             // 代码压成一行、宽度翻倍——那就是「子调用被挤出本身宽度」的成因。
             const summary = summarizeCallPreview(call.preview);
-            const expandable = summary.expandable;
+            const previewExpanded =
+              summary.expandable && (insideExpandedCard || expandedPreviews.has(call.index));
+            const expandable = summary.expandable && !insideExpandedCard;
+            // 嵌套三元写不清「为什么禁用」，所以拆成显式分支。
+            let toggleTitle = '这条调用没有预览';
+            if (insideExpandedCard) toggleTitle = '卡片已展开，这里直接铺全量预览';
+            else if (expandable) toggleTitle = '展开 / 收起这条调用的预览';
             const fullState = fullOutputs[call.index];
             return (
               <li
@@ -198,7 +221,7 @@ export function RunCodeCallList({
                     aria-expanded={expandable ? previewExpanded : undefined}
                     disabled={!expandable}
                     onClick={() => togglePreview(call.index)}
-                    title={expandable ? '展开 / 收起这条调用的预览' : '这条调用没有预览'}
+                    title={toggleTitle}
                   >
                     <span className="tool-call-run-code-call-index">{call.index + 1}</span>
                     <span className="tool-call-run-code-call-icon" aria-hidden>

@@ -1,6 +1,9 @@
 import { renderHook, act } from '@testing-library/react';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { usePersistedStreamError } from './use-persisted-stream-error.js';
+import {
+  preserveDurableStreamError,
+  usePersistedStreamError,
+} from './use-persisted-stream-error.js';
 
 describe('usePersistedStreamError', () => {
   beforeEach(() => {
@@ -120,5 +123,21 @@ describe('usePersistedStreamError', () => {
     expect(result2.current[0]).toBe('会话2的错误');
     expect(sessionStorage.getItem('chat_stream_error_session-1')).toBeTruthy();
     expect(sessionStorage.getItem('chat_stream_error_session-2')).toBeTruthy();
+  });
+});
+
+describe('preserveDurableStreamError', () => {
+  it('轮次失败提示保持不变（attach 的自动清理不得抹掉它）', () => {
+    expect(preserveDurableStreamError('上游模型服务暂时不可用，请稍后重试。')).toBe(
+      '上游模型服务暂时不可用，请稍后重试。',
+    );
+  });
+
+  it('瞬时传输错误被清掉（重连成功即失效）', () => {
+    expect(preserveDurableStreamError('实时流连接已断开，正在重连…')).toBeNull();
+  });
+
+  it('原本就没有错误时保持 null', () => {
+    expect(preserveDurableStreamError(null)).toBeNull();
   });
 });

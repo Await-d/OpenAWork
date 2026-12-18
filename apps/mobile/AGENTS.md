@@ -55,6 +55,7 @@ src/
 - **认证持久化**：通过 Zustand store 使用 `AsyncStorage`（而非 `localStorage`）。
 - **引导流程**：`app/_layout.tsx` 挂载时通过 `AsyncStorage.getItem('onboarded')` 检查，未完成则 `router.replace('/connection')`。
 - **入口点**：`expo-router/entry`（Expo Router 从 `app/` 目录处理路由）。
+- **待处理交互（权限 / 提问）**：`ChatScreen` 的 `/status` 轮询同时读 `pendingPermissions` 与 `pendingQuestions`，渲染 `src/components/MobilePendingInteractions.tsx`。权限只提供「拒绝 / 允许一次 / 本会话允许」——**移动端不做永久允许**：它需要权限作用域提取与跨端规则同步，先做会在移动端造出一条与桌面端分叉的持久规则。提问按 `answers: string[][]`（每题一个数组）提交，支持多选与无选项时的自由文本；`跳过` 走 `status:'dismissed'`。审批 / 提问都属于 `paused`：`resolveMobileSessionBusyState` 与 `isMobileSessionRuntimeActive` 都按两者之和判定，输入框改为排队而不是硬发。回复成功先从本地列表移除，网关 `/status` 轮询再对齐；失败不乐观删除，否则用户会以为已批准而会话仍停在 `paused`。
 
 ## 常用命令
 

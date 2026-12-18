@@ -468,8 +468,9 @@ export function registerBackgroundChildTask(input: {
   assignedAgent: string;
   childSessionId: string;
   childClientRequestId?: string;
+  childTaskId: string;
   parentSessionId: string;
-  sourceToolCallId?: string;
+  parentToolReference?: TaskParentToolReference;
   taskTitle: string;
 }): void {
   startBackgroundTaskJob({
@@ -491,7 +492,9 @@ export function registerBackgroundChildTask(input: {
       agent: input.assignedAgent,
       description: input.taskTitle,
       childClientRequestId: input.childClientRequestId,
-      sourceToolCallId: input.sourceToolCallId,
+      sourceToolCallId: input.parentToolReference?.toolCallId,
+      parentClientRequestId: input.parentToolReference?.clientRequestId,
+      taskId: input.childTaskId,
     },
   });
 }
@@ -558,7 +561,6 @@ export async function runChildTaskSessionInBackground(input: {
       registerBackgroundChildTask({
         ...input,
         childClientRequestId: requestClientRequestId,
-        sourceToolCallId: input.parentToolReference?.toolCallId,
       });
     }
 

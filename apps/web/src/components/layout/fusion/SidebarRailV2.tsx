@@ -17,6 +17,9 @@ import NotificationCenter from '../notification/NotificationCenter.js';
 import { railIcon, TOP_NAV_ITEMS, BOTTOM_NAV_ITEMS } from '../nav/RailIcon.js';
 import type { NavItem } from '../nav/RailIcon.js';
 import { preloadRouteModuleByPath } from '../../../routes/preloadable-route-modules.js';
+// Chat/Team 切换的跳转口径收口在共享组件（与 fusion 手机抽屉、classic 侧栏同一份），
+// 本文件只保留「点完要把 Panel 展开」这个 Rail 专属的收尾。
+import { WorkbenchModeSwitch } from '../shared/WorkbenchModeSwitch.js';
 
 export interface SidebarRailV2Props {
   readonly accessToken: string | null;
@@ -135,86 +138,17 @@ export function SidebarRailV2({
   const navigate = useNavigate();
   const location = useLocation();
 
-  const triggerResetToWelcome = useUIStateStore((s) => s.triggerResetToWelcome);
   const setLeftSidebarOpen = useUIStateStore((s) => s.setLeftSidebarOpen);
-
-  const isTeamRoute = location.pathname.startsWith('/team');
-  const isChatRoute = location.pathname.startsWith('/chat');
 
   const preloadRoute = useCallback((path: string) => {
     void preloadRouteModuleByPath(path);
   }, []);
 
-  const handleNavigateChat = useCallback(() => {
-    preloadRoute('/chat');
-    setLeftSidebarOpen(true);
-    if (isChatRoute) {
-      triggerResetToWelcome('chat');
-      // 地址也要回到 `/chat`。只发信号不改地址时，路由参数仍是旧会话 id：
-      // 随后点**同一个会话**不会触发切换（`sessionId` 没变 → 切换 effect 不重跑），
-      // 页面就停在欢迎页不响应，只能刷新或先点别的会话。
-      void navigate('/chat', { replace: true });
-      return;
-    }
-    void navigate('/chat');
-  }, [isChatRoute, navigate, preloadRoute, setLeftSidebarOpen, triggerResetToWelcome]);
-
-  const handleNavigateTeam = useCallback(() => {
-    preloadRoute('/team');
-    setLeftSidebarOpen(true);
-    if (isTeamRoute) {
-      triggerResetToWelcome('team');
-      return;
-    }
-    void navigate('/team');
-  }, [isTeamRoute, navigate, preloadRoute, setLeftSidebarOpen, triggerResetToWelcome]);
-
   return (
     <div className="sidebar-rail-v2" style={RAIL_STYLE}>
-      {/* Chat / Team 模式切换 */}
-      <div
-        style={{
-          display: 'flex',
-          flexDirection: 'column',
-          alignItems: 'center',
-          gap: 4,
-          flexShrink: 0,
-        }}
-      >
-        <ModeIconButton active={isChatRoute} label="对话" onClick={handleNavigateChat}>
-          <svg
-            aria-hidden="true"
-            width="18"
-            height="18"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1.75"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          >
-            <path d="M21 15a4 4 0 0 1-4 4H7l-4 4V7a4 4 0 0 1 4-4h10a4 4 0 0 1 4 4z" />
-          </svg>
-        </ModeIconButton>
-        <ModeIconButton active={isTeamRoute} label="团队" onClick={handleNavigateTeam}>
-          <svg
-            aria-hidden="true"
-            width="18"
-            height="18"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1.75"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          >
-            <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" />
-            <circle cx="9" cy="7" r="4" />
-            <path d="M23 21v-2a4 4 0 0 0-3-3.87" />
-            <path d="M16 3.13a4 4 0 0 1 0 7.75" />
-          </svg>
-        </ModeIconButton>
-      </div>
+      {/* Chat / Team 模式切换（跳转口径见共享 WorkbenchModeSwitch；
+          点完保持 Panel 展开是 Rail 的既有行为，测试有断言） */}
+      <WorkbenchModeSwitch variant="rail" onAfterNavigate={() => setLeftSidebarOpen(true)} />
 
       <hr style={DIVIDER_STYLE} />
 

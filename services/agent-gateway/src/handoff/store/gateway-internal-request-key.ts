@@ -17,8 +17,9 @@
  *     （pm1-runner / artifact-chain / pm2-runner / watcher）；
  *   - `reception:` / `reception-client:` —— reception-orchestrator 无显式用户键时的兜底键；
  *   - `team-resume:` —— 团队恢复后台运行的请求键（team-resume-context）；
- *   - `task:` / `task-job:` —— task 子代理请求键；`task-job:` 是单通道交付的合成通知身份
+ *   - `task:` / `task-job:` / `task-resume:` —— task 子代理请求键；`task-job:` 是单通道交付的合成通知身份
  *     （`task-job:<childSessionId>:<taskUpdatedAt>`，同时用作唤醒请求的幂等键）；
+ *     `task-resume:` 是网关重启后续跑中断子代理的请求键（`task-resume:<childSessionId>:<attempts>`）；
  *   - `task-reminder:` / `task-auto-resume:` / `task-parent-decision:` —— 父任务完成提醒、
  *     父会话自动续跑 / 决策请求。**前两者已无生产者**（旧「伪造用户请求 + 定时重试」机制随单通道交付退役），
  *     保留在此仅为**存量数据的只读兼容**：历史会话里这些 clientRequestId 仍需被识别为网关内部键。
@@ -105,6 +106,11 @@ export const GATEWAY_INTERNAL_REQUEST_KEY_SHAPES: readonly GatewayInternalReques
     prefix: 'task-job:',
     sample: `task-job:${SAMPLE_UUID}:1730000000000`,
     source: 'task/task-job-delivery',
+  },
+  {
+    prefix: 'task-resume:',
+    sample: `task-resume:${SAMPLE_UUID}:1`,
+    source: 'task/task-job-recovery',
   },
   {
     prefix: 'command:',

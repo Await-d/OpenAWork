@@ -58,6 +58,7 @@ import {
   sessionMoveToolDefinition,
   sessionRenameToolDefinition,
 } from '../session-management-tools.js';
+import { sessionCheckpointTool } from '../session-checkpoint-tools.js';
 import { SIDE_EFFECT_FREE_TOOL_NAMES } from '../side-effect-free-tools.js';
 import { subTodoReadTool, subTodoWriteTool, todoReadTool, todoWriteTool } from '../todo-tools.js';
 import { websearchTool } from '../tool-aliases.js';
@@ -448,6 +449,7 @@ export const TOOL_WHITELIST = new Set<string>([
   sessionInfoToolDefinition.name,
   sessionRenameToolDefinition.name,
   sessionMoveToolDefinition.name,
+  sessionCheckpointTool.name,
   modelSearchToolDefinition.name,
   astGrepSearchToolDefinition.name,
   astGrepReplaceToolDefinition.name,

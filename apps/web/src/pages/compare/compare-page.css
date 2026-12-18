@@ -1,0 +1,543 @@
+.compare-page {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  padding: 20px 24px 40px;
+  min-height: 100%;
+  box-sizing: border-box;
+  color: var(--fg-strong);
+}
+
+.compare-subtitle {
+  margin: 6px 0 0;
+  color: var(--fg-muted);
+  font-size: 12px;
+  line-height: 1.7;
+  max-width: 860px;
+}
+
+.compare-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 16px 18px;
+  border: 1px solid var(--border-default);
+  border-radius: 12px;
+  background: var(--bg-overlay);
+}
+
+.compare-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.compare-field > label,
+.compare-field__head {
+  color: var(--fg-muted);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.compare-field textarea,
+.compare-params input {
+  width: 100%;
+  box-sizing: border-box;
+  border: 1px solid var(--border-default);
+  border-radius: 8px;
+  padding: 8px 10px;
+  background: var(--bg-surface);
+  color: var(--fg-strong);
+  font-size: 13px;
+  font-family: inherit;
+  resize: vertical;
+}
+
+.compare-field textarea:focus,
+.compare-params input:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.compare-advanced {
+  border-top: 1px dashed var(--border-subtle);
+  padding-top: 10px;
+}
+
+.compare-advanced summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--fg-default);
+  margin-bottom: 10px;
+}
+
+.compare-advanced > .compare-field {
+  margin-bottom: 10px;
+}
+
+.compare-params {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 10px;
+}
+
+.compare-params label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--fg-muted);
+}
+
+.compare-models {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 8px;
+  max-height: 260px;
+  overflow-y: auto;
+  padding: 2px;
+}
+
+.compare-model {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-surface);
+  cursor: pointer;
+}
+
+.compare-model[data-checked='true'] {
+  border-color: var(--accent);
+  background: color-mix(in oklch, var(--accent) 8%, var(--bg-surface));
+}
+
+.compare-model input {
+  margin-top: 2px;
+  accent-color: var(--accent);
+}
+
+.compare-model__name {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1;
+  font-size: 12px;
+  font-weight: 600;
+  min-width: 0;
+}
+
+.compare-model__name small {
+  color: var(--fg-muted);
+  font-weight: 400;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.compare-model__price {
+  font-size: 10px;
+  color: var(--fg-muted);
+  white-space: nowrap;
+}
+
+.compare-hint {
+  margin: 0;
+  font-size: 12px;
+  color: var(--fg-muted);
+}
+
+.compare-error {
+  padding: 8px 10px;
+  border: 1px solid var(--danger);
+  border-radius: 8px;
+  background: color-mix(in oklch, var(--danger) 8%, transparent);
+  color: var(--danger);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.compare-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.compare-btn {
+  padding: 8px 14px;
+  border-radius: 7px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+  color: var(--fg-strong);
+}
+
+.compare-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.compare-btn--primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--fg-on-accent);
+}
+
+.compare-btn--danger {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.compare-results {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.compare-results__summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  font-size: 12px;
+  color: var(--fg-default);
+}
+
+.compare-results__note {
+  margin: 0;
+  font-size: 11px;
+  color: var(--fg-muted);
+  line-height: 1.6;
+}
+
+.compare-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  gap: 12px;
+  align-items: start;
+}
+
+.compare-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border: 1px solid var(--border-default);
+  border-radius: 10px;
+  background: var(--bg-overlay);
+  padding: 12px;
+  min-width: 0;
+}
+
+.compare-card[data-status='error'],
+.compare-card[data-status='timeout'],
+.compare-card[data-status='cancelled'] {
+  border-color: color-mix(in oklch, var(--danger) 40%, var(--border-default));
+}
+
+.compare-card__head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.compare-card__title {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 13px;
+  min-width: 0;
+}
+
+.compare-card__title span {
+  font-size: 11px;
+  color: var(--fg-muted);
+}
+
+.compare-status {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  color: var(--fg-muted);
+  white-space: nowrap;
+}
+
+.compare-status[data-status='ok'] {
+  color: var(--success);
+  border-color: color-mix(in oklch, var(--success) 45%, transparent);
+}
+
+.compare-status[data-status='error'],
+.compare-status[data-status='timeout'],
+.compare-status[data-status='cancelled'] {
+  color: var(--danger);
+  border-color: color-mix(in oklch, var(--danger) 45%, transparent);
+}
+
+.compare-card__stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  font-size: 11px;
+  color: var(--fg-muted);
+}
+
+.compare-card__error {
+  margin: 0;
+  padding: 8px;
+  border-radius: 6px;
+  background: color-mix(in oklch, var(--danger) 8%, transparent);
+  color: var(--danger);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.compare-card__text {
+  margin: 0;
+  padding: 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--fg-default);
+  font-size: 12px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 360px;
+  overflow: auto;
+  font-family: var(--mono);
+}
+
+.compare-diff-line--same {
+  color: var(--fg-default);
+}
+
+.compare-diff-line--added {
+  background: color-mix(in oklch, var(--success) 14%, transparent);
+  color: var(--success);
+}
+
+.compare-diff-line--removed {
+  background: color-mix(in oklch, var(--danger) 12%, transparent);
+  color: var(--danger);
+}
+
+.compare-card__reference {
+  position: absolute;
+  right: 12px;
+  bottom: 8px;
+  font-size: 10px;
+  color: var(--fg-muted);
+}
+
+@media (max-width: 640px) {
+  .compare-page {
+    padding: 14px 12px 32px;
+  }
+  .compare-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.compare-mode-tabs {
+  display: inline-flex;
+  gap: 6px;
+  margin-top: 12px;
+  padding: 3px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 9px;
+  background: var(--bg-surface);
+}
+
+.compare-mode-tab {
+  border: none;
+  border-radius: 7px;
+  padding: 6px 12px;
+  background: transparent;
+  color: var(--fg-muted);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.compare-mode-tab[data-active='true'] {
+  background: var(--accent);
+  color: var(--fg-on-accent);
+}
+
+.compare-mode-tab:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.compare-competition-config {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 9px;
+  background: var(--bg-surface);
+}
+
+.compare-field > input,
+.compare-competition-config select,
+.compare-params select,
+.compare-competition-history select {
+  width: 100%;
+  box-sizing: border-box;
+  border: 1px solid var(--border-default);
+  border-radius: 8px;
+  padding: 8px 10px;
+  background: var(--bg-surface);
+  color: var(--fg-strong);
+  font-size: 12px;
+  font-family: inherit;
+}
+
+.compare-field--wide {
+  width: 100%;
+}
+
+.compare-competition-history {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--fg-muted);
+}
+
+.compare-competition-history select {
+  max-width: 420px;
+}
+
+.compare-competition-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.compare-competition-checkbox {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--fg-default);
+}
+
+.compare-competition-card[data-chosen='true'] {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px color-mix(in oklch, var(--accent) 40%, transparent);
+}
+
+.compare-competition-path {
+  display: block;
+  font-size: 11px;
+  color: var(--fg-muted);
+  word-break: break-all;
+}
+
+.compare-competition-result {
+  max-height: 220px;
+  overflow: auto;
+}
+
+.compare-competition-diff {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  border-top: 1px dashed var(--border-subtle);
+  padding-top: 8px;
+}
+
+.compare-competition-diff__summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 11px;
+  color: var(--fg-muted);
+}
+
+.compare-competition-files {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+}
+
+.compare-competition-files li {
+  display: grid;
+  grid-template-columns: 22px minmax(0, 1fr) auto;
+  gap: 6px;
+  align-items: center;
+}
+
+.compare-competition-files__status {
+  font-family: var(--mono);
+  color: var(--accent);
+  font-weight: 700;
+}
+
+.compare-competition-files__path {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-strong);
+}
+
+.compare-competition-patch summary {
+  cursor: pointer;
+  font-size: 11px;
+  color: var(--aux);
+}
+
+.compare-competition-patch pre {
+  max-height: 260px;
+  overflow: auto;
+  margin: 6px 0 0;
+  padding: 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--bg-base);
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: pre;
+}
+
+.compare-competition-card__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.compare-link-btn {
+  border: none;
+  background: transparent;
+  padding: 2px 4px;
+  color: var(--aux);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.compare-competition-chosen {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--accent);
+}

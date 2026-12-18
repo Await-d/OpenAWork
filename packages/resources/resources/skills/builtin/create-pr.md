@@ -1,45 +1,12 @@
 ---
 name: create-pr
 displayName: Create PR
-description: Automated GitHub Pull Request creation with conventional commit formatting, CI verification, and structured PR descriptions. Integrates with OpenAWork commit conventions.
+description: Create and publish a GitHub Pull Request when the user explicitly asks. Preserve OpenAWork title and description conventions.
 ---
 
-Create PR automates the GitHub Pull Request workflow — from branch analysis to PR creation — following OpenAWork's conventions and best practices.
+Create or publish a PR only when explicitly requested. Before publishing, review the exact branch diff and target base, ensure only intended changes are included in the PR, and run checks required by affected packages and CI. Match additional local verification to the change and its risk. Leave unrelated local work untouched. Report failures accurately and do not imply checks passed before they finish.
 
-## When to Use
-
-- After completing a feature branch and needing to open a PR
-- When the user says "create PR", "open PR", "submit PR", or "提交 PR"
-- After a code review cycle when changes need to be merged
-
-## Prerequisites
-
-Before creating a PR:
-
-1. **All changes must be committed** — verify with `git status` that the working tree is clean.
-2. **All tests must pass** — run `bun run test` for affected packages.
-3. **Type check must pass** — run `bun run typecheck`.
-4. **Lint must pass** — run `bun run lint`.
-
-If any of these fail, fix them before proceeding.
-
-## PR Creation Workflow
-
-### Step 1: Analyze the Branch
-
-```bash
-# Check current branch and status
-git status
-git log main..HEAD --oneline
-
-# Understand what changed
-git diff main...HEAD --stat
-```
-
-- Identify the scope of changes across all commits.
-- Determine the primary type (feat, fix, refactor, etc.) from the commits.
-
-### Step 2: Generate PR Title
+## PR Title
 
 PR title must follow OpenAWork's Conventional Commit format:
 
@@ -62,8 +29,6 @@ feat(gateway): 新增GitHub路由支持
 fix(agent-core): 修复状态机在重试时的死锁问题
 refactor(shared-ui): 拆分SettingsPage为独立子组件
 ```
-
-### Step 3: Generate PR Description
 
 Use this template:
 
@@ -96,26 +61,9 @@ Use this template:
 Closes #[issue_number]
 ```
 
-### Step 4: Create the PR
+## Publish
 
-```bash
-# Push the branch (if not already pushed)
-git push -u origin HEAD
-
-# Create PR via GitHub CLI
-gh pr create --title "type(scope): 中文描述" --body "PR description here"
-
-# Or with specific base branch
-gh pr create --base main --title "type(scope): 中文描述" --body "PR description here"
-```
-
-### Step 5: Verify PR
-
-After creation:
-
-1. Confirm the PR URL is returned.
-2. Check that CI checks are triggered.
-3. Verify the diff looks correct.
+Push the branch and create the PR using the requested base. Return the PR URL and report the observed CI status. A request for advice, review, or a draft does not authorize publication. When an explicit request to create or publish a PR clearly identifies the intended changes and target, it authorizes the push and PR creation needed to fulfill that request. Clarify only if the publication scope or target is materially ambiguous.
 
 ## Scope Resolution Guide
 
@@ -137,11 +85,7 @@ After creation:
 
 ## Multi-Package Changes
 
-When changes span multiple packages:
-
-1. Use `all` as scope if changes are broadly related.
-2. Otherwise, split into multiple PRs by scope — each PR should be independently reviewable.
-3. If splitting is impractical, use the scope of the primary package changed.
+Use `all` when the changes are broadly related across packages. Otherwise choose the primary package scope unless the user asks to split the work into independent PRs.
 
 ## Common Pitfalls
 

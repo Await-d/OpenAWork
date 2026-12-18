@@ -233,6 +233,11 @@ export function buildFilesystemParameters(name: string): ToolParameters | undefi
             type: 'string',
             description: '写入文件的 UTF-8 内容。会覆盖已有文件。',
           },
+          force_overwrite: {
+            type: 'boolean',
+            description:
+              '仅在确认自上次读取后文件被别人改过、但仍要覆盖时传 true；默认冲突会拒绝并提示重新读取。',
+          },
         },
         required: ['content'],
         anyOf: [

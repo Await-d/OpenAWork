@@ -75,6 +75,20 @@ export const COMPACTION_FAILED_NOTIFICATION_EVENT_TYPE = 'compaction_failed';
  */
 export const POLICY_TAMPERED_NOTIFICATION_EVENT_TYPE = 'policy_file_tampered';
 
+/**
+ * 会话 checkpoint 进入 `blocked` 的提醒事件类型。
+ *
+ * 语义是 actionable：agent 明确在等人 / 等外部输入；与 `composer_queue_blocked` /
+ * `compaction_failed` 一样没有 `permission_requests` / `question_requests` 对照实体，
+ * 因此不参与 `reconcileActionableNotifications` 的对账，由
+ * `expireSessionCheckpointBlockedNotificationsForSession`（离开 blocked）与
+ * 通用 `expireActionableNotificationsForSession`（会话终止）+ TTL 收口。
+ *
+ * 注意 `resolveNotificationKind` 只认 permission / question，所以写入方必须显式传
+ * `kind: 'actionable'`。
+ */
+export const SESSION_CHECKPOINT_BLOCKED_NOTIFICATION_EVENT_TYPE = 'session_checkpoint_blocked';
+
 /** 策略篡改提醒的 dedupe_key：每个工作区一条，重复检测只刷新同一条未读项。 */
 export function buildPolicyTamperedDedupeKey(workspaceRoot: string): string {
   return `${POLICY_TAMPERED_NOTIFICATION_EVENT_TYPE}:${workspaceRoot}`;
@@ -816,6 +830,31 @@ export function expireCompactionFailedNotificationsForSession(input: {
         AND event_type = ?
         AND status = 'unread'`,
     [input.userId, input.sessionId, COMPACTION_FAILED_NOTIFICATION_EVENT_TYPE],
+  );
+  if (changed === 0) {
+    return;
+  }
+  publishNotificationChanged({ reason: 'expired', userId: input.userId });
+}
+
+/**
+ * 收口某会话的「checkpoint 受阻」提醒。
+ *
+ * 只在真的改到行时广播：checkpoint 每次阶段变化都会走这里，无条件广播会让客户端
+ * 每回合重拉一次通知快照。
+ */
+export function expireSessionCheckpointBlockedNotificationsForSession(input: {
+  sessionId: string;
+  userId: string;
+}): void {
+  const changed = sqliteRunWithChanges(
+    `UPDATE notifications
+        SET status = 'expired'
+      WHERE user_id = ?
+        AND session_id = ?
+        AND event_type = ?
+        AND status = 'unread'`,
+    [input.userId, input.sessionId, SESSION_CHECKPOINT_BLOCKED_NOTIFICATION_EVENT_TYPE],
   );
   if (changed === 0) {
     return;

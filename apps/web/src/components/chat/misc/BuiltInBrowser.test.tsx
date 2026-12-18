@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import { StrictMode } from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { BrowserLiveCallbacks, BrowserLiveStatus } from '@openAwork/web-client';
@@ -12,6 +13,7 @@ import {
   type BrowserPreviewShortcutId,
 } from './browser/hooks/use-browser-preview-shortcuts.js';
 import { useAuthStore } from '../../../stores/auth/auth.js';
+import { useUIStateStore } from '../../../stores/ui/uiState.js';
 
 const STORAGE_KEY_PREFIX = 'openawork:builtin-browser:tabs:v1';
 const LEGACY_DEFAULT_URL = 'http://localhost:3000';
@@ -99,6 +101,38 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   useAuthStore.setState({ accessToken: null });
+});
+
+describe('BuiltInBrowser · 设备预设持久化', () => {
+  const WS = 'E:\\01.Projects\\OpenAWork';
+
+  /** 选中的设备预设必须写进 UI store（随工作台现场同步），而不是只活在组件状态里。 */
+  it('切换设备预设写进 UI store，刷新后仍是同一个预设', () => {
+    useUIStateStore.setState({ browserDevicePresetId: 'responsive' });
+    const view = render(<BuiltInBrowser workspacePath={WS} />);
+
+    const select = screen.getByLabelText('设备预设') as HTMLSelectElement;
+    expect(select.value).toBe('responsive');
+
+    fireEvent.change(select, { target: { value: 'phone-375' } });
+
+    expect(useUIStateStore.getState().browserDevicePresetId).toBe('phone-375');
+    expect((screen.getByLabelText('设备预设') as HTMLSelectElement).value).toBe('phone-375');
+
+    // 模拟刷新：卸载后重新挂载，预设仍然生效（值来自 store，不是组件局部状态）。
+    view.unmount();
+    render(<BuiltInBrowser workspacePath={WS} />);
+    expect((screen.getByLabelText('设备预设') as HTMLSelectElement).value).toBe('phone-375');
+  });
+
+  /** 已下线 / 脏数据的预设 id 不能把下拉框变成空值：读的时候统一收敛回默认档。 */
+  it('未知的设备预设 id 收敛回默认档', () => {
+    useUIStateStore.setState({ browserDevicePresetId: 'device-that-no-longer-exists' });
+
+    render(<BuiltInBrowser workspacePath={WS} />);
+
+    expect((screen.getByLabelText('设备预设') as HTMLSelectElement).value).toBe('responsive');
+  });
 });
 
 describe('BuiltInBrowser · 标签持久化', () => {
@@ -709,6 +743,260 @@ describe('BuiltInBrowser', () => {
     expect(root.style.flexShrink).toBe('1');
     expect(root.style.minHeight).toBe('0px');
     expect(root.style.minWidth).toBe('0px');
+  });
+});
+
+/**
+ * 标签打开 / 关闭的回归：tabs 与 activeTabId 必须原子更新。
+ *
+ * 旧实现把 `setActiveTabId` 放进 `setTabs` 的 updater 里——React 要求 updater 是纯函数，
+ * StrictMode 下会双调用、并发渲染下可能重放，后果是新标签没有被激活（所有标签都不带
+ * `aria-selected=true`），随后地址栏导航写不到任何标签上，关闭标签也无法切换激活项。
+ * 桌面端 dev 入口带 StrictMode，这里必须用 StrictMode 包住渲染才能锁住该行为。
+ */
+describe('BuiltInBrowser · 标签打开与关闭', () => {
+  const WS = 'E:\\01.Projects\\OpenAWork';
+
+  function navigateViaAddress(url: string): void {
+    const input = screen.getByPlaceholderText('输入网址或搜索…');
+    fireEvent.change(input, { target: { value: url } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+  }
+
+  function tabSnapshot(): Array<{ title: string | null; selected: string | null }> {
+    return screen.getAllByRole('tab').map((tab) => ({
+      title: tab.getAttribute('title'),
+      selected: tab.getAttribute('aria-selected'),
+    }));
+  }
+
+  it('StrictMode 下新建、导航与关闭标签始终保持激活标签一致', () => {
+    render(
+      <StrictMode>
+        <BuiltInBrowser workspacePath={WS} />
+      </StrictMode>,
+    );
+
+    navigateViaAddress('https://a.test');
+    expect(tabSnapshot()).toEqual([{ title: 'https://a.test', selected: 'true' }]);
+
+    fireEvent.click(screen.getByTitle('新建标签页'));
+    expect(tabSnapshot()).toEqual([
+      { title: 'https://a.test', selected: 'false' },
+      { title: 'about:blank', selected: 'true' },
+    ]);
+    expect(screen.getByTestId('browser-start-page')).toBeTruthy();
+    expect((screen.getByPlaceholderText('输入网址或搜索…') as HTMLInputElement).value).toBe('');
+
+    // 新标签必须真的是激活标签：地址栏导航只作用于它，不能改到上一个标签。
+    navigateViaAddress('https://b.test');
+    expect(tabSnapshot()).toEqual([
+      { title: 'https://a.test', selected: 'false' },
+      { title: 'https://b.test', selected: 'true' },
+    ]);
+    expect(screen.getByTitle('内置浏览器').getAttribute('src')).toBe('https://b.test');
+
+    // 关闭当前激活标签：回落到左侧标签，地址栏与 iframe 一起切换。
+    const activeTab = screen.getByTitle('https://b.test');
+    fireEvent.click(activeTab.querySelector('button')!);
+    expect(tabSnapshot()).toEqual([{ title: 'https://a.test', selected: 'true' }]);
+    expect((screen.getByPlaceholderText('输入网址或搜索…') as HTMLInputElement).value).toBe(
+      'https://a.test',
+    );
+    expect(screen.getByTitle('内置浏览器').getAttribute('src')).toBe('https://a.test');
+
+    // 关闭最后一个标签：重建为空白新标签并保持激活态。
+    fireEvent.click(screen.getByLabelText('关闭标签'));
+    expect(screen.getAllByRole('tab')).toHaveLength(1);
+    expect(screen.getAllByRole('tab')[0]?.getAttribute('aria-selected')).toBe('true');
+    expect(screen.getByTestId('browser-start-page')).toBeTruthy();
+  });
+
+  it('StrictMode 下右键菜单的关闭右侧 / 关闭其他标签能正确更新激活标签', () => {
+    render(
+      <StrictMode>
+        <BuiltInBrowser workspacePath={WS} />
+      </StrictMode>,
+    );
+
+    navigateViaAddress('https://a.test');
+    fireEvent.click(screen.getByTitle('新建标签页'));
+    navigateViaAddress('https://b.test');
+    fireEvent.click(screen.getByTitle('新建标签页'));
+    navigateViaAddress('https://c.test');
+
+    // 激活标签 c 位于 b 右侧：关闭右侧标签后应回落到命中的 b。
+    fireEvent.contextMenu(screen.getByTitle('https://b.test'));
+    fireEvent.click(screen.getByRole('menuitem', { name: '关闭右侧标签' }));
+    expect(tabSnapshot()).toEqual([
+      { title: 'https://a.test', selected: 'false' },
+      { title: 'https://b.test', selected: 'true' },
+    ]);
+    expect(screen.getByTitle('内置浏览器').getAttribute('src')).toBe('https://b.test');
+
+    // 关闭其他标签：只保留 a 并激活它。
+    fireEvent.contextMenu(screen.getByTitle('https://a.test'));
+    fireEvent.click(screen.getByRole('menuitem', { name: '关闭其他标签' }));
+    expect(tabSnapshot()).toEqual([{ title: 'https://a.test', selected: 'true' }]);
+    expect(screen.getByTitle('内置浏览器').getAttribute('src')).toBe('https://a.test');
+  });
+
+  it('外部 newTab 打开请求会新建标签并激活它', () => {
+    render(<BuiltInBrowser workspacePath={WS} previewUrl="https://a.test" />);
+    expect(tabSnapshot()).toEqual([{ title: 'https://a.test', selected: 'true' }]);
+
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent('openawork:browser:open-url', {
+          detail: { url: 'https://b.test', mode: 'newTab' },
+        }),
+      );
+    });
+
+    expect(tabSnapshot()).toEqual([
+      { title: 'https://a.test', selected: 'false' },
+      { title: 'https://b.test', selected: 'true' },
+    ]);
+    expect(screen.getByTitle('内置浏览器').getAttribute('src')).toBe('https://b.test');
+  });
+
+  it('同一工作区的不同会话各自使用独立的标签历史（切换会话不串页）', () => {
+    const keyA = `openawork:builtin-browser:tabs:v1:__session__:session-a`;
+    const keyB = `openawork:builtin-browser:tabs:v1:__session__:session-b`;
+    const view = render(
+      <BuiltInBrowser
+        workspacePath={WS}
+        browserScopeKey="__session__:session-a"
+        previewUrl="https://a.test"
+      />,
+    );
+    expect(tabSnapshot()).toEqual([{ title: 'https://a.test', selected: 'true' }]);
+
+    // 会话 A 里继续浏览到下一页并落盘。
+    navigateViaAddress('https://a.test/next');
+    expect(JSON.parse(localStorage.getItem(keyA) ?? '{}').tabs?.[0]?.url).toBe(
+      'https://a.test/next',
+    );
+    expect(localStorage.getItem(keyB)).toBeNull();
+
+    // 同一工作区切到会话 B：必须从 B 自己的空桶开始，看不到 A 的页面。
+    view.rerender(
+      <BuiltInBrowser
+        workspacePath={WS}
+        browserScopeKey="__session__:session-b"
+        previewUrl="https://b.test"
+      />,
+    );
+    expect(tabSnapshot()).toEqual([{ title: 'https://b.test', selected: 'true' }]);
+    expect((screen.getByPlaceholderText('输入网址或搜索…') as HTMLInputElement).value).toBe(
+      'https://b.test',
+    );
+    expect(JSON.parse(localStorage.getItem(keyB) ?? '{}').tabs?.[0]?.url).toBe('https://b.test');
+    // A 的桶保持原样，没有被 B 的写入覆盖。
+    expect(JSON.parse(localStorage.getItem(keyA) ?? '{}').tabs?.[0]?.url).toBe(
+      'https://a.test/next',
+    );
+
+    // 切回会话 A：恢复 A 自己的激活页；切作用域时 previewUrl 只做基线，不强制导航。
+    view.rerender(
+      <BuiltInBrowser
+        workspacePath={WS}
+        browserScopeKey="__session__:session-a"
+        previewUrl="https://a.test"
+      />,
+    );
+    expect(tabSnapshot()).toEqual([{ title: 'https://a.test/next', selected: 'true' }]);
+  });
+
+  it('一次性打开请求按会话作用域隔离：B 的请求不会落到 A 的标签上', () => {
+    vi.useFakeTimers();
+    try {
+      const view = render(
+        <BuiltInBrowser
+          workspacePath={WS}
+          browserScopeKey="__session__:session-a"
+          previewUrl="https://a.test"
+        />,
+      );
+      expect(tabSnapshot()).toEqual([{ title: 'https://a.test', selected: 'true' }]);
+
+      act(() => {
+        requestBrowserOpen('__session__:session-b', 'https://b.test', 'newTab');
+      });
+      act(() => {
+        vi.runOnlyPendingTimers();
+      });
+      // 当前是会话 A：B 的打开请求不得改动 A 的标签。
+      expect(tabSnapshot()).toEqual([{ title: 'https://a.test', selected: 'true' }]);
+
+      // 切到会话 B 后才消费 B 自己的打开请求，新标签激活且成为当前页。
+      view.rerender(
+        <BuiltInBrowser
+          workspacePath={WS}
+          browserScopeKey="__session__:session-b"
+          previewUrl="https://b-native.test"
+        />,
+      );
+      act(() => {
+        vi.runOnlyPendingTimers();
+      });
+      expect(
+        tabSnapshot().some((tab) => tab.title === 'https://b.test' && tab.selected === 'true'),
+      ).toBe(true);
+      expect(screen.getByTitle('内置浏览器').getAttribute('src')).toBe('https://b.test');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('会话作用域不回读旧 workspace 桶的记录', () => {
+    localStorage.setItem(
+      `openawork:builtin-browser:tabs:v1:${WS}`,
+      JSON.stringify({
+        version: 1,
+        activeTabId: 'legacy',
+        tabs: [
+          {
+            id: 'legacy',
+            url: 'https://other-session.test',
+            title: 'other',
+            history: ['https://other-session.test'],
+            historyIndex: 0,
+          },
+        ],
+      }),
+    );
+
+    render(
+      <BuiltInBrowser
+        workspacePath={WS}
+        browserScopeKey="__session__:session-c"
+        previewUrl="https://c.test"
+      />,
+    );
+
+    expect(tabSnapshot()).toEqual([{ title: 'https://c.test', selected: 'true' }]);
+  });
+
+  it('旧标签 iframe 的迟到导航上报不会覆盖当前标签', () => {
+    render(<BuiltInBrowser workspacePath={WS} previewUrl="https://a.test" />);
+    const staleFrame = document.createElement('iframe');
+    document.body.appendChild(staleFrame);
+    try {
+      act(() => {
+        window.dispatchEvent(
+          new MessageEvent('message', {
+            data: { type: 'oaw-navigate', url: 'https://stale.test', title: 'stale' },
+            source: staleFrame.contentWindow,
+          }),
+        );
+      });
+    } finally {
+      staleFrame.remove();
+    }
+
+    expect(tabSnapshot()).toEqual([{ title: 'https://a.test', selected: 'true' }]);
+    expect(screen.getByTitle('内置浏览器').getAttribute('src')).toBe('https://a.test');
   });
 });
 

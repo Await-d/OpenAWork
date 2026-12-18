@@ -28,6 +28,7 @@ import {
 } from '../compaction/compaction-marker.js';
 import { buildMicrocompactedToolOutputReference } from './tool-output-reference.js';
 import { projectToolOutput } from './tool-output-model-view.js';
+import { buildUserInputFileIndexText, readUserInputFileMeta } from './user-input-file-reference.js';
 import { DEFAULT_TOOL_CONTEXT_POLICY } from '../compaction/tool-context-policy.js';
 import { readStoredToolResultContent } from '../tools/tool-result-contract.js';
 import { truncateToolOutput } from '../tools/tool-output-truncator.js';
@@ -188,6 +189,51 @@ export interface ToModelMessagesOptions {
    * OpenAI model and the upstream would reject the unknown signature.
    */
   readonly currentModel?: { providerID: string; modelID: string };
+  /**
+   * 全局最新用户消息 id（完整历史视角）。
+   *
+   * 缺省时按传入的 `input` 找最后一条 user 消息并保留其 synthetic part
+   * （companion 提醒 / 思考语言提示等）。压缩前缀重建传入的是**子集**，
+   * 如果仍按子集找「最后一条 user」，会把本该在主请求里被剔除的 synthetic
+   * part 保留下来，字节与主请求不一致，prompt cache 从此处起全部失效。
+   * 传 `null` 表示完整历史里没有用户消息（所有 synthetic part 都剔除）。
+   */
+  readonly latestUserMessageId?: string | null;
+  /**
+   * 全局失败请求基 id 集合（由完整历史计算）。
+   *
+   * 与 `latestUserMessageId` 同理：错误终轮可能落在子集之外，重建前缀必须
+   * 沿用完整历史的判定，否则主请求跳过的失败轮中间消息会被子集重新带回。
+   */
+  readonly failedRequestBaseIds?: ReadonlySet<string>;
+}
+
+/**
+ * 从**完整**活跃历史提前计算 `toModelMessages` 的全局判定输入。
+ *
+ * 压缩前缀重建只传待摘要子集：若让 `toModelMessages` 自己扫描子集，两处全局
+ * 判定（最新用户消息的 synthetic part 过滤 / 失败请求剔除）都可能与主请求分叉，
+ * 造成压缩请求的字节前缀与主请求在早期位置就不一致（缓存命中归零）。
+ */
+export function readModelHistoryContext(messages: readonly MessageWithParts[]): {
+  readonly latestUserMessageId: string | null;
+  readonly failedRequestBaseIds: ReadonlySet<string>;
+} {
+  const failedRequestBaseIds = new Set<string>();
+  for (const msg of messages) {
+    if (msg.info.role !== 'assistant' || msg.info.status !== 'error') continue;
+    const base = toBaseRequestId(msg.info.clientRequestId);
+    if (base.length > 0) failedRequestBaseIds.add(base);
+  }
+  let latestUserMessageId: string | null = null;
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const msg = messages[index];
+    if (msg?.info.role === 'user') {
+      latestUserMessageId = msg.info.id;
+      break;
+    }
+  }
+  return { latestUserMessageId, failedRequestBaseIds };
 }
 
 const LEGACY_COMPACTION_MARKER_SOURCES = ['openAwork', 'openawork_internal'] as const;
@@ -297,6 +343,37 @@ function* iterateNewestFirst(
   yield* input;
 }
 
+/** 物理追加的旧摘要可能夹在保留区内。只有显式作为锚点的旧摘要才属于保留原文。 */
+function retainedHistory(
+  history: MessageWithParts[],
+  start: number,
+  end: number,
+): MessageWithParts[] {
+  const tail = history.slice(start, end);
+  const parents = new Set<string>();
+  const superseded = new Set<string>();
+  for (const { info, parts } of tail) {
+    if (info.id === tail[0]?.info.id) continue;
+    if (info.role === 'user' && parts.some((part) => part.type === 'compaction'))
+      parents.add(info.id);
+    if (
+      info.role === 'assistant' &&
+      info.summary &&
+      info.finish !== undefined &&
+      !info.error &&
+      info.parentID &&
+      parents.has(info.parentID)
+    ) {
+      superseded.add(info.parentID);
+      superseded.add(info.id);
+    }
+  }
+  return tail.filter(
+    (message, index) =>
+      index === 0 || (!superseded.has(message.info.id) && !readLegacyCompactionMarker(message)),
+  );
+}
+
 export function filterCompacted(
   input: MessageWithParts[] | Iterable<MessageWithParts>,
 ): MessageWithParts[] {
@@ -394,7 +471,7 @@ export function filterCompacted(
         if (tailIndex >= 0 && tailIndex <= legacyMarkerIndex) {
           return [
             ...result.slice(legacyMarkerIndex, legacyMarkerIndex + 1),
-            ...result.slice(tailIndex, legacyMarkerIndex),
+            ...retainedHistory(result, tailIndex, legacyMarkerIndex),
             ...result.slice(legacyMarkerIndex + 1),
           ];
         }
@@ -445,18 +522,24 @@ export function filterCompacted(
   if (tailIndex >= 0 && tailIndex < compactionIndex && summaryIndex > compactionIndex) {
     return [
       ...result.slice(compactionIndex, summaryIndex + 1),
-      ...result.slice(tailIndex, compactionIndex),
+      ...retainedHistory(result, tailIndex, compactionIndex),
       ...result.slice(summaryIndex + 1),
     ];
   }
   return result;
 }
 
-// Exact envelopes written by older gateways as synthetic text parts.
+// Exact language-hint envelopes written by older gateways as synthetic text parts.
+// The per-message hint feature has been removed; drop both its legacy
+// thinking-language form and the later response-language form from every
+// replayed user message so old conversations stop sending them upstream.
 const LEGACY_THINKING_LANGUAGE_PARTS = new Set([
   '[请用中文进行思考。你必须全程使用中文思考，绝对不要切换到英文。]',
   '[日本語で思考してください。必ず日本語のみで思考してください。]',
   '[한국어로 생각하세요. 한국어로만 사고하세요.]',
+  '[如无其他语言要求，请用中文回复。]',
+  '[別の指定がなければ、日本語で回答してください。]',
+  '[별도 요청이 없으면 사용자에게 한국어로 답변하세요.]',
 ]);
 
 /**
@@ -483,19 +566,19 @@ export function toModelMessages(
    * **只影响下发，不影响落库**：消息原样保留，界面照常显示工具卡与错误气泡。
    * 用户消息不在此列 —— 用户的输入永远保留。
    */
-  const failedRequestIds = new Set<string>();
-  for (const msg of input) {
-    if (msg.info.role !== 'assistant' || msg.info.status !== 'error') continue;
-    const base = toBaseRequestId(msg.info.clientRequestId);
-    if (base.length > 0) failedRequestIds.add(base);
-  }
-  let latestUserMessageIndex = -1;
-  for (let index = input.length - 1; index >= 0; index -= 1) {
-    if (input[index]?.info.role === 'user') {
-      latestUserMessageIndex = index;
-      break;
-    }
-  }
+  const historyContext = readModelHistoryContext(input);
+  const failedRequestIds =
+    options?.failedRequestBaseIds !== undefined
+      ? new Set(options.failedRequestBaseIds)
+      : historyContext.failedRequestBaseIds;
+  const latestUserMessageId =
+    options?.latestUserMessageId !== undefined
+      ? options.latestUserMessageId
+      : historyContext.latestUserMessageId;
+  const latestUserMessageIndex =
+    latestUserMessageId === null
+      ? -1
+      : input.findIndex((msg) => msg.info.role === 'user' && msg.info.id === latestUserMessageId);
 
   const pushToolResult = (
     toolCallId: string,
@@ -800,6 +883,18 @@ function collectAttachmentImages(attachments: FilePart[] | undefined): UnifiedIm
   return images;
 }
 
+/**
+ * 用户 text part 的模型可见正文。
+ *
+ * 长输入自动落盘（`metadata.userInputFile`）后，模型看到的是文件索引而不是原文，
+ * 由模型按需用 read 工具读取原文 —— 这是省 token 的落点。元数据缺失或损坏
+ * 一律回落 `part.text`（原文），绝不把用户输入渲染成空白。
+ */
+function renderUserTextPartForModel(part: TextPart): string {
+  const fileMeta = readUserInputFileMeta(part.metadata);
+  return fileMeta ? buildUserInputFileIndexText(fileMeta) : part.text;
+}
+
 function buildUserInput(parts: MessagePart[]): {
   images: Array<{
     artifactId?: string;
@@ -826,7 +921,7 @@ function buildUserInput(parts: MessagePart[]): {
   }> = [];
   for (const p of parts) {
     if (p.type === 'text' && !p.ignored) {
-      segments.push(p.text);
+      segments.push(renderUserTextPartForModel(p));
     } else if (p.type === 'file' && p.inputType === 'input_image') {
       images.push({
         ...(p.artifactId ? { artifactId: p.artifactId } : {}),

@@ -105,6 +105,15 @@ describe('摘要质量校验（对齐 grok 的 is_degenerate_summary / max_reduc
     await expect(call()).rejects.toThrow(/ended with error/);
   });
 
+  it('长历史的最低摘要长度不能超过模型输出预算', async () => {
+    mocks.runUpstreamStream.mockImplementation(
+      succeed('目标和待办及验证结果。'.repeat(100), 120_000, 500),
+    );
+    await expect(call([{ role: 'user', content: 'a'.repeat(450_000) }])).resolves.toMatchObject({
+      outputTokens: 500,
+    });
+  });
+
   it('健康摘要正常返回', async () => {
     mocks.runUpstreamStream.mockImplementation(succeed('结构化摘要正文', 50_000, 500));
 

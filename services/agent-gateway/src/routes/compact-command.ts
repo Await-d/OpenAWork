@@ -15,7 +15,9 @@ import {
 } from '../session/compaction-session-busy.js';
 import { publishSessionRunEvent } from '../session/session-run-events.js';
 import { hasPendingSessionInteraction } from '../session/session-runtime-state.js';
-import type { AgentTaskManagerImpl } from '@openAwork/agent-core';
+import { listActiveSessionMessagesV2 } from '../message/message-v2-adapter.js';
+import { withTaskGraphMutex } from '../task/task-graph-mutex.js';
+import { resolveTaskGraphProjectRoot } from '../task/task-graph-root.js';
 import type { CommandExecutionResult, Message } from '@openAwork/shared';
 import { taskManager, parseStoredJson } from './command-executors.js';
 
@@ -59,13 +61,9 @@ export function requireCompactionSummary(result: SessionCompactionResult): strin
 }
 
 interface CompactCommandParams {
-  args: string[];
   commandId: string;
   executionId?: string;
-  graph: Awaited<ReturnType<AgentTaskManagerImpl['loadOrCreate']>>;
-  messages: Message[];
-  metadataJson: string;
-  rawInput?: string;
+  fallbackMessages: () => Message[];
   sessionId: string;
   userId: string;
 }
@@ -108,16 +106,14 @@ async function runCompactCommand(
   const fallbackStrategy = 'summary_only' as const;
   const executionId = params.executionId;
   const commandRunId = `command:${params.sessionId}:${params.commandId}:${executionId}`;
-  const task = taskManager.addTask(params.graph, {
-    title: '压缩会话',
-    description: '执行 /compact 命令并生成摘要卡片',
-    status: 'pending',
-    blockedBy: [],
-    sessionId: params.sessionId,
-    priority: 'medium',
-    tags: ['command', 'compaction'],
-  });
-  taskManager.startTask(params.graph, task.id);
+  // 租约已冻结子任务回传；连续读取同一份快照，且在发布 started 事件之前完成。
+  const session = sqliteGet<{ metadata_json: string }>(
+    'SELECT metadata_json FROM sessions WHERE id = ? AND user_id = ?',
+    [params.sessionId, params.userId],
+  );
+  if (!session) throw ApiError.notFound('目标会话不存在。');
+  const storedMessages = listActiveSessionMessagesV2(params);
+  const messages = storedMessages.length > 0 ? storedMessages : params.fallbackMessages();
   const compactionRoute = await resolveSessionCompactionRoute(params.sessionId, params.userId);
   const compactionSettingsRow = sqliteGet<{ value: string }>(
     `SELECT value FROM user_settings WHERE user_id = ? AND key = ?`,
@@ -147,8 +143,8 @@ async function runCompactCommand(
   let compactionAttemptRetryable = false;
   try {
     compaction = await executeSessionCompaction({
-      metadataJson: params.metadataJson,
-      messages: params.messages,
+      metadataJson: session.metadata_json,
+      messages,
       prune: compactionSettings.prune,
       recentMessagesKept: compactionSettings.recentMessagesKept,
       route: compactionRoute,
@@ -203,8 +199,28 @@ async function runCompactCommand(
     params.sessionId,
     params.userId,
   ]);
-  taskManager.completeTask(params.graph, task.id, summary);
-  await taskManager.save(params.graph);
+  // 原本也只在成功后落盘。模型等待期间子任务可以结算，收尾时只向最新图追加命令任务。
+  const task = await withTaskGraphMutex(params.sessionId, async () => {
+    const graph = await taskManager.loadOrCreate(
+      resolveTaskGraphProjectRoot(params.sessionId),
+      params.sessionId,
+    );
+    const commandTask = taskManager.addTask(graph, {
+      title: '压缩会话',
+      description: '执行 /compact 命令并生成摘要卡片',
+      status: 'pending',
+      blockedBy: [],
+      sessionId: params.sessionId,
+      priority: 'medium',
+      tags: ['command', 'compaction'],
+    });
+    taskManager.startTask(graph, commandTask.id);
+    commandTask.createdAt = startedAt;
+    commandTask.startedAt = startedAt;
+    taskManager.completeTask(graph, commandTask.id, summary);
+    await taskManager.save(graph);
+    return commandTask;
+  });
 
   const failedEvent = compaction.llmErrorMessage
     ? ({
@@ -229,10 +245,10 @@ async function runCompactCommand(
     strategy,
     compactedMessages:
       compaction.durableSummary?.newlySummarizedMessages ??
-      (compaction.committed === false ? 0 : params.messages.length),
+      (compaction.committed === false ? 0 : messages.length),
     representedMessages:
       compaction.durableSummary?.totalRepresentedMessages ??
-      (compaction.committed === false ? 0 : params.messages.length),
+      (compaction.committed === false ? 0 : messages.length),
     ...(compaction.historyTokenEstimate
       ? { historyTokenEstimate: compaction.historyTokenEstimate }
       : {}),

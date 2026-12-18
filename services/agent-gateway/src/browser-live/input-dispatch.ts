@@ -34,7 +34,7 @@
 import type { BrowserLiveInputMessage } from '@openAwork/shared';
 
 /** 可用于合并的输入类别；`null` = 必须原序保留。 */
-type CoalesceCategory = 'move' | 'wheel';
+type CoalesceCategory = 'move' | 'wheel' | 'touchMove';
 
 function coalesceCategoryOf(message: BrowserLiveInputMessage): CoalesceCategory | null {
   if (message.kind === 'wheel') {
@@ -43,6 +43,11 @@ function coalesceCategoryOf(message: BrowserLiveInputMessage): CoalesceCategory 
   // 只有「移动」是可弃的：它的语义是「指针此刻在哪」，旧坐标到下一帧就失去意义。
   if (message.kind === 'mouse' && message.type === 'mouseMoved') {
     return 'move';
+  }
+  // 触摸滑动同理：`touchMove` 携带的是当前全部触点位置，同一帧内只保最新一组。
+  // `touchStart` / `touchEnd` / `touchCancel` 带状态语义（触点增减），必须原序保留。
+  if (message.kind === 'touch' && message.type === 'touchMove') {
+    return 'touchMove';
   }
   return null;
 }

@@ -1045,7 +1045,7 @@ const EXECUTION_TRACE_MODE_DESCRIPTIONS: Record<ExecutionTraceDisplayMode, strin
   'never-collapse': '过程与卡片全部展开（覆盖下方「推理与工具调用」细项）',
   'collapse-after-answer': '回合进行中实时展开，回答结束后收成一行摘要',
   'collapse-always': '过程始终收成一行摘要，卡片按下方细项',
-  minimal: '只保留最终回答；待审批 / 失败的工具仍会显示',
+  minimal: '过程折成一行摘要、点开看细节；正文过渡语与最终回答单独成行',
 };
 
 const EXECUTION_TRACE_MODE_OPTIONS: SettingsOptionCard<ExecutionTraceDisplayMode>[] =
@@ -1058,6 +1058,12 @@ const EXECUTION_TRACE_MODE_OPTIONS: SettingsOptionCard<ExecutionTraceDisplayMode
 function MessageDisplaySection() {
   const executionTraceMode = useDisplayPreferencesStore((s) => s.executionTraceMode);
   const setExecutionTraceMode = useDisplayPreferencesStore((s) => s.setExecutionTraceMode);
+  const executionTraceCompactStats = useDisplayPreferencesStore(
+    (s) => s.executionTraceCompactStats,
+  );
+  const setExecutionTraceCompactStats = useDisplayPreferencesStore(
+    (s) => s.setExecutionTraceCompactStats,
+  );
   const showPinnedQuestion = useDisplayPreferencesStore((s) => s.showPinnedQuestion);
   const setShowPinnedQuestion = useDisplayPreferencesStore((s) => s.setShowPinnedQuestion);
 
@@ -1073,6 +1079,14 @@ function MessageDisplaySection() {
         ariaLabel="执行过程折叠方式"
         minCardWidth={160}
       />
+      <div style={{ marginTop: 8 }}>
+        <SettingRow
+          title="折叠头使用紧凑统计行"
+          description="开启后，折叠摘要显示为「+ 38 命令 · 62 编辑 · 40 思考」的紧凑计数；关闭后显示文字摘要（如「运行了 5 次命令 · 读取了 3 个文件」）。"
+          checked={executionTraceCompactStats}
+          onChange={setExecutionTraceCompactStats}
+        />
+      </div>
       <div style={{ marginTop: 8 }}>
         <SettingRow
           title="吸顶显示提问"

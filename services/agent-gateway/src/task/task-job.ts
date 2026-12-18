@@ -29,6 +29,9 @@ export interface TaskJobRecovery {
   description: string;
   childClientRequestId?: string;
   sourceToolCallId?: string;
+  /** 与调用 ID 一起定位父工具结果。旧记录缺少这两个字段，仍可补投通知。 */
+  parentClientRequestId?: string;
+  taskId?: string;
 }
 
 export interface TaskJobInfo {
@@ -397,6 +400,10 @@ function parseRecovery(value: string): TaskJobRecovery | undefined {
       ...(typeof parsed.sourceToolCallId === 'string'
         ? { sourceToolCallId: parsed.sourceToolCallId }
         : {}),
+      ...(typeof parsed.parentClientRequestId === 'string'
+        ? { parentClientRequestId: parsed.parentClientRequestId }
+        : {}),
+      ...(typeof parsed.taskId === 'string' ? { taskId: parsed.taskId } : {}),
     };
   } catch {
     // 脏数据不阻断恢复扫描：跳过该条继续处理其余记录。

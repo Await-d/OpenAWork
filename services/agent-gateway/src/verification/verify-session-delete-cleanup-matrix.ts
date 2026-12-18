@@ -201,7 +201,10 @@ async function main(): Promise<void> {
             headers: { authorization: `Bearer ${accessToken}` },
           });
           const payload = JSON.parse(deleteRes.body) as { deletedSessionIds: string[] };
-          assert(deleteRes.statusCode === 200, 'idle parent session should delete successfully');
+          assert(
+            deleteRes.statusCode === 200,
+            `idle parent session should delete successfully (got ${deleteRes.statusCode}: ${deleteRes.body})`,
+          );
           assert(
             payload.deletedSessionIds.includes(parentSessionId) &&
               payload.deletedSessionIds.includes(childSessionId),

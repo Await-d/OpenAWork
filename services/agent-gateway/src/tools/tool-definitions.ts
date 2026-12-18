@@ -49,6 +49,7 @@ import {
   sessionMoveToolDefinition,
   sessionRenameToolDefinition,
 } from './session-management-tools.js';
+import { sessionCheckpointTool } from './session-checkpoint-tools.js';
 import { modelSearchToolDefinition } from './model-search-tools.js';
 import { permissionGetToolDefinition } from '../permission/permission-get-tool.js';
 import { astGrepReplaceToolDefinition, astGrepSearchToolDefinition } from './ast-grep-tools.js';
@@ -203,6 +204,7 @@ const MODEL_VISIBLE_GATEWAY_TOOLS = [
   sessionRenameToolDefinition,
   permissionGetToolDefinition,
   sessionMoveToolDefinition,
+  sessionCheckpointTool,
   modelSearchToolDefinition,
   astGrepSearchToolDefinition,
   astGrepReplaceToolDefinition,

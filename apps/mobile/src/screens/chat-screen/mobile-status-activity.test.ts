@@ -38,6 +38,10 @@ describe('isMobileSessionRuntimeActive', () => {
     expect(isMobileSessionRuntimeActive(input({ pendingPermissionCount: 1 }))).toBe(true);
   });
 
+  it('有待回答提问时同样活跃', () => {
+    expect(isMobileSessionRuntimeActive(input({ pendingQuestionCount: 1 }))).toBe(true);
+  });
+
   it('有未完成 todo 时活跃', () => {
     expect(isMobileSessionRuntimeActive(input({ pendingTodoCount: 2 }))).toBe(true);
   });

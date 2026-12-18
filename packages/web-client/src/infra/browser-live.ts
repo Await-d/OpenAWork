@@ -89,7 +89,16 @@ export interface BrowserLiveClient {
     token: string,
     options?: { signal?: AbortSignal },
   ): Promise<BrowserInstallStatus>;
-  connect(input: { token: string; callbacks: BrowserLiveCallbacks }): BrowserLiveConnection;
+  connect(input: {
+    token: string;
+    callbacks: BrowserLiveCallbacks;
+    /**
+     * 浏览器作用域（如 `__session__:<id>`）：网关据此为每个会话开一份**独立**
+     * live session，避免两个会话共享同一页 Chromium（一个导航把另一个的画面顶掉）。
+     * 缺省 = 用户级会话，与老网关兼容。
+     */
+    scope?: string | null;
+  }): BrowserLiveConnection;
 }
 
 /**
@@ -184,9 +193,18 @@ class BrowserLiveSocketConnection implements BrowserLiveConnection {
   /** 关闭回调只派发一次（浏览器可能重复触发 onclose）。 */
   private closeDispatched = false;
 
-  constructor(baseUrl: string, token: string, callbacks: BrowserLiveCallbacks) {
+  constructor(
+    baseUrl: string,
+    token: string,
+    callbacks: BrowserLiveCallbacks,
+    scope?: string | null,
+  ) {
     this.callbacks = callbacks;
     const params = new URLSearchParams({ token });
+    const normalizedScope = typeof scope === 'string' ? scope.trim() : '';
+    if (normalizedScope.length > 0) {
+      params.set('scope', normalizedScope);
+    }
     const wsUrl = `${baseUrl.replace(/^http/, 'ws')}${BROWSER_LIVE_WS_PATH}?${params.toString()}`;
     const ws = new WebSocket(wsUrl);
     // 二进制帧走 ArrayBuffer；不设这个时浏览器会给 Blob，每帧还要异步读一次。
@@ -353,7 +371,7 @@ export function createBrowserLiveClient(baseUrl: string): BrowserLiveClient {
     },
 
     connect(input) {
-      return new BrowserLiveSocketConnection(baseUrl, input.token, input.callbacks);
+      return new BrowserLiveSocketConnection(baseUrl, input.token, input.callbacks, input.scope);
     },
   };
 }

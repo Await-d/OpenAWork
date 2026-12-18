@@ -262,6 +262,21 @@ describe('reconcileSessionStateStatus 活跃信号不变量', () => {
     expect(result.wasReset).toBe(true);
     expect(state.persistStatus).toBe('idle');
   });
+
+  it('宽限期只保护 running：paused 且无待办交互应立即重置为 idle', () => {
+    seed({
+      persistStatus: 'paused',
+      recentlyDispatched: true,
+      streamInFlight: false,
+      threadFresh: false,
+    });
+
+    const result = reconcileSessionStateStatus({ sessionId: SESSION_ID, userId: USER_ID });
+
+    expect(result.wasReset).toBe(true);
+    expect(result.status).toBe('idle');
+    expect(state.persistStatus).toBe('idle');
+  });
 });
 
 /**
@@ -324,6 +339,18 @@ describe('reconcileSessionStateStatusBatch 的派发宽限期', () => {
 
     expect(result.resetSessionIds).toEqual([STALE_ID]);
     expect(result.changedSessionIds).toEqual([STALE_ID]);
+  });
+
+  it('宽限期只保护 running：paused 且无待办交互仍立即进入 resetSessionIds', () => {
+    seedBatch({ freshSessionIds: [FRESH_ID], persistStatus: 'paused' });
+
+    const result = reconcileSessionStateStatusBatch({
+      sessions: [{ sessionId: FRESH_ID, stateStatus: 'paused' }],
+      userId: USER_ID,
+    });
+
+    expect(result.resetSessionIds).toEqual([FRESH_ID]);
+    expect(result.changedSessionIds).toEqual([FRESH_ID]);
   });
 });
 

@@ -1,7 +1,5 @@
 在独立子进程中执行给定的 shell 命令，可选超时。每次调用都是新进程：`cd`、环境变量、shell 变量都不会保留到下一次调用，需要换目录请用 `workdir` 参数。
 
-请注意：操作系统：${os}，Shell：${shell}
-
 默认在会话工作目录执行。需要在其他目录执行时用 `workdir`，**不要**写 `cd <dir> && <command>`。
 
 执行前：
@@ -12,19 +10,8 @@
 
 输出超过 ${maxLines} 行或 ${maxBytes} 字节时**只保留末尾部分**，完整输出落盘并在返回的 `outputPath` 里给出；用 `read` 配合 offset/limit 或 `grep` 检索全文，**不要**用 `head` / `tail` 自行截断。
 
-文件操作一律用专用工具，不要走 shell：
-- 找文件：`glob`（不要用 find / ls）
-- 搜内容：`grep`（不要用 grep / rg）
-- 读文件：`read`（不要用 cat / head / tail）
-- 改文件：`edit`（不要用 sed / awk）
-- 写文件：`write`（不要用 echo > / cat <<EOF）
-- 回话：直接输出文本（不要用 echo / printf）
-- Windows PowerShell 下 grep / find / sed / awk 通常不在 PATH，`ls` 只是 Get-ChildItem 的别名，照 bash 习惯写会直接报“术语不会被识别”；只有装了 Git Bash 并加进 PATH 才可用
-
-并行与串行：
-- 相互独立的命令，请在**同一条消息**里发起多次 bash 调用（如同时跑 `git status` 与 `git diff`）
+命令串联（文件操作请用专用工具，见系统提示「工具使用指南」）：
 - ${chaining}
-- 只在意顺序、不在意前一条是否失败时用 `;`
 - **不要**用换行分隔命令或多行脚本 / heredoc：bash 下任何换行都会被守卫直接拒绝
 - **不要**用命令替换：bash 下未加引号或双引号内的 `$(...)` 与反引号会被守卫拒绝（权限审批按字面命令串匹配）；单引号参数内的字面量允许，例如传给 bun / node 的 JavaScript 模板字符串。PowerShell 的反引号是转义符、`$()` 是子表达式，规则不同
 

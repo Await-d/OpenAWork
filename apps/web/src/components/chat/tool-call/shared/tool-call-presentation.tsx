@@ -7,6 +7,23 @@ import {
 type VisualStatus = ReturnType<typeof resolveToolVisualStatus>;
 
 /**
+ * `run_code` 在**消息渲染**里的显示名（唯一来源：工具卡标题 / 折叠行摘要 /
+ * 审批弹窗标题都读这一个常量）。
+ *
+ * 为什么消息列表里不再叫「PTC 模式」：PTC 是内部缩写（Programmatic Tool Calling），
+ * 用户从两个英文字母加「模式」二字里读不出「模型写了一小段代码、代码自己去调工具」
+ * 这层含义；而列表里每一张 `run_code` 卡都顶着同一行字样，读不懂的词会被反复看到。
+ *
+ * **会话顶栏那个开关保持叫「PTC 模式」**（见 `pages/chat-page/mode/RunCodeToggle.tsx`）：
+ * 它表达的是「本会话允许不允许这个能力」，与工具卡标题不是同一类文案，产品口径上
+ * 刻意不动。所以顶栏与消息列表目前**有意**不同名，不是漏改。
+ *
+ * 移动端 `apps/mobile/src/chat/activity-labels.ts` 有一份**同值**常量（跨端不复用
+ * shared-ui），改名时两处必须一起改。
+ */
+export const RUN_CODE_DISPLAY_NAME = '运行代码';
+
+/**
  * 工具名 → 展示名。
  *
  * 默认**原样返回**：`read` / `bash` / `grep` 这类短名用户已经认得，且与文档 / 提示词
@@ -15,18 +32,18 @@ type VisualStatus = ReturnType<typeof resolveToolVisualStatus>;
  * 只映射「原名是英文驼峰或内部名、直接摊出来对中文用户毫无意义」的那几个：
  * 提问工具（Claude Code 呈报名 `AskUserQuestion` / 网关内部名 `question`，原本在消息流里
  * 显示成一行 `AskUserQuestion`，与摘要「已向用户提问（2 题）」并列时格外扎眼），
- * 以及 `run_code`——产品口径统一称「PTC 模式」，与它的工具卡标题保持一致。
+ * 以及 `run_code`——产品口径统一称「运行代码」，与它的工具卡标题保持一致。
  */
 const TOOL_DISPLAY_NAMES: Record<string, string> = {
   question: '提问',
   askuserquestion: '提问',
-  run_code: 'PTC 模式',
+  run_code: RUN_CODE_DISPLAY_NAME,
   // 审批请求的 `tool_name` 落库的是**权限类别**，不是工具名
   // （`createPendingPermissionRequest(sessionId, category, …)`：同类别工具共享授权）。
   // 类别 id 与工具名不总一致 —— `code_exec` ← `run_code`、`task_run` ← `subagent`，
-  // 不映射就会在审批弹窗标题上摊一个英文技术 id（现场：PTC 审批弹窗标题写着
-  // `code_exec`，用户看不出这是什么）。只映射「类别 id 与工具名不同」的那几个。
-  code_exec: 'PTC 模式',
+  // 不映射就会在审批弹窗标题上摊一个英文技术 id（现场：`run_code` 的审批弹窗
+  // 标题写着 `code_exec`，用户看不出这是什么）。只映射「类别 id 与工具名不同」的那几个。
+  code_exec: RUN_CODE_DISPLAY_NAME,
   task_run: '子代理',
   custom: '自定义工具',
   unclassified: '未分类工具',

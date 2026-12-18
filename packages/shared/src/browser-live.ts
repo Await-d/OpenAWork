@@ -303,6 +303,23 @@ export interface BrowserLiveScrollPayload {
 
 // ── 上行消息 ────────────────────────────────────────────────────────────
 
+/**
+ * 单个触摸点（设备 CSS 像素坐标）。
+ *
+ * `id` 对应 DOM `Touch.identifier`：多指手势（双指缩放 / 双指拖动）靠它在连续
+ * 事件之间保持触点身份。可省略时按 0 处理。
+ */
+export interface BrowserLiveTouchPoint {
+  id?: number;
+  x: number;
+  y: number;
+  /** 接触面的半径（设备 CSS 像素），缺省交给 Chromium 默认值。 */
+  radiusX?: number;
+  radiusY?: number;
+  /** 压力（0–1）；支持压感的设备才会带。 */
+  force?: number;
+}
+
 export type BrowserLiveInputMessage =
   | {
       ch: 'input';
@@ -323,6 +340,24 @@ export type BrowserLiveInputMessage =
       buttons?: number;
     }
   | { ch: 'input'; kind: 'wheel'; x: number; y: number; deltaX: number; deltaY: number }
+  | {
+      /**
+       * 触摸输入（移动端手指滑动 / 点按 / 多指手势）。
+       *
+       * `points` 是**当前仍按下的全部触点**（与 DOM `TouchEvent.touches` 同语义）：
+       * - `touchStart` / `touchMove` 携带所有活动触点；
+       * - `touchEnd` 只携带抬手后**剩余**的触点（单指抬起即空数组）——CDP 按
+       *   「与上一帧的差集」推断抬起的是哪个触点；
+       * - `touchCancel` 一律空数组（整段手势作废）。
+       *
+       * 网关侧直接映射为 CDP `Input.dispatchTouchEvent`；移动端页面的滚动、惯性、
+       * touch 事件监听与双指手势都由 Chromium 自己处理。
+       */
+      ch: 'input';
+      kind: 'touch';
+      type: 'touchStart' | 'touchMove' | 'touchEnd' | 'touchCancel';
+      points: BrowserLiveTouchPoint[];
+    }
   | {
       ch: 'input';
       kind: 'key';

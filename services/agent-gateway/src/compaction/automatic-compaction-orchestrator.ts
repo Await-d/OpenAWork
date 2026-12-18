@@ -1,4 +1,5 @@
 import type { CompactionSettings } from './compaction-policy.js';
+import { beginCompactionSnapshot } from './compaction-write-barrier.js';
 import type { CompactionRequestPrefix } from './compaction-request-prefix.js';
 import type { ModelRouteConfig } from '../provider/model-router.js';
 import type { StreamCompactionChunk, Message } from '@openAwork/shared';
@@ -24,7 +25,7 @@ import {
   recordDiscoveredContextWindow,
   resolveEffectiveContextWindow,
 } from './context-window-resolver.js';
-import { listSessionMessagesV2 } from '../message/message-v2-adapter.js';
+import { listActiveSessionMessagesV2 } from '../message/message-v2-adapter.js';
 import { publishSessionRunEvent } from '../session/session-run-events.js';
 import { reactiveCompactByTokenGap } from './reactive-compact.js';
 import { trySessionMemoryCompaction } from './session-memory-compact.js';
@@ -95,10 +96,11 @@ export const AUTO_COMPACTION_COOLDOWN_MS = 5 * 60_000;
  * 冷却不能把会话拖到溢出：一旦压力达到窗口的 90%，说明增长已经远超压缩目标水位，
  * 再等下去就是下一轮直接 413。此时放弃冷却、允许再压一次。
  *
- * 取 0.9 而不是 `1 - buffer`：后者在默认配置下就是 0.85，等于冷却永不生效 ——
- * 因为冷却只在「已达阈值」之后才会被问到，压力必然 ≥ 0.85。
+ * 取固定的 0.98 而不是 `1 - buffer`：后者是**触发点本身**，拿它当绕过线等于
+ * 冷却永不生效 —— 冷却只在「已达阈值」之后才会被问到，压力必然 ≥ 触发点。
+ * 绕过线必须**严格高于**当前触发点（95%），否则区间为空、冷却再次失效。
  */
-const AUTO_COMPACTION_COOLDOWN_BYPASS_PRESSURE = 0.9;
+const AUTO_COMPACTION_COOLDOWN_BYPASS_PRESSURE = 0.98;
 
 /**
  * 是否处于「刚压过、还不该再压」的冷却窗口。
@@ -187,6 +189,8 @@ export interface ProactiveCompactionInput extends AutoCompactionContext {
 
 export interface ProactiveCompactionResult {
   readonly triggered: boolean;
+  /** 即使没有提交摘要，补投子任务结果后也不能发送先前组装的请求。 */
+  readonly historyChanged?: boolean;
   readonly metadataJson: string;
 }
 
@@ -569,7 +573,7 @@ async function runProactive(input: ProactiveCompactionInput): Promise<ProactiveC
     effectiveContextWindow > 0 ? input.lastRoundUsage.inputTokens / effectiveContextWindow : 0;
   const prefetchedMessages =
     usagePressure >= TOOL_DENSE_PRESSURE
-      ? listSessionMessagesV2({
+      ? listActiveSessionMessagesV2({
           sessionId: input.sessionId,
           userId: input.userId,
           statuses: ['final'],
@@ -586,7 +590,7 @@ async function runProactive(input: ProactiveCompactionInput): Promise<ProactiveC
       input.route,
       effectiveContextWindow,
       {
-        messageCount: input.requestPrefix?.messageFingerprints.length,
+        messageCount: input.requestPrefix?.messageFingerprints.length ?? messages.length,
         usedTokens: input.lastRoundUsage.inputTokens,
       },
     ),
@@ -655,11 +659,13 @@ async function runProactive(input: ProactiveCompactionInput): Promise<ProactiveC
     ) {
       void (async () => {
         try {
-          const messages = listSessionMessagesV2({
-            sessionId: input.sessionId,
-            userId: input.userId,
-            statuses: ['final'],
-          });
+          const messages =
+            prefetchedMessages ??
+            listActiveSessionMessagesV2({
+              sessionId: input.sessionId,
+              userId: input.userId,
+              statuses: ['final'],
+            });
           const preparedInput = prepareInput(messages, input.route);
           const signature = buildPreparedSessionCompactionSignature(preparedInput);
           await heldSessionCompactionCache.prepare(
@@ -677,7 +683,7 @@ async function runProactive(input: ProactiveCompactionInput): Promise<ProactiveC
   }
 
   const tryLocalDowngrade = async (): Promise<ProactiveCompactionResult | null> => {
-    const messages = listSessionMessagesV2({
+    const messages = listActiveSessionMessagesV2({
       sessionId: input.sessionId,
       userId: input.userId,
       statuses: ['final'],
@@ -751,35 +757,17 @@ async function runProactive(input: ProactiveCompactionInput): Promise<ProactiveC
     // 复用判定前那次预取，避免同一轮扫两遍全量历史。
     const allMessages =
       prefetchedMessages ??
-      listSessionMessagesV2({
+      listActiveSessionMessagesV2({
         sessionId: input.sessionId,
         userId: input.userId,
         statuses: ['final'],
       });
     publishStarted(input, input.round, 'proactive_near_overflow', RUNTIME_REPLACE_STRATEGY);
     const executionInput = {
+      ...prepareInput(allMessages, input.route),
       clientRequestId: input.clientRequestId,
-      requestPrefix: input.requestPrefix,
-      metadataJson: input.metadataJson,
-      messages: allMessages,
-      prune: input.compactionSettings.prune,
-      recentMessagesKept: input.compactionSettings.recentMessagesKept,
-      preserveRecentTokens: resolveAutomaticPreserveRecentTokens(
-        input.route,
-        effectiveContextWindow,
-        {
-          messageCount: input.requestPrefix?.messageFingerprints.length ?? allMessages.length,
-          usedTokens: input.lastRoundUsage.inputTokens,
-        },
-      ),
       round: input.round,
-      route: input.route,
-      sessionId: input.sessionId,
       signal: input.signal,
-      trigger: 'automatic' as const,
-      tailTurns: DEFAULT_AUTOMATIC_TAIL_TURNS,
-      strategy: input.compactionSettings.strategy,
-      userId: input.userId,
     };
     const compactionResult = await executeSessionCompaction(executionInput);
     input.signal.throwIfAborted();
@@ -885,7 +873,7 @@ async function runOverflow(input: OverflowCompactionInput): Promise<OverflowComp
     return { triggered: false, recovered: false, metadataJson: input.metadataJson };
   }
 
-  const allMessages = listSessionMessagesV2({
+  const allMessages = listActiveSessionMessagesV2({
     sessionId: input.sessionId,
     userId: input.userId,
     statuses: ['final'],
@@ -1304,7 +1292,18 @@ export async function orchestrateAutomaticCompaction(
       ? { triggered: false, metadataJson: request.input.metadataJson }
       : { triggered: false, recovered: false, metadataJson: request.input.metadataJson };
   }
-  return request.kind === 'proactive' ? runProactive(request.input) : runOverflow(request.input);
+  // 回合内压缩没有独立的 in-flight 租约；覆盖所有降级与异常出口，不等待只读的后台预生成。
+  const releaseSnapshot = beginCompactionSnapshot(request.input);
+  let result: ProactiveCompactionResult | OverflowCompactionResult;
+  let historyChanged: boolean;
+  try {
+    result = await (request.kind === 'proactive'
+      ? runProactive(request.input)
+      : runOverflow(request.input));
+  } finally {
+    historyChanged = releaseSnapshot();
+  }
+  return request.kind === 'proactive' && historyChanged ? { ...result, historyChanged } : result;
 }
 
 export const runAutomaticCompaction = orchestrateAutomaticCompaction;

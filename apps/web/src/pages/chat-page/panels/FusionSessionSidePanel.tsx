@@ -6,7 +6,7 @@ import type {
 } from '../../../components/file-editor/EditorBrowserWorkspace.js';
 import { useUIStateStore } from '../../../stores/ui/uiState.js';
 import type { TaskToolRuntimeLookup } from '../conversation/render/task-tool-runtime.js';
-import { resolveChatUiWorkspaceScope, resolveWorkspaceKey } from '../hooks/use-chat-ui-state.js';
+import { resolveBrowserPreviewScopeKey } from '../hooks/use-chat-ui-state.js';
 import './FusionSessionSidePanel.css';
 import { FusionContextTab } from './FusionContextTab.js';
 import type {
@@ -153,12 +153,10 @@ export function FusionSessionSidePanel({
     }
   }, [activeTab, desktopTab, onTabChange]);
 
-  const workspaceScope = resolveChatUiWorkspaceScope(effectiveWorkingDirectory, currentSessionId);
-  const browserPreviewUrlByWorkspace = useUIStateStore((s) => s.browserPreviewUrlByWorkspace);
-  const setBrowserPreviewUrlForWorkspace = useUIStateStore(
-    (s) => s.setBrowserPreviewUrlForWorkspace,
-  );
-  const previewUrl = browserPreviewUrlByWorkspace[resolveWorkspaceKey(workspaceScope)] ?? null;
+  const browserScopeKey = resolveBrowserPreviewScopeKey(currentSessionId);
+  const browserPreviewUrlBySession = useUIStateStore((s) => s.browserPreviewUrlBySession);
+  const setBrowserPreviewUrlForSession = useUIStateStore((s) => s.setBrowserPreviewUrlForSession);
+  const previewUrl = browserPreviewUrlBySession[browserScopeKey] ?? null;
 
   // 一级 tab 扁平化：代码 / 预览共享同一个常驻工作区 pane，pane 的内部子视图由一级
   // tab 单向派生（预览 ↔ browser、代码 ↔ code），不再有第二层 tab 状态。
@@ -179,7 +177,7 @@ export function FusionSessionSidePanel({
   // 工作区的 URL 桶并把一级 tab 收回审查页。
   const showClosePreviewAction = desktopTab === 'preview' && previewUrl !== null;
   const handleClosePreview = () => {
-    setBrowserPreviewUrlForWorkspace(workspaceScope, null);
+    setBrowserPreviewUrlForSession(browserScopeKey, null);
     onTabChange('review');
   };
 
@@ -275,7 +273,8 @@ export function FusionSessionSidePanel({
           fileEditor={fileEditor}
           fileTree={fileTree}
           handleSaveFile={handleSaveFile}
-          onBrowserPreviewUrlChange={(url) => setBrowserPreviewUrlForWorkspace(workspaceScope, url)}
+          browserScopeKey={browserScopeKey}
+          onBrowserPreviewUrlChange={(url) => setBrowserPreviewUrlForSession(browserScopeKey, url)}
           onTabChange={(tab) => {
             // 子 tab 按钮已隐藏：这里只承载「新预览地址到达自动切到预览」的内建副作用。
             // pane 不可见（审查 / Context）时吞掉，避免抢走用户当前的一级 tab。

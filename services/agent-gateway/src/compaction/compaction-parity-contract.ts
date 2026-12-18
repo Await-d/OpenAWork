@@ -1,30 +1,40 @@
 const DEFAULT_CONTEXT_WINDOW_TOKENS = 128_000;
-const MAX_SUMMARY_OUTPUT_TOKENS = 20_000;
+/** 压缩摘要的输出预算上限；同时是 `autoCompactBuffer` 的强制下界，二者必须联动。 */
+const MAX_SUMMARY_OUTPUT_TOKENS = 6_000;
 
 /**
  * 自动压缩前预留的余量份额与绝对下限。
  *
- * 默认在「窗口 − max(15%, 16K)」处触发，即**窗口用量到 85% 才开始压缩**
- * （对齐 grok 的 `DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT = 85`）。
+ * 默认在「窗口 − max(5%, 6K)」处触发，即**窗口用量到 95% 才开始压缩**。
  *
- * **这是一次有意的策略回调，代价已知。** 本仓曾按 D2「溢出高风险」决策把余量
- * 从 15% 收紧到 30%（70% 触发），理由是：单条超大 tool_result（子代理摘要与定时
- * 任务产出均不设长度上限，见 `DELEGATION_TOOLS` 与 `cron/delivery.ts`）是
- * **在本轮就发出去**的，而 proactive 判定发生在下一轮之前 —— 等 85% 再压意味着
- * 更容易在下一轮直接撞上游 413，然后才走 reactive 补救。
+ * **这是一次有意的策略后移，代价已知。** 本仓的触发点走过四段：按 D2「溢出高
+ * 风险」决策收紧到 30% 余量（70% 触发）→ 回调到 15%（85%）→ 8%（92%）→ 现在
+ * 5%（95%）。理由是：单条超大 tool_result（子代理摘要与定时任务产出均不设长度
+ * 上限，见 `DELEGATION_TOOLS` 与 `cron/delivery.ts`）是**在本轮就发出去**的，而
+ * proactive 判定发生在下一轮之前 —— 等 95% 再压意味着压缩窗口只剩 5%，单条超大
+ * tool_result 就足以把这一轮顶到上游 413，然后才走 reactive 补救。
  *
- * 现在按产品要求回到 85%：收益是压缩次数显著减少、上下文可用区间更长；代价是
- * 上述 413 风险回升。兜底仍在 —— 溢出路径有零 LLM 四级降级链（reactive 投影 →
- * 工具截断 → session memory → last-resort），撞 413 不等于丢整轮对话。
+ * 收益是压缩次数最少、上下文可用区间最长；代价是 413 风险相比 85% 抬高了两档。
+ * 兜底仍在 —— 溢出路径有零 LLM 四级降级链（reactive 投影 → 工具截断 →
+ * session memory → last-resort），撞 413 不等于丢整轮对话。
  *
- * 若要重新收紧，把本常量改回 `0.3`（触发点回到 70%）。
+ * **95% 要求 `MAX_SUMMARY_OUTPUT_TOKENS` 同步降到 6K**：`autoCompactBuffer` 有
+ * 「不得小于输出预留」的强制下界；沿用 8K 时 128K 窗口只能到
+ * `max(6.4K, 8K) = 8K → 93.75%`，落不到 95%。三个常量必须一起动。
+ *
+ * 已知边界：`buffer ≥ 输出预留 = 6K`，因此**窗口不足 120K（6K ÷ 5%）必然达不到
+ * 95%** —— 这不是配置问题，而是「必须给回复留 6K」与「只留 5%」在数学上无法同时
+ * 成立。128K 及以上窗口全部落在 95%。
+ *
+ * 若要重新收紧，把本常量改回 `0.15`（触发点回到 85%），并同步恢复
+ * `MAX_SUMMARY_OUTPUT_TOKENS` 与 `COMPACTION_BUFFER_MIN_TOKENS`。
  *
  * 与 `autoCompactThresholdRatio` 的关系不变：三者取 `min`，即 ratio 只能
  * **收紧**、不能突破本余量（`lets the reserve win over a high threshold ratio`
  * 这条不变量仍然成立）。
  */
-const COMPACTION_BUFFER_SHARE = 0.15;
-const COMPACTION_BUFFER_MIN_TOKENS = 16_000;
+const COMPACTION_BUFFER_SHARE = 0.05;
+const COMPACTION_BUFFER_MIN_TOKENS = 6_000;
 
 /** 用户可配置的余量：百分比字符串（`"20%"`）或 token 数。 */
 export type CompactionBufferSetting = number | string;
@@ -45,7 +55,7 @@ export interface CompactionThresholdInput {
   readonly modelMaxOutputTokens?: number;
   readonly autoCompactPercentOverride?: number;
   readonly autoCompactThresholdRatio?: number;
-  /** 自动压缩前预留的余量：`"20%"` 或 token 数；缺省按 30% / 16K（窗口 70% 触发）。 */
+  /** 自动压缩前预留的余量：`"20%"` 或 token 数；缺省按 5% / 6K（窗口 95% 触发）。 */
   readonly autoCompactBuffer?: CompactionBufferSetting;
 }
 
@@ -122,10 +132,10 @@ export function resolveCompactionBufferTokens(
 }
 
 /**
- * 默认余量：`max(窗口 × 30%, 16K)`；窗口不足 32K 时只按份额算。
+ * 默认余量：`max(窗口 × 5%, 6K)`；窗口不足 12K 时只按份额算。
  *
  * 导出给 `adaptive-compaction-signal.ts` 复用：自适应缓冲**不得小于**这份既有余量，
- * 否则等于放弃 D2「窗口 70% 触发」的防护。
+ * 否则等于放弃默认触发点（窗口 95%）的防护。
  */
 export function defaultCompactionBufferTokens(contextWindow: number): number {
   const share = Math.floor(contextWindow * COMPACTION_BUFFER_SHARE);
@@ -154,10 +164,11 @@ export function resolveCompactionThreshold(
   // `effectiveContextWindow` 的语义保持不变：窗口减去必须留给回复的输出空间，
   // 即「可用请求预算」。它是窗口上限，不是触发点。
   const effectiveContextWindow = Math.max(0, contextWindow - summaryOutputTokens);
-  // 触发点由「预留余量」决定，默认 `max(30%, 16K)`（即窗口 70% 处触发）。此前直接把
+  // 触发点由「预留余量」决定，默认 `max(5%, 6K)`（即窗口 95% 处触发）。此前直接把
   // `effectiveContextWindow` 当触发点，等于把「给回复留的空间」误当成「提前压缩的余量」
   // ——`maxOutputTokens` 越小时触发越晚（200K 窗口 / 8K 输出时落在 96%），现场表现就是
-  // 「快爆满才压缩」。余量不得小于输出预留，否则提前压缩会把回复空间吃掉。
+  // 「快爆满才压缩」。余量不得小于输出预留，否则提前压缩会把回复空间吃掉；这也是
+  // `MAX_SUMMARY_OUTPUT_TOKENS` 必须与份额一起降到 6K 的原因。
   const configuredBuffer = resolveCompactionBufferTokens(input.autoCompactBuffer, contextWindow);
   const autoCompactBuffer = Math.max(
     configuredBuffer ?? defaultCompactionBufferTokens(contextWindow),

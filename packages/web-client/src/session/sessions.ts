@@ -11,6 +11,7 @@ import type {
 } from '@openAwork/shared';
 import type { PendingPermissionRequest, PermissionDecision } from './permissions.js';
 import type { PendingQuestionRequest } from './questions.js';
+import type { SessionCheckpointFrameValue } from '../infra/notification-events.js';
 import { normalizePendingQuestionRequests } from './question-normalization.js';
 import { fetchWithTimeout, HttpError, isGenericFetchErrorMessage } from '../gateway/http.js';
 
@@ -303,6 +304,110 @@ export interface SessionTodo {
 export interface SessionTodoLanes {
   main: SessionTodo[];
   temp: SessionTodo[];
+}
+
+export interface SessionWorkspaceBinding {
+  root: string;
+  kind: 'directory' | 'worktree';
+  repoRoot?: string;
+  branch?: string;
+  baseRef?: string;
+  importedAt?: string;
+}
+
+export interface SessionWorktreeInspection {
+  root: string;
+  repoRoot: string;
+  branch: string | null;
+  head: string | null;
+  detached: boolean;
+  dirty: boolean;
+  dirtyCount: number;
+  standalone: boolean;
+}
+
+export interface SessionWorktreeImportResult {
+  ok: true;
+  workspace: SessionWorkspaceBinding;
+  workingDirectory: string;
+  inspection: SessionWorktreeInspection;
+  warped: boolean;
+}
+
+export interface SessionWorktreeCleanupResult {
+  ok: true;
+  removedPath: string;
+  preservedBranch: string;
+  branchMerged: boolean;
+  unmergedCommitCount: number;
+}
+
+export type SessionWorktreeCreateJobStatus =
+  'queued' | 'creating' | 'including' | 'binding' | 'completed' | 'failed' | 'cancelled';
+
+export interface SessionWorktreeCreateJobStep {
+  at: string;
+  step: string;
+  progress: number;
+  message: string;
+}
+
+export interface SessionWorktreeIncludeResult {
+  copiedFiles: number;
+  copiedBytes: number;
+  linkedDirs: number;
+  skipped: string[];
+  truncated: boolean;
+}
+
+export interface SessionWorktreeUncommittedCopyResult {
+  trackedPatchApplied: boolean;
+  untrackedFilesCopied: number;
+  untrackedBytesCopied: number;
+  skipped: string[];
+}
+
+export interface SessionWorktreeProvisionRollback {
+  attempted: boolean;
+  removedWorktree: boolean;
+  deletedBranch: boolean;
+  errors: string[];
+}
+
+export interface SessionWorktreeCreateJob {
+  id: string;
+  sessionId: string;
+  userId: string;
+  status: SessionWorktreeCreateJobStatus;
+  step: string;
+  progress: number;
+  message: string;
+  repoRoot: string | null;
+  path: string | null;
+  branch: string | null;
+  baseRef: string | null;
+  force: boolean;
+  copyUncommitted: boolean;
+  include: SessionWorktreeIncludeResult | null;
+  uncommittedCopy: SessionWorktreeUncommittedCopyResult | null;
+  workspace: SessionWorkspaceBinding | null;
+  error: string | null;
+  errorCode: string | null;
+  rollback: SessionWorktreeProvisionRollback | null;
+  cancelRequested: boolean;
+  createdAt: string;
+  updatedAt: string;
+  completedAt: string | null;
+  steps: SessionWorktreeCreateJobStep[];
+}
+
+export interface SessionWorktreeCreateInput {
+  repoRoot?: string;
+  targetPath?: string;
+  branchName?: string;
+  baseRef?: string;
+  force?: boolean;
+  copyUncommitted?: boolean;
 }
 
 export interface Session {
@@ -895,6 +1000,12 @@ export interface SessionsClient {
     sessionId: string,
     options?: { signal?: AbortSignal },
   ): Promise<SessionStatusReadModel>;
+  /** 轻量读取会话检查点；未设置 / 旧网关返回 null。 */
+  getSessionCheckpoint(
+    token: string,
+    sessionId: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<SessionCheckpointFrameValue | null>;
   getActiveStream(
     token: string,
     sessionId: string,
@@ -1035,6 +1146,32 @@ export interface SessionsClient {
     sessionId: string,
     input: { workingDirectory: string | null; force?: boolean },
   ): Promise<{ ok: true; workingDirectory: string | null; warped?: boolean }>;
+  importWorktree(
+    token: string,
+    sessionId: string,
+    input: { path: string; force?: boolean; baseRef?: string },
+  ): Promise<SessionWorktreeImportResult>;
+  cleanupWorktree(token: string, sessionId: string): Promise<SessionWorktreeCleanupResult>;
+  createWorktreeJob(
+    token: string,
+    sessionId: string,
+    input: SessionWorktreeCreateInput,
+  ): Promise<SessionWorktreeCreateJob>;
+  listWorktreeCreateJobs(
+    token: string,
+    sessionId: string,
+    limit?: number,
+  ): Promise<SessionWorktreeCreateJob[]>;
+  getWorktreeCreateJob(
+    token: string,
+    sessionId: string,
+    jobId: string,
+  ): Promise<SessionWorktreeCreateJob>;
+  cancelWorktreeCreateJob(
+    token: string,
+    sessionId: string,
+    jobId: string,
+  ): Promise<{ cancelled: boolean; job: SessionWorktreeCreateJob }>;
 }
 
 /**
@@ -1669,6 +1806,20 @@ export function createSessionsClient(gatewayUrl: string): SessionsClient {
       };
     },
 
+    async getSessionCheckpoint(token, sessionId, options) {
+      const data = await performSessionRequest<{
+        checkpoint?: SessionCheckpointFrameValue | null;
+      }>({
+        actionLabel: '读取会话检查点',
+        request: () =>
+          fetchWithTimeout(`${gatewayUrl}/sessions/${sessionId}/checkpoint`, {
+            headers: authHeader(token),
+            signal: options?.signal,
+          }),
+      });
+      return data.checkpoint ?? null;
+    },
+
     async search(token, query, options) {
       const params = new URLSearchParams({ q: query });
       if (typeof options?.limit === 'number') {
@@ -2106,6 +2257,120 @@ export function createSessionsClient(gatewayUrl: string): SessionsClient {
             }),
           }),
       });
+    },
+
+    async importWorktree(token, sessionId, input) {
+      return performSessionRequest<SessionWorktreeImportResult, { code?: string; error?: string }>({
+        actionLabel: '导入 worktree',
+        request: () =>
+          fetchWithTimeout(
+            `${gatewayUrl}/sessions/${encodeURIComponent(sessionId)}/workspace/import-worktree`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', ...authHeader(token) },
+              body: JSON.stringify({
+                path: input.path,
+                ...(input.force ? { force: true } : {}),
+                ...(input.baseRef ? { baseRef: input.baseRef } : {}),
+              }),
+            },
+          ),
+      });
+    },
+
+    async cleanupWorktree(token, sessionId) {
+      return performSessionRequest<SessionWorktreeCleanupResult, { code?: string; error?: string }>(
+        {
+          actionLabel: '清理 worktree',
+          request: () =>
+            fetchWithTimeout(
+              `${gatewayUrl}/sessions/${encodeURIComponent(sessionId)}/workspace/worktree/cleanup`,
+              {
+                method: 'POST',
+                headers: { Authorization: `Bearer ${token}` },
+              },
+            ),
+        },
+      );
+    },
+
+    async createWorktreeJob(token, sessionId, input) {
+      const data = await performSessionRequest<
+        { ok?: boolean; job?: SessionWorktreeCreateJob },
+        { code?: string; error?: string }
+      >({
+        actionLabel: '自动创建 worktree',
+        request: () =>
+          fetchWithTimeout(
+            `${gatewayUrl}/sessions/${encodeURIComponent(sessionId)}/workspace/worktree/create`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', ...authHeader(token) },
+              body: JSON.stringify(input),
+            },
+          ),
+      });
+      if (!data.job) {
+        throw new HttpError('自动创建 worktree 响应缺少任务信息。', 200);
+      }
+      return data.job;
+    },
+
+    async listWorktreeCreateJobs(token, sessionId, limit) {
+      const params = new URLSearchParams();
+      if (limit !== undefined) params.set('limit', String(limit));
+      const query = params.size > 0 ? `?${params.toString()}` : '';
+      const data = await performSessionRequest<
+        { ok?: boolean; jobs?: SessionWorktreeCreateJob[] },
+        { code?: string; error?: string }
+      >({
+        actionLabel: '读取 worktree 创建任务',
+        request: () =>
+          fetchWithTimeout(
+            `${gatewayUrl}/sessions/${encodeURIComponent(sessionId)}/workspace/worktree/create-jobs${query}`,
+            { headers: { Authorization: `Bearer ${token}` } },
+          ),
+      });
+      return Array.isArray(data.jobs) ? data.jobs : [];
+    },
+
+    async getWorktreeCreateJob(token, sessionId, jobId) {
+      const data = await performSessionRequest<
+        { ok?: boolean; job?: SessionWorktreeCreateJob },
+        { code?: string; error?: string }
+      >({
+        actionLabel: '读取 worktree 创建进度',
+        request: () =>
+          fetchWithTimeout(
+            `${gatewayUrl}/sessions/${encodeURIComponent(sessionId)}/workspace/worktree/create-jobs/${encodeURIComponent(jobId)}`,
+            { headers: { Authorization: `Bearer ${token}` } },
+          ),
+      });
+      if (!data.job) {
+        throw new HttpError('worktree 创建任务响应缺少任务信息。', 200);
+      }
+      return data.job;
+    },
+
+    async cancelWorktreeCreateJob(token, sessionId, jobId) {
+      const data = await performSessionRequest<
+        { ok?: boolean; cancelled?: boolean; job?: SessionWorktreeCreateJob },
+        { code?: string; error?: string }
+      >({
+        actionLabel: '取消 worktree 创建',
+        request: () =>
+          fetchWithTimeout(
+            `${gatewayUrl}/sessions/${encodeURIComponent(sessionId)}/workspace/worktree/create-jobs/${encodeURIComponent(jobId)}/cancel`,
+            {
+              method: 'POST',
+              headers: { Authorization: `Bearer ${token}` },
+            },
+          ),
+      });
+      if (!data.job) {
+        throw new HttpError('取消 worktree 创建响应缺少任务信息。', 200);
+      }
+      return { cancelled: data.cancelled === true, job: data.job };
     },
   };
 }

@@ -21,6 +21,7 @@ import type {
   BrowserLiveInputMessage,
   BrowserLiveNodePayload,
   BrowserLiveScrollPayload,
+  BrowserLiveTouchPoint,
 } from '@openAwork/shared';
 import { BROWSER_LIVE_WS_PATH } from '@openAwork/shared';
 import type { JwtPayload } from '../infra/auth.js';
@@ -34,6 +35,7 @@ import {
   BROWSER_LIVE_DISABLED_MESSAGE,
   BROWSER_LIVE_UNAVAILABLE_MESSAGE,
   browserLiveManager,
+  browserLiveScopeKey,
   isBrowserLiveRuntimeEnabled,
 } from '../browser-live/manager.js';
 import type { BrowserLiveHandle } from '../browser-live/manager.js';
@@ -65,6 +67,23 @@ const MAX_SCREENCAST_QUALITY = 100;
  * 兜住异常值，正常协商不会到这里。
  */
 const MAX_SCREENCAST_FRAME_EDGE = 2048;
+
+/**
+ * 浏览器作用域（前端 `resolveBrowserPreviewScopeKey` 的 `__session__:<id>`）的最大长度。
+ *
+ * 它进 live session 的隔离键：超长串会把 Map 键撑爆 / 日志难读；非字符串一律当缺省。
+ */
+const MAX_BROWSER_LIVE_SCOPE_CHARS = 200;
+
+function readLiveScope(value: unknown): string {
+  if (typeof value !== 'string') {
+    return '';
+  }
+  const trimmed = value.trim();
+  return trimmed.length > MAX_BROWSER_LIVE_SCOPE_CHARS
+    ? trimmed.slice(0, MAX_BROWSER_LIVE_SCOPE_CHARS)
+    : trimmed;
+}
 
 const startBodySchema = z.object({
   url: z.string().url().optional(),
@@ -233,6 +252,53 @@ function readOptionalPositiveInt(value: unknown, max: number): number | undefine
   return Math.min(Math.round(value), max);
 }
 
+/**
+ * 触摸消息的触点上限与 id 上限。
+ *
+ * 常见设备最多 10 指，这里收紧到 5：多点触控只用于双指缩放 / 拖动，超出部分没有
+ * 使用场景，拒绝异常客户端把数组无界撑大。`id` 只用于区分同一手势里的触点身份，
+ * 不参与坐标计算；iOS Safari 的 `Touch.identifier` 可能是较大的整数，因此放宽到
+ * 32 位有符号整数上界，只拒绝负数 / 小数 / 越界值。
+ */
+const MAX_TOUCH_POINTS = 5;
+const MAX_TOUCH_POINT_ID = 0x7fffffff;
+
+/** 校验单个触点：坐标必须有限，可选字段必须是合法数值。 */
+function parseTouchPoint(value: unknown): BrowserLiveTouchPoint | null {
+  if (!isJsonObject(value)) {
+    return null;
+  }
+  const x = value['x'];
+  const y = value['y'];
+  if (!isFiniteNumber(x) || !isFiniteNumber(y)) {
+    return null;
+  }
+  const id = value['id'];
+  if (
+    id !== undefined &&
+    (typeof id !== 'number' || !Number.isInteger(id) || id < 0 || id > MAX_TOUCH_POINT_ID)
+  ) {
+    return null;
+  }
+  const radiusX = value['radiusX'];
+  const radiusY = value['radiusY'];
+  const force = value['force'];
+  if (
+    (radiusX !== undefined && (!isFiniteNumber(radiusX) || radiusX < 0)) ||
+    (radiusY !== undefined && (!isFiniteNumber(radiusY) || radiusY < 0)) ||
+    (force !== undefined && (!isFiniteNumber(force) || force < 0 || force > 1))
+  ) {
+    return null;
+  }
+
+  const point: BrowserLiveTouchPoint = { x, y };
+  if (id !== undefined) point.id = id;
+  if (radiusX !== undefined) point.radiusX = radiusX;
+  if (radiusY !== undefined) point.radiusY = radiusY;
+  if (force !== undefined) point.force = force;
+  return point;
+}
+
 function parseInputMessage(value: JsonObject): BrowserLiveInputMessage | null {
   const kind = value['kind'];
 
@@ -301,6 +367,40 @@ function parseInputMessage(value: JsonObject): BrowserLiveInputMessage | null {
       deltaX: value['deltaX'],
       deltaY: value['deltaY'],
     };
+  }
+
+  if (kind === 'touch') {
+    const type = value['type'];
+    if (
+      type !== 'touchStart' &&
+      type !== 'touchMove' &&
+      type !== 'touchEnd' &&
+      type !== 'touchCancel'
+    ) {
+      return null;
+    }
+    const rawPoints = value['points'];
+    if (!Array.isArray(rawPoints) || rawPoints.length > MAX_TOUCH_POINTS) {
+      return null;
+    }
+    const points: BrowserLiveTouchPoint[] = [];
+    for (const rawPoint of rawPoints) {
+      const point = parseTouchPoint(rawPoint);
+      if (point === null) {
+        return null;
+      }
+      points.push(point);
+    }
+    // touchStart / touchMove 至少要有一个触点：空数组在 CDP 侧是非法序列，提前拒绝。
+    if ((type === 'touchStart' || type === 'touchMove') && points.length === 0) {
+      return null;
+    }
+    // touchEnd 携带抬手后的「剩余触点」（单指结束即空数组）；touchCancel 一律空数组
+    // （整段手势作废）。
+    if (type === 'touchCancel' && points.length > 0) {
+      return null;
+    }
+    return { ch: 'input', kind: 'touch', type, points };
   }
 
   if (kind === 'key') {
@@ -559,7 +659,8 @@ export function parseBrowserLiveClientMessage(value: unknown): BrowserLiveClient
 async function handleClientMessage(input: {
   raw: string;
   socket: WebSocket;
-  userId: string;
+  /** 扇出键（`userId` 或 `userId::scope`）：hub 按它隔离不同会话的预览。 */
+  liveKey: string;
   handle: BrowserLiveHandle;
   sink: BrowserLiveSink;
   /**
@@ -569,7 +670,7 @@ async function handleClientMessage(input: {
    */
   inputs: LiveInputDispatcher;
 }): Promise<void> {
-  const { raw, socket, userId, handle, sink, inputs } = input;
+  const { raw, socket, liveKey, handle, sink, inputs } = input;
 
   let parsed: unknown;
   try {
@@ -593,7 +694,7 @@ async function handleClientMessage(input: {
         // 滚轮与「未按键的悬停移动」被排除在外：它们的 damage 很小，却会让编码器
         // 与页面自身的渲染抢 CPU，反而更卡。
         if (shouldRelaxProduceThrottleForInput(message)) {
-          browserLiveHub.noteUserInput(userId);
+          browserLiveHub.noteUserInput(liveKey);
         }
         // **不 await 派发**：重渲染页面上单次 `Input.dispatchMouseEvent` 可能几十毫秒，
         // 而客户端按动画帧（~60/s）上行。每条消息各自 await 会让在飞命令随«页面多慢»
@@ -603,7 +704,7 @@ async function handleClientMessage(input: {
         return;
       }
       case 'ack': {
-        await browserLiveHub.ackFrame(userId, sink, message.frameSessionId);
+        await browserLiveHub.ackFrame(liveKey, sink, message.frameSessionId);
         return;
       }
       case 'device': {
@@ -615,7 +716,7 @@ async function handleClientMessage(input: {
         return;
       }
       case 'control': {
-        await handleControlMessage({ message, socket, userId, handle, sink });
+        await handleControlMessage({ message, socket, liveKey, handle, sink });
         return;
       }
     }
@@ -649,11 +750,11 @@ async function publishScrollMetrics(input: {
 async function handleControlMessage(input: {
   message: BrowserLiveControlMessage;
   socket: WebSocket;
-  userId: string;
+  liveKey: string;
   handle: BrowserLiveHandle;
   sink: BrowserLiveSink;
 }): Promise<void> {
-  const { message, socket, userId, handle, sink } = input;
+  const { message, socket, liveKey, handle, sink } = input;
 
   switch (message.action) {
     case 'navigate': {
@@ -674,7 +775,7 @@ async function handleControlMessage(input: {
     }
     case 'screencast.start': {
       // 只把客户端真正给出的字段透传下去：缺省时不覆盖服务端默认定档。
-      await browserLiveHub.beginScreencast(userId, sink, {
+      await browserLiveHub.beginScreencast(liveKey, sink, {
         ...(message.maxWidth !== undefined ? { maxWidth: message.maxWidth } : {}),
         ...(message.maxHeight !== undefined ? { maxHeight: message.maxHeight } : {}),
         ...(message.quality !== undefined ? { quality: message.quality } : {}),
@@ -684,12 +785,12 @@ async function handleControlMessage(input: {
       return;
     }
     case 'screencast.stop': {
-      await browserLiveHub.endScreencast(userId);
+      await browserLiveHub.endScreencast(liveKey);
       return;
     }
     case 'screencast.refresh': {
       // 静态页不再产生 damage 就不再推帧；客户端切标签丢弃旧文档帧后靠这里补一帧。
-      await browserLiveHub.refreshScreencast(userId);
+      await browserLiveHub.refreshScreencast(liveKey);
       return;
     }
     case 'scroll.metrics': {
@@ -821,10 +922,14 @@ export async function browserLiveRoutes(app: FastifyInstance): Promise<void> {
       }
 
       const userId = user.sub;
+      // 浏览器作用域：前端按会话传 `__session__:<id>`，网关据此为每个会话开一份
+      // **独立** live session（各自一页 Chromium）。缺省 = 用户级，兼容老客户端与 REST。
+      const scope = readLiveScope((request.query as Record<string, string>)['scope']);
+      const liveKey = browserLiveScopeKey(userId, scope);
 
       let handle: BrowserLiveHandle;
       try {
-        handle = await browserLiveManager.acquire(userId);
+        handle = await browserLiveManager.acquire(userId, scope || undefined);
       } catch (error) {
         const classified = classifyBrowserLiveError(error, '建立浏览器实时预览会话');
         safeSendEnvelope(socket, buildErrorEnvelope(classified.code, classified.error));
@@ -868,7 +973,7 @@ export async function browserLiveRoutes(app: FastifyInstance): Promise<void> {
         stopHeartbeat();
         // 未派发的输入随连接作废；在飞那一条会自然跑完。
         inputs.dispose();
-        browserLiveHub.unsubscribe(userId, sink);
+        browserLiveHub.unsubscribe(liveKey, sink);
         browserLiveManager.release(handle);
       };
 
@@ -881,10 +986,10 @@ export async function browserLiveRoutes(app: FastifyInstance): Promise<void> {
         return;
       }
 
-      browserLiveHub.subscribe(userId, handle, sink);
+      browserLiveHub.subscribe(liveKey, handle, sink);
 
       socket.on('message', (data: Buffer) => {
-        void handleClientMessage({ raw: data.toString(), socket, userId, handle, sink, inputs });
+        void handleClientMessage({ raw: data.toString(), socket, liveKey, handle, sink, inputs });
       });
       socket.on('close', cleanup);
       socket.on('error', cleanup);
@@ -917,7 +1022,11 @@ export async function browserLiveRoutes(app: FastifyInstance): Promise<void> {
       const body = parseBody(startBodySchema, request.body);
       const user = request.user as JwtPayload;
       try {
-        const handle = await browserLiveManager.acquire(user.sub);
+        const handle = await browserLiveManager.acquire(
+          user.sub,
+          readLiveScope((request.query as Record<string, string> | undefined)?.['scope']) ||
+            undefined,
+        );
         if (body.url) {
           await handle.session.goto(body.url);
         }
@@ -938,7 +1047,11 @@ export async function browserLiveRoutes(app: FastifyInstance): Promise<void> {
       const { step } = startRequestWorkflow(request, 'browser-live.stop');
       const user = request.user as JwtPayload;
       try {
-        const handle = browserLiveManager.handleFor(user.sub);
+        const handle = browserLiveManager.handleFor(
+          user.sub,
+          readLiveScope((request.query as Record<string, string> | undefined)?.['scope']) ||
+            undefined,
+        );
         if (handle) {
           browserLiveManager.release(handle);
         }
@@ -972,7 +1085,11 @@ export async function browserLiveRoutes(app: FastifyInstance): Promise<void> {
           });
         }
 
-        const handle = browserLiveManager.handleFor(user.sub);
+        const handle = browserLiveManager.handleFor(
+          user.sub,
+          readLiveScope((request.query as Record<string, string> | undefined)?.['scope']) ||
+            undefined,
+        );
         if (!handle) {
           throw new Error('浏览器实时预览会话尚未启动。');
         }

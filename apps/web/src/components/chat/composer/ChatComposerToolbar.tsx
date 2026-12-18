@@ -100,6 +100,10 @@ export function ChatComposerToolbar(props: ChatComposerToolbarProps) {
     (props.showAttachmentButton ? 1 : 0) +
     (props.gatewayUrl && props.onInsertAtCursor ? 1 : 0);
   const toolbarLeftOverflowing = useHorizontalOverflow(toolbarLeftRef, toolbarLeftItemCount);
+  // 执行配置组（代理 + 模型 / 思考等级）：两者都没有时整组不渲染，
+  // 避免在工具条里留一个空的 flex 项多占一个 gap。
+  const showOptionsGroup =
+    Boolean(props.agentChip) || props.showModelPickerButton || props.showModelSettingsButton;
 
   return (
     <div className="composer-toolbar">
@@ -138,32 +142,38 @@ export function ChatComposerToolbar(props: ChatComposerToolbarProps) {
           />
         )}
       </div>
-      {props.agentChip && (
-        <ComposerAgentChip
-          label={props.agentChip.label}
-          overridden={props.agentChip.overridden}
-          onCycle={props.agentChip.onCycle}
-        />
+      {/* 当前执行配置（代理 + 模型 / 思考等级）独立成组：宽屏与主操作成组排在
+          右端，窄屏下由 520 断点把它与主操作分列第二行两端，避免模型设置按钮
+          与发送 / 停止按钮紧贴（见 ChatComposer.css 的 520 断点）。 */}
+      {showOptionsGroup && (
+        <div className="composer-toolbar-options">
+          {props.agentChip && (
+            <ComposerAgentChip
+              label={props.agentChip.label}
+              overridden={props.agentChip.overridden}
+              onCycle={props.agentChip.onCycle}
+            />
+          )}
+          <ChatComposerModelControls
+            activeProviderId={props.activeProviderId}
+            activeProviderName={props.activeProviderName}
+            activeProviderType={props.activeProviderType}
+            activeModelTooltip={props.activeModelTooltip}
+            activeModelLabel={props.activeModelLabel}
+            activeModelSupportsThinking={props.activeModelSupportsThinking}
+            thinkingEnabled={props.thinkingEnabled}
+            reasoningEffort={props.reasoningEffort}
+            modelPickerRef={props.modelPickerRef}
+            modelSettingsRef={props.modelSettingsRef}
+            showModelPicker={props.showModelPicker}
+            showModelSettings={props.showModelSettings}
+            showModelPickerButton={props.showModelPickerButton}
+            showModelSettingsButton={props.showModelSettingsButton}
+            onToggleModelPicker={props.onToggleModelPicker}
+            onToggleModelSettings={props.onToggleModelSettings}
+          />
+        </div>
       )}
-      {/* 模型与思考等级紧邻发送按钮，与主流桌面端输入框的布局一致。 */}
-      <ChatComposerModelControls
-        activeProviderId={props.activeProviderId}
-        activeProviderName={props.activeProviderName}
-        activeProviderType={props.activeProviderType}
-        activeModelTooltip={props.activeModelTooltip}
-        activeModelLabel={props.activeModelLabel}
-        activeModelSupportsThinking={props.activeModelSupportsThinking}
-        thinkingEnabled={props.thinkingEnabled}
-        reasoningEffort={props.reasoningEffort}
-        modelPickerRef={props.modelPickerRef}
-        modelSettingsRef={props.modelSettingsRef}
-        showModelPicker={props.showModelPicker}
-        showModelSettings={props.showModelSettings}
-        showModelPickerButton={props.showModelPickerButton}
-        showModelSettingsButton={props.showModelSettingsButton}
-        onToggleModelPicker={props.onToggleModelPicker}
-        onToggleModelSettings={props.onToggleModelSettings}
-      />
       <div className="composer-toolbar-right">
         {props.characterCountControl}
         <ChatComposerPrimaryActions

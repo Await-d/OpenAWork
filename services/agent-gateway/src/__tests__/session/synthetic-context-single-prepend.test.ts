@@ -8,7 +8,7 @@ const SRC_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 /** legacy `{role, content}` 重载的定义处。 */
 const LEGACY_DEFINITION = join('routes', 'stream-system-prompts.ts');
 /** 生产入口 `injectSyntheticRequestContextUnified` 的定义处。 */
-const UNIFIED_DEFINITION = join('routes', 'stream-model-round.ts');
+const UNIFIED_DEFINITION = join('routes', 'conversation-request.ts');
 
 function listProductionSources(dir: string): string[] {
   const collected: string[] = [];
@@ -61,13 +61,13 @@ describe('合成上下文注入只有一条生产路径', () => {
     expect(offenders).toEqual([]);
   });
 
-  it('生产注入点恰好一处（在 stream-model-round 的组装处）', () => {
+  it('生产注入点恰好一处（主对话和压缩共用的组装处）', () => {
     const callSites: string[] = [];
     for (const file of listProductionSources(SRC_ROOT)) {
       const lines = readFileSync(file, 'utf8').split('\n');
       for (const [index, line] of lines.entries()) {
         if (isCommentLine(line)) continue;
-        if (!line.includes('injectSyntheticRequestContextUnified')) continue;
+        if (!/\binjectSyntheticRequestContextUnified\s*\(/.test(line)) continue;
         // 定义行本身不算调用点。
         if (/\bexport function\b/.test(line)) continue;
         callSites.push(`${file.slice(SRC_ROOT.length + 1)}:${index + 1}`);

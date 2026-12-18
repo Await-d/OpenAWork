@@ -241,4 +241,96 @@ describe('browser-live 输入消息解析', () => {
       }),
     ).toBeNull();
   });
+
+  it('触摸消息解析：触点白名单重建并校验上限', () => {
+    expect(
+      parseBrowserLiveClientMessage({
+        ch: 'input',
+        kind: 'touch',
+        type: 'touchStart',
+        points: [{ id: 0, x: 12.5, y: 34, radiusX: 4, radiusY: 4, force: 0.5 }],
+      }),
+    ).toEqual({
+      ch: 'input',
+      kind: 'touch',
+      type: 'touchStart',
+      points: [{ id: 0, x: 12.5, y: 34, radiusX: 4, radiusY: 4, force: 0.5 }],
+    });
+
+    expect(
+      parseBrowserLiveClientMessage({
+        ch: 'input',
+        kind: 'touch',
+        type: 'touchEnd',
+        points: [],
+      }),
+    ).toEqual({ ch: 'input', kind: 'touch', type: 'touchEnd', points: [] });
+
+    // iOS Safari 的 Touch.identifier 可能是较大整数：只拒绝小数 / 负数 / 越界。
+    expect(
+      parseBrowserLiveClientMessage({
+        ch: 'input',
+        kind: 'touch',
+        type: 'touchStart',
+        points: [{ id: 123456789, x: 1, y: 2 }],
+      }),
+    ).toEqual({
+      ch: 'input',
+      kind: 'touch',
+      type: 'touchStart',
+      points: [{ id: 123456789, x: 1, y: 2 }],
+    });
+
+    // 未知类型 / 非法坐标 / 非法 id / 超过触点上限 / cancel 带触点 → 整条拒绝。
+    expect(
+      parseBrowserLiveClientMessage({ ch: 'input', kind: 'touch', type: 'tap', points: [] }),
+    ).toBeNull();
+    expect(
+      parseBrowserLiveClientMessage({
+        ch: 'input',
+        kind: 'touch',
+        type: 'touchStart',
+        points: [{ x: '1', y: 2 }],
+      }),
+    ).toBeNull();
+    expect(
+      parseBrowserLiveClientMessage({
+        ch: 'input',
+        kind: 'touch',
+        type: 'touchStart',
+        points: [{ id: 1.5, x: 1, y: 2 }],
+      }),
+    ).toBeNull();
+    expect(
+      parseBrowserLiveClientMessage({
+        ch: 'input',
+        kind: 'touch',
+        type: 'touchStart',
+        points: Array.from({ length: 6 }, (_, id) => ({ id, x: id, y: id })),
+      }),
+    ).toBeNull();
+    expect(
+      parseBrowserLiveClientMessage({
+        ch: 'input',
+        kind: 'touch',
+        type: 'touchCancel',
+        points: [{ x: 1, y: 2 }],
+      }),
+    ).toBeNull();
+    expect(
+      parseBrowserLiveClientMessage({
+        ch: 'input',
+        kind: 'touch',
+        type: 'touchMove',
+        points: 'nope',
+      }),
+    ).toBeNull();
+    // touchStart / touchMove 空触点没有合法语义；touchEnd / touchCancel 空触点才合法。
+    expect(
+      parseBrowserLiveClientMessage({ ch: 'input', kind: 'touch', type: 'touchStart', points: [] }),
+    ).toBeNull();
+    expect(
+      parseBrowserLiveClientMessage({ ch: 'input', kind: 'touch', type: 'touchMove', points: [] }),
+    ).toBeNull();
+  });
 });

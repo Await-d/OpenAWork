@@ -105,6 +105,17 @@ export const PRELOADABLE_ROUTE_MODULES = {
     () => import('../pages/dispatches/DispatchesPage.js'),
     '个人派工',
   ),
+  tasks: createPreloadableRouteModule(
+    'tasks',
+    () => import('../pages/tasks/TaskPoolPage.js'),
+    '任务池',
+  ),
+  compare: createPreloadableRouteModule(
+    'compare',
+    () => import('../pages/compare/ComparePage.js'),
+    '模型对比',
+  ),
+  bots: createPreloadableRouteModule('bots', () => import('../pages/bots/BotsPage.js'), '数字同事'),
   resources: createPreloadableRouteModule(
     'resources',
     () => import('../pages/resources/ResourcesPage.js'),

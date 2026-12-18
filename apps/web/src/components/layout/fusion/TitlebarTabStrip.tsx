@@ -25,6 +25,9 @@ import { TitlebarTab } from './TitlebarTab.js';
 import { TitlebarTabOverflowMenu } from './TitlebarTabOverflowMenu.js';
 import { TitlebarTabContextMenu } from './TitlebarTabContextMenu.js';
 import { TitlebarToolsMenu } from './TitlebarToolsMenu.js';
+import { WorkbenchModeSwitch } from '../shared/WorkbenchModeSwitch.js';
+import { MEDIA } from '../../../styles/breakpoints.js';
+import { useMediaQuery } from '../../../styles/use-media-query.js';
 import { isTauriRuntime } from '../../../utils/gateway/desktop-gateway.js';
 import {
   resolveWorkspaceDisplayName,
@@ -251,6 +254,16 @@ export function TitlebarTabStrip({ theme, onToggleTheme }: TitlebarTabStripProps
 
   const currentSessionId = location.pathname.split('/chat/')[1]?.split('/')[0] ?? null;
   const isTeamRoute = location.pathname.startsWith('/team');
+  /**
+   * team 路由 + 窄视口下 FusionSidebar 被 `hideGlobalSidebar` 隐藏（team 页有自己
+   * 的侧栏），而标题栏的 ☰ 只在紧凑视口（≤640）出现。于是 641–1179 这一档既没有
+   * Rail、也没有 ☰ 抽屉，完全没有 chat/team 切换入口（手机横屏 / 小平板）。
+   *
+   * 紧凑视口（≤640）已由 ☰ 抽屉承接（`FusionMobileDrawerNav`），所以这里只补
+   * **非紧凑**的窄视口，不往 ≤640 的标题栏里再塞一份。
+   */
+  const isNarrowViewport = useMediaQuery(MEDIA.belowDesktop);
+  const showTitlebarModeSwitch = isTeamRoute && isNarrowViewport && !compactSidebarEntry;
 
   // 记录"正在被主动关闭"的会话 ID：closeTab 同步移除 tab 后，navigate 的路由变化
   // 要到下一轮渲染才提交，中间会有一次 currentSessionId 仍指向旧会话、但 tabs 里
@@ -623,6 +636,7 @@ export function TitlebarTabStrip({ theme, onToggleTheme }: TitlebarTabStripProps
   );
   const layoutControls = (
     <div className="titlebar-tab-strip__global-actions">
+      {showTitlebarModeSwitch ? <WorkbenchModeSwitch variant="titlebar" /> : null}
       <TitlebarToolsMenu theme={theme} onToggleTheme={onToggleTheme} />
     </div>
   );

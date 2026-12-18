@@ -18,7 +18,7 @@ import {
 import {
   buildCompactionBoundaryPair,
   isCompactionMarkerMessageWithOptions,
-  readLatestCompactionMarkerWithOptions,
+  parseCompactionMarkerText,
 } from '../compaction/compaction-marker.js';
 
 // `NormalizedConversationMessage` was historically defined in
@@ -48,6 +48,10 @@ const MAX_EXTRACTED_TOOL_TEXT_CHARS = 8_000;
 const INTERNAL_ASSISTANT_EVENT_SOURCE = 'openawork_internal';
 const INTERNAL_CLIENT_REQUEST_ID_KEY = '__openAworkClientRequestId';
 const COMPACTION_MARKER_TYPE = 'compaction_marker';
+// 历史/现行 marker 的来源有两个（适配器写 `openAwork`，旧测试与旧数据写
+// `openawork_internal`）；读路径必须两者都认，否则真实落库的 marker 会被当成
+// 普通 assistant 文本，边界识别与偏移全部失效。
+const COMPACTION_MARKER_SOURCES = ['openAwork', 'openawork_internal'] as const;
 
 export interface PreparedUpstreamConversationReport {
   /** 被 artifact 过滤掉的消息数（message 级） */
@@ -174,17 +178,39 @@ function isAssistantUiEventTextForMessage(value: string, message: Message): bool
 }
 
 function isCompactionMarkerMessage(message: Message): boolean {
-  return isCompactionMarkerMessageWithOptions(message, {
-    source: INTERNAL_ASSISTANT_EVENT_SOURCE,
-    markerType: COMPACTION_MARKER_TYPE,
-  });
+  return COMPACTION_MARKER_SOURCES.some((source) =>
+    isCompactionMarkerMessageWithOptions(message, {
+      source,
+      markerType: COMPACTION_MARKER_TYPE,
+    }),
+  );
 }
 
 function readLatestCompactionMarker(messages: Message[]): CompactionMarkerRecord | null {
-  return readLatestCompactionMarkerWithOptions(messages, {
-    source: INTERNAL_ASSISTANT_EVENT_SOURCE,
-    markerType: COMPACTION_MARKER_TYPE,
-  });
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+    if (!message || !isCompactionMarkerMessage(message)) continue;
+    for (const source of COMPACTION_MARKER_SOURCES) {
+      const marker = parseMessageCompactionMarker(message, source);
+      if (marker) return marker;
+    }
+  }
+  return null;
+}
+
+function parseMessageCompactionMarker(
+  message: Message,
+  source: (typeof COMPACTION_MARKER_SOURCES)[number],
+): CompactionMarkerRecord | null {
+  for (const content of message.content) {
+    if (content.type !== 'text') continue;
+    const marker = parseCompactionMarkerText(content.text, {
+      source,
+      markerType: COMPACTION_MARKER_TYPE,
+    });
+    if (marker) return marker;
+  }
+  return null;
 }
 
 export function hasCompactionMarker(messages: Message[]): boolean {
@@ -867,9 +893,20 @@ export function buildDurableCompactionSummary(input: {
     return null;
   }
 
+  const existingMemory = input.existingMemory ?? null;
+  // 活跃历史视图会把上一次压缩覆盖到的消息裁掉（`coveredUntilMessageId` 不再出现）。
+  // 只要当前消息里仍带着与 existingMemory 匹配的 compaction marker，就说明旧记忆属于
+  // 当前历史边界：保留旧记忆并把当前活跃消息作为增量合并，而不是从零重建（否则
+  // `resolveCompactionDeltaMessages` 找不到 covered 行就会把累计记忆整段丢掉）。
+  const boundaryMarker = existingMemory ? readLatestCompactionMarker(input.messages) : null;
+  const preserveExistingMemoryOnMissingCovered = boundaryMarkerMatchesExistingMemory(
+    boundaryMarker,
+    existingMemory,
+  );
   const { deltaMessages, effectiveExistingMemory } = resolveCompactionDeltaMessages(
     normalizedMessages,
-    input.existingMemory ?? null,
+    existingMemory,
+    { preserveExistingMemoryOnMissingCovered },
   );
   const coveredUntilMessageId =
     deltaMessages.at(-1)?.id ??
@@ -919,9 +956,24 @@ export function buildDurableCompactionSummary(input: {
   };
 }
 
+function boundaryMarkerMatchesExistingMemory(
+  marker: CompactionMarkerRecord | null,
+  existingMemory: PersistedCompactionMemory | null,
+): boolean {
+  if (!marker?.persistedMemory || !existingMemory) return false;
+  if (marker.persistedMemory.coveredUntilMessageId === existingMemory.coveredUntilMessageId) {
+    return true;
+  }
+  return Boolean(
+    existingMemory.lastCompactionSignature &&
+    marker.persistedMemory.lastCompactionSignature === existingMemory.lastCompactionSignature,
+  );
+}
+
 function resolveCompactionDeltaMessages(
   messages: Message[],
   existingMemory: PersistedCompactionMemory | null,
+  options: { preserveExistingMemoryOnMissingCovered?: boolean } = {},
 ): {
   deltaMessages: Message[];
   effectiveExistingMemory: PersistedCompactionMemory | null;
@@ -934,7 +986,9 @@ function resolveCompactionDeltaMessages(
     (message) => message.id === existingMemory.coveredUntilMessageId,
   );
   if (coveredIndex === -1) {
-    return { deltaMessages: messages, effectiveExistingMemory: null };
+    return options.preserveExistingMemoryOnMissingCovered === true
+      ? { deltaMessages: messages, effectiveExistingMemory: existingMemory }
+      : { deltaMessages: messages, effectiveExistingMemory: null };
   }
 
   return {

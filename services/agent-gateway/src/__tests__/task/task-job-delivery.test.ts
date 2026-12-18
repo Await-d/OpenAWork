@@ -224,6 +224,61 @@ describe('formatSubagentNoticeText（纯函数）', () => {
 });
 
 describe('deliverTaskCompletion', () => {
+  it('压缩期间同一批通知去重，释放后合并唤醒', async () => {
+    const { beginCompactionSnapshot } =
+      await import('../../compaction/compaction-write-barrier.js');
+    const scope = { sessionId: PARENT_SESSION_ID, userId: USER_ID };
+    const release = beginCompactionSnapshot(scope);
+    const nested = beginCompactionSnapshot(scope);
+    seedPersistedJob('task-job:first');
+    try {
+      await deliver('task-job:first');
+      await deliver('task-job:first');
+      await deliver('task-job:second');
+      nested();
+      expect(messageAdapter.listSessionMessagesV2(scope)).toHaveLength(0);
+      expect(taskJob.pendingBackground()).toHaveLength(1);
+      expect(mocks.continueSessionFromHistory).not.toHaveBeenCalled();
+    } finally {
+      nested();
+      release();
+    }
+    expect(messageAdapter.listSessionMessagesV2(scope)).toHaveLength(2);
+    await vi.waitFor(() => expect(mocks.continueSessionFromHistory).toHaveBeenCalledTimes(1));
+    expect(taskJob.pendingBackground()).toHaveLength(0);
+  });
+
+  it('压缩期间用户停止父会话，释放后仅补投而不自动唤醒', async () => {
+    const { beginCompactionSnapshot } =
+      await import('../../compaction/compaction-write-barrier.js');
+    const scope = { sessionId: PARENT_SESSION_ID, userId: USER_ID };
+    const release = beginCompactionSnapshot(scope);
+    try {
+      expect(await deliver('task-job:stop-during-compact')).toMatchObject({
+        created: false,
+        wake: 'deferred',
+        deferReason: 'compacting',
+      });
+      stopState.markSessionStoppedByUser(scope);
+    } finally {
+      release();
+    }
+    expect(messageAdapter.listSessionMessagesV2(scope)).toHaveLength(1);
+    expect(mocks.continueSessionFromHistory).not.toHaveBeenCalled();
+  });
+
+  it('补投入库后、异步加载续跑模块期间用户停止，不再唤醒', async () => {
+    const scope = { sessionId: PARENT_SESSION_ID, userId: USER_ID };
+    const pending = deliver('task-job:stop-before-wake');
+    expect(messageAdapter.listSessionMessagesV2(scope)).toHaveLength(1);
+    stopState.markSessionStoppedByUser(scope);
+    expect(await pending).toMatchObject({
+      wake: 'deferred',
+      deferReason: 'parent-stopped-by-user',
+    });
+    expect(mocks.continueSessionFromHistory).not.toHaveBeenCalled();
+  });
+
   it('空闲父会话：入库 + 唤醒，并清理持久化通知', async () => {
     seedPersistedJob('task-job:notif-wake');
     const result = await deliver('task-job:notif-wake');

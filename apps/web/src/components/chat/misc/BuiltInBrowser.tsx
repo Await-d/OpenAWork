@@ -7,7 +7,7 @@ import React, {
   type CSSProperties,
 } from 'react';
 import { isImeComposingKeyboardEvent } from '@openAwork/shared-ui';
-import { useWorkspaceReadIdentity } from '../../../stores/ui/uiState.js';
+import { useUIStateStore, useWorkspaceReadIdentity } from '../../../stores/ui/uiState.js';
 import { BrowserConsolePanel } from './browser/BrowserConsolePanel.js';
 import type { BrowserInspectorPanelProps } from './browser/BrowserInspectorPanel.js';
 import { BrowserContentArea } from './browser/engines/browser-content-area.js';
@@ -24,7 +24,6 @@ import { countErrorDigestProblems, sendErrorDigestToComposer } from './browser/e
 import {
   DEFAULT_URL,
   HISTORY_LIMIT,
-  TAB_LIMIT,
   deriveFaviconUrl,
   deriveTabTitle,
   loadBookmarks,
@@ -44,6 +43,16 @@ import {
 import { resolveQualityPreset } from './browser/quality-presets.js';
 import { resolveBrowserAddressInput } from './browser/browser-url.js';
 import { applyNavigatedUrl } from './browser/browser-tab-nav.js';
+import {
+  closeBrowserTab,
+  closeBrowserTabsToRight,
+  closeOtherBrowserTabs,
+  createBrowserTab,
+  mapBrowserTabs,
+  openBrowserTab,
+  selectBrowserTab,
+  type BrowserTabsState,
+} from './browser/browser-tab-state.js';
 import { collectRecentLinks, isStartPageUrl } from './browser/browser-start-page.js';
 import { BrowserStartPage } from './browser/BrowserStartPage.js';
 import {
@@ -54,7 +63,7 @@ import { BrowserShortcutHints } from './browser/browser-shortcut-hints.js';
 import { BrowserTabContextMenu } from './browser/BrowserTabContextMenu.js';
 import { BrowserToolbar } from './browser/BrowserToolbar.js';
 import { InstallBrowserProgress } from './browser/InstallBrowserProgress.js';
-import { DEFAULT_DEVICE_PRESET_ID } from './browser/device-presets.js';
+import { DEFAULT_DEVICE_PRESET_ID, resolveDevicePreset } from './browser/device-presets.js';
 import { useEngineCapability } from './browser/hooks/use-engine-capability.js';
 import { useBrowserLiveWiring } from './browser/hooks/use-browser-live-wiring.js';
 import { useBrowserLiveNavigation } from './browser/hooks/use-browser-live-navigation.js';
@@ -112,13 +121,16 @@ interface BuiltInBrowserProps {
   /** When set, the browser navigates to this URL automatically (e.g. from dev-server detection). */
   previewUrl?: string | null;
   /**
-   * 当前工作区作用域,用来按 workspace 隔离 tabs / history / activeTab 的持久化。
-   * 跨 workspace 切会话时,sidebar 会传入新的 workspacePath,本组件会重建 tabs 状态。
-   *
-   * 注意:这是 UI 持久化作用域,无工作目录的会话会落成 `__session__:<id>` 这类非路径
+   * 当前工作区作用域：用于预览自动刷新的文件索引轮询与读取身份。
+   * 注意:这是 UI 作用域,无工作目录的会话会落成 `__session__:<id>` 这类非路径
    * 键。索引版本轮询遇到非路径作用域时会交给网关回退到未绑定会话默认工作区。
    */
   workspacePath?: string | null;
+  /**
+   * 预览标签 / 历史 / 一次性打开请求的持久化作用域（按会话隔离，见
+   * `resolveBrowserPreviewScopeKey`）。缺省回退 `workspacePath`，兼容独立使用与旧调用。
+   */
+  browserScopeKey?: string | null;
   /**
    * When true the browser is kept alive but visually hidden (Tauri webview
    * is moved off-screen; iframe wrapper gets `display:none`).
@@ -156,8 +168,20 @@ export function BuiltInBrowser({
   style,
   previewUrl,
   workspacePath,
+  browserScopeKey,
   hidden = false,
 }: BuiltInBrowserProps) {
+  /**
+   * 标签页 / 历史 / 一次性打开请求的作用域：按会话隔离；未显式传入时沿用
+   * workspacePath（独立使用 / 旧调用）。文件自动刷新仍以 workspacePath 为准。
+   */
+  const storageScopeKey =
+    typeof browserScopeKey === 'string' && browserScopeKey.trim().length > 0
+      ? browserScopeKey
+      : workspacePath;
+  /** 显式会话作用域下不再把历史全局桶搬进来（避免把别的会话历史算到当前会话头上）。 */
+  const hasExplicitScopeKey =
+    typeof browserScopeKey === 'string' && browserScopeKey.trim().length > 0;
   /**
    * SSH 读取身份（与主文件树同源）。
    *
@@ -176,101 +200,90 @@ export function BuiltInBrowser({
     [storeReadIdentity.sessionId, storeReadIdentity.sshConnectionId, workspacePath],
   );
   // ── Tabs state (with persistence) ───────────────────────────────────
-  /**
-   * 构造「一个空白/预览标签」的初始状态。
-   *
-   * 抽出来是因为它在三个地方用：首次初始化、workspace 就绪后的首次加载、
-   * 切到一个没有历史的 workspace。
-   */
-  const createInitialTab = useCallback(
-    (initialUrl: string): BrowserTab => ({
-      id: makeTabId(),
-      url: initialUrl,
-      title: deriveTabTitle(initialUrl),
-      faviconUrl: deriveFaviconUrl(initialUrl),
-      history: [initialUrl],
-      historyIndex: 0,
-    }),
-    [],
-  );
-
-  // 初始化:从当前 workspace 的 storage 读取(若有);否则用 previewUrl 或 default。
+  // 初始化:从当前作用域的 storage 读取(若有);否则用 previewUrl 或 default。
   //
-  // **只在 workspace 已知时读盘**：应用冷启动时 `workspacePath` 常先以 `null` 出现，
+  // **只在作用域已知时读盘**：应用冷启动时作用域可能先以 `null` 出现，
   // 此时按 `__default__` 读会读不到真实历史，随后又把「空白新标签」写进真实 key，
   // 把用户的历史覆盖掉——「重启后什么都没有了」就是这么来的。
   // 见 `isWorkspaceStorageReady` 的说明。
-  const [tabs, setTabs] = useState<BrowserTab[]>(() => {
-    const ready = isWorkspaceStorageReady(workspacePath);
-    if (!ready) return [];
-    // 先迁移再读：早期版本可能把历史误写进 `__default__`，迁移必须在首次读盘之前
-    // 完成，否则这一帧已经拿着「读不到」的结果建了占位标签。
-    migrateDefaultWorkspaceTabs(workspacePath);
-    const persisted = loadPersistedState(workspacePath);
-    if (persisted) return persisted.tabs as BrowserTab[];
-    return [createInitialTab(previewUrl || DEFAULT_URL)];
-  });
-  const [activeTabId, setActiveTabId] = useState<string>(() => {
-    const ready = isWorkspaceStorageReady(workspacePath);
-    const persisted = ready ? loadPersistedState(workspacePath) : null;
-    if (persisted && persisted.tabs.find((t) => t.id === persisted.activeTabId)) {
-      return persisted.activeTabId;
-    }
-    return tabs[0]?.id ?? '';
-  });
-
-  // 跨 workspace 切换时记录"已经 load 完毕的 workspace"。persist effect 用它判断
-  // tabs 是否真已属于当前 workspacePath(避免在 ws-effect 还没替换 tabs 前就把旧
-  // workspace 的 tabs 写到新 workspace 的 storage key)。
-  const lastLoadedWorkspaceRef = useRef<string | null | undefined>(workspacePath);
-  const [loadedWorkspace, setLoadedWorkspace] = useState(workspacePath);
-  const openRequest = useBrowserOpenRequest(workspacePath);
-
-  // 持久化(按 workspace key 写)。注意:workspacePath 变化时 ws-effect 会重新 load
-  // 并 setTabs,这之前 tabs 还属于旧 workspace,绝不能在这一帧把旧 tabs 写到新 ws key,
-  // 否则会污染目标 workspace 的持久化数据。
   //
-  // 另外 workspace 未就绪（`null`）时也不写：那时落盘只会写进 `__default__` 或更糟——
+  // tabs 与 activeTabId 收在同一个状态对象里：它们是必须同时推进的一对字段，
+  // 分开存会让打开 / 关闭标签不得不在 updater 里再调另一个 setState（违反纯函数
+  // 约定，StrictMode 双调用下会出现激活标签与列表错位）。见 browser-tab-state.ts。
+  const [tabsState, setTabsState] = useState<BrowserTabsState>(() => {
+    const ready = isWorkspaceStorageReady(storageScopeKey);
+    if (!ready) return { tabs: [], activeTabId: '' };
+    // 先迁移再读（仅旧式 workspace 作用域）：早期版本可能把历史误写进 `__default__`，
+    // 迁移必须在首次读盘之前完成，否则这一帧已经拿着「读不到」的结果建了占位标签。
+    if (!hasExplicitScopeKey) {
+      migrateDefaultWorkspaceTabs(storageScopeKey);
+    }
+    const persisted = loadPersistedState(storageScopeKey);
+    if (persisted) {
+      const tabs = persisted.tabs as BrowserTab[];
+      const activeTabId = tabs.some((tab) => tab.id === persisted.activeTabId)
+        ? persisted.activeTabId
+        : (tabs[0]?.id ?? '');
+      return { tabs, activeTabId };
+    }
+    const fresh = createBrowserTab(previewUrl || DEFAULT_URL);
+    return { tabs: [fresh], activeTabId: fresh.id };
+  });
+  const { tabs, activeTabId } = tabsState;
+
+  // 跨会话 / 跨作用域切换时记录"已经 load 完毕的作用域"。persist effect 用它判断
+  // tabs 是否真已属于当前 storageScopeKey(避免在 load-effect 还没替换 tabs 前就把
+  // 旧作用域的 tabs 写到新作用域的 storage key)。
+  const lastLoadedScopeRef = useRef<string | null | undefined>(storageScopeKey);
+  const [loadedScope, setLoadedScope] = useState(storageScopeKey);
+  const openRequest = useBrowserOpenRequest(storageScopeKey);
+
+  // 持久化(按会话作用域 key 写)。注意:作用域变化时 load-effect 会重新加载 tabs,
+  // 这之前 tabs 还属于旧作用域,绝不能在这一帧把旧 tabs 写到新 key,否则会污染目标
+  // 会话的持久化数据。
+  //
+  // 另外作用域未就绪（`null`）时也不写：那时落盘只会写进 `__default__` 或更糟——
   // 把占位标签写进真实桶。
   useEffect(() => {
-    if (lastLoadedWorkspaceRef.current !== workspacePath) return;
-    if (!isWorkspaceStorageReady(workspacePath)) return;
+    if (lastLoadedScopeRef.current !== storageScopeKey) return;
+    if (!isWorkspaceStorageReady(storageScopeKey)) return;
     if (tabs.length === 0) return;
-    persistState(workspacePath, tabs, activeTabId);
-  }, [workspacePath, tabs, activeTabId]);
+    persistState(storageScopeKey, tabs, activeTabId);
+  }, [storageScopeKey, tabs, activeTabId]);
 
   // 跨设备恢复由 `stores/ui/workspace-state-sync.ts` 统一负责：它在启动时把
-  // 「工作台现场」快照（含按工作区的标签、书签、预览地址、面板布局）拉回来并写进
-  // localStorage；本组件只负责把当前工作区的标签在内存与 localStorage 之间同步。
+  // 「工作台现场」快照（含标签、书签、预览地址、面板布局）拉回来并写进
+  // localStorage；本组件只负责把当前作用域的标签在内存与 localStorage 之间同步。
   // 两条链路同时写同一份标签会互相覆盖（旧实现正是如此），因此这里不再单独请求服务端。
 
-  // 跨 workspace 切换:重新从 storage 加载该 workspace 的 tabs。
-  // 避免上一个 workspace 的 tabs 残留在内存(从而通过持久化覆盖新 workspace 的状态)。
+  // 跨作用域切换（含同一工作区下切到另一个会话）：重新从 storage 加载该作用域的 tabs。
+  // 避免上一个作用域的 tabs 残留在内存(从而通过持久化覆盖新作用域的状态)。
   //
-  // 冷启动时 `workspacePath` 会先以 `null` 出现、随后才变成真实路径，因此这里必须
-  // **等路径就绪**再加载：`null` 阶段不做任何事，避免把占位标签写进真实桶（见
-  // `isWorkspaceStorageReady`）。就绪的那一刻顺带迁移早期误写进 `__default__` 的
-  // 历史标签，让「重启后没了」的数据有机会回来。
+  // 冷启动时作用域可能先以 `null` 出现、随后才变成真实值，因此这里必须
+  // **等作用域就绪**再加载：`null` 阶段不做任何事，避免把占位标签写进真实桶（见
+  // `isWorkspaceStorageReady`）。旧式 workspace 作用域就绪时顺带迁移早期误写进
+  // `__default__` 的历史标签；会话作用域不搬全局桶，避免把别的会话的历史混进来。
   useEffect(() => {
-    if (lastLoadedWorkspaceRef.current === workspacePath) return;
-    if (!isWorkspaceStorageReady(workspacePath)) return;
-    lastLoadedWorkspaceRef.current = workspacePath;
-    setLoadedWorkspace(workspacePath);
-    migrateDefaultWorkspaceTabs(workspacePath);
-    const persisted = loadPersistedState(workspacePath);
-    if (persisted) {
-      setTabs(persisted.tabs as BrowserTab[]);
-      const validActive = persisted.tabs.find((t) => t.id === persisted.activeTabId)
-        ? persisted.activeTabId
-        : (persisted.tabs[0]?.id ?? makeTabId());
-      setActiveTabId(validActive);
-    } else {
-      // 该 workspace 还没有 tabs:用 previewUrl 或默认 url 重建一个新 tab。
-      const fresh = createInitialTab(previewUrl || DEFAULT_URL);
-      setTabs([fresh]);
-      setActiveTabId(fresh.id);
+    if (lastLoadedScopeRef.current === storageScopeKey) return;
+    if (!isWorkspaceStorageReady(storageScopeKey)) return;
+    lastLoadedScopeRef.current = storageScopeKey;
+    setLoadedScope(storageScopeKey);
+    if (!hasExplicitScopeKey) {
+      migrateDefaultWorkspaceTabs(storageScopeKey);
     }
-  }, [workspacePath, previewUrl, createInitialTab]);
+    const persisted = loadPersistedState(storageScopeKey);
+    if (persisted) {
+      const tabs = persisted.tabs as BrowserTab[];
+      const activeTabId = tabs.some((tab) => tab.id === persisted.activeTabId)
+        ? persisted.activeTabId
+        : (tabs[0]?.id ?? '');
+      setTabsState({ tabs, activeTabId });
+    } else {
+      // 该作用域还没有 tabs:用 previewUrl 或默认 url 重建一个新 tab。
+      const fresh = createBrowserTab(previewUrl || DEFAULT_URL);
+      setTabsState({ tabs: [fresh], activeTabId: fresh.id });
+    }
+  }, [storageScopeKey, hasExplicitScopeKey, previewUrl]);
 
   const activeTab = useMemo(
     () => tabs.find((t) => t.id === activeTabId) ?? tabs[0],
@@ -297,12 +310,11 @@ export function BuiltInBrowser({
   const recentLinks = useMemo(() => collectRecentLinks(tabs), [tabs]);
 
   // ── Helpers: tab mutations ──────────────────────────────────────────
-  const updateActiveTab = useCallback(
-    (updater: (tab: BrowserTab) => BrowserTab) => {
-      setTabs((prev) => prev.map((t) => (t.id === activeTabId ? updater(t) : t)));
-    },
-    [activeTabId],
-  );
+  const updateActiveTab = useCallback((updater: (tab: BrowserTab) => BrowserTab) => {
+    setTabsState((prev) =>
+      mapBrowserTabs(prev, (tab) => (tab.id === prev.activeTabId ? updater(tab) : tab)),
+    );
+  }, []);
 
   const navigateActiveTab = useCallback(
     (nextUrl: string) => {
@@ -325,101 +337,51 @@ export function BuiltInBrowser({
   // goBack / goForward 定义在 `liveWiring` 之后（实时分支要下发 CDP 历史指令）。
 
   const openNewTab = useCallback((url?: string) => {
-    setTabs((prev) => {
-      if (prev.length >= TAB_LIMIT) return prev;
-      const id = makeTabId();
-      const finalUrl = url ?? DEFAULT_URL;
-      const next: BrowserTab = {
-        id,
-        url: finalUrl,
-        title: deriveTabTitle(finalUrl),
-        faviconUrl: deriveFaviconUrl(finalUrl),
-        history: [finalUrl],
-        historyIndex: 0,
-      };
-      setActiveTabId(id);
-      return [...prev, next];
-    });
+    // id 在 updater 外生成：updater 必须是纯函数，StrictMode 会双调用它。
+    const id = makeTabId();
+    setTabsState((prev) => openBrowserTab(prev, id, url ?? DEFAULT_URL));
   }, []);
 
-  const closeTab = useCallback(
-    (id: string) => {
-      setTabs((prev) => {
-        if (prev.length <= 1) {
-          // 永远保留至少一个 tab。重置为默认。
-          const freshTab: BrowserTab = {
-            id: makeTabId(),
-            url: DEFAULT_URL,
-            title: deriveTabTitle(DEFAULT_URL),
-            faviconUrl: deriveFaviconUrl(DEFAULT_URL),
-            history: [DEFAULT_URL],
-            historyIndex: 0,
-          };
-          // 必须把激活标签同步到新 tab：`activeTabId` 留在已删除的 id 上时，
-          // iframe 的 key（含 `activeTabId`）不变 → 旧文档不会被卸载，页面里的
-          // 音视频继续播，用户看到的就是「标签都关了，内容还在放」。
-          setActiveTabId(freshTab.id);
-          return [freshTab];
-        }
-        const closingIndex = prev.findIndex((t) => t.id === id);
-        const next = prev.filter((t) => t.id !== id);
-        // 如果关的是当前 tab,激活相邻 tab
-        if (id === activeTabId) {
-          const fallback = next[Math.min(closingIndex, next.length - 1)];
-          if (fallback) setActiveTabId(fallback.id);
-        }
-        return next;
-      });
-    },
-    [activeTabId],
-  );
+  const closeTab = useCallback((id: string) => {
+    // 关闭最后一个标签时的新 id 同样在 updater 外生成，避免 StrictMode 双调用产生两个 id。
+    const freshTabId = makeTabId();
+    setTabsState((prev) => closeBrowserTab(prev, id, freshTabId));
+  }, []);
 
   /** 标签右键菜单：只保留命中的标签，其余全部关闭。 */
   const closeOtherTabs = useCallback((tabId: string) => {
-    setTabs((prev) => {
-      const kept = prev.find((tab) => tab.id === tabId);
-      if (!kept || prev.length <= 1) {
-        return prev;
-      }
-      setActiveTabId(kept.id);
-      return [kept];
-    });
+    setTabsState((prev) => closeOtherBrowserTabs(prev, tabId));
   }, []);
 
   /** 标签右键菜单：关闭命中标签右侧的全部标签。 */
-  const closeTabsToRight = useCallback(
-    (tabId: string) => {
-      setTabs((prev) => {
-        const index = prev.findIndex((tab) => tab.id === tabId);
-        if (index < 0 || index >= prev.length - 1) {
-          return prev;
-        }
-        const next = prev.slice(0, index + 1);
-        // 被关掉的可能是当前激活标签：回落到命中的标签，避免 iframe 仍指向已删除的 tab。
-        if (!next.some((tab) => tab.id === activeTabId)) {
-          setActiveTabId(tabId);
-        }
-        return next;
-      });
-    },
-    [activeTabId],
-  );
+  const closeTabsToRight = useCallback((tabId: string) => {
+    setTabsState((prev) => closeBrowserTabsToRight(prev, tabId));
+  }, []);
 
-  // 外部 previewUrl 注入 — 仅当 previewUrl 是"新值"时才 navigate(刷新时 ChatPage
-  // 会重新把 store 中持久化的 url 作为 previewUrl 传入,但此时 tabs 已经从
+  const selectTab = useCallback((id: string) => {
+    setTabsState((prev) => selectBrowserTab(prev, id));
+  }, []);
+
+  // 外部 previewUrl 注入 — 仅当**同一会话作用域内** previewUrl 变成"新值"时才
+  // navigate(刷新时宿主会重新把 store 中持久化的 url 传入,但此时 tabs 已经从
   // localStorage 恢复完毕,不应被 previewUrl 强制 navigate 覆盖。
-  // 因此用 previewUrl 作为初始值,避免首次 effect 把恢复的 url 推回成 previewUrl。
-  const appliedPreviewUrlRef = useRef<string | null>(previewUrl ?? null);
+  // 切会话时 previewUrl 会跟着换成目标会话自己的地址，必须只记录新基线、不能拿它
+  // 去覆盖目标会话自己的激活标签（否则会丢掉该会话刚浏览到的页面）。
+  const appliedPreviewUrlRef = useRef<{
+    scope: string | null | undefined;
+    url: string | null | undefined;
+  }>({ scope: storageScopeKey, url: previewUrl ?? null });
   useEffect(() => {
-    if (openRequest) {
-      appliedPreviewUrlRef.current = previewUrl ?? null;
+    const applied = appliedPreviewUrlRef.current;
+    if (openRequest || applied.scope !== storageScopeKey) {
+      appliedPreviewUrlRef.current = { scope: storageScopeKey, url: previewUrl ?? null };
       return;
     }
-    if (previewUrl && previewUrl !== appliedPreviewUrlRef.current) {
-      appliedPreviewUrlRef.current = previewUrl;
+    if (previewUrl && previewUrl !== applied.url) {
+      appliedPreviewUrlRef.current = { scope: storageScopeKey, url: previewUrl };
       navigateActiveTab(previewUrl);
     }
-  }, [previewUrl, navigateActiveTab, openRequest]);
+  }, [previewUrl, storageScopeKey, navigateActiveTab, openRequest]);
 
   // 监听全局 "open url" 事件:其他模块(agent / dev-server detect / chat 命令)
   // 派发 window.dispatchEvent(new CustomEvent('openawork:browser:open-url',
@@ -614,6 +576,14 @@ export function BuiltInBrowser({
 
   useEffect(() => {
     const handler = (event: MessageEvent) => {
+      // 只接受当前激活标签 iframe 的上报：切标签 / 关闭标签会重建 iframe，
+      // 旧 iframe 在销毁前排队或在途的 postMessage 不能写进新的激活标签
+      // （否则新标签的地址 / 日志会被上一个标签的内容覆盖）。
+      // 合成事件（如单测里直接 new MessageEvent）不携带 source，按既有行为放行。
+      const source = event.source;
+      if (source !== null && source !== iframeRef.current?.contentWindow) {
+        return;
+      }
       if (event.data && event.data.type === 'oaw-console') {
         appendLogToActiveTab({
           id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -651,8 +621,10 @@ export function BuiltInBrowser({
         // 标记"这是来自 iframe 内部的同步信号",而不是用户手动 navigate;
         // webview lifecycle effect 据此跳过 webview 重建,保留页面状态。
         internalNavRef.current = { tabId: tid, url: nextUrl };
-        setTabs((prev) =>
-          prev.map((t) => (t.id === tid ? applyNavigatedUrl(t, nextUrl, nextTitle) : t)),
+        setTabsState((prev) =>
+          mapBrowserTabs(prev, (tab) =>
+            tab.id === tid ? applyNavigatedUrl(tab, nextUrl, nextTitle) : tab,
+          ),
         );
       }
     };
@@ -740,6 +712,10 @@ export function BuiltInBrowser({
   // 画面仍是系统 webview，控制台 / 网络由网关侧 CDP 采集（见
   // `useBrowserLiveNavigation` 的导航同步）。
   const liveWiring = useBrowserLiveWiring({
+    // 浏览器作用域 = 当前会话：网关据此给每个会话开**独立**的 live session
+    // （各自一页 Chromium）。不带 scope 的话所有会话共用同一页，A 会话一导航就把
+    // B 会话的画面顶掉，nav 事件还会写进 B 的标签。
+    scope: storageScopeKey,
     appendLog: appendLogToActiveTab,
     upsertNetwork: upsertNetworkExchange,
     minGenerationRef,
@@ -818,8 +794,10 @@ export function BuiltInBrowser({
 
       // 标记"这是来自远端页面的同步信号"，webview lifecycle 据此跳过重建。
       internalNavRef.current = { tabId: tid, url: nextUrl };
-      setTabs((prev) =>
-        prev.map((t) => (t.id === tid ? applyNavigatedUrl(t, nextUrl, nextTitle) : t)),
+      setTabsState((prev) =>
+        mapBrowserTabs(prev, (tab) =>
+          tab.id === tid ? applyNavigatedUrl(tab, nextUrl, nextTitle) : tab,
+        ),
       );
     });
   }, [liveSubscribe]);
@@ -910,15 +888,42 @@ export function BuiltInBrowser({
     ? true
     : activeTab !== undefined && activeTab.historyIndex < activeTab.history.length - 1;
   // 设备预览（预设视口 + 纯前端缩放）：CDP 实时与 iframe 回退共用，Tauri 原生 webview 不参与。
-  const [devicePresetId, setDevicePresetId] = useState<string>(DEFAULT_DEVICE_PRESET_ID);
+  //
+  // 预设选择是**跨刷新**的偏好（调试移动端布局时不会希望刷新一下就退回桌面视口），
+  // 因此初始化直接读盘，并用 effect 把所有改动路径（工具栏下拉 / 快捷键循环切换）统一落盘。
+  // 读盘值必须过 `resolveDevicePreset` 收敛：已下线的预设 id 会回落成默认档。
+  // 设备预设是**用户意图**，存 UI store 而不是组件状态：它随工作台现场快照同步，
+  // 刷新 / 换设备 / 清缓存之后仍是同一个视口（此前只存在 localStorage，换端就丢）。
+  // 读出来的值一律过 `resolveDevicePreset` 收敛：已下线的预设 id 回落默认档。
+  const storedDevicePresetId = useUIStateStore((state) => state.browserDevicePresetId);
+  const setStoredDevicePresetId = useUIStateStore((state) => state.setBrowserDevicePresetId);
+  const devicePresetId = resolveDevicePreset(storedDevicePresetId)?.id ?? DEFAULT_DEVICE_PRESET_ID;
+  // 快捷键循环切换走的是 updater 形式（`setDevicePresetId((current) => next)`），
+  // 这里保持同一签名，免得为两种调用形态各开一条写入口。
+  const setDevicePresetId = useCallback(
+    (next: string | ((current: string) => string)) => {
+      const resolved = typeof next === 'function' ? next(devicePresetId) : next;
+      setStoredDevicePresetId(resolveDevicePreset(resolved)?.id ?? DEFAULT_DEVICE_PRESET_ID);
+    },
+    [devicePresetId, setStoredDevicePresetId],
+  );
   const [zoom, setZoom] = useState(1);
   const [refreshKey, setRefreshKey] = useState(0);
   useEffect(() => {
-    if (hidden || !workspacePath || loadedWorkspace !== workspacePath || !openRequest) return;
+    if (
+      hidden ||
+      !storageScopeKey ||
+      !isWorkspaceStorageReady(storageScopeKey) ||
+      loadedScope !== storageScopeKey ||
+      !openRequest
+    ) {
+      return;
+    }
+    const scopeKey = storageScopeKey;
     // 外部请求订阅可能先于同一点击中的提升 / 停靠状态更新提交。
     // 等宿主交接完成再认领；旧实例卸载时取消，避免消费后尚未落盘就丢失新标签。
     const timer = window.setTimeout(() => {
-      if (!consumeBrowserOpenRequest(workspacePath, openRequest)) return;
+      if (!consumeBrowserOpenRequest(scopeKey, openRequest)) return;
       if (openRequest.mode === 'newTab') openNewTab(openRequest.url);
       else {
         navigateActiveTab(openRequest.url);
@@ -926,15 +931,7 @@ export function BuiltInBrowser({
       }
     }, 0);
     return () => window.clearTimeout(timer);
-  }, [
-    hidden,
-    workspacePath,
-    loadedWorkspace,
-    openRequest,
-    openNewTab,
-    navigateActiveTab,
-    activeUrl,
-  ]);
+  }, [hidden, storageScopeKey, loadedScope, openRequest, openNewTab, navigateActiveTab, activeUrl]);
   // 工作区文件变化（Agent 写盘 / 用户保存）时，通过既有的 refreshKey 机制强制重载预览。
   useWorkspaceIndexRefresh({
     enabled: !hidden && Boolean(workspacePath),
@@ -1148,7 +1145,7 @@ export function BuiltInBrowser({
       <BrowserToolbar
         tabs={tabs}
         activeTabId={activeTabId}
-        onSelectTab={setActiveTabId}
+        onSelectTab={selectTab}
         onCloseTab={closeTab}
         onAddTab={() => openNewTab()}
         onTabContextMenu={(tabId, x, y) => setTabMenu({ tabId, x, y })}
@@ -1233,7 +1230,7 @@ export function BuiltInBrowser({
         iframeRef={iframeRef}
         activeTabId={activeTabId}
         refreshKey={refreshKey}
-        frameScopeKey={workspacePath ?? ''}
+        frameScopeKey={storageScopeKey ?? ''}
         hidden={hidden}
         appendLogToActiveTab={appendLogToActiveTab}
         consoleOpen={consoleOpen}

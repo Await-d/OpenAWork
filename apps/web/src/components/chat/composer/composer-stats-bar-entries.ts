@@ -18,6 +18,11 @@ import type { StatsBarItemKind } from './composer-stats-bar-fit.js';
 const PRIORITY = {
   /** 堆叠条与上下文占用是「一眼判断成本 / 容量」的锚点，永不隐藏。 */
   anchor: 0,
+  /**
+   * 上下文绝对用量（`44.8K/128K`）。比图例更晚被裁：容量还剩多少是「能不能继续
+   * 聊下去」的判断依据，比省钱读数更硬；但窄屏下仍优先保百分比与占用条。
+   */
+  contextSize: 4,
   /** 图例三项按「省钱 > 全价 > 产出」的价值序排列，靠后的先掉。 */
   legendCache: 6,
   legendMiss: 10,
@@ -45,6 +50,23 @@ const COLOR_OUTPUT = 'var(--accent)';
 export function formatTokenCount(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
   if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
+  return String(n);
+}
+
+/**
+ * 更紧凑的 token 读数：整数不带小数位（`200K` / `1M`），非整数保留一位（`44.8K`）。
+ *
+ * 专供「已用 / 上限」并排显示的场合。窗口上限几乎总是整齐值，用
+ * {@link formatTokenCount} 会渲染成 `1.00M` / `200.0K`，零尾白白吃掉单行预算。
+ */
+export function formatTokenCountCompact(n: number): string {
+  const trimDecimal = (value: number): string => {
+    if (Number.isInteger(value)) return String(value);
+    const fixed = value.toFixed(1);
+    return fixed.endsWith('.0') ? fixed.slice(0, -2) : fixed;
+  };
+  if (n >= 1_000_000) return `${trimDecimal(n / 1_000_000)}M`;
+  if (n >= 1_000) return `${trimDecimal(n / 1_000)}K`;
   return String(n);
 }
 
@@ -354,6 +376,34 @@ export function buildComposerStatEntries(
       highlight: contextPct >= 70,
       priority: PRIORITY.anchor,
     });
+
+    // 绝对用量：百分比只说「还剩多少余地」，看不出「已经占了多少」——两者
+    // 一起才是可判断的容量读数（`65% · 4.33M/6.5M`）。
+    // 前导 `·` 挂在这一项上：宽度不够时整项淡出，分隔符跟着消失，不会留下
+    // 一个悬空的间隔点。已用量为 0（新会话首轮之前）时不加，避免出现 `0/128K`。
+    const usedTokens = Math.max(0, data.contextUsedTokens);
+    if (usedTokens > 0 && data.contextMaxTokens > 0) {
+      const inflightTokens = data.contextInflightTokens ?? 0;
+      // 可信度声明与主项 tooltip 同口径：本轮增量在场时，这个合计是下界，
+      // 不能让它以精确值的语气出现。
+      const contextSizeNote =
+        inflightTokens > 0
+          ? `，其中本轮已生成 ${inflightTokens.toLocaleString()} 为估算增量`
+          : data.contextIsEstimated
+            ? '，为估算值'
+            : '';
+      entries.push({
+        key: 'tail-context-size',
+        kind: 'tail',
+        label: '',
+        value: `· ${formatTokenCountCompact(usedTokens)}/${formatTokenCountCompact(data.contextMaxTokens)}`,
+        valueColor: 'var(--fg-muted)',
+        // 刻意不复用 buildContextTitle：两项并排时同一段 tooltip 重复出现，
+        // 既会撞上按 title 查询的断言，也让用户在两个热区里读到一模一样的话。
+        title: `${usedTokens.toLocaleString()} / ${data.contextMaxTokens.toLocaleString()} tokens（窗口已用 ${contextPct}%）${contextSizeNote}`,
+        priority: PRIORITY.contextSize,
+      });
+    }
   }
 
   entries.push({

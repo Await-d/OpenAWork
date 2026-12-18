@@ -20,6 +20,23 @@ export interface ChatStreamErrorBarProps {
    * When present, the bar switches to a warning tone instead of pure danger.
    */
   retryProgress?: string | null;
+  /**
+   * Optional "keep going" affordance. When provided, the bar shows a primary
+   * "继续对话" button next to "知道了". Unlike `onRetry` (which replays the
+   * failed turn from scratch), this sends a fresh user turn so the agent
+   * resumes the interrupted work. Used by chat, where the failed turn usually
+   * already produced partial output and replaying it is not what the user
+   * wants.
+   */
+  onContinue?: () => void;
+  continueLabel?: string;
+  /**
+   * 「继续对话」此刻不可用（当前回合仍在跑 / 图片生成中）。
+   *
+   * 发送路径（`runSendMessage`）在忙态下**静默返回 false**，不给任何反馈——按钮
+   * 若不置灰，用户点下去就是「点了没作用」。消费方与 composer 发送键同口径地传入。
+   */
+  continueDisabled?: boolean;
   onDismiss: () => void;
 }
 
@@ -29,6 +46,9 @@ export function ChatStreamErrorBarV2({
   onRetry,
   retryLabel = '重试',
   retryProgress = null,
+  onContinue,
+  continueLabel = '继续对话',
+  continueDisabled = false,
   onDismiss,
 }: ChatStreamErrorBarProps) {
   const [isExpanded, setIsExpanded] = useState(false);
@@ -199,6 +219,65 @@ export function ChatStreamErrorBarV2({
               flexShrink: 0,
             }}
           >
+            {/*
+              「继续对话」排在「重试」之前：失败的那一轮通常已经产出了部分内容，
+              用户想要的多数是「接着往下走」而不是「从头再跑一遍」。用 accent 色
+              与 danger 色的重试区分开——错误条本身仍是危险语气，但主行动是常规操作。
+            */}
+            {onContinue && streamError ? (
+              <button
+                type="button"
+                data-testid="chat-stream-error-continue"
+                disabled={continueDisabled}
+                title={continueDisabled ? '当前回合仍在运行，等它结束或停止后再继续' : undefined}
+                onClick={onContinue}
+                style={{
+                  border: '1.5px solid var(--accent)',
+                  background: 'color-mix(in srgb, var(--accent) 14%, transparent)',
+                  color: 'var(--accent)',
+                  fontSize: 11.5,
+                  fontWeight: 700,
+                  cursor: continueDisabled ? 'not-allowed' : 'pointer',
+                  opacity: continueDisabled ? 0.5 : 1,
+                  padding: '4px 12px',
+                  borderRadius: 6,
+                  flexShrink: 0,
+                  transition: 'all 140ms ease',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 4,
+                }}
+                onMouseEnter={(e) => {
+                  if (continueDisabled) return;
+                  e.currentTarget.style.background =
+                    'color-mix(in srgb, var(--accent) 22%, transparent)';
+                  e.currentTarget.style.transform = 'translateY(-1px)';
+                }}
+                onMouseLeave={(e) => {
+                  if (continueDisabled) return;
+                  e.currentTarget.style.background =
+                    'color-mix(in srgb, var(--accent) 14%, transparent)';
+                  e.currentTarget.style.transform = 'translateY(0)';
+                }}
+              >
+                <svg
+                  width="11"
+                  height="11"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2.5"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <line x1="5" y1="12" x2="19" y2="12" />
+                  <polyline points="12 5 19 12 12 19" />
+                </svg>
+                {continueLabel}
+              </button>
+            ) : null}
+
             {onRetry && streamError ? (
               <button
                 type="button"

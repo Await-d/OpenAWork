@@ -1,5 +1,7 @@
 import { resolveToolVisualStatus, type ToolCallCardProps } from '@openAwork/shared-ui';
 import { useEffect, useMemo, useState } from 'react';
+import { useToolExpandDefault } from '../../../../stores/settings/use-tool-expand-default.js';
+import { useToolCallExpandState } from '../shared/use-tool-call-expand-state.js';
 import { ImageLightbox, type ImageLightboxItem } from '../../image/image-lightbox.js';
 import { ToolIcon } from '../display/tool-icon.js';
 import { useMediaArtifact } from '../../media/use-media-artifact.js';
@@ -95,6 +97,14 @@ export function ExtractVideoFrameToolCard({
     ];
   });
 
+  // 一级折叠必须跟偏好走：这层曾经根本不存在，`visualState !== 'running'` 直接把
+  // 整排帧缩略图铺出来，于是「简洁」/「折叠」档对这张卡完全无效。
+  const shouldExpandByDefault = useToolExpandDefault()('extract_video_frame');
+  const [open, toggleOpen] = useToolCallExpandState({
+    shouldAutoExpand: false,
+    shouldExpandByDefault,
+  });
+
   useEffect(() => {
     // frames 变化导致当前帧不再可解析时收起查看器，避免留下不可见 / 错位的打开态。
     if (lightboxIndex === null) return;
@@ -108,7 +118,13 @@ export function ExtractVideoFrameToolCard({
       data-tool-status={visualState}
       style={{ overflow: 'hidden', paddingLeft: 0 }}
     >
-      <div className="tool-call-block-header" style={{ cursor: 'default', minHeight: 32 }}>
+      <button
+        type="button"
+        className="tool-call-block-header"
+        onClick={toggleOpen}
+        aria-expanded={open}
+        style={{ minHeight: 32 }}
+      >
         <ToolIcon toolName="extract_video_frame" status={visualState} size={14} />
         <span className="tool-call-block-title" style={{ flex: '0 1 auto', maxWidth: '55%' }}>
           {visualState === 'running'
@@ -133,9 +149,10 @@ export function ExtractVideoFrameToolCard({
         {visualState !== 'running' && durationMs != null && durationMs > 0 && (
           <span className="tool-call-block-elapsed">{formatElapsed(durationMs)}</span>
         )}
-      </div>
+        <span className="tool-call-block-chevron">{open ? '▾' : '▸'}</span>
+      </button>
 
-      {visualState !== 'running' && (
+      {open && visualState !== 'running' && (
         <div style={{ padding: '6px 12px 10px', display: 'flex', flexDirection: 'column', gap: 8 }}>
           {isError && (
             <div style={{ color: 'var(--fg-complement)', fontSize: 12 }}>

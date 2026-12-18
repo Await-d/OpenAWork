@@ -11,8 +11,13 @@ import {
 import { FileChangeReviewPanel } from '@openAwork/shared-ui';
 import type { FileChange } from '@openAwork/shared-ui';
 import { formatServerDateTime } from '@openAwork/shared';
-import { extractWorkingDirectory } from '../../../utils/session/session-metadata.js';
+import {
+  extractSshConnectionId,
+  extractWorkingDirectory,
+  extractWorkspaceBinding,
+} from '../../../utils/session/session-metadata.js';
 import type { SessionRow } from '../state/session-page-types.js';
+import { SessionHostDialog } from './session-host-dialog.js';
 import { WorkspaceWarpDialog } from './workspace-warp-dialog.js';
 import { statusBadgeBg, statusBadgeFg, statusLabel } from '../state/session-page-utils.js';
 
@@ -427,10 +432,19 @@ export function DetailPanel({
     () => extractWorkingDirectory(selected.metadata_json),
     [selected.metadata_json],
   );
+  const selectedWorkspaceBinding = useMemo(
+    () => extractWorkspaceBinding(selected.metadata_json),
+    [selected.metadata_json],
+  );
+  const selectedSshConnectionId = useMemo(
+    () => extractSshConnectionId(selected.metadata_json),
+    [selected.metadata_json],
+  );
   // P3-WARP stage 0: surface a "切换工作区" dialog from the detail
   // panel header. The dialog itself owns its draft state; we just
   // track open/closed here.
   const [warpDialogOpen, setWarpDialogOpen] = useState(false);
+  const [hostDialogOpen, setHostDialogOpen] = useState(false);
   const [reviewChanges, setReviewChanges] = useState<FileChange[]>([]);
   const [reviewDiff, setReviewDiff] = useState<Record<string, string>>({});
   const [reviewLoading, setReviewLoading] = useState(false);
@@ -720,6 +734,20 @@ export function DetailPanel({
                   {statusLabel(selected.state_status)}
                 </span>
                 <SummaryPill label="更新时间" value={formatServerDateTime(selected.updated_at)} />
+                <SummaryPill
+                  label="Host"
+                  value={selectedSshConnectionId ? `SSH · ${selectedSshConnectionId}` : '本机'}
+                />
+                {selectedWorkspaceBinding?.kind === 'worktree' ? (
+                  <SummaryPill
+                    label="Worktree"
+                    value={
+                      selectedWorkspaceBinding.branch
+                        ? `${selectedWorkspaceBinding.branch} · ${selectedWorkspaceBinding.root}`
+                        : selectedWorkspaceBinding.root
+                    }
+                  />
+                ) : null}
               </div>
             </div>
             <button
@@ -789,6 +817,14 @@ export function DetailPanel({
               </div>
             </div>
             <div style={{ display: 'flex', alignItems: 'flex-end', gap: 6 }}>
+              <button
+                type="button"
+                onClick={() => setHostDialogOpen(true)}
+                style={ACTION_BUTTON_STYLE}
+                title="在本地与 SSH host 之间切换本会话的执行位置（要求空闲且无待办）"
+              >
+                切换 Host
+              </button>
               <button
                 type="button"
                 onClick={() => setWarpDialogOpen(true)}
@@ -1088,11 +1124,24 @@ export function DetailPanel({
           ) : null}
         </div>
       </div>
+      <SessionHostDialog
+        isOpen={hostDialogOpen}
+        onClose={() => setHostDialogOpen(false)}
+        sessionId={selected.id}
+        currentWorkingDirectory={selectedWorkingDirectory}
+        currentSshConnectionId={selectedSshConnectionId}
+        gatewayUrl={gatewayUrl}
+        token={token}
+        onComplete={() => {
+          void onRefreshSessions?.();
+        }}
+      />
       <WorkspaceWarpDialog
         isOpen={warpDialogOpen}
         onClose={() => setWarpDialogOpen(false)}
         sessionId={selected.id}
         currentWorkingDirectory={selectedWorkingDirectory}
+        currentWorkspaceBinding={selectedWorkspaceBinding}
         sessionsClient={sessionsClient}
         token={token}
         onComplete={() => {

@@ -38,7 +38,6 @@ import {
   resolveWorkspaceRootForPath,
 } from '../workspace/workspace-safety.js';
 import {
-  collectExplicitWorkspaceFileIndex,
   getWorkspaceFileIndex,
   getWorkspaceFileIndexVersion,
   getWorkspaceIgnoreManager,
@@ -57,10 +56,7 @@ import {
   type SshRemoteExecutionContext,
 } from '../tools/ssh-remote-execution.js';
 import { searchSshWorkspaceFileIndex } from '../workspace/ssh-workspace-file-index.js';
-import {
-  WORKSPACE_SEARCH_IGNORED_DIRS,
-  WORKSPACE_TREE_IGNORED_DIRS,
-} from '../workspace/workspace-ignored-dirs.js';
+import { WORKSPACE_TREE_IGNORED_DIRS } from '../workspace/workspace-ignored-dirs.js';
 import {
   classifySshPreviewError,
   contentTypeForPath,
@@ -76,6 +72,11 @@ import { workspaceSearchRoutes } from './workspace-search-routes.js';
 import { workspaceBatchDeleteRoutes } from './workspace-batch-delete-routes.js';
 import { requireOwnedSshSession } from '../ssh/ssh-session-ownership.js';
 import { normalizeSshRemoteWorkingDirectory } from '../session/session-workspace-metadata.js';
+import {
+  assertFileWriteBaseline,
+  FileWriteConflictError,
+  recordFileBaseline,
+} from '../session/session-file-conflict-guard.js';
 import { isPathInUserAllowlist } from '../workspace/user-workspace-allowlist.js';
 import { createWorkspaceRequestThrottle } from '../workspace/workspace-request-throttle.js';
 import { createPreviewConcurrencyGate } from '../workspace/preview-concurrency-gate.js';
@@ -994,43 +995,10 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
       }
 
       const searchStep = child('search-files', undefined, { limit });
-      // `@dir/` 这类明确目录前缀可临时检索 Git 忽略目录；不缓存进默认索引，
-      // 且仅在路径被 Git 忽略、但不被 Agent / builtin 规则阻止时启用。
-      const querySegments = query.split('/').filter(Boolean);
-      let explicitIndex: Awaited<ReturnType<typeof collectExplicitWorkspaceFileIndex>> | null =
-        null;
-      for (let length = querySegments.length; length > 0; length -= 1) {
-        const relativePrefix = querySegments.slice(0, length).join('/');
-        if (
-          relativePrefix.split('/').some((segment) => WORKSPACE_SEARCH_IGNORED_DIRS.has(segment))
-        ) {
-          continue;
-        }
-        const candidatePath = resolve(safePath, relativePrefix);
-        if (!isPathWithinRoot(candidatePath, safePath)) continue;
-        const candidateStat = await fsp.lstat(candidatePath).catch(() => null);
-        if (
-          candidateStat === null ||
-          !candidateStat.isDirectory() ||
-          candidateStat.isSymbolicLink()
-        ) {
-          continue;
-        }
-        if (
-          !ignoreRules.shouldIgnore(candidatePath) ||
-          ignoreRules.shouldIgnore(candidatePath, { scope: 'explicit-directory' })
-        ) {
-          break;
-        }
-        explicitIndex = await collectExplicitWorkspaceFileIndex({
-          rootPath: safePath,
-          ignoreRoot,
-          relativePrefix,
-        });
-        break;
-      }
-      const index =
-        explicitIndex ?? (await getWorkspaceFileIndex({ rootPath: safePath, ignoreRoot }));
+      // `.gitignore` 不参与 `@` 列表的可见性（那是「不进版本库」，不是「不可见」）。
+      // 过滤只由索引内部完成：硬编码依赖 / VCS 目录 + 安全策略（`.agentignore` / 内置
+      // 敏感模式），因此这里不再需要「显式 `dir/` 前缀临时绕开 gitignore」的旁路。
+      const index = await getWorkspaceFileIndex({ rootPath: safePath, ignoreRoot });
       const { files, directories } = searchWorkspaceFileIndex({ index, query, limit });
       searchStep.succeed(undefined, {
         returnedFiles: files.length,
@@ -1495,6 +1463,8 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
         sessionId: z.string().min(1).optional(),
         sshConnectionId: z.string().min(1).optional(),
         workspaceRoot: z.string().min(1).optional(),
+        /** 确认覆盖自上次读取后被改动的文件；不传则冲突时 409。 */
+        force: z.boolean().optional(),
       });
 
       const parseStep = child('parse-body');
@@ -1549,7 +1519,24 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
       }
       const writeStep = child('write');
       try {
+        await assertFileWriteBaseline({
+          filePath: safePath,
+          force: parsed.force,
+          sessionId: parsed.sessionId,
+        });
+      } catch (error) {
+        if (error instanceof FileWriteConflictError) {
+          writeStep.fail('file changed since read');
+          step.fail('file changed since read');
+          return reply.status(409).send({ code: error.code, error: error.message });
+        }
+        throw error;
+      }
+      try {
         await fsp.writeFile(safePath, parsed.content, 'utf8');
+        if (parsed.sessionId) {
+          await recordFileBaseline(parsed.sessionId, safePath);
+        }
         invalidateWorkspaceFileIndex(safePath);
         writeStep.succeed(undefined, { bytes: parsed.content.length });
         step.succeed(undefined, { bytes: parsed.content.length });

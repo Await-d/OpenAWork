@@ -34,6 +34,11 @@ import type { BrowserInstallController } from './use-browser-install.js';
 import { useAuthStore } from '../../../../../stores/auth/auth.js';
 
 export interface UseBrowserLiveWiringOptions {
+  /**
+   * 浏览器作用域（如 `__session__:<id>`）：透传给 live session，让每个会话有
+   * 自己独立的 Chromium 页面。缺省 = 用户级会话。
+   */
+  scope?: string | null;
   /** 控制台日志入口（宿主负责按 tab 隔离）。 */
   appendLog: (entry: ConsoleEntry) => void;
   /** 网络阶段补丁入口（宿主按 networkId 归并到对应 tab）。 */
@@ -58,11 +63,12 @@ export interface BrowserLiveWiring {
 }
 
 export function useBrowserLiveWiring({
+  scope,
   appendLog,
   upsertNetwork,
   minGenerationRef,
 }: UseBrowserLiveWiringOptions): BrowserLiveWiring {
-  const session = useBrowserLiveSession();
+  const session = useBrowserLiveSession({ scope });
   const { subscribe } = session;
   const token = useAuthStore((state) => state.accessToken);
   const gatewayUrl = useAuthStore((state) => state.gatewayUrl);

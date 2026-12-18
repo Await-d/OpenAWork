@@ -169,6 +169,7 @@ export function BrowserContentArea({
           session={liveSession}
           url={activeUrl}
           tabId={activeTabId}
+          scopeKey={frameScopeKey}
           hidden={hidden}
           pickArmed={pickArmed}
           onPickConsumed={onPickConsumed}

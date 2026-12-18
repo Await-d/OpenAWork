@@ -14,6 +14,9 @@ import type { ReactElement } from 'react';
 import { ChatTopBar } from '../../../components/chat/session/ChatTopBar.js';
 import { SessionTerminalsChip } from '../../../components/chat/terminal/SessionTerminalsChip.js';
 import { MultiSelectToolbar } from '../../../components/chat/message/message-multi-select.js';
+import { useUIStateStore } from '../../../stores/ui/uiState.js';
+import { MEDIA } from '../../../styles/breakpoints.js';
+import { useMediaQuery } from '../../../styles/use-media-query.js';
 import {
   copyExportToClipboard,
   downloadExport,
@@ -21,6 +24,7 @@ import {
 } from '../../../components/chat/message/message-export.js';
 import { toast } from '../../../components/common/feedback/ToastNotification.js';
 import { ChatTerminalToggle } from '../panels/ChatTerminalToggle.js';
+import { useSessionCheckpoint } from '../hooks/use-session-checkpoint.js';
 import { ChatConversationView } from '../conversation/ChatConversationView.js';
 import type { ChatConversationViewModel } from '../conversation/use-chat-conversation-view-props.js';
 
@@ -31,6 +35,23 @@ export interface FusionChatRegionProps {
 export function FusionChatRegion({ model }: FusionChatRegionProps): ReactElement {
   const { chrome, ...view } = model;
   const { sessionId, gatewayUrl, token, rightOpen, dialogueMode, permissionMode, messages } = view;
+  const checkpoint = useSessionCheckpoint({ gatewayUrl, sessionId, token });
+  /**
+   * 窄视口（≤1179）下 fusion 侧栏需要一个顶栏入口：
+   *
+   * - ≤640（紧凑）：侧栏是 `FusionSidebar` 的抽屉，默认收起；
+   * - 641–1179：`FusionSidebar` 的 Panel 收起后（`leftSidebarOpen=false`）只剩 64px Rail。
+   *
+   * `ChatTopBar` 早已备好这个按钮（`title="展开会话列表"`，只在传了 `onToggleSidebar`
+   * 时渲染）。classic 布局的 `ClassicChatRegion` 已经接了它，**fusion 一直没接** ——
+   * 现场反馈「只有经典布局可以切换会话」正是这个差异（fusion 手机端只剩标题栏那个
+   * ☰，而它在部分机型 / 桌面版站点模式下根本不出现）。
+   *
+   * 桌面档不传：那里 Panel 244px 常驻，多一个开关只会挤占顶栏。
+   */
+  const isNarrowViewport = useMediaQuery(MEDIA.belowDesktop);
+  const leftSidebarOpen = useUIStateStore((s) => s.leftSidebarOpen);
+  const toggleLeftSidebar = useUIStateStore((s) => s.toggleLeftSidebar);
 
   return (
     <ChatConversationView
@@ -41,12 +62,15 @@ export function FusionChatRegion({ model }: FusionChatRegionProps): ReactElement
           <ChatTopBar
             dialogueMode={dialogueMode}
             onChangeDialogueMode={chrome.onChangeDialogueMode}
+            checkpoint={checkpoint}
             runCodeDisabled={chrome.runCodeDisabled}
             onRunCodeDisabledChange={chrome.onRunCodeDisabledChange}
             onConfirmClarifySwitch={chrome.onConfirmClarifySwitch}
             clarifySwitchPending={chrome.clarifySwitchPending}
             permissionMode={permissionMode}
             density="compact"
+            sidebarOpen={isNarrowViewport ? leftSidebarOpen : undefined}
+            onToggleSidebar={isNarrowViewport ? toggleLeftSidebar : undefined}
             rightOpen={rightOpen}
             onToggleRightOpen={chrome.onToggleRightOpen}
             hideRightPanelToggle

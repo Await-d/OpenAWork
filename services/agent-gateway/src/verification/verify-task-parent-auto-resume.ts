@@ -130,8 +130,7 @@ async function main(): Promise<void> {
             const parentMessages = listSessionMessages({ sessionId: parentSessionId, userId });
             const autoResumeReply = parentMessages.find(
               (message) =>
-                message.role === 'assistant' &&
-                readTextMessage(message as never) === AUTO_RESUME_RESULT,
+                message.role === 'assistant' && readTextMessage(message) === AUTO_RESUME_RESULT,
             );
             assert(
               autoResumeReply?.role === 'assistant',

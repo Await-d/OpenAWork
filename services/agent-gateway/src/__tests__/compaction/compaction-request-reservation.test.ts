@@ -95,6 +95,7 @@ beforeAll(async () => {
 });
 
 beforeEach(() => {
+  heldSessionCompactionCache.invalidate(SESSION_ID);
   callCompactionLlmMock.mockReset();
   sqliteRun('DROP TRIGGER IF EXISTS fail_compaction_marker');
   sqliteRun('DELETE FROM sessions');
@@ -224,11 +225,13 @@ describe('compaction request reservation', () => {
     ).not.toContain('请总结本轮会话');
   });
 
-  it('summarizes the remaining history even when the preparation request matches exactly', async () => {
+  it('prepares the entire safe boundary and commits an exact match without another model call', async () => {
     const request = input('two-pass-exact-match', 1);
-    callCompactionLlmMock
-      .mockResolvedValueOnce({ summary: 'prefix note', inputTokens: 10, outputTokens: 5 })
-      .mockResolvedValueOnce({ summary: 'complete note', inputTokens: 8, outputTokens: 4 });
+    callCompactionLlmMock.mockResolvedValueOnce({
+      summary: 'complete note',
+      inputTokens: 10,
+      outputTokens: 5,
+    });
     await heldSessionCompactionCache.prepare(
       SESSION_ID,
       buildPreparedSessionCompactionSignature(request),
@@ -237,12 +240,27 @@ describe('compaction request reservation', () => {
 
     const result = await executeSessionCompaction(request);
 
+    expect(callCompactionLlmMock.mock.calls[0]?.[0].conversationMessages).toEqual([
+      expect.objectContaining({ content: '请总结本轮会话' }),
+      expect.objectContaining({ content: '会话包含待办和执行结果。' }),
+    ]);
     expect(result).toMatchObject({ committed: true, llmSummary: 'complete note' });
-    expect(callCompactionLlmMock).toHaveBeenCalledTimes(2);
-    expect(callCompactionLlmMock.mock.calls[1]?.[0]).toMatchObject({
-      previousSummary: 'prefix note',
-      conversationMessages: [expect.objectContaining({ content: '会话包含待办和执行结果。' })],
-    });
+    expect(callCompactionLlmMock).toHaveBeenCalledTimes(1);
+    expect(heldSessionCompactionCache.getCandidate(SESSION_ID)).toBeUndefined();
+  });
+
+  it('keys preparations by owner, output budget and strategy, not just model name', () => {
+    const request = input('identity', 1);
+    const signature = buildPreparedSessionCompactionSignature(request);
+    for (const change of [
+      { userId: 'other' },
+      { route: { ...ROUTE, maxTokens: 512 } },
+      { strategy: 'full_replace' as const },
+    ]) {
+      expect(buildPreparedSessionCompactionSignature({ ...request, ...change })).not.toEqual(
+        signature,
+      );
+    }
   });
 
   it('does not reuse a prepared summary when its source prefix has changed', async () => {

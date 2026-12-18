@@ -200,6 +200,27 @@ describe('EditorBrowserWorkspace 浏览器入口', () => {
     expect(screen.queryByTestId('built-in-browser-mock')).toBeNull();
   });
 
+  it('传入 browserScopeKey 时一次性打开请求按会话作用域下发，而不是 workspace', () => {
+    const onBrowserPreviewUrlChange = vi.fn();
+    browserOpenMocks.request.mockClear();
+
+    renderWorkspace({
+      alwaysShowBrowserTab: true,
+      browserScopeKey: '__session__:session-a',
+      onBrowserPreviewUrlChange,
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '预览' }));
+    fireEvent.change(screen.getByLabelText('预览地址'), { target: { value: 'localhost:5173' } });
+    fireEvent.click(screen.getByRole('button', { name: '前往' }));
+
+    expect(browserOpenMocks.request).toHaveBeenCalledWith(
+      '__session__:session-a',
+      'http://localhost:5173',
+      'currentTab',
+    );
+  });
+
   it('未提供写回回调时不渲染地址输入（主内容区 / 移动端空态保持原样）', () => {
     renderWorkspace({ alwaysShowBrowserTab: true });
 

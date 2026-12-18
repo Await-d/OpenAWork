@@ -19,6 +19,7 @@ vi.mock('../../../components/chat/misc/BuiltInBrowser.js', () => ({
 
 const WORKSPACE_PATH = '/home/await/project/OpenAWork';
 const PREVIEW_URL = 'http://localhost:3000';
+const SESSION_KEY = '__session__:session-1';
 const HOST_WIDTH = 300;
 
 class ResizeObserverStub {
@@ -68,7 +69,7 @@ function createProps(): FusionWorkspaceTabProps {
 }
 
 function setPreviewUrl(url: string): void {
-  useUIStateStore.setState({ browserPreviewUrlByWorkspace: { [WORKSPACE_PATH]: url } });
+  useUIStateStore.setState({ browserPreviewUrlBySession: { [SESSION_KEY]: url } });
 }
 
 beforeEach(() => {
@@ -76,7 +77,7 @@ beforeEach(() => {
   // 桌面 Fusion 下宿主面由 ChatPage 按「谁可见」派生：未提升时归停靠面板。
   useUIStateStore.setState({
     browserPreviewSurface: 'dock',
-    browserPreviewUrlByWorkspace: {},
+    browserPreviewUrlBySession: {},
   });
 });
 
@@ -85,7 +86,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
   useUIStateStore.setState({
     browserPreviewSurface: 'dock',
-    browserPreviewUrlByWorkspace: {},
+    browserPreviewUrlBySession: {},
   });
 });
 
@@ -104,17 +105,17 @@ describe('FusionWorkspaceTab', () => {
   it('无地址时预览（activeTab=browser）显示开始页，提交后挂载唯一浏览器', () => {
     function StoreDrivenWorkspace() {
       const [tab, setTab] = useState<EditorPaneTab>('browser');
-      const previewUrl =
-        useUIStateStore((s) => s.browserPreviewUrlByWorkspace[WORKSPACE_PATH]) ?? null;
-      const setBrowserPreviewUrlForWorkspace = useUIStateStore(
-        (s) => s.setBrowserPreviewUrlForWorkspace,
+      const previewUrl = useUIStateStore((s) => s.browserPreviewUrlBySession[SESSION_KEY]) ?? null;
+      const setBrowserPreviewUrlForSession = useUIStateStore(
+        (s) => s.setBrowserPreviewUrlForSession,
       );
       return (
         <FusionWorkspaceTab
           {...createProps()}
           activeTab={tab}
           browserPreviewUrl={previewUrl}
-          onBrowserPreviewUrlChange={(url) => setBrowserPreviewUrlForWorkspace(WORKSPACE_PATH, url)}
+          browserScopeKey={SESSION_KEY}
+          onBrowserPreviewUrlChange={(url) => setBrowserPreviewUrlForSession(SESSION_KEY, url)}
           onTabChange={setTab}
         />
       );
@@ -131,7 +132,7 @@ describe('FusionWorkspaceTab', () => {
     fireEvent.change(screen.getByLabelText('预览地址'), { target: { value: 'localhost:5173' } });
     fireEvent.click(screen.getByRole('button', { name: '前往' }));
 
-    expect(useUIStateStore.getState().browserPreviewUrlByWorkspace[WORKSPACE_PATH]).toBe(
+    expect(useUIStateStore.getState().browserPreviewUrlBySession[SESSION_KEY]).toBe(
       'http://localhost:5173',
     );
     expect(screen.getAllByTestId('built-in-browser-mock')).toHaveLength(1);

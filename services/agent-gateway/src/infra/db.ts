@@ -436,6 +436,15 @@ export async function migrate(): Promise<void> {
     )
   `);
 
+  // 仅服务端使用的最近一次成功请求前缀，不混入会下发给客户端的会话 metadata。
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS session_compaction_prefixes (
+      session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      snapshot_json TEXT NOT NULL
+    )
+  `);
+
   db.exec(`
     CREATE TABLE IF NOT EXISTS compaction_requests (
       session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
@@ -1010,6 +1019,11 @@ export async function migrate(): Promise<void> {
       PRIMARY KEY (session_id, path)
     )
   `);
+  // 写入冲突防护（LOCK）：记录上次读取/写入时的文件快照。SSH 远端 / 不存在的路径
+  // 三列为 NULL（无基线，不阻断）。
+  ensureColumn('session_file_reads', 'mtime_ms', 'INTEGER');
+  ensureColumn('session_file_reads', 'size_bytes', 'INTEGER');
+  ensureColumn('session_file_reads', 'sha256', 'TEXT');
 
   // ─── 消息频道健康与错误留痕 ───
   // 频道侧的错误此前只存在于 `ChannelManager` 的内存 Map，进程重启即全部丢失，
@@ -1359,6 +1373,53 @@ export async function migrate(): Promise<void> {
   ensureColumn('team_audit_logs', 'actor_user_id', 'TEXT');
   ensureColumn('team_audit_logs', 'actor_email', 'TEXT');
   ensureColumn('team_audit_logs', 'session_id', 'TEXT REFERENCES sessions(id) ON DELETE SET NULL');
+
+  // ─── BOT：数字同事产品层（BOT-01）─────────────────────────────────────────
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS bots (
+      id TEXT PRIMARY KEY,
+      owner_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      name TEXT NOT NULL,
+      avatar TEXT,
+      purpose TEXT NOT NULL DEFAULT '',
+      persona TEXT NOT NULL DEFAULT '',
+      memory TEXT NOT NULL DEFAULT '',
+      agent_id TEXT,
+      provider_id TEXT,
+      workspace_root TEXT,
+      status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'paused', 'archived')),
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    )
+  `);
+  db.exec(
+    'CREATE INDEX IF NOT EXISTS idx_bots_owner_updated ON bots(owner_user_id, updated_at DESC)',
+  );
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS bot_triggers (
+      id TEXT PRIMARY KEY,
+      bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+      type TEXT NOT NULL CHECK(type IN ('channel', 'schedule', 'github', 'webhook')),
+      config_json TEXT NOT NULL DEFAULT '{}',
+      enabled INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    )
+  `);
+  db.exec('CREATE INDEX IF NOT EXISTS idx_bot_triggers_bot ON bot_triggers(bot_id, type)');
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS bot_who_can_ask (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+      subject_type TEXT NOT NULL CHECK(subject_type IN ('owner', 'anyone', 'user', 'role', 'team')),
+      subject_id TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE(bot_id, subject_type, subject_id)
+    )
+  `);
+  db.exec(
+    'CREATE INDEX IF NOT EXISTS idx_bot_who_can_ask_bot ON bot_who_can_ask(bot_id, subject_type)',
+  );
 
   // team_usage_records · 团队执行的真实 token / 费用 / 工具调用持久化。
   // 背景：stream-team-events 只把 usage/tool_call 作为实时 WS 事件推给前端 store，

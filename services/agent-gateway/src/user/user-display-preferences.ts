@@ -78,6 +78,11 @@ export const userDisplayPreferencesPayloadSchema = z.object({
     'collapse-always',
     'minimal',
   ]),
+  /**
+   * 执行过程折叠头是否使用紧凑统计行（「+ N 命令 · M 编辑 · K 思考」）。
+   * 与客户端 `executionTraceCompactStats` 一一对应；缺省时由客户端本地默认值兜底。
+   */
+  executionTraceCompactStats: z.boolean(),
   // 对话模式
   defaultDialogueMode: z.enum(['clarify', 'coding', 'programmer']),
   // 输入区

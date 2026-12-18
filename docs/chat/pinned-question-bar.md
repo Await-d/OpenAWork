@@ -86,6 +86,21 @@ GET /sessions/:sessionId/turns?limit=60&before=<cursor>
 - **禁止在别处再写 `34px`**：数值只有一处定义；`sub-agent-run-list.test.tsx` 有一条断言
   盯着 `top`，回退成 `0` 会立刻红灯。
 
+### 高度：内容驱动，禁止铺满整列
+
+让位只管 `top`，**高度是另一件事**：`bottom` 恒为 `auto`，展开态高度由内容决定，
+`maxHeight` 取 `min(70%, calc(100% - var(--chat-pinned-question-height, 34px) - 24px))`，
+超出部分在浮层内部滚（`overflowY: auto`）。
+
+展开态曾经是 `bottom: 0` —— 浮层以 200px 宽占满左栏**整列高度**，且 `pointerEvents: auto`。
+指针落在这条竖带上时滚轮先被浮层吃掉；条目不满一屏时它自己也滚不动，而浏览器的滚动
+衔接只沿**祖先链**上溯 —— 消息滚动区是它的**兄弟**节点，永远收不到这次滚轮。表现就是
+「子代理列表一展开，消息就读不动，收起才能滚」。
+
+封顶取「可用高度的 70%」是为了始终留出一段可滚的消息区：列表再长也只占七成，
+不会重新把左栏整列盖住。回归：`sub-agent-run-list.test.tsx` 的
+「SubAgentRunList 展开态不占满左栏（消息区始终可滚）」。
+
 ## 形态：居中单行 + 行尾省略
 
 摘要文字在条内**水平居中**，但居中不能靠 `text-align: center`：

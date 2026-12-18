@@ -524,6 +524,18 @@ describe('ChatConversationView — 状态条 / 错误栏 / composer 分支', () 
     expect(onDismissStreamError).toHaveBeenCalledTimes(1);
   });
 
+  it('提供 onContinueStreamError 时透传「继续对话」回调', () => {
+    const onContinueStreamError = vi.fn();
+    render(
+      <ChatConversationView
+        {...createViewProps({ streamError: '流式响应中断', onContinueStreamError })}
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId('chat-stream-error-continue'));
+    expect(onContinueStreamError).toHaveBeenCalledTimes(1);
+  });
+
   it('streamError 为空时不渲染错误栏', () => {
     render(<ChatConversationView {...createViewProps({ streamError: null })} />);
     expect(screen.queryByTestId('chat-stream-error-bar')).toBeNull();

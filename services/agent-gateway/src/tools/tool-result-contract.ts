@@ -6,6 +6,7 @@ import type {
   ToolCallObservabilityAnnotation,
   ToolResultContent,
 } from '@openAwork/shared';
+import { STORED_TOOL_OUTPUT_TRUNCATION_NOTICE } from '@openAwork/shared';
 import { matchesToolOutputReference } from '../message/tool-output-reference.js';
 import { spillToolOutput } from './tool-output-spill.js';
 
@@ -50,7 +51,6 @@ const MAX_STORED_TOOL_OUTPUT_CHARS = 200_000;
 const MAX_STORED_TOOL_ARGUMENT_CHARS = 50_000;
 const MAX_STORED_FILE_DIFFS = 20;
 const MAX_STORED_FILE_DIFF_CONTENT_CHARS = 10_000;
-const STORED_TOOL_OUTPUT_TRUNCATION_NOTICE = '\n\n[工具输出已截断 — 原始输出超过持久化上限。]';
 const STORED_TOOL_ARGUMENT_TRUNCATION_NOTICE =
   '\n\n[工具调用参数已截断 — 参数过大，已省略后续内容。]';
 const STORED_FILE_DIFF_TRUNCATION_NOTICE = '\n...[truncated]';

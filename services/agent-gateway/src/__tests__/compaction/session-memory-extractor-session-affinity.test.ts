@@ -27,6 +27,7 @@ vi.mock('../../v2-runtime/upstream/index.js', async (orig) => {
 
 vi.mock('../../message/message-v2-adapter.js', () => ({
   listSessionMessagesV2: mocks.listSessionMessagesV2,
+  listActiveSessionMessagesV2: mocks.listSessionMessagesV2,
 }));
 
 vi.mock('../../compaction/session-memory-store.js', () => ({

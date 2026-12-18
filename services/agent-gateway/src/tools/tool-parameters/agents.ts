@@ -1,5 +1,6 @@
 import type { ToolParameters } from './tool-parameter-schema.js';
 import { FROZEN_CATEGORY_DESCRIPTIONS } from '../../reference-frozen/category-snapshot.js';
+import { SESSION_CHECKPOINT_PHASES } from '../../session/session-checkpoint-types.js';
 
 export function buildAgentParameters(name: string): ToolParameters | undefined {
   switch (name) {
@@ -308,6 +309,35 @@ export function buildAgentParameters(name: string): ToolParameters | undefined {
           },
         },
         required: ['directory'],
+        additionalProperties: false,
+      };
+    case 'session_checkpoint':
+      return {
+        type: 'object',
+        properties: {
+          phase: {
+            type: 'string',
+            enum: [...SESSION_CHECKPOINT_PHASES],
+            description: '当前阶段：todo / in-progress / in-review / completed / blocked。',
+          },
+          note: {
+            type: 'string',
+            minLength: 1,
+            maxLength: 2000,
+            description: '当前进展（一句话：做了什么、在哪）。',
+          },
+          nextStep: {
+            type: 'string',
+            maxLength: 500,
+            description: '下一步（可选）。',
+          },
+          blockedReason: {
+            type: 'string',
+            maxLength: 500,
+            description: '阻塞原因（phase=blocked 时建议填写）。',
+          },
+        },
+        required: ['phase', 'note'],
         additionalProperties: false,
       };
     default:

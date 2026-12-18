@@ -67,11 +67,13 @@ export const QUEUE_FLUSH_RETRY_MS = 2000;
 export function resolveMobileSessionBusyState(input: {
   isStreaming: boolean;
   pendingPermissionCount: number;
+  /** 待回答问题数量；与审批一样会让会话进入 `paused`。 */
+  pendingQuestionCount?: number;
 }): MobileSessionBusyState {
   if (input.isStreaming) {
     return 'running';
   }
-  if (input.pendingPermissionCount > 0) {
+  if (input.pendingPermissionCount + (input.pendingQuestionCount ?? 0) > 0) {
     return 'paused';
   }
   return 'idle';

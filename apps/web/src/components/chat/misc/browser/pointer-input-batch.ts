@@ -12,12 +12,15 @@
  *   指针设备的事件率；
  * - `wheel`：同一帧内的增量累加后合成一条，总滚动距离不丢（滚轮不参与间隔节流：
  *   它的每一分增量都对应实际位移，节流会让滚动距离丢失）；
- * - 两者共用同一个调度句柄，因此一个间隔内最多产生两条上行消息。
+ * - `touch`：`touchStart` / `touchEnd` / `touchCancel` 带状态语义**立即**上行；
+ *   `touchMove` 与 `move` 同口径按帧合并（触点集合是绝对位置，旧坐标没有价值），
+ *   但**不**过位移阈值——每一分触摸位移都对应真实滚动 / 拖动；
+ * - 鼠标与触摸各自维护调度句柄，互不阻塞（同一帧内最多两条上行消息）。
  *
  * 调度器可注入，便于测试离线驱动（不依赖 jsdom 的 rAF）。
  */
 
-import type { BrowserLiveClientMessage } from '@openAwork/shared';
+import type { BrowserLiveClientMessage, BrowserLiveTouchPoint } from '@openAwork/shared';
 
 export interface PointerFrameScheduler {
   request: (callback: () => void) => number;
@@ -74,6 +77,21 @@ export interface PointerInputBatch {
   moveImmediate: (point: PointerPoint, buttons?: number) => void;
   /** 上报一次滚轮；同一帧内的增量累加后合成一条下发。 */
   wheel: (point: PointerPoint, delta: { x: number; y: number }) => void;
+  /**
+   * 触摸序列开始：`points` 是当前所有活动触点（设备坐标），**立即**上行。
+   * 手势开始的顺序语义不能被合并延后，否则远端会先收到一个「无起点的移动」。
+   */
+  touchStart: (points: readonly BrowserLiveTouchPoint[]) => void;
+  /** 触摸移动：同一帧内只保最新一组触点，按帧合并下发。 */
+  touchMove: (points: readonly BrowserLiveTouchPoint[]) => void;
+  /**
+   * 触摸结束：`points` 是抬手后**剩余**的触点（单指抬起即空数组），立即上行。
+   * 待发的 `touchMove` 会被丢弃——它在 `touchEnd` 之后到达会重新激活一段已结束的
+   * 触摸序列。
+   */
+  touchEnd: (points: readonly BrowserLiveTouchPoint[]) => void;
+  /** 触摸取消：整段手势作废，`points` 恒为空数组。 */
+  touchCancel: () => void;
   /** 丢弃未冲刷的输入并取消挂起的帧（卸载 / 会话关闭）。 */
   dispose: () => void;
 }
@@ -86,6 +104,9 @@ export function createPointerInputBatch(
   let handle: number | null = null;
   let pendingMove: { point: PointerPoint; buttons: number | undefined } | null = null;
   let pendingWheel: { point: PointerPoint; deltaX: number; deltaY: number } | null = null;
+  /** 触摸移动用独立调度句柄：与鼠标移动互不覆盖。 */
+  let touchHandle: number | null = null;
+  let pendingTouchMove: BrowserLiveTouchPoint[] | null = null;
   /** 是否仍处于同一段拖动 burst；普通悬停移动会重新武装下一次首点立即发送。 */
   let immediateBurstActive = false;
   /** 上一次真正下发过的坐标：重复的 `mouseMoved` 对远端是纯噪声。 */
@@ -150,6 +171,45 @@ export function createPointerInputBatch(
     handle = scheduler.request(flush);
   };
 
+  /** 复制触点（只保留协议字段），避免调用方后续修改数组影响已入队的消息。 */
+  const cloneTouchPoints = (points: readonly BrowserLiveTouchPoint[]): BrowserLiveTouchPoint[] =>
+    points.map((point) => ({
+      ...(point.id !== undefined ? { id: point.id } : {}),
+      x: point.x,
+      y: point.y,
+      ...(point.radiusX !== undefined ? { radiusX: point.radiusX } : {}),
+      ...(point.radiusY !== undefined ? { radiusY: point.radiusY } : {}),
+      ...(point.force !== undefined ? { force: point.force } : {}),
+    }));
+
+  const sendTouch = (
+    type: 'touchStart' | 'touchMove' | 'touchEnd' | 'touchCancel',
+    points: readonly BrowserLiveTouchPoint[],
+  ): void => {
+    send({
+      ch: 'input',
+      kind: 'touch',
+      type,
+      points: cloneTouchPoints(points),
+    });
+  };
+
+  const cancelPendingTouchMove = (): void => {
+    pendingTouchMove = null;
+    if (touchHandle === null) return;
+    scheduler.cancel(touchHandle);
+    touchHandle = null;
+  };
+
+  const flushTouch = (): void => {
+    touchHandle = null;
+    const points = pendingTouchMove;
+    pendingTouchMove = null;
+    if (points !== null) {
+      sendTouch('touchMove', points);
+    }
+  };
+
   return {
     move(point, buttons) {
       immediateBurstActive = false;
@@ -186,10 +246,30 @@ export function createPointerInputBatch(
       };
       schedule();
     },
+    touchStart(points) {
+      // 新序列开始：丢弃上一段遗留的待发移动，避免它排在 start 之后、move 之前。
+      cancelPendingTouchMove();
+      sendTouch('touchStart', points);
+    },
+    touchMove(points) {
+      pendingTouchMove = cloneTouchPoints(points);
+      if (touchHandle !== null) return;
+      touchHandle = scheduler.request(flushTouch);
+    },
+    touchEnd(points) {
+      // 待发的 touchMove 必须丢弃：它在 end 之后到达会重新激活一段已结束的手势。
+      cancelPendingTouchMove();
+      sendTouch('touchEnd', points);
+    },
+    touchCancel() {
+      cancelPendingTouchMove();
+      sendTouch('touchCancel', []);
+    },
     dispose() {
       pendingMove = null;
       pendingWheel = null;
       immediateBurstActive = false;
+      cancelPendingTouchMove();
       if (handle === null) return;
       scheduler.cancel(handle);
       handle = null;

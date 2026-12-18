@@ -192,6 +192,8 @@ export function FileEditorPanel({
   isDirty,
   saving,
   saveError,
+  saveConflictPath = null,
+  onForceSave,
   theme,
   onActivate,
   onClose,
@@ -208,6 +210,9 @@ export function FileEditorPanel({
   isDirty: (path: string) => boolean;
   saving?: boolean;
   saveError?: string | null;
+  /** 当前文件保存撞上了「自上次读取后被改动」的冲突；仅该路径显示强制覆盖入口。 */
+  saveConflictPath?: string | null;
+  onForceSave?: (path: string) => void;
   theme?: 'dark' | 'light';
   onActivate: (path: string) => void;
   onClose: (path: string) => void;
@@ -854,6 +859,24 @@ export function FileEditorPanel({
               {saveError && (
                 <span style={{ fontSize: 11, color: 'var(--danger)' }}>{saveError}</span>
               )}
+              {saveConflictPath === activeFile.path && onForceSave ? (
+                <button
+                  onClick={() => onForceSave(activeFile.path)}
+                  style={{
+                    background: 'var(--danger-muted)',
+                    border: '1px solid var(--danger-border)',
+                    borderRadius: 6,
+                    color: 'var(--danger)',
+                    cursor: 'pointer',
+                    fontSize: 11,
+                    padding: '2px 8px',
+                  }}
+                  title="确认覆盖：查看详情后仍要用编辑器当前内容覆盖磁盘上的改动"
+                  type="button"
+                >
+                  强制覆盖
+                </button>
+              ) : null}
               {workspacePath && (
                 <WorkspaceFileExportButton
                   key={`${workspacePath}:${activeFile.path}`}

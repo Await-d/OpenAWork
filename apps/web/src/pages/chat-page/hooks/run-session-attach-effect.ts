@@ -159,6 +159,7 @@ import type { AttachProgressState } from './attach-effect-retry-policy.js';
 export type { SessionAttachDeps } from './session-attach-deps.js';
 import type { SessionAttachDeps } from './session-attach-deps.js';
 import { runAttachReconnect } from './attach-reconnect-handler.js';
+import { preserveDurableStreamError } from './use-persisted-stream-error.js';
 
 export function runSessionAttachEffect(deps: SessionAttachDeps): (() => void) | void {
   const {
@@ -334,7 +335,8 @@ export function runSessionAttachEffect(deps: SessionAttachDeps): (() => void) | 
   ) {
     case 'terminal': {
       cancelAttachRetry();
-      setStreamError(null);
+      // 终态只清「瞬时传输错误」：持久化的轮次失败提示要留给用户（他要靠它继续对话）。
+      setStreamError(preserveDurableStreamError);
       // 终态收尾只需一次。该 effect 会因 `streaming` / `sessionStateStatus` 频繁
       // 重跑，若每次都 `loadCurrentSessionSnapshot`（全量 getRecovery + normalize +
       // setMessages），在 attach 抖动期间就是一轮接一轮的数百毫秒长任务——这是
@@ -1802,7 +1804,8 @@ export function runSessionAttachEffect(deps: SessionAttachDeps): (() => void) | 
           // `attachProgressRef.disconnects` 独立承担。
           attachProgressRef.current.attachedAt = Date.now();
           cancelAttachRetry();
-          setStreamError(null);
+          // 接上不等于上一轮失败已解决：同样只清瞬时传输噪声。
+          setStreamError(preserveDurableStreamError);
           return;
         }
 
@@ -1843,7 +1846,7 @@ export function runSessionAttachEffect(deps: SessionAttachDeps): (() => void) | 
           } else {
             cancelAttachRetry();
           }
-          setStreamError(null);
+          setStreamError(preserveDurableStreamError);
           // 等待运行线程可 attach 时不要反复重载转录：已有消息与恢复快照继续呈现，
           // 避免快照对账在每次重试间造成列表高度/滚动位置跳动。运行态由既有轮询更新，
           // 新增流事件则由 attach 在成功后补齐。

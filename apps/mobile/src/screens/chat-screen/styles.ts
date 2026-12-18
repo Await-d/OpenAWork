@@ -53,11 +53,32 @@ export const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
+  chatHeaderTitleRow: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    minWidth: 0,
+  },
   chatHeaderTitle: {
     ...textPresets.cardTitle,
     color: colors.textStrong,
-    flex: 1,
+    flexShrink: 1,
     textAlign: 'center',
+  },
+  chatHeaderHostBadge: {
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+    borderRadius: radii.pill,
+    borderWidth: 1,
+    borderColor: colors.lineSubtle,
+    backgroundColor: colors.surface2,
+  },
+  chatHeaderHostBadgeText: {
+    ...textPresets.caption,
+    color: colors.textMuted,
+    fontWeight: '700',
   },
   headerActions: {
     flexDirection: 'row',
@@ -258,7 +279,11 @@ export const styles = StyleSheet.create({
   streamErrorText: { flex: 1, ...textPresets.bodySmall, color: colors.danger, lineHeight: 17 },
   streamErrorDismiss: { ...textPresets.label, color: colors.danger, fontWeight: '700' },
   streamErrorRetry: { ...textPresets.label, color: colors.danger, fontWeight: '800' },
-  streamErrorRetryDisabled: { opacity: 0.45 },
+  // 「继续对话」是错误条上的主行动，用 accent 与 danger 色的「重试」区分开：
+  // 错误条本身仍是危险语气，但「接着往下做」是常规操作。
+  streamErrorContinue: { ...textPresets.label, color: colors.accent, fontWeight: '800' },
+  // 两个动作共用同一个禁用态：它们都经 `startTextStream`，忙态下点击会静默 return。
+  streamErrorActionDisabled: { opacity: 0.45 },
   restoreFocusButton: {
     alignSelf: 'center',
     zIndex: 10,

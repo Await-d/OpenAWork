@@ -4,13 +4,21 @@ import { act, cleanup, fireEvent, render } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   ChatMessageGroupList,
+  estimateGroupHeight,
   resolveGroupHeight,
+  resolveVirtualBlockGaps,
   type ChatRenderGroup,
 } from './chat-message-group-list.js';
 import {
   buildSubagentNoticeGroups,
   mergeNoticeGroupsIntoRenderGroups,
 } from '../../conversation-runtime/messages/subagent-notice-groups.js';
+import { useDisplayPreferencesStore } from '../../../stores/settings/display-preferences.js';
+import {
+  renderChatMessageContentWithOptions,
+  renderStreamingChatMessageContentWithOptions,
+} from '../session/ChatPageSections.js';
+import type { ChatMessage } from '../../conversation-runtime/messages/support.js';
 
 function createToolOnlyEntry(messageId: string, toolCallId: string) {
   return {
@@ -612,5 +620,427 @@ describe('ChatMessageGroupList pendingMessageScroll', () => {
 
     // Then: 不应再次抢滚动
     expect(region.scrollTop).toBe(0);
+  });
+});
+
+// ── 真正空的消息不渲染行壳（零高度锚点）───────────────────────────
+//
+// MessageRow 的行壳（头像列 / 消息头 / hover 复制按钮 / padding）不感知内容层
+// 返回 null，会留下一条 12–30px 的空白行。回归契约：
+// 1. **真正空的消息**（无 parts、无 content）换成零高度锚点
+//    （data-message-id / data-blank-in-minimal 保留）；
+// 2. **纯过程消息不再算空白**——「简洁」档已改成把过程折成一行摘要渲染
+//    （opencode compact 口径），所以有 parts 就有内容，行壳照常渲染；
+// 3. 组头（消息头 + 组级动作）转移到第一个可见条目。
+
+function createMinimalToolOnlyMessage(id: string, toolCallId: string, toolName: string) {
+  return {
+    id,
+    role: 'assistant' as const,
+    content: '',
+    status: 'completed' as const,
+    parts: [
+      {
+        id: toolCallId,
+        type: 'tool' as const,
+        toolCallId,
+        toolName,
+        input: {},
+        output: 'ok',
+        status: 'completed' as const,
+      },
+    ],
+  };
+}
+
+/** 真正空的消息：无 parts、无 content —— 「简洁」档下仍走零高度锚点。 */
+function createMinimalEmptyMessage(id: string) {
+  return {
+    id,
+    role: 'assistant' as const,
+    content: '',
+    status: 'completed' as const,
+  };
+}
+
+function renderMinimalGroups(groups: ChatRenderGroup[]) {
+  return render(
+    <ChatMessageGroupList
+      activeModelId="test-model"
+      activeModelLabel="test-model"
+      activeProviderId="test"
+      bottomRef={createRef<HTMLDivElement>()}
+      currentUserEmail="user@example.com"
+      groups={groups}
+      scrollRegionRef={createRef<HTMLDivElement>()}
+    />,
+  );
+}
+
+describe('「简洁」档整条空白消息不渲染行壳', () => {
+  afterEach(() => {
+    cleanup();
+    useDisplayPreferencesStore.setState({ executionTraceMode: 'collapse-after-answer' });
+  });
+
+  it('纯工具消息不再判空白：行壳照常渲染（有 parts 就有内容）', () => {
+    useDisplayPreferencesStore.setState({ executionTraceMode: 'minimal' });
+
+    const messages = [
+      createMinimalToolOnlyMessage('m1', 'c1', 'bash'),
+      createMinimalToolOnlyMessage('m2', 'c2', 'read'),
+      createMinimalToolOnlyMessage('m3', 'c3', 'bash'),
+      createMinimalToolOnlyMessage('m4', 'c4', 'read'),
+    ];
+    const { container } = renderMinimalGroups([
+      {
+        kind: 'messages',
+        key: 'm1',
+        role: 'assistant',
+        entries: messages.map((message) => ({
+          message,
+          renderContent: () => null,
+        })),
+      },
+    ]);
+
+    // 「简洁」档现在把过程折成一行摘要渲染，纯过程轮不再整条消失。
+    // 连续的纯过程轮按「跨消息过程段」并成一个段（opencode compact 的 context 组）：
+    // 段首渲染行壳，段内其余消息留零高度锚点（见 minimal-process-merge）。
+    expect(container.querySelectorAll('.chat-message-row')).toHaveLength(1);
+    expect(container.querySelector('[data-blank-in-minimal="true"]')).toBeNull();
+    expect(container.querySelectorAll('[data-merged-into="m1"]')).toHaveLength(3);
+  });
+
+  it('真正空的消息（无 parts、无 content）仍渲染成零高度锚点', () => {
+    useDisplayPreferencesStore.setState({ executionTraceMode: 'minimal' });
+
+    const messages = ['m1', 'm2', 'm3', 'm4'].map((id) => createMinimalEmptyMessage(id));
+    const { container } = renderMinimalGroups([
+      {
+        kind: 'messages',
+        key: 'm1',
+        role: 'assistant',
+        entries: messages.map((message) => ({
+          message,
+          renderContent: () => null,
+        })),
+      },
+    ]);
+
+    // 行壳全部消失（连带消息头与 hover 复制按钮）。
+    expect(container.querySelectorAll('.chat-message-row')).toHaveLength(0);
+    expect(container.querySelectorAll('.chat-message-hover-actions')).toHaveLength(0);
+    // data-message-id 锚点保留（搜索浮层 / 右栏跳转 / 滚动锚点三处依赖）。
+    for (const message of messages) {
+      expect(
+        container.querySelector(`[data-message-id="${message.id}"][data-blank-in-minimal="true"]`),
+      ).not.toBeNull();
+    }
+  });
+
+  it('组头转移到第一个可见条目（不再顶着空白消息的名字）', () => {
+    useDisplayPreferencesStore.setState({ executionTraceMode: 'minimal' });
+
+    const { container } = renderMinimalGroups([
+      {
+        kind: 'messages',
+        key: 'm1',
+        role: 'assistant',
+        entries: [
+          {
+            message: createMinimalEmptyMessage('m1'),
+            renderContent: () => null,
+          },
+          {
+            message: {
+              id: 'm2',
+              role: 'assistant' as const,
+              content: '最终回答。',
+              status: 'completed' as const,
+            },
+            renderContent: () => <p>最终回答。</p>,
+          },
+        ],
+      },
+    ]);
+
+    const rows = Array.from(container.querySelectorAll('.chat-message-row'));
+    expect(rows).toHaveLength(1);
+    // 可见条目是 m2：不因「组内位置在后」而被判成 grouped（丢头部）。
+    expect(rows[0]?.getAttribute('data-message-id')).toBe('m2');
+    expect(rows[0]?.getAttribute('data-grouped')).toBe('false');
+    expect(rows[0]?.querySelector('.chat-message-header')).not.toBeNull();
+    // m1 仍是可定位锚点。
+    expect(
+      container.querySelector('[data-message-id="m1"][data-blank-in-minimal="true"]'),
+    ).not.toBeNull();
+  });
+
+  it('非「简洁」档不受影响：纯工具消息照常渲染', () => {
+    useDisplayPreferencesStore.setState({ executionTraceMode: 'collapse-after-answer' });
+
+    const { container } = renderMinimalGroups([
+      {
+        kind: 'messages',
+        key: 'm1',
+        role: 'assistant',
+        entries: [
+          {
+            message: createMinimalToolOnlyMessage('m1', 'c1', 'bash'),
+            renderContent: () => <span data-testid="tool-card" />,
+          },
+        ],
+      },
+    ]);
+
+    expect(container.querySelectorAll('.chat-message-row')).toHaveLength(1);
+    expect(container.querySelector('[data-blank-in-minimal="true"]')).toBeNull();
+  });
+});
+
+describe('「简洁」档跨消息过程段合并', () => {
+  afterEach(() => {
+    cleanup();
+    useDisplayPreferencesStore.setState({ executionTraceMode: 'collapse-after-answer' });
+  });
+
+  /** 一轮纯过程消息：空思考块 + 一个工具（网关按轮持久化助手消息的典型形态）。 */
+  function createProcessRound(id: string, toolName = 'run_code') {
+    return {
+      id,
+      role: 'assistant' as const,
+      content: '',
+      status: 'completed' as const,
+      parts: [
+        { id: `${id}-reasoning`, type: 'reasoning' as const, text: '' },
+        {
+          id: `${id}-tool`,
+          type: 'tool' as const,
+          toolCallId: `${id}-tool`,
+          toolName,
+          input: {},
+          output: { ok: true },
+          status: 'completed' as const,
+        },
+      ],
+    };
+  }
+
+  it('12 轮纯过程消息并成一行折叠头（不再是 12 行「调用了 1 次工具」）', () => {
+    useDisplayPreferencesStore.setState({ executionTraceMode: 'minimal' });
+
+    const messages = Array.from({ length: 12 }, (_, index) => createProcessRound(`round-${index}`));
+    const { container } = renderMinimalGroups([
+      {
+        kind: 'messages',
+        key: 'round-0',
+        role: 'assistant',
+        entries: messages.map((message) => ({
+          message,
+          renderContent: (currentMessage: ChatMessage) =>
+            renderChatMessageContentWithOptions(currentMessage, { presentationMode: 'chat' }),
+        })),
+      },
+    ]);
+
+    // 段首那一条渲染合并后的过程段：整轮只剩一个折叠头，且按工具名点名
+    // （12 个 run_code → 「执行了 12 次代码」，不再是笼统的「调用了 12 次工具」）。
+    const headers = container.querySelectorAll('.execution-trace-header');
+    expect(headers).toHaveLength(1);
+    expect(headers[0]?.textContent ?? '').toContain('执行了 12 次代码');
+
+    // 其余 11 条消息保留零高度锚点（搜索 / 跳转 / 滚动锚点依赖 data-message-id）。
+    expect(container.querySelectorAll('[data-merged-into="round-0"]')).toHaveLength(11);
+    expect(container.querySelectorAll('.chat-message-row')).toHaveLength(1);
+  });
+
+  it('正文过渡语打断合并：正文前后的过程各自成行', () => {
+    useDisplayPreferencesStore.setState({ executionTraceMode: 'minimal' });
+
+    // 纯正文消息走 content 路径（parts 里没有 reasoning / tool / event 时
+    // `renderAssistantMessageContentValue` 不进入 parts 路径），因此 content 也要有值。
+    const textMessage = {
+      id: 'say-1',
+      role: 'assistant' as const,
+      content: '开始实施。',
+      status: 'completed' as const,
+      parts: [{ id: 'say-1-text', type: 'text' as const, text: '开始实施。' }],
+    };
+    const messages = [
+      createProcessRound('round-0'),
+      createProcessRound('round-1'),
+      textMessage,
+      createProcessRound('round-2'),
+      createProcessRound('round-3'),
+    ];
+
+    const { container } = renderMinimalGroups([
+      {
+        kind: 'messages',
+        key: 'round-0',
+        role: 'assistant',
+        entries: messages.map((message) => ({
+          message,
+          renderContent: (currentMessage: ChatMessage) =>
+            renderChatMessageContentWithOptions(currentMessage, { presentationMode: 'chat' }),
+        })),
+      },
+    ]);
+
+    // 正文两侧各并成一行 → 两个折叠头 + 一句过渡语。
+    expect(container.querySelectorAll('.execution-trace-header')).toHaveLength(2);
+    expect(container.textContent ?? '').toContain('开始实施。');
+    expect(container.querySelectorAll('[data-merged-into]')).toHaveLength(2);
+  });
+
+  it('工具执行错误不打断合并：失败轮并进同一段、标红「1 失败」且仍可折叠', () => {
+    useDisplayPreferencesStore.setState({ executionTraceMode: 'minimal' });
+
+    const failedRound = {
+      ...createProcessRound('round-fail'),
+      parts: [
+        { id: 'round-fail-r', type: 'reasoning' as const, text: '' },
+        {
+          id: 'round-fail-t',
+          type: 'tool' as const,
+          toolCallId: 'round-fail-t',
+          toolName: 'bash_output',
+          input: {},
+          output: { ok: false },
+          isError: true,
+          status: 'completed' as const,
+        },
+      ],
+    };
+    const messages = [
+      createProcessRound('round-0'),
+      createProcessRound('round-1'),
+      failedRound,
+      createProcessRound('round-2'),
+      createProcessRound('round-3'),
+    ];
+
+    const { container } = renderMinimalGroups([
+      {
+        kind: 'messages',
+        key: 'round-0',
+        role: 'assistant',
+        entries: messages.map((message) => ({
+          message,
+          renderContent: (currentMessage: ChatMessage) =>
+            renderChatMessageContentWithOptions(currentMessage, { presentationMode: 'chat' }),
+        })),
+      },
+    ]);
+
+    const headers = [...container.querySelectorAll('.execution-trace-header')];
+    expect(headers).toHaveLength(1);
+    expect(headers[0]?.textContent ?? '').toContain('执行了 4 次代码');
+    expect(headers[0]?.textContent ?? '').toContain('读取了 1 次后台终端输出');
+    expect(headers[0]?.textContent ?? '').toContain('1 失败');
+    // 失败不再算强制可见：可交互、默认收起（点开能看到失败卡片）。
+    expect(headers[0]?.getAttribute('aria-disabled')).toBeNull();
+    expect(headers[0]?.getAttribute('aria-expanded')).toBe('false');
+
+    fireEvent.click(headers[0]!);
+    expect(container.querySelector('.execution-trace-header')?.getAttribute('aria-expanded')).toBe(
+      'true',
+    );
+  });
+
+  it('流式轮次并入合并段：改用流式闭包渲染，不再单独多一行', () => {
+    useDisplayPreferencesStore.setState({ executionTraceMode: 'minimal' });
+
+    const calls: string[] = [];
+    const messages = [
+      createProcessRound('round-0'),
+      createProcessRound('round-1'),
+      { ...createProcessRound('round-stream'), status: 'streaming' as const },
+    ];
+
+    const { container } = renderMinimalGroups([
+      {
+        kind: 'messages',
+        key: 'round-0',
+        role: 'assistant',
+        entries: messages.map((message, index) => ({
+          message,
+          renderContent: (currentMessage: ChatMessage) => {
+            calls.push(index === 2 ? 'streaming' : `completed-${index}`);
+            return index === 2
+              ? renderStreamingChatMessageContentWithOptions(currentMessage, {
+                  presentationMode: 'chat',
+                })
+              : renderChatMessageContentWithOptions(currentMessage, { presentationMode: 'chat' });
+          },
+        })),
+      },
+    ]);
+
+    const headers = container.querySelectorAll('.execution-trace-header');
+    expect(headers).toHaveLength(1);
+    expect(headers[0]?.textContent ?? '').toContain('执行了 3 次代码');
+    // 合并段用的是流式那条的闭包（streaming: true），而不是段首已定稿那条的。
+    expect(calls).toContain('streaming');
+    expect(calls).not.toContain('completed-0');
+  });
+
+  it('虚拟分块切出的「纯尾条块」估高为 0（不再套 DEFAULT_GROUP_HEIGHT 留出空白带）', () => {
+    useDisplayPreferencesStore.setState({ executionTraceMode: 'minimal' });
+
+    const messages = Array.from({ length: 12 }, (_, index) => createProcessRound(`round-${index}`));
+    const entries = messages.map((message) => ({
+      message,
+      renderContent: () => null,
+    }));
+    const group: ChatRenderGroup = {
+      kind: 'messages',
+      key: 'round-0',
+      role: 'assistant',
+      entries,
+    };
+    // 虚拟分块（VIRTUAL_BLOCK_ENTRY_LIMIT = 8）：第二块 entries 8..11 全是合并段的尾条。
+    const tailBlock: ChatRenderGroup = { ...group, entries: entries.slice(8) };
+    const headBlock: ChatRenderGroup = { ...group, entries: entries.slice(0, 8) };
+
+    expect(estimateGroupHeight(tailBlock, true, true, { fullGroup: group, entryOffset: 8 })).toBe(
+      0,
+    );
+    expect(
+      estimateGroupHeight(headBlock, true, true, { fullGroup: group, entryOffset: 0 }),
+    ).toBeGreaterThan(0);
+  });
+});
+
+describe('resolveVirtualBlockGaps', () => {
+  function block(key: string, groupIndex: number, entryOffset = 0, isLast = true) {
+    return {
+      key,
+      group: { kind: 'messages', key, role: 'assistant', entries: [] } as ChatRenderGroup,
+      groupIndex,
+      entryOffset,
+      isLast,
+    };
+  }
+
+  it('常规：同组块补块内间距、跨组块补组间间距、末块为 0', () => {
+    const blocks = [block('a:0', 0, 0, false), block('a:8', 0, 8, true), block('b:0', 1, 0, true)];
+    expect(resolveVirtualBlockGaps(blocks, [false, false, false])).toEqual([2, 8, 0]);
+  });
+
+  it('纯锚点尾块不吃 gap，前一个可见块直接按下一个可见块补组间间距', () => {
+    // 12 轮合并：块 0 可见（段头），块 1 全是尾条锚点，块 2 是下一组。
+    const blocks = [block('a:0', 0, 0, false), block('a:8', 0, 8, true), block('b:0', 1, 0, true)];
+    expect(resolveVirtualBlockGaps(blocks, [false, true, false])).toEqual([8, 0, 0]);
+  });
+
+  it('纯锚点块之后还有同组可见块时仍补块内间距', () => {
+    const blocks = [
+      block('a:0', 0, 0, false),
+      block('a:8', 0, 8, false),
+      block('a:16', 0, 16, true),
+    ];
+    expect(resolveVirtualBlockGaps(blocks, [false, true, false])).toEqual([2, 0, 0]);
   });
 });

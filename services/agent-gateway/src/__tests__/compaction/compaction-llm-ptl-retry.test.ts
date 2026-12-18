@@ -165,6 +165,24 @@ describe('compaction PTL retry preserves the complete conversation range', () =>
     expect(JSON.stringify(retry?.messages)).not.toContain('tool-result');
   });
 
+  it('shrinks an oversized transcript after repeated context rejection without dropping either end', async () => {
+    mocks.runUpstreamStream
+      .mockReturnValueOnce(fail('prompt is too long'))
+      .mockReturnValueOnce(fail('maximum context length'))
+      .mockImplementationOnce(summarize);
+    const content = `FIRST_REQUIREMENT ${'a'.repeat(90_000)} LAST_REQUIREMENT`;
+    await callCompactionLlm({
+      conversationMessages: [{ role: 'user', content }],
+      route,
+      previousSummary: 'ANCHOR',
+    });
+    const retry = JSON.stringify(mocks.runUpstreamStream.mock.calls[2]?.[0].messages);
+    expect(retry).toContain('FIRST_REQUIREMENT');
+    expect(retry).toContain('LAST_REQUIREMENT');
+    expect(retry).toContain('ANCHOR');
+    expect(retry.length).toBeLessThan(content.length / 2);
+  });
+
   it.each(['too many tokens', 'network failure'])(
     'propagates the second failure (%s) without a third call',
     async (message) => {

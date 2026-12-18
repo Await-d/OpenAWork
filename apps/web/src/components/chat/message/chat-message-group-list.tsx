@@ -25,6 +25,12 @@ import {
   detectCrossMessageToolGroups,
   type CrossMessageToolGroup,
 } from '../../conversation-runtime/messages/group-cross-message-tools.js';
+import { isBlankAssistantContentInMinimalMode } from './blank-assistant-content.js';
+import {
+  detectMinimalProcessRuns,
+  EMPTY_MINIMAL_PROCESS_PLAN,
+  type MinimalProcessPlan,
+} from './minimal-process-merge.js';
 import { setElementScrollTop } from '../../../utils/dom/scroll.js';
 import { decideTimeDivider } from './time-divider.js';
 import {
@@ -226,6 +232,12 @@ export function ChatMessageGroupList({
   const dividerLabels = useMemo(() => computeDividerLabels(groups), [groups]);
 
   /**
+   * 「简洁」档标记：整条空白的助手消息（纯工具 / 纯思考轮）不渲染行壳，
+   * 只留零高度锚点。非虚拟化分支与虚拟化分支共用同一个判定来源。
+   */
+  const hideBlankEntries = useDisplayPreferencesStore((s) => s.executionTraceMode) === 'minimal';
+
+  /**
    * 「仅最新一条消息展示统计信息」的判定基准：倒序找最后一个 assistant 组里
    * 最后一条**真正的回复**（同一组内可能有多条消息，只有末尾那条是最新）。
    *
@@ -261,6 +273,7 @@ export function ChatMessageGroupList({
             currentUserDisplayName={currentUserDisplayName}
             currentUserEmail={currentUserEmail}
             group={group}
+            hideBlankEntries={hideBlankEntries}
             latestAssistantMessageId={latestAssistantMessageId}
             providerCatalog={providerCatalog}
             timeDividerLabel={dividerLabels[groupIndex] ?? null}
@@ -367,6 +380,12 @@ function VirtualizedChatGroupViewport({
    */
   const executionTraceMode = useDisplayPreferencesStore((s) => s.executionTraceMode);
   const collapseProcess = executionTraceMode !== 'never-collapse';
+  /**
+   * 「简洁」档标记：整条空白的助手消息（纯工具 / 纯思考轮）不渲染行壳。
+   * 传入渲染层（ChatGroupBlock）与估高层（estimateGroupHeight）必须是同一个值，
+   * 否则虚拟列表会按「行壳还在」估高，留出一段没有内容的空白。
+   */
+  const hideBlankEntries = executionTraceMode === 'minimal';
   const [measuredVersion, setMeasuredVersion] = useState(0);
   // 测量容器仅在 ref 提交回调、ResizeObserver 或 effect 中写入；渲染期只读。
   // 新布局和 ref 回调表在 useMemo 内局部分配，不改写已发布的 state 缓存。
@@ -393,27 +412,45 @@ function VirtualizedChatGroupViewport({
   const { layout, blockExtras } = useMemo(() => {
     const nextLayout = new ChatVirtualLayout();
     const extras = new Map<string, number>();
+    // 纯锚点块（合并段尾条 / 空白消息）渲染高度为 0：它自己不吃块间 gap（否则每个
+    // 尾条块都会白占 2px），组间 gap 由它前面最后一个可见块补上（见 resolveVirtualBlockGaps）。
+    const anchorOnlyBlocks = blocks.map(
+      (block) => hideBlankEntries && isAnchorOnlyBlock(block, groups),
+    );
+    const blockGaps = resolveVirtualBlockGaps(blocks, anchorOnlyBlocks);
     nextLayout.reconcile(
       blocks.map((block) => block.key),
       (index) => {
-        const { group, key, entryOffset, groupIndex, isLast } = blocks[index]!;
-        const gap = index === blocks.length - 1 ? 0 : isLast ? GROUP_GAP_PX : GROUP_INNER_GAP_PX;
+        const { group, key, entryOffset, groupIndex } = blocks[index]!;
+        const gap = blockGaps[index] ?? 0;
         extras.set(key, gap);
         return (
           resolveGroupHeight({
             estimateHeight:
-              estimateGroupHeight(group, collapseProcess) +
-              (entryOffset === 0 && dividerLabels[groupIndex] ? TIME_DIVIDER_HEIGHT_PX : 0),
+              estimateGroupHeight(group, collapseProcess, hideBlankEntries, {
+                fullGroup: groups[groupIndex] ?? group,
+                entryOffset,
+              }) + (entryOffset === 0 && dividerLabels[groupIndex] ? TIME_DIVIDER_HEIGHT_PX : 0),
             hasObservedNode: nodeCache.has(key),
             measuredHeight: groupHeightsCache.get(key),
             signatureMatches:
-              groupSignaturesCache.get(key) === getGroupLayoutSignature(group, collapseProcess),
+              groupSignaturesCache.get(key) ===
+              getGroupLayoutSignature(group, collapseProcess, hideBlankEntries),
           }) + gap
         );
       },
     );
     return { layout: nextLayout, blockExtras: extras };
-  }, [blocks, collapseProcess, dividerLabels, nodeCache, groupHeightsCache, groupSignaturesCache]);
+  }, [
+    blocks,
+    collapseProcess,
+    groups,
+    hideBlankEntries,
+    dividerLabels,
+    nodeCache,
+    groupHeightsCache,
+    groupSignaturesCache,
+  ]);
 
   useEffect(() => {
     const scrollRegion = scrollRegionRef.current;
@@ -488,7 +525,7 @@ function VirtualizedChatGroupViewport({
 
     for (const block of blocks) {
       const { group, key } = block;
-      const signature = getGroupLayoutSignature(group, collapseProcess);
+      const signature = getGroupLayoutSignature(group, collapseProcess, hideBlankEntries);
       const metrics = readGroupContentMetrics(group);
       const previousSignature = groupSignaturesCache.get(key);
 
@@ -510,8 +547,11 @@ function VirtualizedChatGroupViewport({
             block.entryOffset === 0 && dividerLabels[block.groupIndex] ? TIME_DIVIDER_HEIGHT_PX : 0;
           layout.update(
             key,
-            (measured || estimateGroupHeight(group, collapseProcess) + divider) +
-              (blockExtras.get(key) ?? 0),
+            (measured ||
+              estimateGroupHeight(group, collapseProcess, hideBlankEntries, {
+                fullGroup: groups[block.groupIndex] ?? group,
+                entryOffset: block.entryOffset,
+              }) + divider) + (blockExtras.get(key) ?? 0),
           );
         }
         changed = true;
@@ -535,7 +575,7 @@ function VirtualizedChatGroupViewport({
     if (changed) {
       setMeasuredVersion((value) => value + 1);
     }
-  }, [blocks, layout, blockExtras, collapseProcess]);
+  }, [blocks, layout, blockExtras, collapseProcess, groups, hideBlankEntries]);
 
   /**
    * 宽度变化后失效离屏块的高度缓存。
@@ -560,7 +600,12 @@ function VirtualizedChatGroupViewport({
       const divider = entryOffset === 0 && dividerLabels[groupIndex] ? TIME_DIVIDER_HEIGHT_PX : 0;
       layout.update(
         key,
-        estimateGroupHeight(group, collapseProcess) + divider + (blockExtras.get(key) ?? 0),
+        estimateGroupHeight(group, collapseProcess, hideBlankEntries, {
+          fullGroup: groups[groupIndex] ?? group,
+          entryOffset,
+        }) +
+          divider +
+          (blockExtras.get(key) ?? 0),
       );
     }
 
@@ -571,6 +616,8 @@ function VirtualizedChatGroupViewport({
     layout,
     blockExtras,
     collapseProcess,
+    groups,
+    hideBlankEntries,
     dividerLabels,
     groupHeightsCache,
     nodeCache,
@@ -691,6 +738,14 @@ function VirtualizedChatGroupViewport({
                 currentUserDisplayName={currentUserDisplayName}
                 currentUserEmail={currentUserEmail}
                 group={group}
+                hideBlankEntries={hideBlankEntries}
+                // 过程段必须跨虚拟块连续：计划按**整组**算（见 ChatGroupBlock 的
+                // `minimalProcessPlan` 注释），块内用 entryOffset 取绝对下标。
+                minimalProcessPlan={
+                  hideBlankEntries
+                    ? readMinimalProcessPlan(groups[groupIndex] ?? group)
+                    : EMPTY_MINIMAL_PROCESS_PLAN
+                }
                 latestAssistantMessageId={latestAssistantMessageId}
                 providerCatalog={providerCatalog}
                 entryOffset={entryOffset}
@@ -746,6 +801,24 @@ const EMPTY_CROSS_MESSAGE_PLAN: CrossMessageToolPlan = {
  * 且渲染层与 `estimateGroupHeight` 共用同一份结果，命中率接近 100%。
  */
 const crossMessageToolPlanCache = new WeakMap<ChatRenderGroup, CrossMessageToolPlan>();
+
+/**
+ * 「简洁」档的跨消息过程合并计划（按 group 引用缓存，与
+ * `crossMessageToolPlanCache` 同一策略：组对象发布后不可变，命中率接近 100%）。
+ *
+ * 只在「简洁」档消费：其余档位的过程段是**按消息**折叠的（`collapse-always` 等），
+ * 跨消息并段会改变它们既有的观感。
+ */
+const minimalProcessPlanCache = new WeakMap<ChatRenderGroup, MinimalProcessPlan>();
+
+function readMinimalProcessPlan(group: ChatRenderGroup): MinimalProcessPlan {
+  if (group.kind !== 'messages') return EMPTY_MINIMAL_PROCESS_PLAN;
+  const cached = minimalProcessPlanCache.get(group);
+  if (cached !== undefined) return cached;
+  const plan = detectMinimalProcessRuns(group.entries.map((entry) => entry.message));
+  minimalProcessPlanCache.set(group, plan);
+  return plan;
+}
 
 function readCrossMessageToolPlan(group: ChatRenderGroup): CrossMessageToolPlan {
   if (group.kind !== 'messages') return EMPTY_CROSS_MESSAGE_PLAN;
@@ -809,6 +882,107 @@ function MergedToolAnchor({
   );
 }
 
+/**
+ * 「简洁」档下整条空白消息的零高度锚点。
+ *
+ * 与 `MergedToolAnchor` 同一条契约：`data-message-id` 必须仍可被
+ * `querySelector('[data-message-id="..."]')` 命中（搜索浮层 / 右栏跳转 / 滚动锚点
+ * 三处依赖），但行壳（头像列、消息头、hover 复制按钮、padding）不占布局——
+ * 空白行正是「简洁档什么都看不见」缺陷的载体。
+ */
+function BlankContentAnchor({ messageId }: { messageId: string }) {
+  return (
+    <div
+      data-message-id={messageId}
+      data-blank-in-minimal="true"
+      aria-hidden="true"
+      style={{ height: 0, overflow: 'hidden' }}
+    />
+  );
+}
+
+/**
+ * 「简洁」档的整条空白判定（按消息引用缓存；消息对象发布后不可变，
+ * 与 `crossMessageToolPlanCache` 同一策略）。返回 `undefined` 表示
+ * 非「简洁」档、不参与判定（调用方照常渲染整行）。
+ */
+const blankInMinimalCache = new WeakMap<ChatRenderEntry['message'], boolean>();
+
+function isBlankInMinimalCached(message: ChatRenderEntry['message']): boolean {
+  const cached = blankInMinimalCache.get(message);
+  if (cached !== undefined) return cached;
+  const blank = isBlankAssistantContentInMinimalMode(message);
+  blankInMinimalCache.set(message, blank);
+  return blank;
+}
+
+/**
+ * 该虚拟块是否**整块都是零高度锚点**（合并段尾条 / 「简洁」档空白消息）。
+ *
+ * 虚拟分块按条数切（8 条一块），合并后一个长回合的尾条很容易被切成一整块。
+ * 这种块渲染高度是 0，但布局层若仍按「块」算 gap，每块都会白占 2px 的块内
+ * gap，且组间 gap 会被算在错误的块上。调用方据此让锚点块不占 gap、并让前一个
+ * 可见块直接按**下一个可见块**决定内/间间距（见 `layout` 的 gap 计算）。
+ *
+ * 判定必须与渲染层同源：尾条（`minimalPlan.headByTail`）与空白消息
+ * （`isBlankInMinimalCached`）都是零高度锚点，其余任何条目都是可见行。
+ */
+function isAnchorOnlyBlock(block: ChatVirtualBlock, groups: readonly ChatRenderGroup[]): boolean {
+  const { group, entryOffset, groupIndex } = block;
+  if (group.kind !== 'messages') return false;
+  const fullGroup = groups[groupIndex] ?? group;
+  const minimalPlan = readMinimalProcessPlan(fullGroup);
+  for (let entryIndex = 0; entryIndex < group.entries.length; entryIndex += 1) {
+    const absoluteIndex = entryOffset + entryIndex;
+    if (minimalPlan.headByTail.has(absoluteIndex)) continue;
+    if (minimalPlan.runs.has(absoluteIndex)) return false;
+    const entry = group.entries[entryIndex];
+    if (!entry) continue;
+    if (isBlankInMinimalCached(entry.message)) continue;
+    return false;
+  }
+  return true;
+}
+
+/**
+ * 每个虚拟块**后面**要补的间距（px）。
+ *
+ * 常规情形与老规则等价：块内还有同组的下一块 → `GROUP_INNER_GAP_PX`；到了组尾
+ * → `GROUP_GAP_PX`；整张表最后一块 → 0。
+ *
+ * 纯锚点块（`anchorOnlyBlocks[i]`）自身高度为 0：它**不占 gap**，而它前面那个可见块
+ * 要跳过它们，直接看**下一个可见块**来决定补组内还是组间间距 —— 否则「12 轮合并成
+ * 1 行」的组会被虚拟分块切成 [可见块][纯尾条块]，中间白多出 2px 的块内 gap
+ * （现场：「合并后中间空一截」的残余部分）。
+ */
+export function resolveVirtualBlockGaps(
+  blocks: readonly ChatVirtualBlock[],
+  anchorOnlyBlocks: readonly boolean[],
+): number[] {
+  const gaps: number[] = [];
+  for (let index = 0; index < blocks.length; index += 1) {
+    const block = blocks[index];
+    if (!block) {
+      gaps.push(0);
+      continue;
+    }
+    if (index >= blocks.length - 1 || anchorOnlyBlocks[index] === true) {
+      gaps.push(0);
+      continue;
+    }
+    // 跳过尾部的纯锚点块，找下一个**可见**块决定这是组内间距还是组间间距。
+    let nextIndex = index + 1;
+    while (nextIndex < blocks.length && anchorOnlyBlocks[nextIndex] === true) nextIndex += 1;
+    const nextBlock = blocks[nextIndex];
+    if (!nextBlock) {
+      gaps.push(0);
+      continue;
+    }
+    gaps.push(nextBlock.groupIndex === block.groupIndex ? GROUP_INNER_GAP_PX : GROUP_GAP_PX);
+  }
+  return gaps;
+}
+
 const ChatGroupBlock = React.memo(function ChatGroupBlock({
   activeModelId,
   activeModelLabel,
@@ -816,6 +990,8 @@ const ChatGroupBlock = React.memo(function ChatGroupBlock({
   currentUserDisplayName,
   currentUserEmail,
   group,
+  hideBlankEntries = false,
+  minimalProcessPlan,
   latestAssistantMessageId,
   onOpenSubagentChild,
   providerCatalog,
@@ -829,6 +1005,20 @@ const ChatGroupBlock = React.memo(function ChatGroupBlock({
   currentUserDisplayName?: string;
   currentUserEmail: string;
   group: ChatRenderGroup;
+  /**
+   * 「简洁」档标记：整条空白的助手消息（纯工具 / 纯思考轮）不渲染行壳，
+   * 只留零高度锚点。非「简洁」档恒为 false（其余档位过程段始终可见）。
+   */
+  hideBlankEntries?: boolean;
+  /**
+   * 「简洁」档的跨消息过程段合并计划。
+   *
+   * 虚拟分块（每块最多 `VIRTUAL_BLOCK_ENTRY_LIMIT` 条）会把一个组切成多个
+   * `ChatGroupBlock`，而过程段必须**跨块**连续——不传时本组件只能看到自己这一块
+   * 的 entries，12 轮的长回合会被切在块边界上（8 轮 + 4 轮两行）。列表层按整组
+   * 算好计划传进来，块内用 `entryOffset + entryIndex` 取绝对下标。
+   */
+  minimalProcessPlan?: MinimalProcessPlan;
   /** 当前会话最新一条 assistant 消息的 id；未传时所有消息都视为最新。 */
   latestAssistantMessageId?: string | null;
   /** 点击子代理通知时打开对应子会话；未传入时通知行不可点击。 */
@@ -891,7 +1081,35 @@ const ChatGroupBlock = React.memo(function ChatGroupBlock({
 
   // 连续纯工具轮折叠计划（按 group 引用缓存，见 readCrossMessageToolPlan）。
   // 放在三个 kind 分支之后：非消息组不需要这份计算。
-  const crossMessageToolPlan = readCrossMessageToolPlan(group);
+  //
+  // 「简洁」档改走**跨消息过程段合并**（`minimalProcessPlan`，见
+  // `minimal-process-merge.ts`）：它把连续纯过程轮并成一个可展开的段，比
+  // 「合成一颗 pill」多一层展开能力，且能合并混合桶的工具与思考。两套计划互斥——
+  // 同一批消息不能既是合并 pill 又是合并段。
+  const crossMessageToolPlan = hideBlankEntries
+    ? EMPTY_CROSS_MESSAGE_PLAN
+    : readCrossMessageToolPlan(group);
+  const resolvedMinimalProcessPlan = hideBlankEntries
+    ? (minimalProcessPlan ?? readMinimalProcessPlan(group))
+    : EMPTY_MINIMAL_PROCESS_PLAN;
+
+  // 「简洁」档下的整条空白消息集合：内容层对这些消息返回 null，行壳也一并省掉
+  // （见下方 BlankContentAnchor），组头与组级动作转移到第一个可见条目。
+  // mergedGroup.has 的条目渲染的是合并 pill（可见），不参与判定。
+  const blankEntryIndexes = hideBlankEntries
+    ? new Set(
+        group.entries
+          .map((entry, index) => ({
+            index,
+            blank: !crossMessageToolPlan.groups.has(index) && isBlankInMinimalCached(entry.message),
+          }))
+          .filter((item) => item.blank)
+          .map((item) => item.index),
+      )
+    : null;
+  const firstVisibleEntryIndex = blankEntryIndexes
+    ? group.entries.findIndex((_, index) => !blankEntryIndexes.has(index))
+    : 0;
 
   return (
     <div
@@ -907,6 +1125,33 @@ const ChatGroupBlock = React.memo(function ChatGroupBlock({
           ? providerCatalog?.get(resolvedProviderId)
           : undefined;
 
+        // 「简洁」档的跨消息过程段：段首那条渲染合并后的过程段（`mergedMessage`
+        // 是渲染用派生对象），段内其余换成零高度锚点。计划下标按**整组**算，
+        // 块内要加上 `entryOffset`（虚拟分块会把长回合切成多块）。
+        const absoluteIndex = entryOffset + entryIndex;
+        const minimalRun = resolvedMinimalProcessPlan.runs.get(absoluteIndex);
+        const minimalHeadIndex = resolvedMinimalProcessPlan.headByTail.get(absoluteIndex);
+        if (minimalHeadIndex !== undefined) {
+          return (
+            <MergedToolAnchor
+              key={entry.message.id}
+              messageId={entry.message.id}
+              headMessageId={
+                resolvedMinimalProcessPlan.runs.get(minimalHeadIndex)?.mergedMessage.id ?? ''
+              }
+            />
+          );
+        }
+
+        // 合并段含流式消息时，段首行要接管它的「实时」身份：
+        // - 渲染闭包换成流式那条的（`streaming: true` → 思考「进行中」/ 未结束状态）；
+        // - actions（停止生成）、usageDetails（本轮统计）、isLatestMessage（meta 行）
+        //   都来自流式那条——它成了零高度锚点，自己的 MessageRow 不再渲染。
+        const streamingEntry =
+          minimalRun?.streamingIndex !== undefined
+            ? group.entries[minimalRun.streamingIndex - entryOffset]
+            : undefined;
+
         // 连续纯工具轮折叠：段首那条承载合并 pill，段内其余换成零高度锚点。
         // 判据与缓存见 `readCrossMessageToolPlan`（纯只读派生，不写回消息）。
         const mergedGroup = crossMessageToolPlan.groups.get(entryIndex);
@@ -921,10 +1166,23 @@ const ChatGroupBlock = React.memo(function ChatGroupBlock({
           );
         }
 
+        // 「简洁」档的整条空白消息：内容层已经返回 null，这里再把行壳
+        // （头像列 / 消息头 / hover 复制按钮 / padding）一并省掉——空白行
+        // 连成一片就是用户报告的「简洁档什么都看不见」。判据见
+        // `blank-assistant-content.ts`（与渲染层共用同一套原语，保守取向）。
+        // 注意：合并段首条渲染的是 pill（不是空白），必须排除在判定之外。
+        if (
+          hideBlankEntries &&
+          mergedGroup === undefined &&
+          isBlankInMinimalCached(entry.message)
+        ) {
+          return <BlankContentAnchor key={entry.message.id} messageId={entry.message.id} />;
+        }
+
         return (
           <MessageRow
             key={entry.message.id}
-            message={entry.message}
+            message={minimalRun ? minimalRun.mergedMessage : entry.message}
             providerId={resolvedProviderId}
             providerName={resolvedProvider?.name}
             providerType={resolvedProvider?.type}
@@ -932,22 +1190,28 @@ const ChatGroupBlock = React.memo(function ChatGroupBlock({
             email={currentUserEmail}
             currentUserDisplayName={currentUserDisplayName}
             actions={
-              entryOffset + entryIndex === 0 ? (group.actions ?? entry.actions) : entry.actions
+              streamingEntry
+                ? (streamingEntry.actions ?? entry.actions)
+                : entryOffset + entryIndex === firstVisibleEntryIndex
+                  ? (group.actions ?? entry.actions)
+                  : entry.actions
             }
-            groupedWithPrevious={entryOffset + entryIndex > 0}
+            groupedWithPrevious={
+              entryOffset + entryIndex > 0 && entryOffset + entryIndex !== firstVisibleEntryIndex
+            }
             identityOverride={entry.identityOverride}
             presentationMode={entry.presentationMode ?? 'chat'}
             renderContent={
               mergedGroup
                 ? () => <MergedCrossMessageToolPill group={mergedGroup} />
-                : entry.renderContent
+                : (streamingEntry?.renderContent ?? entry.renderContent)
             }
             sharedUiThemeVars={sharedUiThemeVars}
-            usageDetails={entry.usageDetails}
+            usageDetails={streamingEntry?.usageDetails ?? entry.usageDetails}
             isLatestMessage={
               latestAssistantMessageId === undefined
                 ? undefined
-                : entry.message.id === latestAssistantMessageId
+                : (streamingEntry?.message.id ?? entry.message.id) === latestAssistantMessageId
             }
           />
         );
@@ -1059,10 +1323,17 @@ function readGroupContentMetrics(group: ChatRenderGroup): GroupContentMetrics {
   return metrics;
 }
 
-function getGroupLayoutSignature(group: ChatRenderGroup, collapseProcess: boolean): string {
+function getGroupLayoutSignature(
+  group: ChatRenderGroup,
+  collapseProcess: boolean,
+  hideBlankEntries = false,
+): string {
   // 折叠档位进签名：同一批消息在「完全不折叠 / 任何折叠档」下高度差一个数量级，
   // 不把它算进去会让切换后旧实测 / 旧估算一路沿用。
-  const modeTag = collapseProcess ? ':p1' : ':p0';
+  // 「简洁」档同样要进签名：它与「回答完成后折叠」的 collapseProcess 同为 true，
+  // 但空白消息整条换成零高度锚点，实测高度差一截——不进签名会让切到「简洁」后
+  // 离屏块继续沿用旧实测，滚动过去就是一整段空白。
+  const modeTag = `${collapseProcess ? ':p1' : ':p0'}${hideBlankEntries ? ':b1' : ':b0'}`;
   const cached = groupLayoutSignatureCache.get(group);
   if (cached !== undefined && cached.startsWith(modeTag)) {
     return cached;
@@ -1159,7 +1430,17 @@ const MERGED_TOOL_PILL_HEIGHT = 24;
  */
 const PROCESS_COLLAPSED_ROW_HEIGHT = 24;
 
-function estimateGroupHeight(group: ChatRenderGroup, collapseProcess: boolean): number {
+export function estimateGroupHeight(
+  group: ChatRenderGroup,
+  collapseProcess: boolean,
+  hideBlankEntries = false,
+  options?: {
+    /** 「简洁」档跨消息过程段合并计划所对应的**整组**（虚拟分块时 group 只是其中一块）。 */
+    fullGroup?: ChatRenderGroup;
+    /** 本块在整组里的起始下标（虚拟分块）；非分块场景为 0。 */
+    entryOffset?: number;
+  },
+): number {
   if (group.kind === 'subagent-notice') {
     // 单行紧凑通知：行高 16px + 上下各 8px padding + 8px 兜底。
     return 16 + 8 + 8 + 8;
@@ -1170,27 +1451,49 @@ function estimateGroupHeight(group: ChatRenderGroup, collapseProcess: boolean): 
     return estimateDispatchCardHeight(group.itemCount);
   }
 
-  const plan = readCrossMessageToolPlan(group);
+  // 「简洁」档走跨消息过程段合并（与渲染层同源，见 readMinimalProcessPlan）：
+  // 非「简洁」档 crossMessageToolPlan 才生效（渲染层同样互斥）。
+  const plan = hideBlankEntries ? EMPTY_CROSS_MESSAGE_PLAN : readCrossMessageToolPlan(group);
+  const minimalPlan = hideBlankEntries
+    ? readMinimalProcessPlan(options?.fullGroup ?? group)
+    : EMPTY_MINIMAL_PROCESS_PLAN;
+  const entryOffset = options?.entryOffset ?? 0;
   let estimatedContentHeight = 0;
   let extraHeaderHeight = 0;
   let renderedEntryCount = 0;
 
   for (let entryIndex = 0; entryIndex < group.entries.length; entryIndex++) {
-    // 被折叠进合并 pill 的后续消息只渲染零高度锚点，不占布局也不带消息头。
+    // 被折叠进合并 pill / 合并过程段的后续消息只渲染零高度锚点，不占布局也不带消息头。
     if (plan.headByTail.has(entryIndex)) continue;
+    if (minimalPlan.headByTail.has(entryOffset + entryIndex)) continue;
 
     const entry = group.entries[entryIndex]!;
+
+    // 「简洁」档的整条空白消息渲染成零高度锚点（BlankContentAnchor），
+    // 既不占内容高也不带消息头。必须与渲染层同一个判定（isBlankInMinimalCached
+    // 按消息引用缓存），否则估高会为空白行预留 48–540px，虚拟列表首帧就是一整段空白。
+    if (hideBlankEntries && !plan.groups.has(entryIndex) && isBlankInMinimalCached(entry.message)) {
+      continue;
+    }
 
     if (renderedEntryCount > 0) {
       extraHeaderHeight += 28;
     }
     renderedEntryCount += 1;
 
-    // 合并段首条渲染的是单行 pill，而不是它自己那 2 个工具卡。
-    estimatedContentHeight += plan.groups.has(entryIndex)
-      ? MERGED_TOOL_PILL_HEIGHT
-      : estimateMessageContentHeight(entry.message, collapseProcess);
+    // 合并段首条渲染的是单行 pill / 单行折叠头，而不是它自己那 2 个工具卡。
+    estimatedContentHeight += minimalPlan.runs.has(entryOffset + entryIndex)
+      ? PROCESS_COLLAPSED_ROW_HEIGHT
+      : plan.groups.has(entryIndex)
+        ? MERGED_TOOL_PILL_HEIGHT
+        : estimateMessageContentHeight(entry.message, collapseProcess);
   }
+
+  // 整块全是零高度锚点（虚拟分块切出来的「纯尾条块」，或整组都是空白消息）：
+  // 它渲染出来的高度就是 0，**不能套 DEFAULT_GROUP_HEIGHT** —— 否则块会先占
+  // 148px，而实测 0 又被 `nextHeight > 0` 守卫忽略（0 不进缓存），这 148px 会
+  // 永久留着。现场就是「合并后中间空一大截」。
+  if (renderedEntryCount === 0) return 0;
 
   return DEFAULT_GROUP_HEIGHT + estimatedContentHeight + extraHeaderHeight;
 }

@@ -24,6 +24,7 @@ import {
 } from '../../../components/chat/message/message-export.js';
 import { toast } from '../../../components/common/feedback/ToastNotification.js';
 import { ChatConversationView } from '../conversation/ChatConversationView.js';
+import { useSessionCheckpoint } from '../hooks/use-session-checkpoint.js';
 import type { ChatConversationViewModel } from '../conversation/use-chat-conversation-view-props.js';
 
 export interface ClassicChatRegionProps {
@@ -56,6 +57,7 @@ export function ClassicChatRegion({ model }: ClassicChatRegionProps): ReactEleme
     messages,
     editorMode,
   } = view;
+  const checkpoint = useSessionCheckpoint({ gatewayUrl, sessionId, token });
 
   return (
     <ChatConversationView
@@ -66,6 +68,7 @@ export function ClassicChatRegion({ model }: ClassicChatRegionProps): ReactEleme
           <ChatTopBar
             dialogueMode={dialogueMode}
             onChangeDialogueMode={chrome.onChangeDialogueMode}
+            checkpoint={checkpoint}
             runCodeDisabled={chrome.runCodeDisabled}
             onRunCodeDisabledChange={chrome.onRunCodeDisabledChange}
             onConfirmClarifySwitch={chrome.onConfirmClarifySwitch}

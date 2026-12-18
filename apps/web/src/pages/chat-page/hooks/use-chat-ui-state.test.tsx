@@ -17,7 +17,11 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, renderHook } from '@testing-library/react';
-import { resolveChatUiWorkspaceScope, useChatUiState } from './use-chat-ui-state.js';
+import {
+  resolveBrowserPreviewScopeKey,
+  resolveChatUiWorkspaceScope,
+  useChatUiState,
+} from './use-chat-ui-state.js';
 import { useUIStateStore } from '../../../stores/ui/uiState.js';
 
 const WS_A = '/workspace/alpha';
@@ -34,7 +38,7 @@ function resetUiStateStore() {
     rightTab: 'overview',
     editorMode: false,
     browserActive: false,
-    browserPreviewUrlByWorkspace: {},
+    browserPreviewUrlBySession: {},
     editorPaneTabByWorkspace: {},
     quickTerminalOpenByWorkspace: {},
     leftSidebarOpen: true,
@@ -169,10 +173,16 @@ describe('useChatUiState — 右侧面板写入', () => {
 });
 
 describe('useChatUiState — workspace-keyed 字段', () => {
-  it('setBrowserPreviewUrl 写入对应 workspace 桶并把 browserActive 置 true', () => {
+  it('setBrowserPreviewUrl 写入对应会话桶并把 browserActive 置 true（同工作区不同会话隔离）', () => {
+    const sessionAKey = resolveBrowserPreviewScopeKey('session-a');
+    const sessionBKey = resolveBrowserPreviewScopeKey('session-b');
     const { result, rerender } = renderHook(
-      ({ ws }: { ws: string | null }) => useChatUiState({ effectiveWorkingDirectory: ws }),
-      { initialProps: { ws: WS_A as string | null } },
+      ({ sessionKey }: { sessionKey: string }) =>
+        useChatUiState({
+          effectiveWorkingDirectory: WS_A,
+          browserPreviewScopeKey: sessionKey,
+        }),
+      { initialProps: { sessionKey: sessionAKey } },
     );
 
     act(() => {
@@ -181,22 +191,29 @@ describe('useChatUiState — workspace-keyed 字段', () => {
     expect(result.current.browserPreviewUrl).toBe('http://localhost:3000');
     expect(useUIStateStore.getState().browserActive).toBe(true);
 
-    // 切到另一个 workspace 后,新桶为空,不会读到 alpha 桶的值
-    rerender({ ws: WS_B });
+    // 同一个工作区切到另一个会话：新桶为空，不会读到 session-a 的地址。
+    rerender({ sessionKey: sessionBKey });
     expect(result.current.browserPreviewUrl).toBeNull();
 
-    // 在 beta 写入后,alpha 桶仍保留之前的值
+    // 在 session-b 写入后，session-a 桶仍保留之前的值。
     act(() => {
       result.current.setBrowserPreviewUrl('http://localhost:8080');
     });
     expect(result.current.browserPreviewUrl).toBe('http://localhost:8080');
+    expect(useUIStateStore.getState().browserPreviewUrlBySession).toEqual({
+      [sessionAKey]: 'http://localhost:3000',
+      [sessionBKey]: 'http://localhost:8080',
+    });
 
-    rerender({ ws: WS_A });
+    rerender({ sessionKey: sessionAKey });
     expect(result.current.browserPreviewUrl).toBe('http://localhost:3000');
   });
 
   it('setBrowserPreviewUrl(null) 不会自动重置 browserActive', () => {
-    const { result } = renderHook(() => useChatUiState({ effectiveWorkingDirectory: WS_A }));
+    const sessionKey = resolveBrowserPreviewScopeKey('session-a');
+    const { result } = renderHook(() =>
+      useChatUiState({ effectiveWorkingDirectory: WS_A, browserPreviewScopeKey: sessionKey }),
+    );
 
     act(() => {
       result.current.setBrowserPreviewUrl('http://localhost:3000');
@@ -249,51 +266,64 @@ describe('useChatUiState — workspace-keyed 字段', () => {
     expect(result.current.quickTerminalOpen).toBe(false);
   });
 
-  it('effectiveWorkingDirectory 为 null / 空串时归入 __default__ 桶', () => {
-    const { result, rerender } = renderHook(
-      ({ ws }: { ws: string | null }) => useChatUiState({ effectiveWorkingDirectory: ws }),
-      { initialProps: { ws: null as string | null } },
+  it('无会话作用域时归入 __default__ 桶', () => {
+    const { result } = renderHook(() =>
+      useChatUiState({ effectiveWorkingDirectory: null, browserPreviewScopeKey: null }),
     );
 
     act(() => {
       result.current.setBrowserPreviewUrl('http://nullbucket.test');
     });
-    expect(useUIStateStore.getState().browserPreviewUrlByWorkspace.__default__).toBe(
+    expect(useUIStateStore.getState().browserPreviewUrlBySession.__default__).toBe(
       'http://nullbucket.test',
     );
-
-    rerender({ ws: '' });
-    // 空串也走同一桶
     expect(result.current.browserPreviewUrl).toBe('http://nullbucket.test');
   });
 
   it('无工作目录的已打开会话不会读取或写入 __default__ 浏览器桶', () => {
     const sessionAScope = resolveChatUiWorkspaceScope(null, 'session-a');
     const sessionBScope = resolveChatUiWorkspaceScope(null, 'session-b');
+    const sessionAKey = resolveBrowserPreviewScopeKey('session-a');
+    const sessionBKey = resolveBrowserPreviewScopeKey('session-b');
 
     expect(sessionAScope).toBe('__session__:session-a');
     expect(sessionBScope).toBe('__session__:session-b');
+    expect(sessionAKey).toBe('__session__:session-a');
+    expect(sessionBKey).toBe('__session__:session-b');
+    expect(resolveBrowserPreviewScopeKey(null)).toBe('__default__');
     expect(resolveChatUiWorkspaceScope(null, null)).toBeNull();
     expect(resolveChatUiWorkspaceScope(WS_A, 'session-a')).toBe(WS_A);
 
     const { result, rerender } = renderHook(
-      ({ uiWorkspaceScope }: { uiWorkspaceScope: string | null }) =>
+      ({
+        browserPreviewScopeKey,
+        uiWorkspaceScope,
+      }: {
+        browserPreviewScopeKey: string | null;
+        uiWorkspaceScope: string | null;
+      }) =>
         useChatUiState({
           effectiveWorkingDirectory: null,
           uiWorkspaceScope,
+          browserPreviewScopeKey,
         }),
-      { initialProps: { uiWorkspaceScope: sessionAScope } },
+      {
+        initialProps: {
+          browserPreviewScopeKey: sessionAKey as string | null,
+          uiWorkspaceScope: sessionAScope as string | null,
+        },
+      },
     );
 
     act(() => {
       result.current.setBrowserPreviewUrl('http://session-a.test');
       result.current.setEditorPaneTab('browser');
     });
-    expect(useUIStateStore.getState().browserPreviewUrlByWorkspace.__default__).toBeUndefined();
+    expect(useUIStateStore.getState().browserPreviewUrlBySession.__default__).toBeUndefined();
     expect(result.current.browserPreviewUrl).toBe('http://session-a.test');
     expect(result.current.editorPaneTab).toBe('browser');
 
-    rerender({ uiWorkspaceScope: sessionBScope });
+    rerender({ browserPreviewScopeKey: sessionBKey, uiWorkspaceScope: sessionBScope });
     expect(result.current.browserPreviewUrl).toBeNull();
     expect(result.current.editorPaneTab).toBe('code');
   });

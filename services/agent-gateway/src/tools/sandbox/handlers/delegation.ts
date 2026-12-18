@@ -311,8 +311,9 @@ export async function handleTaskTool(ctx: SandboxHandlerContext): Promise<ToolCa
       assignedAgent: resolvedAgent.agentId,
       childSessionId: plan.childSessionId,
       childClientRequestId: plan.childRequestData.clientRequestId,
+      childTaskId: plan.childTaskId,
       parentSessionId: sessionId,
-      sourceToolCallId: parentToolReference?.toolCallId,
+      parentToolReference,
       taskTitle: effectiveTaskDescription,
     });
     setTimeout(() => {

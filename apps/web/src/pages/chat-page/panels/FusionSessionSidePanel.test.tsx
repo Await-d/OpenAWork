@@ -26,6 +26,7 @@ const getFileChangesMock = vi.fn();
 const reviewFileChangeMock = vi.fn();
 const artifactsListForSessionMock = vi.fn();
 const artifactsGetMock = vi.fn();
+const reviewCommentsListMock = vi.fn(async () => []);
 const toastMock = vi.hoisted(() => vi.fn());
 
 vi.mock('@openAwork/web-client', async (importOriginal) => {
@@ -39,6 +40,13 @@ vi.mock('@openAwork/web-client', async (importOriginal) => {
     createArtifactsClient: () => ({
       get: artifactsGetMock,
       listForSession: artifactsListForSessionMock,
+    }),
+    createReviewCommentsClient: () => ({
+      list: reviewCommentsListMock,
+      create: vi.fn(),
+      update: vi.fn(),
+      remove: vi.fn(),
+      markSent: vi.fn(),
     }),
   };
 });
@@ -93,7 +101,7 @@ function resetUiState(): void {
   useUIStateStore.setState({
     // 桌面 Fusion 下宿主面由 ChatPage 按「谁可见」派生：未提升时归停靠面板。
     browserPreviewSurface: 'dock',
-    browserPreviewUrlByWorkspace: {},
+    browserPreviewUrlBySession: {},
     reviewPanelOpened: true,
     reviewPanelWidth: 400,
     fusionDockSplitPos: 35,
@@ -103,9 +111,10 @@ function resetUiState(): void {
 
 const WORKSPACE_PATH = '/home/await/project/OpenAWork';
 const PREVIEW_URL = 'http://localhost:3000';
+const SESSION_KEY = '__session__:session-1';
 
 function setPreviewUrl(url: string): void {
-  useUIStateStore.setState({ browserPreviewUrlByWorkspace: { [WORKSPACE_PATH]: url } });
+  useUIStateStore.setState({ browserPreviewUrlBySession: { [SESSION_KEY]: url } });
 }
 
 function readFileEditor() {
@@ -599,7 +608,7 @@ describe('FusionSessionSidePanel', () => {
     fireEvent.change(screen.getByLabelText('预览地址'), { target: { value: 'localhost:4173' } });
     fireEvent.click(screen.getByRole('button', { name: '前往' }));
 
-    expect(useUIStateStore.getState().browserPreviewUrlByWorkspace[WORKSPACE_PATH]).toBe(
+    expect(useUIStateStore.getState().browserPreviewUrlBySession[SESSION_KEY]).toBe(
       'http://localhost:4173',
     );
     expect(screen.getAllByTestId('built-in-browser-mock')).toHaveLength(1);
@@ -625,7 +634,7 @@ describe('FusionSessionSidePanel', () => {
 
     fireEvent.click(screen.getByRole('button', { name: '关闭预览' }));
 
-    expect(useUIStateStore.getState().browserPreviewUrlByWorkspace[WORKSPACE_PATH]).toBeUndefined();
+    expect(useUIStateStore.getState().browserPreviewUrlBySession[SESSION_KEY]).toBeUndefined();
     expect(onTabChange).toHaveBeenCalledWith('review');
   });
 

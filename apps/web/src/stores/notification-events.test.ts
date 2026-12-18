@@ -280,3 +280,39 @@ describe('连接状态可观测', () => {
     expect(store.getNotificationEventsStatus()).toBe('closed');
   });
 });
+
+describe('会话检查点事件', () => {
+  it('写入 store 并转发全局事件', async () => {
+    const { store } = await loadStore();
+    const checkpoints = await import('./session-checkpoints.js');
+    const listEvents = await import('../utils/session/session-list-events.js');
+    const received: Array<{ checkpoint: unknown; sessionId: string }> = [];
+    const unsubscribe = listEvents.subscribeSessionCheckpoint((update) => {
+      received.push(update);
+    });
+
+    store.connectNotificationEvents('http://gateway.test', 'token-1');
+    capturedHandlers.current?.onSessionCheckpointChanged?.({
+      checkpoint: {
+        note: '实现完成',
+        phase: 'in-progress',
+        updatedAt: 1,
+        updatedBy: 'agent',
+      },
+      sessionId: 'sess-checkpoint',
+      timestamp: 1,
+      type: 'session.checkpoint.changed',
+    });
+
+    expect(
+      checkpoints.useSessionCheckpointsStore.getState().bySession['sess-checkpoint'],
+    ).toMatchObject({ note: '实现完成', phase: 'in-progress' });
+    expect(received).toEqual([
+      {
+        checkpoint: { note: '实现完成', phase: 'in-progress', updatedAt: 1, updatedBy: 'agent' },
+        sessionId: 'sess-checkpoint',
+      },
+    ]);
+    unsubscribe();
+  });
+});

@@ -159,6 +159,9 @@ export async function handleWriteTool(ctx: SandboxHandlerContext): Promise<ToolC
         content,
         kind: 'before_write',
       }),
+    ...(parsed.data.force_overwrite !== undefined
+      ? { forceOverwrite: parsed.data.force_overwrite }
+      : {}),
     sessionId,
   });
   await markCodegraphFilesStaleBestEffort({
@@ -258,7 +261,11 @@ export async function handleAstGrepReplaceTool(
     };
   }
 
-  const output = await executeAstGrepReplace(parsed.data, assertSessionWorkingDirectory(sessionId));
+  const output = await executeAstGrepReplace(
+    parsed.data,
+    assertSessionWorkingDirectory(sessionId),
+    sessionId,
+  );
   return {
     toolCallId: request.toolCallId,
     toolName: request.toolName,

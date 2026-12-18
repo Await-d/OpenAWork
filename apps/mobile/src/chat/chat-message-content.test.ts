@@ -343,7 +343,7 @@ describe('run_code 卡片数据', () => {
     );
   });
 
-  it('文本里不再重复一行「工具：run_code」，但其它工具仍保留', () => {
+  it('工具行不再拼进正文（折叠统计行负责展现），工具收进 toolCalls', () => {
     const messages = normalizeMobileChatMessages([
       {
         id: 'm1',
@@ -356,9 +356,73 @@ describe('run_code 卡片数据', () => {
     ]);
 
     const content = messages[0]?.content ?? '';
-    // 同一件事不能显示两遍（卡片 + 文本行）。
-    expect(content).not.toContain('工具：run_code');
-    expect(content).toContain('工具：bash');
+    // 工具名收进 toolCalls 由折叠行呈现，正文里不再重复一份（否则折叠形同虚设）。
+    expect(content).not.toContain('工具：');
+    expect(messages[0]?.toolCalls?.map((call) => call.toolName)).toEqual(['run_code', 'bash']);
+  });
+
+  it('正文为空、只剩普通工具的消息不能被丢弃', () => {
+    const messages = normalizeMobileChatMessages([
+      {
+        id: 'm1',
+        role: 'assistant',
+        content: JSON.stringify({
+          type: 'assistant_trace',
+          payload: {
+            text: '',
+            toolCalls: [{ toolCallId: 'c1', toolName: 'bash', input: { command: 'ls' } }],
+          },
+        }),
+      },
+    ]);
+
+    expect(messages).toHaveLength(1);
+    expect(messages[0]?.toolCalls).toEqual([{ toolName: 'bash' }]);
+  });
+
+  it('parts 路径从 tool_call 提取工具摘要（顺序保留），tool_result 不重复计数', () => {
+    const messages = normalizeMobileChatMessages([
+      {
+        id: 'm1',
+        role: 'assistant',
+        content: [
+          { type: 'text', text: '先看看' },
+          { type: 'tool_call', toolCallId: 'c1', toolName: 'bash', status: 'completed' },
+          { type: 'tool_result', toolCallId: 'c1', toolName: 'bash', isError: false },
+          {
+            type: 'tool_call',
+            toolCallId: 'c2',
+            toolName: 'edit',
+            status: 'failed',
+            isError: true,
+          },
+        ],
+      },
+    ]);
+
+    expect(messages).toHaveLength(1);
+    expect(messages[0]?.toolCalls).toEqual([
+      { toolName: 'bash', status: 'completed' },
+      { toolName: 'edit', status: 'failed', isError: true },
+    ]);
+  });
+
+  it('思考计数记录去重前的有效块数', () => {
+    const messages = normalizeMobileChatMessages([
+      {
+        id: 'm1',
+        role: 'assistant',
+        content: [
+          { type: 'reasoning', text: '同一段' },
+          { type: 'reasoning', text: '同一段' },
+          { type: 'reasoning', text: '另一段' },
+          { type: 'text', text: '完成' },
+        ],
+      },
+    ]);
+
+    expect(messages[0]?.reasoningBlocks).toEqual(['同一段', '另一段']);
+    expect(messages[0]?.thoughtCount).toBe(3);
   });
 
   it('只有 run_code、正文为空时，消息不能被丢弃', () => {

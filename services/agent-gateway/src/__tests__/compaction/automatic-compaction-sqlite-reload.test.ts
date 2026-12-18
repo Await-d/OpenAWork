@@ -19,7 +19,10 @@ vi.mock('../../session/session-compaction.js', () => ({
 import { appendSessionMessageV2, listSessionMessagesV2 } from '../../message/message-v2-adapter.js';
 import { filterCompacted, toModelMessages } from '../../message/message-to-model-messages.js';
 import { streamMessagesWithParts } from '../../message/message-store-v2.js';
-import { triggerOverflowCompaction } from '../../compaction/auto-compaction-trigger.js';
+import {
+  triggerOverflowCompaction,
+  triggerProactiveCompaction,
+} from '../../compaction/auto-compaction-trigger.js';
 import { parseContextLimitError } from '../../compaction/context-window-resolver.js';
 import * as db from '../../infra/db.js';
 
@@ -102,6 +105,47 @@ afterAll(() => {
 });
 
 describe('automatic compaction SQLite reload', () => {
+  it('压缩未提交时也重载新投递的子任务通知，重复通知不要求重载', async () => {
+    const { deliverTaskCompletion } = await import('../../task/task-job-delivery.js');
+    const scope = { sessionId: SESSION_ID, userId: USER_ID };
+    const modelInput = () =>
+      JSON.stringify(toModelMessages(filterCompacted(streamMessagesWithParts(scope))));
+    const text = 'child-completed-during-compaction';
+    const before = modelInput();
+    mocks.executeSessionCompaction.mockImplementation(async () => {
+      const delivery = await deliverTaskCompletion({
+        agent: 'explore',
+        childSessionId: 'child',
+        notificationId: 'task-job:reload-child',
+        parentSessionId: SESSION_ID,
+        state: 'done',
+        text,
+        resume: false,
+        userId: USER_ID,
+      });
+      expect(delivery.deferReason).toBe('compacting');
+      return { metadataJson: '{}', committed: false, retryable: true };
+    });
+    const attempt = () =>
+      triggerProactiveCompaction({
+        ...scope,
+        clientRequestId: 'reload-proactive',
+        compactionSettings: COMPACTION_SETTINGS,
+        metadataJson: '{}',
+        route: ROUTE,
+        round: 1,
+        runId: 'reload-run',
+        signal: new AbortController().signal,
+        lastRoundUsage: { inputTokens: 98_000 },
+      });
+    expect(before).not.toContain(text);
+    expect(await attempt()).toMatchObject({ triggered: false, historyChanged: true });
+    expect(modelInput()).toContain(text);
+    expect((await attempt()).historyChanged).not.toBe(true);
+    expect(mocks.executeSessionCompaction).toHaveBeenCalledTimes(2);
+    expect(modelInput().split(text)).toHaveLength(2);
+  });
+
   it('stub upstream overflow 后，reload 的模型输入只保留 reactive 投影尾部', async () => {
     expect(listSessionMessagesV2({ sessionId: SESSION_ID, userId: USER_ID })).toHaveLength(2);
     expect(
@@ -137,13 +181,15 @@ describe('automatic compaction SQLite reload', () => {
     expect(mocks.executeSessionCompaction).not.toHaveBeenCalled();
 
     const reloaded = listSessionMessagesV2({ sessionId: SESSION_ID, userId: USER_ID });
-    const persistedMessages = Array.from(
+    const persistedMessages = filterCompacted(
       streamMessagesWithParts({ sessionId: SESSION_ID, userId: USER_ID }),
     );
     expect(persistedMessages.map((message) => message.info.id)).toContain(
       'message-recent-assistant',
     );
-    const modelInput = toModelMessages(filterCompacted(persistedMessages));
+    const modelInput = toModelMessages(persistedMessages);
+    expect(modelInput.filter((message) => message.content === 'recent answer')).toHaveLength(1);
+    expect(modelInput.at(-1)).toMatchObject({ role: 'assistant', content: 'recent answer' });
     const serializedInput = JSON.stringify(modelInput);
 
     expect(

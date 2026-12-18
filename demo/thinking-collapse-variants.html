@@ -1,0 +1,749 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>折叠记录方案对比 · 参照 opencode</title>
+    <style>
+      :root,
+      [data-theme='dark'] {
+        --bg-base: #060818;
+        --bg-raised: #0a0c1f;
+        --bg-overlay: #11142a;
+        --bg-surface: #161938;
+        --fg-strong: #f3f4ff;
+        --fg-default: #c8ccea;
+        --fg-muted: #8e94b8;
+        --fg-faint: #666d92;
+        --accent: #8b9dff;
+        --success: #38e2c1;
+        --danger: #ff6f9c;
+        --border-subtle: hsl(215 20% 50% / 0.1);
+        --border-default: hsl(215 18% 50% / 0.16);
+        --border-emphasis: hsl(215 16% 55% / 0.26);
+        --rail: hsl(215 16% 55% / 0.32);
+        --page-bg: #05060f;
+      }
+      [data-theme='light'] {
+        --bg-base: #f4f6ff;
+        --bg-raised: #ffffff;
+        --bg-overlay: #eef0fc;
+        --bg-surface: #e9ecfb;
+        --fg-strong: #171a33;
+        --fg-default: #30345c;
+        --fg-muted: #6b7096;
+        --fg-faint: #8b90ae;
+        --accent: #5b6cff;
+        --success: #0f9a86;
+        --danger: #d43d6a;
+        --border-subtle: hsl(230 30% 40% / 0.14);
+        --border-default: hsl(230 30% 40% / 0.2);
+        --border-emphasis: hsl(230 30% 40% / 0.3);
+        --rail: hsl(230 30% 40% / 0.34);
+        --page-bg: #e9ecf7;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: var(--page-bg);
+        color: var(--fg-default);
+        font:
+          14px/1.6 'PingFang SC',
+          'Microsoft YaHei',
+          system-ui,
+          -apple-system,
+          sans-serif;
+      }
+      header {
+        position: sticky;
+        top: 0;
+        z-index: 10;
+        display: flex;
+        gap: 12px;
+        align-items: center;
+        justify-content: space-between;
+        padding: 14px 20px;
+        border-bottom: 1px solid var(--border-subtle);
+        background: color-mix(in srgb, var(--bg-base) 90%, transparent);
+        backdrop-filter: blur(12px);
+      }
+      header h1 {
+        font-size: 15px;
+        margin: 0 0 2px;
+        color: var(--fg-strong);
+        font-weight: 600;
+      }
+      header .hint {
+        font-size: 12px;
+        color: var(--fg-muted);
+      }
+      .toolbar {
+        display: flex;
+        gap: 8px;
+      }
+      .btn {
+        border: 1px solid var(--border-default);
+        background: var(--bg-overlay);
+        color: var(--fg-default);
+        border-radius: 999px;
+        padding: 6px 14px;
+        font-size: 12px;
+        cursor: pointer;
+      }
+      .btn:hover {
+        border-color: var(--border-emphasis);
+        color: var(--fg-strong);
+      }
+      .btn.on {
+        border-color: var(--accent);
+        color: var(--accent);
+      }
+      .layout {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(370px, 1fr));
+        gap: 16px;
+        padding: 20px;
+        max-width: 1600px;
+        margin: 0 auto;
+      }
+      .variant {
+        background: var(--bg-base);
+        border: 1px solid var(--border-default);
+        border-radius: 14px;
+        padding: 16px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        cursor: pointer;
+        position: relative;
+        transition:
+          border-color 0.15s,
+          box-shadow 0.15s;
+      }
+      .variant:hover {
+        border-color: var(--border-emphasis);
+      }
+      .variant.picked {
+        border-color: var(--accent);
+        box-shadow:
+          0 0 0 1px var(--accent),
+          0 10px 32px color-mix(in srgb, var(--accent) 16%, transparent);
+      }
+      .variant.picked::after {
+        content: '已选';
+        position: absolute;
+        top: 14px;
+        right: 14px;
+        font-size: 11px;
+        padding: 2px 10px;
+        border-radius: 999px;
+        background: var(--accent);
+        color: #05060f;
+        font-weight: 600;
+      }
+      .variant h2 {
+        margin: 0;
+        font-size: 13px;
+        color: var(--fg-strong);
+        font-weight: 600;
+      }
+      .badge-default {
+        margin-left: 6px;
+        font-size: 10.5px;
+        font-weight: 500;
+        padding: 1px 7px;
+        border-radius: 999px;
+        color: var(--accent);
+        border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+      }
+      .variant .sub {
+        margin: 0;
+        font-size: 12px;
+        color: var(--fg-muted);
+      }
+      .stage {
+        background: var(--bg-base);
+        border: 1px solid var(--border-subtle);
+        border-radius: 10px;
+        padding: 10px 12px 14px;
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+        min-height: 268px;
+      }
+      .maps {
+        margin: 0;
+        font-size: 11.5px;
+        color: var(--fg-faint);
+        line-height: 1.7;
+      }
+      .maps code {
+        color: var(--fg-muted);
+        font-size: 11px;
+      }
+
+      /* 正文 */
+      .text {
+        color: var(--fg-strong);
+        font-size: 13.5px;
+        padding: 2px 0;
+      }
+      .text.user {
+        color: var(--fg-default);
+        padding-bottom: 6px;
+      }
+      .text.final {
+        padding-top: 6px;
+      }
+
+      /* opencode 的行：28px 高、13px 字号、verb 弱 + detail 亮 + elapsed 弱 */
+      .row {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        width: 100%;
+        min-height: 28px;
+        padding: 0;
+        background: transparent;
+        border: 0;
+        cursor: pointer;
+        text-align: left;
+        font-size: 13px;
+        line-height: 1.35;
+        letter-spacing: -0.04px;
+      }
+      .row .arrow {
+        flex: 0 0 14px;
+        width: 14px;
+        font-size: 9px;
+        color: var(--fg-faint);
+        transition: transform 0.15s;
+      }
+      .block.open > .row .arrow {
+        transform: rotate(90deg);
+      }
+      .row .verb {
+        flex: 0 0 auto;
+        color: var(--fg-muted);
+      }
+      .row .detail {
+        flex: 0 1 auto;
+        min-width: 0;
+        color: var(--fg-strong);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .row .sep {
+        color: var(--fg-muted);
+      }
+      .row .elapsed {
+        margin-left: auto;
+        flex: 0 0 auto;
+        color: var(--fg-muted);
+        font-variant-numeric: tabular-nums;
+      }
+      .row .icon {
+        flex: 0 0 auto;
+        width: 14px;
+        font-size: 11px;
+        color: var(--fg-faint);
+        text-align: center;
+      }
+      .row:hover .verb,
+      .row:hover .elapsed {
+        color: var(--fg-default);
+      }
+
+      /* 展开体：挂 1px rail 线，内容缩进 14px（opencode nested-rail） */
+      .body {
+        display: none;
+        position: relative;
+        padding-left: 14px;
+      }
+      .block.open > .body {
+        display: block;
+      }
+      .body::before {
+        content: '';
+        position: absolute;
+        left: 2px;
+        top: 4px;
+        bottom: 4px;
+        width: 1px;
+        background: var(--rail);
+      }
+      .body .list {
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+        padding: 2px 0 6px;
+      }
+      .body .list > .row {
+        min-height: 26px;
+      }
+
+      /* 连续思考：段间 12px（opencode reasoning-part-run） */
+      .thoughts {
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+        padding: 6px 0 10px;
+      }
+      .thoughts p {
+        margin: 0;
+        color: var(--fg-muted);
+        font-size: 12.5px;
+        line-height: 1.75;
+      }
+      .thoughts .idx {
+        display: block;
+        font-size: 10.5px;
+        color: var(--fg-faint);
+        margin-bottom: 2px;
+      }
+      .note {
+        font-size: 11.5px;
+        color: var(--fg-faint);
+        padding: 3px 0 5px;
+      }
+      .card {
+        border: 1px solid var(--border-subtle);
+        background: var(--bg-raised);
+        border-radius: 8px;
+        padding: 8px 10px;
+        font-size: 12px;
+        color: var(--fg-muted);
+      }
+      .card .title {
+        color: var(--fg-default);
+        font-weight: 500;
+      }
+
+      .shimmer {
+        background: linear-gradient(
+          90deg,
+          var(--fg-muted) 0%,
+          var(--fg-strong) 45%,
+          var(--fg-muted) 90%
+        );
+        background-size: 220% 100%;
+        -webkit-background-clip: text;
+        background-clip: text;
+        color: transparent;
+        animation: shimmer 2.4s linear infinite;
+      }
+      @keyframes shimmer {
+        to {
+          background-position: -220% 0;
+        }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .shimmer {
+          animation: none;
+        }
+      }
+      footer {
+        padding: 4px 20px 40px;
+        max-width: 1600px;
+        margin: 0 auto;
+        color: var(--fg-muted);
+        font-size: 12px;
+      }
+      footer code {
+        color: var(--fg-default);
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div>
+        <h1>折叠记录方案对比 · 参照 opencode</h1>
+        <div class="hint">点击卡片选择方案；每行可单独展开。选择存 localStorage，刷新不丢</div>
+      </div>
+      <div class="toolbar">
+        <button class="btn" id="allBtn">全部展开</button>
+        <button class="btn" id="themeBtn">浅色</button>
+      </div>
+    </header>
+
+    <div class="layout">
+      <!-- A -->
+      <section class="variant" data-id="A">
+        <h2>A · 思考聚一行（opencode ThoughtRow）</h2>
+        <p class="sub">
+          连续的思考聚成一行「思考 · 总耗时」，展开后逐段显示、段间
+          12px；工具保持现有行样式，正文原样保留。
+        </p>
+        <div class="stage">
+          <div class="text user">帮我看下思考内容的合并渲染是怎么做的。</div>
+          <div class="text">我先定位渲染入口。</div>
+          <div class="block">
+            <button class="row" data-toggle>
+              <span class="arrow">▶</span><span class="verb">思考</span
+              ><span class="elapsed">3.9s</span>
+            </button>
+            <div class="body">
+              <div class="thoughts">
+                <p><span class="idx">思考 1</span>先确认渲染入口在哪，再决定要不要动它。</p>
+                <p>
+                  <span class="idx">思考 2</span
+                  >同时要看下合并函数的契约：是展示层的事，还是数据层已经写死。
+                </p>
+              </div>
+            </div>
+          </div>
+          <div class="block">
+            <button class="row" data-toggle>
+              <span class="arrow">▶</span><span class="icon">▤</span><span class="verb">读取</span>
+              <span class="detail">ChatPageSections.tsx</span><span class="elapsed">0.4s</span>
+            </button>
+            <div class="body">
+              <div class="list"><div class="note">read_file · 1510 行 · 展开看完整内容</div></div>
+            </div>
+          </div>
+          <div class="block">
+            <button class="row" data-toggle>
+              <span class="arrow">▶</span><span class="icon">⌕</span><span class="verb">检索</span>
+              <span class="detail">mergeReasoningDisplayBlocks</span
+              ><span class="elapsed">0.3s</span>
+            </button>
+            <div class="body">
+              <div class="list"><div class="note">grep · 命中 6 处</div></div>
+            </div>
+          </div>
+          <div class="block">
+            <button class="row" data-toggle>
+              <span class="arrow">▶</span><span class="verb">思考</span
+              ><span class="elapsed">3.1s</span>
+            </button>
+            <div class="body">
+              <div class="thoughts">
+                <p>
+                  <span class="idx">思考 3</span
+                  >确认了：所有思考块在展示层被拼成一个块，只保留首块的位置。
+                </p>
+                <p>
+                  <span class="idx">思考 4</span>还要确认 trace
+                  路径同源，否则「运行中正确、刷新后不一致」。
+                </p>
+              </div>
+            </div>
+          </div>
+          <div class="text">找到问题了。</div>
+          <div class="block">
+            <button class="row" data-toggle>
+              <span class="arrow">▶</span><span class="icon">▤</span><span class="verb">读取</span>
+              <span class="detail">reasoning-ui.ts</span><span class="elapsed">0.2s</span>
+            </button>
+            <div class="body">
+              <div class="list"><div class="note">read_file · 197 行</div></div>
+            </div>
+          </div>
+          <div class="text final">
+            结论：当前把多条思考合并成一条，工具卡各自展开，二者不在同一个折叠容器里。
+          </div>
+        </div>
+        <p class="maps">
+          落地：把
+          <code>mergeReasoningDisplayBlocks</code> 改成「每个连续思考段一行」；工具渲染路径不动。
+        </p>
+      </section>
+
+      <!-- B -->
+      <section class="variant" data-id="B">
+        <h2>B · 活动组（opencode ContextGroup）<span class="badge-default">opencode 默认</span></h2>
+        <p class="sub">
+          连续的过程（思考 +
+          工具）整体聚成一行，标签由事实汇总生成；展开后按原顺序列出每一项，其中连续思考再聚成一行「思考」。
+        </p>
+        <div class="stage">
+          <div class="text user">帮我看下思考内容的合并渲染是怎么做的。</div>
+          <div class="block">
+            <button class="row" data-toggle>
+              <span class="arrow">▶</span><span class="verb">浏览了</span>
+              <span class="detail">2 个文件 · 1 次检索</span>
+              <span class="sep">·</span><span class="detail">2 段思考</span>
+            </button>
+            <div class="body">
+              <div class="list">
+                <div class="block">
+                  <button class="row" data-toggle>
+                    <span class="arrow">▶</span><span class="verb">思考</span
+                    ><span class="elapsed">3.9s</span>
+                  </button>
+                  <div class="body">
+                    <div class="thoughts">
+                      <p><span class="idx">思考 1</span>先确认渲染入口在哪，再决定要不要动它。</p>
+                      <p><span class="idx">思考 2</span>同时要看下合并函数的契约。</p>
+                    </div>
+                  </div>
+                </div>
+                <div class="row">
+                  <span class="arrow"></span><span class="icon">▤</span
+                  ><span class="verb">读取</span><span class="detail">ChatPageSections.tsx</span
+                  ><span class="elapsed">0.4s</span>
+                </div>
+                <div class="row">
+                  <span class="arrow"></span><span class="icon">⌕</span
+                  ><span class="verb">检索</span
+                  ><span class="detail">mergeReasoningDisplayBlocks</span
+                  ><span class="elapsed">0.3s</span>
+                </div>
+                <div class="block">
+                  <button class="row" data-toggle>
+                    <span class="arrow">▶</span><span class="verb">思考</span
+                    ><span class="elapsed">3.1s</span>
+                  </button>
+                  <div class="body">
+                    <div class="thoughts">
+                      <p><span class="idx">思考 3</span>确认了：所有思考块在展示层被拼成一个块。</p>
+                      <p><span class="idx">思考 4</span>还要确认 trace 路径同源。</p>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="text">找到问题了。</div>
+          <div class="block">
+            <button class="row" data-toggle>
+              <span class="arrow">▶</span><span class="verb">读取了</span
+              ><span class="detail">1 个文件</span>
+            </button>
+            <div class="body">
+              <div class="list">
+                <div class="row">
+                  <span class="arrow"></span><span class="icon">▤</span
+                  ><span class="verb">读取</span><span class="detail">reasoning-ui.ts</span
+                  ><span class="elapsed">0.2s</span>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="text final">
+            结论：当前把多条思考合并成一条，工具卡各自展开，二者不在同一个折叠容器里。
+          </div>
+        </div>
+        <p class="maps">
+          落地：新增「活动组」聚合层（事实汇总 → 标签）+ 组内顺序列表。opencode
+          原版不把思考计入标签，这里按需补上「· N 段思考」。
+        </p>
+      </section>
+
+      <!-- C -->
+      <section class="variant" data-id="C">
+        <h2>C · 整轮一行（激进聚合）</h2>
+        <p class="sub">
+          整个回合的过程只留一行摘要（含总耗时），展开后是一条完整嵌套记录；正文只留最终回答。
+        </p>
+        <div class="stage">
+          <div class="text user">帮我看下思考内容的合并渲染是怎么做的。</div>
+          <div class="block">
+            <button class="row" data-toggle>
+              <span class="arrow">▶</span><span class="verb">思考</span>
+              <span class="detail">4 段</span><span class="sep">·</span>
+              <span class="detail">浏览 3 个文件 · 1 次检索</span>
+              <span class="elapsed">7.9s</span>
+            </button>
+            <div class="body">
+              <div class="list">
+                <div class="block">
+                  <button class="row" data-toggle>
+                    <span class="arrow">▶</span><span class="verb">思考</span
+                    ><span class="elapsed">3.9s</span>
+                  </button>
+                  <div class="body">
+                    <div class="thoughts">
+                      <p><span class="idx">思考 1</span>先确认渲染入口在哪，再决定要不要动它。</p>
+                      <p><span class="idx">思考 2</span>同时要看下合并函数的契约。</p>
+                    </div>
+                  </div>
+                </div>
+                <div class="row">
+                  <span class="arrow"></span><span class="icon">▤</span
+                  ><span class="verb">读取</span><span class="detail">ChatPageSections.tsx</span
+                  ><span class="elapsed">0.4s</span>
+                </div>
+                <div class="row">
+                  <span class="arrow"></span><span class="icon">⌕</span
+                  ><span class="verb">检索</span
+                  ><span class="detail">mergeReasoningDisplayBlocks</span
+                  ><span class="elapsed">0.3s</span>
+                </div>
+                <div class="block">
+                  <button class="row" data-toggle>
+                    <span class="arrow">▶</span><span class="verb">思考</span
+                    ><span class="elapsed">3.1s</span>
+                  </button>
+                  <div class="body">
+                    <div class="thoughts">
+                      <p><span class="idx">思考 3</span>确认了：所有思考块在展示层被拼成一个块。</p>
+                      <p><span class="idx">思考 4</span>还要确认 trace 路径同源。</p>
+                    </div>
+                  </div>
+                </div>
+                <div class="row">
+                  <span class="arrow"></span><span class="icon">▤</span
+                  ><span class="verb">读取</span><span class="detail">reasoning-ui.ts</span
+                  ><span class="elapsed">0.2s</span>
+                </div>
+                <div class="note">过渡语：找到问题了。</div>
+              </div>
+            </div>
+          </div>
+          <div class="text final">
+            结论：当前把多条思考合并成一条，工具卡各自展开，二者不在同一个折叠容器里。
+          </div>
+        </div>
+        <p class="maps">
+          落地：<code>mergeProcessSegmentsForCompactStats</code>
+          已做了「收敛到首个过程段」，这里是再收敛一次——连过渡语也并入。
+        </p>
+      </section>
+
+      <!-- D -->
+      <section class="variant" data-id="D">
+        <h2>D · 现状对照（当前实现）</h2>
+        <p class="sub">
+          多条思考在展示层被合并成一个块（只占首块位置，文本用空行拼接）；工具卡各自成行、各自展开。
+        </p>
+        <div class="stage">
+          <div class="text user">帮我看下思考内容的合并渲染是怎么做的。</div>
+          <div class="text">我先定位渲染入口。</div>
+          <div class="block">
+            <button class="row" data-toggle>
+              <span class="arrow">▶</span><span class="verb">思考内容</span
+              ><span class="elapsed">7.0s</span>
+            </button>
+            <div class="body">
+              <div class="thoughts">
+                <p>先确认渲染入口在哪，再决定要不要动它。</p>
+                <p>同时要看下合并函数的契约。</p>
+                <p>确认了：所有思考块在展示层被拼成一个块，只保留首块的位置。</p>
+                <p>还要确认 trace 路径同源，否则「运行中正确、刷新后不一致」。</p>
+              </div>
+            </div>
+          </div>
+          <div class="block">
+            <button class="row" data-toggle>
+              <span class="arrow">▶</span><span class="icon">▤</span><span class="verb">读取</span>
+              <span class="detail">ChatPageSections.tsx</span><span class="elapsed">0.4s</span>
+            </button>
+            <div class="body">
+              <div class="list"><div class="note">read_file · 1510 行</div></div>
+            </div>
+          </div>
+          <div class="block">
+            <button class="row" data-toggle>
+              <span class="arrow">▶</span><span class="icon">⌕</span><span class="verb">检索</span>
+              <span class="detail">mergeReasoningDisplayBlocks</span
+              ><span class="elapsed">0.3s</span>
+            </button>
+            <div class="body">
+              <div class="list"><div class="note">grep · 命中 6 处</div></div>
+            </div>
+          </div>
+          <div class="block">
+            <button class="row" data-toggle>
+              <span class="arrow">▶</span><span class="icon">▤</span><span class="verb">读取</span>
+              <span class="detail">reasoning-ui.ts</span><span class="elapsed">0.2s</span>
+            </button>
+            <div class="body">
+              <div class="list"><div class="note">read_file · 197 行</div></div>
+            </div>
+          </div>
+          <div class="text">找到问题了。</div>
+          <div class="text final">
+            结论：当前把多条思考合并成一条，工具卡各自展开，二者不在同一个折叠容器里。
+          </div>
+        </div>
+        <p class="maps">
+          问题：思考块之间夹着工具调用时，顺序信息在展示层丢失；思考与工具各折各的，一条消息可能出现两套折叠层级。
+        </p>
+      </section>
+    </div>
+
+    <footer>
+      参照实现：opencode v2.4.2 的
+      <code>packages/session-ui/src/timeline-next/tools/thought.tsx</code>（思考聚一行）、
+      <code>tools/context-group.tsx</code> + <code>tools/activity-label.ts</code>（活动组标签）、
+      <code>components/basic-tool.tsx</code>（折叠行骨架）、<code>timeline-next.css</code>（28px
+      行高 / rail 缩进 / shimmer）。 取色仍用本仓库
+      <code>apps/web/src/index.css</code> 的变量，便于直接对比。
+      <br />
+      opencode 默认档位 = <code>timelinePresets[2]</code>（compact）：思考 / 工具 / shell / edit /
+      notices 全部 grouped（进活动组）， 过渡语 commentary 与 subagent 单独成行；思考
+      <code>details: collapsed</code>（收起成一行）。 其余档位：everything（全部单独 + 展开）/
+      detailed / quiet（shell·thinking·tools 隐藏）/ text-only（只留正文）。
+    </footer>
+
+    <script>
+      var KEY = 'openawork.thinking-collapse.choice';
+      var root = document.documentElement;
+      var themeBtn = document.getElementById('themeBtn');
+      var allBtn = document.getElementById('allBtn');
+      var variants = Array.prototype.slice.call(document.querySelectorAll('.variant'));
+
+      function setTheme(t) {
+        root.setAttribute('data-theme', t);
+        themeBtn.textContent = t === 'dark' ? '浅色' : '深色';
+        try {
+          localStorage.setItem(KEY + '.theme', t);
+        } catch (e) {}
+      }
+      var savedTheme = 'dark';
+      try {
+        savedTheme = localStorage.getItem(KEY + '.theme') || 'dark';
+      } catch (e) {}
+      setTheme(savedTheme);
+      themeBtn.addEventListener('click', function () {
+        setTheme(root.getAttribute('data-theme') === 'dark' ? 'light' : 'dark');
+      });
+
+      function pick(id) {
+        variants.forEach(function (v) {
+          v.classList.toggle('picked', v.getAttribute('data-id') === id);
+        });
+        try {
+          localStorage.setItem(KEY, id);
+        } catch (e) {}
+        history.replaceState(null, '', '#' + id);
+      }
+      variants.forEach(function (v) {
+        v.addEventListener('click', function () {
+          pick(v.getAttribute('data-id'));
+        });
+      });
+      var saved = '';
+      try {
+        saved = localStorage.getItem(KEY) || location.hash.slice(1);
+      } catch (e) {
+        saved = location.hash.slice(1);
+      }
+      if (saved) pick(saved);
+
+      // 行级展开：点行本身展开，不冒泡到卡片选择
+      document.querySelectorAll('[data-toggle]').forEach(function (btn) {
+        btn.addEventListener('click', function (e) {
+          e.stopPropagation();
+          btn.closest('.block').classList.toggle('open');
+        });
+      });
+
+      // 全部展开 / 收起
+      var allOpen = false;
+      allBtn.addEventListener('click', function (e) {
+        e.stopPropagation();
+        allOpen = !allOpen;
+        document.querySelectorAll('.block').forEach(function (b) {
+          b.classList.toggle('open', allOpen);
+        });
+        allBtn.textContent = allOpen ? '全部收起' : '全部展开';
+        allBtn.classList.toggle('on', allOpen);
+      });
+    </script>
+  </body>
+</html>

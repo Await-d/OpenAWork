@@ -95,8 +95,10 @@ export function GroupedToolCallPill({
     [calls],
   );
   const visualState: 'completed' | 'failed' = errorCount > 0 ? 'failed' : 'completed';
+  // 聚合条只有「已完成 / 失败」两态，没有「此刻必须可见」的瞬时理由（聚合就是
+  // 为了把已完成的一批收成一行），所以瞬时槽固定 false；形态完全由偏好决定。
   const [expanded, toggleExpanded] = useToolCallExpandState({
-    shouldAutoExpand: shouldExpandByDefault,
+    shouldAutoExpand: false,
     shouldExpandByDefault,
   });
 

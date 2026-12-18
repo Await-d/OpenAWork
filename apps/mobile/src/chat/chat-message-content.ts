@@ -13,6 +13,29 @@ export interface MobileChatMessage {
   createdAtMs?: number;
   /** `run_code` 调用的结构化数据；渲染成卡片而不是一行工具名。 */
   runCodeCalls?: MobileRunCodeCall[];
+  /**
+   * 工具调用摘要（按模型发出顺序）；渲染折叠统计行「+ N 命令 · M 编辑 · K 思考」
+   * 与展开后的工具名列表。
+   *
+   * 与 `content` 里的 `工具：xxx` 文本行**互斥**：归一化时工具行不再拼进 `content`，
+   * 全部收进这里——否则折叠行明明写着「已折叠」、气泡里却已经能读到全部工具名。
+   */
+  toolCalls?: MobileToolCallSummary[];
+  /** 有效思考块数量（供折叠统计行的「N 思考」）。 */
+  thoughtCount?: number;
+}
+
+/**
+ * 单个工具调用的移动端摘要。
+ *
+ * 只带折叠行与名字行需要的字段（`toolName` + 状态）；`input` / `output` 仍由
+ * `run_code` 卡片单独结构化，其它工具不保留大载荷（移动端一次拉完整历史消息
+ * 的体积敏感）。
+ */
+export interface MobileToolCallSummary {
+  toolName: string;
+  status?: string;
+  isError?: boolean;
 }
 
 export interface MobileInputImage {
@@ -229,6 +252,9 @@ function normalizeMobileChatMessage(rawMessage: unknown): MobileChatMessage | nu
     normalizedContent.content.length === 0 &&
     (normalizedContent.inputImages?.length ?? 0) === 0 &&
     (normalizedContent.reasoningBlocks?.length ?? 0) === 0 &&
+    // 工具清单也是「有内容」：正文空、只剩普通工具的消息（工具行不再拼进 content
+    // 之后）以前会在这里被整条丢掉，表现就是「执行了但什么痕迹都没有」。
+    (normalizedContent.toolCalls?.length ?? 0) === 0 &&
     // 只有 run_code 的消息正文可能为空（结论在卡片里），不能因此把整条消息丢掉。
     (normalizedContent.runCodeCalls?.length ?? 0) === 0
   ) {
@@ -257,6 +283,12 @@ function normalizeMobileChatMessage(rawMessage: unknown): MobileChatMessage | nu
     ...(normalizedContent.reasoningBlocks && normalizedContent.reasoningBlocks.length > 0
       ? { reasoningBlocks: normalizedContent.reasoningBlocks }
       : {}),
+    ...(normalizedContent.toolCalls && normalizedContent.toolCalls.length > 0
+      ? { toolCalls: normalizedContent.toolCalls }
+      : {}),
+    ...(normalizedContent.thoughtCount && normalizedContent.thoughtCount > 0
+      ? { thoughtCount: normalizedContent.thoughtCount }
+      : {}),
     ...(normalizedContent.runCodeCalls && normalizedContent.runCodeCalls.length > 0
       ? { runCodeCalls: normalizedContent.runCodeCalls }
       : {}),
@@ -269,6 +301,8 @@ function normalizeMobileMessageContent(content: unknown): {
   content: string;
   inputImages?: MobileInputImage[];
   reasoningBlocks?: string[];
+  toolCalls?: MobileToolCallSummary[];
+  thoughtCount?: number;
   clientRequestIds?: string[];
   runCodeCalls?: MobileRunCodeCall[];
 } {
@@ -276,10 +310,13 @@ function normalizeMobileMessageContent(content: unknown): {
     const assistantTrace = parseAssistantTraceContent(content);
     if (assistantTrace) {
       return {
-        content: buildAssistantTraceText(assistantTrace),
+        // 工具行不再拼进正文：折叠统计行负责展现它们（否则折叠形同虚设）。
+        content: assistantTrace.content,
         ...(assistantTrace.reasoningBlocks.length > 0
           ? { reasoningBlocks: assistantTrace.reasoningBlocks }
           : {}),
+        ...(assistantTrace.thoughtCount > 0 ? { thoughtCount: assistantTrace.thoughtCount } : {}),
+        ...(assistantTrace.toolCalls.length > 0 ? { toolCalls: assistantTrace.toolCalls } : {}),
         ...(assistantTrace.clientRequestIds.length > 0
           ? { clientRequestIds: assistantTrace.clientRequestIds }
           : {}),
@@ -293,9 +330,13 @@ function normalizeMobileMessageContent(content: unknown): {
 
   const text = collectTextFragments(content).join('\n').trim();
   const inputImages = collectInputImages(content);
-  const reasoningBlocks = collectReasoningFragments(content)
+  const normalizedReasoning = collectReasoningFragments(content)
     .map((item) => normalizeReasoningText(item))
-    .filter((item, index, items) => item.length > 0 && items.indexOf(item) === index);
+    .filter((item) => item.length > 0);
+  const reasoningBlocks = normalizedReasoning.filter(
+    (item, index, items) => items.indexOf(item) === index,
+  );
+  const toolCalls = collectToolCallSummaries(content);
 
   const runCodeCalls = collectRunCodeCalls(content);
 
@@ -303,6 +344,9 @@ function normalizeMobileMessageContent(content: unknown): {
     content: text,
     ...(inputImages.length > 0 ? { inputImages } : {}),
     ...(reasoningBlocks.length > 0 ? { reasoningBlocks } : {}),
+    ...(toolCalls.length > 0 ? { toolCalls } : {}),
+    // 思考计数用「去重前的有效块数」：去重只服务展示，统计行要的是原始块数。
+    ...(normalizedReasoning.length > 0 ? { thoughtCount: normalizedReasoning.length } : {}),
     ...(runCodeCalls.length > 0 ? { runCodeCalls } : {}),
   };
 }
@@ -435,7 +479,8 @@ function normalizeReasoningText(value: string): string {
 function parseAssistantTraceContent(content: string): {
   content: string;
   reasoningBlocks: string[];
-  toolNames: string[];
+  thoughtCount: number;
+  toolCalls: MobileToolCallSummary[];
   clientRequestIds: string[];
   runCodeCalls: MobileRunCodeCall[];
 } | null {
@@ -461,15 +506,8 @@ function parseAssistantTraceContent(content: string): {
           .map((item) => normalizeReasoningText(item))
           .filter((item) => item.length > 0)
       : [];
-    const toolNames = Array.isArray(parsed.payload.toolCalls)
-      ? parsed.payload.toolCalls.flatMap((item) => {
-          if (!item || typeof item !== 'object') {
-            return [];
-          }
-          const toolCall = item as Record<string, unknown>;
-          return typeof toolCall.toolName === 'string' ? [toolCall.toolName] : [];
-        })
-      : [];
+    // trace 的 `toolCalls` 就是工具分片数组（与 parts 路径 `type:'tool'` 字段同源）。
+    const toolCalls = collectToolCallSummariesFromParts(parsed.payload.toolCalls);
 
     const runCodeCalls = collectRunCodeCalls(parsed.payload.toolCalls);
 
@@ -496,10 +534,55 @@ function parseAssistantTraceContent(content: string): {
       }
     }
 
-    return { content: text, reasoningBlocks, toolNames, clientRequestIds, runCodeCalls };
+    return {
+      content: text,
+      reasoningBlocks,
+      thoughtCount: reasoningBlocks.length,
+      toolCalls,
+      clientRequestIds,
+      runCodeCalls,
+    };
   } catch {
     return null;
   }
+}
+
+/**
+ * 工具分片 → 折叠统计行用的摘要清单（保持原始顺序）。
+ *
+ * 同时服务两条路径：assistant trace 的 `payload.toolCalls` 与 parts `content`
+ * 数组。两处的工具分片字段同源（`toolName` / `status` / `isError`），但 `type` 不同
+ * （trace 里没有 `type`；持久化 content 是 `tool_call`；web parts 是 `tool`），
+ * 所以有 `toolName` 字符串即认。
+ */
+function collectToolCallSummariesFromParts(value: unknown): MobileToolCallSummary[] {
+  if (!Array.isArray(value)) return [];
+  const collected: MobileToolCallSummary[] = [];
+  for (const item of value) {
+    if (!item || typeof item !== 'object') continue;
+    const record = item as Record<string, unknown>;
+    const toolName = record['toolName'];
+    if (typeof toolName !== 'string' || toolName.length === 0) continue;
+    const status = typeof record['status'] === 'string' ? record['status'] : undefined;
+    collected.push({
+      toolName,
+      ...(status ? { status } : {}),
+      ...(record['isError'] === true ? { isError: true } : {}),
+    });
+  }
+  return collected;
+}
+
+/** 持久化消息 content 数组里的工具分片（`tool_call` / 旧 parts 的 `tool`）。 */
+function collectToolCallSummaries(value: unknown): MobileToolCallSummary[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((item) => {
+    if (!item || typeof item !== 'object') return [];
+    const record = item as Record<string, unknown>;
+    const type = record['type'];
+    if (type !== 'tool_call' && type !== 'tool') return [];
+    return collectToolCallSummariesFromParts([record]);
+  });
 }
 
 /**
@@ -528,12 +611,4 @@ function collectRunCodeCalls(value: unknown): MobileRunCodeCall[] {
     });
   }
   return collected;
-}
-
-function buildAssistantTraceText(trace: { content: string; toolNames: string[] }): string {
-  // `run_code` 已渲染成卡片，文本里不再重复一行工具名；其它工具保持原样。
-  const toolLines = trace.toolNames
-    .filter((toolName) => toolName !== 'run_code')
-    .map((toolName) => `工具：${toolName}`);
-  return [trace.content, ...toolLines].filter((item) => item.trim().length > 0).join('\n\n');
 }

@@ -9,7 +9,6 @@ import {
   BROWSER_LIVE_FAST_FRAME_STREAK,
   BROWSER_LIVE_MIN_QUALITY,
   BROWSER_LIVE_QUALITY_COOLDOWN_MS,
-  BROWSER_LIVE_QUALITY_RECOVER_STEP,
   BROWSER_LIVE_SCREENCAST_MAX_EDGE,
   BROWSER_LIVE_SCREENCAST_QUALITY,
   BROWSER_LIVE_SLOW_FRAME_MS,
@@ -176,6 +175,13 @@ describe('shouldRelaxProduceThrottleForInput', () => {
     expect(shouldRelaxProduceThrottleForInput({ kind: 'key', type: 'char' })).toBe(true);
     expect(shouldRelaxProduceThrottleForInput({ kind: 'key', type: 'keyDown' })).toBe(true);
     expect(shouldRelaxProduceThrottleForInput({ kind: 'text' })).toBe(true);
+  });
+
+  it('触摸：touchMove 与滚轮同口径不取消限速，按下 / 松开 / 取消取消限速', () => {
+    expect(shouldRelaxProduceThrottleForInput({ kind: 'touch', type: 'touchMove' })).toBe(false);
+    expect(shouldRelaxProduceThrottleForInput({ kind: 'touch', type: 'touchStart' })).toBe(true);
+    expect(shouldRelaxProduceThrottleForInput({ kind: 'touch', type: 'touchEnd' })).toBe(true);
+    expect(shouldRelaxProduceThrottleForInput({ kind: 'touch', type: 'touchCancel' })).toBe(true);
   });
 });
 
@@ -858,8 +864,50 @@ describe('createBrowserLiveHub', () => {
     expect(start).toHaveBeenCalledTimes(1);
   });
 
-  /** 链路恢复后质量必须能升回去，否则一次卡顿会让会话永久停在糊画面上。 */
-  it('连续快帧且过了冷却期后回升一档质量', async () => {
+  /**
+   * 用户反馈的原始现象：下拉框选着「清晰」，滚一下就变糊，而且**之后一直糊**。
+   *
+   * 滚动会触发降档（大帧 / 慢帧），这本身是应急；问题在于降档之后没有任何机制把它补回去，
+   * 而静止页几乎不再产帧 —— 靠帧计数的回升窗口根本凑不满。因此必须有「静置即恢复」。
+   */
+  it('滚动降档后静置会回到客户端协商的画质', async () => {
+    vi.useFakeTimers();
+    const { hub, handle, emit, start } = setup({ cdpAckFloorMs: 40 });
+    const controller = createSink();
+    hub.subscribe('u1', handle, controller);
+    await hub.beginScreencast('u1', controller);
+
+    // 慢帧 + 产帧跟不上 → 降档（cdnAckFloorMs: 40，产帧 200ms 远超 1.5×40）。
+    for (let index = 0; index < BROWSER_LIVE_SLOW_FRAME_STREAK; index += 1) {
+      emit(frameEvent(index + 1));
+      const frame = framesOf(controller).at(-1);
+      if (!frame) throw new Error('未下发帧');
+      await vi.advanceTimersByTimeAsync(BROWSER_LIVE_SLOW_FRAME_MS + 40);
+      await hub.ackFrame(
+        'u1',
+        controller,
+        (frame.payload as { frameSessionId: number }).frameSessionId,
+      );
+    }
+    expect(start).toHaveBeenLastCalledWith(
+      expect.objectContaining({ quality: BROWSER_LIVE_MIN_QUALITY }),
+    );
+
+    // 滚完停在原地：不再有任何帧（screencast 只在有 damage 时产帧）。
+    // 定时器驱动的回升必须把画质补回客户端选的那一档。
+    await vi.advanceTimersByTimeAsync(1_600);
+
+    expect(start).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        quality: BROWSER_LIVE_SCREENCAST_QUALITY,
+        maxWidth: BROWSER_LIVE_SCREENCAST_MAX_EDGE,
+        maxHeight: BROWSER_LIVE_SCREENCAST_MAX_EDGE,
+      }),
+    );
+  });
+
+  /** 链路恢复后必须回到客户端协商的画质，否则一次滚动会让会话永久停在糊画面上。 */
+  it('链路恢复后回到客户端协商的画质', async () => {
     vi.useFakeTimers();
     const { hub, handle, emit, start } = setup();
     const controller = createSink();
@@ -890,9 +938,11 @@ describe('createBrowserLiveHub', () => {
     await feed(BROWSER_LIVE_FAST_FRAME_STREAK * 8, 50);
     await vi.advanceTimersByTimeAsync(0);
 
+    // 回升一次到位：回到协商质量（50）与协商帧盒（默认 1024），而不是逐档慢慢补。
     expect(start).toHaveBeenLastCalledWith(
       expect.objectContaining({
-        quality: BROWSER_LIVE_MIN_QUALITY + BROWSER_LIVE_QUALITY_RECOVER_STEP,
+        quality: BROWSER_LIVE_SCREENCAST_QUALITY,
+        maxWidth: BROWSER_LIVE_SCREENCAST_MAX_EDGE,
       }),
     );
   });

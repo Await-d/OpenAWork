@@ -54,6 +54,10 @@ import {
   type SessionStateChangedEvent,
 } from '../session/session-state-events-bus.js';
 import {
+  subscribeToSessionCheckpointEvents,
+  type SessionCheckpointChangedEvent,
+} from '../session/session-checkpoint-events-bus.js';
+import {
   buildPendingNotificationSnapshot,
   reconcileActionableNotifications,
 } from '../session/notification-store.js';
@@ -189,6 +193,21 @@ export async function notificationEventsRoutes(app: FastifyInstance): Promise<vo
       );
 
       /**
+       * 会话检查点变化，复用同一条连接。
+       *
+       * 投递失败不关通道：丢掉一帧只是「另一个端的进度晚一拍」，下一次
+       * `GET /sessions` 快照会把它拉回来。
+       */
+      const stopSessionCheckpointSubscribing = subscribeToSessionCheckpointEvents(
+        (event: SessionCheckpointChangedEvent) => {
+          if (event.userId !== userId) return;
+          if (!safeSend(socket, event)) {
+            logGatewayWarn(`[notification-events] 会话检查点事件投递失败（user=${userId}）`);
+          }
+        },
+      );
+
+      /**
        * 待发队列变化（脏标记），同样复用这条连接。
        *
        * 为什么必须下发：队列落在服务端，而客户端过去只有「进会话时水合」这一条读取
@@ -231,6 +250,7 @@ export async function notificationEventsRoutes(app: FastifyInstance): Promise<vo
       unsubscribe = () => {
         stopSubscribing();
         stopSessionStateSubscribing();
+        stopSessionCheckpointSubscribing();
         stopComposerQueueSubscribing();
         stopWorkspaceFilesSubscribing();
       };

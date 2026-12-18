@@ -75,6 +75,165 @@ afterAll(async () => {
 });
 
 describe('压缩占用会话（compaction-session-busy）', () => {
+  it('实际结算先更新任务图，父会话任务卡、工具结果和通知都等快照释放', async () => {
+    const { AgentTaskManagerImpl } = await import('@openAwork/agent-core');
+    const { finalizeChildTaskRunSafely } = await import('../../tools/sandbox/task-background.js');
+    const { beginCompactionSnapshot } =
+      await import('../../compaction/compaction-write-barrier.js');
+    const { appendSessionMessageV2, listSessionMessagesV2 } =
+      await import('../../message/message-v2-adapter.js');
+    const scope = { sessionId: SESSION_ID, userId: USER_ID };
+    const childSessionId = 'compaction-busy-child';
+    db.sqliteRun('INSERT INTO sessions (id, user_id, title, metadata_json) VALUES (?, ?, ?, ?)', [
+      childSessionId,
+      USER_ID,
+      'child',
+      '{}',
+    ]);
+    db.sqliteRun("UPDATE sessions SET state_status = 'running' WHERE id = ?", [SESSION_ID]);
+    const manager = new AgentTaskManagerImpl();
+    const load = manager.loadOrCreate.bind(manager);
+    vi.spyOn(manager, 'loadOrCreate').mockImplementation(() =>
+      load(temporaryDatabaseDirectory, SESSION_ID),
+    );
+    const graph = await load(temporaryDatabaseDirectory, SESSION_ID);
+    const task = manager.addTask(graph, {
+      title: '子任务',
+      description: '压缩期间结算',
+      status: 'pending',
+      blockedBy: [],
+      sessionId: childSessionId,
+      priority: 'medium',
+      tags: [],
+    });
+    manager.startTask(graph, task.id);
+    await manager.save(graph);
+    const parentToolReference = { clientRequestId: 'delegation', toolCallId: 'call-child' };
+    appendSessionMessageV2({
+      ...scope,
+      role: 'assistant',
+      clientRequestId: parentToolReference.clientRequestId,
+      content: [{ type: 'tool_call', toolCallId: 'call-child', toolName: 'task', input: {} }],
+    });
+    const before = listSessionMessagesV2(scope);
+    const release = beginCompactionSnapshot(scope);
+    try {
+      await finalizeChildTaskRunSafely({
+        assignedAgent: 'explore',
+        childSessionId,
+        childTaskId: task.id,
+        parentToolReference,
+        parentSessionId: SESSION_ID,
+        taskManager: manager,
+        taskTitle: task.title,
+        userId: USER_ID,
+        result: { statusCode: 200, pendingInteraction: false, summary: 'child-final-text' },
+      });
+      expect((await load(temporaryDatabaseDirectory, SESSION_ID)).tasks[task.id]?.status).toBe(
+        'completed',
+      );
+      expect(listSessionMessagesV2(scope)).toEqual(before);
+      expect(release()).toBe(true);
+      const history = listSessionMessagesV2(scope);
+      expect(history.filter((m) => m.role === 'synthetic')).toHaveLength(1);
+      expect(history.some((m) => m.content.some((p) => p.type === 'tool_result'))).toBe(true);
+      expect(JSON.stringify(history)).toContain('assistant_event');
+      expect(JSON.stringify(history)).toContain('child-final-text');
+    } finally {
+      release();
+      db.sqliteRun('DELETE FROM sessions WHERE id = ?', [childSessionId]);
+    }
+  });
+
+  it('压缩时实时广播子任务结算，任务卡只在释放后写入一次且不触发模型重载', async () => {
+    const { beginCompactionSnapshot } =
+      await import('../../compaction/compaction-write-barrier.js');
+    const { buildTaskUpdateEvent } = await import('../../tools/sandbox/child-session.js');
+    const { publishSessionRunEvent, subscribeSessionRunEvents } =
+      await import('../../session/session-run-events.js');
+    const { listSessionMessagesV2 } = await import('../../message/message-v2-adapter.js');
+    const scope = { sessionId: SESSION_ID, userId: USER_ID };
+    const event = buildTaskUpdateEvent({
+      assignedAgent: 'explore',
+      childSessionId: 'child',
+      parentSessionId: SESSION_ID,
+      result: 'child-event-result',
+      status: 'done',
+      taskId: 'task-child',
+      taskTitle: '测试委派',
+    });
+    const onEvent = vi.fn();
+    const unsubscribe = subscribeSessionRunEvents(SESSION_ID, onEvent);
+    const release = beginCompactionSnapshot(scope);
+    try {
+      publishSessionRunEvent(SESSION_ID, event);
+      publishSessionRunEvent(SESSION_ID, { ...event });
+      expect(onEvent).toHaveBeenCalledTimes(2);
+      expect(listSessionMessagesV2(scope)).toHaveLength(0);
+      expect(release()).toBe(false);
+      const history = listSessionMessagesV2(scope);
+      expect(history).toHaveLength(1);
+      expect(JSON.stringify(history)).toContain('child-event-result');
+    } finally {
+      unsubscribe();
+      release();
+    }
+  });
+
+  it('压缩期间不修改工具结果或注入子代理通知，释放后一次性补投', async () => {
+    const { deliverTaskCompletion } = await import('../../task/task-job-delivery.js');
+    const { syncParentTaskToolResult } = await import('../../tools/sandbox/child-session.js');
+    const { appendSessionMessageV2, listSessionMessagesV2 } =
+      await import('../../message/message-v2-adapter.js');
+    const session = { sessionId: SESSION_ID, userId: USER_ID };
+    const history = () => listSessionMessagesV2(session);
+    const reference = { clientRequestId: 'delegation', toolCallId: 'call-child' };
+    appendSessionMessageV2({
+      ...session,
+      role: 'assistant',
+      clientRequestId: reference.clientRequestId,
+      content: [
+        { type: 'tool_call', toolCallId: reference.toolCallId, toolName: 'subagent', input: {} },
+      ],
+    });
+    const before = history();
+    const lease = acquireCompactionSessionBusy({
+      ...session,
+      clientRequestId: 'compact-children',
+    })!;
+    const notice = {
+      userId: USER_ID,
+      parentSessionId: SESSION_ID,
+      childSessionId: 'child',
+      notificationId: 'task-job:compacting',
+      agent: 'explore',
+      state: 'done' as const,
+      resume: false,
+      text: 'completed-child-notice',
+    };
+    try {
+      syncParentTaskToolResult({
+        parentToolReference: reference,
+        parentSessionId: SESSION_ID,
+        assignedAgent: 'explore',
+        result: 'completed-child-output',
+        sessionId: 'child',
+        status: 'done',
+        taskId: 'task-child',
+        userId: USER_ID,
+      });
+      await deliverTaskCompletion(notice);
+      await deliverTaskCompletion(notice);
+      expect(history()).toEqual(before);
+    } finally {
+      lease.finish();
+    }
+    lease.finish();
+    expect(JSON.stringify(history())).toContain('completed-child-output');
+    expect(history().filter((message) => message.id === notice.notificationId)).toHaveLength(1);
+    expect(JSON.stringify(history())).toContain(notice.text);
+  });
+
   it('占用期间会话被标记为 running，且 in-flight 注册表可查到占位', () => {
     const lease = acquireCompactionSessionBusy({
       clientRequestId: `compaction:${SESSION_ID}:exec-1`,

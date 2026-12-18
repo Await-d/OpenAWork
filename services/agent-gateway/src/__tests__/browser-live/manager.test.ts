@@ -302,6 +302,39 @@ describe('createBrowserLiveManager', () => {
     expect(createSession).toHaveBeenCalledWith({});
   });
 
+  /**
+   * 会话隔离：不同浏览器作用域（`__session__:<id>`）各开一份 live session，
+   * 同一作用域复用同一份。否则两个会话共用一页 Chromium——A 会话的导航会把
+   * B 会话的画面顶掉，nav 事件还会写进 B 的标签。
+   */
+  it('为不同浏览器作用域各开一份独立 live session，同一作用域复用同一份', async () => {
+    const created: Array<ReturnType<typeof createFakeSession>> = [];
+    const manager = createManager({
+      enabled: true,
+      createSession: () => {
+        const fake = createFakeSession();
+        created.push(fake);
+        return fake.session;
+      },
+    });
+
+    const sessionA = await manager.acquire('u-1', '__session__:s-a');
+    const sessionB = await manager.acquire('u-1', '__session__:s-b');
+    const sessionA2 = await manager.acquire('u-1', '__session__:s-a');
+
+    expect(sessionA).not.toBe(sessionB);
+    expect(sessionA2).toBe(sessionA);
+    expect(created).toHaveLength(2);
+    expect(manager.handleFor('u-1', '__session__:s-a')).toBe(sessionA);
+    expect(manager.handleFor('u-1', '__session__:s-b')).toBe(sessionB);
+
+    // 缺省作用域（REST / 老客户端）走用户级会话，与带 scope 的互不干扰。
+    const unscoped = await manager.acquire('u-1');
+    expect(unscoped).not.toBe(sessionA);
+    expect(unscoped).not.toBe(sessionB);
+    expect(manager.handleFor('u-1')).toBe(unscoped);
+  });
+
   it('returns the same handle to concurrent acquirers and starts the session once', async () => {
     const fake = createFakeSession();
     const manager = createManager({

@@ -76,6 +76,21 @@
   text-overflow: ellipsis;
 }
 
+/**
+ * 紧凑统计行（`executionTraceCompactStats` 开启时的折叠头形态）：
+ * 「+ 38 命令 · 62 编辑 · 40 思考」。数字与标签间距收紧、字号略小、
+ * 不随展开态提亮——它按设计就是低视觉重量的计数行，展开后看正文。
+ */
+.execution-trace[data-stats='compact'] .execution-trace-summary {
+  font-size: 11px;
+  letter-spacing: 0.01em;
+  font-variant-numeric: tabular-nums;
+}
+
+.execution-trace[data-stats='compact'][data-expanded='true'] .execution-trace-summary {
+  color: var(--fg-muted);
+}
+
 .execution-trace[data-expanded='true'] .execution-trace-summary {
   color: var(--fg-default);
 }
@@ -102,11 +117,150 @@
 }
 
 /**
- * 「简洁」档没有折叠头，段里剩下的只有「必须可见」的卡片（待审批 / 失败 / 运行中）。
- * 它们此刻是正文的一部分，2px 的左缩进会让卡片比上下文正文右移一截；该档直接归零。
+ * 「简洁」档的行形态 —— 对齐参考实现（opencode compact）：13px 字号、28px 行高、
+ * 行首 16px 类别图标、箭头在**行尾**。
+ *
+ * 只作用于该档：其余档位的折叠头保持 12px 小字。它们一行里塞的是完整文字摘要
+ * （「思考 12.3s · 运行了 5 次命令 · 读取了 3 个文件」），放到 13px 会更容易换行，
+ * 而该档的组头是活动标签（「编辑了 2 个文件 · 运行了 3 次命令」），更短也更值得放大。
  */
+.execution-trace[data-mode='minimal'] .execution-trace-header {
+  min-height: 28px;
+  padding: 4px 6px;
+  font-size: 13px;
+  gap: 6px;
+}
+
+/* 箭头移到行尾：参考实现的展开箭头贴右侧，行首留给类别图标 */
+.execution-trace[data-mode='minimal'] .execution-trace-chevron {
+  order: 1;
+  margin-left: 2px;
+}
+
+/* 展开体比折叠头再紧一档：参考实现的组内列表是 2px 间距 */
 .execution-trace[data-mode='minimal'] .execution-trace-body {
-  padding-left: 0;
+  gap: 2px;
+}
+
+/**
+ * 「简洁」档的展开体挂在一条 1px 竖线（rail）上 —— 与参考实现的
+ * `collapsible-content` 同构：内容右移 14px、线贴在左侧 2px 处、两端各内缩 4px。
+ *
+ * 只在**有组头**时画线（`data-head='visible'`）：纯思考段不渲染组头（见
+ * `ExecutionTraceSection` 的 `thoughtsOnly`），没有头还挂一根线等于让孤立的
+ * 「思考」行凭空右移一截、看起来像少渲染了父级。
+ */
+.execution-trace[data-mode='minimal'][data-head='visible'] .execution-trace-body {
+  position: relative;
+  padding-left: 14px;
+}
+
+.execution-trace[data-mode='minimal'][data-head='visible'] .execution-trace-body::before {
+  content: '';
+  position: absolute;
+  left: 2px;
+  top: 4px;
+  bottom: 4px;
+  width: 1px;
+  background: var(--border-default);
+  pointer-events: none;
+}
+
+/**
+ * 组头里「动词暗、内容亮」的两段配色 —— 参考实现的
+ * `context-tool-group-verb`（muted）与 `context-tool-group-detail`（base）。
+ *
+ * 这一段是整行里信息密度最高的部分：动词（「编辑了」）只是语法骨架，真正要扫的
+ * 是「2 个文件」。整行都染成 muted 时两者视觉权重相同，扫读时得逐字读一遍。
+ */
+.execution-trace-label-verb {
+  color: var(--fg-muted);
+}
+
+.execution-trace-label-detail {
+  color: var(--fg-default);
+}
+
+.execution-trace-label-sep {
+  color: var(--fg-muted);
+}
+
+/**
+ * 思考行里的「耗时」——参考实现的 `context-tool-group-elapsed`：独立节点、贴右、
+ * 等宽数字。
+ *
+ * 贴右是必要的：思考行的 verb（「思考」）很短，耗时跟在文字后面时位置随字数漂移，
+ * 多条思考行纵向排开就对不齐；推到行尾后一列秒数垂直对齐，扫一眼就能比出哪段
+ * 想得久。等宽数字保证 1.9s 与 12.3s 占的宽度一致。
+ */
+.execution-thought-run-elapsed {
+  flex: 0 0 auto;
+  margin-left: auto;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--fg-muted);
+}
+
+/* 思考行的 verb 与行头标题同字号（13px，见 minimal 档行形态），但只占自己宽度 */
+.execution-thought-run-verb {
+  flex: 0 1 auto;
+}
+
+/* 行首类别图标：不参与压缩，颜色跟随行文字（hover 时一起提亮） */
+.execution-trace-glyph {
+  flex-shrink: 0;
+  color: var(--fg-muted);
+}
+
+.execution-trace-header:hover .execution-trace-glyph {
+  color: var(--fg-default);
+}
+
+/**
+ * 「简洁」档的展开体按「连续同类」再聚（`groupProcessItemsIntoRuns`）：连续思考
+ * 聚成一行「思考」，点开才逐段铺正文。这里的样式与 opencode 的
+ * `reasoning-part-run` 同构——段间 12px、内容挂在一条 1px 竖线（rail）上。
+ *
+ * 竖线的两端内缩 4px：思考正文首行有行高留白，线顶到边会让它看起来穿出文字。
+ */
+.execution-thought-run {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.execution-thought-run-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  position: relative;
+  padding-left: 14px;
+}
+
+.execution-thought-run-body::before {
+  content: '';
+  position: absolute;
+  left: 2px;
+  top: 4px;
+  bottom: 4px;
+  width: 1px;
+  background: var(--border-default);
+  pointer-events: none;
+}
+
+.execution-thought-run-part {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+/* 多段思考才标序号（`ThoughtRunRow` 单段不渲染），淡到只作分隔提示 */
+.execution-thought-run-index {
+  font-size: 10.5px;
+  line-height: 1.5;
+  color: var(--fg-faint, var(--fg-muted));
 }
 
 @media (prefers-reduced-motion: reduce) {

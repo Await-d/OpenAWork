@@ -14,6 +14,25 @@ function isTransientStreamError(message: string): boolean {
 }
 
 /**
+ * attach 生命周期的**自动**清理（`run-session-attach-effect` / `attach-reconnect-handler`
+ * 里那几处「没有活跃流 / 已接上 / 已终态」的 `setStreamError(null)`）只该抹掉瞬时传输噪声。
+ *
+ * 轮次失败（模型 / 网关在生成回复时报错）是持久事件：它在转录里留下了失败轮次，
+ * 用户需要一个「继续对话」入口。若被连接层的清理顺手抹掉，现场表现就是
+ * 「错误条上的继续对话只在当屏可见，切换会话或刷新一下就没了」——而此刻
+ * `sessionStateStatus` 尚未收敛 / 仍读成 running，attach 一定会跑一遍自动清理。
+ *
+ * 所以这两类错误必须分开对待：
+ *   - 瞬时传输错误（`TRANSIENT_STREAM_ERROR_PATTERNS`）→ 清掉（重连成功即失效）；
+ *   - 其余错误（轮次失败等）→ 保持原值，只由**用户动作**清除
+ *     （点「知道了」、发送新一轮、重试 / 继续）。
+ */
+export function preserveDurableStreamError(previous: string | null): string | null {
+  if (previous === null) return null;
+  return isTransientStreamError(previous) ? null : previous;
+}
+
+/**
  * 持久化流式错误状态
  * 将错误信息存储到 sessionStorage 中，刷新页面后仍能显示
  */
@@ -63,6 +82,11 @@ export function usePersistedStreamError(sessionId: string | null) {
     setStreamErrorState((prevError) => {
       // 计算新的错误值
       const newError = typeof action === 'function' ? action(prevError) : action;
+
+      // 值没变就别再写一次盘：attach 的自动清理（`preserveDurableStreamError`）会
+      // 反复以同一值调用这里来实现「不改动」，每次都 setItem 会把 5 分钟 TTL 一直
+      // 续期，等于「这条错误永不过期」。
+      if (newError === prevError) return newError;
 
       if (!storageKey) return newError;
 

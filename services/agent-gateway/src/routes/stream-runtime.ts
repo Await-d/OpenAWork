@@ -43,6 +43,7 @@ import {
   YOLO_MODE_SYSTEM_PROMPT,
 } from './stream-system-prompts.js';
 import { resolveDialogueModePromptForRequest } from '../prompt/resolve-dialogue-mode-prompt.js';
+import { buildToolDisciplineSections } from '../prompt/tool-sections.js';
 import { calculateTokenUsageCost, KeywordDetectorImpl } from '@openAwork/agent-core';
 import { buildCapabilityContext } from './capabilities.js';
 import { filterPluginControlledToolsForUser } from '../plugin/builtin-groups.js';
@@ -829,6 +830,8 @@ async function continueFromApprovedToolResult(input: {
           injectedPrompt,
           capabilityCatalogPrompt: capabilityContext,
           lspGuidance,
+          // 工具使用纪律章节（与正常轮同源）：按本轮最终可见工具集生成。
+          toolUsageSectionsPrompt: buildToolDisciplineSections(enabledToolNames),
           dialogueModePrompt,
           // 与工具面同源（`effectiveDialogueMode` 来自 `resolveStreamInteractionModes`）：
           // 后台续跑同样要按本轮实际模式决定是否注入 PTC 指导。
@@ -864,7 +867,7 @@ async function continueFromApprovedToolResult(input: {
                     requestKind: 'conversation',
                   });
                   sessionContext.metadataJson = proactiveResult.metadataJson;
-                  return proactiveResult.triggered;
+                  return proactiveResult.triggered || proactiveResult.historyChanged === true;
                 },
               }
             : {}),

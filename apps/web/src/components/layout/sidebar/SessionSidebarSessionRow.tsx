@@ -6,6 +6,11 @@ import {
   isSessionBusyState,
 } from '../../../utils/session/session-state-label.js';
 import { useUIStateStore } from '../../../stores/ui/uiState.js';
+import { useSessionCheckpointsStore } from '../../../stores/session-checkpoints.js';
+import {
+  formatSessionCheckpointPhase,
+  parseSessionCheckpointMetadata,
+} from '../../../utils/session/session-checkpoint.js';
 import { InlineEditor } from '@openAwork/shared-ui';
 import { highlightMatch } from './highlight-match.js';
 import {
@@ -115,7 +120,14 @@ export function SessionSidebarSessionRow({
   // 也用它，两处共用同一份颜色 / 动画 / aria 文案。
   const iconNode = <SessionRowIcon session={session} active={isActive} />;
 
-  // 会话列表行不展示对话模式 / 模型名 / 审批档位 / 子会话标记，仅在内容搜索命中时提示
+  // 会话列表行不展示对话模式 / 模型名 / 审批档位 / 子会话标记；内容搜索命中优先，
+  // 其次是 agent 写下的进度 checkpoint（阶段 + 一句话进展）。
+  const checkpointOverride = useSessionCheckpointsStore((s) => s.bySession[session.id]);
+  const checkpoint =
+    checkpointOverride === undefined
+      ? parseSessionCheckpointMetadata(session.metadata_json)
+      : checkpointOverride;
+  const checkpointLabel = checkpoint ? formatSessionCheckpointPhase(checkpoint.phase) : null;
   const metaNode = contentMatched ? (
     <span
       style={{
@@ -130,6 +142,43 @@ export function SessionSidebarSessionRow({
       }}
     >
       <span style={{ color: 'var(--aux)', fontWeight: 600 }}>内容命中</span>
+    </span>
+  ) : checkpoint !== null ? (
+    <span
+      style={{
+        alignItems: 'center',
+        display: 'inline-flex',
+        flex: 1,
+        fontSize: 10,
+        gap: 4,
+        lineHeight: '14px',
+        minWidth: 0,
+        overflow: 'hidden',
+        whiteSpace: 'nowrap',
+      }}
+      title={`${checkpointLabel}：${checkpoint.note}${
+        checkpoint.blockedReason ? `（阻塞：${checkpoint.blockedReason}）` : ''
+      }`}
+    >
+      <span
+        style={{
+          color: checkpoint.phase === 'blocked' ? 'var(--danger)' : 'var(--accent)',
+          flexShrink: 0,
+          fontWeight: 600,
+        }}
+      >
+        {checkpointLabel}
+      </span>
+      <span
+        style={{
+          color: 'var(--fg-muted)',
+          minWidth: 0,
+          overflow: 'hidden',
+          textOverflow: 'ellipsis',
+        }}
+      >
+        {checkpoint.note}
+      </span>
     </span>
   ) : null;
 

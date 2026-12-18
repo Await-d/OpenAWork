@@ -867,7 +867,7 @@ describe('ChatPage — 会话切换', () => {
     expect(noticesAfterSwitch).not.toContain(NOTICE_A_DESCRIPTION);
   });
 
-  it('切到会话 B 后收起预览视图，但保留工作区级预览地址', async () => {
+  it('切到会话 B 后收起预览视图，且保留会话 A 自己的预览地址（不串给 B）', async () => {
     const router = renderChatPageAt('/chat/session-a');
 
     await waitFor(
@@ -883,8 +883,8 @@ describe('ChatPage — 会话切换', () => {
       browserActive: true,
       editorMode: true,
       editorPaneTabByWorkspace: { '/home/await/project/OpenAWork': 'browser' },
-      browserPreviewUrlByWorkspace: {
-        '/home/await/project/OpenAWork': 'http://localhost:5173',
+      browserPreviewUrlBySession: {
+        '__session__:session-a': 'http://localhost:5173',
       },
     });
     useUIStateStore.getState().setSidePanelActiveTab('preview');
@@ -904,10 +904,9 @@ describe('ChatPage — 会话切换', () => {
     expect(state.editorPaneTabByWorkspace['/home/await/project/OpenAWork']).toBe('code');
     expect(state.sidePanelActiveTab).toBe('review');
     expect(state.browserActive).toBe(false);
-    // 地址桶属于工作区维度记忆，刻意保留。
-    expect(state.browserPreviewUrlByWorkspace['/home/await/project/OpenAWork']).toBe(
-      'http://localhost:5173',
-    );
+    // 地址桶按会话记忆：A 的地址保留在 A 自己名下，不为 B 生成同工作区共享记录。
+    expect(state.browserPreviewUrlBySession['__session__:session-a']).toBe('http://localhost:5173');
+    expect(state.browserPreviewUrlBySession['__session__:session-b']).toBeUndefined();
   });
 
   it('会话面板一级 tab 按会话记忆：A 停在代码 → 切 B 回落审查 → 切回 A 仍是代码', async () => {
@@ -978,8 +977,8 @@ describe('ChatPage — 会话切换', () => {
     useUIStateStore.setState({
       editorMode: true,
       editorPaneTabByWorkspace: { '/home/await/project/OpenAWork': 'browser' },
-      browserPreviewUrlByWorkspace: {
-        '/home/await/project/OpenAWork': 'http://localhost:5173',
+      browserPreviewUrlBySession: {
+        '__session__:session-a': 'http://localhost:5173',
       },
       lastChatPath: '/chat/session-a',
       sidePanelActiveTab: 'preview',
@@ -1070,5 +1069,91 @@ describe('ChatPage — 会话切换', () => {
     // 反向护栏：贴底修复不得把「刻意停在历史里阅读」的用户也一并弹到底部。
     // 该落点不在真正底部 ⇒ 跟随被挂起，后续内容增长也不得把视口拉走。
     expect(scroll.readScrollTop()).toBe(400);
+  });
+
+  it('刷新后（重新挂载）仍能看到上一轮的错误提示条', async () => {
+    // 种一条「最近 5 分钟内」的轮次失败错误（非瞬时传输错误）。
+    window.sessionStorage.setItem(
+      'chat_stream_error_session-a',
+      JSON.stringify({ error: '上游模型服务暂时不可用，请稍后重试。', timestamp: Date.now() }),
+    );
+
+    renderChatPageAt('/chat/session-a');
+
+    await waitFor(
+      () => {
+        expect(screen.queryByTestId('chat-stream-error-bar')).not.toBeNull();
+      },
+      { timeout: 5000 },
+    );
+    expect(screen.getByTestId('chat-stream-error-bar').textContent).toContain(
+      '上游模型服务暂时不可用，请稍后重试。',
+    );
+  });
+
+  it('会话仍被判为 running 时，attach 流程不得清掉已持久化的轮次失败提示', async () => {
+    window.sessionStorage.setItem(
+      'chat_stream_error_session-a',
+      JSON.stringify({ error: '上游模型服务暂时不可用，请稍后重试。', timestamp: Date.now() }),
+    );
+    // 刚出错那一刻网关侧可能仍报 running + 有 activeStream：刷新/切回会走 attach 分支。
+    getRecoveryMock.mockImplementation(async (_token: string, sessionId: string) => {
+      const result = buildRecovery(sessionId, {
+        messages: [{ content: SESSION_A_MESSAGE, id: 'msg-a-1', role: 'user' }],
+      });
+      return {
+        ...result,
+        activeStream: { clientRequestId: 'req-1', lastSeq: 0, sessionId, startedAtMs: 100 },
+        session: { ...result.session, state_status: 'running' },
+      };
+    });
+
+    renderChatPageAt('/chat/session-a');
+
+    await waitFor(
+      () => {
+        expect(readRenderedMessageGroupTexts().join('\n')).toContain(SESSION_A_MESSAGE);
+      },
+      { timeout: 5000 },
+    );
+    // attach 流程（proceed → no_active_stream / attached）跑过之后再看错误条。
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 400));
+    });
+
+    expect(screen.queryByTestId('chat-stream-error-bar')).not.toBeNull();
+  });
+
+  it('切到别的会话再切回来，错误提示条仍在（会话级持久化）', async () => {
+    window.sessionStorage.setItem(
+      'chat_stream_error_session-a',
+      JSON.stringify({ error: '上游模型服务暂时不可用，请稍后重试。', timestamp: Date.now() }),
+    );
+    const router = renderChatPageAt('/chat/session-a');
+
+    await waitFor(
+      () => {
+        expect(screen.queryByTestId('chat-stream-error-bar')).not.toBeNull();
+      },
+      { timeout: 5000 },
+    );
+
+    await switchToSession(router, '/chat/session-b');
+    await waitFor(
+      () => {
+        expect(readRenderedMessageGroupTexts().join('\n')).toContain(SESSION_B_MESSAGE);
+      },
+      { timeout: 5000 },
+    );
+    // B 会话没有错误：不该把 A 的错误条串过去。
+    expect(screen.queryByTestId('chat-stream-error-bar')).toBeNull();
+
+    await switchToSession(router, '/chat/session-a');
+    await waitFor(
+      () => {
+        expect(screen.queryByTestId('chat-stream-error-bar')).not.toBeNull();
+      },
+      { timeout: 5000 },
+    );
   });
 });

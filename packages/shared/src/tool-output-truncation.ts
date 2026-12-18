@@ -12,6 +12,18 @@ export const TOOL_OUTPUT_TRUNCATION_MARKER_PREFIX = '…[truncated, ';
 export const TOOL_OUTPUT_TRUNCATION_MARKER_SUFFIX = ' chars omitted]';
 
 /**
+ * 存储层（`normalizeToolResultOutputForStorage`，services/agent-gateway/src/tools/
+ * tool-result-contract.ts）在工具输出超过持久化上限（20 万字符）时追加的提示。
+ *
+ * 与上面的 recovery 标记是**两回事**：recovery 标记描述「传输瘦身」，这个提示
+ * 描述「落库时被裁剪」。两者都必须被前端识别——否则这行中文会作为正文原样铺
+ * 出来，而它明显是内部状态、不是工具输出。定义收在 shared，服务端从这里 import，
+ * 避免两侧各写一份而漂移。
+ */
+export const STORED_TOOL_OUTPUT_TRUNCATION_NOTICE =
+  '\n\n[工具输出已截断 — 原始输出超过持久化上限。]';
+
+/**
  * 单个字符串叶子的**传输预算**（字符）。
  *
  * 这是「一条字符串最多能走多远」的唯一来源，两侧必须共用同一个数字：
@@ -71,29 +83,50 @@ const TRUNCATION_MARKER_PATTERN = new RegExp(
 /**
  * 找出文本中所有截断标记，返回被省略的字符总数。
  * 无标记时返回 `null`（用于「是否显示徽标」的判断，避免与 `0` 混淆）。
+ *
+ * 存储层提示（`STORED_TOOL_OUTPUT_TRUNCATION_NOTICE`）不带省略字符数，命中即
+ * 视为「已截断」，省略量按 `0` 计——因此 `{ omittedChars: 0 }` 是合法结果，
+ * 调用方不应把它当成「无截断」。
  */
 export function findToolOutputTruncation(text: string): { omittedChars: number } | null {
-  if (!text.includes(TOOL_OUTPUT_TRUNCATION_MARKER_PREFIX)) {
-    return null;
-  }
   let omittedChars = 0;
   let matched = false;
-  for (const match of text.matchAll(TRUNCATION_MARKER_PATTERN)) {
-    const parsed = Number(match[1]);
-    if (Number.isFinite(parsed)) {
-      omittedChars += parsed;
-      matched = true;
+  if (text.includes(TOOL_OUTPUT_TRUNCATION_MARKER_PREFIX)) {
+    for (const match of text.matchAll(TRUNCATION_MARKER_PATTERN)) {
+      const parsed = Number(match[1]);
+      if (Number.isFinite(parsed)) {
+        omittedChars += parsed;
+        matched = true;
+      }
     }
+  }
+  if (text.includes(STORED_TOOL_OUTPUT_TRUNCATION_NOTICE)) {
+    matched = true;
   }
   return matched ? { omittedChars } : null;
 }
 
-/** 剥离文本中的截断标记，返回可读正文。 */
+/**
+ * 剥离文本中的截断标记，返回可读正文。
+ *
+ * 无标记时**返回同一引用**（调用方依赖引用相等来避免多余渲染），因此两种标记
+ * 都要先判存在、再动手。
+ */
 export function stripToolOutputTruncation(text: string): string {
-  if (!text.includes(TOOL_OUTPUT_TRUNCATION_MARKER_PREFIX)) {
+  if (
+    !text.includes(TOOL_OUTPUT_TRUNCATION_MARKER_PREFIX) &&
+    !text.includes(STORED_TOOL_OUTPUT_TRUNCATION_NOTICE)
+  ) {
     return text;
   }
-  return text.replace(TRUNCATION_MARKER_PATTERN, '');
+  let result = text;
+  if (result.includes(TOOL_OUTPUT_TRUNCATION_MARKER_PREFIX)) {
+    result = result.replace(TRUNCATION_MARKER_PATTERN, '');
+  }
+  if (result.includes(STORED_TOOL_OUTPUT_TRUNCATION_NOTICE)) {
+    result = result.split(STORED_TOOL_OUTPUT_TRUNCATION_NOTICE).join('');
+  }
+  return result;
 }
 
 /** 递归收集任意输出里所有字符串，供深层扫描截断标记使用。 */

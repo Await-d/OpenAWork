@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
   extractSshConnectionId,
+  extractWorkingDirectory,
+  extractWorkspaceBinding,
   getSessionModeLabels,
   isSourceManagedSessionMetadata,
 } from './session-metadata.js';
@@ -16,6 +18,37 @@ describe('extractSshConnectionId — SSH 工作区绑定', () => {
     expect(extractSshConnectionId(JSON.stringify({ workingDirectory: '/repo' }))).toBeNull();
     expect(extractSshConnectionId(JSON.stringify({ sshConnectionId: '   ' }))).toBeNull();
     expect(extractSshConnectionId(undefined)).toBeNull();
+  });
+});
+
+describe('extractWorkspaceBinding — worktree 会话绑定', () => {
+  it('解析 worktree 绑定及其分支 / 仓库根', () => {
+    const metadataJson = JSON.stringify({
+      workingDirectory: '/ws/wt-1',
+      workspace: {
+        root: '/ws/wt-1',
+        kind: 'worktree',
+        repoRoot: '/ws/repo',
+        branch: 'feat-x',
+      },
+    });
+    expect(extractWorkspaceBinding(metadataJson)).toEqual({
+      root: '/ws/wt-1',
+      kind: 'worktree',
+      repoRoot: '/ws/repo',
+      branch: 'feat-x',
+    });
+    expect(extractWorkingDirectory(metadataJson)).toBe('/ws/wt-1');
+  });
+
+  it('普通目录 / 非法绑定返回 null，旧会话仍可读 workingDirectory', () => {
+    expect(extractWorkspaceBinding(JSON.stringify({ workingDirectory: '/ws/repo' }))).toBeNull();
+    expect(
+      extractWorkspaceBinding(JSON.stringify({ workspace: { root: '/ws', kind: 'bad' } })),
+    ).toBeNull();
+    expect(extractWorkingDirectory(JSON.stringify({ workingDirectory: '/ws/repo' }))).toBe(
+      '/ws/repo',
+    );
   });
 });
 

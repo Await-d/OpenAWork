@@ -6,6 +6,14 @@
  * 键盘 Tab / 键盘交互才显示，鼠标点击不显示。
  */
 
+.cdp-live-engine__surface {
+  /*
+   * 触摸手势只转发给远端页面：禁止本地滚动 / 双指缩放抢走手势。
+   * 缺少它时移动端在预览上滑动会被浏览器当成宿主页面滚动（面板 overflow 隐藏 → 看起来「划不动」）。
+   */
+  touch-action: none;
+}
+
 .cdp-live-engine__surface:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: -2px;

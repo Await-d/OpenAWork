@@ -52,6 +52,11 @@ export interface WorkspaceFileReadOptions {
   sshConnectionId?: string;
 }
 
+/** 覆盖写选项：`force` 确认覆盖自上次读取后被改动的文件（否则网关 409）。 */
+export interface WorkspaceFileWriteOptions extends WorkspaceFileReadOptions {
+  force?: boolean;
+}
+
 /** 目录树读取选项：身份参数与文件读取完全一致，额外带展开深度。 */
 export interface WorkspaceTreeReadOptions extends WorkspaceFileReadOptions {
   depth?: number;
@@ -318,7 +323,7 @@ export interface WorkspaceClient {
     token: string,
     path: string,
     content: string,
-    readOptions?: WorkspaceFileReadOptions,
+    readOptions?: WorkspaceFileWriteOptions,
   ): Promise<void>;
   /** POST `/workspace/file`，创建新文件（默认空内容）。SSH 会话须传 `readOptions`。 */
   createFile(
@@ -450,6 +455,66 @@ export interface WorkspaceClient {
     sessionId: string,
     workingDirectory: string | null,
   ): Promise<SessionWorkspaceUpdateResponse>;
+  /** GET `/workspace/worktrees?repoRoot=`，列出仓库全部 git worktree（含已绑定会话）。 */
+  listWorktrees(token: string, repoRoot: string): Promise<WorkspaceWorktreeListResponse>;
+  /** POST `/workspace/worktrees/remove`，移除干净 worktree（分支保留）。 */
+  removeWorktree(token: string, path: string): Promise<WorkspaceWorktreeRemoveResult>;
+  /** POST `/workspace/worktrees/gc`，回收过期自动创建且无工作丢失的 worktree（保留分支）。 */
+  gcWorktrees(token: string, input: WorkspaceWorktreeGcInput): Promise<WorkspaceWorktreeGcResponse>;
+}
+
+export interface WorkspaceWorktreeEntry {
+  path: string;
+  head: string | null;
+  branch: string | null;
+  detached: boolean;
+  bare: boolean;
+  locked: boolean;
+  prunable: boolean;
+  isMain: boolean;
+  boundSessionIds: string[];
+}
+
+export interface WorkspaceWorktreeListResponse {
+  ok: true;
+  repoRoot: string;
+  worktrees: WorkspaceWorktreeEntry[];
+  truncated: boolean;
+}
+
+export interface WorkspaceWorktreeRemoveResult {
+  ok: true;
+  removedPath: string;
+  preservedBranch: string;
+  branchMerged: boolean;
+  unmergedCommitCount: number;
+}
+
+export interface WorkspaceWorktreeGcInput {
+  repoRoot: string;
+  maxAgeMs?: number;
+  dryRun?: boolean;
+}
+
+export interface WorkspaceWorktreeGcEntry {
+  path: string;
+  branch: string;
+  ageMs: number;
+  action: 'removed' | 'would_remove' | 'kept';
+  reason: string | null;
+  error: string | null;
+}
+
+export interface WorkspaceWorktreeGcResponse {
+  ok: true;
+  repoRoot: string;
+  maxAgeMs: number;
+  dryRun: boolean;
+  scanned: number;
+  autoCreated: number;
+  removed: number;
+  kept: number;
+  entries: WorkspaceWorktreeGcEntry[];
 }
 
 /**
@@ -962,7 +1027,7 @@ export function createWorkspaceClient(baseUrl: string): WorkspaceClient {
       }
     },
 
-    async writeFile(token, path, content, readOptions?: WorkspaceFileReadOptions) {
+    async writeFile(token, path, content, readOptions?: WorkspaceFileWriteOptions) {
       await performWorkspaceJsonRequest({
         actionLabel: '写入工作区文件',
         parseJson: false,
@@ -970,7 +1035,12 @@ export function createWorkspaceClient(baseUrl: string): WorkspaceClient {
           fetchWithTimeout(`${baseUrl}/workspace/file`, {
             method: 'PUT',
             headers: jsonAuthHeaders(token),
-            body: JSON.stringify({ path, content, ...identityBody(readOptions) }),
+            body: JSON.stringify({
+              path,
+              content,
+              ...identityBody(readOptions),
+              ...(readOptions?.force ? { force: true } : {}),
+            }),
           }),
       });
     },
@@ -1152,6 +1222,43 @@ export function createWorkspaceClient(baseUrl: string): WorkspaceClient {
             method: 'PATCH',
             headers: jsonAuthHeaders(token),
             body: JSON.stringify({ workingDirectory }),
+          }),
+      });
+    },
+
+    async listWorktrees(token, repoRoot) {
+      return performWorkspaceJsonRequest<WorkspaceWorktreeListResponse>({
+        actionLabel: '列出 worktree',
+        request: () => {
+          const params = new URLSearchParams();
+          params.set('repoRoot', repoRoot);
+          return fetchWithTimeout(withQuery(`${baseUrl}/workspace/worktrees`, params), {
+            headers: authHeader(token),
+          });
+        },
+      });
+    },
+
+    async removeWorktree(token, path) {
+      return performWorkspaceJsonRequest<WorkspaceWorktreeRemoveResult>({
+        actionLabel: '移除 worktree',
+        request: () =>
+          fetchWithTimeout(`${baseUrl}/workspace/worktrees/remove`, {
+            method: 'POST',
+            headers: jsonAuthHeaders(token),
+            body: JSON.stringify({ path }),
+          }),
+      });
+    },
+
+    async gcWorktrees(token, input) {
+      return performWorkspaceJsonRequest<WorkspaceWorktreeGcResponse>({
+        actionLabel: '回收过期 worktree',
+        request: () =>
+          fetchWithTimeout(`${baseUrl}/workspace/worktrees/gc`, {
+            method: 'POST',
+            headers: jsonAuthHeaders(token),
+            body: JSON.stringify(input),
           }),
       });
     },

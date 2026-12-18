@@ -1,19 +1,26 @@
 import type { ModelRouteConfig } from '../provider/model-router.js';
 import type { UnifiedMessage } from '../message/message-to-model-messages.js';
 import { Duration, Effect, Stream } from 'effect';
-import { LLMError } from '@openAwork/opencode-llm';
+import {
+  calculateTokenUsageCost,
+  normalizeOptionalTokenPrice,
+  normalizeTokenCount,
+} from '@openAwork/agent-core';
+import { LLMError, type Message } from '@openAwork/opencode-llm';
 import {
   buildNativeModel,
   runUpstreamStream,
   type RunUpstreamStreamInput,
   unifiedConversationToNativeMessages,
 } from '../v2-runtime/upstream/index.js';
-import { estimateProviderRequestTokens } from '../routes/stream-model-request.js';
 import {
-  matchCompactionRequestPrefix,
+  estimateModelMessagesTokens,
+  estimateProviderRequestTokens,
+} from '../routes/stream-model-request.js';
+import {
+  countMatchingPrefixMessages,
   type CompactionRequestPrefix,
 } from './compaction-request-prefix.js';
-import type { Message } from '@openAwork/opencode-llm';
 import {
   COMPACTION_SYSTEM_PROMPT,
   buildCompactionUserPrompt,
@@ -23,7 +30,7 @@ import {
 import { microcompactMessages } from './microcompact.js';
 import { isContextOverflowErrorText } from './context-window-resolver.js';
 import { TRANSIENT_MESSAGE_PATTERNS } from './compaction-failure-reason.js';
-import { logGatewayDebug, logGatewayWarn } from '../infra/gateway-logger.js';
+import { logGatewayDebug, logGatewayInfo, logGatewayWarn } from '../infra/gateway-logger.js';
 
 // 分类函数与 patterns 的单一真相在 `compaction-failure-reason.ts`（零依赖纯函数）：
 // 通知模块也要用它，不应为了一个字符串分类把 Effect / 上游运行时拖进去。
@@ -157,19 +164,22 @@ export function splitConversationForCompaction(
   const chunks: UnifiedMessage[][] = [];
   let current: UnifiedMessage[] = [];
   let currentTokens = 0;
-  for (const message of messages) {
-    const tokens = estimateUnifiedMessageTokens(message, 2_000);
-    // 绝不在 tool 结果前切批：那样下一批会以 `role: 'tool'` 开头，而上游
-    // （Anthropic / Gemini）要求 tool_result 紧跟对应的 tool_use，孤儿结果直接
-    // 400 —— 压缩最不该在这种地方失败（PTL 重试路径专门为被截断的配对写过
-    // 文本转录兜底）。宁可让这一批略微超预算，也不能拆散调用与结果。
-    if (current.length > 0 && currentTokens + tokens > budget && message.role !== 'tool') {
+  const estimate = (group: UnifiedMessage[]) =>
+    group.reduce((sum, message) => sum + estimateUnifiedMessageTokens(message), 0);
+  for (let start = 0; start < messages.length;) {
+    // 专用请求先治理工具结果，再按完整调用和结果组切批；不改原生前缀或持久化原文。
+    let end = start + 1;
+    while (messages[end]?.role === 'tool') end++;
+    const group = projectToolMessages(messages.slice(start, end));
+    const tokens = estimate(group);
+    if (current.length > 0 && currentTokens + tokens > budget) {
       chunks.push(current);
       current = [];
       currentTokens = 0;
     }
-    current.push(message);
+    for (const message of group) current.push(message);
     currentTokens += tokens;
+    start = end;
   }
   if (current.length > 0) chunks.push(current);
   return chunks.length > 0 ? chunks : [[]];
@@ -189,11 +199,34 @@ function projectToolMessages(messages: UnifiedMessage[], maxChars = 2_000): Unif
   );
 }
 
-function buildRetryTranscript(messages: UnifiedMessage[]): string {
-  // Serialize every non-system message, including complete text and tool inputs.
-  // JSON lines preserve role/ID associations without native tool-pairing constraints.
-  // Escaping angle brackets prevents transcript content from closing its boundary.
+function buildRetryTranscript(messages: UnifiedMessage[], limit?: number): string {
+  // 首次文本重试保留正文和工具参数；二次超限才缩减，保留各条的角色、关联 id 和首尾。
+  function shorten(value: string) {
+    if (!limit || value.length <= limit) return value;
+    const half = Math.floor(limit / 2);
+    return `${value.slice(0, half)}\n[...${value.length - half * 2} characters omitted...]\n${value.slice(-half)}`;
+  }
   const transcript = projectToolMessages(filterSystemMessages(messages), 500)
+    .map((message) => {
+      if (message.role === 'user' && message.images?.length) {
+        return {
+          role: message.role,
+          content: shorten(message.content),
+          omittedImages: message.images.length,
+        };
+      }
+      if (!limit) return message;
+      if (message.role === 'assistant')
+        return {
+          ...message,
+          content: message.content && shorten(message.content),
+          toolCalls: message.toolCalls?.map((call) => ({
+            ...call,
+            arguments: shorten(call.arguments),
+          })),
+        };
+      return { ...message, content: shorten(message.content) };
+    })
     .map((message) => JSON.stringify(message).replaceAll('<', '\\u003c').replaceAll('>', '\\u003e'))
     .join('\n');
   return [
@@ -208,7 +241,12 @@ function buildRetryTranscript(messages: UnifiedMessage[]): string {
 export interface CompactionLlmInput {
   conversationMessages: UnifiedMessage[];
   nativePrefix?: CompactionRequestPrefix & {
+    /** 仅待压的历史；切批、重试和质量校验都以此为界。 */
     messages: Message[];
+    /** 自动压缩可选：已发送的完整历史，包含待压范围以外的只读保留区。 */
+    fullMessages?: Message[];
+    /** 与 messages 一一对应的未剪枝历史；不能用独立投影的 conversationMessages 按下标切尾。 */
+    unifiedMessages?: UnifiedMessage[];
   };
   route: ModelRouteConfig;
   /** Session ID for prompt cache key routing. */
@@ -232,8 +270,94 @@ export interface CompactionLlmResult {
   summary: string;
   cacheReadTokens?: number;
   cacheWriteTokens?: number;
+  /** 普通输入，不重复计入缓存读取或写入。 */
   inputTokens: number;
   outputTokens: number;
+}
+
+type CompactionMode = 'full' | 'prefix' | 'split' | 'dedicated' | 'transcript' | 'reduced';
+type UpstreamUsage = Parameters<NonNullable<RunUpstreamStreamInput['onFinish']>>[0]['usage'];
+
+function readUsage(usage: UpstreamUsage) {
+  const token = (value?: number) => (value === normalizeTokenCount(value) ? value : undefined);
+  const cacheReadTokens = token(
+    usage.inputTokenDetails?.cacheReadTokens ?? usage.cachedInputTokens,
+  );
+  const cacheWriteTokens = token(usage.inputTokenDetails?.cacheWriteTokens);
+  const fresh = token(usage.nonCachedInputTokens);
+  const total = token(usage.inputTokens);
+  // inputTokens 已含缓存。部分中转的 nonCachedInputTokens 只减了读取，不能再重计写入。
+  const cached =
+    cacheReadTokens !== undefined && cacheWriteTokens !== undefined
+      ? cacheReadTokens + cacheWriteTokens
+      : undefined;
+  return {
+    totalInputTokens:
+      total ?? (fresh !== undefined && cached !== undefined ? fresh + cached : undefined),
+    inputTokens: total !== undefined && cached !== undefined ? token(total - cached) : fresh,
+    cacheReadTokens,
+    cacheWriteTokens,
+    outputTokens: token(usage.outputTokens),
+  };
+}
+
+interface CompactionAttempt {
+  mode: CompactionMode;
+  chunk: number;
+  usage?: ReturnType<typeof readUsage>;
+}
+
+/** 一次实际发送一个槽，即使摘要被拒绝也保留其用量；任何一批缺报时该项总数未知。 */
+function aggregateUsage(attempts: CompactionAttempt[], route: ModelRouteConfig) {
+  function sum(key: keyof ReturnType<typeof readUsage>) {
+    let total = 0;
+    for (const attempt of attempts) {
+      const count = attempt.usage?.[key];
+      if (count === undefined) return null;
+      total += count;
+    }
+    return attempts.length ? total : null;
+  }
+  const totalInputTokens = sum('totalInputTokens');
+  const inputTokens = sum('inputTokens');
+  const outputTokens = sum('outputTokens');
+  const cacheReadTokens = sum('cacheReadTokens');
+  const cacheWriteTokens = sum('cacheWriteTokens');
+  // 通用计价器缺价时会回落到普通输入价；这里不能把推测的价格作为压缩开销记录。
+  const priced = (count: number, price?: number) =>
+    count === 0 ||
+    (normalizeTokenCount(count) === count && normalizeOptionalTokenPrice(price) !== undefined);
+  const costUsd =
+    inputTokens !== null &&
+    outputTokens !== null &&
+    cacheReadTokens !== null &&
+    cacheWriteTokens !== null &&
+    priced(inputTokens, route.inputPricePerMillion) &&
+    priced(outputTokens, route.outputPricePerMillion) &&
+    priced(cacheReadTokens, route.cacheReadPricePerMillion) &&
+    priced(cacheWriteTokens, route.cacheWritePricePerMillion)
+      ? calculateTokenUsageCost({
+          ...route,
+          inputTokens,
+          outputTokens,
+          cacheReadTokens,
+          cacheWriteTokens,
+        })
+      : null;
+  return {
+    requests: attempts.length,
+    missingUsage: attempts.filter((attempt) => !attempt.usage).length,
+    totalInputTokens,
+    inputTokens,
+    cacheReadTokens,
+    cacheWriteTokens,
+    outputTokens,
+    cacheReadRatio:
+      totalInputTokens && cacheReadTokens !== null && cacheReadTokens <= totalInputTokens
+        ? cacheReadTokens / totalInputTokens
+        : null,
+    costUsd,
+  };
 }
 
 /**
@@ -427,6 +551,7 @@ class CompactionAbortError extends Error {
 interface DeadlineBudget {
   signal: AbortSignal;
   remainingMs: () => number;
+  beginAttempt: (mode: CompactionMode) => CompactionAttempt;
 }
 
 interface CompactionBudget extends DeadlineBudget {
@@ -448,6 +573,7 @@ function withChunkBudget(
   const chunkDeadline = performance.now() + chunkLimitMs;
   return {
     signal: budget.signal,
+    beginAttempt: budget.beginAttempt,
     remainingMs: () => {
       const totalRemaining = budget.remainingMs();
       const chunkRemaining = Math.ceil(chunkDeadline - performance.now());
@@ -485,38 +611,191 @@ function isPtlError(error: unknown): boolean {
   );
 }
 
-/**
- * 跑单批摘要：先按 PTL 做一次文本转录重试，再对瞬时失败做有界指数退避。
- *
- * 两层重试的顺序不可颠倒 —— PTL 是「请求本身太大」，换成文本转录才可能成功；
- * 429/5xx 是「这次没成功但可以再问」，两者混在一起重试只会浪费预算。
- */
-async function runCompactionChunk(
-  input: CompactionLlmInput,
+class InvalidSummaryError extends CompactionLlmError {}
+
+/** 原生前缀和重建请求共用退避；超长请求必须先改变输入，不能原样重发。 */
+async function withTransientRetry(
   budget: DeadlineBudget,
-  callBudget: CompactionCallBudget,
+  attempt: () => Promise<CompactionLlmResult>,
 ): Promise<CompactionLlmResult> {
   let transientAttempt = 0;
   for (;;) {
     try {
-      try {
-        return await callCompactionLlmOnce(input, budget, callBudget);
-      } catch (error: unknown) {
-        budget.remainingMs();
-        if (isPtlError(error)) {
-          return await callCompactionLlmOnce(input, budget, callBudget, true);
-        }
-        throw error;
-      }
+      return await attempt();
     } catch (error: unknown) {
       budget.remainingMs();
-      if (!isRetryableTransientError(error) || transientAttempt >= MAX_TRANSIENT_RETRIES) {
+      if (
+        isPtlError(error) ||
+        !isRetryableTransientError(error) ||
+        transientAttempt >= MAX_TRANSIENT_RETRIES
+      ) {
         throw error;
       }
       await waitForRetry(resolveRetryDelayMs(error, transientAttempt), budget.signal);
       budget.remainingMs();
       transientAttempt += 1;
     }
+  }
+}
+
+function runCompactionChunk(
+  input: CompactionLlmInput,
+  budget: DeadlineBudget,
+  callBudget: CompactionCallBudget,
+): Promise<CompactionLlmResult> {
+  // 一旦原始请求过大，后续瞬时重试也只发文本，不重复触发相同的溢出。
+  let transcript: string | undefined;
+  let reduced = false;
+  return withTransientRetry(budget, async () => {
+    for (;;) {
+      try {
+        return await callCompactionLlmOnce(input, budget, callBudget, transcript, reduced);
+      } catch (error: unknown) {
+        budget.remainingMs();
+        if (reduced || !isPtlError(error)) throw error;
+        if (transcript === undefined) {
+          transcript = buildRetryTranscript(input.conversationMessages);
+          continue;
+        }
+        // 仅在能实质缩小时再试一次，不让小请求反复撞到同一上限。
+        // 普通大小的工具参数保持完整，只对超长字段做最后一次有损降级。
+        const limit = Math.min(8_192, Math.max(512, callBudget.inputTokens));
+        const smaller = buildRetryTranscript(input.conversationMessages, limit);
+        if (smaller.length > transcript.length * 0.75) throw error;
+        transcript = smaller;
+        reduced = true;
+      }
+    }
+  });
+}
+
+/** 提示词和主会话 envelope 都占窗口；只允许在完整工具组之间截断历史。 */
+function* nativeCompactionPlans(input: CompactionLlmInput, callBudget: CompactionCallBudget) {
+  const prefix = input.nativePrefix;
+  if (!prefix) return;
+  const {
+    system,
+    tools,
+    thinking,
+    messages,
+    fullMessages,
+    unifiedMessages,
+    firstHistoryMessageId,
+  } = prefix;
+  const matched = countMatchingPrefixMessages(prefix, input.route, messages, firstHistoryMessageId);
+  if (!matched) return;
+
+  const instruction = [
+    COMPACTION_SYSTEM_PROMPT,
+    buildCompactionUserPrompt({ previousSummary: input.previousSummary }),
+  ].join('\n\n');
+  const prompt = (retained: number) =>
+    unifiedConversationToNativeMessages([
+      {
+        role: 'user',
+        content:
+          retained === 0
+            ? instruction
+            : `${instruction}\n\n范围限制（适用于以上所有章节）：仅总结前 ${messages.length} 条历史消息。本指令之前的最后 ${retained} 条消息仅供参考，将原样保留，不要写入摘要，也不要据此更新锚点或待办。`,
+      },
+    ]);
+  const window =
+    positiveInteger(input.route.contextWindowOverride) ??
+    positiveInteger(input.route.contextWindow) ??
+    DEFAULT_COMPACTION_CONTEXT_WINDOW;
+  const limit = window - callBudget.outputTokens - Math.min(2_048, Math.ceil(window * 0.02));
+  const estimateRequest = (request: Message[]) =>
+    estimateProviderRequestTokens({ system, tools: tools ?? [], messages: request });
+  const plan = (
+    mode: CompactionMode,
+    request: Message[],
+    count: number,
+    chunks: UnifiedMessage[][],
+  ) => ({
+    request: {
+      mode,
+      system,
+      tools,
+      thinking,
+      messages: request,
+      preserveRequestPrefix: true,
+      compactedHistoryTokens: estimateModelMessagesTokens(messages.slice(0, count)),
+    },
+    chunks,
+  });
+
+  // 两段分别与同一份连续指纹全匹配，才能证明保留区紧跟待压历史且整段已发送。
+  // 保留区不参与切批。完整请求 PTL 后仅移除保留区，仍限制为最多两种原生请求。
+  let count = messages.length;
+  let sentFull = false;
+  if (
+    fullMessages &&
+    matched === count &&
+    fullMessages.length > count &&
+    fullMessages.length === prefix.messageFingerprints.length &&
+    fullMessages[count]?.role !== 'tool' &&
+    countMatchingPrefixMessages(prefix, input.route, fullMessages, firstHistoryMessageId) ===
+      fullMessages.length
+  ) {
+    const full = [...fullMessages, ...prompt(fullMessages.length - count)];
+    if (estimateRequest(full) <= limit) {
+      sentFull = true;
+      yield plan('full', full, count, []);
+    }
+  }
+  const suffix = prompt(0);
+  const requestFor = (size: number) => [...messages.slice(0, size), ...suffix];
+  const estimate = (size: number) => estimateRequest(requestFor(size));
+  let requestTokens = estimate(count);
+  const fits = requestTokens <= limit;
+  if (fits) yield plan('prefix', requestFor(count), count, []);
+  if (sentFull) return;
+
+  // 只在需要切尾时校验两种表示；同长度也可能是不同快照，不能错位拼接。
+  if (
+    !unifiedMessages ||
+    unifiedMessages.length !== count ||
+    !unifiedMessages.every(
+      (message, index) =>
+        JSON.stringify(unifiedConversationToNativeMessages([message])[0]) ===
+        JSON.stringify(messages[index]),
+    )
+  ) {
+    logGatewayDebug('压缩原生前缀无法安全切分', {
+      sessionId: input.sessionId,
+      requestTokens,
+      limit,
+    });
+    return;
+  }
+  // 只有 PTL 会继续迭代。初次尽可能装满，重试时再减少约 1/4 的历史，且至少退一组。
+  for (let attempt = fits ? 1 : 0; attempt <= 1; attempt++) {
+    const target =
+      attempt === 0 ? limit : requestTokens - Math.ceil((requestTokens - estimate(0)) / 4);
+    let low = 0;
+    let high = count;
+    while (low + 1 < high) {
+      const mid = Math.floor((low + high) / 2);
+      if (estimate(mid) <= target) low = mid;
+      else high = mid;
+    }
+    while (low > 0 && messages[low]?.role === 'tool') low--;
+    if (!low) {
+      logGatewayDebug('压缩原生前缀无可容纳的完整消息组', {
+        sessionId: input.sessionId,
+        requestTokens,
+        target,
+      });
+      return;
+    }
+    count = low;
+    requestTokens = estimate(count);
+    yield plan(
+      'split',
+      requestFor(count),
+      count,
+      splitConversationForCompaction(unifiedMessages.slice(count), callBudget.inputTokens),
+    );
   }
 }
 
@@ -571,9 +850,15 @@ export async function callCompactionLlm(input: CompactionLlmInput): Promise<Comp
   };
   armDeadline(timeoutMs);
   input.signal?.addEventListener('abort', cancel, { once: true });
+  const attempts: CompactionAttempt[] = [];
   const budget: CompactionBudget = {
     signal: controller.signal,
     remainingMs,
+    beginAttempt: (mode) => {
+      const attempt = { mode, chunk: chunksDone };
+      attempts.push(attempt);
+      return attempt;
+    },
     chunkLimitMs: (chunksLeftAfterThis) => {
       const remaining = remainingMs();
       if (chunksLeftAfterThis <= 0) return remaining;
@@ -591,110 +876,80 @@ export async function callCompactionLlm(input: CompactionLlmInput): Promise<Comp
   const work = Promise.resolve().then(async () => {
     remainingMs();
     const callBudget = resolveCompactionCallBudget(input.route);
-    if (
-      input.nativePrefix &&
-      matchCompactionRequestPrefix(
-        input.nativePrefix,
-        input.route,
-        input.nativePrefix.messages,
-        input.nativePrefix.firstHistoryMessageId,
-      )
-    ) {
-      const { system, tools, thinking, messages: prefix } = input.nativePrefix;
-      const messages = [
-        ...prefix,
-        ...unifiedConversationToNativeMessages([
-          {
-            role: 'user',
-            content: [
-              COMPACTION_SYSTEM_PROMPT,
-              buildCompactionUserPrompt({ previousSummary: input.previousSummary }),
-            ].join('\n\n'),
-          },
-        ]),
-      ];
-      const window =
-        positiveInteger(input.route.contextWindowOverride) ??
-        positiveInteger(input.route.contextWindow) ??
-        DEFAULT_COMPACTION_CONTEXT_WINDOW;
-      const headroom = Math.min(2_048, Math.ceil(window * 0.02));
-      if (
-        estimateProviderRequestTokens({ system, messages, tools: tools ?? [] }) +
-          callBudget.outputTokens +
-          headroom <=
-        window
-      ) {
-        // 前缀直通分支是**单次**调用，不切批。这里先把进度标成 1/1，
-        // 否则该分支被中断时日志会显示 `chunksTotal: 0`，读起来像「一批都没开始」。
-        chunksTotal = 1;
-        try {
-          return await generateCompactionSummary(input, budget, callBudget, {
-            // 压缩指令已在历史末尾；改动 system 会打断整段历史的前缀缓存。
-            system,
-            messages,
-            tools,
-            thinking,
-            preserveRequestPrefix: true,
-            // 前缀直通分支的 `messages` 是 native 形态，质量校验的分母仍用
-            // 「待压历史」的 unified 估算（与 map-reduce 分支同口径）。
-            compactedHistoryTokens: input.conversationMessages.reduce(
-              (sum, message) => sum + estimateUnifiedMessageTokens(message, 2_000),
-              0,
-            ),
-          });
-        } catch (error: unknown) {
-          remainingMs();
-          if (!isPtlError(error)) throw error;
-        }
+    // 原生首批与后续专用批次共用总截止时间；回退重排时不重置已消耗的时间。
+    const planChunks = (total: number) => {
+      chunksTotal = total;
+      const totalDeadlineMs = resolveTotalDeadlineMs(timeoutMs, total);
+      if (totalDeadlineMs > effectiveBudgetMs) {
+        deadline = startedAt + totalDeadlineMs;
+        effectiveBudgetMs = totalDeadlineMs;
+        armDeadline(remainingMs());
+      }
+    };
+    const nextBudget = () =>
+      withChunkBudget(
+        budget,
+        budget.chunkLimitMs(chunksTotal - chunksDone - 1),
+        `chunk ${chunksDone + 1}/${chunksTotal}`,
+      );
+    let first: CompactionLlmResult | undefined;
+    let chunks: UnifiedMessage[][] | undefined;
+    for (const native of nativeCompactionPlans(input, callBudget)) {
+      planChunks(1 + native.chunks.length);
+      const chunkBudget = nextBudget();
+      try {
+        first = await withTransientRetry(chunkBudget, () =>
+          generateCompactionSummary(input, chunkBudget, callBudget, native.request),
+        );
+        chunksDone = 1;
+        chunks = native.chunks;
+        break;
+      } catch (error: unknown) {
+        remainingMs();
+        // 工具调用、退化摘要直接改用专用请求；鉴权失败、取消或重试耗尽直接传播。
+        const ptl = isPtlError(error);
+        if (!ptl && !(error instanceof InvalidSummaryError)) throw error;
+        logGatewayDebug('压缩原生首批未完成', {
+          sessionId: input.sessionId,
+          reason: ptl ? 'ptl' : 'invalid_summary',
+        });
+        if (!ptl) break;
       }
     }
-    const chunks = splitConversationForCompaction(
-      filterSystemMessages(input.conversationMessages),
-      callBudget.inputTokens,
-    );
-    chunksTotal = chunks.length;
-    // 总截止时间按批次数放大：`COMPACTION_LLM_TIMEOUT_MS` 是「一批」的额度，
-    // 不是「整场压缩」的额度。放大后仍受 MAX（600s）夹取 ——
-    // 保留租约已改为执行期心跳续租，不再构成时长的上界。
-    const totalDeadlineMs = resolveTotalDeadlineMs(timeoutMs, chunks.length);
-    if (totalDeadlineMs > effectiveBudgetMs) {
-      const now = performance.now();
-      deadline = Math.max(deadline, now + totalDeadlineMs);
-      effectiveBudgetMs = totalDeadlineMs;
-      armDeadline(deadline - now);
+    if (!chunks) {
+      chunks = splitConversationForCompaction(
+        filterSystemMessages(input.conversationMessages),
+        callBudget.inputTokens,
+      );
+      planChunks(chunks.length);
     }
     // map-reduce：从头到尾逐批摘要，每批把上一批摘要当锚点。最后一批即最终摘要，
     // 因此「最早的需求」和「最新的状态」都在同一份摘要里，不会因为分批而丢头部。
-    let previousSummary = input.previousSummary;
-    let summary = '';
-    let inputTokens = 0;
-    let outputTokens = 0;
-    let cacheReadTokens = 0;
-    let cacheWriteTokens = 0;
-    let readsKnown = true;
-    let writesKnown = true;
-    for (const [index, chunk] of chunks.entries()) {
-      const chunksLeftAfterThis = chunks.length - index - 1;
-      // 每批拿到自己的额度：既受总剩余约束，也为后续批次留保底。
-      const chunkBudget = withChunkBudget(
-        budget,
-        budget.chunkLimitMs(chunksLeftAfterThis),
-        `chunk ${index + 1}/${chunks.length}`,
-      );
+    let summary = first?.summary ?? '';
+    let inputTokens = first?.inputTokens ?? 0;
+    let outputTokens = first?.outputTokens ?? 0;
+    let cacheReadTokens = first?.cacheReadTokens ?? 0;
+    let cacheWriteTokens = first?.cacheWriteTokens ?? 0;
+    let readsKnown = !first || first.cacheReadTokens !== undefined;
+    let writesKnown = !first || first.cacheWriteTokens !== undefined;
+    for (const chunk of chunks) {
       const result = await runCompactionChunk(
-        { ...input, conversationMessages: chunk, ...(previousSummary ? { previousSummary } : {}) },
-        chunkBudget,
+        {
+          ...input,
+          conversationMessages: chunk,
+          previousSummary: summary || input.previousSummary,
+        },
+        nextBudget(),
         callBudget,
       );
       summary = result.summary;
-      previousSummary = result.summary;
       inputTokens += result.inputTokens;
       outputTokens += result.outputTokens;
       readsKnown &&= result.cacheReadTokens !== undefined;
       writesKnown &&= result.cacheWriteTokens !== undefined;
       cacheReadTokens += result.cacheReadTokens ?? 0;
       cacheWriteTokens += result.cacheWriteTokens ?? 0;
-      chunksDone = index + 1;
+      chunksDone += 1;
     }
     if (!summary) throw new Error('Compaction LLM returned empty summary');
     return {
@@ -705,9 +960,11 @@ export async function callCompactionLlm(input: CompactionLlmInput): Promise<Comp
       ...(writesKnown ? { cacheWriteTokens } : {}),
     };
   });
+  let succeeded = false;
   try {
     const result = await Promise.race([stopPromise, work]);
     remainingMs();
+    succeeded = true;
     return result;
   } catch (error) {
     // 单批预算到期是在 `budget.remainingMs()` 里直接抛的，不经过 `stop()`，
@@ -726,6 +983,20 @@ export async function callCompactionLlm(input: CompactionLlmInput): Promise<Comp
   } finally {
     if (timer !== undefined) clearTimeout(timer);
     input.signal?.removeEventListener('abort', cancel);
+    // 同一批次的第二次及后续发送才是重试，下一批增量不是。retryUsage 是总量的子集。
+    const retries = attempts.filter(
+      (attempt, index) => attempts[index - 1]?.chunk === attempt.chunk,
+    );
+    logGatewayInfo('压缩 LLM 用量汇总', {
+      sessionId: input.sessionId,
+      model: input.route.model,
+      succeeded,
+      chunksDone,
+      chunksTotal,
+      modes: attempts.map((attempt) => attempt.mode),
+      ...aggregateUsage(attempts, input.route),
+      retryUsage: retries.length ? aggregateUsage(retries, input.route) : null,
+    });
   }
 }
 
@@ -733,7 +1004,8 @@ async function callCompactionLlmOnce(
   input: CompactionLlmInput,
   budget: DeadlineBudget,
   callBudget: CompactionCallBudget,
-  textualRetry = false,
+  textualRetry: string | undefined,
+  reduced: boolean,
 ): Promise<CompactionLlmResult> {
   budget.remainingMs();
   const userPrompt = buildCompactionUserPrompt({
@@ -741,33 +1013,31 @@ async function callCompactionLlmOnce(
   });
   const compactedMessages = textualRetry
     ? undefined
-    : microcompactMessages(
-        projectToolMessages(filterSystemMessages(input.conversationMessages)),
-        undefined,
-        {
-          ...(input.route.contextWindow ? { contextWindowTokens: input.route.contextWindow } : {}),
-          ...(input.route.contextWindowOverride
-            ? { contextWindowOverrideTokens: input.route.contextWindowOverride }
-            : {}),
-        },
-      );
+    : microcompactMessages(filterSystemMessages(input.conversationMessages), undefined, {
+        ...(input.route.contextWindow ? { contextWindowTokens: input.route.contextWindow } : {}),
+        ...(input.route.contextWindowOverride
+          ? { contextWindowOverrideTokens: input.route.contextWindowOverride }
+          : {}),
+      });
   const conversation: UnifiedMessage[] = textualRetry
     ? [
         {
           role: 'user',
-          content: `${buildRetryTranscript(input.conversationMessages)}\n\n${userPrompt}`,
+          content: `${textualRetry}\n\n${userPrompt}`,
         },
       ]
     : [...(compactedMessages?.messages ?? []), { role: 'user', content: userPrompt }];
   const messages = unifiedConversationToNativeMessages(conversation);
-  // 分母只算「真正送压的历史」：`conversation` 里除历史外只有压缩指令本身
-  // （几十 token，可忽略），system / 工具声明不在这里。
-  const compactedHistoryTokens = conversation.reduce(
-    (sum, message) => sum + estimateUnifiedMessageTokens(message, 2_000),
-    0,
-  );
+  // 分母只算实际送压的历史，排除压缩指令和上轮锚点。
+  const compactedHistoryTokens = textualRetry
+    ? Math.ceil(textualRetry.length / 4)
+    : (compactedMessages?.messages ?? []).reduce(
+        (sum, message) => sum + estimateUnifiedMessageTokens(message),
+        0,
+      );
 
   return generateCompactionSummary(input, budget, callBudget, {
+    mode: reduced ? 'reduced' : textualRetry ? 'transcript' : 'dedicated',
     system: COMPACTION_SYSTEM_PROMPT,
     messages,
     compactedHistoryTokens,
@@ -814,6 +1084,7 @@ async function generateCompactionSummary(
   budget: DeadlineBudget,
   callBudget: CompactionCallBudget,
   request: Pick<RunUpstreamStreamInput, 'system' | 'messages' | 'tools' | 'thinking'> & {
+    readonly mode: CompactionMode;
     readonly preserveRequestPrefix?: boolean;
     /**
      * 本次真正送压的历史 token（不含 system / 工具声明）。
@@ -824,13 +1095,9 @@ async function generateCompactionSummary(
   },
 ): Promise<CompactionLlmResult> {
   const timeoutMs = budget.remainingMs();
-  const providerType = input.route.providerType ?? 'openai';
-  const { headers, body, omitBodyKeys } = input.route.requestOverrides;
+  const { providerType, requestOverrides } = input.route;
+  const { headers, maxTokens } = requestOverrides;
   let text = '';
-  let inputTokens = 0;
-  let cacheReadTokens: number | undefined;
-  let cacheWriteTokens: number | undefined;
-  let outputTokens: number | undefined;
   let completed = false;
   let upstreamFailure: Error | undefined;
   const streamInput: RunUpstreamStreamInput = {
@@ -846,7 +1113,8 @@ async function generateCompactionSummary(
     messages: request.messages,
     ...(request.tools ? { tools: request.tools } : {}),
     includeToolDeclarations: request.preserveRequestPrefix === true,
-    // 重建历史时也沿用会话路由；实际可复用长度由上游按内容判断。
+    compactionFullRequest: request.mode === 'full',
+    // 重建历史时也沿用会话路由；实际可复用长度由上游按内容判断.
     ...(input.sessionId ? { sessionId: input.sessionId } : {}),
     signal: budget.signal,
     idleTimeoutMs: 0,
@@ -858,37 +1126,29 @@ async function generateCompactionSummary(
     ...(input.route.contextWindowOverride
       ? { contextWindowOverrideTokens: input.route.contextWindowOverride }
       : {}),
-    requestOverrides: {
-      ...(headers === undefined ? {} : { headers }),
-      ...(body === undefined ? {} : { body }),
-      ...(omitBodyKeys === undefined ? {} : { omitBodyKeys }),
-    },
+    // runner 优先取覆盖项的 maxTokens，不能让它绕过摘要输出上限。
+    requestOverrides:
+      maxTokens !== undefined && maxTokens > callBudget.outputTokens
+        ? { ...requestOverrides, maxTokens: callBudget.outputTokens }
+        : requestOverrides,
     providerType,
     ...(input.route.apiBaseUrl ? { baseURL: input.route.apiBaseUrl } : {}),
     ...(input.route.openaiFastMode === true ? { openaiFastMode: true } : {}),
     ...(input.route.upstreamProtocol ? { upstreamProtocol: input.route.upstreamProtocol } : {}),
     ...(request.thinking ? { thinking: request.thinking } : {}),
-    // 压缩编排已有退避策略，不能再叠加普通对话的流式重试。
+    ...(request.mode === 'full'
+      ? { cache: { tools: true, system: true, messages: { tail: 2 as const } } }
+      : {}),
+    // 压缩编排已有退避策略，不能再叠加普通对话的流式重试.
     maxRetries: 0,
     onFailure: (error) => {
       upstreamFailure = error;
     },
     onFinish: ({ usage }) => {
-      cacheReadTokens = usage.inputTokenDetails?.cacheReadTokens ?? usage.cachedInputTokens;
-      cacheWriteTokens = usage.inputTokenDetails?.cacheWriteTokens;
-      inputTokens =
-        usage.nonCachedInputTokens ??
-        Math.max(0, (usage.inputTokens ?? 0) - (cacheReadTokens ?? 0) - (cacheWriteTokens ?? 0));
-      logGatewayDebug('压缩请求缓存用量', {
-        sessionId: input.sessionId,
-        nativePrefix: !!request.preserveRequestPrefix,
-        inputTokens,
-        cacheReadTokens,
-        cacheWriteTokens,
-      });
-      outputTokens = usage.outputTokens === 0 ? 0 : positiveNumber(usage.outputTokens);
+      attempt.usage = readUsage(usage);
     },
   };
+  const attempt = budget.beginAttempt(request.mode);
   const collect = Stream.runForEach(runUpstreamStream(streamInput), (event) => {
     if (event.type === 'error') {
       return Effect.fail(
@@ -901,7 +1161,7 @@ async function generateCompactionSummary(
       (event.type === 'done' && event.stopReason === 'tool_use')
     ) {
       return Effect.fail(
-        new CompactionLlmError('Compaction LLM returned tool calls instead of a summary'),
+        new InvalidSummaryError('Compaction LLM returned tool calls instead of a summary'),
       );
     }
     if (event.type === 'done' && event.stopReason !== 'end_turn') {
@@ -930,16 +1190,17 @@ async function generateCompactionSummary(
 
   const summary = text.trim();
   if (!summary) {
-    throw new CompactionLlmError('Compaction LLM returned empty summary');
+    throw new InvalidSummaryError('Compaction LLM returned empty summary');
   }
   // Strip the <analysis> drafting scratchpad — it improves summary quality
   // but has no informational value once the summary is written.
   // Also extracts content from <summary> tags if present.
   const cleanedSummary = neutralizeCompactionControlTokens(stripAnalysisBlock(summary));
   if (!cleanedSummary) {
-    throw new CompactionLlmError('Compaction LLM returned empty summary after analysis stripping');
+    throw new InvalidSummaryError('Compaction LLM returned empty summary after analysis stripping');
   }
 
+  const { cacheReadTokens, cacheWriteTokens, outputTokens } = attempt.usage ?? {};
   const summaryTokens = outputTokens ?? Math.ceil(cleanedSummary.length / 4);
   // 退化摘要：输出远小于输入，说明模型没真的总结（返回了「以上是对话摘要」这类废话）。
   // 必须当失败：写进 marker 会把整段历史换成一句废话，且下一次压缩会以它为锚点继续退化。
@@ -947,10 +1208,14 @@ async function generateCompactionSummary(
   if (historyTokens >= DEGENERATE_CHECK_MIN_INPUT_TOKENS) {
     const degenerateFloor = Math.max(
       DEGENERATE_MIN_OUTPUT_TOKENS,
-      Math.floor(historyTokens * DEGENERATE_OUTPUT_RATIO),
+      // 大窗口配小输出上限时，线性增长的下限甚至会超过一次可生成的总量。
+      Math.min(
+        Math.floor(historyTokens * DEGENERATE_OUTPUT_RATIO),
+        Math.floor(callBudget.outputTokens / 4),
+      ),
     );
     if (summaryTokens < degenerateFloor) {
-      throw new CompactionLlmError(
+      throw new InvalidSummaryError(
         `Compaction LLM returned a degenerate summary (${summaryTokens} tokens < ${degenerateFloor} floor for ${historyTokens} history tokens)`,
       );
     }
@@ -959,7 +1224,7 @@ async function generateCompactionSummary(
   // 压缩率下限：压完没变小等于没释放空间。
   const reductionLimit = Math.floor(historyTokens * MAX_SUMMARY_REDUCTION_RATIO);
   if (historyTokens >= MIN_REDUCTION_CHECK_INPUT_TOKENS && summaryTokens > reductionLimit) {
-    throw new CompactionLlmError(
+    throw new InvalidSummaryError(
       `Compaction LLM returned insufficient reduction (${summaryTokens} tokens > ${reductionLimit} = ${historyTokens} × ${MAX_SUMMARY_REDUCTION_RATIO})`,
     );
   }
@@ -968,7 +1233,15 @@ async function generateCompactionSummary(
     summary: cleanedSummary,
     ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
     ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
-    inputTokens,
+    // 兼容返回值为成功批次的数值；缺报时只在这里估算，不写入实报统计。
+    inputTokens:
+      attempt.usage?.inputTokens ??
+      Math.max(
+        0,
+        (attempt.usage?.totalInputTokens ?? estimateModelMessagesTokens(request.messages)) -
+          (cacheReadTokens ?? 0) -
+          (cacheWriteTokens ?? 0),
+      ),
     outputTokens: summaryTokens,
   };
 }

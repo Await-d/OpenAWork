@@ -23,7 +23,11 @@ import {
   type NotificationEventsStatus,
   type WorkspaceFilesChangedFrame,
 } from '@openAwork/web-client';
-import { publishSessionRunState } from '../utils/session/session-list-events.js';
+import {
+  publishSessionCheckpoint,
+  publishSessionRunState,
+} from '../utils/session/session-list-events.js';
+import { useSessionCheckpointsStore } from './session-checkpoints.js';
 
 export interface NotificationEventsSubscription {
   /** 落库事件（脏标记）。红点用事件里的权威值即时更新，列表由订阅方拉一次 HTTP。 */
@@ -223,6 +227,10 @@ function ensureConnection(gatewayUrl: string, token: string): void {
         // `undefined`（旧网关 / 快照）与 `null`（明确无终态）的区别由 `publishSessionRunState`
         // 保留，这里原样转发，不做归一。
         publishSessionRunState(event.sessionId, event.stateStatus, event.lastTurnStatus);
+      },
+      onSessionCheckpointChanged: (event) => {
+        useSessionCheckpointsStore.getState().applyCheckpoint(event.sessionId, event.checkpoint);
+        publishSessionCheckpoint(event.sessionId, event.checkpoint);
       },
       onStatusChange: (status) => {
         setConnectionStatus(status);

@@ -4,7 +4,10 @@ import {
   readCompactionSettings,
 } from '../compaction/compaction-policy.js';
 import { sqliteGet, sqliteRun, sqliteTransaction } from '../infra/db.js';
-import { listSessionMessagesV2 } from '../message/message-v2-adapter.js';
+import {
+  listActiveSessionMessagesV2,
+  listSessionMessagesV2,
+} from '../message/message-v2-adapter.js';
 import { resolveSessionCompactionRoute } from '../routes/stream-model-route.js';
 import { executeSessionCompaction } from '../session/session-compaction.js';
 import { acquireCompactionSessionBusy } from '../session/compaction-session-busy.js';
@@ -198,7 +201,7 @@ export async function compactChannelConversation(
   if (!sessionId) {
     return { content: buildNoChannelSessionToCompressMessage(language) };
   }
-  const messages = listSessionMessagesV2({ sessionId, userId });
+  const messages = listActiveSessionMessagesV2({ sessionId, userId });
   if (messages.length < 6) {
     return { content: buildTooFewMessagesToCompressMessage(language) };
   }

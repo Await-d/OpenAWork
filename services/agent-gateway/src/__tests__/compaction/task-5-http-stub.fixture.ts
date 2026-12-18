@@ -3,6 +3,7 @@ import { createServer, type Server } from 'node:http';
 export type HttpStubResponse = {
   readonly body: string;
   readonly contentType?: string;
+  readonly onRequest?: (body: string) => void;
   readonly keepOpen?: boolean;
   readonly onResponseStarted?: () => void;
   readonly onResponseClosed?: () => void;
@@ -66,6 +67,7 @@ export async function startHttpSseStub(): Promise<HttpSseStub> {
         contentType: 'text/event-stream',
         status: 200,
       };
+      next.onRequest?.(body);
       response.writeHead(next.status, {
         'Content-Type': next.contentType ?? 'application/json',
         'Cache-Control': 'no-cache',

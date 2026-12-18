@@ -268,6 +268,13 @@ export interface ChatConversationViewProps {
    */
   onRetryStreamError?: () => void;
   /**
+   * Optional "keep going" action for the failed stream. When provided the
+   * stream-error bar shows a "继续对话" button that sends a fresh user turn
+   * so the agent resumes the interrupted work (instead of replaying the
+   * failed turn).
+   */
+  onContinueStreamError?: () => void;
+  /**
    * Optional progress text while automatic reconnect / exponential
    * backoff is in flight (e.g. "自动重连中 · 约 1.5s 后重试…").
    */
@@ -620,6 +627,7 @@ export function ChatConversationView(props: ChatConversationViewProps): React.Re
     latestUpstreamSummary,
     onDismissStreamError,
     onRetryStreamError,
+    onContinueStreamError,
     streamRetryProgress,
     sessionRunQueue,
     checkpointCount,
@@ -734,6 +742,18 @@ export function ChatConversationView(props: ChatConversationViewProps): React.Re
   } = props;
 
   const composerFeatures = buildComposerFeatures(composerExtras, webSearchAvailable);
+
+  /**
+   * 错误条上「继续对话」的忙态。
+   *
+   * 判据与 composer 发送键同源（`composerBusyState ?? remoteSessionBusyState`）：
+   * `runSendMessage` 在 `streaming` / 会话 `running` / 图片生成中会**静默返回 false**，
+   * 不置灰的话用户点下去就是「点了没作用」。
+   */
+  const streamErrorContinueDisabled =
+    streaming ||
+    (composerBusyState ?? remoteSessionBusyState) === 'running' ||
+    Boolean(imageGenerationBusy);
 
   const snapshotAwareAction = useSnapshotAwareAction({
     sessionId,
@@ -1370,6 +1390,8 @@ export function ChatConversationView(props: ChatConversationViewProps): React.Re
         latestUpstreamSummary={latestUpstreamSummary}
         onDismiss={onDismissStreamError}
         onRetry={onRetryStreamError}
+        onContinue={onContinueStreamError}
+        continueDisabled={streamErrorContinueDisabled}
         retryProgress={streamRetryProgress}
       />
 

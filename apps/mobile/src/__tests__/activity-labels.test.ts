@@ -9,8 +9,8 @@ import { resolveActivityLabel } from '../chat/activity-labels';
  * 未登记的必须原样返回（吞掉原名会让排障时对不上日志）。
  */
 describe('活动展示名', () => {
-  it('run_code 统一叫 PTC 模式，与 Web 卡片口径一致', () => {
-    expect(resolveActivityLabel('run_code')).toBe('PTC 模式');
+  it('run_code 统一叫「运行代码」，与 Web 卡片口径一致', () => {
+    expect(resolveActivityLabel('run_code')).toBe('运行代码');
   });
 
   it('未登记的工具原样返回，不改写', () => {

@@ -80,6 +80,32 @@ export interface SessionStateChangedFrame {
 /** `sessions.last_turn_status` 的取值域（与网关 `SessionTurnOutcomeValue` 一致）。 */
 export type SessionTurnOutcomeFrameValue = 'completed' | 'cancelled' | 'error';
 
+/** 会话检查点的阶段词表（与网关 `SESSION_CHECKPOINT_PHASES` 同口径）。 */
+export type SessionCheckpointFramePhase =
+  'todo' | 'in-progress' | 'in-review' | 'completed' | 'blocked';
+
+export interface SessionCheckpointFrameValue {
+  phase: SessionCheckpointFramePhase;
+  note: string;
+  nextStep?: string;
+  blockedReason?: string;
+  updatedAt: number;
+  updatedBy: 'agent' | 'user';
+}
+
+/**
+ * 会话检查点变化（agent 主动汇报 / 用户手动修正）。
+ *
+ * 与 `session.state.changed` 分开：checkpoint 不影响 attach / 忙态判定，
+ * 混用会让客户端把「只是进度更新」误读成「会话起轮」。
+ */
+export interface SessionCheckpointChangedFrame {
+  checkpoint: SessionCheckpointFrameValue | null;
+  sessionId: string;
+  timestamp: number;
+  type: 'session.checkpoint.changed';
+}
+
 /**
  * 归一化帧里的 `last_turn_status`。
  *
@@ -138,6 +164,7 @@ export interface NotificationEventsHandlers {
   /** 待发队列脏标记：调用方按 `sessionId` 过滤后重读该会话的队列全量。 */
   onComposerQueueChanged?(event: ComposerQueueChangedFrame): void;
   onError?(error: Error): void;
+  onSessionCheckpointChanged?(event: SessionCheckpointChangedFrame): void;
   onSessionStateChanged?(event: SessionStateChangedFrame): void;
   onSnapshot?(snapshot: NotificationEventsSnapshot): void;
   /** 工作区文件脏标记：调用方按 `workspaceRoot` 过滤后重读 git status。 */
@@ -331,6 +358,14 @@ export function createNotificationEventsConnection(input: {
               lastTurnStatus: parseTurnOutcome(stateFrame.lastTurnStatus),
             }),
           );
+        }
+        return;
+      }
+
+      if ((frame as { type: string }).type === 'session.checkpoint.changed') {
+        const checkpointFrame = frame as unknown as SessionCheckpointChangedFrame;
+        if (typeof checkpointFrame.sessionId === 'string') {
+          safeInvoke(() => handlers.onSessionCheckpointChanged?.(checkpointFrame));
         }
         return;
       }

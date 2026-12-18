@@ -1,6 +1,10 @@
 import { useEffect, useMemo, useState } from 'react';
+import { createComposerQueueClient, createRandomUuid } from '@openAwork/web-client';
 import { useUIStateStore } from '../../../stores/ui/uiState.js';
+import { toast } from '../../../components/common/feedback/ToastNotification.js';
 import { ReviewPanelArtifactSection } from './ReviewPanelArtifactSection.js';
+import { ReviewPanelCommentDialog } from './ReviewPanelCommentDialog.js';
+import { ReviewPanelCommentList } from './ReviewPanelCommentList.js';
 import { ReviewPanelDiffPreview } from './ReviewPanelDiffPreview.js';
 import './ReviewPanelContent.css';
 import { ReviewPanelEmptyState } from './ReviewPanelEmptyState.js';
@@ -25,11 +29,21 @@ import {
   type DiffViewMode,
   type ReviewPanelContentState,
   formatReviewPanelStatus,
+  getReviewPanelActionErrorMessage,
   selectReviewPanelFiles,
 } from './review-panel-model.js';
 import { useReviewPanelArtifacts } from './useReviewPanelArtifacts.js';
 import { useReviewPanelBlockRevert } from './use-review-panel-block-revert.js';
 import { useReviewPanelFileActions } from './use-review-panel-file-actions.js';
+import {
+  buildReviewCommentCounts,
+  computeReviewCommentAnchorHash,
+  reanchorReviewComments,
+  selectCommentsForTarget,
+  type ReviewPanelCommentTarget,
+} from './review-comment-anchor.js';
+import { sendReviewComments } from './review-comment-send.js';
+import { useReviewComments } from './use-review-comments.js';
 
 export interface FusionReviewTabProps {
   readonly changeScope: ChangeScope;
@@ -76,6 +90,8 @@ export function FusionReviewTab({
   );
   const [selectedFilePath, setSelectedFilePath] = useState<string | null>(null);
   const [reviewSection, setReviewSection] = useState<ReviewPanelSection>('files');
+  const [commentTarget, setCommentTarget] = useState<ReviewPanelCommentTarget | null>(null);
+  const [sendingComments, setSendingComments] = useState(false);
 
   useEffect(() => {
     setSelectedFilePath((previous) =>
@@ -110,6 +126,15 @@ export function FusionReviewTab({
     token,
   });
 
+  /** 行级审查评论：列表随面板/revision 拉取，增删改本地回写。 */
+  const reviewComments = useReviewComments({
+    enabled: reviewPanelOpened && reviewSection === 'files',
+    gatewayUrl,
+    revision,
+    sessionId,
+    token,
+  });
+
   /**
    * 审查操作与块回滚都会写盘，必须互斥。
    *
@@ -120,6 +145,24 @@ export function FusionReviewTab({
 
   const selectedGroup: ReviewPanelFileGroup | null =
     groups.find((group) => group.file === selectedFilePath) ?? groups[0] ?? null;
+  useEffect(() => {
+    setCommentTarget(null);
+  }, [selectedGroup?.file]);
+  const displayedComments = useMemo(
+    () =>
+      reanchorReviewComments({
+        afterText: selectedGroup?.merged.after ?? '',
+        beforeText: selectedGroup?.merged.before ?? '',
+        comments: reviewComments.comments,
+        filePath: selectedGroup?.file ?? null,
+      }),
+    [reviewComments.comments, selectedGroup],
+  );
+  const selectedFileCommentCounts = useMemo(
+    () => buildReviewCommentCounts(displayedComments, selectedGroup?.file ?? null),
+    [displayedComments, selectedGroup],
+  );
+  const commentRequestId = selectedGroup?.entries.at(-1)?.requestId ?? null;
   /**
    * 当前文件的「保留 / 撤销」可用性。
    *
@@ -135,6 +178,96 @@ export function FusionReviewTab({
         ? formatReviewPanelGroupStatus(groups)
         : formatReviewPanelStatus(activeState, changeScope);
   const actionableCount = selectReviewPanelPendingGroups(groups).length;
+
+  function requestComment(target: ReviewPanelCommentTarget): void {
+    if (commentRequestId === null) {
+      toast('当前文件还没有可锚定的变更记录，暂时无法评论。', 'warning');
+      return;
+    }
+    setCommentTarget(target);
+  }
+
+  async function createComment(body: string): Promise<void> {
+    if (selectedGroup === null || commentTarget === null || commentRequestId === null) {
+      return;
+    }
+    try {
+      await reviewComments.createComment({
+        anchorHash: computeReviewCommentAnchorHash({
+          side: commentTarget.side,
+          text: commentTarget.text,
+        }),
+        anchorText: commentTarget.text,
+        body,
+        filePath: selectedGroup.file,
+        lineEnd: commentTarget.lineNumber,
+        lineStart: commentTarget.lineNumber,
+        requestId: commentRequestId,
+        side: commentTarget.side,
+      });
+      setCommentTarget(null);
+      toast('已添加审查评论。', 'success');
+    } catch (error) {
+      toast(`保存评论失败：${getReviewPanelActionErrorMessage(error, '请稍后重试')}`, 'error');
+    }
+  }
+
+  async function updateCommentStatus(
+    commentId: string,
+    status: 'open' | 'resolved',
+  ): Promise<void> {
+    try {
+      await reviewComments.updateComment(commentId, { status });
+    } catch (error) {
+      toast(
+        `${status === 'resolved' ? '解决' : '重新打开'}评论失败：${getReviewPanelActionErrorMessage(error, '请稍后重试')}`,
+        'error',
+      );
+    }
+  }
+
+  async function deleteComment(commentId: string): Promise<void> {
+    try {
+      await reviewComments.deleteComment(commentId);
+    } catch (error) {
+      toast(`删除评论失败：${getReviewPanelActionErrorMessage(error, '请稍后重试')}`, 'error');
+    }
+  }
+
+  async function sendCommentsToSession(): Promise<void> {
+    if (!token || !sessionId) {
+      toast('会话上下文缺失，无法发送审查意见。', 'warning');
+      return;
+    }
+    setSendingComments(true);
+    try {
+      const client = createComposerQueueClient(gatewayUrl);
+      const sent = await sendReviewComments({
+        comments: displayedComments,
+        enqueue: async (text) => {
+          await client.enqueue(token, sessionId, {
+            attachmentItems: [],
+            itemId: createRandomUuid(),
+            requiresAttachmentRebind: false,
+            text,
+          });
+        },
+        markSent: (commentIds) => reviewComments.markSent(commentIds),
+      });
+      setSendingComments(false);
+      if (sent > 0) {
+        toast(`已发送 ${sent} 条审查意见到会话。`, 'success');
+      }
+    } catch (error) {
+      setSendingComments(false);
+      toast(`发送审查意见失败：${getReviewPanelActionErrorMessage(error, '请稍后重试')}`, 'error');
+    }
+  }
+
+  const targetComments =
+    selectedGroup !== null && commentTarget !== null
+      ? selectCommentsForTarget(displayedComments, selectedGroup.file, commentTarget)
+      : [];
 
   const sectionCounts: Record<ReviewPanelSection, number | null> = {
     artifacts:
@@ -215,6 +348,15 @@ export function FusionReviewTab({
                 canReject={selectedActionState !== null && !selectedActionState.rejectDisabled}
                 diffViewMode={diffViewMode}
                 fileGroups={groups}
+                lineComments={
+                  selectedGroup !== null && commentRequestId !== null
+                    ? {
+                        counts: selectedFileCommentCounts,
+                        disabled: reviewBusy,
+                        onRequestComment: requestComment,
+                      }
+                    : undefined
+                }
                 onAccept={() => {
                   if (selectedGroup !== null) {
                     actions.acceptGroup(selectedGroup);
@@ -238,6 +380,23 @@ export function FusionReviewTab({
                 selectedGroup={selectedGroup}
               />
             </div>
+            <ReviewPanelCommentList
+              busy={reviewComments.mutating || sendingComments}
+              comments={displayedComments}
+              onDelete={(commentId) => {
+                void deleteComment(commentId);
+              }}
+              onReopen={(commentId) => {
+                void updateCommentStatus(commentId, 'open');
+              }}
+              onResolve={(commentId) => {
+                void updateCommentStatus(commentId, 'resolved');
+              }}
+              onSend={() => {
+                void sendCommentsToSession();
+              }}
+              sending={sendingComments}
+            />
           </>
         ) : (
           <ReviewPanelEmptyState>
@@ -245,6 +404,27 @@ export function FusionReviewTab({
           </ReviewPanelEmptyState>
         )}
       </div>
+      {commentTarget !== null && selectedGroup !== null ? (
+        <ReviewPanelCommentDialog
+          busy={reviewComments.mutating}
+          comments={targetComments}
+          filePath={selectedGroup.file}
+          onClose={() => setCommentTarget(null)}
+          onCreate={(body) => {
+            void createComment(body);
+          }}
+          onDelete={(commentId) => {
+            void deleteComment(commentId);
+          }}
+          onReopen={(commentId) => {
+            void updateCommentStatus(commentId, 'open');
+          }}
+          onResolve={(commentId) => {
+            void updateCommentStatus(commentId, 'resolved');
+          }}
+          target={commentTarget}
+        />
+      ) : null}
     </>
   );
 }

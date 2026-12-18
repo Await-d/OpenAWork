@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { useDisplayPreferencesStore } from '../../../../stores/settings/display-preferences.js';
 
 interface MediaArtifactMockState {
   loading: boolean;
@@ -79,6 +80,24 @@ function getLightboxButton(name: string): HTMLButtonElement {
   if (!(button instanceof HTMLButtonElement)) throw new Error(`查看器按钮未渲染：${name}`);
   return button;
 }
+
+// 卡片在本地图集场景下必须展开：一级折叠现在跟偏好走（默认折叠），
+// 这些用例验证的是展开体里的图集交互，所以基线设成「展开」。
+beforeEach(() => {
+  useDisplayPreferencesStore.setState({
+    toolCallsExpandedByDefault: true,
+    toolExpandedOverrides: {
+      bash: false,
+      fileEdit: true,
+      fileRead: false,
+      mcp: false,
+      skill: false,
+      web: false,
+      batch: false,
+      other: true,
+    },
+  });
+});
 
 afterEach(() => {
   cleanup();
@@ -182,5 +201,69 @@ describe('ExtractVideoFrameToolCard 帧图集查看器', () => {
     );
 
     expect(document.querySelector('.image-lightbox')).toBeNull();
+  });
+  describe('ExtractVideoFrameToolCard 一级折叠跟偏好走', () => {
+    function collapsePrefs(): void {
+      useDisplayPreferencesStore.setState({
+        executionTraceMode: 'collapse-after-answer',
+        toolCallsExpandedByDefault: false,
+        toolExpandedOverrides: {
+          bash: false,
+          fileEdit: false,
+          fileRead: false,
+          mcp: false,
+          skill: false,
+          web: false,
+          batch: false,
+          other: false,
+        },
+      });
+    }
+
+    function cardHeader(): HTMLElement {
+      const header = document.querySelector<HTMLElement>('.tool-call-block-header');
+      if (!header) throw new Error('卡片标题行未渲染');
+      return header;
+    }
+
+    it('默认偏好为折叠时只渲染标题行，帧缩略图不进 DOM', () => {
+      collapsePrefs();
+      const { container } = render(
+        <ExtractVideoFrameToolCard input={{}} output={frameOutput(2)} />,
+      );
+
+      // 折叠态保留标题行与体量提示（「2 帧」pill），但正文不渲染。
+      expect(cardHeader().getAttribute('aria-expanded')).toBe('false');
+      expect(container.querySelector('.tool-call-block-chevron')?.textContent).toBe('▸');
+      expect(container.querySelector('[data-frame-index="0"]')).toBeNull();
+    });
+
+    it('点标题行可展开，再点收回（手动覆盖优先）', () => {
+      collapsePrefs();
+      const { container } = render(
+        <ExtractVideoFrameToolCard input={{}} output={frameOutput(2)} />,
+      );
+
+      fireEvent.click(cardHeader());
+      expect(container.querySelector('[data-frame-index="0"]')).toBeTruthy();
+      expect(cardHeader().getAttribute('aria-expanded')).toBe('true');
+
+      fireEvent.click(cardHeader());
+      expect(container.querySelector('[data-frame-index="0"]')).toBeNull();
+    });
+
+    it('切到「完全不折叠」档时已挂载的卡片立即展开', () => {
+      collapsePrefs();
+      const { container } = render(
+        <ExtractVideoFrameToolCard input={{}} output={frameOutput(2)} />,
+      );
+      expect(container.querySelector('[data-frame-index="0"]')).toBeNull();
+
+      act(() => {
+        useDisplayPreferencesStore.setState({ executionTraceMode: 'never-collapse' });
+      });
+
+      expect(container.querySelector('[data-frame-index="0"]')).toBeTruthy();
+    });
   });
 });

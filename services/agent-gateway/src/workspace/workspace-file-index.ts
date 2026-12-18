@@ -11,7 +11,7 @@
  */
 
 import { promises as fsp, type Dirent } from 'node:fs';
-import { basename, join, relative, resolve } from 'node:path';
+import { join, relative, resolve } from 'node:path';
 import { createAgentIgnoreManager, defaultIgnoreManager } from '@openAwork/agent-core';
 import type { AgentIgnoreManager } from '@openAwork/agent-core';
 import { WORKSPACE_SEARCH_IGNORED_DIRS } from './workspace-ignored-dirs.js';
@@ -123,6 +123,10 @@ function clampMaxEntries(maxEntries: number | undefined): number {
  * - 目录、符号链接、忽略集合命中项、`shouldIgnore` 断言命中项都不返回；
  * - `files.length === maxEntries` 后不再收集，若仍能发现下一个文件则
  *   `truncated: true`。
+ *
+ * 默认的 `shouldIgnore` 只认**安全策略**（`shouldProtect`：内置敏感模式 + `.agentignore`
+ * + 全局 + runtime），**不看 `.gitignore`**——后者只表达「不进版本库」，不决定
+ * 工作台里的可见性。
  */
 export async function collectWorkspaceFileIndex(
   input: CollectWorkspaceFileIndexInput,
@@ -130,7 +134,7 @@ export async function collectWorkspaceFileIndex(
   const { rootPath } = input;
   const maxEntries = clampMaxEntries(input.maxEntries);
   const shouldIgnore =
-    input.shouldIgnore ?? ((path: string) => defaultIgnoreManager.shouldIgnore(path));
+    input.shouldIgnore ?? ((path: string) => defaultIgnoreManager.shouldProtect(path));
   const files: string[] = [];
   let visited = 0;
 
@@ -173,84 +177,6 @@ export async function collectWorkspaceFileIndex(
   }
 
   return { files, truncated: false, visited };
-}
-
-/** 显式 `@dir/` 前缀的临时索引：不读写根索引缓存，也不把 gitignored 文件并入默认索引。 */
-export async function collectExplicitWorkspaceFileIndex(input: {
-  rootPath: string;
-  ignoreRoot: string;
-  relativePrefix: string;
-}): Promise<CachedWorkspaceFileIndex> {
-  const normalizedPrefix = input.relativePrefix.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
-  const prefixRoot = resolve(input.rootPath, normalizedPrefix);
-  if (
-    !isSamePathOrAncestor(input.rootPath, prefixRoot) ||
-    isSamePathOrAncestor(prefixRoot, input.rootPath)
-  ) {
-    throw new Error('Explicit workspace search prefix must be a child directory of the workspace.');
-  }
-
-  let stat;
-  try {
-    stat = await fsp.stat(prefixRoot);
-  } catch {
-    return {
-      rootPath: prefixRoot,
-      files: [],
-      directories: [],
-      truncated: false,
-      builtAt: Date.now(),
-    };
-  }
-  if (!stat.isDirectory()) {
-    return {
-      rootPath: prefixRoot,
-      files: [],
-      directories: [],
-      truncated: false,
-      builtAt: Date.now(),
-    };
-  }
-
-  const [canonicalRoot, canonicalPrefix] = await Promise.all([
-    fsp.realpath(input.rootPath),
-    fsp.realpath(prefixRoot),
-  ]);
-  if (
-    !isSamePathOrAncestor(canonicalRoot, canonicalPrefix) ||
-    isSamePathOrAncestor(canonicalPrefix, canonicalRoot)
-  ) {
-    throw new Error('Explicit workspace search prefix resolves outside its workspace root.');
-  }
-
-  const ignoreManager = await getWorkspaceIgnoreManager(input.ignoreRoot);
-  const collected = await collectWorkspaceFileIndex({
-    rootPath: canonicalPrefix,
-    maxEntries: WORKSPACE_FILE_INDEX_MAX_ENTRIES,
-    shouldIgnore: (absolutePath) => {
-      if (WORKSPACE_SEARCH_IGNORED_DIRS.has(basename(absolutePath))) return true;
-      if (ignoreManager.shouldProtect(absolutePath)) return true;
-      return ignoreManager.shouldIgnore(absolutePath, { scope: 'explicit-directory' });
-    },
-  });
-  const entries = buildWorkspaceFileIndexEntries(collected.files);
-  const rootRelative = relative(input.rootPath, prefixRoot).replaceAll('\\', '/');
-  const withWorkspacePrefix = (path: string): string => `${rootRelative}/${path}`;
-  return {
-    rootPath: input.rootPath,
-    files: entries.files.map((entry) => {
-      const relativePath = withWorkspacePrefix(entry.relativePath);
-      return {
-        ...entry,
-        relativePath,
-        lowerPath: relativePath.toLowerCase(),
-        depth: relativePath.split('/').length,
-      };
-    }),
-    directories: entries.directories.map(withWorkspacePrefix),
-    truncated: collected.truncated,
-    builtAt: Date.now(),
-  };
 }
 
 export interface WorkspaceFileIndexEntry {
@@ -490,7 +416,7 @@ async function buildWorkspaceFileIndex(
   const ignoreManager = await getWorkspaceIgnoreManager(input.ignoreRoot ?? rootPath);
   const collected = await collectWorkspaceFileIndex({
     rootPath,
-    shouldIgnore: (absolutePath) => ignoreManager.shouldIgnore(absolutePath),
+    shouldIgnore: (absolutePath) => ignoreManager.shouldProtect(absolutePath),
   });
   const { files, directories } = buildWorkspaceFileIndexEntries(collected.files);
   const previous = fileIndexCache.get(cacheKey);

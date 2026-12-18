@@ -3,9 +3,12 @@ import type { ChatToolPart } from '../../conversation-runtime/messages/support.j
 import type { GroupedPart } from '../session/parts-grouping-helper.js';
 import {
   groupExecutionSegments,
+  groupProcessItemsIntoRuns,
   hasForcedVisibleProcessItem,
   isCompactionEventItem,
   isForcedVisibleProcessItem,
+  mergeProcessSegmentsForCompactStats,
+  type ExecutionSegment,
   type ExecutionProcessItem,
 } from './group-execution-segments.js';
 
@@ -46,7 +49,7 @@ function toolGroup(calls: ChatToolPart[]): Extract<GroupedPart, { type: 'tool-gr
   };
 }
 
-function event(id: string, payload: unknown): GroupedPart {
+function event(id: string, payload: unknown): Extract<GroupedPart, { type: 'event' }> {
   return { type: 'event', part: { type: 'event', id, payload } };
 }
 
@@ -182,6 +185,21 @@ describe('isForcedVisibleProcessItem', () => {
     expect(isForcedVisibleProcessItem(item)).toBe(false);
   });
 
+  test('includeFailures: false 时失败工具不算强制可见（「简洁」档据此可折叠）', () => {
+    const failed = toolSingle('t1', { isError: true, status: 'failed' });
+    if (failed.type !== 'tool-single') throw new Error('unreachable');
+    expect(isForcedVisibleProcessItem(failed)).toBe(true);
+    expect(isForcedVisibleProcessItem(failed, { includeFailures: false })).toBe(false);
+
+    // 其余必须可见项（运行中 / 待审批 / 提问 / compaction）不受影响。
+    const running = toolSingle('t2', { status: 'running' });
+    const pending = toolSingle('t3', { pendingPermissionRequestId: 'req-1' });
+    const question = toolSingle('q1', { toolName: 'question', status: 'completed' });
+    for (const item of [running, pending, question]) {
+      expect(isForcedVisibleProcessItem(item, { includeFailures: false })).toBe(true);
+    }
+  });
+
   /**
    * `isError` 与 `status` 是两个独立信号：前者来自工具结果的错误信封，后者来自调用生命周期。
    * 设置页对「简洁」档承诺「待审批 / 失败的工具仍会显示」，只认 `isError` 会让
@@ -249,5 +267,135 @@ describe('isForcedVisibleProcessItem', () => {
 
     expect(hasForcedVisibleProcessItem(idle)).toBe(false);
     expect(hasForcedVisibleProcessItem(busy)).toBe(true);
+  });
+});
+
+describe('mergeProcessSegmentsForCompactStats', () => {
+  test('多个过程段合并到首个过程段位置，正文段位置不变', () => {
+    const raw = groupExecutionSegments([
+      toolSingle('t1'),
+      toolSingle('t2'),
+      text('tx1', '过渡语'),
+      toolSingle('t3'),
+    ]);
+    expect(raw.map((s) => s.kind)).toEqual(['process', 'text', 'process']);
+
+    const merged = mergeProcessSegmentsForCompactStats(raw);
+    // 段数变少：第二个过程段被吸收，正文段保留在原来的相对次序。
+    expect(merged.map((s) => s.kind)).toEqual(['process', 'text']);
+    const first = merged[0];
+    if (first?.kind !== 'process') throw new Error('unreachable');
+    expect(first.items).toHaveLength(3);
+    expect(first.collapsible).toBe(true);
+    expect(merged[1]?.kind === 'text' && merged[1].part.text).toBe('过渡语');
+  });
+
+  test('过程段 <= 1 时返回同一数组引用（不触发无谓重渲）', () => {
+    const none = groupExecutionSegments([text('tx1', '仅正文')]);
+    expect(mergeProcessSegmentsForCompactStats(none)).toBe(none);
+
+    const single = groupExecutionSegments([toolSingle('t1'), text('tx1', '总结')]);
+    expect(mergeProcessSegmentsForCompactStats(single)).toBe(single);
+  });
+
+  test('合并后 collapsible 按总项数重算（两段各 1 项也能折叠）', () => {
+    const raw = groupExecutionSegments([toolSingle('t1'), text('tx1', '过渡'), toolSingle('t2')]);
+    // 两段各自单项（collapsible=false），合并后总项数 2 必可折叠。
+    expect(
+      raw.filter((s) => s.kind === 'process').every((s) => s.kind === 'process' && !s.collapsible),
+    ).toBe(true);
+
+    const merged = mergeProcessSegmentsForCompactStats(raw);
+    const processSegments = merged.filter((s) => s.kind === 'process');
+    expect(processSegments).toHaveLength(1);
+    expect(processSegments[0]?.kind === 'process' && processSegments[0].collapsible).toBe(true);
+  });
+
+  test('不修改入参（只读派生）', () => {
+    const raw = groupExecutionSegments([toolSingle('t1'), text('tx1', '过渡'), toolSingle('t2')]);
+    const snapshot: ExecutionSegment[] = JSON.parse(JSON.stringify(raw)) as ExecutionSegment[];
+    mergeProcessSegmentsForCompactStats(raw);
+    expect(JSON.parse(JSON.stringify(raw))).toEqual(snapshot);
+  });
+});
+
+// ── 「连续同类」run 聚合（「简洁」档展开体）──────────────────────
+//
+// 段是**正文**切出来的边界；段内部还要再按「连续同类」聚一次，否则一个跑了十几项
+// 的段展开后仍是一串同级条目，思考与工具彼此没有分界。
+
+describe('groupProcessItemsIntoRuns', () => {
+  test('类型变化即切 run：思考 / 工具 / 思考 → 三个 run', () => {
+    const runs = groupProcessItemsIntoRuns([
+      reasoning('r1'),
+      reasoning('r2'),
+      toolSingle('t1'),
+      reasoning('r3'),
+    ]);
+
+    expect(runs.map((run) => run.kind)).toEqual(['thought', 'tool', 'thought']);
+    expect(runs[0]?.items.map((item) => item.type)).toEqual(['reasoning', 'reasoning']);
+    expect(runs[1]?.items).toHaveLength(1);
+    expect(runs[2]?.items).toHaveLength(1);
+  });
+
+  test('工具组与单个工具同类：read → tool-group(read) 不切 run', () => {
+    const runs = groupProcessItemsIntoRuns([
+      toolSingle('t1'),
+      toolGroup([tool('g1'), tool('g2')]),
+      toolSingle('t2'),
+    ]);
+
+    expect(runs).toHaveLength(1);
+    expect(runs[0]?.kind).toBe('tool');
+    expect(runs[0]?.items).toHaveLength(3);
+  });
+
+  test('事件自成一类：工具 → 事件 → 工具 → 三个 run', () => {
+    const runs = groupProcessItemsIntoRuns([
+      toolSingle('t1'),
+      event('e1', { kind: 'task', status: 'completed' }),
+      toolSingle('t2'),
+    ]);
+
+    expect(runs.map((run) => run.kind)).toEqual(['tool', 'event', 'tool']);
+  });
+
+  test('run key 取 run 内首项的稳定标识（展开 / 收起不重建子树）', () => {
+    const runs = groupProcessItemsIntoRuns([reasoning('r1'), reasoning('r2'), toolSingle('t1')]);
+
+    expect(runs[0]?.key).toBe('run:thought:r1');
+    expect(runs[1]?.key).toBe('run:tool:t1');
+  });
+
+  test('空入参返回空数组（不凭空造 run）', () => {
+    expect(groupProcessItemsIntoRuns([])).toEqual([]);
+  });
+
+  test('空思考块不产出 run，也不切断两侧的同类 run', () => {
+    // 12 轮工具的常态：每轮一个空思考块 + 一个工具。空思考若自成一 run，
+    // 展开体里就是一串只有「思考」二字、点开什么都没有的空行。
+    const runs = groupProcessItemsIntoRuns([
+      reasoning('r1', ''),
+      toolSingle('t1'),
+      reasoning('r2', '   '),
+      toolSingle('t2'),
+    ]);
+
+    expect(runs.map((run) => run.kind)).toEqual(['tool']);
+    expect(runs[0]?.items.map((item) => item.type)).toEqual(['tool-single', 'tool-single']);
+  });
+
+  test('全是空思考块时返回空数组（不渲染任何 run）', () => {
+    expect(groupProcessItemsIntoRuns([reasoning('r1', ''), reasoning('r2', '  ')])).toEqual([]);
+  });
+
+  test('不修改入参（run 内是原元素引用，只读派生）', () => {
+    const items: ExecutionProcessItem[] = [reasoning('r1'), reasoning('r2'), toolSingle('t1')];
+    const snapshot = JSON.parse(JSON.stringify(items)) as unknown[];
+    const runs = groupProcessItemsIntoRuns(items);
+
+    expect(runs[0]?.items[0]).toBe(items[0]);
+    expect(JSON.parse(JSON.stringify(items))).toEqual(snapshot);
   });
 });

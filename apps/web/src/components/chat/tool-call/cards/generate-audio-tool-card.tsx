@@ -1,8 +1,10 @@
 import { resolveToolVisualStatus, type ToolCallCardProps } from '@openAwork/shared-ui';
 import { useMemo } from 'react';
+import { useToolExpandDefault } from '../../../../stores/settings/use-tool-expand-default.js';
 import { AudioContentBlock } from '../../media/audio-content-block.js';
 import { ToolIcon } from '../display/tool-icon.js';
 import { formatElapsed } from '../shared/format.js';
+import { useToolCallExpandState } from '../shared/use-tool-call-expand-state.js';
 
 interface GenerateAudioResult {
   success?: boolean;
@@ -52,13 +54,27 @@ export function GenerateAudioToolCard({
   const textPreview = text.length > 50 ? `${text.slice(0, 50)}…` : text;
   const voice = typeof input.voice === 'string' ? input.voice : 'zh-CN-XiaoxiaoNeural';
 
+  // 一级折叠必须跟偏好走：这层曾经根本不存在，`visualState !== 'running'` 直接把
+  // 音频铺出来，于是「简洁」/「折叠」档对这张卡完全无效。
+  const shouldExpandByDefault = useToolExpandDefault()('generate_audio');
+  const [open, toggleOpen] = useToolCallExpandState({
+    shouldAutoExpand: false,
+    shouldExpandByDefault,
+  });
+
   return (
     <div
       className="tool-call-block"
       data-tool-status={visualState}
       style={{ overflow: 'hidden', paddingLeft: 0 }}
     >
-      <div className="tool-call-block-header" style={{ cursor: 'default', minHeight: 32 }}>
+      <button
+        type="button"
+        className="tool-call-block-header"
+        onClick={toggleOpen}
+        aria-expanded={open}
+        style={{ minHeight: 32 }}
+      >
         <ToolIcon toolName="generate_audio" status={visualState} size={14} />
         <span
           className="tool-call-block-title"
@@ -90,9 +106,10 @@ export function GenerateAudioToolCard({
         {visualState !== 'running' && durationMs != null && durationMs > 0 && (
           <span className="tool-call-block-elapsed">{formatElapsed(durationMs)}</span>
         )}
-      </div>
+        <span className="tool-call-block-chevron">{open ? '▾' : '▸'}</span>
+      </button>
 
-      {visualState !== 'running' && (
+      {open && visualState !== 'running' && (
         <div style={{ padding: '6px 12px 10px', display: 'flex', flexDirection: 'column', gap: 8 }}>
           {isError && (
             <div style={{ color: 'var(--fg-complement)', fontSize: 12 }}>

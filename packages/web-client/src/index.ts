@@ -79,6 +79,9 @@ export type {
   NotificationEventsStatus,
   WorkspaceFilesChangeReason,
   WorkspaceFilesChangedFrame,
+  SessionCheckpointChangedFrame,
+  SessionCheckpointFramePhase,
+  SessionCheckpointFrameValue,
   SessionStateChangedFrame,
   SessionTurnOutcomeFrameValue,
 } from './infra/notification-events.js';
@@ -366,6 +369,17 @@ export type {
   SessionTodo,
   SessionTodoLanes,
   SessionTruncateMessagesResult,
+  SessionWorkspaceBinding,
+  SessionWorktreeCleanupResult,
+  SessionWorktreeCreateInput,
+  SessionWorktreeCreateJob,
+  SessionWorktreeCreateJobStatus,
+  SessionWorktreeCreateJobStep,
+  SessionWorktreeImportResult,
+  SessionWorktreeIncludeResult,
+  SessionWorktreeInspection,
+  SessionWorktreeProvisionRollback,
+  SessionWorktreeUncommittedCopyResult,
   SessionTurnDiffFileSummary,
   SessionTurnDiffReadModel,
   SessionTurnsPage,
@@ -388,6 +402,7 @@ export type {
   WorkspaceClient,
   WorkspaceFileContent,
   WorkspaceFileReadOptions,
+  WorkspaceFileWriteOptions,
   WorkspaceTreeReadOptions,
   WorkspaceFileSearch,
   WorkspaceFileSearchLoadResult,
@@ -402,6 +417,12 @@ export type {
   WorkspaceBatchDeleteEntryResult,
   WorkspaceBatchDeleteResult,
   WorkspaceValidateResult,
+  WorkspaceWorktreeEntry,
+  WorkspaceWorktreeGcEntry,
+  WorkspaceWorktreeGcInput,
+  WorkspaceWorktreeGcResponse,
+  WorkspaceWorktreeListResponse,
+  WorkspaceWorktreeRemoveResult,
   SessionWorkspaceUpdateResponse,
 } from './infra/workspace.js';
 
@@ -507,6 +528,16 @@ export type {
 } from './infra/storage-maintenance.js';
 export { createDispatchesClient } from './infra/dispatches.js';
 export type { DispatchesClient } from './infra/dispatches.js';
+export { createTaskPoolClient } from './infra/task-pool.js';
+export type {
+  ListTaskPoolOptions,
+  TaskPoolClient,
+  TaskPoolCountsView,
+  TaskPoolItemView,
+  TaskPoolKind,
+  TaskPoolPageView,
+  TaskPoolStatusBucket,
+} from './infra/task-pool.js';
 export type { MessageLimitsClient, MessageLimitsSnapshot } from './infra/message-limits.js';
 export type {
   SessionAutoDeleteBounds,
@@ -580,6 +611,56 @@ export type {
   DesktopControlTypeInput,
   DesktopControlWaitInput,
 } from './infra/desktop-control.js';
+
+export { createBotsClient } from './infra/bots.js';
+export type {
+  BotAuditLogView,
+  BotDetailView,
+  BotHomeItemView,
+  BotHomeResponseView,
+  BotHomeView,
+  BotStatus,
+  BotTriggerType,
+  BotTriggerView,
+  BotView,
+  BotWhoCanAskRuleView,
+  BotWhoCanAskSubjectType,
+  BotsClient,
+  CreateBotInput,
+  CreateBotTriggerInput,
+  UpdateBotInput,
+} from './infra/bots.js';
+
+export { createCompareClient } from './infra/compare.js';
+export type {
+  CompareCandidateInput,
+  CompareCandidateResultView,
+  CompareClient,
+  CompareLimitsView,
+  CompareModelOptionView,
+  CompareRunInput,
+  CompareRunView,
+  CompetitionCandidateStateView,
+  CompetitionCandidateStatusView,
+  CompetitionChooseResultView,
+  CompetitionCleanupResultView,
+  CompetitionDiffFileView,
+  CompetitionDiffSummaryView,
+  CompetitionPermissionModeView,
+  CompetitionRecordView,
+  CompetitionStatusView,
+  StartCompetitionInput,
+} from './infra/compare.js';
+
+export { createHostsClient } from './infra/hosts.js';
+export type {
+  BindSessionHostInput,
+  BindSessionHostResult,
+  HostKind,
+  HostStatus,
+  HostSummary,
+  HostsClient,
+} from './infra/hosts.js';
 
 export { createSshClient } from './infra/ssh.js';
 export type {
@@ -789,3 +870,15 @@ export type {
   SnapshotTreeScopeKind,
   SnapshotTreesClient,
 } from './session/snapshot-trees.js';
+
+export { createReviewCommentsClient } from './session/review-comments.js';
+export type {
+  CreateSessionReviewCommentInput,
+  ListSessionReviewCommentsOptions,
+  SessionReviewCommentAnchorStatus,
+  SessionReviewCommentSide,
+  SessionReviewCommentStatus,
+  SessionReviewCommentView,
+  SessionReviewCommentsClient,
+  UpdateSessionReviewCommentInput,
+} from './session/review-comments.js';

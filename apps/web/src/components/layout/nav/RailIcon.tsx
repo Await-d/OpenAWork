@@ -20,14 +20,17 @@ export interface RailGroup {
 export const railLabelCn: Record<string, string> = {
   About: '关于',
   Agents: '智能体',
+  Bots: '数字同事',
   Channels: '渠道',
   Chat: '对话',
+  Compare: '模型对比',
   Dispatches: '个人派工',
   Images: '图像',
   Schedules: '定时任务',
   Sessions: '会话',
   Settings: '设置',
   Skills: '技能',
+  Tasks: '任务池',
   Team: '团队',
   Templates: '模板',
   Usage: '用量',
@@ -52,8 +55,11 @@ export const railGroups: readonly RailGroup[] = [
       { to: '/workflows', label: 'Workflows' },
       { to: '/schedules', label: 'Schedules' },
       { to: '/dispatches', label: 'Dispatches' },
+      { to: '/tasks', label: 'Tasks' },
+      { to: '/compare', label: 'Compare' },
       { to: '/skills', label: 'Skills' },
       { to: '/agents', label: 'Agents' },
+      { to: '/bots', label: 'Bots' },
     ],
   },
   {
@@ -70,6 +76,9 @@ export const railGroups: readonly RailGroup[] = [
 /** 顶部区块导航项：定时任务 / 技能 / 智能体 */
 export const TOP_NAV_ITEMS: NavItem[] = [
   { to: '/dispatches', label: '个人派工', iconKey: 'Dispatches' },
+  { to: '/tasks', label: '任务池', iconKey: 'Tasks' },
+  { to: '/compare', label: '模型对比', iconKey: 'Compare' },
+  { to: '/bots', label: '数字同事', iconKey: 'Bots' },
   { to: '/schedules', label: '定时任务', iconKey: 'Schedules' },
   { to: '/skills', label: '技能', iconKey: 'Skills' },
   { to: '/agents', label: '智能体', iconKey: 'Agents' },
@@ -99,8 +108,28 @@ const I = ({ d, children }: { d?: string; children?: React.ReactNode }) => (
 
 export function railIcon(label: string) {
   switch (label) {
+    case 'Tasks':
     case 'Dispatches':
       return <I d="M4 5h16v14H4zM8 9h8m-8 3h8m-8 3h4" />;
+    case 'Bots':
+      return (
+        <I>
+          <rect x="4" y="8" width="16" height="12" rx="3" />
+          <path d="M12 4v4" />
+          <circle cx="12" cy="4" r="1.5" />
+          <circle cx="9" cy="14" r="1" />
+          <circle cx="15" cy="14" r="1" />
+        </I>
+      );
+    case 'Compare':
+      return (
+        <I>
+          <rect x="3" y="5" width="7" height="14" rx="1.5" />
+          <rect x="14" y="5" width="7" height="14" rx="1.5" />
+          <line x1="6" y1="9" x2="7" y2="9" />
+          <line x1="17" y1="9" x2="18" y2="9" />
+        </I>
+      );
     case 'Chat':
       return <I d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />;
     case 'Images':

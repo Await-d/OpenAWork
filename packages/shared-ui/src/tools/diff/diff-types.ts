@@ -76,6 +76,20 @@ export interface UnifiedDisplayRow {
 }
 
 /**
+ * unified 行级评论入口。
+ *
+ * `lineNumber` / `side` 决定评论锚点：删除行记旧侧，新增与上下文行记新侧。
+ * `count > 0` 时行尾按钮常显并显示评论数；否则只在行 hover / 聚焦时出现。
+ */
+export interface UnifiedRowLineComment {
+  count: number;
+  disabled?: boolean;
+  lineNumber: number;
+  onRequest: () => void;
+  side: 'old' | 'new';
+}
+
+/**
  * 变更块头只在「**任一侧**行数达到该阈值」时显示。
  *
  * 为什么不是「两侧总和」：`1 删 1 增` 的总和正好是 2，会误撞上阈值，于是单行替换

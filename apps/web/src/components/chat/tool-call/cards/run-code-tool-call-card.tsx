@@ -5,6 +5,8 @@ import { resolveToolVisualStatus, type ToolCallCardProps } from '@openAwork/shar
 import { ToolIcon } from '../display/tool-icon.js';
 import { ToolApprovalActions } from '../shared/tool-approval-actions.js';
 import { useToolCallExpandState } from '../shared/use-tool-call-expand-state.js';
+import { ToolCardExpansionProvider } from '../shared/tool-card-expansion.js';
+import { useToolExpandDefault } from '../../../../stores/settings/use-tool-expand-default.js';
 import { buildToolFailureView } from '../shared/tool-failure-view.js';
 import { RunCodeCallList, type FullOutputState } from './run-code/call-list.js';
 import { RunCodeCallTimeline } from './run-code/call-timeline.js';
@@ -17,6 +19,7 @@ import {
   resolveRunCodeHeadline,
   type RunCodeCallRow,
 } from './run-code/view-model.js';
+import { RUN_CODE_DISPLAY_NAME } from '../shared/tool-call-presentation.js';
 
 /**
  * `run_code`（PTC）的专属卡片。
@@ -42,6 +45,17 @@ import {
  *
  * 卡片本身还支持整体收起（点标题行）：连续多次 PTC 调用时，收起态仍带着结论
  * 首行摘要，扫列表就能看出每次跑成了什么。
+ *
+ * ## 两层折叠与「显示偏好」的关系
+ *
+ * 两层都跟 `useToolExpandDefault()`（设置里的折叠档位 / 类别开关 / 全局开关）走：
+ * 整卡是「这张卡要不要摊开」，详情是「过程（代码 / 日志 / 子调用）要不要摊开」——
+ * 任一层次写死，档位名与观感就对不上（两者都踩过这个坑）。
+ *
+ * 强制展开只加在**整卡**这一层：正在执行 / 待审批属于「必须让用户看见」，否则看不到
+ * 进度、点不到批准。详情不需要这一层——执行中的实时行与代码本就摊在详情之外
+ *（见 `showLiveRows` / `showLiveCode`）。用户点标题行 / 点「展开详情」是手动覆盖，
+ * 优先级与其它卡片一致。
  */
 
 async function loadSubCallFullOutput(input: {
@@ -206,13 +220,34 @@ export function RunCodeToolCallCard({
   const view = buildRunCodeView({ input, output, visualState, durationMs });
   const headline = resolveRunCodeHeadline(view);
   const elapsedLabel = formatRunCodeElapsed(view.elapsedMs);
+  // 详情的展开态必须跟着显示偏好走（`useToolExpandDefault`）。写死 `false` 的后果是：
+  // 设置里选「完全不折叠」时，过程段确实平铺了，但 PTC 卡仍旧只给结论，代码 / 日志 /
+  // 子调用一个都看不见 —— 档位名与观感直接对不上。batch / block / inline / computer_use /
+  // web_search 都已接这条口径，此前只有这里漏了。
+  //
+  // `shouldAutoExpand` 保持 `false`：本卡在执行中已经把实时行与代码直接摊开
+  // （见 `showLiveRows` / `showLiveCode`），不需要「因正在跑而强制展开详情」这一层；
+  // 偏好值变化仍由 `useToolCallExpandState` 内部的偏好分支负责即时生效。
+  const shouldExpandByDefault = useToolExpandDefault()('run_code');
   const [detailsOpen, toggleDetails] = useToolCallExpandState({
     shouldAutoExpand: false,
-    shouldExpandByDefault: false,
+    shouldExpandByDefault,
   });
   // 卡片整体折叠：与「详情」是两层。收起时只剩标题行 + 结论摘要，用于
   // 「一屏里跑了很多次 PTC」时把版面还给正文。
-  const [cardOpen, setCardOpen] = useState(true);
+  //
+  // 这层**必须跟偏好走**——曾经写成 `useState(true)` 的裸硬编码，结果「简洁」/「折叠」
+  // 等所有设置对 PTC 卡的一级（整卡）形态全部失效：执行完一律整卡撑开，用户只能逐张点。
+  // 三个输入沿用 `useToolCallExpandState` 的同一口径：
+  // - `shouldAutoExpand`：正在执行 / 待审批 / 失败属于「必须让用户看见」（否则看不到
+  //   进度、点不到批准、看不出失败原因），强制展开；
+  // - `shouldExpandByDefault`：偏好的默认展开值；
+  // - 用户手动点标题行 = 手动覆盖，优先级与其它卡片一致。
+  const shouldAutoExpand = visualState === 'running' || view.pendingApproval;
+  const [cardOpen, toggleCard] = useToolCallExpandState({
+    shouldAutoExpand,
+    shouldExpandByDefault,
+  });
 
   // 执行中且结论未出：实时行与代码直接摊开（不塞进折叠区），否则用户只能
   // 盯着「执行中…」干等。完成后重新收进详情，把版面让给结论。
@@ -252,10 +287,10 @@ export function RunCodeToolCallCard({
         type="button"
         className="tool-call-run-code-header"
         aria-expanded={cardOpen}
-        onClick={() => setCardOpen((previous) => !previous)}
+        onClick={toggleCard}
       >
         <ToolIcon kind={kind} toolName="run_code" status={visualState} size={13} />
-        <span className="tool-call-run-code-name">PTC 模式</span>
+        <span className="tool-call-run-code-name">{RUN_CODE_DISPLAY_NAME}</span>
         {visualState === 'running' && <span className="tool-call-run-code-spinner" aria-hidden />}
         <span className="tool-call-run-code-meta">{view.headerMeta}</span>
         {/* 收起态的结论摘要：这是「看不到效果如何」的直接对症——扫列表就能看出
@@ -357,27 +392,32 @@ export function RunCodeToolCallCard({
             </button>
           )}
 
+          {/* 详情区展开后，它自己就是那唯一一次披露动作：包上 provider 之后，里面的
+              嵌套预览（子调用行）不再各自要求第二次点击，与 batch 子行 / grouped pill
+              同一口径（见 `shared/tool-card-expansion.tsx`）。 */}
           {detailsOpen && (
-            <div className="tool-call-run-code-details">
-              <RunCodeCallTimeline segments={view.timeline} totalMs={view.timelineTotalMs} />
-              {/* 执行中已经在上面铺过代码，这里不重复。 */}
-              {view.code.length > 0 && !showLiveCode && (
-                <section>
-                  <div className="tool-call-run-code-result-label">代码</div>
-                  <RunCodeCodeBlock text={view.code} highlight />
-                </section>
-              )}
-              {view.logs.length > 0 && (
-                <section>
-                  <div className="tool-call-run-code-result-label">日志</div>
-                  <RunCodeCodeBlock
-                    text={view.logs.join('\n')}
-                    label={view.logsTruncated > 0 ? `已省略 ${view.logsTruncated} 条` : undefined}
-                  />
-                </section>
-              )}
-              {!showLiveRows && callList}
-            </div>
+            <ToolCardExpansionProvider>
+              <div className="tool-call-run-code-details">
+                <RunCodeCallTimeline segments={view.timeline} totalMs={view.timelineTotalMs} />
+                {/* 执行中已经在上面铺过代码，这里不重复。 */}
+                {view.code.length > 0 && !showLiveCode && (
+                  <section>
+                    <div className="tool-call-run-code-result-label">代码</div>
+                    <RunCodeCodeBlock text={view.code} highlight />
+                  </section>
+                )}
+                {view.logs.length > 0 && (
+                  <section>
+                    <div className="tool-call-run-code-result-label">日志</div>
+                    <RunCodeCodeBlock
+                      text={view.logs.join('\n')}
+                      label={view.logsTruncated > 0 ? `已省略 ${view.logsTruncated} 条` : undefined}
+                    />
+                  </section>
+                )}
+                {!showLiveRows && callList}
+              </div>
+            </ToolCardExpansionProvider>
           )}
         </>
       )}

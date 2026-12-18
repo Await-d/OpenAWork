@@ -49,7 +49,8 @@ export function resolveFusionBrowserPreviewRoute(
 }
 
 export interface OpenFusionBrowserPreviewOptions {
-  readonly workspacePath?: string | null;
+  /** 浏览器预览的会话作用域键（一次性打开请求按会话隔离，见 resolveBrowserPreviewScopeKey）。 */
+  readonly browserScopeKey?: string | null;
   readonly browserPreviewUrl: string | null;
   readonly collapseWorkspaceToPanel: () => void;
   readonly dockOwnsWorkspacePanels: boolean;
@@ -74,7 +75,7 @@ export function useOpenFusionBrowserPreview(
 ): (url?: string, mode?: BrowserOpenMode) => void {
   return (url, mode = 'currentTab') => {
     if (url !== undefined) {
-      if (options.workspacePath) requestBrowserOpen(options.workspacePath, url, mode);
+      if (options.browserScopeKey) requestBrowserOpen(options.browserScopeKey, url, mode);
       options.setBrowserPreviewUrl(url);
     }
     const route = resolveFusionBrowserPreviewRoute({

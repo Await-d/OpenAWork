@@ -59,6 +59,8 @@ import { buildFileDiff } from '../tools/file-diff-format.js';
 import { registerSessionSharedReadRoutes } from './session-shared-read-routes.js';
 import { registerSessionClientErrorRoutes } from './session-client-error-routes.js';
 import { registerSessionComposerInputHistoryRoutes } from './session-composer-input-history.js';
+import { registerSessionReviewCommentsRoutes } from './session-review-comments.js';
+import { registerSessionCheckpointRoutes } from './session-checkpoint.js';
 import { registerSessionTurnRoutes } from './session-turns.js';
 import { registerSessionComposerQueueRoutes } from './session-composer-queue.js';
 import { buildSessionTaskProjection, type SessionTaskResponse } from './session-task-projection.js';
@@ -85,9 +87,12 @@ import {
   normalizeIncomingSessionMetadata,
   normalizeSshRemoteWorkingDirectory,
   parseSessionMetadataJson,
+  readSessionCheckpoint,
   sanitizeSessionMetadataJson,
   validateSessionMetadataPatch,
 } from '../session/session-workspace-metadata.js';
+import { publishSessionCheckpointChangedEvent } from '../session/session-checkpoint-events-bus.js';
+import { syncSessionCheckpointBlockedNotification } from '../session/session-checkpoint-notification.js';
 import { isSourceManagedSessionMetadata } from '../session/session-runtime-policy.js';
 import { getSshService } from '../ssh/ssh-service.js';
 import { renameSessionTitle } from '../session/session-title.js';
@@ -2676,6 +2681,8 @@ export async function sessionsRoutes(app: FastifyInstance): Promise<void> {
   await registerSessionClientErrorRoutes(app);
   await registerSessionComposerQueueRoutes(app);
   await registerSessionComposerInputHistoryRoutes(app);
+  await registerSessionReviewCommentsRoutes(app);
+  await registerSessionCheckpointRoutes(app);
   await registerSessionTurnRoutes(app);
 
   app.get(
@@ -4216,6 +4223,7 @@ export async function sessionsRoutes(app: FastifyInstance): Promise<void> {
       let nextMetadataJson: string | null = null;
       let pendingSshConnectionId: string | null = null;
       let pendingSshUnbind = false;
+      let pendingCheckpointChanged = false;
       if (body.metadata !== undefined) {
         const metadataPatch = validateSessionMetadataPatch(body.metadata);
         if (!metadataPatch.success) {
@@ -4224,6 +4232,16 @@ export async function sessionsRoutes(app: FastifyInstance): Promise<void> {
             error: SESSION_ROUTE_ERROR_MESSAGES.metadataInvalid,
             issues: metadataPatch.error.issues,
           });
+        }
+        // `updatedAt` / `updatedBy` 只由服务端写：PATCH 里带这两个字段是为了复用
+        // 同一份 zod schema，进入合并前强制覆盖成「用户此刻操作」。
+        if (metadataPatch.data.checkpoint !== undefined) {
+          metadataPatch.data.checkpoint = {
+            ...metadataPatch.data.checkpoint,
+            updatedAt: Date.now(),
+            updatedBy: 'user',
+          };
+          pendingCheckpointChanged = true;
         }
         const currentMetadata = parseSessionMetadataJson(session.metadata_json);
         // 来源托管会话（渠道 / 定时任务）的对话模式由来源侧配置决定，网页端一律不得改写：
@@ -4338,6 +4356,24 @@ export async function sessionsRoutes(app: FastifyInstance): Promise<void> {
           "UPDATE sessions SET metadata_json = ?, updated_at = datetime('now') WHERE id = ? AND user_id = ?",
           [nextMetadataJson, sessionId, user.sub],
         );
+      }
+
+      if (pendingCheckpointChanged && nextMetadataJson !== null) {
+        const checkpoint = readSessionCheckpoint(parseSessionMetadataJson(nextMetadataJson));
+        publishSessionCheckpointChangedEvent({
+          checkpoint,
+          sessionId,
+          timestamp: Date.now(),
+          type: 'session.checkpoint.changed',
+          userId: user.sub,
+        });
+        if (checkpoint) {
+          syncSessionCheckpointBlockedNotification({
+            checkpoint,
+            sessionId,
+            userId: user.sub,
+          });
+        }
       }
 
       // Workspace metadata may have changed (working directory etc).

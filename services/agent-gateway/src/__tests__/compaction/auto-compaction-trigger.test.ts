@@ -49,6 +49,7 @@ vi.mock('../../infra/db.js', () => ({
 
 vi.mock('../../message/message-v2-adapter.js', () => ({
   listSessionMessagesV2: mocks.listSessionMessagesV2,
+  listActiveSessionMessagesV2: mocks.listSessionMessagesV2,
 }));
 
 vi.mock('../../provider/model-router.js', () => ({
@@ -339,11 +340,12 @@ describe('自动压缩续跑', () => {
       ...baseContext(),
       round: 2,
       lastRoundUsage: {
-        inputTokens: 80_000,
+        inputTokens: 90_000,
         outputTokens: 5_000,
       },
     });
 
+    // 100K 窗口 − max(8%, 8K)=8K ⇒ 阈值 92K；上一轮 95K 已越过。
     expect(result).toEqual({
       triggered: true,
       metadataJson: '{"lastCompactionLlmSummary":"最新摘要"}',
@@ -430,8 +432,8 @@ describe('自动压缩续跑', () => {
   });
 
   it('达阈值但上游未报错时直接产出摘要，不得用 reactive 丢最老 20% 轮次', async () => {
-    // Given：100K 窗口、无 maxOutputTokens → outputReserve 20K、buffer 16K，
-    // 阈值落在 80K。98K 已超阈值，但上游这一轮是正常结束（没有 context-limit 报错）。
+    // Given：100K 窗口、无 maxOutputTokens → buffer max(8%, 8K)=8K，
+    // 阈值落在 92K。98K 已超阈值，但上游这一轮是正常结束（没有 context-limit 报错）。
     const messages = [
       textMessage('user-old', 'user', '旧问题'),
       textMessage('assistant-old', 'assistant', '旧回答'),

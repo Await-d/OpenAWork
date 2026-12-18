@@ -6,6 +6,7 @@ import type {
   DiffSideKind,
   InlineSegment,
   UnifiedDisplayRow,
+  UnifiedRowLineComment,
 } from './diff-types.js';
 import { composeLineDecorations } from './line-decoration.js';
 
@@ -175,14 +176,16 @@ export function ChangeBlockHeader({ action, block, minimal }: ChangeBlockHeaderP
 
 export interface UnifiedRowCellProps {
   anchor?: boolean;
+  lineComment?: UnifiedRowLineComment;
   minimal: boolean;
   row: UnifiedDisplayRow;
   tokens?: readonly DiffTokenSpan[];
 }
 
-/** unified 视图的一行：旧行号 | 新行号 | ± | 内容。 */
+/** unified 视图的一行：旧行号 | 新行号 | ± | 内容 |（可选）行评论入口。 */
 export function UnifiedRowCell({
   anchor,
+  lineComment,
   minimal,
   row,
   tokens: highlightTokens,
@@ -215,14 +218,15 @@ export function UnifiedRowCell({
 
   return (
     <div
+      className="diff-unified-row"
       data-diff-anchor={anchor ? 'true' : undefined}
       data-diff-row={row.kind}
       data-diff-block={row.blockId}
       style={{
         display: 'grid',
-        gridTemplateColumns: minimal
-          ? '40px 40px 16px minmax(0, 1fr)'
-          : '44px 44px 18px minmax(0, 1fr)',
+        gridTemplateColumns:
+          (minimal ? '40px 40px 16px minmax(0, 1fr)' : '44px 44px 18px minmax(0, 1fr)') +
+          (lineComment === undefined ? '' : ' 28px'),
         alignItems: 'stretch',
         minWidth: 0,
         background: sideBackground(row.kind),
@@ -286,6 +290,29 @@ export function UnifiedRowCell({
       >
         {renderLineContent(row.text, row.segments, highlightTokens, row.kind)}
       </pre>
+      {lineComment !== undefined && (
+        <div
+          style={{
+            alignItems: 'center',
+            display: 'flex',
+            justifyContent: 'center',
+            padding: '0 2px',
+            userSelect: 'none',
+          }}
+        >
+          <button
+            aria-label={`第 ${lineComment.lineNumber} 行（${lineComment.side === 'old' ? '旧' : '新'}侧）评论`}
+            className="diff-line-comment-button"
+            data-has-comments={lineComment.count > 0 ? 'true' : undefined}
+            disabled={lineComment.disabled}
+            onClick={lineComment.onRequest}
+            title={lineComment.count > 0 ? `查看 / 添加评论（${lineComment.count}）` : '添加评论'}
+            type="button"
+          >
+            {lineComment.count > 0 ? lineComment.count : '+'}
+          </button>
+        </div>
+      )}
     </div>
   );
 }

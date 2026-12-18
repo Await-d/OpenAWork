@@ -9,6 +9,7 @@
  */
 import { AgentTaskManagerImpl } from '@openAwork/agent-core';
 import { withTaskGraphMutex } from '../../task/task-graph-mutex.js';
+import { deferCompactionWrite } from '../../compaction/compaction-write-barrier.js';
 import type { RunEvent } from '@openAwork/shared';
 import { sqliteGet, sqliteRun } from '../../infra/db.js';
 import {
@@ -328,6 +329,8 @@ export function syncParentTaskToolResult(input: {
   errorMessage?: string;
   parentSessionId: string;
   parentToolReference?: TaskParentToolReference;
+  /** 启动扫描补投时，释放压缩屏障后仍要重新核对派发与交付状态。 */
+  shouldWrite?: () => boolean;
   reason?: string;
   requestedSkills?: string[];
   result?: string;
@@ -336,9 +339,26 @@ export function syncParentTaskToolResult(input: {
   taskId: string;
   timeoutSource?: ChildSessionTimeoutSource;
   userId: string;
-}): void {
-  if (!input.parentToolReference) {
-    return;
+}): boolean {
+  if (!input.parentToolReference || input.shouldWrite?.() === false) {
+    return false;
+  }
+  const parentToolResultClientRequestId = createTaskToolResultClientRequestId(
+    input.parentToolReference.clientRequestId,
+    input.parentToolReference.toolCallId,
+  );
+  // 屏障去重键：与请求键无关，只是同一父工具结果的补投标识。
+  const deferredWriteId = `tool:${parentToolResultClientRequestId}`;
+  if (
+    deferCompactionWrite(
+      { sessionId: input.parentSessionId, userId: input.userId },
+      deferredWriteId,
+      (batch) => {
+        if (syncParentTaskToolResult(input)) batch.historyChanged = true;
+      },
+    )
+  ) {
+    return false;
   }
 
   const parentSession = sqliteGet<{ id: string }>(
@@ -346,7 +366,7 @@ export function syncParentTaskToolResult(input: {
     [input.parentSessionId, input.userId],
   );
   if (!parentSession) {
-    return;
+    return false;
   }
 
   const terminalMessage =
@@ -374,10 +394,6 @@ export function syncParentTaskToolResult(input: {
     taskId: input.taskId,
     timeoutSource: input.timeoutSource,
   });
-  const parentToolResultClientRequestId = createTaskToolResultClientRequestId(
-    input.parentToolReference.clientRequestId,
-    input.parentToolReference.toolCallId,
-  );
   appendSessionMessage({
     sessionId: input.parentSessionId,
     userId: input.userId,
@@ -413,6 +429,7 @@ export function syncParentTaskToolResult(input: {
     }),
     { clientRequestId: parentToolResultClientRequestId },
   );
+  return true;
 }
 
 export function buildTaskUpdateEvent(input: {

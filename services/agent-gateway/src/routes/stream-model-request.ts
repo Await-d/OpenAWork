@@ -7,7 +7,10 @@ import { resolveEffectiveContextWindow } from '../compaction/context-window-reso
 import { stripMediaPayloadsForEstimate } from '../compaction/media-payload-estimate.js';
 import { createHash } from 'node:crypto';
 import type { UnifiedMessage } from '../message/message-to-model-messages.js';
-import { boundSubagentNotices } from '../message/subagent-notice-budget.js';
+import {
+  boundSubagentNotices,
+  type NoticeBudgetDecisions,
+} from '../message/subagent-notice-budget.js';
 import { extractNativeSystemFromUnifiedMessages } from '../v2-runtime/upstream/native-message-bridge.js';
 
 /** Fallback usage estimate for providers that do not report token counts. */
@@ -160,7 +163,14 @@ export function estimateRequestTokensFromMeasuredAnchor(input: {
   );
 }
 
+function estimateToolOutputTokens(content: string): number {
+  return estimateTokensWithCjkWeight(JSON.stringify(stripMediaPayloadsForEstimate(content)));
+}
+
 export function buildBudgetedModelRequest(input: {
+  budgetDecisions?: NoticeBudgetDecisions;
+  replayBudget?: ReadonlyMap<string, 'reference' | 'drop'>;
+  onConverted?: (message: UnifiedMessage) => void;
   hasCompactionPreflight?: boolean;
   messages: UnifiedMessage[];
   tools: unknown;
@@ -209,10 +219,14 @@ export function buildBudgetedModelRequest(input: {
       });
       return Math.max(0, inputLimit - headroom - baselineTokens);
     },
-    (content) =>
-      estimateTokensWithCjkWeight(JSON.stringify(stripMediaPayloadsForEstimate(content))),
+    estimateToolOutputTokens,
+    input.replayBudget
+      ? { replay: input.replayBudget }
+      : input.budgetDecisions
+        ? { record: input.budgetDecisions }
+        : undefined,
   );
 
   // Keep leading system prompts in the native client's dedicated system slot.
-  return extractNativeSystemFromUnifiedMessages(bounded);
+  return extractNativeSystemFromUnifiedMessages(bounded, input.onConverted);
 }

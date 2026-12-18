@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { Fragment, useEffect, useState } from 'react';
 import '../message/chat-message.css';
 import './ChatPageSections.css';
 import type { AlwaysScopeLevel, GenerativeUIMessage } from '@openAwork/shared-ui';
@@ -63,10 +63,13 @@ import {
 import { groupMessageParts } from './parts-grouping-helper.js';
 import {
   groupExecutionSegments,
-  isForcedVisibleProcessItem,
+  mergeProcessSegmentsForCompactStats,
+  resolveExecutionProcessItemKey,
   type ExecutionProcessItem,
+  type ExecutionProcessRun,
 } from '../execution-trace/group-execution-segments.js';
 import { ExecutionTraceSection } from '../execution-trace/execution-trace-section.js';
+import { ThoughtRunRow } from '../execution-trace/thought-run-row.js';
 export { MessageRow } from './message-row.js';
 export { WelcomeScreen } from './welcome-screen.js';
 
@@ -530,6 +533,19 @@ function renderAssistantMessageContentValue(
   );
 }
 
+/**
+ * 过程项是否为思考。
+ *
+ * `ThoughtRunRow` 只接受思考项；run 在聚合层已按类型切好（`groupProcessItemsIntoRuns`），
+ * 这里只做类型收窄，不做第二次分组判定 —— 两处各判一次就会在「工具组算不算工具」
+ * 这类边界上分叉。
+ */
+function isReasoningProcessItem(
+  item: ExecutionProcessItem,
+): item is Extract<ExecutionProcessItem, { type: 'reasoning' }> {
+  return item.type === 'reasoning';
+}
+
 function AssistantPartsContent({
   message,
   options,
@@ -555,6 +571,9 @@ function AssistantPartsContent({
   const showReasoningBlock = useDisplayPreferencesStore((s) => s.showReasoningBlock);
   // 空壳短路需要与 `ExecutionTraceSection` 同源判定「这一档会不会把过程段整个隐掉」。
   const executionTraceMode = useDisplayPreferencesStore((s) => s.executionTraceMode);
+  const executionTraceCompactStats = useDisplayPreferencesStore(
+    (s) => s.executionTraceCompactStats,
+  );
   const reasoningParts = parts.filter(
     (part): part is ChatReasoningPart => part.type === 'reasoning',
   );
@@ -607,7 +626,17 @@ function AssistantPartsContent({
   //
   // 段聚合在分组**之后**：工具分组是段内的事，先分组合再聚段，折叠头的计数
   // 才与展开后看到的一致。
-  const segments = groupExecutionSegments(groupedParts);
+  const rawSegments = groupExecutionSegments(groupedParts);
+  // 紧凑统计行：一条消息只留一行统计摘要——把多个过程段收敛到首个过程段位置。
+  // 只在**有折叠头**的档位收敛：`never-collapse` 会平铺过程项（搬移会打乱过程与
+  // 正文的真实顺序）；`minimal`（简洁）不收敛——它的口径是「一段过程一行、正文
+  // 过渡语各自成行」，把整轮并成一行恰好抹掉了过渡语的分界。
+  const segments =
+    executionTraceCompactStats &&
+    executionTraceMode !== 'minimal' &&
+    executionTraceMode !== 'never-collapse'
+      ? mergeProcessSegmentsForCompactStats(rawSegments)
+      : rawSegments;
   let activeTextSegmentKey: string | null = null;
   for (let index = segments.length - 1; index >= 0; index -= 1) {
     const segment = segments[index];
@@ -639,24 +668,14 @@ function AssistantPartsContent({
   }
 
   /**
-   * 「简洁」档把过程段整段过滤掉，于是「只有工具 / 只有思考」的消息会**只剩一个空壳**：
-   * `assistant-rich-content` 带着自己的 `gap` 与 padding 占住一条消息的位置，界面上
-   * 表现为一条空白气泡。一个跑了 5 轮工具的回合就是 5 条空白消息，这是该档最显眼的
-   * 展示缺陷（而上面的 `parts.length === 0` 短路覆盖不到——`parts` 明明有内容，
-   * 只是全被档位过滤掉了）。
+   * 空壳短路：一条消息既没有段、也没有文件变更卡时，不留 `assistant-rich-content`
+   * 空壳（典型：只有一次尚未回答的提问调用，那条已在数据层被剔除）。
    *
-   * 判据必须与渲染层同源：正文段恒可见；过程段在非「简洁」档恒可见，在「简洁」档
-   * 只在含必须可见项时可见（`isForcedVisibleProcessItem` 与 `ExecutionTraceSection`
-   * 的白名单是同一个函数，两处口径分叉就会出现「算了说有、渲染出来是空」）。
+   * 「简洁」档不再参与这条判定：它现在把过程段折成一行摘要渲染出来（见
+   * `use-execution-trace-collapse`），纯工具 / 纯思考轮不再是空白消息，所以
+   * 「段存在 = 有可见内容」对所有档位都成立。
    */
-  const hidesProcessSegments = executionTraceMode === 'minimal';
-  const hasVisibleSegment = segments.some(
-    (segment) =>
-      segment.kind === 'text' ||
-      !hidesProcessSegments ||
-      segment.items.some((item) => isForcedVisibleProcessItem(item)),
-  );
-  if (!hasVisibleSegment && !message.modifiedFilesSummary) {
+  if (segments.length === 0 && !message.modifiedFilesSummary) {
     return null;
   }
 
@@ -781,6 +800,31 @@ function AssistantPartsContent({
     return null;
   };
 
+  /**
+   * 「简洁」档展开体的一层聚合：连续同类再聚一次（见 `groupProcessItemsIntoRuns`）。
+   *
+   * 只有思考 run 需要新画法 —— 连续的几段思考聚成一行「思考 · 耗时」，点开才逐段铺
+   * 正文。工具 / 事件 run 仍逐项交给 `renderProcessItem`：工具卡 / 工具组 pill 本身
+   * 就是一行折叠头，再套一层只会让人多点一次。
+   *
+   * 思考正文用 `renderReasoningRichBody` 直接铺开，不复用 `AssistantReasoningBlock`：
+   * 后者自带折叠头与预览行，套在「思考」行下面就是第三层折叠。
+   */
+  const renderProcessRun = (run: ExecutionProcessRun): React.ReactNode => {
+    if (run.kind !== 'thought') {
+      return run.items.map((item) => (
+        <Fragment key={resolveExecutionProcessItemKey(item)}>{renderProcessItem(item)}</Fragment>
+      ));
+    }
+    return (
+      <ThoughtRunRow
+        items={run.items.filter(isReasoningProcessItem)}
+        renderText={(part) => renderReasoningRichBody(part.text, false)}
+        streaming={streaming}
+      />
+    );
+  };
+
   return (
     <div className="assistant-rich-content" style={{ minWidth: 0, gap: 4 }}>
       {segments.map((segment) => {
@@ -802,6 +846,7 @@ function AssistantPartsContent({
             collapsible={segment.collapsible}
             turnActive={options?.turnActive === true}
             renderItem={(item) => renderProcessItem(item)}
+            renderRun={renderProcessRun}
           />
         );
       })}
@@ -875,8 +920,6 @@ function AssistantTraceContent({
   );
   const hasAssistantText = payload.text.trim().length > 0;
   const showReasoningBlockStreaming = useDisplayPreferencesStore((s) => s.showReasoningBlock);
-  // 空壳短路需要与 `ExecutionTraceSection` 同源判定（见下方 `hasVisibleProcess`）。
-  const executionTraceMode = useDisplayPreferencesStore((s) => s.executionTraceMode);
 
   // 管理简化思考过程的展开/收起状态
   const [expandedReasoningIds, setExpandedReasoningIds] = useState<Set<string>>(new Set());
@@ -894,46 +937,77 @@ function AssistantTraceContent({
   };
 
   const reasoningBlocks = payload.reasoningBlocks ?? [];
-  // 展示层投影：把 payload 中的多个思考块合并为单个展示块，只派生新数组，不修改 payload。
-  const mergedReasoning = mergeReasoningDisplayBlocks(
-    reasoningBlocks.map((reasoning, index) => {
-      // Default: when no explicit ended-flag list is supplied (i.e. the
-      // message is finalized / loaded from history), treat every reasoning
-      // block as ended. While streaming, use the per-block flag from the
-      // upstream `thinking_end` event.
-      const ended = reasoningBlocksEndedFlags
-        ? reasoningBlocksEndedFlags[index] === true
-        : !streaming;
-      const rawDuration = reasoningBlocksDurationsMs?.[index];
-      const persistedTiming = payload.reasoningBlocksTimings?.[index];
-      const persistedDuration =
-        persistedTiming &&
-        typeof persistedTiming.startedAt === 'number' &&
-        typeof persistedTiming.endedAt === 'number' &&
-        persistedTiming.endedAt >= persistedTiming.startedAt
-          ? persistedTiming.endedAt - persistedTiming.startedAt
+  // 逐块的展示态：既喂给合并块（非「简洁」档的渲染与摘要兜底），也直接构成
+  // 「简洁」档 run 层的思考项（见下方 processItems）—— 该档展开后要逐段铺正文，
+  // 只剩一个合并块就看不到分段了。
+  const reasoningDisplayBlocks = reasoningBlocks.map((reasoning, index) => {
+    // Default: when no explicit ended-flag list is supplied (i.e. the
+    // message is finalized / loaded from history), treat every reasoning
+    // block as ended. While streaming, use the per-block flag from the
+    // upstream `thinking_end` event.
+    const ended = reasoningBlocksEndedFlags
+      ? reasoningBlocksEndedFlags[index] === true
+      : !streaming;
+    const rawDuration = reasoningBlocksDurationsMs?.[index];
+    const persistedTiming = payload.reasoningBlocksTimings?.[index];
+    const persistedDuration =
+      persistedTiming &&
+      typeof persistedTiming.startedAt === 'number' &&
+      typeof persistedTiming.endedAt === 'number' &&
+      persistedTiming.endedAt >= persistedTiming.startedAt
+        ? persistedTiming.endedAt - persistedTiming.startedAt
+        : undefined;
+    const durationMs =
+      typeof rawDuration === 'number' && rawDuration >= 0
+        ? rawDuration
+        : typeof persistedDuration === 'number'
+          ? persistedDuration
           : undefined;
-      const durationMs =
-        typeof rawDuration === 'number' && rawDuration >= 0
-          ? rawDuration
-          : typeof persistedDuration === 'number'
-            ? persistedDuration
-            : undefined;
-      return {
-        id: `reasoning-${index}`,
-        text: reasoning,
-        startedAt: persistedTiming?.startedAt,
-        endedAt: persistedTiming?.endedAt,
-        ended,
-        durationMs,
-      };
-    }),
-  );
+    return {
+      id: `reasoning-${index}`,
+      text: reasoning,
+      startedAt: persistedTiming?.startedAt,
+      endedAt: persistedTiming?.endedAt,
+      ended,
+      durationMs,
+    };
+  });
+  // 展示层投影：把 payload 中的多个思考块合并为单个展示块，只派生新数组，不修改 payload。
+  const mergedReasoning = mergeReasoningDisplayBlocks(reasoningDisplayBlocks);
 
   // trace 路径只有「思考 / 工具 / 正文」三段扁平信息，没有逐分片位置。
   // 过程项按「思考 → 工具」构造；正文单独渲染在最后（见下方注释）。
+  // 思考项**逐块**（而不是一个合并项）：非「简洁」档的渲染只画合并块（见
+  // `renderProcessItem` 的 `part.id !== mergedReasoning.id` 短路），摘要取逐块
+  // 时长之和 —— 与合并块的 `durationMs` 相等（`mergeReasoningDisplayBlocks` 的
+  // 全知分支就是求和），所以逐块化不改变摘要数字；而「简洁」档的 run 层要靠这些
+  // 块逐段铺正文。
+  //
+  // 两个前提：块数与合并块一致（没有空块被丢弃）、且每块都带时长。任一不满足就
+  // 退回单个合并项，保持原有的摘要兜底（缺时长时只写「思考」不写秒数）。
   const processItems: ExecutionProcessItem[] = [];
-  if (mergedReasoning !== null) {
+  const canEmitPerBlockReasoning =
+    reasoningDisplayBlocks.length > 0 &&
+    reasoningDisplayBlocks.every(
+      (block) => block.text.trim().length > 0 && typeof block.durationMs === 'number',
+    );
+  if (canEmitPerBlockReasoning) {
+    for (const block of reasoningDisplayBlocks) {
+      const durationMs = block.durationMs;
+      if (typeof durationMs !== 'number') continue;
+      processItems.push({
+        type: 'reasoning',
+        part: {
+          id: block.id,
+          type: 'reasoning',
+          text: block.text,
+          // trace 只带每块时长、没有逐块起止；补成 [0, duration] 让摘要与 run 行显示秒数
+          startedAt: 0,
+          endedAt: durationMs,
+        },
+      });
+    }
+  } else if (mergedReasoning !== null) {
     processItems.push({
       type: 'reasoning',
       part: {
@@ -1041,15 +1115,10 @@ function AssistantTraceContent({
   };
 
   /**
-   * 「简洁」档会隐掉整个过程段，于是「只有工具 / 只有思考」的 trace 消息会只剩一个空壳
-   * —— 与 `AssistantPartsContent` 同一缺陷、同一判据（两处必须同时成立，否则同一条消息
-   * 走 parts 路径时干净、刷新后走 trace 路径又多出一条空白）。
+   * 空壳短路：与 `AssistantPartsContent` 同一口径 —— 有过程项就有可见内容（「简洁」档
+   * 也会渲染一行组头），所以只有「无过程项、无正文、无文件变更卡」才整条不渲染。
    */
-  const hidesProcessSegments = executionTraceMode === 'minimal';
-  const hasVisibleProcess =
-    processItems.length > 0 &&
-    (!hidesProcessSegments || processItems.some((item) => isForcedVisibleProcessItem(item)));
-  if (!hasVisibleProcess && payload.text.length === 0 && !payload.modifiedFilesSummary) {
+  if (processItems.length === 0 && payload.text.length === 0 && !payload.modifiedFilesSummary) {
     return null;
   }
 
@@ -1061,6 +1130,21 @@ function AssistantTraceContent({
           collapsible={processItems.length >= 2}
           turnActive={turnActive}
           renderItem={(item) => renderProcessItem(item)}
+          renderRun={(run) =>
+            run.kind === 'thought' ? (
+              <ThoughtRunRow
+                items={run.items.filter(isReasoningProcessItem)}
+                renderText={(part) => renderReasoningRichBody(part.text, false)}
+                streaming={streaming}
+              />
+            ) : (
+              run.items.map((item) => (
+                <Fragment key={resolveExecutionProcessItemKey(item)}>
+                  {renderProcessItem(item)}
+                </Fragment>
+              ))
+            )
+          }
         />
       )}
       {/* 正文排在工具卡**之后**：一轮里模型通常先跑工具、最后才写总结（收尾轮

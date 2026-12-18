@@ -9,6 +9,10 @@ import { z } from 'zod';
 import { WORKSPACE_ROOT } from '../infra/db.js';
 import { formatFileAfterWrite } from './post-write-formatter.js';
 import {
+  assertFileWriteBaseline,
+  recordFileBaseline,
+} from '../session/session-file-conflict-guard.js';
+import {
   assertSessionWorkingDirectory,
   assertSessionWorkspacePath,
   ensureIgnoreRulesLoadedForPath,
@@ -185,6 +189,8 @@ const workspaceWriteFileInputSchema = z
     path: optionalWorkspacePathSchema,
     filePath: optionalWorkspacePathSchema,
     content: z.string(),
+    /** 确认覆盖自上次读取后被改动的文件；不传则冲突时拒绝（重新读取即可）。 */
+    force_overwrite: z.boolean().optional(),
   })
   .superRefine((value, context) => {
     if (!value.path && !value.filePath) {
@@ -1405,11 +1411,17 @@ export async function executeWorkspaceWriteFile(
     }) => Promise<FileBackupRef | undefined>;
     sessionId?: string;
     workspaceRoot?: string;
+    forceOverwrite?: boolean;
   },
 ): Promise<z.infer<typeof workspaceWriteFileOutputSchema>> {
   const safePath = assertWritableWorkspacePath(pickPathInput(input), 'file', options?.sessionId);
   await ensureIgnoreRulesLoadedForPath(safePath);
   await assertFile(safePath, 'read');
+  await assertFileWriteBaseline({
+    sessionId: options?.sessionId,
+    filePath: safePath,
+    force: options?.forceOverwrite,
+  });
   const previousContent = await fsp.readFile(safePath, 'utf8');
   const backupBeforeRef = options?.beforeWriteBackup
     ? await options.beforeWriteBackup({
@@ -1426,6 +1438,9 @@ export async function executeWorkspaceWriteFile(
     WORKSPACE_ROOT;
   if (effectiveRoot) {
     await formatFileAfterWrite(safePath, effectiveRoot).catch((_e: unknown) => undefined);
+  }
+  if (options?.sessionId) {
+    await recordFileBaseline(options.sessionId, safePath);
   }
   lspManager.touchFile(safePath, true).catch((_e: unknown) => undefined);
   const diagnostics = await getPostWriteDiagnostics([safePath]);
@@ -1465,6 +1480,7 @@ export async function executeWriteTool(
       filePath: string;
     }) => Promise<FileBackupRef | undefined>;
     sessionId?: string;
+    forceOverwrite?: boolean;
   },
 ): Promise<z.infer<typeof writeOutputSchema>> {
   const safePath = assertWritableWorkspacePath(pickPathInput(input), 'file', options?.sessionId);
@@ -1491,6 +1507,9 @@ export async function executeWriteTool(
       { path: safePath, content: input.content },
       {
         ...(options?.beforeWriteBackup ? { beforeWriteBackup: options.beforeWriteBackup } : {}),
+        ...((options?.forceOverwrite ?? input.force_overwrite) !== undefined
+          ? { forceOverwrite: options?.forceOverwrite ?? input.force_overwrite }
+          : {}),
         ...(options?.sessionId ? { sessionId: options.sessionId } : {}),
       },
     );
@@ -1513,6 +1532,9 @@ export async function executeWorkspaceCreateFile(
     await handle.writeFile(input.content, 'utf8');
   } finally {
     await handle.close();
+  }
+  if (sessionId) {
+    await recordFileBaseline(sessionId, safePath);
   }
 
   lspManager.touchFile(safePath, true).catch((_e: unknown) => undefined);

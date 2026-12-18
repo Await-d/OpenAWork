@@ -84,6 +84,11 @@ vi.mock('../../browser-live/manager.js', () => ({
   BROWSER_LIVE_DISABLED_MESSAGE: DISABLED_MESSAGE,
   BROWSER_LIVE_UNAVAILABLE_MESSAGE: UNAVAILABLE_MESSAGE,
   isBrowserLiveRuntimeEnabled: () => installMocks.runtimeEnabled,
+  // 与真实实现同一口径（`userId::scope`，scope 缺省退化为 userId）——路由按它算 hub 键。
+  browserLiveScopeKey: (userId: string, scope?: string | null) => {
+    const normalized = typeof scope === 'string' ? scope.trim() : '';
+    return normalized.length > 0 ? `${userId}::${normalized}` : userId;
+  },
   browserLiveManager: {
     availability: liveMocks.availability,
     acquire: liveMocks.acquire,
@@ -294,6 +299,23 @@ describe('browser live routes', () => {
         screencast: true,
       });
       expect('viewport' in hello.payload).toBe(false);
+      socket.ws.terminate();
+    } finally {
+      await app.close();
+    }
+  });
+
+  /** WS 的 `scope` 必须透传给 manager：网关按它给每个会话开独立 live session。 */
+  it('passes the browser scope from the WS query into the live session acquire', async () => {
+    const app = await buildApp();
+    try {
+      const socket = await openSocket(
+        app,
+        `/browser-live?token=${encodeURIComponent(token(app))}&scope=${encodeURIComponent('__session__:s-a')}`,
+      );
+      await socket.nextMessage<BrowserLiveEnvelope<BrowserLiveHelloPayload>>();
+
+      expect(liveMocks.acquire).toHaveBeenCalledWith(USER_ID, '__session__:s-a');
       socket.ws.terminate();
     } finally {
       await app.close();

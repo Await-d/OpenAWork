@@ -127,6 +127,16 @@ export const BROWSER_LIVE_DOM_MAX_NODES = 2000;
 /** 无障碍树回包的节点总数上限。 */
 export const BROWSER_LIVE_A11Y_MAX_NODES = 2000;
 
+/** 单个触摸点（设备 CSS 像素坐标）；`id` 对应 DOM `Touch.identifier`。 */
+export interface BrowserLiveTouchPoint {
+  id?: number;
+  x: number;
+  y: number;
+  radiusX?: number;
+  radiusY?: number;
+  force?: number;
+}
+
 export type BrowserLiveInputEvent =
   | {
       kind: 'mouse';
@@ -145,6 +155,15 @@ export type BrowserLiveInputEvent =
       buttons?: number;
     }
   | { kind: 'wheel'; x: number; y: number; deltaX: number; deltaY: number }
+  | {
+      /**
+       * 触摸输入：`points` 是当前仍按下的全部触点（touchEnd 为剩余触点，
+       * touchCancel 为空数组），直接映射为 CDP `Input.dispatchTouchEvent`。
+       */
+      kind: 'touch';
+      type: 'touchStart' | 'touchMove' | 'touchEnd' | 'touchCancel';
+      points: BrowserLiveTouchPoint[];
+    }
   | {
       kind: 'key';
       type: 'keyDown' | 'keyUp' | 'char';

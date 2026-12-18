@@ -57,6 +57,7 @@ vi.mock('../../compaction/held-session-compaction-cache.js', () => ({
 }));
 vi.mock('../../message/message-v2-adapter.js', () => ({
   listSessionMessagesV2: mocks.listSessionMessagesV2,
+  listActiveSessionMessagesV2: mocks.listSessionMessagesV2,
 }));
 vi.mock('../../session/session-run-events.js', () => ({
   publishSessionRunEvent: mocks.publishSessionRunEvent,
@@ -161,6 +162,29 @@ beforeEach(() => {
 });
 
 describe('provider 无关自动压缩统一编排', () => {
+  it('自动压缩出错也释放父会话写入，其他会话不受影响', async () => {
+    const { deferCompactionWrite } = await import('../../compaction/compaction-write-barrier.js');
+    const write = vi.fn();
+    const scope = context();
+    mocks.executeSessionCompaction.mockImplementationOnce(async () => {
+      deferCompactionWrite(scope, 'notice', (batch) => {
+        write();
+        batch.historyChanged = true;
+      });
+      throw new Error('test failure');
+    });
+    const pending = orchestrateAutomaticCompaction({
+      ...scope,
+      round: 1,
+      lastRoundUsage: { inputTokens: 95_000 },
+    });
+    expect(deferCompactionWrite({ ...scope, sessionId: 'other' }, 'notice', write)).toBe(false);
+    expect(write).not.toHaveBeenCalled();
+    expect(await pending).toMatchObject({ triggered: false, historyChanged: true });
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(deferCompactionWrite(scope, 'notice', write)).toBe(false);
+  });
+
   it('按 proactive 统一入口执行，并在持久化返回后才发布 completed', async () => {
     const order: string[] = [];
     mocks.executeSessionCompaction.mockImplementation(async () => {
@@ -183,7 +207,7 @@ describe('provider 无关自动压缩统一编排', () => {
 
     const result = await orchestrateAutomaticCompaction({
       kind: 'proactive',
-      input: { ...context(), round: 1, lastRoundUsage: { inputTokens: 80_000 } },
+      input: { ...context(), round: 1, lastRoundUsage: { inputTokens: 95_000 } },
     });
 
     expect(result).toEqual({ triggered: true, metadataJson: '{"ok":1}' });
@@ -202,7 +226,7 @@ describe('provider 无关自动压缩统一编排', () => {
     mocks.prepareSessionCompaction.mockImplementation(() => new Promise(() => {}));
     const result = await orchestrateAutomaticCompaction({
       kind: 'proactive',
-      input: { ...context(), round: 1, lastRoundUsage: { inputTokens: 60_000 } },
+      input: { ...context(), round: 1, lastRoundUsage: { inputTokens: 70_000 } },
     });
     expect(result).toEqual({ triggered: false, metadataJson: '{}' });
     await vi.waitFor(() =>
@@ -217,7 +241,7 @@ describe('provider 无关自动压缩统一编排', () => {
         ...context(),
         requestKind: 'session_memory',
         round: 1,
-        lastRoundUsage: { inputTokens: 60_000 },
+        lastRoundUsage: { inputTokens: 70_000 },
       },
     });
     expect(mocks.heldSessionCompactionCache.prepare).toHaveBeenCalledTimes(1);
@@ -238,7 +262,7 @@ describe('provider 无关自动压缩统一编排', () => {
 
     await orchestrateAutomaticCompaction({
       kind: 'proactive',
-      input: { ...context(), round: 1, lastRoundUsage: { inputTokens: 90_000 } },
+      input: { ...context(), round: 1, lastRoundUsage: { inputTokens: 95_000 } },
     });
 
     expect(mocks.heldSessionCompactionCache.get).not.toHaveBeenCalled();
@@ -263,7 +287,7 @@ describe('provider 无关自动压缩统一编排', () => {
     // 正式阈值：不读取 held，避免用「等审批之前」的边界去压缩当前历史。
     await orchestrateAutomaticCompaction({
       kind: 'proactive',
-      input: { ...context(), round: 1, lastRoundUsage: { inputTokens: 90_000 } },
+      input: { ...context(), round: 1, lastRoundUsage: { inputTokens: 95_000 } },
     });
     expect(mocks.heldSessionCompactionCache.get).not.toHaveBeenCalled();
   });
@@ -275,7 +299,7 @@ describe('provider 无关自动压缩统一编排', () => {
         ...context(),
         route: { ...route, autoCompactTargetRatio: 0.2 },
         round: 1,
-        lastRoundUsage: { inputTokens: 80_000 },
+        lastRoundUsage: { inputTokens: 95_000 },
       },
     });
 
@@ -391,7 +415,7 @@ describe('provider 无关自动压缩统一编排', () => {
     });
     const failed = await orchestrateAutomaticCompaction({
       kind: 'proactive',
-      input: { ...context(), round: 2, lastRoundUsage: { inputTokens: 80_000 } },
+      input: { ...context(), round: 2, lastRoundUsage: { inputTokens: 95_000 } },
     });
     expect(failed).toEqual({ triggered: false, metadataJson: '{"fallback":true}' });
     const phases = mocks.publishSessionRunEvent.mock.calls.map((call) => call[1].phase);
@@ -416,7 +440,7 @@ describe('provider 无关自动压缩统一编排', () => {
             ? await orchestrateAutomaticCompaction({
                 ...context(),
                 round: 1,
-                lastRoundUsage: { inputTokens: 80_000 },
+                lastRoundUsage: { inputTokens: 95_000 },
               })
             : await orchestrateAutomaticCompaction({
                 ...context(),
@@ -578,7 +602,7 @@ describe('provider 无关自动压缩统一编排', () => {
           ? orchestrateAutomaticCompaction({
               ...context(),
               round: 1,
-              lastRoundUsage: { inputTokens: 80_000 },
+              lastRoundUsage: { inputTokens: 95_000 },
             })
           : orchestrateAutomaticCompaction({
               ...context(),
@@ -664,7 +688,7 @@ describe('provider 无关自动压缩统一编排', () => {
 
     const result = await orchestrateAutomaticCompaction({
       kind: 'proactive',
-      input: { ...context(), round: 1, lastRoundUsage: { inputTokens: 80_000 } },
+      input: { ...context(), round: 1, lastRoundUsage: { inputTokens: 95_000 } },
     });
 
     expect(result).toEqual({
@@ -684,7 +708,7 @@ describe('provider 无关自动压缩统一编排', () => {
   it('LLM 摘要成功后收口失败提醒', async () => {
     await orchestrateAutomaticCompaction({
       kind: 'proactive',
-      input: { ...context(), round: 1, lastRoundUsage: { inputTokens: 80_000 } },
+      input: { ...context(), round: 1, lastRoundUsage: { inputTokens: 95_000 } },
     });
 
     expect(mocks.clearCompactionFailureNotification).toHaveBeenCalledWith({
@@ -739,7 +763,7 @@ describe('provider 无关自动压缩统一编排', () => {
 
     const result = await orchestrateAutomaticCompaction({
       kind: 'proactive',
-      input: { ...context(), round: 1, lastRoundUsage: { inputTokens: 80_000 } },
+      input: { ...context(), round: 1, lastRoundUsage: { inputTokens: 95_000 } },
     });
 
     expect(result).toEqual({

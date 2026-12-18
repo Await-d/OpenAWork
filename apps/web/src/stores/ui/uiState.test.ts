@@ -22,6 +22,7 @@ import {
   resolveEffectiveTerminalPanelPosition,
   resolveTerminalPanelHeightBounds,
   resolveTerminalPanelHeightWithPaneFloor,
+  readPersistedUiStateSnapshot,
   terminalPanelSessionKeyFor,
   useUIStateStore,
   useWorkspaceReadIdentity,
@@ -72,6 +73,25 @@ beforeEach(resetLayoutState);
 afterEach(() => {
   vi.restoreAllMocks();
   resetLayoutState();
+});
+
+describe('useUIStateStore 浏览器设备预设', () => {
+  it('设备预设写进 UI store，并随工作台现场快照同步', () => {
+    const store = useUIStateStore.getState();
+    store.setBrowserDevicePresetId('phone-375');
+
+    expect(useUIStateStore.getState().browserDevicePresetId).toBe('phone-375');
+    // 快照是跨设备同步的载荷：字段不在剥离名单里，才能跟着 tabs / 布局一起恢复。
+    const snapshot = readPersistedUiStateSnapshot();
+    expect(snapshot.state['browserDevicePresetId']).toBe('phone-375');
+  });
+
+  it('重复写入同一个预设不产生新的 state（避免无意义的整包快照推送）', () => {
+    useUIStateStore.getState().setBrowserDevicePresetId('tablet-768');
+    const before = useUIStateStore.getState();
+    useUIStateStore.getState().setBrowserDevicePresetId('tablet-768');
+    expect(useUIStateStore.getState()).toBe(before);
+  });
 });
 
 describe('useUIStateStore tabs', () => {
@@ -1048,8 +1068,8 @@ function fullBinaryLayout(depth: number): unknown {
 }
 
 describe('terminalLayoutBySession v24 → v25 迁移', () => {
-  it('persist 版本已提升到 30（v30 起快捷终端激活 tab 按会话分桶）', () => {
-    expect(useUIStateStore.persist.getOptions().version).toBe(30);
+  it('persist 版本已提升到 31（v30 快捷终端按会话分桶、v31 浏览器预览按会话分桶）', () => {
+    expect(useUIStateStore.persist.getOptions().version).toBe(31);
   });
 
   it('v24 快照迁移得到空桶（分屏能力本轮才引入，无历史值可迁移）', () => {
@@ -1088,6 +1108,45 @@ describe('quickTerminalActiveId v29 → v30 迁移', () => {
     );
 
     expect(migrated.quickTerminalActiveIdBySession).toEqual({ '/chat/a': 'term-1' });
+  });
+});
+
+describe('browserPreviewUrl v30 → v31 迁移', () => {
+  it('workspace 键丢弃（无法判定归属），session / draft 键迁入新会话桶', () => {
+    const migrated = runPersistMigration(
+      {
+        browserPreviewUrlByWorkspace: {
+          '/repo': 'http://localhost:5173',
+          '__session__:session-a': 'http://localhost:5174',
+          __default__: 'http://localhost:3000',
+        },
+      },
+      30,
+    );
+
+    expect(migrated.browserPreviewUrlBySession).toEqual({
+      '__session__:session-a': 'http://localhost:5174',
+      __default__: 'http://localhost:3000',
+    });
+    expect('browserPreviewUrlByWorkspace' in migrated).toBe(false);
+  });
+
+  it('新桶里的非字符串 / 空值条目整条丢弃', () => {
+    const migrated = runPersistMigration(
+      {
+        browserPreviewUrlBySession: {
+          '__session__:a': 'http://localhost:5173',
+          '__session__:b': null,
+          '__session__:c': 42,
+          '__session__:d': '   ',
+        },
+      },
+      31,
+    );
+
+    expect(migrated.browserPreviewUrlBySession).toEqual({
+      '__session__:a': 'http://localhost:5173',
+    });
   });
 });
 
@@ -1803,7 +1862,9 @@ describe('resetBrowserPreviewView（会话切换时收起预览）', () => {
         '/ws/beta': 'code',
       },
       browserActive: true,
-      browserPreviewUrlByWorkspace: { '/ws/alpha': 'http://localhost:5173' },
+      browserPreviewUrlBySession: {
+        '__session__:session-a': 'http://localhost:5173',
+      },
       sidePanelActiveTab: 'preview',
     });
   });
@@ -1831,13 +1892,13 @@ describe('resetBrowserPreviewView（会话切换时收起预览）', () => {
     });
   });
 
-  it('保留预览地址桶：切会话只收起视图，不丢工作区级地址记忆', () => {
+  it('保留预览地址桶：切会话只收起视图，不丢会话级地址记忆', () => {
     act(() => {
       useUIStateStore.getState().resetBrowserPreviewView();
     });
 
-    expect(useUIStateStore.getState().browserPreviewUrlByWorkspace).toEqual({
-      '/ws/alpha': 'http://localhost:5173',
+    expect(useUIStateStore.getState().browserPreviewUrlBySession).toEqual({
+      '__session__:session-a': 'http://localhost:5173',
     });
   });
 

@@ -143,6 +143,50 @@ describe('createLiveInputDispatcher', () => {
     ).toEqual(['mouseMoved', 'mouseMoved', 'mousePressed', 'mouseMoved']);
   });
 
+  it('触摸移动按最新触点合并，touchStart / touchEnd 保持原序', async () => {
+    const slow = createSlowDispatch();
+    const dispatcher = createLiveInputDispatcher(slow.dispatch);
+
+    const touchStart: BrowserLiveInputMessage = {
+      ch: 'input',
+      kind: 'touch',
+      type: 'touchStart',
+      points: [{ id: 1, x: 10, y: 10 }],
+    };
+    const touchMove = (x: number, y: number): BrowserLiveInputMessage => ({
+      ch: 'input',
+      kind: 'touch',
+      type: 'touchMove',
+      points: [{ id: 1, x, y }],
+    });
+    const touchEnd: BrowserLiveInputMessage = {
+      ch: 'input',
+      kind: 'touch',
+      type: 'touchEnd',
+      points: [],
+    };
+
+    dispatcher.enqueue(touchStart);
+    dispatcher.enqueue(touchMove(20, 20));
+    dispatcher.enqueue(touchMove(30, 30));
+    dispatcher.enqueue(touchEnd);
+
+    // 首条 touchStart 立刻派发；两条 touchMove 合并为最新一条，touchEnd 追加在后。
+    expect(dispatcher.depth()).toBe(2);
+
+    await slow.release();
+    await slow.release();
+    await slow.release();
+    expect(
+      slow.dispatched.map((message) => (message.kind === 'touch' ? message.type : message.kind)),
+    ).toEqual(['touchStart', 'touchMove', 'touchEnd']);
+    expect(slow.dispatched[1]).toMatchObject({
+      kind: 'touch',
+      type: 'touchMove',
+      points: [{ id: 1, x: 30, y: 30 }],
+    });
+  });
+
   it('派发失败只回调、不中断队列', async () => {
     const seen: BrowserLiveInputMessage[] = [];
     const onError = vi.fn();

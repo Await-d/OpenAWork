@@ -105,7 +105,10 @@ export type TeamAuditAction =
   | 'runtime_alert_control'
   | 'runtime_remediation'
   | 'route_decision'
-  | 'turn_rollback';
+  | 'turn_rollback'
+  | 'bot_ask'
+  | 'bot_denied'
+  | 'bot_config';
 
 export type TeamAuditEntityType =
   | 'artifact'
@@ -119,7 +122,8 @@ export type TeamAuditEntityType =
   | 'handoff'
   | 'runtime_incident'
   | 'runtime_alert'
-  | 'session';
+  | 'session'
+  | 'bot';
 
 interface TeamAuditLogRow {
   action: TeamAuditAction;

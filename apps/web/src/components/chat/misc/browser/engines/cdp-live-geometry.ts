@@ -74,8 +74,9 @@ export function computeContentBox(container: LiveRect, frame: FrameMetrics): Liv
  * 反算回未缩放的内容盒坐标，再做等比映射——少这一步，放大 / 缩小之后点击与
  * hover 都会落在错误的位置。
  *
- * 落在 letterbox 区域（画面之外）的点击返回 null，避免把空白处的坐标当成
- * 真实点击下发到远端。
+ * 落在 letterbox 区域（画面之外）的点击默认返回 null，避免把空白处的坐标当成
+ * 真实点击下发到远端。触摸滑动传 `clamp: true`：手指滑出画面边缘时坐标夹到边缘
+ * 继续滑动，而不是中途断掉（touch 序列停在最后一点会让远端手势提前结束）。
  */
 export function toDevicePoint(input: {
   container: LiveRect;
@@ -84,6 +85,8 @@ export function toDevicePoint(input: {
   clientY: number;
   /** 纯前端缩放档位；缺省 1（100%）。 */
   zoom?: number;
+  /** true 时把画面外的坐标夹到画面边缘；缺省 false（返回 null）。 */
+  clamp?: boolean;
 }): { x: number; y: number } | null {
   const box = computeContentBox(input.container, input.frame);
   if (!box) return null;
@@ -93,13 +96,24 @@ export function toDevicePoint(input: {
   const centerY = box.top + box.height / 2;
   const localX = (input.clientX - centerX) / zoom + box.width / 2;
   const localY = (input.clientY - centerY) / zoom + box.height / 2;
-  if (localX < 0 || localY < 0 || localX > box.width || localY > box.height) return null;
+  const clamp = input.clamp === true;
+  if (!clamp && (localX < 0 || localY < 0 || localX > box.width || localY > box.height)) {
+    return null;
+  }
+  const clampedLocalX = clamp ? Math.min(Math.max(localX, 0), box.width) : localX;
+  const clampedLocalY = clamp ? Math.min(Math.max(localY, 0), box.height) : localY;
 
   const deviceWidth = Math.max(1, input.frame.deviceWidth);
   const deviceHeight = Math.max(1, input.frame.deviceHeight);
   return {
-    x: Math.min(Math.max(Math.round((localX / box.width) * deviceWidth), 0), deviceWidth - 1),
-    y: Math.min(Math.max(Math.round((localY / box.height) * deviceHeight), 0), deviceHeight - 1),
+    x: Math.min(
+      Math.max(Math.round((clampedLocalX / box.width) * deviceWidth), 0),
+      deviceWidth - 1,
+    ),
+    y: Math.min(
+      Math.max(Math.round((clampedLocalY / box.height) * deviceHeight), 0),
+      deviceHeight - 1,
+    ),
   };
 }
 

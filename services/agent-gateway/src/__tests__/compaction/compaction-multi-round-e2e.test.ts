@@ -52,6 +52,7 @@ vi.mock('../../message/message-v2-adapter.js', () => ({
   // it here so any unrelated import in the executor's module graph
   // does not break with `undefined is not a function`.
   listSessionMessagesV2: vi.fn(() => []),
+  listActiveSessionMessagesV2: vi.fn(() => []),
   appendSessionMessageV2: vi.fn(),
 }));
 

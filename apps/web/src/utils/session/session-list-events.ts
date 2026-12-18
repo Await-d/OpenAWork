@@ -1,4 +1,8 @@
-import type { PendingQuestionRequest, SessionTurnOutcomeFrameValue } from '@openAwork/web-client';
+import type {
+  PendingQuestionRequest,
+  SessionCheckpointFrameValue,
+  SessionTurnOutcomeFrameValue,
+} from '@openAwork/web-client';
 import { logger } from '../log/logger.js';
 import type { SessionPendingPermissionState } from '../permission/pending-permission-state.js';
 export type { SessionPendingPermissionState } from '../permission/pending-permission-state.js';
@@ -9,6 +13,7 @@ const CURRENT_SESSION_REFRESH_EVENT = 'openAwork:current-session-refresh';
 const SESSION_PENDING_PERMISSION_EVENT = 'openAwork:session-pending-permission';
 const SESSION_PENDING_QUESTION_EVENT = 'openAwork:session-pending-question';
 const SESSION_RUN_STATE_EVENT = 'openAwork:session-run-state';
+const SESSION_CHECKPOINT_EVENT = 'openAwork:session-checkpoint';
 
 let refreshScheduled = false;
 let pendingPermissionDispatchScheduled = false;
@@ -474,4 +479,44 @@ export function subscribeSessionRunState(
 
   window.addEventListener(SESSION_RUN_STATE_EVENT, handleChange);
   return () => window.removeEventListener(SESSION_RUN_STATE_EVENT, handleChange);
+}
+
+/** 会话检查点更新（agent 主动汇报 / 用户手动修正）。 */
+export interface SessionCheckpointUpdate {
+  checkpoint: SessionCheckpointFrameValue | null;
+  sessionId: string;
+}
+
+export function publishSessionCheckpoint(
+  sessionId: string,
+  checkpoint: SessionCheckpointFrameValue | null,
+): void {
+  if (typeof window === 'undefined' || sessionId.trim().length === 0) {
+    return;
+  }
+  window.dispatchEvent(
+    new CustomEvent<SessionCheckpointUpdate>(SESSION_CHECKPOINT_EVENT, {
+      detail: { checkpoint, sessionId },
+    }),
+  );
+}
+
+export function subscribeSessionCheckpoint(
+  onChange: (update: SessionCheckpointUpdate) => void,
+): () => void {
+  if (typeof window === 'undefined') {
+    return () => undefined;
+  }
+
+  const handleChange = (event: Event) => {
+    const detail = (event as CustomEvent<Partial<SessionCheckpointUpdate>>).detail;
+    const sessionId = typeof detail?.sessionId === 'string' ? detail.sessionId : '';
+    if (sessionId.trim().length === 0) {
+      return;
+    }
+    onChange({ checkpoint: detail?.checkpoint ?? null, sessionId });
+  };
+
+  window.addEventListener(SESSION_CHECKPOINT_EVENT, handleChange);
+  return () => window.removeEventListener(SESSION_CHECKPOINT_EVENT, handleChange);
 }

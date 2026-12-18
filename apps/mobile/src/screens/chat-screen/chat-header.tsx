@@ -4,6 +4,7 @@ import { colors } from '../../theme/colors';
 import { styles } from './styles';
 
 interface ChatHeaderProps {
+  hostLabel?: string | null;
   onBack: () => void;
   onOpenAnswerRetry: () => void;
   onOpenAttachments: () => void;
@@ -13,6 +14,7 @@ interface ChatHeaderProps {
 }
 
 export function ChatHeader({
+  hostLabel = null,
   onBack,
   onOpenAnswerRetry,
   onOpenAttachments,
@@ -25,9 +27,16 @@ export function ChatHeader({
       <TouchableOpacity onPress={onBack} style={styles.headerBackBtn}>
         <Ionicons name="arrow-back" size={18} color={colors.textDefault} />
       </TouchableOpacity>
-      <Text style={styles.chatHeaderTitle} numberOfLines={1}>
-        聊天
-      </Text>
+      <View style={styles.chatHeaderTitleRow}>
+        <Text style={styles.chatHeaderTitle} numberOfLines={1}>
+          聊天
+        </Text>
+        {hostLabel ? (
+          <View style={styles.chatHeaderHostBadge}>
+            <Text style={styles.chatHeaderHostBadgeText}>{hostLabel}</Text>
+          </View>
+        ) : null}
+      </View>
       <View style={styles.headerActions}>
         <TouchableOpacity style={styles.headerActionBtn} onPress={onToggleSearch}>
           <Ionicons

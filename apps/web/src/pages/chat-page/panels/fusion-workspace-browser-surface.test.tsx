@@ -20,6 +20,7 @@ vi.mock('../../../components/chat/misc/BuiltInBrowser.js', () => ({
 
 const WORKSPACE_PATH = '/home/await/project/OpenAWork';
 const PREVIEW_URL = 'http://localhost:3000';
+const SESSION_KEY = '__session__:session-1';
 
 function createFileEditor(): FusionWorkspaceTabProps['fileEditor'] {
   return {
@@ -97,7 +98,7 @@ beforeEach(() => {
   cleanup();
   useUIStateStore.setState({
     browserPreviewSurface: 'editor',
-    browserPreviewUrlByWorkspace: {},
+    browserPreviewUrlBySession: {},
   });
 });
 
@@ -105,7 +106,7 @@ afterEach(() => {
   cleanup();
   useUIStateStore.setState({
     browserPreviewSurface: 'editor',
-    browserPreviewUrlByWorkspace: {},
+    browserPreviewUrlBySession: {},
   });
 });
 
@@ -190,7 +191,7 @@ describe('工作区浏览器互斥组合', () => {
 
   it('移动端浏览器 tab：FusionBrowserTab 持有唯一浏览器，主内容区不挂第二份', () => {
     useUIStateStore.setState({
-      browserPreviewUrlByWorkspace: { [WORKSPACE_PATH]: PREVIEW_URL },
+      browserPreviewUrlBySession: { [SESSION_KEY]: PREVIEW_URL },
     });
 
     render(

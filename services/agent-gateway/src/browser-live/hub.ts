@@ -1,9 +1,10 @@
 /**
- * 浏览器实时预览（P3-core）的每用户扇出中枢。
+ * 浏览器实时预览（P3-core）的扇出中枢。
  *
- * 一个用户对应一条 live session（由 `manager.ts` 保证 max 1）。本模块把该 session 的
- * 事件转成 `BrowserLiveEnvelope` 广播给所有已挂载的 WS sink，并实现 screencast 的
- * **两段式背压**：
+ * 键是 `manager.ts` 给出的扇出键（`userId::__session__:<id>`，缺省作用域时就是
+ * userId）——**每个会话各有一条 live session、各自一份扇出**，所以这里按「不透明键」
+ * 处理，不解析内容。本模块把该 session 的事件转成 `BrowserLiveEnvelope` 广播给所有
+ * 已挂载的 WS sink，并实现 screencast 的 **两段式背压**：
  *
  * 1. **对 CDP 侧立即 ack**：收到 `Page.screencastFrame` 就 `ackScreencastFrame`，让
  *    Chromium 马上开始编码下一帧（编码与客户端解码并行）。旧实现要等 controller ack
@@ -138,10 +139,14 @@ export const BROWSER_LIVE_INTERACTIVE_WINDOW_MS = 250;
  * `mouseMoved` 且 `buttons > 0`（拖拽 / 拖选必须跟手）、`key` / `text`（打字要即时回显）。
  * 键盘里的方向键 / PageDown 也算滚动，但键盘重复率只有 ~30Hz 且打字是主场景，
  * 统一按「取消」处理更简单，代价可控。
+ *
+ * 触摸输入按同一条边界拆开：`touchStart` / `touchEnd` / `touchCancel` 取消限速
+ * （点按要有即时反馈），`touchMove` 与滚轮同口径**不**取消——触摸滑动在移动端就是
+ * 滚动，让编码器全速抢 CPU 只会让页面滚得更慢。
  */
 export interface ProduceThrottleInputProbe {
-  readonly kind: 'mouse' | 'wheel' | 'key' | 'text';
-  /** `kind === 'mouse'` 时区分按下 / 松开 / 移动；其余 kind 忽略该字段。 */
+  readonly kind: 'mouse' | 'wheel' | 'touch' | 'key' | 'text';
+  /** `kind === 'mouse'` / `'touch'` 时区分按下 / 移动 / 松开等；其余 kind 忽略该字段。 */
   readonly type?: string;
   /** `kind === 'mouse'` 且 `type === 'mouseMoved'` 时：`> 0` 表示带按键的拖动。 */
   readonly buttons?: number;
@@ -149,6 +154,10 @@ export interface ProduceThrottleInputProbe {
 
 export function shouldRelaxProduceThrottleForInput(input: ProduceThrottleInputProbe): boolean {
   if (input.kind === 'wheel') {
+    return false;
+  }
+  // 触摸滑动与滚轮同类：滚动本身极吃 CPU，不取消限速（见上方说明）。
+  if (input.kind === 'touch' && input.type === 'touchMove') {
     return false;
   }
   // 悬停（未按下任何键的移动）不算交互：它既不改变布局，也不产生有意义的 damage。
@@ -173,13 +182,36 @@ export const BROWSER_LIVE_FAST_FRAME_STREAK = 30;
 export const BROWSER_LIVE_QUALITY_COOLDOWN_MS = 10_000;
 
 /**
+ * 「拥塞已消退」的回升判据。
+ *
+ * **问题**：降档只有一条回升通道（`noteFrameLatency` 的快帧分支），而它被
+ * `isProduceRateLagging` 拦住——重渲染页面（全屏 WebGL）的产帧间隔永远 > 24ms，因此
+ * 那里恒不回升。结果就是**降档单行道**：滚一下降到质量 40 / 25% 帧盒，之后永久停在那里，
+ * 而下拉框还选着「清晰」。用户看到的就是「选了清晰但画面一直糊」。
+ *
+ * 因此另给一条不依赖 ack 往返的回升通道。但它**不能靠帧计数驱动**：screencast 只在页面
+ * 产生 damage 时才产帧，**静止页滚完就几乎不再产帧**，而「滚完停在原地」正是最想恢复
+ * 原画质的时刻。因此这里用定时器：每次降档后每隔一拍试着补一档，补到协商值就停。
+ *
+ * 跮荡控制用退避：若刚补上去又在 2×`BROWSER_LIVE_RECOVER_IDLE_MS` 内被拥塞压回来，
+ * 说明那一档确实撑不住，把下一拍间隔翻倍。
+ */
+export const BROWSER_LIVE_RECOVER_IDLE_MS = 800;
+/** 回升自己的冷却期：比降档短得多，否则从 25% 补回原画质要几十秒。 */
+export const BROWSER_LIVE_RECOVERY_COOLDOWN_MS = 1_500;
+/** 退避上限：判定「这一档确实撑不住」后，最多每 30s 再试一次。 */
+export const BROWSER_LIVE_RECOVER_BACKOFF_MAX_MS = 30_000;
+
+/**
  * 质量步长与上下限。
  *
  * 下限从 30 提到 40：降过头会让文字边缘糊成一片，用户会在「流畅」之外再抱怨
  * 「看不清」——真到 40 还慢，问题就不在 JPEG 质量上了。
+ *
+ * 回升**没有步长**：两条回升通道（帧驱动 / 定时器）都是一次补回客户端协商值，
+ * 因为降档只是应急、而用户在下拉框里已经明确选了他要的档位。
  */
 export const BROWSER_LIVE_QUALITY_STEP = 15;
-export const BROWSER_LIVE_QUALITY_RECOVER_STEP = 5;
 export const BROWSER_LIVE_MIN_QUALITY = 40;
 
 /**
@@ -274,6 +306,13 @@ export interface BrowserLiveHubOptions {
   logger?: BrowserLiveHubLogger;
 }
 
+/**
+ * 扇出表：键是**不透明的扇出键**，不是严格的 userId。
+ *
+ * 路由传的是 `browserLiveScopeKey(userId, scope)`（`userId::__session__:<id>`），
+ * 让每个会话各有自己的 live session 与帧队列；缺省作用域时就是 userId。hub 内部
+ * 只把它当 Map 键比较，不解析内容。
+ */
 export interface BrowserLiveHub {
   subscribe(userId: string, handle: BrowserLiveHandle, sink: BrowserLiveSink): void;
   unsubscribe(userId: string, sink: BrowserLiveSink): void;
@@ -363,6 +402,19 @@ interface UserFanout {
   oversizedFrameStreak: number;
   fastFrameStreak: number;
   lastQualityChangeAt: number;
+  /**
+   * 最近一次「因拥塞而降档」的时刻；`0` = 从未拥塞。
+   *
+   * 与 `lastQualityChangeAt` 分开：后者对回升也生效，用它当「拥塞消退」判据会让回升永远
+   * 被自己的上一次调整推开。
+   */
+  lastCongestionAt: number;
+  /** 最近一次成功回升的时刻；`0` = 尚未回升过。用于判断「补上去就又被压回」的跮荡。 */
+  lastRecoveredAt: number;
+  /** 当前回升退避间隔（毫秒）：跮荡时翻倍，不跮荡就复位。 */
+  recoverBackoffMs: number;
+  /** 待触发的回升定时器；`null` = 未安排。 */
+  recoverTimer: ReturnType<typeof setTimeout> | null;
   /** ack 往返的指数滑动平均；没有样本时为 null（watchdog 用配置上限）。 */
   ackRttEmaMs: number | null;
   /**
@@ -441,6 +493,17 @@ const ACK_RTT_EMA_ALPHA = 0.2;
 
 /** 产帧间隔 EMA 的权重：比 ack 往返小，避免单帧抖动被当成「编码跟不上」。 */
 const PRODUCE_INTERVAL_EMA_ALPHA = 0.15;
+
+/**
+ * 产帧间隔样本的有效上限（毫秒）：超过它的间隔不计入 EMA，并把 EMA 置空。
+ *
+ * 相邻两帧隔一秒以上，说明这中间**没有持续 damage**（静止页、切回来重新起流、刚恢复
+ * 画质后的首帧）——这段间隔量的是「没东西可拍」，不是「编码拍不出来」。
+ *
+ * 必须剔除：一旦计进 EMA，「没有产帧需求」就被永久记成「编码吃力」，
+ * `isProduceRateLagging` 从此恒真，降档变单行道，画面永远糊在低档位上。
+ */
+const BROWSER_LIVE_PRODUCE_SAMPLE_MAX_GAP_MS = 1_000;
 
 function readPositiveIntEnv(name: string, fallback: number): number {
   const raw = process.env[name];
@@ -632,6 +695,10 @@ class BrowserLiveHubImpl implements BrowserLiveHub {
         oversizedFrameStreak: 0,
         fastFrameStreak: 0,
         lastQualityChangeAt: 0,
+        lastCongestionAt: 0,
+        lastRecoveredAt: 0,
+        recoverBackoffMs: BROWSER_LIVE_RECOVERY_COOLDOWN_MS,
+        recoverTimer: null,
         ackRttEmaMs: null,
         produceIntervalEmaMs: null,
         binaryFrames: false,
@@ -668,6 +735,7 @@ class BrowserLiveHubImpl implements BrowserLiveHub {
     if (fanout.subscribers.size === 0) {
       fanout.detach();
       this.clearAckTimer(fanout);
+      this.clearRecoverTimer(fanout);
       fanout.inflight.length = 0;
       fanout.pending = null;
       this.users.delete(userId);
@@ -816,6 +884,10 @@ class BrowserLiveHubImpl implements BrowserLiveHub {
     fanout.slowFrameStreak = 0;
     fanout.oversizedFrameStreak = 0;
     fanout.fastFrameStreak = 0;
+    fanout.lastCongestionAt = 0;
+    fanout.lastRecoveredAt = 0;
+    fanout.recoverBackoffMs = BROWSER_LIVE_RECOVERY_COOLDOWN_MS;
+    this.clearRecoverTimer(fanout);
     // 重新定档是一次新的开始：日志降噪标记复位，下一轮追赶能重新报一次。
     fanout.queueOverflowLogged = false;
     fanout.dropBurstLogged = false;
@@ -843,14 +915,20 @@ class BrowserLiveHubImpl implements BrowserLiveHub {
       // 客户端解码只要几十毫秒就会回，而编码慢的页面产帧可能是 5fps。只看往返会把
       // 这种页面判成「快帧」并一路升档，结果是编码更慢、帧率更低——「越升越卡」。
       // WebGL / 重动画站点（持续全屏 damage）最容易撞上这条。
-      if (this.isProduceRateLagging(fanout)) {
+      //
+      // 这里用「可观测」口径（无产帧样本 → 不阻挠）：静止页 / 刚恢复画质后的首帧没有
+      // 有效样本，拿它当依据会让回升通道永久关闭。真正持续产帧的页面样本新鲜，判定
+      // 照常生效。
+      if (this.isProduceRateObservablyLagging(fanout)) {
         fanout.fastFrameStreak = 0;
         return;
       }
       fanout.fastFrameStreak += 1;
       if (fanout.fastFrameStreak >= BROWSER_LIVE_FAST_FRAME_STREAK) {
         fanout.fastFrameStreak = 0;
-        this.adjustScreencastQuality(userId, fanout, BROWSER_LIVE_QUALITY_RECOVER_STEP);
+        // 与定时器通道同一个收尾：一次恢复到客户端协商的画质。
+        // 两条通道必须语义一致，否则「谁先触发」会决定画面回到 45 还是 50。
+        this.maybeRecoverScreencastQuality(userId, fanout);
       }
       return;
     }
@@ -876,12 +954,14 @@ class BrowserLiveHubImpl implements BrowserLiveHub {
     fanout.slowFrameStreak = 0;
     // 大帧积压是「正在掉画面」的拥塞信号，与超限帧同样走 500ms 短冷却：等满 10s 才允许
     // 下一次降档，滚动过程早就已经卡完了。
+    // **但它不是 `urgent`**：帧还在流，只是偏大——允许压到 25% 帧盒会把「滚动瞬间的拥塞」
+    // 变成「滚动结束后一片模糊」。真正的 `urgent` 只给「一帧都出不来」的超限帧。
     this.adjustScreencastQuality(
       userId,
       fanout,
       -BROWSER_LIVE_QUALITY_STEP,
       largeFrameBacklog,
-      largeFrameBacklog,
+      false,
     );
   }
 
@@ -932,6 +1012,125 @@ class BrowserLiveHubImpl implements BrowserLiveHub {
   }
 
   /**
+   * 记一笔「因拥塞而降档」，并按需启动回升定时器。
+   *
+   * 退避：若上一次回升之后 2×`BROWSER_LIVE_RECOVER_IDLE_MS` 之内又被拥塞压回来，
+   * 说明那一档确实撑不住（不是滚动瞬态），把下一拍间隔翻倍；否则复位成默认冷却期——
+   * 真实的「滚动时拥塞、滚完安静」不该被惩罚。
+   */
+  private noteCongestion(userId: string, fanout: UserFanout): void {
+    const now = Date.now();
+    const flapping =
+      fanout.lastRecoveredAt > 0 && now - fanout.lastRecoveredAt < BROWSER_LIVE_RECOVER_IDLE_MS * 2;
+    fanout.recoverBackoffMs = flapping
+      ? Math.min(fanout.recoverBackoffMs * 2, BROWSER_LIVE_RECOVER_BACKOFF_MAX_MS)
+      : BROWSER_LIVE_RECOVERY_COOLDOWN_MS;
+    fanout.lastCongestionAt = now;
+    this.scheduleRecoverTick(userId, fanout);
+  }
+
+  /**
+   * 安排一拍「试回升」。
+   *
+   * 用定时器而不是靠帧驱动：screencast 只在页面产生 damage 时才产帧，静止页滚完几乎不再
+   * 产帧，而那时正是最需要把画质补回原档的时刻。每一拍只补一档，补到协商值就自然停
+   * （`maybeRecoverScreencastQuality` 检测不到变化时不再续排）。
+   *
+   * 定时器 `unref()`：网关空闲时不该因为它无法退出。
+   */
+  private scheduleRecoverTick(userId: string, fanout: UserFanout): void {
+    if (fanout.recoverTimer !== null) {
+      return;
+    }
+    const delay = Math.max(fanout.recoverBackoffMs, BROWSER_LIVE_RECOVERY_COOLDOWN_MS);
+    const timer = setTimeout(() => {
+      fanout.recoverTimer = null;
+      if (!fanout.screencastActive) {
+        return;
+      }
+      // 还没安静够（仍在持续产生拥塞帧）：再等一拍，不要顶着拥塞往上提。
+      if (
+        fanout.lastCongestionAt > 0 &&
+        Date.now() - fanout.lastCongestionAt < BROWSER_LIVE_RECOVER_IDLE_MS
+      ) {
+        this.scheduleRecoverTick(userId, fanout);
+        return;
+      }
+      const beforeQuality = fanout.screencastQuality;
+      const beforeBox = fanout.screencastBox;
+      this.maybeRecoverScreencastQuality(userId, fanout);
+      const changed =
+        fanout.screencastQuality !== beforeQuality || fanout.screencastBox !== beforeBox;
+      if (!changed) {
+        // 已经补回客户端选的那一档，停止续排。
+        return;
+      }
+      fanout.lastRecoveredAt = Date.now();
+      this.scheduleRecoverTick(userId, fanout);
+    }, delay);
+    const unrefable = timer as ReturnType<typeof setTimeout> & { unref?: () => void };
+    unrefable.unref?.();
+    fanout.recoverTimer = timer;
+  }
+
+  private clearRecoverTimer(fanout: UserFanout): void {
+    if (fanout.recoverTimer === null) {
+      return;
+    }
+    clearTimeout(fanout.recoverTimer);
+    fanout.recoverTimer = null;
+  }
+
+  /**
+   * 把画质**一次补回**客户端选的那一档。
+   *
+   * 这是 `noteFrameLatency` 之外的第二条回升通道，刻意**不**看 ack 往返，也不看产帧速率：
+   * 重渲染页面的产帧间隔永远 > 24ms，`isProduceRateLagging` 恒为真，那条通道在那里永不
+   * 触发——降档于是变成单行道。
+   *
+   * **为什么一次到位而不是逐档补**：逐档要 5–8 拍（每拍 1.5s）才能从 25% 回到原画质，
+   * 而用户只是滚了一下——他看到的会是「滚完一秒钟内仍然糊，并且持续糊十几秒」。
+   * 客户端明确选了「清晰」档，降档只是应急；调用方（`scheduleRecoverTick`）已经保证
+   * 「已经安静够久」，此时一次补回是正确的。
+   *
+   * 如果真的撑不住，下一次拥塞会再降一次并把退避翻倍（见 `noteCongestion`）——
+   * 行为是「先恢复清晰，证据充分才退让」，而不是把一次滚动瞬态当成永久结论。
+   */
+  private maybeRecoverScreencastQuality(userId: string, fanout: UserFanout): void {
+    const boxDegraded = fanout.screencastBox !== fanout.baseScreencastBox;
+    const qualityDegraded = fanout.screencastQuality < fanout.baseQuality;
+    if (!boxDegraded && !qualityDegraded) {
+      return;
+    }
+
+    const jpeg = fanout.screencast.format !== 'png';
+    const nextBox = fanout.baseScreencastBox;
+    const nextQuality = fanout.baseQuality;
+
+    fanout.lastQualityChangeAt = Date.now();
+    fanout.screencastQuality = nextQuality;
+    fanout.screencastBox = nextBox;
+    fanout.screencast = {
+      ...fanout.screencast,
+      ...(jpeg ? { quality: nextQuality } : {}),
+      maxWidth: nextBox.width,
+      maxHeight: nextBox.height,
+    };
+    fanout.slowFrameStreak = 0;
+    fanout.oversizedFrameStreak = 0;
+    fanout.fastFrameStreak = 0;
+    // `Page.startScreencast` 幂等：重发会立即按新定档产出一帧。静止页不产帧，
+    // 因此这一帧正是用户「停手后重新看清」的直接来源。
+    void fanout.handle.session.startScreencast(fanout.screencast).catch((error: unknown) => {
+      this.logger.warn({ err: error, userId }, 'browser live failed to restore screencast quality');
+    });
+    this.logger.warn(
+      { userId, quality: nextQuality, box: nextBox },
+      'browser live screencast restored to negotiated quality',
+    );
+  }
+
+  /**
    * 按步长调整画质并重开 screencast；受冷却期与上下限约束。
    *
    * 常规慢帧先降质量后缩尺寸，拥堵时优先减少位图像素：
@@ -949,12 +1148,13 @@ class BrowserLiveHubImpl implements BrowserLiveHub {
     delta: number,
     congested = false,
     urgent = false,
+    cooldownMsOverride?: number,
   ): void {
     const jpeg = fanout.screencast.format !== 'png';
     const now = Date.now();
-    const cooldownMs = urgent
-      ? OVERSIZED_FRAME_ADJUST_COOLDOWN_MS
-      : BROWSER_LIVE_QUALITY_COOLDOWN_MS;
+    const cooldownMs =
+      cooldownMsOverride ??
+      (urgent ? OVERSIZED_FRAME_ADJUST_COOLDOWN_MS : BROWSER_LIVE_QUALITY_COOLDOWN_MS);
     if (now - fanout.lastQualityChangeAt < cooldownMs) {
       return;
     }
@@ -1003,6 +1203,15 @@ class BrowserLiveHubImpl implements BrowserLiveHub {
     }
 
     fanout.lastQualityChangeAt = now;
+    if (wantsDown) {
+      // **只有「真的降了」才记拥塞并启动回升定时器**。
+      //
+      // 旧实现由三个调用点（慢帧 / 超限 / 发送积压）在调用本方法**之前**无条件记录，
+      // 于是冷却期内的重复拥塞信号会不断刷新 `lastCongestionAt`——滚动这种连续拥塞下
+      // 它永远处于「刚刚响应过」，回升定时器每一拍都判定「还没安静够」并继续等待，
+      // 画面就一直是糊的。记录点必须与实际降档绑在一起。
+      this.noteCongestion(userId, fanout);
+    }
     fanout.screencastQuality = nextQuality;
     fanout.screencastBox = nextBox;
     fanout.screencast = {
@@ -1167,12 +1376,24 @@ class BrowserLiveHubImpl implements BrowserLiveHub {
     fanout.lastProducedAt = producedAt;
     if (previousProducedAt > 0) {
       const interval = producedAt - previousProducedAt;
-      const previous = fanout.produceIntervalEmaMs;
-      fanout.produceIntervalEmaMs =
-        previous === null
-          ? interval
-          : previous + PRODUCE_INTERVAL_EMA_ALPHA * (interval - previous);
+      if (interval > BROWSER_LIVE_PRODUCE_SAMPLE_MAX_GAP_MS) {
+        // 相邻两帧隔了一秒以上，说明这中间**根本没有持续 damage**（静止页、切回来重新
+        // 起流、刚恢复画质后的首帧），这段间隔量的是「没东西可拍」，不是「编码拍不出来」。
+        //
+        // 必须丢弃并置空，不能计入 EMA：一旦计进去就会把「没有产帧需求」永久记成
+        // 「编码吃力」，此后 `isProduceRateLagging` 恒真，降档变成单行道，画面永远糊。
+        fanout.produceIntervalEmaMs = null;
+      } else {
+        const previous = fanout.produceIntervalEmaMs;
+        fanout.produceIntervalEmaMs =
+          previous === null
+            ? interval
+            : previous + PRODUCE_INTERVAL_EMA_ALPHA * (interval - previous);
+      }
     }
+
+    // 拥塞消退后的回升由定时器驱动（见 `scheduleRecoverTick`）：不能等帧，
+    // 静止页滚完就不再产帧，而那时正是最该恢复原画质的时刻。
 
     if (fanout.pending !== null && !fanout.queueOverflowLogged) {
       // 上一帧还没下发就被新帧顶掉：客户端正在追赶，属于正常的「只保最新」。
@@ -1433,6 +1654,10 @@ class BrowserLiveHubImpl implements BrowserLiveHub {
     fanout.fastFrameStreak = 0;
     // 停流后往返样本失效：下次起流重新采样，避免拿旧链路的 EMA 收紧 watchdog。
     fanout.ackRttEmaMs = null;
+    // 产帧样本同理，并且必须显式置空：停流期间不会再产帧，而下一帧（续流首帧）的间隔
+    // 必然很长；不置空就会被当成「编码吃力」，回升通道续流后仍然打不开。
+    fanout.produceIntervalEmaMs = null;
+    this.clearRecoverTimer(fanout);
 
     if (!wasActive) {
       return;

@@ -61,6 +61,20 @@
   padding: 0;
 }
 
+/*
+ * 零高度锚点（合并段尾条 / 「简洁」档空白消息）**不占布局，但 flex gap 仍按子项数计**：
+ * 12 条消息并成 1 行后，11 个锚点 = 11 × 2px = 22px 的空白带（现场：「合并后中间空一截」）。
+ *
+ * 每个非首个锚点用 -2px 抵消自己上方的 gap；锚点之后那一行的 gap 由
+ * `.chat-message-row.is-grouped` 的 `margin-top: -2px` 抵消（同组内后续行都带）。
+ * 首个锚点不抵消：它前面若没有兄弟节点（虚拟分块的首块 / 空组），负 margin 会把
+ * 整块内容往上拽 2px。
+ */
+.chat-message-group > [data-merged-into]:not(:first-child),
+.chat-message-group > [data-blank-in-minimal='true']:not(:first-child) {
+  margin-top: -2px;
+}
+
 .chat-message-group[data-role='user'] {
   background: transparent;
 }

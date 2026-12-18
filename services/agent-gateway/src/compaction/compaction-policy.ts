@@ -6,7 +6,7 @@ export const COMPACTION_SETTINGS_KEY = 'compaction_policy_v1';
  * 自动压缩前预留的余量：百分比字符串（`"20%"`）或 token 数。
  *
  * 语义与 opencode `Config.Compaction.Info.buffer` 一致：从模型窗口里留出这么多空间，
- * 达到 `窗口 − 余量` 就触发自动压缩。缺省按 `max(15%, 16K)` 计算。
+ * 达到 `窗口 − 余量` 就触发自动压缩。缺省按 `max(5%, 6K)` 计算（窗口 95% 触发）。
  *
  * 百分比上限是 99（不含 100）：`"100%"` 意味着「永不触发」，那不是配置余量而是
  * 关掉自动压缩，应当走 `auto: false`，避免一个看起来像数值的配置静默停掉压缩。

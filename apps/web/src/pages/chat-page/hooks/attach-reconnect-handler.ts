@@ -18,6 +18,7 @@ import {
   resolveSilentCloseRetryDelayMs,
 } from './attach-effect-retry-policy.js';
 import type { SessionAttachDeps } from './session-attach-deps.js';
+import { preserveDurableStreamError } from './use-persisted-stream-error.js';
 
 const INITIAL_TURN_LIMIT = SESSION_RECOVERY_MESSAGE_LIMIT;
 
@@ -161,7 +162,8 @@ export function runAttachReconnect(
     if (client.getActiveStreamSessionId() === sid) {
       client.clearActiveStreamSnapshot();
     }
-    setStreamError(null);
+    // 收尾只清瞬时传输错误：持久化的轮次失败提示留给用户继续对话。
+    setStreamError(preserveDurableStreamError);
     setStreaming(false);
     setStoppingStream(false);
     setSessionStateStatus('idle');

@@ -14,16 +14,9 @@
 
 当 `DESIGN.md` 与本文件冲突时，**以本文件为准**。
 
-### AI Agent 使用顺序
+### AI Agent 参考方式
 
-进行任何 UI 设计或前端实现前，按以下顺序读取：
-
-1. `AGENTS.md`
-2. `DESIGN.md`
-3. `DESIGN.openawork.md`
-4. `packages/shared-ui/DESIGN-TOKENS.md`
-5. 目标页面与 `packages/shared-ui` 中已存在的相似实现
-
+遵守本文件中的 OpenAWork 产品适配规则。涉及新视觉方向或复杂页面布局时，按需查阅 DESIGN.md 与本文件相关章节；涉及共享 token、主题或基础组件时，查阅 packages/shared-ui/DESIGN-TOKENS.md。常规局部改动先看目标页面及相邻实现，只补读会影响当前设计决策的资料。DESIGN.md 与本文件冲突时，仍以本文件为准。
 ---
 
 ## OpenAWork 从 Linear 借什么
@@ -400,12 +393,6 @@ xs: 4px · sm: 6px · md: 8px · lg: 12px · xl: 16px · pill: 9999px
 
 ---
 
-## 给 AI Agent 的最短执行指令
+## 给 AI Agent 的设计约定
 
-如果你正在为 OpenAWork 编写或修改 UI，请遵守以下规则：
-
-1. 先读取 `DESIGN.md`，再读取本文件。
-2. OpenAWork 的全局气质应是：**Linear 的秩序感 + Raycast 的工具效率感 + Claude 的局部聊天温度**。色彩体系为 E · Nebula（靛青主强调 + 琥珀对比 + 珊瑚互补 + 靛蓝辅助），详见"正式设计 Token"章节。
-3. 全局骨架、面板、列表、设置、工作流、日志遵循本文件，不得营销页化。
-4. 聊天区可以更柔和，但不能脱离全局 token、边框和层级系统。
-5. 优先复用现有 shared-ui 组件与模式，不凭空发明新视觉体系。
+OpenAWork UI 延续 Linear 的秩序感、Raycast 的工具效率感与 Claude 式的局部聊天温度。遵循 E · Nebula 色彩体系及本文件的产品适配约束。全局骨架、面板、列表、设置、工作流与日志保持工作台属性；聊天区可以更柔和，但仍使用全局 token、边框与层级。优先复用 shared-ui 组件与相邻实现。

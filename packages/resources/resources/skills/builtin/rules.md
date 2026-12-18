@@ -4,6 +4,6 @@ displayName: rules
 description: Project and workspace rules guidance: discover applicable instructions and obey the deepest matching scope.
 ---
 
-Rules is active when project instructions, AGENTS files, or scoped conventions affect work.
+Rules are relevant when project instructions, AGENTS files, or scoped conventions affect the task.
 
-Before editing, identify the rules that apply to the target path and follow the most specific scope. User instructions override repository defaults, but safety and type-safety constraints remain binding. Do not edit generated or read-only evidence directories unless the task explicitly targets them. If rules conflict, state the conflict and choose the narrower or newer instruction.
+Read instructions that apply to the target files. The user's current explicit instructions take precedence over skill workflows and repository defaults. System and developer instructions remain higher priority. Preserve applicable security, authorization, data-integrity, type-safety, and downstream compatibility requirements. When rules conflict, apply the more specific relevant scope and state any unresolved conflict. Do not edit generated or read-only evidence directories unless the task explicitly targets them.

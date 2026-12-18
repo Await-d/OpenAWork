@@ -1036,6 +1036,36 @@ export default function App() {
               />
             }
           />
+          <Route
+            path="/tasks"
+            element={
+              <LazyRoutePage
+                component={PRELOADABLE_ROUTE_MODULES.tasks.component}
+                prefersReducedMotion={prefersReducedMotion}
+                title={PRELOADABLE_ROUTE_MODULES.tasks.title}
+              />
+            }
+          />
+          <Route
+            path="/compare"
+            element={
+              <LazyRoutePage
+                component={PRELOADABLE_ROUTE_MODULES.compare.component}
+                prefersReducedMotion={prefersReducedMotion}
+                title={PRELOADABLE_ROUTE_MODULES.compare.title}
+              />
+            }
+          />
+          <Route
+            path="/bots"
+            element={
+              <LazyRoutePage
+                component={PRELOADABLE_ROUTE_MODULES.bots.component}
+                prefersReducedMotion={prefersReducedMotion}
+                title={PRELOADABLE_ROUTE_MODULES.bots.title}
+              />
+            }
+          />
           <Route path="/about" element={<Navigate to="/settings/about" replace />} />
         </Route>
         {/*

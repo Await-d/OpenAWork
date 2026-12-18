@@ -8,7 +8,17 @@
  * | `never-collapse` | 展开、不渲染折叠头 | 与「完全不折叠」对应 |
  * | `collapse-after-answer` | 回合进行中展开 → 回合结束折叠 | 默认档 |
  * | `collapse-always` | 始终折叠 | 「过程折叠」 |
- * | `minimal` | 不渲染（只留必须可见项） | 「简洁」 |
+ * | `minimal` | 始终折叠，展开体按「连续同类」再聚 | 「简洁」 |
+ *
+ * ## 「简洁」档为什么也要折叠头
+ *
+ * 它此前是「不渲染过程，只留必须可见项」。该语义有两个硬伤：用户看不出这一轮做了
+ * 什么（只能从最终回答反推），且「纯工具轮」整条消失、只在 hover 时暴露复制按钮。
+ * 现在改为 opencode compact 档的口径：**过程折成一行摘要、可展开**，展开体里再按
+ * 「连续同类」聚成思考行 / 工具组 / 事件串（见 `groupProcessItemsIntoRuns`）。
+ *
+ * 与 `collapse-always` 的差别不在「折不折」，而在**展开后的形态**：本档按同类再聚，
+ * 「过程折叠」档仍逐项平铺。
  *
  * ## 三条不可动的规则
  *
@@ -44,9 +54,10 @@ export function resolveExecutionTraceExpanded(
     case 'collapse-always':
       return false;
     case 'minimal':
-      // 「简洁」档不可见时由调用方直接不渲染；可见时（只剩必须可见项）
-      // 必须展开，否则那些项又一次被藏起来。
-      return true;
+      // 「简洁」档与「过程折叠」同为始终收起：它的紧凑来自**展开体按同类再聚**
+      // （思考聚一行、工具成组），而不是靠隐藏内容省空间。默认展开会让一条跑了
+      // 十几次工具的回合重新铺满屏幕，与档位名相反。
+      return false;
     default:
       return true;
   }
@@ -63,8 +74,6 @@ export interface UseExecutionTraceCollapseInput {
 }
 
 export interface ExecutionTraceCollapseState {
-  /** 是否渲染该段（「简洁」档下只有存在必须可见项时才为 true）。 */
-  visible: boolean;
   /** 是否渲染折叠头（单项段与「完全不折叠」档不渲染）。 */
   showHeader: boolean;
   /** 折叠头是否可交互（存在必须可见项时置灰并说明原因）。 */
@@ -92,21 +101,19 @@ export function useExecutionTraceCollapse({
   // 必须可见项优先：即使「过程折叠」档也要展开，否则运行中的工具卡被藏起来。
   const expanded = hasForcedVisible ? true : (override ?? autoExpanded);
 
-  const visible = mode !== 'minimal' || hasForcedVisible;
   /**
-   * 「简洁」档**不渲染折叠头**。
+   * 折叠头的渲染判定只看两件事：**这段值不值得折**、**该档折不折**。
    *
-   * 它已经在「不显示过程」的语义里，而 `ExecutionTraceSection` 在该档只保留
-   * 强制可见项 —— 若同时渲染折叠头，头里的摘要是基于**全部** items 算的
-   * （「运行了 5 次命令」），屏幕上却只有 1 张待审批卡；且 `hasForcedVisible`
-   * 会把 `interactive` 置 false，用户看到一条点不开、又对不上内容的摘要。
+   * 「简洁」档不再被排除在外 —— 它现在与其它档一样以一行摘要呈现过程，摘要基于
+   * 全部 items 计算，与展开后看到的内容一致（此前该档只渲染强制可见项，头里的
+   * 摘要与屏幕内容对不上，所以刻意不渲染头）。
    */
-  const showHeader = collapsible && mode !== 'never-collapse' && mode !== 'minimal';
+  const showHeader = collapsible && mode !== 'never-collapse';
   const interactive = showHeader && !hasForcedVisible;
 
   const toggle = useCallback(() => {
     setOverride(!expanded);
   }, [expanded]);
 
-  return { visible, showHeader, interactive, expanded, toggle };
+  return { showHeader, interactive, expanded, toggle };
 }

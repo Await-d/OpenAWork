@@ -72,6 +72,12 @@ export interface BrowserLiveSession {
 export interface UseBrowserLiveSessionOptions {
   /** 是否启用通道；缺省启用。false 时完全不发请求（调用方按场景显式关闭）。 */
   enabled?: boolean;
+  /**
+   * 浏览器作用域（如 `__session__:<id>`）：透传给网关的 live session 隔离键，
+   * 让每个会话有自己的 Chromium 页面（否则两个会话共享一页，一个导航把另一个顶掉）。
+   * 缺省 = 用户级会话。
+   */
+  scope?: string | null;
   /** 测试注入点；缺省用 `createBrowserLiveClient`。 */
   clientFactory?: (baseUrl: string) => BrowserLiveClient;
 }
@@ -131,10 +137,13 @@ function toScreenshotFrame(payload: unknown): BrowserLiveScreenshotFrame | null 
 
 export function useBrowserLiveSession({
   enabled = true,
+  scope = null,
   clientFactory = createBrowserLiveClient,
 }: UseBrowserLiveSessionOptions = {}): BrowserLiveSession {
   const token = useAuthStore((state) => state.accessToken);
   const gatewayUrl = useAuthStore((state) => state.gatewayUrl);
+  // 归一成字符串后进依赖：调用方可能每帧传一个新对象 / undefined，不能让它触发重连。
+  const normalizedScope = typeof scope === 'string' ? scope.trim() : '';
 
   const [availability, setAvailability] = useState<BrowserLiveStatus | null>(null);
   const [phase, setPhase] = useState<BrowserLivePhase>('idle');
@@ -325,7 +334,11 @@ export function useBrowserLiveSession({
         },
       };
 
-      active = client.connect({ token, callbacks });
+      active = client.connect({
+        token,
+        callbacks,
+        ...(normalizedScope.length > 0 ? { scope: normalizedScope } : {}),
+      });
       connectionRef.current = active;
     };
 
@@ -343,7 +356,8 @@ export function useBrowserLiveSession({
       connection?.close();
       setPhase('idle');
     };
-  }, [client, token, available]);
+    // `normalizedScope` 进依赖：切会话要换到该会话自己的 live session（重连 = 换页）。
+  }, [client, token, available, normalizedScope]);
 
   /**
    * 上行发送：通道可用（收到首个下行信封）前一律进入有界待发队列，之后按 FIFO 补发。

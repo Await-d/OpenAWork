@@ -75,14 +75,13 @@ export function inlineImagePayloadBytes(imageUrl: string | undefined): number {
  */
 export function boundInlineImages(
   messages: UnifiedMessage[],
-  options?: { triggerBytes?: number; targetBytes?: number },
+  options?: { triggerBytes?: number; targetBytes?: number; replayRemovedCount?: number },
 ): ImageBudgetResult {
   const resolved = resolveImageBudget();
   const triggerBytes = options?.triggerBytes ?? resolved.triggerBytes;
   const targetBytes = options?.targetBytes ?? resolved.targetBytes;
-  if (triggerBytes <= 0 || targetBytes <= 0) {
-    return { messages, removedCount: 0, removedBytes: 0 };
-  }
+  const minimumRemoved = options?.replayRemovedCount ?? 0;
+  const enabled = triggerBytes > 0 && targetBytes > 0;
 
   let totalBytes = 0;
   for (const message of messages) {
@@ -91,7 +90,8 @@ export function boundInlineImages(
       totalBytes += inlineImagePayloadBytes(image.imageUrl);
     }
   }
-  if (totalBytes <= triggerBytes) {
+  const enforceLimit = enabled && totalBytes > triggerBytes;
+  if (!enforceLimit && !minimumRemoved) {
     return { messages, removedCount: 0, removedBytes: 0 };
   }
 
@@ -104,7 +104,11 @@ export function boundInlineImages(
     let changed = false;
     const keptImages = message.images.filter((image) => {
       // 已降到目标以下：保留其余（与参考库的 `imageBytes - removed > target` 同语义）。
-      if (totalBytes - removedBytes <= targetBytes) return true;
+      if (
+        removedCount >= minimumRemoved &&
+        (!enforceLimit || totalBytes - removedBytes <= targetBytes)
+      )
+        return true;
       const bytes = inlineImagePayloadBytes(image.imageUrl);
       if (bytes === 0) return true;
       removedBytes += bytes;

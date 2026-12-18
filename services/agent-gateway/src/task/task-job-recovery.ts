@@ -2,15 +2,24 @@ import { AgentTaskManagerImpl } from '@openAwork/agent-core';
 import { withTaskGraphMutex } from './task-graph-mutex.js';
 import type { SubagentNoticeState } from '@openAwork/shared';
 import { sqliteGet } from '../infra/db.js';
-import { logGatewayWarn } from '../infra/gateway-logger.js';
+import { describeError, logGatewayWarn } from '../infra/gateway-logger.js';
+import { findToolPartByCallID, getMessage } from '../message/message-store-v2.js';
+import { matchesRequestScope } from '../runtime/request-lineage.js';
+import { readStoredToolResultContent } from '../tools/tool-result-contract.js';
+import { isTaskToolName } from './task-tools.js';
 import { stopInFlightStreamRequest } from '../routes/stream-cancellation.js';
 import { parseSessionMetadataJson } from '../session/session-workspace-metadata.js';
 import {
   clearTaskResumeAttempts,
   getTaskChildFirstResponseTimeoutMs,
   MAX_TASK_RESUME_ATTEMPTS,
+  readChildSessionTerminalReason,
+  readChildSessionTimeoutSource,
   readTaskChildRequestId,
+  readTaskParentToolReference,
+  readTaskRequestedSkills,
   readTaskResumeAttempts,
+  syncParentTaskToolResult,
   writeTaskResumeAttempts,
 } from '../tools/sandbox/child-session.js';
 import { resolveTaskGraphProjectRoot } from './task-graph-root.js';
@@ -236,6 +245,84 @@ async function resumeInterruptedChild(input: {
   return 'resumed';
 }
 
+/**
+ * 压缩中退出时，工具回写与通知都可能还在内存队列。先恢复原委派，再走原通知通道。
+ * 已有通知只需补唤醒；若恰好在二者之间退出，还要保留已经落库的终态工具结果。
+ */
+function restoreParentTaskResult(job: PersistedBackgroundJob, userId: string): void {
+  const {
+    parentSessionId,
+    childSessionId,
+    childClientRequestId,
+    parentClientRequestId,
+    sourceToolCallId,
+    taskId,
+  } = job.recovery;
+  if (!childClientRequestId || !parentClientRequestId || !sourceToolCallId || !taskId) return;
+
+  const readCurrentChild = () => {
+    const child = sqliteGet<{ metadata_json: string }>(
+      `SELECT s.metadata_json FROM sessions s JOIN task_jobs j ON j.id = s.id
+       WHERE s.id = ? AND s.user_id = ? AND j.notification_id = ? AND j.status = ?
+         AND NOT EXISTS (SELECT 1 FROM message_v2 WHERE id = j.notification_id)`,
+      [childSessionId, userId, job.notificationId, job.status],
+    );
+    if (!child) return;
+    const metadata = parseSessionMetadataJson(child.metadata_json);
+    if (
+      metadata.parentSessionId !== parentSessionId ||
+      readTaskChildRequestId(metadata) !== childClientRequestId
+    )
+      return;
+    const reference = readTaskParentToolReference(metadata);
+    if (
+      reference &&
+      (reference.clientRequestId !== parentClientRequestId ||
+        reference.toolCallId !== sourceToolCallId)
+    )
+      return;
+    return metadata;
+  };
+  const metadata = readCurrentChild();
+  if (!metadata) return;
+
+  syncParentTaskToolResult({
+    assignedAgent: job.recovery.agent,
+    category: typeof metadata.taskCategory === 'string' ? metadata.taskCategory : undefined,
+    errorMessage: job.error,
+    parentSessionId,
+    parentToolReference: { clientRequestId: parentClientRequestId, toolCallId: sourceToolCallId },
+    reason: readChildSessionTerminalReason(metadata),
+    requestedSkills: readTaskRequestedSkills(metadata),
+    result: job.output,
+    sessionId: childSessionId,
+    status: mapStatusToNoticeState(job.status),
+    taskId,
+    timeoutSource: readChildSessionTimeoutSource(metadata),
+    userId,
+    shouldWrite: () => {
+      if (!readCurrentChild()) return false;
+      const part = findToolPartByCallID({ sessionId: parentSessionId, callID: sourceToolCallId });
+      if (!part || !isTaskToolName(part.tool)) return false;
+      const message = getMessage({ sessionId: parentSessionId, messageId: part.messageID });
+      if (!matchesRequestScope(parentClientRequestId, message?.clientRequestId)) return false;
+      if (part.state.status === 'pending' || part.state.status === 'running') return true;
+      // 后台派发的占位结果在 V2 已是 completed，要看委派输出内的状态。
+      const output = readStoredToolResultContent(part.state.metadata)?.output;
+      return (
+        !!output &&
+        typeof output === 'object' &&
+        'status' in output &&
+        (output.status === 'pending' || output.status === 'running') &&
+        'sessionId' in output &&
+        output.sessionId === childSessionId &&
+        'taskId' in output &&
+        output.taskId === taskId
+      );
+    },
+  });
+}
+
 export async function recoverPendingTaskDeliveries(): Promise<TaskJobRecoverySummary> {
   const summary: TaskJobRecoverySummary = {
     attempted: 0,
@@ -333,6 +420,16 @@ export async function recoverPendingTaskDeliveries(): Promise<TaskJobRecoverySum
         });
         job.status = 'error';
         job.error = interruptedError;
+      } else if (parent?.user_id === child.user_id) {
+        try {
+          restoreParentTaskResult(job, child.user_id);
+        } catch (error) {
+          // 工具卡损坏也不能吞掉父代理要消费的完整通知。
+          logGatewayWarn('重启后补写父委派工具结果失败', {
+            notificationId: job.notificationId,
+            ...describeError(error),
+          });
+        }
       }
       const result = await deliverTaskCompletion({
         agent: job.recovery.agent,

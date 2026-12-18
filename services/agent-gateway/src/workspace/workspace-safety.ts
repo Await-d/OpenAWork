@@ -1,4 +1,4 @@
-import { mkdirSync, promises as fsp } from 'node:fs';
+import { existsSync, mkdirSync, promises as fsp, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { defaultIgnoreManager } from '@openAwork/agent-core';
 import {
@@ -45,6 +45,39 @@ const ignoreLoadCache = new Map<string, Promise<void>>();
  */
 let globalIgnoreLoadedRoot: string | null = null;
 
+/**
+ * 路径不在 `WORKSPACE_ROOTS` 白名单内时的兜底根：向上寻找最近的仓库 / 策略根。
+ *
+ * 导入的 worktree 常位于主工作区之外（例如 `~/.oaw/worktrees/...`），若仍回退到
+ * `WORKSPACE_ROOT`，ignore 规则、权限配置与文件索引都会错落到主仓库根。这里沿
+ * 目录链找 `.git`（worktree 根是 `.git` 文件）或策略文件；都找不到时退回输入目录
+ * 本身（文件取父目录），不静默跨到主工作区。
+ */
+function resolveFallbackWorkspaceRoot(normalizedPath: string): string {
+  let start = normalizedPath;
+  try {
+    if (statSync(start).isFile()) {
+      start = dirname(start);
+    }
+  } catch {
+    // 路径可能尚未创建；仍按目录处理并向上寻找标记。
+  }
+  let probe = start;
+  for (;;) {
+    if (
+      existsSync(join(probe, '.git')) ||
+      existsSync(join(probe, '.agentignore')) ||
+      existsSync(join(probe, '.openawork.permissions.json'))
+    ) {
+      return probe;
+    }
+    const parent = dirname(probe);
+    if (parent === probe) break;
+    probe = parent;
+  }
+  return start;
+}
+
 export function resolveWorkspaceRootForPath(path: string | null | undefined): string {
   if (!path) {
     return WORKSPACE_ROOT;
@@ -53,7 +86,7 @@ export function resolveWorkspaceRootForPath(path: string | null | undefined): st
   const matched = [...WORKSPACE_ROOTS]
     .sort((left, right) => right.length - left.length)
     .find((root) => isPathWithinRoot(normalized, root));
-  return matched ?? WORKSPACE_ROOT;
+  return matched ?? resolveFallbackWorkspaceRoot(normalized);
 }
 
 /**

@@ -25,6 +25,8 @@ export interface MobileStatusActivityInput {
    */
   activeStream: unknown;
   pendingPermissionCount: number;
+  /** 待回答问题同样属于「等人工介入」，不能让状态轮询退回低频。 */
+  pendingQuestionCount?: number;
   /** `pending` / `in_progress` 的 todo 数（挂件徽标用的就是这个口径）。 */
   pendingTodoCount: number;
   /**
@@ -50,6 +52,7 @@ export function isMobileSessionRuntimeActive(input: MobileStatusActivityInput): 
     input.hasRunningLocalWork ||
     Boolean(input.activeStream) ||
     input.pendingPermissionCount > 0 ||
+    (input.pendingQuestionCount ?? 0) > 0 ||
     input.pendingTodoCount > 0 ||
     input.taskStatuses.some((status) => status === 'pending' || status === 'running')
   );

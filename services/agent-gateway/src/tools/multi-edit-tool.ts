@@ -23,6 +23,10 @@ import {
   convertToLineEnding,
 } from './edit-replacers.js';
 import { formatFileAfterWrite } from './post-write-formatter.js';
+import {
+  assertFileWriteBaseline,
+  recordFileBaseline,
+} from '../session/session-file-conflict-guard.js';
 import { hasReadEvidenceForPath } from './edit-tools.js';
 import {
   formatReadEvidenceMissingMessage,
@@ -103,6 +107,7 @@ export function createMultiEditTool(
       }
 
       await assertRegularFileIfExists(safePath);
+      await assertFileWriteBaseline({ sessionId, filePath: safePath });
 
       let currentContent: string;
       try {
@@ -174,6 +179,7 @@ export function createMultiEditTool(
       } catch {
         /* ignore */
       }
+      await recordFileBaseline(sessionId, safePath);
 
       const diagnostics = await getPostWriteDiagnostics([safePath]);
       const projDiags = await getProjectWideDiagnostics(

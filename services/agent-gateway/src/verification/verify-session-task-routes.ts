@@ -85,6 +85,13 @@ async function main(): Promise<void> {
             '过期子代理会话',
           ],
         );
+        // 运行时对账有 60s「刚派发」宽限期（`SESSION_DISPATCH_GRACE_SECONDS`）：
+        // 刚插入的行 `updated_at` 就是现在，会被宽限期跳过而不判残留。这里把
+        // 过期子代理会话的 `updated_at` 拨到宽限期之外，模拟真正的僵尸残留。
+        dbModule.sqliteRun(
+          `UPDATE sessions SET updated_at = datetime('now', '-5 minutes') WHERE id = ?`,
+          [staleTimeoutSessionId],
+        );
 
         assert(
           [sessionId, childSessionId, grandchildSessionId, staleTimeoutSessionId].every(

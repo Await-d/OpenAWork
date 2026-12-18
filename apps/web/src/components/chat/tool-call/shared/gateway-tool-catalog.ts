@@ -108,7 +108,7 @@ export const MODEL_VISIBLE_TOOL_NAMES: readonly string[] = [
   'mcp_list_tools',
   'mcp_call',
   'mcp_manage_servers',
-  // ── 折叠入口 / 批量 / PTC 模式 ──
+  // ── 折叠入口 / 批量 / 运行代码 ──
   'tool_invoke',
   'tool_search',
   'batch',
@@ -254,7 +254,7 @@ export const TOOL_VISUAL_ROUTES: Readonly<Record<string, ToolVisualRoute>> = {
   mcp_list_tools: 'block-preview',
   mcp_call: 'shape-based',
   mcp_manage_servers: 'shape-based',
-  // ── 折叠入口 / 批量 / PTC 模式 ──
+  // ── 折叠入口 / 批量 / 运行代码 ──
   tool_invoke: 'shape-based',
   tool_search: 'block-preview',
   batch: 'dedicated-card',

@@ -49,6 +49,30 @@ export function getDispatchRow(owner: string, id: string): DispatchRow {
   return row;
 }
 
+export function resolveDispatchSummaryStatus(input: {
+  confirmedAt: number | null;
+  statuses: readonly string[];
+}): Pick<DispatchSummary, 'status' | 'succeeded' | 'total'> {
+  const succeeded = input.statuses.filter((status) => status === 'succeeded').length;
+  const status =
+    input.confirmedAt === null
+      ? 'draft'
+      : input.statuses.includes('running')
+        ? 'running'
+        : input.statuses.includes('queued')
+          ? 'queued'
+          : input.statuses.length > 0 && succeeded === input.statuses.length
+            ? 'succeeded'
+            : succeeded > 0
+              ? 'partial'
+              : input.statuses.includes('failed')
+                ? 'failed'
+                : input.statuses.includes('interrupted')
+                  ? 'interrupted'
+                  : 'cancelled';
+  return { status, succeeded, total: input.statuses.length };
+}
+
 function summarize(
   row: Pick<DispatchRow, 'id' | 'title' | 'updatedAt' | 'confirmedAt'>,
 ): DispatchSummary {
@@ -59,29 +83,10 @@ function summarize(
     ) WHERE i.dispatch_id = ?`,
     [row.id],
   ).map(({ status }) => status);
-  const succeeded = statuses.filter((status) => status === 'succeeded').length;
-  const status =
-    row.confirmedAt === null
-      ? 'draft'
-      : statuses.includes('running')
-        ? 'running'
-        : statuses.includes('queued')
-          ? 'queued'
-          : statuses.length > 0 && succeeded === statuses.length
-            ? 'succeeded'
-            : succeeded > 0
-              ? 'partial'
-              : statuses.includes('failed')
-                ? 'failed'
-                : statuses.includes('interrupted')
-                  ? 'interrupted'
-                  : 'cancelled';
   return {
     id: row.id,
     title: row.title,
-    status,
-    total: statuses.length,
-    succeeded,
+    ...resolveDispatchSummaryStatus({ confirmedAt: row.confirmedAt, statuses }),
     updatedAt: row.updatedAt,
   };
 }

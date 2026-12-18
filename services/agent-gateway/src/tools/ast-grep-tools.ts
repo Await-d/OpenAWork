@@ -1,9 +1,14 @@
 import { isAbsolute, resolve } from 'node:path';
+import { stat } from 'node:fs/promises';
 import type { ToolDefinition } from '@openAwork/agent-core';
 import { assertNotPolicyFilePath, defaultIgnoreManager } from '@openAwork/agent-core';
 import { z } from 'zod';
 import { execFileWithEscalation } from '../infra/exec-file-escalation.js';
 import { formatAgentIgnoreDenial } from '../workspace/agentignore-denial.js';
+import {
+  assertFileWriteBaseline,
+  recordFileBaseline,
+} from '../session/session-file-conflict-guard.js';
 import { isPathWithinRoot } from '../workspace/workspace-paths.js';
 
 export const AST_GREP_LANGUAGES = [
@@ -303,6 +308,7 @@ function assertAstGrepPathsAllowed(paths: string[], hasWorkspaceRoot: boolean): 
 export async function executeAstGrepReplace(
   input: z.infer<typeof astGrepReplaceInputSchema>,
   workspaceRoot?: string,
+  sessionId?: string,
 ): Promise<string> {
   const normalizedPaths = normalizeAstGrepPaths(input.paths, workspaceRoot);
   assertAstGrepPathsAllowed(normalizedPaths, workspaceRoot !== undefined);
@@ -317,8 +323,26 @@ export async function executeAstGrepReplace(
   // 写盘模式绝对不能带 --json：ast-grep 0.44 实测 --json 与 --update-all 同时出现时，
   // 命令只打印 JSON 并以退出码 0 结束，但不会改写任何文件（静默丢写）。
   // 因此这里只保留 --rewrite + --update-all，结果以此命令自身的 "Applied N changes" 摘要为准。
+  const guardedFiles: string[] = [];
+  if (sessionId) {
+    for (const entry of normalizedPaths) {
+      try {
+        const stats = await stat(entry);
+        if (!stats.isFile()) continue;
+      } catch {
+        continue;
+      }
+      await assertFileWriteBaseline({ filePath: entry, sessionId });
+      guardedFiles.push(entry);
+    }
+  }
   args.push('--update-all');
   const stdout = await runAstGrepRaw(args, workspaceRoot ? { cwd: workspaceRoot } : undefined);
+  if (sessionId) {
+    for (const filePath of guardedFiles) {
+      await recordFileBaseline(sessionId, filePath);
+    }
+  }
   return formatAstGrepAppliedOutput(stdout);
 }
 

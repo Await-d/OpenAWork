@@ -31,9 +31,9 @@ beforeEach(() => {
 });
 
 describe('自适应触发点', () => {
-  it('softCeiling 恒落在 [window − 0.50w, window − 0.15w]', () => {
+  it('softCeiling 恒落在 [window − 0.50w, window − max(0.08w, 8K)]', () => {
     const lower = WINDOW - WINDOW * 0.5;
-    const upper = WINDOW - WINDOW * 0.15;
+    const upper = WINDOW - Math.max(WINDOW * 0.08, 8_000);
 
     for (const growthTokens of [0, 1_000, 10_000, 50_000, 1_000_000]) {
       const decision = resolveAdaptiveCompactionDecision(baseInput({ growthTokens }));
@@ -42,11 +42,14 @@ describe('自适应触发点', () => {
     }
   });
 
-  it('growth=0 时触发点与既有 85% 阈值完全一致（不得比既有更松）', () => {
-    // 既有口径：window − max(15%·window, 16K) = 200_000 − 30_000 = 170_000
+  it('growth=0 时触发点不晚于契约默认阈值（触发下限 share 主导）', () => {
+    // 自适应余量取 max(outputReserve, 既有余量 max(8%·window, 8K)=16K, 增长项, 12%·window=24K)
+    // = 24K，因此触发点 176K；契约的默认触发点是 200K − 16K = 184K。
+    // 自适应只能更早、不得更晚，这条不变量仍然成立。
     const decision = resolveAdaptiveCompactionDecision(baseInput({ growthTokens: 0 }));
-    expect(decision.softCeiling).toBe(170_000);
-    expect(decision.adaptiveBuffer).toBe(30_000);
+    expect(decision.softCeiling).toBe(176_000);
+    expect(decision.adaptiveBuffer).toBe(24_000);
+    expect(decision.softCeiling).toBeLessThanOrEqual(WINDOW - Math.max(WINDOW * 0.08, 8_000));
   });
 
   it('增长越快触发点越早（单调不增）', () => {

@@ -242,4 +242,103 @@ describe('createPointerInputBatch', () => {
 
     expect(sent).toEqual([{ ch: 'input', kind: 'mouse', type: 'mouseMoved', x: 4, y: 4 }]);
   });
+
+  describe('触摸输入', () => {
+    const touch = (id: number, x: number, y: number) => ({ id, x, y });
+
+    it('touchStart / touchEnd 立即上行，touchMove 同帧合并为最新一组触点', () => {
+      const { batch, sent, pendingCount, flush } = setup();
+
+      batch.touchStart([touch(1, 10, 20)]);
+      expect(sent).toEqual([
+        { ch: 'input', kind: 'touch', type: 'touchStart', points: [{ id: 1, x: 10, y: 20 }] },
+      ]);
+
+      batch.touchMove([touch(1, 12, 24)]);
+      batch.touchMove([touch(1, 30, 40)]);
+      expect(pendingCount()).toBe(1);
+      flush();
+
+      expect(sent.at(-1)).toEqual({
+        ch: 'input',
+        kind: 'touch',
+        type: 'touchMove',
+        points: [{ id: 1, x: 30, y: 40 }],
+      });
+
+      batch.touchEnd([]);
+      expect(sent.at(-1)).toEqual({
+        ch: 'input',
+        kind: 'touch',
+        type: 'touchEnd',
+        points: [],
+      });
+    });
+
+    it('touchEnd 丢弃待发的 touchMove，避免抬手之后重新激活手势', () => {
+      const { batch, sent, pendingCount, flush } = setup();
+
+      batch.touchStart([touch(1, 1, 1)]);
+      batch.touchMove([touch(1, 5, 5)]);
+      expect(pendingCount()).toBe(1);
+
+      batch.touchEnd([]);
+      expect(pendingCount()).toBe(0);
+      flush();
+
+      expect(
+        sent.map((message) =>
+          message.ch === 'input' && message.kind === 'touch' ? message.type : message.ch,
+        ),
+      ).toEqual(['touchStart', 'touchEnd']);
+    });
+
+    it('多指抬手时 touchEnd 携带剩余触点', () => {
+      const { batch, sent } = setup();
+
+      batch.touchStart([touch(1, 10, 10), touch(2, 20, 20)]);
+      batch.touchEnd([touch(2, 20, 20)]);
+
+      expect(sent.at(-1)).toEqual({
+        ch: 'input',
+        kind: 'touch',
+        type: 'touchEnd',
+        points: [{ id: 2, x: 20, y: 20 }],
+      });
+    });
+
+    it('touchCancel 发送空触点并丢弃待发移动', () => {
+      const { batch, sent, pendingCount, flush } = setup();
+
+      batch.touchStart([touch(1, 1, 1)]);
+      batch.touchMove([touch(1, 2, 2)]);
+      batch.touchCancel();
+      expect(pendingCount()).toBe(0);
+      flush();
+
+      expect(sent.at(-1)).toEqual({
+        ch: 'input',
+        kind: 'touch',
+        type: 'touchCancel',
+        points: [],
+      });
+    });
+
+    it('触摸与鼠标各自调度，互不阻塞', () => {
+      const { batch, sent, pendingCount, flush } = setup();
+
+      batch.move({ x: 1, y: 1 });
+      batch.touchStart([touch(1, 10, 10)]);
+      batch.touchMove([touch(1, 20, 20)]);
+      // 鼠标移动与触摸移动各占一个调度槽；touchStart 已立即上行。
+      expect(pendingCount()).toBe(2);
+      flush();
+
+      expect(sent.map((message) => (message.ch === 'input' ? message.kind : message.ch))).toEqual([
+        'touch',
+        'mouse',
+        'touch',
+      ]);
+    });
+  });
 });

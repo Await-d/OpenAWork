@@ -110,7 +110,129 @@ beforeEach(() => {
   seedSessions();
 });
 
+const parent = { sessionId: PARENT_SESSION_ID, userId: USER_ID };
+const reference = { clientRequestId: 'delegation', toolCallId: 'call-child' };
+const dispatchId = 'dispatch-before-restart';
+const noticeId = `task-job:${dispatchId}`;
+
+async function seedUnsentCompletion(status: 'completed' | 'error' | 'cancelled' = 'completed') {
+  const { registerBackgroundChildTask } = await import('../../tools/sandbox/task-background.js');
+  const { syncParentTaskToolResult } = await import('../../tools/sandbox/child-session.js');
+  const { appendSessionMessageV2, getSessionToolResultByCallId, listSessionMessagesV2 } =
+    await import('../../message/message-v2-adapter.js');
+  dbModule.sqliteRun(
+    `UPDATE sessions SET metadata_json = json_set(metadata_json, '$.taskChildRequestId', ?,
+      '$.taskCategory', 'review', '$.requestedSkills', json('["reading"]')) WHERE id = ?`,
+    [dispatchId, CHILD_SESSION_ID],
+  );
+  const delegation = {
+    parentSessionId: PARENT_SESSION_ID,
+    parentToolReference: reference,
+    assignedAgent: 'explore',
+    taskId: 'task-child',
+    sessionId: CHILD_SESSION_ID,
+    userId: USER_ID,
+  };
+  registerBackgroundChildTask({
+    ...delegation,
+    childSessionId: CHILD_SESSION_ID,
+    childClientRequestId: dispatchId,
+    childTaskId: delegation.taskId,
+    taskTitle: '恢复委派',
+  });
+  appendSessionMessageV2({
+    ...parent,
+    role: 'assistant',
+    clientRequestId: `${reference.clientRequestId}:assistant:1`,
+    content: [
+      { type: 'tool_call', toolCallId: reference.toolCallId, toolName: 'subagent', input: {} },
+    ],
+  });
+  syncParentTaskToolResult({ ...delegation, status: 'running' });
+  const text = `${'完整结论'.repeat(1500)}末尾`;
+  taskJob.settle(CHILD_SESSION_ID, {
+    status,
+    ...(status === 'completed' ? { output: text } : { error: text }),
+  });
+  // 终态已落库，模拟网关在压缩屏障释放前退出，两个回调都没执行。
+  taskJob.resetTaskJobsForTests();
+  return {
+    text,
+    readTool: () => getSessionToolResultByCallId({ ...parent, toolCallId: reference.toolCallId }),
+    notices: () => listSessionMessagesV2(parent).filter((message) => message.id === noticeId),
+    writeDelivered: () =>
+      syncParentTaskToolResult({ ...delegation, status: 'done', result: '正常交付' }),
+  };
+}
+
 describe('recoverPendingTaskDeliveries', () => {
+  it('压缩期间重启：唤醒前恢复终态工具结果与完整通知，重复扫描不改写', async () => {
+    const { readTool, notices, text } = await seedUnsentCompletion();
+    expect(readTool()?.output).toMatchObject({ status: 'running' });
+    expect(notices()).toHaveLength(0);
+    mocks.getAnyInFlightStreamRequestForSession.mockReturnValueOnce({ clientRequestId: 'busy' });
+    expect((await recovery.recoverPendingTaskDeliveries()).deferred).toBe(1);
+    expect(readTool()?.output).toMatchObject({
+      taskId: 'task-child',
+      sessionId: CHILD_SESSION_ID,
+      status: 'done',
+      assignedAgent: 'explore',
+      category: 'review',
+      requestedSkills: ['reading'],
+      result: text,
+    });
+    expect(notices()).toHaveLength(1);
+    expect(notices()[0]?.content).toMatchObject([
+      { type: 'text', text: expect.stringContaining(text) },
+    ]);
+    const parts = () =>
+      dbModule.sqliteAll('SELECT * FROM part_v2 WHERE session_id = ?', [PARENT_SESSION_ID]);
+    const before = parts();
+    expect((await recovery.recoverPendingTaskDeliveries()).woken).toBe(1);
+    expect(parts()).toEqual(before);
+    expect(taskJob.pendingBackground()).toHaveLength(0);
+  });
+
+  it('已写终态但尚未注入通知时仅补通知，不覆盖正常交付的工具结果', async () => {
+    const { readTool, notices, writeDelivered } = await seedUnsentCompletion();
+    writeDelivered();
+    await recovery.recoverPendingTaskDeliveries();
+    expect(readTool()?.output).toMatchObject({ result: '正常交付' });
+    expect(notices()).toHaveLength(1);
+  });
+
+  it('恢复扫描遇到压缩时继续延后，释放前被重新派发则仅补旧通知', async () => {
+    const { beginCompactionSnapshot } =
+      await import('../../compaction/compaction-write-barrier.js');
+    const { readTool, notices } = await seedUnsentCompletion();
+    mocks.getAnyInFlightStreamRequestForSession.mockReturnValue({ clientRequestId: 'busy' });
+    const release = beginCompactionSnapshot(parent);
+    try {
+      expect((await recovery.recoverPendingTaskDeliveries()).deferred).toBe(1);
+      expect(notices()).toHaveLength(0);
+      expect(readTool()?.output).toMatchObject({ status: 'running' });
+      dbModule.sqliteRun(
+        "UPDATE sessions SET metadata_json = json_set(metadata_json, '$.taskChildRequestId', 'new') WHERE id = ?",
+        [CHILD_SESSION_ID],
+      );
+    } finally {
+      release();
+    }
+    expect(readTool()?.output).toMatchObject({ status: 'running' });
+    expect(notices()).toHaveLength(1);
+  });
+
+  it.each(['error', 'cancelled'] as const)('恢复 %s 工具结果和通知，取消不唤醒', async (status) => {
+    const { readTool, notices, text } = await seedUnsentCompletion(status);
+    await recovery.recoverPendingTaskDeliveries();
+    expect(readTool()).toMatchObject({
+      isError: status === 'error',
+      output: { status: status === 'error' ? 'failed' : 'cancelled', errorMessage: text },
+    });
+    expect(notices()).toHaveLength(1);
+    expect(mocks.continueSessionFromHistory).toHaveBeenCalledTimes(status === 'cancelled' ? 0 : 1);
+  });
+
   it('重启中断运行任务时先结算任务图再唤醒父会话', async () => {
     seedPersistedPendingJob();
     dbModule.sqliteRun("UPDATE task_jobs SET status = 'running', output = NULL WHERE id = ?", [

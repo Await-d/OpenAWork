@@ -35,8 +35,10 @@ export interface ChatEditorPaneProps {
    * 预览只能靠切换到代码 tab 绕开。经典布局传它才能给预览一条显式关闭路径。
    */
   onBrowserPreviewUrlChange?: (url: string | null) => void;
-  /** Current workspace path — used to namespace BuiltInBrowser tabs storage. */
+  /** Current workspace path — used for file operations / preview auto-refresh. */
   workspacePath?: string | null;
+  /** 浏览器预览的会话作用域键（标签历史 / 一次性打开请求按会话隔离）。 */
+  browserScopeKey?: string | null;
   /** Active tab in the editor pane. */
   activeTab?: EditorPaneTab;
   /** Callback when the active tab changes. */
@@ -67,6 +69,7 @@ export function ChatEditorPane({
   browserPreviewUrl,
   onBrowserPreviewUrlChange,
   workspacePath,
+  browserScopeKey,
   activeTab = 'code',
   onTabChange,
   fullScreen = false,
@@ -131,6 +134,7 @@ export function ChatEditorPane({
           browserPreviewUrl={browserPreviewUrl}
           onBrowserPreviewUrlChange={onBrowserPreviewUrlChange}
           workspacePath={workspacePath}
+          browserScopeKey={browserScopeKey}
           activeTab={activeTab}
           onTabChange={onTabChange}
           fullScreen={fullScreen}

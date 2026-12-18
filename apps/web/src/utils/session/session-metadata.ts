@@ -8,6 +8,15 @@ import {
 
 export type SessionDialogueMode = 'clarify' | 'coding' | 'programmer';
 
+export interface ParsedWorkspaceBinding {
+  root: string;
+  kind: 'directory' | 'worktree';
+  repoRoot?: string;
+  branch?: string;
+  baseRef?: string;
+  importedAt?: string;
+}
+
 export type { SessionOrigin, SessionOriginSource } from './session-origin.js';
 
 interface ParsedSessionMetadata {
@@ -38,6 +47,7 @@ interface ParsedSessionMetadata {
   sshConnectionId?: string;
   teamWorkspaceId?: string;
   workingDirectory: string | null;
+  workspaceBinding?: ParsedWorkspaceBinding;
   yoloMode: boolean;
 }
 
@@ -61,6 +71,10 @@ const DIALOGUE_MODE_LABELS: Record<SessionDialogueMode, string> = {
 
 export function extractWorkingDirectory(metadataJson?: string): string | null {
   return parseSessionMetadata(metadataJson).workingDirectory;
+}
+
+export function extractWorkspaceBinding(metadataJson?: string): ParsedWorkspaceBinding | null {
+  return parseSessionMetadata(metadataJson).workspaceBinding ?? null;
 }
 
 export function extractParentSessionId(metadataJson?: string): string | null {
@@ -193,6 +207,7 @@ function parseSessionMetadata(metadataJson?: string): ParsedSessionMetadata {
       sshConnectionId?: unknown;
       teamWorkspaceId?: unknown;
       workingDirectory?: unknown;
+      workspace?: unknown;
       yoloMode?: unknown;
     };
 
@@ -205,6 +220,7 @@ function parseSessionMetadata(metadataJson?: string): ParsedSessionMetadata {
           ? 'yolo'
           : 'ask';
 
+    const workspaceBinding = parseWorkspaceBinding(parsed.workspace);
     const metadata: ParsedSessionMetadata = {
       createdByTool: normalizeOptionalString(parsed.createdByTool),
       dialogueMode:
@@ -222,6 +238,7 @@ function parseSessionMetadata(metadataJson?: string): ParsedSessionMetadata {
       sshConnectionId: normalizeOptionalString(parsed.sshConnectionId),
       teamWorkspaceId: normalizeOptionalString(parsed.teamWorkspaceId),
       workingDirectory: normalizeOptionalString(parsed.workingDirectory) ?? null,
+      ...(workspaceBinding ? { workspaceBinding } : {}),
       // 布尔字段只作为档位的派生投影，避免两个字段互相矛盾。
       // 键缺席 = 历史行为（可用），因此只认字面 `true`。
       runCodeDisabled: parsed.runCodeDisabled === true,
@@ -245,6 +262,30 @@ function setCachedSessionMetadata(metadataJson: string, metadata: ParsedSessionM
   }
 
   sessionMetadataCache.set(metadataJson, metadata);
+}
+
+function parseWorkspaceBinding(value: unknown): ParsedWorkspaceBinding | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  const root = normalizeOptionalString(record['root']);
+  const kind = record['kind'];
+  if (!root || (kind !== 'directory' && kind !== 'worktree')) return undefined;
+  return {
+    root,
+    kind,
+    ...(normalizeOptionalString(record['repoRoot'])
+      ? { repoRoot: normalizeOptionalString(record['repoRoot']) as string }
+      : {}),
+    ...(normalizeOptionalString(record['branch'])
+      ? { branch: normalizeOptionalString(record['branch']) as string }
+      : {}),
+    ...(normalizeOptionalString(record['baseRef'])
+      ? { baseRef: normalizeOptionalString(record['baseRef']) as string }
+      : {}),
+    ...(normalizeOptionalString(record['importedAt'])
+      ? { importedAt: normalizeOptionalString(record['importedAt']) as string }
+      : {}),
+  };
 }
 
 function normalizeOptionalString(value: unknown): string | undefined {

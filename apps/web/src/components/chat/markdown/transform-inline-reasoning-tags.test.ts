@@ -184,4 +184,29 @@ describe('transformInlineReasoningTags', () => {
       expect(transformInlineReasoningTags(input), `should NOT rewrite: ${input}`).toBe(input);
     }
   });
+
+  it('deletes a `<system-reminder>` block outright (never surfaces in the transcript)', () => {
+    // These blocks are prompt-internal state. The plain-text user path
+    // already strips them (`stripMessageEnvelopes`); the assistant path
+    // must do the same, otherwise a reminder that leaks into a
+    // non-synthetic part renders verbatim.
+    const input = '正文前段。\n<system-reminder>\n内部能力块\n</system-reminder>\n正文后段。';
+    const output = transformInlineReasoningTags(input);
+    expect(output).not.toContain('<system-reminder>');
+    expect(output).not.toContain('</system-reminder>');
+    expect(output).not.toContain('内部能力块');
+    expect(output).toContain('正文前段。');
+    expect(output).toContain('正文后段。');
+  });
+
+  it('removes a stray unclosed `<system-reminder>` tag (streaming)', () => {
+    const output = transformInlineReasoningTags('正文<system-reminder>');
+    expect(output).not.toContain('system-reminder');
+    expect(output).toContain('正文');
+  });
+
+  it('leaves `<system-reminder>` inside a code fence verbatim', () => {
+    const input = '```\n<system-reminder>kept</system-reminder>\n```';
+    expect(transformInlineReasoningTags(input)).toBe(input);
+  });
 });

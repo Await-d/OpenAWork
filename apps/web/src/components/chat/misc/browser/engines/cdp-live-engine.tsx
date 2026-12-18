@@ -31,7 +31,11 @@ import {
   type MouseEvent,
   type RefObject,
 } from 'react';
-import type { BrowserLiveDeviceMessage, BrowserLiveInputMessage } from '@openAwork/shared';
+import type {
+  BrowserLiveDeviceMessage,
+  BrowserLiveInputMessage,
+  BrowserLiveTouchPoint,
+} from '@openAwork/shared';
 
 import { canDecodeFrameOffThread } from '../frame-decode.js';
 import { resolveDevicePreset, type BrowserDevicePreset } from '../device-presets.js';
@@ -81,6 +85,12 @@ interface CdpLiveEngineProps {
   url: string;
   /** 当前激活标签 id：切换标签时清空画面，避免残留上一个标签的内容。 */
   tabId: string;
+  /**
+   * 浏览器作用域（会话级，如 `__session__:<id>`）：网关按它给每个会话开**独立**的
+   * live session。换会话 = 换了一页远端浏览器，必须重置「已导航地址 / 远端地址 /
+   * 页面代次」并重新导航——即使两个会话的标签 URL 恰好相同。
+   */
+  scopeKey?: string;
   /** 面板整体隐藏时保留挂载（与 iframe 分支一致），只是不显示。 */
   hidden: boolean;
   /** 元素拾取是否已武装（由工具栏驱动）。 */
@@ -256,6 +266,14 @@ const GATE_RELEASE_TIMEOUT_MS = 1500;
 const GENERATION_FALLBACK_REJECTS = 12;
 
 /**
+ * 触摸点按与滑动的分界（CSS 像素）。
+ *
+ * 手指按下 / 抬起之间抖动超过这个距离就按滑动处理（不触发拾取、不聚焦输入框）。
+ * 10px 是常见移动端点击容差，既不会把轻微抖动误判成滑动，也不会把短促的拖动当点按。
+ */
+const TOUCH_TAP_MOVE_TOLERANCE_PX = 10;
+
+/**
  * 把代次门槛写进「实际生效的那一份 ref」。
  *
  * 放在模块级是刻意的：在组件体内联写 `props.minGenerationRef.current = …` 会被
@@ -396,6 +414,7 @@ export function CdpLiveEngine({
   session,
   url,
   tabId,
+  scopeKey = '',
   hidden,
   pickArmed,
   onPickConsumed,
@@ -514,10 +533,21 @@ export function CdpLiveEngine({
 
   const lastTabIdRef = useRef(tabId);
   const lastTabUrlRef = useRef(url);
+  const lastScopeKeyRef = useRef(scopeKey ?? '');
   /** 网关侧**实际**所处的地址（由 `nav` 事件回报）。用于区分「谁发起的导航」。 */
   const remoteUrlRef = useRef<string | null>(null);
   /** 网关回报过的最大页面代次（用于推算下一次可接受的门槛）。 */
   const lastFrameGenerationRef = useRef<number | null>(null);
+  /**
+   * 作用域切换后的「待导航」标记与定时器。
+   *
+   * 换作用域的那一帧 `url` 还是**旧作用域**的：宿主（`BuiltInBrowser`）重载 tabs 的
+   * effect 晚于本组件（React 子先父后）。若此刻就导航，新 live session 会先被导到
+   * 上一个会话的地址（白加载一次、还可能闪一下旧页面）。因此先把同帧的 navigate
+   * effect 挡掉，等宿主换完 tabs（下一拍）再按最新地址导航一次。
+   */
+  const scopeNavPendingRef = useRef(false);
+  const scopeNavTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   /** 闸门等待的目标地址；`null` = 闸门未拉起。 */
   const gateTargetRef = useRef<string | null>(null);
   /** 闸门兜底放行定时器：远端可能永远回不到目标地址（页面自跳转 / 加载失败）。 */
@@ -564,6 +594,35 @@ export function CdpLiveEngine({
    *   状态全丢，用户看到的就是「点个链接就卡住」。
    */
   useEffect(() => {
+    const scopeChanged = lastScopeKeyRef.current !== (scopeKey ?? '');
+    if (scopeChanged) {
+      lastScopeKeyRef.current = scopeKey ?? '';
+      // 换会话：网关侧换成了另一个 live session（另一页 Chromium，停在 about:blank）。
+      // 这些状态都属于上一个会话的页面，不清就会「同 URL 的会话切过去既不导航
+      // （被 navigatedUrlRef 去重）又被旧代次门槛把新页面的帧全拒掉」。
+      navigatedUrlRef.current = null;
+      remoteUrlRef.current = null;
+      lastFrameGenerationRef.current = null;
+      setMinFrameGeneration(null);
+      // 这一帧的 url 还是旧作用域的：挡掉同帧导航，等宿主换完 tabs 再导航。
+      scopeNavPendingRef.current = true;
+      if (scopeNavTimerRef.current !== null) {
+        clearTimeout(scopeNavTimerRef.current);
+      }
+      scopeNavTimerRef.current = setTimeout(() => {
+        scopeNavTimerRef.current = null;
+        if (!scopeNavPendingRef.current) return;
+        scopeNavPendingRef.current = false;
+        const target = lastTabUrlRef.current;
+        if (navigatedUrlRef.current === target) {
+          // 正常路径（url 变化触发的 navigate effect）已经导航过了。
+          return;
+        }
+        navigatedUrlRef.current = target;
+        send({ ch: 'control', action: 'navigate', url: target });
+        send({ ch: 'control', action: 'screencast.refresh' });
+      }, 0);
+    }
     const tabChanged = lastTabIdRef.current !== tabId;
     const previousUrl = lastTabUrlRef.current;
     const urlChanged = previousUrl !== url;
@@ -578,18 +637,24 @@ export function CdpLiveEngine({
 
     clear();
     armGate(url);
-    if (tabChanged && previousUrl === url) {
+    if (tabChanged && previousUrl === url && !scopeChanged) {
       // 两个标签 URL 相同：navigate 会被去重跳过，远端不产生新 damage，
       // 清空后会一直空白——补一次 reload 强制产帧。
+      // 换会话时不补 reload：新 live session 停在 about:blank，reload 只会重载空白页，
+      // 真正的导航由下面的 navigate effect（已被 scope 变化重置）发出。
       send({ ch: 'control', action: 'reload' });
     }
-  }, [tabId, url, clear, send, armGate]);
+  }, [scopeKey, tabId, url, clear, send, armGate, setMinFrameGeneration]);
 
   useEffect(
     () => () => {
       if (gateReleaseTimerRef.current !== null) {
         clearTimeout(gateReleaseTimerRef.current);
         gateReleaseTimerRef.current = null;
+      }
+      if (scopeNavTimerRef.current !== null) {
+        clearTimeout(scopeNavTimerRef.current);
+        scopeNavTimerRef.current = null;
       }
     },
     [],
@@ -739,16 +804,27 @@ export function CdpLiveEngine({
   );
   const [hovered, setHovered] = useState(false);
 
+  /**
+   * 拾取请求发出后的宿主回调。
+   *
+   * 必须 memo：内联箭头每次渲染都是新身份，会让 `pick.handlePick` 跟着变化，
+   * 进而把下面的触摸监听 effect 拖进「每次重渲染都重挂」的坑。
+   */
+  const handlePickSent = useCallback(
+    (point: { x: number; y: number }) => {
+      onPickConsumed();
+      onPickPoint?.(point);
+    },
+    [onPickConsumed, onPickPoint],
+  );
+
   const pick = useCdpLivePick({
     session,
     armed: pickArmed,
     action: pickIntent === 'styles' ? 'node.styles' : 'pick',
     // 取样式是检查器的读操作，不能把元素引用塞进 composer。
     insertIntoComposer: pickIntent !== 'styles',
-    onPickSent: (point) => {
-      onPickConsumed();
-      onPickPoint?.(point);
-    },
+    onPickSent: handlePickSent,
     onDisarm: onPickCancel,
   });
 
@@ -819,6 +895,8 @@ export function CdpLiveEngine({
   // 文档切过去。以前用 `NAVIGABLE_URL_PATTERN` 挡掉它，结果是切到新建的空白标签后
   // 远端仍停在旧页面上继续推旧帧——这正是「切到空地址标签还显示上一个标签内容」。
   useEffect(() => {
+    // 作用域切换的同一帧：url 还是旧作用域的，等宿主换完 tabs 再导航（见 scopeNavPendingRef）。
+    if (scopeNavPendingRef.current) return;
     if (navigatedUrlRef.current === url) return;
     navigatedUrlRef.current = url;
     // 远端自己导航到同一个地址（SPA 路由 / 页内链接）：地址回写触发的这次「变化」
@@ -828,7 +906,9 @@ export function CdpLiveEngine({
     // 每条 navigate 都必须紧跟一次补帧请求：远端可能根本没产生新 damage（切到与
     // 当前页面相同的地址、或页面加载后即是静态内容），没有这一帧画面会一直空白。
     send({ ch: 'control', action: 'screencast.refresh' });
-  }, [url, send]);
+    // scopeKey 进依赖：换会话时 navigatedUrlRef 已被重置，要立刻为新的 live session
+    // 重新导航一次（即使 url 没变）。
+  }, [url, send, scopeKey]);
 
   // 工具栏刷新：iframe 分支靠 refreshKey 重挂载，实时分支要显式让远端 reload。
   useEffect(() => {
@@ -1044,6 +1124,247 @@ export function CdpLiveEngine({
    */
   const imeRef = useRef<HTMLTextAreaElement>(null);
   const composingRef = useRef(false);
+
+  /**
+   * 触摸输入（移动端手指滑动 / 点按 / 多指）→ CDP touch 事件。
+   *
+   * 只转发 mouse / wheel 在触屏设备上收不到滑动：手指滑动既不产生 `mousemove`（只有
+   * 点按会合成鼠标事件），也不会产生 `wheel`，预览画面看起来「怎么划都不动」。这里
+   * 用非 passive 监听把 touch 序列映射成设备坐标后交给 `pointerInput`，并 `preventDefault`
+   * 拦住本地滚动 / 双指缩放，让手势只作用于远端页面。
+   *
+   * 坐标沿用 `toDevicePoint`（与点击 / 滚轮同一份映射）；`touchmove` 传 `clamp: true`，
+   * 手指滑出画面边缘时仍夹在边缘继续滑动，不会中途把远端手势掐断。
+   *
+   * 监听只在挂载时绑定一次：滑动途中若因宿主重渲染（流式消息、统计更新）而重挂，
+   * 已跟踪的触点会被清空，后续 move / end 全部丢失、远端手势卡死。拾取模式、拾取
+   * 回调与缩放都放进 ref，事件触发时取最新值，不参与 effect 依赖。
+   */
+  const touchPickArmedRef = useRef(pickArmed);
+  const touchHandlePickRef = useRef(pick.handlePick);
+  useEffect(() => {
+    touchPickArmedRef.current = pickArmed;
+  }, [pickArmed]);
+  useEffect(() => {
+    touchHandlePickRef.current = pick.handlePick;
+  }, [pick.handlePick]);
+
+  useEffect(() => {
+    const element = surfaceRef.current;
+    if (!element) return;
+
+    /** 已跟踪的触点：identifier → 起始位置 + 当前设备坐标。 */
+    const tracked = new Map<
+      number,
+      { startClientX: number; startClientY: number; deviceX: number; deviceY: number }
+    >();
+    /** 整段手势是否已移动超过点击容差（区分点按与滑动）。 */
+    let gestureMoved = false;
+    /** 拾取模式的起点（touchend 判定 tap 后交给 pick）。 */
+    let pickStart: { clientX: number; clientY: number } | null = null;
+
+    const mapClientPoint = (
+      clientX: number,
+      clientY: number,
+      clamp: boolean,
+    ): { x: number; y: number } | null => {
+      const current = frameRef.current;
+      if (!current) return null;
+      const container = readSurfaceRect();
+      if (!container) return null;
+      return toDevicePoint({
+        container,
+        frame: current,
+        clientX,
+        clientY,
+        zoom: canvasZoomRef.current,
+        clamp,
+      });
+    };
+
+    /**
+     * 触摸是否落在自绘滚动条上。
+     *
+     * 滚动条用 Pointer Events 拖拽（触屏同样可用），它的 touch 事件会冒泡到画布；
+     * 若不拦截，拖滚动条的同时还会把一串 touch 注入远端页面。
+     */
+    const isScrollbarTouch = (event: TouchEvent): boolean => {
+      const target = event.target;
+      return target instanceof Element && target.closest('.cdp-live-scrollbar') !== null;
+    };
+
+    const trackedPoints = (): BrowserLiveTouchPoint[] => {
+      const points: BrowserLiveTouchPoint[] = [];
+      for (const [id, state] of tracked) {
+        points.push({ id, x: state.deviceX, y: state.deviceY });
+      }
+      return points;
+    };
+
+    /**
+     * 作废仍在跟踪的触点（切换拾取模式时用）。
+     *
+     * 只清触点并补发 touchCancel，不碰 pickStart / gestureMoved —— 拾取模式自己的
+     * 「是否算点按」判定还要用它们。
+     */
+    const cancelTrackedTouch = (): void => {
+      if (tracked.size === 0) return;
+      tracked.clear();
+      pointerInput.touchCancel();
+    };
+
+    const focusImeAt = (clientX: number, clientY: number): void => {
+      const ime = imeRef.current;
+      if (ime === null) return;
+      const container = readSurfaceRect();
+      if (container !== null) {
+        ime.style.left = `${clientX - container.left}px`;
+        ime.style.top = `${clientY - container.top}px`;
+      }
+      ime.focus({ preventScroll: true });
+    };
+
+    const onTouchStart = (event: TouchEvent): void => {
+      if (isScrollbarTouch(event)) return;
+      // 阻止本地滚动 / 双指缩放与合成鼠标事件：手势只作用于远端页面。
+      event.preventDefault();
+      if (touchPickArmedRef.current) {
+        // 进入拾取模式时若还有未结束的远端手势，先作废，避免它一直停在按住状态。
+        cancelTrackedTouch();
+        const first = event.changedTouches[0];
+        if (first !== undefined && pickStart === null) {
+          pickStart = { clientX: first.clientX, clientY: first.clientY };
+          gestureMoved = false;
+        }
+        return;
+      }
+      const wasIdle = tracked.size === 0;
+      let added = false;
+      for (const touch of Array.from(event.changedTouches)) {
+        if (tracked.has(touch.identifier)) continue;
+        const point = mapClientPoint(touch.clientX, touch.clientY, false);
+        if (point === null) continue; // 从 letterbox 空白处开始的触点不转发
+        tracked.set(touch.identifier, {
+          startClientX: touch.clientX,
+          startClientY: touch.clientY,
+          deviceX: point.x,
+          deviceY: point.y,
+        });
+        added = true;
+      }
+      if (!added) return;
+      if (wasIdle) gestureMoved = false;
+      pointerInput.touchStart(trackedPoints());
+    };
+
+    const onTouchMove = (event: TouchEvent): void => {
+      if (isScrollbarTouch(event)) return;
+      event.preventDefault();
+      if (touchPickArmedRef.current) {
+        cancelTrackedTouch();
+        if (pickStart !== null) {
+          for (const touch of Array.from(event.changedTouches)) {
+            if (
+              Math.hypot(touch.clientX - pickStart.clientX, touch.clientY - pickStart.clientY) >
+              TOUCH_TAP_MOVE_TOLERANCE_PX
+            ) {
+              gestureMoved = true;
+            }
+          }
+        }
+        return;
+      }
+      let changed = false;
+      for (const touch of Array.from(event.changedTouches)) {
+        const state = tracked.get(touch.identifier);
+        if (state === undefined) continue;
+        if (
+          Math.hypot(touch.clientX - state.startClientX, touch.clientY - state.startClientY) >
+          TOUCH_TAP_MOVE_TOLERANCE_PX
+        ) {
+          gestureMoved = true;
+        }
+        const point = mapClientPoint(touch.clientX, touch.clientY, true);
+        if (point === null) continue;
+        state.deviceX = point.x;
+        state.deviceY = point.y;
+        changed = true;
+      }
+      if (changed) pointerInput.touchMove(trackedPoints());
+    };
+
+    const onTouchEnd = (event: TouchEvent): void => {
+      if (isScrollbarTouch(event)) return;
+      event.preventDefault();
+      if (touchPickArmedRef.current) {
+        cancelTrackedTouch();
+        const ended = event.changedTouches[0];
+        if (!gestureMoved && pickStart !== null && ended !== undefined) {
+          const point = mapClientPoint(ended.clientX, ended.clientY, false);
+          if (point !== null) touchHandlePickRef.current(point.x, point.y);
+        }
+        if (event.touches.length === 0) {
+          pickStart = null;
+          gestureMoved = false;
+        }
+        return;
+      }
+      // 拾取模式在按住期间被关闭：这次触摸没有转发给远端，起点一并清掉。
+      pickStart = null;
+      let removed = false;
+      let released: Touch | null = null;
+      for (const touch of Array.from(event.changedTouches)) {
+        if (!tracked.delete(touch.identifier)) continue;
+        removed = true;
+        released = touch;
+      }
+      if (!removed) return;
+      if (tracked.size === 0) {
+        pointerInput.touchEnd([]);
+        // 点按且没有滑动：把焦点交给透明输入框，移动端才会弹出软键盘（与桌面
+        // mousedown 的聚焦语义一致；真正发往页面的仍是 touch 事件）。
+        if (!gestureMoved && released !== null) {
+          focusImeAt(released.clientX, released.clientY);
+        }
+        gestureMoved = false;
+        return;
+      }
+      pointerInput.touchEnd(trackedPoints());
+    };
+
+    const onTouchCancel = (event: TouchEvent): void => {
+      if (isScrollbarTouch(event)) return;
+      event.preventDefault();
+      if (touchPickArmedRef.current) {
+        cancelTrackedTouch();
+        pickStart = null;
+        gestureMoved = false;
+        return;
+      }
+      pickStart = null;
+      if (tracked.size === 0) return;
+      tracked.clear();
+      gestureMoved = false;
+      pointerInput.touchCancel();
+    };
+
+    element.addEventListener('touchstart', onTouchStart, { passive: false });
+    element.addEventListener('touchmove', onTouchMove, { passive: false });
+    element.addEventListener('touchend', onTouchEnd, { passive: false });
+    element.addEventListener('touchcancel', onTouchCancel, { passive: false });
+    return () => {
+      element.removeEventListener('touchstart', onTouchStart);
+      element.removeEventListener('touchmove', onTouchMove);
+      element.removeEventListener('touchend', onTouchEnd);
+      element.removeEventListener('touchcancel', onTouchCancel);
+      if (tracked.size > 0) {
+        // 卸载时手指还按在画面上：必须取消远端手势，否则页面停在按住状态。
+        tracked.clear();
+        pointerInput.touchCancel();
+      }
+    };
+    // 依赖只留稳定身份：监听挂载一次，避免滑动途中因重渲染重挂而丢掉触点。
+  }, [pointerInput, readSurfaceRect]);
 
   // 复制回包：把远端选中文本写进本地剪贴板。异步回包可能已失去用户手势上下文，
   // 浏览器拒绝时静默——远端选区不受影响，用户仍可改用截图 / 检查器取内容。

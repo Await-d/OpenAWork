@@ -54,6 +54,7 @@ export interface RunUpstreamStreamInput {
   readonly idleTimeoutMs?: number;
   readonly httpChunkTimeoutMs?: number;
   readonly includeToolDeclarations?: boolean;
+  readonly compactionFullRequest?: boolean;
   readonly promptCacheKey?: string | false;
   readonly system?: string | SystemPart | SystemPart[];
   readonly temperature?: number;
@@ -732,6 +733,9 @@ export function runUpstreamStream(input: RunUpstreamStreamInput): NativeUpstream
           ...(promptCacheKey === undefined ? {} : { promptCacheKey }),
           ...(resolvedGeneration === undefined ? {} : { generation: resolvedGeneration }),
           ...(providerOptions === undefined ? {} : { providerOptions }),
+          ...(input.compactionFullRequest
+            ? { cache: { tools: true, system: true, messages: { tail: 2 as const } } }
+            : {}),
           ...(http === undefined ? {} : { http }),
         });
         return OpenCodeLLM.LLMClient.stream(request).pipe(Stream.provide(nativeStreamLayer));

@@ -68,6 +68,25 @@ describe('boundInlineImages', () => {
     expect(result.messages[2]?.content).not.toContain(IMAGE_REMOVED_NOTICE);
   });
 
+  it('压缩选区单独未超限时仍重放主请求的淘汰结果，远程图片不占淘汰数', () => {
+    const history = [
+      userMessage('remote', ['https://example.com/image.png']),
+      userMessage('first', [dataUrl(60)]),
+      userMessage('second', [dataUrl(60)]),
+      userMessage('tail', [dataUrl(60)]),
+    ];
+    const limits = { triggerBytes: 100, targetBytes: 50 };
+    const main = boundInlineImages(history, limits);
+    const selected = history.slice(0, -1);
+    expect(boundInlineImages(selected, limits).removedCount).toBe(0);
+    const replay = boundInlineImages(selected, {
+      ...limits,
+      replayRemovedCount: main.removedCount,
+    });
+    expect(replay.messages).toEqual(main.messages.slice(0, -1));
+    expect(replay.removedCount).toBe(2);
+  });
+
   it('远程 URL 与仅 artifactId 的图片不计入、不被淘汰', () => {
     const messages = [
       {

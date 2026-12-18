@@ -88,6 +88,7 @@ const SIDE_EFFECT_TOOL_NAMES: ReadonlySet<string> = new Set([
   'subtodowrite',
   'session_rename',
   'session_move',
+  'session_checkpoint',
   'question',
   // 计划模式（改会话 metadata）
   'EnterPlanMode',

@@ -1,10 +1,18 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WorkflowLogger, createRequestContext } from '@openAwork/logger';
 import type { RunEvent } from '@openAwork/shared';
-import { appendSessionMessageV2 } from '../../message/message-v2-adapter.js';
+import {
+  appendSessionMessageV2,
+  listActiveSessionMessagesV2,
+} from '../../message/message-v2-adapter.js';
 import { runModelRound } from '../../routes/stream-model-round.js';
-import { streamRequestSchema } from '../../routes/stream.js';
+import { getEnabledTools, streamRequestSchema } from '../../routes/stream.js';
+import { executeSessionCompaction } from '../../session/session-compaction.js';
 import { callCompactionLlm } from '../../compaction/compaction-llm.js';
+import { triggerProactiveCompaction } from '../../compaction/auto-compaction-trigger.js';
 import type { ModelRouteConfig } from '../../provider/model-router.js';
 import * as db from '../../infra/db.js';
 import { createSseBody, startHttpSseStub, type HttpSseStub } from './task-5-http-stub.fixture.js';
@@ -12,7 +20,7 @@ import { createSseBody, startHttpSseStub, type HttpSseStub } from './task-5-http
 const USER_ID = 'task-5-http-user';
 const SESSION_ID = 'task-5-http-session';
 let upstream: HttpSseStub;
-let previousAllowInsecureLocalhost: string | undefined;
+let directory: string;
 
 function route(overrides: Partial<ModelRouteConfig> = {}): ModelRouteConfig {
   return {
@@ -64,19 +72,32 @@ function requestData() {
 
 async function runRound(
   currentRoute: ModelRouteConfig,
-  signal = new AbortController().signal,
+  options: Partial<
+    Pick<
+      Parameters<typeof runModelRound>[0],
+      | 'commandContext'
+      | 'enabledTools'
+      | 'requestData'
+      | 'beforeUpstreamCall'
+      | 'signal'
+      | 'memoryBlock'
+      | 'teamStatusPrompt'
+    >
+  > = {},
   onChunk?: (chunk: RunEvent) => void,
 ) {
   const chunks: RunEvent[] = [];
+  const { requestData: data = requestData(), ...overrides } = options;
   return runModelRound({
-    clientRequestId: 'task-5-http-request',
+    clientRequestId: data.clientRequestId,
     enabledTools: [],
     eventSequence: { value: 0 },
-    requestData: requestData(),
+    requestData: data,
     round: 1,
     route: currentRoute,
-    runId: 'task-5-http-run',
-    signal,
+    runId: `run-${data.clientRequestId}`,
+    signal: new AbortController().signal,
+    ...overrides,
     sessionContext: { metadataJson: '{}' },
     sessionId: SESSION_ID,
     transport: 'SSE',
@@ -92,9 +113,12 @@ async function runRound(
 }
 
 beforeAll(async () => {
-  previousAllowInsecureLocalhost = process.env['OPENAWORK_ALLOW_INSECURE_LOCALHOST_PROVIDER'];
-  process.env['OPENAWORK_ALLOW_INSECURE_LOCALHOST_PROVIDER'] = '1';
+  directory = await mkdtemp(join(tmpdir(), 'openawork-http-compaction-'));
+  const path = join(directory, 'gateway.sqlite');
+  vi.stubEnv('OPENAWORK_DATABASE_PATH', path);
+  vi.stubEnv('OPENAWORK_ALLOW_INSECURE_LOCALHOST_PROVIDER', '1');
   await db.connectDb();
+  expect(db.getCurrentDbPath()).toBe(path);
   await db.migrate();
   upstream = await startHttpSseStub();
 });
@@ -107,11 +131,9 @@ beforeEach(() => {
 afterAll(async () => {
   await upstream.close();
   await db.closeDb();
-  if (previousAllowInsecureLocalhost === undefined) {
-    delete process.env['OPENAWORK_ALLOW_INSECURE_LOCALHOST_PROVIDER'];
-  } else {
-    process.env['OPENAWORK_ALLOW_INSECURE_LOCALHOST_PROVIDER'] = previousAllowInsecureLocalhost;
-  }
+  vi.unstubAllEnvs();
+  await rm(directory, { recursive: true, force: true });
+  await db.connectDb();
 });
 
 describe('任务5真实 HTTP/SSE stream seam', () => {
@@ -150,6 +172,240 @@ describe('任务5真实 HTTP/SSE stream seam', () => {
     expect(upstream.requests).toHaveLength(1);
     expect(upstream.requests[0]).toContain('task 5 HTTP request');
   });
+
+  it('自动压缩大历史复用上轮成功请求的前缀，不使用预检中的新 system 或保留尾部', async () => {
+    const session = { sessionId: SESSION_ID, userId: USER_ID };
+    const currentRoute = route({
+      providerType: 'openai',
+      contextWindow: 128_000,
+      maxTokens: 4_096,
+    });
+    const enabledTools = getEnabledTools(false).filter((tool) => tool.function.name === 'read');
+    // 预置 40 轮已完成历史，排在 seedSession 写入的本轮 user 之前。
+    const historyCount = 80;
+    for (let i = 0; i < historyCount; i++) {
+      appendSessionMessageV2({
+        ...session,
+        role: i % 2 === 0 ? 'user' : 'assistant',
+        content: [{ type: 'text', text: `history-${i}: ${'project status update '.repeat(175)}` }],
+        createdAt: 100 + i,
+        status: 'final',
+      });
+    }
+    upstream.enqueue({
+      body: createSseBody('retained assistant reply', {
+        promptTokens: 81_000,
+        completionTokens: 4,
+      }),
+      contentType: 'text/event-stream',
+      status: 200,
+    });
+    const first = await runRound(currentRoute, { enabledTools, commandContext: 'sent-command' });
+    expect(first.result.stopReason).toBe('end_turn');
+    expect(first.result.usage).toMatchObject({ source: 'provider', inputTokens: 81_000 });
+
+    await db.closeDb();
+    await db.connectDb();
+    await db.migrate();
+    const next = { ...requestData(), message: 'next user turn', clientRequestId: 'task-5-next' };
+    appendSessionMessageV2({
+      ...session,
+      role: 'user',
+      content: [{ type: 'text', text: next.message }],
+      clientRequestId: next.clientRequestId,
+    });
+    upstream.enqueue({
+      body: createSseBody('completed history summary', {
+        promptTokens: 82_000,
+        completionTokens: 1_024,
+      }),
+      contentType: 'text/event-stream',
+      status: 200,
+    });
+    let preflightHasPrefix = false;
+    const second = await runRound(currentRoute, {
+      enabledTools,
+      commandContext: 'preflight-command',
+      requestData: next,
+      beforeUpstreamCall: async (_, requestPrefix) => {
+        preflightHasPrefix = requestPrefix !== undefined;
+        const result = await executeSessionCompaction({
+          ...session,
+          messages: listActiveSessionMessagesV2({ ...session, statuses: ['final'] }),
+          metadataJson: '{}',
+          recentMessagesKept: 3,
+          requestPrefix,
+          route: currentRoute,
+          trigger: 'automatic',
+        });
+        return result.committed === true;
+      },
+    });
+    expect(preflightHasPrefix).toBe(true);
+    expect(second.result.stopReason).toBe('end_turn');
+    expect(upstream.requests).toHaveLength(3);
+    const [mainBody, compactBody, resumedBody] = upstream.requests;
+    expect(resumedBody).toContain('completed history summary');
+    expect(resumedBody).toContain('preflight-command');
+    for (const text of [requestData().message, 'retained assistant reply', next.message]) {
+      expect(compactBody).not.toContain(text);
+      expect(resumedBody).toContain(text);
+    }
+
+    type ChatRequest = {
+      messages: { role: string; content: string }[];
+      tools: unknown[];
+      prompt_cache_key: string;
+    };
+    const main = JSON.parse(mainBody ?? 'null') as ChatRequest;
+    const compact = JSON.parse(compactBody ?? 'null') as ChatRequest;
+    expect(main.prompt_cache_key).toBe(SESSION_ID);
+    expect(compact.prompt_cache_key).toBe(main.prompt_cache_key);
+    expect(main.tools).toHaveLength(1);
+    expect(JSON.stringify(compact.tools)).toBe(JSON.stringify(main.tools));
+    // 两个请求仅最后一条 user 不同：原问题留在尾部，压缩改为追加摘要指令。
+    const historyStart = main.messages.findIndex((message) => message.role === 'user');
+    const history = main.messages.slice(historyStart, -1);
+    expect(history).toHaveLength(historyCount);
+    expect(JSON.stringify(history).length).toBeGreaterThan(300_000);
+    expect(JSON.stringify(compact.messages.slice(historyStart, -1))).toBe(JSON.stringify(history));
+    expect(compact.messages.at(-1)?.role).toBe('user');
+    expect(mainBody).toContain('sent-command');
+    expect(compact.messages.slice(0, historyStart)).toEqual(main.messages.slice(0, historyStart));
+  });
+
+  it('生产自动阈值触发后复用完整的已发送大历史，恢复时仅保留动态尾部', async () => {
+    const session = { sessionId: SESSION_ID, userId: USER_ID };
+    const currentRoute = route({
+      providerType: 'openai',
+      contextWindow: 96_000,
+      maxTokens: 4096,
+      autoCompactThresholdRatio: 0.7,
+    });
+    for (let i = 0; i < 80; i++) {
+      appendSessionMessageV2({
+        ...session,
+        role: i % 2 === 0 ? 'user' : 'assistant',
+        content: [{ type: 'text', text: `turn-${i}: ${'project status update '.repeat(175)}` }],
+        createdAt: 100 + i,
+        status: 'final',
+      });
+    }
+    for (const answer of ['reply not yet sent as input', 'auto threshold summary', 'resumed']) {
+      const usage =
+        answer === 'auto threshold summary'
+          ? { promptTokens: 82_000, completionTokens: 1024 }
+          : undefined;
+      upstream.enqueue({
+        body: createSseBody(answer, usage),
+        contentType: 'text/event-stream',
+        status: 200,
+      });
+    }
+    await runRound(currentRoute, { commandContext: 'sent-command', memoryBlock: 'sent-memory' });
+    let triggered = false;
+    await runRound(currentRoute, {
+      commandContext: 'new-command',
+      beforeUpstreamCall: async (inputTokens, requestPrefix) => {
+        const result = await triggerProactiveCompaction({
+          ...session,
+          requestPrefix,
+          route: currentRoute,
+          metadataJson: '{}',
+          compactionSettings: {
+            auto: true,
+            strategy: 'tail_keep',
+            prune: true,
+            recentMessagesKept: 3,
+          },
+          clientRequestId: requestData().clientRequestId,
+          runId: 'auto-threshold',
+          round: 2,
+          requestKind: 'conversation',
+          signal: new AbortController().signal,
+          lastRoundUsage: { inputTokens },
+        });
+        triggered = result.triggered;
+        return triggered || result.historyChanged === true;
+      },
+    });
+    expect(triggered).toBe(true);
+    expect(upstream.requests).toHaveLength(3);
+    const [main, compact, resumed] = upstream.requests.map(
+      (body) => JSON.parse(body) as { messages: unknown[] },
+    );
+    expect(JSON.stringify(main!.messages).length).toBeGreaterThan(300_000);
+    expect(JSON.stringify(compact!.messages.slice(0, -1)) === JSON.stringify(main!.messages)).toBe(
+      true,
+    );
+    expect(JSON.stringify(compact)).not.toContain('reply not yet sent as input');
+    expect(JSON.stringify(resumed)).toContain('auto threshold summary');
+    expect(JSON.stringify(resumed)).not.toContain('turn-0:');
+    expect(JSON.stringify(resumed)).toContain('turn-79:');
+    expect(JSON.stringify(resumed)).toContain('reply not yet sent as input');
+  });
+
+  it.each([false, true])(
+    '已发送的保留区仅在完整请求可验证时作为参考，动态尾部=%s',
+    async (dynamicTail) => {
+      const session = { userId: USER_ID, sessionId: SESSION_ID };
+      const currentRoute = route({
+        providerType: 'openai',
+        contextWindow: 64_000,
+        maxTokens: 4096,
+      });
+      for (const [index, role] of (['user', 'assistant'] as const).entries()) {
+        appendSessionMessageV2({
+          ...session,
+          role,
+          content: [{ type: 'text', text: `selected history ${index}` }],
+          createdAt: 100 + index,
+          status: 'final',
+        });
+      }
+      for (const answer of ['unsent assistant', 'merged history summary', 'resumed assistant']) {
+        upstream.enqueue({
+          body: createSseBody(answer),
+          contentType: 'text/event-stream',
+          status: 200,
+        });
+      }
+      await runRound(currentRoute, {
+        commandContext: 'previous-command',
+        memoryBlock: 'previous-memory',
+        teamStatusPrompt: dynamicTail ? 'temporary team state' : undefined,
+      });
+      await runRound(currentRoute, {
+        commandContext: 'new-command',
+        memoryBlock: 'new-memory',
+        beforeUpstreamCall: async (_, requestPrefix) => {
+          const result = await executeSessionCompaction({
+            ...session,
+            requestPrefix,
+            route: currentRoute,
+            trigger: 'automatic',
+            metadataJson: '{}',
+            recentMessagesKept: 2,
+            messages: listActiveSessionMessagesV2({ ...session, statuses: ['final'] }),
+          });
+          return result.committed === true;
+        },
+      });
+      expect(upstream.requests).toHaveLength(3);
+      const [main, compact, resumed] = upstream.requests.map(
+        (body) => JSON.parse(body) as { messages: unknown[] },
+      );
+      expect(JSON.stringify(main)).toContain('previous-memory');
+      expect(compact!.messages.slice(0, -1)).toEqual(
+        dynamicTail ? main!.messages.slice(0, -2) : main!.messages,
+      );
+      expect(JSON.stringify(compact)).not.toContain('unsent assistant');
+      expect(JSON.stringify(compact)).not.toContain('new-memory');
+      expect(JSON.stringify(resumed)).toContain('merged history summary');
+      expect(JSON.stringify(resumed)).toContain(requestData().message);
+      expect(JSON.stringify(resumed)).toContain('new-memory');
+    },
+  );
 
   it('压缩摘要通过普通流式上游入口聚合真实 SSE 分片', async () => {
     upstream.enqueue({
@@ -191,6 +447,42 @@ describe('任务5真实 HTTP/SSE stream seam', () => {
     expect(upstream.requests[0]).toContain('"stream":true');
     expect(upstream.requests[0]).toContain('long conversation to summarize');
   });
+
+  it.each([0, 76_800])(
+    '压缩按 SSE 返回的 cached_tokens=%i 拆分普通输入和缓存读取',
+    async (cached) => {
+      const frame = {
+        choices: [
+          {
+            index: 0,
+            delta: { role: 'assistant', content: 'usage summary' },
+            finish_reason: 'stop',
+          },
+        ],
+        usage: {
+          prompt_tokens: 82_000,
+          prompt_tokens_details: { cached_tokens: cached },
+          completion_tokens: 8,
+          total_tokens: 82_008,
+        },
+      };
+      upstream.enqueue({
+        body: `data: ${JSON.stringify(frame)}\n\ndata: [DONE]\n\n`,
+        contentType: 'text/event-stream',
+        status: 200,
+      });
+      const result = await callCompactionLlm({
+        route: route({ providerType: 'openai', contextWindow: 128_000 }),
+        sessionId: SESSION_ID,
+        conversationMessages: [{ role: 'user', content: 'test provider usage' }],
+      });
+      expect(result).toMatchObject({
+        inputTokens: 82_000 - cached,
+        cacheReadTokens: cached,
+        outputTokens: 8,
+      });
+    },
+  );
 
   it('压缩遇到真实 HTTP 413 时保留状态码，改用文本转录重试', async () => {
     upstream.enqueue({ body: 'Payload rejected', contentType: 'text/plain', status: 413 });
@@ -269,7 +561,7 @@ describe('任务5真实 HTTP/SSE stream seam', () => {
     const controller = new AbortController();
     controller.abort();
 
-    const { result } = await runRound(route(), controller.signal);
+    const { result } = await runRound(route(), { signal: controller.signal });
 
     expect(result.stopReason).toBe('cancelled');
     expect(result.shouldStop).toBe(true);
@@ -284,7 +576,7 @@ describe('任务5真实 HTTP/SSE stream seam', () => {
       status: 200,
     });
     const controller = new AbortController();
-    const { chunks, result } = await runRound(route(), controller.signal, (chunk) => {
+    const { chunks, result } = await runRound(route(), { signal: controller.signal }, (chunk) => {
       if (chunk.type === 'text_delta') controller.abort();
     });
 

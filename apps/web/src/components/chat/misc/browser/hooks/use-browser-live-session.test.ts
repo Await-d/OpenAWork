@@ -200,6 +200,39 @@ describe('useBrowserLiveSession', () => {
     expect(result.current.availability?.available).toBe(true);
   });
 
+  /**
+   * 浏览器作用域 = 会话级 live session 隔离键：必须带给网关，且在切会话时重连
+   * （关掉旧连接 → 用新 scope 建新连接），否则两个会话共用一页 Chromium。
+   */
+  it('把浏览器作用域带给网关，scope 变化时重连到新的 live session', async () => {
+    mocks.getStatus.mockResolvedValue(AVAILABLE_STATUS);
+    const connections = installFakeConnections();
+
+    const { rerender } = renderHook(
+      ({ scope }: { scope: string }) => useBrowserLiveSession({ enabled: true, scope }),
+      { initialProps: { scope: '__session__:s-a' } },
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(mocks.connect).toHaveBeenCalledTimes(1);
+    expect(mocks.connect).toHaveBeenLastCalledWith(
+      expect.objectContaining({ scope: '__session__:s-a' }),
+    );
+
+    rerender({ scope: '__session__:s-b' });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(mocks.connect).toHaveBeenCalledTimes(2);
+    expect(mocks.connect).toHaveBeenLastCalledWith(
+      expect.objectContaining({ scope: '__session__:s-b' }),
+    );
+    expect(connections[0]?.connection.close).toHaveBeenCalled();
+  });
+
   it('可用时建连，open 后进入 connected，hello 只刷新能力状态', async () => {
     const status = createDeferred<BrowserLiveStatus>();
     mocks.getStatus.mockReturnValue(status.promise);

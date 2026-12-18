@@ -618,6 +618,27 @@ const sessionRenamePermissionDeriver: ToolPermissionDeriver = (ctx) => {
   };
 };
 
+/**
+ * 会话 checkpoint：只写当前会话的 metadata。
+ *
+ * 与 `session_rename` 同档：它不产生外部副作用，也不接受模型传 session id，
+ * 但**会写**会话状态，因此在 `tool-category-map.ts` 里映射到 `session` 类别
+ * （默认 ask），**不能**给 `approvalDefault: 'allow'`。
+ *
+ * 为什么删掉了原来的 allow：权限阶梯里 `approvalDefault === 'allow'` 位于
+ * 类别规则**之后**直接放行，会让 `session` 类别的默认 ask（以及用户的
+ * `session` 级 deny / ask 规则）形同虚设。这里仍保留派生器本身，是为了让
+ * 审批面板 / 审计拿到 `session:<id>:checkpoint` 这个精确 scope 与可读文案，
+ * 而不是走 default 的 medium + 通用文案。
+ */
+const sessionCheckpointPermissionDeriver: ToolPermissionDeriver = (ctx) => ({
+  scope: `session:${ctx.sessionId}:checkpoint`,
+  reason: '更新当前会话的进度检查点',
+  riskLevel: 'low',
+  previewAction: '更新会话检查点',
+  always: ['*'],
+});
+
 const mcpCallPermissionDeriver: ToolPermissionDeriver = (ctx) => {
   const parsed = parseMcpCallRawInput(ctx.rawInput);
   if (!parsed.ok) {
@@ -1235,6 +1256,7 @@ const TOOL_PERMISSION_DERIVERS: Readonly<Record<string, ToolPermissionDeriver>> 
   lsp_rename: lspRenamePermissionDeriver,
   lsp_touch: lspTouchPermissionDeriver,
   session_rename: sessionRenamePermissionDeriver,
+  session_checkpoint: sessionCheckpointPermissionDeriver,
   mcp_call: mcpCallPermissionDeriver,
   [MCP_MANAGE_SERVERS_TOOL_NAME]: mcpManageServersPermissionDeriver,
   [MEMORY_MANAGE_TOOL_NAME]: memoryManagePermissionDeriver,

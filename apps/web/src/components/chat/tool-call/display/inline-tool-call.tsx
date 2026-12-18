@@ -95,9 +95,16 @@ export function InlineToolCall({
   const hasOutput = output !== undefined;
   const canExpand = hasInput || hasOutput;
   const shouldExpandByDefault = useToolExpandDefault()(toolName);
+  // 瞬时槽固定 `false`：本卡没有「必须立刻可见」的瞬时理由——运行中的进度由卡内
+  // 常驻区（实时行 / 进度条 / 状态行）承担，不需要为它把整卡撑开。
+  //
+  // 曾经写成 `shouldAutoExpand: shouldExpandByDefault`：在 `useToolCallExpandState`
+  // 的语义下两者恒等，行为等价于 `false`，却把偏好伪装成「瞬时原因」——
+  // `canExpand` 从 false→true（流式里 output 到货）会走「强制展开」分支，把用户
+  // 刚手动折叠的卡片弹回去。形态的唯一来源是 `shouldExpandByDefault`。
   const [expanded, toggleExpanded] = useToolCallExpandState({
     canExpand,
-    shouldAutoExpand: shouldExpandByDefault,
+    shouldAutoExpand: false,
     shouldExpandByDefault,
   });
 

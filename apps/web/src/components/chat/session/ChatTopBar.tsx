@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
+import type { SessionCheckpointFrameValue } from '@openAwork/web-client';
 import DialogueModeToggle from '../../../pages/chat-page/mode/DialogueModeToggle.js';
 import RunCodeToggle from '../../../pages/chat-page/mode/RunCodeToggle.js';
 import DialogueModeSwitchButton from '../../../pages/chat-page/mode/DialogueModeSwitchButton.js';
@@ -11,6 +12,7 @@ import {
   type TodoPanelDensity,
 } from '../../conversation-runtime/views/todo-bar.js';
 import { useDisplayPreferencesStore } from '../../../stores/settings/display-preferences.js';
+import { formatSessionCheckpointPhase } from '../../../utils/session/session-checkpoint.js';
 import { MEDIA } from '../../../styles/breakpoints.js';
 import { useMediaQuery } from '../../../styles/use-media-query.js';
 import './ChatTopBar.css';
@@ -26,6 +28,8 @@ export interface WorkspaceBindingChipState {
   label: string;
   /** 完整路径，用于 tooltip；未绑定时为 null。 */
   fullPath?: string | null;
+  /** 当前 host 展示名（本机 / SSH · 连接名），用于在顶栏明示执行位置。 */
+  hostLabel?: string | null;
   /** 可调整时的点击回调（打开工作区选择器）。 */
   onSelect?: () => void;
 }
@@ -107,6 +111,8 @@ export interface ChatTopBarProps {
     modelLabel?: string | null;
     modeLabel?: string | null;
   };
+  /** 当前会话进度检查点（阶段 + 一句话进展）。 */
+  checkpoint?: SessionCheckpointFrameValue | null;
   /**
    * 工作区绑定 chip：新建（尚未产生消息）的会话可点击快速调整绑定，
    * 一旦产生消息则只读展示、不再允许调整。
@@ -285,6 +291,7 @@ export function ChatTopBar({
   dialogueModeReady = true,
   hideRightPanelToggle = false,
   sessionInfo,
+  checkpoint,
   workspaceBinding,
   reviewPanelOpened = false,
   onToggleReviewPanel,
@@ -492,6 +499,40 @@ export function ChatTopBar({
               </span>
             )}
           </>
+        )}
+
+        {checkpoint && (
+          <span
+            style={{
+              alignItems: 'center',
+              color: 'var(--fg-muted)',
+              display: 'inline-flex',
+              flexShrink: 1,
+              fontSize: 10,
+              gap: 4,
+              minWidth: 0,
+              overflow: 'hidden',
+              whiteSpace: 'nowrap',
+            }}
+            title={`${formatSessionCheckpointPhase(checkpoint.phase)}：${checkpoint.note}${
+              checkpoint.blockedReason ? `（阻塞：${checkpoint.blockedReason}）` : ''
+            }`}
+          >
+            <span
+              style={{
+                color: checkpoint.phase === 'blocked' ? 'var(--danger)' : 'var(--accent)',
+                flexShrink: 0,
+                fontWeight: 600,
+              }}
+            >
+              {formatSessionCheckpointPhase(checkpoint.phase)}
+            </span>
+            {!narrowViewport && (
+              <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                {checkpoint.note}
+              </span>
+            )}
+          </span>
         )}
 
         {workspaceBinding && (
@@ -960,6 +1001,7 @@ function WorkspaceBindingChip({
   compact?: boolean;
 }) {
   const fullPath = binding.fullPath ?? null;
+  const hostLabel = binding.hostLabel ?? null;
   const content = (
     <>
       <svg
@@ -975,6 +1017,22 @@ function WorkspaceBindingChip({
       >
         <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
       </svg>
+      {compact ? null : hostLabel ? (
+        <span
+          data-testid="chat-top-bar-host-label"
+          style={{
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+            whiteSpace: 'nowrap',
+            maxWidth: 120,
+            color: hostLabel.startsWith('SSH') ? 'var(--aux)' : 'var(--fg-muted)',
+            fontWeight: 600,
+          }}
+        >
+          {hostLabel}
+        </span>
+      ) : null}
+      {!compact && hostLabel ? <span aria-hidden="true">·</span> : null}
       {compact ? null : (
         <span
           style={{
@@ -1013,8 +1071,8 @@ function WorkspaceBindingChip({
         data-testid="chat-top-bar-workspace-binding"
         title={
           fullPath
-            ? `工作区：${fullPath}（已开始对话，绑定已锁定）`
-            : '未指定工作区（已开始对话，绑定已锁定）'
+            ? `${hostLabel ? `Host：${hostLabel} · ` : ''}工作区：${fullPath}（已开始对话，绑定已锁定）`
+            : `${hostLabel ? `Host：${hostLabel} · ` : ''}未指定工作区（已开始对话，绑定已锁定）`
         }
       >
         {content}
@@ -1022,7 +1080,9 @@ function WorkspaceBindingChip({
     );
   }
 
-  const actionLabel = fullPath ? `调整绑定工作区：${fullPath}` : '选择要绑定的工作区';
+  const actionLabel = fullPath
+    ? `调整绑定工作区：${hostLabel ? `${hostLabel} · ` : ''}${fullPath}`
+    : '选择要绑定的工作区';
   return (
     <button
       type="button"

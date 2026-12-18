@@ -201,6 +201,7 @@ import {
   handleTodoReadTool,
   handleTodoWriteTool,
 } from './sandbox/handlers/todo.js';
+import { sessionCheckpointTool } from './session-checkpoint-tools.js';
 
 // Phase 2:T-09 批二(session / task-graph / workspace)的 handler 模块。
 import {
@@ -208,6 +209,7 @@ import {
   handleReadToolOutputTool,
   handleSessionInfoTool,
   handlePermissionGetTool,
+  handleSessionCheckpointTool,
   handleSessionListTool,
   handleSessionMoveTool,
   handleSessionReadTool,
@@ -524,6 +526,9 @@ async function executeGatewayManagedToolImpl(
 
     if (request.toolName === sessionInfoToolDefinition.name)
       return await handleSessionInfoTool(handlerContext);
+
+    if (request.toolName === sessionCheckpointTool.name)
+      return await handleSessionCheckpointTool(handlerContext);
 
     if (request.toolName === 'permission_get') return await handlePermissionGetTool(handlerContext);
 

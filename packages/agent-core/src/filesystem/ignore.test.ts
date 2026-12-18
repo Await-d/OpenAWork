@@ -554,3 +554,26 @@ describe('规则编译缓存', () => {
     expect(first).toEqual([true, true, false, false]);
   });
 });
+
+describe('用户长输入落盘产物豁免', () => {
+  it('`.openAwork/user-input/user-input-<hash16>.md` 不受 .gitignore 与 builtin 影响', async () => {
+    const manager = await createManager({ gitignore: ['.openAwork/'] });
+    const target = join(root, '.openAwork', 'user-input', 'user-input-0123456789abcdef.md');
+    expect(manager.shouldIgnore(target)).toBe(false);
+    expect(manager.shouldProtect(target)).toBe(false);
+  });
+
+  it('同目录下不符合命名规则的文件仍按常规规则判定', async () => {
+    const manager = await createManager({ gitignore: ['.openAwork/'] });
+    expect(manager.shouldIgnore(join(root, '.openAwork', 'user-input', 'notes.md'))).toBe(true);
+  });
+
+  it('显式 .agentignore 仍可拒绝（豁免不越过用户策略）', async () => {
+    const manager = await createManager({
+      gitignore: ['.openAwork/'],
+      agentignore: ['.openAwork/user-input/'],
+    });
+    const target = join(root, '.openAwork', 'user-input', 'user-input-0123456789abcdef.md');
+    expect(manager.shouldIgnore(target)).toBe(true);
+  });
+});

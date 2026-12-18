@@ -554,6 +554,56 @@ describe('applyToolResultToStreamingSegment', () => {
     expect(tool.attachments).toBeUndefined();
     expect('attachments' in tool).toBe(false);
   });
+
+  it('批准后的终态结果必须清掉上一拍的 pendingPermissionRequestId（否则折叠段永久「进行中」）', () => {
+    let segments: ChatMessagePart[] = [];
+    segments = upsertStreamingToolSegment(segments, {
+      toolCallId: 'tool-write',
+      toolName: 'write',
+      input: {},
+    });
+    // 第一拍：撞审批 → paused + pendingPermissionRequestId。
+    segments = applyToolResultToStreamingSegment(segments, {
+      toolCallId: 'tool-write',
+      output: { error: '等待批准' },
+      isError: true,
+      status: 'paused',
+      pendingPermissionRequestId: 'perm-1',
+    });
+    expect((segments[0] as ChatToolPart).pendingPermissionRequestId).toBe('perm-1');
+
+    // 第二拍：批准后续跑的终态结果，不带 pendingPermissionRequestId。
+    segments = applyToolResultToStreamingSegment(segments, {
+      toolCallId: 'tool-write',
+      output: { ok: true },
+      isError: false,
+      status: 'completed',
+      resumedAfterApproval: true,
+    });
+
+    const tool = segments[0] as ChatToolPart;
+    expect(tool.status).toBe('completed');
+    // 只增不减会让 `requiresVisibleToolPart` 恒真 → 折叠段永远显示「进行中」且不可折叠。
+    expect(tool.pendingPermissionRequestId).toBeUndefined();
+  });
+
+  it('新的 pending 结果仍然写入 pendingPermissionRequestId（不能一刀切清空）', () => {
+    let segments: ChatMessagePart[] = [];
+    segments = upsertStreamingToolSegment(segments, {
+      toolCallId: 'tool-write',
+      toolName: 'write',
+      input: {},
+    });
+    segments = applyToolResultToStreamingSegment(segments, {
+      toolCallId: 'tool-write',
+      output: { error: '等待批准' },
+      isError: true,
+      status: 'paused',
+      pendingPermissionRequestId: 'perm-2',
+    });
+
+    expect((segments[0] as ChatToolPart).pendingPermissionRequestId).toBe('perm-2');
+  });
 });
 
 describe('integration: wire ordering survives an interleaved round', () => {

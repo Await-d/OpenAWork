@@ -13,7 +13,7 @@ const PREVIEW_URL = 'http://localhost:4000';
 
 function resetUiState(): void {
   useUIStateStore.setState({
-    browserPreviewUrlByWorkspace: {},
+    browserPreviewUrlBySession: {},
     editorFullScreen: false,
     editorMode: false,
     editorPaneTabByWorkspace: {},
@@ -173,7 +173,7 @@ describe('useOpenFusionBrowserPreview', () => {
     expect(spies.openMobileBrowserPanel).not.toHaveBeenCalled();
     expect(spies.collapseWorkspaceToPanel).not.toHaveBeenCalled();
     expect(spies.setBrowserPreviewUrl).not.toHaveBeenCalled();
-    expect(useUIStateStore.getState().browserPreviewUrlByWorkspace).toEqual({});
+    expect(useUIStateStore.getState().browserPreviewUrlBySession).toEqual({});
     expect(spies.setEditorMode).not.toHaveBeenCalled();
     expect(spies.setEditorPaneTab).not.toHaveBeenCalled();
   });
@@ -199,7 +199,7 @@ describe('useOpenFusionBrowserPreview', () => {
 
     expect(useUIStateStore.getState().sidePanelActiveTab).toBe('preview');
     expect(spies.setBrowserPreviewUrl).not.toHaveBeenCalled();
-    expect(useUIStateStore.getState().browserPreviewUrlByWorkspace).toEqual({});
+    expect(useUIStateStore.getState().browserPreviewUrlBySession).toEqual({});
   });
 
   it('移动端无地址：切到底部面板的浏览器 tab，绝不开主内容区大屏', () => {

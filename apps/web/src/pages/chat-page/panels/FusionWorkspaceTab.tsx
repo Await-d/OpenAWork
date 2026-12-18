@@ -14,10 +14,12 @@ export interface FusionWorkspaceTabProps {
   readonly fileEditor: EditorBrowserWorkspaceProps['fileEditor'];
   readonly fileTree: ReactNode;
   readonly handleSaveFile: (path: string) => Promise<void>;
-  /** 空态提交预览地址后写回当前 workspace 的预览 URL（含 scheme 补全）。 */
+  /** 空态提交预览地址后写回当前会话的预览 URL（含 scheme 补全）。 */
   readonly onBrowserPreviewUrlChange: (url: string | null) => void;
   readonly saving: boolean;
   readonly workspacePath: string | null;
+  /** 浏览器预览的会话作用域键（标签历史 / 一次性打开请求按会话隔离）。 */
+  readonly browserScopeKey?: string | null;
 }
 
 /**
@@ -44,6 +46,7 @@ export function FusionWorkspaceTab({
   onBrowserPreviewUrlChange,
   saving,
   workspacePath,
+  browserScopeKey,
 }: FusionWorkspaceTabProps) {
   const hostRef = useRef<HTMLDivElement>(null);
   const [hostWidth, setHostWidth] = useState(0);
@@ -81,6 +84,7 @@ export function FusionWorkspaceTab({
         onTabChange={onTabChange}
         saving={saving}
         workspacePath={workspacePath}
+        browserScopeKey={browserScopeKey}
       />
     </div>
   );

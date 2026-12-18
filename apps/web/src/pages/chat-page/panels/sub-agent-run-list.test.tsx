@@ -262,7 +262,8 @@ describe('SubAgentRunList 折叠', () => {
 
     const expandedToggle = screen.getByLabelText('折叠子代理列表');
     expect(expandedToggle.getAttribute('aria-expanded')).toBe('true');
-    expect(section?.style.bottom).toBe('0px');
+    // 展开态同样 `bottom: auto`：高度由内容决定，不再拉满左栏整列（见下方回归用例）。
+    expect(section?.style.bottom).toBe('auto');
     expect(section?.style.width).toBe('200px');
     expect(screen.getByText('1 活跃')).toBeTruthy();
     expect(
@@ -587,5 +588,45 @@ describe('SubAgentRunList 折叠态后台计数', () => {
     expect(screen.queryByText('后台 0 运行中')).toBeNull();
     expect(screen.queryByTitle(/个运行中/)).toBeNull();
     expect(screen.getByText('2')).toBeTruthy();
+  });
+});
+
+describe('SubAgentRunList 展开态不占满左栏（消息区始终可滚）', () => {
+  it('展开态高度由内容决定：bottom=auto + maxHeight 封顶 + 自身 overflowY 兜底', () => {
+    const { container } = render(
+      <SubAgentRunList
+        items={[makeItem({ sessionId: 's-1', status: 'running', title: '运行中任务' })]}
+        selectedSessionId={null}
+        onSelectSession={vi.fn()}
+      />,
+    );
+
+    const section = container.querySelector('section');
+    // 回归：展开态曾是 `bottom: 0`，浮层以 200px 宽占满左栏**整列高度**并吃掉滚轮。
+    // 滚动衔接只沿祖先链上溯，消息滚动区是它的兄弟节点，永远收不到这次滚轮 ——
+    // 表现为「子代理列表一展开，消息就读不动，收起才能滚」。高度必须回到内容驱动。
+    expect(section?.style.bottom).toBe('auto');
+    // 长列表仍要能在浮层内部滚动：maxHeight 取「可用高度的 70%」与
+    // 「列高 − 顶部让位 − 上下 padding」的较小值，配合 overflowY: auto。
+    expect(section?.style.maxHeight).toContain('min(70%');
+    expect(section?.style.maxHeight).toContain('--chat-pinned-question-height');
+    expect(section?.style.overflowY).toBe('auto');
+  });
+
+  it('折叠态不设 maxHeight（迷你胶囊只占表头那一小块）', () => {
+    render(
+      <SubAgentRunList
+        items={[makeItem({ sessionId: 's-1', status: 'completed', title: '已完成任务' })]}
+        selectedSessionId={null}
+        onSelectSession={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByLabelText('折叠子代理列表'));
+
+    const section = screen.getByLabelText('展开子代理列表').closest('section');
+    expect(section?.style.bottom).toBe('auto');
+    expect(section?.style.maxHeight).toBe('');
+    expect(section?.style.overflowY).toBe('visible');
   });
 });

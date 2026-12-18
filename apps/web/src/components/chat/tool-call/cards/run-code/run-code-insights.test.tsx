@@ -39,18 +39,43 @@ vi.mock('@openAwork/web-client', () => ({
 }));
 
 beforeEach(() => {
-  useDisplayPreferencesStore.setState({ toolCallsExpandedByDefault: true });
+  useDisplayPreferencesStore.setState({
+    toolCallsExpandedByDefault: true,
+    toolExpandedOverrides: {
+      bash: false,
+      fileEdit: true,
+      fileRead: false,
+      mcp: false,
+      skill: false,
+      web: false,
+      batch: false,
+      other: true,
+    },
+  });
   useAuthStore.setState({ accessToken: 'test-token', gatewayUrl: 'http://gateway' });
 });
 
 afterEach(() => {
   cleanup();
+  useDisplayPreferencesStore.setState({
+    toolCallsExpandedByDefault: false,
+    toolExpandedOverrides: {
+      bash: false,
+      fileEdit: true,
+      fileRead: false,
+      mcp: false,
+      skill: false,
+      web: false,
+      batch: false,
+      other: false,
+    },
+  });
 });
 
-/** 打开「详情」（子调用列表在折叠区里）。 */
+/** 打开「详情」（子调用列表在折叠区里）。与偏好无关：开着的直接用。 */
 function openDetails() {
-  const toggle = screen.getByRole('button', { name: /展开详情/ });
-  fireEvent.click(toggle);
+  const collapsed = screen.queryByRole('button', { name: /展开详情/ });
+  if (collapsed) fireEvent.click(collapsed);
 }
 
 describe('执行概览', () => {

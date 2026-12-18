@@ -21,8 +21,8 @@ vi.mock('@openAwork/web-client', () => ({
   }),
 }));
 
-const WORKSPACE = '/w/a';
-const TABS_KEY = `openawork:builtin-browser:tabs:v1:${WORKSPACE}`;
+const SCOPE = '__session__:session-a';
+const TABS_KEY = `openawork:builtin-browser:tabs:v1:${SCOPE}`;
 const BOOKMARKS_KEY = 'openawork:builtin-browser:bookmarks:v1';
 
 const SAMPLE_TABS = {
@@ -80,11 +80,11 @@ afterEach(() => {
 });
 
 describe('collectBrowserTabsByWorkspace', () => {
-  it('按工作区前缀枚举本地标签快照', async () => {
+  it('按作用域前缀枚举本地标签快照（含按会话分桶的键）', async () => {
     localStorage.setItem(TABS_KEY, JSON.stringify(SAMPLE_TABS));
-    // 另一个工作区的现场同样按自己的键收进来：服务端按工作区分桶存储。
+    // 另一个会话作用域的现场同样按自己的键收进来：服务端按作用域分桶存储。
     localStorage.setItem(
-      'openawork:builtin-browser:tabs:v1:/w/b',
+      'openawork:builtin-browser:tabs:v1:__session__:session-b',
       JSON.stringify({
         version: 1,
         activeTabId: 't2',
@@ -102,9 +102,12 @@ describe('collectBrowserTabsByWorkspace', () => {
     const { sync } = await loadHarness();
     const collected = sync.collectBrowserTabsByWorkspace();
 
-    expect(collected[WORKSPACE]?.activeTabId).toBe('tab-1');
-    expect(collected[WORKSPACE]?.tabs[0]?.url).toBe('https://example.test/app');
-    expect(Object.keys(collected).sort()).toEqual([WORKSPACE, '/w/b']);
+    expect(collected[SCOPE]?.activeTabId).toBe('tab-1');
+    expect(collected[SCOPE]?.tabs[0]?.url).toBe('https://example.test/app');
+    expect(Object.keys(collected).sort()).toEqual([
+      '__session__:session-a',
+      '__session__:session-b',
+    ]);
   });
 });
 
@@ -129,16 +132,16 @@ describe('workspace state bootstrap', () => {
     };
     expect(payload.uiState).toBeTypeOf('object');
     expect(payload.bookmarks).toHaveLength(1);
-    expect(payload.browserTabsByWorkspace[WORKSPACE]?.activeTabId).toBe('tab-1');
+    expect(payload.browserTabsByWorkspace[SCOPE]?.activeTabId).toBe('tab-1');
   });
 
   it('服务端有快照且本地无改动时回灌（UI 状态 / 书签 / 标签页）', async () => {
     settingsMocks.getWorkspaceState.mockResolvedValue({
       state: {
         version: 1,
-        uiStateVersion: 28,
+        uiStateVersion: 31,
         uiState: {
-          browserPreviewUrlByWorkspace: { [WORKSPACE]: 'http://localhost:5173' },
+          browserPreviewUrlBySession: { [SCOPE]: 'http://localhost:5173' },
           rightOpen: true,
           rightTab: 'overview',
         },
@@ -146,7 +149,7 @@ describe('workspace state bootstrap', () => {
           { id: 'bm-remote', url: 'https://remote.test/', title: '远端书签', createdAt: 2 },
         ],
         browserTabsByWorkspace: {
-          [WORKSPACE]: { tabs: SAMPLE_TABS.tabs, activeTabId: 'tab-remote' },
+          [SCOPE]: { tabs: SAMPLE_TABS.tabs, activeTabId: 'tab-remote' },
         },
       },
       updatedAt: '2026-01-01T00:00:00.000Z',
@@ -156,7 +159,7 @@ describe('workspace state bootstrap', () => {
     renderHook(() => sync.useWorkspaceStateSyncBootstrap(true));
 
     await waitFor(() =>
-      expect(ui.useUIStateStore.getState().browserPreviewUrlByWorkspace[WORKSPACE]).toBe(
+      expect(ui.useUIStateStore.getState().browserPreviewUrlBySession[SCOPE]).toBe(
         'http://localhost:5173',
       ),
     );
@@ -223,7 +226,7 @@ describe('workspace state bootstrap', () => {
     const payload = settingsMocks.putWorkspaceState.mock.calls[0]?.[1] as {
       browserTabsByWorkspace: Record<string, { activeTabId: string }>;
     };
-    expect(payload.browserTabsByWorkspace[WORKSPACE]?.activeTabId).toBe('tab-1');
+    expect(payload.browserTabsByWorkspace[SCOPE]?.activeTabId).toBe('tab-1');
   });
 
   it('新设备 pendingPush 但从未对齐：不得跳过 GET，也不得把空现场推上去', async () => {
@@ -237,8 +240,8 @@ describe('workspace state bootstrap', () => {
     settingsMocks.getWorkspaceState.mockResolvedValue({
       state: {
         version: 1,
-        uiStateVersion: 28,
-        uiState: { browserPreviewUrlByWorkspace: { [WORKSPACE]: 'http://localhost:5173' } },
+        uiStateVersion: 31,
+        uiState: { browserPreviewUrlBySession: { [SCOPE]: 'http://localhost:5173' } },
         bookmarks: [],
         browserTabsByWorkspace: {},
       },
@@ -251,7 +254,7 @@ describe('workspace state bootstrap', () => {
     // 未对齐 → 必须先 GET 建立基线，再决定要不要推。
     await waitFor(() => expect(settingsMocks.getWorkspaceState).toHaveBeenCalledTimes(1));
     await waitFor(() =>
-      expect(ui.useUIStateStore.getState().browserPreviewUrlByWorkspace[WORKSPACE]).toBe(
+      expect(ui.useUIStateStore.getState().browserPreviewUrlBySession[SCOPE]).toBe(
         'http://localhost:5173',
       ),
     );
@@ -282,9 +285,9 @@ describe('workspace state bootstrap', () => {
       resolveGet?.({
         state: {
           version: 1,
-          uiStateVersion: 28,
+          uiStateVersion: 31,
           uiState: {
-            browserPreviewUrlByWorkspace: { [WORKSPACE]: 'http://localhost:5173' },
+            browserPreviewUrlBySession: { [SCOPE]: 'http://localhost:5173' },
             rightOpen: false,
           },
           bookmarks: [],
@@ -295,7 +298,7 @@ describe('workspace state bootstrap', () => {
     });
 
     await waitFor(() =>
-      expect(ui.useUIStateStore.getState().browserPreviewUrlByWorkspace[WORKSPACE]).toBe(
+      expect(ui.useUIStateStore.getState().browserPreviewUrlBySession[SCOPE]).toBe(
         'http://localhost:5173',
       ),
     );
@@ -367,7 +370,7 @@ describe('workspace state bootstrap', () => {
     // 分支——新设备随后就会用默认值覆盖服务端的置顶与全部偏好。
     expect(payload.uiState).not.toHaveProperty('workbenchLayoutMode');
     // 其余现场字段照旧同步（不是把整份快照清空）。
-    expect(payload.uiState).toHaveProperty('browserPreviewUrlByWorkspace');
+    expect(payload.uiState).toHaveProperty('browserPreviewUrlBySession');
   });
 
   it('回灌历史快照时不得覆盖本端的置顶、面板开关与工作台布局', async () => {
@@ -375,9 +378,9 @@ describe('workspace state bootstrap', () => {
     settingsMocks.getWorkspaceState.mockResolvedValue({
       state: {
         version: 1,
-        uiStateVersion: 29,
+        uiStateVersion: 31,
         uiState: {
-          browserPreviewUrlByWorkspace: { [WORKSPACE]: 'http://localhost:5173' },
+          browserPreviewUrlBySession: { [SCOPE]: 'http://localhost:5173' },
           pinnedSessions: ['session-from-old-snapshot'],
           reviewPanelOpened: true,
           workbenchLayoutMode: 'classic',
@@ -398,7 +401,7 @@ describe('workspace state bootstrap', () => {
 
     // 现场字段（预览地址）照常回灌。
     await waitFor(() =>
-      expect(ui.useUIStateStore.getState().browserPreviewUrlByWorkspace[WORKSPACE]).toBe(
+      expect(ui.useUIStateStore.getState().browserPreviewUrlBySession[SCOPE]).toBe(
         'http://localhost:5173',
       ),
     );

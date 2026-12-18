@@ -1,4 +1,7 @@
-import { stripParameterEnvelopeTags } from '../message/strip-message-envelopes.js';
+import {
+  stripParameterEnvelopeTags,
+  stripSystemReminderTags,
+} from '../message/strip-message-envelopes.js';
 
 /**
  * Some assistant providers (Anthropic Haiku/Sonnet variants, certain
@@ -83,7 +86,10 @@ const REASONING_TAG_GROUP = `(?:${REASONING_TAG_NAMES.map((name) =>
 // Probe pattern — used as a fast bail-out so the common case (no
 // reasoning tags anywhere in the message) skips the heavier
 // fence-aware splitting.
-const PROBE_RE = new RegExp(`<\\s*\\/?\\s*(?:${REASONING_TAG_GROUP}|parameter)\\b`, 'i');
+const PROBE_RE = new RegExp(
+  `<\\s*\\/?\\s*(?:${REASONING_TAG_GROUP}|parameter|system-reminder)\\b`,
+  'i',
+);
 
 // Open / close tag matchers. Attributes are tolerated on the open
 // tag (`<analysis id="1">`) because some providers decorate their
@@ -137,10 +143,16 @@ function transformOutsideFences(text: string): string {
   if (!text) return text;
   if (!PROBE_RE.test(text)) return text;
 
-  // Unwrap the tool-argument envelope first: its body is ordinary
-  // message content, and stripping it before the reasoning pass keeps
-  // a stray `<parameter>` out of a `thinking` fence.
-  let result = stripParameterEnvelopeTags(text);
+  // Strip the internal envelopes first, in the same order as the
+  // plain-text user path (`stripMessageEnvelopes`): whole
+  // `<system-reminder>…</system-reminder>` blocks are deleted outright
+  // (they are prompt-internal state and must never surface in the
+  // transcript), then the tool-argument `<parameter name="…">` tags are
+  // unwrapped while keeping their body (that body is ordinary message
+  // content). Doing this before the reasoning pass also keeps a stray tag
+  // out of a `thinking` fence.
+  let result = stripSystemReminderTags(text);
+  result = stripParameterEnvelopeTags(result);
   result = result.replace(OPEN_TAG_RE, FENCE_OPEN);
   result = result.replace(CLOSE_TAG_RE, FENCE_CLOSE);
   return result;

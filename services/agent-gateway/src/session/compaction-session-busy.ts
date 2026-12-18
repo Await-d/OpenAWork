@@ -37,6 +37,7 @@ import {
   registerInFlightStreamRequest,
 } from '../routes/stream-cancellation.js';
 import { setPersistedSessionStateStatus } from '../routes/stream.js';
+import { beginCompactionSnapshot } from '../compaction/compaction-write-barrier.js';
 import { describeError, logGatewayWarn } from '../infra/gateway-logger.js';
 import { scheduleComposerQueueAutoRun } from './composer-queue-auto-run.js';
 import { reconcileSessionStateStatus } from './session-runtime-state.js';
@@ -110,6 +111,7 @@ export function acquireCompactionSessionBusy(input: {
     throw error;
   }
 
+  const releaseSnapshot = beginCompactionSnapshot(input);
   let finished = false;
   return {
     signal: abortController.signal,
@@ -153,6 +155,7 @@ export function acquireCompactionSessionBusy(input: {
         });
       }
 
+      releaseSnapshot();
       try {
         scheduleComposerQueueAutoRun({ sessionId: input.sessionId, userId: input.userId });
       } catch (error: unknown) {

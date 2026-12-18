@@ -50,6 +50,8 @@ export interface EditorBrowserWorkspaceProps {
     activeFilePath: string | null;
     isDirty: (path: string) => boolean;
     saveError: string | null;
+    saveConflictPath?: string | null;
+    forceSaveFile?: (path: string) => void;
     setActiveFilePath: (path: string | null) => void;
     closeFile: (path: string) => void;
     updateContent: (path: string, content: string) => void;
@@ -61,8 +63,13 @@ export interface EditorBrowserWorkspaceProps {
   handleSaveFile: (path: string) => Promise<void>;
   /** Browser preview URL — when set, shows a browser tab in the workspace. */
   browserPreviewUrl?: string | null;
-  /** Current workspace path — used to namespace BuiltInBrowser tabs storage. */
+  /** Current workspace path — used for file operations / preview auto-refresh. */
   workspacePath?: string | null;
+  /**
+   * 浏览器预览标签 / 历史 / 一次性打开请求的持久化作用域（按会话隔离）。
+   * 缺省回退 `workspacePath`（团队等非会话宿主沿用旧行为）。
+   */
+  browserScopeKey?: string | null;
   /** Active tab in the workspace. */
   activeTab?: EditorPaneTab;
   /** Callback when the active tab changes. */
@@ -122,6 +129,7 @@ export function EditorBrowserWorkspace({
   handleSaveFile,
   browserPreviewUrl,
   workspacePath,
+  browserScopeKey,
   activeTab = 'code',
   onTabChange,
   browserSurface = 'editor',
@@ -205,11 +213,15 @@ export function EditorBrowserWorkspace({
    * 过的地址会永久赢下之后所有输入——现场表现就是「输入什么都被重定向回上次那个
    * 页面」。请求与 `/open <url>` 走同一条通道（`useOpenFusionBrowserPreview`）。
    */
+  const previewScopeKey =
+    typeof browserScopeKey === 'string' && browserScopeKey.trim().length > 0
+      ? browserScopeKey
+      : workspacePath;
   const handlePreviewSubmit = (url: string) => {
     if (!onBrowserPreviewUrlChange) return;
     onBrowserPreviewUrlChange(url);
-    if (workspacePath) {
-      requestBrowserOpen(workspacePath, url, 'currentTab');
+    if (previewScopeKey) {
+      requestBrowserOpen(previewScopeKey, url, 'currentTab');
     }
   };
 
@@ -450,6 +462,8 @@ export function EditorBrowserWorkspace({
             isDirty={fileEditor.isDirty}
             saving={saving}
             saveError={fileEditor.saveError}
+            saveConflictPath={fileEditor.saveConflictPath ?? null}
+            onForceSave={fileEditor.forceSaveFile}
             onActivate={fileEditor.setActiveFilePath}
             onClose={fileEditor.closeFile}
             onChange={fileEditor.updateContent}
@@ -476,6 +490,7 @@ export function EditorBrowserWorkspace({
             }}
             previewUrl={browserPreviewUrl}
             workspacePath={workspacePath}
+            browserScopeKey={previewScopeKey}
             hidden={effectiveTab !== 'browser'}
           />
         )}
@@ -484,7 +499,7 @@ export function EditorBrowserWorkspace({
         // 与浏览器新标签页共用同一条开始页：没有预览地址时给输入提示与快捷入口，
         // 而不是一块只有一行文案的空面板。
         <div className="editor-browser-workspace__start" data-testid="editor-browser-empty-state">
-          <BrowserPreviewStartPage workspacePath={workspacePath} onSubmit={handlePreviewSubmit} />
+          <BrowserPreviewStartPage scopeKey={previewScopeKey} onSubmit={handlePreviewSubmit} />
         </div>
       ) : null}
     </div>

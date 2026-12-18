@@ -65,6 +65,7 @@ export function warpSessionWorkspace(input: WarpSessionWorkspaceInput): SessionW
   }
 
   const metadata = parseSessionMetadataJson(session.metadata_json);
+  const originalMetadataJson = JSON.stringify(metadata);
   const currentWorkingDirectory = extractSessionWorkingDirectory(metadata);
   // SSH 会话语义：warp 目标只能是「本地目录」或「解绑」——这两种操作都意味着
   // 离开 SSH 工作区，因此成功后同步清除 sshConnectionId 并解绑。
@@ -78,6 +79,8 @@ export function warpSessionWorkspace(input: WarpSessionWorkspaceInput): SessionW
       return { kind: 'immutable' };
     }
     delete metadata['workingDirectory'];
+    // 离开原工作区即失去原 worktree 绑定，避免新目录被旧 repoRoot/branch 污染。
+    delete metadata['workspace'];
     if (isSshSession) {
       delete metadata['sshConnectionId'];
     }
@@ -94,13 +97,24 @@ export function warpSessionWorkspace(input: WarpSessionWorkspaceInput): SessionW
       return { kind: 'immutable' };
     }
     metadata['workingDirectory'] = safeWorkingDirectory;
+    delete metadata['workspace'];
     if (isSshSession) {
       delete metadata['sshConnectionId'];
     }
   }
 
   if (currentWorkingDirectory === safeWorkingDirectory) {
-    return { kind: 'unchanged', workingDirectory: currentWorkingDirectory };
+    // 路径相同但绑定元数据被清理（例如把同路径的 worktree 绑定切回普通目录）时
+    // 仍需落库，否则内存里删掉的 workspace 键会被旧 DB 值重新读回来。
+    if (JSON.stringify(metadata) === originalMetadataJson) {
+      return { kind: 'unchanged', workingDirectory: currentWorkingDirectory };
+    }
+    sqliteRun(
+      "UPDATE sessions SET metadata_json = ?, updated_at = datetime('now') WHERE id = ? AND user_id = ?",
+      [JSON.stringify(metadata), input.sessionId, input.userId],
+    );
+    invalidateUserWorkspaceAllowlist(input.userId);
+    return { kind: 'warped', workingDirectory: safeWorkingDirectory, forced: isForcedWarp };
   }
 
   // 仅在接受强制重绑时追加 warp 审计；畸形 history 视为空数组，绝不抛错。

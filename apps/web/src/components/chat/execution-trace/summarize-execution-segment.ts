@@ -19,10 +19,7 @@ import type { AssistantTraceToolCall } from '@openAwork/shared';
 import { formatReasoningDuration } from '../assistant/assistant-reasoning-block.helpers.js';
 import { resolveGroupKey } from '../tool-call/shared/group-consecutive-tools.js';
 import { naturalLanguageGroupSummary } from '../tool-call/shared/natural-language-summary.js';
-import {
-  hasForcedVisibleProcessItem,
-  type ExecutionProcessItem,
-} from './group-execution-segments.js';
+import { hasRunningProcessItem, type ExecutionProcessItem } from './group-execution-segments.js';
 
 /** 折叠头最多列出的工具桶数量。 */
 const MAX_TOOL_BUCKETS = 3;
@@ -136,6 +133,6 @@ export function summarizeExecutionSegment(
   return {
     text: parts.join(' · '),
     errorCount,
-    active: hasForcedVisibleProcessItem(items),
+    active: hasRunningProcessItem(items),
   };
 }

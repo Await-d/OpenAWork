@@ -104,7 +104,8 @@ export function saveQualityPresetPreference(id: string): void {
 }
 
 export function getStorageKey(workspacePath: string | null | undefined): string {
-  // 按 workspace 区分持久化的 tabs;无 workspace 时用 __default__,避免互相污染。
+  // 按调用方传入的作用域区分持久化的 tabs（会话作用域为此处的任意稳定键）;
+  // 无作用域时用 __default__，避免互相污染。
   const key = workspacePath && workspacePath.trim().length > 0 ? workspacePath : '__default__';
   return `${STORAGE_KEY_PREFIX}:${key}`;
 }

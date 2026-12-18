@@ -50,6 +50,12 @@ export {
   partsFromAssistantTrace,
   readAssistantTracePayloadFromParts,
 } from './assistant-trace.js';
+export type { ActivityCategory, ActivityCounts, ActivityToolLike } from './activity-counts.js';
+export {
+  classifyActivityCategory,
+  countActivitySources,
+  formatActivityStatsText,
+} from './activity-counts.js';
 export {
   parseSyntheticNotice,
   /**
@@ -2052,6 +2058,7 @@ export type {
   BrowserLiveNodePayload,
   BrowserLiveScreenshotPayload,
   BrowserLiveScrollPayload,
+  BrowserLiveTouchPoint,
 } from './browser-live.js';
 export {
   BROWSER_LIVE_BINARY_FRAME_KIND,
@@ -2063,6 +2070,7 @@ export {
 export {
   SLIM_DIFF_TEXT_MAX_CHARS,
   SLIM_STRING_MAX_CHARS,
+  STORED_TOOL_OUTPUT_TRUNCATION_NOTICE,
   TOOL_OUTPUT_TRUNCATION_MARKER_PREFIX,
   TOOL_OUTPUT_TRUNCATION_MARKER_SUFFIX,
   findToolOutputTruncation,

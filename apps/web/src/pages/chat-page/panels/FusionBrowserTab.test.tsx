@@ -41,11 +41,12 @@ vi.mock('../../../components/file-editor/editor/FileEditorPanel.js', () => ({
 
 const WORKSPACE_PATH = '/home/await/project/OpenAWork';
 const PREVIEW_URL = 'http://localhost:3000';
+const SESSION_KEY = '__session__:session-1';
 
 function resetUiState(): void {
   useUIStateStore.setState({
     browserPreviewSurface: 'editor',
-    browserPreviewUrlByWorkspace: {},
+    browserPreviewUrlBySession: {},
     editorMode: false,
     editorPaneTabByWorkspace: {},
   });
@@ -77,7 +78,7 @@ afterEach(() => {
 });
 
 describe('FusionBrowserTab', () => {
-  it('没有预览地址时展示开始页，提交地址后写入当前 workspace 桶并挂载浏览器', () => {
+  it('没有预览地址时展示开始页，提交地址后写入当前会话桶并挂载浏览器', () => {
     render(
       <FusionBrowserTab currentSessionId="session-1" effectiveWorkingDirectory={WORKSPACE_PATH} />,
     );
@@ -91,22 +92,54 @@ describe('FusionBrowserTab', () => {
     });
     fireEvent.click(screen.getByRole('button', { name: '前往' }));
 
-    expect(useUIStateStore.getState().browserPreviewUrlByWorkspace[WORKSPACE_PATH]).toBe(
+    expect(useUIStateStore.getState().browserPreviewUrlBySession[SESSION_KEY]).toBe(
       'http://localhost:5173',
     );
     expect(screen.getByTestId('built-in-browser-mock')).not.toBeNull();
-    // 只写地址桶不够：`BuiltInBrowser` 挂载时会恢复该 workspace 的持久化旧标签，
+    // 只写地址桶不够：`BuiltInBrowser` 挂载时会恢复该会话的持久化旧标签，
     // 必须同时下发一次性打开请求，用户输入的地址才不会被旧标签顶掉。
     expect(browserOpenMocks.request).toHaveBeenCalledWith(
-      WORKSPACE_PATH,
+      SESSION_KEY,
       'http://localhost:5173',
+      'currentTab',
+    );
+  });
+
+  it('同一工作区的两个会话各自持有独立预览地址与打开请求作用域', () => {
+    useUIStateStore.setState({
+      browserPreviewUrlBySession: { [SESSION_KEY]: PREVIEW_URL },
+    });
+
+    const view = render(
+      <FusionBrowserTab currentSessionId="session-1" effectiveWorkingDirectory={WORKSPACE_PATH} />,
+    );
+    expect(screen.getByTestId('built-in-browser-mock')).not.toBeNull();
+
+    // 切换到同工作区的另一个会话：不得读到 session-1 的预览地址。
+    view.rerender(
+      <FusionBrowserTab currentSessionId="session-2" effectiveWorkingDirectory={WORKSPACE_PATH} />,
+    );
+    expect(screen.getByTestId('browser-start-page')).not.toBeNull();
+    expect(screen.queryByTestId('built-in-browser-mock')).toBeNull();
+
+    fireEvent.change(screen.getByLabelText('预览地址'), {
+      target: { value: 'localhost:4173' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '前往' }));
+
+    const state = useUIStateStore.getState();
+    expect(state.browserPreviewUrlBySession[SESSION_KEY]).toBe(PREVIEW_URL);
+    expect(state.browserPreviewUrlBySession['__session__:session-2']).toBe('http://localhost:4173');
+    expect(browserOpenMocks.request).toHaveBeenCalledWith(
+      '__session__:session-2',
+      'http://localhost:4173',
       'currentTab',
     );
   });
 
   it('已有预览地址时挂载 BuiltInBrowser 并传入 hidden=false', () => {
     useUIStateStore.setState({
-      browserPreviewUrlByWorkspace: { [WORKSPACE_PATH]: PREVIEW_URL },
+      browserPreviewUrlBySession: { [SESSION_KEY]: PREVIEW_URL },
     });
 
     render(
@@ -118,9 +151,9 @@ describe('FusionBrowserTab', () => {
     expect(screen.getByTestId('fusion-browser-tab-host')).not.toBeNull();
   });
 
-  it('提供显式关闭入口：清空当前工作区地址并回到空态', () => {
+  it('提供显式关闭入口：清空当前会话地址并回到空态', () => {
     useUIStateStore.setState({
-      browserPreviewUrlByWorkspace: { [WORKSPACE_PATH]: PREVIEW_URL },
+      browserPreviewUrlBySession: { [SESSION_KEY]: PREVIEW_URL },
     });
 
     render(
@@ -129,14 +162,14 @@ describe('FusionBrowserTab', () => {
 
     fireEvent.click(screen.getByRole('button', { name: '关闭预览' }));
 
-    expect(useUIStateStore.getState().browserPreviewUrlByWorkspace[WORKSPACE_PATH]).toBeUndefined();
+    expect(useUIStateStore.getState().browserPreviewUrlBySession[SESSION_KEY]).toBeUndefined();
     expect(screen.getByTestId('browser-start-page')).not.toBeNull();
     expect(screen.queryByTestId('built-in-browser-mock')).toBeNull();
   });
 
   it('挂载时声明浏览器所有权，卸载时归还编辑器面板', () => {
     useUIStateStore.setState({
-      browserPreviewUrlByWorkspace: { [WORKSPACE_PATH]: PREVIEW_URL },
+      browserPreviewUrlBySession: { [SESSION_KEY]: PREVIEW_URL },
     });
 
     const view = render(
@@ -152,7 +185,7 @@ describe('FusionBrowserTab', () => {
 
   it('互斥：停靠面板持有浏览器时，编辑器面板不挂载第二个 BuiltInBrowser', () => {
     useUIStateStore.setState({
-      browserPreviewUrlByWorkspace: { [WORKSPACE_PATH]: PREVIEW_URL },
+      browserPreviewUrlBySession: { [SESSION_KEY]: PREVIEW_URL },
     });
 
     render(
@@ -184,7 +217,7 @@ describe('FusionBrowserTab', () => {
   it('互斥：停靠面板持有浏览器时，编辑器面板单独渲染也绝不挂载浏览器', () => {
     useUIStateStore.setState({
       browserPreviewSurface: 'dock',
-      browserPreviewUrlByWorkspace: { [WORKSPACE_PATH]: PREVIEW_URL },
+      browserPreviewUrlBySession: { [SESSION_KEY]: PREVIEW_URL },
     });
 
     render(
@@ -202,7 +235,7 @@ describe('FusionBrowserTab', () => {
 
   it('宿主类名与 CSS 契约一致：纵向 flex 且允许浏览器子节点增长', () => {
     useUIStateStore.setState({
-      browserPreviewUrlByWorkspace: { [WORKSPACE_PATH]: PREVIEW_URL },
+      browserPreviewUrlBySession: { [SESSION_KEY]: PREVIEW_URL },
     });
 
     render(

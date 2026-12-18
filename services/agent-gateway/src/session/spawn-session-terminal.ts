@@ -1,5 +1,6 @@
 import { SSHTerminalError } from '@openAwork/agent-core';
 import { resolveSshSessionTarget } from '../ssh/ssh-session-target.js';
+import { getSessionWorkingDirectory } from '../workspace/workspace-safety.js';
 import { detectRemoteShell, remoteDirectoryCommand } from './ssh-terminal-directory.js';
 import { peekSshService } from '../ssh/ssh-service.js';
 import { attachSshTerminalProcess } from './ssh-terminal-process.js';
@@ -13,7 +14,15 @@ export async function spawnSessionTerminal(
   input: SpawnPersistentTerminalInput,
 ): Promise<SpawnPersistentTerminalResult> {
   const target = resolveSshSessionTarget(input.sessionId, input.userId);
-  if (!target) return spawnPersistentTerminal({ ...input, cwd: input.cwd || process.cwd() });
+  if (!target) {
+    // 本地会话未显式传 cwd 时，终端必须落在会话工作目录（包含导入的 worktree），
+    // 不能落到网关进程的 cwd——那会把命令跑在主仓库 / 服务目录里。
+    const sessionCwd = getSessionWorkingDirectory(input.sessionId);
+    return spawnPersistentTerminal({
+      ...input,
+      cwd: input.cwd || sessionCwd || process.cwd(),
+    });
+  }
   const { connectionId } = target;
   const service = peekSshService();
   if (!service || !service.getConnection(input.userId, connectionId)) {

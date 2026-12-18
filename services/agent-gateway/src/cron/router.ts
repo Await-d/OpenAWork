@@ -214,7 +214,7 @@ function toView(job: CronJobRecord, lastExecution: CronExecutionRecord | null = 
  * 只做 Zod 的类型检查挡不住「字段齐全但组合起来永不触发」的配置——这类任务
  * 建完就静默停摆，所以必须在落库 / 改内存之前拒绝。
  */
-function collectJobIssues(
+export function collectJobIssues(
   job: CronJobRecord,
   options: { readonly allowExpiredAt?: boolean } = {},
 ): string[] {

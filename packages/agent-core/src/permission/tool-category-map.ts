@@ -99,6 +99,16 @@ const BASE_TOOL_TO_CATEGORY = {
   // 会话管理：重命名标题、切换/解绑工作目录。均为会话级副作用，默认 ask。
   session_rename: 'session',
   session_move: 'session',
+  // 进度检查点：写当前会话 metadata（不改文件系统 / 网络 / 进程）。
+  //
+  // 与 `session_rename` 同档而非放进 `ALLOW_BY_DEFAULT_TOOL_NAMES`：它**会写**会话状态，
+  // 不属于「只读查询」，因此不满足默认放行清单的准入标准。若只登记默认放行而不映射
+  // 类别，它还会绕过 `session` 类别的 deny 规则（默认放行清单命中的是通配符 allow）。
+  //
+  // 注意：`tool-permission-derivers.ts` 的派生器**不得**再给
+  // `approvalDefault: 'allow'` —— 权限阶梯里该字段位于类别规则之后直接放行，
+  // 会让这里的 `session` 类别（默认 ask）形同虚设。
+  session_checkpoint: 'session',
   // `run_code` 执行模型生成的代码，与 bash 同级风险，必须默认 ask。
   //
   // 不映射到 `bash`：bash 的审批规则是**命令前缀**匹配（`cd *` / `ls *`），

@@ -47,6 +47,7 @@ import SshWorkspacePickerModal from '../../common/modal/SshWorkspacePickerModal.
 import { useWorkspacePickerSources } from '../../common/modal/use-workspace-picker-sources.js';
 import type { SshWorkspaceSelection } from '../../common/modal/SshWorkspacePickerModal.js';
 import { SidebarRailV2 } from './SidebarRailV2.js';
+import { FusionMobileDrawerNav } from './FusionMobileDrawerNav.js';
 import { FusionSidebarPeek } from './FusionSidebarPeek.js';
 import { ResizeHandle } from '../shared/resize-handle.js';
 import { FusionSidebarChatGroupSection } from './FusionSidebarChatGroupSection.js';
@@ -247,7 +248,16 @@ const MOBILE_BACKDROP_STYLE: CSSProperties = {
 };
 
 const MOBILE_DRAWER_STYLE: CSSProperties = {
-  position: 'absolute',
+  // 抽屉已 portal 到 `document.body`（见渲染处的注释）—— 之前它就渲染在
+  // `<aside class="fusion-sidebar">` 内，而紧凑视口下那个 aside 是 `width: 0` +
+  // `overflow: hidden` 且带 `layout-titlebar-slide-down` 的 transform 动画，
+  // 会把 `position: fixed` 的抽屉当相对 0 宽容器定位并整块裁掉（`leftSidebarOpen`
+  // 翻转了但看不见，现场就是「点展开会话列表没反应」）。
+  //
+  // portal 之后包含块是视口，这里必须是 `fixed`（不能用 absolute：body 的 absolute
+  // 仍受文档流影响，且页面滚动会带走它）。top/left/bottom 都以视口为基准。
+  position: 'fixed',
+  // 标题栏高度 + 8px：抽屉贴在标题栏下方（fixed 后 top 相对视口，与标题栏结构无关）。
   top: 'calc(var(--spacing-4) + var(--spacing-5) + var(--spacing-2))',
   left: 'var(--spacing-2)',
   // 让出 iOS 底部安全区：贴到 8px 时底部「新建会话」会被 Home Indicator 压住。
@@ -1349,15 +1359,36 @@ export function FusionSidebar({
           ) : null}
         </>
       ) : mobileDrawerOpen ? (
-        <div role="dialog" aria-modal="true" aria-label="会话侧栏" style={MOBILE_BACKDROP_STYLE}>
-          <button
-            type="button"
-            aria-label="关闭会话侧栏"
-            style={MOBILE_CLOSE_LAYER_STYLE}
-            onClick={closeCompactSidebar}
-          />
-          <aside style={MOBILE_DRAWER_STYLE}>{panelContent}</aside>
-        </div>
+        /**
+         * **必须 portal 到 document.body，不能就地渲染在 `<aside class="fusion-sidebar">` 里**。
+         *
+         * 那个根 aside 在紧凑视口下是 `width: 0` + `overflow: hidden`，并且
+         * `.layout-switch-wrapper > *:nth-child(1)` 还给它挂了 `animation:
+         * layout-titlebar-slide-down ... both`。带 transform 动画的祖先会成为
+         * `position: fixed` 后代的包含块 —— 抽屉被裁进这个 0 宽容器里，**整块不可见**。
+         * 现场反馈：「点展开会话列表没反应 / 融合布局打不开会话列表」——`leftSidebarOpen`
+         * 确实翻成 true 了（classic 布局同一个 store 能打开就是证据），只是抽屉被裁掉。
+         * portal 之后它脱离 aside 的 overflow/transform，直接挂在 body 下，和 classic 的
+         * `AppSidebar` 抽屉（`<nav>` 直接挂 LayoutClassic 根下）同层级。
+         */
+        createPortal(
+          <div role="dialog" aria-modal="true" aria-label="会话侧栏" style={MOBILE_BACKDROP_STYLE}>
+            <button
+              type="button"
+              aria-label="关闭会话侧栏"
+              style={MOBILE_CLOSE_LAYER_STYLE}
+              onClick={closeCompactSidebar}
+            />
+            <aside style={MOBILE_DRAWER_STYLE}>
+              {/* 手机端 Rail 不渲染，模式切换与全局导航在这里补齐（与桌面 Rail 同源）。
+                  只放在抽屉内容里、不放进 panelContent：桌面端由 Rail 常驻承担，
+                  在 Panel 里再放一份会出现两套入口。 */}
+              <FusionMobileDrawerNav />
+              {panelContent}
+            </aside>
+          </div>,
+          document.body,
+        )
       ) : null}
 
       {createPortal(

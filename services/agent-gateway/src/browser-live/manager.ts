@@ -123,6 +123,19 @@ export type BrowserLiveInputEventLike =
     }
   | { kind: 'wheel'; x: number; y: number; deltaX: number; deltaY: number }
   | {
+      kind: 'touch';
+      type: 'touchStart' | 'touchMove' | 'touchEnd' | 'touchCancel';
+      /** 当前仍按下的全部触点（touchEnd 为剩余触点，touchCancel 为空数组）。 */
+      points: Array<{
+        id?: number;
+        x: number;
+        y: number;
+        radiusX?: number;
+        radiusY?: number;
+        force?: number;
+      }>;
+    }
+  | {
       kind: 'key';
       type: 'keyDown' | 'keyUp' | 'char';
       key?: string;
@@ -314,14 +327,32 @@ export type BrowserLiveProbeLike = () => Promise<BrowserLiveProbeResultLike>;
 export interface BrowserLiveHandle {
   readonly id: string;
   readonly userId: string;
+  /**
+   * 浏览器作用域（前端 `resolveBrowserPreviewScopeKey` 的 `__session__:<id>`）。
+   * 缺省 = 用户级 live session（REST / 老客户端）。
+   */
+  readonly scope?: string;
   readonly session: BrowserLiveSessionLike;
+}
+
+/**
+ * live session 的隔离键：`userId` + 浏览器作用域。
+ *
+ * 一个用户可以有多个会话，每个会话的预览应该是**各自**的一页浏览器。早先只按
+ * userId 建一份，于是 A 会话的导航会把 B 会话的画面顶掉（`nav` 事件还会写进 B 的
+ * 标签），现场就是「视图被别的会话操作掉 / 标签乱套」。带上 scope 后每个会话一份
+ * 独立 live session；scope 缺省（REST / 老客户端）时退化为 userId，行为不变。
+ */
+export function browserLiveScopeKey(userId: string, scope?: string | null): string {
+  const normalized = typeof scope === 'string' ? scope.trim() : '';
+  return normalized.length > 0 ? `${userId}::${normalized}` : userId;
 }
 
 export interface BrowserLiveManager {
   availability(): Promise<BrowserLiveAvailability>;
-  acquire(userId: string): Promise<BrowserLiveHandle>;
+  acquire(userId: string, scope?: string): Promise<BrowserLiveHandle>;
   release(handle: BrowserLiveHandle): void;
-  handleFor(userId: string): BrowserLiveHandle | null;
+  handleFor(userId: string, scope?: string): BrowserLiveHandle | null;
   close(): Promise<void>;
 }
 
@@ -437,10 +468,11 @@ class BrowserLiveManagerImpl implements BrowserLiveManager {
     };
   }
 
-  async acquire(userId: string): Promise<BrowserLiveHandle> {
+  async acquire(userId: string, scope?: string): Promise<BrowserLiveHandle> {
     this.assertEnabled();
 
-    const existing = this.entries.get(userId);
+    const key = browserLiveScopeKey(userId, scope);
+    const existing = this.entries.get(key);
     if (existing) {
       existing.refCount += 1;
       this.cancelIdleTimer(existing);
@@ -449,18 +481,18 @@ class BrowserLiveManagerImpl implements BrowserLiveManager {
 
     const probe = await this.requireAvailableBrowser();
 
-    let pending = this.creating.get(userId);
+    let pending = this.creating.get(key);
     if (!pending) {
-      pending = this.createEntry(userId, probe);
-      this.creating.set(userId, pending);
+      pending = this.createEntry(key, userId, scope, probe);
+      this.creating.set(key, pending);
       // 无论成功失败都清理 creating 表；这里单独挂 handler，避免 .finally 产生的
       // 派生 promise 在失败时变成 unhandled rejection。
       void pending.then(
         () => {
-          this.creating.delete(userId);
+          this.creating.delete(key);
         },
         () => {
-          this.creating.delete(userId);
+          this.creating.delete(key);
         },
       );
     }
@@ -472,7 +504,7 @@ class BrowserLiveManagerImpl implements BrowserLiveManager {
   }
 
   release(handle: BrowserLiveHandle): void {
-    const entry = this.entries.get(handle.userId);
+    const entry = this.entries.get(browserLiveScopeKey(handle.userId, handle.scope));
     if (!entry || entry.handle.id !== handle.id) {
       return;
     }
@@ -485,8 +517,8 @@ class BrowserLiveManagerImpl implements BrowserLiveManager {
     this.scheduleIdleClose(entry);
   }
 
-  handleFor(userId: string): BrowserLiveHandle | null {
-    return this.entries.get(userId)?.handle ?? null;
+  handleFor(userId: string, scope?: string): BrowserLiveHandle | null {
+    return this.entries.get(browserLiveScopeKey(userId, scope))?.handle ?? null;
   }
 
   async close(): Promise<void> {
@@ -524,14 +556,21 @@ class BrowserLiveManagerImpl implements BrowserLiveManager {
   }
 
   private async createEntry(
+    key: string,
     userId: string,
+    scope: string | undefined,
     probe: BrowserLiveProbeResultLike,
   ): Promise<LiveSessionEntry> {
     const session = await this.resolveSession(buildSessionOptions(probe));
     await session.start();
-    const handle: BrowserLiveHandle = { id: randomUUID(), userId, session };
+    const handle: BrowserLiveHandle = {
+      id: randomUUID(),
+      userId,
+      ...(scope !== undefined ? { scope } : {}),
+      session,
+    };
     const entry: LiveSessionEntry = { handle, refCount: 0, idleTimer: null };
-    this.entries.set(userId, entry);
+    this.entries.set(key, entry);
     return entry;
   }
 
@@ -553,7 +592,10 @@ class BrowserLiveManagerImpl implements BrowserLiveManager {
 
     const timer = setTimeout(() => {
       entry.idleTimer = null;
-      void this.disposeEntry(entry.handle.userId, entry.handle.id);
+      void this.disposeEntry(
+        browserLiveScopeKey(entry.handle.userId, entry.handle.scope),
+        entry.handle.id,
+      );
     }, this.idleTtlMs);
     const unrefable = timer as ReturnType<typeof setTimeout> & { unref?: () => void };
     unrefable.unref?.();
@@ -568,8 +610,8 @@ class BrowserLiveManagerImpl implements BrowserLiveManager {
     entry.idleTimer = null;
   }
 
-  private async disposeEntry(userId: string, handleId: string): Promise<void> {
-    const entry = this.entries.get(userId);
+  private async disposeEntry(key: string, handleId: string): Promise<void> {
+    const entry = this.entries.get(key);
     if (!entry || entry.handle.id !== handleId) {
       return;
     }
@@ -578,7 +620,7 @@ class BrowserLiveManagerImpl implements BrowserLiveManager {
     }
 
     this.cancelIdleTimer(entry);
-    this.entries.delete(userId);
+    this.entries.delete(key);
     await this.closeSession(entry.handle.session);
   }
 

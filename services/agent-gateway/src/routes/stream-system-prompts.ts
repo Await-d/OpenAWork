@@ -195,6 +195,54 @@ export const YOLO_MODE_SYSTEM_PROMPT = [
   '优先少确认、快执行、直达结果；除非明显缺信息，否则不要反复征询。',
 ].join('\n');
 
+export interface EnvironmentContextInput {
+  platform?: NodeJS.Platform;
+  arch?: string;
+  shell?: string;
+  date?: string;
+}
+
+function shellBasename(value: string): string {
+  const parts = value.trim().split(/[\\/]/u);
+  return parts[parts.length - 1] ?? value.trim();
+}
+
+/**
+ * 环境上下文块（对齐 Codex CLI 的 `<environment_context>`）。
+ *
+ * 把「操作系统 / 默认 Shell / 当前日期」从 `bash.txt` 工具描述里抽出来，单独作为
+ * stable 段的一槽注入：工具描述只留接口语义，环境信息只有一份来源，也不会因为
+ * 平台不同而让整段 bash 描述产生无意义的差异。
+ *
+ * 全部字段可注入（测试 / 跨平台断言用）；缺省值在进程内确定，会话内字节稳定
+ * （日期按天变化，prompt-cache 前缀每天最多失效一次）。
+ */
+export function buildEnvironmentContextPrompt(input: EnvironmentContextInput = {}): string {
+  const platform = input.platform ?? process.platform;
+  const arch = input.arch ?? process.arch;
+  const osLabel =
+    platform === 'win32'
+      ? 'Windows'
+      : platform === 'darwin'
+        ? 'macOS'
+        : platform === 'linux'
+          ? 'Linux'
+          : platform;
+  const shell =
+    input.shell ??
+    (platform === 'win32'
+      ? (process.env['OPENAWORK_WINDOWS_SHELL'] ?? '').trim() || 'PowerShell'
+      : shellBasename(process.env['SHELL'] ?? '') || 'bash');
+  const date = input.date ?? new Date().toISOString().slice(0, 10);
+  return [
+    '<environment_context>',
+    `- 操作系统：${osLabel}（${platform}，${arch}）`,
+    `- 默认 Shell：${shell}`,
+    `- 当前日期：${date}`,
+    '</environment_context>',
+  ].join('\n');
+}
+
 export const CLARIFY_CODEGRAPH_TOOL_GUIDANCE_SYSTEM_PROMPT = [
   'Codegraph 只读工具使用策略（澄清模式）：',
   '',
@@ -405,64 +453,7 @@ export interface SyntheticRequestContext {
    */
   memoryBlock?: string | null;
   companionPrompt?: string | null;
-  /**
-   * Per-turn thinking-language hint persisted as a *trailing* synthetic
-   * text part on the user message. Was previously injected in-memory
-   * inside `runModelRound` against whichever message currently happened
-   * to be the latest user turn, which mutated the bytes of earlier user
-   * turns across rounds and tanked the Anthropic / OpenAI prompt-cache
-   * prefix (websearch low-cache-hit root cause).
-   *
-   * Mirrors opencode's `insertReminders` flow which writes `synthetic`
-   * parts back to `sessions.updatePart()` instead of decorating the
-   * outbound conversation each turn.
-   */
-  thinkingLanguageHint?: string | null;
 }
-
-const CJK_RANGE = /[\u4e00-\u9fff\u3400-\u4dbf\u3040-\u309f\u30a0-\u30ff\uac00-\ud7af]/;
-
-/**
- * Detect a thinking-language hint from a single user-message text.
- *
- * Stateless variant of the legacy `detectUserLanguageHint` — we only look
- * at the message currently being persisted instead of scanning the
- * entire history, because each user message gets its own hint snapshot
- * baked in at write time. Cross-turn cache stability is the goal; if a
- * user switches language mid-session, subsequent turns will simply
- * persist the new language's hint on the new user message.
- *
- * Returns null when no CJK characters are present.
- */
-export function detectThinkingLanguageHintFromText(text: string): string | null {
-  if (!text || !CJK_RANGE.test(text)) return null;
-  const jaRatio = (text.match(/[\u3040-\u309f\u30a0-\u30ff]/g) || []).length;
-  const krRatio = (text.match(/[\uac00-\ud7af]/g) || []).length;
-  const zhRatio = (text.match(/[\u4e00-\u9fff\u3400-\u4dbf]/g) || []).length;
-  if (krRatio > zhRatio && krRatio > jaRatio) {
-    return '별도 요청이 없으면 사용자에게 한국어로 답변하세요.';
-  }
-  if (jaRatio > zhRatio) {
-    return '別の指定がなければ、日本語で回答してください。';
-  }
-  return '如无其他语言要求，请用中文回复。';
-}
-
-/**
- * Markers used to detect whether a user-message string already carries a
- * persisted thinking-language hint. Used by the legacy in-memory
- * fallback in `injectThinkingLanguageHintUnified` to avoid double-
- * appending and breaking byte stability across rounds.
- */
-export const THINKING_LANGUAGE_HINT_MARKERS = [
-  '如无其他语言要求，请用中文回复',
-  '별도 요청이 없으면 사용자에게 한국어로 답변하세요',
-  '別の指定がなければ、日本語で回答してください',
-  // Keep recognizing the prompts already persisted in older conversations.
-  '请用中文进行思考',
-  '한국어로 생각하세요',
-  '日本語で思考してください',
-] as const;
 
 /**
  * Build per-request synthetic content block to inject into the last user message.
@@ -523,6 +514,10 @@ export interface SystemPromptChainInput {
   workspaceCtx: string | null;
   routeSystemPrompt?: string | null;
   lspGuidance?: string | null;
+  /** 环境上下文（OS / Shell / 日期），由 `buildEnvironmentContextPrompt` 生成。 */
+  environmentContextPrompt?: string | null;
+  /** 工具使用纪律章节（从工具描述迁出的 bash / todo 行为指引）。 */
+  toolUsageSectionsPrompt?: string | null;
   dialogueModePrompt?: string | null;
   yoloModePrompt?: string | null;
   flatMcpToolsEnabled?: boolean;
@@ -586,6 +581,8 @@ export function buildSystemPromptChain(input: SystemPromptChainInput): string[] 
     input.routeSystemPrompt ?? ROUTE_SYSTEM_PROMPT_PLACEHOLDER,
     // Slot 2: Workspace context (file tree, rules, AGENTS.md, README)
     input.workspaceCtx ?? WORKSPACE_CTX_PLACEHOLDER,
+    // Slot 2b: Environment context (OS / Shell / date) — 对齐 Codex `<environment_context>`
+    input.environmentContextPrompt ?? '',
     // Slot 3: Dynamic agent prompt (orchestrator delegation tables)
     input.dynamicAgentPrompt ?? '',
     // Slot 4: Start-work context (ultrawork plan + boulder state)
@@ -594,6 +591,8 @@ export function buildSystemPromptChain(input: SystemPromptChainInput): string[] 
     input.commandContext ?? '',
     // Slot 6: LSP tool guidance
     input.lspGuidance ?? LSP_GUIDANCE_PLACEHOLDER,
+    // Slot 6b: 工具使用纪律章节（从工具描述迁出的行为指引）
+    input.toolUsageSectionsPrompt ?? '',
     // Slot 7: Dialogue mode prompt
     input.dialogueModePrompt ?? DIALOGUE_MODE_PLACEHOLDER,
     // Slot 8: YOLO mode prompt
@@ -649,7 +648,12 @@ export function buildTwoPartSystemPrompts(input: SystemPromptChainInput): {
   const stableSlots: string[] = [
     input.routeSystemPrompt ?? ROUTE_SYSTEM_PROMPT_PLACEHOLDER,
     input.workspaceCtx ?? WORKSPACE_CTX_PLACEHOLDER,
+    // 环境上下文（OS / Shell / 日期）— 对齐 Codex `<environment_context>`；
+    // 从 bash 工具描述抽出，会话内字节稳定（日期按天变化）。
+    input.environmentContextPrompt ?? '',
     input.lspGuidance ?? LSP_GUIDANCE_PLACEHOLDER,
+    // 工具使用纪律章节（从 bash / todo 等工具描述迁出的行为指引）
+    input.toolUsageSectionsPrompt ?? '',
     input.dialogueModePrompt ?? DIALOGUE_MODE_PLACEHOLDER,
     input.yoloModePrompt ?? YOLO_MODE_PLACEHOLDER,
     TOOL_OUTPUT_REFERENCE_SYSTEM_PROMPT,

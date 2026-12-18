@@ -1,5 +1,10 @@
 import type { SubagentNoticeState } from '@openAwork/shared';
 import { sqliteGet } from '../infra/db.js';
+import {
+  type CompactionWriteBatch,
+  deferCompactionWrite,
+} from '../compaction/compaction-write-barrier.js';
+import { describeError, logGatewayWarn } from '../infra/gateway-logger.js';
 import { injectSyntheticSessionMessage } from '../message/synthetic-message-injection.js';
 import { getAnyInFlightStreamRequestForSession } from '../routes/stream-cancellation.js';
 import {
@@ -33,6 +38,7 @@ import { dispatchSubagentStopHook } from '../hooks/lifecycle-hooks.js';
  */
 
 export type TaskJobWakeDeferReason =
+  | 'compacting'
   | 'budget-exhausted'
   | 'busy'
   | 'parent-paused'
@@ -180,10 +186,35 @@ export interface TaskJobDeliveryResult {
 export async function deliverTaskCompletion(
   input: TaskJobDeliveryInput,
 ): Promise<TaskJobDeliveryResult> {
-  const parent = sqliteGet<{ state_status: string }>(
-    'SELECT state_status FROM sessions WHERE id = ? AND user_id = ? LIMIT 1',
-    [input.parentSessionId, input.userId],
-  );
+  return deliverOrDefer(input);
+}
+
+async function deliverOrDefer(
+  input: TaskJobDeliveryInput,
+  batch?: CompactionWriteBatch,
+): Promise<TaskJobDeliveryResult> {
+  const scope = { sessionId: input.parentSessionId, userId: input.userId };
+  // 不能等待压缩结束：结算方可能仍持有任务图锁。保留 task_jobs 供重启恢复。
+  if (
+    deferCompactionWrite(scope, `notice:${input.notificationId}`, (flushBatch) => {
+      void deliverOrDefer(input, flushBatch).catch((error: unknown) => {
+        logGatewayWarn('压缩结束后补投子代理通知失败', { ...scope, ...describeError(error) });
+      });
+    })
+  ) {
+    return {
+      created: false,
+      messageId: input.notificationId,
+      wake: 'deferred',
+      deferReason: 'compacting',
+    };
+  }
+  const readParent = () =>
+    sqliteGet<{ state_status: string }>(
+      'SELECT state_status FROM sessions WHERE id = ? AND user_id = ? LIMIT 1',
+      [input.parentSessionId, input.userId],
+    );
+  const parent = readParent();
   if (!parent) {
     // 父会话已不存在（被删除）：清掉持久化通知，避免重启后反复尝试投递。
     completeBackground(input.notificationId);
@@ -219,6 +250,8 @@ export async function deliverTaskCompletion(
       ...(input.sourceToolCallId ? { sourceToolCallId: input.sourceToolCallId } : {}),
     },
   });
+  // 必须在首次 await 前标记：释放快照的调用方马上就要决定是否重建请求。
+  if (batch && injected.created) batch.historyChanged = true;
   // 降级只作用于这一次投递，通知已入库后即可释放标记（避免集合无界增长）。
   if (downgradedByStop) {
     clearChildCancelledByStop({ childSessionId: input.childSessionId, userId: input.userId });
@@ -238,20 +271,14 @@ export async function deliverTaskCompletion(
     });
   }
 
-  const decision = resolveTaskJobWakeDecision({
-    hasInFlightStream: Boolean(
-      getAnyInFlightStreamRequestForSession({
-        sessionId: input.parentSessionId,
-        userId: input.userId,
-      }),
-    ),
-    parentStateStatus: parent.state_status,
-    parentStoppedByUser: isSessionStoppedByUser({
-      sessionId: input.parentSessionId,
-      userId: input.userId,
-    }),
-    ...(effectiveResume !== undefined ? { resume: effectiveResume } : {}),
-  });
+  const decideWake = (parentStateStatus: string) =>
+    resolveTaskJobWakeDecision({
+      hasInFlightStream: Boolean(getAnyInFlightStreamRequestForSession(scope)),
+      parentStateStatus,
+      parentStoppedByUser: isSessionStoppedByUser(scope),
+      ...(effectiveResume !== undefined ? { resume: effectiveResume } : {}),
+    });
+  const decision = decideWake(parent.state_status);
 
   if (decision.action === 'defer') {
     // 只入库（resume:false）时通知已完整交付，可清持久化记录；
@@ -271,13 +298,36 @@ export async function deliverTaskCompletion(
   // 唤醒由扫描方在全部记录处理完后统一发起（对齐 opencode `restart.ts` 的
   // `wakes` 集合 + `Effect.addFinalizer`），否则扫描到一半某个子会话结算
   // 会插进来唤醒父会话，把预算与次序绕开。
-  if (input.deferWake === true) {
+  // 压缩结束时恢复扫描可能早已结束，补投批次接管集中唤醒。
+  if (batch) {
+    batch.wakeIds.add(input.notificationId);
+    if (batch.wakeIds.size > 1) {
+      return {
+        created: injected.created,
+        messageId: injected.messageId,
+        wake: 'deferred',
+        deferReason: 'busy',
+      };
+    }
+  } else if (input.deferWake === true) {
     return {
       created: injected.created,
       deferReason: 'recovery-sweep',
       messageId: injected.messageId,
       wake: 'deferred',
     };
+  }
+
+  const { continueSessionFromHistory } = await import('../routes/stream-runtime.js');
+  // 加载模块期间可能已停止、重新压缩或被待发队列接管。先复核，再消费预算。
+  const latest = readParent();
+  if (!latest) {
+    for (const id of batch?.wakeIds ?? [input.notificationId]) completeBackground(id);
+    return { ...injected, wake: 'parent-missing' };
+  }
+  const latestDecision = decideWake(latest.state_status);
+  if (latestDecision.action === 'defer') {
+    return { ...injected, wake: 'deferred', deferReason: latestDecision.reason };
   }
 
   // 唤醒预算门禁：只统计**真的要唤醒**的次数，防止「唤醒 → 又委派 → 再唤醒」的无界自激。
@@ -291,7 +341,6 @@ export async function deliverTaskCompletion(
     };
   }
 
-  const { continueSessionFromHistory } = await import('../routes/stream-runtime.js');
   const result = await continueSessionFromHistory({
     clientRequestId: input.notificationId,
     sessionId: input.parentSessionId,
@@ -307,6 +356,6 @@ export async function deliverTaskCompletion(
     };
   }
 
-  completeBackground(input.notificationId);
+  for (const id of batch?.wakeIds ?? [input.notificationId]) completeBackground(id);
   return { created: injected.created, messageId: injected.messageId, wake: 'woken' };
 }

@@ -35,6 +35,16 @@ describe('resolveMobileSessionBusyState', () => {
     );
   });
 
+  it('本端空闲但有待回答提问时同样是 paused', () => {
+    expect(
+      resolveMobileSessionBusyState({
+        isStreaming: false,
+        pendingPermissionCount: 0,
+        pendingQuestionCount: 1,
+      }),
+    ).toBe('paused');
+  });
+
   it('既没在跑也没待审批时是 idle', () => {
     expect(resolveMobileSessionBusyState({ isStreaming: false, pendingPermissionCount: 0 })).toBe(
       'idle',

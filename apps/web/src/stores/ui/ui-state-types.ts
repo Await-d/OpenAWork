@@ -426,11 +426,21 @@ export interface UIStateStore {
   browserActive: boolean;
   setBrowserActive: (v: boolean) => void;
   /**
-   * 按 workspace 路径记忆每个工作区的 browser 预览 URL,切到该 workspace 下的任意
-   * 会话时自动恢复;跨 workspace 切换时自动切到新 workspace 的 url(若无则为 null)。
-   * 同一 workspace 下的多会话共享一个 url(浏览器属于工作区维度)。
+   * 按**会话**作用域记忆每个会话的 browser 预览 URL（键见
+   * `resolveBrowserPreviewScopeKey`）：切会话自动切到目标会话自己的地址，
+   * 同一工作区下的不同会话不再共享预览页与标签历史。
+   */
+  browserPreviewUrlBySession: Record<string, string>;
+  setBrowserPreviewUrlForSession: (sessionKey: string, url: string | null) => void;
+  /**
+   * @deprecated v31 起由 `browserPreviewUrlBySession` 取代，仅为旧持久化数据的
+   * 迁移来源保留（`migrate` 里清空）。**不要再有新的读写点**——按 workspace
+   * 归桶会让同一工作区的不同会话互相污染预览地址。
    */
   browserPreviewUrlByWorkspace: Record<string, string>;
+  /**
+   * @deprecated 同上，见 `browserPreviewUrlBySession`。
+   */
   setBrowserPreviewUrlForWorkspace: (workspacePath: string | null, url: string | null) => void;
 
   // 右侧面板(ChatRightPanel)开关与当前 tab,持久化让用户上次离开的状态刷新后还在。
@@ -479,11 +489,23 @@ export interface UIStateStore {
   browserPreviewSurface: 'editor' | 'dock';
   setBrowserPreviewSurface: (surface: 'editor' | 'dock') => void;
   /**
+   * 内置浏览器的设备预览预设（`device-presets.ts` 的 id：自适应 / 手机 / 平板 …）。
+   *
+   * 存 **id** 而不存尺寸：预设表会演进，读的时候一律过 `resolveDevicePreset` 收敛，
+   * 已下线的 id 回落默认档。
+   *
+   * 这是**用户意图**（我在调试移动端布局，要看手机视口），不是本端现场：因此随工作台
+   * 现场快照同步，**不**进 `UI_STATE_KEYS_OUTSIDE_WORKSPACE_SNAPSHOT`——换设备 / 清缓存 /
+   * 换 WebView 数据目录之后应当还是同一个设备预设，否则就退回「刷新一次就变回自适应」。
+   */
+  browserDevicePresetId: string;
+  setBrowserDevicePresetId: (id: string) => void;
+  /**
    * 收起浏览器预览的「视图状态」——会话切换时调用。
    *
    * 只回收「谁可见」这一层：分屏 / 全屏、停靠面板一级 tab、editor pane 的
-   * browser 子 tab、`browserActive`。**不动** `browserPreviewUrlByWorkspace`：
-   * 预览地址属于工作区维度记忆，刻意保留，切回该工作区仍能一键回到同一地址。
+   * browser 子 tab、`browserActive`。**不动** `browserPreviewUrlBySession`：
+   * 预览地址属于会话级记忆，刻意保留，切回该会话仍能一键回到同一地址。
    *
    * 为什么必须有这个出口：预览宿主（`EditorBrowserWorkspace` / `BuiltInBrowser`）
    * 是 keep-alive 的，切会话只切 `hidden`、不卸载；若视图状态也不回收，旧会话的

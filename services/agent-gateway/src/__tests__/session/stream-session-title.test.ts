@@ -1,5 +1,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { ModelRouteConfig } from '../../provider/model-router.js';
 
 const mocks = vi.hoisted(() => ({
@@ -224,14 +226,7 @@ describe('persistStreamUserMessage', () => {
     });
   });
 
-  // Regression: persist-time thinking-language hint (websearch low-cache-hit
-  // fix, second root cause). The legacy `applyThinkingLanguageHintToConversation`
-  // mutated whichever user message currently happened to be the latest by
-  // appending `[hint]` at end-of-content, which moved the hint between
-  // earlier and later user turns across rounds and broke prompt-cache prefix
-  // byte stability. Persisting the hint as a `synthetic: true` *trailing*
-  // text part freezes it onto the user message that triggered it.
-  it('appends a synthetic:true trailing text part for thinkingLanguageHint', () => {
+  it('never appends a trailing language-hint part (feature removed)', () => {
     mocks.getSessionMessageByRequestId.mockReturnValue(null);
 
     persistStreamUserMessage({
@@ -241,9 +236,8 @@ describe('persistStreamUserMessage', () => {
       userId: 'user-1',
       syntheticContext: {
         injectedPrompt: null,
-        capabilityContext: null,
+        capabilityContext: 'CAPS',
         companionPrompt: null,
-        thinkingLanguageHint: '请用中文进行思考。你必须全程使用中文思考，绝对不要切换到英文。',
       },
     });
 
@@ -251,68 +245,12 @@ describe('persistStreamUserMessage', () => {
       content: Array<{ type: string; text?: string; synthetic?: boolean }>;
     };
     expect(call.content).toHaveLength(2);
-    expect(call.content[0]).toEqual({ type: 'text', text: '搜索一下 React 19' });
-    expect(call.content[1]).toEqual({
-      type: 'text',
-      text: '\n[请用中文进行思考。你必须全程使用中文思考，绝对不要切换到英文。]',
-      synthetic: true,
-    });
-  });
-
-  it('emits both leading and trailing synthetic parts when both are present', () => {
-    mocks.getSessionMessageByRequestId.mockReturnValue(null);
-
-    persistStreamUserMessage({
-      clientRequestId: 'request-6',
-      message: '查一下天气',
-      sessionId: 'session-1',
-      userId: 'user-1',
-      syntheticContext: {
-        injectedPrompt: null,
-        capabilityContext: 'CAPS',
-        companionPrompt: null,
-        thinkingLanguageHint: '请用中文进行思考。',
-      },
-    });
-
-    const call = mocks.appendSessionMessage.mock.calls[0]?.[0] as {
-      content: Array<{ type: string; text?: string; synthetic?: boolean }>;
-    };
-    expect(call.content).toHaveLength(3);
     expect(call.content[0]).toEqual({
       type: 'text',
       text: '<system-reminder>\nCAPS\n</system-reminder>',
       synthetic: true,
     });
-    expect(call.content[1]).toEqual({ type: 'text', text: '查一下天气' });
-    expect(call.content[2]).toEqual({
-      type: 'text',
-      text: '\n[请用中文进行思考。]',
-      synthetic: true,
-    });
-  });
-
-  it('omits the trailing thinking part when thinkingLanguageHint is empty', () => {
-    mocks.getSessionMessageByRequestId.mockReturnValue(null);
-
-    persistStreamUserMessage({
-      clientRequestId: 'request-7',
-      message: 'hello',
-      sessionId: 'session-1',
-      userId: 'user-1',
-      syntheticContext: {
-        injectedPrompt: null,
-        capabilityContext: null,
-        companionPrompt: null,
-        thinkingLanguageHint: null,
-      },
-    });
-
-    const call = mocks.appendSessionMessage.mock.calls[0]?.[0] as {
-      content: Array<{ type: string; text?: string; synthetic?: boolean }>;
-    };
-    expect(call.content).toHaveLength(1);
-    expect(call.content[0]).toEqual({ type: 'text', text: 'hello' });
+    expect(call.content[1]).toEqual({ type: 'text', text: '搜索一下 React 19' });
   });
 
   // 回归：`fileId` 全仓库无生产者也无解析器，旧实现把它当作「已有来源」而短路，
@@ -416,6 +354,35 @@ describe('persistStreamUserMessage', () => {
     });
 
     expect(mocks.generateSessionTitleLlm).not.toHaveBeenCalled();
+  });
+
+  it('长输入在落库前自动转成工作区文件索引（part 挂 metadata，正文保持原文）', () => {
+    mocks.getSessionMessageByRequestId.mockReturnValue(null);
+    const workspaceRoot = mkdtempSync(join(tmpdir(), 'openawork-persist-long-input-'));
+    try {
+      mocks.sqliteGet.mockReturnValue({
+        metadata_json: JSON.stringify({ workingDirectory: workspaceRoot }),
+      });
+      const longText = '很长的输入，'.repeat(2000);
+
+      persistStreamUserMessage({
+        clientRequestId: 'request-long-input',
+        message: longText,
+        sessionId: 'session-long-input',
+        userId: 'user-1',
+      });
+
+      const call = mocks.appendSessionMessage.mock.calls[0]?.[0] as
+        { content: Array<Record<string, unknown>> } | undefined;
+      const part = call?.content.find((candidate) => candidate['type'] === 'text');
+      expect(part?.['text']).toBe(longText);
+      expect(part?.['metadata']).toEqual({
+        userInputFile: expect.objectContaining({ chars: longText.length }),
+      });
+    } finally {
+      mocks.sqliteGet.mockReturnValue({ metadata_json: '{}' });
+      rmSync(workspaceRoot, { recursive: true, force: true });
+    }
   });
 
   it('普通会话收到网关内部键时跳过生成', () => {

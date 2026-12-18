@@ -133,4 +133,22 @@ describe('手机端会话侧栏抽屉的层级', () => {
       restore();
     }
   });
+
+  it('抽屉 portal 到 document.body，不留在 .fusion-sidebar 容器里', () => {
+    const restore = installMatchMedia(390);
+    prepareFusionSidebarMocks(false);
+
+    try {
+      const dialog = openMobileDrawer();
+
+      // 紧凑视口下 .fusion-sidebar 是 width:0 + overflow:hidden，并且挂着
+      // `layout-titlebar-slide-down` 的 transform 动画 —— `position: fixed` 抽屉若还在
+      // 它内部，会被当成相对这个 0 宽容器定位并整块裁掉（表现为「点展开会话列表没反应」）。
+      // 必须 portal 到 body，和 classic 的 AppSidebar 抽屉同层级。
+      expect(dialog.closest('.fusion-sidebar')).toBeNull();
+      expect(dialog.parentElement).toBe(document.body);
+    } finally {
+      restore();
+    }
+  });
 });

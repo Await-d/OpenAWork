@@ -1,0 +1,153 @@
+import type { SessionReviewCommentView } from '@openAwork/web-client';
+import { describe, expect, it } from 'vitest';
+import {
+  buildReviewCommentCounts,
+  computeReviewCommentAnchorHash,
+  reanchorReviewComments,
+  selectCommentsForTarget,
+} from './review-comment-anchor.js';
+
+function makeComment(overrides: Partial<SessionReviewCommentView> = {}): SessionReviewCommentView {
+  return {
+    anchorHash: 'a'.repeat(16),
+    anchorStatus: 'ok',
+    anchorText: 'const a = 1;',
+    authorUserId: 'u-1',
+    body: '这里应该判空。',
+    createdAt: '2026-12-14 10:00:00',
+    filePath: 'src/a.ts',
+    id: 'c-1',
+    lineEnd: 3,
+    lineStart: 3,
+    requestId: 'req-1',
+    resolvedAt: null,
+    resolvedBy: null,
+    sentAt: null,
+    sessionId: 's-1',
+    side: 'new',
+    status: 'open',
+    updatedAt: '2026-12-14 10:00:00',
+    userId: 'u-1',
+    ...overrides,
+  };
+}
+
+describe('computeReviewCommentAnchorHash', () => {
+  it('同样的 side / 文本得到同一个指纹', () => {
+    const first = computeReviewCommentAnchorHash({
+      side: 'new',
+      text: 'const a = 1;',
+    });
+    const second = computeReviewCommentAnchorHash({
+      side: 'new',
+      text: 'const a = 1;',
+    });
+    expect(first).toBe(second);
+    expect(first).toMatch(/^[0-9a-f]{16}$/);
+  });
+
+  it('side 或文本变化都会改变指纹，行号变化不改变', () => {
+    const base = computeReviewCommentAnchorHash({
+      side: 'new',
+      text: 'const a = 1;',
+    });
+    expect(computeReviewCommentAnchorHash({ side: 'old', text: 'const a = 1;' })).not.toBe(base);
+    expect(computeReviewCommentAnchorHash({ side: 'new', text: 'const a = 2;' })).not.toBe(base);
+  });
+});
+
+describe('reanchorReviewComments', () => {
+  const BEFORE = 'const a = 0;\nconst b = 1;\nconst c = 2;';
+  const AFTER = 'const a = 0;\nconst b = 1;\nconst c = 2;';
+
+  it('原行仍匹配时保持不变', () => {
+    const comment = makeComment({ anchorText: 'const b = 1;', lineStart: 2, lineEnd: 2 });
+    const result = reanchorReviewComments({
+      afterText: AFTER,
+      beforeText: BEFORE,
+      comments: [comment],
+      filePath: 'src/a.ts',
+    });
+    expect(result[0]).toBe(comment);
+  });
+
+  it('行内容下移时按内容重新锚定', () => {
+    const after = `// 新增注释\n// 再新增一行\n${AFTER}`;
+    const comment = makeComment({ anchorText: 'const b = 1;', lineStart: 2, lineEnd: 2 });
+    const result = reanchorReviewComments({
+      afterText: after,
+      beforeText: BEFORE,
+      comments: [comment],
+      filePath: 'src/a.ts',
+    });
+    expect(result[0]?.anchorStatus).toBe('ok');
+    expect(result[0]?.lineStart).toBe(4);
+    expect(result[0]?.lineEnd).toBe(4);
+  });
+
+  it('内容已不存在时标记 stale', () => {
+    const after = 'const a = 0;\nconst changed = 1;\nconst c = 2;';
+    const comment = makeComment({ anchorText: 'const b = 1;', lineStart: 2, lineEnd: 2 });
+    const result = reanchorReviewComments({
+      afterText: after,
+      beforeText: BEFORE,
+      comments: [comment],
+      filePath: 'src/a.ts',
+    });
+    expect(result[0]?.anchorStatus).toBe('stale');
+  });
+
+  it('其他文件的评论原样返回', () => {
+    const comment = makeComment({ filePath: 'src/b.ts' });
+    const result = reanchorReviewComments({
+      afterText: AFTER,
+      beforeText: BEFORE,
+      comments: [comment],
+      filePath: 'src/a.ts',
+    });
+    expect(result[0]).toBe(comment);
+  });
+});
+
+describe('buildReviewCommentCounts', () => {
+  it('只统计当前文件、锚点有效的评论，按 side:line 聚合', () => {
+    const counts = buildReviewCommentCounts(
+      [
+        makeComment({ id: 'c-1', lineStart: 3 }),
+        makeComment({ id: 'c-2', lineStart: 3 }),
+        makeComment({ id: 'c-3', lineStart: 5, side: 'old' }),
+        makeComment({ id: 'c-4', filePath: 'src/b.ts', lineStart: 3 }),
+        makeComment({ id: 'c-5', anchorStatus: 'stale', lineStart: 7 }),
+      ],
+      'src/a.ts',
+    );
+
+    expect(counts).toEqual({
+      'new:3': 2,
+      'old:5': 1,
+    });
+  });
+
+  it('文件为空时返回空计数', () => {
+    expect(buildReviewCommentCounts([makeComment()], null)).toEqual({});
+  });
+});
+
+describe('selectCommentsForTarget', () => {
+  it('按文件 / side / 行区间筛选，并按创建时间正序', () => {
+    const target = { lineNumber: 4, side: 'new' as const, text: 'const b = 2;' };
+    const selected = selectCommentsForTarget(
+      [
+        makeComment({ createdAt: '2026-12-14 10:02:00', id: 'c-2', lineEnd: 5, lineStart: 2 }),
+        makeComment({ createdAt: '2026-12-14 10:01:00', id: 'c-1', lineStart: 4, lineEnd: 4 }),
+        makeComment({ id: 'c-3', side: 'old', lineStart: 4, lineEnd: 4 }),
+        makeComment({ id: 'c-4', lineStart: 8, lineEnd: 8 }),
+        makeComment({ filePath: 'src/b.ts', id: 'c-5', lineStart: 4, lineEnd: 4 }),
+      ],
+      'src/a.ts',
+      target,
+    );
+
+    expect(selected.map((comment) => comment.id)).toEqual(['c-1', 'c-2']);
+  });
+});

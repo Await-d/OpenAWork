@@ -40,6 +40,7 @@ vi.mock('../../session/session-compaction.js', () => ({
 }));
 vi.mock('../../message/message-v2-adapter.js', () => ({
   listSessionMessagesV2: mocks.listSessionMessagesV2,
+  listActiveSessionMessagesV2: mocks.listSessionMessagesV2,
 }));
 vi.mock('../../session/session-run-events.js', () => ({
   publishSessionRunEvent: mocks.publishSessionRunEvent,

@@ -250,6 +250,7 @@ export function useFileEditor(
   const [openFiles, setOpenFiles] = useState<OpenFile[]>([]);
   const [loading, setLoading] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [saveConflictPath, setSaveConflictPath] = useState<string | null>(null);
   // Pending scroll target. Set when a caller passes a line to openFile;
   // consumed by the editor pane once the file is active + Monaco mounted.
   const [revealTarget, setRevealTarget] = useState<RevealTarget | null>(null);
@@ -541,7 +542,7 @@ export function useFileEditor(
   );
 
   const saveFile = useCallback(
-    async (path: string) => {
+    async (path: string, saveOptions?: { force?: boolean }) => {
       const file = openFiles.find((f) => f.path === path);
       if (!file) return;
       // 超限文件只加载了前缀，写回会把源文件永久截短——必须在发起请求前拦死。
@@ -552,6 +553,9 @@ export function useFileEditor(
         return;
       }
       setSaveError(null);
+      if (!saveOptions?.force) {
+        setSaveConflictPath(null);
+      }
       // `??` 与 `...(cond ? … : {})` 都是值块：留在 try 内会让编译器报
       // "Support value blocks … within a try/catch statement"，故先在 try 外构造好。
       const authToken = token ?? '';
@@ -568,15 +572,31 @@ export function useFileEditor(
         ...(boundaryRoot ? { workspaceRoot: boundaryRoot } : {}),
       };
       try {
-        await workspaceClient.writeFile(authToken, path, file.content, writeIdentity);
+        await workspaceClient.writeFile(authToken, path, file.content, {
+          ...writeIdentity,
+          ...(saveOptions?.force ? { force: true } : {}),
+        });
+        setSaveConflictPath(null);
         setOpenFiles((prev) =>
           prev.map((f) => (f.path === path ? { ...f, originalContent: f.content } : f)),
         );
       } catch (err) {
+        setSaveConflictPath(
+          typeof err === 'object' && err !== null && (err as { status?: unknown }).status === 409
+            ? path
+            : null,
+        );
         setSaveError(err instanceof Error ? err.message : '保存失败');
       }
     },
     [boundaryRoot, openFiles, readIdentity, token, workspaceClient],
+  );
+
+  const forceSaveFile = useCallback(
+    async (path: string) => {
+      await saveFile(path, { force: true });
+    },
+    [saveFile],
   );
 
   const activeFile = openFiles.find((f) => f.path === activeFilePath) ?? null;
@@ -601,10 +621,12 @@ export function useFileEditor(
     activeFilePath,
     loading,
     saveError,
+    saveConflictPath,
     openFile,
     closeFile,
     updateContent,
     saveFile,
+    forceSaveFile,
     reorderFiles,
     setActiveFilePath,
     isDirty,

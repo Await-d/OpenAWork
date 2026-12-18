@@ -57,7 +57,7 @@ describe('collectWorkspaceFileIndex', () => {
     expect(result.visited).toBe(5);
   });
 
-  it('跳过 node_modules 等依赖库目录，但不再跳过构建产物目录', async () => {
+  it('跳过 node_modules 等依赖库目录，但不跳过构建产物目录', async () => {
     const root = createFixtureRoot('ignored-dirs');
     writeFixtureFile(root, 'src/app.ts');
     writeFixtureFile(root, join('node_modules', 'pkg', 'index.js'));
@@ -67,27 +67,43 @@ describe('collectWorkspaceFileIndex', () => {
     const result = await collectWorkspaceFileIndex({ rootPath: root });
 
     expect(result.files).toContain('src/app.ts');
-    // 构建产物不再由索引硬编码剪枝：是否可见交给该仓库的 .gitignore 决定。
+    // 构建产物本来就不在索引剪枝集合里（那是有 .gitignore 的项目自己决定的）。
     expect(result.files).toContain('dist/bundle.js');
     expect(result.files).toContain('build/out.js');
     expect(result.files.some((file) => file.includes('node_modules'))).toBe(false);
   });
 
-  it('loadRules 后跳过 .gitignore 命中的文件与目录', async () => {
+  it('.gitignore 不参与索引可见性：命中 .gitignore 的文件与目录仍会返回', async () => {
     const root = createFixtureRoot('ignore-rules');
     writeFixtureFile(root, 'kept.ts');
-    writeFixtureFile(root, 'ignored-by-rules.txt');
+    writeFixtureFile(root, 'ignored-by-git.txt');
     writeFixtureFile(root, join('ignored-dir', 'inner.txt'));
-    writeFixtureFile(root, '.gitignore', 'ignored-by-rules.txt\nignored-dir/\n');
+    writeFixtureFile(root, '.gitignore', 'ignored-by-git.txt\nignored-dir/\n');
 
     await defaultIgnoreManager.loadRules(root);
     const result = await collectWorkspaceFileIndex({ rootPath: root });
 
     expect(result.files).toContain('kept.ts');
-    expect(result.files).not.toContain('ignored-by-rules.txt');
-    expect(result.files.some((file) => file.startsWith('ignored-dir'))).toBe(false);
+    // .gitignore 只表达「不进版本库」，不决定工作台里的可见性：@ 列表里必须能
+    // 看到它（由用户按需引用），否则 temp/、dist/ 这类目录会凭空消失。
+    expect(result.files).toContain('ignored-by-git.txt');
+    expect(result.files).toContain('ignored-dir/inner.txt');
   });
 
+  it('.agentignore 与内置敏感模式仍然剪枝（访问控制不受影响）', async () => {
+    const root = createFixtureRoot('agentignore-rules');
+    writeFixtureFile(root, 'kept.ts');
+    writeFixtureFile(root, join('secret-dir', 'token.txt'));
+    writeFixtureFile(root, '.env');
+    writeFixtureFile(root, '.agentignore', 'secret-dir/\n');
+
+    __resetWorkspaceFileIndexCacheForTest();
+    const index = await getWorkspaceFileIndex({ rootPath: root, now: 1_000 });
+
+    expect(relativePaths(index)).toContain('kept.ts');
+    expect(relativePaths(index)).not.toContain('.env');
+    expect(relativePaths(index).some((file) => file.startsWith('secret-dir'))).toBe(false);
+  });
   testOnNonWindows('跳过符号链接，文件链接与目录链接都不返回', async () => {
     const root = createFixtureRoot('symlinks');
     writeFixtureFile(root, 'real.txt');
@@ -412,43 +428,43 @@ describe('getWorkspaceFileIndex 缓存', () => {
     expect(relativePaths(rebuilt)).toEqual(['first.txt', 'second.txt']);
   });
 
-  it('多根目录交替服务时忽略规则互不污染（跨根隔离回归）', async () => {
+  it('多根目录交替服务时安全策略互不污染（跨根隔离回归）', async () => {
     const rootA = createFixtureRoot('cross-root-a');
     const rootB = createFixtureRoot('cross-root-b');
     for (const root of [rootA, rootB]) {
       writeFixtureFile(root, 'kept.txt');
       writeFixtureFile(root, 'anchored-only-in-a.txt');
-      writeFixtureFile(root, join('ignored-dir-a', 'inner.txt'));
+      writeFixtureFile(root, join('secret-dir-a', 'inner.txt'));
     }
-    writeFixtureFile(rootA, '.gitignore', '/anchored-only-in-a.txt\nignored-dir-a/\n');
-    writeFixtureFile(rootB, '.gitignore', 'nothing-at-all\n');
+    writeFixtureFile(rootA, '.agentignore', '/anchored-only-in-a.txt\nsecret-dir-a/\n');
+    writeFixtureFile(rootB, '.agentignore', 'nothing-at-all\n');
 
     await defaultIgnoreManager.loadRules(rootA);
     const firstA = await getWorkspaceFileIndex({ rootPath: rootA, now: 1_000 });
     expect(relativePaths(firstA)).toContain('kept.txt');
     expect(relativePaths(firstA)).not.toContain('anchored-only-in-a.txt');
-    expect(relativePaths(firstA).some((path) => path.startsWith('ignored-dir-a'))).toBe(false);
+    expect(relativePaths(firstA).some((path) => path.startsWith('secret-dir-a'))).toBe(false);
 
     await defaultIgnoreManager.loadRules(rootB);
     const indexB = await getWorkspaceFileIndex({ rootPath: rootB, now: 1_000 });
     expect(relativePaths(indexB)).toContain('anchored-only-in-a.txt');
-    expect(relativePaths(indexB)).toContain('ignored-dir-a/inner.txt');
+    expect(relativePaths(indexB)).toContain('secret-dir-a/inner.txt');
 
     invalidateWorkspaceFileIndex(rootA);
     const rebuiltA = await getWorkspaceFileIndex({ rootPath: rootA, now: 2_000 });
     expect(relativePaths(rebuiltA)).toContain('kept.txt');
     expect(relativePaths(rebuiltA)).not.toContain('anchored-only-in-a.txt');
-    expect(relativePaths(rebuiltA).some((path) => path.startsWith('ignored-dir-a'))).toBe(false);
+    expect(relativePaths(rebuiltA).some((path) => path.startsWith('secret-dir-a'))).toBe(false);
 
     invalidateWorkspaceFileIndex(rootB);
     const rebuiltB = await getWorkspaceFileIndex({ rootPath: rootB, now: 2_000 });
     expect(relativePaths(rebuiltB)).toContain('anchored-only-in-a.txt');
-    expect(relativePaths(rebuiltB)).toContain('ignored-dir-a/inner.txt');
+    expect(relativePaths(rebuiltB)).toContain('secret-dir-a/inner.txt');
 
     invalidateWorkspaceFileIndex(rootA);
     const rebuiltA2 = await getWorkspaceFileIndex({ rootPath: rootA, now: 3_000 });
     expect(relativePaths(rebuiltA2)).not.toContain('anchored-only-in-a.txt');
-    expect(relativePaths(rebuiltA2).some((path) => path.startsWith('ignored-dir-a'))).toBe(false);
+    expect(relativePaths(rebuiltA2).some((path) => path.startsWith('secret-dir-a'))).toBe(false);
   });
 });
 

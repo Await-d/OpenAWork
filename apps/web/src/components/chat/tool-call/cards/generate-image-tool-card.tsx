@@ -1,5 +1,7 @@
 import { resolveToolVisualStatus, type ToolCallCardProps } from '@openAwork/shared-ui';
 import { useMemo, useState } from 'react';
+import { useToolExpandDefault } from '../../../../stores/settings/use-tool-expand-default.js';
+import { useToolCallExpandState } from '../shared/use-tool-call-expand-state.js';
 import { ImageLightbox, type ImageLightboxItem } from '../../image/image-lightbox.js';
 import { ToolIcon } from '../display/tool-icon.js';
 import {
@@ -87,6 +89,14 @@ export function GenerateImageToolCard({
     setLightboxOpen(true);
   };
 
+  // 一级折叠必须跟偏好走：这层曾经根本不存在，`visualState !== 'running'` 直接把
+  // 图集铺出来，于是「简洁」/「折叠」档对这张卡完全无效。
+  const shouldExpandByDefault = useToolExpandDefault()('generate_image');
+  const [open, toggleOpen] = useToolCallExpandState({
+    shouldAutoExpand: false,
+    shouldExpandByDefault,
+  });
+
   return (
     <div
       className="tool-call-block"
@@ -94,7 +104,13 @@ export function GenerateImageToolCard({
       style={{ overflow: 'hidden', paddingLeft: 0 }}
     >
       {/* Header */}
-      <div className="tool-call-block-header" style={{ cursor: 'default', minHeight: 32 }}>
+      <button
+        type="button"
+        className="tool-call-block-header"
+        onClick={toggleOpen}
+        aria-expanded={open}
+        style={{ minHeight: 32 }}
+      >
         <ToolIcon toolName="generate_image" status={visualState} size={14} />
         <span
           className="tool-call-block-title"
@@ -134,7 +150,8 @@ export function GenerateImageToolCard({
         {visualState !== 'running' && durationMs != null && durationMs > 0 && (
           <span className="tool-call-block-elapsed">{formatElapsed(durationMs)}</span>
         )}
-      </div>
+        <span className="tool-call-block-chevron">{open ? '▾' : '▸'}</span>
+      </button>
 
       {/* Running placeholder — occupies space and signals image is being generated */}
       {visualState === 'running' && (
@@ -146,7 +163,7 @@ export function GenerateImageToolCard({
       )}
 
       {/* Body */}
-      {visualState !== 'running' && (
+      {open && visualState !== 'running' && (
         <div
           style={{
             padding: '6px 12px 10px',

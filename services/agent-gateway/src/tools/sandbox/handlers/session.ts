@@ -28,6 +28,8 @@ import {
   sessionSearchToolDefinition,
 } from '../../../session/session-manager-tools.js';
 import { readToolInvokeAllowlist } from '../../../session/tool-invoke-allowlist.js';
+import { writeSessionCheckpoint } from '../../../session/session-checkpoint-store.js';
+import { sessionCheckpointInputSchema } from '../../session-checkpoint-tools.js';
 import { modelSearchToolDefinition, runModelSearchTool } from '../../model-search-tools.js';
 import {
   runSessionMoveTool,
@@ -509,6 +511,63 @@ export async function handleReadToolOutputTool(
       ...response,
       note,
     },
+    isError: false,
+    durationMs: 0,
+  };
+}
+
+/**
+ * `session_checkpoint`：只写当前会话 metadata 的进度快照。
+ *
+ * 权限层已按低风险 `allow` 放行；这里仍强制用**当前会话**（不接受模型传 session
+ * id），避免子代理 / 委派场景把检查点写到别的会话。
+ */
+export async function handleSessionCheckpointTool(
+  ctx: SandboxHandlerContext,
+): Promise<ToolCallResult | null> {
+  const { request, sessionId, rawInput } = ctx;
+  const userId = getSessionOwnerUserId(sessionId);
+  if (!userId) {
+    return {
+      toolCallId: request.toolCallId,
+      toolName: request.toolName,
+      output: `Session owner not found for session ${sessionId}`,
+      isError: true,
+      durationMs: 0,
+    };
+  }
+
+  const parsed = sessionCheckpointInputSchema.safeParse(rawInput ?? {});
+  if (!parsed.success) {
+    return {
+      toolCallId: request.toolCallId,
+      toolName: request.toolName,
+      output: formatToolInputValidationOutput(request.toolName, parsed.error.issues),
+      isError: true,
+      durationMs: 0,
+    };
+  }
+
+  const checkpoint = writeSessionCheckpoint({
+    checkpoint: parsed.data,
+    sessionId,
+    updatedBy: 'agent',
+    userId,
+  });
+  if (!checkpoint) {
+    return {
+      toolCallId: request.toolCallId,
+      toolName: request.toolName,
+      output: '目标会话不存在或不属于当前账号。',
+      isError: true,
+      durationMs: 0,
+    };
+  }
+
+  return {
+    toolCallId: request.toolCallId,
+    toolName: request.toolName,
+    output: JSON.stringify({ checkpoint, ok: true }),
     isError: false,
     durationMs: 0,
   };

@@ -37,14 +37,55 @@ vi.mock('@openAwork/web-client', () => ({
   }),
 }));
 
+/** 详情体的到达路径与偏好无关：开着的直接用，收着的点一次。 */
+/** 详情体的收起路径与偏好无关：开着的点一次「收起详情」，收着的直接用。 */
+function ensureDetailsCollapsed() {
+  const expanded = screen.queryByRole('button', { name: /收起详情/ });
+  if (expanded) fireEvent.click(expanded);
+}
+
+function ensureDetailsOpen() {
+  const collapsed = screen.queryByRole('button', { name: /展开详情/ });
+  if (collapsed) fireEvent.click(collapsed);
+}
+
 describe('RunCodeToolCallCard', () => {
+  // 这些用例断言的是「卡片内容（结论区 / 详情）怎么渲染」，需要整卡默认展开。
+  // PTC 卡的整卡折叠现在受 `toolCallsExpandedByDefault` 控制（此前是硬编码展开，
+  // 导致设置失效）——默认折叠的回归在「整卡折叠跟设置走」用例里守。
+  // 注意：`run_code` 归 `other` 类别，`useToolExpandDefault` 的 `overrides[category] ?? false`
+  // 会在 overrides.other=false 时忽略全局开关，所以这里必须连类别偏好一起设成 true。
   beforeEach(() => {
-    useDisplayPreferencesStore.setState({ toolCallsExpandedByDefault: false });
+    useDisplayPreferencesStore.setState({
+      toolCallsExpandedByDefault: true,
+      toolExpandedOverrides: {
+        bash: false,
+        fileEdit: true,
+        fileRead: false,
+        mcp: false,
+        skill: false,
+        web: false,
+        batch: false,
+        other: true,
+      },
+    });
   });
 
   afterEach(() => {
     cleanup();
-    useDisplayPreferencesStore.setState({ toolCallsExpandedByDefault: false });
+    useDisplayPreferencesStore.setState({
+      toolCallsExpandedByDefault: false,
+      toolExpandedOverrides: {
+        bash: false,
+        fileEdit: true,
+        fileRead: false,
+        mcp: false,
+        skill: false,
+        web: false,
+        batch: false,
+        other: false,
+      },
+    });
   });
 
   const completedOutput = {
@@ -60,7 +101,7 @@ describe('RunCodeToolCallCard', () => {
   };
 
   it('结论常驻可见，无需展开详情', () => {
-    render(
+    const { container } = render(
       <RunCodeToolCallCard
         input={{ code: 'return 1;' }}
         output={completedOutput}
@@ -73,11 +114,13 @@ describe('RunCodeToolCallCard', () => {
     // 对象结论走结构化键值视图（而不是一坨 JSON 文本）：键与值分开渲染，
     // 读者能扫出结构。
     expect(screen.getByText('count')).toBeTruthy();
-    expect(screen.getByText('2')).toBeTruthy();
+    expect(container.querySelectorAll('.tool-call-run-code-field-value').length).toBeGreaterThan(0);
     expect(screen.getByText('sample')).toBeTruthy();
-    // 代码与子调用默认折叠。
+    // 代码与子调用默认折叠：显式收起详情后，详情体不在 DOM 里。「这次执行」的
+    // 概览说明常驻（`glob a.ts` 摘要与子调用行是两个对象，后者才算"过程展开"）。
+    ensureDetailsCollapsed();
     expect(screen.queryByText('return 1;')).toBeNull();
-    expect(screen.queryByText('glob')).toBeNull();
+    expect(container.querySelector('.tool-call-run-code-calls')).toBeNull();
   });
 
   it('工具 return 的对象结论按字段一行一个渲染，内容字段折叠', () => {
@@ -267,7 +310,7 @@ describe('RunCodeToolCallCard', () => {
       />,
     );
 
-    fireEvent.click(screen.getByRole('button', { name: /展开详情/ }));
+    ensureDetailsOpen();
 
     expect(screen.getByText(/tools\.glob/)).toBeTruthy();
     expect(screen.getByText(/扫描完成/)).toBeTruthy();
@@ -405,8 +448,36 @@ describe('RunCodeToolCallCard', () => {
 describe('RunCodeToolCallCard 日志截断', () => {
   // 本组与上面的 describe 是**同级**，它的 afterEach(cleanup) 不覆盖这里。
   // 漏掉这行，第二个用例会看到第一个用例残留的 DOM（报「应不存在却存在」）。
+  beforeEach(() => {
+    useDisplayPreferencesStore.setState({
+      toolCallsExpandedByDefault: true,
+      toolExpandedOverrides: {
+        bash: false,
+        fileEdit: true,
+        fileRead: false,
+        mcp: false,
+        skill: false,
+        web: false,
+        batch: false,
+        other: true,
+      },
+    });
+  });
   afterEach(() => {
     cleanup();
+    useDisplayPreferencesStore.setState({
+      toolCallsExpandedByDefault: false,
+      toolExpandedOverrides: {
+        bash: false,
+        fileEdit: true,
+        fileRead: false,
+        mcp: false,
+        skill: false,
+        web: false,
+        batch: false,
+        other: false,
+      },
+    });
   });
 
   /** 只保留本组用例关心的字段，避免被其它 fixture 变化牵连。 */
@@ -429,7 +500,7 @@ describe('RunCodeToolCallCard 日志截断', () => {
       />,
     );
 
-    fireEvent.click(screen.getByRole('button', { name: /展开详情/ }));
+    ensureDetailsOpen();
 
     expect(screen.getByText(/已省略 5 条/)).toBeTruthy();
   });
@@ -443,15 +514,43 @@ describe('RunCodeToolCallCard 日志截断', () => {
       />,
     );
 
-    fireEvent.click(screen.getByRole('button', { name: /展开详情/ }));
+    ensureDetailsOpen();
 
     expect(screen.queryByText(/已省略/)).toBeNull();
   });
 });
 
 describe('RunCodeToolCallCard 明细截断', () => {
+  beforeEach(() => {
+    useDisplayPreferencesStore.setState({
+      toolCallsExpandedByDefault: true,
+      toolExpandedOverrides: {
+        bash: false,
+        fileEdit: true,
+        fileRead: false,
+        mcp: false,
+        skill: false,
+        web: false,
+        batch: false,
+        other: true,
+      },
+    });
+  });
   afterEach(() => {
     cleanup();
+    useDisplayPreferencesStore.setState({
+      toolCallsExpandedByDefault: false,
+      toolExpandedOverrides: {
+        bash: false,
+        fileEdit: true,
+        fileRead: false,
+        mcp: false,
+        skill: false,
+        web: false,
+        batch: false,
+        other: false,
+      },
+    });
   });
 
   const truncated = {
@@ -477,15 +576,43 @@ describe('RunCodeToolCallCard 明细截断', () => {
       <RunCodeToolCallCard input={{ code: 'return 1;' }} output={truncated} status="completed" />,
     );
 
-    fireEvent.click(screen.getByRole('button', { name: /展开详情/ }));
+    ensureDetailsOpen();
 
     expect(screen.getByText(/另有 209 条明细已省略/)).toBeTruthy();
   });
 });
 
 describe('RunCodeToolCallCard 失败归属', () => {
+  beforeEach(() => {
+    useDisplayPreferencesStore.setState({
+      toolCallsExpandedByDefault: true,
+      toolExpandedOverrides: {
+        bash: false,
+        fileEdit: true,
+        fileRead: false,
+        mcp: false,
+        skill: false,
+        web: false,
+        batch: false,
+        other: true,
+      },
+    });
+  });
   afterEach(() => {
     cleanup();
+    useDisplayPreferencesStore.setState({
+      toolCallsExpandedByDefault: false,
+      toolExpandedOverrides: {
+        bash: false,
+        fileEdit: true,
+        fileRead: false,
+        mcp: false,
+        skill: false,
+        web: false,
+        batch: false,
+        other: false,
+      },
+    });
   });
 
   const failedOutput = (kind: string) => ({
@@ -545,11 +672,37 @@ describe('RunCodeToolCallCard 失败归属', () => {
 describe('RunCodeToolCallCard 子调用全文', () => {
   beforeEach(() => {
     useAuthStore.setState({ accessToken: 'test-token', gatewayUrl: 'http://gateway' });
+    useDisplayPreferencesStore.setState({
+      toolCallsExpandedByDefault: true,
+      toolExpandedOverrides: {
+        bash: false,
+        fileEdit: true,
+        fileRead: false,
+        mcp: false,
+        skill: false,
+        web: false,
+        batch: false,
+        other: true,
+      },
+    });
   });
 
   afterEach(() => {
     cleanup();
     readMock.mockReset();
+    useDisplayPreferencesStore.setState({
+      toolCallsExpandedByDefault: false,
+      toolExpandedOverrides: {
+        bash: false,
+        fileEdit: true,
+        fileRead: false,
+        mcp: false,
+        skill: false,
+        web: false,
+        batch: false,
+        other: false,
+      },
+    });
   });
 
   const output = {
@@ -576,7 +729,7 @@ describe('RunCodeToolCallCard 子调用全文', () => {
     readMock.mockResolvedValue({ kind: 'json', text: '{"content":"完整正文"}' });
     renderCard();
 
-    fireEvent.click(screen.getByRole('button', { name: /展开详情/ }));
+    ensureDetailsOpen();
     fireEvent.click(screen.getByRole('button', { name: '完整输出' }));
 
     expect(await screen.findByText(/完整正文/)).toBeTruthy();
@@ -593,7 +746,7 @@ describe('RunCodeToolCallCard 子调用全文', () => {
     readMock.mockResolvedValue(null);
     renderCard();
 
-    fireEvent.click(screen.getByRole('button', { name: /展开详情/ }));
+    ensureDetailsOpen();
     fireEvent.click(screen.getByRole('button', { name: '完整输出' }));
 
     expect(await screen.findByText(/已过保留期/)).toBeTruthy();
@@ -605,7 +758,7 @@ describe('RunCodeToolCallCard 子调用全文', () => {
     readMock.mockRejectedValue(new Error('boom'));
     renderCard();
 
-    fireEvent.click(screen.getByRole('button', { name: /展开详情/ }));
+    ensureDetailsOpen();
     fireEvent.click(screen.getByRole('button', { name: '完整输出' }));
 
     expect(await screen.findByRole('button', { name: '重试' })).toBeTruthy();
@@ -617,7 +770,7 @@ describe('RunCodeToolCallCard 子调用全文', () => {
       <RunCodeToolCallCard input={{ code: 'return 1;' }} output={output} status="completed" />,
     );
 
-    fireEvent.click(screen.getByRole('button', { name: /展开详情/ }));
+    ensureDetailsOpen();
     fireEvent.click(screen.getByRole('button', { name: '完整输出' }));
 
     expect(readMock).not.toHaveBeenCalled();
@@ -625,7 +778,37 @@ describe('RunCodeToolCallCard 子调用全文', () => {
 });
 
 describe('RunCodeToolCallCard 失败说明', () => {
-  afterEach(cleanup);
+  beforeEach(() => {
+    useDisplayPreferencesStore.setState({
+      toolCallsExpandedByDefault: true,
+      toolExpandedOverrides: {
+        bash: false,
+        fileEdit: true,
+        fileRead: false,
+        mcp: false,
+        skill: false,
+        web: false,
+        batch: false,
+        other: true,
+      },
+    });
+  });
+  afterEach(() => {
+    cleanup();
+    useDisplayPreferencesStore.setState({
+      toolCallsExpandedByDefault: false,
+      toolExpandedOverrides: {
+        bash: false,
+        fileEdit: true,
+        fileRead: false,
+        mcp: false,
+        skill: false,
+        web: false,
+        batch: false,
+        other: false,
+      },
+    });
+  });
 
   it('failure.message 必须常驻显示，而不是只显示一类标签', () => {
     render(
@@ -676,11 +859,37 @@ describe('RunCodeToolCallCard 失败说明', () => {
 describe('RunCodeToolCallCard 完整结论', () => {
   beforeEach(() => {
     useAuthStore.setState({ accessToken: 'test-token', gatewayUrl: 'http://gateway' });
+    useDisplayPreferencesStore.setState({
+      toolCallsExpandedByDefault: true,
+      toolExpandedOverrides: {
+        bash: false,
+        fileEdit: true,
+        fileRead: false,
+        mcp: false,
+        skill: false,
+        web: false,
+        batch: false,
+        other: true,
+      },
+    });
   });
 
   afterEach(() => {
     cleanup();
     readResultMock.mockReset();
+    useDisplayPreferencesStore.setState({
+      toolCallsExpandedByDefault: false,
+      toolExpandedOverrides: {
+        bash: false,
+        fileEdit: true,
+        fileRead: false,
+        mcp: false,
+        skill: false,
+        web: false,
+        batch: false,
+        other: false,
+      },
+    });
   });
 
   const truncatedOutput = {

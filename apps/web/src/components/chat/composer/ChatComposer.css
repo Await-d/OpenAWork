@@ -99,6 +99,19 @@
   margin-left: auto;
 }
 
+/* 当前执行配置组（代理胶囊 + 模型 / 思考等级）。
+   宽屏下与主操作成组排在右端；额外留 4px 右外边距，让模型设置按钮与
+   字符计数 / 主操作之间至少隔 8px（矮视口档隐藏字符计数后两者直接相邻）。
+   窄屏布局见 520 断点。 */
+.composer-toolbar-options {
+  display: flex;
+  align-items: center;
+  gap: var(--composer-ctl-gap, var(--spacing-1));
+  flex-shrink: 0;
+  min-width: 0;
+  margin-right: var(--spacing-1);
+}
+
 .composer-character-count {
   color: var(--fg-muted);
   font-size: 11px;
@@ -160,10 +173,25 @@
 /* ── 图片附件预览条 ─────────────────────────────────────────── */
 
 .composer-image-previews {
+  /* 缩略图高度上限：竖屏大图按宽度等比缩放后可以高达 500px+，在手机上会把
+     整个输入框顶出视口（发送 / 停止按钮点不到）。限高后浏览器按原比例缩小
+     宽度；点缩略图仍可打开原图查看器。窄屏 / 矮视口断点会继续收紧该变量。 */
+  --composer-image-preview-max-height: 120px;
   display: flex;
+  align-items: flex-start;
   gap: 6px;
   overflow-x: auto;
+  overflow-y: hidden;
   padding: 1px 1px 0;
+}
+
+.composer-image-previews img {
+  max-height: var(--composer-image-preview-max-height, 120px);
+}
+
+/* 多图走横向滚动，不把单张缩略图压扁。 */
+.composer-image-previews > * {
+  flex-shrink: 0;
 }
 
 /* ── 代理切换胶囊 ─────────────────────────────────────────────
@@ -340,6 +368,10 @@
     display: none !important;
   }
 
+  .composer-image-previews {
+    --composer-image-preview-max-height: 96px;
+  }
+
   /* 窄屏必须保留模型名 —— 只剩一个 provider 图标时，用户既看不出当前用的是
      哪个模型，也认不出这是个「切换模型」的入口（这是手机端「模型切换很不方便」
      的直接来源）。只藏下拉箭头：箭头是「可展开」的装饰，窄屏省下的 9px 归给文字。
@@ -376,6 +408,27 @@
     max-width: 72px;
     min-width: 0;
   }
+
+  /* 窄屏工具条：第一行只留左侧功能组，第二行把「执行配置」（代理 + 模型 /
+     思考等级）与主操作（发送 / 停止）分列左右两端。
+     此前模型控件留在第一行末尾、主操作换到第二行右端，两者上下紧贴：模型
+     按钮的 44px 触摸命中区（::after 上下各扩 7px）会压到下一行的停止按钮上，
+     点「思考等级」容易误触「停止」。分列两端后中间由 margin-left:auto 拉开
+     整段留白；行 / 列间距同步提到 8px，换行时命中区不再与下一行按钮重叠。 */
+  .chat-composer .composer-toolbar {
+    row-gap: var(--spacing-2);
+    column-gap: var(--spacing-2);
+  }
+
+  .composer-toolbar .composer-toolbar-left {
+    flex-basis: 100%;
+  }
+
+  /* 常驻字符计数在窄屏让位（与矮视口档同口径）：它是第二行最宽的常驻项，
+     会把模型控件与主操作重新挤成上下两行。超限态仍保留（由 :not 限定）。 */
+  .composer-toolbar-right .composer-character-count:not(.composer-character-count--over-limit) {
+    display: none;
+  }
 }
 
 /* ≤480 的窄屏（375 / 360 等主流手机宽）：在 520 档的基础上再收一档。
@@ -385,6 +438,10 @@
 @media (max-width: 480px) {
   .chat-composer__textarea {
     min-height: 64px !important;
+  }
+
+  .composer-image-previews {
+    --composer-image-preview-max-height: 88px;
   }
 
   /* 工作区选择器默认最多 260px，375 屏上会吃掉七成宽度。 */
@@ -450,6 +507,10 @@
     --composer-textarea-max-height: 140px;
   }
 
+  .composer-image-previews {
+    --composer-image-preview-max-height: 96px;
+  }
+
   .composer-toolbar-right .composer-character-count:not(.composer-character-count--over-limit) {
     display: none;
   }
@@ -484,6 +545,10 @@
   .chat-composer__textarea {
     min-height: 56px !important;
     --composer-textarea-max-height: 140px;
+  }
+
+  .composer-image-previews {
+    --composer-image-preview-max-height: 72px;
   }
 
   .chat-composer__inner {

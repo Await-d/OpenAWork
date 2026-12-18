@@ -33,6 +33,11 @@ describe('resolveExecutionTraceExpanded', () => {
     expect(resolveExecutionTraceExpanded('collapse-always', true)).toBe(false);
     expect(resolveExecutionTraceExpanded('collapse-always', false)).toBe(false);
   });
+
+  test('简洁档恒为收起：紧凑来自展开体按同类再聚，而不是默认铺开', () => {
+    expect(resolveExecutionTraceExpanded('minimal', true)).toBe(false);
+    expect(resolveExecutionTraceExpanded('minimal', false)).toBe(false);
+  });
 });
 
 describe('useExecutionTraceCollapse', () => {
@@ -44,7 +49,6 @@ describe('useExecutionTraceCollapse', () => {
       hasForcedVisible: false,
     });
 
-    expect(result.current.visible).toBe(true);
     expect(result.current.showHeader).toBe(false);
     expect(result.current.expanded).toBe(true);
   });
@@ -143,7 +147,7 @@ describe('useExecutionTraceCollapse', () => {
     expect(result.current.interactive).toBe(true);
   });
 
-  test('简洁档无必须可见项时整段不渲染', () => {
+  test('简洁档与「过程折叠」同档：渲染折叠头且默认收起', () => {
     const { result } = renderCollapse({
       mode: 'minimal',
       collapsible: true,
@@ -151,10 +155,23 @@ describe('useExecutionTraceCollapse', () => {
       hasForcedVisible: false,
     });
 
-    expect(result.current.visible).toBe(false);
+    expect(result.current.showHeader).toBe(true);
+    expect(result.current.interactive).toBe(true);
+    expect(result.current.expanded).toBe(false);
   });
 
-  test('简洁档存在待审批项时仍然渲染（否则用户点不到批准）', () => {
+  test('简洁档的单项段仍不渲染折叠头（避免折叠头套折叠头）', () => {
+    const { result } = renderCollapse({
+      mode: 'minimal',
+      collapsible: false,
+      turnActive: false,
+      hasForcedVisible: false,
+    });
+
+    expect(result.current.showHeader).toBe(false);
+  });
+
+  test('简洁档的必须可见项强制展开且折叠头不可交互（否则用户点不到批准）', () => {
     const { result } = renderCollapse({
       mode: 'minimal',
       collapsible: true,
@@ -162,8 +179,8 @@ describe('useExecutionTraceCollapse', () => {
       hasForcedVisible: true,
     });
 
-    expect(result.current.visible).toBe(true);
     expect(result.current.expanded).toBe(true);
+    expect(result.current.interactive).toBe(false);
   });
 
   test('切换档位重置手动覆盖', () => {

@@ -1,6 +1,11 @@
 import { memo, type CSSProperties } from 'react';
 import { isImeComposingKeyboardEvent } from '@openAwork/shared-ui';
 import { useSessionTimeClock } from '../../../hooks/session/use-session-time-clock.js';
+import { useSessionCheckpointsStore } from '../../../stores/session-checkpoints.js';
+import {
+  formatSessionCheckpointPhase,
+  parseSessionCheckpointMetadata,
+} from '../../../utils/session/session-checkpoint.js';
 import type { SessionRow } from '../state/session-page-types.js';
 import {
   isNestedInteractiveTarget,
@@ -68,6 +73,12 @@ export const SessionCard = memo(function SessionCard({
   // `updated_at` 可能几分钟不推进，而会话确实在跑）。ticker 一并停掉。
   const isRunning = s.state_status === 'running';
   const clockNow = useSessionTimeClock(isRunning ? null : s.updated_at, 'admin');
+  const checkpointOverride = useSessionCheckpointsStore((state) => state.bySession[s.id]);
+  const checkpoint =
+    checkpointOverride === undefined
+      ? parseSessionCheckpointMetadata(s.metadata_json)
+      : checkpointOverride;
+  const checkpointLabel = checkpoint ? formatSessionCheckpointPhase(checkpoint.phase) : null;
 
   return (
     <li
@@ -315,6 +326,36 @@ export const SessionCard = memo(function SessionCard({
           </div>
         </div>
       </div>
+      {checkpoint !== null && checkpointLabel !== null ? (
+        <div
+          style={{
+            alignItems: 'center',
+            color: 'var(--fg-muted)',
+            display: 'flex',
+            fontSize: 10,
+            gap: 4,
+            minWidth: 0,
+            overflow: 'hidden',
+            whiteSpace: 'nowrap',
+          }}
+          title={`${checkpointLabel}：${checkpoint.note}${
+            checkpoint.blockedReason ? `（阻塞：${checkpoint.blockedReason}）` : ''
+          }`}
+        >
+          <span
+            style={{
+              color: checkpoint.phase === 'blocked' ? 'var(--danger)' : 'var(--accent)',
+              flexShrink: 0,
+              fontWeight: 600,
+            }}
+          >
+            {checkpointLabel}
+          </span>
+          <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+            {checkpoint.note}
+          </span>
+        </div>
+      ) : null}
     </li>
   );
 }, areSessionCardPropsEqual);

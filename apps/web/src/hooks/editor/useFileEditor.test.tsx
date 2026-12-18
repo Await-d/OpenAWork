@@ -116,6 +116,39 @@ describe('useFileEditor', () => {
     });
   });
 
+  it('保存撞 409 冲突后暴露 saveConflictPath，forceSaveFile 带 force 重试并清空', async () => {
+    const { result } = renderHook(() => useFileEditor(WORKSPACE_ROOT));
+    await waitFor(() => {
+      expect(result.current.openFiles.map((file) => file.path)).toEqual([VALID_PATH]);
+    });
+
+    workspaceClientMocks.writeFile.mockRejectedValueOnce(
+      Object.assign(new Error('文件自上次读取后已被修改'), { status: 409 }),
+    );
+    await act(async () => {
+      await result.current.saveFile(VALID_PATH);
+    });
+    expect(result.current.saveConflictPath).toBe(VALID_PATH);
+    expect(result.current.saveError).toContain('已被修改');
+
+    workspaceClientMocks.writeFile.mockResolvedValueOnce(undefined);
+    await act(async () => {
+      await result.current.forceSaveFile(VALID_PATH);
+    });
+    expect(workspaceClientMocks.writeFile).toHaveBeenLastCalledWith(
+      expect.any(String),
+      VALID_PATH,
+      expect.any(String),
+      expect.objectContaining({ force: true }),
+    );
+    expect(result.current.saveConflictPath).toBeNull();
+    expect(result.current.saveError).toBeNull();
+
+    act(() => {
+      useUIStateStore.getState().setOpenFilePathsForWorkspace(WORKSPACE_ROOT, []);
+    });
+  });
+
   /**
    * 回归（2026-11-30 排障包 14 条 403）：
    *

@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 
+import { RUN_CODE_DISPLAY_NAME } from '../chat/activity-labels';
 import type { MobileRunCodeCall } from '../chat/chat-message-content';
 import { describeRunCodeCall } from '../chat/run-code-display';
 import {
@@ -55,8 +56,8 @@ export function RunCodeCard({
   return (
     <View style={[styles.card, display.failed ? styles.cardFailed : null]}>
       <View style={styles.header}>
-        {/* 与 Web 卡片、活动面板同口径：对外一律叫「PTC 模式」，不摊内部工具名。 */}
-        <Text style={styles.title}>PTC 模式</Text>
+        {/* 与 Web 卡片、活动面板同口径：对外一律叫「运行代码」，不摊内部工具名。 */}
+        <Text style={styles.title}>{RUN_CODE_DISPLAY_NAME}</Text>
         <Text style={styles.meta}>{display.headerMeta}</Text>
       </View>
 

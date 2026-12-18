@@ -47,10 +47,10 @@ import {
 } from '../session/composer-queue-steering.js';
 import {
   buildCodeIntelToolGuidance,
-  detectThinkingLanguageHintFromText,
   ORCHESTRATOR_AGENT_IDS,
   type SyntheticRequestContext,
 } from './stream-system-prompts.js';
+import { buildToolDisciplineSections } from '../prompt/tool-sections.js';
 import { calculateTokenUsageCost, resolveSessionPermissionMode } from '@openAwork/agent-core';
 import {
   flushSessionRunEventQueue,
@@ -187,7 +187,6 @@ import {
   NOTEPAD_DIRECTIVE,
 } from '../session/sisyphus-junior-notepad.js';
 import { runModelRound, MAX_CONTINUATION_ROUNDS } from './stream-model-round.js';
-import { resolveRoundThinkingEnabled } from './thinking-request-config.js';
 import { resolveStreamFailureMessages } from './stream-failure-messages.js';
 
 // 错误消息映射表以 `stream-error-handler.ts` 为唯一真相源：此前此处另存一份逐字相同的副本，
@@ -829,8 +828,6 @@ export function applyComposerQueueSteeringInsertion(input: {
     SyntheticRequestContext,
     'injectedPrompt' | 'memoryBlock' | 'companionPrompt'
   >;
-  /** 本轮是否启用思考：决定是否给插入的消息写语言提示（与首条消息同一判据）。 */
-  thinkingEnabled: boolean;
 }): void {
   let message: ComposerQueueSteeringMessage | null;
   try {
@@ -862,12 +859,7 @@ export function applyComposerQueueSteeringInsertion(input: {
       route: input.route,
       sessionId: input.sessionId,
       userId: input.userId,
-      syntheticContext: {
-        ...input.syntheticContext,
-        thinkingLanguageHint: input.thinkingEnabled
-          ? detectThinkingLanguageHintFromText(consumed.text)
-          : null,
-      },
+      syntheticContext: input.syntheticContext,
     });
   } catch (error) {
     restoreConsumedSteeringMessage(consumed, {
@@ -1178,6 +1170,7 @@ export const TOOLS_REQUIRING_NON_EMPTY_ARGS = new Set([
   'task',
   'subagent',
   'task_create',
+  'session_checkpoint',
   'todowrite',
   'subtodowrite',
   'mcp_call',
@@ -2406,27 +2399,7 @@ export async function handleStreamRequest(input: {
       // Reset doom loop history at the start of each new user message stream
       resetDoomLoopHistory(input.sessionId);
 
-      // Per-turn thinking-language hint snapshot (CJK detector).
-      //
-      // We compute it here at write-time rather than in `runModelRound`
-      // because the legacy in-memory path always appended the hint to
-      // *whichever* user message currently happened to be the latest,
-      // which mutated earlier user-turn bytes across rounds and broke
-      // upstream Anthropic / OpenAI prompt-cache prefixes (the websearch
-      // low-cache-hit root cause). Snapshotting at persist time freezes
-      // the hint onto the user message that triggered it, so subsequent
-      // rounds reload byte-identical content from the DB.
-      //
-      // 判据必须与 `runModelRound` 渲染时**同源**：那边认 `requestData.thinking`
-      //（新参数）与 `thinkingEnabled` / `reasoningEffort`（旧参数）两条路径。这里只
-      // 认旧布尔就会出现「渲染时注入提示、写库时没写」的错配——下一轮该提示在历史里
-      // 消失，prompt-cache 前缀从那条消息起整段失效。
-      const turnThinkingEnabled = resolveRoundThinkingEnabled(requestData);
-      const thinkingLanguageHint = turnThinkingEnabled
-        ? detectThinkingLanguageHintFromText(requestData.message)
-        : null;
-
-      // 用户长期记忆块：在写用户消息时就一并快照（与 thinking hint 同理）。
+      // 用户长期记忆块：在写用户消息时就一并快照。
       // 挂到用户消息而非 system 尾段——记忆会被自动提取/管理工具更新，挂在
       // system 尾段会让「system + 全部历史」的 prompt-cache 前缀整段失效。
       const memoryBlock = buildMemoryBlockForSession(
@@ -2468,10 +2441,7 @@ export async function handleStreamRequest(input: {
           // (Anthropic / OpenAI prompt-cache prefix stability — was the
           // root cause of the websearch low-cache-hit bug, mirrors
           // opencode's `insertReminders` → `sessions.updatePart()` flow).
-          syntheticContext: {
-            ...turnSyntheticContext,
-            thinkingLanguageHint,
-          },
+          syntheticContext: turnSyntheticContext,
         });
         wl.succeed(stepPersistUser);
 
@@ -2736,6 +2706,9 @@ export async function handleStreamRequest(input: {
           injectedPrompt,
           capabilityCatalogPrompt: capabilityContext,
           lspGuidance,
+          // 工具使用纪律章节（从 bash / todo 描述迁出）：按本轮**最终可见**工具集生成，
+          // 与工具面同口径；只在对应工具可用时注入 stable 段。
+          toolUsageSectionsPrompt: buildToolDisciplineSections(enabledToolNames),
           dialogueModePrompt,
           // 与工具面同源：PTC 指导是否注入必须看**本轮实际生效**的模式，
           // 否则「元数据已切 coding、请求仍带 clarify」时会出现
@@ -2778,7 +2751,7 @@ export async function handleStreamRequest(input: {
                     requestKind: 'conversation',
                   });
                   input.sessionContext.metadataJson = proactiveResult.metadataJson;
-                  return proactiveResult.triggered;
+                  return proactiveResult.triggered || proactiveResult.historyChanged === true;
                 },
               }
             : {}),
@@ -3118,11 +3091,10 @@ export async function handleStreamRequest(input: {
             runId,
             sessionId: input.sessionId,
             userId: input.user.sub,
-            // 与首条用户消息同源：插入的消息必须带同一份 `<system-reminder>` 段与
-            // 语言提示，否则它会在后续轮次被内存补前缀、下一轮又消失，
+            // 与首条用户消息同源：插入的消息必须带同一份 `<system-reminder>` 段，
+            // 否则它会在后续轮次被内存补前缀、下一轮又消失，
             // 该消息之后的 prompt-cache 前缀反复失效。
             syntheticContext: turnSyntheticContext,
-            thinkingEnabled: turnThinkingEnabled,
             /**
              * 正文 / 思考增量的轮次号由 `runModelRound` 统一注入（见其
              * `buildClientChunk`）。**不要**在这里再包一层。

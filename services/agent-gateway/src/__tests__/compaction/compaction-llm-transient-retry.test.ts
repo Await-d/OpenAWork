@@ -25,6 +25,25 @@ vi.mock('../../v2-runtime/upstream/index.js', async (orig) => ({
 }));
 
 import { callCompactionLlm } from '../../compaction/compaction-llm.js';
+import { createCompactionRequestPrefix } from '../../compaction/compaction-request-prefix.js';
+import { createMessagePrefixFingerprints } from '../../routes/stream-model-request.js';
+
+function nativePrefix() {
+  const messages = [
+    { role: 'user' as const, content: [{ type: 'text' as const, text: 'history' }] },
+  ];
+  return {
+    ...createCompactionRequestPrefix({
+      route,
+      system: [],
+      tools: undefined,
+      thinking: undefined,
+      firstHistoryMessageId: 'message-1',
+      messageFingerprints: createMessagePrefixFingerprints(messages),
+    }),
+    messages,
+  };
+}
 
 const route: ModelRouteConfig = {
   model: 'test-model',
@@ -72,6 +91,34 @@ describe('compaction LLM transient retry', () => {
   afterEach(() => {
     vi.unstubAllEnvs();
     vi.useRealTimers();
+  });
+
+  it('retries a transient native-prefix failure without changing the cached request', async () => {
+    mocks.runUpstreamStream
+      .mockImplementationOnce(fail(Object.assign(new Error('busy'), { status: 503 })))
+      .mockReturnValueOnce(succeed('recovered'));
+    const result = expect(
+      callCompactionLlm({ conversationMessages, route, nativePrefix: nativePrefix() }),
+    ).resolves.toMatchObject({ summary: 'recovered' });
+    await Promise.all([result, vi.advanceTimersByTimeAsync(50)]);
+    const [first, retry] = mocks.runUpstreamStream.mock.calls;
+    expect(retry?.[0].includeToolDeclarations).toBe(true);
+    expect(retry?.[0].messages).toEqual(first?.[0].messages);
+  });
+
+  it('falls back to a tool-free request when a cached prefix elicits a tool call', async () => {
+    mocks.runUpstreamStream
+      .mockReturnValueOnce(
+        Stream.make<UpstreamModule.RunUpstreamStreamEvent[]>({
+          type: 'done',
+          stopReason: 'tool_use',
+        }),
+      )
+      .mockReturnValueOnce(succeed('reconstructed'));
+    await expect(
+      callCompactionLlm({ conversationMessages, route, nativePrefix: nativePrefix() }),
+    ).resolves.toMatchObject({ summary: 'reconstructed' });
+    expect(mocks.runUpstreamStream.mock.calls[1]?.[0].includeToolDeclarations).toBe(false);
   });
 
   it('preserves retryable and retryAfterMs on the original error', async () => {

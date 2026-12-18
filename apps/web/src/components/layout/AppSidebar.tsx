@@ -43,6 +43,7 @@ import { buildTeamSessionRoute } from '../../utils/session/team-session-route.js
 import type { ClassicSidebarPresentation } from './app-sidebar/use-classic-sidebar-presentation.js';
 import { resolveSidebarMenuPosition } from './app-sidebar/app-sidebar-menu-metrics.js';
 import { resolveRailTogglePlan } from './app-sidebar/app-sidebar-rail-toggle.js';
+import { WorkbenchModeSwitch } from './shared/WorkbenchModeSwitch.js';
 import './app-sidebar/classic-sidebar.css';
 
 const SIDEBAR_WIDTH = 260;
@@ -562,6 +563,24 @@ export default function AppSidebar({
             </svg>
           </button>
         </div>
+
+        {/*
+          对话 / 团队 模式切换：classic 布局没有 Rail，此前全应用只有 fusion Rail 上有这
+          对入口，classic 用户（含手机抽屉）只能绕道 /home 的「团队编排」卡片。跳转口径
+          收口在共享 WorkbenchModeSwitch（与 fusion Rail、fusion 手机抽屉同一份）。
+          浮层抽屉（isDrawerOpen）下导航后收起抽屉；桌面常驻侧栏保持展开。
+          折叠态（56px 图标 rail）自动切换成纵向纯图标排布（见 WorkbenchModeSwitch 的
+          collapsed 分支），不与 logo/展开按钮争夺横向空间。
+        */}
+        <WorkbenchModeSwitch
+          variant="panel"
+          collapsed={!expanded}
+          onAfterNavigate={() => {
+            if (isDrawerOpen) {
+              setLeftSidebarOpen(false);
+            }
+          }}
+        />
 
         {/* 顶部导航项 */}
         {TOP_NAV_ITEMS.map((item: NavItem) => {

@@ -796,7 +796,73 @@ describe('CdpLiveEngine 会话相位', () => {
       { ch: 'control', action: 'navigate', url: 'about:blank' },
     ]);
   });
+
+  /**
+   * 换会话 = 网关侧换成了另一个 live session（另一页 Chromium，停在 about:blank）。
+   * 即使两个会话的标签 URL 恰好相同，也必须重新导航——否则新会话的画面永远空白，
+   * 或被旧代次门槛把新页面的帧全拒掉。
+   */
+  it('换浏览器作用域后即使 URL 相同也会重新导航，且不补 reload', async () => {
+    const harness = createSessionHarness();
+    const props = phaseProps(harness);
+    const view = render(
+      <CdpLiveEngine {...props} scopeKey="__session__:a" url="https://example.test/a" />,
+    );
+    const before = countMessages(harness, 'control', 'navigate').length;
+
+    view.rerender(
+      <CdpLiveEngine {...props} scopeKey="__session__:b" url="https://example.test/a" />,
+    );
+    // 换作用域的那一帧 url 还是旧作用域的：导航延到下一拍（等宿主换完 tabs）。
+    expect(countMessages(harness, 'control', 'navigate')).toHaveLength(before);
+
+    await flushScopeNav();
+
+    const navigates = countMessages(harness, 'control', 'navigate');
+    expect(navigates).toHaveLength(before + 1);
+    expect(navigates.at(-1)).toEqual({
+      ch: 'control',
+      action: 'navigate',
+      url: 'https://example.test/a',
+    });
+    // 新 live session 停在 about:blank：reload 只会重载空白页，真正的导航是 navigate。
+    expect(countMessages(harness, 'control', 'reload')).toHaveLength(0);
+  });
+
+  /**
+   * 换会话的那一帧 `url` 还是**旧作用域**的（宿主 BuiltInBrowser 重载 tabs 的 effect
+   * 晚于本组件）：不能把旧会话的地址下发给新 live session，等 url 稳定后只导航新地址。
+   */
+  it('换浏览器作用域后不会先把旧作用域的 URL 导航给新会话', async () => {
+    const harness = createSessionHarness();
+    const props = phaseProps(harness);
+    const view = render(
+      <CdpLiveEngine {...props} scopeKey="__session__:a" url="https://example.test/a" />,
+    );
+    const before = countMessages(harness, 'control', 'navigate').length;
+
+    // 第一拍：scope 已换，但宿主还没把新会话的 tabs 换进来。
+    view.rerender(
+      <CdpLiveEngine {...props} scopeKey="__session__:b" url="https://example.test/a" />,
+    );
+    // 下一拍：宿主换完 tabs，url 落到新会话自己的地址。
+    view.rerender(
+      <CdpLiveEngine {...props} scopeKey="__session__:b" url="https://example.test/b" />,
+    );
+    await flushScopeNav();
+
+    expect(countMessages(harness, 'control', 'navigate').slice(before)).toEqual([
+      { ch: 'control', action: 'navigate', url: 'https://example.test/b' },
+    ]);
+  });
 });
+
+/** 作用域切换后的导航延到下一拍（setTimeout 0）：推进一拍让定时器跑完。 */
+async function flushScopeNav(): Promise<void> {
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+}
 
 /** jsdom 没有 ResizeObserver：装一个可手动触发的替身。 */
 function installResizeObserverStub(): { trigger: () => void } {
@@ -823,6 +889,279 @@ function installResizeObserverStub(): { trigger: () => void } {
   };
 }
 
+describe('CdpLiveEngine 触摸输入', () => {
+  interface TouchLike {
+    identifier: number;
+    clientX: number;
+    clientY: number;
+  }
+  const touch = (identifier: number, clientX: number, clientY: number): TouchLike => ({
+    identifier,
+    clientX,
+    clientY,
+  });
+  function touchMessages(harness: SessionHarness, type?: string): Array<Record<string, unknown>> {
+    return harness.sent.filter(
+      (message) =>
+        message['ch'] === 'input' &&
+        message['kind'] === 'touch' &&
+        (type === undefined || message['type'] === type),
+    );
+  }
+
+  it('手指滑动转发为 touchStart / touchMove / touchEnd（设备坐标）', async () => {
+    const harness = createSessionHarness();
+    const { surface } = armSurface(harness, { pickArmed: false });
+
+    // 容器 100×100、帧 200×100：内容盒 y ∈ [25, 75]；clientX 50 → 设备 x 100，clientY 50 → y 50。
+    fireEvent.touchStart(surface, {
+      touches: [touch(1, 50, 50)],
+      changedTouches: [touch(1, 50, 50)],
+    });
+    expect(touchMessages(harness, 'touchStart')).toEqual([
+      { ch: 'input', kind: 'touch', type: 'touchStart', points: [{ id: 1, x: 100, y: 50 }] },
+    ]);
+
+    fireEvent.touchMove(surface, {
+      touches: [touch(1, 30, 40)],
+      changedTouches: [touch(1, 30, 40)],
+    });
+    fireEvent.touchMove(surface, {
+      touches: [touch(1, 10, 30)],
+      changedTouches: [touch(1, 10, 30)],
+    });
+    await waitFor(() => {
+      expect(touchMessages(harness, 'touchMove')).toHaveLength(1);
+    });
+    expect(touchMessages(harness, 'touchMove')[0]).toEqual({
+      ch: 'input',
+      kind: 'touch',
+      type: 'touchMove',
+      points: [{ id: 1, x: 20, y: 10 }],
+    });
+
+    fireEvent.touchEnd(surface, { touches: [], changedTouches: [touch(1, 10, 30)] });
+    expect(touchMessages(harness, 'touchEnd')).toEqual([
+      { ch: 'input', kind: 'touch', type: 'touchEnd', points: [] },
+    ]);
+  });
+
+  it('滑动过程中宿主重渲染不会丢失进行中的触摸序列', async () => {
+    const harness = createSessionHarness();
+    const { view, surface } = armSurface(harness, { pickArmed: false });
+
+    fireEvent.touchStart(surface, {
+      touches: [touch(1, 50, 50)],
+      changedTouches: [touch(1, 50, 50)],
+    });
+
+    // 宿主在滑动途中重渲染（流式消息、统计更新等都会触发）：触摸监听不能因此
+    // 重挂并清空已跟踪的触点，否则后续 move / end 全丢，远端手势卡死。
+    view.rerender(
+      <CdpLiveEngine
+        session={harness.session}
+        url="about:blank"
+        tabId="tab-1"
+        hidden={false}
+        pickArmed={false}
+        onPickConsumed={() => undefined}
+        onPickCancel={() => undefined}
+        refreshKey={0}
+        devicePresetId={DEFAULT_DEVICE_PRESET_ID}
+        qualityPresetId="smooth"
+        zoom={1}
+      />,
+    );
+
+    fireEvent.touchMove(surface, {
+      touches: [touch(1, 30, 40)],
+      changedTouches: [touch(1, 30, 40)],
+    });
+    await waitFor(() => {
+      expect(touchMessages(harness, 'touchMove')).toHaveLength(1);
+    });
+    fireEvent.touchEnd(surface, { touches: [], changedTouches: [touch(1, 30, 40)] });
+    expect(touchMessages(harness, 'touchEnd')).toHaveLength(1);
+  });
+
+  it('手指滑出画面边缘时坐标夹在边缘，不会中途掐断手势', async () => {
+    const harness = createSessionHarness();
+    const { surface } = armSurface(harness, { pickArmed: false });
+
+    fireEvent.touchStart(surface, {
+      touches: [touch(1, 50, 50)],
+      changedTouches: [touch(1, 50, 50)],
+    });
+    // clientY=0 在内容盒上方（letterbox），clientX=150 超出右缘：夹到 (199, 0)。
+    fireEvent.touchMove(surface, {
+      touches: [touch(1, 150, 0)],
+      changedTouches: [touch(1, 150, 0)],
+    });
+    await waitFor(() => {
+      expect(touchMessages(harness, 'touchMove')).toHaveLength(1);
+    });
+    expect(touchMessages(harness, 'touchMove')[0]).toMatchObject({
+      points: [{ id: 1, x: 199, y: 0 }],
+    });
+  });
+
+  it('多指触摸：抬起一指时 touchEnd 携带剩余触点', () => {
+    const harness = createSessionHarness();
+    const { surface } = armSurface(harness, { pickArmed: false });
+
+    fireEvent.touchStart(surface, {
+      touches: [touch(1, 50, 50)],
+      changedTouches: [touch(1, 50, 50)],
+    });
+    fireEvent.touchStart(surface, {
+      touches: [touch(1, 50, 50), touch(2, 20, 50)],
+      changedTouches: [touch(2, 20, 50)],
+    });
+    fireEvent.touchEnd(surface, {
+      touches: [touch(1, 50, 50)],
+      changedTouches: [touch(2, 20, 50)],
+    });
+
+    expect(touchMessages(harness, 'touchEnd').at(-1)).toEqual({
+      ch: 'input',
+      kind: 'touch',
+      type: 'touchEnd',
+      points: [{ id: 1, x: 100, y: 50 }],
+    });
+  });
+
+  it('点按（未移动）聚焦透明输入框，便于移动端弹出软键盘', () => {
+    const harness = createSessionHarness();
+    const { surface } = armSurface(harness, { pickArmed: false });
+    const ime = screen.getByLabelText('预览页输入') as HTMLTextAreaElement;
+
+    fireEvent.touchStart(surface, {
+      touches: [touch(1, 50, 50)],
+      changedTouches: [touch(1, 50, 50)],
+    });
+    fireEvent.touchEnd(surface, { touches: [], changedTouches: [touch(1, 50, 50)] });
+
+    expect(document.activeElement).toBe(ime);
+  });
+
+  it('拾取模式下触摸点按触发 pick 且不注入 touch 输入', () => {
+    const harness = createSessionHarness();
+    const onPickConsumed = vi.fn();
+    const { surface } = armSurface(harness, { pickArmed: true, onPickConsumed });
+
+    fireEvent.touchStart(surface, {
+      touches: [touch(1, 50, 50)],
+      changedTouches: [touch(1, 50, 50)],
+    });
+    fireEvent.touchEnd(surface, { touches: [], changedTouches: [touch(1, 50, 50)] });
+
+    expect(countMessages(harness, 'control', 'pick')).toEqual([
+      { ch: 'control', action: 'pick', x: 100, y: 50 },
+    ]);
+    expect(countMessages(harness, 'input')).toHaveLength(0);
+    expect(onPickConsumed).toHaveBeenCalledTimes(1);
+  });
+
+  it('拾取模式下触摸滑动不触发 pick', () => {
+    const harness = createSessionHarness();
+    const onPickConsumed = vi.fn();
+    const { surface } = armSurface(harness, { pickArmed: true, onPickConsumed });
+
+    fireEvent.touchStart(surface, {
+      touches: [touch(1, 50, 50)],
+      changedTouches: [touch(1, 50, 50)],
+    });
+    fireEvent.touchMove(surface, {
+      touches: [touch(1, 30, 50)],
+      changedTouches: [touch(1, 30, 50)],
+    });
+    fireEvent.touchEnd(surface, { touches: [], changedTouches: [touch(1, 30, 50)] });
+
+    expect(countMessages(harness, 'control', 'pick')).toHaveLength(0);
+    expect(countMessages(harness, 'input')).toHaveLength(0);
+    expect(onPickConsumed).not.toHaveBeenCalled();
+  });
+
+  it('缩放档位下触摸坐标按 zoom 反算', () => {
+    const harness = createSessionHarness();
+    const { surface } = armSurface(harness, { pickArmed: false, zoom: 2 });
+
+    fireEvent.touchStart(surface, {
+      touches: [touch(1, 25, 50)],
+      changedTouches: [touch(1, 25, 50)],
+    });
+
+    // zoom=2 时与鼠标同口径：同一物理位置 (25, 50) 对应设备坐标 (75, 50)。
+    expect(touchMessages(harness, 'touchStart')).toEqual([
+      { ch: 'input', kind: 'touch', type: 'touchStart', points: [{ id: 1, x: 75, y: 50 }] },
+    ]);
+  });
+
+  it('按住期间进入拾取模式会取消远端手势，且不误触发 pick', () => {
+    const harness = createSessionHarness();
+    const onPickConsumed = vi.fn();
+    const { view, surface } = armSurface(harness, { pickArmed: false, onPickConsumed });
+
+    fireEvent.touchStart(surface, {
+      touches: [touch(1, 50, 50)],
+      changedTouches: [touch(1, 50, 50)],
+    });
+    expect(touchMessages(harness, 'touchStart')).toHaveLength(1);
+
+    // 手指仍按着时切到拾取模式：进行中的远端手势必须立刻作废，不能卡在按住状态。
+    view.rerender(
+      <CdpLiveEngine
+        session={harness.session}
+        url="about:blank"
+        tabId="tab-1"
+        hidden={false}
+        pickArmed
+        onPickConsumed={onPickConsumed}
+        onPickCancel={() => undefined}
+        refreshKey={0}
+        devicePresetId={DEFAULT_DEVICE_PRESET_ID}
+        qualityPresetId="smooth"
+        zoom={1}
+      />,
+    );
+    fireEvent.touchMove(surface, {
+      touches: [touch(1, 30, 50)],
+      changedTouches: [touch(1, 30, 50)],
+    });
+    expect(touchMessages(harness, 'touchCancel')).toHaveLength(1);
+
+    fireEvent.touchEnd(surface, { touches: [], changedTouches: [touch(1, 30, 50)] });
+    expect(countMessages(harness, 'control', 'pick')).toHaveLength(0);
+    expect(onPickConsumed).not.toHaveBeenCalled();
+  });
+
+  it('在自绘滚动条上触摸不会把 touch 透传给远端页面', () => {
+    const harness = createSessionHarness();
+    armSurface(harness, { pickArmed: false });
+    act(() => {
+      harness.emit({
+        ch: 'scroll',
+        seq: 9,
+        ts: 0,
+        payload: { scrollY: 0, maxScrollY: 600, viewportHeight: 300, contentHeight: 900 },
+      });
+    });
+    const scrollbar = screen.getByRole('scrollbar');
+
+    fireEvent.touchStart(scrollbar, {
+      touches: [touch(1, 50, 50)],
+      changedTouches: [touch(1, 50, 50)],
+    });
+    fireEvent.touchMove(scrollbar, {
+      touches: [touch(1, 50, 60)],
+      changedTouches: [touch(1, 50, 60)],
+    });
+    fireEvent.touchEnd(scrollbar, { touches: [], changedTouches: [touch(1, 50, 60)] });
+
+    expect(countMessages(harness, 'input')).toHaveLength(0);
+  });
+});
+
 describe('CdpLiveEngine 缩放坐标', () => {
   afterEach(() => {
     vi.unstubAllGlobals();
@@ -847,6 +1186,18 @@ describe('CdpLiveEngine 缩放坐标', () => {
       y: 50,
     });
     expect(toDevicePoint({ container, frame, clientX: 30, clientY: 30, zoom: 0.5 })).toBeNull();
+  });
+
+  it('toDevicePoint 的 clamp 选项把画面外的坐标夹到边缘', () => {
+    const container = { left: 0, top: 0, width: 100, height: 100 };
+    const frame = { deviceWidth: 200, deviceHeight: 100 };
+
+    expect(
+      toDevicePoint({ container, frame, clientX: 50, clientY: 0, zoom: 1, clamp: true }),
+    ).toEqual({ x: 100, y: 0 });
+    expect(
+      toDevicePoint({ container, frame, clientX: 500, clientY: 500, zoom: 1, clamp: true }),
+    ).toEqual({ x: 199, y: 99 });
   });
 
   it('缩放 200% 时拾取点击按 zoom 反算，且画面套用 CSS scale', () => {

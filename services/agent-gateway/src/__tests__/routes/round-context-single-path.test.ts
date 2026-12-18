@@ -55,22 +55,24 @@ describe('两条流式入口共用同一份「一轮」组装', () => {
 });
 
 describe('思考判据只有一个真源', () => {
-  it('写时快照用 resolveRoundThinkingEnabled，不自己判旧布尔', () => {
-    const source = readSource('routes/stream.ts');
-    expect(source).toMatch(/resolveRoundThinkingEnabled\s*\(/);
-    // `requestData.thinkingEnabled === true` 是漂移源：渲染时认新参数 `thinking`，
-    // 写时只认旧布尔就会出现「渲染时注入提示、写库时没写」。
+  it('渲染路径用 resolveThinkingConfig，不自己判旧布尔', () => {
+    const source = readSource('routes/stream-model-round.ts');
+    expect(source).toMatch(/resolveThinkingConfig\s*\(/);
     expect(source).not.toMatch(/requestData\.thinkingEnabled\s*===\s*true/);
   });
 
-  it('判据模块只被这两个入口引用', () => {
-    expect(readSource('routes/thinking-request-config.ts')).toMatch(
-      /export function resolveRoundThinkingEnabled/,
-    );
-    expect(readSource('routes/stream-model-round.ts')).toMatch(
-      /from '\.\/thinking-request-config\.js'/,
-    );
-    expect(readSource('routes/stream.ts')).toMatch(/from '\.\/thinking-request-config\.js'/);
+  it('判据模块只提供 resolveThinkingConfig', () => {
+    const source = readSource('routes/thinking-request-config.ts');
+    expect(source).toMatch(/export function resolveThinkingConfig/);
+    expect(source).not.toMatch(/resolveRoundThinkingEnabled/);
+  });
+});
+
+describe('用户消息不再携带语言提示', () => {
+  it('stream.ts 不计算或持久化 thinkingLanguageHint', () => {
+    const source = readSource('routes/stream.ts');
+    expect(source).not.toMatch(/thinkingLanguageHint/);
+    expect(source).not.toMatch(/detectThinkingLanguageHintFromText/);
   });
 });
 
@@ -97,7 +99,7 @@ describe('待发队列插入的消息与首条用户消息同源', () => {
     expect(body.length).toBeGreaterThan(0);
     // 缺 envelope 时 `injectSyntheticRequestContextUnified` 会在后续轮次内存里补上，
     // 下一轮用户再发言又消失 —— 该消息之后的缓存前缀反复失效。
-    expect(body).toMatch(/syntheticContext:\s*\{/);
-    expect(body).toMatch(/thinkingLanguageHint:/);
+    expect(body).toMatch(/syntheticContext:\s*input\.syntheticContext/);
+    expect(body).not.toMatch(/thinkingLanguageHint/);
   });
 });

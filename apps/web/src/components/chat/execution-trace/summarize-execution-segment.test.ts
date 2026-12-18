@@ -140,6 +140,23 @@ describe('summarizeExecutionSegment', () => {
     expect(summarizeExecutionSegment(items).active).toBe(true);
   });
 
+  test('失败的工具是终态，不得让摘要一直显示「进行中」', () => {
+    const items: ExecutionProcessItem[] = [
+      toolSingle('bash', { status: 'failed', isError: true }),
+      toolSingle('read'),
+    ];
+
+    const summary = summarizeExecutionSegment(items);
+    // 失败计数单独给（errorCount），但 active 只表示「还在跑 / 等审批」。
+    expect(summary.errorCount).toBe(1);
+    expect(summary.active).toBe(false);
+  });
+
+  test('待审批（paused）的工具仍算 active', () => {
+    const items: ExecutionProcessItem[] = [toolSingle('bash', { status: 'paused' })];
+    expect(summarizeExecutionSegment(items).active).toBe(true);
+  });
+
   test('只有事件行时给出「N 条记录」兜底', () => {
     const items: ExecutionProcessItem[] = [
       eventItem('e1', { kind: 'permission', status: 'success' }),

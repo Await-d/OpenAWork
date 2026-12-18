@@ -575,3 +575,42 @@ describe('createWorkspaceClient getFileIndexVersion', () => {
     expect(requestUrl.searchParams.get('path')).toBe('../secret.txt');
   });
 });
+
+describe('createWorkspaceClient worktree GC', () => {
+  it('POST /workspace/worktrees/gc 发送参数并返回回收报告', async () => {
+    const requests: Array<{ url: string; init?: RequestInit }> = [];
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      requests.push({ url: String(input), ...(init ? { init } : {}) });
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          repoRoot: '/ws/repo',
+          maxAgeMs: 604800000,
+          dryRun: true,
+          scanned: 2,
+          autoCreated: 1,
+          removed: 0,
+          kept: 1,
+          entries: [],
+        }),
+      } as unknown as Response;
+    }) as unknown as typeof fetch;
+    const client = createWorkspaceClient('http://localhost:3000');
+    const result = await client.gcWorktrees('token-1', {
+      repoRoot: '/ws/repo',
+      dryRun: true,
+      maxAgeMs: 604800000,
+    });
+    expect(result.dryRun).toBe(true);
+    expect(result.scanned).toBe(2);
+    expect(requests[0]?.url).toBe('http://localhost:3000/workspace/worktrees/gc');
+    expect(requests[0]?.init?.method).toBe('POST');
+    expect(JSON.parse(String(requests[0]?.init?.body))).toEqual({
+      repoRoot: '/ws/repo',
+      dryRun: true,
+      maxAgeMs: 604800000,
+    });
+  });
+});

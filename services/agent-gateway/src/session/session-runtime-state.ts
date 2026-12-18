@@ -479,8 +479,11 @@ export function reconcileSessionStateStatus(input: {
 
   // 「刚派发」的会话保持原状：`running` 是派发方的意图，执行体还没起来。
   // 宽限期内既不改写也不判残留；超期仍无信号才落到下面的清理分支。
+  // 只保护 `running`：`paused` 但已无待办交互属于失配残留（例如待办刚被移除），
+  // 应立刻收敛回 `idle`，否则会卡住删除等「必须全部空闲」的入口。
   if (
     input.skipDispatchGrace !== true &&
+    previousStatus === 'running' &&
     isRecentlyDispatchedSession({ sessionId: input.sessionId, userId: input.userId })
   ) {
     return {
@@ -683,6 +686,7 @@ export function reconcileSessionStateStatusBatch(input: {
   const pendingSessionIds = collectPendingInteractionSessionIds({ sessionIds });
 
   const toIdleSessionIds: string[] = [];
+  const toIdleRunningSessionIds: string[] = [];
   const toPausedSessionIds: string[] = [];
   const toRunningSessionIds: string[] = [];
   const clearThreadSessionIds: string[] = [];
@@ -732,13 +736,17 @@ export function reconcileSessionStateStatusBatch(input: {
     }
 
     toIdleSessionIds.push(session.sessionId);
+    if (previousStatus === 'running') {
+      toIdleRunningSessionIds.push(session.sessionId);
+    }
   }
 
   // 宽限期内的「running 但无信号」是「刚派发、执行体还没起来」，不是残留：
   // 从重置候选里剔除，保持原状（不改写、不回报 resetSessionIds）。
-  if (toIdleSessionIds.length > 0) {
+  // 只对 `running` 生效：`paused` 且无待办交互属于失配残留，应立即重置为 `idle`。
+  if (toIdleRunningSessionIds.length > 0) {
     const recentlyDispatched = collectRecentlyDispatchedSessionIds({
-      sessionIds: toIdleSessionIds,
+      sessionIds: toIdleRunningSessionIds,
       userId: input.userId,
     });
     if (recentlyDispatched.size > 0) {

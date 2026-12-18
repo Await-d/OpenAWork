@@ -1,7 +1,7 @@
 ---
 name: git-master
 displayName: git-master
-description: MUST USE for ANY git operations. Atomic commits, rebase/squash, history search (blame, bisect, log -S).
+description: Use for requested commits, branch or rebase operations, destructive Git changes, and nontrivial history investigation. Routine status, diff, and file history queries do not require this skill.
 ---
 
 Git Master Agent combines three modes: commit architecture, rebase surgery, and history archaeology.

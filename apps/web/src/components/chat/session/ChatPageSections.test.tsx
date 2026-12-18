@@ -332,7 +332,7 @@ describe('折叠执行过程', () => {
     expect(container?.textContent).toContain('一句话结论：没问题。');
   });
 
-  it('「简洁」档没有必须可见项时整段不渲染（只留正文）', () => {
+  it('「简洁」档把过程折成一行摘要（默认收起），正文仍完整显示', () => {
     useDisplayPreferencesStore.setState({ executionTraceMode: 'minimal' });
 
     render(
@@ -341,7 +341,14 @@ describe('折叠执行过程', () => {
 
     const container = document.querySelector('.assistant-rich-content');
     expect(container).not.toBeNull();
-    expect(container?.querySelector('.execution-trace')).toBeNull();
+    // 「简洁」档与「过程折叠」同档：一行摘要、收起，展开体不渲染。
+    expect(container?.querySelector('.execution-trace-header')).not.toBeNull();
+    expect(container?.querySelector('.execution-trace-body')).toBeNull();
+    const summaryText = container?.querySelector('.execution-trace-summary')?.textContent ?? '';
+    // 「简洁」档的组头是**活动标签**（对齐 opencode compact）：只描述做了什么，
+    // **不含思考**——思考时长在展开体的「思考」行里（见 activity-label.ts 第 2 条差异）。
+    expect(summaryText).toContain('运行了 1 次命令');
+    expect(summaryText).not.toContain('思考');
     expect(container?.textContent).toContain('一句话结论：没问题。');
   });
 
@@ -352,7 +359,7 @@ describe('折叠执行过程', () => {
    * 过滤掉了，于是留下一个带 `gap` 与 padding 的空 `assistant-rich-content` —— 界面上
    * 是一条空白气泡。一个跑了 5 轮工具的回合就是 5 条空白消息。
    */
-  it('「简洁」档下只有工具的纯过程消息整条不渲染（不留空白气泡）', () => {
+  it('「简洁」档下只有工具的消息渲染成一行摘要（不再整条消失）', () => {
     useDisplayPreferencesStore.setState({ executionTraceMode: 'minimal' });
 
     const toolsOnly: ChatMessage = {
@@ -376,11 +383,13 @@ describe('折叠执行过程', () => {
       <>{renderChatMessageContentWithOptions(toolsOnly, { presentationMode: 'chat' })}</>,
     );
 
-    expect(container.querySelector('.assistant-rich-content')).toBeNull();
-    expect(container.textContent).toBe('');
+    expect(container.querySelector('.assistant-rich-content')).not.toBeNull();
+    // 单项段不折叠（避免折叠头套折叠头）：工具卡自己就是一行。
+    expect(container.querySelector('.execution-trace')).not.toBeNull();
+    expect(container.querySelector('[class*="tool-call"]')).not.toBeNull();
   });
 
-  it('「简洁」档下只有思考的消息同样整条不渲染', () => {
+  it('「简洁」档下只有思考的消息渲染成一行「思考」', () => {
     useDisplayPreferencesStore.setState({ executionTraceMode: 'minimal' });
 
     const reasoningOnly: ChatMessage = {
@@ -395,7 +404,10 @@ describe('折叠执行过程', () => {
       <>{renderChatMessageContentWithOptions(reasoningOnly, { presentationMode: 'chat' })}</>,
     );
 
-    expect(container.querySelector('.assistant-rich-content')).toBeNull();
+    expect(container.querySelector('.assistant-rich-content')).not.toBeNull();
+    // 单项段平铺 → 展开体里是「思考」这一行（run 层），点开才逐段铺正文。
+    expect(container.querySelector('.execution-thought-run')).not.toBeNull();
+    expect(container.querySelector('.execution-thought-run-header')?.textContent).toContain('思考');
   });
 
   it('「简洁」档下待审批的工具仍然渲染（不得把审批入口藏掉）', () => {

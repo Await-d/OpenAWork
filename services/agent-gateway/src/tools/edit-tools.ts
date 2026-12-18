@@ -21,6 +21,10 @@ import {
 } from './edit-replacers.js';
 import { formatFileAfterWrite } from './post-write-formatter.js';
 import {
+  assertFileWriteBaseline,
+  recordFileBaseline,
+} from '../session/session-file-conflict-guard.js';
+import {
   assertRegularFileIfExists,
   assertSessionWorkspacePath,
   getSessionWorkspaceRoot,
@@ -108,6 +112,7 @@ export function createEditTool(
       }
 
       await assertRegularFileIfExists(safePath);
+      await assertFileWriteBaseline({ sessionId, filePath: safePath });
 
       let exists = true;
       let currentContent = '';
@@ -142,6 +147,7 @@ export function createEditTool(
           /* best-effort formatting */
         }
         await touchEditedFile(safePath);
+        await recordFileBaseline(sessionId, safePath);
         const diagnostics = await getPostWriteDiagnostics([safePath]);
         const projDiags = await getProjectWideDiagnostics(
           true,
@@ -218,6 +224,7 @@ export function createEditTool(
         /* best-effort formatting */
       }
       await touchEditedFile(safePath);
+      await recordFileBaseline(sessionId, safePath);
       const diagnostics = await getPostWriteDiagnostics([safePath]);
       const projDiags = await getProjectWideDiagnostics(
         true,

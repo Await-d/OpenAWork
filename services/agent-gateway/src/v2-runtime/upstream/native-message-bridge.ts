@@ -192,14 +192,20 @@ const convert = (message: UnifiedMessage): Message | undefined => {
 
 export function unifiedConversationToNativeMessages(
   messages: readonly UnifiedMessage[],
+  onConverted?: (message: UnifiedMessage) => void,
 ): Message[] {
   return messages.flatMap((message) => {
     const converted = convert(message);
-    return converted === undefined ? [] : [converted];
+    if (converted === undefined) return [];
+    onConverted?.(message);
+    return [converted];
   });
 }
 
-export function extractNativeSystemFromUnifiedMessages(messages: readonly UnifiedMessage[]): {
+export function extractNativeSystemFromUnifiedMessages(
+  messages: readonly UnifiedMessage[],
+  onConverted?: (message: UnifiedMessage) => void,
+): {
   readonly system: SystemPart[];
   readonly messages: Message[];
 } {
@@ -214,8 +220,8 @@ export function extractNativeSystemFromUnifiedMessages(messages: readonly Unifie
     foundNonSystem = true;
     remaining.push(message);
   }
-  return { system, messages: unifiedConversationToNativeMessages(remaining) } satisfies Pick<
-    LLMRequest,
-    'system' | 'messages'
-  >;
+  return {
+    system,
+    messages: unifiedConversationToNativeMessages(remaining, onConverted),
+  } satisfies Pick<LLMRequest, 'system' | 'messages'>;
 }

@@ -2,8 +2,12 @@ import path from 'node:path';
 import { z } from 'zod';
 import { parseGrillState } from '@openAwork/agent-core';
 import { TEAM_RUNTIME_LAYER_ORDER, DEFAULT_FIXED_TEAM_MEMBER_SLOTS } from '@openAwork/shared';
-import { validateWorkspacePath } from '../workspace/workspace-paths.js';
+import { isSamePath, validateWorkspacePath } from '../workspace/workspace-paths.js';
 import { upstreamRetryMaxRetriesSchema } from '../provider/upstream-retry-policy.js';
+import { SESSION_CHECKPOINT_PHASES } from './session-checkpoint-types.js';
+
+export { SESSION_CHECKPOINT_PHASES } from './session-checkpoint-types.js';
+export type { SessionCheckpointPhase } from './session-checkpoint-types.js';
 
 const specialtyValues = Array.from(
   new Set([...DEFAULT_FIXED_TEAM_MEMBER_SLOTS.map((slot) => slot.specialty), 'custom']),
@@ -133,6 +137,74 @@ const teamRoleInstanceSchema = z.object({
 /** 会话级权限档位（权限阶梯）：`ask` 默认 / `auto-edit` 文件编辑自动放行 / `yolo` 全部免询问。 */
 const sessionPermissionModeSchema = z.enum(['ask', 'auto-edit', 'yolo']);
 
+/**
+ * 会话进度检查点（checkpoint）。
+ *
+ * 与 `state_status`（此刻在不在跑）和 `last_turn_status`（上一轮成没成）正交：
+ * 它回答「做到哪、下一步、卡在哪」，由 agent 通过 `session_checkpoint` 主动写，
+ * 用户也可以在面板里手动修正。
+ *
+ * `updatedAt` / `updatedBy` 只由服务端写入：PATCH 允许客户端带这两个字段是为了
+ * 复用同一份 zod schema，进入合并前会被路由强制覆盖成用户操作。
+ */
+/**
+ * 会话级工作区绑定（WT-02）。
+ *
+ * `root` 与 `workingDirectory` 保持同一路径（兼容旧读取方）；`kind` 区分普通目录与
+ * git worktree。旧会话没有该字段时按普通目录处理，不做回填写库。
+ */
+export const sessionWorkspaceBindingSchema = z
+  .object({
+    root: z.string().min(1).max(4096),
+    kind: z.enum(['directory', 'worktree']),
+    repoRoot: z.string().min(1).max(4096).optional(),
+    branch: z.string().min(1).max(255).optional(),
+    baseRef: z.string().min(1).max(255).optional(),
+    importedAt: z.string().min(1).max(64).optional(),
+  })
+  .strict();
+
+export type SessionWorkspaceBinding = z.infer<typeof sessionWorkspaceBindingSchema>;
+
+export function parseSessionWorkspaceBinding(value: unknown): SessionWorkspaceBinding | null {
+  const parsed = sessionWorkspaceBindingSchema.safeParse(value);
+  return parsed.success ? parsed.data : null;
+}
+
+export function readSessionWorkspaceBinding(
+  metadata: Record<string, unknown>,
+): SessionWorkspaceBinding | null {
+  const normalized = normalizePersistedSessionMetadata(metadata);
+  return parseSessionWorkspaceBinding(normalized['workspace']);
+}
+
+const sessionCheckpointPhaseSchema = z.enum(SESSION_CHECKPOINT_PHASES);
+
+export const sessionCheckpointContentSchema = z
+  .object({
+    phase: sessionCheckpointPhaseSchema,
+    note: z.string().trim().min(1).max(2000),
+    nextStep: z.string().trim().max(500).optional(),
+    blockedReason: z.string().trim().max(500).optional(),
+  })
+  .strict();
+
+export const sessionCheckpointSchema = sessionCheckpointContentSchema
+  .extend({
+    updatedAt: z.number().int().nonnegative(),
+    updatedBy: z.enum(['agent', 'user']),
+  })
+  .strict();
+
+const sessionCheckpointPatchSchema = sessionCheckpointContentSchema
+  .extend({
+    updatedAt: z.number().int().nonnegative().optional(),
+    updatedBy: z.enum(['agent', 'user']).optional(),
+  })
+  .strict();
+
+export type SessionCheckpointRecord = z.infer<typeof sessionCheckpointSchema>;
+
 const sessionMetadataPatchSchema = z
   .object({
     /**
@@ -201,6 +273,7 @@ const sessionMetadataPatchSchema = z
     workingDirectory: z.string().optional(),
     // 权限阶梯的规范键；保留布尔 yoloMode 作为旧写入方的兼容入口（二者在写路径互为投影）。
     permissionMode: sessionPermissionModeSchema.optional(),
+    checkpoint: sessionCheckpointPatchSchema.optional(),
     yoloMode: z.boolean().optional(),
   })
   .strict();
@@ -249,41 +322,112 @@ export function normalizeSshRemoteWorkingDirectory(value: string): string | null
  * 不补写 `permissionMode`；需要档位时统一交给 `resolveSessionPermissionMode`
  * （@openAwork/agent-core）的兜底解析，避免读路径篡改持久化数据。
  */
+function normalizeLocalWorkspaceBinding(
+  metadata: Record<string, unknown>,
+  safeWorkingDirectory: string | null,
+): { metadata: Record<string, unknown>; workingDirectory: string | null } {
+  if (!Object.hasOwn(metadata, 'workspace')) {
+    return { metadata, workingDirectory: safeWorkingDirectory };
+  }
+
+  const binding = parseSessionWorkspaceBinding(metadata['workspace']);
+  const safeBindingRoot = binding ? validateWorkspacePath(binding.root) : null;
+  if (!binding || !safeBindingRoot) {
+    const nextMetadata = { ...metadata };
+    delete nextMetadata['workspace'];
+    return { metadata: nextMetadata, workingDirectory: safeWorkingDirectory };
+  }
+
+  if (safeWorkingDirectory && !isSamePath(safeBindingRoot, safeWorkingDirectory)) {
+    const nextMetadata = { ...metadata };
+    delete nextMetadata['workspace'];
+    return { metadata: nextMetadata, workingDirectory: safeWorkingDirectory };
+  }
+
+  const effectiveRoot = safeWorkingDirectory ?? safeBindingRoot;
+  const rootChanged = binding.root !== effectiveRoot;
+  const workingDirectoryChanged = safeWorkingDirectory !== effectiveRoot;
+  if (!rootChanged && !workingDirectoryChanged) {
+    return { metadata, workingDirectory: effectiveRoot };
+  }
+
+  return {
+    metadata: {
+      ...metadata,
+      workspace: { ...binding, root: effectiveRoot },
+      workingDirectory: effectiveRoot,
+    },
+    workingDirectory: effectiveRoot,
+  };
+}
+
 export function normalizePersistedSessionMetadata(
   metadata: Record<string, unknown>,
 ): Record<string, unknown> {
   const workingDirectory = metadata['workingDirectory'];
-  if (typeof workingDirectory !== 'string') {
+  const hasWorkingDirectory = typeof workingDirectory === 'string';
+  const hasWorkspaceKey = Object.hasOwn(metadata, 'workspace');
+  if (!hasWorkingDirectory && !hasWorkspaceKey) {
     return metadata;
   }
 
   // SSH 远程工作区：workingDirectory 是远端绝对路径，跳过本地 roots 校验，
-  // 仅做 POSIX 归一化。
+  // 仅做 POSIX 归一化。worktree 仅支持本地，SSH 会话上的 workspace 键直接丢弃。
   if (extractSessionSshConnectionId(metadata)) {
+    if (!hasWorkingDirectory) {
+      if (!hasWorkspaceKey) return metadata;
+      const nextMetadata = { ...metadata };
+      delete nextMetadata['workspace'];
+      return nextMetadata;
+    }
     const normalizedRemote = normalizeSshRemoteWorkingDirectory(workingDirectory);
     if (normalizedRemote === null) {
       const nextMetadataWithoutRemote = { ...metadata };
       delete nextMetadataWithoutRemote['workingDirectory'];
+      delete nextMetadataWithoutRemote['workspace'];
       return nextMetadataWithoutRemote;
     }
     if (normalizedRemote === workingDirectory) {
-      return metadata;
+      if (!hasWorkspaceKey) return metadata;
+      const nextMetadata = { ...metadata };
+      delete nextMetadata['workspace'];
+      return nextMetadata;
     }
-    return { ...metadata, workingDirectory: normalizedRemote };
-  }
-
-  const safeWorkingDirectory = validateWorkspacePath(workingDirectory);
-  if (safeWorkingDirectory === workingDirectory) {
-    return metadata;
-  }
-
-  const nextMetadata = { ...metadata };
-  if (!safeWorkingDirectory) {
-    delete nextMetadata['workingDirectory'];
+    const nextMetadata: Record<string, unknown> = {
+      ...metadata,
+      workingDirectory: normalizedRemote,
+    };
+    delete nextMetadata['workspace'];
     return nextMetadata;
   }
 
-  nextMetadata['workingDirectory'] = safeWorkingDirectory;
+  const safeWorkingDirectory = hasWorkingDirectory ? validateWorkspacePath(workingDirectory) : null;
+  const normalizedBinding = normalizeLocalWorkspaceBinding(metadata, safeWorkingDirectory);
+  if (
+    normalizedBinding.metadata === metadata &&
+    normalizedBinding.workingDirectory === safeWorkingDirectory &&
+    safeWorkingDirectory === workingDirectory
+  ) {
+    return metadata;
+  }
+
+  if (normalizedBinding.metadata === metadata) {
+    if (!safeWorkingDirectory) {
+      const nextMetadata = { ...metadata };
+      delete nextMetadata['workingDirectory'];
+      return nextMetadata;
+    }
+    return safeWorkingDirectory === workingDirectory
+      ? metadata
+      : { ...metadata, workingDirectory: safeWorkingDirectory };
+  }
+
+  const nextMetadata = { ...normalizedBinding.metadata };
+  if (!normalizedBinding.workingDirectory) {
+    delete nextMetadata['workingDirectory'];
+  } else {
+    nextMetadata['workingDirectory'] = normalizedBinding.workingDirectory;
+  }
   return nextMetadata;
 }
 
@@ -306,6 +450,24 @@ export function parseSessionMetadataJson(metadataJson: string): Record<string, u
   }
 }
 
+/** 从会话 metadata 读取 checkpoint；缺失 / 形状不符（历史脏数据）返回 null。 */
+export function readSessionCheckpoint(
+  metadata: Record<string, unknown>,
+): SessionCheckpointRecord | null {
+  const parsed = sessionCheckpointSchema.safeParse(metadata['checkpoint']);
+  return parsed.success ? parsed.data : null;
+}
+
+/** 从 `sessions.metadata_json` 读取 checkpoint；解析失败按无 checkpoint 处理。 */
+export function readSessionCheckpointFromJson(
+  metadataJson: string | null | undefined,
+): SessionCheckpointRecord | null {
+  if (!metadataJson) {
+    return null;
+  }
+  return readSessionCheckpoint(parseSessionMetadataJson(metadataJson));
+}
+
 export function hasTeamDefinition(metadata: Record<string, unknown>): boolean {
   const teamDefinition = metadata['teamDefinition'];
   return typeof teamDefinition === 'object' && teamDefinition !== null;
@@ -316,37 +478,50 @@ export function normalizeIncomingSessionMetadata(metadata: Record<string, unknow
   workingDirectory?: string | null;
 } {
   const workingDirectory = metadata['workingDirectory'];
-  if (typeof workingDirectory !== 'string') {
+  const hasWorkingDirectory = typeof workingDirectory === 'string';
+  const hasWorkspaceKey = Object.hasOwn(metadata, 'workspace');
+  if (!hasWorkingDirectory && !hasWorkspaceKey) {
     return { metadata };
   }
 
   // SSH 远程工作区：接受远端绝对路径（POSIX），不要求落在本地 workspace roots。
   if (extractSessionSshConnectionId(metadata)) {
+    if (!hasWorkingDirectory) {
+      if (!hasWorkspaceKey) {
+        return { metadata };
+      }
+      const nextMetadata = { ...metadata };
+      delete nextMetadata['workspace'];
+      return { metadata: nextMetadata };
+    }
     const normalizedRemote = normalizeSshRemoteWorkingDirectory(workingDirectory);
+    const nextMetadata = { ...metadata };
+    delete nextMetadata['workspace'];
     if (normalizedRemote === null) {
-      return { metadata, workingDirectory: null };
+      return { metadata: nextMetadata, workingDirectory: null };
     }
     if (normalizedRemote === workingDirectory) {
-      return { metadata, workingDirectory: normalizedRemote };
+      return { metadata: nextMetadata, workingDirectory: normalizedRemote };
     }
     return {
-      metadata: { ...metadata, workingDirectory: normalizedRemote },
+      metadata: { ...nextMetadata, workingDirectory: normalizedRemote },
       workingDirectory: normalizedRemote,
     };
   }
 
-  const safeWorkingDirectory = validateWorkspacePath(workingDirectory);
-  if (!safeWorkingDirectory) {
-    return { metadata, workingDirectory: null };
+  const safeWorkingDirectory = hasWorkingDirectory ? validateWorkspacePath(workingDirectory) : null;
+  const normalizedBinding = normalizeLocalWorkspaceBinding(metadata, safeWorkingDirectory);
+  const effectiveWorkingDirectory = normalizedBinding.workingDirectory;
+  if (!effectiveWorkingDirectory) {
+    return { metadata: normalizedBinding.metadata, workingDirectory: null };
   }
-
-  if (safeWorkingDirectory === workingDirectory) {
-    return { metadata, workingDirectory: safeWorkingDirectory };
-  }
-
+  const nextMetadata =
+    normalizedBinding.metadata['workingDirectory'] === effectiveWorkingDirectory
+      ? normalizedBinding.metadata
+      : { ...normalizedBinding.metadata, workingDirectory: effectiveWorkingDirectory };
   return {
-    metadata: { ...metadata, workingDirectory: safeWorkingDirectory },
-    workingDirectory: safeWorkingDirectory,
+    metadata: nextMetadata,
+    workingDirectory: effectiveWorkingDirectory,
   };
 }
 
@@ -397,6 +572,11 @@ export function mergeSessionMetadataForUpdate(
 ): { metadata: Record<string, unknown>; workingDirectory?: string | null } {
   const sanitizedCurrentMetadata = normalizePersistedSessionMetadata(currentMetadata);
   const mergedMetadata = { ...sanitizedCurrentMetadata, ...patchMetadata };
+  // 通用 PATCH 修改 workingDirectory 时，旧的 worktree 绑定随之失效（worktree 绑定
+  // 只能由 worktree 导入接口写入，避免普通目录伪装成有 repoRoot/branch 的 worktree）。
+  if (Object.hasOwn(patchMetadata, 'workingDirectory')) {
+    delete mergedMetadata['workspace'];
+  }
   return normalizeIncomingSessionMetadata(
     canonicalizeSessionPermissionMode(mergedMetadata, patchMetadata),
   );

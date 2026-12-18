@@ -57,6 +57,19 @@ const BUILTIN_ENV_TEMPLATE_PATTERN = '.env.*';
 const TOOL_OUTPUT_DIR_RELATIVE = '.openAwork/tool-output';
 const TOOL_OUTPUT_FILE_PATTERN = /^bash_[A-Za-z0-9_-]+\.txt$/;
 
+/**
+ * 用户长输入自动落盘目录（各 workspace 根下的 `.openAwork/user-input`）。
+ *
+ * 网关把超长用户输入写成 `user-input-<hash16>.md` 并在消息 part 上挂文件索引
+ * （见 `services/agent-gateway/src/session/user-input-file-offload.ts`）。模型要按
+ * 索引里的路径用 read / grep 读回原文，因此与 tool-output 一样必须在
+ * **builtin + `.gitignore` 之前**整类放行 —— 否则仓库 `.gitignore` 里的
+ * `.openAwork/` 会让索引指向一个 grep/glob 永远搜不到的文件。
+ * 文件名按内容哈希严格匹配：同目录下其它文件照常走完整判定。
+ */
+const USER_INPUT_DIR_RELATIVE = '.openAwork/user-input';
+const USER_INPUT_FILE_PATTERN = /^user-input-[0-9a-f]{16}\.md$/;
+
 export interface IgnoreRuleSet {
   gitignorePatterns: string[];
   localExcludePatterns: string[];
@@ -284,12 +297,16 @@ export function createAgentIgnoreManager(): AgentIgnoreManager {
     const rel = projectRoot ? relative(projectRoot, filePath).replace(/\\/g, '/') : normalized;
     const base = normalized.split('/').pop() ?? '';
 
-    // 工具落盘产物（见 TOOL_OUTPUT_DIR_RELATIVE 注释）：bash 超限输出的
-    // `bash_*.txt` 跳过 builtin 与 `.gitignore` 两层（仓库的 `.openAwork/` 规则
-    // 正是拦掉它们的元凶），只由显式 agent 策略决定 —— 默认放行，用户仍可在
-    // `.agentignore` / 全局 / runtime 里显式写 ignore 规则覆盖本豁免。
+    // 工具落盘产物（见 TOOL_OUTPUT_DIR_RELATIVE / USER_INPUT_DIR_RELATIVE 注释）：
+    // bash 超限输出的 `bash_*.txt` 与用户长输入的 `user-input-*.md` 跳过 builtin
+    // 与 `.gitignore` 两层（仓库的 `.openAwork/` 规则正是拦掉它们的元凶），只由
+    // 显式 agent 策略决定 —— 默认放行，用户仍可在 `.agentignore` / 全局 /
+    // runtime 里显式写 ignore 规则覆盖本豁免。
     // 目录下其它文件不豁免，照常走完整判定（内置 `.env` 等硬拒绝不得被绕过）。
-    if (rel.startsWith(`${TOOL_OUTPUT_DIR_RELATIVE}/`) && TOOL_OUTPUT_FILE_PATTERN.test(base)) {
+    const isExemptToolArtifact =
+      (rel.startsWith(`${TOOL_OUTPUT_DIR_RELATIVE}/`) && TOOL_OUTPUT_FILE_PATTERN.test(base)) ||
+      (rel.startsWith(`${USER_INPUT_DIR_RELATIVE}/`) && USER_INPUT_FILE_PATTERN.test(base));
+    if (isExemptToolArtifact) {
       let decision = false;
       for (const pattern of [
         ...rules.agentignorePatterns,
