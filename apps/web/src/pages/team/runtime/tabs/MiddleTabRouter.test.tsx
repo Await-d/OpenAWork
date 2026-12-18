@@ -1,8 +1,14 @@
 // @vitest-environment jsdom
 
-import { cleanup, render, screen } from '@testing-library/react';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { TeamPageOfficeScene } from '../../views/TeamPageOfficeScene.js';
 import { renderMiddleTabContent, type MiddleTabRenderArgs } from './MiddleTabRouter.js';
+import routerSource from './MiddleTabRouter.tsx?raw';
+import sceneSource from '../../views/TeamPageOfficeScene.tsx?raw';
 
 const childState = vi.hoisted(() => ({
   health: null as null | {
@@ -373,5 +379,81 @@ describe('renderMiddleTabContent', () => {
       id: 'session-runtime-1',
       title: '运行会话 1',
     });
+  });
+});
+
+/**
+ * 全屏入口按钮交互态与间距守卫（台账 TB-024）。
+ *
+ * 两处「全屏 3D 办公」入口（office tab 的全屏按钮 / 全屏场景的 ESC 关闭按钮）
+ * 原先都把 `background` 写在内联 style 里 —— 内联优先级高于 CSS，直接压掉
+ * `.team-v2-control` 的 hover / active / focus-visible 规则；padding 也落在
+ * 4/8/12/16/20/24/32/48 标尺之外（`6px 10px` / `6px 14px`）。
+ *
+ * 三道断言：
+ *  ① 渲染态：两按钮走 `team-v2-control team-v2-control--surface`、padding `8px 12px`、
+ *     无内联 background，点击回调仍透传；
+ *  ② `?raw` 源文件：button 块内不再出现 background / 标尺外 padding，且确实挂了共享类；
+ *  ③ 共享 CSS 契约：`team-runtime.css` 仍保留 `.team-v2-control` 的 hover / active /
+ *     focus-visible 规则 —— 类名在但规则被删时这条会报红。
+ *
+ * 伪类 / 布局的真实求值属浏览器能力，由当日方案里的 Chromium 验收覆盖。
+ */
+describe('TB-024 · 全屏入口按钮交互态与间距', () => {
+  it('office tab 全屏按钮走 team-v2-control 类而非内联 background，padding 落标尺，点击透传', () => {
+    const onOpenFullscreen = vi.fn();
+    render(renderMiddleTabContent(buildArgs({ middleTab: 'office', onOpenFullscreen })));
+
+    const button = screen.getByRole('button', { name: '全屏 3D 办公场景' });
+    expect(button.className).toBe('team-v2-control team-v2-control--surface');
+    expect(button.style.background).toBe('');
+    expect(button.style.padding).toBe('8px 12px');
+    expect(button.getAttribute('type')).toBe('button');
+
+    fireEvent.click(button);
+    expect(onOpenFullscreen).toHaveBeenCalledTimes(1);
+  });
+
+  it('全屏场景 ESC 关闭按钮走 team-v2-control 类而非内联 background，padding 落标尺，点击透传', () => {
+    const onExitFullscreen = vi.fn();
+    render(
+      <TeamPageOfficeScene
+        officeSceneState={{} as MiddleTabRenderArgs['officeSceneState']}
+        selectedAgentId="agent-1"
+        runtimeStatus="running"
+        selectedSessionTitle="共享会话 A"
+        onSelectAgent={vi.fn()}
+        onExitFullscreen={onExitFullscreen}
+      />,
+    );
+
+    const button = screen.getByRole('button', { name: '关闭全屏' });
+    expect(button.className).toBe('team-v2-control team-v2-control--surface');
+    expect(button.style.background).toBe('');
+    expect(button.style.padding).toBe('8px 12px');
+    expect(button.getAttribute('type')).toBe('button');
+
+    fireEvent.click(button);
+    expect(onExitFullscreen).toHaveBeenCalledTimes(1);
+  });
+
+  it('源文件守卫：两按钮均走共享交互类、无内联 background 与标尺外 padding；CSS 规则仍在', () => {
+    const buttonBlockPattern = /<button[\s\S]*?<\/button>/;
+    for (const source of [routerSource, sceneSource]) {
+      const buttonBlock = buttonBlockPattern.exec(source)?.[0] ?? '';
+      expect(buttonBlock).toContain('className="team-v2-control team-v2-control--surface"');
+      expect(buttonBlock).toContain("padding: '8px 12px'");
+      expect(buttonBlock).not.toMatch(/background\s*:/);
+      expect(source).not.toMatch(/6px (10|14)px/);
+    }
+
+    const teamRuntimeCss = readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), '../styles/team-runtime.css'),
+      'utf8',
+    );
+    expect(teamRuntimeCss).toContain('.team-v2-control--surface {');
+    expect(teamRuntimeCss).toContain('.team-v2-control:hover:not(:disabled)');
+    expect(teamRuntimeCss).toContain('.team-v2-control:active:not(:disabled)');
+    expect(teamRuntimeCss).toContain('.team-v2-control:focus-visible');
   });
 });

@@ -53,12 +53,12 @@ export function TeamPageOfficeScene({
       >
         <button
           type="button"
+          className="team-v2-control team-v2-control--surface"
           onClick={onExitFullscreen}
           style={{
-            padding: '6px 14px',
+            padding: '8px 12px',
             borderRadius: 8,
             border: '1px solid color-mix(in srgb, var(--border-default) 60%, transparent)',
-            background: 'var(--bg-overlay)',
             color: 'var(--fg-strong)',
             fontSize: 12,
             fontWeight: 600,

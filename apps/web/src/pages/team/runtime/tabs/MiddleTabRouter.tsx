@@ -170,6 +170,7 @@ export function renderMiddleTabContent(args: MiddleTabRenderArgs): ReactNode {
           />
           <button
             type="button"
+            className="team-v2-control team-v2-control--surface"
             onClick={onOpenFullscreen}
             aria-label="全屏 3D 办公场景"
             title="全屏（ESC 关闭）"
@@ -177,10 +178,9 @@ export function renderMiddleTabContent(args: MiddleTabRenderArgs): ReactNode {
               position: 'absolute',
               top: 12,
               right: 12,
-              padding: '6px 10px',
+              padding: '8px 12px',
               borderRadius: 8,
               border: '1px solid color-mix(in srgb, var(--border-default) 60%, transparent)',
-              background: 'color-mix(in srgb, var(--bg-overlay) 90%, var(--bg-base))',
               color: 'var(--fg-strong)',
               fontSize: 11,
               fontWeight: 700,
