@@ -255,4 +255,34 @@ describe('mcp settings schemas', () => {
       },
     ]);
   });
+
+  it('preserves per-server timeoutMs for long-running MCP tools', () => {
+    const parsed = mcpServersBodySchema.parse({
+      servers: [
+        {
+          id: 'xiaohongshu',
+          name: 'xiaohongshu',
+          transport: 'sse',
+          url: 'http://127.0.0.1:18060/mcp',
+          enabled: true,
+          timeoutMs: 120_000,
+        },
+      ],
+    });
+
+    expect(parsed.servers[0]).toMatchObject({ id: 'xiaohongshu', timeoutMs: 120_000 });
+    expect(() =>
+      mcpServersBodySchema.parse({
+        servers: [
+          {
+            id: 'bad-timeout',
+            name: 'bad-timeout',
+            transport: 'sse',
+            url: 'http://127.0.0.1:18060/mcp',
+            timeoutMs: 0,
+          },
+        ],
+      }),
+    ).toThrow();
+  });
 });

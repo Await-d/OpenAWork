@@ -35,6 +35,11 @@ const mcpServerConfigSchema = z
     source: mcpServerSourceSchema.optional(),
     enabled: z.boolean().optional(),
     disabledTools: z.array(z.string().trim().min(1).max(160)).max(300).optional(),
+    /**
+     * 单次工具调用超时（毫秒）。缺省走 mcp-client 的 30s 默认值；浏览器自动化等
+     * 长耗时工具（例如小红书发布约 40-60s）可按服务器单独放宽。
+     */
+    timeoutMs: z.number().int().min(1_000).max(600_000).optional(),
     headers: z.record(z.string().trim().min(1).max(160), z.string().max(2000)).optional(),
     oauth: mcpOAuthConfigSchema,
   })
@@ -78,6 +83,7 @@ const mcpServerConfigSchema = z
         : {}),
       enabled: server.enabled ?? true,
       ...(server.disabledTools ? { disabledTools: [...new Set(server.disabledTools)] } : {}),
+      ...(server.timeoutMs !== undefined ? { timeoutMs: server.timeoutMs } : {}),
       ...(server.headers ? { headers: server.headers } : {}),
       ...(server.oauth !== undefined ? { oauth: server.oauth } : {}),
     };

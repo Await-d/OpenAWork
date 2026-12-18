@@ -101,6 +101,8 @@ export interface ConfiguredMCPServer {
   builtinKind?: 'system' | 'virtual' | 'adapter';
   enabled: boolean;
   disabledTools?: string[];
+  /** 单次工具调用超时（毫秒）；缺省由 mcp-client 使用 30s 默认值。 */
+  timeoutMs?: number;
   headers?: Record<string, string>;
   source?: McpServerSource;
   /**
@@ -977,7 +979,12 @@ export async function callMcpToolForSession(
       ) {
         throw new Error('MCP 配置或授权已变化，已阻止调用。');
       }
-      return adapter.callTool(serverId, input.toolName, input.arguments ?? {});
+      return adapter.callTool(
+        serverId,
+        input.toolName,
+        input.arguments ?? {},
+        current.timeoutMs !== undefined ? { timeout: current.timeoutMs } : undefined,
+      );
     },
     resolveMcpCallPoolOptions(server),
   );

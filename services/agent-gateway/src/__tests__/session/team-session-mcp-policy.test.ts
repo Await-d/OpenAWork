@@ -92,6 +92,7 @@ type McpServerSettingFixture = {
   readonly builtin?: boolean;
   readonly enabled: boolean;
   readonly source?: 'user' | 'plugin' | 'system';
+  readonly timeoutMs?: number;
 };
 
 function setUserMcpServers(servers: readonly McpServerSettingFixture[]): void {
@@ -288,5 +289,45 @@ describe('team/session MCP authorization policy', () => {
       isError: false,
     });
     expect(poolMock.withOperationRetryMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('forwards per-server timeoutMs to the MCP adapter callTool', async () => {
+    // Given: a server configured with a longer per-call timeout (e.g. xiaohongshu publish).
+    setUserMcpServers([
+      {
+        id: 'xhs',
+        name: 'xiaohongshu',
+        type: 'sse',
+        url: 'http://127.0.0.1:18060/mcp',
+        enabled: true,
+        source: 'user',
+        timeoutMs: 120_000,
+      },
+    ]);
+
+    const callToolSpy = vi.fn(() => ({
+      content: [{ type: 'text', text: 'published' }],
+      structuredContent: { ok: true as const },
+      isError: false as const,
+    }));
+    poolMock.withOperationRetryMock.mockImplementationOnce(
+      async (_userId, _poolKey, server, operation) =>
+        operation({ listTools: () => [], callTool: callToolSpy } as never, server.id),
+    );
+
+    // When: the tool call runs through the runtime.
+    await callMcpToolForSession(
+      'session-timeout',
+      { serverId: 'xhs', toolName: 'publish_content', arguments: { title: 't' } },
+      { allowedServerIds: ['xhs'] },
+    );
+
+    // Then: the per-server timeout overrides the mcp-client 30s default.
+    expect(callToolSpy).toHaveBeenCalledWith(
+      'xhs',
+      'publish_content',
+      { title: 't' },
+      { timeout: 120_000 },
+    );
   });
 });
