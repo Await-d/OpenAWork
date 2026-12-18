@@ -21,6 +21,7 @@ import {
   isGatewayHealthy,
   isTauriRuntime,
   localGatewayUrl,
+  LOCAL_GATEWAY_READY_TIMEOUT_MS,
   normalizeGatewayUrl,
   parseGatewayPort,
   readDesktopGatewayMode,
@@ -62,8 +63,8 @@ async function startLocalDesktopGatewayWithHealthCheck(
     // 再附上原生探测留下的具体原因，避免用户和排查者只能对着「未通过」猜。
     const probeError = readLastLocalGatewayProbeError();
     throw new Error(
-      `本地网关健康检查未通过（${url.replace(/^https?:\/\//, '')}/health 无响应）。` +
-        '请确认该端口未被其他程序占用（可更换本地端口后重试）；若开启了代理软件，请把 127.0.0.1 / localhost 加入排除列表后重试。' +
+      `本地网关健康检查超时（${url.replace(/^https?:\/\//, '')}/health 未就绪）。` +
+        '首次启动或数据量较大时网关初始化可能需要较长时间；请确认该端口未被其他程序占用（可更换本地端口后重试）；若开启了代理软件，请把 127.0.0.1 / localhost 加入排除列表后重试。' +
         (probeError ? ` 原生探测失败原因：${probeError}` : ''),
     );
   }
@@ -80,7 +81,10 @@ async function startLocalDesktopGatewayWithHealthCheck(
 async function startLocalServerAndWaitHealthy(url: string, port: number): Promise<void> {
   await startDesktopGateway(port);
   if (!(await waitForGatewayHealth(url))) {
-    throw new Error('本地服务端已启动，但健康检查暂未通过。');
+    const probeError = readLastLocalGatewayProbeError();
+    throw new Error(
+      `本地服务端已启动，但健康检查超时。` + (probeError ? ` 原生探测失败原因：${probeError}` : ''),
+    );
   }
 }
 
@@ -291,15 +295,15 @@ function ErrorIcon() {
  * 「启动本地网关」整条流程的**外层看门狗**上限。
  *
  * 这条流程内部的三段等待各自都有硬上界（原生侧 `STARTUP_HEALTH_WAIT_TIMEOUT`
- * 15s、`waitForGatewayHealth` 15s、`authenticate_desktop_gateway` 30s），但那只是
- * 「超时后会 reject」。如果 Tauri IPC 的响应丢失（Rust task 被 drop / panic 后
- * 没有回包），`await` 会**永远挂起**，按钮就永久停在「正在启动并进入…」。
+ * 15s、`waitForGatewayHealth` 本地 180s、`authenticate_desktop_gateway` 30s），
+ * 但那只是「超时后会 reject」。如果 Tauri IPC 的响应丢失（Rust task 被 drop /
+ * panic 后没有回包），`await` 会**永远挂起**，按钮就永久停在「正在启动并进入…」。
  *
  * 与 `App.tsx::useDesktopGatewayBootstrap` 的注释保持同一意图：任何异常都必须
- * 落到可展示的失败态，不允许遮罩/按钮永久停在 starting。此处 45s 明显大于内部
- * 三段之和，留出冷启动余量的同时又能兜住 IPC 悬挂。
+ * 落到可展示的失败态，不允许遮罩/按钮永久停在 starting。看门狗必须大于
+ * 「启动 + 等待」的共享预算（180s）再加一次桌面认证（30s），留出余量。
  */
-const LOCAL_GATEWAY_START_WATCHDOG_MS = 45_000;
+const LOCAL_GATEWAY_START_WATCHDOG_MS = LOCAL_GATEWAY_READY_TIMEOUT_MS + 60_000;
 
 /**
  * 给一个可能永不 settle 的 Promise 套上固定超时。
@@ -390,7 +394,7 @@ function DesktopGatewayOnboarding({ onComplete }: Props) {
           completeLocalDesktopOnboarding,
         ),
         LOCAL_GATEWAY_START_WATCHDOG_MS,
-        '启动本地网关超时（45 秒）。内置网关可能未能启动，请重试；若反复失败请改用「连接远程网关」。',
+        '启动本地网关超时（4 分钟）。内置网关可能未能启动，请重试；若反复失败请改用「连接远程网关」。',
       );
 
       if (localAttemptRef.current !== attempt) {

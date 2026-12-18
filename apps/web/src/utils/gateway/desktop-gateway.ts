@@ -11,13 +11,17 @@ export const DESKTOP_DEFAULT_EMAIL = 'admin@openAwork.local';
  * 旧实现是「次数 × 间隔」(本地 120 × 500ms ≈ 60s),单次探测自身的耗时不计入预算,
  * 用户实际看到的等待时长因此会随探测快慢漂移。现在改为按 deadline 计时:
  * 从 `startedAt` 起算固定上限,探测快慢不影响总时长。
+ *
+ * 本地桌面网关必须给足启动预算：sidecar 启动包含 SQLite 迁移、版本升级维护与
+ * 大数据量裁剪（生产库实测一次启动耗时 74.7s）。15s 预算会让「进程仍在正常启动、
+ * 尚未开始监听」被误判为健康检查失败，界面永远卡在启动失败。
  */
-const LOCAL_GATEWAY_READY_TIMEOUT_MS = 15_000;
+export const LOCAL_GATEWAY_READY_TIMEOUT_MS = 180_000;
 const REMOTE_GATEWAY_READY_TIMEOUT_MS = 30_000;
 const GATEWAY_HEALTH_CHECK_INTERVAL_MS = 500;
 
 export interface WaitForGatewayHealthOptions {
-  /** 固定总超时(毫秒);默认本地 15s / 远程 30s。 */
+  /** 固定总超时(毫秒);默认本地 180s / 远程 30s。 */
   timeoutMs?: number;
   /**
    * 计入超时预算的起点(毫秒时间戳),默认为进入函数时。
@@ -168,9 +172,10 @@ export async function waitForGatewayHealth(
   // 校准剩余预算,而不是累加固定间隔。
   //
   // 判超时也必须**排在探测之后**:调用方传进来的 `startedAt` 会让预算覆盖
-  // `start_gateway` 全程,而原生侧本身就要等到健康(down 15s)。冷启动或首次迁移
-  // 数据库时,预算很容易在 IPC 返回那一刻已经耗尽——此时网关其实已经就绪,先判
-  // deadline 就会一次都不探测直接失败,表现为「网关明明起来了,桌面端报未通过」。
+  // `start_gateway` 全程,而原生侧本身最多等 15s 就返回（超时后进程仍在启动则由
+  // 这里的轮询继续等待）。冷启动或首次迁移数据库时,预算很容易在 IPC 返回那一刻
+  // 已经耗尽——此时网关其实已经就绪,先判 deadline 就会一次都不探测直接失败,
+  // 表现为「网关明明起来了,桌面端报未通过」。
   for (;;) {
     if (await isGatewayHealthy(url)) {
       return true;

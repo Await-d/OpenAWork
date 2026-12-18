@@ -10,6 +10,7 @@ import {
   listLanAddresses,
   localGatewayUrl,
   parseGatewayPort,
+  readLastLocalGatewayProbeError,
   startDesktopGateway,
   stopDesktopGateway,
   waitForGatewayHealth,
@@ -221,7 +222,10 @@ export function DesktopWebAccessSection({
       await startDesktopGateway(targetPort, mode);
       const url = localGatewayUrl(targetPort);
       if (!(await waitForGatewayHealth(url))) {
-        throw new Error('本地网关健康检查失败，请检查端口是否被占用。');
+        const probeError = readLastLocalGatewayProbeError();
+        throw new Error(
+          `本地网关健康检查超时${probeError ? `：${probeError}` : ''}。请检查端口是否被占用。`,
+        );
       }
       const tokens = await authenticateDesktopGateway(url);
       setAuth(tokens.accessToken, DESKTOP_DEFAULT_EMAIL, tokens.refreshToken, tokens.expiresIn);

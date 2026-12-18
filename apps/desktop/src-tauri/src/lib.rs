@@ -1216,9 +1216,41 @@ async fn spawn_gateway_sidecar(
         let guard = state.0.lock().map_err(|e| e.to_string())?;
         guard.child.is_some() && guard.port == Some(port) && guard.bind_host == Some(host)
     };
-    if already_owned && is_local_gateway_healthy(port).await {
-        update_gateway_health(&app, GatewayHealth::Healthy);
-        return Ok(());
+    if already_owned {
+        if is_local_gateway_healthy(port).await {
+            update_gateway_health(&app, GatewayHealth::Healthy);
+            return Ok(());
+        }
+        // 同一个 sidecar 仍在启动中（进程活着但尚未开始监听，例如大数据量首次迁移 /
+        // 版本维护）：**绝不能**杀掉重来——每次页面加载 / 重试都会把启动进度重置，
+        // 启动耗时超过一次等待预算时永远等不到健康。
+        // 这里先共用一段启动等待预算；超时后若进程仍活着就返回 Ok，让前端
+        // waitForGatewayHealth 继续轮询（前端本地预算 180s）。若进程在等待期间退出，
+        // 才落到下面的 spawn 流程重新拉起。
+        let deadline = std::time::Instant::now() + STARTUP_HEALTH_WAIT_TIMEOUT;
+        while std::time::Instant::now() < deadline {
+            tokio::time::sleep(STARTUP_HEALTH_PROBE_INTERVAL).await;
+            let alive = {
+                let state = app.state::<GatewayProcess>();
+                let guard = state.0.lock().map_err(|e| e.to_string())?;
+                guard.child.is_some() && guard.port == Some(port)
+            };
+            if !alive {
+                break;
+            }
+            if is_local_gateway_healthy(port).await {
+                update_gateway_health(&app, GatewayHealth::Healthy);
+                return Ok(());
+            }
+        }
+        let still_alive = {
+            let state = app.state::<GatewayProcess>();
+            let guard = state.0.lock().map_err(|e| e.to_string())?;
+            guard.child.is_some() && guard.port == Some(port)
+        };
+        if still_alive {
+            return Ok(());
+        }
     }
 
     update_gateway_health(&app, GatewayHealth::Starting);
@@ -1269,31 +1301,37 @@ async fn spawn_gateway_sidecar(
     // - 被其他程序占用：立即失败并给出可操作提示，避免 spawn 后等待超时，
     //   最终只在前端看到误导性的「健康检查未通过」。
     if port_has_listener(port).await {
-        if !is_local_gateway_healthy(port).await {
-            update_gateway_health(&app, GatewayHealth::Failed);
-            return Err(format!(
-                "端口 {port} 已被占用（该端口上不是健康的 OpenAWork 网关），无法启动本地网关。\n\n\
-                 请关闭占用该端口的程序，或在启动向导 / 桌面设置中改用其他端口（例如 3000）。"
-            ));
-        }
+        let was_healthy = is_local_gateway_healthy(port).await;
 
         // 端口已经被占用时，**不能**直接 adopt：adopt 只写 `guard.port`、不写 `guard.child`，
         // 之后 `stop_gateway` 就没有 child 句柄可以 kill，表现为「关了还能访问 Web」。
         // 正确做法：如果占用方是带我们 desktop auth token 的 sidecar（通常是上次崩溃残留
         // 的孤儿），先请它通过 `/__internal/shutdown` 优雅退出；等端口释放后再 spawn 一个
         // 由本次桌面持有 CommandChild 句柄的新 sidecar。
-        let _ = request_sidecar_shutdown(port, &desktop_auth_token).await;
-        if !wait_for_port_released(port, Duration::from_secs(3)).await
-            || !wait_for_port_free(port, Duration::from_secs(2)).await
-        {
+        //
+        // 非健康占用方也要尝试 shutdown 一次：它可能是本机 OpenAWork sidecar 的异常 / 启动中
+        // 残留（认我们的 token），只有退不掉时才判定为其他程序占用——否则会把「自己的
+        // 残留进程」误报成「端口被其他程序占用」。
+        let shutdown_accepted = request_sidecar_shutdown(port, &desktop_auth_token).await;
+        if was_healthy || shutdown_accepted {
+            if !wait_for_port_released(port, Duration::from_secs(3)).await
+                || !wait_for_port_free(port, Duration::from_secs(2)).await
+            {
+                update_gateway_health(&app, GatewayHealth::Failed);
+                return Err(format!(
+                    "端口 {port} 已被占用，无法启动网关。\n\n\
+                     可能原因：上一次 OpenAWork 未正常退出，残留进程仍在占用端口。\n\n\
+                     解决方案：\n\
+                     1. 关闭占用端口的程序\n\
+                     2. 重启电脑释放残留端口\n\
+                     3. 更换其他端口"
+                ));
+            }
+        } else {
             update_gateway_health(&app, GatewayHealth::Failed);
             return Err(format!(
-                "端口 {port} 已被占用，无法启动网关。\n\n\
-                 可能原因：上一次 OpenAWork 未正常退出，残留进程仍在占用端口。\n\n\
-                 解决方案：\n\
-                 1. 关闭占用端口的程序\n\
-                 2. 重启电脑释放残留端口\n\
-                 3. 更换其他端口"
+                "端口 {port} 已被占用（该端口上不是健康的 OpenAWork 网关），无法启动本地网关。\n\n\
+                 请关闭占用该端口的程序，或在启动向导 / 桌面设置中改用其他端口（例如 3000）。"
             ));
         }
     }
@@ -1331,6 +1369,15 @@ async fn spawn_gateway_sidecar(
         .env("OPENAWORK_DESKTOP_AUTH_TOKEN", desktop_auth_token.clone())
         .env("OPENAWORK_DESKTOP_CONTROL_TOKEN", desktop_auth_token)
         .env("OPENAWORK_DATA_DIR", data_dir.to_string_lossy().to_string())
+        // 桌面端 sidecar 的端口 / 数据目录由桌面端（GATEWAY_PORT / OPENAWORK_DATA_DIR）
+        // 决定，不能读取全局引导配置（%APPDATA%/OpenAWork/gateway-bootstrap.json）：
+        // 那里若残留旧的 port / dataDir（例如以前连过远端网关时写过），会静默覆盖桌面
+        // 端选择的端口，表现为「健康检查一直超时 / 连不上本地网关」。这里把引导配置
+        // 隔离到数据目录内，保持桌面端环境变量为唯一权威来源。
+        .env(
+            "OPENAWORK_BOOTSTRAP_PATH",
+            data_dir.join("gateway-bootstrap.json").to_string_lossy().to_string(),
+        )
         .env("OPENAWORK_APP_VERSION", app_version)
         // 让 sidecar 监视 Tauri 主进程；主进程被强杀 / 系统崩溃 / 安装器卸载
         // 时未走 RunEvent::Exit 的场景下，sidecar 自我退出避免变孤儿。

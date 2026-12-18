@@ -90,6 +90,7 @@ import {
   isTauriRuntime,
   localGatewayUrl,
   readDesktopGatewayMode,
+  readLastLocalGatewayProbeError,
   startDesktopGateway,
   waitForGatewayHealth,
 } from './utils/gateway/desktop-gateway.js';
@@ -318,7 +319,7 @@ function useDesktopGatewayBootstrap(
             const startedAt = Date.now();
             await startDesktopGateway(port, webExposeLan ? 'lan' : 'localhost');
             if (!(await waitForGatewayHealth(localUrl, { startedAt }))) {
-              throw new Error('本地 Gateway 健康检查失败');
+              throw new Error(describeLocalGatewayHealthFailure());
             }
           }
 
@@ -427,6 +428,11 @@ async function readIdleLockMinutesOnce(): Promise<number | null | undefined> {
     // 获取失败则不启用空闲锁。
     return undefined;
   }
+}
+
+function describeLocalGatewayHealthFailure(): string {
+  const probeError = readLastLocalGatewayProbeError();
+  return probeError ? `本地 Gateway 健康检查超时：${probeError}` : '本地 Gateway 健康检查超时';
 }
 
 async function runBootstrapOnce(ctx: {

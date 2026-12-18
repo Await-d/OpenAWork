@@ -3,6 +3,7 @@ import {
   authenticateDesktopGateway,
   gatewayBindHost,
   isGatewayHealthy,
+  LOCAL_GATEWAY_READY_TIMEOUT_MS,
   pickDesktopFolder,
   readLastLocalGatewayProbeError,
   waitForGatewayHealth,
@@ -114,6 +115,12 @@ describe('authenticateDesktopGateway', () => {
 });
 
 describe('waitForGatewayHealth(固定总超时)', () => {
+  it('本地默认就绪预算足以覆盖大数据量初始化（≥120s）', () => {
+    // sidecar 启动包含 SQLite 迁移 / 版本维护 / 大表裁剪，生产库实测一次启动 74.7s。
+    // 旧的 15s 预算会把仍在正常启动的网关误判为失败。
+    expect(LOCAL_GATEWAY_READY_TIMEOUT_MS).toBeGreaterThanOrEqual(120_000);
+  });
+
   it('网关已就绪时立即通过,不耗完整个预算', async () => {
     // jsdom 的 window 没有 __TAURI__ → isTauriRuntime() 为 false,走 HTTP 探测分支。
     vi.stubGlobal(
