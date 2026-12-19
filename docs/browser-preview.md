@@ -97,6 +97,11 @@
 | `DESKTOP_AUTOMATION=1`              | 兼容别名；桌面端 sidecar 一直注入它，同时会启用 Agent 的 `desktop_automation` 工具（Web / 服务器部署也可显式开启） |
 | `BROWSER_LIVE_IDLE_TTL_MS`          | 会话空闲回收毫秒数，默认 `120000`                                                                                  |
 | `BROWSER_LIVE_FRAME_ACK_TIMEOUT_MS` | 单帧 ack watchdog **上限**毫秒数，默认 `4000`（实测往返低时自动收紧）                                              |
+| `OPENAWORK_BROWSER_HEADED=1`        | 调试浏览器以有头（可见窗口）启动，默认无头；访问 Cloudflare 等风控站点时用于通过挑战页，需要桌面环境 / DISPLAY     |
+
+浏览器上下文状态（cookies / localStorage）按「用户 + 会话作用域」持久化到
+`<网关数据目录>/browser-live/profiles/<hash>.json`（0600）：关闭会话时原子写回，下次同作用域
+启动自动恢复，登录态与已通过的验证不必每次重来。文件不存在或损坏时按空状态启动。
 
 关闭时 `GET /browser-live/status` 返回 `available: false` + disabled-runtime reason，
 前端显示开关提示（见 §4），面板自动留在 iframe 回退。
@@ -477,13 +482,15 @@ FPS 对照必须使用持续产生 damage 的动画页；`about:blank` 或纯静
 远程网关下可能只有个位数 fps。因此预览提供两条通道，由工具栏显示器图标切换（偏好持久化到
 `NATIVE_RENDER_KEY`）：
 
-|                 | 实时画面（缺省）                             | 原生渲染                                                   |
-| --------------- | -------------------------------------------- | ---------------------------------------------------------- |
-| 画面            | 网关 Chromium 的 screencast，画进 canvas     | 本地 iframe / Tauri 原生 webview，浏览器原生合成           |
-| 帧率 / 输入     | 受编码 + 传输 + 解码限制，输入多一次往返     | 60fps，输入直达页面                                        |
-| 地址同步        | CDP `nav` 事件，跨域页面也准确               | 跨域页面读不到 `location`，地址栏不跟随                    |
-| 后退 / 前进     | CDP `goBack` / `goForward`（保留 SPA state） | 前端历史定向导航（整页重载；跨域 iframe 禁止访问 history） |
-| 拾取 / 设备模拟 | 可用                                         | 不可用（画面不经过 canvas）                                |
+|                 | 实时画面（缺省）                         | 原生渲染                                                   |
+| --------------- | ---------------------------------------- | ---------------------------------------------------------- |
+| 画面            | 网关 Chromium 的 screencast，画进 canvas | 本地 iframe / Tauri 原生 webview，浏览器原生合成           |
+| 帧率 / 输入     | 受编码 + 传输 + 解码限制，输入多一次往返 | 60fps，输入直达页面                                        |
+| 地址同步        | CDP `nav` 事件，跨域页面也准确           | 跨域页面读不到 `location`，地址栏不跟随                    |
+| 后退 / 前进     | 按标签自身历史定向导航（每标签独立）     | 前端历史定向导航（整页重载；跨域 iframe 禁止访问 history） |
+| 拾取 / 设备模拟 | 可用                                     | 不可用（画面不经过 canvas）                                |
+
+- **后退 / 前进按标签自己的历史导航（不能下发远端 `goBack` / `goForward`）**：实时分支每个会话只有一个远端页面，网关的 `control.goBack` / `goForward` 操作的是远端那条**跨标签共享**的历史栈。打开新标签后点后退会退到上一个标签的页面，再经 `nav` 回报写进新标签的 history——各标签的后退 / 前进记录就混在一起。现在 `BuiltInBrowser` 的 `goBack` / `goForward`（含 `CdpLiveEngine` 的 Alt/⌘+←/→ 快捷键回调）一律按当前标签的 `history` / `historyIndex` 移动指针、改 `url`，再由引擎下发 `navigate` 到目标地址（代价是后退不再保留 SPA state）。按钮可用态同样只看当前标签自己的历史（新标签的 `history` 只有当前页，两个按钮都不可点）。实时分支的 `nav` 回报写回标签时传 `applyNavigatedUrl(..., { reuseExistingEntry: false })`：页面内跳回历史里已有的地址属于新导航，必须截断前进分支并压入条目，不能把指针拉回去。回归：`BuiltInBrowser.test.tsx` 的「标签历史隔离（实时分支）」、`browser-tab-nav.test.ts`、`cdp-live-engine.test.tsx` 的 Alt+←/→ 用例。
 
 原生渲染下网关侧页面仍由 `useBrowserLiveNavigation` 跟随 URL，因此**控制台 / 网络采集**继续
 可用——但采集的是独立页面实例，与本地表面不共享 cookie / 登录态（§2.2）。实时画面连续 3 个采样窗口低于 8fps 时，画面顶部会出现「切换原生渲染」提示条——这是

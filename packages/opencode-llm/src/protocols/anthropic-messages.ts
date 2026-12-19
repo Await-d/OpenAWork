@@ -1588,7 +1588,12 @@ const providerErrorMessage = (event: AnthropicEvent): string => {
 // Anthropic reports transient upstream conditions as typed stream errors.
 // Preserve their retryability so the caller's retry policy can act on them
 // instead of treating every `error` event as terminal.
-const ANTHROPIC_RETRYABLE_ERRORS = new Set(['overloaded_error', 'rate_limit_error']);
+const ANTHROPIC_RETRYABLE_ERRORS = new Set([
+  'overloaded_error',
+  'rate_limit_error',
+  // Anthropic 的 5xx 服务器错误类型；流内出现时同样按瞬时故障重试。
+  'api_error',
+]);
 
 const onError = (state: ParserState, event: AnthropicEvent): StepResult => [
   state,

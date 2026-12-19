@@ -4,6 +4,51 @@ import {
   compactionSettingsSchema,
   readCompactionSettings,
 } from '../../compaction/compaction-policy.js';
+import {
+  hasReachedAutoCompactionThreshold,
+  resolveCompactionThreshold,
+} from '../../compaction/compaction-parity-contract.js';
+
+describe('自动压缩阈值', () => {
+  it.each([
+    [31_999, 4_799],
+    [32_000, 16_000],
+    [128_000, 19_200],
+    [200_000, 30_000],
+  ])('窗口 %i 保留 %i token', (modelContextWindow, autoCompactBuffer) => {
+    const threshold = resolveCompactionThreshold({
+      modelContextWindow,
+      modelMaxOutputTokens: 1_000,
+    });
+    const limit = modelContextWindow - autoCompactBuffer;
+    expect(threshold).toMatchObject({ autoCompactBuffer, autoCompactThreshold: limit });
+    expect(hasReachedAutoCompactionThreshold({ inputTokens: limit - 1 }, threshold)).toBe(false);
+    expect(hasReachedAutoCompactionThreshold({ inputTokens: limit }, threshold)).toBe(true);
+  });
+
+  it('有效 buffer 替换默认余量；比例只能进一步收紧，并保留输出预算下界', () => {
+    const model = { modelContextWindow: 200_000, modelMaxOutputTokens: 6_000 };
+    expect(resolveCompactionThreshold({ ...model, autoCompactBuffer: '2%' })).toMatchObject({
+      autoCompactBuffer: 6_000,
+      autoCompactThreshold: 194_000,
+    });
+    expect(
+      resolveCompactionThreshold({ ...model, autoCompactThresholdRatio: 0.99 })
+        .autoCompactThreshold,
+    ).toBe(170_000);
+    expect(
+      resolveCompactionThreshold({
+        ...model,
+        autoCompactBuffer: '2%',
+        autoCompactThresholdRatio: 0.8,
+        autoCompactPercentOverride: 75,
+      }).autoCompactThreshold,
+    ).toBe(145_500);
+    expect(
+      resolveCompactionThreshold({ ...model, autoCompactBuffer: 250_000 }).autoCompactThreshold,
+    ).toBe(170_000);
+  });
+});
 
 describe('compaction_policy_v1 的预留余量（buffer）', () => {
   it('accepts a percentage string as the compaction buffer', () => {

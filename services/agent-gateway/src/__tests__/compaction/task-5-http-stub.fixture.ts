@@ -52,6 +52,77 @@ export function createSseBody(text: string, usage?: UsageFixture): string {
   return `${frames.map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join('')}data: [DONE]\n\n`;
 }
 
+export function createCompactionSummary(text: string): string {
+  return `## 主要请求与意图\n${text}`;
+}
+
+export function createAnthropicSseBody(id: string, text: string, usage: UsageFixture): string {
+  const events = [
+    {
+      type: 'message_start',
+      message: {
+        id: `msg_${id}`,
+        type: 'message',
+        role: 'assistant',
+        content: [],
+        model: 'task-5-http-model',
+        stop_reason: null,
+        stop_sequence: null,
+        usage: { input_tokens: usage.promptTokens, output_tokens: 0 },
+      },
+    },
+    { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+    { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } },
+    { type: 'content_block_stop', index: 0 },
+    {
+      type: 'message_delta',
+      delta: { stop_reason: 'end_turn', stop_sequence: null },
+      usage: { output_tokens: usage.completionTokens },
+    },
+    { type: 'message_stop' },
+  ];
+  return events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join('');
+}
+
+export function createResponsesSseBody(id: string, text: string, usage: UsageFixture): string {
+  const itemId = `msg_${id}`;
+  const frames = [
+    {
+      type: 'response.output_item.added',
+      output_index: 0,
+      item: { id: itemId, type: 'message', role: 'assistant', status: 'in_progress' },
+    },
+    {
+      type: 'response.content_part.added',
+      item_id: itemId,
+      output_index: 0,
+      content_index: 0,
+      part: { type: 'output_text', text: '', annotations: [] },
+    },
+    {
+      type: 'response.output_text.delta',
+      item_id: itemId,
+      output_index: 0,
+      content_index: 0,
+      delta: text,
+    },
+    {
+      type: 'response.completed',
+      response: {
+        id: `resp_${id}`,
+        status: 'completed',
+        output: [],
+        usage: {
+          input_tokens: usage.promptTokens,
+          output_tokens: usage.completionTokens,
+          total_tokens: usage.promptTokens + usage.completionTokens,
+        },
+      },
+    },
+  ];
+  return frames.map((frame) => `event: ${frame.type}\ndata: ${JSON.stringify(frame)}\n\n`).join('');
+}
+
 export async function startHttpSseStub(): Promise<HttpSseStub> {
   const responses: HttpStubResponse[] = [];
   const requests: string[] = [];

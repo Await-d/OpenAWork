@@ -1475,7 +1475,25 @@ describe('CdpLiveEngine 键盘与输入法', () => {
     expect(harness.sent).toHaveLength(before);
   });
 
-  it('Alt+← / Alt+→ 映射到预览历史', () => {
+  it('Alt+← / Alt+→ 交给宿主按标签历史导航，不再下发远端 goBack/goForward', () => {
+    const harness = createSessionHarness();
+    const onGoBack = vi.fn();
+    const onGoForward = vi.fn();
+    render(
+      <CdpLiveEngine {...keyboardProps(harness)} onGoBack={onGoBack} onGoForward={onGoForward} />,
+    );
+    const ime = screen.getByLabelText('预览页输入');
+
+    fireEvent.keyDown(ime, { key: 'ArrowLeft', code: 'ArrowLeft', keyCode: 37, altKey: true });
+    expect(onGoBack).toHaveBeenCalledTimes(1);
+    expect(harness.sent.some((message) => message['action'] === 'goBack')).toBe(false);
+
+    fireEvent.keyDown(ime, { key: 'ArrowRight', code: 'ArrowRight', keyCode: 39, altKey: true });
+    expect(onGoForward).toHaveBeenCalledTimes(1);
+    expect(harness.sent.some((message) => message['action'] === 'goForward')).toBe(false);
+  });
+
+  it('未传历史回调（独立使用）时退回远端 goBack / goForward', () => {
     const harness = createSessionHarness();
     render(<CdpLiveEngine {...keyboardProps(harness)} />);
     const ime = screen.getByLabelText('预览页输入');

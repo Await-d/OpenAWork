@@ -319,7 +319,7 @@ border-strong: rgb(15 23 60 / 0.22)
   `--switch-track-off`（开关关闭态轨道）、拖拽柄（用 `emphasis`，默认透明、hover 才显形）。
   这几类不是装饰，淡到看不见就等于坏掉。
 - 全站 1700+ 处描边都挂在 5 个 `--border-*` 变量上，**改 `default` 与 `subtle` 两个数
-  即可整体增/减界面的线量**，其余不用动。定义集中在 `apps/web/src/index.css`。
+  即可整体增/减界面的线量**，其余不用动。定义集中在 `apps/web/src/styles/theme-tokens.css`（经 `apps/web/src/index.css` `@import` 引入）。
 
 ### 图表配色（8 色）
 

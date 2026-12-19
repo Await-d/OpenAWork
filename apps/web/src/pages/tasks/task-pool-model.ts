@@ -26,6 +26,10 @@ export const TASK_POOL_STATUS_LABELS: Record<TaskPoolStatusBucket, string> = {
   running: '进行中',
 };
 
+export function taskPoolItemKey(item: Pick<TaskPoolItemView, 'id' | 'kind'>): string {
+  return `${item.kind}:${item.id}`;
+}
+
 export function taskPoolKindLabel(kind: TaskPoolKind): string {
   return TASK_POOL_KIND_LABELS[kind];
 }

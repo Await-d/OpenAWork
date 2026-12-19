@@ -56,6 +56,9 @@ export type StreamOptions = {
   displayMessage?: string;
   dialogueMode?: DialogueMode;
   inputParts?: InputImageContent[];
+  maxTokens?: number;
+  model?: string;
+  temperature?: number;
   yoloMode?: boolean;
 };
 
@@ -448,6 +451,9 @@ export class MobileGatewayClient {
       ...(options.displayMessage ? { displayMessage: options.displayMessage } : {}),
       ...(dialogueMode ? { dialogueMode } : {}),
       ...(options.inputParts ? { inputParts: options.inputParts } : {}),
+      ...(options.maxTokens !== undefined ? { maxTokens: options.maxTokens } : {}),
+      ...(options.model ? { model: options.model } : {}),
+      ...(options.temperature !== undefined ? { temperature: options.temperature } : {}),
       message,
       ...(options.yoloMode !== undefined ? { yoloMode: options.yoloMode } : {}),
     });

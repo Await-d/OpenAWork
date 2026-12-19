@@ -49,6 +49,21 @@ const NETWORK_ENTRY_ID_PREFIX = 'net-';
 /** 新建实时控制台行的 id 前缀。 */
 const LIVE_CONSOLE_ID_PREFIX = 'live-console-';
 
+/**
+ * 已知无害的第三方控制台噪声：Cloudflare Turnstile 的 widget 生命周期告警。
+ *
+ * Turnstile 自己的 watchdog（每 900ms）发现某个 widget 容器已不在 DOM 中（挑战页
+ * 重建 / SPA 卸载组件没有先调用 `turnstile.remove()`）时会打印这条 warning。
+ * 它是 Turnstile 的自我清理日志，不代表验证失败；控制台面板直接静默跳过。
+ */
+const CLOUDFLARE_TURNSTILE_WIDGET_WARNING =
+  /^\[Cloudflare Turnstile\] Cannot find Widget cf-chl-widget-[a-z0-9_-]+,\s*consider using turnstile\.remove\(\) to clean up a widget\.$/i;
+
+/** 是否是已知无害的第三方控制台警告（当前仅 Cloudflare Turnstile 的 widget 清理提示）。 */
+export function isBenignThirdPartyConsoleWarning(text: string): boolean {
+  return CLOUDFLARE_TURNSTILE_WIDGET_WARNING.test(text.trim());
+}
+
 /** 新建页面异常行的 id 前缀（与改造前 wiring 内联实现一致）。 */
 const LIVE_ERROR_ID_PREFIX = 'live-error-';
 

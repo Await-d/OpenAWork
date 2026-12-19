@@ -13,6 +13,7 @@ import {
   buildSubagentNoticeGroups,
   mergeNoticeGroupsIntoRenderGroups,
 } from '../../conversation-runtime/messages/subagent-notice-groups.js';
+import { groupChatRenderEntries } from '../../conversation-runtime/messages/group-render-entries.js';
 import { useDisplayPreferencesStore } from '../../../stores/settings/display-preferences.js';
 import {
   renderChatMessageContentWithOptions,
@@ -853,6 +854,53 @@ describe('「简洁」档跨消息过程段合并', () => {
     // 其余 11 条消息保留零高度锚点（搜索 / 跳转 / 滚动锚点依赖 data-message-id）。
     expect(container.querySelectorAll('[data-merged-into="round-0"]')).toHaveLength(11);
     expect(container.querySelectorAll('.chat-message-row')).toHaveLength(1);
+  });
+
+  it('压缩提示（正在自动压缩上下文）独占一组，不并进两侧的合并段', () => {
+    useDisplayPreferencesStore.setState({ executionTraceMode: 'minimal' });
+
+    const compactionId = 'assistant_event:compaction:run-1';
+    const compaction = {
+      id: compactionId,
+      role: 'assistant' as const,
+      content: JSON.stringify({
+        type: 'compaction',
+        payload: {
+          title: 'compact',
+          summary: '系统已压缩较早的对话内容。',
+          trigger: 'automatic',
+          phase: 'started',
+        },
+      }),
+      status: 'completed' as const,
+    };
+    const messages = [
+      createProcessRound('round-0'),
+      createProcessRound('round-1'),
+      compaction,
+      createProcessRound('round-2'),
+      createProcessRound('round-3'),
+    ];
+    // 与 `use-chat-render-data` 同口径：压缩消息带 `compaction:<id>` 组身份。
+    const groups = groupChatRenderEntries(
+      messages.map((message) => ({
+        message,
+        ...(message.id === compactionId ? { groupIdentityKey: `compaction:${message.id}` } : {}),
+        renderContent: (currentMessage: ChatMessage) =>
+          renderChatMessageContentWithOptions(currentMessage, { presentationMode: 'chat' }),
+      })),
+    );
+
+    const { container } = renderMinimalGroups(groups);
+
+    // 压缩提示渲染成自己的行（不是合并段尾条锚点、也不是空白锚点）。
+    const compactionRow = container.querySelector(`[data-message-id="${compactionId}"]`);
+    expect(compactionRow).not.toBeNull();
+    expect(compactionRow?.getAttribute('data-merged-into')).toBeNull();
+    expect(compactionRow?.getAttribute('data-blank-in-minimal')).toBeNull();
+    expect(compactionRow?.classList.contains('chat-message-row')).toBe(true);
+    // 两侧各自并成一行折叠头（各 2 轮），压缩卡夹在中间。
+    expect(container.querySelectorAll('.execution-trace-header')).toHaveLength(2);
   });
 
   it('正文过渡语打断合并：正文前后的过程各自成行', () => {

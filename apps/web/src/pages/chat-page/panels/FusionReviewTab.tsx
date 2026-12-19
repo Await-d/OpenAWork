@@ -38,8 +38,9 @@ import { useReviewPanelFileActions } from './use-review-panel-file-actions.js';
 import {
   buildReviewCommentCounts,
   computeReviewCommentAnchorHash,
-  reanchorReviewComments,
+  reanchorReviewCommentsAcrossFiles,
   selectCommentsForTarget,
+  type ReviewCommentFileContent,
   type ReviewPanelCommentTarget,
 } from './review-comment-anchor.js';
 import { sendReviewComments } from './review-comment-send.js';
@@ -148,15 +149,31 @@ export function FusionReviewTab({
   useEffect(() => {
     setCommentTarget(null);
   }, [selectedGroup?.file]);
+  /**
+   * 全部文件的当前 diff 内容（不按 changeScope 过滤）。
+   *
+   * 批量发送包含所有未解决评论，因此重锚定必须覆盖所有文件，而不能只看当前选中的
+   * 文件；否则其它文件在被再次修改后会以过期的 `ok` 行号发回会话。
+   */
+  const allFileCommentContents = useMemo(() => {
+    if (activeState.kind !== 'ready') {
+      return new Map<string, ReviewCommentFileContent>();
+    }
+    const allGroups = groupReviewPanelFiles(selectReviewPanelFiles(activeState.projection, 'all'));
+    return new Map<string, ReviewCommentFileContent>(
+      allGroups.map((group) => [
+        group.file,
+        { afterText: group.merged.after ?? '', beforeText: group.merged.before ?? '' },
+      ]),
+    );
+  }, [activeState]);
   const displayedComments = useMemo(
     () =>
-      reanchorReviewComments({
-        afterText: selectedGroup?.merged.after ?? '',
-        beforeText: selectedGroup?.merged.before ?? '',
+      reanchorReviewCommentsAcrossFiles({
         comments: reviewComments.comments,
-        filePath: selectedGroup?.file ?? null,
+        files: allFileCommentContents,
       }),
-    [reviewComments.comments, selectedGroup],
+    [allFileCommentContents, reviewComments.comments],
   );
   const selectedFileCommentCounts = useMemo(
     () => buildReviewCommentCounts(displayedComments, selectedGroup?.file ?? null),

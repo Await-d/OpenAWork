@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { createTeamClient } from '@openAwork/web-client';
-import type { TeamRuntimeSessionRecord, TeamWorkspaceSummary } from '@openAwork/web-client';
+import type {
+  TeamRuntimeReadModel,
+  TeamRuntimeSessionRecord,
+  TeamWorkspaceSummary,
+} from '@openAwork/web-client';
 import { useAuthStore } from '../../stores/auth/auth.js';
 import { subscribeSessionListRefresh } from '../../utils/session/session-list-events.js';
 
@@ -11,6 +15,7 @@ export interface TeamSidebarSession {
   stateStatus: string;
   workspacePath: string | null;
   teamWorkspaceId: string | null;
+  paused?: boolean;
 }
 
 export interface TeamWorkspaceGroup {
@@ -23,6 +28,8 @@ export interface UseTeamSidebarSessionsResult {
   sessions: TeamSidebarSession[];
   workspaceGroups: TeamWorkspaceGroup[];
   workspaces: TeamWorkspaceSummary[];
+  /** 完整团队运行时快照（含澄清、handoff、任务组），供首页等总览视图复用。 */
+  runtime: TeamRuntimeReadModel | null;
   loading: boolean;
   error: string | null;
   refresh: () => void;
@@ -102,6 +109,7 @@ function buildTeamSidebarSignature(
       session.stateStatus,
       session.workspacePath ?? '',
       session.teamWorkspaceId ?? '',
+      session.paused ? '1' : '0',
     ].join('\u0001'),
   );
   const workspaceParts = workspaces.map((workspace) =>
@@ -123,6 +131,7 @@ export function useTeamSidebarSessions(): UseTeamSidebarSessionsResult {
   const [sessions, setSessions] = useState<TeamSidebarSession[]>([]);
   const [workspaceGroups, setWorkspaceGroups] = useState<TeamWorkspaceGroup[]>([]);
   const [workspaces, setWorkspaces] = useState<TeamWorkspaceSummary[]>([]);
+  const [runtime, setRuntime] = useState<TeamRuntimeReadModel | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
@@ -158,6 +167,7 @@ export function useTeamSidebarSessions(): UseTeamSidebarSessionsResult {
       setSessions([]);
       setWorkspaceGroups([]);
       setWorkspaces([]);
+      setRuntime(null);
       setLoading(false);
       setError(null);
       return;
@@ -185,6 +195,7 @@ export function useTeamSidebarSessions(): UseTeamSidebarSessionsResult {
         if (!runtimeResult.ok || !runtimeResult.runtime) {
           listSignatureRef.current = '';
           setWorkspaces(nextWorkspaces);
+          setRuntime(null);
           setError(runtimeResult.errorMessage ?? '加载团队会话失败');
           setSessions([]);
           setWorkspaceGroups(buildWorkspaceGroups([], nextWorkspaces));
@@ -201,6 +212,7 @@ export function useTeamSidebarSessions(): UseTeamSidebarSessionsResult {
             stateStatus: session.stateStatus,
             workspacePath: session.workspacePath,
             teamWorkspaceId: parseTeamWorkspaceIdFromMetadata(session.metadataJson),
+            paused: session.paused === true,
           }))
           .sort((left, right) => {
             const leftTime = new Date(left.updatedAt).getTime() || 0;
@@ -208,6 +220,7 @@ export function useTeamSidebarSessions(): UseTeamSidebarSessionsResult {
             return rightTime - leftTime;
           });
 
+        setRuntime(runtimeResult.runtime);
         const nextSignature = buildTeamSidebarSignature(nextSessions, nextWorkspaces);
         if (nextSignature !== listSignatureRef.current) {
           listSignatureRef.current = nextSignature;
@@ -223,6 +236,7 @@ export function useTeamSidebarSessions(): UseTeamSidebarSessionsResult {
         }
         listSignatureRef.current = '';
         setError(caught instanceof Error ? caught.message : '网络异常，加载团队会话失败。');
+        setRuntime(null);
         setSessions([]);
         setWorkspaceGroups([]);
         setLoading(false);
@@ -235,5 +249,5 @@ export function useTeamSidebarSessions(): UseTeamSidebarSessionsResult {
 
   useEffect(() => subscribeSessionListRefresh(refresh), [refresh]);
 
-  return { sessions, workspaceGroups, workspaces, loading, error, refresh };
+  return { sessions, workspaceGroups, workspaces, runtime, loading, error, refresh };
 }

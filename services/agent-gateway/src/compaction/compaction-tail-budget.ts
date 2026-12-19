@@ -25,7 +25,7 @@ import { estimateTokensWithCjkWeight } from '../routes/stream-model-request.js';
  * compaction rounds, especially for long multi-step tasks. */
 export const MIN_PRESERVE_RECENT_TOKENS = 10_000;
 export const MAX_PRESERVE_RECENT_TOKENS = 40_000;
-export const DEFAULT_AUTOMATIC_PRESERVE_RECENT_TOKENS = 13_000;
+export const DEFAULT_AUTOMATIC_PRESERVE_RECENT_TOKENS = 15_000;
 export const DEFAULT_AUTOMATIC_TAIL_TURNS = 4;
 
 type ToolResultContent = Extract<Message['content'][number], { type: 'tool_result' }>;

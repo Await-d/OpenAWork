@@ -267,6 +267,10 @@ export function buildFilesystemParameters(name: string): ToolParameters | undefi
             type: 'string',
             description: '变更文件路径，可以是相对于工作区根的路径或工作区内的绝对路径',
           },
+          force: {
+            type: 'boolean',
+            description: '确认覆盖自上次读取后被改动的文件；不传则冲突时拒绝',
+          },
         },
         required: ['path', 'filePath'],
         additionalProperties: false,

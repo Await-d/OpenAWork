@@ -5,6 +5,9 @@
  *   - 缺省 scope（用户级）的渠道拒绝语义**逐字不变**（历史回归）；
  *   - 显式 `scope: 'session'` 在渠道开启管理时走提案流程，且不修改用户级配置。
  */
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type * as DbModule from '../../infra/db.js';
 import type * as SkillsRoutesModule from '../../routes/skills.js';
@@ -13,6 +16,7 @@ import type * as McpAdminModule from '../../mcp/mcp-admin-tools.js';
 
 process.env['DATABASE_URL'] = ':memory:';
 process.env['OPENAWORK_APP_VERSION'] = '0.0.0-test';
+process.env['WORKSPACE_ACCESS_MODE'] = 'unrestricted';
 
 const registryMock = vi.hoisted(() => ({ installMock: vi.fn() }));
 
@@ -116,6 +120,81 @@ describe('skill_manage 会话作用域', () => {
 
     const installed = db.sqliteGet<{ c: number }>('SELECT COUNT(*) AS c FROM installed_skills');
     expect(installed?.c).toBe(0);
+  });
+
+  it('scope=session 时支持 github: 前缀技能（创建提案，不写用户级安装）', async () => {
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn(async (input: string | URL | Request) => {
+      const url =
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === 'https://raw.githubusercontent.com/owner/repo/main/skills/demo/SKILL.md') {
+        return new Response('---\nname: Demo Skill\ndescription: From GitHub\n---\n', {
+          status: 200,
+          headers: { 'content-type': 'text/markdown' },
+        });
+      }
+      return new Response('not found', { status: 404 });
+    }) as typeof fetch;
+    try {
+      const raw = await skillAdmin.runSkillManageTool({
+        userId: USER,
+        sessionId: CH_ON,
+        input: {
+          action: 'install',
+          skillId: 'github:owner/repo/skills/demo',
+          scope: 'session',
+        },
+      });
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      expect(parsed['ok']).toBe(true);
+      expect(parsed['status']).toBe('pending_approval');
+      expect(registryMock.installMock).not.toHaveBeenCalled();
+      const preview = parsed['preview'] as Record<string, unknown>;
+      expect(preview['skillId']).toBe('github:owner/repo/skills/demo');
+      expect(preview['sourceId']).toBe('github:owner/repo');
+      expect(preview['displayName']).toBe('Demo Skill');
+      const installed = db.sqliteGet<{ c: number }>('SELECT COUNT(*) AS c FROM installed_skills');
+      expect(installed?.c).toBe(0);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('scope=session 时支持 local:<目录路径> 技能提案（不写用户级安装）', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'openawork-local-session-skill-'));
+    try {
+      writeFileSync(
+        join(dir, 'skill.yaml'),
+        [
+          'apiVersion: agent-skill/v1',
+          'id: local-session-demo',
+          'name: local-session-demo',
+          'displayName: Local Session Demo',
+          'version: 1.0.0',
+          'description: Local session demo skill',
+          'capabilities: []',
+          'permissions: []',
+          '',
+        ].join('\n'),
+      );
+
+      const raw = await skillAdmin.runSkillManageTool({
+        userId: USER,
+        sessionId: CH_ON,
+        input: { action: 'install', skillId: `local:${dir}`, scope: 'session' },
+      });
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      expect(parsed['ok']).toBe(true);
+      expect(parsed['status']).toBe('pending_approval');
+      expect(registryMock.installMock).not.toHaveBeenCalled();
+      const preview = parsed['preview'] as Record<string, unknown>;
+      expect(preview['skillId']).toBe('local-session-demo');
+      expect(preview['sourceId']).toBe('local-workspace');
+      const installed = db.sqliteGet<{ c: number }>('SELECT COUNT(*) AS c FROM installed_skills');
+      expect(installed?.c).toBe(0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('渠道未开启管理时 scope=session 也被拒绝', async () => {

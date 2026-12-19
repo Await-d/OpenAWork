@@ -3,6 +3,9 @@ import * as SQLite from 'expo-sqlite';
 /** 会话运行态。与网关 `sessions.state_status` 同词表。 */
 export type LocalSessionStateStatus = 'idle' | 'running' | 'paused';
 
+/** 最近一轮的终态结果；`null` 表示没有可报的结果（旧网关同样回落 null）。 */
+export type LocalSessionTurnStatus = 'completed' | 'cancelled' | 'error' | null;
+
 /**
  * 把网关下发的 `state_status` 收窄成枚举。
  *
@@ -17,6 +20,11 @@ export function normalizeLocalSessionStateStatus(
   value: string | undefined,
 ): LocalSessionStateStatus {
   return value === 'running' || value === 'paused' ? value : 'idle';
+}
+
+/** 把网关 `last_turn_status` 收窄成可展示的枚举；未知值回落 null。 */
+export function normalizeLocalSessionTurnStatus(value: unknown): LocalSessionTurnStatus {
+  return value === 'completed' || value === 'cancelled' || value === 'error' ? value : null;
 }
 
 export interface LocalSession {
@@ -34,6 +42,10 @@ export interface LocalSession {
    * 与 Web 侧栏同口径（运行中 / 等待处理）。
    */
   state_status: LocalSessionStateStatus;
+  /** 最近一轮终态（completed / cancelled / error）；error 用于会话列表失败标识。 */
+  last_turn_status: LocalSessionTurnStatus;
+  /** 本地置顶标记（0 / 1）。网关会话列表不含置顶概念，由移动端本地维护。 */
+  pinned: number;
 }
 
 export interface LocalMessage {
@@ -65,7 +77,9 @@ async function ensureSchema(database: SQLite.SQLiteDatabase): Promise<void> {
       draft TEXT NOT NULL DEFAULT '',
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL,
-      state_status TEXT NOT NULL DEFAULT 'idle'
+      state_status TEXT NOT NULL DEFAULT 'idle',
+      last_turn_status TEXT,
+      pinned INTEGER NOT NULL DEFAULT 0
     );
     CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions(updated_at DESC);
   `);
@@ -75,6 +89,12 @@ async function ensureSchema(database: SQLite.SQLiteDatabase): Promise<void> {
     await database.execAsync(
       "ALTER TABLE sessions ADD COLUMN state_status TEXT NOT NULL DEFAULT 'idle'",
     );
+  }
+  if (!columns.some((column) => column.name === 'last_turn_status')) {
+    await database.execAsync('ALTER TABLE sessions ADD COLUMN last_turn_status TEXT');
+  }
+  if (!columns.some((column) => column.name === 'pinned')) {
+    await database.execAsync('ALTER TABLE sessions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0');
   }
 }
 
@@ -106,12 +126,13 @@ async function getDb(): Promise<SQLite.SQLiteDatabase> {
 export async function upsertSession(session: LocalSession): Promise<void> {
   const database = await getDb();
   await database.runAsync(
-    `INSERT INTO sessions (id, title, messages_json, draft, created_at, updated_at, state_status)
-     VALUES (?, ?, ?, ?, ?, ?, ?)
+    `INSERT INTO sessions (id, title, messages_json, draft, created_at, updated_at, state_status, last_turn_status, pinned)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(id) DO UPDATE SET
        title = excluded.title,
        updated_at = excluded.updated_at,
-       state_status = excluded.state_status`,
+       state_status = excluded.state_status,
+       last_turn_status = excluded.last_turn_status`,
     session.id,
     session.title,
     session.messages_json,
@@ -119,6 +140,8 @@ export async function upsertSession(session: LocalSession): Promise<void> {
     session.created_at,
     session.updated_at,
     session.state_status,
+    session.last_turn_status,
+    session.pinned ? 1 : 0,
   );
 }
 
@@ -129,7 +152,14 @@ export async function getSession(id: string): Promise<LocalSession | null> {
 
 export async function listSessions(): Promise<LocalSession[]> {
   const database = await getDb();
-  return database.getAllAsync<LocalSession>('SELECT * FROM sessions ORDER BY updated_at DESC');
+  return database.getAllAsync<LocalSession>(
+    'SELECT * FROM sessions ORDER BY pinned DESC, updated_at DESC',
+  );
+}
+
+export async function setSessionPinned(sessionId: string, pinned: boolean): Promise<void> {
+  const database = await getDb();
+  await database.runAsync('UPDATE sessions SET pinned = ? WHERE id = ?', pinned ? 1 : 0, sessionId);
 }
 
 export async function saveDraft(sessionId: string, draft: string): Promise<void> {
@@ -161,4 +191,28 @@ export async function appendMessage(sessionId: string, message: LocalMessage): P
 export async function deleteSession(id: string): Promise<void> {
   const database = await getDb();
   await database.runAsync('DELETE FROM sessions WHERE id = ?', id);
+}
+
+export async function deleteSessions(ids: string[]): Promise<void> {
+  if (ids.length === 0) return;
+  const database = await getDb();
+  for (const id of ids) {
+    await database.runAsync('DELETE FROM sessions WHERE id = ?', id);
+  }
+}
+
+export async function renameSession(sessionId: string, title: string): Promise<void> {
+  const database = await getDb();
+  await database.runAsync(
+    'UPDATE sessions SET title = ?, updated_at = ? WHERE id = ?',
+    title,
+    Date.now(),
+    sessionId,
+  );
+}
+
+/** 用户打开失败会话并确认看过之后，清掉本地红点（网关侧 ack 成功后再调用）。 */
+export async function clearSessionTurnFailure(sessionId: string): Promise<void> {
+  const database = await getDb();
+  await database.runAsync('UPDATE sessions SET last_turn_status = NULL WHERE id = ?', sessionId);
 }

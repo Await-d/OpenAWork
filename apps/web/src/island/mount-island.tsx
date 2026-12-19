@@ -1,5 +1,8 @@
 import { createRoot } from 'react-dom/client';
 import { IslandApp } from './IslandApp.js';
+import { applyIslandTheme, resolveIslandTheme } from './island-theme.js';
+// 主题 token 与主窗口共用同一份定义；灵动岛不能加载主窗口全局样式（见 island.css 头注释）。
+import '../styles/theme-tokens.css';
 import './island.css';
 
 /**
@@ -17,9 +20,9 @@ export function mountIslandApp(): void {
 
   const html = document.documentElement;
   html.classList.add('island-html');
-  // 灵动岛固定深色玻璃:浮在任意壁纸之上,浅色主题会丢失对比度。
-  html.setAttribute('data-mode', 'dark');
-  html.style.colorScheme = 'dark';
+  // 跟随用户选择的主题：与主窗口同一套 data-theme / data-mode 约定。
+  // 必须在 React 渲染前写入，首帧才能拿到正确的 token。
+  applyIslandTheme(resolveIslandTheme());
   document.body.classList.add('island-page-body');
 
   createRoot(rootElement).render(<IslandApp />);

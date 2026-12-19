@@ -43,6 +43,46 @@ describe('applyNavigatedUrl', () => {
     expect(next.historyIndex).toBe(0);
   });
 
+  it('reuseExistingEntry: false 时地址已在历史中也按新导航压入（实时分支用）', () => {
+    const history = [
+      'http://localhost:5173/a',
+      'http://localhost:5173/b',
+      'http://localhost:5173/c',
+    ];
+    const tab = makeTab({
+      url: 'http://localhost:5173/c',
+      history,
+      historyIndex: 2,
+    });
+
+    const next = applyNavigatedUrl(tab, 'http://localhost:5173/a', 'A', {
+      reuseExistingEntry: false,
+    });
+
+    expect(next.url).toBe('http://localhost:5173/a');
+    expect(next.history).toEqual([...history, 'http://localhost:5173/a']);
+    expect(next.historyIndex).toBe(3);
+  });
+
+  it('reuseExistingEntry: false 时从历史中间前进仍截断旧的前进分支', () => {
+    const tab = makeTab({
+      url: 'http://localhost:5173/b',
+      history: ['http://localhost:5173/a', 'http://localhost:5173/b', 'http://localhost:5173/c'],
+      historyIndex: 1,
+    });
+
+    const next = applyNavigatedUrl(tab, 'http://localhost:5173/a', 'A', {
+      reuseExistingEntry: false,
+    });
+
+    expect(next.history).toEqual([
+      'http://localhost:5173/a',
+      'http://localhost:5173/b',
+      'http://localhost:5173/a',
+    ]);
+    expect(next.historyIndex).toBe(2);
+  });
+
   it('地址没变时只补标题（SPA 在同一 url 上换 title）', () => {
     const tab = makeTab();
 

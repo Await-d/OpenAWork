@@ -68,6 +68,27 @@ const CONSOLE_ARG_MAX_CHARS = 400;
 /** 单条 console 日志拼装后的总长度上限。 */
 const CONSOLE_TEXT_MAX_CHARS = 8_000;
 
+/**
+ * 待 flush 的 console / pageerror 事件上限。
+ *
+ * 页面日志洪峰（dev server 首屏、错误循环）时 CDP 事件可能比 flush 快得多；旧实现
+ * 用无界数组暂存，长生命周期页面会把网关内存越堆越大。超过上限丢弃最旧事件，
+ * 保留最新上下文，同时避免日志风暴把事件循环和 WS 缓冲一起拖垮。
+ */
+export const PENDING_CONSOLE_EVENT_LIMIT = 500;
+export const PENDING_PAGE_ERROR_EVENT_LIMIT = 500;
+
+/** 单轮 flush 最多处理的事件数；超过时让出事件循环，避免日志洪峰阻塞帧转发。 */
+export const CONSOLE_FLUSH_BATCH_LIMIT = 100;
+
+/** 有界入队：超过上限时丢弃最旧事件（保留最新）。 */
+export function pushBoundedPendingEvent<T>(queue: T[], event: T, limit: number): void {
+  queue.push(event);
+  if (queue.length > limit) {
+    queue.splice(0, queue.length - limit);
+  }
+}
+
 /** `preview.properties` 最多展开几项，超出用 `…` 收尾。 */
 const CONSOLE_PREVIEW_MAX_PROPS = 20;
 
@@ -657,6 +678,7 @@ export class BrowserLiveSession {
       engine: this.options.engine ?? 'chromium',
       launchOptions: this.options.launchOptions,
       contextOptions: this.options.contextOptions,
+      storageStatePath: this.options.storageStatePath,
     });
 
     try {
@@ -1243,12 +1265,16 @@ export class BrowserLiveSession {
       // text 与 stack 来自同一个 CDP 事件，天然属于同一条日志：不需要 FIFO 配对，
       // 也不存在「同 level 连续多条时错配」这类失败模式。
       const stack = normalizeCdpCallFrames(payload.stackTrace);
-      this.pendingConsoleEvents.push({
-        level: normalizeConsoleLevel(payload.type ?? 'log'),
-        text: formatConsoleArgs(payload.args),
-        timestamp: Date.now(),
-        stack: stack.length > 0 ? stack : null,
-      });
+      pushBoundedPendingEvent(
+        this.pendingConsoleEvents,
+        {
+          level: normalizeConsoleLevel(payload.type ?? 'log'),
+          text: formatConsoleArgs(payload.args),
+          timestamp: Date.now(),
+          stack: stack.length > 0 ? stack : null,
+        },
+        PENDING_CONSOLE_EVENT_LIMIT,
+      );
       this.scheduleConsoleFlush();
     };
     cdp.on('Runtime.consoleAPICalled', onRuntimeConsole);
@@ -1256,11 +1282,15 @@ export class BrowserLiveSession {
 
     const onRuntimeException = (payload: CdpExceptionThrownEvent): void => {
       const stack = normalizeCdpCallFrames(payload.exceptionDetails?.stackTrace);
-      this.pendingPageErrorEvents.push({
-        message: formatExceptionMessage(payload.exceptionDetails),
-        timestamp: Date.now(),
-        stack: stack.length > 0 ? stack : null,
-      });
+      pushBoundedPendingEvent(
+        this.pendingPageErrorEvents,
+        {
+          message: formatExceptionMessage(payload.exceptionDetails),
+          timestamp: Date.now(),
+          stack: stack.length > 0 ? stack : null,
+        },
+        PENDING_PAGE_ERROR_EVENT_LIMIT,
+      );
       this.scheduleConsoleFlush();
     };
     cdp.on('Runtime.exceptionThrown', onRuntimeException);
@@ -1313,11 +1343,8 @@ export class BrowserLiveSession {
       // 等下一次 timer（那可能永远不会来——`scheduleConsoleFlush` 在 timer 已存在时
       // 会早退）。
       for (;;) {
-        const consoles = this.pendingConsoleEvents.splice(0, this.pendingConsoleEvents.length);
-        const pageErrors = this.pendingPageErrorEvents.splice(
-          0,
-          this.pendingPageErrorEvents.length,
-        );
+        const consoles = this.pendingConsoleEvents.splice(0, CONSOLE_FLUSH_BATCH_LIMIT);
+        const pageErrors = this.pendingPageErrorEvents.splice(0, CONSOLE_FLUSH_BATCH_LIMIT);
         if (consoles.length === 0 && pageErrors.length === 0) {
           return;
         }
@@ -1335,6 +1362,11 @@ export class BrowserLiveSession {
         );
         for (const event of pageErrorEvents) {
           this.emit(event);
+        }
+
+        // 还有积压时先让出事件循环：日志洪峰下不能让 CDP / 帧事件被一条长链饿死。
+        if (this.pendingConsoleEvents.length > 0 || this.pendingPageErrorEvents.length > 0) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 0));
         }
       }
     } finally {

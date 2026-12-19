@@ -254,9 +254,12 @@ describe('createBrowserLiveManager', () => {
     const handle = await manager.acquire('u-1');
 
     expect(handle.session).toBeTruthy();
-    expect(createSession).toHaveBeenCalledWith({
-      launchOptions: { executablePath: SYSTEM_CHROME_EXECUTABLE_PATH },
-    });
+    expect(createSession).toHaveBeenCalledWith(
+      expect.objectContaining({
+        launchOptions: { executablePath: SYSTEM_CHROME_EXECUTABLE_PATH },
+        storageStatePath: expect.any(String),
+      }),
+    );
   });
 
   it('passes the system-brave executablePath into the session launch options', async () => {
@@ -269,9 +272,12 @@ describe('createBrowserLiveManager', () => {
 
     await manager.acquire('u-1');
 
-    expect(createSession).toHaveBeenCalledWith({
-      launchOptions: { executablePath: SYSTEM_BRAVE_EXECUTABLE_PATH },
-    });
+    expect(createSession).toHaveBeenCalledWith(
+      expect.objectContaining({
+        launchOptions: { executablePath: SYSTEM_BRAVE_EXECUTABLE_PATH },
+        storageStatePath: expect.any(String),
+      }),
+    );
   });
 
   it('passes the override executablePath into the session launch options', async () => {
@@ -284,13 +290,16 @@ describe('createBrowserLiveManager', () => {
 
     await manager.acquire('u-1');
 
-    expect(createSession).toHaveBeenCalledWith({
-      launchOptions: { executablePath: OVERRIDE_EXECUTABLE_PATH },
-    });
+    expect(createSession).toHaveBeenCalledWith(
+      expect.objectContaining({
+        launchOptions: { executablePath: OVERRIDE_EXECUTABLE_PATH },
+        storageStatePath: expect.any(String),
+      }),
+    );
   });
 
   it('omits executablePath for managed installs so Playwright validates the revision', async () => {
-    const createSession = vi.fn(() => createFakeSession().session);
+    const createSession = vi.fn((_options: unknown) => createFakeSession().session);
     const manager = createBrowserLiveManager({
       enabled: true,
       probeBrowserAvailability: createProbe(AVAILABLE_PROBE),
@@ -299,7 +308,31 @@ describe('createBrowserLiveManager', () => {
 
     await manager.acquire('u-1');
 
-    expect(createSession).toHaveBeenCalledWith({});
+    const options = createSession.mock.calls[0]?.[0] as
+      { launchOptions?: unknown; storageStatePath?: string } | undefined;
+    expect(options?.launchOptions).toBeUndefined();
+    expect(options?.storageStatePath).toEqual(expect.any(String));
+  });
+
+  it('按用户/作用域隔离持久化浏览器状态路径', async () => {
+    const createSession = vi.fn((_options: unknown) => createFakeSession().session);
+    const manager = createBrowserLiveManager({
+      enabled: true,
+      profileDir: '/tmp/oaw-browser-profiles',
+      probeBrowserAvailability: createProbe(AVAILABLE_PROBE),
+      createSession,
+    });
+
+    await manager.acquire('u-1', '__session__:s-a');
+    await manager.acquire('u-1', '__session__:s-b');
+
+    const paths = createSession.mock.calls.map(
+      (call) => (call[0] as { storageStatePath?: string }).storageStatePath,
+    );
+    expect(paths).toHaveLength(2);
+    expect(paths[0]).toMatch(/^\/tmp\/oaw-browser-profiles\/[a-f0-9]{24}\.json$/);
+    expect(paths[1]).toMatch(/^\/tmp\/oaw-browser-profiles\/[a-f0-9]{24}\.json$/);
+    expect(paths[0]).not.toBe(paths[1]);
   });
 
   /**

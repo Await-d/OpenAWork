@@ -10,7 +10,9 @@ import { WORKSPACE_ROOT } from '../infra/db.js';
 import { formatFileAfterWrite } from './post-write-formatter.js';
 import {
   assertFileWriteBaseline,
+  FileWriteConflictError,
   recordFileBaseline,
+  refreshFileBaseline,
 } from '../session/session-file-conflict-guard.js';
 import {
   assertSessionWorkingDirectory,
@@ -246,6 +248,8 @@ const workspaceCreateDirectoryOutputSchema = z.object({
 const workspaceReviewRevertInputSchema = z.object({
   path: z.string().min(1),
   filePath: z.string().min(1),
+  /** 确认覆盖自上次读取后被改动的文件；不传则冲突时拒绝。 */
+  force: z.boolean().optional(),
 });
 
 const workspaceReviewRevertOutputSchema = z.object({
@@ -1527,12 +1531,20 @@ export async function executeWorkspaceCreateFile(
   const parentPath = resolve(join(safePath, '..'));
   await ensureParentDirectoryForCreate(parentPath);
 
-  const handle = await fsp.open(safePath, 'wx');
+  const handle = await fsp.open(safePath, 'wx').catch((error: unknown) => {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+      throw new FileWriteConflictError(safePath, '文件已存在');
+    }
+    throw error;
+  });
   try {
     await handle.writeFile(input.content, 'utf8');
-  } finally {
-    await handle.close();
+  } catch (error) {
+    await handle.close().catch(() => undefined);
+    await fsp.unlink(safePath).catch(() => undefined);
+    throw error;
   }
+  await handle.close();
   if (sessionId) {
     await recordFileBaseline(sessionId, safePath);
   }
@@ -1619,7 +1631,13 @@ export async function executeWorkspaceReviewRevert(
   // 路由版同一动作（`POST /workspace/review/revert`）早已守卫，两条路径必须同口径。
   assertNotPolicyFilePath('file', absoluteFilePath);
 
+  await assertFileWriteBaseline({
+    sessionId,
+    filePath: absoluteFilePath,
+    force: input.force,
+  });
   await revertWorkspaceReviewPath(safePath, relativeFilePath);
+  await refreshFileBaseline(sessionId, absoluteFilePath);
   return {
     ok: true,
     path: safePath,

@@ -1,0 +1,324 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      name="description"
+      content="OpenAWork 项目画布工作台交互 Demo：跨项目总览、待处理分组，以及进入任务工作区。"
+    />
+    <title>OpenAWork · 画布工作台</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body data-view="canvas">
+    <a class="skip-link" href="#canvas-columns">跳到任务画布</a>
+
+    <aside class="side-rail" aria-label="全局导航">
+      <button
+        type="button"
+        class="rail-logo"
+        data-nav="canvas"
+        aria-label="OpenAWork 工作台"
+        title="OpenAWork 工作台"
+      >
+        O
+      </button>
+      <nav class="rail-nav" aria-label="主导航">
+        <button
+          type="button"
+          class="rail-btn is-active"
+          data-nav="canvas"
+          aria-label="工作台"
+          title="工作台"
+        >
+          <svg
+            viewBox="0 0 24 24"
+            width="17"
+            height="17"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.8"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <rect x="3" y="3" width="7" height="7" rx="1.6" />
+            <rect x="14" y="3" width="7" height="7" rx="1.6" />
+            <rect x="3" y="14" width="7" height="7" rx="1.6" />
+            <rect x="14" y="14" width="7" height="7" rx="1.6" />
+          </svg>
+        </button>
+        <button
+          type="button"
+          class="rail-btn"
+          data-action="open-needs"
+          aria-label="查看待处理"
+          title="待处理"
+        >
+          <svg
+            viewBox="0 0 24 24"
+            width="17"
+            height="17"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.8"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9" />
+            <path d="M10 21h4" />
+          </svg>
+          <span class="rail-badge" id="rail-needs-count">4</span>
+        </button>
+        <button
+          type="button"
+          class="rail-btn"
+          data-action="focus-search"
+          aria-label="搜索任务"
+          title="搜索任务"
+        >
+          <svg
+            viewBox="0 0 24 24"
+            width="17"
+            height="17"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.8"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <circle cx="11" cy="11" r="7" />
+            <path d="m20 20-3.5-3.5" />
+          </svg>
+        </button>
+      </nav>
+      <div class="rail-spacer"></div>
+      <span class="rail-avatar" title="林夏 · 产品策略">林</span>
+    </aside>
+
+    <header class="app-bar">
+      <div class="app-brand">
+        <span class="brand-mark" aria-hidden="true">O</span>
+        <span class="brand-name">OpenAWork</span>
+      </div>
+      <nav class="app-nav" aria-label="工作区视图">
+        <button type="button" class="app-tab is-active" data-nav="canvas" data-nav-tab="canvas">
+          工作台
+        </button>
+        <button type="button" class="app-tab" data-nav="workspace" data-nav-tab="workspace">
+          任务工作区
+        </button>
+      </nav>
+      <div class="app-search" id="app-search-wrap">
+        <svg
+          class="search-glyph"
+          viewBox="0 0 24 24"
+          width="15"
+          height="15"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.9"
+          stroke-linecap="round"
+          aria-hidden="true"
+        >
+          <circle cx="11" cy="11" r="7" />
+          <path d="m20 20-3.5-3.5" />
+        </svg>
+        <input
+          id="global-search"
+          type="search"
+          placeholder="搜索任务、项目或 Agent…"
+          aria-label="搜索任务、项目或 Agent"
+          autocomplete="off"
+          spellcheck="false"
+        />
+        <kbd>Ctrl K</kbd>
+      </div>
+      <div class="app-breadcrumb" id="app-breadcrumb" hidden>
+        <span>工作台</span>
+        <span aria-hidden="true">/</span>
+        <strong id="app-breadcrumb-title">重构团队会话页</strong>
+      </div>
+      <div class="app-right">
+        <button
+          type="button"
+          class="pending-pill"
+          id="pending-pill"
+          data-action="open-needs"
+          aria-label="查看待处理任务"
+        >
+          <span class="pending-dot" aria-hidden="true"></span>
+          <span>待处理</span>
+          <strong id="pending-count">4</strong>
+        </button>
+        <span class="app-user" title="林夏 · 产品策略">林</span>
+      </div>
+    </header>
+
+    <main class="main-shell">
+      <section class="view canvas-view" id="canvas-view" aria-label="跨项目工作台">
+        <header class="canvas-header">
+          <div class="canvas-title-block">
+            <div class="canvas-eyebrow">
+              <span class="eyebrow-dot" aria-hidden="true"></span>跨项目总览
+            </div>
+            <h1>工作台 <span class="canvas-date">12 月 19 日 · 周六</span></h1>
+            <p>所有项目的进展都在这里。需要你处理的任务集中到中间，其他工作按项目安静归档。</p>
+          </div>
+          <div class="canvas-controls" aria-label="画布筛选">
+            <div class="filter-tabs" role="group" aria-label="按状态筛选">
+              <button
+                type="button"
+                class="filter-btn is-active"
+                data-filter="all"
+                aria-pressed="true"
+              >
+                全部 <span class="filter-count" data-count="all">0</span>
+              </button>
+              <button type="button" class="filter-btn" data-filter="needs" aria-pressed="false">
+                待处理 <span class="filter-count" data-count="needs">0</span>
+              </button>
+              <button type="button" class="filter-btn" data-filter="running" aria-pressed="false">
+                在跑 <span class="filter-count" data-count="running">0</span>
+              </button>
+              <button type="button" class="filter-btn" data-filter="done" aria-pressed="false">
+                已完成 <span class="filter-count" data-count="done">0</span>
+              </button>
+            </div>
+            <label class="project-filter-wrap">
+              <span class="sr-only">按项目筛选</span>
+              <select
+                id="project-filter"
+                class="project-select"
+                data-project-filter
+                aria-label="按项目筛选"
+              >
+                <option value="all">全部项目</option>
+              </select>
+            </label>
+          </div>
+        </header>
+
+        <div class="canvas-empty" id="canvas-empty" hidden>
+          <span class="empty-mark" aria-hidden="true">⌕</span>
+          <h2>没有找到匹配的任务</h2>
+          <p>换一个关键词，或者清除筛选后回到完整画布。</p>
+          <button type="button" class="btn-secondary" data-action="clear-filters">清除筛选</button>
+        </div>
+
+        <div class="canvas-columns" id="canvas-columns"></div>
+        <aside class="minimap" id="minimap" aria-label="画布地图"></aside>
+      </section>
+
+      <section
+        class="view workspace-view"
+        id="workspace-view"
+        aria-label="任务工作区"
+        hidden
+      ></section>
+    </main>
+
+    <div class="canvas-composer" id="canvas-composer" aria-label="新建任务">
+      <form class="composer-card" id="canvas-composer-form" novalidate>
+        <div class="composer-top">
+          <span class="composer-label">新会话</span>
+          <span class="composer-auto" title="Demo 会按项目自动归入对应分组">自动归组</span>
+          <span class="composer-local">本地演示</span>
+        </div>
+        <textarea
+          id="canvas-input"
+          class="composer-input"
+          rows="1"
+          placeholder="说一件想做的事，回车就在画布上开工；Alt+Enter 先记下不执行…"
+          aria-label="描述新任务"
+        ></textarea>
+        <div class="composer-bottom">
+          <div class="composer-tools">
+            <span class="tool-icon" aria-hidden="true">＋</span>
+            <select
+              id="composer-project"
+              class="composer-select"
+              data-composer-project
+              aria-label="新任务所属项目"
+            ></select>
+            <span class="tool-chip">Agent · 自动选择</span>
+            <span class="tool-chip tool-chip--ghost">直接做</span>
+          </div>
+          <button
+            type="submit"
+            class="composer-send"
+            aria-label="创建任务"
+            title="创建任务（Enter）"
+          >
+            <svg
+              viewBox="0 0 24 24"
+              width="16"
+              height="16"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2.2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M12 19V5" />
+              <path d="m5 12 7-7 7 7" />
+            </svg>
+          </button>
+        </div>
+      </form>
+    </div>
+
+    <footer class="status-bar" aria-label="工作台状态">
+      <div class="status-left">
+        <span
+          ><i class="status-dot dot-running" aria-hidden="true"></i>在跑
+          <strong id="status-running">0</strong></span
+        >
+        <span
+          ><i class="status-dot dot-needs" aria-hidden="true"></i>等你处理
+          <strong id="status-needs">0</strong></span
+        >
+        <span
+          ><i class="status-dot dot-done" aria-hidden="true"></i>已完成
+          <strong id="status-done">0</strong></span
+        >
+      </div>
+      <div class="status-right">
+        <span>本地 Demo · 模拟数据</span>
+        <span>画布工作台</span>
+      </div>
+    </footer>
+
+    <div class="drawer-backdrop" id="drawer-backdrop" hidden>
+      <aside
+        class="drawer"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="drawer-title"
+        tabindex="-1"
+      >
+        <header class="drawer-head">
+          <div>
+            <span class="drawer-kicker" id="drawer-kicker"></span>
+            <h2 id="drawer-title"></h2>
+          </div>
+          <button
+            type="button"
+            class="drawer-close"
+            data-action="close-drawer"
+            aria-label="关闭详情"
+          >
+            ×
+          </button>
+        </header>
+        <div class="drawer-body" id="drawer-body"></div>
+      </aside>
+    </div>
+
+    <div class="toast" id="toast" role="status" aria-live="polite"></div>
+    <script src="./app.js"></script>
+  </body>
+</html>

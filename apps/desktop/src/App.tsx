@@ -466,7 +466,7 @@ export default function App() {
       <AppDialogHost />
       <AboutDialog />
       <NotificationListener />
-      <IslandReporter />
+      <IslandReporter themeStyle={themeStyle} mode={theme} />
       <Layout>
         <Routes>
           <Route path="/onboarding" element={<Navigate to="/sessions" replace />} />

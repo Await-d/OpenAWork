@@ -4,7 +4,7 @@ import {
   buildUserInputFileIndexText,
   USER_INPUT_FILE_METADATA_KEY,
   type UserInputFileMeta,
-} from '../../message/user-input-file-reference.js';
+} from '@openAwork/shared';
 import type { MessageID, MessageWithParts, PartID } from '../../message/message-v2-schema.js';
 
 function asMessageId(value: string): MessageID {

@@ -13,6 +13,7 @@ import {
   applyConsoleOps,
   consolePayloadToEntry,
   errorPayloadToEntry,
+  isBenignThirdPartyConsoleWarning,
   mapLiveConsoleLevel,
   networkPayloadToExchange,
   nodePayloadToMarkdown,
@@ -54,6 +55,27 @@ describe('mapLiveConsoleLevel', () => {
   it('未知级别按 log 处理', () => {
     expect(mapLiveConsoleLevel('assert')).toBe('log');
     expect(mapLiveConsoleLevel(undefined)).toBe('log');
+  });
+});
+
+describe('isBenignThirdPartyConsoleWarning', () => {
+  it('识别 Cloudflare Turnstile 的 widget 清理告警（含前后空白）', () => {
+    expect(
+      isBenignThirdPartyConsoleWarning(
+        '[Cloudflare Turnstile] Cannot find Widget cf-chl-widget-r2ccy, consider using turnstile.remove() to clean up a widget.',
+      ),
+    ).toBe(true);
+    expect(
+      isBenignThirdPartyConsoleWarning(
+        '  [Cloudflare Turnstile] Cannot find Widget cf-chl-widget-abc_1, consider using turnstile.remove() to clean up a widget.  ',
+      ),
+    ).toBe(true);
+  });
+
+  it('不吞掉其他警告或空文本', () => {
+    expect(isBenignThirdPartyConsoleWarning('[Cloudflare Turnstile] Error 300010')).toBe(false);
+    expect(isBenignThirdPartyConsoleWarning('Something else')).toBe(false);
+    expect(isBenignThirdPartyConsoleWarning('')).toBe(false);
   });
 });
 

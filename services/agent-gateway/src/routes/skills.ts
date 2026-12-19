@@ -35,6 +35,7 @@ import {
   type GitHubRepoConfig,
   type SkillFrontmatter,
 } from '../skill/builtin-registry-sources.js';
+import { installLocalSkillFromDir } from '../skill/local-skills.js';
 
 export { BUILTIN_REGISTRY_SOURCES, type BuiltinRegistrySource };
 
@@ -284,7 +285,7 @@ export function filterSkillEntries(
   });
 }
 
-function dedupeSkillEntries(entries: ReadonlyArray<SkillEntry>): SkillEntry[] {
+export function dedupeSkillEntries(entries: ReadonlyArray<SkillEntry>): SkillEntry[] {
   const deduped = new Map<string, SkillEntry>();
   for (const entry of entries) {
     if (!deduped.has(entry.id)) {
@@ -1152,6 +1153,165 @@ export function createRegistryClient(userId: string): SkillRegistryClientImpl {
   return new SkillRegistryClientImpl(sourceManager);
 }
 
+/** 特殊来源（claude-marketplace:）技能在目录里找不到时的可区分错误（HTTP 映射 404）。 */
+export class SkillInstallNotFoundError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'SkillInstallNotFoundError';
+  }
+}
+
+export interface ResolvedSpecialSkillInstall {
+  skillId: string;
+  sourceId: string;
+  manifest: unknown;
+}
+
+/**
+ * 解析特殊来源技能（`github:` / `claude-marketplace:` 前缀与 `local:<目录路径>`）的安装内容。
+ *
+ * 与 `POST /skills/install` 共用同一套解析逻辑，供 `skill_manage` 工具与会话级
+ * 技能提案复用——保证「对话里装的」与「设置页装的」走同一条链路。
+ * 非特殊来源返回 `null`，调用方应走注册源客户端安装。
+ */
+export async function resolveSpecialSkillInstall(input: {
+  skillId: string;
+  sourceId?: string;
+}): Promise<ResolvedSpecialSkillInstall | null> {
+  const { skillId } = input;
+  const localSkillSuffix = skillId.startsWith('local:') ? skillId.slice('local:'.length) : null;
+  const localSourceSuffix = input.sourceId?.startsWith('local:')
+    ? input.sourceId.slice('local:'.length)
+    : null;
+  if (localSkillSuffix !== null || localSourceSuffix !== null) {
+    const dirPath = localSkillSuffix?.trim() || localSourceSuffix?.trim() || '';
+    if (dirPath.length === 0) {
+      throw new Error('本地技能目录参数无效：请使用 local:<工作区内的目录路径>。');
+    }
+    let record;
+    try {
+      record = await installLocalSkillFromDir(dirPath);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (message.includes('configured workspace roots')) {
+        throw new Error('本地技能目录必须位于已配置的工作区范围内。');
+      }
+      if (message.includes('skill.yaml not found')) {
+        throw new Error('指定目录下未找到 skill.yaml。');
+      }
+      throw error;
+    }
+    return {
+      skillId: record.skillId,
+      sourceId: record.sourceId,
+      manifest: record.manifest,
+    };
+  }
+
+  const isGitHubSource = input.sourceId?.startsWith('github:') || skillId.startsWith('github:');
+  const isClaudeMarketplace =
+    input.sourceId?.startsWith('claude-marketplace:') || skillId.startsWith('claude-marketplace:');
+
+  if (isClaudeMarketplace) {
+    const marketplace = CLAUDE_MARKETPLACES.find((m) => skillId.startsWith(`${m.id}/`));
+    const sourceId = marketplace?.id ?? input.sourceId ?? skillId.split('/')[0]!;
+
+    const skills = await fetchClaudeMarketplaceSkills('').catch((): SkillEntry[] => []);
+    const found = skills.find((s) => s.id === skillId);
+    if (!found) {
+      throw new SkillInstallNotFoundError(SKILLS_ERROR_MESSAGES.marketplaceSkillNotFound);
+    }
+    const pluginName = skillId.split('/').slice(1).join('/');
+    const manifest = {
+      apiVersion: 'agent-skill/v1' as const,
+      id: skillId,
+      name: pluginName || found.name,
+      displayName: found.name,
+      version: '1.0.0',
+      description: found.description,
+      author: found.author ?? 'Anthropic Marketplace',
+      license: 'See source repository',
+      capabilities: ['claude-plugin'],
+      permissions: [] as Array<{ type: string; scope: string; required: boolean }>,
+      references: found.manifestUrl ? [{ type: 'homepage' as const, url: found.manifestUrl }] : [],
+    };
+    return { skillId, sourceId, manifest };
+  }
+
+  if (isGitHubSource) {
+    const matchingSource = BUILTIN_REGISTRY_SOURCES.find(
+      (s) => s.repo && s.enabled && skillId.startsWith(`${s.id}/`),
+    );
+    // Prefer authoritative source id; fall back to input.sourceId; finally
+    // extract `github:owner/repo` from skillId (split takes 2 segments
+    // because the prefix `github:owner` is the first segment).
+    const sourceId =
+      matchingSource?.id ?? input.sourceId ?? skillId.split('/').slice(0, 2).join('/');
+
+    const relPath = matchingSource
+      ? skillId.slice(matchingSource.id.length + 1)
+      : skillId.replace(/^github:[^/]+\/[^/]+\//, '');
+    const owner = matchingSource?.repo?.owner ?? sourceId.split(':')[1]?.split('/')[0] ?? '';
+    const repo = matchingSource?.repo?.repo ?? sourceId.split('/')[1] ?? '';
+    const ref = matchingSource?.repo?.ref ?? 'main';
+
+    const rawUrl = `https://raw.githubusercontent.com/${owner}/${repo}/${ref}/${relPath}/SKILL.md`;
+    let skillContent = '';
+    let fm: SkillFrontmatter = {};
+    try {
+      const mdRes = await fetchWithTimeout(rawUrl, {});
+      if (mdRes.ok) {
+        skillContent = await readResponseTextWithLimit(mdRes, resolveSkillManifestMaxBytes());
+        fm = parseSkillFrontmatter(skillContent);
+      }
+    } catch {
+      // Fallback: use cached entry metadata
+    }
+
+    const skillName = fm.name?.trim() || buildGitHubSkillName(relPath);
+    const manifest = {
+      apiVersion: 'agent-skill/v1' as const,
+      id: skillId,
+      name: skillName,
+      displayName: fm.name?.trim() || skillName,
+      version: '1.0.0',
+      description: fm.description ?? `Skill from ${owner}/${repo}`,
+      author: owner,
+      license: fm.license ?? 'MIT',
+      capabilities: ['general'],
+      permissions: [] as Array<{ type: string; scope: string; required: boolean }>,
+      readme: skillContent,
+    };
+    return { skillId, sourceId, manifest };
+  }
+
+  return null;
+}
+
+/**
+ * 内置技能目录：内置技能 + 内置 GitHub 源 + Claude 市场。
+ *
+ * 供 HTTP `/skills/search` 与 `skill_manage search` 共用——保证设置页能搜到的
+ * github: / claude-marketplace: 技能，模型在对话里也能搜到。
+ */
+export async function searchBuiltInSkillCatalog(params: {
+  query?: string;
+  category?: string;
+}): Promise<SkillEntry[]> {
+  const normalizedQuery = params.query?.trim().toLowerCase() ?? '';
+  const [githubSkills, claudeMarketplaceSkills] = await Promise.all([
+    fetchGitHubSkills(BUILTIN_REGISTRY_SOURCES, normalizedQuery, params.category).catch(
+      (): SkillEntry[] => [],
+    ),
+    fetchClaudeMarketplaceSkills(normalizedQuery).catch((): SkillEntry[] => []),
+  ]);
+  return dedupeSkillEntries([
+    ...claudeMarketplaceSkills,
+    ...githubSkills,
+    ...builtinsToSkillEntries(),
+  ]);
+}
+
 export async function skillsRoutes(app: FastifyInstance): Promise<void> {
   prewarmGitHubSkillsCache();
 
@@ -1190,93 +1350,16 @@ export async function skillsRoutes(app: FastifyInstance): Promise<void> {
       }
       const body = bodyResult.data;
 
-      const isGitHubSource =
-        body.sourceId?.startsWith('github:') || body.skillId.startsWith('github:');
-      const isClaudeMarketplace =
-        body.sourceId?.startsWith('claude-marketplace:') ||
-        body.skillId.startsWith('claude-marketplace:');
-
       try {
         let manifestJson: string;
         let sourceId: string;
         let skillId: string;
 
-        if (isClaudeMarketplace) {
-          skillId = body.skillId;
-          const marketplace = CLAUDE_MARKETPLACES.find((m) => skillId.startsWith(`${m.id}/`));
-          sourceId = marketplace?.id ?? body.sourceId ?? skillId.split('/')[0]!;
-
-          const skills = await fetchClaudeMarketplaceSkills('').catch((): SkillEntry[] => []);
-          const found = skills.find((s) => s.id === skillId);
-          if (!found) {
-            step.fail('claude marketplace skill not found');
-            return reply
-              .status(404)
-              .send({ error: SKILLS_ERROR_MESSAGES.marketplaceSkillNotFound });
-          }
-          const pluginName = skillId.split('/').slice(1).join('/');
-          const manifest = {
-            apiVersion: 'agent-skill/v1' as const,
-            id: skillId,
-            name: pluginName || found.name,
-            displayName: found.name,
-            version: '1.0.0',
-            description: found.description,
-            author: found.author ?? 'Anthropic Marketplace',
-            license: 'See source repository',
-            capabilities: ['claude-plugin'],
-            permissions: [] as Array<{ type: string; scope: string; required: boolean }>,
-            references: found.manifestUrl
-              ? [{ type: 'homepage' as const, url: found.manifestUrl }]
-              : [],
-          };
-          manifestJson = JSON.stringify(manifest);
-        } else if (isGitHubSource) {
-          skillId = body.skillId;
-          const matchingSource = BUILTIN_REGISTRY_SOURCES.find(
-            (s) => s.repo && s.enabled && skillId.startsWith(`${s.id}/`),
-          );
-          // Prefer authoritative source id; fall back to body.sourceId; finally
-          // extract `github:owner/repo` from skillId (split takes 2 segments
-          // because the prefix `github:owner` is the first segment).
-          sourceId =
-            matchingSource?.id ?? body.sourceId ?? skillId.split('/').slice(0, 2).join('/');
-
-          const relPath = matchingSource
-            ? skillId.slice(matchingSource.id.length + 1)
-            : skillId.replace(/^github:[^/]+\/[^/]+\//, '');
-          const owner = matchingSource?.repo?.owner ?? sourceId.split(':')[1]?.split('/')[0] ?? '';
-          const repo = matchingSource?.repo?.repo ?? sourceId.split('/')[1] ?? '';
-          const ref = matchingSource?.repo?.ref ?? 'main';
-
-          const rawUrl = `https://raw.githubusercontent.com/${owner}/${repo}/${ref}/${relPath}/SKILL.md`;
-          let skillContent = '';
-          let fm: SkillFrontmatter = {};
-          try {
-            const mdRes = await fetchWithTimeout(rawUrl, {});
-            if (mdRes.ok) {
-              skillContent = await readResponseTextWithLimit(mdRes, resolveSkillManifestMaxBytes());
-              fm = parseSkillFrontmatter(skillContent);
-            }
-          } catch {
-            // Fallback: use cached entry metadata
-          }
-
-          const skillName = fm.name?.trim() || buildGitHubSkillName(relPath);
-          const manifest = {
-            apiVersion: 'agent-skill/v1' as const,
-            id: skillId,
-            name: skillName,
-            displayName: fm.name?.trim() || skillName,
-            version: '1.0.0',
-            description: fm.description ?? `Skill from ${owner}/${repo}`,
-            author: owner,
-            license: fm.license ?? 'MIT',
-            capabilities: ['general'],
-            permissions: [] as Array<{ type: string; scope: string; required: boolean }>,
-            readme: skillContent,
-          };
-          manifestJson = JSON.stringify(manifest);
+        const special = await resolveSpecialSkillInstall(body);
+        if (special) {
+          skillId = special.skillId;
+          sourceId = special.sourceId;
+          manifestJson = JSON.stringify(special.manifest);
         } else {
           const client = createRegistryClient(user.sub);
           const record = await client.install(body.skillId, {
@@ -1294,6 +1377,10 @@ export async function skillsRoutes(app: FastifyInstance): Promise<void> {
         trackEvent(user.sub, 'skill_installed', { skillId, sourceId });
         return reply.status(201).send(installed);
       } catch (err) {
+        if (err instanceof SkillInstallNotFoundError) {
+          step.fail('claude marketplace skill not found');
+          return reply.status(404).send({ error: err.message });
+        }
         const rawMessage = err instanceof Error ? err.message : String(err);
         const errorMessage =
           rawMessage.trim().length > 0 ? rawMessage : SKILLS_ERROR_MESSAGES.skillInstallFailed;
@@ -1395,32 +1482,20 @@ export async function skillsRoutes(app: FastifyInstance): Promise<void> {
       const limit = query.limit ? Number(query.limit) : 20;
       const offset = query.offset ? Number(query.offset) : 0;
 
-      const [cachedUserSourceResults, officialResults, githubSkills, claudeMarketplaceSkills] =
-        await Promise.all([
-          Promise.resolve(listCachedRegistrySourceSkills(user.sub, query.q, query.category)),
-          client
-            .search({
-              query: query.q,
-              category: query.category as never,
-              sourceIds: [OFFICIAL_REGISTRY_SOURCE.id],
-            })
-            .catch((): SkillEntry[] => []),
-          fetchGitHubSkills(
-            BUILTIN_REGISTRY_SOURCES,
-            (query.q ?? '').toLowerCase(),
-            query.category,
-          ).catch((): SkillEntry[] => []),
-          fetchClaudeMarketplaceSkills((query.q ?? '').toLowerCase()).catch((): SkillEntry[] => []),
-        ]);
+      const [cachedUserSourceResults, officialResults, builtInCatalog] = await Promise.all([
+        Promise.resolve(listCachedRegistrySourceSkills(user.sub, query.q, query.category)),
+        client
+          .search({
+            query: query.q,
+            category: query.category as never,
+            sourceIds: [OFFICIAL_REGISTRY_SOURCE.id],
+          })
+          .catch((): SkillEntry[] => []),
+        searchBuiltInSkillCatalog({ query: query.q, category: query.category }),
+      ]);
 
       const remoteResults = dedupeSkillEntries([...officialResults, ...cachedUserSourceResults]);
-      const builtins = builtinsToSkillEntries();
-      const combined = dedupeSkillEntries([
-        ...remoteResults,
-        ...claudeMarketplaceSkills,
-        ...githubSkills,
-        ...builtins,
-      ]);
+      const combined = dedupeSkillEntries([...remoteResults, ...builtInCatalog]);
       const filtered = filterSkillEntries(combined, query.q, query.category);
       const total = filtered.length;
       const paginated = filtered.slice(offset, offset + limit);
@@ -1805,6 +1880,42 @@ export async function skillsRoutes(app: FastifyInstance): Promise<void> {
           }
         } catch {
           step.succeed(undefined, { source: 'github-fetch-error' });
+        }
+      }
+
+      if (skillId.startsWith('github:')) {
+        const segments = skillId.slice('github:'.length).split('/');
+        const [owner, repo, ...rest] = segments;
+        const relPath = rest.join('/');
+        if (owner && repo && relPath.length > 0) {
+          const rawUrl = `https://raw.githubusercontent.com/${owner}/${repo}/main/${relPath}/SKILL.md`;
+          try {
+            const mdRes = await fetchWithTimeout(rawUrl, {});
+            if (mdRes.ok) {
+              const text = await readResponseTextWithLimit(mdRes, resolveSkillManifestMaxBytes());
+              const fm = parseSkillFrontmatter(text);
+              const name = fm.name ?? buildGitHubSkillName(relPath);
+              step.succeed(undefined, { source: 'github' });
+              return reply.send({
+                id: skillId,
+                name,
+                displayName: name,
+                version: '1.0.0',
+                description: fm.description ?? `Skill from ${owner}/${repo}`,
+                category: 'other',
+                sourceId: `github:${owner}/${repo}`,
+                tags: [owner, repo],
+                author: owner,
+                readme: text,
+                license: fm.license ?? '',
+                permissions: [],
+                downloads: 0,
+                verified: false,
+              });
+            }
+          } catch {
+            step.succeed(undefined, { source: 'github-fetch-error' });
+          }
         }
       }
 

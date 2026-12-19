@@ -1,4 +1,4 @@
-import { Cause, Context, Effect, Layer, Random } from 'effect';
+import { Cause, Context, Effect, Layer } from 'effect';
 import type { HttpClientRequest, HttpClientResponse } from 'effect/http';
 import { FetchHttpClient, Headers, HttpClient, HttpClientError } from 'effect/http';
 import {
@@ -49,7 +49,8 @@ export class Service extends Context.Service<Service, Interface>()(
 ) {}
 
 const BODY_LIMIT = 16_384;
-const MAX_RETRIES = 2;
+/** 首次 + 4 次重试 = 最多 5 次尝试（固定 500ms 间隔，最坏额外等待 2s）。 */
+const MAX_RETRIES = 4;
 const BASE_DELAY_MS = 500;
 const MAX_DELAY_MS = 10_000;
 const REDACTED = '<redacted>';
@@ -419,25 +420,23 @@ const toHttpError = (redactedNames: ReadonlyArray<string | RegExp>) => (error: u
   });
 };
 
-const retryDelay = (error: LLMError, attempt: number) => {
+// 固定间隔重试：每次等待同一个 BASE_DELAY_MS，不再做随机指数退避。
+// 上游显式给了 `retry-after` 时仍尊重服务端要求（封顶 MAX_DELAY_MS）。
+const retryDelay = (error: LLMError) => {
   if (error.retryAfterMs !== undefined)
     return Effect.succeed(Math.min(error.retryAfterMs, MAX_DELAY_MS));
-  return Random.nextBetween(
-    Math.min(BASE_DELAY_MS * 2 ** attempt * 0.8, MAX_DELAY_MS),
-    Math.min(BASE_DELAY_MS * 2 ** attempt * 1.2, MAX_DELAY_MS),
-  ).pipe(Effect.map((delay) => Math.round(delay)));
+  return Effect.succeed(BASE_DELAY_MS);
 };
 
 const retryStatusFailures = <A, R>(
   effect: Effect.Effect<A, LLMError, R>,
   retries = MAX_RETRIES,
-  attempt = 0,
 ): Effect.Effect<A, LLMError, R> =>
   Effect.catchTag(effect, 'LLM.Error', (error): Effect.Effect<A, LLMError, R> => {
     if (!error.retryable || retries <= 0) return Effect.fail(error);
-    return retryDelay(error, attempt).pipe(
+    return retryDelay(error).pipe(
       Effect.flatMap((delay) => Effect.sleep(delay)),
-      Effect.flatMap(() => retryStatusFailures(effect, retries - 1, attempt + 1)),
+      Effect.flatMap(() => retryStatusFailures(effect, retries - 1)),
     );
   });
 

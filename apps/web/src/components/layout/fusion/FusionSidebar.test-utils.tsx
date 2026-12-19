@@ -323,6 +323,7 @@ function createTeamSidebarSessionsResult(): UseTeamSidebarSessionsResult {
     error: null,
     loading: false,
     refresh: vi.fn(),
+    runtime: null,
     sessions: [teamSession],
     workspaceGroups: teamGroups,
     workspaces: [],

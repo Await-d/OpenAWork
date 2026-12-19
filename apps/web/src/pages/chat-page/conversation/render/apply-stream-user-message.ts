@@ -1,4 +1,4 @@
-import type { RunEvent } from '@openAwork/shared';
+import { buildUserInputFileIndexText, type RunEvent } from '@openAwork/shared';
 import type { Dispatch, SetStateAction } from 'react';
 import type { ChatMessage } from '../../../../components/conversation-runtime/messages/support.js';
 import { estimateTokenCount } from '../../../../components/conversation-runtime/messages/support.js';
@@ -31,6 +31,11 @@ export interface ApplyStreamUserMessageInput {
  */
 export function applyStreamUserMessage(input: ApplyStreamUserMessageInput): void {
   const { event, sessionId, setMessages } = input;
+  const userInputFile = event.userInputFile;
+  // 长输入落盘后模型看到的是文件索引而不是原文：本地 token 估算与气泡都按索引口径。
+  const tokenEstimate = userInputFile
+    ? estimateTokenCount(buildUserInputFileIndexText(userInputFile))
+    : estimateTokenCount(event.text);
   setMessages((previous) => {
     if (previous.some((message) => message.id === event.messageId)) {
       return previous;
@@ -63,7 +68,25 @@ export function applyStreamUserMessage(input: ApplyStreamUserMessageInput): void
       last.content === event.text
     ) {
       return previous.map((message, index) =>
-        index === previous.length - 1 ? { ...message, id: event.messageId } : message,
+        index === previous.length - 1
+          ? {
+              ...message,
+              id: event.messageId,
+              tokenEstimate,
+              ...(userInputFile ? { userInputFile } : {}),
+              ...(userInputFile
+                ? {
+                    rawContent: [
+                      {
+                        type: 'text' as const,
+                        text: event.text,
+                        metadata: { userInputFile },
+                      },
+                    ],
+                  }
+                : {}),
+            }
+          : message,
       );
     }
 
@@ -73,9 +96,19 @@ export function applyStreamUserMessage(input: ApplyStreamUserMessageInput): void
         id: event.messageId,
         role: 'user',
         content: event.text,
-        rawContent: event.text.length > 0 ? [{ type: 'text' as const, text: event.text }] : [],
+        ...(userInputFile ? { userInputFile } : {}),
+        rawContent:
+          event.text.length > 0
+            ? [
+                {
+                  type: 'text' as const,
+                  text: event.text,
+                  ...(userInputFile ? { metadata: { userInputFile } } : {}),
+                },
+              ]
+            : [],
         createdAt: event.occurredAt ?? Date.now(),
-        tokenEstimate: estimateTokenCount(event.text),
+        tokenEstimate,
         status: 'completed',
       },
     ];

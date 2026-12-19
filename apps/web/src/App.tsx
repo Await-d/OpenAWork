@@ -863,7 +863,7 @@ export default function App() {
       />
       <ToastContainer />
       <UpdateBanner />
-      <IslandReporter />
+      <IslandReporter themeStyle={themeStyle} mode={theme} />
       <Routes>
         <Route
           path="/"

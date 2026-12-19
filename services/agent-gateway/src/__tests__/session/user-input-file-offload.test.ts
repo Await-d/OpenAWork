@@ -10,7 +10,7 @@ import {
   buildUserInputFileIndexText,
   readUserInputFileMeta,
   USER_INPUT_FILE_METADATA_KEY,
-} from '../../message/user-input-file-reference.js';
+} from '@openAwork/shared';
 import {
   buildUserInputFileRelativePath,
   maybeOffloadUserInputContent,
@@ -24,15 +24,18 @@ import {
 } from '../../session/user-input-file-offload.js';
 
 const previousDatabasePath = process.env['OPENAWORK_DATABASE_PATH'];
+const previousXdgDocumentsDir = process.env['XDG_DOCUMENTS_DIR'];
 
 const USER_ID = 'user-long-input';
 const BOUND_SESSION = 'session-long-input-bound';
 const UNBOUND_SESSION = 'session-long-input-unbound';
 const SSH_SESSION = 'session-long-input-ssh';
+const SSH_UNBOUND_SESSION = 'session-long-input-ssh-unbound';
 const BROKEN_SESSION = 'session-long-input-broken';
 
 let workspaceRoot = '';
 let brokenWorkspaceRoot = '';
+let unboundDocumentsRoot = '';
 
 /** 超过默认阈值（8000 字符）的 Markdown 正文：含标题、围栏代码与中文。 */
 function buildLongMarkdown(): string {
@@ -70,6 +73,10 @@ beforeAll(async () => {
 
   workspaceRoot = mkdtempSync(join(tmpdir(), 'openawork-user-input-'));
   brokenWorkspaceRoot = mkdtempSync(join(tmpdir(), 'openawork-user-input-broken-'));
+  unboundDocumentsRoot = mkdtempSync(join(tmpdir(), 'openawork-user-input-docs-'));
+  // 未绑定会话的默认工作区取 `documentsDir/OpenAWork`（见 resolveUnboundSessionWorkspaceFallback），
+  // 用 XDG_DOCUMENTS_DIR 把落盘重定向到临时目录，避免污染真实用户文档目录。
+  process.env['XDG_DOCUMENTS_DIR'] = unboundDocumentsRoot;
   // 让 `.openAwork` 变成普通文件：mkdir(`.openAwork/user-input`) 必然失败。
   writeFileSync(join(brokenWorkspaceRoot, '.openAwork'), 'not a directory', 'utf8');
 
@@ -84,6 +91,7 @@ beforeAll(async () => {
   insertSession(BOUND_SESSION, { workingDirectory: workspaceRoot });
   insertSession(UNBOUND_SESSION, {});
   insertSession(SSH_SESSION, { workingDirectory: '/remote/project', sshConnectionId: 'ssh-1' });
+  insertSession(SSH_UNBOUND_SESSION, { sshConnectionId: 'ssh-1' });
   insertSession(BROKEN_SESSION, { workingDirectory: brokenWorkspaceRoot });
 });
 
@@ -91,8 +99,11 @@ afterAll(async () => {
   await closeDb();
   if (previousDatabasePath === undefined) delete process.env['OPENAWORK_DATABASE_PATH'];
   else process.env['OPENAWORK_DATABASE_PATH'] = previousDatabasePath;
+  if (previousXdgDocumentsDir === undefined) delete process.env['XDG_DOCUMENTS_DIR'];
+  else process.env['XDG_DOCUMENTS_DIR'] = previousXdgDocumentsDir;
   rmSync(workspaceRoot, { recursive: true, force: true });
   rmSync(brokenWorkspaceRoot, { recursive: true, force: true });
+  rmSync(unboundDocumentsRoot, { recursive: true, force: true });
 });
 
 beforeEach(() => {
@@ -169,9 +180,15 @@ describe('resolveOffloadWorkspaceRoot', () => {
     expect(resolveOffloadWorkspaceRoot(BOUND_SESSION, USER_ID)).toBe(workspaceRoot);
   });
 
-  it('未绑定工作区 / SSH 远端会话 / 未知会话返回 null', () => {
-    expect(resolveOffloadWorkspaceRoot(UNBOUND_SESSION, USER_ID)).toBeNull();
+  it('未绑定工作区的会话回退到默认工作区（与工具执行根同口径）', () => {
+    expect(resolveOffloadWorkspaceRoot(UNBOUND_SESSION, USER_ID)).toBe(
+      join(unboundDocumentsRoot, 'OpenAWork'),
+    );
+  });
+
+  it('SSH 远端会话（绑定或未绑定）与未知会话返回 null', () => {
     expect(resolveOffloadWorkspaceRoot(SSH_SESSION, USER_ID)).toBeNull();
+    expect(resolveOffloadWorkspaceRoot(SSH_UNBOUND_SESSION, USER_ID)).toBeNull();
     expect(resolveOffloadWorkspaceRoot('session-missing', USER_ID)).toBeNull();
   });
 });
@@ -223,8 +240,28 @@ describe('maybeOffloadUserInputContent', () => {
     expect(first?.type === 'text' ? first.metadata : undefined).toBeUndefined();
   });
 
-  it('未绑定工作区 / SSH 远端会话时回落原文', () => {
-    for (const sessionId of [UNBOUND_SESSION, SSH_SESSION]) {
+  it('未绑定工作区的会话也能落盘（默认工作区）', () => {
+    const content = [textPart(LONG_TEXT)];
+    const result = maybeOffloadUserInputContent({
+      sessionId: UNBOUND_SESSION,
+      userId: USER_ID,
+      content,
+      thresholdChars: 1000,
+    });
+    expect(result).not.toBe(content);
+    const part = result[0];
+    expect(part?.type).toBe('text');
+    if (part?.type !== 'text') return;
+    const meta = readUserInputFileMeta(part.metadata);
+    expect(meta).not.toBeNull();
+    if (!meta) return;
+    expect(readFileSync(join(unboundDocumentsRoot, 'OpenAWork', meta.path), 'utf8')).toBe(
+      LONG_TEXT,
+    );
+  });
+
+  it('SSH 远端会话回落原文', () => {
+    for (const sessionId of [SSH_SESSION, SSH_UNBOUND_SESSION]) {
       const content = [textPart(LONG_TEXT)];
       const result = maybeOffloadUserInputContent({
         sessionId,

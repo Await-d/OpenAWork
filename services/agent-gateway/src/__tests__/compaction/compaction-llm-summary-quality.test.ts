@@ -65,12 +65,13 @@ function succeed(
     );
 }
 
-function call(messages: UnifiedMessage[] = BIG_HISTORY) {
+function call(messages: UnifiedMessage[] = BIG_HISTORY, validateFormat = false) {
   return callCompactionLlm({
     conversationMessages: messages,
     route,
     signal: new AbortController().signal,
     sessionId: 'session-quality',
+    validateFormat,
   });
 }
 
@@ -120,6 +121,47 @@ describe('摘要质量校验（对齐 grok 的 is_degenerate_summary / max_reduc
     const result = await call();
     expect(result.summary).toBe('结构化摘要正文');
     expect(result.outputTokens).toBe(500);
+  });
+
+  it.each(['unstructured summary', '', '<analysis>hidden reasoning</analysis>'])(
+    '摘要 %j 没有模板标题时追加独立纠正项，并采用纠正后的摘要',
+    async (initialSummary) => {
+      const formatted = [
+        '1. 主要请求与意图：intent',
+        '2. 关键技术概念：concepts',
+        '3. 文件与代码片段：files',
+        '4. 错误与修复：fixes',
+        '5. 问题解决：resolution',
+        '6. 所有用户消息：messages',
+        '7. 待办任务：todos',
+        '8. 当前工作：current',
+        '9. 下一步（可选）：next',
+      ].join('\n');
+      mocks.runUpstreamStream
+        .mockImplementationOnce(succeed(initialSummary, 10_000, 100))
+        .mockImplementationOnce(succeed(formatted, 10_000, 200));
+
+      const result = await call(BIG_HISTORY, true);
+      expect(result.summary).toBe(formatted);
+      expect(mocks.runUpstreamStream).toHaveBeenCalledTimes(2);
+      const first = mocks.runUpstreamStream.mock.calls[0]![0].messages;
+      const correction = mocks.runUpstreamStream.mock.calls[1]![0].messages;
+      expect(correction).toHaveLength(first.length + 1);
+      expect(correction.slice(0, -1)).toEqual(first);
+      expect(JSON.stringify(first)).not.toContain('使用模板中的准确章节标题');
+      expect(JSON.stringify(correction.at(-1))).toContain('使用模板中的准确章节标题');
+    },
+  );
+
+  it('纠正请求仍不符合模板时失败且不做第三次重试', async () => {
+    mocks.runUpstreamStream
+      .mockImplementationOnce(succeed('first unstructured summary', 10_000, 100))
+      .mockImplementationOnce(succeed('still unstructured', 10_000, 100));
+
+    await expect(call(BIG_HISTORY, true)).rejects.toThrow(
+      /did not match the required section template/,
+    );
+    expect(mocks.runUpstreamStream).toHaveBeenCalledTimes(2);
   });
 
   it('短历史不判质量（短对话的摘要本来就短）', async () => {

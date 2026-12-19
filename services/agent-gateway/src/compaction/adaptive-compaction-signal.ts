@@ -1,5 +1,5 @@
 /**
- * 自适应压缩信号（P2 内核）—— **纯函数 + 进程内 EWMA，暂未接线**。
+ * 自适应压缩信号：纯函数与进程内 EWMA。
  *
  * 现状（`compaction-parity-contract.ts:127`）的触发点是**只由窗口派生**的：
  * `autoCompactThreshold = min(contextWindow − buffer, percent·effective, ratio·effective)`，
@@ -27,16 +27,9 @@ import {
   normalizeCompactionUsage,
   type CompactionTokenUsage,
 } from './compaction-parity-contract.js';
-import {
-  MAX_PRESERVE_RECENT_TOKENS,
-  MIN_PRESERVE_RECENT_TOKENS,
-} from './compaction-tail-budget.js';
 
 /** EWMA 平滑系数：0.3 约等于「最近 3 轮的增量占七成权重」。 */
 const GROWTH_EWMA_ALPHA = 0.3;
-
-/** 缓冲下限占窗口的比例：低于它就等于没有提前量。 */
-const BUFFER_FLOOR_SHARE = 0.12;
 
 /**
  * 增长缓冲的上限占窗口比例。
@@ -49,9 +42,6 @@ const BUFFER_CEIL_SHARE = 0.5;
 /** 增长预测的倍数：用「未来 3 轮」的量级决定缓冲。 */
 const GROWTH_LOOKAHEAD_ROUNDS = 3;
 
-/** 硬兜底：慢增长 / 零增长会话也必须在窗口 90% 前压缩。 */
-const HARD_PRESSURE_RATIO = 0.9;
-
 /** 工具密集会话的提前触发点：占比高说明单条结果就够撑满一轮。 */
 const TOOL_DENSE_RATIO = 0.6;
 /**
@@ -61,14 +51,6 @@ const TOOL_DENSE_RATIO = 0.6;
  * 因此没必要为算 `toolRatio` 付一次全量历史查询。
  */
 export const TOOL_DENSE_PRESSURE = 0.65;
-
-/** preserve 预算的密度缩放区间。 */
-const PRESERVE_SHARE_MIN = 0.08;
-const PRESERVE_SHARE_MAX = 0.25;
-
-/** preserve 上限的窗口比例与其绝对值夹取范围。 */
-const PRESERVE_CEIL_SHARE = 0.25;
-const PRESERVE_CEIL_MAX_TOKENS = 200_000;
 
 export interface AdaptiveCompactionInput {
   /** 上一轮归一化后的总 token（input + output + reasoning + cache）。 */
@@ -125,8 +107,8 @@ function nonNegative(value: number): number {
  * 解析自适应触发点与判定。
  *
  * 不变量（由 `__tests__/compaction/adaptive-compaction-signal.test.ts` 守护）：
- * - `softCeiling ∈ [window − 0.50·window, window − max(0.05·window, 6K)]`
- *   —— 即「不晚于既有 85% 阈值，最早不早于窗口一半」
+ * - `softCeiling ∈ [window − 0.50·window, window − max(0.15·window, 16K)]`
+ *   —— 即「不晚于契约默认约 85% 阈值，最早不早于窗口一半」
  * - `growthTokens` 单调增 ⇒ `softCeiling` 单调不增（增长越快越早压）
  * - `growthTokens === 0` 时判定完全由 `pressure` / `toolRatio` 决定
  */
@@ -151,15 +133,14 @@ export function resolveAdaptiveCompactionDecision(
     };
   }
 
-  // 既有余量（max(5%, 6K)）是**下界**：自适应只能更早压，不得更晚。
-  // 否则等于把默认触发点（窗口 95%）的防护悄悄放松 —— 那条防护是为「单条超大
+  // 既有余量（max(15%, 16K)）是**下界**：自适应只能更早压，不得更晚。
+  // 否则等于把默认触发点（窗口约 85%）的防护悄悄放松 —— 那条防护是为「单条超大
   // tool_result 在本轮就发出」准备的。
-  const legacyBuffer = defaultCompactionBufferTokens(contextWindow);
+  const baselineBuffer = Math.max(outputReserve, defaultCompactionBufferTokens(contextWindow));
+  const baselineThreshold = Math.max(0, contextWindow - baselineBuffer);
   const adaptiveBuffer = Math.max(
-    outputReserve,
-    legacyBuffer,
+    baselineBuffer,
     Math.min(growth * GROWTH_LOOKAHEAD_ROUNDS, contextWindow * BUFFER_CEIL_SHARE),
-    contextWindow * BUFFER_FLOOR_SHARE,
   );
   // 触发点以 **window** 为基准（与既有 `contextWindow − buffer` 同构）。
   // 若改用 `hardCeiling − buffer` 会双重扣减 outputReserve，使自适应恒早于既有阈值，
@@ -184,11 +165,8 @@ export function resolveAdaptiveCompactionDecision(
     };
   }
 
-  // 判定顺序即优先级，**不可调换**：`projected >= softCeiling` 在 growth=0 时
-  // 等价于 `used >= softCeiling`，若放在最前会把 `pressure` 与 `tool-density`
-  // 两个分支全部吃掉（softCeiling 恒 ≤ 0.88·window < 0.90·window），使它们成为
-  // 死代码、`reason` 也永远报 'growth'。因此硬兜底最先、密度次之、增长最后。
-  if (pressure >= HARD_PRESSURE_RATIO) {
+  // Use the same static baseline as the threshold contract before evaluating earlier signals.
+  if (usedTokens >= baselineThreshold) {
     return {
       shouldCompact: true,
       reason: 'pressure',
@@ -229,40 +207,6 @@ export function resolveAdaptiveCompactionDecision(
     softCeiling,
     adaptiveBuffer,
   };
-}
-
-/**
- * 自适应 preserve 预算：按窗口比例缩放，并用密度修正比例。
- *
- * 现状 `DEFAULT_AUTOMATIC_PRESERVE_RECENT_TOKENS = 13_000` 是常量：1M 窗口只保留
- * 1.3%、128K 窗口保留 10% —— 同一策略在两种窗口下语义完全不同，且小窗口反而更
- * 慷慨。这里改成「窗口 × 比例」，比例随密度在 8%~25% 之间插值：单条消息平均 token
- * 越大（信息越密），保留越多。
- */
-export function resolveAdaptivePreserveTokens(input: {
-  readonly contextWindow: number;
-  readonly messageCount: number;
-  readonly usedTokens: number;
-}): number {
-  const contextWindow = nonNegative(input.contextWindow);
-  if (contextWindow <= 0) return MIN_PRESERVE_RECENT_TOKENS;
-
-  const messageCount = Math.max(1, nonNegative(input.messageCount));
-  const density = nonNegative(input.usedTokens) / messageCount;
-  // 单条消息平均占到窗口 2% 即视为「极密」，密度分归零（保留比例拉到上限）。
-  const densityScore = clamp(1 - density / (contextWindow * 0.02), 0, 1);
-  const share = PRESERVE_SHARE_MIN + (PRESERVE_SHARE_MAX - PRESERVE_SHARE_MIN) * (1 - densityScore);
-
-  const ceiling = clamp(
-    contextWindow * PRESERVE_CEIL_SHARE,
-    MAX_PRESERVE_RECENT_TOKENS,
-    PRESERVE_CEIL_MAX_TOKENS,
-  );
-  return clamp(
-    Math.floor(contextWindow * share),
-    MIN_PRESERVE_RECENT_TOKENS,
-    Math.max(MIN_PRESERVE_RECENT_TOKENS, ceiling),
-  );
 }
 
 // ---------------------------------------------------------------------------

@@ -17,7 +17,7 @@ afterEach(() => {
 });
 
 describe('runUpstreamStream retry policy', () => {
-  it('retries transient upstream stream failures with exponential backoff', async () => {
+  it('retries transient upstream stream failures with a fixed interval', async () => {
     vi.useFakeTimers();
     const upstreamError = new OpenCodeLLM.LLMError({
       module: 'test',
@@ -50,7 +50,8 @@ describe('runUpstreamStream retry policy', () => {
     expect(streamSpy).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(1);
     expect(streamSpy).toHaveBeenCalledTimes(2);
-    await vi.advanceTimersByTimeAsync(3_999);
+    // 固定间隔：第二次重试同样只等 2s，而不是指数退避的 4s。
+    await vi.advanceTimersByTimeAsync(1_999);
     expect(streamSpy).toHaveBeenCalledTimes(2);
     await vi.advanceTimersByTimeAsync(1);
     expect(streamSpy).toHaveBeenCalledTimes(3);
@@ -295,8 +296,47 @@ describe('runUpstreamStream retry policy', () => {
     expect(streamSpy).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(2_000);
     expect(streamSpy).toHaveBeenCalledTimes(2);
-    await vi.advanceTimersByTimeAsync(4_000);
+    // 固定间隔：额外补的那一次也等 2s，而不是指数退避的 4s。
+    await vi.advanceTimersByTimeAsync(2_000);
     expect(streamSpy).toHaveBeenCalledTimes(3);
     await pending;
+  });
+
+  it('流内 504 provider-error（协议默认 retryable:false）也会被重跑', async () => {
+    vi.useFakeTimers();
+    let attempts = 0;
+    const streamSpy = vi.spyOn(OpenCodeLLM.LLMClient, 'stream').mockImplementation(() => {
+      attempts += 1;
+      if (attempts === 1) {
+        return Stream.fromIterable([
+          OpenCodeLLM.LLMEvent.providerError({
+            message: '504: 上游流式响应长时间无数据返回，已终止本次请求',
+            retryable: false,
+          }),
+        ]);
+      }
+      return Stream.fromIterable([
+        OpenCodeLLM.LLMEvent.textDelta({ id: 'text-1', text: 'recovered' }),
+        OpenCodeLLM.LLMEvent.finish({ reason: { normalized: 'stop' } }),
+      ]);
+    });
+
+    const pending = collect(
+      runUpstreamStream({
+        model,
+        messages: [OpenCodeLLM.Message.user('q')],
+        idleTimeoutMs: 0,
+        maxRetries: 1,
+      }),
+    );
+
+    await vi.advanceTimersByTimeAsync(2_000);
+    const chunks = await pending;
+
+    expect(streamSpy).toHaveBeenCalledTimes(2);
+    expect(chunks.some((chunk) => chunk.type === 'error')).toBe(false);
+    expect(chunks.some((chunk) => chunk.type === 'text_delta' && chunk.delta === 'recovered')).toBe(
+      true,
+    );
   });
 });

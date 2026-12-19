@@ -24,11 +24,13 @@ import type {
 import {
   COMPACTION_BOUNDARY_USER_TEXT,
   buildCompactionBoundaryPair,
+  buildConversationCheckpoint,
   parseCompactionMarkerText,
+  type CompactionMarkerRecord,
 } from '../compaction/compaction-marker.js';
 import { buildMicrocompactedToolOutputReference } from './tool-output-reference.js';
 import { projectToolOutput } from './tool-output-model-view.js';
-import { buildUserInputFileIndexText, readUserInputFileMeta } from './user-input-file-reference.js';
+import { buildUserInputFileIndexText, readUserInputFileMeta } from '@openAwork/shared';
 import { DEFAULT_TOOL_CONTEXT_POLICY } from '../compaction/tool-context-policy.js';
 import { readStoredToolResultContent } from '../tools/tool-result-contract.js';
 import { truncateToolOutput } from '../tools/tool-output-truncator.js';
@@ -239,10 +241,7 @@ export function readModelHistoryContext(messages: readonly MessageWithParts[]): 
 const LEGACY_COMPACTION_MARKER_SOURCES = ['openAwork', 'openawork_internal'] as const;
 const LEGACY_COMPACTION_MARKER_TYPE = 'compaction_marker';
 
-interface LegacyCompactionMarker {
-  summary: string;
-  tailStartMessageId?: string;
-}
+type LegacyCompactionMarker = CompactionMarkerRecord;
 
 function parseLegacyCompactionMarkerText(value: string) {
   for (const source of LEGACY_COMPACTION_MARKER_SOURCES) {
@@ -274,10 +273,7 @@ function readLegacyCompactionMarker(message: MessageWithParts): LegacyCompaction
       return null;
     }
 
-    marker = {
-      summary: parsed.summary,
-      ...(parsed.tailStartMessageId ? { tailStartMessageId: parsed.tailStartMessageId } : {}),
-    };
+    marker = parsed;
   }
 
   return marker;
@@ -542,6 +538,43 @@ const LEGACY_THINKING_LANGUAGE_PARTS = new Set([
   '[별도 요청이 없으면 사용자에게 한국어로 답변하세요.]',
 ]);
 
+function checkpointExcerpt(text: string): string {
+  const characters = Array.from(text).slice(0, 1251);
+  return characters.length > 1250 ? `${characters.slice(0, 1250).join('')}\n[truncated]` : text;
+}
+
+function checkpointRecentText(messages: UnifiedMessage[]): string {
+  return messages
+    .flatMap((message) => {
+      switch (message.role) {
+        case 'system':
+          return [];
+        case 'user':
+          return [
+            ...(message.content ? [`[User]: ${message.content}`] : []),
+            ...(message.images ?? []).map(
+              (image) =>
+                `[Attached ${image.mimeType ?? 'image'}: ${image.fileName ?? 'inline attachment'}]`,
+            ),
+          ];
+        case 'assistant':
+          return [
+            ...(message.content ? [`[Assistant]: ${message.content}`] : []),
+            ...(message.toolCalls ?? []).map(
+              (call) => `[Assistant tool call]: ${call.name}(${checkpointExcerpt(call.arguments)})`,
+            ),
+          ];
+        case 'tool':
+          return [
+            `[${message.isError ? 'Tool error' : 'Tool result'}]: ${checkpointExcerpt(message.content)}`,
+          ];
+        case 'synthetic':
+          return [`[Synthetic context]: ${message.content}`];
+      }
+    })
+    .join('\n\n');
+}
+
 /**
  * Convert MessageWithParts[] to UnifiedMessage[].
  * This is the single standardization entry point — all upstream rendering
@@ -614,8 +647,9 @@ export function toModelMessages(
     }
   };
 
+  let checkpointThrough = -1;
   for (const [messageIndex, msg] of input.entries()) {
-    if (msg.parts.length === 0) continue;
+    if (messageIndex <= checkpointThrough || msg.parts.length === 0) continue;
 
     if (msg.info.role === 'user') {
       const parts = msg.parts.filter(
@@ -635,9 +669,31 @@ export function toModelMessages(
     if (msg.info.role === 'assistant') {
       const legacyMarker = readLegacyCompactionMarker(msg);
       if (legacyMarker) {
-        if (legacyMarker.summary.trim().length > 0) {
+        if (!legacyMarker.summary.trim()) continue;
+        if (!legacyMarker.checkpoint) {
           result.push(...buildCompactionBoundaryPair(legacyMarker.summary));
+          continue;
         }
+        const throughId = legacyMarker.checkpointThroughMessageId;
+        if (throughId) {
+          checkpointThrough = input.findIndex(
+            (row, index) => index > messageIndex && row.info.id === throughId,
+          );
+        }
+        const recent =
+          checkpointThrough > messageIndex
+            ? checkpointRecentText(
+                toModelMessages(input.slice(messageIndex + 1, checkpointThrough + 1), {
+                  ...options,
+                  failedRequestBaseIds: failedRequestIds,
+                  latestUserMessageId,
+                }),
+              )
+            : '';
+        result.push({
+          role: 'synthetic',
+          content: buildConversationCheckpoint(legacyMarker.summary, recent),
+        });
         continue;
       }
 

@@ -1,3 +1,6 @@
+import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { dirname } from 'node:path';
+
 import {
   chromium,
   firefox,
@@ -17,12 +20,19 @@ import {
   type ViewportSize,
 } from 'playwright';
 
+import { withHeadedEnvOverride } from './launch-options.js';
+
 export type SupportedBrowserEngine = 'chromium' | 'firefox' | 'webkit';
 
 export interface StartBrowserAutomationOptions {
   engine?: SupportedBrowserEngine;
   launchOptions?: LaunchOptions;
   contextOptions?: BrowserContextOptions;
+  /**
+   * 可选：把浏览器上下文状态（cookies / localStorage）持久化到该 JSON 文件，
+   * 下次启动时自动恢复；关闭会话时原子写回（0600 权限）。缺省不持久化。
+   */
+  storageStatePath?: string;
   startUrl?: string;
 }
 
@@ -234,10 +244,26 @@ function sanitizeNetworkUrl(raw: string): string {
   return url.toString();
 }
 
+async function readStorageStateFile(
+  path: string,
+): Promise<BrowserContextOptions['storageState'] | undefined> {
+  try {
+    const raw = await readFile(path, 'utf8');
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as BrowserContextOptions['storageState'];
+    }
+  } catch {
+    // 首次启动没有状态文件，或文件损坏：按空状态启动，不阻塞会话。
+  }
+  return undefined;
+}
+
 export class DesktopBrowserAutomation {
   private readonly engine: SupportedBrowserEngine;
   private readonly launchOptions: LaunchOptions;
   private readonly initialContextOptions: BrowserContextOptions;
+  private readonly storageStatePath: string | null;
 
   private browser: Browser | null = null;
   private context: BrowserContext | null = null;
@@ -251,8 +277,41 @@ export class DesktopBrowserAutomation {
 
   constructor(options: StartBrowserAutomationOptions = {}) {
     this.engine = options.engine ?? 'chromium';
-    this.launchOptions = options.launchOptions ?? {};
+    this.launchOptions = withHeadedEnvOverride(options.launchOptions ?? {});
     this.initialContextOptions = options.contextOptions ?? {};
+    this.storageStatePath = options.storageStatePath?.trim() || null;
+  }
+
+  private async buildContextOptions(
+    overrides?: BrowserContextOptions,
+  ): Promise<BrowserContextOptions> {
+    const contextOptions: BrowserContextOptions = {
+      ...(overrides ?? this.initialContextOptions),
+    };
+    if (contextOptions.storageState === undefined && this.storageStatePath !== null) {
+      const saved = await readStorageStateFile(this.storageStatePath);
+      if (saved !== undefined) {
+        contextOptions.storageState = saved;
+      }
+    }
+    return contextOptions;
+  }
+
+  private async persistStorageState(context: BrowserContext | null): Promise<void> {
+    const path = this.storageStatePath;
+    if (path === null || context === null) return;
+    const tmpPath = `${path}.${process.pid}.tmp`;
+    try {
+      await mkdir(dirname(path), { recursive: true });
+      // 先以 0600 建出临时文件，Playwright 覆写时保留权限，避免 cookie 短暂可被其他用户读取。
+      await writeFile(tmpPath, '', { mode: 0o600 });
+      await context.storageState({ path: tmpPath });
+      await rename(tmpPath, path);
+      await chmod(path, 0o600).catch(() => undefined);
+    } catch (error) {
+      await rm(tmpPath, { force: true }).catch(() => undefined);
+      console.warn('[browser-automation] failed to persist browser storage state', error);
+    }
   }
 
   async start(startUrl?: string): Promise<void> {
@@ -262,7 +321,7 @@ export class DesktopBrowserAutomation {
 
     const browserType = resolveBrowserType(this.engine);
     this.browser = await browserType.launch(this.launchOptions);
-    this.context = await this.browser.newContext(this.initialContextOptions);
+    this.context = await this.browser.newContext(await this.buildContextOptions());
 
     const page = await this.context.newPage();
     const pageId = this.registerPage(page);
@@ -277,10 +336,10 @@ export class DesktopBrowserAutomation {
   async restart(options: StartBrowserAutomationOptions = {}): Promise<void> {
     await this.close();
     this.browser = await resolveBrowserType(options.engine ?? this.engine).launch(
-      options.launchOptions ?? this.launchOptions,
+      withHeadedEnvOverride(options.launchOptions ?? this.launchOptions),
     );
     this.context = await this.browser.newContext(
-      options.contextOptions ?? this.initialContextOptions,
+      await this.buildContextOptions(options.contextOptions),
     );
     const page = await this.context.newPage();
     this.currentPageId = this.registerPage(page);
@@ -291,6 +350,7 @@ export class DesktopBrowserAutomation {
 
   async close(): Promise<void> {
     const browser = this.browser;
+    const context = this.context;
     this.browser = null;
     this.context = null;
     this.pageCounter = 0;
@@ -299,6 +359,8 @@ export class DesktopBrowserAutomation {
     this.consoleMessageBuffer.length = 0;
     this.pageErrorBuffer.length = 0;
     this.networkRequestBuffer.length = 0;
+
+    await this.persistStorageState(context);
 
     if (browser) {
       await browser.close();

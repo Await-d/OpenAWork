@@ -52,6 +52,16 @@ export function ComposerQueueList({ items, onMove, onRemove }: ComposerQueueList
             <Text style={styles.rowText} numberOfLines={2}>
               {item.text.trim().length > 0 ? item.text : '（无文本内容）'}
             </Text>
+            {item.attachmentItems.length > 0 ? (
+              <Text
+                style={[styles.rowMeta, item.requiresAttachmentRebind && styles.rowMetaWarning]}
+                numberOfLines={1}
+              >
+                {item.requiresAttachmentRebind
+                  ? '需重新选择附件'
+                  : `附件 ${item.attachmentItems.length}`}
+              </Text>
+            ) : null}
             {onMove && items.length > 1 && (
               <>
                 <TouchableOpacity
@@ -135,6 +145,12 @@ const styles = StyleSheet.create({
     color: colors.textDefault,
     flex: 1,
   },
+  rowMeta: {
+    ...textPresets.caption,
+    color: colors.textMuted,
+    fontSize: 10,
+  },
+  rowMetaWarning: { color: colors.warning },
   rowRemove: {
     width: 20,
     height: 20,

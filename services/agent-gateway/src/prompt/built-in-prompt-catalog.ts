@@ -98,7 +98,7 @@ export const BUILT_IN_PROMPT_CATALOG: readonly BuiltInPromptRecord[] = [
     '只读澄清、决策树提问与方案审批门控',
     'routes/dialogue-mode-prompts/clarify.ts#CLARIFY_DIALOGUE_MODE_PROMPT',
     DIALOGUE_MODE_SYSTEM_PROMPTS.clarify,
-    '1.1.0',
+    '1.4.0',
   ),
   definePrompt(
     'dialogue.coding',
@@ -106,7 +106,7 @@ export const BUILT_IN_PROMPT_CATALOG: readonly BuiltInPromptRecord[] = [
     '快速实现导向的工程执行模式',
     'routes/dialogue-mode-prompts/coding.ts#CODING_DIALOGUE_MODE_PROMPT',
     DIALOGUE_MODE_SYSTEM_PROMPTS.coding,
-    '1.1.0',
+    '1.4.0',
   ),
   definePrompt(
     'dialogue.programmer',
@@ -114,7 +114,7 @@ export const BUILT_IN_PROMPT_CATALOG: readonly BuiltInPromptRecord[] = [
     '分析、设计、实现、验证闭环的工程协作模式',
     'routes/dialogue-mode-prompts/programmer.ts#PROGRAMMER_DIALOGUE_MODE_PROMPT',
     DIALOGUE_MODE_SYSTEM_PROMPTS.programmer,
-    '1.1.0',
+    '1.4.1',
   ),
   definePrompt(
     'shared.instruction-priority',
@@ -130,7 +130,7 @@ export const BUILT_IN_PROMPT_CATALOG: readonly BuiltInPromptRecord[] = [
     '编程与程序员模式共用的工程纪律',
     'routes/dialogue-mode-prompts/shared.ts#EXECUTABLE_MODE_COMMON_DISCIPLINE_SYSTEM_PROMPT',
     EXECUTABLE_MODE_COMMON_DISCIPLINE_SYSTEM_PROMPT,
-    '1.0.0',
+    '1.2.0',
   ),
   definePrompt(
     'shared.mode-referral',
@@ -138,7 +138,7 @@ export const BUILT_IN_PROMPT_CATALOG: readonly BuiltInPromptRecord[] = [
     '遇到需求歧义或方案失效时的模式回流策略',
     'routes/dialogue-mode-prompts/shared.ts#MODE_REFERRAL_SYSTEM_PROMPT',
     MODE_REFERRAL_SYSTEM_PROMPT,
-    '1.0.0',
+    '1.1.0',
   ),
   definePrompt(
     'shared.agentdocs-handoff',
@@ -146,7 +146,7 @@ export const BUILT_IN_PROMPT_CATALOG: readonly BuiltInPromptRecord[] = [
     '澄清方案交接到执行模式时的计划登记流程',
     'routes/dialogue-mode-prompts/shared.ts#AGENTDOCS_PLAN_HANDOFF_SYSTEM_PROMPT',
     AGENTDOCS_PLAN_HANDOFF_SYSTEM_PROMPT,
-    '1.0.0',
+    '1.1.0',
   ),
   definePrompt(
     'system.tool-output-reference',
@@ -683,32 +683,32 @@ export const BUILT_IN_PROMPT_BASELINES: Readonly<
   Record<string, { version: string; sha256: string }>
 > = {
   'dialogue.clarify': {
-    version: '1.1.0',
-    sha256: 'e44ad59b284627bb7598f1f26cd29fb881972f2692645d8700fc44327987cce4',
+    version: '1.4.0',
+    sha256: '1b1f54105ff0fecbc85324ebf670d6e87d0103a3037ad3b93428e407fc6c4ff8',
   },
   'dialogue.coding': {
-    version: '1.1.0',
-    sha256: 'c11967ed76f5cd82f71f5a8a8ab319f2386a223ba950840386509c6ace476a3d',
+    version: '1.4.0',
+    sha256: '1149f9e1a699344c308f9a3d5c0368e9772488d7e818819b7215f17ea10bd38d',
   },
   'dialogue.programmer': {
-    version: '1.1.0',
-    sha256: '01d6d929d87bc145099d09ecca1313719a20e553c9a8d30201c4e2f897e7b4e4',
+    version: '1.4.1',
+    sha256: '688a85203b7e5b12b23cdecbe70a20b0f957dc362a6b4d5cafebefdbc1255b33',
   },
   'shared.instruction-priority': {
     version: '1.1.0',
     sha256: '7e808c4b5eee1f71858d92de419eb3b1a82f23987c7459d3920896beec33a4ca',
   },
   'shared.executable-discipline': {
-    version: '1.0.0',
-    sha256: 'e2cd9c7f6ed1bc7dabfd0e7d810afa0360bc50298bf4bca1bb9d00bbb3f1f718',
+    version: '1.2.0',
+    sha256: 'bae7e115c12c284077ba7ae0396bfcec30264bda861725c7764be30cf4e295aa',
   },
   'shared.mode-referral': {
-    version: '1.0.0',
-    sha256: 'e1b3bf62ebd2b830d0c5c8df2184fcbda21a236217349e922ec1f68f33f984e1',
+    version: '1.1.0',
+    sha256: 'b3556e09b31f9ffa5e5d1e519d4a59d168af0f9d3eec84ca44181b0e03a57e40',
   },
   'shared.agentdocs-handoff': {
-    version: '1.0.0',
-    sha256: '8ebe776bff87845e1cebe89a1ef507f5ea591adb76f88bf9f14334a1ac034263',
+    version: '1.1.0',
+    sha256: '84529218e7121c8b524642ab021e872c78109ef6e302951be3e4855da57ea10b',
   },
   'system.tool-output-reference': {
     version: '1.0.0',

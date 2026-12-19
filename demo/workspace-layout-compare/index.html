@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>OpenAWork · 工作区布局比较</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <main class="site">
+      <header class="site-head">
+        <div>
+          <p class="eyebrow">OPENAWork / LAYOUT STUDY 03</p>
+          <h1>同一个任务，三种工作区排布。</h1>
+          <p class="lede">
+            先不定视觉细节。请比较任务是否好找、Agent 状态是否清楚、主会话与执行结果是否容易切换。
+          </p>
+        </div>
+        <span class="head-note"><i></i>可交互比较 · 不代表最终产品</span>
+      </header>
+      <section class="choice-bar" aria-label="选择布局方向">
+        <span class="choice-label">选择布局</span>
+        <div class="layout-tabs" role="tablist">
+          <button
+            type="button"
+            class="layout-tab is-active"
+            role="tab"
+            aria-selected="true"
+            data-layout="command"
+          >
+            <span>01</span><strong>指挥台</strong><small>任务优先</small>
+          </button>
+          <button
+            type="button"
+            class="layout-tab"
+            role="tab"
+            aria-selected="false"
+            data-layout="focus"
+          >
+            <span>02</span><strong>沉浸工作区</strong><small>内容优先</small>
+          </button>
+          <button
+            type="button"
+            class="layout-tab"
+            role="tab"
+            aria-selected="false"
+            data-layout="split"
+          >
+            <span>03</span><strong>并行控制台</strong><small>多 Agent 优先</small>
+          </button>
+        </div>
+        <span class="choice-hint">← → 切换</span>
+      </section>
+      <section class="study-stage">
+        <header class="stage-caption">
+          <div>
+            <span class="stage-index" id="stage-index">01</span>
+            <div>
+              <h2 id="stage-title">指挥台</h2>
+              <p id="stage-desc">左侧选任务，中间看进展，右侧只放当前需要判断的上下文。</p>
+            </div>
+          </div>
+          <span class="stage-fit" id="stage-fit">适合：任务较多、需要快速判断哪里要处理</span>
+        </header>
+        <div
+          id="workspace"
+          class="workspace"
+          data-layout="command"
+          role="tabpanel"
+          aria-label="布局预览"
+        ></div>
+      </section>
+      <section class="decision-notes">
+        <p class="eyebrow">如何选择</p>
+        <h2>先看你每天最常做的动作</h2>
+        <div class="notes-grid">
+          <article>
+            <span>如果你经常...</span><strong>在多个任务间巡检</strong>
+            <p>看 01 指挥台：任务列表与待处理项常驻。</p>
+          </article>
+          <article>
+            <span>如果你经常...</span><strong>盯一个 Agent 持续推进</strong>
+            <p>看 02 沉浸工作区：横向空间给主线工作。</p>
+          </article>
+          <article>
+            <span>如果你经常...</span><strong>同时比较多个 Agent</strong>
+            <p>看 03 并行控制台：并排比较状态、摘要和 Diff。</p>
+          </article>
+        </div>
+      </section>
+      <footer>
+        <span>可继续查看的方向：</span
+        ><a href="../workspace-canvas-home/index.html" target="_blank" rel="noopener"
+          >打开画布工作台首页 ↗</a
+        ><a href="../workspace-layout-refinement/index.html" target="_blank" rel="noopener"
+          >打开任务工作区组合版 ↗</a
+        ><a href="../team-conversation-unified/index.html" target="_blank" rel="noopener"
+          >打开单一主会话基线 ↗</a
+        >
+      </footer>
+    </main>
+    <script src="./app.js" defer></script>
+  </body>
+</html>

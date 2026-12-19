@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useState } from 'react';
 import {
   View,
   Text,
@@ -7,13 +7,21 @@ import {
   ScrollView,
   ActivityIndicator,
 } from 'react-native';
-import { router } from 'expo-router';
+import { router, useFocusEffect } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
-import { createSessionsClient } from '@openAwork/web-client';
+import { parseServerTimestamp } from '@openAwork/shared';
+import { createSessionsClient, isGatewayHealthy } from '@openAwork/web-client';
 import { Screen } from '../src/components/Screen';
 import { PageHeader, SectionLabel, StatusBadge, SurfaceCard } from '../src/components/ui';
 import { useBottomNavContentInset } from '../src/layout/use-bottom-nav-inset';
-import { listSessions, type LocalSession } from '../src/db/session-store';
+import {
+  listSessions,
+  normalizeLocalSessionStateStatus,
+  normalizeLocalSessionTurnStatus,
+  upsertSession,
+  type LocalSession,
+} from '../src/db/session-store';
+import { resolveSessionStatusBadge } from '../src/sessions/session-list';
 import { useAuthStore } from '../src/store/auth';
 import { colors } from '../src/theme/colors';
 import { radii } from '../src/theme/radii';
@@ -79,26 +87,87 @@ function sessionMark(title: string | null): string {
   return (t[0] ?? 'S').toUpperCase();
 }
 
+function greetingForNow(): string {
+  const hour = new Date().getHours();
+  if (hour < 6) return '夜深了';
+  if (hour < 12) return '上午好';
+  if (hour < 18) return '下午好';
+  return '晚上好';
+}
+
 /** S00: 工作台首页 — 登录/重开落地页 */
 export default function HomeWorkbenchScreen() {
   const { gatewayUrl, accessToken } = useAuthStore();
   const bottomInset = useBottomNavContentInset();
   const [recent, setRecent] = useState<LocalSession[]>([]);
+  const [totalSessions, setTotalSessions] = useState(0);
+  const [runningCount, setRunningCount] = useState(0);
+  const [latencyMs, setLatencyMs] = useState<number | null>(null);
   const [loadingRecent, setLoadingRecent] = useState(true);
 
   const loadRecent = useCallback(async () => {
-    setLoadingRecent(true);
-    try {
-      const local = await listSessions();
-      setRecent(local.slice(0, 3));
-    } finally {
-      setLoadingRecent(false);
-    }
-  }, []);
+    // 先渲染本地缓存，再与网关列表对齐本地库——首页不空等网络。
+    const local = await listSessions();
+    setRecent(local.slice(0, 3));
+    setTotalSessions(local.length);
+    setRunningCount(
+      local.filter((s) => s.state_status === 'running' || s.state_status === 'paused').length,
+    );
+    setLoadingRecent(false);
 
-  useEffect(() => {
-    void loadRecent();
-  }, [loadRecent]);
+    if (!accessToken || !gatewayUrl) {
+      setLatencyMs(null);
+      return;
+    }
+
+    const startedAt = Date.now();
+    const [healthResult, remoteResult] = await Promise.allSettled([
+      isGatewayHealthy(gatewayUrl, { timeoutMs: 5000 }),
+      createSessionsClient(gatewayUrl).list(accessToken),
+    ]);
+    setLatencyMs(
+      healthResult.status === 'fulfilled' && healthResult.value ? Date.now() - startedAt : null,
+    );
+    if (remoteResult.status !== 'fulfilled') {
+      return;
+    }
+
+    const remote = remoteResult.value as unknown as Array<{
+      id: string;
+      title: string | null;
+      created_at: string;
+      state_status?: string;
+      last_turn_status?: string | null;
+      updated_at: string;
+    }>;
+    await Promise.all(
+      remote.map((s) =>
+        upsertSession({
+          id: s.id,
+          title: s.title,
+          messages_json: '[]',
+          draft: '',
+          created_at: parseServerTimestamp(s.created_at) ?? Date.now(),
+          updated_at: parseServerTimestamp(s.updated_at) ?? Date.now(),
+          state_status: normalizeLocalSessionStateStatus(s.state_status),
+          last_turn_status: normalizeLocalSessionTurnStatus(s.last_turn_status),
+          pinned: 0,
+        }),
+      ),
+    );
+    const synced = await listSessions();
+    setRecent(synced.slice(0, 3));
+    setTotalSessions(synced.length);
+    setRunningCount(
+      synced.filter((s) => s.state_status === 'running' || s.state_status === 'paused').length,
+    );
+  }, [accessToken, gatewayUrl]);
+
+  useFocusEffect(
+    useCallback(() => {
+      void loadRecent();
+    }, [loadRecent]),
+  );
 
   async function openSession(sessionId: string) {
     router.push(`/chat/${sessionId}`);
@@ -125,7 +194,7 @@ export default function HomeWorkbenchScreen() {
       >
         <PageHeader
           title="工作台"
-          subtitle="下午好 · 继续会话、任务与网关状态"
+          subtitle={`${greetingForNow()} · 继续会话、任务与网关状态`}
           style={styles.pageHeader}
           action={
             <View style={styles.headerRight}>
@@ -160,18 +229,30 @@ export default function HomeWorkbenchScreen() {
           </View>
           <View style={styles.metricsRow}>
             <View style={styles.metricCell}>
-              <Text style={[styles.metricValue, { color: colors.success }]}>
-                {accessToken ? '在线' : '—'}
+              <Text
+                style={[
+                  styles.metricValue,
+                  { color: accessToken ? colors.success : colors.textMuted },
+                ]}
+              >
+                {latencyMs !== null ? `${latencyMs}ms` : accessToken ? '在线' : '—'}
               </Text>
-              <Text style={styles.metricLabel}>状态</Text>
+              <Text style={styles.metricLabel}>{latencyMs !== null ? '延迟' : '状态'}</Text>
             </View>
             <View style={styles.metricCell}>
-              <Text style={[styles.metricValue, { color: colors.accent }]}>{recent.length}</Text>
-              <Text style={styles.metricLabel}>最近</Text>
+              <Text style={[styles.metricValue, { color: colors.accent }]}>{totalSessions}</Text>
+              <Text style={styles.metricLabel}>会话</Text>
             </View>
             <View style={styles.metricCell}>
-              <Text style={[styles.metricValue, { color: colors.contrast }]}>任务</Text>
-              <Text style={styles.metricLabel}>入口</Text>
+              <Text
+                style={[
+                  styles.metricValue,
+                  { color: runningCount > 0 ? colors.contrast : colors.textMuted },
+                ]}
+              >
+                {runningCount}
+              </Text>
+              <Text style={styles.metricLabel}>进行中</Text>
             </View>
           </View>
         </SurfaceCard>
@@ -219,30 +300,33 @@ export default function HomeWorkbenchScreen() {
               </TouchableOpacity>
             </View>
           ) : (
-            recent.map((session, index) => (
-              <View key={session.id}>
-                {index > 0 ? <View style={styles.divider} /> : null}
-                <TouchableOpacity
-                  style={styles.sessionRow}
-                  activeOpacity={0.7}
-                  onPress={() => void openSession(session.id)}
-                >
-                  <View style={styles.sessionMark}>
-                    <Text style={styles.sessionMarkText}>{sessionMark(session.title)}</Text>
-                  </View>
-                  <View style={styles.sessionText}>
-                    <Text style={styles.sessionTitle} numberOfLines={1}>
-                      {session.title?.trim() || '未命名会话'}
-                    </Text>
-                    <Text style={styles.sessionMeta} numberOfLines={1}>
-                      最近活动 · {formatRelative(session.updated_at)}
-                    </Text>
-                  </View>
-                  <StatusBadge tone="running" label="继续" />
-                  <Ionicons name="chevron-forward" size={16} color={colors.textSubtle} />
-                </TouchableOpacity>
-              </View>
-            ))
+            recent.map((session, index) => {
+              const badge = resolveSessionStatusBadge(session);
+              return (
+                <View key={session.id}>
+                  {index > 0 ? <View style={styles.divider} /> : null}
+                  <TouchableOpacity
+                    style={styles.sessionRow}
+                    activeOpacity={0.7}
+                    onPress={() => void openSession(session.id)}
+                  >
+                    <View style={styles.sessionMark}>
+                      <Text style={styles.sessionMarkText}>{sessionMark(session.title)}</Text>
+                    </View>
+                    <View style={styles.sessionText}>
+                      <Text style={styles.sessionTitle} numberOfLines={1}>
+                        {session.title?.trim() || '未命名会话'}
+                      </Text>
+                      <Text style={styles.sessionMeta} numberOfLines={1}>
+                        最近活动 · {formatRelative(session.updated_at)}
+                      </Text>
+                    </View>
+                    <StatusBadge tone={badge.tone} label={badge.label} />
+                    <Ionicons name="chevron-forward" size={16} color={colors.textSubtle} />
+                  </TouchableOpacity>
+                </View>
+              );
+            })
           )}
         </SurfaceCard>
 
@@ -260,10 +344,15 @@ export default function HomeWorkbenchScreen() {
               </View>
               <View style={{ flex: 1 }}>
                 <Text style={styles.taskTitle}>Agent 任务</Text>
-                <Text style={styles.taskMeta}>查看运行中任务与产物</Text>
+                <Text style={styles.taskMeta}>
+                  {runningCount > 0 ? `${runningCount} 个会话正在运行` : '查看运行中任务与产物'}
+                </Text>
               </View>
             </View>
-            <StatusBadge tone="running" label="入口" />
+            <StatusBadge
+              tone={runningCount > 0 ? 'running' : 'muted'}
+              label={runningCount > 0 ? '进行中' : '空闲'}
+            />
           </View>
           <View style={styles.taskActions}>
             <TouchableOpacity

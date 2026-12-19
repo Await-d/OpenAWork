@@ -3,6 +3,7 @@ import type {
   InputImageContent,
   ToolCallObservabilityAnnotation,
 } from './message-schema.js';
+import type { UserInputFileMeta } from './user-input-file-reference.js';
 
 export type * from './dispatch.js';
 
@@ -1862,6 +1863,12 @@ export interface StreamUserMessageChunk {
   /** 新落库的 user 消息 id（等于 `message_v2` 主键，供客户端去重）。 */
   messageId: string;
   text: string;
+  /**
+   * 用户长输入自动落盘后的文件索引（网关 `metadata.userInputFile`）。
+   *
+   * 存在时：客户端把这条用户气泡渲染成文件索引卡，并按索引文本估算上下文用量。
+   */
+  userInputFile?: UserInputFileMeta;
   /** 来源待发队列条目 id；正常发送的用户轮不会带该字段。 */
   queueItemId?: string;
   eventId?: string;
@@ -2120,6 +2127,18 @@ export {
   resolveCapabilitySourcePriority,
 } from './capability-dedupe.js';
 
+export type { UserInputFileMeta } from './user-input-file-reference.js';
+export {
+  USER_INPUT_FILE_METADATA_KEY,
+  USER_INPUT_FILE_OUTLINE_ENTRY_MAX_CHARS,
+  USER_INPUT_FILE_OUTLINE_MAX_ENTRIES,
+  USER_INPUT_FILE_PREVIEW_MAX_CHARS,
+  buildUserInputFileIndexText,
+  buildUserInputFilePreview,
+  extractUserInputFileOutline,
+  formatUserInputFileBytes,
+  readUserInputFileMeta,
+} from './user-input-file-reference.js';
 export type { ServerTimestampInput } from './server-timestamp.js';
 export {
   SQLITE_UTC_DATETIME_PATTERN,

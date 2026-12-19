@@ -1,4 +1,5 @@
 import type { ChatRenderEntry } from '../../../../components/chat/message/chat-message-group-list.js';
+import { isCompactionMessage } from '../../../../components/conversation-runtime/messages/compaction.js';
 import { compareOrderedIds } from '../../../../components/conversation-runtime/messages/ordered-id.js';
 import { isDerivedAssistantRequestId } from '../../../../components/conversation-runtime/messages/request-id.js';
 import type { ChatToolPart } from '../../../../components/conversation-runtime/messages/support.js';
@@ -418,10 +419,22 @@ export function mergeStreamingEntryIntoHistoricalEntries(
     }
 
     if (lastDerivedRoundIndex !== -1) {
+      // 压缩提示（「已自动压缩上下文」）是会话级系统事件，时间上发生在「最后一个
+      // 派生轮」之后、下一轮流式之前 —— 但它既不是派生轮（无 clientRequestId），
+      // 也不是 assistant 角色以外的东西，上面那段插入只看派生轮就会把它跨过去，
+      // 把流式气泡插到压缩卡**前面**、压缩卡被挤到列表最底部。
+      // 这里跳过紧随其后的压缩卡：流式气泡永远落在它后面。
+      let insertIndex = lastDerivedRoundIndex + 1;
+      while (
+        insertIndex < historicalRenderedMessageEntries.length &&
+        isCompactionMessage(historicalRenderedMessageEntries[insertIndex]!.message)
+      ) {
+        insertIndex += 1;
+      }
       return [
-        ...historicalRenderedMessageEntries.slice(0, lastDerivedRoundIndex + 1),
+        ...historicalRenderedMessageEntries.slice(0, insertIndex),
         streamingRenderedMessageEntry,
-        ...historicalRenderedMessageEntries.slice(lastDerivedRoundIndex + 1),
+        ...historicalRenderedMessageEntries.slice(insertIndex),
       ];
     }
   }
@@ -461,7 +474,16 @@ export function mergeStreamingEntryIntoHistoricalEntries(
   // before the user message id (see `startStandardChatStream`) or when the
   // timestamps tie — otherwise "正在对话" would render above the question that
   // triggered it.
-  const safeInsertionIndex = Math.max(insertionIndex, lastUserEntryIndex + 1);
+  let safeInsertionIndex = Math.max(insertionIndex, lastUserEntryIndex + 1);
+  // 同一条口径：流式气泡不得落在压缩卡前面（否则压缩卡被挤到列表最底部）。
+  // 这里覆盖「压缩发生在请求最开头、还没有任何派生轮」的情形 —— 此时
+  // `lastDerivedRoundIndex` 为 -1，走的是下面这条时间戳兜底。
+  while (
+    safeInsertionIndex < historicalRenderedMessageEntries.length &&
+    isCompactionMessage(historicalRenderedMessageEntries[safeInsertionIndex]!.message)
+  ) {
+    safeInsertionIndex += 1;
+  }
   if (safeInsertionIndex < historicalRenderedMessageEntries.length) {
     return [
       ...historicalRenderedMessageEntries.slice(0, safeInsertionIndex),

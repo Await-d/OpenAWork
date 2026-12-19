@@ -69,8 +69,20 @@ export interface ResolveStackFramesOptions {
 export const DEFAULT_SOURCE_MAP_MAX_FRAMES = 12;
 export const DEFAULT_SOURCE_MAP_TIMEOUT_MS = 3_000;
 
-/** 缓存的 source map 上限；超出按插入顺序淘汰最旧的一条。 */
+/** 缓存的 source map 上限；超出按 LRU 淘汰最旧的一条。 */
 export const SOURCE_MAP_CACHE_LIMIT = 32;
+
+/**
+ * 脚本 URL → sourceMappingURL 缓存上限。
+ *
+ * 旧实现无界：dev server / HMR 每次更新都会生成新的脚本 URL（如 `?t=...`），
+ * 每个 key 又缓存一份完整 inline source map data URL，长时间预览会把网关内存
+ * 越堆越大。现在按条数 LRU 淘汰，且超大 inline data URL 解析后不留在缓存里。
+ */
+export const SCRIPT_MAPPING_URL_CACHE_LIMIT = 64;
+
+/** inline source map data URL 超过该字符数时不留在脚本映射缓存里。 */
+export const SCRIPT_MAPPING_URL_INLINE_CACHE_MAX_CHARS = 256_000;
 
 interface LoadedSourceMap {
   map: SourceMap;
@@ -79,12 +91,27 @@ interface LoadedSourceMap {
 
 /**
  * 脚本 URL → 其 sourceMappingURL（已解析为绝对 URL 或 inline data URL）。
- * 用 Promise 缓存以合并同 URL 的并发抓取。
+ * 用 Promise 缓存以合并同 URL 的并发抓取；有界 LRU。
  */
 const scriptMappingUrlCache = new Map<string, Promise<string | null>>();
 
-/** sourceMappingURL → 构建好的 SourceMap；有界缓存（见 `SOURCE_MAP_CACHE_LIMIT`）。 */
+/** sourceMappingURL → 构建好的 SourceMap；有界 LRU（见 `SOURCE_MAP_CACHE_LIMIT`）。 */
 const sourceMapCache = new Map<string, Promise<LoadedSourceMap | null>>();
+
+function touchLru<V>(cache: Map<string, V>, key: string, value: V): void {
+  cache.delete(key);
+  cache.set(key, value);
+}
+
+function trimLru<V>(cache: Map<string, V>, limit: number): void {
+  while (cache.size > limit) {
+    const oldest = cache.keys().next();
+    if (oldest.done) {
+      break;
+    }
+    cache.delete(oldest.value);
+  }
+}
 
 /** 清空脚本 / source map 缓存（测试用）。 */
 export function resetSourceMapCaches(): void {
@@ -180,6 +207,7 @@ function loadScriptMappingUrl(
 ): Promise<string | null> {
   const cached = scriptMappingUrlCache.get(scriptUrl);
   if (cached) {
+    touchLru(scriptMappingUrlCache, scriptUrl, cached);
     return cached;
   }
 
@@ -206,6 +234,19 @@ function loadScriptMappingUrl(
   })();
 
   scriptMappingUrlCache.set(scriptUrl, pending);
+  trimLru(scriptMappingUrlCache, SCRIPT_MAPPING_URL_CACHE_LIMIT);
+  // 超大 inline data URL 只在本次解析里复用：解析完成后从缓存移除，避免
+  // 每个 HMR 版本各留一份完整 map 文本；外部 map URL 很短，正常缓存。
+  void pending.then((value) => {
+    if (
+      value !== null &&
+      value.startsWith('data:') &&
+      value.length > SCRIPT_MAPPING_URL_INLINE_CACHE_MAX_CHARS &&
+      scriptMappingUrlCache.get(scriptUrl) === pending
+    ) {
+      scriptMappingUrlCache.delete(scriptUrl);
+    }
+  });
   return pending;
 }
 
@@ -216,6 +257,7 @@ function loadSourceMap(
 ): Promise<LoadedSourceMap | null> {
   const cached = sourceMapCache.get(mapUrl);
   if (cached) {
+    touchLru(sourceMapCache, mapUrl, cached);
     return cached;
   }
 
@@ -230,12 +272,7 @@ function loadSourceMap(
   })();
 
   sourceMapCache.set(mapUrl, pending);
-  if (sourceMapCache.size > SOURCE_MAP_CACHE_LIMIT) {
-    const oldest = sourceMapCache.keys().next();
-    if (!oldest.done) {
-      sourceMapCache.delete(oldest.value);
-    }
-  }
+  trimLru(sourceMapCache, SOURCE_MAP_CACHE_LIMIT);
   return pending;
 }
 

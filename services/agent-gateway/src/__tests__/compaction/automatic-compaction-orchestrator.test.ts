@@ -106,6 +106,20 @@ vi.mock('../../provider/model-router.js', () => ({
 
 import { orchestrateAutomaticCompaction } from '../../compaction/automatic-compaction-orchestrator.js';
 import { COMPACTION_CIRCUIT_BREAKER_SKIP_MESSAGE } from '../../compaction/compaction-failure-reason.js';
+import { heldPrepareThrottle } from '../../compaction/held-prepare-throttle.js';
+import { readCompactionSettings } from '../../compaction/compaction-policy.js';
+
+function requestPrefix(cycleStartTokens: number, anchorCreatedAt = Date.now()) {
+  return {
+    system: [],
+    tools: undefined,
+    thinking: undefined,
+    messageFingerprints: ['a', 'b', 'c', 'd', 'e', 'f'],
+    firstHistoryMessageId: 'u1',
+    routeFingerprint: 'route',
+    measuredContext: { cycleStartTokens, anchorCreatedAt },
+  };
+}
 
 const route = {
   model: 'model',
@@ -141,6 +155,7 @@ beforeEach(() => {
   // `mockReturnValueOnce` 队列会跨用例残留，让后一个用例"凭空"拿到前一个用例
   // 的返回值（终局兜底用例最容易被这一点误导）。
   vi.resetAllMocks();
+  heldPrepareThrottle.clear();
   mocks.resolveEffectiveContextWindow.mockReturnValue(100_000);
   mocks.isAutoCompactCircuitBreakerTripped.mockReturnValue(false);
   mocks.hasPendingSessionInteraction.mockReturnValue(false);
@@ -226,7 +241,12 @@ describe('provider 无关自动压缩统一编排', () => {
     mocks.prepareSessionCompaction.mockImplementation(() => new Promise(() => {}));
     const result = await orchestrateAutomaticCompaction({
       kind: 'proactive',
-      input: { ...context(), round: 1, lastRoundUsage: { inputTokens: 70_000 } },
+      input: {
+        ...context(),
+        round: 1,
+        lastRoundUsage: { inputTokens: 70_000 },
+        requestPrefix: requestPrefix(40_000),
+      },
     });
     expect(result).toEqual({ triggered: false, metadataJson: '{}' });
     await vi.waitFor(() =>
@@ -245,6 +265,49 @@ describe('provider 无关自动压缩统一编排', () => {
       },
     });
     expect(mocks.heldSessionCompactionCache.prepare).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { window: 100_000, cycleStart: 60_000, used: 71_999, starts: false },
+    { window: 100_000, cycleStart: 60_000, used: 72_000, starts: true },
+    { window: 300_000, cycleStart: 30_000, used: 194_999, starts: false },
+    { window: 300_000, cycleStart: 30_000, used: 195_000, starts: true },
+  ])(
+    'lead 按周期半程和 60K 上限判断：$window/$used',
+    async ({ window, cycleStart, used, starts }) => {
+      mocks.resolveEffectiveContextWindow.mockReturnValue(window);
+      await orchestrateAutomaticCompaction({
+        ...context(),
+        round: 1,
+        lastRoundUsage: { inputTokens: used },
+        requestPrefix: requestPrefix(cycleStart),
+      });
+      expect(mocks.heldSessionCompactionCache.prepare).toHaveBeenCalledTimes(starts ? 1 : 0);
+      expect(mocks.executeSessionCompaction).not.toHaveBeenCalled();
+    },
+  );
+
+  it('没有实测锚点或锚点过期时不启动后台准备', async () => {
+    const input = { ...context(), round: 1, lastRoundUsage: { inputTokens: 76_000 } };
+    await orchestrateAutomaticCompaction(input);
+    await orchestrateAutomaticCompaction({
+      ...input,
+      requestPrefix: requestPrefix(40_000, Date.now() - 271_000),
+    });
+    expect(mocks.heldSessionCompactionCache.prepare).not.toHaveBeenCalled();
+    expect(mocks.executeSessionCompaction).not.toHaveBeenCalled();
+  });
+
+  it('默认策略实际使用 15K 尾部预算', async () => {
+    await orchestrateAutomaticCompaction({
+      ...context(),
+      compactionSettings: readCompactionSettings({}),
+      round: 1,
+      lastRoundUsage: { inputTokens: 84_000 },
+    });
+    expect(mocks.executeSessionCompaction).toHaveBeenCalledWith(
+      expect.objectContaining({ strategy: 'tail_keep', preserveRecentTokens: 15_000 }),
+    );
   });
 
   it('正式阈值触发时仅把签名匹配的 held 结果交给正常提交路径', async () => {
@@ -279,8 +342,10 @@ describe('provider 无关自动压缩统一编排', () => {
 
     // lead 窗口内：不启动后台准备（此刻历史还可能被审批后的续跑改写）。
     await orchestrateAutomaticCompaction({
-      kind: 'proactive',
-      input: { ...context(), round: 1, lastRoundUsage: { inputTokens: 76_000 } },
+      ...context(),
+      round: 1,
+      lastRoundUsage: { inputTokens: 76_000 },
+      requestPrefix: requestPrefix(40_000),
     });
     expect(mocks.heldSessionCompactionCache.prepare).not.toHaveBeenCalled();
 

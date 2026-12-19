@@ -36,6 +36,20 @@ function page(items: TaskPoolItemView[], nextCursor: string | null = null): Task
   return { counts: { dispatch: 0, handoff: items.length, subagent: 0 }, items, nextCursor };
 }
 
+function deferred<T>(): {
+  promise: Promise<T>;
+  reject: (reason?: unknown) => void;
+  resolve: (value: T) => void;
+} {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise;
+    reject = rejectPromise;
+  });
+  return { promise, reject, resolve };
+}
+
 beforeEach(() => {
   listMock.mockReset();
   useAuthStore.setState({
@@ -113,6 +127,74 @@ describe('useTaskPool', () => {
     const { result } = renderHook(() => useTaskPool({}));
     await waitFor(() => {
       expect(result.current.error).toBe('读取任务池失败（HTTP 500）。');
+    });
+  });
+
+  it('筛选变化后在途 loadMore 的迟到响应不追加条目也不覆盖 nextCursor', async () => {
+    listMock.mockResolvedValueOnce(page([makeItem()], 'cursor-old'));
+    const { rerender, result } = renderHook(
+      (filters: { kind?: 'handoff' | 'dispatch' | 'subagent'; status?: 'pending' }) =>
+        useTaskPool(filters),
+      { initialProps: {} },
+    );
+    await waitFor(() => {
+      expect(result.current.nextCursor).toBe('cursor-old');
+      expect(result.current.loading).toBe(false);
+    });
+
+    const staleLoadMore = deferred<TaskPoolPageView>();
+    listMock.mockReturnValueOnce(staleLoadMore.promise);
+    act(() => {
+      result.current.loadMore();
+    });
+    expect(listMock).toHaveBeenLastCalledWith(
+      'token-1',
+      expect.objectContaining({ cursor: 'cursor-old', signal: expect.anything() }),
+    );
+
+    listMock.mockResolvedValueOnce(
+      page([makeItem({ id: 'd-new', kind: 'dispatch', status: 'pending' })], 'cursor-new'),
+    );
+    rerender({ kind: 'dispatch', status: 'pending' });
+    await waitFor(() => {
+      expect(result.current.items.map((item) => item.id)).toEqual(['d-new']);
+      expect(result.current.nextCursor).toBe('cursor-new');
+      expect(result.current.loading).toBe(false);
+    });
+
+    await act(async () => {
+      staleLoadMore.resolve(
+        page([makeItem({ id: 'stale-item', kind: 'handoff' })], 'cursor-stale'),
+      );
+      await staleLoadMore.promise;
+    });
+
+    expect(result.current.items.map((item) => item.id)).toEqual(['d-new']);
+    expect(result.current.nextCursor).toBe('cursor-new');
+    expect(result.current.loadingMore).toBe(false);
+  });
+
+  it('卸载时中止在途 loadMore，迟到结果不会写入状态', async () => {
+    listMock.mockResolvedValueOnce(page([makeItem()], 'cursor-old'));
+    const { result, unmount } = renderHook(() => useTaskPool({}));
+    await waitFor(() => {
+      expect(result.current.nextCursor).toBe('cursor-old');
+    });
+
+    const pending = deferred<TaskPoolPageView>();
+    listMock.mockReturnValueOnce(pending.promise);
+    act(() => {
+      result.current.loadMore();
+    });
+    const signal = listMock.mock.calls[1]?.[1]?.signal as AbortSignal | undefined;
+    expect(signal).toBeInstanceOf(AbortSignal);
+
+    unmount();
+    expect(signal?.aborted).toBe(true);
+
+    await act(async () => {
+      pending.resolve(page([makeItem({ id: 'late' })], 'cursor-late'));
+      await pending.promise;
     });
   });
 });

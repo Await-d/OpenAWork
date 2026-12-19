@@ -18,6 +18,7 @@
  */
 
 import {
+  memo,
   useCallback,
   useEffect,
   useMemo,
@@ -110,6 +111,16 @@ interface CdpLiveEngineProps {
   onPickPoint?: (point: { x: number; y: number }) => void;
   /** 工具栏「刷新」信号：变化即向远端下发 reload（与 iframe 分支的刷新语义对齐）。 */
   refreshKey: number;
+  /**
+   * 预览页内 Alt/⌘+← 触发的后退。
+   *
+   * 远端页面只有一条**跨标签共享**的历史栈，`control.goBack` 会把新标签退到别的
+   * 标签的页面；宿主必须传这个回调，按当前标签自己的历史导航（缺省退回远端指令，
+   * 仅供独立使用 / 单测）。
+   */
+  onGoBack?: () => void;
+  /** 预览页内 Alt/⌘+→ 触发的前进（同 `onGoBack`，按当前标签自己的历史导航）。 */
+  onGoForward?: () => void;
   /** 设备预设 id：固定尺寸下发预设视口，自适应下发面板测量值。 */
   devicePresetId: string;
   /** 画质档位（流畅 / 均衡 / 清晰）：决定帧盒倍数与起流质量。 */
@@ -410,7 +421,7 @@ function PickToast({ feedback }: { feedback: CdpLivePickFeedback }) {
   );
 }
 
-export function CdpLiveEngine({
+export const CdpLiveEngine = memo(function CdpLiveEngine({
   session,
   url,
   tabId,
@@ -422,6 +433,8 @@ export function CdpLiveEngine({
   pickIntent = 'composer',
   onPickPoint,
   refreshKey,
+  onGoBack,
+  onGoForward,
   devicePresetId,
   qualityPresetId,
   zoom,
@@ -1458,16 +1471,21 @@ export function CdpLiveEngine({
       return;
     }
 
-    // Alt/⌘ + ←/→：浏览器前进后退同样不会在远端发生，映射到会话历史。
+    // Alt/⌘ + ←/→：浏览器前进后退同样不会在远端发生，映射到预览历史。
+    // 宿主传回调时按**当前标签自己的历史**导航（远端历史跨标签共享，直接下发
+    // goBack/goForward 会让新标签退到上一个标签的页面）。
     if (
       (event.altKey || event.metaKey) &&
       (event.key === 'ArrowLeft' || event.key === 'ArrowRight')
     ) {
       event.preventDefault();
-      send({
-        ch: 'control',
-        action: event.key === 'ArrowLeft' ? 'goBack' : 'goForward',
-      });
+      const isBack = event.key === 'ArrowLeft';
+      const handler = isBack ? onGoBack : onGoForward;
+      if (handler !== undefined) {
+        handler();
+      } else {
+        send({ ch: 'control', action: isBack ? 'goBack' : 'goForward' });
+      }
       return;
     }
 
@@ -1688,7 +1706,7 @@ export function CdpLiveEngine({
       />
     </div>
   );
-}
+});
 
 /** React 的 button 编码 → 线路协议的 button。 */
 function toMouseButton(button: number): 'left' | 'right' | 'middle' {

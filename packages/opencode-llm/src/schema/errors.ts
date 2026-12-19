@@ -186,7 +186,7 @@ export class TransportReason extends Schema.Class<TransportReason>('LLM.Error.Tr
    *   流读取失败、「本轮输出可能不完整」那类不明阶段失败）一律不重试：阶段未知就按
    *   「可能已投递」的保守假设处理。
    *
-   * 重试上限由调用方决定（`executor.ts` 的 `MAX_RETRIES`，连接阶段共 3 次尝试）。
+   * 重试上限由调用方决定（`executor.ts` 的 `MAX_RETRIES`，连接阶段共 5 次尝试）。
    */
   get retryable() {
     return this.operation === 'request';

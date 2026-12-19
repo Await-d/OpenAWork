@@ -2,7 +2,7 @@
  * Markdown 富内容（表格 / Mermaid 图表）与应用主题之间的桥接层。
  *
  * 为什么需要这一层：
- * 1. 应用主题由 `index.css` 中 8 套主题 × 明暗模式共 16 组 CSS 变量描述，
+ * 1. 应用主题由 `styles/theme-tokens.css` 中 18 套主题 × 明暗模式共 36 组 CSS 变量描述，
  *    组件本身拿不到「当前这套主题最终长什么样」的结构化信息；
  * 2. Mermaid 的 `themeVariables` 会被内部用 khroma 做颜色运算（darken /
  *    混合 / 对比度推导），只接受 hex、rgb()、rgba() 这类可解析的绝对颜色。

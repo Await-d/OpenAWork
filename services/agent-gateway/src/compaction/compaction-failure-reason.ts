@@ -82,6 +82,11 @@ export function isCompactionCircuitBreakerSkip(message: string | undefined): boo
   return message === COMPACTION_CIRCUIT_BREAKER_SKIP_MESSAGE;
 }
 
+/** The corrected summary was also invalid; callers must not commit a fallback summary. */
+export class InvalidSummaryFormatError extends Error {
+  override readonly name = 'InvalidSummaryFormatError';
+}
+
 export type CompactionFailureReason =
   'upstream_unavailable' | 'prompt_too_long' | 'empty_summary' | 'unknown';
 

@@ -108,10 +108,10 @@ export interface MeasuredUsageAnchor {
   readonly inputMessageCount?: number;
   readonly requestShape?: string;
   readonly messagePrefixShape?: string;
+  readonly createdAt?: number;
 }
 
-/** Return a measured input total plus the estimated messages after its exact prompt-shape anchor. */
-export function estimateRequestTokensFromMeasuredAnchor(input: {
+interface MeasuredUsageInput {
   readonly anchors: readonly MeasuredUsageAnchor[];
   readonly current: {
     readonly providerId: string;
@@ -124,43 +124,60 @@ export function estimateRequestTokensFromMeasuredAnchor(input: {
   readonly system: readonly unknown[];
   readonly messages: readonly unknown[];
   readonly tools: unknown;
-}): number | undefined {
-  const anchor = input.anchors
-    .filter(
-      (candidate) =>
-        candidate.source === 'provider' &&
-        candidate.status === 'final' &&
-        candidate.providerId === input.current.providerId &&
-        candidate.modelId === input.current.modelId &&
-        candidate.variant === input.current.variant &&
-        candidate.agentId === input.current.agentId &&
-        candidate.requestShape === input.current.requestShape &&
-        Number.isInteger(candidate.inputMessageCount) &&
-        (candidate.inputMessageCount ?? Number.MAX_SAFE_INTEGER) <= input.messages.length &&
-        candidate.messagePrefixShape !== undefined &&
-        candidate.messagePrefixShape ===
-          input.current.messagePrefixShapes[(candidate.inputMessageCount ?? 0) - 1] &&
-        Number.isFinite(candidate.inputTokens) &&
-        candidate.inputTokens > 0,
-    )
-    .reduce<MeasuredUsageAnchor | undefined>(
-      (latest, candidate) =>
-        latest === undefined || (candidate.inputMessageCount ?? 0) > (latest.inputMessageCount ?? 0)
-          ? candidate
-          : latest,
-      undefined,
-    );
-  if (!anchor || anchor.inputMessageCount === undefined) return undefined;
+}
 
-  const suffix = input.messages.slice(anchor.inputMessageCount);
-  return (
-    anchor.inputTokens +
-    estimateProviderRequestTokens({
-      system: [],
-      messages: suffix,
-      tools: [],
-    })
+export function resolveMeasuredRequestContext(input: MeasuredUsageInput):
+  | {
+      readonly inputTokens: number;
+      readonly cycleStartTokens: number;
+      readonly anchorCreatedAt?: number;
+    }
+  | undefined {
+  const candidates = input.anchors.filter(
+    (candidate) =>
+      candidate.source === 'provider' &&
+      candidate.status === 'final' &&
+      candidate.providerId === input.current.providerId &&
+      candidate.modelId === input.current.modelId &&
+      candidate.variant === input.current.variant &&
+      candidate.agentId === input.current.agentId &&
+      candidate.requestShape === input.current.requestShape &&
+      Number.isInteger(candidate.inputMessageCount) &&
+      (candidate.inputMessageCount ?? Number.MAX_SAFE_INTEGER) <= input.messages.length &&
+      candidate.messagePrefixShape !== undefined &&
+      candidate.messagePrefixShape ===
+        input.current.messagePrefixShapes[(candidate.inputMessageCount ?? 0) - 1] &&
+      Number.isFinite(candidate.inputTokens) &&
+      candidate.inputTokens > 0,
   );
+  const first = candidates[0];
+  const anchor = candidates.reduce<MeasuredUsageAnchor | undefined>(
+    (latest, candidate) =>
+      latest === undefined || (candidate.inputMessageCount ?? 0) >= (latest.inputMessageCount ?? 0)
+        ? candidate
+        : latest,
+    undefined,
+  );
+  if (!first || !anchor || anchor.inputMessageCount === undefined) return undefined;
+
+  return {
+    cycleStartTokens: first.inputTokens,
+    anchorCreatedAt: anchor.createdAt,
+    inputTokens:
+      anchor.inputTokens +
+      estimateProviderRequestTokens({
+        system: [],
+        messages: input.messages.slice(anchor.inputMessageCount),
+        tools: [],
+      }),
+  };
+}
+
+/** Return a measured input total plus the estimated messages after its exact prompt-shape anchor. */
+export function estimateRequestTokensFromMeasuredAnchor(
+  input: MeasuredUsageInput,
+): number | undefined {
+  return resolveMeasuredRequestContext(input)?.inputTokens;
 }
 
 function estimateToolOutputTokens(content: string): number {

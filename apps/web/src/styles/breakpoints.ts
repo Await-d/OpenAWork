@@ -42,6 +42,8 @@
 export const BREAKPOINTS = {
   /** 超窄手机上界（含）。标题栏折叠、composer 收紧、单列强制等「手机内的细分」。 */
   mobileNarrowMax: 520,
+  /** 窄手机上界（含）。工作台隐藏标题和次要状态，保留核心操作。 */
+  mobileHeaderHideMax: 560,
   /** 窄手机上界（含）。双列折单列、次要操作换行。 */
   mobileCompactMax: 640,
   /** 手机竖屏上界（含）。见文件头：必须是 767，不能是 768。 */
@@ -54,6 +56,8 @@ export const BREAKPOINTS = {
   wideMin: 1280,
   /** 超宽屏起点（含）。内容最大宽度放宽。 */
   ultraMin: 1440,
+  /** 宽屏工作台下界（含）。保留右侧小地图与留白。 */
+  workbenchWideMin: 1600,
   /**
    * 超宽屏再细分（含）。目前只有一个消费方：`NavRail` 在这个宽度才从图标态
    * 展开成「图标 + 文字」。 1920 是「全高清」，与 1440 的「内容放宽」是两回事，
@@ -157,11 +161,13 @@ export const LEGACY_BREAKPOINT_VALUES: Readonly<Record<number, readonly Breakpoi
 /** 守卫测试用：本文件定义的权威断点值集合。 */
 export const BREAKPOINT_VALUES: readonly number[] = [
   BREAKPOINTS.mobileNarrowMax,
+  BREAKPOINTS.mobileHeaderHideMax,
   BREAKPOINTS.mobileCompactMax,
   BREAKPOINTS.mobileMax,
   BREAKPOINTS.tabletMin,
   BREAKPOINTS.desktopMin,
   BREAKPOINTS.wideMin,
   BREAKPOINTS.ultraMin,
+  BREAKPOINTS.workbenchWideMin,
   BREAKPOINTS.ultraWideMin,
 ];

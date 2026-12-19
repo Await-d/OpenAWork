@@ -48,8 +48,7 @@ export function CompactionSettingsSection({
   return (
     <section style={{ ...SS, display: 'grid', gap: 14 }} aria-busy={loading || saving}>
       <p style={{ margin: 0, color: 'var(--fg-muted)', fontSize: 12, lineHeight: 1.5 }}>
-        预留余量决定自动压缩触发点：窗口减去余量后触发。留空使用默认值 max(15%,
-        16K)，并至少保留模型输出空间。
+        默认预留窗口的 15%；窗口达到 32K 时至少预留 16K。实际余量还需满足模型输出空间。
       </p>
 
       {loadError ? (
@@ -94,7 +93,7 @@ export function CompactionSettingsSection({
             style={IS}
             value={bufferInput}
             disabled={loading || saving}
-            placeholder="默认 15% / 16K"
+            placeholder="默认 15%（大窗口至少 16K）"
             inputMode="decimal"
             onChange={(event) => {
               const raw = event.currentTarget.value.trim();

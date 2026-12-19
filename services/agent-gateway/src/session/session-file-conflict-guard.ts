@@ -20,6 +20,8 @@ import { logGatewayWarn } from '../infra/gateway-logger.js';
 
 const MAX_HASH_BYTES = 2 * 1024 * 1024;
 
+export const FILE_WRITE_CONFLICT_CODE = 'file_changed_since_read';
+
 export interface FileBaseline {
   mtimeMs: number;
   sizeBytes: number;
@@ -33,7 +35,7 @@ interface BaselineRow {
 }
 
 export class FileWriteConflictError extends Error {
-  readonly code = 'file_changed_since_read';
+  readonly code = FILE_WRITE_CONFLICT_CODE;
   readonly filePath: string;
 
   constructor(filePath: string, detail?: string) {
@@ -178,6 +180,26 @@ export async function recordFileBaseline(sessionId: string, filePath: string): P
     return;
   }
   writeBaseline(sessionId, filePath, await captureFileBaselineAsync(filePath), false);
+}
+
+/**
+ * 写入 / 回滚等变更完成后刷新基线：文件仍存在则重拍快照，已被删除 / 移走则
+ * 清空快照（与 delete / move 清源基线同口径，避免留下旧基线让下次操作误报）。
+ */
+export async function refreshFileBaseline(
+  sessionId: string | undefined,
+  filePath: string,
+): Promise<void> {
+  if (!sessionId || !filePath) return;
+  if (isSshSession(sessionId)) {
+    return;
+  }
+  const baseline = await captureFileBaselineAsync(filePath);
+  if (baseline) {
+    writeBaseline(sessionId, filePath, baseline, false);
+    return;
+  }
+  clearFileBaseline(sessionId, filePath);
 }
 
 /** 文件被删除 / 移走：保留 read 证据，清空快照，避免后续重建被误判成冲突。 */

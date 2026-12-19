@@ -42,9 +42,9 @@ import {
   TOOL_DENSE_PRESSURE,
   readRoundGrowth,
   resolveAdaptiveCompactionDecision,
-  resolveAdaptivePreserveTokens,
 } from './adaptive-compaction-signal.js';
 import {
+  DEFAULT_AUTOMATIC_PRESERVE_RECENT_TOKENS,
   DEFAULT_AUTOMATIC_TAIL_TURNS,
   boundPreserveTokens,
   estimateMessageTokens,
@@ -70,7 +70,10 @@ const LAST_RESORT_CLIENT_REQUEST_KEY = 'lastResortCompactionClientRequestId';
 
 const RUNTIME_REPLACE_STRATEGY = 'runtime_replace' as const;
 const SUMMARY_ONLY_STRATEGY = 'summary_only' as const;
-const COMPACTION_PREPARE_LEAD_RATIO = 0.25;
+/** 预生成最多提前 60K；小窗口按当前周期可用空间的一半收窄。 */
+const COMPACTION_PREPARE_LEAD_TOKENS = 60_000;
+// Provider cache lifetimes are not exposed by ModelRouteConfig; use the reference default.
+const PRECOMPUTE_MAX_ANCHOR_AGE_MS = 5 * 60_000 - 30_000;
 
 /**
  * 自动压缩**成功之后**的冷却窗口。
@@ -93,12 +96,12 @@ export const AUTO_COMPACTION_COOLDOWN_MS = 5 * 60_000;
 /**
  * 冷却期内允许**突破冷却**的硬压力阈值。
  *
- * 冷却不能把会话拖到溢出：一旦压力达到窗口的 90%，说明增长已经远超压缩目标水位，
+ * 冷却不能把会话拖到溢出：一旦压力达到窗口的 98%，说明增长已经远超压缩目标水位，
  * 再等下去就是下一轮直接 413。此时放弃冷却、允许再压一次。
  *
  * 取固定的 0.98 而不是 `1 - buffer`：后者是**触发点本身**，拿它当绕过线等于
  * 冷却永不生效 —— 冷却只在「已达阈值」之后才会被问到，压力必然 ≥ 触发点。
- * 绕过线必须**严格高于**当前触发点（95%），否则区间为空、冷却再次失效。
+ * 绕过线必须**严格高于**当前触发点（94%），否则区间为空、冷却再次失效。
  */
 const AUTO_COMPACTION_COOLDOWN_BYPASS_PRESSURE = 0.98;
 
@@ -328,14 +331,11 @@ function shouldAutomaticallyCompact(input: {
  * 解析自动压缩保留的近期 token 预算。
  *
  * **用户配置优先**：`route.autoCompactTargetRatio` 合法时按它算（既有语义不变）。
- * 未配置时改用自适应：窗口比例 × 密度缩放，替代常量 `13_000`
- * —— 那个常量让 1M 窗口只保留 1.3%、128K 窗口保留 10%，同一策略在两种窗口下
- * 语义完全不同，且小窗口反而更慷慨。
+ * 未配置时使用固定的 15K 尾部预算，供 `tail_keep` 模式使用。
  */
 function resolveAutomaticPreserveRecentTokens(
   route: ModelRouteConfig,
   contextWindow: number,
-  adaptiveSignals?: { readonly messageCount?: number; readonly usedTokens?: number },
 ): number {
   const targetRatio = route.autoCompactTargetRatio;
   if (
@@ -346,11 +346,7 @@ function resolveAutomaticPreserveRecentTokens(
   ) {
     return boundPreserveTokens(Math.floor(contextWindow * targetRatio));
   }
-  return resolveAdaptivePreserveTokens({
-    contextWindow,
-    messageCount: adaptiveSignals?.messageCount ?? 1,
-    usedTokens: adaptiveSignals?.usedTokens ?? 0,
-  });
+  return DEFAULT_AUTOMATIC_PRESERVE_RECENT_TOKENS;
 }
 
 function publishStarted(
@@ -569,8 +565,8 @@ async function runProactive(input: ProactiveCompactionInput): Promise<ProactiveC
    * 100% 也不会提前压 —— 没必要为它付一次全量扫描。取到的快照同时供后面的
    * `allMessages` 复用，所以判定通过时不会二次查询。
    */
-  const usagePressure =
-    effectiveContextWindow > 0 ? input.lastRoundUsage.inputTokens / effectiveContextWindow : 0;
+  const usage = normalizeCompactionUsage(input.lastRoundUsage);
+  const usagePressure = effectiveContextWindow > 0 ? usage.totalTokens / effectiveContextWindow : 0;
   const prefetchedMessages =
     usagePressure >= TOOL_DENSE_PRESSURE
       ? listActiveSessionMessagesV2({
@@ -586,14 +582,7 @@ async function runProactive(input: ProactiveCompactionInput): Promise<ProactiveC
     messages,
     prune: input.compactionSettings.prune,
     recentMessagesKept: input.compactionSettings.recentMessagesKept,
-    preserveRecentTokens: resolveAutomaticPreserveRecentTokens(
-      input.route,
-      effectiveContextWindow,
-      {
-        messageCount: input.requestPrefix?.messageFingerprints.length ?? messages.length,
-        usedTokens: input.lastRoundUsage.inputTokens,
-      },
-    ),
+    preserveRecentTokens: resolveAutomaticPreserveRecentTokens(input.route, effectiveContextWindow),
     requestPrefix: input.requestPrefix,
     route,
     sessionId: input.sessionId,
@@ -603,13 +592,9 @@ async function runProactive(input: ProactiveCompactionInput): Promise<ProactiveC
     userId: input.userId,
   });
 
-  // lead 窗口必须按「到自动压缩阈值的剩余距离」算，**不能**按窗口比例算。
-  //
-  // `COMPACTION_PREPARE_LEAD_RATIO` 是相对**可用窗口**的比例，而阈值是按
-  // 「窗口 − 预留余量」算的。D2 把余量从 15% 收紧到 30% 后两者会**倒挂**：
-  // 100K 窗口下 lead 要 75K 才进（窗口 25%），而阈值已是 70K —— 于是 lead 分支
-  // 永远被 `shouldAutomaticallyCompact` 短路，`held` 预生成**永不触发**，
-  // 每次压缩都退化成同步 LLM 往返。那正是 D1 明确接受成本、但**不该白付**的部分。
+  // lead 窗口按「到自动压缩阈值的剩余距离」算，并与参考实现一致使用固定 60K
+  // 上限；周期刚开始时只允许提前当前周期剩余空间的一半，避免小窗口一进入 lead
+  // 就覆盖整段历史。该门槛与自动阈值共享同一份契约。
   const leadThreshold = resolveAutomaticThreshold({
     contextWindow: effectiveContextWindow,
     modelMaxOutputTokens: input.route.maxOutputTokens,
@@ -620,9 +605,20 @@ async function runProactive(input: ProactiveCompactionInput): Promise<ProactiveC
       ? { autoCompactBuffer: input.compactionSettings.buffer }
       : {}),
   });
-  const remainingTokens = leadThreshold.autoCompactThreshold - input.lastRoundUsage.inputTokens;
+  const measured = input.requestPrefix?.measuredContext;
+  const anchorAgeMs = Date.now() - (measured?.anchorCreatedAt ?? Number.NaN);
+  const remainingTokens = leadThreshold.autoCompactThreshold - usage.totalTokens;
   if (
+    measured &&
+    anchorAgeMs >= 0 &&
+    anchorAgeMs <= PRECOMPUTE_MAX_ANCHOR_AGE_MS &&
+    measured.cycleStartTokens < leadThreshold.autoCompactThreshold &&
     !isAutoCompactCircuitBreakerTripped(input.metadataJson) &&
+    !isWithinAutoCompactionCooldown({
+      metadataJson: input.metadataJson,
+      usage: input.lastRoundUsage,
+      contextWindow: effectiveContextWindow,
+    }) &&
     !shouldAutomaticallyCompact({
       usage: input.lastRoundUsage,
       contextWindow: effectiveContextWindow,
@@ -642,7 +638,10 @@ async function runProactive(input: ProactiveCompactionInput): Promise<ProactiveC
     }) &&
     isWithinCompactionLeadWindow(
       remainingTokens,
-      effectiveContextWindow * COMPACTION_PREPARE_LEAD_RATIO,
+      Math.min(
+        COMPACTION_PREPARE_LEAD_TOKENS,
+        (leadThreshold.autoCompactThreshold - measured.cycleStartTokens) / 2,
+      ),
     )
   ) {
     // Pending approvals/questions make a history snapshot unsafe: the continuation is not yet
@@ -740,7 +739,7 @@ async function runProactive(input: ProactiveCompactionInput): Promise<ProactiveC
   }
 
   // 成功压缩后的冷却：已经到阈值，但上一份摘要还很新。再压一次只会把同一批信息
-  // 重新总结一遍（并以旧摘要为锚点，逐轮衰减细节）。压力顶到 90% 时冷却自动失效，
+  // 重新总结一遍（并以旧摘要为锚点，逐轮衰减细节）。压力顶到 98% 时冷却自动失效，
   // 避免把会话拖到溢出。
   if (
     isWithinAutoCompactionCooldown({
@@ -1183,10 +1182,6 @@ async function runOverflow(input: OverflowCompactionInput): Promise<OverflowComp
       preserveRecentTokens: resolveAutomaticPreserveRecentTokens(
         input.route,
         effectiveContextWindow,
-        {
-          messageCount: messagesForCompaction.length,
-          usedTokens: input.roundResult.usage?.inputTokens ?? 0,
-        },
       ),
       round: input.round,
       route: input.route,

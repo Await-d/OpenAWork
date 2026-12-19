@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect } from 'react';
+import { useState, useCallback } from 'react';
 import {
   View,
   Text,
@@ -7,7 +7,7 @@ import {
   FlatList,
   ActivityIndicator,
 } from 'react-native';
-import { router } from 'expo-router';
+import { router, useFocusEffect } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { createChannelsClient } from '@openAwork/web-client';
 import { colors } from '../src/theme/colors';
@@ -16,6 +16,10 @@ import { textPresets } from '../src/theme/typography';
 import { Screen } from '../src/components/Screen';
 import { ScreenHeader } from '../src/components/ui';
 import { useAuthStore } from '../src/store/auth';
+import {
+  parseChannelDescriptors,
+  type ChannelDescriptorView,
+} from '../src/channels/channel-descriptors';
 
 interface ChannelItem {
   id: string;
@@ -69,6 +73,7 @@ const ADD_PLATFORMS = [
 export default function ChannelOverviewScreen() {
   const { accessToken, gatewayUrl } = useAuthStore();
   const [channels, setChannels] = useState<ChannelItem[]>([]);
+  const [descriptors, setDescriptors] = useState<ChannelDescriptorView[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -82,7 +87,11 @@ export default function ChannelOverviewScreen() {
     setError(null);
     try {
       const client = createChannelsClient(gatewayUrl);
-      const rawChannels = await client.list(accessToken);
+      const [rawChannels, rawDescriptors] = await Promise.all([
+        client.list(accessToken),
+        client.listDescriptors(accessToken).catch(() => []),
+      ]);
+      setDescriptors(parseChannelDescriptors(rawDescriptors));
       const mapped: ChannelItem[] = rawChannels.map((raw) => {
         const rec = raw;
         const platform = resolvePlatform(rec['platform'] ?? rec['type'] ?? rec['kind']);
@@ -109,11 +118,25 @@ export default function ChannelOverviewScreen() {
     }
   }, [accessToken, gatewayUrl]);
 
-  useEffect(() => {
-    void loadChannels();
-  }, [loadChannels]);
+  useFocusEffect(
+    useCallback(() => {
+      void loadChannels();
+    }, [loadChannels]),
+  );
 
   const onlineCount = channels.filter((c) => c.status === 'online').length;
+  const addPlatforms =
+    descriptors.length > 0
+      ? descriptors.map((descriptor) => {
+          const config = PLATFORM_CONFIG[descriptor.type] ?? PLATFORM_CONFIG.default!;
+          return {
+            id: descriptor.type,
+            label: descriptor.displayName,
+            icon: config.icon,
+            color: config.color,
+          };
+        })
+      : ADD_PLATFORMS;
 
   return (
     <Screen edges={['top', 'left', 'right', 'bottom']}>
@@ -121,7 +144,11 @@ export default function ChannelOverviewScreen() {
         <ScreenHeader
           title="消息渠道"
           right={
-            <TouchableOpacity style={styles.headerAction}>
+            <TouchableOpacity
+              style={styles.headerAction}
+              onPress={() => router.push('/channel/new')}
+              accessibilityLabel="添加渠道"
+            >
               <Ionicons name="add-circle-outline" size={20} color={colors.accent} />
             </TouchableOpacity>
           }
@@ -175,7 +202,7 @@ export default function ChannelOverviewScreen() {
                 <View style={styles.emptyBox}>
                   <Ionicons name="radio-outline" size={40} color={colors.textSubtle} />
                   <Text style={styles.emptyTitle}>暂无渠道</Text>
-                  <Text style={styles.emptyDesc}>在桌面端配置消息渠道后将同步到这里</Text>
+                  <Text style={styles.emptyDesc}>点击右上角 + 或下方平台卡片添加渠道</Text>
                 </View>
               }
               renderItem={({ item }) => {
@@ -211,8 +238,15 @@ export default function ChannelOverviewScreen() {
             {/* Add new */}
             <Text style={styles.sectionTitle}>添加新渠道</Text>
             <View style={styles.addGrid}>
-              {ADD_PLATFORMS.map((p) => (
-                <TouchableOpacity key={p.id} style={styles.addCard} activeOpacity={0.7}>
+              {addPlatforms.map((p) => (
+                <TouchableOpacity
+                  key={p.id}
+                  style={styles.addCard}
+                  activeOpacity={0.7}
+                  onPress={() =>
+                    router.push(`/channel/new?type=${encodeURIComponent(p.id)}` as never)
+                  }
+                >
                   <Ionicons name={p.icon} size={24} color={p.color} />
                   <Text style={styles.addLabel}>{p.label}</Text>
                 </TouchableOpacity>

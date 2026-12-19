@@ -314,9 +314,21 @@ function mergePartWithSnapshot(
   }
   if (existingPart.type === 'tool' && snapshotPart.type === 'tool') {
     // 快照可结算工具结果，但旧 pending 快照不得撤销本地已批准的续跑状态。
+    //
+    // 「已批准」之后本地可能处在两个阶段，都比「待审批」快照新：
+    //   ① 刚点批准 / 续跑中：`running` + `resumedAfterApproval`；
+    //   ② 续跑的工具结果已到：`completed` / `failed` + `resumedAfterApproval`。
+    // 只护 ① 会留下竞态：批准后前端会 `requestCurrentSessionRefresh` 拉一次快照，
+    // 若那份快照拍在网关把续跑结果落库之前（仍是 paused + pendingPermissionRequestId
+    // 的旧行）、却晚于 `tool_result` 事件到达，就会把本地终态打回 `paused`
+    // （`pendingPermissionRequestId` 复活）——`requiresVisibleToolPart` 恒真，
+    // 这一轮从合并段里被踢出来，成为独立的一行「等待审批」（现象：审批过的
+    // run_code 有几率不合并进去）。
     const localApprovalIsNewer =
       existingPart.resumedAfterApproval === true &&
-      existingPart.status === 'running' &&
+      (existingPart.status === 'running' ||
+        existingPart.status === 'completed' ||
+        existingPart.status === 'failed') &&
       snapshotPart.pendingPermissionRequestId !== undefined &&
       snapshotPart.status === 'paused';
     const snapshotHasAttachments =

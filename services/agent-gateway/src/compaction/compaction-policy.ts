@@ -6,7 +6,7 @@ export const COMPACTION_SETTINGS_KEY = 'compaction_policy_v1';
  * 自动压缩前预留的余量：百分比字符串（`"20%"`）或 token 数。
  *
  * 语义与 opencode `Config.Compaction.Info.buffer` 一致：从模型窗口里留出这么多空间，
- * 达到 `窗口 − 余量` 就触发自动压缩。缺省按 `max(5%, 6K)` 计算（窗口 95% 触发）。
+ * 达到 `窗口 − 余量` 就触发自动压缩。缺省按 `max(15%, 16K)` 计算（窗口至少 32K 时约 85% 触发）。
  *
  * 百分比上限是 99（不含 100）：`"100%"` 意味着「永不触发」，那不是配置余量而是
  * 关掉自动压缩，应当走 `auto: false`，避免一个看起来像数值的配置静默停掉压缩。
@@ -36,14 +36,14 @@ export const compactionSettingsSchema = z.object({
    *   对齐 grok-build 的 `assemble_compacted_history` 形态
    *   （system / 项目指令 / 当前提问 / 当前轮 recent 保留，中间历史换成摘要）。
    *
-   * **默认 `full_replace`**：长任务里中间的工具调试历史对「继续做下去」的边际价值
-   * 很低，而它占掉的是窗口的大头。
+   * 默认使用 `tail_keep`，在自动压缩时按 15K 预算保留最近上下文。
+   * 显式选择 `full_replace` 时，仍只保留当前轮。
    *
    * 配套硬约束：full_replace 下 **LLM 摘要失败即放弃整次压缩**，绝不回退到
    * `buildStructuredCompactionSummary` —— 那份流水账只有 5 段且硬截断
    * （userGoals 3 条 / assistantProgress 4 条），用它替换全部中间历史等于信息毁灭。
    */
-  strategy: z.enum(['tail_keep', 'full_replace']).default('full_replace'),
+  strategy: z.enum(['tail_keep', 'full_replace']).default('tail_keep'),
   buffer: compactionBufferSchema.optional(),
   /**
    * @deprecated 使用 `buffer`。保留仅为兼容既有 `user_settings` 行——
@@ -59,7 +59,7 @@ export const DEFAULT_COMPACTION_SETTINGS: CompactionSettings = {
   auto: true,
   prune: true,
   recentMessagesKept: 6,
-  strategy: 'full_replace',
+  strategy: 'tail_keep',
 };
 
 export function readCompactionSettings(value: unknown): CompactionSettings {

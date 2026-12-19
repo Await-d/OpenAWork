@@ -119,6 +119,39 @@ export function reanchorReviewComments(input: {
   });
 }
 
+export interface ReviewCommentFileContent {
+  readonly beforeText: string;
+  readonly afterText: string;
+}
+
+/**
+ * 跨文件重新锚定评论。
+ *
+ * 批量发送会带上所有未解决评论，而界面此前只按「当前选中文件」重锚定；其它文件
+ * 的评论会带着创建时的 `anchorStatus` 进入消息，文件后续被修改后就会以 `ok` 的
+ * 假象发送一个已经漂移的行号。这里按每条评论所属文件的当前 diff 内容统一重算；
+ * 拿不到该文件 diff 内容时无法证明原行仍有效，保守标成 `stale`。
+ */
+export function reanchorReviewCommentsAcrossFiles(input: {
+  comments: readonly SessionReviewCommentView[];
+  files: ReadonlyMap<string, ReviewCommentFileContent>;
+}): SessionReviewCommentView[] {
+  return input.comments.map((comment) => {
+    const file = input.files.get(comment.filePath);
+    if (!file) {
+      return comment.anchorStatus === 'stale' ? comment : { ...comment, anchorStatus: 'stale' };
+    }
+    return (
+      reanchorReviewComments({
+        afterText: file.afterText,
+        beforeText: file.beforeText,
+        comments: [comment],
+        filePath: comment.filePath,
+      })[0] ?? comment
+    );
+  });
+}
+
 /**
  * 当前文件的行评论计数，key 为 `${side}:${lineStart}`。
  *
@@ -143,7 +176,12 @@ export function buildReviewCommentCounts(
   return counts;
 }
 
-/** 某一行（区间包含该行）的评论，按创建时间正序。 */
+/**
+ * 某一行（区间包含该行）的有效评论，按创建时间正序。
+ *
+ * 与 `buildReviewCommentCounts` 同口径：只返回锚点仍有效的评论。`stale` 评论的
+ * 行号已不可信，放进该行弹窗会让用户以为这一行被评论过，而实际原文已经变了。
+ */
 export function selectCommentsForTarget(
   comments: readonly SessionReviewCommentView[],
   filePath: string,
@@ -153,6 +191,7 @@ export function selectCommentsForTarget(
     .filter(
       (comment) =>
         comment.filePath === filePath &&
+        comment.anchorStatus === 'ok' &&
         comment.side === target.side &&
         comment.lineStart <= target.lineNumber &&
         comment.lineEnd >= target.lineNumber,

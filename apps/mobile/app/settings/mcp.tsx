@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   View,
   Text,
@@ -8,13 +8,27 @@ import {
   FlatList,
   Switch,
   Alert,
+  ActivityIndicator,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import {
-  loadMcpServers,
-  saveMcpServers,
-  type MobileMcpServer,
-} from '../../src/store/providerPersistence';
+  buildMcpServerRecordFromForm,
+  createEmptyMcpServerFormValues,
+  createMcpServerFormValues,
+  describeMcpServer,
+  fetchMcpServersFromGateway,
+  fetchMcpStatusFromGateway,
+  formatMcpRetryOutcome,
+  retryMcpServerOnGateway,
+  saveMcpServersToGateway,
+  setMcpServerEnabled,
+  toMcpBuiltinSummaries,
+  validateMcpServerForm,
+  type McpConnectionStatus,
+  type McpServerFormValues,
+  type McpServerStatusEntry,
+} from '../../src/settings/mcp-servers';
+import { useAuthStore } from '../../src/store/auth';
 import { colors } from '../../src/theme/colors';
 import { radii } from '../../src/theme/radii';
 import { textPresets } from '../../src/theme/typography';
@@ -22,53 +36,673 @@ import { Screen } from '../../src/components/Screen';
 import { useBottomNavContentInset } from '../../src/layout/use-bottom-nav-inset';
 import { ScreenHeader } from '../../src/components/ui';
 
+const MCP_STATUS_LABELS: Record<McpConnectionStatus, string> = {
+  connected: '已连接',
+  connecting: '连接中',
+  disconnected: '未连接',
+  disabled: '已禁用',
+  error: '连接失败',
+};
+
+const MCP_STATUS_COLORS: Record<McpConnectionStatus, string> = {
+  connected: colors.success,
+  connecting: colors.warning,
+  disconnected: colors.textMuted,
+  disabled: colors.textSubtle,
+  error: colors.danger,
+};
+
+interface RetryFeedback {
+  kind: 'ok' | 'fail';
+  message: string;
+}
+
+function generateMcpServerId(existing: readonly Record<string, unknown>[]): string {
+  const existingIds = new Set(
+    existing
+      .map((server) => (typeof server['id'] === 'string' ? server['id'].trim() : ''))
+      .filter((id) => id.length > 0),
+  );
+  const base = `mcp-${Date.now().toString(36)}`;
+  if (!existingIds.has(base)) return base;
+  let suffix = 2;
+  while (existingIds.has(`${base}-${suffix}`)) suffix += 1;
+  return `${base}-${suffix}`;
+}
+
 /** S10: MCP 服务管理 */
 export default function McpServiceScreen() {
-  const [servers, setServers] = useState<MobileMcpServer[]>([]);
-  const [name, setName] = useState('');
-  const [url, setUrl] = useState('');
-  const [showAdd, setShowAdd] = useState(false);
+  const { accessToken, gatewayUrl } = useAuthStore();
+  const [servers, setServers] = useState<Record<string, unknown>[]>([]);
+  const [builtinServers, setBuiltinServers] = useState<Record<string, unknown>[]>([]);
+  const [statuses, setStatuses] = useState<McpServerStatusEntry[]>([]);
+  const [statusError, setStatusError] = useState<string | null>(null);
+  const [statusLoading, setStatusLoading] = useState(false);
+  const [retryingId, setRetryingId] = useState<string | null>(null);
+  const [retryFeedback, setRetryFeedback] = useState<Record<string, RetryFeedback>>({});
+  const [formMode, setFormMode] = useState<'add' | 'edit' | null>(null);
+  const [formValues, setFormValues] = useState<McpServerFormValues>(() =>
+    createEmptyMcpServerFormValues(),
+  );
+  const [editingOriginal, setEditingOriginal] = useState<Record<string, unknown> | undefined>(
+    undefined,
+  );
+  const [formErrors, setFormErrors] = useState<string[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const listRef = useRef<FlatList<Record<string, unknown>>>(null);
 
-  useEffect(() => {
-    void loadMcpServers().then(setServers);
-  }, []);
-
-  const persist = useCallback((next: MobileMcpServer[]) => {
-    setServers(next);
-    void saveMcpServers(next);
-  }, []);
-
-  function addServer() {
-    if (!name.trim() || !url.trim()) {
-      Alert.alert('错误', '请输入名称和 URL');
+  const loadServers = useCallback(async () => {
+    if (!accessToken || !gatewayUrl) {
+      setError('请先登录并连接网关');
+      setLoading(false);
       return;
     }
-    persist([
-      ...servers,
-      { id: `mcp-${Date.now()}`, name: name.trim(), url: url.trim(), enabled: true },
-    ]);
-    setName('');
-    setUrl('');
-    setShowAdd(false);
+    setError(null);
+    try {
+      const payload = await fetchMcpServersFromGateway(gatewayUrl, accessToken);
+      setServers(payload.servers);
+      setBuiltinServers(payload.builtinServers);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '加载 MCP 服务失败');
+    } finally {
+      setLoading(false);
+    }
+  }, [accessToken, gatewayUrl]);
+
+  const loadStatuses = useCallback(async () => {
+    if (!accessToken || !gatewayUrl) {
+      return;
+    }
+    setStatusLoading(true);
+    try {
+      const next = await fetchMcpStatusFromGateway(gatewayUrl, accessToken);
+      setStatuses(next);
+      setStatusError(null);
+    } catch (e) {
+      setStatusError(e instanceof Error ? e.message : '加载 MCP 连接状态失败');
+    } finally {
+      setStatusLoading(false);
+    }
+  }, [accessToken, gatewayUrl]);
+
+  useEffect(() => {
+    void loadServers();
+    void loadStatuses();
+  }, [loadServers, loadStatuses]);
+
+  const persist = useCallback(
+    async (next: Record<string, unknown>[]): Promise<boolean> => {
+      if (!accessToken || !gatewayUrl) {
+        Alert.alert('错误', '请先登录并连接网关');
+        return false;
+      }
+      setSaving(true);
+      try {
+        await saveMcpServersToGateway({ gatewayUrl, token: accessToken, servers: next });
+        setServers(next);
+        setRetryFeedback({});
+        void loadStatuses();
+        return true;
+      } catch (e) {
+        Alert.alert('保存失败', e instanceof Error ? e.message : '请稍后重试');
+        return false;
+      } finally {
+        setSaving(false);
+      }
+    },
+    [accessToken, gatewayUrl, loadStatuses],
+  );
+
+  function updateForm<K extends keyof McpServerFormValues>(key: K, value: McpServerFormValues[K]) {
+    setFormValues((prev) => ({ ...prev, [key]: value }));
+    if (formErrors.length > 0) {
+      setFormErrors([]);
+    }
   }
 
-  function toggleServer(id: string) {
-    persist(servers.map((s) => (s.id === id ? { ...s, enabled: !s.enabled } : s)));
+  function openAddForm() {
+    setFormMode('add');
+    setEditingOriginal(undefined);
+    setFormValues({
+      ...createEmptyMcpServerFormValues(),
+      id: generateMcpServerId(servers),
+    });
+    setFormErrors([]);
+    listRef.current?.scrollToOffset({ offset: 0, animated: true });
   }
 
-  function removeServer(id: string) {
-    Alert.alert('确认删除', '删除后不可恢复。', [
+  function openEditForm(server: Record<string, unknown>) {
+    if (saving) return;
+    const summary = describeMcpServer(server);
+    if (summary.protectedBuiltin) {
+      Alert.alert(
+        '内置端点只读',
+        '该内置服务的端点由系统保护，不能编辑；可以在列表中切换启用状态，或删除用户覆盖配置。',
+      );
+      return;
+    }
+    setFormMode('edit');
+    setEditingOriginal(server);
+    setFormValues(createMcpServerFormValues(server));
+    setFormErrors([]);
+    listRef.current?.scrollToOffset({ offset: 0, animated: true });
+  }
+
+  function closeForm() {
+    setFormMode(null);
+    setEditingOriginal(undefined);
+    setFormValues(createEmptyMcpServerFormValues());
+    setFormErrors([]);
+  }
+
+  async function saveForm() {
+    if (!formMode) return;
+    const editingId =
+      editingOriginal && typeof editingOriginal['id'] === 'string'
+        ? editingOriginal['id']
+        : undefined;
+    const validationErrors = validateMcpServerForm(formValues, {
+      existingServers: servers,
+      ...(editingId ? { editingId } : {}),
+    });
+    if (validationErrors.length > 0) {
+      setFormErrors(validationErrors);
+      return;
+    }
+    const record = buildMcpServerRecordFromForm(formValues, editingOriginal);
+    const next =
+      formMode === 'edit' && editingId
+        ? servers.map((server) => (server['id'] === editingId ? record : server))
+        : [...servers, record];
+    const saved = await persist(next);
+    if (!saved) return;
+    closeForm();
+  }
+
+  function toggleServer(id: string, enabled: boolean) {
+    void persist(setMcpServerEnabled(servers, id, enabled));
+  }
+
+  function removeServer(server: Record<string, unknown>) {
+    const summary = describeMcpServer(server);
+    const message = summary.builtin
+      ? '删除该用户覆盖配置后，将恢复内置默认行为。'
+      : '删除后不可恢复。';
+    Alert.alert('确认删除', `${summary.name}：${message}`, [
       { text: '取消', style: 'cancel' },
       {
         text: '删除',
         style: 'destructive',
-        onPress: () => persist(servers.filter((s) => s.id !== id)),
+        onPress: () => {
+          void persist(servers.filter((item) => item['id'] !== summary.id));
+        },
       },
     ]);
   }
 
-  const enabledCount = servers.filter((s) => s.enabled).length;
+  async function retryServer(server: Record<string, unknown>) {
+    const summary = describeMcpServer(server);
+    if (!accessToken || !gatewayUrl) {
+      Alert.alert('错误', '请先登录并连接网关');
+      return;
+    }
+    if (retryingId) return;
+    setRetryingId(summary.id);
+    setRetryFeedback((prev) => {
+      if (!(summary.id in prev)) return prev;
+      const next = { ...prev };
+      delete next[summary.id];
+      return next;
+    });
+    try {
+      const result = await retryMcpServerOnGateway(gatewayUrl, accessToken, summary.id);
+      const message = formatMcpRetryOutcome(result);
+      setRetryFeedback((prev) => ({
+        ...prev,
+        [summary.id]: {
+          kind: result.status === 'connected' ? 'ok' : 'fail',
+          message,
+        },
+      }));
+
+      let refreshed: McpServerStatusEntry[] | null = null;
+      if (result.status === 'connected') {
+        try {
+          refreshed = await fetchMcpStatusFromGateway(gatewayUrl, accessToken);
+          setStatusError(null);
+        } catch {
+          refreshed = null;
+        }
+      }
+      setStatuses((prev) => {
+        const base = refreshed ?? prev;
+        if (result.status === 'connected') {
+          const exists = base.some((entry) => entry.id === summary.id);
+          if (exists) {
+            return base.map((entry) =>
+              entry.id === summary.id
+                ? {
+                    ...entry,
+                    status: 'connected' as const,
+                    toolCount: result.toolCount,
+                    error: null,
+                    enabled: true,
+                  }
+                : entry,
+            );
+          }
+          return [
+            ...base,
+            {
+              id: summary.id,
+              name: summary.name,
+              status: 'connected',
+              enabled: true,
+              builtin: summary.builtin,
+              toolCount: result.toolCount,
+              disabledTools: summary.disabledTools,
+              error: null,
+              type: summary.transport,
+            },
+          ];
+        }
+        return base.map((entry) => {
+          if (entry.id !== summary.id) return entry;
+          if (result.status === 'disabled') {
+            return { ...entry, status: 'disabled' as const, enabled: false };
+          }
+          return {
+            ...entry,
+            status: 'error' as const,
+            error: result.error ?? '连接失败',
+          };
+        });
+      });
+
+      if (result.status !== 'connected') {
+        Alert.alert(result.status === 'disabled' ? '服务已禁用' : '重试失败', message);
+      }
+    } catch (e) {
+      const message = e instanceof Error ? e.message : '重试连接失败';
+      setRetryFeedback((prev) => ({
+        ...prev,
+        [summary.id]: { kind: 'fail', message: `重试失败：${message}` },
+      }));
+      setStatuses((prev) =>
+        prev.map((entry) =>
+          entry.id === summary.id ? { ...entry, status: 'error' as const, error: message } : entry,
+        ),
+      );
+      Alert.alert('重试失败', message);
+    } finally {
+      setRetryingId(null);
+    }
+  }
+
+  const serverSummaries = useMemo(() => servers.map(describeMcpServer), [servers]);
+  const builtinSummaries = useMemo(
+    () => toMcpBuiltinSummaries(builtinServers, servers),
+    [builtinServers, servers],
+  );
+  const statusById = useMemo(() => {
+    const map = new Map<string, McpServerStatusEntry>();
+    for (const status of statuses) {
+      map.set(status.id, status);
+    }
+    return map;
+  }, [statuses]);
+
+  const enabledCount = serverSummaries.filter((server) => server.enabled).length;
+  const connectedCount = statuses.filter((status) => status.status === 'connected').length;
   const bottomInset = useBottomNavContentInset();
+  const hasPreservedOAuth =
+    formMode === 'edit' && editingOriginal !== undefined && editingOriginal['oauth'] !== undefined;
+
+  const renderForm = () => {
+    if (!formMode) return null;
+    return (
+      <View style={styles.addCard}>
+        <Text style={styles.addTitle}>
+          {formMode === 'edit' ? '编辑 MCP 服务' : '添加 MCP 服务'}
+        </Text>
+        <Text style={styles.formHint}>服务 ID：{formValues.id}</Text>
+        <TextInput
+          style={styles.input}
+          placeholder="服务名称（必填）"
+          placeholderTextColor={colors.textSubtle}
+          value={formValues.name}
+          onChangeText={(value) => updateForm('name', value)}
+          editable={!saving}
+        />
+        <View style={styles.transportRow}>
+          <TouchableOpacity
+            style={[
+              styles.transportOption,
+              formValues.transport === 'sse' && styles.transportOptionActive,
+            ]}
+            onPress={() => updateForm('transport', 'sse')}
+            disabled={saving}
+            accessibilityRole="button"
+          >
+            <Text
+              style={[
+                styles.transportOptionText,
+                formValues.transport === 'sse' && styles.transportOptionTextActive,
+              ]}
+            >
+              SSE（远程 URL）
+            </Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            style={[
+              styles.transportOption,
+              formValues.transport === 'stdio' && styles.transportOptionActive,
+            ]}
+            onPress={() => updateForm('transport', 'stdio')}
+            disabled={saving}
+            accessibilityRole="button"
+          >
+            <Text
+              style={[
+                styles.transportOptionText,
+                formValues.transport === 'stdio' && styles.transportOptionTextActive,
+              ]}
+            >
+              stdio（本地命令）
+            </Text>
+          </TouchableOpacity>
+        </View>
+
+        {formValues.transport === 'sse' ? (
+          <>
+            <TextInput
+              style={styles.input}
+              placeholder="服务 URL（启用时必填，如 https://example.com/mcp）"
+              placeholderTextColor={colors.textSubtle}
+              value={formValues.url}
+              onChangeText={(value) => updateForm('url', value)}
+              autoCapitalize="none"
+              autoCorrect={false}
+              keyboardType="url"
+              editable={!saving}
+            />
+            <TextInput
+              style={[styles.input, styles.inputMultiline]}
+              placeholder={'Headers（每行一个 key=value，可选）'}
+              placeholderTextColor={colors.textSubtle}
+              value={formValues.headers}
+              onChangeText={(value) => updateForm('headers', value)}
+              autoCapitalize="none"
+              autoCorrect={false}
+              multiline
+              textAlignVertical="top"
+              editable={!saving}
+            />
+            {hasPreservedOAuth ? (
+              <Text style={styles.formHint}>
+                OAuth 配置将原样保留（移动端暂不支持编辑 OAuth）。
+              </Text>
+            ) : null}
+          </>
+        ) : (
+          <>
+            <TextInput
+              style={styles.input}
+              placeholder="命令（启用时必填，如 npx）"
+              placeholderTextColor={colors.textSubtle}
+              value={formValues.command}
+              onChangeText={(value) => updateForm('command', value)}
+              autoCapitalize="none"
+              autoCorrect={false}
+              editable={!saving}
+            />
+            <TextInput
+              style={styles.input}
+              placeholder="参数（空格分隔，支持引号，如 -y @scope/server /path）"
+              placeholderTextColor={colors.textSubtle}
+              value={formValues.args}
+              onChangeText={(value) => updateForm('args', value)}
+              autoCapitalize="none"
+              autoCorrect={false}
+              editable={!saving}
+            />
+            <TextInput
+              style={styles.input}
+              placeholder="工作目录 cwd（可选）"
+              placeholderTextColor={colors.textSubtle}
+              value={formValues.cwd}
+              onChangeText={(value) => updateForm('cwd', value)}
+              autoCapitalize="none"
+              autoCorrect={false}
+              editable={!saving}
+            />
+            <TextInput
+              style={[styles.input, styles.inputMultiline]}
+              placeholder={'环境变量（每行一个 key=value，可选）'}
+              placeholderTextColor={colors.textSubtle}
+              value={formValues.env}
+              onChangeText={(value) => updateForm('env', value)}
+              autoCapitalize="none"
+              autoCorrect={false}
+              multiline
+              textAlignVertical="top"
+              editable={!saving}
+            />
+          </>
+        )}
+
+        <TextInput
+          style={styles.input}
+          placeholder="工具调用超时（毫秒，可选，1000–600000）"
+          placeholderTextColor={colors.textSubtle}
+          value={formValues.timeoutMs}
+          onChangeText={(value) => updateForm('timeoutMs', value)}
+          keyboardType="numeric"
+          editable={!saving}
+        />
+        <TextInput
+          style={styles.input}
+          placeholder="禁用工具名（逗号或换行分隔，可选）"
+          placeholderTextColor={colors.textSubtle}
+          value={formValues.disabledTools}
+          onChangeText={(value) => updateForm('disabledTools', value)}
+          autoCapitalize="none"
+          autoCorrect={false}
+          editable={!saving}
+        />
+
+        <View style={styles.formSwitchRow}>
+          <Text style={styles.formSwitchLabel}>启用该服务</Text>
+          <Switch
+            value={formValues.enabled}
+            onValueChange={(value) => updateForm('enabled', value)}
+            disabled={saving}
+            trackColor={{ true: colors.accent }}
+          />
+        </View>
+
+        {formErrors.length > 0 ? (
+          <View style={styles.formErrors}>
+            {formErrors.map((message, index) => (
+              <Text key={`${index}-${message}`} style={styles.formErrorText}>
+                • {message}
+              </Text>
+            ))}
+          </View>
+        ) : null}
+
+        <View style={styles.formActions}>
+          <TouchableOpacity
+            style={[styles.formCancelBtn, saving && styles.disabledBtn]}
+            onPress={closeForm}
+            disabled={saving}
+            accessibilityRole="button"
+          >
+            <Text style={styles.formCancelText}>取消</Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            style={[styles.formSaveBtn, saving && styles.disabledBtn]}
+            onPress={() => void saveForm()}
+            disabled={saving}
+            accessibilityRole="button"
+          >
+            {saving ? (
+              <ActivityIndicator color={colors.white} />
+            ) : (
+              <>
+                <Ionicons name="checkmark" size={16} color={colors.white} />
+                <Text style={styles.formSaveText}>{formMode === 'edit' ? '保存修改' : '添加'}</Text>
+              </>
+            )}
+          </TouchableOpacity>
+        </View>
+      </View>
+    );
+  };
+
+  const renderServerItem = (item: Record<string, unknown>) => {
+    const summary = describeMcpServer(item);
+    const statusEntry = statusById.get(summary.id);
+    const feedback = retryFeedback[summary.id];
+    const connectionStatus: McpConnectionStatus = !summary.enabled
+      ? 'disabled'
+      : statusEntry && statusEntry.status !== 'disabled'
+        ? statusEntry.status
+        : 'disconnected';
+    const statusColor = MCP_STATUS_COLORS[connectionStatus];
+    const isRetrying = retryingId === summary.id;
+
+    return (
+      <View style={styles.serverCard}>
+        <View style={styles.serverTopRow}>
+          <View style={styles.serverIconWrap}>
+            <Ionicons
+              name="cube-outline"
+              size={18}
+              color={summary.enabled ? colors.accent : colors.textSubtle}
+            />
+          </View>
+          <View style={styles.serverInfo}>
+            <Text style={styles.serverName}>{summary.name}</Text>
+            <Text style={styles.serverUrl} numberOfLines={1}>
+              {summary.endpoint}
+            </Text>
+            <View style={styles.metaRow}>
+              <View style={styles.transportBadge}>
+                <Text style={styles.transportBadgeText}>
+                  {summary.transport === 'sse' ? 'SSE' : 'stdio'}
+                </Text>
+              </View>
+              <View style={[styles.statusDot, { backgroundColor: statusColor }]} />
+              <Text style={[styles.statusLabel, { color: statusColor }]}>
+                {MCP_STATUS_LABELS[connectionStatus]}
+              </Text>
+              {statusEntry && connectionStatus === 'connected' ? (
+                <Text style={styles.metaText}>· {statusEntry.toolCount} 个工具</Text>
+              ) : null}
+              {summary.disabledTools.length > 0 ? (
+                <Text style={styles.metaText}>· 禁用 {summary.disabledTools.length} 个工具</Text>
+              ) : null}
+              {summary.builtin ? (
+                <View style={styles.overrideBadge}>
+                  <Text style={styles.overrideBadgeText}>内置覆盖</Text>
+                </View>
+              ) : null}
+            </View>
+            {summary.timeoutMs !== null ? (
+              <Text style={styles.serverMeta}>超时 {summary.timeoutMs}ms</Text>
+            ) : null}
+            {statusEntry?.error && connectionStatus === 'error' ? (
+              <Text style={styles.serverError} numberOfLines={2}>
+                错误：{statusEntry.error}
+              </Text>
+            ) : null}
+            {feedback ? (
+              <Text
+                style={[
+                  styles.retryFeedback,
+                  feedback.kind === 'ok' ? styles.retryFeedbackOk : styles.retryFeedbackFail,
+                ]}
+              >
+                {feedback.message}
+              </Text>
+            ) : null}
+          </View>
+          <Switch
+            value={summary.enabled}
+            onValueChange={(enabled) => toggleServer(summary.id, enabled)}
+            disabled={saving}
+            trackColor={{ true: colors.accent }}
+          />
+        </View>
+        <View style={styles.serverActions}>
+          <TouchableOpacity
+            onPress={() => void retryServer(item)}
+            style={[
+              styles.actionBtn,
+              (!summary.enabled || saving || retryingId !== null) && styles.disabledBtn,
+            ]}
+            disabled={saving || !summary.enabled || retryingId !== null}
+            accessibilityRole="button"
+            accessibilityLabel="重试连接"
+          >
+            {isRetrying ? (
+              <ActivityIndicator size="small" color={colors.accent} />
+            ) : (
+              <>
+                <Ionicons
+                  name="refresh-outline"
+                  size={15}
+                  color={summary.enabled ? colors.accent : colors.textSubtle}
+                />
+                <Text
+                  style={[
+                    styles.actionText,
+                    { color: summary.enabled ? colors.accent : colors.textSubtle },
+                  ]}
+                >
+                  重试
+                </Text>
+              </>
+            )}
+          </TouchableOpacity>
+          <TouchableOpacity
+            onPress={() => openEditForm(item)}
+            style={[styles.actionBtn, (saving || summary.protectedBuiltin) && styles.disabledBtn]}
+            disabled={saving || summary.protectedBuiltin}
+            accessibilityRole="button"
+            accessibilityLabel={summary.protectedBuiltin ? '内置端点不可编辑' : '编辑服务'}
+          >
+            <Ionicons
+              name={summary.protectedBuiltin ? 'lock-closed-outline' : 'create-outline'}
+              size={15}
+              color={summary.protectedBuiltin ? colors.textSubtle : colors.textDefault}
+            />
+            <Text
+              style={[
+                styles.actionText,
+                { color: summary.protectedBuiltin ? colors.textSubtle : colors.textDefault },
+              ]}
+            >
+              {summary.protectedBuiltin ? '只读' : '编辑'}
+            </Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            onPress={() => removeServer(item)}
+            style={[styles.actionBtn, saving && styles.disabledBtn]}
+            disabled={saving}
+            accessibilityRole="button"
+            accessibilityLabel="删除服务"
+          >
+            <Ionicons name="trash-outline" size={15} color={colors.danger} />
+            <Text style={[styles.actionText, { color: colors.danger }]}>删除</Text>
+          </TouchableOpacity>
+        </View>
+      </View>
+    );
+  };
 
   return (
     <Screen>
@@ -76,8 +710,24 @@ export default function McpServiceScreen() {
         <ScreenHeader
           title="MCP 服务管理"
           right={
-            <TouchableOpacity onPress={() => setShowAdd((v) => !v)} style={styles.addBtn}>
-              <Ionicons name={showAdd ? 'close' : 'add'} size={20} color={colors.accent} />
+            <TouchableOpacity
+              onPress={() => {
+                if (formMode) {
+                  closeForm();
+                } else {
+                  openAddForm();
+                }
+              }}
+              style={styles.addBtn}
+              disabled={loading || saving || Boolean(error)}
+              accessibilityRole="button"
+              accessibilityLabel={formMode ? '关闭表单' : '添加 MCP 服务'}
+            >
+              <Ionicons
+                name={formMode ? 'close' : 'add'}
+                size={20}
+                color={loading || error ? colors.textSubtle : colors.accent}
+              />
             </TouchableOpacity>
           }
         />
@@ -86,80 +736,126 @@ export default function McpServiceScreen() {
         <View style={styles.statusBar}>
           <Ionicons name="hardware-chip-outline" size={16} color={colors.aux} />
           <Text style={styles.statusText}>
-            {enabledCount} / {servers.length} 个服务已启用
+            {enabledCount} / {servers.length} 个用户服务已启用
+            {builtinSummaries.length > 0 ? ` · 内置 ${builtinSummaries.length} 个` : ''}
+            {statuses.length > 0 ? ` · 已连接 ${connectedCount} 个` : ''}
           </Text>
         </View>
 
-        {/* Add form */}
-        {showAdd && (
-          <View style={styles.addCard}>
-            <Text style={styles.addTitle}>添加 MCP 服务</Text>
-            <TextInput
-              style={styles.input}
-              placeholder="服务名称"
-              placeholderTextColor={colors.textSubtle}
-              value={name}
-              onChangeText={setName}
-            />
-            <TextInput
-              style={styles.input}
-              placeholder="服务 URL（如 http://localhost:3001）"
-              placeholderTextColor={colors.textSubtle}
-              value={url}
-              onChangeText={setUrl}
-              autoCapitalize="none"
-              autoCorrect={false}
-              keyboardType="url"
-            />
-            <TouchableOpacity style={styles.addConfirmBtn} onPress={addServer}>
-              <Ionicons name="add-circle-outline" size={16} color={colors.white} />
-              <Text style={styles.addConfirmText}>添加</Text>
+        {error ? (
+          <View style={styles.errorBox}>
+            <Text style={styles.errorText}>{error}</Text>
+            <TouchableOpacity
+              style={styles.retryLink}
+              onPress={() => {
+                setLoading(true);
+                void loadServers();
+                void loadStatuses();
+              }}
+              accessibilityRole="button"
+            >
+              <Text style={styles.retryLinkText}>重试</Text>
             </TouchableOpacity>
           </View>
-        )}
+        ) : null}
 
-        {/* Server list */}
-        <FlatList
-          data={servers}
-          keyExtractor={(s) => s.id}
-          contentContainerStyle={
-            servers.length === 0
-              ? styles.emptyWrap
-              : [styles.listContent, { paddingBottom: bottomInset }]
-          }
-          ListEmptyComponent={
-            <View style={styles.empty}>
-              <Ionicons name="cube-outline" size={40} color={colors.textSubtle} />
-              <Text style={styles.emptyText}>暂无 MCP 服务</Text>
-              <Text style={styles.emptySubtext}>点击右上角 + 添加第一个服务</Text>
-            </View>
-          }
-          renderItem={({ item }) => (
-            <View style={styles.serverCard}>
-              <View style={styles.serverIconWrap}>
-                <Ionicons
-                  name="cube-outline"
-                  size={18}
-                  color={item.enabled ? colors.accent : colors.textSubtle}
-                />
+        {loading ? (
+          <View style={styles.loadingBox}>
+            <ActivityIndicator color={colors.accent} />
+            <Text style={styles.loadingText}>加载中…</Text>
+          </View>
+        ) : null}
+
+        {!loading && !error ? (
+          <FlatList
+            ref={listRef}
+            data={servers}
+            keyExtractor={(server, index) => describeMcpServer(server).id || String(index)}
+            keyboardShouldPersistTaps="handled"
+            contentContainerStyle={[styles.listContent, { paddingBottom: bottomInset + 24 }]}
+            ListHeaderComponent={
+              <View>
+                {renderForm()}
+                {statusError ? (
+                  <View style={styles.statusErrorBox}>
+                    <Text style={styles.statusErrorText}>状态加载失败：{statusError}</Text>
+                    <TouchableOpacity
+                      style={styles.statusRetryBtn}
+                      onPress={() => void loadStatuses()}
+                      disabled={statusLoading}
+                      accessibilityRole="button"
+                    >
+                      {statusLoading ? (
+                        <ActivityIndicator size="small" color={colors.accent} />
+                      ) : (
+                        <Text style={styles.retryLinkText}>重试状态</Text>
+                      )}
+                    </TouchableOpacity>
+                  </View>
+                ) : null}
+                {servers.length > 0 ? (
+                  <View style={styles.sectionHeaderRow}>
+                    <Text style={styles.sectionTitle}>用户服务</Text>
+                    <Text style={styles.sectionSubtitle}>
+                      {statusLoading ? '状态刷新中…' : '支持 SSE / stdio'}
+                    </Text>
+                  </View>
+                ) : null}
               </View>
-              <View style={styles.serverInfo}>
-                <Text style={styles.serverName}>{item.name}</Text>
-                <Text style={styles.serverUrl} numberOfLines={1}>
-                  {item.url}
+            }
+            ListEmptyComponent={
+              <View style={styles.empty}>
+                <Ionicons name="cube-outline" size={36} color={colors.textSubtle} />
+                <Text style={styles.emptyText}>暂无自定义 MCP 服务</Text>
+                <Text style={styles.emptySubtext}>点击右上角 + 添加第一个服务</Text>
+              </View>
+            }
+            renderItem={({ item }) => renderServerItem(item)}
+            ListFooterComponent={
+              <View style={styles.builtinSection}>
+                <View style={styles.sectionHeaderRow}>
+                  <Text style={styles.sectionTitle}>内置服务</Text>
+                  <View style={styles.readonlyBadge}>
+                    <Ionicons name="lock-closed-outline" size={12} color={colors.textMuted} />
+                    <Text style={styles.readonlyText}>只读</Text>
+                  </View>
+                </View>
+                <Text style={styles.builtinHint}>
+                  内置服务由网关提供，不能在此新增或编辑；如需启停已覆盖的内置服务，请在上方用户服务中管理。
                 </Text>
+                {builtinSummaries.length === 0 ? (
+                  <Text style={styles.builtinEmpty}>暂无内置服务</Text>
+                ) : (
+                  builtinSummaries.map((builtin) => (
+                    <View key={builtin.id} style={styles.builtinCard}>
+                      <View
+                        style={[
+                          styles.statusDot,
+                          {
+                            backgroundColor: builtin.enabled ? colors.success : colors.textSubtle,
+                          },
+                        ]}
+                      />
+                      <View style={styles.builtinInfo}>
+                        <Text style={styles.builtinName}>{builtin.name}</Text>
+                        <Text style={styles.builtinMeta}>
+                          {builtin.id} · {builtin.transport === 'sse' ? 'SSE' : 'stdio'} ·{' '}
+                          {builtin.enabled ? '已启用' : '未启用'}
+                          {builtin.required ? ' · 必需' : ''}
+                          {builtin.overridden ? ' · 已被用户配置覆盖' : ''}
+                        </Text>
+                      </View>
+                      <View style={styles.readonlyBadge}>
+                        <Ionicons name="lock-closed-outline" size={12} color={colors.textMuted} />
+                        <Text style={styles.readonlyText}>只读</Text>
+                      </View>
+                    </View>
+                  ))
+                )}
               </View>
-              <Switch
-                value={item.enabled}
-                onValueChange={() => toggleServer(item.id)}
-                trackColor={{ true: colors.accent }}
-              />
-              <TouchableOpacity onPress={() => removeServer(item.id)} style={styles.removeBtn}>
-                <Ionicons name="trash-outline" size={16} color={colors.danger} />
-              </TouchableOpacity>
-            </View>
-          )}
-        />
+            }
+          />
+        ) : null}
       </View>
     </Screen>
   );
@@ -168,17 +864,6 @@ export default function McpServiceScreen() {
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: colors.bgBase },
 
-  headerRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    height: 44,
-    paddingHorizontal: 16,
-    marginTop: 16,
-    marginBottom: 12,
-  },
-  backBtn: { width: 36, height: 36, alignItems: 'center', justifyContent: 'center' },
-  headerTitle: { ...textPresets.cardTitle, color: colors.textStrong },
   addBtn: { width: 36, height: 36, alignItems: 'center', justifyContent: 'center' },
 
   statusBar: {
@@ -193,10 +878,33 @@ const styles = StyleSheet.create({
     borderColor: colors.auxBorder,
     padding: 10,
   },
-  statusText: { ...textPresets.label, color: colors.aux },
+  statusText: { ...textPresets.label, color: colors.aux, flex: 1 },
+
+  errorBox: { marginHorizontal: 16, marginBottom: 12, gap: 8, alignItems: 'center' },
+  errorText: { ...textPresets.body, color: colors.danger, textAlign: 'center' },
+  retryLink: { paddingHorizontal: 12, paddingVertical: 6 },
+  retryLinkText: { ...textPresets.label, color: colors.accent },
+
+  statusErrorBox: {
+    marginBottom: 12,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    backgroundColor: colors.warningMuted,
+    borderRadius: radii.md,
+    borderWidth: 1,
+    borderColor: colors.warningBorder,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+  },
+  statusErrorText: { ...textPresets.caption, color: colors.warning, flex: 1 },
+  statusRetryBtn: { paddingHorizontal: 8, paddingVertical: 4 },
+
+  loadingBox: { alignItems: 'center', paddingVertical: 24, gap: 8 },
+  loadingText: { ...textPresets.caption, color: colors.textMuted },
 
   addCard: {
-    marginHorizontal: 16,
     marginBottom: 12,
     backgroundColor: colors.surface1,
     borderRadius: radii.lg,
@@ -206,6 +914,7 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   addTitle: { ...textPresets.label, color: colors.textStrong },
+  formHint: { ...textPresets.caption, color: colors.textMuted },
   input: {
     backgroundColor: colors.surface2,
     borderRadius: radii.md,
@@ -215,32 +924,96 @@ const styles = StyleSheet.create({
     color: colors.textStrong,
     fontSize: 14,
   },
-  addConfirmBtn: {
-    flexDirection: 'row',
+  inputMultiline: {
+    minHeight: 72,
+    textAlignVertical: 'top',
+  },
+  transportRow: { flexDirection: 'row', gap: 8 },
+  transportOption: {
+    flex: 1,
     alignItems: 'center',
     justifyContent: 'center',
+    paddingVertical: 8,
+    paddingHorizontal: 6,
+    borderRadius: radii.md,
+    borderWidth: 1,
+    borderColor: colors.lineDefault,
+    backgroundColor: colors.surface2,
+  },
+  transportOptionActive: {
+    borderColor: colors.accent,
+    backgroundColor: colors.accentMuted,
+  },
+  transportOptionText: { ...textPresets.caption, color: colors.textMuted },
+  transportOptionTextActive: { color: colors.accent, fontWeight: '600' },
+  formSwitchRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingVertical: 2,
+  },
+  formSwitchLabel: { ...textPresets.body, color: colors.textStrong },
+  formErrors: {
+    backgroundColor: colors.dangerMuted,
+    borderRadius: radii.md,
+    borderWidth: 1,
+    borderColor: colors.dangerBorder,
+    padding: 8,
+    gap: 4,
+  },
+  formErrorText: { ...textPresets.caption, color: colors.danger },
+  formActions: { flexDirection: 'row', gap: 8, marginTop: 4 },
+  formCancelBtn: {
+    flex: 1,
+    height: 40,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderRadius: radii.md,
+    borderWidth: 1,
+    borderColor: colors.lineDefault,
+    backgroundColor: colors.surface2,
+  },
+  formCancelText: { ...textPresets.body, color: colors.textDefault },
+  formSaveBtn: {
+    flex: 2,
+    flexDirection: 'row',
     gap: 6,
     height: 40,
-    backgroundColor: colors.accent,
+    alignItems: 'center',
+    justifyContent: 'center',
     borderRadius: radii.md,
+    backgroundColor: colors.accent,
   },
-  addConfirmText: { ...textPresets.body, color: colors.white, fontWeight: '600' },
+  formSaveText: { ...textPresets.body, color: colors.white, fontWeight: '600' },
+
+  disabledBtn: { opacity: 0.5 },
 
   listContent: { paddingHorizontal: 16, gap: 8 },
-  emptyWrap: { flex: 1 },
-  empty: { flex: 1, justifyContent: 'center', alignItems: 'center', paddingTop: 120, gap: 8 },
+  sectionHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 8,
+  },
+  sectionTitle: { ...textPresets.label, color: colors.textStrong },
+  sectionSubtitle: { ...textPresets.caption, color: colors.textMuted },
+
+  empty: { alignItems: 'center', paddingVertical: 40, gap: 8 },
   emptyText: { ...textPresets.subheading, color: colors.textStrong },
   emptySubtext: { ...textPresets.body, color: colors.textMuted },
 
   serverCard: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 12,
     backgroundColor: colors.surface1,
     borderRadius: radii.md,
     borderWidth: 1,
     borderColor: colors.lineDefault,
     padding: 12,
+    gap: 10,
+  },
+  serverTopRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 12,
   },
   serverIconWrap: {
     width: 36,
@@ -250,8 +1023,93 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  serverInfo: { flex: 1, gap: 2 },
+  serverInfo: { flex: 1, gap: 3 },
   serverName: { ...textPresets.body, color: colors.textStrong, fontWeight: '600' },
   serverUrl: { ...textPresets.caption, color: colors.textMuted },
-  removeBtn: { padding: 6 },
+  serverMeta: { ...textPresets.caption, color: colors.textMuted },
+  metaRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: 6,
+    marginTop: 2,
+  },
+  transportBadge: {
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: radii.sm,
+    backgroundColor: colors.auxMuted,
+    borderWidth: 1,
+    borderColor: colors.auxBorder,
+  },
+  transportBadgeText: { ...textPresets.caption, color: colors.aux, fontSize: 10 },
+  statusDot: { width: 7, height: 7, borderRadius: radii.pill },
+  statusLabel: { ...textPresets.caption, fontWeight: '600' },
+  metaText: { ...textPresets.caption, color: colors.textMuted },
+  overrideBadge: {
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: radii.sm,
+    backgroundColor: colors.contrastMuted,
+    borderWidth: 1,
+    borderColor: colors.contrastBorder,
+  },
+  overrideBadgeText: { ...textPresets.caption, color: colors.contrast, fontSize: 10 },
+  serverError: { ...textPresets.caption, color: colors.danger },
+  retryFeedback: { ...textPresets.caption },
+  retryFeedbackOk: { color: colors.success },
+  retryFeedbackFail: { color: colors.danger },
+
+  serverActions: {
+    flexDirection: 'row',
+    justifyContent: 'flex-end',
+    gap: 8,
+    borderTopWidth: 1,
+    borderTopColor: colors.lineSubtle,
+    paddingTop: 8,
+  },
+  actionBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 4,
+    paddingHorizontal: 8,
+    paddingVertical: 5,
+    borderRadius: radii.sm,
+    borderWidth: 1,
+    borderColor: colors.lineDefault,
+    backgroundColor: colors.surface2,
+    minWidth: 58,
+    minHeight: 30,
+  },
+  actionText: { ...textPresets.caption, fontWeight: '600' },
+
+  builtinSection: { marginTop: 16, gap: 8 },
+  builtinHint: { ...textPresets.caption, color: colors.textMuted },
+  builtinEmpty: { ...textPresets.caption, color: colors.textSubtle },
+  builtinCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    backgroundColor: colors.surface1,
+    borderRadius: radii.md,
+    borderWidth: 1,
+    borderColor: colors.lineDefault,
+    padding: 10,
+  },
+  builtinInfo: { flex: 1, gap: 2 },
+  builtinName: { ...textPresets.body, color: colors.textStrong, fontWeight: '600' },
+  builtinMeta: { ...textPresets.caption, color: colors.textMuted },
+  readonlyBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 6,
+    paddingVertical: 3,
+    borderRadius: radii.sm,
+    backgroundColor: colors.surface2,
+    borderWidth: 1,
+    borderColor: colors.lineDefault,
+  },
+  readonlyText: { ...textPresets.caption, color: colors.textMuted, fontSize: 10 },
 });

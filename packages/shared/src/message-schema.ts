@@ -101,8 +101,8 @@ export interface TextContent {
    *
    * 目前唯一的生产者：用户长输入自动落盘（`metadata.userInputFile`，见
    * `services/agent-gateway/src/session/user-input-file-offload.ts`）。
-   * 此时 `text` 仍是**用户原文**（客户端照常展示），模型视图改由
-   * `message/user-input-file-reference.ts` 生成的文件索引替代。
+   * 此时 `text` 仍是**用户原文**（客户端可展开查看），模型视图改由
+   * `@openAwork/shared` 的 `user-input-file-reference.ts` 生成的文件索引替代。
    */
   metadata?: Record<string, unknown>;
 }

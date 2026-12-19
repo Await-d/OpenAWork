@@ -31,6 +31,11 @@ export interface CompactionRequestPrefix {
   readonly messageFingerprints: readonly string[];
   readonly firstHistoryMessageId: string | undefined;
   readonly routeFingerprint: string;
+  /** Only used by preflight; the persisted replay format does not need these values. */
+  readonly measuredContext?: {
+    readonly cycleStartTokens: number;
+    readonly anchorCreatedAt?: number;
+  };
   readonly budgetDecisions?: ReadonlyMap<string, 'reference' | 'drop'>;
   readonly projection?: RequestProjection;
 }
@@ -62,6 +67,7 @@ export function createCompactionRequestPrefix(input: {
   thinking: CompactionRequestPrefix['thinking'];
   messageFingerprints: readonly string[];
   firstHistoryMessageId: string | undefined;
+  measuredContext?: CompactionRequestPrefix['measuredContext'];
   budgetDecisions?: CompactionRequestPrefix['budgetDecisions'];
   projection?: RequestProjection;
   route: ModelRouteConfig;
@@ -73,6 +79,7 @@ export function createCompactionRequestPrefix(input: {
     messageFingerprints: input.messageFingerprints,
     firstHistoryMessageId: input.firstHistoryMessageId,
     routeFingerprint: fingerprintRoute(input.route),
+    ...(input.measuredContext ? { measuredContext: input.measuredContext } : {}),
     budgetDecisions: input.budgetDecisions,
     projection: input.projection,
   };

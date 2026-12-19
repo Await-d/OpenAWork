@@ -14,7 +14,7 @@
  * 跨组件的跳过只能靠 `memo`；宿主负责稳定 `logs` 与 `inspector` 两个大 props 的引用。
  */
 
-import { memo, useCallback, useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ConsoleEntry, ConsoleLevel, NetworkExchange } from './browser-console-types.js';
 import {
   buildCurlCommand,
@@ -102,15 +102,19 @@ export const BrowserConsolePanel = memo(function BrowserConsolePanel({
   const [view, setView] = useState<'list' | 'waterfall' | 'inspect'>('list');
 
   const keyword = query.trim().toLowerCase();
-  const filteredLogs = logs.filter((entry) => {
-    if (filter !== 'all' && entry.level !== filter) return false;
-    if (keyword.length === 0) return true;
-    // 网络条目的 URL / 请求体 / 响应体也要能搜到，否则"搜接口名"没结果。
-    const haystacks = [entry.message, entry.network?.url, entry.network?.responseBody];
-    return haystacks.some(
-      (value) => typeof value === 'string' && value.toLowerCase().includes(keyword),
-    );
-  });
+  const filteredLogs = useMemo(
+    () =>
+      logs.filter((entry) => {
+        if (filter !== 'all' && entry.level !== filter) return false;
+        if (keyword.length === 0) return true;
+        // 网络条目的 URL / 请求体 / 响应体也要能搜到，否则"搜接口名"没结果。
+        const haystacks = [entry.message, entry.network?.url, entry.network?.responseBody];
+        return haystacks.some(
+          (value) => typeof value === 'string' && value.toLowerCase().includes(keyword),
+        );
+      }),
+    [filter, keyword, logs],
+  );
   const errorCount = logs.filter((l) => l.level === 'error').length;
   const warnCount = logs.filter((l) => l.level === 'warn').length;
 
@@ -400,7 +404,7 @@ function ConsoleEmptyState({
  * 复制/引用按钮没有做 hover 隐藏：jsdom 里没有 hover 语义，常驻渲染既方便
  * 测试，也避免用户第一次用的时候找不到入口（用低透明度保持视觉克制）。
  */
-function ConsoleEntryRow({ entry }: { entry: ConsoleEntry }) {
+const ConsoleEntryRow = memo(function ConsoleEntryRow({ entry }: { entry: ConsoleEntry }) {
   const [expanded, setExpanded] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
   const feedbackTimerRef = useRef<number | null>(null);
@@ -550,7 +554,7 @@ function ConsoleEntryRow({ entry }: { entry: ConsoleEntry }) {
       {stackView !== null ? <ConsoleStackSection view={stackView} onCopyFrame={runCopy} /> : null}
     </div>
   );
-}
+});
 
 function NetworkBlock({
   title,

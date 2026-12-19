@@ -25,6 +25,7 @@ import type { ConsoleEntry, NetworkExchange } from '../browser-console-types.js'
 import {
   consolePayloadToEntry,
   errorPayloadToEntry,
+  isBenignThirdPartyConsoleWarning,
   networkPayloadToExchange,
 } from '../live-console-bridge.js';
 import { useBrowserLiveSession } from './use-browser-live-session.js';
@@ -112,9 +113,10 @@ export function useBrowserLiveWiring({
         case 'console': {
           const payload = envelope.payload as BrowserLiveConsolePayload;
           if (isStale(payload.generation)) return;
-          const sequence = sequenceRef.current;
+          const entry = consolePayloadToEntry(payload, sequenceRef.current, Date.now());
+          if (isBenignThirdPartyConsoleWarning(entry.message)) return;
           sequenceRef.current += 1;
-          appendLog(consolePayloadToEntry(payload, sequence, Date.now()));
+          appendLog(entry);
           return;
         }
         case 'network': {

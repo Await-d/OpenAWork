@@ -10,7 +10,7 @@ React SPA（Vite），主要 UI 应用。基于路由的页面结构，Zustand �
 src/
 ├── main.tsx            # Vite 入口 — ReactDOM.render + BrowserRouter
 ├── App.tsx             # 路由树 + ProtectedRoute + useHasHydrated 水合守卫
-├── index.css           # 全局 CSS 变量（--bg 等），主题（data-theme 风格 × data-mode 明暗）
+├── index.css           # 全局 CSS 变量（--bg 等）；主题 token 由 styles/theme-tokens.css 提供
 ├── pages/              # 每个路由一个文件
 │   ├── LoginPage.tsx
 │   ├── chat-page/
@@ -55,14 +55,14 @@ src/
 | 认证 Token / 登录状态        | `src/stores/auth/auth.ts`（Zustand persist）                                                                           |
 | 全局布局/导航                | `src/components/Layout.tsx`                                                                                            |
 | 网关 WS/SSE 客户端           | `src/hooks/gateway/useGatewayClient.ts`                                                                                |
-| 主题（风格/明暗）            | `App.tsx` + `src/index.css` CSS 变量 + `stores/settings/theme-storage.ts`                                              |
+| 主题（风格/明暗）            | `App.tsx` + `src/styles/theme-tokens.css`（经 `src/index.css` @import） + `stores/settings/theme-storage.ts`           |
 | 共享 UI 组件                 | `@openAwork/shared-ui`（非本地）                                                                                       |
 
 ## 架构说明
 
 - **内网 HTTP（非安全上下文）下「读剪贴板」必须降级成「按 Ctrl+V」，不能只报错也不能静默失效**：`http://<内网 IP 或域名>` 里浏览器**不暴露** `navigator.clipboard`，而 `document.execCommand('paste')` 早已被移除 —— 网页侧没有任何办法主动读取剪贴板，这是浏览器安全策略，前端绕不过。唯一还能工作的通道是用户自己按 Ctrl+V（浏览器随后派发 `paste` 事件，事件里带 `clipboardData`）。因此三处口径固定：① **能力探测只有一个实现**（`src/utils/clipboard/clipboard-read.ts` 的 `canReadClipboardText`），终端域经 `terminal-key-handlers.ts` re-export；两处各自实现必然漂移，后果是「终端能粘、编辑器点了没反应」。② **终端点「粘贴」= 进入等待原生粘贴的捕获态**（`useTerminalSession` 的 `beginNativePaste` + `TerminalNativePastePrompt` 浮层），不是弹一句「环境不支持」：浮层期间在 container 的**捕获阶段**接住 `paste` 并 `preventDefault + stopPropagation` —— 只 `preventDefault` 拦不住 xterm 的隐藏 textarea（它不看 `defaultPrevented`），同一段文本会被注入两次；不在等待态时一律放行，正常 Ctrl+V 仍走 xterm 原生路径。Esc 取消、20s 超时自动收起（`NATIVE_PASTE_CAPTURE_MS`），浮层内**不得**放参与 Tab 序的控件（焦点必须留在终端的 textarea 上，否则 Ctrl+V 派发不到那里）。`Ctrl/⌘+Shift+V` 在读不到剪贴板时也必须放行（`resolveTerminalShortcut` 的 `canReadClipboard` 为 false → 返回 `null`）。③ **编辑器右键「粘贴」同样要引导**（`FileEditorPanel` 的 `runEditorAction`）：Monaco 的 `clipboardPasteAction` 在非安全上下文下内部退到已移除的 `execCommand('paste')`，触发后**什么都不发生**，必须改成 toast 引导用户按 Ctrl+V（Monaco 的隐藏 textarea 会收到原生 paste）。**想恢复「点一下就粘贴」只有一条路：改用 HTTPS 访问**（自签证书被接受后仍是安全上下文）。回归：`terminal-key-handlers.test.ts`、`InteractiveTerminalView.test.tsx` 的「内网 HTTP（非安全上下文）下的粘贴」。
 - **Zustand 水合守卫**：`App.tsx` 中的 `useHasHydrated()` 等待 `useAuthStore.persist.hasHydrated()` 完成后再渲染，防止认证闪烁。桌面端有相同模式（有意保留的重复）。
-- **主题**：两个正交维度——风格 `data-theme`（nebula / aurora / linear / forest / sakura / carbon / sunset / ocean / **spring / summer / autumn / winter** / **new-year / spring-festival / valentine / mid-autumn / halloween / christmas**，共 18 套）与明暗 `data-mode`（dark / light），由 `App.tsx` 写到 `<html>` 上；`index.css` 里每个 `:root[data-theme='X'][data-mode='Y']` 块给全量 token。新增一套主题的**固定改点**：`index.css`（dark + light 两块，`--border-*` 五档必须与既有主题同值——描边政策明令不掺主题色）、`stores/settings/theme-storage.ts`（`ThemeStyle` + `VALID_STYLES`）、`stores/settings/display-preferences.ts`（同类型 + JSDoc）、设置页 `display-tab-content.tsx` 的 `THEME_STYLE_OPTIONS`、`index.html` 首屏 `validStyles`，以及 `scripts/markdown-theme-demo.mjs` 的主题清单。`--fg-muted` 对 `--bg-base` / `--bg-raised` 需 ≥ 5:1（正文级 ≥ 4.5:1）。
+- **主题**：两个正交维度——风格 `data-theme`（nebula / aurora / linear / forest / sakura / carbon / sunset / ocean / **spring / summer / autumn / winter** / **new-year / spring-festival / valentine / mid-autumn / halloween / christmas**，共 18 套）与明暗 `data-mode`（dark / light），由 `App.tsx` 写到 `<html>` 上；`src/styles/theme-tokens.css` 里每个 `:root[data-theme='X'][data-mode='Y']` 块给全量 token（主窗口经 `index.css` 的 `@import` 引入，灵动岛 `island/mount-island.tsx` 直接 import 同一份；该文件只放自定义属性 / `color-scheme`，**不要**加 `filter` / `backdrop-filter`，WebKitGTK 透明窗口会整帧丢失）。新增一套主题的**固定改点**：`src/styles/theme-tokens.css`（dark + light 两块，`--border-*` 五档必须与既有主题同值——描边政策明令不掺主题色）、`stores/settings/theme-storage.ts`（`ThemeStyle` + `VALID_STYLES`）、`stores/settings/display-preferences.ts`（同类型 + JSDoc）、设置页 `display-tab-content.tsx` 的 `THEME_STYLE_OPTIONS`、`index.html` 首屏 `validStyles`，以及 `scripts/markdown-theme-demo.mjs` 的主题清单。`--fg-muted` 对 `--bg-base` / `--bg-raised` 需 ≥ 5:1（正文级 ≥ 4.5:1）。**灵动岛跟随主题**：启动时 `island-theme.ts` 从 localStorage 读 `theme-style` / `theme-mode` 并在首帧前写 `<html>`；运行中由 `IslandReporter` 调 `island_report_theme`（Rust 缓存并 emit `island:theme-changed`）同步，`island.css` 只消费主题 token + 字面量兜底，不要在浮窗里写死主题色。
 - **引导**：通过 `localStorage.getItem('onboarded') !== '1'` 控制是否显示。
 - **遥测授权**：通过 `localStorage.getItem('telemetry_consent_shown') !== '1'` 控制。
 - **ESLint**：`apps/web` 当前按阶段性策略仍被根目录 ESLint 排除；`bun run --filter @openAwork/web lint` 会显式提示跳过，待后续单独收口历史 lint 债务。

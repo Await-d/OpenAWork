@@ -334,7 +334,7 @@ export function BuiltInBrowser({
     [updateActiveTab],
   );
 
-  // goBack / goForward 定义在 `liveWiring` 之后（实时分支要下发 CDP 历史指令）。
+  // goBack / goForward 定义在 `liveWiring` 之后（要用到 `liveRendering` 判定走实时还是 iframe 分支）。
 
   const openNewTab = useCallback((url?: string) => {
     // id 在 updater 外生成：updater 必须是纯函数，StrictMode 会双调用它。
@@ -748,6 +748,13 @@ export function BuiltInBrowser({
     setPickIntent('composer');
     setPickArmed(false);
   }, []);
+  // 透传给 memo 化内容区的回调必须稳定：否则 BuiltInBrowser 因日志 flush 重渲染时
+  // 仍会把 CdpLiveEngine / BrowserContentArea 整棵树带着重渲染。
+  const handlePickPoint = useCallback(
+    (point: { x: number; y: number }) => inspector.recordPickPoint(point),
+    [inspector.recordPickPoint],
+  );
+  const requestNativeRender = useCallback(() => setNativeRenderMode(true), [setNativeRenderMode]);
   const engineCapability = useEngineCapability({
     engine: isTauri ? 'tauri-webview' : 'iframe',
     url: activeUrl,
@@ -796,31 +803,24 @@ export function BuiltInBrowser({
       internalNavRef.current = { tabId: tid, url: nextUrl };
       setTabsState((prev) =>
         mapBrowserTabs(prev, (tab) =>
-          tab.id === tid ? applyNavigatedUrl(tab, nextUrl, nextTitle) : tab,
+          tab.id === tid
+            ? applyNavigatedUrl(tab, nextUrl, nextTitle, { reuseExistingEntry: false })
+            : tab,
         ),
       );
     });
   }, [liveSubscribe]);
 
-  /** 最近一次前端记录的地址：兜底判定「CDP 指令到底有没有生效」。 */
-  const activeUrlRef = useRef(activeUrl);
-  useEffect(() => {
-    activeUrlRef.current = activeUrl;
-  }, [activeUrl]);
-
-  const historyFallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  useEffect(
-    () => () => {
-      if (historyFallbackTimerRef.current !== null) {
-        clearTimeout(historyFallbackTimerRef.current);
-        historyFallbackTimerRef.current = null;
-      }
-    },
-    [],
-  );
-
-  /** 纯前端历史回退：CDP 无能为力时至少让按钮有反应（整页重载）。 */
-  const navigateHistoryFallback = useCallback(
+  /**
+   * 按**当前标签自己的** `history` / `historyIndex` 前后移动。
+   *
+   * 实时分支只有一个远端页面，网关的 `control.goBack` / `goForward` 操作的是远端
+   * 那一条**跨标签共享**的历史栈：打开新标签后点后退会退到上一个标签的页面，再经
+   * `nav` 回报写进新标签的 history —— 各标签的后退 / 前进记录就混在一起了。
+   * 因此前进后退一律以标签自身的历史为准；改完 `url` 后由 `CdpLiveEngine` 把远端
+   * 导航到目标地址（iframe 分支则由 src 变化重载 / iframe 内部 history 处理）。
+   */
+  const navigateActiveTabHistory = useCallback(
     (direction: 'back' | 'forward') => {
       updateActiveTab((tab) => {
         const nextIndex = direction === 'back' ? tab.historyIndex - 1 : tab.historyIndex + 1;
@@ -838,28 +838,10 @@ export function BuiltInBrowser({
     [updateActiveTab],
   );
 
-  /** 实时分支：先下发 CDP 历史；网关不支持 / 无历史时退回前端历史，避免「点了没反应」。 */
-  const requestLiveHistory = useCallback(
-    (direction: 'back' | 'forward') => {
-      const before = activeUrlRef.current;
-      liveSession.send({ ch: 'control', action: direction === 'back' ? 'goBack' : 'goForward' });
-      if (historyFallbackTimerRef.current !== null) {
-        clearTimeout(historyFallbackTimerRef.current);
-      }
-      historyFallbackTimerRef.current = setTimeout(() => {
-        historyFallbackTimerRef.current = null;
-        if (activeUrlRef.current === before) {
-          navigateHistoryFallback(direction);
-        }
-      }, 700);
-    },
-    [liveSession, navigateHistoryFallback],
-  );
-
   const goBack = useCallback(() => {
-    // 实时分支没有 iframe：页面历史在网关侧，必须走 CDP（保留 SPA state）。
+    // 实时分支没有 iframe：按标签自身历史定位后，由 CdpLiveEngine 下发 navigate。
     if (liveRendering) {
-      requestLiveHistory('back');
+      navigateActiveTabHistory('back');
       return;
     }
     // 优先操作 iframe 内部 history(保留页面 state),失败时 fallback 到 React state 改 URL。
@@ -867,26 +849,25 @@ export function BuiltInBrowser({
     if (navigateEmbeddedIframeHistory(iframeRef.current, 'back')) {
       return;
     }
-    navigateHistoryFallback('back');
-  }, [liveRendering, navigateHistoryFallback, requestLiveHistory]);
+    navigateActiveTabHistory('back');
+  }, [liveRendering, navigateActiveTabHistory]);
 
   const goForward = useCallback(() => {
     if (liveRendering) {
-      requestLiveHistory('forward');
+      navigateActiveTabHistory('forward');
       return;
     }
     if (navigateEmbeddedIframeHistory(iframeRef.current, 'forward')) {
       return;
     }
-    navigateHistoryFallback('forward');
-  }, [liveRendering, navigateHistoryFallback, requestLiveHistory]);
+    navigateActiveTabHistory('forward');
+  }, [liveRendering, navigateActiveTabHistory]);
 
-  // 实时分支的历史在网关侧，前端的 history 只是同步副本（可能还没收到 nav 事件）：
-  // 不能据此把按钮禁用，否则用户看到的永远是点了没反应的灰按钮。
-  const canGoBack = liveRendering || (activeTab?.historyIndex ?? 0) > 0;
-  const canGoForward = liveRendering
-    ? true
-    : activeTab !== undefined && activeTab.historyIndex < activeTab.history.length - 1;
+  // 按钮可用态一律按当前标签自己的历史判定：新标签（history 只有当前页）两个按钮
+  // 都不可点，不再因为「远端页面可能还有历史」而在实时分支恒为可点。
+  const canGoBack = activeTab !== undefined && activeTab.historyIndex > 0;
+  const canGoForward =
+    activeTab !== undefined && activeTab.historyIndex < activeTab.history.length - 1;
   // 设备预览（预设视口 + 纯前端缩放）：CDP 实时与 iframe 回退共用，Tauri 原生 webview 不参与。
   //
   // 预设选择是**跨刷新**的偏好（调试移动端布局时不会希望刷新一下就退回桌面视口），
@@ -1238,15 +1219,18 @@ export function BuiltInBrowser({
         liveActive={liveRendering}
         liveSession={liveWiring.session}
         liveAvailable={liveEngineAvailable}
+        // Alt/⌘+←/→ 与工具栏按钮走同一份标签历史导航（不再下发远端 goBack/goForward）。
+        onGoBack={goBack}
+        onGoForward={goForward}
         pickArmed={pickArmed}
         onPickConsumed={disarmPick}
         onPickCancel={disarmPick}
         pickIntent={pickIntent}
-        onPickPoint={inspector.recordPickPoint}
+        onPickPoint={handlePickPoint}
         devicePresetId={devicePresetId}
         qualityPresetId={qualityPresetId}
         zoom={zoom}
-        onRequestNativeRender={() => setNativeRenderMode(true)}
+        onRequestNativeRender={requestNativeRender}
         minGenerationRef={minGenerationRef}
         startPage={
           showStartPage ? (

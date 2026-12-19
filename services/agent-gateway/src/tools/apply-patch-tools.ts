@@ -14,6 +14,7 @@ import { getPostWriteDiagnostics, postWriteDiagnosticSchema } from './lsp-tools.
 import {
   assertFileWriteBaseline,
   clearFileBaseline,
+  FileWriteConflictError,
   recordFileBaseline,
 } from '../session/session-file-conflict-guard.js';
 import { assertSessionWorkspacePath } from '../workspace/workspace-safety.js';
@@ -99,6 +100,87 @@ async function assertDeletable(filePath: string): Promise<void> {
   }
 }
 
+async function writeNewFileExclusive(filePath: string, content: string): Promise<void> {
+  const handle = await fsp.open(filePath, 'wx').catch((error: unknown) => {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+      throw new FileWriteConflictError(filePath, '文件已存在');
+    }
+    throw error;
+  });
+  try {
+    await handle.writeFile(content, 'utf8');
+  } catch (error) {
+    await handle.close().catch(() => undefined);
+    await fsp.unlink(filePath).catch(() => undefined);
+    throw error;
+  }
+  await handle.close();
+}
+
+async function pathExistsForExclusiveCreate(filePath: string): Promise<boolean> {
+  try {
+    await fsp.lstat(filePath);
+    return true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
+      return false;
+    }
+    throw error;
+  }
+}
+
+/**
+ * 写盘前统一预检：add / move 目标必须是新路径（独占创建语义），其余操作沿用
+ * 已有的基线门。先把所有冲突一次判完，避免越靠后的操作失败时前面已经落盘。
+ */
+async function preflightPlannedOperations(
+  planned: PlannedPatchOperation[],
+  sessionId?: string,
+): Promise<void> {
+  const pathStates = new Map<string, 'absent' | 'exists'>();
+
+  const assertExclusiveTarget = async (filePath: string): Promise<void> => {
+    const known = pathStates.get(filePath);
+    if (known === 'exists') {
+      throw new FileWriteConflictError(filePath, '文件已存在');
+    }
+    if (known === 'absent') {
+      return;
+    }
+    if (await pathExistsForExclusiveCreate(filePath)) {
+      throw new FileWriteConflictError(filePath, '文件已存在');
+    }
+    pathStates.set(filePath, 'absent');
+  };
+
+  for (const operation of planned) {
+    if (operation.type === 'add') {
+      await assertExclusiveTarget(operation.path);
+      pathStates.set(operation.path, 'exists');
+      continue;
+    }
+
+    if (operation.type === 'delete') {
+      await assertFileWriteBaseline({ sessionId, filePath: operation.path });
+      pathStates.set(operation.path, 'absent');
+      continue;
+    }
+
+    if (operation.type === 'move') {
+      await assertFileWriteBaseline({ sessionId, filePath: operation.sourcePath });
+      await assertFileWriteBaseline({ sessionId, filePath: operation.targetPath });
+      await assertExclusiveTarget(operation.targetPath);
+      pathStates.set(operation.sourcePath, 'absent');
+      pathStates.set(operation.targetPath, 'exists');
+      continue;
+    }
+
+    await assertFileWriteBaseline({ sessionId, filePath: operation.path });
+    pathStates.set(operation.path, 'exists');
+  }
+}
+
 async function planPatchText(
   patchText: string,
   sessionId: string,
@@ -179,10 +261,12 @@ async function applyPlannedOperations(
     status?: 'added' | 'deleted' | 'modified';
   }> = [];
 
+  await preflightPlannedOperations(planned, options?.sessionId);
+
   for (const operation of planned) {
     if (operation.type === 'add') {
       await fsp.mkdir(dirname(operation.path), { recursive: true });
-      await fsp.writeFile(operation.path, operation.content, 'utf8');
+      await writeNewFileExclusive(operation.path, operation.content);
       if (options?.sessionId) {
         await recordFileBaseline(options.sessionId, operation.path);
       }
@@ -235,6 +319,10 @@ async function applyPlannedOperations(
         sessionId: options?.sessionId,
         filePath: operation.sourcePath,
       });
+      await assertFileWriteBaseline({
+        sessionId: options?.sessionId,
+        filePath: operation.targetPath,
+      });
       const previousContent = await fsp.readFile(operation.sourcePath, 'utf8');
       const backupBeforeRef = options?.beforeWriteBackup
         ? await options.beforeWriteBackup({
@@ -243,8 +331,13 @@ async function applyPlannedOperations(
           })
         : undefined;
       await fsp.mkdir(dirname(operation.targetPath), { recursive: true });
-      await fsp.writeFile(operation.targetPath, operation.content, 'utf8');
-      await fsp.unlink(operation.sourcePath);
+      await writeNewFileExclusive(operation.targetPath, operation.content);
+      try {
+        await fsp.unlink(operation.sourcePath);
+      } catch (error) {
+        await fsp.unlink(operation.targetPath).catch(() => undefined);
+        throw error;
+      }
       if (options?.sessionId) {
         clearFileBaseline(options.sessionId, operation.sourcePath);
         await recordFileBaseline(options.sessionId, operation.targetPath);

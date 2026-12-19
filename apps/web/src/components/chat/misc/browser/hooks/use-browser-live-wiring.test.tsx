@@ -74,6 +74,15 @@ function consoleEnvelope(generation?: number): BrowserLiveEnvelope {
   } as BrowserLiveEnvelope;
 }
 
+function consoleTextEnvelope(text: string, level = 'warn'): BrowserLiveEnvelope {
+  return {
+    ch: 'console',
+    seq: 1,
+    ts: 0,
+    payload: { level, text, timestamp: 0 },
+  } as BrowserLiveEnvelope;
+}
+
 function networkEnvelope(generation?: number): BrowserLiveEnvelope {
   return {
     ch: 'network',
@@ -122,6 +131,23 @@ describe('useBrowserLiveWiring 事件归属', () => {
 
     expect(appendLog).toHaveBeenCalledTimes(1);
     expect(upsertNetwork).toHaveBeenCalledTimes(1);
+  });
+
+  it('静默跳过 Cloudflare Turnstile 的无害 widget 清理告警', () => {
+    const appendLog = vi.fn();
+    const upsertNetwork = vi.fn();
+    renderHook(() => useBrowserLiveWiring({ appendLog, upsertNetwork }));
+
+    sessionMocks.emit(
+      consoleTextEnvelope(
+        '[Cloudflare Turnstile] Cannot find Widget cf-chl-widget-r2ccy, consider using turnstile.remove() to clean up a widget.',
+      ),
+    );
+    expect(appendLog).not.toHaveBeenCalled();
+
+    // 其他警告仍照常进入控制台。
+    sessionMocks.emit(consoleTextEnvelope('真实警告', 'warn'));
+    expect(appendLog).toHaveBeenCalledTimes(1);
   });
 
   it('未设置门槛或事件不带代次时不过滤（老网关行为不变）', () => {

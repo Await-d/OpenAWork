@@ -422,6 +422,71 @@ describe('mergePreferringCompleteContent 的 parts / content 顺序一致性', (
     expect(merged?.content).toBe(contentFromParts(merged?.parts ?? []));
   });
 
+  it('批准后续跑已结算的工具段不被迟到的旧待审批快照打回 paused', () => {
+    // 竞态复现：批准后前端会 requestCurrentSessionRefresh 再拉一次快照；这份快照
+    // 拍在网关把续跑结果落库之前（仍是 paused + pendingPermissionRequestId 的旧行），
+    // 却晚于续跑结果的 tool_result 事件到达本地。落地后工具段被打回 paused →
+    // 重新变成「必须可见项」→ 这一轮从合并段里被踢出来（有几率不合并）。
+    //
+    // 本地这条是实时提交的临时 id，服务端快照是 `msg_*` 的另一个 id（真实形态），
+    // 走「part 重叠」的认亲分支而不是同 id 分支。
+    const localParts: ChatMessagePart[] = [
+      {
+        id: 'call-run-code',
+        type: 'tool',
+        toolCallId: 'call-run-code',
+        toolName: 'run_code',
+        input: {},
+        output: '执行完成',
+        status: 'completed',
+        resumedAfterApproval: true,
+      },
+    ];
+    const previous = assistantMessage({
+      id: 'msg_aaaaaaaaaaaa',
+      clientRequestId: 'req-1:assistant:1',
+      content: contentFromParts(localParts),
+      parts: localParts,
+      status: 'completed',
+    });
+    const snapshot = normalizeChatMessages([
+      {
+        id: 'msg_bbbbbbbbbbbb',
+        role: 'assistant',
+        clientRequestId: 'req-1:assistant:1',
+        status: 'final',
+        content: [
+          { type: 'tool_call', toolCallId: 'call-run-code', toolName: 'run_code', input: {} },
+        ],
+      },
+      {
+        id: 'msg_cccccccccccc',
+        role: 'tool',
+        content: [
+          {
+            type: 'tool_result',
+            toolCallId: 'call-run-code',
+            toolName: 'run_code',
+            output: '等待权限',
+            isError: false,
+            pendingPermissionRequestId: 'perm-1',
+          },
+        ],
+      },
+    ]);
+
+    const reconciled = reconcileSnapshotChatMessages([previous], snapshot);
+    const assistant = reconciled.filter((message) => message.role === 'assistant');
+    expect(assistant).toHaveLength(1);
+    const mergedTool = assistant[0]?.parts?.find((part) => part.type === 'tool');
+    expect(mergedTool).toMatchObject({
+      status: 'completed',
+      output: '执行完成',
+      resumedAfterApproval: true,
+    });
+    expect(mergedTool).not.toHaveProperty('pendingPermissionRequestId');
+  });
+
   it('快照并不更完整时保持 previous 的 parts 与 content 原样返回', () => {
     const parts = interleavedParts();
     const previous = assistantMessage({

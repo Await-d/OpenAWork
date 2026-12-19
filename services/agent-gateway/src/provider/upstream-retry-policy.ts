@@ -1,7 +1,9 @@
 import { z } from 'zod';
 
-export const DEFAULT_UPSTREAM_RETRY_MAX_RETRIES = 3;
-export const MAX_UPSTREAM_RETRY_MAX_RETRIES = 3;
+/** 默认基础重试次数（零可见输出时外层还会额外补一次）。 */
+export const DEFAULT_UPSTREAM_RETRY_MAX_RETRIES = 5;
+/** 设置项允许的最大基础重试次数；配合固定 2s 间隔，最坏等待约 (10 + 1) × 2s = 22s。 */
+export const MAX_UPSTREAM_RETRY_MAX_RETRIES = 10;
 export const UPSTREAM_RETRY_MAX_RETRIES_KEY = 'upstreamRetryMaxRetries';
 export const UPSTREAM_RETRY_SETTINGS_KEY = 'upstream_retry_policy_v1';
 

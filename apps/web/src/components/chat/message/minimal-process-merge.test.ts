@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'vitest';
 import type { ChatMessage, ChatMessagePart } from '../../conversation-runtime/messages/support.js';
+import { isBlankAssistantContentInMinimalMode } from './blank-assistant-content.js';
 import { detectMinimalProcessRuns } from './minimal-process-merge.js';
 
 /** 一轮纯过程消息：空思考块 + 一个工具调用（网关按轮持久化的典型形态）。 */
@@ -30,6 +31,35 @@ function textMessage(id: string, text: string): ChatMessage {
 
 function blankMessage(id: string): ChatMessage {
   return { id, role: 'assistant', content: '', status: 'completed' };
+}
+
+/**
+ * 压缩提示卡（「正在自动压缩上下文」/「已自动压缩上下文」）：
+ * role 仍是 `assistant`，content 是压缩卡 JSON（`{ type: 'compaction', payload }`）。
+ */
+function compactionMessage(
+  id: string,
+  options: { phase?: 'started' | 'completed'; withParts?: boolean } = {},
+): ChatMessage {
+  const content = JSON.stringify({
+    type: 'compaction',
+    payload: {
+      title: 'compact',
+      summary: '系统已压缩较早的对话内容。',
+      trigger: 'automatic',
+      phase: options.phase ?? 'started',
+    },
+  });
+  return {
+    id,
+    role: 'assistant',
+    content,
+    status: 'completed',
+    // 服务端持久化后归一化的形态：content 数组 → text part；本地流式插入的那条没有 parts。
+    ...(options.withParts
+      ? { parts: [{ id: `${id}-text`, type: 'text' as const, text: content }] }
+      : {}),
+  };
 }
 
 describe('detectMinimalProcessRuns', () => {
@@ -278,5 +308,37 @@ describe('detectMinimalProcessRuns', () => {
       processRound('m3'),
     ]);
     expect(withMore.runs.get(0)?.indices).toEqual([0, 2]);
+  });
+
+  test('压缩提示（正在自动压缩上下文）是段边界，不并进合并段', () => {
+    const plan = detectMinimalProcessRuns([
+      processRound('m1'),
+      processRound('m2'),
+      compactionMessage('assistant_event:compaction:run-1'),
+      processRound('m3'),
+      processRound('m4'),
+    ]);
+
+    expect([...plan.runs.keys()]).toEqual([0, 3]);
+    expect(plan.runs.get(0)?.indices).toEqual([0, 1]);
+    expect(plan.runs.get(3)?.indices).toEqual([3, 4]);
+  });
+
+  test('压缩提示带 parts（服务端归一化形态）同样是段边界', () => {
+    const plan = detectMinimalProcessRuns([
+      processRound('m1'),
+      compactionMessage('assistant_event:compaction:run-1', { withParts: true }),
+      processRound('m2'),
+    ]);
+
+    // 压缩卡把两侧切断，各剩 1 条 → 都不成段。
+    expect(plan.runs.size).toBe(0);
+  });
+
+  test('压缩提示在简洁档不是空白消息（不得被换成零高度锚点）', () => {
+    expect(isBlankAssistantContentInMinimalMode(compactionMessage('c1'))).toBe(false);
+    expect(isBlankAssistantContentInMinimalMode(compactionMessage('c2', { withParts: true }))).toBe(
+      false,
+    );
   });
 });

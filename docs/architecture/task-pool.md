@@ -65,7 +65,7 @@
 
 - 需要登录；三个来源全部按当前用户过滤。
 - `limit` 1–100，默认 20。
-- `kind` / `status` 可选；过滤在合并后进行。
+- `kind` / `status` 可选；`kind` 在来源选择处生效，`status` 下推到各来源 SQL（每个来源取 `limit + 1` 条匹配记录后合并），避免较新的非匹配记录把较旧的匹配记录挤出窗口。
 - 响应：`{ ok: true, items, nextCursor, counts: { handoff, dispatch, subagent } }`。
 - 游标为 `(updatedAtMs, kind, id)` 的 base64url JSON；非法游标返回 **400**，不静默退回第一页。
 - 排序：`updatedAtMs DESC, kind DESC, id DESC`（跨表 id 不保证唯一，必须带 kind）。
@@ -84,14 +84,15 @@
   - 列表 + 「加载更多」（游标分页，追加时按 `kind:id` 去重）；
   - 详情面板：原始状态、结果摘要、依赖、负责路径；
   - 跳转：打开会话（`/chat/:sessionId`）、打开父会话、打开派工单（`/dispatches/:id`）。
-- Hook：`useTaskPool`（`pages/tasks/use-task-pool.ts`）；筛选变化重拉，旧请求 AbortController 取消；失败展示错误 + 重试。
+- Hook：`useTaskPool`（`pages/tasks/use-task-pool.ts`）；筛选变化重拉，旧请求与在途 `loadMore` 用 AbortController + 请求世代取消/丢弃，迟到响应不会追加条目或覆盖 `nextCursor`；失败展示错误 + 重试。
+- 详情面板按 `kind:id` 选中并从最新 `items` 派生当前条目，条目被刷新移除后关闭详情。
 
 ---
 
 ## 6. 已知边界
 
 - **不包含** 落盘的任务图（`.agentdocs/tasks/*.json`）：它按工作区分散在磁盘、不在 SQLite，跨用户聚合需要遍历工作区根，v1 先不纳入。handoff 的 `dispatch_package` 任务已覆盖主要执行项。
-- `kind` / `status` 过滤在合并后做：为避免过滤后页面过短，每个来源多取 `(limit+1)*3` 条；极端情况下（大量同状态过滤）仍可能返回短页，`nextCursor` 仍按当前页最后一条给出。
+- `status` 过滤已下推到各来源 SQL：每个来源按游标取 `limit + 1` 条匹配记录后合并，`nextCursor` 仅在确实还有匹配记录时返回；过滤后空页返回 `nextCursor: null`。
 - 只读：不支持在此页面重试 / 取消 / 删除；这些动作仍在 `/team`。`/dispatches` 或会话里操作。
 - 不实时推送：进入页面 / 点刷新时拉取；任务变化不自动追加（后续可接 `notification-events` 脏标记）。
 

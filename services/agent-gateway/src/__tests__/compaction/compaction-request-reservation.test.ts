@@ -225,6 +225,40 @@ describe('compaction request reservation', () => {
     ).not.toContain('请总结本轮会话');
   });
 
+  it('rebuilds the summary when the history after the held prefix exceeds its budget', async () => {
+    const request = {
+      ...input('two-pass-large-tail', 1),
+      route: { ...ROUTE, contextWindow: 16_000 },
+    };
+    callCompactionLlmMock
+      .mockResolvedValueOnce({ summary: 'prefix note', inputTokens: 10, outputTokens: 5 })
+      .mockResolvedValueOnce({ summary: 'fresh full summary', inputTokens: 12, outputTokens: 6 });
+    await heldSessionCompactionCache.prepare(
+      SESSION_ID,
+      buildPreparedSessionCompactionSignature(request),
+      (signal) => prepareSessionCompaction({ ...request, signal }),
+    );
+    const result = await executeSessionCompaction({
+      ...request,
+      messages: [
+        ...request.messages,
+        {
+          id: 'large-tail',
+          role: 'user',
+          content: [{ type: 'text', text: 'x'.repeat(32_000) }],
+          createdAt: 3,
+        },
+      ],
+    });
+    expect(result).toMatchObject({ committed: true, llmSummary: 'fresh full summary' });
+    expect(callCompactionLlmMock).toHaveBeenCalledTimes(2);
+    const actual = callCompactionLlmMock.mock.calls[1]?.[0];
+    expect(actual.previousSummary).toBeUndefined();
+    expect(actual.conversationMessages).toEqual(
+      expect.arrayContaining([expect.objectContaining({ content: '请总结本轮会话' })]),
+    );
+  });
+
   it('prepares the entire safe boundary and commits an exact match without another model call', async () => {
     const request = input('two-pass-exact-match', 1);
     callCompactionLlmMock.mockResolvedValueOnce({

@@ -76,6 +76,8 @@ const ISLAND_DEFAULT_ANCHOR_RATIO: f64 = 0.5;
 const ISLAND_REPOSITION_INTERVAL_SECS: u64 = 10;
 /// 事件名:主窗口 → island 窗口的 Agent 状态推送。
 const EVT_ISLAND_AGENT_STATE: &str = "island:agent-state";
+/// 事件名:主窗口 → island 窗口的主题推送（风格 + 已解析的明暗模式）。
+const EVT_ISLAND_THEME: &str = "island:theme-changed";
 /// 事件名:island 窗口 → 主窗口的「打开会话」请求。
 const EVT_ISLAND_NAVIGATE: &str = "island:navigate";
 
@@ -268,6 +270,11 @@ struct IslandState {
     /// island 未就绪(`host_ready == false`)时只更新这里、不 emit;等
     /// `mark_island_host_ready` 到达后补发一次,避免「先有状态、后挂载」时丢事件。
     last_agent_state: Mutex<Option<serde_json::Value>>,
+    /// 最近一次主窗口上报的主题（风格 + 已解析的明暗模式）。
+    ///
+    /// 与 `last_agent_state` 同样的启动竞态处理：未就绪只缓存，
+    /// `mark_island_host_ready` 时补发；`island_get_state` 也会回读它。
+    last_theme: Mutex<Option<IslandThemeView>>,
     /// Linux 位置校正任务的停止信号(`None` = 当前没有任务在跑)。
     reposition_stop: Mutex<Option<Arc<AtomicBool>>>,
     /// 当前水平锚点比例(0 = 贴左、1 = 贴右),由拖动 / 双击复位更新。
@@ -284,6 +291,7 @@ impl IslandState {
             expanded: AtomicBool::new(false),
             host_ready: AtomicBool::new(false),
             last_agent_state: Mutex::new(None),
+            last_theme: Mutex::new(None),
             reposition_stop: Mutex::new(None),
             anchor_ratio: Mutex::new(anchor_ratio.clamp(0.0, 1.0)),
             tween_generation: AtomicU64::new(0),
@@ -291,8 +299,18 @@ impl IslandState {
     }
 }
 
+/// 灵动岛主题视图（主窗口上报后缓存，供 island 回读与事件转发）。
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct IslandThemeView {
+    /// 主题风格（前端 `ThemeStyle` 的小写标识符，如 `nebula` / `spring-festival`）。
+    style: String,
+    /// 已解析的明暗模式：`light` / `dark`。
+    mode: String,
+}
+
 /// 前端读取灵动岛状态的视图。
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct IslandStateView {
     /// 配置层面是否启用。
@@ -301,6 +319,8 @@ struct IslandStateView {
     visible: bool,
     /// 当前是否展开。
     expanded: bool,
+    /// 主窗口最近一次上报的主题；尚未上报时为 `None`。
+    theme: Option<IslandThemeView>,
 }
 
 /// 前端读取灵动岛锚点的视图。
@@ -1667,10 +1687,18 @@ fn island_get_state(app: tauri::AppHandle) -> Result<IslandStateView, String> {
         .try_state::<IslandState>()
         .map(|state| state.expanded.load(Ordering::Relaxed))
         .unwrap_or(false);
+    let theme = app.try_state::<IslandState>().and_then(|state| {
+        state
+            .last_theme
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+    });
     Ok(IslandStateView {
         enabled,
         visible: island_is_visible(&app),
         expanded,
+        theme,
     })
 }
 
@@ -1748,6 +1776,13 @@ fn mark_island_host_ready(app: tauri::AppHandle) -> Result<(), String> {
     if let Some(payload) = pending {
         let _ = app.emit_to(ISLAND_WINDOW_LABEL, EVT_ISLAND_AGENT_STATE, payload);
     }
+    let pending_theme = match state.last_theme.lock() {
+        Ok(cached) => cached.clone(),
+        Err(_) => None,
+    };
+    if let Some(theme) = pending_theme {
+        let _ = app.emit_to(ISLAND_WINDOW_LABEL, EVT_ISLAND_THEME, theme);
+    }
     Ok(())
 }
 
@@ -1780,6 +1815,29 @@ fn island_report_agent_state(
         return Ok(());
     }
     let _ = app.emit_to(ISLAND_WINDOW_LABEL, EVT_ISLAND_AGENT_STATE, payload);
+    Ok(())
+}
+
+/// 主窗口上报当前主题（风格 + 已解析的明暗模式）→ 由 Rust 转发给 island 窗口。
+///
+/// 与 `island_report_agent_state` 同一套竞态处理：island 未就绪时只缓存，
+/// `mark_island_host_ready` 时补发；同时写入 `IslandState` 供 `island_get_state` 回读。
+#[tauri::command]
+fn island_report_theme(app: tauri::AppHandle, style: String, mode: String) -> Result<(), String> {
+    if !is_valid_island_theme(&style, &mode) {
+        return Err(format!("非法主题参数: {style}/{mode}"));
+    }
+    let payload = IslandThemeView { style, mode };
+    let Some(island) = app.try_state::<IslandState>() else {
+        return Ok(());
+    };
+    if let Ok(mut cached) = island.last_theme.lock() {
+        *cached = Some(payload.clone());
+    }
+    if !island.host_ready.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    let _ = app.emit_to(ISLAND_WINDOW_LABEL, EVT_ISLAND_THEME, payload);
     Ok(())
 }
 
@@ -2287,6 +2345,19 @@ async fn migrate_data_root(
 /// 灵动岛是否启用(未显式设置时默认启用)。
 fn island_is_enabled(settings: &PersistedSettings) -> bool {
     settings.island_enabled.unwrap_or(true)
+}
+
+/// 校验主窗口上报的主题参数：风格为小写标识符，明暗模式必须已解析。
+///
+/// 风格不做固定白名单：主题清单由前端 `theme-storage.ts` 维护，新增主题时不应再同步
+/// 一处 Rust 常量；这里只挡空值 / 非法字符，防止脏值写进 island 的 `data-theme`。
+fn is_valid_island_theme(style: &str, mode: &str) -> bool {
+    !style.is_empty()
+        && style.len() <= 64
+        && style
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        && matches!(mode, "light" | "dark")
 }
 
 /// 主显示器**可用区域**(逻辑像素):`(origin_x, origin_y, width, height)`。
@@ -3139,6 +3210,7 @@ pub fn run() {
             island_set_expanded,
             island_toggle_visible,
             island_report_agent_state,
+            island_report_theme,
             island_navigate,
             mark_island_host_ready,
         ])
@@ -3229,7 +3301,19 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::health_response_is_openawork;
+    use super::{health_response_is_openawork, is_valid_island_theme};
+
+    #[test]
+    fn island_theme_requires_valid_style_and_resolved_mode() {
+        assert!(is_valid_island_theme("nebula", "dark"));
+        assert!(is_valid_island_theme("christmas", "light"));
+        assert!(is_valid_island_theme("future-theme", "light"));
+        assert!(!is_valid_island_theme("", "dark"));
+        assert!(!is_valid_island_theme("Nebula", "dark"));
+        assert!(!is_valid_island_theme("nebula theme", "dark"));
+        assert!(!is_valid_island_theme("nebula", "system"));
+        assert!(!is_valid_island_theme("nebula", ""));
+    }
 
     #[test]
     fn health_response_requires_openawork_ok_payload() {

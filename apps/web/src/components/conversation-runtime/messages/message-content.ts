@@ -1,9 +1,11 @@
+import { readUserInputFileMeta } from '@openAwork/shared';
 import type {
   FileBackupRef,
   FileDiffContent,
   InputImageContent,
   ModifiedFilesSummaryContent,
   ToolCallObservabilityAnnotation,
+  UserInputFileMeta,
 } from '@openAwork/shared';
 import type { ChatInputImageItem } from './message-model.js';
 import { normalizeOptionalString } from './message-coercion.js';
@@ -11,6 +13,26 @@ import { collectTextCandidateFields, isReasoningRecord } from './reasoning-conte
 
 export function extractDisplayText(rawContent: unknown[]): string {
   return extractTextFragments(rawContent).join('\n').trim();
+}
+
+/**
+ * 从用户消息的 content 数组里提取「长输入已转文件索引」元数据。
+ *
+ * 网关在落库时把 `metadata.userInputFile` 挂在 text part 上（`part.text` 仍是原文）。
+ * 客户端用它渲染文件索引卡、并按索引文本估算上下文用量。元数据缺失 / 损坏返回
+ * undefined（按普通消息处理）。
+ */
+export function extractUserInputFile(rawContent: unknown[]): UserInputFileMeta | undefined {
+  for (const item of rawContent) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const content = item as Record<string, unknown>;
+    if (content['type'] !== 'text' || content['synthetic'] === true) continue;
+    const metadata = content['metadata'];
+    if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) continue;
+    const meta = readUserInputFileMeta(metadata as Record<string, unknown>);
+    if (meta) return meta;
+  }
+  return undefined;
 }
 
 export function extractInputImages(rawContent: unknown[]): ChatInputImageItem[] {

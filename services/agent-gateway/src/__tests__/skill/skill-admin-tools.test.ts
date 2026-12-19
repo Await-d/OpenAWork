@@ -1,7 +1,10 @@
 /**
  * `skill_manage` 工具回归（真实内存 SQLite + 真实 installed_skills 存储层；
- * 仅注册源客户端被 mock，避免网络）。
+ * 注册源客户端被 mock，github: / claude-marketplace: 的 fetch 按用例 mock，避免网络）。
  */
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type * as DbModule from '../../infra/db.js';
 import type * as SkillsRoutesModule from '../../routes/skills.js';
@@ -9,16 +12,23 @@ import type * as AdminModule from '../../skill/skill-admin-tools.js';
 
 process.env['DATABASE_URL'] = ':memory:';
 process.env['OPENAWORK_APP_VERSION'] = '0.0.0-test';
+process.env['WORKSPACE_ACCESS_MODE'] = 'unrestricted';
 
 const registryMock = vi.hoisted(() => ({
   installMock: vi.fn(),
+  searchMock: vi.fn(),
 }));
+const builtInCatalogMock = vi.hoisted(() => vi.fn());
 
 vi.mock('../../routes/skills.js', async (importOriginal) => {
   const actual = await importOriginal<typeof SkillsRoutesModule>();
   return {
     ...actual,
-    createRegistryClient: () => ({ install: registryMock.installMock }),
+    createRegistryClient: () => ({
+      install: registryMock.installMock,
+      search: registryMock.searchMock,
+    }),
+    searchBuiltInSkillCatalog: builtInCatalogMock,
   };
 });
 
@@ -54,6 +64,10 @@ beforeAll(async () => {
 
 beforeEach(() => {
   registryMock.installMock.mockReset();
+  registryMock.searchMock.mockReset();
+  registryMock.searchMock.mockResolvedValue([]);
+  builtInCatalogMock.mockReset();
+  builtInCatalogMock.mockResolvedValue([]);
   dbModule.sqliteRun('DELETE FROM installed_skills', []);
   dbModule.sqliteRun('DELETE FROM chat_workspace_skill_selections', []);
   dbModule.sqliteRun('DELETE FROM chat_session_skill_overrides', []);
@@ -171,14 +185,122 @@ describe('skill_manage · list / install', () => {
     expect(readEnabled('demo')).toBe(1);
   });
 
-  it('install 拒绝 github: / claude-marketplace: 前缀（v1 引导设置页）', async () => {
-    await expect(run({ action: 'install', skillId: 'github:owner/repo/skill' })).rejects.toThrow(
-      /设置页/,
-    );
-    await expect(run({ action: 'install', skillId: 'claude-marketplace:foo/bar' })).rejects.toThrow(
-      /设置页/,
-    );
-    expect(registryMock.installMock).not.toHaveBeenCalled();
+  it('install 支持 github: 前缀技能（拉取 SKILL.md 并落库）', async () => {
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn(async (input: string | URL | Request) => {
+      const url =
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === 'https://raw.githubusercontent.com/owner/repo/main/skills/demo/SKILL.md') {
+        return new Response(
+          '---\nname: Demo Skill\ndescription: From GitHub\nlicense: Apache-2.0\n---\n# Demo\n',
+          { status: 200, headers: { 'content-type': 'text/markdown' } },
+        );
+      }
+      return new Response('not found', { status: 404 });
+    }) as typeof fetch;
+    try {
+      const output = await run({ action: 'install', skillId: 'github:owner/repo/skills/demo' });
+      const parsed = JSON.parse(output) as {
+        ok: boolean;
+        skill: { skillId: string; sourceId: string; enabled: boolean; displayName: string };
+      };
+      expect(parsed).toMatchObject({
+        ok: true,
+        skill: {
+          skillId: 'github:owner/repo/skills/demo',
+          sourceId: 'github:owner/repo',
+          enabled: true,
+          displayName: 'Demo Skill',
+        },
+      });
+      expect(registryMock.installMock).not.toHaveBeenCalled();
+      const row = dbModule.sqliteGet<{ source_id: string; manifest_json: string }>(
+        'SELECT source_id, manifest_json FROM installed_skills WHERE skill_id = ? AND user_id = ?',
+        ['github:owner/repo/skills/demo', USER_ID],
+      );
+      expect(row?.source_id).toBe('github:owner/repo');
+      expect(JSON.parse(row?.manifest_json ?? '{}')).toMatchObject({
+        id: 'github:owner/repo/skills/demo',
+        name: 'Demo Skill',
+        description: 'From GitHub',
+        license: 'Apache-2.0',
+      });
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('install 支持 claude-marketplace: 前缀技能（从市场目录解析并落库）', async () => {
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn(async (input: string | URL | Request) => {
+      const url =
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('marketplace.json')) {
+        return new Response(
+          JSON.stringify({
+            plugins: [
+              {
+                name: 'demo-plugin',
+                description: 'Demo marketplace plugin',
+                category: 'development',
+                author: { name: 'Anthropic' },
+                homepage: 'https://github.com/anthropics/demo-plugin',
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response('not found', { status: 404 });
+    }) as typeof fetch;
+    try {
+      const output = await run({
+        action: 'install',
+        skillId: 'claude-marketplace:anthropics-official/demo-plugin',
+      });
+      const parsed = JSON.parse(output) as {
+        ok: boolean;
+        skill: { skillId: string; sourceId: string; enabled: boolean; displayName: string };
+      };
+      expect(parsed).toMatchObject({
+        ok: true,
+        skill: {
+          skillId: 'claude-marketplace:anthropics-official/demo-plugin',
+          sourceId: 'claude-marketplace:anthropics-official',
+          enabled: true,
+          displayName: 'demo-plugin',
+        },
+      });
+      expect(registryMock.installMock).not.toHaveBeenCalled();
+      const row = dbModule.sqliteGet<{ source_id: string; manifest_json: string }>(
+        'SELECT source_id, manifest_json FROM installed_skills WHERE skill_id = ? AND user_id = ?',
+        ['claude-marketplace:anthropics-official/demo-plugin', USER_ID],
+      );
+      expect(row?.source_id).toBe('claude-marketplace:anthropics-official');
+      expect(JSON.parse(row?.manifest_json ?? '{}')).toMatchObject({
+        capabilities: ['claude-plugin'],
+        description: 'Demo marketplace plugin',
+      });
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('install 的 claude-marketplace: 技能不存在时报错', async () => {
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn(async () => {
+      return new Response(JSON.stringify({ plugins: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }) as typeof fetch;
+    try {
+      await expect(
+        run({ action: 'install', skillId: 'claude-marketplace:anthropics-official/missing' }),
+      ).rejects.toThrow(/目标技能不存在或已下架/);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 
   it('list 展示已安装技能摘要（含 hasMcp）', async () => {
@@ -203,6 +325,109 @@ describe('skill_manage · list / install', () => {
     const byId = new Map(parsed.skills.map((skill) => [skill.skillId, skill]));
     expect(byId.get('with-mcp')?.hasMcp).toBe(true);
     expect(byId.get('plain')?.hasMcp).toBe(false);
+  });
+});
+
+describe('skill_manage · search / local', () => {
+  it('search 合并已配置注册源与内置目录（github / claude-marketplace）', async () => {
+    registryMock.searchMock.mockResolvedValue([
+      {
+        id: 'src-skill',
+        name: 'src-skill',
+        displayName: 'Registry Skill',
+        version: '1.0.0',
+        description: 'demo from registry',
+        category: 'other',
+        sourceId: 'src-a',
+      },
+    ]);
+    builtInCatalogMock.mockResolvedValue([
+      {
+        id: 'github:owner/repo/skills/demo',
+        name: 'demo',
+        displayName: 'Demo Skill',
+        version: '1.0.0',
+        description: 'demo from github',
+        category: 'other',
+        sourceId: 'github:owner/repo',
+      },
+      {
+        id: 'claude-marketplace:anthropics-official/demo-plugin',
+        name: 'demo-plugin',
+        displayName: 'demo-plugin',
+        version: '1.0.0',
+        description: 'demo from marketplace',
+        category: 'other',
+        sourceId: 'claude-marketplace:anthropics-official',
+      },
+    ]);
+
+    const parsed = JSON.parse(await run({ action: 'search', query: 'demo' })) as {
+      ok: boolean;
+      count: number;
+      results: Array<{ skillId: string; sourceId: string }>;
+    };
+    expect(parsed.ok).toBe(true);
+    expect(parsed.count).toBe(3);
+    expect(parsed.results.map((entry) => entry.skillId)).toEqual([
+      'src-skill',
+      'github:owner/repo/skills/demo',
+      'claude-marketplace:anthropics-official/demo-plugin',
+    ]);
+    expect(builtInCatalogMock).toHaveBeenCalledWith({ query: 'demo' });
+  });
+
+  it('install 支持 local:<目录路径> 技能（工作区内 skill.yaml）', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'openawork-local-skill-'));
+    try {
+      writeFileSync(
+        join(dir, 'skill.yaml'),
+        [
+          'apiVersion: agent-skill/v1',
+          'id: local-demo',
+          'name: local-demo',
+          'displayName: Local Demo',
+          'version: 1.0.0',
+          'description: Local demo skill',
+          'capabilities: []',
+          'permissions: []',
+          '',
+        ].join('\n'),
+      );
+
+      const output = await run({ action: 'install', skillId: `local:${dir}` });
+      const parsed = JSON.parse(output) as {
+        ok: boolean;
+        skill: { skillId: string; sourceId: string; enabled: boolean; displayName: string };
+      };
+      expect(parsed).toMatchObject({
+        ok: true,
+        skill: {
+          skillId: 'local-demo',
+          sourceId: 'local-workspace',
+          enabled: true,
+          displayName: 'Local Demo',
+        },
+      });
+      expect(registryMock.installMock).not.toHaveBeenCalled();
+      const row = dbModule.sqliteGet<{ source_id: string; manifest_json: string }>(
+        'SELECT source_id, manifest_json FROM installed_skills WHERE skill_id = ? AND user_id = ?',
+        ['local-demo', USER_ID],
+      );
+      expect(row?.source_id).toBe('local-workspace');
+      expect(JSON.parse(row?.manifest_json ?? '{}')).toMatchObject({
+        id: 'local-demo',
+        description: 'Local demo skill',
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('install 的 local: 缺少目录路径时报错', async () => {
+    await expect(run({ action: 'install', skillId: 'local:' })).rejects.toThrow(
+      /本地技能目录参数无效/,
+    );
   });
 });
 

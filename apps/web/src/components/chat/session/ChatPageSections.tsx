@@ -42,6 +42,7 @@ import { AssistantReasoningBlock } from '../assistant/assistant-reasoning-block.
 import { createReasoningExpandedBodyStyle } from '../assistant/reasoning-window.js';
 import { CollapsibleAssistantContent } from '../message/collapsible-assistant-content.js';
 import { CollapsibleUserContent } from '../message/collapsible-user-content.js';
+import { UserInputFileIndexCard } from '../message/user-input-file-index-card.js';
 import { FoldDisabledContext } from '../markdown/fold-policy.js';
 import { renderMessageMediaAttachments } from './message-media-attachments.js';
 import { ModifiedFilesSummaryCard } from '../misc/modified-files-summary-card.js';
@@ -95,7 +96,12 @@ export { ModelPicker, ModelSettingsPopover } from '../model-picker/model-picker-
 const MarkdownMessageContent = React.lazy(() => import('../markdown/markdown-message-content.js'));
 
 export function renderChatMessageContent(m: ChatMessage) {
-  if (m.role !== 'assistant') return <CollapsibleUserContent content={m.content} />;
+  if (m.role !== 'assistant') {
+    if (m.userInputFile) {
+      return <UserInputFileIndexCard meta={m.userInputFile} content={m.content} />;
+    }
+    return <CollapsibleUserContent content={m.content} />;
+  }
   return renderAssistantMessageContentValue(m.content, { messageId: m.id });
 }
 
@@ -159,6 +165,11 @@ export function renderChatMessageContentWithOptions(
     // 返回 `null` 表示没有正文之外的额外内容，此时交给用户消息正文折叠渲染。
     const mediaAttachments = renderMessageMediaAttachments(m, options?.sessionId);
     if (mediaAttachments !== null) return mediaAttachments;
+    // 用户长输入已自动落盘为工作区文件：气泡展示文件索引卡（原文可展开），
+    // 让用户一眼看到「模型收到的是索引、按需读文件」，而不是以为原文照旧整段发出。
+    if (m.userInputFile) {
+      return <UserInputFileIndexCard meta={m.userInputFile} content={m.content} />;
+    }
     // 用户消息正文长度不受约束（粘贴整段日志 / 源码很常见），超长时必须默认折叠，
     // 否则一条几万字符的消息会把整个会话页撑开，后面的对话被推到几屏之外。
     return <CollapsibleUserContent content={m.content} />;

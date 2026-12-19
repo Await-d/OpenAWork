@@ -117,3 +117,12 @@ export function getDefaultLeafFor(primaryKey: PrimaryTabKey): MiddleTabKey {
   }
   return first.key;
 }
+
+/** 解析 URL 里的 `tab` 深链参数；非法值返回 null，由调用方决定是否清理。 */
+export function parseMiddleTabKey(value: string | null | undefined): MiddleTabKey | null {
+  const normalized = value?.trim();
+  if (!normalized) {
+    return null;
+  }
+  return MIDDLE_TAB_KEYS.has(normalized as MiddleTabKey) ? (normalized as MiddleTabKey) : null;
+}

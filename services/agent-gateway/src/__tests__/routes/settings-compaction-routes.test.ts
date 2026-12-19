@@ -58,7 +58,7 @@ describe('会话压缩设置路由', () => {
     const response = await app.inject({ url: '/settings/compaction', headers: authHeaders() });
     expect(response.statusCode).toBe(200);
     expect(response.json()).toEqual({
-      settings: { auto: true, strategy: 'full_replace', prune: true, recentMessagesKept: 6 },
+      settings: { auto: true, strategy: 'tail_keep', prune: true, recentMessagesKept: 6 },
     });
   });
 
@@ -73,7 +73,7 @@ describe('会话压缩设置路由', () => {
     expect(response.json()).toEqual({
       settings: {
         auto: false,
-        strategy: 'full_replace',
+        strategy: 'tail_keep',
         prune: false,
         recentMessagesKept: 4,
         buffer: '20%',
@@ -84,7 +84,7 @@ describe('会话压缩设置路由', () => {
         await app.inject({ url: '/settings/compaction', headers: authHeaders('other-user') })
       ).json(),
     ).toEqual({
-      settings: { auto: true, strategy: 'full_replace', prune: true, recentMessagesKept: 6 },
+      settings: { auto: true, strategy: 'tail_keep', prune: true, recentMessagesKept: 6 },
     });
   });
 
@@ -117,7 +117,7 @@ describe('会话压缩设置路由', () => {
     expect(response.json()).toEqual({
       settings: {
         auto: true,
-        strategy: 'full_replace',
+        strategy: 'tail_keep',
         prune: true,
         recentMessagesKept: 6,
         reserved: 24000,

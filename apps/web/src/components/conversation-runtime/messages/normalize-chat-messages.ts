@@ -13,6 +13,7 @@ import {
   extractInputImages,
   extractModifiedFilesSummary,
   extractTextFragments,
+  extractUserInputFile,
   extractToolCalls,
   extractToolResults,
 } from './message-content.js';
@@ -175,11 +176,13 @@ export function normalizeChatMessages(rawMessages: unknown): ChatMessage[] {
     if (role === 'user') {
       const text = extractDisplayText(content);
       const inputImages = extractInputImages(content);
+      const userInputFile = extractUserInputFile(content);
       if (text.length > 0 || inputImages.length > 0) {
         normalizedMessages.push({
           id,
           role: 'user',
           content: text,
+          ...(userInputFile ? { userInputFile } : {}),
           clientRequestId: normalizeOptionalString(record['clientRequestId']),
           rawContent: content as Message['content'],
           createdAt: createdAtValue,

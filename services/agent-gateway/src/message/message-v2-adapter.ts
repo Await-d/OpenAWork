@@ -1017,6 +1017,8 @@ const COMPACTION_MARKER_TYPE = 'compaction_marker';
 const INTERNAL_ASSISTANT_EVENT_SOURCE = 'openAwork';
 
 export function appendCompactionMarkerMessageV2(input: {
+  checkpoint?: true;
+  checkpointThroughMessageId?: string;
   clientRequestId?: string;
   omittedMessages?: number;
   persistedMemory?: unknown;

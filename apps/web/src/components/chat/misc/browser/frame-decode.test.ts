@@ -1,7 +1,12 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { base64ToBlob, canDecodeFrameOffThread, decodeFrame } from './frame-decode.js';
+import {
+  base64ToBlob,
+  canDecodeFrameOffThread,
+  decodeFrame,
+  resetFrameDecodeState,
+} from './frame-decode.js';
 
 /** 一段合法 base64（内容不重要，只验证搬运与回落路径）。 */
 const VALID_BASE64 = btoa('jpeg-bytes');
@@ -42,6 +47,7 @@ class FakeImage {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  resetFrameDecodeState();
   createdImages.length = 0;
   failNextImageLoad = false;
 });
@@ -84,6 +90,33 @@ describe('decodeFrame', () => {
     expect(decoded?.source).toBe(bitmap);
     expect(decoded?.width).toBe(400);
     expect(decoded?.height).toBe(300);
+  });
+
+  it('首选路径单次失败后下一帧仍会重试，不会永久降级到慢路径', async () => {
+    const close = vi.fn();
+    const bitmap = { width: 400, height: 300, close };
+    const createImageBitmapMock = vi.fn(() => Promise.resolve(bitmap));
+    vi.stubGlobal('createImageBitmap', createImageBitmapMock);
+    let fetchCalls = 0;
+    const fetchMock = vi.fn(async () => {
+      fetchCalls += 1;
+      if (fetchCalls === 1) {
+        throw new Error('transient decode failure');
+      }
+      return {
+        ok: true,
+        blob: async () => new Blob(['jpeg-bytes'], { type: MIME }),
+      } as unknown as Response;
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const first = await decodeFrame({ base64: VALID_BASE64, mimeType: MIME });
+    expect(first?.width).toBe(400);
+
+    const second = await decodeFrame({ base64: VALID_BASE64, mimeType: MIME });
+    expect(second?.width).toBe(400);
+    // 第二帧重新走 fetch 首选路径，而不是被一次失败永久锁在 base64ToBlob 回退路径。
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   it('有 createImageBitmap 时走离主线程解码，带上位图尺寸与释放句柄', async () => {
@@ -129,6 +162,7 @@ describe('decodeFrame', () => {
 
     decoded?.release();
     expect(createdImages[0]?.onload).toBeNull();
+    expect(createdImages[0]?.src).toBe('');
   });
 
   it('回退路径加载失败时返回 null', async () => {

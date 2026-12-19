@@ -1134,6 +1134,180 @@ describe('BuiltInBrowser · 导航回报归属', () => {
 });
 
 /**
+ * 实时分支的后退 / 前进必须按**当前标签自己的历史**导航。
+ *
+ * 真实缺陷：CDP 实时分支只有一个远端页面，`control.goBack` 操作的是远端那条跨标签
+ * 共享的历史栈。打开新标签后点后退会退到上一个标签的页面，再经 `nav` 回报写进新
+ * 标签的 history —— 各标签的后退 / 前进记录混在一起。
+ */
+describe('BuiltInBrowser · 标签历史隔离（实时分支）', () => {
+  function liveReadyStatus(): BrowserLiveStatus {
+    return {
+      available: true,
+      engine: 'chromium',
+      screencast: true,
+      reason: 'ready',
+      installable: false,
+      source: 'managed',
+      expectedRevision: '1208',
+      executablePath: '/usr/bin/chromium',
+    };
+  }
+
+  async function mountLiveBrowser(): Promise<FakeLiveConnectionEntry> {
+    liveMocks.getStatus.mockResolvedValue(liveReadyStatus());
+    useAuthStore.setState({ accessToken: 'live-token', gatewayUrl: 'http://gateway.test' });
+    const connections = installFakeLiveConnections();
+
+    render(<BuiltInBrowser workspacePath="E:\\01.Projects\\OpenAWork" />);
+
+    await waitFor(() => expect(connections.length).toBe(1));
+    const entry = connections[0];
+    if (!entry) throw new Error('未建立实时连接');
+    act(() => {
+      entry.callbacks.onOpen?.();
+      entry.callbacks.onEnvelope({
+        ch: 'hello',
+        seq: 0,
+        ts: 1,
+        payload: { available: true, engine: 'chromium', screencast: true },
+      });
+    });
+    return entry;
+  }
+
+  function navigateViaAddress(url: string): void {
+    const input = screen.getByPlaceholderText('输入网址或搜索…');
+    fireEvent.change(input, { target: { value: url } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+  }
+
+  function sentMessages(entry: FakeLiveConnectionEntry): Array<Record<string, unknown>> {
+    return entry.connection.send.mock.calls.map((call) => call[0] as Record<string, unknown>);
+  }
+
+  function backButton(): HTMLButtonElement {
+    return screen.getByTitle('后退') as HTMLButtonElement;
+  }
+
+  function forwardButton(): HTMLButtonElement {
+    return screen.getByTitle('前进') as HTMLButtonElement;
+  }
+
+  function addressValue(): string {
+    return (screen.getByPlaceholderText('输入网址或搜索…') as HTMLInputElement).value;
+  }
+
+  it('新标签的后退 / 前进按钮不可点，不会沿用上一个标签的历史', async () => {
+    const entry = await mountLiveBrowser();
+
+    // 标签 1：导航 a → b，拥有自己的历史（[about:blank, a, b]）。
+    navigateViaAddress('https://example.test/a');
+    navigateViaAddress('https://example.test/b');
+    expect(backButton().disabled).toBe(false);
+    expect(forwardButton().disabled).toBe(true);
+
+    // 新建标签：只有当前页（about:blank），没有可回退 / 前进的记录。
+    fireEvent.click(screen.getByTitle('新建标签页'));
+    expect(backButton().disabled).toBe(true);
+    expect(forwardButton().disabled).toBe(true);
+
+    // 新标签导航到 c：后退只能回到新标签自己的空白页，不会串到标签 1 的 b。
+    navigateViaAddress('https://example.test/c');
+    expect(backButton().disabled).toBe(false);
+
+    const before = sentMessages(entry).length;
+    fireEvent.click(backButton());
+    const after = sentMessages(entry).slice(before);
+
+    // 下发的是按标签历史定位的 navigate，而不是远端共享历史的 goBack。
+    expect(after).not.toContainEqual({ ch: 'control', action: 'goBack' });
+    expect(after).toContainEqual({
+      ch: 'control',
+      action: 'navigate',
+      url: 'about:blank',
+    });
+    expect(addressValue()).toBe('');
+    expect(screen.getByTestId('browser-start-page')).toBeTruthy();
+
+    // 切回标签 1：它仍停在自己的 b，且后退记录没有被新标签污染。
+    const tabs = screen.getAllByRole('tab');
+    act(() => {
+      fireEvent.click(tabs[0] as HTMLElement);
+    });
+    expect(addressValue()).toBe('https://example.test/b');
+    expect(backButton().disabled).toBe(false);
+
+    fireEvent.click(backButton());
+    expect(addressValue()).toBe('https://example.test/a');
+  });
+
+  it('标签内后退再前进按标签自身历史往返，不依赖远端历史栈', async () => {
+    const entry = await mountLiveBrowser();
+
+    navigateViaAddress('https://example.test/a');
+    navigateViaAddress('https://example.test/b');
+    navigateViaAddress('https://example.test/c');
+
+    const before = sentMessages(entry).length;
+    fireEvent.click(backButton());
+    expect(addressValue()).toBe('https://example.test/b');
+    expect(forwardButton().disabled).toBe(false);
+
+    fireEvent.click(backButton());
+    expect(addressValue()).toBe('https://example.test/a');
+    expect(backButton().disabled).toBe(false);
+
+    // 再后退回到标签初始的空白页，此时后退按钮才不可点。
+    fireEvent.click(backButton());
+    expect(addressValue()).toBe('');
+    expect(backButton().disabled).toBe(true);
+
+    fireEvent.click(forwardButton());
+    expect(addressValue()).toBe('https://example.test/a');
+    expect(forwardButton().disabled).toBe(false);
+
+    const after = sentMessages(entry).slice(before);
+    expect(after.some((message) => message['action'] === 'goBack')).toBe(false);
+    expect(after.some((message) => message['action'] === 'goForward')).toBe(false);
+    expect(after).toContainEqual({
+      ch: 'control',
+      action: 'navigate',
+      url: 'https://example.test/b',
+    });
+    expect(after).toContainEqual({
+      ch: 'control',
+      action: 'navigate',
+      url: 'https://example.test/a',
+    });
+  });
+
+  it('远端页面内导航回历史里已有的地址按新导航压入，不把指针拉回去', async () => {
+    const entry = await mountLiveBrowser();
+
+    navigateViaAddress('https://example.test/a');
+    navigateViaAddress('https://example.test/b');
+
+    // 页面内点链接回到历史里已有的 a：这是新导航（压入 a），不是后退。
+    act(() => {
+      entry.callbacks.onEnvelope({
+        ch: 'nav',
+        seq: 1,
+        ts: 2,
+        payload: { url: 'https://example.test/a', title: 'A', generation: 1 },
+      });
+    });
+
+    expect(addressValue()).toBe('https://example.test/a');
+    // 后退应回到刚离开的 b（若被当作后退移指针，就会退到 about:blank 或丢失 b）。
+    expect(backButton().disabled).toBe(false);
+    expect(forwardButton().disabled).toBe(true);
+    fireEvent.click(backButton());
+    expect(addressValue()).toBe('https://example.test/b');
+  });
+});
+
+/**
  * Tauri 原生窗口的采集链路。
  *
  * 原生 webview 无法注入脚本，画面与采集彻底分离：控制台 / 网络必须由网关侧

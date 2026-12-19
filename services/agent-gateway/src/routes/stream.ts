@@ -12,6 +12,7 @@ import type {
   ToolCallObservabilityAnnotation,
   UpstreamStreamSummary,
 } from '@openAwork/shared';
+import { readUserInputFileMeta } from '@openAwork/shared';
 import { z } from 'zod';
 import type { JwtPayload } from '../infra/auth.js';
 import {
@@ -2472,15 +2473,32 @@ export async function handleStreamRequest(input: {
           // 本连接），所以必须先把这条事件登记进 `selfEmittedRunEvents` —— 那是该订阅用来
           // 跳过「本连接已经写过的事件」的既有机制。漏登记等于绕过它，发起端照样会收到
           // 重复气泡（这正是本次改动首版实测到的失败）。
+          const userInputFile = (() => {
+            for (const part of persistedUserMessage.message.content) {
+              if (part.type !== 'text' || part.synthetic === true) continue;
+              const meta = readUserInputFileMeta(part.metadata);
+              if (meta) return meta;
+            }
+            return undefined;
+          })();
           const userMessageEvent: RunEvent = {
             type: 'user_message',
             messageId: persistedUserMessage.message.id,
             text: userVisibleMessage,
+            ...(userInputFile ? { userInputFile } : {}),
           };
           selfEmittedRunEvents.add(userMessageEvent);
           queueSessionRunEvent(input.sessionId, userMessageEvent, {
             clientRequestId: requestData.clientRequestId,
           });
+          // 长输入被自动落盘时，发起端的乐观气泡（`start-standard-chat-stream`）此刻还只有
+          // 原文：把同一条 user_message 事件也写给本连接，客户端按
+          // `applyStreamUserMessage` 的「认领」分支把气泡升级成文件索引卡（id 换成落库主键、
+          // 挂上 userInputFile）。不带 userInputFile 的普通消息不写 —— 避免触碰既有的
+          // 「发起端乐观气泡 + 广播事件」去重约定。
+          if (userInputFile) {
+            input.writeChunk(userMessageEvent);
+          }
         } else {
           // 落库成功却查不到（内容被过滤为空等极端情形）：宁可少一条广播，也不要
           // 用一个假 id 广播 —— 客户端会据此插出一条永远对不上快照的气泡。

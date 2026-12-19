@@ -1,0 +1,289 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="description" content="OpenAWork 团队会话统一主线交互原型" />
+    <title>OpenAWork · 团队会话统一主线</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <main class="prototype-shell">
+      <header class="page-head">
+        <div>
+          <p class="eyebrow">INTERACTION PROTOTYPE · 02</p>
+          <h1>把协作放回一条主线上</h1>
+          <p class="page-intro">
+            不先选“怎么看”。先看正在发生什么，再在同一条会话里查看负责人、交接依据和下一步。
+          </p>
+        </div>
+        <div class="principle-pill">
+          <span class="pill-dot"></span>一个任务 · 一个主会话 · 就地展开上下文
+        </div>
+      </header>
+
+      <section class="scenario-strip" aria-label="体验场景">
+        <div class="scenario-step is-active">
+          <span>01</span><strong>加入协作</strong><small>先获得当前状态</small>
+        </div>
+        <div class="scenario-line"></div>
+        <div class="scenario-step">
+          <span>02</span><strong>定位卡点</strong><small>找到负责人和依据</small>
+        </div>
+        <div class="scenario-line"></div>
+        <div class="scenario-step">
+          <span>03</span><strong>完成交接</strong><small>发送给正确的人</small>
+        </div>
+      </section>
+
+      <section class="app-window" aria-label="团队会话应用">
+        <aside class="workspace-nav" aria-label="工作区导航">
+          <div class="brand-mark">O</div>
+          <div class="workspace-name"><strong>Acme Studio</strong><span>团队工作区</span></div>
+          <nav>
+            <button type="button" class="nav-link"><span>⌂</span>收件箱 <b>3</b></button>
+            <button type="button" class="nav-link is-active"><span>◌</span>团队会话</button>
+            <button type="button" class="nav-link"><span>▱</span>文件</button>
+          </nav>
+          <div class="nav-task">
+            <span class="nav-label">当前任务</span
+            ><button type="button" class="task-link is-active">重构团队会话页</button
+            ><button type="button" class="task-link">发布前检查</button>
+          </div>
+          <div class="nav-user">
+            <span class="avatar avatar-lin">林</span>
+            <div><strong>林夏</strong><small>产品策略</small></div>
+            <button type="button" class="icon-button" aria-label="设置">⚙</button>
+          </div>
+        </aside>
+
+        <section class="conversation-column">
+          <header class="conversation-head">
+            <div class="conversation-title">
+              <p class="breadcrumb">团队会话 <span>›</span> 协作中</p>
+              <div class="title-line">
+                <h2>重构团队会话页</h2>
+                <span class="status"><i></i>协作中</span>
+              </div>
+            </div>
+            <div class="head-actions">
+              <div class="member-stack" aria-label="4 位成员">
+                <span class="avatar avatar-lin">林</span><span class="avatar avatar-zhou">周</span
+                ><span class="avatar avatar-su">苏</span><span class="avatar avatar-chen">陈</span>
+              </div>
+              <button type="button" class="quiet-button" data-action="toggle-summary">
+                任务摘要
+              </button>
+            </div>
+          </header>
+          <div class="conversation-scroll" id="conversation-scroll">
+            <div class="conversation-content">
+              <div class="current-state-card">
+                <div class="state-copy">
+                  <span class="state-label">你刚加入这场协作</span>
+                  <h3>现在要确认团队会话的展示方向</h3>
+                  <p>
+                    <strong>苏澄</strong> 正在整理 3 个视觉方向，完成后交给
+                    <strong>陈默</strong> 进入实现。
+                  </p>
+                </div>
+                <div class="state-progress">
+                  <div class="progress-head"><span>阶段进度</span><strong>2 / 4</strong></div>
+                  <div class="progress-track"><i></i><i></i><i class="is-current"></i><i></i></div>
+                  <small>设计提案 · 进行中</small>
+                </div>
+              </div>
+              <div class="message-group-label">今天 10:00 — 现在</div>
+              <article class="message">
+                <span class="avatar avatar-lin">林</span>
+                <div>
+                  <div class="message-meta">
+                    <strong>林夏</strong><span>产品策略</span><time>10:02</time>
+                  </div>
+                  <p>
+                    这次只解决一个问题：让任何人加入后，第一眼知道<strong>谁在推进、卡在哪里、下一步交给谁</strong>。
+                  </p>
+                  <div class="message-tags"><span>目标已对齐</span></div>
+                </div>
+              </article>
+              <article class="message">
+                <span class="avatar avatar-zhou">周</span>
+                <div>
+                  <div class="message-meta">
+                    <strong>周屿</strong><span>体验架构</span><time>10:18</time>
+                  </div>
+                  <p>我梳理了现状。问题不是消息太少，而是角色、阶段和主线被拆成了几个平行入口。</p>
+                  <div class="evidence-card">
+                    <div class="evidence-head">
+                      <span class="evidence-icon">⌁</span>
+                      <div><strong>诊断结论.md</strong><small>周屿 · 已归档</small></div>
+                      <span class="done-mark">✓</span>
+                    </div>
+                    <div class="evidence-row">
+                      <span>发现</span>
+                      <p>用户需要先理解界面分类，才能找到当前卡点。</p>
+                    </div>
+                    <button type="button" class="inline-link" data-action="open-evidence">
+                      查看诊断依据 <span>→</span>
+                    </button>
+                  </div>
+                </div>
+              </article>
+              <div class="handoff-event">
+                <span>↗</span>
+                <p><strong>周屿 → 苏澄</strong><br />诊断结论与对比口径已交接</p>
+                <time>10:20</time>
+              </div>
+              <article class="message">
+                <span class="avatar avatar-su">苏</span>
+                <div>
+                  <div class="message-meta">
+                    <strong>苏澄</strong><span>视觉设计</span><time>10:36</time
+                    ><span class="working-label">● 进行中</span>
+                  </div>
+                  <p>我在收敛视觉层级。主会话保持最高对比度，角色和阶段只在需要时展开。</p>
+                  <div class="work-card">
+                    <div class="work-card-top">
+                      <div>
+                        <span class="card-kicker">当前工作</span
+                        ><strong>整理三种视图的视觉层级</strong>
+                      </div>
+                      <button
+                        type="button"
+                        class="inline-link"
+                        data-action="open-role"
+                        data-role="su"
+                      >
+                        查看苏澄上下文 →
+                      </button>
+                    </div>
+                    <div class="work-card-bottom">
+                      <span class="avatar avatar-su small">苏</span
+                      ><span>下一步：确认视觉规范后交给陈默</span
+                      ><span class="card-status">进行中</span>
+                    </div>
+                  </div>
+                </div>
+              </article>
+              <article class="message">
+                <span class="avatar avatar-chen">陈</span>
+                <div>
+                  <div class="message-meta">
+                    <strong>陈默</strong><span>前端工程</span><time>10:46</time
+                    ><span class="waiting-label">等待中</span>
+                  </div>
+                  <p>我已经确认复用边界，等视觉规范确认后开始实现。</p>
+                </div>
+              </article>
+              <div class="handoff-event is-pending">
+                <span>↗</span>
+                <p><strong>苏澄 → 陈默</strong><br />视觉规范确认后交接 <em>· 尚未完成</em></p>
+                <button type="button" class="inline-link" data-action="open-role" data-role="su">
+                  查看交接条件
+                </button>
+              </div>
+              <div class="message-divider"><span>现在可以推进</span></div>
+            </div>
+          </div>
+          <form class="composer" data-composer>
+            <div class="composer-context">
+              <span class="context-symbol">◎</span><span>发送到 <strong>团队会话</strong></span
+              ><button type="button" data-action="choose-target" class="change-target">更改</button>
+            </div>
+            <textarea
+              rows="1"
+              data-input
+              placeholder="告诉团队下一步…"
+              aria-label="告诉团队下一步"
+            ></textarea>
+            <div class="composer-footer">
+              <span>Enter 发送 · Shift + Enter 换行</span
+              ><button type="submit" class="send-button">发送 <span>↗</span></button>
+            </div>
+          </form>
+        </section>
+
+        <aside class="summary-panel" id="summary-panel" aria-label="任务摘要">
+          <div class="summary-head">
+            <div>
+              <span class="panel-kicker">任务摘要</span>
+              <h3>现在需要知道的</h3>
+            </div>
+            <button
+              type="button"
+              class="icon-button close-summary"
+              data-action="toggle-summary"
+              aria-label="关闭任务摘要"
+            >
+              ×
+            </button>
+          </div>
+          <div class="summary-section summary-next">
+            <span class="summary-label">下一步</span>
+            <div class="next-person">
+              <span class="avatar avatar-su">苏</span>
+              <div><strong>苏澄</strong><small>收敛视觉层级</small></div>
+              <span class="pulse">进行中</span>
+            </div>
+            <p>视觉规范确认后，交接给陈默开始实现。</p>
+            <button type="button" class="primary-button" data-action="open-role" data-role="su">
+              查看当前工作
+            </button>
+          </div>
+          <div class="summary-section">
+            <span class="summary-label">当前卡点</span>
+            <div class="blocker">
+              <span class="blocker-mark">!</span>
+              <div>
+                <strong>视觉规范还未确认</strong>
+                <p>陈默正在等待苏澄的交接。</p>
+              </div>
+            </div>
+            <button type="button" class="text-button" data-action="open-evidence">
+              查看相关依据 →
+            </button>
+          </div>
+          <div class="summary-section">
+            <span class="summary-label">参与者</span>
+            <div class="participant-list">
+              <button type="button" class="participant" data-action="open-role" data-role="lin">
+                <span class="avatar avatar-lin">林</span
+                ><span><strong>林夏</strong><small>主持人 · 在线</small></span></button
+              ><button type="button" class="participant" data-action="open-role" data-role="zhou">
+                <span class="avatar avatar-zhou">周</span
+                ><span><strong>周屿</strong><small>诊断完成 · 已交接</small></span></button
+              ><button
+                type="button"
+                class="participant is-highlighted"
+                data-action="open-role"
+                data-role="su"
+              >
+                <span class="avatar avatar-su">苏</span
+                ><span><strong>苏澄</strong><small>视觉设计 · 进行中</small></span
+                ><span class="participant-arrow">→</span></button
+              ><button type="button" class="participant" data-action="open-role" data-role="chen">
+                <span class="avatar avatar-chen">陈</span
+                ><span><strong>陈默</strong><small>前端工程 · 等待中</small></span>
+              </button>
+            </div>
+          </div>
+          <div class="summary-section summary-output">
+            <span class="summary-label">关键产出</span
+            ><button type="button" class="output-row" data-action="open-evidence">
+              <span class="output-icon">⌁</span
+              ><span><strong>诊断结论.md</strong><small>已归档 · 周屿</small></span
+              ><span>↗</span></button
+            ><button type="button" class="output-row" data-action="open-role" data-role="su">
+              <span class="output-icon">◇</span
+              ><span><strong>视觉规范.fig</strong><small>编辑中 · 苏澄</small></span
+              ><span>↗</span>
+            </button>
+          </div>
+        </aside>
+      </section>
+    </main>
+    <div class="drawer-layer" id="drawer-layer" hidden></div>
+    <div class="toast" id="toast" role="status" aria-live="polite"></div>
+    <script src="./app.js" defer></script>
+  </body>
+</html>

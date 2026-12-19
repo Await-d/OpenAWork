@@ -74,8 +74,10 @@ import { requireOwnedSshSession } from '../ssh/ssh-session-ownership.js';
 import { normalizeSshRemoteWorkingDirectory } from '../session/session-workspace-metadata.js';
 import {
   assertFileWriteBaseline,
+  FILE_WRITE_CONFLICT_CODE,
   FileWriteConflictError,
   recordFileBaseline,
+  refreshFileBaseline,
 } from '../session/session-file-conflict-guard.js';
 import { isPathInUserAllowlist } from '../workspace/user-workspace-allowlist.js';
 import { createWorkspaceRequestThrottle } from '../workspace/workspace-request-throttle.js';
@@ -1648,7 +1650,10 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
           if (code === 'EEXIST') {
             writeStep.fail('file already exists');
             step.fail('file already exists');
-            return reply.status(409).send({ error: WORKSPACE_ERROR_MESSAGES.fileAlreadyExists });
+            return reply.status(409).send({
+              code: FILE_WRITE_CONFLICT_CODE,
+              error: WORKSPACE_ERROR_MESSAGES.fileAlreadyExists,
+            });
           }
 
           if (code === 'EISDIR') {
@@ -2087,7 +2092,13 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
     { preHandler: requireAuth },
     async (request: FastifyRequest, reply: FastifyReply) => {
       const { step, child } = startRequestWorkflow(request, 'workspace.review.revert');
-      const schema = z.object({ path: z.string(), filePath: z.string() });
+      const schema = z.object({
+        path: z.string(),
+        filePath: z.string(),
+        sessionId: z.string().min(1).optional(),
+        /** 确认覆盖自上次读取后被改动的文件；不传则冲突时 409。 */
+        force: z.boolean().optional(),
+      });
       const parsed = parseBody(schema, request.body);
 
       const pathStep = child('path-safety');
@@ -2127,8 +2138,28 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
       if (!checkUserWorkspaceAccess(request, reply, safePath)) return;
 
       const revertStep = child('revert');
-      await revertWorkspaceReviewPath(safePath, relativeFilePath);
-      invalidateWorkspaceFileIndex(join(safePath, relativeFilePath));
+      const absoluteFilePath = join(safePath, relativeFilePath);
+      try {
+        await assertFileWriteBaseline({
+          sessionId: parsed.sessionId,
+          filePath: absoluteFilePath,
+          force: parsed.force,
+        });
+        await revertWorkspaceReviewPath(safePath, relativeFilePath);
+      } catch (error) {
+        if (error instanceof FileWriteConflictError) {
+          revertStep.fail('file changed since read');
+          step.fail('file changed since read');
+          return reply.status(409).send({
+            ok: false,
+            code: error.code,
+            error: error.message,
+          });
+        }
+        throw error;
+      }
+      await refreshFileBaseline(parsed.sessionId, absoluteFilePath);
+      invalidateWorkspaceFileIndex(absoluteFilePath);
       revertStep.succeed(undefined, { filePath: relativeFilePath });
       step.succeed(undefined, { filePath: relativeFilePath });
       return reply.send({ ok: true });

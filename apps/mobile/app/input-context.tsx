@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect } from 'react';
+import { useState, useCallback, useEffect, useMemo } from 'react';
 import {
   View,
   Text,
@@ -6,12 +6,24 @@ import {
   StyleSheet,
   FlatList,
   ActivityIndicator,
-  Alert,
 } from 'react-native';
-import { useLocalSearchParams } from 'expo-router';
+import { router, useLocalSearchParams } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
-import { createSessionsClient } from '@openAwork/web-client';
+import {
+  createArtifactsClient,
+  createSessionsClient,
+  createWorkspaceClient,
+} from '@openAwork/web-client';
 import type { SessionTodo } from '@openAwork/web-client';
+import { extractSessionArtifacts } from '../src/artifacts/session-artifacts';
+import {
+  buildInputContextItems,
+  countInputContextItems,
+  type InputContextItem,
+  type InputContextItemType,
+} from '../src/chat/input-context-model';
+import { listSessions } from '../src/db/session-store';
+import { setPendingInputInsert } from '../src/chat/pending-input-insert';
 import { colors } from '../src/theme/colors';
 import { radii } from '../src/theme/radii';
 import { textPresets } from '../src/theme/typography';
@@ -19,28 +31,27 @@ import { Screen } from '../src/components/Screen';
 import { ScreenHeader } from '../src/components/ui';
 import { useAuthStore } from '../src/store/auth';
 
-interface ContextItem {
+interface SessionChoice {
   id: string;
-  label: string;
-  description: string;
-  type: 'todo' | 'message' | 'file' | 'reference';
+  title: string | null;
+  updatedAt: number;
 }
 
-const TYPE_ICONS: Record<ContextItem['type'], keyof typeof Ionicons.glyphMap> = {
+const TYPE_ICONS: Record<InputContextItemType, keyof typeof Ionicons.glyphMap> = {
   todo: 'checkbox-outline',
   message: 'chatbubble-outline',
   file: 'document-text-outline',
   reference: 'link-outline',
 };
 
-const TYPE_COLORS: Record<ContextItem['type'], string> = {
+const TYPE_COLORS: Record<InputContextItemType, string> = {
   todo: colors.accent,
   message: colors.aux,
   file: colors.contrast,
   reference: colors.success,
 };
 
-const TYPE_LABELS: Record<ContextItem['type'], string> = {
+const TYPE_LABELS: Record<InputContextItemType, string> = {
   todo: '待办',
   message: '消息',
   file: '文件',
@@ -49,11 +60,44 @@ const TYPE_LABELS: Record<ContextItem['type'], string> = {
 
 /** S30: 输入聚焦与上下文 */
 export default function InputContextScreen() {
-  const { sessionId } = useLocalSearchParams<{ sessionId?: string }>();
+  const { sessionId, from } = useLocalSearchParams<{ sessionId?: string; from?: string }>();
   const { accessToken, gatewayUrl } = useAuthStore();
-  const [contextItems, setContextItems] = useState<ContextItem[]>([]);
+  const [contextItems, setContextItems] = useState<InputContextItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [sessionChoices, setSessionChoices] = useState<SessionChoice[]>([]);
+  const [sessionsLoading, setSessionsLoading] = useState(false);
+
+  const loadSessions = useCallback(async () => {
+    setSessionsLoading(true);
+    try {
+      const local = await listSessions();
+      let choices: SessionChoice[] = local.map((session) => ({
+        id: session.id,
+        title: session.title,
+        updatedAt: session.updated_at,
+      }));
+      if (choices.length === 0 && accessToken && gatewayUrl) {
+        const remote = await createSessionsClient(gatewayUrl).list(accessToken);
+        choices = remote.map((session) => ({
+          id: session.id,
+          title: session.title ?? null,
+          updatedAt: session.updatedAt ?? 0,
+        }));
+      }
+      setSessionChoices(choices);
+    } catch {
+      setSessionChoices([]);
+    } finally {
+      setSessionsLoading(false);
+    }
+  }, [accessToken, gatewayUrl]);
+
+  useEffect(() => {
+    if (!sessionId) {
+      void loadSessions();
+    }
+  }, [loadSessions, sessionId]);
 
   const loadContext = useCallback(async () => {
     if (!accessToken || !gatewayUrl) {
@@ -68,37 +112,70 @@ export default function InputContextScreen() {
     }
     setError(null);
     try {
-      const client = createSessionsClient(gatewayUrl);
-      const [todos, session] = await Promise.all([
-        client.getTodos(accessToken, sessionId).catch(() => [] as SessionTodo[]),
-        client.get(accessToken, sessionId).catch(() => null),
+      const sessionsClient = createSessionsClient(gatewayUrl);
+      const [todosResult, sessionResult, artifactsResult] = await Promise.allSettled([
+        sessionsClient.getTodos(accessToken, sessionId),
+        sessionsClient.get(accessToken, sessionId),
+        createArtifactsClient(gatewayUrl).listForSession(accessToken, sessionId),
       ]);
-      const items: ContextItem[] = [];
-      // 从 TODO 列表构建上下文项
-      for (const todo of todos.slice(0, 10)) {
-        items.push({
-          id: `todo-${todo.content.slice(0, 20)}`,
-          label: todo.content.slice(0, 60),
-          description: `优先级：${todo.priority} · 状态：${todo.status}`,
-          type: 'todo',
-        });
+      if (
+        todosResult.status === 'rejected' &&
+        sessionResult.status === 'rejected' &&
+        artifactsResult.status === 'rejected'
+      ) {
+        throw todosResult.reason;
       }
-      // 从会话消息构建引用
-      if (session?.messages && session.messages.length > 0) {
-        const recentMessages = session.messages.slice(-3);
-        for (const msg of recentMessages) {
-          const textContent = msg.content?.find((c) => c.type === 'text');
-          if (textContent && 'text' in textContent) {
-            items.push({
-              id: `msg-${msg.id ?? Math.random()}`,
-              label: `${msg.role === 'user' ? '用户' : '助手'}消息`,
-              description: textContent.text.slice(0, 80),
-              type: 'message',
-            });
+      const todos: SessionTodo[] = todosResult.status === 'fulfilled' ? todosResult.value : [];
+      const session = sessionResult.status === 'fulfilled' ? sessionResult.value : null;
+      const artifacts =
+        artifactsResult.status === 'fulfilled'
+          ? extractSessionArtifacts(artifactsResult.value)
+          : [];
+
+      let workspaceFiles: string[] = [];
+      let workspaceRoot: string | null = null;
+      try {
+        const workspaceClient = createWorkspaceClient(gatewayUrl);
+        const roots = await workspaceClient.listRoots(accessToken);
+        for (const root of roots.slice(0, 2)) {
+          const result = await workspaceClient.searchFileIndexResult(accessToken, root, {
+            query: '',
+            limit: 10,
+            sessionId,
+          });
+          if (result.ok && result.files.length > 0) {
+            workspaceFiles = result.files;
+            workspaceRoot = root;
+            break;
           }
         }
+      } catch {
+        workspaceFiles = [];
       }
-      setContextItems(items);
+
+      setContextItems(
+        buildInputContextItems({
+          todos: todos.map((todo) => ({
+            content: todo.content,
+            priority: todo.priority,
+            status: todo.status,
+          })),
+          messages: (session?.messages ?? []).map((message) => ({
+            id: message.id,
+            role: message.role,
+            content: message.content,
+          })),
+          artifacts: artifacts.map((artifact) => ({
+            id: artifact.id,
+            name: artifact.name,
+            type: artifact.type,
+            ...(artifact.mimeType ? { mimeType: artifact.mimeType } : {}),
+            sizeBytes: artifact.sizeBytes,
+          })),
+          workspaceFiles,
+          workspaceRoot,
+        }),
+      );
     } catch (e) {
       setError(e instanceof Error ? e.message : '加载上下文失败');
     } finally {
@@ -107,15 +184,109 @@ export default function InputContextScreen() {
   }, [accessToken, gatewayUrl, sessionId]);
 
   useEffect(() => {
-    void loadContext();
-  }, [loadContext]);
+    if (sessionId) {
+      setLoading(true);
+      void loadContext();
+    }
+  }, [loadContext, sessionId]);
+
+  const counts = useMemo(() => countInputContextItems(contextItems), [contextItems]);
 
   function handleRemove(id: string) {
     setContextItems((prev) => prev.filter((item) => item.id !== id));
   }
 
-  function handleAdd() {
-    Alert.alert('提示', '请从聊天页面选择文件或代码片段添加为上下文');
+  function handleQuote(item: InputContextItem) {
+    if (!sessionId) return;
+    setPendingInputInsert(sessionId, item.quote);
+    if (from === 'chat') {
+      router.back();
+    } else {
+      router.replace({ pathname: '/chat/[sessionId]', params: { sessionId } });
+    }
+  }
+
+  function openSessionChat() {
+    if (!sessionId) return;
+    if (from === 'chat') {
+      router.back();
+    } else {
+      router.replace({ pathname: '/chat/[sessionId]', params: { sessionId } });
+    }
+  }
+
+  if (!sessionId) {
+    return (
+      <Screen>
+        <ScreenHeader
+          title="上下文管理"
+          right={
+            <TouchableOpacity
+              style={styles.headerAction}
+              onPress={() => void loadSessions()}
+              accessibilityLabel="刷新会话列表"
+            >
+              <Ionicons name="refresh-outline" size={18} color={colors.textMuted} />
+            </TouchableOpacity>
+          }
+        />
+        <Text style={styles.title}>选择会话</Text>
+        <Text style={styles.subtitle}>
+          上下文来自会话的待办、最近消息、会话文件与工作区文件引用，请选择要查看的会话。
+        </Text>
+
+        {sessionsLoading ? (
+          <View style={styles.loadingBox}>
+            <ActivityIndicator color={colors.accent} />
+            <Text style={styles.loadingText}>加载中…</Text>
+          </View>
+        ) : (
+          <FlatList
+            data={sessionChoices}
+            keyExtractor={(item) => item.id}
+            contentContainerStyle={styles.listContent}
+            ListEmptyComponent={
+              <View style={styles.emptyBox}>
+                <Ionicons name="layers-outline" size={40} color={colors.textSubtle} />
+                <Text style={styles.emptyTitle}>暂无会话</Text>
+                <Text style={styles.emptyDesc}>先创建或同步一个会话，再查看它的上下文。</Text>
+                <TouchableOpacity
+                  style={styles.primaryBtn}
+                  onPress={() => router.push('/sessions')}
+                >
+                  <Text style={styles.primaryBtnText}>打开会话列表</Text>
+                </TouchableOpacity>
+              </View>
+            }
+            renderItem={({ item }) => (
+              <TouchableOpacity
+                style={styles.sessionCard}
+                activeOpacity={0.7}
+                onPress={() =>
+                  router.replace({
+                    pathname: '/input-context',
+                    params: { sessionId: item.id },
+                  })
+                }
+              >
+                <View style={styles.contextIconWrap}>
+                  <Ionicons name="chatbubble-ellipses-outline" size={16} color={colors.accent} />
+                </View>
+                <View style={styles.contextInfo}>
+                  <Text style={styles.contextLabel} numberOfLines={1}>
+                    {item.title?.trim() || '未命名会话'}
+                  </Text>
+                  <Text style={styles.contextDesc} numberOfLines={1}>
+                    更新于 {new Date(item.updatedAt).toLocaleString()}
+                  </Text>
+                </View>
+                <Ionicons name="chevron-forward" size={16} color={colors.textSubtle} />
+              </TouchableOpacity>
+            )}
+          />
+        )}
+      </Screen>
+    );
   }
 
   return (
@@ -129,6 +300,7 @@ export default function InputContextScreen() {
               setLoading(true);
               void loadContext();
             }}
+            accessibilityLabel="刷新上下文"
           >
             <Ionicons name="refresh-outline" size={18} color={colors.textMuted} />
           </TouchableOpacity>
@@ -136,25 +308,27 @@ export default function InputContextScreen() {
       />
 
       <Text style={styles.title}>当前上下文</Text>
-      <Text style={styles.subtitle}>管理发送给 AI 的上下文信息，控制对话范围。</Text>
+      <Text style={styles.subtitle}>
+        查看待办、最近消息、会话文件与工作区引用，并引用到输入框。
+      </Text>
 
       {/* Context stats */}
       <View style={styles.statsRow}>
         <View style={styles.statCard}>
-          <Text style={styles.statValue}>{contextItems.length}</Text>
-          <Text style={styles.statLabel}>上下文项</Text>
-        </View>
-        <View style={styles.statCard}>
-          <Text style={styles.statValue}>
-            {contextItems.filter((c) => c.type === 'todo').length}
-          </Text>
+          <Text style={styles.statValue}>{counts.todo}</Text>
           <Text style={styles.statLabel}>待办</Text>
         </View>
         <View style={styles.statCard}>
-          <Text style={styles.statValue}>
-            {contextItems.filter((c) => c.type === 'message').length}
-          </Text>
+          <Text style={styles.statValue}>{counts.message}</Text>
           <Text style={styles.statLabel}>消息</Text>
+        </View>
+        <View style={styles.statCard}>
+          <Text style={styles.statValue}>{counts.file}</Text>
+          <Text style={styles.statLabel}>文件</Text>
+        </View>
+        <View style={styles.statCard}>
+          <Text style={styles.statValue}>{counts.reference}</Text>
+          <Text style={styles.statLabel}>引用</Text>
         </View>
       </View>
 
@@ -183,7 +357,7 @@ export default function InputContextScreen() {
       {/* Context items */}
       {!loading ? (
         <>
-          <Text style={styles.sectionTitle}>上下文项</Text>
+          <Text style={styles.sectionTitle}>上下文项 · {counts.total}</Text>
           <FlatList
             data={contextItems}
             keyExtractor={(c) => c.id}
@@ -192,7 +366,9 @@ export default function InputContextScreen() {
               <View style={styles.emptyBox}>
                 <Ionicons name="layers-outline" size={40} color={colors.textSubtle} />
                 <Text style={styles.emptyTitle}>暂无上下文</Text>
-                <Text style={styles.emptyDesc}>会话中的待办和消息将自动出现在这里</Text>
+                <Text style={styles.emptyDesc}>
+                  会话中的待办、消息、文件与工作区文件将自动出现在这里
+                </Text>
               </View>
             }
             renderItem={({ item }) => (
@@ -219,9 +395,18 @@ export default function InputContextScreen() {
                   </Text>
                 </View>
                 <TouchableOpacity
-                  style={styles.removeBtn}
+                  style={styles.actionBtn}
+                  activeOpacity={0.6}
+                  onPress={() => handleQuote(item)}
+                  accessibilityLabel="引用到输入框"
+                >
+                  <Ionicons name="arrow-up-circle-outline" size={20} color={colors.accent} />
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={styles.actionBtn}
                   activeOpacity={0.6}
                   onPress={() => handleRemove(item.id)}
+                  accessibilityLabel="从当前列表隐藏"
                 >
                   <Ionicons name="close-circle-outline" size={18} color={colors.textSubtle} />
                 </TouchableOpacity>
@@ -229,18 +414,15 @@ export default function InputContextScreen() {
             )}
           />
 
-          {/* Add context */}
-          <TouchableOpacity style={styles.addBtn} activeOpacity={0.7} onPress={handleAdd}>
-            <Ionicons name="add-circle-outline" size={18} color={colors.accent} />
-            <Text style={styles.addText}>添加上下文</Text>
+          <TouchableOpacity style={styles.addBtn} activeOpacity={0.7} onPress={openSessionChat}>
+            <Ionicons name="chatbubble-ellipses-outline" size={18} color={colors.accent} />
+            <Text style={styles.addText}>{from === 'chat' ? '返回聊天' : '打开会话'}</Text>
           </TouchableOpacity>
         </>
       ) : null}
     </Screen>
   );
 }
-
-// useLocalSearchParams 已在文件顶部导入
 
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: colors.bgBase },
@@ -266,15 +448,24 @@ const styles = StyleSheet.create({
   emptyBox: { alignItems: 'center', gap: 8, paddingTop: 40 },
   emptyTitle: { ...textPresets.subheading, color: colors.textStrong },
   emptyDesc: { ...textPresets.body, color: colors.textMuted, textAlign: 'center' },
+  primaryBtn: {
+    marginTop: 8,
+    backgroundColor: colors.accent,
+    borderRadius: radii.md,
+    paddingHorizontal: 16,
+    paddingVertical: 10,
+  },
+  primaryBtnText: { ...textPresets.label, color: colors.white, fontWeight: '700' },
 
-  statsRow: { flexDirection: 'row', gap: 10, paddingHorizontal: 16, marginBottom: 16 },
+  statsRow: { flexDirection: 'row', gap: 8, paddingHorizontal: 16, marginBottom: 16 },
   statCard: {
     flex: 1,
     backgroundColor: colors.surface1,
     borderRadius: radii.md,
     borderWidth: 1,
     borderColor: colors.lineDefault,
-    padding: 12,
+    paddingVertical: 10,
+    paddingHorizontal: 4,
     alignItems: 'center',
     gap: 2,
   },
@@ -288,10 +479,20 @@ const styles = StyleSheet.create({
     marginBottom: 10,
   },
   listContent: { paddingHorizontal: 16, gap: 8, paddingBottom: 16 },
-  contextCard: {
+  sessionCard: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 10,
+    backgroundColor: colors.surface1,
+    borderRadius: radii.md,
+    borderWidth: 1,
+    borderColor: colors.lineDefault,
+    padding: 12,
+  },
+  contextCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
     backgroundColor: colors.surface1,
     borderRadius: radii.md,
     borderWidth: 1,
@@ -315,7 +516,7 @@ const styles = StyleSheet.create({
     paddingVertical: 2,
   },
   typeText: { ...textPresets.caption, fontWeight: '600' },
-  removeBtn: { padding: 4 },
+  actionBtn: { padding: 4 },
 
   addBtn: {
     flexDirection: 'row',

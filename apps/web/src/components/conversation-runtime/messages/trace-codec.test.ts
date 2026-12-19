@@ -508,6 +508,64 @@ describe('reconcilePartsById', () => {
     expect(merged[0]).not.toHaveProperty('pendingPermissionRequestId');
   });
 
+  it('批准后已结算的本地终态不被迟到的旧待审批快照打回 paused', () => {
+    // 竞态：批准后前端会再拉一次快照；这份快照可能拍在网关把续跑结果落库之前
+    // （仍是 paused + pendingPermissionRequestId 的旧行），却晚于续跑结果的
+    // tool_result 事件到达本地。旧实现只护 running 阶段（见上一条用例），
+    // completed 会被快照打回 paused → pendingPermissionRequestId 复活 →
+    // requiresVisibleToolPart 恒真 → 这一轮从合并段里被踢出来（有几率不合并）。
+    const merged = reconcilePartsById(
+      [
+        tool('tool-approval', {
+          output: '执行完成',
+          status: 'completed',
+          resumedAfterApproval: true,
+        }),
+      ],
+      [
+        tool('tool-approval', {
+          output: '等待权限',
+          pendingPermissionRequestId: 'permission-1',
+          status: 'paused',
+        }),
+      ],
+    );
+
+    expect(merged[0]).toMatchObject({
+      output: '执行完成',
+      status: 'completed',
+      resumedAfterApproval: true,
+    });
+    expect(merged[0]).not.toHaveProperty('pendingPermissionRequestId');
+  });
+
+  it('批准后续跑失败（failed）的本地终态同样不被旧待审批快照覆盖', () => {
+    const merged = reconcilePartsById(
+      [
+        tool('tool-approval', {
+          output: '执行失败',
+          isError: true,
+          status: 'failed',
+          resumedAfterApproval: true,
+        }),
+      ],
+      [
+        tool('tool-approval', {
+          output: '等待权限',
+          pendingPermissionRequestId: 'permission-1',
+          status: 'paused',
+        }),
+      ],
+    );
+
+    expect(merged[0]).toMatchObject({
+      output: '执行失败',
+      status: 'failed',
+      resumedAfterApproval: true,
+    });
+    expect(merged[0]).not.toHaveProperty('pendingPermissionRequestId');
+  });
+
   it('较新的终态快照仍会结算批准中的本地工具', () => {
     const merged = reconcilePartsById(
       [tool('tool-approval', { resumedAfterApproval: true, status: 'running' })],

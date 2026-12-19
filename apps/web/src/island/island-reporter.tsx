@@ -2,11 +2,19 @@ import { useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router';
 import { useUIStateStore } from '../stores/ui/uiState.js';
 import { subscribeSessionRunState } from '../utils/session/session-list-events.js';
+import type { ThemeStyle } from '../stores/settings/theme-storage.js';
 import { hasIslandBridge, islandInvoke, islandListen } from './island-bridge.js';
 import type { IslandAgentState } from './island-types.js';
 
 interface NavigatePayload {
   sessionId?: unknown;
+}
+
+export interface IslandReporterProps {
+  /** 当前主题风格（18 套之一）。 */
+  themeStyle: ThemeStyle;
+  /** 已解析的明暗模式（主窗口已完成 system → light/dark 解析）。 */
+  mode: 'light' | 'dark';
 }
 
 /**
@@ -15,8 +23,11 @@ interface NavigatePayload {
  * 数据源刻意选 `subscribeSessionRunState` 这条已有总线:它只在
  * idle↔running↔paused 翻转时触发且自带 `queueMicrotask` 合批,避免按 token
  * 高频 IPC。会话上下文(标题 / id)从 UI store 的当前标签页取。
+ *
+ * 主题同样经这里上报：主窗口切换主题 / 明暗模式时调 `island_report_theme`，
+ * 由 Rust 缓存并转发给 island 窗口（与 Agent 状态同一条主窗口 → Rust → island 通路）。
  */
-export function IslandReporter() {
+export function IslandReporter({ themeStyle, mode }: IslandReporterProps) {
   const navigate = useNavigate();
   const activeSessionId = useUIStateStore((state) => {
     const tab = state.tabs.find((item) => item.id === state.activeTabId);
@@ -49,6 +60,13 @@ export function IslandReporter() {
     const known = activeSessionId ? lastStateBySession.current.get(activeSessionId) : undefined;
     report(known ?? 'idle', activeSessionId, activeTitle);
   }, [activeSessionId, activeTitle]);
+
+  useEffect(() => {
+    if (!hasIslandBridge()) {
+      return;
+    }
+    void islandInvoke('island_report_theme', { style: themeStyle, mode }).catch(() => undefined);
+  }, [themeStyle, mode]);
 
   useEffect(() => {
     if (!hasIslandBridge()) {

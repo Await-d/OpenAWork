@@ -419,6 +419,7 @@ describe('FusionSidebar 展开 Panel', () => {
       error: null,
       loading: false,
       refresh: () => undefined,
+      runtime: null,
       sessions: [],
       workspaceGroups: [],
       workspaces: [],

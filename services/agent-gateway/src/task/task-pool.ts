@@ -11,7 +11,6 @@
  */
 
 import { sqliteAll, sqliteGet } from '../infra/db.js';
-import { resolveDispatchSummaryStatus } from '../dispatch/dispatch-store.js';
 
 export const TASK_POOL_KINDS = ['handoff', 'dispatch', 'subagent'] as const;
 export type TaskPoolKind = (typeof TASK_POOL_KINDS)[number];
@@ -189,11 +188,16 @@ interface HandoffPoolRow {
   updated_at_ms: number;
 }
 
+interface SqlFilter {
+  params: Array<number | string>;
+  sql: string;
+}
+
 function cursorFilterFor(
   msExpression: string,
   kind: TaskPoolKind,
   cursor: TaskPoolCursor | undefined,
-): { params: Array<number | string>; sql: string } {
+): SqlFilter {
   if (!cursor) {
     return { params: [], sql: '' };
   }
@@ -209,25 +213,104 @@ function cursorFilterFor(
   };
 }
 
+/**
+ * 状态过滤必须下推到每个来源的 SQL：只在合并后过滤会把较旧的匹配记录饿死。
+ * 条件与 `mapHandoffStatus` 一一对应。
+ */
+function handoffStatusFilter(status: TaskPoolStatusBucket | undefined): SqlFilter {
+  if (!status) {
+    return { params: [], sql: '' };
+  }
+  switch (status) {
+    case 'blocked':
+      return {
+        params: [],
+        sql: " AND paused <> 0 AND state NOT IN ('completed', 'failed', 'cancelled')",
+      };
+    case 'running':
+      return { params: [], sql: " AND paused = 0 AND state IN ('claimed', 'running')" };
+    case 'completed':
+      return { params: [], sql: " AND state = 'completed'" };
+    case 'failed':
+      return { params: [], sql: " AND state = 'failed'" };
+    case 'cancelled':
+      return { params: [], sql: " AND state = 'cancelled'" };
+    case 'pending':
+      return {
+        params: [],
+        sql: " AND paused = 0 AND state NOT IN ('claimed', 'running', 'completed', 'failed', 'cancelled')",
+      };
+  }
+}
+
+function subagentStatusFilter(status: TaskPoolStatusBucket | undefined): SqlFilter {
+  if (!status) {
+    return { params: [], sql: '' };
+  }
+  switch (status) {
+    case 'blocked':
+      return { params: [], sql: ' AND 1 = 0' };
+    case 'running':
+      return { params: [], sql: " AND t.status = 'running'" };
+    case 'completed':
+      return { params: [], sql: " AND t.status = 'completed'" };
+    case 'failed':
+      return { params: [], sql: " AND t.status = 'error'" };
+    case 'cancelled':
+      return { params: [], sql: " AND t.status = 'cancelled'" };
+    case 'pending':
+      return {
+        params: [],
+        sql: " AND t.status NOT IN ('running', 'completed', 'error', 'cancelled')",
+      };
+  }
+}
+
+/**
+ * 派工单状态需要聚合每个 item 的最新 attempt，条件与 `mapDispatchStatus` /
+ * `resolveDispatchSummaryStatus` 对齐。
+ */
+function dispatchStatusFilter(status: TaskPoolStatusBucket | undefined): SqlFilter {
+  if (!status) {
+    return { params: [], sql: '' };
+  }
+  switch (status) {
+    case 'blocked':
+      return { params: [], sql: ' AND 1 = 0' };
+    case 'pending':
+      return { params: [], sql: " AND summary_status IN ('draft', 'queued')" };
+    case 'running':
+      return { params: [], sql: " AND summary_status IN ('running', 'partial')" };
+    case 'completed':
+      return { params: [], sql: " AND summary_status = 'succeeded'" };
+    case 'failed':
+      return { params: [], sql: " AND summary_status IN ('failed', 'interrupted')" };
+    case 'cancelled':
+      return { params: [], sql: " AND summary_status = 'cancelled'" };
+  }
+}
+
 function listHandoffItems(input: {
   userId: string;
   limit: number;
   cursor?: TaskPoolCursor;
+  status?: TaskPoolStatusBucket;
 }): TaskPoolItem[] {
   const cursor = cursorFilterFor(
     "CAST(strftime('%s', updated_at) AS INTEGER) * 1000",
     'handoff',
     input.cursor,
   );
+  const statusFilter = handoffStatusFilter(input.status);
   const rows = sqliteAll<HandoffPoolRow>(
     `SELECT id, from_session_id, from_role_layer, to_role_layer, to_session_id, payload_json,
             state, paused, failure_reason,
             CAST(strftime('%s', updated_at) AS INTEGER) * 1000 AS updated_at_ms
      FROM handoff_records
-     WHERE user_id = ?${cursor.sql}
-     ORDER BY updated_at DESC, id DESC
+     WHERE user_id = ?${cursor.sql}${statusFilter.sql}
+     ORDER BY updated_at_ms DESC, id DESC
      LIMIT ?`,
-    [input.userId, ...cursor.params, input.limit],
+    [input.userId, ...cursor.params, ...statusFilter.params, input.limit],
   );
   return rows.map((row) => {
     const payload = parseRecord(row.payload_json);
@@ -261,46 +344,62 @@ interface DispatchPoolRow {
   origin_session_id: string | null;
   confirmed_at: number | null;
   updated_at: number;
+  summary_status: string;
 }
 
 function listDispatchItems(input: {
   userId: string;
   limit: number;
   cursor?: TaskPoolCursor;
+  status?: TaskPoolStatusBucket;
 }): TaskPoolItem[] {
   const cursor = cursorFilterFor('updated_at', 'dispatch', input.cursor);
+  const statusFilter = dispatchStatusFilter(input.status);
   const rows = sqliteAll<DispatchPoolRow>(
-    `SELECT id, title, request, excerpt, origin_session_id, confirmed_at, updated_at
-     FROM dispatches
-     WHERE owner_user_id = ?${cursor.sql}
+    `WITH latest_attempts AS (
+       SELECT i.dispatch_id AS dispatch_id, a.status AS status
+       FROM dispatch_items i
+       JOIN dispatch_attempts a ON a.id = (
+         SELECT id FROM dispatch_attempts WHERE item_id = i.id ORDER BY number DESC LIMIT 1
+       )
+       JOIN dispatches owner_dispatch ON owner_dispatch.id = i.dispatch_id
+       WHERE owner_dispatch.owner_user_id = ?
+     ),
+     dispatch_rollups AS (
+       SELECT dispatch_id,
+              COUNT(*) AS total,
+              SUM(CASE WHEN status = 'succeeded' THEN 1 ELSE 0 END) AS succeeded,
+              MAX(CASE WHEN status = 'running' THEN 1 ELSE 0 END) AS has_running,
+              MAX(CASE WHEN status = 'queued' THEN 1 ELSE 0 END) AS has_queued,
+              MAX(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS has_failed,
+              MAX(CASE WHEN status = 'interrupted' THEN 1 ELSE 0 END) AS has_interrupted
+       FROM latest_attempts
+       GROUP BY dispatch_id
+     ),
+     dispatch_rows AS (
+       SELECT d.id, d.title, d.request, d.excerpt, d.origin_session_id, d.confirmed_at, d.updated_at,
+              CASE
+                WHEN d.confirmed_at IS NULL THEN 'draft'
+                WHEN COALESCE(r.has_running, 0) = 1 THEN 'running'
+                WHEN COALESCE(r.has_queued, 0) = 1 THEN 'queued'
+                WHEN COALESCE(r.total, 0) > 0 AND r.succeeded = r.total THEN 'succeeded'
+                WHEN COALESCE(r.succeeded, 0) > 0 THEN 'partial'
+                WHEN COALESCE(r.has_failed, 0) = 1 THEN 'failed'
+                WHEN COALESCE(r.has_interrupted, 0) = 1 THEN 'interrupted'
+                ELSE 'cancelled'
+              END AS summary_status
+       FROM dispatches d
+       LEFT JOIN dispatch_rollups r ON r.dispatch_id = d.id
+       WHERE d.owner_user_id = ?
+     )
+     SELECT id, title, request, excerpt, origin_session_id, confirmed_at, updated_at, summary_status
+     FROM dispatch_rows
+     WHERE 1 = 1${cursor.sql}${statusFilter.sql}
      ORDER BY updated_at DESC, id DESC
      LIMIT ?`,
-    [input.userId, ...cursor.params, input.limit],
+    [input.userId, input.userId, ...cursor.params, ...statusFilter.params, input.limit],
   );
-  if (rows.length === 0) {
-    return [];
-  }
-  const placeholders = rows.map(() => '?').join(', ');
-  const attemptRows = sqliteAll<{ dispatchId: string; status: string }>(
-    `SELECT i.dispatch_id AS dispatchId, a.status AS status
-     FROM dispatch_items i
-     JOIN dispatch_attempts a ON a.id = (
-       SELECT id FROM dispatch_attempts WHERE item_id = i.id ORDER BY number DESC LIMIT 1
-     )
-     WHERE i.dispatch_id IN (${placeholders})`,
-    rows.map((row) => row.id),
-  );
-  const statusesByDispatch = new Map<string, string[]>();
-  for (const attempt of attemptRows) {
-    const list = statusesByDispatch.get(attempt.dispatchId) ?? [];
-    list.push(attempt.status);
-    statusesByDispatch.set(attempt.dispatchId, list);
-  }
   return rows.map((row) => {
-    const summary = resolveDispatchSummaryStatus({
-      confirmedAt: row.confirmed_at,
-      statuses: statusesByDispatch.get(row.id) ?? [],
-    });
     const updatedAtMs = Number(row.updated_at) || 0;
     const preview = row.excerpt.trim() || row.request.trim();
     return {
@@ -310,9 +409,9 @@ function listDispatchItems(input: {
       ownedPaths: [],
       parentSessionId: null,
       ...(preview ? { resultPreview: truncate(preview) } : {}),
-      rawStatus: summary.status,
+      rawStatus: row.summary_status,
       sessionId: row.origin_session_id,
-      status: mapDispatchStatus(summary.status),
+      status: mapDispatchStatus(row.summary_status),
       title: row.title,
       updatedAt: new Date(updatedAtMs).toISOString(),
       updatedAtMs,
@@ -334,22 +433,24 @@ function listSubagentItems(input: {
   userId: string;
   limit: number;
   cursor?: TaskPoolCursor;
+  status?: TaskPoolStatusBucket;
 }): TaskPoolItem[] {
   const cursor = cursorFilterFor(
     "CAST(strftime('%s', t.updated_at) AS INTEGER) * 1000",
     'subagent',
     input.cursor,
   );
+  const statusFilter = subagentStatusFilter(input.status);
   const rows = sqliteAll<SubagentPoolRow>(
     `SELECT t.id, t.status, t.output, t.error, t.recovery_json,
             s.title AS session_title,
             CAST(strftime('%s', t.updated_at) AS INTEGER) * 1000 AS updated_at_ms
      FROM task_jobs t
      JOIN sessions s ON s.id = t.id
-     WHERE s.user_id = ?${cursor.sql}
-     ORDER BY t.updated_at DESC, t.id DESC
+     WHERE s.user_id = ?${cursor.sql}${statusFilter.sql}
+     ORDER BY updated_at_ms DESC, t.id DESC
      LIMIT ?`,
-    [input.userId, ...cursor.params, input.limit],
+    [input.userId, ...cursor.params, ...statusFilter.params, input.limit],
   );
   return rows.map((row) => {
     const recovery = parseRecord(row.recovery_json);
@@ -386,28 +487,43 @@ function listSubagentItems(input: {
 
 export function listTaskPool(input: ListTaskPoolInput): ListTaskPoolResult {
   const limit = Math.min(100, Math.max(1, Math.floor(input.limit)));
-  // 过滤（kind/status）发生在合并后：每个来源多取一些，避免过滤后页面过短。
-  const fetchLimit = (limit + 1) * 3;
+  // kind 在来源选择处生效，status 已下推到每个来源的 SQL。每个来源只取
+  // `limit + 1` 条匹配记录就足以决定合并后的全局前 `limit + 1` 条：
+  // 任一来源中排在第 limit + 1 名之后的记录不可能进入全局前 limit + 1。
+  const fetchLimit = limit + 1;
   const items: TaskPoolItem[] = [];
   if (input.kind === undefined || input.kind === 'handoff') {
     items.push(
-      ...listHandoffItems({ cursor: input.cursor, limit: fetchLimit, userId: input.userId }),
+      ...listHandoffItems({
+        cursor: input.cursor,
+        limit: fetchLimit,
+        status: input.status,
+        userId: input.userId,
+      }),
     );
   }
   if (input.kind === undefined || input.kind === 'dispatch') {
     items.push(
-      ...listDispatchItems({ cursor: input.cursor, limit: fetchLimit, userId: input.userId }),
+      ...listDispatchItems({
+        cursor: input.cursor,
+        limit: fetchLimit,
+        status: input.status,
+        userId: input.userId,
+      }),
     );
   }
   if (input.kind === undefined || input.kind === 'subagent') {
     items.push(
-      ...listSubagentItems({ cursor: input.cursor, limit: fetchLimit, userId: input.userId }),
+      ...listSubagentItems({
+        cursor: input.cursor,
+        limit: fetchLimit,
+        status: input.status,
+        userId: input.userId,
+      }),
     );
   }
 
-  const filtered = items
-    .filter((item) => input.status === undefined || item.status === input.status)
-    .sort(compareTaskPoolItems);
+  const filtered = items.sort(compareTaskPoolItems);
   const page = filtered.slice(0, limit);
   const hasMore = filtered.length > limit;
   const last = page.at(-1);

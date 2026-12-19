@@ -1,0 +1,518 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="description" content="OpenAWork 工作区布局组合版交互 Demo" />
+    <title>OpenAWork · 任务工作区</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <main class="demo-frame" aria-label="OpenAWork 工作区原型">
+      <aside class="project-rail" aria-label="工作区导航">
+        <button type="button" class="brand-button" aria-label="OpenAWork 工作区">O</button>
+        <button type="button" class="rail-button is-active" aria-label="工作区">▦</button>
+        <button type="button" class="rail-button" aria-label="收件箱">
+          ⌑<i class="rail-count">2</i>
+        </button>
+        <button type="button" class="rail-button" aria-label="搜索">⌕</button>
+        <div class="rail-spacer"></div>
+        <button type="button" class="user-mark" aria-label="林夏个人菜单">林</button>
+      </aside>
+
+      <aside class="task-sidebar" id="task-sidebar" aria-label="项目和任务">
+        <header class="sidebar-header">
+          <button type="button" class="project-switch" aria-label="切换项目">
+            <span class="project-mark">A</span>
+            <span class="project-copy"><strong>Acme Studio</strong><small>团队工作区</small></span>
+            <span class="switch-chevron">⌄</span>
+          </button>
+          <button type="button" class="icon-action" aria-label="创建任务" data-action="create-task">
+            ＋
+          </button>
+        </header>
+
+        <div class="sidebar-tools">
+          <button type="button" class="search-trigger" data-action="search">
+            <span>⌕</span>搜索任务、Agent<span class="shortcut">⌘ K</span>
+          </button>
+          <button type="button" class="needs-you is-attention" data-action="filter-needs">
+            <span class="needs-icon">?</span><strong>需要你</strong
+            ><span class="needs-count">2</span>
+          </button>
+        </div>
+
+        <div class="task-list-heading">
+          <span>活跃任务</span
+          ><button type="button" class="subtle-action" data-action="sort">最近更新⌄</button>
+        </div>
+        <nav class="task-list" aria-label="活跃任务">
+          <button type="button" class="task-row is-selected" data-task="team-view">
+            <span class="task-status task-status--working" aria-label="有 Agent 正在工作">◌</span>
+            <span class="task-row-copy"
+              ><strong>重构团队会话页</strong
+              ><small
+                ><i class="tiny-avatar tiny-su">苏</i><i class="tiny-avatar tiny-chen">陈</i>2 个
+                Agent · 刚刚更新</small
+              ></span
+            >
+          </button>
+          <button type="button" class="task-row" data-task="auth-race">
+            <span class="task-status task-status--needs" aria-label="需要你处理">?</span>
+            <span class="task-row-copy"
+              ><strong>修复登录竞态</strong
+              ><small><i class="tiny-avatar tiny-lin">林</i>1 个请求 · 6 分钟前</small></span
+            >
+          </button>
+          <button type="button" class="task-row" data-task="api-audit">
+            <span class="task-status task-status--done" aria-label="已完成">✓</span>
+            <span class="task-row-copy"
+              ><strong>API 权限审计</strong
+              ><small><i class="tiny-avatar tiny-zhou">周</i>已完成 · 1 小时前</small></span
+            >
+          </button>
+        </nav>
+
+        <div class="task-list-heading completed-heading">
+          <span>最近完成</span><span class="muted-count">4</span>
+        </div>
+        <button type="button" class="task-row completed-row" data-task="release-check">
+          <span class="task-status task-status--done">✓</span
+          ><span class="task-row-copy"><strong>发布前检查</strong><small>今天 09:12</small></span>
+        </button>
+        <div class="sidebar-footer">
+          <span class="user-avatar">林</span
+          ><span><strong>林夏</strong><small>产品策略</small></span
+          ><button type="button" class="icon-action" aria-label="个人设置">···</button>
+        </div>
+      </aside>
+
+      <section class="work-area" aria-label="当前任务工作区">
+        <header class="work-header">
+          <button
+            type="button"
+            class="mobile-menu"
+            data-action="mobile-tasks"
+            aria-label="打开任务列表"
+          >
+            ☰
+          </button>
+          <div class="work-title-group">
+            <div class="crumbs"><span>Acme Studio</span><span>›</span><span>工作区</span></div>
+            <div class="work-title-line">
+              <h1>重构团队会话页</h1>
+              <span class="branch-chip">⌁ feat/team-view</span>
+            </div>
+          </div>
+          <div class="header-controls">
+            <span class="workspace-status"><i></i>进行中</span>
+            <div class="participant-stack" aria-label="参与者">
+              <button
+                type="button"
+                class="person person-lin"
+                data-action="open-person"
+                data-person="lin"
+                aria-label="林夏，产品策略"
+              >
+                林</button
+              ><button
+                type="button"
+                class="person person-zhou"
+                data-action="open-person"
+                data-person="zhou"
+                aria-label="周屿，体验架构"
+              >
+                周</button
+              ><button
+                type="button"
+                class="person person-su"
+                data-action="open-person"
+                data-person="su"
+                aria-label="苏澄，视觉设计"
+              >
+                苏</button
+              ><button
+                type="button"
+                class="person person-chen"
+                data-action="open-person"
+                data-person="chen"
+                aria-label="陈默，前端工程"
+              >
+                陈
+              </button>
+            </div>
+            <button
+              type="button"
+              class="header-more"
+              aria-label="更多任务操作"
+              data-action="task-menu"
+            >
+              ···
+            </button>
+          </div>
+        </header>
+
+        <nav class="work-tabs" aria-label="任务工作区页面">
+          <button type="button" class="work-tab is-active" data-view="activity">
+            <span>☷</span>工作动态
+          </button>
+          <button type="button" class="work-tab" data-view="diff">
+            <span>⧉</span>代码改动 <i class="tab-count">3</i>
+          </button>
+          <button type="button" class="work-tab" data-view="files"><span>▤</span>文件</button>
+          <button type="button" class="work-tab" data-view="terminal"><span>›_</span>终端</button>
+          <button type="button" class="work-tab" data-view="preview"><span>▣</span>预览</button>
+          <button type="button" class="more-work-tab" data-action="more-tools">更多⌄</button>
+          <span class="work-tabs-spacer"></span>
+          <button type="button" class="review-button" data-action="review">
+            <span>◈</span>审查改动 <kbd>3</kbd>
+          </button>
+          <button
+            type="button"
+            class="panel-toggle"
+            data-action="toggle-details"
+            aria-expanded="false"
+            aria-label="打开任务详情面板"
+          >
+            ☷
+          </button>
+        </nav>
+
+        <div class="work-content">
+          <section class="activity-view" id="activity-view" aria-label="任务工作动态">
+            <div class="overview-strip">
+              <div class="overview-main">
+                <span class="overview-icon">◎</span>
+                <div>
+                  <span class="overline">当前任务</span>
+                  <h2>确认团队会话的展示方向</h2>
+                  <p>
+                    <button
+                      type="button"
+                      class="inline-person person-su-text"
+                      data-action="open-person"
+                      data-person="su"
+                    >
+                      苏澄
+                    </button>
+                    正在整理视觉层级，完成后交给
+                    <button
+                      type="button"
+                      class="inline-person person-chen-text"
+                      data-action="open-person"
+                      data-person="chen"
+                    >
+                      陈默
+                    </button>
+                    开始实现。
+                  </p>
+                </div>
+              </div>
+              <div class="overview-progress">
+                <div>
+                  <span>阶段</span><strong>设计提案 <small>2 / 4</small></strong>
+                </div>
+                <div class="progress-track"><i></i><i></i><i class="is-active"></i><i></i></div>
+              </div>
+            </div>
+
+            <div class="attention-banner">
+              <span class="attention-glyph">?</span>
+              <div>
+                <strong>陈默正在等待视觉规范确认</strong
+                ><small>苏澄完成交接后，前端实现即可继续。</small>
+              </div>
+              <button type="button" data-action="open-person" data-person="su">
+                看交接条件 <span>→</span>
+              </button>
+            </div>
+
+            <div class="timeline-heading">
+              <span>任务动态</span
+              ><button type="button" class="timeline-filter" data-action="activity-filter">
+                所有活动⌄
+              </button>
+            </div>
+            <div class="timeline">
+              <div class="timeline-time">今天 · 10:00 — 现在</div>
+              <article class="activity-item">
+                <span class="activity-avatar person-lin">林</span>
+                <div class="activity-body">
+                  <div class="activity-meta">
+                    <strong>林夏</strong><span>产品策略</span><time>10:02</time>
+                  </div>
+                  <p>
+                    这次只解决一个问题：加入任务后，能直接看出<strong>谁在推进、卡在哪里、下一步交给谁</strong>。
+                  </p>
+                  <div class="activity-chips"><span>目标已确认</span></div>
+                </div>
+              </article>
+              <article class="activity-item">
+                <span class="activity-avatar person-zhou">周</span>
+                <div class="activity-body">
+                  <div class="activity-meta">
+                    <strong>周屿</strong><span>体验架构</span><time>10:18</time>
+                  </div>
+                  <p>我梳理了现状。问题不是消息太少，而是角色、阶段和主线被拆成了几个平行入口。</p>
+                  <button type="button" class="artifact-inline" data-action="open-artifact">
+                    <span class="artifact-glyph">▤</span
+                    ><span><strong>诊断结论.md</strong><small>周屿 · 已归档</small></span
+                    ><span class="artifact-arrow">↗</span>
+                  </button>
+                </div>
+              </article>
+              <div class="handoff-row">
+                <span class="handoff-mark">↗</span>
+                <div>
+                  <strong>周屿 <span>交接给</span> 苏澄</strong
+                  ><small>诊断结论与对比口径已交接</small>
+                </div>
+                <time>10:20</time>
+              </div>
+              <article class="activity-item">
+                <span class="activity-avatar person-su">苏</span>
+                <div class="activity-body">
+                  <div class="activity-meta">
+                    <strong>苏澄</strong><span>视觉设计</span
+                    ><span class="working-indicator"><i></i>工作中</span><time>10:36</time>
+                  </div>
+                  <p>我在收敛视觉层级：主会话保持最高对比度，角色和阶段只在需要时展开。</p>
+                  <div class="agent-run">
+                    <div class="agent-run-head">
+                      <span class="run-icon">✳</span>
+                      <div>
+                        <strong>Claude Code <small>· 视觉层级方案</small></strong
+                        ><span class="run-state"><i></i>正在工作 · worktree/01</span>
+                      </div>
+                      <button
+                        type="button"
+                        class="run-open"
+                        data-action="open-agent"
+                        data-agent="su"
+                      >
+                        打开 session ↗
+                      </button>
+                    </div>
+                    <div class="run-output">
+                      <span>最近输出</span>
+                      <p>正在整理不同状态的层级与视觉 token…</p>
+                    </div>
+                    <div class="run-diff">
+                      <span>⧉ 2 个文件改动</span><strong><b>+12</b> <em>−4</em></strong>
+                    </div>
+                  </div>
+                </div>
+              </article>
+              <article class="activity-item">
+                <span class="activity-avatar person-chen">陈</span>
+                <div class="activity-body">
+                  <div class="activity-meta">
+                    <strong>陈默</strong><span>前端工程</span
+                    ><span class="needs-indicator">? 需要你</span><time>10:46</time>
+                  </div>
+                  <p>复用边界已经评估完。等视觉规范确认后，我就开始实现。</p>
+                  <div class="agent-run needs-run">
+                    <div class="agent-run-head">
+                      <span class="run-icon codex-icon">C</span>
+                      <div>
+                        <strong>Codex <small>· 视图层改造</small></strong
+                        ><span class="run-state needs-text">等待输入 · worktree/02</span>
+                      </div>
+                      <button
+                        type="button"
+                        class="run-open"
+                        data-action="open-agent"
+                        data-agent="chen"
+                      >
+                        处理请求 ↗
+                      </button>
+                    </div>
+                    <div class="run-output">
+                      <span>等待原因</span>
+                      <p>请确认主方案和视觉规范，再继续写代码。</p>
+                    </div>
+                    <div class="run-diff">
+                      <span>⧉ 1 个文件改动</span><strong><b>+6</b> <em>−1</em></strong>
+                    </div>
+                  </div>
+                </div>
+              </article>
+              <div class="timeline-date">较早的活动 <span></span></div>
+              <article class="activity-item compact-activity">
+                <span class="activity-avatar person-zhou">周</span>
+                <div class="activity-body">
+                  <div class="activity-meta">
+                    <strong>周屿</strong><span>创建了诊断结论.md</span><time>10:16</time>
+                  </div>
+                </div>
+              </article>
+            </div>
+          </section>
+
+          <aside class="details-panel" id="details-panel" aria-label="任务详情">
+            <header class="details-head">
+              <div>
+                <span>任务详情</span
+                ><button type="button" class="details-menu" aria-label="详情选项">···</button>
+              </div>
+              <button
+                type="button"
+                class="details-close"
+                data-action="toggle-details"
+                aria-label="关闭任务详情"
+              >
+                ×
+              </button>
+            </header>
+            <div class="details-scroll">
+              <section class="detail-section next-section">
+                <span class="detail-label">当前下一步</span
+                ><button
+                  type="button"
+                  class="detail-owner"
+                  data-action="open-person"
+                  data-person="su"
+                >
+                  <span class="person person-su">苏</span
+                  ><span><strong>苏澄</strong><small>收敛视觉层级</small></span
+                  ><span class="status-working">工作中</span>
+                </button>
+                <p>确认视觉规范后，交接给陈默开始实现。</p>
+                <button type="button" class="detail-link" data-action="open-agent" data-agent="su">
+                  查看 Agent session →
+                </button>
+              </section>
+              <section class="detail-section">
+                <span class="detail-label">需要你处理</span
+                ><button
+                  type="button"
+                  class="needs-card"
+                  data-action="open-agent"
+                  data-agent="chen"
+                >
+                  <span class="needs-symbol">?</span
+                  ><span><strong>陈默在等确认</strong><small>视觉规范确认后继续实现</small></span
+                  ><span>↗</span>
+                </button>
+              </section>
+              <section class="detail-section">
+                <div class="section-title">
+                  <span class="detail-label">执行中的 Agent</span
+                  ><button type="button" class="tiny-action" data-action="open-agents">
+                    查看全部
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  class="agent-list-row"
+                  data-action="open-agent"
+                  data-agent="su"
+                >
+                  <span class="run-dot is-running"></span
+                  ><span><strong>Claude Code</strong><small>苏澄 · 视觉层级方案</small></span
+                  ><span class="agent-row-time">运行中</span></button
+                ><button
+                  type="button"
+                  class="agent-list-row"
+                  data-action="open-agent"
+                  data-agent="chen"
+                >
+                  <span class="run-dot is-waiting">?</span
+                  ><span><strong>Codex</strong><small>陈默 · 视图层改造</small></span
+                  ><span class="agent-row-time needs-text">等待中</span>
+                </button>
+              </section>
+              <section class="detail-section">
+                <div class="section-title">
+                  <span class="detail-label">最近产物</span
+                  ><button type="button" class="tiny-action" data-action="open-files">全部</button>
+                </div>
+                <button type="button" class="detail-artifact" data-action="open-artifact">
+                  <span>▤</span><span><strong>诊断结论.md</strong><small>周屿 · 10:18</small></span
+                  ><span>↗</span></button
+                ><button type="button" class="detail-artifact" data-action="open-artifact">
+                  <span>◇</span
+                  ><span><strong>视觉规范.fig</strong><small>苏澄 · 编辑中</small></span
+                  ><span>↗</span>
+                </button>
+              </section>
+              <section class="detail-section progress-section">
+                <span class="detail-label">任务阶段</span>
+                <ol class="phase-list">
+                  <li class="is-done">
+                    <i>✓</i><span><strong>对齐目标</strong><small>林夏 · 已完成</small></span>
+                  </li>
+                  <li class="is-done">
+                    <i>✓</i><span><strong>诊断现状</strong><small>周屿 · 已完成</small></span>
+                  </li>
+                  <li class="is-active">
+                    <i>●</i><span><strong>设计提案</strong><small>苏澄 · 进行中</small></span>
+                  </li>
+                  <li>
+                    <i>4</i><span><strong>实现与验收</strong><small>陈默 · 等待中</small></span>
+                  </li>
+                </ol>
+              </section>
+            </div>
+          </aside>
+        </div>
+
+        <form class="composer" data-composer>
+          <div class="composer-target">
+            <span>◎</span>发送到 <strong>当前任务</strong
+            ><button type="button" class="target-change" data-action="change-target">更改</button>
+          </div>
+          <textarea
+            data-input
+            rows="1"
+            aria-label="在当前任务中发言"
+            placeholder="在当前任务中发言…"
+          ></textarea>
+          <div class="composer-foot">
+            <div>
+              <button
+                type="button"
+                class="composer-tool"
+                aria-label="添加附件"
+                data-action="attachment"
+              >
+                ＋</button
+              ><button
+                type="button"
+                class="composer-tool mention-tool"
+                aria-label="提及成员"
+                data-action="mention"
+              >
+                @</button
+              ><span>Enter 发送 · Shift + Enter 换行</span>
+            </div>
+            <button type="submit" class="send-button">发送 <span>↗</span></button>
+          </div>
+        </form>
+      </section>
+    </main>
+
+    <div class="drawer-backdrop" id="drawer-backdrop" hidden>
+      <section
+        class="context-drawer"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="drawer-title"
+      >
+        <header class="drawer-header">
+          <div>
+            <span class="drawer-kicker" id="drawer-kicker">工作区</span>
+            <h2 id="drawer-title">详情</h2>
+          </div>
+          <button type="button" data-action="close-drawer" aria-label="关闭">×</button>
+        </header>
+        <div id="drawer-body" class="drawer-body"></div>
+        <footer class="drawer-footer">
+          <button type="button" data-action="close-drawer">返回工作动态</button>
+        </footer>
+      </section>
+    </div>
+    <div class="toast" id="toast" role="status" aria-live="polite"></div>
+    <script src="./app.js" defer></script>
+  </body>
+</html>

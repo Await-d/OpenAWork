@@ -11,6 +11,8 @@ import type * as ErrorHandlerModule from '../../infra/error-handler.js';
 import type * as RequestWorkflowModule from '../../runtime/request-workflow.js';
 import type * as CompareRouteModule from '../../routes/compare.js';
 import type * as CompetitionModule from '../../compare/isolated-competition.js';
+import { defaultGitRunner } from '../../workspace/git/executor.js';
+import type { GitRunOptions, GitRunResult, GitRunner } from '../../workspace/git/types.js';
 
 const execFileAsync = promisify(execFile);
 const baseDir = mkdtempSync(join(tmpdir(), 'openawork-competition-'));
@@ -105,6 +107,25 @@ function authHeaders(userId = USER_ID): { authorization: string } {
   };
 }
 
+function createDeferred(): { promise: Promise<void>; resolve: () => void } {
+  let resolve!: () => void;
+  const promise = new Promise<void>((resolvePromise) => {
+    resolve = resolvePromise;
+  });
+  return { promise, resolve };
+}
+
+function createBlockingRunner(
+  block: (argv: readonly string[], options: GitRunOptions) => Promise<void> | void,
+): GitRunner {
+  return {
+    async run(argv: readonly string[], options: GitRunOptions): Promise<GitRunResult> {
+      await block(argv, options);
+      return defaultGitRunner.run(argv, options);
+    },
+  };
+}
+
 async function waitForCompetition(
   competitionId: string,
   predicate: (record: CompetitionModule.CompetitionRecord) => boolean,
@@ -122,6 +143,7 @@ async function startCompetition(payload: Record<string, unknown>): Promise<{
   body: {
     ok?: boolean;
     code?: string;
+    error?: string;
     competition?: CompetitionModule.CompetitionRecord;
   };
 }> {
@@ -567,12 +589,195 @@ describe('隔离竞赛（CMP-05）', () => {
     expect(readFileSync(join(repoDir, 'tracked.txt'), 'utf8')).toBe('main-change\n');
     expect(existsSync(join(repoDir, '.git', 'MERGE_HEAD'))).toBe(false);
     expect((await git(['status', '--porcelain'])).length).toBe(0);
-    await app.inject({
+    const cleanupAfterFailure = await app.inject({
       headers: authHeaders(),
       method: 'POST',
       url: `/compare/competitions/${competitionId}/cleanup`,
       payload: {},
     });
+    expect(cleanupAfterFailure.statusCode).toBe(200);
+  });
+
+  it('进行中的 choose 阻止并发 choose / cleanup（409），完成后释放 guard', async () => {
+    const started = await startCompetition({
+      repoRoot: repoDir,
+      prompt: '测试并发操作互斥',
+      candidates: [{ providerId: 'p1', modelId: 'm1' }],
+    });
+    expect(started.statusCode).toBe(202);
+    const competitionId = started.body.competition?.id ?? '';
+    await competitionModule.__waitForCompetitionForTests(competitionId);
+    const candidate = competitionModule.getIsolatedCompetition(USER_ID, competitionId)
+      .candidates[0];
+    expect(candidate?.status).toBe('completed');
+
+    const entered = createDeferred();
+    const gate = createDeferred();
+    const blockingRunner = createBlockingRunner(async (argv) => {
+      if (argv[0] === 'status') {
+        entered.resolve();
+        await gate.promise;
+      }
+    });
+
+    const choosePromise = competitionModule.chooseIsolatedCompetitionCandidate({
+      userId: USER_ID,
+      competitionId,
+      candidateId: candidate?.id ?? '',
+      runner: blockingRunner,
+    });
+    await entered.promise;
+
+    const concurrentCleanup = await app.inject({
+      headers: authHeaders(),
+      method: 'POST',
+      url: `/compare/competitions/${competitionId}/cleanup`,
+      payload: {},
+    });
+    expect(concurrentCleanup.statusCode).toBe(409);
+    expect(concurrentCleanup.json<{ code: string }>().code).toBe(
+      'competition_operation_in_progress',
+    );
+
+    const concurrentChoose = await app.inject({
+      headers: authHeaders(),
+      method: 'POST',
+      url: `/compare/competitions/${competitionId}/choose`,
+      payload: { candidateId: candidate?.id },
+    });
+    expect(concurrentChoose.statusCode).toBe(409);
+    expect(concurrentChoose.json<{ code: string }>().code).toBe(
+      'competition_operation_in_progress',
+    );
+
+    gate.resolve();
+    const chosen = await choosePromise;
+    expect(chosen.merged).toBe(true);
+    expect(readFileSync(join(repoDir, 'tracked.txt'), 'utf8')).toBe(
+      `model-${candidate?.modelId}\n`,
+    );
+
+    const cleanupAfterRelease = await app.inject({
+      headers: authHeaders(),
+      method: 'POST',
+      url: `/compare/competitions/${competitionId}/cleanup`,
+      payload: { includeChosen: true },
+    });
+    expect(cleanupAfterRelease.statusCode).toBe(200);
+    expect(existsSync(candidate?.worktreePath ?? '')).toBe(false);
+  });
+
+  it('候选模型不可用时在创建 worktree / 会话前拒绝且无副作用', async () => {
+    const sessionsBefore = dbModule.sqliteGet<{ count: number }>(
+      'SELECT COUNT(*) AS count FROM sessions WHERE user_id = ?',
+      [USER_ID],
+    )?.count;
+    let runnerCalls = 0;
+    runnerBehavior = async () => {
+      runnerCalls += 1;
+      return { ok: true, text: 'should not run' };
+    };
+
+    const failed = await startCompetition({
+      repoRoot: repoDir,
+      prompt: '不可用模型',
+      candidates: [
+        { providerId: 'p1', modelId: 'm1' },
+        { providerId: 'missing', modelId: 'nope' },
+      ],
+    });
+    expect(failed.statusCode).toBe(400);
+    expect(failed.body.code).toBe('competition_candidate_unavailable');
+    expect(failed.body.error).toContain('missing / nope');
+    expect(runnerCalls).toBe(0);
+    expect(competitionModule.listIsolatedCompetitions(USER_ID)).toHaveLength(0);
+
+    const sessionsAfter = dbModule.sqliteGet<{ count: number }>(
+      'SELECT COUNT(*) AS count FROM sessions WHERE user_id = ?',
+      [USER_ID],
+    )?.count;
+    expect(sessionsAfter).toBe(sessionsBefore);
+    const worktreeList = await git(['worktree', 'list', '--porcelain']);
+    expect(worktreeList.match(/^worktree /gm) ?? []).toHaveLength(1);
+    expect(await git(['branch', '--list', 'openawork/competition-*'])).toBe('');
+
+    const compareModule = await import('../../compare/model-compare.js');
+    const disabledModelOptions = compareModule.buildCompareModelOptions([
+      {
+        id: 'disabled-provider',
+        type: 'openai',
+        name: 'Disabled',
+        enabled: false,
+        baseUrl: '',
+        defaultModels: [
+          {
+            id: 'disabled-model',
+            label: 'Disabled Model',
+            enabled: true,
+          },
+        ],
+        createdAt: '',
+        updatedAt: '',
+      },
+    ]);
+    await expect(
+      competitionModule.startIsolatedCompetition({
+        userId: USER_ID,
+        repoRoot: repoDir,
+        prompt: '禁用模型',
+        candidates: [{ providerId: 'disabled-provider', modelId: 'disabled-model' }],
+        deps: {
+          modelOptions: disabledModelOptions,
+          runner: defaultGitRunner,
+          runCandidate: async () => {
+            runnerCalls += 1;
+            return { ok: true, text: 'should not run' };
+          },
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: 'competition_candidate_unavailable',
+      statusCode: 400,
+    });
+    expect(runnerCalls).toBe(0);
+    expect(competitionModule.listIsolatedCompetitions(USER_ID)).toHaveLength(0);
+  });
+
+  it('.worktreeinclude 的 shared:<glob> 在 git add 中按 glob 排除', async () => {
+    writeFileSync(join(repoDir, '.worktreeinclude'), 'shared:shared-*\n');
+    mkdirSync(join(repoDir, 'shared-a'), { recursive: true });
+    writeFileSync(join(repoDir, 'shared-a', 'dep.txt'), 'dep');
+    runnerBehavior = async (input) => {
+      mkdirSync(join(input.worktreePath, 'shared-a'), { recursive: true });
+      writeFileSync(join(input.worktreePath, 'shared-a', 'generated.txt'), 'generated');
+      writeFileSync(join(input.worktreePath, 'tracked.txt'), 'changed\n');
+      return { ok: true, text: 'done' };
+    };
+    const started = await startCompetition({
+      repoRoot: repoDir,
+      prompt: '测试共享目录 glob 排除',
+      candidates: [{ providerId: 'p1', modelId: 'm1' }],
+    });
+    expect(started.statusCode).toBe(202);
+    const competitionId = started.body.competition?.id ?? '';
+    await competitionModule.__waitForCompetitionForTests(competitionId);
+    const candidate = competitionModule.getIsolatedCompetition(USER_ID, competitionId)
+      .candidates[0];
+    expect(candidate?.status).toBe('completed');
+    const paths = candidate?.diff?.files.map((file) => file.path) ?? [];
+    expect(paths).toContain('tracked.txt');
+    expect(paths.some((path) => path.startsWith('shared-a'))).toBe(false);
+
+    const chosen = await app.inject({
+      headers: authHeaders(),
+      method: 'POST',
+      url: `/compare/competitions/${competitionId}/choose`,
+      payload: { candidateId: candidate?.id, cleanupUnselected: true },
+    });
+    expect(chosen.statusCode).toBe(200);
+    expect(readFileSync(join(repoDir, 'tracked.txt'), 'utf8')).toBe('changed\n');
+    expect(await git(['ls-files', 'shared-a'])).toBe('');
+    expect(existsSync(join(repoDir, 'shared-a', 'generated.txt'))).toBe(false);
   });
 
   it('进行中的竞赛数量达到上限时拒绝启动', async () => {

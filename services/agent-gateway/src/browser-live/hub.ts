@@ -437,6 +437,11 @@ interface UserFanout {
    */
   passiveSinkBacklogLogged: boolean;
   /**
+   * 是否已经为「非帧事件（console / network / error）因发送缓冲积压被跳过」记过日志。
+   * 与帧跳过日志分开：两类事件可能交替积压，合并会互相吞掉告警。
+   */
+  nonFrameBacklogLogged: boolean;
+  /**
    * 上一帧 ack 给 CDP 的时刻。
    *
    * 用来把「CDP ack」当成产帧速率限制器：Chromium 收到 ack 才编码下一帧，若 ack 之间
@@ -705,6 +710,7 @@ class BrowserLiveHubImpl implements BrowserLiveHub {
         dropBurstLogged: false,
         queueOverflowLogged: false,
         passiveSinkBacklogLogged: false,
+        nonFrameBacklogLogged: false,
         lastCdpAckAt: 0,
         pendingCdpAckIds: [],
         cdpAckTimer: null,
@@ -1784,11 +1790,35 @@ class BrowserLiveHubImpl implements BrowserLiveHub {
 
     fanout.seq += 1;
     const envelope: BrowserLiveEnvelope = { ch, seq: fanout.seq, ts: Date.now(), payload };
+    // console / network / error 是高频非帧事件，且不经过 pumpFrames 的帧门控：
+    // 页面日志 / 错误风暴时如果照单全发，会把 WS 发送缓冲推过 128KiB 高水位，
+    // 之后 pumpFrames 会暂停下发画面帧——表现就是「预览越看越卡，但帧链路看着正常」。
+    // 缓冲已高时跳过这些事件（nav 等低频关键事件永远不丢），等缓冲排空自然恢复。
+    const backpressureApplies = ch === 'console' || ch === 'network' || ch === 'error';
+    let skippedSlowSink = 0;
     for (const sink of fanout.subscribers) {
       if (!sink.isOpen()) {
         continue;
       }
+      if (backpressureApplies && (sink.bufferedBytes?.() ?? 0) >= FRAME_SOCKET_HIGH_WATER_BYTES) {
+        skippedSlowSink += 1;
+        continue;
+      }
       sink.send(envelope);
+    }
+    if (!backpressureApplies) {
+      return;
+    }
+    if (skippedSlowSink > 0) {
+      if (!fanout.nonFrameBacklogLogged) {
+        fanout.nonFrameBacklogLogged = true;
+        this.logger.warn(
+          { userId, ch, skippedSinks: skippedSlowSink },
+          'browser live non-frame event skipped for slow viewer',
+        );
+      }
+    } else if (fanout.nonFrameBacklogLogged) {
+      fanout.nonFrameBacklogLogged = false;
     }
   }
 }

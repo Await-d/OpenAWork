@@ -1203,6 +1203,18 @@ const step = (state: ParserState, event: OpenAIChatEvent) =>
         label,
         code == null ? undefined : Number(code),
       );
+      // 兼容网关 / 中转常把 5xx 作为数字或数字字符串 `code` 放进流内 error 帧
+      // （例如 `{ code: 504, message: "上游流式响应长时间无数据返回，已终止本次请求" }`）。
+      // 这些是瞬时故障，必须标成可重试，否则外层重试策略看不到它们。
+      const numericCode =
+        typeof code === 'number'
+          ? code
+          : typeof code === 'string' && /^\d+$/.test(code)
+            ? Number(code)
+            : undefined;
+      const transientStatus =
+        numericCode !== undefined &&
+        (numericCode >= 500 || numericCode === 408 || numericCode === 429);
       const upstreamInterrupted =
         type === 'upstream_error' &&
         (code === 502 ||
@@ -1221,7 +1233,8 @@ const step = (state: ParserState, event: OpenAIChatEvent) =>
               code === 'insufficient_quota' ||
               code === 'server_error' ||
               type === 'server_error' ||
-              (classification === undefined && upstreamInterrupted),
+              transientStatus ||
+              (classification === undefined && (upstreamInterrupted || type === 'upstream_error')),
           }),
         ],
       ] as const;

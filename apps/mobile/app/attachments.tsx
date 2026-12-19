@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect } from 'react';
+import { useState, useCallback, useEffect, useMemo } from 'react';
 import {
   View,
   Text,
@@ -14,6 +14,19 @@ import * as DocumentPicker from 'expo-document-picker';
 import * as FileSystem from 'expo-file-system';
 import { router, useLocalSearchParams } from 'expo-router';
 import { createArtifactsClient, createSessionsClient } from '@openAwork/web-client';
+import { extractSessionArtifacts } from '../src/artifacts/session-artifacts';
+import {
+  filterAttachmentAssets,
+  formatAttachmentBytes,
+  inferAttachmentAssetType,
+  type AttachmentAssetType,
+  type AttachmentSourceTab,
+} from '../src/attachments/asset-filter';
+import {
+  setPendingChatAttachments,
+  type PendingChatAttachment,
+} from '../src/attachments/pending-attachments';
+import { VoiceClipRecorderModal } from '../src/components/VoiceClipRecorderModal';
 import { colors } from '../src/theme/colors';
 import { radii } from '../src/theme/radii';
 import { textPresets } from '../src/theme/typography';
@@ -22,70 +35,78 @@ import { ScreenHeader } from '../src/components/ui';
 import { useAuthStore } from '../src/store/auth';
 
 interface AssetItem {
+  artifactId: string;
+  createdAt: number;
   id: string;
+  mimeType?: string;
   name: string;
-  type: 'image' | 'file' | 'code';
   size: string;
+  sizeBytes: number;
+  type: AttachmentAssetType;
   sessionId?: string;
 }
 
-const SOURCE_TABS = [
-  { id: 'recent', label: '最近', icon: 'time-outline' as const },
-  { id: 'gallery', label: '相册', icon: 'images-outline' as const },
-  { id: 'files', label: '文件', icon: 'folder-outline' as const },
-  { id: 'code', label: '代码', icon: 'code-slash-outline' as const },
+interface PickedFile {
+  uri: string;
+  name: string;
+  mimeType?: string | null;
+  sizeBytes?: number | null;
+}
+
+const SOURCE_TABS: Array<{
+  icon: keyof typeof Ionicons.glyphMap;
+  id: AttachmentSourceTab;
+  label: string;
+}> = [
+  { id: 'all', label: '全部', icon: 'albums-outline' },
+  { id: 'images', label: '图片', icon: 'image-outline' },
+  { id: 'files', label: '文件', icon: 'document-outline' },
+  { id: 'audio', label: '语音', icon: 'mic-outline' },
 ];
 
-const TYPE_ICONS: Record<AssetItem['type'], keyof typeof Ionicons.glyphMap> = {
+const TYPE_ICONS: Record<AttachmentAssetType, keyof typeof Ionicons.glyphMap> = {
   image: 'image-outline',
+  audio: 'mic-outline',
   file: 'document-outline',
   code: 'code-slash-outline',
 };
 
-const TYPE_COLORS: Record<AssetItem['type'], string> = {
+const TYPE_COLORS: Record<AttachmentAssetType, string> = {
   image: colors.contrast,
+  audio: colors.warning,
   file: colors.textMuted,
   code: colors.accent,
 };
 
-function inferAssetType(name: string): AssetItem['type'] {
-  const ext = name.split('.').pop()?.toLowerCase();
-  if (ext === 'png' || ext === 'jpg' || ext === 'jpeg' || ext === 'webp' || ext === 'gif') {
-    return 'image';
-  }
-  if (
-    ext === 'ts' ||
-    ext === 'tsx' ||
-    ext === 'js' ||
-    ext === 'jsx' ||
-    ext === 'py' ||
-    ext === 'go' ||
-    ext === 'rs'
-  ) {
-    return 'code';
-  }
-  return 'file';
-}
+const EMPTY_TEXT: Record<AttachmentSourceTab, string> = {
+  all: '通过选择图片、浏览文件、选择语音或录制语音添加素材',
+  images: '当前会话还没有图片素材',
+  files: '当前会话还没有文件或代码素材',
+  audio: '当前会话还没有语音素材',
+};
 
-function formatSize(bytes: unknown): string {
-  if (typeof bytes === 'number' && bytes > 0) {
-    if (bytes < 1024) return `${bytes} B`;
-    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  }
-  return '—';
+function resolveAudioMimeType(uri: string): { extension: string; mimeType: string } {
+  const raw = uri.split('.').pop()?.toLowerCase() ?? '';
+  const extension = raw.replace(/[^a-z0-9]/g, '') || 'wav';
+  if (extension === 'caf') return { extension, mimeType: 'audio/x-caf' };
+  if (extension === 'm4a') return { extension, mimeType: 'audio/mp4' };
+  if (extension === 'mp3') return { extension, mimeType: 'audio/mpeg' };
+  if (extension === 'aac') return { extension, mimeType: 'audio/aac' };
+  if (extension === 'ogg' || extension === 'oga') return { extension, mimeType: 'audio/ogg' };
+  return { extension, mimeType: 'audio/wav' };
 }
 
 /** S12: 附件与素材选择 */
 export default function AttachmentPickerScreen() {
   const { sessionId } = useLocalSearchParams<{ sessionId?: string }>();
   const { accessToken, gatewayUrl } = useAuthStore();
-  const [activeTab, setActiveTab] = useState('recent');
+  const [activeTab, setActiveTab] = useState<AttachmentSourceTab>('all');
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [search, setSearch] = useState('');
   const [assets, setAssets] = useState<AssetItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [uploading, setUploading] = useState(false);
+  const [recorderVisible, setRecorderVisible] = useState(false);
 
   const loadAssets = useCallback(async () => {
     if (!accessToken || !gatewayUrl) {
@@ -93,42 +114,61 @@ export default function AttachmentPickerScreen() {
       return;
     }
     try {
-      const sessionsClient = createSessionsClient(gatewayUrl);
-      const sessions = await sessionsClient.list(accessToken, { excludeTeam: true });
       const artifactsClient = createArtifactsClient(gatewayUrl);
-      const recentSessions = sessions.slice(0, 10);
+      let sessionIds: string[];
+      if (sessionId) {
+        sessionIds = [sessionId];
+      } else {
+        const sessions = await createSessionsClient(gatewayUrl).list(accessToken, {
+          excludeTeam: true,
+        });
+        sessionIds = sessions.slice(0, 10).map((s) => s.id);
+      }
       const results = await Promise.all(
-        recentSessions.map(async (s) => {
+        sessionIds.map(async (sid) => {
           try {
-            const resp = await artifactsClient.listForSession(accessToken, s.id);
-            const rawArtifacts = resp.contentArtifacts ?? [];
-            return rawArtifacts.map((raw): AssetItem => {
-              const rec = raw;
-              const name = (rec['title'] as string) ?? (rec['name'] as string) ?? '未命名';
-              return {
-                id: (rec['id'] as string) ?? `${s.id}-${name}`,
-                name,
-                type: inferAssetType(name),
-                size: formatSize(rec['sizeBytes'] ?? rec['size']),
-                sessionId: s.id,
-              };
-            });
+            const resp = await artifactsClient.listForSession(accessToken, sid);
+            return extractSessionArtifacts(resp).map((record): AssetItem => ({
+              id: record.id,
+              artifactId: record.id,
+              name: record.name,
+              type: inferAttachmentAssetType(record.type, record.name, record.mimeType),
+              sizeBytes: record.sizeBytes,
+              size: formatAttachmentBytes(record.sizeBytes),
+              createdAt: record.createdAt,
+              ...(record.mimeType ? { mimeType: record.mimeType } : {}),
+              sessionId: sid,
+            }));
           } catch {
             return [];
           }
         }),
       );
-      setAssets(results.flat().slice(0, 50));
+      setAssets(
+        results
+          .flat()
+          .sort((left, right) => right.createdAt - left.createdAt)
+          .slice(0, 50),
+      );
     } catch {
       // 静默处理——空列表即可
     } finally {
       setLoading(false);
     }
-  }, [accessToken, gatewayUrl]);
+  }, [accessToken, gatewayUrl, sessionId]);
 
   useEffect(() => {
     void loadAssets();
   }, [loadAssets]);
+
+  const selectedAssets = useMemo(
+    () => assets.filter((asset) => selected.has(asset.id)),
+    [assets, selected],
+  );
+  const selectedBytes = useMemo(
+    () => selectedAssets.reduce((total, asset) => total + asset.sizeBytes, 0),
+    [selectedAssets],
+  );
 
   function toggleSelect(id: string) {
     setSelected((prev) => {
@@ -146,37 +186,71 @@ export default function AttachmentPickerScreen() {
     return result;
   }
 
-  async function handlePickDocument() {
+  function requireSessionForUpload(): string | null {
     if (!accessToken || !gatewayUrl || !sessionId) {
-      // 没有关联会话时，仅打开文件选择器并导航回聊天
-      const result = await DocumentPicker.getDocumentAsync({
-        multiple: true,
-        copyToCacheDirectory: true,
-      });
-      if (!result.canceled && result.assets && result.assets.length > 0) {
-        router.back();
-      }
-      return;
+      Alert.alert('提示', '请先从会话内打开附件页，再上传或附加文件。', [
+        { text: '取消', style: 'cancel' },
+        { text: '去会话列表', onPress: () => router.push('/sessions') },
+      ]);
+      return null;
     }
+    return sessionId;
+  }
+
+  async function uploadFilesToSession(
+    targetSessionId: string,
+    files: PickedFile[],
+  ): Promise<string[]> {
+    if (!accessToken || !gatewayUrl) {
+      throw new Error('请先登录并连接网关');
+    }
+    const artifactsClient = createArtifactsClient(gatewayUrl);
+    const uploadedIds: string[] = [];
+    for (const file of files) {
+      const base64 = await readFileAsBase64(file.uri);
+      const uploaded = (await artifactsClient.uploadToSession(accessToken, targetSessionId, {
+        name: file.name,
+        ...(file.mimeType ? { mimeType: file.mimeType } : {}),
+        ...(typeof file.sizeBytes === 'number' && file.sizeBytes > 0
+          ? { sizeBytes: file.sizeBytes }
+          : {}),
+        contentBase64: base64,
+      })) as { artifact?: { id?: string } };
+      if (uploaded.artifact?.id) {
+        uploadedIds.push(uploaded.artifact.id);
+      }
+    }
+    return uploadedIds;
+  }
+
+  async function pickAndUpload(options: {
+    type?: DocumentPicker.DocumentPickerOptions['type'];
+    successLabel: string;
+  }) {
+    const targetSessionId = requireSessionForUpload();
+    if (!targetSessionId) return;
     const result = await DocumentPicker.getDocumentAsync({
+      ...(options.type ? { type: options.type } : {}),
       multiple: true,
       copyToCacheDirectory: true,
     });
-    if (result.canceled || !result.assets) return;
+    if (result.canceled || !result.assets || result.assets.length === 0) return;
 
     setUploading(true);
     try {
-      const artifactsClient = createArtifactsClient(gatewayUrl);
-      for (const asset of result.assets) {
-        const base64 = await readFileAsBase64(asset.uri);
-        await artifactsClient.uploadToSession(accessToken, sessionId, {
+      const uploadedIds = await uploadFilesToSession(
+        targetSessionId,
+        result.assets.map((asset) => ({
+          uri: asset.uri,
           name: asset.name,
           mimeType: asset.mimeType,
           sizeBytes: asset.size,
-          contentBase64: base64,
-        });
+        })),
+      );
+      if (uploadedIds.length > 0) {
+        setSelected((prev) => new Set([...prev, ...uploadedIds]));
       }
-      Alert.alert('成功', `已上传 ${result.assets.length} 个文件`);
+      Alert.alert('成功', `已上传 ${uploadedIds.length} ${options.successLabel}`);
       await loadAssets();
     } catch (err) {
       Alert.alert('上传失败', err instanceof Error ? err.message : '请稍后重试');
@@ -185,52 +259,72 @@ export default function AttachmentPickerScreen() {
     }
   }
 
-  async function handlePickImage() {
-    if (!accessToken || !gatewayUrl || !sessionId) {
-      const result = await DocumentPicker.getDocumentAsync({
-        type: 'image/*',
-        copyToCacheDirectory: true,
-      });
-      if (!result.canceled && result.assets && result.assets.length > 0) {
-        router.back();
+  function openRecorder() {
+    if (!requireSessionForUpload()) return;
+    setRecorderVisible(true);
+  }
+
+  async function handleVoiceCaptured(uri: string) {
+    const targetSessionId = sessionId;
+    if (!targetSessionId || !accessToken || !gatewayUrl) {
+      throw new Error('请先从会话内打开附件页，再添加录音');
+    }
+    const { extension, mimeType } = resolveAudioMimeType(uri);
+    const info = (await FileSystem.getInfoAsync(uri).catch(() => null)) as {
+      exists?: boolean;
+      size?: number;
+    } | null;
+    const sizeBytes = info && typeof info.size === 'number' ? info.size : 0;
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    setUploading(true);
+    try {
+      const uploadedIds = await uploadFilesToSession(targetSessionId, [
+        {
+          uri,
+          name: `voice-${stamp}.${extension}`,
+          mimeType,
+          sizeBytes,
+        },
+      ]);
+      if (uploadedIds.length > 0) {
+        setSelected((prev) => new Set([...prev, ...uploadedIds]));
       }
+      await loadAssets();
+    } finally {
+      setUploading(false);
+    }
+  }
+
+  function handleAttachSelected() {
+    if (selected.size === 0) return;
+    if (!sessionId) {
+      Alert.alert('提示', '请先进入一个会话，再从会话内打开附件页附加素材。', [
+        { text: '取消', style: 'cancel' },
+        { text: '去会话列表', onPress: () => router.push('/sessions') },
+      ]);
       return;
     }
-    const result = await DocumentPicker.getDocumentAsync({
-      type: 'image/*',
-      copyToCacheDirectory: true,
-    });
-    if (result.canceled || !result.assets) return;
-
-    setUploading(true);
-    try {
-      const artifactsClient = createArtifactsClient(gatewayUrl);
-      for (const asset of result.assets) {
-        const base64 = await readFileAsBase64(asset.uri);
-        await artifactsClient.uploadToSession(accessToken, sessionId, {
-          name: asset.name,
-          mimeType: asset.mimeType,
-          sizeBytes: asset.size,
-          contentBase64: base64,
-        });
-      }
-      Alert.alert('成功', `已上传 ${result.assets.length} 张图片`);
-      await loadAssets();
-    } catch (err) {
-      Alert.alert('上传失败', err instanceof Error ? err.message : '请稍后重试');
-    } finally {
-      setUploading(false);
+    const items: PendingChatAttachment[] = selectedAssets.map((asset) => ({
+      artifactId: asset.artifactId,
+      name: asset.name,
+      type: asset.type === 'image' ? 'image' : asset.type === 'audio' ? 'audio' : 'file',
+      sizeBytes: asset.sizeBytes,
+      ...(asset.mimeType ? { mimeType: asset.mimeType } : {}),
+    }));
+    if (items.length === 0) {
+      Alert.alert('提示', '所选附件已不在当前列表，请重新选择');
+      return;
     }
+    setPendingChatAttachments(sessionId, items);
+    router.back();
   }
 
-  const filteredAssets = assets.filter(
-    (a) => !search.trim() || a.name.toLowerCase().includes(search.toLowerCase()),
-  );
+  const filteredAssets = filterAttachmentAssets(assets, { search, tab: activeTab });
 
   return (
     <Screen>
       <ScreenHeader
-        title="选择附件"
+        title="添加附件"
         right={
           <Text style={styles.selectedCount}>
             {selected.size > 0 ? `已选 ${selected.size}` : ''}
@@ -259,6 +353,7 @@ export default function AttachmentPickerScreen() {
               key={tab.id}
               style={[styles.tab, isActive && styles.tabActive]}
               onPress={() => setActiveTab(tab.id)}
+              activeOpacity={0.7}
             >
               <Ionicons
                 name={tab.icon}
@@ -271,26 +366,32 @@ export default function AttachmentPickerScreen() {
         })}
       </View>
 
+      {!sessionId ? (
+        <Text style={styles.sessionHint}>从会话内打开附件页后，可直接上传并附加到当前会话。</Text>
+      ) : null}
+
       {/* Quick actions */}
       <View style={styles.quickRow}>
         <TouchableOpacity
           style={styles.quickBtn}
-          onPress={() => void handlePickImage()}
+          onPress={() => void pickAndUpload({ type: 'image/*', successLabel: '张图片' })}
           disabled={uploading}
+          activeOpacity={0.7}
         >
           {uploading ? (
             <ActivityIndicator color={colors.accent} size="small" />
           ) : (
             <>
-              <Ionicons name="camera-outline" size={18} color={colors.accent} />
-              <Text style={styles.quickText}>拍照</Text>
+              <Ionicons name="image-outline" size={18} color={colors.accent} />
+              <Text style={styles.quickText}>选择图片</Text>
             </>
           )}
         </TouchableOpacity>
         <TouchableOpacity
           style={styles.quickBtn}
-          onPress={() => void handlePickDocument()}
+          onPress={() => void pickAndUpload({ successLabel: '个文件' })}
           disabled={uploading}
+          activeOpacity={0.7}
         >
           {uploading ? (
             <ActivityIndicator color={colors.aux} size="small" />
@@ -301,7 +402,47 @@ export default function AttachmentPickerScreen() {
             </>
           )}
         </TouchableOpacity>
+        <TouchableOpacity
+          style={styles.quickBtn}
+          onPress={() => void pickAndUpload({ type: 'audio/*', successLabel: '个语音文件' })}
+          disabled={uploading}
+          activeOpacity={0.7}
+        >
+          {uploading ? (
+            <ActivityIndicator color={colors.warning} size="small" />
+          ) : (
+            <>
+              <Ionicons name="musical-notes-outline" size={18} color={colors.warning} />
+              <Text style={styles.quickText}>选择语音</Text>
+            </>
+          )}
+        </TouchableOpacity>
+        <TouchableOpacity
+          style={styles.quickBtn}
+          onPress={openRecorder}
+          disabled={uploading}
+          activeOpacity={0.7}
+        >
+          <Ionicons name="mic-outline" size={18} color={colors.contrast} />
+          <Text style={styles.quickText}>录制语音</Text>
+        </TouchableOpacity>
       </View>
+
+      {selected.size > 0 ? (
+        <View style={styles.selectionBar}>
+          <Text style={styles.selectionText}>
+            已选择 {selected.size} 项
+            {selectedBytes > 0 ? ` · ${formatAttachmentBytes(selectedBytes)}` : ''}
+          </Text>
+          <TouchableOpacity
+            onPress={() => setSelected(new Set())}
+            accessibilityRole="button"
+            accessibilityLabel="清除已选附件"
+          >
+            <Text style={styles.clearText}>清除</Text>
+          </TouchableOpacity>
+        </View>
+      ) : null}
 
       {/* Asset list */}
       {loading ? (
@@ -311,6 +452,7 @@ export default function AttachmentPickerScreen() {
         </View>
       ) : (
         <FlatList
+          style={styles.list}
           data={filteredAssets}
           keyExtractor={(a) => a.id}
           contentContainerStyle={styles.listContent}
@@ -318,7 +460,7 @@ export default function AttachmentPickerScreen() {
             <View style={styles.emptyBox}>
               <Ionicons name="attach-outline" size={40} color={colors.textSubtle} />
               <Text style={styles.emptyTitle}>暂无附件</Text>
-              <Text style={styles.emptyDesc}>通过拍照或浏览文件上传附件</Text>
+              <Text style={styles.emptyDesc}>{EMPTY_TEXT[activeTab]}</Text>
             </View>
           }
           renderItem={({ item }) => {
@@ -335,8 +477,13 @@ export default function AttachmentPickerScreen() {
                   <Ionicons name={TYPE_ICONS[item.type]} size={18} color={TYPE_COLORS[item.type]} />
                 </View>
                 <View style={styles.assetInfo}>
-                  <Text style={styles.assetName}>{item.name}</Text>
-                  <Text style={styles.assetSize}>{item.size}</Text>
+                  <Text style={styles.assetName} numberOfLines={1}>
+                    {item.name}
+                  </Text>
+                  <Text style={styles.assetSize}>
+                    {item.size}
+                    {item.sessionId && item.sessionId !== sessionId ? ' · 其他会话' : ''}
+                  </Text>
                 </View>
                 <Ionicons
                   name={isSelected ? 'checkbox' : 'square-outline'}
@@ -348,11 +495,30 @@ export default function AttachmentPickerScreen() {
           }}
         />
       )}
+
+      <View style={styles.footerBar}>
+        <Text style={styles.footerHint}>素材会作为当前会话附件上传</Text>
+        <TouchableOpacity
+          style={[styles.attachBtn, selected.size === 0 && styles.attachBtnDisabled]}
+          onPress={handleAttachSelected}
+          disabled={selected.size === 0}
+          activeOpacity={0.8}
+        >
+          <Ionicons name="attach-outline" size={18} color={colors.white} />
+          <Text style={styles.attachBtnText}>
+            添加到消息{selected.size > 0 ? `（${selected.size}）` : ''}
+          </Text>
+        </TouchableOpacity>
+      </View>
+
+      <VoiceClipRecorderModal
+        visible={recorderVisible}
+        onClose={() => setRecorderVisible(false)}
+        onCaptured={handleVoiceCaptured}
+      />
     </Screen>
   );
 }
-
-// 需要导入 useLocalSearchParams 和 Alert — 已在文件顶部导入
 
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: colors.bgBase },
@@ -394,14 +560,23 @@ const styles = StyleSheet.create({
   tabText: { ...textPresets.caption, color: colors.textMuted, fontWeight: '600' },
   tabTextActive: { color: colors.accent },
 
+  sessionHint: {
+    ...textPresets.caption,
+    color: colors.textMuted,
+    paddingHorizontal: 16,
+    marginBottom: 8,
+    lineHeight: 18,
+  },
   quickRow: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     gap: 10,
     paddingHorizontal: 16,
     marginBottom: 12,
   },
   quickBtn: {
-    flex: 1,
+    flexBasis: '45%',
+    flexGrow: 1,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
@@ -414,14 +589,52 @@ const styles = StyleSheet.create({
   },
   quickText: { ...textPresets.label, color: colors.textDefault },
 
+  selectionBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginHorizontal: 16,
+    marginBottom: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: radii.md,
+    backgroundColor: colors.accentMuted,
+    borderWidth: 1,
+    borderColor: colors.accentBorder,
+  },
+  selectionText: { ...textPresets.caption, color: colors.accent, fontWeight: '600' },
+  clearText: { ...textPresets.caption, color: colors.accent, fontWeight: '700' },
+
   loadingBox: { alignItems: 'center', paddingVertical: 24, gap: 8 },
   loadingText: { ...textPresets.caption, color: colors.textMuted },
 
-  emptyBox: { alignItems: 'center', gap: 8, paddingTop: 40 },
+  emptyBox: { alignItems: 'center', gap: 8, paddingTop: 40, paddingHorizontal: 24 },
   emptyTitle: { ...textPresets.subheading, color: colors.textStrong },
   emptyDesc: { ...textPresets.body, color: colors.textMuted, textAlign: 'center' },
 
-  listContent: { paddingHorizontal: 16, gap: 8, paddingBottom: 32 },
+  list: { flex: 1 },
+  listContent: { paddingHorizontal: 16, gap: 8, paddingBottom: 16 },
+  footerBar: {
+    paddingHorizontal: 16,
+    paddingTop: 8,
+    paddingBottom: 12,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: colors.lineSubtle,
+    backgroundColor: colors.bgBase,
+    gap: 8,
+  },
+  footerHint: { ...textPresets.caption, color: colors.textSubtle, textAlign: 'center' },
+  attachBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    height: 48,
+    borderRadius: radii.lg,
+    backgroundColor: colors.accent,
+  },
+  attachBtnDisabled: { opacity: 0.45 },
+  attachBtnText: { ...textPresets.body, color: colors.white, fontWeight: '700' },
   assetCard: {
     flexDirection: 'row',
     alignItems: 'center',

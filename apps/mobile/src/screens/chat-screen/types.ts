@@ -39,13 +39,17 @@ export interface UploadedMobileAttachment {
   localUri?: string;
   mimeType?: string;
   preview?: string;
+  sizeBytes: number;
   type: MobileAttachmentItem['type'];
 }
 
 export interface RetryableTextRequest {
   displayMessage: string;
   inputParts?: InputImageContent[];
+  maxTokens?: number;
+  model?: string;
   requestMessage: string;
+  temperature?: number;
   userContent: string;
   userInputImages?: Message['inputImages'];
 }

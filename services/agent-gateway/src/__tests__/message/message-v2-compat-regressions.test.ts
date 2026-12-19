@@ -121,6 +121,7 @@ function legacyCompactionMarker(
   id: string,
   summary: string,
   tailStartMessageId?: string,
+  checkpointThroughMessageId?: string,
 ): MessageWithParts {
   const messageId = asMessageId(id);
   const marker = buildCompactionMarkerContent({
@@ -129,6 +130,7 @@ function legacyCompactionMarker(
     summary,
     trigger: 'manual',
     ...(tailStartMessageId ? { tailStartMessageId } : {}),
+    ...(checkpointThroughMessageId ? { checkpoint: true, checkpointThroughMessageId } : {}),
   });
   const markerText = marker.content[0];
   if (!markerText || markerText.type !== 'text') {
@@ -623,6 +625,87 @@ describe('message-v2 compatibility regressions', () => {
       { role: 'assistant', content: '压缩摘要' },
       { role: 'user', content: '近期历史 1' },
       { role: 'user', content: '压缩后的新问题' },
+    ]);
+  });
+
+  it('folds only the model view of completed history into a checkpoint', () => {
+    const historical = textMessage('tail-user', 'user', 'OFFLOADED RAW TEXT');
+    const text = historical.parts[0];
+    if (text?.type !== 'text') throw new Error('expected text part');
+    text.metadata = {
+      userInputFile: {
+        path: '.openAwork/user-input/user-input-0123456789abcdef.md',
+        chars: 12000,
+        bytes: 14000,
+        lines: 320,
+        sha256: '0123456789abcdef'.repeat(4),
+        preview: 'saved preview',
+        outline: [],
+      },
+    };
+    const tool = (id: string, compacted?: number): MessageWithParts => {
+      const message = textMessage(id, 'assistant', `${id} intro`);
+      message.parts.push({
+        id: asPartId(`${id}-tool`),
+        sessionID: message.info.sessionID,
+        messageID: message.info.id,
+        type: 'tool',
+        tool: 'read',
+        callID: `${id}-call`,
+        state: {
+          status: 'completed',
+          input: { path: 'example.txt' },
+          title: 'Read',
+          metadata: {},
+          output: `${id} output`,
+          time: { start: 1, end: 2, ...(compacted ? { compacted } : {}) },
+        },
+      });
+      return message;
+    };
+    const oldTool = tool('historical-tool', 3);
+    const card = textMessage('card', 'assistant', 'DISPLAY ONLY');
+    card.info.clientRequestId = 'command-card:compact:run';
+    const failedIntermediate = tool('failed-intermediate');
+    failedIntermediate.info.clientRequestId = 'failed-request:assistant:1';
+    const failure = textMessage('failure', 'assistant', 'FAILED TERMINAL TEXT');
+    failure.info.clientRequestId = 'failed-request';
+    failure.info.status = 'error';
+    const current = textMessage('current', 'user', 'CURRENT REQUEST');
+    const liveTool = tool('live-tool');
+    const marker = legacyCompactionMarker('checkpoint', 'saved summary', 'tail-user', 'failure');
+
+    const [checkpoint, ...live] = toModelMessages([
+      marker,
+      historical,
+      oldTool,
+      card,
+      failedIntermediate,
+      failure,
+      current,
+      liveTool,
+    ]);
+    expect(checkpoint?.role).toBe('synthetic');
+    expect(checkpoint?.content).toContain('saved summary');
+    expect(checkpoint?.content).toContain('.openAwork/user-input/user-input-0123456789abcdef.md');
+    expect(checkpoint?.content).toContain(
+      '[tool_output_reference] {"microcompacted":true,"toolCallId":"historical-tool-call","retrievalTool":"read_tool_output"}',
+    );
+    for (const absent of [
+      'OFFLOADED RAW TEXT',
+      'historical-tool output',
+      'DISPLAY ONLY',
+      'failed-intermediate',
+      'FAILED TERMINAL TEXT',
+      'CURRENT REQUEST',
+      'live-tool',
+    ]) {
+      expect(checkpoint?.content).not.toContain(absent);
+    }
+    expect(live).toMatchObject([
+      { role: 'user', content: 'CURRENT REQUEST' },
+      { role: 'assistant', toolCalls: [{ id: 'live-tool-call' }] },
+      { role: 'tool', toolCallId: 'live-tool-call', content: 'live-tool output' },
     ]);
   });
 

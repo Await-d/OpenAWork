@@ -289,4 +289,200 @@ describe('listTaskPool', () => {
       subagent: 1,
     });
   });
+
+  it('状态过滤分页不会因较新的非匹配记录而饿死较旧的匹配记录', () => {
+    for (let index = 0; index < 10; index += 1) {
+      insertHandoff({
+        id: `h-running-${index}`,
+        secondsAgo: 10 + index,
+        state: 'running',
+      });
+    }
+    insertHandoff({ id: 'h-pending-old', secondsAgo: 120, state: 'pending' });
+
+    const result = taskPool.listTaskPool({ limit: 1, status: 'pending', userId: USER_ID });
+
+    expect(result.items.map((item) => item.id)).toEqual(['h-pending-old']);
+    expect(result.nextCursor).toBeNull();
+  });
+
+  it('派工单状态过滤在 SQL 侧与状态归一一致，且不会饿死较旧匹配项', () => {
+    const now = Date.now();
+    insertDispatch({
+      confirmedAt: null,
+      id: 'd-draft',
+      title: '草稿',
+      updatedAtMs: now - 80_000,
+    });
+    insertDispatch({
+      attemptStatuses: ['queued'],
+      confirmedAt: 1,
+      id: 'd-queued',
+      title: '排队',
+      updatedAtMs: now - 70_000,
+    });
+    insertDispatch({
+      attemptStatuses: ['running'],
+      confirmedAt: 1,
+      id: 'd-running',
+      title: '运行中',
+      updatedAtMs: now - 60_000,
+    });
+    insertDispatch({
+      attemptStatuses: ['succeeded', 'failed'],
+      confirmedAt: 1,
+      id: 'd-partial',
+      title: '部分成功',
+      updatedAtMs: now - 50_000,
+    });
+    insertDispatch({
+      attemptStatuses: ['succeeded'],
+      confirmedAt: 1,
+      id: 'd-succeeded',
+      title: '成功',
+      updatedAtMs: now - 40_000,
+    });
+    insertDispatch({
+      attemptStatuses: ['interrupted'],
+      confirmedAt: 1,
+      id: 'd-interrupted',
+      title: '中断',
+      updatedAtMs: now - 30_000,
+    });
+    insertDispatch({
+      attemptStatuses: ['cancelled'],
+      confirmedAt: 1,
+      id: 'd-cancelled',
+      title: '取消',
+      updatedAtMs: now - 20_000,
+    });
+    for (let index = 0; index < 10; index += 1) {
+      insertDispatch({
+        attemptStatuses: ['running'],
+        confirmedAt: 1,
+        id: `d-running-new-${index}`,
+        title: `新运行 ${index}`,
+        updatedAtMs: now - index * 1000,
+      });
+    }
+    insertDispatch({
+      attemptStatuses: ['failed'],
+      confirmedAt: 1,
+      id: 'd-failed-old',
+      title: '旧失败',
+      updatedAtMs: now - 200_000,
+    });
+
+    const idsFor = (status: TaskPoolModule.TaskPoolStatusBucket, limit = 100): string[] =>
+      taskPool
+        .listTaskPool({ kind: 'dispatch', limit, status, userId: USER_ID })
+        .items.map((item) => item.id);
+
+    expect(idsFor('pending')).toEqual(['d-queued', 'd-draft']);
+    expect(idsFor('running')).toContain('d-running');
+    expect(idsFor('running')).toContain('d-partial');
+    expect(idsFor('completed')).toEqual(['d-succeeded']);
+    expect(idsFor('failed')).toEqual(['d-interrupted', 'd-failed-old']);
+    expect(idsFor('cancelled')).toEqual(['d-cancelled']);
+    expect(idsFor('blocked')).toEqual([]);
+
+    const starved = taskPool.listTaskPool({
+      kind: 'dispatch',
+      limit: 1,
+      status: 'failed',
+      userId: USER_ID,
+    });
+    expect(starved.items.map((item) => item.id)).toEqual(['d-interrupted']);
+    expect(starved.nextCursor).not.toBeNull();
+
+    const failedCursor = taskPool.decodeTaskPoolCursor(starved.nextCursor ?? '');
+    const nextFailed = taskPool.listTaskPool({
+      cursor: failedCursor ?? undefined,
+      kind: 'dispatch',
+      limit: 1,
+      status: 'failed',
+      userId: USER_ID,
+    });
+    expect(nextFailed.items.map((item) => item.id)).toEqual(['d-failed-old']);
+    expect(nextFailed.nextCursor).toBeNull();
+  });
+
+  it('过滤后的满页 / 空页 nextCursor 准确', () => {
+    for (let index = 0; index < 10; index += 1) {
+      insertHandoff({
+        id: `h-nonmatch-${index}`,
+        secondsAgo: 5 + index,
+        state: 'running',
+      });
+    }
+    insertHandoff({ id: 'h-pending-1', secondsAgo: 50, state: 'pending' });
+    insertHandoff({ id: 'h-pending-2', secondsAgo: 60, state: 'pending' });
+    insertHandoff({ id: 'h-pending-3', secondsAgo: 70, state: 'pending' });
+
+    const first = taskPool.listTaskPool({ limit: 2, status: 'pending', userId: USER_ID });
+    expect(first.items.map((item) => item.id)).toEqual(['h-pending-1', 'h-pending-2']);
+    expect(first.nextCursor).not.toBeNull();
+
+    const next = taskPool.listTaskPool({
+      cursor: taskPool.decodeTaskPoolCursor(first.nextCursor ?? '') ?? undefined,
+      limit: 2,
+      status: 'pending',
+      userId: USER_ID,
+    });
+    expect(next.items.map((item) => item.id)).toEqual(['h-pending-3']);
+    expect(next.nextCursor).toBeNull();
+
+    const exact = taskPool.listTaskPool({ limit: 3, status: 'pending', userId: USER_ID });
+    expect(exact.items).toHaveLength(3);
+    expect(exact.nextCursor).toBeNull();
+
+    const empty = taskPool.listTaskPool({ limit: 2, status: 'blocked', userId: USER_ID });
+    expect(empty.items).toEqual([]);
+    expect(empty.nextCursor).toBeNull();
+  });
+
+  it('子代理状态过滤与状态归一一致', () => {
+    insertSubagent({
+      description: '运行中',
+      id: 's-run',
+      secondsAgo: 10,
+      status: 'running',
+    });
+    insertSubagent({
+      description: '完成',
+      id: 's-done',
+      secondsAgo: 20,
+      status: 'completed',
+    });
+    insertSubagent({
+      description: '失败',
+      id: 's-error',
+      secondsAgo: 30,
+      status: 'error',
+    });
+    insertSubagent({
+      description: '取消',
+      id: 's-cancel',
+      secondsAgo: 40,
+      status: 'cancelled',
+    });
+    insertSubagent({
+      description: '待处理',
+      id: 's-pending',
+      secondsAgo: 50,
+      status: 'queued',
+    });
+
+    const idsFor = (status: TaskPoolModule.TaskPoolStatusBucket): string[] =>
+      taskPool
+        .listTaskPool({ kind: 'subagent', limit: 10, status, userId: USER_ID })
+        .items.map((item) => item.id);
+
+    expect(idsFor('running')).toEqual(['s-run']);
+    expect(idsFor('completed')).toEqual(['s-done']);
+    expect(idsFor('failed')).toEqual(['s-error']);
+    expect(idsFor('cancelled')).toEqual(['s-cancel']);
+    expect(idsFor('pending')).toEqual(['s-pending']);
+    expect(idsFor('blocked')).toEqual([]);
+  });
 });

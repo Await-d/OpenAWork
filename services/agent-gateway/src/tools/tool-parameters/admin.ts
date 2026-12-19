@@ -201,7 +201,7 @@ export function buildAdminParameters(name: string): ToolParameters | undefined {
           skillId: {
             type: 'string',
             description:
-              '目标技能 id（list 之外必填）。install 仅支持已配置注册源技能；github: / claude-marketplace: 前缀请在设置页安装。',
+              '目标技能 id（list 之外必填）。install 支持已配置注册源技能、github: / claude-marketplace: 前缀技能与 local:<目录路径>。',
           },
           sourceId: {
             type: 'string',

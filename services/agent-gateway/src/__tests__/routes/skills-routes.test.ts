@@ -388,6 +388,39 @@ describe('skills routes', () => {
     }
   });
 
+  it('GET /skills/:skillId 支持任意 github 仓库技能详情（非内置源）', async () => {
+    globalThis.fetch = vi.fn(async (input: string | URL | Request) => {
+      const url =
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === 'https://raw.githubusercontent.com/owner/repo/main/skills/demo/SKILL.md') {
+        return new Response(
+          '---\nname: Demo Skill\ndescription: From GitHub\nlicense: MIT\n---\n# Demo\n',
+          { status: 200, headers: { 'content-type': 'text/markdown' } },
+        );
+      }
+      return new Response('not found', { status: 404 });
+    }) as typeof fetch;
+
+    const app = await buildApp();
+    try {
+      const response = await app.inject({
+        method: 'GET',
+        url: `/skills/${encodeURIComponent('github:owner/repo/skills/demo')}`,
+        headers: { authorization: bearer(app) },
+      });
+
+      expect(response.statusCode).toBe(200);
+      expect(response.json()).toMatchObject({
+        id: 'github:owner/repo/skills/demo',
+        name: 'Demo Skill',
+        sourceId: 'github:owner/repo',
+      });
+      expect((response.json() as { readme: string }).readme).toContain('# Demo');
+    } finally {
+      await app.close();
+    }
+  });
+
   it('GET /skills/:skillId 缓存条目 manifestUrl 响应体超内存上限时降级为缓存而非缓冲', async () => {
     // §0.125: a cached skill entry's `manifestUrl` is persisted verbatim from a
     // user-added registry source's search payload, so it is user-controlled. The

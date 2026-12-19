@@ -42,7 +42,7 @@ import {
   estimateTokensFromText,
   createRequestShapeFingerprint,
   createMessagePrefixFingerprints,
-  estimateRequestTokensFromMeasuredAnchor,
+  resolveMeasuredRequestContext,
 } from './stream-model-request.js';
 export {
   estimateModelMessagesTokens,
@@ -1702,12 +1702,13 @@ export async function runModelRound(input: {
       tools: v2Tools ?? [],
     });
     const messagePrefixShapes = createMessagePrefixFingerprints(modelMessages);
-    const measuredAnchorTokens = estimateRequestTokensFromMeasuredAnchor({
+    const measuredContext = resolveMeasuredRequestContext({
       anchors: messagesV2.flatMap((message) =>
         message.info.role === 'assistant'
           ? [
               {
                 source: message.info.tokens.usageSource,
+                createdAt: message.info.time.created,
                 status: message.info.status,
                 providerId: message.info.providerID,
                 modelId: message.info.modelID,
@@ -1736,13 +1737,7 @@ export async function runModelRound(input: {
       messages: modelMessages,
       tools: v2Tools ?? [],
     });
-    const requestInputTokens =
-      measuredAnchorTokens ??
-      estimateProviderRequestTokens({
-        system: systemMessages,
-        messages: modelMessages,
-        tools: v2Tools ?? [],
-      });
+    const measuredAnchorTokens = measuredContext?.inputTokens;
 
     const upstreamThinking =
       shouldApplyThinkingConfig && input.route.providerType && thinkingConfig
@@ -1764,9 +1759,20 @@ export async function runModelRound(input: {
           projection,
           budgetDecisions,
           firstHistoryMessageId: messagesV2[0]?.info.id,
+          measuredContext,
           route: input.route,
         });
     if (input.beforeUpstreamCall) {
+      // Previous usage can undercount the current request even when its prefix matches.
+      // For preflight only, keep the complete request estimate as a safety floor.
+      const requestInputTokens = Math.max(
+        measuredAnchorTokens ?? 0,
+        estimateProviderRequestTokens({
+          system: systemMessages,
+          messages: modelMessages,
+          tools: v2Tools ?? [],
+        }),
+      );
       const shouldReload = await input.beforeUpstreamCall(requestInputTokens, requestPrefix);
       if (shouldReload) {
         return runModelRound({ ...input, beforeUpstreamCall: undefined });

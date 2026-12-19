@@ -189,6 +189,23 @@ export const TEAM_CONVERSATION_DUAL_MAIN_FLEX_BASIS = '55%';
  */
 export const TEAM_CONVERSATION_DUAL_MAIN_MIN_WIDTH = 360;
 
+/** 返回团队会话是否应按用户意图打开层级详情侧栏。 */
+export function shouldOpenTeamConversationDetails(input: {
+  compact: boolean;
+  focusedLayer: string | null;
+  isNarrowLayout: boolean;
+  readOnly: boolean;
+  viewMode: ViewMode;
+}): boolean {
+  return Boolean(
+    !input.compact &&
+    !input.readOnly &&
+    !input.isNarrowLayout &&
+    input.viewMode === 'single' &&
+    input.focusedLayer,
+  );
+}
+
 /**
  * 主对话区宽度。
  *

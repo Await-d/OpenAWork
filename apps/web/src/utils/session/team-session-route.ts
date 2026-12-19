@@ -5,8 +5,14 @@ interface TeamSessionRouteGroup {
   readonly workspacePath?: string | null;
 }
 
-export function buildTeamSessionRoute(teamWorkspaceId: string, sessionId: string): string {
-  return `/team/${encodeURIComponent(teamWorkspaceId)}?sessionId=${encodeURIComponent(sessionId)}`;
+export function buildTeamSessionRoute(
+  teamWorkspaceId: string,
+  sessionId: string,
+  options?: { readonly tab?: string | null },
+): string {
+  const base = `/team/${encodeURIComponent(teamWorkspaceId)}?sessionId=${encodeURIComponent(sessionId)}`;
+  const tab = options?.tab?.trim();
+  return tab ? `${base}&tab=${encodeURIComponent(tab)}` : base;
 }
 
 export function resolveTeamSessionFromRoute(input: {

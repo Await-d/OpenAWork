@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta
+      name="description"
+      content="OpenAWork 团队会话视图重构交互原型：对照现状，并对比主线聚焦、角色工作台、任务脉络三种展示方向。"
+    />
+    <title>OpenAWork · 团队会话视图设计提案</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div class="page">
+      <header class="page-header">
+        <div class="page-brand">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 28 28" fill="none">
+              <path
+                d="M14 2.5 23.5 8v12L14 25.5 4.5 20V8L14 2.5Z"
+                stroke="currentColor"
+                stroke-width="1.6"
+              />
+              <path
+                d="M14 8.2 18.7 11v5.6L14 19.4l-4.7-2.8V11L14 8.2Z"
+                fill="currentColor"
+                fill-opacity=".2"
+                stroke="currentColor"
+                stroke-width="1.4"
+              />
+              <circle cx="14" cy="13.8" r="1.6" fill="currentColor" />
+            </svg>
+          </span>
+          <div>
+            <p class="eyebrow">OPENAWORK · TEAM CONVERSATION</p>
+            <h1>团队会话视图 · 设计提案</h1>
+            <p class="page-subtitle">
+              同一份协作现场，四种阅读方式。对照现状，比较信息层级、角色切换与任务脉络的展示效果。
+            </p>
+          </div>
+        </div>
+        <div class="page-badges" aria-label="原型说明">
+          <span class="page-badge"><i class="live-dot"></i>交互原型</span>
+          <span class="page-badge page-badge--muted">独立 Demo · 不改生产代码</span>
+        </div>
+      </header>
+
+      <section class="control-bar" aria-label="原型控制">
+        <div class="mode-tabs" role="tablist" aria-label="展示方案">
+          <button
+            class="mode-tab"
+            type="button"
+            role="tab"
+            id="tab-baseline"
+            data-mode="baseline"
+            aria-selected="false"
+            aria-controls="app"
+            tabindex="-1"
+          >
+            <span class="mode-tab-index">00</span>
+            <span class="mode-tab-label">现状对照</span>
+          </button>
+          <button
+            class="mode-tab"
+            type="button"
+            role="tab"
+            id="tab-focus"
+            data-mode="focus"
+            aria-selected="true"
+            aria-controls="app"
+            tabindex="0"
+          >
+            <span class="mode-tab-index">A</span>
+            <span class="mode-tab-label">主线聚焦</span>
+          </button>
+          <button
+            class="mode-tab"
+            type="button"
+            role="tab"
+            id="tab-roles"
+            data-mode="roles"
+            aria-selected="false"
+            aria-controls="app"
+            tabindex="-1"
+          >
+            <span class="mode-tab-index">B</span>
+            <span class="mode-tab-label">角色工作台</span>
+          </button>
+          <button
+            class="mode-tab"
+            type="button"
+            role="tab"
+            id="tab-flow"
+            data-mode="flow"
+            aria-selected="false"
+            aria-controls="app"
+            tabindex="-1"
+          >
+            <span class="mode-tab-index">C</span>
+            <span class="mode-tab-label">任务脉络</span>
+          </button>
+        </div>
+
+        <div class="viewport-switch" role="group" aria-label="预览宽度">
+          <span class="viewport-label">预览宽度</span>
+          <button
+            class="viewport-btn"
+            type="button"
+            data-viewport="fill"
+            aria-pressed="true"
+            title="自适应容器宽度"
+          >
+            <svg viewBox="0 0 18 18" fill="none" aria-hidden="true">
+              <rect
+                x="2"
+                y="3.5"
+                width="14"
+                height="9"
+                rx="1.6"
+                stroke="currentColor"
+                stroke-width="1.3"
+              />
+              <path
+                d="M6.5 15h5M9 12.5V15"
+                stroke="currentColor"
+                stroke-width="1.3"
+                stroke-linecap="round"
+              />
+            </svg>
+            <span>自适应</span>
+          </button>
+          <button
+            class="viewport-btn"
+            type="button"
+            data-viewport="compact"
+            aria-pressed="false"
+            title="紧凑窗口：920px"
+          >
+            <svg viewBox="0 0 18 18" fill="none" aria-hidden="true">
+              <rect
+                x="2.5"
+                y="3"
+                width="13"
+                height="12"
+                rx="1.8"
+                stroke="currentColor"
+                stroke-width="1.3"
+              />
+              <path d="M2.5 7h13" stroke="currentColor" stroke-width="1.3" />
+            </svg>
+            <span>紧凑 920</span>
+          </button>
+          <button
+            class="viewport-btn"
+            type="button"
+            data-viewport="mobile"
+            aria-pressed="false"
+            title="手机窗口：390px"
+          >
+            <svg viewBox="0 0 18 18" fill="none" aria-hidden="true">
+              <rect
+                x="4.5"
+                y="1.8"
+                width="9"
+                height="14.4"
+                rx="2"
+                stroke="currentColor"
+                stroke-width="1.3"
+              />
+              <path
+                d="M7.6 14.1h2.8"
+                stroke="currentColor"
+                stroke-width="1.3"
+                stroke-linecap="round"
+              />
+            </svg>
+            <span>手机 390</span>
+          </button>
+        </div>
+      </section>
+
+      <section class="scheme-brief" id="scheme-brief" aria-live="polite"></section>
+
+      <main class="stage" id="stage" data-viewport="fill">
+        <div class="app-shell" id="app" role="tabpanel" aria-labelledby="tab-focus"></div>
+      </main>
+
+      <footer class="page-footer">
+        <span>演示数据仅用于视图评审 · 视觉 token 取自 OpenAWork Nebula</span>
+        <span class="page-footer-keys"
+          ><kbd>←</kbd><kbd>→</kbd> 切换方案 · <kbd>Esc</kbd> 关闭抽屉</span
+        >
+      </footer>
+    </div>
+
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+    <noscript>
+      <div class="noscript">此原型需要启用 JavaScript 才能体验视图切换与交互。</div>
+    </noscript>
+    <script src="./app.js" defer></script>
+  </body>
+</html>

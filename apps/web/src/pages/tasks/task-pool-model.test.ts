@@ -1,6 +1,11 @@
 import type { TaskPoolItemView } from '@openAwork/web-client';
 import { describe, expect, it } from 'vitest';
-import { filterTaskPoolItems, taskPoolKindLabel, taskPoolStatusLabel } from './task-pool-model.js';
+import {
+  filterTaskPoolItems,
+  taskPoolItemKey,
+  taskPoolKindLabel,
+  taskPoolStatusLabel,
+} from './task-pool-model.js';
 
 function makeItem(overrides: Partial<TaskPoolItemView> = {}): TaskPoolItemView {
   return {
@@ -24,6 +29,8 @@ describe('task-pool-model', () => {
     expect(taskPoolKindLabel('handoff')).toBe('交接');
     expect(taskPoolKindLabel('dispatch')).toBe('派工单');
     expect(taskPoolStatusLabel('blocked')).toBe('受阻');
+    expect(taskPoolItemKey(makeItem())).toBe('handoff:h-1');
+    expect(taskPoolItemKey({ id: 'h-1', kind: 'dispatch' })).toBe('dispatch:h-1');
   });
 
   it('按标题 / ID / 路径过滤，忽略大小写', () => {

@@ -2965,3 +2965,85 @@
 [data-message-layout='split'] .chat-message-row[data-role='assistant'] .chat-message-main {
   flex: 0 1 65%;
 }
+
+/* ── 用户长输入「文件索引」卡 ────────────────────────────────────────
+ * 网关把超长用户输入写成工作区文件、消息 part 上挂 `metadata.userInputFile`；
+ * 气泡用这张卡代替几万字的原文（原文可展开）。配色全部走主题 token。
+ */
+.chat-user-input-file-index {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+  background: color-mix(in oklch, var(--bg-overlay) 92%, var(--accent) 8%);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.chat-user-input-file-index-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.chat-user-input-file-index-badge {
+  flex: none;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: color-mix(in oklch, var(--accent) 18%, var(--bg-overlay) 82%);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.chat-user-input-file-index-path {
+  overflow: hidden;
+  color: var(--fg-strong);
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-user-input-file-index-meta {
+  color: var(--fg-muted);
+}
+
+.chat-user-input-file-index-hint {
+  margin: 0;
+  color: var(--fg-muted);
+}
+
+.chat-user-input-file-index-outline {
+  display: grid;
+  gap: 2px;
+  margin: 0;
+  padding-left: 18px;
+  color: var(--fg-default);
+}
+
+.chat-user-input-file-index-toggle {
+  justify-self: start;
+  height: 24px;
+  padding: 0 12px;
+  border: 1px solid color-mix(in oklch, var(--accent) 22%, var(--border-default) 78%);
+  border-radius: 12px;
+  background: color-mix(in oklch, var(--bg-overlay) 84%, var(--accent) 16%);
+  color: color-mix(in oklch, var(--accent) 80%, var(--fg-strong) 20%);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.chat-user-input-file-index-toggle:hover,
+.chat-user-input-file-index-toggle:focus-visible {
+  background: color-mix(in oklch, var(--bg-overlay) 76%, var(--accent) 24%);
+  color: var(--accent);
+  outline: none;
+}
+
+.chat-user-input-file-index-original {
+  padding-top: 4px;
+  border-top: 1px solid var(--border-subtle);
+}

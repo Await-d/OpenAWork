@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router';
 import { formatServerDateTime } from '@openAwork/shared';
 import type { TaskPoolItemView, TaskPoolKind, TaskPoolStatusBucket } from '@openAwork/web-client';
@@ -6,6 +6,7 @@ import {
   filterTaskPoolItems,
   TASK_POOL_KIND_OPTIONS,
   TASK_POOL_STATUS_OPTIONS,
+  taskPoolItemKey,
   taskPoolKindLabel,
   taskPoolStatusLabel,
 } from './task-pool-model.js';
@@ -128,9 +129,24 @@ export default function TaskPoolPage() {
   const [kind, setKind] = useState<TaskPoolKind | undefined>(undefined);
   const [status, setStatus] = useState<TaskPoolStatusBucket | undefined>(undefined);
   const [search, setSearch] = useState('');
-  const [selected, setSelected] = useState<TaskPoolItemView | null>(null);
+  const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const pool = useTaskPool({ kind, status });
   const visibleItems = useMemo(() => filterTaskPoolItems(pool.items, search), [pool.items, search]);
+  // 详情按 key 从最新列表派生，避免刷新 / 加载更多后继续展示旧的条目快照。
+  const selected = useMemo(
+    () =>
+      selectedKey
+        ? (pool.items.find((item) => taskPoolItemKey(item) === selectedKey) ?? null)
+        : null,
+    [pool.items, selectedKey],
+  );
+
+  useEffect(() => {
+    if (!selectedKey || pool.loading) return;
+    if (!pool.items.some((item) => taskPoolItemKey(item) === selectedKey)) {
+      setSelectedKey(null);
+    }
+  }, [pool.items, pool.loading, selectedKey]);
 
   return (
     <div className="task-pool-page">
@@ -220,13 +236,14 @@ export default function TaskPoolPage() {
           ) : (
             <ul className="task-pool-list">
               {visibleItems.map((item) => {
-                const active = selected?.kind === item.kind && selected.id === item.id;
+                const itemKey = taskPoolItemKey(item);
+                const active = selectedKey === itemKey;
                 return (
-                  <li key={`${item.kind}:${item.id}`}>
+                  <li key={itemKey}>
                     <button
                       aria-current={active ? 'true' : undefined}
                       className="task-pool-row"
-                      onClick={() => setSelected(item)}
+                      onClick={() => setSelectedKey(itemKey)}
                       type="button"
                     >
                       <span className="task-pool-kind" data-kind={item.kind}>
@@ -263,7 +280,7 @@ export default function TaskPoolPage() {
 
         <TaskPoolDetail
           item={selected}
-          onClose={() => setSelected(null)}
+          onClose={() => setSelectedKey(null)}
           onOpenDispatch={(dispatchId) => navigate(`/dispatches/${dispatchId}`)}
           onOpenSession={(sessionId) => navigate(`/chat/${sessionId}`)}
         />

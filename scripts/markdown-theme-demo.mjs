@@ -6,7 +6,7 @@
  * 真实渲染结果摆在一起，用于人工核对配色是否与主题协调。
  *
  * 关键点是**不复制任何样式或配色逻辑**：
- *   - 主题变量从 apps/web/src/index.css 的 :root 规则里原样抽取；
+ *   - 主题变量从 apps/web/src/styles/theme-tokens.css 的 :root 规则里原样抽取；
  *   - 表格 / 代码块样式从 chat-message.css 里按 `.chat-markdown` 前缀抽取；
  *   - Mermaid 的 themeVariables / themeCSS 直接调用真实的 buildMermaidTheme()；
  *   - 图形渲染使用仓库内真实的 mermaid 依赖（打包成单文件内联，离线可用）。
@@ -24,7 +24,7 @@ const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const OUT_FILE = path.join(ROOT, 'demo', 'markdown-theme-matrix.html');
 const WORK_DIR = path.join(ROOT, 'temp', 'markdown-theme-demo');
 
-const INDEX_CSS = path.join(ROOT, 'apps/web/src/index.css');
+const THEME_TOKENS_CSS = path.join(ROOT, 'apps/web/src/styles/theme-tokens.css');
 const CHAT_CSS = path.join(ROOT, 'apps/web/src/components/chat/message/chat-message.css');
 const TOKENS_TS = path.join(ROOT, 'apps/web/src/components/chat/markdown/theme-tokens.ts');
 const MERMAID_THEME_TS = path.join(ROOT, 'apps/web/src/components/chat/markdown/mermaid-theme.ts');
@@ -219,14 +219,14 @@ async function bundle({ entrySource, entryName, format, global = null, outName }
 async function main() {
   await mkdir(WORK_DIR, { recursive: true });
 
-  const [indexCss, chatCss] = await Promise.all([
-    readFile(INDEX_CSS, 'utf8'),
+  const [themeTokensCss, chatCss] = await Promise.all([
+    readFile(THEME_TOKENS_CSS, 'utf8'),
     readFile(CHAT_CSS, 'utf8'),
   ]);
 
   // ── 1. 主题变量：原样抽取 :root 规则，并把 :root 改写成 .theme-scope，
   //      这样同一页面可以并排展示多套主题。
-  const themeRules = extractTopLevelRules(indexCss)
+  const themeRules = extractTopLevelRules(themeTokensCss)
     .filter((rule) => rule.selector.includes(':root'))
     .map((rule) => ({
       selector: rule.selector.replace(/:root/gu, '.theme-scope'),
@@ -271,7 +271,7 @@ async function main() {
     for (const mode of ['dark', 'light']) {
       const declarations = declarationsByTheme.get(`${style}|${mode}`);
       if (!declarations) {
-        throw new Error(`未在 index.css 中找到主题变量：${style} / ${mode}`);
+        throw new Error(`未在 theme-tokens.css 中找到主题变量：${style} / ${mode}`);
       }
       const tokens = tokensFromDeclarations(declarations, mode, style);
       const theme = buildMermaidTheme(tokens);
@@ -523,7 +523,7 @@ ${markdownCss}
 <body>
 <h1>富内容多主题渲染矩阵</h1>
 <p class="lead">同一份 Markdown 表格与 Mermaid 图表，在 18 套主题 × 明暗模式下的真实渲染结果。
-主题变量取自 <code>index.css</code>，富内容样式取自 <code>chat-message.css</code>，
+主题变量取自 <code>styles/theme-tokens.css</code>，富内容样式取自 <code>chat-message.css</code>，
 图表配色由 <code>buildMermaidTheme()</code> 实时计算，均非手写副本。</p>
 
 <main class="matrix">

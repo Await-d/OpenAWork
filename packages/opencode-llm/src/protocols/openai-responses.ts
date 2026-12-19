@@ -1000,6 +1000,12 @@ const RETRYABLE_ERROR_CODES = new Set([
   'overloaded',
 ]);
 
+const transientErrorCode = (code: string): boolean => {
+  if (!/^\d+$/.test(code)) return false;
+  const status = Number(code);
+  return status >= 500 || status === 408 || status === 429;
+};
+
 const providerError = (event: OpenAIResponsesEvent, fallback: string) => {
   const code = event.code || event.error?.code || event.response?.error?.code || undefined;
   const message = providerErrorMessage(event, fallback);
@@ -1009,7 +1015,7 @@ const providerError = (event: OpenAIResponsesEvent, fallback: string) => {
       code === 'context_length_exceeded'
         ? 'context-overflow'
         : providerFailureClassification(message),
-    retryable: code !== undefined && RETRYABLE_ERROR_CODES.has(code),
+    retryable: code !== undefined && (RETRYABLE_ERROR_CODES.has(code) || transientErrorCode(code)),
   });
 };
 

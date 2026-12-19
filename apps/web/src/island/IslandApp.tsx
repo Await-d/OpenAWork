@@ -4,6 +4,12 @@ import { IslandPill } from './island-pill.js';
 import { hasIslandBridge, islandInvoke, islandListen } from './island-bridge.js';
 import { useIslandStore } from './island-store.js';
 import {
+  applyIslandTheme,
+  isIslandThemeStorageKey,
+  normalizeIslandThemePayload,
+  resolveIslandTheme,
+} from './island-theme.js';
+import {
   ISLAND_DEFAULT_ANCHOR_RATIO,
   clampAnchorRatio,
   normalizeAgentState,
@@ -18,6 +24,8 @@ interface IslandStateResponse {
   enabled?: boolean;
   visible?: boolean;
   expanded?: boolean;
+  /** 主窗口最近一次上报的主题；尚未上报时为空。 */
+  theme?: unknown;
 }
 
 /** Rust `island_get_anchor` 返回值。 */
@@ -56,14 +64,14 @@ function readFiniteNumber(value: unknown, fallback: number): number {
  *
  * 职责:
  * - 订阅 Rust 转发的事件(`island:agent-state` / `gateway:health`),上报宿主就绪;
+ * - 订阅主题事件(`island:theme-changed` / `theme-changed`)并跟随用户主题;
  * - 驱动展开 / 折叠(窗口尺寸补间在 Rust 侧,这里只切 `is-expanded` 类);
  * - 沿顶部拖动改锚点(`island_set_anchor`)、双击复位居中、打开会话。
  */
-/** 回读浮岛展开状态；失败时只记日志并返回 null（与原 try/catch 语义一致）。 */
-async function readIslandExpandedOnce(): Promise<boolean | null> {
+/** 回读浮岛状态；失败时只记日志并返回 null（与原 try/catch 语义一致）。 */
+async function readIslandStateOnce(): Promise<IslandStateResponse | null> {
   try {
-    const snapshot = await islandInvoke<IslandStateResponse>('island_get_state');
-    return snapshot.expanded === true;
+    return await islandInvoke<IslandStateResponse>('island_get_state');
   } catch (error: unknown) {
     console.warn('[island] 回读状态失败', error);
     return null;
@@ -139,9 +147,16 @@ export function IslandApp() {
 
     const bootstrap = async (): Promise<void> => {
       // 三处 try/catch 下沉到模块级助手（见其注释）。
-      const expandedState = await readIslandExpandedOnce();
-      if (!disposed && expandedState === true) {
-        setExpanded(true);
+      const snapshot = await readIslandStateOnce();
+      if (!disposed && snapshot) {
+        if (snapshot.expanded === true) {
+          setExpanded(true);
+        }
+        // 主窗口可能先于浮窗挂载并上报了主题：以 Rust 缓存为准覆盖本地读取结果。
+        const theme = normalizeIslandThemePayload(snapshot.theme);
+        if (theme) {
+          applyIslandTheme(theme);
+        }
       }
       const anchor = await readIslandAnchorOnce();
       if (!disposed && anchor) {
@@ -165,11 +180,47 @@ export function IslandApp() {
       applyGatewayHealth(normalizeGatewayHealth(payload));
     }).then(register);
 
+    // 主窗口切换主题 → Rust 转发已解析的 style + mode。
+    void islandListen<unknown>('island:theme-changed', (payload) => {
+      const theme = normalizeIslandThemePayload(payload);
+      if (theme) {
+        applyIslandTheme(theme);
+      }
+    }).then(register);
+
+    // 系统明暗切换（Rust 全局广播）：按本地偏好重新解析，system 模式下立即跟随。
+    void islandListen<string>('theme-changed', () => {
+      applyIslandTheme(resolveIslandTheme());
+    }).then(register);
+
     return () => {
       disposed = true;
       unlisteners.forEach((unlisten) => unlisten());
     };
   }, [applyAgentState, applyGatewayHealth, setExpanded]);
+
+  // 跨窗口 localStorage 变更 / 系统配色变化：兜底重读主题（storage 事件在部分
+  // WebView 平台不跨窗口派发，主链路仍是上面的 Rust 事件）。
+  useEffect(() => {
+    const handleStorage = (event: StorageEvent): void => {
+      if (isIslandThemeStorageKey(event.key)) {
+        applyIslandTheme(resolveIslandTheme());
+      }
+    };
+    window.addEventListener('storage', handleStorage);
+    const media =
+      typeof window.matchMedia === 'function'
+        ? window.matchMedia('(prefers-color-scheme: light)')
+        : null;
+    const handleSchemeChange = (): void => {
+      applyIslandTheme(resolveIslandTheme());
+    };
+    media?.addEventListener?.('change', handleSchemeChange);
+    return () => {
+      window.removeEventListener('storage', handleStorage);
+      media?.removeEventListener?.('change', handleSchemeChange);
+    };
+  }, []);
 
   useEffect(() => {
     return () => {

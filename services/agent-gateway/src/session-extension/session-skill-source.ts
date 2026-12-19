@@ -3,9 +3,9 @@
  *
  * 两条边界必须在这里一次说清、且只在这里说：
  *
- * 1. **首期只支持已配置注册源的 prompt / manifest 型技能。**
- *    `github:` / `claude-marketplace:` 前缀与本地目录安装仍走设置页——
- *    它们的获取链（zipball / 目录扫描）与注册源不同，且需要更多信任确认。
+ * 1. **支持已配置注册源、`github:` / `claude-marketplace:` 前缀与 `local:<目录路径>` 技能**
+ *    （与 HTTP 安装同一条解析链 `resolveSpecialSkillInstall`）。本地目录仍受工作区路径
+ *    边界校验：只能安装已配置工作区范围内的目录，且需存在合法的 `skill.yaml`。
  * 2. **不承诺「脚本与依赖已部署」。** 现有安装链拿到的是 manifest（`SkillManifest`
  *    只有 capabilities / permissions / mcp / references），并不会把 skill 仓库里的
  *    文件解压到某个可执行目录。声明了 `references`（需要读本地文件）或内嵌 stdio
@@ -15,11 +15,14 @@
  * 重新计算摘要并比对，避免「审批 A、执行 B」。
  */
 
-import { createRegistryClient } from '../routes/skills.js';
+import {
+  createRegistryClient,
+  dedupeSkillEntries,
+  filterSkillEntries,
+  resolveSpecialSkillInstall,
+  searchBuiltInSkillCatalog,
+} from '../routes/skills.js';
 import { computeSessionExtensionDigest } from './session-extension-store.js';
-
-/** 首期不支持的安装来源前缀（与 `skill_manage` v1 的边界一致）。 */
-const UNSUPPORTED_INSTALL_PREFIXES = ['github:', 'claude-marketplace:', 'local:'] as const;
 
 export interface SessionSkillProposal {
   readonly skillId: string;
@@ -60,7 +63,7 @@ function readString(record: Record<string, unknown>, key: string): string | null
 }
 
 /**
- * 搜索已配置注册源里的技能。
+ * 搜索技能：已配置注册源 + 内置 GitHub 源 + Claude 市场 + 内置技能（与 `/skills/search` 同源）。
  *
  * 只返回**未安装也可见**的候选，供模型向用户复述来源；实际安装必须再走
  * `prepareSessionSkillInstall` 重新取一次内容（搜索结果里的 manifest 可能是
@@ -72,11 +75,21 @@ export async function searchSessionSkills(params: {
   limit?: number;
 }): Promise<SessionSkillSearchHit[]> {
   const client = createRegistryClient(params.userId);
-  const entries = await client.search({
-    query: params.query,
-    limit: params.limit ?? 20,
-  });
-  return entries.map((entry) => ({
+  const [registryEntries, builtInEntries] = await Promise.all([
+    client
+      .search({
+        query: params.query,
+        limit: params.limit ?? 20,
+      })
+      .catch(() => []),
+    searchBuiltInSkillCatalog({ query: params.query }),
+  ]);
+  const merged = filterSkillEntries(
+    dedupeSkillEntries([...registryEntries, ...builtInEntries]),
+    params.query,
+  );
+  const limited = params.limit ? merged.slice(0, params.limit) : merged;
+  return limited.map((entry) => ({
     skillId: entry.id,
     sourceId: entry.sourceId,
     displayName: entry.displayName || entry.name,
@@ -89,8 +102,8 @@ export async function searchSessionSkills(params: {
 /**
  * 取一次**新鲜**的技能内容并产出快照提案。
  *
- * 走与 HTTP 安装 / `skill_manage` 完全相同的注册源客户端，保证「对话里看到的」
- * 与「设置页装到的」是同一份内容。
+ * 走与 HTTP 安装 / `skill_manage` 完全相同的解析链（特殊来源 `resolveSpecialSkillInstall`，
+ * 其余走注册源客户端），保证「对话里看到的」与「设置页装到的」是同一份内容。
  */
 export async function prepareSessionSkillInstall(params: {
   userId: string;
@@ -102,18 +115,19 @@ export async function prepareSessionSkillInstall(params: {
     throw new Error('缺少 skillId。');
   }
 
-  const unsupported = UNSUPPORTED_INSTALL_PREFIXES.find((prefix) => skillId.startsWith(prefix));
-  if (unsupported) {
-    throw new Error(`"${unsupported}" 来源的技能暂不支持在会话内安装，请在设置页 → 技能 中安装。`);
+  const special = await resolveSpecialSkillInstall({ skillId, sourceId: params.sourceId });
+  let record: { skillId: string; sourceId: string; manifest: unknown };
+  if (special) {
+    record = special;
+  } else {
+    const client = createRegistryClient(params.userId);
+    record = await client.install(skillId, {
+      sourceId: params.sourceId,
+      skipSignatureVerification: true,
+    });
   }
 
-  const client = createRegistryClient(params.userId);
-  const record = await client.install(skillId, {
-    sourceId: params.sourceId,
-    skipSignatureVerification: true,
-  });
-
-  const manifest = record.manifest as unknown;
+  const manifest = record.manifest;
   const manifestRecord = asRecord(manifest);
   const warnings: string[] = [];
 

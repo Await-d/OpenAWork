@@ -206,7 +206,21 @@ function hasNetworkErrorMessage(info: ClassifyInput): boolean {
     lower.includes('terminated') ||
     lower.includes('request timed out') ||
     lower.includes('timed out') ||
-    lower.includes('timeout')
+    lower.includes('timeout') ||
+    // 中文中转 / 网关的超时与断流文案（例如
+    // `504: 上游流式响应长时间无数据返回，已终止本次请求`）。
+    lower.includes('长时间无数据') ||
+    lower.includes('无数据返回') ||
+    lower.includes('流式连接') ||
+    lower.includes('连接中断') ||
+    lower.includes('连接已中断') ||
+    lower.includes('网络波动') ||
+    lower.includes('网络异常') ||
+    lower.includes('网络错误') ||
+    lower.includes('请求超时') ||
+    lower.includes('响应超时') ||
+    lower.includes('超时') ||
+    lower.includes('已终止本次请求')
   );
 }
 
@@ -220,6 +234,21 @@ function buildNetworkClassification(info: ClassifyInput): UpstreamRetryClassific
 }
 
 /**
+ * 从错误消息前缀解析 HTTP 状态码。
+ *
+ * 流内 error 帧的 label 形如 `504: 上游流式响应长时间无数据返回，已终止本次请求`
+ * （协议 mapper 把 `code` 与 `message` 用 `: ` 拼接），状态码不在结构化字段里，
+ * 只能从前缀还原 —— 否则这类 5xx 会掉进 `unknown / retryable: false`。
+ */
+function statusFromMessage(message: string | undefined): number | undefined {
+  if (message === undefined) return undefined;
+  const match = /^\s*(?:http\s*)?([1-5]\d{2})\s*[:：]/i.exec(message);
+  if (match === null) return undefined;
+  const code = Number(match[1]);
+  return Number.isFinite(code) ? code : undefined;
+}
+
+/**
  * Classify an upstream error into a stable retry category.
  *
  * Returns `undefined` for context-overflow errors — those must never
@@ -229,7 +258,7 @@ function buildNetworkClassification(info: ClassifyInput): UpstreamRetryClassific
  */
 export function classifyUpstreamError(error: unknown): UpstreamRetryClassification {
   const info = readClassifyInput(error);
-  const status = info.statusCode;
+  const status = info.statusCode ?? statusFromMessage(info.message);
 
   // Transport-level connection failures detected via error code take
   // precedence: a real socket/DNS/timeout failure is unambiguous and
@@ -261,7 +290,12 @@ export function classifyUpstreamError(error: unknown): UpstreamRetryClassificati
   if (
     lower.includes('overloaded') ||
     lower.includes('exhausted') ||
-    lower.includes('unavailable')
+    lower.includes('unavailable') ||
+    lower.includes('过载') ||
+    lower.includes('服务繁忙') ||
+    lower.includes('系统繁忙') ||
+    lower.includes('暂时不可用') ||
+    lower.includes('服务不可用')
   ) {
     return {
       retryable: true,

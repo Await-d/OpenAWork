@@ -1,4 +1,4 @@
-import { ESTIMATED_IMAGE_TOKENS } from '@openAwork/shared';
+import { ESTIMATED_IMAGE_TOKENS, buildUserInputFileIndexText } from '@openAwork/shared';
 import type { ChatMessage } from './message-model.js';
 import { estimateTokenCount } from './message-coercion.js';
 import { parseInputImageAttachments } from './message-content.js';
@@ -279,6 +279,15 @@ function computeContextMessageTokens(message: ChatMessage): number {
       return 0;
     }
     return estimateTokenCount(`What did we do so far?\n\n${compaction.summary}`);
+  }
+
+  // 用户长输入自动落盘后，模型实际看到的是文件索引而不是原文：上下文用量必须与
+  // 模型视图同口径，否则用量条按原文长度虚高（用户会以为「原文还是发出去了」）。
+  if (message.role === 'user' && message.userInputFile) {
+    return (
+      estimateTokenCount(buildUserInputFileIndexText(message.userInputFile)) +
+      estimateMediaTokens(message)
+    );
   }
 
   if (message.role === 'assistant') {

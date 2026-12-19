@@ -21,9 +21,9 @@ const PANELS: PanelItem[] = [
     id: '1',
     icon: 'color-palette-outline',
     title: '主题与外观',
-    desc: '切换亮色/暗色主题、字体大小',
+    desc: '查看显示与外观偏好',
     color: colors.accent,
-    route: '/settings',
+    route: '/settings/display',
   },
   {
     id: '2',

@@ -124,10 +124,11 @@ function seedSession(
   sessionId = SESSION_ID,
   metadata: Record<string, unknown> = {},
   status = 'idle',
+  userId = USER_ID,
 ) {
   dbModule.sqliteRun(
     "INSERT INTO sessions (id, user_id, title, metadata_json, state_status) VALUES (?, ?, 's', ?, ?)",
-    [sessionId, USER_ID, JSON.stringify(metadata), status],
+    [sessionId, userId, JSON.stringify(metadata), status],
   );
 }
 
@@ -423,6 +424,32 @@ describe('worktree 导入 / 列表 / 清理', () => {
     });
     expect(cleaned.statusCode).toBe(409);
     expect(cleaned.json<{ code: string }>().code).toBe('worktree_in_use');
+  });
+
+  it('另一个用户的会话绑定同一 worktree 时也拒绝清理（worktree_in_use）', async () => {
+    const worktree = await addWorktree();
+    seedSession(SESSION_ID);
+    seedSession(OTHER_SESSION_ID, {}, 'idle', OTHER_USER_ID);
+    for (const [sessionId, userId] of [
+      [SESSION_ID, USER_ID],
+      [OTHER_SESSION_ID, OTHER_USER_ID],
+    ] as const) {
+      const response = await app.inject({
+        headers: authHeaders(userId),
+        method: 'POST',
+        url: `/sessions/${sessionId}/workspace/import-worktree`,
+        payload: { path: worktree.path },
+      });
+      expect(response.statusCode).toBe(200);
+    }
+    const cleaned = await app.inject({
+      headers: authHeaders(USER_ID),
+      method: 'POST',
+      url: `/sessions/${SESSION_ID}/workspace/worktree/cleanup`,
+    });
+    expect(cleaned.statusCode).toBe(409);
+    expect(cleaned.json<{ code: string }>().code).toBe('worktree_in_use');
+    expect(existsSync(worktree.path)).toBe(true);
   });
 
   it('service 层拒绝越界 / 不存在路径', async () => {

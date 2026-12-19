@@ -125,6 +125,8 @@ export type CompetitionErrorCode =
   | 'competition_active_limit'
   | 'competition_running'
   | 'competition_invalid_request'
+  | 'competition_candidate_unavailable'
+  | 'competition_operation_in_progress'
   | 'competition_candidate_not_found'
   | 'competition_candidate_not_selectable'
   | 'competition_already_chosen'
@@ -214,6 +216,37 @@ interface CompetitionEntry {
 }
 
 const competitionsById = new Map<string, CompetitionEntry>();
+
+// 同一竞赛 / 同一仓库上的 choose 与 cleanup 可能同时操作主仓库（git merge /
+// git worktree remove / branch -D），必须串行化；冲突时以 409 快速失败。
+const activeCompetitionOperations = new Map<string, symbol>();
+
+function acquireCompetitionOperation(input: {
+  competitionId: string;
+  repoRoot: string;
+  operation: 'choose' | 'cleanup';
+}): () => void {
+  const keys = [`competition:${input.competitionId}`, `repo:${input.repoRoot}`];
+  if (keys.some((key) => activeCompetitionOperations.has(key))) {
+    throw new CompetitionError(
+      'competition_operation_in_progress',
+      409,
+      '该隔离竞赛或仓库正在执行其它操作，请稍后重试。',
+    );
+  }
+  const token = Symbol(input.operation);
+  for (const key of keys) activeCompetitionOperations.set(key, token);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    for (const key of keys) {
+      if (activeCompetitionOperations.get(key) === token) {
+        activeCompetitionOperations.delete(key);
+      }
+    }
+  };
+}
 
 function errorMessage(error: unknown): string {
   if (error instanceof Error && error.message.length > 0) return error.message;
@@ -493,7 +526,17 @@ function buildGitAddArgs(excludePaths: readonly string[]): string[] {
   const args: string[] = ['add', '-A'];
   const safeExcludes = excludePaths.filter((entry) => entry.length > 0);
   if (safeExcludes.length > 0) {
-    args.push('--', '.', ...safeExcludes.map((entry) => `:(exclude,top,literal)${entry}`));
+    const excludes: string[] = [];
+    for (const entry of safeExcludes) {
+      if (/[*?]/.test(entry)) {
+        // glob pathspec 只匹配目录本身，不会自动把目录内文件当命中；同时排除其下内容。
+        excludes.push(`:(exclude,top,glob)${entry}`);
+        excludes.push(`:(exclude,top,glob)${entry}/**`);
+      } else {
+        excludes.push(`:(exclude,top,literal)${entry}`);
+      }
+    }
+    args.push('--', '.', ...excludes);
   }
   return args;
 }
@@ -778,6 +821,23 @@ export async function startIsolatedCompetition(
   const deps = input.deps ?? {};
   const runner = deps.runner ?? defaultGitRunner;
   const now = deps.now ?? (() => Date.now());
+  const modelOptions = deps.modelOptions ?? (await listCompareModelOptions(input.userId));
+  const optionByKey = new Map(
+    modelOptions.map((option) => [`${option.providerId}\u0000${option.modelId}`, option]),
+  );
+  const unavailableCandidates = candidates.filter(
+    (candidate) => !optionByKey.has(`${candidate.providerId}\u0000${candidate.modelId}`),
+  );
+  if (unavailableCandidates.length > 0) {
+    const labels = unavailableCandidates
+      .map((candidate) => `${candidate.providerId} / ${candidate.modelId}`)
+      .join('、');
+    throw new CompetitionError(
+      'competition_candidate_unavailable',
+      400,
+      `模型不可用或未配置：${labels}。请选择已启用且可用的模型后重试。`,
+    );
+  }
   const activeForUser = [...competitionsById.values()].filter(
     (entry) => entry.record.userId === input.userId && entry.record.status === 'running',
   ).length;
@@ -790,10 +850,6 @@ export async function startIsolatedCompetition(
   }
   const repoRoot = await resolveCompetitionRepoRoot(runner, input.repoRoot);
   const { baseRef, baseCommit } = await resolveCompetitionBaseRef(runner, repoRoot, input.baseRef);
-  const modelOptions = deps.modelOptions ?? (await listCompareModelOptions(input.userId));
-  const optionByKey = new Map(
-    modelOptions.map((option) => [`${option.providerId}\u0000${option.modelId}`, option]),
-  );
   const createdAt = new Date(now()).toISOString();
   const record: CompetitionRecord = {
     id: deps.id ?? randomUUID(),
@@ -943,15 +999,19 @@ async function cleanupSingleCandidate(input: {
   return { removed: false, error: candidate.cleanupError };
 }
 
-export async function cleanupCompetitionWorktrees(input: {
+interface CleanupCompetitionInput {
   userId: string;
   competitionId: string;
   keepCandidateId?: string;
   includeChosen?: boolean;
   runner?: GitRunner;
   now?: () => number;
-}): Promise<CompetitionCleanupResult> {
-  const entry = getOwnedEntry(input.userId, input.competitionId);
+}
+
+async function performCleanupCompetitionWorktrees(
+  input: CleanupCompetitionInput,
+  entry: CompetitionEntry,
+): Promise<CompetitionCleanupResult> {
   const record = entry.record;
   if (record.status === 'running') {
     throw new CompetitionError(
@@ -995,7 +1055,23 @@ export async function cleanupCompetitionWorktrees(input: {
   };
 }
 
-export async function chooseIsolatedCompetitionCandidate(input: {
+export async function cleanupCompetitionWorktrees(
+  input: CleanupCompetitionInput,
+): Promise<CompetitionCleanupResult> {
+  const entry = getOwnedEntry(input.userId, input.competitionId);
+  const release = acquireCompetitionOperation({
+    competitionId: input.competitionId,
+    repoRoot: entry.record.repoRoot,
+    operation: 'cleanup',
+  });
+  try {
+    return await performCleanupCompetitionWorktrees(input, entry);
+  } finally {
+    release();
+  }
+}
+
+interface ChooseCompetitionInput {
   userId: string;
   competitionId: string;
   candidateId: string;
@@ -1003,8 +1079,12 @@ export async function chooseIsolatedCompetitionCandidate(input: {
   commitMessage?: string;
   runner?: GitRunner;
   now?: () => number;
-}): Promise<CompetitionCleanupResult & { merged: boolean }> {
-  const entry = getOwnedEntry(input.userId, input.competitionId);
+}
+
+async function performChooseIsolatedCompetitionCandidate(
+  input: ChooseCompetitionInput,
+  entry: CompetitionEntry,
+): Promise<CompetitionCleanupResult & { merged: boolean }> {
   const record = entry.record;
   if (record.status === 'running') {
     throw new CompetitionError('competition_running', 409, '隔离竞赛仍在运行中，尚不能选优合并。');
@@ -1154,13 +1234,16 @@ export async function chooseIsolatedCompetitionCandidate(input: {
     touch(record, now);
   }
   if (input.cleanupUnselected === true) {
-    const cleanup = await cleanupCompetitionWorktrees({
-      userId: input.userId,
-      competitionId: input.competitionId,
-      keepCandidateId: candidate.id,
-      runner,
-      now,
-    });
+    const cleanup = await performCleanupCompetitionWorktrees(
+      {
+        userId: input.userId,
+        competitionId: input.competitionId,
+        keepCandidateId: candidate.id,
+        runner,
+        now,
+      },
+      entry,
+    );
     return { ...cleanup, merged: record.mergeStatus !== null };
   }
   return {
@@ -1170,6 +1253,22 @@ export async function chooseIsolatedCompetitionCandidate(input: {
     errors: [],
     merged: record.mergeStatus !== null,
   };
+}
+
+export async function chooseIsolatedCompetitionCandidate(
+  input: ChooseCompetitionInput,
+): Promise<CompetitionCleanupResult & { merged: boolean }> {
+  const entry = getOwnedEntry(input.userId, input.competitionId);
+  const release = acquireCompetitionOperation({
+    competitionId: input.competitionId,
+    repoRoot: entry.record.repoRoot,
+    operation: 'choose',
+  });
+  try {
+    return await performChooseIsolatedCompetitionCandidate(input, entry);
+  } finally {
+    release();
+  }
 }
 
 /** 仅供测试：等待某场竞赛的后台编排收敛（不存在 / 已结束立即返回）。 */
@@ -1185,6 +1284,7 @@ export function __resetCompetitionsForTests(): void {
     entry.controller.abort();
   }
   competitionsById.clear();
+  activeCompetitionOperations.clear();
 }
 
 export function __activeCompetitionCountForTests(): number {

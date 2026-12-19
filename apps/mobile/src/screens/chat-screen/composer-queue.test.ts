@@ -15,7 +15,13 @@ import {
 } from './composer-queue';
 
 function item(id: string, text = `text-${id}`, enqueuedAt = 1): QueuedComposerMessage {
-  return { enqueuedAt, id, text };
+  return {
+    attachmentItems: [],
+    enqueuedAt,
+    id,
+    requiresAttachmentRebind: false,
+    text,
+  };
 }
 
 function queueOf(...ids: string[]): QueuedComposerMessage[] {
@@ -184,7 +190,7 @@ describe('headOfQueue', () => {
 });
 
 describe('toQueuedComposerMessage', () => {
-  it('只保留 id / 文本 / 入队时刻，附件与投递语义不进本地形状', () => {
+  it('保留附件元数据与投递所需标记，丢弃投递语义', () => {
     expect(
       toQueuedComposerMessage({
         attachmentItems: [
@@ -193,10 +199,37 @@ describe('toQueuedComposerMessage', () => {
         deliveryMode: 'steering',
         enqueuedAt: 123,
         id: 'q-1',
-        requiresAttachmentRebind: true,
+        requiresAttachmentRebind: false,
         text: '排队的一句话',
       }),
-    ).toEqual({ enqueuedAt: 123, id: 'q-1', text: '排队的一句话' });
+    ).toEqual({
+      attachmentItems: [
+        { id: 'att-1', name: 'a.png', sizeBytes: 10, type: 'image', artifactId: 'art-1' },
+      ],
+      enqueuedAt: 123,
+      id: 'q-1',
+      requiresAttachmentRebind: false,
+      text: '排队的一句话',
+    });
+  });
+
+  it('附件缺少 artifactId 时强制标记需重新选择附件', () => {
+    expect(
+      toQueuedComposerMessage({
+        attachmentItems: [{ id: 'att-2', name: 'b.pdf', sizeBytes: 20, type: 'file' }],
+        deliveryMode: 'queued',
+        enqueuedAt: 1,
+        id: 'q-3',
+        requiresAttachmentRebind: false,
+        text: '带附件',
+      }),
+    ).toEqual({
+      attachmentItems: [{ id: 'att-2', name: 'b.pdf', sizeBytes: 20, type: 'file' }],
+      enqueuedAt: 1,
+      id: 'q-3',
+      requiresAttachmentRebind: true,
+      text: '带附件',
+    });
   });
 
   it('文本为空也保留条目（纯附件消息的遗留项不能凭空消失）', () => {
@@ -209,7 +242,13 @@ describe('toQueuedComposerMessage', () => {
         requiresAttachmentRebind: false,
         text: '',
       }),
-    ).toEqual({ enqueuedAt: 1, id: 'q-2', text: '' });
+    ).toEqual({
+      attachmentItems: [],
+      enqueuedAt: 1,
+      id: 'q-2',
+      requiresAttachmentRebind: false,
+      text: '',
+    });
   });
 });
 

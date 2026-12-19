@@ -52,6 +52,8 @@ import {
 import { useTeamWorkspaceState } from '../hooks/use-team-workspace-state.js';
 import { useTeamWorkspaceSnapshotState } from '../hooks/use-team-workspace-snapshot-state.js';
 import { useTeamSessionViewState } from '../hooks/use-team-session-view-state.js';
+import { useTeamDeepLinkTab } from '../hooks/use-team-deep-link-tab.js';
+import { useTeamRouteSessionSync } from '../hooks/use-team-route-session-sync.js';
 import { useTeamMiddleArea } from '../hooks/use-team-middle-area.js';
 import { useTeamEditorOverlay } from '../hooks/use-team-editor-overlay.js';
 import { useTeamOfficeScene } from '../hooks/use-team-office-scene.js';
@@ -134,7 +136,6 @@ import { TeamPageOfficeScene } from './TeamPageOfficeScene.js';
 import { TeamFusionSuperbarSummary } from './TeamFusionSuperbarSummary.js';
 import {
   buildTeamSessionRoute,
-  resolveTeamSessionFromRoute,
   resolveTeamSessionWorkspacePath,
   resolveTeamWorkspaceIdForWorkspacePath,
 } from '../../../utils/session/team-session-route.js';
@@ -337,6 +338,25 @@ export default function TeamPageV2() {
     workspaces: workspaceState.workspaces,
     onWorkspacesChanged: workspaceState.refresh,
   });
+  const clearFocusedHandoff = useCallback(() => {
+    setFocusedHandoffId(null);
+  }, []);
+  useTeamRouteSessionSync({
+    active: pageActive,
+    defaultSessionId: data.defaultSelectedTeamId,
+    groups: data.workspaceGroups,
+    navigate,
+    onSessionSwitch: clearFocusedHandoff,
+    searchParams,
+    selectTeam: data.selectTeam,
+    selectedTeamId,
+    setSearchParams,
+    setSelectedTeamId,
+    teamWorkspaceId,
+    userSelectedTeamRef,
+    workspaces: workspaceState.workspaces,
+  });
+  useTeamDeepLinkTab({ searchParams, setSearchParams, selectedTeamId, setMiddleTab });
 
   // `/team` 仍保留欢迎页；`/team/:workspaceId` 则恢复 URL 指定的会话，
   // 旧链接没有 sessionId 时回退到当前工作区默认根会话。
@@ -379,54 +399,6 @@ export default function TeamPageV2() {
     setDrawerVisible(false);
     setDrawerTarget(null);
   }, [data.sessions, drawerTarget, selectedTeamId, setDrawerTarget, setDrawerVisible]);
-
-  useEffect(() => {
-    if (selectedTeamId || !data.workspaceGroups.length) {
-      return;
-    }
-    const requestedSessionId = searchParams.get('sessionId');
-    const routeSessionId = resolveTeamSessionFromRoute({
-      defaultSessionId: teamWorkspaceId ? data.defaultSelectedTeamId : '',
-      groups: data.workspaceGroups,
-      requestedSessionId,
-    });
-    if (!routeSessionId) {
-      return;
-    }
-    userSelectedTeamRef.current = true;
-    setSelectedTeamId(routeSessionId);
-    data.selectTeam(routeSessionId);
-    if (!teamWorkspaceId) {
-      // /team 入口下 URL 缺少工作区 id：反推会话归属的工作区并写入路径，
-      // 否则刷新会退回到默认欢迎页。反推失败时退回只规范化 sessionId。
-      const derivedWorkspaceId = resolveTeamWorkspaceIdForWorkspacePath({
-        workspacePath: resolveTeamSessionWorkspacePath({
-          groups: data.workspaceGroups,
-          sessionId: routeSessionId,
-        }),
-        workspaces: workspaceState.workspaces,
-      });
-      if (derivedWorkspaceId) {
-        navigate(buildTeamSessionRoute(derivedWorkspaceId, routeSessionId), { replace: true });
-        return;
-      }
-    }
-    if (requestedSessionId !== routeSessionId) {
-      const nextSearchParams = new URLSearchParams(searchParams);
-      nextSearchParams.set('sessionId', routeSessionId);
-      setSearchParams(nextSearchParams, { replace: true });
-    }
-  }, [
-    data.defaultSelectedTeamId,
-    data.selectTeam,
-    data.workspaceGroups,
-    navigate,
-    searchParams,
-    selectedTeamId,
-    setSearchParams,
-    teamWorkspaceId,
-    workspaceState.workspaces,
-  ]);
 
   useEffect(() => {
     if (!selectedAgentId && data.defaultSelectedAgentId) {

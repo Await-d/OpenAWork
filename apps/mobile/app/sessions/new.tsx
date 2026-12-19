@@ -13,6 +13,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { useAuthStore } from '../../src/store/auth';
 import { createSessionsClient } from '@openAwork/web-client';
 import { upsertSession } from '../../src/db/session-store';
+import { setPendingInputInsert } from '../../src/chat/pending-input-insert';
 import { colors } from '../../src/theme/colors';
 import { radii } from '../../src/theme/radii';
 import { textPresets } from '../../src/theme/typography';
@@ -25,6 +26,7 @@ const TEMPLATES = [
     icon: 'document-outline' as const,
     title: '空白会话',
     desc: '从零开始自由对话',
+    starter: '',
     color: colors.accent,
   },
   {
@@ -32,6 +34,7 @@ const TEMPLATES = [
     icon: 'code-slash-outline' as const,
     title: '编程协作',
     desc: '代码审查、Debug、架构讨论',
+    starter: '请复盘以下代码，指出潜在问题并给出改进建议：\n',
     color: colors.aux,
   },
   {
@@ -39,6 +42,7 @@ const TEMPLATES = [
     icon: 'image-outline' as const,
     title: '图片创作',
     desc: 'AI 生成图片、编辑、变体',
+    starter: '请描述想生成的图片画面、风格与尺寸：\n',
     color: colors.contrast,
   },
   {
@@ -46,6 +50,7 @@ const TEMPLATES = [
     icon: 'search-outline' as const,
     title: '研究分析',
     desc: '资料整理、数据分析、报告',
+    starter: '请帮我分析这份资料，提炼关键结论与可执行待办：\n',
     color: colors.success,
   },
 ] as const;
@@ -77,7 +82,14 @@ export default function NewSessionScreen() {
           updated_at: Date.now(),
           // 新建会话必然空闲：网关在起流时才写 running。
           state_status: 'idle',
+          last_turn_status: null,
+          pinned: 0,
         });
+        // 模板选择落到首条输入草稿：用户进入会话即可继续编辑发送，而不是只高亮一张卡。
+        const template = TEMPLATES.find((item) => item.id === selectedTemplate);
+        if (template && template.starter.length > 0) {
+          setPendingInputInsert(session.id, template.starter);
+        }
         router.replace(`/chat/${session.id}`);
       }
     } catch {

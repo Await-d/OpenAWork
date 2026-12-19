@@ -18,6 +18,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createComposerQueueClient, createRandomUuid } from '@openAwork/web-client';
+import type { ComposerQueueAttachment } from '@openAwork/web-client';
 import {
   appendQueuedMessage,
   headOfQueue,
@@ -69,15 +70,15 @@ export interface UseComposerQueueOptions {
   pendingQuestionCount?: number;
   sessionId: string;
   /**
-   * 把队列里的一条文本真正发出去。返回 `false` 表示没发成——此时条目必须保留，
-   * 否则用户消息会静默消失。
+   * 把队列里的一条消息（文本 + 附件元数据）真正发出去。返回 `false` 表示没发成——
+   * 此时条目必须保留，否则用户消息会静默消失。
    */
-  sendQueuedMessage: (text: string) => Promise<boolean>;
+  sendQueuedMessage: (item: QueuedComposerMessage) => Promise<boolean>;
 }
 
 export interface ComposerQueue {
-  /** 入队一条文本。返回 `false` = 没落库（调用方必须把文本退回输入框）。 */
-  enqueue: (text: string) => Promise<boolean>;
+  /** 入队一条消息（文本 + 已上传的附件元数据）。返回 `false` = 没落库。 */
+  enqueue: (text: string, attachmentItems?: ComposerQueueAttachment[]) => Promise<boolean>;
   /** 待发条目（FIFO）。 */
   items: QueuedComposerMessage[];
   /** 撤回一条（本地先摘、服务端 best-effort）。 */
@@ -173,10 +174,10 @@ export function useComposerQueue(options: UseComposerQueueOptions): ComposerQueu
   }, [accessToken, canApplySessionMutation, client, sessionId]);
 
   const enqueue = useCallback(
-    async (text: string): Promise<boolean> => {
+    async (text: string, attachmentItems: ComposerQueueAttachment[] = []): Promise<boolean> => {
       const trimmed = text.trim();
-      // 空文本不产生条目，也不算失败：调用方不必为「用户只按了个空格」提示错误。
-      if (trimmed.length === 0) {
+      // 空文本且无附件不产生条目，也不算失败：用户只按了个空格不必提示错误。
+      if (trimmed.length === 0 && attachmentItems.length === 0) {
         return true;
       }
       if (!client || !accessToken) {
@@ -184,18 +185,19 @@ export function useComposerQueue(options: UseComposerQueueOptions): ComposerQueu
       }
       // 幂等键：重试 / 双端同时入队都不会在服务端产生第二条。
       const item: QueuedComposerMessage = {
+        attachmentItems,
         enqueuedAt: Date.now(),
         id: createRandomUuid(),
+        requiresAttachmentRebind: attachmentItems.some((attachment) => !attachment.artifactId),
         text: trimmed,
       };
       // 先乐观插入：面板要立刻有线可看，落库失败再回滚。
       setItems((prev) => appendQueuedMessage(prev, item));
       try {
         await client.enqueue(accessToken, sessionId, {
-          // 移动端队列不带附件（见 composer-queue.ts 文件头）；网关要求该字段必填。
-          attachmentItems: [],
+          attachmentItems: item.attachmentItems,
           itemId: item.id,
-          requiresAttachmentRebind: false,
+          requiresAttachmentRebind: item.requiresAttachmentRebind,
           text: item.text,
         });
         return true;
@@ -305,6 +307,11 @@ export function useComposerQueue(options: UseComposerQueueOptions): ComposerQueu
     if (!head) {
       return;
     }
+    // 缺附件副本的条目不能自动发：静默丢附件不可接受，反复重试只会空转。
+    // 交给用户在队列面板里撤回或重新选择附件。
+    if (head.requiresAttachmentRebind) {
+      return;
+    }
 
     flushingRef.current = true;
     try {
@@ -332,7 +339,7 @@ export function useComposerQueue(options: UseComposerQueueOptions): ComposerQueu
 
       let sent = false;
       try {
-        sent = await sendQueuedMessage(head.text);
+        sent = await sendQueuedMessage(head);
       } catch (error) {
         console.warn('移动端待发队列发送失败，保留条目', error);
         sent = false;

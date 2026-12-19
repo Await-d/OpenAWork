@@ -89,7 +89,7 @@ export interface ModelManagerProps {
   style?: CSSProperties;
 }
 
-const MAX_COMPACTION_OUTPUT_RESERVE_TOKENS = 20_000;
+const MAX_COMPACTION_OUTPUT_RESERVE_TOKENS = 6_000;
 const DEFAULT_AUTOMATIC_PRESERVE_RECENT_TOKENS = 13_000;
 const MIN_AUTOMATIC_PRESERVE_RECENT_TOKENS = 10_000;
 const MAX_AUTOMATIC_PRESERVE_RECENT_TOKENS = 40_000;
@@ -157,13 +157,13 @@ function buildAutoCompactEstimate(model: AIModelConfigItem) {
   const targetRatio = model.autoCompactTargetRatio;
   const unknown = '模型窗口未知，无法估算';
   // 与网关 `resolveCompactionThreshold` 同口径：触发点 = 窗口 − 预留余量，
-  // 余量默认 `max(15%, 16K)`，且不小于输出预留。shared-ui 不依赖网关包，
+  // 余量默认 `max(6%, 6K)`，且不小于输出预留。shared-ui 不依赖网关包，
   // 因此这几个常量在此内联；改动时必须与 `compaction-parity-contract.ts` 同步。
   const defaultBuffer =
     contextWindow === undefined
       ? undefined
       : Math.max(
-          Math.max(Math.floor(contextWindow * 0.15), contextWindow >= 32_000 ? 16_000 : 0),
+          Math.max(Math.floor(contextWindow * 0.06), contextWindow >= 12_000 ? 6_000 : 0),
           outputReserve,
         );
   // 必须与网关 `resolveCompactionThreshold` **同构**：倍率乘在「可用请求预算」
@@ -727,7 +727,7 @@ export function ModelManager({
             自动压缩会按模型上下文预算判断，而不是按固定消息条数触发。
           </div>
           <div style={{ fontSize: 11, color: tokens.color.muted, lineHeight: 1.5 }}>
-            估算阈值为模型窗口减去预留余量（默认 max(15%, 16K)，且不小于输出预留），再乘以已设置的
+            估算阈值为模型窗口减去预留余量（默认 max(6%, 6K)，且不小于输出预留），再乘以已设置的
             阈值倍率。服务端「压缩预留余量」设置、运行时发现的窗口上限或覆盖配置可能改变实际触发阈值。
           </div>
         </div>

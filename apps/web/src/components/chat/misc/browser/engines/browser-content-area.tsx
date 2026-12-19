@@ -12,7 +12,7 @@
  * 组件持有；宿主只提供 URL、刷新信号与日志上报回调。
  */
 
-import { useEffect, useRef, type ReactNode, type RefObject } from 'react';
+import { memo, useEffect, useRef, type ReactNode, type RefObject } from 'react';
 import { BrowserReadinessBar } from '../BrowserReadinessBar.js';
 import { injectConsoleProxy } from '../console-proxy.js';
 import { isLocalhostUrl } from '../browser-storage.js';
@@ -46,6 +46,10 @@ interface BrowserContentAreaProps {
   liveSession: BrowserLiveSession | null;
   /** CDP 实时引擎是否可用（与是否 screencast 无关）：可用时跨域页面同样由 CDP 采集日志。 */
   liveAvailable: boolean;
+  /** 预览页内 Alt/⌘+← 触发的后退：由宿主按当前标签自己的历史导航。 */
+  onGoBack: () => void;
+  /** 预览页内 Alt/⌘+→ 触发的前进：由宿主按当前标签自己的历史导航。 */
+  onGoForward: () => void;
   pickArmed: boolean;
   onPickConsumed: () => void;
   /** 拾取被 Esc 取消：宿主解除武装。 */
@@ -91,7 +95,7 @@ function injectConsoleProxyOnce(iframe: HTMLIFrameElement | null): boolean {
   }
 }
 
-export function BrowserContentArea({
+export const BrowserContentArea = memo(function BrowserContentArea({
   containerRef,
   isTauri,
   webviewReady,
@@ -108,6 +112,8 @@ export function BrowserContentArea({
   liveActive,
   liveSession,
   liveAvailable,
+  onGoBack,
+  onGoForward,
   pickArmed,
   onPickConsumed,
   onPickCancel,
@@ -177,6 +183,8 @@ export function BrowserContentArea({
           pickIntent={pickIntent}
           onPickPoint={onPickPoint}
           refreshKey={refreshKey}
+          onGoBack={onGoBack}
+          onGoForward={onGoForward}
           devicePresetId={devicePresetId}
           qualityPresetId={qualityPresetId}
           zoom={zoom}
@@ -329,4 +337,4 @@ export function BrowserContentArea({
       )}
     </div>
   );
-}
+});

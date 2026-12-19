@@ -3179,6 +3179,7 @@ export default function ChatPage() {
     firstVisibleMessageId,
     firstVisibleMessageIdRef,
     historyAnchorRestoreCancelRef,
+    hiddenMessageCount,
     lastAnchorMessageIdRef,
     setLastAnchorMessageId,
     loadEarlierHistory,

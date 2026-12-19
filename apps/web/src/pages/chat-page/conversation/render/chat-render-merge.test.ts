@@ -783,4 +783,104 @@ describe('mergeStreamingEntryIntoHistoricalEntries', () => {
     expect(streamingIndex).toBeGreaterThan(lastUserIndex);
     expect(result).toContain(olderAssistantEntry);
   });
+
+  it('压缩卡之后的流式气泡必须插在压缩卡后面（不得把压缩卡挤到列表最底部）', () => {
+    const roundEntry = createEntry({
+      id: 'round-1',
+      role: 'assistant',
+      content: '',
+      clientRequestId: 'req-1:assistant:1',
+      parts: [
+        {
+          id: 'r1-tool',
+          type: 'tool',
+          toolCallId: 'r1-tool',
+          toolName: 'run_code',
+          input: {},
+          status: 'completed',
+        },
+      ],
+      status: 'completed',
+    });
+    const compactionEntry = createEntry({
+      id: 'assistant_event:compaction:run-1',
+      role: 'assistant',
+      content: JSON.stringify({
+        type: 'compaction',
+        payload: {
+          title: 'compact',
+          summary: '已压缩 12 条',
+          trigger: 'automatic',
+          phase: 'completed',
+        },
+      }),
+      status: 'completed',
+    });
+    const streamingEntry = createEntry({
+      id: 'local-stream-1',
+      role: 'assistant',
+      content: '下一轮正在生成',
+      clientRequestId: 'req-1',
+      status: 'streaming',
+      parts: [{ id: 'live-text', type: 'text', text: '下一轮正在生成' }],
+    });
+
+    const result = mergeStreamingEntryIntoHistoricalEntries(
+      [roundEntry, compactionEntry],
+      streamingEntry,
+      null,
+      'req-1',
+    );
+
+    expect(result.map((entry) => entry.message.id)).toEqual([
+      'round-1',
+      'assistant_event:compaction:run-1',
+      'local-stream-1',
+    ]);
+  });
+
+  it('请求开头就压缩（还没有派生轮）时流式气泡也排在压缩卡之后', () => {
+    const userEntry = createEntry({
+      id: makeOrderedMessageId(1_000),
+      role: 'user',
+      content: '继续',
+      createdAt: 1_000,
+    });
+    const compactionEntry = createEntry({
+      id: 'assistant_event:compaction:run-1',
+      role: 'assistant',
+      content: JSON.stringify({
+        type: 'compaction',
+        payload: {
+          title: 'compact',
+          summary: '已压缩 12 条',
+          trigger: 'automatic',
+          phase: 'completed',
+        },
+      }),
+      createdAt: 2_000,
+      status: 'completed',
+    });
+    const streamingEntry = createEntry({
+      id: makeOrderedMessageId(1_500),
+      role: 'assistant',
+      content: '压缩后的回答',
+      // 实时气泡的 createdAt 是请求开始时间（早于压缩卡的发生时间）。
+      createdAt: 1_100,
+      status: 'streaming',
+    });
+
+    const result = mergeStreamingEntryIntoHistoricalEntries(
+      [userEntry, compactionEntry],
+      streamingEntry,
+      streamingEntry.message.id,
+      null,
+    );
+
+    expect(result.map((entry) => entry.message.id)).toEqual([
+      userEntry.message.id,
+      compactionEntry.message.id,
+      streamingEntry.message.id,
+    ]);
+  });
 });

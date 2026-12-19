@@ -11,8 +11,10 @@ import { buildCompactionRequest } from '../routes/conversation-request.js';
 import {
   classifyCompactionFailureMessage,
   COMPACTION_CIRCUIT_BREAKER_SKIP_MESSAGE,
+  InvalidSummaryFormatError,
 } from '../compaction/compaction-failure-reason.js';
 import { resolveAutoCompactionBackoffMs } from '../compaction/compaction-retry-policy.js';
+import { resolveCompactionThreshold } from '../compaction/compaction-parity-contract.js';
 import {
   mergeCompactionMetadata,
   readLastCompactionLlmSummary,
@@ -39,6 +41,7 @@ import {
   selectFullReplaceBoundary,
   selectTailByTokenBudget,
   boundPreserveTokens,
+  estimateMessageTokens,
   MIN_PRESERVE_RECENT_TOKENS,
 } from '../compaction/compaction-tail-budget.js';
 import { appendReminderBlock, buildCompactionReminder } from '../compaction/compaction-reminder.js';
@@ -731,6 +734,7 @@ async function summarizeRange(
     sessionId: input.sessionId,
     signal: input.signal,
     ...(previousSummary ? { previousSummary } : {}),
+    validateFormat: true,
   });
   throwIfCancelled(input.signal);
   if (!summary?.trim()) throw new Error('compaction LLM returned an empty summary');
@@ -847,6 +851,7 @@ export async function executeSessionCompaction(
     const tripsAutomaticCircuitBreaker =
       input.trigger === 'automatic' && isAutoCompactCircuitBreakerTripped(input.metadataJson);
     let llmSummary: string | undefined;
+    let rejectedSummaryFormat = false;
     // 熔断冷却**不是失败**，只是「这一轮没发 LLM 摘要」；借 `llmErrorMessage` 出口把它
     // 带出去是因为调用方只认这一个字段。调用方必须用 `isCompactionCircuitBreakerSkip`
     // 判掉它，否则会投出一条「原因未知」的失败提醒覆盖掉真正的失败原因。
@@ -863,12 +868,21 @@ export async function executeSessionCompaction(
     ) {
       const candidate = heldSessionCompactionCache.getCandidate(input.sessionId)?.value;
       const prefixLength = candidate?.prefixLength ?? 0;
-      // 只允许在相同快照或其追加历史上使用。提交边界与持久化状态始终按当前历史重算。
+      const window = resolveCompactionThreshold({
+        modelContextWindow: input.route.contextWindow,
+        contextWindowOverride: input.route.contextWindowOverride,
+        modelMaxOutputTokens: input.route.maxTokens,
+      }).effectiveContextWindow;
+      // 只允许在相同快照或其追加历史上使用；增长太大时重新摘要，不沿用旧锚点。
       if (
         candidate &&
         prefixLength > 0 &&
         prefixLength <= messagesToSummarize.length &&
         candidate.llmSummary.trim() &&
+        input.messages
+          .slice(prefixLength)
+          .reduce((sum, message) => sum + estimateMessageTokens(message), 0) <=
+          Math.floor(window * 0.4) &&
         stableJson(candidate.prefixSignature) ===
           stableJson(
             buildPreparedPrefixSignature(input, messagesToSummarize.slice(0, prefixLength)),
@@ -889,6 +903,7 @@ export async function executeSessionCompaction(
         );
       } catch (error: unknown) {
         if (isMetadataRecord(error) && error['name'] === 'AbortError') throw error;
+        rejectedSummaryFormat = error instanceof InvalidSummaryFormatError;
         llmErrorMessage = error instanceof Error ? error.message : 'unknown compaction llm error';
       }
     }
@@ -949,7 +964,12 @@ export async function executeSessionCompaction(
       //
       // 只拦非 automatic 路径：automatic 的失败已由下面那段熔断 + 退避处理，
       // 让它继续走，避免「每轮重试同一次失败」。
-      if (input.strategy === 'full_replace' && llmErrorMessage && input.trigger !== 'automatic') {
+      // 格式纠偏已经耗尽；手动压缩也不能用本地摘要替换历史。
+      if (
+        llmErrorMessage &&
+        input.trigger !== 'automatic' &&
+        (rejectedSummaryFormat || input.strategy === 'full_replace')
+      ) {
         return { ...unchanged(), llmErrorMessage };
       }
       if (llmErrorMessage && input.trigger === 'automatic') {
@@ -1004,7 +1024,14 @@ export async function executeSessionCompaction(
       );
 
       const historyTokensBefore = estimateCompactionHistoryTokens(input);
+      // Preserve the latest exchange as live input: compaction can run before its
+      // first model call or between a tool call and its follow-up response.
+      const liveTurnStart = messagesToKeep.findLastIndex((message) => message.role === 'user');
+      const checkpointThroughMessageId =
+        liveTurnStart > 0 ? messagesToKeep[liveTurnStart - 1]?.id : undefined;
       appendCompactionMarkerMessage({
+        checkpoint: true,
+        ...(checkpointThroughMessageId ? { checkpointThroughMessageId } : {}),
         sessionId: input.sessionId,
         userId: input.userId,
         persistedMemory: durableSummary?.persistedMemory,

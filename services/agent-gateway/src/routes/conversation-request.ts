@@ -230,14 +230,14 @@ export function buildCompactionRequest(input: {
       matchedMessages: count,
       selectedMessages: messages.length,
     });
-    // Do not include an unsent turn, an ephemeral wake-up, or a changed tail.
+    // Replay only rows included in the sent snapshot; a newer user message may
+    // already be in the database without having reached the provider yet.
     if (
       input.allowFull &&
       prefix === sent &&
       count === messages.length &&
       sentLength > selected.length &&
       sentLength <= history.length &&
-      sentUser === context.latestUserMessageId &&
       selected.every((row, index) => row === sentRows[index])
     ) {
       const full = replay(sentRows, sentUser).messages;

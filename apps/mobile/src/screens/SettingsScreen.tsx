@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useCallback, useState, useEffect } from 'react';
 import {
   View,
   Text,
@@ -8,7 +8,7 @@ import {
   ScrollView,
   Alert,
 } from 'react-native';
-import { useRouter } from 'expo-router';
+import { useFocusEffect, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { useAuthStore } from '../store/auth';
 import { createSettingsClient } from '@openAwork/web-client';
@@ -22,15 +22,32 @@ import { DEFAULT_MOBILE_GATEWAY_URL } from '../store/auth';
 import ExpoPersistenceAdapter, {
   buildMobileProviderConfig,
   DEFAULT_MOBILE_IMAGE_GENERATION_DEFAULTS,
+  getDefaultMobileModelId,
   loadImageGenerationDefaults,
-  loadMcpServers,
   restoreMobileProviderSelection,
   saveImageGenerationDefaults,
   type MobileImageGenerationDefaults,
-  type MobileMcpServer,
 } from '../store/providerPersistence';
+import {
+  extractOpenAiFastMode,
+  fetchUpstreamModelsOnGateway,
+  putModelContextOnGateway,
+  putProviderFastModeOnGateway,
+  syncModelsCatalogOnGateway,
+  testProviderOnGateway,
+  validateContextWindowInput,
+  type ModelContextUpdateSummary,
+  type ProviderTestSummary,
+  type SyncCatalogSummary,
+  type UpstreamModelsSummary,
+} from '../providers/providerSettingsGateway';
+import {
+  fetchMcpServersFromGateway,
+  toMcpServerSummaries,
+  type McpServerSummary,
+} from '../settings/mcp-servers';
 import { Screen } from '../components/Screen';
-import { Chip, PageHeader, PrimaryButton, SurfaceCard } from '../components/ui';
+import { Chip, PageHeader, PrimaryButton, SecondaryButton, SurfaceCard } from '../components/ui';
 import { useBottomNavContentInset } from '../layout/use-bottom-nav-inset';
 import { colors } from '../theme/colors';
 import { radii } from '../theme/radii';
@@ -98,13 +115,26 @@ export function SettingsScreen({ onLogout }: SettingsScreenProps) {
     PRESET_PROVIDERS[0],
   );
   const [apiKey, setApiKey] = useState('');
+  const [modelId, setModelId] = useState(() => getDefaultMobileModelId(PRESET_PROVIDERS[0].id));
+  const [testBusy, setTestBusy] = useState(false);
+  const [testResult, setTestResult] = useState<ProviderTestSummary | null>(null);
+  const [catalogSyncBusy, setCatalogSyncBusy] = useState(false);
+  const [catalogSyncResult, setCatalogSyncResult] = useState<SyncCatalogSummary | null>(null);
+  const [upstreamBusy, setUpstreamBusy] = useState(false);
+  const [upstreamResult, setUpstreamResult] = useState<UpstreamModelsSummary | null>(null);
+  const [fastModeEnabled, setFastModeEnabled] = useState(false);
+  const [fastModeBusy, setFastModeBusy] = useState(false);
+  const [fastModeError, setFastModeError] = useState<string | null>(null);
+  const [contextWindowInput, setContextWindowInput] = useState('');
+  const [contextBusy, setContextBusy] = useState(false);
+  const [contextResult, setContextResult] = useState<ModelContextUpdateSummary | null>(null);
   const [selectedImageProvider, setSelectedImageProvider] = useState<MobileProviderOption>(
     IMAGE_PROVIDER_OPTIONS[0] ?? PRESET_PROVIDERS[0],
   );
   const [imageDefaults, setImageDefaults] = useState<MobileImageGenerationDefaults>(
     DEFAULT_MOBILE_IMAGE_GENERATION_DEFAULTS,
   );
-  const [mcpServers, setMcpServers] = useState<MobileMcpServer[]>([]);
+  const [mcpServers, setMcpServers] = useState<McpServerSummary[]>([]);
   const bottomInset = useBottomNavContentInset();
 
   useEffect(() => {
@@ -123,7 +153,6 @@ export function SettingsScreen({ onLogout }: SettingsScreenProps) {
       const selectedProviderId = config?.active.chat.providerId ?? PRESET_PROVIDERS[0].id;
       const storedApiKey = await persistence.loadApiKey(selectedProviderId);
       const restored = restoreMobileProviderSelection(config, storedApiKey);
-      const storedMcpServers = await loadMcpServers();
       const storedImageDefaults = await loadImageGenerationDefaults();
 
       if (cancelled) return;
@@ -139,7 +168,6 @@ export function SettingsScreen({ onLogout }: SettingsScreenProps) {
       );
       setApiKey(restored.apiKey);
       setImageDefaults(storedImageDefaults);
-      setMcpServers(storedMcpServers);
     };
 
     void loadPersistedSettings();
@@ -148,6 +176,53 @@ export function SettingsScreen({ onLogout }: SettingsScreenProps) {
       cancelled = true;
     };
   }, []);
+
+  useFocusEffect(
+    useCallback(() => {
+      if (!accessToken || !gatewayUrl) {
+        setMcpServers([]);
+        return;
+      }
+      let cancelled = false;
+      void fetchMcpServersFromGateway(gatewayUrl, accessToken)
+        .then((payload) => {
+          if (!cancelled) {
+            setMcpServers(toMcpServerSummaries(payload.servers));
+          }
+        })
+        .catch((error: unknown) => {
+          console.warn('[settings] 加载 MCP 服务摘要失败', error);
+        });
+      return () => {
+        cancelled = true;
+      };
+    }, [accessToken, gatewayUrl]),
+  );
+
+  useFocusEffect(
+    useCallback(() => {
+      if (!accessToken || !gatewayUrl) {
+        setFastModeEnabled(false);
+        return;
+      }
+      let cancelled = false;
+      void createSettingsClient(gatewayUrl)
+        .getProviders(accessToken)
+        .then((payload) => {
+          if (cancelled) return;
+          const fastMode = extractOpenAiFastMode(payload);
+          if (fastMode !== null) {
+            setFastModeEnabled(fastMode);
+          }
+        })
+        .catch((error: unknown) => {
+          console.warn('[settings] 加载 Provider 配置失败', error);
+        });
+      return () => {
+        cancelled = true;
+      };
+    }, [accessToken, gatewayUrl]),
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -164,6 +239,15 @@ export function SettingsScreen({ onLogout }: SettingsScreenProps) {
     return () => {
       cancelled = true;
     };
+  }, [selectedProvider.id]);
+
+  useEffect(() => {
+    setModelId(getDefaultMobileModelId(selectedProvider.id));
+    setTestResult(null);
+    setUpstreamResult(null);
+    setContextResult(null);
+    setContextWindowInput('');
+    setFastModeError(null);
   }, [selectedProvider.id]);
 
   const saveGateway = async () => {
@@ -197,6 +281,7 @@ export function SettingsScreen({ onLogout }: SettingsScreenProps) {
     const config = buildMobileProviderConfig({
       apiKeysByProvider,
       imageProviderId: selectedImageProvider.id,
+      openaiFastMode: fastModeEnabled,
       selectedProviderId: selectedProvider.id,
     });
     await persistence.saveProviderConfig(config.providers, config.active);
@@ -223,6 +308,105 @@ export function SettingsScreen({ onLogout }: SettingsScreenProps) {
         ? `${selectedProvider.name} 与图片模式配置已同步到网关`
         : `${selectedProvider.name} 与图片模式配置已保存到本机`,
     );
+  };
+
+  const handleTestProvider = async () => {
+    if (testBusy) return;
+    setTestBusy(true);
+    setTestResult(null);
+    try {
+      const result = await testProviderOnGateway({
+        gatewayUrl,
+        token: accessToken,
+        providerId: selectedProvider.id,
+        modelId: modelId.trim(),
+      });
+      setTestResult(result);
+    } finally {
+      setTestBusy(false);
+    }
+  };
+
+  const handleSyncModelsCatalog = async () => {
+    if (catalogSyncBusy) return;
+    setCatalogSyncBusy(true);
+    setCatalogSyncResult(null);
+    try {
+      const result = await syncModelsCatalogOnGateway({ gatewayUrl, token: accessToken });
+      setCatalogSyncResult(result);
+    } finally {
+      setCatalogSyncBusy(false);
+    }
+  };
+
+  const handleFetchUpstreamModels = async () => {
+    if (upstreamBusy) return;
+    setUpstreamBusy(true);
+    setUpstreamResult(null);
+    try {
+      const result = await fetchUpstreamModelsOnGateway({
+        gatewayUrl,
+        token: accessToken,
+        providerId: selectedProvider.id,
+      });
+      setUpstreamResult(result);
+    } finally {
+      setUpstreamBusy(false);
+    }
+  };
+
+  const handleToggleFastMode = async () => {
+    if (fastModeBusy) return;
+    const previous = fastModeEnabled;
+    const next = !previous;
+    setFastModeError(null);
+    setFastModeEnabled(next);
+    setFastModeBusy(true);
+    try {
+      const result = await putProviderFastModeOnGateway({
+        gatewayUrl,
+        token: accessToken,
+        providerId: 'openai',
+        enabled: next,
+      });
+      if (!result.ok) {
+        setFastModeEnabled(previous);
+        setFastModeError(result.message ?? '切换 Fast 模式失败');
+        return;
+      }
+      setFastModeEnabled(result.openaiFastMode);
+    } finally {
+      setFastModeBusy(false);
+    }
+  };
+
+  const handleSaveModelContext = async () => {
+    if (contextBusy) return;
+    const validation = validateContextWindowInput(contextWindowInput);
+    if (!validation.valid) {
+      setContextResult({
+        ok: false,
+        providerId: selectedProvider.id,
+        modelId: modelId.trim(),
+        contextWindowOverride: null,
+        message: validation.message ?? '上下文窗口输入无效',
+      });
+      return;
+    }
+    setContextBusy(true);
+    setContextResult(null);
+    try {
+      const result = await putModelContextOnGateway({
+        gatewayUrl,
+        token: accessToken,
+        providerId: selectedProvider.id,
+        modelId: modelId.trim(),
+        contextWindowOverride: validation.value,
+      });
+      setContextResult(result);
+    } finally {
+      setContextBusy(false);
+    }
   };
 
   const handleLogout = async () => {
@@ -331,12 +515,191 @@ export function SettingsScreen({ onLogout }: SettingsScreenProps) {
             secureTextEntry
             autoCapitalize="none"
           />
+          <Text style={styles.fieldLabel}>模型 ID</Text>
+          <TextInput
+            style={styles.input}
+            value={modelId}
+            onChangeText={setModelId}
+            placeholder={`${selectedProvider.name} 模型 ID`}
+            placeholderTextColor={colors.textSubtle}
+            autoCapitalize="none"
+            autoCorrect={false}
+          />
+          <Text style={styles.helperText}>用于连通性检测、上游模型对比与上下文窗口覆盖。</Text>
           <PrimaryButton
             label="保存模型配置"
             onPress={() => {
               void saveProvider();
             }}
           />
+        </SurfaceCard>
+
+        {/* Gateway provider capabilities */}
+        <SectionTitle title="Provider 网关能力" />
+        <SurfaceCard variant="default" radius="lg" style={styles.groupCardPad}>
+          <View style={styles.capabilityBlock}>
+            <Text style={styles.fieldLabel}>连通性检测</Text>
+            <Text style={styles.helperText}>
+              对 {selectedProvider.name} · {modelId.trim() || '未填写模型'} 发起一次最小化调用。
+            </Text>
+            <SecondaryButton
+              label="测试连接"
+              loading={testBusy}
+              onPress={() => {
+                void handleTestProvider();
+              }}
+            />
+            {testResult ? (
+              <Text
+                style={[
+                  styles.resultText,
+                  testResult.ok ? styles.resultSuccess : styles.resultDanger,
+                ]}
+              >
+                {`${testResult.ok ? '成功' : '失败'} · ${testResult.status}${
+                  testResult.latencyMs !== undefined ? ` · ${testResult.latencyMs}ms` : ''
+                }${`\n${testResult.message}`}`}
+              </Text>
+            ) : null}
+          </View>
+
+          <View style={styles.divider} />
+
+          <View style={styles.capabilityBlock}>
+            <Text style={styles.fieldLabel}>模型目录同步</Text>
+            <Text style={styles.helperText}>从 models.dev 重新拉取内置模型目录。</Text>
+            <SecondaryButton
+              label="同步模型目录"
+              loading={catalogSyncBusy}
+              onPress={() => {
+                void handleSyncModelsCatalog();
+              }}
+            />
+            {catalogSyncResult ? (
+              <Text
+                style={[
+                  styles.resultText,
+                  catalogSyncResult.ok ? styles.resultSuccess : styles.resultDanger,
+                ]}
+              >
+                {catalogSyncResult.ok
+                  ? `同步完成：${catalogSyncResult.providerCount ?? 0} 个 Provider / ${
+                      catalogSyncResult.modelCount ?? 0
+                    } 个模型${
+                      typeof catalogSyncResult.removedModels === 'number' &&
+                      catalogSyncResult.removedModels > 0
+                        ? `（清理 ${catalogSyncResult.removedModels} 条）`
+                        : ''
+                    }`
+                  : (catalogSyncResult.message ?? '同步模型目录失败')}
+              </Text>
+            ) : null}
+          </View>
+
+          <View style={styles.divider} />
+
+          <View style={styles.capabilityBlock}>
+            <Text style={styles.fieldLabel}>拉取上游模型</Text>
+            <Text style={styles.helperText}>读取当前 Provider 上游 /models 暴露的模型列表。</Text>
+            <SecondaryButton
+              label="拉取上游模型"
+              loading={upstreamBusy}
+              onPress={() => {
+                void handleFetchUpstreamModels();
+              }}
+            />
+            {upstreamResult ? (
+              <View style={styles.resultBlock}>
+                <Text
+                  style={[
+                    styles.resultText,
+                    upstreamResult.ok ? styles.resultSuccess : styles.resultDanger,
+                  ]}
+                >
+                  {upstreamResult.ok
+                    ? `${upstreamResult.message}（共 ${upstreamResult.count} 个）`
+                    : upstreamResult.message}
+                </Text>
+                {upstreamResult.ok && upstreamResult.count > 0 ? (
+                  <View style={styles.chipRow}>
+                    {upstreamResult.models.slice(0, 24).map((model) => (
+                      <Chip
+                        key={model.id}
+                        label={model.id}
+                        tone="aux"
+                        selected={modelId.trim() === model.id}
+                        onPress={() => setModelId(model.id)}
+                      />
+                    ))}
+                  </View>
+                ) : null}
+                {upstreamResult.ok && upstreamResult.count > 24 ? (
+                  <Text style={styles.helperText}>
+                    仅展示前 24 个模型，共 {upstreamResult.count} 个。
+                  </Text>
+                ) : null}
+              </View>
+            ) : null}
+          </View>
+
+          {selectedProvider.id === 'openai' ? (
+            <>
+              <View style={styles.divider} />
+              <View style={styles.capabilityBlock}>
+                <Text style={styles.fieldLabel}>OpenAI Fast 模式</Text>
+                <Text style={styles.helperText}>
+                  当前状态：{fastModeEnabled ? '已开启' : '已关闭'}
+                </Text>
+                <SecondaryButton
+                  label={fastModeEnabled ? '关闭 Fast 模式' : '开启 Fast 模式'}
+                  loading={fastModeBusy}
+                  onPress={() => {
+                    void handleToggleFastMode();
+                  }}
+                />
+                {fastModeError ? (
+                  <Text style={[styles.resultText, styles.resultDanger]}>{fastModeError}</Text>
+                ) : null}
+              </View>
+            </>
+          ) : null}
+
+          <View style={styles.divider} />
+
+          <View style={styles.capabilityBlock}>
+            <Text style={styles.fieldLabel}>模型上下文窗口覆盖</Text>
+            <Text style={styles.helperText}>填写正整数（token 数），留空表示清除覆盖。</Text>
+            <TextInput
+              style={styles.input}
+              value={contextWindowInput}
+              onChangeText={setContextWindowInput}
+              placeholder="例如 128000"
+              placeholderTextColor={colors.textSubtle}
+              keyboardType="number-pad"
+              autoCapitalize="none"
+            />
+            <SecondaryButton
+              label="保存上下文覆盖"
+              loading={contextBusy}
+              onPress={() => {
+                void handleSaveModelContext();
+              }}
+            />
+            {contextResult ? (
+              <Text
+                style={[
+                  styles.resultText,
+                  contextResult.ok ? styles.resultSuccess : styles.resultDanger,
+                ]}
+              >
+                {contextResult.ok
+                  ? contextResult.contextWindowOverride === null
+                    ? '已清除上下文覆盖'
+                    : `已设置 ${contextResult.contextWindowOverride} tokens`
+                  : (contextResult.message ?? '保存上下文覆盖失败')}
+              </Text>
+            ) : null}
+          </View>
         </SurfaceCard>
 
         {/* Image defaults */}
@@ -724,6 +1087,11 @@ const styles = StyleSheet.create({
   linkSubtitle: { ...textPresets.caption, color: colors.textMuted },
   linkTrailing: { ...textPresets.caption, color: colors.textMuted },
   chipRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
+  capabilityBlock: { gap: 8 },
+  resultBlock: { gap: 8 },
+  resultText: { ...textPresets.bodySmall, lineHeight: 18 },
+  resultSuccess: { color: colors.success },
+  resultDanger: { color: colors.danger },
   helperText: { ...textPresets.bodySmall, color: colors.textMuted, lineHeight: 18 },
   helperDanger: { color: colors.danger },
   optionGroup: { gap: 6 },

@@ -12,6 +12,18 @@ import type { LoadEarlierHistory } from '../conversation/snapshot/session-histor
 
 const LOAD_MORE_MESSAGE_INCREMENT = 20;
 
+/**
+ * 自动续载的步长：比手动点击大得多。
+ *
+ * 自动续载只在「内容不足一屏」时兜底 —— 那种情形下这批消息大概率还会被合并段
+ * 吞掉（290 条一轮的会话，20 条一批只换来同一行「执行了 N 次代码」），按 20
+ * 一批会拖成十几次重渲染才填满视口。
+ */
+const AUTO_FILL_MESSAGE_INCREMENT = 80;
+
+/** 单个会话自动续载的次数上限（同时避开 React 的嵌套更新上限）。 */
+const AUTO_FILL_MAX_LOADS = 20;
+
 type UseHistoryScrollAnchorDeps = {
   readonly armHistoryAnchor: () => void;
   readonly armHistoryAnchorImplRef: MutableRefObject<(() => void) | null>;
@@ -19,6 +31,11 @@ type UseHistoryScrollAnchorDeps = {
   readonly firstVisibleMessageId: string | null;
   readonly firstVisibleMessageIdRef: MutableRefObject<string | null>;
   readonly historyAnchorRestoreCancelRef: MutableRefObject<(() => void) | null>;
+  /**
+   * 还有多少历史没进渲染窗口（本地被分页裁掉的 + 服务端尚未拉取的）。
+   * 自动续载用它判断「还有没有更早的消息可以补」。
+   */
+  readonly hiddenMessageCount: number;
   readonly lastAnchorMessageIdRef: MutableRefObject<string | null>;
   /** 写入「锚点时刻的可见消息 id」；由父组件回调完成写入，避免改 hook 参数。 */
   readonly setLastAnchorMessageId: (id: string | null) => void;
@@ -45,6 +62,7 @@ export function useHistoryScrollAnchor(deps: UseHistoryScrollAnchorDeps) {
     firstVisibleMessageId,
     firstVisibleMessageIdRef,
     historyAnchorRestoreCancelRef,
+    hiddenMessageCount,
     lastAnchorMessageIdRef,
     setLastAnchorMessageId,
     loadEarlierHistory,
@@ -98,37 +116,44 @@ export function useHistoryScrollAnchor(deps: UseHistoryScrollAnchorDeps) {
     loadingRef.current = null;
   }, [currentSessionId]);
 
-  /** 加载本地隐藏消息或下一页历史，并保持阅读位置。 */
-  const handleLoadEarlierMessages = useCallback((): void => {
-    const localHidden =
-      sanitizedHistoricalMessagesLength -
-      (visibleMessageCount ?? sanitizedHistoricalMessagesLength);
-    if (localHidden > 0) {
+  /**
+   * 加载本地隐藏消息或下一页历史，并保持阅读位置。
+   *
+   * `increment` 只给自动续载放宽步长用；手动点击 / 上滑触发一律走默认 20 条。
+   */
+  const handleLoadEarlierMessages = useCallback(
+    (increment: number = LOAD_MORE_MESSAGE_INCREMENT): void => {
+      const localHidden =
+        sanitizedHistoricalMessagesLength -
+        (visibleMessageCount ?? sanitizedHistoricalMessagesLength);
+      if (localHidden > 0) {
+        armHistoryAnchor();
+        setVisibleMessageCount((prev) => prev + increment);
+        return;
+      }
+      if (!currentSessionId || loadingRef.current !== null) return;
       armHistoryAnchor();
-      setVisibleMessageCount((prev) => prev + LOAD_MORE_MESSAGE_INCREMENT);
-      return;
-    }
-    if (!currentSessionId || loadingRef.current !== null) return;
-    armHistoryAnchor();
-    const request = loadEarlierHistory();
-    loadingRef.current = request;
-    void request
-      .then((result) => {
-        if (result === null || loadingRef.current !== request) return;
-        setVisibleMessageCount((prev) => prev + LOAD_MORE_MESSAGE_INCREMENT);
-      })
-      .catch(() => undefined)
-      .finally(() => {
-        if (loadingRef.current === request) loadingRef.current = null;
-      });
-  }, [
-    armHistoryAnchor,
-    currentSessionId,
-    loadEarlierHistory,
-    sanitizedHistoricalMessagesLength,
-    setVisibleMessageCount,
-    visibleMessageCount,
-  ]);
+      const request = loadEarlierHistory();
+      loadingRef.current = request;
+      void request
+        .then((result) => {
+          if (result === null || loadingRef.current !== request) return;
+          setVisibleMessageCount((prev) => prev + increment);
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          if (loadingRef.current === request) loadingRef.current = null;
+        });
+    },
+    [
+      armHistoryAnchor,
+      currentSessionId,
+      loadEarlierHistory,
+      sanitizedHistoricalMessagesLength,
+      setVisibleMessageCount,
+      visibleMessageCount,
+    ],
+  );
 
   useEffect(() => {
     // 会话切换：旧会话的待恢复锚点必须丢弃，不能落到新会话的滚动区上。
@@ -186,6 +211,33 @@ export function useHistoryScrollAnchor(deps: UseHistoryScrollAnchorDeps) {
     scrollRegionRef,
     setPendingHistoryAnchor,
   ]);
+
+  // ─── 内容不足一屏时的自动续载 ─────────────────────────────────────────
+  // 「简洁」档把整轮过程合并成一行后，默认可见窗口（最近 20 条消息）可能只渲染出
+  // 一行高：滚动区没有可滚动余量 → `onNearTop` 永远不会触发，用户只能反复点
+  // 「加载更早的 20 条消息」才能看到前面的消息（尤其是那一轮的用户消息）。
+  // 这里在「还有隐藏历史 + 内容不足一屏」时自动续载，直到填满视口 / 没有更多
+  // 历史 / 达到单会话上限。
+  const autoFillLoadsRef = useRef(0);
+  const autoFillSessionRef = useRef<string | null>(null);
+
+  useLayoutEffect(() => {
+    // 会话切换：自动续载的次数预算按会话重新计。必须在这里清（而不是另起
+    // 一个 effect）—— layout effect 先于 passive effect 执行，另起一个只会在
+    // 补完一轮之后才把预算清零。
+    if (autoFillSessionRef.current !== currentSessionId) {
+      autoFillSessionRef.current = currentSessionId;
+      autoFillLoadsRef.current = 0;
+    }
+    if (hiddenMessageCount <= 0) return;
+    const region = scrollRegionRef.current;
+    if (region === null || region.clientHeight <= 0) return;
+    // 还有滚动余量 → 交给上滑 `onNearTop`（以及用户手动点击按钮）。
+    if (region.scrollHeight > region.clientHeight + 1) return;
+    if (autoFillLoadsRef.current >= AUTO_FILL_MAX_LOADS) return;
+    autoFillLoadsRef.current += 1;
+    handleLoadEarlierMessages(AUTO_FILL_MESSAGE_INCREMENT);
+  }, [currentSessionId, handleLoadEarlierMessages, hiddenMessageCount, scrollRegionRef]);
 
   return { handleLoadEarlierMessages };
 }

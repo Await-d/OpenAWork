@@ -1,10 +1,13 @@
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 import { chromium } from 'playwright';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { BrowserAutomationError, DesktopBrowserAutomation } from './index.js';
-import { BrowserLiveSession } from './live-session.js';
+import { BrowserLiveSession, pushBoundedPendingEvent } from './live-session.js';
 import type {
   BrowserLiveA11yNodeLike,
   BrowserLiveDomNodeLike,
@@ -22,6 +25,16 @@ async function probeChromium(): Promise<boolean> {
 }
 
 const chromiumAvailable = await probeChromium();
+
+describe('pushBoundedPendingEvent', () => {
+  it('超过上限时丢弃最旧事件，保留最新', () => {
+    const queue = [1, 2, 3];
+    pushBoundedPendingEvent(queue, 4, 3);
+    expect(queue).toEqual([2, 3, 4]);
+    pushBoundedPendingEvent(queue, 5, 3);
+    expect(queue).toEqual([3, 4, 5]);
+  });
+});
 
 describe.skipIf(!chromiumAvailable)('DesktopBrowserAutomation restart 生命周期', () => {
   it('重启后原对象捕获新页面的控制台、异常及网络响应', async () => {
@@ -54,6 +67,67 @@ describe.skipIf(!chromiumAvailable)('DesktopBrowserAutomation restart 生命周�
       ).toBe(true);
     } finally {
       await automation.close();
+    }
+  });
+});
+
+describe.skipIf(!chromiumAvailable)('DesktopBrowserAutomation 状态持久化', () => {
+  it('关闭时写回 storageState，下一次启动恢复 cookie 与 localStorage', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'oaw-browser-state-'));
+    const statePath = join(dir, 'state.json');
+    const html = `<!doctype html><html><body><script>
+      document.cookie = 'persisted=yes; path=/';
+      localStorage.setItem('persisted-key', 'persisted-value');
+    </script></body></html>`;
+    try {
+      await withHtmlServer(html, async (url) => {
+        const first = new DesktopBrowserAutomation({
+          launchOptions: { headless: true },
+          storageStatePath: statePath,
+        });
+        try {
+          await first.start(url);
+          await first.getCurrentPage().waitForTimeout(100);
+        } finally {
+          await first.close();
+        }
+
+        const saved = JSON.parse(await readFile(statePath, 'utf8')) as {
+          cookies: Array<{ name: string; value: string }>;
+          origins: Array<{ origin: string; localStorage: Array<{ name: string; value: string }> }>;
+        };
+        expect(
+          saved.cookies.some((cookie) => cookie.name === 'persisted' && cookie.value === 'yes'),
+        ).toBe(true);
+        const origin = new URL(url).origin;
+        expect(
+          saved.origins.some(
+            (entry) =>
+              entry.origin === origin &&
+              entry.localStorage.some(
+                (item) => item.name === 'persisted-key' && item.value === 'persisted-value',
+              ),
+          ),
+        ).toBe(true);
+
+        const second = new DesktopBrowserAutomation({
+          launchOptions: { headless: true },
+          storageStatePath: statePath,
+        });
+        try {
+          await second.start(url);
+          const snapshot = await second.getCurrentPage().evaluate(() => ({
+            cookie: document.cookie,
+            stored: localStorage.getItem('persisted-key'),
+          }));
+          expect(snapshot.cookie).toContain('persisted=yes');
+          expect(snapshot.stored).toBe('persisted-value');
+        } finally {
+          await second.close();
+        }
+      });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
     }
   });
 });

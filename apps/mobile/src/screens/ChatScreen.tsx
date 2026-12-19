@@ -11,8 +11,9 @@ import {
   Platform,
 } from 'react-native';
 import type { NativeScrollEvent, NativeSyntheticEvent } from 'react-native';
-import { useRouter } from 'expo-router';
+import { useFocusEffect, useRouter } from 'expo-router';
 import { useAuthStore } from '../store/auth';
+import { clearSessionTurnFailure, getSession } from '../db/session-store';
 import { useGatewayClient } from '../hooks/useGatewayClient';
 import { useAuthErrorHandler } from '../hooks/use-auth-error-handler';
 import { useKeyboardHeight } from '../hooks/useKeyboardHeight';
@@ -22,7 +23,12 @@ import {
   createSessionsClient,
   isNoopRollbackReceipt,
 } from '@openAwork/web-client';
-import type { PendingPermissionRequest, PendingQuestionRequest } from '@openAwork/web-client';
+import type {
+  ComposerQueueAttachment,
+  PendingPermissionRequest,
+  PendingQuestionRequest,
+  QuestionReplyResult,
+} from '@openAwork/web-client';
 import { validateImageGenerationSize } from '@openAwork/shared';
 import type { DialogueMode, InputImageContent } from '@openAwork/shared';
 import {
@@ -85,6 +91,7 @@ import {
   resolveMobileSessionBusyState,
   shouldQueueInsteadOfSend,
 } from './chat-screen/composer-queue';
+import type { QueuedComposerMessage } from './chat-screen/composer-queue';
 import { useComposerQueue } from './chat-screen/use-composer-queue';
 import { ChatHeader } from './chat-screen/chat-header';
 import { ChatImageGenerationPanel } from './chat-screen/image-generation-panel';
@@ -94,11 +101,15 @@ import { ChatStreamErrorBar } from './chat-screen/stream-error-bar';
 import { styles } from './chat-screen/styles';
 import type { ChatScreenProps, Message, RetryableTextRequest } from './chat-screen/types';
 import { inferAttachmentType, resolveAttachmentMimeType } from './chat-screen/chat-attachments';
+import { takePendingChatAttachments } from '../attachments/pending-attachments';
+import { takePendingInputInsert } from '../chat/pending-input-insert';
+import { takePendingAnswerRetry } from '../chat/pending-answer-retry';
 import { useChatArtifacts } from './chat-screen/use-chat-artifacts';
 import { useChatImageViewer } from './chat-screen/use-chat-image-viewer';
 import { useMobileImageGenerationSettings } from './chat-screen/use-mobile-image-generation-settings';
 import { useRollbackFileChoice } from './chat-screen/use-rollback-file-choice';
 import { isMobileSessionRuntimeActive } from './chat-screen/mobile-status-activity';
+import { resolvePendingQuestionReplyOutcome } from './chat-screen/pending-question-reply';
 import { shouldAttachToActiveStream } from './chat-screen/stream-attach';
 import { readSessionHostBadge, type MobileSessionHostBadge } from '../utils/session-host';
 
@@ -168,6 +179,13 @@ export function ChatScreen({ sessionId }: ChatScreenProps) {
   const [pendingPermissions, setPendingPermissions] = useState<PendingPermissionRequest[]>([]);
   const [pendingQuestions, setPendingQuestions] = useState<PendingQuestionRequest[]>([]);
   const [pendingInteractionBusyId, setPendingInteractionBusyId] = useState<string | null>(null);
+  /**
+   * 递增即触发 `/status` 立即重拉。
+   *
+   * 用于「另一端已处理提问」这类必须立刻与网关对齐的场景：递增会让下面同步状态的
+   * effect 重建并马上补拉一次，卡片 / 忙态 / 待处理列表都与服务端收口。
+   */
+  const [statusRefreshNonce, setStatusRefreshNonce] = useState(0);
   /**
    * 服务端侧是否存在活跃运行时——由上一次 `/status` 响应的信号自持推导。
    *
@@ -279,6 +297,25 @@ export function ChatScreen({ sessionId }: ChatScreenProps) {
     applySessionResetState();
   }, [applySessionResetState, sessionId]);
 
+  // 用户真的进入失败会话后才确认「上一轮失败」红点：先 ack 网关，再清本地标识。
+  useEffect(() => {
+    if (!accessToken || !gatewayUrl || !sessionId) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const local = await getSession(sessionId);
+        if (cancelled || local?.last_turn_status !== 'error') return;
+        await sessionsClient.ackTurnFailure(accessToken, sessionId);
+        if (!cancelled) await clearSessionTurnFailure(sessionId);
+      } catch {
+        // ack 是尽力而为；失败时保留红点，下次打开会话再确认。
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [accessToken, gatewayUrl, sessionId, sessionsClient]);
+
   useEffect(() => {
     return () => {
       isMountedRef.current = false;
@@ -290,6 +327,33 @@ export function ChatScreen({ sessionId }: ChatScreenProps) {
   useEffect(() => {
     setActiveSearchResultIndex(searchMatches.length > 0 ? 0 : -1);
   }, [searchMatches.length, searchQuery]);
+
+  // 附件页 / 上下文页通过模块级待处理项回传选择，聚焦时消费一次。
+  useFocusEffect(
+    useCallback(() => {
+      const pendingAttachments = takePendingChatAttachments(sessionId);
+      if (pendingAttachments.length > 0) {
+        setAttachments((prev) => {
+          const existing = new Set(prev.map((item) => item.artifactId ?? item.id));
+          const additions = pendingAttachments
+            .filter((item) => !existing.has(item.artifactId))
+            .map((item) => ({
+              id: `artifact-${item.artifactId}`,
+              artifactId: item.artifactId,
+              name: item.name,
+              type: item.type,
+              sizeBytes: item.sizeBytes,
+              ...(item.mimeType ? { mimeType: item.mimeType } : {}),
+            }));
+          return additions.length > 0 ? [...prev, ...additions] : prev;
+        });
+      }
+      const pendingInsert = takePendingInputInsert(sessionId);
+      if (pendingInsert) {
+        setInput((prev) => (prev.trim() ? `${prev.trimEnd()}\n${pendingInsert}` : pendingInsert));
+      }
+    }, [sessionId]),
+  );
 
   useEffect(() => {
     if (!activeSearchMatch) {
@@ -462,7 +526,7 @@ export function ChatScreen({ sessionId }: ChatScreenProps) {
     // 有意不依赖 `sending` / `hasRunningSubagents`：进依赖会让每次流状态翻转都重建
     // 定时器并立即补拉一次。它们通过 `statusSyncIntervalMs` 表达档位，回调内读
     // `sendingRef` / `hasRunningSubagentsRef` 拿最新值（见上方 ref 注释）。
-  }, [accessToken, sessionId, sessionsClient, statusSyncIntervalMs]);
+  }, [accessToken, sessionId, sessionsClient, statusRefreshNonce, statusSyncIntervalMs]);
 
   /**
    * 移动端待处理交互：权限审批 / 提问回答。
@@ -497,6 +561,32 @@ export function ChatScreen({ sessionId }: ChatScreenProps) {
     [accessToken, permissionsClient, sessionId],
   );
 
+  /**
+   * 提问回复结果的统一收口。
+   *
+   * 普通成功：移除卡片并按需同步对话模式。`alreadyResolved`（另一端已回答 / 跳过）：
+   * 移除过期卡片、显式提示用户，并立即重拉 `/status` 对齐状态——绝不能按本端提交
+   * 成功静默处理。响应缺少 `alreadyResolved` 时保持旧行为（向后兼容）。
+   */
+  const applyQuestionReplyOutcome = useCallback(
+    (requestId: string, result: QuestionReplyResult): void => {
+      const outcome = resolvePendingQuestionReplyOutcome(result);
+      if (outcome.dialogueMode) {
+        setDialogueMode(outcome.dialogueMode);
+      }
+      if (outcome.removePendingCard) {
+        setPendingQuestions((previous) => previous.filter((item) => item.requestId !== requestId));
+      }
+      if (outcome.notice) {
+        Alert.alert(outcome.notice.title, outcome.notice.message);
+      }
+      if (outcome.refreshSessionStatus) {
+        setStatusRefreshNonce((previous) => previous + 1);
+      }
+    },
+    [],
+  );
+
   const replyPendingQuestion = useCallback(
     async (request: PendingQuestionRequest, answers: string[][]): Promise<void> => {
       if (!accessToken) {
@@ -509,19 +599,14 @@ export function ChatScreen({ sessionId }: ChatScreenProps) {
           requestId: request.requestId,
           status: 'answered',
         });
-        if (result.dialogueMode) {
-          setDialogueMode(result.dialogueMode);
-        }
-        setPendingQuestions((previous) =>
-          previous.filter((item) => item.requestId !== request.requestId),
-        );
+        applyQuestionReplyOutcome(request.requestId, result);
       } catch (error) {
         Alert.alert('提交回答失败', error instanceof Error ? error.message : '请稍后重试。');
       } finally {
         setPendingInteractionBusyId(null);
       }
     },
-    [accessToken, questionsClient, sessionId],
+    [accessToken, applyQuestionReplyOutcome, questionsClient, sessionId],
   );
 
   const dismissPendingQuestion = useCallback(
@@ -531,20 +616,18 @@ export function ChatScreen({ sessionId }: ChatScreenProps) {
       }
       setPendingInteractionBusyId(request.requestId);
       try {
-        await questionsClient.reply(accessToken, sessionId, {
+        const result = await questionsClient.reply(accessToken, sessionId, {
           requestId: request.requestId,
           status: 'dismissed',
         });
-        setPendingQuestions((previous) =>
-          previous.filter((item) => item.requestId !== request.requestId),
-        );
+        applyQuestionReplyOutcome(request.requestId, result);
       } catch (error) {
         Alert.alert('跳过提问失败', error instanceof Error ? error.message : '请稍后重试。');
       } finally {
         setPendingInteractionBusyId(null);
       }
     },
-    [accessToken, questionsClient, sessionId],
+    [accessToken, applyQuestionReplyOutcome, questionsClient, sessionId],
   );
 
   /**
@@ -848,6 +931,9 @@ export function ChatScreen({ sessionId }: ChatScreenProps) {
         ...(draft.inputParts && draft.inputParts.length > 0
           ? { inputParts: draft.inputParts }
           : {}),
+        ...(draft.maxTokens !== undefined ? { maxTokens: draft.maxTokens } : {}),
+        ...(draft.model ? { model: draft.model } : {}),
+        ...(draft.temperature !== undefined ? { temperature: draft.temperature } : {}),
       });
     },
     [
@@ -863,6 +949,37 @@ export function ChatScreen({ sessionId }: ChatScreenProps) {
       syncTaskActivities,
     ],
   );
+
+  // 回答重试页截断后把「立即重试」请求交给这里执行：等历史加载完成再起流，
+  // 避免历史快照回来时把刚建的占位气泡冲掉，也避免与其它正在进行的轮次抢单飞锁。
+  useEffect(() => {
+    if (historyLoading || sending || imageGenerationBusy) {
+      return;
+    }
+    const pendingRetry = takePendingAnswerRetry(sessionId);
+    if (!pendingRetry) {
+      return;
+    }
+    void startTextStream(
+      {
+        displayMessage: pendingRetry.displayMessage,
+        ...(pendingRetry.inputParts && pendingRetry.inputParts.length > 0
+          ? { inputParts: pendingRetry.inputParts }
+          : {}),
+        ...(pendingRetry.maxTokens !== undefined ? { maxTokens: pendingRetry.maxTokens } : {}),
+        ...(pendingRetry.model ? { model: pendingRetry.model } : {}),
+        requestMessage: pendingRetry.requestMessage,
+        ...(pendingRetry.temperature !== undefined
+          ? { temperature: pendingRetry.temperature }
+          : {}),
+        userContent: pendingRetry.userContent,
+        ...(pendingRetry.userInputImages && pendingRetry.userInputImages.length > 0
+          ? { userInputImages: pendingRetry.userInputImages }
+          : {}),
+      },
+      { appendUserMessage: false },
+    );
+  }, [historyLoading, imageGenerationBusy, sending, sessionId, startTextStream]);
 
   const handleSend = useCallback(() => {
     void (async () => {
@@ -1073,14 +1190,53 @@ export function ChatScreen({ sessionId }: ChatScreenProps) {
    * 纯判定与状态机在 `chat-screen/composer-queue.ts`，这里只负责把发送函数接进去。
    */
   const sendQueuedMessage = useCallback(
-    async (text: string): Promise<boolean> => {
+    async (queued: QueuedComposerMessage): Promise<boolean> => {
       // 没发出去必须返回 false：队列据此保留条目。发送前再校一次守卫——`startTextStream`
       // 内部对 `sending` / 图片生成中会静默 return，那样「发成功」会把消息从队列里删掉。
       if (sending || imageGenerationBusy || !canApplySessionMutation(sessionId)) {
         return false;
       }
+      const text = queued.text;
+      const imageAttachments = queued.attachmentItems.filter(
+        (attachment) => attachment.type === 'image' && Boolean(attachment.artifactId),
+      );
+      const imageInputParts: InputImageContent[] = imageAttachments.map((attachment) => {
+        const mimeType = resolveAttachmentMimeType({ name: attachment.name });
+        return {
+          type: 'input_image',
+          artifactId: attachment.artifactId ?? '',
+          ...(attachment.name ? { fileName: attachment.name } : {}),
+          ...(mimeType ? { mimeType } : {}),
+        };
+      });
+      const attachmentSummary = queued.attachmentItems
+        .filter((attachment) => attachment.type !== 'image')
+        .map((attachment) => `- ${attachment.name}（已附加文件）`);
+      const requestMessage =
+        attachmentSummary.length > 0 ? `${text}\n\n[附件]\n${attachmentSummary.join('\n')}` : text;
+      const displayMessage =
+        text.length > 0
+          ? text
+          : imageInputParts.length > 0
+            ? `上传了 ${imageInputParts.length} 张图片`
+            : requestMessage;
+      const userInputImages = imageAttachments.map((attachment) => {
+        const mimeType = resolveAttachmentMimeType({ name: attachment.name });
+        return {
+          artifactId: attachment.artifactId ?? '',
+          ...(attachment.name ? { fileName: attachment.name } : {}),
+          ...(mimeType ? { mimeType } : {}),
+        };
+      });
+
       await startTextStream(
-        { displayMessage: text, requestMessage: text, userContent: text },
+        {
+          displayMessage,
+          ...(imageInputParts.length > 0 ? { inputParts: imageInputParts } : {}),
+          requestMessage,
+          userContent: text,
+          ...(userInputImages.length > 0 ? { userInputImages } : {}),
+        },
         { appendUserMessage: true },
       );
       return true;
@@ -1119,25 +1275,61 @@ export function ChatScreen({ sessionId }: ChatScreenProps) {
   /**
    * 运行中按「发送」= 排队而不是硬发。
    *
-   * 附件暂不支持排队（队列条目只带文本）：带附件时明确提示，绝不静默丢附件。
-   * 入队失败要把文本退回输入框——用户按下的那一下不能白按。
+   * 附件会先上传为会话产物，再把元数据随条目落网关；空闲后凭 artifactId 还原成
+   * inputParts / 附件摘要。上传或入队失败时保留输入与附件，绝不静默丢内容。
    */
   const handleQueueMessage = useCallback(() => {
-    const text = input.trim();
-    if (!text) {
-      return;
-    }
-    if (attachments.length > 0) {
-      Alert.alert('附件暂不支持排队', '请先移除附件，或等本轮结束后再发送。');
-      return;
-    }
-    setInput('');
-    void composerQueue.enqueue(text).then((queued) => {
-      if (!queued) {
-        setInput((current) => (current.trim().length > 0 ? current : text));
+    void (async () => {
+      const text = input.trim();
+      if (!text && attachments.length === 0) {
+        return;
       }
-    });
-  }, [attachments.length, composerQueue, input]);
+      if (!accessToken || !gatewayUrl) {
+        Alert.alert('错误', '请先登录并连接网关');
+        return;
+      }
+      const requestSessionId = sessionId;
+      let queueAttachments: ComposerQueueAttachment[] = [];
+      if (attachments.length > 0) {
+        const uploadedAttachments = await uploadSelectedAttachments(requestSessionId, attachments);
+        if (!canApplySessionMutation(requestSessionId)) {
+          return;
+        }
+        if (uploadedAttachments.length !== attachments.length) {
+          Alert.alert('附件上传失败', '部分附件未能上传，请重试后再加入待发队列。');
+          return;
+        }
+        queueAttachments = uploadedAttachments.map((attachment) => ({
+          artifactId: attachment.artifactId,
+          id: attachment.artifactId,
+          name: attachment.fileName,
+          sizeBytes: attachment.sizeBytes,
+          type: attachment.type,
+        }));
+      }
+
+      const queued = await composerQueue.enqueue(text, queueAttachments);
+      if (queued) {
+        setInput('');
+        setAttachments([]);
+        return;
+      }
+      if (attachments.length > 0) {
+        Alert.alert('加入队列失败', '消息未加入待发队列，输入与附件已保留。');
+        return;
+      }
+      setInput((current) => (current.trim().length > 0 ? current : text));
+    })();
+  }, [
+    accessToken,
+    attachments,
+    canApplySessionMutation,
+    composerQueue,
+    gatewayUrl,
+    input,
+    sessionId,
+    uploadSelectedAttachments,
+  ]);
 
   const handleAddAttachment = useCallback(async () => {
     try {
@@ -1404,8 +1596,10 @@ export function ChatScreen({ sessionId }: ChatScreenProps) {
               },
             });
           }}
-          onOpenAttachments={() => router.push('/attachments')}
-          onOpenInputContext={() => router.push('/input-context')}
+          onOpenAttachments={() => router.push({ pathname: '/attachments', params: { sessionId } })}
+          onOpenInputContext={() =>
+            router.push({ pathname: '/input-context', params: { sessionId, from: 'chat' } })
+          }
           onToggleSearch={() => setSearchOpen((prev) => !prev)}
           searchOpen={searchOpen}
         />

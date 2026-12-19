@@ -130,6 +130,25 @@ describe('callCompactionLlm — upstreamProtocol forwarding', () => {
     expect(prompt).toContain('不要写入摘要');
   });
 
+  it('已验证前缀的纠正响应仍不合格时不再重建摘要请求', async () => {
+    const route = createRoute();
+    const nativePrefix = withRetainedTail(route, [{ role: 'user', content: 'retained' }]);
+    summarizeBatches();
+    await expect(
+      callCompactionLlm({
+        route,
+        nativePrefix,
+        conversationMessages: nativePrefix.unifiedMessages,
+        validateFormat: true,
+      }),
+    ).rejects.toThrow('did not match the required section template');
+    expect(mocks.runUpstreamStream).toHaveBeenCalledTimes(2);
+    const [first, correction] = mocks.runUpstreamStream.mock.calls.map(([request]) => request);
+    expect(first.compactionFullRequest).toBe(true);
+    expect(correction.messages.slice(0, -1)).toEqual(first.messages);
+    expect(correction.messages.at(-1)).toMatchObject({ role: 'user' });
+  });
+
   it.each(['window', 'ptl', 'unsent', 'changed', 'mismatch'])(
     '%s：完整历史不可用时只去掉保留区，不减少待压范围',
     async (reason) => {

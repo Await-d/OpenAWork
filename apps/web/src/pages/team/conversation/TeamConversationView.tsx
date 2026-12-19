@@ -82,6 +82,7 @@ import {
   resolveTeamActiveModelCanConfigureThinking,
   resolveTeamComposerPlaceholder,
   resolveTeamConversationMainPanelStyle,
+  shouldOpenTeamConversationDetails,
   TEAM_CONVERSATION_DUAL_LAYOUT_STYLE,
   TEAM_CONVERSATION_SOLO_LAYOUT_STYLE,
   TEAM_CONVERSATION_SOLO_MAIN_PANEL_STYLE,
@@ -91,11 +92,7 @@ import {
   useTeamConversationViewInteractions,
 } from './team-conversation-view-host-interactions.js';
 import { useTeamConversationViewInlineInteractions } from './team-conversation-view-inline-interactions.js';
-import {
-  buildTeamConversationMultiLayerMessages,
-  hasTeamConversationLayerMessages,
-  resolveTeamDefaultDetailLayer,
-} from './team-conversation-view-multi-layer.js';
+import { buildTeamConversationMultiLayerMessages } from './team-conversation-view-multi-layer.js';
 import { TeamConversationViewTopBar } from './team-conversation-view-top-bar.js';
 
 export interface TeamConversationViewProps {
@@ -193,7 +190,6 @@ export function TeamConversationView({
   const [isNarrowLayout, setIsNarrowLayout] = useState(() =>
     typeof window === 'undefined' ? false : window.innerWidth < 900,
   );
-  const hasAutoOpenedMultiLayerRef = useRef(false);
 
   const state = useTeamConversationState({
     sessionId,
@@ -287,7 +283,6 @@ export function TeamConversationView({
     setMultiLayerMode('cards');
     setSelectedLayer(focusedLayer);
     setShowTemplatePanel(false);
-    hasAutoOpenedMultiLayerRef.current = false;
     multiSelect.disableMultiSelect();
     chatSearch.close();
   }, [sessionId, focusedLayer, multiSelect, chatSearch]);
@@ -523,10 +518,6 @@ export function TeamConversationView({
   // working "stop" button.
   const canStopCurrentSessionStream = composerEnabled && state.streaming;
 
-  useEffect(() => {
-    setSelectedLayer(focusedLayer);
-  }, [focusedLayer, sessionId]);
-
   // 去 useMemo：装配函数内部只做一次 childSessions 循环 + 数组展开，属 O(消息数) 的廉价
   // 装配（无排序/正则/深比较），内联后由编译器按同一输入集自动 memo（identity 稳定）。
   const multiLayerMessages: LayerMessages[] = buildTeamConversationMultiLayerMessages({
@@ -543,37 +534,6 @@ export function TeamConversationView({
     visibleStreaming: state.visibleStreaming,
   });
 
-  /** 是否有任何消息（包括当前层级自身）—— 有消息就自动展开左侧群聊汇总面板。 */
-  const hasAnyMessages = hasTeamConversationLayerMessages(multiLayerMessages);
-  const defaultDetailLayer = resolveTeamDefaultDetailLayer(multiLayerMessages);
-
-  useEffect(() => {
-    // classic 工作台弃用 dual 多层侧栏，禁止自动切 dual
-    if (
-      classicWorkbench ||
-      readOnly ||
-      hasAutoOpenedMultiLayerRef.current ||
-      compact ||
-      viewMode !== 'single'
-    ) {
-      return;
-    }
-    // 有任何层级消息就自动展开左侧群聊汇总面板（不再要求必须有其它层级消息）
-    if (!hasAnyMessages) return;
-    if (isNarrowLayout) return;
-    hasAutoOpenedMultiLayerRef.current = true;
-    setSelectedLayer((previous) => previous ?? defaultDetailLayer);
-    setViewMode('dual');
-  }, [
-    classicWorkbench,
-    compact,
-    defaultDetailLayer,
-    hasAnyMessages,
-    isNarrowLayout,
-    readOnly,
-    viewMode,
-  ]);
-
   useEffect(() => {
     const updateNarrowLayout = () => setIsNarrowLayout(window.innerWidth < 900);
     updateNarrowLayout();
@@ -582,18 +542,22 @@ export function TeamConversationView({
   }, []);
 
   useEffect(() => {
-    if (isNarrowLayout && viewMode === 'dual') {
-      setViewMode('single');
-    }
+    if (isNarrowLayout && viewMode === 'dual') setViewMode('single');
   }, [isNarrowLayout, viewMode]);
 
   useEffect(() => {
-    if (readOnly || compact || isNarrowLayout || !focusedLayer || viewMode !== 'single') {
+    if (
+      !shouldOpenTeamConversationDetails({
+        compact,
+        focusedLayer,
+        isNarrowLayout,
+        readOnly,
+        viewMode,
+      }) ||
+      !multiLayerMessages.some((layer) => layer.layer === focusedLayer)
+    )
       return;
-    }
-    if (!multiLayerMessages.some((layer) => layer.layer === focusedLayer)) {
-      return;
-    }
+    setSelectedLayer(focusedLayer);
     setViewMode('dual');
   }, [compact, focusedLayer, isNarrowLayout, multiLayerMessages, readOnly, viewMode]);
 

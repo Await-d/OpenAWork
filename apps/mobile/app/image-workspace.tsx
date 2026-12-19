@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import {
   View,
   Text,
@@ -8,11 +8,19 @@ import {
   ScrollView,
   Alert,
   ActivityIndicator,
+  Image,
 } from 'react-native';
-import { router } from 'expo-router';
+import { router, useFocusEffect } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { useAuthStore } from '../src/store/auth';
 import { createArtifactsClient } from '@openAwork/web-client';
+import { createPendingImageGenerationTask } from '../src/image/image-generation-progress';
+import { getImageGenerationRunner } from '../src/image/image-generation-runner';
+import {
+  extractSessionArtifacts,
+  type SessionArtifactRecord,
+} from '../src/artifacts/session-artifacts';
+import { useArtifactImageSource } from '../src/hooks/use-artifact-image-source';
 import {
   IMAGE_GENERATION_SIZE_PRESET_GROUPS,
   resolveImageGenerationSizePresetId,
@@ -20,6 +28,7 @@ import {
 } from '@openAwork/shared';
 import ExpoPersistenceAdapter, {
   DEFAULT_MOBILE_IMAGE_GENERATION_DEFAULTS,
+  loadImageGenerationDefaults,
   type MobileImageGenerationDefaults,
 } from '../src/store/providerPersistence';
 import { colors } from '../src/theme/colors';
@@ -30,6 +39,44 @@ import { ScreenHeader } from '../src/components/ui';
 
 const persistence = new ExpoPersistenceAdapter();
 
+function SelectedReferencePreview({
+  artifactId,
+  onClear,
+}: {
+  artifactId: string;
+  onClear: () => void;
+}) {
+  const source = useArtifactImageSource(artifactId);
+  return (
+    <View style={styles.refPreviewCard}>
+      {source.status === 'ready' ? (
+        <Image source={{ uri: source.uri }} style={styles.refPreviewImage} resizeMode="cover" />
+      ) : (
+        <View style={styles.refPreviewPlaceholder}>
+          {source.status === 'loading' ? (
+            <ActivityIndicator color={colors.accent} />
+          ) : (
+            <Text style={styles.refErrorText}>
+              {source.status === 'error' ? '参考图加载失败' : '等待加载'}
+            </Text>
+          )}
+        </View>
+      )}
+      <View style={styles.refPreviewInfo}>
+        <Text style={styles.refPreviewTitle}>已选择参考图</Text>
+        <Text style={styles.refPreviewDesc}>将基于该图片生成编辑或变体</Text>
+      </View>
+      <TouchableOpacity
+        onPress={onClear}
+        style={styles.refClearBtn}
+        accessibilityLabel="移除参考图"
+      >
+        <Ionicons name="close-circle" size={20} color={colors.textMuted} />
+      </TouchableOpacity>
+    </View>
+  );
+}
+
 /** S05: 图片工作台 — 独立图片生成/编辑界面 */
 export default function ImageWorkspaceScreen() {
   const { accessToken, gatewayUrl } = useAuthStore();
@@ -37,7 +84,8 @@ export default function ImageWorkspaceScreen() {
   const [defaults, setDefaults] = useState<MobileImageGenerationDefaults>(
     DEFAULT_MOBILE_IMAGE_GENERATION_DEFAULTS,
   );
-  const [generating, setGenerating] = useState(false);
+  const [referenceArtifacts, setReferenceArtifacts] = useState<SessionArtifactRecord[]>([]);
+  const [selectedReferenceId, setSelectedReferenceId] = useState<string | null>(null);
   const [hasModel, setHasModel] = useState(false);
   const [modelLabel, setModelLabel] = useState('GPT Image 2 · OpenAI');
 
@@ -55,7 +103,37 @@ export default function ImageWorkspaceScreen() {
     })();
   }, []);
 
-  async function handleGenerate() {
+  useFocusEffect(
+    useCallback(() => {
+      let cancelled = false;
+      void loadImageGenerationDefaults()
+        .then((loaded) => {
+          if (!cancelled) setDefaults(loaded);
+        })
+        .catch((error: unknown) => {
+          console.warn('[image-workspace] 读取默认图片参数失败', error);
+        });
+      if (accessToken && gatewayUrl) {
+        void createArtifactsClient(gatewayUrl)
+          .listImageWorkbench(accessToken, { type: 'image', limit: 50 })
+          .then((raw) => {
+            if (cancelled) return;
+            const images = extractSessionArtifacts(raw).filter((item) => item.type === 'image');
+            setReferenceArtifacts(images.slice(0, 12));
+          })
+          .catch((error: unknown) => {
+            console.warn('[image-workspace] 读取参考图失败', error);
+          });
+      } else {
+        setReferenceArtifacts([]);
+      }
+      return () => {
+        cancelled = true;
+      };
+    }, [accessToken, gatewayUrl]),
+  );
+
+  function handleGenerate() {
     if (!prompt.trim()) {
       Alert.alert('提示', '请输入图片描述');
       return;
@@ -70,24 +148,32 @@ export default function ImageWorkspaceScreen() {
       return;
     }
 
-    setGenerating(true);
-    try {
-      const result = await createArtifactsClient(gatewayUrl).generateImage(accessToken, 'current', {
+    const selectedReference =
+      referenceArtifacts.find((artifact) => artifact.id === selectedReferenceId) ?? null;
+    const task = createPendingImageGenerationTask({
+      sessionId: 'current',
+      request: {
         prompt: prompt.trim(),
         size: defaults.size,
         quality: defaults.quality,
         outputFormat: defaults.outputFormat,
         background: defaults.background,
-      });
-      Alert.alert(
-        '已生成',
-        `图片已保存：${(result as { artifact?: { title?: string } }).artifact?.title ?? '查看附件历史'}`,
-      );
-    } catch (err) {
-      Alert.alert('生成失败', err instanceof Error ? err.message : '请重试');
-    } finally {
-      setGenerating(false);
-    }
+        moderation: defaults.moderation,
+        count: defaults.count,
+        ...(selectedReference
+          ? {
+              inputArtifacts: [
+                {
+                  artifactId: selectedReference.id,
+                  fileName: selectedReference.name,
+                  ...(selectedReference.mimeType ? { mimeType: selectedReference.mimeType } : {}),
+                },
+              ],
+            }
+          : {}),
+      },
+    });
+    router.push(`/image-progress?taskId=${encodeURIComponent(task.id)}` as never);
   }
 
   return (
@@ -120,6 +206,48 @@ export default function ImageWorkspaceScreen() {
           numberOfLines={4}
           textAlignVertical="top"
         />
+
+        {/* Reference image */}
+        <Text style={styles.sectionTitle}>参考图（可选）</Text>
+        {referenceArtifacts.length === 0 ? (
+          <Text style={styles.refEmpty}>暂无历史图片产物，生成图片后可在此选择作为编辑参考。</Text>
+        ) : (
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={styles.refRow}
+          >
+            {referenceArtifacts.map((artifact) => {
+              const isActive = selectedReferenceId === artifact.id;
+              return (
+                <TouchableOpacity
+                  key={artifact.id}
+                  style={[styles.refChip, isActive && styles.refChipActive]}
+                  onPress={() => setSelectedReferenceId(isActive ? null : artifact.id)}
+                  activeOpacity={0.7}
+                >
+                  <Ionicons
+                    name="image-outline"
+                    size={14}
+                    color={isActive ? colors.accent : colors.textMuted}
+                  />
+                  <Text
+                    style={[styles.refChipText, isActive && styles.refChipTextActive]}
+                    numberOfLines={1}
+                  >
+                    {artifact.name}
+                  </Text>
+                </TouchableOpacity>
+              );
+            })}
+          </ScrollView>
+        )}
+        {selectedReferenceId ? (
+          <SelectedReferencePreview
+            artifactId={selectedReferenceId}
+            onClear={() => setSelectedReferenceId(null)}
+          />
+        ) : null}
 
         {/* Size presets */}
         <Text style={styles.sectionTitle}>尺寸</Text>
@@ -229,7 +357,14 @@ export default function ImageWorkspaceScreen() {
           <TouchableOpacity
             style={styles.linkCard}
             activeOpacity={0.7}
-            onPress={() => router.push('/image-progress')}
+            onPress={() => {
+              const latestTaskId = getImageGenerationRunner().getLatestTaskId();
+              router.push(
+                latestTaskId
+                  ? `/image-progress?taskId=${encodeURIComponent(latestTaskId)}`
+                  : '/image-progress',
+              );
+            }}
           >
             <Ionicons name="hourglass-outline" size={16} color={colors.contrast} />
             <View style={styles.linkTextWrap}>
@@ -242,18 +377,12 @@ export default function ImageWorkspaceScreen() {
 
         {/* Generate button */}
         <TouchableOpacity
-          style={[styles.generateBtn, (generating || !hasModel) && { opacity: 0.5 }]}
-          onPress={() => void handleGenerate()}
-          disabled={generating || !hasModel}
+          style={[styles.generateBtn, !hasModel && { opacity: 0.5 }]}
+          onPress={handleGenerate}
+          disabled={!hasModel}
         >
-          {generating ? (
-            <ActivityIndicator color={colors.white} />
-          ) : (
-            <>
-              <Ionicons name="sparkles" size={18} color={colors.white} />
-              <Text style={styles.generateText}>生成图片</Text>
-            </>
-          )}
+          <Ionicons name="sparkles" size={18} color={colors.white} />
+          <Text style={styles.generateText}>生成图片</Text>
         </TouchableOpacity>
       </ScrollView>
     </Screen>
@@ -303,6 +432,49 @@ const styles = StyleSheet.create({
     marginBottom: 4,
   },
   hint: { ...textPresets.caption, color: colors.textMuted, marginBottom: 12 },
+
+  refEmpty: { ...textPresets.caption, color: colors.textMuted, marginBottom: 12 },
+  refRow: { gap: 8, paddingBottom: 8 },
+  refChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    maxWidth: 180,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: radii.pill,
+    borderWidth: 1,
+    borderColor: colors.lineDefault,
+    backgroundColor: colors.surface2,
+  },
+  refChipActive: { borderColor: colors.accentBorder, backgroundColor: colors.accentMuted },
+  refChipText: { ...textPresets.caption, color: colors.textMuted },
+  refChipTextActive: { color: colors.accent, fontWeight: '700' },
+  refPreviewCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    backgroundColor: colors.surface1,
+    borderRadius: radii.lg,
+    borderWidth: 1,
+    borderColor: colors.lineDefault,
+    padding: 10,
+    marginBottom: 12,
+  },
+  refPreviewImage: { width: 56, height: 56, borderRadius: radii.md },
+  refPreviewPlaceholder: {
+    width: 56,
+    height: 56,
+    borderRadius: radii.md,
+    backgroundColor: colors.surface2,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  refErrorText: { ...textPresets.caption, color: colors.textSubtle, textAlign: 'center' },
+  refPreviewInfo: { flex: 1, gap: 2 },
+  refPreviewTitle: { ...textPresets.body, color: colors.textStrong, fontWeight: '700' },
+  refPreviewDesc: { ...textPresets.caption, color: colors.textMuted },
+  refClearBtn: { width: 32, height: 32, alignItems: 'center', justifyContent: 'center' },
 
   linkRowWrap: { gap: 10, marginBottom: 16 },
   linkCard: {

@@ -3,6 +3,9 @@ import { createSettingsClient } from '@openAwork/web-client';
 import { logger } from '../../../utils/log/logger.js';
 import type { UpstreamRetrySettingsRef } from '../state/settings-types.js';
 
+/** 与网关默认值 `DEFAULT_UPSTREAM_RETRY_MAX_RETRIES` 保持一致。 */
+const DEFAULT_UPSTREAM_RETRY_MAX_RETRIES = 5;
+
 interface UseSettingsUpstreamRetryInput {
   gatewayUrl: string;
   token: string | null;
@@ -43,8 +46,12 @@ async function runUpstreamRetryActionOnce(ctx: {
 export function useSettingsUpstreamRetry(
   input: UseSettingsUpstreamRetryInput,
 ): UseSettingsUpstreamRetryResult {
-  const [upstreamRetryMaxRetries, setUpstreamRetryMaxRetries] = React.useState(3);
-  const [savedUpstreamRetryMaxRetries, setSavedUpstreamRetryMaxRetries] = React.useState(3);
+  const [upstreamRetryMaxRetries, setUpstreamRetryMaxRetries] = React.useState(
+    DEFAULT_UPSTREAM_RETRY_MAX_RETRIES,
+  );
+  const [savedUpstreamRetryMaxRetries, setSavedUpstreamRetryMaxRetries] = React.useState(
+    DEFAULT_UPSTREAM_RETRY_MAX_RETRIES,
+  );
   const [savingUpstreamRetrySettings, setSavingUpstreamRetrySettings] = React.useState(false);
 
   const loadUpstreamRetrySettings = React.useCallback(async () => {
@@ -58,8 +65,8 @@ export function useSettingsUpstreamRetry(
     await runUpstreamRetryActionOnce({
       onError: (error) => {
         logger.error('failed to load upstream retry settings', error);
-        setUpstreamRetryMaxRetries(3);
-        setSavedUpstreamRetryMaxRetries(3);
+        setUpstreamRetryMaxRetries(DEFAULT_UPSTREAM_RETRY_MAX_RETRIES);
+        setSavedUpstreamRetryMaxRetries(DEFAULT_UPSTREAM_RETRY_MAX_RETRIES);
       },
       run: async () => {
         const payload = (await createSettingsClient(input.gatewayUrl).getUpstreamRetry(

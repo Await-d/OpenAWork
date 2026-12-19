@@ -1,11 +1,19 @@
-import { useState } from 'react';
-import { View, Text, TouchableOpacity, StyleSheet, ScrollView, TextInput } from 'react-native';
+import { useEffect, useState } from 'react';
+import {
+  View,
+  Text,
+  TouchableOpacity,
+  StyleSheet,
+  ScrollView,
+  TextInput,
+  ActivityIndicator,
+  Alert,
+} from 'react-native';
 import {
   IMAGE_GENERATION_COUNT_RANGE,
   IMAGE_GENERATION_QUALITY_OPTIONS,
   IMAGE_GENERATION_SIZE_PRESET_GROUPS,
   resolveImageGenerationSizePresetId,
-  sizeForPreset,
   validateImageGenerationSize,
   type ImageGenerationBackground,
   type ImageGenerationModeration,
@@ -23,17 +31,116 @@ import { radii } from '../src/theme/radii';
 import { textPresets } from '../src/theme/typography';
 import { Screen } from '../src/components/Screen';
 import { ScreenHeader } from '../src/components/ui';
+import {
+  DEFAULT_MOBILE_IMAGE_GENERATION_DEFAULTS,
+  loadImageGenerationDefaults,
+  saveImageGenerationDefaults,
+} from '../src/store/providerPersistence';
+
+/** 自定义尺寸按钮的占位值，确保它不是任何内置预设。 */
+const CUSTOM_SIZE_PLACEHOLDER = '1280x720';
 
 /** S09: 图片参数编辑 */
 export default function ImageParamsScreen() {
-  const [size, setSize] = useState('1024x1024');
-  const [quality, setQuality] = useState<ImageGenerationQuality>('medium');
-  const [format, setFormat] = useState<ImageGenerationOutputFormat>('png');
-  const [background, setBackground] = useState<ImageGenerationBackground>('auto');
-  const [moderation, setModeration] = useState<ImageGenerationModeration>('auto');
-  const [count, setCount] = useState<number>(IMAGE_GENERATION_COUNT_RANGE.min);
+  const [size, setSize] = useState(DEFAULT_MOBILE_IMAGE_GENERATION_DEFAULTS.size);
+  const [quality, setQuality] = useState<ImageGenerationQuality>(
+    DEFAULT_MOBILE_IMAGE_GENERATION_DEFAULTS.quality,
+  );
+  const [format, setFormat] = useState<ImageGenerationOutputFormat>(
+    DEFAULT_MOBILE_IMAGE_GENERATION_DEFAULTS.outputFormat,
+  );
+  const [background, setBackground] = useState<ImageGenerationBackground>(
+    DEFAULT_MOBILE_IMAGE_GENERATION_DEFAULTS.background,
+  );
+  const [moderation, setModeration] = useState<ImageGenerationModeration>(
+    DEFAULT_MOBILE_IMAGE_GENERATION_DEFAULTS.moderation,
+  );
+  const [count, setCount] = useState<number>(DEFAULT_MOBILE_IMAGE_GENERATION_DEFAULTS.count);
+  const [loaded, setLoaded] = useState(false);
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    void loadImageGenerationDefaults()
+      .then((defaults) => {
+        if (cancelled) return;
+        setSize(defaults.size);
+        setQuality(defaults.quality);
+        setFormat(defaults.outputFormat);
+        setBackground(defaults.background);
+        setModeration(defaults.moderation);
+        setCount(defaults.count);
+        setLoaded(true);
+      })
+      .catch((error: unknown) => {
+        console.warn('[image-params] 读取默认参数失败', error);
+        if (!cancelled) setLoaded(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const sizeValidation = validateImageGenerationSize(size);
+
+  async function handleSave() {
+    if (!sizeValidation.valid) {
+      Alert.alert('尺寸无效', sizeValidation.message ?? '请输入合法尺寸');
+      return;
+    }
+    setSaving(true);
+    try {
+      await saveImageGenerationDefaults({
+        size,
+        quality,
+        outputFormat: format,
+        background,
+        moderation,
+        count,
+      });
+      Alert.alert('已保存', '图片生成默认参数已保存，图片工作台将使用这些参数。');
+    } catch (error) {
+      Alert.alert('保存失败', error instanceof Error ? error.message : '请稍后重试');
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function resetToDefaults() {
+    const defaults = { ...DEFAULT_MOBILE_IMAGE_GENERATION_DEFAULTS };
+    setSize(defaults.size);
+    setQuality(defaults.quality);
+    setFormat(defaults.outputFormat);
+    setBackground(defaults.background);
+    setModeration(defaults.moderation);
+    setCount(defaults.count);
+    setSaving(true);
+    try {
+      await saveImageGenerationDefaults(defaults);
+      Alert.alert('已恢复默认', '图片生成参数已恢复为默认值并保存。');
+    } catch (error) {
+      Alert.alert('恢复失败', error instanceof Error ? error.message : '请稍后重试');
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  function handleResetToDefaults() {
+    Alert.alert(
+      '恢复默认参数',
+      '将尺寸、质量、格式、背景、审核与张数恢复为默认值，并保存为默认参数。',
+      [
+        { text: '取消', style: 'cancel' },
+        {
+          text: '恢复默认',
+          style: 'destructive',
+          onPress: () => {
+            void resetToDefaults();
+          },
+        },
+      ],
+    );
+  }
 
   return (
     <Screen edges={['top', 'left', 'right', 'bottom']}>
@@ -41,7 +148,7 @@ export default function ImageParamsScreen() {
         <ScreenHeader title="图片参数" />
 
         <Text style={styles.title}>生成参数</Text>
-        <Text style={styles.subtitle}>调整尺寸、质量、格式等参数。</Text>
+        <Text style={styles.subtitle}>调整并保存尺寸、质量、格式等默认参数。</Text>
 
         {/* Size presets */}
         <Text style={styles.sectionTitle}>尺寸</Text>
@@ -79,7 +186,7 @@ export default function ImageParamsScreen() {
             styles.chip,
             resolveImageGenerationSizePresetId(size) === 'custom' && styles.chipActive,
           ]}
-          onPress={() => setSize(sizeForPreset('1k'))}
+          onPress={() => setSize(CUSTOM_SIZE_PLACEHOLDER)}
         >
           <Text
             style={[
@@ -198,6 +305,31 @@ export default function ImageParamsScreen() {
           <Text style={styles.summaryLine}>审核：{moderation === 'auto' ? '标准' : '宽松'}</Text>
           <Text style={styles.summaryLine}>张数：{count} 张</Text>
         </View>
+
+        <TouchableOpacity
+          style={[styles.resetBtn, (!loaded || saving) && styles.saveBtnDisabled]}
+          onPress={handleResetToDefaults}
+          disabled={!loaded || saving}
+          activeOpacity={0.8}
+        >
+          <Text style={styles.resetBtnText}>恢复默认</Text>
+        </TouchableOpacity>
+
+        <TouchableOpacity
+          style={[
+            styles.saveBtn,
+            (!loaded || saving || !sizeValidation.valid) && styles.saveBtnDisabled,
+          ]}
+          onPress={() => void handleSave()}
+          disabled={!loaded || saving || !sizeValidation.valid}
+          activeOpacity={0.8}
+        >
+          {saving ? (
+            <ActivityIndicator color={colors.white} />
+          ) : (
+            <Text style={styles.saveBtnText}>保存为默认参数</Text>
+          )}
+        </TouchableOpacity>
       </ScrollView>
     </Screen>
   );
@@ -264,4 +396,26 @@ const styles = StyleSheet.create({
   },
   summaryTitle: { ...textPresets.label, color: colors.textStrong, marginBottom: 4 },
   summaryLine: { ...textPresets.bodySmall, color: colors.textMuted },
+
+  saveBtn: {
+    height: 48,
+    borderRadius: radii.lg,
+    backgroundColor: colors.accent,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginTop: 16,
+  },
+  resetBtn: {
+    height: 44,
+    borderRadius: radii.lg,
+    backgroundColor: colors.surface2,
+    borderWidth: 1,
+    borderColor: colors.lineDefault,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginTop: 12,
+  },
+  resetBtnText: { ...textPresets.label, color: colors.textDefault, fontWeight: '600' },
+  saveBtnDisabled: { opacity: 0.5 },
+  saveBtnText: { ...textPresets.label, color: colors.white, fontWeight: '700' },
 });

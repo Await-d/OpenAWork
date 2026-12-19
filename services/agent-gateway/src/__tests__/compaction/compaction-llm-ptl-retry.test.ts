@@ -165,32 +165,81 @@ describe('compaction PTL retry preserves the complete conversation range', () =>
     expect(JSON.stringify(retry?.messages)).not.toContain('tool-result');
   });
 
-  it('shrinks an oversized transcript after repeated context rejection without dropping either end', async () => {
+  it('skips the full transcript when escaping makes it larger than the rejected request', async () => {
     mocks.runUpstreamStream
       .mockReturnValueOnce(fail('prompt is too long'))
-      .mockReturnValueOnce(fail('maximum context length'))
       .mockImplementationOnce(summarize);
-    const content = `FIRST_REQUIREMENT ${'a'.repeat(90_000)} LAST_REQUIREMENT`;
     await callCompactionLlm({
-      conversationMessages: [{ role: 'user', content }],
+      conversationMessages: [{ role: 'user', content: `FIRST ${'<tag>\\\n'.repeat(3000)} LAST` }],
       route,
       previousSummary: 'ANCHOR',
     });
-    const retry = JSON.stringify(mocks.runUpstreamStream.mock.calls[2]?.[0].messages);
+    expect(mocks.runUpstreamStream).toHaveBeenCalledTimes(2);
+    const [first, retry] = mocks.runUpstreamStream.mock.calls.map(([request]) =>
+      Buffer.byteLength(JSON.stringify(request.messages)),
+    );
+    expect(retry).toBeLessThan(first!);
+    const messages = JSON.stringify(mocks.runUpstreamStream.mock.calls[1]?.[0].messages);
+    expect(messages).toContain('FIRST');
+    expect(messages).toContain('LAST');
+    expect(messages).toContain('ANCHOR');
+  });
+
+  it('returns the last rejection when the newest single message cannot shrink further', async () => {
+    mocks.runUpstreamStream
+      .mockReturnValueOnce(fail('prompt is too long'))
+      .mockReturnValueOnce(fail('maximum context length'));
+    const content = `FIRST_REQUIREMENT ${'a'.repeat(90_000)} LAST_REQUIREMENT`;
+    await expect(
+      callCompactionLlm({
+        conversationMessages: [{ role: 'user', content }],
+        route,
+        previousSummary: 'ANCHOR',
+      }),
+    ).rejects.toThrow('maximum context length');
+    expect(mocks.runUpstreamStream).toHaveBeenCalledTimes(2);
+    const retry = JSON.stringify(mocks.runUpstreamStream.mock.calls[1]?.[0].messages);
     expect(retry).toContain('FIRST_REQUIREMENT');
     expect(retry).toContain('LAST_REQUIREMENT');
     expect(retry).toContain('ANCHOR');
     expect(retry.length).toBeLessThan(content.length / 2);
   });
 
-  it.each(['too many tokens', 'network failure'])(
-    'propagates the second failure (%s) without a third call',
-    async (message) => {
-      mocks.runUpstreamStream
-        .mockReturnValueOnce(fail('maximum context length'))
-        .mockReturnValueOnce(fail(message));
-      await expect(callCompactionLlm({ conversationMessages, route })).rejects.toThrow(message);
-      expect(mocks.runUpstreamStream).toHaveBeenCalledTimes(2);
-    },
-  );
+  it('逐级缩小请求，优先缩减旧轮次，耗尽时保留最近用户消息并返回上游错误', async () => {
+    const content: UnifiedMessage[] = Array.from(
+      { length: 9 },
+      (_, index) =>
+        [
+          { role: 'user', content: `USER_${index}_BEGIN ${'u'.repeat(3_000)} USER_${index}_END` },
+          { role: 'assistant', content: 'assistant'.repeat(200) },
+        ] satisfies UnifiedMessage[],
+    ).flat();
+    mocks.runUpstreamStream.mockReturnValue(fail('too many tokens'));
+    await expect(
+      callCompactionLlm({ conversationMessages: content, route, previousSummary: 'ANCHOR' }),
+    ).rejects.toThrow('too many tokens');
+
+    const requests = mocks.runUpstreamStream.mock.calls.map(([request]) =>
+      JSON.stringify(request.messages),
+    );
+    expect(requests).toHaveLength(6);
+    expect(requests[1]).toContain('USER_0_BEGIN');
+    for (let index = 2; index < requests.length; index++) {
+      expect(requests[index]!.length).toBeLessThan(requests[index - 1]!.length);
+      expect(requests[index]).toContain('USER_8_BEGIN');
+      expect(requests[index]).toContain('USER_8_END');
+      expect(requests[index]).toContain('ANCHOR');
+    }
+    expect(requests.at(-1)).not.toContain('USER_0_BEGIN');
+  });
+
+  it('does not shrink after a non-context failure', async () => {
+    mocks.runUpstreamStream
+      .mockReturnValueOnce(fail('maximum context length'))
+      .mockReturnValueOnce(fail('network failure'));
+    await expect(callCompactionLlm({ conversationMessages, route })).rejects.toThrow(
+      'network failure',
+    );
+    expect(mocks.runUpstreamStream).toHaveBeenCalledTimes(2);
+  });
 });

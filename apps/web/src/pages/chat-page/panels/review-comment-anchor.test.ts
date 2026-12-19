@@ -4,6 +4,7 @@ import {
   buildReviewCommentCounts,
   computeReviewCommentAnchorHash,
   reanchorReviewComments,
+  reanchorReviewCommentsAcrossFiles,
   selectCommentsForTarget,
 } from './review-comment-anchor.js';
 
@@ -109,6 +110,66 @@ describe('reanchorReviewComments', () => {
   });
 });
 
+describe('reanchorReviewCommentsAcrossFiles', () => {
+  const FILES = new Map([
+    [
+      'src/a.ts',
+      {
+        afterText: '// 新增\nconst a = 0;\nconst b = 1;\nconst c = 2;',
+        beforeText: 'const a = 0;\nconst b = 1;\nconst c = 2;',
+      },
+    ],
+    [
+      'src/b.ts',
+      {
+        afterText: 'const changed = true;',
+        beforeText: 'const original = true;',
+      },
+    ],
+  ]);
+
+  it('按各自文件内容重锚定所有评论，找不到的标 stale', () => {
+    const moved = makeComment({
+      anchorText: 'const b = 1;',
+      id: 'c-1',
+      lineEnd: 2,
+      lineStart: 2,
+    });
+    const changed = makeComment({
+      anchorText: 'const original = true;',
+      filePath: 'src/b.ts',
+      id: 'c-2',
+      lineEnd: 1,
+      lineStart: 1,
+    });
+    const result = reanchorReviewCommentsAcrossFiles({
+      comments: [moved, changed],
+      files: FILES,
+    });
+
+    expect(result[0]?.anchorStatus).toBe('ok');
+    expect(result[0]?.lineStart).toBe(3);
+    expect(result[0]?.lineEnd).toBe(3);
+    expect(result[1]?.anchorStatus).toBe('stale');
+  });
+
+  it('缺少当前 diff 内容的文件保守标 stale，避免发送未校验锚点', () => {
+    const missing = makeComment({
+      anchorText: 'const gone = 1;',
+      filePath: 'src/missing.ts',
+      id: 'c-3',
+      lineEnd: 1,
+      lineStart: 1,
+    });
+    const result = reanchorReviewCommentsAcrossFiles({
+      comments: [missing],
+      files: FILES,
+    });
+
+    expect(result[0]?.anchorStatus).toBe('stale');
+  });
+});
+
 describe('buildReviewCommentCounts', () => {
   it('只统计当前文件、锚点有效的评论，按 side:line 聚合', () => {
     const counts = buildReviewCommentCounts(
@@ -140,6 +201,7 @@ describe('selectCommentsForTarget', () => {
       [
         makeComment({ createdAt: '2026-12-14 10:02:00', id: 'c-2', lineEnd: 5, lineStart: 2 }),
         makeComment({ createdAt: '2026-12-14 10:01:00', id: 'c-1', lineStart: 4, lineEnd: 4 }),
+        makeComment({ anchorStatus: 'stale', id: 'c-6', lineStart: 4, lineEnd: 4 }),
         makeComment({ id: 'c-3', side: 'old', lineStart: 4, lineEnd: 4 }),
         makeComment({ id: 'c-4', lineStart: 8, lineEnd: 8 }),
         makeComment({ filePath: 'src/b.ts', id: 'c-5', lineStart: 4, lineEnd: 4 }),
@@ -149,5 +211,19 @@ describe('selectCommentsForTarget', () => {
     );
 
     expect(selected.map((comment) => comment.id)).toEqual(['c-1', 'c-2']);
+  });
+
+  it('stale 评论不进入行弹窗，即使行号仍在目标区间内', () => {
+    const target = { lineNumber: 4, side: 'new' as const, text: 'const b = 2;' };
+    const selected = selectCommentsForTarget(
+      [
+        makeComment({ id: 'c-ok', lineStart: 4, lineEnd: 4 }),
+        makeComment({ anchorStatus: 'stale', id: 'c-stale', lineStart: 4, lineEnd: 4 }),
+      ],
+      'src/a.ts',
+      target,
+    );
+
+    expect(selected.map((comment) => comment.id)).toEqual(['c-ok']);
   });
 });

@@ -134,6 +134,28 @@ describe('classifyUpstreamError', () => {
     expect(result.category).toBe('context_overflow');
     expect(result.retryable).toBe(false);
   });
+
+  it('parses status code prefix from stream error labels (504: ...)', () => {
+    const result = classifyUpstreamError({
+      message: '504: 上游流式响应长时间无数据返回，已终止本次请求',
+    });
+    expect(result.category).toBe('transient_5xx');
+    expect(result.retryable).toBe(true);
+  });
+
+  it('classifies Chinese timeout / stream-drop wording as retryable network error', () => {
+    const result = classifyUpstreamError({
+      message: '上游流式响应长时间无数据返回，已终止本次请求',
+    });
+    expect(result.category).toBe('network');
+    expect(result.retryable).toBe(true);
+  });
+
+  it('classifies Chinese overload wording as overloaded retryable', () => {
+    const result = classifyUpstreamError({ message: '上游服务繁忙，请稍后重试' });
+    expect(result.category).toBe('overloaded');
+    expect(result.retryable).toBe(true);
+  });
 });
 
 describe('computeRetryDelayMs', () => {

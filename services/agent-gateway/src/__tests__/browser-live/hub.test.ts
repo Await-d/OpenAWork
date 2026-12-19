@@ -1105,6 +1105,33 @@ describe('createBrowserLiveHub', () => {
     expect(framesOf(viewer).at(-1)?.payload).toMatchObject({ data: 'third' });
   });
 
+  it('非帧事件在发送缓冲超水位时跳过，nav 等关键事件仍下发', async () => {
+    const warn = vi.fn();
+    const { hub, handle, emit } = setup({ logger: { warn } });
+    const controller = createSink();
+    let buffered = 512 * 1024;
+    controller.bufferedBytes = () => buffered;
+    hub.subscribe('u1', handle, controller);
+    await hub.beginScreencast('u1', controller);
+
+    emit({ type: 'console', level: 'log', text: 'noise', timestamp: 1 });
+    emit({ type: 'network', phase: 'request', requestId: 'r1', method: 'GET', url: 'https://x/' });
+    emit({ type: 'pageerror', message: 'boom', timestamp: 2 });
+    emit({ type: 'nav', url: 'https://x/', title: 'X', timestamp: 3 });
+
+    // console / network / error 在缓冲积压时被跳过，避免把 WS 发送缓冲继续推高、
+    // 进而让 pumpFrames 停止下发画面帧；低频关键事件 nav 不受影响。
+    expect(controller.sent.map((envelope) => envelope.ch)).toEqual(['nav']);
+    expect(warn).toHaveBeenCalledWith(
+      expect.objectContaining({ ch: 'console', skippedSinks: 1 }),
+      'browser live non-frame event skipped for slow viewer',
+    );
+
+    buffered = 0;
+    emit({ type: 'console', level: 'log', text: 'ok', timestamp: 4 });
+    expect(controller.sent.map((envelope) => envelope.ch)).toEqual(['nav', 'console']);
+  });
+
   it('maps session events to wire envelopes and skips screencastEnd', async () => {
     const { hub, handle, emit } = setup();
     const controller = createSink();

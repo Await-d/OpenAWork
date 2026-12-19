@@ -3,9 +3,10 @@ import type { Dispatch, SetStateAction } from 'react';
 import * as FileSystem from 'expo-file-system/legacy';
 import { createArtifactsClient } from '@openAwork/web-client';
 import type { MobileAttachmentItem } from '../../components/MobileAttachmentBar';
+import { extractSessionArtifacts } from '../../artifacts/session-artifacts';
 import type { MobileImageGenerationDefaults } from '../../store/providerPersistence';
 import { inferAttachmentType, resolveAttachmentMimeType } from './chat-attachments';
-import type { ArtifactRecord, UploadedMobileAttachment } from './types';
+import type { UploadedMobileAttachment } from './types';
 
 interface UseChatArtifactsInput {
   accessToken: string | null;
@@ -30,30 +31,29 @@ export function useChatArtifacts({
     async (requestSessionId = sessionId) => {
       if (!accessToken) return;
       try {
-        const data = (await createArtifactsClient(gatewayUrl).listForSession(
+        const data = await createArtifactsClient(gatewayUrl).listForSession(
           accessToken,
           requestSessionId,
-        )) as { artifacts?: ArtifactRecord[] };
+        );
         if (!canApplySessionMutation(requestSessionId)) {
           return;
         }
+        const artifacts = extractSessionArtifacts(data);
         setArtifactHistory(
-          [...(data.artifacts ?? [])]
-            .sort((left, right) => (right.createdAt ?? 0) - (left.createdAt ?? 0))
-            .map((artifact) => {
-              const mimeType = resolveAttachmentMimeType({
-                mimeType: artifact.mimeType,
-                name: artifact.name,
-              });
-              return {
-                id: artifact.id,
-                artifactId: artifact.id,
-                name: artifact.name,
-                ...(mimeType ? { mimeType } : {}),
-                type: inferAttachmentType({ mimeType, name: artifact.name }),
-                sizeBytes: artifact.sizeBytes ?? 0,
-              };
-            }),
+          artifacts.map((artifact) => {
+            const mimeType = resolveAttachmentMimeType({
+              mimeType: artifact.mimeType,
+              name: artifact.name,
+            });
+            return {
+              id: artifact.id,
+              artifactId: artifact.id,
+              name: artifact.name,
+              ...(mimeType ? { mimeType } : {}),
+              type: inferAttachmentType({ mimeType, name: artifact.name }),
+              sizeBytes: artifact.sizeBytes,
+            };
+          }),
         );
       } catch (error) {
         if (handleAuthError(error)) return;
@@ -67,6 +67,17 @@ export function useChatArtifacts({
     async (requestSessionId: string, selectedAttachments: MobileAttachmentItem[]) => {
       const uploaded: UploadedMobileAttachment[] = [];
       for (const attachment of selectedAttachments) {
+        if (attachment.artifactId) {
+          uploaded.push({
+            artifactId: attachment.artifactId,
+            fileName: attachment.name,
+            ...(attachment.mimeType ? { mimeType: attachment.mimeType } : {}),
+            ...(attachment.uri ? { localUri: attachment.uri } : {}),
+            sizeBytes: attachment.sizeBytes,
+            type: inferAttachmentType({ mimeType: attachment.mimeType, name: attachment.name }),
+          });
+          continue;
+        }
         if (!attachment.uri || !accessToken) {
           continue;
         }
@@ -101,6 +112,7 @@ export function useChatArtifacts({
             localUri: attachment.uri,
             mimeType: data.artifact.mimeType ?? mimeType,
             preview: data.artifact.preview,
+            sizeBytes: attachment.sizeBytes,
             type: inferAttachmentType({
               mimeType: data.artifact.mimeType ?? mimeType,
               name: data.artifact.name,

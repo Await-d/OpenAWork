@@ -109,11 +109,45 @@ describe('对话模式提示词：agentdocs 工作流规范', () => {
     expect(prompt).toContain('都行');
   });
 
-  it('编程模式按编辑语义约束改动粒度，旧「80 行输出」措辞不回归', () => {
-    const prompt = DIALOGUE_MODE_SYSTEM_PROMPTS.coding;
+  it('需求已明确时可跳过提问，但委托选型不能代替实施审批', () => {
+    const prompt = DIALOGUE_MODE_SYSTEM_PROMPTS.clarify;
 
-    expect(prompt).toContain('分阶段落地');
-    expect(prompt).not.toContain('超过 80 行应分步给出');
+    expect(prompt).toContain('已明确就直接进入讨论收尾');
+    expect(prompt).toContain('不代替方案邀请或实施审批');
+    expect(prompt).toContain('不调用 EnterPlanMode 或 ExitPlanMode');
+    expect(prompt).toContain('multiSelect: true');
+  });
+
+  it('同一功能的配套编辑可一起验证，两个执行模式都保护已有变更', () => {
+    for (const mode of ['coding', 'programmer'] as const) {
+      const prompt = DIALOGUE_MODE_SYSTEM_PROMPTS[mode];
+
+      expect(prompt).toContain('保护已有变更');
+      expect(prompt).toContain('可验证的功能单元');
+      expect(prompt).toContain('禁止绕过、删除或弱化既有断言');
+      expect(prompt).not.toMatch(/每步实现后执行测试|\d+\s*行/);
+    }
+  });
+
+  it('编程模式按独立行为分阶段，程序员模式额外追踪运行时消费与回归', () => {
+    const { coding, programmer } = DIALOGUE_MODE_SYSTEM_PROMPTS;
+
+    expect(coding).toContain('分阶段落地');
+    expect(coding).toContain('可独立交付的行为');
+    expect(programmer).toContain('运行时消费');
+    expect(programmer).toContain('原触发条件');
+  });
+
+  it('程序员模式区分后台派遣和同步取结果，并在接管与交付前设置检查条件', () => {
+    const { programmer, coding, clarify } = DIALOGUE_MODE_SYSTEM_PROMPTS;
+
+    expect(programmer).toMatch(/独立任务.*run_in_background=true.*立即取结果.*false/);
+    expect(programmer).toMatch(/运行中.*待审批.*不重派/);
+    expect(programmer).toMatch(/失败.*超时.*取消.*已停止.*残留改动.*接管/);
+    expect(programmer).toMatch(/启动不算完成.*必要结果.*集成验证/);
+    for (const prompt of [coding, clarify]) {
+      expect(prompt).not.toContain('【子代理协作】');
+    }
   });
 
   it('程序员模式引用 LSP 策略章节而非重复其工具路由', () => {

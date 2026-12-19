@@ -108,11 +108,13 @@ export function ChatComposer({
             <TouchableOpacity
               accessibilityLabel="加入待发队列"
               accessibilityRole="button"
-              disabled={!input.trim() || imageGenerationBusy}
+              disabled={(!input.trim() && attachments.length === 0) || imageGenerationBusy}
               onPress={handleQueueMessage}
               style={[
                 styles.sendBtn,
-                !input.trim() || imageGenerationBusy ? styles.sendBtnDisabled : undefined,
+                (!input.trim() && attachments.length === 0) || imageGenerationBusy
+                  ? styles.sendBtnDisabled
+                  : undefined,
               ]}
             >
               <Ionicons name="time-outline" size={16} color={colors.white} />

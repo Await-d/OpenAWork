@@ -2,8 +2,9 @@
  * `skill_manage` —— 会话内模型在用户审批下安装 / 卸载 / 启停技能。
  *
  * 设计边界（对齐 260924-AI自助管理扩展四域 域二）：
- * - 安装只走**已配置注册源**（复用 `createRegistryClient` 与 HTTP 安装同源）；
- *   `github:` / `claude-marketplace:` 前缀技能 v1 不支持工具安装（引导到设置页）；
+ * - 安装与 HTTP `POST /skills/install` 同源：特殊来源（`github:` / `claude-marketplace:` /
+ *   `local:<目录路径>`）走共享的 `resolveSpecialSkillInstall`，其余走**已配置注册源**
+ *   （`createRegistryClient`）；
  * - 落库复用 `skill-installed-store`（与 `POST /skills/install` 同一 upsert 语义）；
  * - team / cron / channel 会话直接拒绝（技能影响用户级 Agent 工具面）；
  * - 安装结果回传技能声明的 permissions 与是否内嵌 MCP，便于模型向用户交代风险。
@@ -12,7 +13,7 @@
 import { z } from 'zod';
 import type { ToolDefinition } from '@openAwork/agent-core';
 import { sqliteGet } from '../infra/db.js';
-import { createRegistryClient } from '../routes/skills.js';
+import { createRegistryClient, resolveSpecialSkillInstall } from '../routes/skills.js';
 import {
   listInstalledSkillsForUser,
   setInstalledSkillEnabled,
@@ -34,8 +35,6 @@ import {
 import { searchSessionSkills } from '../session-extension/session-skill-source.js';
 
 export { SKILL_MANAGE_TOOL_NAME } from './skill-manage-tool-name.js';
-
-const UNSUPPORTED_INSTALL_PREFIXES = ['github:', 'claude-marketplace:'] as const;
 
 // ---------------------------------------------------------------------------
 // 输入 schema
@@ -75,7 +74,7 @@ export const skillManageToolDefinition: ToolDefinition<typeof skillManageInputSc
     description:
       '渠道必须显式传 scope=session；会话级 install 只创建待管理员确认提案，尚未安装。search 用 query 检索技能。' +
       '管理当前用户已安装的技能。action=list 列举（含启用态、声明权限与是否内嵌 MCP）；install 从已配置注册源安装；uninstall 卸载；enable/disable 启停。' +
-      '变更类操作需要用户批准。仅支持注册源技能（github: / claude-marketplace: 前缀请在设置页安装）。' +
+      '变更类操作需要用户批准。install 支持已配置注册源、github: / claude-marketplace: 前缀与 local:<目录路径> 技能。' +
       '技能若内嵌 MCP（stdio 命令）或声明高危权限，安装结果会列出，请向用户说明。',
     inputSchema: skillManageInputSchema,
     outputSchema: z.string(),
@@ -211,25 +210,27 @@ async function installSkillForTool(
   input: z.infer<typeof skillManageInputSchema>,
 ): Promise<string> {
   const skillId = requireSkillId(input.skillId);
-  const unsupportedPrefix = UNSUPPORTED_INSTALL_PREFIXES.find((prefix) =>
-    skillId.startsWith(prefix),
-  );
-  if (unsupportedPrefix) {
-    throw new Error(
-      `"${unsupportedPrefix}" 来源的技能暂不支持由工具安装，请在设置页 → 技能 中安装。`,
-    );
-  }
+  const special = await resolveSpecialSkillInstall({ skillId, sourceId: input.sourceId });
 
-  const client = createRegistryClient(userId);
-  const record = await client.install(skillId, {
-    sourceId: input.sourceId,
-    skipSignatureVerification: true,
-  });
-  const installed = upsertInstalledSkill(userId, {
-    skillId: record.skillId,
-    sourceId: record.sourceId,
-    manifestJson: JSON.stringify(record.manifest),
-  });
+  let installed: InstalledSkillRecord;
+  if (special) {
+    installed = upsertInstalledSkill(userId, {
+      skillId: special.skillId,
+      sourceId: special.sourceId,
+      manifestJson: JSON.stringify(special.manifest),
+    });
+  } else {
+    const client = createRegistryClient(userId);
+    const record = await client.install(skillId, {
+      sourceId: input.sourceId,
+      skipSignatureVerification: true,
+    });
+    installed = upsertInstalledSkill(userId, {
+      skillId: record.skillId,
+      sourceId: record.sourceId,
+      manifestJson: JSON.stringify(record.manifest),
+    });
+  }
 
   return JSON.stringify({ ok: true, action: 'install', skill: toSkillSummary(installed) }, null, 2);
 }

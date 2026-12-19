@@ -191,6 +191,8 @@ export interface BrowserLiveSessionOptions {
   engine?: SupportedBrowserEngine;
   launchOptions?: LaunchOptions;
   contextOptions?: BrowserContextOptions;
+  /** 可选：浏览器状态（cookies / localStorage）持久化文件路径；关闭会话时写回，下次启动恢复。 */
+  storageStatePath?: string;
   startUrl?: string;
 }
 

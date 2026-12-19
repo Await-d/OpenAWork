@@ -4,6 +4,7 @@ import type {
   Message,
   ModifiedFilesSummaryContent,
   ToolCallObservabilityAnnotation,
+  UserInputFileMeta,
 } from '@openAwork/shared';
 
 // ---------------------------------------------------------------------------
@@ -66,6 +67,13 @@ export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant';
   content: string;
+  /**
+   * 用户长输入自动落盘后的文件索引（网关 `metadata.userInputFile`）。
+   *
+   * 存在时：气泡展示文件索引卡（原文可展开），上下文用量按索引文本估算 ——
+   * 模型收到的就是索引，而不是原文。
+   */
+  userInputFile?: UserInputFileMeta;
   clientRequestId?: string;
   /** Structured parts — source of truth for reconciliation. */
   parts?: ChatMessagePart[];

@@ -12,7 +12,7 @@
  * ## 四条不变量
  *
  * 1. **原文不丢**：`part.text` 仍是用户原文（客户端照常展示），文件里也是原文
- *    逐字节副本；模型视图才换成索引（见 `message/user-input-file-reference.ts`）。
+ *    逐字节副本；模型视图才换成索引（见 `@openAwork/shared` 的 `user-input-file-reference.ts`）。
  * 2. **写文件在 SQLite 事务之外**：`persistStreamUserMessage` 把落库压进一个
  *    `sqliteTransaction`（同步 `bun:sqlite`，抢锁期间整个事件循环停摆），文件
  *    I/O 必须在进事务之前做完。
@@ -25,16 +25,20 @@
 import { createHash } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { MessageContent, TextContent } from '@openAwork/shared';
-import { sqliteGet } from '../infra/db.js';
-import { logGatewayWarn } from '../infra/gateway-logger.js';
+import type { MessageContent, TextContent, UserInputFileMeta } from '@openAwork/shared';
 import {
   buildUserInputFilePreview,
   extractUserInputFileOutline,
   USER_INPUT_FILE_METADATA_KEY,
-  type UserInputFileMeta,
-} from '../message/user-input-file-reference.js';
+} from '@openAwork/shared';
+import { sqliteGet } from '../infra/db.js';
+import { logGatewayWarn } from '../infra/gateway-logger.js';
+import { resolveUnboundSessionWorkspaceFallback } from '../workspace/workspace-safety.js';
 import { resolveSessionWorkspaceResolution } from './session-workspace-resolution.js';
+import {
+  extractSessionSshConnectionId,
+  parseSessionMetadataJson,
+} from './session-workspace-metadata.js';
 
 /** 落盘目录（相对会话工作区根）。与 `.openAwork/tool-output` 同属工具产物目录。 */
 export const USER_INPUT_FILE_DIR_RELATIVE = '.openAwork/user-input';
@@ -113,8 +117,13 @@ export function writeUserInputFileToWorkspace(input: {
  * 解析「本地会话工作区根」。
  *
  * SSH 远端工作区（`remote: true`）返回 `null`：路径语义是远端主机上的绝对路径，
- * 本地写盘会落到网关本机（甚至写到 `/` 下）。未绑定工作区同样返回 `null`，
- * 此时工具执行根不确定，落盘文件不保证能被 `read` 工具读到。
+ * 本地写盘会落到网关本机（甚至写到 `/` 下）。
+ *
+ * **未绑定工作区的会话也要落盘**：工具执行根对这类会话回退到
+ * `resolveUnboundSessionWorkspaceFallback()`（见 `assertSessionWorkspacePath` 的
+ * `relativePathBase` 与 `routes/stream.ts` 的工具工作目录），所以把文件写到同一目录，
+ * `read` 工具同样读得到。早期版本直接返回 null，导致「新建对话（未选工作区）」或
+ * 渠道 / 定时任务会话里的长输入永远走内联原文。
  */
 export function resolveOffloadWorkspaceRoot(sessionId: string, userId: string): string | null {
   const row = sqliteGet<{ metadata_json: string | null }>(
@@ -123,9 +132,14 @@ export function resolveOffloadWorkspaceRoot(sessionId: string, userId: string): 
   );
   if (!row) return null;
   const metadataJson = typeof row.metadata_json === 'string' ? row.metadata_json : '{}';
+  // SSH 会话即使没绑定 workingDirectory 也是远端语义：不能写本机路径。
+  if (extractSessionSshConnectionId(parseSessionMetadataJson(metadataJson)) !== null) {
+    return null;
+  }
   const resolution = resolveSessionWorkspaceResolution({ metadataJson, sessionId, userId });
-  if (!resolution || resolution.remote) return null;
-  return resolution.path;
+  if (resolution?.remote) return null;
+  if (resolution?.path) return resolution.path;
+  return resolveUnboundSessionWorkspaceFallback();
 }
 
 /**

@@ -48,12 +48,42 @@ export function base64ToBlob(base64: string, mimeType: string): Blob {
 }
 
 /**
- * data: URL 的 fetch 是否可用。
+ * data: URL 的 fetch 退避状态。
  *
- * 部分环境（CSP `connect-src` 不含 data:、非浏览器 fetch 实现）第一次就会失败；
- * 置位后不再重试，避免每帧都白付一次异常开销。能力是静态的，记住是安全的。
+ * 旧实现用一次性 `dataUrlFetchDisabled`：任何一次失败（单帧损坏、偶发解码失败）
+ * 都会把整个页面生命周期永久切到慢路径，表现为预览「用着用着变卡，刷新才恢复」。
+ * 现在改为失败后退避重试：单次失败不影响下一帧，持续失败才拉长重试间隔，
+ * 成功后立刻恢复首选路径。
  */
-let dataUrlFetchDisabled = false;
+const DATA_URL_FETCH_RETRY_BASE_MS = 1_000;
+const DATA_URL_FETCH_RETRY_MAX_MS = 30_000;
+let dataUrlFetchFailureCount = 0;
+let dataUrlFetchRetryAt = 0;
+
+/** 清空解码路径的退避状态（测试用）。 */
+export function resetFrameDecodeState(): void {
+  dataUrlFetchFailureCount = 0;
+  dataUrlFetchRetryAt = 0;
+}
+
+function noteDataUrlFetchFailure(): void {
+  dataUrlFetchFailureCount += 1;
+  // 单次瞬时失败（例如单帧损坏）下一帧立刻重试首选路径；连续失败才进入退避，
+  // 避免 CSP 拦截这类确定性失败每帧都白付一次异常开销。
+  if (dataUrlFetchFailureCount < 2) {
+    return;
+  }
+  const backoff = Math.min(
+    DATA_URL_FETCH_RETRY_MAX_MS,
+    DATA_URL_FETCH_RETRY_BASE_MS * 2 ** (dataUrlFetchFailureCount - 2),
+  );
+  dataUrlFetchRetryAt = Date.now() + backoff;
+}
+
+function resetDataUrlFetchState(): void {
+  dataUrlFetchFailureCount = 0;
+  dataUrlFetchRetryAt = 0;
+}
 
 interface FetchDecodeResult {
   /** `decoded` = 走完了解码（frame 为 null 表示数据本身无效）；`unavailable` = 环境不支持。 */
@@ -68,28 +98,31 @@ interface FetchDecodeResult {
  * 前者必须继续向下回退，后者再走一遍手动解码也不会成功。
  */
 async function decodeFrameWithFetch(input: FrameDecodeInput): Promise<FetchDecodeResult> {
-  if (
-    dataUrlFetchDisabled ||
-    typeof fetch !== 'function' ||
-    typeof createImageBitmap !== 'function'
-  ) {
+  if (typeof fetch !== 'function' || typeof createImageBitmap !== 'function') {
+    return { status: 'unavailable', frame: null };
+  }
+  if (Date.now() < dataUrlFetchRetryAt) {
     return { status: 'unavailable', frame: null };
   }
 
   try {
     const response = await fetch(`data:${input.mimeType};base64,${input.base64}`);
     if (!response.ok) {
+      noteDataUrlFetchFailure();
       return { status: 'unavailable', frame: null };
     }
     const blob = await response.blob();
     if (blob.size === 0) {
+      resetDataUrlFetchState();
       return { status: 'decoded', frame: null };
     }
     const bitmap = await createImageBitmap(blob);
     if (!(bitmap.width > 0) || !(bitmap.height > 0)) {
       bitmap.close();
+      resetDataUrlFetchState();
       return { status: 'decoded', frame: null };
     }
+    resetDataUrlFetchState();
     return {
       status: 'decoded',
       frame: {
@@ -100,8 +133,9 @@ async function decodeFrameWithFetch(input: FrameDecodeInput): Promise<FetchDecod
       },
     };
   } catch {
-    // CSP 拦截 / data: 不被支持 / 位图损坏：交给手动解码路径再判一次。
-    dataUrlFetchDisabled = true;
+    // CSP 拦截 / data: 不被支持 / 单帧损坏：交给手动解码路径再判一次。
+    // 不永久禁用首选路径：失败计数达到阈值才短暂退避，避免「一次失败永久变慢」。
+    noteDataUrlFetchFailure();
     return { status: 'unavailable', frame: null };
   }
 }
@@ -179,6 +213,8 @@ async function decodeFrameWithImageElement(input: FrameDecodeInput): Promise<Dec
         release: () => {
           image.onload = null;
           image.onerror = null;
+          // 断开 data URL 引用，让解码后的位图能随 Image 一起被回收。
+          image.src = '';
         },
       });
     };

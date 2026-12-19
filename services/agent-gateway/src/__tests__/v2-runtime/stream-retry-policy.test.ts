@@ -1,17 +1,24 @@
 import { describe, expect, it } from 'vitest';
 import {
+  DEFAULT_UPSTREAM_STREAM_MAX_RETRIES,
   inlineFailureFromUpstreamEvent,
   isVisibleUpstreamEvent,
+  MAX_UPSTREAM_STREAM_MAX_RETRIES,
   NO_VISIBLE_OUTPUT_EXTRA_RETRIES,
+  normalizeUpstreamStreamMaxRetries,
 } from '../../v2-runtime/upstream/stream-retry-policy.js';
+import {
+  MAX_UPSTREAM_RETRY_MAX_RETRIES,
+  upstreamRetryMaxRetriesSchema,
+} from '../../provider/upstream-retry-policy.js';
 
 /**
  * 这两个判据共同决定「一次上游失败要不要自动重试」，改动会直接影响
  * 「用户看到重复内容」与「错误一次都不重试」两类现场缺陷，因此单独锁住：
  *
  * - `isVisibleUpstreamEvent`：只有真的会渲染出内容的事件才算「已产出」；
- * - `inlineFailureFromUpstreamEvent`：流内 `provider-error` 只在自报可重试时
- *   转成失败（否则会破坏上下文溢出 / 内容策略等确定性错误的判定）。
+ * - `inlineFailureFromUpstreamEvent`：流内 `provider-error` 除确定性失败
+ *   （上下文溢出 / 内容策略 / 认证 / 配额 / 4xx 前缀）外一律转成可重试失败。
  */
 describe('isVisibleUpstreamEvent', () => {
   it('把真正会渲染出内容的事件判为可见', () => {
@@ -66,7 +73,7 @@ describe('inlineFailureFromUpstreamEvent', () => {
     expect(failure?.message).toContain('网络波动请继续任务');
   });
 
-  it('自报不可重试的 provider-error 保持原路径', () => {
+  it('确定性失败（上下文溢出）即使 retryable=false 也保持原路径', () => {
     expect(
       inlineFailureFromUpstreamEvent({
         type: 'provider-error',
@@ -74,6 +81,41 @@ describe('inlineFailureFromUpstreamEvent', () => {
         retryable: false,
       }),
     ).toBeUndefined();
+  });
+
+  it('放开更多：retryable=false 的 504 / 超时 / 未知瞬时错误也转成可重试失败', () => {
+    for (const message of [
+      '504: 上游流式响应长时间无数据返回，已终止本次请求',
+      'upstream stream timed out',
+      'something odd happened on the relay',
+    ]) {
+      const failure = inlineFailureFromUpstreamEvent({
+        type: 'provider-error',
+        message,
+        retryable: false,
+      });
+      expect(failure).toBeDefined();
+      expect(failure?.retryable).toBe(true);
+      expect(failure?.message).toContain(message);
+    }
+  });
+
+  it('确定性失败（内容策略 / 认证 / 配额 / 4xx 前缀）不重试', () => {
+    for (const message of [
+      'content policy violation',
+      'invalid api key',
+      'insufficient_quota',
+      '400: bad request',
+      '401: unauthorized',
+    ]) {
+      expect(
+        inlineFailureFromUpstreamEvent({
+          type: 'provider-error',
+          message,
+          retryable: false,
+        }),
+      ).toBeUndefined();
+    }
   });
 
   it('未标 retryable 时按消息分类：过载可重试、上下文溢出不可重试', () => {
@@ -102,5 +144,18 @@ describe('inlineFailureFromUpstreamEvent', () => {
 describe('NO_VISIBLE_OUTPUT_EXTRA_RETRIES', () => {
   it('零可见输出时至少多给一次重试（「用户没看到内容不该被打断」的产品保证）', () => {
     expect(NO_VISIBLE_OUTPUT_EXTRA_RETRIES).toBeGreaterThanOrEqual(1);
+  });
+});
+
+describe('自动重试次数上限', () => {
+  it('默认 5 次、上限 10 次，且与设置项 schema 同源', () => {
+    expect(DEFAULT_UPSTREAM_STREAM_MAX_RETRIES).toBe(5);
+    expect(MAX_UPSTREAM_STREAM_MAX_RETRIES).toBe(10);
+    expect(MAX_UPSTREAM_RETRY_MAX_RETRIES).toBe(10);
+    expect(normalizeUpstreamStreamMaxRetries(undefined)).toBe(5);
+    expect(normalizeUpstreamStreamMaxRetries(99)).toBe(10);
+    expect(normalizeUpstreamStreamMaxRetries(0)).toBe(0);
+    expect(upstreamRetryMaxRetriesSchema.parse(10)).toBe(10);
+    expect(upstreamRetryMaxRetriesSchema.safeParse(11).success).toBe(false);
   });
 });

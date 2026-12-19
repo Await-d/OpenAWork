@@ -7,8 +7,9 @@ import {
   TextInput,
   FlatList,
   ActivityIndicator,
+  Alert,
 } from 'react-native';
-import { useLocalSearchParams } from 'expo-router';
+import { router, useLocalSearchParams } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import {
   createChannelsClient,
@@ -233,7 +234,16 @@ export default function ChannelDiagnosticsScreen() {
               renderItem={({ item }) => {
                 const status = STATUS_MAP[mapConvStatus(item.stateStatus)];
                 return (
-                  <TouchableOpacity style={styles.sessionCard} activeOpacity={0.7}>
+                  <TouchableOpacity
+                    style={styles.sessionCard}
+                    activeOpacity={0.7}
+                    onPress={() =>
+                      router.push({
+                        pathname: '/chat/[sessionId]',
+                        params: { sessionId: item.id },
+                      })
+                    }
+                  >
                     <View style={styles.sessionInfo}>
                       <Text style={styles.sessionTitle} numberOfLines={1}>
                         {item.title || item.chatName || '未命名会话'}
@@ -280,7 +290,11 @@ export default function ChannelDiagnosticsScreen() {
 
             {/* Error entry */}
             {lastError ? (
-              <TouchableOpacity style={styles.errorEntry} activeOpacity={0.7}>
+              <TouchableOpacity
+                style={styles.errorEntry}
+                activeOpacity={0.7}
+                onPress={() => Alert.alert('诊断错误日志', lastError)}
+              >
                 <Ionicons name="alert-circle-outline" size={18} color={colors.danger} />
                 <View style={styles.errorInfo}>
                   <Text style={styles.errorTitle}>诊断错误日志</Text>

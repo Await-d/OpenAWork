@@ -3,7 +3,7 @@
  *
  * 上游「真的连不上」属于**未投递**（`operation: 'request'`）失败：一个字节都还没
  * 吐给下游，重试不会产生重复输出，所以 executor 应当自动重试；上限沿用
- * `MAX_RETRIES`（首次 + 2 次重试 = 3 次尝试）。
+ * `MAX_RETRIES`（首次 + 4 次重试 = 5 次尝试）。
  *
  * 反例（读阶段超时不重试）在 `http-transport-timeout.test.ts` 与
  * `schema/__tests__/transport-retryable.test.ts` 覆盖 —— 那类失败发生在
@@ -16,7 +16,7 @@ import { Headers, HttpClient, HttpClientRequest, HttpClientResponse } from 'effe
 import { RequestExecutor } from '../executor.js';
 import { LLMError } from '../../schema/index.js';
 
-const MAX_ATTEMPTS = 3;
+const MAX_ATTEMPTS = 5;
 
 const okResponse = () =>
   ({
@@ -72,7 +72,7 @@ describe('连接阶段传输失败自动重试', () => {
     expect(outcome._tag).toBe('Success');
   });
 
-  it('持续连不上时最多尝试 3 次（首次 + MAX_RETRIES），错误仍标记为可重试', async () => {
+  it('持续连不上时最多尝试 5 次（首次 + MAX_RETRIES），错误仍标记为可重试', async () => {
     let calls = 0;
     const outcome = await Effect.runPromise(
       runExecute(() => {

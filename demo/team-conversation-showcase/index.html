@@ -1,0 +1,642 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta
+      name="description"
+      content="OpenAWork 团队会话视图研究：同一场协作，四种阅读方式。对照现状，比较主线聚焦、角色工作台与任务脉络的展示效果。"
+    />
+    <title>OpenAWork · 同一场协作，四种阅读方式</title>
+    <link rel="stylesheet" href="../team-conversation-redesign/styles.css" />
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div class="page-shell">
+      <header class="site-nav" id="top">
+        <a class="nav-brand" href="#top" aria-label="OpenAWork 首页">
+          <span class="brand-glyph" aria-hidden="true">
+            <svg viewBox="0 0 28 28" fill="none">
+              <path
+                d="M14 2.5 23.5 8v12L14 25.5 4.5 20V8L14 2.5Z"
+                stroke="currentColor"
+                stroke-width="1.6"
+              />
+              <path
+                d="M14 8.2 18.7 11v5.6L14 19.4l-4.7-2.8V11L14 8.2Z"
+                fill="currentColor"
+                fill-opacity=".2"
+                stroke="currentColor"
+                stroke-width="1.4"
+              />
+              <circle cx="14" cy="13.8" r="1.6" fill="currentColor" />
+            </svg>
+          </span>
+          <span class="brand-word">OpenAWork</span>
+          <span class="brand-rule" aria-hidden="true"></span>
+          <span class="brand-edition">View Study 01</span>
+        </a>
+        <nav class="nav-links" aria-label="页面导航">
+          <a href="#directions">四种方案</a>
+          <a href="#principles">设计原则</a>
+          <a href="#field-notes">观察笔记</a>
+        </nav>
+        <a
+          class="nav-cta"
+          href="../team-conversation-redesign/index.html?mode=focus"
+          target="_blank"
+          rel="noopener"
+        >
+          打开完整原型 <span aria-hidden="true">↗</span>
+        </a>
+      </header>
+
+      <main>
+        <section class="hero" aria-labelledby="hero-title">
+          <div class="hero-grid">
+            <div class="hero-copy">
+              <p class="kicker reveal">
+                <span class="kicker-dot"></span>TEAM CONVERSATION · VIEW REDESIGN
+              </p>
+              <h1 class="hero-title reveal" id="hero-title">
+                同一场协作，<br /><span class="serif-italic">四种</span>阅读方式。
+              </h1>
+              <p class="hero-lead reveal">
+                不是给消息换一层皮肤。是把「谁在推进、下一步是什么、事情如何交接」变成一眼能读懂的界面。
+              </p>
+              <div class="hero-actions reveal">
+                <a class="btn btn--ink" href="#directions"
+                  >查看四种方案 <span aria-hidden="true">↓</span></a
+                >
+                <a class="btn btn--line" href="#live">直接进入 Demo</a>
+              </div>
+              <dl class="hero-stats reveal">
+                <div>
+                  <dt>4</dt>
+                  <dd>展示方向</dd>
+                </div>
+                <div>
+                  <dt>1</dt>
+                  <dd>共享数据源</dd>
+                </div>
+                <div>
+                  <dt>0</dt>
+                  <dd>生产代码改动</dd>
+                </div>
+              </dl>
+            </div>
+
+            <aside class="hero-board reveal" aria-label="方案索引">
+              <div class="board-head"><span>THE VIEW INDEX</span><span>01 — 04</span></div>
+              <div class="board-list">
+                <button class="board-item" type="button" data-hero-mode="baseline">
+                  <span class="board-num">00</span>
+                  <span class="board-title">现状对照<em>主对话 + 角色窗口墙</em></span>
+                  <span class="board-arrow" aria-hidden="true">↗</span>
+                </button>
+                <button class="board-item is-active" type="button" data-hero-mode="focus">
+                  <span class="board-num">A</span>
+                  <span class="board-title">主线聚焦<em>主会话 + 团队动态</em></span>
+                  <span class="board-arrow" aria-hidden="true">↗</span>
+                </button>
+                <button class="board-item" type="button" data-hero-mode="roles">
+                  <span class="board-num">B</span>
+                  <span class="board-title">角色工作台<em>角色导航 + 上下文</em></span>
+                  <span class="board-arrow" aria-hidden="true">↗</span>
+                </button>
+                <button class="board-item" type="button" data-hero-mode="flow">
+                  <span class="board-num">C</span>
+                  <span class="board-title">任务脉络<em>阶段轨道 + 交接记录</em></span>
+                  <span class="board-arrow" aria-hidden="true">↗</span>
+                </button>
+              </div>
+              <div class="board-foot">
+                <span class="board-live"><i aria-hidden="true"></i>实时预览已连接</span>
+                <span>点击切换 ↓</span>
+              </div>
+            </aside>
+          </div>
+
+          <div class="hero-stage reveal" id="live">
+            <div class="stage-glow" aria-hidden="true"></div>
+            <div class="browser-frame">
+              <div class="browser-bar">
+                <div class="browser-dots" aria-hidden="true"><i></i><i></i><i></i></div>
+                <div class="browser-address">
+                  <span aria-hidden="true">◉</span> openawork.local / team / conversation
+                </div>
+                <div class="browser-meta">
+                  <span class="live-pill"><i aria-hidden="true"></i>LIVE</span
+                  ><span class="browser-meta-text">可交互</span>
+                </div>
+              </div>
+              <div class="browser-body">
+                <div id="app" class="app-shell" role="tabpanel" aria-label="团队会话视图实时演示">
+                  <div class="stage-fallback">
+                    <div class="stage-fallback-card">
+                      <span class="stage-fallback-eyebrow">LIVE PREVIEW</span>
+                      <strong>团队会话实时预览</strong>
+                      <p>
+                        如果此处没有出现交互画面，请直接打开
+                        <a
+                          href="../team-conversation-redesign/index.html?mode=focus"
+                          target="_blank"
+                          rel="noopener"
+                          >完整原型</a
+                        >。
+                      </p>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="stage-dock" role="tablist" aria-label="切换实时展示效果">
+              <button
+                class="dock-btn"
+                type="button"
+                role="tab"
+                data-hero-mode="baseline"
+                aria-selected="false"
+              >
+                <span>00</span>现状
+              </button>
+              <button
+                class="dock-btn is-active"
+                type="button"
+                role="tab"
+                data-hero-mode="focus"
+                aria-selected="true"
+              >
+                <span>A</span>主线聚焦
+              </button>
+              <button
+                class="dock-btn"
+                type="button"
+                role="tab"
+                data-hero-mode="roles"
+                aria-selected="false"
+              >
+                <span>B</span>角色工作台
+              </button>
+              <button
+                class="dock-btn"
+                type="button"
+                role="tab"
+                data-hero-mode="flow"
+                aria-selected="false"
+              >
+                <span>C</span>任务脉络
+              </button>
+              <a
+                class="dock-link"
+                href="../team-conversation-redesign/index.html?mode=focus"
+                target="_blank"
+                rel="noopener"
+                >全屏体验 ↗</a
+              >
+            </div>
+
+            <p class="stage-caption" aria-live="polite">
+              <span>当前预览：</span><strong id="current-scheme-name">A · 主线聚焦</strong
+              ><span id="current-scheme-tag">主会话优先 · 下一步显性化</span>
+            </p>
+          </div>
+        </section>
+
+        <div class="ticker" aria-hidden="true">
+          <div class="ticker-track">
+            <span>FOCUS FIRST</span><i>✳</i><span>ROLE-AWARE</span><i>✳</i
+            ><span>STAGE BY STAGE</span><i>✳</i><span>HANDOFFS VISIBLE</span><i>✳</i
+            ><span>LESS NOISE</span><i>✳</i><span>MORE SIGNAL</span><i>✳</i> <span>FOCUS FIRST</span
+            ><i>✳</i><span>ROLE-AWARE</span><i>✳</i><span>STAGE BY STAGE</span><i>✳</i
+            ><span>HANDOFFS VISIBLE</span><i>✳</i><span>LESS NOISE</span><i>✳</i
+            ><span>MORE SIGNAL</span><i>✳</i>
+          </div>
+        </div>
+
+        <section class="directions" id="directions" aria-labelledby="directions-title">
+          <div class="section-head">
+            <p class="section-index">01 / THE DIRECTIONS</p>
+            <div class="section-title-row">
+              <h2 id="directions-title">
+                四种看法，<br /><span class="serif-italic">各有一个主场。</span>
+              </h2>
+              <p>
+                从「都看见」到「看见重点」，再到「按角色」和「按阶段」阅读。每张卡片都是上方实时
+                Demo 的入口。
+              </p>
+            </div>
+          </div>
+
+          <div class="bento">
+            <button
+              class="direction-card direction-card--wide"
+              type="button"
+              data-hero-mode="focus"
+            >
+              <div class="card-top">
+                <span class="card-num">A</span>
+                <span class="card-tags">主线优先 · 专注模式 · 下一步显性化</span>
+                <span class="card-arrow" aria-hidden="true">↗</span>
+              </div>
+              <div class="card-preview">
+                <div class="mini-app mini-focus" aria-hidden="true">
+                  <div class="mini-side">
+                    <span class="mini-logo"></span>
+                    <span class="mini-nav is-on"></span>
+                    <span class="mini-nav"></span>
+                    <span class="mini-nav"></span>
+                    <span class="mini-nav"></span>
+                  </div>
+                  <div class="mini-main">
+                    <div class="mini-topbar">
+                      <span class="mini-title-text">重构团队会话页</span
+                      ><span class="mini-pill">协作中</span>
+                    </div>
+                    <div class="mini-feed">
+                      <div class="mini-banner">
+                        <span class="mini-avatar is-teal"></span>
+                        <div><b>当前焦点</b><i></i></div>
+                        <em>2 / 4</em>
+                      </div>
+                      <div class="mini-msg">
+                        <span class="mini-avatar is-teal"></span>
+                        <div><b></b><i></i><i class="is-short"></i></div>
+                      </div>
+                      <div class="mini-msg">
+                        <span class="mini-avatar is-violet"></span>
+                        <div><b></b><i></i><i></i></div>
+                      </div>
+                      <div class="mini-msg">
+                        <span class="mini-avatar is-amber"></span>
+                        <div><b></b><i class="is-short"></i></div>
+                      </div>
+                    </div>
+                    <div class="mini-composer"><span></span><i></i></div>
+                  </div>
+                  <div class="mini-panel">
+                    <div class="mini-panel-head">
+                      <b>团队动态</b><span class="mini-live-dot"></span>
+                    </div>
+                    <div class="mini-next"><span>接下来</span><i></i><i class="is-short"></i></div>
+                    <div class="mini-person">
+                      <span class="mini-avatar is-teal"></span>
+                      <div><b>林夏</b><i></i></div>
+                    </div>
+                    <div class="mini-person">
+                      <span class="mini-avatar is-violet"></span>
+                      <div><b>周屿</b><i></i></div>
+                    </div>
+                    <div class="mini-person">
+                      <span class="mini-avatar is-amber"></span>
+                      <div><b>苏澄</b><i></i></div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <div class="card-copy">
+                <div>
+                  <h3>主线聚焦</h3>
+                  <p>主会话保持最高对比度，团队动态退到右侧；当前下一步与关键产出在需要时出现。</p>
+                </div>
+                <span class="card-cta">在预览中查看 <span aria-hidden="true">→</span></span>
+              </div>
+            </button>
+
+            <button class="direction-card" type="button" data-hero-mode="roles">
+              <div class="card-top">
+                <span class="card-num">B</span>
+                <span class="card-tags">角色导航 · 上下文常驻 · 定向发言</span>
+                <span class="card-arrow" aria-hidden="true">↗</span>
+              </div>
+              <div class="card-preview">
+                <div class="mini-app mini-roles" aria-hidden="true">
+                  <div class="mini-side">
+                    <span class="mini-logo"></span>
+                    <span class="mini-nav is-on"></span><span class="mini-nav"></span
+                    ><span class="mini-nav"></span>
+                  </div>
+                  <div class="mini-rail">
+                    <span class="mini-avatar is-teal"></span>
+                    <span class="mini-avatar is-violet"></span>
+                    <span class="mini-avatar is-amber is-active"></span>
+                    <span class="mini-avatar is-red"></span>
+                  </div>
+                  <div class="mini-main">
+                    <div class="mini-role-head">
+                      <span class="mini-avatar is-amber"></span>
+                      <div><b>苏澄</b><i></i></div>
+                      <span class="mini-chip">进行中</span>
+                    </div>
+                    <div class="mini-feed">
+                      <div class="mini-banner mini-banner--quiet">
+                        <span class="mini-avatar is-amber"></span>
+                        <div><b>当前上下文</b><i></i></div>
+                      </div>
+                      <div class="mini-msg">
+                        <span class="mini-avatar is-amber"></span>
+                        <div><b></b><i></i><i></i></div>
+                      </div>
+                      <div class="mini-msg">
+                        <span class="mini-avatar is-amber"></span>
+                        <div><b></b><i></i><i class="is-short"></i></div>
+                      </div>
+                    </div>
+                    <div class="mini-composer"><span></span><i></i></div>
+                  </div>
+                  <div class="mini-panel">
+                    <div class="mini-panel-head"><b>角色上下文</b></div>
+                    <div class="mini-next mini-next--quiet">
+                      <span>当前任务</span><i></i><i class="is-short"></i>
+                    </div>
+                    <div class="mini-check"><i></i><span></span></div>
+                    <div class="mini-check"><i></i><span></span></div>
+                    <div class="mini-check"><i></i><span></span></div>
+                  </div>
+                </div>
+              </div>
+              <div class="card-copy">
+                <div>
+                  <h3>角色工作台</h3>
+                  <p>
+                    左侧角色直接切换上下文，中间只看相关对话，右侧常驻任务清单、产出与交接关系。
+                  </p>
+                </div>
+                <span class="card-cta">在预览中查看 <span aria-hidden="true">→</span></span>
+              </div>
+            </button>
+
+            <button class="direction-card" type="button" data-hero-mode="flow">
+              <div class="card-top">
+                <span class="card-num">C</span>
+                <span class="card-tags">阶段轨道 · 交接记录 · 产出关联</span>
+                <span class="card-arrow" aria-hidden="true">↗</span>
+              </div>
+              <div class="card-preview">
+                <div class="mini-app mini-flow" aria-hidden="true">
+                  <div class="mini-side">
+                    <span class="mini-logo"></span>
+                    <span class="mini-nav is-on"></span><span class="mini-nav"></span
+                    ><span class="mini-nav"></span>
+                  </div>
+                  <div class="mini-flow-main">
+                    <div class="mini-steps">
+                      <span class="is-done"><i></i><b></b></span>
+                      <span class="is-done"><i></i><b></b></span>
+                      <span class="is-current"><i></i><b></b></span>
+                      <span><i></i><b></b></span>
+                    </div>
+                    <div class="mini-flow-content">
+                      <div class="mini-main">
+                        <div class="mini-feed">
+                          <div class="mini-banner">
+                            <span class="mini-avatar is-amber"></span>
+                            <div><b>设计提案</b><i></i></div>
+                            <em>进行中</em>
+                          </div>
+                          <div class="mini-msg">
+                            <span class="mini-avatar is-amber"></span>
+                            <div><b></b><i></i><i></i></div>
+                          </div>
+                          <div class="mini-msg">
+                            <span class="mini-avatar is-red"></span>
+                            <div><b></b><i class="is-short"></i></div>
+                          </div>
+                        </div>
+                        <div class="mini-composer"><span></span><i></i></div>
+                      </div>
+                      <div class="mini-panel">
+                        <div class="mini-panel-head"><b>阶段详情</b></div>
+                        <div class="mini-next mini-next--quiet">
+                          <span>阶段 03</span><i></i><i class="is-short"></i>
+                        </div>
+                        <div class="mini-check"><i></i><span></span></div>
+                        <div class="mini-check"><i></i><span></span></div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <div class="card-copy">
+                <div>
+                  <h3>任务脉络</h3>
+                  <p>
+                    以阶段轨道组织协作，把消息、交接和产出放回任务阶段里；卡点与上下游一眼可见。
+                  </p>
+                </div>
+                <span class="card-cta">在预览中查看 <span aria-hidden="true">→</span></span>
+              </div>
+            </button>
+
+            <button
+              class="direction-card direction-card--wide direction-card--legacy"
+              type="button"
+              data-hero-mode="baseline"
+            >
+              <div class="card-top">
+                <span class="card-num">00</span>
+                <span class="card-tags">55 / 45 双栏 · 角色窗口墙 · 对照基线</span>
+                <span class="card-arrow" aria-hidden="true">↗</span>
+              </div>
+              <div class="card-preview">
+                <div class="mini-app mini-baseline" aria-hidden="true">
+                  <div class="mini-side">
+                    <span class="mini-logo"></span>
+                    <span class="mini-nav is-on"></span>
+                    <span class="mini-nav"></span>
+                    <span class="mini-nav"></span>
+                    <span class="mini-nav"></span>
+                  </div>
+                  <div class="mini-baseline-feed">
+                    <div class="mini-topbar">
+                      <span class="mini-title-text">主对话</span
+                      ><span class="mini-pill">8 条消息</span>
+                    </div>
+                    <div class="mini-feed">
+                      <div class="mini-msg">
+                        <span class="mini-avatar is-teal"></span>
+                        <div><b></b><i></i><i class="is-short"></i></div>
+                      </div>
+                      <div class="mini-msg">
+                        <span class="mini-avatar is-violet"></span>
+                        <div><b></b><i></i><i></i></div>
+                      </div>
+                      <div class="mini-msg">
+                        <span class="mini-avatar is-amber"></span>
+                        <div><b></b><i></i><i class="is-short"></i></div>
+                      </div>
+                      <div class="mini-msg">
+                        <span class="mini-avatar is-red"></span>
+                        <div><b></b><i></i></div>
+                      </div>
+                    </div>
+                    <div class="mini-composer"><span></span><i></i></div>
+                  </div>
+                  <div class="mini-wall">
+                    <div class="mini-panel-head">
+                      <b>角色窗口墙</b><span class="mini-chip">4 个</span>
+                    </div>
+                    <div class="mini-wall-card is-open">
+                      <span class="mini-avatar is-amber"></span>
+                      <div><b>苏澄</b><i></i><i class="is-short"></i></div>
+                      <em></em>
+                    </div>
+                    <div class="mini-wall-card">
+                      <span class="mini-avatar is-teal"></span>
+                      <div><b>林夏</b><i></i></div>
+                      <em></em>
+                    </div>
+                    <div class="mini-wall-card">
+                      <span class="mini-avatar is-violet"></span>
+                      <div><b>周屿</b><i></i></div>
+                      <em></em>
+                    </div>
+                    <div class="mini-wall-card">
+                      <span class="mini-avatar is-red"></span>
+                      <div><b>陈默</b><i></i></div>
+                      <em></em>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <div class="card-copy">
+                <div>
+                  <h3>现状对照</h3>
+                  <p>保留当前双栏形态：左侧主会话，右侧角色窗口墙；用来观察扫读成本与层级竞争。</p>
+                </div>
+                <span class="card-cta">在预览中查看 <span aria-hidden="true">→</span></span>
+              </div>
+            </button>
+          </div>
+        </section>
+
+        <section class="principles" id="principles" aria-labelledby="principles-title">
+          <div class="principles-head">
+            <p class="section-index section-index--light">02 / WHY IT READS BETTER</p>
+            <h2 id="principles-title">
+              少一点噪音，<br /><span class="serif-italic">多一点信号。</span>
+            </h2>
+            <p class="principles-lead">
+              展示方式本身也遵循同样的产品原则：先让真正的重点占据舞台，再把复杂度收进抽屉和阶段里。
+            </p>
+          </div>
+          <div class="principle-grid">
+            <article class="principle">
+              <span class="principle-no">01</span>
+              <h3>主会话是主角</h3>
+              <p>
+                只给当前最重要的内容最高对比度。角色色只负责识别，状态交给语义色，侧栏信息整体降一级。
+              </p>
+            </article>
+            <article class="principle">
+              <span class="principle-no">02</span>
+              <h3>细节按需出现</h3>
+              <p>
+                从「全都看见」切换到「需要时看见」。右侧面板在窄屏收进抽屉，角色卡只保留最新进展。
+              </p>
+            </article>
+            <article class="principle">
+              <span class="principle-no">03</span>
+              <h3>脉络比时间更清楚</h3>
+              <p>把交接、产出和卡点放回任务阶段。跨层消息只作展示排序，不伪装成真实因果。</p>
+            </article>
+            <article class="principle">
+              <span class="principle-no">04</span>
+              <h3>切换视图，不丢上下文</h3>
+              <p>
+                四种看法共享同一份会话数据；角色、阶段与展开状态只是视图状态，不需要重新理解现场。
+              </p>
+            </article>
+          </div>
+        </section>
+
+        <section class="field-notes" id="field-notes" aria-labelledby="notes-title">
+          <div class="notes-head">
+            <p class="section-index">03 / FIELD NOTES</p>
+            <h2 id="notes-title">
+              热门产品怎么展示，<br /><span class="serif-italic">我们就怎么借。</span>
+            </h2>
+            <p>
+              参考的不是视觉皮肤，而是它们组织产品叙事的方式：真实产品先出现，文字退后一步，复杂信息按层展开。
+            </p>
+          </div>
+          <div class="notes-grid">
+            <article class="note-card">
+              <span class="note-no">LOOK 01</span>
+              <h3>产品先说话</h3>
+              <p>
+                Linear 把 issue、chat、code 与 agent
+                工作收进一个聚焦界面；展示页先给出真实产品画面，再用短句解释价值。
+              </p>
+              <a href="https://linear.app/" target="_blank" rel="noopener noreferrer"
+                >Linear <span aria-hidden="true">↗</span></a
+              >
+            </article>
+            <article class="note-card">
+              <span class="note-no">LOOK 02</span>
+              <h3>上下文与交接</h3>
+              <p>
+                OpenAI 把 workspace agents 描述为共享上下文、交接与决策的协作层；Claude Cowork
+                则把任务直接带到可审阅的产出。
+              </p>
+              <a
+                href="https://openai.com/index/introducing-workspace-agents-in-chatgpt/"
+                target="_blank"
+                rel="noopener noreferrer"
+                >OpenAI Workspace Agents <span aria-hidden="true">↗</span></a
+              >
+              <a
+                href="https://www.anthropic.com/product/claude-cowork"
+                target="_blank"
+                rel="noopener noreferrer"
+                >Claude Cowork <span aria-hidden="true">↗</span></a
+              >
+            </article>
+            <article class="note-card">
+              <span class="note-no">LOOK 03</span>
+              <h3>更安静，但更清楚</h3>
+              <p>
+                2026 的 SaaS 界面趋势强调 calm
+                design、渐进披露、角色自适应与战略性极简：不是更少功能，而是每个元素都要赢得位置。
+              </p>
+              <a
+                href="https://www.saasui.design/blog/7-saas-ui-design-trends-2026"
+                target="_blank"
+                rel="noopener noreferrer"
+                >SaaS UI Trends 2026 <span aria-hidden="true">↗</span></a
+              >
+            </article>
+          </div>
+        </section>
+      </main>
+
+      <footer class="site-footer">
+        <div class="footer-top">
+          <div class="footer-copy">
+            <p class="section-index section-index--light">OPENAWORK · VIEW STUDY 01</p>
+            <h2>选一个方向，<br /><span class="serif-italic">再把真实协作放进去。</span></h2>
+          </div>
+          <div class="footer-actions">
+            <a
+              class="btn btn--acid"
+              href="../team-conversation-redesign/index.html?mode=focus"
+              target="_blank"
+              rel="noopener"
+              >打开完整原型 <span aria-hidden="true">↗</span></a
+            >
+            <a class="btn btn--ghost" href="#top">回到顶部 <span aria-hidden="true">↑</span></a>
+          </div>
+        </div>
+        <div class="footer-bottom">
+          <span>Team Conversation · View redesign concept · 演示数据仅用于评审</span>
+          <span>四种看法，一个团队现场。</span>
+        </div>
+      </footer>
+    </div>
+
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+    <script src="../team-conversation-redesign/app.js" defer></script>
+    <script src="./app.js" defer></script>
+  </body>
+</html>

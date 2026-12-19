@@ -63,4 +63,19 @@ describe('OpenAI Chat 流内错误体兼容', () => {
     expect(error?.message).toBe('rate_limit_exceeded: slow down');
     expect(error?.retryable).toBe(true);
   });
+
+  it('数字 504 code 映射为可重试的 provider-error', async () => {
+    const events = await runFrames([
+      {
+        error: {
+          code: 504,
+          message: '上游流式响应长时间无数据返回，已终止本次请求',
+        },
+      },
+    ]);
+
+    const error = events.find(LLMEvent.is.providerError);
+    expect(error?.message).toBe('504: 上游流式响应长时间无数据返回，已终止本次请求');
+    expect(error?.retryable).toBe(true);
+  });
 });

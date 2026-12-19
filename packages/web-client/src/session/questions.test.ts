@@ -151,6 +151,62 @@ describe('createQuestionsClient', () => {
     expect(result).toEqual({ dialogueMode: 'coding' });
   });
 
+  it('reply 透传网关的 alreadyResolved 幂等信号', async () => {
+    globalThis.fetch = vi.fn(async () => {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true, alreadyResolved: true }),
+      } as unknown as Response;
+    }) as typeof fetch;
+
+    const client = createQuestionsClient('http://localhost:3000');
+    const result = await client.reply('token-1', 'session-1', {
+      requestId: 'question-1',
+      status: 'answered',
+      answers: [['确认']],
+    });
+
+    expect(result).toEqual({ alreadyResolved: true });
+  });
+
+  it('reply 同时保留 alreadyResolved 与 dialogueMode', async () => {
+    globalThis.fetch = vi.fn(async () => {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true, alreadyResolved: true, dialogueMode: 'coding' }),
+      } as unknown as Response;
+    }) as typeof fetch;
+
+    const client = createQuestionsClient('http://localhost:3000');
+    const result = await client.reply('token-1', 'session-1', {
+      requestId: 'question-1',
+      status: 'answered',
+      answers: [['确认']],
+    });
+
+    expect(result).toEqual({ alreadyResolved: true, dialogueMode: 'coding' });
+  });
+
+  it('reply 未返回 alreadyResolved 时保持向后兼容（不虚构字段）', async () => {
+    globalThis.fetch = vi.fn(async () => {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true }),
+      } as unknown as Response;
+    }) as typeof fetch;
+
+    const client = createQuestionsClient('http://localhost:3000');
+    const result = await client.reply('token-1', 'session-1', {
+      requestId: 'question-1',
+      status: 'dismissed',
+    });
+
+    expect(result).toEqual({});
+  });
+
   it('reply 未自动切换时返回空结果，且忽略非法 dialogueMode', async () => {
     globalThis.fetch = vi.fn(async () => {
       return {

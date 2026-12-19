@@ -140,6 +140,37 @@ const COMPACTION_OUTPUT_TEMPLATE = `你的摘要应包含以下章节：
 
 请根据到目前为止的对话提供你的摘要，遵循此结构并确保回答的精确性和全面性。`;
 
+export const COMPACTION_REQUIRED_HEADINGS = [
+  '主要请求与意图',
+  '关键技术概念',
+  '文件与代码片段',
+  '错误与修复',
+  '问题解决',
+  '所有用户消息',
+  '待办任务',
+  '当前工作',
+  '下一步',
+] as const;
+
+export const COMPACTION_FORMAT_NUDGE =
+  '上一条回复没有填写必需的摘要结构。不要调用工具，使用模板中的准确章节标题以纯文本返回完整摘要。';
+
+export function hasCompactionSummaryHeading(summary: string): boolean {
+  return summary.split(/\r?\n/).some((rawLine) => {
+    const line = rawLine
+      .trim()
+      .replace(/^#{1,6}\s*/, '')
+      .replace(/^\d+[.)、]\s*/, '');
+    const title = line.split(/[:：]/, 1)[0]?.trim();
+    return (
+      title === 'Additional Context' ||
+      COMPACTION_REQUIRED_HEADINGS.some(
+        (heading) => title === heading || (heading === '下一步' && title === '下一步（可选）'),
+      )
+    );
+  });
+}
+
 // ─── Prompt Builder ──────────────────────────────────────────────────────────
 
 /**

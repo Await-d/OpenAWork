@@ -10,8 +10,10 @@
  * 取消回收定时器，超时才真正 `close()`。
  */
 
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { join } from 'node:path';
 import { logGatewayWarn } from '../infra/gateway-logger.js';
+import { resolveGatewayDataDir } from '../infra/storage-paths.js';
 
 const DEFAULT_BROWSER_LIVE_IDLE_TTL_MS = 120_000;
 
@@ -317,9 +319,11 @@ export interface BrowserLiveLaunchOptionsLike {
   executablePath?: string;
 }
 
-/** `BrowserLiveSessionOptions` 的结构镜像；目前只用到 `launchOptions`。 */
+/** `BrowserLiveSessionOptions` 的结构镜像。 */
 export interface BrowserLiveSessionOptionsLike {
   launchOptions?: BrowserLiveLaunchOptionsLike;
+  /** 浏览器状态（cookies / localStorage）持久化文件路径。 */
+  storageStatePath?: string;
 }
 
 export type BrowserLiveProbeLike = () => Promise<BrowserLiveProbeResultLike>;
@@ -363,6 +367,8 @@ type BrowserLiveSessionFactory = (
 export interface BrowserLiveManagerOptions {
   enabled: boolean;
   idleTtlMs?: number;
+  /** 测试注入用；缺省为 `<gateway data dir>/browser-live/profiles`。 */
+  profileDir?: string;
   /** 测试注入用；缺省时惰性 import 真实的 `BrowserLiveSession`。 */
   createSession?: BrowserLiveSessionFactory;
   /** 测试注入用；缺省时惰性 import 真实的 Playwright 可用性探针。 */
@@ -400,16 +406,21 @@ function readPositiveIntEnv(name: string, fallback: number): number {
  * - `managed`：省略 `executablePath`，让 Playwright 自己解析并校验 `chromium-<revision>`，
  *   保留它内建的修订号/完整性检查。
  */
-function buildSessionOptions(probe: BrowserLiveProbeResultLike): BrowserLiveSessionOptionsLike {
+function buildSessionOptions(
+  probe: BrowserLiveProbeResultLike,
+  storageStatePath: string,
+): BrowserLiveSessionOptionsLike {
+  const options: BrowserLiveSessionOptionsLike = { storageStatePath };
   if (probe.source !== null && probe.source !== 'managed' && probe.executablePath) {
-    return { launchOptions: { executablePath: probe.executablePath } };
+    options.launchOptions = { executablePath: probe.executablePath };
   }
-  return {};
+  return options;
 }
 
 class BrowserLiveManagerImpl implements BrowserLiveManager {
   private readonly enabled: boolean;
   private readonly idleTtlMs: number;
+  private readonly profileDir: string | null;
   private readonly createSession: BrowserLiveSessionFactory | null;
   private readonly probeBrowserAvailability: BrowserLiveProbeLike | null;
   private readonly entries = new Map<string, LiveSessionEntry>();
@@ -420,6 +431,7 @@ class BrowserLiveManagerImpl implements BrowserLiveManager {
     this.idleTtlMs =
       options.idleTtlMs ??
       readPositiveIntEnv('BROWSER_LIVE_IDLE_TTL_MS', DEFAULT_BROWSER_LIVE_IDLE_TTL_MS);
+    this.profileDir = options.profileDir?.trim() || null;
     this.createSession = options.createSession ?? null;
     this.probeBrowserAvailability = options.probeBrowserAvailability ?? null;
   }
@@ -555,13 +567,21 @@ class BrowserLiveManagerImpl implements BrowserLiveManager {
     return await browserAutomation.probeLiveBrowserAvailability();
   }
 
+  private storageStatePathFor(key: string): string {
+    const dir = this.profileDir ?? join(resolveGatewayDataDir(), 'browser-live', 'profiles');
+    const digest = createHash('sha256').update(key).digest('hex').slice(0, 24);
+    return join(dir, `${digest}.json`);
+  }
+
   private async createEntry(
     key: string,
     userId: string,
     scope: string | undefined,
     probe: BrowserLiveProbeResultLike,
   ): Promise<LiveSessionEntry> {
-    const session = await this.resolveSession(buildSessionOptions(probe));
+    const session = await this.resolveSession(
+      buildSessionOptions(probe, this.storageStatePathFor(key)),
+    );
     await session.start();
     const handle: BrowserLiveHandle = {
       id: randomUUID(),

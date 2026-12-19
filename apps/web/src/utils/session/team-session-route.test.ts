@@ -19,6 +19,15 @@ describe('team session route', () => {
     );
   });
 
+  it('可附带要落到的团队子视图，空白 tab 不写入 URL', () => {
+    expect(buildTeamSessionRoute('workspace/1', 'session-1', { tab: 'review' })).toBe(
+      '/team/workspace%2F1?sessionId=session-1&tab=review',
+    );
+    expect(buildTeamSessionRoute('workspace/1', 'session-1', { tab: '  ' })).toBe(
+      '/team/workspace%2F1?sessionId=session-1',
+    );
+  });
+
   it('优先恢复 URL 中存在的会话', () => {
     expect(
       resolveTeamSessionFromRoute({

@@ -438,6 +438,18 @@ function listUserBoundSessions(userId: string): SessionMetadataRow[] {
   );
 }
 
+/**
+ * 跨用户列出全部会话绑定（清理与 GC 共用口径）。
+ *
+ * worktree 是磁盘上的共享资产：另一个用户的会话绑定了同一路径时，移除会让对方的
+ * 工作区指向已删除目录，因此清理前必须扫描所有会话，不能只看当前用户。
+ */
+function listAllBoundSessions(): SessionMetadataRow[] {
+  return sqliteAll<SessionMetadataRow>(
+    'SELECT id, metadata_json FROM sessions ORDER BY updated_at DESC',
+  );
+}
+
 function findBoundSessionIds(rows: SessionMetadataRow[], worktreePath: string): string[] {
   const ids: string[] = [];
   for (const row of rows) {
@@ -598,7 +610,7 @@ export async function removeWorktree(input: {
     );
   }
 
-  const rows = listUserBoundSessions(input.userId);
+  const rows = listAllBoundSessions();
   const boundIds = findBoundSessionIds(rows, inspection.root);
   const otherBound = boundIds.filter((id) => id !== input.boundSessionId);
   if (otherBound.length > 0) {

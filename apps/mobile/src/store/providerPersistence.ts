@@ -14,7 +14,6 @@ import {
 
 const API_KEY_PREFIX = 'apikey_';
 const PROVIDER_CONFIG_KEY = 'provider-config';
-const MCP_SERVERS_KEY = 'mcp-servers';
 const IMAGE_GENERATION_DEFAULTS_KEY = 'image-generation-defaults';
 const DB_NAME = 'openAwork.db';
 const DEFAULT_IMAGE_PROVIDER_ID = 'openai';
@@ -27,6 +26,10 @@ const DEFAULT_MODEL_ID_BY_PROVIDER: Record<string, string> = {
   zhipu: 'glm-4',
   custom: 'custom-model',
 };
+
+export function getDefaultMobileModelId(providerId: string): string {
+  return DEFAULT_MODEL_ID_BY_PROVIDER[providerId] ?? 'default-model';
+}
 
 const IMAGE_MODEL_ID_BY_PROVIDER: Record<string, string> = {
   openai: 'gpt-image-2',
@@ -60,13 +63,6 @@ const MOBILE_PROVIDER_PRESETS = [
   },
   { id: 'custom', type: 'custom', name: '自定义渠道', baseUrl: '' },
 ] as const;
-
-export interface MobileMcpServer {
-  id: string;
-  name: string;
-  url: string;
-  enabled: boolean;
-}
 
 export interface MobileImageGenerationDefaults {
   background: ImageGenerationBackground;
@@ -113,6 +109,7 @@ async function getSettingsDb(): Promise<SQLiteDatabase> {
 export function buildMobileProviderConfig(input: {
   apiKeysByProvider: Record<string, string>;
   imageProviderId?: string;
+  openaiFastMode?: boolean;
   selectedProviderId: string;
 }): {
   providers: AIProvider[];
@@ -121,14 +118,15 @@ export function buildMobileProviderConfig(input: {
   const {
     apiKeysByProvider,
     imageProviderId = DEFAULT_IMAGE_PROVIDER_ID,
+    openaiFastMode = false,
     selectedProviderId,
   } = input;
   const now = new Date().toISOString();
   const providers: AIProvider[] = MOBILE_PROVIDER_PRESETS.map((preset) => {
     const defaultModels = [
       {
-        id: DEFAULT_MODEL_ID_BY_PROVIDER[preset.id] ?? 'default-model',
-        label: DEFAULT_MODEL_ID_BY_PROVIDER[preset.id] ?? 'Default Model',
+        id: getDefaultMobileModelId(preset.id),
+        label: getDefaultMobileModelId(preset.id),
         enabled: true,
       },
       ...(IMAGE_MODEL_ID_BY_PROVIDER[preset.id]
@@ -151,12 +149,13 @@ export function buildMobileProviderConfig(input: {
       baseUrl: preset.baseUrl,
       apiKey: apiKeysByProvider[preset.id]?.trim() || undefined,
       defaultModels,
+      ...(preset.id === 'openai' && openaiFastMode ? { openaiFastMode: true } : {}),
       createdAt: now,
       updatedAt: now,
     };
   });
 
-  const selectedModelId = DEFAULT_MODEL_ID_BY_PROVIDER[selectedProviderId] ?? 'default-model';
+  const selectedModelId = getDefaultMobileModelId(selectedProviderId);
   const selectedImageModelId = IMAGE_MODEL_ID_BY_PROVIDER[imageProviderId];
   return {
     providers,
@@ -251,27 +250,6 @@ export async function loadImageGenerationDefaults(): Promise<MobileImageGenerati
   } catch {
     return { ...DEFAULT_MOBILE_IMAGE_GENERATION_DEFAULTS };
   }
-}
-
-export async function saveMcpServers(servers: MobileMcpServer[]): Promise<void> {
-  const db = await getSettingsDb();
-  await db.runAsync(
-    'INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?);',
-    MCP_SERVERS_KEY,
-    JSON.stringify(servers),
-  );
-}
-
-export async function loadMcpServers(): Promise<MobileMcpServer[]> {
-  const db = await getSettingsDb();
-  const row = await db.getFirstAsync<SettingsRow>(
-    'SELECT value FROM settings WHERE key = ?;',
-    MCP_SERVERS_KEY,
-  );
-  if (!row) {
-    return [];
-  }
-  return JSON.parse(row.value) as MobileMcpServer[];
 }
 
 export class ExpoPersistenceAdapter implements ProviderPersistenceAdapter {

@@ -10,19 +10,23 @@
  * 在等审批 / 等回答时同样拒绝（`SESSION_PENDING_INTERACTION`）。硬发的结局是用户消息
  * 直接报错丢掉——这正是移动端原先的行为。
  *
- * **不做**的事（刻意划在范围外）：附件跨端副本（`attachmentItems` 一律空数组）、
- * `composer_queue.changed` 跨端订阅（移动端没有 `/notification-events` 那条 WS）。
- * 因此换端排队的条目要等「重进会话」水合才可见。
+ * **不做**的事（刻意划在范围外）：`composer_queue.changed` 跨端订阅（移动端没有
+ * `/notification-events` 那条 WS），因此换端排队的条目要等「重进会话」水合才可见。
+ * 附件随条目同步元数据；入队前已上传为会话产物，发送时凭 artifactId 还原。
  */
 
-import type { ComposerQueueItem } from '@openAwork/web-client';
+import type { ComposerQueueAttachment, ComposerQueueItem } from '@openAwork/web-client';
 
-/** 待发条目在移动端只需文本 + 身份；附件不在本期范围内。 */
+/** 待发条目：文本 + 网关侧附件元数据（含 artifactId 副本）。 */
 export interface QueuedComposerMessage {
+  /** 附件元数据；入队前已上传为会话产物，发送时凭 artifactId 还原。 */
+  attachmentItems: ComposerQueueAttachment[];
   /** 入队时刻（毫秒）。仅用于展示与排查，排序仍以网关 FIFO 为准。 */
   enqueuedAt: number;
   /** 客户端生成的 UUID，同时是网关的幂等键（同 id 重发不会产生第二条）。 */
   id: string;
+  /** 缺少可发送的附件副本（如换端后无 artifactId），需要用户重新选择附件。 */
+  requiresAttachmentRebind: boolean;
   text: string;
 }
 
@@ -188,13 +192,18 @@ export function headOfQueue(queue: QueuedComposerMessage[]): QueuedComposerMessa
 /**
  * 把网关条目收敛成本地形状。
  *
- * 附件一律丢弃：本期队列不带附件（见文件头）。文本为空也保留——它可能是纯附件消息的
+ * 附件元数据随条目保留；任一附件缺少 artifactId 时标记为需要重新选择附件，
+ * 避免自动 flush 时静默丢附件或反复失败。文本为空也保留——它可能是纯附件消息的
  * 遗留条目，丢掉会让用户看到「队列里明明有过」却查无此事。
  */
 export function toQueuedComposerMessage(item: ComposerQueueItem): QueuedComposerMessage {
+  const attachmentItems = item.attachmentItems ?? [];
   return {
+    attachmentItems,
     enqueuedAt: item.enqueuedAt,
     id: item.id,
+    requiresAttachmentRebind:
+      item.requiresAttachmentRebind || attachmentItems.some((attachment) => !attachment.artifactId),
     text: item.text,
   };
 }

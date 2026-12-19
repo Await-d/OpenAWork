@@ -40,8 +40,13 @@ export interface PendingQuestionRequest {
 /**
  * 回答问题的结果。`dialogueMode` 只在服务端改动了会话对话模式时出现——
  * 典型场景是澄清模式的共识确认 / 计划批准触发了「自动切换到编程模式」。
+ *
+ * `alreadyResolved` 是网关的幂等收口信号：请求已被另一端回答 / 跳过时返回
+ * `true`（响应体 `{ ok: true, alreadyResolved: true }`）。旧网关不返回该字段，
+ * 消费端必须按缺失 / false 处理以保持向后兼容。
  */
 export interface QuestionReplyResult {
+  alreadyResolved?: boolean;
   dialogueMode?: DialogueMode;
 }
 
@@ -162,7 +167,10 @@ export function createQuestionsClient(gatewayUrl: string): QuestionsClient {
     },
 
     async reply(token, sessionId, payload) {
-      const data = await performQuestionsRequest<{ dialogueMode?: unknown }>({
+      const data = await performQuestionsRequest<{
+        alreadyResolved?: unknown;
+        dialogueMode?: unknown;
+      }>({
         actionLabel: '回复问题请求',
         request: () =>
           fetchWithTimeout(`${gatewayUrl}/sessions/${sessionId}/questions/reply`, {
@@ -172,7 +180,11 @@ export function createQuestionsClient(gatewayUrl: string): QuestionsClient {
           }),
       });
       const dialogueMode = toDialogueMode(data?.dialogueMode);
-      return dialogueMode ? { dialogueMode } : {};
+      const alreadyResolved = data?.alreadyResolved === true;
+      return {
+        ...(alreadyResolved ? { alreadyResolved: true } : {}),
+        ...(dialogueMode ? { dialogueMode } : {}),
+      };
     },
   };
 }

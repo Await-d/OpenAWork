@@ -4,6 +4,7 @@ import { createServer, type Server } from 'node:http';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
 import {
+  SCRIPT_MAPPING_URL_CACHE_LIMIT,
   resolveStackFrames,
   resetSourceMapCaches,
   type RawStackFrame,
@@ -254,5 +255,36 @@ describe('resolveStackFrames', () => {
 
     await resolveStackFrames([frame], { fetchImpl: countingFetch });
     expect(calls).toHaveLength(4);
+  });
+
+  it('脚本映射缓存按上限淘汰最旧条目，避免 HMR 新 URL 无限增长', async () => {
+    const map = {
+      version: 3,
+      sources: ['orig.ts'],
+      names: [],
+      mappings: 'AAAA',
+      sourcesContent: ['export const cached = true;\n'],
+    };
+    const inlineDataUrl = `data:application/json;base64,${Buffer.from(JSON.stringify(map)).toString('base64')}`;
+    const count = SCRIPT_MAPPING_URL_CACHE_LIMIT + 1;
+    for (let index = 0; index < count; index += 1) {
+      files.set(`/lru-${index}.js`, {
+        body: `//# sourceMappingURL=${inlineDataUrl}`,
+        contentType: 'text/javascript',
+      });
+    }
+
+    for (let index = 0; index < count; index += 1) {
+      await resolveStackFrames([{ url: `${baseUrl}/lru-${index}.js`, line: 0, column: 0 }]);
+    }
+
+    const firstBefore = requestCounts.get('/lru-0.js') ?? 0;
+    const lastBefore = requestCounts.get(`/lru-${count - 1}.js`) ?? 0;
+    await resolveStackFrames([{ url: `${baseUrl}/lru-0.js`, line: 0, column: 0 }]);
+    await resolveStackFrames([{ url: `${baseUrl}/lru-${count - 1}.js`, line: 0, column: 0 }]);
+
+    // 最旧的条目已被淘汰，重新抓取脚本；最近的条目仍在缓存中。
+    expect(requestCounts.get('/lru-0.js')).toBe(firstBefore + 1);
+    expect(requestCounts.get(`/lru-${count - 1}.js`)).toBe(lastBefore);
   });
 });

@@ -17,6 +17,7 @@ import {
   resolveModelRoundOverflow,
 } from '../../routes/stream-model-round.js';
 import type { StreamUsageSummary } from '../../routes/stream-usage.js';
+import { resolveMeasuredRequestContext } from '../../routes/stream-model-request.js';
 
 describe('estimateTokensFromText', () => {
   it('拉丁文本按 ~4 字符/token 估算，中文按近似每字一个 token 估算', () => {
@@ -149,6 +150,22 @@ describe('measured usage anchor', () => {
           tools: [],
         }),
     );
+  });
+
+  it('初始实测量与最近可复用响应时间取自匹配前缀', () => {
+    const result = resolveMeasuredRequestContext({
+      anchors: [
+        { ...anchor, inputTokens: 300, modelId: 'other-model' },
+        { ...anchor, createdAt: 100 },
+        { ...anchor, inputTokens: 600, createdAt: 200 },
+        { ...anchor, inputTokens: 800, createdAt: 300, messagePrefixShape: 'different-history' },
+      ],
+      current,
+      system: ['system'],
+      messages: [...prefix, { role: 'user', content: '新增中文' }],
+      tools: [],
+    });
+    expect(result).toMatchObject({ cycleStartTokens: 500, anchorCreatedAt: 200 });
   });
 
   it.each([

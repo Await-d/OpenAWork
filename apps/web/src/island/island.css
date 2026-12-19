@@ -9,20 +9,19 @@
  * - 浮窗尺寸 / 位置由 Rust 补间驱动,这里只做 100% 填充与内部内容编排,
  *   因此 **不要** 给 width / height 加 transition(会与原生补间打架)。
  *
- * 玻璃层用 island 作用域变量固定为深色 —— 浮窗悬在任意壁纸与应用之上,
- * 跟随应用亮 / 暗主题会出现「浅壁纸 + 浅药丸」这类不可读组合;强调色仍复用
- * 全局设计 token(`--accent` / `--success` / `--danger` / `--aux` / `--contrast`)。
- *
- * 强调色统一取 `--accent`(E · Nebula 靛青),与 `BrandLogo` 同源。灵动岛窗口不设
- * `data-theme`,恒定命中 `:root:not([data-theme])` 那一块,因此无论主窗口用哪套
- * 主题,浮窗都稳定拿到同一组暗色 token。注意:web 包里**没有** `--primary`,
+ * 主题适配:浮窗跟随用户在设置里选择的主题(与主窗口同一套 `data-theme` /
+ * `data-mode` 约定)。主题 token 表由 `mount-island` 直接 import
+ * `styles/theme-tokens.css`(纯自定义属性,不含 filter / backdrop,不会触发
+ * WebKitGTK 透明窗口整帧丢失);本文件在字面量兜底之上消费 `--bg-raised` /
+ * `--fg-strong` / `--accent` 等 token。注意:web 包里**没有** `--primary`,
  * 不要再写回 `hsl(var(--primary))`(计算值阶段失效会让背景变透明)。
  *
- * 两条硬约束(踩过坑,勿改回):
- * 1. **不要用 `color-mix()`**。它需要较新的引擎(WebKitGTK ≥ 2.40 / WebView2 ≥ 111),
- *    不支持时 `--island-edge` 里的渐变会整条失效。这里改用已算好的
+ * 四条硬约束(踩过坑,勿改回):
+ * 1. **渐变描边不要依赖 `color-mix()`**。它需要较新的引擎(WebKitGTK ≥ 2.40 /
+ *    WebView2 ≥ 111),不支持时 `--island-edge` 里的渐变会整条失效。这里改用已算好的
  *    `--accent-border` / `--aux-border` / `--contrast-border`(本身就是 rgba),
- *    并全部带字面量兜底。
+ *    并全部带字面量兜底。玻璃/填充的 `color-mix()` 只在 `@supports` 内覆盖,
+ *    旧引擎仍走字面量兜底。
  * 2. **表面不要挂在 `background` 简写上**。简写里任何一层失效,整条 `background`
  *    都会在计算值阶段作废 —— 浮窗会直接变成「一个透明的块」。所以底色走独立的
  *    `background-color`,渐变描边才走 `background-image`,两者互不牵连。
@@ -59,12 +58,16 @@ body.island-page-body #root {
 }
 
 .island-root {
+  /*
+   * 主题派生变量：优先取 theme-tokens.css 的全局 token（按 html 上的 data-theme /
+   * data-mode 解析）；token 缺失时回退到 Nebula 暗色字面量，保证浮窗始终可见。
+   */
   --island-glass: rgba(13, 17, 27, 0.72);
-  --island-fg: rgba(244, 246, 252, 0.94);
-  --island-fg-muted: rgba(244, 246, 252, 0.55);
+  --island-fg: var(--fg-strong, rgba(244, 246, 252, 0.94));
+  --island-fg-muted: var(--fg-muted, rgba(244, 246, 252, 0.55));
   --island-fill: rgba(255, 255, 255, 0.06);
   --island-fill-hover: rgba(255, 255, 255, 0.13);
-  --island-hairline: rgba(255, 255, 255, 0.09);
+  --island-hairline: var(--border-emphasis, rgba(255, 255, 255, 0.09));
   /* 描边渐变:只用 rgba token + 字面量兜底,不依赖 color-mix() */
   --island-edge: linear-gradient(
     120deg,
@@ -82,6 +85,27 @@ body.island-page-body #root {
   font: inherit;
   user-select: none;
   -webkit-user-select: none;
+}
+
+/* 不支持 color-mix 的旧引擎：按明暗给出可读的玻璃底色。 */
+:root[data-mode='light'] .island-root {
+  --island-glass: rgba(248, 250, 255, 0.88);
+}
+
+/*
+ * 主题感知的玻璃与填充：用主题 token 混出透明层。放在 @supports 里是为了让
+ * 不支持 color-mix() 的旧 WebKitGTK 保留上面的字面量兜底（而不是整条失效变透明）。
+ */
+@supports (color: color-mix(in srgb, red, blue)) {
+  :root[data-mode] .island-root {
+    --island-glass: color-mix(in srgb, var(--bg-raised, #0d1119) 78%, transparent);
+    --island-fill: color-mix(in srgb, var(--fg-strong, #f4f6fc) 7%, transparent);
+    --island-fill-hover: color-mix(in srgb, var(--fg-strong, #f4f6fc) 14%, transparent);
+  }
+
+  :root[data-mode='light'] .island-root {
+    --island-glass: color-mix(in srgb, var(--bg-raised, #fafbff) 88%, transparent);
+  }
 }
 
 /* ---------- 浮窗本体:贴顶、上两角直角、只留底部圆角 ---------- */
@@ -104,7 +128,7 @@ body.island-page-body #root {
   background-clip: padding-box, border-box;
   background-repeat: no-repeat;
   color: var(--island-fg);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  box-shadow: inset 0 1px 0 var(--island-hairline);
   overflow: hidden;
   cursor: grab;
   touch-action: none;
@@ -119,7 +143,7 @@ body.island-page-body #root {
   border-radius: 0 0 20px 20px;
   box-shadow:
     inset 0 0 0 1px var(--accent-muted, rgba(92, 212, 192, 0.14)),
-    inset 0 1px 0 rgba(255, 255, 255, 0.07);
+    inset 0 1px 0 var(--island-hairline);
   /* 展开:等纵向落下(约 0.16s)后再放大圆角 */
   transition:
     border-radius 0.34s var(--island-ease-soft) 0.16s,
@@ -133,17 +157,17 @@ body.island-page-body #root {
   0% {
     box-shadow:
       inset 0 0 0 0 transparent,
-      inset 0 1px 0 rgba(255, 255, 255, 0.06);
+      inset 0 1px 0 var(--island-hairline);
   }
   45% {
     box-shadow:
       inset 0 0 0 2px var(--accent-border, rgba(92, 212, 192, 0.4)),
-      inset 0 1px 0 rgba(255, 255, 255, 0.06);
+      inset 0 1px 0 var(--island-hairline);
   }
   100% {
     box-shadow:
       inset 0 0 0 1px var(--accent-muted, rgba(92, 212, 192, 0.14)),
-      inset 0 1px 0 rgba(255, 255, 255, 0.07);
+      inset 0 1px 0 var(--island-hairline);
   }
 }
 
@@ -266,7 +290,7 @@ body.island-page-body #root {
   flex: 0 0 auto;
   width: 11px;
   height: 11px;
-  color: rgba(244, 246, 252, 0.4);
+  color: var(--island-fg-muted);
   transition: transform 0.24s cubic-bezier(0.4, 0, 0.2, 1);
 }
 
@@ -371,7 +395,7 @@ body.island-page-body #root {
   border-radius: 9px;
   border: 1px solid var(--island-hairline);
   background: var(--island-fill);
-  color: rgba(244, 246, 252, 0.9);
+  color: var(--island-fg);
   cursor: pointer;
   transition:
     background 0.15s ease,
@@ -419,7 +443,7 @@ body.island-page-body #root {
   right: 0;
   bottom: 0;
   height: 2px;
-  background: rgba(255, 255, 255, 0.06);
+  background: var(--island-fill);
   overflow: hidden;
   /* 硬约束:透明窗口上禁用 opacity:0(第 4 条) */
   opacity: 0.01;

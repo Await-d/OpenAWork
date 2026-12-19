@@ -13,7 +13,7 @@ interface UpstreamRetrySectionProps {
   savedMaxRetries: number;
 }
 
-const RETRY_OPTION_VALUES = ['0', '1', '2', '3'] as const;
+const RETRY_OPTION_VALUES = ['0', '1', '2', '3', '5', '10'] as const;
 
 type RetryOptionValue = (typeof RETRY_OPTION_VALUES)[number];
 
@@ -76,9 +76,9 @@ export function UpstreamRetrySection({
         }}
       >
         <span style={{ color: 'var(--fg-muted)', fontSize: 11, lineHeight: 1.4 }}>
-          <span style={{ whiteSpace: 'nowrap' }}>0 次</span>表示遇到上游错误后立即停止；
-          <span style={{ whiteSpace: 'nowrap' }}>3 次</span>表示首次失败后最多再尝试
-          <span style={{ whiteSpace: 'nowrap' }}>3 次</span>。
+          <span style={{ whiteSpace: 'nowrap' }}>0 次</span>表示遇到上游错误后立即停止； 最多可设
+          <span style={{ whiteSpace: 'nowrap' }}>10 次</span>（首次失败后最多再尝试
+          <span style={{ whiteSpace: 'nowrap' }}>10 次</span>，间隔固定 2 秒）。
         </span>
         <button
           type="button"

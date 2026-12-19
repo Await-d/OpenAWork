@@ -146,8 +146,18 @@ export default function RootLayout() {
           <Stack.Screen name="settings" />
           <Stack.Screen name="settings/mcp" />
           <Stack.Screen name="settings/[section]" />
+          <Stack.Screen name="agent-new" />
+          <Stack.Screen name="agent-edit" />
+          <Stack.Screen name="agents" />
+          <Stack.Screen name="schedule-new" />
+          <Stack.Screen name="schedule-history" />
+          <Stack.Screen name="workflow-new" />
+          <Stack.Screen name="memory-center" />
+          <Stack.Screen name="prompt-snippets" />
           <Stack.Screen name="image-workspace" />
           <Stack.Screen name="network" />
+          <Stack.Screen name="skills-market" />
+          <Stack.Screen name="plugin-market" />
           <Stack.Screen name="quick-commands" />
           <Stack.Screen name="artifacts" />
           <Stack.Screen name="change-review" />
@@ -156,6 +166,7 @@ export default function RootLayout() {
           <Stack.Screen name="snapshot-recovery" />
           <Stack.Screen name="input-context" />
           <Stack.Screen name="channels" />
+          <Stack.Screen name="channel/new" />
           <Stack.Screen name="channel/[channelId]" />
           <Stack.Screen name="channel/diagnostics" />
           <Stack.Screen name="attachments" />
