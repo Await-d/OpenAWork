@@ -3,10 +3,10 @@ import type { CSSProperties } from 'react';
 const BAR_STYLE: CSSProperties = {
   display: 'flex',
   alignItems: 'center',
-  gap: 6,
+  gap: 8,
   flexWrap: 'wrap',
   minHeight: 26,
-  padding: '0 10px',
+  padding: '0 12px',
   background: 'color-mix(in srgb, var(--bg-raised, var(--bg-overlay)) 80%, transparent)',
   borderRadius: 0,
   borderBottom: '1px solid var(--border-default)',
@@ -16,7 +16,7 @@ const LABEL_STYLE: CSSProperties = {
   fontSize: 10,
   fontWeight: 700,
   color: 'var(--fg-faint)',
-  marginRight: 2,
+  marginRight: 4,
   whiteSpace: 'nowrap',
 };
 
@@ -25,12 +25,12 @@ const CHIP_STYLE: CSSProperties = {
   alignItems: 'center',
   gap: 4,
   minHeight: 20,
-  padding: '0 7px',
+  padding: '0 8px',
   borderRadius: 0,
   border: '1px solid var(--border-default)',
   background: 'var(--bg-base)',
   color: 'var(--fg-muted)',
-  fontSize: 10.5,
+  fontSize: 10,
   fontWeight: 650,
   whiteSpace: 'nowrap',
 };

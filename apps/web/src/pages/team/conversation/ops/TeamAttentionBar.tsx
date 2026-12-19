@@ -5,7 +5,7 @@ const BAR_STYLE: CSSProperties = {
   alignItems: 'center',
   gap: 8,
   minHeight: 26,
-  padding: '0 10px',
+  padding: '0 12px',
   borderRadius: 0,
   borderBottom: '1px solid color-mix(in srgb, var(--warning) 35%, var(--border-default))',
   background: 'color-mix(in srgb, var(--warning) 8%, var(--bg-raised, var(--bg-overlay)))',
@@ -33,7 +33,7 @@ const TITLE_STYLE: CSSProperties = {
 };
 
 const HINT_STYLE: CSSProperties = {
-  fontSize: 10.5,
+  fontSize: 10,
   color: 'var(--fg-muted)',
   whiteSpace: 'nowrap',
   overflow: 'hidden',
@@ -66,7 +66,7 @@ const JUMP_BTN_STYLE: CSSProperties = {
   color: 'var(--warning)',
   minHeight: 20,
   padding: '0 8px',
-  fontSize: 10.5,
+  fontSize: 10,
   fontWeight: 700,
   cursor: 'pointer',
   flexShrink: 0,
@@ -78,7 +78,7 @@ const COUNT_STYLE: CSSProperties = {
   justifyContent: 'center',
   minWidth: 16,
   height: 16,
-  padding: '0 5px',
+  padding: '0 4px',
   borderRadius: 999,
   border: '1px solid color-mix(in srgb, var(--warning) 42%, transparent)',
   background: 'color-mix(in srgb, var(--warning) 18%, transparent)',

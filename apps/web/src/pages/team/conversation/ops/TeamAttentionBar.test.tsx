@@ -11,6 +11,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, render, screen } from '@testing-library/react';
 import { ATTENTION_TITLE_MAX_LENGTH, TeamAttentionBar } from './TeamAttentionBar.js';
+import { TeamDecisionBar } from './TeamDecisionBar.js';
+import attentionBarSource from './TeamAttentionBar.tsx?raw';
+import decisionBarSource from './TeamDecisionBar.tsx?raw';
 
 afterEach(() => {
   cleanup();
@@ -80,5 +83,85 @@ describe('TeamAttentionBar', () => {
     const { container } = render(<TeamAttentionBar show={false} title={LONG_TITLE} />);
 
     expect(container.firstChild).toBeNull();
+  });
+});
+
+/**
+ * 尺寸标尺守卫（台账 TB-025）。
+ *
+ * `TeamAttentionBar` / `TeamDecisionBar` 残留的标尺外间距与半像素字号已在 2026-12-19 收敛：
+ *  - `TeamAttentionBar`：bar 左右 padding `12`、hint / 跳转按钮字号 `10`、计数徽标左右 padding `4`；
+ *  - `TeamDecisionBar`：bar gap `8` / 左右 padding `12`、标签右间距 `4`、chip 左右 padding `8` / 字号 `10`；
+ *  - 源文件内 `gap` / `padding` / `margin*` 数值一律落在 4/8/12/16/20/24/32/48 标尺集合内，字号无小数。
+ */
+const ALLOWED_SPACING_PX = new Set([0, 4, 8, 12, 16, 20, 24, 32, 48]);
+
+function collectOffScaleSpacing(source: string): string[] {
+  const pattern = /^\s*(?:gap|padding(?:[A-Z]\w*)?|margin\w*):\s*(?:'([^']+)'|(\d+))/gm;
+  const offenders: string[] = [];
+  for (const match of source.matchAll(pattern)) {
+    const rawValue = match[1] ?? match[2] ?? '';
+    for (const digits of rawValue.matchAll(/\d+/g)) {
+      if (!ALLOWED_SPACING_PX.has(Number(digits[0]))) {
+        offenders.push(match[0].trim());
+      }
+    }
+  }
+  return offenders;
+}
+
+describe('TeamAttentionBar · 尺寸标尺（TB-025）', () => {
+  it('TeamAttentionBar 渲染态间距与字号落在标尺上', () => {
+    render(<TeamAttentionBar show title={LONG_TITLE} hint={HINT} count={3} onJump={vi.fn()} />);
+
+    const bar = screen.getByText('待你处理').parentElement as HTMLElement;
+    const count = screen.getByText('3');
+    const hint = screen.getByText(HINT);
+    const jumpButton = screen.getByRole('button', { name: '查看' });
+
+    expect(bar.style.paddingLeft).toBe('12px');
+    expect(bar.style.paddingRight).toBe('12px');
+    expect(count.style.paddingLeft).toBe('4px');
+    expect(count.style.paddingRight).toBe('4px');
+    expect(hint.style.fontSize).toBe('10px');
+    expect(jumpButton.style.fontSize).toBe('10px');
+  });
+
+  it('TeamDecisionBar 渲染态间距与字号落在标尺上', () => {
+    render(
+      <TeamDecisionBar
+        decisions={[
+          { id: 'd1', label: '使用 localhost 回调' },
+          { id: 'd2', label: '导出 Markdown 格式' },
+        ]}
+        onRemove={vi.fn()}
+      />,
+    );
+
+    const label = screen.getByText('已确认');
+    const bar = label.parentElement as HTMLElement;
+    const chip = screen.getByText('使用 localhost 回调').parentElement as HTMLElement;
+
+    expect(bar.style.gap).toBe('8px');
+    expect(bar.style.paddingLeft).toBe('12px');
+    expect(bar.style.paddingRight).toBe('12px');
+    expect(label.style.marginRight).toBe('4px');
+    expect(chip.style.paddingLeft).toBe('8px');
+    expect(chip.style.paddingRight).toBe('8px');
+    expect(chip.style.fontSize).toBe('10px');
+  });
+
+  it('双源文件不残留标尺外间距与半像素字号', () => {
+    expect(collectOffScaleSpacing(attentionBarSource)).toEqual([]);
+    expect(collectOffScaleSpacing(decisionBarSource)).toEqual([]);
+    for (const source of [attentionBarSource, decisionBarSource]) {
+      expect(source).not.toMatch(/fontSize:\s*\d+\.\d+/);
+    }
+    expect(attentionBarSource).toMatch(/padding:\s*'0 12px'/);
+    expect(attentionBarSource).toMatch(/padding:\s*'0 4px'/);
+    expect(decisionBarSource).toMatch(/gap:\s*8/);
+    expect(decisionBarSource).toMatch(/padding:\s*'0 12px'/);
+    expect(decisionBarSource).toMatch(/marginRight:\s*4/);
+    expect(decisionBarSource).toMatch(/padding:\s*'0 8px'/);
   });
 });
