@@ -45,7 +45,6 @@ const REMOVE_BTN_STYLE: CSSProperties = {
   fontSize: 11,
   lineHeight: 1,
   border: 'none',
-  background: 'transparent',
   color: 'var(--fg-faint)',
   cursor: 'pointer',
   padding: 0,
@@ -74,6 +73,7 @@ export function TeamDecisionBar({ decisions, onRemove }: TeamDecisionBarProps) {
           {onRemove != null ? (
             <button
               type="button"
+              className="team-v2-control team-v2-control--transparent"
               style={REMOVE_BTN_STYLE}
               title="移除"
               aria-label={`移除 ${d.label}`}

@@ -8,8 +8,11 @@
  *  - 超长标题按 ATTENTION_TITLE_MAX_LENGTH 截断，完整原文保留在 title 属性
  */
 
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { ATTENTION_TITLE_MAX_LENGTH, TeamAttentionBar } from './TeamAttentionBar.js';
 import { TeamDecisionBar } from './TeamDecisionBar.js';
 import attentionBarSource from './TeamAttentionBar.tsx?raw';
@@ -163,5 +166,63 @@ describe('TeamAttentionBar · 尺寸标尺（TB-025）', () => {
     expect(decisionBarSource).toMatch(/padding:\s*'0 12px'/);
     expect(decisionBarSource).toMatch(/marginRight:\s*4/);
     expect(decisionBarSource).toMatch(/padding:\s*'0 8px'/);
+  });
+});
+
+/**
+ * 移除按钮交互态守卫（台账 TB-026）。
+ *
+ * 「已确认」chip 的 × 按钮此前只有内联 style 且写死 `background: 'transparent'` ——
+ * 内联优先级会压掉 `.team-v2-root button:not(.team-v2-control):hover` 与
+ * `.team-v2-control:hover` 的底色规则，悬停时 `backgroundColor` 恒为透明。
+ * 本轮套共享类 `team-v2-control team-v2-control--transparent` 并删除内联 background，
+ * 不改尺寸 / 字号 / 颜色。
+ *
+ * jsdom 不参与 CSS 伪类求值与布局，这里锁住：渲染态挂类 / 无内联 background / 点击透传，
+ * 以及源文件与共享 CSS 规则的存在性；真实伪类求值由当日 Chromium 验收覆盖。
+ */
+describe('TeamDecisionBar · 移除按钮交互态（TB-026）', () => {
+  it('移除按钮走 team-v2-control 共享类、无内联 background，点击透传 id', () => {
+    const onRemove = vi.fn();
+    render(
+      <TeamDecisionBar
+        decisions={[
+          { id: 'd1', label: '使用 localhost 回调' },
+          { id: 'd2', label: '导出 Markdown 格式' },
+        ]}
+        onRemove={onRemove}
+      />,
+    );
+
+    const button = screen.getByRole('button', { name: '移除 导出 Markdown 格式' });
+    expect(button.className).toBe('team-v2-control team-v2-control--transparent');
+    expect(button.style.background).toBe('');
+    expect(button.getAttribute('type')).toBe('button');
+
+    fireEvent.click(button);
+    expect(onRemove).toHaveBeenCalledTimes(1);
+    expect(onRemove).toHaveBeenCalledWith('d2');
+  });
+
+  it('源文件守卫：按钮挂共享类、REMOVE_BTN_STYLE 无内联 background；共享 CSS 规则仍在', () => {
+    const buttonBlock = /<button[\s\S]*?<\/button>/.exec(decisionBarSource)?.[0] ?? '';
+    expect(buttonBlock).toContain('className="team-v2-control team-v2-control--transparent"');
+    expect(buttonBlock).not.toMatch(/background\s*:/);
+
+    const removeStyleStart = decisionBarSource.indexOf('const REMOVE_BTN_STYLE');
+    const removeStyleEnd = decisionBarSource.indexOf('};', removeStyleStart);
+    expect(removeStyleStart).toBeGreaterThan(-1);
+    expect(removeStyleEnd).toBeGreaterThan(removeStyleStart);
+    const removeStyleBlock = decisionBarSource.slice(removeStyleStart, removeStyleEnd);
+    expect(removeStyleBlock).not.toMatch(/background\s*:/);
+
+    const teamRuntimeCss = readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), '../../runtime/styles/team-runtime.css'),
+      'utf8',
+    );
+    expect(teamRuntimeCss).toContain('.team-v2-control--transparent {');
+    expect(teamRuntimeCss).toContain('.team-v2-control:hover:not(:disabled)');
+    expect(teamRuntimeCss).toContain('.team-v2-control:active:not(:disabled)');
+    expect(teamRuntimeCss).toContain('.team-v2-control:focus-visible');
   });
 });
