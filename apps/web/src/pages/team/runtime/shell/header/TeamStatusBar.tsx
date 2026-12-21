@@ -225,6 +225,8 @@ export function TeamStatusBar({
                   key={action.key}
                   type="button"
                   onClick={action.onClick}
+                  // 阻止 Enter / 空格冒泡到父级 role="button" 触发器（其 onKeyDown 会 preventDefault 并打开抽屉）
+                  onKeyDown={(event) => event.stopPropagation()}
                   disabled={busy}
                   style={{
                     ...BTN_STYLE,
