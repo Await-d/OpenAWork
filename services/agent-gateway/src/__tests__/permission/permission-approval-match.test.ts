@@ -97,6 +97,24 @@ describe('approvalCoversScope', () => {
     ).toBe(false);
   });
 
+  it('PTC 的 run_code:* 放宽档覆盖后续不同脚本的指纹 scope', () => {
+    const ptc = row({
+      decision: 'session',
+      scope: 'run_code:aaa111',
+      always_json: '["run_code:*"]',
+    });
+    expect(approvalCoversScope(ptc, 'run_code:bbb222')).toBe(true);
+    // 旧行 scope 里仍带 JS 源码（含 `;` / 反引号）时也不能被 shell 拆段误判。
+    const legacy = row({
+      decision: 'session',
+      scope: 'run_code:const a = `x`; const b = 1;',
+      always_json: '["run_code:*"]',
+    });
+    expect(approvalCoversScope(legacy, 'run_code:ccc333')).toBe(true);
+    // 只覆盖 run_code，不覆盖其它工具。
+    expect(approvalCoversScope(ptc, 'ls -la')).toBe(false);
+  });
+
   it('does NOT silently widen on null/malformed always_json', () => {
     // Legacy rows persisted before the always_json column was added have
     // null. Earlier the parser returned ['*'] which made any stored row

@@ -71,6 +71,8 @@ export interface AlwaysScopeLevel {
 const BASH_PREVIEW_PREFIXES = ['执行命令:', '执行 tmux 命令:'] as const;
 const NAMESPACE_PATTERN_SEGMENT = /^(?:\*|[A-Za-z0-9._-]+)$/;
 const SHELL_CONTROL_TOKENS = new Set(['|', '||', '&&', ';', '&', '>', '>>', '<', '<<']);
+const CODE_EXEC_SCOPE_PREFIX = 'run_code:';
+const CODE_EXEC_WIDEST_PATTERN = 'run_code:*';
 
 function isBashLikePreviewAction(previewAction: string | undefined): boolean {
   if (!previewAction) {
@@ -78,6 +80,17 @@ function isBashLikePreviewAction(previewAction: string | undefined): boolean {
   }
 
   return BASH_PREVIEW_PREFIXES.some((prefix) => previewAction.startsWith(prefix));
+}
+
+/**
+ * PTC（`run_code`）的权限作用域：`run_code:<整段代码指纹>`。
+ *
+ * PTC 的审批语义与 bash/MCP 不同——它没有「同子命令」这种按命令前缀放宽的粒度，
+ * 唯一有意义的放宽是 `run_code:*`（所有 PTC 调用）。所有 PTC 专属展示都以这个
+ * 前缀为判据，不依赖展示名（展示名会随语言/映射变化）。
+ */
+function isCodeExecScope(scope: string): boolean {
+  return scope.trim().startsWith(CODE_EXEC_SCOPE_PREFIX);
 }
 
 function tokenizeShellCommand(command: string): string[] {
@@ -443,6 +456,41 @@ function describeDynamicEvaluationRisk(previewAction: string | undefined, scope:
 }
 
 /**
+ * PTC（`run_code`）专属的三档授权范围。
+ *
+ * 仍然返回三档（与 bash/MCP 的结构契约一致）：中间档置灰并说明 PTC 没有中间粒度，
+ * 最宽档承载 `run_code:*`。后端 `runCodePermissionDeriver` 固定下发这条候选——它只
+ * 覆盖 `code_exec` 类别（当前只有 run_code），不是任意工具的 `*`。
+ *
+ * 之前 PTC 的 `always` 是空数组，前端只能把精确 scope（代码前缀）当唯一可用档，
+ * 用户点「本会话允许 / 永久允许」保存下来的是一条几乎不会再次命中的授权，于是每段
+ * 新脚本都要重新申请。这里给 PTC 专属档位，让「所有 PTC 调用」真正生效。
+ */
+function categorizeCodeExecAlwaysPatterns(scope: string): AlwaysScopeLevel[] {
+  return [
+    {
+      label: '仅本次代码',
+      description: '只批准当前这一段脚本，不会扩大到后续其它 PTC 脚本。',
+      pattern: scope,
+      category: 'full',
+    },
+    {
+      label: '同类脚本',
+      description: 'PTC 脚本按整段代码授权，没有可用的中间放宽粒度。',
+      pattern: scope,
+      category: 'partial',
+      unavailable: true,
+    },
+    {
+      label: '所有 PTC 调用',
+      description: '允许后续任意 run_code 脚本（可调用其它工具）；选“本会话/永久允许”后生效。',
+      pattern: CODE_EXEC_WIDEST_PATTERN,
+      category: 'base',
+    },
+  ];
+}
+
+/**
  * 把 `always` 候选 + previewAction/scope 归成**固定三档**授权范围：
  * - full：完整命令（最窄，恒可用）
  * - partial：中间档（同子命令）
@@ -461,6 +509,9 @@ export function categorizeAlwaysPatterns(
   always: string[] | undefined,
   alwaysGroups?: PermissionAlwaysGroup[],
 ): AlwaysScopeLevel[] {
+  if (isCodeExecScope(scope)) {
+    return categorizeCodeExecAlwaysPatterns(scope);
+  }
   const fullCommand = scope;
   const unavailableReason = describeScopeLevelsUnavailable({ previewAction, scope, always });
   const riskHint = describeDynamicEvaluationRisk(previewAction, fullCommand);
@@ -572,11 +623,19 @@ export function describeScopeLevelsUnavailable(input: {
   always: string[] | undefined;
 }): string {
   const tail = '只能按完整命令授权：相同命令会直接放行，命令有改动则重新询问。';
+  if (isCodeExecScope(input.scope)) {
+    if (!input.always || input.always.length === 0) {
+      return 'PTC 脚本没有按命令前缀放宽的中间档；可按「所有 PTC 调用」授权后续 run_code 脚本。';
+    }
+    if (input.always.some((pattern) => pattern === CODE_EXEC_WIDEST_PATTERN || pattern === '*')) {
+      return '网关只提供「所有 PTC 调用」这一档放宽范围（run_code:*），它已覆盖该工具的全部 PTC 调用，没有更窄或更宽的中间档。';
+    }
+    return 'PTC 脚本没有更宽的可用授权范围，只能按这一条代码授权。';
+  }
   // shell 判据只对 bash 类工具有意义。`run_code` 的 scope 是
-  // `run_code:<JS 源码前 120 字符>`，源码里几乎必然出现模板字符串反引号 ——
-  // 拿它去判「命令替换无法解析」会给出与该工具毫无关系的解释：现场 PTC 审批
-  // 弹窗的「同类指令」写着「命令替换（$() / 反引号）结构无法解析（括号未闭合
-  // 或嵌套过深）」，而用户眼前是一段正常的 JavaScript。
+  // `run_code:<整段代码指纹>`（历史上是源码前 120 字符）——拿它去判「命令替换」
+  // 会给出与该工具毫无关系的解释：现场 PTC 审批弹窗的「同类指令」写着「命令替换
+  // （$() / 反引号）结构无法解析」，而用户眼前是一段正常的 JavaScript。
   if (isBashLikePreviewAction(input.previewAction)) {
     if (containsCommandSubstitution(input.scope) && hasUnquotedCommandSubstitution(input.scope)) {
       return `命令替换（$() / 反引号）结构无法解析（括号未闭合或嵌套过深），${tail}`;
@@ -674,10 +733,9 @@ export function resolveAlwaysScopeSelection(
  *
  * 两处都不能直接铺 `level.pattern`：
  *
- * 1. PTC（`run_code`）的精确档 pattern 是 `run_code:<源码前 120 字符>`，摊出来
- *    就是半截 JavaScript（现场：`run_code:const oldString = \`` + 换行 + `</Block>`）。
- *    它既读不懂也不完整，而完整代码就在上方「待执行代码」块里。
- * 2. `*` 是通配，读者无法据此判断范围有多大（对 `run_code` 它表示「所有 PTC 调用」）。
+ * 1. PTC（`run_code`）的精确档 pattern 是 `run_code:<整段代码指纹>`（历史上是源码前
+ *    120 字符），直接铺出来既读不懂也不完整，而完整代码就在「待执行代码」块里。
+ * 2. `run_code:*` / `*` 是通配，读者无法据此判断范围有多大（对 PTC 它表示「所有 PTC 调用」）。
  *
  * **只改展示，不改提交值**：真正提交给网关的仍是 `level.pattern` /
  * `level.patterns`（见 `resolveScopeLevelPatterns`）。
@@ -705,10 +763,9 @@ export interface AlwaysScopePatternContext {
  * **所有**展示 pattern 的地方都必须过这里（完整弹窗、通知中心、内联权限条、
  * 右栏审批区）——直接铺 `level.pattern` 会出现两类肉眼可见的错误：
  *
- * 1. PTC（`run_code`）的精确档 pattern 是 `run_code:<源码前 120 字符>`，摊出来
- *    就是半截 JavaScript（现场：`run_code:const oldString = \`` + 换行 + `</Block>`）。
- *    它既读不懂也不完整，而完整代码在弹窗的「待执行代码」块里。
- * 2. `*` 是通配，读者无法据此判断范围有多大（对 `run_code` 它是「所有 PTC 调用」）。
+ * 1. PTC（`run_code`）的精确档 pattern 是 `run_code:<整段代码指纹>`（历史上是源码前
+ *    120 字符），直接铺出来既读不懂也不完整，而完整代码在弹窗的「待执行代码」块里。
+ * 2. `run_code:*` / `*` 是通配，读者无法据此判断范围有多大（对 PTC 它是「所有 PTC 调用」）。
  *
  * **只改展示，不改提交值**：真正提交给网关的仍是 `level.pattern` /
  * `level.patterns`（见 `resolveScopeLevelPatterns`）。
@@ -719,6 +776,15 @@ export function formatAlwaysScopePattern(
 ): string {
   if (context.isFullScope === true && context.hasCodePreview === true) {
     return '本次提交的这段代码';
+  }
+  if (context.isFullScope === true && isCodeExecScope(pattern)) {
+    return '本次提交的代码';
+  }
+  if (pattern === CODE_EXEC_WIDEST_PATTERN) {
+    return '所有 PTC 调用';
+  }
+  if (pattern.startsWith(CODE_EXEC_SCOPE_PREFIX) && !pattern.includes('*')) {
+    return '本次提交的代码';
   }
   if (pattern === '*') {
     const toolName = context.toolName?.trim() ?? '';
@@ -826,7 +892,7 @@ export function PermissionPrompt({
     : null;
   const isSubmitting = activeDecision !== null;
   // 是否有可展示的待执行原文。同时决定「仅本次」档的 pattern 怎么显示：
-  // PTC 的精确档 pattern 是 `run_code:<源码前 120 字符>`，摊出来是半截代码。
+  // PTC 的精确档 pattern 是 `run_code:<整段代码指纹>`，直接铺出来读不懂。
   const hasCodePreview = codePreview !== undefined && codePreview.trim().length > 0;
 
   // Categorize always patterns into selectable scope levels
@@ -844,20 +910,40 @@ export function PermissionPrompt({
   const hasWiderAvailable = scopeLevels.some(
     (level) => level.category !== 'full' && level.unavailable !== true,
   );
-  const effectiveDecisionOptions = hasWiderAvailable
-    ? decisionOptions
-    : decisionOptions.map((option) => {
-        if (option.decision === 'session') {
-          return { ...option, hint: '本会话内再遇到完全相同的这条命令时自动放行。' };
-        }
-        if (option.decision === 'permanent') {
-          return {
+  const isCodeExec = isCodeExecScope(scope);
+  const widensScope = selectedScopeLevel !== undefined && selectedScopeLevel.pattern !== scope;
+  const effectiveDecisionOptions = decisionOptions.map((option) => {
+    if (option.decision === 'session') {
+      if (isCodeExec) {
+        return {
+          ...option,
+          hint: widensScope
+            ? '本会话内后续所有 PTC 调用自动放行（按 Enter 快速确认）。'
+            : '本会话内再遇到完全相同的这段代码时自动放行。',
+        };
+      }
+      return hasWiderAvailable
+        ? option
+        : { ...option, hint: '本会话内再遇到完全相同的这条命令时自动放行。' };
+    }
+    if (option.decision === 'permanent') {
+      if (isCodeExec) {
+        return {
+          ...option,
+          hint: widensScope
+            ? '写入工作区配置；后续任意会话的 PTC 调用都会自动放行。'
+            : '写入工作区配置；后续会话遇到完全相同的这段代码时自动放行。',
+        };
+      }
+      return hasWiderAvailable
+        ? option
+        : {
             ...option,
             hint: '写入工作区配置；后续会话遇到完全相同的这条命令时自动放行。',
           };
-        }
-        return option;
-      });
+    }
+    return option;
+  });
 
   const containerRef = useRef<HTMLDivElement | null>(null);
 

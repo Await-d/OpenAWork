@@ -23,7 +23,7 @@
  * - `docs/team-architecture-l1-3-streaming-handoff-spec.md` §1.3
  */
 
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useChatSearch } from '../../../components/chat/search/chat-search-overlay.js';
 import { applyContextWindowOverride } from '../../../components/conversation-runtime/messages/context-usage.js';
 import { SnapshotRestoreConfirmDialog } from '../../../components/chat/snapshot/SnapshotRestoreConfirmDialog.js';
@@ -52,12 +52,18 @@ import type { MultiLayerViewMode, ViewMode } from './extras/TeamViewModeToggle.j
 import { TeamConversationLayerSidePanel } from './TeamConversationLayerSidePanel.js';
 import { useTeamConversationState } from './use-team-conversation-state.js';
 import { useTeamRenderGroups } from './use-team-render-groups.js';
+import { useTeamCurrentState } from './extras/use-team-current-state.js';
+import { buildTeamHandoffEventGroups } from './team-handoff-event-groups.js';
 import { useTeamRuntimeReferenceViewData } from '../runtime/data/team-runtime-reference-data.js';
 import {
   useClarificationStore,
   useHandoffStore,
   useLayerStore,
 } from '../../../stores/team/team-events.js';
+import {
+  filterActiveAuditEntries,
+  useRollbackVoidWindows,
+} from '../../../stores/team/rollback-tombstones.js';
 import {
   createTeamMentionFileSearch,
   readTeamMentionSshConnectionId,
@@ -181,6 +187,7 @@ export function TeamConversationView({
   const { diagnostics } = useTeamRuntimeReferenceViewData();
   const layerNodes = useLayerStore((s) => s.nodes);
   const handoffs = useHandoffStore((s) => s.handoffs);
+  const rollbackVoidWindows = useRollbackVoidWindows();
   // team 会话的「提问」计数唯一来源：澄清 store（可回答 pending，已被新一轮取代的不计）。
   const clarificationPendingCount = useClarificationStore((s) => s.pendingCount);
 
@@ -309,6 +316,16 @@ export function TeamConversationView({
     messagesRef,
     setShowTemplatePanel,
     state,
+  });
+
+  // 当前步骤 / 卡点聚合：顶部状态位在「失败 / 等待澄清 / 长时间无进展」时换成
+  // `TeamCurrentStateCard`，把卡在哪一层、完整原因与下一步一次讲清楚。
+  const currentState = useTeamCurrentState({
+    sessionId,
+    roleLayer: state.roleLayer,
+    sessionStateStatus: state.sessionStateStatus,
+    pendingPermissionCount: activePendingPermissionCount,
+    pendingQuestionCount: state.pendingQuestions.length,
   });
 
   // 默认 placeholder：根据 roleLayer + substate 给出更贴合团队语义的占位文案。
@@ -474,10 +491,23 @@ export function TeamConversationView({
     setRetryPrompt,
   });
 
+  // 交接事件行（demo `.handoff-event`）：按时间插进消息流，让「哪一步交接了 / 失败了」
+  // 直接出现在对话里。被回退回合的 handoff 不再展示。
+  const handoffEventGroups = useMemo(
+    () =>
+      buildTeamHandoffEventGroups({
+        handoffs: filterActiveAuditEntries(Array.from(handoffs.values()), rollbackVoidWindows),
+        layerNodes,
+        sessionId,
+      }),
+    [handoffs, layerNodes, sessionId, rollbackVoidWindows],
+  );
+
   const groupedMessageEntries = useTeamRenderGroups({
     messages: state.messages,
     subagentNotices: state.subagentNotices,
     dispatchAnchors: state.dispatchAnchors,
+    handoffEventGroups,
     roleLayer: state.roleLayer,
     resolveInlinePermissionActions,
     // 磁盘型附件按会话取流：把本视图的会话带进渲染层。
@@ -627,6 +657,7 @@ export function TeamConversationView({
                   activePendingPermissionCount={activePendingPermissionCount}
                   clarificationPendingCount={clarificationPendingCount}
                   classicWorkbench={classicWorkbench}
+                  currentState={currentState}
                   diagnostics={diagnostics}
                   dualDisabled={isNarrowLayout}
                   multiLayerMode={multiLayerMode}

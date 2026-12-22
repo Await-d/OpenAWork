@@ -223,6 +223,9 @@ export default [
         // 运维脚本用 `AbortSignal.timeout()` 给 fetch 设上界（cli-egress.mjs 等）；
         // Node 18+ 是全局，浏览器同名。不登记会被 no-undef 判错。
         AbortSignal: 'readonly',
+        // skills/openawork/scripts/openawork.mjs 用 `new AbortController()` 给 fetch
+        // 设置 30s 超时；Node 18+ 全局。
+        AbortController: 'readonly',
         // 测量耗时必须用单调时钟（见 services/agent-gateway/AGENTS.md 的
         // 「SQL 慢语句探针用单调时钟」）：墙上时钟会被系统时间调整影响。
         // 这是 Node 全局，不是浏览器专有，脚本里用它是对的。

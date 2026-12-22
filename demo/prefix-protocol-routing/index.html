@@ -1,0 +1,291 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta
+      name="description"
+      content="OpenAWork 模型前缀路由协议交互原型：当上游协议设为自动检测时，按模型 ID 前缀选择协议，并允许用户调整前缀与协议的映射。"
+    />
+    <title>OpenAWork · 模型前缀路由协议 · 交互原型</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div class="page">
+      <header class="page-header">
+        <div class="page-brand">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 28 28" fill="none">
+              <path
+                d="M5 8h6.2c1.6 0 2.6.8 3.3 2.2l2 4.2c.7 1.4 1.7 2.1 3.3 2.1H23"
+                stroke="currentColor"
+                stroke-width="1.7"
+                stroke-linecap="round"
+              />
+              <path
+                d="M5 20h6.2c1.6 0 2.6-.8 3.3-2.2l2-4.2c.7-1.4 1.7-2.1 3.3-2.1H23"
+                stroke="currentColor"
+                stroke-width="1.7"
+                stroke-linecap="round"
+                opacity=".55"
+              />
+              <path
+                d="m19.4 5.6 3.3 2.4-3.3 2.4M19.4 17.6l3.3 2.4-3.3 2.4"
+                stroke="currentColor"
+                stroke-width="1.5"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+              <circle cx="5" cy="8" r="2" fill="currentColor" />
+              <circle cx="5" cy="20" r="2" fill="currentColor" opacity=".55" />
+            </svg>
+          </span>
+          <div>
+            <p class="eyebrow">OPENAWORK · PREFIX PROTOCOL ROUTING</p>
+            <h1>模型前缀 → 上游协议</h1>
+            <p class="page-subtitle">
+              当「上游协议」设为自动检测时，按模型 ID 前缀自动选择协议；规则可查看、可调整。
+            </p>
+          </div>
+        </div>
+        <div class="page-actions">
+          <span class="page-badge"><i class="live-dot"></i>交互原型</span>
+          <button
+            class="btn btn-secondary theme-toggle"
+            type="button"
+            id="theme-toggle"
+            aria-label="切换明暗主题"
+          >
+            <span id="theme-label">暗色</span>
+          </button>
+        </div>
+      </header>
+
+      <section class="scheme-section" aria-labelledby="scheme-heading">
+        <div class="section-heading">
+          <h2 id="scheme-heading">选择规则作用域方案</h2>
+          <p>三种落地形态；切换后下方编辑区与实时预览立即联动，选好方案后再实现到设置页。</p>
+        </div>
+        <div class="scheme-cards" id="scheme-cards" role="radiogroup" aria-label="配置方案">
+          <button
+            class="scheme-card"
+            type="button"
+            role="radio"
+            aria-checked="false"
+            data-scheme="global"
+          >
+            <span class="scheme-tag">方案 A</span>
+            <span class="scheme-title">全局规则</span>
+            <span class="scheme-desc">一套前缀规则作用于所有 Provider，配置最简单。</span>
+            <span class="scheme-diagram">全局规则 <i>→</i> 所有 Provider</span>
+          </button>
+          <button
+            class="scheme-card"
+            type="button"
+            role="radio"
+            aria-checked="false"
+            data-scheme="provider"
+          >
+            <span class="scheme-tag">方案 B</span>
+            <span class="scheme-title">按 Provider 独立规则</span>
+            <span class="scheme-desc">每个 Provider 维护自己的前缀规则，互不影响。</span>
+            <span class="scheme-diagram">Provider A <i>·</i> B <i>·</i> C 各自规则</span>
+          </button>
+          <button
+            class="scheme-card is-active"
+            type="button"
+            role="radio"
+            aria-checked="true"
+            data-scheme="hybrid"
+          >
+            <span class="scheme-tag">方案 C <em>推荐</em></span>
+            <span class="scheme-title">全局 + Provider 覆盖</span>
+            <span class="scheme-desc">全局规则兜底，单个 Provider 可覆盖同名或更长前缀。</span>
+            <span class="scheme-diagram">Provider 覆盖 <i>→</i> 全局规则</span>
+          </button>
+        </div>
+      </section>
+
+      <section class="priority-strip" aria-label="协议解析优先级">
+        <span class="priority-label">解析优先级</span>
+        <div class="priority-chain" id="priority-chain">
+          <span class="priority-node priority-node--fixed" data-layer="explicit"
+            >显式「上游协议」</span
+          >
+          <span class="priority-arrow" aria-hidden="true">›</span>
+          <span class="priority-node" data-layer="provider">Provider 覆盖规则</span>
+          <span class="priority-arrow" aria-hidden="true">›</span>
+          <span class="priority-node" data-layer="global">全局前缀规则</span>
+          <span class="priority-arrow" aria-hidden="true">›</span>
+          <span class="priority-node priority-node--fixed" data-layer="plugin">内置插件映射</span>
+          <span class="priority-arrow" aria-hidden="true">›</span>
+          <span class="priority-node priority-node--fixed" data-layer="default"
+            >默认 Chat Completions</span
+          >
+        </div>
+      </section>
+
+      <div class="workspace">
+        <section class="editor-col">
+          <article class="panel" id="global-rules-panel">
+            <header class="panel-header">
+              <div class="panel-title-wrap">
+                <h2>全局前缀规则</h2>
+                <span class="panel-badge">所有 Provider</span>
+              </div>
+              <label class="preset-control">
+                <span>默认规则集</span>
+                <select id="preset-select" aria-label="默认规则集">
+                  <option value="recommended">推荐 · 厂商前缀映射</option>
+                  <option value="current">跟随现有代码（保守）</option>
+                  <option value="empty">空白规则（全部默认）</option>
+                  <option value="custom">自定义（已修改）</option>
+                </select>
+              </label>
+            </header>
+            <p class="panel-hint">
+              模型 ID 小写后按前缀匹配；同层命中多条时取最长前缀，同长度按列表顺序。
+            </p>
+            <div class="rule-list" id="global-rule-list" data-scope="global"></div>
+            <button class="add-rule-btn" type="button" data-action="add-rule" data-scope="global">
+              ＋ 添加全局规则
+            </button>
+          </article>
+
+          <article class="panel" id="provider-rules-panel">
+            <header class="panel-header">
+              <div class="panel-title-wrap">
+                <h2>Provider 覆盖规则</h2>
+                <span class="panel-badge">优先于全局</span>
+              </div>
+              <label class="provider-control">
+                <span>Provider</span>
+                <select id="provider-select" aria-label="Provider">
+                  <option value="openai">OpenAI</option>
+                  <option value="anthropic">Anthropic</option>
+                  <option value="custom-relay">自定义中转（custom）</option>
+                  <option value="opencode-go">OpenCode Go</option>
+                </select>
+              </label>
+            </header>
+            <p class="panel-hint">整层优先于全局规则；同层内最长前缀优先，同长度按列表顺序。</p>
+            <div class="rule-list" id="provider-rule-list" data-scope="provider"></div>
+            <button class="add-rule-btn" type="button" data-action="add-rule" data-scope="provider">
+              ＋ 添加 Provider 规则
+            </button>
+          </article>
+        </section>
+
+        <aside class="preview-col">
+          <article class="panel preview-panel">
+            <header class="panel-header">
+              <h2>实时测试</h2>
+              <span class="panel-badge">输入模型 ID</span>
+            </header>
+            <div class="test-controls">
+              <label class="field">
+                <span>模型 ID</span>
+                <input
+                  id="model-input"
+                  type="text"
+                  value="claude-opus-4-0"
+                  autocomplete="off"
+                  spellcheck="false"
+                />
+              </label>
+              <label class="field">
+                <span>Provider 显式协议</span>
+                <select id="explicit-protocol">
+                  <option value="auto">自动（按前缀规则）</option>
+                  <option value="chat_completions">Chat Completions</option>
+                  <option value="responses">Responses</option>
+                  <option value="anthropic_messages">Anthropic Messages</option>
+                </select>
+              </label>
+            </div>
+            <div class="result-card" id="result-card" aria-live="polite"></div>
+          </article>
+
+          <article class="panel">
+            <header class="panel-header">
+              <h2>示例模型</h2>
+              <span class="panel-badge">点击填入</span>
+            </header>
+            <div class="sample-list" id="sample-list"></div>
+          </article>
+
+          <article class="panel config-panel">
+            <header class="panel-header">
+              <h2>配置预览</h2>
+              <span class="panel-badge">JSON 草案</span>
+            </header>
+            <pre class="config-json" id="config-json"></pre>
+            <div class="config-actions">
+              <button class="btn btn-primary" type="button" id="copy-json">复制 JSON</button>
+              <button class="btn btn-ghost" type="button" id="reset-demo">重置演示</button>
+            </div>
+            <p class="panel-footnote">结构仅用于演示；确认方案后再落到设置存储与网关解析。</p>
+          </article>
+        </aside>
+      </div>
+
+      <section class="notes-grid" aria-label="规则说明">
+        <article class="note-card">
+          <h3>匹配规则</h3>
+          <ul>
+            <li>模型 ID 先 <code>trim</code> 并转小写，再做 <code>startsWith</code> 前缀匹配。</li>
+            <li>
+              同层命中多条规则时，<strong>最长前缀优先</strong>；同长度按列表顺序；Provider
+              覆盖规则整层优先于全局规则。
+            </li>
+            <li>禁用的规则跳过；空前缀不参与匹配。</li>
+            <li>未命中任何规则时回退到 <code>chat_completions</code>。</li>
+          </ul>
+        </article>
+        <article class="note-card">
+          <h3>与现有机制的关系</h3>
+          <ul>
+            <li>
+              显式 <code>provider.upstreamProtocol</code> 永远最优先，设了具体协议就跳过前缀规则。
+            </li>
+            <li>前缀规则只影响「自动检测」的情况。</li>
+            <li>现有 <code>opencode-go</code> 的模型映射可以作为预设规则导入，用户可再覆盖。</li>
+            <li>拉取模型列表用的哨兵模型 <code>default</code> 不参与真实模型的前缀路由。</li>
+          </ul>
+        </article>
+        <article class="note-card">
+          <h3>目前的前缀来源</h3>
+          <ul>
+            <li>
+              <code>isOpenAIModelId</code>：<code>gpt-</code> / <code>o1</code> / <code>o3</code> /
+              <code>o4</code> / <code>codex</code>。
+            </li>
+            <li>
+              <code>opencode-go</code>：<code>grok-</code>、<code>muse-spark-</code>、<code
+                >gpt-5.6-luna</code
+              >
+              → Responses；<code>minimax-</code>、<code>qwen3.</code> → Messages。
+            </li>
+            <li>
+              catalog 的
+              <code>modelIdPrefixes</code
+              >：<code>claude</code>、<code>deepseek</code>、<code>gemini</code>、<code>qwen</code>、<code>kimi</code>、<code>glm</code>、<code
+                >mimo</code
+              >
+              等（用于厂商反推）。
+            </li>
+            <li>
+              Demo 的「推荐」预设把 OpenAI 前缀设为 Responses；「跟随现有代码」预设则保持 Chat
+              Completions。
+            </li>
+          </ul>
+        </article>
+      </section>
+
+      <footer class="page-footer">
+        <span>独立交互 Demo · 不改动生产代码 · 规则保存在浏览器 localStorage</span>
+      </footer>
+    </div>
+    <script src="./app.js"></script>
+  </body>
+</html>

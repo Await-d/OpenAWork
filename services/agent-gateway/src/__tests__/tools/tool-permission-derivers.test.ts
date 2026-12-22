@@ -690,7 +690,7 @@ describe('tool permission derivers · run_code（PTC）', () => {
       'await tools.write({ path: "a.ts", content: files });';
     const context = buildToolPermissionRequestContext(ctx('run_code', { code }));
     expect(context).not.toBeNull();
-    // scope 仍是**权限匹配键**（代码前 120 字符），不因展示需求被改写。
+    // scope 仍是**权限匹配键**（整段代码指纹），不因展示需求被改写。
     expect(context?.scope.startsWith('run_code:')).toBe(true);
     // 代码原文原样下发（短脚本不截断）。
     expect(context?.codePreview).toBe(code);
@@ -724,10 +724,25 @@ describe('tool permission derivers · run_code（PTC）', () => {
     // 只加文案：风险等级与 scope 不因此变化（不接进授权判定）。
     expect(context?.riskLevel).toBe('high');
     expect(context?.scope.startsWith('run_code:')).toBe(true);
-    // run_code **不下发任何 always**：`*` 在它上面等于「任意脚本」（前端会把 `*`
-    // 放进「同子命令」档，而那是默认选中的最宽档），精确档又几乎永不命中。
-    // 破坏性操作与这条策略无关 —— 普通脚本同样是 `[]`。
-    expect(context?.always).toEqual([]);
+    // run_code 只下发专属的 `run_code:*` 放宽档（不是任意工具的 `*`），
+    // 让前端 PTC 专属档位里的「所有 PTC 调用」可以真正生效。
+    expect(context?.always).toEqual(['run_code:*']);
+  });
+
+  it('scope 用整段代码指纹：前缀相同的不同脚本不会共享授权', () => {
+    const sharedPrefix = `const marker = "${'x'.repeat(140)}";\n`;
+    const first = buildToolPermissionRequestContext(
+      ctx('run_code', { code: `${sharedPrefix}return 'A';` }),
+    );
+    const second = buildToolPermissionRequestContext(
+      ctx('run_code', { code: `${sharedPrefix}return 'B';` }),
+    );
+    expect(first?.scope.startsWith('run_code:')).toBe(true);
+    expect(second?.scope.startsWith('run_code:')).toBe(true);
+    // 旧的 `code.slice(0, 120)` 会让这两段脚本落到同一个 scope（批准 A 等于批准 B）。
+    expect(first?.scope).not.toBe(second?.scope);
+    // scope 是匹配键，不把源码原文塞进权限表 / 事件里。
+    expect(first?.scope).not.toContain('const marker');
   });
 
   it('纯只读脚本不会被误报成破坏性操作', () => {
@@ -735,6 +750,6 @@ describe('tool permission derivers · run_code（PTC）', () => {
     const context = buildToolPermissionRequestContext(ctx('run_code', { code }));
     expect(context?.reason).not.toContain('含破坏性操作');
     // 无破坏性操作也拿不到「永久允许」：这条策略与扫描结果无关。
-    expect(context?.always).toEqual([]);
+    expect(context?.always).toEqual(['run_code:*']);
   });
 });

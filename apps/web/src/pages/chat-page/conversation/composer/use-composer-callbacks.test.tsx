@@ -234,6 +234,14 @@ describe('useComposerCallbacks @ 提及选择', () => {
     insertText: '@src/a.ts ',
   };
 
+  const BOT_ITEM: MentionItem = {
+    id: 'bot:bot-1',
+    kind: 'mention',
+    label: '值班助手',
+    description: 'Bot · 巡检构建',
+    insertText: '@值班助手 ',
+  };
+
   function renderSelectionHarness(options: {
     initialInput: string;
     initialMenu: NonNullable<ComposerMenuState>;
@@ -334,6 +342,19 @@ describe('useComposerCallbacks @ 提及选择', () => {
     await harness.applySelection();
 
     expect(harness.getInput()).toBe('@src/a.ts ');
+    expect(harness.getMenu()).toBeNull();
+  });
+
+  it('选中 Bot 后关闭菜单并写入 @<bot.name>', async () => {
+    const harness = renderSelectionHarness({
+      initialInput: '@值班',
+      initialMenu: { type: 'mention', query: '值班', start: 0, end: 3, selectedIndex: 0 },
+      item: BOT_ITEM,
+    });
+
+    await harness.applySelection();
+
+    expect(harness.getInput()).toBe('@值班助手 ');
     expect(harness.getMenu()).toBeNull();
   });
 

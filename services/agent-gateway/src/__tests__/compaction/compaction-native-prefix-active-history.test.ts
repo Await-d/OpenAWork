@@ -129,6 +129,72 @@ describe('compaction native prefix after a prior compaction marker', () => {
     ]);
   });
 
+  it('keeps post-compaction requests bounded across multiple turns and compaction markers', () => {
+    const oldUser = appendTextMessage('large-old-user', 'user', '旧上下文'.repeat(40_000), 100);
+    appendTextMessage('large-old-assistant', 'assistant', '旧回复'.repeat(40_000), 101);
+    appendTextMessage('tail-user', 'user', '压缩后保留的上下文', 200);
+    appendTextMessage('tail-assistant', 'assistant', '保留回复', 201);
+    const firstMarker = appendCompactionMarkerMessageV2({
+      sessionId: SESSION_ID,
+      userId: USER_ID,
+      summary: '第一次压缩摘要',
+      trigger: 'automatic',
+      signature: 'first-round',
+      tailStartMessageId: 'tail-user',
+    });
+    appendTextMessage('follow-up-user', 'user', '压缩后的第一轮追问', firstMarker.createdAt + 1);
+    appendTextMessage('follow-up-assistant', 'assistant', '第一轮回答', firstMarker.createdAt + 2);
+
+    const firstFollowUp = filterCompacted(
+      streamMessagesWithParts({ sessionId: SESSION_ID, userId: USER_ID }),
+    );
+    expect(firstFollowUp.map((message) => message.info.id)).toEqual([
+      firstMarker.id,
+      'tail-user',
+      'tail-assistant',
+      'follow-up-user',
+      'follow-up-assistant',
+    ]);
+    expect(firstFollowUp.some((message) => message.info.id === oldUser.id)).toBe(false);
+    expect(toModelMessages(firstFollowUp).map((message) => message.content)).toEqual([
+      'What did we do so far?',
+      '第一次压缩摘要',
+      '压缩后保留的上下文',
+      '保留回复',
+      '压缩后的第一轮追问',
+      '第一轮回答',
+    ]);
+
+    const secondMarker = appendCompactionMarkerMessageV2({
+      sessionId: SESSION_ID,
+      userId: USER_ID,
+      summary: '第二次压缩摘要',
+      trigger: 'automatic',
+      signature: 'second-round',
+      tailStartMessageId: 'follow-up-user',
+    });
+    appendTextMessage('second-follow-up-user', 'user', '再继续一轮', secondMarker.createdAt + 1);
+    const secondFollowUp = filterCompacted(
+      streamMessagesWithParts({ sessionId: SESSION_ID, userId: USER_ID }),
+    );
+    expect(secondFollowUp.map((message) => message.info.id)).toEqual([
+      secondMarker.id,
+      'follow-up-user',
+      'follow-up-assistant',
+      'second-follow-up-user',
+    ]);
+    expect(secondFollowUp.some((message) => message.info.id === oldUser.id)).toBe(false);
+    const secondModelInput = toModelMessages(secondFollowUp);
+    expect(secondModelInput.map((message) => message.content)).toEqual([
+      'What did we do so far?',
+      '第二次压缩摘要',
+      '压缩后的第一轮追问',
+      '第一轮回答',
+      '再继续一轮',
+    ]);
+    expect(JSON.stringify(secondModelInput)).not.toContain('旧上下文');
+  });
+
   it('reuses the active-history prefix and keeps it byte-identical to the main request', async () => {
     const oldUser = appendTextMessage('old-user', 'user', '已压缩的旧历史', 100);
     const oldAssistant = appendTextMessage('old-assistant', 'assistant', '已压缩的旧回复', 101);

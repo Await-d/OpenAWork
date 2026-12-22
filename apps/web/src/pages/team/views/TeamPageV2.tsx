@@ -133,7 +133,10 @@ import { TeamPageV2RuntimeNotices } from './TeamPageV2RuntimeNotices.js';
 import { useTeamRuntimePauseControl } from './use-team-runtime-pause-control.js';
 import { TeamPageMiddleArea } from './TeamPageMiddleArea.js';
 import { TeamPageOfficeScene } from './TeamPageOfficeScene.js';
-import { TeamFusionSuperbarSummary } from './TeamFusionSuperbarSummary.js';
+import {
+  TeamFusionSuperbarSummary,
+  resolveFusionSummaryDescription,
+} from './TeamFusionSuperbarSummary.js';
 import {
   buildTeamSessionRoute,
   resolveTeamSessionWorkspacePath,
@@ -208,10 +211,17 @@ export default function TeamPageV2() {
   const workspaceState = useTeamWorkspaceState(teamWorkspaceId);
   const resolvedTeamWorkspaceId = teamWorkspaceId ?? workspaceState.workspaces[0]?.id ?? null;
   const activeWorkspaceName = workspaceState.activeWorkspace?.name.trim();
+  // /team 路由（未带 workspaceId）时 activeWorkspace 详情尚未加载，但工作区列表
+  // 已带 name；先回退到列表里的名称，最后才退回 id，避免顶栏显示 UUID。
+  const listedWorkspaceName = workspaceState.workspaces
+    .find((workspace) => workspace.id === resolvedTeamWorkspaceId)
+    ?.name.trim();
   const teamWorkspaceDisplayName =
     activeWorkspaceName && activeWorkspaceName.length > 0
       ? activeWorkspaceName
-      : (resolvedTeamWorkspaceId ?? '默认工作区');
+      : listedWorkspaceName && listedWorkspaceName.length > 0
+        ? listedWorkspaceName
+        : (resolvedTeamWorkspaceId ?? '默认工作区');
 
   // 不自动重定向 /team → /team/:workspaceId。
   // /team 路由保持不变，显示欢迎页面；resolvedTeamWorkspaceId 仍从工作区列表派生用于数据加载。
@@ -1150,6 +1160,10 @@ export default function TeamPageV2() {
     return 'health';
   }, [focusedHandoffEntry]);
 
+  // fusion 超级栏的 leading 已经展示当前会话标题，trailing 不再重复会话描述
+  //（状态由 TeamStatusBar 承担），避免同一行里标题出现两次。
+  const fusionSummaryDescription = resolveFusionSummaryDescription(data.topSummary.description);
+
   const lastActionFeedbackRef = useRef<string | null>(null);
   useEffect(() => {
     const feedback = data.feedback;
@@ -1335,7 +1349,7 @@ export default function TeamPageV2() {
                             </div>
                           ) : isFusionWorkbench ? (
                             <TeamFusionSuperbarSummary
-                              description={data.topSummary.description}
+                              description={fusionSummaryDescription}
                               footerLead={data.footerLead}
                               footerStats={data.footerStats}
                             />

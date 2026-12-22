@@ -181,6 +181,8 @@ export default function ComparePage() {
   const [competitionTimeoutMs, setCompetitionTimeoutMs] = useState(
     String(COMPETITION_DEFAULT_TIMEOUT_MS),
   );
+  const [competitionMaxCostUsd, setCompetitionMaxCostUsd] = useState('');
+  const [cleanupOnCancel, setCleanupOnCancel] = useState(true);
   const [permissionMode, setPermissionMode] = useState<CompetitionPermissionModeView>('yolo');
   const [competition, setCompetition] = useState<CompetitionRecordView | null>(null);
   const [competitionHistory, setCompetitionHistory] = useState<CompetitionRecordView[]>([]);
@@ -374,6 +376,12 @@ export default function ComparePage() {
       setError('单候选超时必须是不少于 1000ms 的数字。');
       return;
     }
+    const trimmedMaxCost = competitionMaxCostUsd.trim();
+    const parsedMaxCost = trimmedMaxCost.length > 0 ? Number(trimmedMaxCost) : null;
+    if (parsedMaxCost !== null && (!Number.isFinite(parsedMaxCost) || parsedMaxCost <= 0)) {
+      setError('成本预算必须是正数（留空表示不限）。');
+      return;
+    }
     await runCompareAction({
       setRunning,
       setError,
@@ -388,6 +396,8 @@ export default function ComparePage() {
           })),
           ...(baseRef.trim().length > 0 ? { baseRef: baseRef.trim() } : {}),
           timeoutMs: Math.floor(parsedTimeout),
+          ...(parsedMaxCost !== null ? { maxCostUsd: parsedMaxCost } : {}),
+          cleanupOnCancel,
           permissionMode,
         });
         setCompetition(started);
@@ -397,8 +407,10 @@ export default function ComparePage() {
   }, [
     accessToken,
     baseRef,
+    cleanupOnCancel,
     client,
     competitionActive,
+    competitionMaxCostUsd,
     competitionTimeoutMs,
     permissionMode,
     prompt,
@@ -602,9 +614,31 @@ export default function ComparePage() {
                   ))}
                 </select>
               </label>
+              <label>
+                <span>成本预算（USD，可选）</span>
+                <input
+                  type="number"
+                  min="0.0001"
+                  step="0.01"
+                  value={competitionMaxCostUsd}
+                  onChange={(event) => setCompetitionMaxCostUsd(event.target.value)}
+                  placeholder="不限"
+                  disabled={busy}
+                />
+              </label>
             </div>
+            <label className="compare-competition-checkbox">
+              <input
+                type="checkbox"
+                checked={cleanupOnCancel}
+                onChange={(event) => setCleanupOnCancel(event.target.checked)}
+                disabled={busy}
+              />
+              取消后自动清理候选 worktree
+            </label>
             <p className="compare-hint">
               隔离竞赛会为每个候选创建独立 worktree 与独立会话，按候选数线性增加模型成本；
+              填写成本预算后，运行中累计成本（按模型价格）超过预算会实时中止所有候选；
               同时进行中的竞赛受配额限制（每用户最多 {limits.competitionMaxActivePerUser} 个）。
               合并前主仓库必须无未提交改动。
             </p>

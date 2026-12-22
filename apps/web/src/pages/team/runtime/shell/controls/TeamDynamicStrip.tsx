@@ -5,7 +5,7 @@ const COLLAPSED_VISIBLE_ENTRY_COUNT = 2;
 const COLLAPSED_VISIBLE_ACTION_COUNT = 2;
 
 // ─── 容器 ──────────────────────────────────────────────────────────
-// 全宽、紧贴 composer 上方，不再用 78% 左对齐制造空洞。
+// 宽度跟随对话内容列（860px 居中），紧贴 composer 上方。
 const STRIP_WRAPPER_STYLE: CSSProperties = {
   width: '100%',
   flexShrink: 0,

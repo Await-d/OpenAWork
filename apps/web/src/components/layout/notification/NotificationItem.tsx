@@ -134,8 +134,8 @@ function PermissionActions({
     : { availableLevels: [] as AlwaysScopeLevel[], selectedLevel: undefined };
   const selectedCategory = selectedLevel?.category;
   // 档位 pattern 的展示必须与完整弹窗同一口径（`formatAlwaysScopePattern`）：
-  // PTC 的精确档 pattern 是 `run_code:<源码前 120 字符>`（半截代码）、
-  // `*` 则是只对网关有意义的通配。
+  // PTC 的精确档 pattern 是 `run_code:<整段代码指纹>`、`run_code:*` 则是
+  // 「所有 PTC 调用」——两者都不适合直接铺给用户看。
   const patternContext: AlwaysScopePatternContext = {
     toolName: toolDisplayName(permDetail?.toolName ?? ''),
     hasCodePreview: (permDetail?.codePreview ?? '').trim().length > 0,

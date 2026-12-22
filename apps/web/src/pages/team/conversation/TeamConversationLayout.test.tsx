@@ -7,6 +7,7 @@ import {
   TeamConversationLayout,
   type TeamConversationLayoutProps,
 } from './TeamConversationLayout.js';
+import { TEAM_CONVERSATION_COLUMN_MAX_WIDTH } from './team-conversation-column.js';
 
 vi.mock('@openAwork/shared-ui', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@openAwork/shared-ui')>();
@@ -180,8 +181,8 @@ describe('TeamConversationLayout', () => {
     ['reception', '接待别名', { teamRoleInstance: { displayName: '其他名字' } }, '接待'],
     ['executor', '  ', { teamRoleInstance: { displayName: '元数据成员' } }, '元数据成员'],
     ['executor', null, null, '执行层'],
-    ['pm1', null, null, 'PM1 规划层'],
-    ['pm2', null, null, 'PM2 管控层'],
+    ['pm1', null, null, '规划层'],
+    ['pm2', null, null, '管控层'],
     ['reviewer', null, null, '评审层'],
     ['tester', null, null, '测试层'],
     ['unknown', null, null, '未指定'],
@@ -221,6 +222,7 @@ describe('TeamConversationLayout', () => {
       <TeamConversationLayout
         {...createLayoutProps({
           composerDisabled: true,
+          composerDisabledHint: '此会话为只读',
           composerRecipient: {
             roleLayer: 'executor',
             displayName: '前端执行成员',
@@ -233,6 +235,19 @@ describe('TeamConversationLayout', () => {
     );
     expect(screen.queryByText('发送给：前端执行成员')).toBeNull();
     expect(screen.queryByRole('button', { name: '回到接待' })).toBeNull();
+    expect(screen.getByRole('note').style.padding).toBe('12px 16px');
+  });
+
+  it('加载更早消息按钮使用团队间距标尺', () => {
+    render(
+      <TeamConversationLayout
+        {...createLayoutProps({ hiddenMessageCount: 1, remoteSessionBusyState: 'paused' })}
+      />,
+    );
+
+    const button = screen.getByTestId('chat-load-earlier');
+    expect(button.style.gap).toBe('8px');
+    expect(button.style.padding).toBe('0px 12px');
   });
 
   it('opens the Fast model settings entry from team composer', () => {
@@ -260,6 +275,15 @@ describe('TeamConversationLayout', () => {
 
     expect(beforeMessages.parentElement).toBe(scrollRegion.parentElement);
     expect(beforeMessages.nextElementSibling).toBe(scrollRegion);
+  });
+
+  it('对话内容列与 composer 同轴：最大宽度 860 且水平居中', () => {
+    render(<TeamConversationLayout {...createLayoutProps()} />);
+
+    const contentColumn = screen.getByTestId('chat-content-column');
+    expect(contentColumn.style.maxWidth).toBe(`${TEAM_CONVERSATION_COLUMN_MAX_WIDTH}px`);
+    expect(contentColumn.style.marginLeft).toBe('auto');
+    expect(contentColumn.style.marginRight).toBe('auto');
   });
 
   it('仅在输入框上方展示远端会话状态', () => {

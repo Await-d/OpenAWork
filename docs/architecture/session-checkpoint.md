@@ -54,7 +54,7 @@ Checkpoint 是 agent 主动维护的一份**进度快照**，不替代正常回�
 - 参数：`phase` / `note` / `nextStep?` / `blockedReason?`
 - handler：`tools/sandbox/handlers/session.ts` 的 `handleSessionCheckpointTool`
 - 只写**当前会话**，不接受模型传 session id
-- 权限：`session_checkpoint` 派生器为低风险 `allow`（只写本会话 metadata，无外部副作用）
+- 权限：`session_checkpoint` 派生器为低风险 `scope=session:<id>:checkpoint`，但**不带** `approvalDefault: 'allow'`（走 `session` 类别默认 `ask`，避免绕过类别规则与用户 deny/ask 规则）
 - 工具说明明确要求「只在阶段真的变化时更新」，避免每轮刷屏
 
 ### 3.2 用户手动修正

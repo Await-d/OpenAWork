@@ -48,6 +48,7 @@ describe('acquire / release 往返', () => {
     expect(record.pid).toBe(OWN_PID);
     expect(record.host).toBe(OWN_HOST);
     expect(record.startedAt.length).toBeGreaterThan(0);
+    expect(record.instanceId?.length).toBeGreaterThan(0);
 
     await lock.release();
     expect(existsSync(lockPath)).toBe(false);
@@ -221,7 +222,89 @@ describe('陈旧锁接管', () => {
   });
 });
 
+describe('同进程热重载残留锁（bun --watch）', () => {
+  it('同 pid 同 host 但 instanceId 不同 → 视为上一代模块实例残留并接管', async () => {
+    writeLock({
+      pid: OWN_PID,
+      host: OWN_HOST,
+      startedAt: new Date().toISOString(),
+      instanceId: 'previous-module-instance',
+    });
+
+    const lock = await acquireDataDirLock(dataDir, {
+      host: OWN_HOST,
+      pid: OWN_PID,
+      instanceId: 'current-module-instance',
+      waitMs: 500,
+      retryIntervalMs: 10,
+      // 同一进程当然「活着」，不能依赖 pid 探活来判陈旧。
+      isProcessAlive: () => true,
+    });
+
+    expect(readLock().instanceId).toBe('current-module-instance');
+    await lock.release();
+    expect(existsSync(lockPath)).toBe(false);
+  });
+
+  it('旧版本写出的无 instanceId 锁文件（同 pid 同 host）→ 同样接管', async () => {
+    writeLock({ pid: OWN_PID, host: OWN_HOST, startedAt: new Date().toISOString() });
+
+    const lock = await acquireDataDirLock(dataDir, {
+      host: OWN_HOST,
+      pid: OWN_PID,
+      instanceId: 'current-module-instance',
+      waitMs: 500,
+      retryIntervalMs: 10,
+      isProcessAlive: () => true,
+    });
+
+    expect(readLock().instanceId).toBe('current-module-instance');
+    await lock.release();
+  });
+
+  it('同 pid 同 host 且 instanceId 相同 → 不接管（仍按存活占用处理）', async () => {
+    writeLock({
+      pid: OWN_PID,
+      host: OWN_HOST,
+      startedAt: new Date().toISOString(),
+      instanceId: 'same-module-instance',
+    });
+
+    await expect(
+      acquireDataDirLock(dataDir, {
+        host: OWN_HOST,
+        pid: OWN_PID,
+        instanceId: 'same-module-instance',
+        waitMs: 80,
+        retryIntervalMs: 10,
+        isProcessAlive: () => true,
+      }),
+    ).rejects.toThrow(DataDirLockError);
+
+    expect(readLock().instanceId).toBe('same-module-instance');
+  });
+});
+
 describe('release 的所有权校验', () => {
+  it('锁已被同 pid 同 host 的新模块实例接管时不删除对方的锁', async () => {
+    const lock = await acquireDataDirLock(dataDir, {
+      host: OWN_HOST,
+      pid: OWN_PID,
+      instanceId: 'old-module-instance',
+    });
+    writeLock({
+      pid: OWN_PID,
+      host: OWN_HOST,
+      startedAt: new Date().toISOString(),
+      instanceId: 'new-module-instance',
+    });
+
+    await lock.release();
+
+    expect(existsSync(lockPath)).toBe(true);
+    expect(readLock().instanceId).toBe('new-module-instance');
+  });
+
   it('锁已被别人接管时不删除对方的锁', async () => {
     const lock = await acquireDataDirLock(dataDir, { host: OWN_HOST, pid: OWN_PID });
     writeLock({ pid: 7777, host: 'other-host', startedAt: new Date().toISOString() });

@@ -4,6 +4,7 @@ import type {
   ChatRenderAction,
   ChatRenderDispatchGroup,
   ChatRenderGroup,
+  ChatRenderHandoffEventGroup,
 } from '../../../components/chat/message/chat-message-group-list.js';
 import type { ResolveInlinePermissionActionsFn } from '../../../components/chat/session/ChatPageSections.js';
 import type {
@@ -33,6 +34,8 @@ export interface UseTeamRenderGroupsInput {
   subagentNotices?: SubagentNotice[];
   /** 派工锚点卡（与 chat 侧同口径，从原始消息行派生）。 */
   dispatchAnchors?: ChatRenderDispatchGroup[];
+  /** 团队交接事件行（demo `.handoff-event`，按时间插入消息流）。 */
+  handoffEventGroups?: ChatRenderHandoffEventGroup[];
   /** 该层消息所属会话 id：附件是磁盘型产物、按会话取流。 */
   sessionId?: string;
   visibleStreaming: boolean;
@@ -59,6 +62,7 @@ export function useTeamRenderGroups(input: UseTeamRenderGroupsInput): ChatRender
     streamingSegments,
     subagentNotices,
     dispatchAnchors,
+    handoffEventGroups,
     sessionId,
     visibleStreaming,
   } = input;
@@ -112,7 +116,8 @@ export function useTeamRenderGroups(input: UseTeamRenderGroupsInput): ChatRender
       noticeGroups: [
         ...buildSubagentNoticeGroups(subagentNotices ?? []),
         ...(dispatchAnchors ?? []),
+        ...(handoffEventGroups ?? []),
       ],
     });
-  }, [historicalGroups, streamingEntry, subagentNotices, dispatchAnchors]);
+  }, [historicalGroups, streamingEntry, subagentNotices, dispatchAnchors, handoffEventGroups]);
 }

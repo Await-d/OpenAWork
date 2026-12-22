@@ -75,6 +75,41 @@ describe('ChatMessageGroupList', () => {
     expect(bottomSpacerIndex).toBeGreaterThan(placeholderIndex);
   });
 
+  it('bottomSpacerHeight 可覆盖底部留白高度（team 传 0 让尾随内容紧贴最后一条消息）', () => {
+    const bottomRef = createRef<HTMLDivElement>();
+    const nonVirtualized = renderToStaticMarkup(
+      <ChatMessageGroupList
+        activeModelId="gpt-5.4"
+        activeProviderId="openai"
+        bottomRef={bottomRef}
+        bottomSpacerHeight={0}
+        currentUserEmail="user@example.com"
+        groups={[]}
+        scrollRegionRef={createRef<HTMLDivElement>()}
+      />,
+    );
+    expect(nonVirtualized).toContain('height:0');
+
+    const groups: ChatRenderGroup[] = Array.from({ length: 32 }, (_, index) => ({
+      kind: 'messages',
+      entries: [],
+      key: `group-${index}`,
+      role: 'assistant',
+    }));
+    const virtualized = renderToStaticMarkup(
+      <ChatMessageGroupList
+        activeModelId="gpt-5.4"
+        activeProviderId="openai"
+        bottomRef={bottomRef}
+        bottomSpacerHeight={0}
+        currentUserEmail="user@example.com"
+        groups={groups}
+        scrollRegionRef={createRef<HTMLDivElement>()}
+      />,
+    );
+    expect(virtualized).toContain('height:0');
+  });
+
   it('renders trailing content before the bottom scroll anchor when virtualized', () => {
     // Given
     const bottomRef = createRef<HTMLDivElement>();
@@ -198,6 +233,66 @@ describe('ChatMessageGroupList', () => {
     // 否则文本会落在头像槽位下方、与消息正文差 40px（真实几何由浏览器验证）。
     expect(markup).toContain('chat-message-row--notice');
     expect(markup).toContain('chat-message-avatar-spacer');
+  });
+
+  it('交接事件行按时间插入消息之间，并完整展示交接双方 / 状态 / 失败原因', () => {
+    const messageGroups: ChatRenderGroup[] = [
+      {
+        kind: 'messages',
+        key: 'turn-1',
+        role: 'assistant',
+        entries: [
+          {
+            message: { id: 'a-1', role: 'assistant', content: '', createdAt: 1_000 },
+            renderContent: () => <span data-rendered-message="a-1" />,
+          },
+          {
+            message: { id: 'a-2', role: 'assistant', content: '', createdAt: 9_000 },
+            renderContent: () => <span data-rendered-message="a-2" />,
+          },
+        ],
+      },
+    ];
+    const groups = mergeNoticeGroupsIntoRenderGroups({
+      messageGroups,
+      noticeGroups: [
+        {
+          kind: 'handoff-event',
+          key: 'handoff-event:h-1',
+          createdAt: 5_000,
+          event: {
+            id: 'h-1',
+            fromLabel: '接待层',
+            toLabel: '规划层',
+            state: 'failed',
+            summary: null,
+            failureReason: 'T005 任务标题不符合「[文件/模块路径] 动作 - 预期结果」格式',
+          },
+        },
+      ],
+    });
+
+    const markup = renderToStaticMarkup(
+      <ChatMessageGroupList
+        activeModelId="gpt-5.4"
+        activeProviderId="openai"
+        bottomRef={createRef<HTMLDivElement>()}
+        currentUserEmail="user@example.com"
+        groups={groups}
+        scrollRegionRef={createRef<HTMLDivElement>()}
+      />,
+    );
+
+    const firstIndex = markup.indexOf('data-rendered-message="a-1"');
+    const handoffIndex = markup.indexOf('data-handoff-event="h-1"');
+    const secondIndex = markup.indexOf('data-rendered-message="a-2"');
+    expect(firstIndex).toBeGreaterThan(-1);
+    expect(handoffIndex).toBeGreaterThan(firstIndex);
+    expect(secondIndex).toBeGreaterThan(handoffIndex);
+    expect(markup).toContain('接待层 → 规划层');
+    expect(markup).toContain('失败');
+    expect(markup).toContain('T005 任务标题不符合「[文件/模块路径] 动作 - 预期结果」格式');
+    expect(markup).toContain('data-handoff-state="failed"');
   });
 
   it('子代理通知正文按 Markdown 渲染（加粗标记不再裸露）', () => {

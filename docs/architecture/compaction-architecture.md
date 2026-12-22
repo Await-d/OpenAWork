@@ -22,11 +22,11 @@
 
 代码里可以逐条读到对齐声明。**不是单一参考库**，后人不必重复考证：
 
-| 参考库                         | 承担的部分                                               | 证据位置                                                                                                    |
-| ------------------------------ | -------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| **OpenCode**（`sst/opencode`） | 触发阈值公式、尾部保留选择、工具结果剪枝语义             | `compaction-parity-contract.ts` 注释 `OpenCode parity`；`compaction-tail-budget.ts` 的 `select + splitTurn` |
-| **Claude Code**                | 四层体系、微压缩、会话记忆压缩、九段摘要提示词、PTL 恢复 | `microcompact.ts` / `session-memory-compact.ts` / `compaction-prompt.ts` / `reactive-compact.ts` 头注释     |
-| **oh-my-opencode**             | 上下文窗口探底（relay 只给 200K 而预设写 1M）            | `context-window-resolver.ts` 头注释                                                                         |
+| 参考库                         | 承担的部分                                                     | 证据位置                                                                                                                            |
+| ------------------------------ | -------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| **OpenCode**（`sst/opencode`） | 触发阈值公式、尾部保留选择、工具结果剪枝语义、七段精简摘要模板 | `compaction-parity-contract.ts` 注释 `OpenCode parity`；`compaction-tail-budget.ts` 的 `select + splitTurn`；`compaction-prompt.ts` |
+| **Claude Code**                | 四层体系、微压缩、会话记忆压缩、PTL 恢复                       | `microcompact.ts` / `session-memory-compact.ts` / `reactive-compact.ts` 头注释                                                      |
+| **oh-my-opencode**             | 上下文窗口探底（relay 只给 200K 而预设写 1M）                  | `context-window-resolver.ts` 头注释                                                                                                 |
 
 `context-window-resolver.ts` 要解决的问题值得单独记一句：模型预设的 `contextWindow`（如 Claude 的 1M）是**标称值**，很多中转渠道实际只支持 200K / 400K。若系统按 1M 判断，压缩触发太晚，上游直接返回 context-length 错误。因此需要「运行时探底 + 向下收紧」。
 
@@ -226,11 +226,11 @@ totalTokens  = inputTokens + outputTokens
 
 #### 提示词（`compaction-prompt.ts`）
 
-采用 Claude Code 的**九段结构**：主要请求 / 技术概念 / 文件与代码 / 错误与修复 / 问题解决 / 全部用户消息 / 待办 / 当前工作 / 下一步。
+采用对齐 opencode 的**七段精简结构**：目标 / 需求 / 决策 / 工作状态（已完成 / 进行中 / 阻塞）/ 下一步 / 相关文件 / 重要上下文。规则强调简短要点、优先引用文件路径而非复述细节、最多列 15 个相关文件、只保留未回答或仍需执行的用户请求。
 
-但**主动砍掉了 `<analysis>` 草稿段**：那段在落库前会被 `stripAnalysisBlock` 整段丢弃，写它等于把输出 token 与延迟翻倍，而压缩调用有 120s 硬时限（`stripAnalysisBlock` 保留用于兼容历史输出）。
+不要求 `<analysis>` 草稿段，也不要求 `<summary>` 包裹：草稿在落库前会被 `stripAnalysisBlock` 整段丢弃，写它等于把输出 token 与延迟翻倍（`stripAnalysisBlock` 保留用于兼容历史输出）；模板自带 `<template>` 标签并明确要求回复中不要复述标签。
 
-额外加了一个参考库没有的机制：**锚点更新模式**。已有 `previousSummary` 时把任务框成「更新锚点摘要」，旧摘要包在 `<previous-summary>` 里，让模型增量合并而不是从头重写（`executeSessionCompaction` 注释标注 `Mirrors opencode #23870`）。
+保留 **锚点更新模式**：已有 `previousSummary` 时把任务框成「更新锚点摘要」，旧摘要包在 `<previous-summary>` 里，让模型增量合并而不是从头重写；检测到旧版九段摘要时额外要求按新模板重写一次。章节标题必须原样保留中文模板标题，摘要正文使用对话语言。
 
 #### 边界选择（两套并存，见第 8 节）
 
@@ -598,7 +598,7 @@ const contextTokenCache = new WeakMap<object, number>();
 - 轮前 estimated request tokens 可使用同 provider/model/variant/agent、同 system/tools 请求形状、同历史前缀的 `provider + final` usage 锚点；只估算锚点之后新增的消息。轮末 provider 有正向 input usage 时仍优先用 provider 数值；缺失时锚点增量仅作为 `estimated`，不得伪装成实测或重复加 cache tokens。
 - CJK 字符按约 1 token、其余字符沿用约 4 字符/token 的保守权重；媒体 payload 先按既有估算策略剥离/折算。
 - 后台预生成最多提前 60K tokens，且不超过从本周期首个匹配实测锚点到触发阈值的一半。没有可验证的实测锚点，或最新匹配锚点已超过 270 秒时，不启动预生成。`prepareSessionCompaction` 只生成摘要，不写 `message_v2`、marker、metadata 或 reservation；结果留在有 TTL 的进程内 `HeldSummaryCache`。
-- 预生成只缓存摘要、覆盖长度与签名。提交时重算边界，并核对用户、会话、前缀、路由、策略和上次压缩锚点。完全匹配时直接复用，安全的追加历史只做增量摘要。前缀改写、覆盖范围越界，或追加尾部超过可用输入窗口的 40% 时，重新生成摘要。
+- 预生成只缓存摘要、覆盖长度与签名。提交时重算边界，并核对用户、会话、前缀、路由、策略和上次压缩锚点。完全匹配时直接复用；追加历史在可用输入窗口的 40% 以内时同样直接复用 held 摘要，并把边界收窄到已覆盖前缀、追加区间原样保留为尾部（不再发一次 dedicated 增量摘要请求）。前缀改写、覆盖长度超过当前待压区间，或追加尾部超过窗口 40% 时，重新生成完整摘要。
 - pending permission/question 期间不预生成、不接管；正式路径独占 reservation、边界复核与持久化提交。回放只过滤保留区间中已被替代的旧摘要，显式作为保留起点的摘要仍保留。
 - 手动压缩先取得租约，再读历史；任务图更新使用短互斥区间，不跨模型请求保存旧图。手动、渠道、自动及溢出恢复共用进程内按用户和会话隔离的写入保护。子任务仍可结算并广播，任务卡镜像、父工具结果、合成通知按身份延迟到最外层释放后同步补投。同批只唤醒一次，普通运行中的父会话不额外唤醒。自动压缩前已组装的请求在压缩成功或补投改变模型输入时重建一次，单独的展示卡不触发重载。
 - `routes/conversation-request.ts` 统一构建主请求与压缩回放。按当前活跃历史的持久化消息 ID 选区间，再转换成原生消息；一个摘要标记可能产生两条消息，不能按原生条数反推切点。回放沿用主请求的合成上下文、思考语言提示、内联图片淘汰数、工具引用与通知预算决策。

@@ -202,6 +202,7 @@ import {
   handleTodoWriteTool,
 } from './sandbox/handlers/todo.js';
 import { sessionCheckpointTool } from './session-checkpoint-tools.js';
+import { botAskTool, botInboxTool, botMemoryReplaceTool, botReplyTool } from './bot-tools.js';
 
 // Phase 2:T-09 批二(session / task-graph / workspace)的 handler 模块。
 import {
@@ -217,6 +218,12 @@ import {
   handleSessionSearchTool,
   handleToolSearchTool,
 } from './sandbox/handlers/session.js';
+import {
+  handleBotAskTool,
+  handleBotInboxTool,
+  handleBotMemoryReplaceTool,
+  handleBotReplyTool,
+} from './sandbox/handlers/bot.js';
 import {
   handleTaskCreateTool,
   handleTaskGetTool,
@@ -529,6 +536,15 @@ async function executeGatewayManagedToolImpl(
 
     if (request.toolName === sessionCheckpointTool.name)
       return await handleSessionCheckpointTool(handlerContext);
+
+    if (request.toolName === botAskTool.name) return await handleBotAskTool(handlerContext);
+
+    if (request.toolName === botReplyTool.name) return await handleBotReplyTool(handlerContext);
+
+    if (request.toolName === botInboxTool.name) return await handleBotInboxTool(handlerContext);
+
+    if (request.toolName === botMemoryReplaceTool.name)
+      return await handleBotMemoryReplaceTool(handlerContext);
 
     if (request.toolName === 'permission_get') return await handlePermissionGetTool(handlerContext);
 

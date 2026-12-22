@@ -1,5 +1,6 @@
-import { useMemo } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { CommandDescriptor } from '@openAwork/shared';
+import { createBotsClient, type BotView } from '@openAwork/web-client';
 import type { ComposerWorkspaceCatalog } from '../../../../hooks/chat/useComposerWorkspaceCatalog.js';
 import {
   buildMentionItemsFromSearch,
@@ -8,6 +9,9 @@ import {
   type SlashCommandItem,
   type MentionItem,
 } from '../../../../components/conversation-runtime/messages/support.js';
+import { useAuthStore } from '../../../../stores/auth/auth.js';
+import { logger } from '../../../../utils/log/logger.js';
+import { buildBotMentionItems } from './bot-mention-items.js';
 import { buildComposerSlashItems } from './composer-slash-items.js';
 import { requestStartDispatch } from '../../../../utils/session/dispatch-events.js';
 
@@ -26,6 +30,10 @@ export interface ComposerMenuItemsReturn {
 export function useComposerMenuItems(deps: ComposerMenuItemsDeps): ComposerMenuItemsReturn {
   const { composerMenu, composerCommandDescriptors, composerWorkspaceCatalog, mentionSearch } =
     deps;
+  const token = useAuthStore((state) => state.accessToken);
+  const gatewayUrl = useAuthStore((state) => state.gatewayUrl);
+  const mentionMenuOpen = composerMenu?.type === 'mention';
+  const [mentionBots, setMentionBots] = useState<BotView[]>([]);
 
   const slashCommandItems = useMemo<SlashCommandItem[]>(() => {
     const allItems = buildComposerSlashItems({
@@ -104,12 +112,43 @@ export function useComposerMenuItems(deps: ComposerMenuItemsDeps): ComposerMenuI
     );
   }, [composerMenu, composerCommandDescriptors, composerWorkspaceCatalog]);
 
+  // `@` 菜单打开时按需拉取当前用户的 Bot 列表：Bot 候选与文件候选并列展示。
+  // 拉取失败只记日志并保持文件提及可用，不阻断输入。
+  useEffect(() => {
+    if (!token) {
+      setMentionBots([]);
+      return;
+    }
+    if (!mentionMenuOpen) {
+      return;
+    }
+    let cancelled = false;
+    const controller = new AbortController();
+    const client = createBotsClient(gatewayUrl);
+    void client
+      .list(token, { signal: controller.signal })
+      .then((bots) => {
+        if (cancelled) return;
+        setMentionBots(bots);
+      })
+      .catch((error: unknown) => {
+        if (cancelled) return;
+        logger.warn('读取 @ 提及 Bot 候选失败', error);
+      });
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [gatewayUrl, mentionMenuOpen, token]);
+
   const mentionItems = useMemo<MentionItem[]>(() => {
     if (!composerMenu || composerMenu.type !== 'mention') {
       return [];
     }
-    return buildMentionItemsFromSearch(mentionSearch);
-  }, [composerMenu, mentionSearch]);
+    const botItems = buildBotMentionItems(mentionBots, composerMenu.query);
+    const fileItems = buildMentionItemsFromSearch(mentionSearch);
+    return [...botItems, ...fileItems];
+  }, [composerMenu, mentionBots, mentionSearch]);
 
   return { slashCommandItems, mentionItems };
 }

@@ -63,6 +63,7 @@ import { ChatStreamErrorBarV2 as ChatStreamErrorBar } from '../../../components/
 // ChatTodoFloatingPanel 现在由 ChatTopBar 内部挂载（顶部右侧），本组件不再渲染浮层；
 // 仅保留与 todo 相关的最小 props（sessionTodos / rightOpen），用于消息列展示。
 import { SessionRunStateBar } from '../../../components/conversation-runtime/views/session-run-state-bar.js';
+import { TEAM_CONVERSATION_COLUMN_MAX_WIDTH } from './team-conversation-column.js';
 import type { SessionTodoItem } from '../../../components/conversation-runtime/session/session-runtime.js';
 import type {
   ChatMessage,
@@ -402,9 +403,9 @@ const LOAD_EARLIER_BTN_STYLE: CSSProperties = {
   alignSelf: 'center',
   display: 'inline-flex',
   alignItems: 'center',
-  gap: 6,
+  gap: 8,
   minHeight: 32,
-  padding: '0 14px',
+  padding: '0 12px',
   borderRadius: 999,
   border: '1px solid var(--border-default)',
   background: 'var(--bg-overlay)',
@@ -650,11 +651,12 @@ export function TeamConversationLayout(props: TeamConversationLayoutProps): Reac
 
   const contentColumnStyle: CSSProperties = {
     width: '100%',
-    // team 主对话区在 dual 模式下是窄面板（~55%），内容列直接铺满容器，
-    // 不再用 maxWidth + margin auto 居中（那样会在窄面板内产生不均匀边距）。
-    // 仅 editorMode（分屏编辑）保留较窄居中以给编辑器让位。
-    maxWidth: editorMode ? 680 : '100%',
-    margin: editorMode ? '0 auto' : 0,
+    // 与 composer / 空态卡片 / 引导条共用同一条 860px 居中内容轴：消息、
+    // 时间分隔线、引导条、团队动态都收在这条列里，宽屏下不再贴着内容区
+    // 最左侧、与居中的输入框错位。容器窄于 860（dual 模式窄面板）时
+    // width: 100% 自然铺满，不产生额外边距；editorMode（分屏编辑）更窄。
+    maxWidth: editorMode ? 680 : TEAM_CONVERSATION_COLUMN_MAX_WIDTH,
+    margin: '0 auto',
     display: 'flex',
     flexDirection: 'column',
     alignItems: 'stretch',
@@ -764,6 +766,7 @@ export function TeamConversationLayout(props: TeamConversationLayoutProps): Reac
                     providerCatalog={providerCatalog}
                     resolveInlinePermissionActions={resolveInlinePermissionActions}
                     scrollRegionRef={scrollRegionRef}
+                    bottomSpacerHeight={0}
                   />
                 </>
               ) : (
@@ -843,7 +846,7 @@ export function TeamConversationLayout(props: TeamConversationLayoutProps): Reac
               alignItems: 'center',
               justifyContent: 'center',
               gap: 8,
-              padding: '10px 16px',
+              padding: '12px 16px',
               fontSize: 12,
               fontWeight: 500,
               color: 'var(--fg-default)',

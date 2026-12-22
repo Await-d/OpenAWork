@@ -59,6 +59,7 @@ import {
   sessionRenameToolDefinition,
 } from '../session-management-tools.js';
 import { sessionCheckpointTool } from '../session-checkpoint-tools.js';
+import { botAskTool, botInboxTool, botMemoryReplaceTool, botReplyTool } from '../bot-tools.js';
 import { SIDE_EFFECT_FREE_TOOL_NAMES } from '../side-effect-free-tools.js';
 import { subTodoReadTool, subTodoWriteTool, todoReadTool, todoWriteTool } from '../todo-tools.js';
 import { websearchTool } from '../tool-aliases.js';
@@ -450,6 +451,10 @@ export const TOOL_WHITELIST = new Set<string>([
   sessionRenameToolDefinition.name,
   sessionMoveToolDefinition.name,
   sessionCheckpointTool.name,
+  botAskTool.name,
+  botReplyTool.name,
+  botInboxTool.name,
+  botMemoryReplaceTool.name,
   modelSearchToolDefinition.name,
   astGrepSearchToolDefinition.name,
   astGrepReplaceToolDefinition.name,

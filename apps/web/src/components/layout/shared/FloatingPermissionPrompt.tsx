@@ -153,8 +153,10 @@ export function FloatingPermissionPrompt({ onPendingChange }: FloatingPermission
           current.reason === next.reason &&
           current.riskLevel === next.riskLevel &&
           current.previewAction === next.previewAction &&
+          current.codePreview === next.codePreview &&
           currentAlways.length === nextAlways.length &&
-          currentAlways.every((v, i) => v === nextAlways[i])
+          currentAlways.every((v, i) => v === nextAlways[i]) &&
+          JSON.stringify(current.alwaysGroups ?? []) === JSON.stringify(next.alwaysGroups ?? [])
         ) {
           return;
         }

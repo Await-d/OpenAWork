@@ -14,6 +14,7 @@ team/conversation/
 ├── TeamConversationView.tsx              对话视图入口（adapter 壳，调 useTeamConversationState）
 ├── TeamConversationLayout.tsx            哑视图层（消息列表 + composer + chrome slots，是 ChatConversationView 的独立副本）
 ├── use-team-conversation-state.ts        state hook
+├── team-handoff-event-groups.ts          handoff → 消息流「交接事件行」叠加层群组（demo `.handoff-event`）
 ├── submit/                               提交路由
 │   ├── team-submit-router.ts             resolveTeamSubmitStrategy（stream / inbound / handoff）
 │   └── team-submit-router.test.ts
@@ -21,11 +22,50 @@ team/conversation/
     ├── TeamSessionEmptyState.tsx
     ├── TeamSessionHeader.tsx
     ├── TeamSubstateProgressBar.tsx
+    ├── TeamCurrentStateCard.tsx          顶部「当前步骤 / 卡点」卡（demo `.current-state-card`）
+    ├── team-current-state.ts             当前步骤 / 卡点聚合纯函数（失败 / 澄清 / 卡住 / 阶段进度）
+    ├── use-team-current-state.ts         上面纯函数的 store 订阅 hook（5s 刷新「最后活动」）
     ├── TeamMultiLayerCardWall.tsx        「角色窗口墙」：一个角色实例一张卡的层级泳道
     ├── team-layer-messages.ts            LayerMessages 契约 + 生命周期装配纯函数
     ├── card-wall-expanded-state.ts       卡片展开态的 localStorage 持久化（按会话分键）
+    ├── TeamRuntimeNoticeCard.tsx         「运行时失败 / 异常提示」结构化卡片（标题 + 原因 + 下一步 + 可折叠技术详情）
+    ├── team-runtime-notice.ts            上面卡片的解析纯函数（⚠️ PM1 规划未能完成 / ❌ 层任务执行失败 …）
     └── TeamMultiLayerFeed.tsx            与卡片墙并列的合并消息流视图
 ```
+
+## 当前步骤 / 卡点（TeamCurrentStateCard）
+
+- **顶部状态位的分工**：`team-conversation-view-top-bar.tsx` 在接待层按状态二选一 ——
+  运行正常 / 已完成 / 断连 → 一行式 `TeamRunStateBanner`；`isTeamCurrentStateBlocked`
+  （`failed` / `waiting` / `stalled`）→ `TeamCurrentStateCard`，把「卡在哪一层 + 完整原因 +
+  下一步 + 五层阶段进度」一次讲清楚。其它层仍在 `TeamSubstateProgressBar` 下方补卡。
+- **失败原因必须走 `humanizeTeamFailureReason`**：handoff 里存的是
+  `planning-generation-failed: <原因>；需要用户介入` / `pm1 层任务执行失败：…` 这类内部串；
+  卡片与卡片墙的失败条都先还原成面向用户的文案，且**完整换行展示、不做单行省略**。
+- **作用域只看当前会话子树**：`collectTeamScopedHandoffs` 先 `collectSessionScope`，再用
+  handoff 端点做传递闭包扩展（层级节点未 hydrate 时也能顺着链路找到下游）；`reviewDispositionHandled`
+  的失败与回退墓碑窗口内的 handoff 不计入卡点。
+
+## 运行时提示卡片（TeamRuntimeNoticeCard）
+
+- 网关写入会话的失败 / 异常提示（`⚠️ PM1 规划未能完成，已停止自动重试。`、`❌ executor 层任务执行失败：…`、
+  编排 LLM 失败的 ack）不再铺成 markdown 文字墙：`parseTeamRuntimeNotice` 把「标题 / 原因 / 下一步 /
+  提示 / 技术详情」解析成结构体，`TeamRuntimeNoticeCard` 渲染成卡片（技术详情默认折叠）。
+- **接入点有两处**：`build-team-message-entries.tsx`（主对话 renderContent）与
+  `team-message-content.tsx`（卡片墙 / feed 的 `TeamMessageBody` + `TeamRichTextContent`）；
+  `getTeamRichTextPreviewText` 对提示消息取「标题 · 原因」作为折叠态一行预览。
+- **解析必须保守**：只有 emoji 开头且首行是失败 / 异常语境，或带 `**原因**` / `**下一步**` / `**建议**`
+  结构化标记的消息才命中；普通回复与普通带 emoji 的回复原样走 markdown。
+- **失败原因走 `humanizeTeamFailureReason`**（与 `TeamCurrentStateCard` 同口径），`❌ <layer> 层任务执行失败`
+  的层名统一翻译成中文层名（`executor` → 执行层）。
+
+## 交接事件行（handoff-event 叠加层群组）
+
+- 消息流里的 `接待层 → 规划层 · 失败/已完成/进行中` 一行，由 `team-handoff-event-groups.ts`
+  从当前会话作用域的 handoff 生成，走 `ChatRenderGroup` 的 `handoff-event` 变体
+  （与 `subagent-notice` / `dispatch-card` 同一套按 `createdAt` 插入算法），**不进入
+  `ChatMessage[]`**；渲染组件是 `components/chat/message/handoff-event-row.tsx`。
+- `createdAt` 取 `startedAt ?? updatedAt`（保证状态跃迁时位置稳定）；默认最多保留最近 40 条。
 
 ## 角色窗口墙（TeamMultiLayerCardWall）的几个硬约束
 

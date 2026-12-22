@@ -1421,6 +1421,106 @@ export async function migrate(): Promise<void> {
     'CREATE INDEX IF NOT EXISTS idx_bot_who_can_ask_bot ON bot_who_can_ask(bot_id, subject_type)',
   );
 
+  // ─── BOT 深化（261221-Bot能力加强实施方案）───────────────────────────────
+  // P1 · Bot 间对话请求（对齐 Orca bot_requests：链深 / 去重 / 首次 outcome）。
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS bot_requests (
+      id TEXT PRIMARY KEY,
+      owner_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      from_bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+      to_bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+      kind TEXT NOT NULL CHECK(kind IN ('question', 'handoff', 'status')),
+      subject TEXT NOT NULL DEFAULT '',
+      body TEXT NOT NULL DEFAULT '',
+      chain_depth INTEGER NOT NULL DEFAULT 1,
+      parent_request_id TEXT REFERENCES bot_requests(id) ON DELETE SET NULL,
+      dedupe_key TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'answered', 'expired', 'denied')),
+      answer TEXT,
+      answer_session_id TEXT,
+      from_session_id TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      answered_at TEXT
+    )
+  `);
+  db.exec(
+    'CREATE INDEX IF NOT EXISTS idx_bot_requests_inbox ON bot_requests(owner_user_id, to_bot_id, status)',
+  );
+  db.exec('CREATE INDEX IF NOT EXISTS idx_bot_requests_dedupe ON bot_requests(dedupe_key, status)');
+  // P2 · Bot Group 多 bot 群聊室（成员同 owner、群内名字唯一由应用层校验）。
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS bot_groups (
+      id TEXT PRIMARY KEY,
+      owner_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      name TEXT NOT NULL,
+      avatar TEXT,
+      session_id TEXT,
+      revision INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    )
+  `);
+  db.exec(
+    'CREATE INDEX IF NOT EXISTS idx_bot_groups_owner ON bot_groups(owner_user_id, updated_at DESC)',
+  );
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS bot_group_members (
+      group_id TEXT NOT NULL REFERENCES bot_groups(id) ON DELETE CASCADE,
+      bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+      joined_at TEXT NOT NULL DEFAULT (datetime('now')),
+      PRIMARY KEY (group_id, bot_id)
+    )
+  `);
+  // P4 · 自动 memory upkeep 的历史版本（支持 Undo）。
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS bot_memory_revisions (
+      id TEXT PRIMARY KEY,
+      bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+      owner_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      memory TEXT NOT NULL,
+      reason TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    )
+  `);
+  db.exec(
+    'CREATE INDEX IF NOT EXISTS idx_bot_memory_revisions_bot ON bot_memory_revisions(bot_id, created_at DESC)',
+  );
+  // P4 · 记忆整理 / 只读巡检的自动调度配置（默认关闭，opt-in）。
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS bot_autonomy_settings (
+      bot_id TEXT PRIMARY KEY REFERENCES bots(id) ON DELETE CASCADE,
+      owner_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      memory_upkeep_enabled INTEGER NOT NULL DEFAULT 0,
+      memory_upkeep_interval_ms INTEGER NOT NULL DEFAULT 86400000,
+      look_around_enabled INTEGER NOT NULL DEFAULT 0,
+      look_around_interval_ms INTEGER NOT NULL DEFAULT 14400000,
+      last_memory_upkeep_at TEXT,
+      last_look_around_at TEXT,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    )
+  `);
+
+  // compare_competitions · COMPARE 隔离竞赛记录持久化。
+  // 进程内 Map 只覆盖当前 gateway；状态变化同步 upsert 快照 JSON，重启后仍可列出 /
+  // 选优合并 / 清理（worktree 与分支本就在磁盘上）。运行中的记录在重启后无执行循环，
+  // 读到时收敛为 failed（中断），不重跑。按用户 + 创建时间倒序列出。
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS compare_competitions (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      status TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      record_json TEXT NOT NULL
+    )
+  `);
+  db.exec(
+    'CREATE INDEX IF NOT EXISTS idx_compare_competitions_user_created ON compare_competitions(user_id, created_at DESC)',
+  );
+  db.exec(
+    'CREATE INDEX IF NOT EXISTS idx_compare_competitions_status ON compare_competitions(status)',
+  );
+
   // team_usage_records · 团队执行的真实 token / 费用 / 工具调用持久化。
   // 背景：stream-team-events 只把 usage/tool_call 作为实时 WS 事件推给前端 store，
   // 不落库。导致刷新页面 / 重连 / 事件在打开页面前发完，"度量"tab 全部归零——
@@ -2028,6 +2128,9 @@ export async function migrate(): Promise<void> {
   db.exec(
     'CREATE INDEX IF NOT EXISTS idx_cron_jobs_user_updated ON cron_jobs(user_id, updated_at DESC)',
   );
+  // 由 Bot schedule 触发器创建的 cron 任务指向所属 Bot（cron 执行会话据此归属到 Bot Home）。
+  // 老库没有该列，用 ensureColumn 增量补列，不重建表。
+  ensureColumn('cron_jobs', 'bot_id', 'TEXT');
   // 执行历史：fireJob 在开始与结束各 upsert 一次（running → completed/failed）；
   // 进程重启会把残留的 running 行标记为 failed（中断）。
   db.exec(`
@@ -2154,7 +2257,8 @@ export async function migrate(): Promise<void> {
       display_name TEXT,
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
       updated_at TEXT NOT NULL DEFAULT (datetime('now')),
-      UNIQUE(user_id, root_session_id, parent_session_id, role_layer, persona_key),
+      -- 同一 personaKey 允许多个并发实例（角色固定、数量由任务自动下发决定）：
+      -- 唯一键是 session_id，不再按 (user, root, parent, layer, persona_key) 唯一。
       UNIQUE(session_id)
     )
   `);
@@ -2659,7 +2763,6 @@ function ensureTeamSchemaSafe(): void {
         display_name TEXT,
         created_at TEXT NOT NULL DEFAULT (datetime('now')),
         updated_at TEXT NOT NULL DEFAULT (datetime('now')),
-        UNIQUE(user_id, root_session_id, parent_session_id, role_layer, persona_key),
         UNIQUE(session_id)
       )
     `),
@@ -3532,28 +3635,36 @@ export function backfillToolResultIndex(): void {
   });
 }
 
-function hasTeamRoleSessionInstancesParentScopedUniqueKey(): boolean {
+/**
+ * 当前表是否已允许「同一 personaKey 多个并发实例」：
+ * 唯一键只含 session_id，不再含 persona_key。
+ */
+function hasTeamRoleSessionInstancesSessionScopedUniqueKey(): boolean {
   const indexes = db.prepare('PRAGMA index_list(team_role_session_instances)').all() as Array<{
     name: string;
     unique: number;
   }>;
 
-  return indexes.some((index) => {
+  const hasPersonaScopedUnique = indexes.some((index) => {
     if (index.unique !== 1) {
       return false;
     }
     const columns = db.prepare(`PRAGMA index_info(${index.name})`).all() as Array<{
       name: string;
     }>;
-    return (
-      columns.length === 5 &&
-      columns[0]?.name === 'user_id' &&
-      columns[1]?.name === 'root_session_id' &&
-      columns[2]?.name === 'parent_session_id' &&
-      columns[3]?.name === 'role_layer' &&
-      columns[4]?.name === 'persona_key'
-    );
+    return columns.length === 5 && columns[4]?.name === 'persona_key';
   });
+  const hasSessionUnique = indexes.some((index) => {
+    if (index.unique !== 1) {
+      return false;
+    }
+    const columns = db.prepare(`PRAGMA index_info(${index.name})`).all() as Array<{
+      name: string;
+    }>;
+    return columns.length === 1 && columns[0]?.name === 'session_id';
+  });
+
+  return hasSessionUnique && !hasPersonaScopedUnique;
 }
 
 function migrateTeamRoleSessionInstancesTable(): void {
@@ -3565,7 +3676,7 @@ function migrateTeamRoleSessionInstancesTable(): void {
   }
 
   const hasParentSessionId = rows.some((row) => row.name === 'parent_session_id');
-  if (hasParentSessionId && hasTeamRoleSessionInstancesParentScopedUniqueKey()) {
+  if (hasParentSessionId && hasTeamRoleSessionInstancesSessionScopedUniqueKey()) {
     return;
   }
 
@@ -3584,7 +3695,6 @@ function migrateTeamRoleSessionInstancesTable(): void {
       display_name TEXT,
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
       updated_at TEXT NOT NULL DEFAULT (datetime('now')),
-      UNIQUE(user_id, root_session_id, parent_session_id, role_layer, persona_key),
       UNIQUE(session_id)
     )
   `);

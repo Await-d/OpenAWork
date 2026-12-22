@@ -97,14 +97,14 @@
 
 ### 6.1 接口
 
-| 方法 | 路径                                | 说明                                                                                                                                                            |
-| ---- | ----------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| POST | `/compare/competitions`             | 启动隔离竞赛（**202** `{ ok, competition }`）。body：`{ repoRoot, prompt, system?, candidates:[{providerId,modelId}]， baseRef?, timeoutMs?, permissionMode? }` |
-| GET  | `/compare/competitions?limit=`      | 当前用户最近竞赛列表（保留进程内最多 50 条终态）                                                                                                                |
-| GET  | `/compare/competitions/:id`         | 竞赛详情与候选状态 / diff / 合并结果（非归属 404）                                                                                                              |
-| POST | `/compare/competitions/:id/cancel`  | 取消进行中的竞赛（abort 全部候选信号），`{ cancelled, competition }`                                                                                            |
-| POST | `/compare/competitions/:id/choose`  | 选优并合并：`{ candidateId, cleanupUnselected?, commitMessage? }` → `{ merged, competition, removedCandidateIds, keptCandidateIds, errors }`                    |
-| POST | `/compare/competitions/:id/cleanup` | 清理 worktree：`{ keepCandidateId?, includeChosen? }`；默认保留已选中的候选（未选优则清理全部），其余强制移除 worktree 并删除候选分支                           |
+| 方法 | 路径                                | 说明                                                                                                                                                                                          |
+| ---- | ----------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| POST | `/compare/competitions`             | 启动隔离竞赛（**202** `{ ok, competition }`）。body：`{ repoRoot, prompt, system?, candidates:[{providerId,modelId}], baseRef?, timeoutMs?, permissionMode?, maxCostUsd?, cleanupOnCancel? }` |
+| GET  | `/compare/competitions?limit=`      | 当前用户最近竞赛列表（持久化 + 进程内合并，按创建时间倒序，最多 50 条）                                                                                                                       |
+| GET  | `/compare/competitions/:id`         | 竞赛详情与候选状态 / diff / 合并结果（非归属 404）                                                                                                                                            |
+| POST | `/compare/competitions/:id/cancel`  | 取消进行中的竞赛（abort 全部候选信号），`{ cancelled, competition }`；默认收敛后自动清理候选 worktree（`cleanupOnCancel=false` 可关闭）                                                       |
+| POST | `/compare/competitions/:id/choose`  | 选优并合并：`{ candidateId, cleanupUnselected?, commitMessage? }` → `{ merged, competition, removedCandidateIds, keptCandidateIds, errors }`                                                  |
+| POST | `/compare/competitions/:id/cleanup` | 清理 worktree：`{ keepCandidateId?, includeChosen? }`；默认保留已选中的候选（未选优则清理全部），其余强制移除 worktree 并删除候选分支                                                         |
 
 `/compare/models` 的 `limits` 额外返回 `competitionMaxCandidates`（4）、
 `competitionDefaultTimeoutMs`（10 分钟）、`competitionMaxTimeoutMs`（60 分钟）、
@@ -129,7 +129,15 @@ openawork/competition-<id>-cand-N` + `.worktreeinclude`）→ 创建独立会话
    的 numstat / name-status / patch（文件数上限 200、patch 上限 300k 字符，超限标记截断），
    因此候选自己执行过 `git commit` 的改动也会完整出现在 diff 中；并读取最终 assistant 文本
    作为 `resultText`；
-5. 全部候选结束后，只要至少一个 `completed` 则竞赛 `completed`，否则 `failed`。
+5. 全部候选结束后，只要至少一个 `completed` 则竞赛 `completed`，否则 `failed`；
+6. **实时成本预算熔断**（`maxCostUsd`，可选）：默认 runner 监听会话流 `usage` 事件，按候选
+   模型单价（`inputPricePerMillion` / `outputPricePerMillion`）累计每候选 `costUsd` 与
+   竞赛级 `totalCostUsd`；累计超过 `maxCostUsd` 时立即 abort 全部运行中候选，候选标记
+   `failed`（error「竞赛成本预算已耗尽」），竞赛收敛为 `failed`。模型缺价格时该候选成本
+   记为 `null`（不参与熔断）；`maxCostUsd` 非法（≤0）时启动前 400。
+7. **取消后自动清理**：`cleanupOnCancel` 默认 `true`，竞赛收敛为 `cancelled` 且在
+   `runCompetition` 内（`entry.done` 之前）直接清理全部候选 worktree / 分支并记录
+   `worktreeCleanedAt`；传 `false` 时保留供用户手动 `cleanup`。
 
 候选权限档位默认 `yolo`（无人工在场，避免工具审批停滞）；可显式传 `auto-edit` / `ask`。
 **注意**：隔离仅限文件修改（独立 worktree）；会话仍拥有该用户权限，bash 等工具不受
@@ -155,7 +163,19 @@ worktree 边界限制，文档与 UI 应提示成本与风险。已知边界：�
   其它候选 409 `competition_already_chosen`；
 - `cleanup` 对非保留候选执行 `git worktree remove --force`（失败回退 `rm` + `prune`）并
   `git branch -D <branch>`，记录 `worktreeCleanedAt` / `cleanupError`；已清理的候选不可再合并；
-- 进程内记录重启后丢失，但已创建的 worktree / 分支保留在磁盘，可手工或用 WT 接口清理。
+- **操作为两层互斥**：进程内 `activeCompetitionOperations` + 仓库 git common dir 下
+  `openawork-compare-locks/<sha256(key)>.lock` 的跨进程锁文件（多个 gateway 共享同一仓库
+  时也互斥）。锁 key 为 `competition:<id>` 与 `repo:<repoRoot>`，冲突立即 409
+  `competition_operation_in_progress`（不排队）；锁文件记录 pid/host，同机 pid 已死或
+  跨机 mtime 超 10 分钟视为陈旧可接管，释放只删自己的锁；仓库无法定位 `.git` 时降级为
+  仅进程内互斥；
+- **记录持久化**：`compare_competitions`（`id / user_id / status / created_at / updated_at /
+record_json`，按 `user_id, created_at DESC` 索引）。每次状态变化（start、候选状态
+  迁移、完成、cancel、choose、cleanup）upsert 快照 JSON；进程内 Map 仍作热路径缓存。
+  重启后 `GET` / `choose` / `cleanup` 自动从库中恢复记录（worktree / 分支 / 候选会话本就
+  在磁盘与 `sessions` 表里），可继续选优合并与清理。重启前仍为 `running` 的记录已无执行
+  循环，读到时收敛为 `failed`（候选同样收敛）并写回库，**不自动重跑**。
+  终态记录超过 50 条时同步删库（与内存裁剪同一时机）。
 
 ### 6.4 前端
 
@@ -174,11 +194,17 @@ worktree 路径、候选会话入口、结果文本、文件 diff 与可折叠 p
   模型清单过滤 disabled；并发结果/单候选失败/估算 token；单候选超时不影响其它；
   `cancelCompareRun` 取消；成本超限拒绝且不调模型；缺失模型候选返回 error；
   路由转发与 400/401 契约。
-- `services/agent-gateway/src/__tests__/compare/isolated-competition.test.ts`（9 例）：
+- `services/agent-gateway/src/__tests__/compare/isolated-competition.test.ts`（18 例）：
   独立 worktree/会话/diff 收集与选优合并 + 清理未选中；单候选失败隔离；单候选超时；
   取消与清理；主仓库脏 / 合并冲突拒绝且 `merge --abort` 保持原状；进行中配额上限；
   候选自行 commit 的 diff 与合并；`.worktreeinclude` 共享链接不计入 diff/合入；合并
-  失败后解决阻碍可重试合并。
+  失败后解决阻碍可重试合并；另一进程持有该仓库操作锁时 choose/cleanup 返回 409；
+  重启后持久化记录可列/查/选优/清理（含选优结果落库）；重启后仍 running 的记录收敛
+  为 failed（候选同收敛）且写回库；运行中累计成本超 `maxCostUsd` 实时熔断全部候选；
+  取消后默认自动清理 worktree（`cleanupOnCancel=false` 保留）；非法 `maxCostUsd` 400。
+- `services/agent-gateway/src/__tests__/compare/competition-operation-lock.test.ts`（7 例）：
+  git common dir 解析（主仓库 / linked worktree / 非 git）；同 key 冲突与释放后重用；
+  多 key 中途冲突回滚；陈旧锁接管；不删他人接管的锁；非 git 降级。
 - `packages/web-client/src/infra/compare.test.ts`（5 例）：列表 / 运行 / 取消路径编码 /
   错误归一 / 隔离竞赛启动/查询/取消/选优/清理端点。
 - `apps/web/src/pages/compare/compare-diff.test.ts`（3 例）：行级 diff 与超限回落、候选 key；

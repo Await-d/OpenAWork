@@ -496,11 +496,31 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-it('超限文本不能直接发送或排队，且保留完整草稿', async () => {
-  const onSubmit = vi.fn(async () => true);
+it('超过 maxChars 但未超硬上限的文本仍可发送与排队（网关转文件索引）', async () => {
+  const onSubmit = vi.fn(async (_payload?: { files?: File[]; text?: string }) => true);
   const text = '字'.repeat(32769);
   const view = render(
     <UnifiedComposerStateHarness initialInput={text} sessionId="limit-test" onSubmit={onSubmit} />,
+  );
+  fireEvent.click(view.getByText('send'));
+  await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+  expect(onSubmit.mock.calls[0]?.[0]?.text).toBe(text);
+
+  // 发送成功后草稿被清空，重新填入同一条超限文本走排队路径。
+  fireEvent.change(view.getByLabelText('composer'), { target: { value: text } });
+  fireEvent.click(view.getByText('queue'));
+  await waitFor(() => expect(fakeQueue.enqueueCalls).toHaveLength(1));
+});
+
+it('超过硬上限的文本不能直接发送或排队，且保留完整草稿', async () => {
+  const onSubmit = vi.fn(async () => true);
+  const text = '字'.repeat(200001);
+  const view = render(
+    <UnifiedComposerStateHarness
+      initialInput={text}
+      sessionId="limit-test-hard"
+      onSubmit={onSubmit}
+    />,
   );
   fireEvent.click(view.getByText('send'));
   fireEvent.click(view.getByText('queue'));
@@ -511,7 +531,7 @@ it('超限文本不能直接发送或排队，且保留完整草稿', async () =
 });
 
 describe('useUnifiedComposerState', () => {
-  it('降低上限后保留队首并暂停认领，提高上限后恢复发送', async () => {
+  it('降低 maxChars 不再暂停队列：超限输入由网关落库转文件索引', async () => {
     const onSubmit = vi.fn(async () => true);
     const view = render(
       <UnifiedComposerStateHarness
@@ -525,17 +545,13 @@ describe('useUnifiedComposerState', () => {
     await waitFor(() => expect(view.getByTestId('queue-count').textContent).toBe('1'));
     fakeQueue.messageMaxChars = 1024;
     fireEvent(window, new Event('openawork:message-limits-saved'));
-    await waitFor(() => expect(view.getByTestId('queue-limit-paused').textContent).toBe('true'));
+    await waitFor(() => expect(view.getByTestId('queue-limit-paused').textContent).toBe('false'));
     view.rerender(
       <UnifiedComposerStateHarness initialInput="" sessionId="limit-queue" onSubmit={onSubmit} />,
     );
-    await flushRejection();
-    expect(fakeQueue.claimAttempts).toBe(0);
-    expect(onSubmit).not.toHaveBeenCalled();
-    expect(backendQueue('limit-queue')).toHaveLength(1);
-    fakeQueue.messageMaxChars = 4096;
-    fireEvent(window, new Event('openawork:message-limits-saved'));
     await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    expect(fakeQueue.claimCalls).toHaveLength(1);
+    await waitFor(() => expect(view.getByTestId('queue-count').textContent).toBe('0'));
     expect(view.getByTestId('queue-limit-paused').textContent).toBe('false');
   });
   const SCOPE_A = 'user@example.com:session-1';

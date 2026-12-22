@@ -1699,3 +1699,64 @@ describe('命令替换（$() / 反引号）的权限阶梯', () => {
     expect(state.kind === 'approved' ? state.decision : null).toBe('once');
   });
 });
+
+describe('PTC（run_code）专属权限档', () => {
+  beforeEach(() => {
+    rmSync(TEST_WORKSPACE, { recursive: true, force: true });
+    mkdirSync(TEST_WORKSPACE, { recursive: true });
+    mocks.sqliteAllMock.mockReset();
+    mocks.sqliteAllMock.mockImplementation(() => []);
+    mocks.sqliteGetMock.mockClear();
+    mocks.sqliteRunMock.mockReset();
+    mocks.roleLayer = 'executor';
+    mocks.teamParentSessionId = null;
+    mocks.handoffState = null;
+    mocks.requireBoundWorkspace = false;
+    mocks.metadataJson = JSON.stringify({ workingDirectory: TEST_WORKSPACE });
+  });
+
+  afterEach(() => {
+    vi.clearAllMocks();
+    rmSync(TEST_WORKSPACE, { recursive: true, force: true });
+  });
+
+  function runCodeRequest(code: string, toolCallId = 'call-ptc') {
+    return { toolCallId, toolName: 'run_code', rawInput: { code } };
+  }
+
+  it('待审批请求落库类别 code_exec，并携带 run_code:* 专属放宽候选', async () => {
+    const state = await ensurePermissionForTool(
+      'session-ptc-pending',
+      runCodeRequest('await tools.bash({ command: "ls" });'),
+      undefined,
+    );
+
+    expect(state.kind).toBe('pending');
+    expect(permissionInsertParams()?.[2]).toBe('code_exec');
+    expect(permissionInsertParams()?.[10]).toBe(JSON.stringify(['run_code:*']));
+  });
+
+  it('run_code:* 会话批准覆盖后续不同脚本，不再逐段重复申请', async () => {
+    mocks.sqliteAllMock.mockImplementation((query: unknown) =>
+      typeof query === 'string' && query.includes('FROM permission_requests')
+        ? [
+            {
+              id: 'perm-ptc-session',
+              decision: 'session',
+              scope: 'run_code:previous-script-hash',
+              always_json: JSON.stringify(['run_code:*']),
+            },
+          ]
+        : [],
+    );
+
+    const state = await ensurePermissionForTool(
+      'session-ptc-session',
+      runCodeRequest('await tools.read({ path: "a.ts" });', 'call-ptc-next'),
+      undefined,
+    );
+
+    expect(state.kind).toBe('approved');
+    expect(state.kind === 'approved' ? state.decision : null).toBe('session');
+  });
+});

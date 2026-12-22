@@ -63,6 +63,9 @@ function flatten(groups: ChatRenderGroup[]): string[] {
     if (group.kind === 'dispatch-card') {
       return [`dispatch:${group.dispatchId}`];
     }
+    if (group.kind === 'handoff-event') {
+      return [`handoff:${group.event.id}`];
+    }
     return group.entries.map((groupEntry) => `msg:${groupEntry.message.id}`);
   });
 }

@@ -188,8 +188,10 @@ interface ChatComposerProps {
   onSteerQueuedMessage?: (id: string) => void;
   /** 「立刻发送」此刻不可用的原因（会话等待审批 / 回答时给出）。 */
   steerDisabledHint?: string;
-  /** 当前网关配置的单条消息字符上限。 */
+  /** 当前网关配置的单条消息字符上限（超过后自动转文件索引）。 */
   messageMaxChars?: number;
+  /** 单条消息可发送的硬上限（超过后仍会被拒绝，不会转文件索引）。 */
+  messageHardMaxChars?: number;
   /** 传入 overrideText 时以该文本发送，用于合并折叠的粘贴内容。 */
   onSend: (overrideText?: string) => void | Promise<void>;
   onStop: () => void | Promise<void>;
@@ -314,6 +316,7 @@ export function ChatComposer({
   onSteerQueuedMessage,
   steerDisabledHint,
   messageMaxChars,
+  messageHardMaxChars,
   onSend,
   onStop,
   onRequestFiles,
@@ -386,6 +389,8 @@ export function ChatComposer({
     pasteCollapsed ? combinePastedText(pasteCollapsed.text, input) : input
   ).length;
   const messageOverLimit = messageMaxChars !== undefined && messageCharacterCount > messageMaxChars;
+  const messageOverHardLimit =
+    messageHardMaxChars !== undefined && messageCharacterCount > messageHardMaxChars;
 
   const slashIncludesWorkspaceCatalog = slashCommandItems.some((item) => item.source !== 'command');
   const canSubmit = imageGenerationMode
@@ -444,7 +449,7 @@ export function ChatComposer({
   );
 
   const wrappedOnSend = useCallback(() => {
-    if (messageOverLimit) return;
+    if (messageOverHardLimit) return;
     if (pasteCollapsed) {
       const combined = combinePastedText(pasteCollapsed.text, input);
       clearPaste();
@@ -455,10 +460,10 @@ export function ChatComposer({
       return;
     }
     void onSend();
-  }, [clearPaste, input, onSend, onReplaceInput, pasteCollapsed, messageOverLimit]);
+  }, [clearPaste, input, onSend, onReplaceInput, pasteCollapsed, messageOverHardLimit]);
 
   const wrappedOnQueueMessage = useCallback(() => {
-    if (messageOverLimit) return;
+    if (messageOverHardLimit) return;
     if (pasteCollapsed) {
       const combined = combinePastedText(pasteCollapsed.text, input);
       clearPaste();
@@ -467,7 +472,7 @@ export function ChatComposer({
       return;
     }
     void onQueueMessage?.();
-  }, [clearPaste, input, onQueueMessage, onReplaceInput, pasteCollapsed, messageOverLimit]);
+  }, [clearPaste, input, onQueueMessage, onReplaceInput, pasteCollapsed, messageOverHardLimit]);
 
   const wrappedOnKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -934,7 +939,7 @@ export function ChatComposer({
                 permissionModeControl={permissionModeControl}
                 streaming={streaming}
                 imageGenerationBusy={imageGenerationBusy}
-                canSubmit={canSubmit && !messageOverLimit}
+                canSubmit={canSubmit && !messageOverHardLimit}
                 webSearchEnabled={webSearchEnabled}
                 showVoice={showVoice}
                 imageGenerationMode={imageGenerationMode}
@@ -956,18 +961,28 @@ export function ChatComposer({
                       <span
                         className={`composer-character-count${messageOverLimit ? ' composer-character-count--over-limit' : ''}`}
                         title={
-                          messageOverLimit
-                            ? '消息超过字符上限，请缩短文本后再发送或排队。内容已保留。'
-                            : '消息字符数 / 字符上限'
+                          messageOverHardLimit
+                            ? '消息超过最大可发送字符数，请缩短文本后再发送或排队。内容已保留。'
+                            : messageOverLimit
+                              ? '消息超过字符上限，发送时将自动转为文件索引（原文保存到工作区文件，模型按需读取）。'
+                              : '消息字符数 / 字符上限'
                         }
                       >
                         {messageCharacterCount.toLocaleString()} /{' '}
                         {messageMaxChars.toLocaleString()} 字符
-                        {messageOverLimit ? '（超限）' : ''}
+                        {messageOverHardLimit
+                          ? '（超过可发送上限）'
+                          : messageOverLimit
+                            ? '（将转文件索引）'
+                            : ''}
                       </span>
-                      {messageOverLimit ? (
+                      {messageOverHardLimit ? (
                         <span role="alert" className="sr-only">
-                          消息超过字符上限，请缩短文本后再发送或排队。内容已保留。
+                          消息超过最大可发送字符数，请缩短文本后再发送或排队。内容已保留。
+                        </span>
+                      ) : messageOverLimit ? (
+                        <span role="alert" className="sr-only">
+                          消息超过字符上限，发送时将自动转为文件索引（原文保存到工作区文件，模型按需读取）。
                         </span>
                       ) : null}
                     </>

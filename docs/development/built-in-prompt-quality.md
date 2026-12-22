@@ -12,7 +12,7 @@
 - `system-agent.*`：17 个 system builtin Agent。
 - `resource-agent.*`：14 个实际集成的 resource Agent；reference-only Agent 不进入运行时清单。
 - `channel-soul.*`：6 个内置 channel SOUL。
-- `team-workflow-role.*`：reception / pm1 / pm2 / executor / reviewer 五层共享角色合同。`workflow-resolver.ts` 的模板执行 adapter 只在 `OPENAWORK_TEAM_WORKFLOW_DRIVEN=1` 时使用；`role-adapter.ts` 的能力摘要 adapter 也引用同一份角色合同，但仍有不同运行用途。
+- `team-workflow-role.*`：reception / pm1 / pm2 / executor / reviewer 五层共享角色合同，由 `role-adapter.ts` 的角色适配矩阵消费。
 - `internal.*`：18 个内部专用提示词，覆盖 reception router / interaction-agent / 编排深度 / orchestrator 路由、Constitution Check 与 plan 修订、Spec/Quality Review、planning investigation 与收尾、PM1 spec/plan/tasks、handoff executor/reviewer 协议、dispatch 规划/执行、session title。interaction-agent 与 planning investigation 按稳定占位符登记；运行时参数由调用方填入。
 
 截至 2026-11-30，目录有 14 个主对话/系统策略记录和 60 个角色/专用记录，共 74 条。当前离线评测集有 34 条行为场景和 1 条负向控制；它是代表性契约集，并非每个目录条目各有一个模型效果用例。

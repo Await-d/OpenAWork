@@ -550,8 +550,8 @@ export const TEAM_RUNTIME_LAYER_ORDER = [
 
 export const TEAM_RUNTIME_LAYER_LABELS: Record<TeamRuntimeLayer, string> = {
   reception: '接待层',
-  pm1: 'PM1 规划层',
-  pm2: 'PM2 管控层',
+  pm1: '规划层',
+  pm2: '管控层',
   executor: '执行层',
   reviewer: '评审层',
 };
@@ -1216,8 +1216,8 @@ export interface PermissionRequestBase {
   /**
    * 待执行内容的原文预览（目前只有 `run_code` / PTC 会填）。
    *
-   * `scope` 是**权限匹配键**（`run_code:<代码前缀>`），既不适合当展示文本、也只有
-   * 120 字符；而批准一段会写文件 / 跑命令的脚本时，审批人必须能读到代码本身。
+   * `scope` 是**权限匹配键**（`run_code:<整段代码指纹>`），既不适合当展示文本、也
+   * 不包含源码；而批准一段会写文件 / 跑命令的脚本时，审批人必须能读到代码本身。
    * 因此单独给一个字段：弹窗把它渲染成代码块，`scope` 保持原样不动匹配语义。
    */
   codePreview?: string;

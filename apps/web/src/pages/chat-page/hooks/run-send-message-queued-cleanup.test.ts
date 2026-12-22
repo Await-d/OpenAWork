@@ -26,7 +26,9 @@ vi.mock('@openAwork/web-client', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@openAwork/web-client')>();
   return {
     ...actual,
-    createMessageLimitsClient: () => ({ read: async () => ({ maxChars: 32768 }) }),
+    createMessageLimitsClient: () => ({
+      read: async () => ({ maxChars: 32768, hardMaxChars: 200000 }),
+    }),
     createComposerQueueClient: () => ({
       clear: async () => 0,
       claim: async () => ({ claimed: true }),

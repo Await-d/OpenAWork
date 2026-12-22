@@ -1,11 +1,52 @@
 .bots-page {
+  /* 页面自身作为容器查询的测量对象：全局侧栏在不同布局模式（fusion / classic）
+   * 下占用的宽度差异很大（例如 768px 视口下 fusion 侧栏会占掉 353px，内容区只剩
+   * 415px），按视口断点写死的列数会在这里直接压崩。容器查询让布局跟随真实可用宽度。 */
+  container-type: inline-size;
+  container-name: bots-page;
   display: flex;
   flex-direction: column;
   gap: 16px;
+  flex: 0 1 auto;
+  width: 100%;
+  max-width: 1680px;
+  margin-inline: auto;
+  /* 路由出口（CachedRouteOutlet）是固定高度的 overflow: hidden 容器，页面必须自己
+   * 承担纵向滚动，否则超出视口的内容会被裁掉且无法滚到。 */
+  height: 100%;
+  overflow-y: auto;
+  overflow-x: hidden;
   padding: 20px 24px 40px;
-  min-height: 100%;
   box-sizing: border-box;
   color: var(--fg-strong);
+}
+
+/* 本页页头位于内容区内（不是全局固定顶栏），覆盖 `.page-header` 的 44px 定高、
+ * 背景与底边：副标题和主操作需要随内容撑开 / 换行，定高会让它们溢出到下方。 */
+.bots-page > * {
+  flex-shrink: 0;
+}
+
+.bots-page .page-header {
+  height: auto;
+  min-height: 44px;
+  padding: 0;
+  border-bottom: none;
+  background: transparent;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+}
+
+.bots-page .page-header > div {
+  flex: 1 1 260px;
+  min-width: 0;
+}
+
+.bots-page .page-header > .bots-btn {
+  flex-shrink: 0;
+  margin-left: auto;
 }
 
 .bots-subtitle {
@@ -14,6 +55,7 @@
   font-size: 12px;
   line-height: 1.7;
   color: var(--fg-muted);
+  overflow-wrap: anywhere;
 }
 
 .bots-error {
@@ -23,6 +65,7 @@
   background: color-mix(in oklch, var(--danger) 8%, transparent);
   color: var(--danger);
   font-size: 12px;
+  overflow-wrap: anywhere;
 }
 
 .bots-btn {
@@ -34,6 +77,7 @@
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
+  white-space: nowrap;
 }
 
 .bots-btn:disabled {
@@ -48,6 +92,7 @@
 }
 
 .bots-link-btn {
+  flex-shrink: 0;
   border: none;
   background: transparent;
   color: var(--aux);
@@ -73,7 +118,7 @@
 
 .bots-create__grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr));
   gap: 10px;
 }
 
@@ -81,6 +126,7 @@
   display: flex;
   flex-direction: column;
   gap: 4px;
+  min-width: 0;
   font-size: 11px;
   color: var(--fg-muted);
 }
@@ -88,6 +134,7 @@
 .bots-create input,
 .bots-inline-form input,
 .bots-inline-form select,
+.bots-inline-form textarea,
 .bots-textarea {
   width: 100%;
   box-sizing: border-box;
@@ -116,6 +163,7 @@
   display: flex;
   flex-direction: column;
   gap: 6px;
+  min-width: 0;
 }
 
 .bots-sidebar-item {
@@ -159,20 +207,42 @@
 .bots-detail-head h2 {
   margin: 0;
   font-size: 16px;
+  overflow-wrap: anywhere;
+}
+
+.bots-detail-head__row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.bots-detail-head__row > div {
+  flex: 1 1 240px;
+  min-width: 0;
+}
+
+.bots-detail-head__row > .bots-btn {
+  flex-shrink: 0;
+  margin-left: auto;
 }
 
 .bots-detail-head p {
   margin: 6px 0 8px;
   font-size: 12px;
   color: var(--fg-default);
+  overflow-wrap: anywhere;
 }
 
 .bots-detail-meta {
   display: flex;
   flex-wrap: wrap;
   gap: 8px 14px;
+  min-width: 0;
   font-size: 11px;
   color: var(--fg-muted);
+  overflow-wrap: anywhere;
 }
 
 .bots-home {
@@ -205,11 +275,13 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   font-size: 12px;
   font-weight: 700;
 }
 
 .bots-home-column__count {
+  flex-shrink: 0;
   font-size: 10px;
   padding: 1px 6px;
   border-radius: 999px;
@@ -231,14 +303,21 @@
   border-radius: 8px;
   padding: 8px;
   background: var(--bg-surface);
+  min-width: 0;
 }
 
 .bots-home-card__meta {
   display: flex;
   justify-content: space-between;
   gap: 6px;
+  min-width: 0;
   font-size: 10px;
   color: var(--fg-muted);
+}
+
+.bots-home-card__meta > * {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .bots-home-card__title {
@@ -261,7 +340,7 @@
 
 .bots-config-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr));
   gap: 12px;
   align-items: start;
 }
@@ -293,6 +372,7 @@
   align-items: flex-start;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
   padding: 6px 8px;
   border: 1px solid var(--border-subtle);
   border-radius: 7px;
@@ -300,10 +380,16 @@
   word-break: break-word;
 }
 
+.bots-list-row > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .bots-inline-form {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  min-width: 0;
 }
 
 .bots-checkbox {
@@ -320,20 +406,304 @@
   color: var(--fg-muted);
 }
 
-@media (max-width: 1100px) {
+.bots-card h4 {
+  margin: 2px 0 0;
+  font-size: 12px;
+  color: var(--fg-muted);
+}
+
+.bots-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.bots-compact-select {
+  border: 1px solid var(--border-default);
+  border-radius: 7px;
+  padding: 5px 8px;
+  background: var(--bg-surface);
+  color: var(--fg-strong);
+  font-size: 11px;
+  font-family: inherit;
+}
+
+.bots-btn-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.bots-notice {
+  margin: 0;
+  font-size: 11px;
+  color: var(--aux);
+  overflow-wrap: anywhere;
+}
+
+.bots-revision-list {
+  max-height: 260px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.bots-revision-row {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+}
+
+.bots-revision-row__meta {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px 10px;
+  font-size: 11px;
+  color: var(--fg-muted);
+}
+
+.bots-revision-row__meta strong {
+  color: var(--fg-strong);
+}
+
+.bots-revision-row__memory {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--fg-default);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.bots-revision-row > .bots-link-btn {
+  align-self: flex-end;
+}
+
+.bots-request-row {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 5px;
+}
+
+.bots-request-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  font-size: 10px;
+  color: var(--fg-muted);
+}
+
+.bots-request-body {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.bots-request-answer {
+  margin: 0;
+  padding: 5px 7px;
+  border-radius: 6px;
+  background: color-mix(in oklch, var(--accent) 8%, var(--bg-surface));
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.bots-request-row > .bots-link-btn {
+  align-self: flex-end;
+}
+
+.bots-groups-layout {
+  display: grid;
+  grid-template-columns: minmax(220px, 1fr) minmax(0, 1.4fr);
+  gap: 12px;
+  align-items: start;
+}
+
+.bots-groups-side,
+.bots-groups-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.bots-group-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.bots-group-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  text-align: left;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  padding: 8px 10px;
+  background: var(--bg-surface);
+  color: var(--fg-strong);
+  cursor: pointer;
+}
+
+.bots-group-item[data-active='true'] {
+  border-color: var(--accent);
+  background: color-mix(in oklch, var(--accent) 10%, var(--bg-surface));
+}
+
+.bots-group-item__name {
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.bots-group-item__meta {
+  font-size: 10px;
+  color: var(--fg-muted);
+}
+
+.bots-checkbox-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(140px, 100%), 1fr));
+  gap: 6px;
+  min-width: 0;
+}
+
+.bots-group-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.bots-group-head h4 {
+  margin: 0 0 2px;
+  font-size: 13px;
+  color: var(--fg-strong);
+}
+
+.bots-group-replies {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+/* ── 容器响应式（按页面真实可用宽度） ─────────────────────────── */
+
+/* 容器 ≤ 900：侧栏折成横向可滚动条，主区占满整行。
+ * 对应 768 视口（fusion 侧栏占 353px 后内容区仅 367px）等被侧栏挤压的场景。 */
+@container bots-page (max-width: 900px) {
+  .bots-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .bots-groups-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .bots-sidebar {
+    flex-direction: row;
+    gap: 8px;
+    overflow-x: auto;
+    padding-bottom: 4px;
+    scrollbar-width: thin;
+  }
+
+  .bots-sidebar-item {
+    flex: 0 0 auto;
+    min-width: 156px;
+    max-width: 230px;
+  }
+
+  .bots-sidebar-item__meta {
+    max-width: 190px;
+  }
+}
+
+/* 容器 ≤ 1280：Home 四列改两列（1440 视口下内容区约 1039px，四列每列不足 180px）。 */
+@container bots-page (max-width: 1280px) {
   .bots-home {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 
-/* 单列折叠沿用权威手机上界 767（`BREAKPOINTS.mobileMax`）。
- * 不写 760 / 768：前者已按 `breakpoints.ts` 文件头收敛，后者会与 `tabletMin` 重叠 1px。 */
+/* 手机宽度：Home 单列，页头主操作独占一行便于触控。 */
+@container bots-page (max-width: 520px) {
+  .bots-home {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .bots-page .page-header > .bots-btn {
+    width: 100%;
+    margin-left: 0;
+  }
+}
+
+/* 桌面宽度：行内表单控件横排，避免宽屏下每行一个输入框拉长页面。 */
+@container bots-page (min-width: 640px) {
+  .bots-inline-form {
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+  }
+
+  .bots-inline-form > input,
+  .bots-inline-form > select,
+  .bots-inline-form > textarea {
+    flex: 1 1 170px;
+    width: auto;
+    min-width: 0;
+  }
+
+  .bots-inline-form > .bots-checkbox {
+    flex: 0 0 auto;
+  }
+
+  .bots-inline-form > .bots-checkbox-grid,
+  .bots-inline-form > .bots-empty {
+    flex: 1 1 100%;
+  }
+
+  .bots-inline-form > .bots-btn {
+    flex: 0 0 auto;
+  }
+}
+
+/* 触控设备：放大按钮命中区（按 pointer 能力而不是宽度，平板同样受益）。 */
+@media (hover: none), (pointer: coarse) {
+  .bots-btn {
+    min-height: 40px;
+  }
+
+  .bots-link-btn {
+    min-height: 36px;
+    padding: 6px 8px;
+  }
+
+  .bots-sidebar-item {
+    padding: 11px 12px;
+  }
+}
+
+/* 手机视口收紧页面留白（根容器自身不是自己的容器后代，只能用视口断点）。 */
 @media (max-width: 767px) {
   .bots-page {
     padding: 14px 12px 32px;
   }
-  .bots-layout,
-  .bots-home {
-    grid-template-columns: 1fr;
-  }
+}
+
+/* webhook 回调路径展示（触发器列表行内第二行，长 ID 允许换行）。 */
+.bots-trigger-endpoint {
+  display: block;
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--fg-muted);
+  overflow-wrap: anywhere;
 }

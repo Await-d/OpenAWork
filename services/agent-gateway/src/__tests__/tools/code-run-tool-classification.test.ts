@@ -89,6 +89,11 @@ const SIDE_EFFECT_TOOL_NAMES: ReadonlySet<string> = new Set([
   'session_rename',
   'session_move',
   'session_checkpoint',
+  // Bot 间对话（写 bot_requests / 可能唤醒其他 Bot）与记忆写回
+  'bot_ask',
+  'bot_reply',
+  'bot_inbox',
+  'bot_memory_replace',
   'question',
   // 计划模式（改会话 metadata）
   'EnterPlanMode',

@@ -61,7 +61,7 @@ import { describe, expect, it } from 'vitest';
  * 的三行超级栏」，而事实上 `TeamTabBar` 仍是 V2 唯一入口（`views/TeamPageV2.tsx` 引用它），
  * 想取代的那个东西活得好好的、它自己从未被挂载。这类「重构写了新件、旧件没下线、新件没人接线」
  * 的中间态最容易被误读成待接线代码，删掉后该目录 5 个非测试模块零孤儿，是扩根的最低成本时机。
- * 同目录 `WorkspaceSwitcher.tsx` 属 TB-015 死子树（唯一引用者是自己的单测），本轮只登记不删。
+ * 同目录工作区切换器曾仅被自己的单测引用，已按 TB-015 连根清理。
  *
  * **扫描根再扩到 `runtime/tabs/{tasks,overview}`（2026-12-03）**：`runtime/tabs/**`
  * 此前完全在守护范围外，这正是 `runtime/tabs/tasks/ArtifactMarkers.tsx`（180 行）与
@@ -104,8 +104,7 @@ import { describe, expect, it } from 'vitest';
  * **仍未纳入的三个落点（2026-12-10 状态；其中两条已于 2026-12-13 落地，见下一段）**：
  * - `runtime/shell/sidebar/`：`TeamSidebarWithFileTree.tsx` 零生产引用（台账 TB-015 死子树，卡
  *   `demo/sidebar-file-preview-demo.html` 的人工决策），加进来就得往 `KNOWN_ORPHANS` 里塞一条；
- * - `views/` 顶层：`TeamPageV2.tsx` / `TeamTemplatesPage.tsx` 由路由挂载（团队外引用 → 本口径误判孤儿），
- *   且 `TeamFusionSidePanel.tsx` 仅测试引用（TB-015）；
+ * - `views/` 顶层：`TeamPageV2.tsx` / `TeamTemplatesPage.tsx` 由路由挂载（团队外引用 → 本口径误判孤儿）；
  * - `runtime/shell/` 顶层：`collectSourceFiles` 是递归的，加它会顺带把 `sidebar/` 拉进来。
  *   要覆盖这一层，得先给守卫加「非递归」模式（另立条目，不要在这里硬塞）。
  *
@@ -119,10 +118,10 @@ import { describe, expect, it } from 'vitest';
  *   在 team 内**确实零引用**（唯一挂载点是 `apps/web/src/routes/preloadable-route-modules.ts:125`
  *   / `:130` 的动态 import），于是新增 `EXTERNAL_REFERENCED_MODULES` 登记表表达「团队外引用」——
  *   这是「团队外引用口径」的落地方式：**登记而不是记成孤儿，且登记项必须确实零 team 内引用**
- *   （双向判定）。`TeamFusionSidePanel.tsx` 仅测试引用，按 TB-015 登记进 `TEST_ONLY_MODULES`。
+ *   （双向判定）。
  * - 仍未纳入：只剩 `runtime/shell/sidebar/`（4 个模块，卡 TB-015 的 `demo/**` 人工决策）。
  *   加它之前必须先解决那些孤儿归属，否则 `KNOWN_ORPHANS` 会被迫塞进 4 条。
- * 另：`conversation/extras` 的 2 条仅测试引用模块已登记进 `TEST_ONLY_MODULES`（同属 TB-015 死子树）。
+ * 另：`conversation/extras` 现仅保留 `TeamMessageRoleHeader` 的测试专用登记；该文件有既存工作区改动，暂不删除。
  *
  * **文件名（2026-12-11，台账 TB-018）**：本文件原名把「只守 `runtime/shared/`」那个旧范围编进了
  * 文件名（含 `shared` 与 `dead-modules` 两段），扩到 12 个根后文件名与职责差了一个数量级、按职责
@@ -242,30 +241,7 @@ const EXTERNAL_REFERENCED_MODULES: Record<string, string> = {
  * 登记只是让隐性事实变显性，不代表这些模块该留着。将来若真的出现只在测试里用的模块，
  * 请先确认为什么不接线；确属「保留待接线」的，在这份清单里登记并写明去向与决定人。
  */
-const TEST_ONLY_MODULES: string[] = [
-  // 2026-12-03 扩根 `runtime/tabs/overview/` 时查出：两者都是纯函数（334 / 182 行），
-  // 但**活的视图并不 import 它们** —— 唯一引用者是各自的 `*.test.ts`。属台账 TB-015 的死子树，
-  // 连根拔需要连同视图侧的接线判断与对应测试一起处理，不在「零引用模块清理」这一档里。
-  'runtime/tabs/overview/graph/knowledge-graph-capacity.ts',
-  'runtime/tabs/overview/graph/knowledge-graph-relax.ts',
-  // 2026-12-05 扩根 `runtime/shell/header/` 时查出：`WorkspaceSwitcher.tsx`（21183 字节）在
-  // `pages/team/**` 内的唯一引用者是自己的 `WorkspaceSwitcher.test.tsx`，生产入口为零 ——
-  // 属台账 TB-015 登记的死子树（`TeamWorkspaceSidebarShell` 那棵的一环）。本轮只让事实显性化，
-  // 不删：连根拔要跟 TB-015 的整棵子树一起做，且卡在 `demo/sidebar-file-preview-demo.html`
-  // 的人工决策上（见台账「四」）。
-  'runtime/shell/header/WorkspaceSwitcher.tsx',
-  // 2026-12-10 扩根 `conversation/`（递归含 `extras/`）时查出：两件在 `pages/team/**` 内的
-  // 引用者只有各自的 `*.test.tsx`，生产入口为零 —— 属台账 TB-015 登记的 `conversation/extras`
-  // 死子树。同子树的 `TeamAssistantProcessOutline.tsx` **不**在此列：它的引用者是
-  // `TeamAssistantReplyCard.tsx`，属「被死模块引用」的二级形态（判据 1 的已知盲区），
-  // 连根拔时必须三件一起删，单删 ReplyCard 会把它变成新孤儿。
-  'conversation/extras/TeamAssistantReplyCard.tsx',
-  'conversation/extras/TeamMessageRoleHeader.tsx',
-  // 2026-12-13 扩根 `views/`（非递归）时查出：`TeamFusionSidePanel.tsx` 在 `pages/team/**` 内的
-  // 唯一引用者是自己的 `TeamFusionSidePanel.test.tsx`，生产入口为零 —— 同属台账 TB-015 的死子树。
-  // 本轮只让事实显性化，不删：连根拔要与 `views/` 那棵子树的接线判断一起做。
-  'views/TeamFusionSidePanel.tsx',
-];
+const TEST_ONLY_MODULES: string[] = ['conversation/extras/TeamMessageRoleHeader.tsx'];
 
 /** NodeNext 口径下 import 说明符带 `.js`，候选扩展名要同时覆盖 `.ts` / `.tsx`。 */
 const MODULE_EXTENSIONS = ['.ts', '.tsx'];

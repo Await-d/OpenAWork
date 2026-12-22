@@ -10,6 +10,15 @@ compatibility: 需要 Node.js 20+；网关侧配置 `OPENAWORK_CLI_API_KEY`（�
 任务模型。所有命令都调本目录的薄客户端 `scripts/openawork.mjs`（经网关 `/skill/*` 接口，
 复用 POOL 的统一任务池 DTO 与会话存储）。
 
+## 安装到外部 agent
+
+整个 `skills/openawork/` 目录（含 `SKILL.md` 与 `scripts/openawork.mjs`）需复制到外部 agent 的
+skills 目录，例如 Claude Code 的 `~/.claude/skills/openawork`、Codex 的
+`~/.codex/skills/openawork`，或项目级 skills 目录。复制后脚本位于
+`<skills 根>/openawork/scripts/openawork.mjs`；下文示例的
+`node skills/openawork/scripts/openawork.mjs` 假定在仓库根执行，安装到别处时请把该前缀
+替换为实际路径（如 `node ~/.claude/skills/openawork/scripts/openawork.mjs`）。
+
 ## 准备
 
 1. 确认网关已配置 `OPENAWORK_CLI_API_KEY`，且当前 shell 环境可读取同名变量（**不要**把 token

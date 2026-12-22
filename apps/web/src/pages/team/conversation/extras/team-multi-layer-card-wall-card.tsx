@@ -53,6 +53,7 @@ import {
 import type { CardPendingPermission } from './team-multi-layer-card-wall-types.js';
 import type { LayerMessages } from './team-layer-messages.js';
 import { getTeamMessagePreviewText, TeamMessageBody } from './team-message-content.js';
+import { humanizeTeamFailureReason } from './team-current-state.js';
 import { TeamRoleTypingIndicator } from './TeamRoleTypingIndicator.js';
 import { useStickToBottom } from './use-stick-to-bottom.js';
 
@@ -142,7 +143,8 @@ export function LayerRoleCard({
   const tone = STATUS_TONES[status];
   const key = instanceKey(instance);
   const endedLabel = terminalStatus ? formatEndedAt(instance.endedAt) : null;
-  const failureReason = terminalStatus === 'failed' ? instance.failureReason?.trim() || null : null;
+  const failureReason =
+    terminalStatus === 'failed' ? humanizeTeamFailureReason(instance.failureReason) : null;
 
   // 折叠态不渲染历史消息（只留最新一条）；展开态渲染最近 EXPANDED_MESSAGE_LIMIT 条。
   const visibleMessages = useMemo(
@@ -248,7 +250,6 @@ export function LayerRoleCard({
           <span style={CARD_TITLE_TEXT_STYLE}>
             <span style={CARD_NAME_STYLE}>{instance.displayName ?? identity.label}</span>
             <span style={CARD_SUB_STYLE}>
-              {identity.code ? `${identity.code} · ` : ''}
               {identity.label} · {instance.messages.length} 条
             </span>
           </span>

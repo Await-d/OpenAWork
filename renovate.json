@@ -1,0 +1,33 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended"],
+  "enabledManagers": ["bun"],
+  "timezone": "UTC",
+  "schedule": ["before 5am on Monday"],
+  "dependencyDashboard": true,
+  "automerge": false,
+  "labels": ["dependencies"],
+  "packageRules": [
+    {
+      "matchManagers": ["bun"],
+      "matchUpdateTypes": ["patch"],
+      "groupName": "Bun patch updates",
+      "groupSlug": "bun-patch"
+    },
+    {
+      "matchManagers": ["bun"],
+      "matchUpdateTypes": ["minor"],
+      "groupName": "Bun minor updates",
+      "groupSlug": "bun-minor"
+    },
+    {
+      "matchManagers": ["bun"],
+      "matchUpdateTypes": ["major"],
+      "addLabels": ["major"]
+    }
+  ],
+  "lockFileMaintenance": {
+    "enabled": true,
+    "schedule": ["before 5am on the first day of the month"]
+  }
+}

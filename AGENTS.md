@@ -294,7 +294,7 @@ OpenAWork/
 
 1. **held 只活在内存里**：不写 `message_v2`、不写 marker、不写锚点 metadata、不占 `compaction-session-busy` 租约（那是 `executeSessionCompaction` 的正式提交路径才做的事）。提前落库等于「用一份还没到期的摘要改写历史」。
 2. **签名四字段**：`history` / `tail` / `model` / `config` 对应已覆盖的前缀、实际切点、模型路由和策略（含用户、会话及上次压缩锚点）。动态保留预算改变时重算边界，不因预算数字本身变化废弃有效前缀。
-3. **消费前必须严格比对**：`session-compaction.ts` 先确认缓存覆盖长度不超过本次待压区间，再对当前历史相同长度的前缀重算并严格比对完整 `prefixSignature`。匹配时只复用已覆盖部分，新增区间必须增量合并；前缀变化或越界就重新生成。**不要**只比对象引用或部分字段。
+3. **消费前必须严格比对**：`session-compaction.ts` 先确认缓存覆盖长度不超过本次待压区间，再对当前历史相同长度的前缀重算并严格比对完整 `prefixSignature`。匹配且追加尾部不超过可用窗口 40% 时，直接把边界收窄到已覆盖前缀、追加区间原样保留为尾部，不再发增量摘要请求（对齐 opencode 的 held 复用）；前缀变化、覆盖长度越界或尾部超过 40% 就重新生成完整摘要。**不要**只比对象引用或部分字段。
 4. **提交后立即 `invalidate`**（`session-compaction.ts` 的提交路径）：同一份 held 摘要被第二个并发压缩消费一次，就会把上一回合的边界套到当前历史上。
 5. **pending 交互时不预生成也不接管**（`automatic-compaction-orchestrator.ts` 的 `hasPendingSessionInteraction` 判断）：等审批 / 等回答期间历史会被续跑改写，此刻准备的边界下一秒就失效。
 6. **停止与删除必须显式 `invalidate`**：这两个动作都**不改**那四个签名字段——会话停了历史没变、会话删了缓存还在。漏调不会报错、不会让任何既有用例失败，只会在下一次压缩时静默接管一份来自上一个回合边界的摘要。因此 `routes/stream-routes-plugin.ts`（停止）与 `session/session-tree-delete.ts`（整树删除）各有一处调用，并由 `__tests__/compaction/held-cache-invalidation-wiring.test.ts` 的源码扫描守卫钉住。
@@ -390,10 +390,17 @@ bun scripts/db/shrink-session-logs.ts --apply --db <openAwork.db 路径>
 
 ### 用户长输入自动转文件索引（`user-input-file-offload.ts` + `user-input-file-reference.ts`）
 
-用户单条输入的正文字符数达到阈值（默认 8000，`OPENAWORK_USER_INPUT_FILE_THRESHOLD_CHARS` 可调，`0` 关闭）时，
+用户单条输入的正文字符数达到阈值（默认 8000，`OPENAWORK_USER_INPUT_FILE_THRESHOLD_CHARS` 可调，`0` 关闭「未超限长文本」优化）时，
 `persistStreamUserMessage` 会把原文写成工作区文件 `<workspace>/.openAwork/user-input/user-input-<sha16>.md`，
 并在 text part 上挂 `metadata.userInputFile`；**模型视图**（`toModelMessages` 的 `buildUserInput`）把这段原文
 换成一份短索引（路径 / 字符数 / 行数 / 章节 / 开头摘录 + 读取指引），由模型按需用 `read` 工具读原文。
+
+**超限兜底**：外部入口（`createExternalStreamRequestSchema`）不再按消息上限 `maxChars`（默认 32768，
+`/settings/message-limits` 可调）拒绝输入——超过 `maxChars` 但未超过硬上限（200000）的正文在落库时**一律**
+落盘转索引（即使 `threshold=0` 关闭了未超限长文本优化）；超过硬上限仍由 schema 拒绝。前端在 `maxChars` 与
+硬上限之间允许发送/排队并提示「将转文件索引」，仅超硬上限时禁用；队列条目只在超过硬上限时暂停；
+发送前准备阶段（`run-send-message.ts`，含附件摘要）同样只按硬上限拦截。
+
 四条不可动：① **客户端仍看到原文** —— `part.text` 一个字不改（UI 照常渲染），索引只在模型渲染期替换；
 ② **索引逐字节稳定** —— 只由持久化的 `metadata.userInputFile` 推导（不读文件、不取当前时间），否则同一段历史
 相邻两轮渲染不同字节会让 prompt-cache 前缀从这条消息起整段失效；③ **失败一律回落原文** —— 未绑定工作区 /
