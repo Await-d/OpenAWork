@@ -44,7 +44,7 @@ export function DispatchPackageView({ packages }: DispatchPackageViewProps) {
   if (packages.length === 0) {
     return (
       <div style={{ fontSize: 12, color: 'var(--fg-muted)', padding: 12 }}>
-        暂无派发包。PM2 完成任务拆分后这里会展示每个 dispatch_package 的内容。
+        暂无派发包。管控层完成任务拆分后这里会展示每个 dispatch_package 的内容。
       </div>
     );
   }

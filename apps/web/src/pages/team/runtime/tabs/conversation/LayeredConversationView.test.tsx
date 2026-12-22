@@ -112,7 +112,7 @@ describe('LayeredConversationView — 追踪瀑布', () => {
     render(<LayeredConversationView />);
 
     expect(screen.getByText('接待')).toBeTruthy();
-    expect(screen.getByText('规划')).toBeTruthy();
+    expect(screen.getAllByText('规划').length).toBeGreaterThan(0);
     expect(traceBar('sess-root')).toBeTruthy();
     expect(traceBar('sess-pm1')).toBeTruthy();
   });

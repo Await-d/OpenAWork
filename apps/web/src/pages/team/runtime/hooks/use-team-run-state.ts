@@ -34,12 +34,14 @@ import {
   resolveSessionScopeStallState,
 } from '../data/team-runtime-stall-detection.js';
 
-export type TeamRunPhase = 'idle' | 'working' | 'failed' | 'completed' | 'disconnected';
+export type TeamRunPhase = 'idle' | 'working' | 'paused' | 'failed' | 'completed' | 'disconnected';
 
 export interface TeamRunState {
   phase: TeamRunPhase;
-  /** 活跃 handoff 数（pending/claimed/running）。 */
+  /** 活跃 handoff 数（pending/claimed/running，且未被暂停）。 */
   activeCount: number;
+  /** 已暂停的活跃 handoff 数。 */
+  pausedCount: number;
   /** 失败 handoff 数。 */
   failedCount: number;
   /** 已完成 handoff 数。 */
@@ -88,7 +90,16 @@ export function useTeamRunState(input?: {
     const entries = filterActiveAuditEntries(Array.from(handoffs.values()), rollbackVoidWindows);
     const nodeEntries = Array.from(nodes.values());
     const totalCount = entries.length;
-    const activeEntries = entries.filter((h) => ACTIVE_STATES.has(h.state));
+    // 暂停的 handoff 在 DB 里仍是 running/pending（paused 是独立标志位），不能算作
+    // 「正在执行」——否则用户点了暂停全部，顶部仍一直显示「运行中 / 执行中」。
+    const pausedEntries = entries.filter(
+      (h) =>
+        h.paused === true &&
+        h.state !== 'completed' &&
+        h.state !== 'failed' &&
+        h.state !== 'cancelled',
+    );
+    const activeEntries = entries.filter((h) => ACTIVE_STATES.has(h.state) && h.paused !== true);
     const failedCount = entries.filter((h) => h.state === 'failed').length;
     const completedCount = entries.filter((h) => h.state === 'completed').length;
     const cancelledCount = entries.filter((h) => h.state === 'cancelled').length;
@@ -147,6 +158,8 @@ export function useTeamRunState(input?: {
       phase = 'disconnected';
     } else if (activeEntries.length > 0) {
       phase = 'working';
+    } else if (pausedEntries.length > 0) {
+      phase = 'paused';
     } else if (failedCount > 0 && completedCount === 0) {
       // 有失败且没有任何完成 → 整体失败态需要用户关注。
       phase = 'failed';
@@ -159,6 +172,7 @@ export function useTeamRunState(input?: {
     return {
       phase,
       activeCount: activeEntries.length,
+      pausedCount: pausedEntries.length,
       failedCount,
       completedCount,
       cancelledCount,

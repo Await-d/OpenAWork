@@ -75,8 +75,7 @@ function progressFillStyle(
 }
 
 function roleLayerBadgeText(roleLayer: string): string {
-  const id = getRoleLayerIdentity(roleLayer);
-  return id.code ? `${id.code} · ${id.short}` : id.short;
+  return getRoleLayerIdentity(roleLayer).short;
 }
 
 function roleLayerBadgeStyle(roleLayer: string): CSSProperties {

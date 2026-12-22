@@ -50,8 +50,8 @@ const FOCUS_BANNER_PRIMARY_ACTION_STYLE: CSSProperties = {
 const FOCUS_LAYER_LABELS: Record<TeamRoleLayer, string> = {
   user: '用户',
   reception: '接待',
-  pm1: 'PM1',
-  pm2: 'PM2',
+  pm1: '规划层',
+  pm2: '管控层',
   executor: '执行',
   tester: '测试',
   reviewer: '评审',
@@ -347,6 +347,10 @@ export function TeamPageSuperbarSummary({
     return null;
   }
 
+  // 与 fusion 摘要同口径：0 值统计项在待命 / 空闲态没有信息量，隐藏后只留
+  // 真实有数的项，避免一排「运行 0 / 等待 0 / 异常 0」把顶部状态行撑满。
+  const visibleStats = footerStats.filter((stat) => stat.value !== '0');
+
   return (
     <span data-testid="team-superbar-summary" style={SUPERBAR_SUMMARY_GROUP_STYLE}>
       <span
@@ -356,7 +360,7 @@ export function TeamPageSuperbarSummary({
       >
         {footerLead}
       </span>
-      {footerStats.map((stat) => (
+      {visibleStats.map((stat) => (
         <span
           key={stat.label}
           data-testid={`team-superbar-stat-${stat.label}`}

@@ -38,6 +38,8 @@ import {
   getRoleLayerIdentityFromAgentId,
 } from '../../runtime/data/role-layer-identity.js';
 import type { LayerMessages } from './team-layer-messages.js';
+import { TeamRuntimeNoticeCard } from './TeamRuntimeNoticeCard.js';
+import { parseTeamRuntimeNotice } from './team-runtime-notice.js';
 
 export interface TeamMultiLayerFeedProps {
   /** 当前活跃层级（高亮标识）。 */
@@ -498,13 +500,22 @@ export function rawListToEntries(
               resolveInlinePermissionActions,
               turnActive: true,
             })
-        : (m: ChatMessage) =>
-            renderChatMessageContentWithOptions(m, {
+        : (m: ChatMessage) => {
+            // 运行时提示消息（⚠️ PM1 规划未能完成 / ❌ 层任务执行失败 …）与主对话 / 卡片墙
+            // 同口径：渲染成结构化卡片，不铺 markdown。
+            if (m.role === 'assistant') {
+              const notice = parseTeamRuntimeNotice(m.content);
+              if (notice) {
+                return <TeamRuntimeNoticeCard notice={notice} />;
+              }
+            }
+            return renderChatMessageContentWithOptions(m, {
               presentationMode: 'team',
               resolveInlinePermissionActions,
               ...(layerSessionId ? { sessionId: layerSessionId } : {}),
               turnActive: layerStreaming,
             });
+          };
 
     return {
       message,

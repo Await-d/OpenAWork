@@ -405,7 +405,7 @@ export function ClarificationsPanel({
 
   const handleAnswer = async (item: ClarificationItem, answer: string): Promise<string | null> => {
     if (!gatewayUrl || !accessToken || !item.fromSessionId) {
-      const error = new Error('未登录或缺少 PM1 session');
+      const error = new Error('未登录或缺少规划层会话');
       console.warn('[ClarificationsPanel] missing gateway / token / fromSessionId');
       onError?.(error, item);
       return error.message;
@@ -432,7 +432,7 @@ export function ClarificationsPanel({
 
   const handleDismiss = async (item: ClarificationItem): Promise<string | null> => {
     if (!gatewayUrl || !accessToken || !item.fromSessionId) {
-      const error = new Error('未登录或缺少 PM1 session');
+      const error = new Error('未登录或缺少规划层会话');
       console.warn('[ClarificationsPanel] missing gateway / token / fromSessionId');
       onError?.(error, item);
       return error.message;
@@ -459,7 +459,7 @@ export function ClarificationsPanel({
         <span style={TITLE_STYLE}>需要你回答</span>
         <span style={HINT_STYLE}>
           {actionablePendingCount > 0
-            ? `${actionablePendingCount} 个澄清待回答（PM1 等待你的输入）`
+            ? `${actionablePendingCount} 个澄清待回答（规划层等待你的输入）`
             : `共 ${filtered.length} 个澄清，全部已回答`}
         </span>
         <span style={{ flex: 1 }} />
@@ -631,7 +631,7 @@ function PendingCard({
           name="answer"
           value={draft}
           onChange={(event) => setDraft(event.target.value)}
-          placeholder="请输入你的回答（提交后 PM1 会在下一轮规划时使用）..."
+          placeholder="请输入你的回答（提交后规划层会在下一轮规划时使用）..."
           style={TEXTAREA_STYLE}
           disabled={isPending}
           required
@@ -663,7 +663,7 @@ function PendingCard({
           onClick={() => void handleDismiss()}
           disabled={isPending}
           style={SECONDARY_BTN_STYLE}
-          title="标记为不再询问（不会发送给 PM1）"
+          title="标记为不再询问（不会发送给规划层）"
         >
           忽略
         </button>

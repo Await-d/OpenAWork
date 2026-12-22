@@ -159,10 +159,10 @@ function substateLabel(substate: string | null | undefined): string {
 
 function roleLayerLabel(roleLayer: string | null | undefined): { text: string; color: string } {
   // 统一走 role-layer-identity（唯一事实源），避免本组件再各写一份与对话身份头
-  // / substate 进度条 / 状态栏不一致的层级名 + 配色。代号用括号标注（如「执行层 (e)」）。
+  // / substate 进度条 / 状态栏不一致的层级名 + 配色。展示只用中文层名，不再拼架构代号。
   const id = getRoleLayerIdentity(roleLayer);
   return {
-    text: id.code ? `${id.label} (${id.code})` : id.label,
+    text: id.label,
     color: id.color,
   };
 }

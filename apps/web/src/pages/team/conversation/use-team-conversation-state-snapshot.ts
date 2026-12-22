@@ -24,11 +24,11 @@ import type {
 import type { ChatBackendUsageSnapshot } from '../../../components/conversation-runtime/stream/stream-usage.js';
 import type { StreamingThinkingBlock } from '../../../components/conversation-runtime/stream/streaming-thinking.js';
 import {
-  publishSessionPendingPermission,
+  publishSessionPendingPermissions,
   publishSessionPendingQuestion,
   publishSessionRunState,
 } from '../../../utils/session/session-list-events.js';
-import { toSessionPendingPermissionState } from '../../../utils/permission/pending-permission-state.js';
+import { toSessionPendingPermissionStates } from '../../../utils/permission/pending-permission-state.js';
 import {
   useLayerStore,
   useTeamEventsConnectionStore,
@@ -239,7 +239,10 @@ export function useTeamConversationSnapshot(
     if (!sessionId) {
       return;
     }
-    publishSessionPendingPermission(sessionId, toSessionPendingPermissionState(pendingPermissions));
+    publishSessionPendingPermissions(
+      sessionId,
+      toSessionPendingPermissionStates(pendingPermissions),
+    );
   }, [pendingPermissions, sessionId]);
 
   useEffect(() => {
@@ -272,7 +275,7 @@ export function useTeamConversationSnapshot(
       if (!sessionId) {
         return;
       }
-      publishSessionPendingPermission(sessionId, null);
+      publishSessionPendingPermissions(sessionId, []);
       publishSessionPendingQuestion(sessionId, null);
     },
     [sessionId],

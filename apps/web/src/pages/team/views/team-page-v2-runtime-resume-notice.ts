@@ -32,8 +32,8 @@ const RUNTIME_RESUME_NOTICE_DOT_STYLE: CSSProperties = {
 
 const LAYER_LABELS: Record<string, string> = {
   reception: '接待层',
-  pm1: 'PM1 规划层',
-  pm2: 'PM2 管控层',
+  pm1: '规划层',
+  pm2: '管控层',
   executor: '执行层',
   reviewer: '审查层',
 };

@@ -99,7 +99,7 @@ describe('useTeamRenderGroups', () => {
     expect(streamingEntry?.message.status).toBe('streaming');
     expect(streamingEntry?.message.agentId).toBe('pm1');
     expect(streamingEntry?.groupIdentityKey).toBe('pm1');
-    expect(streamingEntry?.identityOverride?.displayName).toBe('PM1 规划层');
+    expect(streamingEntry?.identityOverride?.displayName).toBe('规划层');
     expect(streamingEntry?.identityOverride?.initials).toBe('划');
     expect(streamingEntry?.actions).toEqual([]);
   });

@@ -81,8 +81,8 @@ type GroupKey = 'provider' | 'agent' | 'session' | 'layer';
 const LAYER_LABELS: Record<string, string> = {
   user: '用户',
   reception: '接待',
-  pm1: 'PM1',
-  pm2: 'PM2',
+  pm1: '规划层',
+  pm2: '管控层',
   executor: '执行',
   tester: '测试',
   reviewer: '评审',

@@ -11,6 +11,7 @@ import type { ClarificationItem, HandoffEntry } from '../../../../stores/team/te
 import { isHandoffDismissable } from '../../runtime/data/team-handoff-dismissability.js';
 import { getRoleLayerIdentity } from '../../runtime/data/role-layer-identity.js';
 import { TeamInlineOpsCard, type InlineOpsAction } from './TeamInlineOpsCard.js';
+import { TEAM_CONVERSATION_COLUMN_MAX_WIDTH } from '../team-conversation-column.js';
 import './classic-team-conversation-inline-cards.css';
 
 export interface ClassicTeamConversationInlineCardsProps {
@@ -30,11 +31,11 @@ const LIST_STYLE: CSSProperties = {
   flexDirection: 'column',
   gap: 8,
   padding: '4px 0 8px',
-  // 渲染在对话流尾部（内容列内）：宽度对齐内容列（1080 上限）并居中，
-  // 与错误诊断简报 / 智能引导气泡同一约定。classic 对话区在宽屏下远宽于
-  // 卡片，只给 width 不给 alignSelf 会让卡片贴着内容列左侧、右侧空一大片。
+  // 渲染在对话流尾部（内容列内）：与 composer / 空态卡片 / 引导条共用同一条
+  // 860px 居中内容轴。classic 对话区在宽屏下远宽于卡片，只给 width 不给
+  // alignSelf 会让卡片贴着内容列左侧、右侧空一大片。
   width: '100%',
-  maxWidth: 1080,
+  maxWidth: TEAM_CONVERSATION_COLUMN_MAX_WIDTH,
   alignSelf: 'center',
 };
 

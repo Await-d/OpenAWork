@@ -55,9 +55,9 @@ describe('getRoleLayerIdentity', () => {
 });
 
 describe('formatRoleLayerTag', () => {
-  it('有代号时返回「代号 · 短名」', () => {
-    expect(formatRoleLayerTag('executor')).toBe('e · 执行');
-    expect(formatRoleLayerTag('reception')).toBe('b · 接待');
+  it('权威层返回中文短名（不暴露层代号）', () => {
+    expect(formatRoleLayerTag('executor')).toBe('执行');
+    expect(formatRoleLayerTag('reception')).toBe('接待');
   });
 
   it('无代号时只返回短名', () => {

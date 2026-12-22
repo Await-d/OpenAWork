@@ -1,6 +1,7 @@
 /**
- * 池内模型选择下拉：用于「整层模型」与「单槽位模型」微调。
- * 选项仅限模板候选池（modelPool 解析出的 ModelCandidate）。
+ * 模型绑定选择下拉：用于「整层模型」与「单槽位模型」微调。
+ * 选项来自 settings/connection 已启用的 provider + 已启用的 model 目录
+ * （useModelCatalog 解析出的 ModelCandidate）。
  */
 
 import type { CSSProperties } from 'react';
@@ -71,8 +72,6 @@ export function ModelSelect({ value, options, editable, placeholder, onChange, s
       title={value ? `${value.providerId} · ${value.modelId}` : placeholder}
     >
       <option value="">{placeholder ?? '默认（自动解析）'}</option>
-      {/* 当前值不在池中时，仍显示一个占位项避免静默丢失 */}
-      {value && !known && <option value={current}>{`${value.modelId}（已不在池中）`}</option>}
       {sortedOptions.map((opt) => (
         <option key={encode(opt)} value={encode(opt)}>
           {opt.providerName} · {opt.label}

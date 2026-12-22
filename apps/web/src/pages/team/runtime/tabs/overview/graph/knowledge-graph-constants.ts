@@ -13,8 +13,8 @@ export const ROLE_LAYER_ORDER: GraphRoleLayer[] = [
 
 export const ROLE_LAYER_LABELS: Record<GraphRoleLayer, string> = {
   reception: '接待',
-  pm1: 'PM1',
-  pm2: 'PM2',
+  pm1: '规划层',
+  pm2: '管控层',
   executor: '执行',
   reviewer: '评审',
 };

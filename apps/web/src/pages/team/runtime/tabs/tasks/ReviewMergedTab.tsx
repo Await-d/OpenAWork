@@ -500,7 +500,7 @@ function ReportSegment({
   if (!hasSession) {
     return (
       <div style={{ fontSize: 12, color: 'var(--fg-muted)' }}>
-        左侧选中一个团队会话后，PM2 完成双重 review 时会把报告写在这里。
+        左侧选中一个团队会话后，管控层完成双重评审时会把报告写在这里。
       </div>
     );
   }

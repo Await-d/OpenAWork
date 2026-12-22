@@ -25,6 +25,7 @@ import {
   GuideIcon,
   type CommandIconName,
 } from './smart-input-guide-icons.js';
+import { TEAM_CONVERSATION_COLUMN_MAX_WIDTH } from '../../../conversation/team-conversation-column.js';
 
 // ─── 样式 ──────────────────────────────────────────────────────────
 
@@ -35,10 +36,10 @@ const BUBBLE_STYLE: CSSProperties = {
   gap: 6,
   padding: '5px 8px',
   margin: '0 0 4px',
-  // 渲染在对话流尾部（内容列内）：宽度对齐对话内容列（与错误诊断简报一致），
-  // 超宽屏下不随内容列无限拉伸。
+  // 渲染在对话流尾部（内容列内）：与 composer / 空态卡片共用同一条 860px
+  // 居中内容轴，超宽屏下不再出现引导条比输入框宽一截。
   width: '100%',
-  maxWidth: 1080,
+  maxWidth: TEAM_CONVERSATION_COLUMN_MAX_WIDTH,
   alignSelf: 'center',
   borderRadius: 6,
   background: 'color-mix(in srgb, var(--aux) 12%, var(--bg-overlay))',

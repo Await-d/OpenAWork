@@ -92,7 +92,7 @@ describe('TeamMultiLayerCardWall', () => {
     );
 
     const reception = screen.getByLabelText('接待层 的对话窗口');
-    const planning = screen.getByLabelText('PM1 规划层 的对话窗口');
+    const planning = screen.getByLabelText('规划层 的对话窗口');
     const executor = screen.getByLabelText('执行层 的对话窗口');
 
     expect(isBefore(reception, planning)).toBe(true);
@@ -113,9 +113,7 @@ describe('TeamMultiLayerCardWall', () => {
     );
 
     const receptionCell = screen.getByLabelText('接待层 的对话窗口').closest('[data-compact-lane]');
-    const planningCell = screen
-      .getByLabelText('PM1 规划层 的对话窗口')
-      .closest('[data-compact-lane]');
+    const planningCell = screen.getByLabelText('规划层 的对话窗口').closest('[data-compact-lane]');
 
     expect(receptionCell).not.toBeNull();
     expect(planningCell).not.toBeNull();
@@ -145,7 +143,7 @@ describe('TeamMultiLayerCardWall', () => {
     expect(screen.getByLabelText('执行层 的对话窗口').closest('[data-compact-lane]')).toBeNull();
     // 规划层仍是唯一的稀疏层 → 保留在并排容器里
     expect(
-      screen.getByLabelText('PM1 规划层 的对话窗口').closest('[data-compact-lane]'),
+      screen.getByLabelText('规划层 的对话窗口').closest('[data-compact-lane]'),
     ).not.toBeNull();
   });
 
@@ -162,7 +160,7 @@ describe('TeamMultiLayerCardWall', () => {
     expect(
       isBefore(
         screen.getByLabelText('接待层 的对话窗口'),
-        screen.getByLabelText('PM1 规划层 的对话窗口'),
+        screen.getByLabelText('规划层 的对话窗口'),
       ),
     ).toBe(true);
   });
@@ -316,7 +314,7 @@ describe('TeamMultiLayerCardWall', () => {
       />,
     );
 
-    fireEvent.click(screen.getByLabelText('展开PM1 规划层的对话'));
+    fireEvent.click(screen.getByLabelText('展开规划层的对话'));
 
     expect(screen.getAllByTestId('md').map((node) => node.textContent)).toEqual([
       '拆成三个子任务',

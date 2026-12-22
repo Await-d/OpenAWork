@@ -383,9 +383,9 @@ export function LayerSummarySidebar({
     <div style={ROOT_STYLE}>
       <SummaryHero
         icon={identity.icon}
-        identityCodeLabel={`${TEAM_LAYER_LABELS[row.roleLayer]} · ${
-          identity.code ? `层级 ${identity.code}` : '团队层'
-        }${row.displayName ? ` · ${row.displayName}` : ''}`}
+        identityCodeLabel={`${TEAM_LAYER_LABELS[row.roleLayer]}${
+          row.displayName ? ` · ${row.displayName}` : ''
+        }`}
         note={presentation.note}
         title={row.displayName ? `${presentation.title} · ${row.displayName}` : presentation.title}
         toneColor={identity.color}

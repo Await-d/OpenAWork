@@ -19,7 +19,7 @@ let refreshScheduled = false;
 let pendingPermissionDispatchScheduled = false;
 let pendingQuestionDispatchScheduled = false;
 let runStateDispatchScheduled = false;
-const pendingPermissionStateBySession = new Map<string, SessionPendingPermissionState | null>();
+const pendingPermissionStateBySession = new Map<string, SessionPendingPermissionState[]>();
 const pendingQuestionStateBySession = new Map<string, PendingQuestionRequest | null>();
 const runStateBySession = new Map<string, SessionRunStateUpdate>();
 const pendingInteractionSnapshotListeners = new Set<() => void>();
@@ -45,12 +45,21 @@ export interface SessionRunStateUpdate {
 }
 
 export interface SessionPendingInteractionSnapshot {
+  /**
+   * 每个会话当前待审批权限的首条（兼容只关心「有没有待审批」的旧消费者）。
+   *
+   * 批量工具（`batch` / `run_code`）或一轮多个工具调用会同时产生多条待审批
+   * 权限请求；完整列表见 `pendingPermissionsBySession`。
+   */
   pendingPermissionBySession: ReadonlyMap<string, SessionPendingPermissionState>;
+  /** 每个会话当前**全部**待审批权限请求（按创建顺序）。 */
+  pendingPermissionsBySession: ReadonlyMap<string, SessionPendingPermissionState[]>;
   pendingQuestionBySession: ReadonlyMap<string, PendingQuestionRequest>;
 }
 
 let pendingInteractionSnapshot: SessionPendingInteractionSnapshot = {
   pendingPermissionBySession: new Map(),
+  pendingPermissionsBySession: new Map(),
   pendingQuestionBySession: new Map(),
 };
 
@@ -235,25 +244,36 @@ export function subscribeCurrentSessionRefresh(onRefresh: (sessionId: string) =>
   return () => window.removeEventListener(CURRENT_SESSION_REFRESH_EVENT, handleRefresh);
 }
 
-export function publishSessionPendingPermission(
+function publishSessionPendingPermissionsInternal(
   sessionId: string,
-  permission: SessionPendingPermissionState | null,
+  permissions: SessionPendingPermissionState[],
 ): void {
   if (typeof window === 'undefined' || sessionId.trim().length === 0) {
     return;
   }
 
-  pendingPermissionStateBySession.set(sessionId, permission);
+  // 同一拍内多次发布时取最后一次（与单条时代的合并语义一致）。
+  pendingPermissionStateBySession.set(sessionId, permissions);
+  const firstPermission = permissions[0] ?? null;
   const nextPendingPermissionBySession = new Map(
     pendingInteractionSnapshot.pendingPermissionBySession,
   );
-  if (permission) {
-    nextPendingPermissionBySession.set(sessionId, permission);
+  const nextPendingPermissionsBySession = new Map(
+    pendingInteractionSnapshot.pendingPermissionsBySession,
+  );
+  if (firstPermission) {
+    nextPendingPermissionBySession.set(sessionId, firstPermission);
   } else {
     nextPendingPermissionBySession.delete(sessionId);
   }
+  if (permissions.length > 0) {
+    nextPendingPermissionsBySession.set(sessionId, permissions);
+  } else {
+    nextPendingPermissionsBySession.delete(sessionId);
+  }
   publishPendingInteractionSnapshot({
     pendingPermissionBySession: nextPendingPermissionBySession,
+    pendingPermissionsBySession: nextPendingPermissionsBySession,
     pendingQuestionBySession: pendingInteractionSnapshot.pendingQuestionBySession,
   });
   if (pendingPermissionDispatchScheduled) {
@@ -266,24 +286,51 @@ export function publishSessionPendingPermission(
     const pendingEntries = Array.from(pendingPermissionStateBySession.entries());
     pendingPermissionStateBySession.clear();
 
-    for (const [pendingSessionId, pendingPermission] of pendingEntries) {
+    for (const [pendingSessionId, pendingPermissions] of pendingEntries) {
       window.dispatchEvent(
-        new CustomEvent<{ permission: SessionPendingPermissionState | null; sessionId: string }>(
-          SESSION_PENDING_PERMISSION_EVENT,
-          {
-            detail: {
-              permission: pendingPermission,
-              sessionId: pendingSessionId,
-            },
+        new CustomEvent<{
+          permission: SessionPendingPermissionState | null;
+          permissions: SessionPendingPermissionState[];
+          sessionId: string;
+        }>(SESSION_PENDING_PERMISSION_EVENT, {
+          detail: {
+            permission: pendingPermissions[0] ?? null,
+            permissions: pendingPermissions,
+            sessionId: pendingSessionId,
           },
-        ),
+        }),
       );
     }
   });
 }
 
+/**
+ * 发布会话的待审批权限（单条语义，兼容既有调用方）。
+ *
+ * 多条并发待审批（批量工具 / 同轮多工具调用）请用 `publishSessionPendingPermissions`，
+ * 否则弹窗只能看到第一条、批准后逐个重复弹出。
+ */
+export function publishSessionPendingPermission(
+  sessionId: string,
+  permission: SessionPendingPermissionState | null,
+): void {
+  publishSessionPendingPermissionsInternal(sessionId, permission ? [permission] : []);
+}
+
+/** 发布会话当前全部待审批权限请求；空数组表示该会话已无待审批项。 */
+export function publishSessionPendingPermissions(
+  sessionId: string,
+  permissions: SessionPendingPermissionState[],
+): void {
+  publishSessionPendingPermissionsInternal(sessionId, permissions);
+}
+
 export function subscribeSessionPendingPermission(
-  onChange: (sessionId: string, permission: SessionPendingPermissionState | null) => void,
+  onChange: (
+    sessionId: string,
+    permission: SessionPendingPermissionState | null,
+    permissions: SessionPendingPermissionState[],
+  ) => void,
 ): () => void {
   if (typeof window === 'undefined') {
     return () => undefined;
@@ -293,6 +340,7 @@ export function subscribeSessionPendingPermission(
     const detail = (
       event as CustomEvent<{
         permission?: SessionPendingPermissionState | null;
+        permissions?: SessionPendingPermissionState[];
         sessionId?: string;
       }>
     ).detail;
@@ -301,7 +349,13 @@ export function subscribeSessionPendingPermission(
       return;
     }
 
-    onChange(sessionId, detail?.permission ?? null);
+    const permission = detail?.permission ?? null;
+    const permissions = Array.isArray(detail?.permissions)
+      ? detail.permissions
+      : permission
+        ? [permission]
+        : [];
+    onChange(sessionId, permission, permissions);
   };
 
   window.addEventListener(SESSION_PENDING_PERMISSION_EVENT, handleChange);
@@ -325,6 +379,7 @@ export function publishSessionPendingQuestion(
   }
   publishPendingInteractionSnapshot({
     pendingPermissionBySession: pendingInteractionSnapshot.pendingPermissionBySession,
+    pendingPermissionsBySession: pendingInteractionSnapshot.pendingPermissionsBySession,
     pendingQuestionBySession: nextPendingQuestionBySession,
   });
   if (pendingQuestionDispatchScheduled) {

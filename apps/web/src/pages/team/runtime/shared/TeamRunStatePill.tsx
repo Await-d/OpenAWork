@@ -23,6 +23,7 @@ interface PhaseVisual {
 
 const PHASE_VISUAL: Record<Exclude<TeamRunPhase, 'idle'>, PhaseVisual> = {
   working: { color: 'var(--accent)', icon: 'dot', label: '运行中', spinning: true },
+  paused: { color: 'var(--warning)', icon: 'dot', label: '已暂停' },
   failed: { color: DANGER, icon: 'dot', label: '出现失败' },
   completed: { color: 'var(--success)', icon: 'check', label: '已完成' },
   disconnected: { color: 'var(--warning)', icon: 'warning', label: '连接断开' },
@@ -119,7 +120,13 @@ export function TeamRunStatePill({ compact = false, style }: TeamRunStatePillPro
 
   const visual = PHASE_VISUAL[run.phase];
   const count =
-    run.phase === 'working' ? run.activeCount : run.phase === 'failed' ? run.failedCount : 0;
+    run.phase === 'working'
+      ? run.activeCount
+      : run.phase === 'paused'
+        ? run.pausedCount
+        : run.phase === 'failed'
+          ? run.failedCount
+          : 0;
 
   const title = `团队状态：${visual.label}${count > 0 ? ` · ${count}` : ''}`;
 

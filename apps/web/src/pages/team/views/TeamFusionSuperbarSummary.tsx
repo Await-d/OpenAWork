@@ -6,12 +6,23 @@ export interface TeamFusionSuperbarSummaryProps {
   readonly footerStats: readonly AgentTeamsFooterStat[];
 }
 
+/**
+ * 融合超级栏 trailing 描述过滤：leading 已展示当前会话标题，
+ * 「当前会话：<title> · <status>」会与 leading 重复（状态由 TeamStatusBar 承担），
+ * 这里只保留非会话类描述，避免同一行里标题出现两次。
+ */
+export function resolveFusionSummaryDescription(description: string): string {
+  return description.startsWith('当前会话：') ? '' : description;
+}
+
 export function TeamFusionSuperbarSummary({
   description,
   footerLead,
   footerStats,
 }: TeamFusionSuperbarSummaryProps) {
-  const visibleStats = footerStats.slice(0, 3);
+  // 0 值统计在待命 / 空闲态没有信息量：隐藏后顶部状态行只留真正有数的项
+  //（例如「总 1」），避免一排「运行 0 / 等待 0」把关键信息淹没。
+  const visibleStats = footerStats.filter((stat) => stat.value !== '0').slice(0, 3);
   const leadParts = splitFooterLead(footerLead);
 
   return (

@@ -1,7 +1,9 @@
 /**
- * 模型池选择器：按真实 provider 分组列出 enabled 模型，复选加入/移出模板候选池。
+ * 模型池选择器：按 settings/connection 已添加的渠道（provider 实例）分组列出已启用模型，
+ * 复选加入/移出模板候选池。
  *
- * 放在 TemplateMetaHeader「更多设置」里，替代原先单一的「默认 Provider」选择。
+ * 同一模型 id / label 可能出现在多个渠道（如两个中转渠道都提供 deepseek-v4.1-flash），
+ * 因此每个候选都带渠道名：渠道分组头 + 候选 chip 都显示渠道名，避免重复模型混淆。
  * 勾选的模型构成候选池，供「智能分配模型」在池内挑选。
  */
 
@@ -108,7 +110,7 @@ export function TemplateModelPoolPicker({
         <span style={{ fontSize: 10, color: 'var(--danger)' }}>{error}</span>
       ) : providers.length === 0 ? (
         <span style={{ fontSize: 10, color: 'var(--fg-muted)', lineHeight: 1.5 }}>
-          未检测到已启用的 Provider。请先在「设置 → 连接」里配置并启用模型。
+          未检测到已添加并启用的渠道。请先在「设置 → 连接」里添加渠道并启用模型。
         </span>
       ) : (
         <div style={{ display: 'grid', gap: 8 }}>
@@ -133,6 +135,18 @@ export function TemplateModelPoolPicker({
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6 }}>
                   <span style={{ fontSize: 11, fontWeight: 800, color: 'var(--fg-strong)' }}>
                     {provider.name}
+                  </span>
+                  <span
+                    style={{
+                      fontSize: 9,
+                      color: 'var(--fg-muted)',
+                      padding: '1px 5px',
+                      borderRadius: 4,
+                      background: 'var(--bg-raised)',
+                    }}
+                    title={`渠道类型：${provider.type}`}
+                  >
+                    渠道 · {provider.type}
                   </span>
                   <span style={{ fontSize: 9, color: 'var(--fg-muted)' }}>
                     {selectedCount}/{modelIds.length}
@@ -169,7 +183,7 @@ export function TemplateModelPoolPicker({
                           type="button"
                           onClick={() => toggle(provider.id, model.id)}
                           disabled={!editable}
-                          title={model.id}
+                          title={`${provider.name} · ${model.id}`}
                           style={{
                             appearance: 'none',
                             display: 'inline-flex',
@@ -190,6 +204,10 @@ export function TemplateModelPoolPicker({
                           }}
                         >
                           {isSel ? '✓ ' : ''}
+                          <span style={{ color: 'var(--fg-muted)', fontWeight: 600 }}>
+                            {provider.name}
+                          </span>
+                          <span style={{ opacity: 0.5 }}>·</span>
                           {model.label}
                           {model.supportsThinking && (
                             <span

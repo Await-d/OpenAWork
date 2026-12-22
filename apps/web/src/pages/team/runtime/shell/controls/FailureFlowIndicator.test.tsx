@@ -49,7 +49,7 @@ describe('FailureFlowIndicator', () => {
     );
 
     const redispatchButton = screen.getByRole('button', { name: '重派 e/f/g' });
-    const returnToCButton = screen.getByRole('button', { name: '退回 PM1' });
+    const returnToCButton = screen.getByRole('button', { name: '退回规划层' });
 
     expect(redispatchButton.hasAttribute('disabled')).toBe(false);
     expect(returnToCButton.hasAttribute('disabled')).toBe(false);

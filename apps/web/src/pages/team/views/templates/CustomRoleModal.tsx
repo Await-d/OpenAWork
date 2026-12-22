@@ -6,7 +6,7 @@
  *   - 写「人物设定 / 提示词」，并用「AI 优化」按钮让上游 LLM 润色（复用
  *     workflows/optimize-prompt）
  *   - 勾选工具权限（toolsets）
- *   - 选运行模型（候选池内，可留空走默认解析）
+ *   - 选运行模型（settings/connection 已启用模型内，可留空走默认解析）
  *
  * 弹窗只负责收集 / 校验，提交时把结果回传给父组件写回 roster。
  */
@@ -49,7 +49,8 @@ interface Props {
   layer: TeamRuntimeLayer;
   /** 编辑已存在的自定义角色时传入；新增时为 null。 */
   editingSlot: FixedTeamMemberSlot | null;
-  poolCandidates: ModelCandidate[];
+  /** 已启用模型目录（settings/connection 已启用的 provider + 已启用的 model）。 */
+  catalogModels: ModelCandidate[];
   /** 可绑定的能力目录（已安装/启用）。 */
   skillOptions: CapabilityOption[];
   mcpOptions: CapabilityOption[];
@@ -125,7 +126,7 @@ export function CustomRoleModal({
   open,
   layer,
   editingSlot,
-  poolCandidates,
+  catalogModels,
   skillOptions,
   mcpOptions,
   onOptimizePrompt,
@@ -162,10 +163,14 @@ export function CustomRoleModal({
       setPrompt(editingSlot.systemPrompt ?? '');
       setToolsets(editingSlot.toolsets.filter((t) => ceiling.includes(t)));
       setRequired(editingSlot.required);
+      const boundModel =
+        editingSlot.modelId && editingSlot.providerId
+          ? catalogModels.find(
+              (m) => m.providerId === editingSlot.providerId && m.modelId === editingSlot.modelId,
+            )
+          : undefined;
       setModel(
-        editingSlot.modelId
-          ? { providerId: editingSlot.providerId ?? '', modelId: editingSlot.modelId }
-          : null,
+        boundModel ? { providerId: boundModel.providerId, modelId: boundModel.modelId } : null,
       );
       setSkillIds([...(editingSlot.skillIds ?? [])]);
       setMcpServerIds([...(editingSlot.mcpServerIds ?? [])]);
@@ -196,7 +201,7 @@ export function CustomRoleModal({
       setThinking(null);
     }
     setOptimizeError(null);
-  }, [open, editingSlot, layer]);
+  }, [open, editingSlot, layer, catalogModels]);
 
   useEffect(() => {
     if (!open) return undefined;
@@ -496,10 +501,10 @@ export function CustomRoleModal({
           <div style={{ display: 'flex', alignItems: 'flex-end', gap: 12, flexWrap: 'wrap' }}>
             <label style={{ display: 'grid', gap: 5, flex: 1, minWidth: 200 }}>
               <span style={LABEL}>运行模型</span>
-              {poolCandidates.length > 0 ? (
+              {catalogModels.length > 0 ? (
                 <ModelSelect
                   value={model}
-                  options={poolCandidates}
+                  options={catalogModels}
                   editable
                   placeholder="默认（自动解析）"
                   onChange={setModel}
@@ -507,7 +512,7 @@ export function CustomRoleModal({
                 />
               ) : (
                 <span style={{ fontSize: 11, color: 'var(--fg-subtle)' }}>
-                  模型池为空，将走默认解析（可在「配置模型」里先勾选）
+                  未检测到已启用的模型，将走默认解析（请先在「设置 → 连接」里配置并启用模型）
                 </span>
               )}
             </label>

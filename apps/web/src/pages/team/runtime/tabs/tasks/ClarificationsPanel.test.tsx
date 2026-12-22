@@ -85,7 +85,7 @@ describe('ClarificationsPanel', () => {
     render(<ClarificationsPanel filterSessionId="session-pm1" />);
 
     fireEvent.change(
-      screen.getByPlaceholderText('请输入你的回答（提交后 PM1 会在下一轮规划时使用）...'),
+      screen.getByPlaceholderText('请输入你的回答（提交后规划层会在下一轮规划时使用）...'),
       {
         target: { value: '请导出为 markdown' },
       },
@@ -184,7 +184,7 @@ describe('ClarificationsPanel — 结构化选项', () => {
     expect(screen.getByRole('button', { name: /导出为 Markdown/ })).toBeTruthy();
     expect(screen.getByRole('button', { name: /导出为 PDF/ })).toBeTruthy();
     expect(
-      screen.queryByPlaceholderText('请输入你的回答（提交后 PM1 会在下一轮规划时使用）...'),
+      screen.queryByPlaceholderText('请输入你的回答（提交后规划层会在下一轮规划时使用）...'),
     ).toBeNull();
   });
 
@@ -241,7 +241,7 @@ describe('ClarificationsPanel — 结构化选项', () => {
     render(<ClarificationsPanel filterSessionId="session-pm1" />);
 
     expect(
-      screen.getByPlaceholderText('请输入你的回答（提交后 PM1 会在下一轮规划时使用）...'),
+      screen.getByPlaceholderText('请输入你的回答（提交后规划层会在下一轮规划时使用）...'),
     ).toBeTruthy();
     expect(screen.getByRole('button', { name: '提交回答' })).toBeTruthy();
     expect(screen.queryAllByRole('button', { name: /自由输入/ })).toHaveLength(0);
@@ -270,9 +270,9 @@ describe('ClarificationsPanel — 跨轮收敛（同一 nodeId 只保留最新�
 
     expect(screen.getByText('已被新一轮取代')).toBeTruthy();
     expect(screen.getByText('问题 __grill_confirm__@r0')).toBeTruthy();
-    expect(screen.getByText('1 个澄清待回答（PM1 等待你的输入）')).toBeTruthy();
+    expect(screen.getByText('1 个澄清待回答（规划层等待你的输入）')).toBeTruthy();
     expect(
-      screen.getAllByPlaceholderText('请输入你的回答（提交后 PM1 会在下一轮规划时使用）...'),
+      screen.getAllByPlaceholderText('请输入你的回答（提交后规划层会在下一轮规划时使用）...'),
     ).toHaveLength(1);
     expect(screen.getAllByRole('button', { name: '忽略' })).toHaveLength(1);
   });
@@ -286,7 +286,7 @@ describe('ClarificationsPanel — 跨轮收敛（同一 nodeId 只保留最新�
     render(<ClarificationsPanel filterSessionId="session-pm1" />);
 
     expect(screen.queryByText('已被新一轮取代')).toBeNull();
-    expect(screen.getByText('2 个澄清待回答（PM1 等待你的输入）')).toBeTruthy();
+    expect(screen.getByText('2 个澄清待回答（规划层等待你的输入）')).toBeTruthy();
     expect(screen.getAllByRole('button', { name: '忽略' })).toHaveLength(2);
   });
 });

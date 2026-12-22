@@ -3,6 +3,8 @@ import MarkdownMessageContent from '../../../../components/chat/markdown/markdow
 import type { ChatMessage } from '../../../../components/conversation-runtime/messages/support.js';
 import { buildTeamAssistantPresentation } from './team-assistant-presentation.js';
 import { IncidentReadableCard, tryParseIncidentJson } from './incident-readable-card.js';
+import { TeamRuntimeNoticeCard } from './TeamRuntimeNoticeCard.js';
+import { parseTeamRuntimeNotice } from './team-runtime-notice.js';
 
 const JSON_PREFERRED_KEYS = [
   'summary',
@@ -51,6 +53,14 @@ export function getTeamRichTextPreviewText(content: string, maxLen = 140): strin
     return '（空消息）';
   }
 
+  const notice = parseTeamRuntimeNotice(normalizedContent);
+  if (notice) {
+    const preview = [notice.title, notice.reason]
+      .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+      .join(' · ');
+    return truncatePreviewText(preview || notice.title, maxLen);
+  }
+
   const incident = tryParseIncidentJson(normalizedContent);
   if (incident) {
     const preview = [incident.category ?? incident.code ?? '事件', incident.message]
@@ -85,6 +95,14 @@ export function TeamMessageBody({
   textStyle,
   jsonStyle,
 }: TeamMessageBodyProps): ReactElement {
+  // 运行时提示消息直接用原始 content 解析（不走 buildTeamAssistantPresentation 的
+  // 「删掉下一步」拆分，否则卡片会丢掉下一步段）。
+  if (message.role === 'assistant') {
+    const notice = parseTeamRuntimeNotice(message.content);
+    if (notice) {
+      return <TeamRuntimeNoticeCard notice={notice} />;
+    }
+  }
   return (
     <TeamRichTextContent
       content={getTeamMessageDetailText(message)}
@@ -101,6 +119,12 @@ export function TeamRichTextContent({
   jsonStyle,
 }: TeamRichTextContentProps): ReactElement {
   const normalizedContent = content.trim().length > 0 ? content : fallback;
+  const notice = parseTeamRuntimeNotice(normalizedContent);
+
+  if (notice) {
+    return <TeamRuntimeNoticeCard notice={notice} />;
+  }
+
   const incident = tryParseIncidentJson(normalizedContent);
 
   if (incident) {

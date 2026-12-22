@@ -45,8 +45,8 @@ const STUCK_THRESHOLD_MS = 2 * 60 * 1000;
 const LAYER_LABELS: Record<TeamRoleLayer, string> = {
   user: '用户',
   reception: '接待',
-  pm1: 'PM1',
-  pm2: 'PM2',
+  pm1: '规划层',
+  pm2: '管控层',
   executor: '执行',
   tester: '测试',
   reviewer: '评审',
@@ -543,7 +543,7 @@ export function HealthView({
               tone={(qualityReview?.redispatchCount ?? 0) > 0 ? 'warning' : 'default'}
             />
             <StatCard
-              label="退回 PM1"
+              label="退回规划层"
               value={String(qualityReview?.returnToCCount ?? 0)}
               tone={(qualityReview?.returnToCCount ?? 0) > 0 ? 'danger' : 'default'}
             />
@@ -637,7 +637,7 @@ export function HealthView({
                     >
                       <div style={{ display: 'grid', gap: 2 }}>
                         <strong style={{ color: 'var(--fg-strong)', fontSize: 12 }}>
-                          PM2 评审 #{pending.handoffId.slice(0, 8)}
+                          管控层评审 #{pending.handoffId.slice(0, 8)}
                         </strong>
                         <span style={{ color: 'var(--fg-muted)', fontSize: 11 }}>
                           {pending.lastError
@@ -697,8 +697,8 @@ export function HealthView({
                     ↩️
                   </span>
                   <span style={{ color: 'var(--fg-strong)', fontWeight: 700 }}>
-                    近期有 {qualityReview.returnToCCount} 次规划型失败退回 PM1，优先复查 spec / plan
-                    / tasks 是否跑偏。
+                    近期有 {qualityReview.returnToCCount} 次规划型失败退回规划层，优先复查 spec /
+                    plan / tasks 是否跑偏。
                   </span>
                 </div>
               ) : null}

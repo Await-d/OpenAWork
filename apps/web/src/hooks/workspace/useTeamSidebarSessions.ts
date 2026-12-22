@@ -6,7 +6,10 @@ import type {
   TeamWorkspaceSummary,
 } from '@openAwork/web-client';
 import { useAuthStore } from '../../stores/auth/auth.js';
-import { subscribeSessionListRefresh } from '../../utils/session/session-list-events.js';
+import {
+  subscribeSessionListRefresh,
+  subscribeSessionRunState,
+} from '../../utils/session/session-list-events.js';
 
 export interface TeamSidebarSession {
   id: string;
@@ -248,6 +251,48 @@ export function useTeamSidebarSessions(): UseTeamSidebarSessionsResult {
   }, [accessToken, gatewayUrl, refreshTick]);
 
   useEffect(() => subscribeSessionListRefresh(refresh), [refresh]);
+
+  // 与 chat 侧 `useSessions` 同口径：`session.state.changed` 到达时立即把这一条会话的
+  // 运行态写回侧栏，而不是等下一拍 `/team/runtime` 刷新（15s 级）。否则团队会话实际
+  // 已经停止、侧栏仍显示「进行中 / 运行中」。
+  useEffect(() => {
+    return subscribeSessionRunState((sessionId, state) => {
+      setSessions((previous) => {
+        let changed = false;
+        const next = previous.map((session) => {
+          if (session.id !== sessionId || session.stateStatus === state) return session;
+          changed = true;
+          return { ...session, stateStatus: state };
+        });
+        return changed ? next : previous;
+      });
+      setWorkspaceGroups((groups) => {
+        let changed = false;
+        const next = groups.map((group) => {
+          let groupChanged = false;
+          const nextSessions = group.sessions.map((session) => {
+            if (session.id !== sessionId || session.stateStatus === state) return session;
+            groupChanged = true;
+            return { ...session, stateStatus: state };
+          });
+          if (!groupChanged) return group;
+          changed = true;
+          return { ...group, sessions: nextSessions };
+        });
+        return changed ? next : groups;
+      });
+      setRuntime((previous) => {
+        if (!previous) return previous;
+        let changed = false;
+        const nextSessions = previous.sessions.map((session) => {
+          if (session.id !== sessionId || session.stateStatus === state) return session;
+          changed = true;
+          return { ...session, stateStatus: state };
+        });
+        return changed ? { ...previous, sessions: nextSessions } : previous;
+      });
+    });
+  }, []);
 
   return { sessions, workspaceGroups, workspaces, runtime, loading, error, refresh };
 }

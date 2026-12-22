@@ -438,8 +438,8 @@ export function collectTemplateIssues(state: TemplateEditorState): TemplateIssue
 
   // 警告：链路完整性 —— 缺中间层会让任务无法顺利流转。
   const LAYER_HINTS: Array<{ layer: TeamRuntimeLayer; label: string }> = [
-    { layer: 'pm1', label: 'PM1 规划层' },
-    { layer: 'pm2', label: 'PM2 管控层' },
+    { layer: 'pm1', label: '规划层' },
+    { layer: 'pm2', label: '管控层' },
     { layer: 'executor', label: '执行层' },
     { layer: 'reviewer', label: '评审层' },
   ];

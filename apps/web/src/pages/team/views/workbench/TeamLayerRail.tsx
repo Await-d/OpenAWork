@@ -84,8 +84,6 @@ export function TeamLayerRail({ layers, activeLayerId, onSelect }: TeamLayerRail
               />
             ) : null}
 
-            {layer.code ? <span className="team-wb-layer-chip-code">{layer.code}</span> : null}
-
             <span>{layer.name}</span>
 
             {layer.stateLabel && layer.state !== 'idle' && layer.state !== 'running' ? (

@@ -128,7 +128,7 @@ describe('TimingView', () => {
 
     expect(screen.getByRole('region', { name: '耗时工作台摘要' })).toBeTruthy();
     expect(screen.getByText('耗时节奏面板')).toBeTruthy();
-    expect(screen.getByText('接待 → PM1')).toBeTruthy();
+    expect(screen.getByText('接待 → 规划层')).toBeTruthy();
     expect(screen.queryByText('当前统计范围：')).toBeNull();
   });
 
@@ -178,7 +178,7 @@ describe('TimingView', () => {
     render(<TimingView selectedSessionId="session-root" selectedSessionTitle="根会话" />);
 
     expect(screen.getByText(hasExactNormalizedText('当前统计范围：根会话 及其子树'))).toBeTruthy();
-    expect(screen.getByText('PM1 → PM2')).toBeTruthy();
+    expect(screen.getByText('规划层 → 管控层')).toBeTruthy();
     expect(screen.queryByText('评审 → 执行')).toBeNull();
   });
 

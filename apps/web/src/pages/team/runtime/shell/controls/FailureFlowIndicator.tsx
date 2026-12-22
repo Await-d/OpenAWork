@@ -106,7 +106,7 @@ const ACTION_META: Record<
   },
   'return-to-c': {
     icon: '↩️',
-    label: '退回 PM1 重新规划',
+    label: '退回规划层重新规划',
     color: 'var(--chart-5)',
     description: '规划型失败 → 退回 c 层重写 spec / plan / tasks',
   },
@@ -170,7 +170,7 @@ export function FailureFlowIndicator({
 
   const runReviewAction = async (nextAction: FailureAction): Promise<void> => {
     if (!gatewayUrl || !accessToken || !pm2HandoffId) {
-      setActionError('未登录或缺少 PM2 handoff，无法执行该评审动作。');
+      setActionError('未登录或缺少管控层 handoff，无法执行该评审动作。');
       return;
     }
     const client = createTeamHandoffsClient(gatewayUrl);
@@ -251,9 +251,9 @@ export function FailureFlowIndicator({
             opacity: canActionate ? 1 : 0.55,
             cursor: canActionate ? 'pointer' : 'not-allowed',
           }}
-          title="退回 c 层（PM1）重新生成 spec / plan / tasks"
+          title="退回规划层重新生成 spec / plan / tasks"
         >
-          {busyAction === 'return-to-c' ? '退回中…' : '退回 PM1'}
+          {busyAction === 'return-to-c' ? '退回中…' : '退回规划层'}
         </button>
         <button
           type="button"

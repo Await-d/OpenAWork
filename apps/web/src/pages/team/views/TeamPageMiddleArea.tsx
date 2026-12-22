@@ -8,6 +8,7 @@
  */
 
 import type { CSSProperties, ReactNode } from 'react';
+import { insertTextIntoComposer } from '../../../components/chat/misc/browser/browser-clipboard.js';
 import { ClassicTeamConversationInlineCards } from '../conversation/ops/ClassicTeamConversationInlineCards.js';
 import { ClassicTeamConversationOpsChrome } from '../conversation/ops/ClassicTeamConversationOpsChrome.js';
 import { TeamConversationView } from '../conversation/TeamConversationView.js';
@@ -228,7 +229,15 @@ export function TeamPageMiddleArea({
     <SmartSuggestionBubble
       context={middleArea.suggestionContext}
       failedCount={middleArea.failedTaskCount}
-      onSelectSuggestion={data.canManageSessionEntries ? onSubmitMessage : undefined}
+      // 点击建议应填入当前对话的 composer，而不是写成不会触发执行的团队留言。
+      // 复用既有 composer 插入事件桥，让 TeamConversationView 的输入框接管。
+      onSelectSuggestion={
+        data.canManageSessionEntries
+          ? (text) => {
+              insertTextIntoComposer(text, 'append');
+            }
+          : undefined
+      }
       onDismiss={() => middleArea.setSuggestionDismissed(true)}
     />
   ) : null;

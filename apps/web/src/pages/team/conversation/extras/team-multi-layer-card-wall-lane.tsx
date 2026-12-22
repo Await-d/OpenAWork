@@ -84,7 +84,7 @@ export function LayerLaneRow({
               background: `color-mix(in srgb, ${lane.identity.color} 16%, transparent)`,
             }}
           >
-            {lane.identity.code ?? (ordinal === null ? '·' : String(ordinal))}
+            {ordinal === null ? '·' : String(ordinal)}
           </span>
           <span
             style={{

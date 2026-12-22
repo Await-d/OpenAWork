@@ -80,7 +80,7 @@ export function ArtifactChainWizard({
         >
           c 层产物链
         </span>
-        <strong style={{ fontSize: 14 }}>PM1 规划向导</strong>
+        <strong style={{ fontSize: 14 }}>规划层向导</strong>
       </header>
 
       <div style={STEP_BAR_STYLE}>
@@ -179,7 +179,7 @@ export function ArtifactChainWizard({
 
       {!specContent && !planContent && !tasksContent ? (
         <span style={{ fontSize: 12, color: 'var(--fg-muted)', padding: 12 }}>
-          等待 PM1 生成产物链…创建 b→c handoff 后这里会逐步展示 spec / plan / tasks。
+          等待规划层生成产物链…创建 handoff 后这里会逐步展示 spec / plan / tasks。
         </span>
       ) : null}
     </div>

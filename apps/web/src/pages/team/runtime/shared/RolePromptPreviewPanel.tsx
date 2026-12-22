@@ -68,8 +68,8 @@ import {
 const LAYER_LABELS: Record<TeamRoleLayer, string> = {
   user: '用户',
   reception: '接待',
-  pm1: 'PM1 · 规划',
-  pm2: 'PM2 · 管控',
+  pm1: '规划层',
+  pm2: '管控层',
   executor: '执行',
   tester: '测试',
   reviewer: '评审',
@@ -417,7 +417,7 @@ export function RolePromptPreviewPanel({
             <EmptyState
               emoji="🚫"
               title="该层无独立角色提示词"
-              description={`${LAYER_LABELS[layer]} 层不绑定独立 SOUL 人格（仅接待 / PM1 / PM2 / 执行 / 评审 五层有）。`}
+              description={`${LAYER_LABELS[layer]} 层不绑定独立 SOUL 人格（仅接待 / 规划 / 管控 / 执行 / 评审 五层有）。`}
               style={{ flex: 1 }}
             />
           </div>

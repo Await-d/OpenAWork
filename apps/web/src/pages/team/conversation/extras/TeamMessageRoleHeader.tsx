@@ -4,7 +4,7 @@
  * 背景：team 对话流复用 chat 的 MessageRow，assistant 消息的作者只显示模型名
  * （如「claude-sonnet」），完全看不出「这是接待层 / 规划层 / 执行层在说话」，
  * 和普通 chat 没区别。本组件在每个 assistant 消息组的首条前注入一行紧凑的角色
- * 身份标识：彩色头像点 + 层级名 + 字母代号，配色取自共享的 role-layer-identity。
+ * 身份标识：彩色头像点 + 中文层级名（不展示层代号），配色取自共享的 role-layer-identity。
  *
  * 设计：
  *   - 只在「消息组首条」渲染（相邻同层消息不重复刷身份头），由调用方控制。
@@ -44,20 +44,6 @@ const DOT_STYLE: CSSProperties = {
   flexShrink: 0,
 };
 
-const CODE_STYLE: CSSProperties = {
-  display: 'inline-grid',
-  placeItems: 'center',
-  minWidth: 14,
-  height: 14,
-  padding: '0 3px',
-  borderRadius: 4,
-  fontSize: 9,
-  fontWeight: 800,
-  fontVariantNumeric: 'tabular-nums',
-  textTransform: 'uppercase',
-  lineHeight: 1,
-};
-
 export function TeamMessageRoleHeader({ roleLayer }: TeamMessageRoleHeaderProps) {
   const id = getRoleLayerIdentity(roleLayer);
   return (
@@ -81,18 +67,6 @@ export function TeamMessageRoleHeader({ roleLayer }: TeamMessageRoleHeaderProps)
         {id.icon}
       </span>
       <span>{id.label}</span>
-      {id.code ? (
-        <span
-          style={{
-            ...CODE_STYLE,
-            color: id.color,
-            background: `color-mix(in srgb, ${id.color} 16%, transparent)`,
-            border: `1px solid color-mix(in srgb, ${id.color} 34%, transparent)`,
-          }}
-        >
-          {id.code}
-        </span>
-      ) : null}
     </div>
   );
 }

@@ -234,9 +234,9 @@ describe('useTeamConversationState — 空闲态', () => {
 
 describe('useTeamConversationState — 加载快照', () => {
   it('sessionId 存在时调用 getRecovery 并写入 state', async () => {
-    const publishSessionPendingPermissionSpy = vi.spyOn(
+    const publishSessionPendingPermissionsSpy = vi.spyOn(
       sessionListEvents,
-      'publishSessionPendingPermission',
+      'publishSessionPendingPermissions',
     );
     const publishSessionRunStateSpy = vi.spyOn(sessionListEvents, 'publishSessionRunState');
     stubRecovery({
@@ -299,13 +299,12 @@ describe('useTeamConversationState — 加载快照', () => {
     expect(result.current.pendingPermissions).toHaveLength(1);
     expect(result.current.pendingQuestions).toHaveLength(1);
     expect(result.current.runEvents).toHaveLength(1);
-    expect(publishSessionPendingPermissionSpy).toHaveBeenCalledWith(
-      SESSION_ID,
+    expect(publishSessionPendingPermissionsSpy).toHaveBeenCalledWith(SESSION_ID, [
       expect.objectContaining({
         requestId: 'perm1',
         targetSessionId: SESSION_ID,
       }),
-    );
+    ]);
     expect(publishSessionRunStateSpy).toHaveBeenCalledWith(SESSION_ID, 'running');
   });
 

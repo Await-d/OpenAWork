@@ -14,6 +14,8 @@ import {
   getRoleLayerIdentity,
   getRoleLayerIdentityFromAgentId,
 } from '../runtime/data/role-layer-identity.js';
+import { TeamRuntimeNoticeCard } from './extras/TeamRuntimeNoticeCard.js';
+import { parseTeamRuntimeNotice } from './extras/team-runtime-notice.js';
 import type { ResolveInlinePermissionActionsFn } from '../../../components/chat/session/ChatPageSections.js';
 
 export const TEAM_STREAMING_MESSAGE_ID = 'team-streaming-assistant';
@@ -61,8 +63,16 @@ export function buildTeamMessageEntries(input: BuildTeamMessageEntriesInput): Ch
 
     return {
       message,
-      renderContent: (m) =>
-        renderChatMessageContentWithOptions(m, {
+      renderContent: (m) => {
+        // 团队运行时提示消息（⚠️ PM1 规划未能完成 / ❌ 层任务执行失败 …）渲染成
+        // 结构化卡片（标题 + 原因 + 下一步 + 可折叠技术详情），不再铺成文字墙。
+        if (m.role === 'assistant') {
+          const notice = parseTeamRuntimeNotice(m.content);
+          if (notice) {
+            return <TeamRuntimeNoticeCard notice={notice} />;
+          }
+        }
+        return renderChatMessageContentWithOptions(m, {
           presentationMode: 'team',
           resolveInlinePermissionActions: input.resolveInlinePermissionActions,
           ...(input.sessionId ? { sessionId: input.sessionId } : {}),
@@ -77,7 +87,8 @@ export function buildTeamMessageEntries(input: BuildTeamMessageEntriesInput): Ch
            * 那才是用户会立刻察觉的错误方向。
            */
           turnActive: input.visibleStreaming,
-        }),
+        });
+      },
       ...(message.role === 'assistant'
         ? {
             groupIdentityKey:

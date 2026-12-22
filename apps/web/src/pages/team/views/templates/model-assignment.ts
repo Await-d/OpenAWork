@@ -320,6 +320,31 @@ export function countAssignedModels(roster: FixedTeamMemberSlot[]): number {
     .length;
 }
 
+/** 模型引用键：`providerId::modelId`（providerId 缺失时用空串占位，永不命中目录）。 */
+export function modelRefKey(ref: { providerId?: string; modelId: string }): string {
+  return `${ref.providerId ?? ''}::${ref.modelId}`;
+}
+
+/**
+ * 统计花名册中「绑定模型仍在已启用目录内」的槽位数。
+ *
+ * 目录来自 settings/connection 已启用的 provider + 已启用的 model（见
+ * `useModelCatalog`）；不在目录内的绑定（provider 被禁用 / 模型被关闭）按未绑定处理，
+ * 与界面展示口径一致。
+ */
+export function countAssignedModelsInCatalog(
+  roster: readonly FixedTeamMemberSlot[],
+  catalog: readonly ModelCandidate[],
+): number {
+  const keys = new Set(catalog.map((model) => modelRefKey(model)));
+  return roster.filter(
+    (slot) =>
+      typeof slot.modelId === 'string' &&
+      slot.modelId.length > 0 &&
+      keys.has(modelRefKey({ providerId: slot.providerId, modelId: slot.modelId })),
+  ).length;
+}
+
 export const MODEL_STRATEGY_OPTIONS: Array<{
   value: WorkflowTeamTemplateModelStrategy;
   label: string;

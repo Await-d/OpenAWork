@@ -35,7 +35,7 @@ describe('TeamSessionHeader', () => {
       />,
     );
 
-    expect(screen.getByText('PM2 管控层 (d)')).toBeTruthy();
+    expect(screen.getByText('管控层')).toBeTruthy();
     expect(screen.getByText('运行中')).toBeTruthy();
     expect(screen.getByText('📤 已派发给规划层')).toBeTruthy();
     expect(screen.getByText('来源 · 内置模板 · 代码审查流水线')).toBeTruthy();
@@ -57,7 +57,7 @@ describe('TeamSessionHeader', () => {
       />,
     );
 
-    expect(screen.getByText('执行层 (e)')).toBeTruthy();
+    expect(screen.getByText('执行层')).toBeTruthy();
     expect(screen.getByText('已暂停')).toBeTruthy();
     expect(screen.getByText('提示：恢复运行树后，本层会从当前状态继续。')).toBeTruthy();
     expect(screen.queryByText(/来源 ·/)).toBeNull();

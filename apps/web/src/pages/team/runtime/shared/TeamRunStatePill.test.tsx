@@ -61,6 +61,22 @@ describe('TeamRunStatePill', () => {
     expect(screen.queryByText('疑似停滞')).toBeNull();
   });
 
+  it('全部暂停时显示已暂停而不是运行中', () => {
+    setHandoffs([
+      {
+        id: 'a',
+        state: 'running',
+        paused: true,
+        fromRoleLayer: 'reception',
+        toRoleLayer: 'pm1',
+        updatedAt: Date.now(),
+      } as HandoffEntry,
+    ]);
+    render(<TeamRunStatePill />);
+    expect(screen.getByText('已暂停')).toBeTruthy();
+    expect(screen.queryByText('运行中')).toBeNull();
+  });
+
   it('compact 模式只显示计数不显示文字标签', () => {
     setHandoffs([
       {

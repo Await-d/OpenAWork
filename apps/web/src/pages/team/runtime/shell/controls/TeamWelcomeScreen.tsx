@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react';
 import { BrandLogo } from '@openAwork/shared-ui';
 import { FolderIcon, PlayIcon, PlusIcon, TemplateIcon } from '../../shared/TeamIcons.js';
+import { TEAM_CONVERSATION_COLUMN_MAX_WIDTH } from '../../../conversation/team-conversation-column.js';
 
 export interface TeamWelcomeScreenProps {
   readonly canCreateSession?: boolean;
@@ -86,7 +87,7 @@ export function TeamWelcomeScreen({
         justifyContent: 'center',
         padding: '24px 24px 16px',
         gap: 12,
-        maxWidth: 860,
+        maxWidth: TEAM_CONVERSATION_COLUMN_MAX_WIDTH,
         width: '100%',
       }}
     >

@@ -4,6 +4,8 @@ import {
   assignModelsToRoster,
   clearAllModels,
   countAssignedModels,
+  countAssignedModelsInCatalog,
+  modelRefKey,
   pickCheapest,
   pickModelForLayer,
   pickStrongest,
@@ -201,5 +203,34 @@ describe('countAssignedModels', () => {
       slot('b', 'executor', 'backend'),
     ];
     expect(countAssignedModels(roster)).toBe(1);
+  });
+});
+
+describe('modelRefKey / countAssignedModelsInCatalog', () => {
+  it('builds providerId::modelId keys and tolerates a missing providerId', () => {
+    expect(modelRefKey({ providerId: 'p1', modelId: 'm1' })).toBe('p1::m1');
+    expect(modelRefKey({ modelId: 'm1' })).toBe('::m1');
+  });
+
+  it('counts only bindings whose provider and model are both in the enabled catalog', () => {
+    const catalog: ModelCandidate[] = [STRONG_EXPENSIVE, TOOLS_MID];
+    const roster: FixedTeamMemberSlot[] = [
+      // provider/model 均在已启用目录内 → 计入
+      { ...slot('a', 'executor', 'frontend'), providerId: 'p-strong', modelId: 'strong-max' },
+      // 模型存在但不在已启用目录内（例如 provider 被禁用）→ 不计入
+      { ...slot('b', 'executor', 'backend'), providerId: 'p-cheap', modelId: 'cheap-mini' },
+      // 缺少 providerId 的旧数据 → 无法命中目录 → 不计入
+      { ...slot('c', 'executor', 'data'), modelId: 'strong-max' },
+      // 未绑定模型 → 不计入
+      slot('d', 'executor', 'qa'),
+    ];
+    expect(countAssignedModelsInCatalog(roster, catalog)).toBe(1);
+  });
+
+  it('returns 0 when the enabled catalog is empty', () => {
+    const roster: FixedTeamMemberSlot[] = [
+      { ...slot('a', 'executor', 'frontend'), providerId: 'p-strong', modelId: 'strong-max' },
+    ];
+    expect(countAssignedModelsInCatalog(roster, [])).toBe(0);
   });
 });

@@ -27,7 +27,7 @@ export interface RoleLayerIdentity {
   label: string;
   /** 紧凑名，如「执行」。 */
   short: string;
-  /** 架构字母代号（b/c/d/e/g）。reception=b、pm1=c、pm2=d、executor=e、reviewer=g。 */
+  /** 架构字母代号（b/c/d/e/g）。仅用于调试 / 文档对齐，**不**在用户界面展示。 */
   code: string | null;
   /** 主配色（CSS 变量）。 */
   color: string;
@@ -66,7 +66,7 @@ const IDENTITY_BY_LAYER: Record<string, RoleLayerIdentity> = {
     initials: '待',
   },
   pm1: {
-    label: 'PM1 规划层',
+    label: '规划层',
     short: '规划',
     code: 'c',
     color: 'var(--chart-7)',
@@ -74,7 +74,7 @@ const IDENTITY_BY_LAYER: Record<string, RoleLayerIdentity> = {
     initials: '划',
   },
   pm2: {
-    label: 'PM2 管控层',
+    label: '管控层',
     short: '管控',
     code: 'd',
     color: 'var(--chart-5)',
@@ -175,8 +175,12 @@ export function getRoleLayerIdentityFromAgentId(
   return layer ? (IDENTITY_BY_LAYER[layer] ?? FALLBACK_IDENTITY) : FALLBACK_IDENTITY;
 }
 
-/** 「代号 · 短名」一行展示，如「e · 执行」；无代号时只返回短名。 */
+/**
+ * 紧凑展示名，如「执行」。
+ *
+ * 不再拼架构字母代号（b/c/d/e/g）：代号只用于架构文档对齐，用户界面上「e · 执行」
+ * 这类写法既难懂又和专业中文层名重复；展示一律用中文短名，单一来源仍在本模块。
+ */
 export function formatRoleLayerTag(roleLayer: string | null | undefined): string {
-  const id = getRoleLayerIdentity(roleLayer);
-  return id.code ? `${id.code} · ${id.short}` : id.short;
+  return getRoleLayerIdentity(roleLayer).short;
 }

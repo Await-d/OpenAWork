@@ -54,7 +54,7 @@ export function ReviewReportView({
   if (!reportMarkdown) {
     return (
       <div style={{ fontSize: 12, color: 'var(--fg-muted)', padding: 12 }}>
-        等待 PM2 完成双重 review…所有 executor/reviewer 任务完成后会自动触发。
+        等待管控层完成双重评审…所有执行 / 评审任务完成后会自动触发。
       </div>
     );
   }

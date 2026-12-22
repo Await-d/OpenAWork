@@ -78,7 +78,7 @@ describe('LayerFlowSwimlane', () => {
     const { container } = renderSwimlane(model, { onSelectHandoff });
 
     expect(screen.getByText('接待层')).toBeTruthy();
-    expect(screen.getByText('PM1 规划层')).toBeTruthy();
+    expect(screen.getByText('规划层')).toBeTruthy();
     expect(screen.getByText('执行层')).toBeTruthy();
     expect(container.querySelectorAll('.team-conv-swimlane__link')).toHaveLength(2);
 
@@ -105,7 +105,7 @@ describe('LayerFlowSwimlane', () => {
 
     renderSwimlane(model, { onSelectLane });
 
-    fireEvent.click(screen.getByText('PM1 规划层'));
+    fireEvent.click(screen.getByText('规划层'));
     expect(onSelectLane).toHaveBeenCalledWith('pm1');
 
     const reviewerLabel = screen.getByText('评审层').closest('button');

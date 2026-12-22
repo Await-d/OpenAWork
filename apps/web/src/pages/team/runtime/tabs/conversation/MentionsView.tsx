@@ -202,7 +202,7 @@ export function MentionsView({
                 当前有 {clarificationPending} 条 NEEDS CLARIFICATION
               </span>
               <span style={{ color: 'var(--fg-muted)', fontSize: 11, lineHeight: 1.5 }}>
-                去「任务」主 tab 查看澄清面板并回答问题，PM1 才能继续推进 plan / tasks 生成。
+                去「任务」主 tab 查看澄清面板并回答问题，规划层才能继续推进 plan / tasks 生成。
               </span>
               <button
                 type="button"

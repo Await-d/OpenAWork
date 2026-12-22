@@ -5,7 +5,7 @@
  * filter chips: all/active/blocked/done；空态文案。
  */
 
-import type { CSSProperties, ChangeEvent } from 'react';
+import type { CSSProperties } from 'react';
 
 export type TodoFilterKey = 'all' | 'active' | 'blocked' | 'done';
 
@@ -88,13 +88,38 @@ function statusColor(status: string): string {
 function priorityColor(priority: string): string {
   switch (priority) {
     case 'critical':
+    case 'P0':
       return 'var(--error, var(--warning))';
     case 'high':
+    case 'P1':
       return 'var(--warning)';
     case 'medium':
+    case 'P2':
       return 'var(--accent)';
     default:
       return 'var(--fg-subtle)';
+  }
+}
+
+/**
+ * 优先级展示用专业中文文案，不直接把 P0/P1/P2 代号丢给用户。
+ * 输入兼容两套值：model 派生的 P0/P1/P2 与外部传入的 critical/high/medium/low。
+ */
+function priorityLabel(priority: string): string {
+  switch (priority) {
+    case 'critical':
+    case 'P0':
+      return '紧急';
+    case 'high':
+    case 'P1':
+      return '高';
+    case 'medium':
+    case 'P2':
+      return '中';
+    case 'low':
+      return '低';
+    default:
+      return priority;
   }
 }
 
@@ -265,7 +290,9 @@ export function TeamTodoListPanel({
                   <span style={monospace}>{todo.key}</span>
 
                   {todo.priority ? (
-                    <span style={priorityBadgeStyle(todo.priority)}>{todo.priority}</span>
+                    <span style={priorityBadgeStyle(todo.priority)}>
+                      {priorityLabel(todo.priority)}
+                    </span>
                   ) : null}
 
                   {todo.time ? <span style={timeStyle}>{todo.time}</span> : null}

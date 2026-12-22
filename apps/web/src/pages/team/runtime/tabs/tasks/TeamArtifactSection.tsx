@@ -246,7 +246,7 @@ function SharedSessionArtifactView({
   return (
     <TabContainer
       title="任务与产物"
-      subtitle="共享会话没有本地 PM1 / PM2 handoff 树，这里直接展示共享输出、协作待处理项和变更快照。"
+      subtitle="共享会话没有本地规划 / 管控 handoff 树，这里直接展示共享输出、协作待处理项和变更快照。"
       scroll={false}
     >
       <div data-testid="shared-artifact-view" style={{ display: 'grid', gap: 12 }}>
@@ -810,7 +810,7 @@ export function TeamArtifactSection({
     return (
       <TabContainer
         title="任务与产物"
-        subtitle="按当前会话和 handoff 上下文查看任务、派发与 PM1 / PM2 的产物。"
+        subtitle="按当前会话和 handoff 上下文查看任务、派发与规划 / 管控层的产物。"
         scroll={false}
       >
         <EmptyState
@@ -880,17 +880,17 @@ export function TeamArtifactSection({
             <div style={CONTEXT_META_ROW_STYLE}>
               {artifactContext.pm1ArtifactSessionId ? (
                 <span style={CONTEXT_BADGE_STYLE}>
-                  PM1 会话 #{artifactContext.pm1ArtifactSessionId.slice(0, 8)}
+                  规划层会话 #{artifactContext.pm1ArtifactSessionId.slice(0, 8)}
                 </span>
               ) : null}
               {artifactContext.pm2ArtifactSessionId ? (
                 <span style={CONTEXT_BADGE_STYLE}>
-                  PM2 会话 #{artifactContext.pm2ArtifactSessionId.slice(0, 8)}
+                  管控层会话 #{artifactContext.pm2ArtifactSessionId.slice(0, 8)}
                 </span>
               ) : null}
               {artifactContext.pm2Handoff ? (
                 <span style={CONTEXT_BADGE_STYLE}>
-                  PM2 Handoff #{artifactContext.pm2Handoff.id.slice(0, 8)}
+                  管控层 Handoff #{artifactContext.pm2Handoff.id.slice(0, 8)}
                 </span>
               ) : null}
             </div>
@@ -985,7 +985,7 @@ export function TeamArtifactSection({
         ) : null}
 
         {selectedTeamId ? (
-          <TabSection title="待澄清" hint="PM1 解析 spec 时产生的澄清问题。">
+          <TabSection title="待澄清" hint="规划层解析 spec 时产生的澄清问题。">
             <ClarificationsPanel
               filterSessionId={artifactContext.pm1ArtifactSessionId ?? selectedTeamId}
             />
@@ -1004,11 +1004,11 @@ export function TeamArtifactSection({
         {hasAnyContent ? (
           <>
             <TabSection
-              title="PM1 规划链"
+              title="规划层规划链"
               hint={
                 artifactContext.pm1ArtifactSessionId
                   ? `会话 #${artifactContext.pm1ArtifactSessionId.slice(0, 8)}`
-                  : '等待 PM1 会话建立'
+                  : '等待规划层会话建立'
               }
             >
               <ArtifactChainWizard
@@ -1023,11 +1023,11 @@ export function TeamArtifactSection({
             </TabSection>
 
             <TabSection
-              title="PM2 派发包"
+              title="管控层派发包"
               hint={
                 artifactContext.pm2ArtifactSessionId
                   ? `会话 #${artifactContext.pm2ArtifactSessionId.slice(0, 8)}`
-                  : '等待 PM2 接手'
+                  : '等待管控层接手'
               }
             >
               <DispatchPackageView
@@ -1051,7 +1051,7 @@ export function TeamArtifactSection({
               hint={
                 artifactContext.pm2ArtifactSessionId
                   ? `会话 #${artifactContext.pm2ArtifactSessionId.slice(0, 8)}`
-                  : '等待 PM2 评审完成'
+                  : '等待管控层评审完成'
               }
             >
               <ReviewReportView
@@ -1066,7 +1066,7 @@ export function TeamArtifactSection({
           <EmptyState
             emoji="🪵"
             title="当前还没有可读产物"
-            description="这通常表示 handoff 仍在早期阶段，或当前聚焦节点还没进入 PM1 / PM2 的产物生成区。"
+            description="这通常表示 handoff 仍在早期阶段，或当前聚焦节点还没进入规划 / 管控层的产物生成区。"
             action={
               <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'center' }}>
                 <button

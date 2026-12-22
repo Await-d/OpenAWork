@@ -224,3 +224,25 @@ describe('TeamMultiLayerFeed · 折叠执行过程的 turnActive', () => {
     expect(container.querySelector('.execution-trace-header')).not.toBeNull();
   });
 });
+
+describe('TeamMultiLayerFeed · 运行时提示消息卡片', () => {
+  it('已定稿的 ⚠️ 提示消息在 feed 里渲染成结构化卡片', () => {
+    const notice: ChatMessage = {
+      id: 'notice-1',
+      role: 'assistant',
+      content: [
+        '⚠️ PM1 规划未能完成，已停止自动重试。',
+        '',
+        '**原因**：T005 任务标题不符合格式',
+        '**下一步**：请重新发送该需求。',
+      ].join('\n'),
+    };
+    const entries = rawListToEntries([makeRawItem(notice, makeLayer({ layer: 'pm1' }))]);
+    const entry = entries[0];
+    if (!entry) throw new Error('未生成渲染 entry');
+
+    const { container } = render(<>{entry.renderContent(notice)}</>);
+    expect(container.querySelector('[data-testid="team-runtime-notice-card"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="md"]')).toBeNull();
+  });
+});

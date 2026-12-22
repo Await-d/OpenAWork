@@ -51,7 +51,7 @@ import { useCapabilityCatalog } from './templates/use-capability-catalog.js';
 import { useTemplatePreferences } from './templates/use-template-preferences.js';
 import {
   clearAllModels,
-  countAssignedModels,
+  countAssignedModelsInCatalog,
   setLayerModel,
   type ModelCandidate,
 } from './templates/model-assignment.js';
@@ -193,7 +193,7 @@ export default function TeamTemplatesPage() {
 
   /**
    * 当前模板候选模型池解析为带能力元数据的 ModelCandidate 列表。
-   * 只保留仍存在于真实 catalog 中的模型（失活模型自动剔除），供智能分配与下拉使用。
+   * 只保留仍存在于真实 catalog 中的模型（失活模型自动剔除），供智能分配（模型池）使用。
    */
   const poolCandidates = useMemo<ModelCandidate[]>(() => {
     if (draft.modelPool.length === 0) return [];
@@ -202,6 +202,15 @@ export default function TeamTemplatesPage() {
       .map((ref) => byKey.get(`${ref.providerId}::${ref.modelId}`))
       .filter((m): m is ModelCandidate => m !== undefined);
   }, [draft.modelPool, allModels]);
+
+  /**
+   * 已分配到「仍在 settings/connection 已启用目录内」模型的成员数。
+   * 目录外的绑定（provider 被禁用 / 模型被关闭）不计入，与 roster 展示口径一致。
+   */
+  const assignedModelCount = useMemo(
+    () => countAssignedModelsInCatalog(draft.memberSlots, allModels),
+    [draft.memberSlots, allModels],
+  );
 
   // Sync draft from the selected template (unless we're in create mode).
   useEffect(() => {
@@ -870,7 +879,7 @@ export default function TeamTemplatesPage() {
                 isSeed={isReadOnly}
                 busy={templateBusy}
                 modelPoolSize={poolCandidates.length}
-                assignedModelCount={countAssignedModels(draft.memberSlots)}
+                assignedModelCount={assignedModelCount}
                 memberTotal={draft.memberSlots.length}
                 onOpenModelConfig={() => setModelModalOpen(true)}
                 onChange={patchDraft}
@@ -909,7 +918,7 @@ export default function TeamTemplatesPage() {
                   <TemplateLayerRosterEditor
                     roster={draft.memberSlots}
                     editable={editorEditable}
-                    modelPool={poolCandidates}
+                    catalogModels={allModels}
                     skillOptions={skillOptions}
                     mcpOptions={mcpOptions}
                     onChange={(roster) => patchDraft({ memberSlots: roster })}
@@ -1058,6 +1067,7 @@ export default function TeamTemplatesPage() {
         roster={draft.memberSlots}
         pool={draft.modelPool}
         poolCandidates={poolCandidates}
+        catalogModels={allModels}
         strategy={draft.modelAssignStrategy}
         providers={modelProviders}
         catalogLoading={modelCatalogLoading}
@@ -1082,7 +1092,7 @@ export default function TeamTemplatesPage() {
           open
           layer={customRoleModal.layer}
           editingSlot={customRoleModal.editingSlot}
-          poolCandidates={poolCandidates}
+          catalogModels={allModels}
           skillOptions={skillOptions}
           mcpOptions={mcpOptions}
           onOptimizePrompt={handleOptimizeRolePrompt}

@@ -91,6 +91,7 @@ export function TeamRunStateBanner({
   const visual = useMemo<PhaseVisual | null>(() => {
     const map: Record<Exclude<TeamRunPhase, 'idle'>, PhaseVisual> = {
       working: { color: 'var(--accent)', icon: '🟢', title: '团队运行中', spinning: true },
+      paused: { color: 'var(--warning)', icon: '⏸', title: '团队已暂停' },
       failed: { color: DANGER, icon: '🔴', title: '出现失败' },
       completed: { color: 'var(--success)', icon: '✅', title: '团队已完成本轮' },
       disconnected: { color: 'var(--warning)', icon: '⚠', title: '实时连接断开' },
@@ -118,6 +119,9 @@ export function TeamRunStateBanner({
       ]
         .filter(Boolean)
         .join(' · ');
+      break;
+    case 'paused':
+      detail = `${run.pausedCount} 个任务已暂停，点击「恢复全部」继续${ago ? ` · 最后活动 ${ago}` : ''}`;
       break;
     case 'failed':
       detail = `${run.failedCount} 个任务失败，请到「任务 / 评审」tab 查看详情并重试${

@@ -171,6 +171,30 @@ describe('useTeamRunState', () => {
     expect(result.current.phase).toBe('working');
   });
 
+  it('全部暂停（paused 标志位）→ paused，不再算运行中', () => {
+    setConnection('connected');
+    setHandoffs([
+      entry({ id: 'a', state: 'running', paused: true, updatedAt: Date.now() }),
+      entry({ id: 'b', state: 'pending', paused: true, updatedAt: Date.now() }),
+    ]);
+    const { result } = renderHook(() => useTeamRunState());
+    expect(result.current.phase).toBe('paused');
+    expect(result.current.activeCount).toBe(0);
+    expect(result.current.pausedCount).toBe(2);
+  });
+
+  it('同时存在运行中与暂停任务时仍按运行中展示', () => {
+    setConnection('connected');
+    setHandoffs([
+      entry({ id: 'a', state: 'running', paused: true, updatedAt: Date.now() }),
+      entry({ id: 'b', state: 'running', updatedAt: Date.now() }),
+    ]);
+    const { result } = renderHook(() => useTeamRunState());
+    expect(result.current.phase).toBe('working');
+    expect(result.current.activeCount).toBe(1);
+    expect(result.current.pausedCount).toBe(1);
+  });
+
   it('有失败且无完成 → failed', () => {
     setConnection('connected');
     setHandoffs([entry({ id: 'a', state: 'failed', updatedAt: Date.now() })]);

@@ -103,7 +103,7 @@ export function LayerRoleHighlightsPanel({
     case 'pm1':
       return (
         <RolePanelShell
-          eyebrow="PM1 Planning"
+          eyebrow="规划层 Planning"
           helper="规格、计划、任务三段闭环是否完整，是判断规划层是否真正交付的核心。"
           roleLayer={roleLayer}
           title="规划阶段"
@@ -119,7 +119,7 @@ export function LayerRoleHighlightsPanel({
     case 'reviewer':
       return (
         <RolePanelShell
-          eyebrow="PM2 Review"
+          eyebrow="管控层 Review"
           helper="先看评审报告，再判断是否具备回退、重派或升级到用户的依据。"
           roleLayer={roleLayer}
           title="评审焦点"

@@ -450,9 +450,9 @@ function formatLayerLabel(layer: string): string {
     case 'reception':
       return '接待';
     case 'pm1':
-      return 'PM1';
+      return '规划层';
     case 'pm2':
-      return 'PM2';
+      return '管控层';
     case 'executor':
       return '执行';
     case 'tester':

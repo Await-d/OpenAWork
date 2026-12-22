@@ -137,10 +137,12 @@ export function useTeamMiddleArea({
 
   // 当前输入建议上下文
   const suggestionContext = useMemo<SuggestionContext>(() => {
+    // 新一轮已经在跑时优先提示运行态：上一轮的失败记录还在，但用户刚重新发送
+    // 需求后不应继续顶着「失败建议」。
+    if (effectiveMode === 'running') return 'running';
+    if (effectiveMode === 'paused') return 'clarifying';
     if (failedTaskCount > 0) return 'failure';
     if (effectiveMode === 'idle') return 'idle';
-    if (effectiveMode === 'paused') return 'clarifying';
-    if (effectiveMode === 'running') return 'running';
     return 'default';
   }, [effectiveMode, failedTaskCount]);
 
@@ -154,6 +156,16 @@ export function useTeamMiddleArea({
   }, [failedTaskCount]);
 
   const [retryingFailed, setRetryingFailed] = useState(false);
+  const recoverableFailedHandoffs = useMemo(
+    () =>
+      scopedHandoffs.filter(
+        (handoff) =>
+          handoff.state === 'failed' &&
+          handoff.reviewDispositionHandled !== true &&
+          handoff.recoverableFailure === true,
+      ),
+    [scopedHandoffs],
+  );
 
   const handleRetryFailed = useCallback(async () => {
     if (
@@ -173,15 +185,36 @@ export function useTeamMiddleArea({
         toast(`重试失败：${message}`, 'error');
       },
       run: async () => {
-        await teamClient.resumeAllRuntimeSessions(accessToken, selectedTeamId);
+        // failed 派发的重试入口是 remediation（retryFailedHandoff），不是 resume-all：
+        // resume-all 只恢复 paused 的 handoff，对 failed 一条都不会动，点了等于没反应。
+        if (recoverableFailedHandoffs.length > 0) {
+          const result = await teamClient.runRuntimeAlertRemediation(
+            accessToken,
+            'handoff-failure',
+            { sessionId: selectedTeamId },
+          );
+          refreshWorkspaceSnapshot();
+          if (result.resetCount > 0) {
+            toast(`已提交 ${result.resetCount} 个失败任务重试请求，正在断点续传…`, 'success');
+          } else {
+            toast('失败任务暂不可自动重试，请重新发送需求或重新规划。', 'warning');
+          }
+          return;
+        }
+        const result = await teamClient.resumeAllRuntimeSessions(accessToken, selectedTeamId);
         refreshWorkspaceSnapshot();
-        toast('已提交失败任务重试请求，正在断点续传…', 'success');
+        if (result.resumedHandoffCount > 0 || result.resumedSessionCount > 0) {
+          toast('已提交恢复请求，正在断点续传…', 'success');
+        } else {
+          toast('没有可自动重试的失败任务，请重新发送需求或重新规划。', 'warning');
+        }
       },
     });
   }, [
     accessToken,
     isSelectedSharedSession,
     pauseResumeBusy,
+    recoverableFailedHandoffs,
     refreshWorkspaceSnapshot,
     selectedTeamId,
     teamClient,

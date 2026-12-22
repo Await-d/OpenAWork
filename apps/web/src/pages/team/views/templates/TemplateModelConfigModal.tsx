@@ -11,7 +11,7 @@
  * 因此弹窗本身只需要一个「完成」按钮关闭即可，无需独立的提交 / 取消。
  */
 
-import { type CSSProperties, useEffect } from 'react';
+import { type CSSProperties, useEffect, useMemo } from 'react';
 import { TEAM_RUNTIME_LAYER_ORDER, type FixedTeamMemberSlot } from '@openAwork/shared';
 import type {
   WorkflowTeamTemplateModelRef,
@@ -23,7 +23,8 @@ import { TemplateModelPoolPicker } from './TemplateModelPoolPicker.js';
 import { ModelSelect } from './ModelSelect.js';
 import {
   MODEL_STRATEGY_OPTIONS,
-  countAssignedModels,
+  countAssignedModelsInCatalog,
+  modelRefKey,
   setLayerModel,
   setLayerThinking,
   setSlotModel,
@@ -41,6 +42,8 @@ interface Props {
   roster: FixedTeamMemberSlot[];
   pool: WorkflowTeamTemplateModelRef[];
   poolCandidates: ModelCandidate[];
+  /** 已启用模型目录（settings/connection 已启用的 provider + 已启用的 model）。 */
+  catalogModels: ModelCandidate[];
   strategy: WorkflowTeamTemplateModelStrategy;
   providers: ChatSettingsProvider[];
   catalogLoading: boolean;
@@ -88,6 +91,7 @@ export function TemplateModelConfigModal({
   roster,
   pool,
   poolCandidates,
+  catalogModels,
   strategy,
   providers,
   catalogLoading,
@@ -111,11 +115,17 @@ export function TemplateModelConfigModal({
     return () => document.removeEventListener('keydown', onKey);
   }, [open, onClose]);
 
+  const catalogByKey = useMemo(
+    () => new Map(catalogModels.map((model) => [modelRefKey(model), model])),
+    [catalogModels],
+  );
+
   if (!open) return null;
 
   const total = roster.length;
-  const assignedCount = countAssignedModels(roster);
+  const assignedCount = countAssignedModelsInCatalog(roster, catalogModels);
   const poolEmpty = poolCandidates.length === 0;
+  const catalogEmpty = catalogModels.length === 0;
   const grouped = groupRosterByLayer(roster);
 
   return (
@@ -192,7 +202,9 @@ export function TemplateModelConfigModal({
           <section style={{ display: 'grid', gap: 8 }}>
             <div style={{ display: 'flex', alignItems: 'baseline', gap: 8 }}>
               <span style={SECTION_TITLE}>① 模型池</span>
-              <span style={SECTION_HINT}>从已启用的 Provider 勾选参与分配的候选模型</span>
+              <span style={SECTION_HINT}>
+                从「设置 → 连接」已添加的渠道勾选参与分配的候选模型（同名模型按渠道分别列出）
+              </span>
             </div>
             <TemplateModelPoolPicker
               providers={providers}
@@ -295,9 +307,9 @@ export function TemplateModelConfigModal({
               <span style={SECTION_TITLE}>③ 按层 / 按成员微调</span>
               <span style={SECTION_HINT}>「整层统一」覆盖全层；也可逐个成员单独指定</span>
             </div>
-            {poolEmpty ? (
+            {catalogEmpty ? (
               <span style={{ fontSize: 11, color: 'var(--fg-muted)' }}>
-                勾选模型池后即可在此微调。
+                未检测到已启用的模型。请先在「设置 → 连接」里配置并启用模型。
               </span>
             ) : (
               <div style={{ display: 'grid', gap: 10 }}>
@@ -305,22 +317,36 @@ export function TemplateModelConfigModal({
                   const layerSlots = grouped.get(layer) ?? [];
                   if (layerSlots.length === 0) return null;
                   const meta = TEAM_LAYER_META[layer];
-                  const layerModelKeys = new Set(
-                    layerSlots.map((s) => (s.modelId ? `${s.providerId ?? ''}::${s.modelId}` : '')),
+                  // 只把仍在已启用目录内的绑定视为有效；失效绑定按未绑定展示。
+                  const layerBoundModels = layerSlots.map((s) =>
+                    s.modelId
+                      ? catalogByKey.get(
+                          modelRefKey({ providerId: s.providerId, modelId: s.modelId }),
+                        )
+                      : undefined,
                   );
-                  const uniformLayerModel: ModelAssignment | null =
-                    layerModelKeys.size === 1 && layerSlots[0]?.modelId
-                      ? {
-                          providerId: layerSlots[0]!.providerId ?? '',
-                          modelId: layerSlots[0]!.modelId!,
-                          ...(typeof layerSlots[0]!.thinkingEnabled === 'boolean'
-                            ? { thinkingEnabled: layerSlots[0]!.thinkingEnabled }
-                            : {}),
-                          ...(layerSlots[0]!.reasoningEffort
-                            ? { reasoningEffort: layerSlots[0]!.reasoningEffort }
-                            : {}),
-                        }
-                      : null;
+                  const uniformCandidate = layerBoundModels[0];
+                  const isUniform =
+                    uniformCandidate !== undefined &&
+                    layerBoundModels.every(
+                      (m) =>
+                        m !== undefined &&
+                        m.providerId === uniformCandidate.providerId &&
+                        m.modelId === uniformCandidate.modelId,
+                    );
+                  const layerHasValidBinding = layerBoundModels.some((m) => m !== undefined);
+                  const uniformLayerModel: ModelAssignment | null = isUniform
+                    ? {
+                        providerId: uniformCandidate.providerId,
+                        modelId: uniformCandidate.modelId,
+                        ...(typeof layerSlots[0]!.thinkingEnabled === 'boolean'
+                          ? { thinkingEnabled: layerSlots[0]!.thinkingEnabled }
+                          : {}),
+                        ...(layerSlots[0]!.reasoningEffort
+                          ? { reasoningEffort: layerSlots[0]!.reasoningEffort }
+                          : {}),
+                      }
+                    : null;
                   return (
                     <div
                       key={layer}
@@ -354,11 +380,9 @@ export function TemplateModelConfigModal({
                         <span style={{ fontSize: 9, color: 'var(--fg-muted)' }}>整层统一</span>
                         <ModelSelect
                           value={uniformLayerModel}
-                          options={poolCandidates}
+                          options={catalogModels}
                           editable={editable}
-                          placeholder={
-                            layerSlots.some((s) => s.modelId) ? '混合（逐成员）' : '选择…'
-                          }
+                          placeholder={layerHasValidBinding ? '混合（逐成员）' : '选择…'}
                           onChange={(assignment) =>
                             onChangeRoster(setLayerModel(roster, layer, assignment))
                           }
@@ -402,67 +426,74 @@ export function TemplateModelConfigModal({
                           borderTop: '1px solid var(--border-subtle)',
                         }}
                       >
-                        {layerSlots.map((slot) => (
-                          <div
-                            key={slot.id}
-                            style={{ display: 'flex', alignItems: 'center', gap: 8 }}
-                          >
-                            <span
-                              style={{
-                                flex: 1,
-                                minWidth: 0,
-                                fontSize: 11,
-                                color: 'var(--fg-default)',
-                                overflow: 'hidden',
-                                textOverflow: 'ellipsis',
-                                whiteSpace: 'nowrap',
-                              }}
-                              title={slot.displayName}
+                        {layerSlots.map((slot) => {
+                          const slotCatalogModel = slot.modelId
+                            ? catalogByKey.get(
+                                modelRefKey({ providerId: slot.providerId, modelId: slot.modelId }),
+                              )
+                            : undefined;
+                          return (
+                            <div
+                              key={slot.id}
+                              style={{ display: 'flex', alignItems: 'center', gap: 8 }}
                             >
-                              {slot.displayName || SPECIALTY_LABEL[slot.specialty]}
-                            </span>
-                            <ModelSelect
-                              value={
-                                slot.modelId
-                                  ? {
-                                      providerId: slot.providerId ?? '',
-                                      modelId: slot.modelId,
-                                      ...(typeof slot.thinkingEnabled === 'boolean'
-                                        ? { thinkingEnabled: slot.thinkingEnabled }
-                                        : {}),
-                                      ...(slot.reasoningEffort
-                                        ? { reasoningEffort: slot.reasoningEffort }
-                                        : {}),
-                                    }
-                                  : null
-                              }
-                              options={poolCandidates}
-                              editable={editable}
-                              placeholder="默认（自动解析）"
-                              onChange={(assignment) =>
-                                onChangeRoster(setSlotModel(roster, slot.id, assignment))
-                              }
-                              style={{ minWidth: 200 }}
-                            />
-                            <ThinkingConfigControl
-                              value={
-                                typeof slot.thinkingEnabled === 'boolean'
-                                  ? {
-                                      thinkingEnabled: slot.thinkingEnabled,
-                                      ...(slot.reasoningEffort
-                                        ? { reasoningEffort: slot.reasoningEffort }
-                                        : {}),
-                                    }
-                                  : null
-                              }
-                              editable={editable}
-                              compact
-                              onChange={(thinking) =>
-                                onChangeRoster(setSlotThinking(roster, slot.id, thinking))
-                              }
-                            />
-                          </div>
-                        ))}
+                              <span
+                                style={{
+                                  flex: 1,
+                                  minWidth: 0,
+                                  fontSize: 11,
+                                  color: 'var(--fg-default)',
+                                  overflow: 'hidden',
+                                  textOverflow: 'ellipsis',
+                                  whiteSpace: 'nowrap',
+                                }}
+                                title={slot.displayName}
+                              >
+                                {slot.displayName || SPECIALTY_LABEL[slot.specialty]}
+                              </span>
+                              <ModelSelect
+                                value={
+                                  slotCatalogModel
+                                    ? {
+                                        providerId: slotCatalogModel.providerId,
+                                        modelId: slotCatalogModel.modelId,
+                                        ...(typeof slot.thinkingEnabled === 'boolean'
+                                          ? { thinkingEnabled: slot.thinkingEnabled }
+                                          : {}),
+                                        ...(slot.reasoningEffort
+                                          ? { reasoningEffort: slot.reasoningEffort }
+                                          : {}),
+                                      }
+                                    : null
+                                }
+                                options={catalogModels}
+                                editable={editable}
+                                placeholder="默认（自动解析）"
+                                onChange={(assignment) =>
+                                  onChangeRoster(setSlotModel(roster, slot.id, assignment))
+                                }
+                                style={{ minWidth: 200 }}
+                              />
+                              <ThinkingConfigControl
+                                value={
+                                  typeof slot.thinkingEnabled === 'boolean'
+                                    ? {
+                                        thinkingEnabled: slot.thinkingEnabled,
+                                        ...(slot.reasoningEffort
+                                          ? { reasoningEffort: slot.reasoningEffort }
+                                          : {}),
+                                      }
+                                    : null
+                                }
+                                editable={editable}
+                                compact
+                                onChange={(thinking) =>
+                                  onChangeRoster(setSlotThinking(roster, slot.id, thinking))
+                                }
+                              />
+                            </div>
+                          );
+                        })}
                       </div>
                     </div>
                   );

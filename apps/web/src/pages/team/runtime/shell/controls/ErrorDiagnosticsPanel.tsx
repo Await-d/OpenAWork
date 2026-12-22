@@ -19,6 +19,7 @@ import { useState, useMemo, useCallback, type CSSProperties } from 'react';
 import type { HandoffEntry } from '../../../../../stores/team/team-events.js';
 import { isHandoffDismissable } from '../../data/team-handoff-dismissability.js';
 import type { AgentTeamsSidebarTeam } from '../../data/team-runtime-types.js';
+import { TEAM_CONVERSATION_COLUMN_MAX_WIDTH } from '../../../conversation/team-conversation-column.js';
 import './error-diagnostics-panel.css';
 
 // ─── 样式 ──────────────────────────────────────────────────────────
@@ -27,10 +28,10 @@ const PANEL_ROOT_STYLE: CSSProperties = {
   display: 'flex',
   flexDirection: 'column',
   margin: '0 0 8px',
-  // 渲染在对话流尾部（内容列内）：宽度对齐对话内容列（1080），
-  // 超宽屏下不再随内容列无限拉伸。
+  // 渲染在对话流尾部（内容列内）：与 composer / 空态卡片共用同一条 860px
+  // 居中内容轴，超宽屏下不再出现诊断卡比输入框宽一截。
   width: '100%',
-  maxWidth: 1080,
+  maxWidth: TEAM_CONVERSATION_COLUMN_MAX_WIDTH,
   alignSelf: 'center',
   borderRadius: 10,
   background: 'color-mix(in srgb, var(--complement) 10%, var(--bg-overlay))',
@@ -220,8 +221,8 @@ type ErrorCategory = 'api_timeout' | 'syntax_error' | 'tool_binding' | 'unknown'
 const LAYER_LABELS: Record<string, string> = {
   user: '用户',
   reception: '接待',
-  pm1: 'PM1',
-  pm2: 'PM2',
+  pm1: '规划层',
+  pm2: '管控层',
   executor: '执行',
   tester: '测试',
   reviewer: '评审',
@@ -302,6 +303,11 @@ export function ErrorDiagnosticsPanel({
   );
   const failedHandoffCount = visibleFailedHandoffs.length;
   const totalFailed = Math.max(taskFailedCount, failedHandoffCount);
+  // 只有可恢复失败才能走「一键重试」（后端 retryFailedHandoff 会拒绝不可恢复项）。
+  // 没有可恢复项时不渲染重试按钮，避免点下去什么都不发生还提示成功。
+  const hasRetryableFailure = visibleFailedHandoffs.some(
+    (handoff) => handoff.recoverableFailure === true,
+  );
 
   const errorGroups = useMemo<ErrorGroup[]>(() => {
     const groups = new Map<ErrorCategory, ErrorItem[]>();
@@ -391,7 +397,7 @@ export function ErrorDiagnosticsPanel({
         </span>
         <span style={HEADER_TITLE_STYLE}>错误诊断简报</span>
         <span style={HEADER_COUNT_STYLE}>{totalFailed}</span>
-        {onRetryFailed ? (
+        {onRetryFailed && (visibleFailedHandoffs.length === 0 || hasRetryableFailure) ? (
           <button
             type="button"
             style={{

@@ -9,7 +9,7 @@
  *   - 只读模式仅展示已选 chip，无任何控制
  */
 
-import { type CSSProperties, useEffect, useRef, useState } from 'react';
+import { type CSSProperties, useEffect, useMemo, useRef, useState } from 'react';
 import { isImeComposingKeyboardEvent } from '@openAwork/shared-ui';
 import {
   TEAM_RUNTIME_LAYER_ORDER,
@@ -32,7 +32,7 @@ import {
   specialtyOptionsForLayer,
   toggleSpecialty,
 } from './template-roster-state.js';
-import type { ModelCandidate } from './model-assignment.js';
+import { modelRefKey, type ModelCandidate } from './model-assignment.js';
 
 /** 能力选项（skill / mcp）的最小形状，避免直接耦合 hook 类型。 */
 export interface CapabilityRef {
@@ -46,8 +46,11 @@ const ALL_TOOLS = ['read', 'write', 'shell', 'lsp', 'test', 'review', 'web', 'de
 interface Props {
   roster: FixedTeamMemberSlot[];
   editable: boolean;
-  /** 候选模型池（解析自模板 modelPool），仅用于在 chip 上回显已分配模型的名称。 */
-  modelPool?: ModelCandidate[];
+  /**
+   * 已启用模型目录（settings/connection 已启用的 provider + 已启用的 model）。
+   * 仅用于回显绑定名称并过滤不可用绑定：目录里找不到的绑定按「默认模型」处理。
+   */
+  catalogModels?: ModelCandidate[];
   /** 可绑定的能力目录（已安装/启用），用于成员 ⚙ 浮层里管理 skills / mcp 默认绑定。 */
   skillOptions?: CapabilityRef[];
   mcpOptions?: CapabilityRef[];
@@ -115,7 +118,7 @@ interface DetailAnchor {
 export function TemplateLayerRosterEditor({
   roster,
   editable,
-  modelPool = [],
+  catalogModels = [],
   skillOptions = [],
   mcpOptions = [],
   onChange,
@@ -127,6 +130,10 @@ export function TemplateLayerRosterEditor({
   const grouped = groupRosterByLayer(roster);
   const selectedKeys = new Set(roster.map((slot) => slotKey(slot.layer, slot.specialty)));
   const [detail, setDetail] = useState<DetailAnchor | null>(null);
+  const catalogByKey = useMemo(
+    () => new Map(catalogModels.map((model) => [modelRefKey(model), model])),
+    [catalogModels],
+  );
 
   function emit(next: FixedTeamMemberSlot[]) {
     onChange?.(next);
@@ -163,23 +170,30 @@ export function TemplateLayerRosterEditor({
         const presetVisible = visibleSpecialties.filter((s) => s !== 'custom');
 
         // 该层模型绑定概览：全部默认 / 统一某模型 / 混合。
-        const boundSlots = layerSlots.filter((s) => s.modelId);
+        // 只统计仍在已启用目录内的绑定；已禁用 / 已关闭的模型按未绑定展示。
+        const boundModels = layerSlots
+          .map((slot) =>
+            slot.modelId
+              ? catalogByKey.get(
+                  modelRefKey({ providerId: slot.providerId, modelId: slot.modelId }),
+                )
+              : undefined,
+          )
+          .filter((model): model is ModelCandidate => model !== undefined);
         const layerModelSummary = ((): { text: string; tone: 'default' | 'uniform' | 'mixed' } => {
           if (selectedCount === 0) return { text: '', tone: 'default' };
-          if (boundSlots.length === 0) return { text: '模型：默认解析', tone: 'default' };
-          const keys = new Set(boundSlots.map((s) => `${s.providerId ?? ''}::${s.modelId}`));
-          if (boundSlots.length === selectedCount && keys.size === 1) {
-            const m = modelPool.find(
-              (c) =>
-                c.modelId === boundSlots[0]!.modelId && c.providerId === boundSlots[0]!.providerId,
-            );
+          if (boundModels.length === 0) return { text: '模型：默认解析', tone: 'default' };
+          const keys = new Set(boundModels.map((model) => modelRefKey(model)));
+          if (boundModels.length === selectedCount && keys.size === 1) {
+            const only = boundModels[0]!;
+            // 带上渠道名：同一模型可能存在于多个渠道，只显示 label 无法区分。
             return {
-              text: `模型：${m?.label ?? boundSlots[0]!.modelId}`,
+              text: `模型：${only.providerName} · ${only.label}`,
               tone: 'uniform',
             };
           }
           return {
-            text: `模型：混合（${boundSlots.length}/${selectedCount} 已指定）`,
+            text: `模型：混合（${boundModels.length}/${selectedCount} 已指定）`,
             tone: 'mixed',
           };
         })();
@@ -309,13 +323,13 @@ export function TemplateLayerRosterEditor({
                   const key = slotKey(layer, specialty);
                   const selected = selectedKeys.has(key);
                   const slot = layerSlots.find((s) => s.specialty === specialty);
-                  const poolMatch = slot?.modelId
-                    ? modelPool.find(
-                        (m) => m.modelId === slot.modelId && m.providerId === slot.providerId,
+                  const catalogMatch = slot?.modelId
+                    ? catalogByKey.get(
+                        modelRefKey({ providerId: slot.providerId, modelId: slot.modelId }),
                       )
                     : undefined;
-                  const modelLabel = slot?.modelId ? (poolMatch?.label ?? slot.modelId) : undefined;
-                  const providerName = poolMatch?.providerName ?? slot?.providerId;
+                  const modelLabel = catalogMatch?.label;
+                  const providerName = catalogMatch?.providerName;
                   return (
                     <SpecialtyChip
                       key={specialty}
@@ -337,13 +351,13 @@ export function TemplateLayerRosterEditor({
 
                 {/* 自定义角色卡（同层可多个） */}
                 {customSlots.map((slot) => {
-                  const poolMatch = slot.modelId
-                    ? modelPool.find(
-                        (m) => m.modelId === slot.modelId && m.providerId === slot.providerId,
+                  const catalogMatch = slot.modelId
+                    ? catalogByKey.get(
+                        modelRefKey({ providerId: slot.providerId, modelId: slot.modelId }),
                       )
                     : undefined;
-                  const modelLabel = slot.modelId ? (poolMatch?.label ?? slot.modelId) : undefined;
-                  const providerName = poolMatch?.providerName ?? slot.providerId;
+                  const modelLabel = catalogMatch?.label;
+                  const providerName = catalogMatch?.providerName;
                   return (
                     <CustomRoleCard
                       key={slot.id}

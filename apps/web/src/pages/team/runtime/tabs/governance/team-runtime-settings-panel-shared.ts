@@ -13,8 +13,8 @@ export const ROLE_LAYER_ORDER: readonly SoulRoleLayer[] = [
 
 export const ROLE_LAYER_LABEL: Record<SoulRoleLayer, string> = {
   reception: '接待',
-  pm1: '任务规划 PM1',
-  pm2: '开发管控 PM2',
+  pm1: '任务规划层',
+  pm2: '开发管控层',
   executor: '执行',
   reviewer: '评审',
 };

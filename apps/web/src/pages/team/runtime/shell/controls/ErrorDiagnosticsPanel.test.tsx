@@ -287,4 +287,38 @@ describe('ErrorDiagnosticsPanel 逐项关闭', () => {
 
     expect(screen.getByText(/3 个任务执行失败/)).toBeTruthy();
   });
+
+  it('没有可恢复失败项时不渲染「一键重试」按钮（避免点了无反应）', () => {
+    const onRetryFailed = vi.fn();
+    render(
+      <ErrorDiagnosticsPanel
+        failedHandoffs={[PM1_FAILURE]}
+        selectedTeam={null}
+        onRetryFailed={onRetryFailed}
+      />,
+    );
+
+    expect(screen.queryByRole('button', { name: '一键重试失败任务' })).toBeNull();
+  });
+
+  it('存在可恢复失败项时渲染「一键重试」按钮并触发回调', () => {
+    const onRetryFailed = vi.fn();
+    const recoverableFailure = makeFailedHandoff({
+      id: 'handoff-pm1-recoverable',
+      toRoleLayer: 'pm1',
+      failureReason: '网络抖动，等待自动重试。',
+      recoverableFailure: true,
+    });
+    render(
+      <ErrorDiagnosticsPanel
+        failedHandoffs={[recoverableFailure]}
+        selectedTeam={null}
+        onRetryFailed={onRetryFailed}
+      />,
+    );
+
+    const retryButton = screen.getByRole('button', { name: '一键重试失败任务' });
+    fireEvent.click(retryButton);
+    expect(onRetryFailed).toHaveBeenCalledTimes(1);
+  });
 });

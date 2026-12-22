@@ -34,7 +34,7 @@ describe('LayerSummarySidebar', () => {
 
     expect(screen.getByText('规划链摘要')).toBeTruthy();
     expect(screen.getByText('本层重点 · 规划完整度')).toBeTruthy();
-    expect(screen.getByText('PM1 Planning')).toBeTruthy();
+    expect(screen.getByText('规划层 Planning')).toBeTruthy();
     expect(screen.getByText('规划讨论线索')).toBeTruthy();
     expect(screen.getByText('规划产物链')).toBeTruthy();
     expect(screen.getByText('规划阶段')).toBeTruthy();
@@ -75,7 +75,7 @@ describe('LayerSummarySidebar', () => {
 
     expect(screen.getByText('评审链摘要')).toBeTruthy();
     expect(screen.getByText('本层重点 · 评审结论')).toBeTruthy();
-    expect(screen.getByText('PM2 Review')).toBeTruthy();
+    expect(screen.getByText('管控层 Review')).toBeTruthy();
     expect(screen.getByText('评审判断线索')).toBeTruthy();
     expect(screen.getByText('评审主结论')).toBeTruthy();
     expect(screen.getByText('评审依据')).toBeTruthy();

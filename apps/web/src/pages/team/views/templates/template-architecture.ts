@@ -37,14 +37,14 @@ export const TEAM_LAYER_META: Record<TeamRuntimeLayer, LayerMeta> = {
   },
   pm1: {
     key: 'pm1',
-    label: 'PM1 规划层',
+    label: '规划层',
     caption: 'spec / plan / tasks 多步精炼',
     color: 'var(--accent)',
     tint: 'color-mix(in oklch, var(--accent) 12%, transparent)',
   },
   pm2: {
     key: 'pm2',
-    label: 'PM2 管控层',
+    label: '管控层',
     caption: 'Constitution Check · 拆分派发',
     color: 'var(--warning)',
     tint: 'color-mix(in oklch, var(--warning) 12%, transparent)',

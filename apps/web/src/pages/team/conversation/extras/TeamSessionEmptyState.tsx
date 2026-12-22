@@ -22,6 +22,7 @@ import { useState } from 'react';
 import type { CSSProperties } from 'react';
 import { TEAM_RUNTIME_LAYER_LABELS, TEAM_RUNTIME_LAYER_ORDER } from '@openAwork/shared';
 import type { TeamRuntimeLayer } from '@openAwork/shared';
+import { TEAM_CONVERSATION_COLUMN_MAX_WIDTH } from '../team-conversation-column.js';
 
 export interface TeamSessionEmptyStateProps {
   /** session 的 role_layer（来自 sessions 表）。null 时显示通用文案。 */
@@ -220,10 +221,12 @@ const SPINNER_STYLE: CSSProperties = {
 const RECEPTION_CARD_STYLE: CSSProperties = {
   display: 'grid',
   gap: 12,
-  margin: '20px auto 24px',
-  padding: '24px 28px',
+  margin: '0 auto',
+  padding: '20px 24px',
   width: '100%',
-  maxWidth: 1280,
+  // 与输入区（.chat-composer__inner 的 860px）同宽同轴：空态卡片、引导条、
+  // composer 收在同一条居中内容轴上，宽屏下不再出现卡片比输入框宽一大截。
+  maxWidth: TEAM_CONVERSATION_COLUMN_MAX_WIDTH,
   borderRadius: 16,
   border: '1px solid color-mix(in srgb, var(--accent) 28%, transparent)',
   background: 'color-mix(in srgb, var(--accent) 5%, var(--bg-overlay))',
@@ -233,7 +236,7 @@ const CARD_HEADER_STYLE: CSSProperties = {
   display: 'flex',
   flexDirection: 'column',
   gap: 6,
-  maxWidth: 760,
+  maxWidth: '100%',
 };
 
 const CARD_BADGE_STYLE: CSSProperties = {
@@ -275,7 +278,8 @@ const SECTION_LABEL_STYLE: CSSProperties = {
 
 const ROLE_GRID_STYLE: CSSProperties = {
   display: 'grid',
-  gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))',
+  // 860 宽卡片（内宽 ~812）下 5 个核心角色恰好排成一行；窄屏自动折行。
+  gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))',
   gap: 8,
 };
 

@@ -288,6 +288,9 @@ const SINGLE_ACTIONS_STYLE: CSSProperties = {
   alignItems: 'center',
   gap: 8,
   flexShrink: 0,
+  // 合并态（子 tab 紧跟主 tab）时仍把 3D / 运行胶囊推到行尾，避免整行右侧
+  // 留白失衡；非合并态主 tab 组本身会 grow，这条不会改变布局。
+  marginLeft: 'auto',
 };
 
 /** 合并态：主 tab 组不再吸收剩余空间，让子 tab 组紧跟其后。 */
