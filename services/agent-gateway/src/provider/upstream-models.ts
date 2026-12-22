@@ -15,7 +15,7 @@
  *   - 只读:该模块不写库、不改配置,合并进模型列表由调用方决定。
  */
 
-import type { AIModelConfig, AIProvider } from '@openAwork/agent-core';
+import type { AIModelConfig, AIProvider, UpstreamPrefixRule } from '@openAwork/agent-core';
 import { resolveModelRouteFromProvider } from './model-router.js';
 import { classifyUpstreamError } from './retry-classify.js';
 
@@ -71,6 +71,8 @@ export interface UpstreamModelsResult {
 
 export interface FetchUpstreamModelsInput {
   provider: AIProvider;
+  /** 用户级全局前缀规则；与真实聊天链路同口径解析协议。 */
+  globalUpstreamPrefixRules?: readonly UpstreamPrefixRule[];
   /** wall-clock 超时(毫秒),默认 20s。 */
   timeoutMs?: number;
 }
@@ -282,10 +284,15 @@ export async function fetchUpstreamModels(
   input: FetchUpstreamModelsInput,
 ): Promise<UpstreamModelsResult> {
   // 传一个哨兵 modelId:该函数只用它做协议/路由解析,不要求模型存在于列表。
-  const route = resolveModelRouteFromProvider(input.provider, 'default', {
-    maxTokens: 1,
-    temperature: 0,
-  });
+  const route = resolveModelRouteFromProvider(
+    input.provider,
+    'default',
+    {
+      maxTokens: 1,
+      temperature: 0,
+    },
+    { globalUpstreamPrefixRules: input.globalUpstreamPrefixRules },
+  );
   const protocol = route.upstreamProtocol;
   const modelsUrl = buildModelsUrl(route.apiBaseUrl);
 

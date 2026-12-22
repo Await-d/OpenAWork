@@ -3,11 +3,15 @@ import type {
   AIProvider,
   ActiveSelection,
   ProviderType,
+  UpstreamPrefixRule,
 } from '@openAwork/agent-core';
 import {
   MAX_PRICE_PER_MILLION,
   ProviderManagerImpl,
   PROVIDER_CATALOG,
+  RECOMMENDED_UPSTREAM_PREFIX_RULES,
+  cloneUpstreamPrefixRules,
+  normalizeStoredUpstreamPrefixRules,
 } from '@openAwork/agent-core';
 import {
   DEFAULT_IMAGE_GENERATION_SIZE,
@@ -33,6 +37,14 @@ const providerTypeSchema = z.custom<ProviderType>(
     typeof value === 'string' && PROVIDER_TYPE_SET.has(value as ProviderType),
   { message: 'Unknown provider type' },
 );
+
+export const upstreamPrefixRuleSchema = z.object({
+  prefix: z.string(),
+  protocol: z.enum(['chat_completions', 'responses', 'anthropic_messages']),
+  enabled: z.boolean(),
+});
+
+export const upstreamPrefixRulesSchema = z.array(upstreamPrefixRuleSchema);
 
 const thinkingConfigSchema = z.object({
   enabled: z.boolean(),
@@ -260,6 +272,7 @@ export const aiProviderSchema = z
     openaiFastMode: z.boolean().optional(),
     requestOverrides: requestOverridesSchema.optional(),
     upstreamProtocol: z.enum(['chat_completions', 'responses', 'anthropic_messages']).optional(),
+    upstreamPrefixRules: upstreamPrefixRulesSchema.optional(),
     defaultModels: z.array(aiModelConfigSchema),
     createdAt: z.string().optional(),
     updatedAt: z.string().optional(),
@@ -293,6 +306,7 @@ export const providerSettingsBodySchema = z.object({
   imageGenerationDefaults: imageGenerationDefaultsSchema.optional(),
   subagentModelPolicy: subagentModelPolicySchema.optional(),
   subagentLimits: subagentLimitsSchema.optional(),
+  upstreamPrefixRules: upstreamPrefixRulesSchema.optional(),
 });
 
 export const providerSettingsQuerySchema = z.object({
@@ -436,6 +450,19 @@ export const parseStoredImageGenerationDefaults = (
   }
 
   return { ...DEFAULT_IMAGE_GENERATION_DEFAULTS };
+};
+
+/**
+ * 解析已落库的全局前缀规则：
+ * - 非数组 / 缺失 → 默认推荐规则（新用户开箱即用）；
+ * - 空数组 → 保持为空（用户显式关闭全局规则）。
+ */
+export const parseStoredGlobalUpstreamPrefixRules = (raw: unknown): UpstreamPrefixRule[] => {
+  const normalized = normalizeStoredUpstreamPrefixRules(raw);
+  if (normalized) {
+    return normalized;
+  }
+  return cloneUpstreamPrefixRules(RECOMMENDED_UPSTREAM_PREFIX_RULES);
 };
 
 export const parseStoredSubagentModelPolicy = (raw: unknown): SubagentModelPolicy => {

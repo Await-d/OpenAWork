@@ -1,5 +1,14 @@
-import { buildRequestOverrides, getAllBuiltinPresets } from '@openAwork/agent-core';
-import type { AIModelConfig, AIProvider, RequestOverrides } from '@openAwork/agent-core';
+import {
+  buildRequestOverrides,
+  getAllBuiltinPresets,
+  resolveUpstreamPrefixProtocol,
+} from '@openAwork/agent-core';
+import type {
+  AIModelConfig,
+  AIProvider,
+  RequestOverrides,
+  UpstreamPrefixRule,
+} from '@openAwork/agent-core';
 import { z } from 'zod';
 import { resolveUpstreamProtocol } from '../routes/upstream-protocol.js';
 import type { UpstreamProtocol } from '../routes/upstream-protocol.js';
@@ -251,7 +260,10 @@ const applyProviderRequestHooks = (
   };
 };
 
-export function resolveModelRoute(request: ModelRequest): ModelRouteConfig {
+export function resolveModelRoute(
+  request: ModelRequest,
+  options?: ModelRouteResolutionOptions,
+): ModelRouteConfig {
   const model =
     request.model === DEFAULT_MODEL_SENTINEL
       ? (globalThis.process?.env['AI_DEFAULT_MODEL'] ?? DEFAULT_FALLBACK_MODEL)
@@ -280,15 +292,21 @@ export function resolveModelRoute(request: ModelRequest): ModelRouteConfig {
         : getOpenAiBaseUrl()),
   );
 
-  // 方案 5：插件优先解析协议，fallback 到原有逻辑
+  // 协议优先级：全局前缀规则 > 插件 resolve.protocol > 通用启发式。
+  // env fallback 没有具体 provider 实例，因此不存在 Provider 覆盖规则。
   const upstreamProtocol =
+    resolveUpstreamPrefixProtocol({
+      modelId: model,
+      globalRules: options?.globalUpstreamPrefixRules,
+    })?.protocol ??
     (providerType && builtinProvider
       ? runHookFirst('resolve.protocol', providerType, {
           model,
           provider: builtinProvider,
           baseUrl: rawApiBaseUrl,
         })
-      : undefined) ?? resolveUpstreamProtocol({ model, providerType, baseUrl: rawApiBaseUrl });
+      : undefined) ??
+    resolveUpstreamProtocol({ model, providerType, baseUrl: rawApiBaseUrl });
   const apiBaseUrl = normalizeRuntimeBaseUrl(providerType, rawApiBaseUrl, upstreamProtocol);
 
   // 方案 5：插件优先解析 API key，fallback 到原有逻辑
@@ -328,10 +346,19 @@ export function resolveModelRoute(request: ModelRequest): ModelRouteConfig {
   };
 }
 
+export interface ModelRouteResolutionOptions {
+  /**
+   * 用户级全局前缀规则（方案 C）。Provider 覆盖规则从 `provider.upstreamPrefixRules` 读取，
+   * 整层优先于这里传入的全局规则；未传时只应用 Provider 覆盖规则。
+   */
+  globalUpstreamPrefixRules?: readonly UpstreamPrefixRule[];
+}
+
 export function resolveModelRouteFromProvider(
   provider: AIProvider,
   modelIdOrModel: string | AIModelConfig,
   request: Omit<ModelRequest, 'model'>,
+  options?: ModelRouteResolutionOptions,
 ): ModelRouteConfig {
   const modelId = typeof modelIdOrModel === 'string' ? modelIdOrModel : modelIdOrModel.id;
   const modelConfig =
@@ -346,9 +373,15 @@ export function resolveModelRouteFromProvider(
   const rawProviderBaseUrl =
     normalizeBaseUrl(provider.baseUrl) || resolveProviderDefaultBaseUrl(provider.type);
 
-  // 方案 5：插件优先解析协议（显式 override 仍然最优先）
+  // 协议优先级（方案 C）：显式 upstreamProtocol > Provider 覆盖规则 > 全局前缀规则
+  // > 插件 resolve.protocol > 通用启发式 > 默认 chat_completions。
   const upstreamProtocol =
     provider.upstreamProtocol ??
+    resolveUpstreamPrefixProtocol({
+      modelId,
+      providerRules: provider.upstreamPrefixRules,
+      globalRules: options?.globalUpstreamPrefixRules,
+    })?.protocol ??
     runHookFirst('resolve.protocol', provider.type, {
       model: modelId,
       provider,
@@ -407,6 +440,7 @@ export function resolveModelRouteFromProvider(
 export function resolveCompactionRoute(
   provider: AIProvider,
   modelIdOrModel: string | AIModelConfig,
+  options?: ModelRouteResolutionOptions,
 ): ModelRouteConfig {
   const modelId = typeof modelIdOrModel === 'string' ? modelIdOrModel : modelIdOrModel.id;
   const modelConfig =
@@ -421,9 +455,15 @@ export function resolveCompactionRoute(
   const rawCompactionBaseUrl =
     normalizeBaseUrl(provider.baseUrl) || resolveProviderDefaultBaseUrl(provider.type);
 
-  // 方案 5：插件优先解析协议
+  // 协议优先级（方案 C）：显式 upstreamProtocol > Provider 覆盖规则 > 全局前缀规则
+  // > 插件 resolve.protocol > 通用启发式 > 默认 chat_completions。
   const upstreamProtocol =
     provider.upstreamProtocol ??
+    resolveUpstreamPrefixProtocol({
+      modelId,
+      providerRules: provider.upstreamPrefixRules,
+      globalRules: options?.globalUpstreamPrefixRules,
+    })?.protocol ??
     runHookFirst('resolve.protocol', provider.type, {
       model: modelId,
       provider,

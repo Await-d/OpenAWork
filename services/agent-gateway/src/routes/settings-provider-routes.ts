@@ -5,6 +5,7 @@ import {
   getModelsDevData,
   getProviderCatalogUi,
   refreshModelsDevDataOrThrow,
+  refreshSub2ApiModelsDataOrThrow,
 } from '@openAwork/agent-core';
 import { parseBody, parseQuery } from '../infra/parse-request.js';
 import {
@@ -19,6 +20,7 @@ import {
   materializeProviderConfigForStorage,
   normalizeSingleProviderForTest,
   parseStoredDefaultThinking,
+  parseStoredGlobalUpstreamPrefixRules,
   parseStoredImageGenerationDefaults,
   parseStoredSubagentModelPolicy,
   providerConnectivityTestBodySchema,
@@ -27,6 +29,10 @@ import {
   providerUpstreamModelsBodySchema,
 } from '../provider/provider-config.js';
 import { resolveSubagentLimitsForUser } from '../task/subagent-limits.js';
+import {
+  loadGlobalUpstreamPrefixRules,
+  UPSTREAM_PREFIX_RULES_SETTING_KEY,
+} from '../provider/upstream-prefix-rules-store.js';
 import { startRequestWorkflow } from '../runtime/request-workflow.js';
 import type { AIProvider } from '@openAwork/agent-core';
 import { z } from 'zod';
@@ -83,6 +89,10 @@ export async function registerSettingsProviderRoutes(app: FastifyInstance): Prom
         `SELECT value FROM user_settings WHERE user_id = ? AND key = 'subagent_model_policy'`,
         [user.sub],
       );
+      const upstreamPrefixRulesRow = sqliteGet<UserSettingRow>(
+        `SELECT value FROM user_settings WHERE user_id = ? AND key = ?`,
+        [user.sub, UPSTREAM_PREFIX_RULES_SETTING_KEY],
+      );
       loadStep.succeed();
 
       const materializeStep = child('materialize');
@@ -101,6 +111,9 @@ export async function registerSettingsProviderRoutes(app: FastifyInstance): Prom
         parseStoredJson(subagentPolicyRow?.value),
       );
       const subagentLimits = resolveSubagentLimitsForUser(user.sub);
+      const upstreamPrefixRules = parseStoredGlobalUpstreamPrefixRules(
+        parseStoredJson(upstreamPrefixRulesRow?.value),
+      );
       materializeStep.succeed(undefined, { providers: providers.length });
       step.succeed(undefined, { providers: providers.length });
 
@@ -111,6 +124,7 @@ export async function registerSettingsProviderRoutes(app: FastifyInstance): Prom
         imageGenerationDefaults,
         subagentModelPolicy,
         subagentLimits,
+        upstreamPrefixRules,
       });
     },
   );
@@ -139,6 +153,10 @@ export async function registerSettingsProviderRoutes(app: FastifyInstance): Prom
         `SELECT value FROM user_settings WHERE user_id = ? AND key = 'subagent_model_policy'`,
         [user.sub],
       );
+      const upstreamPrefixRulesRow = sqliteGet<UserSettingRow>(
+        `SELECT value FROM user_settings WHERE user_id = ? AND key = ?`,
+        [user.sub, UPSTREAM_PREFIX_RULES_SETTING_KEY],
+      );
       loadSelectionStep.succeed(undefined, { found: selectionRow !== undefined });
 
       const parseStep = child('parse-body');
@@ -151,6 +169,10 @@ export async function registerSettingsProviderRoutes(app: FastifyInstance): Prom
       const subagentModelPolicy = parsed.subagentModelPolicy ?? storedSubagentPolicy;
       // 子代理数量限制：字段缺省表示「未变更」，保持已落库值（与 subagentModelPolicy 同语义）。
       const subagentLimits = parsed.subagentLimits ?? resolveSubagentLimitsForUser(user.sub);
+      const storedUpstreamPrefixRules = parseStoredGlobalUpstreamPrefixRules(
+        parseStoredJson(upstreamPrefixRulesRow?.value),
+      );
+      const upstreamPrefixRules = parsed.upstreamPrefixRules ?? storedUpstreamPrefixRules;
 
       const materializeStep = child('materialize');
       const mergedActiveSelection = mergeActiveSelectionPreservingStored({
@@ -220,6 +242,14 @@ export async function registerSettingsProviderRoutes(app: FastifyInstance): Prom
       );
       saveSubagentLimitsStep.succeed();
 
+      const saveUpstreamPrefixRulesStep = child('save-upstream-prefix-rules');
+      sqliteRun(
+        `INSERT INTO user_settings (user_id, key, value) VALUES (?, ?, ?)
+         ON CONFLICT(user_id, key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`,
+        [user.sub, UPSTREAM_PREFIX_RULES_SETTING_KEY, JSON.stringify(upstreamPrefixRules)],
+      );
+      saveUpstreamPrefixRulesStep.succeed();
+
       // 方案 3：配置变更后 invalidate catalog 缓存
       invalidateCatalog(user.sub);
 
@@ -232,6 +262,7 @@ export async function registerSettingsProviderRoutes(app: FastifyInstance): Prom
         imageGenerationDefaults,
         subagentModelPolicy,
         subagentLimits,
+        upstreamPrefixRules,
       });
     },
   );
@@ -439,6 +470,7 @@ export async function registerSettingsProviderRoutes(app: FastifyInstance): Prom
       const result = await testProviderConnectivity({
         provider,
         modelId: parsed.modelId,
+        globalUpstreamPrefixRules: loadGlobalUpstreamPrefixRules(user.sub),
       });
       if (result.ok) {
         probeStep.succeed(undefined, { latencyMs: result.latencyMs ?? 0 });
@@ -483,6 +515,18 @@ export async function registerSettingsProviderRoutes(app: FastifyInstance): Prom
         0,
       );
       fetchStep.succeed(undefined, { providers: providerCount, models: modelCount });
+
+      // Sub2API 社区目录是 models.dev 的补充源（新模型 + 生图判别字段）：
+      // 刷新失败不阻断手动同步——models.dev 已成功时仍让旧补充目录继续兜底。
+      const sub2apiStep = child('refresh-sub2api-models');
+      try {
+        const sub2api = await refreshSub2ApiModelsDataOrThrow();
+        sub2apiStep.succeed(undefined, { models: Object.keys(sub2api).length });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        sub2apiStep.fail(message);
+        request.log.warn({ err }, 'settings.providers.sync: sub2api models refresh failed');
+      }
 
       // models.dev 是全局数据源，刷新后所有用户的 catalog 都过期了，全部失效。
       invalidateAllCatalogs();
@@ -579,7 +623,10 @@ export async function registerSettingsProviderRoutes(app: FastifyInstance): Prom
       const fetchStep = child('fetch-upstream-models');
       const { fetchUpstreamModels, buildLocalModelMetadataIndex, enrichUpstreamModels } =
         await import('../provider/upstream-models.js');
-      const result = await fetchUpstreamModels({ provider });
+      const result = await fetchUpstreamModels({
+        provider,
+        globalUpstreamPrefixRules: loadGlobalUpstreamPrefixRules(user.sub),
+      });
       if (result.ok) {
         fetchStep.succeed(undefined, { models: result.models.length });
         step.succeed(undefined, { status: result.status });

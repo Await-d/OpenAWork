@@ -12,6 +12,7 @@ import {
   imageGenerationDefaultsSchema,
   subagentLimitsSchema,
   subagentModelPolicySchema,
+  upstreamPrefixRulesSchema,
   aiProviderSchema,
   activeSelectionSchema,
 } from '../../provider/provider-config.js';
@@ -26,6 +27,7 @@ export const getProvidersSchema = {
       imageGenerationDefaults: imageGenerationDefaultsSchema,
       subagentModelPolicy: subagentModelPolicySchema,
       subagentLimits: subagentLimitsSchema,
+      upstreamPrefixRules: upstreamPrefixRulesSchema,
     }),
   },
 } as const;
@@ -40,6 +42,7 @@ export const putProvidersSchema = {
       imageGenerationDefaults: imageGenerationDefaultsSchema,
       subagentModelPolicy: subagentModelPolicySchema,
       subagentLimits: subagentLimitsSchema,
+      upstreamPrefixRules: upstreamPrefixRulesSchema,
     }),
   },
 } as const;

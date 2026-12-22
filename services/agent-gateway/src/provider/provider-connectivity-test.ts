@@ -13,7 +13,7 @@
  *   - thinking 一律关闭：自检只验证「连通 + 鉴权 + 模型可达」，不验证推理。
  */
 
-import type { AIProvider } from '@openAwork/agent-core';
+import type { AIProvider, UpstreamPrefixRule } from '@openAwork/agent-core';
 import { Effect } from 'effect';
 import { resolveModelRouteFromProvider } from './model-router.js';
 import { classifyUpstreamError } from './retry-classify.js';
@@ -47,6 +47,8 @@ export interface ProviderConnectivityTestResult {
 export interface ProviderConnectivityTestInput {
   provider: AIProvider;
   modelId: string;
+  /** 用户级全局前缀规则；与真实聊天链路同口径解析协议。 */
+  globalUpstreamPrefixRules?: readonly UpstreamPrefixRule[];
   /** wall-clock 超时(毫秒)，默认 20s。 */
   timeoutMs?: number;
 }
@@ -144,10 +146,15 @@ function mapErrorToResult(
 export async function testProviderConnectivity(
   input: ProviderConnectivityTestInput,
 ): Promise<ProviderConnectivityTestResult> {
-  const route = resolveModelRouteFromProvider(input.provider, input.modelId, {
-    maxTokens: PROBE_MAX_OUTPUT_TOKENS,
-    temperature: 0,
-  });
+  const route = resolveModelRouteFromProvider(
+    input.provider,
+    input.modelId,
+    {
+      maxTokens: PROBE_MAX_OUTPUT_TOKENS,
+      temperature: 0,
+    },
+    { globalUpstreamPrefixRules: input.globalUpstreamPrefixRules },
+  );
 
   if (!route.apiKey) {
     return {
