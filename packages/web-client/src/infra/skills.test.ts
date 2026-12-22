@@ -76,4 +76,25 @@ describe('createSkillsClient', () => {
       expect((error as Error).message).toContain('recommendation not found');
     }
   });
+
+  it('applyRecommendation 缺省 payload 时发送空对象 body，而不是 undefined', async () => {
+    const fetchMock = vi.fn(async () => {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true }),
+      } as unknown as Response;
+    });
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    const client = createSkillsClient('http://localhost:3000');
+    await client.applyRecommendation('token-1', 'rec-1');
+
+    const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(init.headers).toEqual({
+      Authorization: 'Bearer token-1',
+      'Content-Type': 'application/json',
+    });
+    expect(init.body).toBe('{}');
+  });
 });

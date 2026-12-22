@@ -421,7 +421,9 @@ export function createSkillsClient(baseUrl: string): SkillsClient {
               timeoutMs: 120_000,
               method: 'POST',
               headers: jsonAuthHeaders(token),
-              body: payload !== undefined ? JSON.stringify(payload) : undefined,
+              // 服务端 schema 要求对象；payload 缺省时发送 {}，避免 body 为 undefined
+              // 却带着 Content-Type: application/json 被网关按空 JSON 体拒绝。
+              body: JSON.stringify(payload ?? {}),
             },
           ),
       });

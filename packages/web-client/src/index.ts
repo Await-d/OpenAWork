@@ -614,11 +614,21 @@ export type {
 
 export { createBotsClient } from './infra/bots.js';
 export type {
+  AssignToBotInput,
   BotAuditLogView,
+  BotAutonomySettingsView,
   BotDetailView,
+  BotGroupMemberView,
+  BotGroupMessageReplyView,
+  BotGroupView,
   BotHomeItemView,
   BotHomeResponseView,
   BotHomeView,
+  BotMemoryRevisionView,
+  BotRequestDirection,
+  BotRequestKind,
+  BotRequestStatus,
+  BotRequestView,
   BotStatus,
   BotTriggerType,
   BotTriggerView,
@@ -626,8 +636,15 @@ export type {
   BotWhoCanAskRuleView,
   BotWhoCanAskSubjectType,
   BotsClient,
+  CreateBotGroupInput,
   CreateBotInput,
+  CreateBotRequestInput,
   CreateBotTriggerInput,
+  ListBotRequestsParams,
+  SendBotGroupMessageInput,
+  SendBotGroupMessageResultView,
+  UpdateBotAutonomyInput,
+  UpdateBotGroupInput,
   UpdateBotInput,
 } from './infra/bots.js';
 

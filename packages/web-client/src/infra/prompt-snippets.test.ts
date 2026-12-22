@@ -100,4 +100,24 @@ describe('createPromptSnippetsClient', () => {
       '请求体参数无效。',
     );
   });
+
+  it('restoreSnippetVersion 不发送 Content-Type，避免无请求体时被网关拒绝', async () => {
+    const fetchMock = vi.fn(async () => {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ snippet: { id: 'snippet-1', title: '标题' } }),
+      } as unknown as Response;
+    });
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    const client = createPromptSnippetsClient('http://localhost:3000');
+    await client.restoreSnippetVersion('token-1', 'snippet-1', 2);
+
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe('http://localhost:3000/prompt-snippets/snippet-1/versions/2/restore');
+    expect(init.method).toBe('PUT');
+    expect(init.headers).toEqual({ Authorization: 'Bearer token-1' });
+    expect(init.body).toBeUndefined();
+  });
 });

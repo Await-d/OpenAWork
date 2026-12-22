@@ -98,6 +98,19 @@ export type {
 export { FileSearch } from './file/FileSearch.js';
 export type { FileSearchProps, FileSearchResult, FileSearchMode } from './file/FileSearch.js';
 export { ProviderSettings } from './models/ProviderSettings.js';
+export {
+  UpstreamPrefixRulesEditor,
+  UPSTREAM_PREFIX_RULE_PRESETS,
+  findBestPrefixRule,
+  resolveUpstreamPrefixPreview,
+} from './models/upstream-prefix-rules-editor.js';
+export type {
+  UpstreamPrefixRulesEditorProps,
+  UpstreamPrefixRulePreset,
+  UpstreamPrefixRulePresetId,
+  UpstreamPrefixResolutionPreview,
+  UpstreamPrefixResolutionVia,
+} from './models/upstream-prefix-rules-editor.js';
 export { canRemoveProvider } from './models/provider-removal.js';
 export {
   canConfigureThinkingForModel,
@@ -141,6 +154,8 @@ export type {
   ThinkingModeRef,
   ReasoningEffortRef,
   ProviderEditData,
+  UpstreamProtocolRef,
+  UpstreamPrefixRuleRef,
 } from './models/ProviderSettings.js';
 export { ModelManager } from './models/ModelManager.js';
 export type {

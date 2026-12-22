@@ -109,6 +109,12 @@ const BASE_TOOL_TO_CATEGORY = {
   // `approvalDefault: 'allow'` —— 权限阶梯里该字段位于类别规则之后直接放行，
   // 会让这里的 `session` 类别（默认 ask）形同虚设。
   session_checkpoint: 'session',
+  // Bot 间对话：写 bot_requests 并可能唤醒其他 Bot 运行，属于会话/协作状态写入。
+  // 与 session_checkpoint 同档映射到 session（默认 ask），不放进默认放行清单。
+  bot_ask: 'session',
+  bot_reply: 'session',
+  bot_inbox: 'session',
+  bot_memory_replace: 'session',
   // `run_code` 执行模型生成的代码，与 bash 同级风险，必须默认 ask。
   //
   // 不映射到 `bash`：bash 的审批规则是**命令前缀**匹配（`cd *` / `ls *`），

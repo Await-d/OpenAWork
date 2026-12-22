@@ -57,6 +57,22 @@ export interface OAuthConfig {
   usePkce?: boolean;
 }
 
+export type UpstreamProtocol = 'chat_completions' | 'responses' | 'anthropic_messages';
+
+/**
+ * 按模型 ID 前缀路由上游协议的规则（方案 C：全局规则 + Provider 覆盖）。
+ *
+ * - 匹配时模型 ID 与前缀都转为小写并做 `startsWith`；
+ * - 同层内最长前缀优先，同长度按数组顺序；
+ * - `enabled === false` 的规则跳过；
+ * - 空前缀不参与匹配。
+ */
+export interface UpstreamPrefixRule {
+  prefix: string;
+  protocol: UpstreamProtocol;
+  enabled: boolean;
+}
+
 export interface AIModelConfig {
   id: string;
   label: string;
@@ -128,7 +144,15 @@ export interface AIProvider {
    *  - 'chat_completions': Use OpenAI Chat Completions API (/v1/chat/completions)
    *  - 'anthropic_messages': Use Anthropic native Messages API (/v1/messages)
    */
-  upstreamProtocol?: 'chat_completions' | 'responses' | 'anthropic_messages';
+  upstreamProtocol?: UpstreamProtocol;
+  /**
+   * 该 Provider 的模型前缀协议覆盖规则。
+   *
+   * 优先级：显式 `upstreamProtocol` > 本字段（Provider 覆盖层）> 用户全局规则
+   * > 内置插件 `resolve.protocol` > 通用启发式 > 默认 `chat_completions`。
+   * Provider 覆盖层整层优先于全局层（不跨层比较前缀长度）。
+   */
+  upstreamPrefixRules?: UpstreamPrefixRule[];
   defaultModels: AIModelConfig[];
   createdAt: string;
   updatedAt: string;

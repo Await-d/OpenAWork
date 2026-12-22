@@ -261,12 +261,29 @@ export type {
   ThinkingConfig,
   RequestOverrides,
   OAuthConfig,
+  UpstreamProtocol,
+  UpstreamPrefixRule,
   AIModelConfig,
   AIProvider,
   ActiveSelection,
   ProviderConfig,
   ProviderManager,
 } from './provider/types.js';
+export {
+  UPSTREAM_PROTOCOLS,
+  RECOMMENDED_UPSTREAM_PREFIX_RULES,
+  CURRENT_UPSTREAM_PREFIX_RULES,
+  EMPTY_UPSTREAM_PREFIX_RULES,
+  cloneUpstreamPrefixRules,
+  normalizeStoredUpstreamPrefixRules,
+  findBestUpstreamPrefixRule,
+  resolveUpstreamPrefixProtocol,
+} from './provider/upstream-prefix-rules.js';
+export type {
+  UpstreamPrefixRuleMatch,
+  ResolveUpstreamPrefixProtocolInput,
+  ResolvedUpstreamPrefixProtocol,
+} from './provider/upstream-prefix-rules.js';
 export {
   BUILTIN_PROVIDER_TYPES,
   getAllBuiltinPresets,
@@ -304,6 +321,20 @@ export {
   resolveModelsDevProvider,
 } from './provider/models-dev.js';
 export type { ModelsDevData, ModelsDevProvider, ModelsDevModel } from './provider/models-dev.js';
+export {
+  get as getSub2ApiModelsData,
+  getSync as getSub2ApiModelsDataSync,
+  refresh as refreshSub2ApiModelsData,
+  refreshOrThrow as refreshSub2ApiModelsDataOrThrow,
+  startPeriodicRefresh as startSub2ApiModelsRefresh,
+  stopPeriodicRefresh as stopSub2ApiModelsRefresh,
+  mapSub2ApiModel,
+  mapSub2ApiModelsByProvider,
+  normalizeSub2ApiModelId,
+  resolveSub2ApiProviderType,
+  isSub2ApiImageGenerationEntry,
+} from './provider/sub2api-models.js';
+export type { Sub2ApiModelsData, Sub2ApiModelEntry } from './provider/sub2api-models.js';
 export {
   get as getCanonicalModelsData,
   getSync as getCanonicalModelsDataSync,

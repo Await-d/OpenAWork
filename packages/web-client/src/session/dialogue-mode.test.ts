@@ -28,6 +28,8 @@ describe('createDialogueModeClient', () => {
     const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
     expect(url).toBe('http://localhost:3000/sessions/session-1/clarify/confirm');
     expect(init.method).toBe('POST');
+    expect(init.headers).toEqual({ Authorization: 'Bearer token-1' });
+    expect(init.body).toBeUndefined();
   });
 
   it('幂等分支（switched=false）回传服务端当前模式', async () => {

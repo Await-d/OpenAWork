@@ -19,6 +19,7 @@ import {
 } from './utils.js';
 import * as ModelsDev from './models-dev.js';
 import * as CanonicalModels from './canonical-models.js';
+import * as Sub2ApiModels from './sub2api-models.js';
 import {
   applyCanonicalModelAliases,
   buildCanonicalAliasIndex,
@@ -53,6 +54,9 @@ const cloneModel = (model: AIModelConfig): AIModelConfig => ({
 const cloneProvider = (provider: AIProvider): AIProvider => ({
   ...provider,
   oauth: provider.oauth ? { ...provider.oauth } : undefined,
+  upstreamPrefixRules: provider.upstreamPrefixRules
+    ? provider.upstreamPrefixRules.map((rule) => ({ ...rule }))
+    : undefined,
   requestOverrides: provider.requestOverrides
     ? {
         ...provider.requestOverrides,
@@ -331,12 +335,20 @@ export class ProviderManagerImpl implements ProviderManager {
   }
 
   public syncBuiltinPresets(): AIProvider[] {
-    return this.syncProviderCatalog(ModelsDev.getSync() ?? undefined);
+    return this.syncProviderCatalog(
+      ModelsDev.getSync() ?? undefined,
+      undefined,
+      Sub2ApiModels.getSync() ?? undefined,
+    );
   }
 
   public async syncFromModelsDev(): Promise<AIProvider[]> {
-    const [data, canonical] = await Promise.all([ModelsDev.get(), CanonicalModels.get()]);
-    return this.syncProviderCatalog(data, canonical);
+    const [data, canonical, sub2api] = await Promise.all([
+      ModelsDev.get(),
+      CanonicalModels.get(),
+      Sub2ApiModels.get(),
+    ]);
+    return this.syncProviderCatalog(data, canonical, sub2api);
   }
 
   private resolveAliasLab(
@@ -353,13 +365,21 @@ export class ProviderManagerImpl implements ProviderManager {
   private syncProviderCatalog(
     data?: ModelsDev.ModelsDevData,
     canonical?: CanonicalModels.CanonicalModelsData,
+    sub2api?: Sub2ApiModels.Sub2ApiModelsData,
   ): AIProvider[] {
     const aliasIndex = canonical ? buildCanonicalAliasIndex(canonical) : null;
+    const sub2apiByProvider = sub2api
+      ? Sub2ApiModels.mapSub2ApiModelsByProvider(sub2api)
+      : undefined;
 
     for (const type of BUILTIN_PROVIDER_TYPES) {
       const builtin = getBuiltinProviderPreset(type);
       const liveProvider = ModelsDev.resolveModelsDevProvider(data, type, builtin.id);
-      const builtinModels = this.buildBuiltinModelsFromCatalog(builtin, liveProvider);
+      const builtinModels = this.buildBuiltinModelsFromCatalog(
+        builtin,
+        liveProvider,
+        sub2apiByProvider?.[type],
+      );
       const existing = Array.from(this.providerMap.values()).find(
         (provider) => provider.type === type,
       );
@@ -402,31 +422,118 @@ export class ProviderManagerImpl implements ProviderManager {
   private buildBuiltinModelsFromCatalog(
     builtin: AIProvider,
     liveProvider?: ModelsDev.ModelsDevProvider,
+    sub2apiModels?: AIModelConfig[],
   ): AIModelConfig[] {
     const builtinModels = builtin.defaultModels.map((model) => cloneModel(model));
+    const sub2apiById = new Map(
+      (sub2apiModels ?? []).map((model) => [model.id.toLowerCase(), model]),
+    );
+    const withSub2Api = (model: AIModelConfig): AIModelConfig =>
+      this.mergeSub2ApiModelIntoConfig(model, sub2apiById.get(model.id.toLowerCase()));
+
     if (!liveProvider) {
-      return builtinModels;
+      const merged = builtinModels.map(withSub2Api);
+      return [
+        ...merged,
+        ...this.buildExtraSub2ApiModels(builtin, sub2apiModels, new Set(), merged),
+      ];
     }
 
     const liveModels = liveProvider.models ?? {};
-    const builtinIds = new Set(builtinModels.map((model) => model.id));
+    const builtinIds = new Set(builtinModels.map((model) => model.id.toLowerCase()));
     const mergedBuiltin = builtinModels.map((model) =>
-      this.mergeLiveModelIntoConfig(model, liveModels[model.id]),
+      withSub2Api(this.mergeLiveModelIntoConfig(model, liveModels[model.id])),
     );
 
     const extraLiveModels = Object.entries(liveModels)
       .filter(
         ([modelId, model]) =>
-          !builtinIds.has(modelId) &&
+          !builtinIds.has(modelId.toLowerCase()) &&
           model.status !== 'deprecated' &&
           this.isSupportedBuiltinModelId(builtin.id as BuiltinProviderType, modelId),
       )
       .sort(([leftId, left], [rightId, right]) =>
         (left.name ?? leftId).localeCompare(right.name ?? rightId),
       )
-      .map(([modelId, model]) => this.createModelFromCatalog(modelId, model));
+      .map(([modelId, model]) => withSub2Api(this.createModelFromCatalog(modelId, model)));
 
-    return [...mergedBuiltin, ...extraLiveModels];
+    const existingIds = new Set<string>([
+      ...builtinIds,
+      ...Object.keys(liveModels).map((modelId) => modelId.toLowerCase()),
+    ]);
+    const knownModels = [...mergedBuiltin, ...extraLiveModels];
+    const extraSub2ApiModels = this.buildExtraSub2ApiModels(
+      builtin,
+      sub2apiModels,
+      existingIds,
+      knownModels,
+    );
+
+    return [...mergedBuiltin, ...extraLiveModels, ...extraSub2ApiModels];
+  }
+
+  /**
+   * 仅把 Sub2API 目录里「本地目录尚无」的模型追加进当前 provider，避免重复。
+   * 已知模型（mergedModels）不再追加，只由 {@link mergeSub2ApiModelIntoConfig} 补缺失字段。
+   */
+  private buildExtraSub2ApiModels(
+    builtin: AIProvider,
+    sub2apiModels: AIModelConfig[] | undefined,
+    existingIds: Set<string>,
+    mergedModels: AIModelConfig[],
+  ): AIModelConfig[] {
+    if (!sub2apiModels || sub2apiModels.length === 0) {
+      return [];
+    }
+    const knownIds = new Set<string>([
+      ...existingIds,
+      ...mergedModels.map((model) => model.id.toLowerCase()),
+    ]);
+    return sub2apiModels
+      .filter(
+        (model) =>
+          !knownIds.has(model.id.toLowerCase()) &&
+          this.isSupportedBuiltinModelId(builtin.id as BuiltinProviderType, model.id),
+      )
+      .sort((left, right) => left.label.localeCompare(right.label))
+      .map((model) => cloneModel(model));
+  }
+
+  /**
+   * 把 Sub2API 目录的同名模型元数据补进已有配置：只填缺失字段，不覆盖
+   * models.dev / 内置目录已经给出的值；`supportsImageGeneration` 取或，
+   * 让目录里新补的生图能力不会被旧值抹掉。
+   */
+  private mergeSub2ApiModelIntoConfig(model: AIModelConfig, live?: AIModelConfig): AIModelConfig {
+    if (!live) {
+      return model;
+    }
+
+    return {
+      ...model,
+      contextWindow: model.contextWindow ?? live.contextWindow,
+      maxOutputTokens: model.maxOutputTokens ?? live.maxOutputTokens,
+      supportsTools: model.supportsTools ?? live.supportsTools,
+      supportsVision: model.supportsVision ?? live.supportsVision,
+      supportsThinking: model.supportsThinking ?? live.supportsThinking,
+      supportsImageGeneration:
+        model.supportsImageGeneration === true || live.supportsImageGeneration === true,
+      supportsImageGeneration4K: model.supportsImageGeneration4K ?? live.supportsImageGeneration4K,
+      supportsAttachments: model.supportsAttachments ?? live.supportsAttachments,
+      supportsStructuredOutput: model.supportsStructuredOutput ?? live.supportsStructuredOutput,
+      supportsTemperature: model.supportsTemperature ?? live.supportsTemperature,
+      supportsAudioInput: model.supportsAudioInput ?? live.supportsAudioInput,
+      supportsVideoInput: model.supportsVideoInput ?? live.supportsVideoInput,
+      supportsAudioOutput: model.supportsAudioOutput ?? live.supportsAudioOutput,
+      supportsVideoGeneration: model.supportsVideoGeneration ?? live.supportsVideoGeneration,
+      inputModalities: model.inputModalities ?? live.inputModalities,
+      outputModalities: model.outputModalities ?? live.outputModalities,
+      reasoningOptions: model.reasoningOptions ?? live.reasoningOptions,
+      inputPricePerMillion: model.inputPricePerMillion ?? live.inputPricePerMillion,
+      outputPricePerMillion: model.outputPricePerMillion ?? live.outputPricePerMillion,
+      cacheReadPricePerMillion: model.cacheReadPricePerMillion ?? live.cacheReadPricePerMillion,
+      cacheWritePricePerMillion: model.cacheWritePricePerMillion ?? live.cacheWritePricePerMillion,
+    };
   }
 
   private mergeLiveModelIntoConfig(

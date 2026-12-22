@@ -51,6 +51,17 @@ describe('image-generation helpers', () => {
     expect(capability.supportsTransparentBackground).toBe(true);
   });
 
+  it('resolves GPT Image 2.6 with the same modern capability profile as 2.5', () => {
+    const capability = resolveImageGenerationModelCapability('gpt-image-2.6-flare');
+    expect(capability.family).toBe('gpt-image-2.6');
+    expect(capability.maxQuality).toBe('max');
+    expect(capability.requiresHighQualityBeyond1K).toBe(false);
+    expect(capability.supportsTransparentBackground).toBe(true);
+    expect(resolveImageGenerationModelCapability('openai/gpt-image-2.6-sunburst:free').family).toBe(
+      'gpt-image-2.6',
+    );
+  });
+
   it('strips relay namespaces before matching the model family', () => {
     expect(resolveImageGenerationModelCapability('openai/gpt-image-2.5-sunburst').family).toBe(
       'gpt-image-2.5',
@@ -63,11 +74,19 @@ describe('image-generation helpers', () => {
     expect(resolveImageGenerationModelCapability(undefined).family).toBe('unknown');
   });
 
-  it('only offers xhigh / max to GPT Image 2.5', () => {
+  it('only offers xhigh / max to GPT Image 2.5 and newer', () => {
     const values = (modelId: string) =>
       getImageGenerationQualityOptions(modelId).map((option) => option.value);
 
     expect(values('gpt-image-2.5-flare')).toEqual([
+      'auto',
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+      'max',
+    ]);
+    expect(values('gpt-image-2.6-sunburst')).toEqual([
       'auto',
       'low',
       'medium',

@@ -28,6 +28,7 @@ const scheduledTaskFields = {
   delivery_target: z.string().nullable(),
   plugin_id: z.string().nullable(),
   plugin_chat_id: z.string().nullable(),
+  bot_id: z.string().nullable().optional(),
   enabled: z.boolean(),
   delete_after_run: z.boolean(),
 };

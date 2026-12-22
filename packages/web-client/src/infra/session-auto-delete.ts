@@ -229,7 +229,10 @@ export function createSessionAutoDeleteClient(gatewayUrl: string): SessionAutoDe
     async run(token, options) {
       const response = await fetchWithTimeout(`${url}/run`, {
         method: 'POST',
-        headers: jsonAuthHeaders(token),
+        // 该端点不接受任何参数（只用已保存配置）。没有 body 时不能带
+        // Content-Type: application/json：Fastify 会按「声明了 JSON 却无请求体」
+        // 直接 400（FST_ERR_CTP_EMPTY_JSON_BODY）。
+        headers: authHeader(token),
         signal: options?.signal,
       });
       return parseOutcome(await expectJson<unknown>(response, '执行会话自动清理'));

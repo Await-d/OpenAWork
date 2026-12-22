@@ -17,6 +17,8 @@ export type {
   ThinkingDefaultsRef,
   ProviderEditData,
   ProviderSettingsProps,
+  UpstreamProtocolRef,
+  UpstreamPrefixRuleRef,
 } from './provider-settings.types.js';
 import { color } from '../tokens.js';
 import { useMemo, useState } from 'react';
@@ -37,6 +39,7 @@ import { canRemoveProvider } from './provider-removal.js';
 import { StatusPill } from '../primitives/index.js';
 import { buildFilteredModelGroups, compareModelsByName } from './model-picker-search.js';
 import { InlineProviderForm, inputStyle, labelStyle } from './provider-inline-form.js';
+import { UpstreamPrefixRulesEditor } from './upstream-prefix-rules-editor.js';
 import { ProviderLogo } from './provider-logo.js';
 
 function emptyForm(provider?: AIProviderRef): ProviderEditData {
@@ -88,6 +91,9 @@ export function ProviderSettings({
   onBatchUpdateModels,
   onDiscoverProviders,
   onImportDiscoveredProvider,
+  upstreamPrefixRules,
+  onUpdateGlobalUpstreamPrefixRules,
+  onUpdateProviderUpstreamPrefixRules,
   style,
 }: ProviderSettingsProps) {
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -101,6 +107,37 @@ export function ProviderSettings({
   const [discoverQuery, setDiscoverQuery] = useState('');
   const [importingId, setImportingId] = useState<string | null>(null);
   const [forceCustomImageSize, setForceCustomImageSize] = useState(false);
+  const [syncingCatalog, setSyncingCatalog] = useState(false);
+  const [syncCatalogNotice, setSyncCatalogNotice] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
+
+  async function handleSyncCatalog() {
+    if (!onSyncCatalog || syncingCatalog) return;
+    setSyncingCatalog(true);
+    setSyncCatalogNotice(null);
+    try {
+      const result = await onSyncCatalog();
+      setSyncCatalogNotice(
+        result.ok
+          ? {
+              ok: true,
+              message: `已同步 ${result.providerCount ?? 0} 个提供商 · ${
+                result.modelCount ?? 0
+              } 个模型`,
+            }
+          : { ok: false, message: result.message ?? '同步失败' },
+      );
+    } catch (error) {
+      setSyncCatalogNotice({
+        ok: false,
+        message: error instanceof Error ? error.message : '同步请求失败',
+      });
+    } finally {
+      setSyncingCatalog(false);
+    }
+  }
 
   async function openDiscover() {
     if (!onDiscoverProviders) return;
@@ -1022,6 +1059,17 @@ export function ProviderSettings({
         ) : null}
       </section>
 
+      <UpstreamPrefixRulesEditor
+        providers={providers}
+        globalRules={upstreamPrefixRules}
+        {...(onUpdateGlobalUpstreamPrefixRules
+          ? { onUpdateGlobalRules: onUpdateGlobalUpstreamPrefixRules }
+          : {})}
+        {...(onUpdateProviderUpstreamPrefixRules
+          ? { onUpdateProviderRules: onUpdateProviderUpstreamPrefixRules }
+          : {})}
+      />
+
       <section
         style={{
           background: 'var(--bg-overlay)',
@@ -1041,6 +1089,27 @@ export function ProviderSettings({
         >
           <h2 style={{ margin: 0, fontSize: 12, fontWeight: 600 }}>提供商</h2>
           <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+            {onSyncCatalog ? (
+              <button
+                type="button"
+                onClick={() => void handleSyncCatalog()}
+                disabled={syncingCatalog}
+                title="从 models.dev 与 Sub2API 社区目录重新拉取模型元数据（上下文、价格、生图能力等）并刷新列表"
+                style={{
+                  background: 'transparent',
+                  color: 'var(--fg-default)',
+                  border: '1px solid var(--border-default, hsla(215, 18%, 50%, 0.12))',
+                  borderRadius: 6,
+                  padding: '0.32rem 0.8rem',
+                  fontSize: 12,
+                  cursor: syncingCatalog ? 'not-allowed' : 'pointer',
+                  fontWeight: 500,
+                  opacity: syncingCatalog ? 0.6 : 1,
+                }}
+              >
+                {syncingCatalog ? '同步中…' : '同步模型目录'}
+              </button>
+            ) : null}
             {onDiscoverProviders ? (
               <button
                 type="button"
@@ -1082,6 +1151,22 @@ export function ProviderSettings({
             </button>
           </div>
         </div>
+
+        {syncCatalogNotice ? (
+          <div
+            style={{
+              padding: '0.5rem 1rem',
+              borderBottom: '1px solid var(--border-default, hsla(215, 18%, 50%, 0.12))',
+              fontSize: 11,
+              lineHeight: 1.5,
+              color: syncCatalogNotice.ok ? 'var(--success)' : 'var(--danger)',
+            }}
+            title={syncCatalogNotice.message}
+          >
+            {syncCatalogNotice.ok ? '✓ ' : '✕ '}
+            {syncCatalogNotice.message}
+          </div>
+        ) : null}
 
         {discoverOpen ? (
           <div
@@ -1415,7 +1500,6 @@ export function ProviderSettings({
                         onRemoveModel={onRemoveModel}
                         onUpdateModel={onUpdateModel}
                         {...(onTestModel ? { onTestModel } : {})}
-                        {...(onSyncCatalog ? { onSyncCatalog } : {})}
                         {...(onFetchUpstreamModels ? { onFetchUpstreamModels } : {})}
                         {...(onImportUpstreamModels ? { onImportUpstreamModels } : {})}
                         {...(onBatchUpdateModels ? { onBatchUpdateModels } : {})}

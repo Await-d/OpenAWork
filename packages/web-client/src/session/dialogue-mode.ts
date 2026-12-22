@@ -76,7 +76,8 @@ export function createDialogueModeClient(gatewayUrl: string): DialogueModeClient
       try {
         const res = await fetchWithTimeout(`${gatewayUrl}/sessions/${sessionId}/clarify/confirm`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', ...authHeader(token) },
+          // 该端点不读请求体；无 body 时不带 Content-Type，避免空 JSON 体被网关拒绝。
+          headers: authHeader(token),
           signal: options?.signal,
         });
         if (!res.ok) {

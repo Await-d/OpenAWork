@@ -34,6 +34,8 @@ export interface ScheduledTaskDefinition {
   delivery_target: string | null;
   plugin_id: string | null;
   plugin_chat_id: string | null;
+  /** 由 Bot 的 schedule 触发器创建的任务指向所属 Bot；cron 执行会话据此归属到 Bot Home（可空，旧数据 / 手动任务没有）。 */
+  bot_id?: string | null;
   enabled: boolean;
   delete_after_run: boolean;
   /** 历史存储列，执行链路没有迭代上限实现，不是可写配置。 */

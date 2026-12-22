@@ -1,13 +1,36 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { HttpError } from './sessions.js';
-import { createPermissionsClient } from './permissions.js';
+import { createPendingPermissionRequestSnapshot, createPermissionsClient } from './permissions.js';
 
 const originalFetch = globalThis.fetch;
 
 afterEach(() => {
   globalThis.fetch = originalFetch;
   vi.restoreAllMocks();
+});
+
+describe('createPendingPermissionRequestSnapshot', () => {
+  it('保留 PTC 的 codePreview / always / alwaysGroups，实时事件不再丢字段', () => {
+    const snapshot = createPendingPermissionRequestSnapshot(
+      {
+        type: 'permission_asked',
+        requestId: 'perm-ptc',
+        toolName: 'code_exec',
+        scope: 'run_code:abc123',
+        reason: '需要执行代码编排（run_code）',
+        riskLevel: 'high',
+        previewAction: '执行 run_code（含 1 类有副作用子工具）',
+        codePreview: 'await tools.bash({ command: "ls" });',
+        always: ['run_code:*'],
+        alwaysGroups: [{ statement: 'ls', partial: 'ls *', base: 'ls *' }],
+      },
+      'session-1',
+    );
+    expect(snapshot.codePreview).toBe('await tools.bash({ command: "ls" });');
+    expect(snapshot.always).toEqual(['run_code:*']);
+    expect(snapshot.alwaysGroups).toEqual([{ statement: 'ls', partial: 'ls *', base: 'ls *' }]);
+  });
 });
 
 describe('createPermissionsClient', () => {

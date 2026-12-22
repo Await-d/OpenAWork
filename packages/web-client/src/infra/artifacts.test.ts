@@ -116,6 +116,71 @@ describe('createArtifactsClient', () => {
     }
   });
 
+  it('generateImage 会把调用方 signal 透传给底层请求', async () => {
+    let calledMethod: string | undefined;
+    let calledSignal: AbortSignal | undefined;
+    globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      calledMethod = init?.method;
+      calledSignal = init?.signal ?? undefined;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ artifact: { id: 'artifact-1' } }),
+      } as unknown as Response;
+    }) as typeof fetch;
+
+    const client = createArtifactsClient('http://localhost:3000');
+    const controller = new AbortController();
+
+    await expect(
+      client.generateImage(
+        'token-1',
+        'session-1',
+        { prompt: 'draw a nebula', size: '1024x1024' },
+        { signal: controller.signal },
+      ),
+    ).resolves.toEqual({ artifact: { id: 'artifact-1' } });
+    expect(calledMethod).toBe('POST');
+    expect(calledSignal).toBeInstanceOf(AbortSignal);
+    expect(calledSignal?.aborted).toBe(false);
+  });
+
+  it('generateImage 在调用方取消时中止底层请求并归一为取消错误', async () => {
+    let calledSignal: AbortSignal | undefined;
+    globalThis.fetch = vi.fn((_input: RequestInfo | URL, init?: RequestInit) => {
+      const signal = init?.signal;
+      calledSignal = signal ?? undefined;
+      return new Promise<Response>((_resolve, reject) => {
+        if (signal?.aborted) {
+          reject(new DOMException('The operation was aborted', 'AbortError'));
+          return;
+        }
+        signal?.addEventListener(
+          'abort',
+          () => {
+            reject(new DOMException('The operation was aborted', 'AbortError'));
+          },
+          { once: true },
+        );
+      });
+    }) as typeof fetch;
+
+    const client = createArtifactsClient('http://localhost:3000');
+    const controller = new AbortController();
+    const pending = client.generateImage(
+      'token-1',
+      'session-1',
+      { prompt: 'draw a nebula', size: '1024x1024' },
+      { signal: controller.signal },
+    );
+    const rejection = expect(pending).rejects.toThrow('网络异常，生成图片失败。');
+
+    expect(calledSignal?.aborted).toBe(false);
+    controller.abort();
+    expect(calledSignal?.aborted).toBe(true);
+    await rejection;
+  });
+
   it('update 网络异常时会转换成中文网络错误', async () => {
     globalThis.fetch = vi.fn(async () => {
       throw new Error('Failed to fetch');

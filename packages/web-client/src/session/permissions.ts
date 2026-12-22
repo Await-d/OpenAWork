@@ -177,6 +177,7 @@ export function createPendingPermissionRequestSnapshot(
     createdAt: new Date(event.occurredAt ?? Date.now()).toISOString(),
     decision: undefined,
     previewAction: event.previewAction,
+    ...(event.codePreview ? { codePreview: event.codePreview } : {}),
     reason: event.reason,
     requestId: event.requestId,
     riskLevel: event.riskLevel,
@@ -185,6 +186,9 @@ export function createPendingPermissionRequestSnapshot(
     status: 'pending',
     toolName: event.toolName,
     ...(event.always && event.always.length > 0 ? { always: event.always } : {}),
+    ...(event.alwaysGroups && event.alwaysGroups.length > 0
+      ? { alwaysGroups: event.alwaysGroups }
+      : {}),
   };
 }
 

@@ -277,8 +277,8 @@ export const IMAGE_GENERATION_QUALITY_OPTIONS: readonly ImageGenerationQualityOp
   { value: 'low', label: '速度优先', description: '草稿级，最快出图。' },
   { value: 'medium', label: '平衡', description: '速度与细节兼顾。' },
   { value: 'high', label: '细节优先', description: '正式交付常用档位。' },
-  { value: 'xhigh', label: '极高', description: '仅在 GPT Image 2.5 上可用，细节与材质更强。' },
-  { value: 'max', label: '最高', description: '仅在 GPT Image 2.5 上可用，延迟与成本最高。' },
+  { value: 'xhigh', label: '极高', description: '仅在 GPT Image 2.5 及以上可用，细节与材质更强。' },
+  { value: 'max', label: '最高', description: '仅在 GPT Image 2.5 及以上可用，延迟与成本最高。' },
 ];
 
 /**
@@ -287,7 +287,7 @@ export const IMAGE_GENERATION_QUALITY_OPTIONS: readonly ImageGenerationQualityOp
  * 而 gpt-image-2 及更早的模型最高只到 `high`。
  */
 export interface ImageGenerationModelCapability {
-  family: 'gpt-image-2.5' | 'gpt-image-2' | 'gpt-image-legacy' | 'unknown';
+  family: 'gpt-image-2.6' | 'gpt-image-2.5' | 'gpt-image-2' | 'gpt-image-legacy' | 'unknown';
   /** 模型接受的最高质量档位；更高档位必须收敛到它。 */
   maxQuality: ImageGenerationQualityTier;
   /**
@@ -301,6 +301,17 @@ export interface ImageGenerationModelCapability {
   supportsSizeAuto: boolean;
   supportsTransparentBackground: boolean;
 }
+
+const GPT_IMAGE_26_CAPABILITY: ImageGenerationModelCapability = {
+  family: 'gpt-image-2.6',
+  maxQuality: 'max',
+  requiresHighQualityBeyond1K: false,
+  supportsModeration: true,
+  supportsOutputCompression: true,
+  supportsQualityAuto: true,
+  supportsSizeAuto: true,
+  supportsTransparentBackground: true,
+};
 
 const GPT_IMAGE_25_CAPABILITY: ImageGenerationModelCapability = {
   family: 'gpt-image-2.5',
@@ -353,6 +364,9 @@ export function resolveImageGenerationModelCapability(
   }
 
   const bare = normalized.slice(normalized.lastIndexOf('/') + 1).split(':')[0] ?? '';
+  if (bare.startsWith('gpt-image-2.6')) {
+    return GPT_IMAGE_26_CAPABILITY;
+  }
   if (bare.startsWith('gpt-image-2.5')) {
     return GPT_IMAGE_25_CAPABILITY;
   }

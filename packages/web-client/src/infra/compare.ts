@@ -120,6 +120,9 @@ export interface CompetitionCandidateStateView extends CompareCandidateInput {
   resultText: string | null;
   error: string | null;
   durationMs: number;
+  costUsd: number | null;
+  inputPricePerMillion: number | null;
+  outputPricePerMillion: number | null;
   diff: CompetitionDiffSummaryView | null;
   startedAt: string | null;
   completedAt: string | null;
@@ -136,6 +139,9 @@ export interface CompetitionRecordView {
   system: string | null;
   permissionMode: CompetitionPermissionModeView;
   timeoutMs: number;
+  maxCostUsd: number | null;
+  totalCostUsd: number;
+  cleanupOnCancel: boolean;
   status: CompetitionStatusView;
   error: string | null;
   cancelRequested: boolean;
@@ -158,6 +164,8 @@ export interface StartCompetitionInput {
   baseRef?: string;
   timeoutMs?: number;
   permissionMode?: CompetitionPermissionModeView;
+  maxCostUsd?: number;
+  cleanupOnCancel?: boolean;
 }
 
 export interface CompetitionCleanupResultView {

@@ -300,7 +300,8 @@ export function createPromptSnippetsClient(baseUrl: string): PromptSnippetsClien
             `${baseUrl}/prompt-snippets/${encodeURIComponent(snippetId)}/versions/${version}/restore`,
             {
               method: 'PUT',
-              headers: jsonAuthHeaders(token),
+              // 该端点不读请求体；无 body 时不带 Content-Type，避免空 JSON 体被网关拒绝。
+              headers: authHeader(token),
             },
           ),
       });

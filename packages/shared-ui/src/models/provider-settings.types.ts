@@ -4,6 +4,14 @@ import type { AIModelConfigItem, ProviderModelTestResult } from './ModelManager.
 import type { UpstreamModelItem, UpstreamModelsResult } from './UpstreamModelsPanel.js';
 import type { SupportedReasoningEffort } from './model-reasoning-support.js';
 
+export type UpstreamProtocolRef = 'chat_completions' | 'responses' | 'anthropic_messages';
+
+export interface UpstreamPrefixRuleRef {
+  prefix: string;
+  protocol: UpstreamProtocolRef;
+  enabled: boolean;
+}
+
 export interface AIModelConfigRef {
   id: string;
   label: string;
@@ -36,7 +44,9 @@ export interface AIProviderRef {
    *  - 'chat_completions': Use OpenAI Chat Completions API (/v1/chat/completions)
    *  - undefined:          Auto-detect based on provider type and base URL
    */
-  upstreamProtocol?: 'chat_completions' | 'responses' | 'anthropic_messages';
+  upstreamProtocol?: UpstreamProtocolRef;
+  /** Provider 覆盖的前缀路由规则（方案 C：整层优先于全局规则）。 */
+  upstreamPrefixRules?: UpstreamPrefixRuleRef[];
   defaultModels: AIModelConfigRef[];
 }
 
@@ -73,7 +83,7 @@ export interface ProviderEditData {
   apiKey: string;
   baseUrl: string;
   openaiFastMode?: boolean;
-  upstreamProtocol?: 'chat_completions' | 'responses' | 'anthropic_messages';
+  upstreamProtocol?: UpstreamProtocolRef;
 }
 
 export interface ProviderSettingsProps {
@@ -100,7 +110,7 @@ export interface ProviderSettingsProps {
   onUpdateModel?: (providerId: string, modelId: string, updates: Partial<AIModelConfigRef>) => void;
   /** 连通性自检回调：对指定 provider+模型发起最小化上游调用并返回结果。 */
   onTestModel?: (providerId: string, modelId: string) => Promise<ProviderModelTestResult>;
-  /** 手动从 models.dev 同步内置模型目录（透传给每个 provider 的 ModelManager）。 */
+  /** 手动同步模型目录（models.dev + Sub2API 社区目录）；在「提供商」区块头部渲染按钮。 */
   onSyncCatalog?: () => Promise<{
     ok: boolean;
     providerCount?: number;
@@ -128,5 +138,12 @@ export interface ProviderSettingsProps {
   }>;
   /** 导入发现到的平台为 custom provider。 */
   onImportDiscoveredProvider?: (modelsDevProviderId: string) => Promise<void>;
+  /** 全局模型前缀路由规则（方案 C：全局规则 + Provider 覆盖）。 */
+  upstreamPrefixRules?: UpstreamPrefixRuleRef[];
+  onUpdateGlobalUpstreamPrefixRules?: (rules: UpstreamPrefixRuleRef[]) => void;
+  onUpdateProviderUpstreamPrefixRules?: (
+    providerId: string,
+    rules: UpstreamPrefixRuleRef[],
+  ) => void;
   style?: CSSProperties;
 }

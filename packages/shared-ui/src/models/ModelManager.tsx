@@ -60,17 +60,6 @@ export interface ModelManagerProps {
    */
   onTestModel?: (providerId: string, modelId: string) => Promise<ProviderModelTestResult>;
   /**
-   * 手动从 models.dev 同步内置模型目录。返回结构化结果用于按钮状态展示。
-   * 由消费方注入（走 web-client 的 `settings.syncModelsCatalog`）。同步成功后
-   * 通常还会触发一次 provider 列表重载，使新模型即时出现在表格里。
-   */
-  onSyncCatalog?: () => Promise<{
-    ok: boolean;
-    providerCount?: number;
-    modelCount?: number;
-    message?: string;
-  }>;
-  /**
    * 拉取「当前接口上游」实际暴露的模型列表(走 web-client 的 `settings.fetchUpstreamModels`)。
    * 返回结构化结果,由 ModelManager 渲染上游模型面板供勾选导入。
    */
@@ -443,7 +432,6 @@ export function ModelManager({
   onRemoveModel,
   onUpdateModel,
   onTestModel,
-  onSyncCatalog,
   onFetchUpstreamModels,
   onImportUpstreamModels,
   onBatchUpdateModels,
@@ -458,9 +446,6 @@ export function ModelManager({
   // 每个模型独立的自检状态：testing(进行中) / 结果(成功或失败原因)。
   const [testing, setTesting] = useState<Record<string, boolean>>({});
   const [testResults, setTestResults] = useState<Record<string, ProviderModelTestResult>>({});
-  // 模型目录同步状态：进行中 / 结果提示（成功统计或失败原因）。
-  const [syncing, setSyncing] = useState(false);
-  const [syncNotice, setSyncNotice] = useState<{ ok: boolean; message: string } | null>(null);
   // 上游模型列表拉取状态:进行中 + 结果(失败也以结构化结果交给面板渲染)。
   const [fetchingUpstream, setFetchingUpstream] = useState(false);
   const [upstreamResult, setUpstreamResult] = useState<UpstreamModelsResult | null>(null);
@@ -470,32 +455,6 @@ export function ModelManager({
   const COLLAPSE_THRESHOLD = 15;
   // 批量思考档位面板的展开状态。
   const [batchReasoningOpen, setBatchReasoningOpen] = useState(false);
-
-  async function handleSyncCatalog() {
-    if (!onSyncCatalog || syncing) return;
-    setSyncing(true);
-    setSyncNotice(null);
-    try {
-      const result = await onSyncCatalog();
-      setSyncNotice(
-        result.ok
-          ? {
-              ok: true,
-              message: `已同步 ${result.providerCount ?? 0} 个提供商 · ${
-                result.modelCount ?? 0
-              } 个模型`,
-            }
-          : { ok: false, message: result.message ?? '同步失败' },
-      );
-    } catch (error) {
-      setSyncNotice({
-        ok: false,
-        message: error instanceof Error ? error.message : '同步请求失败',
-      });
-    } finally {
-      setSyncing(false);
-    }
-  }
 
   // 拉取当前接口的上游模型清单,结果交给面板渲染(失败也以结构化结果呈现)。
   async function handleFetchUpstreamModels() {
@@ -622,9 +581,7 @@ export function ModelManager({
           <h2 style={{ margin: 0, fontSize: 12, fontWeight: 600, color: 'var(--fg-default)' }}>
             {provider.name} — 模型
           </h2>
-          {onSyncCatalog ||
-          onFetchUpstreamModels ||
-          (onUpdateModel && provider.defaultModels.length > 0) ? (
+          {onFetchUpstreamModels || (onUpdateModel && provider.defaultModels.length > 0) ? (
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
               {onUpdateModel && provider.defaultModels.length > 0 ? (
                 <button
@@ -670,39 +627,6 @@ export function ModelManager({
                   {fetchingUpstream ? '拉取中...' : '拉取上游模型'}
                 </button>
               ) : null}
-              {onSyncCatalog && syncNotice ? (
-                <span
-                  style={{
-                    fontSize: 10,
-                    lineHeight: 1.4,
-                    color: syncNotice.ok ? 'var(--success)' : 'var(--danger)',
-                  }}
-                  title={syncNotice.message}
-                >
-                  {syncNotice.ok ? '✓ ' : '✕ '}
-                  {syncNotice.message}
-                </span>
-              ) : null}
-              <button
-                type="button"
-                onClick={() => void handleSyncCatalog()}
-                disabled={syncing}
-                title="从 models.dev 重新拉取内置模型目录（上下文长度、价格、能力等）并刷新列表"
-                style={{
-                  background: 'transparent',
-                  border: '1px solid var(--accent)',
-                  borderRadius: 6,
-                  color: 'var(--accent)',
-                  padding: '0.25rem 0.75rem',
-                  fontSize: 12,
-                  fontWeight: 500,
-                  cursor: syncing ? 'not-allowed' : 'pointer',
-                  opacity: syncing ? 0.6 : 1,
-                  whiteSpace: 'nowrap',
-                }}
-              >
-                {syncing ? '同步中…' : '同步模型目录'}
-              </button>
             </div>
           ) : null}
         </div>

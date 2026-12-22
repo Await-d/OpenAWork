@@ -475,8 +475,8 @@ describe('describeScopeLevelsUnavailable', () => {
     });
     expect(reason).not.toContain('命令替换');
     expect(reason).not.toContain('多条语句');
-    // `always` 只有 `*` 时是「已到顶」，不是「取不到可授权片段」。
-    expect(reason).toContain('所有调用');
+    // PTC 专属文案：`*` 只表示「所有 PTC 调用」这一档。
+    expect(reason).toContain('所有 PTC 调用');
   });
 });
 
@@ -492,7 +492,7 @@ describe('formatAlwaysScopePattern', () => {
   });
 
   it('有待执行原文时精确档不铺半截 scope', () => {
-    // PTC 的 scope 是 `run_code:<源码前 120 字符>`，铺出来就是半截 JavaScript。
+    // PTC 的 scope 是 `run_code:<整段代码指纹>`（历史上是源码前 120 字符），直接铺出来读不懂。
     expect(
       formatAlwaysScopePattern('run_code:const oldString = `', {
         isFullScope: true,
@@ -526,10 +526,9 @@ describe('PermissionPrompt', () => {
     expect(html).toContain('open_websearch:*');
   });
 
-  it('PTC 审批：精确档不铺半截 scope，只留「仅本次」，且解释不掺 shell 术语', () => {
-    // 现场快照：scope 是 `run_code:<JS 源码前 120 字符>`，`always` 为**空**——网关不再
-    // 给这个工具下发「永久允许」（`*` 等于「任意脚本」，而精确档几乎永不命中，
-    // 见 `runCodePermissionDeriver` 的注释）。
+  it('PTC 审批：专属三档（仅本次代码 / 所有 PTC 调用），不铺半截 scope 且解释不掺 shell 术语', () => {
+    // 现场快照：scope 是 `run_code:<整段代码指纹>`（历史上是源码前 120 字符），
+    // 后端下发专属放宽档 `run_code:*`。
     // 改之前三档分别渲染成 `run_code:const oldString = \``（半截代码）、`*`（无从判断）、
     // 以及「命令替换（$() / 反引号）结构无法解析」（与 JavaScript 毫无关系的原因）。
     const html = renderToStaticMarkup(
@@ -541,7 +540,7 @@ describe('PermissionPrompt', () => {
         riskLevel: 'high',
         previewAction: '执行 run_code（含 1 类有副作用子工具）',
         codePreview: 'const oldString = `\n      </Block>`;',
-        always: [],
+        always: ['run_code:*'],
         onDecide: () => undefined,
       }),
     );
@@ -551,11 +550,50 @@ describe('PermissionPrompt', () => {
     // 精确档不再铺 `run_code:const oldString…`。
     expect(html).not.toContain('run_code:const oldString');
     expect(html).toContain('本次提交的这段代码');
-    // 不再提供「永久允许」：没有 `*` 档，只剩「仅本次」。
+    // PTC 专属档位：不再出现 bash 的「同子命令 / 同类指令」，最宽档是「所有 PTC 调用」。
+    expect(html).toContain('仅本次代码');
+    expect(html).toContain('所有 PTC 调用');
+    expect(html).not.toContain('同子命令');
+    expect(html).not.toContain('同类指令');
     expect(html).not.toContain('所有 PTC 模式调用');
-    expect(html).toContain('只能按这一条命令授权');
     // 原因文案不得再引用 shell 判据。
     expect(html).not.toContain('命令替换');
     expect(html).not.toContain('多条语句');
+  });
+});
+
+describe('PTC 专属授权档位', () => {
+  it('默认选中「所有 PTC 调用」，让本会话/永久允许真正覆盖后续脚本', () => {
+    const { levels, availableLevels, selectedLevel } = resolveAlwaysScopeSelection(
+      '执行 run_code（含 1 类有副作用子工具）',
+      'run_code:abc123',
+      ['run_code:*'],
+    );
+    expect(levels.map((level) => level.category)).toEqual(['full', 'partial', 'base']);
+    expect(levels.map((level) => level.unavailable === true)).toEqual([false, true, false]);
+    expect(availableLevels.map((level) => level.label)).toEqual(['仅本次代码', '所有 PTC 调用']);
+    expect(selectedLevel?.pattern).toBe('run_code:*');
+    expect(selectedLevel?.category).toBe('base');
+  });
+
+  it('旧网关未下发 always 时仍提供「所有 PTC 调用」档，不退化成只能按这一条代码授权', () => {
+    const levels = categorizeAlwaysPatterns(
+      '执行 run_code（只读子工具）',
+      'run_code:abc123',
+      undefined,
+    );
+    expect(levels.map((level) => level.pattern)).toEqual([
+      'run_code:abc123',
+      'run_code:abc123',
+      'run_code:*',
+    ]);
+    expect(levels[2]?.unavailable).toBeUndefined();
+  });
+
+  it('档位展示文案：run_code:* 显示为所有 PTC 调用，精确档不暴露指纹', () => {
+    expect(formatAlwaysScopePattern('run_code:*')).toBe('所有 PTC 调用');
+    expect(formatAlwaysScopePattern('run_code:abc123', { isFullScope: true })).toBe(
+      '本次提交的代码',
+    );
   });
 });

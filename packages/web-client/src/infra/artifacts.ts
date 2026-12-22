@@ -189,7 +189,12 @@ export interface ArtifactsClient<
    * POST `/sessions/:id/images/generations`：触发图片生成。
    * 错误响应通常带 `error.message`，由调用方决定文案。
    */
-  generateImage(token: string, sessionId: string, input: ImageGenerationInput): Promise<unknown>;
+  generateImage(
+    token: string,
+    sessionId: string,
+    input: ImageGenerationInput,
+    options?: { signal?: AbortSignal },
+  ): Promise<unknown>;
   /**
    * POST `/sessions/:id/images/generations/stream`：流式生图。
    * 中间稿经 `handlers.onPartial` 实时回调，最终产物经 `handlers.onDone`（与
@@ -440,7 +445,7 @@ export function createArtifactsClient<
       });
     },
 
-    async generateImage(token, sessionId, input) {
+    async generateImage(token, sessionId, input, options) {
       // 生图是长任务：官方给出的上限是「复杂 prompt 最长约 2 分钟」，4K 更久。
       // 固定的 120s 会把正常请求掐断，而超时会被归一成「网络异常」，排查方向被带偏。
       return performArtifactsRequest<unknown>({
@@ -453,6 +458,7 @@ export function createArtifactsClient<
               method: 'POST',
               headers: jsonAuthHeaders(token),
               body: JSON.stringify(input),
+              signal: options?.signal,
             },
           ),
       });
