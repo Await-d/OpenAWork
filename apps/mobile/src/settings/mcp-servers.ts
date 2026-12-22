@@ -9,7 +9,7 @@
  * 并保留编辑时未修改的 source / builtin / builtinKind / required / oauth 等字段。
  */
 
-import { createSettingsClient } from '@openAwork/web-client';
+import { createSettingsClient, createWorkspaceClient, HttpError } from '@openAwork/web-client';
 
 export interface McpGatewayPayload {
   servers: Record<string, unknown>[];
@@ -79,6 +79,31 @@ export interface McpServerFormValues {
   args: string;
   cwd: string;
   env: string;
+  oauthEnabled: boolean;
+  oauthClientId: string;
+  /** 新输入的 Client Secret；已保存的 secret 不回显，留空表示保持不变。 */
+  oauthClientSecret: string;
+  oauthScope: string;
+  oauthRedirectUri: string;
+  /** 清除已保存的 Client Secret（仅在编辑已有 secret 时使用）。 */
+  oauthClearSecret: boolean;
+}
+
+export interface McpOAuthConfig {
+  clientId?: string;
+  clientSecret?: string;
+  scope?: string;
+  redirectUri?: string;
+}
+
+export interface McpOAuthSummary {
+  configured: boolean;
+  enabled: boolean;
+  explicitlyDisabled: boolean;
+  clientId: string | null;
+  scope: string | null;
+  redirectUri: string | null;
+  hasClientSecret: boolean;
 }
 
 export interface ValidateMcpServerFormOptions {
@@ -420,6 +445,92 @@ export function isValidMcpServerUrl(value: string): boolean {
   }
 }
 
+const MCP_OAUTH_FIELDS = [
+  { key: 'clientId', maxLength: 200 },
+  { key: 'clientSecret', maxLength: 500 },
+  { key: 'scope', maxLength: 500 },
+  { key: 'redirectUri', maxLength: 1000 },
+] as const;
+
+export function isValidMcpOAuthRedirectUri(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 1000) return false;
+  return isValidMcpServerUrl(trimmed);
+}
+
+/** 摘要绝不包含 clientSecret 明文；只暴露是否已配置。 */
+export function describeMcpOAuthConfig(value: unknown): McpOAuthSummary {
+  const empty: McpOAuthSummary = {
+    configured: false,
+    enabled: false,
+    explicitlyDisabled: false,
+    clientId: null,
+    scope: null,
+    redirectUri: null,
+    hasClientSecret: false,
+  };
+  if (value === undefined) return empty;
+  if (value === false) {
+    return { ...empty, configured: true, explicitlyDisabled: true };
+  }
+  const record = asRecord(value);
+  if (!record) return empty;
+  const readField = (key: 'clientId' | 'scope' | 'redirectUri'): string | null => {
+    const raw = record[key];
+    if (typeof raw !== 'string') return null;
+    const trimmed = raw.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  };
+  const rawSecret = record['clientSecret'];
+  return {
+    configured: true,
+    enabled: true,
+    explicitlyDisabled: false,
+    clientId: readField('clientId'),
+    scope: readField('scope'),
+    redirectUri: readField('redirectUri'),
+    hasClientSecret: typeof rawSecret === 'string' && rawSecret.trim().length > 0,
+  };
+}
+
+export function formatMcpOAuthSummary(summary: McpOAuthSummary): string {
+  if (!summary.configured) return 'OAuth：未配置';
+  if (!summary.enabled) return 'OAuth：已禁用';
+  return [
+    'OAuth：已启用',
+    `clientId：${summary.clientId ?? '未配置'}`,
+    `secret：${summary.hasClientSecret ? '已配置' : '未配置'}`,
+    `scope：${summary.scope ?? '未配置'}`,
+    `redirectUri：${summary.redirectUri ?? '未配置'}`,
+  ].join(' · ');
+}
+
+function readMcpOAuthObject(value: unknown): Record<string, unknown> | null {
+  if (value === false || value === undefined) return null;
+  return asRecord(value);
+}
+
+function validateMcpOAuthFormValues(values: McpServerFormValues): string[] {
+  const errors: string[] = [];
+  const clientId = values.oauthClientId.trim();
+  if (clientId.length > 200) {
+    errors.push('OAuth clientId 最长 200 字符');
+  }
+  const clientSecret = values.oauthClientSecret.trim();
+  if (clientSecret.length > 500) {
+    errors.push('OAuth clientSecret 最长 500 字符');
+  }
+  const scope = values.oauthScope.trim();
+  if (scope.length > 500) {
+    errors.push('OAuth scope 最长 500 字符');
+  }
+  const redirectUri = values.oauthRedirectUri.trim();
+  if (redirectUri && !isValidMcpOAuthRedirectUri(redirectUri)) {
+    errors.push('OAuth redirectUri 需为合法 URL（最长 1000 字符）');
+  }
+  return errors;
+}
+
 export function createEmptyMcpServerFormValues(): McpServerFormValues {
   return {
     id: '',
@@ -434,6 +545,12 @@ export function createEmptyMcpServerFormValues(): McpServerFormValues {
     args: '',
     cwd: '',
     env: '',
+    oauthEnabled: false,
+    oauthClientId: '',
+    oauthClientSecret: '',
+    oauthScope: '',
+    oauthRedirectUri: '',
+    oauthClearSecret: false,
   };
 }
 
@@ -442,6 +559,11 @@ export function createMcpServerFormValues(raw?: Record<string, unknown>): McpSer
   if (!raw) return empty;
   const args = raw['args'];
   const timeout = raw['timeoutMs'];
+  const oauthRecord = readMcpOAuthObject(raw['oauth']);
+  const readOAuthField = (key: string): string => {
+    const value = oauthRecord?.[key];
+    return typeof value === 'string' ? value : '';
+  };
   return {
     ...empty,
     id: typeof raw['id'] === 'string' ? raw['id'] : '',
@@ -456,6 +578,13 @@ export function createMcpServerFormValues(raw?: Record<string, unknown>): McpSer
     args: Array.isArray(args) ? formatMcpArgsInput(readStringArray(args)) : '',
     cwd: typeof raw['cwd'] === 'string' ? raw['cwd'] : '',
     env: formatMcpKeyValueLines(raw['env']),
+    oauthEnabled: oauthRecord !== null,
+    oauthClientId: readOAuthField('clientId'),
+    // 安全约定：已保存的 secret 永不回显到表单。
+    oauthClientSecret: '',
+    oauthScope: readOAuthField('scope'),
+    oauthRedirectUri: readOAuthField('redirectUri'),
+    oauthClearSecret: false,
   };
 }
 
@@ -500,6 +629,9 @@ export function validateMcpServerForm(
       errors.push('URL 格式无效（需为 http:// 或 https:// 等完整地址，最长 2000 字符）');
     }
     errors.push(...parseMcpKeyValueLinesWithIssues(values.headers, 'Headers').errors);
+    if (values.oauthEnabled) {
+      errors.push(...validateMcpOAuthFormValues(values));
+    }
   } else if (values.transport === 'stdio') {
     const command = values.command.trim();
     if (!command) {
@@ -552,13 +684,6 @@ function isValidBuiltinKind(value: unknown): value is 'system' | 'virtual' | 'ad
   return value === 'system' || value === 'virtual' || value === 'adapter';
 }
 
-const MCP_OAUTH_FIELDS = [
-  { key: 'clientId', maxLength: 200 },
-  { key: 'clientSecret', maxLength: 500 },
-  { key: 'scope', maxLength: 500 },
-  { key: 'redirectUri', maxLength: 1000 },
-] as const;
-
 function sanitizeMcpOAuthForPut(value: unknown): unknown {
   if (value === false) return false;
   const record = asRecord(value);
@@ -567,13 +692,10 @@ function sanitizeMcpOAuthForPut(value: unknown): unknown {
   for (const field of MCP_OAUTH_FIELDS) {
     const rawValue = record[field.key];
     if (typeof rawValue !== 'string') continue;
-    if (rawValue.length > field.maxLength) continue;
-    if (field.key === 'redirectUri') {
-      if (!isValidMcpServerUrl(rawValue)) continue;
-    } else if (rawValue.trim().length === 0) {
-      continue;
-    }
-    result[field.key] = rawValue;
+    const trimmed = rawValue.trim();
+    if (!trimmed || trimmed.length > field.maxLength) continue;
+    if (field.key === 'redirectUri' && !isValidMcpOAuthRedirectUri(trimmed)) continue;
+    result[field.key] = trimmed;
   }
   return result;
 }
@@ -614,6 +736,47 @@ function pickStrictMcpFields(record: Record<string, unknown>): Record<string, un
   return result;
 }
 
+function buildMcpOAuthConfigForSseForm(
+  values: McpServerFormValues,
+  existing?: Record<string, unknown>,
+): false | McpOAuthConfig | undefined {
+  const existingOAuth = existing?.['oauth'];
+  if (!values.oauthEnabled) {
+    // 已有 oauth 配置（对象或 false）时显式禁用；从未配置过的服务保持不写字段。
+    return existingOAuth === false || asRecord(existingOAuth) !== null ? false : undefined;
+  }
+  const existingRecord = readMcpOAuthObject(existingOAuth);
+  const config: McpOAuthConfig = {};
+  const clientId = values.oauthClientId.trim();
+  if (clientId && clientId.length <= 200) {
+    config.clientId = clientId;
+  }
+  const scope = values.oauthScope.trim();
+  if (scope && scope.length <= 500) {
+    config.scope = scope;
+  }
+  const redirectUri = values.oauthRedirectUri.trim();
+  if (redirectUri && isValidMcpOAuthRedirectUri(redirectUri)) {
+    config.redirectUri = redirectUri;
+  }
+  const newSecret = values.oauthClientSecret.trim();
+  if (newSecret) {
+    if (newSecret.length <= 500) {
+      config.clientSecret = newSecret;
+    }
+  } else if (!values.oauthClearSecret) {
+    // GET 返回的是当前用户已保存的 oauth 明文；表单不回显 secret，留空时原样回写。
+    const existingSecret = existingRecord?.['clientSecret'];
+    if (typeof existingSecret === 'string') {
+      const trimmed = existingSecret.trim();
+      if (trimmed && trimmed.length <= 500) {
+        config.clientSecret = trimmed;
+      }
+    }
+  }
+  return config;
+}
+
 export function buildMcpServerRecordFromForm(
   values: McpServerFormValues,
   existing?: Record<string, unknown>,
@@ -633,6 +796,12 @@ export function buildMcpServerRecordFromForm(
     if (url) record['url'] = url;
     const headers = parseMcpKeyValueLines(values.headers);
     if (Object.keys(headers).length > 0) record['headers'] = headers;
+    const oauth = buildMcpOAuthConfigForSseForm(values, existing);
+    if (oauth === undefined) {
+      delete record['oauth'];
+    } else {
+      record['oauth'] = oauth;
+    }
   } else {
     const command = values.command.trim();
     if (command) record['command'] = command;
@@ -642,6 +811,15 @@ export function buildMcpServerRecordFromForm(
     if (cwd) record['cwd'] = cwd;
     const env = parseMcpKeyValueLines(values.env);
     if (Object.keys(env).length > 0) record['env'] = env;
+    // stdio 不编辑 OAuth；仅当用户在切换到 stdio 前显式关闭时同步写入 false。
+    if (!values.oauthEnabled) {
+      const existingOAuth = existing?.['oauth'];
+      if (existingOAuth === false || asRecord(existingOAuth) !== null) {
+        record['oauth'] = false;
+      } else {
+        delete record['oauth'];
+      }
+    }
   }
 
   const disabledTools = parseMcpDisabledToolsInput(values.disabledTools);
@@ -815,8 +993,8 @@ function validateMcpOAuthForPut(value: unknown): string[] {
       continue;
     }
     if (key === 'redirectUri') {
-      if (!isValidMcpServerUrl(entry)) {
-        errors.push('oauth.redirectUri 必须是合法 URL');
+      if (!isValidMcpOAuthRedirectUri(entry)) {
+        errors.push('oauth.redirectUri 必须是合法 URL（最长 1000 字符）');
       }
     } else {
       const trimmed = entry.trim();
@@ -1125,4 +1303,254 @@ export async function retryMcpServerOnGateway(
 ): Promise<McpRetryResult> {
   const payload = await createSettingsClient(gatewayUrl).retryMcpServer(token, serverId);
   return parseMcpRetryResult(payload, serverId);
+}
+
+// ── 工作区级 MCP 默认白名单 ──────────────────────────────────────────────
+//
+// 语义是**白名单**而不是**配置层**：只决定「本工作区下、会话未显式声明绑定
+// MCP 时默认能看到哪些 server」，不改变服务器的启用状态 / 凭据 / 连接池键。
+// 网关 GET `/settings/mcp-workspace-defaults` 返回 `{ serverIds, workspaceRoot,
+// workspaceRootFallback }`；显式根不在允许列表时回退默认根并置 fallback=true。
+
+export interface McpWorkspaceDefaults {
+  serverIds: string[];
+  workspaceRoot: string | null;
+  workspaceRootFallback: boolean;
+}
+
+export interface McpWorkspaceDefaultsPutPayload {
+  workspaceRoot: string;
+  serverIds: string[];
+}
+
+export interface McpWorkspaceDefaultServerOption {
+  id: string;
+  name: string;
+  enabled: boolean;
+  builtin: boolean;
+}
+
+export interface ResolveMcpWorkspaceRootResult {
+  /** GET 时传给网关的显式根；null 表示不带 workspaceRoot（使用网关默认根）。 */
+  queryWorkspaceRoot: string | null;
+  /** GET 返回的权威有效根；null 表示无法保存。 */
+  effectiveWorkspaceRoot: string | null;
+  workspaceRootFallback: boolean;
+  usingGatewayDefaultRoot: boolean;
+  canSave: boolean;
+}
+
+export const MCP_WORKSPACE_DEFAULTS_MAX_SERVER_IDS = 100;
+
+export function normalizeMcpWorkspaceRoot(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+export function normalizeMcpWorkspaceRoots(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const roots: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of value) {
+    const root = normalizeMcpWorkspaceRoot(entry);
+    if (!root || seen.has(root)) continue;
+    seen.add(root);
+    roots.push(root);
+  }
+  return roots;
+}
+
+export function normalizeMcpWorkspaceServerIds(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of value) {
+    if (typeof entry !== 'string') continue;
+    const id = entry.trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    ids.push(id);
+  }
+  return ids;
+}
+
+export function parseMcpWorkspaceDefaultsPayload(payload: unknown): McpWorkspaceDefaults {
+  const root = asRecord(payload);
+  if (!root) {
+    return { serverIds: [], workspaceRoot: null, workspaceRootFallback: false };
+  }
+  return {
+    serverIds: normalizeMcpWorkspaceServerIds(root['serverIds']),
+    workspaceRoot: normalizeMcpWorkspaceRoot(root['workspaceRoot']),
+    workspaceRootFallback: root['workspaceRootFallback'] === true,
+  };
+}
+
+/**
+ * 解析工作区根选择：
+ *  - 显式选择的根只用于 GET 查询；
+ *  - GET 返回的 `workspaceRoot` 始终是保存 / 展示的权威值（fallback 时尤其如此）；
+ *  - 没有权威根时禁止保存，避免把白名单写进猜测的目录。
+ */
+export function resolveMcpWorkspaceRoot(input: {
+  selectedRoot?: string | null;
+  defaults?: McpWorkspaceDefaults | null;
+}): ResolveMcpWorkspaceRootResult {
+  const queryWorkspaceRoot = normalizeMcpWorkspaceRoot(input.selectedRoot);
+  const defaults = input.defaults ?? null;
+  if (!defaults) {
+    return {
+      queryWorkspaceRoot,
+      effectiveWorkspaceRoot: null,
+      workspaceRootFallback: false,
+      usingGatewayDefaultRoot: false,
+      canSave: false,
+    };
+  }
+  const effectiveWorkspaceRoot = normalizeMcpWorkspaceRoot(defaults.workspaceRoot);
+  const workspaceRootFallback = defaults.workspaceRootFallback === true;
+  return {
+    queryWorkspaceRoot,
+    effectiveWorkspaceRoot,
+    workspaceRootFallback,
+    usingGatewayDefaultRoot:
+      effectiveWorkspaceRoot !== null && (workspaceRootFallback || queryWorkspaceRoot === null),
+    canSave: effectiveWorkspaceRoot !== null,
+  };
+}
+
+export function toggleMcpWorkspaceServerId(
+  serverIds: readonly string[],
+  serverId: string,
+): string[] {
+  const normalized = normalizeMcpWorkspaceServerIds(serverIds);
+  const id = serverId.trim();
+  if (!id) return normalized;
+  if (normalized.includes(id)) {
+    return normalized.filter((entry) => entry !== id);
+  }
+  return [...normalized, id];
+}
+
+export function areMcpWorkspaceServerIdsEqual(
+  left: readonly string[],
+  right: readonly string[],
+): boolean {
+  const a = normalizeMcpWorkspaceServerIds(left);
+  const b = normalizeMcpWorkspaceServerIds(right);
+  if (a.length !== b.length) return false;
+  const rightSet = new Set(b);
+  return a.every((id) => rightSet.has(id));
+}
+
+export function buildMcpWorkspaceDefaultsPutPayload(input: {
+  workspaceRoot?: string | null;
+  serverIds?: readonly string[];
+}): McpWorkspaceDefaultsPutPayload | null {
+  const workspaceRoot = normalizeMcpWorkspaceRoot(input.workspaceRoot);
+  if (!workspaceRoot) return null;
+  const serverIds = normalizeMcpWorkspaceServerIds(input.serverIds);
+  if (serverIds.length > MCP_WORKSPACE_DEFAULTS_MAX_SERVER_IDS) {
+    throw new Error(`工作区 MCP 白名单最多 ${MCP_WORKSPACE_DEFAULTS_MAX_SERVER_IDS} 项`);
+  }
+  return { workspaceRoot, serverIds };
+}
+
+/** 合并用户服务与内置服务为可勾选的服务器列表（同 id 以用户覆盖项优先，但保留内置标记）。 */
+export function toMcpWorkspaceDefaultServerOptions(
+  userServers: readonly Record<string, unknown>[],
+  builtinServers: readonly Record<string, unknown>[] = [],
+): McpWorkspaceDefaultServerOption[] {
+  const options: McpWorkspaceDefaultServerOption[] = [];
+  const indexById = new Map<string, number>();
+  const append = (raw: Record<string, unknown>, builtin: boolean) => {
+    const summary = describeMcpServer(raw);
+    if (!summary.id) return;
+    const existingIndex = indexById.get(summary.id);
+    if (existingIndex !== undefined) {
+      const existing = options[existingIndex];
+      if (builtin && existing && !existing.builtin) {
+        options[existingIndex] = { ...existing, builtin: true };
+      }
+      return;
+    }
+    indexById.set(summary.id, options.length);
+    options.push({
+      id: summary.id,
+      name: summary.name,
+      enabled: summary.enabled,
+      builtin: builtin || summary.builtin,
+    });
+  };
+  for (const server of userServers) append(server, false);
+  for (const server of builtinServers) append(server, true);
+  return options;
+}
+
+export function formatMcpWorkspaceDefaultsError(error: unknown): string {
+  if (error instanceof HttpError) {
+    const data = asRecord(error.data);
+    const serverMessage =
+      (typeof data?.['message'] === 'string' && data['message'].trim()) ||
+      (typeof data?.['error'] === 'string' && data['error'].trim()) ||
+      error.message.trim();
+    if (data?.['error'] === 'INVALID_WORKSPACE_ROOT') {
+      return `工作区根目录无效：${serverMessage || '请重新选择网关允许的工作区'}`;
+    }
+    if (error.status === 401 || error.status === 403) {
+      return '当前账号无权管理工作区 MCP 默认配置，请确认已登录管理员账号后重试。';
+    }
+    if (error.status === 404) {
+      return `工作区或默认配置不存在：${serverMessage || 'HTTP 404'}`;
+    }
+    if (error.status === 400) {
+      return `工作区 MCP 默认配置请求无效：${serverMessage || 'HTTP 400'}`;
+    }
+    if (serverMessage) return `操作工作区 MCP 默认配置失败：${serverMessage}`;
+    return `操作工作区 MCP 默认配置失败（HTTP ${error.status}）`;
+  }
+  if (error instanceof Error && error.message.trim()) return error.message.trim();
+  return '操作工作区 MCP 默认配置失败，请稍后重试';
+}
+
+export async function fetchMcpWorkspaceRootsFromGateway(
+  gatewayUrl: string,
+  token: string,
+): Promise<string[]> {
+  const roots = await createWorkspaceClient(gatewayUrl).listRoots(token);
+  return normalizeMcpWorkspaceRoots(roots);
+}
+
+export async function fetchMcpWorkspaceDefaultsFromGateway(input: {
+  gatewayUrl: string;
+  token: string;
+  workspaceRoot?: string | null;
+}): Promise<McpWorkspaceDefaults> {
+  const workspaceRoot = normalizeMcpWorkspaceRoot(input.workspaceRoot);
+  const payload = await createSettingsClient(input.gatewayUrl).getMcpWorkspaceDefaults(
+    input.token,
+    workspaceRoot ? { workspaceRoot } : undefined,
+  );
+  return parseMcpWorkspaceDefaultsPayload(payload);
+}
+
+export async function saveMcpWorkspaceDefaultsToGateway(input: {
+  gatewayUrl: string;
+  token: string;
+  workspaceRoot?: string | null;
+  serverIds: readonly string[];
+}): Promise<McpWorkspaceDefaults> {
+  const payload = buildMcpWorkspaceDefaultsPutPayload({
+    workspaceRoot: input.workspaceRoot,
+    serverIds: input.serverIds,
+  });
+  if (!payload) {
+    throw new Error('缺少有效的工作区根目录，无法保存工作区 MCP 默认配置');
+  }
+  const response = await createSettingsClient(input.gatewayUrl).putMcpWorkspaceDefaults(
+    input.token,
+    payload,
+  );
+  return parseMcpWorkspaceDefaultsPayload(response);
 }

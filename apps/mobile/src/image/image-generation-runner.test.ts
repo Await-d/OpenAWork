@@ -52,7 +52,14 @@ function createDeferred(): {
 function createHarness() {
   const streamCalls: StreamCall[] = [];
   const generateImage =
-    vi.fn<(token: string, sessionId: string, input: ImageGenerationInput) => Promise<unknown>>();
+    vi.fn<
+      (
+        token: string,
+        sessionId: string,
+        input: ImageGenerationInput,
+        options?: { signal?: AbortSignal },
+      ) => Promise<unknown>
+    >();
   const generateImageStream = vi.fn<
     (
       token: string,
@@ -229,7 +236,9 @@ describe('ImageGenerationRunner', () => {
       CREDENTIALS.accessToken,
       task.sessionId,
       task.request,
+      { signal: expect.any(AbortSignal) },
     );
+    expect(harness.generateImage.mock.calls[0]?.[3]?.signal?.aborted).toBe(false);
 
     await flushMicrotasks();
     expect(harness.runner.getSnapshot(task.id)).toEqual({
@@ -319,11 +328,72 @@ describe('ImageGenerationRunner', () => {
     );
 
     harness.runner.startRun(makeTask('task-multi', 2), CREDENTIALS);
+    const signal = harness.generateImage.mock.calls[0]?.[3]?.signal;
+    expect(signal?.aborted).toBe(false);
     expect(harness.runner.cancel('task-multi')).toBe(true);
+    expect(signal?.aborted).toBe(true);
     resolveImage({ artifact: { title: '不应成功' } });
     await flushMicrotasks();
 
     expect(harness.runner.getSnapshot('task-multi')).toEqual({ status: 'cancelled' });
+  });
+
+  it('多图取消会中止请求信号，迟到拒绝不会覆盖 cancelled', async () => {
+    const harness = createHarness();
+    harness.generateImage.mockImplementation(
+      (_token, _sessionId, _input, options) =>
+        new Promise((_resolve, reject) => {
+          options?.signal?.addEventListener(
+            'abort',
+            () => {
+              reject(new Error('The operation was aborted'));
+            },
+            { once: true },
+          );
+        }),
+    );
+
+    harness.runner.startRun(makeTask('task-multi', 2), CREDENTIALS);
+    const signal = harness.generateImage.mock.calls[0]?.[3]?.signal;
+    expect(signal).toBeInstanceOf(AbortSignal);
+    expect(signal?.aborted).toBe(false);
+
+    expect(harness.runner.cancel('task-multi')).toBe(true);
+    expect(signal?.aborted).toBe(true);
+    await flushMicrotasks();
+
+    expect(harness.runner.getSnapshot('task-multi')).toEqual({ status: 'cancelled' });
+  });
+
+  it('多图取消后重试会使用全新的请求信号', async () => {
+    const harness = createHarness();
+    harness.generateImage
+      .mockResolvedValueOnce({ artifacts: [{ title: '旧结果' }, { title: '旧结果 2' }] })
+      .mockResolvedValueOnce({ artifacts: [{ title: '新结果' }, { title: '新结果 2' }] });
+
+    const task = makeTask('task-multi', 2);
+    harness.runner.startRun(task, CREDENTIALS);
+    const firstSignal = harness.generateImage.mock.calls[0]?.[3]?.signal;
+    expect(firstSignal?.aborted).toBe(false);
+
+    expect(harness.runner.cancel('task-multi')).toBe(true);
+    expect(firstSignal?.aborted).toBe(true);
+
+    const retried = harness.runner.retry('task-multi', CREDENTIALS);
+    expect(retried?.status).toBe('running');
+    expect(harness.generateImage).toHaveBeenCalledTimes(2);
+
+    const secondSignal = harness.generateImage.mock.calls[1]?.[3]?.signal;
+    expect(secondSignal).toBeInstanceOf(AbortSignal);
+    expect(secondSignal).not.toBe(firstSignal);
+    expect(secondSignal?.aborted).toBe(false);
+
+    await flushMicrotasks();
+    expect(harness.runner.getSnapshot('task-multi')).toEqual({
+      status: 'done',
+      title: '新结果',
+      count: 2,
+    });
   });
 
   it('重试保留原任务并启动全新运行，旧运行回调被忽略', () => {

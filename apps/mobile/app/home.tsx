@@ -11,6 +11,7 @@ import { router, useFocusEffect } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { parseServerTimestamp } from '@openAwork/shared';
 import { createSessionsClient, isGatewayHealthy } from '@openAwork/web-client';
+import { createSessionWithDefaultWorkspace } from '../src/onboarding/session-workspace';
 import { Screen } from '../src/components/Screen';
 import { PageHeader, SectionLabel, StatusBadge, SurfaceCard } from '../src/components/ui';
 import { useBottomNavContentInset } from '../src/layout/use-bottom-nav-inset';
@@ -179,7 +180,7 @@ export default function HomeWorkbenchScreen() {
       return;
     }
     try {
-      const session = await createSessionsClient(gatewayUrl).create(accessToken);
+      const session = await createSessionWithDefaultWorkspace(gatewayUrl, accessToken);
       router.push(`/chat/${session.id}`);
     } catch {
       router.push('/sessions/new');

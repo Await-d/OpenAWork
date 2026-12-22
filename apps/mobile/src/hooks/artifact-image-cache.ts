@@ -223,6 +223,11 @@ export function describeArtifactImageRejectReason(reason: ArtifactImageRejectRea
   }
 }
 
+/** 网关地址归一化：去首尾空白与末尾斜杠，保证缓存键与批量失效前缀一致。 */
+export function normalizeArtifactImageGatewayUrl(gatewayUrl: string): string {
+  return gatewayUrl.trim().replace(/\/+$/u, '');
+}
+
 /**
  * 缓存键派生：`<gatewayUrl>|<artifactId>`。
  * 带上 gatewayUrl 是因为不同网关的同名 artifactId 可能代表不同内容；
@@ -233,7 +238,7 @@ export function deriveArtifactImageCacheKey(gatewayUrl: string, artifactId: stri
   if (normalizedArtifactId.length === 0) {
     return null;
   }
-  const normalizedGatewayUrl = gatewayUrl.trim().replace(/\/+$/u, '');
+  const normalizedGatewayUrl = normalizeArtifactImageGatewayUrl(gatewayUrl);
   return `${normalizedGatewayUrl}|${normalizedArtifactId}`;
 }
 
@@ -407,21 +412,43 @@ interface ArtifactImageInFlightEntry<TValue> {
   promise: Promise<TValue>;
 }
 
+/** 一次 in-flight 调用的句柄：`release` 只作用于本次调用的条目，避免误伤取消后的新请求。 */
+export interface ArtifactImageInFlightHandle<TValue> {
+  readonly promise: Promise<TValue>;
+  release(): void;
+}
+
 /**
  * in-flight 去重：同一 key 的并发调用共享同一次请求。
  *
  * 请求自带 `AbortController`：每个消费者调用 `release(key)`，当最后一个
  * 消费者离开（组件卸载）时中断请求，避免共享请求因单个消费者卸载而被误伤。
  * 请求 settle 后自动从表中移除 —— 失败不会被缓存，下一次调用会重新发起。
+ *
+ * `cancel(key)` 用于缓存失效：立即移除并中断当前请求，但不通知消费者；
+ * 通过 `runWithHandle` 获取的句柄只释放其绑定的条目，因此旧消费者在失效后
+ * 卸载时不会误释放新请求。
  */
 export class ArtifactImageInFlight<TValue> {
   private readonly entries = new Map<string, ArtifactImageInFlightEntry<TValue>>();
 
   run(key: string, factory: (signal: AbortSignal) => Promise<TValue>): Promise<TValue> {
+    return this.runWithHandle(key, factory).promise;
+  }
+
+  runWithHandle(
+    key: string,
+    factory: (signal: AbortSignal) => Promise<TValue>,
+  ): ArtifactImageInFlightHandle<TValue> {
     const existing = this.entries.get(key);
     if (existing) {
       existing.consumers += 1;
-      return existing.promise;
+      return {
+        promise: existing.promise,
+        release: () => {
+          this.releaseEntry(key, existing);
+        },
+      };
     }
     const controller = new AbortController();
     const holder: { entry: ArtifactImageInFlightEntry<TValue> | null } = { entry: null };
@@ -436,12 +463,16 @@ export class ArtifactImageInFlight<TValue> {
     const entry: ArtifactImageInFlightEntry<TValue> = { consumers: 1, controller, promise };
     holder.entry = entry;
     this.entries.set(key, entry);
-    return promise;
+    return {
+      promise,
+      release: () => {
+        this.releaseEntry(key, entry);
+      },
+    };
   }
 
-  release(key: string): void {
-    const entry = this.entries.get(key);
-    if (!entry) {
+  private releaseEntry(key: string, entry: ArtifactImageInFlightEntry<TValue>): void {
+    if (this.entries.get(key) !== entry) {
       return;
     }
     entry.consumers -= 1;
@@ -451,8 +482,31 @@ export class ArtifactImageInFlight<TValue> {
     }
   }
 
+  release(key: string): void {
+    const entry = this.entries.get(key);
+    if (!entry) {
+      return;
+    }
+    this.releaseEntry(key, entry);
+  }
+
+  /** 立即移除并中断指定 key 的当前请求；无请求时返回 `false`。 */
+  cancel(key: string): boolean {
+    const entry = this.entries.get(key);
+    if (!entry) {
+      return false;
+    }
+    this.entries.delete(key);
+    entry.controller.abort();
+    return true;
+  }
+
   has(key: string): boolean {
     return this.entries.has(key);
+  }
+
+  keys(): string[] {
+    return [...this.entries.keys()];
   }
 
   get size(): number {
@@ -526,7 +580,220 @@ export class ArtifactImageFailureTracker {
     this.failures.clear();
   }
 
+  keys(): string[] {
+    return [...this.failures.keys()];
+  }
+
   get size(): number {
     return this.failures.size;
+  }
+}
+
+export interface ArtifactImageInvalidationResult {
+  /** 是否确实移除了缓存 / 失败登记 / 在途请求之一。 */
+  readonly invalidated: boolean;
+  /** 被通知的订阅者数量（仍挂载的消费方）。 */
+  readonly notified: number;
+}
+
+export interface ArtifactImageGatewayInvalidationResult {
+  readonly invalidatedKeys: string[];
+  readonly notified: number;
+}
+
+export interface ArtifactImageCacheControllerOptions {
+  capacity?: number;
+  failureTracker?: ArtifactImageFailureTracker;
+}
+
+/**
+ * 产物图片缓存协调器（纯逻辑）：把 LRU、in-flight 去重、失败重试、
+ * 按 artifact / gateway 失效、订阅通知和代际令牌收敛到一处。
+ *
+ * 失效语义：
+ * - 删除内存 LRU 条目、清除失败登记、取消并中断在途请求；
+ * - 递增该 key 的代际令牌，旧请求即使迟到，也会因 `commitSuccess` /
+ *   `recordFailure` 的代际校验失败而被丢弃，不会重新污染缓存；
+ * - 通知所有仍挂载的订阅者重新取数（订阅者集合保留，组件卸载时自行退订）。
+ */
+export class ArtifactImageCacheController<TCached, TRequest = TCached> {
+  private readonly cache: ArtifactImageLruCache<TCached>;
+  private readonly inFlight = new ArtifactImageInFlight<TRequest>();
+  private readonly failureTracker: ArtifactImageFailureTracker;
+  private readonly subscribers = new Map<string, Set<() => void>>();
+  private readonly generations = new Map<string, number>();
+  private generationSequence = 0;
+
+  constructor(options?: ArtifactImageCacheControllerOptions) {
+    this.cache = new ArtifactImageLruCache<TCached>(
+      options?.capacity ?? ARTIFACT_IMAGE_CACHE_CAPACITY,
+    );
+    this.failureTracker = options?.failureTracker ?? new ArtifactImageFailureTracker();
+  }
+
+  getCached(key: string): TCached | undefined {
+    return this.cache.get(key);
+  }
+
+  peekCached(key: string): TCached | undefined {
+    return this.cache.peek(key);
+  }
+
+  hasCached(key: string): boolean {
+    return this.cache.has(key);
+  }
+
+  get cachedSize(): number {
+    return this.cache.size;
+  }
+
+  get inFlightSize(): number {
+    return this.inFlight.size;
+  }
+
+  getGeneration(key: string): number {
+    return this.generations.get(key) ?? 0;
+  }
+
+  isGenerationCurrent(key: string, generation: number): boolean {
+    return this.getGeneration(key) === generation;
+  }
+
+  getFailure(key: string): ArtifactImageFailureRecord | null {
+    return this.failureTracker.get(key);
+  }
+
+  canAttempt(key: string, now: number): boolean {
+    return this.failureTracker.canAttempt(key, now);
+  }
+
+  clearFailure(key: string): void {
+    this.failureTracker.clear(key);
+  }
+
+  runWithHandle(
+    key: string,
+    factory: (signal: AbortSignal) => Promise<TRequest>,
+  ): ArtifactImageInFlightHandle<TRequest> {
+    return this.inFlight.runWithHandle(key, factory);
+  }
+
+  /** 成功结果入缓存；代际已过期时拒绝写入并返回 `false`。 */
+  commitSuccess(key: string, value: TCached, expectedGeneration?: number): boolean {
+    if (expectedGeneration !== undefined && !this.isGenerationCurrent(key, expectedGeneration)) {
+      return false;
+    }
+    this.cache.set(key, value);
+    this.failureTracker.clear(key);
+    return true;
+  }
+
+  /** 失败登记；代际已过期时拒绝登记并返回 `false`。 */
+  recordFailure(key: string, message: string, now: number, expectedGeneration?: number): boolean {
+    if (expectedGeneration !== undefined && !this.isGenerationCurrent(key, expectedGeneration)) {
+      return false;
+    }
+    this.failureTracker.recordFailure(key, message, now);
+    return true;
+  }
+
+  /**
+   * 订阅某条目的失效通知。返回幂等的退订函数；最后一个订阅者退订时清理
+   * key 对应的集合，避免长会话里累积空 Set。
+   */
+  subscribe(key: string, listener: () => void): () => void {
+    let listeners = this.subscribers.get(key);
+    if (!listeners) {
+      listeners = new Set();
+      this.subscribers.set(key, listeners);
+    }
+    listeners.add(listener);
+    let active = true;
+    return () => {
+      if (!active) {
+        return;
+      }
+      active = false;
+      const current = this.subscribers.get(key);
+      if (!current) {
+        return;
+      }
+      current.delete(listener);
+      if (current.size === 0) {
+        this.subscribers.delete(key);
+      }
+    };
+  }
+
+  getSubscriberCount(key: string): number {
+    return this.subscribers.get(key)?.size ?? 0;
+  }
+
+  private notifySubscribers(key: string): number {
+    const listeners = this.subscribers.get(key);
+    if (!listeners || listeners.size === 0) {
+      return 0;
+    }
+    let notified = 0;
+    for (const listener of [...listeners]) {
+      notified += 1;
+      try {
+        listener();
+      } catch (error) {
+        console.warn('[artifact-image] 缓存订阅回调执行失败', error);
+      }
+    }
+    return notified;
+  }
+
+  /** 失效单条缓存键：移除各态、取消在途请求、递增代际并通知订阅者。 */
+  invalidateKey(key: string): ArtifactImageInvalidationResult {
+    const hadCache = this.cache.delete(key);
+    const hadFailure = this.failureTracker.get(key) !== null;
+    if (hadFailure) {
+      this.failureTracker.clear(key);
+    }
+    const hadInFlight = this.inFlight.cancel(key);
+    const hasSubscribers = (this.subscribers.get(key)?.size ?? 0) > 0;
+    if (!hadCache && !hadFailure && !hadInFlight && !hasSubscribers) {
+      return { invalidated: false, notified: 0 };
+    }
+    this.generationSequence += 1;
+    this.generations.set(key, this.generationSequence);
+    const notified = this.notifySubscribers(key);
+    return { invalidated: hadCache || hadFailure || hadInFlight, notified };
+  }
+
+  /** 按 gateway + artifactId 失效单个产物。 */
+  invalidateArtifact(gatewayUrl: string, artifactId: string): ArtifactImageInvalidationResult {
+    const key = deriveArtifactImageCacheKey(gatewayUrl, artifactId);
+    if (key === null) {
+      return { invalidated: false, notified: 0 };
+    }
+    return this.invalidateKey(key);
+  }
+
+  /** 失效某个网关下的全部已知条目（不触碰其他网关的缓存）。 */
+  invalidateGateway(gatewayUrl: string): ArtifactImageGatewayInvalidationResult {
+    const prefix = `${normalizeArtifactImageGatewayUrl(gatewayUrl)}|`;
+    const keys = new Set<string>([
+      ...this.cache.keys(),
+      ...this.inFlight.keys(),
+      ...this.failureTracker.keys(),
+      ...this.subscribers.keys(),
+    ]);
+    const invalidatedKeys: string[] = [];
+    let notified = 0;
+    for (const key of keys) {
+      if (!key.startsWith(prefix)) {
+        continue;
+      }
+      const result = this.invalidateKey(key);
+      if (result.invalidated || result.notified > 0) {
+        invalidatedKeys.push(key);
+      }
+      notified += result.notified;
+    }
+    return { invalidatedKeys, notified };
   }
 }

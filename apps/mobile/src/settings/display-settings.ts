@@ -56,8 +56,17 @@ export type DisplayBooleanPreferenceKey =
   | 'showReasoningBlock'
   | 'showPinnedQuestion';
 
+export const THEME_MODES = ['system', 'light', 'dark'] as const;
+export type ThemeMode = (typeof THEME_MODES)[number];
+
+export const THEME_MODE_LABELS: Record<ThemeMode, string> = {
+  system: '跟随系统',
+  light: '浅色',
+  dark: '深色',
+};
+
 export type EditableDisplayPreferenceKey =
-  'messageLayout' | 'executionTraceMode' | DisplayBooleanPreferenceKey;
+  'themeMode' | 'messageLayout' | 'executionTraceMode' | DisplayBooleanPreferenceKey;
 
 export const DISPLAY_BOOLEAN_PREFERENCE_DEFAULTS: Record<DisplayBooleanPreferenceKey, boolean> = {
   showMessageTimestamps: true,
@@ -69,6 +78,20 @@ export const DISPLAY_BOOLEAN_PREFERENCE_DEFAULTS: Record<DisplayBooleanPreferenc
 
 export function isMessageLayoutMode(value: unknown): value is MessageLayoutMode {
   return value === 'unified' || value === 'split';
+}
+
+export function isThemeMode(value: unknown): value is ThemeMode {
+  return value === 'system' || value === 'light' || value === 'dark';
+}
+
+export function resolveThemeMode(value: unknown, fallback: ThemeMode = 'system'): ThemeMode {
+  return isThemeMode(value) ? value : fallback;
+}
+
+export function nextThemeMode(current: unknown): ThemeMode {
+  const effective = resolveThemeMode(current, 'system');
+  const index = THEME_MODES.indexOf(effective);
+  return THEME_MODES[(index + 1) % THEME_MODES.length] ?? 'system';
 }
 
 export function isExecutionTraceDisplayMode(value: unknown): value is ExecutionTraceDisplayMode {
@@ -115,7 +138,7 @@ export function describeExecutionTraceDisplayMode(mode: ExecutionTraceDisplayMod
 export function mergeDisplayPreference(
   preferences: Record<string, unknown> | null | undefined,
   key: EditableDisplayPreferenceKey,
-  value: boolean | MessageLayoutMode | ExecutionTraceDisplayMode,
+  value: boolean | MessageLayoutMode | ExecutionTraceDisplayMode | ThemeMode,
 ): Record<string, unknown> {
   return { ...(preferences ?? {}), [key]: value };
 }

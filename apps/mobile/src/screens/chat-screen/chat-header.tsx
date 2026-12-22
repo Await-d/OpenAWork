@@ -9,6 +9,7 @@ interface ChatHeaderProps {
   onOpenAnswerRetry: () => void;
   onOpenAttachments: () => void;
   onOpenInputContext: () => void;
+  onOpenSessionReview: () => void;
   onToggleSearch: () => void;
   searchOpen: boolean;
 }
@@ -19,6 +20,7 @@ export function ChatHeader({
   onOpenAnswerRetry,
   onOpenAttachments,
   onOpenInputContext,
+  onOpenSessionReview,
   onToggleSearch,
   searchOpen,
 }: ChatHeaderProps) {
@@ -47,6 +49,9 @@ export function ChatHeader({
         </TouchableOpacity>
         <TouchableOpacity style={styles.headerActionBtn} onPress={onOpenInputContext}>
           <Ionicons name="layers-outline" size={18} color={colors.textMuted} />
+        </TouchableOpacity>
+        <TouchableOpacity style={styles.headerActionBtn} onPress={onOpenSessionReview}>
+          <Ionicons name="git-compare-outline" size={18} color={colors.textMuted} />
         </TouchableOpacity>
         <TouchableOpacity style={styles.headerActionBtn} onPress={onOpenAttachments}>
           <Ionicons name="attach-outline" size={18} color={colors.textMuted} />

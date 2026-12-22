@@ -10,7 +10,6 @@ import {
   Platform,
 } from 'react-native';
 import { router } from 'expo-router';
-import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as SecureStore from 'expo-secure-store';
 import { Ionicons } from '@expo/vector-icons';
 import {
@@ -25,6 +24,8 @@ import {
   useAuthStore,
   DEFAULT_MOBILE_GATEWAY_URL,
 } from '../../src/store/auth';
+import { resolveLoginGatewayUrl } from '../../src/onboarding/first-run';
+import { completeLoginOnboarding } from '../../src/onboarding/onboarding-storage';
 import { Screen } from '../../src/components/Screen';
 import { colors } from '../../src/theme/colors';
 import { radii } from '../../src/theme/radii';
@@ -45,7 +46,8 @@ function parseExpIn(expiresIn: string): number {
 
 /** 连接桌面端 — 扫码配对 / 手动粘贴配对 JSON */
 export default function ClientPairingScreen() {
-  const { setGatewayUrl, setTokens } = useAuthStore();
+  const { gatewayUrl: storedGatewayUrl, setGatewayUrl, setTokens } = useAuthStore();
+  const fallbackGatewayUrl = resolveLoginGatewayUrl(storedGatewayUrl, DEFAULT_MOBILE_GATEWAY_URL);
   const [permission, requestPermission] = useCameraPermissions();
   const [pairingCode, setPairingCode] = useState('');
   const [loading, setLoading] = useState(false);
@@ -74,8 +76,8 @@ export default function ClientPairingScreen() {
 
         if (!token) throw new Error('缺少 token，请粘贴配对码或配对 JSON');
 
-        // 如果没有 hostUrl，使用默认网关地址
-        const url = normalizeMobileGatewayUrl(hostUrl ?? DEFAULT_MOBILE_GATEWAY_URL);
+        // 如果没有 hostUrl，优先使用已保存网关地址，否则回退默认地址
+        const url = normalizeMobileGatewayUrl(hostUrl ?? fallbackGatewayUrl);
         try {
           const data = await loginWithPairingToken(url, token, {
             deviceName: 'Mobile',
@@ -88,10 +90,10 @@ export default function ClientPairingScreen() {
             'openwork_token_expires_at',
             String(Date.now() + expiresMs),
           );
-          await AsyncStorage.setItem('onboarded', 'true');
+          const destination = await completeLoginOnboarding();
           setConnected(true);
           setTimeout(() => {
-            router.replace('/home');
+            router.replace(destination);
           }, 800);
         } catch (apiErr) {
           const msg = apiErr instanceof Error ? apiErr.message : '配对登录失败';
@@ -104,7 +106,7 @@ export default function ClientPairingScreen() {
         setLoading(false);
       }
     },
-    [setGatewayUrl, setTokens],
+    [fallbackGatewayUrl, setGatewayUrl, setTokens],
   );
 
   const handleBarcodeScanned = useCallback(
@@ -122,7 +124,13 @@ export default function ClientPairingScreen() {
       <ScrollView style={styles.container} contentContainerStyle={styles.content}>
         {/* Header */}
         <View style={styles.headerRow}>
-          <TouchableOpacity onPress={() => router.back()} style={styles.backBtn}>
+          <TouchableOpacity
+            onPress={() => {
+              if (router.canGoBack()) router.back();
+              else router.replace('/connection');
+            }}
+            style={styles.backBtn}
+          >
             <Ionicons name="arrow-back" size={18} color={colors.textDefault} />
           </TouchableOpacity>
           <Text style={styles.headerTitle}>连接桌面端</Text>
@@ -146,7 +154,7 @@ export default function ClientPairingScreen() {
           <Ionicons name="globe-outline" size={14} color={colors.textMuted} />
           <Text style={styles.gatewayLabel}>网关：</Text>
           <Text style={styles.gatewayUrl} numberOfLines={1}>
-            {DEFAULT_MOBILE_GATEWAY_URL}
+            {fallbackGatewayUrl}
           </Text>
         </View>
 

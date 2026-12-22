@@ -1,6 +1,7 @@
 import { parseServerTimestamp } from '@openAwork/shared';
 import { useState, useEffect, useCallback } from 'react';
 import { createSessionsClient, HttpError } from '@openAwork/web-client';
+import { createSessionWithDefaultWorkspace } from '../src/onboarding/session-workspace';
 import {
   View,
   Text,
@@ -199,7 +200,7 @@ export default function SessionsScreen() {
   async function createSession() {
     if (!accessToken) return;
     try {
-      const session = await createSessionsClient(gatewayUrl).create(accessToken);
+      const session = await createSessionWithDefaultWorkspace(gatewayUrl, accessToken);
       router.push(`/chat/${session.id}`);
     } catch {
       Alert.alert('错误', '创建会话失败');

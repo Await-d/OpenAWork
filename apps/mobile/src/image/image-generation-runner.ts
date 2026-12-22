@@ -12,7 +12,12 @@ import {
 
 /** 移动端生图所需的最小 artifacts 客户端契约，便于单测注入。 */
 export interface ImageGenerationClient {
-  generateImage(token: string, sessionId: string, input: ImageGenerationInput): Promise<unknown>;
+  generateImage(
+    token: string,
+    sessionId: string,
+    input: ImageGenerationInput,
+    options?: { signal?: AbortSignal },
+  ): Promise<unknown>;
   generateImageStream(
     token: string,
     sessionId: string,
@@ -259,7 +264,9 @@ export class ImageGenerationRunner {
     if (run.task.request.count > IMAGE_GENERATION_COUNT_RANGE.min) {
       try {
         void client
-          .generateImage(credentials.accessToken, run.task.sessionId, run.task.request)
+          .generateImage(credentials.accessToken, run.task.sessionId, run.task.request, {
+            signal: controller.signal,
+          })
           .then((payload) => finishDone(payload))
           .catch((error: unknown) =>
             finishError(normalizeErrorMessage(error, DEFAULT_ERROR_MESSAGE)),

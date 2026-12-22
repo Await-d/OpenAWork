@@ -105,6 +105,38 @@ const PANELS: PanelItem[] = [
     color: colors.accent,
     route: '/input-context',
   },
+  {
+    id: '12',
+    icon: 'bookmark-outline',
+    title: '记忆中心',
+    desc: '搜索、编辑与维护记忆',
+    color: colors.accent,
+    route: '/memory-center',
+  },
+  {
+    id: '13',
+    icon: 'document-text-outline',
+    title: '提示词片段',
+    desc: '管理分组、片段与版本历史',
+    color: colors.aux,
+    route: '/prompt-snippets',
+  },
+  {
+    id: '14',
+    icon: 'server-outline',
+    title: '存储与清理',
+    desc: '查看存储占用与清理历史明细',
+    color: colors.warning,
+    route: '/storage-maintenance',
+  },
+  {
+    id: '15',
+    icon: 'git-compare-outline',
+    title: '会话变更审阅',
+    desc: '按会话接受或还原 Agent 文件变更',
+    color: colors.success,
+    route: '/session-review',
+  },
 ];
 
 /** S27: 面板中心与设置入口 */

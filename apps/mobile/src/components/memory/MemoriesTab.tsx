@@ -1,5 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Alert, RefreshControl, ScrollView, StyleSheet, Switch, Text, View } from 'react-native';
+import {
+  Alert,
+  RefreshControl,
+  ScrollView,
+  Share,
+  StyleSheet,
+  Switch,
+  Text,
+  View,
+} from 'react-native';
 import { useFocusEffect } from 'expo-router';
 import type { MemoriesClient, MemoryEntry } from '@openAwork/web-client';
 import { Chip, SearchField, SecondaryButton, StatusBadge, SurfaceCard } from '../ui';
@@ -32,6 +41,13 @@ import {
   shouldLoadMore,
 } from '../../memory/pagination';
 import { errorMessage } from '../../memory/responses';
+import {
+  buildMemoryExportPayload,
+  buildMemoryExportShareContent,
+  collectMemoriesForExport,
+  MEMORY_EXPORT_MAX_ENTRIES,
+  MEMORY_EXPORT_PAGE_SIZE,
+} from '../../memory/export';
 import {
   ActionChipButton,
   EmptyBlock,
@@ -78,6 +94,7 @@ export function MemoriesTab({ client, token, onSelectHistory }: MemoriesTabProps
   const [actionMessage, setActionMessage] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionBusyId, setActionBusyId] = useState<string | null>(null);
+  const [exporting, setExporting] = useState(false);
 
   const [showCreate, setShowCreate] = useState(false);
   const [editing, setEditing] = useState<MemoryEntry | null>(null);
@@ -87,6 +104,7 @@ export function MemoriesTab({ client, token, onSelectHistory }: MemoriesTabProps
 
   const seqRef = useRef(0);
   const loadMoreInFlightRef = useRef(false);
+  const exportInFlightRef = useRef(false);
 
   useEffect(() => {
     const trimmed = searchQuery.trim();
@@ -256,6 +274,49 @@ export function MemoriesTab({ client, token, onSelectHistory }: MemoriesTabProps
     [performDelete],
   );
 
+  const exportMemories = useCallback(async () => {
+    if (exportInFlightRef.current) return;
+    exportInFlightRef.current = true;
+    setExporting(true);
+    setActionError(null);
+    setActionMessage(null);
+    try {
+      const collected = await collectMemoriesForExport((query) => client.listPage(token, query), {
+        search: appliedSearch,
+        pageSize: MEMORY_EXPORT_PAGE_SIZE,
+        maxEntries: MEMORY_EXPORT_MAX_ENTRIES,
+      });
+      const payload = buildMemoryExportPayload({
+        memories: collected.memories,
+        total: collected.total,
+        truncated: collected.truncated,
+        search: appliedSearch,
+        exportedAt: new Date().toISOString(),
+      });
+      const content = buildMemoryExportShareContent(payload);
+      if (!content.ok) {
+        setActionError(content.error);
+        return;
+      }
+      const result = await Share.share({ title: content.title, message: content.message });
+      if (result.action === Share.dismissedAction) {
+        setActionMessage('已取消导出分享');
+        return;
+      }
+      const truncatedNote = collected.truncated
+        ? `（已达到 ${String(MEMORY_EXPORT_MAX_ENTRIES)} 条导出上限，结果已截断）`
+        : '';
+      setActionMessage(
+        `已导出 ${String(payload.exported)} / ${String(payload.total)} 条记忆${truncatedNote}`,
+      );
+    } catch (cause) {
+      setActionError(errorMessage(cause, '导出记忆失败'));
+    } finally {
+      exportInFlightRef.current = false;
+      setExporting(false);
+    }
+  }, [appliedSearch, client, token]);
+
   const formOpen = showCreate || editing !== null;
   const listEmpty = memories.length === 0;
   const hasMore = shouldLoadMore(memories.length, total);
@@ -286,20 +347,30 @@ export function MemoriesTab({ client, token, onSelectHistory }: MemoriesTabProps
       />
 
       <View style={styles.toolbar}>
-        <Text style={shared.mutedText}>
+        <Text style={[shared.mutedText, styles.toolbarCount]}>
           {loadingFirst && listEmpty ? '正在加载…' : formatCountLabel(memories.length, total)}
         </Text>
-        <ActionChipButton
-          label={formOpen ? '收起表单' : '新建记忆'}
-          tone={formOpen ? 'default' : 'accent'}
-          onPress={() => {
-            if (formOpen) {
-              closeForm();
-            } else {
-              openCreate();
-            }
-          }}
-        />
+        <View style={styles.toolbarActions}>
+          <ActionChipButton
+            label={exporting ? '导出中…' : '导出'}
+            tone="default"
+            onPress={() => {
+              void exportMemories();
+            }}
+            disabled={exporting}
+          />
+          <ActionChipButton
+            label={formOpen ? '收起表单' : '新建记忆'}
+            tone={formOpen ? 'default' : 'accent'}
+            onPress={() => {
+              if (formOpen) {
+                closeForm();
+              } else {
+                openCreate();
+              }
+            }}
+          />
+        </View>
       </View>
 
       {actionMessage ? (
@@ -566,9 +637,18 @@ const styles = StyleSheet.create({
   },
   toolbar: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: 8,
+  },
+  toolbarCount: {
+    flexShrink: 1,
+  },
+  toolbarActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
   },
   formRow: {
     flexDirection: 'row',

@@ -1,7 +1,8 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   ARTIFACT_IMAGE_CACHE_CAPACITY,
   ARTIFACT_IMAGE_FILE_SEGMENT_MAX_LENGTH,
+  ArtifactImageCacheController,
   ArtifactImageFailureTracker,
   ArtifactImageInFlight,
   ArtifactImageLruCache,
@@ -12,6 +13,7 @@ import {
   deriveArtifactImageMetadata,
   describeArtifactImageError,
   describeArtifactImageRejectReason,
+  normalizeArtifactImageGatewayUrl,
   normalizeArtifactImageMimeType,
   normalizeBase64ImagePayload,
   resolveArtifactImageDimensions,
@@ -184,6 +186,9 @@ describe('deriveArtifactImageCacheKey', () => {
     );
     expect(deriveArtifactImageCacheKey('http://10.0.0.2:3000/', 'artifact-1')).toBe(
       'http://10.0.0.2:3000|artifact-1',
+    );
+    expect(normalizeArtifactImageGatewayUrl('  http://10.0.0.2:3000///  ')).toBe(
+      'http://10.0.0.2:3000',
     );
   });
 
@@ -407,6 +412,37 @@ describe('ArtifactImageInFlight', () => {
 
     await Promise.all([first, second]);
   });
+
+  it('cancel 立即中断请求；旧 handle 的 release 不会误伤取消后的新请求', async () => {
+    const registry = new ArtifactImageInFlight<number>();
+    const signals: AbortSignal[] = [];
+    const factory =
+      (value: number) =>
+      (signal: AbortSignal): Promise<number> => {
+        signals.push(signal);
+        return new Promise((resolve) => {
+          setTimeout(() => resolve(value), 5);
+        });
+      };
+    const first = registry.runWithHandle('k', factory(1));
+    await Promise.resolve();
+    expect(registry.cancel('k')).toBe(true);
+    expect(registry.cancel('k')).toBe(false);
+    expect(registry.size).toBe(0);
+    expect(signals[0]?.aborted).toBe(true);
+
+    const second = registry.runWithHandle('k', factory(2));
+    await Promise.resolve();
+    expect(signals).toHaveLength(2);
+    expect(registry.size).toBe(1);
+
+    first.release();
+    expect(signals[1]?.aborted).toBe(false);
+    expect(registry.size).toBe(1);
+
+    await Promise.all([first.promise, second.promise]);
+    expect(registry.size).toBe(0);
+  });
 });
 
 describe('ArtifactImageFailureTracker', () => {
@@ -441,6 +477,185 @@ describe('ArtifactImageFailureTracker', () => {
     expect(tracker.get('c')).not.toBeNull();
     tracker.clearAll();
     expect(tracker.size).toBe(0);
+  });
+});
+
+describe('ArtifactImageCacheController', () => {
+  const gateway = 'http://gw:3000';
+  const key = 'http://gw:3000|artifact-1';
+
+  function createController(): ArtifactImageCacheController<string> {
+    return new ArtifactImageCacheController<string>({ capacity: 4 });
+  }
+
+  it('失效移除 ready 缓存、清除失败登记并通知订阅者', () => {
+    const controller = createController();
+    controller.commitSuccess(key, 'old-image');
+    controller.recordFailure(key, 'boom', 1_000);
+    expect(controller.hasCached(key)).toBe(true);
+    expect(controller.canAttempt(key, 1_500)).toBe(false);
+    const listener = vi.fn();
+    const unsubscribe = controller.subscribe(key, listener);
+
+    const result = controller.invalidateKey(key);
+
+    expect(result).toEqual({ invalidated: true, notified: 1 });
+    expect(controller.hasCached(key)).toBe(false);
+    expect(controller.getFailure(key)).toBeNull();
+    expect(controller.canAttempt(key, 1_500)).toBe(true);
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    unsubscribe();
+    expect(controller.getSubscriberCount(key)).toBe(0);
+  });
+
+  it('多个订阅者都会被通知，退订后不再通知且无残留', () => {
+    const controller = createController();
+    const first = vi.fn();
+    const second = vi.fn();
+    const unsubscribeFirst = controller.subscribe(key, first);
+    const unsubscribeSecond = controller.subscribe(key, second);
+    controller.commitSuccess(key, 'v1');
+
+    expect(controller.invalidateKey(key)).toEqual({ invalidated: true, notified: 2 });
+    expect(first).toHaveBeenCalledTimes(1);
+    expect(second).toHaveBeenCalledTimes(1);
+
+    unsubscribeFirst();
+    unsubscribeFirst();
+    expect(controller.getSubscriberCount(key)).toBe(1);
+
+    expect(controller.invalidateKey(key)).toEqual({ invalidated: false, notified: 1 });
+    expect(first).toHaveBeenCalledTimes(1);
+    expect(second).toHaveBeenCalledTimes(2);
+
+    unsubscribeSecond();
+    expect(controller.getSubscriberCount(key)).toBe(0);
+    expect(controller.invalidateKey(key)).toEqual({ invalidated: false, notified: 0 });
+  });
+
+  it('失效不存在的条目与空 artifactId 安全返回', () => {
+    const controller = createController();
+    expect(controller.invalidateKey(key)).toEqual({ invalidated: false, notified: 0 });
+    expect(controller.invalidateArtifact(gateway, '   ')).toEqual({
+      invalidated: false,
+      notified: 0,
+    });
+    expect(controller.invalidateGateway(gateway)).toEqual({
+      invalidatedKeys: [],
+      notified: 0,
+    });
+  });
+
+  it('失效后的旧代际成功/失败回写会被丢弃，新代际可正常写入', () => {
+    const controller = createController();
+    controller.commitSuccess(key, 'v1');
+    const staleGeneration = controller.getGeneration(key);
+    controller.invalidateKey(key);
+
+    expect(controller.isGenerationCurrent(key, staleGeneration)).toBe(false);
+    expect(controller.commitSuccess(key, 'stale', staleGeneration)).toBe(false);
+    expect(controller.hasCached(key)).toBe(false);
+    expect(controller.recordFailure(key, 'stale-failure', 1_000, staleGeneration)).toBe(false);
+    expect(controller.getFailure(key)).toBeNull();
+
+    const freshGeneration = controller.getGeneration(key);
+    expect(controller.commitSuccess(key, 'v2', freshGeneration)).toBe(true);
+    expect(controller.getCached(key)).toBe('v2');
+  });
+
+  it('失效会取消在途请求并拒绝迟到响应', async () => {
+    const controller = createController();
+    const signals: AbortSignal[] = [];
+    let resolveRequest: (value: string) => void = () => {};
+    const generation = controller.getGeneration(key);
+    const listener = vi.fn();
+    const unsubscribe = controller.subscribe(key, listener);
+    const handle = controller.runWithHandle(key, (signal) => {
+      signals.push(signal);
+      return new Promise<string>((resolve) => {
+        resolveRequest = resolve;
+      });
+    });
+    await Promise.resolve();
+    expect(controller.inFlightSize).toBe(1);
+
+    const result = controller.invalidateKey(key);
+    expect(result).toEqual({ invalidated: true, notified: 1 });
+    expect(controller.inFlightSize).toBe(0);
+    expect(signals[0]?.aborted).toBe(true);
+
+    resolveRequest('late-image');
+    await expect(handle.promise).resolves.toBe('late-image');
+    expect(controller.commitSuccess(key, 'late-image', generation)).toBe(false);
+    expect(controller.hasCached(key)).toBe(false);
+    handle.release();
+    unsubscribe();
+  });
+
+  it('invalidateArtifact / invalidateGateway 只清理目标范围', () => {
+    const controller = createController();
+    const keyA1 = deriveArtifactImageCacheKey('http://a:3000/', 'a1') as string;
+    const keyA2 = deriveArtifactImageCacheKey('http://a:3000', 'a2') as string;
+    const keyB1 = deriveArtifactImageCacheKey('http://b:3000', 'a1') as string;
+    controller.commitSuccess(keyA1, 'a1-v1');
+    controller.commitSuccess(keyA2, 'a2-v1');
+    controller.commitSuccess(keyB1, 'b1-v1');
+    const listenerA = vi.fn();
+    const listenerB = vi.fn();
+    const unsubscribeA = controller.subscribe(keyA1, listenerA);
+    controller.subscribe(keyB1, listenerB);
+
+    expect(controller.invalidateArtifact('http://a:3000', 'a1')).toEqual({
+      invalidated: true,
+      notified: 1,
+    });
+    expect(controller.hasCached(keyA1)).toBe(false);
+    expect(controller.hasCached(keyA2)).toBe(true);
+    expect(listenerA).toHaveBeenCalledTimes(1);
+    unsubscribeA();
+
+    controller.commitSuccess(keyA2, 'a2-v2');
+    const result = controller.invalidateGateway('http://a:3000/');
+    expect(result.invalidatedKeys).toEqual([keyA2]);
+    expect(result.notified).toBe(0);
+    expect(controller.hasCached(keyA2)).toBe(false);
+    expect(controller.hasCached(keyB1)).toBe(true);
+    expect(listenerB).not.toHaveBeenCalled();
+  });
+
+  it('删除清理：移除缓存/失败/在途并退订后不再通知', async () => {
+    const controller = createController();
+    const signals: AbortSignal[] = [];
+    let resolveRequest: (value: string) => void = () => {};
+    controller.commitSuccess(key, 'image');
+    controller.recordFailure(key, 'boom', 1_000);
+    const listener = vi.fn();
+    const unsubscribe = controller.subscribe(key, listener);
+    const handle = controller.runWithHandle(key, (signal) => {
+      signals.push(signal);
+      return new Promise<string>((resolve) => {
+        resolveRequest = resolve;
+      });
+    });
+    await Promise.resolve();
+    expect(controller.inFlightSize).toBe(1);
+
+    const result = controller.invalidateKey(key);
+    expect(result).toEqual({ invalidated: true, notified: 1 });
+    expect(controller.hasCached(key)).toBe(false);
+    expect(controller.getFailure(key)).toBeNull();
+    expect(controller.canAttempt(key, 1_000)).toBe(true);
+    expect(controller.inFlightSize).toBe(0);
+    expect(signals[0]?.aborted).toBe(true);
+
+    resolveRequest('settled');
+    await expect(handle.promise).resolves.toBe('settled');
+    handle.release();
+
+    unsubscribe();
+    expect(controller.invalidateKey(key)).toEqual({ invalidated: false, notified: 0 });
+    expect(listener).toHaveBeenCalledTimes(1);
   });
 });
 

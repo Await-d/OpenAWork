@@ -9,10 +9,12 @@ import {
   ActivityIndicator,
   RefreshControl,
   Alert,
+  Linking,
   Modal,
   TextInput,
   KeyboardAvoidingView,
   Platform,
+  Share,
 } from 'react-native';
 import { router, useFocusEffect, useLocalSearchParams } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
@@ -65,17 +67,77 @@ import {
   mergeDisplayPreference,
   nextExecutionTraceDisplayMode,
   nextMessageLayoutMode,
+  nextThemeMode,
   NICKNAME_MAX_LENGTH,
   resolveDisplayBooleanPreference,
+  resolveThemeMode,
+  THEME_MODE_LABELS,
   type DisplayBooleanPreferenceKey,
   type EditableDisplayPreferenceKey,
   type ExecutionTraceDisplayMode,
   type MessageLayoutMode,
+  type ThemeMode,
 } from '../../src/settings/display-settings';
+import {
+  buildCompanionPutPayload,
+  COMPANION_BEHAVIOR_TONES,
+  COMPANION_BEHAVIOR_TONE_LABELS,
+  COMPANION_INJECTION_MODES,
+  COMPANION_INJECTION_MODE_LABELS,
+  COMPANION_SPECIES,
+  COMPANION_SPECIES_LABELS,
+  COMPANION_THEME_VARIANTS,
+  COMPANION_THEME_VARIANT_LABELS,
+  COMPANION_VERBOSITIES,
+  COMPANION_VERBOSITY_LABELS,
+  COMPANION_VOICE_OUTPUT_MODES,
+  COMPANION_VOICE_OUTPUT_MODE_LABELS,
+  COMPANION_VOICE_RATE_MAX,
+  COMPANION_VOICE_RATE_MIN,
+  COMPANION_VOICE_RATE_STEP,
+  COMPANION_VOICE_VARIANTS,
+  COMPANION_VOICE_VARIANT_LABELS,
+  createCompanionBindingForm,
+  DEFAULT_COMPANION_PREFERENCES,
+  describeCompanionBinding,
+  extractCompanionBindings,
+  extractCompanionPreferences,
+  extractCompanionProfileSummary,
+  parseCompanionBinding,
+  removeCompanionBinding,
+  stepCompanionVoiceRate,
+  upsertCompanionBinding,
+  validateCompanionBindingForm,
+  validateCompanionVoiceRateInput,
+  type CompanionAgentBinding,
+  type CompanionBindingFormValues,
+  type CompanionPreferences,
+  type CompanionSpecies,
+} from '../../src/settings/companion-settings';
 import {
   formatFilePatternsForEditing,
   parseFilePatternsInput,
 } from '../../src/settings/workspace-settings';
+import {
+  buildUsageExportShareContent,
+  getLatestUsageRecord,
+  hasUsageExportData,
+  normalizeUsageMonthlyRecords,
+  type UsageExportFormat,
+  type UsageExportInput,
+} from '../../src/settings/usage-settings';
+import {
+  ABOUT_EXTERNAL_LINKS,
+  ABOUT_LOCAL_LINKS,
+  buildExternalLinkFailureMessage,
+} from '../../src/about/about-links';
+import {
+  extractGatewayVersionInfo,
+  extractTelemetryConsent,
+  formatVersionCheckedAt,
+  resolveTelemetryToggle,
+  telemetryConsentLabel,
+} from '../../src/settings/about-gateway-info';
 import { Screen } from '../../src/components/Screen';
 import { MemoryApprovalPanel } from '../../src/components/memory/MemoryApprovalPanel';
 import { SurfaceCard } from '../../src/components/ui';
@@ -193,17 +255,115 @@ const SECTION_META: Record<string, SectionConfig> = {
     title: '开发者工具',
     subtitle: '对齐桌面 Devtools：日志、诊断。',
     live: true,
-    deepLinks: [{ label: '网络与重连诊断', href: '/network' }],
+    deepLinks: [
+      { label: '网络与重连诊断', href: '/network' },
+      { label: '存储与清理', href: '/storage-maintenance' },
+    ],
   },
   about: {
     title: '关于',
     subtitle: '版本信息与检查更新。',
     live: true,
+    deepLinks: ABOUT_LOCAL_LINKS.map((link) => ({ label: link.label, href: link.href })),
   },
 };
 
+type SettingChipOption<T extends string> = {
+  label: string;
+  value: T;
+};
+
+function buildInheritableChipOptions<T extends string>(
+  values: readonly T[],
+  labels: Record<T, string>,
+): ReadonlyArray<SettingChipOption<'' | T>> {
+  return [
+    { label: '继承全局', value: '' },
+    ...values.map((value) => ({ label: labels[value], value })),
+  ];
+}
+
+const COMPANION_SPECIES_CHIP_OPTIONS: ReadonlyArray<SettingChipOption<CompanionSpecies>> =
+  COMPANION_SPECIES.map((species) => ({
+    label: COMPANION_SPECIES_LABELS[species],
+    value: species,
+  }));
+const COMPANION_BEHAVIOR_TONE_CHIP_OPTIONS = buildInheritableChipOptions(
+  COMPANION_BEHAVIOR_TONES,
+  COMPANION_BEHAVIOR_TONE_LABELS,
+);
+const COMPANION_INJECTION_MODE_CHIP_OPTIONS = buildInheritableChipOptions(
+  COMPANION_INJECTION_MODES,
+  COMPANION_INJECTION_MODE_LABELS,
+);
+const COMPANION_VERBOSITY_CHIP_OPTIONS = buildInheritableChipOptions(
+  COMPANION_VERBOSITIES,
+  COMPANION_VERBOSITY_LABELS,
+);
+const COMPANION_THEME_VARIANT_CHIP_OPTIONS = buildInheritableChipOptions(
+  COMPANION_THEME_VARIANTS,
+  COMPANION_THEME_VARIANT_LABELS,
+);
+const COMPANION_VOICE_OUTPUT_MODE_CHIP_OPTIONS = buildInheritableChipOptions(
+  COMPANION_VOICE_OUTPUT_MODES,
+  COMPANION_VOICE_OUTPUT_MODE_LABELS,
+);
+const COMPANION_VOICE_VARIANT_CHIP_OPTIONS = buildInheritableChipOptions(
+  COMPANION_VOICE_VARIANTS,
+  COMPANION_VOICE_VARIANT_LABELS,
+);
+
+function SettingChips<T extends string>({
+  options,
+  value,
+  onChange,
+  disabled = false,
+}: {
+  options: ReadonlyArray<SettingChipOption<T>>;
+  value: T;
+  onChange: (value: T) => void;
+  disabled?: boolean;
+}) {
+  return (
+    <View style={styles.chipWrap}>
+      {options.map((option) => {
+        const active = option.value === value;
+        return (
+          <TouchableOpacity
+            key={option.value || '__inherit__'}
+            style={[
+              styles.fieldChip,
+              active && styles.actionChipActive,
+              disabled && styles.btnDisabled,
+            ]}
+            disabled={disabled}
+            onPress={() => onChange(option.value)}
+            activeOpacity={0.7}
+            accessibilityRole="button"
+            accessibilityState={{ selected: active }}
+          >
+            <Text style={[styles.fieldChipText, active && styles.actionChipTextActive]}>
+              {option.label}
+            </Text>
+          </TouchableOpacity>
+        );
+      })}
+    </View>
+  );
+}
+
 function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === 'object' ? (value as Record<string, unknown>) : null;
+}
+
+function openExternalUrl(url: string) {
+  try {
+    void Linking.openURL(url).catch((cause: unknown) => {
+      Alert.alert('无法打开链接', buildExternalLinkFailureMessage(url, cause));
+    });
+  } catch (cause) {
+    Alert.alert('无法打开链接', buildExternalLinkFailureMessage(url, cause));
+  }
 }
 
 /** 读取包装对象里的可索引子对象（如 `{ stats: {...} }` 的 `stats`）。 */
@@ -225,6 +385,19 @@ function formatTokens(value: number): string {
   if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`;
   if (value >= 1_000) return `${(value / 1_000).toFixed(1)}K`;
   return String(Math.round(value));
+}
+
+async function exportUsageBill(format: UsageExportFormat, input: UsageExportInput): Promise<void> {
+  if (!hasUsageExportData(input)) {
+    Alert.alert('暂无可导出数据', '网关尚未记录用量。');
+    return;
+  }
+  try {
+    const content = buildUsageExportShareContent(input, format);
+    await Share.share({ title: content.title, message: content.message });
+  } catch (error) {
+    Alert.alert('导出失败', error instanceof Error ? error.message : '无法导出用量账单');
+  }
 }
 
 function toneStyle(tone: Row['tone']) {
@@ -286,11 +459,30 @@ export default function SettingsSectionScreen() {
   const [ruleSaving, setRuleSaving] = useState(false);
   const [ruleModalError, setRuleModalError] = useState<string | null>(null);
 
+  const [companionBusy, setCompanionBusy] = useState(false);
+  const [companionVoiceRateModalVisible, setCompanionVoiceRateModalVisible] = useState(false);
+  const [companionVoiceRateInput, setCompanionVoiceRateInput] = useState('');
+  const [companionVoiceRateSaving, setCompanionVoiceRateSaving] = useState(false);
+  const [companionVoiceRateError, setCompanionVoiceRateError] = useState<string | null>(null);
+
+  const [companionBindingModalVisible, setCompanionBindingModalVisible] = useState(false);
+  const [companionBindingEditingAgentId, setCompanionBindingEditingAgentId] = useState<
+    string | null
+  >(null);
+  const [companionBindingForm, setCompanionBindingForm] = useState<CompanionBindingFormValues>(() =>
+    createCompanionBindingForm(),
+  );
+  const [companionBindingSaving, setCompanionBindingSaving] = useState(false);
+  const [companionBindingError, setCompanionBindingError] = useState<string | null>(null);
+
   const title = meta?.title ?? '设置';
   const subtitle = meta?.subtitle ?? '未知设置分区';
 
   const loadLiveRef = useRef<() => Promise<void>>(() => Promise.resolve());
   const actionBusyRef = useRef(false);
+  const companionBusyRef = useRef(false);
+  const companionPreferencesRef = useRef<CompanionPreferences>(DEFAULT_COMPANION_PREFERENCES);
+  const companionBindingsRef = useRef<Record<string, CompanionAgentBinding>>({});
   const securityExpandedRef = useRef(false);
   const securityRulesRef = useRef<{ rules: PermissionRuleRecord[]; workspaceRoot: string | null }>({
     rules: [],
@@ -308,6 +500,186 @@ export default function SettingsSectionScreen() {
       actionBusyRef.current = false;
     }
   }, []);
+
+  const runCompanionAction = useCallback(
+    async (action: () => Promise<void>) => {
+      if (companionBusyRef.current) return;
+      companionBusyRef.current = true;
+      setCompanionBusy(true);
+      try {
+        await runAction(action);
+      } finally {
+        companionBusyRef.current = false;
+        setCompanionBusy(false);
+      }
+    },
+    [runAction],
+  );
+
+  const persistCompanionPreferences = useCallback(
+    (patch: Partial<CompanionPreferences>, successMessage: string) => {
+      if (!accessToken || !gatewayUrl) {
+        Alert.alert('保存失败', '请先登录并连接网关');
+        return;
+      }
+      const client = createSettingsClient(gatewayUrl);
+      void runCompanionAction(async () => {
+        await client.putCompanion(accessToken, buildCompanionPutPayload({ preferences: patch }));
+        Alert.alert('已保存', successMessage);
+      });
+    },
+    [accessToken, gatewayUrl, runCompanionAction],
+  );
+
+  const changeCompanionVoiceRate = useCallback(
+    (delta: number) => {
+      const current = companionPreferencesRef.current.voiceRate;
+      const next = stepCompanionVoiceRate(current, delta);
+      if (next === current) {
+        Alert.alert(
+          '已到范围边界',
+          `语速范围为 ${COMPANION_VOICE_RATE_MIN.toFixed(2)}–${COMPANION_VOICE_RATE_MAX.toFixed(2)}x`,
+        );
+        return;
+      }
+      persistCompanionPreferences({ voiceRate: next }, `语速已更新为 ${next.toFixed(2)}x`);
+    },
+    [persistCompanionPreferences],
+  );
+
+  const openCompanionVoiceRateModal = useCallback(() => {
+    setCompanionVoiceRateInput(companionPreferencesRef.current.voiceRate.toFixed(2));
+    setCompanionVoiceRateError(null);
+    setCompanionVoiceRateModalVisible(true);
+  }, []);
+
+  const handleSaveCompanionVoiceRate = useCallback(async () => {
+    if (companionVoiceRateSaving) return;
+    if (!accessToken || !gatewayUrl) {
+      const message = '请先登录并连接网关';
+      setCompanionVoiceRateError(message);
+      Alert.alert('保存失败', message);
+      return;
+    }
+    const result = validateCompanionVoiceRateInput(companionVoiceRateInput);
+    if (!result.ok) {
+      setCompanionVoiceRateError(result.error);
+      return;
+    }
+    setCompanionVoiceRateError(null);
+    setCompanionVoiceRateSaving(true);
+    try {
+      await createSettingsClient(gatewayUrl).putCompanion(
+        accessToken,
+        buildCompanionPutPayload({ preferences: { voiceRate: result.value } }),
+      );
+      setCompanionVoiceRateModalVisible(false);
+      Alert.alert('已保存', `语速已更新为 ${result.value.toFixed(2)}x`);
+      await loadLiveRef.current();
+    } catch (e) {
+      const message = e instanceof Error ? e.message : '保存语速失败，请稍后重试';
+      setCompanionVoiceRateError(message);
+      Alert.alert('保存失败', message);
+    } finally {
+      setCompanionVoiceRateSaving(false);
+    }
+  }, [accessToken, companionVoiceRateInput, companionVoiceRateSaving, gatewayUrl]);
+
+  const openCreateCompanionBindingModal = useCallback(() => {
+    setCompanionBindingEditingAgentId(null);
+    setCompanionBindingForm(createCompanionBindingForm());
+    setCompanionBindingError(null);
+    setCompanionBindingModalVisible(true);
+  }, []);
+
+  const openEditCompanionBindingModal = useCallback(
+    (agentId: string, binding: CompanionAgentBinding) => {
+      setCompanionBindingEditingAgentId(agentId);
+      setCompanionBindingForm(createCompanionBindingForm(agentId, binding));
+      setCompanionBindingError(null);
+      setCompanionBindingModalVisible(true);
+    },
+    [],
+  );
+
+  const updateCompanionBindingForm = useCallback((patch: Partial<CompanionBindingFormValues>) => {
+    setCompanionBindingForm((current) => ({ ...current, ...patch }));
+    setCompanionBindingError(null);
+  }, []);
+
+  const handleSaveCompanionBinding = useCallback(async () => {
+    if (companionBindingSaving) return;
+    if (!accessToken || !gatewayUrl) {
+      const message = '请先登录并连接网关';
+      setCompanionBindingError(message);
+      Alert.alert('保存失败', message);
+      return;
+    }
+    const result = validateCompanionBindingForm(companionBindingForm);
+    if (!result.ok) {
+      setCompanionBindingError(result.error);
+      return;
+    }
+    const baseBindings = companionBindingEditingAgentId
+      ? removeCompanionBinding(companionBindingsRef.current, companionBindingEditingAgentId)
+      : companionBindingsRef.current;
+    const nextBindings = upsertCompanionBinding(
+      baseBindings,
+      result.payload.agentId,
+      result.payload.binding,
+    );
+    setCompanionBindingError(null);
+    setCompanionBindingSaving(true);
+    try {
+      await createSettingsClient(gatewayUrl).putCompanion(
+        accessToken,
+        buildCompanionPutPayload({ bindings: nextBindings }),
+      );
+      setCompanionBindingModalVisible(false);
+      Alert.alert('已保存', `Agent「${result.payload.agentId}」的绑定已更新`);
+      await loadLiveRef.current();
+    } catch (e) {
+      const message = e instanceof Error ? e.message : '保存 Agent 绑定失败，请稍后重试';
+      setCompanionBindingError(message);
+      Alert.alert('保存失败', message);
+    } finally {
+      setCompanionBindingSaving(false);
+    }
+  }, [
+    accessToken,
+    companionBindingEditingAgentId,
+    companionBindingForm,
+    companionBindingSaving,
+    gatewayUrl,
+  ]);
+
+  const confirmRemoveCompanionBinding = useCallback(
+    (agentId: string) => {
+      Alert.alert('移除 Agent 绑定', `确认移除 Agent「${agentId}」的 Buddy 绑定？`, [
+        { text: '取消', style: 'cancel' },
+        {
+          text: '移除',
+          style: 'destructive',
+          onPress: () => {
+            if (!accessToken || !gatewayUrl) {
+              Alert.alert('移除失败', '请先登录并连接网关');
+              return;
+            }
+            const nextBindings = removeCompanionBinding(companionBindingsRef.current, agentId);
+            const client = createSettingsClient(gatewayUrl);
+            void runCompanionAction(async () => {
+              await client.putCompanion(
+                accessToken,
+                buildCompanionPutPayload({ bindings: nextBindings }),
+              );
+              Alert.alert('已移除', `已移除 Agent「${agentId}」的绑定`);
+            });
+          },
+        },
+      ]);
+    },
+    [accessToken, gatewayUrl, runCompanionAction],
+  );
 
   const handleSaveNickname = useCallback(async () => {
     if (nicknameSaving) return;
@@ -406,6 +778,8 @@ export default function SettingsSectionScreen() {
 
   useEffect(() => {
     securityExpandedRef.current = false;
+    setCompanionBindingModalVisible(false);
+    setCompanionVoiceRateModalVisible(false);
   }, [sectionKey]);
 
   const loadLive = useCallback(async () => {
@@ -446,8 +820,8 @@ export default function SettingsSectionScreen() {
         ]);
         const record = asRecord(raw) ?? {};
         const preferences = asRecord(record['preferences']) ?? {};
-        const themeMode =
-          typeof preferences['themeMode'] === 'string' ? preferences['themeMode'] : '未设置';
+        const themeMode = resolveThemeMode(preferences['themeMode']);
+        const nextTheme = nextThemeMode(preferences['themeMode']);
         const messageLayout = isMessageLayoutMode(preferences['messageLayout'])
           ? preferences['messageLayout']
           : null;
@@ -460,7 +834,7 @@ export default function SettingsSectionScreen() {
           profile && typeof profile['nickname'] === 'string' ? profile['nickname'] : '';
         const persistPreference = (
           key: EditableDisplayPreferenceKey,
-          value: boolean | MessageLayoutMode | ExecutionTraceDisplayMode,
+          value: boolean | MessageLayoutMode | ExecutionTraceDisplayMode | ThemeMode,
         ) => {
           void runAction(async () => {
             await client.putDisplayPreferences(
@@ -523,7 +897,17 @@ export default function SettingsSectionScreen() {
           },
         ];
         const preferenceRows: Row[] = [
-          { title: '主题模式', subtitle: '来自账号的显示偏好', trailing: themeMode },
+          {
+            title: '主题模式',
+            subtitle: '同步到桌面端 / Web；移动端界面当前固定浅色',
+            trailing: THEME_MODE_LABELS[themeMode],
+            actions: [
+              {
+                label: `切换为 ${THEME_MODE_LABELS[nextTheme]}`,
+                onPress: () => persistPreference('themeMode', nextTheme),
+              },
+            ],
+          },
           {
             title: '消息布局',
             subtitle: `当前 ${messageLayout ?? '未设置'}，点击切换`,
@@ -589,69 +973,251 @@ export default function SettingsSectionScreen() {
         const client = createSettingsClient(gatewayUrl);
         const raw = await client.getCompanion(accessToken);
         const record = asRecord(raw) ?? {};
-        const preferences = asRecord(record['preferences']) ?? {};
-        const profile = asRecord(record['profile']) ?? {};
+        const preferences = extractCompanionPreferences(record['preferences']);
+        const bindings = extractCompanionBindings(record['bindings']);
+        const activeBinding = parseCompanionBinding(record['activeBinding']);
         const feature = asRecord(record['feature']) ?? {};
-        const bindings = asRecord(record['bindings']);
-        const name = typeof profile['name'] === 'string' ? profile['name'] : '—';
-        const species = typeof profile['species'] === 'string' ? profile['species'] : '—';
-        const enabled = preferences['enabled'] !== false && feature['enabled'] !== false;
-        const injectionMode =
-          typeof preferences['injectionMode'] === 'string' ? preferences['injectionMode'] : '—';
-        const voiceEnabled = preferences['voiceOutputEnabled'] === true;
-        const bindingCount = bindings ? Object.keys(bindings).length : 0;
+        const profile = extractCompanionProfileSummary(record['profile']);
+        companionPreferencesRef.current = preferences;
+        companionBindingsRef.current = bindings;
+        const enabled = preferences.enabled && feature['enabled'] !== false;
+        const bindingEntries = Object.entries(bindings).sort(([left], [right]) =>
+          left.localeCompare(right),
+        );
+
+        const preferenceRows: Row[] = [
+          {
+            title: '伴侣能力',
+            subtitle: '网关 Companion 开关',
+            trailing: enabled ? '已启用' : '已关闭',
+            tone: enabled ? 'success' : 'default',
+            actions: [
+              {
+                label: enabled ? '关闭伴侣' : '启用伴侣',
+                onPress: () =>
+                  persistCompanionPreferences(
+                    { enabled: !enabled },
+                    enabled ? '伴侣能力已关闭' : '伴侣能力已启用',
+                  ),
+              },
+            ],
+          },
+          {
+            title: '静音',
+            subtitle: '暂停 Buddy 的主动提示与声音',
+            trailing: preferences.muted ? '已静音' : '未静音',
+            tone: preferences.muted ? 'warning' : 'default',
+            actions: [
+              {
+                label: preferences.muted ? '取消静音' : '静音',
+                onPress: () =>
+                  persistCompanionPreferences(
+                    { muted: !preferences.muted },
+                    preferences.muted ? '已取消静音' : '已静音',
+                  ),
+              },
+            ],
+          },
+          {
+            title: '减少动效',
+            subtitle: '降低 Buddy 动效与过渡',
+            trailing: preferences.reducedMotion ? '开' : '关',
+            tone: preferences.reducedMotion ? 'success' : 'default',
+            actions: [
+              {
+                label: preferences.reducedMotion ? '关闭' : '开启',
+                onPress: () =>
+                  persistCompanionPreferences(
+                    { reducedMotion: !preferences.reducedMotion },
+                    preferences.reducedMotion ? '已关闭减少动效' : '已开启减少动效',
+                  ),
+              },
+            ],
+          },
+        ];
+
+        const bindingsRows: Row[] = [];
+        if (activeBinding) {
+          bindingsRows.push({
+            title: '当前生效绑定',
+            subtitle: describeCompanionBinding(activeBinding),
+            trailing: '生效',
+            tone: 'success',
+          });
+        }
+        for (const [agentId, binding] of bindingEntries) {
+          bindingsRows.push({
+            title: binding.displayName ? `${binding.displayName} (${agentId})` : agentId,
+            subtitle: describeCompanionBinding(binding),
+            trailing: '已绑定',
+            tone: 'success',
+            actions: [
+              {
+                label: '编辑',
+                onPress: () => openEditCompanionBindingModal(agentId, binding),
+              },
+              {
+                label: '移除',
+                onPress: () => confirmRemoveCompanionBinding(agentId),
+              },
+            ],
+          });
+        }
+        bindingsRows.push({
+          title: bindingEntries.length > 0 ? '新增 Agent 绑定' : '暂无 Agent 绑定',
+          subtitle:
+            bindingEntries.length > 0
+              ? '保存会发送完整绑定表，其余 Agent 绑定保持不变'
+              : '为指定 Agent 配置专属 Buddy 外观与语音覆盖',
+          trailing: `${bindingEntries.length} 个`,
+          actions: [
+            {
+              label: '添加绑定',
+              onPress: openCreateCompanionBindingModal,
+            },
+          ],
+        });
+
         setGroups([
           {
             title: '伴侣状态',
             rows: [
+              ...preferenceRows,
               {
-                title: '伴侣能力',
-                subtitle: '网关 Companion 开关',
-                trailing: enabled ? '已启用' : '已关闭',
-                tone: enabled ? 'success' : 'default',
-                actions: [
-                  {
-                    label: enabled ? '关闭伴侣' : '启用伴侣',
-                    onPress: () => {
-                      void runAction(async () => {
-                        await createSettingsClient(gatewayUrl).putCompanion(accessToken, {
-                          preferences: { enabled: !enabled },
-                        });
-                      });
-                    },
-                  },
-                ],
+                title: '当前档案',
+                subtitle: profile
+                  ? `${profile.species}${profile.archetype ? ` · ${profile.archetype}` : ''}`
+                  : '—',
+                trailing: profile?.name ?? '—',
               },
-              { title: '当前档案', subtitle: species, trailing: name },
+              ...(profile?.note
+                ? [
+                    {
+                      title: '档案基调（只读）',
+                      subtitle: profile.note,
+                      trailing: profile.rarityStars || '只读',
+                    },
+                  ]
+                : []),
+              ...(profile && profile.traits.length > 0
+                ? [
+                    {
+                      title: '关注标签（只读）',
+                      subtitle: profile.traits.join(' / '),
+                      trailing: '只读',
+                    },
+                  ]
+                : []),
+            ],
+          },
+          {
+            title: '偏好与语音',
+            rows: [
               {
                 title: '注入策略',
                 subtitle: 'companion 上下文进入模型上下文的时机',
-                trailing: injectionMode,
+                trailing: COMPANION_INJECTION_MODE_LABELS[preferences.injectionMode],
+                actions: COMPANION_INJECTION_MODES.map((mode) => ({
+                  label: COMPANION_INJECTION_MODE_LABELS[mode],
+                  onPress: () =>
+                    persistCompanionPreferences(
+                      { injectionMode: mode },
+                      `注入策略已切换为「${COMPANION_INJECTION_MODE_LABELS[mode]}」`,
+                    ),
+                })),
+              },
+              {
+                title: '回复详细度',
+                subtitle: '影响 companion 输出约束',
+                trailing: COMPANION_VERBOSITY_LABELS[preferences.verbosity],
+                actions: COMPANION_VERBOSITIES.map((verbosity) => ({
+                  label: COMPANION_VERBOSITY_LABELS[verbosity],
+                  onPress: () =>
+                    persistCompanionPreferences(
+                      { verbosity },
+                      `回复详细度已切换为「${COMPANION_VERBOSITY_LABELS[verbosity]}」`,
+                    ),
+                })),
+              },
+              {
+                title: '主题变体',
+                subtitle: 'Buddy 配色与主题风格',
+                trailing: COMPANION_THEME_VARIANT_LABELS[preferences.themeVariant],
+                actions: COMPANION_THEME_VARIANTS.map((themeVariant) => ({
+                  label: COMPANION_THEME_VARIANT_LABELS[themeVariant],
+                  onPress: () =>
+                    persistCompanionPreferences(
+                      { themeVariant },
+                      `主题变体已切换为「${COMPANION_THEME_VARIANT_LABELS[themeVariant]}」`,
+                    ),
+                })),
               },
               {
                 title: '语音播报',
                 subtitle: '语音输出开关',
-                trailing: voiceEnabled ? '开' : '关',
-                tone: voiceEnabled ? 'success' : 'default',
+                trailing: preferences.voiceOutputEnabled ? '开' : '关',
+                tone: preferences.voiceOutputEnabled ? 'success' : 'default',
                 actions: [
                   {
-                    label: voiceEnabled ? '关闭语音' : '开启语音',
-                    onPress: () => {
-                      void runAction(async () => {
-                        await createSettingsClient(gatewayUrl).putCompanion(accessToken, {
-                          preferences: { voiceOutputEnabled: !voiceEnabled },
-                        });
-                      });
-                    },
+                    label: preferences.voiceOutputEnabled ? '关闭语音' : '开启语音',
+                    onPress: () =>
+                      persistCompanionPreferences(
+                        { voiceOutputEnabled: !preferences.voiceOutputEnabled },
+                        preferences.voiceOutputEnabled ? '语音播报已关闭' : '语音播报已开启',
+                      ),
                   },
                 ],
               },
               {
-                title: 'Agent 绑定',
-                subtitle: '按 agentId 的专属 Buddy 绑定',
-                trailing: `${bindingCount} 个`,
+                title: '播报模式',
+                subtitle: '哪些场景允许 Buddy 语音播报',
+                trailing: COMPANION_VOICE_OUTPUT_MODE_LABELS[preferences.voiceOutputMode],
+                actions: COMPANION_VOICE_OUTPUT_MODES.map((voiceOutputMode) => ({
+                  label: COMPANION_VOICE_OUTPUT_MODE_LABELS[voiceOutputMode],
+                  onPress: () =>
+                    persistCompanionPreferences(
+                      { voiceOutputMode },
+                      `播报模式已切换为「${COMPANION_VOICE_OUTPUT_MODE_LABELS[voiceOutputMode]}」`,
+                    ),
+                })),
+              },
+              {
+                title: '语音变体',
+                subtitle: '系统默认 / 明亮 / 沉静',
+                trailing: COMPANION_VOICE_VARIANT_LABELS[preferences.voiceVariant],
+                actions: COMPANION_VOICE_VARIANTS.map((voiceVariant) => ({
+                  label: COMPANION_VOICE_VARIANT_LABELS[voiceVariant],
+                  onPress: () =>
+                    persistCompanionPreferences(
+                      { voiceVariant },
+                      `语音变体已切换为「${COMPANION_VOICE_VARIANT_LABELS[voiceVariant]}」`,
+                    ),
+                })),
+              },
+              {
+                title: '语音语速',
+                subtitle: `范围 ${COMPANION_VOICE_RATE_MIN.toFixed(2)}–${COMPANION_VOICE_RATE_MAX.toFixed(2)}x，步进 ${COMPANION_VOICE_RATE_STEP.toFixed(2)}`,
+                trailing: `${preferences.voiceRate.toFixed(2)}x`,
+                actions: [
+                  {
+                    label: `-${COMPANION_VOICE_RATE_STEP.toFixed(2)}`,
+                    onPress: () => changeCompanionVoiceRate(-COMPANION_VOICE_RATE_STEP),
+                  },
+                  {
+                    label: `+${COMPANION_VOICE_RATE_STEP.toFixed(2)}`,
+                    onPress: () => changeCompanionVoiceRate(COMPANION_VOICE_RATE_STEP),
+                  },
+                  {
+                    label: '输入语速',
+                    onPress: openCompanionVoiceRateModal,
+                  },
+                ],
               },
             ],
+          },
+          {
+            title: `Agent 绑定 · ${bindingEntries.length} 个`,
+            rows: bindingsRows,
           },
         ]);
         return;
@@ -1061,9 +1627,56 @@ export default function SettingsSectionScreen() {
           client.getRecords(accessToken),
           client.getBreakdown(accessToken),
         ]);
-        const latest = records.records[records.records.length - 1];
+        const normalizedRecords = normalizeUsageMonthlyRecords(records.records);
+        const latest = getLatestUsageRecord(normalizedRecords);
         const totalTokens = (latest?.totalInputTokens ?? 0) + (latest?.totalOutputTokens ?? 0);
+        const breakdownItems = Array.isArray(breakdown.breakdown) ? breakdown.breakdown : [];
+        const exportInput: UsageExportInput = {
+          records: normalizedRecords,
+          breakdown: { monthlyCostUsd: breakdown.monthlyCostUsd, breakdown: breakdownItems },
+          budgetUsd: records.budgetUsd,
+        };
+        const monthlyRows = normalizedRecords.slice(0, 12).map((record) => {
+          const tokenParts = [
+            `输入 ${formatTokens(record.totalInputTokens)}`,
+            `输出 ${formatTokens(record.totalOutputTokens)}`,
+          ];
+          if (record.totalCacheReadTokens > 0) {
+            tokenParts.push(`缓存读 ${formatTokens(record.totalCacheReadTokens)}`);
+          }
+          if (record.totalCacheWriteTokens > 0) {
+            tokenParts.push(`缓存写 ${formatTokens(record.totalCacheWriteTokens)}`);
+          }
+          return {
+            title: record.month,
+            subtitle: tokenParts.join(' · '),
+            trailing: formatUsd(record.totalCostUsd),
+          };
+        });
         setGroups([
+          {
+            title: '账单导出',
+            rows: [
+              {
+                title: '导出用量账单',
+                subtitle: 'CSV 为月度汇总；JSON 含月度记录与本月按模型拆分。',
+                actions: [
+                  {
+                    label: '导出 CSV',
+                    onPress: () => {
+                      void exportUsageBill('csv', exportInput);
+                    },
+                  },
+                  {
+                    label: '导出 JSON',
+                    onPress: () => {
+                      void exportUsageBill('json', exportInput);
+                    },
+                  },
+                ],
+              },
+            ],
+          },
           {
             title: '本月概览',
             rows: [
@@ -1085,10 +1698,17 @@ export default function SettingsSectionScreen() {
             ],
           },
           {
+            title: '月度明细',
+            rows:
+              monthlyRows.length > 0
+                ? monthlyRows
+                : [{ title: '暂无月度用量', subtitle: '网关尚未记录用量', trailing: '—' }],
+          },
+          {
             title: '按模型拆分',
             rows:
-              breakdown.breakdown.length > 0
-                ? breakdown.breakdown.slice(0, 6).map((item) => ({
+              breakdownItems.length > 0
+                ? breakdownItems.slice(0, 6).map((item) => ({
                     title: item.modelName || '未知模型',
                     subtitle: `输入 ${formatUsd(item.inputCost)} · 输出 ${formatUsd(item.outputCost)}`,
                     trailing: formatUsd(item.totalCost),
@@ -1865,6 +2485,122 @@ export default function SettingsSectionScreen() {
       }
 
       if (sectionKey === 'about') {
+        const client = createSettingsClient(gatewayUrl);
+        const [versionResult, consentResult] = await Promise.all([
+          client.getVersion(accessToken).then(
+            (value) => ({ ok: true as const, value }),
+            (cause: unknown) => ({ ok: false as const, cause }),
+          ),
+          client.getTelemetryConsent(accessToken).then(
+            (value) => ({ ok: true as const, value }),
+            (cause: unknown) => ({ ok: false as const, cause }),
+          ),
+        ]);
+        const versionInfo = versionResult.ok
+          ? extractGatewayVersionInfo(versionResult.value)
+          : null;
+        const consentInfo = consentResult.ok ? extractTelemetryConsent(consentResult.value) : null;
+
+        const versionRows: Row[] = versionInfo
+          ? [
+              {
+                title: '网关版本',
+                subtitle:
+                  [
+                    versionInfo.channel ? `检查通道 ${versionInfo.channel}` : '检查通道未知',
+                    versionInfo.checkedAt
+                      ? `检查于 ${formatVersionCheckedAt(versionInfo.checkedAt)}`
+                      : null,
+                    versionInfo.commit ? `提交 ${versionInfo.commit.slice(0, 12)}` : null,
+                    versionInfo.build ? `构建 ${versionInfo.build}` : null,
+                  ]
+                    .filter((part): part is string => part !== null)
+                    .join(' · ') || '网关版本信息',
+                trailing: versionInfo.currentVersion ? `v${versionInfo.currentVersion}` : '未知',
+                tone: versionInfo.checkError
+                  ? 'danger'
+                  : versionInfo.updateAvailable
+                    ? 'warning'
+                    : 'success',
+              },
+              {
+                title: '可用更新',
+                subtitle: versionInfo.checkError
+                  ? versionInfo.checkError
+                  : versionInfo.latestVersion
+                    ? `最新发布 v${versionInfo.latestVersion}`
+                    : '未能获取最新发布版本',
+                trailing: versionInfo.checkError
+                  ? '检查失败'
+                  : versionInfo.updateAvailable
+                    ? '可更新'
+                    : '已是最新',
+                tone: versionInfo.checkError
+                  ? 'danger'
+                  : versionInfo.updateAvailable
+                    ? 'warning'
+                    : 'success',
+              },
+            ]
+          : [
+              {
+                title: '网关版本读取失败',
+                subtitle: versionResult.ok
+                  ? '网关返回了无法识别的版本数据'
+                  : '暂时无法读取网关版本信息，稍后下拉刷新重试',
+                trailing: '错误',
+                tone: 'danger',
+              },
+            ];
+
+        const consentRow: Row = consentInfo
+          ? (() => {
+              const toggle = resolveTelemetryToggle(consentInfo.status);
+              return {
+                title: '遥测同意',
+                subtitle: `当前状态：${telemetryConsentLabel(consentInfo.status)}${
+                  consentInfo.updatedAt
+                    ? ` · 更新于 ${formatVersionCheckedAt(consentInfo.updatedAt)}`
+                    : ''
+                }。控制是否允许向网关上报匿名使用事件。`,
+                trailing: telemetryConsentLabel(consentInfo.status),
+                tone:
+                  consentInfo.status === 'accepted'
+                    ? 'success'
+                    : consentInfo.status === 'declined'
+                      ? 'default'
+                      : 'warning',
+                actions: [
+                  {
+                    label: toggle.label,
+                    onPress: () => {
+                      void runAction(async () => {
+                        await client.updateTelemetryConsent(accessToken, toggle.nextStatus);
+                        Alert.alert('遥测设置已更新', toggle.successMessage);
+                      });
+                    },
+                  },
+                ],
+              } satisfies Row;
+            })()
+          : {
+              title: '遥测状态读取失败',
+              subtitle: '暂时无法读取遥测同意状态，可稍后下拉刷新重试',
+              trailing: '错误',
+              tone: 'danger',
+              actions: [
+                {
+                  label: '同意遥测',
+                  onPress: () => {
+                    void runAction(async () => {
+                      await client.updateTelemetryConsent(accessToken, 'accepted');
+                      Alert.alert('遥测设置已更新', '已同意遥测上报。');
+                    });
+                  },
+                },
+              ],
+            };
+
         setGroups([
           {
             title: '应用',
@@ -1912,6 +2648,33 @@ export default function SettingsSectionScreen() {
                 trailing: accessToken ? '已登录' : '未登录',
                 tone: accessToken ? 'success' : 'warning',
               },
+              ...versionRows,
+              consentRow,
+            ],
+          },
+          {
+            title: '开源与反馈',
+            rows: [
+              ...ABOUT_LOCAL_LINKS.map((link): Row => ({
+                title: link.label,
+                subtitle: link.description,
+                actions: [
+                  {
+                    label: '查看',
+                    onPress: () => router.push(link.href),
+                  },
+                ],
+              })),
+              ...ABOUT_EXTERNAL_LINKS.map((link): Row => ({
+                title: link.label,
+                subtitle: link.description,
+                actions: [
+                  {
+                    label: '打开',
+                    onPress: () => openExternalUrl(link.url),
+                  },
+                ],
+              })),
             ],
           },
         ]);
@@ -1940,10 +2703,16 @@ export default function SettingsSectionScreen() {
     }
   }, [
     accessToken,
+    changeCompanionVoiceRate,
+    confirmRemoveCompanionBinding,
     gatewayUrl,
     meta,
     otaState.errorMessage,
     otaState.status,
+    openCompanionVoiceRateModal,
+    openCreateCompanionBindingModal,
+    openEditCompanionBindingModal,
+    persistCompanionPreferences,
     runAction,
     sectionKey,
   ]);
@@ -2025,6 +2794,13 @@ export default function SettingsSectionScreen() {
               <Text style={styles.secondaryBtnText}>重试</Text>
             </TouchableOpacity>
           </SurfaceCard>
+        ) : null}
+
+        {sectionKey === 'companion' && companionBusy ? (
+          <View style={styles.companionSavingBanner}>
+            <ActivityIndicator size="small" color={colors.accent} />
+            <Text style={styles.companionSavingText}>正在保存 Companion 配置…</Text>
+          </View>
         ) : null}
 
         {!loading
@@ -2341,6 +3117,208 @@ export default function SettingsSectionScreen() {
           </View>
         </KeyboardAvoidingView>
       </Modal>
+
+      <Modal
+        visible={companionVoiceRateModalVisible}
+        transparent
+        animationType="fade"
+        onRequestClose={() => {
+          if (!companionVoiceRateSaving) setCompanionVoiceRateModalVisible(false);
+        }}
+      >
+        <KeyboardAvoidingView
+          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+          style={styles.modalBackdrop}
+        >
+          <View style={styles.modalCard}>
+            <Text style={styles.modalTitle}>设置语音语速</Text>
+            <Text style={styles.modalHint}>
+              范围 {COMPANION_VOICE_RATE_MIN.toFixed(2)}–{COMPANION_VOICE_RATE_MAX.toFixed(2)}
+              x，默认 1.02x。
+            </Text>
+            <TextInput
+              style={styles.modalInput}
+              value={companionVoiceRateInput}
+              onChangeText={(value) => {
+                setCompanionVoiceRateInput(value);
+                if (companionVoiceRateError) setCompanionVoiceRateError(null);
+              }}
+              placeholder="0.50 - 2.00"
+              placeholderTextColor={colors.textSubtle}
+              editable={!companionVoiceRateSaving}
+              keyboardType="decimal-pad"
+              autoCapitalize="none"
+              autoCorrect={false}
+              autoFocus
+            />
+            {companionVoiceRateError ? (
+              <Text style={styles.modalError}>{companionVoiceRateError}</Text>
+            ) : null}
+            <View style={styles.modalActions}>
+              <TouchableOpacity
+                style={styles.modalCancelBtn}
+                disabled={companionVoiceRateSaving}
+                onPress={() => setCompanionVoiceRateModalVisible(false)}
+              >
+                <Text style={styles.modalCancelText}>取消</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[styles.modalPrimaryBtn, companionVoiceRateSaving && styles.btnDisabled]}
+                disabled={companionVoiceRateSaving}
+                onPress={() => void handleSaveCompanionVoiceRate()}
+              >
+                {companionVoiceRateSaving ? (
+                  <ActivityIndicator size="small" color={colors.white} />
+                ) : (
+                  <Text style={styles.modalPrimaryText}>保存</Text>
+                )}
+              </TouchableOpacity>
+            </View>
+          </View>
+        </KeyboardAvoidingView>
+      </Modal>
+
+      <Modal
+        visible={companionBindingModalVisible}
+        transparent
+        animationType="fade"
+        onRequestClose={() => {
+          if (!companionBindingSaving) setCompanionBindingModalVisible(false);
+        }}
+      >
+        <KeyboardAvoidingView
+          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+          style={styles.modalBackdrop}
+        >
+          <View style={[styles.modalCard, styles.companionModalCard]}>
+            <Text style={styles.modalTitle}>
+              {companionBindingEditingAgentId
+                ? `编辑绑定 · ${companionBindingEditingAgentId}`
+                : '新增 Agent 绑定'}
+            </Text>
+            <Text style={styles.modalHint}>
+              保存会整包写入当前完整绑定表并保留其它 Agent 绑定；留空的覆盖项继承全局偏好。
+            </Text>
+            <ScrollView
+              style={styles.companionModalScroll}
+              contentContainerStyle={styles.companionModalScrollContent}
+              keyboardShouldPersistTaps="handled"
+              showsVerticalScrollIndicator={false}
+            >
+              <Text style={styles.modalFieldLabel}>Agent ID（必填）</Text>
+              <TextInput
+                style={[
+                  styles.modalInput,
+                  companionBindingEditingAgentId ? styles.inputDisabled : null,
+                ]}
+                value={companionBindingForm.agentId}
+                onChangeText={(value) => updateCompanionBindingForm({ agentId: value })}
+                placeholder="如 default / agent-id"
+                placeholderTextColor={colors.textSubtle}
+                editable={!companionBindingSaving && !companionBindingEditingAgentId}
+                autoCapitalize="none"
+                autoCorrect={false}
+              />
+              <Text style={styles.modalFieldLabel}>物种（必填）</Text>
+              <SettingChips
+                options={COMPANION_SPECIES_CHIP_OPTIONS}
+                value={companionBindingForm.species}
+                onChange={(species) => updateCompanionBindingForm({ species })}
+                disabled={companionBindingSaving}
+              />
+              <Text style={styles.modalMeta}>
+                {`已选物种：${COMPANION_SPECIES_LABELS[companionBindingForm.species]}（${companionBindingForm.species}）`}
+              </Text>
+              <Text style={styles.modalFieldLabel}>显示名称（可选，1–40 字符）</Text>
+              <TextInput
+                style={styles.modalInput}
+                value={companionBindingForm.displayName}
+                onChangeText={(value) => updateCompanionBindingForm({ displayName: value })}
+                placeholder="留空继承默认名称"
+                placeholderTextColor={colors.textSubtle}
+                editable={!companionBindingSaving}
+              />
+              <Text style={styles.modalFieldLabel}>行为语气（可选）</Text>
+              <SettingChips
+                options={COMPANION_BEHAVIOR_TONE_CHIP_OPTIONS}
+                value={companionBindingForm.behaviorTone}
+                onChange={(behaviorTone) => updateCompanionBindingForm({ behaviorTone })}
+                disabled={companionBindingSaving}
+              />
+              <Text style={styles.modalFieldLabel}>注入策略（可选）</Text>
+              <SettingChips
+                options={COMPANION_INJECTION_MODE_CHIP_OPTIONS}
+                value={companionBindingForm.injectionMode}
+                onChange={(injectionMode) => updateCompanionBindingForm({ injectionMode })}
+                disabled={companionBindingSaving}
+              />
+              <Text style={styles.modalFieldLabel}>回复详细度（可选）</Text>
+              <SettingChips
+                options={COMPANION_VERBOSITY_CHIP_OPTIONS}
+                value={companionBindingForm.verbosity}
+                onChange={(verbosity) => updateCompanionBindingForm({ verbosity })}
+                disabled={companionBindingSaving}
+              />
+              <Text style={styles.modalFieldLabel}>主题变体（可选）</Text>
+              <SettingChips
+                options={COMPANION_THEME_VARIANT_CHIP_OPTIONS}
+                value={companionBindingForm.themeVariant}
+                onChange={(themeVariant) => updateCompanionBindingForm({ themeVariant })}
+                disabled={companionBindingSaving}
+              />
+              <Text style={styles.modalFieldLabel}>播报模式（可选）</Text>
+              <SettingChips
+                options={COMPANION_VOICE_OUTPUT_MODE_CHIP_OPTIONS}
+                value={companionBindingForm.voiceOutputMode}
+                onChange={(voiceOutputMode) => updateCompanionBindingForm({ voiceOutputMode })}
+                disabled={companionBindingSaving}
+              />
+              <Text style={styles.modalFieldLabel}>语音变体（可选）</Text>
+              <SettingChips
+                options={COMPANION_VOICE_VARIANT_CHIP_OPTIONS}
+                value={companionBindingForm.voiceVariant}
+                onChange={(voiceVariant) => updateCompanionBindingForm({ voiceVariant })}
+                disabled={companionBindingSaving}
+              />
+              <Text style={styles.modalFieldLabel}>语速覆盖（可选，0.50–2.00）</Text>
+              <TextInput
+                style={styles.modalInput}
+                value={companionBindingForm.voiceRateInput}
+                onChangeText={(voiceRateInput) => updateCompanionBindingForm({ voiceRateInput })}
+                placeholder="留空继承全局"
+                placeholderTextColor={colors.textSubtle}
+                editable={!companionBindingSaving}
+                keyboardType="decimal-pad"
+                autoCapitalize="none"
+                autoCorrect={false}
+              />
+            </ScrollView>
+            {companionBindingError ? (
+              <Text style={styles.modalError}>{companionBindingError}</Text>
+            ) : null}
+            <View style={styles.modalActions}>
+              <TouchableOpacity
+                style={styles.modalCancelBtn}
+                disabled={companionBindingSaving}
+                onPress={() => setCompanionBindingModalVisible(false)}
+              >
+                <Text style={styles.modalCancelText}>取消</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[styles.modalPrimaryBtn, companionBindingSaving && styles.btnDisabled]}
+                disabled={companionBindingSaving}
+                onPress={() => void handleSaveCompanionBinding()}
+              >
+                {companionBindingSaving ? (
+                  <ActivityIndicator size="small" color={colors.white} />
+                ) : (
+                  <Text style={styles.modalPrimaryText}>保存绑定</Text>
+                )}
+              </TouchableOpacity>
+            </View>
+          </View>
+        </KeyboardAvoidingView>
+      </Modal>
     </Screen>
   );
 }
@@ -2516,4 +3494,32 @@ const styles = StyleSheet.create({
   actionChipActive: { borderColor: colors.accentBorder, backgroundColor: colors.accentMuted },
   actionChipText: { ...textPresets.label, color: colors.textDefault, fontWeight: '700' },
   actionChipTextActive: { color: colors.accent },
+  chipWrap: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
+  fieldChip: {
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: radii.pill,
+    borderWidth: 1,
+    borderColor: colors.lineDefault,
+    backgroundColor: colors.surface2,
+  },
+  fieldChipText: { ...textPresets.caption, color: colors.textDefault, fontWeight: '700' },
+  inputDisabled: { opacity: 0.6 },
+  companionModalCard: { maxHeight: '88%' },
+  companionModalScroll: { flexGrow: 0, flexShrink: 1 },
+  companionModalScrollContent: { gap: 8, paddingBottom: 4 },
+  companionSavingBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginHorizontal: 16,
+    marginBottom: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: radii.md,
+    backgroundColor: colors.accentMuted,
+    borderWidth: 1,
+    borderColor: colors.accentBorder,
+  },
+  companionSavingText: { ...textPresets.caption, color: colors.accent, fontWeight: '700' },
 });

@@ -11,7 +11,7 @@ import {
 import { router } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { useAuthStore } from '../../src/store/auth';
-import { createSessionsClient } from '@openAwork/web-client';
+import { createSessionWithDefaultWorkspace } from '../../src/onboarding/session-workspace';
 import { upsertSession } from '../../src/db/session-store';
 import { setPendingInputInsert } from '../../src/chat/pending-input-insert';
 import { colors } from '../../src/theme/colors';
@@ -69,7 +69,7 @@ export default function NewSessionScreen() {
     }
     setCreating(true);
     try {
-      const session = await createSessionsClient(gatewayUrl).create(accessToken, {
+      const session = await createSessionWithDefaultWorkspace(gatewayUrl, accessToken, {
         title: title.trim() || '新对话',
       });
       if (session.id) {

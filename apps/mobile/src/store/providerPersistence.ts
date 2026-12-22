@@ -11,58 +11,24 @@ import {
   type ImageGenerationOutputFormat,
   type ImageGenerationQuality,
 } from '@openAwork/shared';
+import {
+  MOBILE_DEFAULT_IMAGE_PROVIDER_ID,
+  MOBILE_DEFAULT_MODEL_ID_BY_PROVIDER,
+  MOBILE_IMAGE_MODEL_ID_BY_PROVIDER,
+  MOBILE_PROVIDER_PRESETS,
+} from '../providers/providerPresets';
+
+export { MOBILE_PROVIDER_PRESETS } from '../providers/providerPresets';
 
 const API_KEY_PREFIX = 'apikey_';
 const PROVIDER_CONFIG_KEY = 'provider-config';
 const IMAGE_GENERATION_DEFAULTS_KEY = 'image-generation-defaults';
 const DB_NAME = 'openAwork.db';
-const DEFAULT_IMAGE_PROVIDER_ID = 'openai';
-
-const DEFAULT_MODEL_ID_BY_PROVIDER: Record<string, string> = {
-  openai: 'gpt-4o',
-  anthropic: 'claude-3-5-sonnet-20241022',
-  deepseek: 'deepseek-chat',
-  qwen: 'qwen-max',
-  zhipu: 'glm-4',
-  custom: 'custom-model',
-};
+const DEFAULT_IMAGE_PROVIDER_ID = MOBILE_DEFAULT_IMAGE_PROVIDER_ID;
 
 export function getDefaultMobileModelId(providerId: string): string {
-  return DEFAULT_MODEL_ID_BY_PROVIDER[providerId] ?? 'default-model';
+  return MOBILE_DEFAULT_MODEL_ID_BY_PROVIDER[providerId] ?? 'default-model';
 }
-
-const IMAGE_MODEL_ID_BY_PROVIDER: Record<string, string> = {
-  openai: 'gpt-image-2',
-};
-
-const MOBILE_PROVIDER_PRESETS = [
-  { id: 'openai', type: 'openai', name: 'OpenAI', baseUrl: 'https://api.openai.com/v1' },
-  {
-    id: 'anthropic',
-    type: 'anthropic',
-    name: 'Anthropic',
-    baseUrl: 'https://api.anthropic.com',
-  },
-  {
-    id: 'deepseek',
-    type: 'deepseek',
-    name: 'DeepSeek',
-    baseUrl: 'https://api.deepseek.com/v1',
-  },
-  {
-    id: 'qwen',
-    type: 'qwen',
-    name: 'Qwen (阿里云)',
-    baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
-  },
-  {
-    id: 'zhipu',
-    type: 'custom',
-    name: '智谱 AI',
-    baseUrl: 'https://open.bigmodel.cn/api/paas/v4',
-  },
-  { id: 'custom', type: 'custom', name: '自定义渠道', baseUrl: '' },
-] as const;
 
 export interface MobileImageGenerationDefaults {
   background: ImageGenerationBackground;
@@ -109,8 +75,12 @@ async function getSettingsDb(): Promise<SQLiteDatabase> {
 export function buildMobileProviderConfig(input: {
   apiKeysByProvider: Record<string, string>;
   imageProviderId?: string;
+  /** 所选图片 Provider 的可用生图模型 ID（动态 Provider 无静态映射时使用）。 */
+  imageModelId?: string;
+  imageModelIdByProvider?: Readonly<Record<string, string | undefined>>;
   openaiFastMode?: boolean;
   selectedProviderId: string;
+  selectedModelId?: string;
 }): {
   providers: AIProvider[];
   active: ActiveSelection;
@@ -118,8 +88,11 @@ export function buildMobileProviderConfig(input: {
   const {
     apiKeysByProvider,
     imageProviderId = DEFAULT_IMAGE_PROVIDER_ID,
+    imageModelId,
+    imageModelIdByProvider,
     openaiFastMode = false,
     selectedProviderId,
+    selectedModelId: selectedModelIdInput,
   } = input;
   const now = new Date().toISOString();
   const providers: AIProvider[] = MOBILE_PROVIDER_PRESETS.map((preset) => {
@@ -129,10 +102,10 @@ export function buildMobileProviderConfig(input: {
         label: getDefaultMobileModelId(preset.id),
         enabled: true,
       },
-      ...(IMAGE_MODEL_ID_BY_PROVIDER[preset.id]
+      ...(MOBILE_IMAGE_MODEL_ID_BY_PROVIDER[preset.id]
         ? [
             {
-              id: IMAGE_MODEL_ID_BY_PROVIDER[preset.id]!,
+              id: MOBILE_IMAGE_MODEL_ID_BY_PROVIDER[preset.id]!,
               label: 'GPT Image 2',
               enabled: true,
               supportsImageGeneration: true,
@@ -155,8 +128,12 @@ export function buildMobileProviderConfig(input: {
     };
   });
 
-  const selectedModelId = getDefaultMobileModelId(selectedProviderId);
-  const selectedImageModelId = IMAGE_MODEL_ID_BY_PROVIDER[imageProviderId];
+  const selectedModelId =
+    selectedModelIdInput?.trim() || getDefaultMobileModelId(selectedProviderId);
+  const selectedImageModelId =
+    imageModelId?.trim() ||
+    imageModelIdByProvider?.[imageProviderId]?.trim() ||
+    MOBILE_IMAGE_MODEL_ID_BY_PROVIDER[imageProviderId];
   return {
     providers,
     active: {

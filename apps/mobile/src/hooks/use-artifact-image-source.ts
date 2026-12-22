@@ -23,9 +23,7 @@ import { useAuthStore } from '../store/auth';
 import {
   ARTIFACT_IMAGE_CACHE_CAPACITY,
   ARTIFACT_IMAGE_CACHE_DIRECTORY_NAME,
-  ArtifactImageFailureTracker,
-  ArtifactImageInFlight,
-  ArtifactImageLruCache,
+  ArtifactImageCacheController,
   buildArtifactImageFileName,
   decideArtifactImagePayload,
   deriveArtifactImageCacheKey,
@@ -34,6 +32,8 @@ import {
   describeArtifactImageRejectReason,
   resolveArtifactImageDimensions,
   type ArtifactImageDimensions,
+  type ArtifactImageGatewayInvalidationResult,
+  type ArtifactImageInvalidationResult,
   type ArtifactImageSourceRecord,
 } from './artifact-image-cache';
 
@@ -41,12 +41,34 @@ import {
 const ARTIFACT_IMAGE_SIZE_PROBE_TIMEOUT_MS = 5000;
 
 /**
- * 模块级共享状态：同一 `artifactId` 在多个气泡 / 页面之间只取一次、只写一次盘。
- * 均为普通 JS 对象，无 RN 依赖，可在 module 加载时安全创建。
+ * 模块级共享缓存控制器：同一 `artifactId` 在多个气泡 / 页面之间只取一次、
+ * 只写一次盘，并统一承载缓存失效与订阅通知。
  */
-const sourceCache = new ArtifactImageLruCache<ArtifactImageSourceRecord>(
-  ARTIFACT_IMAGE_CACHE_CAPACITY,
-);
+const artifactImageCache = new ArtifactImageCacheController<
+  ArtifactImageSourceRecord,
+  ArtifactImageLoadOutcome
+>({
+  capacity: ARTIFACT_IMAGE_CACHE_CAPACITY,
+});
+
+/**
+ * 定向失效某产物的图片缓存（网关 + artifactId）。
+ * 供产物更新 / 恢复版本 / 删除后调用：清除 ready / error / in-flight，
+ * 并通知仍挂载的订阅者重新取数。
+ */
+export function invalidateArtifactImageCache(
+  gatewayUrl: string,
+  artifactId: string,
+): ArtifactImageInvalidationResult {
+  return artifactImageCache.invalidateArtifact(gatewayUrl, artifactId);
+}
+
+/** 失效某个网关下的全部产物图片缓存（切换网关或批量清理时使用）。 */
+export function invalidateArtifactImageCacheForGateway(
+  gatewayUrl: string,
+): ArtifactImageGatewayInvalidationResult {
+  return artifactImageCache.invalidateGateway(gatewayUrl);
+}
 
 export type ArtifactImageSourceState =
   | { status: 'idle' }
@@ -68,9 +90,6 @@ export type ArtifactImageSourceResult = ArtifactImageSourceState & { retry: () =
 
 type ArtifactImageLoadOutcome =
   { kind: 'ready'; record: ArtifactImageSourceRecord } | { kind: 'failed'; message: string };
-
-const inFlightRequests = new ArtifactImageInFlight<ArtifactImageLoadOutcome>();
-const failureTracker = new ArtifactImageFailureTracker();
 
 interface LoadArtifactImageInput {
   artifactId: string;
@@ -221,7 +240,7 @@ export function useArtifactImageSource(artifactId?: string | null): ArtifactImag
     const cacheKey = deriveArtifactImageCacheKey(gatewayUrl, artifactId);
     if (cacheKey !== null) {
       // 用户主动重试：清空失败登记，重新获得完整重试预算。
-      failureTracker.clear(cacheKey);
+      artifactImageCache.clearFailure(cacheKey);
     }
     setRetryNonce((current) => current + 1);
   }, [artifactId, gatewayUrl]);
@@ -237,38 +256,51 @@ export function useArtifactImageSource(artifactId?: string | null): ArtifactImag
       return;
     }
 
-    const cached = sourceCache.get(cacheKey);
+    // 订阅失效通知：缓存被定向失效后触发重新取数；卸载时退订避免泄漏。
+    const unsubscribe = artifactImageCache.subscribe(cacheKey, () => {
+      setRetryNonce((current) => current + 1);
+    });
+
+    const cached = artifactImageCache.getCached(cacheKey);
     if (cached) {
       setState(toReadyState(cached));
-      return;
+      return unsubscribe;
     }
 
-    if (!failureTracker.canAttempt(cacheKey, Date.now())) {
+    if (!artifactImageCache.canAttempt(cacheKey, Date.now())) {
       setState({
         status: 'error',
-        error: failureTracker.get(cacheKey)?.message ?? '图片加载失败。',
+        error: artifactImageCache.getFailure(cacheKey)?.message ?? '图片加载失败。',
       });
-      return;
+      return unsubscribe;
     }
 
     let disposed = false;
     setState({ status: 'loading' });
-    const pending = inFlightRequests.run(cacheKey, (signal) =>
+    const generation = artifactImageCache.getGeneration(cacheKey);
+    const handle = artifactImageCache.runWithHandle(cacheKey, (signal) =>
       loadArtifactImageRecord({ artifactId, cacheKey, gatewayUrl, signal, token }),
     );
 
-    void pending
+    void handle.promise
       .then((outcome) => {
         if (disposed) {
           return;
         }
         if (outcome.kind === 'failed') {
-          failureTracker.recordFailure(cacheKey, outcome.message, Date.now());
+          // 代际已过期（请求期间发生失效）时丢弃迟到失败，不覆盖新状态。
+          if (
+            !artifactImageCache.recordFailure(cacheKey, outcome.message, Date.now(), generation)
+          ) {
+            return;
+          }
           setState({ status: 'error', error: outcome.message });
           return;
         }
-        sourceCache.set(cacheKey, outcome.record);
-        failureTracker.clear(cacheKey);
+        // 代际已过期时拒绝写入缓存，避免旧内容重新污染缓存。
+        if (!artifactImageCache.commitSuccess(cacheKey, outcome.record, generation)) {
+          return;
+        }
         setState(toReadyState(outcome.record));
       })
       .catch((error: unknown) => {
@@ -276,14 +308,17 @@ export function useArtifactImageSource(artifactId?: string | null): ArtifactImag
           return;
         }
         const message = describeArtifactImageError(error);
-        failureTracker.recordFailure(cacheKey, message, Date.now());
+        if (!artifactImageCache.recordFailure(cacheKey, message, Date.now(), generation)) {
+          return;
+        }
         setState({ status: 'error', error: message });
       });
 
     return () => {
       disposed = true;
-      // 最后一个消费者离开时才中断共享请求。
-      inFlightRequests.release(cacheKey);
+      unsubscribe();
+      // 句柄级 release：失效后旧消费者卸载不会误释新请求。
+      handle.release();
     };
   }, [artifactId, gatewayUrl, retryNonce, token]);
 
@@ -337,41 +372,49 @@ export async function resolveArtifactImageSource(
     return { status: 'error', error: '图片产物缺少有效标识。' };
   }
 
-  const cached = sourceCache.get(cacheKey);
+  const cached = artifactImageCache.getCached(cacheKey);
   if (cached) {
     return toResolvedReadyState(cached);
   }
 
-  if (!failureTracker.canAttempt(cacheKey, Date.now())) {
+  if (!artifactImageCache.canAttempt(cacheKey, Date.now())) {
     return {
       status: 'error',
-      error: failureTracker.get(cacheKey)?.message ?? '图片加载失败。',
+      error: artifactImageCache.getFailure(cacheKey)?.message ?? '图片加载失败。',
     };
   }
 
+  const generation = artifactImageCache.getGeneration(cacheKey);
+  const handle = artifactImageCache.runWithHandle(cacheKey, (signal) =>
+    loadArtifactImageRecord({
+      artifactId: input.artifactId,
+      cacheKey,
+      gatewayUrl: input.gatewayUrl,
+      signal,
+      token: input.token,
+    }),
+  );
+  const staleError = '图片产物已更新，请重试。';
+
   try {
-    const outcome = await inFlightRequests.run(cacheKey, (signal) =>
-      loadArtifactImageRecord({
-        artifactId: input.artifactId,
-        cacheKey,
-        gatewayUrl: input.gatewayUrl,
-        signal,
-        token: input.token,
-      }),
-    );
+    const outcome = await handle.promise;
     if (outcome.kind === 'failed') {
-      failureTracker.recordFailure(cacheKey, outcome.message, Date.now());
+      if (!artifactImageCache.recordFailure(cacheKey, outcome.message, Date.now(), generation)) {
+        return { status: 'error', error: staleError };
+      }
       return { status: 'error', error: outcome.message };
     }
-    sourceCache.set(cacheKey, outcome.record);
-    failureTracker.clear(cacheKey);
+    if (!artifactImageCache.commitSuccess(cacheKey, outcome.record, generation)) {
+      return { status: 'error', error: staleError };
+    }
     return toResolvedReadyState(outcome.record);
   } catch (error) {
     const message = describeArtifactImageError(error);
-    failureTracker.recordFailure(cacheKey, message, Date.now());
+    if (!artifactImageCache.recordFailure(cacheKey, message, Date.now(), generation)) {
+      return { status: 'error', error: staleError };
+    }
     return { status: 'error', error: message };
   } finally {
-    // 与 hook 的消费者计数对称：共享请求在最后一个消费者离开时才中断。
-    inFlightRequests.release(cacheKey);
+    handle.release();
   }
 }

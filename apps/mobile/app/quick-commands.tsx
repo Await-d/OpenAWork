@@ -11,6 +11,7 @@ import {
 import { router, useLocalSearchParams } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { createCommandsClient, createSessionsClient } from '@openAwork/web-client';
+import { createSessionWithDefaultWorkspace } from '../src/onboarding/session-workspace';
 import type { CommandDescriptor } from '@openAwork/shared';
 import { listSessions } from '../src/db/session-store';
 import { ActionSheet } from '../src/components/ActionSheet';
@@ -188,7 +189,7 @@ export default function QuickCommandsScreen() {
       }
       setExecuting(item.id);
       try {
-        const session = await createSessionsClient(gatewayUrl).create(accessToken);
+        const session = await createSessionWithDefaultWorkspace(gatewayUrl, accessToken);
         setExecuting(null);
         await runServerCommandOnSession(item, session.id);
       } catch (e) {

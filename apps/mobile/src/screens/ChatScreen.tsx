@@ -18,8 +18,10 @@ import { useGatewayClient } from '../hooks/useGatewayClient';
 import { useAuthErrorHandler } from '../hooks/use-auth-error-handler';
 import { useKeyboardHeight } from '../hooks/useKeyboardHeight';
 import {
+  createComposerQueueClient,
   createPermissionsClient,
   createQuestionsClient,
+  createRandomUuid,
   createSessionsClient,
   isNoopRollbackReceipt,
 } from '@openAwork/web-client';
@@ -45,6 +47,7 @@ import {
 } from '../hooks/chat-stream-guard';
 import type { AgentActivity } from '../components/AgentActivityPanel';
 import { AgentActivityPanel } from '../components/AgentActivityPanel';
+import type { SubagentIntervention } from '../components/SubagentDetailModal';
 import { SubagentNoticeList } from '../components/SubagentNoticeRow';
 import { MobileVoiceRecorder } from '../components/MobileVoiceRecorder';
 import { MobilePendingInteractions } from '../components/MobilePendingInteractions';
@@ -58,6 +61,7 @@ import { ActionSheet } from '../components/ActionSheet';
 import type { ActionSheetButton } from '../components/ActionSheet';
 import * as DocumentPicker from 'expo-document-picker';
 import { reconcileTaskActivities } from './chat-task-activities';
+import { runSubagentIntervention } from '../chat/subagent-intervention';
 import {
   buildChatScreenSessionResetState,
   buildChatScreenStaleSendAbortState,
@@ -411,6 +415,39 @@ export function ChatScreen({ sessionId }: ChatScreenProps) {
   useEffect(() => {
     void syncTaskActivities();
   }, [syncTaskActivities]);
+
+  const handleSubagentIntervention = useCallback(
+    async (intervention: SubagentIntervention): Promise<void> => {
+      if (!accessToken || !gatewayUrl) {
+        throw new Error('缺少登录凭据，无法干预子代理。');
+      }
+      const result = await runSubagentIntervention(
+        {
+          token: accessToken,
+          composerQueueClient: createComposerQueueClient(gatewayUrl),
+          sessionsClient,
+          itemIdFactory: createRandomUuid,
+        },
+        {
+          ...intervention,
+          parentSessionId: sessionId,
+          taskId: intervention.subagentId,
+        },
+      );
+      if (result.mode === 'cancelled') {
+        Alert.alert('已中断', '子代理执行已停止。');
+      } else {
+        Alert.alert(
+          '已发送',
+          result.action === 'redirect'
+            ? '执行目标调整已发送，子代理将在下一个工具调用边界收到。'
+            : '干预消息已发送，子代理将在下一个工具调用边界收到。',
+        );
+      }
+      void syncTaskActivities();
+    },
+    [accessToken, gatewayUrl, sessionId, sessionsClient, syncTaskActivities],
+  );
 
   /**
    * 子代理完成通知的增量刷新通道。
@@ -1600,6 +1637,9 @@ export function ChatScreen({ sessionId }: ChatScreenProps) {
           onOpenInputContext={() =>
             router.push({ pathname: '/input-context', params: { sessionId, from: 'chat' } })
           }
+          onOpenSessionReview={() =>
+            router.push({ pathname: '/session-review', params: { sessionId } })
+          }
           onToggleSearch={() => setSearchOpen((prev) => !prev)}
           searchOpen={searchOpen}
         />
@@ -1693,7 +1733,9 @@ export function ChatScreen({ sessionId }: ChatScreenProps) {
           </TouchableOpacity>
         ) : null}
 
-        {activities.length > 0 ? <AgentActivityPanel activities={activities} /> : null}
+        {activities.length > 0 ? (
+          <AgentActivityPanel activities={activities} onIntervene={handleSubagentIntervention} />
+        ) : null}
 
         {streamError ? (
           <ChatStreamErrorBar

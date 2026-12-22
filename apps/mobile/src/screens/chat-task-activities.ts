@@ -38,6 +38,7 @@ function createTaskActivity(update: TaskActivityUpdate): AgentActivity {
     name: update.name,
     status: update.status,
     output: update.output,
+    ...(update.sessionId ? { sessionId: update.sessionId } : {}),
     subagentDetail: {
       prompt: update.name,
       messages: buildTaskSummaryMessages(update),
@@ -70,6 +71,7 @@ export function upsertTaskActivity(
     const nextOutput = update.output ?? activity.output;
     return {
       ...activity,
+      ...(update.sessionId ? { sessionId: update.sessionId } : {}),
       kind: 'subagent',
       name: update.name,
       status: update.status,

@@ -1,5 +1,4 @@
 import { useState } from 'react';
-import AsyncStorage from '@react-native-async-storage/async-storage';
 import { login as apiLogin } from '@openAwork/web-client';
 import {
   View,
@@ -18,6 +17,8 @@ import {
   normalizeMobileGatewayUrl,
   useAuthStore,
 } from '../src/store/auth';
+import { resolveLoginGatewayUrl } from '../src/onboarding/first-run';
+import { completeLoginOnboarding } from '../src/onboarding/onboarding-storage';
 import { Screen } from '../src/components/Screen';
 import { PrimaryButton } from '../src/components/ui';
 import { useKeyboardHeight } from '../src/hooks/useKeyboardHeight';
@@ -28,11 +29,16 @@ import { textPresets } from '../src/theme/typography';
 
 /** S11: 账号登录 — 极简风格 */
 export default function LoginScreen() {
-  const [gatewayUrl] = useState(DEFAULT_MOBILE_GATEWAY_URL);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
-  const { setTokens, setGatewayUrl: saveGatewayUrl, setUserEmail } = useAuthStore();
+  const {
+    gatewayUrl: storedGatewayUrl,
+    setTokens,
+    setGatewayUrl: saveGatewayUrl,
+    setUserEmail,
+  } = useAuthStore();
+  const gatewayUrl = resolveLoginGatewayUrl(storedGatewayUrl, DEFAULT_MOBILE_GATEWAY_URL);
   const keyboardHeight = useKeyboardHeight();
   const formBottomInset = resolveComposerBottomInset({
     keyboardHeight,
@@ -49,12 +55,13 @@ export default function LoginScreen() {
     setLoading(true);
     try {
       const url = normalizeMobileGatewayUrl(gatewayUrl);
-      const data = await apiLogin(url, email, password);
+      const normalizedEmail = email.trim();
+      const data = await apiLogin(url, normalizedEmail, password);
       await saveGatewayUrl(url);
       await setTokens(data.accessToken, data.refreshToken);
-      await setUserEmail(email.trim());
-      await AsyncStorage.setItem('onboarded', 'true');
-      router.replace('/home');
+      await setUserEmail(normalizedEmail);
+      const destination = await completeLoginOnboarding();
+      router.replace(destination);
     } catch (e) {
       const isTimeout = e instanceof DOMException && e.name === 'TimeoutError';
       Alert.alert(
@@ -164,7 +171,7 @@ export default function LoginScreen() {
         {/* 配对入口 */}
         <View style={styles.pairRow}>
           <Text style={styles.pairHint}>需要配对？</Text>
-          <TouchableOpacity onPress={() => router.push('/onboarding')}>
+          <TouchableOpacity onPress={() => router.push('/connection')}>
             <Text style={styles.pairLink}>返回连接页扫码</Text>
           </TouchableOpacity>
         </View>

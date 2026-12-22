@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef } from 'react';
 import { View, Text, TouchableOpacity, ScrollView, StyleSheet, Animated } from 'react-native';
 import { SubagentDetailModal } from './SubagentDetailModal';
-import type { SubagentDetail } from './SubagentDetailModal';
+import type { SubagentDetail, SubagentIntervention } from './SubagentDetailModal';
 import { colors } from '../theme/colors';
 import { radii } from '../theme/radii';
 import { textPresets } from '../theme/typography';
@@ -12,6 +12,8 @@ export type ActivityStatus = 'running' | 'done' | 'error';
 
 export interface AgentActivity {
   id: string;
+  /** 子代理活动对应的子会话 id；用于详情页干预消息投递。 */
+  sessionId?: string;
   kind: ActivityKind;
   name: string;
   status: ActivityStatus;
@@ -22,6 +24,7 @@ export interface AgentActivity {
 
 interface AgentActivityPanelProps {
   activities: AgentActivity[];
+  onIntervene?: (intervention: SubagentIntervention) => Promise<void>;
 }
 
 const KIND_ICON: Record<ActivityKind, string> = {
@@ -215,7 +218,7 @@ function ActivityRow({
   );
 }
 
-export function AgentActivityPanel({ activities }: AgentActivityPanelProps) {
+export function AgentActivityPanel({ activities, onIntervene }: AgentActivityPanelProps) {
   const [activeSubagent, setActiveSubagent] = useState<AgentActivity | null>(null);
 
   if (activities.length === 0) return null;
@@ -253,7 +256,11 @@ export function AgentActivityPanel({ activities }: AgentActivityPanelProps) {
         </ScrollView>
       </View>
 
-      <SubagentDetailModal detail={detailForModal} onClose={() => setActiveSubagent(null)} />
+      <SubagentDetailModal
+        detail={detailForModal}
+        onClose={() => setActiveSubagent(null)}
+        onIntervene={onIntervene}
+      />
     </>
   );
 }

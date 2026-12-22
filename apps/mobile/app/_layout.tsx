@@ -14,6 +14,7 @@ import { initSentry } from '../src/monitoring/sentry';
 import { AppErrorBoundary } from '../src/components/AppErrorBoundary';
 import { BottomNav, type BottomNavTab } from '../src/components/BottomNav';
 import { shouldShowBottomNav } from '../src/layout/metrics';
+import { isPublicAuthRoute, shouldRedirectToLogin } from '../src/onboarding/first-run';
 import { colors } from '../src/theme/colors';
 
 const SENTRY_DSN = process.env['EXPO_PUBLIC_SENTRY_DSN'] ?? '';
@@ -30,6 +31,7 @@ function resolveActiveTab(pathname: string): BottomNavTab {
 export default function RootLayout() {
   const loadFromStorage = useAuthStore((s) => s.loadFromStorage);
   const accessToken = useAuthStore((s) => s.accessToken);
+  const authLoading = useAuthStore((s) => s.isLoading);
   const router = useRouter();
   const pathname = usePathname();
   const [hasCheckedOnboarding, setHasCheckedOnboarding] = useState(false);
@@ -39,6 +41,7 @@ export default function RootLayout() {
   }, [loadFromStorage]);
 
   useEffect(() => {
+    if (authLoading) return;
     let isMounted = true;
 
     async function checkOnboarding() {
@@ -49,7 +52,7 @@ export default function RootLayout() {
       }
 
       setHasCheckedOnboarding(true);
-      if (!onboarded) {
+      if (!onboarded && !accessToken) {
         router.replace('/connection');
       }
     }
@@ -59,22 +62,24 @@ export default function RootLayout() {
     return () => {
       isMounted = false;
     };
-  }, [router]);
+  }, [accessToken, authLoading, router]);
 
   // 全局认证守卫：当 accessToken 被清除（如 API 返回 401 后 logout）时，
   // 自动重定向到登录页。排除已在公共路由（登录/连接/onboarding）上的情况。
   useEffect(() => {
-    if (!hasCheckedOnboarding) return;
-    if (accessToken) return;
-
-    const publicRoutes = ['/login', '/connection', '/onboarding'];
-    const isOnPublicRoute = publicRoutes.some(
-      (route) => pathname === route || pathname.startsWith(route + '/'),
-    );
-    if (isOnPublicRoute) return;
+    if (
+      !shouldRedirectToLogin({
+        accessToken,
+        authLoading,
+        hasCheckedOnboarding,
+        pathname,
+      })
+    ) {
+      return;
+    }
 
     router.replace('/login');
-  }, [accessToken, hasCheckedOnboarding, pathname, router]);
+  }, [accessToken, authLoading, hasCheckedOnboarding, pathname, router]);
 
   // 全局 401 事件监听：当任意 API 调用返回 401 时（即使 catch 块没有
   // 显式调用 handleAuthError，只要 emitAuthError 被触发），
@@ -84,11 +89,7 @@ export default function RootLayout() {
   useEffect(() => {
     if (!hasCheckedOnboarding) return;
     return subscribeAuthError(() => {
-      const publicRoutes = ['/login', '/connection', '/onboarding'];
-      const isOnPublicRoute = publicRoutes.some(
-        (route) => pathname === route || pathname.startsWith(route + '/'),
-      );
-      if (!isOnPublicRoute) {
+      if (!isPublicAuthRoute(pathname)) {
         router.replace('/login');
       }
     });
@@ -102,7 +103,7 @@ export default function RootLayout() {
     else if (tab === 'settings') router.replace('/settings');
   };
 
-  if (!hasCheckedOnboarding) {
+  if (!hasCheckedOnboarding || authLoading) {
     return (
       <SafeAreaProvider>
         <StatusBar style="dark" />
@@ -139,6 +140,7 @@ export default function RootLayout() {
           <Stack.Screen name="onboarding" />
           <Stack.Screen name="onboarding/gateway" />
           <Stack.Screen name="onboarding/client" />
+          <Stack.Screen name="onboarding/host" />
           <Stack.Screen name="sessions" />
           <Stack.Screen name="sessions/new" />
           <Stack.Screen name="home" />
@@ -146,6 +148,8 @@ export default function RootLayout() {
           <Stack.Screen name="settings" />
           <Stack.Screen name="settings/mcp" />
           <Stack.Screen name="settings/[section]" />
+          <Stack.Screen name="storage-maintenance" />
+          <Stack.Screen name="licenses" />
           <Stack.Screen name="agent-new" />
           <Stack.Screen name="agent-edit" />
           <Stack.Screen name="agents" />
@@ -161,6 +165,7 @@ export default function RootLayout() {
           <Stack.Screen name="quick-commands" />
           <Stack.Screen name="artifacts" />
           <Stack.Screen name="change-review" />
+          <Stack.Screen name="session-review" />
           <Stack.Screen name="answer-retry" />
           <Stack.Screen name="panel-center" />
           <Stack.Screen name="snapshot-recovery" />

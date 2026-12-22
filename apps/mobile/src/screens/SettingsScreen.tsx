@@ -1,4 +1,4 @@
-import { useCallback, useState, useEffect } from 'react';
+import { useCallback, useMemo, useState, useEffect } from 'react';
 import {
   View,
   Text,
@@ -7,11 +7,12 @@ import {
   StyleSheet,
   ScrollView,
   Alert,
+  Switch,
 } from 'react-native';
 import { useFocusEffect, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { useAuthStore } from '../store/auth';
-import { createSettingsClient } from '@openAwork/web-client';
+import type { ActiveSelection, AIProvider } from '@openAwork/agent-core';
 import {
   IMAGE_GENERATION_SIZE_PRESET_GROUPS,
   resolveImageGenerationSizePresetId,
@@ -29,18 +30,44 @@ import ExpoPersistenceAdapter, {
   type MobileImageGenerationDefaults,
 } from '../store/providerPersistence';
 import {
-  extractOpenAiFastMode,
+  DEFAULT_COMPACTION_POLICY,
+  deriveImageProviderOptions,
+  discoverProvidersOnGateway,
   fetchUpstreamModelsOnGateway,
+  getCompactionSettingsOnGateway,
+  importProviderFromModelsDevOnGateway,
+  isProviderBaseUrlRequired,
+  loadGatewayProvidersOnGateway,
+  mergeGatewayProvidersForSave,
+  mergeProviderOptions,
+  parseGatewayProvidersResponse,
+  putCompactionSettingsOnGateway,
   putModelContextOnGateway,
   putProviderFastModeOnGateway,
+  resolveMobileProviderDefaultModelId,
+  resolveMobileProviderOption,
+  saveProviderConfigOnGateway,
   syncModelsCatalogOnGateway,
   testProviderOnGateway,
+  validateCompactionBufferInput,
+  validateProviderBaseUrlInput,
   validateContextWindowInput,
+  validateRecentMessagesKeptInput,
+  type CompactionPolicy,
+  type DiscoveredProviderSummary,
+  type DiscoverProvidersSummary,
+  type MobileImageProviderOption,
+  type MobileProviderOption,
   type ModelContextUpdateSummary,
   type ProviderTestSummary,
   type SyncCatalogSummary,
   type UpstreamModelsSummary,
 } from '../providers/providerSettingsGateway';
+import {
+  MOBILE_DEFAULT_IMAGE_PROVIDER_ID,
+  MOBILE_IMAGE_MODEL_ID_BY_PROVIDER,
+  MOBILE_PROVIDER_PRESETS,
+} from '../providers/providerPresets';
 import {
   fetchMcpServersFromGateway,
   toMcpServerSummaries,
@@ -53,18 +80,17 @@ import { colors } from '../theme/colors';
 import { radii } from '../theme/radii';
 import { textPresets } from '../theme/typography';
 
-const PRESET_PROVIDERS = [
-  { id: 'openai', name: 'OpenAI' },
-  { id: 'anthropic', name: 'Anthropic' },
-  { id: 'deepseek', name: 'DeepSeek' },
-  { id: 'qwen', name: 'Qwen (阿里云)' },
-  { id: 'zhipu', name: '智谱 AI' },
-  { id: 'custom', name: 'Custom' },
-] as const;
+const FALLBACK_PROVIDER_OPTION = mergeProviderOptions([])[0] as MobileProviderOption;
 
-const IMAGE_PROVIDER_OPTIONS = PRESET_PROVIDERS.filter((provider) => provider.id === 'openai');
-
-type MobileProviderOption = (typeof PRESET_PROVIDERS)[number];
+const FALLBACK_IMAGE_PROVIDER: MobileImageProviderOption = {
+  id: MOBILE_DEFAULT_IMAGE_PROVIDER_ID,
+  name: 'OpenAI',
+  baseUrl: '',
+  modelId: MOBILE_IMAGE_MODEL_ID_BY_PROVIDER[MOBILE_DEFAULT_IMAGE_PROVIDER_ID] ?? 'gpt-image-2',
+  modelLabel: 'GPT Image 2',
+  imageModelCount: 1,
+  isFallback: true,
+};
 
 const persistence = new ExpoPersistenceAdapter();
 
@@ -111,11 +137,15 @@ export function SettingsScreen({ onLogout }: SettingsScreenProps) {
   const { state: otaState, checkAndApply, applyUpdate } = useOtaUpdate();
   const [gatewayInput, setGatewayInput] = useState(gatewayUrl);
   const [customBaseUrlInput, setCustomBaseUrlInput] = useState(customBaseUrl);
-  const [selectedProvider, setSelectedProvider] = useState<MobileProviderOption>(
-    PRESET_PROVIDERS[0],
+  const [gatewayProviders, setGatewayProviders] = useState<AIProvider[] | null>(null);
+  const [persistedProviders, setPersistedProviders] = useState<AIProvider[]>([]);
+  const [selectedProviderId, setSelectedProviderId] = useState<string>(
+    MOBILE_PROVIDER_PRESETS[0].id,
   );
   const [apiKey, setApiKey] = useState('');
-  const [modelId, setModelId] = useState(() => getDefaultMobileModelId(PRESET_PROVIDERS[0].id));
+  const [modelId, setModelId] = useState(() =>
+    getDefaultMobileModelId(MOBILE_PROVIDER_PRESETS[0].id),
+  );
   const [testBusy, setTestBusy] = useState(false);
   const [testResult, setTestResult] = useState<ProviderTestSummary | null>(null);
   const [catalogSyncBusy, setCatalogSyncBusy] = useState(false);
@@ -128,14 +158,70 @@ export function SettingsScreen({ onLogout }: SettingsScreenProps) {
   const [contextWindowInput, setContextWindowInput] = useState('');
   const [contextBusy, setContextBusy] = useState(false);
   const [contextResult, setContextResult] = useState<ModelContextUpdateSummary | null>(null);
-  const [selectedImageProvider, setSelectedImageProvider] = useState<MobileProviderOption>(
-    IMAGE_PROVIDER_OPTIONS[0] ?? PRESET_PROVIDERS[0],
+  const [discoverBusy, setDiscoverBusy] = useState(false);
+  const [discoverResult, setDiscoverResult] = useState<DiscoverProvidersSummary | null>(null);
+  const [importingProviderId, setImportingProviderId] = useState<string | null>(null);
+  const [importFeedback, setImportFeedback] = useState<{ ok: boolean; message: string } | null>(
+    null,
   );
+  const [importedProviderIds, setImportedProviderIds] = useState<string[]>([]);
+  const [compactionSettings, setCompactionSettings] = useState<CompactionPolicy>(() => ({
+    ...DEFAULT_COMPACTION_POLICY,
+  }));
+  const [compactionSavedSettings, setCompactionSavedSettings] = useState<CompactionPolicy>(() => ({
+    ...DEFAULT_COMPACTION_POLICY,
+  }));
+  const [compactionRecentInput, setCompactionRecentInput] = useState(
+    String(DEFAULT_COMPACTION_POLICY.recentMessagesKept),
+  );
+  const [compactionBufferInput, setCompactionBufferInput] = useState('');
+  const [compactionLoading, setCompactionLoading] = useState(false);
+  const [compactionSaving, setCompactionSaving] = useState(false);
+  const [compactionLoadError, setCompactionLoadError] = useState<string | null>(null);
+  const [compactionSaveError, setCompactionSaveError] = useState<string | null>(null);
+  const [compactionSaveSuccess, setCompactionSaveSuccess] = useState<string | null>(null);
+  const [selectedImageProviderId, setSelectedImageProviderId] = useState<string>(
+    MOBILE_DEFAULT_IMAGE_PROVIDER_ID,
+  );
+  const [providerBaseUrlInput, setProviderBaseUrlInput] = useState('');
+  const [providerEnabledInput, setProviderEnabledInput] = useState(true);
   const [imageDefaults, setImageDefaults] = useState<MobileImageGenerationDefaults>(
     DEFAULT_MOBILE_IMAGE_GENERATION_DEFAULTS,
   );
   const [mcpServers, setMcpServers] = useState<McpServerSummary[]>([]);
   const bottomInset = useBottomNavContentInset();
+
+  const providerOptions = useMemo<MobileProviderOption[]>(() => {
+    if (gatewayProviders !== null) {
+      return mergeProviderOptions(gatewayProviders, { source: 'gateway' });
+    }
+    if (persistedProviders.length > 0) {
+      return mergeProviderOptions(persistedProviders, { source: 'local' });
+    }
+    return mergeProviderOptions([]);
+  }, [gatewayProviders, persistedProviders]);
+  const selectedProvider =
+    resolveMobileProviderOption(providerOptions, selectedProviderId) ??
+    providerOptions[0] ??
+    FALLBACK_PROVIDER_OPTION;
+  const imageProviderOptions = useMemo(
+    () => deriveImageProviderOptions(providerOptions),
+    [providerOptions],
+  );
+  const selectedImageProvider =
+    imageProviderOptions.find((provider) => provider.id === selectedImageProviderId) ??
+    imageProviderOptions[0] ??
+    FALLBACK_IMAGE_PROVIDER;
+  const imageModelIdByProvider = useMemo(
+    () =>
+      Object.fromEntries(
+        imageProviderOptions.map((provider) => [provider.id, provider.modelId] as const),
+      ),
+    [imageProviderOptions],
+  );
+  const selectedProviderDefaultModelId =
+    resolveMobileProviderDefaultModelId(selectedProvider) ??
+    getDefaultMobileModelId(selectedProvider.id);
 
   useEffect(() => {
     setGatewayInput(gatewayUrl);
@@ -146,26 +232,39 @@ export function SettingsScreen({ onLogout }: SettingsScreenProps) {
   }, [customBaseUrl]);
 
   useEffect(() => {
+    setProviderBaseUrlInput(selectedProvider.baseUrl ?? '');
+    setProviderEnabledInput(selectedProvider.enabled);
+  }, [selectedProvider.id, selectedProvider.baseUrl, selectedProvider.enabled]);
+
+  useEffect(() => {
+    if (
+      imageProviderOptions.length > 0 &&
+      !imageProviderOptions.some((provider) => provider.id === selectedImageProviderId)
+    ) {
+      setSelectedImageProviderId(selectedImageProvider.id);
+    }
+  }, [imageProviderOptions, selectedImageProvider.id, selectedImageProviderId]);
+
+  useEffect(() => {
     let cancelled = false;
 
     const loadPersistedSettings = async () => {
       const config = await persistence.loadProviderConfig();
-      const selectedProviderId = config?.active.chat.providerId ?? PRESET_PROVIDERS[0].id;
-      const storedApiKey = await persistence.loadApiKey(selectedProviderId);
+      const parsedPersisted = config
+        ? parseGatewayProvidersResponse({ providers: config.providers })
+        : null;
+      const selectedProviderIdRaw = config?.active.chat.providerId ?? MOBILE_PROVIDER_PRESETS[0].id;
+      const storedApiKey = await persistence.loadApiKey(selectedProviderIdRaw);
       const restored = restoreMobileProviderSelection(config, storedApiKey);
       const storedImageDefaults = await loadImageGenerationDefaults();
 
       if (cancelled) return;
 
-      setSelectedProvider(
-        PRESET_PROVIDERS.find((provider) => provider.id === restored.selectedProviderId) ??
-          PRESET_PROVIDERS[0],
-      );
-      setSelectedImageProvider(
-        IMAGE_PROVIDER_OPTIONS.find((provider) => provider.id === restored.imageProviderId) ??
-          IMAGE_PROVIDER_OPTIONS[0] ??
-          PRESET_PROVIDERS[0],
-      );
+      if (parsedPersisted?.ok && parsedPersisted.providers.length > 0) {
+        setPersistedProviders(parsedPersisted.providers);
+      }
+      setSelectedProviderId(restored.selectedProviderId);
+      setSelectedImageProviderId(restored.imageProviderId);
       setApiKey(restored.apiKey);
       setImageDefaults(storedImageDefaults);
     };
@@ -202,17 +301,26 @@ export function SettingsScreen({ onLogout }: SettingsScreenProps) {
   useFocusEffect(
     useCallback(() => {
       if (!accessToken || !gatewayUrl) {
+        setGatewayProviders(null);
         setFastModeEnabled(false);
         return;
       }
       let cancelled = false;
-      void createSettingsClient(gatewayUrl)
-        .getProviders(accessToken)
-        .then((payload) => {
+      void loadGatewayProvidersOnGateway({ gatewayUrl, token: accessToken })
+        .then((result) => {
           if (cancelled) return;
-          const fastMode = extractOpenAiFastMode(payload);
-          if (fastMode !== null) {
-            setFastModeEnabled(fastMode);
+          if (!result.ok) {
+            console.warn('[settings] 加载 Provider 配置失败', result.message);
+            // 网关不可用时回退到本地持久化配置，避免继续展示过期的网关列表。
+            setGatewayProviders(null);
+            return;
+          }
+          setGatewayProviders(result.providers);
+          const openaiProvider =
+            result.providers.find((provider) => provider.id === 'openai') ??
+            result.providers.find((provider) => provider.type === 'openai');
+          if (openaiProvider) {
+            setFastModeEnabled(openaiProvider.openaiFastMode === true);
           }
         })
         .catch((error: unknown) => {
@@ -222,6 +330,60 @@ export function SettingsScreen({ onLogout }: SettingsScreenProps) {
         cancelled = true;
       };
     }, [accessToken, gatewayUrl]),
+  );
+
+  const loadCompactionSettings = useCallback(
+    async (isCancelled?: () => boolean) => {
+      if (!accessToken || !gatewayUrl) {
+        if (!isCancelled?.()) {
+          setCompactionSettings({ ...DEFAULT_COMPACTION_POLICY });
+          setCompactionSavedSettings({ ...DEFAULT_COMPACTION_POLICY });
+          setCompactionRecentInput(String(DEFAULT_COMPACTION_POLICY.recentMessagesKept));
+          setCompactionBufferInput('');
+          setCompactionLoading(false);
+          setCompactionLoadError(null);
+          setCompactionSaveError(null);
+          setCompactionSaveSuccess(null);
+        }
+        return;
+      }
+      setCompactionLoading(true);
+      setCompactionLoadError(null);
+      setCompactionSaveError(null);
+      setCompactionSaveSuccess(null);
+      try {
+        const result = await getCompactionSettingsOnGateway({
+          gatewayUrl,
+          token: accessToken,
+        });
+        if (isCancelled?.()) return;
+        if (!result.ok) {
+          setCompactionLoadError(result.message ?? '读取会话压缩设置失败');
+          return;
+        }
+        setCompactionSettings(result.settings);
+        setCompactionSavedSettings(result.settings);
+        setCompactionRecentInput(String(result.settings.recentMessagesKept));
+        setCompactionBufferInput(
+          result.settings.buffer === undefined ? '' : String(result.settings.buffer),
+        );
+      } finally {
+        if (!isCancelled?.()) {
+          setCompactionLoading(false);
+        }
+      }
+    },
+    [accessToken, gatewayUrl],
+  );
+
+  useFocusEffect(
+    useCallback(() => {
+      let cancelled = false;
+      void loadCompactionSettings(() => cancelled);
+      return () => {
+        cancelled = true;
+      };
+    }, [loadCompactionSettings]),
   );
 
   useEffect(() => {
@@ -242,13 +404,19 @@ export function SettingsScreen({ onLogout }: SettingsScreenProps) {
   }, [selectedProvider.id]);
 
   useEffect(() => {
-    setModelId(getDefaultMobileModelId(selectedProvider.id));
+    setModelId(selectedProviderDefaultModelId);
     setTestResult(null);
     setUpstreamResult(null);
     setContextResult(null);
     setContextWindowInput('');
     setFastModeError(null);
-  }, [selectedProvider.id]);
+  }, [selectedProvider.id, selectedProviderDefaultModelId]);
+
+  useEffect(() => {
+    if (selectedProvider.type === 'openai') {
+      setFastModeEnabled(selectedProvider.openaiFastMode);
+    }
+  }, [selectedProvider.id, selectedProvider.type, selectedProvider.openaiFastMode]);
 
   const saveGateway = async () => {
     await setGatewayUrl(gatewayInput.trim());
@@ -267,40 +435,104 @@ export function SettingsScreen({ onLogout }: SettingsScreenProps) {
       return;
     }
 
+    const baseUrlValidation = validateProviderBaseUrlInput(providerBaseUrlInput, {
+      allowEmpty: !isProviderBaseUrlRequired(selectedProvider),
+      requiredMessage: `${selectedProvider.name} 需要填写 http(s) 基础地址。`,
+    });
+    if (!baseUrlValidation.valid) {
+      Alert.alert('基础地址无效', baseUrlValidation.message ?? '请输入合法的 http(s) 基础地址');
+      return;
+    }
+    const baseUrlOverride =
+      baseUrlValidation.value.length > 0 ? baseUrlValidation.value : undefined;
+
+    const trimmedApiKey = apiKey.trim();
+    // 留空保存语义为「保留现有密钥」：读取本机安全存储，既用于本地回退，也作为
+    // 网关省略/脱敏 apiKey 时的补齐来源（不会覆盖网关返回的真实密钥）。
+    const existingSelectedApiKey = trimmedApiKey
+      ? ''
+      : ((await persistence.loadApiKey(selectedProvider.id)) ?? '').trim();
+    const effectiveSelectedApiKey = trimmedApiKey || existingSelectedApiKey;
+    const localApiKeyByProvider = existingSelectedApiKey
+      ? { [selectedProvider.id]: existingSelectedApiKey }
+      : undefined;
     const apiKeysByProvider = Object.fromEntries(
       await Promise.all(
-        PRESET_PROVIDERS.map(async (provider) => {
+        MOBILE_PROVIDER_PRESETS.map(async (preset) => {
           const stored =
-            provider.id === selectedProvider.id
-              ? apiKey.trim()
-              : ((await persistence.loadApiKey(provider.id)) ?? '').trim();
-          return [provider.id, stored] as const;
+            preset.id === selectedProvider.id
+              ? effectiveSelectedApiKey
+              : ((await persistence.loadApiKey(preset.id)) ?? '').trim();
+          return [preset.id, stored] as const;
         }),
       ),
     );
-    const config = buildMobileProviderConfig({
+    const localConfig = buildMobileProviderConfig({
       apiKeysByProvider,
       imageProviderId: selectedImageProvider.id,
+      imageModelId: selectedImageProvider.modelId,
+      imageModelIdByProvider,
       openaiFastMode: fastModeEnabled,
       selectedProviderId: selectedProvider.id,
+      selectedModelId: modelId.trim() || selectedProviderDefaultModelId,
     });
-    await persistence.saveProviderConfig(config.providers, config.active);
-    await persistence.saveApiKey(selectedProvider.id, apiKey.trim());
-    await saveImageGenerationDefaults(imageDefaults);
 
     let syncedToGateway = false;
+    let mergedProviders: AIProvider[] | undefined;
+    let mergedActiveSelection: ActiveSelection | undefined;
     if (accessToken && gatewayUrl) {
-      try {
-        await createSettingsClient(gatewayUrl).putProviders(accessToken, {
-          providers: config.providers,
-          activeSelection: config.active,
-          imageGenerationDefaults: imageDefaults,
-        });
+      const result = await saveProviderConfigOnGateway({
+        gatewayUrl,
+        token: accessToken,
+        localProviders: localConfig.providers,
+        localApiKeyByProvider,
+        selectedProviderId: selectedProvider.id,
+        apiKey: trimmedApiKey || undefined,
+        baseUrl: baseUrlOverride,
+        enabled: providerEnabledInput,
+        modelId: modelId.trim() || undefined,
+        openaiFastMode: fastModeEnabled,
+        imageProviderId: selectedImageProvider.id,
+        imageModelIdByProvider,
+        imageGenerationDefaults: imageDefaults,
+      });
+      if (result.ok) {
         syncedToGateway = true;
-      } catch {
-        syncedToGateway = false;
+        mergedProviders = result.providers;
+        mergedActiveSelection = result.activeSelection;
+        if (result.providers && result.providers.length > 0) {
+          setGatewayProviders(result.providers);
+        }
+      } else {
+        console.warn('[settings] 同步 Provider 配置到网关失败', result.message);
       }
     }
+
+    // 本地回退：以最近一次网关/本地快照为基线合并，保留自定义 Provider 与本机密钥，
+    // 而不是只用 6 个内置预设覆盖本地配置。
+    const baseProviders = gatewayProviders ?? persistedProviders;
+    const fallbackProviders =
+      baseProviders.length > 0
+        ? mergeGatewayProvidersForSave({
+            gatewayProviders: baseProviders,
+            localProviders: localConfig.providers,
+            localApiKeyByProvider,
+            selectedProviderId: selectedProvider.id,
+            apiKey: trimmedApiKey || undefined,
+            baseUrl: baseUrlOverride,
+            enabled: providerEnabledInput,
+            openaiFastMode: fastModeEnabled,
+          })
+        : localConfig.providers;
+    const providersToPersist =
+      mergedProviders && mergedProviders.length > 0 ? mergedProviders : fallbackProviders;
+    const activeToPersist = mergedActiveSelection ?? localConfig.active;
+    await persistence.saveProviderConfig(providersToPersist, activeToPersist);
+    if (trimmedApiKey.length > 0) {
+      await persistence.saveApiKey(selectedProvider.id, trimmedApiKey);
+    }
+    await saveImageGenerationDefaults(imageDefaults);
+    setPersistedProviders(providersToPersist);
 
     Alert.alert(
       '已保存',
@@ -362,11 +594,12 @@ export function SettingsScreen({ onLogout }: SettingsScreenProps) {
     setFastModeError(null);
     setFastModeEnabled(next);
     setFastModeBusy(true);
+    const targetProviderId = selectedProvider.type === 'openai' ? selectedProvider.id : 'openai';
     try {
       const result = await putProviderFastModeOnGateway({
         gatewayUrl,
         token: accessToken,
-        providerId: 'openai',
+        providerId: targetProviderId,
         enabled: next,
       });
       if (!result.ok) {
@@ -375,6 +608,16 @@ export function SettingsScreen({ onLogout }: SettingsScreenProps) {
         return;
       }
       setFastModeEnabled(result.openaiFastMode);
+      // 同步网关快照，避免切换 Provider 再回来时读到旧的 Fast 状态。
+      setGatewayProviders((prev) =>
+        prev
+          ? prev.map((provider) =>
+              provider.id === targetProviderId
+                ? { ...provider, openaiFastMode: result.openaiFastMode }
+                : provider,
+            )
+          : prev,
+      );
     } finally {
       setFastModeBusy(false);
     }
@@ -409,10 +652,152 @@ export function SettingsScreen({ onLogout }: SettingsScreenProps) {
     }
   };
 
+  const handleDiscoverProviders = async () => {
+    if (discoverBusy || importingProviderId !== null) return;
+    setDiscoverBusy(true);
+    setDiscoverResult(null);
+    setImportFeedback(null);
+    try {
+      const result = await discoverProvidersOnGateway({ gatewayUrl, token: accessToken });
+      setDiscoverResult(result);
+    } finally {
+      setDiscoverBusy(false);
+    }
+  };
+
+  const handleImportProvider = async (provider: DiscoveredProviderSummary) => {
+    if (importingProviderId !== null || discoverBusy) return;
+    if (importedProviderIds.includes(provider.id)) return;
+    setImportingProviderId(provider.id);
+    setImportFeedback(null);
+    try {
+      const result = await importProviderFromModelsDevOnGateway({
+        gatewayUrl,
+        token: accessToken,
+        modelsDevProviderId: provider.id,
+      });
+      if (!result.ok) {
+        setImportFeedback({ ok: false, message: result.message ?? '导入平台失败' });
+        return;
+      }
+      setImportedProviderIds((prev) =>
+        prev.includes(provider.id) ? prev : [...prev, provider.id],
+      );
+      const importedName = result.importedProviderName ?? provider.name;
+      const providerCountSuffix =
+        result.providerCount !== undefined
+          ? `，网关当前共 ${result.providerCount} 个 Provider`
+          : '';
+      setImportFeedback({
+        ok: true,
+        message: result.message ?? `已导入平台「${importedName}」${providerCountSuffix}。`,
+      });
+      const refreshed = await discoverProvidersOnGateway({ gatewayUrl, token: accessToken });
+      if (refreshed.ok) {
+        setDiscoverResult(refreshed);
+      }
+      // 导入后的 custom provider 需要立刻出现在 Provider 选择器中。
+      const refreshedProviders = await loadGatewayProvidersOnGateway({
+        gatewayUrl,
+        token: accessToken,
+      });
+      if (refreshedProviders.ok) {
+        setGatewayProviders(refreshedProviders.providers);
+      }
+    } finally {
+      setImportingProviderId(null);
+    }
+  };
+
+  const handleToggleCompactionAuto = () => {
+    if (compactionLoading || compactionSaving) return;
+    setCompactionSaveError(null);
+    setCompactionSaveSuccess(null);
+    setCompactionSettings((prev) => ({ ...prev, auto: !prev.auto }));
+  };
+
+  const handleToggleCompactionPrune = () => {
+    if (compactionLoading || compactionSaving) return;
+    setCompactionSaveError(null);
+    setCompactionSaveSuccess(null);
+    setCompactionSettings((prev) => ({ ...prev, prune: !prev.prune }));
+  };
+
+  const handleReloadCompactionSettings = () => {
+    if (compactionLoading || compactionSaving) return;
+    void loadCompactionSettings();
+  };
+
+  const handleSaveCompactionSettings = async () => {
+    if (compactionSaving || compactionLoading) return;
+    setCompactionSaveError(null);
+    setCompactionSaveSuccess(null);
+    const recentValidation = validateRecentMessagesKeptInput(compactionRecentInput);
+    if (!recentValidation.valid || recentValidation.value === null) {
+      setCompactionSaveError(recentValidation.message ?? '近期原文保留条数无效');
+      return;
+    }
+    const bufferValidation = validateCompactionBufferInput(compactionBufferInput);
+    if (!bufferValidation.valid) {
+      setCompactionSaveError(bufferValidation.message ?? '压缩预留余量无效');
+      return;
+    }
+    const draft: CompactionPolicy = {
+      auto: compactionSettings.auto,
+      prune: compactionSettings.prune,
+      recentMessagesKept: recentValidation.value,
+      ...(bufferValidation.value !== undefined ? { buffer: bufferValidation.value } : {}),
+      ...(compactionSettings.strategy !== undefined
+        ? { strategy: compactionSettings.strategy }
+        : {}),
+    };
+    setCompactionSaving(true);
+    try {
+      const result = await putCompactionSettingsOnGateway({
+        gatewayUrl,
+        token: accessToken,
+        settings: draft,
+      });
+      if (!result.ok) {
+        setCompactionSaveError(result.message ?? '保存会话压缩设置失败');
+        return;
+      }
+      setCompactionSettings(result.settings);
+      setCompactionSavedSettings(result.settings);
+      setCompactionRecentInput(String(result.settings.recentMessagesKept));
+      setCompactionBufferInput(
+        result.settings.buffer === undefined ? '' : String(result.settings.buffer),
+      );
+      setCompactionSaveSuccess('会话压缩设置已保存');
+    } finally {
+      setCompactionSaving(false);
+    }
+  };
+
   const handleLogout = async () => {
     await logout();
     onLogout?.();
   };
+
+  const compactionRecentValidation = validateRecentMessagesKeptInput(compactionRecentInput);
+  const compactionBufferValidation = validateCompactionBufferInput(compactionBufferInput);
+  const compactionRecentValue = compactionRecentValidation.valid
+    ? compactionRecentValidation.value
+    : null;
+  const compactionBufferValue = compactionBufferValidation.valid
+    ? compactionBufferValidation.value
+    : undefined;
+  const compactionDirty =
+    compactionSettings.auto !== compactionSavedSettings.auto ||
+    compactionSettings.prune !== compactionSavedSettings.prune ||
+    compactionRecentValue !== compactionSavedSettings.recentMessagesKept ||
+    compactionBufferValue !== compactionSavedSettings.buffer;
+  const canSaveCompaction =
+    compactionDirty &&
+    compactionRecentValidation.valid &&
+    compactionBufferValidation.valid &&
+    !compactionLoading &&
+    !compactionSaving;
 
   const enabledMcp = mcpServers.filter((s) => s.enabled).length;
 
@@ -490,22 +875,42 @@ export function SettingsScreen({ onLogout }: SettingsScreenProps) {
             subtitle="诊断连接并手动重试"
             onPress={() => router.push('/network')}
           />
+          <View style={styles.divider} />
+          <LinkRow
+            icon="options-outline"
+            title="Host 初始化配置"
+            subtitle="重新选择 Provider、默认工作区与网关"
+            onPress={() => router.push('/onboarding/host?source=settings')}
+          />
         </SurfaceCard>
 
         {/* Model & API */}
         <SectionTitle title="模型与 API" />
         <SurfaceCard variant="default" radius="lg" style={styles.groupCardPad}>
           <View style={styles.chipRow}>
-            {PRESET_PROVIDERS.map((p) => (
+            {providerOptions.map((p) => (
               <Chip
                 key={p.id}
-                label={p.name}
-                tone="accent"
+                label={p.isCustom ? `${p.name} · 自定义` : p.name}
+                tone={p.isCustom ? 'aux' : 'accent'}
                 selected={selectedProvider.id === p.id}
-                onPress={() => setSelectedProvider(p)}
+                onPress={() => setSelectedProviderId(p.id)}
               />
             ))}
           </View>
+          {selectedProvider.isCustom || selectedProvider.gatewayProvider ? (
+            <Text style={styles.helperText}>
+              {`${selectedProvider.isCustom ? '自定义 · ' : ''}${
+                selectedProvider.source === 'gateway'
+                  ? '网关'
+                  : selectedProvider.source === 'local'
+                    ? '本机缓存'
+                    : '内置预设'
+              } · 类型 ${selectedProvider.type} · ${selectedProvider.enabled ? '已启用' : '已停用'}${
+                selectedProvider.modelCount > 0 ? ` · ${selectedProvider.modelCount} 个模型` : ''
+              }${selectedProvider.baseUrl ? ` · ${selectedProvider.baseUrl}` : ''}`}
+            </Text>
+          ) : null}
           <TextInput
             style={styles.input}
             value={apiKey}
@@ -515,6 +920,44 @@ export function SettingsScreen({ onLogout }: SettingsScreenProps) {
             secureTextEntry
             autoCapitalize="none"
           />
+          {selectedProvider.hasApiKey && !apiKey.trim() ? (
+            <Text style={styles.helperText}>
+              {selectedProvider.apiKeyMasked
+                ? '网关返回了脱敏密钥；留空保存将尽量保留/使用本机密钥。'
+                : '网关已配置密钥；留空保存将保留现有密钥。'}
+            </Text>
+          ) : null}
+          <Text style={styles.fieldLabel}>基础地址（Base URL）</Text>
+          <TextInput
+            style={styles.input}
+            value={providerBaseUrlInput}
+            onChangeText={setProviderBaseUrlInput}
+            placeholder={selectedProvider.baseUrl || 'https://api.example.com/v1'}
+            placeholderTextColor={colors.textSubtle}
+            autoCapitalize="none"
+            autoCorrect={false}
+            keyboardType="url"
+          />
+          <Text style={styles.helperText}>
+            {isProviderBaseUrlRequired(selectedProvider)
+              ? '自定义 Provider 需要填写合法的 http(s) 基础地址。'
+              : '留空保存将沿用现有配置或预设默认地址；修改时需为合法 http(s) URL。'}
+          </Text>
+          <View style={styles.switchRow}>
+            <View style={styles.switchText}>
+              <Text style={styles.fieldLabel}>启用此 Provider</Text>
+              <Text style={styles.helperText}>
+                关闭后同步到网关配置，网关侧不会向该 Provider 路由请求。
+              </Text>
+            </View>
+            <Switch
+              value={providerEnabledInput}
+              onValueChange={setProviderEnabledInput}
+              trackColor={{ false: colors.surface3, true: colors.accentBorder }}
+              thumbColor={providerEnabledInput ? colors.accent : colors.textMuted}
+              accessibilityLabel={`${selectedProvider.name} 启用状态`}
+            />
+          </View>
           <Text style={styles.fieldLabel}>模型 ID</Text>
           <TextInput
             style={styles.input}
@@ -599,6 +1042,77 @@ export function SettingsScreen({ onLogout }: SettingsScreenProps) {
           <View style={styles.divider} />
 
           <View style={styles.capabilityBlock}>
+            <Text style={styles.fieldLabel}>从 models.dev 发现并导入平台</Text>
+            <Text style={styles.helperText}>
+              发现尚未内置的平台；导入后由网关作为 custom provider 统一保存与管理。
+            </Text>
+            <SecondaryButton
+              label="发现可导入平台"
+              loading={discoverBusy}
+              disabled={importingProviderId !== null}
+              onPress={() => {
+                void handleDiscoverProviders();
+              }}
+            />
+            {discoverResult ? (
+              <View style={styles.resultBlock}>
+                {!discoverResult.ok ? (
+                  <Text style={[styles.resultText, styles.resultDanger]}>
+                    {discoverResult.message ?? '发现平台失败'}
+                  </Text>
+                ) : discoverResult.providers.length === 0 ? (
+                  <Text style={styles.helperText}>没有可导入的平台。</Text>
+                ) : (
+                  <View style={styles.discoveredList}>
+                    {discoverResult.providers.map((provider) => {
+                      const imported = importedProviderIds.includes(provider.id);
+                      const importing = importingProviderId === provider.id;
+                      return (
+                        <View key={provider.id} style={styles.discoveredRow}>
+                          <View style={styles.discoveredInfo}>
+                            <Text style={styles.discoveredName}>{provider.name}</Text>
+                            <Text style={styles.helperText}>
+                              {provider.id} · {provider.modelCount} 个模型
+                              {provider.api ? ` · ${provider.api}` : ''}
+                            </Text>
+                            {provider.sampleModels && provider.sampleModels.length > 0 ? (
+                              <Text style={styles.helperText} numberOfLines={2}>
+                                示例：
+                                {provider.sampleModels.map((model) => model.id).join('、')}
+                              </Text>
+                            ) : null}
+                          </View>
+                          <SecondaryButton
+                            label={imported ? '已导入' : '导入'}
+                            loading={importing}
+                            disabled={importingProviderId !== null || imported}
+                            onPress={() => {
+                              void handleImportProvider(provider);
+                            }}
+                            style={styles.discoveredImportButton}
+                          />
+                        </View>
+                      );
+                    })}
+                  </View>
+                )}
+              </View>
+            ) : null}
+            {importFeedback ? (
+              <Text
+                style={[
+                  styles.resultText,
+                  importFeedback.ok ? styles.resultSuccess : styles.resultDanger,
+                ]}
+              >
+                {importFeedback.message}
+              </Text>
+            ) : null}
+          </View>
+
+          <View style={styles.divider} />
+
+          <View style={styles.capabilityBlock}>
             <Text style={styles.fieldLabel}>拉取上游模型</Text>
             <Text style={styles.helperText}>读取当前 Provider 上游 /models 暴露的模型列表。</Text>
             <SecondaryButton
@@ -642,7 +1156,7 @@ export function SettingsScreen({ onLogout }: SettingsScreenProps) {
             ) : null}
           </View>
 
-          {selectedProvider.id === 'openai' ? (
+          {selectedProvider.type === 'openai' ? (
             <>
               <View style={styles.divider} />
               <View style={styles.capabilityBlock}>
@@ -702,21 +1216,158 @@ export function SettingsScreen({ onLogout }: SettingsScreenProps) {
           </View>
         </SurfaceCard>
 
+        {/* Session compaction */}
+        <SectionTitle title="会话压缩" />
+        <SurfaceCard variant="default" radius="lg" style={styles.groupCardPad}>
+          <Text style={styles.helperText}>
+            默认预留窗口的 15%；窗口达到 32K 时至少预留 16K。实际余量还需满足模型输出空间。
+          </Text>
+          {compactionLoading ? <Text style={styles.helperText}>正在读取压缩设置…</Text> : null}
+          {compactionLoadError ? (
+            <Text style={[styles.resultText, styles.resultDanger]}>
+              压缩设置加载失败：{compactionLoadError}
+            </Text>
+          ) : null}
+          {compactionSaveError ? (
+            <Text style={[styles.resultText, styles.resultDanger]}>
+              压缩设置保存失败：{compactionSaveError}
+            </Text>
+          ) : null}
+          {compactionSaveSuccess ? (
+            <Text style={[styles.resultText, styles.resultSuccess]}>{compactionSaveSuccess}</Text>
+          ) : null}
+          <View style={styles.switchRow}>
+            <View style={styles.switchText}>
+              <Text style={styles.fieldLabel}>自动压缩</Text>
+              <Text style={styles.helperText}>
+                达到触发阈值时先生成摘要，保留近期原文继续执行。
+              </Text>
+            </View>
+            <Switch
+              value={compactionSettings.auto}
+              disabled={compactionLoading || compactionSaving}
+              onValueChange={handleToggleCompactionAuto}
+              trackColor={{ false: colors.surface3, true: colors.accentBorder }}
+              thumbColor={compactionSettings.auto ? colors.accent : colors.textMuted}
+              accessibilityLabel="自动压缩"
+            />
+          </View>
+          <View style={styles.optionGroup}>
+            <Text style={styles.fieldLabel}>压缩预留余量</Text>
+            <TextInput
+              style={styles.input}
+              value={compactionBufferInput}
+              onChangeText={(value) => {
+                setCompactionSaveError(null);
+                setCompactionSaveSuccess(null);
+                setCompactionBufferInput(value);
+              }}
+              placeholder="默认 15%（大窗口至少 16K）"
+              placeholderTextColor={colors.textSubtle}
+              editable={!compactionLoading && !compactionSaving}
+              autoCapitalize="none"
+              autoCorrect={false}
+            />
+            <Text style={styles.helperText}>
+              输入百分比（如 20%）或 token 数；留空使用默认值；必须小于上下文窗口。
+            </Text>
+            {!compactionBufferValidation.valid ? (
+              <Text style={[styles.resultText, styles.resultDanger]}>
+                {compactionBufferValidation.message}
+              </Text>
+            ) : null}
+          </View>
+          <View style={styles.optionGroup}>
+            <Text style={styles.fieldLabel}>近期原文保留条数</Text>
+            <TextInput
+              style={styles.input}
+              value={compactionRecentInput}
+              onChangeText={(value) => {
+                setCompactionSaveError(null);
+                setCompactionSaveSuccess(null);
+                setCompactionRecentInput(value);
+              }}
+              placeholder="默认 6"
+              placeholderTextColor={colors.textSubtle}
+              editable={!compactionLoading && !compactionSaving}
+              keyboardType="number-pad"
+              autoCapitalize="none"
+            />
+            {!compactionRecentValidation.valid ? (
+              <Text style={[styles.resultText, styles.resultDanger]}>
+                {compactionRecentValidation.message}
+              </Text>
+            ) : null}
+          </View>
+          <View style={styles.switchRow}>
+            <View style={styles.switchText}>
+              <Text style={styles.fieldLabel}>裁剪较早的工具输出</Text>
+              <Text style={styles.helperText}>
+                摘要前缩短历史工具结果；最近的工具结果仍会保留。
+              </Text>
+            </View>
+            <Switch
+              value={compactionSettings.prune}
+              disabled={compactionLoading || compactionSaving}
+              onValueChange={handleToggleCompactionPrune}
+              trackColor={{ false: colors.surface3, true: colors.accentBorder }}
+              thumbColor={compactionSettings.prune ? colors.accent : colors.textMuted}
+              accessibilityLabel="裁剪较早的工具输出"
+            />
+          </View>
+          <View style={styles.compactionActions}>
+            <SecondaryButton
+              label="重新读取"
+              loading={compactionLoading}
+              disabled={compactionSaving}
+              onPress={handleReloadCompactionSettings}
+              style={styles.compactionButton}
+            />
+            <PrimaryButton
+              label="保存压缩设置"
+              loading={compactionSaving}
+              disabled={!canSaveCompaction}
+              onPress={() => {
+                void handleSaveCompactionSettings();
+              }}
+              style={styles.compactionButton}
+            />
+          </View>
+        </SurfaceCard>
+
         {/* Image defaults */}
         <SectionTitle title="图片生成默认" />
         <SurfaceCard variant="default" radius="lg" style={styles.groupCardPad}>
           <View style={styles.chipRow}>
-            {IMAGE_PROVIDER_OPTIONS.map((provider) => (
+            {imageProviderOptions.map((provider) => (
               <Chip
                 key={provider.id}
-                label={provider.name}
+                label={`${provider.name}${
+                  provider.imageModelCount > 1 ? ` · ${provider.imageModelCount} 个生图模型` : ''
+                }`}
                 tone="contrast"
                 selected={selectedImageProvider.id === provider.id}
-                onPress={() => setSelectedImageProvider(provider)}
+                onPress={() => setSelectedImageProviderId(provider.id)}
               />
             ))}
           </View>
-          <Text style={styles.helperText}>模型：GPT Image 2</Text>
+          {imageProviderOptions.length === 0 ? (
+            <Text style={styles.helperText}>
+              暂无已启用且支持图片生成的 Provider，保存时将回退到 OpenAI 预设。
+            </Text>
+          ) : null}
+          <Text style={styles.helperText}>
+            {`模型：${selectedImageProvider.modelLabel}${
+              selectedImageProvider.imageModelCount > 1
+                ? `（另有 ${selectedImageProvider.imageModelCount - 1} 个生图模型）`
+                : ''
+            }`}
+          </Text>
+          <Text style={styles.helperText}>
+            {selectedImageProvider.isFallback
+              ? '当前网关未返回可用生图模型元数据，回退到 OpenAI 预设；其它 Provider 可在桌面端配置。'
+              : '来自网关已启用且支持图片生成的 Provider 与模型；其它 Provider 可在桌面端继续配置。'}
+          </Text>
           {IMAGE_GENERATION_SIZE_PRESET_GROUPS.map((group) => (
             <View key={group.tier} style={styles.optionGroup}>
               <Text style={styles.fieldLabel}>
@@ -1089,6 +1740,30 @@ const styles = StyleSheet.create({
   chipRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
   capabilityBlock: { gap: 8 },
   resultBlock: { gap: 8 },
+  discoveredList: { gap: 10 },
+  discoveredRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    paddingTop: 10,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: colors.lineSubtle,
+  },
+  discoveredInfo: { flex: 1, minWidth: 0, gap: 2 },
+  discoveredName: { ...textPresets.body, color: colors.textStrong, fontWeight: '600' },
+  discoveredImportButton: {
+    minHeight: 36,
+    paddingVertical: 8,
+    paddingHorizontal: 12,
+  },
+  switchRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+  },
+  switchText: { flex: 1, gap: 2 },
+  compactionActions: { flexDirection: 'row', gap: 10 },
+  compactionButton: { flex: 1 },
   resultText: { ...textPresets.bodySmall, lineHeight: 18 },
   resultSuccess: { color: colors.success },
   resultDanger: { color: colors.danger },

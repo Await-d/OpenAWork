@@ -14,7 +14,7 @@ app/                       # Expo Router 文件路由（导航的唯一来源）
 ├── sessions.tsx / sessions/new.tsx
 ├── settings.tsx / settings/{mcp,[section]}.tsx
 ├── chat/[sessionId].tsx   # 动态聊天路由，渲染 src/screens/ChatScreen
-├── onboarding.tsx / onboarding/{gateway,client}.tsx
+├── onboarding.tsx / onboarding/{gateway,client,host}.tsx
 ├── channel/{[channelId],diagnostics}.tsx
 └── …                      # 其它工具页：artifacts / image-workspace / network / panel-center / channels 等
 src/
@@ -29,7 +29,7 @@ src/
 ├── chat/                  # 聊天纯逻辑（消息内容渲染、路由历史状态）
 ├── layout/                # 键盘高度 / 尺寸 token / 底部导航 inset 计算
 ├── theme/                 # colors / spacing / radii / typography token
-├── onboarding/            # OnboardingWizard
+├── onboarding/            # 首次引导逻辑 / Host 配置辅助 / 遗留 OnboardingWizard
 ├── monitoring/            # Sentry 初始化
 ├── navigation/            # 遗留：AppNavigator.tsx（当前无引用，见文末「已知文档漂移与遗留」）
 ├── utils/                 # 工具（artifact-platform-adapter.ts 当前无引用，见文末）

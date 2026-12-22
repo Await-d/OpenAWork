@@ -3,11 +3,16 @@ import {
   buildProfileUpdateInput,
   describeExecutionTraceDisplayMode,
   DISPLAY_BOOLEAN_PREFERENCE_DEFAULTS,
+  isThemeMode,
   mergeDisplayPreference,
   NICKNAME_MAX_LENGTH,
   nextExecutionTraceDisplayMode,
   nextMessageLayoutMode,
+  nextThemeMode,
   resolveDisplayBooleanPreference,
+  resolveThemeMode,
+  THEME_MODE_LABELS,
+  THEME_MODES,
 } from './display-settings';
 
 describe('buildProfileUpdateInput', () => {
@@ -84,5 +89,30 @@ describe('display preference helpers', () => {
 
     expect(describeExecutionTraceDisplayMode('collapse-after-answer')).toBe('回答完成后折叠');
     expect(describeExecutionTraceDisplayMode('minimal')).toBe('简洁');
+  });
+
+  it('主题模式只接受 system / light / dark，并在三档间循环', () => {
+    expect(THEME_MODES).toEqual(['system', 'light', 'dark']);
+    expect(THEME_MODE_LABELS).toEqual({ system: '跟随系统', light: '浅色', dark: '深色' });
+    expect(isThemeMode('system')).toBe(true);
+    expect(isThemeMode('light')).toBe(true);
+    expect(isThemeMode('dark')).toBe(true);
+    expect(isThemeMode('neon')).toBe(false);
+    expect(isThemeMode(undefined)).toBe(false);
+
+    expect(resolveThemeMode('dark')).toBe('dark');
+    expect(resolveThemeMode('neon')).toBe('system');
+    expect(resolveThemeMode(undefined, 'light')).toBe('light');
+
+    expect(nextThemeMode('system')).toBe('light');
+    expect(nextThemeMode('light')).toBe('dark');
+    expect(nextThemeMode('dark')).toBe('system');
+    expect(nextThemeMode(undefined)).toBe('light');
+    expect(nextThemeMode('bogus')).toBe('light');
+
+    const current = { themeMode: 'dark', futureKey: 1 };
+    const next = mergeDisplayPreference(current, 'themeMode', nextThemeMode(current.themeMode));
+    expect(next).toEqual({ themeMode: 'system', futureKey: 1 });
+    expect(current.themeMode).toBe('dark');
   });
 });

@@ -12,21 +12,32 @@ import {
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import {
+  areMcpWorkspaceServerIdsEqual,
   buildMcpServerRecordFromForm,
   createEmptyMcpServerFormValues,
   createMcpServerFormValues,
+  describeMcpOAuthConfig,
   describeMcpServer,
   fetchMcpServersFromGateway,
+  formatMcpOAuthSummary,
   fetchMcpStatusFromGateway,
+  fetchMcpWorkspaceDefaultsFromGateway,
+  fetchMcpWorkspaceRootsFromGateway,
   formatMcpRetryOutcome,
+  formatMcpWorkspaceDefaultsError,
+  resolveMcpWorkspaceRoot,
   retryMcpServerOnGateway,
   saveMcpServersToGateway,
+  saveMcpWorkspaceDefaultsToGateway,
   setMcpServerEnabled,
   toMcpBuiltinSummaries,
+  toMcpWorkspaceDefaultServerOptions,
+  toggleMcpWorkspaceServerId,
   validateMcpServerForm,
   type McpConnectionStatus,
   type McpServerFormValues,
   type McpServerStatusEntry,
+  type McpWorkspaceDefaults,
 } from '../../src/settings/mcp-servers';
 import { useAuthStore } from '../../src/store/auth';
 import { colors } from '../../src/theme/colors';
@@ -34,7 +45,7 @@ import { radii } from '../../src/theme/radii';
 import { textPresets } from '../../src/theme/typography';
 import { Screen } from '../../src/components/Screen';
 import { useBottomNavContentInset } from '../../src/layout/use-bottom-nav-inset';
-import { ScreenHeader } from '../../src/components/ui';
+import { Chip, ScreenHeader } from '../../src/components/ui';
 
 const MCP_STATUS_LABELS: Record<McpConnectionStatus, string> = {
   connected: '已连接',
@@ -55,6 +66,11 @@ const MCP_STATUS_COLORS: Record<McpConnectionStatus, string> = {
 interface RetryFeedback {
   kind: 'ok' | 'fail';
   message: string;
+}
+
+function formatWorkspaceRootLabel(root: string): string {
+  const parts = root.split(/[\\/]+/).filter((part) => part.length > 0);
+  return parts[parts.length - 1] ?? root;
 }
 
 function generateMcpServerId(existing: readonly Record<string, unknown>[]): string {
@@ -91,6 +107,20 @@ export default function McpServiceScreen() {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [workspaceRoots, setWorkspaceRoots] = useState<string[]>([]);
+  const [workspaceRootsLoading, setWorkspaceRootsLoading] = useState(true);
+  const [workspaceRootsError, setWorkspaceRootsError] = useState<string | null>(null);
+  const [selectedWorkspaceRoot, setSelectedWorkspaceRoot] = useState<string | null>(null);
+  const [workspaceDefaults, setWorkspaceDefaults] = useState<McpWorkspaceDefaults | null>(null);
+  const [workspaceDraftIds, setWorkspaceDraftIds] = useState<string[]>([]);
+  const [workspaceDefaultsLoading, setWorkspaceDefaultsLoading] = useState(false);
+  const [workspaceDefaultsSaving, setWorkspaceDefaultsSaving] = useState(false);
+  const [workspaceDefaultsError, setWorkspaceDefaultsError] = useState<string | null>(null);
+  const [workspaceDefaultsFeedback, setWorkspaceDefaultsFeedback] = useState<RetryFeedback | null>(
+    null,
+  );
+  const [workspaceDefaultsReloadKey, setWorkspaceDefaultsReloadKey] = useState(0);
+  const workspaceDefaultsRequestRef = useRef(0);
   const listRef = useRef<FlatList<Record<string, unknown>>>(null);
 
   const loadServers = useCallback(async () => {
@@ -127,10 +157,87 @@ export default function McpServiceScreen() {
     }
   }, [accessToken, gatewayUrl]);
 
+  const loadWorkspaceRoots = useCallback(async () => {
+    if (!accessToken || !gatewayUrl) {
+      setWorkspaceRoots([]);
+      setWorkspaceRootsError(null);
+      setSelectedWorkspaceRoot(null);
+      setWorkspaceRootsLoading(false);
+      return;
+    }
+    setWorkspaceRootsLoading(true);
+    setWorkspaceRootsError(null);
+    try {
+      const roots = await fetchMcpWorkspaceRootsFromGateway(gatewayUrl, accessToken);
+      setWorkspaceRoots(roots);
+      setSelectedWorkspaceRoot((prev) => {
+        if (prev && roots.includes(prev)) return prev;
+        return roots[0] ?? null;
+      });
+    } catch (e) {
+      // 没有根列表时仍可继续：默认 GET 会走网关默认根。
+      setWorkspaceRoots([]);
+      setWorkspaceRootsError(formatMcpWorkspaceDefaultsError(e));
+      setSelectedWorkspaceRoot(null);
+    } finally {
+      setWorkspaceRootsLoading(false);
+    }
+  }, [accessToken, gatewayUrl]);
+
   useEffect(() => {
     void loadServers();
     void loadStatuses();
-  }, [loadServers, loadStatuses]);
+    void loadWorkspaceRoots();
+  }, [loadServers, loadStatuses, loadWorkspaceRoots]);
+
+  useEffect(() => {
+    if (workspaceRootsLoading) return;
+    if (!accessToken || !gatewayUrl) {
+      setWorkspaceDefaults(null);
+      setWorkspaceDraftIds([]);
+      setWorkspaceDefaultsError(null);
+      setWorkspaceDefaultsLoading(false);
+      return;
+    }
+    const requestId = workspaceDefaultsRequestRef.current + 1;
+    workspaceDefaultsRequestRef.current = requestId;
+    let cancelled = false;
+    setWorkspaceDefaults(null);
+    setWorkspaceDraftIds([]);
+    setWorkspaceDefaultsError(null);
+    setWorkspaceDefaultsLoading(true);
+    void fetchMcpWorkspaceDefaultsFromGateway({
+      gatewayUrl,
+      token: accessToken,
+      workspaceRoot: selectedWorkspaceRoot,
+    })
+      .then((parsed) => {
+        if (cancelled || workspaceDefaultsRequestRef.current !== requestId) return;
+        setWorkspaceDefaults(parsed);
+        setWorkspaceDraftIds(parsed.serverIds);
+      })
+      .catch((e: unknown) => {
+        if (cancelled || workspaceDefaultsRequestRef.current !== requestId) return;
+        setWorkspaceDefaults(null);
+        setWorkspaceDraftIds([]);
+        setWorkspaceDefaultsFeedback(null);
+        setWorkspaceDefaultsError(formatMcpWorkspaceDefaultsError(e));
+      })
+      .finally(() => {
+        if (!cancelled && workspaceDefaultsRequestRef.current === requestId) {
+          setWorkspaceDefaultsLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    accessToken,
+    gatewayUrl,
+    selectedWorkspaceRoot,
+    workspaceDefaultsReloadKey,
+    workspaceRootsLoading,
+  ]);
 
   const persist = useCallback(
     async (next: Record<string, unknown>[]): Promise<boolean> => {
@@ -223,6 +330,61 @@ export default function McpServiceScreen() {
 
   function toggleServer(id: string, enabled: boolean) {
     void persist(setMcpServerEnabled(servers, id, enabled));
+  }
+
+  function selectWorkspaceRoot(root: string) {
+    if (workspaceDefaultsSaving || workspaceDefaultsLoading) return;
+    if (root === selectedWorkspaceRoot) return;
+    setSelectedWorkspaceRoot(root);
+    setWorkspaceDefaultsFeedback(null);
+  }
+
+  function retryWorkspaceDefaults() {
+    setWorkspaceDefaultsFeedback(null);
+    setWorkspaceDefaultsReloadKey((value) => value + 1);
+  }
+
+  function toggleWorkspaceDefaultServer(id: string) {
+    if (workspaceDefaultsSaving || workspaceDefaultsLoading || !workspaceDefaults) return;
+    setWorkspaceDraftIds((prev) => toggleMcpWorkspaceServerId(prev, id));
+    setWorkspaceDefaultsFeedback(null);
+  }
+
+  async function saveWorkspaceDefaults() {
+    if (workspaceDefaultsSaving) return;
+    if (!accessToken || !gatewayUrl) {
+      setWorkspaceDefaultsFeedback({ kind: 'fail', message: '请先登录并连接网关' });
+      return;
+    }
+    const resolution = resolveMcpWorkspaceRoot({
+      selectedRoot: selectedWorkspaceRoot,
+      defaults: workspaceDefaults,
+    });
+    if (!resolution.canSave || !resolution.effectiveWorkspaceRoot) {
+      setWorkspaceDefaultsFeedback({
+        kind: 'fail',
+        message: '缺少有效的工作区根目录，无法保存。请重新选择工作区或刷新。',
+      });
+      return;
+    }
+    setWorkspaceDefaultsSaving(true);
+    setWorkspaceDefaultsFeedback(null);
+    try {
+      await saveMcpWorkspaceDefaultsToGateway({
+        gatewayUrl,
+        token: accessToken,
+        workspaceRoot: resolution.effectiveWorkspaceRoot,
+        serverIds: workspaceDraftIds,
+      });
+      setWorkspaceDefaultsFeedback({ kind: 'ok', message: '工作区默认 MCP 白名单已保存' });
+      setWorkspaceDefaultsReloadKey((value) => value + 1);
+    } catch (e) {
+      const message = formatMcpWorkspaceDefaultsError(e);
+      setWorkspaceDefaultsFeedback({ kind: 'fail', message: `保存失败：${message}` });
+      Alert.alert('保存失败', message);
+    } finally {
+      setWorkspaceDefaultsSaving(false);
+    }
   }
 
   function removeServer(server: Record<string, unknown>) {
@@ -357,8 +519,209 @@ export default function McpServiceScreen() {
   const enabledCount = serverSummaries.filter((server) => server.enabled).length;
   const connectedCount = statuses.filter((status) => status.status === 'connected').length;
   const bottomInset = useBottomNavContentInset();
-  const hasPreservedOAuth =
-    formMode === 'edit' && editingOriginal !== undefined && editingOriginal['oauth'] !== undefined;
+  const editingOAuthSummary =
+    formMode === 'edit' && editingOriginal !== undefined
+      ? describeMcpOAuthConfig(editingOriginal['oauth'])
+      : null;
+  const hasPreservedOAuth = editingOAuthSummary?.configured ?? false;
+  const hasExistingOAuthSecret = editingOAuthSummary?.hasClientSecret ?? false;
+  const workspaceServerOptions = useMemo(
+    () => toMcpWorkspaceDefaultServerOptions(servers, builtinServers),
+    [servers, builtinServers],
+  );
+  const workspaceRootSelection = useMemo(
+    () =>
+      resolveMcpWorkspaceRoot({
+        selectedRoot: selectedWorkspaceRoot,
+        defaults: workspaceDefaults,
+      }),
+    [selectedWorkspaceRoot, workspaceDefaults],
+  );
+  const workspaceDirty = useMemo(() => {
+    if (!workspaceDefaults) return false;
+    return !areMcpWorkspaceServerIdsEqual(workspaceDraftIds, workspaceDefaults.serverIds);
+  }, [workspaceDraftIds, workspaceDefaults]);
+
+  const renderWorkspaceDefaultsSection = () => {
+    const canInteract =
+      !workspaceRootsLoading && !workspaceDefaultsLoading && !workspaceDefaultsSaving;
+    const effectiveRoot = workspaceRootSelection.effectiveWorkspaceRoot;
+    const saveDisabled =
+      !workspaceRootSelection.canSave ||
+      !workspaceDirty ||
+      workspaceDefaultsSaving ||
+      workspaceDefaultsLoading;
+
+    return (
+      <View style={styles.workspaceCard}>
+        <View style={styles.workspaceHeader}>
+          <View style={styles.workspaceTitleRow}>
+            <Ionicons name="layers-outline" size={16} color={colors.accent} />
+            <Text style={styles.workspaceTitle}>工作区默认白名单</Text>
+          </View>
+          <Text style={styles.workspaceSubtitle}>
+            仅决定本工作区下未显式绑定 MCP
+            的会话默认能看到哪些服务器；不改变服务器本身的启用状态、凭据或连接池。
+          </Text>
+        </View>
+
+        {workspaceRootsLoading ? (
+          <View style={styles.workspaceLoadingRow}>
+            <ActivityIndicator size="small" color={colors.accent} />
+            <Text style={styles.workspaceHint}>加载工作区根目录…</Text>
+          </View>
+        ) : workspaceRoots.length > 0 ? (
+          <View style={styles.workspaceRootsWrap}>
+            {workspaceRoots.map((root) => (
+              <Chip
+                key={root}
+                label={formatWorkspaceRootLabel(root)}
+                selected={selectedWorkspaceRoot === root}
+                onPress={() => selectWorkspaceRoot(root)}
+                disabled={!canInteract}
+              />
+            ))}
+          </View>
+        ) : (
+          <View style={styles.workspaceRootsErrorRow}>
+            <Text style={styles.workspaceHint}>
+              {workspaceRootsError
+                ? `工作区根目录加载失败：${workspaceRootsError}。将使用网关默认工作区。`
+                : '未获取到工作区根目录，将使用网关默认工作区。'}
+            </Text>
+            {workspaceRootsError ? (
+              <TouchableOpacity
+                style={styles.statusRetryBtn}
+                onPress={() => void loadWorkspaceRoots()}
+                disabled={workspaceRootsLoading}
+                accessibilityRole="button"
+              >
+                <Text style={styles.retryLinkText}>重试根目录</Text>
+              </TouchableOpacity>
+            ) : null}
+          </View>
+        )}
+
+        {!accessToken || !gatewayUrl ? (
+          <Text style={styles.workspaceHint}>请先登录并连接网关后管理默认白名单。</Text>
+        ) : workspaceDefaultsLoading ||
+          (!workspaceDefaults && !workspaceDefaultsError && !workspaceRootsLoading) ? (
+          <View style={styles.workspaceLoadingRow}>
+            <ActivityIndicator size="small" color={colors.accent} />
+            <Text style={styles.workspaceHint}>加载默认白名单…</Text>
+          </View>
+        ) : workspaceDefaultsError ? (
+          <View style={styles.statusErrorBox}>
+            <Text style={styles.statusErrorText}>{workspaceDefaultsError}</Text>
+            <TouchableOpacity
+              style={styles.statusRetryBtn}
+              onPress={retryWorkspaceDefaults}
+              accessibilityRole="button"
+            >
+              <Text style={styles.retryLinkText}>重试</Text>
+            </TouchableOpacity>
+          </View>
+        ) : workspaceDefaults ? (
+          <>
+            <View style={styles.workspaceRootInfo}>
+              <Text style={styles.workspaceRootLabel} numberOfLines={2}>
+                生效根目录：{effectiveRoot ?? '—'}
+              </Text>
+              {workspaceRootSelection.workspaceRootFallback ? (
+                <Text style={styles.workspaceWarning}>
+                  所选工作区不在网关允许列表内，已回退到网关默认根；保存将写入上方生效根目录。
+                </Text>
+              ) : workspaceRootSelection.usingGatewayDefaultRoot ? (
+                <Text style={styles.workspaceHint}>未选择工作区，正在使用网关默认根目录。</Text>
+              ) : null}
+            </View>
+
+            {workspaceServerOptions.length === 0 ? (
+              <Text style={styles.workspaceHint}>暂无可配置的 MCP 服务器。</Text>
+            ) : (
+              <View style={styles.workspaceServerList}>
+                {workspaceServerOptions.map((option) => {
+                  const checked = workspaceDraftIds.includes(option.id);
+                  return (
+                    <View key={option.id} style={styles.workspaceServerRow}>
+                      <View style={styles.workspaceServerInfo}>
+                        <View style={styles.workspaceServerNameRow}>
+                          <Text style={styles.workspaceServerName} numberOfLines={1}>
+                            {option.name}
+                          </Text>
+                          {option.builtin ? (
+                            <View style={styles.readonlyBadge}>
+                              <Text style={styles.readonlyText}>内置</Text>
+                            </View>
+                          ) : null}
+                          {!option.enabled ? (
+                            <View style={styles.workspaceDisabledBadge}>
+                              <Text style={styles.workspaceDisabledBadgeText}>未启用</Text>
+                            </View>
+                          ) : null}
+                        </View>
+                        <Text style={styles.workspaceServerId} numberOfLines={1}>
+                          {option.id}
+                          {!option.enabled ? ' · 已关闭的服务器勾选后仍不可见' : ''}
+                        </Text>
+                      </View>
+                      <Switch
+                        value={checked}
+                        onValueChange={() => toggleWorkspaceDefaultServer(option.id)}
+                        disabled={!canInteract || !effectiveRoot}
+                        trackColor={{ true: colors.accent }}
+                      />
+                    </View>
+                  );
+                })}
+              </View>
+            )}
+
+            {workspaceDefaultsFeedback ? (
+              <Text
+                style={[
+                  styles.workspaceFeedback,
+                  workspaceDefaultsFeedback.kind === 'ok'
+                    ? styles.workspaceFeedbackOk
+                    : styles.workspaceFeedbackFail,
+                ]}
+              >
+                {workspaceDefaultsFeedback.message}
+              </Text>
+            ) : null}
+
+            {!effectiveRoot ? (
+              <Text style={styles.workspaceErrorText}>
+                缺少有效的工作区根目录，无法保存。请重新选择工作区或刷新后重试。
+              </Text>
+            ) : null}
+
+            <View style={styles.workspaceActionsRow}>
+              <Text style={styles.workspaceDirtyHint}>
+                {workspaceDirty
+                  ? '有未保存的修改'
+                  : `白名单中已有 ${workspaceDraftIds.length} 个服务器`}
+              </Text>
+              <TouchableOpacity
+                style={[styles.workspaceSaveBtn, saveDisabled && styles.disabledBtn]}
+                onPress={() => void saveWorkspaceDefaults()}
+                disabled={saveDisabled}
+                accessibilityRole="button"
+              >
+                {workspaceDefaultsSaving ? (
+                  <ActivityIndicator size="small" color={colors.white} />
+                ) : (
+                  <Text style={styles.workspaceSaveText}>保存默认白名单</Text>
+                )}
+              </TouchableOpacity>
+            </View>
+          </>
+        ) : (
+          <Text style={styles.workspaceHint}>暂无工作区默认配置。</Text>
+        )}
+      </View>
+    );
+  };
 
   const renderForm = () => {
     if (!formMode) return null;
@@ -440,11 +803,99 @@ export default function McpServiceScreen() {
               textAlignVertical="top"
               editable={!saving}
             />
-            {hasPreservedOAuth ? (
+            <View style={styles.oauthSection}>
+              <Text style={styles.oauthTitle}>OAuth 配置</Text>
               <Text style={styles.formHint}>
-                OAuth 配置将原样保留（移动端暂不支持编辑 OAuth）。
+                仅 SSE 服务生效。关闭时会移除现有 OAuth 配置并保存为 oauth: false。
               </Text>
-            ) : null}
+              <View style={styles.formSwitchRow}>
+                <Text style={styles.formSwitchLabel}>启用 OAuth 配置</Text>
+                <Switch
+                  value={formValues.oauthEnabled}
+                  onValueChange={(value) => updateForm('oauthEnabled', value)}
+                  disabled={saving}
+                  trackColor={{ true: colors.accent }}
+                />
+              </View>
+              {formValues.oauthEnabled ? (
+                <>
+                  <TextInput
+                    style={styles.input}
+                    placeholder="OAuth clientId（可选）"
+                    placeholderTextColor={colors.textSubtle}
+                    value={formValues.oauthClientId}
+                    onChangeText={(value) => updateForm('oauthClientId', value)}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    editable={!saving}
+                  />
+                  <TextInput
+                    style={styles.input}
+                    placeholder={
+                      hasExistingOAuthSecret
+                        ? 'Client Secret 已配置（留空保持不变）'
+                        : 'Client Secret（可选）'
+                    }
+                    placeholderTextColor={colors.textSubtle}
+                    value={formValues.oauthClientSecret}
+                    onChangeText={(value) => {
+                      updateForm('oauthClientSecret', value);
+                      if (value.trim().length > 0 && formValues.oauthClearSecret) {
+                        updateForm('oauthClearSecret', false);
+                      }
+                    }}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    secureTextEntry
+                    editable={!saving}
+                  />
+                  {hasExistingOAuthSecret ? (
+                    <>
+                      <View style={styles.formSwitchRow}>
+                        <Text style={styles.formSwitchLabel}>清除已保存的 Client Secret</Text>
+                        <Switch
+                          value={formValues.oauthClearSecret}
+                          onValueChange={(value) => {
+                            updateForm('oauthClearSecret', value);
+                            if (value && formValues.oauthClientSecret.trim().length > 0) {
+                              updateForm('oauthClientSecret', '');
+                            }
+                          }}
+                          disabled={saving || formValues.oauthClientSecret.trim().length > 0}
+                          trackColor={{ true: colors.accent }}
+                        />
+                      </View>
+                      <Text style={styles.formHint}>
+                        已保存的 Client Secret 不会回显；留空保持原值，填写新值将替换。
+                      </Text>
+                    </>
+                  ) : (
+                    <Text style={styles.formHint}>Client Secret 保存后不会回显。</Text>
+                  )}
+                  <TextInput
+                    style={styles.input}
+                    placeholder="OAuth scope（可选，如 read write）"
+                    placeholderTextColor={colors.textSubtle}
+                    value={formValues.oauthScope}
+                    onChangeText={(value) => updateForm('oauthScope', value)}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    editable={!saving}
+                  />
+                  <TextInput
+                    style={styles.input}
+                    placeholder="OAuth redirectUri（可选，合法 URL）"
+                    placeholderTextColor={colors.textSubtle}
+                    value={formValues.oauthRedirectUri}
+                    onChangeText={(value) => updateForm('oauthRedirectUri', value)}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    keyboardType="url"
+                    editable={!saving}
+                  />
+                </>
+              ) : null}
+            </View>
           </>
         ) : (
           <>
@@ -490,6 +941,9 @@ export default function McpServiceScreen() {
               textAlignVertical="top"
               editable={!saving}
             />
+            {hasPreservedOAuth && formValues.oauthEnabled ? (
+              <Text style={styles.formHint}>现有 OAuth 配置将原样保留（stdio 不使用 OAuth）。</Text>
+            ) : null}
           </>
         )}
 
@@ -573,6 +1027,7 @@ export default function McpServiceScreen() {
         : 'disconnected';
     const statusColor = MCP_STATUS_COLORS[connectionStatus];
     const isRetrying = retryingId === summary.id;
+    const oauthSummary = describeMcpOAuthConfig(item['oauth']);
 
     return (
       <View style={styles.serverCard}>
@@ -613,6 +1068,11 @@ export default function McpServiceScreen() {
             </View>
             {summary.timeoutMs !== null ? (
               <Text style={styles.serverMeta}>超时 {summary.timeoutMs}ms</Text>
+            ) : null}
+            {oauthSummary.configured ? (
+              <Text style={styles.oauthMeta} numberOfLines={4}>
+                {formatMcpOAuthSummary(oauthSummary)}
+              </Text>
             ) : null}
             {statusEntry?.error && connectionStatus === 'error' ? (
               <Text style={styles.serverError} numberOfLines={2}>
@@ -793,6 +1253,7 @@ export default function McpServiceScreen() {
                     </TouchableOpacity>
                   </View>
                 ) : null}
+                {renderWorkspaceDefaultsSection()}
                 {servers.length > 0 ? (
                   <View style={styles.sectionHeaderRow}>
                     <Text style={styles.sectionTitle}>用户服务</Text>
@@ -953,6 +1414,14 @@ const styles = StyleSheet.create({
     paddingVertical: 2,
   },
   formSwitchLabel: { ...textPresets.body, color: colors.textStrong },
+  oauthSection: {
+    gap: 8,
+    borderTopWidth: 1,
+    borderTopColor: colors.lineSubtle,
+    paddingTop: 8,
+  },
+  oauthTitle: { ...textPresets.label, color: colors.textStrong },
+  oauthMeta: { ...textPresets.caption, color: colors.aux, lineHeight: 17 },
   formErrors: {
     backgroundColor: colors.dangerMuted,
     borderRadius: radii.md,
@@ -1112,4 +1581,87 @@ const styles = StyleSheet.create({
     borderColor: colors.lineDefault,
   },
   readonlyText: { ...textPresets.caption, color: colors.textMuted, fontSize: 10 },
+
+  workspaceCard: {
+    marginBottom: 12,
+    backgroundColor: colors.surface1,
+    borderRadius: radii.lg,
+    borderWidth: 1,
+    borderColor: colors.lineDefault,
+    padding: 12,
+    gap: 10,
+  },
+  workspaceHeader: { gap: 4 },
+  workspaceTitleRow: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  workspaceTitle: { ...textPresets.label, color: colors.textStrong },
+  workspaceSubtitle: { ...textPresets.caption, color: colors.textMuted, lineHeight: 17 },
+  workspaceRootsWrap: { flexDirection: 'row', flexWrap: 'wrap', gap: 6 },
+  workspaceRootsErrorRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  workspaceLoadingRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  workspaceHint: { ...textPresets.caption, color: colors.textMuted, flexShrink: 1 },
+  workspaceWarning: { ...textPresets.caption, color: colors.warning },
+  workspaceErrorText: { ...textPresets.caption, color: colors.danger },
+  workspaceRootInfo: { gap: 2 },
+  workspaceRootLabel: { ...textPresets.caption, color: colors.textDefault },
+  workspaceServerList: { gap: 6 },
+  workspaceServerRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    backgroundColor: colors.surface2,
+    borderRadius: radii.md,
+    borderWidth: 1,
+    borderColor: colors.lineDefault,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+  },
+  workspaceServerInfo: { flex: 1, gap: 2 },
+  workspaceServerNameRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: 6,
+  },
+  workspaceServerName: {
+    ...textPresets.body,
+    color: colors.textStrong,
+    fontWeight: '600',
+    flexShrink: 1,
+  },
+  workspaceServerId: { ...textPresets.caption, color: colors.textMuted },
+  workspaceDisabledBadge: {
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: radii.sm,
+    backgroundColor: colors.warningMuted,
+    borderWidth: 1,
+    borderColor: colors.warningBorder,
+  },
+  workspaceDisabledBadgeText: { ...textPresets.caption, color: colors.warning, fontSize: 10 },
+  workspaceFeedback: { ...textPresets.caption },
+  workspaceFeedbackOk: { color: colors.success },
+  workspaceFeedbackFail: { color: colors.danger },
+  workspaceActionsRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  workspaceDirtyHint: { ...textPresets.caption, color: colors.textMuted, flex: 1 },
+  workspaceSaveBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    minWidth: 120,
+    height: 36,
+    paddingHorizontal: 12,
+    borderRadius: radii.md,
+    backgroundColor: colors.accent,
+  },
+  workspaceSaveText: { ...textPresets.caption, color: colors.white, fontWeight: '600' },
 });

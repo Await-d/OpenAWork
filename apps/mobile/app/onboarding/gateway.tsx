@@ -11,7 +11,6 @@ import {
   Platform,
 } from 'react-native';
 import { router } from 'expo-router';
-import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as SecureStore from 'expo-secure-store';
 import { Ionicons } from '@expo/vector-icons';
 import { isGatewayHealthy, login, loginWithPairingToken } from '@openAwork/web-client';
@@ -20,6 +19,8 @@ import {
   useAuthStore,
   DEFAULT_MOBILE_GATEWAY_URL,
 } from '../../src/store/auth';
+import { resolveLoginGatewayUrl } from '../../src/onboarding/first-run';
+import { completeLoginOnboarding } from '../../src/onboarding/onboarding-storage';
 import { Screen } from '../../src/components/Screen';
 import { colors } from '../../src/theme/colors';
 import { radii } from '../../src/theme/radii';
@@ -39,10 +40,12 @@ type LoginMethod = 'pairing' | 'password';
 
 /** 连接已有网关 — 输入 URL → 健康检查 → 配对码或账号密码登录 */
 export default function GatewayConnectScreen() {
-  const { setGatewayUrl, setTokens, setUserEmail } = useAuthStore();
+  const { gatewayUrl: storedGatewayUrl, setGatewayUrl, setTokens, setUserEmail } = useAuthStore();
 
   const [step, setStep] = useState<'url' | 'health' | 'login'>('url');
-  const [gatewayUrl, setGatewayUrlInput] = useState(DEFAULT_MOBILE_GATEWAY_URL);
+  const [gatewayUrl, setGatewayUrlInput] = useState(() =>
+    resolveLoginGatewayUrl(storedGatewayUrl, DEFAULT_MOBILE_GATEWAY_URL),
+  );
   const [loginMethod, setLoginMethod] = useState<LoginMethod>('pairing');
 
   // 配对码
@@ -73,6 +76,7 @@ export default function GatewayConnectScreen() {
       setLoading(false);
       return;
     }
+    setStep('health');
     try {
       const ok = await isGatewayHealthy(url, { timeoutMs: 5000 });
       if (ok) {
@@ -81,10 +85,12 @@ export default function GatewayConnectScreen() {
         setStep('login');
       } else {
         setHealthStatus('error');
+        setStep('url');
         setError(`无法连接到 ${url}，请检查网关是否已启动`);
       }
     } catch (err) {
       setHealthStatus('error');
+      setStep('url');
       const msg = err instanceof Error ? err.message : '无法连接到网关';
       setError(`${msg}（${url}）`);
     } finally {
@@ -121,8 +127,8 @@ export default function GatewayConnectScreen() {
         await setTokens(data.accessToken, data.refreshToken);
         const expiresMs = data.expiresIn ? parseExpIn(data.expiresIn) : 15 * 60 * 1000;
         await SecureStore.setItemAsync('openwork_token_expires_at', String(Date.now() + expiresMs));
-        await AsyncStorage.setItem('onboarded', 'true');
-        router.replace('/home');
+        const destination = await completeLoginOnboarding();
+        router.replace(destination);
       } catch (apiErr) {
         const msg = apiErr instanceof Error ? apiErr.message : '配对登录失败';
         throw new Error(`${msg}（${url}）`);
@@ -156,8 +162,8 @@ export default function GatewayConnectScreen() {
       await setUserEmail(email.trim());
       const expiresMs = data.expiresIn ? parseExpIn(data.expiresIn) : 15 * 60 * 1000;
       await SecureStore.setItemAsync('openwork_token_expires_at', String(Date.now() + expiresMs));
-      await AsyncStorage.setItem('onboarded', 'true');
-      router.replace('/home');
+      const destination = await completeLoginOnboarding();
+      router.replace(destination);
     } catch (err) {
       const msg = err instanceof Error ? err.message : '登录失败';
       setError(`${msg}（${url}）`);
@@ -171,7 +177,13 @@ export default function GatewayConnectScreen() {
       <ScrollView style={styles.container} contentContainerStyle={styles.content}>
         {/* Header */}
         <View style={styles.headerRow}>
-          <TouchableOpacity onPress={() => router.back()} style={styles.backBtn}>
+          <TouchableOpacity
+            onPress={() => {
+              if (router.canGoBack()) router.back();
+              else router.replace('/connection');
+            }}
+            style={styles.backBtn}
+          >
             <Ionicons name="arrow-back" size={18} color={colors.textDefault} />
           </TouchableOpacity>
           <Text style={styles.headerTitle}>连接已有网关</Text>

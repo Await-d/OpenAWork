@@ -37,6 +37,8 @@ export interface SubagentDetail extends AgentActivity {
 
 export interface SubagentIntervention {
   subagentId: string;
+  /** 子代理会话 id；interrupt 可按任务 id 取消，inject / redirect 依赖它投递。 */
+  childSessionId?: string;
   message: string;
   action: 'inject' | 'interrupt' | 'redirect';
 }
@@ -138,6 +140,7 @@ export function SubagentDetailModal({ detail, onClose, onIntervene }: SubagentDe
 
   if (!detail) return null;
 
+  const canIntervene = Boolean(onIntervene) && detail.status === 'running';
   const duration =
     detail.startedAt && detail.finishedAt
       ? `${((detail.finishedAt - detail.startedAt) / 1000).toFixed(1)}s`
@@ -193,7 +196,7 @@ export function SubagentDetailModal({ detail, onClose, onIntervene }: SubagentDe
           >
             <Text style={[styles.tabText, tab === 'meta' && styles.tabTextActive]}>详细信息</Text>
           </TouchableOpacity>
-          {onIntervene ? (
+          {canIntervene ? (
             <TouchableOpacity
               style={[styles.tab, tab === 'intervene' && styles.tabActive]}
               onPress={() => setTab('intervene')}
@@ -222,7 +225,7 @@ export function SubagentDetailModal({ detail, onClose, onIntervene }: SubagentDe
               renderItem={({ item }) => <SubagentMsgRow msg={item} />}
             />
           )
-        ) : tab === 'intervene' ? (
+        ) : tab === 'intervene' && canIntervene ? (
           <KeyboardAvoidingView
             style={{ flex: 1 }}
             behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
@@ -309,6 +312,7 @@ export function SubagentDetailModal({ detail, onClose, onIntervene }: SubagentDe
                   setSending(true);
                   void onIntervene({
                     subagentId: detail.id,
+                    ...(detail.sessionId ? { childSessionId: detail.sessionId } : {}),
                     message: interventionMsg.trim(),
                     action: selectedAction,
                   })
@@ -316,7 +320,14 @@ export function SubagentDetailModal({ detail, onClose, onIntervene }: SubagentDe
                       setInterventionMsg('');
                       if (selectedAction === 'interrupt') onClose();
                     })
-                    .catch(() => Alert.alert('干预失败', '请稍后重试'))
+                    .catch((error: unknown) =>
+                      Alert.alert(
+                        '干预失败',
+                        error instanceof Error && error.message.trim().length > 0
+                          ? error.message
+                          : '请稍后重试',
+                      ),
+                    )
                     .finally(() => setSending(false));
                 }}
               >
