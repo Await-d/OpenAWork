@@ -83,12 +83,12 @@ export function buildBackgroundTaskNotFoundMessage(input: {
   );
   const lines = [
     `后台任务 ${input.reference} 在会话 ${input.sessionId} 中不存在。`,
-    `注意：${input.reference} 看起来是子会话 ID。task_id / taskId / runId 必须传任务图主键（task.id）；子会话 ID（sessionID）只用于关联，不能直接当 task_id 使用。`,
+    `注意：可传任务图主键（task_id / taskId / runId）或子会话 ID（session_id / sessionId / sessionID），工具都会自动解析到对应任务；若仍找不到，请从下面列出的可用任务中选择。`,
   ];
 
   if (tasks.length === 0) {
     lines.push(
-      '当前会话没有任何后台任务记录。若只是想查看子代理结果，请等待子代理完成通知，或直接读取子会话内容，不要用子会话 ID 调 background_output。',
+      '当前会话没有任何后台任务记录。若只是想查看子代理结果，请等待子代理完成通知，或直接读取子会话内容。',
     );
     return lines.join('\n');
   }

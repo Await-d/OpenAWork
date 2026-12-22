@@ -8,6 +8,7 @@ import {
   parseStoredImageGenerationDefaults,
 } from '../provider/provider-config.js';
 import { resolveModelRouteFromProvider } from '../provider/model-router.js';
+import { loadGlobalUpstreamPrefixRules } from '../provider/upstream-prefix-rules-store.js';
 import { resolveImageGenerationDefaults } from '../image-generation/image-generation-schema.js';
 import {
   generateImagesWithOpenAi,
@@ -197,6 +198,7 @@ export async function executeGenerateImageTool(input: {
     imageProviderConfig.provider,
     imageProviderConfig.modelId,
     { maxTokens: 1, temperature: 1 },
+    { globalUpstreamPrefixRules: loadGlobalUpstreamPrefixRules(userId) },
   );
 
   try {

@@ -79,6 +79,8 @@ export function buildAgentParameters(name: string): ToolParameters | undefined {
               'in_progress',
               'deleted',
             ],
+            description:
+              '任务图状态；改为 cancelled 只更新图记录，不会中止子会话。停止子代理请调用 background_cancel。',
           },
           parentTaskId: { type: 'string' },
           parentID: { type: 'string', description: 'parentTaskId 的旧别名。' },
@@ -118,20 +120,22 @@ export function buildAgentParameters(name: string): ToolParameters | undefined {
           },
           prompt: {
             type: 'string',
-            description: '传给 agent 的完整详细 prompt。Prompt **必须是英文**。',
+            description:
+              '传给 agent 的完整详细 prompt。Prompt **必须是英文**。续跑 / 注入时也是追加消息的正文。',
           },
           subagent_type: {
             type: 'string',
             description:
-              '未传 category 时必填。**不要**同时传 category 和 subagent_type。常用选型：explore（代码库内搜索定位）/ librarian（代码库与官方文档检索、实现示例）/ scout（外部依赖源码、上游仓库与第三方文档的只读研究）/ web-researcher（联网新闻、资讯与公开网页检索；多来源交叉比对，只读）/ oracle·metis·momus（只读顾问与计划审查）。**联网资讯/新闻检索派 web-researcher，不要派 scout**。其他内置或自定义 agent 也可直接传 id;若只想按任务性质选执行风格,请改用 category。',
+              '新建时必填（与 category 二选一，不能同时传）；传 session_id / task_id 续跑时可省略，自动沿用已有子代理类型。常用选型：explore（代码库内搜索定位）/ librarian（代码库与官方文档检索、实现示例）/ scout（外部依赖源码、上游仓库与第三方文档的只读研究）/ web-researcher（联网新闻、资讯与公开网页检索；多来源交叉比对，只读）/ oracle·metis·momus（只读顾问与计划审查）。**联网资讯/新闻检索派 web-researcher，不要派 scout**。其他内置或自定义 agent 也可直接传 id;若只想按任务性质选执行风格,请改用 category。',
           },
           category: {
             type: 'string',
-            description: `未传 subagent_type 时必填。**不要**同时传 category 和 subagent_type。可选：${Object.keys(FROZEN_CATEGORY_DESCRIPTIONS).join(' / ')}。`,
+            description: `新建时必填（与 subagent_type 二选一）；传 session_id / task_id 续跑时可省略，自动沿用已有子代理类型。**不要**同时传 category 和 subagent_type。可选：${Object.keys(FROZEN_CATEGORY_DESCRIPTIONS).join(' / ')}。`,
           },
           load_skills: {
             type: 'array',
-            description: '要注入的 skill 名称列表。必填——不需要时传 [] 。',
+            description:
+              '要注入的 skill 名称列表。必填——不需要时传 [] 。续跑时可省略，默认沿用已有子会话的 requestedSkills。',
             items: { type: 'string' },
           },
           run_in_background: {
@@ -141,11 +145,12 @@ export function buildAgentParameters(name: string): ToolParameters | undefined {
           },
           session_id: {
             type: 'string',
-            description: '要继续的已有 Task 会话',
+            description:
+              '要继续 / 复活 / 注入的已有子会话 ID（传此字段时可省略 subagent_type / category；若子代理正在运行，prompt 会作为追加消息注入其对话队列，可多次调用注入多条）。',
           },
           task_id: {
             type: 'string',
-            description: '现有子任务/会话的旧恢复-任务-id 别名',
+            description: '要续跑 / 注入的已有任务 ID（与 session_id 等效，传其一即可）。',
           },
           command: {
             type: 'string',
@@ -338,6 +343,100 @@ export function buildAgentParameters(name: string): ToolParameters | undefined {
           },
         },
         required: ['phase', 'note'],
+        additionalProperties: false,
+      };
+    case 'bot_ask':
+      return {
+        type: 'object',
+        properties: {
+          toBot: {
+            type: 'string',
+            minLength: 1,
+            maxLength: 200,
+            description: '目标 Bot 的 id 或名称（同账号内精确匹配）。',
+          },
+          kind: {
+            type: 'string',
+            enum: ['question', 'handoff', 'status'],
+            description: '请求类型：question / handoff / status。',
+          },
+          subject: {
+            type: 'string',
+            maxLength: 500,
+            description: '请求主题。',
+          },
+          body: {
+            type: 'string',
+            minLength: 1,
+            maxLength: 20_000,
+            description: '请求正文。',
+          },
+          parentRequestId: {
+            type: 'string',
+            minLength: 1,
+            maxLength: 200,
+            description: '父请求 id（可选，请求链最多 4 层）。',
+          },
+        },
+        required: ['toBot', 'kind', 'subject', 'body'],
+        additionalProperties: false,
+      };
+    case 'bot_reply':
+      return {
+        type: 'object',
+        properties: {
+          requestId: {
+            type: 'string',
+            minLength: 1,
+            maxLength: 200,
+            description: '要回复的请求 id。',
+          },
+          body: {
+            type: 'string',
+            minLength: 1,
+            maxLength: 20_000,
+            description: '回复正文。',
+          },
+        },
+        required: ['requestId', 'body'],
+        additionalProperties: false,
+      };
+    case 'bot_inbox':
+      return {
+        type: 'object',
+        properties: {
+          status: {
+            type: 'string',
+            enum: ['pending', 'answered', 'expired', 'denied'],
+            description: '按状态过滤（可选）。',
+          },
+          limit: {
+            type: 'integer',
+            minimum: 1,
+            maximum: 100,
+            description: '最多返回条数（1–100）。',
+          },
+        },
+        required: [],
+        additionalProperties: false,
+      };
+    case 'bot_memory_replace':
+      return {
+        type: 'object',
+        properties: {
+          memory: {
+            type: 'string',
+            minLength: 1,
+            maxLength: 100_000,
+            description: '新的 MEMORY.md 全文。',
+          },
+          reason: {
+            type: 'string',
+            maxLength: 500,
+            description: '变更原因（可选）。',
+          },
+        },
+        required: ['memory'],
         additionalProperties: false,
       };
     default:

@@ -13,6 +13,7 @@ import { extractBufferFromDataUrl } from '../media/media-artifact.js';
 import { getArtifactById } from '../session/artifact-content-store.js';
 import { getProviderConfigForSelection } from '../provider/provider-config.js';
 import { resolveModelRoute, resolveModelRouteFromProvider } from '../provider/model-router.js';
+import { loadGlobalUpstreamPrefixRules } from '../provider/upstream-prefix-rules-store.js';
 import type { UpstreamProtocol } from '../routes/upstream-protocol.js';
 import {
   runUpstreamGenerate,
@@ -607,12 +608,17 @@ export async function resolveLookAtRoute(
       (model) => model.id === providerConfig.modelId,
     );
     return {
-      route: resolveModelRouteFromProvider(providerConfig.provider, providerConfig.modelId, {
-        maxTokens: resolveInnerMaxTokens(modelConfig?.maxOutputTokens),
-        variant: delegatedModel?.variant ?? managedLooker?.variant,
-        systemPrompt,
-        temperature: 0.2,
-      }),
+      route: resolveModelRouteFromProvider(
+        providerConfig.provider,
+        providerConfig.modelId,
+        {
+          maxTokens: resolveInnerMaxTokens(modelConfig?.maxOutputTokens),
+          variant: delegatedModel?.variant ?? managedLooker?.variant,
+          systemPrompt,
+          temperature: 0.2,
+        },
+        { globalUpstreamPrefixRules: loadGlobalUpstreamPrefixRules(userId) },
+      ),
       providerId: providerConfig.provider.id,
       modelId: providerConfig.modelId,
     };

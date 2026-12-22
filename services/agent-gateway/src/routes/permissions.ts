@@ -219,57 +219,9 @@ export function cancelPendingPermissionRequestsByClientRequest(input: {
   return transitionedCount;
 }
 
-/**
- * 按会话把 pending/deciding 权限请求置为终态（rejected）——快速停止子代理专用原语。
- *
- * 与 `cancelPendingPermissionRequestsByClientRequest` 的区别（因此不可复用）：
- *   - 不做回合筛选，直接清扫该会话全部待处理权限请求；
- *   - `deciding`（父代理自动决策进行中）也必须一并作废，否则被停止的子会话会永远停在 paused；
- *   - 不触碰 team resume 注册（停止子代理不等价于回退回合）。
- *
- * 返回被置终态的请求数；无匹配行时返回 0（重复调用幂等）。
- */
-export function cancelPendingPermissionRequestsForSession(input: {
-  sessionId: string;
-  userId: string;
-}): number {
-  if (!ownsSession(input.sessionId, input.userId)) {
-    return 0;
-  }
-
-  const requests = sqliteAll<PermissionRequestRow>(
-    `SELECT id, session_id, tool_name, scope, reason, risk_level, preview_action, status, decision, request_payload_json, expires_at, always_json, created_at
-     FROM permission_requests
-     WHERE session_id = ? AND status IN ('pending', 'deciding')
-     ORDER BY created_at ASC`,
-    [input.sessionId],
-  );
-
-  let transitionedCount = 0;
-  for (const request of requests) {
-    const changes = sqliteRunWithChanges(
-      `UPDATE permission_requests
-       SET status = 'rejected', decision = 'reject', updated_at = datetime('now')
-       WHERE id = ? AND session_id = ? AND status IN ('pending', 'deciding')`,
-      [request.id, input.sessionId],
-    );
-    if (changes === 0) {
-      continue;
-    }
-
-    transitionedCount += changes;
-    const requestClientRequestId = parsePermissionRequestClientRequestId(
-      request.request_payload_json,
-    );
-    publishSessionRunEvent(
-      input.sessionId,
-      createPermissionRepliedEvent({ requestId: request.id, decision: 'reject' }),
-      requestClientRequestId ? { clientRequestId: requestClientRequestId } : undefined,
-    );
-  }
-
-  return transitionedCount;
-}
+// 实现已下沉到叶子模块（避免 task-background → routes/permissions → stream → tool-sandbox 运行时环）；
+// 此处 re-export 保持既有导入面不变。
+export { cancelPendingPermissionRequestsForSession } from '../session/session-pending-interaction-cleanup.js';
 
 export async function permissionsRoutes(app: FastifyInstance): Promise<void> {
   app.get(

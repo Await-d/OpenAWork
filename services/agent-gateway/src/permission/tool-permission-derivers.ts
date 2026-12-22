@@ -13,6 +13,7 @@
  * 规则求值、权限阶梯、审批落库与事件发布仍由 `tool-sandbox.ts` 的
  * `ensurePermissionForTool` 负责，本模块不参与。
  */
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { WORKSPACE_ROOT } from '../infra/db.js';
 import { logGatewayWarn } from '../infra/gateway-logger.js';
@@ -62,7 +63,7 @@ export interface PermissionRequestContext {
   /**
    * 待执行内容的原文预览（目前只有 `run_code` / PTC 会填）。
    *
-   * 与 `scope` 分开：scope 是权限匹配键（`run_code:<代码前 120 字符>`），既不适合
+   * 与 `scope` 分开：scope 是权限匹配键（`run_code:<整段代码指纹>`），既不适合
    * 当展示文本也读不全；而批准一段会写文件 / 跑命令的脚本时，审批人必须能读到
    * 代码本身。不填时弹窗不渲染代码块（其它工具不适用）。
    */
@@ -639,6 +640,54 @@ const sessionCheckpointPermissionDeriver: ToolPermissionDeriver = (ctx) => ({
   always: ['*'],
 });
 
+/**
+ * Bot 间对话工具（bot_ask / bot_reply / bot_inbox）：
+ * 会写 bot_requests 并可能唤醒其他 Bot 运行，按写工具默认 ask；
+ * 不设置 `approvalDefault: 'allow'`，避免绕过 `session` 类别的 deny / ask 规则。
+ */
+const botAskPermissionDeriver: ToolPermissionDeriver = (ctx) => {
+  const target = typeof ctx.rawInput['toBot'] === 'string' ? ctx.rawInput['toBot'] : 'unknown';
+  return {
+    scope: `bot_request:ask:${target}`,
+    reason: '向其他 Bot 发送请求',
+    riskLevel: 'medium',
+    previewAction: `向 Bot ${target} 发送请求`,
+    always: ['*'],
+  };
+};
+
+const botReplyPermissionDeriver: ToolPermissionDeriver = (ctx) => {
+  const requestId =
+    typeof ctx.rawInput['requestId'] === 'string' ? ctx.rawInput['requestId'] : 'unknown';
+  return {
+    scope: `bot_request:reply:${requestId}`,
+    reason: '回复 Bot 请求',
+    riskLevel: 'medium',
+    previewAction: `回复 Bot 请求 ${requestId}`,
+    always: ['*'],
+  };
+};
+
+const botInboxPermissionDeriver: ToolPermissionDeriver = (ctx) => ({
+  scope: `bot:${ctx.sessionId}:inbox`,
+  reason: '查看 Bot 请求收件箱',
+  riskLevel: 'low',
+  previewAction: '查看 Bot 请求收件箱',
+  always: ['*'],
+});
+
+/**
+ * Bot 记忆写回工具（bot_memory_replace）：会覆写 Bot 的 MEMORY.md（自动留存历史版本），
+ * 按写工具默认 ask。
+ */
+const botMemoryReplacePermissionDeriver: ToolPermissionDeriver = (ctx) => ({
+  scope: `bot:${ctx.sessionId}:memory`,
+  reason: '替换 Bot 长期记忆',
+  riskLevel: 'medium',
+  previewAction: '替换 Bot 长期记忆（MEMORY.md）',
+  always: ['*'],
+});
+
 const mcpCallPermissionDeriver: ToolPermissionDeriver = (ctx) => {
   const parsed = parseMcpCallRawInput(ctx.rawInput);
   if (!parsed.ok) {
@@ -1157,12 +1206,16 @@ function runCodePermissionDeriver(ctx: ToolPermissionDerivationContext): Permiss
         : '执行 run_code（只读子工具）';
 
   return {
-    scope: `run_code:${code.slice(0, 120)}`,
+    // PTC 专属作用域：用整段代码的 sha256 而不是源码前 120 字符。
+    // 前缀截断有两个问题：① 两段开头相同的不同脚本会共享 scope（批准 A 等于
+    // 批准 B）；② 源码里的 `;` / `|` / 反引号会被 `scopeCoveredByPatterns` 当成
+    // shell 语句拆段，导致 `run_code:*` 授权对大多数脚本匹配失败。
+    scope: `run_code:${createHash('sha256').update(code).digest('hex')}`,
     reason: reasonParts.join('；'),
     riskLevel: sideEffectNames.length > 0 ? 'high' : 'medium',
     previewAction,
     // 代码原文：`previewAction` 只说「含 N 类有副作用子工具」，审批人看不到要批准的
-    // 到底是什么；`scope` 又只有 120 字符。两者都不能代替它。
+    // 到底是什么；`scope` 是权限匹配键（指纹），两者都不能代替它。
     ...(code.length > 0
       ? {
           codePreview:
@@ -1171,14 +1224,15 @@ function runCodePermissionDeriver(ctx: ToolPermissionDerivationContext): Permiss
               : code,
         }
       : {}),
-    // **不给「永久允许」**：`*` 在 run_code 上等于「任意脚本」——代码能调任意工具，
-    // 所以它比 write 类工具的「所有文件」宽得多（前端会把 `*` 放进「同子命令」档，
-    // 而那是 UI 默认选中的最宽档）。而精确档存的是 `run_code:<代码前 120 字符>`，
-    // 代码几乎不可能逐字重复，因此「永久允许」在这个工具上**只有负收益**：
-    // 精确档永不命中（等于没放行），通配档命中全部（含下一段 `rm -rf /`）。
-    // 只保留「仅本次」——批准后 `replayBlockedToolCalls` 靠精确 scope 匹配续跑，
-    // 与 `always` 无关，所以这不影响「一次批准跑完整段脚本」的 PTC 核心体验。
-    always: [],
+    // PTC 专属放宽档：固定 `run_code:*`（只覆盖 run_code，不是任意工具的 `*`）。
+    //
+    // 之前这里返回 `always: []`，本意是避免把 `*` 当成「任意脚本」默认放行；但
+    // 前端 `resolveAlwaysPatterns` 在 `always` 为空时会回退到原始 scope，而 scope
+    // 是几乎不会逐字重复的代码指纹 —— 于是「本会话允许 / 永久允许」存进去的是一条
+    // 永不命中的授权，每段新脚本都会重新申请。现在由前端给 PTC 渲染专属档位
+    // （「仅本次代码」/「所有 PTC 调用」），`run_code:*` 让 session/permanent 真正
+    // 覆盖后续 PTC 脚本，同时不会把权限扩大到 `code_exec` 之外的类别。
+    always: ['run_code:*'],
   };
 }
 
@@ -1257,6 +1311,10 @@ const TOOL_PERMISSION_DERIVERS: Readonly<Record<string, ToolPermissionDeriver>> 
   lsp_touch: lspTouchPermissionDeriver,
   session_rename: sessionRenamePermissionDeriver,
   session_checkpoint: sessionCheckpointPermissionDeriver,
+  bot_ask: botAskPermissionDeriver,
+  bot_reply: botReplyPermissionDeriver,
+  bot_inbox: botInboxPermissionDeriver,
+  bot_memory_replace: botMemoryReplacePermissionDeriver,
   mcp_call: mcpCallPermissionDeriver,
   [MCP_MANAGE_SERVERS_TOOL_NAME]: mcpManageServersPermissionDeriver,
   [MEMORY_MANAGE_TOOL_NAME]: memoryManagePermissionDeriver,

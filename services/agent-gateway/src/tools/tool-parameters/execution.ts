@@ -200,10 +200,15 @@ export function buildExecutionParameters(name: string): ToolParameters | undefin
           task_id: {
             type: 'string',
             description:
-              '后台任务 id（task_id / taskId / runId 中传其一）。优先传子代理通知标签里的 task 主键；若手上只有子代理通知里的 sessionID，也可直接传入，工具会自动按子会话反查对应任务。',
+              '后台任务 id（task_id / taskId / runId / session_id / sessionId 中传其一）。优先传子代理通知标签里的 task 主键；也可直接传子会话的 session_id / sessionId 或通知里的 sessionID，工具会自动按子会话反查对应任务。',
           },
           taskId: { type: 'string', description: 'task_id 的别名。' },
           runId: { type: 'string', description: '后台任务的 run id 别名。' },
+          session_id: {
+            type: 'string',
+            description: '子代理子会话 ID（与 task_id 等效，自动按子会话反查对应任务）。',
+          },
+          sessionId: { type: 'string', description: 'session_id 的别名。' },
           block: {
             type: 'boolean',
             description: '是否等任务结束后再返回',
@@ -253,13 +258,19 @@ export function buildExecutionParameters(name: string): ToolParameters | undefin
         properties: {
           taskId: {
             type: 'string',
-            description: '要取消的任务 id。all=false 时 taskId / task_id / runId 中传其一。',
+            description:
+              '要取消的任务 id 或子会话 ID。all=false 时 taskId / task_id / runId / session_id / sessionId 中传其一。',
           },
           task_id: { type: 'string', description: 'taskId 的别名。' },
           runId: { type: 'string', description: '后台任务的 run id 别名。' },
+          session_id: {
+            type: 'string',
+            description: '子代理子会话 ID（与 taskId 等效，停止该子代理对话）。',
+          },
+          sessionId: { type: 'string', description: 'session_id 的别名。' },
           all: {
             type: 'boolean',
-            description: 'true 时取消本会话下所有可取消的后台子任务。',
+            description: 'true 时取消本会话下所有可取消的后台子任务（含运行中 / 暂停中的子代理）。',
           },
         },
         required: [],

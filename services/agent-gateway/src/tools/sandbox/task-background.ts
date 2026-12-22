@@ -11,9 +11,19 @@ import type { RunEvent } from '@openAwork/shared';
 import { sqliteGet, sqliteRun } from '../../infra/db.js';
 import { logGatewayWarn } from '../../infra/gateway-logger.js';
 import {
+  appendSessionMessageV2,
   getSessionMessageByRequestId,
   listSessionMessagesV2 as listSessionMessages,
 } from '../../message/message-v2-adapter.js';
+import {
+  clearComposerQueue,
+  listComposerQueueItems,
+  removeComposerQueueItem,
+} from '../../session/composer-queue-store.js';
+import {
+  cancelPendingPermissionRequestsForSession,
+  cancelPendingQuestionRequestsForSession,
+} from '../../session/session-pending-interaction-cleanup.js';
 import {
   stopAnyInFlightStreamRequestForSession,
   stopInFlightStreamRequest,
@@ -41,6 +51,7 @@ import {
   getTaskChildFirstResponseRetryMaxRetries,
   getTaskChildFirstResponseTimeoutMs,
   isChildSessionFirstResponseEvent,
+  isSubagentInjectionRequestIdForSession,
   loadTaskGraphForSession,
   mapTaskStatusToToolOutputStatus,
   readChildSessionTerminalReason,
@@ -142,7 +153,10 @@ export async function reconcileResumedTaskChildSession(input: {
   if (
     input.clientRequestId &&
     childClientRequestId &&
-    input.clientRequestId !== childClientRequestId
+    input.clientRequestId !== childClientRequestId &&
+    // 注入续跑使用独立请求键（不能复用原键，否则覆盖首轮用户消息）；它在审批 / 提问
+    // 续跑后仍需允许结算，否则任务会永远停在 running。
+    !isSubagentInjectionRequestIdForSession(input.clientRequestId, input.childSessionId)
   ) {
     return;
   }
@@ -398,6 +412,17 @@ export async function cancelBackgroundTaskEntry(input: {
     "UPDATE sessions SET state_status = 'idle', updated_at = datetime('now') WHERE id = ? AND user_id = ?",
     [childSessionId, input.userId],
   );
+  // 与 `terminateChildSession` 对齐：写终态原因并清理待审批 / 待提问交互与注入队列。
+  // 缺了这些，`background_cancel` 取消暂停中的子代理后会残留 pending 交互（下次
+  // reconcile 又把状态掰回 paused），且已取消子会话可能被迟到的批准 / 回答复活。
+  writeChildSessionTerminalReason({
+    childSessionId,
+    reason,
+    userId: input.userId,
+  });
+  cancelPendingPermissionRequestsForSession({ sessionId: childSessionId, userId: input.userId });
+  cancelPendingQuestionRequestsForSession({ sessionId: childSessionId, userId: input.userId });
+  clearComposerQueue({ sessionId: childSessionId, userId: input.userId });
   const stopped = await stopAnyInFlightStreamRequestForSession({
     sessionId: childSessionId,
     userId: input.userId,
@@ -762,6 +787,36 @@ function isIgnorableChildFinalizeError(error: unknown): boolean {
   );
 }
 
+interface QueuedSubagentInjection {
+  id: string;
+  text: string;
+}
+
+/**
+ * 取出子会话队列中下一条待注入消息（steering 优先，其余按 FIFO）。
+ *
+ * 注入走 composer 队列（与用户「立刻发送」同一套 steering 机制），但子会话没有
+ * 客户端消费者：若当前回合结束前没碰到工具边界，由 `finalizeChildTaskRun` 在这里
+ * 取出并续跑下一轮，保证「多次注入」不丢消息，也不会被 auto-run 当成普通会话起轮。
+ */
+function takeNextQueuedSubagentMessage(
+  childSessionId: string,
+  userId: string,
+): QueuedSubagentInjection | null {
+  const items = listComposerQueueItems({ sessionId: childSessionId, userId });
+  if (items.length === 0) {
+    return null;
+  }
+  const next = items.find((item) => item.deliveryMode === 'steering') ?? items[0];
+  if (!next) {
+    return null;
+  }
+  if (!removeComposerQueueItem({ itemId: next.id, sessionId: childSessionId, userId })) {
+    return null;
+  }
+  return { id: next.id, text: next.text };
+}
+
 export async function finalizeChildTaskRunSafely(
   input: Parameters<typeof finalizeChildTaskRun>[0],
 ): Promise<void> {
@@ -797,6 +852,7 @@ async function finalizeChildTaskRun(input: {
   // 后写者会整条覆盖前者的 task。锁只覆盖图读写；会唤醒父会话（可能跑完整轮）
   // 的 `deliverTaskCompletion` 收集到锁外依次执行。
   const pendingDeliveries: Array<() => Promise<unknown>> = [];
+  const continuationRef: { current: QueuedSubagentInjection | null } = { current: null };
   await withTaskGraphMutex(input.parentSessionId, async () => {
     const graph = await loadTaskGraphForSession(input.taskManager, input.parentSessionId);
     const task = graph.tasks[input.childTaskId];
@@ -823,6 +879,8 @@ async function finalizeChildTaskRun(input: {
       return;
 
     if (task.status === 'cancelled' || task.status === 'failed' || task.status === 'completed') {
+      // 任务已终态：丢弃尚未消费的注入消息，避免复活时旧消息意外生效。
+      clearComposerQueue({ sessionId: input.childSessionId, userId: input.userId });
       const assignedAgent = task.assignedAgent ?? input.assignedAgent;
       const terminalOutputStatus = mapTaskStatusToToolOutputStatus(task.status);
       const terminalUpdateStatus = mapTaskStatusToUpdateStatus(task.status);
@@ -948,9 +1006,23 @@ async function finalizeChildTaskRun(input: {
     }
 
     const didChildRunFail = input.result.statusCode >= 400;
+    // 回合正常结束但队列里还有「注入消息」：不结算任务，保留 running 并在锁外续跑下一轮。
+    if (!didChildRunFail && task.status === 'running') {
+      const pendingInjection = takeNextQueuedSubagentMessage(input.childSessionId, input.userId);
+      if (pendingInjection) {
+        sqliteRun(
+          "UPDATE sessions SET state_status = 'running', updated_at = datetime('now') WHERE id = ? AND user_id = ?",
+          [input.childSessionId, input.userId],
+        );
+        continuationRef.current = pendingInjection;
+        return;
+      }
+    }
     if (task.status === 'running') {
       if (didChildRunFail) {
         input.taskManager.failTask(graph, task.id, summary);
+        // 失败结算后丢弃尚未消费的注入消息，避免后续复活时旧消息意外生效。
+        clearComposerQueue({ sessionId: input.childSessionId, userId: input.userId });
       } else {
         input.taskManager.completeTask(graph, task.id, summary);
       }
@@ -1062,5 +1134,58 @@ async function finalizeChildTaskRun(input: {
   });
   for (const deliver of pendingDeliveries) {
     await deliver();
+  }
+
+  // 回合结束但队列里还有注入消息：把消息落成子会话的新一轮用户消息并续跑，
+  // 结束后递归进入 finalize（继续消费下一条注入消息或正常结算任务）。
+  const continuation = continuationRef.current;
+  if (continuation) {
+    // 取消 / 终止可能在释放任务图锁后抢跑：已写终态的子会话不得再被续跑唤起。
+    if (readChildSessionTerminalReason(getSessionMetadata(input.childSessionId))) {
+      return;
+    }
+    const injection = continuation;
+    // 与回合内 steering 插入共用 itemId 作为 clientRequestId：同一条注入消息无论从
+    // 工具边界插入还是从回合收尾续跑，都命中同一幂等键。
+    const continuationRequestId = injection.id;
+    let continuationResult: { statusCode: number; errorSummary?: string; stopReason?: string };
+    try {
+      appendSessionMessageV2({
+        sessionId: input.childSessionId,
+        userId: input.userId,
+        role: 'user',
+        content: [{ type: 'text', text: injection.text }],
+        clientRequestId: continuationRequestId,
+      });
+      const { continueSessionFromHistory } = await import('../../routes/stream-runtime.js');
+      continuationResult = await continueSessionFromHistory({
+        clientRequestId: continuationRequestId,
+        sessionId: input.childSessionId,
+        userId: input.userId,
+      });
+    } catch (error) {
+      continuationResult = {
+        statusCode: 500,
+        errorSummary: error instanceof Error ? error.message : String(error),
+      };
+    }
+    const continuationSummary =
+      continuationResult.statusCode >= 400
+        ? (continuationResult.errorSummary ?? '子代理执行失败：未产生可用结果。')
+        : getChildRequestSummary({
+            sessionId: input.childSessionId,
+            userId: input.userId,
+            clientRequestId: continuationRequestId,
+          }) ||
+          getChildSessionSummary(input.childSessionId, input.userId) ||
+          '子代理执行失败：未产生可用结果。';
+    await finalizeChildTaskRunSafely({
+      ...input,
+      result: {
+        pendingInteraction: continuationResult.stopReason === 'tool_permission',
+        statusCode: continuationResult.statusCode,
+        summary: continuationSummary,
+      },
+    });
   }
 }

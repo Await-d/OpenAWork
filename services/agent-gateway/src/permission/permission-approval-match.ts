@@ -47,9 +47,9 @@ export interface ApprovalScopeMatchOptions {
    * 那类命令的作用域锚定在字面命令串上，而 `'*'` 会把 `echo $(rm -rf ~)` 一并
    * 放行（历史上 `bash: *` 永久授权就这么放过了任意子命令）。
    *
-   * **必须由调用方按工具给出**，不能在函数内部无条件自判：`run_code` 的 scope 是
-   * `run_code:<JS 源码>`，模板字符串里几乎必然有反引号，拿它去判会把 `run_code`
-   * 的 `'*'` 授权也一并废掉。只有 shell 执行类工具才传这个开关。
+   * **必须由调用方按工具给出**，不能在函数内部无条件自判：bash 的 scope 是命令串，
+   * 只有 shell 执行类工具才传这个开关（`run_code` 不走这条分支：它的 scope 是
+   * `run_code:<代码指纹>`，不会进入 shell 判据）。
    */
   denyWildcardForDynamicEvaluation?: boolean;
 }
@@ -66,6 +66,12 @@ export interface ApprovalScopeMatchOptions {
  */
 export function scopeCoveredByPatterns(scope: string, patterns: readonly string[]): boolean {
   if (patterns.length === 0) return false;
+  // PTC（run_code）的 scope 是 `run_code:<整段代码指纹>`，不是 shell 命令。
+  // 走 shell 拆段会被源码里的 `;` / `|` / 反引号切碎（或判定为不可拆解），
+  // 导致 `run_code:*` 这条专属放宽档对大多数脚本匹配失败、批准了还重问。
+  if (scope.startsWith('run_code:')) {
+    return patterns.some((pattern) => wildcardMatch(scope, pattern));
+  }
   // 段 = 顶层语句 + 每个命令替换的内层语句（递归）。内层段不能漏：
   // 少了它，`echo *` 会直接命中 `echo $(id)` 这一整串（单语句走整串通配），
   // 等于「批准一个前缀就批准任意子命令」。

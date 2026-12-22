@@ -50,13 +50,141 @@ export function deferBlockedToolCalls(input: {
       });
       for (const call of payload.blockedToolCalls ?? []) calls.set(call.toolCallId, call);
       for (const call of input.calls) calls.set(call.toolCallId, call);
+      // 嵌套子调用的 toolCallId 形如 `<父调用 id>:<index>`。父调用已在待重放列表里时，
+      // 子调用条目必须丢弃：否则续跑会把它当成顶层调用单独执行一次（直接消费掉它的
+      // once 审批），随后父调用（batch / run_code）重放时再执行一遍或再次弹审批。
+      for (const toolCallId of [...calls.keys()]) {
+        const hasParentInCalls = [...calls.keys()].some(
+          (other) => other !== toolCallId && toolCallId.startsWith(`${other}:`),
+        );
+        if (hasParentInCalls) calls.delete(toolCallId);
+      }
+      const remaining = [...calls.values()];
+      const first = remaining[0];
+      if (!first) continue;
+      const nextPayload =
+        table === 'permission_requests'
+          ? {
+              ...payload,
+              // 权限请求沿用既有语义：首个阻塞调用镜像到旧锚点字段。
+              toolCallId: first.toolCallId,
+              toolName: first.toolName,
+              rawInput: first.rawInput,
+              blockedToolCalls: remaining,
+            }
+          : {
+              // 问题请求必须保留自己的锚点（toolCallId / toolName / rawInput），
+              // 否则回答恢复时会把问题调用替换成被阻塞的兄弟调用。
+              ...payload,
+              blockedToolCalls: remaining,
+            };
       sqliteRun(
         `UPDATE ${table} SET request_payload_json = ?
          WHERE id = ? AND status IN ('pending', 'deciding')`,
-        [JSON.stringify({ ...payload, blockedToolCalls: [...calls.values()] }), row.id],
+        [JSON.stringify(nextPayload), row.id],
       );
     }
   }
+}
+
+/**
+ * 把阻塞调用里的嵌套子调用 id（`<父调用 id>:<index>`）还原为会话转录里的顶层
+ * `tool_call`（`batch` / `run_code`），并按 `toolCallId` 去重保序。
+ *
+ * 子调用不是独立的顶层 tool_call：若直接把它当成顶层调用结算 / 重放，会为不存在
+ * 的 callID 写出一条孤立 tool part，而真正的父调用一直停在 pending。
+ *
+ * - `toolCallDefinitions`：会话转录里的顶层 `tool_call` 定义。
+ * - `completedToolCallIds`：已成功结算、不能再重放 / 结算的调用。
+ * - `settledToolCallIds`：所有已结算（含 `isError`）的顶层调用；嵌套子调用所属的
+ *   父调用已结算时跳过。
+ */
+function resolveTopLevelBlockedCalls(input: {
+  calls: BlockedToolCallResumeEntry[];
+  completedToolCallIds?: ReadonlySet<string>;
+  settledToolCallIds: ReadonlySet<string>;
+  toolCallDefinitions: ReadonlyMap<string, BlockedToolCallResumeEntry>;
+}): BlockedToolCallResumeEntry[] {
+  const isNestedUnder = (childId: string, parentId: string): boolean =>
+    childId.startsWith(`${parentId}:`);
+  const resolveTopLevelCall = (call: BlockedToolCallResumeEntry): BlockedToolCallResumeEntry => {
+    let parent: BlockedToolCallResumeEntry | undefined;
+    for (const definition of input.toolCallDefinitions.values()) {
+      if (!isNestedUnder(call.toolCallId, definition.toolCallId)) continue;
+      if (!parent || definition.toolCallId.length > parent.toolCallId.length) {
+        parent = definition;
+      }
+    }
+    return parent ?? call;
+  };
+  const calls: BlockedToolCallResumeEntry[] = [];
+  const seenCallIds = new Set<string>();
+  for (const call of input.calls) {
+    const topLevel = resolveTopLevelCall(call);
+    if (input.completedToolCallIds?.has(topLevel.toolCallId)) continue;
+    // 嵌套子调用不能作为顶层调用重放：父调用已结算时跳过；父调用仍在会话
+    // 转录里时改为重放父调用（父调用会自行处理该子调用）。
+    if (topLevel.toolCallId !== call.toolCallId) {
+      if (input.settledToolCallIds.has(topLevel.toolCallId)) continue;
+    } else {
+      let coveredBySettledParent = false;
+      for (const settledId of input.settledToolCallIds) {
+        if (isNestedUnder(call.toolCallId, settledId)) {
+          coveredBySettledParent = true;
+          break;
+        }
+      }
+      if (coveredBySettledParent) continue;
+    }
+    if (seenCallIds.has(topLevel.toolCallId)) continue;
+    seenCallIds.add(topLevel.toolCallId);
+    calls.push(topLevel);
+  }
+  return calls;
+}
+
+/**
+ * 拒绝路径专用的顶层调用解析。
+ *
+ * 与批准路径共用同一套「子调用回落到父调用」规则：拒绝时 `tool_result` 必须落在
+ * 顶层 `call-batch` / `run_code` 上，否则 `rejectToolPermission` 找不到 tool part，
+ * 且会在转录里留下一个不存在的 callID（真正的 batch 调用一直停在 pending）。
+ */
+export function resolveBlockedCallsToTopLevel(input: {
+  calls: BlockedToolCallResumeEntry[];
+  sessionId: string;
+  userId: string;
+}): BlockedToolCallResumeEntry[] {
+  if (input.calls.length === 0) return [];
+  const toolCallDefinitions = new Map<string, BlockedToolCallResumeEntry>();
+  const settledToolCallIds = new Set<string>();
+  for (const message of listSessionMessagesV2({
+    sessionId: input.sessionId,
+    userId: input.userId,
+  })) {
+    for (const part of message.content) {
+      if (part.type === 'tool_call') {
+        const rawInput = part.input;
+        toolCallDefinitions.set(part.toolCallId, {
+          toolCallId: part.toolCallId,
+          toolName: part.toolName,
+          rawInput:
+            rawInput && typeof rawInput === 'object' && !Array.isArray(rawInput) ? rawInput : {},
+        });
+        continue;
+      }
+      if (part.type === 'tool_result' && !part.pendingPermissionRequestId) {
+        settledToolCallIds.add(part.toolCallId);
+      }
+    }
+  }
+  return resolveTopLevelBlockedCalls({
+    calls: input.calls,
+    // 已结算的顶层调用不能再补写 error tool_result。
+    completedToolCallIds: settledToolCallIds,
+    settledToolCallIds,
+    toolCallDefinitions,
+  });
 }
 
 /**
@@ -209,12 +337,40 @@ export async function replayBlockedToolCalls(input: {
   signal: AbortSignal;
 }): Promise<ResumedToolResult[]> {
   const completed = new Set<string>();
+  /**
+   * 所有已结算（不再挂 pendingPermissionRequestId）的顶层 tool_result。
+   *
+   * 与 `completed` 的区别：这里包含 `isError` 的调用。用于判断嵌套子调用所属的
+   * 父调用（batch / run_code）是否已经整体跑完——父调用即使有子项失败也已经结算，
+   * 不能再把它的某个子调用当成顶层调用单独重放。
+   */
+  const settledToolCallIds = new Set<string>();
+  /**
+   * 会话转录里的顶层 `tool_call` 定义（按 toolCallId 索引）。
+   *
+   * 用于把「只带着嵌套子调用 id 的待审批载荷」还原成它所属的父调用：子调用不能
+   * 脱离 batch / run_code 父调用单独执行，否则会丢掉批上下文并重复消费子调用审批。
+   */
+  const toolCallDefinitions = new Map<
+    string,
+    { toolCallId: string; toolName: string; rawInput: Record<string, unknown> }
+  >();
   /** `toolCallId` → 上一次那批里已完成的子调用（仅供 `batch` 使用）。 */
   const batchResumeMemory = new Map<string, ResumedSubCallOutcome[]>();
   /** `toolCallId` → 上次那批里**有副作用**的子调用（按副作用序号编号，仅 `run_code`）。 */
   const sideEffectResumeMemory = new Map<string, ResumedSideEffectCall[]>();
   for (const message of listSessionMessagesV2(input)) {
     for (const part of message.content) {
+      if (part.type === 'tool_call') {
+        const rawInput = part.input;
+        toolCallDefinitions.set(part.toolCallId, {
+          toolCallId: part.toolCallId,
+          toolName: part.toolName,
+          rawInput:
+            rawInput && typeof rawInput === 'object' && !Array.isArray(rawInput) ? rawInput : {},
+        });
+        continue;
+      }
       if (part.type !== 'tool_result') continue;
       if (part.pendingPermissionRequestId) {
         const resumedSubCalls = readResumeCompletedSubCalls(part, input.sessionId);
@@ -227,12 +383,18 @@ export async function replayBlockedToolCalls(input: {
         }
         continue;
       }
+      settledToolCallIds.add(part.toolCallId);
       if (!part.isError) {
         completed.add(part.toolCallId);
       }
     }
   }
-  const calls = input.calls.filter((call) => !completed.has(call.toolCallId));
+  const calls = resolveTopLevelBlockedCalls({
+    calls: input.calls,
+    completedToolCallIds: completed,
+    settledToolCallIds,
+    toolCallDefinitions,
+  });
   if (calls.length === 0) return [];
   const sandbox = createDefaultSandbox([], { userId: input.userId });
   const executionContext = createStreamExecutionContext(

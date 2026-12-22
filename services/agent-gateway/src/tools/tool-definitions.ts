@@ -50,6 +50,13 @@ import {
   sessionRenameToolDefinition,
 } from './session-management-tools.js';
 import { sessionCheckpointTool } from './session-checkpoint-tools.js';
+import {
+  ALL_BOT_TOOL_NAMES,
+  botAskTool,
+  botInboxTool,
+  botMemoryReplaceTool,
+  botReplyTool,
+} from './bot-tools.js';
 import { modelSearchToolDefinition } from './model-search-tools.js';
 import { permissionGetToolDefinition } from '../permission/permission-get-tool.js';
 import { astGrepReplaceToolDefinition, astGrepSearchToolDefinition } from './ast-grep-tools.js';
@@ -205,6 +212,10 @@ const MODEL_VISIBLE_GATEWAY_TOOLS = [
   permissionGetToolDefinition,
   sessionMoveToolDefinition,
   sessionCheckpointTool,
+  botAskTool,
+  botReplyTool,
+  botInboxTool,
+  botMemoryReplaceTool,
   modelSearchToolDefinition,
   astGrepSearchToolDefinition,
   astGrepReplaceToolDefinition,
@@ -276,31 +287,40 @@ export interface BuildGatewayToolDefinitionsContext {
    * effective here only affects what the model sees in the tool list.
    */
   effectiveSkills?: EffectiveSkill[];
+  /**
+   * 是否向本轮模型下发 Bot 专用工具（`bot_ask` / `bot_reply` / `bot_inbox` /
+   * `bot_memory_replace`）。传 `false` 时在装配阶段直接剔除；省略或 `true`
+   * 保持全量（工具目录 / 测试 / 历史调用方）。会话入口按 `metadata.botId` 传入，
+   * 避免普通 / 团队会话看到用不了的 Bot 工具（handler 仍会二次校验）。
+   */
+  includeBotTools?: boolean;
 }
 
 export function buildGatewayToolDefinitions(
   ctx: BuildGatewayToolDefinitionsContext = {},
 ): GatewayToolDefinition[] {
-  const builtin = visibleGatewayTools().map((tool) => {
-    let description = tool.description;
-    if (tool.name === 'skill' && ctx.effectiveSkills !== undefined) {
-      // Re-render description by spinning a transient skillTool with the
-      // effective set. Cheap (no DB hit) since createSkillTool only computes
-      // string templating from the supplied array.
-      description = createSkillTool('__tool-definitions__', '__tool-definitions__', {
-        effective: ctx.effectiveSkills,
-      }).description;
-    }
-    return {
-      type: 'function' as const,
-      function: {
-        name: getVisibleToolName(tool.name),
-        description,
-        parameters: buildParameters({ ...tool, name: getVisibleToolName(tool.name) }),
-        strict: false,
-      },
-    };
-  });
+  const builtin = visibleGatewayTools()
+    .filter((tool) => ctx.includeBotTools !== false || !ALL_BOT_TOOL_NAMES.has(tool.name))
+    .map((tool) => {
+      let description = tool.description;
+      if (tool.name === 'skill' && ctx.effectiveSkills !== undefined) {
+        // Re-render description by spinning a transient skillTool with the
+        // effective set. Cheap (no DB hit) since createSkillTool only computes
+        // string templating from the supplied array.
+        description = createSkillTool('__tool-definitions__', '__tool-definitions__', {
+          effective: ctx.effectiveSkills,
+        }).description;
+      }
+      return {
+        type: 'function' as const,
+        function: {
+          name: getVisibleToolName(tool.name),
+          description,
+          parameters: buildParameters({ ...tool, name: getVisibleToolName(tool.name) }),
+          strict: false,
+        },
+      };
+    });
   // v2 plugin platform: plugin-contributed tools are appended after the
   // built-ins. Name collisions are rejected at registration time, so the
   // two lists never overlap.

@@ -35,6 +35,10 @@ import {
 } from '../../../provider/upstream-retry-policy.js';
 import { publishSessionRunEvent } from '../../../session/session-run-events.js';
 import {
+  enqueueComposerQueueItem,
+  setComposerQueueItemDeliveryMode,
+} from '../../../session/composer-queue-store.js';
+import {
   resolveInheritedDialogueMode,
   resolveInheritedRunCodeDisabled,
 } from '../../../session/session-runtime-policy.js';
@@ -60,6 +64,7 @@ import { upsertTaskParentContext } from '../../../task/task-parent-context-store
 import { isTaskToolName, taskToolDefinition } from '../../../task/task-tools.js';
 import { withTaskGraphMutex } from '../../../task/task-graph-mutex.js';
 import {
+  buildSubagentInjectionItemId,
   buildTaskToolOutput,
   loadTaskGraphForSession,
   mapTaskStatusToToolOutputStatus,
@@ -123,6 +128,71 @@ interface DispatchRollbackState {
   childClientRequestId?: string;
 }
 
+/**
+ * 续跑（复活）已有子代理时的 Agent 类型兜底。
+ *
+ * 调用方只传 `session_id` / `task_id` + `prompt` 时，从已有子会话 metadata
+ * （`taskCategory` / `subagentType` / `requestedSkills`）与任务图记录
+ * （`assignedAgent`）继承原派发参数，避免模型被迫重复指定 `subagent_type` / `category`。
+ */
+async function resolveResumeAgentFallback(input: {
+  parentSessionId: string;
+  requestedSessionId?: string;
+  requestedTaskId?: string;
+  userId: string;
+}): Promise<{
+  category?: string;
+  subagentType?: string;
+  requestedSkills?: string[];
+} | null> {
+  let childSessionId = input.requestedSessionId;
+  let assignedAgent: string | undefined;
+  if (input.requestedTaskId) {
+    const taskManager = new AgentTaskManagerImpl();
+    const graph = await loadTaskGraphForSession(taskManager, input.parentSessionId);
+    const task = graph.tasks[input.requestedTaskId];
+    if (task) {
+      childSessionId = task.sessionId ?? childSessionId;
+      assignedAgent = task.assignedAgent;
+    }
+  }
+  let metadata: Record<string, unknown> = {};
+  if (childSessionId) {
+    const row = sqliteGet<{ metadata_json: string }>(
+      'SELECT metadata_json FROM sessions WHERE id = ? AND user_id = ? LIMIT 1',
+      [childSessionId, input.userId],
+    );
+    metadata = row ? parseSessionMetadataJson(row.metadata_json) : {};
+  }
+  const category =
+    typeof metadata['taskCategory'] === 'string' && metadata['taskCategory'].trim().length > 0
+      ? metadata['taskCategory'].trim()
+      : undefined;
+  // 只传 session_id 且存量 metadata 没有 subagentType（历史会话）时，回查任务图里的
+  // assignedAgent，保证复活路径仍然能继承原 Agent 类型。
+  if (!category && !assignedAgent && childSessionId) {
+    const taskManager = new AgentTaskManagerImpl();
+    const graph = await loadTaskGraphForSession(taskManager, input.parentSessionId);
+    assignedAgent = findTaskBySessionId(graph, childSessionId)?.assignedAgent;
+  }
+  const subagentType =
+    typeof metadata['subagentType'] === 'string' && metadata['subagentType'].trim().length > 0
+      ? metadata['subagentType'].trim()
+      : assignedAgent?.trim();
+  const requestedSkills = Array.isArray(metadata['requestedSkills'])
+    ? metadata['requestedSkills'].filter(
+        (value): value is string => typeof value === 'string' && value.trim().length > 0,
+      )
+    : undefined;
+  if (category) {
+    return { category, ...(requestedSkills ? { requestedSkills } : {}) };
+  }
+  if (subagentType) {
+    return { subagentType, ...(requestedSkills ? { requestedSkills } : {}) };
+  }
+  return null;
+}
+
 export async function handleTaskTool(ctx: SandboxHandlerContext): Promise<ToolCallResult | null> {
   const { request, sessionId, rawInput, executionContext } = ctx;
   if (!isTaskToolName(request.toolName)) return null;
@@ -159,7 +229,52 @@ export async function handleTaskTool(ctx: SandboxHandlerContext): Promise<ToolCa
   // 放在锁内的只有「读图 → 改图 → 写图」——这些准备工作含 async I/O（模型选择可能查库），
   // 放进锁里会把并行派发排队成一串行。
   const parentEffective = getEffectiveSkillsForSession(sessionId) ?? undefined;
-  const resolvedAgent = resolveDelegatedAgent(userId, parsed.data, {
+  const requestedTaskId = parsed.data.task_id;
+  const requestedSessionId = parsed.data.session_id;
+  // 续跑 / 复活既有子代理时允许省略 subagent_type / category：从已有子会话
+  // metadata 或任务图继承原派发类型与技能。
+  let resumeAgentFallback: Awaited<ReturnType<typeof resolveResumeAgentFallback>> = null;
+  if (
+    !parsed.data.subagent_type &&
+    !parsed.data.category &&
+    (requestedTaskId || requestedSessionId)
+  ) {
+    resumeAgentFallback = await resolveResumeAgentFallback({
+      parentSessionId: sessionId,
+      ...(requestedSessionId ? { requestedSessionId } : {}),
+      ...(requestedTaskId ? { requestedTaskId } : {}),
+      userId,
+    });
+  }
+  const resolvedSubagentType = parsed.data.subagent_type ?? resumeAgentFallback?.subagentType;
+  const resolvedCategory = parsed.data.category ?? resumeAgentFallback?.category;
+  if (!resolvedSubagentType && !resolvedCategory) {
+    return {
+      toolCallId: request.toolCallId,
+      toolName: request.toolName,
+      output: formatToolInputValidationOutput(request.toolName, [
+        {
+          path: ['subagent_type'],
+          message:
+            '无法从 session_id / task_id 解析已有子代理类型：请提供 subagent_type 或 category（或确认该 session_id / task_id 属于当前会话的子代理）',
+        },
+      ]),
+      isError: true,
+      durationMs: 0,
+    };
+  }
+  // 显式传 load_skills（哪怕是 []）优先于继承值；只有完全省略时才沿用已有子会话技能。
+  const rawLoadSkills =
+    typeof rawInput === 'object' && rawInput !== null ? rawInput['load_skills'] : undefined;
+  const agentInput = {
+    ...parsed.data,
+    ...(resolvedSubagentType ? { subagent_type: resolvedSubagentType } : {}),
+    ...(resolvedCategory ? { category: resolvedCategory } : {}),
+    load_skills: Array.isArray(rawLoadSkills)
+      ? parsed.data.load_skills
+      : (resumeAgentFallback?.requestedSkills ?? []),
+  };
+  const resolvedAgent = resolveDelegatedAgent(userId, agentInput, {
     parentEffective,
   });
   if (resolvedAgent.droppedSkills.length > 0) {
@@ -231,14 +346,12 @@ export async function handleTaskTool(ctx: SandboxHandlerContext): Promise<ToolCa
     : undefined;
   const effectiveDelegatedModel = inheritedParentModel ?? delegatedModel;
   const requestedSkills = resolvedAgent.requestedSkills;
-  const category = parsed.data.category?.trim();
+  const category = agentInput.category?.trim();
   const taskTags = buildTaskTags({
     agentId: resolvedAgent.agentId,
     category,
     requestedSkills,
   });
-  const requestedTaskId = parsed.data.task_id;
-  const requestedSessionId = parsed.data.session_id;
   const parentToolReference =
     executionContext?.clientRequestId !== undefined
       ? {
@@ -565,7 +678,8 @@ async function planDelegation(input: PlanDelegationInput): Promise<DelegationPla
   const existingChildSession = sqliteGet<{
     id: string;
     metadata_json: string;
-  }>('SELECT id, metadata_json FROM sessions WHERE id = ? AND user_id = ? LIMIT 1', [
+    state_status: string;
+  }>('SELECT id, metadata_json, state_status FROM sessions WHERE id = ? AND user_id = ? LIMIT 1', [
     childSessionId,
     userId,
   ]);
@@ -576,9 +690,15 @@ async function planDelegation(input: PlanDelegationInput): Promise<DelegationPla
     };
   }
 
+  const existingChildSessionIsActive =
+    existingChildSession?.state_status === 'running' ||
+    existingChildSession?.state_status === 'paused';
   const taskSessionLimitError = getTaskSessionLimitError({
     currentSessionId: sessionId,
-    excludeActiveSessionId: resumableTask?.sessionId,
+    // 运行中 / 暂停中的子代理要计入排除项：否则「向正在运行的子代理注入消息」会
+    // 被活跃子代理配额误拦（resumableTask 缺失、只按 session_id 定位时尤其明显）。
+    excludeActiveSessionId:
+      resumableTask?.sessionId ?? (existingChildSessionIsActive ? childSessionId : undefined),
     userId,
   });
   if (taskSessionLimitError) {
@@ -607,34 +727,64 @@ async function planDelegation(input: PlanDelegationInput): Promise<DelegationPla
       timeoutSource: readChildSessionTimeoutSource(getSessionMetadata(childSessionId)),
     });
 
-  if (resumableTask?.sessionId) {
-    const existingChildSessionState = sqliteGet<{ state_status: string }>(
-      'SELECT state_status FROM sessions WHERE id = ? AND user_id = ? LIMIT 1',
-      [childSessionId, userId],
-    );
-    const isAlreadyRunning =
-      resumableTask.status === 'running' || existingChildSessionState?.state_status === 'running';
-
-    if (isAlreadyRunning) {
-      return {
-        kind: 'settled',
-        output: buildCurrentTaskOutput({
-          assignedAgent: resumableTask.assignedAgent,
-          errorMessage: resumableTask.errorMessage,
-          message: buildTaskToolBackgroundMessage({
-            agent: resumableTask.assignedAgent ?? resolvedAgent.agentId,
-            category,
-            description: effectiveTaskDescription,
-            sessionId: childSessionId,
-            status: mapTaskStatusToToolOutputStatus(resumableTask.status),
-            taskId: resumableTask.id,
-          }),
-          result: resumableTask.result,
-          status: resumableTask.status,
-          taskId: resumableTask.id,
-        }),
-      };
-    }
+  // 目标子代理仍在运行（或暂停等待审批 / 提问）：把本条 prompt 作为追加消息
+  // 注入子会话的 composer 队列（steering）——在下一个工具调用边界由流循环插入，
+  // 或由回合收尾的 finalize 继续起下一轮。可重复调用注入多条消息。
+  const childIsPaused = existingChildSession?.state_status === 'paused';
+  const childIsActive =
+    resumableTask?.status === 'running' ||
+    existingChildSession?.state_status === 'running' ||
+    childIsPaused;
+  if (childIsActive && (resumableTask?.sessionId || requestedSessionId)) {
+    const injectionItemId = buildSubagentInjectionItemId({
+      childSessionId,
+      ...(parentToolReference?.clientRequestId
+        ? { parentClientRequestId: parentToolReference.clientRequestId }
+        : {}),
+      toolCallId: requestToolCallId,
+    });
+    const enqueued = enqueueComposerQueueItem({
+      attachmentItems: [],
+      enqueuedAt: Date.now(),
+      itemId: injectionItemId,
+      requiresAttachmentRebind: false,
+      sessionId: childSessionId,
+      text: parsedData.prompt,
+      userId,
+    });
+    setComposerQueueItemDeliveryMode({
+      deliveryMode: 'steering',
+      itemId: injectionItemId,
+      sessionId: childSessionId,
+      userId,
+    });
+    const taskId = resumableTask?.id ?? requestedTaskId ?? childSessionId;
+    const status = resumableTask?.status ?? 'running';
+    return {
+      kind: 'settled',
+      output: buildCurrentTaskOutput({
+        assignedAgent: resumableTask?.assignedAgent,
+        errorMessage: resumableTask?.errorMessage,
+        message: [
+          enqueued.created
+            ? childIsPaused
+              ? '子代理当前暂停等待审批 / 提问，已将本条 prompt 注入其对话队列（处理完待办交互并继续执行后生效）。'
+              : '子代理正在运行中，已将本条 prompt 注入其对话队列（将在下一个工具调用边界或当前回合结束后生效）。'
+            : '同一调用已注入过该消息（幂等命中，未重复入队）。',
+          '',
+          `任务 ID：${taskId}`,
+          `会话 ID：${childSessionId}`,
+          `描述：${effectiveTaskDescription}`,
+          `Agent：${resumableTask?.assignedAgent ?? resolvedAgent.agentId}${category ? `（category：${category}）` : ''}`,
+          `状态：${status}`,
+          '',
+          '可继续用同一 session_id / task_id 多次调用 subagent 追加消息；如需立即停止请调用 background_cancel。',
+        ].join('\n'),
+        result: resumableTask?.result,
+        status,
+        taskId,
+      }),
+    };
   }
 
   const metadata = {

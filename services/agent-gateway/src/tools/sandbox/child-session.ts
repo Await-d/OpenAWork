@@ -22,6 +22,7 @@ import {
   UPSTREAM_RETRY_MAX_RETRIES_KEY,
 } from '../../provider/upstream-retry-policy.js';
 import { stopAnyInFlightStreamRequestForSession } from '../../routes/stream-cancellation.js';
+import { clearComposerQueue } from '../../session/composer-queue-store.js';
 import { deleteRequestFileDiffs } from '../../session/session-file-diff-store.js';
 import {
   deleteSessionRunEventsByRequest,
@@ -59,6 +60,34 @@ export const TASK_CHILD_REQUEST_ID_KEY = 'taskChildRequestId';
 export function readTaskChildRequestId(metadata: Record<string, unknown>): string | undefined {
   const value = metadata[TASK_CHILD_REQUEST_ID_KEY];
   return typeof value === 'string' ? value : undefined;
+}
+
+/**
+ * 子代理「注入消息」队列条目 / 续跑请求的 id 前缀。
+ *
+ * 续跑轮使用独立 clientRequestId（不能复用原请求键：user 消息按
+ * (session, clientRequestId, role) 唯一，会覆盖首轮用户消息）。审批 / 提问续跑后的
+ * `reconcileResumedTaskChildSession` 需要识别这类请求仍属于同一子任务，否则会因与
+ * `taskChildRequestId` 不相等而跳过结算。
+ */
+export const SUBAGENT_INJECTION_REQUEST_ID_PREFIX = 'subagent-inject:';
+
+export function buildSubagentInjectionItemId(input: {
+  childSessionId: string;
+  parentClientRequestId?: string;
+  toolCallId: string;
+}): string {
+  // 带上父回合请求键：不同父回合可能复用相同的 toolCallId（如 call_0），只靠
+  // toolCallId 会让后一条注入命中前一条的幂等键而被静默丢弃。
+  const scope = input.parentClientRequestId ? `${input.parentClientRequestId}:` : '';
+  return `${SUBAGENT_INJECTION_REQUEST_ID_PREFIX}${input.childSessionId}:${scope}${input.toolCallId}`;
+}
+
+export function isSubagentInjectionRequestIdForSession(
+  requestId: string,
+  childSessionId: string,
+): boolean {
+  return requestId.startsWith(`${SUBAGENT_INJECTION_REQUEST_ID_PREFIX}${childSessionId}:`);
 }
 
 export async function loadTaskGraphForSession(
@@ -565,6 +594,8 @@ export async function terminateChildSession(input: {
       "UPDATE sessions SET state_status = 'idle', metadata_json = ?, updated_at = datetime('now') WHERE id = ? AND user_id = ?",
       [JSON.stringify(childMetadata), input.childSessionId, input.userId],
     );
+    // 终止即丢弃尚未消费的注入消息，避免复活时旧消息意外生效。
+    clearComposerQueue({ sessionId: input.childSessionId, userId: input.userId });
     await taskManager.save(graph);
     // 在锁内捕获并中止当前流，锁外等待它收尾。
     const stopPromise = stopAnyInFlightStreamRequestForSession({
