@@ -20,6 +20,7 @@ import { listNotifications, type NotificationRecord } from '../session/notificat
 import { listTaskPool, type TaskPoolItem } from '../task/task-pool.js';
 import { logTeamAudit } from '../team/team-audit-store.js';
 import { parseSessionMetadataJson } from '../session/session-workspace-metadata.js';
+import { parseBotMentions } from './bot-mention.js';
 
 export const BOT_STATUSES = ['active', 'paused', 'archived'] as const;
 export type BotStatus = (typeof BOT_STATUSES)[number];
@@ -297,7 +298,11 @@ export function updateBot(
     summary: `更新 Bot：${patch.name ?? existing.name}`,
     userId: ownerUserId,
   });
-  return getBotById(ownerUserId, botId);
+  const updated = getBotById(ownerUserId, botId);
+  if (updated) {
+    refreshBotBoundSessions(updated);
+  }
+  return updated;
 }
 
 export function updateBotMemory(
@@ -323,12 +328,18 @@ export function updateBotMemory(
     detail: `memory chars=${memory.length}`,
     userId: ownerUserId,
   });
-  return getBotById(ownerUserId, botId);
+  const updated = getBotById(ownerUserId, botId);
+  if (updated) {
+    refreshBotBoundSessions(updated);
+  }
+  return updated;
 }
 
 export function deleteBot(ownerUserId: string, botId: string): boolean {
   const existing = getBotById(ownerUserId, botId);
   if (!existing) return false;
+  // 先解绑历史会话，避免已删除 Bot 的人设继续注入到旧对话中。
+  detachBotFromSessions(ownerUserId, botId);
   sqliteRun('DELETE FROM bots WHERE id = ? AND owner_user_id = ?', [botId, ownerUserId]);
   logTeamAudit({
     action: 'bot_config',
@@ -484,10 +495,9 @@ export function findBotForChannelInbound(input: {
     if (config.requireMention === true) {
       const bot = getBotById(input.ownerUserId, row.bot_id);
       if (!bot) continue;
-      const mention = `@${bot.name}`;
-      if (!input.message.includes(mention) && !input.message.includes(`@${bot.id}`)) {
-        continue;
-      }
+      // 与 web @mention 共用同一套解析：忽略代码块 / URL / 邮箱，大小写不敏感，支持 @id。
+      const mentioned = parseBotMentions(input.message, [{ id: bot.id, name: bot.name }]);
+      if (!mentioned.includes(bot.id)) continue;
     }
     const bot = getBotById(input.ownerUserId, row.bot_id);
     if (bot) {
@@ -556,6 +566,86 @@ export function authorizeBotAsk(input: { bot: BotRecord; actor: BotAskActor }): 
   return { allowed: false, reason: '不在 who-can-ask 允许列表' };
 }
 
+/**
+ * 把 Bot 的当前字段写入会话 metadata（每次绑定都覆盖或清除，避免切换 Bot 时
+ * 残留上一个 Bot 的 agentId / providerId / workingDirectory）。
+ */
+function applyBotFieldsToMetadata(metadata: Record<string, unknown>, bot: BotRecord): void {
+  const previousBotId = typeof metadata['botId'] === 'string' ? metadata['botId'].trim() : '';
+  // 只有原本就绑定过 Bot 的会话才清理旧 Bot 残留字段；普通会话首次 @bot 时保留
+  // 用户自己选的工作目录 / agent / provider（Bot 未显式配置时不覆盖）。
+  const hadBotBinding = previousBotId.length > 0;
+  const persona = {
+    resourceId: `bot:${bot.id}`,
+    title: bot.name,
+    content: composeBotSystemPrompt(bot),
+  };
+  metadata['botId'] = bot.id;
+  metadata['botName'] = bot.name;
+  // botPersona 为 Bot 会话正式字段；channelPersona 保留兼容渠道旧路径。
+  metadata['botPersona'] = persona;
+  metadata['channelPersona'] = persona;
+  if (bot.workspaceRoot) {
+    metadata['workingDirectory'] = bot.workspaceRoot;
+  } else if (hadBotBinding) {
+    delete metadata['workingDirectory'];
+  }
+  if (bot.agentId) {
+    metadata['agentId'] = bot.agentId;
+  } else if (hadBotBinding) {
+    delete metadata['agentId'];
+  }
+  if (bot.providerId) {
+    metadata['providerId'] = bot.providerId;
+  } else if (hadBotBinding) {
+    delete metadata['providerId'];
+  }
+}
+
+/** Bot 配置变更后刷新已绑定会话的人设 / 路由字段（不触碰 updated_at，避免列表抖动）。 */
+function refreshBotBoundSessions(bot: BotRecord): void {
+  const rows = sqliteAll<{ id: string; metadata_json: string | null }>(
+    `SELECT id, metadata_json FROM sessions
+      WHERE user_id = ? AND json_valid(metadata_json) = 1
+        AND json_extract(metadata_json, '$.botId') = ?`,
+    [bot.ownerUserId, bot.id],
+  );
+  for (const row of rows) {
+    const metadata = parseSessionMetadataJson(row.metadata_json ?? '{}');
+    applyBotFieldsToMetadata(metadata, bot);
+    sqliteRun('UPDATE sessions SET metadata_json = ? WHERE id = ? AND user_id = ?', [
+      JSON.stringify(metadata),
+      row.id,
+      bot.ownerUserId,
+    ]);
+  }
+}
+
+/** Bot 删除后从历史会话移除 Bot 身份与人设，避免已删除 Bot 继续注入 system prompt。 */
+function detachBotFromSessions(ownerUserId: string, botId: string): void {
+  const rows = sqliteAll<{ id: string; metadata_json: string | null }>(
+    `SELECT id, metadata_json FROM sessions
+      WHERE user_id = ? AND json_valid(metadata_json) = 1
+        AND json_extract(metadata_json, '$.botId') = ?`,
+    [ownerUserId, botId],
+  );
+  for (const row of rows) {
+    const metadata = parseSessionMetadataJson(row.metadata_json ?? '{}');
+    delete metadata['botId'];
+    delete metadata['botName'];
+    delete metadata['botPersona'];
+    delete metadata['channelPersona'];
+    delete metadata['workingDirectory'];
+    delete metadata['agentId'];
+    delete metadata['providerId'];
+    sqliteRun('UPDATE sessions SET metadata_json = ? WHERE id = ? AND user_id = ?', [
+      JSON.stringify(metadata),
+      row.id,
+      ownerUserId,
+    ]);
+  }
+}
+
 /** 把 bot 身份 / 工作区 / 人设记忆绑定到渠道会话 metadata（本轮执行前调用）。 */
 export function bindBotToSession(input: {
   bot: BotRecord;
@@ -568,22 +658,7 @@ export function bindBotToSession(input: {
   );
   if (!row) return;
   const metadata = parseSessionMetadataJson(row.metadata_json ?? '{}');
-  metadata['botId'] = input.bot.id;
-  metadata['botName'] = input.bot.name;
-  metadata['channelPersona'] = {
-    resourceId: `bot:${input.bot.id}`,
-    title: input.bot.name,
-    content: composeBotSystemPrompt(input.bot),
-  };
-  if (input.bot.workspaceRoot) {
-    metadata['workingDirectory'] = input.bot.workspaceRoot;
-  }
-  if (input.bot.agentId) {
-    metadata['agentId'] = input.bot.agentId;
-  }
-  if (input.bot.providerId) {
-    metadata['providerId'] = input.bot.providerId;
-  }
+  applyBotFieldsToMetadata(metadata, input.bot);
   sqliteRun(
     "UPDATE sessions SET metadata_json = ?, updated_at = datetime('now') WHERE id = ? AND user_id = ?",
     [JSON.stringify(metadata), input.sessionId, input.userId],
