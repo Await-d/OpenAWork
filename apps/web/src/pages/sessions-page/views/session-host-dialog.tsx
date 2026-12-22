@@ -13,6 +13,12 @@ interface SessionHostDialogProps {
   currentWorkingDirectory: string | null;
   currentSshConnectionId: string | null;
   gatewayUrl: string;
+  /**
+   * 桌面端处于 remote 网关模式时传入「整客户端指向的远端网关地址」。
+   * 服务端 `GET /hosts?remoteGatewayUrl=` 据此投影出只读的 `remote-gateway` 卡片
+   * （HOST-01 的 host 视图是统一 DTO，不按会话绑定远端网关）。本地 / Web 模式传 null。
+   */
+  remoteGatewayUrl?: string | null;
   token: string;
   onComplete: () => void;
 }
@@ -161,6 +167,7 @@ export function SessionHostDialog({
   currentWorkingDirectory,
   currentSshConnectionId,
   gatewayUrl,
+  remoteGatewayUrl = null,
   token,
   onComplete,
 }: SessionHostDialogProps) {
@@ -185,7 +192,10 @@ export function SessionHostDialog({
     let cancelled = false;
     const controller = new AbortController();
     void hostsClient
-      .list(token, { signal: controller.signal })
+      .list(token, {
+        signal: controller.signal,
+        ...(remoteGatewayUrl ? { remoteGatewayUrl } : {}),
+      })
       .then((nextHosts) => {
         if (cancelled) return;
         setHosts(nextHosts);
@@ -204,7 +214,7 @@ export function SessionHostDialog({
       cancelled = true;
       controller.abort();
     };
-  }, [currentHostId, currentWorkingDirectory, hostsClient, isOpen, token]);
+  }, [currentHostId, currentWorkingDirectory, hostsClient, isOpen, remoteGatewayUrl, token]);
 
   useEffect(() => {
     if (!isOpen || submitting) return;

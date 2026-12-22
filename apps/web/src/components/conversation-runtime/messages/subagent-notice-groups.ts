@@ -3,6 +3,7 @@ import type {
   ChatRenderDispatchGroup,
   ChatRenderEntry,
   ChatRenderGroup,
+  ChatRenderHandoffEventGroup,
   ChatRenderMessageGroup,
   ChatRenderNoticeGroup,
 } from '../../chat/message/chat-message-group-list.js';
@@ -10,10 +11,12 @@ import type {
 /**
  * 可与消息组按时间混合的**叠加层**群组。
  *
- * 两者形状不同（通知行自带正文，派工卡只带 `dispatchId` 由前端轮询），但共享
- * 同一套插入算法：都只有 `createdAt` + 稳定 `key`，都不进入 `ChatMessage[]`。
+ * 三者形状不同（通知行自带正文，派工卡只带 `dispatchId` 由前端轮询，交接事件行
+ * 只带一次 handoff 的摘要），但共享同一套插入算法：都只有 `createdAt` + 稳定
+ * `key`，都不进入 `ChatMessage[]`。
  */
-export type ChatOverlayGroup = ChatRenderNoticeGroup | ChatRenderDispatchGroup;
+export type ChatOverlayGroup =
+  ChatRenderNoticeGroup | ChatRenderDispatchGroup | ChatRenderHandoffEventGroup;
 
 /**
  * 子代理通知 → 渲染群组。

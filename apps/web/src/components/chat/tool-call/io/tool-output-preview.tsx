@@ -86,6 +86,7 @@ import { extractGitBashStatus, GitBashStatusPreview } from '../previews/git-bash
 import { ResultViewPreview } from '../previews/result-view-preview.js';
 import { SessionReadPreview } from '../previews/session-read-preview.js';
 import { buildAdminResultView, extractAdminEnvelope } from '../shared/admin-result-view.js';
+import { buildBotResultView } from '../shared/bot-result-view.js';
 import { buildChannelResultView, extractChannelAck } from '../shared/channel-result-view.js';
 import { buildLspStatusView } from '../shared/lsp-status-view.js';
 import { buildModelsResultViews } from '../shared/models-result-view.js';
@@ -528,6 +529,22 @@ function renderToolOutputBody({
   if (normalized === 'lsp_status') {
     const view = buildLspStatusView(previewOutput);
     if (view) return <ResultViewPreview view={view} />;
+  }
+
+  // Bot / 数字同事：请求 / 收件箱走结果视图；记忆写回直接展示更新后的 MEMORY.md。
+  if (normalized === 'bot_ask' || normalized === 'bot_reply' || normalized === 'bot_inbox') {
+    const botView = buildBotResultView(normalized, previewOutput);
+    if (botView) return <ResultViewPreview view={botView} />;
+  }
+  if (normalized === 'bot_memory_replace') {
+    const record =
+      previewOutput !== null && typeof previewOutput === 'object' && !Array.isArray(previewOutput)
+        ? (previewOutput as Record<string, unknown>)
+        : null;
+    const memory = record && typeof record['memory'] === 'string' ? record['memory'] : '';
+    if (record?.['ok'] === true && memory.trim().length > 0) {
+      return <MarkdownTextPreview text={memory} />;
+    }
   }
 
   // 管理类信封（`{ ok, action, … }`）：七个管理工具的列表 / 单实体 / 待确认提议。

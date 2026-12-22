@@ -33,6 +33,7 @@ import {
 } from './minimal-process-merge.js';
 import { setElementScrollTop } from '../../../utils/dom/scroll.js';
 import { decideTimeDivider } from './time-divider.js';
+import { HandoffEventRow, type ChatHandoffEvent } from './handoff-event-row.js';
 import {
   buildChatVirtualBlocks,
   ChatVirtualLayout,
@@ -98,8 +99,23 @@ export interface ChatRenderDispatchGroup {
   itemCount: number;
 }
 
+/**
+ * 团队交接事件行（demo `.handoff-event`）：与通知行 / 派工卡同属「叠加层群组」，
+ * 按 `createdAt` 插入消息群组之间，不进入 `ChatMessage[]`。
+ */
+export interface ChatRenderHandoffEventGroup {
+  kind: 'handoff-event';
+  /** 与消息组同一时间轴，用于按位置排序。 */
+  createdAt: number;
+  key: string;
+  event: ChatHandoffEvent;
+}
+
 export type ChatRenderGroup =
-  ChatRenderMessageGroup | ChatRenderNoticeGroup | ChatRenderDispatchGroup;
+  | ChatRenderMessageGroup
+  | ChatRenderNoticeGroup
+  | ChatRenderDispatchGroup
+  | ChatRenderHandoffEventGroup;
 
 export interface ChatProviderDescriptor {
   id: string;
@@ -121,6 +137,14 @@ interface ChatMessageGroupListProps {
   activeModelLabel?: string;
   activeProviderId: string;
   bottomRef: React.RefObject<HTMLDivElement | null>;
+  /**
+   * 消息列表末尾的底部留白高度（默认 CHAT_SCROLL_BOTTOM_SPACER_HEIGHT）。
+   *
+   * Team 对话流把引导条 / 团队动态作为 afterMessages 挂在消息列表下方，
+   * 默认的 80–160px 留白会在最后一条消息与引导条之间留出一段突兀的空白，
+   * 因此 team 侧传 0，让尾随内容紧贴最后一条消息。
+   */
+  bottomSpacerHeight?: number | string;
   currentUserDisplayName?: string;
   currentUserEmail: string;
   groups: ChatRenderGroup[];
@@ -197,6 +221,7 @@ export function ChatMessageGroupList({
   activeModelLabel,
   activeProviderId,
   bottomRef,
+  bottomSpacerHeight = CHAT_SCROLL_BOTTOM_SPACER_HEIGHT,
   currentUserDisplayName,
   currentUserEmail,
   groups: allGroups,
@@ -287,7 +312,7 @@ export function ChatMessageGroupList({
           />
         )}
         {trailingContent}
-        <div ref={bottomRef} style={{ height: CHAT_SCROLL_BOTTOM_SPACER_HEIGHT, flexShrink: 0 }} />
+        <div ref={bottomRef} style={{ height: bottomSpacerHeight, flexShrink: 0 }} />
       </>
     );
   }
@@ -298,6 +323,7 @@ export function ChatMessageGroupList({
       activeModelLabel={activeModelLabel}
       activeProviderId={activeProviderId}
       bottomRef={bottomRef}
+      bottomSpacerHeight={bottomSpacerHeight}
       currentUserDisplayName={currentUserDisplayName}
       currentUserEmail={currentUserEmail}
       dividerLabels={dividerLabels}
@@ -333,7 +359,11 @@ function computeDividerLabels(groups: ChatRenderGroup[]): Array<string | null> {
 }
 
 function readGroupTimestamp(group: ChatRenderGroup): number | null {
-  if (group.kind === 'subagent-notice' || group.kind === 'dispatch-card') {
+  if (
+    group.kind === 'subagent-notice' ||
+    group.kind === 'dispatch-card' ||
+    group.kind === 'handoff-event'
+  ) {
     return group.createdAt;
   }
   const first = group.entries[0]?.message;
@@ -351,6 +381,7 @@ function VirtualizedChatGroupViewport({
   activeModelLabel,
   activeProviderId,
   bottomRef,
+  bottomSpacerHeight = CHAT_SCROLL_BOTTOM_SPACER_HEIGHT,
   currentUserDisplayName,
   currentUserEmail,
   dividerLabels,
@@ -763,7 +794,7 @@ function VirtualizedChatGroupViewport({
         />
       )}
       {trailingContent}
-      <div ref={bottomRef} style={{ height: CHAT_SCROLL_BOTTOM_SPACER_HEIGHT, flexShrink: 0 }} />
+      <div ref={bottomRef} style={{ height: bottomSpacerHeight, flexShrink: 0 }} />
     </>
   );
 }
@@ -1079,6 +1110,33 @@ const ChatGroupBlock = React.memo(function ChatGroupBlock({
     );
   }
 
+  if (group.kind === 'handoff-event') {
+    return (
+      <div
+        className="chat-message-group"
+        data-chat-group-root="true"
+        data-group-key={group.key}
+        data-role="synthetic"
+      >
+        {timeDividerLabel ? <TimeDividerRow label={timeDividerLabel} /> : null}
+        {/* 与通知行同一套列骨架（占位头像 + 同一条 flex gap）：交接行要和相邻消息的
+         **内容列**左对齐，窄屏下 gap 收窄也自动跟随。 */}
+        <div
+          className="chat-message-row chat-message-row--notice"
+          data-role="synthetic"
+          data-handoff-event={group.event.id}
+        >
+          <div className="chat-message-avatar-frame" aria-hidden="true">
+            <div className="chat-message-avatar-spacer" />
+          </div>
+          <div className="chat-message-main">
+            <HandoffEventRow event={group.event} />
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   // 连续纯工具轮折叠计划（按 group 引用缓存，见 readCrossMessageToolPlan）。
   // 放在三个 kind 分支之后：非消息组不需要这份计算。
   //
@@ -1304,6 +1362,10 @@ function readGroupContentMetrics(group: ChatRenderGroup): GroupContentMetrics {
     // 卡片内容由 `DispatchAnchorCard` 自己轮询，本层看不到 item 列表；
     // 只按锚点记录的事项数给一个内容权重兜底（仅影响高度估算）。
     metrics = { contentWeight: group.itemCount * 16, statuses: '' };
+  } else if (group.kind === 'handoff-event') {
+    const detailLength =
+      (group.event.failureReason?.length ?? 0) + (group.event.summary?.length ?? 0);
+    metrics = { contentWeight: detailLength, statuses: group.event.state };
   } else {
     let contentWeight = 0;
     const statuses: string[] = [];
@@ -1347,6 +1409,8 @@ function getGroupLayoutSignature(
     // 随轮询变化一次。状态只影响卡片内部高度，由 ResizeObserver 实测纠偏；
     // 把它写进签名等于让整个时间线每 2s 重排一次。
     signature = `dispatch:${group.dispatchId}:${group.itemCount}`;
+  } else if (group.kind === 'handoff-event') {
+    signature = `handoff:${group.event.id}:${group.event.state}:${group.event.failureReason ?? ''}`;
   } else {
     signature = group.entries
       .map((entry) => {
@@ -1449,6 +1513,12 @@ export function estimateGroupHeight(
   if (group.kind === 'dispatch-card') {
     // 首帧估高；挂载后由 ResizeObserver 实测覆盖。
     return estimateDispatchCardHeight(group.itemCount);
+  }
+
+  if (group.kind === 'handoff-event') {
+    // 单行 pill；带原因 / 摘要时多一行（允许换行）。挂载后由 ResizeObserver 实测覆盖。
+    const hasDetail = Boolean(group.event.failureReason || group.event.summary);
+    return hasDetail ? 52 : 32;
   }
 
   // 「简洁」档走跨消息过程段合并（与渲染层同源，见 readMinimalProcessPlan）：

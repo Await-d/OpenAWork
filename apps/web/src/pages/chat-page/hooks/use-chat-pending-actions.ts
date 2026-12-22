@@ -9,7 +9,7 @@
  * - 派生：`activePendingQuestion`、`pendingPermissionsById`
  * - 派生回调：toggleOption、自填回填、replyInlineQuestion、
  *   handleInlinePermissionDecision、resolveInlinePermissionActions
- * - cross-domain effect：publishSessionPendingPermission /
+ * - cross-domain effect：publishSessionPendingPermissions /
  *   publishSessionPendingQuestion（观察者通知）
  * - 维护：每当 `activePendingQuestion?.requestId` 变化重置 inline 草稿
  *
@@ -44,14 +44,14 @@ import {
   type ChatMessage,
   dismissPermissionEventMessage,
 } from '../../../components/conversation-runtime/messages/support.js';
-import { toSessionPendingPermissionState } from '../../../components/conversation-runtime/session/session-runtime.js';
+import { toSessionPendingPermissionStates } from '../../../utils/permission/pending-permission-state.js';
 import {
   getPermissionReplyStatusCode,
   getPermissionReplySuccessMessage,
   replyPermissionRequest,
 } from '../../../utils/permission/permission-reply.js';
 import {
-  publishSessionPendingPermission,
+  publishSessionPendingPermissions,
   publishSessionPendingQuestion,
   requestCurrentSessionRefresh,
   requestSessionListRefresh,
@@ -240,9 +240,9 @@ export function useChatPendingActions(options: UseChatPendingActionsOptions): Ch
     if (!currentSessionId) {
       return;
     }
-    publishSessionPendingPermission(
+    publishSessionPendingPermissions(
       currentSessionId,
-      toSessionPendingPermissionState(pendingPermissions),
+      toSessionPendingPermissionStates(pendingPermissions),
     );
   }, [currentSessionId, pendingPermissions]);
 

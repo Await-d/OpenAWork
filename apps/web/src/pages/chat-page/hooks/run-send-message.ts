@@ -59,6 +59,7 @@ import {
   formatGatewayStreamErrorMessage,
   useGatewayClient,
 } from '../../../hooks/gateway/useGatewayClient.js';
+import { DEFAULT_MESSAGE_HARD_MAX_CHARS } from '../../../hooks/use-message-limits.js';
 
 import type {
   ChatSettingsModel,
@@ -472,8 +473,11 @@ export async function runSendMessage(
       token,
     });
     const limits = await createMessageLimitsClient(gatewayUrl).read(token ?? '');
-    if (preparedStandardInput.text.length > limits.maxChars) {
-      const message = `消息（含附件摘要）超过当前 ${limits.maxChars.toLocaleString()} 字符上限，请缩短文本或移除附件后重试。内容已保留。`;
+    // `maxChars` 是「内联上限」：超过它的正文会在网关落库时自动转成工作区文件索引
+    // （模型只看到索引），因此这里不再按 `maxChars` 拒绝；只有硬上限仍不可发送。
+    const hardMaxChars = limits.hardMaxChars ?? DEFAULT_MESSAGE_HARD_MAX_CHARS;
+    if (preparedStandardInput.text.length > hardMaxChars) {
+      const message = `消息（含附件摘要）超过最大可发送字符数 ${hardMaxChars.toLocaleString()}，请缩短文本或移除附件后重试。内容已保留。`;
       setStreamError(message);
       toast(message, 'warning');
       return false;

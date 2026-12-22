@@ -389,8 +389,11 @@ export function ChatComposer({
     pasteCollapsed ? combinePastedText(pasteCollapsed.text, input) : input
   ).length;
   const messageOverLimit = messageMaxChars !== undefined && messageCharacterCount > messageMaxChars;
+  // 超过内联上限只提示「将转文件索引」；真正不可发送的是硬上限。未传硬上限的
+  // 旧宿主退回内联上限，保持原有的阻止行为。
+  const messageHardLimit = messageHardMaxChars ?? messageMaxChars;
   const messageOverHardLimit =
-    messageHardMaxChars !== undefined && messageCharacterCount > messageHardMaxChars;
+    messageHardLimit !== undefined && messageCharacterCount > messageHardLimit;
 
   const slashIncludesWorkspaceCatalog = slashCommandItems.some((item) => item.source !== 'command');
   const canSubmit = imageGenerationMode
@@ -410,7 +413,8 @@ export function ChatComposer({
     !imageGenerationMode &&
     Boolean(onQueueMessage) &&
     (showStopAction || hasRemoteSessionBusyState) &&
-    canSubmit;
+    canSubmit &&
+    !messageOverHardLimit;
   // 数组字面量里的「展开 + 三元」会被编译器判为
   // "Unexpected terminal kind `ternary` for logical test block" 并放弃优化本组件。
   // 改成顺序 push：拼出来的字符串与原来逐字一致（无快捷键时同样为 undefined）。

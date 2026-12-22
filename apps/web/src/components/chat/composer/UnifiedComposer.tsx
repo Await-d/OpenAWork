@@ -456,6 +456,7 @@ export function UnifiedComposer(props: UnifiedComposerProps) {
     isBrowsingInputHistory,
     submitPending,
     messageMaxChars,
+    messageHardMaxChars,
     agentOptions,
     defaultAgentLabel,
     queuedComposerPreviews,
@@ -591,6 +592,7 @@ export function UnifiedComposer(props: UnifiedComposerProps) {
 
       <ChatComposer
         messageMaxChars={messageMaxChars}
+        messageHardMaxChars={messageHardMaxChars}
         variant={composerVariant}
         editorMode={editorMode}
         activeProviderId={activeProviderId}

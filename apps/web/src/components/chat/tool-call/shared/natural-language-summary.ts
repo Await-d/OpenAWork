@@ -271,6 +271,13 @@ export function naturalLanguageSummary(
   if (n === 'mcp_list_tools') return '已列举了 MCP 工具';
   if (n === 'models') return '已搜索了可用模型';
 
+  // ── Bot / 数字同事 ──
+  // 产品术语用「数字同事」而非英文 Bot：摘要守卫只允许白名单里的拉丁词。
+  if (n === 'bot_ask') return '已发送了数字同事请求';
+  if (n === 'bot_reply') return '已回复了数字同事请求';
+  if (n === 'bot_inbox') return '已查看了数字同事收件箱';
+  if (n === 'bot_memory_replace') return '已更新了数字同事记忆';
+
   // ── 折叠工具入口 ──
   // 网关把 `tool_invoke` 解包成内层工具**执行**，但**呈报名仍是 `tool_invoke`**
   // （`ToolCallResult.toolName = request.toolName`，`stream-permission-safe-siblings`

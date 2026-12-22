@@ -248,4 +248,110 @@ describe('applyStreamToolResult', () => {
     });
     expect(liveToolCalls.get('call-live')?.status).toBe('completed');
   });
+
+  /**
+   * 已提交工具仍在当前实时视图里（attach 把恢复快照的 parts 播种成 segments，
+   * 历史消息里同一 `toolCallId` 也已在快照中）：`tool_result` 必须收口当前分段，
+   * 否则实时气泡里的卡片会永久停在 running + `_batchProgress`，并顶掉历史消息里
+   * 已更新的结果（`run_code` 子调用全部完成却一直卡在运行中的现场）。
+   */
+  it('已提交但当前 segments 仍含该工具时，tool_result 必须收口分段并清掉实时进度', () => {
+    const liveToolCalls = new Map<string, LiveToolCallState>([
+      [
+        'rc1',
+        {
+          createdAt: 1,
+          inputText: '{"code":"return 1;"}',
+          status: 'streaming',
+          toolCallId: 'rc1',
+          toolName: 'run_code',
+          batchProgress: {
+            subTools: [{ index: 0, tool: 'grep', status: 'completed', durationMs: 64 }],
+            completedCount: 1,
+            totalCount: 1,
+          },
+        },
+      ],
+    ]);
+    const segments = [
+      {
+        id: 'rc1',
+        type: 'tool' as const,
+        toolCallId: 'rc1',
+        toolName: 'run_code',
+        input: {
+          code: 'return 1;',
+          _batchProgress: {
+            subTools: [{ index: 0, tool: 'grep', status: 'completed', durationMs: 64 }],
+            completedCount: 1,
+            totalCount: 1,
+          },
+        },
+        status: 'running' as const,
+      },
+    ];
+
+    const result = applyStreamToolResult({
+      accumulatedSegments: segments,
+      event: {
+        output: '{"ok":true,"result":{"a":1}}',
+        toolCallId: 'rc1',
+        toolName: 'run_code',
+      },
+      committedToolCallIds: new Set(['rc1']),
+      hasPendingPermission: false,
+      liveToolCalls,
+    });
+
+    const toolPart = result.accumulatedSegments.find((part) => part.type === 'tool');
+    expect(toolPart).toMatchObject({
+      toolCallId: 'rc1',
+      status: 'completed',
+      output: '{"ok":true,"result":{"a":1}}',
+    });
+    expect(
+      toolPart && toolPart.type === 'tool' ? toolPart.input['_batchProgress'] : undefined,
+    ).toBe(undefined);
+    expect(liveToolCalls.get('rc1')?.status).toBe('completed');
+    expect(liveToolCalls.get('rc1')?.batchProgress).toBeUndefined();
+  });
+
+  /**
+   * 审批续跑：已提交轮的 `tool_progress` 会为旧 `toolCallId` 重建 `liveToolCalls`
+   * 条目（segments 里没有它）。`tool_result` 必须把该条目收口，但**不能**往当前
+   * segments 里插占位段（那是下一轮，会变成幽灵工具卡）。
+   */
+  it('已提交且仅 liveToolCalls 有条目时收口 liveToolCalls 但不插占位段', () => {
+    const liveToolCalls = new Map<string, LiveToolCallState>([
+      [
+        'rc1',
+        {
+          createdAt: 1,
+          inputText: '{"code":"return 1;"}',
+          status: 'streaming',
+          toolCallId: 'rc1',
+          toolName: 'run_code',
+          batchProgress: {
+            subTools: [{ index: 0, tool: 'grep', status: 'completed', durationMs: 64 }],
+            completedCount: 1,
+            totalCount: 1,
+          },
+        },
+      ],
+    ]);
+    const segments = [{ id: 'msg:text', type: 'text' as const, text: '下一轮正文' }];
+
+    const result = applyStreamToolResult({
+      accumulatedSegments: segments,
+      event: { output: '{"ok":true}', toolCallId: 'rc1', toolName: 'run_code' },
+      committedToolCallIds: new Set(['rc1']),
+      hasPendingPermission: false,
+      liveToolCalls,
+    });
+
+    expect(result.accumulatedSegments).toBe(segments);
+    expect(result.accumulatedSegments.filter((part) => part.type === 'tool')).toHaveLength(0);
+    expect(liveToolCalls.get('rc1')?.status).toBe('completed');
+    expect(liveToolCalls.get('rc1')?.output).toBe('{"ok":true}');
+  });
 });

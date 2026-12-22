@@ -3,6 +3,7 @@ import { createMessageLimitsClient } from '@openAwork/web-client';
 import type { MessageLimitsSnapshot } from '@openAwork/web-client';
 
 export const DEFAULT_MESSAGE_MAX_CHARS = 32768;
+export const DEFAULT_MESSAGE_HARD_MAX_CHARS = 200000;
 interface LimitsState {
   snapshot: MessageLimitsSnapshot | null;
   loading: boolean;
@@ -138,5 +139,6 @@ export function useMessageLimits(gatewayUrl: string, token: string | null, user 
     reload,
     save,
     maxChars: state.snapshot?.maxChars ?? DEFAULT_MESSAGE_MAX_CHARS,
+    hardMaxChars: state.snapshot?.hardMaxChars ?? DEFAULT_MESSAGE_HARD_MAX_CHARS,
   };
 }

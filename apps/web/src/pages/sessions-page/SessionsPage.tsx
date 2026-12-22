@@ -9,6 +9,7 @@ import {
 import type { TokenStore } from '@openAwork/web-client';
 import { useAuthStore } from '../../stores/auth/auth.js';
 import { useUIStateStore } from '../../stores/ui/uiState.js';
+import { isTauriRuntime, readDesktopGatewayMode } from '../../utils/gateway/desktop-gateway.js';
 import { exportSession, importSession } from '../../utils/session/session-transfer.js';
 import { logger } from '../../utils/log/logger.js';
 import { toast } from '../../components/common/feedback/ToastNotification.js';
@@ -156,6 +157,13 @@ export default function SessionsPage() {
   }, []);
   const token = useAuthStore((s) => s.accessToken);
   const gatewayUrl = useAuthStore((s) => s.gatewayUrl);
+  // 桌面端处于 remote 网关模式时，把整客户端指向的远端网关地址投影给 Host 选择器
+  // （`GET /hosts?remoteGatewayUrl=`）；本地 / Web 模式为 null，不产生远程卡片。
+  const remoteGatewayUrl = useMemo(() => {
+    if (!isTauriRuntime()) return null;
+    if (readDesktopGatewayMode() !== 'remote') return null;
+    return gatewayUrl || null;
+  }, [gatewayUrl]);
   const workspacePickerDataSource = useMemo(
     () =>
       buildWorkspacePickerDataSource({
@@ -1026,6 +1034,7 @@ export default function SessionsPage() {
             onExport={() => void handleExport(selected)}
             onCopyId={() => handleCopyId(selected.id)}
             gatewayUrl={gatewayUrl}
+            remoteGatewayUrl={remoteGatewayUrl}
             token={token ?? ''}
             onRefreshSessions={() => loadSessions(true)}
           />

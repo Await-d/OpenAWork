@@ -28,6 +28,7 @@ it('持续挂载的客户端定时获取远端上限，卸载后停止', async (
   const hook = mount();
   await act(async () => undefined);
   expect(hook.result.current.maxChars).toBe(4096);
+  expect(hook.result.current.hardMaxChars).toBe(200000);
   read.mockResolvedValue({ ...snapshot, maxChars: 8192 });
   await act(async () => vi.advanceTimersByTimeAsync(MESSAGE_LIMITS_POLL_MS));
   expect(hook.result.current.maxChars).toBe(8192);

@@ -102,7 +102,7 @@ export function ChatComposerQueue({
 
       {queuedMessages[0]?.exceedsMessageLimit && (
         <p role="alert" className="composer-queue-limit-warning">
-          队首消息超过当前上限，队列已暂停。请恢复编辑或移除该消息。
+          队首消息超过最大可发送字符数，队列已暂停。请恢复编辑或移除该消息。
         </p>
       )}
 

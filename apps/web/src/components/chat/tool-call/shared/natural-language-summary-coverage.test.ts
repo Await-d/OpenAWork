@@ -102,6 +102,11 @@ const COVERED_TOOL_NAMES: readonly string[] = [
   'agent_manage',
   'team_workspace_manage',
   'models',
+  // ── Bot / 数字同事 ──
+  'bot_ask',
+  'bot_reply',
+  'bot_inbox',
+  'bot_memory_replace',
   // ── 代码图谱 / LSP ──
   'codegraph_status',
   'codegraph_index',

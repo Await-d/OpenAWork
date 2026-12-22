@@ -51,9 +51,9 @@ function findMatchingLine(
   const start = Math.max(0, center - radius);
   const end = Math.min(lines.length - 1, center + radius);
   for (let index = start; index <= end; index += 1) {
-    if (index === center) {
-      continue;
-    }
+    // 不跳过 center：原地命中已在调用方的快速路径里返回；这里保留 center 是为了
+    // 「原行号越界」时 center 是被夹紧后的末行、而非已校验过的原行号，
+    // 跳过会把真实存在的同一文本行漏掉（被误标 stale）。
     const hash = computeReviewCommentAnchorHash({ side, text: lines[index] ?? '' });
     if (hash === expectedHash) {
       return index;
@@ -90,14 +90,19 @@ export function reanchorReviewComments(input: {
       return comment.anchorStatus === 'stale' ? comment : { ...comment, anchorStatus: 'stale' };
     }
 
-    const targetIndex = Math.max(0, Math.min(lines.length - 1, comment.lineStart - 1));
+    const rawTargetIndex = comment.lineStart - 1;
+    const targetIndex = Math.max(0, Math.min(lines.length - 1, rawTargetIndex));
     const expectedHash = computeReviewCommentAnchorHash({
       side: comment.side,
       text: comment.anchorText,
     });
+    // 只有原行号确实还在当前文本范围内时才允许「原地命中」。行号越界（文件变短 /
+    // 行被删光）时把越界值夹到最后一行再比文本，会把「恰好与末行同文本」的评论
+    // 误判成仍在原位置（重复内容更是必中）——必须从越界位置重新走搜索。
     if (
+      rawTargetIndex === targetIndex &&
       computeReviewCommentAnchorHash({ side: comment.side, text: lines[targetIndex] ?? '' }) ===
-      expectedHash
+        expectedHash
     ) {
       return comment.anchorStatus === 'ok' ? comment : { ...comment, anchorStatus: 'ok' };
     }
@@ -110,11 +115,20 @@ export function reanchorReviewComments(input: {
     }
 
     const delta = found - targetIndex;
+    // 区间长度（至少 1 行）保持不变：原地/范围内时整体按 delta 平移；原行号越界时
+    // delta 是「相对被夹紧的末行」算出来的，平移落点会错位，因此直接用 found 作为
+    // 新起点。
+    const span = Math.max(1, comment.lineEnd - comment.lineStart + 1);
+    const rawStartLine = rawTargetIndex === targetIndex ? comment.lineStart + delta : found + 1;
+    // 起止行独立夹到 [1, lines.length] 会产生 lineStart > lineEnd 的倒挂区间（区间评论
+    // 靠近文件尾被截断时）。先夹起点再按 span 推终点并夹紧，最后统一排序保底。
+    const startLine = Math.max(1, Math.min(lines.length, rawStartLine));
+    const endLine = Math.max(1, Math.min(lines.length, startLine + span - 1));
     return {
       ...comment,
       anchorStatus: 'ok',
-      lineEnd: Math.max(1, Math.min(lines.length, comment.lineEnd + delta)),
-      lineStart: Math.max(1, Math.min(lines.length, comment.lineStart + delta)),
+      lineStart: Math.min(startLine, endLine),
+      lineEnd: Math.max(startLine, endLine),
     };
   });
 }

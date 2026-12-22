@@ -402,6 +402,61 @@ describe('useConversationStream 轮次边界', () => {
     );
   });
 
+  /**
+   * 已提交的 `toolCallId` 仍在当前 segments 里（attach 把恢复快照的分段播种进来，
+   * 历史快照里同一工具也已存在）：`tool_result` 必须收口当前分段。旧实现只看
+   * 「历史里有没有」就整段跳过，实时卡片于是永久停在 running（`run_code` 子调用
+   * 全部完成却一直显示运行中）。
+   */
+  it('已提交但当前 segments 仍含该工具时，tool_result 收口分段而不是跳过', () => {
+    const committedMessages: ChatMessage[] = [
+      {
+        id: 'persisted-round',
+        role: 'assistant',
+        content: '',
+        clientRequestId: 'request-1:assistant:1',
+        parts: [
+          {
+            id: 'tool-1',
+            type: 'tool',
+            toolCallId: 'tool-1',
+            toolName: 'run_code',
+            input: { code: 'return 1;' },
+            status: 'running',
+          },
+        ],
+      },
+    ];
+    const { result } = renderStream({ getMessages: () => committedMessages });
+
+    act(() => {
+      result.current.handleEvent(toolCallDelta);
+      result.current.handleEvent({
+        type: 'tool_progress',
+        toolCallId: 'tool-1',
+        toolName: 'run_code',
+        subTools: [{ index: 0, tool: 'grep', status: 'completed', durationMs: 64 }],
+        completedCount: 1,
+        totalCount: 1,
+      });
+    });
+    expect(result.current.getCurrentSegments()[0]).toMatchObject({
+      type: 'tool',
+      toolCallId: 'tool-1',
+      status: 'running',
+    });
+
+    act(() => {
+      result.current.handleEvent(toolResult);
+    });
+
+    const toolPart = result.current
+      .getCurrentSegments()
+      .find((part): part is ChatToolPart => part.type === 'tool');
+    expect(toolPart).toMatchObject({ toolCallId: 'tool-1', status: 'completed', output: 'ok' });
+    expect(toolPart?.input['_batchProgress']).toBeUndefined();
+  });
+
   it('网关轮次推进后到达的裸工具调用开启新一轮', () => {
     const { messages, result } = renderStream();
 

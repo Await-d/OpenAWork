@@ -53,6 +53,30 @@ export function toSessionPendingPermissionState(
 }
 
 /**
+ * 把同一会话的**全部**待审批权限请求转成前端状态列表（按服务端返回顺序）。
+ *
+ * 批量工具（`batch` / `run_code`）或一轮里的多个工具调用会同时创建多条
+ * pending 权限请求；只取第一条（`toSessionPendingPermissionState`）会让弹窗
+ * 逐个出现——前一个批准后又弹出下一个，看起来像重复展示。浮窗消费完整列表，
+ * 把同批请求合并到一个弹窗里处理。
+ */
+export function toSessionPendingPermissionStates(
+  pendingPermissions: PendingPermissionRequest[],
+): SessionPendingPermissionState[] {
+  const states: SessionPendingPermissionState[] = [];
+  for (const request of pendingPermissions) {
+    if (request.status !== 'pending') {
+      continue;
+    }
+    const state = toSessionPendingPermissionStateFromRequest(request);
+    if (state) {
+      states.push(state);
+    }
+  }
+  return states;
+}
+
+/**
  * 「这条工具输出代表正在等待用户响应」的判定。
  *
  * 已知问题（收口待做，需逐条核验消费者用例后再动）：这份关键词表用 `includes` 全串匹配，

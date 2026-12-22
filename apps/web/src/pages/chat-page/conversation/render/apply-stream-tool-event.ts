@@ -84,11 +84,21 @@ export function applyStreamToolResult(input: ApplyStreamToolResultInput): Applie
    * 存在的幽灵消息，位置还落在后续正文之后。刷新走服务端快照所以看不到它，
    * 这正是「只有盯着看才出现、刷新就正常」的成因。
    *
-   * 同时**不写** `liveToolCalls`：已提交轮次的工具留在表里会让
-   * `shouldStartNewRound` 的 `haveAllToolResultsLanded` 兜底脏掉（旧工具全部落定 +
-   * 新一轮工具未落定也跟着变真），把下一轮提前切开。
+   * 但「已提交」不等于「当前实时视图里没有它」：attach / 重连会把恢复快照的
+   * `parts` 直接播种成 `segments`（同一 `toolCallId` 已在历史消息里、又在当前
+   * 渲染分段里），审批续跑的 `tool_progress` 也会为已提交工具重建 `liveToolCalls`
+   * 条目。这些场景下若一并跳过，实时卡片会永远停在 `running` + 旧的
+   * `_batchProgress`（历史消息虽被更新，却被同一 `toolCallId` 的实时气泡顶掉），
+   * 表现为 `run_code` 等长耗时工具「子调用全部完成但状态一直卡在运行中」。
+   * 因此只在**实时状态里也没有它**时才跳过；已有分段就更新分段，已有
+   * `liveToolCalls` 条目就收口该条目（但仍不往空 segments 里插占位段）。
    */
-  if (committedToolCallIds.has(event.toolCallId)) {
+  const hasLiveSegment = accumulatedSegments.some(
+    (part) => part.type === 'tool' && part.toolCallId === event.toolCallId,
+  );
+  const hasLiveToolCall = liveToolCalls.has(event.toolCallId);
+  const alreadyCommitted = committedToolCallIds.has(event.toolCallId);
+  if (alreadyCommitted && !hasLiveSegment && !hasLiveToolCall) {
     return {
       accumulatedSegments,
       ...(rawPendingPermissionRequestId ? { rawPendingPermissionRequestId } : {}),
@@ -117,26 +127,29 @@ export function applyStreamToolResult(input: ApplyStreamToolResultInput): Applie
   });
 
   return {
-    accumulatedSegments: applyToolResultToStreamingSegment(accumulatedSegments, {
-      toolCallId: event.toolCallId,
-      /**
-       * 必须带上真实工具名：占位段（匹配不到 `tool_call` 时新建）靠它显示，
-       * 漏传就会永久渲染成「工具调用」。`use-conversation-stream.ts` 的同名
-       * 调用点是传的，这里曾经漏掉——表现为界面上冒出一条名字是 `tool` 的
-       * 工具卡，且不会再有 `tool_call_delta` 来补齐它。
-       */
-      toolName: event.toolName,
-      output: event.output,
-      isError: hasPendingPermission ? false : event.isError,
-      status: hasPendingPermission ? 'paused' : event.isError ? 'failed' : 'completed',
-      ...(event.attachments && event.attachments.length > 0
-        ? { attachments: event.attachments }
-        : {}),
-      ...(hasPendingPermission && rawPendingPermissionRequestId
-        ? { pendingPermissionRequestId: rawPendingPermissionRequestId }
-        : {}),
-      ...(event.resumedAfterApproval ? { resumedAfterApproval: true } : {}),
-    }),
+    accumulatedSegments:
+      alreadyCommitted && !hasLiveSegment
+        ? accumulatedSegments
+        : applyToolResultToStreamingSegment(accumulatedSegments, {
+            toolCallId: event.toolCallId,
+            /**
+             * 必须带上真实工具名：占位段（匹配不到 `tool_call` 时新建）靠它显示，
+             * 漏传就会永久渲染成「工具调用」。`use-conversation-stream.ts` 的同名
+             * 调用点是传的，这里曾经漏掉——表现为界面上冒出一条名字是 `tool` 的
+             * 工具卡，且不会再有 `tool_call_delta` 来补齐它。
+             */
+            toolName: event.toolName,
+            output: event.output,
+            isError: hasPendingPermission ? false : event.isError,
+            status: hasPendingPermission ? 'paused' : event.isError ? 'failed' : 'completed',
+            ...(event.attachments && event.attachments.length > 0
+              ? { attachments: event.attachments }
+              : {}),
+            ...(hasPendingPermission && rawPendingPermissionRequestId
+              ? { pendingPermissionRequestId: rawPendingPermissionRequestId }
+              : {}),
+            ...(event.resumedAfterApproval ? { resumedAfterApproval: true } : {}),
+          }),
     ...(rawPendingPermissionRequestId ? { rawPendingPermissionRequestId } : {}),
   };
 }

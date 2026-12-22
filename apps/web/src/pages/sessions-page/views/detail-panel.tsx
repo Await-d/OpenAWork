@@ -60,6 +60,12 @@ interface DetailPanelProps {
   onExport: () => void;
   onCopyId: () => void;
   gatewayUrl: string;
+  /**
+   * 桌面端 remote 模式下的整客户端远端网关地址（本地 / Web 为 null）。
+   * 传入 `SessionHostDialog` 后，`GET /hosts?remoteGatewayUrl=` 会把
+   * `remote-gateway` 只读卡片投影进 host 列表（HOST-01 / HOST-04）。
+   */
+  remoteGatewayUrl?: string | null;
   token: string;
   onRefreshSessions?: () => Promise<void> | void;
 }
@@ -424,6 +430,7 @@ export function DetailPanel({
   onExport,
   onCopyId,
   gatewayUrl,
+  remoteGatewayUrl = null,
   token,
   onRefreshSessions,
 }: DetailPanelProps) {
@@ -1131,6 +1138,7 @@ export function DetailPanel({
         currentWorkingDirectory={selectedWorkingDirectory}
         currentSshConnectionId={selectedSshConnectionId}
         gatewayUrl={gatewayUrl}
+        remoteGatewayUrl={remoteGatewayUrl}
         token={token}
         onComplete={() => {
           void onRefreshSessions?.();

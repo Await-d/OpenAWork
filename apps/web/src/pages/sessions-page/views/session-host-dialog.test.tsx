@@ -98,4 +98,57 @@ describe('SessionHostDialog', () => {
     });
     expect(onClose).toHaveBeenCalledTimes(1);
   });
+
+  it('传入 remoteGatewayUrl 时把整客户端远端网关投影给 GET /hosts，并渲染禁用卡片', async () => {
+    const requests: Array<{ url: string }> = [];
+    globalThis.fetch = ((input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      requests.push({ url });
+      if (url.includes('/hosts')) {
+        return Promise.resolve(
+          jsonResponse({
+            ok: true,
+            hosts: [
+              ...HOSTS,
+              {
+                id: 'remote-gateway:http://gw.example.test:3000',
+                kind: 'remote-gateway',
+                label: '远程网关 · gw.example.test:3000',
+                status: 'configured',
+                workspaceRoots: [],
+                lastSeenAt: null,
+                capabilities: ['files.read', 'files.write'],
+                gatewayUrl: 'http://gw.example.test:3000',
+              },
+            ],
+          }),
+        );
+      }
+      return Promise.resolve(jsonResponse({ data: { message: 'not found' } }, 404));
+    }) as typeof fetch;
+
+    render(
+      <SessionHostDialog
+        isOpen
+        onClose={vi.fn()}
+        sessionId="sess-1"
+        currentWorkingDirectory="/ws"
+        currentSshConnectionId={null}
+        gatewayUrl="http://localhost:3000"
+        remoteGatewayUrl="http://gw.example.test:3000"
+        token="token-1"
+        onComplete={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => expect(screen.getByText('远程网关 · gw.example.test:3000')).toBeTruthy());
+    const hostRequest = requests.find((request) => request.url.includes('/hosts'));
+    expect(hostRequest?.url).toContain(
+      `remoteGatewayUrl=${encodeURIComponent('http://gw.example.test:3000')}`,
+    );
+    const remoteCard = screen
+      .getByText('远程网关 · gw.example.test:3000')
+      .closest('button') as HTMLButtonElement | null;
+    expect(remoteCard?.disabled).toBe(true);
+  });
 });

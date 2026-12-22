@@ -701,6 +701,11 @@ export function useConversationStream(
         // 界面上会出现两条同 `toolCallId` 的条目（一条历史、一条当前流）。
         // 只有历史里没有时（attach / 重连）才需要占位等 `tool_call_delta` 补齐。
         // 探测口径与 `permission-merge.ts` 的预筛一致：有 parts 看 parts，旧格式看 content。
+        //
+        // 但「已提交」不等于「当前流里没有它」：attach 播种的 segments / 审批续跑的
+        // 实时分段里可能仍有同一个 `toolCallId` 的运行中分片。此时跳过更新会让该分片
+        // 永久停在 running（历史那份被同一 `toolCallId` 的实时气泡顶掉），因此只要
+        // 当前 segments 里已有该工具就仍要收口；仍不在 segments 里时才跳过，避免插占位段。
         const alreadyCommitted = (configRef.current.getMessages?.() ?? []).some(
           (message) =>
             message.role === 'assistant' &&
@@ -710,7 +715,10 @@ export function useConversationStream(
                 )
               : message.content.includes(event.toolCallId)),
         );
-        if (!alreadyCommitted) {
+        const hasLiveSegment = acc.segments.some(
+          (segment) => segment.type === 'tool' && segment.toolCallId === event.toolCallId,
+        );
+        if (!alreadyCommitted || hasLiveSegment) {
           acc.segments = applyToolResultToStreamingSegment(acc.segments, {
             toolCallId: event.toolCallId,
             // 续跑（提问回答 / 审批通过）不会再有该 toolCallId 的 tool_call_delta，

@@ -126,6 +126,11 @@ export const MODEL_VISIBLE_TOOL_NAMES: readonly string[] = [
   'agent_manage',
   'team_workspace_manage',
   'models',
+  // ── Bot / 数字同事 ──
+  'bot_ask',
+  'bot_reply',
+  'bot_inbox',
+  'bot_memory_replace',
   // ── 代码图谱 / LSP ──
   'codegraph_status',
   'codegraph_index',
@@ -272,6 +277,11 @@ export const TOOL_VISUAL_ROUTES: Readonly<Record<string, ToolVisualRoute>> = {
   agent_manage: 'shape-based',
   team_workspace_manage: 'shape-based',
   models: 'block-preview',
+  // ── Bot / 数字同事 ──
+  bot_ask: 'block-preview',
+  bot_reply: 'block-preview',
+  bot_inbox: 'block-preview',
+  bot_memory_replace: 'block-preview',
   // ── 代码图谱 / LSP ──
   codegraph_status: 'block-preview',
   codegraph_index: 'block-preview',

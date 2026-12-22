@@ -262,7 +262,11 @@ export function useUnifiedComposerState(opts: UseUnifiedComposerStateOptions) {
     items: EMPTY_QUEUED_COMPOSER_MESSAGES,
   });
   const [streamError, setStreamError] = useState<string | null>(null);
-  const { maxChars: messageMaxChars } = useMessageLimits(gatewayUrl, token, currentUserEmail);
+  const { maxChars: messageMaxChars, hardMaxChars: messageHardMaxChars } = useMessageLimits(
+    gatewayUrl,
+    token,
+    currentUserEmail,
+  );
 
   // ─── Refs ─────────────────────────────────────────────────────────────────
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -540,7 +544,7 @@ export function useUnifiedComposerState(opts: UseUnifiedComposerStateOptions) {
   const enqueueComposerMessage = useCallback(
     async (overrideText?: string): Promise<boolean> => {
       const queuedText = sanitizeComposerPlainText(overrideText ?? input).trim();
-      if ((overrideText ?? input).length > messageMaxChars) return false;
+      if ((overrideText ?? input).length > messageHardMaxChars) return false;
       const queuedItem = await enqueueComposerMessageDirect(overrideText);
       if (!queuedItem) {
         return false;
@@ -591,7 +595,7 @@ export function useUnifiedComposerState(opts: UseUnifiedComposerStateOptions) {
       enqueueOnBackend,
       input,
       queuedComposerScope,
-      messageMaxChars,
+      messageHardMaxChars,
       recordSubmittedInputHistory,
       setAttachedFiles,
       setAttachmentItems,
@@ -773,7 +777,7 @@ export function useUnifiedComposerState(opts: UseUnifiedComposerStateOptions) {
         return enqueueComposerMessage(overrideText);
       }
       const submittedText = overrideText ?? input;
-      if (submittedText.length > messageMaxChars) return false;
+      if (submittedText.length > messageHardMaxChars) return false;
       const submittedDraftRevision = composerDraftRevisionRef.current;
       const payload: UnifiedComposerSubmitPayload = {
         text: submittedText,
@@ -818,7 +822,7 @@ export function useUnifiedComposerState(opts: UseUnifiedComposerStateOptions) {
     [
       input,
       attachedFiles,
-      messageMaxChars,
+      messageHardMaxChars,
       attachmentItems,
       imageGenerationMode,
       imageGenerationDefaults,
@@ -1044,7 +1048,7 @@ export function useUnifiedComposerState(opts: UseUnifiedComposerStateOptions) {
         queuedMessageId?: string;
       },
     ) => {
-      if ((overrideText ?? input).length > messageMaxChars) return false;
+      if ((overrideText ?? input).length > messageHardMaxChars) return false;
       const payload: UnifiedComposerSubmitPayload = {
         text: overrideText ?? input,
         files: options?.queuedFiles ?? attachedFiles,
@@ -1110,7 +1114,7 @@ export function useUnifiedComposerState(opts: UseUnifiedComposerStateOptions) {
 
     const [nextQueuedMessage] = queuedComposerMessages;
     if (!nextQueuedMessage || nextQueuedMessage.requiresAttachmentRebind) return;
-    if (nextQueuedMessage.text.length > messageMaxChars) return;
+    if (nextQueuedMessage.text.length > messageHardMaxChars) return;
 
     const flushScope = queuedComposerScope;
     queueFlushInFlightScopesRef.current.add(flushScope);
@@ -1216,7 +1220,7 @@ export function useUnifiedComposerState(opts: UseUnifiedComposerStateOptions) {
   }, [
     canStopSession,
     claimQueueItemsOnBackend,
-    messageMaxChars,
+    messageHardMaxChars,
     queuedComposerMessages,
     queuedComposerScope,
     queueFlushRetryNonce,
@@ -1296,9 +1300,11 @@ export function useUnifiedComposerState(opts: UseUnifiedComposerStateOptions) {
     () =>
       queuedComposerMessages.map((item) => ({
         ...createQueuedComposerPreview(item),
-        exceedsMessageLimit: item.text.length > messageMaxChars,
+        // 这里的「超限」指超过硬上限（不可发送）；`maxChars` 以上但未超硬上限的
+        // 条目仍会发送，由网关落库时自动转成工作区文件索引。
+        exceedsMessageLimit: item.text.length > messageHardMaxChars,
       })),
-    [queuedComposerMessages, messageMaxChars],
+    [queuedComposerMessages, messageHardMaxChars],
   );
 
   return {
@@ -1323,6 +1329,7 @@ export function useUnifiedComposerState(opts: UseUnifiedComposerStateOptions) {
     isBrowsingInputHistory,
     submitPending,
     messageMaxChars,
+    messageHardMaxChars,
 
     // Refs
     textareaRef,

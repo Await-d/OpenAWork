@@ -108,6 +108,101 @@ describe('reanchorReviewComments', () => {
     });
     expect(result[0]).toBe(comment);
   });
+
+  it('原行号越界（文件变短）时不在夹紧后的行上直接判 ok，而是重新搜索真实行', () => {
+    // 文件从 3 行缩到 2 行，评论原行号 5（越界）。末行文本与锚点文字相同：
+    // 若把越界行号夹到末行直接比对，会误以为原位置仍命中。
+    const after = 'const a = 0;\nconst b = 1;';
+    const comment = makeComment({
+      anchorText: 'const b = 1;',
+      lineEnd: 5,
+      lineStart: 5,
+    });
+    const result = reanchorReviewComments({
+      afterText: after,
+      beforeText: BEFORE,
+      comments: [comment],
+      filePath: 'src/a.ts',
+    });
+    expect(result[0]?.anchorStatus).toBe('ok');
+    // 真实位置是第 2 行，不是被越界夹紧的末行 2 行的拷贝误判——这里应能重锚到 2
+    expect(result[0]?.lineStart).toBe(2);
+    expect(result[0]?.lineEnd).toBe(2);
+  });
+
+  it('原行号越界且命中行不是末行时，重锚定到命中行而非按末行 delta 平移', () => {
+    // 文件变为 2 行，评论原行号 10（越界），anchorText 在第 1 行。
+    // 修复前 delta = found - targetIndex = 0 - 1 = -1，lineStart 10-1 夹到 2（错）；
+    // 正确落点应是命中行第 1 行。
+    const after = 'const b = 1;\nconst a = 0;';
+    const comment = makeComment({
+      anchorText: 'const b = 1;',
+      lineEnd: 10,
+      lineStart: 10,
+    });
+    const result = reanchorReviewComments({
+      afterText: after,
+      beforeText: BEFORE,
+      comments: [comment],
+      filePath: 'src/a.ts',
+    });
+    expect(result[0]?.anchorStatus).toBe('ok');
+    expect(result[0]?.lineStart).toBe(1);
+    expect(result[0]?.lineEnd).toBe(1);
+  });
+
+  it('区间评论在越界时保留区间长度，并从命中行起算', () => {
+    const after = 'const a = 0;\nconst b = 1;\nconst c = 2;';
+    const comment = makeComment({
+      anchorText: 'const b = 1;',
+      lineEnd: 7,
+      lineStart: 5,
+    });
+    const result = reanchorReviewComments({
+      afterText: after,
+      beforeText: BEFORE,
+      comments: [comment],
+      filePath: 'src/a.ts',
+    });
+    expect(result[0]?.anchorStatus).toBe('ok');
+    // 命中 index 1（行 2），区间长度 3（5..7）→ 2..4 夹到文件尾 3
+    expect(result[0]?.lineStart).toBe(2);
+    expect(result[0]?.lineEnd).toBe(3);
+  });
+
+  it('原行号越界且末行同文本时，不得把越界评论当成原地 ok', () => {
+    const after = 'const a = 0;\nconst other = 9;';
+    const comment = makeComment({
+      anchorText: 'const other = 9;',
+      lineEnd: 10,
+      lineStart: 10,
+    });
+    const result = reanchorReviewComments({
+      afterText: after,
+      beforeText: BEFORE,
+      comments: [comment],
+      filePath: 'src/a.ts',
+    });
+    expect(result[0]?.anchorStatus).toBe('ok');
+    expect(result[0]?.lineStart).toBe(2);
+  });
+
+  it('区间评论靠近文件尾被截断时保持 lineStart <= lineEnd', () => {
+    const after = 'const a = 0;\nconst b = 1;\nconst c = 2;';
+    const comment = makeComment({
+      anchorText: 'const a = 0;',
+      lineEnd: 6,
+      lineStart: 4,
+    });
+    const result = reanchorReviewComments({
+      afterText: after,
+      beforeText: BEFORE,
+      comments: [comment],
+      filePath: 'src/a.ts',
+    });
+    expect(result[0]?.anchorStatus).toBe('ok');
+    expect(result[0]?.lineStart ?? 0).toBeLessThanOrEqual(result[0]?.lineEnd ?? 0);
+  });
 });
 
 describe('reanchorReviewCommentsAcrossFiles', () => {
