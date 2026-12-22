@@ -65,6 +65,9 @@ const taskUpdateInputSchema = z.object({
       'in_progress',
       'deleted',
     ])
+    .describe(
+      '任务图状态；改为 cancelled 只更新图记录，不会中止子会话（停止子代理用 background_cancel）。',
+    )
     .optional(),
   parentTaskId: z.string().optional(),
   parentID: z.string().optional(),
@@ -116,7 +119,8 @@ function normalizeTaskResponse(task: Awaited<ReturnType<typeof loadGraph>>['task
 
 export const taskCreateToolDefinition: ToolDefinition<typeof taskCreateInputSchema, z.ZodString> = {
   name: 'task_create',
-  description: '创建一个新任务：ID 自动生成，状态为 pending。',
+  description:
+    '创建一个新任务：ID 自动生成，状态为 pending。仅写入任务图，不启动子代理；需要运行子代理请调用 subagent。',
   inputSchema: taskCreateInputSchema,
   outputSchema: z.string(),
   timeout: 30000,
@@ -149,7 +153,8 @@ export const taskListToolDefinition: ToolDefinition<typeof taskListInputSchema, 
 
 export const taskUpdateToolDefinition: ToolDefinition<typeof taskUpdateInputSchema, z.ZodString> = {
   name: 'task_update',
-  description: '使用新值更新已存在的任务。',
+  description:
+    '使用新值更新已存在的任务（只更新任务图字段）。注意：task_update 只改任务图，不会停止 / 取消正在运行的子代理，也不会改变子会话状态；要停止子代理请调用 background_cancel（可传 session_id / taskId）。',
   inputSchema: taskUpdateInputSchema,
   outputSchema: z.string(),
   timeout: 30000,

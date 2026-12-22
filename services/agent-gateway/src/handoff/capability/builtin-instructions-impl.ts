@@ -421,8 +421,18 @@ registerInstruction({
         tasksId: z.string().optional(),
       })
       .optional(),
+    dependsOn: z
+      .array(z.string().trim().min(1).max(200))
+      .max(50)
+      .optional()
+      .describe(
+        '前序任务依赖的 handoffId（由本会话之前 dispatch_package 调用的返回 data.handoffId 获得）；' +
+          '依赖未完成时该子任务会被 watcher 暂缓，依赖失败/取消时子任务直接失败',
+      ),
   }),
   handler: async (ctx, args): Promise<InstructionResult> => {
+    const ownedPaths = args.ownedPaths ?? extractComparablePathsFromText(args.goal);
+    const dependencyHandoffIds = Array.from(new Set(args.dependsOn ?? []));
     const handoff = createHandoff({
       userId: ctx.userId,
       fromSessionId: ctx.sessionId,
@@ -434,9 +444,13 @@ registerInstruction({
         toolsets: args.toolsets,
         role: args.role,
         artifactRefs: args.artifactRefs ?? {},
-        ownedPaths: args.ownedPaths ?? extractComparablePathsFromText(args.goal),
+        ownedPaths,
         taskProfile: inferTaskProfile({ title: args.goal, context: args.context }),
         taskMarkers: { taskId: args.taskId, parallel: args.parallel },
+        // dependsOn → payload.dependencyHandoffIds（watcher 依赖门消费的字段）。
+        // 依赖的 handoffId 由 PM2 在之前 dispatch_package 的返回 data.handoffId 里拿到；
+        // 未知 ID 由 watcher 判 dependency-missing，这里不做存在性过滤（避免静默放行）。
+        ...(dependencyHandoffIds.length > 0 ? { dependencyHandoffIds } : {}),
       },
     });
     publishHandoffEvent({

@@ -2,6 +2,7 @@ import { sqliteGet } from '../infra/db.js';
 import { normalizeProviderAlias } from '@openAwork/agent-core';
 import { aiProviderSchema, materializeProviderConfig } from '../provider/provider-config.js';
 import { resolveModelRouteFromProvider } from '../provider/model-router.js';
+import { loadGlobalUpstreamPrefixRules } from '../provider/upstream-prefix-rules-store.js';
 import type { ReferenceModelEntry } from './task-model-reference-snapshot.js';
 
 interface UserSettingRow {
@@ -80,6 +81,7 @@ export async function selectDelegatedModelForUser(
   const providers = config.providers.filter(
     (provider) => configuredProviderIds.has(provider.id) && provider.enabled,
   );
+  const globalUpstreamPrefixRules = loadGlobalUpstreamPrefixRules(userId);
 
   for (const candidate of candidates) {
     const matchedProvider = providers.find(
@@ -88,9 +90,14 @@ export async function selectDelegatedModelForUser(
         provider.defaultModels?.some((model) => model.enabled && model.id === candidate.modelId) &&
         // 使用实际请求路由的凭据解析（含环境变量及插件），避免只启用平台却未配置密钥。
         (provider.type === 'ollama' ||
-          resolveModelRouteFromProvider(provider, candidate.modelId, {
-            temperature: 1,
-          }).apiKey.trim().length > 0),
+          resolveModelRouteFromProvider(
+            provider,
+            candidate.modelId,
+            {
+              temperature: 1,
+            },
+            { globalUpstreamPrefixRules },
+          ).apiKey.trim().length > 0),
     );
     if (matchedProvider?.id) {
       return {

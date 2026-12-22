@@ -9,7 +9,8 @@
  *   3. Constitution Check 硬门禁（D29 B3：字面违反退回 c）
  *   4. 为每个 dispatch_package 创建 handoff（d→e/f/g）
  *   5. 有限并行编排（D28：e/f 并行，g 等两者完成）
- *   6. 动态编制（D46：e 数量根据 [P] 标记动态决定，最少 2）
+ *   6. 动态编制（D46：角色固定、数量不设上限——每个可交付任务派发一个独立子代理，
+ *      同角色并发多实例由调度层并发闸门约束）
  */
 
 import { createHash, randomUUID } from 'node:crypto';
@@ -83,11 +84,13 @@ function persistPm2AssistantMessage(input: {
   });
 }
 
-// D50 全局并发上限：单次 d 层派发最多创建多少个子 handoff（= 子 session）。
-// tasks.md 由上游 LLM（PM1）生成，恶意 / 失控的计划可能列出成百上千条任务行；
-// 无上限地按任务数 fan-out 子 handoff 会耗尽 PID / FD / DB 行 / LLM 预算。
-// 经 OPENAWORK_TEAM_MAX_DISPATCH_PACKAGES 可调，<=0 / 非法值视为关闭上限。
-const DEFAULT_MAX_DISPATCH_PACKAGES = 50;
+// 单次 d 层派发最多创建多少个子 handoff（= 子 session）。
+// 默认不设上限：角色固定、数量由 PM2 按任务自动下发决定，同角色可并发多实例
+// （例如 20 个任务 → 20 个 executor 子代理）。真正约束并发的是调度层
+// （session_run_concurrency 的 maxActivePerRoot 闸门），而不是这里的硬截断。
+// 仍保留 OPENAWORK_TEAM_MAX_DISPATCH_PACKAGES 作为运维可配的显式上限，
+// <=0 / 非法值表示不设上限。
+const DEFAULT_MAX_DISPATCH_PACKAGES = 0;
 function resolveMaxDispatchPackages(): number {
   const raw = globalThis.process?.env?.['OPENAWORK_TEAM_MAX_DISPATCH_PACKAGES'];
   if (raw === undefined || raw === null || raw.trim() === '') {
@@ -918,42 +921,9 @@ export function createPm2Runner(): HandoffTaskRunner {
       ...(assignedMemberRoster ? { assignedMemberRoster } : {}),
     });
 
-    // packages 为空时的处理：如果 buildDispatchPackages 没有解析出任何包
-    // （tasks.md 格式不标准或任务标题校验不通过），退回 PM1 重新生成 tasks。
-    // 同时检查任务粒度——任务过多（>8）说明 PM1 把工作拆得太细，
-    // 退回 PM1 要求合并任务，避免大量并行 executor 互相重复工作。
-    if (tasks.length > 8) {
-      const granularityFeedback = [
-        'tasks.md 任务数量过多（' + tasks.length + ' 个），任务拆分粒度过细。',
-        '',
-        'PM1 应将同一交付物的子步骤合并为一个完整任务。例如：',
-        '- ❌ 错误：把"写报告"拆成"确认格式""调研""撰写""验证" 4 个任务',
-        '- ✅ 正确：合并为"[docs/report.md] 撰写完整技术选型报告 - 包含对比评估和结论" 1 个任务',
-        '',
-        '理想任务数量：3-6 个，最多不超过 8 个。每个任务应是一个完整的可交付单元。',
-        '',
-        '当前任务列表（请合并后重新提交）：',
-        ...tasks.map((t, i) => `${i + 1}. [${t.taskId}] ${t.title}`),
-      ].join('\n');
-      persistPm2AssistantMessage({
-        userId: input.handoff.userId,
-        sessionId: input.toSessionId,
-        handoffId: input.handoff.id,
-        step: 'tasks-too-granular',
-        text: `⚠️ tasks.md 任务数量过多（${tasks.length} 个），退回 PM1 重新合并任务。`,
-      });
-      await createReturnToPm1Handoff({
-        userId: input.handoff.userId,
-        pm2HandoffId: input.handoff.id,
-        pm2SessionId: input.toSessionId,
-        pm1SessionId: input.handoff.fromSessionId,
-        sourceIntent: '',
-        teamWorkspaceId,
-        feedback: granularityFeedback,
-        step: 'tasks-too-granular',
-      });
-      return;
-    }
+    // 任务数量不设硬上限：每个可交付任务都会被派发为一个独立的执行/评审子代理
+    // （role 固定、同角色允许多个并发实例），不再按「任务过多」退回 PM1 合并。
+    // 数量控制交给调度层的并发闸门（session_run_concurrency / maxActivePerRoot）。
 
     if (packages.length === 0 && tasks.length > 0) {
       // 获取具体的校验问题，让 PM1 知道哪里需要修正

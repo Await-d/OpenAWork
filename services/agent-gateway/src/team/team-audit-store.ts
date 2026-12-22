@@ -108,7 +108,13 @@ export type TeamAuditAction =
   | 'turn_rollback'
   | 'bot_ask'
   | 'bot_denied'
-  | 'bot_config';
+  | 'bot_config'
+  | 'bot_request_sent'
+  | 'bot_request_answered'
+  | 'bot_request_denied'
+  | 'bot_group_config'
+  | 'bot_assign'
+  | 'bot_memory_upkeep';
 
 export type TeamAuditEntityType =
   | 'artifact'
@@ -123,7 +129,9 @@ export type TeamAuditEntityType =
   | 'runtime_incident'
   | 'runtime_alert'
   | 'session'
-  | 'bot';
+  | 'bot'
+  | 'bot_request'
+  | 'bot_group';
 
 interface TeamAuditLogRow {
   action: TeamAuditAction;

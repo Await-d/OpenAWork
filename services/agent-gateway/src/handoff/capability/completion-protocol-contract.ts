@@ -17,7 +17,7 @@ export { normalizeExecutionResult } from './execution-result-normalization.js';
 export type { NormalizedExecutionResult } from './execution-result-normalization.js';
 
 export const SUBMIT_EXECUTION_RESULT_PROTOCOL = 'submit_execution_result' as const;
-export const SUBMIT_REVIEW_REPORT_PROTOCOL = 'submit_review_report' as const;
+export const SUBMIT_REVIEW_REPORT_PROTOCOL = 'submit_review' as const;
 
 export const checklistItemSchema = z.object({
   id: z.string().min(1).max(120),
@@ -115,7 +115,12 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
 
 export function getResultProtocol(resultJson: unknown): string | null {
   if (!isRecord(resultJson)) return null;
-  return typeof resultJson['protocol'] === 'string' ? resultJson['protocol'] : null;
+  const protocol = resultJson['protocol'];
+  if (typeof protocol !== 'string') return null;
+  // 历史数据兼容：协议名曾为 `submit_review_report`（后与工具名对齐改为 `submit_review`）。
+  // 消费侧按 `submit_review` 比对，旧值在读取入口统一归一为当前值，避免存量记录
+  // 被误判成缺硬契约（soft → degraded / hard → 失败）。
+  return protocol === 'submit_review_report' ? SUBMIT_REVIEW_REPORT_PROTOCOL : protocol;
 }
 
 export function extractFailedItemIds(resultJson: unknown): string[] {
@@ -244,6 +249,18 @@ export function findOutOfScopePaths(input: {
   return out;
 }
 
+const REVIEW_ACKNOWLEDGEMENT =
+  /^(?:(?:已)?(?:查看|审阅|检查|复核|确认)(?:完成|完毕|过)?|收到|好的?|知悉|明白)[。.!！]?$/;
+
+/**
+ * 归一评审结论。
+ *
+ * fail-closed：没有显式 pass 且无法从总结中识别通过时，一律返回 `fail`
+ * （含糊/答非所问的"通过"不得默认放行，避免 reviewer 只回一句「已查看。」就被当成评审通过）。
+ *
+ * 返回值与 `normalizeReviewOutput` 口径一致：无有效总结 / 无明确通过语义 → 不通过。
+ * 兼容 `decision=needs_revision` 历史语义，原样保留。
+ */
 export function normalizeReviewVerdict(
   args: SubmitReviewReportArgs,
 ): 'pass' | 'fail' | 'needs_revision' {
@@ -258,7 +275,8 @@ export function normalizeReviewVerdict(
   }
   const summaryText = [args.overallReason, args.content]
     .filter((value): value is string => typeof value === 'string' && value.trim().length > 0)
-    .join('\n');
+    .join('\n')
+    .trim();
   const inferredVerdict = inferReviewVerdictFromText(summaryText);
   if (inferredVerdict === 'fail') {
     return 'fail';
@@ -269,5 +287,9 @@ export function normalizeReviewVerdict(
   if (inferredVerdict === 'pass') {
     return 'pass';
   }
-  return 'pass';
+  // 无总结（或只有非明确结论的占位语）时不得默认通过。
+  if (summaryText.length === 0 || REVIEW_ACKNOWLEDGEMENT.test(summaryText)) {
+    return 'fail';
+  }
+  return 'fail';
 }

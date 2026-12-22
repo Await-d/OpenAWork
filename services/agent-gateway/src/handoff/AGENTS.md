@@ -102,9 +102,7 @@ handoff/
 **放什么**：
 
 - 模板 schema 定义（`workflow-template-schema.ts`）
-- 模板解析 + 角色绑定（`workflow-resolver.ts`）
 - 内置工作流包（`workflow-builtin-packs.ts`）
-- 模板驱动 runner（`workflow-driven-runner.ts`）
 - 评审聚合（`review-aggregator.ts`）
 - 角色适配矩阵（`role-adapter.ts`）
 
@@ -146,7 +144,6 @@ runner/     ──→ store/     ✅（runner 读写 handoff/inbound/substate）
 runner/     ──→ bus/       ✅（runner 发事件 + 创建 session）
 runner/     ──→ capability/ ✅（runner 内部调 guard 做校验）
 bus/        ──→ store/     ✅（team-session-create 写 sessions 表）
-workflow/   ──→ runner/    ✅（workflow-driven-runner 调 runner 逻辑）
 workflow/   ──→ bus/       ✅（workflow 发事件）
 
 store/      ──→ capability/ ✅（createHandoff 调 assertCanHandoffTo）

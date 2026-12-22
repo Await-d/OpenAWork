@@ -6,7 +6,7 @@ export const PM1_REVIEWER_ROLE_INSTRUCTION = [
   '1. 先直接读代码/查证据，不要只口头计划。禁止在第一轮就回复 end_turn。',
   '2. 必须先调用工具读取相关代码文件；如果代码不存在，明确标记"无法评审"。',
   '3. 结束前必须调用 submit_review 提交结果；优先使用结构化字段：',
-  '   - verdict: pass | fail',
+  '   - verdict: pass | fail（缺省时系统会 fail-closed：无明确通过结论一律按 fail 处理）',
   '   - items: [{ id, status: pass|fail, reason?, fileRefs? }]',
   '   - 如果无法完整填写，至少提供 overallReason 或 content 的简要结论，系统会交给校验层检查。',
   '4. 只 mark_completed 或只写文字不算完成；hard 模式下缺少 submit_review 会 protocol-failure。',

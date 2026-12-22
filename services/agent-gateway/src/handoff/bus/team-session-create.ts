@@ -262,6 +262,12 @@ export function findReusableTeamRoleSession(
   return row ? { sessionId: row.id } : null;
 }
 
+/**
+ * 找出同一 (user, root, parent, layer, personaKey) 下可复用的空闲角色 session。
+ *
+ * 同一角色（personaKey）允许并发多个实例：只有当前没有活跃 handoff 的实例
+ * 才可复用；全部活跃时返回 null，由调用方新建一个实例（不再覆盖旧绑定）。
+ */
 function findBoundTeamRoleSessionInstance(
   input: TeamRoleSessionLookupInput,
 ): BoundTeamRoleSessionInstance | null {
@@ -274,6 +280,14 @@ function findBoundTeamRoleSessionInstance(
         AND i.parent_session_id = ?
         AND i.role_layer = ?
         AND i.persona_key = ?
+        AND NOT EXISTS (
+          SELECT 1
+            FROM handoff_records h
+           WHERE h.user_id = s.user_id
+             AND h.to_session_id = s.id
+             AND h.state NOT IN ('completed', 'failed', 'cancelled')
+        )
+      ORDER BY i.created_at ASC, i.id ASC
       LIMIT 1`,
     [
       input.userId,
@@ -287,38 +301,61 @@ function findBoundTeamRoleSessionInstance(
   return row ? { metadataJson: row.metadata_json, sessionId: row.session_id } : null;
 }
 
+/**
+ * 把一个 session 绑定到 (user, root, parent, layer, personaKey) 角色实例槽。
+ *
+ * 同一 personaKey 允许多个并发实例：只更新「该 session 自己那一行」的
+ * display_name / updated_at；不存在则插入新行（不再按 personaKey 覆盖别人的行）。
+ */
 function bindTeamRoleSessionInstance(
   input: TeamRoleSessionLookupInput & {
     displayName?: string | null;
     sessionId: string;
   },
 ): BoundTeamRoleSessionInstance {
-  sqliteRun(
-    `INSERT INTO team_role_session_instances (
-       id, user_id, root_session_id, parent_session_id, role_layer, persona_key, session_id, display_name
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(user_id, root_session_id, parent_session_id, role_layer, persona_key)
-     DO UPDATE SET
-       session_id = excluded.session_id,
-       display_name = COALESCE(excluded.display_name, team_role_session_instances.display_name),
-       updated_at = datetime('now')`,
-    [
-      randomUUID(),
-      input.userId,
-      input.rootSessionId,
-      normalizeTeamRoleParentSessionId(input.parentSessionId),
-      input.roleLayer,
-      normalizeTeamRoleInstancePersonaKey(input.personaKey),
-      input.sessionId,
-      normalizeOptionalMetadataString(input.displayName),
-    ],
+  const normalizedDisplayName = normalizeOptionalMetadataString(input.displayName);
+  const existing = sqliteGet<{ id: string }>(
+    `SELECT id FROM team_role_session_instances WHERE session_id = ? LIMIT 1`,
+    [input.sessionId],
   );
+  if (existing) {
+    sqliteRun(
+      `UPDATE team_role_session_instances
+          SET display_name = COALESCE(?, display_name),
+              updated_at = datetime('now')
+        WHERE id = ?`,
+      [normalizedDisplayName, existing.id],
+    );
+  } else {
+    sqliteRun(
+      `INSERT INTO team_role_session_instances (
+         id, user_id, root_session_id, parent_session_id, role_layer, persona_key, session_id, display_name
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        randomUUID(),
+        input.userId,
+        input.rootSessionId,
+        normalizeTeamRoleParentSessionId(input.parentSessionId),
+        input.roleLayer,
+        normalizeTeamRoleInstancePersonaKey(input.personaKey),
+        input.sessionId,
+        normalizedDisplayName,
+      ],
+    );
+  }
 
-  const bound = findBoundTeamRoleSessionInstance(input);
-  if (!bound) {
+  const row = sqliteGet<{ metadata_json: string; session_id: string }>(
+    `SELECT s.metadata_json, i.session_id
+       FROM team_role_session_instances i
+       JOIN sessions s ON s.id = i.session_id AND s.user_id = i.user_id
+      WHERE i.session_id = ?
+      LIMIT 1`,
+    [input.sessionId],
+  );
+  if (!row) {
     throw new TeamRoleSessionBindingError('团队角色 session 绑定失败。');
   }
-  return bound;
+  return { metadataJson: row.metadata_json, sessionId: row.session_id };
 }
 
 function updateReusableTeamRoleSessionState(input: {
@@ -468,6 +505,7 @@ function findOrCreateTeamRoleSessionInTransaction(
     personaKey: input.personaKey,
   };
 
+  // findBoundTeamRoleSessionInstance 已过滤「无活跃 handoff」的实例，这里再兜底确认一次。
   const bound = findBoundTeamRoleSessionInstance(lookup);
   if (
     bound &&

@@ -101,7 +101,9 @@ function describeModel(model: AssignModelCandidate): string {
       ? `价格(输入${model.inputPricePerMillion ?? '?'}/输出${model.outputPricePerMillion ?? '?'} 每百万tokens)`
       : '价格未知';
   const capText = caps.length > 0 ? caps.join('、') : '能力未知';
-  return `- providerId="${model.providerId}", modelId="${model.modelId}"（${model.label ?? model.modelId}）：${capText}；${price}`;
+  // 带上渠道名（providerName）：同一模型 id / label 可能出现在多个渠道，LLM 需要靠渠道区分。
+  const channel = model.providerName?.trim() || model.providerId;
+  return `- providerId="${model.providerId}", 渠道="${channel}", modelId="${model.modelId}"（${model.label ?? model.modelId}）：${capText}；${price}`;
 }
 
 /** 构建发给上游 LLM 的 prompt。要求严格 JSON 输出。 */
@@ -132,7 +134,7 @@ export function buildAssignmentPrompt(input: AssignModelsRequest): string {
     '1. 只输出 JSON，不要任何解释、不要 markdown 代码块围栏。',
     '2. 顶层是对象 {"assignments": [...]}。',
     '3. assignments 是数组，每个元素形如 {"layer":"<层>","providerId":"<池内providerId>","modelId":"<池内modelId>","reason":"<一句话中文理由>"}。',
-    '4. 每个给出的层只出现一次；providerId 和 modelId 必须严格来自候选池中的某一项。',
+    '4. 每个给出的层只出现一次；providerId 和 modelId 必须严格来自候选池中的某一项。同名模型可能来自不同渠道，请按 providerId / 渠道 区分。',
     '5. reason 用一句话（不超过 40 字）说明为什么这个模型适合该层，结合该层职责与模型能力/价格。',
     '6. 若策略为 single，则所有层使用同一个 providerId/modelId（reason 可相同）。',
     '',

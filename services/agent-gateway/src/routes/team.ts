@@ -45,6 +45,7 @@ import {
   SESSION_RUNTIME_THREAD_STALE_AFTER_MS,
 } from '../session/session-runtime-thread-store.js';
 import { listTeamRuntimeIncidents } from '../team/team-runtime-diagnostics-store.js';
+import { reconcileSessionStateStatusBatch } from '../session/session-runtime-state.js';
 import { reconcileTeamRuntimeAlerts } from '../team/team-runtime-alert-store.js';
 import {
   consumeExpiredSuppressedAlertControls,
@@ -801,6 +802,75 @@ export async function teamRoutes(app: FastifyInstance): Promise<void> {
       personaKey,
       displayName,
     };
+  };
+
+  /**
+   * 团队运行时读接口的会话运行态对账。
+   *
+   * `/team/runtime` 与 `/team/workspaces/:id/runtime` 返回的 `stateStatus` 是侧栏会话状态、
+   * 会话列表与运行时面板的直接数据源。它们此前直接读 `sessions.state_status` 原始值，
+   * 没走 `/sessions` 列表同一套 `reconcileSessionStateStatusBatch`：一旦某轮执行结束后
+   * 落库没来得及把 `running` 收回 `idle`（异常中断 / 进程重启 / 停止链路漏掉），
+   * 前端就会一直显示「运行中 / 执行中」。这里在映射响应前按同一口径对账，只把
+   * 真正变化的行回填进响应，不改变其它字段。
+   */
+  const reconcileTeamRuntimeSessionRows = async (input: {
+    rows: SessionRow[];
+    userId: string;
+  }): Promise<SessionRow[]> => {
+    if (input.rows.length === 0) {
+      return input.rows;
+    }
+    try {
+      const outcome = reconcileSessionStateStatusBatch({
+        preserveRuntimeThreads: true,
+        sessions: input.rows.map((row) => ({
+          sessionId: row.id,
+          stateStatus: row.state_status ?? 'idle',
+        })),
+        userId: input.userId,
+      });
+      if (outcome.changedSessionIds.length === 0) {
+        return input.rows;
+      }
+      const refreshedById = new Map<
+        string,
+        { state_status: string | null; updated_at: string | null }
+      >();
+      for (const batch of chunkSqliteBindValues(outcome.changedSessionIds)) {
+        const placeholders = buildSqlitePlaceholders(batch.length, ', ');
+        const refreshed = sqliteAll<{
+          id: string;
+          state_status: string | null;
+          updated_at: string | null;
+        }>(
+          `SELECT id, state_status, updated_at FROM sessions
+            WHERE user_id = ? AND id IN (${placeholders})`,
+          [input.userId, ...batch],
+        );
+        for (const row of refreshed) {
+          refreshedById.set(row.id, row);
+        }
+      }
+      return input.rows.map((row) => {
+        const refreshed = refreshedById.get(row.id);
+        if (!refreshed) {
+          return row;
+        }
+        return {
+          ...row,
+          state_status: refreshed.state_status ?? row.state_status,
+          updated_at: refreshed.updated_at ?? row.updated_at,
+        };
+      });
+    } catch (error) {
+      logGatewayWarn(
+        `[team] 会话运行态对账失败，沿用持久状态：${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+      return input.rows;
+    }
   };
 
   const mapRuntimeSessionRow = (userId: string, row: SessionRow) => {
@@ -2785,7 +2855,10 @@ export async function teamRoutes(app: FastifyInstance): Promise<void> {
       workspaceStep.succeed();
 
       const sessionsStep = child('sessions');
-      const scopedSessionRows = listTeamRuntimeSessionRows({ userId: user.sub, teamWorkspaceId });
+      const scopedSessionRows = await reconcileTeamRuntimeSessionRows({
+        rows: listTeamRuntimeSessionRows({ userId: user.sub, teamWorkspaceId }),
+        userId: user.sub,
+      });
       const scopedSessionIds = new Set(scopedSessionRows.map((row) => row.id));
       sessionsStep.succeed(undefined, { count: scopedSessionRows.length });
 
@@ -2953,9 +3026,12 @@ export async function teamRoutes(app: FastifyInstance): Promise<void> {
       tasksStep.succeed(undefined, { count: taskRows.length });
       messagesStep.succeed(undefined, { count: messageRows.length });
 
-      const scopedSessionRows = sessionScope
-        ? sessionRows.filter((row) => sessionScope.sessionIds.includes(row.id))
-        : sessionRows;
+      const scopedSessionRows = await reconcileTeamRuntimeSessionRows({
+        rows: sessionScope
+          ? sessionRows.filter((row) => sessionScope.sessionIds.includes(row.id))
+          : sessionRows,
+        userId: user.sub,
+      });
       const teamSessionIds = new Set(scopedSessionRows.map((row) => row.id));
       sessionsStep.succeed(undefined, { count: scopedSessionRows.length });
 

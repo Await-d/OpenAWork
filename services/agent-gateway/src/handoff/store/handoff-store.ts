@@ -1074,8 +1074,18 @@ export function reclaimAbandonedHandoffs(input: {
 }): ReclaimResult {
   // 通过 to_session_id JOIN sessions.last_heartbeat 判断是否过期。
   // 超过 maxRetry 的 handoff 直接 fail 而不是无限重试。
-  const stale = sqliteAll<{ id: string; retry_count: number }>(
-    `SELECT h.id, h.retry_count
+  // 多 gateway 共享 SQLite 时，SELECT 与 UPDATE 之间另一进程可能已经 reclaim +
+  // 重新 claim 同一条记录。因此 SELECT 读下当时的 claim_token / state / to_session_id
+  // 作为乐观锁快照，UPDATE 必须带全部条件并用 changes 判定是否真的命中，
+  // 绝不能用「WHERE id AND state IN」把别人刚接手的新运行误打回 pending。
+  const stale = sqliteAll<{
+    id: string;
+    retry_count: number;
+    state: string;
+    claim_token: string | null;
+    to_session_id: string | null;
+  }>(
+    `SELECT h.id, h.retry_count, h.state, h.claim_token, h.to_session_id
      FROM handoff_records h
      LEFT JOIN sessions s ON s.id = h.to_session_id
      WHERE h.state IN ('claimed', 'running')
@@ -1090,19 +1100,22 @@ export function reclaimAbandonedHandoffs(input: {
   const failedIds: string[] = [];
   for (const row of stale) {
     if (row.retry_count >= input.maxRetry) {
-      sqliteRun(
+      const changes = sqliteRunWithChanges(
         `UPDATE handoff_records
            SET state = 'failed',
                failure_reason = 'heartbeat-timeout-max-retry-exceeded',
                completed_at = datetime('now'),
                updated_at = datetime('now')
-         WHERE id = ? AND state IN ('claimed','running')`,
-        [row.id],
+         WHERE id = ?
+           AND state = ?
+           AND claim_token IS ?
+           AND to_session_id IS ?`,
+        [row.id, row.state, row.claim_token, row.to_session_id],
       );
-      failedIds.push(row.id);
+      if (changes === 1) failedIds.push(row.id);
     } else {
       const availableAtMs = computeAutoRetryAvailableAtMs(row.retry_count + 1);
-      sqliteRun(
+      const changes = sqliteRunWithChanges(
         `UPDATE handoff_records
            SET state = 'pending',
                claim_token = NULL,
@@ -1111,10 +1124,13 @@ export function reclaimAbandonedHandoffs(input: {
                available_at_ms = ?,
                retry_count = retry_count + 1,
                updated_at = datetime('now')
-         WHERE id = ? AND state IN ('claimed','running')`,
-        [availableAtMs, row.id],
+         WHERE id = ?
+           AND state = ?
+           AND claim_token IS ?
+           AND to_session_id IS ?`,
+        [availableAtMs, row.id, row.state, row.claim_token, row.to_session_id],
       );
-      reclaimedIds.push(row.id);
+      if (changes === 1) reclaimedIds.push(row.id);
     }
   }
 
@@ -1122,8 +1138,13 @@ export function reclaimAbandonedHandoffs(input: {
   // 不重试（这是已知的"持续在错却假装活着"模式，重试只会复制问题）。失败的去重：
   // 已经被前一段标 failed 的不重复处理。
   if (input.runningStartedBeforeIso) {
-    const stuckRows = sqliteAll<{ id: string }>(
-      `SELECT id FROM handoff_records
+    const stuckRows = sqliteAll<{
+      id: string;
+      state: string;
+      claim_token: string | null;
+      to_session_id: string | null;
+    }>(
+      `SELECT id, state, claim_token, to_session_id FROM handoff_records
         WHERE state IN ('claimed','running')
           AND started_at IS NOT NULL
           AND started_at < ?`,
@@ -1133,28 +1154,22 @@ export function reclaimAbandonedHandoffs(input: {
       if (failedIds.includes(stuckRow.id) || reclaimedIds.includes(stuckRow.id)) {
         continue;
       }
-      // 用 WHERE state IN ('claimed','running') 保证幂等：若另一进程刚好把它
-      // 标成终态，这条 UPDATE 是 no-op；之后的 verify 读会确认实际状态再决定
-      // 是否计入 failedIds。
-      sqliteRun(
+      // 同心跳分支：WHERE 带读取时的 state/claim_token/to_session_id 快照，
+      // 若另一进程在此期间 reclaim 并重新 claim/start（新 token 或新 session），
+      // 这条 UPDATE 是 no-op（changes=0），不得计入 failedIds。
+      const changes = sqliteRunWithChanges(
         `UPDATE handoff_records
            SET state = 'failed',
                failure_reason = 'doom-loop-wallclock-timeout',
                completed_at = datetime('now'),
                updated_at = datetime('now')
-         WHERE id = ? AND state IN ('claimed','running')`,
-        [stuckRow.id],
+         WHERE id = ?
+           AND state = ?
+           AND claim_token IS ?
+           AND to_session_id IS ?`,
+        [stuckRow.id, stuckRow.state, stuckRow.claim_token, stuckRow.to_session_id],
       );
-      const after = sqliteGet<{ state: string; failure_reason: string | null }>(
-        `SELECT state, failure_reason FROM handoff_records WHERE id = ? LIMIT 1`,
-        [stuckRow.id],
-      );
-      // 只在「确实是本次 UPDATE 把它转成 doom-loop failed」时计入 failedIds。
-      // 若它已被其它路径（heartbeat-timeout / runner failHandoff）标成别的 failed
-      // 原因，则不重复认领、不重复发 handoff.failed 事件。
-      if (after?.state === 'failed' && after.failure_reason === 'doom-loop-wallclock-timeout') {
-        failedIds.push(stuckRow.id);
-      }
+      if (changes === 1) failedIds.push(stuckRow.id);
     }
   }
 

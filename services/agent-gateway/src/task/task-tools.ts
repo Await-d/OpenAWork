@@ -60,9 +60,11 @@ const taskInputSchema = z
     load_skills: z.array(z.string().min(1)).default([]),
     run_in_background: z.boolean().optional(),
     session_id: optionalNonBlankStringSchema.describe(
-      '要继续的已有子会话 ID（取代旧的 `resume` 字段）。',
+      '要继续 / 复活 / 注入的已有子会话 ID（取代旧的 `resume` 字段）。',
     ),
-    task_id: optionalNonBlankStringSchema,
+    task_id: optionalNonBlankStringSchema.describe(
+      '要续跑 / 注入的已有任务 ID（与 session_id 等效）。',
+    ),
     command: optionalNonBlankStringSchema.describe(
       '保留字段，仅用于上游 schema 兼容的 slash command 标识。OpenAWork 目前忽略该字段——slash command 是服务端动作而非 prompt 模板，请直接在 `prompt` 中表达工作。',
     ),
@@ -82,10 +84,15 @@ const taskInputSchema = z
       });
     }
 
-    if (!value.subagent_type && !value.category && !value.agent) {
+    // 续跑既有子会话（session_id / task_id）时不再强制要求 subagent_type/category：
+    // 运行期会从已有子会话 metadata / 任务记录继承原类型与技能，让「异常子代理复活」
+    // 只需传 session_id/task_id + prompt 即可完成。
+    const canResumeExistingSubagent = Boolean(value.session_id || value.task_id || value.sessionID);
+    if (!value.subagent_type && !value.category && !value.agent && !canResumeExistingSubagent) {
       context.addIssue({
         code: z.ZodIssueCode.custom,
-        message: 'Either category or subagent_type is required',
+        message:
+          'Either category or subagent_type is required (or provide session_id/task_id to resume an existing subagent)',
         path: ['subagent_type'],
       });
     }
@@ -123,7 +130,8 @@ const taskOutputSchema = z.object({
 export const taskToolDefinition: ToolDefinition<typeof taskInputSchema, typeof taskOutputSchema> = {
   name: TASK_TOOL_NAME,
   description:
-    '启动一个 agent 任务，可按 category 选取或直接指定 agent。category 与 subagent_type 仅传其一。load_skills 与 run_in_background 必填。同步执行使用 run_in_background=false，仅并行后台工作时才传 true。子任务自动超时由助手首活超时 / 重试则控制。别名 `task` 同样被接受；也接受 `agent` / `background` / `sessionID` 作为同义字段。子代理选型（按任务性质选）：explore=代码库内搜索与定位；librarian=代码库与官方文档检索、多仓库分析、实现示例；scout=外部依赖源码 / 上游仓库 / 第三方文档的只读研究；web-researcher=联网新闻 / 资讯 / 公开网页检索（多来源交叉比对，只读）——**联网资讯 / 新闻检索派 web-researcher，不要派 scout**；oracle/metis/momus/prometheus=只读顾问与计划审查；hephaestus=自主深度实施；multimodal-looker=多模态媒体解读。其他内置或自定义 agent 也可直接传 id。若只需按任务性质选执行风格（quick/deep/writing 等），请改用 category。',
+    '启动一个 agent 任务，可按 category 选取或直接指定 agent。category 与 subagent_type 仅传其一。load_skills 与 run_in_background 必填。同步执行使用 run_in_background=false，仅并行后台工作时才传 true。子任务自动超时由助手首活超时 / 重试则控制。别名 `task` 同样被接受；也接受 `agent` / `background` / `sessionID` 作为同义字段。子代理选型（按任务性质选）：explore=代码库内搜索与定位；librarian=代码库与官方文档检索、多仓库分析、实现示例；scout=外部依赖源码 / 上游仓库 / 第三方文档的只读研究；web-researcher=联网新闻 / 资讯 / 公开网页检索（多来源交叉比对，只读）——**联网资讯 / 新闻检索派 web-researcher，不要派 scout**；oracle/metis/momus/prometheus=只读顾问与计划审查；hephaestus=自主深度实施；multimodal-looker=多模态媒体解读。其他内置或自定义 agent 也可直接传 id。若只需按任务性质选执行风格（quick/deep/writing 等），请改用 category。' +
+    '续跑 / 复活已有子代理：传 session_id 或 task_id + prompt 即可（可省略 subagent_type / category，自动沿用原子代理类型与 load_skills）；失败、超时或已取消的子代理均可复活。若目标子代理正在运行，本条 prompt 会作为追加消息注入其对话队列（在下一个工具调用边界或当前回合结束后生效），可重复调用多次注入多条消息。',
   inputSchema: taskInputSchema,
   outputSchema: taskOutputSchema,
   timeout: 30000,

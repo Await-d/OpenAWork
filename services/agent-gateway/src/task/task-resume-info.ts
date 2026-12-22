@@ -49,7 +49,7 @@ export function appendTaskResumeInfo(toolName: string, output: string): string {
   const sessionId = extractSessionId(output);
   if (!sessionId) return output;
 
-  return (
-    output.trimEnd() + `\n\nto continue: delegate_task(session_id="${sessionId}", prompt="...")`
-  );
+  // 提示必须指向模型可见的规范名 `subagent`（历史名 `delegate_task` 不在白名单里，
+  // 模型照抄会直接被「Tool "delegate_task" is not allowed」拒绝）。
+  return output.trimEnd() + `\n\nto continue: subagent(session_id="${sessionId}", prompt="...")`;
 }

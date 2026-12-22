@@ -77,6 +77,11 @@ export const TOOLSET_TO_TOOL_NAMES: Record<ToolsetCategory, readonly string[]> =
 /**
  * 始终放行的内部工具集合——无论 toolset 类别如何门控，这些工具对 team 成员始终可用。
  * 注意：使用实际注册的工具名（todoread/todowrite），而非历史遗留的下划线命名。
+ *
+ * `session_checkpoint`（CHK）也登记在这里：它只写**当前会话**的 metadata 进度快照
+ * （handler 不接受模型传 sessionId）、权限派生器为低风险，属于「进度记录类」内部
+ * 工具，与 todowrite / task_* 同类；否则团队五层（reception/pm1/pm2/executor/
+ * reviewer）的 toolset 白名单会把它静默过滤，团队会话里模型调不到。
  */
 const ALWAYS_ALLOWED_INTERNAL_TOOLS = new Set([
   'todoread',
@@ -92,6 +97,13 @@ const ALWAYS_ALLOWED_INTERNAL_TOOLS = new Set([
   'session_search',
   'session_info',
   'permission_get',
+  'session_checkpoint',
+  // Bot 间对话工具：仅 Bot 会话实际可用（handler 校验 metadata.botId），
+  // 属于 Bot 内部协作工具，不应被团队层 toolset 白名单静默过滤。
+  'bot_ask',
+  'bot_reply',
+  'bot_inbox',
+  'bot_memory_replace',
 ]);
 
 /**
