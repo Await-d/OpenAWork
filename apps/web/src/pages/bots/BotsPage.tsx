@@ -1,23 +1,29 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router';
 import {
   createBotsClient,
   type BotHomeItemView,
   type BotHomeView,
+  type BotTriggerView,
   type BotView,
   type BotWhoCanAskRuleView,
   type BotWhoCanAskSubjectType,
-  type BotTriggerView,
 } from '@openAwork/web-client';
 import { useAuthStore } from '../../stores/auth/auth.js';
 import {
   BOT_HOME_COLUMNS,
   BOT_STATUS_LABELS,
-  BOT_TRIGGER_TYPE_LABELS,
   BOT_WHO_CAN_ASK_LABELS,
   botHomeItemBadge,
-  formatBotTriggerConfig,
+  buildBotChatRoute,
+  canStartBotChat,
+  formatBotChatErrorMessage,
 } from './bots-page-model.js';
+import { BotGroupsPanel } from './BotGroupsPanel.js';
+import { BotMemoryPanel } from './BotMemoryPanel.js';
+import { BotRequestsPanel } from './BotRequestsPanel.js';
+import { BotTriggerPanel } from './BotTriggerPanel.js';
+import { useBotsLiveRefresh } from './use-bots-live-refresh.js';
 import './bots-page.css';
 
 const EMPTY_HOME: BotHomeView = {
@@ -32,11 +38,17 @@ function HomeColumn({
   tone,
   items,
   onOpenSession,
+  onAssign,
+  assigningKey,
+  canAssign,
 }: {
   title: string;
   tone: string;
   items: BotHomeItemView[];
   onOpenSession: (sessionId: string) => void;
+  onAssign: (item: BotHomeItemView) => void;
+  assigningKey: string | null;
+  canAssign: boolean;
 }) {
   return (
     <section className="bots-home-column" data-tone={tone} aria-label={title}>
@@ -56,15 +68,27 @@ function HomeColumn({
               </div>
               <div className="bots-home-card__title">{item.title}</div>
               {item.detail ? <p className="bots-home-card__detail">{item.detail}</p> : null}
-              {item.sessionId ? (
-                <button
-                  type="button"
-                  className="bots-link-btn"
-                  onClick={() => onOpenSession(item.sessionId ?? '')}
-                >
-                  打开会话
-                </button>
-              ) : null}
+              <div className="bots-btn-row">
+                {item.sessionId ? (
+                  <button
+                    type="button"
+                    className="bots-link-btn"
+                    onClick={() => onOpenSession(item.sessionId ?? '')}
+                  >
+                    打开会话
+                  </button>
+                ) : null}
+                {item.kind !== 'session' && canAssign ? (
+                  <button
+                    type="button"
+                    className="bots-link-btn"
+                    onClick={() => onAssign(item)}
+                    disabled={assigningKey === `${item.kind}:${item.id}`}
+                  >
+                    {assigningKey === `${item.kind}:${item.id}` ? '分配中…' : '交给此 Bot 处理'}
+                  </button>
+                ) : null}
+              </div>
             </article>
           ))
         )}
@@ -88,6 +112,8 @@ export default function BotsPage() {
   const [error, setError] = useState<string | null>(null);
   const [memoryDraft, setMemoryDraft] = useState('');
   const [savingMemory, setSavingMemory] = useState(false);
+  const [startingChat, setStartingChat] = useState(false);
+  const [assigningKey, setAssigningKey] = useState<string | null>(null);
 
   const [newBotName, setNewBotName] = useState('');
   const [newBotPurpose, setNewBotPurpose] = useState('');
@@ -95,18 +121,10 @@ export default function BotsPage() {
   const [newBotWorkspace, setNewBotWorkspace] = useState('');
   const [creating, setCreating] = useState(false);
   const [showCreate, setShowCreate] = useState(false);
-
-  const [triggerType, setTriggerType] = useState<'channel' | 'schedule'>('channel');
-  const [channelId, setChannelId] = useState('');
-  const [chatId, setChatId] = useState('');
-  const [requireMention, setRequireMention] = useState(true);
-  const [schedulePrompt, setSchedulePrompt] = useState('');
-  const [scheduleKind, setScheduleKind] = useState<'every' | 'cron' | 'at'>('every');
-  const [scheduleEvery, setScheduleEvery] = useState('3600000');
-  const [scheduleExpr, setScheduleExpr] = useState('0 9 * * *');
-  const [scheduleTz, setScheduleTz] = useState('Asia/Shanghai');
-  const [scheduleAt, setScheduleAt] = useState('');
-  const [addingTrigger, setAddingTrigger] = useState(false);
+  /** 实时刷新信号：递增后触发 Home / 请求 / 群聊 / 自治面板静默重拉。 */
+  const [liveVersion, setLiveVersion] = useState(0);
+  /** 已载入过记忆草稿的 Bot：避免实时刷新把用户正在编辑的草稿冲掉。 */
+  const memoryBotIdRef = useRef<string | null>(null);
 
   const [ruleType, setRuleType] = useState<BotWhoCanAskSubjectType>('anyone');
   const [ruleSubject, setRuleSubject] = useState('');
@@ -142,8 +160,16 @@ export default function BotsPage() {
     void loadBots();
   }, [loadBots]);
 
+  const bumpLiveVersion = useCallback(() => {
+    setLiveVersion((value) => value + 1);
+  }, []);
+
+  // 后台 Bot 活动（触发器 / 请求唤醒 / 整理 / 巡检 / 群聊回复）落库后自动刷新页面数据。
+  useBotsLiveRefresh(Boolean(token), bumpLiveVersion);
+
   useEffect(() => {
     if (!selectedBotId || !token) {
+      memoryBotIdRef.current = null;
       setHome(EMPTY_HOME);
       setTriggers([]);
       setWhoCanAsk([]);
@@ -151,6 +177,9 @@ export default function BotsPage() {
       return;
     }
     const controller = new AbortController();
+    // 切换 Bot 才覆盖记忆草稿；实时刷新 / 轮询只更新 Home / 触发器 / 规则，
+    // 不碰用户正在编辑的 memoryDraft。
+    const botChanged = memoryBotIdRef.current !== selectedBotId;
     void client
       .getHome(token, selectedBotId, { signal: controller.signal })
       .then((data) => {
@@ -158,15 +187,22 @@ export default function BotsPage() {
         setHome(data.home);
         setTriggers(data.triggers);
         setWhoCanAsk(data.whoCanAsk);
-        setMemoryDraft(data.bot.memory);
-        setError(null);
+        if (botChanged) {
+          setMemoryDraft(data.bot.memory);
+          memoryBotIdRef.current = selectedBotId;
+          // 只在首次加载 / 切换 Bot 成功时清错；实时刷新成功不清掉其它操作留下的错误提示。
+          setError(null);
+        }
       })
       .catch((cause: unknown) => {
         if (controller.signal.aborted) return;
-        setError(cause instanceof Error ? cause.message : '读取 Bot Home 失败。');
+        // 实时刷新失败不弹错（保留上一次数据）；只有切换 Bot 的首次加载才报错。
+        if (botChanged) {
+          setError(cause instanceof Error ? cause.message : '读取 Bot Home 失败。');
+        }
       });
     return () => controller.abort();
-  }, [client, selectedBotId, token]);
+  }, [client, liveVersion, selectedBotId, token]);
 
   const createBot = useCallback(async () => {
     if (!token || creating) return;
@@ -213,75 +249,57 @@ export default function BotsPage() {
     }
   }, [client, memoryDraft, savingMemory, selectedBotId, token]);
 
-  const addTrigger = useCallback(async () => {
-    if (!token || !selectedBotId || addingTrigger) return;
-    setAddingTrigger(true);
-    try {
-      if (triggerType === 'channel') {
-        if (!channelId.trim()) throw new Error('请填写渠道 ID。');
-        await client.createTrigger(token, selectedBotId, {
-          type: 'channel',
-          config: {
-            channelId: channelId.trim(),
-            ...(chatId.trim() ? { chatId: chatId.trim() } : {}),
-            requireMention,
-          },
-        });
-        setChannelId('');
-        setChatId('');
-      } else {
-        if (!schedulePrompt.trim()) throw new Error('请填写定时任务 prompt。');
-        await client.createTrigger(token, selectedBotId, {
-          type: 'schedule',
-          config: {
-            prompt: schedulePrompt.trim(),
-            scheduleKind,
-            ...(scheduleKind === 'every'
-              ? { scheduleEvery: Number(scheduleEvery) }
-              : scheduleKind === 'cron'
-                ? { scheduleExpr, scheduleTz }
-                : { scheduleAt: new Date(scheduleAt).getTime() }),
-          },
-        });
-        setSchedulePrompt('');
-      }
-      const data = await client.getHome(token, selectedBotId);
-      setTriggers(data.triggers);
-      setHome(data.home);
-      setError(null);
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : '创建触发器失败。');
-    } finally {
-      setAddingTrigger(false);
-    }
-  }, [
-    addingTrigger,
-    channelId,
-    chatId,
-    client,
-    requireMention,
-    scheduleAt,
-    scheduleEvery,
-    scheduleExpr,
-    scheduleKind,
-    schedulePrompt,
-    scheduleTz,
-    selectedBotId,
-    token,
-    triggerType,
-  ]);
+  const handleMemoryRestored = useCallback(
+    (memory: string) => {
+      setMemoryDraft(memory);
+      setBots((previous) =>
+        previous.map((bot) => (bot.id === selectedBotId ? { ...bot, memory } : bot)),
+      );
+    },
+    [selectedBotId],
+  );
 
-  const removeTrigger = useCallback(
-    async (triggerId: string) => {
-      if (!token || !selectedBotId) return;
+  const startChat = useCallback(async () => {
+    if (!token || !selectedBotId || startingChat) return;
+    const bot = bots.find((item) => item.id === selectedBotId);
+    if (!bot) return;
+    if (!canStartBotChat(bot)) {
+      setError('Bot 当前不可用，仅启用状态可以发起对话。');
+      return;
+    }
+    const botId = bot.id;
+    setStartingChat(true);
+    try {
+      const { sessionId } = await client.startChat(token, botId);
+      setError(null);
+      void navigate(buildBotChatRoute(sessionId));
+    } catch (cause) {
+      setError(formatBotChatErrorMessage(cause));
+    } finally {
+      setStartingChat(false);
+    }
+  }, [bots, client, navigate, selectedBotId, startingChat, token]);
+
+  const assignHomeItem = useCallback(
+    async (item: BotHomeItemView) => {
+      if (!token || !selectedBotId || assigningKey) return;
+      if (item.kind === 'session') return;
+      const key = `${item.kind}:${item.id}`;
+      setAssigningKey(key);
       try {
-        await client.deleteTrigger(token, selectedBotId, triggerId);
-        setTriggers((previous) => previous.filter((trigger) => trigger.id !== triggerId));
+        const { sessionId } = await client.assignToBot(token, selectedBotId, {
+          kind: item.kind,
+          id: item.id,
+        });
+        setError(null);
+        void navigate(buildBotChatRoute(sessionId));
       } catch (cause) {
-        setError(cause instanceof Error ? cause.message : '删除触发器失败。');
+        setError(cause instanceof Error ? cause.message : '分配给 Bot 失败。');
+      } finally {
+        setAssigningKey(null);
       }
     },
-    [client, selectedBotId, token],
+    [assigningKey, client, navigate, selectedBotId, token],
   );
 
   const addRule = useCallback(async () => {
@@ -446,14 +464,27 @@ export default function BotsPage() {
           ) : (
             <>
               <section className="bots-card bots-detail-head">
-                <div>
-                  <h2>{selectedBot.name}</h2>
-                  <p>{selectedBot.purpose || '未填写用途'}</p>
-                  <div className="bots-detail-meta">
-                    <span>{BOT_STATUS_LABELS[selectedBot.status]}</span>
-                    {selectedBot.agentId ? <span>Agent: {selectedBot.agentId}</span> : null}
-                    {selectedBot.workspaceRoot ? <span>{selectedBot.workspaceRoot}</span> : null}
+                <div className="bots-detail-head__row">
+                  <div>
+                    <h2>{selectedBot.name}</h2>
+                    <p>{selectedBot.purpose || '未填写用途'}</p>
+                    <div className="bots-detail-meta">
+                      <span>{BOT_STATUS_LABELS[selectedBot.status]}</span>
+                      {selectedBot.agentId ? <span>Agent: {selectedBot.agentId}</span> : null}
+                      {selectedBot.workspaceRoot ? <span>{selectedBot.workspaceRoot}</span> : null}
+                    </div>
                   </div>
+                  <button
+                    type="button"
+                    className="bots-btn bots-btn--primary"
+                    onClick={() => void startChat()}
+                    disabled={startingChat || !canStartBotChat(selectedBot)}
+                    title={
+                      canStartBotChat(selectedBot) ? undefined : '仅启用状态的 Bot 可以发起对话'
+                    }
+                  >
+                    {startingChat ? '发起中…' : '和 Bot 对话'}
+                  </button>
                 </div>
               </section>
 
@@ -464,141 +495,37 @@ export default function BotsPage() {
                     title={column.title}
                     tone={column.tone}
                     items={home[column.key]}
-                    onOpenSession={(sessionId) => void navigate(`/chat/${sessionId}`)}
+                    onOpenSession={(sessionId) => void navigate(buildBotChatRoute(sessionId))}
+                    onAssign={(item) => void assignHomeItem(item)}
+                    assigningKey={assigningKey}
+                    canAssign={canStartBotChat(selectedBot)}
                   />
                 ))}
               </section>
 
               <section className="bots-config-grid">
-                <div className="bots-card">
-                  <h3>记忆（MEMORY.md）</h3>
-                  <textarea
-                    className="bots-textarea"
-                    rows={8}
-                    value={memoryDraft}
-                    onChange={(event) => setMemoryDraft(event.target.value)}
-                    placeholder="可查看 / 手工编辑 Bot 记忆；自动整理不在 MVP 范围内。"
-                  />
-                  <button
-                    type="button"
-                    className="bots-btn bots-btn--primary"
-                    onClick={() => void saveMemory()}
-                    disabled={savingMemory}
-                  >
-                    {savingMemory ? '保存中…' : '保存记忆'}
-                  </button>
-                </div>
+                <BotMemoryPanel
+                  token={token}
+                  client={client}
+                  bot={selectedBot}
+                  memoryDraft={memoryDraft}
+                  onMemoryDraftChange={setMemoryDraft}
+                  savingMemory={savingMemory}
+                  onSaveMemory={() => void saveMemory()}
+                  onMemoryRestored={handleMemoryRestored}
+                  onError={setError}
+                  refreshSignal={liveVersion}
+                  onOpenSession={(sessionId) => void navigate(buildBotChatRoute(sessionId))}
+                />
 
-                <div className="bots-card">
-                  <h3>触发器</h3>
-                  <ul className="bots-list">
-                    {triggers.length === 0 ? (
-                      <li className="bots-empty">尚未绑定触发器。</li>
-                    ) : (
-                      triggers.map((trigger) => (
-                        <li key={trigger.id} className="bots-list-row">
-                          <span>
-                            <strong>{BOT_TRIGGER_TYPE_LABELS[trigger.type]}</strong>{' '}
-                            {formatBotTriggerConfig(trigger.type, trigger.config)}
-                            {!trigger.enabled ? '（已停用）' : ''}
-                          </span>
-                          <button
-                            type="button"
-                            className="bots-link-btn"
-                            onClick={() => void removeTrigger(trigger.id)}
-                          >
-                            移除
-                          </button>
-                        </li>
-                      ))
-                    )}
-                  </ul>
-                  <div className="bots-inline-form">
-                    <select
-                      value={triggerType}
-                      onChange={(event) =>
-                        setTriggerType(event.target.value as 'channel' | 'schedule')
-                      }
-                    >
-                      <option value="channel">渠道触发</option>
-                      <option value="schedule">定时触发</option>
-                    </select>
-                    {triggerType === 'channel' ? (
-                      <>
-                        <input
-                          placeholder="渠道 ID"
-                          value={channelId}
-                          onChange={(event) => setChannelId(event.target.value)}
-                        />
-                        <input
-                          placeholder="Chat ID（可选，留空=全部会话）"
-                          value={chatId}
-                          onChange={(event) => setChatId(event.target.value)}
-                        />
-                        <label className="bots-checkbox">
-                          <input
-                            type="checkbox"
-                            checked={requireMention}
-                            onChange={(event) => setRequireMention(event.target.checked)}
-                          />
-                          需 @bot 触发
-                        </label>
-                      </>
-                    ) : (
-                      <>
-                        <input
-                          placeholder="本次任务 prompt"
-                          value={schedulePrompt}
-                          onChange={(event) => setSchedulePrompt(event.target.value)}
-                        />
-                        <select
-                          value={scheduleKind}
-                          onChange={(event) =>
-                            setScheduleKind(event.target.value as 'every' | 'cron' | 'at')
-                          }
-                        >
-                          <option value="every">固定间隔</option>
-                          <option value="cron">Cron</option>
-                          <option value="at">一次性</option>
-                        </select>
-                        {scheduleKind === 'every' ? (
-                          <input
-                            placeholder="间隔毫秒（≥1000）"
-                            value={scheduleEvery}
-                            onChange={(event) => setScheduleEvery(event.target.value)}
-                          />
-                        ) : scheduleKind === 'cron' ? (
-                          <>
-                            <input
-                              placeholder="cron 表达式"
-                              value={scheduleExpr}
-                              onChange={(event) => setScheduleExpr(event.target.value)}
-                            />
-                            <input
-                              placeholder="时区"
-                              value={scheduleTz}
-                              onChange={(event) => setScheduleTz(event.target.value)}
-                            />
-                          </>
-                        ) : (
-                          <input
-                            type="datetime-local"
-                            value={scheduleAt}
-                            onChange={(event) => setScheduleAt(event.target.value)}
-                          />
-                        )}
-                      </>
-                    )}
-                    <button
-                      type="button"
-                      className="bots-btn"
-                      onClick={() => void addTrigger()}
-                      disabled={addingTrigger}
-                    >
-                      {addingTrigger ? '添加中…' : '添加触发器'}
-                    </button>
-                  </div>
-                </div>
+                <BotTriggerPanel
+                  token={token}
+                  client={client}
+                  botId={selectedBot.id}
+                  triggers={triggers}
+                  onTriggersChange={setTriggers}
+                  onError={setError}
+                />
 
                 <div className="bots-card">
                   <h3>Who can ask</h3>
@@ -655,6 +582,24 @@ export default function BotsPage() {
                   </div>
                 </div>
               </section>
+
+              <BotRequestsPanel
+                token={token}
+                client={client}
+                botId={selectedBot.id}
+                bots={bots}
+                onError={setError}
+                refreshSignal={liveVersion}
+              />
+
+              <BotGroupsPanel
+                token={token}
+                client={client}
+                bots={bots}
+                onError={setError}
+                onOpenSession={(sessionId) => void navigate(buildBotChatRoute(sessionId))}
+                refreshSignal={liveVersion}
+              />
             </>
           )}
         </main>
