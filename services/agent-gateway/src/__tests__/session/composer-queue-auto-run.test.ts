@@ -149,6 +149,18 @@ describe('takeComposerQueueAutoRun 的可消费性判定', () => {
     expect(countRows()).toBe(0);
   });
 
+  it('子代理会话（createdByTool=task）不消费队列，避免绕过任务结算起孤儿轮', () => {
+    dbModule.sqliteRun('UPDATE sessions SET metadata_json = ? WHERE id = ?', [
+      JSON.stringify({ createdByTool: 'task' }),
+      SESSION_ID,
+    ]);
+    enqueue({ itemId: 'inject-1', text: '注入消息' });
+
+    expect(take()).toBeNull();
+    // 队列保持不动，由 finalizeChildTaskRun 在子代理回合收尾时消费。
+    expect(countRows()).toBe(1);
+  });
+
   it('纯文本队首：以 itemId 作 clientRequestId 出队，且没有图片输入', () => {
     enqueue({ itemId: 'plain-1', text: '帮我看下这个报错' });
 

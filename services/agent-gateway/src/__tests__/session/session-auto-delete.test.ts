@@ -18,6 +18,7 @@ import type * as AutoDeleteModule from '../../session/session-auto-delete.js';
 import type * as CleanupModule from '../../session/session-deletion-cleanup.js';
 import type * as DbModule from '../../infra/db.js';
 import type * as RuntimeThreadStoreModule from '../../session/session-runtime-thread-store.js';
+import type * as UserDisplayPreferencesModule from '../../user/user-display-preferences.js';
 
 const dataDir = mkdtempSync(join(tmpdir(), 'openawork-session-auto-delete-'));
 
@@ -34,6 +35,7 @@ let autoDelete: typeof AutoDeleteModule;
 let cleanup: typeof CleanupModule;
 let dbModule: typeof DbModule;
 let runtimeThreadStore: typeof RuntimeThreadStoreModule;
+let displayPreferences: typeof UserDisplayPreferencesModule;
 
 const USER_ID = 'u-auto-delete';
 const IDLE_DAYS = 30;
@@ -45,6 +47,7 @@ beforeAll(async () => {
   autoDelete = await import('../../session/session-auto-delete.js');
   cleanup = await import('../../session/session-deletion-cleanup.js');
   runtimeThreadStore = await import('../../session/session-runtime-thread-store.js');
+  displayPreferences = await import('../../user/user-display-preferences.js');
 });
 
 afterAll(async () => {
@@ -65,6 +68,7 @@ beforeEach(() => {
   dbModule.sqliteRun('DELETE FROM question_requests');
   dbModule.sqliteRun('DELETE FROM session_messages');
   dbModule.sqliteRun('DELETE FROM sessions');
+  dbModule.sqliteRun('DELETE FROM user_settings');
   dbModule.sqliteRun('DELETE FROM users');
   dbModule.sqliteRun("INSERT INTO users (id, email, password_hash) VALUES (?, ?, 'x')", [
     USER_ID,
@@ -97,6 +101,11 @@ function insertSession(input: {
 
 function sessionExists(id: string): boolean {
   return dbModule.sqliteGet('SELECT id FROM sessions WHERE id = ?', [id]) !== undefined;
+}
+
+/** 把指定会话置顶（写服务端显示偏好 `pinnedSessions`，与前端置顶同一份数据）。 */
+function pinSessions(ids: string[], userId = USER_ID): void {
+  displayPreferences.saveUserDisplayPreferences(userId, { pinnedSessions: ids });
 }
 
 describe('配置解析', () => {
@@ -385,5 +394,100 @@ describe('sweep 护栏', () => {
     expect(JSON.parse(row?.payload_json ?? '{}')).toMatchObject({
       sessions: [{ id: 's-cleanup' }],
     });
+  });
+});
+
+describe('置顶（固定）会话豁免', () => {
+  it('置顶的根会话不进入候选也不被删除', async () => {
+    insertSession({ ageDays: 90, id: 's-pinned' });
+    pinSessions(['s-pinned']);
+
+    const result = await autoDelete.runSessionAutoDeleteSweep();
+
+    expect(result.scannedRoots).toBe(0);
+    expect(result.deletedRoots).toBe(0);
+    expect(sessionExists('s-pinned')).toBe(true);
+  });
+
+  it('树内子会话被置顶时整树跳过（不做局部删除）', async () => {
+    insertSession({ ageDays: 90, id: 's-root' });
+    insertSession({ ageDays: 90, id: 's-child', parentSessionId: 's-root' });
+    pinSessions(['s-child']);
+
+    const result = await autoDelete.runSessionAutoDeleteSweep();
+
+    expect(result.skipped.treePinned).toBe(1);
+    expect(result.deletedRoots).toBe(0);
+    expect(sessionExists('s-root')).toBe(true);
+    expect(sessionExists('s-child')).toBe(true);
+  });
+
+  it('取消置顶后恢复可删', async () => {
+    insertSession({ ageDays: 90, id: 's-unpin' });
+    pinSessions(['s-unpin']);
+
+    const pinnedRun = await autoDelete.runSessionAutoDeleteSweep();
+    expect(pinnedRun.deletedRoots).toBe(0);
+    expect(sessionExists('s-unpin')).toBe(true);
+
+    pinSessions([]);
+    const unpinnedRun = await autoDelete.runSessionAutoDeleteSweep();
+    expect(unpinnedRun.deletedRoots).toBe(1);
+    expect(sessionExists('s-unpin')).toBe(false);
+  });
+
+  it('只豁免置顶所属用户：其他用户的置顶不影响本用户会话', async () => {
+    insertSession({ ageDays: 90, id: 's-shared-id' });
+    const otherUser = 'u-auto-delete-other';
+    dbModule.sqliteRun("INSERT INTO users (id, email, password_hash) VALUES (?, ?, 'x')", [
+      otherUser,
+      `${otherUser}@example.com`,
+    ]);
+    pinSessions(['s-shared-id'], otherUser);
+
+    const result = await autoDelete.runSessionAutoDeleteSweep();
+
+    expect(result.deletedRoots).toBe(1);
+    expect(sessionExists('s-shared-id')).toBe(false);
+  });
+
+  it('dry-run 同样排除置顶会话', async () => {
+    insertSession({ ageDays: 90, id: 's-pinned-dry' });
+    insertSession({ ageDays: 90, id: 's-free-dry' });
+    pinSessions(['s-pinned-dry']);
+
+    const result = await autoDelete.runSessionAutoDeleteSweep({ dryRun: true });
+
+    expect(result.deletedRoots).toBe(1);
+    expect(result.previewSessionIds).toEqual(['s-free-dry']);
+    expect(sessionExists('s-pinned-dry')).toBe(true);
+  });
+
+  it('置顶记录 JSON 损坏时按没有置顶处理，不阻塞清理', async () => {
+    insertSession({ ageDays: 90, id: 's-bad-json' });
+    dbModule.sqliteRun('INSERT INTO user_settings (user_id, key, value) VALUES (?, ?, ?)', [
+      USER_ID,
+      displayPreferences.USER_DISPLAY_PREFERENCES_KEY,
+      '{bad json',
+    ]);
+
+    const result = await autoDelete.runSessionAutoDeleteSweep();
+
+    expect(result.deletedRoots).toBe(1);
+    expect(sessionExists('s-bad-json')).toBe(false);
+  });
+
+  it('pinnedSessions 不是数组时不误豁免', async () => {
+    insertSession({ ageDays: 90, id: 's-bad-shape' });
+    dbModule.sqliteRun('INSERT INTO user_settings (user_id, key, value) VALUES (?, ?, ?)', [
+      USER_ID,
+      displayPreferences.USER_DISPLAY_PREFERENCES_KEY,
+      JSON.stringify({ pinnedSessions: 's-bad-shape' }),
+    ]);
+
+    const result = await autoDelete.runSessionAutoDeleteSweep();
+
+    expect(result.deletedRoots).toBe(1);
+    expect(sessionExists('s-bad-shape')).toBe(false);
   });
 });

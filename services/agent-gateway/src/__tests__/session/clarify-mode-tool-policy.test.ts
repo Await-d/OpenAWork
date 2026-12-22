@@ -29,4 +29,15 @@ describe('clarify 模式只读工具允许集', () => {
     expect(isClarifyModeToolAllowed('Agent')).toBe(true);
     expect(isClarifyModeToolAllowed('subagent')).toBe(isClarifyModeToolAllowed('task'));
   });
+
+  /**
+   * CHK：`session_checkpoint` 只写当前会话 metadata（handler 不接受模型传 sessionId），
+   * 与 todoread / task_list 同属进度记录类，clarify 模式下必须与它们一致放行。
+   */
+  it('session_checkpoint 在 clarify 模式下放行（与 todoread / task_list 一致）', () => {
+    expect(isClarifyModeToolAllowed('session_checkpoint')).toBe(true);
+    expect(isClarifyModeToolAllowed('session_checkpoint')).toBe(
+      isClarifyModeToolAllowed('todoread'),
+    );
+  });
 });

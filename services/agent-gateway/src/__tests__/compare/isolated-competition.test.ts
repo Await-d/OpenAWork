@@ -11,6 +11,7 @@ import type * as ErrorHandlerModule from '../../infra/error-handler.js';
 import type * as RequestWorkflowModule from '../../runtime/request-workflow.js';
 import type * as CompareRouteModule from '../../routes/compare.js';
 import type * as CompetitionModule from '../../compare/isolated-competition.js';
+import * as competitionOperationLock from '../../compare/competition-operation-lock.js';
 import { defaultGitRunner } from '../../workspace/git/executor.js';
 import type { GitRunOptions, GitRunResult, GitRunner } from '../../workspace/git/types.js';
 
@@ -143,6 +144,7 @@ async function startCompetition(payload: Record<string, unknown>): Promise<{
   body: {
     ok?: boolean;
     code?: string;
+    name?: string;
     error?: string;
     competition?: CompetitionModule.CompetitionRecord;
   };
@@ -820,5 +822,308 @@ describe('隔离竞赛（CMP-05）', () => {
         payload: {},
       });
     }
+  });
+
+  it('另一进程已持有该仓库的 COMPARE 操作锁时，choose / cleanup 返回 409 且不等待', async () => {
+    const started = await startCompetition({
+      repoRoot: repoDir,
+      prompt: '跨进程互斥',
+      candidates: [{ providerId: 'p1', modelId: 'm1' }],
+    });
+    expect(started.statusCode).toBe(202);
+    const competitionId = started.body.competition?.id ?? '';
+    await competitionModule.__waitForCompetitionForTests(competitionId);
+    const candidate = competitionModule.getIsolatedCompetition(USER_ID, competitionId)
+      .candidates[0];
+    expect(candidate?.status).toBe('completed');
+
+    // 模拟「另一个 gateway 进程」已持有该 repo 的跨进程锁（同机 pid 视为存活）。
+    const foreignLock = competitionOperationLock.acquireCompetitionCrossProcessLock({
+      keys: [`repo:${repoDir}`],
+      repoRoot: repoDir,
+      operation: 'choose',
+      host: 'foreign-host',
+      pid: process.pid,
+      isProcessAlive: () => true,
+    });
+    try {
+      const chooseBlocked = await app.inject({
+        headers: authHeaders(),
+        method: 'POST',
+        url: `/compare/competitions/${competitionId}/choose`,
+        payload: { candidateId: candidate?.id },
+      });
+      expect(chooseBlocked.statusCode).toBe(409);
+      expect(chooseBlocked.json<{ code: string }>().code).toBe('competition_operation_in_progress');
+
+      const cleanupBlocked = await app.inject({
+        headers: authHeaders(),
+        method: 'POST',
+        url: `/compare/competitions/${competitionId}/cleanup`,
+        payload: {},
+      });
+      expect(cleanupBlocked.statusCode).toBe(409);
+      expect(cleanupBlocked.json<{ code: string }>().code).toBe(
+        'competition_operation_in_progress',
+      );
+    } finally {
+      foreignLock.release();
+    }
+
+    // 锁释放后同一操作可以成功
+    const chosen = await app.inject({
+      headers: authHeaders(),
+      method: 'POST',
+      url: `/compare/competitions/${competitionId}/choose`,
+      payload: { candidateId: candidate?.id },
+    });
+    expect(chosen.statusCode).toBe(200);
+  });
+
+  it('竞赛记录持久化：清空内存后仍可列出 / 查看 / 选优合并 / 清理', async () => {
+    const started = await startCompetition({
+      repoRoot: repoDir,
+      prompt: '持久化测试',
+      candidates: [
+        { providerId: 'p1', modelId: 'm1' },
+        { providerId: 'p1', modelId: 'm2' },
+      ],
+    });
+    expect(started.statusCode).toBe(202);
+    const competitionId = started.body.competition?.id ?? '';
+    await competitionModule.__waitForCompetitionForTests(competitionId);
+
+    const persistedRow = dbModule.sqliteGet<{ status: string; record_json: string }>(
+      'SELECT status, record_json FROM compare_competitions WHERE id = ?',
+      [competitionId],
+    );
+    expect(persistedRow?.status).toBe('completed');
+
+    // 模拟网关重启：丢掉进程内 Map（DB 记录保留）。
+    competitionModule.__dropCompetitionMemoryForTests();
+
+    const listed = await app.inject({
+      headers: authHeaders(),
+      method: 'GET',
+      url: '/compare/competitions',
+    });
+    expect(listed.statusCode).toBe(200);
+    const listBody = listed.json<{ competitions: CompetitionModule.CompetitionRecord[] }>();
+    expect(listBody.competitions.map((item) => item.id)).toContain(competitionId);
+
+    const detail = await app.inject({
+      headers: authHeaders(),
+      method: 'GET',
+      url: `/compare/competitions/${competitionId}`,
+    });
+    expect(detail.statusCode).toBe(200);
+    const record = detail.json<{ competition: CompetitionModule.CompetitionRecord }>().competition;
+    expect(record.status).toBe('completed');
+    expect(record.candidates).toHaveLength(2);
+
+    const winner = record.candidates[0];
+    const loser = record.candidates[1];
+    const chosen = await app.inject({
+      headers: authHeaders(),
+      method: 'POST',
+      url: `/compare/competitions/${competitionId}/choose`,
+      payload: { candidateId: winner?.id, cleanupUnselected: true },
+    });
+    expect(chosen.statusCode).toBe(200);
+    const chosenBody = chosen.json<{
+      merged: boolean;
+      removedCandidateIds: string[];
+      competition: CompetitionModule.CompetitionRecord;
+    }>();
+    expect(chosenBody.merged).toBe(true);
+    expect(chosenBody.removedCandidateIds).toContain(loser?.id);
+    expect(chosenBody.competition.chosenCandidateId).toBe(winner?.id);
+
+    // 选优结果也落库：再次丢内存后仍能看到 chosenCandidateId / mergeStatus。
+    competitionModule.__dropCompetitionMemoryForTests();
+    const reloaded = await app.inject({
+      headers: authHeaders(),
+      method: 'GET',
+      url: `/compare/competitions/${competitionId}`,
+    });
+    const reloadedRecord = reloaded.json<{ competition: CompetitionModule.CompetitionRecord }>()
+      .competition;
+    expect(reloadedRecord.chosenCandidateId).toBe(winner?.id);
+    expect(reloadedRecord.mergeStatus).toBe('merged');
+  });
+
+  it('重启后仍为 running 的持久化记录收敛为 failed，不自动重跑', async () => {
+    const started = await startCompetition({
+      repoRoot: repoDir,
+      prompt: '中断恢复测试',
+      candidates: [{ providerId: 'p1', modelId: 'm1' }],
+    });
+    expect(started.statusCode).toBe(202);
+    const competitionId = started.body.competition?.id ?? '';
+    await competitionModule.__waitForCompetitionForTests(competitionId);
+
+    // 伪造「崩溃时仍在 running」的持久化快照。
+    const row = dbModule.sqliteGet<{ record_json: string }>(
+      'SELECT record_json FROM compare_competitions WHERE id = ?',
+      [competitionId],
+    );
+    const snapshot = JSON.parse(row?.record_json ?? '{}') as CompetitionModule.CompetitionRecord;
+    snapshot.status = 'running';
+    snapshot.completedAt = null;
+    snapshot.candidates = snapshot.candidates.map((candidate) => ({
+      ...candidate,
+      status: 'running',
+      completedAt: null,
+    }));
+    dbModule.sqliteRun('UPDATE compare_competitions SET status = ?, record_json = ? WHERE id = ?', [
+      'running',
+      JSON.stringify(snapshot),
+      competitionId,
+    ]);
+
+    competitionModule.__dropCompetitionMemoryForTests();
+
+    const detail = await app.inject({
+      headers: authHeaders(),
+      method: 'GET',
+      url: `/compare/competitions/${competitionId}`,
+    });
+    expect(detail.statusCode).toBe(200);
+    const record = detail.json<{ competition: CompetitionModule.CompetitionRecord }>().competition;
+    expect(record.status).toBe('failed');
+    expect(record.error).toContain('重启');
+    expect(record.candidates.every((candidate) => candidate.status === 'failed')).toBe(true);
+
+    // 收敛结果已写回 DB（不是只在返回里改）。
+    const afterRow = dbModule.sqliteGet<{ status: string }>(
+      'SELECT status FROM compare_competitions WHERE id = ?',
+      [competitionId],
+    );
+    expect(afterRow?.status).toBe('failed');
+  });
+
+  it('运行中累计成本超过预算时熔断全部候选', async () => {
+    let abortedCount = 0;
+    runnerBehavior = async (input) => {
+      // 每候选报一次高额用量（价格：input 1 USD/M、output 2 USD/M）。
+      input.onUsage?.({ inputTokens: 1_000_000, outputTokens: 1_000_000 });
+      // 真实 runner 至少经过一个异步边界才会看到 abort；这里也先让出一次微任务。
+      await Promise.resolve();
+      return new Promise((_, reject) => {
+        if (input.signal.aborted) {
+          abortedCount += 1;
+          reject(new Error('aborted'));
+          return;
+        }
+        input.signal.addEventListener('abort', () => {
+          abortedCount += 1;
+          reject(new Error('aborted'));
+        });
+      });
+    };
+    const started = await startCompetition({
+      repoRoot: repoDir,
+      prompt: '预算熔断',
+      maxCostUsd: 0.5,
+      candidates: [
+        { providerId: 'p1', modelId: 'm1' },
+        { providerId: 'p1', modelId: 'm2' },
+      ],
+    });
+    expect(started.statusCode).toBe(202);
+    expect(started.body.competition?.maxCostUsd).toBe(0.5);
+    const competitionId = started.body.competition?.id ?? '';
+    await competitionModule.__waitForCompetitionForTests(competitionId);
+    const record = competitionModule.getIsolatedCompetition(USER_ID, competitionId);
+    expect(record.status).toBe('failed');
+    expect(record.error).toContain('预算');
+    expect(record.totalCostUsd).toBeGreaterThan(0.5);
+    // 第一个触发的候选中止；另一个若尚未进入 runner 会在入口处直接收敛为 failed。
+    expect(abortedCount).toBeGreaterThanOrEqual(1);
+    for (const candidate of record.candidates) {
+      expect(candidate.status).toBe('failed');
+      expect(candidate.error).toContain('预算');
+    }
+    // 触发熔断的那个候选已累计成本；在入口处即被中止的候选可能尚未产生用量。
+    expect(record.candidates.some((candidate) => candidate.costUsd !== null)).toBe(true);
+    await app.inject({
+      headers: authHeaders(),
+      method: 'POST',
+      url: `/compare/competitions/${competitionId}/cleanup`,
+      payload: {},
+    });
+  });
+
+  it('取消竞赛默认自动清理候选 worktree；cleanupOnCancel=false 时保留供手动清理', async () => {
+    runnerBehavior = async (input) => {
+      return new Promise((_, reject) => {
+        input.signal.addEventListener('abort', () => reject(new Error('aborted')));
+      });
+    };
+    const started = await startCompetition({
+      repoRoot: repoDir,
+      prompt: '取消自动清理',
+      candidates: [{ providerId: 'p1', modelId: 'm1' }],
+    });
+    expect(started.statusCode).toBe(202);
+    const competitionId = started.body.competition?.id ?? '';
+    const running = await waitForCompetition(
+      competitionId,
+      (record) =>
+        record.candidates[0]?.status === 'running' && record.candidates[0]?.worktreePath !== null,
+    );
+    await app.inject({
+      headers: authHeaders(),
+      method: 'POST',
+      url: `/compare/competitions/${competitionId}/cancel`,
+    });
+    await competitionModule.__waitForCompetitionForTests(competitionId);
+    const record = competitionModule.getIsolatedCompetition(USER_ID, competitionId);
+    expect(record.status).toBe('cancelled');
+    expect(record.candidates[0]?.worktreeCleanedAt).toBeTruthy();
+    expect(existsSync(running.candidates[0]?.worktreePath ?? '')).toBe(false);
+
+    // cleanupOnCancel=false：取消后 worktree 保留，可手动清理。
+    const kept = await startCompetition({
+      repoRoot: repoDir,
+      prompt: '取消不自动清理',
+      cleanupOnCancel: false,
+      candidates: [{ providerId: 'p1', modelId: 'm1' }],
+    });
+    expect(kept.statusCode).toBe(202);
+    const keptId = kept.body.competition?.id ?? '';
+    const keptRunning = await waitForCompetition(
+      keptId,
+      (item) =>
+        item.candidates[0]?.status === 'running' && item.candidates[0]?.worktreePath !== null,
+    );
+    await app.inject({
+      headers: authHeaders(),
+      method: 'POST',
+      url: `/compare/competitions/${keptId}/cancel`,
+    });
+    await competitionModule.__waitForCompetitionForTests(keptId);
+    const keptRecord = competitionModule.getIsolatedCompetition(USER_ID, keptId);
+    expect(keptRecord.candidates[0]?.worktreeCleanedAt).toBeNull();
+    expect(existsSync(keptRunning.candidates[0]?.worktreePath ?? '')).toBe(true);
+    const manualCleanup = await app.inject({
+      headers: authHeaders(),
+      method: 'POST',
+      url: `/compare/competitions/${keptId}/cleanup`,
+      payload: {},
+    });
+    expect(manualCleanup.statusCode).toBe(200);
+    expect(existsSync(keptRunning.candidates[0]?.worktreePath ?? '')).toBe(false);
+  });
+
+  it('非法 maxCostUsd 在创建前被拒绝（400）', async () => {
+    const rejected = await startCompetition({
+      repoRoot: repoDir,
+      prompt: '非法预算',
+      maxCostUsd: -1,
+      candidates: [{ providerId: 'p1', modelId: 'm1' }],
+    });
+    expect(rejected.statusCode).toBe(400);
+    expect(rejected.body.name).toBe('BadRequest');
   });
 });

@@ -309,6 +309,90 @@ describe('GET /team/runtime', () => {
     }
   });
 
+  it('已停止但持久化为 running 的会话会在 runtime 响应里对账回 idle', async () => {
+    dbModule.sqliteRun(
+      `INSERT OR IGNORE INTO team_workspaces (id, user_id, name) VALUES (?, ?, 'runtime-ws')`,
+      [TEAM_WORKSPACE_ID, USER_ID],
+    );
+    dbModule.sqliteRun(
+      `UPDATE sessions
+          SET state_status = 'running', updated_at = datetime('now', '-2 minutes')
+        WHERE id = ?`,
+      [SESSION_ACTIVE_ID],
+    );
+
+    const app = await buildApp();
+    try {
+      const res = await app.inject({
+        method: 'GET',
+        url: '/team/runtime',
+        headers: { authorization: bearer(app) },
+      });
+      expect(res.statusCode).toBe(200);
+      const data = res.json() as {
+        sessions?: Array<{ id: string; stateStatus: string }>;
+      };
+      expect(data.sessions?.find((row) => row.id === SESSION_ACTIVE_ID)?.stateStatus).toBe('idle');
+
+      const persisted = dbModule.sqliteGet<{ state_status: string }>(
+        'SELECT state_status FROM sessions WHERE id = ?',
+        [SESSION_ACTIVE_ID],
+      );
+      expect(persisted?.state_status).toBe('idle');
+
+      dbModule.sqliteRun(
+        `UPDATE sessions
+            SET state_status = 'running', updated_at = datetime('now', '-2 minutes')
+          WHERE id = ?`,
+        [SESSION_ACTIVE_ID],
+      );
+      const workspaceRes = await app.inject({
+        method: 'GET',
+        url: `/team/workspaces/${TEAM_WORKSPACE_ID}/runtime`,
+        headers: { authorization: bearer(app) },
+      });
+      expect(workspaceRes.statusCode).toBe(200);
+      const workspaceData = workspaceRes.json() as {
+        sessions?: Array<{ id: string; stateStatus: string }>;
+      };
+      expect(workspaceData.sessions?.find((row) => row.id === SESSION_ACTIVE_ID)?.stateStatus).toBe(
+        'idle',
+      );
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('仍有新鲜运行线程的会话在 runtime 响应里保持 running', async () => {
+    dbModule.sqliteRun(`UPDATE sessions SET state_status = 'running' WHERE id = ?`, [
+      SESSION_ACTIVE_ID,
+    ]);
+    const threadStore = await import('../../session/session-runtime-thread-store.js');
+    threadStore.upsertSessionRuntimeThread({
+      clientRequestId: 'req-fresh-thread',
+      sessionId: SESSION_ACTIVE_ID,
+      userId: USER_ID,
+    });
+
+    const app = await buildApp();
+    try {
+      const res = await app.inject({
+        method: 'GET',
+        url: '/team/runtime',
+        headers: { authorization: bearer(app) },
+      });
+      expect(res.statusCode).toBe(200);
+      const data = res.json() as {
+        sessions?: Array<{ id: string; stateStatus: string }>;
+      };
+      expect(data.sessions?.find((row) => row.id === SESSION_ACTIVE_ID)?.stateStatus).toBe(
+        'running',
+      );
+    } finally {
+      await app.close();
+    }
+  });
+
   it('可恢复失败的 dismissableFailure 随重试预算耗尽翻转', async () => {
     const store = await import('../../handoff/store/handoff-store.js');
     dbModule.sqliteRun(`UPDATE sessions SET role_layer = 'reception' WHERE id = ?`, [

@@ -1244,4 +1244,101 @@ describe('reclaimAbandonedHandoffs（崩溃恢复）', () => {
     const re = store.getHandoff({ userId: USER_ID, handoffId: created.id });
     expect(re?.state).toBe('running');
   });
+
+  it('多 gateway TOCTOU：reclaim 的 UPDATE 必须匹配 SELECT 时的 state/claim_token，不能误伤新 claim', () => {
+    const created = store.createHandoff({
+      userId: USER_ID,
+      fromSessionId: FROM_SESSION_ID,
+      fromRoleLayer: 'pm2',
+      toRoleLayer: 'executor',
+    });
+    // gateway A 的 SELECT 快照：claimed + tok-old（心跳为空 → stale）
+    store.claimHandoff({ handoffId: created.id, claimToken: 'tok-old' });
+    const snapshot = dbModule.sqliteGet<{
+      state: string;
+      claim_token: string | null;
+      to_session_id: string | null;
+    }>(`SELECT state, claim_token, to_session_id FROM handoff_records WHERE id = ? LIMIT 1`, [
+      created.id,
+    ]);
+    expect(snapshot).toBeDefined();
+
+    // SELECT 与 UPDATE 之间，gateway B 已 reclaim 并重新 claim/start 同一条记录（新 token，新 running）
+    dbModule.sqliteRun(
+      `UPDATE handoff_records
+          SET state = 'running', claim_token = 'tok-new', started_at = datetime('now')
+        WHERE id = ?`,
+      [created.id],
+    );
+
+    // gateway A 用旧快照执行 reclaim UPDATE：因 state/claim_token 不再匹配，changes 必须为 0
+    const changes = dbModule.sqliteRunWithChanges(
+      `UPDATE handoff_records
+          SET state = 'pending',
+              claim_token = NULL,
+              claimed_at = NULL,
+              started_at = NULL,
+              retry_count = retry_count + 1,
+              updated_at = datetime('now')
+        WHERE id = ?
+          AND state = ?
+          AND claim_token IS ?
+          AND to_session_id IS ?`,
+      [
+        created.id,
+        snapshot?.state ?? '',
+        snapshot?.claim_token ?? null,
+        snapshot?.to_session_id ?? null,
+      ],
+    );
+    expect(changes).toBe(0);
+
+    const re = store.getHandoff({ userId: USER_ID, handoffId: created.id });
+    expect(re?.state).toBe('running');
+    expect(re?.claimToken).toBe('tok-new');
+    expect(re?.retryCount).toBe(0);
+  });
+
+  it('多 gateway TOCTOU：同一 stale 记录被并发 reclaim 两次时只有一次更新生效', () => {
+    const created = store.createHandoff({
+      userId: USER_ID,
+      fromSessionId: FROM_SESSION_ID,
+      fromRoleLayer: 'pm2',
+      toRoleLayer: 'executor',
+    });
+    store.claimHandoff({ handoffId: created.id, claimToken: 'tok-old' });
+    dbModule.sqliteRun(`UPDATE sessions SET last_heartbeat = NULL WHERE id = ?`, [TO_SESSION_ID]);
+
+    // 模拟两个 gateway 同时读到同一条 stale 快照（state=claimed, token=tok-old）
+    const snapshot = dbModule.sqliteGet<{
+      state: string;
+      claim_token: string | null;
+      to_session_id: string | null;
+    }>(`SELECT state, claim_token, to_session_id FROM handoff_records WHERE id = ? LIMIT 1`, [
+      created.id,
+    ]);
+
+    const reclaimWithSnapshot = (): number =>
+      dbModule.sqliteRunWithChanges(
+        `UPDATE handoff_records
+            SET state = 'pending', claim_token = NULL, claimed_at = NULL, started_at = NULL,
+                retry_count = retry_count + 1, updated_at = datetime('now')
+          WHERE id = ? AND state = ? AND claim_token IS ? AND to_session_id IS ?`,
+        [
+          created.id,
+          snapshot?.state ?? '',
+          snapshot?.claim_token ?? null,
+          snapshot?.to_session_id ?? null,
+        ],
+      );
+
+    expect(reclaimWithSnapshot()).toBe(1);
+    // 第二个 gateway 的旧快照条件已不匹配（状态已是 pending，token=NULL），不得重复累加 retry_count
+    expect(reclaimWithSnapshot()).toBe(0);
+
+    const re = store.getHandoff({ userId: USER_ID, handoffId: created.id });
+    expect(re?.state).toBe('pending');
+    expect(re?.claimToken).toBeNull();
+    expect(re?.retryCount).toBe(1);
+  });
 });

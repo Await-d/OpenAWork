@@ -144,6 +144,30 @@ describe('prompt snippets routes', () => {
     }
   });
 
+  it('PUT /prompt-snippets/:snippetId/versions/:version/restore 容忍带 Content-Type 的空请求体', async () => {
+    seedSnippet(SNIPPET_ID, USER_ID, OWN_GROUP_ID);
+    const app = await buildApp();
+    try {
+      const response = await app.inject({
+        method: 'PUT',
+        url: `/prompt-snippets/${SNIPPET_ID}/versions/1/restore`,
+        headers: {
+          authorization: bearer(app),
+          'content-type': 'application/json',
+        },
+      });
+
+      // 进入业务处理（没有版本 → 404），而不是被空 JSON 体拦截成 400。
+      expect(response.statusCode).toBe(404);
+      expect(response.json()).toMatchObject({
+        code: 'prompt_snippet_version_not_found',
+        error: '目标提示词或版本不存在。',
+      });
+    } finally {
+      await app.close();
+    }
+  });
+
   it('PUT /prompt-snippets/groups/:groupId 对空分组名返回结构化错误', async () => {
     const app = await buildApp();
     try {

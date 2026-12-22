@@ -137,7 +137,7 @@ describe('delegation tool sets cover the canonical subagent name (B-04)', () => 
   it('resume 提示对 subagent 委派照常追加', () => {
     const output = 'sessionId: ses_abc123';
     const withHint = appendTaskResumeInfo('subagent', output);
-    expect(withHint).toContain('to continue: delegate_task(session_id="ses_abc123"');
+    expect(withHint).toContain('to continue: subagent(session_id="ses_abc123"');
     // 历史别名保持同一行为
     expect(appendTaskResumeInfo('task', output)).toContain('to continue:');
     // 非委派工具不追加

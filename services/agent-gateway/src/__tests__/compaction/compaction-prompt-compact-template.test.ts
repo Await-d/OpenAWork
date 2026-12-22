@@ -11,17 +11,7 @@ import { describe, expect, it } from 'vitest';
 
 import { buildCompactionUserPrompt } from '../../compaction/compaction-prompt.js';
 
-const REQUIRED_SECTIONS = [
-  '主要请求与意图',
-  '关键技术概念',
-  '文件与代码片段',
-  '错误与修复',
-  '问题解决',
-  '所有用户消息',
-  '待办任务',
-  '当前工作',
-  '下一步',
-];
+const REQUIRED_SECTIONS = ['目标', '需求', '决策', '工作状态', '下一步', '相关文件', '重要上下文'];
 
 describe('压缩输出模板不再包含 analysis 草稿', () => {
   it('never asks the model to emit an <analysis> scratchpad', () => {
@@ -34,12 +24,13 @@ describe('压缩输出模板不再包含 analysis 草稿', () => {
     }
   });
 
-  it('still pins every structured section and the <summary> output contract', () => {
+  it('pins every concise opencode-style section and the template instruction', () => {
     const prompt = buildCompactionUserPrompt();
     for (const section of REQUIRED_SECTIONS) {
-      expect(prompt).toContain(section);
+      expect(prompt).toContain(`## ${section}`);
     }
-    expect(prompt).toContain('<summary>');
-    expect(prompt).toContain('</summary>');
+    expect(prompt).toContain('<template>');
+    expect(prompt).toContain('</template>');
+    expect(prompt).toContain('不要在你的回复中包含 <template> 标签');
   });
 });

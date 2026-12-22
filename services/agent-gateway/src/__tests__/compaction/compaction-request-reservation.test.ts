@@ -179,12 +179,14 @@ describe('compaction request reservation', () => {
     },
   );
 
-  it('reuses a matching prepared history prefix and summarizes only the newly appended tail', async () => {
+  it('reuses a matching prepared history prefix and keeps the newly appended tail verbatim', async () => {
     const request = input('two-pass-prefix', 1);
     const originalMessages = messages();
-    callCompactionLlmMock
-      .mockResolvedValueOnce({ summary: 'prefix note', inputTokens: 10, outputTokens: 5 })
-      .mockResolvedValueOnce({ summary: 'combined note', inputTokens: 8, outputTokens: 4 });
+    callCompactionLlmMock.mockResolvedValueOnce({
+      summary: 'prefix note',
+      inputTokens: 10,
+      outputTokens: 5,
+    });
 
     const preparedSignature = buildPreparedSessionCompactionSignature({
       ...request,
@@ -211,18 +213,13 @@ describe('compaction request reservation', () => {
     ];
     const result = await executeSessionCompaction({ ...request, messages: appendedTail });
 
-    expect(result).toMatchObject({ committed: true, llmSummary: 'combined note' });
-    expect(callCompactionLlmMock).toHaveBeenCalledTimes(2);
-    expect(callCompactionLlmMock.mock.calls[1]?.[0]).toMatchObject({
-      previousSummary: 'prefix note',
-      conversationMessages: expect.arrayContaining([
-        expect.objectContaining({ content: '新增的当前请求' }),
-        expect.objectContaining({ content: '新增的执行进展' }),
-      ]),
-    });
-    expect(
-      JSON.stringify(callCompactionLlmMock.mock.calls[1]?.[0]?.conversationMessages),
-    ).not.toContain('请总结本轮会话');
+    expect(result).toMatchObject({ committed: true, llmSummary: 'prefix note' });
+    // 追加历史不再触发第二次 dedicated 增量摘要请求，而是原样保留为尾部。
+    expect(callCompactionLlmMock).toHaveBeenCalledTimes(1);
+    expect(result.messagesToKeep?.map((message) => message.id)).toEqual([
+      'message-new-user',
+      'message-new-assistant',
+    ]);
   });
 
   it('rebuilds the summary when the history after the held prefix exceeds its budget', async () => {

@@ -225,6 +225,31 @@ describe('cron agent channel delivery', () => {
     expect(JSON.parse(row?.metadata_json ?? '{}')['source']).toBe('cron');
   });
 
+  it('Bot 的 schedule 任务建出的执行会话带 botId，Bot Home 能归属到该会话', async () => {
+    await handler.runCronAgentJob(cronJob({ bot_id: 'bot-123' }));
+
+    const called = runSessionInBackgroundMock.mock.calls[0]?.[0] as { sessionId: string };
+    const row = db.sqliteGet<{ metadata_json: string }>(
+      'SELECT metadata_json FROM sessions WHERE id = ?',
+      [called.sessionId],
+    );
+    const metadata = JSON.parse(row?.metadata_json ?? '{}') as Record<string, unknown>;
+    expect(metadata['source']).toBe('cron');
+    expect(metadata['botId']).toBe('bot-123');
+  });
+
+  it('非 Bot 任务的执行会话不写 botId（避免误归属）', async () => {
+    await handler.runCronAgentJob(cronJob());
+
+    const called = runSessionInBackgroundMock.mock.calls[0]?.[0] as { sessionId: string };
+    const row = db.sqliteGet<{ metadata_json: string }>(
+      'SELECT metadata_json FROM sessions WHERE id = ?',
+      [called.sessionId],
+    );
+    const metadata = JSON.parse(row?.metadata_json ?? '{}') as Record<string, unknown>;
+    expect(metadata['botId']).toBeUndefined();
+  });
+
   it('投递目标会话已被删除时明确失败、且主动推一条通知（用户不必等自己发现）', async () => {
     await expect(
       handler.runCronAgentJob(cronJob({ delivery_mode: 'session', session_id: 'gone-session' })),

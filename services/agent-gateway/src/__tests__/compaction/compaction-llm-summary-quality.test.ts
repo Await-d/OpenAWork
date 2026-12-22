@@ -127,15 +127,21 @@ describe('摘要质量校验（对齐 grok 的 is_degenerate_summary / max_reduc
     '摘要 %j 没有模板标题时追加独立纠正项，并采用纠正后的摘要',
     async (initialSummary) => {
       const formatted = [
-        '1. 主要请求与意图：intent',
-        '2. 关键技术概念：concepts',
-        '3. 文件与代码片段：files',
-        '4. 错误与修复：fixes',
-        '5. 问题解决：resolution',
-        '6. 所有用户消息：messages',
-        '7. 待办任务：todos',
-        '8. 当前工作：current',
-        '9. 下一步（可选）：next',
+        '## 目标',
+        '- intent',
+        '## 需求',
+        '- requirements',
+        '## 决策',
+        '- decisions',
+        '## 工作状态',
+        '### 已完成',
+        '- done',
+        '## 下一步',
+        '1. next',
+        '## 相关文件',
+        '- `src/a.ts`: matters',
+        '## 重要上下文',
+        '- context',
       ].join('\n');
       mocks.runUpstreamStream
         .mockImplementationOnce(succeed(initialSummary, 10_000, 100))

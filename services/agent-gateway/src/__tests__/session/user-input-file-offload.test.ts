@@ -311,6 +311,42 @@ describe('maybeOffloadUserInputContent', () => {
     expect(result).toBe(content);
     expect(existsSync(join(workspaceRoot, '.openAwork', 'user-input'))).toBe(true);
   });
+
+  it('超过消息内联上限时强制落盘（即使阈值关闭）', () => {
+    const content = [textPart(LONG_TEXT)];
+    const result = maybeOffloadUserInputContent({
+      sessionId: BOUND_SESSION,
+      userId: USER_ID,
+      content,
+      thresholdChars: 0,
+      maxInlineChars: 100,
+    });
+    expect(result).not.toBe(content);
+    const part = result[0];
+    expect(part?.type).toBe('text');
+    if (part?.type !== 'text') return;
+    expect(part.text).toBe(LONG_TEXT);
+    const meta = readUserInputFileMeta(part.metadata);
+    expect(meta).not.toBeNull();
+    expect(meta?.chars).toBe(LONG_TEXT.length);
+  });
+
+  it('阈值高于内联上限时，超限正文仍按超限兜底落盘', () => {
+    const shortOverLimit = '超限正文'.repeat(50);
+    const content = [textPart(shortOverLimit)];
+    const result = maybeOffloadUserInputContent({
+      sessionId: BOUND_SESSION,
+      userId: USER_ID,
+      content,
+      thresholdChars: 8000,
+      maxInlineChars: 100,
+    });
+    expect(result).not.toBe(content);
+    const part = result[0];
+    expect(part?.type).toBe('text');
+    if (part?.type !== 'text') return;
+    expect(readUserInputFileMeta(part.metadata)?.chars).toBe(shortOverLimit.length);
+  });
 });
 
 describe('buildUserInputFileIndexText', () => {

@@ -92,7 +92,7 @@ describe('submit_review summary normalization', () => {
       items?: Array<{ status?: unknown }>;
       protocol?: unknown;
     };
-    expect(parsed['protocol']).toBe('submit_review_report');
+    expect(parsed['protocol']).toBe('submit_review');
     expect(parsed['verdict']).toBe('pass');
     expect(parsed.items?.[0]?.status).toBe('pass');
   });
@@ -120,8 +120,29 @@ describe('submit_review summary normalization', () => {
       items?: Array<{ status?: unknown }>;
       protocol?: unknown;
     };
-    expect(parsed['protocol']).toBe('submit_review_report');
+    expect(parsed['protocol']).toBe('submit_review');
     expect(parsed['verdict']).toBe('fail');
     expect(parsed.items?.[0]?.status).toBe('fail');
+  });
+
+  it('Given 含糊/占位总结且无明确结论 When submit_review Then fail-closed 不得默认 pass', async () => {
+    seedRunningReviewerHandoff('h-review-ambiguous-acks');
+    for (const [index, overallReason] of ['已查看。', '收到', '好的', '知悉'].entries()) {
+      const result = await builtin.invokeInstruction({
+        ctx: { callerLayer: 'reviewer', sessionId: REVIEWER_SESSION_ID, userId: USER_ID },
+        instructionName: 'submit_review',
+        rawArgs: { taskId: 'T-REVIEW-1', overallReason },
+      });
+      expect(result.ok).toBe(true);
+      const row = dbModule.sqliteGet<{ result_json: string }>(
+        `SELECT result_json FROM handoff_records WHERE id = 'h-review-ambiguous-acks' LIMIT 1`,
+      );
+      const parsed = JSON.parse(row?.result_json ?? '{}') as {
+        verdict?: unknown;
+        items?: Array<{ status?: unknown }>;
+      };
+      expect({ index, verdict: parsed['verdict'] }).toEqual({ index, verdict: 'fail' });
+      expect(parsed.items?.[0]?.status).toBe('fail');
+    }
   });
 });

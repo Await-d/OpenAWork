@@ -59,6 +59,18 @@ describe('buildAssignmentPrompt', () => {
     expect(prompt).toContain('JSON');
     expect(prompt).toContain('reason');
   });
+
+  it('includes channel (providerName) for pool entries so duplicate models across channels are distinguishable', () => {
+    const prompt = buildAssignmentPrompt({
+      ...REQUEST,
+      pool: [
+        { ...CHEAP, providerId: 'p-a', providerName: '渠道A' },
+        { ...CHEAP, providerId: 'p-b', providerName: '渠道B' },
+      ],
+    });
+    expect(prompt).toContain('渠道="渠道A"');
+    expect(prompt).toContain('渠道="渠道B"');
+  });
 });
 
 describe('parseAssignmentResponse', () => {

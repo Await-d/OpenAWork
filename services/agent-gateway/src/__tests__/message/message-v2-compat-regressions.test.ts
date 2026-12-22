@@ -741,9 +741,7 @@ describe('message-v2 compatibility regressions', () => {
   it('replays the full history when the legacy marker tail anchor is missing', () => {
     // 历史遗留数据：reactive 投影曾把只存在于内存、从未落库的合成 id
     // （`reactive-compact-marker-<ts>`）写进 tailStartMessageId，锚点永远匹配不到
-    // 任何消息。此时**不得**退回「只留 marker」：marker 是追加在历史末尾的，
-    // 其「之后」本来就是空的，结果模型只拿到一份摘要，误以为任务已收尾并开始总结，
-    // 而用户请求与进行中的工具链全部丢失（静默失败，比溢出更糟）。
+    // 任何消息。此时必须保留可能未纳入摘要的用户上下文和工具链，避免静默丢失。
     const result = filterCompacted([
       textMessage('old-1', 'user', '旧历史 1'),
       textMessage('old-2', 'assistant', '旧回复 2'),
@@ -751,8 +749,12 @@ describe('message-v2 compatibility regressions', () => {
       textMessage('new-1', 'user', '压缩后的新问题'),
     ]);
 
-    // marker 本身被丢弃（锚点无效时保留它只会在历史里凭空插入一段摘要问答）。
     expect(result.map((message) => message.info.id)).toEqual(['old-1', 'old-2', 'new-1']);
+    expect(toModelMessages(result)).toEqual([
+      { role: 'user', content: '旧历史 1' },
+      { role: 'assistant', content: '旧回复 2' },
+      { role: 'user', content: '压缩后的新问题' },
+    ]);
   });
 
   it('keeps a newer V2 compaction boundary ahead of an older legacy marker in the tail', () => {

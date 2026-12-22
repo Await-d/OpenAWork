@@ -397,11 +397,42 @@ describe('已绑定账号的登录', () => {
     return codes;
   }
 
-  it('本机登录同样要求动态码（规则 1 与来源无关）', async () => {
+  it('本机登录直接签发令牌（可信来源免动态码）', async () => {
     const app = await buildApp();
     try {
       await setupEnabledUser(app);
       const response = await loginAs(app, LOCAL_IP);
+      expect(response.statusCode).toBe(200);
+      const body = response.json() as LoginResponse;
+      expect(body.accessToken).toBeTruthy();
+      expect(body.twoFactorRequired).toBeUndefined();
+      expect(body.twoFactorSetupRequired).toBeUndefined();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('白名单来源登录同样免动态码（已启用账号也一样）', async () => {
+    trustedSourcesModule.replaceTrustedSources(['192.168.1.0/24']);
+    const app = await buildApp();
+    try {
+      await setupEnabledUser(app);
+      const response = await loginAs(app, '192.168.1.5');
+      expect(response.statusCode).toBe(200);
+      const body = response.json() as LoginResponse;
+      expect(body.accessToken).toBeTruthy();
+      expect(body.twoFactorRequired).toBeUndefined();
+      expect(body.twoFactorSetupRequired).toBeUndefined();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('非可信远程登录仍要求动态码', async () => {
+    const app = await buildApp();
+    try {
+      await setupEnabledUser(app);
+      const response = await loginAs(app, '203.0.113.19');
       expect(response.statusCode).toBe(200);
       const body = response.json() as LoginResponse;
       expect(body.twoFactorRequired).toBe(true);
@@ -416,13 +447,13 @@ describe('已绑定账号的登录', () => {
     const app = await buildApp();
     try {
       await setupEnabledUser(app);
-      const first = await loginAs(app, LOCAL_IP);
+      const first = await loginAs(app, '203.0.113.19');
       const challengeToken = (first.json() as LoginResponse).challengeToken ?? '';
       const verify = await app.inject({
         method: 'POST',
         url: '/auth/login/totp',
         payload: { challengeToken, code: currentCode() },
-        remoteAddress: LOCAL_IP,
+        remoteAddress: '203.0.113.19',
       });
       expect(verify.statusCode).toBe(200);
       expect((verify.json() as LoginResponse).accessToken).toBeTruthy();

@@ -265,10 +265,51 @@ describe('invokeInstruction 合法路径', () => {
     const payload = handoffRow
       ? (JSON.parse(handoffRow.payload_json) as {
           taskProfile?: { kind?: string; surface?: string };
+          dependencyHandoffIds?: unknown;
         })
       : null;
     expect(payload?.taskProfile?.kind).toBe('fix');
     expect(payload?.taskProfile?.surface).toBe('ui');
+    expect(payload?.dependencyHandoffIds).toBeUndefined();
+  });
+
+  it('pm2 调 dispatch_package 传 dependsOn → 落成 payload.dependencyHandoffIds（去重）', async () => {
+    seedSession('pm2');
+    const first = await builtin.invokeInstruction({
+      ctx: { callerLayer: 'pm2', sessionId: SESSION_ID, userId: USER_ID },
+      instructionName: 'dispatch_package',
+      rawArgs: {
+        goal: ' [src/a.ts] 实现入口 - 可启动',
+        context: '',
+        role: 'executor',
+        toolsets: ['read', 'write'],
+        taskId: 'T001',
+        parallel: false,
+      },
+    });
+    expect(first.ok).toBe(true);
+    const firstHandoffId = (first.data as { handoffId: string }).handoffId;
+    const dependent = await builtin.invokeInstruction({
+      ctx: { callerLayer: 'pm2', sessionId: SESSION_ID, userId: USER_ID },
+      instructionName: 'dispatch_package',
+      rawArgs: {
+        goal: '[src/b.ts] 依赖入口 - 可调用',
+        context: '',
+        role: 'executor',
+        toolsets: ['read', 'write'],
+        taskId: 'T002',
+        parallel: false,
+        dependsOn: [firstHandoffId, firstHandoffId],
+      },
+    });
+    expect(dependent.ok).toBe(true);
+    const dependentHandoffId = (dependent.data as { handoffId: string }).handoffId;
+    const row = dbModule.sqliteGet<{ payload_json: string }>(
+      `SELECT payload_json FROM handoff_records WHERE id = ?`,
+      [dependentHandoffId],
+    );
+    const payload = JSON.parse(row?.payload_json ?? '{}') as { dependencyHandoffIds?: unknown };
+    expect(payload.dependencyHandoffIds).toEqual([firstHandoffId]);
   });
 
   it('reception 调 cancel_downstream → 取消下游 handoff + 写审计日志', async () => {

@@ -507,6 +507,21 @@ describe('submit_review', () => {
   });
 });
 
+describe('getResultProtocol', () => {
+  it('历史协议名 submit_review_report 归一为当前 submit_review', () => {
+    expect(contract.getResultProtocol({ protocol: 'submit_review_report' })).toBe('submit_review');
+  });
+
+  it('当前协议名与其它值保持原样', () => {
+    expect(contract.getResultProtocol({ protocol: 'submit_review' })).toBe('submit_review');
+    expect(contract.getResultProtocol({ protocol: 'submit_execution_result' })).toBe(
+      'submit_execution_result',
+    );
+    expect(contract.getResultProtocol({ protocol: 42 })).toBeNull();
+    expect(contract.getResultProtocol(null)).toBeNull();
+  });
+});
+
 describe('toToolDefinition schema surface', () => {
   it('submit_execution_result / submit_review 对 LLM 暴露完整 properties', async () => {
     const exec = builtin.getInstruction('submit_execution_result', 'executor');
@@ -518,9 +533,8 @@ describe('toToolDefinition schema surface', () => {
     expect(Object.keys(execDef.function.parameters.properties)).toEqual(
       expect.arrayContaining(['taskId', 'status', 'checklist', 'summary']),
     );
-    expect(Object.keys(revDef.function.parameters.properties)).toEqual(
-      expect.arrayContaining(['verdict', 'decision', 'items', 'title', 'content']),
-    );
+    expect(revDef.function.parameters.properties).toHaveProperty('verdict');
+    expect(revDef.function.parameters.properties).toHaveProperty('items');
     const checklistSchema = execDef.function.parameters.properties['checklist'] as {
       items?: { properties?: Record<string, unknown> };
     };

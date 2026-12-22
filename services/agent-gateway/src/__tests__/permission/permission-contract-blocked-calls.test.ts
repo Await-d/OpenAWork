@@ -9,6 +9,7 @@
  */
 
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import type * as BlockedResumeModule from '../../routes/blocked-tool-call-resume.js';
 import type * as DbModule from '../../infra/db.js';
 import type * as MessageV2Module from '../../message/message-v2-adapter.js';
 import type * as PermissionContractModule from '../../permission/permission-contract.js';
@@ -18,6 +19,7 @@ import type * as ToolSandboxModule from '../../tools/tool-sandbox.js';
 process.env['DATABASE_URL'] = ':memory:';
 process.env['OPENAWORK_APP_VERSION'] = '0.0.0-test';
 
+let blockedResume: typeof BlockedResumeModule;
 let dbModule: typeof DbModule;
 let contract: typeof PermissionContractModule;
 let sandbox: typeof ToolSandboxModule;
@@ -31,6 +33,7 @@ beforeAll(async () => {
   dbModule = await import('../../infra/db.js');
   await dbModule.connectDb();
   await dbModule.migrate();
+  blockedResume = await import('../../routes/blocked-tool-call-resume.js');
   contract = await import('../../permission/permission-contract.js');
   sandbox = await import('../../tools/tool-sandbox.js');
   streamRuntime = await import('../../routes/stream-runtime.js');
@@ -222,6 +225,136 @@ describe('deriveResumeRound', () => {
         userId: USER_ID,
       }),
     ).toBe(2);
+  });
+});
+
+describe('deferBlockedToolCalls', () => {
+  it('drops nested child entries when the parent call is in the deferred batch', () => {
+    insertPendingRequest({
+      ...BASE_PAYLOAD,
+      toolCallId: 'call-batch-defer',
+      toolName: 'batch',
+      rawInput: { tool_calls: [] },
+    });
+
+    blockedResume.deferBlockedToolCalls({
+      calls: [
+        { toolCallId: 'call-batch-defer:1', toolName: 'bash', rawInput: { command: 'ls' } },
+        { toolCallId: 'call-batch-defer', toolName: 'batch', rawInput: { tool_calls: [] } },
+      ],
+      sessionId: SESSION_ID,
+    });
+
+    const payload = readPayload();
+    expect(payload['blockedToolCalls']).toEqual([
+      { toolCallId: 'call-batch-defer', toolName: 'batch', rawInput: { tool_calls: [] } },
+    ]);
+    expect(payload['toolCallId']).toBe('call-batch-defer');
+  });
+
+  it('collapses a child-only pending payload onto its parent when the parent is deferred', () => {
+    insertPendingRequest({
+      ...BASE_PAYLOAD,
+      toolCallId: 'call-batch-child-only:1',
+      toolName: 'bash',
+      rawInput: { command: 'ls' },
+    });
+
+    blockedResume.deferBlockedToolCalls({
+      calls: [
+        {
+          toolCallId: 'call-batch-child-only',
+          toolName: 'batch',
+          rawInput: { tool_calls: [] },
+        },
+      ],
+      sessionId: SESSION_ID,
+    });
+
+    const payload = readPayload();
+    expect(payload['blockedToolCalls']).toEqual([
+      { toolCallId: 'call-batch-child-only', toolName: 'batch', rawInput: { tool_calls: [] } },
+    ]);
+    expect(payload['toolCallId']).toBe('call-batch-child-only');
+    expect(payload['toolName']).toBe('batch');
+  });
+});
+
+describe('resolveBlockedCallsToTopLevel', () => {
+  it('resolves a nested child id to its top-level tool_call definition and dedupes', () => {
+    messageV2.appendSessionMessageV2({
+      sessionId: SESSION_ID,
+      userId: USER_ID,
+      role: 'assistant',
+      clientRequestId: 'turn-resolve:assistant:1',
+      content: [
+        {
+          type: 'tool_call',
+          toolCallId: 'call-batch-resolve',
+          toolName: 'batch',
+          input: { tool_calls: [{ tool: 'bash' }] },
+        },
+      ],
+    });
+
+    const resolved = blockedResume.resolveBlockedCallsToTopLevel({
+      calls: [
+        { toolCallId: 'call-batch-resolve:1', toolName: 'bash', rawInput: { command: 'ls' } },
+        { toolCallId: 'call-batch-resolve', toolName: 'batch', rawInput: { tool_calls: [] } },
+      ],
+      sessionId: SESSION_ID,
+      userId: USER_ID,
+    });
+
+    expect(resolved).toEqual([
+      {
+        toolCallId: 'call-batch-resolve',
+        toolName: 'batch',
+        rawInput: { tool_calls: [{ tool: 'bash' }] },
+      },
+    ]);
+  });
+
+  it('skips child calls whose top-level parent already settled', () => {
+    messageV2.appendSessionMessageV2({
+      sessionId: SESSION_ID,
+      userId: USER_ID,
+      role: 'assistant',
+      clientRequestId: 'turn-resolve-settled:assistant:1',
+      content: [
+        {
+          type: 'tool_call',
+          toolCallId: 'call-batch-settled',
+          toolName: 'batch',
+          input: { tool_calls: [] },
+        },
+      ],
+    });
+    messageV2.appendSessionMessageV2({
+      sessionId: SESSION_ID,
+      userId: USER_ID,
+      role: 'tool',
+      clientRequestId: 'tool-result-settled',
+      content: [
+        {
+          type: 'tool_result',
+          toolCallId: 'call-batch-settled',
+          toolName: 'batch',
+          output: 'done',
+          isError: false,
+        },
+      ],
+    });
+
+    const resolved = blockedResume.resolveBlockedCallsToTopLevel({
+      calls: [
+        { toolCallId: 'call-batch-settled:0', toolName: 'bash', rawInput: { command: 'ls' } },
+      ],
+      sessionId: SESSION_ID,
+      userId: USER_ID,
+    });
+
+    expect(resolved).toEqual([]);
   });
 });
 

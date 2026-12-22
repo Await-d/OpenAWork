@@ -188,8 +188,9 @@ describe('findOrCreateTeamRoleSession', () => {
     });
 
     expect(second.sessionId).not.toBe(first.sessionId);
-    expect(
-      dbModule.sqliteGet<{ session_id: string }>(
+    // 并发实例不再互相覆盖：同一 personaKey 下保留两个 session 绑定。
+    const boundSessionIds = dbModule
+      .sqliteAll<{ session_id: string }>(
         `SELECT session_id
            FROM team_role_session_instances
           WHERE user_id = ?
@@ -198,8 +199,10 @@ describe('findOrCreateTeamRoleSession', () => {
             AND role_layer = 'executor'
             AND persona_key = 'executor:frontend'`,
         [USER_ID, root.sessionId, root.sessionId],
-      ),
-    ).toMatchObject({ session_id: second.sessionId });
+      )
+      .map((row) => row.session_id)
+      .sort();
+    expect(boundSessionIds).toEqual([first.sessionId, second.sessionId].sort());
   });
 
   it('旧 metadata 中已重复存在的角色 session 会收敛到单个数据库绑定', () => {
@@ -257,14 +260,55 @@ describe('findOrCreateTeamRoleSession', () => {
         [USER_ID, root.sessionId, root.sessionId],
       ),
     ).toMatchObject({ count: 1 });
+    // 同一 personaKey 允许多个并发实例：重复绑定不再被 persona 唯一键拦截，
+    // 但同一 session_id 仍然唯一。
     expect(() => {
       dbModule.sqliteRun(
         `INSERT INTO team_role_session_instances (
            id, user_id, root_session_id, parent_session_id, role_layer, persona_key, session_id
-         ) VALUES ('duplicate-binding', ?, ?, ?, 'executor', 'executor:frontend', ?)`,
-        [USER_ID, root.sessionId, root.sessionId, secondLegacy.sessionId],
+         ) VALUES ('duplicate-session-binding', ?, ?, ?, 'executor', 'executor:frontend', ?)`,
+        [USER_ID, root.sessionId, root.sessionId, resolved.sessionId],
       );
     }).toThrow();
+  });
+
+  it('同一 personaKey 的多个并发实例各自保留绑定，不互相覆盖', () => {
+    const root = teamSessionCreate.createTeamSession({
+      userId: USER_ID,
+      roleLayer: 'reception',
+    });
+
+    const first = teamSessionCreate.findOrCreateTeamRoleSession({
+      userId: USER_ID,
+      roleLayer: 'executor',
+      teamParentSessionId: root.sessionId,
+      personaKey: 'executor:frontend',
+      displayName: '前端开发者',
+    });
+    dbModule.sqliteRun(
+      `INSERT INTO handoff_records (
+         id, user_id, from_session_id, from_role_layer, to_role_layer, to_session_id, payload_json, state
+       ) VALUES ('active-first', ?, ?, 'pm2', 'executor', ?, '{}', 'running')`,
+      [USER_ID, root.sessionId, first.sessionId],
+    );
+    const second = teamSessionCreate.findOrCreateTeamRoleSession({
+      userId: USER_ID,
+      roleLayer: 'executor',
+      teamParentSessionId: root.sessionId,
+      personaKey: 'executor:frontend',
+      displayName: '前端开发者',
+    });
+    expect(second.sessionId).not.toBe(first.sessionId);
+
+    const rows = dbModule.sqliteAll<{ session_id: string }>(
+      `SELECT session_id FROM team_role_session_instances
+        WHERE user_id = ? AND root_session_id = ? AND role_layer = 'executor'
+          AND persona_key = 'executor:frontend'`,
+      [USER_ID, root.sessionId],
+    );
+    expect(rows.map((row) => row.session_id).sort()).toEqual(
+      [first.sessionId, second.sessionId].sort(),
+    );
   });
 
   it('同根会话但不同父节点时不会复用同一个角色 session', () => {

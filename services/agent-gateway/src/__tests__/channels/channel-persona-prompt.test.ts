@@ -121,4 +121,66 @@ describe('channel persona prompt', () => {
     expect(buildChannelRuntimePromptFromMetadata(metadataJson)).toBeNull();
     expect(resolveChannelPersonaSystemPrompt(metadataJson)).toBeNull();
   });
+
+  it('Given bot session metadata When building prompts Then it injects <bot-persona> only', () => {
+    const metadataJson = JSON.stringify({
+      source: 'chat',
+      botId: 'bot-1',
+      botName: '值班助手',
+      botPersona: {
+        resourceId: 'bot:bot-1',
+        title: '值班助手',
+        content: '你是数字同事「值班助手」。\n职责：巡检构建',
+      },
+    });
+
+    const routePrompt = resolveChannelPersonaSystemPrompt(metadataJson);
+
+    expect(routePrompt).toBe(
+      [
+        '<bot-persona>',
+        '当前数字同事：值班助手',
+        '',
+        '你是数字同事「值班助手」。\n职责：巡检构建',
+        '</bot-persona>',
+      ].join('\n'),
+    );
+    expect(routePrompt).not.toContain('<channel-persona>');
+    expect(buildChannelRuntimePromptFromMetadata(metadataJson)).toBeNull();
+  });
+
+  it('Given bot session without botPersona When channelPersona exists Then it falls back and uses botName', () => {
+    const metadataJson = JSON.stringify({
+      botId: 'bot-2',
+      botName: '巡检助手',
+      channelPersona: {
+        content: '旧字段人设正文',
+      },
+    });
+
+    const routePrompt = resolveChannelPersonaSystemPrompt(metadataJson);
+
+    expect(routePrompt).toContain('<bot-persona>');
+    expect(routePrompt).toContain('当前数字同事：巡检助手');
+    expect(routePrompt).toContain('旧字段人设正文');
+  });
+
+  it('Given bot session without persona content When building prompt Then it returns null', () => {
+    const metadataJson = JSON.stringify({
+      botId: 'bot-3',
+      botName: '无正文',
+      botPersona: { title: '无正文', content: '   ' },
+    });
+
+    expect(resolveChannelPersonaSystemPrompt(metadataJson)).toBeNull();
+  });
+
+  it('Given empty botId When channelPersona exists Then it stays null', () => {
+    const metadataJson = JSON.stringify({
+      botId: '  ',
+      channelPersona: { content: '不应注入' },
+    });
+
+    expect(resolveChannelPersonaSystemPrompt(metadataJson)).toBeNull();
+  });
 });

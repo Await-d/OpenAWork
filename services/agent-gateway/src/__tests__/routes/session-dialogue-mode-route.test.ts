@@ -1,4 +1,5 @@
 import Fastify from 'fastify';
+import { Readable } from 'node:stream';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   applyAnswer,
@@ -30,6 +31,7 @@ vi.mock('../../infra/auth.js', () => ({
   requireAuth: async (request: { user?: unknown }) => {
     request.user = { sub: 'test-user', email: 'test@openAwork.local' };
   },
+  acceptEmptyJsonBody: async () => Readable.from(['null']),
 }));
 
 vi.mock('../../runtime/request-workflow.js', () => ({
@@ -109,6 +111,23 @@ describe('POST /sessions/:sessionId/clarify/confirm', () => {
 
     const settled = parseGrillState(metadata.clarificationState as string);
     expect(settled?.confirmedAt).toBeTypeOf('number');
+
+    await app.close();
+  });
+
+  it('带 application/json 头但无请求体时仍能确认（浏览器请求形态）', async () => {
+    mocks.parseSessionMetadataJson.mockReturnValue({ dialogueMode: 'coding' });
+    mocks.sqliteGet.mockReturnValue(buildSessionRow('{}'));
+
+    const app = await createApp();
+    const response = await app.inject({
+      method: 'POST',
+      url: `/sessions/${SESSION_ID}/clarify/confirm`,
+      headers: { 'content-type': 'application/json' },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({ ok: true, switched: false, dialogueMode: 'coding' });
 
     await app.close();
   });

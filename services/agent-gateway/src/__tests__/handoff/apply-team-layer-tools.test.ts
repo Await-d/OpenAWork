@@ -101,6 +101,20 @@ describe('applyTeamLayerToolGate', () => {
     expect(out.map((t) => t.function.name)).toContain('mcp__github__create_issue');
   });
 
+  it('session_checkpoint（CHK）在 pm1/pm2/executor/reviewer 四层放行', async () => {
+    // CHK 只写当前会话 metadata、低风险，登记在 ALWAYS_ALLOWED_INTERNAL_TOOLS。
+    // 团队层四层（非 clarify）都应能看到它，否则团队会话里模型调不到 `session_checkpoint`。
+    for (const roleLayer of ['pm1', 'pm2', 'executor', 'reviewer'] as const) {
+      const out = await applyTeamLayerToolGate({
+        roleLayer,
+        metadataJson: META,
+        filteredTools: [tool('read'), tool('session_checkpoint')],
+      });
+      const names = out.map((t) => t.function.name);
+      expect(names, `${roleLayer} 层应放行 session_checkpoint`).toContain('session_checkpoint');
+    }
+  });
+
   it('reception 注入 reply_direct / route_to_orchestrate', async () => {
     const out = await applyTeamLayerToolGate({
       roleLayer: 'reception',

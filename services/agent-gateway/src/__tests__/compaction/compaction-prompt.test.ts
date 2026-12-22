@@ -22,17 +22,7 @@ import {
   buildCompactionUserPrompt,
 } from '../../compaction/compaction-prompt.js';
 
-const REQUIRED_SECTIONS = [
-  '主要请求与意图',
-  '关键技术概念',
-  '文件与代码片段',
-  '错误与修复',
-  '问题解决',
-  '所有用户消息',
-  '待办任务',
-  '当前工作',
-  '下一步',
-];
+const REQUIRED_SECTIONS = ['目标', '需求', '决策', '工作状态', '下一步', '相关文件', '重要上下文'];
 
 describe('COMPACTION_SYSTEM_PROMPT', () => {
   it('frames the task as anchor-based summary maintenance, not generic chat', () => {
@@ -51,22 +41,22 @@ describe('COMPACTION_SYSTEM_PROMPT', () => {
 describe('buildCompactionUserPrompt', () => {
   it('emits a create-new instruction when no previousSummary is supplied', () => {
     const prompt = buildCompactionUserPrompt();
-    expect(prompt).toContain('基于以上对话历史创建一份详细的摘要');
+    expect(prompt).toContain('请把以上对话总结成一份结构化摘要');
     expect(prompt).not.toContain('<previous-summary>');
   });
 
   it('emits a create-new instruction for explicit undefined', () => {
     const prompt = buildCompactionUserPrompt({ previousSummary: undefined });
-    expect(prompt).toContain('基于以上对话历史创建一份详细的摘要');
+    expect(prompt).toContain('请把以上对话总结成一份结构化摘要');
     expect(prompt).not.toContain('<previous-summary>');
   });
 
   it('treats empty / whitespace-only previousSummary as absent', () => {
     expect(buildCompactionUserPrompt({ previousSummary: '' })).toContain(
-      '基于以上对话历史创建一份详细的摘要',
+      '请把以上对话总结成一份结构化摘要',
     );
     expect(buildCompactionUserPrompt({ previousSummary: '   \n\t' })).toContain(
-      '基于以上对话历史创建一份详细的摘要',
+      '请把以上对话总结成一份结构化摘要',
     );
   });
 
@@ -77,10 +67,11 @@ describe('buildCompactionUserPrompt', () => {
     expect(prompt).toContain('</previous-summary>');
     expect(prompt).toContain(prev);
     expect(prompt).toContain('更新下面的锚点摘要');
-    expect(prompt).toContain('保留仍然成立的细节');
+    expect(prompt).toContain('保留之前的信息');
     // Update instruction must NOT appear together with the new-summary
     // instruction — they are mutually exclusive framings.
     expect(prompt).not.toContain('创建一份新的锚点摘要');
+    expect(prompt).not.toContain('请把以上对话总结成一份结构化摘要');
   });
 
   it('always appends the structured output template with every section', () => {
@@ -92,9 +83,18 @@ describe('buildCompactionUserPrompt', () => {
         expect(variant).toContain(section);
       }
       // Sanity check on the output rules block.
-      expect(variant).toContain('请根据到目前为止的对话提供你的摘要');
-      expect(variant).toContain('确保回答的精确性和全面性');
+      expect(variant).toContain('每个章节保持简洁');
+      expect(variant).toContain('不要提及摘要过程或上下文被压缩');
+      expect(variant).toContain('不要继续执行任务或调用工具');
     }
+  });
+
+  it('asks legacy nine-section summaries to rewrite with the new template', () => {
+    const prompt = buildCompactionUserPrompt({
+      previousSummary: '## 主要请求与意图\n- old detail',
+    });
+    expect(prompt).toContain('较早的详细格式');
+    expect(prompt).toContain('按下面的新模板重新整理');
   });
 
   it('trims surrounding whitespace from the embedded anchor body', () => {

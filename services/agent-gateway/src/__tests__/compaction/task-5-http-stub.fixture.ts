@@ -53,7 +53,7 @@ export function createSseBody(text: string, usage?: UsageFixture): string {
 }
 
 export function createCompactionSummary(text: string): string {
-  return `## 主要请求与意图\n${text}`;
+  return `## 目标\n${text}`;
 }
 
 export function createAnthropicSseBody(id: string, text: string, usage: UsageFixture): string {

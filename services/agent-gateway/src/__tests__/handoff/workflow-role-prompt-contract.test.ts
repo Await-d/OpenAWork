@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest';
 import { listAdapters } from '../../handoff/workflow/role-adapter.js';
-import { BUILTIN_ADAPTERS, resolveRoleAdapter } from '../../handoff/workflow/workflow-resolver.js';
 import {
   WORKFLOW_ROLE_LAYERS,
   WORKFLOW_ROLE_PROMPTS,
@@ -19,19 +18,12 @@ describe('five-layer workflow role prompt contract', () => {
     }
   });
 
-  it('both role adapter registries consume the same shared prompt for each layer', () => {
-    expect(BUILTIN_ADAPTERS.map((adapter) => adapter.roleLayer)).toEqual(WORKFLOW_ROLE_LAYERS);
-
+  it('the role adapter registry consumes the shared prompt for each layer', () => {
     const displayAdapters = listAdapters();
     for (const role of WORKFLOW_ROLE_LAYERS) {
-      const workflowAdapter = resolveRoleAdapter(role);
       const displayAdapter = displayAdapters.find((adapter) => adapter.key === `${role}-default`);
 
-      expect(workflowAdapter, role).toBeDefined();
       expect(displayAdapter, role).toBeDefined();
-      expect(
-        workflowAdapter?.resolve({ userId: 'u', workflowId: 'w', stepId: 's' }).promptSuffix,
-      ).toBe(WORKFLOW_ROLE_PROMPTS[role]);
       expect(
         displayAdapter?.resolve({
           userId: 'u',

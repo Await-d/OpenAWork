@@ -46,12 +46,12 @@ describe('runUpstreamStream retry policy', () => {
 
     await vi.advanceTimersByTimeAsync(0);
     expect(streamSpy).toHaveBeenCalledTimes(1);
-    await vi.advanceTimersByTimeAsync(1_999);
+    await vi.advanceTimersByTimeAsync(4_999);
     expect(streamSpy).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(1);
     expect(streamSpy).toHaveBeenCalledTimes(2);
-    // 固定间隔：第二次重试同样只等 2s，而不是指数退避的 4s。
-    await vi.advanceTimersByTimeAsync(1_999);
+    // 固定间隔：第二次重试同样只等 5s，而不是指数退避的 10s。
+    await vi.advanceTimersByTimeAsync(4_999);
     expect(streamSpy).toHaveBeenCalledTimes(2);
     await vi.advanceTimersByTimeAsync(1);
     expect(streamSpy).toHaveBeenCalledTimes(3);
@@ -113,7 +113,7 @@ describe('runUpstreamStream retry policy', () => {
 
     await vi.advanceTimersByTimeAsync(0);
     expect(streamSpy).toHaveBeenCalledTimes(1);
-    await vi.advanceTimersByTimeAsync(1_999);
+    await vi.advanceTimersByTimeAsync(4_999);
     expect(streamSpy).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(1);
     expect(streamSpy).toHaveBeenCalledTimes(2);
@@ -194,7 +194,7 @@ describe('runUpstreamStream retry policy', () => {
 
     await vi.advanceTimersByTimeAsync(0);
     expect(streamSpy).toHaveBeenCalledTimes(1);
-    await vi.advanceTimersByTimeAsync(2_000);
+    await vi.advanceTimersByTimeAsync(5_000);
     expect(streamSpy).toHaveBeenCalledTimes(2);
 
     const chunks = await pending;
@@ -232,7 +232,7 @@ describe('runUpstreamStream retry policy', () => {
       }),
     );
 
-    await vi.advanceTimersByTimeAsync(2_000);
+    await vi.advanceTimersByTimeAsync(5_000);
     const chunks = await pending;
 
     expect(streamSpy).toHaveBeenCalledTimes(2);
@@ -294,10 +294,10 @@ describe('runUpstreamStream retry policy', () => {
 
     await vi.advanceTimersByTimeAsync(0);
     expect(streamSpy).toHaveBeenCalledTimes(1);
-    await vi.advanceTimersByTimeAsync(2_000);
+    await vi.advanceTimersByTimeAsync(5_000);
     expect(streamSpy).toHaveBeenCalledTimes(2);
-    // 固定间隔：额外补的那一次也等 2s，而不是指数退避的 4s。
-    await vi.advanceTimersByTimeAsync(2_000);
+    // 固定间隔：额外补的那一次也等 5s，而不是指数退避的 10s。
+    await vi.advanceTimersByTimeAsync(5_000);
     expect(streamSpy).toHaveBeenCalledTimes(3);
     await pending;
   });
@@ -330,7 +330,7 @@ describe('runUpstreamStream retry policy', () => {
       }),
     );
 
-    await vi.advanceTimersByTimeAsync(2_000);
+    await vi.advanceTimersByTimeAsync(5_000);
     const chunks = await pending;
 
     expect(streamSpy).toHaveBeenCalledTimes(2);

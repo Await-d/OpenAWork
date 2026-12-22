@@ -276,3 +276,34 @@ describe('task tool — 子代理选型指引', () => {
     expect(description).not.toMatch(/general=/);
   });
 });
+
+describe('task tool — 续跑 / 注入输入形状', () => {
+  it('仅传 session_id + prompt 时可省略 category / subagent_type（复活既有子代理）', () => {
+    const parsed = taskToolDefinition.inputSchema.safeParse({
+      prompt: '继续上次的工作',
+      session_id: 'ses_child',
+    });
+    expect(parsed.success).toBe(true);
+    if (parsed.success) {
+      expect(parsed.data.session_id).toBe('ses_child');
+      expect(parsed.data.subagent_type).toBeUndefined();
+      expect(parsed.data.category).toBeUndefined();
+    }
+  });
+
+  it('仅传 task_id + prompt 时同样通过校验', () => {
+    const parsed = taskToolDefinition.inputSchema.safeParse({
+      prompt: '继续',
+      task_id: 'task_123',
+    });
+    expect(parsed.success).toBe(true);
+    if (parsed.success) {
+      expect(parsed.data.task_id).toBe('task_123');
+    }
+  });
+
+  it('不带 session_id / task_id 时仍然拒绝缺失类型', () => {
+    const parsed = taskToolDefinition.inputSchema.safeParse({ prompt: '任务' });
+    expect(parsed.success).toBe(false);
+  });
+});

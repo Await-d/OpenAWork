@@ -173,19 +173,19 @@ describe('全局消息字符上限', () => {
     }
   });
 
-  it('动态校验两个文本字段、立即读新值；内部续跑仅受硬上限约束', () => {
+  it('外部入口只受硬上限约束，maxChars 不再拒绝超限输入（落库时转文件索引）', () => {
     const input = { clientRequestId: 'request', message: '文'.repeat(32769) };
-    expect(stream.createExternalStreamRequestSchema().safeParse(input).success).toBe(false);
-    store.writeMessageMaxChars(65536);
+    // 超过 maxChars（默认 32768）仍被接受：超限输入由 user-input-file-offload 转索引。
     expect(stream.createExternalStreamRequestSchema().safeParse(input).success).toBe(true);
     store.writeMessageMaxChars(1024);
     for (const field of ['message', 'displayMessage']) {
-      const valid = { ...input, message: '', [field]: '文'.repeat(1024) };
+      const valid = { ...input, message: '', [field]: '文'.repeat(1025) };
       expect(stream.createExternalStreamRequestSchema().safeParse(valid).success).toBe(true);
+      // 硬上限（200000）仍拦截，且不受 maxChars 影响。
       expect(
         stream
           .createExternalStreamRequestSchema()
-          .safeParse({ ...valid, [field]: '文'.repeat(1025) }).success,
+          .safeParse({ ...valid, [field]: 'x'.repeat(200001) }).success,
       ).toBe(false);
     }
     expect(stream.streamRequestSchema.safeParse(input).success).toBe(true);

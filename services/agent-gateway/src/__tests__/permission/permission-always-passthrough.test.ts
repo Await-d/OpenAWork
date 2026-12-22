@@ -120,4 +120,18 @@ describe('createPermissionAskedEvent always passthrough', () => {
     });
     expect(event.always).toBeUndefined();
   });
+
+  it('includes codePreview so live PTC prompts can show the pending script', () => {
+    const event = createPermissionAskedEvent({
+      requestId: 'req-ptc',
+      toolName: 'code_exec',
+      scope: 'run_code:abc123',
+      reason: '需要执行代码编排（run_code）',
+      riskLevel: 'high',
+      codePreview: 'await tools.bash({ command: "ls" });',
+      always: ['run_code:*'],
+    });
+    expect(event.codePreview).toBe('await tools.bash({ command: "ls" });');
+    expect(event.always).toEqual(['run_code:*']);
+  });
 });

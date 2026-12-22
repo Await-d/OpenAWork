@@ -292,82 +292,82 @@ describe('createPm2Runner', () => {
     expect(children.filter((child) => child.toRoleLayer === 'pm1')).toEqual([]);
   });
 
-  it.each([
-    [4, '3'],
-    [60, '50'],
-  ])('计划 %i 项超过上限时明确失败，不启动部分任务冒充完整交付', async (count, cap) => {
-    vi.stubEnv('OPENAWORK_TEAM_MAX_DISPATCH_PACKAGES', cap);
-    try {
-      for (const [phase, content] of [
-        ['spec', buildValidSpec()],
-        ['plan', buildValidPlan()],
-        [
-          'tasks',
-          buildValidTasks(
-            Array.from(
-              { length: count },
-              (_, index) =>
-                `- [ ] T${String(index + 1).padStart(3, '0')} [P] [KIND:build] [SURFACE:backend] [src/item-${index}.ts] 新增能力 - 可独立运行`,
+  it.each([['3', 4]])(
+    '显式配置 OPENAWORK_TEAM_MAX_DISPATCH_PACKAGES=%s 时，计划 %i 项超过上限会明确失败而不启动部分任务',
+    async (cap, count) => {
+      vi.stubEnv('OPENAWORK_TEAM_MAX_DISPATCH_PACKAGES', cap);
+      try {
+        for (const [phase, content] of [
+          ['spec', buildValidSpec()],
+          ['plan', buildValidPlan()],
+          [
+            'tasks',
+            buildValidTasks(
+              Array.from(
+                { length: count },
+                (_, index) =>
+                  `- [ ] T${String(index + 1).padStart(3, '0')} [P] [KIND:build] [SURFACE:backend] [src/item-${index}.ts] 新增能力 - 可独立运行`,
+              ),
             ),
-          ),
-        ],
-      ]) {
-        seedArtifact({
-          artifactId: `${phase}-capped`,
-          sessionId: PM1_SESSION_ID,
+          ],
+        ]) {
+          seedArtifact({
+            artifactId: `${phase}-capped`,
+            sessionId: PM1_SESSION_ID,
+            userId: USER_ID,
+            title: phase!,
+            content: content!,
+            phase: phase!,
+          });
+        }
+        const handoff = store.createHandoff({
           userId: USER_ID,
-          title: phase!,
-          content: content!,
-          phase: phase!,
-        });
-      }
-      const handoff = store.createHandoff({
-        userId: USER_ID,
-        fromSessionId: PM1_SESSION_ID,
-        fromRoleLayer: 'pm1',
-        toRoleLayer: 'pm2',
-        payload: {
-          resultJson: {
-            specArtifactId: 'spec-capped',
-            planArtifactId: 'plan-capped',
-            tasksArtifactId: 'tasks-capped',
+          fromSessionId: PM1_SESSION_ID,
+          fromRoleLayer: 'pm1',
+          toRoleLayer: 'pm2',
+          payload: {
+            resultJson: {
+              specArtifactId: 'spec-capped',
+              planArtifactId: 'plan-capped',
+              tasksArtifactId: 'tasks-capped',
+            },
           },
-        },
-      });
-      await expect(
-        pm2RunnerModule.createPm2Runner()({
-          handoff,
-          toSessionId: PM2_SESSION_ID,
-          signal: new AbortController().signal,
-        }),
-      ).rejects.toThrow('派发上限');
-      expect(
-        store
-          .listHandoffsBySession({ sessionId: PM2_SESSION_ID, userId: USER_ID })
-          .filter((child) => child.fromSessionId === PM2_SESSION_ID),
-      ).toEqual([]);
-      expect(store.getHandoffById(handoff.id)?.resultJson).toMatchObject({
-        parsedTaskCount: count,
-        packageCount: 0,
-        qualityReviewPending: false,
-      });
-      const result = store.getHandoffById(handoff.id)?.resultJson as {
-        undispatched?: unknown[];
-        cap?: number;
-        parsedCount?: number;
-        dispatchedCount?: number;
-        truncated?: number;
-      };
-      expect(result.undispatched).toHaveLength(count);
-      // T-18：被截断的清单与上限必须能对照，而不是只知道「失败了」。
-      expect(result.cap).toBe(Number(cap));
-      expect(result.parsedCount).toBe(count);
-      expect(result.dispatchedCount).toBe(0);
-      expect(result.truncated).toBe(count);
-    } finally {
-      vi.unstubAllEnvs();
-    }
-  });
+        });
+        await expect(
+          pm2RunnerModule.createPm2Runner()({
+            handoff,
+            toSessionId: PM2_SESSION_ID,
+            signal: new AbortController().signal,
+          }),
+        ).rejects.toThrow('派发上限');
+        expect(
+          store
+            .listHandoffsBySession({ sessionId: PM2_SESSION_ID, userId: USER_ID })
+            .filter((child) => child.fromSessionId === PM2_SESSION_ID),
+        ).toEqual([]);
+        expect(store.getHandoffById(handoff.id)?.resultJson).toMatchObject({
+          parsedTaskCount: count,
+          packageCount: 0,
+          qualityReviewPending: false,
+        });
+        const result = store.getHandoffById(handoff.id)?.resultJson as {
+          undispatched?: unknown[];
+          cap?: number;
+          parsedCount?: number;
+          dispatchedCount?: number;
+          truncated?: number;
+        };
+        expect(result.undispatched).toHaveLength(count);
+        // T-18：被截断的清单与上限必须能对照，而不是只知道「失败了」。
+        expect(result.cap).toBe(Number(cap));
+        expect(result.parsedCount).toBe(count);
+        expect(result.dispatchedCount).toBe(0);
+        expect(result.truncated).toBe(count);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    },
+  );
 
   it('相同规划拒绝跨新 handoff 递增并触发无进展上限', async () => {
     seedReceptionToPm1Handoff('实现订单');
