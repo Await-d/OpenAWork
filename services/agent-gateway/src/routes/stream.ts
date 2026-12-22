@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { MESSAGE_HARD_MAX_CHARS, readMessageMaxChars } from '../infra/message-limits-store.js';
+import { MESSAGE_HARD_MAX_CHARS } from '../infra/message-limits-store.js';
 import { promises as fsp } from 'node:fs';
 import { join, relative } from 'node:path';
 import type {
@@ -80,6 +80,7 @@ import {
 import type { SandboxExecutionContext } from '../tools/tool-sandbox.js';
 import { cancelDescendantSessionStreams } from '../session/cancel-descendant-streams.js';
 import { buildGatewayToolDefinitions } from '../tools/tool-definitions.js';
+import { isBotSessionMetadata } from '../tools/bot-tools.js';
 import { filterPluginControlledToolsForUser } from '../plugin/builtin-groups.js';
 import type { EffectiveSkill } from '../skill/skill-selection.js';
 import { loadDynamicToolsForWorkspace } from '../tools/dynamic-tool-loader.js';
@@ -102,7 +103,11 @@ import {
   type AssembledStreamPromptContext,
 } from './stream-prompt-assembly.js';
 import { assembleStreamToolSurface, resolveRoundSkillContext } from './stream-round-context.js';
-import { parseSessionProviderSelection, parseStoredJson } from './stream-auth.js';
+import {
+  parseSessionProviderSelection,
+  parseStoredJson,
+  loadSessionContext,
+} from './stream-auth.js';
 import type { SessionStreamContext } from './stream-auth.js';
 export { loadSessionContext, loadSessionUser } from './stream-auth.js';
 export type { SessionStreamContext } from './stream-auth.js';
@@ -134,6 +139,7 @@ import {
   readSessionRunConcurrencySnapshot,
   type SessionRunSlotLease,
 } from '../session/session-run-concurrency.js';
+import { resolveSessionRunConcurrencyLimitForUser } from '../session/session-run-concurrency-limit.js';
 import { resolveSessionRunPriority } from '../session/session-run-priority.js';
 import { noteManualSessionInteraction } from '../task/task-wake-budget.js';
 import {
@@ -165,6 +171,14 @@ import {
 } from '../session/session-route-selection.js';
 import { resolveUserDefaultThinkingForChat } from '../user/user-thinking-defaults.js';
 import { detectEmptyTaskResponse } from '../task/empty-task-response-detector.js';
+import {
+  authorizeBotAsk,
+  bindBotToSession,
+  listBots,
+  logBotAudit,
+  type BotRecord,
+} from '../bot/bot-store.js';
+import { parseBotMentions } from '../bot/bot-mention.js';
 
 import { appendTaskResumeInfo } from '../task/task-resume-info.js';
 import { checkAiComments } from '../tools/comment-checker.js';
@@ -678,6 +692,8 @@ export const streamRequestSchema = modelRequestSchema.omit({ model: true }).exte
   // `maxTokens` 继承自 `modelRequestSchema`：可选、无默认值。
   // 未显式指定时不下发 `max_tokens`（见 `provider/model-router.ts` 的注释）。
   agentId: z.string().trim().min(1).max(120).optional(),
+  // @bot 显式提及（前端选择 Bot 候选时随请求携带；与文本 @name 解析结果合并去重）。
+  mentionBotIds: z.array(z.string().trim().min(1).max(200)).max(20).optional(),
   displayMessage: z.string().min(1).max(MESSAGE_HARD_MAX_CHARS).optional(),
   dialogueMode: z.enum(['clarify', 'coding', 'programmer']).optional(),
   inputParts: z
@@ -753,13 +769,16 @@ export const streamRequestSchema = modelRequestSchema.omit({ model: true }).exte
     .optional(),
 });
 
-/** 外部入口按当前全局配置校验，内部续跑继续使用结构 schema。 */
+/**
+ * 外部入口校验。
+ *
+ * 不再按当前消息字符上限（`maxChars`）拒绝输入：超过上限的正文会在落库时
+ * 由 `user-input-file-offload` 自动转成工作区文件索引（模型只看到索引）。
+ * 只有硬上限（`MESSAGE_HARD_MAX_CHARS`）仍在这里拦截——它同时是请求体与
+ * 落库体积的最后边界。
+ */
 export function createExternalStreamRequestSchema() {
-  const maxChars = readMessageMaxChars();
-  return streamRequestSchema.extend({
-    message: z.string().max(maxChars),
-    displayMessage: z.string().min(1).max(maxChars).optional(),
-  });
+  return streamRequestSchema;
 }
 
 export const stopStreamSchema = z.object({
@@ -1053,6 +1072,7 @@ export function getEnabledTools(
   ctx: {
     effectiveSkills?: EffectiveSkill[];
     modelId?: string;
+    includeBotTools?: boolean;
   } = {},
 ) {
   // When the operator opts out we fall back to the pre-PR-A behaviour:
@@ -1808,8 +1828,9 @@ export async function handleStreamRequest(input: {
   const ctx = createRequestContext(input.method, input.path, input.headers, input.ip);
 
   // ── 全局并发闸门 ─────────────────────────────────────────────────
-  // 同一时间最多 N 个**后台** agent 回合在跑（默认 4，`OPENAWORK_SESSION_MAX_CONCURRENT`
-  // 可调），其余在这里排队。为什么需要：网关是 bun 单进程 + 同步 `bun:sqlite`，
+  // 同一时间最多 N 个**后台** agent 回合在跑（上限来自设置页「连接 → 子代理 → 同时活跃上限」
+  // / `user_settings.subagent_limits.maxActivePerRoot`，默认 4；不再读取环境变量），
+  // 其余在这里排队。为什么需要：网关是 bun 单进程 + 同步 `bun:sqlite`，
   // N 个回合并行时彼此的 run-event 写入与工具状态回写会在事件循环上排队，结果
   // 是「大家都变慢」而不是「大家都能跑完」。
   //
@@ -1825,6 +1846,8 @@ export async function handleStreamRequest(input: {
   // 后台之所以必须留闸门：它**会自己累积**（子代理完成唤醒父会话、父会话再派生子代理；
   // 定时任务到点齐发），没有上界，而 `bun:sqlite` 的写入是同步的，累积起来会把整个
   // 事件循环拖死——那一次卡顿影响的是**所有人**，包括正在打字的用户。
+  const resolveRunConcurrencyLimit = (): number =>
+    resolveSessionRunConcurrencyLimitForUser(input.user.sub);
   if (reservation.owner) {
     const acquiredRunSlot = await acquireSessionRunSlot({
       // 优先级判定唯一收口在 `resolveSessionRunPriority`：团队的
@@ -1834,11 +1857,13 @@ export async function handleStreamRequest(input: {
       // 登记会话 id：排队期间 `/status` 靠它精确区分「在等槽位」与「刚启动」，
       // 否则前端只能显示「运行中但无输出」，用户无法分辨卡死还是排队。
       sessionId: input.sessionId,
+      // 并发上限来自用户数据库设置（每次判定重读，页面保存后立即生效）。
+      resolveLimit: resolveRunConcurrencyLimit,
     });
     if (acquiredRunSlot === null) {
       // 队列满：不排队、直接拒绝。继续排队只会让内存与延迟无界增长，而用户
       // 至少能立刻知道「现在忙」而不是无限等待。
-      const concurrency = readSessionRunConcurrencySnapshot();
+      const concurrency = readSessionRunConcurrencySnapshot(resolveRunConcurrencyLimit());
       const queued = concurrency.queuedInteractive + concurrency.queuedBackground;
       wl.flush(ctx, 429);
       input.writeChunk(
@@ -1901,6 +1926,146 @@ export async function handleStreamRequest(input: {
         '[stream] noteManualSessionInteractionForComposerQueue failed',
         error instanceof Error ? error.message : String(error),
       );
+    }
+  }
+  // ── P0：@bot 绑定（必须在 resolveStreamModelRoute 之前完成） ─────────────
+  // 团队会话本轮忽略 @bot（D-03）；普通会话显式 mentionBotIds 或文本 @name 命中时，
+  // 先鉴权再写 metadata.botPersona / agentId / providerId，让本轮模型路由直接使用 bot 配置。
+  const botMetadata = parseSessionMetadataJson(input.sessionContext.metadataJson);
+  const isTeamSession =
+    Boolean(input.sessionContext.roleLayer) ||
+    (typeof botMetadata['teamParentSessionId'] === 'string' &&
+      botMetadata['teamParentSessionId'].trim().length > 0) ||
+    (typeof botMetadata['roleLayer'] === 'string' && botMetadata['roleLayer'].trim().length > 0);
+  // 渠道 / cron 会话的 Bot 路由由各自入口管理（channels/router.ts / cron prompt），
+  // 这里不允许通过 @mention 改绑 Bot——否则会绕过渠道触发器配置与成员 ACL。
+  const botMentionAllowed = !isTeamSession && !isSourceManagedSessionMetadata(botMetadata);
+  // 无 @ 且无显式 mentionBotIds 时跳过查询，避免每条普通消息都扫一遍 bots 表。
+  const hasBotMentionHint =
+    (requestData.mentionBotIds?.length ?? 0) > 0 || requestData.message.includes('@');
+  if (botMentionAllowed && hasBotMentionHint) {
+    const sessionUserId = input.user.sub;
+    const activeOwnedBots = listBots(sessionUserId).filter((bot) => bot.status === 'active');
+    const requestedBotIds: string[] = [];
+    const pushBotId = (id: string): void => {
+      if (!requestedBotIds.includes(id)) requestedBotIds.push(id);
+    };
+    for (const id of requestData.mentionBotIds ?? []) {
+      pushBotId(id);
+    }
+    for (const id of parseBotMentions(requestData.message, activeOwnedBots)) {
+      pushBotId(id);
+    }
+    const matchedBots = requestedBotIds
+      .map((id) => activeOwnedBots.find((bot) => bot.id === id))
+      .filter((bot): bot is BotRecord => bot !== undefined);
+    // 显式 mentionBotIds（前端选择）若命中不到 active 的自有 Bot，明确拒绝而不是静默退回普通对话。
+    const unresolvedMentionId = (requestData.mentionBotIds ?? []).find(
+      (id) => !activeOwnedBots.some((bot) => bot.id === id),
+    );
+    if (unresolvedMentionId) {
+      input.writeChunk(
+        createStreamErrorChunk(
+          'bot_unavailable',
+          '所选 Bot 不存在或已停用，请刷新后重试。',
+          runId,
+          undefined,
+          requestData.clientRequestId,
+        ),
+      );
+      wl.flush(ctx, 404);
+      return finishReservation({
+        statusCode: 404,
+        errorSummary: `Bot 不存在或已停用（bot_unavailable）：${unresolvedMentionId}`,
+        errorCode: 'bot_unavailable',
+      });
+    }
+    if (matchedBots.length > 1) {
+      input.writeChunk(
+        createStreamErrorChunk(
+          'bot_mention_multiple',
+          '一条消息只能 @ 一个 Bot，请分开提及。',
+          runId,
+          undefined,
+          requestData.clientRequestId,
+        ),
+      );
+      wl.flush(ctx, 400);
+      return finishReservation({
+        statusCode: 400,
+        errorSummary: '一次提及多个 Bot（bot_mention_multiple）',
+        errorCode: 'bot_mention_multiple',
+      });
+    }
+    const boundBotId = typeof botMetadata['botId'] === 'string' ? botMetadata['botId'].trim() : '';
+    if (matchedBots.length === 1 && boundBotId.length > 0 && matchedBots[0]?.id !== boundBotId) {
+      input.writeChunk(
+        createStreamErrorChunk(
+          'bot_mention_conflict',
+          '当前会话已绑定其他 Bot，请新建会话后再 @ 该 Bot。',
+          runId,
+          undefined,
+          requestData.clientRequestId,
+        ),
+      );
+      wl.flush(ctx, 409);
+      return finishReservation({
+        statusCode: 409,
+        errorSummary: '会话已绑定其他 Bot（bot_mention_conflict）',
+        errorCode: 'bot_mention_conflict',
+      });
+    }
+    if (matchedBots.length > 0) {
+      // 先全部鉴权，避免多个 bot 时部分绑定后中途拒绝。
+      for (const bot of matchedBots) {
+        const auth = authorizeBotAsk({
+          bot,
+          actor: { userId: sessionUserId, platformUserId: sessionUserId, senderName: '' },
+        });
+        if (!auth.allowed) {
+          logBotAudit({
+            action: 'bot_denied',
+            botId: bot.id,
+            ownerUserId: sessionUserId,
+            sessionId: input.sessionId,
+            summary: `拒绝在会话中 @ 触发 Bot「${bot.name}」`,
+            detail: 'source=web-mention',
+            actorUserId: sessionUserId,
+          });
+          input.writeChunk(
+            createStreamErrorChunk(
+              'bot_denied',
+              `当前用户无权使用 Bot「${bot.name}」（${auth.reason}）。`,
+              runId,
+              undefined,
+              requestData.clientRequestId,
+            ),
+          );
+          wl.flush(ctx, 403);
+          return finishReservation({
+            statusCode: 403,
+            errorSummary: `Bot 使用被拒绝（bot_denied）：${bot.name}`,
+            errorCode: 'bot_denied',
+          });
+        }
+      }
+      for (const bot of matchedBots) {
+        bindBotToSession({ bot, sessionId: input.sessionId, userId: sessionUserId });
+        logBotAudit({
+          action: 'bot_ask',
+          botId: bot.id,
+          ownerUserId: sessionUserId,
+          sessionId: input.sessionId,
+          summary: `会话中 @ 触发 Bot「${bot.name}」`,
+          detail: 'source=web-mention',
+          actorUserId: sessionUserId,
+        });
+      }
+      // 绑定写库后刷新本轮上下文，让 resolveStreamModelRoute 读到 bot 的 agentId / providerId 与人设。
+      const refreshedContext = loadSessionContext(input.sessionId, sessionUserId);
+      if (refreshedContext) {
+        input.sessionContext.metadataJson = refreshedContext.metadataJson;
+      }
     }
   }
   const userVisibleMessage = input.teamResumeRootSessionId
@@ -2535,6 +2700,7 @@ export async function handleStreamRequest(input: {
           // back to the legacy "expose everything" behaviour when
           // `route.model` is missing or `OPENAWORK_DISABLE_MODEL_AWARE_TOOL_FILTER=1`.
           modelId: route.model,
+          includeBotTools: isBotSessionMetadata(sessionMeta),
         }),
         input.user.sub,
       );

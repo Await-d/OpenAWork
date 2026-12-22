@@ -25,6 +25,7 @@ import {
   isSessionRunQueued,
   readSessionRunConcurrencySnapshot,
 } from '../session/session-run-concurrency.js';
+import { resolveSessionRunConcurrencyLimitForUser } from '../session/session-run-concurrency-limit.js';
 import {
   buildSessionListEtag,
   matchesIfNoneMatch,
@@ -2017,7 +2018,7 @@ async function buildSessionStatusReadModel(input: { session: SessionRow; userId:
     // 只看它会把「排队」误认为「空闲」。
     runQueue: {
       selfQueued: isSessionRunQueued(sessionId),
-      ...readSessionRunConcurrencySnapshot(),
+      ...readSessionRunConcurrencySnapshot(resolveSessionRunConcurrencyLimitForUser(input.userId)),
     },
   };
 }

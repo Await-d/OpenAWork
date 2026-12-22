@@ -28,8 +28,8 @@ export interface ActiveSessionState {
 /**
  * 单个用户的存活会话上限。
  *
- * `running` / `paused` 的会话本就极少（受 `OPENAWORK_SESSION_MAX_CONCURRENT` 约束，
- * 默认 4），这里的上限只是防御脏数据：历史遗留的 `running` 行（进程崩溃未回写）
+ * `running` / `paused` 的会话本就极少（受后台回合并发闸门约束，上限来自设置页
+ * 「同时活跃上限」，默认 4），这里的上限只是防御脏数据：历史遗留的 `running` 行（进程崩溃未回写）
  * 或异常路径可能堆出很多条，快照不该被它们撑爆。取 200 是因为它远高于任何真实
  * 并发量，同时仍是一个确定的界。
  */

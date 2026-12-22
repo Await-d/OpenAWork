@@ -5,6 +5,7 @@ import { WorkflowLogger, createRequestContext } from '@openAwork/logger';
 import { resolveSessionRuntimePolicy } from '../session/session-runtime-policy.js';
 import { isTerminatedChildSession } from '../session/child-session-terminal-guard.js';
 import { parseSessionMetadataJson } from '../session/session-workspace-metadata.js';
+import { isBotSessionMetadata } from '../tools/bot-tools.js';
 import { resolveSessionWorkspacePath } from '../session/session-workspace-resolution.js';
 import { resolveFrozenWorkspaceContext } from '../session/workspace-context-snapshot.js';
 import { resolveFrozenTeamInstructionStack } from '../session/team-instruction-snapshot.js';
@@ -74,6 +75,7 @@ import { buildStreamUsageChunk } from './stream-usage-event.js';
 import {
   deferBlockedToolCalls,
   replayBlockedToolCalls,
+  resolveBlockedCallsToTopLevel,
   type ResumedToolResult,
 } from './blocked-tool-call-resume.js';
 import { publishTeamUsageEvent } from './stream-team-events.js';
@@ -164,11 +166,18 @@ function hasTurnContinuationAfterPause(input: {
   const anchorIndex = messages.findIndex(
     (message) =>
       Array.isArray(message.content) &&
-      message.content.some(
-        (part) => (part as { toolCallId?: string }).toolCallId === input.anchorCallId,
-      ),
+      message.content.some((part) => {
+        const toolCallId = (part as { toolCallId?: string }).toolCallId;
+        if (typeof toolCallId !== 'string' || toolCallId.length === 0) return false;
+        // 嵌套子调用的 toolCallId 形如 `<父调用 id>:<index>` / `<父调用 id>:code:<index>`：
+        // 续跑锚点必须回落到顶层父调用，否则并发审批的迟到载荷会被误判成「尚无续跑」。
+        return toolCallId === input.anchorCallId || input.anchorCallId.startsWith(`${toolCallId}:`);
+      }),
   );
-  return anchorIndex !== -1 && anchorIndex < messages.length - 1;
+  if (anchorIndex === -1) return false;
+  // 仅工具结果落库（role='tool'）不算模型续跑；真正的续跑一定产生后续的
+  // assistant / user / system 消息。避免把刚重放出来的 tool_result 误判成续跑。
+  return messages.slice(anchorIndex + 1).some((message) => message.role !== 'tool');
 }
 
 /**
@@ -445,6 +454,7 @@ async function continueFromApprovedToolResult(input: {
       // Per-turn model-aware tool filter（与正常轮同源）：GPT-5 世代用 `patch`，
       // 其余模型用 `edit / multi_edit / write`。
       modelId: route.model,
+      includeBotTools: isBotSessionMetadata(sessionMeta),
     }),
     input.userId,
   );
@@ -1183,7 +1193,42 @@ function convergeSessionStateAfterFailedResume(input: {
   });
 }
 
+/**
+ * 同会话续跑串行队列。
+ *
+ * 同一轮里的多条待审批请求共享同一个 `clientRequestId`；`waitForSessionStreamSlot`
+ * 按 `clientRequestId` 排除自身，因此并发的两次审批回复不会互相等待——两条续跑会
+ * 同时进入 `replayBlockedToolCalls`，各自重放同一批 blocked calls（或先到的把
+ * once 审批消费掉、后到的又弹一次审批）。按会话串行化续跑：前一条完成（通常因仍有
+ * pending 而快速暂停）后下一条才开始，最终只重放一次、只续跑一轮。
+ */
+const sessionResumeQueues = new Map<string, Promise<void>>();
+
+function enqueueSessionResume(sessionId: string, run: () => Promise<void>): Promise<void> {
+  const previous = sessionResumeQueues.get(sessionId) ?? Promise.resolve();
+  const next = previous.catch(() => undefined).then(run);
+  const tail = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  sessionResumeQueues.set(sessionId, tail);
+  void tail.then(() => {
+    if (sessionResumeQueues.get(sessionId) === tail) {
+      sessionResumeQueues.delete(sessionId);
+    }
+  });
+  return next;
+}
+
 export async function resumeApprovedPermissionRequest(input: {
+  payload: ApprovedPermissionResumePayload;
+  sessionId: string;
+  userId: string;
+}): Promise<void> {
+  await enqueueSessionResume(input.sessionId, () => resumeApprovedPermissionRequestNow(input));
+}
+
+async function resumeApprovedPermissionRequestNow(input: {
   payload: ApprovedPermissionResumePayload;
   sessionId: string;
   userId: string;
@@ -1293,6 +1338,15 @@ export async function resumeRejectedPermissionRequest(input: {
   sessionId: string;
   userId: string;
 }): Promise<void> {
+  await enqueueSessionResume(input.sessionId, () => resumeRejectedPermissionRequestNow(input));
+}
+
+async function resumeRejectedPermissionRequestNow(input: {
+  payload: ApprovedPermissionResumePayload;
+  feedback?: string;
+  sessionId: string;
+  userId: string;
+}): Promise<void> {
   if (isTerminatedChildSession(input.sessionId)) {
     // 子会话已被停止/超时终止：拒绝复活，避免已取消的子代理重新执行工具。
     setPersistedSessionStateStatus({
@@ -1304,7 +1358,13 @@ export async function resumeRejectedPermissionRequest(input: {
   }
 
   try {
-    const blockedCalls = resolveBlockedCalls(input.payload);
+    // 嵌套子调用（`<父调用 id>:<index>`）的拒绝必须回落到顶层 batch / run_code，
+    // 否则 rejectToolPermission 找不到 tool part，转录里会多出一条不存在的 callID。
+    const blockedCalls = resolveBlockedCallsToTopLevel({
+      calls: resolveBlockedCalls(input.payload),
+      sessionId: input.sessionId,
+      userId: input.userId,
+    });
     const rejectionError = input.feedback
       ? `权限已拒绝。用户反馈: ${input.feedback}`
       : '权限已拒绝，工具未执行。';
@@ -1484,6 +1544,16 @@ export async function continueSessionFromHistory(input: {
 }
 
 export async function resumeAnsweredQuestionRequest(input: {
+  payload: ApprovedPermissionResumePayload;
+  answerOutput: string;
+  dialogueModeAfterApproval?: DialogueMode;
+  sessionId: string;
+  userId: string;
+}): Promise<void> {
+  await enqueueSessionResume(input.sessionId, () => resumeAnsweredQuestionRequestNow(input));
+}
+
+async function resumeAnsweredQuestionRequestNow(input: {
   payload: ApprovedPermissionResumePayload;
   answerOutput: string;
   dialogueModeAfterApproval?: DialogueMode;

@@ -30,6 +30,11 @@ const CLARIFY_MODE_ALLOWED_TOOLS: ReadonlySet<string> = new Set([
   'models',
   'todoread',
   'subtodoread',
+  // 进度检查点：只写**当前会话** metadata（handler 不接受模型传 sessionId），
+  // 无文件 / 网络副作用，与 todoread / task_list 同属「进度记录类」只读收敛范围。
+  // 不加进来时 reception（默认 dialogueMode='clarify'）会被这层白名单挡掉，
+  // 即便 toolset-gate 的 ALWAYS_ALLOWED_INTERNAL_TOOLS 已放行也拿不到。
+  'session_checkpoint',
   'task_list',
   'task_get',
   'look_at',

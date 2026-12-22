@@ -26,9 +26,11 @@
  * （见 `isSessionRunConcurrencyGateDisabled`）——仅用于排障 / 单机独占，代价是所有接口
  * 一起被事件循环拖慢，默认关闭。
  *
- * 子代理的**数量 / 嵌套深度**限制不在这里：那是 `task/subagent-limits.ts` 的用户级设置
- * （`maxActivePerRoot` / `maxNestingDepth`），按任务树统计 task 子会话，与并发槽位是两条
- * 独立口径。
+ * 并发上限来自用户设置：设置页「连接 → 子代理 → 同时活跃上限」
+ * （`user_settings.subagent_limits.maxActivePerRoot`，见 `session/session-run-concurrency-limit.ts`），
+ * **不再读取环境变量**；每次请求 / drain 都重新读库，页面保存后立即生效。子代理的
+ * **嵌套深度**（`maxNestingDepth`）与按任务树统计的活跃子代理数（`task/subagent-limits.ts`）
+ * 仍是独立口径。
  *
  * 不设排队超时：回合一定会结束（`reserveInFlightStreamRequest` 有自己的 TTL 兜底），
  * 而超时会让「等到了却已经放弃」变成更难解释的行为。代价是**队列长度需要封顶**，
@@ -50,6 +52,9 @@ export const DEFAULT_SESSION_RUN_QUEUE_LIMIT = 32;
 export const MAX_SESSION_RUN_QUEUE_LIMIT = 512;
 
 export type SessionRunPriority = 'interactive' | 'background';
+
+/** 并发上限取值函数：每次判定都重新调用（用户设置保存后立即生效）。 */
+export type SessionRunLimitResolver = () => number;
 
 export interface SessionRunSlotLease {
   /** 幂等：重复调用只释放一次。 */
@@ -76,6 +81,8 @@ export interface SessionRunConcurrencySnapshot {
 
 interface SlotWaiter {
   readonly grant: (lease: SessionRunSlotLease) => void;
+  /** 该等待者所属用户的并发上限来源（drain 时实时解析，页面改设置立即复查）。 */
+  readonly resolveLimit: SessionRunLimitResolver;
 }
 
 const interactiveQueue: SlotWaiter[] = [];
@@ -113,12 +120,21 @@ function readPositiveInt(raw: string | undefined, fallback: number, max: number)
   return Math.min(parsed, max);
 }
 
-export function resolveSessionRunConcurrencyLimit(env?: EnvLike): number {
-  return readPositiveInt(
-    readEnv(env)['OPENAWORK_SESSION_MAX_CONCURRENT'],
-    DEFAULT_SESSION_RUN_CONCURRENCY,
-    MAX_SESSION_RUN_CONCURRENCY,
-  );
+/**
+ * 归一并发上限：非法 / 非正数回落默认值，超过硬上限截断。
+ *
+ * 真实取值来自数据库用户设置（`resolveSessionRunConcurrencyLimitForUser`），本函数
+ * 只做数值归一，**不再读取任何环境变量**。
+ */
+export function resolveSessionRunConcurrencyLimit(raw?: number | null): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) {
+    return DEFAULT_SESSION_RUN_CONCURRENCY;
+  }
+  const normalized = Math.floor(raw);
+  if (normalized < 1) {
+    return DEFAULT_SESSION_RUN_CONCURRENCY;
+  }
+  return Math.min(normalized, MAX_SESSION_RUN_CONCURRENCY);
 }
 
 export function resolveSessionRunQueueLimit(env?: EnvLike): number {
@@ -161,11 +177,19 @@ function shouldGatePriority(priority: SessionRunPriority): boolean {
   return priority === 'background' || shouldLimitInteractiveSessionRuns();
 }
 
-export function readSessionRunConcurrencySnapshot(): SessionRunConcurrencySnapshot {
+/**
+ * 当前并发水位快照。
+ *
+ * `limit` 必须由调用方传入当前用户的数据库上限（`resolveSessionRunConcurrencyLimitForUser`）；
+ * 不传时回落默认值（仅供单测 / 无用户上下文的诊断）。
+ */
+export function readSessionRunConcurrencySnapshot(
+  limit?: number | null,
+): SessionRunConcurrencySnapshot {
   return {
     active: activeRuns,
     activeUntracked: untrackedRuns,
-    limit: resolveSessionRunConcurrencyLimit(),
+    limit: resolveSessionRunConcurrencyLimit(limit),
     queueLimit: resolveSessionRunQueueLimit(),
     queuedInteractive: interactiveQueue.length,
     queuedBackground: backgroundQueue.length,
@@ -217,10 +241,20 @@ function createUntrackedLease(): SessionRunSlotLease {
   };
 }
 
+function takeGrantableWaiter(queue: SlotWaiter[]): SlotWaiter | undefined {
+  const index = queue.findIndex(
+    (waiter) => activeRuns < resolveSessionRunConcurrencyLimit(waiter.resolveLimit()),
+  );
+  if (index === -1) {
+    return undefined;
+  }
+  const [waiter] = queue.splice(index, 1);
+  return waiter;
+}
+
 function drainQueues(): void {
-  const limit = resolveSessionRunConcurrencyLimit();
-  while (activeRuns < limit) {
-    const waiter = interactiveQueue.shift() ?? backgroundQueue.shift();
+  for (;;) {
+    const waiter = takeGrantableWaiter(interactiveQueue) ?? takeGrantableWaiter(backgroundQueue);
     if (waiter === undefined) {
       return;
     }
@@ -240,6 +274,11 @@ export async function acquireSessionRunSlot(input: {
   priority: SessionRunPriority;
   /** 可选：登记会话 id，供 `/status` 区分「在排队」与「刚启动」。 */
   sessionId?: string;
+  /**
+   * 本次回合所属用户的并发上限来源（生产传 `resolveSessionRunConcurrencyLimitForUser`）。
+   * 缺省为默认上限，仅供单测。
+   */
+  resolveLimit?: SessionRunLimitResolver;
 }): Promise<SessionRunSlotLease | null> {
   // 两种「不需要排队」的情形：闸门整体关闭，或交互回合（默认豁免）。
   // 都直接发一个不记账的租约——调用方的 `runSlot?.release()` 无需分支。
@@ -247,7 +286,8 @@ export async function acquireSessionRunSlot(input: {
     return createUntrackedLease();
   }
 
-  const limit = resolveSessionRunConcurrencyLimit();
+  const resolveLimit = input.resolveLimit ?? (() => DEFAULT_SESSION_RUN_CONCURRENCY);
+  const limit = resolveSessionRunConcurrencyLimit(resolveLimit());
   const queuesEmpty = interactiveQueue.length === 0 && backgroundQueue.length === 0;
   if (activeRuns < limit && queuesEmpty) {
     activeRuns += 1;
@@ -262,6 +302,7 @@ export async function acquireSessionRunSlot(input: {
   return new Promise<SessionRunSlotLease>((grant) => {
     const sessionId = input.sessionId;
     const waiter: SlotWaiter = {
+      resolveLimit,
       grant: (lease): void => {
         // 先摘掉排队标记再交租约：不留这一拍的「已取到槽但仍报排队」窗口。
         if (sessionId !== undefined) {

@@ -70,9 +70,11 @@
 
 import { randomUUID } from 'node:crypto';
 import type { InputImageContent } from '@openAwork/shared';
+import { sqliteGet } from '../infra/db.js';
 import { describeError, logGatewayInfo, logGatewayWarn } from '../infra/gateway-logger.js';
 import { isGatewayShuttingDown } from '../infra/gateway-lifecycle.js';
 import { MESSAGE_HARD_MAX_CHARS } from '../infra/message-limits-store.js';
+import { parseSessionMetadataJson } from './session-workspace-metadata.js';
 import { getAnyInFlightStreamRequestForSession } from '../routes/stream-cancellation.js';
 import { publishComposerQueueDirty } from './composer-queue-events-bus.js';
 import {
@@ -324,12 +326,33 @@ function syncQueueBlockedNotification(input: {
  *
  * 全程同步（SQLite 同步 API），因此两次并发触发不会取到同一条——队列出队本身就是互斥。
  */
+/**
+ * 是否为 task 工具创建的子代理会话。
+ *
+ * 子会话的 composer 队列只承载「向运行中子代理注入消息」（steering），由
+ * `finalizeChildTaskRun` 在回合收尾消费并续跑；这里必须拦住 auto-run，
+ * 否则会绕过 `runChildTaskSessionInBackground` 直接起一个不结算任务的孤儿轮。
+ */
+function isTaskChildSession(sessionId: string): boolean {
+  const row = sqliteGet<{ metadata_json: string }>(
+    'SELECT metadata_json FROM sessions WHERE id = ? LIMIT 1',
+    [sessionId],
+  );
+  if (!row) {
+    return false;
+  }
+  return parseSessionMetadataJson(row.metadata_json)['createdByTool'] === 'task';
+}
+
 export function takeComposerQueueAutoRun(input: {
   sessionId: string;
   userId: string;
   now?: number;
 }): ComposerQueueAutoRunTask | null {
   if (!isComposerQueueAutoRunEnabled()) {
+    return null;
+  }
+  if (isTaskChildSession(input.sessionId)) {
     return null;
   }
   // 等待审批 / 等待回答：会话已 paused，此刻起轮只会先落一条用户消息再撞锁失败。

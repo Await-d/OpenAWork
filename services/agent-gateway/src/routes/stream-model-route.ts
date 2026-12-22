@@ -3,6 +3,7 @@ import { logGatewayWarn } from '../infra/gateway-logger.js';
 import { resolveModelRoute, resolveModelRouteFromProvider } from '../provider/model-router.js';
 import type { ModelRequest, ModelRouteConfig } from '../provider/model-router.js';
 import { getProviderForSelection } from '../provider/provider-catalog.js';
+import { loadGlobalUpstreamPrefixRules } from '../provider/upstream-prefix-rules-store.js';
 import { parseSessionMetadataJson } from '../session/session-workspace-metadata.js';
 import {
   normalizeRequestedProviderId,
@@ -144,6 +145,7 @@ export async function resolveStreamModelRoute(input: {
       providerConfig.provider,
       providerConfig.modelId,
       resolvedRequestData,
+      { globalUpstreamPrefixRules: loadGlobalUpstreamPrefixRules(input.userId) },
     );
     return {
       ...agentSelection,
@@ -155,10 +157,13 @@ export async function resolveStreamModelRoute(input: {
     throw new TeamModelBindingUnavailableError();
   }
 
-  const route = resolveModelRoute({
-    ...resolvedRequestData,
-    model: resolvedRequestData.model ?? 'default',
-  });
+  const route = resolveModelRoute(
+    {
+      ...resolvedRequestData,
+      model: resolvedRequestData.model ?? 'default',
+    },
+    { globalUpstreamPrefixRules: loadGlobalUpstreamPrefixRules(input.userId) },
+  );
   return {
     ...agentSelection,
     ...withSessionContextWindowOverride(route),

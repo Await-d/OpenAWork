@@ -675,6 +675,14 @@ export function reconcileSessionStateStatusBatch(input: {
   nowMs?: number;
   sessions: readonly SessionRuntimeBatchCandidate[];
   userId: string;
+  /**
+   * 是否保留已过期的 `session_runtime_threads` 行。默认 false（正常对账会清理残留线程行）。
+   *
+   * 团队运行时读接口（`/team/runtime`、`/team/workspaces/:id/runtime`）传 true：那里的
+   * 陈旧线程行是 `stale-runtime-threads` 告警 / remediation 的输入，不能因为一次 GET
+   * 就被顺手删掉；读接口只需要把 `sessions.state_status` 收敛到真实状态。
+   */
+  preserveRuntimeThreads?: boolean;
 }): SessionRuntimeStateBatchResult {
   if (input.sessions.length === 0) {
     return { changedSessionIds: [], resetSessionIds: [] };
@@ -759,7 +767,7 @@ export function reconcileSessionStateStatusBatch(input: {
     }
   }
 
-  if (clearThreadSessionIds.length > 0) {
+  if (clearThreadSessionIds.length > 0 && input.preserveRuntimeThreads !== true) {
     deleteRuntimeThreadsInBatch({ sessionIds: clearThreadSessionIds, userId: input.userId });
   }
   if (toRunningSessionIds.length > 0) {

@@ -36,6 +36,13 @@
  * 5. **默认关闭**：未显式配置 `OPENAWORK_SESSION_AUTO_DELETE_IDLE_DAYS` 时本模块
  *    完全不动手。删除用户数据的能力不该靠「默认值猜对了」来保证安全。
  *
+ * ## 置顶（固定）豁免
+ *
+ * 用户在会话列表里置顶（固定）的会话不会进入清理候选：置顶列表就是服务端显示
+ * 偏好里的 `pinnedSessions`（与前端置顶同一份数据）。树内任一节点被置顶，整棵树
+ * 跳过 —— 与「整树判定」护栏一致，不能只留一个没有父会话的子会话。
+ * 置顶记录缺失 / 损坏 / 字段不是数组时按「没有置顶」处理，不影响清理也不误豁免。
+ *
  * ## 可先用 dry-run 验证
  *
  * `OPENAWORK_SESSION_AUTO_DELETE_DRY_RUN=1` 下只统计并打印将被删除的根会话，
@@ -57,6 +64,10 @@ import { SESSION_RUNTIME_THREAD_STALE_AFTER_MS } from './session-runtime-thread-
 import { deleteSessionTree } from './session-tree-delete.js';
 import { resolveTaskGraphProjectRootForDelete } from './session-delete-preparation.js';
 import {
+  loadUserDisplayPreferences,
+  USER_DISPLAY_PREFERENCES_KEY,
+} from '../user/user-display-preferences.js';
+import {
   buildDefaultSessionAutoDeleteConfig,
   isSessionAutoDeleteHardDisabled,
   resolveSessionAutoDeleteConfigWithSource,
@@ -74,6 +85,7 @@ type SkipReason =
   | 'treeNotIdle'
   | 'treePendingInteraction'
   | 'treeRuntimeThread'
+  | 'treePinned'
   | 'treeVanished';
 
 export interface SessionAutoDeleteSweepResult {
@@ -182,6 +194,52 @@ function buildNoLiveParentPredicate(hasTeamParent: boolean): string {
 }
 
 /**
+ * 构造「这个会话没有被用户置顶（固定）」谓词。
+ *
+ * 置顶列表存在 `user_settings` 的 `user_display_preferences_v1.pinnedSessions` 里，
+ * 与 Web 端会话列表的「置顶」是同一份数据。被置顶的会话是用户明确表达「这条要
+ * 一直留着」的意图，自动清理必须绕开它（根会话在候选 SQL 直接排除，连扫描都不
+ * 发生；子节点由树级判定兜底）。
+ *
+ * JSON 损坏 / 字段缺失 / 不是数组一律视为「没有置顶」：不能因为一条坏掉的偏好
+ * 记录卡住清理，也不能把脏值误当成豁免。
+ */
+function buildNotPinnedPredicate(): string {
+  return `NOT EXISTS (
+          SELECT 1 FROM user_settings us
+           WHERE us.user_id = s.user_id
+             AND us.key = '${USER_DISPLAY_PREFERENCES_KEY}'
+             AND CASE
+                   WHEN json_valid(us.value) THEN
+                     CASE
+                       WHEN json_type(us.value) = 'object' THEN
+                         CASE
+                           WHEN json_type(us.value, '$.pinnedSessions') = 'array' THEN
+                             EXISTS (
+                               SELECT 1 FROM json_each(us.value, '$.pinnedSessions') pin
+                                WHERE pin.value = s.id
+                             )
+                           ELSE 0
+                         END
+                       ELSE 0
+                     END
+                   ELSE 0
+                 END
+        )`;
+}
+
+/**
+ * 读取用户的置顶（固定）会话 id 集合。
+ *
+ * 走 `loadUserDisplayPreferences` 而不是手写 JSON 解析：那条路径带逐字段回收，
+ * 与前端看到的数据口径一致。读不到 / 字段损坏时返回空集合（按「没有置顶」处理）。
+ */
+function loadPinnedSessionIds(userId: string): ReadonlySet<string> {
+  const pinned = loadUserDisplayPreferences(userId)?.preferences.pinnedSessions ?? [];
+  return new Set(pinned);
+}
+
+/**
  * 取一批候选根会话（按 `(updated_at, id)` keyset 翻页）。
  *
  * keyset 而非 OFFSET：处理过程中会删行，OFFSET 会随删除漂移、漏掉会话。
@@ -206,6 +264,7 @@ function loadCandidateRoots(input: {
       WHERE s.state_status = 'idle'
         AND s.updated_at < ?
         AND ${buildNoLiveParentPredicate(hasTeamParent)}
+        AND ${buildNotPinnedPredicate()}
         AND NOT EXISTS (
           SELECT 1 FROM session_runtime_threads t
            WHERE t.session_id = s.id AND t.heartbeat_at_ms > ?
@@ -264,6 +323,7 @@ function emptySkipCounters(): Record<SkipReason, number> {
     treeNotIdle: 0,
     treePendingInteraction: 0,
     treeRuntimeThread: 0,
+    treePinned: 0,
     treeVanished: 0,
   };
 }
@@ -301,6 +361,17 @@ export async function runSessionAutoDeleteSweep(
   const cutoff = resolveIdleCutoff(effective.idleDays);
   const hasTeamParent = hasTeamParentColumn();
   let after: { id: string; updatedAt: string } | null = null;
+  // 一轮 sweep 内按用户缓存置顶集合：同一用户的候选根共享一次读取，
+  // 但每轮重新读 —— 用户在 sweep 期间取消置顶要能在下一轮立刻生效。
+  const pinnedSessionIdsByUser = new Map<string, ReadonlySet<string>>();
+  const getPinnedSessionIds = (userId: string): ReadonlySet<string> => {
+    let pinned = pinnedSessionIdsByUser.get(userId);
+    if (pinned === undefined) {
+      pinned = loadPinnedSessionIds(userId);
+      pinnedSessionIdsByUser.set(userId, pinned);
+    }
+    return pinned;
+  };
 
   while (
     result.deletedRoots < effective.maxRootsPerSweep &&
@@ -360,6 +431,12 @@ export async function runSessionAutoDeleteSweep(
       if (tree.length === 0) {
         // 扫描与加载之间被手动删除：不算失败。
         result.skipped.treeVanished += 1;
+        continue;
+      }
+
+      const pinned = getPinnedSessionIds(candidate.user_id);
+      if (tree.some((session) => pinned.has(session.id))) {
+        result.skipped.treePinned += 1;
         continue;
       }
 

@@ -47,6 +47,7 @@ export function createPermissionAskedEvent(input: {
     reason: input.reason,
     riskLevel: input.riskLevel,
     ...(input.previewAction ? { previewAction: input.previewAction } : {}),
+    ...(input.codePreview ? { codePreview: input.codePreview } : {}),
     ...(input.always && input.always.length > 0 ? { always: input.always } : {}),
     ...(input.alwaysGroups && input.alwaysGroups.length > 0
       ? { alwaysGroups: input.alwaysGroups }

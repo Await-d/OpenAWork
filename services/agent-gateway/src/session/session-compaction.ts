@@ -693,7 +693,10 @@ export async function prepareSessionCompaction(
   return { llmSummary: summary, prefixLength: prefixMessages.length, prefixSignature, summary };
 }
 
-/** 预生成、直接提交和追加历史共享同一套投影；只有从头开始的请求才可复用原生前缀。 */
+/**
+ * 预生成摘要已覆盖 `prefixLength` 条消息；只有当前消息完全等于该前缀时才能直接复用。
+ * 不再对追加历史做增量摘要：那会绕过原生请求前缀，退化成一次 dedicated 请求。
+ */
 async function summarizeRange(
   input: ExecuteSessionCompactionInput,
   route: ModelRouteConfig,
@@ -702,31 +705,27 @@ async function summarizeRange(
   prepared?: PreparedSessionCompaction,
   phase: 'prepare' | 'commit' = 'prepare',
 ): Promise<string> {
-  const delta = prepared ? messages.slice(prepared.prefixLength) : messages;
-  if (prepared && !delta.length) return prepared.llmSummary;
-  const nativePrefix = prepared
-    ? undefined
-    : buildCompactionRequest({
-        userId: input.userId,
-        sessionId: input.sessionId,
-        route,
-        selectedIds: new Set(messages.map((message) => message.id)),
-        preflight: input.requestPrefix,
-        allowFull: phase === 'commit' && input.trigger === 'automatic' && !!input.requestPrefix,
-      });
+  if (prepared && messages.length === prepared.prefixLength) return prepared.llmSummary;
+  const nativePrefix = buildCompactionRequest({
+    userId: input.userId,
+    sessionId: input.sessionId,
+    route,
+    selectedIds: new Set(messages.map((message) => message.id)),
+    preflight: input.requestPrefix,
+    allowFull: phase === 'commit' && input.trigger === 'automatic' && !!input.requestPrefix,
+  });
   // Keep the same bounded conversation even when the provider rejects native tools.
-  // Only an unanchored request or a held-summary delta needs the legacy projection.
   const conversationMessages: UnifiedMessage[] =
     nativePrefix?.unifiedMessages ??
     buildPreparedUpstreamConversation(
-      input.prune === false ? delta : pruneMessagesForCompaction(delta),
+      input.prune === false ? messages : pruneMessagesForCompaction(messages),
       {
         contextWindow: 1,
         metadataJson: input.metadataJson,
         persistedMemory: existingMemory,
       },
     ).normalizedMessages;
-  const previousSummary = prepared?.llmSummary ?? readLastCompactionLlmSummary(input.metadataJson);
+  const previousSummary = readLastCompactionLlmSummary(input.metadataJson);
   const { summary } = await callCompactionLlm({
     conversationMessages,
     nativePrefix,
@@ -759,9 +758,50 @@ export async function executeSessionCompaction(
   // Prefer the opencode-style token-budget tail selection when the
   // caller passes `preserveRecentTokens`. Falls back to the legacy
   // message-count walker if no tail fits or the budget is unset.
-  const { boundary: keepBoundary, tailStartMessageId } = resolveCompactionBoundary(input);
-  const messagesToSummarize = input.messages.slice(0, keepBoundary);
-  const messagesToKeep = keepBoundary > 0 ? input.messages.slice(keepBoundary) : [];
+  const { boundary: keepBoundary, tailStartMessageId: initialTailStartMessageId } =
+    resolveCompactionBoundary(input);
+  const tripsAutomaticCircuitBreaker =
+    input.trigger === 'automatic' && isAutoCompactCircuitBreakerTripped(input.metadataJson);
+
+  // held 摘要复用：匹配时直接把预生成摘要当作已覆盖前缀的摘要，并把边界收窄到
+  // prefixLength，之后的消息全部作为原文尾部保留——对齐 opencode 的 held 复用，
+  // 不再为追加历史单独发一次 dedicated 增量摘要请求（那会丢缓存且多一次往返）。
+  let preparedPrefixSummary: PreparedSessionCompaction | undefined;
+  if (
+    input.route &&
+    !tripsAutomaticCircuitBreaker &&
+    !hasPendingSessionInteraction(input.sessionId)
+  ) {
+    const candidate = heldSessionCompactionCache.getCandidate(input.sessionId)?.value;
+    const prefixLength = candidate?.prefixLength ?? 0;
+    const window = resolveCompactionThreshold({
+      modelContextWindow: input.route.contextWindow,
+      contextWindowOverride: input.route.contextWindowOverride,
+      modelMaxOutputTokens: input.route.maxTokens,
+    }).effectiveContextWindow;
+    // 只允许在相同快照或其追加历史上使用；追加尾部超过窗口 40% 时重新摘要。
+    if (
+      candidate &&
+      prefixLength > 0 &&
+      prefixLength <= keepBoundary &&
+      candidate.llmSummary.trim() &&
+      input.messages
+        .slice(prefixLength)
+        .reduce((sum, message) => sum + estimateMessageTokens(message), 0) <=
+        Math.floor(window * 0.4) &&
+      stableJson(candidate.prefixSignature) ===
+        stableJson(buildPreparedPrefixSignature(input, input.messages.slice(0, prefixLength)))
+    ) {
+      preparedPrefixSummary = candidate;
+    }
+  }
+  const effectiveBoundary = preparedPrefixSummary?.prefixLength ?? keepBoundary;
+  const tailStartMessageId =
+    effectiveBoundary === keepBoundary
+      ? initialTailStartMessageId
+      : input.messages[effectiveBoundary]?.id;
+  const messagesToSummarize = input.messages.slice(0, effectiveBoundary);
+  const messagesToKeep = effectiveBoundary > 0 ? input.messages.slice(effectiveBoundary) : [];
   // Suppress lint: kept for telemetry surface even when not yet exported in the result.
   void MIN_PRESERVE_RECENT_TOKENS;
 
@@ -848,8 +888,6 @@ export async function executeSessionCompaction(
       };
     }
 
-    const tripsAutomaticCircuitBreaker =
-      input.trigger === 'automatic' && isAutoCompactCircuitBreakerTripped(input.metadataJson);
     let llmSummary: string | undefined;
     let rejectedSummaryFormat = false;
     // 熔断冷却**不是失败**，只是「这一轮没发 LLM 摘要」；借 `llmErrorMessage` 出口把它
@@ -860,37 +898,6 @@ export async function executeSessionCompaction(
       : input.route
         ? undefined
         : 'compaction LLM route unavailable';
-    let preparedPrefixSummary: PreparedSessionCompaction | undefined;
-    if (
-      input.route &&
-      !tripsAutomaticCircuitBreaker &&
-      !hasPendingSessionInteraction(input.sessionId)
-    ) {
-      const candidate = heldSessionCompactionCache.getCandidate(input.sessionId)?.value;
-      const prefixLength = candidate?.prefixLength ?? 0;
-      const window = resolveCompactionThreshold({
-        modelContextWindow: input.route.contextWindow,
-        contextWindowOverride: input.route.contextWindowOverride,
-        modelMaxOutputTokens: input.route.maxTokens,
-      }).effectiveContextWindow;
-      // 只允许在相同快照或其追加历史上使用；增长太大时重新摘要，不沿用旧锚点。
-      if (
-        candidate &&
-        prefixLength > 0 &&
-        prefixLength <= messagesToSummarize.length &&
-        candidate.llmSummary.trim() &&
-        input.messages
-          .slice(prefixLength)
-          .reduce((sum, message) => sum + estimateMessageTokens(message), 0) <=
-          Math.floor(window * 0.4) &&
-        stableJson(candidate.prefixSignature) ===
-          stableJson(
-            buildPreparedPrefixSignature(input, messagesToSummarize.slice(0, prefixLength)),
-          )
-      ) {
-        preparedPrefixSummary = candidate;
-      }
-    }
     if (input.route && !tripsAutomaticCircuitBreaker) {
       try {
         llmSummary = await summarizeRange(

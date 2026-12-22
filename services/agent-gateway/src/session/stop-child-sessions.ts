@@ -13,9 +13,12 @@
 
 import { AgentTaskManagerImpl, type AgentTaskStatus } from '@openAwork/agent-core';
 import { sqliteAll, sqliteGet, sqliteRun } from '../infra/db.js';
-import { cancelPendingPermissionRequestsForSession } from '../routes/permissions.js';
-import { cancelPendingQuestionRequestsForSession } from '../routes/questions.js';
 import { stopAnyInFlightStreamRequestForSession } from '../routes/stream-cancellation.js';
+import { clearComposerQueue } from './composer-queue-store.js';
+import {
+  cancelPendingPermissionRequestsForSession,
+  cancelPendingQuestionRequestsForSession,
+} from './session-pending-interaction-cleanup.js';
 import { resolveTaskGraphProjectRoot } from '../task/task-graph-root.js';
 import { CHILD_SESSION_TERMINAL_REASON_KEY, terminateChildSession } from '../tools/tool-sandbox.js';
 import { parseSessionParentId } from './session-descendant-tree.js';
@@ -319,6 +322,8 @@ export async function stopDirectChildSessions(
         sessionId: childSessionId,
         userId: input.userId,
       });
+      // 注入消息队列同样属于子代理运行态：停止后必须清空，避免复活时旧消息意外生效。
+      clearComposerQueue({ sessionId: childSessionId, userId: input.userId });
 
       // 用户明确要停：不走「刚派发」宽限期，立即归位并释放名额。
       await reconcileSessionRuntime({
