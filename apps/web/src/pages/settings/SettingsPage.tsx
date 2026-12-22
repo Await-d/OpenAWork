@@ -111,6 +111,10 @@ export default function SettingsPage() {
     providers,
     setProviders,
     providersRef,
+    upstreamPrefixRules,
+    setUpstreamPrefixRules,
+    handleUpdateGlobalUpstreamPrefixRules,
+    handleUpdateProviderUpstreamPrefixRules,
     applyServerDefaults,
     activeSelection,
     defaultThinking,
@@ -204,6 +208,7 @@ export default function SettingsPage() {
     token,
     providersRef,
     setProviders,
+    setUpstreamPrefixRules,
     applyServerDefaults,
     loadDevLogs,
     loadWorkers,
@@ -402,6 +407,9 @@ export default function SettingsPage() {
                       void compactionSettingsState.saveSettings();
                     }}
                     providers={providers}
+                    upstreamPrefixRules={upstreamPrefixRules}
+                    onUpdateGlobalUpstreamPrefixRules={handleUpdateGlobalUpstreamPrefixRules}
+                    onUpdateProviderUpstreamPrefixRules={handleUpdateProviderUpstreamPrefixRules}
                     activeSelection={activeSelection}
                     defaultThinking={defaultThinking}
                     imageGenerationDefaults={imageGenerationDefaults}

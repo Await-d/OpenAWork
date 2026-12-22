@@ -9,6 +9,7 @@ import {
   type ImageGenerationDefaultsRef,
   type UpstreamModelItem,
   type UpstreamModelsResult,
+  type UpstreamPrefixRuleRef,
 } from '@openAwork/shared-ui';
 import type {
   ProviderEditData,
@@ -85,6 +86,9 @@ interface ConnectionTabContentProps {
   onCompactionSettingsChange: (settings: SettingsCompactionPolicy) => void;
   onSaveCompactionSettings: () => void;
   providers: AIProviderRef[];
+  upstreamPrefixRules: UpstreamPrefixRuleRef[];
+  onUpdateGlobalUpstreamPrefixRules: (rules: UpstreamPrefixRuleRef[]) => void;
+  onUpdateProviderUpstreamPrefixRules: (providerId: string, rules: UpstreamPrefixRuleRef[]) => void;
   activeSelection: ActiveSelectionRef;
   defaultThinking: ThinkingDefaultsRef;
   imageGenerationDefaults: ImageGenerationDefaultsRef;
@@ -175,6 +179,9 @@ export function ConnectionTabContent({
   onCompactionSettingsChange,
   onSaveCompactionSettings,
   providers,
+  upstreamPrefixRules,
+  onUpdateGlobalUpstreamPrefixRules,
+  onUpdateProviderUpstreamPrefixRules,
   activeSelection,
   defaultThinking,
   imageGenerationDefaults,
@@ -469,6 +476,9 @@ export function ConnectionTabContent({
         <div style={UV}>
           <ProviderSettings
             providers={providers}
+            upstreamPrefixRules={upstreamPrefixRules}
+            onUpdateGlobalUpstreamPrefixRules={onUpdateGlobalUpstreamPrefixRules}
+            onUpdateProviderUpstreamPrefixRules={onUpdateProviderUpstreamPrefixRules}
             active={activeSelection}
             defaultThinking={defaultThinking}
             imageDefaults={imageGenerationDefaults}

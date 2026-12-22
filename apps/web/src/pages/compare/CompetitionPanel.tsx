@@ -69,6 +69,7 @@ function CompetitionCandidateCard({
       </header>
       <div className="compare-card__stats">
         <span>耗时 {candidate.durationMs}ms</span>
+        <span>成本 {candidate.costUsd === null ? '未知' : `$${candidate.costUsd.toFixed(4)}`}</span>
         {candidate.branch ? <span>分支 {candidate.branch}</span> : null}
         {candidate.worktreeCleanedAt ? <span>worktree 已清理</span> : null}
       </div>
@@ -134,6 +135,11 @@ export function CompetitionPanel({
         <span>仓库：{competition.repoRoot}</span>
         <span>baseRef：{competition.baseRef ?? 'HEAD'}</span>
         <span>候选 {competition.candidates.length}</span>
+        <span>累计成本 ${competition.totalCostUsd.toFixed(4)}</span>
+        <span>
+          成本预算{' '}
+          {competition.maxCostUsd === null ? '不限' : `$${competition.maxCostUsd.toFixed(4)}`}
+        </span>
       </div>
       {competition.error ? (
         <div className="compare-error" role="alert">

@@ -17,6 +17,7 @@ import type {
   PermissionRuleEntry,
   ModelPriceEntry,
   ProviderCatalogUiEntry,
+  UpstreamPrefixRuleRef,
 } from '@openAwork/shared-ui';
 import { hydrateProviderCatalogUi } from '@openAwork/shared-ui';
 import { useUIStateStore } from '../../../stores/ui/uiState.js';
@@ -41,6 +42,7 @@ interface UseSettingsDataOptions {
   token: string | null;
   providersRef: React.RefObject<AIProviderRef[]>;
   setProviders: React.Dispatch<React.SetStateAction<AIProviderRef[]>>;
+  setUpstreamPrefixRules: (rules: UpstreamPrefixRuleRef[]) => void;
   applyServerDefaults: (
     input: {
       activeSelection?: ActiveSelectionRef | null;
@@ -76,6 +78,7 @@ export function useSettingsData({
   token,
   providersRef,
   setProviders,
+  setUpstreamPrefixRules,
   applyServerDefaults,
   loadDevLogs,
   loadWorkers,
@@ -168,7 +171,11 @@ export function useSettingsData({
           imageGenerationDefaults?: ImageGenerationDefaultsRef | null;
           subagentModelPolicy?: SubagentModelPolicyRef | null;
           subagentLimits?: SubagentLimitsRef | null;
+          upstreamPrefixRules?: UpstreamPrefixRuleRef[] | null;
         };
+        if (typed.upstreamPrefixRules) {
+          setUpstreamPrefixRules(typed.upstreamPrefixRules);
+        }
         if (typed.providers) {
           // `providersRef` 是 hook 参数，直接写 .current 属「修改 hook 参数」，
           // 会让本 hook 整体退出 React Compiler 优化（见 utils/ref/ref-current.ts）。
@@ -310,6 +317,7 @@ export function useSettingsData({
     loadWorkers,
     // 工作区切换后权限规则面板必须重新指向新根，否则面板显示的是上一个工作区的规则。
     permissionRulesWorkspaceRoot,
+    setUpstreamPrefixRules,
     token,
   ]);
 

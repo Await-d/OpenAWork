@@ -6,6 +6,7 @@ import type {
   ActiveSelectionRef,
   ImageGenerationDefaultsRef,
   UpstreamModelItem,
+  UpstreamPrefixRuleRef,
 } from '@openAwork/shared-ui';
 import { canRemoveProvider } from '@openAwork/shared-ui';
 import { createRandomUuid } from '@openAwork/web-client';
@@ -223,6 +224,18 @@ export function useProviderMutations({
       return next;
     });
   }
+  function handleUpdateProviderUpstreamPrefixRules(
+    providerId: string,
+    rules: UpstreamPrefixRuleRef[],
+  ) {
+    persistModelMutation(
+      (prev) =>
+        prev.map((provider) =>
+          provider.id === providerId ? { ...provider, upstreamPrefixRules: rules } : provider,
+        ),
+      'failed to save provider upstream prefix rules',
+    );
+  }
   function handleToggleModel(providerId: string, modelId: string) {
     persistModelMutation(
       (prev) => toggleProviderModel(prev, providerId, modelId),
@@ -280,6 +293,7 @@ export function useProviderMutations({
     handleEditProvider,
     handleToggleProvider,
     handleRemoveProvider,
+    handleUpdateProviderUpstreamPrefixRules,
     handleToggleModel,
     handleAddModel,
     handleUpdateModel,

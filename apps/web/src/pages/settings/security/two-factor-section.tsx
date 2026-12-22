@@ -656,7 +656,7 @@ export function TwoFactorSection() {
               </span>
               <span style={{ fontSize: 11, color: 'var(--fg-muted)', lineHeight: 1.6 }}>
                 开启后，从其它设备或其它 IP 登录且账号尚未绑定时，会先被引导完成绑定才能进入。
-                已绑定账号无论从哪里登录都会要求动态码，与该开关无关。
+                已绑定账号从非可信来源登录时要求动态码，与该开关无关；本机或可信白名单来源免动态码。
               </span>
             </span>
           </label>
@@ -688,7 +688,8 @@ export function TwoFactorSection() {
               可信来源白名单
             </span>
             <span style={{ fontSize: 11, color: 'var(--fg-muted)', lineHeight: 1.6 }}>
-              命中这些地址的访问被<strong>视同本机</strong>：登录不会触发上面的「非本机需先绑定」，
+              命中这些地址的访问被<strong>视同本机</strong>
+              ：登录不再要求动态验证码（已启用两步验证时也一样），
               关闭两步验证也不再要求验证码。每行一条，支持网段（192.168.1.0/24）或单个地址
               （10.0.0.5）；留空表示只信任本机。只填自己控制的内网网段。
             </span>

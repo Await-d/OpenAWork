@@ -121,7 +121,7 @@ function SessionAutoDeleteBody({ snapshot, save, preview, run }: BodyProps) {
     // 终端心跳一起停住）、脱离主题，且在 Tauri WebView 里表现不一致。
     const confirmed = await confirmAction({
       title: '执行自动清理',
-      description: `将按已保存的配置清理超过 ${snapshot.settings.idleDays} 天未活动的会话，删除后不可恢复。工作区里的文件与代码不受影响。`,
+      description: `将按已保存的配置清理超过 ${snapshot.settings.idleDays} 天未活动的会话，删除后不可恢复。已置顶（固定）的会话会被跳过。工作区里的文件与代码不受影响。`,
       confirmLabel: '开始清理',
       tone: 'danger',
     });
@@ -189,6 +189,7 @@ export function SessionAutoDeleteSection() {
         <p className="session-auto-delete__hint">
           定期删除超过保留天数没有任何活动的会话，并回收它们的过程日志、附件与磁盘残留。 只删除
           OpenAWork 自己记录的会话数据，<strong>不会改动工作区里的任何文件</strong>。
+          已置顶（固定）的会话会被跳过，不会进入清理候选。
         </p>
       </header>
       {!token ? <p role="status">登录后可配置会话自动清理。</p> : null}

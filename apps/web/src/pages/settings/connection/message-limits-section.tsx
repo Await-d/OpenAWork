@@ -12,7 +12,9 @@ export function MessageLimitsSection() {
   return (
     <section className="message-limits" aria-labelledby="message-limits-title">
       <h3 id="message-limits-title">消息字符上限</h3>
-      <p>设置当前网关每条消息可发送的字符数，对所有会话生效。</p>
+      <p>
+        设置每条消息内联发送的字符数上限，对所有会话生效。超过上限的长消息会自动转为工作区文件索引发送（模型按需读取原文）；超过硬上限仍会被拒绝。
+      </p>
       {!token ? <p role="status">登录后可查看当前配置。</p> : null}
       {token && limits.loading ? <p role="status">正在读取消息字符上限…</p> : null}
       {limits.error ? (
@@ -89,7 +91,8 @@ function MessageLimitsForm({
       </div>
       <p id="message-limits-help">
         范围 {snapshot.minChars.toLocaleString()}–{snapshot.hardMaxChars.toLocaleString()}，默认{' '}
-        {snapshot.defaultMaxChars.toLocaleString()}。恢复默认值后需点击保存。
+        {snapshot.defaultMaxChars.toLocaleString()}
+        。超过上限但未超硬上限的输入会转成文件索引，不再拒绝发送。恢复默认值后需点击保存。
       </p>
       {!snapshot.canEdit ? <p>当前账号仅可查看，请联系管理员修改。</p> : null}
       <p id="message-limits-validation" role={validation ? 'alert' : undefined}>

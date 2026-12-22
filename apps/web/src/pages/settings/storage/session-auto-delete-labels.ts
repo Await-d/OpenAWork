@@ -3,6 +3,7 @@ import type { SessionAutoDeleteSweepResult } from '@openAwork/web-client';
 /** 跳过原因的展示顺序与中文说明（顺序 = 用户最可能关心的先后）。 */
 export const SKIP_REASON_LABELS: ReadonlyArray<{ key: string; label: string }> = [
   { key: 'treeNotExpired', label: '树内仍有会话未到期' },
+  { key: 'treePinned', label: '树内有会话已置顶（固定）' },
   { key: 'treeNotIdle', label: '树内有会话仍在运行' },
   { key: 'treePendingInteraction', label: '树内有待审批或待回答' },
   { key: 'treeRuntimeThread', label: '树内有活跃运行线程' },

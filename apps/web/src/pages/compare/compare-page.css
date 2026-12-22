@@ -1,11 +1,44 @@
 .compare-page {
+  /* 页面自身作为容器查询的测量对象：fusion 布局下侧栏固定占 353px，视口断点
+   * 与真实可用宽度脱节（768 视口内容区仅 415px）；同时根容器需要自己承担滚动。 */
+  container-type: inline-size;
+  container-name: compare-page;
   display: flex;
   flex-direction: column;
   gap: 18px;
+  flex: 0 1 auto;
+  width: 100%;
+  max-width: 1680px;
+  margin-inline: auto;
+  height: 100%;
+  overflow-y: auto;
+  overflow-x: hidden;
   padding: 20px 24px 40px;
-  min-height: 100%;
   box-sizing: border-box;
   color: var(--fg-strong);
+}
+
+/* 本页页头位于内容区内（不是全局固定顶栏），覆盖 `.page-header` 的 44px 定高、
+ * 背景与底边：副标题和模式切换 tabs 需要随内容撑开 / 换行。 */
+.compare-page > * {
+  flex-shrink: 0;
+}
+
+.compare-page .page-header {
+  height: auto;
+  min-height: 44px;
+  padding: 0;
+  border-bottom: none;
+  background: transparent;
+  align-items: flex-start;
+  justify-content: flex-start;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+}
+
+.compare-page .page-header > div {
+  flex: 1 1 260px;
+  min-width: 0;
 }
 
 .compare-subtitle {
@@ -14,6 +47,7 @@
   font-size: 12px;
   line-height: 1.7;
   max-width: 860px;
+  overflow-wrap: anywhere;
 }
 
 .compare-form {
@@ -24,12 +58,14 @@
   border: 1px solid var(--border-default);
   border-radius: 12px;
   background: var(--bg-overlay);
+  min-width: 0;
 }
 
 .compare-field {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  min-width: 0;
   font-size: 12px;
 }
 
@@ -82,7 +118,7 @@
 
 .compare-params {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr));
   gap: 10px;
 }
 
@@ -90,13 +126,15 @@
   display: flex;
   flex-direction: column;
   gap: 4px;
+  min-width: 0;
   font-size: 11px;
   color: var(--fg-muted);
+  overflow-wrap: anywhere;
 }
 
 .compare-models {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(260px, 100%), 1fr));
   gap: 8px;
   max-height: 260px;
   overflow-y: auto;
@@ -107,6 +145,7 @@
   display: flex;
   align-items: flex-start;
   gap: 8px;
+  min-width: 0;
   padding: 8px 10px;
   border: 1px solid var(--border-subtle);
   border-radius: 8px;
@@ -143,6 +182,7 @@
 }
 
 .compare-model__price {
+  flex-shrink: 0;
   font-size: 10px;
   color: var(--fg-muted);
   white-space: nowrap;
@@ -151,7 +191,9 @@
 .compare-hint {
   margin: 0;
   font-size: 12px;
+  line-height: 1.6;
   color: var(--fg-muted);
+  overflow-wrap: anywhere;
 }
 
 .compare-error {
@@ -162,10 +204,12 @@
   color: var(--danger);
   font-size: 12px;
   line-height: 1.6;
+  overflow-wrap: anywhere;
 }
 
 .compare-actions {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: 8px;
 }
@@ -179,6 +223,7 @@
   border: 1px solid var(--border-default);
   background: var(--bg-surface);
   color: var(--fg-strong);
+  white-space: nowrap;
 }
 
 .compare-btn:disabled {
@@ -201,6 +246,7 @@
   display: flex;
   flex-direction: column;
   gap: 10px;
+  min-width: 0;
 }
 
 .compare-results__summary {
@@ -209,6 +255,7 @@
   gap: 8px 14px;
   font-size: 12px;
   color: var(--fg-default);
+  overflow-wrap: anywhere;
 }
 
 .compare-results__note {
@@ -216,11 +263,12 @@
   font-size: 11px;
   color: var(--fg-muted);
   line-height: 1.6;
+  overflow-wrap: anywhere;
 }
 
 .compare-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr));
   gap: 12px;
   align-items: start;
 }
@@ -248,6 +296,7 @@
   align-items: flex-start;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
 }
 
 .compare-card__title {
@@ -256,6 +305,7 @@
   gap: 2px;
   font-size: 13px;
   min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .compare-card__title span {
@@ -264,6 +314,7 @@
 }
 
 .compare-status {
+  flex-shrink: 0;
   font-size: 10px;
   font-weight: 700;
   padding: 2px 7px;
@@ -291,6 +342,7 @@
   gap: 4px 10px;
   font-size: 11px;
   color: var(--fg-muted);
+  overflow-wrap: anywhere;
 }
 
 .compare-card__error {
@@ -301,6 +353,7 @@
   color: var(--danger);
   font-size: 12px;
   line-height: 1.6;
+  overflow-wrap: anywhere;
 }
 
 .compare-card__text {
@@ -333,25 +386,17 @@
   color: var(--danger);
 }
 
+/* 基准输出标记走正常文档流：绝对定位在右下角会盖住 `compare-card__text` 的末行文字。 */
 .compare-card__reference {
-  position: absolute;
-  right: 12px;
-  bottom: 8px;
+  align-self: flex-end;
   font-size: 10px;
   color: var(--fg-muted);
 }
 
-@media (max-width: 640px) {
-  .compare-page {
-    padding: 14px 12px 32px;
-  }
-  .compare-grid {
-    grid-template-columns: 1fr;
-  }
-}
-
 .compare-mode-tabs {
   display: inline-flex;
+  flex-wrap: wrap;
+  max-width: 100%;
   gap: 6px;
   margin-top: 12px;
   padding: 3px;
@@ -369,6 +414,7 @@
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
+  white-space: nowrap;
 }
 
 .compare-mode-tab[data-active='true'] {
@@ -385,6 +431,7 @@
   display: flex;
   flex-direction: column;
   gap: 10px;
+  min-width: 0;
   padding: 12px;
   border: 1px solid var(--border-subtle);
   border-radius: 9px;
@@ -414,11 +461,14 @@
   display: flex;
   align-items: center;
   gap: 10px;
+  min-width: 0;
   font-size: 12px;
   color: var(--fg-muted);
 }
 
 .compare-competition-history select {
+  flex: 1 1 auto;
+  min-width: 0;
   max-width: 420px;
 }
 
@@ -427,6 +477,7 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 10px;
+  min-width: 0;
 }
 
 .compare-competition-checkbox {
@@ -485,6 +536,12 @@
   grid-template-columns: 22px minmax(0, 1fr) auto;
   gap: 6px;
   align-items: center;
+  min-width: 0;
+}
+
+.compare-competition-files li > span:last-child {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
 
 .compare-competition-files__status {
@@ -527,6 +584,7 @@
 }
 
 .compare-link-btn {
+  flex-shrink: 0;
   border: none;
   background: transparent;
   padding: 2px 4px;
@@ -540,4 +598,74 @@
   font-size: 11px;
   font-weight: 700;
   color: var(--accent);
+}
+
+/* ── 容器响应式（按页面真实可用宽度） ─────────────────────────── */
+
+/* 手机宽度：收紧内边距、价格换行、历史选择器竖排、主操作占满整行便于触控。 */
+@container compare-page (max-width: 520px) {
+  .compare-form {
+    padding: 12px;
+  }
+
+  .compare-competition-config {
+    padding: 10px;
+  }
+
+  .compare-model {
+    flex-wrap: wrap;
+  }
+
+  .compare-model__name {
+    flex: 1 1 calc(100% - 26px);
+  }
+
+  .compare-model__price {
+    flex: 1 1 100%;
+    padding-left: 24px;
+    white-space: normal;
+  }
+
+  .compare-competition-history {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+  }
+
+  .compare-competition-history select {
+    max-width: none;
+    width: 100%;
+  }
+
+  .compare-actions > .compare-btn {
+    flex: 1 1 100%;
+  }
+
+  .compare-card__text {
+    max-height: 260px;
+  }
+}
+
+/* 触控设备：放大按钮命中区（按 pointer 能力而不是宽度，平板同样受益）。 */
+@media (hover: none), (pointer: coarse) {
+  .compare-btn {
+    min-height: 40px;
+  }
+
+  .compare-mode-tab {
+    min-height: 38px;
+    padding: 8px 14px;
+  }
+
+  .compare-link-btn {
+    min-height: 36px;
+    padding: 6px 8px;
+  }
+}
+
+/* 手机视口收紧页面留白（根容器自身不是自己的容器后代，只能用视口断点）。 */
+@media (max-width: 767px) {
+  .compare-page {
+    padding: 14px 12px 32px;
+  }
 }

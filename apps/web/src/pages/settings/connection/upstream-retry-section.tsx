@@ -78,7 +78,7 @@ export function UpstreamRetrySection({
         <span style={{ color: 'var(--fg-muted)', fontSize: 11, lineHeight: 1.4 }}>
           <span style={{ whiteSpace: 'nowrap' }}>0 次</span>表示遇到上游错误后立即停止； 最多可设
           <span style={{ whiteSpace: 'nowrap' }}>10 次</span>（首次失败后最多再尝试
-          <span style={{ whiteSpace: 'nowrap' }}>10 次</span>，间隔固定 2 秒）。
+          <span style={{ whiteSpace: 'nowrap' }}>10 次</span>，间隔固定 5 秒）。
         </span>
         <button
           type="button"

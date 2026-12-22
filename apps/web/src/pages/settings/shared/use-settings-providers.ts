@@ -5,6 +5,7 @@ import type {
   AIProviderRef,
   ActiveSelectionRef,
   ImageGenerationDefaultsRef,
+  UpstreamPrefixRuleRef,
 } from '@openAwork/shared-ui';
 import { logger } from '../../../utils/log/logger.js';
 import { writeRefCurrent } from '../../../utils/ref/ref-current.js';
@@ -51,6 +52,9 @@ async function runSaveDefaultModelSettingsOnce(ctx: {
 export function useSettingsProviders({ gatewayUrl, token }: UseSettingsProvidersOptions) {
   const [providers, setProviders] = useState<AIProviderRef[]>([]);
   const providersRef = useRef<AIProviderRef[]>(providers);
+  const [upstreamPrefixRules, setUpstreamPrefixRules] = useState<UpstreamPrefixRuleRef[]>([]);
+  const upstreamPrefixRulesRef = useRef<UpstreamPrefixRuleRef[]>(upstreamPrefixRules);
+  const upstreamPrefixRulesLoadedRef = useRef(false);
   const normalizeProviderSelection = useCallback(
     (selection: ActiveSelectionRef) =>
       normalizeActiveSelectionProviders(selection, providersRef.current),
@@ -90,6 +94,10 @@ export function useSettingsProviders({ gatewayUrl, token }: UseSettingsProviders
     providersRef.current = providers;
   }, [providers]);
 
+  useEffect(() => {
+    upstreamPrefixRulesRef.current = upstreamPrefixRules;
+  }, [upstreamPrefixRules]);
+
   const saveProviders = useCallback(
     async (
       nextProviders?: AIProviderRef[],
@@ -120,20 +128,28 @@ export function useSettingsProviders({ gatewayUrl, token }: UseSettingsProviders
       providerSaveSeqRef.current = requestSeq;
 
       const runSave = async () => {
-        const data = (await createSettingsClient(gatewayUrl).putProviders(token, {
+        // 在 GET /settings/providers 返回之前（例如首次加载完成前就增删 provider），
+        // 不发送 upstreamPrefixRules：服务端省略该字段时保留已存值 / 默认规则，
+        // 避免本地初始空数组把用户已保存的规则误清空。
+        const payload = {
           providers: next,
           activeSelection: nextSel,
           defaultThinking: nextThinking,
           imageGenerationDefaults: nextImageGenerationDefaults,
           subagentModelPolicy: subagentModelPolicyRef.current,
           subagentLimits: subagentLimitsRef.current,
-        })) as {
+          ...(upstreamPrefixRulesLoadedRef.current
+            ? { upstreamPrefixRules: upstreamPrefixRulesRef.current }
+            : {}),
+        };
+        const data = (await createSettingsClient(gatewayUrl).putProviders(token, payload)) as {
           providers?: AIProviderRef[];
           activeSelection?: ActiveSelectionRef;
           defaultThinking?: ThinkingDefaultsRef;
           imageGenerationDefaults?: ImageGenerationDefaultsRef;
           subagentModelPolicy?: SubagentModelPolicyRef;
           subagentLimits?: SubagentLimitsRef;
+          upstreamPrefixRules?: UpstreamPrefixRuleRef[];
           error?: string;
         };
 
@@ -144,6 +160,11 @@ export function useSettingsProviders({ gatewayUrl, token }: UseSettingsProviders
         if (data.providers) {
           providersRef.current = data.providers;
           setProviders(data.providers);
+        }
+        if (data.upstreamPrefixRules) {
+          upstreamPrefixRulesLoadedRef.current = true;
+          upstreamPrefixRulesRef.current = data.upstreamPrefixRules;
+          setUpstreamPrefixRules(data.upstreamPrefixRules);
         }
         applyServerDefaults(
           {
@@ -178,6 +199,37 @@ export function useSettingsProviders({ gatewayUrl, token }: UseSettingsProviders
       subagentLimitsRef,
       subagentModelPolicyRef,
       token,
+      upstreamPrefixRulesLoadedRef,
+      upstreamPrefixRulesRef,
+    ],
+  );
+
+  const applyServerUpstreamPrefixRules = useCallback((rules: UpstreamPrefixRuleRef[]) => {
+    upstreamPrefixRulesLoadedRef.current = true;
+    upstreamPrefixRulesRef.current = rules;
+    setUpstreamPrefixRules(rules);
+  }, []);
+
+  const handleUpdateGlobalUpstreamPrefixRules = useCallback(
+    (rules: UpstreamPrefixRuleRef[]) => {
+      upstreamPrefixRulesLoadedRef.current = true;
+      upstreamPrefixRulesRef.current = rules;
+      setUpstreamPrefixRules(rules);
+      void saveProviders(
+        providersRef.current,
+        savedActiveSelectionRef.current,
+        savedDefaultThinkingRef.current,
+        savedImageGenerationDefaultsRef.current,
+        { syncDraft: false, syncSaved: true },
+      ).catch((error: unknown) => {
+        logger.error('failed to save upstream prefix rules', error);
+      });
+    },
+    [
+      saveProviders,
+      savedActiveSelectionRef,
+      savedDefaultThinkingRef,
+      savedImageGenerationDefaultsRef,
     ],
   );
 
@@ -276,6 +328,7 @@ export function useSettingsProviders({ gatewayUrl, token }: UseSettingsProviders
     handleRemoveModel,
     handleImportUpstreamModels,
     handleBatchUpdateModels,
+    handleUpdateProviderUpstreamPrefixRules,
   } = useProviderMutations({
     providersRef,
     setProviders,
@@ -289,6 +342,10 @@ export function useSettingsProviders({ gatewayUrl, token }: UseSettingsProviders
     providers,
     setProviders,
     providersRef,
+    upstreamPrefixRules,
+    setUpstreamPrefixRules: applyServerUpstreamPrefixRules,
+    handleUpdateGlobalUpstreamPrefixRules,
+    handleUpdateProviderUpstreamPrefixRules,
     applyServerDefaults,
     activeSelection,
     defaultThinking,
