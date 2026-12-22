@@ -3,6 +3,7 @@ import type { DispatchDraftInput } from '@openAwork/shared';
 import { ApiError } from '../infra/error-response.js';
 import { getChatProvider, getProviderForSelection } from '../provider/provider-catalog.js';
 import { resolveModelRouteFromProvider } from '../provider/model-router.js';
+import { loadGlobalUpstreamPrefixRules } from '../provider/upstream-prefix-rules-store.js';
 import { runUpstreamGenerate } from '../v2-runtime/upstream/run-upstream-generate.js';
 import { dispatchPlanningOutput } from './dispatch-contract.js';
 import { readDispatchHistory, type DispatchJob } from './dispatch-queue.js';
@@ -21,7 +22,12 @@ export class DispatchModelUnavailable extends Error {}
 async function resolveRoute(owner: string, selection: DispatchSelection) {
   const selected = await getProviderForSelection(owner, selection, { fallbackToChat: false });
   if (!selected) throw new DispatchModelUnavailable('派工模型不可用。');
-  return resolveModelRouteFromProvider(selected.provider, selected.modelId, { temperature: 1 });
+  return resolveModelRouteFromProvider(
+    selected.provider,
+    selected.modelId,
+    { temperature: 1 },
+    { globalUpstreamPrefixRules: loadGlobalUpstreamPrefixRules(owner) },
+  );
 }
 
 async function generate(

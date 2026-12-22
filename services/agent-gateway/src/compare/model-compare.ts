@@ -20,6 +20,7 @@ import { TEXT_CHARS_PER_TOKEN } from '@openAwork/shared';
 import { Effect } from 'effect';
 import { getCatalog, getProviderForSelection } from '../provider/provider-catalog.js';
 import { resolveModelRouteFromProvider } from '../provider/model-router.js';
+import { loadGlobalUpstreamPrefixRules } from '../provider/upstream-prefix-rules-store.js';
 import { runUpstreamGenerate } from '../v2-runtime/upstream/run-upstream-generate.js';
 
 export const COMPARE_MAX_CANDIDATES = 4;
@@ -235,11 +236,16 @@ export const defaultCompareModelRunner: CompareModelRunner = async (input) => {
   if (!selected) {
     throw new CompareModelUnavailableError(input.candidate.providerId, input.candidate.modelId);
   }
-  const route = resolveModelRouteFromProvider(selected.provider, selected.modelId, {
-    temperature: input.temperature,
-    maxTokens: input.maxOutputTokens,
-    ...(input.system ? { systemPrompt: input.system } : {}),
-  });
+  const route = resolveModelRouteFromProvider(
+    selected.provider,
+    selected.modelId,
+    {
+      temperature: input.temperature,
+      maxTokens: input.maxOutputTokens,
+      ...(input.system ? { systemPrompt: input.system } : {}),
+    },
+    { globalUpstreamPrefixRules: loadGlobalUpstreamPrefixRules(input.userId) },
+  );
   const result = await Effect.runPromise(
     runUpstreamGenerate({
       providerType: route.providerType ?? 'openai',

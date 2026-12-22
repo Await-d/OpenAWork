@@ -262,7 +262,7 @@ const TEAM_WORKFLOW_ROLE_RECORDS: readonly BuiltInPromptRecord[] = WORKFLOW_ROLE
     definePrompt(
       `team-workflow-role.${role}`,
       'team-role',
-      `模板驱动角色合同（runner 由 OPENAWORK_TEAM_WORKFLOW_DRIVEN=1 控制）：${role}`,
+      `五层共享角色合同（角色适配矩阵与能力摘要共用）：${role}`,
       'handoff/workflow/role-prompts.ts#WORKFLOW_ROLE_PROMPTS',
       WORKFLOW_ROLE_PROMPTS[role],
       '1.0.0',
@@ -372,7 +372,7 @@ const INTERNAL_SPECIALIST_RECORDS: readonly BuiltInPromptRecord[] = [
     'handoff reviewer 的用户消息角色指令与结构化审查协议。',
     'handoff/runner/role-instructions.ts#PM1_REVIEWER_ROLE_INSTRUCTION',
     PM1_REVIEWER_ROLE_INSTRUCTION,
-    '1.0.0',
+    '1.1.0',
   ),
   definePrompt(
     'internal.pm2-plan-fix',
@@ -650,8 +650,8 @@ export const BUILT_IN_ROLE_PROMPT_BASELINES: Readonly<
     sha256: '40af476d7931b63d60b0c072999a39eaac2fca9983828f991323c3e9e38c9b03',
   },
   'internal.pm1-reviewer-protocol': {
-    version: '1.0.0',
-    sha256: 'ff38479784155da4cf330d6f8be00466f8b96c9e5365d15e9d6512ebedf336a5',
+    version: '1.1.0',
+    sha256: '429047de4ec25bda12ff87ea9ff10939b7e76cbe7ac2777ff2e7609fdc9aa070',
   },
   'internal.pm2-plan-fix': {
     version: '1.0.0',

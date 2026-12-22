@@ -22,7 +22,12 @@
 
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
-import { isPrimaryAdminUser, requireAuth, type JwtPayload } from '../infra/auth.js';
+import {
+  acceptEmptyJsonBody,
+  isPrimaryAdminUser,
+  requireAuth,
+  type JwtPayload,
+} from '../infra/auth.js';
 import { parseBody } from '../infra/parse-request.js';
 import {
   applySessionAutoDeleteSchedule,
@@ -99,7 +104,9 @@ export async function registerSettingsSessionAutoDeleteRoutes(app: FastifyInstan
 
   app.post(
     '/settings/session-auto-delete/run',
-    { onRequest: [requireAuth] },
+    // 该端点不读请求体；容忍客户端多带的 `Content-Type: application/json`（无 body），
+    // 否则 Fastify 会在进 handler 前以 FST_ERR_CTP_EMPTY_JSON_BODY 拒绝（同 /auth/2fa/setup）。
+    { onRequest: [requireAuth], preParsing: acceptEmptyJsonBody },
     async (request, reply) => {
       if (!requirePrimaryAdmin(request, reply)) return reply;
       const { config } = resolveSessionAutoDeleteConfigWithSource();

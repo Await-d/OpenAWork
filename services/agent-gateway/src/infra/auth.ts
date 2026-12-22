@@ -389,7 +389,7 @@ function describeSecondFactorFailure(reason: VerifyTotpFailure): string {
  * 实现用 `preParsing` 把 payload 替换成字面量 `"null"`：该路由不读 body，丢弃任何
  * 传入内容无副作用，而 `null` 能让 JSON 解析器正常返回而不是抛错。
  */
-const acceptEmptyJsonBody = async (): Promise<Readable> => Readable.from(['null']);
+export const acceptEmptyJsonBody = async (): Promise<Readable> => Readable.from(['null']);
 
 async function authPlugin(app: FastifyInstance): Promise<void> {
   await app.register(jwtPlugin, {

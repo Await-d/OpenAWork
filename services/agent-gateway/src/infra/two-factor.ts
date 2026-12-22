@@ -156,23 +156,28 @@ export function getTwoFactorState(userId: string): TwoFactorState | null {
 /**
  * 策略判定（纯函数，无 IO）。
  *
- * 三条规则，顺序不可调换：
- * 1. **已启用就必须验码**，与来源无关——本机也一样。否则「在本机就能绕过 2FA」
- *    会让 2FA 只挡住远程攻击者，而本机的恶意脚本/共用电脑反而成为最弱点。
- * 2. 未启用 + 策略开启 + 非本机 → 必须先绑定。这是用户要求的「远程访问需要开启」。
- * 3. 其余放行。
+ * 规则，顺序不可调换：
+ * 1. **可信来源直接放行**（`isLocal` 由调用方传入 `isTrustedSource`：本机回环或
+ *    可信来源白名单）。白名单的语义就是「这些来源视同本机、免两步验证」，因此
+ *    已绑定账号从可信来源登录也不再要求动态码。若把已启用分支放在前面，白名单在
+ *    已启用 2FA 的账号上完全没有可观察效果——现场表现就是「白名单配了没用」。
+ * 2. 非可信来源 + 已启用 → 必须验码。
+ * 3. 非可信来源 + 未启用 + 远程策略开启 → 必须先绑定（用户要求的「远程访问需要开启」）。
+ * 4. 其余放行。
  *
- * 注意规则 1 与「桌面端本机免密登录」不冲突：那条路径（`/auth/desktop-default`）
- * 压根不走本函数，它由 `X-OpenAWork-Desktop-Auth` 令牌认证，语义是「本机进程
- * 已认证」，刻意保留为验证器丢失时的自助恢复通道。
+ * 注意与「桌面端本机免密登录」不冲突：那条路径（`/auth/desktop-default`）压根
+ * 不走本函数，它由 `X-OpenAWork-Desktop-Auth` 令牌认证，语义是「本机进程已认证」，
+ * 刻意保留为验证器丢失时的自助恢复通道。
  */
 export function resolveTwoFactorPolicy(input: {
   enabled: boolean;
   requireForRemote: boolean;
+  /** 本次请求是否来自本机回环或可信来源白名单。 */
   isLocal: boolean;
 }): TwoFactorPolicy {
+  if (input.isLocal) return 'allow';
   if (input.enabled) return 'verify-totp';
-  if (input.requireForRemote && !input.isLocal) return 'enforce-setup';
+  if (input.requireForRemote) return 'enforce-setup';
   return 'allow';
 }
 

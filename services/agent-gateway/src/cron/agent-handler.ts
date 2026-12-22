@@ -170,6 +170,9 @@ function createCronExecutionSession(job: CronJobRecord): string {
   const metadata = {
     source: 'cron',
     cronJobId: job.id,
+    // Bot 的 schedule 触发器创建的 cron 任务：执行会话必须带 botId，Bot Home 才能看到
+    // 定时执行的现场（`getBotHome` 按 `metadata.botId` 归属会话）。
+    ...(job.bot_id ? { botId: job.bot_id } : {}),
     ...(job.working_folder ? { workingDirectory: job.working_folder } : {}),
     // 建会话即写入本轮生效的思考档位（与 `resolveCronThinkingRequest` 同源，
     // 两处口径必须一致）。两个理由：
@@ -251,9 +254,9 @@ function markCronChannelSession(sessionId: string, job: CronJobRecord): void {
   try {
     sqliteRun(
       `UPDATE sessions
-          SET metadata_json = json_set(metadata_json, '$.cronJobId', ?, '$.isCronExecution', 1)
+          SET metadata_json = json_set(metadata_json, '$.cronJobId', ?, '$.isCronExecution', 1${job.bot_id ? ", '$.botId', ?" : ''})
         WHERE id = ? AND user_id = ?`,
-      [job.id, sessionId, job.user_id],
+      job.bot_id ? [job.id, job.bot_id, sessionId, job.user_id] : [job.id, sessionId, job.user_id],
     );
   } catch (error) {
     // 标记失败不影响执行（它只服务未来的清理策略与排查）。

@@ -14,16 +14,16 @@ export const MAX_UPSTREAM_STREAM_MAX_RETRIES = MAX_UPSTREAM_RETRY_MAX_RETRIES;
  *
  * 旧实现用指数退避（2s → 4s → 8s → 16s）：第三次、第四次重试要干等 8s / 16s，
  * 用户体感是「卡住不动」。现在每次重试都等同一个间隔，行为可预期；零可见输出时
- * 总等待窗口 = (maxRetries + NO_VISIBLE_OUTPUT_EXTRA_RETRIES) × 2s。
+ * 总等待窗口 = (maxRetries + NO_VISIBLE_OUTPUT_EXTRA_RETRIES) × 5s。
  */
-export const UPSTREAM_STREAM_RETRY_INTERVAL_MS = 2_000;
+export const UPSTREAM_STREAM_RETRY_INTERVAL_MS = 5_000;
 
 /**
  * 「本轮还什么都没让用户看到」时额外给的韧性重试次数。
  *
  * 语义与设置项 `upstreamRetryMaxRetries` **不冲突**：设置项表达的是「基础重试次数」，
  * 这里是产品保证——用户一个字都没看到就被打断，重新要一次比把错误摊给他更有价值。
- * 固定间隔下额外一次只把窗口从 10s 拉到 12s（默认 5 次时），不会让「上游真的挂了」的场景无限等待。
+ * 固定间隔下额外一次只把窗口从 25s 拉到 30s（默认 5 次时），不会让「上游真的挂了」的场景无限等待。
  */
 export const NO_VISIBLE_OUTPUT_EXTRA_RETRIES = 1;
 

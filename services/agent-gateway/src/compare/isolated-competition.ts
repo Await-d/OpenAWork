@@ -8,16 +8,19 @@
  * - 复用 WT-05 `provisionWorktree`（自动创建 worktree + `.worktreeinclude`）与会话流
  *   `runSessionInBackground`，不另起一套执行引擎；
  * - 每个候选独立 worktree / 会话 / AbortController；单候选失败 / 超时不影响其它候选；
- * - 竞赛记录与 diff 保存在进程内（与只读对比的 activeCompareRuns 同风格），重启后
- *   历史记录丢失但 worktree 与分支保留，可由用户手动清理；
+ * - 竞赛记录与 diff 持久化在 `compare_competitions`（每次状态变化 upsert 快照 JSON）；
+ *   重启后仍可列出 / 选优合并 / 清理（worktree 与分支本就在磁盘上）。重启前仍在
+ *   `running` 的记录已无执行循环，读到时收敛为 `failed`（不自动重跑）；进程内 Map
+ *   作为热路径缓存；
  * - 合并前要求主仓库无未提交改动；冲突时 `git merge --abort` 回滚，绝不留下半合并状态。
  */
 
 import { randomUUID } from 'node:crypto';
 import { promises as fsp } from 'node:fs';
+import { calculateTokenUsageCost } from '@openAwork/agent-core';
 import { basename, dirname } from 'node:path';
 import { logGatewayWarn } from '../infra/gateway-logger.js';
-import { sqliteRun } from '../infra/db.js';
+import { sqliteAll, sqliteGet, sqliteRun } from '../infra/db.js';
 import { listSessionMessagesV2 } from '../message/message-v2-adapter.js';
 import { runSessionInBackground } from '../routes/stream-runtime.js';
 import { SessionWorktreeError } from '../session/session-worktree.js';
@@ -28,6 +31,10 @@ import { isGitCommandError, type GitRunner } from '../workspace/git/types.js';
 import { validateWorkspacePath } from '../workspace/workspace-paths.js';
 import { readWorktreeIncludeConfig } from '../workspace/worktree-include.js';
 import { listCompareModelOptions, type CompareModelOption } from './model-compare.js';
+import {
+  acquireCompetitionCrossProcessLock,
+  CompetitionLockBusyError,
+} from './competition-operation-lock.js';
 
 export const COMPETITION_MAX_CANDIDATES = 4;
 export const COMPETITION_DEFAULT_TIMEOUT_MS = 10 * 60_000;
@@ -90,6 +97,11 @@ export interface CompetitionCandidateState extends CompetitionCandidateInput {
   resultText: string | null;
   error: string | null;
   durationMs: number;
+  /** 运行期按用量事件累计的已知成本（USD）；模型无价格时为 null */
+  costUsd: number | null;
+  /** 输入/输出单价（USD / 百万 token），用于实时成本熔断计算 */
+  inputPricePerMillion: number | null;
+  outputPricePerMillion: number | null;
   diff: CompetitionDiffSummary | null;
   startedAt: string | null;
   completedAt: string | null;
@@ -106,6 +118,12 @@ export interface CompetitionRecord {
   system: string | null;
   permissionMode: CompetitionPermissionMode;
   timeoutMs: number;
+  /** 竞赛级成本预算（USD）；null 表示不限，超预算时实时中止所有运行中候选 */
+  maxCostUsd: number | null;
+  /** 所有候选累计的已知成本（USD，仅对有价格的模型计入） */
+  totalCostUsd: number;
+  /** 取消后自动清理各候选 worktree / 分支 */
+  cleanupOnCancel: boolean;
   status: CompetitionStatus;
   error: string | null;
   cancelRequested: boolean;
@@ -161,6 +179,15 @@ export interface CompetitionCandidateRunInput {
   modelId: string;
   permissionMode: CompetitionPermissionMode;
   signal: AbortSignal;
+  /** 候选运行期每轮用量事件（用于实时成本累计与预算熔断）；可选 */
+  onUsage?: (usage: CompetitionUsageEvent) => void;
+}
+
+export interface CompetitionUsageEvent {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
 }
 
 export interface CompetitionCandidateRunOutput {
@@ -198,6 +225,8 @@ export interface StartIsolatedCompetitionInput {
   baseRef?: string;
   timeoutMs?: number;
   permissionMode?: CompetitionPermissionMode;
+  maxCostUsd?: number;
+  cleanupOnCancel?: boolean;
   deps?: CompetitionDeps;
 }
 
@@ -213,12 +242,17 @@ interface CompetitionEntry {
   controller: AbortController;
   baseCommit: string;
   done: Promise<void>;
+  /** 实时成本预算是否已触发熔断（中止全部运行中候选） */
+  budgetExceeded?: boolean;
 }
 
 const competitionsById = new Map<string, CompetitionEntry>();
 
 // 同一竞赛 / 同一仓库上的 choose 与 cleanup 可能同时操作主仓库（git merge /
 // git worktree remove / branch -D），必须串行化；冲突时以 409 快速失败。
+// 两层互斥：进程内 Map（同 gateway 的低开销快速路径）+ 仓库 git common dir 下的
+// 跨进程锁文件（多个 gateway 共享同一仓库时互斥），顺序「先进程内、后跨进程」，
+// 任一冲突都回 409 competition_operation_in_progress。
 const activeCompetitionOperations = new Map<string, symbol>();
 
 function acquireCompetitionOperation(input: {
@@ -236,10 +270,29 @@ function acquireCompetitionOperation(input: {
   }
   const token = Symbol(input.operation);
   for (const key of keys) activeCompetitionOperations.set(key, token);
+  let crossProcessLock: ReturnType<typeof acquireCompetitionCrossProcessLock> | null = null;
+  try {
+    crossProcessLock = acquireCompetitionCrossProcessLock({
+      keys,
+      repoRoot: input.repoRoot,
+      operation: input.operation,
+    });
+  } catch (error) {
+    for (const key of keys) {
+      if (activeCompetitionOperations.get(key) === token) {
+        activeCompetitionOperations.delete(key);
+      }
+    }
+    if (error instanceof CompetitionLockBusyError) {
+      throw new CompetitionError('competition_operation_in_progress', 409, error.message);
+    }
+    throw error;
+  }
   let released = false;
   return () => {
     if (released) return;
     released = true;
+    crossProcessLock?.release();
     for (const key of keys) {
       if (activeCompetitionOperations.get(key) === token) {
         activeCompetitionOperations.delete(key);
@@ -308,6 +361,157 @@ function cloneCompetition(record: CompetitionRecord): CompetitionRecord {
 
 function touch(record: CompetitionRecord, now: () => number): void {
   record.updatedAt = new Date(now()).toISOString();
+  persistCompetition(record);
+}
+
+// ─── 持久化（compare_competitions） ───
+
+function persistCompetition(record: CompetitionRecord): void {
+  try {
+    sqliteRun(
+      `INSERT INTO compare_competitions (id, user_id, status, created_at, updated_at, record_json)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         user_id = excluded.user_id,
+         status = excluded.status,
+         updated_at = excluded.updated_at,
+         record_json = excluded.record_json`,
+      [
+        record.id,
+        record.userId,
+        record.status,
+        record.createdAt,
+        record.updatedAt,
+        JSON.stringify(record),
+      ],
+    );
+  } catch (error) {
+    // 持久化失败不应打断正在执行的竞赛；只在日志留痕。
+    logGatewayWarn('[compare-competition] 持久化竞赛记录失败', {
+      competitionId: record.id,
+      error: errorMessage(error),
+    });
+  }
+}
+
+function deletePersistedCompetition(competitionId: string): void {
+  try {
+    sqliteRun('DELETE FROM compare_competitions WHERE id = ?', [competitionId]);
+  } catch {
+    // 清理 / 重置阶段容错。
+  }
+}
+
+function parsePersistedRecord(raw: unknown): CompetitionRecord | null {
+  if (typeof raw !== 'string') return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<CompetitionRecord>;
+    if (
+      !parsed ||
+      typeof parsed.id !== 'string' ||
+      typeof parsed.userId !== 'string' ||
+      typeof parsed.repoRoot !== 'string' ||
+      typeof parsed.prompt !== 'string' ||
+      typeof parsed.createdAt !== 'string' ||
+      typeof parsed.updatedAt !== 'string' ||
+      !Array.isArray(parsed.candidates)
+    ) {
+      return null;
+    }
+    // 旧快照缺新增字段时补默认值，避免重启后读到 undefined。
+    const normalized = parsed as CompetitionRecord;
+    normalized.maxCostUsd =
+      typeof normalized.maxCostUsd === 'number' ? normalized.maxCostUsd : null;
+    normalized.totalCostUsd =
+      typeof normalized.totalCostUsd === 'number' && Number.isFinite(normalized.totalCostUsd)
+        ? normalized.totalCostUsd
+        : 0;
+    normalized.cleanupOnCancel = normalized.cleanupOnCancel !== false;
+    normalized.candidates = normalized.candidates.map((candidate) => ({
+      ...candidate,
+      costUsd: typeof candidate.costUsd === 'number' ? candidate.costUsd : null,
+      inputPricePerMillion:
+        typeof candidate.inputPricePerMillion === 'number' ? candidate.inputPricePerMillion : null,
+      outputPricePerMillion:
+        typeof candidate.outputPricePerMillion === 'number'
+          ? candidate.outputPricePerMillion
+          : null,
+    }));
+    return normalized;
+  } catch {
+    return null;
+  }
+}
+
+/** 重启后仍为 `running` 的持久化记录已无可执行循环：收敛为 failed 并落库。 */
+function reconcilePersistedRunning(record: CompetitionRecord, nowMs: number): CompetitionRecord {
+  if (record.status !== 'running') return record;
+  const at = new Date(nowMs).toISOString();
+  const interruptedCandidate = (candidate: CompetitionCandidateState): boolean =>
+    candidate.status === 'pending' ||
+    candidate.status === 'creating_worktree' ||
+    candidate.status === 'running';
+  const reconciled: CompetitionRecord = {
+    ...record,
+    status: 'failed',
+    error: '网关已重启，竞赛执行中断。',
+    completedAt: record.completedAt ?? at,
+    updatedAt: at,
+    candidates: record.candidates.map((candidate) =>
+      interruptedCandidate(candidate)
+        ? {
+            ...candidate,
+            status: 'failed',
+            error: candidate.error ?? '网关已重启，候选执行中断。',
+            completedAt: candidate.completedAt ?? at,
+          }
+        : candidate,
+    ),
+  };
+  persistCompetition(reconciled);
+  return reconciled;
+}
+
+function loadPersistedRecord(competitionId: string): CompetitionRecord | null {
+  try {
+    const row = sqliteGet<{ record_json: string }>(
+      'SELECT record_json FROM compare_competitions WHERE id = ?',
+      [competitionId],
+    );
+    return row ? parsePersistedRecord(row.record_json) : null;
+  } catch {
+    return null;
+  }
+}
+
+function listPersistedRecords(userId: string, limit: number): CompetitionRecord[] {
+  try {
+    const rows = sqliteAll<{ record_json: string }>(
+      `SELECT record_json FROM compare_competitions
+        WHERE user_id = ?
+        ORDER BY created_at DESC
+        LIMIT ?`,
+      [userId, limit],
+    );
+    const records: CompetitionRecord[] = [];
+    for (const row of rows) {
+      const record = parsePersistedRecord(row.record_json);
+      if (record) records.push(reconcilePersistedRunning(record, Date.now()));
+    }
+    return records;
+  } catch {
+    return [];
+  }
+}
+
+function rehydrateEntry(record: CompetitionRecord, nowMs: number): CompetitionEntry {
+  const reconciled = reconcilePersistedRunning(record, nowMs);
+  return {
+    record: reconciled,
+    controller: new AbortController(),
+    baseCommit: reconciled.candidates[0]?.baseCommit ?? '',
+    done: Promise.resolve(),
+  };
 }
 
 function pruneCompetitions(): void {
@@ -317,7 +521,10 @@ function pruneCompetitions(): void {
     .sort((left, right) => left.record.createdAt.localeCompare(right.record.createdAt));
   while (competitionsById.size > MAX_RETAINED_COMPETITIONS && terminal.length > 0) {
     const oldest = terminal.shift();
-    if (oldest) competitionsById.delete(oldest.record.id);
+    if (oldest) {
+      competitionsById.delete(oldest.record.id);
+      deletePersistedCompetition(oldest.record.id);
+    }
   }
 }
 
@@ -325,6 +532,8 @@ function validateCompetitionInput(input: StartIsolatedCompetitionInput): {
   candidates: CompetitionCandidateInput[];
   timeoutMs: number;
   permissionMode: CompetitionPermissionMode;
+  maxCostUsd: number | null;
+  cleanupOnCancel: boolean;
 } {
   const prompt = input.prompt;
   if (!prompt || prompt.trim().length === 0) {
@@ -359,7 +568,16 @@ function validateCompetitionInput(input: StartIsolatedCompetitionInput): {
   if (permissionMode !== 'ask' && permissionMode !== 'auto-edit' && permissionMode !== 'yolo') {
     throw new CompetitionError('competition_invalid_request', 400, 'permissionMode 非法。');
   }
-  return { candidates, timeoutMs, permissionMode };
+  const rawMaxCost = input.maxCostUsd;
+  let maxCostUsd: number | null = null;
+  if (rawMaxCost !== undefined) {
+    if (typeof rawMaxCost !== 'number' || !Number.isFinite(rawMaxCost) || rawMaxCost <= 0) {
+      throw new CompetitionError('competition_invalid_request', 400, 'maxCostUsd 必须是正数。');
+    }
+    maxCostUsd = Math.min(1000, rawMaxCost);
+  }
+  const cleanupOnCancel = input.cleanupOnCancel !== false;
+  return { candidates, timeoutMs, permissionMode, maxCostUsd, cleanupOnCancel };
 }
 
 async function resolveCompetitionRepoRoot(runner: GitRunner, rawRepoRoot: string): Promise<string> {
@@ -422,6 +640,8 @@ function createCandidateState(
     modelId: input.modelId,
     modelLabel: option?.modelLabel ?? null,
     providerName: option?.providerName ?? null,
+    inputPricePerMillion: option?.inputPricePerMillion ?? null,
+    outputPricePerMillion: option?.outputPricePerMillion ?? null,
     status: 'pending',
     sessionId: null,
     worktreePath: null,
@@ -431,6 +651,7 @@ function createCandidateState(
     resultText: null,
     error: null,
     durationMs: 0,
+    costUsd: null,
     diff: null,
     startedAt: null,
     completedAt: null,
@@ -505,6 +726,19 @@ const defaultCompetitionCandidateRunner: CompetitionCandidateRunner = async (inp
     sessionId: input.sessionId,
     signal: input.signal,
     userId: input.userId,
+    writeChunk: (chunk) => {
+      if (chunk.type !== 'usage') return;
+      input.onUsage?.({
+        inputTokens: chunk.inputTokens,
+        outputTokens: chunk.outputTokens,
+        ...(typeof chunk.cacheReadTokens === 'number'
+          ? { cacheReadTokens: chunk.cacheReadTokens }
+          : {}),
+        ...(typeof chunk.cacheWriteTokens === 'number'
+          ? { cacheWriteTokens: chunk.cacheWriteTokens }
+          : {}),
+      });
+    },
   });
   const text = readCandidateResultText(input.sessionId, input.userId);
   if (
@@ -630,10 +864,11 @@ async function runCandidate(input: {
 
   let worktreePath: string | null = null;
   let timedOut = false;
+  let budgetBreached = false;
   try {
     if (entry.controller.signal.aborted) {
-      candidate.status = 'cancelled';
-      candidate.error = '已取消';
+      candidate.status = entry.budgetExceeded ? 'failed' : 'cancelled';
+      candidate.error = entry.budgetExceeded ? '竞赛成本预算已耗尽，候选中止。' : '已取消';
       return;
     }
     const provisioned = await provisionWorktree({
@@ -650,8 +885,8 @@ async function runCandidate(input: {
     candidate.baseCommit = provisioned.baseCommit;
     touch(record, now);
     if (entry.controller.signal.aborted) {
-      candidate.status = 'cancelled';
-      candidate.error = '已取消';
+      candidate.status = entry.budgetExceeded ? 'failed' : 'cancelled';
+      candidate.error = entry.budgetExceeded ? '竞赛成本预算已耗尽，候选中止。' : '已取消';
       return;
     }
 
@@ -675,6 +910,33 @@ async function runCandidate(input: {
       controller.abort();
     }, input.timeoutMs);
     timer.unref?.();
+    const onUsage = (usage: CompetitionUsageEvent): void => {
+      const inputPrice = candidate.inputPricePerMillion;
+      const outputPrice = candidate.outputPricePerMillion;
+      // 缺价格时无法估算该候选成本：仍保留 null 表示「未知」，不参与熔断。
+      if (inputPrice === null || outputPrice === null) return;
+      const deltaCost = calculateTokenUsageCost({
+        inputTokens: usage.inputTokens,
+        outputTokens: usage.outputTokens,
+        ...(usage.cacheReadTokens !== undefined ? { cacheReadTokens: usage.cacheReadTokens } : {}),
+        ...(usage.cacheWriteTokens !== undefined
+          ? { cacheWriteTokens: usage.cacheWriteTokens }
+          : {}),
+        inputPricePerMillion: inputPrice,
+        outputPricePerMillion: outputPrice,
+      });
+      if (!Number.isFinite(deltaCost) || deltaCost <= 0) return;
+      candidate.costUsd = (candidate.costUsd ?? 0) + deltaCost;
+      record.totalCostUsd += deltaCost;
+      const maxCostUsd = record.maxCostUsd;
+      if (maxCostUsd !== null && record.totalCostUsd > maxCostUsd && !entry.budgetExceeded) {
+        budgetBreached = true;
+        entry.budgetExceeded = true;
+        // 熔断：同时中止本候选与整个竞赛的所有运行中候选。
+        controller.abort();
+        entry.controller.abort();
+      }
+    };
     try {
       const promise = Promise.resolve().then(() =>
         input.deps.runCandidate({
@@ -691,6 +953,7 @@ async function runCandidate(input: {
           modelId: candidate.modelId,
           permissionMode: record.permissionMode,
           signal: controller.signal,
+          onUsage,
         }),
       );
       promise.catch(() => undefined);
@@ -699,6 +962,9 @@ async function runCandidate(input: {
       if (timedOut) {
         candidate.status = 'timeout';
         candidate.error = `超时（${input.timeoutMs}ms）`;
+      } else if (entry.budgetExceeded || budgetBreached) {
+        candidate.status = 'failed';
+        candidate.error = '竞赛成本预算已耗尽，候选中止。';
       } else if (entry.controller.signal.aborted) {
         candidate.status = 'cancelled';
         candidate.error = '已取消';
@@ -715,6 +981,9 @@ async function runCandidate(input: {
       if (timedOut) {
         candidate.status = 'timeout';
         candidate.error = `超时（${input.timeoutMs}ms）`;
+      } else if (entry.budgetExceeded || budgetBreached) {
+        candidate.status = 'failed';
+        candidate.error = '竞赛成本预算已耗尽，候选中止。';
       } else if (entry.controller.signal.aborted || isAbortFailure(error)) {
         candidate.status = 'cancelled';
         candidate.error = '已取消';
@@ -728,10 +997,14 @@ async function runCandidate(input: {
     }
   } catch (error) {
     const cancelled =
-      entry.controller.signal.aborted ||
-      (error instanceof SessionWorktreeError && error.code === 'worktree_create_cancelled') ||
-      isAbortFailure(error);
-    if (cancelled) {
+      !entry.budgetExceeded &&
+      (entry.controller.signal.aborted ||
+        (error instanceof SessionWorktreeError && error.code === 'worktree_create_cancelled') ||
+        isAbortFailure(error));
+    if (entry.budgetExceeded) {
+      candidate.status = 'failed';
+      candidate.error = '竞赛成本预算已耗尽，候选中止。';
+    } else if (cancelled) {
       candidate.status = 'cancelled';
       candidate.error = '已取消';
     } else {
@@ -800,24 +1073,54 @@ async function runCompetition(
     record.updatedAt = record.completedAt;
     if (record.cancelRequested) {
       record.status = 'cancelled';
+    } else if (entry.budgetExceeded) {
+      record.status = 'failed';
+      record.error = budgetExceededMessage(record);
     } else if (record.candidates.some((candidate) => candidate.status === 'completed')) {
       record.status = 'completed';
     } else {
       record.status = 'failed';
       record.error = '所有候选均未成功完成。';
     }
+    persistCompetition(record);
   } catch (error) {
     record.status = 'failed';
-    record.error = errorMessage(error);
+    record.error = entry.budgetExceeded ? budgetExceededMessage(record) : errorMessage(error);
     record.completedAt = new Date(deps.now()).toISOString();
     record.updatedAt = record.completedAt;
+    persistCompetition(record);
   }
+  // 取消后自动清理：取消的竞赛不保留候选 worktree / 分支（不干扰主仓库，无需人工来清）。
+  if (record.status === 'cancelled' && record.cleanupOnCancel) {
+    try {
+      await performCleanupCompetitionWorktrees(
+        {
+          userId: record.userId,
+          competitionId: record.id,
+          runner: deps.runner,
+          now: deps.now,
+        },
+        entry,
+      );
+    } catch (error) {
+      logGatewayWarn('[compare-competition] 取消后自动清理失败', {
+        competitionId: record.id,
+        error: errorMessage(error),
+      });
+    }
+  }
+}
+
+function budgetExceededMessage(record: CompetitionRecord): string {
+  const limit = record.maxCostUsd ?? 0;
+  return `竞赛成本预算已耗尽（累计 $${record.totalCostUsd.toFixed(4)} 超过上限 $${limit.toFixed(4)}），已中止全部候选。`;
 }
 
 export async function startIsolatedCompetition(
   input: StartIsolatedCompetitionInput,
 ): Promise<CompetitionRecord> {
-  const { candidates, timeoutMs, permissionMode } = validateCompetitionInput(input);
+  const { candidates, timeoutMs, permissionMode, maxCostUsd, cleanupOnCancel } =
+    validateCompetitionInput(input);
   const deps = input.deps ?? {};
   const runner = deps.runner ?? defaultGitRunner;
   const now = deps.now ?? (() => Date.now());
@@ -860,6 +1163,9 @@ export async function startIsolatedCompetition(
     system: input.system ?? null,
     permissionMode,
     timeoutMs,
+    maxCostUsd,
+    totalCostUsd: 0,
+    cleanupOnCancel,
     status: 'running',
     error: null,
     cancelRequested: false,
@@ -895,12 +1201,20 @@ export async function startIsolatedCompetition(
     }),
   );
   competitionsById.set(record.id, entry);
+  persistCompetition(record);
   pruneCompetitions();
   return cloneCompetition(record);
 }
 
 function getOwnedEntry(userId: string, competitionId: string): CompetitionEntry {
-  const entry = competitionsById.get(competitionId);
+  let entry = competitionsById.get(competitionId);
+  if (!entry) {
+    const persisted = loadPersistedRecord(competitionId);
+    if (persisted) {
+      entry = rehydrateEntry(persisted, Date.now());
+      competitionsById.set(entry.record.id, entry);
+    }
+  }
   if (!entry || entry.record.userId !== userId) {
     throw new CompetitionError('competition_not_found', 404, '隔离竞赛不存在。');
   }
@@ -913,11 +1227,17 @@ export function getIsolatedCompetition(userId: string, competitionId: string): C
 
 export function listIsolatedCompetitions(userId: string, limit = 20): CompetitionRecord[] {
   const safeLimit = Math.min(50, Math.max(1, limit));
-  return [...competitionsById.values()]
-    .filter((entry) => entry.record.userId === userId)
-    .sort((left, right) => right.record.createdAt.localeCompare(left.record.createdAt))
+  const byId = new Map<string, CompetitionRecord>();
+  for (const record of listPersistedRecords(userId, safeLimit)) {
+    byId.set(record.id, record);
+  }
+  for (const entry of competitionsById.values()) {
+    if (entry.record.userId === userId) byId.set(entry.record.id, entry.record);
+  }
+  return [...byId.values()]
+    .sort((left, right) => right.createdAt.localeCompare(left.createdAt))
     .slice(0, safeLimit)
-    .map((entry) => cloneCompetition(entry.record));
+    .map(cloneCompetition);
 }
 
 export function cancelIsolatedCompetition(
@@ -930,6 +1250,7 @@ export function cancelIsolatedCompetition(
   }
   entry.record.cancelRequested = true;
   entry.controller.abort();
+  persistCompetition(entry.record);
   return { cancelled: true, competition: cloneCompetition(entry.record) };
 }
 
@@ -1278,6 +1599,15 @@ export async function __waitForCompetitionForTests(competitionId: string): Promi
   await entry.done;
 }
 
+/** 仅供测试：只清进程内 Map（保留持久化记录），模拟网关重启。 */
+export function __dropCompetitionMemoryForTests(): void {
+  for (const entry of competitionsById.values()) {
+    entry.controller.abort();
+  }
+  competitionsById.clear();
+  activeCompetitionOperations.clear();
+}
+
 /** 仅供测试：清空竞赛记录并中止仍在运行的任务。 */
 export function __resetCompetitionsForTests(): void {
   for (const entry of competitionsById.values()) {
@@ -1285,6 +1615,11 @@ export function __resetCompetitionsForTests(): void {
   }
   competitionsById.clear();
   activeCompetitionOperations.clear();
+  try {
+    sqliteRun('DELETE FROM compare_competitions');
+  } catch {
+    // 测试重置阶段允许 DB 尚未初始化。
+  }
 }
 
 export function __activeCompetitionCountForTests(): number {

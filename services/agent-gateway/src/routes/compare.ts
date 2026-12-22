@@ -102,6 +102,8 @@ const competitionStartBodySchema = z
     baseRef: z.string().trim().min(1).max(255).optional(),
     timeoutMs: z.number().int().min(1000).max(COMPETITION_MAX_TIMEOUT_MS).optional(),
     permissionMode: z.enum(['ask', 'auto-edit', 'yolo']).optional(),
+    maxCostUsd: z.number().positive().max(1000).optional(),
+    cleanupOnCancel: z.boolean().optional(),
   })
   .strict();
 
@@ -265,6 +267,10 @@ export function createCompareRoutes(deps: CompareRouteDeps = {}) {
             ...(body.baseRef !== undefined ? { baseRef: body.baseRef } : {}),
             ...(body.timeoutMs !== undefined ? { timeoutMs: body.timeoutMs } : {}),
             ...(body.permissionMode !== undefined ? { permissionMode: body.permissionMode } : {}),
+            ...(body.maxCostUsd !== undefined ? { maxCostUsd: body.maxCostUsd } : {}),
+            ...(body.cleanupOnCancel !== undefined
+              ? { cleanupOnCancel: body.cleanupOnCancel }
+              : {}),
             ...(deps.competitionDeps ? { deps: deps.competitionDeps } : {}),
           });
           return reply.status(202).send({ ok: true, competition });

@@ -18,11 +18,12 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { Readable, Transform } from 'node:stream';
-import type { AIModelConfig, AIProvider } from '@openAwork/agent-core';
+import type { AIModelConfig, AIProvider, UpstreamPrefixRule } from '@openAwork/agent-core';
 import { sqliteAll, sqliteGet } from '../infra/db.js';
 import { materializeProviderConfig } from '../provider/provider-config.js';
 import { resolveModelRouteFromProvider } from '../provider/model-router.js';
-import { resolveUpstreamProtocol, type UpstreamProtocol } from './upstream-protocol.js';
+import { loadGlobalUpstreamPrefixRules } from '../provider/upstream-prefix-rules-store.js';
+import type { UpstreamProtocol } from './upstream-protocol.js';
 
 /** 缺省关闭：未配置即拒绝服务。 */
 const CLI_TOKEN_ENV = 'OPENAWORK_CLI_API_KEY';
@@ -197,13 +198,13 @@ const loadProviders = async (userId: string): Promise<AIProvider[]> => {
     .filter((provider) => provider.defaultModels.length > 0);
 };
 
-const protocolForProvider = (provider: AIProvider, model: AIModelConfig): UpstreamProtocol =>
-  resolveUpstreamProtocol({
-    model: model.id,
-    providerType: provider.type,
-    baseUrl: provider.baseUrl,
-    explicitOverride: provider.upstreamProtocol,
-  });
+const protocolForProvider = (
+  provider: AIProvider,
+  model: AIModelConfig,
+  globalUpstreamPrefixRules?: readonly UpstreamPrefixRule[],
+): UpstreamProtocol =>
+  resolveModelRouteFromProvider(provider, model, { temperature: 0 }, { globalUpstreamPrefixRules })
+    .upstreamProtocol;
 
 /** `<providerId>::<modelId>`；缺前缀时按裸 id 唯一匹配。 */
 const resolveModelTarget = (providers: readonly AIProvider[], key: string): ModelTarget | null => {
@@ -225,10 +226,13 @@ const resolveModelTarget = (providers: readonly AIProvider[], key: string): Mode
   return matches.length === 1 ? matches[0]! : null;
 };
 
-const listModelEntries = (providers: readonly AIProvider[]): Record<string, unknown>[] =>
+const listModelEntries = (
+  providers: readonly AIProvider[],
+  globalUpstreamPrefixRules?: readonly UpstreamPrefixRule[],
+): Record<string, unknown>[] =>
   providers.flatMap((provider) =>
     provider.defaultModels.map((model) => {
-      const protocol = protocolForProvider(provider, model);
+      const protocol = protocolForProvider(provider, model, globalUpstreamPrefixRules);
       return {
         id: `${provider.id}${MODEL_KEY_SEPARATOR}${model.id}`,
         object: 'model',
@@ -449,7 +453,12 @@ const handleProxy = async (
     return;
   }
 
-  const targetProtocol = protocolForProvider(target.provider, target.model);
+  const globalUpstreamPrefixRules = loadGlobalUpstreamPrefixRules(user.userId);
+  const targetProtocol = protocolForProvider(
+    target.provider,
+    target.model,
+    globalUpstreamPrefixRules,
+  );
   if (targetProtocol !== protocol) {
     void reply
       .code(400)
@@ -463,7 +472,12 @@ const handleProxy = async (
   }
 
   // temperature 只是 ModelRequest 的必填占位：出口不改写采样参数，原样透传客户端 body。
-  const route = resolveModelRouteFromProvider(target.provider, target.model, { temperature: 0 });
+  const route = resolveModelRouteFromProvider(
+    target.provider,
+    target.model,
+    { temperature: 0 },
+    { globalUpstreamPrefixRules },
+  );
   const upstreamUrl = buildUpstreamUrl(route.apiBaseUrl, protocol);
   const upstreamBody = {
     ...(body as Record<string, unknown>),
@@ -514,7 +528,10 @@ export async function openaiCompatRoutes(app: FastifyInstance): Promise<void> {
     }
 
     const providers = await loadProviders(user.userId);
-    return reply.send({ object: 'list', data: listModelEntries(providers) });
+    return reply.send({
+      object: 'list',
+      data: listModelEntries(providers, loadGlobalUpstreamPrefixRules(user.userId)),
+    });
   });
 
   for (const [path, protocol] of Object.entries(PATH_PROTOCOL)) {

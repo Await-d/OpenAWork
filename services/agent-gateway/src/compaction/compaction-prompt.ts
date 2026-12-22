@@ -2,19 +2,14 @@
  * compaction-prompt — system + user prompt builder for the compaction
  * LLM call.
  *
- * Upgraded to align with Claude Code's 9-section + <analysis> drafting
- * pattern while preserving OpenAWork's anchor-update mode for multi-round
- * compaction stability.
- *
- * Key design decisions:
- * - 9 structured sections matching Claude Code's prompt quality
- * - No `<analysis>` drafting scratchpad: it is stripped before injection, so
- *   asking for it only doubles output tokens and latency (the compaction call
- *   has a bounded per-chunk budget). `stripAnalysisBlock` is kept for legacy output.
- * - Anchor-update mode: when previousSummary exists, the model merges
- *   new facts into the existing summary instead of re-summarizing from
- *   scratch (prevents detail loss across multiple compaction rounds)
- * - Language-adaptive: mirrors the conversation language
+ * Aligned with opencode's concise seven-section checkpoint template:
+ * - short, terse sections focused on handing work to the next agent
+ * - no `<analysis>` drafting scratchpad (stripped before injection anyway)
+ * - OpenAWork keeps its anchor-update mode: when `previousSummary` exists,
+ *   the model merges new facts into `<previous-summary>` instead of
+ *   re-summarizing from scratch
+ * - headings stay literal so format validation is language-independent;
+ *   summary prose follows the conversation language
  */
 
 // ─── Analysis Stripping ──────────────────────────────────────────────────────
@@ -27,7 +22,7 @@
 export function stripAnalysisBlock(text: string): string {
   let result = text.replace(/<analysis>[\s\S]*?<\/analysis>/i, '');
 
-  // Extract content from <summary> tags if present
+  // Extract content from <summary> tags if present (legacy output shape)
   const summaryMatch = result.match(/<summary>([\s\S]*?)<\/summary>/i);
   if (summaryMatch && summaryMatch[1]) {
     result = summaryMatch[1].trim();
@@ -63,111 +58,106 @@ export function neutralizeCompactionControlTokens(text: string): string {
 
 export const COMPACTION_SYSTEM_PROMPT = `你是一个针对编程会话的上下文压缩助手。
 
-你的任务是为给定的对话历史创建一份详细的摘要，特别关注用户的明确请求和助手之前的操作。
-这份摘要应该全面捕获技术细节、代码模式和架构决策，使得在不丢失上下文的情况下能够继续开发工作。
-
+你的任务是把给定的对话历史整理成结构化摘要，交给另一个 agent 继续完成工作。
 如果用户提示中包含 <previous-summary> 块，把它视为当前的锚点摘要：保留仍然成立的细节、删除已过期的、合并新事实，重新输出整份摘要。
 
-严格按用户提示中的输出结构回复。使用对话所用语言回复。
+严格按用户提示中的模板、章节标题和规则回复。摘要正文使用对话所用语言，但章节标题必须原样保留模板中的文字，不要翻译或改写。
 
 重要规则：
 - 不要调用任何工具。只输出纯文本。
 - 不要回应对话本身。不要提及"摘要"、"压缩"等元信息。
-- 精确保留文件路径、命令、错误串与标识符。
-- 保留完整代码片段（尤其是最近修改的代码）。
-- 特别关注用户的反馈，尤其是用户要求你做不同事情的地方。`;
+- 只总结用户和助手说过、做过的事；不要复述系统指令、AGENTS.md 等指令文件或环境细节。`;
 
 // ─── Output Template ─────────────────────────────────────────────────────────
 
 /**
- * 输出模板：九段结构化摘要。
+ * 输出模板：对齐 opencode 的七段精简摘要。
  *
- * **不要求 `<analysis>` 草稿段**：那段内容在落库前会被 `stripAnalysisBlock`
- * 整段丢弃，写它等于把输出 token 与延迟白白翻倍；压缩调用有单批时限，
- * 慢 relay 上这段草稿正是超时的直接推手。信息密度靠九段本身保证，不靠草稿。
+ * 不再要求「完整代码片段 / 所有用户消息」这类会显著拉长摘要的内容：
+ * 下一个 agent 能自己读代码和文件，摘要只保留继续工作必需的状态、
+ * 决策、文件指针和未完成事项。
  */
-const COMPACTION_OUTPUT_TEMPLATE = `你的摘要应包含以下章节：
+const COMPACTION_OUTPUT_TEMPLATE = `你必须使用下面的格式回复（不适用的章节可以省略）。不要在你的回复中包含 <template> 标签。
+<template>
+## 目标
+- [用一两句简短的话描述用户想完成什么]
 
-1. 主要请求与意图：详细捕获用户的所有明确请求和意图
-2. 关键技术概念：列出讨论的所有重要技术概念、技术和框架
-3. 文件与代码片段：列举检查、修改或创建的具体文件和代码段。特别关注最近的消息，包含完整代码片段，并说明为什么这个文件读取或编辑很重要
-4. 错误与修复：列出遇到的所有错误及修复方法。特别注意用户的具体反馈，尤其是用户要求你做不同事情的地方
-5. 问题解决：记录已解决的问题和正在进行的故障排除工作
-6. 所有用户消息：列出所有非工具结果的用户消息。这些对理解用户的反馈和变化的意图至关重要
-7. 待办任务：列出明确被要求处理的待办任务
-8. 当前工作：精确描述在此摘要请求之前正在进行的工作，特别关注最近的用户和助手消息。包含文件名和代码片段
-9. 下一步（可选）：列出与最近工作相关的下一步。重要：确保此步骤直接符合用户最近的明确请求。如果上一个任务已结束，只列出明确符合用户请求的下一步。包含最近对话的直接引用，显示你正在处理的确切任务和停止的位置
+## 需求
+- [用户提出的约束、偏好、要求和范围边界；没有则写 "(none)"]
 
-输出格式：直接按下面的结构输出，不要写任何分析草稿、前言或结尾说明：
+## 决策
+- [已经做出的决定及原因；没有则写 "(none)"]
 
-<summary>
-1. 主要请求与意图：
-   [详细描述]
+## 工作状态
+把目标拆成更小的子目标，说明哪些已完成、哪些正在进行、哪些被阻塞。
+### 已完成
+- [已完成的子目标；没有则写 "(none)"]
 
-2. 关键技术概念：
-   - [概念 1]
-   - [概念 2]
+### 进行中
+- [正在进行的子目标；没有则写 "(none)"]
 
-3. 文件与代码片段：
-   - [文件名 1]
-      - [为什么这个文件重要]
-      - [对此文件所做更改的摘要]
-      - [重要代码片段]
-   - [文件名 2]
-      - [重要代码片段]
+### 阻塞
+- [阻碍进展的事项及原因；没有则写 "(none)"]
 
-4. 错误与修复：
-    - [错误 1 的详细描述]：
-      - [如何修复]
-      - [用户对此的反馈（如有）]
+## 下一步
+1. [按顺序列出下一步行动；没有则写 "(none)"]
 
-5. 问题解决：
-   [已解决问题和正在进行的故障排除的描述]
+## 相关文件
+列出另一个 agent 要继续工作所必须打开的文件和目录（当前工作目录除外）。最多 15 个，按重要性排序。不要列出每个读过或改过的文件。必要时可包含当前工作目录之外的路径。没有则写 "(none)"。
+- \`[文件或目录路径]\`: [它为什么重要]
 
-6. 所有用户消息：
-    - [详细的非工具使用用户消息]
+## 重要上下文
+- [下一个 agent 无法继续、且自己不容易找到的事实；没有则写 "(none)"]
+</template>`;
 
-7. 待办任务：
-   - [任务 1]
-   - [任务 2]
+const COMPACTION_OUTPUT_RULES = `规则：
+- 每个章节保持简洁。使用简短的单项要点，不要写长段落或嵌套列表。
+- 优先使用简短引用，而不是详细复述。下一个 agent 能从代码或上面列出的文件里恢复的信息可以省略。
+- 精确保留文件路径、符号、命令、错误字符串、URL 和标识符。
+- 只保留仍未回答或仍需执行的用户问题/请求；较新的历史已经回答或解决的不要重复。保留时必须逐字引用原话。
+- 保留关键工作流状态，包括改动是未提交、已提交、已推送、审核中还是已合并。
+- 不要提及摘要过程或上下文被压缩。`;
 
-8. 当前工作：
-   [当前工作的精确描述]
-
-9. 下一步（可选）：
-   [下一步行动]
-</summary>
-
-请根据到目前为止的对话提供你的摘要，遵循此结构并确保回答的精确性和全面性。`;
+const COMPACTION_SUMMARY_SCOPE = `只总结用户和助手说过、做过的事。不要写入助手收到的指令和初始设定：仓库约定、AGENTS.md 等指令文件以及会话 ID 等环境细节——下一个 agent 会单独收到这些内容的最新版本。`;
 
 export const COMPACTION_REQUIRED_HEADINGS = [
+  '目标',
+  '需求',
+  '决策',
+  '工作状态',
+  '下一步',
+  '相关文件',
+  '重要上下文',
+] as const;
+
+const LEGACY_COMPACTION_HEADINGS = [
   '主要请求与意图',
   '关键技术概念',
-  '文件与代码片段',
-  '错误与修复',
-  '问题解决',
-  '所有用户消息',
-  '待办任务',
-  '当前工作',
-  '下一步',
+  'Additional Context',
 ] as const;
 
 export const COMPACTION_FORMAT_NUDGE =
   '上一条回复没有填写必需的摘要结构。不要调用工具，使用模板中的准确章节标题以纯文本返回完整摘要。';
 
+function readHeadingTitle(rawLine: string): string {
+  const line = rawLine
+    .trim()
+    .replace(/^#{1,6}\s*/, '')
+    .replace(/^\d+[.)、]\s*/, '');
+  return line.split(/[:：]/, 1)[0]?.trim() ?? '';
+}
+
 export function hasCompactionSummaryHeading(summary: string): boolean {
   return summary.split(/\r?\n/).some((rawLine) => {
-    const line = rawLine
-      .trim()
-      .replace(/^#{1,6}\s*/, '')
-      .replace(/^\d+[.)、]\s*/, '');
-    const title = line.split(/[:：]/, 1)[0]?.trim();
-    return (
-      title === 'Additional Context' ||
-      COMPACTION_REQUIRED_HEADINGS.some(
-        (heading) => title === heading || (heading === '下一步' && title === '下一步（可选）'),
-      )
-    );
+    const title = readHeadingTitle(rawLine);
+    return COMPACTION_REQUIRED_HEADINGS.some((heading) => title === heading);
+  });
+}
+
+function isLegacyCompactionSummary(summary: string): boolean {
+  return summary.split(/\r?\n/).some((rawLine) => {
+    const title = readHeadingTitle(rawLine);
+    return LEGACY_COMPACTION_HEADINGS.some((heading) => title === heading);
   });
 }
 
@@ -187,16 +177,42 @@ export function buildCompactionUserPrompt(input?: { previousSummary?: string }):
 
   if (previous) {
     return [
-      '请使用以上对话历史更新下面的锚点摘要。',
-      '保留仍然成立的细节、删除已过期的、合并新事实。',
-      '特别注意：保留完整代码片段、文件路径和用户的所有消息。',
+      '请使用以上对话历史更新下面的锚点摘要，合并成一份完整摘要。',
+      '',
+      ...(isLegacyCompactionSummary(previous)
+        ? [
+            '现有锚点摘要使用了较早的详细格式。请按下面的新模板重新整理，而不是把旧细节原样带过来；保留其中的需求、决策和未解决问题——它们来自之前与用户的对话。',
+            '',
+          ]
+        : []),
+      '较新的历史总是优先于现有锚点摘要。除非较新的历史明确矛盾、取代、解决或使某些信息过期，否则保留之前的信息；如果某些内容对继续工作不再相关，可以删除。',
+      '合并新的需求、决策、进展和上下文。对齐「工作状态」和「下一步」：把已完成的工作移出「进行中」，移除已解决的阻塞和已回答的问题，保留未解决或待处理的事项。',
+      '',
       '<previous-summary>',
       previous,
       '</previous-summary>',
       '',
+      COMPACTION_SUMMARY_SCOPE,
+      '',
       COMPACTION_OUTPUT_TEMPLATE,
+      '',
+      COMPACTION_OUTPUT_RULES,
+      '',
+      '不要继续执行任务或调用工具。',
+      '只返回更新后的 Markdown 章节，不要复述 <conversation-checkpoint>、<summary> 或 <recent-context> 包装标签，不要写前言、解释或其他评论。',
     ].join('\n');
   }
 
-  return ['基于以上对话历史创建一份详细的摘要。', '', COMPACTION_OUTPUT_TEMPLATE].join('\n');
+  return [
+    '请把以上对话总结成一份结构化摘要，交给另一个 agent 继续完成工作。',
+    '',
+    COMPACTION_SUMMARY_SCOPE,
+    '',
+    COMPACTION_OUTPUT_TEMPLATE,
+    '',
+    COMPACTION_OUTPUT_RULES,
+    '',
+    '不要继续执行任务或调用工具。',
+    '只返回要求格式的结构化摘要，不要写前言、解释或其他评论。',
+  ].join('\n');
 }

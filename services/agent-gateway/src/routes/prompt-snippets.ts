@@ -14,7 +14,7 @@
 
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { JwtPayload } from '../infra/auth.js';
-import { requireAuth } from '../infra/auth.js';
+import { acceptEmptyJsonBody, requireAuth } from '../infra/auth.js';
 import { startRequestWorkflow } from '../runtime/request-workflow.js';
 import {
   createGroup,
@@ -325,7 +325,9 @@ export async function promptSnippetsRoutes(app: FastifyInstance): Promise<void> 
 
   app.put(
     '/prompt-snippets/:snippetId/versions/:version/restore',
-    { onRequest: [requireAuth] },
+    // 该端点不读请求体；容忍客户端多带的 `Content-Type: application/json`（无 body），
+    // 否则 Fastify 会在进 handler 前以 FST_ERR_CTP_EMPTY_JSON_BODY 拒绝（同 /auth/2fa/setup）。
+    { onRequest: [requireAuth], preParsing: acceptEmptyJsonBody },
     async (request: FastifyRequest, reply: FastifyReply) => {
       const { step } = startRequestWorkflow(request, 'prompt-snippets.version.restore');
       const user = request.user as JwtPayload;

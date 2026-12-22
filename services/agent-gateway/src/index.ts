@@ -103,7 +103,7 @@ async function seedDefaultAdmin(): Promise<void> {
     password_hash,
   ]);
 }
-import { startModelsDevRefresh } from '@openAwork/agent-core';
+import { startModelsDevRefresh, startSub2ApiModelsRefresh } from '@openAwork/agent-core';
 import { skillsRoutes } from './routes/skills.js';
 import { skillSelectionRoutes } from './routes/skill-selection.js';
 import { sessionExtensionsRoutes } from './routes/session-extensions.js';
@@ -149,6 +149,11 @@ import { registerHostsRoutes } from './routes/hosts.js';
 import { createCompareRoutes } from './routes/compare.js';
 import { registerSkillRoutes } from './routes/skill.js';
 import { registerBotsRoutes } from './routes/bots.js';
+import { registerBotRequestRoutes } from './routes/bot-requests.js';
+import { registerBotGroupRoutes } from './routes/bot-groups.js';
+import { registerBotWebhookRoutes } from './routes/bot-webhooks.js';
+import { registerBotAutonomyRoutes } from './routes/bot-autonomy.js';
+import { startBotAutonomyScheduler } from './bot/bot-autonomy-settings.js';
 import { createGitRoutes } from './routes/git.js';
 import { desktopAutomationRoutes } from './routes/desktop-automation.js';
 import { desktopControlRoutes } from './routes/desktop-control.js';
@@ -374,6 +379,10 @@ await app.register(registerHostsRoutes);
 await app.register(createCompareRoutes());
 await app.register(registerSkillRoutes);
 await app.register(registerBotsRoutes);
+await app.register(registerBotRequestRoutes);
+await app.register(registerBotGroupRoutes);
+await app.register(registerBotWebhookRoutes);
+await app.register(registerBotAutonomyRoutes);
 await app.register(createGitRoutes());
 await app.register(desktopAutomationRoutes);
 await app.register(desktopControlRoutes);
@@ -958,6 +967,7 @@ try {
 
   step = bootLogger.start('gateway.models-dev-sync');
   startModelsDevRefresh();
+  startSub2ApiModelsRefresh();
   bootLogger.succeed(step);
 
   // 260515-team-phase-b · T-04 启动 Handoff Watcher（默认开启，环境变量 OPENAWORK_DISABLE_HANDOFF_WATCHER=1 可关）
@@ -1065,6 +1075,17 @@ try {
     bootLogger.succeed(step);
   } catch (err) {
     // 兜底任务注册失败不得阻断启动：队列仍可由回合收尾与客户端消费。
+    const message = err instanceof Error ? err.message : String(err);
+    bootLogger.fail(step, message);
+  }
+
+  // Bot 自治后台调度（记忆整理 / 只读巡检，默认关闭，按 Bot opt-in）。
+  // 注册失败不得阻断启动：未开启自动任务的 Bot 仍可手动触发。
+  step = bootLogger.start('gateway.bot-autonomy-scheduler');
+  try {
+    startBotAutonomyScheduler();
+    bootLogger.succeed(step);
+  } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     bootLogger.fail(step, message);
   }

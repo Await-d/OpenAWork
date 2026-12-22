@@ -13,10 +13,11 @@ import {
   listSessionMessagesV2 as listSessionMessages,
 } from '../message/message-v2-adapter.js';
 import { runSessionInBackground } from '../routes/stream-runtime.js';
+import { dispatchBotGithubTrigger } from '../bot/bot-trigger-dispatch.js';
 import { GitHubTriggerImpl } from './github-trigger.js';
-import type { GitHubEventType, GitHubTriggerConfig } from './github-trigger.js';
+import type { GitHubEventPayload, GitHubEventType, GitHubTriggerConfig } from './github-trigger.js';
 import { GitHubActionOutput } from './github-action-output.js';
-import { logGatewayError } from '../infra/gateway-logger.js';
+import { logGatewayError, logGatewayWarn } from '../infra/gateway-logger.js';
 
 declare module 'fastify' {
   interface FastifyRequest {
@@ -372,6 +373,53 @@ export function restoreGitHubTriggers(): void {
   }
 }
 
+function readWebhookHeader(
+  headers: Record<string, string | string[] | undefined>,
+  name: string,
+): string {
+  const target = name.toLowerCase();
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() !== target) continue;
+    if (Array.isArray(value)) return value[0] ?? '';
+    return value ?? '';
+  }
+  return '';
+}
+
+/**
+ * 既有 GitHub 触发器处理完成后，把同一已验签事件分发给 Bot 的 github 触发器。
+ *
+ * 未配置既有 `github_triggers` 时无法校验签名，直接跳过（保持既有行为不变）。
+ * 任何 Bot 分发失败都只记录告警，不影响既有 webhook 响应。
+ */
+function dispatchBotTriggersForGitHubEvent(input: {
+  rawBody: Buffer;
+  headers: Record<string, string | string[] | undefined>;
+}): void {
+  try {
+    const payload = JSON.parse(input.rawBody.toString('utf-8')) as GitHubEventPayload;
+    const repoFullName = payload.repository?.full_name ?? '';
+    if (!repoFullName) return;
+    const config = trigger.getConfig(repoFullName);
+    if (!config) return;
+    const githubEvent = readWebhookHeader(input.headers, 'x-github-event');
+    if (!githubEvent) return;
+    const eventType = payload.action ? `${githubEvent}.${payload.action}` : githubEvent;
+    const deliveryId = readWebhookHeader(input.headers, 'x-github-delivery').trim();
+    dispatchBotGithubTrigger({
+      ownerUserId: config.ownerUserId,
+      repoFullName,
+      eventType,
+      payload,
+      ...(deliveryId ? { deliveryId } : {}),
+    });
+  } catch (error) {
+    logGatewayWarn('[github] Bot 触发器分发失败（不影响既有 GitHub 触发器）', {
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
 export async function githubRoutes(app: FastifyInstance): Promise<void> {
   app.removeContentTypeParser('application/json');
   app.addContentTypeParser(
@@ -403,6 +451,8 @@ export async function githubRoutes(app: FastifyInstance): Promise<void> {
 
     try {
       const result = await trigger.handleWebhook({ headers, rawBody });
+      // 既有触发器处理完成后，再按同一已验签事件匹配 Bot 的 github 触发器。
+      dispatchBotTriggersForGitHubEvent({ rawBody, headers });
       if (result.sessionId) {
         step.succeed(undefined, {
           handled: true,

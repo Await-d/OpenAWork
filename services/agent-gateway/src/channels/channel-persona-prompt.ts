@@ -65,10 +65,11 @@ function buildChannelReplyPolicyPrompt(language: ChannelReplyLanguage): string {
   ].join('\n');
 }
 
-function readChannelPersona(
+function readPersonaObject(
   metadata: Record<string, unknown>,
+  key: 'channelPersona' | 'botPersona',
 ): { readonly content: string; readonly title: string } | null {
-  const persona = metadata['channelPersona'];
+  const persona = metadata[key];
   if (!isRecord(persona)) {
     return null;
   }
@@ -94,27 +95,42 @@ function readChannelPersona(
  */
 export function resolveChannelPersonaSystemPrompt(metadataJson: string): string | null {
   const metadata = parseSessionMetadataJson(metadataJson);
-  if (metadata['source'] !== 'channel') {
-    return null;
+  if (metadata['source'] === 'channel') {
+    const persona = readPersonaObject(metadata, 'channelPersona');
+    if (!persona) {
+      return null;
+    }
+
+    const replyLanguage = resolveReplyLanguage(metadata);
+    const title =
+      persona.title || (isEnglishChannelReplyLanguage(replyLanguage) ? 'Default' : '默认');
+    return [
+      '<channel-persona>',
+      isEnglishChannelReplyLanguage(replyLanguage)
+        ? `Persona resource bound to this channel: ${title}`
+        : `当前消息通道绑定的人设资源：${title}`,
+      '',
+      persona.content,
+      '</channel-persona>',
+    ].join('\n');
   }
 
-  const persona = readChannelPersona(metadata);
-  if (!persona) {
+  // Bot 会话（web-home / @bot 拉入）：读取 botPersona，兼容历史 channelPersona 字段。
+  const botId = metadata['botId'];
+  if (typeof botId !== 'string' || botId.trim().length === 0) {
     return null;
   }
-
-  const replyLanguage = resolveReplyLanguage(metadata);
-  const title =
-    persona.title || (isEnglishChannelReplyLanguage(replyLanguage) ? 'Default' : '默认');
-  return [
-    '<channel-persona>',
-    isEnglishChannelReplyLanguage(replyLanguage)
-      ? `Persona resource bound to this channel: ${title}`
-      : `当前消息通道绑定的人设资源：${title}`,
-    '',
-    persona.content,
-    '</channel-persona>',
-  ].join('\n');
+  const botPersona =
+    readPersonaObject(metadata, 'botPersona') ?? readPersonaObject(metadata, 'channelPersona');
+  if (!botPersona) {
+    return null;
+  }
+  const rawBotName = metadata['botName'];
+  const botName = typeof rawBotName === 'string' ? rawBotName.trim() : '';
+  const title = botPersona.title || botName || 'Bot';
+  return ['<bot-persona>', `当前数字同事：${title}`, '', botPersona.content, '</bot-persona>'].join(
+    '\n',
+  );
 }
 
 /**

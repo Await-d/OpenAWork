@@ -31,6 +31,7 @@ import { requireAuth } from '../infra/auth.js';
 import { sqliteAll, sqliteGet, sqliteRun, sqliteTransaction } from '../infra/db.js';
 import { getProviderConfigForSelection } from '../provider/provider-config.js';
 import { resolveModelRoute, resolveModelRouteFromProvider } from '../provider/model-router.js';
+import { loadGlobalUpstreamPrefixRules } from '../provider/upstream-prefix-rules-store.js';
 import { startRequestWorkflow } from '../runtime/request-workflow.js';
 import {
   DEFAULT_WORKSPACE_PATH_KEY,
@@ -266,10 +267,15 @@ async function resolveRecommendRoute(userId: string): Promise<ResolvedRouteHandl
     {},
   );
   const route = providerConfig
-    ? resolveModelRouteFromProvider(providerConfig.provider, providerConfig.modelId, {
-        maxTokens: 1500,
-        temperature: 0.2,
-      })
+    ? resolveModelRouteFromProvider(
+        providerConfig.provider,
+        providerConfig.modelId,
+        {
+          maxTokens: 1500,
+          temperature: 0.2,
+        },
+        { globalUpstreamPrefixRules: loadGlobalUpstreamPrefixRules(userId) },
+      )
     : resolveModelRoute({ model: 'default', maxTokens: 1500, temperature: 0.2 });
 
   return {

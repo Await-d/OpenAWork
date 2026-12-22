@@ -33,6 +33,7 @@ interface CronJobRow {
   delivery_target: string | null;
   plugin_id: string | null;
   plugin_chat_id: string | null;
+  bot_id: string | null;
   enabled: number;
   delete_after_run: number;
   max_iterations: number;
@@ -72,6 +73,7 @@ function rowToCronJob(row: CronJobRow): CronJobRecord {
     delivery_target: row.delivery_target,
     plugin_id: row.plugin_id,
     plugin_chat_id: row.plugin_chat_id,
+    ...(row.bot_id !== null ? { bot_id: row.bot_id } : {}),
     enabled: row.enabled === 1,
     delete_after_run: row.delete_after_run === 1,
     max_iterations: row.max_iterations,
@@ -100,9 +102,9 @@ export function upsertCronJob(job: CronJobRecord): void {
     `INSERT INTO cron_jobs (
        id, user_id, name, schedule_kind, schedule_at, schedule_every, schedule_expr, schedule_tz,
        prompt, agent_id, model, working_folder, session_id, delivery_mode, delivery_target,
-       plugin_id, plugin_chat_id, enabled, delete_after_run, max_iterations,
+       plugin_id, plugin_chat_id, bot_id, enabled, delete_after_run, max_iterations,
        last_fired_at, fire_count, created_at, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(id) DO UPDATE SET
        user_id = excluded.user_id,
        name = excluded.name,
@@ -120,6 +122,7 @@ export function upsertCronJob(job: CronJobRecord): void {
        delivery_target = excluded.delivery_target,
        plugin_id = excluded.plugin_id,
        plugin_chat_id = excluded.plugin_chat_id,
+       bot_id = excluded.bot_id,
        enabled = excluded.enabled,
        delete_after_run = excluded.delete_after_run,
        max_iterations = excluded.max_iterations,
@@ -144,6 +147,7 @@ export function upsertCronJob(job: CronJobRecord): void {
       job.delivery_target,
       job.plugin_id,
       job.plugin_chat_id,
+      job.bot_id ?? null,
       job.enabled ? 1 : 0,
       job.delete_after_run ? 1 : 0,
       job.max_iterations,

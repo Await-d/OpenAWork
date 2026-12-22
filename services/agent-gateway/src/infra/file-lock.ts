@@ -25,6 +25,7 @@
  * 本来就要打开数据目录里的 SQLite 文件，卡在同一个挂载上是同一件事。
  */
 
+import { randomUUID } from 'node:crypto';
 import {
   closeSync,
   mkdirSync,
@@ -60,6 +61,15 @@ export interface DataDirLockRecord {
   readonly host: string;
   /** ISO 时间戳，仅供人看（陈旧判定用文件 mtime，不用它）。 */
   readonly startedAt: string;
+  /**
+   * 写入该锁的模块实例标识。
+   *
+   * 存在的理由：`bun --watch` 热重载在同一进程内重跑入口，pid 不变、模块级状态全部重置，
+   * 旧锁的 `pid` 与 `host` 看起来和当前进程完全一样。没有它就无法区分「旧模块实例残留
+   * 的锁」与「同进程另一个真正的持有者」。旧版本写出的锁文件没有该字段，读取时按缺省
+   * 处理。
+   */
+  readonly instanceId?: string;
 }
 
 /** 已持有的锁句柄。`release()` 幂等，且只会删掉自己的锁。 */
@@ -79,6 +89,8 @@ export interface AcquireDataDirLockOptions {
   readonly host?: string;
   /** 本进程 pid，默认 `process.pid`。单测注入以取得确定性。 */
   readonly pid?: number;
+  /** 本模块实例标识，默认本模块加载时生成的随机值。单测注入以模拟热重载前后两代实例。 */
+  readonly instanceId?: string;
   /** pid 探活，默认 `kill(pid, 0)`。单测注入以构造「已死 / 还活着」两种现场。 */
   readonly isProcessAlive?: (pid: number) => boolean;
   /** 时钟，默认 `Date.now`。 */
@@ -112,6 +124,14 @@ export class DataDirLockError extends Error {
  * 有另一个进程」，而真相是调用方写错了。这里直接给出准确原因。
  */
 const heldLockPaths = new Set<string>();
+
+/**
+ * 本模块实例的标识。
+ *
+ * 每次模块求值生成一次：同一次运行（含并发/重复调用）共享同一个值；`bun --watch`
+ * 清模块缓存重跑入口后会得到新值，于是能从锁文件里认出「这是上一代模块实例留下的锁」。
+ */
+const MODULE_INSTANCE_ID = randomUUID();
 
 /** 单测复位进程内的持有登记（每个用例从干净状态开始）。 */
 export function __resetFileLockForTesting(): void {
@@ -166,13 +186,19 @@ function parseLockRecord(raw: string): DataDirLockRecord | null {
   const pid = candidate['pid'];
   const host = candidate['host'];
   const startedAt = candidate['startedAt'];
+  const instanceId = candidate['instanceId'];
   if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) {
     return null;
   }
   if (typeof host !== 'string' || host.length === 0) {
     return null;
   }
-  return { pid, host, startedAt: typeof startedAt === 'string' ? startedAt : '' };
+  return {
+    pid,
+    host,
+    startedAt: typeof startedAt === 'string' ? startedAt : '',
+    ...(typeof instanceId === 'string' && instanceId.length > 0 ? { instanceId } : {}),
+  };
 }
 
 function readLockFile(lockPath: string, nowMs: number): LockFileSnapshot {
@@ -226,6 +252,8 @@ function isLockStale(
   ownHost: string,
   staleMs: number,
   isProcessAlive: (pid: number) => boolean,
+  ownPid: number,
+  ownInstanceId: string,
 ): boolean {
   const record = snapshot.record;
   if (record === null) {
@@ -234,6 +262,12 @@ function isLockStale(
     return snapshot.ageMs > staleMs;
   }
   if (record.host === ownHost) {
+    // 同机同 pid 但不是本模块实例写的：`bun --watch` 热重载会在同一进程内重跑入口，
+    // pid 探活永远为真，但上一代模块实例已随重载被替换，其锁应视为陈旧并可接管。
+    // 旧版本写出的锁没有 instanceId，同样落在这一分支（同 pid 且本实例未登记持有）。
+    if (record.pid === ownPid && record.instanceId !== ownInstanceId) {
+      return true;
+    }
     // 同机：pid 死了就是崩溃残留。pid 还活着则一律不清除——即使文件很旧，那也是
     // 一个真在运行的进程（比如刚被 SIGSTOP 或正在做长迁移）。
     return !isProcessAlive(record.pid);
@@ -277,6 +311,7 @@ export async function acquireDataDirLock(
   const staleMs = options.staleMs ?? DEFAULT_STALE_LOCK_MS;
   const host = options.host ?? readHostnameOrFallback();
   const pid = options.pid ?? process.pid;
+  const instanceId = options.instanceId ?? MODULE_INSTANCE_ID;
   const isProcessAlive = options.isProcessAlive ?? probeProcessAlive;
   const now = options.now ?? Date.now;
 
@@ -284,6 +319,7 @@ export async function acquireDataDirLock(
     pid,
     host,
     startedAt: new Date(now()).toISOString(),
+    instanceId,
   };
 
   if (heldLockPaths.has(lockPath)) {
@@ -310,7 +346,7 @@ export async function acquireDataDirLock(
     const snapshot = readLockFile(lockPath, now());
     lastHolder = snapshot.record;
 
-    if (snapshot.exists && isLockStale(snapshot, host, staleMs, isProcessAlive)) {
+    if (snapshot.exists && isLockStale(snapshot, host, staleMs, isProcessAlive, pid, instanceId)) {
       // 接管：先删掉陈旧锁，下一轮 `wx` 会重新竞争。删失败（对端刚好也删了、或权限
       // 不足）不算错误——下一轮读到的现场会重新判定，超时也会如实报出。
       try {
@@ -355,8 +391,15 @@ function buildLockHandle(lockPath: string, ownRecord: DataDirLockRecord): DataDi
       }
       const current = snapshot.record;
       // 只删自己的锁：内容与自己的 pid+host 不一致，说明锁已经被别人接管（我们的记录
-      // 被判成陈旧后删掉并重建过），此时删掉会毁掉新持有者的锁。
-      if (current === null || current.pid !== ownRecord.pid || current.host !== ownRecord.host) {
+      // 被判成陈旧后删掉并重建过），此时删掉会毁掉新持有者的锁。同 pid+host 还要核对
+      // instanceId：热重载后新旧两代模块实例 pid 相同，旧实例的异步关闭不能删掉新实例
+      // 刚接管的锁。旧格式记录没有 instanceId，回退到 pid+host 比较。
+      if (
+        current === null ||
+        current.pid !== ownRecord.pid ||
+        current.host !== ownRecord.host ||
+        (current.instanceId !== undefined && current.instanceId !== ownRecord.instanceId)
+      ) {
         return;
       }
       try {

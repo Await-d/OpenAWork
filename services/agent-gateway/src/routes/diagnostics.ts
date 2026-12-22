@@ -27,6 +27,7 @@ import {
   readSessionRunConcurrencySnapshot,
   type SessionRunConcurrencySnapshot,
 } from '../session/session-run-concurrency.js';
+import { resolveSessionRunConcurrencyLimitForUser } from '../session/session-run-concurrency-limit.js';
 import { startRequestWorkflow } from '../runtime/request-workflow.js';
 
 const endpointProfileQuerySchema = z.object({
@@ -78,7 +79,9 @@ export async function diagnosticsRoutes(app: FastifyInstance): Promise<void> {
         ...snapshot,
         generatedAt: new Date().toISOString(),
         reset: query.reset,
-        sessionRunConcurrency: readSessionRunConcurrencySnapshot(),
+        sessionRunConcurrency: readSessionRunConcurrencySnapshot(
+          resolveSessionRunConcurrencyLimitForUser(user.sub),
+        ),
       };
       step.succeed(undefined, { routes: snapshot.routes.length, reset: query.reset });
       return reply.send(response);

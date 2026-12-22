@@ -12,7 +12,7 @@
  * - 不覆盖 worktree 中已存在的路径（导入外部 worktree 时属性可能已由 oaw 准备好）；
  * - 有数量 / 体积上限，超限返回 truncated 而不是无限复制。
  *
- * 当前仅由未来的自动创建（WT-05）接入；导入外部 worktree 不会主动改写用户目录。
+ * 当前由 WT-05 自动创建（`provisionWorktree`）在复制未提交改动后调用；导入外部 worktree 不会主动改写用户目录。
  */
 
 import { promises as fsp } from 'node:fs';
