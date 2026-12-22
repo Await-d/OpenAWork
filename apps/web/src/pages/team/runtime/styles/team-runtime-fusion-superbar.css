@@ -9,7 +9,21 @@
 .team-v2-root[data-workbench-layout='fusion'] {
   --team-status-chip-radius: 999px;
   --team-status-btn-radius: 6px;
-  --team-status-actions-gap: 3px;
+  --team-status-actions-gap: 4px;
+}
+
+/*
+ * TeamStatusBar 操作按钮本地基态类（classic / fusion 共用；本文件经 team-runtime.css →
+ * team-runtime-fusion.css 全局挂载）。交互态（hover / active / focus-visible）由
+ * team-runtime.css 的 `.team-v2-control` 提供，这里只放基态底色 / 激活态，避免内联
+ * background 压掉伪类规则（同 TB-024 / TB-026）。
+ */
+.team-status-action {
+  background: color-mix(in srgb, var(--fg-muted) 10%, transparent);
+}
+.team-status-action--active {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--fg-strong);
 }
 
 .team-fusion-superbar-summary {

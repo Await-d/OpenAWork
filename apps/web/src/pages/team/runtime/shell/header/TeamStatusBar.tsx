@@ -17,7 +17,7 @@ import {
 const BAR_STYLE: CSSProperties = {
   display: 'inline-flex',
   alignItems: 'center',
-  gap: 5,
+  gap: 4,
   minHeight: 26,
   padding: 0,
   fontSize: 11,
@@ -41,7 +41,7 @@ const CHIP_STYLE: CSSProperties = {
   alignItems: 'center',
   gap: 4,
   minHeight: 22,
-  padding: '0 9px',
+  padding: '0 8px',
   borderRadius: 'var(--team-status-chip-radius, 0)',
   color: 'var(--fg-faint)',
   fontSize: 10,
@@ -55,22 +55,20 @@ const BTN_STYLE: CSSProperties = {
   display: 'inline-flex',
   alignItems: 'center',
   minHeight: 22,
-  padding: '0 10px',
+  padding: '0 12px',
   borderRadius: 'var(--team-status-btn-radius, 0)',
-  fontSize: 10.5,
+  fontSize: 10,
   fontWeight: 650,
   flexShrink: 0,
   whiteSpace: 'nowrap',
   border: 'none',
-  background: 'color-mix(in srgb, var(--fg-muted) 10%, transparent)',
-  color: 'var(--fg-muted)',
   cursor: 'pointer',
 };
 
 const ACTIONS_WRAP: CSSProperties = {
   display: 'inline-flex',
   alignItems: 'center',
-  gap: 'var(--team-status-actions-gap, 3px)',
+  gap: 'var(--team-status-actions-gap, 4px)',
   marginLeft: 4,
   flexShrink: 0,
   minWidth: 0,
@@ -224,21 +222,21 @@ export function TeamStatusBar({
                 <button
                   key={action.key}
                   type="button"
+                  className={
+                    action.active
+                      ? 'team-v2-control team-status-action team-status-action--active'
+                      : 'team-v2-control team-status-action'
+                  }
                   onClick={action.onClick}
                   // 阻止 Enter / 空格冒泡到父级 role="button" 触发器（其 onKeyDown 会 preventDefault 并打开抽屉）
                   onKeyDown={(event) => event.stopPropagation()}
                   disabled={busy}
                   style={{
                     ...BTN_STYLE,
-                    color: action.color ?? 'var(--fg-muted)',
                     cursor: busy ? 'not-allowed' : 'pointer',
                     opacity: busy ? 0.6 : 1,
-                    ...(action.active
-                      ? {
-                          background: 'color-mix(in srgb, var(--accent) 16%, transparent)',
-                          color: 'var(--fg-strong)',
-                        }
-                      : null),
+                    // 激活态的字色 / 底色交给 team-status-action--active 类，避免内联样式压掉伪类规则
+                    ...(action.active ? null : { color: action.color ?? 'var(--fg-muted)' }),
                   }}
                 >
                   {action.label}
