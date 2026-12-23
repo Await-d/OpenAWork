@@ -51,9 +51,9 @@ function formatAgo(ms: number | null): string | null {
 const CONTAINER_BASE: CSSProperties = {
   display: 'flex',
   alignItems: 'center',
-  gap: 10,
+  gap: 12,
   flexShrink: 0,
-  padding: '7px 12px',
+  padding: '8px 12px',
   borderBottom: '1px solid',
   fontSize: 12,
   fontWeight: 500,
