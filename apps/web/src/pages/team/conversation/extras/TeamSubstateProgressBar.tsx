@@ -31,12 +31,26 @@ export interface TeamSubstateProgressBarProps {
 const CONTAINER_STYLE: CSSProperties = {
   display: 'flex',
   alignItems: 'center',
+  flexWrap: 'wrap',
   gap: 10,
   padding: '6px 12px',
   borderBottom: '1px solid var(--border-default)',
   background: 'var(--bg-overlay)',
   fontSize: 11,
   flexShrink: 0,
+};
+
+/** 右侧组合插槽：与 TeamRunStateBanner 同口径，窄屏允许内部换行。 */
+const RIGHT_SLOT_STYLE: CSSProperties = {
+  display: 'flex',
+  alignItems: 'center',
+  flexWrap: 'wrap',
+  justifyContent: 'flex-end',
+  gap: 8,
+  flexShrink: 0,
+  marginLeft: 'auto',
+  minWidth: 0,
+  maxWidth: '100%',
 };
 
 const PROGRESS_TRACK_STYLE: CSSProperties = {
@@ -135,7 +149,7 @@ export function TeamSubstateProgressBar({
         <span style={STATE_LABEL_STYLE}>
           {label} · {percent}%
         </span>
-        {rightSlot && <div style={{ flexShrink: 0, marginLeft: 'auto' }}>{rightSlot}</div>}
+        {rightSlot && <div style={RIGHT_SLOT_STYLE}>{rightSlot}</div>}
       </div>
     );
   }
@@ -157,7 +171,7 @@ export function TeamSubstateProgressBar({
           <div style={progressFillStyle(fallbackPercent, stateStatus, layerIdentity.color)} />
         </div>
         <span style={STATE_LABEL_STYLE}>{fallbackLabel}</span>
-        {rightSlot && <div style={{ flexShrink: 0, marginLeft: 'auto' }}>{rightSlot}</div>}
+        {rightSlot && <div style={RIGHT_SLOT_STYLE}>{rightSlot}</div>}
       </div>
     );
   }
@@ -167,7 +181,7 @@ export function TeamSubstateProgressBar({
     <div className={className} style={CONTAINER_STYLE}>
       <span style={badgeStyle}>{layerBadge}</span>
       <span style={STATE_LABEL_STYLE}>—</span>
-      {rightSlot && <div style={{ flexShrink: 0, marginLeft: 'auto' }}>{rightSlot}</div>}
+      {rightSlot && <div style={RIGHT_SLOT_STYLE}>{rightSlot}</div>}
     </div>
   );
 }

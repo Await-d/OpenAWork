@@ -51,12 +51,26 @@ function formatAgo(ms: number | null): string | null {
 const CONTAINER_BASE: CSSProperties = {
   display: 'flex',
   alignItems: 'center',
+  flexWrap: 'wrap',
   gap: 12,
   flexShrink: 0,
   padding: '8px 12px',
   borderBottom: '1px solid',
   fontSize: 12,
   fontWeight: 500,
+};
+
+/** 右侧组合插槽：窄屏下允许内部 chip / 视图切换折行，避免整组硬溢出 375px。 */
+const RIGHT_SLOT_STYLE: CSSProperties = {
+  display: 'flex',
+  alignItems: 'center',
+  flexWrap: 'wrap',
+  justifyContent: 'flex-end',
+  gap: 8,
+  flexShrink: 0,
+  marginLeft: 'auto',
+  minWidth: 0,
+  maxWidth: '100%',
 };
 
 const SPINNER_STYLE: CSSProperties = {
@@ -177,7 +191,7 @@ export function TeamRunStateBanner({
       >
         {detail}
       </span>
-      {rightSlot && <div style={{ flexShrink: 0, marginLeft: 'auto' }}>{rightSlot}</div>}
+      {rightSlot && <div style={RIGHT_SLOT_STYLE}>{rightSlot}</div>}
     </div>
   );
 }
