@@ -213,6 +213,41 @@ describe('ssh routes error mapping', () => {
     await app.close();
   });
 
+  it.each([
+    ['SSH key auth requires a private key or a private key path', 'SSH 密钥认证缺少私钥'],
+    [
+      'SSH key+password auth requires both a private key and a password',
+      'SSH 密钥+密码认证需要同时提供私钥和密码',
+    ],
+    [
+      'SSH agent auth requires SSH_AUTH_SOCK (or a Windows ssh-agent named pipe)',
+      'SSH agent 认证需要网关主机提供 SSH_AUTH_SOCK',
+    ],
+  ])(
+    'POST /ssh/connections/:id/connect 凭据配置缺失时返回 400（%s）',
+    async (message, expectedText) => {
+      sshServiceModule.__resetSshServiceForTests(
+        buildFakeService({
+          connections: [],
+          failConnect: () => new Error(message),
+        }),
+      );
+
+      const app = await buildApp();
+      const res = await app.inject({
+        method: 'POST',
+        url: '/ssh/connections/ssh-1/connect',
+        headers: { authorization: bearer(app) },
+      });
+
+      expect(res.statusCode).toBe(400);
+      const body = res.json() as { error: string };
+      expect(body.error).toContain(expectedText);
+      expect(body.error).not.toContain('requires');
+      await app.close();
+    },
+  );
+
   it('GET /ssh/files 在连接未建立时返回 409', async () => {
     sshServiceModule.__resetSshServiceForTests(
       buildFakeService({

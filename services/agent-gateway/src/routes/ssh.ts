@@ -183,6 +183,24 @@ function classifySshRouteError(error: unknown, actionLabel: string): ClassifiedS
   if (message.startsWith('SSH mkdir path must not contain line breaks')) {
     return { statusCode: 400, error: '远端目录路径不能包含换行。' };
   }
+  // SSH 凭据配置缺失（key / key-password 未提供私钥、agent 模式无 SSH_AUTH_SOCK）
+  // 属客户端可纠正的配置问题，不能落进 500 兜底并透出英文原文。
+  // 文案来源：packages/agent-core/src/ssh/ssh-connect-options.ts。
+  if (message.startsWith('SSH key auth requires a private key or a private key path')) {
+    return {
+      statusCode: 400,
+      error: 'SSH 密钥认证缺少私钥：请粘贴私钥内容或填写私钥文件路径后重试。',
+    };
+  }
+  if (message.startsWith('SSH key+password auth requires both a private key and a password')) {
+    return { statusCode: 400, error: 'SSH 密钥+密码认证需要同时提供私钥和密码。' };
+  }
+  if (message.startsWith('SSH agent auth requires SSH_AUTH_SOCK')) {
+    return {
+      statusCode: 400,
+      error: 'SSH agent 认证需要网关主机提供 SSH_AUTH_SOCK（Windows 为 ssh-agent 命名管道）。',
+    };
+  }
   if (errno === 'ENOENT') {
     return { statusCode: 404, error: '远端文件不存在。' };
   }
