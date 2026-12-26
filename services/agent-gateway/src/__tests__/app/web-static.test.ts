@@ -28,7 +28,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, basename, dirname } from 'node:path';
 import { registerErrorHandler } from '../../infra/error-handler.js';
 import webStaticPlugin from '../../app/web-static.js';
 
@@ -157,6 +157,47 @@ describe('webStaticPlugin 与根 404 处理器共存', () => {
     // 降级后回到 JSON 404（无 SPA 兜底），而不是把 HTML 或异常抛给客户端。
     expect(response.statusCode).toBe(404);
     expect(response.headers['content-type']).toContain('application/json');
+    await app.close();
+  });
+});
+
+describe('webStaticPlugin — 上一版前端 chunk 回退', () => {
+  function previousDirPath(): string {
+    return join(dirname(webDistDir), `.openawork-web-${basename(webDistDir)}.previous`);
+  }
+
+  it('当前产物缺失的旧 hash chunk 从 .previous 回退返回，当前产物同名文件优先', async () => {
+    const previousDir = previousDirPath();
+    await mkdir(join(previousDir, 'assets'), { recursive: true });
+    await writeFile(join(previousDir, 'assets', 'ChatPage-old.js'), 'console.log("old chunk");');
+    await writeFile(join(previousDir, 'assets', 'app.js'), 'console.log("old app");');
+    try {
+      const { app } = await buildApp();
+
+      const stale = await app.inject({ method: 'GET', url: '/assets/ChatPage-old.js' });
+      expect(stale.statusCode).toBe(200);
+      expect(stale.body).toContain('old chunk');
+
+      const current = await app.inject({ method: 'GET', url: '/assets/app.js' });
+      expect(current.statusCode).toBe(200);
+      expect(current.body).toContain('console.log("app")');
+      expect(current.body).not.toContain('old app');
+
+      await app.close();
+    } finally {
+      await rm(previousDir, { recursive: true, force: true });
+    }
+  });
+
+  it('两版都不存在的资源仍返回 404 并记录 warn', async () => {
+    const { app, entries } = await buildApp();
+
+    const response = await app.inject({ method: 'GET', url: '/assets/missing.js' });
+
+    expect(response.statusCode).toBe(404);
+    expect(
+      entries.some((entry) => entry.level === LEVEL_WARN && entry.msg.includes('路由未命中')),
+    ).toBe(true);
     await app.close();
   });
 });

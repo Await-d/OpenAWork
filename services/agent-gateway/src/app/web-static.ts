@@ -3,7 +3,7 @@ import fp from 'fastify-plugin';
 import fastifyStatic from '@fastify/static';
 import { join, dirname, isAbsolute } from 'path';
 import { fileURLToPath } from 'url';
-import { existsSync, statSync } from 'fs';
+import { existsSync, lstatSync, readdirSync, realpathSync, statSync } from 'fs';
 import type { SpaFallbackSink } from '../infra/error-handler.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -43,6 +43,46 @@ function resolveWebDistPath(): string | null {
   return null;
 }
 
+/**
+ * 解析上一版前端产物目录。
+ *
+ * 发布脚本（scripts/native-gateway/frontend.mjs）把被替换的旧前端保留为
+ * `${parent}/.openawork-web-<随机后缀>.previous`，作为回滚点只保留最新一份。
+ * 把该目录作为第二个静态根：前端重建后旧页面仍可能懒加载上一版的 hash chunk，
+ * 若只托管当前目录，这些请求会全部 404（开发日志里的「旧前端 chunk 404」）。
+ * 只在存在时加入；读取失败或不是真实目录（如符号链接）时忽略。
+ */
+function resolvePreviousWebDistPath(webDistPath: string): string | null {
+  let currentDir = webDistPath;
+  try {
+    currentDir = realpathSync(webDistPath);
+  } catch {
+    // 路径异常时按原值继续，后续 lstat 会兜底。
+  }
+  const parent = dirname(currentDir);
+  let names: string[];
+  try {
+    names = readdirSync(parent);
+  } catch {
+    return null;
+  }
+  let latest: { path: string; mtimeMs: number } | null = null;
+  for (const name of names) {
+    if (!name.startsWith('.openawork-web-') || !name.endsWith('.previous')) continue;
+    const candidate = join(parent, name);
+    try {
+      const stats = lstatSync(candidate);
+      if (!stats.isDirectory()) continue;
+      if (!latest || stats.mtimeMs > latest.mtimeMs) {
+        latest = { path: candidate, mtimeMs: stats.mtimeMs };
+      }
+    } catch {
+      // 目录可能刚被清理；忽略。
+    }
+  }
+  return latest?.path ?? null;
+}
+
 async function webStaticPlugin(
   app: FastifyInstance,
   options: WebStaticPluginOptions,
@@ -65,9 +105,12 @@ async function webStaticPlugin(
     return;
   }
 
+  let previousWebDistPath: string | null = null;
   try {
+    previousWebDistPath = resolvePreviousWebDistPath(webDistPath);
+    const staticRoots = previousWebDistPath ? [webDistPath, previousWebDistPath] : webDistPath;
     await app.register(fastifyStatic, {
-      root: webDistPath,
+      root: staticRoots,
       prefix: '/',
       decorateReply: true,
     });
@@ -88,7 +131,7 @@ async function webStaticPlugin(
     return;
   }
 
-  app.log.info({ webDistPath }, 'web-static: serving Web frontend');
+  app.log.info({ webDistPath, previousWebDistPath }, 'web-static: serving Web frontend');
 }
 
 export default fp(webStaticPlugin, { name: 'web-static' });
