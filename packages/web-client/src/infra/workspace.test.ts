@@ -107,6 +107,29 @@ describe('createWorkspaceClient recoverable readers', () => {
     expect(requestUrl).toContain('/workspace/files/search?');
     expect(requestUrl).toContain('q=ChatPage');
     expect(requestUrl).toContain('limit=10');
+    expect(requestUrl).not.toContain('refresh=');
+  });
+
+  it('searchFileIndexResult 仅在 refresh 为 true 时附带 refresh=1', async () => {
+    const fetchMock = vi.fn(async () => {
+      return {
+        ok: true,
+        json: async () => ({ files: ['a.ts'], directories: [], truncated: false }),
+      } as unknown as Response;
+    });
+    globalThis.fetch = fetchMock as typeof fetch;
+
+    const client = createWorkspaceClient('http://localhost:3000');
+    await client.searchFileIndexResult('token-1', '/workspace/demo', {
+      query: 'a',
+      refresh: true,
+    });
+
+    const firstCall = fetchMock.mock.calls[0] as [unknown, RequestInit?] | undefined;
+    if (!firstCall) {
+      throw new Error('expected fetch to be called');
+    }
+    expect(String(firstCall[0])).toContain('refresh=1');
   });
 
   it('searchFileIndexResult 会过滤非字符串条目', async () => {

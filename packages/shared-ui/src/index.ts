@@ -252,6 +252,7 @@ export {
   MODAL_SHELL_COMPACT_PADDING_PX,
 } from './feedback/modal-shell.js';
 export type { ModalShellProps, ModalSectionProps } from './feedback/modal-shell.js';
+export { useModalFocusManagement } from './feedback/modal-focus.js';
 export { TelemetryConsentModal } from './telemetry/TelemetryConsentModal.js';
 export type { TelemetryConsentModalProps } from './telemetry/TelemetryConsentModal.js';
 export { SkillMarketHome } from './skills/SkillMarketHome.js';

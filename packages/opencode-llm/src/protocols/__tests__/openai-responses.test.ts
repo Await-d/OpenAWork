@@ -289,6 +289,41 @@ describe('OpenAI Responses reasoning replay', () => {
     });
   });
 
+  it('preserves cached and cache-write usage from the completed response', async () => {
+    const request = makeRequest();
+    const decode = Schema.decodeUnknownSync(OpenAIResponses.protocol.stream.event);
+    const [, events] = await Effect.runPromise(
+      OpenAIResponses.protocol.stream.step(
+        OpenAIResponses.protocol.stream.initial(request),
+        decode(
+          JSON.stringify({
+            type: 'response.completed',
+            response: {
+              usage: {
+                input_tokens: 1000,
+                input_tokens_details: { cached_tokens: 700, cache_write_tokens: 100 },
+                output_tokens: 100,
+                output_tokens_details: { reasoning_tokens: 40 },
+                total_tokens: 1100,
+              },
+            },
+          }),
+        ),
+      ),
+    );
+
+    const finish = events.find(LLMEvent.is.finish);
+    expect(finish?.usage).toMatchObject({
+      inputTokens: 1000,
+      nonCachedInputTokens: 200,
+      cacheReadInputTokens: 700,
+      cacheWriteInputTokens: 100,
+      outputTokens: 100,
+      reasoningTokens: 40,
+      totalTokens: 1100,
+    });
+  });
+
   it('decodes an event when an SSE relay provides the type only in the event name', async () => {
     const frames = await Effect.runPromise(
       sseFraming(

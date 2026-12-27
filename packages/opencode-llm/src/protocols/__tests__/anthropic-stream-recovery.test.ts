@@ -32,6 +32,37 @@ const haltEvents = async (
 };
 
 describe('Anthropic Messages 流式恢复', () => {
+  it('合并 message_start 与 message_delta 中的缓存读写 usage', async () => {
+    const { events } = await runFrames([
+      {
+        type: 'message_start',
+        message: {
+          usage: {
+            input_tokens: 200,
+            cache_read_input_tokens: 700,
+            cache_creation_input_tokens: 100,
+            output_tokens: 1,
+          },
+        },
+      },
+      {
+        type: 'message_delta',
+        delta: { stop_reason: 'end_turn' },
+        usage: { output_tokens: 100 },
+      },
+      { type: 'message_stop' },
+    ]);
+
+    expect(events.find(LLMEvent.is.finish)?.usage).toMatchObject({
+      inputTokens: 1000,
+      nonCachedInputTokens: 200,
+      cacheReadInputTokens: 700,
+      cacheWriteInputTokens: 100,
+      outputTokens: 100,
+      totalTokens: 1100,
+    });
+  });
+
   it('单个 message_delta 只记录终止原因，finish 由 message_stop 发一次', async () => {
     const { state, events } = await runFrames([
       messageStart,

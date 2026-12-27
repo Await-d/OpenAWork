@@ -29,6 +29,7 @@ export type TeamInitProjectKind =
 /** 单个初始化步骤的稳定 key。新增步骤时同步更新 TEAM_INIT_STEP_ORDER。 */
 export type TeamInitStepKey =
   | 'scan-shared-record' // 读取共享项目记录 + 判定空/非空（纯读，自动执行）
+  | 'init-git-repo' // 初始化 Git 仓库（确定性代码步骤，无 LLM）
   | 'read-project-level1' // 读取项目一级目录结构（非空项目）
   | 'extract-project-memory' // 提取项目记忆（project-memory / lessons-learned / AGENTS）
   | 'understand-architecture' // 理解项目架构（可用 LLM）
@@ -101,6 +102,7 @@ export const TEAM_INIT_STATE_VERSION = 1;
 /** 步骤的标准展示顺序。 */
 export const TEAM_INIT_STEP_ORDER: TeamInitStepKey[] = [
   'scan-shared-record',
+  'init-git-repo',
   'read-project-level1',
   'extract-project-memory',
   'understand-architecture',

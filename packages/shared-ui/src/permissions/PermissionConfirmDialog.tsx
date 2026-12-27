@@ -1,6 +1,7 @@
 import { color } from '../tokens.js';
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import type { CSSProperties } from 'react';
+import { useModalFocusManagement } from '../feedback/modal-focus.js';
 
 export interface PermissionItem {
   type: string;
@@ -148,6 +149,9 @@ export function PermissionConfirmDialog({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [open, onCancel]);
 
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useModalFocusManagement(dialogRef, open);
+
   if (!open) return null;
 
   const trustColor = TRUST_COLOR[trustLevel] ?? 'var(--fg-muted)';
@@ -155,7 +159,14 @@ export function PermissionConfirmDialog({
 
   return (
     <div style={s.overlay}>
-      <div style={s.dialog} role="dialog" aria-modal="true">
+      <div
+        ref={dialogRef}
+        style={s.dialog}
+        role="dialog"
+        aria-modal="true"
+        aria-label={`安装 ${skillName}？`}
+        tabIndex={-1}
+      >
         <div style={s.hdr}>
           <div>
             <h3 style={s.title}>安装 {skillName}？</h3>

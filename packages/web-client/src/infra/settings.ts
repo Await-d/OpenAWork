@@ -144,6 +144,8 @@ export interface SettingsWorkspaceStatePayload {
   uiState: Record<string, unknown>;
   bookmarks: SettingsWorkspaceBookmark[];
   browserTabsByWorkspace: Record<string, { tabs: SettingsBrowserTab[]; activeTabId: string }>;
+  /** 团队页本地现场（`teamV2.*` 打开状态 / 布局），值保持 localStorage 原始字符串。 */
+  teamState?: Record<string, string>;
 }
 
 export interface SettingsWorkspaceStateResponse {
@@ -296,6 +298,17 @@ export interface SettingsClient {
   putMcpWorkspaceDefaults(
     token: string,
     payload: { workspaceRoot: string; serverIds: string[] },
+  ): Promise<unknown>;
+  /**
+   * 每个 MCP server 的工作区可用范围。
+   *
+   * `scopes` 仅包含被限定到具体工作区的 server（缺省 = 全局可用）；同时返回
+   * 网关允许的工作区根列表，供设置页直接渲染勾选项。
+   */
+  getMcpWorkspaceScopes(token: string, options?: { signal?: AbortSignal }): Promise<unknown>;
+  putMcpWorkspaceScopes(
+    token: string,
+    payload: { scopes: Record<string, string[]> },
   ): Promise<unknown>;
   // 价格 / 文件 patterns / dev logs / workers / diagnostics
   getModelPrices(token: string, options?: { signal?: AbortSignal }): Promise<unknown>;
@@ -844,6 +857,29 @@ export function createSettingsClient(baseUrl: string): SettingsClient {
         actionLabel: '保存工作区 MCP 默认配置',
         request: () =>
           fetchWithTimeout(`${baseUrl}/settings/mcp-workspace-defaults`, {
+            method: 'PUT',
+            headers: jsonAuthHeaders(token),
+            body: JSON.stringify(payload),
+          }),
+      });
+    },
+
+    async getMcpWorkspaceScopes(token, options) {
+      return performSettingsRequest<unknown>({
+        actionLabel: '读取 MCP 工作区可用范围',
+        request: () =>
+          fetchWithTimeout(`${baseUrl}/settings/mcp-workspace-scopes`, {
+            headers: authHeader(token),
+            signal: options?.signal,
+          }),
+      });
+    },
+
+    async putMcpWorkspaceScopes(token, payload) {
+      return performSettingsRequest<unknown>({
+        actionLabel: '保存 MCP 工作区可用范围',
+        request: () =>
+          fetchWithTimeout(`${baseUrl}/settings/mcp-workspace-scopes`, {
             method: 'PUT',
             headers: jsonAuthHeaders(token),
             body: JSON.stringify(payload),

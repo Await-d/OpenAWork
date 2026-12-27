@@ -179,6 +179,43 @@ describe('createChannelsClient', () => {
     );
   });
 
+  it('createConversation 会 POST 新建渠道会话并返回 sessionId', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      expect(String(input)).toBe('http://localhost:3000/channels/channel-1/conversations');
+      expect(init?.method).toBe('POST');
+      expect(init?.headers).toMatchObject({
+        Authorization: 'Bearer token-1',
+        'Content-Type': 'application/json',
+      });
+      expect(JSON.parse(String(init?.body))).toEqual({ chatId: 'chat-1' });
+      return new Response(JSON.stringify({ sessionId: 'session-channel-1' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }) as typeof fetch;
+    globalThis.fetch = fetchMock;
+
+    const client = createChannelsClient('http://localhost:3000');
+    const result = await client.createConversation('token-1', 'channel-1', { chatId: 'chat-1' });
+
+    expect(result).toEqual({ sessionId: 'session-channel-1' });
+  });
+
+  it('createConversation 响应缺少 sessionId 时会报错', async () => {
+    globalThis.fetch = vi.fn(async () => {
+      return new Response(JSON.stringify({}), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    const client = createChannelsClient('http://localhost:3000');
+
+    await expect(
+      client.createConversation('token-1', 'channel-1', { chatId: 'chat-1' }),
+    ).rejects.toThrow('渠道会话响应缺少 sessionId 数据。');
+  });
+
   it('startWeixinLogin 会请求微信 QR 登录启动接口', async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       expect(String(input)).toBe('http://localhost:3000/channels/weixin/login/start');

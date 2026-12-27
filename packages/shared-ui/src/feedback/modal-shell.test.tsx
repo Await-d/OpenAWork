@@ -14,6 +14,7 @@
  */
 
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { useEffect, useRef } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { ModalBody, ModalFooter, ModalHeader, ModalShell } from './modal-shell.js';
@@ -155,6 +156,109 @@ describe('ModalShell', () => {
     fireEvent.click(screen.getByTestId('shell-overlay'));
 
     expect(screen.getByRole('dialog')).toBeTruthy();
+  });
+
+  it('打开时焦点进入弹窗内第一个可聚焦元素，关闭后归还触发元素', () => {
+    const trigger = document.createElement('button');
+    trigger.textContent = '打开弹窗';
+    document.body.appendChild(trigger);
+    trigger.focus();
+
+    const view = render(
+      <ModalShell ariaLabel="焦点" onDismiss={vi.fn()}>
+        <ModalBody>
+          <button type="button">第一个</button>
+          <button type="button">第二个</button>
+        </ModalBody>
+      </ModalShell>,
+    );
+
+    expect(document.activeElement).toBe(screen.getByText('第一个'));
+
+    view.unmount();
+    expect(document.activeElement).toBe(trigger);
+    trigger.remove();
+  });
+
+  it('卡内没有可聚焦元素时焦点落到卡片本身', () => {
+    render(
+      <ModalShell ariaLabel="无按钮" onDismiss={vi.fn()}>
+        <ModalBody>纯文本</ModalBody>
+      </ModalShell>,
+    );
+
+    expect(document.activeElement).toBe(screen.getByRole('dialog'));
+  });
+
+  it('调用方自己已聚焦卡内元素时不覆盖（app-dialogs 聚焦取消按钮的场景）', () => {
+    function FocusCancelOnMount() {
+      const ref = useRef<HTMLButtonElement>(null);
+      useEffect(() => {
+        ref.current?.focus();
+      }, []);
+      return (
+        <button ref={ref} type="button">
+          取消
+        </button>
+      );
+    }
+
+    render(
+      <ModalShell ariaLabel="不覆盖" onDismiss={vi.fn()}>
+        <ModalBody>
+          <FocusCancelOnMount />
+          <button type="button">确认</button>
+        </ModalBody>
+      </ModalShell>,
+    );
+
+    expect(document.activeElement).toBe(screen.getByText('取消'));
+  });
+
+  it('Tab 在弹窗内循环（末尾 → 开头；开头 Shift+Tab → 末尾）', () => {
+    render(
+      <ModalShell ariaLabel="循环" onDismiss={vi.fn()}>
+        <ModalBody>
+          <button type="button">第一个</button>
+          <button type="button">第二个</button>
+        </ModalBody>
+      </ModalShell>,
+    );
+
+    const first = screen.getByText('第一个');
+    const second = screen.getByText('第二个');
+    expect(document.activeElement).toBe(first);
+
+    second.focus();
+    fireEvent.keyDown(window, { key: 'Tab' });
+    expect(document.activeElement).toBe(first);
+
+    fireEvent.keyDown(window, { key: 'Tab', shiftKey: true });
+    expect(document.activeElement).toBe(second);
+  });
+
+  it('叠层时只有最上层响应 Tab', () => {
+    render(
+      <ModalShell ariaLabel="底层" onDismiss={vi.fn()}>
+        <ModalBody>
+          <button type="button">底层按钮</button>
+        </ModalBody>
+      </ModalShell>,
+    );
+    render(
+      <ModalShell ariaLabel="顶层" onDismiss={vi.fn()}>
+        <ModalBody>
+          <button type="button">顶层按钮</button>
+        </ModalBody>
+      </ModalShell>,
+    );
+
+    const topButton = screen.getByText('顶层按钮');
+    expect(document.activeElement).toBe(topButton);
+
+    fireEvent.keyDown(window, { key: 'Tab' });
+    // 底层弹窗的陷阱若也响应，会把焦点抢到底层按钮上。
+    expect(document.activeElement).toBe(topButton);
   });
 
   it('closeOnEscape=false 只挡 Esc，遮罩仍可关闭', () => {

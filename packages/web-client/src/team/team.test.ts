@@ -609,6 +609,132 @@ describe('createTeamClient 初始化（teamInit）方法', () => {
     expect(result.teamInit).toMatchObject({ phase: 'in_progress' });
   });
 
+  it('runSessionInit POST 到 run 端点、携带 stepKeys 并使用长任务超时，解析 results', async () => {
+    const calls: Array<{
+      url: string;
+      method?: string;
+      timeoutMs?: number;
+      contentType?: string | null;
+      body?: string | null;
+    }> = [];
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const extendedInit = init as (RequestInit & { timeoutMs?: number }) | undefined;
+      const headers = new Headers(init?.headers);
+      calls.push({
+        url: typeof input === 'string' ? input : input.toString(),
+        method: init?.method,
+        timeoutMs: extendedInit?.timeoutMs,
+        contentType: headers.get('Content-Type'),
+        body: typeof init?.body === 'string' ? init.body : null,
+      });
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          teamInit: { phase: 'in_progress', projectKind: 'existing' },
+          results: [
+            { stepKey: 'read-project-level1', ok: true },
+            { stepKey: 'bind-tools-per-layer', ok: false, reason: '无可用工具' },
+          ],
+        }),
+      } as unknown as Response;
+    }) as typeof fetch;
+
+    const client = createTeamClient('http://localhost:3000');
+    const result = await client.runSessionInit('token-1', 'session-1', [
+      'read-project-level1',
+      'bind-tools-per-layer',
+    ]);
+
+    expect(calls[0]?.url).toBe('http://localhost:3000/team/sessions/session-1/init/run');
+    expect(calls[0]?.method).toBe('POST');
+    expect(calls[0]?.timeoutMs).toBe(120_000);
+    expect(calls[0]?.contentType).toBe('application/json');
+    expect(JSON.parse(calls[0]?.body ?? '{}')).toEqual({
+      stepKeys: ['read-project-level1', 'bind-tools-per-layer'],
+    });
+    expect(result.ok).toBe(true);
+    expect(result.teamInit).toMatchObject({ phase: 'in_progress' });
+    expect(result.results).toEqual([
+      { stepKey: 'read-project-level1', ok: true },
+      { stepKey: 'bind-tools-per-layer', ok: false, reason: '无可用工具' },
+    ]);
+  });
+
+  it('runSessionInit 不传 stepKeys 时不发送请求体', async () => {
+    const calls: Array<{ method?: string; body?: BodyInit | null; contentType?: string | null }> =
+      [];
+    globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      calls.push({
+        method: init?.method,
+        body: init?.body ?? null,
+        contentType: headers.get('Content-Type'),
+      });
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          teamInit: { phase: 'completed', projectKind: 'existing' },
+          results: [],
+        }),
+      } as unknown as Response;
+    }) as typeof fetch;
+
+    const client = createTeamClient('http://localhost:3000');
+    const result = await client.runSessionInit('token-1', 'session-1');
+
+    expect(calls[0]?.method).toBe('POST');
+    expect(calls[0]?.body ?? null).toBeNull();
+    expect(calls[0]?.contentType).toBeNull();
+    expect(result.ok).toBe(true);
+    expect(result.results).toEqual([]);
+  });
+
+  it('runSessionInit 404 时返回初始化清单不存在的错误', async () => {
+    globalThis.fetch = vi.fn(async () => {
+      return {
+        ok: false,
+        status: 404,
+        json: async () => ({ error: '初始化清单不存在。' }),
+      } as unknown as Response;
+    }) as typeof fetch;
+
+    const client = createTeamClient('http://localhost:3000');
+    const result = await client.runSessionInit('token-1', 'session-1', ['read-project-level1']);
+
+    expect(result.ok).toBe(false);
+    expect(result.status).toBe(404);
+    expect(result.errorMessage).toBe('初始化清单不存在。');
+    expect(result.teamInit).toBeNull();
+  });
+
+  it('runSessionInit 失败时保留后端 error、teamInit 与 results', async () => {
+    globalThis.fetch = vi.fn(async () => {
+      return {
+        ok: false,
+        status: 500,
+        json: async () => ({
+          code: 'team_init_run_failed',
+          error: '初始化批量执行失败。',
+          teamInit: { phase: 'in_progress', projectKind: 'existing' },
+          results: [{ stepKey: 'understand-architecture', ok: false, reason: '模型超时' }],
+        }),
+      } as unknown as Response;
+    }) as typeof fetch;
+
+    const client = createTeamClient('http://localhost:3000');
+    const result = await client.runSessionInit('token-1', 'session-1');
+
+    expect(result.ok).toBe(false);
+    expect(result.status).toBe(500);
+    expect(result.errorMessage).toBe('初始化批量执行失败。');
+    expect(result.teamInit).toMatchObject({ phase: 'in_progress' });
+    expect(result.results).toEqual([
+      { stepKey: 'understand-architecture', ok: false, reason: '模型超时' },
+    ]);
+  });
+
   it('skipSessionInit POST 到 skip 端点', async () => {
     const calls: string[] = [];
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {

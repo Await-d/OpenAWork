@@ -113,6 +113,15 @@ export interface InputImageContent {
   detail?: 'auto' | 'high' | 'low' | 'original';
   fileId?: string;
   fileName?: string;
+  /**
+   * 网关把内联图片落盘到会话工作区后的本地绝对路径。
+   *
+   * 渠道入站图片（QQ / Telegram / Slack 等）只有内联 base64、没有 artifact，
+   * 模型虽然能看到图片内容，却拿不到可读取 / 发送的原图文件。网关在落库前把
+   * 这类图片写入 `.openAwork/user-input/` 并在模型视图里附带该路径，供模型
+   * 直接复用原图（例如读取、转发或作为发布素材）。
+   */
+  filePath?: string;
   imageUrl?: string;
   mimeType?: string;
 }

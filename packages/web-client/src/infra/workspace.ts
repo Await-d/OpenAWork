@@ -36,6 +36,23 @@ export interface FileTreeNode {
 export interface WorkspaceFileContent {
   content: string;
   truncated?: boolean;
+  /** 服务端弱 ETag；用于条件请求与外部变更检测。 */
+  etag?: string;
+}
+
+/** `GET /workspace/file/stat` 的轻量文件指纹响应。 */
+export interface WorkspaceFileStat {
+  path: string;
+  exists: boolean;
+  isFile: boolean;
+  size: number;
+  mtimeMs: number;
+  etag: string;
+}
+
+/** 写入成功响应（`PUT /workspace/file` 会附带写后 ETag）。 */
+export interface WorkspaceFileWriteResult {
+  etag?: string;
 }
 
 /**
@@ -50,6 +67,16 @@ export interface WorkspaceFileReadOptions {
   workspaceRoot?: string;
   sessionId?: string;
   sshConnectionId?: string;
+  /**
+   * 允许读取 `workspaceRoot` 之外的路径（仍受网关全局白名单、用户 allowlist、
+   * ignore 规则与体积上限约束）。只给只读预览使用：预览目标可能来自会话转录
+   * （如截图落在另一个项目的 `temp/`），不该被当前工作区根收窄成 403。
+   */
+  allowOutsideWorkspace?: boolean;
+  /** 条件读取：内容未变时网关返回 304。 */
+  ifNoneMatch?: string;
+  /** 强制回源验证（`cache: 'no-cache'`），绕过二进制端点的 max-age=30。 */
+  fresh?: boolean;
 }
 
 /** 覆盖写选项：`force` 确认覆盖自上次读取后被改动的文件（否则网关 409）。 */
@@ -181,6 +208,8 @@ export interface WorkspaceFileLoadResult {
   ok: boolean;
   retryable: boolean;
   status?: number;
+  etag?: string;
+  notModified?: boolean;
 }
 
 export interface WorkspaceFileSearch {
@@ -236,7 +265,8 @@ export interface WorkspaceClient {
    *
    * `sessionId` / `sshConnectionId` 可选：SSH 绑定会话传 `sessionId`，由网关沿
    * 父会话链解析远端连接；草稿会话（尚无会话 id）传 `sshConnectionId`。二者均缺省
-   * 时请求与本地工作区完全一致。
+   * 时请求与本地工作区完全一致。`refresh: true` 追加 `refresh=1`，让网关跳过
+   * TTL 缓存重建一次索引后再检索。
    */
   searchFileIndexResult(
     token: string,
@@ -248,6 +278,8 @@ export interface WorkspaceClient {
       sessionId?: string | null;
       sshConnectionId?: string | null;
       workspaceRoot?: string | null;
+      /** 强制网关跳过 TTL 缓存并重建索引（用户手动刷新 `@` 文件列表）。 */
+      refresh?: boolean;
     },
   ): Promise<WorkspaceFileSearchLoadResult>;
   /**
@@ -302,6 +334,17 @@ export interface WorkspaceClient {
     options?: WorkspaceFileReadOptions,
   ): Promise<WorkspaceFileLoadResult>;
   /**
+   * GET `/workspace/file/stat?path=&workspaceRoot=`，读取轻量文件指纹。
+   *
+   * 只做一次 `stat`（SSH 走一次远端 stat），用于活动文件预览轮询判断磁盘内容
+   * 是否变化；变化后才重读正文。文件不存在时抛带 404 的 `HttpError`。
+   */
+  getFileStat(
+    token: string,
+    path: string,
+    options?: WorkspaceFileReadOptions,
+  ): Promise<WorkspaceFileStat>;
+  /**
    * GET `/workspace/file/binary?path=&workspaceRoot=`,读取文件原始字节。
    *
    * 用于 docx / xlsx / pdf 等二进制预览。返回 ArrayBuffer + 推断
@@ -311,7 +354,12 @@ export interface WorkspaceClient {
     token: string,
     path: string,
     options?: WorkspaceFileReadOptions,
-  ): Promise<{ buffer: ArrayBuffer; contentType: string }>;
+  ): Promise<{
+    buffer: ArrayBuffer;
+    contentType: string;
+    etag?: string;
+    notModified?: boolean;
+  }>;
   /** PUT `/workspace/file`，按 `path` 覆盖写入。 */
   /**
    * PUT `/workspace/file`，整文件覆盖写。
@@ -324,7 +372,7 @@ export interface WorkspaceClient {
     path: string,
     content: string,
     readOptions?: WorkspaceFileWriteOptions,
-  ): Promise<void>;
+  ): Promise<WorkspaceFileWriteResult>;
   /** POST `/workspace/file`，创建新文件（默认空内容）。SSH 会话须传 `readOptions`。 */
   createFile(
     token: string,
@@ -790,11 +838,13 @@ export function createWorkspaceClient(baseUrl: string): WorkspaceClient {
       sessionId?: string | null;
       sshConnectionId?: string | null;
       workspaceRoot?: string | null;
+      refresh?: boolean;
     },
   ): Promise<WorkspaceFileSearchLoadResult> => {
     const params = buildPathParams(path, {
       q: options.query,
       limit: options.limit,
+      refresh: options.refresh ? '1' : undefined,
       sessionId: options.sessionId ?? undefined,
       sshConnectionId: options.sshConnectionId ?? undefined,
       workspaceRoot: options.workspaceRoot ?? undefined,
@@ -931,12 +981,27 @@ export function createWorkspaceClient(baseUrl: string): WorkspaceClient {
       workspaceRoot: options?.workspaceRoot ?? undefined,
       sessionId: options?.sessionId ?? undefined,
       sshConnectionId: options?.sshConnectionId ?? undefined,
+      allowOutsideWorkspace: options?.allowOutsideWorkspace ? '1' : undefined,
     });
+    const headers: Record<string, string> = { ...authHeader(token) };
+    if (options?.ifNoneMatch) {
+      headers['If-None-Match'] = options.ifNoneMatch;
+    }
     try {
       const response = await fetchWithTimeout(withQuery(`${baseUrl}/workspace/file`, params), {
-        headers: authHeader(token),
+        headers,
         signal: options?.signal,
+        ...(options?.fresh ? { cache: 'no-cache' as RequestCache } : {}),
       });
+      if (response.status === 304) {
+        const etag = response.headers?.get?.('etag') ?? options?.ifNoneMatch;
+        return {
+          ok: true,
+          retryable: false,
+          notModified: true,
+          ...(etag ? { etag } : {}),
+        };
+      }
       if (!response.ok) {
         return {
           ok: false,
@@ -948,10 +1013,14 @@ export function createWorkspaceClient(baseUrl: string): WorkspaceClient {
           status: response.status,
         };
       }
+      const data = (await response.json()) as WorkspaceFileContent;
+      const headerEtag = response.headers?.get?.('etag');
+      const etag = headerEtag ?? data.etag;
       return {
         ok: true,
         retryable: false,
-        file: (await response.json()) as WorkspaceFileContent,
+        file: etag ? { ...data, etag } : data,
+        ...(etag ? { etag } : {}),
       };
     } catch (error) {
       return {
@@ -959,6 +1028,35 @@ export function createWorkspaceClient(baseUrl: string): WorkspaceClient {
         retryable: true,
         errorMessage: normalizeWorkspaceActionError('加载文件内容', error).message,
       };
+    }
+  };
+
+  const getFileStat = async (
+    token: string,
+    path: string,
+    options?: WorkspaceFileReadOptions,
+  ): Promise<WorkspaceFileStat> => {
+    const params = buildPathParams(path, {
+      ...identityParams(options),
+      allowOutsideWorkspace: options?.allowOutsideWorkspace ? '1' : undefined,
+    });
+    try {
+      const response = await fetchWithTimeout(withQuery(`${baseUrl}/workspace/file/stat`, params), {
+        headers: authHeader(token),
+        signal: options?.signal,
+        cache: 'no-store',
+      });
+      if (!response.ok) {
+        const data = await readJsonErrorData<JsonErrorData>(response);
+        throw new HttpError(
+          buildWorkspaceFileErrorMessage(response.status, data),
+          response.status,
+          data,
+        );
+      }
+      return (await response.json()) as WorkspaceFileStat;
+    } catch (error) {
+      throw normalizeWorkspaceActionError('读取文件状态', error);
     }
   };
 
@@ -997,20 +1095,37 @@ export function createWorkspaceClient(baseUrl: string): WorkspaceClient {
 
     readFileResult,
 
+    getFileStat,
+
     async readFileBinary(token, path, options) {
       const params = buildPathParams(path, {
         workspaceRoot: options?.workspaceRoot ?? undefined,
         sessionId: options?.sessionId ?? undefined,
         sshConnectionId: options?.sshConnectionId ?? undefined,
+        allowOutsideWorkspace: options?.allowOutsideWorkspace ? '1' : undefined,
       });
+      const headers: Record<string, string> = { ...authHeader(token) };
+      if (options?.ifNoneMatch) {
+        headers['If-None-Match'] = options.ifNoneMatch;
+      }
       try {
         const response = await fetchWithTimeout(
           withQuery(`${baseUrl}/workspace/file/binary`, params),
           {
-            headers: authHeader(token),
+            headers,
             signal: options?.signal,
+            ...(options?.fresh ? { cache: 'no-cache' as RequestCache } : {}),
           },
         );
+        const etag = response.headers?.get?.('etag') ?? undefined;
+        if (response.status === 304) {
+          return {
+            buffer: new ArrayBuffer(0),
+            contentType: response.headers?.get?.('content-type') ?? 'application/octet-stream',
+            notModified: true,
+            ...((etag ?? options?.ifNoneMatch) ? { etag: etag ?? options?.ifNoneMatch } : {}),
+          };
+        }
         if (!response.ok) {
           const data = await readJsonErrorData<JsonErrorData>(response);
           throw new HttpError(
@@ -1020,17 +1135,16 @@ export function createWorkspaceClient(baseUrl: string): WorkspaceClient {
           );
         }
         const buffer = await response.arrayBuffer();
-        const contentType = response.headers.get('content-type') ?? 'application/octet-stream';
-        return { buffer, contentType };
+        const contentType = response.headers?.get?.('content-type') ?? 'application/octet-stream';
+        return { buffer, contentType, ...(etag ? { etag } : {}) };
       } catch (error) {
         throw normalizeWorkspaceActionError('读取二进制文件', error);
       }
     },
 
     async writeFile(token, path, content, readOptions?: WorkspaceFileWriteOptions) {
-      await performWorkspaceJsonRequest({
+      const data = await performWorkspaceJsonRequest<{ etag?: unknown }>({
         actionLabel: '写入工作区文件',
-        parseJson: false,
         request: () =>
           fetchWithTimeout(`${baseUrl}/workspace/file`, {
             method: 'PUT',
@@ -1043,6 +1157,7 @@ export function createWorkspaceClient(baseUrl: string): WorkspaceClient {
             }),
           }),
       });
+      return typeof data?.etag === 'string' ? { etag: data.etag } : {};
     },
 
     async createFile(token, path, content = '', readOptions?: WorkspaceFileReadOptions) {

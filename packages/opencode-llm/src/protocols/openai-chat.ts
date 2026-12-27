@@ -1159,7 +1159,10 @@ const mapUsage = (
     usage.cache_created_input_tokens ??
     usage.prompt_tokens_details?.cache_write_tokens ??
     undefined;
-  const nonCached = ProviderShared.subtractTokens(usage.prompt_tokens, cached);
+  const nonCached = ProviderShared.subtractTokens(
+    ProviderShared.subtractTokens(usage.prompt_tokens, cached),
+    cacheWrite,
+  );
   return new Usage({
     inputTokens: usage.prompt_tokens,
     outputTokens: usage.completion_tokens,

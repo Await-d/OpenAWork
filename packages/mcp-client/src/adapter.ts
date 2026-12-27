@@ -233,8 +233,16 @@ export interface MCPAuthProviderLike {
  * `authProvider` when the caller configured OAuth on the upstream
  * MCP server; the SDK then wires the OAuth handshake into the
  * transport's outgoing requests automatically.
+ *
+ * `requestInit.headers` carries the static headers configured on the
+ * server (e.g. `Authorization: Bearer ...`). The MCP SDK only reads
+ * custom headers from this option — without it, header-authenticated
+ * endpoints receive unauthenticated requests and reject the connect.
  */
-type TransportOpts = { authProvider?: MCPAuthProviderLike };
+type TransportOpts = {
+  authProvider?: MCPAuthProviderLike;
+  requestInit?: { headers?: Record<string, string> };
+};
 
 type SDKModule = {
   Client: new (
@@ -365,9 +373,14 @@ export class MCPClientAdapterImpl implements MCPClientAdapter {
         throw new Error(`MCP server ${server.id} is missing url`);
       }
       const baseUrl = new URL(server.url);
-      const transportOpts: TransportOpts | undefined = server.authProvider
-        ? { authProvider: server.authProvider }
-        : undefined;
+      const hasHeaders = Object.keys(expandedHeaders).length > 0;
+      const transportOpts: TransportOpts | undefined =
+        server.authProvider || hasHeaders
+          ? {
+              ...(server.authProvider ? { authProvider: server.authProvider } : {}),
+              ...(hasHeaders ? { requestInit: { headers: expandedHeaders } } : {}),
+            }
+          : undefined;
 
       try {
         await connectWithTimeout(

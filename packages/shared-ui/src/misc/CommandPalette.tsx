@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { isImeComposingNativeEvent } from '../utils/ime-composition.js';
+import { useModalFocusManagement } from '../feedback/modal-focus.js';
 
 export interface CommandItem {
   id: string;
@@ -31,6 +32,7 @@ export function CommandPalette({
   const [internalQuery, setInternalQuery] = useState('');
   const [selectedIndex, setSelectedIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
   const query = controlledQuery ?? internalQuery;
 
   const updateQuery = (value: string) => {
@@ -121,6 +123,8 @@ export function CommandPalette({
     }
   }, [filtered.length, selectedIndex]);
 
+  useModalFocusManagement(dialogRef, isOpen);
+
   if (!isOpen) {
     return null;
   }
@@ -139,8 +143,11 @@ export function CommandPalette({
       }}
     >
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
+        aria-label="命令面板"
+        tabIndex={-1}
         style={{
           width: 'min(680px, 92vw)',
           background: 'var(--bg-overlay)',

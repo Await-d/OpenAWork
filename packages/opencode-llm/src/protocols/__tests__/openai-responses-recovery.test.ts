@@ -107,19 +107,19 @@ describe('OpenAI Responses 流式恢复', () => {
     action: { type: 'search', query: 'opencode' },
   };
 
-  const hostedRequest = (store: boolean) =>
+  const hostedRequest = (store: boolean, item: Record<string, unknown> = hostedItem) =>
     new LLMRequest({
       model: Responses.route.model({ id: 'gpt-4.1' }),
       system: [],
       messages: [
         Message.assistant([
           ToolResultPart.make({
-            id: 'ws_1',
-            name: 'web_search',
-            result: hostedItem,
+            id: String(item.id),
+            name: String(item.type),
+            result: item,
             resultType: 'json',
             providerExecuted: true,
-            providerMetadata: { openai: { itemId: 'ws_1' } },
+            providerMetadata: { openai: { itemId: String(item.id) } },
           }),
         ]),
       ],
@@ -133,6 +133,56 @@ describe('OpenAI Responses 流式恢复', () => {
     const replayed = body.input.find((item) => 'type' in item && item.type === 'web_search_call');
     expect(replayed).toMatchObject({ type: 'web_search_call', id: 'ws_1' });
     expect(body.input.some((item) => 'type' in item && item.type === 'item_reference')).toBe(false);
+  });
+
+  it('store:false 时回放所有支持的 hosted 工具条目', async () => {
+    const items = [
+      {
+        type: 'file_search_call',
+        id: 'fs_1',
+        status: 'completed',
+        queries: ['query'],
+        results: [{ file_id: 'file_1' }],
+      },
+      {
+        type: 'code_interpreter_call',
+        id: 'ci_1',
+        status: 'completed',
+        code: 'print(1)',
+        container_id: 'cn_1',
+        outputs: [{ type: 'logs', logs: '1' }],
+      },
+      {
+        type: 'mcp_call',
+        id: 'mcp_1',
+        status: 'completed',
+        server_label: 'server',
+        name: 'tool',
+        arguments: { value: 1 },
+        output: 'done',
+      },
+      {
+        type: 'local_shell_call',
+        id: 'sh_1',
+        status: 'completed',
+        action: { command: 'echo ok' },
+        outputs: [{ stdout: 'ok' }],
+      },
+    ];
+
+    for (const item of items) {
+      const body = await Effect.runPromise(
+        Responses.protocol.body.from(hostedRequest(false, item)),
+      );
+
+      expect(body.input).toContainEqual(item);
+      expect(body.input).not.toContainEqual(
+        expect.objectContaining({
+          role: 'user',
+          content: expect.arrayContaining([expect.objectContaining({ type: 'input_text' })]),
+        }),
+      );
+    }
   });
 
   it('store 开启时改用 item_reference', async () => {

@@ -20,7 +20,8 @@
  *    import，因此手写路径而不是用 `channel`。
  *
  * 缓存：正向结果进程级缓存（key 为 engine，当前只有 chromium）；负向结果做 ~5s TTL
- * 缓存，既能让刚安装/刚升级的浏览器被迅速拾取，也避免状态轮询反复打盘。
+ * 缓存，既能让刚安装/刚升级的浏览器被迅速拾取，也避免状态轮询反复打盘。探测本身有
+ * 墙钟与单候选超时；超时的候选路径进入短期冷却（不再重复发起会阻塞的 stat）。
  */
 
 import { constants } from 'node:fs';
@@ -83,6 +84,10 @@ export interface ProbeLiveBrowserAvailabilityOptions {
   isExecutableUsable?: (executablePath: string) => Promise<boolean>;
   /** 测试注入点：覆盖「目录是否存在」检查（用于区分 stale-managed 与 outright-missing）。 */
   directoryExists?: (directoryPath: string) => Promise<boolean>;
+  /** 整体探测墙钟上限（毫秒）；`<= 0` 关闭整体超时。 */
+  timeoutMs?: number;
+  /** 单个候选磁盘校验上限（毫秒）；`<= 0` 关闭单候选超时。 */
+  candidateTimeoutMs?: number;
 }
 
 /** 各平台浏览器候选路径的公共注入点（不依赖宿主环境，便于测试非本机平台）。 */
@@ -510,22 +515,92 @@ function buildUnavailableProbe(
   return probe;
 }
 
+/**
+ * 探测墙钟上限（毫秒）。
+ *
+ * 候选路径可能落在 autofs / NFS / FUSE 等不可达挂载上，`stat` 会阻塞数十秒甚至更久；
+ * 状态接口（`/browser-live/status`、`/desktop-automation/status`）如果直接 await 探测，
+ * 就会被前端 20s 超时掐断并折叠成「网络异常」。因此整体与单候选都必须有界。
+ */
+export const DEFAULT_LIVE_BROWSER_PROBE_TIMEOUT_MS = 1_500;
+export const DEFAULT_LIVE_BROWSER_PROBE_CANDIDATE_TIMEOUT_MS = 500;
+
+/**
+ * 超时候选路径的冷却时间：`Promise.race` 只能让调用方不再等待，底层 `stat` 仍会
+ * 占着 libuv 线程直到内核超时；短时间内反复重试同一不可达路径会耗尽线程池。
+ */
+export const TIMED_OUT_CANDIDATE_COOLDOWN_MS = 60_000;
+const timedOutCandidatePaths = new Map<string, number>();
+
+class ProbeTimeoutError extends Error {}
+
+async function runWithProbeTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    return await promise;
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new ProbeTimeoutError()), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
+}
+
 async function runProbe(
   options: ProbeLiveBrowserAvailabilityOptions,
 ): Promise<BrowserLiveBrowserProbe> {
   const isExecutableUsable = options.isExecutableUsable ?? defaultIsExecutableUsable;
   const directoryExists = options.directoryExists ?? defaultDirectoryExists;
+  const timeoutMs = options.timeoutMs ?? DEFAULT_LIVE_BROWSER_PROBE_TIMEOUT_MS;
+  const candidateTimeoutMs =
+    options.candidateTimeoutMs ?? DEFAULT_LIVE_BROWSER_PROBE_CANDIDATE_TIMEOUT_MS;
+  const startedAt = Date.now();
+  const deadline = timeoutMs > 0 ? startedAt + timeoutMs : Number.POSITIVE_INFINITY;
 
   try {
     const candidates = options.candidates ?? buildDefaultLiveBrowserCandidates();
     let staleManaged: { executablePath: string; revision: string } | null = null;
+    let timedOut = false;
 
     for (const candidate of candidates) {
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) {
+        timedOut = true;
+        break;
+      }
       const executablePath = candidate.resolveExecutablePath();
       if (executablePath === null || executablePath.length === 0) {
         continue;
       }
-      if (await isExecutableUsable(executablePath)) {
+      const cooldownUntil = timedOutCandidatePaths.get(executablePath);
+      if (cooldownUntil !== undefined) {
+        if (cooldownUntil > Date.now()) {
+          timedOut = true;
+          continue;
+        }
+        timedOutCandidatePaths.delete(executablePath);
+      }
+      const checkBudgetMs =
+        candidateTimeoutMs > 0 ? Math.min(remainingMs, candidateTimeoutMs) : remainingMs;
+      let usable: boolean;
+      try {
+        usable = await runWithProbeTimeout(isExecutableUsable(executablePath), checkBudgetMs);
+      } catch (error) {
+        if (error instanceof ProbeTimeoutError) {
+          timedOutCandidatePaths.set(executablePath, Date.now() + TIMED_OUT_CANDIDATE_COOLDOWN_MS);
+          timedOut = true;
+          continue;
+        }
+        throw error;
+      }
+      if (usable) {
         return buildReadyProbe(candidate.source, executablePath);
       }
 
@@ -533,8 +608,42 @@ async function runProbe(
       // 不能让它遮蔽可用的系统 Chrome，所以先标记、继续探测后续候选。
       if (candidate.source === 'managed') {
         const managed = matchManagedRevision(executablePath);
-        if (managed && (await directoryExists(managed.directory))) {
-          staleManaged = { executablePath, revision: managed.revision };
+        if (managed) {
+          const dirRemainingMs = deadline - Date.now();
+          if (dirRemainingMs <= 0) {
+            timedOut = true;
+            break;
+          }
+          const dirBudgetMs =
+            candidateTimeoutMs > 0 ? Math.min(dirRemainingMs, candidateTimeoutMs) : dirRemainingMs;
+          const dirCooldownUntil = timedOutCandidatePaths.get(managed.directory);
+          if (dirCooldownUntil !== undefined) {
+            if (dirCooldownUntil > Date.now()) {
+              timedOut = true;
+              continue;
+            }
+            timedOutCandidatePaths.delete(managed.directory);
+          }
+          let directoryPresent: boolean;
+          try {
+            directoryPresent = await runWithProbeTimeout(
+              directoryExists(managed.directory),
+              dirBudgetMs,
+            );
+          } catch (error) {
+            if (error instanceof ProbeTimeoutError) {
+              timedOutCandidatePaths.set(
+                managed.directory,
+                Date.now() + TIMED_OUT_CANDIDATE_COOLDOWN_MS,
+              );
+              timedOut = true;
+              continue;
+            }
+            throw error;
+          }
+          if (directoryPresent) {
+            staleManaged = { executablePath, revision: managed.revision };
+          }
         }
       }
     }
@@ -545,6 +654,13 @@ async function runProbe(
         executablePath: staleManaged.executablePath,
         expectedRevision: staleManaged.revision,
         installable: true,
+      });
+    }
+
+    if (timedOut) {
+      return buildUnavailableProbe('probe-failed', {
+        installable: false,
+        detail: `browser availability probe timed out after ${Date.now() - startedAt}ms`,
       });
     }
 
@@ -572,6 +688,14 @@ interface NegativeProbeCacheEntry {
 const negativeProbeCache = new Map<'chromium', NegativeProbeCacheEntry>();
 
 /**
+ * 同 engine 的在飞探测合并：状态页一次挂载可能并发请求
+ * `/browser-live/status` 与 `/desktop-automation/status`，若各自探测就会重复打盘
+ * （遇到不可达挂载时还会重复制造阻塞的 stat）。所有调用共享同一份结果。
+ */
+const inFlightProbes = new Map<'chromium', Promise<BrowserLiveBrowserProbe>>();
+let probeGeneration = 0;
+
+/**
  * 探测实况浏览器是否真的可用（只做路径解析 + 磁盘校验，不启动浏览器）。
  *
  * 正向结果在进程生命周期内缓存；负向结果缓存 `NEGATIVE_PROBE_CACHE_TTL_MS`。
@@ -593,21 +717,42 @@ export async function probeLiveBrowserAvailability(
     negativeProbeCache.delete(engine);
   }
 
-  const probe = await runProbe(options);
-  if (probe.available) {
-    positiveProbeCache.set(engine, probe);
-    negativeProbeCache.delete(engine);
-  } else {
-    negativeProbeCache.set(engine, {
-      probe,
-      expiresAt: Date.now() + NEGATIVE_PROBE_CACHE_TTL_MS,
-    });
+  const inFlight = inFlightProbes.get(engine);
+  if (inFlight !== undefined) {
+    return inFlight;
   }
-  return probe;
+
+  const generation = probeGeneration;
+  let pending: Promise<BrowserLiveBrowserProbe>;
+  pending = runProbe(options)
+    .then((probe) => {
+      if (generation === probeGeneration) {
+        if (probe.available) {
+          positiveProbeCache.set(engine, probe);
+          negativeProbeCache.delete(engine);
+        } else {
+          negativeProbeCache.set(engine, {
+            probe,
+            expiresAt: Date.now() + NEGATIVE_PROBE_CACHE_TTL_MS,
+          });
+        }
+      }
+      return probe;
+    })
+    .finally(() => {
+      if (inFlightProbes.get(engine) === pending) {
+        inFlightProbes.delete(engine);
+      }
+    });
+  inFlightProbes.set(engine, pending);
+  return pending;
 }
 
 /** 清空正向与负向缓存（测试用；注入候选后需要隔离上一次探测的缓存）。 */
 export function resetLiveBrowserAvailabilityCache(): void {
+  probeGeneration += 1;
   positiveProbeCache.clear();
   negativeProbeCache.clear();
+  inFlightProbes.clear();
+  timedOutCandidatePaths.clear();
 }

@@ -418,8 +418,8 @@ describe('describeScopeLevelsUnavailable', () => {
     // 的 scope 里出现反引号或 `;` 与 shell 完全无关，见下一个 describe。
     expect(
       describeScopeLevelsUnavailable({
-        previewAction: '执行命令: echo $(date)',
-        scope: 'echo $(date)',
+        previewAction: '执行命令: echo $(date',
+        scope: 'echo $(date',
         always: undefined,
       }),
     ).toContain('命令替换');
@@ -449,14 +449,22 @@ describe('describeScopeLevelsUnavailable', () => {
     });
     expect(singleQuoted).not.toContain('结构无法解析');
     expect(singleQuoted).toContain('没有更宽的可用授权范围');
-    // 引号外（含双引号内，它当前层就会展开）是另一种原因：结构本身解析不了。
+    // 引号外且**括号未闭合**才是「结构本身解析不了」；合法的 `$(date)` 不能仅凭
+    // 「存在命令替换」就被报成语法错误（现场 curl + `$(docker exec ...)` 即此误报）。
+    expect(
+      describeScopeLevelsUnavailable({
+        previewAction: '执行命令: echo "$(date"',
+        scope: 'echo "$(date"',
+        always: undefined,
+      }),
+    ).toContain('结构无法解析');
     expect(
       describeScopeLevelsUnavailable({
         previewAction: '执行命令: echo "$(date)"',
         scope: 'echo "$(date)"',
         always: undefined,
       }),
-    ).toContain('结构无法解析');
+    ).not.toContain('结构无法解析');
     expect(describeScopeLevelsUnavailable({ scope: 'ls -la', always: [] })).toContain(
       '没有可放宽的授权范围',
     );
@@ -526,6 +534,26 @@ describe('PermissionPrompt', () => {
     expect(html).toContain('open_websearch:*');
   });
 
+  it('deciding 状态显示「正在裁决」并禁用所有操作按钮', () => {
+    const html = renderToStaticMarkup(
+      createElement(PermissionPrompt, {
+        requestId: 'perm-deciding-1',
+        toolName: 'bash',
+        scope: 'ls -la',
+        reason: '需要执行工作区命令',
+        riskLevel: 'medium',
+        previewAction: '执行命令: ls -la',
+        deciding: true,
+        onDecide: () => undefined,
+      }),
+    );
+
+    expect(html).toContain('父代理正在自动裁决，请稍候…');
+    expect(html).not.toContain('<kbd');
+    const disabledButtons = html.match(/<button[^>]*disabled=""/g) ?? [];
+    expect(disabledButtons.length).toBeGreaterThanOrEqual(4);
+  });
+
   it('PTC 审批：专属三档（仅本次代码 / 所有 PTC 调用），不铺半截 scope 且解释不掺 shell 术语', () => {
     // 现场快照：scope 是 `run_code:<整段代码指纹>`（历史上是源码前 120 字符），
     // 后端下发专属放宽档 `run_code:*`。
@@ -563,6 +591,32 @@ describe('PermissionPrompt', () => {
 });
 
 describe('PTC 专属授权档位', () => {
+  it('网关下发 run_code:tools-* 候选时，中间档「同类脚本」可用并写明工具集合', () => {
+    const { levels, availableLevels } = resolveAlwaysScopeSelection(
+      '执行 run_code（只读子工具）',
+      'run_code:abc123',
+      ['run_code:tools-grep,read', 'run_code:*'],
+    );
+    expect(levels.map((level) => level.unavailable === true)).toEqual([false, false, false]);
+    expect(levels[1]!.label).toBe('同类脚本');
+    expect(levels[1]!.pattern).toBe('run_code:tools-grep,read');
+    expect(levels[1]!.description).toContain('grep');
+    expect(levels[1]!.description).toContain('read');
+    expect(availableLevels.map((level) => level.label)).toEqual([
+      '仅本次代码',
+      '同类脚本',
+      '所有 PTC 调用',
+    ]);
+  });
+
+  it('没有 run_code:tools-* 候选时，中间档仍保持不可用（不凭空放宽）', () => {
+    const levels = categorizeAlwaysPatterns('执行 run_code（纯计算）', 'run_code:abc123', [
+      'run_code:*',
+    ]);
+    expect(levels[1]!.unavailable).toBe(true);
+    expect(levels[1]!.pattern).toBe('run_code:abc123');
+  });
+
   it('默认选中「所有 PTC 调用」，让本会话/永久允许真正覆盖后续脚本', () => {
     const { levels, availableLevels, selectedLevel } = resolveAlwaysScopeSelection(
       '执行 run_code（含 1 类有副作用子工具）',
@@ -595,5 +649,137 @@ describe('PTC 专属授权档位', () => {
     expect(formatAlwaysScopePattern('run_code:abc123', { isFullScope: true })).toBe(
       '本次提交的代码',
     );
+  });
+});
+
+describe('heredoc 命令的三档与不可用原因', () => {
+  const heredoc = [
+    "python3 - <<'PY'",
+    'from pathlib import Path',
+    "p = Path('frontend/src/routes/_index/home/-components/item.tsx')",
+    "p.write_text('hello')",
+    'PY',
+  ].join('\n');
+  const preview = `执行命令: ${heredoc}`;
+
+  it('网关下发 python3 * 候选时，同子命令档可用（不再整体置灰）', () => {
+    const levels = categorizeAlwaysPatterns(preview, heredoc, ['python3 *']);
+
+    expect(levels[1]!.unavailable).toBeUndefined();
+    expect(levels[1]!.pattern).toBe('python3 *');
+    // 只有一条候选（partial === base）时「同类指令」置灰，与单条 python3 命令一致。
+    expect(levels[2]!.unavailable).toBe(true);
+  });
+
+  it('网关未下发候选时也不再自造失败：正文换行不算语句分隔符', () => {
+    const levels = categorizeAlwaysPatterns(preview, heredoc, undefined);
+
+    expect(levels[1]!.unavailable).toBeUndefined();
+    expect(levels[1]!.pattern).toBe('python3 *');
+    expect(levels[1]!.description).not.toContain('多条语句');
+  });
+
+  it('describeScopeLevelsUnavailable 不把 heredoc 归为「多条语句」', () => {
+    const reason = describeScopeLevelsUnavailable({
+      previewAction: preview,
+      scope: heredoc,
+      always: undefined,
+    });
+
+    expect(reason).not.toContain('多条语句');
+    expect(reason).toContain('没有可放宽的授权范围');
+  });
+
+  it('正文含反引号但分隔符带引号时，不再报「命令替换结构无法解析」', () => {
+    const withBacktick = [
+      "python3 - <<'PY'",
+      "p.write_text('''export const X = () => <div className={`a`} />''')",
+      'PY',
+    ].join('\n');
+    const reason = describeScopeLevelsUnavailable({
+      previewAction: `执行命令: ${withBacktick}`,
+      scope: withBacktick,
+      always: ['python3 *'],
+    });
+
+    expect(reason).not.toContain('命令替换');
+    expect(reason).not.toContain('多条语句');
+  });
+});
+
+describe('算术展开与复合语句的三档与不可用原因', () => {
+  const loop =
+    'for n in 63 82 583; do echo "---$n---"; sed -n "$((n+1))p" rattle/src/server/services.rt; done';
+  const preview = `执行命令: ${loop}`;
+
+  it('for 循环：后两档置灰，原因说明复合语句而非命令替换', () => {
+    const levels = categorizeAlwaysPatterns(preview, loop, undefined);
+
+    expect(levels[1]!.unavailable).toBe(true);
+    expect(levels[2]!.unavailable).toBe(true);
+    expect(levels[1]!.description).toContain('复合语句');
+    expect(levels[1]!.description).not.toContain('命令替换');
+    expect(levels[1]!.description).toContain('相同命令会直接放行');
+  });
+
+  it('即使网关漏发候选，前端也不为复合语句自造 for * 候选', () => {
+    const levels = categorizeAlwaysPatterns(preview, loop, undefined);
+
+    expect(levels.map((level) => level.pattern)).toEqual([loop, loop, loop]);
+  });
+
+  it('describeScopeLevelsUnavailable 对 if / while / case 同样给出复合语句原因', () => {
+    for (const scope of [
+      'if true; then echo a; fi',
+      'while true; do sleep 1; done',
+      'case $x in a) echo a;; esac',
+    ]) {
+      const reason = describeScopeLevelsUnavailable({
+        previewAction: `执行命令: ${scope}`,
+        scope,
+        always: [],
+      });
+      expect(reason).toContain('复合语句');
+      expect(reason).not.toContain('命令替换');
+      expect(reason).not.toContain('多条语句');
+    }
+  });
+
+  it('纯算术展开不算命令替换，也不显示命令替换风险提示', () => {
+    const scope = 'echo $((1+2))';
+    const levels = categorizeAlwaysPatterns(`执行命令: ${scope}`, scope, ['echo *']);
+
+    expect(levels[1]!.unavailable).toBeUndefined();
+    expect(levels[1]!.pattern).toBe('echo *');
+    expect(levels[1]!.description).not.toContain('含 $() / 反引号');
+    expect(
+      describeScopeLevelsUnavailable({
+        previewAction: `执行命令: ${scope}`,
+        scope,
+        always: undefined,
+      }),
+    ).not.toContain('命令替换');
+  });
+
+  it('sed -n "$((n+1))p" 走普通语句候选，不报命令替换结构无法解析', () => {
+    const scope = 'sed -n "$((n+1))p" rattle/src/server/services.rt';
+    const reason = describeScopeLevelsUnavailable({
+      previewAction: `执行命令: ${scope}`,
+      scope,
+      always: undefined,
+    });
+    expect(reason).not.toContain('命令替换');
+    expect(reason).not.toContain('复合语句');
+
+    const levels = categorizeAlwaysPatterns(`执行命令: ${scope}`, scope, ['sed -n *', 'sed *']);
+    expect(levels[1]!.pattern).toBe('sed -n *');
+    expect(levels[2]!.pattern).toBe('sed *');
+  });
+
+  it('算术内部嵌套真正的命令替换时仍提示风险', () => {
+    const scope = 'echo $(( $(id) + 1 ))';
+    const levels = categorizeAlwaysPatterns(`执行命令: ${scope}`, scope, ['echo *']);
+
+    expect(levels[1]!.description).toContain('含 $() / 反引号');
   });
 });

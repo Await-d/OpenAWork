@@ -93,6 +93,29 @@ function isCodeExecScope(scope: string): boolean {
   return scope.trim().startsWith(CODE_EXEC_SCOPE_PREFIX);
 }
 
+/** PTC 中间档前缀：`run_code:tools-a,b`（工具集合按集合包含关系放宽）。 */
+const CODE_EXEC_TOOLSET_PREFIX = 'run_code:tools-';
+
+/**
+ * 解析 PTC 中间档 scope 的工具集合；不是中间档时返回 `null`。
+ *
+ * 与网关 `permission-approval-match.ts` 的 `parseCodeExecScope` 同一口径：
+ * `run_code:tools-a,b` → `['a','b']`（已归一排序）。
+ */
+function parseCodeExecToolset(scope: string): string[] | null {
+  const trimmed = scope.trim();
+  if (!trimmed.startsWith(CODE_EXEC_TOOLSET_PREFIX)) return null;
+  const raw = trimmed.slice(CODE_EXEC_TOOLSET_PREFIX.length);
+  return [
+    ...new Set(
+      raw
+        .split(',')
+        .map((name) => name.trim())
+        .filter(Boolean),
+    ),
+  ].sort((left, right) => left.localeCompare(right));
+}
+
 function tokenizeShellCommand(command: string): string[] {
   const tokens: string[] = [];
   let current = '';
@@ -164,6 +187,179 @@ function readPrimaryCommandTokens(tokens: string[]): string[] {
   return primary;
 }
 
+const REDIRECT_OPERATOR_RE = /^(?:&>>|&>|<<<|<<-|<<|<>|<&|>&|>\||>>|>|<)/;
+
+/**
+ * 把一条单语句中的重定向从「命令词」里剥离，用于推导审批前缀。
+ *
+ * 与网关 `tools/bash-arity.ts` 的 `stripRedirectionsForPatterns` 同一口径
+ * （shared-ui 不依赖网关服务包，改一处必须改另一处）：重定向只保留在资源原文里，
+ * 不参与命令名 / 子命令 / 参数的前缀推导——末尾重定向去掉、夹在命令词之间的
+ * 重定向截断命令词、前置重定向返回空串退回精确授权。
+ */
+function stripRedirectionsForPatterns(command: string): string {
+  let out = '';
+  let beforeFirstRedirect = '';
+  let seenRedirect = false;
+  let wordAfterFirstRedirect = false;
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  let atTokenStart = true;
+  let arithmeticDepth = 0;
+
+  const skipTarget = (start: number): number => {
+    let cursor = start;
+    while (cursor < command.length && (command[cursor] === ' ' || command[cursor] === '\t')) {
+      cursor += 1;
+    }
+    if (cursor >= command.length) return cursor;
+    let quote: string | undefined;
+    let escape = false;
+    let depth = 0;
+    for (; cursor < command.length; cursor += 1) {
+      const current = command[cursor]!;
+      if (escape) {
+        escape = false;
+        continue;
+      }
+      if (current === '\\' && quote !== "'") {
+        escape = true;
+        continue;
+      }
+      if (quote) {
+        if (current === quote) quote = undefined;
+        continue;
+      }
+      if (current === "'" || current === '"') {
+        quote = current;
+        continue;
+      }
+      if (current === '(') {
+        depth += 1;
+        continue;
+      }
+      if (current === ')') {
+        if (depth === 0) return cursor;
+        depth -= 1;
+        if (depth === 0) return cursor + 1;
+        continue;
+      }
+      if (depth > 0) continue;
+      if (current === ' ' || current === '\t' || current === '\n' || current === '\r') break;
+      if (
+        current === ';' ||
+        current === '|' ||
+        current === '&' ||
+        current === '<' ||
+        current === '>'
+      ) {
+        break;
+      }
+    }
+    return cursor;
+  };
+
+  for (let index = 0; index < command.length; index += 1) {
+    const ch = command[index]!;
+
+    if (arithmeticDepth > 0) {
+      if (ch === '(') arithmeticDepth += 1;
+      else if (ch === ')') arithmeticDepth -= 1;
+      out += ch;
+      if (seenRedirect && !/\s/.test(ch)) wordAfterFirstRedirect = true;
+      continue;
+    }
+
+    if (escaped) {
+      out += ch;
+      if (seenRedirect) wordAfterFirstRedirect = true;
+      escaped = false;
+      atTokenStart = false;
+      continue;
+    }
+    if (ch === '\\' && !inSingle) {
+      out += ch;
+      escaped = true;
+      continue;
+    }
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+      out += ch;
+      if (seenRedirect) wordAfterFirstRedirect = true;
+      atTokenStart = false;
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      out += ch;
+      if (seenRedirect) wordAfterFirstRedirect = true;
+      atTokenStart = false;
+      continue;
+    }
+    if (inSingle || inDouble) {
+      out += ch;
+      if (seenRedirect) wordAfterFirstRedirect = true;
+      continue;
+    }
+
+    if (ch === '$' && command[index + 1] === '(' && command[index + 2] === '(') {
+      arithmeticDepth = 2;
+      out += '$((';
+      index += 2;
+      if (seenRedirect) wordAfterFirstRedirect = true;
+      atTokenStart = false;
+      continue;
+    }
+    if (ch === '(' && command[index + 1] === '(') {
+      arithmeticDepth = 2;
+      out += '((';
+      index += 1;
+      if (seenRedirect) wordAfterFirstRedirect = true;
+      atTokenStart = false;
+      continue;
+    }
+
+    if (ch === ';' || ch === '\n' || ch === '\r' || ch === '|') break;
+    if (ch === '&' && command[index + 1] !== '>') break;
+
+    if (atTokenStart && /[0-9]/.test(ch)) {
+      let end = index;
+      while (end < command.length && /[0-9]/.test(command[end]!)) end += 1;
+      if (command[end] === '<' || command[end] === '>') {
+        index = end - 1;
+        continue;
+      }
+    }
+
+    if (ch === '<' || ch === '>' || (ch === '&' && command[index + 1] === '>')) {
+      const operator = REDIRECT_OPERATOR_RE.exec(command.slice(index))?.[0];
+      if (operator) {
+        if (!seenRedirect) {
+          beforeFirstRedirect = out;
+          seenRedirect = true;
+        }
+        index = skipTarget(index + operator.length) - 1;
+        atTokenStart = true;
+        continue;
+      }
+    }
+
+    if (/\s/.test(ch)) {
+      out += ch;
+      atTokenStart = true;
+      continue;
+    }
+
+    out += ch;
+    atTokenStart = false;
+    if (seenRedirect) wordAfterFirstRedirect = true;
+  }
+
+  if (seenRedirect && wordAfterFirstRedirect) return beforeFirstRedirect.trim();
+  return out.trim();
+}
+
 /**
  * 命令替换（`$()` / 反引号）判定。
  *
@@ -180,20 +376,385 @@ function containsCommandSubstitution(command: string): boolean {
 }
 
 /**
- * 是否存在**引号外**的命令替换（`$(` / 反引号）。
+ * heredoc 头部（`<<EOF` / `<<-EOF` / `<<'EOF'`）。
  *
- * 只用来把「无法放宽」的**原因说清楚**，不参与权限判定（判定在网关）。
- * 它回答的问题很窄：用户写的 `$(` 是不是全在单引号里？
- *
- * 双引号内的 `$()` **会**展开，所以算「引号外」；单引号内的才算字面量。
- *
- * 与 `containsCommandSubstitution`（粗判、引号无关）必须同时存在：粗判回答
- * 「要不要额外审批」（保守），本函数只决定文案怎么写。
+ * 与网关 `tools/bash-arity.ts` 的同名结构同一口径（shared-ui 不依赖网关包，只能
+ * 各留一份，**改一处必须改另一处**）。heredoc 正文在下一个换行之后才开始，正文里的
+ * 换行 / `;` / `|` / 引号都不是当前语句的边界——不识别它会把 `python3 - <<'PY' … PY`
+ * 误判成多条语句，把「同子命令 / 同类指令」两档一起置灰。
  */
-function hasUnquotedCommandSubstitution(command: string): boolean {
+interface HeredocHeader {
+  delimiter: string;
+  stripTabs: boolean;
+  /** 分隔符被引号 / 反斜杠包裹：正文不做任何展开（shell 语义）。 */
+  quoted: boolean;
+  endIndex: number;
+}
+
+function readHeredocHeader(command: string, startIndex: number): HeredocHeader | null {
+  let cursor = startIndex + 2;
+  let stripTabs = false;
+  if (command[cursor] === '-') {
+    stripTabs = true;
+    cursor += 1;
+  }
+  while (cursor < command.length && (command[cursor] === ' ' || command[cursor] === '\t')) {
+    cursor += 1;
+  }
+
+  const wordStart = cursor;
+  let delimiter = '';
+  let quoted = false;
+  while (cursor < command.length) {
+    const ch = command[cursor]!;
+    if (
+      ch === ' ' ||
+      ch === '\t' ||
+      ch === '\n' ||
+      ch === '\r' ||
+      ch === ';' ||
+      ch === '|' ||
+      ch === '&' ||
+      ch === '<' ||
+      ch === '>' ||
+      ch === '(' ||
+      ch === ')'
+    ) {
+      break;
+    }
+    if (ch === "'" || ch === '"') {
+      quoted = true;
+      const quote = ch;
+      cursor += 1;
+      while (cursor < command.length && command[cursor] !== quote) {
+        if (quote === '"' && command[cursor] === '\\' && cursor + 1 < command.length) {
+          delimiter += command[cursor + 1]!;
+          cursor += 2;
+          continue;
+        }
+        delimiter += command[cursor]!;
+        cursor += 1;
+      }
+      if (cursor >= command.length) return null;
+      cursor += 1;
+      continue;
+    }
+    if (ch === '\\' && cursor + 1 < command.length) {
+      quoted = true;
+      delimiter += command[cursor + 1]!;
+      cursor += 2;
+      continue;
+    }
+    delimiter += ch;
+    cursor += 1;
+  }
+
+  if (cursor === wordStart || delimiter.length === 0) return null;
+  return { delimiter, stripTabs, quoted, endIndex: cursor - 1 };
+}
+
+function consumeHeredocBody(
+  command: string,
+  startIndex: number,
+  header: HeredocHeader,
+): { body: string; nextIndex: number } {
+  let cursor = startIndex;
+  while (cursor < command.length) {
+    const lineStart = cursor;
+    let lineEnd = cursor;
+    while (lineEnd < command.length && command[lineEnd] !== '\n' && command[lineEnd] !== '\r') {
+      lineEnd += 1;
+    }
+    const rawLine = command.slice(lineStart, lineEnd);
+    const compared = header.stripTabs ? rawLine.replace(/^\t+/, '') : rawLine;
+    let next = lineEnd;
+    if (next < command.length && command[next] === '\r') next += 1;
+    if (next < command.length && command[next] === '\n') next += 1;
+    if (compared === header.delimiter) {
+      return { body: command.slice(startIndex, lineStart), nextIndex: next };
+    }
+    cursor = next;
+  }
+  return { body: command.slice(startIndex), nextIndex: command.length };
+}
+
+/**
+ * 从 `openIndex`（指向 `(`）找到配对的 `)` 下标，跳过引号内的括号；找不到返回 -1。
+ */
+function findBalancedParenthesesEnd(command: string, openIndex: number): number {
+  let depth = 0;
   let inSingle = false;
   let inDouble = false;
   let escaped = false;
+  for (let index = openIndex; index < command.length; index += 1) {
+    const ch = command[index]!;
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\' && !inSingle) {
+      escaped = true;
+      continue;
+    }
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      continue;
+    }
+    if (inSingle || inDouble) continue;
+    if (ch === '(') {
+      depth += 1;
+      continue;
+    }
+    if (ch === ')') {
+      depth -= 1;
+      if (depth === 0) return index;
+    }
+  }
+  return -1;
+}
+
+/** 复合语句关键字 → 期望的结束关键字（与网关 bash-arity.ts 同一口径）。 */
+const COMPOUND_STATEMENT_CLOSERS: Record<string, string> = {
+  for: 'done',
+  while: 'done',
+  until: 'done',
+  select: 'done',
+  if: 'fi',
+  case: 'esac',
+  function: '}',
+};
+
+/** 出现在复合语句内部、后面仍跟命令的关键字（`for ...; do <cmd>`）。 */
+const COMPOUND_STATEMENT_CONTINUATIONS = new Set(['do', 'then', 'else', 'elif']);
+
+function previousNonWhitespaceChar(command: string, startIndex: number): string {
+  for (let index = startIndex; index >= 0; index -= 1) {
+    const ch = command[index]!;
+    if (ch !== ' ' && ch !== '\t' && ch !== '\n' && ch !== '\r') return ch;
+  }
+  return '';
+}
+
+/**
+ * 命令是否包含 shell **复合语句**（`for` / `while` / `until` / `select` / `if` /
+ * `case` / `function` / `{ ... }` 分组）。
+ *
+ * 与网关 `tools/bash-arity.ts` 的 `containsShellCompoundStatement` 同一口径（shared-ui
+ * 不依赖网关包，只能各留一份，**改一处必须改另一处**）。
+ *
+ * 复合语句整体是**一条命令**，但没有可拆分的单命令前缀：`for *` 会覆盖任意循环体
+ * （`for x in a; do rm -rf ~; done`）。网关因此不下发放宽候选，前端也必须：
+ * 1) 不在 `deriveBashLikeAlwaysPatterns` 里凭 scope 自造候选；2) 在不可用原因里
+ * 优先说明「复合语句没有可拆分的单命令前缀」，而不是误报命令替换 / 多条语句。
+ */
+function containsShellCompoundStatement(command: string): boolean {
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  let arithmeticDepth = 0;
+  let atCommandStart = true;
+  let inBacktick = false;
+  const pendingHeredocs: HeredocHeader[] = [];
+
+  for (let index = 0; index < command.length; index += 1) {
+    const ch = command[index]!;
+
+    if (arithmeticDepth > 0) {
+      if (ch === '(') arithmeticDepth += 1;
+      else if (ch === ')') arithmeticDepth -= 1;
+      continue;
+    }
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\' && !inSingle) {
+      escaped = true;
+      atCommandStart = false;
+      continue;
+    }
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+      atCommandStart = false;
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      atCommandStart = false;
+      continue;
+    }
+    if (inSingle || inDouble) continue;
+
+    if (ch === '$' && command[index + 1] === '(' && command[index + 2] === '(') {
+      arithmeticDepth = 2;
+      index += 2;
+      atCommandStart = false;
+      continue;
+    }
+    if (ch === '(' && command[index + 1] === '(') {
+      arithmeticDepth = 2;
+      index += 1;
+      atCommandStart = false;
+      continue;
+    }
+
+    if (ch === '<' && command[index + 1] === '<' && command[index + 2] !== '<') {
+      const header = readHeredocHeader(command, index);
+      if (header) {
+        pendingHeredocs.push(header);
+        index = header.endIndex;
+        atCommandStart = false;
+        continue;
+      }
+    }
+    if ((ch === '\n' || ch === '\r') && pendingHeredocs.length > 0) {
+      let cursor = index + 1;
+      if (ch === '\r' && command[cursor] === '\n') cursor += 1;
+      for (const header of pendingHeredocs) {
+        cursor = consumeHeredocBody(command, cursor, header).nextIndex;
+      }
+      pendingHeredocs.length = 0;
+      index = cursor - 1;
+      atCommandStart = true;
+      continue;
+    }
+
+    if (ch === '$' && command[index + 1] === '(') {
+      index += 1;
+      atCommandStart = true;
+      continue;
+    }
+    if (ch === '`') {
+      inBacktick = !inBacktick;
+      atCommandStart = inBacktick;
+      continue;
+    }
+
+    if (ch === ' ' || ch === '\t') continue;
+
+    if (atCommandStart) {
+      if (/[A-Za-z_]/.test(ch)) {
+        let wordEnd = index + 1;
+        while (wordEnd < command.length && /[A-Za-z0-9_./-]/.test(command[wordEnd]!)) {
+          wordEnd += 1;
+        }
+        const word = command.slice(index, wordEnd);
+        const after = command[wordEnd] ?? '';
+        if (!/[A-Za-z0-9_.=/-]/.test(after)) {
+          if (COMPOUND_STATEMENT_CLOSERS[word]) return true;
+          if (COMPOUND_STATEMENT_CONTINUATIONS.has(word)) {
+            index = wordEnd - 1;
+            atCommandStart = true;
+            continue;
+          }
+        }
+        index = wordEnd - 1;
+        atCommandStart = false;
+        continue;
+      }
+      if (ch === '{') {
+        const next = command[index + 1] ?? '';
+        if (next === ' ' || next === '\t' || next === '\n' || next === '\r') return true;
+      }
+      atCommandStart = false;
+      continue;
+    }
+
+    if (ch === ';' || ch === '|' || ch === '\n' || ch === '\r') {
+      atCommandStart = true;
+      continue;
+    }
+    if (ch === '&') {
+      const previous = command[index - 1];
+      const next = command[index + 1];
+      if (previous === '>' || previous === '<' || next === '>') continue;
+      atCommandStart = true;
+      continue;
+    }
+    if (ch === '{') {
+      const next = command[index + 1] ?? '';
+      const standalone = next === ' ' || next === '\t' || next === '\n' || next === '\r';
+      if (standalone && previousNonWhitespaceChar(command, index - 1) === ')') return true;
+    }
+  }
+  return false;
+}
+
+/** 命令替换的最大递归拆解层数（与网关 `MAX_SUBSTITUTION_DEPTH` 同一口径）。 */
+const MAX_SUBSTITUTION_DEPTH = 3;
+
+/**
+ * 未加引号分隔符的 heredoc 正文里是否存在**无法解析**的命令替换。
+ *
+ * 正文里引号不是特殊字符（`'$(id)'` 仍会展开），所以按引号无关扫描，只有 `\` 阻止
+ * 展开。只有括号 / 反引号未闭合或嵌套超过 `MAX_SUBSTITUTION_DEPTH` 层才算无法解析
+ * ——「存在替换」本身不是解析失败。
+ */
+function hasUnresolvableHeredocSubstitution(body: string, depth: number): boolean {
+  for (let index = 0; index < body.length; index += 1) {
+    const ch = body[index]!;
+    if (ch === '\\' && index + 1 < body.length) {
+      index += 1;
+      continue;
+    }
+    if (ch === '`') {
+      const end = body.indexOf('`', index + 1);
+      if (end === -1) return true;
+      const content = body.slice(index + 1, end);
+      if (content.length > 0) {
+        if (depth >= MAX_SUBSTITUTION_DEPTH) return true;
+        if (hasUnresolvableCommandSubstitution(content, depth + 1)) return true;
+      }
+      index = end;
+      continue;
+    }
+    if (ch === '$' && body[index + 1] === '(') {
+      if (body[index + 2] === '(') {
+        // 算术展开 `$((...))` 不是命令替换；内部仍可能嵌套真正的 `$()` / 反引号。
+        const end = findBalancedParenthesesEnd(body, index + 1);
+        if (end === -1) return true;
+        if (hasUnresolvableHeredocSubstitution(body.slice(index + 2, end), depth)) return true;
+        index = end;
+        continue;
+      }
+      const end = findBalancedParenthesesEnd(body, index + 1);
+      if (end === -1) return true;
+      const content = body.slice(index + 2, end);
+      if (content.length > 0) {
+        if (depth >= MAX_SUBSTITUTION_DEPTH) return true;
+        if (hasUnresolvableCommandSubstitution(content, depth + 1)) return true;
+      }
+      index = end;
+      continue;
+    }
+  }
+  return false;
+}
+
+/**
+ * 命令替换（`$()` / 反引号）是否**结构无法解析**（括号 / 反引号未闭合或嵌套过深）。
+ *
+ * 只用来把「无法放宽」的**原因说清楚**，不参与权限判定（判定在网关）。
+ * 关键区别：**存在合法的 `$()` 不等于结构无法解析** —— 现场
+ * `curl ... && curl ...; echo "$(docker exec capy2api sh -c '...')"; ...` 的替换是
+ * 完全闭合的，之前仅凭「有引号外 `$(`」就报「结构无法解析」，答非所问。这里按网关
+ * `extractCommandSubstitutionContents` / `hasDecomposableApprovalScope` 同一口径，
+ * 只有真的配不平或嵌套超过 `MAX_SUBSTITUTION_DEPTH` 层才返回 `true`。
+ *
+ * 双引号内的 `$()` **会**展开，所以照常检查；单引号内的才算字面量。
+ * heredoc 按分隔符是否加引号区分：`<<'PY'` 的正文是字面量，跳过；`<<EOF` 的正文
+ * 会展开，按引号无关扫描。
+ */
+function hasUnresolvableCommandSubstitution(command: string, depth = 0): boolean {
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  const pendingHeredocs: HeredocHeader[] = [];
+
   for (let index = 0; index < command.length; index += 1) {
     const ch = command[index]!;
     if (escaped) {
@@ -213,8 +774,64 @@ function hasUnquotedCommandSubstitution(command: string): boolean {
       continue;
     }
     if (inSingle) continue;
-    if (ch === '`') return true;
-    if (ch === '$' && command[index + 1] === '(') return true;
+
+    if (!inDouble && ch === '<' && command[index + 1] === '<' && command[index + 2] !== '<') {
+      const header = readHeredocHeader(command, index);
+      if (header) {
+        pendingHeredocs.push(header);
+        index = header.endIndex;
+        continue;
+      }
+    }
+
+    if (!inDouble && (ch === '\n' || ch === '\r') && pendingHeredocs.length > 0) {
+      let cursor = index + 1;
+      if (ch === '\r' && command[cursor] === '\n') cursor += 1;
+      for (const header of pendingHeredocs) {
+        const consumed = consumeHeredocBody(command, cursor, header);
+        if (!header.quoted && hasUnresolvableHeredocSubstitution(consumed.body, depth)) {
+          return true;
+        }
+        cursor = consumed.nextIndex;
+      }
+      pendingHeredocs.length = 0;
+      index = cursor - 1;
+      continue;
+    }
+
+    if (ch === '`') {
+      const end = command.indexOf('`', index + 1);
+      if (end === -1) return true;
+      const content = command.slice(index + 1, end);
+      if (content.length > 0) {
+        if (depth >= MAX_SUBSTITUTION_DEPTH) return true;
+        if (hasUnresolvableCommandSubstitution(content, depth + 1)) return true;
+      }
+      index = end;
+      continue;
+    }
+
+    if (ch === '$' && command[index + 1] === '(') {
+      if (command[index + 2] === '(') {
+        // 算术展开 `$((n+1))` 不是命令替换（常见于 `sed -n "$((n+1))p"`），不能
+        // 因此报「命令替换结构无法解析」；内部若嵌套真正的 `$()` / 反引号再检查。
+        const end = findBalancedParenthesesEnd(command, index + 1);
+        if (end === -1) return true;
+        if (hasUnresolvableCommandSubstitution(command.slice(index + 2, end), depth)) {
+          return true;
+        }
+        index = end;
+        continue;
+      }
+      const end = findBalancedParenthesesEnd(command, index + 1);
+      if (end === -1) return true;
+      const content = command.slice(index + 2, end);
+      if (content.length > 0) {
+        if (depth >= MAX_SUBSTITUTION_DEPTH) return true;
+        if (hasUnresolvableCommandSubstitution(content, depth + 1)) return true;
+      }
+      index = end;
+    }
   }
   return false;
 }
@@ -223,14 +840,26 @@ function hasUnquotedCommandSubstitution(command: string): boolean {
  * 命令是否包含**顶层**语句分隔符（`;` / `&&` / `||` / `|` / `&` / 换行）。
  *
  * 与网关 `tools/bash-arity.ts` 的 `splitShellStatements` 同一口径（引号内的不算，
- * `2>&1` / `&>` 这类重定向也不算）。判据只需回答「是不是多语句」，不必真的切分。
+ * `2>&1` / `&>` 这类重定向不算，heredoc 正文与算术表达式内的也不算）。判据只需回答
+ * 「是不是多语句」，不必真的切分。
  */
 function containsShellStatementSeparator(command: string): boolean {
   let inSingle = false;
   let inDouble = false;
   let escaped = false;
+  let arithmeticDepth = 0;
+  const pendingHeredocs: HeredocHeader[] = [];
+
   for (let index = 0; index < command.length; index += 1) {
     const ch = command[index]!;
+
+    // 算术展开 / 算术命令内部：`<<` 是位移不是 heredoc，`|` / `&` 是位运算。
+    if (arithmeticDepth > 0) {
+      if (ch === '(') arithmeticDepth += 1;
+      else if (ch === ')') arithmeticDepth -= 1;
+      continue;
+    }
+
     if (escaped) {
       escaped = false;
       continue;
@@ -248,6 +877,37 @@ function containsShellStatementSeparator(command: string): boolean {
       continue;
     }
     if (inSingle || inDouble) continue;
+
+    if (ch === '$' && command[index + 1] === '(' && command[index + 2] === '(') {
+      arithmeticDepth = 2;
+      index += 2;
+      continue;
+    }
+    if (ch === '(' && command[index + 1] === '(') {
+      arithmeticDepth = 2;
+      index += 1;
+      continue;
+    }
+
+    if (ch === '<' && command[index + 1] === '<' && command[index + 2] !== '<') {
+      const header = readHeredocHeader(command, index);
+      if (header) {
+        pendingHeredocs.push(header);
+        index = header.endIndex;
+        continue;
+      }
+    }
+
+    if ((ch === '\n' || ch === '\r') && pendingHeredocs.length > 0) {
+      let cursor = index + 1;
+      if (ch === '\r' && command[cursor] === '\n') cursor += 1;
+      for (const header of pendingHeredocs) {
+        cursor = consumeHeredocBody(command, cursor, header).nextIndex;
+      }
+      pendingHeredocs.length = 0;
+      index = cursor - 1;
+      continue;
+    }
 
     if (ch === '\n' || ch === '\r' || ch === ';' || ch === '|') return true;
     if (ch === '&') {
@@ -273,11 +933,18 @@ function deriveBashLikeAlwaysPatterns(previewAction: string | undefined, scope: 
   // 的 `*` 带 `s` 标记、会跨语句命中：`cd *` 能覆盖 `cd x && rm -rf ~`。前端若在
   // 这里凭 scope 自造 `echo *` / `cd *` 并作为 alwaysOverride 提交，就等于绕开
   // 网关的安全策略，把它持久化成永久规则。
+  // 复合语句整体是「一条命令」但没有可拆分的单命令前缀（`for *` 会覆盖任意循环体），
+  // 网关同样不下发候选；前端不能在这里凭 scope 自造 `for *` 之类的永久规则。
+  if (containsShellCompoundStatement(scope)) {
+    return [];
+  }
   if (containsCommandSubstitution(scope) || containsShellStatementSeparator(scope)) {
     return [];
   }
 
-  const primaryTokens = readPrimaryCommandTokens(tokenizeShellCommand(scope.trim()));
+  const primaryTokens = readPrimaryCommandTokens(
+    tokenizeShellCommand(stripRedirectionsForPatterns(scope.trim())),
+  );
   if (primaryTokens.length === 0) {
     return [];
   }
@@ -438,6 +1105,25 @@ function collectGroupedPatterns(
 }
 
 /**
+ * 是否存在真正的**命令替换**语法（`$()` 或反引号），排除算术展开 `$((...))`。
+ *
+ * 与粗判 `containsCommandSubstitution` 分工：粗判回答「要不要额外人工审批」（保守，
+ * `$((` 也算），本函数只用于前端**风险提示**——`echo $((1+2))` 是纯算术，不该被
+ * 提示「可能把参数当代码执行」。注意 `$(( $(id) + 1 ))` 里仍有真正的 `$(`，
+ * 因此按「`$(` 后不是 `(`」逐处判断，而不是简单判断是否包含 `$((`。
+ */
+function containsCommandSubstitutionSyntax(command: string): boolean {
+  if (command.includes('`')) return true;
+  let from = 0;
+  while (true) {
+    const index = command.indexOf('$(', from);
+    if (index === -1) return false;
+    if (command[index + 2] !== '(') return true;
+    from = index + 2;
+  }
+}
+
+/**
  * 「含命令替换」时给放宽档位补一句风险提示。
  *
  * 这类命令（`node -e '<任意脚本>'`、`bash -c '<任意脚本>'`）的首命令名本身就是
@@ -446,12 +1132,12 @@ function collectGroupedPatterns(
  * 而实际批准的是任意代码执行——这条提示必须跟着档位走，不能只在「本次执行」区
  * 说一次。
  *
- * 判据与网关的粗判同一口径（引号无关）：只要命令里出现 `$()` / 反引号就提示，
- * 因为网关对这类命令一律要求逐次人工审批，放宽档位本身就是额外授权。
+ * 判据与网关的粗判同一口径（引号无关），但排除算术展开 `$((...))`：它不执行
+ * 内层命令，提示它「可能把参数当代码执行」是误报。
  */
 function describeDynamicEvaluationRisk(previewAction: string | undefined, scope: string): string {
   if (!isBashLikePreviewAction(previewAction)) return '';
-  if (!containsCommandSubstitution(scope)) return '';
+  if (!containsCommandSubstitutionSyntax(scope)) return '';
   return '（含 $() / 反引号：这类命令可能把参数当代码执行）';
 }
 
@@ -466,7 +1152,30 @@ function describeDynamicEvaluationRisk(previewAction: string | undefined, scope:
  * 用户点「本会话允许 / 永久允许」保存下来的是一条几乎不会再次命中的授权，于是每段
  * 新脚本都要重新申请。这里给 PTC 专属档位，让「所有 PTC 调用」真正生效。
  */
-function categorizeCodeExecAlwaysPatterns(scope: string): AlwaysScopeLevel[] {
+function categorizeCodeExecAlwaysPatterns(
+  scope: string,
+  always: string[] | undefined,
+): AlwaysScopeLevel[] {
+  // 中间档候选：网关按本次脚本静态扫描到的工具集合下发的 `run_code:tools-...`。
+  // 没有候选（纯计算 / 含动态调用）时该档保持置灰，不凭空自造「任意脚本」范围。
+  const toolsetPattern = (always ?? []).find((pattern) =>
+    pattern.startsWith(CODE_EXEC_TOOLSET_PREFIX),
+  );
+  const toolset = toolsetPattern ? parseCodeExecToolset(toolsetPattern) : null;
+  const middleLevel: AlwaysScopeLevel = toolsetPattern
+    ? {
+        label: '同类脚本',
+        description: `允许后续脚本调用的工具全部落在本次用到的工具里（${toolset && toolset.length > 0 ? toolset.join('、') : '…'}）。`,
+        pattern: toolsetPattern,
+        category: 'partial',
+      }
+    : {
+        label: '同类脚本',
+        description: 'PTC 脚本按整段代码授权，没有可用的中间放宽粒度。',
+        pattern: scope,
+        category: 'partial',
+        unavailable: true,
+      };
   return [
     {
       label: '仅本次代码',
@@ -474,13 +1183,7 @@ function categorizeCodeExecAlwaysPatterns(scope: string): AlwaysScopeLevel[] {
       pattern: scope,
       category: 'full',
     },
-    {
-      label: '同类脚本',
-      description: 'PTC 脚本按整段代码授权，没有可用的中间放宽粒度。',
-      pattern: scope,
-      category: 'partial',
-      unavailable: true,
-    },
+    middleLevel,
     {
       label: '所有 PTC 调用',
       description: '允许后续任意 run_code 脚本（可调用其它工具）；选“本会话/永久允许”后生效。',
@@ -510,7 +1213,7 @@ export function categorizeAlwaysPatterns(
   alwaysGroups?: PermissionAlwaysGroup[],
 ): AlwaysScopeLevel[] {
   if (isCodeExecScope(scope)) {
-    return categorizeCodeExecAlwaysPatterns(scope);
+    return categorizeCodeExecAlwaysPatterns(scope, always);
   }
   const fullCommand = scope;
   const unavailableReason = describeScopeLevelsUnavailable({ previewAction, scope, always });
@@ -624,6 +1327,12 @@ export function describeScopeLevelsUnavailable(input: {
 }): string {
   const tail = '只能按完整命令授权：相同命令会直接放行，命令有改动则重新询问。';
   if (isCodeExecScope(input.scope)) {
+    const hasToolsetCandidate = Boolean(
+      input.always?.some((pattern) => pattern.startsWith(CODE_EXEC_TOOLSET_PREFIX)),
+    );
+    if (hasToolsetCandidate) {
+      return '可按「同类脚本」（本次用到的工具集合）或「所有 PTC 调用」放宽；没有更宽的中间档。';
+    }
     if (!input.always || input.always.length === 0) {
       return 'PTC 脚本没有按命令前缀放宽的中间档；可按「所有 PTC 调用」授权后续 run_code 脚本。';
     }
@@ -637,7 +1346,10 @@ export function describeScopeLevelsUnavailable(input: {
   // 会给出与该工具毫无关系的解释：现场 PTC 审批弹窗的「同类指令」写着「命令替换
   // （$() / 反引号）结构无法解析」，而用户眼前是一段正常的 JavaScript。
   if (isBashLikePreviewAction(input.previewAction)) {
-    if (containsCommandSubstitution(input.scope) && hasUnquotedCommandSubstitution(input.scope)) {
+    if (containsShellCompoundStatement(input.scope)) {
+      return `复合语句（for / while / if / case 等）没有可拆分的单命令前缀，${tail}`;
+    }
+    if (hasUnresolvableCommandSubstitution(input.scope)) {
       return `命令替换（$() / 反引号）结构无法解析（括号未闭合或嵌套过深），${tail}`;
     }
     // 引号内的 `$()` / 反引号**不再单列一条原因**：当前这层 shell 不展开，网关会
@@ -783,6 +1495,10 @@ export function formatAlwaysScopePattern(
   if (pattern === CODE_EXEC_WIDEST_PATTERN) {
     return '所有 PTC 调用';
   }
+  if (pattern.startsWith(CODE_EXEC_TOOLSET_PREFIX)) {
+    const tools = parseCodeExecToolset(pattern) ?? [];
+    return tools.length > 0 ? `同类脚本（${tools.join('、')}）` : '同类脚本';
+  }
   if (pattern.startsWith(CODE_EXEC_SCOPE_PREFIX) && !pattern.includes('*')) {
     return '本次提交的代码';
   }
@@ -827,6 +1543,14 @@ export interface PermissionPromptProps {
    */
   alwaysGroups?: PermissionAlwaysGroup[];
   pendingDecision?: PermissionDecision | null;
+  /**
+   * 父代理自动裁决进行中（权限请求 `status === 'deciding'`）。
+   *
+   * 此时请求仍然存活（不能从界面抹掉，否则弹窗会「一闪而过」），但用户不能
+   * 再提交决策（回复路由只接受 `pending`，点按钮只会得到 409）。渲染成不可
+   * 操作并提示「正在裁决」，等裁决结果通过 `permission_replied` 收口。
+   */
+  deciding?: boolean;
   errorMessage?: string;
   onDecide: (
     requestId: string,
@@ -878,6 +1602,7 @@ export function PermissionPrompt({
   always,
   alwaysGroups,
   pendingDecision = null,
+  deciding = false,
   errorMessage,
   onDecide,
   onScopeLevelChange,
@@ -891,6 +1616,8 @@ export function PermissionPrompt({
     ? (decisionOptions.find((option) => option.decision === pendingDecision) ?? null)
     : null;
   const isSubmitting = activeDecision !== null;
+  const isDeciding = deciding === true;
+  const isBusy = isSubmitting || isDeciding;
   // 是否有可展示的待执行原文。同时决定「仅本次」档的 pattern 怎么显示：
   // PTC 的精确档 pattern 是 `run_code:<整段代码指纹>`，直接铺出来读不懂。
   const hasCodePreview = codePreview !== undefined && codePreview.trim().length > 0;
@@ -953,7 +1680,7 @@ export function PermissionPrompt({
   // inputs elsewhere are not — we check `event.target` to avoid hijacking
   // typing in chat composers behind the popup).
   useEffect(() => {
-    if (typeof window === 'undefined' || isSubmitting) return;
+    if (typeof window === 'undefined' || isBusy) return;
 
     const handler = (event: KeyboardEvent) => {
       if (event.defaultPrevented) return;
@@ -984,7 +1711,7 @@ export function PermissionPrompt({
 
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
-  }, [isSubmitting, onDecide, requestId, selectedScopeLevel]);
+  }, [isBusy, onDecide, requestId, selectedScopeLevel]);
 
   return (
     <div
@@ -1011,58 +1738,11 @@ export function PermissionPrompt({
         ...style,
       }}
     >
-      {sessionTitle && (
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            gap: 6,
-            fontSize: 11,
-            color: 'var(--fg-muted)',
-            lineHeight: 1.4,
-          }}
-        >
-          <span aria-hidden="true" style={{ fontSize: 12 }}>
-            💬
-          </span>
-          <span>来自</span>
-          {onNavigateToSession ? (
-            <button
-              type="button"
-              onClick={onNavigateToSession}
-              style={{
-                background: 'none',
-                border: 'none',
-                padding: 0,
-                cursor: 'pointer',
-                color: 'var(--accent)',
-                fontWeight: 600,
-                fontSize: 11,
-                maxWidth: 240,
-                overflow: 'hidden',
-                textOverflow: 'ellipsis',
-                whiteSpace: 'nowrap',
-              }}
-              title={`跳转到会话：${sessionTitle}`}
-            >
-              {sessionTitle}
-            </button>
-          ) : (
-            <span
-              style={{
-                fontWeight: 600,
-                color: 'var(--fg-strong)',
-                maxWidth: 240,
-                overflow: 'hidden',
-                textOverflow: 'ellipsis',
-                whiteSpace: 'nowrap',
-              }}
-            >
-              {sessionTitle}
-            </span>
-          )}
-        </div>
-      )}
+      {/*
+        会话标题并入头部同一行（而不是独立一行）：标题是异步解析的（resolveSessionTarget
+        拿到会话后才知道），单独一行会在首帧之后插进来 → 整张卡片内容下移一截 = 可见
+        「跳动」。并进头部行后，无论标题何时到达都不改变卡片高度。
+      */}
       <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
         <span
           aria-hidden="true"
@@ -1092,6 +1772,45 @@ export function PermissionPrompt({
           {toolName}
         </span>
         <span style={{ flex: 1 }} />
+        {sessionTitle &&
+          (onNavigateToSession ? (
+            <button
+              type="button"
+              onClick={onNavigateToSession}
+              title={`跳转到会话：${sessionTitle}`}
+              style={{
+                background: 'none',
+                border: 'none',
+                padding: 0,
+                cursor: 'pointer',
+                color: 'var(--accent)',
+                fontWeight: 600,
+                fontSize: 10.5,
+                lineHeight: 1.2,
+                maxWidth: 150,
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              来自 {sessionTitle}
+            </button>
+          ) : (
+            <span
+              style={{
+                fontSize: 10.5,
+                lineHeight: 1.2,
+                fontWeight: 600,
+                color: 'var(--fg-muted)',
+                maxWidth: 150,
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              来自 {sessionTitle}
+            </span>
+          ))}
         <span
           style={{
             fontSize: 10,
@@ -1186,7 +1905,7 @@ export function PermissionPrompt({
             // 不可用档既不参与高亮也不可点：它是「这条命令没有这个宽度」的说明位。
             // 若允许它被选中，提交上去的 pattern 与「仅本次」完全相同，等于静默降级。
             const isSelected = !isUnavailable && index === selectedLevelIndex;
-            const isDisabled = isSubmitting || isUnavailable;
+            const isDisabled = isBusy || isUnavailable;
             return (
               <button
                 key={level.category}
@@ -1211,7 +1930,7 @@ export function PermissionPrompt({
                   background: isSelected ? 'var(--bg-raised)' : 'var(--bg-overlay)',
                   boxShadow: isSelected ? 'var(--shadow-md)' : 'none',
                   cursor: isDisabled ? 'not-allowed' : 'pointer',
-                  opacity: isUnavailable ? 0.5 : isSubmitting ? 0.7 : 1,
+                  opacity: isUnavailable ? 0.5 : isBusy ? 0.7 : 1,
                   textAlign: 'left',
                   transition:
                     'border-color 120ms ease, background 120ms ease, box-shadow 120ms ease',
@@ -1289,7 +2008,7 @@ export function PermissionPrompt({
         </div>
       </PromptSection>
 
-      {(isSubmitting || errorMessage) && (
+      {(isBusy || errorMessage) && (
         <div
           role={errorMessage ? 'alert' : 'status'}
           style={{
@@ -1308,7 +2027,12 @@ export function PermissionPrompt({
           <span aria-hidden="true" style={{ fontSize: 12, lineHeight: 1.2 }}>
             {errorMessage ? '⚠' : '⏳'}
           </span>
-          <span>{errorMessage ?? `正在提交“${activeDecision?.label ?? '审批'}”，请稍候…`}</span>
+          <span>
+            {errorMessage ??
+              (isDeciding
+                ? '父代理正在自动裁决，请稍候…'
+                : `正在提交“${activeDecision?.label ?? '审批'}”，请稍候…`)}
+          </span>
         </div>
       )}
 
@@ -1321,17 +2045,17 @@ export function PermissionPrompt({
               key={option.decision}
               type="button"
               aria-busy={isActive}
-              disabled={isSubmitting}
+              disabled={isBusy}
               onClick={() => onDecide(requestId, option.decision, selectedScopeLevel)}
               title={option.hint}
               style={btnStyle(option.tone, {
                 active: isActive,
-                disabled: isSubmitting,
+                disabled: isBusy,
                 primary: isPrimary,
               })}
             >
               {option.label}
-              {isPrimary && !isSubmitting && (
+              {isPrimary && !isBusy && (
                 <span
                   aria-hidden="true"
                   style={{
@@ -1350,7 +2074,7 @@ export function PermissionPrompt({
         })}
       </div>
 
-      {!isSubmitting && !errorMessage && (
+      {!isBusy && !errorMessage && (
         <div
           style={{
             fontSize: 10,

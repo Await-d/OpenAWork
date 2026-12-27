@@ -8,7 +8,7 @@
  *
  *   Question request <id> has been created. Ask the user to answer it, then resume the session.
  *   Plan approval request <id> has been created. Ask the user to answer it, then resume the session.
- *   Tool "bash" requires approval before it can run. Permission request <id> has been created. Ask the user to approve it, then retry.
+ *   Tool "bash" requires approval before it can run. Permission request <id> has been created. Wait for the user to approve it; do not call this tool again. The system will resume automatically after approval.
  *
  * 这里的 `is_error` 是**控制流信号**（让本回合结算、会话转入 `paused`），不是执行失败。
  * 但 `resolveToolVisualStatus` 原先只看 `isError === true` 就返回 `failed`，于是消息流里
@@ -21,14 +21,17 @@
  * 失败时同样返回 `isError: true`，那是真失败，必须继续走 `failed`。因此识别的是
  * 「枚举前缀 + 固定引导句」，而不是出现 `request` 之类的词。
  *
- * 尾部「then resume the session」/「then retry」按词边界收口、不锚到结尾：网关文案可能微调
- * 措辞，但「Ask the user to answer/approve it」这句引导语才是判据本身。
+ * 尾部「then resume the session」/ 审批等待后的引导句按词边界收口、不锚到结尾：
+ * 网关文案可能微调措辞，但「Ask/Wait for the user to answer/approve it」这句引导语
+ * 才是判据本身。旧的 `then retry` 文案仍需识别（历史消息 / 旧网关）。
  */
 const PENDING_INTERACTION_NOTICE_PATTERNS: readonly RegExp[] = [
   // 提问（`question`）与计划确认（`exit_plan_mode` 复用提问通道）
   /^(?:Question request|Plan approval request) \S+ (?:has been created|is still pending)\. Ask the user to answer it\b/,
-  // 工具审批（权限阶梯落 pending）
-  /^Tool \S+ (?:requires approval before it can run|is waiting for approval)\. Permission request \S+ (?:has been created|is still pending)\. Ask the user to approve it\b/,
+  // 工具审批（权限阶梯落 pending）。旧文案以「Ask the user to approve it, then retry.」
+  // 结尾，新文案改为「Wait for the user to approve it; do not call this tool again.」——
+  // 两种都必须识别，否则历史消息里的待审批卡会被误标成执行失败。
+  /^Tool \S+ (?:requires approval before it can run|is waiting for approval)\. Permission request \S+ (?:has been created|is still pending)\. (?:Ask|Wait for) the user to approve it\b/,
   // 本地化流程提示形态：`等待审批：bash 需要用户授权后重试`。
   // 历史实现用裸关键词（「等待权限 / 等待审批 / 等待回答 / 等待确认」）`includes` 兜住过
   // 这类文案，收口时必须保留覆盖，否则等于删掉一个真实场景。这里只认「标签 + 冒号」的

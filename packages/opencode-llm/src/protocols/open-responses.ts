@@ -204,7 +204,12 @@ export const encodeWebSocketMessage = Schema.encodeSync(
 
 export const OpenAIResponsesUsage = Schema.Struct({
   input_tokens: optionalNull(Schema.Number),
-  input_tokens_details: optionalNull(Schema.Struct({ cached_tokens: optionalNull(Schema.Number) })),
+  input_tokens_details: optionalNull(
+    Schema.Struct({
+      cached_tokens: optionalNull(Schema.Number),
+      cache_write_tokens: optionalNull(Schema.Number),
+    }),
+  ),
   output_tokens: optionalNull(Schema.Number),
   output_tokens_details: optionalNull(
     Schema.Struct({ reasoning_tokens: optionalNull(Schema.Number) }),

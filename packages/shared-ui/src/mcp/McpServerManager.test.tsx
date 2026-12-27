@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { McpServerManager, type MCPServerEntry, type MCPServerStatus } from '../index.js';
@@ -229,5 +229,100 @@ describe('McpServerManager', () => {
     });
 
     expect(screen.queryByText(/管理工具/)).toBeNull();
+  });
+
+  it('未提供工作区范围回调时不渲染「可用范围」入口', () => {
+    renderManager();
+    expect(screen.queryByRole('button', { name: /可用范围/ })).toBeNull();
+  });
+
+  it('可用范围：默认全局，切换为指定工作区并勾选后保存', async () => {
+    const onUpdateWorkspaceScope = vi.fn(async () => undefined);
+    renderManager({
+      workspaceRoots: ['/workspace/alpha', '/workspace/beta'],
+      workspaceScopes: {},
+      onUpdateWorkspaceScope,
+    });
+
+    expect(screen.getByRole('button', { name: /可用范围：全局可用/ })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: /可用范围/ }));
+
+    const save = screen.getByRole('button', { name: '保存可用范围' }) as HTMLButtonElement;
+    expect(save.disabled).toBe(true);
+
+    fireEvent.click(screen.getByLabelText('仅指定工作区'));
+    fireEvent.click(screen.getByLabelText('/workspace/alpha'));
+
+    expect(save.disabled).toBe(false);
+    fireEvent.click(save);
+
+    await Promise.resolve();
+    expect(onUpdateWorkspaceScope).toHaveBeenCalledWith('fs', ['/workspace/alpha']);
+  });
+
+  it('可用范围：已限定工作区时显示数量，切回全局保存 null', async () => {
+    const onUpdateWorkspaceScope = vi.fn(async () => undefined);
+    renderManager({
+      workspaceRoots: ['/workspace/alpha', '/workspace/beta'],
+      workspaceScopes: { fs: ['/workspace/alpha'] },
+      onUpdateWorkspaceScope,
+    });
+
+    expect(screen.getByRole('button', { name: /可用范围：仅限 1 个工作区/ })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: /可用范围/ }));
+
+    fireEvent.click(screen.getByLabelText('全局可用'));
+    fireEvent.click(screen.getByRole('button', { name: '保存可用范围' }));
+
+    await Promise.resolve();
+    expect(onUpdateWorkspaceScope).toHaveBeenCalledWith('fs', null);
+  });
+
+  it('保存失败时保留草稿并展示错误', async () => {
+    const onUpdateWorkspaceScope = vi.fn(async () => {
+      throw new Error('网关拒绝了配置');
+    });
+    renderManager({
+      workspaceRoots: ['/workspace/alpha', '/workspace/beta'],
+      workspaceScopes: {},
+      onUpdateWorkspaceScope,
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /可用范围/ }));
+    fireEvent.click(screen.getByLabelText('仅指定工作区'));
+    fireEvent.click(screen.getByLabelText('/workspace/beta'));
+    fireEvent.click(screen.getByRole('button', { name: '保存可用范围' }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert').textContent).toContain('网关拒绝了配置');
+    });
+    expect((screen.getByLabelText('/workspace/beta') as HTMLInputElement).checked).toBe(true);
+  });
+
+  it('保存其它行返回新的 scopes 对象时，不重置本行未保存草稿', () => {
+    const onUpdateWorkspaceScope = vi.fn(async () => undefined);
+    const base = {
+      servers: [server()],
+      statuses: [],
+      workspaceRoots: ['/workspace/alpha', '/workspace/beta'],
+      workspaceScopes: { fs: ['/workspace/beta'] },
+      onUpdateWorkspaceScope,
+    };
+    const { view } = renderManager(base);
+
+    fireEvent.click(screen.getByRole('button', { name: /可用范围/ }));
+    fireEvent.click(screen.getByLabelText('/workspace/alpha'));
+    expect((screen.getByLabelText('/workspace/alpha') as HTMLInputElement).checked).toBe(true);
+
+    // 模拟另一行保存后父级返回新对象：本行 scopes 内容不变但数组引用变了。
+    view.rerender(
+      <McpServerManager
+        {...base}
+        workspaceScopes={{ fs: ['/workspace/beta'], other: ['/workspace/alpha'] }}
+      />,
+    );
+
+    expect((screen.getByLabelText('/workspace/alpha') as HTMLInputElement).checked).toBe(true);
+    expect((screen.getByLabelText('/workspace/beta') as HTMLInputElement).checked).toBe(true);
   });
 });

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { CSSProperties, ReactNode } from 'react';
 import { color, font, radius, spacing } from '../tokens.js';
 import { MCPServerConfigForm } from './MCPServerConfigForm.js';
@@ -21,6 +21,17 @@ export interface McpServerManagerProps {
   onRemove?: (id: string) => void;
   onUpdate?: (id: string, entry: MCPServerEntry) => void;
   onRetry?: (serverId: string) => void;
+  /**
+   * 可选的本地工作区根列表；与 `onUpdateWorkspaceScope` 同时提供时，每行展示
+   * 「可用范围」入口（全局可用 / 仅指定工作区）。
+   */
+  workspaceRoots?: readonly string[];
+  /** serverId -> 限定的工作区根；缺省或空数组 = 全局可用。 */
+  workspaceScopes?: Readonly<Record<string, readonly string[]>>;
+  onUpdateWorkspaceScope?: (
+    serverId: string,
+    workspaceRoots: string[] | null,
+  ) => void | Promise<void>;
   title?: string;
   emptyHint?: string;
   showAddForm?: boolean;
@@ -303,6 +314,233 @@ function ToolToggles({
   );
 }
 
+const EMPTY_SCOPE_ROOTS: readonly string[] = [];
+
+function sameRootSet(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  const setB = new Set(b);
+  return a.every((entry) => setB.has(entry));
+}
+
+/**
+ * 单个 MCP server 的**工作区可用范围**编辑面板。
+ *
+ * 语义是限制层：缺省（全局可用）表示所有工作区都能看到该 server；选择
+ * 「仅指定工作区」后只保留勾选的工作区。它不改变服务器的启用状态 / 凭据，
+ * 也不会覆盖会话显式声明的 MCP 绑定。
+ */
+function WorkspaceScopeControl({
+  server,
+  scopeRoots,
+  workspaceRoots,
+  onUpdate,
+}: {
+  server: MCPServerEntry;
+  scopeRoots: readonly string[];
+  workspaceRoots: readonly string[];
+  onUpdate: (serverId: string, workspaceRoots: string[] | null) => void | Promise<void>;
+}) {
+  const [open, setOpen] = useState(false);
+  const [mode, setMode] = useState<'global' | 'workspaces'>(
+    scopeRoots.length > 0 ? 'workspaces' : 'global',
+  );
+  const [selected, setSelected] = useState<string[]>([...scopeRoots]);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const appliedScopeKeyRef = useRef(scopeRoots.join('\u0000'));
+
+  // 只有「服务端保存的根集合」内容变化时才重置草稿：保存另一行会让父级返回
+  // 新的 scopes 对象（同内容的新数组），不能因此把本行未保存的勾选冲掉。
+  useEffect(() => {
+    const nextKey = scopeRoots.join('\u0000');
+    if (appliedScopeKeyRef.current === nextKey) return;
+    appliedScopeKeyRef.current = nextKey;
+    setMode(scopeRoots.length > 0 ? 'workspaces' : 'global');
+    setSelected([...scopeRoots]);
+    setError(null);
+  }, [scopeRoots]);
+
+  // 已保存但不在当前允许列表里的根也保留出来，避免用户无法取消历史配置。
+  const options = [
+    ...workspaceRoots,
+    ...scopeRoots.filter((root) => !workspaceRoots.includes(root)),
+  ];
+  const dirty = mode === 'global' ? scopeRoots.length > 0 : !sameRootSet(selected, scopeRoots);
+  const canSave = dirty && !saving && (mode === 'global' || selected.length > 0);
+
+  const toggleRoot = (root: string): void => {
+    setError(null);
+    setSelected((prev) =>
+      prev.includes(root) ? prev.filter((entry) => entry !== root) : [...prev, root],
+    );
+  };
+
+  const save = (): void => {
+    if (!canSave) return;
+    setSaving(true);
+    setError(null);
+    void Promise.resolve(onUpdate(server.id, mode === 'global' ? null : selected))
+      .catch((err: unknown) => {
+        setError(err instanceof Error ? err.message : '保存可用范围失败');
+      })
+      .finally(() => {
+        setSaving(false);
+      });
+  };
+
+  const summary = scopeRoots.length === 0 ? '全局可用' : `仅限 ${scopeRoots.length} 个工作区`;
+
+  return (
+    <div style={{ marginTop: spacing[2], minWidth: 0 }}>
+      <button
+        type="button"
+        className="mcp-action"
+        aria-expanded={open}
+        title={
+          scopeRoots.length > 0
+            ? `可用范围：${scopeRoots.join('、')}`
+            : '可用范围：全局可用（所有工作区）'
+        }
+        onClick={() => {
+          setOpen((previous) => !previous);
+          setError(null);
+        }}
+      >
+        可用范围：{summary} {open ? '▴' : '▾'}
+      </button>
+
+      {open ? (
+        <div
+          style={{
+            border: `1px solid ${color.borderSubtle}`,
+            borderRadius: radius.md,
+            display: 'grid',
+            gap: spacing[2],
+            marginTop: spacing[2],
+            padding: spacing[3],
+          }}
+        >
+          <span style={{ color: color.fgMuted, fontSize: 10, lineHeight: 1.5 }}>
+            {
+              '不改变服务器本身的启用状态与凭据；只决定未显式绑定 MCP 的会话在哪些工作区能看到它。全局可用 = 所有工作区默认可见。'
+            }
+          </span>
+
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: spacing[3] }}>
+            <label
+              style={{
+                alignItems: 'center',
+                cursor: 'pointer',
+                display: 'flex',
+                gap: 6,
+                fontSize: 11,
+              }}
+            >
+              <input
+                type="radio"
+                name={`mcp-workspace-scope-mode-${server.id}`}
+                checked={mode === 'global'}
+                onChange={() => {
+                  setMode('global');
+                  setError(null);
+                }}
+                style={{ accentColor: color.accent }}
+              />
+              全局可用
+            </label>
+            <label
+              style={{
+                alignItems: 'center',
+                cursor: 'pointer',
+                display: 'flex',
+                gap: 6,
+                fontSize: 11,
+              }}
+            >
+              <input
+                type="radio"
+                name={`mcp-workspace-scope-mode-${server.id}`}
+                checked={mode === 'workspaces'}
+                onChange={() => {
+                  setMode('workspaces');
+                  setError(null);
+                }}
+                style={{ accentColor: color.accent }}
+              />
+              仅指定工作区
+            </label>
+          </div>
+
+          {mode === 'workspaces' ? (
+            options.length === 0 ? (
+              <span style={{ color: color.fgMuted, fontSize: 10 }}>
+                网关没有配置可用的本地工作区（WORKSPACE_ROOTS），暂时无法指定工作区。
+              </span>
+            ) : (
+              <div style={{ display: 'grid', gap: spacing[2] }}>
+                {options.map((root) => (
+                  <label
+                    key={root}
+                    style={{
+                      alignItems: 'center',
+                      cursor: 'pointer',
+                      display: 'flex',
+                      gap: spacing[2],
+                      minWidth: 0,
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={selected.includes(root)}
+                      onChange={() => toggleRoot(root)}
+                      style={{ accentColor: color.accent, flexShrink: 0 }}
+                    />
+                    <span
+                      style={{
+                        fontFamily: font.mono,
+                        fontSize: 11,
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                      }}
+                      title={root}
+                    >
+                      {root}
+                    </span>
+                  </label>
+                ))}
+              </div>
+            )
+          ) : null}
+
+          <div style={{ alignItems: 'center', display: 'flex', flexWrap: 'wrap', gap: spacing[2] }}>
+            <button
+              type="button"
+              className="mcp-action"
+              data-tone="accent"
+              disabled={!canSave}
+              onClick={save}
+            >
+              {saving ? '保存中…' : '保存可用范围'}
+            </button>
+            {mode === 'workspaces' && selected.length === 0 && options.length > 0 ? (
+              <span style={{ color: color.fgMuted, fontSize: 10 }}>至少选择一个工作区</span>
+            ) : null}
+            {dirty && !saving && (mode === 'global' || selected.length > 0) ? (
+              <span style={{ color: color.fgMuted, fontSize: 10 }}>有未保存的修改</span>
+            ) : null}
+            {error ? (
+              <span role="alert" style={{ color: color.danger, fontSize: 10 }}>
+                {error}
+              </span>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 function removeLabel(server: MCPServerEntry): string {
   if (server.builtin) {
     return server.source === 'builtin' ? '禁用' : '恢复默认';
@@ -325,6 +563,9 @@ export function McpServerManager({
   onRemove,
   onUpdate,
   onRetry,
+  workspaceRoots,
+  workspaceScopes,
+  onUpdateWorkspaceScope,
   title = 'MCP 服务器',
   emptyHint = '暂无服务器配置。添加同 id 可覆盖或禁用系统内置 MCP，也可以接入新的自定义服务器。',
   showAddForm = true,
@@ -598,6 +839,15 @@ export function McpServerManager({
                     ) : null}
                   </div>
                 </div>
+
+                {onUpdateWorkspaceScope ? (
+                  <WorkspaceScopeControl
+                    server={server}
+                    scopeRoots={workspaceScopes?.[server.id] ?? EMPTY_SCOPE_ROOTS}
+                    workspaceRoots={workspaceRoots ?? EMPTY_SCOPE_ROOTS}
+                    onUpdate={onUpdateWorkspaceScope}
+                  />
+                ) : null}
 
                 <ToolToggles server={server} status={status} onUpdate={onUpdate} />
 

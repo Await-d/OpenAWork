@@ -68,6 +68,11 @@ export interface ChannelConversationsResponse {
   error?: string;
 }
 
+export interface ChannelConversationCreateResponse {
+  readonly sessionId?: string;
+  error?: string;
+}
+
 export interface WeixinLoginStartInput {
   readonly accountId?: string;
   readonly baseUrl?: string;
@@ -118,6 +123,11 @@ export interface ChannelsClient<
     channelId: string,
     options?: { limit?: number; offset?: number },
   ): Promise<ChannelConversationSummary[]>;
+  createConversation(
+    token: string,
+    channelId: string,
+    input: { chatId: string },
+  ): Promise<{ sessionId: string }>;
   startWeixinLogin(token: string, input: WeixinLoginStartInput): Promise<WeixinLoginStartResponse>;
   waitWeixinLogin(token: string, input: WeixinLoginWaitInput): Promise<WeixinLoginWaitResponse>;
 }

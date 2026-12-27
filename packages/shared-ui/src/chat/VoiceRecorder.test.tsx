@@ -3,7 +3,12 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { VoiceRecorder, normalizeMicrophonePermissionState } from './VoiceRecorder.js';
+import {
+  VoiceRecorder,
+  normalizeMicrophonePermissionState,
+  resolveMicrophoneHintTarget,
+  resolveMicrophonePermissionHint,
+} from './VoiceRecorder.js';
 
 /**
  * 语音面板的关闭路径回归。
@@ -376,5 +381,64 @@ describe('麦克风权限状态', () => {
     });
 
     expect(screen.getByLabelText('开始语音输入')).toHaveProperty('disabled', false);
+  });
+});
+
+describe('麦克风权限提示 · 按运行环境指向正确的设置入口', () => {
+  it('浏览器给地址栏指引，桌面端按平台给系统设置路径', () => {
+    expect(resolveMicrophonePermissionHint('browser')).toMatch(/地址栏/);
+    expect(resolveMicrophonePermissionHint('desktop-macos')).toMatch(
+      /系统设置 → 隐私与安全性 → 麦克风/,
+    );
+    expect(resolveMicrophonePermissionHint('desktop-windows')).toMatch(
+      /设置 → 隐私和安全性 → 麦克风/,
+    );
+    expect(resolveMicrophonePermissionHint('desktop-linux')).toMatch(/系统声音设置/);
+  });
+
+  it('resolveMicrophoneHintTarget：非 Tauri 恒为 browser，Tauri 按平台分流', () => {
+    expect(resolveMicrophoneHintTarget({ isTauri: false, platform: 'MacIntel' })).toBe('browser');
+    expect(
+      resolveMicrophoneHintTarget({
+        isTauri: true,
+        platform: 'MacIntel Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)',
+      }),
+    ).toBe('desktop-macos');
+    expect(
+      resolveMicrophoneHintTarget({
+        isTauri: true,
+        platform: 'Win32 Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
+      }),
+    ).toBe('desktop-windows');
+    expect(resolveMicrophoneHintTarget({ isTauri: true, platform: 'Linux x86_64' })).toBe(
+      'desktop-linux',
+    );
+  });
+
+  it('Tauri 桌面端 denied 时提示系统设置，不再出现「地址栏」', async () => {
+    const host = window as Window & { __TAURI_INTERNALS__?: unknown };
+    host.__TAURI_INTERNALS__ = {};
+    Object.defineProperty(navigator, 'platform', { configurable: true, value: 'MacIntel' });
+    Object.defineProperty(navigator, 'userAgent', {
+      configurable: true,
+      value: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/605.1.15',
+    });
+
+    try {
+      installMediaDevices(vi.fn());
+      installPermissionState('denied');
+
+      render(<VoiceRecorder onRecordingComplete={() => undefined} />);
+
+      await waitFor(() => {
+        expect(screen.getByLabelText('开始语音输入')).toHaveProperty('disabled', true);
+      });
+      expect(screen.getByText(/系统设置 → 隐私与安全性 → 麦克风/)).toBeTruthy();
+      expect(screen.queryByText(/地址栏/)).toBeNull();
+    } finally {
+      delete host.__TAURI_INTERNALS__;
+      Reflect.deleteProperty(navigator, 'platform');
+      Reflect.deleteProperty(navigator, 'userAgent');
+    }
   });
 });

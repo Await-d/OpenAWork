@@ -20,7 +20,17 @@ describe('pending interaction notice', () => {
     ).toBe(true);
   });
 
-  it('recognises tool approval flow notices', () => {
+  it('recognises tool approval flow notices (new wording and legacy)', () => {
+    expect(
+      isPendingInteractionNoticeOutput(
+        'Tool "bash" requires approval before it can run. Permission request r-1 has been created. Wait for the user to approve it; do not call this tool again. The system will resume automatically after approval.',
+      ),
+    ).toBe(true);
+    expect(
+      isPendingInteractionNoticeOutput(
+        'Tool "bash" is waiting for approval. Permission request r-1 is still pending. Wait for the user to approve it; do not call this tool again. The system will resume automatically after approval.',
+      ),
+    ).toBe(true);
     expect(
       isPendingInteractionNoticeOutput(
         'Tool "bash" requires approval before it can run. Permission request r-1 has been created. Ask the user to approve it, then retry.',

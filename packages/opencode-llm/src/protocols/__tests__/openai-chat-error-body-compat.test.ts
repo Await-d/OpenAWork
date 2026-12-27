@@ -37,6 +37,38 @@ const runFrames = async (frames: ReadonlyArray<unknown>) => {
 };
 
 describe('OpenAI Chat 流内错误体兼容', () => {
+  it('读取缓存命中与缓存写入 usage 字段', async () => {
+    const request = makeRequest();
+    const [state] = await Effect.runPromise(
+      Chat.protocol.stream.step(
+        Chat.protocol.stream.initial(request),
+        decode(
+          JSON.stringify({
+            choices: [{ delta: {}, finish_reason: 'stop' }],
+            usage: {
+              prompt_tokens: 1000,
+              prompt_tokens_details: { cached_tokens: 700, cache_write_tokens: 100 },
+              completion_tokens: 100,
+              completion_tokens_details: { reasoning_tokens: 40 },
+              total_tokens: 1100,
+            },
+          }),
+        ),
+      ),
+    );
+    const events = await Effect.runPromise(Chat.protocol.stream.onHalt!(state));
+    const finish = events.find(LLMEvent.is.finish);
+    expect(finish?.usage).toMatchObject({
+      inputTokens: 1000,
+      nonCachedInputTokens: 200,
+      cacheReadInputTokens: 700,
+      cacheWriteInputTokens: 100,
+      outputTokens: 100,
+      reasoningTokens: 40,
+      totalTokens: 1100,
+    });
+  });
+
   it('数字 code 不让整帧非法，并映射为带原话的 provider-error', async () => {
     const events = await runFrames([
       {

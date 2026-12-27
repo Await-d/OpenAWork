@@ -16,9 +16,25 @@ import {
   fetchWithTimeout,
 } from '../gateway/http.js';
 
+export interface DesktopAutomationBrowserAvailability {
+  readonly available: boolean;
+  readonly engine: string | null;
+  readonly reason?: string;
+  readonly installable?: boolean;
+  readonly source?: string | null;
+  readonly expectedRevision?: string | null;
+  readonly executablePath?: string | null;
+}
+
 export interface DesktopAutomationStatus {
   readonly enabled: boolean;
   readonly started: boolean;
+  /** 当前用户是否在设置 → 插件中启用了「浏览器自动化」。 */
+  readonly pluginEnabled?: boolean;
+  /** 插件开关与浏览器均满足条件时为 true。 */
+  readonly supported?: boolean;
+  /** 与实时预览开关解耦的浏览器可用性探测结果（供插件页检测/一键安装使用）。 */
+  readonly browser?: DesktopAutomationBrowserAvailability;
   /** 网关侧浏览器实时预览（`/browser-live`）的可用性；runtime 未启用时也会返回 disabled 形状。 */
   readonly liveView?: {
     readonly available: boolean;

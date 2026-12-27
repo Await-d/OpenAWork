@@ -1021,6 +1021,23 @@ export interface SessionsClient {
     sessionId: string,
     options?: SessionFileChangesQueryOptions,
   ): Promise<SessionFileChangesProjection>;
+  getSharedFileChanges(
+    token: string,
+    sessionId: string,
+    options?: SessionFileChangesQueryOptions,
+  ): Promise<SessionFileChangesProjection>;
+  /** 共享会话（operate 权限）提交文件审查决定；决定落在会话 owner 名下。 */
+  reviewSharedFileChange(
+    token: string,
+    sessionId: string,
+    input: SessionFileReviewInput,
+  ): Promise<SessionFileReviewResult>;
+  /** 共享会话（operate 权限）回滚单个变更块；不写审查决定。 */
+  revertSharedFileContent(
+    token: string,
+    sessionId: string,
+    input: SessionFileContentRevertInput,
+  ): Promise<SessionFileContentRevertResult>;
   getRequestFileChanges(
     token: string,
     sessionId: string,
@@ -1918,6 +1935,24 @@ export function createSessionsClient(gatewayUrl: string): SessionsClient {
       return data.fileChanges;
     },
 
+    async getSharedFileChanges(token, sessionId, options) {
+      const params = new URLSearchParams();
+      appendBooleanQuery(params, 'includeText', options?.includeText);
+      const query = params.size > 0 ? `?${params.toString()}` : '';
+      const data = await performSessionRequest<{ fileChanges: SessionFileChangesProjection }>({
+        actionLabel: '读取共享会话文件变更',
+        request: () =>
+          fetchWithTimeout(
+            `${gatewayUrl}/sessions/shared-with-me/${encodeURIComponent(sessionId)}/file-changes${query}`,
+            {
+              headers: authHeader(token),
+              signal: options?.signal,
+            },
+          ),
+      });
+      return data.fileChanges;
+    },
+
     async getRequestFileChanges(token, sessionId, clientRequestId, options) {
       const params = new URLSearchParams();
       appendBooleanQuery(params, 'includeText', options?.includeText);
@@ -2029,6 +2064,36 @@ export function createSessionsClient(gatewayUrl: string): SessionsClient {
             headers: { 'Content-Type': 'application/json', ...authHeader(token) },
             body: JSON.stringify(input),
           }),
+      });
+    },
+
+    async reviewSharedFileChange(token, sessionId, input) {
+      return performSessionRequest<SessionFileReviewResult>({
+        actionLabel: '提交共享会话文件审查决定',
+        request: () =>
+          fetchWithTimeout(
+            `${gatewayUrl}/sessions/shared-with-me/${encodeURIComponent(sessionId)}/file-changes/review`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', ...authHeader(token) },
+              body: JSON.stringify(input),
+            },
+          ),
+      });
+    },
+
+    async revertSharedFileContent(token, sessionId, input) {
+      return performSessionRequest<SessionFileContentRevertResult>({
+        actionLabel: '回滚共享会话文件变更块',
+        request: () =>
+          fetchWithTimeout(
+            `${gatewayUrl}/sessions/shared-with-me/${encodeURIComponent(sessionId)}/file-changes/revert-content`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', ...authHeader(token) },
+              body: JSON.stringify(input),
+            },
+          ),
       });
     },
 

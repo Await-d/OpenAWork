@@ -330,7 +330,8 @@ const lowerMessages = Effect.fnUntraced(function* (request: LLMRequest) {
 
 const lowerOptions = Effect.fnUntraced(function* (request: LLMRequest) {
   const store = OpenAIOptions.store(request);
-  const promptCacheKey = OpenAIOptions.promptCacheKey(request);
+  const promptCacheKey =
+    ProviderShared.promptCacheKey(request) ?? OpenAIOptions.promptCacheKey(request);
   const effort = OpenAIOptions.reasoningEffort(request);
   if (effort && !OpenAIOptions.isReasoningEffort(effort))
     return yield* invalid(`OpenAI Responses does not support reasoning effort ${String(effort)}`);
@@ -382,14 +383,19 @@ const mapUsage = (usage: OpenAIResponsesUsage | null | undefined) => {
   const inputTokens = usage.input_tokens ?? undefined;
   const outputTokens = usage.output_tokens ?? undefined;
   const cached = usage.input_tokens_details?.cached_tokens ?? undefined;
+  const cacheWrite = usage.input_tokens_details?.cache_write_tokens ?? undefined;
   const reasoning = usage.output_tokens_details?.reasoning_tokens ?? undefined;
   const totalTokens = usage.total_tokens ?? undefined;
-  const nonCached = ProviderShared.subtractTokens(inputTokens, cached);
+  const nonCached = ProviderShared.subtractTokens(
+    ProviderShared.subtractTokens(inputTokens, cached),
+    cacheWrite,
+  );
   return new Usage({
     inputTokens,
     outputTokens,
     nonCachedInputTokens: nonCached,
     cacheReadInputTokens: cached,
+    cacheWriteInputTokens: cacheWrite,
     reasoningTokens: reasoning,
     totalTokens: ProviderShared.totalTokens(inputTokens, outputTokens, totalTokens),
     providerMetadata: { openai: usage },

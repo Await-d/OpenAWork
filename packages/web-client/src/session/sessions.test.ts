@@ -726,3 +726,68 @@ describe('createSessionsClient reviewFileChange', () => {
     }
   });
 });
+
+describe('createSessionsClient getSharedFileChanges', () => {
+  it('请求 shared-with-me 文件变更端点并透传 includeText 查询参数', async () => {
+    const projection = {
+      fileDiffs: [],
+      snapshots: [],
+      summary: {
+        snapshotCount: 0,
+        sourceKinds: [],
+        totalAdditions: 0,
+        totalDeletions: 0,
+        totalFileDiffs: 0,
+      },
+    };
+    const fetchMock = vi.fn(async () => {
+      return {
+        ok: true,
+        json: async () => ({ permission: 'view', fileChanges: projection }),
+      } as unknown as Response;
+    });
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    const client = createSessionsClient('http://localhost:3000');
+    const result = await client.getSharedFileChanges('token-1', 'session/1', {
+      includeText: true,
+    });
+
+    expect(result).toEqual(projection);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe(
+      'http://localhost:3000/sessions/shared-with-me/session%2F1/file-changes?includeText=1',
+    );
+    expect(init.headers).toMatchObject({ Authorization: 'Bearer token-1' });
+  });
+
+  it('省略 options 时不附带查询串', async () => {
+    const fetchMock = vi.fn(async () => {
+      return {
+        ok: true,
+        json: async () => ({
+          permission: 'view',
+          fileChanges: {
+            fileDiffs: [],
+            snapshots: [],
+            summary: {
+              snapshotCount: 0,
+              sourceKinds: [],
+              totalAdditions: 0,
+              totalDeletions: 0,
+              totalFileDiffs: 0,
+            },
+          },
+        }),
+      } as unknown as Response;
+    });
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    const client = createSessionsClient('http://localhost:3000');
+    await client.getSharedFileChanges('token-1', 'session-1');
+
+    const [url] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe('http://localhost:3000/sessions/shared-with-me/session-1/file-changes');
+  });
+});

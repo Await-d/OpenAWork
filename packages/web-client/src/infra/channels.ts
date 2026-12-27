@@ -16,6 +16,7 @@ import {
   fetchWithTimeout,
 } from '../gateway/http.js';
 import type {
+  ChannelConversationCreateResponse,
   ChannelConversationsResponse,
   ChannelDescriptorListResponse,
   ChannelDiagnosticsResponse,
@@ -85,6 +86,7 @@ async function performChannelsRequest<T>(input: {
       | ChannelMutationResponse<T>
       | ChannelTargetsResponse<T>
       | ChannelConversationsResponse
+      | ChannelConversationCreateResponse
       | (JsonErrorData & { status?: string })
       | null;
     if (!response.ok) {
@@ -244,6 +246,22 @@ export function createChannelsClient<
           ),
       });
       return data.conversations ?? [];
+    },
+
+    async createConversation(token, channelId, input) {
+      const data = await performChannelsRequest<ChannelConversationCreateResponse>({
+        actionLabel: '新建渠道会话',
+        request: () =>
+          fetchWithTimeout(`${baseUrl}/channels/${encodeURIComponent(channelId)}/conversations`, {
+            method: 'POST',
+            headers: jsonAuthHeaders(token),
+            body: JSON.stringify({ chatId: input.chatId }),
+          }),
+      });
+      if (!data.sessionId) {
+        throw new Error('渠道会话响应缺少 sessionId 数据。');
+      }
+      return { sessionId: data.sessionId };
     },
 
     async startWeixinLogin(token, input) {

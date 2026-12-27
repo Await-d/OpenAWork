@@ -1025,6 +1025,11 @@ export interface CommandDescriptor {
   contexts: CommandSurface[];
   execution: CommandExecutionMode;
   action: CommandAction;
+  /**
+   * 内部指令：不出现在输入框 `/` 菜单候选中，但仍保留在命令注册表里，
+   * 供精确输入 / 内部工作流直接执行。
+   */
+  hidden?: boolean;
 }
 
 export interface StatusCommandResultCard {
@@ -1180,7 +1185,15 @@ export type PermissionRiskLevel = 'low' | 'medium' | 'high';
 
 export type PermissionDecision = 'once' | 'session' | 'permanent' | 'reject';
 
-export type PermissionRequestStatus = 'pending' | 'approved' | 'rejected';
+/**
+ * 权限请求状态。
+ *
+ * `deciding` 是父代理自动裁决（`task/task-parent-auto-decision.ts`）的中间态：
+ * 请求仍然存活、等待裁决结果，对用户侧而言仍应出现在待审批列表里（展示为
+ * 「正在裁决」且不可操作），不能当成已消解从列表里抹掉——否则子代理的权限
+ * 申请弹窗会在父代理 LLM 裁决期间「一闪而过」。
+ */
+export type PermissionRequestStatus = 'pending' | 'deciding' | 'approved' | 'rejected';
 
 /**
  * 会话级权限档位（权限阶梯）：
@@ -2149,3 +2162,10 @@ export {
   toServerDate,
   toServerIsoString,
 } from './server-timestamp.js';
+
+export type { TeamHandoffSummaryInput } from './team-task-summary.js';
+export {
+  cleanUserFacingResultSummary,
+  cleanUserFacingTaskTitle,
+  formatTeamHandoffSummary,
+} from './team-task-summary.js';

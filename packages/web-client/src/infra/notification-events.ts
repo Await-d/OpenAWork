@@ -147,7 +147,7 @@ export interface ComposerQueueChangedFrame {
  * 只带 `workspaceRoot` + `reason`，**不带 entries**：服务端是唯一真相源，客户端重读
  * `GET /workspace/git/status`（ETag 未变时是 304 空体，成本接近零）。
  */
-export type WorkspaceFilesChangeReason = 'git_write' | 'tool_write';
+export type WorkspaceFilesChangeReason = 'git_write' | 'tool_write' | 'http_write';
 
 export interface WorkspaceFilesChangedFrame {
   reason: WorkspaceFilesChangeReason;
@@ -159,12 +159,29 @@ export interface WorkspaceFilesChangedFrame {
   type: 'workspace.files.changed';
 }
 
+/**
+ * 文件审查状态变化（审查决定 / 块级回滚）。
+ *
+ * 只带 `sessionId` + `reason`，**不带 diff 内容**：服务端是唯一真相源，客户端收到后
+ * 重读 file-changes。共享会话里 owner 与协作者各收到一帧（总线按接收者扇出）。
+ */
+export type SessionReviewChangeReason = 'review_decided' | 'block_reverted';
+
+export interface SessionReviewChangedFrame {
+  reason: SessionReviewChangeReason;
+  sessionId: string;
+  timestamp: number;
+  type: 'session.review.changed';
+}
+
 export interface NotificationEventsHandlers {
   onChange?(event: NotificationChangedEvent): void;
   /** 待发队列脏标记：调用方按 `sessionId` 过滤后重读该会话的队列全量。 */
   onComposerQueueChanged?(event: ComposerQueueChangedFrame): void;
   onError?(error: Error): void;
   onSessionCheckpointChanged?(event: SessionCheckpointChangedFrame): void;
+  /** 文件审查状态脏标记：调用方按 `sessionId` 过滤后重读 file-changes。 */
+  onSessionReviewChanged?(event: SessionReviewChangedFrame): void;
   onSessionStateChanged?(event: SessionStateChangedFrame): void;
   onSnapshot?(snapshot: NotificationEventsSnapshot): void;
   /** 工作区文件脏标记：调用方按 `workspaceRoot` 过滤后重读 git status。 */
@@ -388,6 +405,16 @@ export function createNotificationEventsConnection(input: {
         const queueFrame = frame as unknown as ComposerQueueChangedFrame;
         if (typeof queueFrame.sessionId === 'string' && queueFrame.sessionId.length > 0) {
           safeInvoke(() => handlers.onComposerQueueChanged?.(queueFrame));
+        }
+        return;
+      }
+
+      // 文件审查状态脏标记：与上面几条同口径，用宽化比较而不是往判别联合里加成员。
+      // 只校验 `sessionId` —— `reason` 是诊断字段，未识别的取值也应当转发。
+      if ((frame as { type: string }).type === 'session.review.changed') {
+        const reviewFrame = frame as unknown as SessionReviewChangedFrame;
+        if (typeof reviewFrame.sessionId === 'string' && reviewFrame.sessionId.length > 0) {
+          safeInvoke(() => handlers.onSessionReviewChanged?.(reviewFrame));
         }
         return;
       }

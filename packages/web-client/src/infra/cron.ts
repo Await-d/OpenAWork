@@ -43,6 +43,7 @@ export interface CronJobRecord extends Pick<
   | 'schedule_expr'
   | 'schedule_tz'
   | 'prompt'
+  | 'working_folder'
   | 'enabled'
   | 'delete_after_run'
   | 'delivery_target'

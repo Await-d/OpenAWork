@@ -34,7 +34,7 @@ describe('tool visual meta', () => {
     expect(resolveToolStatusMeta('paused', 'AskUserQuestion').label).toBe('等待回答');
 
     const approvalNotice =
-      'Tool "bash" requires approval before it can run. Permission request r-1 has been created. Ask the user to approve it, then retry.';
+      'Tool "bash" requires approval before it can run. Permission request r-1 has been created. Wait for the user to approve it; do not call this tool again. The system will resume automatically after approval.';
     expect(resolveToolVisualStatus({ isError: true, output: approvalNotice })).toBe('paused');
     expect(resolveToolStatusMeta('paused', 'bash').label).toBe('等待权限');
   });

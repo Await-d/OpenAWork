@@ -42,6 +42,50 @@ export const OpenAIResponsesHostedToolItem = Schema.Union([
   ),
   Schema.StructWithRest(
     Schema.Struct({
+      type: Schema.tag('file_search_call'),
+      id: Schema.String,
+      status: Schema.optional(Schema.String),
+      queries: Schema.optional(Schema.Array(Schema.String)),
+      results: Schema.optional(Schema.Array(JsonObject)),
+    }),
+    [Schema.Record(Schema.String, Schema.Unknown)],
+  ),
+  Schema.StructWithRest(
+    Schema.Struct({
+      type: Schema.tag('code_interpreter_call'),
+      id: Schema.String,
+      status: Schema.optional(Schema.String),
+      code: Schema.optional(Schema.String),
+      container_id: Schema.optional(Schema.String),
+      outputs: Schema.optional(Schema.Array(JsonObject)),
+    }),
+    [Schema.Record(Schema.String, Schema.Unknown)],
+  ),
+  Schema.StructWithRest(
+    Schema.Struct({
+      type: Schema.tag('mcp_call'),
+      id: Schema.String,
+      status: Schema.optional(Schema.String),
+      server_label: Schema.optional(Schema.String),
+      name: Schema.optional(Schema.String),
+      arguments: optionalNull(JsonObject),
+      output: Schema.optional(Schema.String),
+      error: Schema.optional(Schema.String),
+    }),
+    [Schema.Record(Schema.String, Schema.Unknown)],
+  ),
+  Schema.StructWithRest(
+    Schema.Struct({
+      type: Schema.tag('local_shell_call'),
+      id: Schema.String,
+      status: Schema.optional(Schema.String),
+      action: optionalNull(JsonObject),
+      outputs: Schema.optional(Schema.Array(JsonObject)),
+    }),
+    [Schema.Record(Schema.String, Schema.Unknown)],
+  ),
+  Schema.StructWithRest(
+    Schema.Struct({
       type: Schema.tag('image_generation_call'),
       id: Schema.String,
       status: Schema.optional(Schema.String),

@@ -125,6 +125,7 @@ export function isPendingPermissionRequest(value: unknown): value is PendingPerm
       record['riskLevel'] === 'medium' ||
       record['riskLevel'] === 'high') &&
     (record['status'] === 'pending' ||
+      record['status'] === 'deciding' ||
       record['status'] === 'approved' ||
       record['status'] === 'rejected') &&
     typeof record['createdAt'] === 'string' &&
@@ -166,7 +167,10 @@ export function dedupePendingPermissionRequests(
 export function findFirstPendingPermission(
   requests: PendingPermissionRequest[],
 ): PendingPermissionRequest | null {
-  return requests.find((request) => request.status === 'pending') ?? null;
+  return (
+    requests.find((request) => request.status === 'pending' || request.status === 'deciding') ??
+    null
+  );
 }
 
 export function createPendingPermissionRequestSnapshot(

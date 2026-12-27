@@ -43,6 +43,7 @@
  */
 import { useEffect, useRef, type CSSProperties, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
+import { useModalFocusManagement } from './modal-focus.js';
 
 /** 遮罩内边距（大屏）。小屏另有一档（`MODAL_SHELL_COMPACT_PADDING_PX`）。 */
 export const MODAL_SHELL_PADDING_PX = 24;
@@ -174,6 +175,8 @@ export function ModalShell({
   children,
 }: ModalShellProps) {
   useTopmostEscape(onDismiss && closeOnEscape ? onDismiss : null);
+  const cardRef = useRef<HTMLElement | null>(null);
+  useModalFocusManagement(cardRef);
 
   const overlay: CSSProperties = {
     position: 'fixed',
@@ -235,6 +238,7 @@ export function ModalShell({
       >
         <section
           {...cardData}
+          ref={cardRef}
           data-modal-card="true"
           data-testid={testId}
           role="dialog"
@@ -242,7 +246,8 @@ export function ModalShell({
           aria-label={ariaLabel}
           aria-labelledby={ariaLabelledBy}
           aria-describedby={ariaDescribedBy}
-          style={card}
+          tabIndex={-1}
+          style={{ outline: 'none', ...card }}
         >
           {children}
         </section>

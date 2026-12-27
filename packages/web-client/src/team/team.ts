@@ -161,6 +161,8 @@ export interface TeamAuditLogRecord {
     | 'share_deleted'
     | 'share_permission_updated'
     | 'shared_comment_created'
+    | 'shared_file_content_reverted'
+    | 'shared_file_review_decided'
     | 'shared_permission_replied'
     | 'shared_question_replied'
     | 'runtime_incident'
@@ -174,6 +176,7 @@ export interface TeamAuditLogRecord {
   actorUserId: string | null;
   entityType:
     | 'artifact'
+    | 'file_change'
     | 'layer'
     | 'session_share'
     | 'shared_session_comment'
@@ -663,10 +666,18 @@ export interface TeamRuntimeReconcileStaleThreadsResult {
   staleCandidateCount: number;
 }
 
+export interface TeamInitStepRunResult {
+  stepKey: TeamInitStepKey;
+  ok: boolean;
+  reason?: string;
+}
+
 export interface TeamInitActionResult {
   errorMessage?: string;
   ok: boolean;
   teamInit?: TeamInitState | null;
+  /** 批量执行（POST /init/run）返回的逐步结果；单步 / skip 端点不返回。 */
+  results?: TeamInitStepRunResult[];
   status?: number;
 }
 
@@ -745,6 +756,11 @@ export interface TeamClient {
     stepKey: TeamInitStepKey,
   ): Promise<TeamInitActionResult>;
   skipSessionInit(token: string, sessionId: string): Promise<TeamInitActionResult>;
+  runSessionInit(
+    token: string,
+    sessionId: string,
+    stepKeys?: TeamInitStepKey[],
+  ): Promise<TeamInitActionResult>;
   getRuntimeResult(
     token: string,
     options?: { teamWorkspaceId?: string },
@@ -824,28 +840,51 @@ async function performTeamInitRequest(
   token: string,
   pathSuffix: string,
   method: 'GET' | 'POST',
+  requestBody?: { stepKeys?: TeamInitStepKey[] },
 ): Promise<TeamInitActionResult> {
   try {
+    const hasBody = requestBody !== undefined;
     const response = await fetchWithTimeout(`${baseUrl}${pathSuffix}`, {
       method,
-      headers: buildAuthHeaders(token),
+      headers: {
+        ...buildAuthHeaders(token),
+        ...(hasBody ? { 'Content-Type': 'application/json' } : {}),
+      },
       ...(method === 'POST' ? { timeoutMs: TEAM_INIT_ACTION_TIMEOUT_MS } : {}),
+      ...(hasBody ? { body: JSON.stringify(requestBody) } : {}),
     });
-    let body: { teamInit?: TeamInitState | null; error?: string } | null = null;
+    let payload: {
+      teamInit?: TeamInitState | null;
+      error?: string;
+      results?: TeamInitStepRunResult[];
+    } | null = null;
     try {
-      body = (await response.json()) as { teamInit?: TeamInitState | null; error?: string };
+      payload = (await response.json()) as {
+        teamInit?: TeamInitState | null;
+        error?: string;
+        results?: TeamInitStepRunResult[];
+      };
     } catch {
-      body = null;
+      payload = null;
     }
+    const results = Array.isArray(payload?.results) ? payload.results : undefined;
     if (!response.ok) {
       return {
         ok: false,
         status: response.status,
-        errorMessage: body?.error ?? '初始化操作失败。',
-        teamInit: body?.teamInit ?? null,
+        errorMessage:
+          payload?.error ??
+          (response.status === 404 ? '初始化清单不存在或已失效。' : '初始化操作失败。'),
+        teamInit: payload?.teamInit ?? null,
+        ...(results ? { results } : {}),
       };
     }
-    return { ok: true, status: response.status, teamInit: body?.teamInit ?? null };
+    return {
+      ok: true,
+      status: response.status,
+      teamInit: payload?.teamInit ?? null,
+      ...(results ? { results } : {}),
+    };
   } catch (error) {
     return {
       ok: false,
@@ -1547,6 +1586,20 @@ export function createTeamClient(baseUrl: string): TeamClient {
         token,
         `/team/sessions/${encodeURIComponent(sessionId)}/init/skip`,
         'POST',
+      );
+    },
+
+    async runSessionInit(
+      token: string,
+      sessionId: string,
+      stepKeys?: TeamInitStepKey[],
+    ): Promise<TeamInitActionResult> {
+      return performTeamInitRequest(
+        baseUrl,
+        token,
+        `/team/sessions/${encodeURIComponent(sessionId)}/init/run`,
+        'POST',
+        stepKeys !== undefined ? { stepKeys } : undefined,
       );
     },
 

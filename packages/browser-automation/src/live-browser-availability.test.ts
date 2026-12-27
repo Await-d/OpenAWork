@@ -57,6 +57,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.useRealTimers();
 });
 
 describe('probeLiveBrowserAvailability', () => {
@@ -359,6 +360,115 @@ describe('probeLiveBrowserAvailability', () => {
 
     expect(third.reason).toBe('browser-missing');
     expect(resolutions).toBe(2);
+  });
+
+  it('候选磁盘校验卡住时按超时收敛为 probe-failed，不会无限挂起', async () => {
+    vi.useFakeTimers();
+    const pending = probeLiveBrowserAvailability('chromium', {
+      candidates: [candidate('managed', MANAGED_PATH)],
+      isExecutableUsable: () => new Promise<boolean>(() => {}),
+      timeoutMs: 100,
+      candidateTimeoutMs: 40,
+    });
+
+    await vi.advanceTimersByTimeAsync(40);
+    const probe = await pending;
+
+    expect(probe.available).toBe(false);
+    expect(probe.reason).toBe('probe-failed');
+    expect(probe.installable).toBe(false);
+    expect(probe.detail).toContain('timed out');
+  });
+
+  it('超时候选进入冷却，负向缓存过期后不会重复发起阻塞校验', async () => {
+    vi.useFakeTimers();
+    let checks = 0;
+    const options = {
+      candidates: [candidate('managed', MANAGED_PATH)],
+      isExecutableUsable: () => {
+        checks += 1;
+        return new Promise<boolean>(() => {});
+      },
+      timeoutMs: 100,
+      candidateTimeoutMs: 40,
+    };
+
+    const firstPending = probeLiveBrowserAvailability('chromium', options);
+    await vi.advanceTimersByTimeAsync(40);
+    await expect(firstPending).resolves.toMatchObject({ reason: 'probe-failed' });
+
+    await vi.advanceTimersByTimeAsync(NEGATIVE_PROBE_CACHE_TTL_MS + 1);
+    const secondProbe = await probeLiveBrowserAvailability('chromium', options);
+
+    expect(secondProbe.reason).toBe('probe-failed');
+    expect(checks).toBe(1);
+  });
+
+  it('卡住的候选被跳过，后续可用候选仍能胜出', async () => {
+    vi.useFakeTimers();
+    const pending = probeLiveBrowserAvailability('chromium', {
+      candidates: [
+        candidate('managed', MANAGED_PATH),
+        candidate('system-chrome', SYSTEM_CHROME_PATH),
+      ],
+      isExecutableUsable: (executablePath) =>
+        executablePath === SYSTEM_CHROME_PATH
+          ? Promise.resolve(true)
+          : new Promise<boolean>(() => {}),
+      timeoutMs: 500,
+      candidateTimeoutMs: 100,
+    });
+
+    await vi.advanceTimersByTimeAsync(100);
+    const probe = await pending;
+
+    expect(probe.available).toBe(true);
+    expect(probe.source).toBe('system-chrome');
+    expect(probe.executablePath).toBe(SYSTEM_CHROME_PATH);
+  });
+
+  it('整体墙钟上限会截断多个连续卡住的候选', async () => {
+    vi.useFakeTimers();
+    const pending = probeLiveBrowserAvailability('chromium', {
+      candidates: [
+        candidate('managed', MANAGED_PATH),
+        candidate('system-chrome', SYSTEM_CHROME_PATH),
+        candidate('system-edge', SYSTEM_EDGE_PATH),
+      ],
+      isExecutableUsable: () => new Promise<boolean>(() => {}),
+      timeoutMs: 150,
+      candidateTimeoutMs: 100,
+    });
+
+    await vi.advanceTimersByTimeAsync(150);
+    const probe = await pending;
+
+    expect(probe.available).toBe(false);
+    expect(probe.reason).toBe('probe-failed');
+  });
+
+  it('并发探测共享同一份在飞结果，只做一次磁盘校验', async () => {
+    let checks = 0;
+    let release!: (value: boolean) => void;
+    const gate = new Promise<boolean>((resolve) => {
+      release = resolve;
+    });
+    const options = {
+      candidates: onlySystemChrome(SYSTEM_CHROME_PATH),
+      isExecutableUsable: async () => {
+        checks += 1;
+        return await gate;
+      },
+    };
+
+    const first = probeLiveBrowserAvailability('chromium', options);
+    const second = probeLiveBrowserAvailability('chromium', options);
+    release(true);
+    const [firstProbe, secondProbe] = await Promise.all([first, second]);
+
+    expect(firstProbe.available).toBe(true);
+    expect(secondProbe).toEqual(firstProbe);
+    expect(checks).toBe(1);
   });
 
   it('resetLiveBrowserAvailabilityCache 同时清空正向与负向缓存', async () => {

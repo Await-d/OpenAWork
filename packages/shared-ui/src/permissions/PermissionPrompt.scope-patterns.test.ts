@@ -53,6 +53,12 @@ const bashCases: readonly ScopePatternCase[] = [
     expectedPatterns: ['cat foo > out.txt', 'cat foo *', 'cat *'],
   },
   {
+    name: '末尾 2>&1 不把 fd 当末尾参数：echo hi 2>&1 回退只给 echo *',
+    previewAction: '执行命令: echo hi 2>&1',
+    scope: 'echo hi 2>&1',
+    expectedPatterns: ['echo hi 2>&1', 'echo *', 'echo hi 2>&1'],
+  },
+  {
     name: 'tmux 命令前缀也走 bash 范围推导',
     previewAction: '执行 tmux 命令: tmux capture-pane -p',
     scope: 'tmux capture-pane -p',

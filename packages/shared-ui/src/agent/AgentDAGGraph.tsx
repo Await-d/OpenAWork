@@ -208,9 +208,6 @@ export function AgentDAGGraph({ nodes, edges, onNodeClick, style }: AgentDAGGrap
                     }}
                     aria-label={n.label}
                     onClick={() => onNodeClick(n.id)}
-                    onKeyDown={(ev) => {
-                      if (ev.key === 'Enter') onNodeClick(n.id);
-                    }}
                   />
                 </foreignObject>
               </g>

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { CSSProperties } from 'react';
+import { isImeComposingKeyboardEvent } from '../utils/ime-composition.js';
 import type {
   AIProviderRef,
   UpstreamPrefixRuleRef,
@@ -241,6 +242,8 @@ function RuleRow({
         onChange={(event) => setPrefixDraft(event.target.value)}
         onBlur={commitPrefix}
         onKeyDown={(event) => {
+          // 输入法组合态下 Enter 是「确认候选词」，不能触发提交。
+          if (isImeComposingKeyboardEvent(event)) return;
           if (event.key === 'Enter') {
             event.preventDefault();
             commitPrefix();

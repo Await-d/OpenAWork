@@ -82,6 +82,8 @@ export type {
   SessionCheckpointChangedFrame,
   SessionCheckpointFramePhase,
   SessionCheckpointFrameValue,
+  SessionReviewChangedFrame,
+  SessionReviewChangeReason,
   SessionStateChangedFrame,
   SessionTurnOutcomeFrameValue,
 } from './infra/notification-events.js';
@@ -401,6 +403,8 @@ export type {
   FileTreeNode,
   WorkspaceClient,
   WorkspaceFileContent,
+  WorkspaceFileStat,
+  WorkspaceFileWriteResult,
   WorkspaceFileReadOptions,
   WorkspaceFileWriteOptions,
   WorkspaceTreeReadOptions,
@@ -573,6 +577,7 @@ export type {
 
 export { createDesktopAutomationClient } from './infra/desktop-automation.js';
 export type {
+  DesktopAutomationBrowserAvailability,
   DesktopAutomationClient,
   DesktopAutomationContentResult,
   DesktopAutomationScrollDirection,
@@ -698,6 +703,7 @@ export type { CreateGitHubTriggerInput, GitHubClient, GitHubTrigger } from './in
 
 export { createChannelsClient } from './infra/channels.js';
 export type {
+  ChannelConversationCreateResponse,
   ChannelConversationSummary,
   ChannelConversationsResponse,
   ChannelDescriptorListResponse,

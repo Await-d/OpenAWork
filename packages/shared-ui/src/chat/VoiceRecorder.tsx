@@ -163,6 +163,66 @@ export function collectSpeechRecognitionText(results: ReadonlyArray<VoiceRecogni
   return { finalTranscript, previewTranscript };
 }
 
+/**
+ * 「麦克风权限被拒」时应该指向哪儿去改。
+ *
+ * 浏览器里只能去地址栏站点设置改；桌面端（Tauri）没有地址栏，且 WebView 层的
+ * 权限请求已由宿主自动放行（`apps/desktop/src-tauri/src/webview_media_permission.rs`），
+ * 走到「被拒」这一步只剩操作系统层的麦克风权限，必须按平台指向系统设置。
+ */
+export type MicrophoneHintTarget =
+  'browser' | 'desktop-macos' | 'desktop-windows' | 'desktop-linux';
+
+interface TauriHostWindow {
+  __TAURI__?: unknown;
+  __TAURI_INTERNALS__?: unknown;
+  isTauri?: boolean;
+}
+
+function isTauriHost(): boolean {
+  if (typeof window === 'undefined') {
+    return false;
+  }
+  // 不扩展全局 Window：宿主（apps/web）可能通过 declare global 把
+  // `__TAURI__` 声明为具体对象类型，`extends Window` 重声明为 unknown 会触发 TS2430。
+  const host = window as unknown as TauriHostWindow;
+  return Boolean(host.__TAURI__ || host.__TAURI_INTERNALS__ || host.isTauri);
+}
+
+export function resolveMicrophoneHintTarget(
+  host: { isTauri: boolean; platform: string } = {
+    isTauri: isTauriHost(),
+    platform:
+      typeof navigator === 'undefined'
+        ? ''
+        : `${navigator.platform ?? ''} ${navigator.userAgent ?? ''}`,
+  },
+): MicrophoneHintTarget {
+  if (!host.isTauri) {
+    return 'browser';
+  }
+  if (/mac/i.test(host.platform)) {
+    return 'desktop-macos';
+  }
+  if (/win/i.test(host.platform)) {
+    return 'desktop-windows';
+  }
+  return 'desktop-linux';
+}
+
+export function resolveMicrophonePermissionHint(target: MicrophoneHintTarget): string {
+  switch (target) {
+    case 'desktop-macos':
+      return '麦克风权限已被拒绝。请前往「系统设置 → 隐私与安全性 → 麦克风」允许 OpenAWork 后重试。';
+    case 'desktop-windows':
+      return '麦克风权限已被拒绝。请前往「设置 → 隐私和安全性 → 麦克风」允许 OpenAWork 后重试。';
+    case 'desktop-linux':
+      return '麦克风权限已被拒绝。请在系统声音设置中启用麦克风输入后重试。';
+    default:
+      return '麦克风权限已被拒绝。请点浏览器地址栏左侧的站点图标，把「麦克风」改为允许后重试。';
+  }
+}
+
 function resolveMediaAccessErrorMessage(error: unknown): string {
   const name = error instanceof Error ? error.name : 'Error';
 
@@ -171,7 +231,7 @@ function resolveMediaAccessErrorMessage(error: unknown): string {
   }
 
   if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
-    return '麦克风权限被拒绝';
+    return resolveMicrophonePermissionHint(resolveMicrophoneHintTarget());
   }
 
   return '无法访问麦克风';
@@ -202,9 +262,6 @@ function isInsecureContext(): boolean {
  * 的老路径，绝不能据此禁用入口。
  */
 export type MicrophonePermissionState = 'granted' | 'denied' | 'prompt' | 'unknown';
-
-const PERMISSION_DENIED_HINT =
-  '麦克风权限已被拒绝。请点浏览器地址栏左侧的站点图标，把「麦克风」改为允许后重试。';
 
 /** 把 Permissions API 的原始 state 归一化；任何意外值都视为 unknown。 */
 export function normalizeMicrophonePermissionState(raw: unknown): MicrophonePermissionState {
@@ -323,9 +380,14 @@ export function VoiceRecorder({
    * 权限被拒的常驻提示。
    *
    * 这是**前置**告知：用户不必先点一下、吃到一条红色错误才知道。言语里带上了
-   * 「去哪儿改」（地址栏站点图标），否则用户只会重复点击。
+   * 「去哪儿改」（浏览器是地址栏站点图标，桌面端是各平台系统设置），否则用户
+   * 只会重复点击。
    */
-  const permissionHint = permissionState === 'denied' ? PERMISSION_DENIED_HINT : null;
+  const permissionDeniedHint = useMemo(
+    () => resolveMicrophonePermissionHint(resolveMicrophoneHintTarget()),
+    [],
+  );
+  const permissionHint = permissionState === 'denied' ? permissionDeniedHint : null;
 
   /** 阻塞性说明：环境不可用 > 权限被拒。两者都与「操作提示」不同层。 */
   const blockingMessage = unsupportedMessage ?? permissionHint;
@@ -471,7 +533,7 @@ export function VoiceRecorder({
         }
         status = next;
         apply(next.state);
-        // 用户在地址栏站点设置里改完权限后要当场恢复，不必关掉面板重开。
+        // 用户改完权限（浏览器站点设置 / 桌面端系统设置）后要当场恢复，不必关掉面板重开。
         next.addEventListener('change', onChange);
       })
       .catch(() => {
@@ -534,7 +596,7 @@ export function VoiceRecorder({
      * 同义错误；直接给指引比白跑一次 API 更有用。
      */
     if (permissionState === 'denied') {
-      setMicError(PERMISSION_DENIED_HINT);
+      setMicError(permissionDeniedHint);
       return;
     }
 
@@ -666,6 +728,7 @@ export function VoiceRecorder({
     endRecordingUi,
     onRecordingComplete,
     onTranscript,
+    permissionDeniedHint,
     permissionState,
     recognitionConstructor,
     recording,

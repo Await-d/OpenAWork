@@ -1,6 +1,7 @@
 import type { CSSProperties, ChangeEvent, KeyboardEvent } from 'react';
 import { useEffect, useState } from 'react';
 import { tokens, color } from '../tokens.js';
+import { isImeComposingKeyboardEvent } from '../utils/ime-composition.js';
 import { compareModelsByName } from './model-picker-search.js';
 import { UpstreamModelsPanel } from './UpstreamModelsPanel.js';
 import type { UpstreamModelItem, UpstreamModelsResult } from './UpstreamModelsPanel.js';
@@ -343,6 +344,8 @@ function ModelRatioInput({
   };
 
   const handleKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+    // 输入法组合态下 Enter 是「确认候选词」，不能当作提交/失焦。
+    if (isImeComposingKeyboardEvent(event)) return;
     if (event.key === 'Enter') {
       event.currentTarget.blur();
     }
