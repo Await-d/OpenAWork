@@ -12,6 +12,7 @@ import { insertTextIntoComposer } from '../../../components/chat/misc/browser/br
 import { ClassicTeamConversationInlineCards } from '../conversation/ops/ClassicTeamConversationInlineCards.js';
 import { ClassicTeamConversationOpsChrome } from '../conversation/ops/ClassicTeamConversationOpsChrome.js';
 import { TeamConversationView } from '../conversation/TeamConversationView.js';
+import type { MultiLayerViewMode, ViewMode } from '../conversation/extras/TeamViewModeToggle.js';
 import type { AgentTeamsSidebarTeam } from '../runtime/data/team-runtime-types.js';
 import type { TeamRuntimeReferenceViewData } from '../runtime/data/team-runtime-reference-types.js';
 import type { TeamPageMode } from '../runtime/hooks/use-team-page-state.js';
@@ -93,6 +94,11 @@ export interface TeamPageMiddleAreaProps {
   readonly selectedTeam: AgentTeamsSidebarTeam | null;
   readonly selectedTeamId: string;
   readonly teamWorkspaceDisplayName: string;
+  /** 顶层 TeamTabBar 接管的对话视图切换（主对话 / 分层并排）状态。 */
+  readonly conversationViewMode?: ViewMode;
+  readonly conversationMultiLayerMode?: MultiLayerViewMode;
+  readonly onConversationViewModeChange?: (mode: ViewMode) => void;
+  readonly onConversationMultiLayerModeChange?: (mode: MultiLayerViewMode) => void;
   /** 终端面板（QuickTerminalPanel）：叠在中栏底部，由 TeamPageV2 控制开关。 */
   readonly terminalPanel?: ReactNode;
   readonly topBar: ReactNode;
@@ -144,6 +150,10 @@ export function TeamPageMiddleArea({
   selectedTeam,
   selectedTeamId,
   teamWorkspaceDisplayName,
+  conversationViewMode,
+  conversationMultiLayerMode,
+  onConversationViewModeChange,
+  onConversationMultiLayerModeChange,
   terminalPanel,
   topBar,
 }: TeamPageMiddleAreaProps) {
@@ -347,6 +357,11 @@ export function TeamPageMiddleArea({
         composerEnabled={inboundComposerEnabled}
         classicWorkbench={isClassicWorkbench}
         compactCurrentState={workflowCanvasVisible}
+        viewMode={conversationViewMode}
+        multiLayerMode={conversationMultiLayerMode}
+        onViewModeChange={onConversationViewModeChange}
+        onMultiLayerModeChange={onConversationMultiLayerModeChange}
+        hideViewModeToggle={conversationViewMode !== undefined}
         beforeMessages={classicOpsChrome}
         afterMessages={conversationTailCards}
         fixedAfterMessages={workflowCanvasSlot}
@@ -496,6 +511,11 @@ export function TeamPageMiddleArea({
             receptionComposerEnabled={true}
             classicWorkbench={isClassicWorkbench}
             compactCurrentState={workflowCanvasVisible}
+            conversationViewMode={conversationViewMode}
+            conversationMultiLayerMode={conversationMultiLayerMode}
+            onConversationViewModeChange={onConversationViewModeChange}
+            onConversationMultiLayerModeChange={onConversationMultiLayerModeChange}
+            hideConversationViewModeToggle={conversationViewMode !== undefined}
             onOpenSession={onOpenSession}
             conversationBeforeMessages={
               // reception 内嵌路径也挂 classic 运营条；子 session 覆盖路径在 messagesOverride 内已注入

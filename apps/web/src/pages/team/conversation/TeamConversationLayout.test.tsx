@@ -406,6 +406,27 @@ describe('TeamConversationLayout', () => {
     expect(container.querySelector('.chat-composer__footer-slot')).toBeNull();
   });
 
+  it('composerFooterRightSlot 渲染在 chat-composer__footer-slot 右侧', () => {
+    const { container } = render(
+      <TeamConversationLayout
+        {...createLayoutProps({
+          composerRecipient: {
+            roleLayer: 'reception',
+            sessionMetadata: null,
+          },
+          composerFooterRightSlot: <span data-testid="footer-right-slot">当前卡点</span>,
+        })}
+      />,
+    );
+
+    const slot = container.querySelector('.chat-composer__footer-slot');
+    expect(slot).not.toBeNull();
+    expect(screen.getByText('发送给：接待')).toBeTruthy();
+    const right = screen.getByTestId('footer-right-slot');
+    expect(slot?.contains(right)).toBe(true);
+    expect(right.parentElement?.style.marginLeft).toBe('auto');
+  });
+
   it('开启 composerExtras.voice 时渲染语音输入入口', () => {
     render(<TeamConversationLayout {...createLayoutProps({ composerExtras: { voice: true } })} />);
 

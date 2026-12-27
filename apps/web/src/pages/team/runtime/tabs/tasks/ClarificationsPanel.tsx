@@ -26,6 +26,7 @@ import {
 } from '../../../../../stores/team/team-events.js';
 import {
   countActionablePendingClarifications,
+  GRILL_CONFIRM_NODE_ID,
   resolveClarificationNodeId,
   resolveSupersededClarificationIds,
 } from '../../../../../stores/team/clarification-identity.js';
@@ -399,11 +400,10 @@ export function ClarificationsPanel({
   const answered = filtered.filter((item) => item.status === 'answered');
   const actionablePendingCount = countActionablePendingClarifications(filtered);
   // 内联提示在只剩确认节点时把标题切成「需要你确认」，与普通澄清区分开。
-  const CONFIRM_NODE_ID = '__grill_confirm__';
   const confirmationOnly =
     pendingOnly &&
     pending.length > 0 &&
-    pending.every((item) => resolveClarificationNodeId(item) === CONFIRM_NODE_ID);
+    pending.every((item) => resolveClarificationNodeId(item) === GRILL_CONFIRM_NODE_ID);
 
   const pendingGroupMap = new Map<
     string,
@@ -419,7 +419,10 @@ export function ClarificationsPanel({
     }
     pendingGroupMap.set(key, {
       key,
-      label: typeof round === 'number' ? `第 ${round + 1} 轮澄清` : null,
+      label:
+        typeof round === 'number'
+          ? `第 ${round + 1} 轮${confirmationOnly ? '确认' : '澄清'}`
+          : null,
       items: [item],
     });
   }

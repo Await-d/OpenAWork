@@ -13,6 +13,7 @@ import {
   STUDIO_DEPARTMENT_BY_ID,
   WORK_SEAT_IDS,
   WORK_ZONE_SEATS,
+  applyStudioAgentLatestMessages,
   assignZoneSeats,
   buildStudioAgents,
   buildStudioDepartmentTags,
@@ -1255,5 +1256,74 @@ describe('buildStudioSceneTextures · 真实数据驱动场景贴图', () => {
     });
     expect(failed.metrics[3]?.delta).toBe('异常 1');
     expect(failed.whiteboard.checks.at(-1)?.done).toBe(false);
+  });
+});
+
+describe('applyStudioAgentLatestMessages · 流式最新消息增量映射', () => {
+  it('只更新有变化的成员对象，未变化成员保持引用；无变化时返回原数组', () => {
+    const rosterSlots: StudioRosterSlotLike[] = [
+      {
+        id: 'executor-frontend',
+        layer: 'executor',
+        specialty: 'frontend',
+        displayName: '前端开发者',
+        personaKey: 'executor:frontend',
+      },
+      {
+        id: 'pm1-product-planner',
+        layer: 'pm1',
+        specialty: 'product-planning',
+        displayName: '产品规划师',
+        personaKey: 'pm1:product-planning',
+      },
+    ];
+    const layerNodes: StudioLayerNodeLike[] = [
+      {
+        sessionId: 's-exec',
+        roleLayer: 'executor',
+        state: 'running',
+        displayName: '前端开发者',
+        personaKey: 'executor:frontend',
+        title: '实现圆桌视图',
+      },
+      {
+        sessionId: 's-pm1',
+        roleLayer: 'pm1',
+        state: 'running',
+        displayName: '产品规划师',
+        personaKey: 'pm1:product-planning',
+        title: '拆解迭代目标',
+      },
+    ];
+    const base = buildStudioAgents({
+      officeAgents: [],
+      layerNodes,
+      rosterSlots,
+      runtimeStatus: 'running',
+    });
+    const frontBefore = base.find((agent) => agent.id === 'executor:frontend')!;
+    const plannerBefore = base.find((agent) => agent.id === 'pm1:product-planning')!;
+    expect(frontBefore.latestMessage).toBeUndefined();
+
+    const layerMessages = [
+      {
+        sessionIds: ['s-exec'],
+        layer: 'executor',
+        displayName: '前端开发者',
+        messages: [],
+        streamingMessage: { id: 'st-1', role: 'assistant', content: '正在实现圆桌视图' },
+      },
+    ];
+    const next = applyStudioAgentLatestMessages(base, layerNodes, layerMessages);
+    expect(next).not.toBe(base);
+    const frontAfter = next.find((agent) => agent.id === 'executor:frontend')!;
+    expect(frontAfter).not.toBe(frontBefore);
+    expect(frontAfter.latestMessage).toBe('正在实现圆桌视图');
+    expect(frontAfter.latestMessageStreaming).toBe(true);
+    expect(frontAfter.latestMessageId).toBe('st-1');
+    expect(next.find((agent) => agent.id === 'pm1:product-planning')).toBe(plannerBefore);
+
+    // 相同输入再次应用：没有任何变化时保持同一数组引用。
+    expect(applyStudioAgentLatestMessages(next, layerNodes, layerMessages)).toBe(next);
   });
 });

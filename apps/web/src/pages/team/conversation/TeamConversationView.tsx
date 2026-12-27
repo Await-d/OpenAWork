@@ -70,6 +70,8 @@ import { TeamConversationLayerSidePanel } from './TeamConversationLayerSidePanel
 import { useTeamConversationState } from './use-team-conversation-state.js';
 import { useTeamRenderGroups } from './use-team-render-groups.js';
 import { useTeamCurrentState } from './extras/use-team-current-state.js';
+import { TeamCurrentStateCard } from './extras/TeamCurrentStateCard.js';
+import { isTeamCurrentStateBlocked } from './extras/team-current-state.js';
 import { buildTeamHandoffEventGroups } from './team-handoff-event-groups.js';
 import { useTeamRuntimeReferenceViewData } from '../runtime/data/team-runtime-reference-data.js';
 import {
@@ -200,6 +202,20 @@ export interface TeamConversationViewProps {
    * 失败详情 / 下一步由画布浮层承载，避免顶部大卡重复挤压对话区。
    */
   compactCurrentState?: boolean;
+  /** 受控视图模式；不传时使用组件内部状态（默认单栏）。 */
+  viewMode?: ViewMode;
+  /** 受控多层展示模式；不传时使用组件内部状态（默认卡片墙）。 */
+  multiLayerMode?: MultiLayerViewMode;
+  onViewModeChange?: (mode: ViewMode) => void;
+  onMultiLayerModeChange?: (mode: MultiLayerViewMode) => void;
+  /** 外层顶栏（如 TeamTabBar）已渲染视图切换时隐藏内置 topBar 的切换按钮。 */
+  hideViewModeToggle?: boolean;
+  /**
+   * 是否启用会话快照内部定时轮询（默认 true）。
+   * 只读嵌入视图（如 3D 视图成员对话面板）可传 false，改为跟随主对话的
+   * 外部活动信号节流刷新，避免与主对话重复轮询。
+   */
+  snapshotPolling?: boolean;
   /**
    * 多层级消息派生结果回调（画布视图用）：把当前会话树（主会话 + 子会话）
    * 的 `LayerMessages[]` 上报给外层，供画布层级卡片展示各层真实消息；
@@ -219,6 +235,9 @@ const CLARIFICATION_INLINE_WRAP_STYLE: CSSProperties = {
   padding: '0 clamp(10px, 3vw, 32px) 8px',
   boxSizing: 'border-box',
   flexShrink: 0,
+  // 多题 frontier 同时待答时面板可能很高：限高并在面板内滚动，避免把 composer 挤出视口。
+  maxHeight: 'min(50vh, 420px)',
+  overflowY: 'auto',
 };
 
 export function TeamConversationView({
@@ -239,6 +258,12 @@ export function TeamConversationView({
   onOpenSession,
   conversationReceptionSessionId,
   compactCurrentState = false,
+  viewMode: controlledViewMode,
+  multiLayerMode: controlledMultiLayerMode,
+  onViewModeChange: controlledOnViewModeChange,
+  onMultiLayerModeChange: controlledOnMultiLayerModeChange,
+  hideViewModeToggle = false,
+  snapshotPolling = true,
   onLayerMessagesChange,
 }: TeamConversationViewProps) {
   const token = useAuthStore((s) => s.accessToken);
@@ -299,8 +324,30 @@ export function TeamConversationView({
     [clarificationItems, clarificationScope],
   );
 
-  const [viewMode, setViewMode] = useState<ViewMode>('single');
-  const [multiLayerMode, setMultiLayerMode] = useState<MultiLayerViewMode>('cards');
+  const [internalViewMode, setInternalViewMode] = useState<ViewMode>('single');
+  const [internalMultiLayerMode, setInternalMultiLayerMode] = useState<MultiLayerViewMode>('cards');
+  const viewMode = controlledViewMode ?? internalViewMode;
+  const multiLayerMode = controlledMultiLayerMode ?? internalMultiLayerMode;
+  const setViewMode = useCallback(
+    (mode: ViewMode) => {
+      if (controlledOnViewModeChange) {
+        controlledOnViewModeChange(mode);
+        return;
+      }
+      setInternalViewMode(mode);
+    },
+    [controlledOnViewModeChange],
+  );
+  const setMultiLayerMode = useCallback(
+    (mode: MultiLayerViewMode) => {
+      if (controlledOnMultiLayerModeChange) {
+        controlledOnMultiLayerModeChange(mode);
+        return;
+      }
+      setInternalMultiLayerMode(mode);
+    },
+    [controlledOnMultiLayerModeChange],
+  );
   const [selectedLayer, setSelectedLayer] = useState<string | null>(focusedLayer);
   const [isNarrowLayout, setIsNarrowLayout] = useState(() =>
     typeof window === 'undefined' ? false : window.innerWidth < 900,
@@ -312,6 +359,7 @@ export function TeamConversationView({
     gatewayUrl,
     token,
     enableWriters: composerEnabled,
+    snapshotPolling,
   });
 
   // chat search overlay（共享 atom，与 chat 同一份实现）。
@@ -400,7 +448,7 @@ export function TeamConversationView({
     setShowTemplatePanel(false);
     multiSelect.disableMultiSelect();
     chatSearch.close();
-  }, [sessionId, focusedLayer, multiSelect, chatSearch]);
+  }, [sessionId, focusedLayer, multiSelect, chatSearch, setViewMode, setMultiLayerMode]);
 
   const {
     activePendingPermissionCount,
@@ -435,6 +483,18 @@ export function TeamConversationView({
     pendingPermissionCount: activePendingPermissionCount,
     pendingQuestionCount: state.pendingQuestions.length + clarificationPendingCount,
   });
+  const blockedState = isTeamCurrentStateBlocked(currentState) ? currentState : null;
+  // 主对话（composer 可用）把当前步骤 / 卡点卡放到 composer footer slot 右侧；
+  // 只读嵌入 / classic 工作台 / composer 不可用场景仍留在顶栏，避免卡片消失。
+  const currentStateCardInComposerFooter = composerEnabled && !classicWorkbench && !readOnly;
+  const currentStateCard = blockedState ? (
+    <TeamCurrentStateCard
+      state={blockedState}
+      onFocusPendingInteraction={handleFocusPendingInteraction}
+      compact={compactCurrentState}
+      placement="composerFooter"
+    />
+  ) : null;
 
   // 默认 placeholder：根据 roleLayer + substate 给出更贴合团队语义的占位文案。
   // 与 D26（b 直答 vs 走 c 路由）对齐——告诉用户"输入需求会被派发给团队"。
@@ -761,7 +821,7 @@ export function TeamConversationView({
 
   useEffect(() => {
     if (isNarrowLayout && viewMode === 'dual') setViewMode('single');
-  }, [isNarrowLayout, viewMode]);
+  }, [isNarrowLayout, viewMode, setViewMode]);
 
   useEffect(() => {
     if (
@@ -777,7 +837,7 @@ export function TeamConversationView({
       return;
     setSelectedLayer(focusedLayer);
     setViewMode('dual');
-  }, [compact, focusedLayer, isNarrowLayout, multiLayerMessages, readOnly, viewMode]);
+  }, [compact, focusedLayer, isNarrowLayout, multiLayerMessages, readOnly, viewMode, setViewMode]);
 
   // 去 useCallback（原 deps 为空，只闭包同函数内 useState 的稳定 setter）。
   const handlePanelLayerSelect = (layer: string) => {
@@ -803,10 +863,12 @@ export function TeamConversationView({
           }}
         />
       )}
-      <SnapshotRestoreConfirmDialog
-        {...snapshotAwareAction.dialogProps}
-        restoring={snapshotAwareAction.restoring}
-      />
+      {readOnly ? null : (
+        <SnapshotRestoreConfirmDialog
+          {...snapshotAwareAction.dialogProps}
+          restoring={snapshotAwareAction.restoring}
+        />
+      )}
       {changesPanelOpen ? (
         <TeamChangesPanelModal
           gatewayUrl={gatewayUrl}
@@ -844,6 +906,8 @@ export function TeamConversationView({
                   clarificationPendingCount={clarificationPendingCount}
                   classicWorkbench={classicWorkbench}
                   compact={compact}
+                  showViewModeToggle={!hideViewModeToggle}
+                  showCurrentStateCard={!currentStateCardInComposerFooter}
                   compactCurrentState={compactCurrentState}
                   currentState={currentState}
                   diagnostics={bannerDiagnostics}
@@ -949,6 +1013,7 @@ export function TeamConversationView({
               composerDisabled={!composerEnabled}
               composerDisabledHint={readOnly ? '' : composerDisabledHint}
               composerExtras={TEAM_CONVERSATION_COMPOSER_EXTRAS}
+              composerFooterRightSlot={currentStateCardInComposerFooter ? currentStateCard : null}
               composerRecipient={{
                 roleLayer: state.roleLayer,
                 displayName: layerNodes.get(sessionId)?.displayName,

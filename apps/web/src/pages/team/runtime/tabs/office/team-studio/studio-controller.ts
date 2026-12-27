@@ -74,6 +74,8 @@ export interface StudioControllerOptions {
   root: HTMLElement;
   viewport: HTMLElement;
   tagsRoot: HTMLElement;
+  /** 包含 3D 场景与右侧主对话 / 成员面板 / 实时面板的外层容器（用于标签避让测量）。 */
+  layoutRoot?: HTMLElement;
   agents: StudioAgent[];
   textures: StudioSceneTextures;
   selectedAgentId: string | null;
@@ -203,7 +205,10 @@ function setClass(el: Element, name: string, on: boolean): void {
 }
 
 export function createStudioController(options: StudioControllerOptions): StudioController {
-  const { root, viewport, tagsRoot, callbacks } = options;
+  const { root, viewport, tagsRoot, callbacks, layoutRoot } = options;
+  const panelQueryRoot = layoutRoot ?? root;
+  const PANEL_AVOID_SELECTOR =
+    '[data-studio-panel], .team-chat-dock, .ts-member-panel, .ts-live-panel';
   const canvas = document.createElement('canvas');
   canvas.className = 'team-studio__canvas';
   canvas.tabIndex = 0;
@@ -276,8 +281,14 @@ export function createStudioController(options: StudioControllerOptions): Studio
     const cssW = canvas.clientWidth || 1;
     const cssH = canvas.clientHeight || 1;
     const panels: TagPanelRect[] = [];
-    root.querySelectorAll<HTMLElement>('[data-studio-panel]').forEach((panel) => {
-      if (panel.classList.contains('is-hidden')) return;
+    panelQueryRoot.querySelectorAll<HTMLElement>(PANEL_AVOID_SELECTOR).forEach((panel) => {
+      if (
+        panel.classList.contains('is-hidden') ||
+        panel.hasAttribute('hidden') ||
+        panel.getAttribute('aria-hidden') === 'true'
+      ) {
+        return;
+      }
       const r = panel.getBoundingClientRect();
       if (r.width > 0 && r.height > 0) {
         panels.push({
@@ -1535,8 +1546,9 @@ export function createStudioController(options: StudioControllerOptions): Studio
           })
         : null;
     resizeObserver?.observe(root);
-    // 名册 / 渲染实验室面板内容高度变化时同样使标签布局缓存失效（不依赖定时轮询）。
-    root.querySelectorAll<HTMLElement>('[data-studio-panel]').forEach((panel) => {
+    // 名册 / 渲染实验室 / 主对话 / 成员面板 / 实时面板尺寸变化时使标签布局缓存失效
+    //（不依赖定时轮询，也不在每帧读取 getBoundingClientRect）。
+    panelQueryRoot.querySelectorAll<HTMLElement>(PANEL_AVOID_SELECTOR).forEach((panel) => {
       resizeObserver?.observe(panel);
     });
     window.addEventListener('resize', onWindowResize);

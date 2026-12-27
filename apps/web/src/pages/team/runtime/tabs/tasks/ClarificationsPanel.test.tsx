@@ -328,6 +328,7 @@ describe('ClarificationsPanel — 对话内联模式（sessionScope / pendingOnl
     expect(screen.queryByText('问题 __grill_confirm__@r0')).toBeNull();
     expect(screen.queryByText('已被新一轮取代')).toBeNull();
     expect(screen.getByText('问题 __grill_confirm__@r1')).toBeTruthy();
+    expect(screen.getByText('第 2 轮确认')).toBeTruthy();
     expect(screen.getByText('需要你确认')).toBeTruthy();
     expect(screen.getByText('1 项待确认（确认后才进入执行）')).toBeTruthy();
     expect(screen.queryByText(/已回答/)).toBeNull();

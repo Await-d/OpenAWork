@@ -87,7 +87,10 @@ function parseTimestampMs(value: string | null): number | undefined {
 
 function mapHandoffRecordToEntry(record: HandoffRecord): HandoffEntry {
   const updatedAt = parseTimestampMs(record.updatedAt) ?? Date.now();
+  const createdAt = parseTimestampMs(record.createdAt);
   return {
+    ...(createdAt !== undefined ? { createdAt } : {}),
+    ...(record.clientRequestId !== undefined ? { clientRequestId: record.clientRequestId } : {}),
     ...(parseTimestampMs(record.completedAt)
       ? { endedAt: parseTimestampMs(record.completedAt) }
       : record.state !== 'running' && record.state !== 'claimed' && record.state !== 'pending'

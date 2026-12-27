@@ -208,6 +208,23 @@ const TOOL_GUARD_MESSAGE_PREFIXES: readonly string[] = [
   // 前缀不同，落在 `other` 是有意的。
   '路径不存在',
   '文件不存在',
+  // 团队 handoff 指令（submit_execution_result / submit_review）失败时 tool-sandbox
+  // 会给 message 统一加 `❌ ` 前缀（`tools/tool-sandbox.ts:739`），所以这两类必须带
+  // 前缀匹配。2026-12-27 排障包里 9 条 `taskId 不匹配`（6 条 workspace:T005 之类、
+  // 2 条 T001-T008、1 条会话 UUID）与 4 条 `changedFiles 超出 ownedPaths` 都属于
+  // 「模型参数不合任务契约」，不是产品缺陷。
+  '❌ taskId 不匹配',
+  '❌ changedFiles 超出 ownedPaths',
+  // ownedPaths 写前守卫（`session/executor-write-scope-guard.ts`）的拒绝文案。
+  '[write_outside_owned_paths]',
+  // 后台团队会话没有人工审批通道：命令含 `$()` / 反引号时 permission-ladder 直接
+  // 拒绝（`tools/sandbox/permission-ladder.ts:892`）。这是既定的安全边界，模型按提示
+  // 改写命令即可（2026-12-27 排障包里 15 条）。
+  '后台团队会话无法请求人工审批该命令',
+  // repo_overview 的路径白名单拒绝（`tools/repo-overview-tools.ts:173`）。
+  'repo_overview path must live under the repos cache',
+  // bash 的 PATH / LD_* / DYLD_* 环境变量覆盖守卫（`tools/bash-tools.ts:173`）。
+  'Environment variable overrides for PATH/LD_*/DYLD_* are not allowed.',
 ];
 
 /**

@@ -8,24 +8,59 @@
  *   - 面板层只保留成员 / 会话元数据，不复制消息数组；仅挂载当前查看成员的会话，
  *     并延迟到下一帧再挂载完整会话视图，避免选中瞬间同步挂载整棵对话树阻塞点击
  *     与 3D 渲染；
- *   - 切换成员或取消选中时立即卸载，停止该会话的轮询与流订阅。
+ *   - 支持折叠（保留选中，折叠时卸载会话视图）与拖动调宽（宽度持久化）；
+ *   - 切换成员或取消选中时立即卸载，停止该会话的订阅。
  */
 
 import {
   memo,
   startTransition,
   useEffect,
+  useRef,
   useState,
   type CSSProperties,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type PointerEvent as ReactPointerEvent,
   type ReactElement,
 } from 'react';
 import { TeamConversationView } from '../../../../conversation/TeamConversationView.js';
 import type { StudioAgent } from './types.js';
 import type { StudioMemberSession } from './live-sessions.js';
 
+const MEMBER_PANEL_WIDTH_KEY = 'teamV2.office3d.memberPanelWidth';
+const MEMBER_PANEL_MIN_WIDTH = 240;
+const MEMBER_PANEL_MAX_WIDTH = 460;
+
+function readStoredPanelWidth(): number | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(MEMBER_PANEL_WIDTH_KEY);
+    if (!raw) return null;
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed)) return null;
+    return Math.max(MEMBER_PANEL_MIN_WIDTH, Math.min(MEMBER_PANEL_MAX_WIDTH, Math.round(parsed)));
+  } catch (_err) {
+    /* 持久化读取失败时回落到自适应宽度 */
+    return null;
+  }
+}
+
+function persistPanelWidth(width: number | null): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (width == null) window.localStorage.removeItem(MEMBER_PANEL_WIDTH_KEY);
+    else window.localStorage.setItem(MEMBER_PANEL_WIDTH_KEY, String(width));
+  } catch (_err) {
+    /* 持久化失败不影响本次调整 */
+  }
+}
+
 export interface StudioMemberConversationPanelProps {
   agent: StudioAgent;
   sessions: readonly StudioMemberSession[];
+  collapsed: boolean;
+  onToggleCollapse: () => void;
+  onLayoutChange?: () => void;
   onClose: () => void;
 }
 
@@ -51,14 +86,31 @@ const MemberConversationView = memo(function MemberConversationView({
 }: {
   sessionId: string;
 }) {
-  return <TeamConversationView sessionId={sessionId} compact readOnly soloMode topBar={null} />;
+  return (
+    <TeamConversationView
+      sessionId={sessionId}
+      compact
+      readOnly
+      soloMode
+      topBar={null}
+      snapshotPolling={false}
+    />
+  );
 });
 
 function areMemberPanelPropsEqual(
   prev: StudioMemberConversationPanelProps,
   next: StudioMemberConversationPanelProps,
 ): boolean {
-  if (prev.sessions !== next.sessions || prev.onClose !== next.onClose) return false;
+  if (
+    prev.sessions !== next.sessions ||
+    prev.collapsed !== next.collapsed ||
+    prev.onClose !== next.onClose ||
+    prev.onToggleCollapse !== next.onToggleCollapse ||
+    prev.onLayoutChange !== next.onLayoutChange
+  ) {
+    return false;
+  }
   const a = prev.agent;
   const b = next.agent;
   return (
@@ -81,11 +133,16 @@ function areMemberPanelPropsEqual(
 export const StudioMemberConversationPanel = memo(function StudioMemberConversationPanel({
   agent,
   sessions,
+  collapsed,
+  onToggleCollapse,
+  onLayoutChange,
   onClose,
 }: StudioMemberConversationPanelProps): ReactElement {
+  const panelRef = useRef<HTMLElement>(null);
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(
     () => sessions[0]?.sessionId ?? null,
   );
+  const [customWidth, setCustomWidth] = useState<number | null>(() => readStoredPanelWidth());
 
   useEffect(() => {
     if (sessions.length === 0) {
@@ -106,9 +163,10 @@ export const StudioMemberConversationPanel = memo(function StudioMemberConversat
 
   // 延迟一帧挂载完整会话视图：先让成员头部与轻量占位完成绘制，避免点击选中时
   // 同步挂载 TeamConversationView（快照加载 + 消息分组渲染）拖慢交互与 3D 帧。
+  // 折叠时卸载会话视图，停止该会话的订阅与后台刷新。
   const [mountedSessionId, setMountedSessionId] = useState<string | null>(null);
   useEffect(() => {
-    if (!activeSessionId) {
+    if (collapsed || !activeSessionId) {
       setMountedSessionId(null);
       return undefined;
     }
@@ -117,7 +175,55 @@ export const StudioMemberConversationPanel = memo(function StudioMemberConversat
       startTransition(() => setMountedSessionId(activeSessionId));
     });
     return () => window.cancelAnimationFrame(frame);
-  }, [activeSessionId]);
+  }, [activeSessionId, collapsed]);
+
+  useEffect(() => {
+    onLayoutChange?.();
+  }, [collapsed, customWidth, onLayoutChange]);
+
+  const handleResizePointerDown = (event: ReactPointerEvent<HTMLDivElement>): void => {
+    if (event.pointerType === 'mouse' && event.button !== 0) return;
+    event.preventDefault();
+    const startX = event.clientX;
+    const startWidth = panelRef.current?.getBoundingClientRect().width ?? customWidth ?? 320;
+    let latest = Math.round(startWidth);
+    const onMove = (moveEvent: PointerEvent): void => {
+      const next = Math.max(
+        MEMBER_PANEL_MIN_WIDTH,
+        Math.min(MEMBER_PANEL_MAX_WIDTH, Math.round(startWidth + (startX - moveEvent.clientX))),
+      );
+      latest = next;
+      setCustomWidth(next);
+    };
+    const onUp = (): void => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+      persistPanelWidth(latest);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  };
+
+  const handleResizeReset = (): void => {
+    setCustomWidth(null);
+    persistPanelWidth(null);
+  };
+
+  const handleResizeKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>): void => {
+    if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+    event.preventDefault();
+    const current =
+      customWidth ?? Math.round(panelRef.current?.getBoundingClientRect().width ?? 320);
+    const delta = event.key === 'ArrowLeft' ? 24 : -24;
+    const next = Math.max(
+      MEMBER_PANEL_MIN_WIDTH,
+      Math.min(MEMBER_PANEL_MAX_WIDTH, current + delta),
+    );
+    setCustomWidth(next);
+    persistPanelWidth(next);
+  };
 
   const roleExtra =
     agent.role &&
@@ -131,10 +237,51 @@ export const StudioMemberConversationPanel = memo(function StudioMemberConversat
     ['--accent' as string]: agent.accent,
     ['--accent-soft' as string]: agent.accentSoft,
     ['--status' as string]: memberStatusColor(agent.status),
+    ...(customWidth != null ? { ['--ts-member-width' as string]: `${customWidth}px` } : {}),
   } as CSSProperties;
 
+  if (collapsed) {
+    return (
+      <aside
+        ref={panelRef}
+        className="ts-member-panel is-collapsed"
+        aria-label="成员对话详情（已收起）"
+        style={style}
+      >
+        <button
+          type="button"
+          className="ts-member-panel__expand"
+          aria-label="展开成员对话详情"
+          title="展开成员对话详情"
+          onClick={onToggleCollapse}
+        >
+          <span className="ts-member-panel__avatar" aria-hidden="true">
+            {memberInitial(agent.name)}
+          </span>
+          <span className="ts-member-panel__expand-label">成员对话</span>
+          <span className="ts-member-panel__expand-caret" aria-hidden="true">
+            ‹
+          </span>
+        </button>
+      </aside>
+    );
+  }
+
   return (
-    <aside className="ts-member-panel" aria-label="成员对话详情" style={style}>
+    <aside ref={panelRef} className="ts-member-panel" aria-label="成员对话详情" style={style}>
+      <div
+        className="ts-member-panel__resizer"
+        role="separator"
+        aria-label="调整成员对话面板宽度"
+        aria-orientation="vertical"
+        aria-valuemin={MEMBER_PANEL_MIN_WIDTH}
+        aria-valuemax={MEMBER_PANEL_MAX_WIDTH}
+        tabIndex={0}
+        title="拖动调整宽度，双击恢复自适应"
+        onPointerDown={handleResizePointerDown}
+        onDoubleClick={handleResizeReset}
+        onKeyDown={handleResizeKeyDown}
+      />
       <header className="ts-member-panel__head">
         <p className="ts-member-panel__eyebrow">MEMBER CONVERSATION · 成员对话详情</p>
         <div className="ts-member-panel__title-row">
@@ -166,15 +313,26 @@ export const StudioMemberConversationPanel = memo(function StudioMemberConversat
               </span>
             </div>
           </div>
-          <button
-            type="button"
-            className="ts-member-panel__close"
-            aria-label="关闭成员对话详情"
-            title="关闭并取消选择"
-            onClick={onClose}
-          >
-            ×
-          </button>
+          <div className="ts-member-panel__actions">
+            <button
+              type="button"
+              className="ts-member-panel__collapse"
+              aria-label="收起成员对话详情"
+              title="收起成员对话详情"
+              onClick={onToggleCollapse}
+            >
+              ›
+            </button>
+            <button
+              type="button"
+              className="ts-member-panel__close"
+              aria-label="关闭成员对话详情"
+              title="关闭并取消选择"
+              onClick={onClose}
+            >
+              ×
+            </button>
+          </div>
         </div>
         {agent.task ? (
           <p className="ts-member-panel__task" title={agent.task}>

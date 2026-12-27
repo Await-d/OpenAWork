@@ -254,6 +254,66 @@ export interface StudioRosterPanelProps {
   onHover: (id: string | null) => void;
 }
 
+const StudioRosterRow = memo(function StudioRosterRow({
+  agent,
+  selected,
+  onSelect,
+  onHover,
+}: {
+  agent: StudioAgent;
+  selected: boolean;
+  onSelect: (id: string) => void;
+  onHover: (id: string | null) => void;
+}) {
+  const roleText = agent.role && agent.role !== agent.name ? agent.role : agent.departmentLabel;
+  const actionText = agent.action && agent.action !== agent.statusLabel ? agent.action : '';
+  return (
+    <button
+      type="button"
+      className={`ts-agent-row${selected ? ' is-selected' : ''}${agent.status === 'working' ? ' is-working' : ''}${agent.latestMessageStreaming ? ' is-streaming' : ''}`}
+      style={{
+        ['--accent' as string]: agent.accent,
+        ['--accent-soft' as string]: agent.accentSoft,
+        ['--status' as string]: agentStatusColor(agent.status),
+      }}
+      aria-pressed={selected}
+      onClick={() => onSelect(agent.id)}
+      onMouseEnter={() => onHover(agent.id)}
+      onMouseLeave={() => onHover(null)}
+    >
+      <span className="ts-avatar" aria-hidden="true">
+        {avatarChar(agent.name)}
+      </span>
+      <span className="ts-agent-main">
+        <span className="ts-agent-top">
+          <span className="ts-agent-name">{agent.name}</span>
+          {agent.crown ? <span className="ts-lead-chip">LEAD</span> : null}
+          <span className="ts-pill">
+            <i className="ts-pill__dot" aria-hidden="true" />
+            {agent.statusLabel}
+          </span>
+        </span>
+        <span className="ts-agent-role">
+          {roleText}
+          {actionText ? ` · ${actionText}` : ''}
+        </span>
+        <span className="ts-agent-task">
+          {agent.latestMessage ? (
+            <span
+              key={agent.latestMessageId ?? agent.latestMessage}
+              className={`ts-agent-msg${agent.latestMessageStreaming ? ' is-streaming' : ''}`}
+            >
+              {agent.latestMessage}
+            </span>
+          ) : (
+            agent.note || agent.task || '等待团队调度'
+          )}
+        </span>
+      </span>
+    </button>
+  );
+});
+
 export const StudioRosterPanel = memo(function StudioRosterPanel({
   agents,
   selectedAgentId,
@@ -303,59 +363,15 @@ export const StudioRosterPanel = memo(function StudioRosterPanel({
               {members.length === 0 ? (
                 <div className="ts-dept-empty">暂无成员</div>
               ) : (
-                members.map((agent) => {
-                  const selected = agent.id === selectedAgentId;
-                  const roleText =
-                    agent.role && agent.role !== agent.name ? agent.role : agent.departmentLabel;
-                  const actionText =
-                    agent.action && agent.action !== agent.statusLabel ? agent.action : '';
-                  return (
-                    <button
-                      key={agent.id}
-                      type="button"
-                      className={`ts-agent-row${selected ? ' is-selected' : ''}${agent.status === 'working' ? ' is-working' : ''}${agent.latestMessageStreaming ? ' is-streaming' : ''}`}
-                      style={{
-                        ['--accent' as string]: agent.accent,
-                        ['--accent-soft' as string]: agent.accentSoft,
-                        ['--status' as string]: agentStatusColor(agent.status),
-                      }}
-                      aria-pressed={selected}
-                      onClick={() => onSelect(agent.id)}
-                      onMouseEnter={() => onHover(agent.id)}
-                      onMouseLeave={() => onHover(null)}
-                    >
-                      <span className="ts-avatar" aria-hidden="true">
-                        {avatarChar(agent.name)}
-                      </span>
-                      <span className="ts-agent-main">
-                        <span className="ts-agent-top">
-                          <span className="ts-agent-name">{agent.name}</span>
-                          {agent.crown ? <span className="ts-lead-chip">LEAD</span> : null}
-                          <span className="ts-pill">
-                            <i className="ts-pill__dot" aria-hidden="true" />
-                            {agent.statusLabel}
-                          </span>
-                        </span>
-                        <span className="ts-agent-role">
-                          {roleText}
-                          {actionText ? ` · ${actionText}` : ''}
-                        </span>
-                        <span className="ts-agent-task">
-                          {agent.latestMessage ? (
-                            <span
-                              key={agent.latestMessageId ?? agent.latestMessage}
-                              className={`ts-agent-msg${agent.latestMessageStreaming ? ' is-streaming' : ''}`}
-                            >
-                              {agent.latestMessage}
-                            </span>
-                          ) : (
-                            agent.note || agent.task || '等待团队调度'
-                          )}
-                        </span>
-                      </span>
-                    </button>
-                  );
-                })
+                members.map((agent) => (
+                  <StudioRosterRow
+                    key={agent.id}
+                    agent={agent}
+                    selected={agent.id === selectedAgentId}
+                    onSelect={onSelect}
+                    onHover={onHover}
+                  />
+                ))
               )}
             </section>
           ))

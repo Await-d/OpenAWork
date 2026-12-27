@@ -17,6 +17,9 @@
 /** 轮次后缀：确认节点传输 id 形如 `__grill_confirm__@r3`。 */
 const ROUND_SUFFIX_PATTERN = /(?:@r\d+)+$/;
 
+/** 确认节点（引擎侧 `CONFIRM_NODE_ID`）的规范节点 id；与 pm1-grill-runner 的传输 id 后缀无关。 */
+export const GRILL_CONFIRM_NODE_ID = '__grill_confirm__';
+
 /**
  * 传输 id → 规范节点 id（剥离尾部轮次后缀，可叠加多段）。
  * 剥离后为空（例如 id 本身就是 `@r1`）时保留原 id，避免产生空身份。

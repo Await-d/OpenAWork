@@ -46,9 +46,10 @@ team/conversation/
 - **新一轮活跃 handoff 优先于上一轮失败**：`buildTeamCurrentState` 只在失败 handoff
   不早于当前作用域最新活跃 handoff 时才把它当「当前卡点」；否则用户重新发送需求、
   新任务已经在跑，顶部仍停在失败卡，看起来像对话无法继续。
-- **卡片刻度与内容列同轴**：`TeamCurrentStateCard` 外层按与滚动区一致的水平内边距居中，
-  卡片 `maxWidth` 取 `TEAM_CONVERSATION_COLUMN_MAX_WIDTH`（860），不再横跨整屏与
-  居中的消息列 / composer 错位。
+- **卡片刻度与消息正文列同轴**：`TeamCurrentStateCard` 外层按与滚动区一致的水平内边距居中，
+  左侧再让出消息头像列宽（28px 头像 + 12px gap = 40px），卡片 `maxWidth` 取
+  `TEAM_CONVERSATION_COLUMN_MAX_WIDTH - 40`（820）：左右边缘与下方消息正文 / 交接卡对齐，
+  不再比消息多探出一截或横跨整屏。
 - **作用域只看当前会话子树**：`collectTeamScopedHandoffs` 先 `collectSessionScope`，再用
   handoff 端点做传递闭包扩展（层级节点未 hydrate 时也能顺着链路找到下游）；`reviewDispositionHandled`
   的失败与回退墓碑窗口内的 handoff 不计入卡点。

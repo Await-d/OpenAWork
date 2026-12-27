@@ -37,6 +37,7 @@ import {
   resolvePendingInteractionCountsInScope,
   resolveSessionScopeStallState,
 } from '../data/team-runtime-stall-detection.js';
+import { selectCurrentRoundHandoffs } from './team-run-current-round.js';
 
 export type TeamRunPhase = 'idle' | 'working' | 'paused' | 'failed' | 'completed' | 'disconnected';
 
@@ -143,22 +144,25 @@ export function useTeamRunState(input?: {
           );
         })
       : allEvents;
-    const totalCount = entries.length;
+    const roundEntries = selectCurrentRoundHandoffs(entries);
+    const totalCount = roundEntries.length;
     // 暂停的 handoff 在 DB 里仍是 running/pending（paused 是独立标志位），不能算作
     // 「正在执行」——否则用户点了暂停全部，顶部仍一直显示「运行中 / 执行中」。
-    const pausedEntries = entries.filter(
+    const pausedEntries = roundEntries.filter(
       (h) =>
         h.paused === true &&
         h.state !== 'completed' &&
         h.state !== 'failed' &&
         h.state !== 'cancelled',
     );
-    const activeEntries = entries.filter((h) => ACTIVE_STATES.has(h.state) && h.paused !== true);
-    const failedCount = entries.filter(
+    const activeEntries = roundEntries.filter(
+      (h) => ACTIVE_STATES.has(h.state) && h.paused !== true,
+    );
+    const failedCount = roundEntries.filter(
       (h) => h.state === 'failed' && h.reviewDispositionHandled !== true,
     ).length;
-    const completedCount = entries.filter((h) => h.state === 'completed').length;
-    const cancelledCount = entries.filter((h) => h.state === 'cancelled').length;
+    const completedCount = roundEntries.filter((h) => h.state === 'completed').length;
+    const cancelledCount = roundEntries.filter((h) => h.state === 'cancelled').length;
 
     // 最近活动时间：取所有 handoff updatedAt 与最近事件 timestamp 的最大值。
     const handoffLatest = entries.reduce(

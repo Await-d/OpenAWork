@@ -30,6 +30,13 @@ afterEach(() => {
   cleanup();
 });
 
+describe('TeamConversationViewTopBar · topBar 覆盖语义', () => {
+  it('topBar=null 时显式隐藏默认顶栏（只读嵌入场景）', () => {
+    const { container } = renderTopBar({ topBar: null });
+    expect(container.firstChild).toBeNull();
+  });
+});
+
 describe('TeamConversationViewTopBar · compact 嵌入模式', () => {
   it('compact 时隐藏单栏 / 分层并排切换，只保留主对话', () => {
     renderTopBar({ compact: true });
@@ -47,5 +54,52 @@ describe('TeamConversationViewTopBar · compact 嵌入模式', () => {
     renderTopBar();
     expect(screen.getByRole('button', { name: '单栏视图' })).toBeTruthy();
     expect(screen.getByRole('button', { name: '分层并排视图' })).toBeTruthy();
+  });
+
+  it('showViewModeToggle=false 时隐藏视图切换（外层顶栏已接管），待处理 chip 仍保留', () => {
+    renderTopBar({ showViewModeToggle: false, activePendingPermissionCount: 2 });
+    expect(screen.queryByRole('button', { name: '单栏视图' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '分层并排视图' })).toBeNull();
+    expect(screen.getByRole('button', { name: '查看待处理交互' })).toBeTruthy();
+  });
+
+  it('showCurrentStateCard=false 时顶栏不再渲染当前步骤与卡点卡（已移到 composer footer）', () => {
+    renderTopBar({
+      showCurrentStateCard: false,
+      currentState: {
+        tone: 'failed',
+        headline: '规划层任务执行失败',
+        note: null,
+        reason: '生成超时',
+        nextStep: null,
+        stageIndex: 1,
+        stageCount: 6,
+        stages: [],
+        pendingClarificationCount: 0,
+      },
+    });
+    expect(screen.queryByTestId('team-current-state-card')).toBeNull();
+  });
+
+  it('showCurrentStateCard=false 且等待交互时仍保留顶栏操作区（chip / 视图切换）', () => {
+    renderTopBar({
+      roleLayer: 'reception',
+      showCurrentStateCard: false,
+      activePendingPermissionCount: 1,
+      currentState: {
+        tone: 'waiting',
+        headline: '等待你回答澄清问题',
+        note: null,
+        reason: null,
+        nextStep: null,
+        stageIndex: 1,
+        stageCount: 6,
+        stages: [],
+        pendingClarificationCount: 1,
+      },
+    });
+    expect(screen.queryByTestId('team-current-state-card')).toBeNull();
+    expect(screen.getByTestId('team-top-bar-actions-only')).toBeTruthy();
+    expect(screen.getByRole('button', { name: '查看待处理交互' })).toBeTruthy();
   });
 });

@@ -34,7 +34,7 @@ export function useTeamConversationViewInteractions(input: {
   isNarrowLayout: boolean;
   multiSelect: UseMessageMultiSelectReturn;
   setShowTemplatePanel: Dispatch<SetStateAction<boolean>>;
-  setViewMode: Dispatch<SetStateAction<ViewMode>>;
+  setViewMode: (mode: ViewMode) => void;
   state: TeamConversationState;
 }) {
   const {

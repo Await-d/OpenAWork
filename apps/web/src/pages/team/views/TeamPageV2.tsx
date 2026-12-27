@@ -82,6 +82,9 @@ import {
 } from '../runtime/tabs/team-page-v2-tabs.js';
 import { TeamTabBar } from '../runtime/shell/header/TeamTabBar.js';
 import { useBreakpoint, useTeamPageMode } from '../runtime/hooks/use-team-page-state.js';
+import { useNarrowConversationLayout } from '../runtime/tabs/conversation/use-narrow-conversation-layout.js';
+import { TeamViewModeToggle } from '../conversation/extras/TeamViewModeToggle.js';
+import type { MultiLayerViewMode, ViewMode } from '../conversation/extras/TeamViewModeToggle.js';
 import { useAuthStore } from '../../../stores/auth/auth.js';
 import { useSessionTerminals } from '../../../components/conversation-runtime/terminals/use-session-terminals.js';
 import { QuickTerminalPanel } from '../../../components/chat/terminal/QuickTerminalPanel.js';
@@ -285,6 +288,26 @@ export default function TeamPageV2() {
   const autoSelectedAgentScopeRef = useRef<string | null>(null);
   const [showNewWorkspaceModal, setShowNewWorkspaceModal] = useState(false);
   const [terminalPanelOpen, setTerminalPanelOpen] = useState(false);
+  // 主对话 / 分层并排切换：状态提升到页面级，按钮放在顶部 TeamTabBar 的终端入口旁。
+  const [conversationViewMode, setConversationViewMode] = useState<ViewMode>('single');
+  const [conversationMultiLayerMode, setConversationMultiLayerMode] =
+    useState<MultiLayerViewMode>('cards');
+  const isNarrowConversationLayout = useNarrowConversationLayout(undefined, 900);
+  useEffect(() => {
+    setConversationViewMode('single');
+    setConversationMultiLayerMode('cards');
+  }, [selectedTeamId]);
+  useEffect(() => {
+    if (isNarrowConversationLayout && conversationViewMode === 'dual') {
+      setConversationViewMode('single');
+    }
+  }, [isNarrowConversationLayout, conversationViewMode]);
+  const handleConversationViewModeChange = useCallback(
+    (mode: ViewMode) => {
+      setConversationViewMode(mode === 'dual' && isNarrowConversationLayout ? 'single' : mode);
+    },
+    [isNarrowConversationLayout],
+  );
   const [showNewSessionModal, setShowNewSessionModal] = useState(false);
   const [initialTemplateId, setInitialTemplateId] = useState<string | null>(null);
   const [initialWorkingDirectory, setInitialWorkingDirectory] = useState<string | null>(null);
@@ -1349,6 +1372,10 @@ export default function TeamPageV2() {
               selectedTeam={selectedTeam}
               selectedTeamId={selectedTeamId}
               teamWorkspaceDisplayName={teamWorkspaceDisplayName}
+              conversationViewMode={conversationViewMode}
+              conversationMultiLayerMode={conversationMultiLayerMode}
+              onConversationViewModeChange={handleConversationViewModeChange}
+              onConversationMultiLayerModeChange={setConversationMultiLayerMode}
               terminalPanel={
                 selectedTeamId ? (
                   <QuickTerminalPanel
@@ -1449,11 +1476,24 @@ export default function TeamPageV2() {
                       hideRunStatePill={isClassicWorkbench || isMobile}
                       terminalControlsSlot={
                         selectedTeamId ? (
-                          <QuickTerminalToggle
-                            open={terminalPanelOpen}
-                            onToggle={handleToggleTerminalPanel}
-                            label="终端"
-                          />
+                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                            {middleTab === 'conversation' &&
+                            !isClassicWorkbench &&
+                            !middleArea.isSelectedSharedSession ? (
+                              <TeamViewModeToggle
+                                viewMode={conversationViewMode}
+                                multiLayerMode={conversationMultiLayerMode}
+                                dualDisabled={isNarrowConversationLayout}
+                                onViewModeChange={handleConversationViewModeChange}
+                                onMultiLayerModeChange={setConversationMultiLayerMode}
+                              />
+                            ) : null}
+                            <QuickTerminalToggle
+                              open={terminalPanelOpen}
+                              onToggle={handleToggleTerminalPanel}
+                              label="终端"
+                            />
+                          </span>
                         ) : null
                       }
                       trailingSlot={

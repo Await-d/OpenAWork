@@ -259,6 +259,102 @@ describe('useTeamRunState', () => {
     expect(result.current.phase).toBe('completed');
   });
 
+  it('只统计最新 clientRequestId 回合，历史 cancelled/failed 不混入本轮统计', () => {
+    setConnection('connected');
+    const now = Date.now();
+    setHandoffs([
+      entry({
+        id: 'old-cancelled',
+        state: 'cancelled',
+        clientRequestId: 'round-old',
+        createdAt: now - 60_000,
+        // 旧记录在新一轮清理时被回写 updated_at，不能凭它判定为最新回合
+        updatedAt: now,
+      }),
+      entry({
+        id: 'new-1',
+        state: 'completed',
+        clientRequestId: 'round-new',
+        createdAt: now - 2_000,
+        updatedAt: now - 1_000,
+      }),
+      entry({
+        id: 'new-2',
+        state: 'completed',
+        clientRequestId: 'round-new',
+        createdAt: now - 1_000,
+        updatedAt: now,
+      }),
+    ]);
+
+    const { result } = renderHook(() => useTeamRunState());
+    expect(result.current.phase).toBe('completed');
+    expect(result.current.totalCount).toBe(2);
+    expect(result.current.completedCount).toBe(2);
+    expect(result.current.cancelledCount).toBe(0);
+    expect(result.current.failedCount).toBe(0);
+  });
+
+  it('最新回合只有失败时进入 failed，不被历史回合的 completed 掩盖', () => {
+    setConnection('connected');
+    const now = Date.now();
+    setHandoffs([
+      entry({
+        id: 'old-completed',
+        state: 'completed',
+        clientRequestId: 'round-old',
+        createdAt: now - 60_000,
+        updatedAt: now - 60_000,
+      }),
+      entry({
+        id: 'new-failed',
+        state: 'failed',
+        clientRequestId: 'round-new',
+        createdAt: now - 1_000,
+        updatedAt: now,
+      }),
+    ]);
+
+    const { result } = renderHook(() => useTeamRunState());
+    expect(result.current.phase).toBe('failed');
+    expect(result.current.totalCount).toBe(1);
+    expect(result.current.failedCount).toBe(1);
+    expect(result.current.completedCount).toBe(0);
+  });
+
+  it('当前回合内缺少 clientRequestId 的 handoff 不会被静默丢弃', () => {
+    setConnection('connected');
+    const now = Date.now();
+    setHandoffs([
+      entry({
+        id: 'old-no-id',
+        state: 'cancelled',
+        clientRequestId: null,
+        createdAt: now - 60_000,
+        updatedAt: now,
+      }),
+      entry({
+        id: 'current-1',
+        state: 'completed',
+        clientRequestId: 'round-new',
+        createdAt: now - 2_000,
+        updatedAt: now - 1_000,
+      }),
+      entry({
+        id: 'current-no-id',
+        state: 'completed',
+        clientRequestId: null,
+        createdAt: now - 1_000,
+        updatedAt: now - 1_000,
+      }),
+    ]);
+
+    const { result } = renderHook(() => useTeamRunState());
+    expect(result.current.totalCount).toBe(2);
+    expect(result.current.completedCount).toBe(2);
+    expect(result.current.cancelledCount).toBe(0);
+  });
+
   it('WS 断开 → disconnected（优先于其它）', () => {
     setConnection('offline');
     setHandoffs([entry({ id: 'a', state: 'running', updatedAt: Date.now() })]);

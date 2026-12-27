@@ -52,6 +52,14 @@ vi.mock('../../../conversation/TeamConversationView.js', () => ({
   },
 }));
 
+async function flushAnimationFrame(): Promise<void> {
+  await act(async () => {
+    await new Promise<void>((resolve) => {
+      window.requestAnimationFrame(() => resolve());
+    });
+  });
+}
+
 const agents: AgentTeamsOfficeAgent[] = [
   {
     id: 'agent-lead',
@@ -661,7 +669,7 @@ describe('OfficeThreeCanvas · 生产数据接线与回退', () => {
     ).toContain('前端架构师');
   });
 
-  it('成员实时动作与最新对话：substate 显示为动作，对话面板上报的最新消息 / 流式状态显示在名册、3D 标签与选中卡', () => {
+  it('成员实时动作与最新对话：substate 显示为动作，对话面板上报的最新消息 / 流式状态显示在名册、3D 标签与选中卡', async () => {
     vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(() => null);
     const roster = [
       {
@@ -767,6 +775,7 @@ describe('OfficeThreeCanvas · 生产数据接线与回退', () => {
       </TeamRuntimeReferenceDataProvider>,
     );
 
+    await flushAnimationFrame();
     const rosterEl = screen.getByRole('complementary', { name: '团队名册' });
     const plannerRow = within(rosterEl).getByRole('button', { name: /产品规划师/ });
     expect(within(plannerRow).getByText('产品规划 · 草拟计划')).toBeTruthy();
@@ -807,6 +816,7 @@ describe('OfficeThreeCanvas · 生产数据接线与回退', () => {
     act(() => {
       conversationMock.callback?.(conversationMock.layers);
     });
+    await flushAnimationFrame();
     expect(within(card).getByText('已完成标签避让')).toBeTruthy();
     expect(within(card).queryByText('正在输入')).toBeNull();
     expect(card.querySelector('.ts-sel-msg')?.classList.contains('is-streaming')).toBe(false);
@@ -930,6 +940,7 @@ describe('OfficeThreeCanvas · 生产数据接线与回退', () => {
     const rosterEl = screen.getByRole('complementary', { name: '团队名册' });
     fireEvent.click(within(rosterEl).getByRole('button', { name: /前端开发者/ }));
 
+    await flushAnimationFrame();
     const memberPanel = screen.getByRole('complementary', { name: '成员对话详情' });
     expect(within(memberPanel).getAllByText('前端开发者').length).toBeGreaterThan(0);
     expect(within(memberPanel).getByText('实现圆桌视图')).toBeTruthy();
@@ -965,7 +976,21 @@ describe('OfficeThreeCanvas · 生产数据接线与回退', () => {
     act(() => {
       conversationMock.callback?.(conversationMock.layers);
     });
+    await flushAnimationFrame();
+    expect(within(memberPanel).queryByText('正在实时输出')).toBeNull();
     expect(conversationMock.renderCounts['s-exec']).toBe(memberRendersBefore);
+
+    // 支持拖动调宽（分隔条）与折叠（保留选中并卸载会话视图）。
+    expect(
+      within(memberPanel).getByRole('separator', { name: '调整成员对话面板宽度' }),
+    ).toBeTruthy();
+    fireEvent.click(within(memberPanel).getByRole('button', { name: '收起成员对话详情' }));
+    expect(screen.getByRole('complementary', { name: '成员对话详情（已收起）' })).toBeTruthy();
+    expect(screen.getAllByTestId('conversation-mock')).toHaveLength(1);
+    fireEvent.click(screen.getByRole('button', { name: '展开成员对话详情' }));
+    await waitFor(() => {
+      expect(screen.getAllByTestId('conversation-mock')).toHaveLength(2);
+    });
 
     // 切换成员：旧成员会话视图卸载，新成员按自身 sessionId 挂载。
     fireEvent.click(within(rosterEl).getByRole('button', { name: /产品规划师/ }));
@@ -1153,7 +1178,7 @@ describe('OfficeThreeCanvas · 生产数据接线与回退', () => {
     window.history.replaceState({}, '', '/');
   });
 
-  it('团队名称可筛选活跃会话，点击后右侧独立展示会话实时渲染信息', () => {
+  it('团队名称可筛选活跃会话，点击后右侧独立展示会话实时渲染信息', async () => {
     vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(() => null);
     useLayerStore.setState({
       nodes: new Map([
@@ -1247,6 +1272,7 @@ describe('OfficeThreeCanvas · 生产数据接线与回退', () => {
       </TeamRuntimeReferenceDataProvider>,
     );
 
+    await flushAnimationFrame();
     // 主对话面板（右侧）保持独立存在。
     expect(screen.getByRole('complementary', { name: '3D 视图对话' })).toBeTruthy();
 
@@ -1295,6 +1321,7 @@ describe('OfficeThreeCanvas · 生产数据接线与回退', () => {
     act(() => {
       conversationMock.callback?.(conversationMock.layers);
     });
+    await flushAnimationFrame();
     expect(within(livePanel).getByText('实时渲染已接通')).toBeTruthy();
     expect(within(livePanel).queryByText('正在实时输出')).toBeNull();
 

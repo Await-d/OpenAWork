@@ -53,6 +53,10 @@ export interface HandoffEntry {
   toRoleLayer: TeamRoleLayer;
   fromSessionId?: string;
   toSessionId?: string | null;
+  /** 发起本 handoff 的聊天回合键，用于按「本轮」聚合统计、排除历史记录污染。 */
+  clientRequestId?: string | null;
+  /** 服务端 created_at 解析出的毫秒时间戳（缺失时用 updatedAt 兜底）。 */
+  createdAt?: number;
   paused?: boolean;
   sessionId?: string;
   /** 第一次进入 running/claimed 的时间戳（毫秒）。 */
@@ -96,7 +100,9 @@ export type TeamEventsConnectionState =
 
 interface TeamRuntimeSnapshotHandoffRecord {
   claimedAt?: string | null;
+  clientRequestId?: string | null;
   completedAt?: string | null;
+  createdAt?: string | null;
   dismissableFailure?: boolean;
   failureReason?: string | null;
   fromRoleLayer: string;
@@ -263,6 +269,17 @@ export const useHandoffStore = create<HandoffStoreState>((set) => ({
         typeof event.payload['retryCount'] === 'number'
           ? event.payload['retryCount']
           : existing.retryCount;
+      const nextClientRequestId =
+        typeof event.payload['clientRequestId'] === 'string'
+          ? event.payload['clientRequestId']
+          : event.payload['clientRequestId'] === null
+            ? null
+            : existing.clientRequestId;
+      const payloadCreatedAt =
+        typeof event.payload['createdAt'] === 'string'
+          ? parseTimestampMs(event.payload['createdAt'])
+          : undefined;
+      const nextCreatedAt = existing.createdAt ?? payloadCreatedAt ?? event.timestamp;
       const nextRecoverableFailure =
         typeof event.payload['recoverableFailure'] === 'boolean'
           ? event.payload['recoverableFailure']
@@ -302,6 +319,8 @@ export const useHandoffStore = create<HandoffStoreState>((set) => ({
         state: newState,
         sessionId: nextToSessionId ?? event.sessionId ?? existing.sessionId,
         updatedAt: event.timestamp,
+        createdAt: nextCreatedAt,
+        ...(nextClientRequestId !== undefined ? { clientRequestId: nextClientRequestId } : {}),
         ...(isStartingNow ? { startedAt: event.timestamp } : {}),
         ...(isEndingNow ? { endedAt: event.timestamp } : {}),
         ...(nextFailureReason !== undefined ? { failureReason: nextFailureReason } : {}),
@@ -1023,6 +1042,7 @@ export function hydrateTeamRuntimeStores(input: {
   useHandoffStore.getState().replaceAll(
     input.handoffs.map((record) => {
       const updatedAt = parseTimestampMs(record.updatedAt) ?? Date.now();
+      const createdAt = parseTimestampMs(record.createdAt);
       // 从快照 payload 提取 summary，使刷新后任务清单仍能显示有意义的标题
       const snapshotPayload = normalizeSnapshotPayload(record.payload);
       const summaryFromSnapshot = extractHandoffSummary(snapshotPayload ?? record.payload, {
@@ -1030,6 +1050,10 @@ export function hydrateTeamRuntimeStores(input: {
         toRoleLayer: record.toRoleLayer,
       });
       return {
+        ...(createdAt !== undefined ? { createdAt } : {}),
+        ...(record.clientRequestId !== undefined
+          ? { clientRequestId: record.clientRequestId }
+          : {}),
         ...(parseTimestampMs(record.completedAt)
           ? { endedAt: parseTimestampMs(record.completedAt) }
           : normalizeLayerNodeState(record.state) !== 'running' &&

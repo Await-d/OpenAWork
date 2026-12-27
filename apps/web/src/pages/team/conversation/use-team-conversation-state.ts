@@ -95,6 +95,7 @@ export function useTeamConversationState(
     defaults,
     enableWriters = false,
     effectiveAgentId,
+    snapshotPolling = true,
   } = options;
   const prefersReducedMotion = usePrefersReducedMotion();
 
@@ -224,6 +225,7 @@ export function useTeamConversationState(
     gatewayUrl,
     token,
     enabled,
+    snapshotPolling,
     streaming,
     multiAttachActive,
     streamingRef,

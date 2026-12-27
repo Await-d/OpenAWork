@@ -1172,6 +1172,112 @@ export function buildStudioAgents(input: StudioAgentAdapterInput): StudioAgent[]
   return agents;
 }
 
+/**
+ * 只应用「最新对话 / 流式状态」到已有成员列表：
+ * 成员结构、座位、状态、动作等由 buildStudioAgents 在不含 layerMessages 时生成并稳定缓存，
+ * 流式 token 更新时只需重新映射最新消息字段；未变化的成员对象保持原引用，
+ * 避免名册 / 选中卡 / 控制器等下游在逐 token 更新时整表重建。
+ */
+export function applyStudioAgentLatestMessages(
+  agents: StudioAgent[],
+  layerNodes: readonly StudioLayerNodeLike[] | undefined,
+  layerMessages: readonly StudioLayerMessageLike[] | undefined,
+): StudioAgent[] {
+  if (!layerMessages || layerMessages.length === 0) return agents;
+  if (agents.length === 0) return agents;
+
+  const agentById = new Map<string, StudioAgent>();
+  for (const agent of agents) agentById.set(agent.id, agent);
+  const agentIdBySessionId = new Map<string, string>();
+  for (const node of layerNodes ?? []) {
+    if (!node || !node.sessionId) continue;
+    const persona = node.personaKey?.trim();
+    let target = persona ? agentById.get(persona) : undefined;
+    if (!target) target = agentById.get(node.sessionId);
+    if (!target) {
+      const department = resolveLayerDepartment(node.roleLayer);
+      const displayName = node.displayName?.trim();
+      if (department && displayName) {
+        target = agents.find(
+          (agent) => agent.department === department && agent.name === displayName,
+        );
+      }
+    }
+    if (target) agentIdBySessionId.set(node.sessionId, target.id);
+  }
+
+  const latestById = new Map<
+    string,
+    { latestMessage?: string; latestMessageId?: string; latestMessageStreaming?: boolean }
+  >();
+  for (const entry of layerMessages) {
+    if (!entry || !Array.isArray(entry.sessionIds)) continue;
+    let targetId: string | undefined;
+    for (const sessionId of entry.sessionIds) {
+      targetId = agentIdBySessionId.get(sessionId);
+      if (targetId) break;
+    }
+    if (!targetId) {
+      const department = resolveLayerDepartment(entry.layer);
+      const name = entry.displayName?.trim();
+      if (department && name) {
+        targetId = agents.find(
+          (agent) => agent.department === department && agent.name === name,
+        )?.id;
+      }
+    }
+    if (!targetId) continue;
+
+    const streaming = entry.streamingMessage;
+    const streamingText =
+      streaming && typeof streaming.content === 'string' ? streaming.content.trim() : '';
+    const current = latestById.get(targetId) ?? {};
+    if (streamingText) {
+      latestById.set(targetId, {
+        latestMessage: summarizeStudioMessage(streamingText),
+        latestMessageStreaming: true,
+        latestMessageId: streaming?.id?.trim() || `streaming:${targetId}`,
+      });
+      continue;
+    }
+    if (current.latestMessageStreaming) continue;
+    const last = entry.messages[entry.messages.length - 1];
+    const lastText = last && typeof last.content === 'string' ? last.content.trim() : '';
+    if (lastText) {
+      latestById.set(targetId, {
+        latestMessage: summarizeStudioMessage(lastText),
+        latestMessageStreaming: false,
+        latestMessageId: last?.id?.trim() || undefined,
+      });
+    }
+  }
+
+  let changed = false;
+  const next = agents.map((agent) => {
+    const latest = latestById.get(agent.id);
+    const nextMessage = latest?.latestMessage;
+    const nextId = latest?.latestMessageId;
+    const nextStreaming = latest?.latestMessageStreaming;
+    if (
+      agent.latestMessage === nextMessage &&
+      agent.latestMessageId === nextId &&
+      Boolean(agent.latestMessageStreaming) === Boolean(nextStreaming)
+    ) {
+      return agent;
+    }
+    changed = true;
+    const updated: StudioAgent = { ...agent };
+    if (nextMessage) updated.latestMessage = nextMessage;
+    else delete updated.latestMessage;
+    if (nextId) updated.latestMessageId = nextId;
+    else delete updated.latestMessageId;
+    if (nextStreaming) updated.latestMessageStreaming = true;
+    else delete updated.latestMessageStreaming;
+    return updated;
+  });
+  return changed ? next : agents;
+}
+
 export interface StudioRosterGroup {
   department: StudioDepartmentDef;
   agents: StudioAgent[];

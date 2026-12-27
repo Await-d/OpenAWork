@@ -32,6 +32,11 @@ export interface TeamCurrentStateCardProps {
    * 避免顶部卡与底部画布重复讲同一件事、挤压对话区。
    */
   compact?: boolean;
+  /**
+   * 展示位置：`page` 为顶部状态位（默认，按消息正文列对齐）；
+   * `composerFooter` 为输入框 footer slot 右侧（去掉外层居中/头像列内边距，按内容收窄）。
+   */
+  placement?: 'page' | 'composerFooter';
 }
 
 interface ToneMeta {
@@ -64,13 +69,27 @@ const STAGE_STATUS_LABEL: Record<TeamStateStageStatus, string> = {
   pending: '未开始',
 };
 
+const CHAT_MESSAGE_AVATAR_GUTTER = 40;
+
+const CARD_OUTER_FOOTER_STYLE: CSSProperties = {
+  display: 'flex',
+  justifyContent: 'flex-end',
+  flexShrink: 0,
+  minWidth: 0,
+  maxWidth: '100%',
+  padding: 0,
+};
+
 const CARD_OUTER_STYLE: CSSProperties = {
   display: 'flex',
   justifyContent: 'center',
   flexShrink: 0,
-  // 与滚动区同一条水平内边距：卡片与消息列 / composer 共用 860px 居中轴，
-  // 不再出现「顶部卡横跨整屏、对话列窄窄居中」的错位。
-  padding: '8px clamp(8px, 3vw, 32px) 0',
+  // 与滚动区同一条水平内边距，并在左侧额外让出头像列宽（28px 头像 + 12px gap）：
+  // 顶部卡左边缘与下方消息正文列 / 交接卡对齐，不再比消息多探出一截。
+  paddingTop: 8,
+  paddingRight: 'clamp(10px, 3vw, 32px)',
+  paddingBottom: 0,
+  paddingLeft: `calc(clamp(10px, 3vw, 32px) + ${CHAT_MESSAGE_AVATAR_GUTTER}px)`,
 };
 
 /**
@@ -84,12 +103,19 @@ const CARD_STYLE: CSSProperties = {
   display: 'grid',
   gap: 4,
   width: '100%',
-  maxWidth: TEAM_CONVERSATION_COLUMN_MAX_WIDTH,
+  // 860 内容列扣除消息头像列后的正文宽度：左右边缘与下方消息正文列对齐。
+  maxWidth: TEAM_CONVERSATION_COLUMN_MAX_WIDTH - CHAT_MESSAGE_AVATAR_GUTTER,
   boxSizing: 'border-box',
   padding: '8px 12px',
   border: '1px solid',
   borderRadius: 12,
   fontSize: 12,
+};
+
+const CARD_FOOTER_STYLE: CSSProperties = {
+  width: 'auto',
+  maxWidth: 'min(560px, 100%)',
+  borderRadius: 10,
 };
 
 const STATUS_ROW_STYLE: CSSProperties = {
@@ -232,6 +258,7 @@ export function TeamCurrentStateCard({
   rightSlot,
   onFocusPendingInteraction,
   compact = false,
+  placement = 'page',
 }: TeamCurrentStateCardProps): React.ReactElement {
   const [reasonExpanded, setReasonExpanded] = useState(false);
   const tone = TONE_META[state.tone];
@@ -245,12 +272,18 @@ export function TeamCurrentStateCard({
   const cardStyle: CSSProperties = {
     ...CARD_STYLE,
     ...(compact ? { padding: '6px 12px' } : null),
+    ...(placement === 'composerFooter'
+      ? {
+          ...CARD_FOOTER_STYLE,
+          padding: compact ? '4px 10px' : '6px 10px',
+        }
+      : null),
     background: `color-mix(in srgb, ${color} 8%, var(--bg-overlay))`,
     borderColor: `color-mix(in srgb, ${color} 30%, transparent)`,
   };
 
   return (
-    <div style={CARD_OUTER_STYLE}>
+    <div style={placement === 'composerFooter' ? CARD_OUTER_FOOTER_STYLE : CARD_OUTER_STYLE}>
       <section
         role="status"
         aria-live="polite"

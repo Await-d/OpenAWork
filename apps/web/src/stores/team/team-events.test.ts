@@ -125,7 +125,9 @@ describe('hydrateTeamRuntimeStores', () => {
       handoffs: [
         {
           claimedAt: '2026-05-25T10:00:00.000Z',
+          clientRequestId: 'round-1',
           completedAt: null,
+          createdAt: '2026-05-25T10:00:00.000Z',
           failureReason: null,
           fromRoleLayer: 'pm2',
           fromSessionId: 'session-pm2',
@@ -165,6 +167,8 @@ describe('hydrateTeamRuntimeStores', () => {
 
     const handoff = useHandoffStore.getState().handoffs.get('handoff-1');
     expect(handoff).toMatchObject({
+      clientRequestId: 'round-1',
+      createdAt: Date.parse('2026-05-25T10:00:00.000Z'),
       failureReason: null,
       fromSessionId: 'session-pm2',
       id: 'handoff-1',
@@ -664,6 +668,27 @@ describe('useTeamNotificationStore read lifecycle', () => {
 });
 
 describe('useHandoffStore · 请求载荷摘要', () => {
+  it('事件携带的 clientRequestId 与 createdAt 会写入 handoff entry，供本轮统计识别', () => {
+    const store = useHandoffStore.getState();
+    store.applyEvent({
+      type: 'handoff.created',
+      taskId: 'h-round-meta',
+      sessionId: 'sess-round',
+      timestamp: 1_800_000_000_000,
+      payload: {
+        fromRoleLayer: 'pm2',
+        toRoleLayer: 'executor',
+        state: 'pending',
+        clientRequestId: 'team-inbound:user_input:round-a',
+        createdAt: '2026-12-27 06:00:00',
+      },
+    });
+    expect(useHandoffStore.getState().handoffs.get('h-round-meta')).toMatchObject({
+      clientRequestId: 'team-inbound:user_input:round-a',
+      createdAt: Date.UTC(2026, 11, 27, 6, 0, 0),
+    });
+  });
+
   it('接待→规划 handoff 使用可读阶段摘要并固定', () => {
     const store = useHandoffStore.getState();
     store.applyEvent({

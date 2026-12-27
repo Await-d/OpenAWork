@@ -23,6 +23,7 @@ import {
 } from './use-team-conversation-state.js';
 import { useLayerStore } from '../../../stores/team/team-events.js';
 import * as sessionListEvents from '../../../utils/session/session-list-events.js';
+import { notifySessionExternalActivity } from './session-external-activity.js';
 
 const SESSION_ID = 'session-test-001';
 const TOKEN = 'tok-fake';
@@ -1826,5 +1827,77 @@ describe('useTeamConversationState — startStream 并发保护 (🔴#2)', () =>
 
     // 第二次发送：必须抛错（旧实现是静默 return，会让上层丢消息）。
     await expect(result.current.startStream('second message')).rejects.toThrow(/正在生成回复/);
+  });
+});
+
+describe('useTeamConversationState — snapshotPolling 外部刷新信号', () => {
+  it('snapshotPolling=false 时不做定时轮询，外部活动信号按轮询间隔节流触发 reload', async () => {
+    vi.useFakeTimers();
+    let requestCount = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        requestCount += 1;
+        const messageId = requestCount >= 2 ? 'm-external' : 'm-initial';
+        return new Response(
+          JSON.stringify({
+            recovery: {
+              pendingPermissions: [],
+              pendingQuestions: [],
+              session: {
+                id: SESSION_ID,
+                state_status: 'running',
+                messages: [
+                  {
+                    id: messageId,
+                    role: 'assistant',
+                    content: messageId,
+                    createdAtMs: 1700000000000,
+                  },
+                ],
+              },
+              todoLanes: { lanes: [] },
+              tasks: [],
+              children: [],
+              ratings: [],
+              activeStream: null,
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }),
+    );
+
+    const { result } = renderHook(() =>
+      useTeamConversationState({
+        sessionId: SESSION_ID,
+        currentUserEmail: EMAIL,
+        gatewayUrl: GATEWAY,
+        token: TOKEN,
+        snapshotPolling: false,
+      }),
+    );
+
+    await flushAsyncWork();
+    expect(result.current.messages[0]?.id).toBe('m-initial');
+    const callsAfterMount = requestCount;
+
+    // 无外部活动时，即使会话 running 也不会自己定时轮询。
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(6000);
+    });
+    await flushAsyncWork();
+    expect(requestCount).toBe(callsAfterMount);
+
+    // 外部活动信号触发一次节流刷新，并拿到最新消息。
+    act(() => {
+      notifySessionExternalActivity(SESSION_ID);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2600);
+    });
+    await flushAsyncWork();
+    expect(requestCount).toBeGreaterThan(callsAfterMount);
+    expect(result.current.messages[0]?.id).toBe('m-external');
   });
 });

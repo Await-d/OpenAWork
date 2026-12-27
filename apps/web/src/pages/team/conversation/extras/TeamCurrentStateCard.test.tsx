@@ -108,13 +108,14 @@ describe('TeamCurrentStateCard', () => {
     expect(screen.getByText(longReason).style.webkitLineClamp).toBe('2');
   });
 
-  it('卡片刻度与对话内容列同轴：限制在 860px 并由外层居中', () => {
+  it('卡片刻度与对话内容列同轴：扣除消息头像列宽后与正文列对齐', () => {
     render(<TeamCurrentStateCard state={makeState()} />);
 
     const card = screen.getByTestId('team-current-state-card');
-    expect(card.style.maxWidth).toBe(`${TEAM_CONVERSATION_COLUMN_MAX_WIDTH}px`);
+    expect(card.style.maxWidth).toBe(`${TEAM_CONVERSATION_COLUMN_MAX_WIDTH - 40}px`);
     expect(card.style.borderRadius).toBe('12px');
     expect(card.parentElement?.style.justifyContent).toBe('center');
+    expect(card.parentElement?.style.paddingLeft).toContain('40px');
   });
 
   it('compact 模式只保留单行状态，隐藏原因 / 下一步 / 阶段进度', () => {
@@ -136,6 +137,15 @@ describe('TeamCurrentStateCard', () => {
     expect(screen.queryByText(/下一步：/)).toBeNull();
     expect(screen.queryByText('2 / 5')).toBeNull();
     expect(card.querySelectorAll('[data-stage-status]')).toHaveLength(0);
+  });
+
+  it('composerFooter 位置去掉顶部卡的外层居中内边距并靠右', () => {
+    render(<TeamCurrentStateCard state={makeState()} compact placement="composerFooter" />);
+
+    const card = screen.getByTestId('team-current-state-card');
+    expect(card.parentElement?.style.justifyContent).toBe('flex-end');
+    expect(card.parentElement?.style.padding).toBe('0px');
+    expect(card.style.borderRadius).toBe('10px');
   });
 
   it('rightSlot 在窄屏下允许内部折行（避免与 chip / 视图切换组成 375px 溢出）', () => {

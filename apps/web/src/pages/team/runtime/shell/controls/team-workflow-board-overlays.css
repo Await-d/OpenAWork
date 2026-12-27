@@ -1,15 +1,26 @@
 /* 画布浮层 / 对话面板 / 响应式（team-workflow-board.css 续） */
 
-/* 节点详情浮层：顶部避开小地图，底部与缩放条留 64px，尽可能撑满画布高度 */
-.team-wfb-inspector {
+/* 节点详情浮层：外层 frame 负责定位 / 尺寸（可拖动、四边与四角可调整大小），内层 aside 负责内容 */
+.team-wfb-inspector-frame {
   position: absolute;
+  z-index: 20;
+  min-width: 280px;
+  min-height: 240px;
+}
+
+.team-wfb-inspector-frame.is-auto {
   top: var(--wfb-inspector-top, 52px);
   right: 12px;
   bottom: 64px;
-  z-index: 20;
   width: 320px;
+}
+
+.team-wfb-inspector {
+  position: relative;
   display: flex;
   flex-direction: column;
+  width: 100%;
+  height: 100%;
   overflow-y: auto;
   overscroll-behavior: contain;
   padding: 14px;
@@ -21,6 +32,95 @@
   backdrop-filter: blur(12px);
   scrollbar-width: thin;
   scrollbar-color: var(--border-strong) transparent;
+}
+
+/* 四边 / 四角调整大小的拖拽热区 */
+.team-wfb-resize {
+  position: absolute;
+  z-index: 6;
+  touch-action: none;
+}
+
+.team-wfb-resize:hover {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+}
+
+.team-wfb-resize--n {
+  top: -3px;
+  left: 10px;
+  right: 10px;
+  height: 8px;
+  cursor: ns-resize;
+}
+
+.team-wfb-resize--s {
+  bottom: -3px;
+  left: 10px;
+  right: 10px;
+  height: 8px;
+  cursor: ns-resize;
+}
+
+.team-wfb-resize--w {
+  left: -3px;
+  top: 10px;
+  bottom: 10px;
+  width: 8px;
+  cursor: ew-resize;
+}
+
+.team-wfb-resize--e {
+  right: -3px;
+  top: 10px;
+  bottom: 10px;
+  width: 8px;
+  cursor: ew-resize;
+}
+
+.team-wfb-resize--nw,
+.team-wfb-resize--ne,
+.team-wfb-resize--sw,
+.team-wfb-resize--se {
+  width: 14px;
+  height: 14px;
+  border-radius: 4px;
+}
+
+.team-wfb-resize--nw {
+  left: -4px;
+  top: -4px;
+  cursor: nwse-resize;
+}
+
+.team-wfb-resize--ne {
+  right: -4px;
+  top: -4px;
+  cursor: nesw-resize;
+}
+
+.team-wfb-resize--sw {
+  left: -4px;
+  bottom: -4px;
+  cursor: nesw-resize;
+}
+
+.team-wfb-resize--se {
+  right: -4px;
+  bottom: -4px;
+  cursor: nwse-resize;
+}
+
+.team-wfb-resize--se::after {
+  content: '';
+  position: absolute;
+  right: 4px;
+  bottom: 4px;
+  width: 10px;
+  height: 10px;
+  border-right: 2px solid color-mix(in srgb, var(--fg-muted) 55%, transparent);
+  border-bottom: 2px solid color-mix(in srgb, var(--fg-muted) 55%, transparent);
+  border-radius: 0 0 3px 0;
+  pointer-events: none;
 }
 
 .team-wfb-icon-btn {
@@ -49,6 +149,13 @@
   align-items: center;
   gap: 8px;
   margin-bottom: 6px;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+
+.team-wfb-insp__head:active {
+  cursor: grabbing;
 }
 
 .team-wfb-insp__icon {
@@ -904,14 +1011,13 @@
     display: none;
   }
 
-  .team-wfb-inspector {
+  .team-wfb-inspector-frame.is-auto {
     top: auto;
     right: 10px;
     bottom: 64px;
     left: 10px;
     width: auto;
     height: 46%;
-    max-height: 46%;
   }
 
   .team-wfb-minimap {

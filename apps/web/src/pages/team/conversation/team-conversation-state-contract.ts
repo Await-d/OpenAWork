@@ -46,6 +46,12 @@ export interface UseTeamConversationStateOptions {
    */
   effectiveAgentId?: string;
   /**
+   * 是否启用内部定时轮询（默认 true）。
+   * 只读嵌入视图（如 3D 视图成员对话面板）可设为 false，改由外部会话更新信号触发
+   * 节流刷新，避免与主对话同时轮询同一会话树造成重复请求。
+   */
+  snapshotPolling?: boolean;
+  /**
    * session 默认 provider/model 配置。team 端通常从 session metadata
    * 注入；不复用 chat 端的 dialogueMode / yoloMode / webSearchEnabled 等偏好。
    */

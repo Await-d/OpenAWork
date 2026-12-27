@@ -344,6 +344,8 @@ export interface TeamConversationLayoutProps {
    * UnifiedComposer.composerRightSlot.
    */
   composerRightSlot?: ReactNode;
+  /** composer footer slot 右侧附加内容（如团队当前步骤与卡点卡）。 */
+  composerFooterRightSlot?: ReactNode;
   /** 当前 session 的接收身份；与多层历史面板的选中层无关。 */
   composerRecipient?: TeamComposerRecipient;
   /** 输入框下方统计栏数据；不传时按 contextUsedTokens 三件套回退（与 chat 同契约）。 */
@@ -365,6 +367,20 @@ const SPLIT_INNER_STYLE: CSSProperties = {
   minHeight: 0,
   overflow: 'hidden',
   position: 'relative',
+};
+
+const COMPOSER_FOOTER_LEFT_STYLE: CSSProperties = {
+  flex: '1 1 auto',
+  minWidth: 0,
+};
+
+const COMPOSER_FOOTER_RIGHT_STYLE: CSSProperties = {
+  display: 'flex',
+  justifyContent: 'flex-end',
+  flex: '0 1 auto',
+  minWidth: 0,
+  maxWidth: '100%',
+  marginLeft: 'auto',
 };
 
 const CONVERSATION_STREAM_STYLE: CSSProperties = {
@@ -542,6 +558,7 @@ export function TeamConversationLayout(props: TeamConversationLayoutProps): Reac
     contextIsEstimated,
     composerPlaceholder,
     composerRightSlot,
+    composerFooterRightSlot,
     composerRecipient,
     statsData,
     fastEnabled,
@@ -910,13 +927,22 @@ export function TeamConversationLayout(props: TeamConversationLayoutProps): Reac
           placeholder={composerPlaceholder}
           composerRightSlot={composerRightSlot}
           composerFooterSlot={
-            // 必须保留「无接收身份 → undefined」这一分支：ChatComposer 用
+            // 必须保留「无接收身份且无右侧附加内容 → undefined」这一分支：ChatComposer 用
             // `{composerFooterSlot && <div className="chat-composer__footer-slot">}` 判断，
             // 而 JSX 元素恒为真值。直接无条件传 <TeamComposerRecipientBar /> 会让
             // 组件内部返回 null 时外层 wrapper 仍被渲染，凭空多出
             // `padding-bottom: var(--spacing-2)` 的死空白。
-            composerRecipient ? (
-              <TeamComposerRecipientBar recipient={composerRecipient} sessionId={sessionId} />
+            composerRecipient || composerFooterRightSlot ? (
+              <>
+                {composerRecipient ? (
+                  <div style={COMPOSER_FOOTER_LEFT_STYLE}>
+                    <TeamComposerRecipientBar recipient={composerRecipient} sessionId={sessionId} />
+                  </div>
+                ) : null}
+                {composerFooterRightSlot ? (
+                  <div style={COMPOSER_FOOTER_RIGHT_STYLE}>{composerFooterRightSlot}</div>
+                ) : null}
+              </>
             ) : undefined
           }
         />

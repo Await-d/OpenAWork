@@ -35,6 +35,7 @@ import {
   type StudioParamsChangeReason,
 } from './team-studio/studio-controller.js';
 import {
+  applyStudioAgentLatestMessages,
   buildStudioAgents,
   buildStudioSceneTextures,
   parseTeamRosterSlots,
@@ -53,6 +54,7 @@ import { StudioLiveSessionPanel } from './team-studio/StudioLiveSession.js';
 import { StudioMemberConversationPanel } from './team-studio/StudioMemberConversation.js';
 import { TeamChatDock } from '../../shared/TeamChatDock.js';
 import type { LayerMessages } from '../../../conversation/extras/team-layer-messages.js';
+import { notifySessionExternalActivity } from '../../../conversation/session-external-activity.js';
 import { useTeamChatDock, type TeamChatDockOptions } from '../../shared/use-team-chat-dock.js';
 import type {
   StudioCameraPreset,
@@ -139,13 +141,42 @@ export function OfficeThreeCanvas({
   );
   /** 对话面板上报的各角色实例消息（最新对话 / 流式状态）。 */
   const [layerMessages, setLayerMessages] = useState<readonly LayerMessages[]>([]);
+  const pendingLayerMessagesRef = useRef<readonly LayerMessages[] | null>(null);
+  const layerMessagesFrameRef = useRef<number | null>(null);
   const handleLayerMessagesChange = useCallback((layers: LayerMessages[]) => {
-    // 流式输出可能按 token 连续上报：标记为过渡更新，让浏览器在长渲染期间优先处理
-    // 点击 / 输入与 3D 渲染帧，避免对话流式消息阻塞主线程导致 3D 动画卡顿。
-    startTransition(() => {
-      setLayerMessages(layers);
+    // 流式输出可能按 token 连续上报：按帧合并到最新一份快照，再以过渡更新提交，
+    // 避免同一帧内多次重建 3D 成员 / 会话数据，同时保证点击与 3D 渲染帧优先。
+    pendingLayerMessagesRef.current = layers;
+    if (layerMessagesFrameRef.current != null) return;
+    layerMessagesFrameRef.current = window.requestAnimationFrame(() => {
+      layerMessagesFrameRef.current = null;
+      const next = pendingLayerMessagesRef.current;
+      pendingLayerMessagesRef.current = null;
+      if (!next) return;
+      startTransition(() => {
+        setLayerMessages(next);
+      });
     });
   }, []);
+  useEffect(
+    () => () => {
+      if (layerMessagesFrameRef.current != null) {
+        window.cancelAnimationFrame(layerMessagesFrameRef.current);
+        layerMessagesFrameRef.current = null;
+      }
+      pendingLayerMessagesRef.current = null;
+    },
+    [],
+  );
+  // 主对话收到会话树消息 / 流式更新后，通知同 session 的只读嵌入视图（成员对话面板）
+  // 按节流节奏刷新快照，避免成员面板再单独开一份定时轮询。
+  useEffect(() => {
+    for (const entry of layerMessages) {
+      for (const sessionId of entry.sessionIds) {
+        notifySessionExternalActivity(sessionId);
+      }
+    }
+  }, [layerMessages]);
 
   const effectiveRuntimeStatus = resolveOfficeRuntimeStatus({
     runtimeStatus,
@@ -158,27 +189,24 @@ export function OfficeThreeCanvas({
   const [themeRevision, setThemeRevision] = useState(0);
   useEffect(() => subscribeStudioSceneTheme(() => setThemeRevision((v) => v + 1)), []);
 
-  // 成员列表：编制 + 层级节点 + 角色绑定 + 各成员最新对话 / 流式状态（LayerMessages）。
-  // 控制器内部按内容差异处理：数据未变直接跳过，仅动作 / 对话变化时原地更新标签文本。
-  const studioAgents = useMemo(
+  // 成员基础结构（编制 + 层级节点 + 角色绑定）：不依赖流式 layerMessages，
+  // 逐 token 更新期间保持引用稳定，仅状态 / 座位变化时才重建。
+  const baseStudioAgents = useMemo(
     () =>
       buildStudioAgents({
         officeAgents,
         layerNodes: layerNodeList,
         rosterSlots,
-        layerMessages,
         runtimeStatus,
         topSummaryStatus: topSummary.status,
       }),
-    [
-      officeAgents,
-      layerNodeList,
-      rosterSlots,
-      layerMessages,
-      runtimeStatus,
-      topSummary.status,
-      themeRevision,
-    ],
+    [officeAgents, layerNodeList, rosterSlots, runtimeStatus, topSummary.status, themeRevision],
+  );
+  // 成员列表：在基础结构上只应用最新对话 / 流式状态（未变化成员保持原对象引用）。
+  // 控制器内部按内容差异处理：数据未变直接跳过，仅动作 / 对话变化时原地更新标签文本。
+  const studioAgents = useMemo(
+    () => applyStudioAgentLatestMessages(baseStudioAgents, layerNodeList, layerMessages),
+    [baseStudioAgents, layerNodeList, layerMessages],
   );
   // 角色绑定成员（4 个核心角色槽位）→ 所属部门：编制模式下用于把父级角色选中映射到部门成员。
   const externalDepartmentById = useMemo(() => {
@@ -196,7 +224,7 @@ export function OfficeThreeCanvas({
         metricCards,
         footerStats,
         activityStats,
-        agents: studioAgents,
+        agents: baseStudioAgents,
         taskLanes,
         runtimeStatus,
         selectedSessionTitle,
@@ -206,7 +234,7 @@ export function OfficeThreeCanvas({
       metricCards,
       footerStats,
       activityStats,
-      studioAgents,
+      baseStudioAgents,
       taskLanes,
       runtimeStatus,
       selectedSessionTitle,
@@ -216,14 +244,15 @@ export function OfficeThreeCanvas({
   // 活跃会话：团队名称筛选器与右侧「会话实时渲染」面板的数据源。
   const [liveSessionId, setLiveSessionId] = useState<string | null>(null);
   const [livePanelOpen, setLivePanelOpen] = useState(false);
+  const [memberPanelCollapsed, setMemberPanelCollapsed] = useState(false);
   const liveSessions = useMemo(
     () =>
       buildLiveSessions({
         layerNodes: layerNodeList,
         layerMessages,
-        agents: studioAgents,
+        agents: baseStudioAgents,
       }),
-    [layerNodeList, layerMessages, studioAgents],
+    [layerNodeList, layerMessages, baseStudioAgents],
   );
   const liveSession = useMemo(
     () =>
@@ -298,6 +327,17 @@ export function OfficeThreeCanvas({
     selectedMemberDepartment,
     layerMessages,
   ]);
+  // 切换查看成员时恢复展开态，并收起右侧「会话实时渲染」面板，避免两块面板信息重复。
+  useEffect(() => {
+    setMemberPanelCollapsed(false);
+    if (selectedMemberId) setLivePanelOpen(false);
+  }, [selectedMemberId]);
+  const handleToggleMemberPanel = useCallback(() => {
+    setMemberPanelCollapsed((collapsed) => !collapsed);
+  }, []);
+  const handleMemberPanelLayoutChange = useCallback(() => {
+    controllerRef.current?.invalidateLayout();
+  }, []);
 
   const [localStudioState] = useState<StudioSharedState>(createStudioSharedState);
   const sharedState = studioState ?? localStudioState;
@@ -325,6 +365,12 @@ export function OfficeThreeCanvas({
   const [debugMode, setDebugMode] = useState(initialQuery.debug);
   const chatDock = useTeamChatDock<HTMLDivElement>(CHAT_DOCK_OPTIONS);
   const chatAvailable = Boolean(receptionSessionId) && chatEnabled;
+  // 窄屏浮层布局下主对话打开时，成员面板默认收起为窄轨（保留选中，可手动展开），
+  // 避免两块面板并排占满 3D 场景。
+  const overlayChatOpen = !chatDock.docked && chatDock.visible;
+  useEffect(() => {
+    if (overlayChatOpen) setMemberPanelCollapsed(true);
+  }, [overlayChatOpen, selectedMemberId]);
 
   useEffect(() => {
     onSelectAgentRef.current = onSelectAgent;
@@ -404,6 +450,7 @@ export function OfficeThreeCanvas({
       root,
       viewport,
       tagsRoot,
+      layoutRoot: root.parentElement ?? root,
       agents: studioAgents,
       textures: sceneTextures,
       selectedAgentId: selectedAgentId || null,
@@ -570,17 +617,36 @@ export function OfficeThreeCanvas({
     return () => window.clearTimeout(timer);
   }, []);
 
+  const lastTexturesSignatureRef = useRef<string | null>(null);
   useEffect(() => {
+    // 内容签名未变时跳过 controller.setTextures（避免无意义的 React effect / 纹理比对）。
+    const signature = JSON.stringify(sceneTextures);
+    if (lastTexturesSignatureRef.current === null) {
+      lastTexturesSignatureRef.current = signature;
+      return;
+    }
+    if (lastTexturesSignatureRef.current === signature) return;
+    lastTexturesSignatureRef.current = signature;
     controllerRef.current?.setTextures(sceneTextures);
   }, [sceneTextures]);
 
-  // 名册 / 渲染实验室面板开合或内容变化后重新测量标签避让区域：
+  // 名册 / 渲染实验室 / 主对话 / 成员面板 / 实时面板开合或尺寸变化后重新测量标签避让区域：
   // 控制器不再按时间周期轮询 getBoundingClientRect；延迟 360ms 的一次用于覆盖面板过渡动画结束后的最终位置。
   useEffect(() => {
     controllerRef.current?.invalidateLayout();
     const timer = window.setTimeout(() => controllerRef.current?.invalidateLayout(), 360);
     return () => window.clearTimeout(timer);
-  }, [rosterOpen, labOpen, labTab, debugMode]);
+  }, [
+    rosterOpen,
+    labOpen,
+    labTab,
+    debugMode,
+    livePanelOpen,
+    chatDock.visible,
+    chatDock.effectiveWidth,
+    selectedMemberId,
+    memberPanelCollapsed,
+  ]);
 
   // CachedRouteOutlet 不卸载缓存页：页面失活时停掉渲染循环并屏蔽快捷键。
   useEffect(() => {
@@ -840,6 +906,9 @@ export function OfficeThreeCanvas({
           key={selectedAgent.id}
           agent={selectedAgent}
           sessions={memberSessions}
+          collapsed={memberPanelCollapsed}
+          onToggleCollapse={handleToggleMemberPanel}
+          onLayoutChange={handleMemberPanelLayoutChange}
           onClose={handleClearSelection}
         />
       ) : null}

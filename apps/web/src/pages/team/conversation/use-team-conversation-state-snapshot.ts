@@ -58,12 +58,15 @@ import {
 } from './team-conversation-load-policy.js';
 import { useRecoverableRetryController } from '../hooks/use-recoverable-retry.js';
 import { resolveDisplayRoleLayer } from '../../../stores/team/team-layer-display.js';
+import { subscribeSessionExternalActivity } from './session-external-activity.js';
 
 export interface UseTeamConversationSnapshotOptions {
   sessionId: string | null;
   gatewayUrl: string;
   token: string | null;
   enabled: boolean;
+  /** 是否启用内部定时轮询；只读嵌入视图可关闭并由外部活动信号触发节流刷新。 */
+  snapshotPolling?: boolean;
   streaming: boolean;
   multiAttachActive: boolean;
   streamingRef: React.MutableRefObject<boolean>;
@@ -181,6 +184,7 @@ export function useTeamConversationSnapshot(
     gatewayUrl,
     token,
     enabled,
+    snapshotPolling = true,
     streaming,
     multiAttachActive,
     streamingRef,
@@ -235,6 +239,9 @@ export function useTeamConversationSnapshot(
   );
   const latestSessionIdRef = useRef<string | null>(sessionId);
   const previousSessionIdRef = useRef<string | null>(sessionId);
+  /** 只读嵌入模式下由外部会话活动触发的节流刷新计时。 */
+  const externalReloadTimerRef = useRef<number | null>(null);
+  const lastExternalReloadAtRef = useRef(0);
   // 渲染期直接写 ref 会被编译器判为 "Cannot update ref during render" 并放弃优化整个 hook，
   // 故改为 effect 同步；读取点都在事件 / 异步回调里（晚于提交）。
   useEffect(() => {
@@ -746,7 +753,7 @@ export function useTeamConversationSnapshot(
   // 各层级卡片就永远停在上一次快照上 —— 用户只能刷新页面才看得到最新内容。
   // 现在保留轮询、只把间隔放宽到 `TEAM_CONVERSATION_ACTIVE_POLL_INTERVAL_MS`。
   useEffect(() => {
-    if (!sessionId || !enabled) return undefined;
+    if (!sessionId || !enabled || !snapshotPolling) return undefined;
     if (sessionStateStatus !== 'running' && sessionStateStatus !== 'paused') return undefined;
     const intervalMs =
       multiAttachActive && streaming
@@ -763,7 +770,48 @@ export function useTeamConversationSnapshot(
       active = false;
       clearInterval(interval);
     };
-  }, [sessionId, enabled, sessionStateStatus, reload, multiAttachActive, streaming]);
+  }, [
+    sessionId,
+    enabled,
+    sessionStateStatus,
+    reload,
+    multiAttachActive,
+    streaming,
+    snapshotPolling,
+  ]);
+
+  // 只读嵌入模式（snapshotPolling=false）：不再独立开定时轮询，改为监听外部活动信号
+  // （主对话已收到同会话树的消息 / 流式更新），按与轮询相同的间隔节流刷新快照。
+  useEffect(() => {
+    if (!sessionId || !enabled || snapshotPolling || typeof window === 'undefined') {
+      return undefined;
+    }
+    lastExternalReloadAtRef.current = Date.now();
+    const triggerReload = (): void => {
+      const now = Date.now();
+      const elapsed = now - lastExternalReloadAtRef.current;
+      const delay = TEAM_CONVERSATION_POLL_INTERVAL_MS - elapsed;
+      if (delay <= 0) {
+        lastExternalReloadAtRef.current = now;
+        void reloadRef.current?.();
+        return;
+      }
+      if (externalReloadTimerRef.current != null) return;
+      externalReloadTimerRef.current = window.setTimeout(() => {
+        externalReloadTimerRef.current = null;
+        lastExternalReloadAtRef.current = Date.now();
+        void reloadRef.current?.();
+      }, delay);
+    };
+    const unsubscribe = subscribeSessionExternalActivity(sessionId, triggerReload);
+    return () => {
+      unsubscribe();
+      if (externalReloadTimerRef.current != null) {
+        window.clearTimeout(externalReloadTimerRef.current);
+        externalReloadTimerRef.current = null;
+      }
+    };
+  }, [enabled, sessionId, snapshotPolling]);
 
   // ─── 把"当前正在看的这个 session"注册到 layer store ────────────────
   // 「层级流动 / 层级 / 消息」三个 tab 的数据源是 useLayerStore.nodes +

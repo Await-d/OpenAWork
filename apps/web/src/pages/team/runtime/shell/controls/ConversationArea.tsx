@@ -26,6 +26,10 @@
 import type { CSSProperties, ReactNode } from 'react';
 import { useTeamRuntimeReferenceViewData } from '../../data/team-runtime-reference-data.js';
 import { TeamConversationView } from '../../../conversation/TeamConversationView.js';
+import type {
+  MultiLayerViewMode,
+  ViewMode,
+} from '../../../conversation/extras/TeamViewModeToggle.js';
 import { ErrorState, LoadingState } from './ConversationAreaStates.js';
 import { TeamWelcomeScreen } from './TeamWelcomeScreen.js';
 
@@ -124,6 +128,12 @@ export interface ConversationAreaProps {
    * 顶部当前状态卡是否走紧凑单行模式（由外层判断工作流画布是否会展示时传入）。
    */
   compactCurrentState?: boolean;
+  /** 外层顶栏接管的视图模式（主对话 / 分层并排）及多层展示模式。 */
+  conversationViewMode?: ViewMode;
+  conversationMultiLayerMode?: MultiLayerViewMode;
+  onConversationViewModeChange?: (mode: ViewMode) => void;
+  onConversationMultiLayerModeChange?: (mode: MultiLayerViewMode) => void;
+  hideConversationViewModeToggle?: boolean;
   /**
    * 隐藏 ConversationArea 自带的 textarea + 发送按钮（已废弃）。
    *
@@ -154,6 +164,11 @@ export function ConversationArea({
   onOpenSession,
   classicWorkbench = false,
   compactCurrentState = false,
+  conversationViewMode,
+  conversationMultiLayerMode,
+  onConversationViewModeChange,
+  onConversationMultiLayerModeChange,
+  hideConversationViewModeToggle = false,
   workspaceLabel,
 }: ConversationAreaProps) {
   const { error, loading } = useTeamRuntimeReferenceViewData();
@@ -183,6 +198,11 @@ export function ConversationArea({
             composerEnabled={receptionComposerEnabled}
             classicWorkbench={classicWorkbench}
             compactCurrentState={compactCurrentState}
+            viewMode={conversationViewMode}
+            multiLayerMode={conversationMultiLayerMode}
+            onViewModeChange={onConversationViewModeChange}
+            onMultiLayerModeChange={onConversationMultiLayerModeChange}
+            hideViewModeToggle={hideConversationViewModeToggle}
             beforeMessages={conversationBeforeMessages}
             onOpenSession={onOpenSession}
             afterMessages={

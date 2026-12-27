@@ -8,7 +8,7 @@
  * 右侧挂待处理交互 chip 与视图模式切换。
  */
 
-import type { ReactNode } from 'react';
+import type { CSSProperties, ReactNode } from 'react';
 import type { TeamRuntimeDiagnostics } from '@openAwork/web-client';
 import type { SessionStateStatus } from '../../../components/conversation-runtime/session/session-runtime.js';
 import { TeamCurrentStateCard } from './extras/TeamCurrentStateCard.js';
@@ -22,12 +22,24 @@ import {
 } from './extras/TeamViewModeToggle.js';
 import { isTeamCurrentStateBlocked, type TeamCurrentState } from './extras/team-current-state.js';
 
+const ACTION_ONLY_TOP_ROW_STYLE: CSSProperties = {
+  display: 'flex',
+  alignItems: 'center',
+  justifyContent: 'flex-end',
+  flexShrink: 0,
+  padding: '4px clamp(10px, 3vw, 32px)',
+};
+
 export interface TeamConversationViewTopBarProps {
   activePendingPermissionCount: number;
   clarificationPendingCount: number;
   classicWorkbench: boolean;
   /** 紧凑嵌入（画布右侧对话面板）：隐藏单栏 / 分层并排切换，只保留主对话。 */
   compact?: boolean;
+  /** 外层顶栏（如 TeamTabBar）已接管视图切换时，隐藏内置的切换按钮。 */
+  showViewModeToggle?: boolean;
+  /** 当前步骤 / 卡点卡是否仍由顶栏渲染；移到 composer footer 后由外层传 false。 */
+  showCurrentStateCard?: boolean;
   /**
    * 紧凑当前状态卡：只保留单行状态，隐藏原因 / 下一步 / 阶段进度。
    * 工作流画布已接管失败与动态详情时由外层开启，避免顶部卡与底部画布重复占位。
@@ -54,6 +66,8 @@ export function TeamConversationViewTopBar({
   clarificationPendingCount,
   classicWorkbench,
   compact = false,
+  showViewModeToggle = true,
+  showCurrentStateCard = true,
   compactCurrentState = false,
   currentState,
   diagnostics,
@@ -69,6 +83,10 @@ export function TeamConversationViewTopBar({
   topBar,
   viewMode,
 }: TeamConversationViewTopBarProps) {
+  // `topBar={null}` 表示调用方显式隐藏顶栏（只读嵌入场景）；undefined 才回落默认顶栏。
+  if (topBar === null) {
+    return null;
+  }
   if (classicWorkbench) {
     return topBar ?? null;
   }
@@ -76,15 +94,16 @@ export function TeamConversationViewTopBar({
   const blockedState = isTeamCurrentStateBlocked(currentState) ? currentState! : null;
 
   const hasPendingInteraction = activePendingPermissionCount > 0 || clarificationPendingCount > 0;
+  const showToggle = !compact && showViewModeToggle;
   const rightSlot =
-    hasPendingInteraction || !compact ? (
+    hasPendingInteraction || showToggle ? (
       <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
         <TeamPendingInteractionChip
           pendingPermissionCount={activePendingPermissionCount}
           pendingClarificationCount={clarificationPendingCount}
           onClick={onFocusPendingInteraction}
         />
-        {compact ? null : (
+        {showToggle ? (
           <TeamViewModeToggle
             viewMode={viewMode}
             multiLayerMode={multiLayerMode}
@@ -92,7 +111,7 @@ export function TeamConversationViewTopBar({
             onViewModeChange={onViewModeChange}
             onMultiLayerModeChange={onMultiLayerModeChange}
           />
-        )}
+        ) : null}
       </div>
     ) : null;
 
@@ -102,13 +121,25 @@ export function TeamConversationViewTopBar({
 
   if (roleLayer === 'reception') {
     if (blockedState) {
+      if (showCurrentStateCard) {
+        return (
+          <TeamCurrentStateCard
+            state={blockedState}
+            rightSlot={rightSlot}
+            onFocusPendingInteraction={onFocusPendingInteraction}
+            compact={compactCurrentState}
+          />
+        );
+      }
+      // 当前状态卡已移到 composer footer：顶栏只需保留右侧操作区（待处理交互 chip /
+      // 视图切换），不能回退到可能返回 null 的 TeamRunStateBanner 把整条顶栏一起吃掉。
+      if (!rightSlot) {
+        return null;
+      }
       return (
-        <TeamCurrentStateCard
-          state={blockedState}
-          rightSlot={rightSlot}
-          onFocusPendingInteraction={onFocusPendingInteraction}
-          compact={compactCurrentState}
-        />
+        <div style={ACTION_ONLY_TOP_ROW_STYLE} data-testid="team-top-bar-actions-only">
+          {rightSlot}
+        </div>
       );
     }
     return (
@@ -129,7 +160,7 @@ export function TeamConversationViewTopBar({
         stateStatus={sessionStateStatus}
         rightSlot={rightSlot}
       />
-      {blockedState ? (
+      {blockedState && showCurrentStateCard ? (
         <TeamCurrentStateCard
           state={blockedState}
           onFocusPendingInteraction={onFocusPendingInteraction}

@@ -78,6 +78,30 @@ const EMPTY_IDS: readonly string[] = [];
 const FEED_HEIGHT_STORAGE_KEY = 'teamV2.workflowCanvas.feedHeight';
 const LAYOUT_STORAGE_KEY = 'teamV2.workflowCanvas.layout';
 const VIEW_STORAGE_KEY = 'teamV2.workflowCanvas.view';
+/** 详情浮层默认尺寸与可拖动 / 可调整大小的边界约束。 */
+const INSPECTOR_DEFAULT_WIDTH = 320;
+const INSPECTOR_MIN_WIDTH = 280;
+const INSPECTOR_MIN_HEIGHT = 240;
+const INSPECTOR_EDGE_GAP = 12;
+const INSPECTOR_BOTTOM_GAP = 64;
+const INSPECTOR_NARROW_BREAKPOINT = 900;
+type InspectorResizeDirection = 'n' | 's' | 'e' | 'w' | 'ne' | 'nw' | 'se' | 'sw';
+const INSPECTOR_RESIZE_DIRECTIONS: readonly InspectorResizeDirection[] = [
+  'n',
+  's',
+  'e',
+  'w',
+  'ne',
+  'nw',
+  'se',
+  'sw',
+];
+interface InspectorRect {
+  readonly left: number;
+  readonly top: number;
+  readonly width: number;
+  readonly height: number;
+}
 /** 旧版默认高度（只能露出 1.5 行动态）；存量值等于它时视为未自定义。 */
 const LEGACY_FEED_HEIGHT = 196;
 /** 历史默认布局下的团队动态面板 y：成员架上线后这些旧默认值需要下移到 FEED_Y，避免与成员架重叠。 */
@@ -186,6 +210,7 @@ export function TeamWorkflowBoard({
   const [stageSize, setStageSize] = useState({ width: 0, height: 0 });
   const [selectedLayer, setSelectedLayer] = useState<WorkflowLayerId | null>(null);
   const [selectedMemberId, setSelectedMemberId] = useState<string | null>(null);
+  const [inspectorRect, setInspectorRect] = useState<InspectorRect | null>(null);
   const [hoveredLayer, setHoveredLayer] = useState<WorkflowLayerId | null>(null);
   const [feedFilter, setFeedFilter] = useState<WorkflowLayerId | 'all'>('all');
   const [storedFeed] = useState<StoredFeedState>(readStoredFeed);
@@ -746,7 +771,7 @@ export function TeamWorkflowBoard({
     }
     if (
       target.closest(
-        '.team-wfb-card, .team-wfb-members, .team-wfb-hud, .team-wfb-zoom, .team-wfb-minimap, .team-wfb-inspector, button, a, input, textarea, select',
+        '.team-wfb-card, .team-wfb-members, .team-wfb-inspector-frame, .team-wfb-hud, .team-wfb-zoom, .team-wfb-minimap, .team-wfb-inspector, button, a, input, textarea, select',
       )
     ) {
       return;
@@ -1024,6 +1049,160 @@ export function TeamWorkflowBoard({
   const minimapVisible = stageSize.width >= 1200;
   const minimapMapHeight = (136 * worldHeight) / WORLD_WIDTH;
   const inspectorTop = minimapVisible ? Math.round(8 + 56 + minimapMapHeight + 12) : 52;
+  // 详情浮层默认位置：宽画布贴右、顶部避开小地图、底部留出缩放条空间；窄画布用底部抽屉
+  const defaultInspectorRect: InspectorRect | null = (() => {
+    if (stageSize.width <= 0 || stageSize.height <= 0) {
+      return null;
+    }
+    if (typeof window !== 'undefined' && window.innerWidth <= INSPECTOR_NARROW_BREAKPOINT) {
+      const width = Math.max(INSPECTOR_MIN_WIDTH, stageSize.width - 20);
+      const height = Math.max(
+        INSPECTOR_MIN_HEIGHT,
+        Math.min(stageSize.height - INSPECTOR_BOTTOM_GAP, Math.round(stageSize.height * 0.46)),
+      );
+      return {
+        left: 10,
+        top: Math.max(0, stageSize.height - INSPECTOR_BOTTOM_GAP - height),
+        width,
+        height,
+      };
+    }
+    const height = Math.max(
+      INSPECTOR_MIN_HEIGHT,
+      stageSize.height - inspectorTop - INSPECTOR_BOTTOM_GAP,
+    );
+    return {
+      left: Math.max(0, stageSize.width - INSPECTOR_EDGE_GAP - INSPECTOR_DEFAULT_WIDTH),
+      top: inspectorTop,
+      width: INSPECTOR_DEFAULT_WIDTH,
+      height,
+    };
+  })();
+  const activeInspectorRect = inspectorRect ?? defaultInspectorRect;
+
+  // 关闭浮层时清空自定义位置 / 尺寸，下次打开回到默认布局
+  useEffect(() => {
+    if (!selectedLayer && inspectorRect) {
+      setInspectorRect(null);
+    }
+  }, [inspectorRect, selectedLayer]);
+
+  // 舞台尺寸变化时把自定义浮层约束回可视区域
+  useEffect(() => {
+    if (!inspectorRect || stageSize.width <= 0 || stageSize.height <= 0) {
+      return;
+    }
+    const width = Math.max(
+      INSPECTOR_MIN_WIDTH,
+      Math.min(Math.max(INSPECTOR_MIN_WIDTH, stageSize.width - 8), inspectorRect.width),
+    );
+    const height = Math.max(
+      INSPECTOR_MIN_HEIGHT,
+      Math.min(Math.max(INSPECTOR_MIN_HEIGHT, stageSize.height - 8), inspectorRect.height),
+    );
+    const left = Math.max(0, Math.min(Math.max(0, stageSize.width - width), inspectorRect.left));
+    const top = Math.max(0, Math.min(Math.max(0, stageSize.height - height), inspectorRect.top));
+    if (
+      left !== inspectorRect.left ||
+      top !== inspectorRect.top ||
+      width !== inspectorRect.width ||
+      height !== inspectorRect.height
+    ) {
+      setInspectorRect({ left, top, width, height });
+    }
+  }, [inspectorRect, stageSize.height, stageSize.width]);
+
+  /** 拖动浮层标题栏移动面板（可向上 / 向左移动，始终约束在舞台内）。 */
+  const startInspectorMove = (event: ReactPointerEvent<HTMLElement>) => {
+    if (event.button !== 0 || !activeInspectorRect) {
+      return;
+    }
+    const target = event.target instanceof Element ? event.target : null;
+    if (!target || target.closest('button, a, input, textarea, select')) {
+      return;
+    }
+    if (!target.closest('.team-wfb-insp__head')) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    const rect = activeInspectorRect;
+    const stage = stageRef.current;
+    const boundsW = stage?.clientWidth || stageSize.width;
+    const boundsH = stage?.clientHeight || stageSize.height;
+    const startX = event.clientX;
+    const startY = event.clientY;
+    const onMove = (moveEvent: PointerEvent) => {
+      const dx = moveEvent.clientX - startX;
+      const dy = moveEvent.clientY - startY;
+      setInspectorRect({
+        left: Math.round(Math.max(0, Math.min(boundsW - rect.width, rect.left + dx))),
+        top: Math.round(Math.max(0, Math.min(boundsH - rect.height, rect.top + dy))),
+        width: rect.width,
+        height: rect.height,
+      });
+    };
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  };
+
+  /** 从任意一边 / 角拖动调整浮层大小（上、左边缘可向外扩展）。 */
+  const startInspectorResize = (
+    event: ReactPointerEvent<HTMLElement>,
+    direction: InspectorResizeDirection,
+  ) => {
+    if (event.button !== 0 || !activeInspectorRect) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    const rect = activeInspectorRect;
+    const stage = stageRef.current;
+    const boundsW = stage?.clientWidth || stageSize.width;
+    const boundsH = stage?.clientHeight || stageSize.height;
+    const startX = event.clientX;
+    const startY = event.clientY;
+    const onMove = (moveEvent: PointerEvent) => {
+      const dx = moveEvent.clientX - startX;
+      const dy = moveEvent.clientY - startY;
+      let left = rect.left;
+      let top = rect.top;
+      let right = rect.left + rect.width;
+      let bottom = rect.top + rect.height;
+      if (direction.includes('w')) {
+        left = Math.max(0, Math.min(right - INSPECTOR_MIN_WIDTH, rect.left + dx));
+      }
+      if (direction.includes('e')) {
+        right = Math.max(left + INSPECTOR_MIN_WIDTH, Math.min(boundsW, right + dx));
+      }
+      if (direction.includes('n')) {
+        top = Math.max(0, Math.min(bottom - INSPECTOR_MIN_HEIGHT, rect.top + dy));
+      }
+      if (direction.includes('s')) {
+        bottom = Math.max(top + INSPECTOR_MIN_HEIGHT, Math.min(boundsH, bottom + dy));
+      }
+      setInspectorRect({
+        left: Math.round(left),
+        top: Math.round(top),
+        width: Math.round(right - left),
+        height: Math.round(bottom - top),
+      });
+    };
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  };
   const stageStyle = {
     '--wfb-pan-x': `${view.panX}px`,
     '--wfb-pan-y': `${view.panY}px`,
@@ -1307,26 +1486,53 @@ export function TeamWorkflowBoard({
         </aside>
 
         {selectedCard ? (
-          <LayerInspector
-            card={selectedCard}
-            dynamicCount={
-              model.entries.filter(
-                (entry) => resolveTeamDynamicEntryLayer(entry) === selectedCard.layer,
-              ).length
+          <div
+            className={`team-wfb-inspector-frame${activeInspectorRect ? '' : ' is-auto'}`}
+            style={
+              activeInspectorRect
+                ? {
+                    left: activeInspectorRect.left,
+                    top: activeInspectorRect.top,
+                    width: activeInspectorRect.width,
+                    height: activeInspectorRect.height,
+                  }
+                : undefined
             }
-            canRetry={canRetry}
-            retrying={retrying}
-            dismissingHandoffIds={dismissingHandoffIds}
-            onRetryFailed={onRetryFailed}
-            onDismissFailed={onDismissFailed}
-            activeMemberId={selectedMemberId}
-            onSelectMember={(memberId) => setSelectedMemberId(memberId)}
-            onBackToLayer={() => setSelectedMemberId(null)}
-            onClose={() => {
-              setSelectedLayer(null);
-              setSelectedMemberId(null);
-            }}
-          />
+            onPointerDown={startInspectorMove}
+          >
+            <LayerInspector
+              card={selectedCard}
+              dynamicCount={
+                model.entries.filter(
+                  (entry) => resolveTeamDynamicEntryLayer(entry) === selectedCard.layer,
+                ).length
+              }
+              canRetry={canRetry}
+              retrying={retrying}
+              dismissingHandoffIds={dismissingHandoffIds}
+              onRetryFailed={onRetryFailed}
+              onDismissFailed={onDismissFailed}
+              activeMemberId={selectedMemberId}
+              onSelectMember={(memberId) => setSelectedMemberId(memberId)}
+              onBackToLayer={() => setSelectedMemberId(null)}
+              onClose={() => {
+                setSelectedLayer(null);
+                setSelectedMemberId(null);
+                setInspectorRect(null);
+              }}
+            />
+            {activeInspectorRect
+              ? INSPECTOR_RESIZE_DIRECTIONS.map((direction) => (
+                  <div
+                    key={direction}
+                    className={`team-wfb-resize team-wfb-resize--${direction}`}
+                    data-resize-dir={direction}
+                    aria-hidden="true"
+                    onPointerDown={(event) => startInspectorResize(event, direction)}
+                  />
+                ))
+              : null}
+          </div>
         ) : null}
       </div>
       {feedAllOpen ? (

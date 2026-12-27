@@ -780,6 +780,61 @@ describe('summarizeIssues 性质拆分', () => {
     expect(summary.breakdown.other).toBe(0);
   });
 
+  it('团队 handoff 守卫文案归入工具守卫（taskId / ownedPaths / 动态求值 / repo_overview / PATH）', () => {
+    // 2026-12-27 排障包：53 条里 50 条落「需人工判断」，其中 32 条是下面这些网关
+    // 硬编码守卫文案 —— 全部是模型参数不合契约，不是产品缺陷。
+    const summary = summarizeIssues({
+      diagnostics: [
+        {
+          filePath: 'submit_execution_result',
+          message:
+            '❌ taskId 不匹配：期望 T005（当前任务：执行部署前置门禁），实际 workspace:T005。请使用当前任务节点给出的 taskId，不要沿用历史任务的 ID。',
+          severity: 'error',
+          requestId: 'call_taskid_mismatch',
+        },
+        {
+          filePath: 'submit_execution_result',
+          message:
+            '❌ changedFiles 超出 ownedPaths：a.rs, b.rs。 允许的路径：c.rs。 若确需修改其它文件，请在 summary 里说明原因并请求 PM 扩大 ownedPaths。',
+          severity: 'error',
+          requestId: 'call_owned_paths',
+        },
+        {
+          filePath: 'write',
+          message:
+            '[write_outside_owned_paths] 文件 "temp/x.sh" 不在T001允许写入的 ownedPaths 内。',
+          severity: 'error',
+          requestId: 'call_write_scope',
+        },
+        {
+          filePath: 'bash',
+          message:
+            '后台团队会话无法请求人工审批该命令（通常是命令中包含 $() 或反引号等 shell 动态求值）。请改写命令以避免动态求值（例如去掉反引号、改用不含命令替换的检查方式）后重试。',
+          severity: 'error',
+          requestId: 'call_team_dynamic_eval',
+        },
+        {
+          filePath: 'repo_overview',
+          message:
+            'repo_overview path must live under the repos cache (/home/x/repos) or a configured workspace root. Set OPENAWORK_REPO_OVERVIEW_ALLOW_ANY_PATH=1 to override.',
+          severity: 'error',
+          requestId: 'call_repo_overview_path',
+        },
+        {
+          filePath: 'bash',
+          message: 'Environment variable overrides for PATH/LD_*/DYLD_* are not allowed.',
+          severity: 'error',
+          requestId: 'call_path_override',
+        },
+      ],
+      errorLogs: [],
+      workers: [],
+    });
+
+    expect(summary.breakdown.toolGuard).toBe(6);
+    expect(summary.breakdown.other).toBe(0);
+  });
+
   it('run_code 转述的工具守卫拒绝归入工具守卫，不得顶高「需人工判断」', () => {
     // 2026-12-01 排障包现场：同一次 run_code 调用留下两条记录 —— 子调用
     // `call_...:code:0` 被判成 tool-guard，run_code 本身却是 `Tool error: run_code`。

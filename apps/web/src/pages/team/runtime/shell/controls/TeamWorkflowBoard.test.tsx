@@ -757,6 +757,53 @@ describe('TeamWorkflowBoard · 团队动态高度与全部查看', () => {
     expect(within(backendDialog).getByText('后端接口已就绪')).toBeTruthy();
   });
 
+  it('详情浮层可拖动位置并从四边调整大小，支持向上 / 向左扩展', () => {
+    const { container } = render(<TeamWorkflowBoard model={emptyModel()} />);
+    const stage = container.querySelector('.team-wfb-stage') as HTMLElement;
+    Object.defineProperty(stage, 'clientWidth', { configurable: true, value: 1708 });
+    Object.defineProperty(stage, 'clientHeight', { configurable: true, value: 1147 });
+    stage.getBoundingClientRect = () =>
+      ({
+        bottom: 1147,
+        height: 1147,
+        left: 0,
+        right: 1708,
+        top: 0,
+        width: 1708,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      }) as DOMRect;
+    fireEvent(window, new Event('resize'));
+
+    fireEvent.click(container.querySelector('[data-layer="executor"]') as HTMLElement);
+    const frame = container.querySelector('.team-wfb-inspector-frame') as HTMLElement;
+    expect(frame.style.left).toBe('1376px');
+    expect(frame.style.width).toBe('320px');
+    const initialTop = Number.parseFloat(frame.style.top);
+    const initialHeight = Number.parseFloat(frame.style.height);
+    expect(initialTop).toBeGreaterThan(100);
+    expect(initialHeight).toBe(1147 - initialTop - 64);
+
+    // 拖左上角：向左、向上扩展（上 / 左边缘可拖动）
+    const nwHandle = frame.querySelector('[data-resize-dir="nw"]') as HTMLElement;
+    fireEvent.pointerDown(nwHandle, { button: 0, clientX: 1376, clientY: initialTop });
+    fireEvent.pointerMove(window, { clientX: 1276, clientY: initialTop - 40 });
+    fireEvent.pointerUp(window, { clientX: 1276, clientY: initialTop - 40 });
+    expect(frame.style.left).toBe('1276px');
+    expect(frame.style.top).toBe(`${initialTop - 40}px`);
+    expect(frame.style.width).toBe('420px');
+    expect(frame.style.height).toBe(`${initialHeight + 40}px`);
+
+    // 拖标题栏移动浮层（可向上、向左移动）
+    const head = frame.querySelector('.team-wfb-insp__head') as HTMLElement;
+    fireEvent.pointerDown(head, { button: 0, clientX: 1276, clientY: initialTop - 40 });
+    fireEvent.pointerMove(window, { clientX: 1176, clientY: initialTop - 80 });
+    fireEvent.pointerUp(window, { clientX: 1176, clientY: initialTop - 80 });
+    expect(frame.style.left).toBe('1176px');
+    expect(frame.style.top).toBe(`${initialTop - 80}px`);
+  });
+
   it('Esc 关闭全部团队动态浮层', () => {
     const model = buildTeamWorkflowBoardModel({
       entries: [entry({ id: 'e1' })],
