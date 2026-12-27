@@ -1,0 +1,497 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="nebula" data-mode="light">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta
+      name="description"
+      content="OpenAWork 团队会话 · 方案 2 画布工作台交互原型：Home 风格点阵画布，阶段节点、阻塞诊断、执行明细与团队动态都以可拖拽卡片呈现在真正的画布上。"
+    />
+    <title>OpenAWork · 方案 2 画布工作台提案</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body data-mode="light" data-demo-view="board" data-app-view="chat">
+    <header class="demo-bar">
+      <div class="demo-brand">
+        <span class="demo-brand__mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7">
+            <rect x="3.5" y="4" width="7" height="6" rx="1.8" />
+            <rect x="13.5" y="4" width="7" height="6" rx="1.8" />
+            <rect x="3.5" y="14" width="7" height="6" rx="1.8" />
+            <rect x="13.5" y="14" width="7" height="6" rx="1.8" />
+          </svg>
+        </span>
+        <div class="demo-brand__text">
+          <p class="demo-eyebrow">OPENAWORK · OPTION 2 · CANVAS WORKBENCH</p>
+          <h1>方案 2 · 画布工作台 · 交互原型</h1>
+        </div>
+      </div>
+
+      <div class="demo-controls" aria-label="原型控制">
+        <div class="segmented" role="tablist" aria-label="展示模式">
+          <button
+            type="button"
+            role="tab"
+            class="segmented__item"
+            id="modeBefore"
+            data-demo-view-toggle="before"
+            aria-selected="false"
+            tabindex="-1"
+          >
+            改造前 · 现状
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class="segmented__item"
+            id="modeBoard"
+            data-demo-view-toggle="board"
+            aria-selected="true"
+            tabindex="0"
+          >
+            方案 2 · 画布
+          </button>
+        </div>
+
+        <div class="segmented" role="group" aria-label="方案 2 视图切换" id="appViewGroup">
+          <button
+            type="button"
+            class="segmented__item"
+            id="appViewChat"
+            data-app-view-toggle="chat"
+            aria-pressed="true"
+          >
+            对话视图
+          </button>
+          <button
+            type="button"
+            class="segmented__item"
+            id="appViewCanvas"
+            data-app-view-toggle="canvas"
+            aria-pressed="false"
+          >
+            画布视图
+          </button>
+        </div>
+
+        <button type="button" class="ghost-btn" id="themeToggle" aria-label="切换深浅色主题">
+          <span class="ghost-btn__dot" aria-hidden="true"></span>
+          <span id="themeToggleLabel">深色</span>
+        </button>
+        <button type="button" class="ghost-btn" id="resetDemo">重置演示</button>
+      </div>
+    </header>
+
+    <main class="stage">
+      <section class="app-shell" aria-label="OpenAWork 团队会话原型">
+        <!-- 左侧图标栏 -->
+        <aside class="app-rail" aria-hidden="true">
+          <div class="app-rail__top">
+            <span class="rail-logo">A</span>
+            <span class="rail-icon is-active">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                <path d="M4 7h16M4 12h16M4 17h10" stroke-linecap="round" />
+              </svg>
+            </span>
+            <span class="rail-icon">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                <circle cx="9" cy="8" r="3.2" />
+                <path d="M3.5 19c.6-3 2.8-4.6 5.5-4.6S14 16 14.6 19" stroke-linecap="round" />
+                <circle cx="17" cy="9" r="2.4" />
+                <path d="M16 14.4c2.4.2 4 1.6 4.5 4.1" stroke-linecap="round" />
+              </svg>
+            </span>
+            <span class="rail-icon">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                <rect x="4" y="4" width="16" height="16" rx="4" />
+                <path d="M8 12h8M8 8.5h5M8 15.5h6" stroke-linecap="round" />
+              </svg>
+            </span>
+            <span class="rail-icon">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                <path
+                  d="M12 3.5 15 8l5 .8-3.6 3.6.8 5-4.2-2.2L8 17.4l.8-5L5 8.8 10 8l2-4.5Z"
+                  stroke-linejoin="round"
+                />
+              </svg>
+            </span>
+          </div>
+          <div class="app-rail__bottom">
+            <span class="rail-icon">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                <circle cx="12" cy="12" r="8.5" />
+                <path d="M9.6 9.6a2.6 2.6 0 1 1 3.4 2.5c-.7.3-1 .8-1 1.5" stroke-linecap="round" />
+                <circle cx="12" cy="16.6" r=".7" fill="currentColor" stroke="none" />
+              </svg>
+            </span>
+          </div>
+        </aside>
+
+        <!-- 团队侧栏 -->
+        <aside class="app-sidebar" aria-label="团队会话列表">
+          <div class="sidebar-head">
+            <div>
+              <p class="sidebar-eyebrow">团队会话</p>
+              <strong class="sidebar-title">b log</strong>
+            </div>
+            <button type="button" class="icon-btn" aria-label="新建会话">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M12 5v14M5 12h14" stroke-linecap="round" />
+              </svg>
+            </button>
+          </div>
+          <div class="sidebar-search">
+            <svg
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.8"
+              aria-hidden="true"
+            >
+              <circle cx="11" cy="11" r="6.5" />
+              <path d="m16 16 4 4" stroke-linecap="round" />
+            </svg>
+            <span>搜索会话或成员</span>
+          </div>
+          <div class="sidebar-group">
+            <div class="sidebar-group__head">
+              <span class="sidebar-ws">b log</span>
+              <span class="sidebar-count">1 + 1</span>
+            </div>
+            <button type="button" class="session-item is-active" aria-current="true">
+              <span class="session-item__icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                  <path
+                    d="M4 6.5A2.5 2.5 0 0 1 6.5 4h11A2.5 2.5 0 0 1 20 6.5v7A2.5 2.5 0 0 1 17.5 16H11l-4.4 3.4V16H6.5A2.5 2.5 0 0 1 4 13.5v-7Z"
+                    stroke-linejoin="round"
+                  />
+                </svg>
+              </span>
+              <span class="session-item__body">
+                <span class="session-item__title">团队会话 2026-12-24</span>
+                <span class="session-item__meta">14:40 · 3 个阻塞</span>
+              </span>
+              <span class="session-item__time">00:42</span>
+            </button>
+          </div>
+          <div class="sidebar-foot">
+            <button type="button" class="ghost-btn ghost-btn--wide">＋ 新建会话</button>
+          </div>
+        </aside>
+
+        <!-- 主工作区 -->
+        <section class="app-main">
+          <header class="app-topbar">
+            <div class="app-topbar__title">
+              <span class="team-chip">团队</span>
+              <span class="app-topbar__workspace">b log</span>
+              <span class="app-topbar__divider" aria-hidden="true">/</span>
+              <strong>团队会话</strong>
+              <span class="app-topbar__date">2026-12-24</span>
+            </div>
+            <nav class="app-tabs" aria-label="团队视图">
+              <button
+                type="button"
+                class="app-tab is-active"
+                id="chatTab"
+                data-topbar-tab="chat"
+                aria-current="page"
+              >
+                会话
+              </button>
+              <button type="button" class="app-tab" id="canvasTab" data-topbar-tab="canvas">
+                画布
+                <span class="tab-badge" id="canvasTabBadge">3</span>
+              </button>
+              <button type="button" class="app-tab">概览</button>
+              <button type="button" class="app-tab">文件</button>
+              <button type="button" class="app-tab">
+                任务
+                <span class="tab-badge">3</span>
+              </button>
+              <button type="button" class="app-tab">设置</button>
+            </nav>
+            <div class="app-topbar__right">
+              <span class="run-chip" id="runChip"><i aria-hidden="true"></i>运行中</span>
+              <span class="avatar" title="林夏">林</span>
+            </div>
+          </header>
+
+          <!-- 对话面板 -->
+          <div class="conversation-pane" id="conversationPane">
+            <div class="pane-toolbar">
+              <div class="pane-toolbar__left">
+                <span class="pane-dot" aria-hidden="true"></span>
+                <span>接待层 · 主会话</span>
+                <span class="pane-sep" aria-hidden="true">·</span>
+                <span id="paneSubstate">等待规划输出</span>
+              </div>
+              <div class="space-meter" id="spaceMeter" aria-live="polite">
+                <span class="space-meter__label" id="spaceMeterLabel">对话区净高 —</span>
+                <span class="space-meter__track" aria-hidden="true"
+                  ><i id="spaceMeterBar"></i
+                ></span>
+              </div>
+            </div>
+
+            <div
+              class="conversation-scroll"
+              id="conversationScroll"
+              tabindex="0"
+              aria-label="会话消息"
+            >
+              <div class="message-list" id="messageList"></div>
+            </div>
+
+            <div class="legacy-slot" id="legacySlot" hidden></div>
+            <div class="entry-slot" id="entrySlot"></div>
+
+            <footer class="composer">
+              <div class="composer__box">
+                <textarea
+                  id="composerInput"
+                  class="composer__input"
+                  rows="2"
+                  placeholder="继续追问，或 @ 成员…"
+                  aria-label="发送消息"
+                ></textarea>
+                <div class="composer__row">
+                  <div class="composer__chips">
+                    <span class="composer-chip">
+                      <i class="composer-chip__dot" aria-hidden="true"></i>
+                      接待层
+                    </span>
+                    <span class="composer-chip">自动路由</span>
+                  </div>
+                  <div class="composer__actions">
+                    <span class="composer__hint">Enter 发送 · Shift+Enter 换行</span>
+                    <button type="button" class="send-btn" id="sendBtn" aria-label="发送消息">
+                      <svg
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="2"
+                        aria-hidden="true"
+                      >
+                        <path
+                          d="M5 12h13M13 6l6 6-6 6"
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                        />
+                      </svg>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </footer>
+          </div>
+
+          <!-- 画布工作台面板 -->
+          <div class="canvas-pane" id="canvasPane" hidden>
+            <div
+              class="cv-stage"
+              id="cvStage"
+              tabindex="0"
+              aria-label="团队工作流画布，方向键平移，加减号缩放，0 适应画布"
+            >
+              <div class="cv-dots" aria-hidden="true"></div>
+
+              <div class="cv-world" id="cvWorld">
+                <header class="cv-head">
+                  <p class="cv-eyebrow">
+                    <span class="cv-eyebrow__dot" aria-hidden="true"></span>
+                    TEAM WORKFLOW · b log 首页改版方案
+                  </p>
+                  <h2 class="cv-title">团队工作流画布</h2>
+                  <p class="cv-sub" id="cvSub">6 个阶段节点 · 12 条团队动态 · 3 项阻塞等待处置</p>
+                </header>
+                <svg class="cv-edges" id="cvEdges" viewBox="0 0 1180 680" aria-hidden="true"></svg>
+                <div class="cv-cards" id="cvCardsHost"></div>
+              </div>
+
+              <!-- 固定在视口上的 HUD -->
+              <div class="cv-hud cv-hud--tl">
+                <button type="button" class="cv-back" data-action="back-to-chat">
+                  <svg
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                    aria-hidden="true"
+                  >
+                    <path d="M14 6l-6 6 6 6" stroke-linecap="round" stroke-linejoin="round" />
+                  </svg>
+                  返回对话
+                </button>
+                <span class="cv-hud__status" id="cvHudStatus"
+                  ><i aria-hidden="true"></i><span>加载中</span></span
+                >
+                <button
+                  type="button"
+                  class="cv-hud-btn"
+                  id="cvChatToggle"
+                  data-action="open-chat-dock"
+                  title="显示对话面板"
+                  hidden
+                >
+                  <svg
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="1.8"
+                    aria-hidden="true"
+                  >
+                    <path
+                      d="M4 6.5A2.5 2.5 0 0 1 6.5 4h11A2.5 2.5 0 0 1 20 6.5v7A2.5 2.5 0 0 1 17.5 16H11l-4.4 3.4V16H6.5A2.5 2.5 0 0 1 4 13.5v-7Z"
+                      stroke-linejoin="round"
+                    />
+                  </svg>
+                  显示对话
+                </button>
+                <span
+                  class="cv-hud__hint"
+                  title="滚轮缩放 · 空格/中键拖动平移 · 双击节点聚焦 · 方向键平移 · + / - / 0 快捷键"
+                  >拖动卡片重排 · 滚轮缩放 · 空格+拖动平移 · 双击节点聚焦</span
+                >
+              </div>
+
+              <div class="cv-zoom" role="group" aria-label="画布缩放与布局">
+                <button
+                  type="button"
+                  class="cv-zoom__btn"
+                  data-action="zoom-out"
+                  aria-label="缩小画布"
+                  title="缩小（-）"
+                >
+                  −
+                </button>
+                <span class="cv-zoom__value" id="cvZoomValue">100%</span>
+                <button
+                  type="button"
+                  class="cv-zoom__btn"
+                  data-action="zoom-in"
+                  aria-label="放大画布"
+                  title="放大（+）"
+                >
+                  ＋
+                </button>
+                <span class="cv-zoom__sep" aria-hidden="true"></span>
+                <button
+                  type="button"
+                  class="cv-zoom__btn cv-zoom__btn--text"
+                  data-action="fit-canvas"
+                  title="适应画布（0）"
+                >
+                  适应画布
+                </button>
+                <button
+                  type="button"
+                  class="cv-zoom__btn cv-zoom__btn--text"
+                  data-action="reset-layout"
+                  title="重置所有卡片位置并适应画布"
+                >
+                  重置布局
+                </button>
+              </div>
+
+              <aside class="cv-minimap" id="cvMinimap" aria-label="画布地图">
+                <div class="cv-minimap__head">
+                  <span>画布地图</span>
+                  <span id="cvMinimapMeta">6 节点</span>
+                </div>
+                <div class="cv-minimap__map" id="cvMinimapMap">
+                  <div class="cv-minimap__blocks" id="cvMinimapBlocks"></div>
+                  <div class="cv-minimap__viewport" id="cvMinimapViewport"></div>
+                </div>
+              </aside>
+
+              <aside
+                class="cv-inspector"
+                id="cvInspector"
+                role="dialog"
+                aria-label="节点详情"
+                hidden
+              ></aside>
+            </div>
+
+            <!-- 画布内对话面板：与「对话视图」共用同一份消息流 -->
+            <aside class="cv-chat" id="cvChat" aria-label="画布内对话">
+              <header class="cv-chat__head">
+                <div class="cv-chat__title">
+                  <p class="cv-chat__eyebrow">CONVERSATION</p>
+                  <h3>对话 <span class="cv-chat__sub">接待层 · 主会话</span></h3>
+                </div>
+                <button
+                  type="button"
+                  class="icon-btn icon-btn--sm"
+                  data-action="close-chat-dock"
+                  aria-label="收起对话面板"
+                  title="收起对话"
+                >
+                  <svg
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                    aria-hidden="true"
+                  >
+                    <path d="m9 6 6 6-6 6" stroke-linecap="round" stroke-linejoin="round" />
+                  </svg>
+                </button>
+              </header>
+              <div
+                class="cv-chat__scroll"
+                id="cvChatScroll"
+                tabindex="0"
+                aria-label="画布内会话消息"
+              >
+                <div class="message-list cv-chat__list" id="cvChatMessageList"></div>
+              </div>
+              <footer class="cv-chat__composer">
+                <div class="cv-chat__box">
+                  <textarea
+                    id="cvChatInput"
+                    class="cv-chat__input"
+                    rows="2"
+                    placeholder="在画布中继续对话…"
+                    aria-label="在画布中发送消息"
+                  ></textarea>
+                  <div class="cv-chat__row">
+                    <span class="composer-chip">
+                      <i class="composer-chip__dot" aria-hidden="true"></i>
+                      接待层
+                    </span>
+                    <button
+                      type="button"
+                      class="send-btn"
+                      id="cvChatSend"
+                      aria-label="在画布中发送消息"
+                    >
+                      <svg
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="2"
+                        aria-hidden="true"
+                      >
+                        <path
+                          d="M5 12h13M13 6l6 6-6 6"
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                        />
+                      </svg>
+                    </button>
+                  </div>
+                </div>
+              </footer>
+            </aside>
+          </div>
+
+          <div class="toast" id="toast" role="status" aria-live="polite"></div>
+        </section>
+      </section>
+    </main>
+
+    <script src="./app.js"></script>
+  </body>
+</html>

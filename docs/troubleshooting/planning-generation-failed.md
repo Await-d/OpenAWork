@@ -99,6 +99,6 @@ sqlite3 ~/.local/share/OpenAWork/agent-gateway/openAwork.db \
 - `services/agent-gateway/src/handoff/store/handoff-store.ts`
 - `services/agent-gateway/src/handoff/runner/watcher.ts`
 - `services/agent-gateway/src/routes/team-handoffs.ts`
-- `apps/web/src/pages/team/runtime/shell/controls/ErrorDiagnosticsPanel.tsx`
+- `apps/web/src/pages/team/runtime/shell/controls/team-workflow-canvas-model.ts`（工作流画布里的错误诊断分组/可关闭判定，原 `ErrorDiagnosticsPanel.tsx` 已并入画布）
 - `docs/architecture/adr-turn-rollback-hard-delete.md`（dismiss 语义登记）
 - `docs/architecture/team-architecture-l1-3-streaming-handoff-spec.md`（状态机 `failed → cancelled`）

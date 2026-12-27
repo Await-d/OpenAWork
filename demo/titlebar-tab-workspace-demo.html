@@ -1,0 +1,2315 @@
+<!doctype html>
+<html lang="zh-CN" data-mode="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Chat 顶栏 · 已打开会话标签的工作区标识方案</title>
+    <style>
+      /* ══════════════════════════════════════════════════════════════
+         主题 token：照抄 apps/web/src/styles/theme-tokens.css 的 Nebula 暗/亮色
+         除 :root 定义外不硬编码色值，保证 demo 与产品观感一致。
+         ══════════════════════════════════════════════════════════════ */
+      :root {
+        --bg-base: #080b12;
+        --bg-raised: #0d1119;
+        --bg-overlay: #121721;
+        --bg-surface: #171d29;
+        --bg-elevated: #1d2535;
+        --bg-hover: #232d40;
+        --bg-active: #2a3650;
+
+        --fg-strong: #f1f4f8;
+        --fg-default: #c8d1e0;
+        --fg-muted: #7b8a9e;
+        --fg-subtle: color-mix(in oklch, var(--fg-muted) 85%, var(--bg-base));
+
+        --accent: #5cd4c0;
+        --accent-hover: #72e0ce;
+        --accent-muted: rgba(92, 212, 192, 0.14);
+        --accent-subtle: rgba(92, 212, 192, 0.07);
+        --accent-border: rgba(92, 212, 192, 0.3);
+
+        --aux: #8b9cf5;
+        --aux-muted: rgba(139, 156, 245, 0.14);
+        --aux-border: rgba(139, 156, 245, 0.3);
+
+        --success: #3dd49a;
+        --warning: #f0b429;
+        --warning-muted: rgba(240, 180, 41, 0.14);
+        --danger: #f06b7e;
+        --danger-muted: rgba(240, 107, 126, 0.14);
+
+        --border-subtle: hsl(215 20% 50% / 0.03);
+        --border-default: hsl(215 18% 50% / 0.06);
+        --border-emphasis: hsl(215 16% 55% / 0.13);
+        --border-strong: hsl(215 14% 60% / 0.2);
+
+        --shadow-md:
+          0 2px 4px rgba(0, 0, 0, 0.2), 0 8px 24px -8px rgba(0, 0, 0, 0.4),
+          inset 0 1px 0 rgba(255, 255, 255, 0.02);
+        --shadow-lg: 0 4px 8px rgba(0, 0, 0, 0.2), 0 24px 56px -16px rgba(0, 0, 0, 0.5);
+
+        --chart-1: #5cd4c0;
+        --chart-2: #f0b429;
+        --chart-3: #8b9cf5;
+        --chart-4: #f06b7e;
+        --chart-5: #c4b5fd;
+        --chart-6: #86efac;
+        --chart-7: #67e8f9;
+        --chart-8: #fda4af;
+
+        --ease-micro: cubic-bezier(0.4, 0, 0.2, 1);
+        --ease-normal: cubic-bezier(0.16, 1, 0.3, 1);
+        --dur-micro: 100ms;
+        --dur-normal: 200ms;
+
+        --font-sans:
+          -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB',
+          'Microsoft YaHei', sans-serif;
+        --font-mono: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace;
+
+        color-scheme: dark;
+      }
+
+      :root[data-mode='light'] {
+        --bg-base: #f0f2fb;
+        --bg-raised: #fafbff;
+        --bg-overlay: #eaedfa;
+        --bg-surface: #e0e4f5;
+        --bg-elevated: #d4daf0;
+        --bg-hover: #c8d0ec;
+        --bg-active: #bcc6e8;
+
+        --fg-strong: #0f1230;
+        --fg-default: #2d3260;
+        --fg-muted: #5a6088;
+        --fg-subtle: color-mix(in oklch, var(--fg-muted) 85%, var(--bg-base));
+
+        --accent: #6471f0;
+        --accent-hover: #515fe8;
+        --accent-muted: rgba(100, 113, 240, 0.12);
+        --accent-subtle: rgba(100, 113, 240, 0.06);
+        --accent-border: rgba(100, 113, 240, 0.3);
+
+        --aux: #3aa0ff;
+        --aux-muted: rgba(58, 160, 255, 0.12);
+        --aux-border: rgba(58, 160, 255, 0.3);
+
+        --success: #16a37a;
+        --warning: #a06bff;
+        --warning-muted: rgba(160, 107, 255, 0.12);
+        --danger: #c94060;
+        --danger-muted: rgba(201, 64, 96, 0.07);
+
+        --border-subtle: rgb(15 23 60 / 0.034);
+        --border-default: rgb(15 23 60 / 0.065);
+        --border-emphasis: rgb(15 23 60 / 0.14);
+        --border-strong: rgb(15 23 60 / 0.22);
+
+        --shadow-md: 0 4px 16px -4px rgba(60, 75, 180, 0.1), inset 0 1px 0 rgba(255, 255, 255, 0.5);
+        --shadow-lg: 0 24px 60px -16px rgba(60, 75, 180, 0.2);
+
+        --chart-1: #6471f0;
+        --chart-2: #a06bff;
+        --chart-3: #3aa0ff;
+        --chart-4: #e0497a;
+        --chart-5: #c084fc;
+        --chart-6: #16a37a;
+        --chart-7: #0891b2;
+        --chart-8: #f0abfc;
+
+        color-scheme: light;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        padding: 28px 16px 72px;
+        background:
+          radial-gradient(
+            1100px 520px at 50% -12%,
+            color-mix(in oklch, var(--accent) 7%, transparent),
+            transparent 62%
+          ),
+          var(--bg-base);
+        color: var(--fg-default);
+        font-family: var(--font-sans);
+        font-size: 13px;
+        line-height: 1.6;
+        -webkit-font-smoothing: antialiased;
+      }
+
+      h1,
+      h2,
+      h3,
+      p,
+      ul {
+        margin: 0;
+      }
+
+      button {
+        font-family: inherit;
+      }
+
+      .page {
+        max-width: 1240px;
+        margin: 0 auto;
+      }
+
+      /* ── 页头 ───────────────────────────────────────────────── */
+      .eyebrow {
+        font-size: 11px;
+        font-weight: 600;
+        letter-spacing: 0.08em;
+        color: var(--accent);
+      }
+
+      .page-head h1 {
+        margin: 6px 0 8px;
+        font-size: 22px;
+        font-weight: 700;
+        letter-spacing: -0.01em;
+        color: var(--fg-strong);
+      }
+
+      .lede {
+        max-width: 760px;
+        font-size: 13px;
+        line-height: 1.75;
+        color: var(--fg-muted);
+      }
+
+      .lede strong {
+        color: var(--fg-default);
+        font-weight: 600;
+      }
+
+      .decision {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px 8px;
+        max-width: 860px;
+        margin-top: 10px;
+        padding: 8px 12px;
+        border-radius: 8px;
+        border: 1px solid var(--accent-border);
+        background: var(--accent-subtle);
+        font-size: 12px;
+        line-height: 1.7;
+        color: var(--fg-default);
+      }
+
+      .decision strong {
+        color: var(--fg-strong);
+        font-weight: 600;
+      }
+
+      .decision__tag {
+        font-size: 10px;
+        font-weight: 700;
+        letter-spacing: 0.05em;
+        color: var(--accent);
+      }
+
+      /* ── 工具栏 ─────────────────────────────────────────────── */
+      .toolbar {
+        position: sticky;
+        top: 0;
+        z-index: 20;
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 10px 18px;
+        margin: 18px 0 14px;
+        padding: 10px 2px;
+        background: color-mix(in oklch, var(--bg-base) 92%, transparent);
+        backdrop-filter: blur(10px);
+        border-bottom: 1px solid var(--border-default);
+      }
+
+      .ctrl {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+      }
+
+      .ctrl__label {
+        font-size: 10.5px;
+        font-weight: 600;
+        letter-spacing: 0.04em;
+        color: var(--fg-subtle);
+      }
+
+      .seg {
+        display: inline-flex;
+        gap: 2px;
+        padding: 2px;
+        border-radius: 8px;
+        background: var(--bg-overlay);
+        border: 1px solid var(--border-default);
+      }
+
+      .seg__btn {
+        height: 26px;
+        padding: 0 10px;
+        border: none;
+        border-radius: 6px;
+        background: transparent;
+        color: var(--fg-muted);
+        font-size: 11px;
+        font-weight: 600;
+        white-space: nowrap;
+        cursor: pointer;
+        transition:
+          background var(--dur-micro) var(--ease-micro),
+          color var(--dur-micro) var(--ease-micro);
+      }
+
+      .seg__btn:hover {
+        color: var(--fg-default);
+      }
+
+      .seg__btn.is-on {
+        background: color-mix(in oklch, var(--accent) 14%, var(--bg-overlay));
+        color: var(--accent);
+        box-shadow: inset 0 0 0 1px color-mix(in oklch, var(--accent) 30%, transparent);
+      }
+
+      /* ── 工作区图例 ─────────────────────────────────────────── */
+      .legend {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px 16px;
+        margin-bottom: 18px;
+        padding: 10px 12px;
+        border-radius: 10px;
+        background: var(--bg-raised);
+        border: 1px solid var(--border-default);
+        font-size: 11px;
+        color: var(--fg-muted);
+      }
+
+      .legend__title {
+        font-size: 10.5px;
+        font-weight: 700;
+        letter-spacing: 0.04em;
+        color: var(--fg-default);
+      }
+
+      .legend__item {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        white-space: nowrap;
+      }
+
+      .legend__item code {
+        font-family: var(--font-mono);
+        font-size: 10px;
+        color: var(--fg-subtle);
+      }
+
+      .ws-dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: var(--ws-color);
+        flex-shrink: 0;
+      }
+
+      .ws-dot--empty {
+        background: transparent;
+        border: 1px dashed var(--fg-muted);
+      }
+
+      .ws-tone-1 {
+        --ws-color: var(--chart-1);
+      }
+      .ws-tone-2 {
+        --ws-color: var(--chart-2);
+      }
+      .ws-tone-3 {
+        --ws-color: var(--chart-3);
+      }
+      .ws-tone-4 {
+        --ws-color: var(--chart-4);
+      }
+      .ws-tone-5 {
+        --ws-color: var(--chart-5);
+      }
+      .ws-tone-6 {
+        --ws-color: var(--chart-6);
+      }
+      .ws-tone-7 {
+        --ws-color: var(--chart-7);
+      }
+      .ws-tone-8 {
+        --ws-color: var(--chart-8);
+      }
+
+      /* ── 方案卡片 ───────────────────────────────────────────── */
+      .plans {
+        display: flex;
+        flex-direction: column;
+        gap: 18px;
+      }
+
+      .plan-card {
+        padding: 18px;
+        border-radius: 12px;
+        background: var(--bg-raised);
+        border: 1px solid var(--border-emphasis);
+        box-shadow: var(--shadow-md);
+      }
+
+      .plan-card[hidden] {
+        display: none;
+      }
+
+      .plan-head {
+        display: flex;
+        align-items: flex-start;
+        gap: 12px;
+      }
+
+      .plan-code {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 32px;
+        height: 32px;
+        flex-shrink: 0;
+        border-radius: 9px;
+        border: 1px solid var(--accent-border);
+        background: var(--accent-subtle);
+        color: var(--accent);
+        font-family: var(--font-mono);
+        font-size: 13px;
+        font-weight: 700;
+      }
+
+      .plan-heading {
+        min-width: 0;
+        flex: 1;
+      }
+
+      .plan-title-row {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px 8px;
+      }
+
+      .plan-title-row h2 {
+        font-size: 14px;
+        font-weight: 650;
+        letter-spacing: -0.005em;
+        color: var(--fg-strong);
+      }
+
+      .badge {
+        display: inline-flex;
+        align-items: center;
+        height: 20px;
+        padding: 0 7px;
+        border-radius: 999px;
+        border: 1px solid var(--border-emphasis);
+        background: var(--bg-overlay);
+        color: var(--fg-muted);
+        font-size: 10px;
+        font-weight: 600;
+        white-space: nowrap;
+      }
+
+      .badge--rec {
+        border-color: var(--accent-border);
+        background: var(--accent-muted);
+        color: var(--accent);
+      }
+
+      .plan-desc {
+        margin-top: 5px;
+        font-size: 12px;
+        line-height: 1.7;
+        color: var(--fg-muted);
+      }
+
+      /* ── 预览框（真实顶栏模拟） ─────────────────────────────── */
+      .preview {
+        margin-top: 14px;
+        border-radius: 10px;
+        border: 1px solid var(--border-emphasis);
+        background: var(--bg-base);
+        box-shadow: var(--shadow-md);
+        overflow: hidden;
+      }
+
+      .preview__viewport {
+        width: 100%;
+        transition: width var(--dur-normal) var(--ease-normal);
+      }
+
+      .preview__viewport[data-narrow='true'] {
+        width: 420px;
+        max-width: 100%;
+        margin: 0 auto;
+        border-left: 1px dashed var(--border-emphasis);
+        border-right: 1px dashed var(--border-emphasis);
+      }
+
+      .preview__body {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        height: 88px;
+        padding: 12px 18px;
+        background: var(--bg-base);
+      }
+
+      .mock-msg {
+        height: 10px;
+        border-radius: 5px;
+        background: color-mix(in oklch, var(--fg-default) 7%, transparent);
+      }
+
+      .mock-msg--user {
+        width: 32%;
+        margin-left: auto;
+        background: color-mix(in oklch, var(--accent) 10%, transparent);
+      }
+
+      .mock-msg--ai {
+        width: 60%;
+      }
+
+      .mock-composer {
+        margin-top: auto;
+        height: 26px;
+        border-radius: 8px;
+        background: var(--bg-overlay);
+        border: 1px solid var(--border-default);
+      }
+
+      /* ── 顶栏基础样式（还原 TitlebarTabStrip） ──────────────── */
+      .titlebar {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        height: 36px;
+        min-height: 36px;
+        padding: 0 8px;
+        background: var(--bg-surface);
+        border-bottom: 1px solid var(--border-default);
+        user-select: none;
+      }
+
+      .titlebar__leading {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        flex-shrink: 0;
+        min-width: 0;
+      }
+
+      .titlebar__home {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 28px;
+        height: 28px;
+        border-radius: 8px;
+        color: var(--accent);
+        background: color-mix(in oklch, var(--accent) 12%, transparent);
+        flex-shrink: 0;
+      }
+
+      .titlebar__home svg {
+        width: 15px;
+        height: 15px;
+      }
+
+      .titlebar__project {
+        max-width: 150px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        font-size: 12px;
+        font-weight: 600;
+        letter-spacing: 0.01em;
+        color: var(--fg-muted);
+        cursor: default;
+      }
+
+      .titlebar__divider {
+        width: 1px;
+        height: 18px;
+        background: var(--border-emphasis);
+        flex-shrink: 0;
+      }
+
+      .titlebar__tabs {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        flex: 1;
+        min-width: 0;
+        height: 100%;
+        overflow-x: auto;
+        overflow-y: hidden;
+        scrollbar-width: thin;
+      }
+
+      .titlebar__tabs::-webkit-scrollbar {
+        height: 4px;
+      }
+
+      .titlebar__tabs::-webkit-scrollbar-thumb {
+        background: var(--border-strong);
+        border-radius: 2px;
+      }
+
+      .titlebar__tabs::-webkit-scrollbar-track {
+        background: transparent;
+      }
+
+      .titlebar__overflow {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 24px;
+        height: 24px;
+        padding: 0;
+        flex-shrink: 0;
+        border: 1px solid var(--border-default);
+        border-radius: 6px;
+        background: transparent;
+        color: var(--fg-muted);
+        cursor: default;
+      }
+
+      .titlebar__overflow[hidden] {
+        display: none;
+      }
+
+      .titlebar__overflow svg {
+        width: 12px;
+        height: 12px;
+      }
+
+      .titlebar__actions {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        flex-shrink: 0;
+      }
+
+      .titlebar__action {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 26px;
+        height: 26px;
+        border-radius: 6px;
+        color: var(--fg-muted);
+      }
+
+      .titlebar__action svg {
+        width: 13px;
+        height: 13px;
+      }
+
+      .tabs-empty {
+        padding: 0 8px;
+        font-size: 11px;
+        color: var(--fg-subtle);
+        white-space: nowrap;
+      }
+
+      .preview__viewport[data-narrow='true'] .titlebar__project {
+        display: none;
+      }
+
+      /* ── 标签基础样式（还原 TitlebarTab） ───────────────────── */
+      .tab {
+        position: relative;
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        height: 28px;
+        min-height: 28px;
+        padding: 0 4px 0 10px;
+        flex-shrink: 0;
+        max-width: 280px;
+        border: 1px solid transparent;
+        border-radius: 6px;
+        background: transparent;
+        color: var(--fg-muted);
+        font-size: 12px;
+        font-weight: 500;
+        white-space: nowrap;
+        cursor: pointer;
+        transition:
+          background var(--dur-micro) var(--ease-micro),
+          border-color var(--dur-micro) var(--ease-micro),
+          color var(--dur-micro) var(--ease-micro);
+      }
+
+      .tab[data-active='true'] {
+        border-color: color-mix(in oklch, var(--accent) 30%, transparent);
+        background: color-mix(in oklch, var(--accent) 12%, var(--bg-overlay));
+        color: var(--fg-strong);
+        font-weight: 600;
+      }
+
+      .tab[data-active='false']:hover {
+        border-color: var(--border-emphasis);
+        background: color-mix(in oklch, var(--fg-default) 6%, var(--bg-overlay));
+        color: var(--fg-default);
+      }
+
+      .tab__icon {
+        position: relative;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 16px;
+        height: 16px;
+        flex-shrink: 0;
+        border-radius: 4px;
+        color: var(--fg-muted);
+      }
+
+      .tab__icon svg {
+        width: 11px;
+        height: 11px;
+      }
+
+      .tab__icon[data-active='true'] {
+        background: color-mix(in oklch, var(--accent) 8%, transparent);
+        color: var(--accent);
+      }
+
+      .tab__icon[data-pinned='true'] {
+        color: var(--accent);
+      }
+
+      .tab__icon-emoji {
+        font-size: 12px;
+        line-height: 1;
+      }
+
+      .tab__dot {
+        position: absolute;
+        right: -1px;
+        bottom: -1px;
+        width: 5px;
+        height: 5px;
+        border-radius: 50%;
+      }
+
+      .tab__dot[data-tone='running'] {
+        background: var(--success);
+        box-shadow: 0 0 4px var(--success);
+        animation: pulse-dot 1.5s ease-in-out infinite;
+      }
+
+      .tab__dot[data-tone='paused'] {
+        background: var(--warning);
+      }
+
+      .tab__dot[data-tone='failed'] {
+        background: var(--danger);
+        box-shadow: 0 0 4px var(--danger);
+      }
+
+      .tab__draft-dot {
+        width: 6px;
+        height: 6px;
+        margin: 0 5px;
+        border-radius: 50%;
+        background: var(--fg-muted);
+        opacity: 0.6;
+        flex-shrink: 0;
+      }
+
+      .tab__title {
+        min-width: 0;
+        max-width: 200px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .tab__stream {
+        display: inline-flex;
+        align-items: center;
+        gap: 2px;
+        flex-shrink: 0;
+      }
+
+      .tab__stream i {
+        width: 4px;
+        height: 4px;
+        border-radius: 50%;
+        background: var(--accent);
+        animation: blink-dot 1.2s ease-in-out infinite;
+      }
+
+      .tab__stream i:nth-child(2) {
+        animation-delay: 0.2s;
+      }
+
+      .tab__stream i:nth-child(3) {
+        animation-delay: 0.4s;
+      }
+
+      .tab__close {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 18px;
+        height: 18px;
+        padding: 0;
+        flex-shrink: 0;
+        border: none;
+        border-radius: 4px;
+        background: transparent;
+        color: var(--fg-muted);
+        cursor: pointer;
+        opacity: 0;
+        transition:
+          opacity var(--dur-micro) var(--ease-micro),
+          background var(--dur-micro) var(--ease-micro),
+          color var(--dur-micro) var(--ease-micro);
+      }
+
+      .tab[data-active='true'] .tab__close {
+        opacity: 0.72;
+      }
+
+      .tab:hover .tab__close,
+      .tab__close:focus-visible {
+        opacity: 1;
+      }
+
+      .tab__close:hover {
+        background: color-mix(in oklch, var(--danger) 14%, transparent);
+        color: var(--danger);
+      }
+
+      .tab__close svg {
+        width: 10px;
+        height: 10px;
+      }
+
+      /* 方案 B / D：工作区色点 + 短名后缀 */
+      .tab__ws {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        flex-shrink: 0;
+        min-width: 0;
+        max-width: 96px;
+        margin-left: 2px;
+        font-size: 10px;
+        font-weight: 600;
+        letter-spacing: 0.01em;
+        color: var(--fg-muted);
+      }
+
+      .tab[data-active='true'] .tab__ws {
+        color: var(--fg-default);
+      }
+
+      .tab__ws-dot {
+        width: 7px;
+        height: 7px;
+        flex-shrink: 0;
+        border-radius: 50%;
+        background: var(--ws-color);
+        box-shadow: 0 0 0 2px color-mix(in oklch, var(--ws-color) 16%, transparent);
+      }
+
+      .tab__ws-name {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .tab__ws--unbound {
+        color: var(--fg-subtle);
+        font-weight: 500;
+      }
+
+      .tab__ws-dot--unbound {
+        background: transparent;
+        border: 1px dashed var(--fg-muted);
+        box-shadow: none;
+      }
+
+      .tab__ws-host {
+        flex-shrink: 0;
+        padding: 0 3px;
+        border-radius: 3px;
+        background: var(--aux-muted);
+        color: var(--aux);
+        font-size: 8px;
+        font-weight: 700;
+        letter-spacing: 0.04em;
+        line-height: 12px;
+      }
+
+      /* 方案 A：双行标签（标题 + 工作区副行） */
+      .plan-card[data-plan='a'] .titlebar {
+        height: 44px;
+        min-height: 44px;
+      }
+
+      .plan-card[data-plan='a'] .tab {
+        height: 34px;
+        min-height: 34px;
+        padding: 2px 4px 2px 9px;
+        max-width: 280px;
+      }
+
+      .tab__body {
+        display: flex;
+        flex-direction: column;
+        gap: 1px;
+        min-width: 0;
+        max-width: 200px;
+        flex-shrink: 1;
+      }
+
+      .tab__body .tab__title {
+        max-width: 100%;
+        line-height: 16px;
+      }
+
+      .tab__ws-line {
+        display: inline-flex;
+        align-items: center;
+        gap: 3px;
+        min-width: 0;
+        max-width: 100%;
+        font-size: 10px;
+        font-weight: 500;
+        line-height: 12px;
+        color: var(--fg-muted);
+      }
+
+      .tab[data-active='true'] .tab__ws-line {
+        color: var(--fg-default);
+      }
+
+      .tab__ws-line svg {
+        width: 9px;
+        height: 9px;
+        flex-shrink: 0;
+      }
+
+      .tab__ws-line-name {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .tab__ws-line.is-ssh {
+        color: var(--aux);
+        font-weight: 600;
+      }
+
+      .tab__ws-line.is-unbound {
+        color: var(--fg-subtle);
+      }
+
+      /* 方案 B：标题让位给工作区名，标签整体略放宽 */
+      .plan-card[data-plan='b'] .tab,
+      .plan-card[data-plan='d'] .tab {
+        max-width: 330px;
+      }
+
+      .plan-card[data-plan='b'] .tab__title {
+        max-width: 170px;
+      }
+
+      .plan-card[data-plan='d'] .tab__title {
+        max-width: 150px;
+      }
+
+      /* 方案 C：前置工作区胶囊 */
+      .plan-card[data-plan='c'] .tab {
+        gap: 3px;
+        max-width: 360px;
+        padding: 0 3px 0 8px;
+      }
+
+      .plan-card[data-plan='c'] .tab__title {
+        max-width: 112px;
+      }
+
+      .tab__ws-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 3px;
+        height: 19px;
+        max-width: 96px;
+        min-width: 0;
+        padding: 0 5px;
+        flex-shrink: 0;
+        border: 1px solid color-mix(in oklch, var(--ws-color) 34%, transparent);
+        border-radius: 5px;
+        background: color-mix(in oklch, var(--ws-color) 12%, transparent);
+        color: color-mix(in oklch, var(--ws-color) 70%, var(--fg-strong));
+        font-size: 10px;
+        font-weight: 600;
+        white-space: nowrap;
+      }
+
+      .tab[data-active='true'] .tab__ws-pill {
+        border-color: color-mix(in oklch, var(--ws-color) 48%, transparent);
+        background: color-mix(in oklch, var(--ws-color) 18%, transparent);
+        color: color-mix(in oklch, var(--ws-color) 82%, var(--fg-strong));
+      }
+
+      .tab__ws-pill svg {
+        width: 10px;
+        height: 10px;
+        flex-shrink: 0;
+      }
+
+      .tab__ws-pill-name {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .tab__ws-pill--unbound {
+        border-style: dashed;
+        border-color: var(--border-strong);
+        background: transparent;
+        color: var(--fg-muted);
+      }
+
+      /* 方案 D：按工作区分组 */
+      .tab-groups {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        height: 100%;
+        flex-shrink: 0;
+      }
+
+      .tab-group {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        height: 100%;
+        flex-shrink: 0;
+      }
+
+      .tab-group__head {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        max-width: 110px;
+        padding: 0 2px 0 3px;
+        flex-shrink: 0;
+        font-size: 10px;
+        font-weight: 600;
+        color: var(--fg-muted);
+        white-space: nowrap;
+        cursor: default;
+      }
+
+      .tab-group__dot {
+        width: 7px;
+        height: 7px;
+        flex-shrink: 0;
+        border-radius: 50%;
+        background: var(--ws-color);
+      }
+
+      .tab-group__dot--empty {
+        background: transparent;
+        border: 1px dashed var(--fg-muted);
+      }
+
+      .tab-group__name {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .tab-group__tabs {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+      }
+
+      .tab-group__sep {
+        width: 1px;
+        height: 16px;
+        flex-shrink: 0;
+        background: var(--border-emphasis);
+      }
+
+      .tab--grouped::after {
+        content: '';
+        position: absolute;
+        left: 8px;
+        right: 8px;
+        bottom: 1px;
+        height: 2px;
+        border-radius: 2px;
+        background: var(--ws-color);
+        opacity: 0.55;
+        pointer-events: none;
+      }
+
+      .tab--grouped[data-active='true']::after {
+        opacity: 0.95;
+      }
+
+      .tab-group--unbound .tab--grouped::after {
+        display: none;
+      }
+
+      /* ── 方案说明 ───────────────────────────────────────────── */
+      .plan-notes {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 10px;
+        margin-top: 12px;
+      }
+
+      .note {
+        padding: 10px 12px;
+        border-radius: 8px;
+        background: var(--bg-overlay);
+        border: 1px solid var(--border-default);
+        font-size: 11.5px;
+        line-height: 1.7;
+        color: var(--fg-default);
+      }
+
+      .note h3 {
+        margin-bottom: 4px;
+        font-size: 10.5px;
+        font-weight: 700;
+        letter-spacing: 0.05em;
+      }
+
+      .note--pro h3 {
+        color: var(--success);
+      }
+
+      .note--con h3 {
+        color: var(--warning);
+      }
+
+      .note ul {
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+        padding-left: 14px;
+      }
+
+      .note li::marker {
+        color: var(--fg-subtle);
+      }
+
+      .plan-fit {
+        margin-top: 10px;
+        font-size: 11.5px;
+        color: var(--fg-muted);
+      }
+
+      .plan-fit strong {
+        color: var(--fg-default);
+        font-weight: 600;
+      }
+
+      /* ── 对比表 ─────────────────────────────────────────────── */
+      .compare {
+        margin-top: 26px;
+        padding: 18px;
+        border-radius: 12px;
+        background: var(--bg-raised);
+        border: 1px solid var(--border-emphasis);
+      }
+
+      .compare h2,
+      .spec h2 {
+        font-size: 14px;
+        font-weight: 650;
+        color: var(--fg-strong);
+      }
+
+      .compare__hint {
+        margin-top: 4px;
+        font-size: 11.5px;
+        color: var(--fg-muted);
+      }
+
+      .table-wrap {
+        margin-top: 12px;
+        overflow-x: auto;
+      }
+
+      table {
+        width: 100%;
+        min-width: 820px;
+        border-collapse: collapse;
+        font-size: 11.5px;
+      }
+
+      th {
+        padding: 8px 10px;
+        border-bottom: 1px solid var(--border-emphasis);
+        text-align: left;
+        font-size: 10.5px;
+        font-weight: 700;
+        color: var(--fg-muted);
+        white-space: nowrap;
+      }
+
+      td {
+        padding: 9px 10px;
+        border-bottom: 1px solid var(--border-default);
+        vertical-align: top;
+        line-height: 1.65;
+        color: var(--fg-default);
+      }
+
+      tbody tr:last-child td {
+        border-bottom: none;
+      }
+
+      td strong {
+        color: var(--fg-strong);
+        font-weight: 600;
+      }
+
+      .star {
+        color: var(--accent);
+        font-weight: 700;
+      }
+
+      /* ── 落地备忘 ───────────────────────────────────────────── */
+      .spec {
+        margin-top: 18px;
+        padding: 18px;
+        border-radius: 12px;
+        background: var(--bg-raised);
+        border: 1px solid var(--border-emphasis);
+      }
+
+      .spec ul {
+        display: flex;
+        flex-direction: column;
+        gap: 7px;
+        margin-top: 10px;
+        padding-left: 16px;
+        font-size: 11.5px;
+        line-height: 1.75;
+        color: var(--fg-muted);
+      }
+
+      .spec li::marker {
+        color: var(--accent);
+      }
+
+      .spec strong {
+        color: var(--fg-default);
+        font-weight: 600;
+      }
+
+      .spec code {
+        padding: 1px 4px;
+        border-radius: 4px;
+        background: var(--bg-overlay);
+        font-family: var(--font-mono);
+        font-size: 10.5px;
+        color: var(--fg-default);
+      }
+
+      /* ── 自定义 tooltip（fixed 定位，不被标签栏横向裁剪） ───── */
+      .tooltip {
+        position: fixed;
+        z-index: 100;
+        max-width: 320px;
+        padding: 8px 10px;
+        border-radius: 8px;
+        border: 1px solid var(--border-emphasis);
+        background: var(--bg-elevated);
+        box-shadow: var(--shadow-lg);
+        color: var(--fg-default);
+        font-size: 11px;
+        line-height: 1.6;
+        pointer-events: none;
+        opacity: 0;
+        visibility: hidden;
+        transition: opacity var(--dur-micro) var(--ease-micro);
+      }
+
+      .tooltip.is-on {
+        opacity: 1;
+        visibility: visible;
+      }
+
+      .tip__title {
+        margin-bottom: 4px;
+        font-size: 11.5px;
+        font-weight: 650;
+        color: var(--fg-strong);
+      }
+
+      .tip__row {
+        display: flex;
+        gap: 8px;
+        align-items: baseline;
+      }
+
+      .tip__row > span {
+        flex-shrink: 0;
+        min-width: 34px;
+        color: var(--fg-subtle);
+      }
+
+      .tip__row b {
+        font-weight: 600;
+        color: var(--fg-default);
+      }
+
+      .tip__row code {
+        font-family: var(--font-mono);
+        font-size: 10px;
+        color: var(--fg-muted);
+        word-break: break-all;
+      }
+
+      .tip__ssh {
+        color: var(--aux) !important;
+      }
+
+      /* ── 响应式与动效 ───────────────────────────────────────── */
+      @media (max-width: 720px) {
+        .plan-notes {
+          grid-template-columns: 1fr;
+        }
+      }
+
+      @media (hover: none) {
+        .tab__close {
+          opacity: 0.8;
+        }
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        .tab,
+        .seg__btn,
+        .preview__viewport {
+          transition: none;
+        }
+
+        .tab__dot,
+        .tab__stream i {
+          animation: none;
+        }
+      }
+
+      @keyframes pulse-dot {
+        0%,
+        100% {
+          opacity: 0.3;
+        }
+        50% {
+          opacity: 1;
+        }
+      }
+
+      @keyframes blink-dot {
+        0%,
+        100% {
+          opacity: 0.25;
+        }
+        50% {
+          opacity: 1;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="page">
+      <header class="page-head">
+        <p class="eyebrow">CHAT 顶栏 · 已打开会话标签</p>
+        <h1>给会话标签补上「工作区」标识</h1>
+        <p class="lede">
+          同一个聊天窗口里同时打开多个工作区的会话时，顶部标签目前只有会话图标、标题和状态点。
+          下面用<strong>同一组会话数据</strong>对比 4 套展示方案 ——
+          点击标签切换激活，悬停查看完整路径与 SSH 主机。
+        </p>
+        <p class="decision">
+          <span class="decision__tag">已选定</span>
+          大屏（≥1180px）用 <strong>B · 色点 + 短名后缀</strong>；小屏（≤1179px）用
+          <strong>A · 双行副行</strong>（用纵向空间换横向宽度）。
+        </p>
+      </header>
+
+      <div class="toolbar" role="toolbar" aria-label="演示控制">
+        <div class="ctrl">
+          <span class="ctrl__label">视图</span>
+          <div class="seg" data-seg="view">
+            <button type="button" class="seg__btn is-on" data-value="all" aria-pressed="true">
+              全部方案
+            </button>
+            <button type="button" class="seg__btn" data-value="a" aria-pressed="false">
+              A 双行
+            </button>
+            <button type="button" class="seg__btn" data-value="b" aria-pressed="false">
+              B 色点后缀
+            </button>
+            <button type="button" class="seg__btn" data-value="c" aria-pressed="false">
+              C 胶囊
+            </button>
+            <button type="button" class="seg__btn" data-value="d" aria-pressed="false">
+              D 分组
+            </button>
+          </div>
+        </div>
+        <div class="ctrl">
+          <span class="ctrl__label">场景</span>
+          <div class="seg" data-seg="scenario">
+            <button type="button" class="seg__btn is-on" data-value="standard" aria-pressed="true">
+              标准 · 3 标签
+            </button>
+            <button type="button" class="seg__btn" data-value="crowded" aria-pressed="false">
+              拥挤 · 11 标签
+            </button>
+            <button type="button" class="seg__btn" data-value="narrow" aria-pressed="false">
+              窄屏 · 420px
+            </button>
+          </div>
+        </div>
+        <div class="ctrl">
+          <span class="ctrl__label">主题</span>
+          <div class="seg" data-seg="mode">
+            <button type="button" class="seg__btn is-on" data-value="dark" aria-pressed="true">
+              暗色
+            </button>
+            <button type="button" class="seg__btn" data-value="light" aria-pressed="false">
+              亮色
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div class="legend">
+        <span class="legend__title">工作区图例</span>
+        <span class="legend__item">
+          <span class="ws-dot ws-tone-1"></span>OpenAWork
+          <code>/home/await/project/OpenAWork</code>
+        </span>
+        <span class="legend__item">
+          <span class="ws-dot ws-tone-3"></span>AILinkMarket
+          <code>/home/await/project/AILinkMarket</code>
+        </span>
+        <span class="legend__item">
+          <span class="ws-dot ws-tone-2"></span>docs-site
+          <code>/home/await/project/docs-site</code>
+        </span>
+        <span class="legend__item">
+          <span class="ws-dot ws-tone-4"></span>prod-web
+          <code>SSH · /srv/www/shop</code>
+        </span>
+        <span class="legend__item">
+          <span class="ws-dot ws-tone-6"></span>customer-portal-frontend-rewrite
+          <code>/home/await/project/customer-portal-frontend-rewrite</code>
+        </span>
+        <span class="legend__item"> <span class="ws-dot ws-dot--empty"></span>未绑定工作区 </span>
+      </div>
+
+      <main class="plans">
+        <!-- ── 方案 A ─────────────────────────────────────────── -->
+        <article class="plan-card" data-plan="a">
+          <div class="plan-head">
+            <span class="plan-code">A</span>
+            <div class="plan-heading">
+              <div class="plan-title-row">
+                <h2>双行标签 · 标题 + 工作区副行</h2>
+                <span class="badge badge--rec">小屏采用</span>
+                <span class="badge">顶栏 36 → 44px</span>
+                <span class="badge">标签宽度不变</span>
+              </div>
+              <p class="plan-desc">
+                在会话标题下方常驻一行小号工作区名（带文件夹图标），每个标签都直接写明归属，完全不依赖悬停。
+              </p>
+            </div>
+          </div>
+          <div class="preview">
+            <div class="preview__viewport" data-narrow="false">
+              <div class="preview__slot" data-preview="a"></div>
+              <div class="preview__body" aria-hidden="true">
+                <div class="mock-msg mock-msg--user"></div>
+                <div class="mock-msg mock-msg--ai"></div>
+                <div class="mock-composer"></div>
+              </div>
+            </div>
+          </div>
+          <div class="plan-notes">
+            <div class="note note--pro">
+              <h3>亮点</h3>
+              <ul>
+                <li>每个标签都直读工作区，零学习成本</li>
+                <li>副行 10px 弱化处理，不抢标题层级</li>
+                <li>SSH 主机与「未绑定工作区」都有完整位置</li>
+              </ul>
+            </div>
+            <div class="note note--con">
+              <h3>代价</h3>
+              <ul>
+                <li>顶栏从 36px 加高到 44px，占用聊天区纵向空间</li>
+                <li>标签 28 → 34px，视觉密度更高，标签多时更显拥挤</li>
+              </ul>
+            </div>
+          </div>
+          <p class="plan-fit">
+            <strong>适合</strong
+            >：标签数量不多、希望「扫一眼就知道每个会话在哪个工作区」的默认场景。
+          </p>
+        </article>
+
+        <!-- ── 方案 B ─────────────────────────────────────────── -->
+        <article class="plan-card" data-plan="b">
+          <div class="plan-head">
+            <span class="plan-code">B</span>
+            <div class="plan-heading">
+              <div class="plan-title-row">
+                <h2>工作区色点 + 短名后缀</h2>
+                <span class="badge badge--rec">大屏采用</span>
+                <span class="badge">高度不变</span>
+                <span class="badge">+60~90px/标签</span>
+              </div>
+              <p class="plan-desc">
+                保持单行 36px 顶栏，在标题后追加「色点 +
+                工作区短名」。色点让同工作区标签一眼成组，名字负责直读，超长自动省略。
+              </p>
+            </div>
+          </div>
+          <div class="preview">
+            <div class="preview__viewport" data-narrow="false">
+              <div class="preview__slot" data-preview="b"></div>
+              <div class="preview__body" aria-hidden="true">
+                <div class="mock-msg mock-msg--user"></div>
+                <div class="mock-msg mock-msg--ai"></div>
+                <div class="mock-composer"></div>
+              </div>
+            </div>
+          </div>
+          <div class="plan-notes">
+            <div class="note note--pro">
+              <h3>亮点</h3>
+              <ul>
+                <li>单行不改顶栏高度，标签仍为 28px</li>
+                <li>色点按工作区稳定映射（同工作区同色），多工作区并行时分组感强</li>
+                <li>工作区名 10px 弱于标题，信息层级清晰不抢戏</li>
+                <li>悬停显示完整路径与 SSH 主机</li>
+              </ul>
+            </div>
+            <div class="note note--con">
+              <h3>代价</h3>
+              <ul>
+                <li>每个标签宽约 +60~90px，20+ 标签时横向滚动更早出现</li>
+                <li>工作区超过 8 个时色相会复用，主要靠名字区分</li>
+              </ul>
+            </div>
+          </div>
+          <p class="plan-fit">
+            <strong>适合</strong>：日常多工作区并行，兼顾信息密度与紧凑（建议作为默认方案）。
+          </p>
+        </article>
+
+        <!-- ── 方案 C ─────────────────────────────────────────── -->
+        <article class="plan-card" data-plan="c">
+          <div class="plan-head">
+            <span class="plan-code">C</span>
+            <div class="plan-heading">
+              <div class="plan-title-row">
+                <h2>工作区胶囊 · 前置面包屑</h2>
+                <span class="badge">高度不变</span>
+                <span class="badge">+80~110px/标签</span>
+              </div>
+              <p class="plan-desc">
+                把工作区做成带描边的胶囊放在标题前，形成「工作区 ›
+                会话」的固定阅读顺序，归属信息最醒目。
+              </p>
+            </div>
+          </div>
+          <div class="preview">
+            <div class="preview__viewport" data-narrow="false">
+              <div class="preview__slot" data-preview="c"></div>
+              <div class="preview__body" aria-hidden="true">
+                <div class="mock-msg mock-msg--user"></div>
+                <div class="mock-msg mock-msg--ai"></div>
+                <div class="mock-composer"></div>
+              </div>
+            </div>
+          </div>
+          <div class="plan-notes">
+            <div class="note note--pro">
+              <h3>亮点</h3>
+              <ul>
+                <li>胶囊带色底 + 描边，工作区名比标题更醒目</li>
+                <li>阅读顺序稳定：先看归属，再看会话</li>
+                <li>SSH 用微标、未绑定用虚线胶囊，状态直接可辨</li>
+              </ul>
+            </div>
+            <div class="note note--con">
+              <h3>代价</h3>
+              <ul>
+                <li>每个标签宽约 +80~110px，拥挤场景横向溢出最快</li>
+                <li>视觉重量接近标题，标签多时整条顶栏会偏「花」</li>
+                <li>标题可用宽度被压缩，长标题更早截断</li>
+              </ul>
+            </div>
+          </div>
+          <p class="plan-fit">
+            <strong>适合</strong>：工作区归属比会话标题更重要、标签数量较少的场景。
+          </p>
+        </article>
+
+        <!-- ── 方案 D ─────────────────────────────────────────── -->
+        <article class="plan-card" data-plan="d">
+          <div class="plan-head">
+            <span class="plan-code">D</span>
+            <div class="plan-heading">
+              <div class="plan-title-row">
+                <h2>按工作区分组 · 组头 + 色条</h2>
+                <span class="badge">高度不变</span>
+                <span class="badge">组头 +40~60px</span>
+                <span class="badge">改动最大</span>
+              </div>
+              <p class="plan-desc">
+                标签按工作区聚合，每组前放工作区小标，组内标签底部带同色色条，组间竖线分隔 ——
+                结构上直接表达归属。
+              </p>
+            </div>
+          </div>
+          <div class="preview">
+            <div class="preview__viewport" data-narrow="false">
+              <div class="preview__slot" data-preview="d"></div>
+              <div class="preview__body" aria-hidden="true">
+                <div class="mock-msg mock-msg--user"></div>
+                <div class="mock-msg mock-msg--ai"></div>
+                <div class="mock-composer"></div>
+              </div>
+            </div>
+          </div>
+          <div class="plan-notes">
+            <div class="note note--pro">
+              <h3>亮点</h3>
+              <ul>
+                <li>同工作区会话聚在一起，组头只出现一次，不重复文字</li>
+                <li>组内标签底部色条强化分组，扫视成本低</li>
+                <li>与现有「置顶工作区整组前置」排序天然契合</li>
+              </ul>
+            </div>
+            <div class="note note--con">
+              <h3>代价</h3>
+              <ul>
+                <li>每组增加 40~60px 组头宽度，单会话组反而更占地方</li>
+                <li>改动最大：分组渲染、拖拽重排、全部标签菜单都要适配</li>
+                <li>不同工作区被强制分开，按最近使用排序的直观性下降</li>
+              </ul>
+            </div>
+          </div>
+          <p class="plan-fit">
+            <strong>适合</strong>：同时打开多个工作区、每个工作区有多个会话的重度场景。
+          </p>
+        </article>
+      </main>
+
+      <section class="compare">
+        <h2>横向对比</h2>
+        <p class="compare__hint">同一组数据、同一套顶栏约束下的取舍一览。</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>方案</th>
+                <th>工作区名直读</th>
+                <th>标签宽度成本</th>
+                <th>顶栏高度</th>
+                <th>同工作区分组感</th>
+                <th>实现改动</th>
+                <th>适合</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>A 双行副标</strong> <span class="star">小屏</span></td>
+                <td>每个标签 ✓</td>
+                <td>基本不变</td>
+                <td>36 → 44px</td>
+                <td>弱（仅文字）</td>
+                <td>中</td>
+                <td>标签少、要完整信息</td>
+              </tr>
+              <tr>
+                <td><strong>B 色点 + 后缀</strong> <span class="star">大屏 ★</span></td>
+                <td>每个标签 ✓</td>
+                <td>+60~90px</td>
+                <td>36px</td>
+                <td>强（色点）</td>
+                <td>小</td>
+                <td>日常默认</td>
+              </tr>
+              <tr>
+                <td><strong>C 工作区胶囊</strong></td>
+                <td>每个标签 ✓✓</td>
+                <td>+80~110px</td>
+                <td>36px</td>
+                <td>中</td>
+                <td>小</td>
+                <td>归属最重要、标签少</td>
+              </tr>
+              <tr>
+                <td><strong>D 工作区分组</strong></td>
+                <td>组头 ✓，组内继承</td>
+                <td>组头 +40~60px</td>
+                <td>36px</td>
+                <td>最强（结构分组）</td>
+                <td>大</td>
+                <td>多工作区重度并行</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="spec">
+        <h2>落地备忘（已选定：大屏 B / 小屏 A）</h2>
+        <ul>
+          <li>
+            <strong>响应式组合</strong>：<code>TitlebarTabStrip</code> 以
+            <code>MEDIA.belowDesktop</code>（≤1179px）切换布局 —— 大屏渲染「色点 + 短名后缀」
+            （<code>workspaceLayout='inline'</code>），小屏渲染双行副行（<code>workspaceLayout='stacked'</code>，顶栏
+            36 → 44px）。色调用 <code>resolveWorkspaceTone</code> 按工作区键哈希到
+            <code>--chart-1..8</code>。
+          </li>
+          <li>
+            <strong>Team 标签同步</strong>：<code>TeamTitlebarTabs</code> 复用同一套
+            <code>TitlebarTab</code> 工作区 props 与布局档位（大屏色点 +
+            短名、小屏双行副行），工作区取团队会话的 <code>workspacePath</code>；≤640
+            的双层标题栏高度随双行标签加高（64 → 74px）。
+          </li>
+          <li>
+            <strong>数据现成</strong>：<code>TitlebarTabStrip</code> 的
+            <code>tabWorkspaces</code> 已为每个标签解析出 <code>{ key, label }</code>（<code
+              >getWorkspaceGroupKey</code
+            >
+            / <code>resolveWorkspaceDisplayName</code>，覆盖别名与 SSH
+            维度），目前只供右键菜单使用，可直接复用到标签渲染。
+          </li>
+          <li>
+            <strong>颜色映射</strong>：用 <code>key</code> 哈希到 8
+            个主题色（<code>--chart-1..8</code>），同一工作区恒定同色，深浅主题自动跟随 token。
+          </li>
+          <li>
+            <strong>完整信息</strong>：悬停 tooltip 显示工作区名 + 完整路径（+ SSH
+            主机）；未绑定统一显示「未绑定工作区」。
+          </li>
+          <li>
+            <strong>草稿标签</strong>：<code>type === 'draft'</code> 有 <code>workspacePath</code>
+            时归入对应工作区，否则归入「未绑定」。
+          </li>
+          <li>
+            <strong>无障碍</strong>：标签 <code>aria-label</code> 与 tooltip 需包含工作区名；方案 B
+            的色点只做辅助编码，不单独承载语义。
+          </li>
+        </ul>
+      </section>
+    </div>
+
+    <div id="tooltip" class="tooltip" role="tooltip"></div>
+
+    <script>
+      (function () {
+        'use strict';
+
+        var ICONS = {
+          home: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/><path d="M9 21v-6h6v6"/></svg>',
+          folder:
+            '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>',
+          code: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>',
+          chat: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>',
+          pin: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="17" x2="12" y2="22"/><path d="M5 17H19V15L17 9V4H18V2H6V4H7V9L5 15V17Z"/></svg>',
+          close:
+            '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>',
+          more: '<svg viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/></svg>',
+          sliders:
+            '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="4" y1="8" x2="20" y2="8"/><circle cx="9" cy="8" r="2"/><line x1="4" y1="16" x2="20" y2="16"/><circle cx="15" cy="16" r="2"/></svg>',
+          sun: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>',
+        };
+
+        var WORKSPACES = {
+          openawork: { name: 'OpenAWork', path: '/home/await/project/OpenAWork', tone: 1 },
+          ailink: { name: 'AILinkMarket', path: '/home/await/project/AILinkMarket', tone: 3 },
+          docs: { name: 'docs-site', path: '/home/await/project/docs-site', tone: 2 },
+          prodweb: {
+            name: 'prod-web',
+            path: '/srv/www/shop',
+            tone: 4,
+            ssh: 'SSH · prod-web',
+          },
+          portal: {
+            name: 'customer-portal-frontend-rewrite',
+            path: '/home/await/project/customer-portal-frontend-rewrite',
+            tone: 6,
+          },
+        };
+
+        var SCENARIOS = {
+          standard: {
+            tabs: [
+              {
+                id: 't1',
+                title: '修复 SSH 密钥认证 500 问题',
+                ws: 'openawork',
+                mode: 'coding',
+                status: 'running',
+                streaming: true,
+              },
+              { id: 't4', title: '部署脚本梳理', ws: 'prodweb', mode: 'chat', status: 'failed' },
+              { id: 't5', title: '新会话', ws: null, draft: true },
+            ],
+          },
+          crowded: {
+            tabs: [
+              {
+                id: 't1',
+                title: '修复 SSH 密钥认证 500 问题',
+                ws: 'openawork',
+                mode: 'coding',
+                status: 'running',
+                streaming: true,
+              },
+              {
+                id: 't2',
+                title: '会话运行时并发控制改造',
+                ws: 'openawork',
+                mode: 'coding',
+                status: 'running',
+                pinned: true,
+              },
+              {
+                id: 't3',
+                title: '支付回调幂等重构',
+                ws: 'ailink',
+                mode: 'coding',
+                status: 'paused',
+              },
+              { id: 't4', title: '结算页对账导出', ws: 'ailink', mode: 'chat', status: 'idle' },
+              { id: 't5', title: '文档站侧栏重排', ws: 'docs', icon: '📝', status: 'idle' },
+              { id: 't6', title: '部署脚本梳理', ws: 'prodweb', mode: 'chat', status: 'failed' },
+              {
+                id: 't7',
+                title: 'Nginx 灰度切流排查',
+                ws: 'prodweb',
+                mode: 'coding',
+                status: 'running',
+              },
+              { id: 't8', title: '客户门户重构一期', ws: 'portal', mode: 'coding', status: 'idle' },
+              { id: 't9', title: '客户门户设计走查', ws: 'portal', mode: 'chat', status: 'idle' },
+              { id: 't10', title: '周报整理', ws: null, mode: 'chat', status: 'idle' },
+              { id: 't11', title: '新会话', ws: null, draft: true },
+            ],
+          },
+          narrow: {
+            tabs: [
+              {
+                id: 't1',
+                title: '修复 SSH 密钥认证 500 问题',
+                ws: 'openawork',
+                mode: 'coding',
+                status: 'running',
+                streaming: true,
+              },
+              {
+                id: 't2',
+                title: '支付回调幂等重构',
+                ws: 'ailink',
+                mode: 'coding',
+                status: 'paused',
+              },
+              { id: 't4', title: '部署脚本梳理', ws: 'prodweb', mode: 'chat', status: 'failed' },
+              { id: 't5', title: '新会话', ws: null, draft: true },
+            ],
+          },
+        };
+
+        var STATUS_LABEL = {
+          idle: '空闲',
+          running: '运行中',
+          paused: '等待审批',
+          failed: '上一轮失败',
+        };
+
+        var PLAN_IDS = ['a', 'b', 'c', 'd'];
+
+        var state = {
+          view: 'all',
+          scenario: 'standard',
+          activeTabId: 't1',
+          closed: new Set(),
+        };
+
+        var tooltip = document.getElementById('tooltip');
+        var tipFor = null;
+
+        function esc(value) {
+          return String(value).replace(/[&<>"']/g, function (ch) {
+            return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch];
+          });
+        }
+
+        function currentTabs() {
+          return SCENARIOS[state.scenario].tabs;
+        }
+
+        function visibleTabs() {
+          return currentTabs().filter(function (tab) {
+            return !state.closed.has(tab.id);
+          });
+        }
+
+        function wsOf(tab) {
+          return tab.ws ? WORKSPACES[tab.ws] : null;
+        }
+
+        function wsColor(tab) {
+          var ws = wsOf(tab);
+          return ws ? 'var(--chart-' + ws.tone + ')' : 'var(--fg-muted)';
+        }
+
+        function wsTipHTML(ws) {
+          if (!ws) {
+            return (
+              '<div class="tip__title">未绑定工作区</div>' +
+              '<div class="tip__row"><span>说明</span><b>会话尚未绑定工作区</b></div>'
+            );
+          }
+          return (
+            '<div class="tip__title">' +
+            esc(ws.name) +
+            '</div>' +
+            '<div class="tip__row"><span>路径</span><code>' +
+            esc(ws.path) +
+            '</code></div>' +
+            (ws.ssh
+              ? '<div class="tip__row"><span>主机</span><b class="tip__ssh">' +
+                esc(ws.ssh) +
+                '</b></div>'
+              : '')
+          );
+        }
+
+        function tabTipHTML(tab) {
+          var ws = wsOf(tab);
+          return (
+            '<div class="tip__title">' +
+            esc(tab.title) +
+            '</div>' +
+            '<div class="tip__row"><span>工作区</span><b>' +
+            (ws ? esc(ws.name) : '未绑定') +
+            '</b></div>' +
+            (ws
+              ? '<div class="tip__row"><span>路径</span><code>' + esc(ws.path) + '</code></div>'
+              : '') +
+            (ws && ws.ssh
+              ? '<div class="tip__row"><span>主机</span><b class="tip__ssh">' +
+                esc(ws.ssh) +
+                '</b></div>'
+              : '') +
+            '<div class="tip__row"><span>状态</span><b>' +
+            (STATUS_LABEL[tab.status || 'idle'] || '空闲') +
+            '</b></div>'
+          );
+        }
+
+        function renderIcon(tab, active) {
+          if (tab.draft) {
+            return '<span class="tab__draft-dot" aria-hidden="true"></span>';
+          }
+          var glyph;
+          if (tab.pinned) {
+            glyph = ICONS.pin;
+          } else if (tab.icon) {
+            glyph = '<span class="tab__icon-emoji" aria-hidden="true">' + esc(tab.icon) + '</span>';
+          } else if (tab.mode === 'coding') {
+            glyph = ICONS.code;
+          } else {
+            glyph = ICONS.chat;
+          }
+          var dot =
+            tab.status && tab.status !== 'idle'
+              ? '<span class="tab__dot" data-tone="' + tab.status + '"></span>'
+              : '';
+          return (
+            '<span class="tab__icon" data-active="' +
+            active +
+            '" data-pinned="' +
+            (tab.pinned ? 'true' : 'false') +
+            '" aria-hidden="true">' +
+            glyph +
+            dot +
+            '</span>'
+          );
+        }
+
+        function renderWsSegment(tab, plan) {
+          var ws = wsOf(tab);
+
+          if (plan === 'a') {
+            var cls = ws ? (ws.ssh ? ' is-ssh' : '') : ' is-unbound';
+            var label = ws ? (ws.ssh ? ws.ssh : ws.name) : '未绑定工作区';
+            return (
+              '<span class="tab__ws-line' +
+              cls +
+              '">' +
+              ICONS.folder +
+              '<span class="tab__ws-line-name">' +
+              esc(label) +
+              '</span></span>'
+            );
+          }
+
+          if (plan === 'b') {
+            if (!ws) {
+              return (
+                '<span class="tab__ws tab__ws--unbound">' +
+                '<span class="tab__ws-dot tab__ws-dot--unbound"></span>' +
+                '<span class="tab__ws-name">未绑定</span></span>'
+              );
+            }
+            return (
+              '<span class="tab__ws">' +
+              '<span class="tab__ws-dot"></span>' +
+              (ws.ssh ? '<span class="tab__ws-host">SSH</span>' : '') +
+              '<span class="tab__ws-name">' +
+              esc(ws.name) +
+              '</span></span>'
+            );
+          }
+
+          if (plan === 'c') {
+            if (!ws) {
+              return (
+                '<span class="tab__ws-pill tab__ws-pill--unbound">' +
+                ICONS.folder +
+                '<span class="tab__ws-pill-name">未绑定</span></span>'
+              );
+            }
+            return (
+              '<span class="tab__ws-pill">' +
+              ICONS.folder +
+              (ws.ssh ? '<span class="tab__ws-host">SSH</span>' : '') +
+              '<span class="tab__ws-pill-name">' +
+              esc(ws.name) +
+              '</span></span>'
+            );
+          }
+
+          return '';
+        }
+
+        function renderTab(tab, plan) {
+          var active = tab.id === state.activeTabId;
+          var ws = wsOf(tab);
+          var title = '<span class="tab__title">' + esc(tab.title) + '</span>';
+          var stream = tab.streaming
+            ? '<span class="tab__stream" aria-label="正在生成"><i></i><i></i><i></i></span>'
+            : '';
+          var close =
+            '<button type="button" class="tab__close" aria-label="关闭标签" data-close="' +
+            esc(tab.id) +
+            '">' +
+            ICONS.close +
+            '</button>';
+          var inner;
+
+          if (plan === 'a') {
+            inner =
+              renderIcon(tab, active) +
+              '<span class="tab__body">' +
+              title +
+              renderWsSegment(tab, 'a') +
+              '</span>' +
+              stream +
+              close;
+          } else if (plan === 'c') {
+            inner = renderIcon(tab, active) + renderWsSegment(tab, 'c') + title + stream + close;
+          } else {
+            inner = renderIcon(tab, active) + title + renderWsSegment(tab, plan) + stream + close;
+          }
+
+          var wsLabel = ws ? ws.name : '未绑定工作区';
+          var aria =
+            tab.title +
+            ' · 工作区：' +
+            wsLabel +
+            ' · ' +
+            (STATUS_LABEL[tab.status || 'idle'] || '空闲');
+
+          return (
+            '<div class="' +
+            (plan === 'd' ? 'tab tab--grouped' : 'tab') +
+            '" role="tab" aria-selected="' +
+            active +
+            '" aria-label="' +
+            esc(aria) +
+            '" data-active="' +
+            active +
+            '" data-tab-id="' +
+            esc(tab.id) +
+            '" data-tip="' +
+            esc(tabTipHTML(tab)) +
+            '" style="--ws-color:' +
+            wsColor(tab) +
+            '">' +
+            inner +
+            '</div>'
+          );
+        }
+
+        function renderGroups(tabs) {
+          var groups = [];
+          var byKey = new Map();
+          for (var i = 0; i < tabs.length; i += 1) {
+            var tab = tabs[i];
+            var key = tab.ws || '__unbound__';
+            if (!byKey.has(key)) {
+              var group = { key: key, ws: wsOf(tab), tabs: [] };
+              byKey.set(key, group);
+              groups.push(group);
+            }
+            byKey.get(key).tabs.push(tab);
+          }
+          groups.sort(function (a, b) {
+            return (a.key === '__unbound__' ? 1 : 0) - (b.key === '__unbound__' ? 1 : 0);
+          });
+
+          var html = groups
+            .map(function (group, index) {
+              var ws = group.ws;
+              var head = ws
+                ? '<span class="tab-group__head" style="--ws-color: var(--chart-' +
+                  ws.tone +
+                  ')" data-tip="' +
+                  esc(wsTipHTML(ws)) +
+                  '"><span class="tab-group__dot"></span><span class="tab-group__name">' +
+                  esc(ws.name) +
+                  '</span></span>'
+                : '<span class="tab-group__head" data-tip="' +
+                  esc(wsTipHTML(null)) +
+                  '"><span class="tab-group__dot tab-group__dot--empty"></span><span class="tab-group__name">未绑定</span></span>';
+              var tabsHtml = group.tabs
+                .map(function (t) {
+                  return renderTab(t, 'd');
+                })
+                .join('');
+              return (
+                (index > 0 ? '<span class="tab-group__sep" aria-hidden="true"></span>' : '') +
+                '<div class="tab-group' +
+                (ws ? '' : ' tab-group--unbound') +
+                '">' +
+                head +
+                '<div class="tab-group__tabs">' +
+                tabsHtml +
+                '</div></div>'
+              );
+            })
+            .join('');
+          return '<div class="tab-groups">' + html + '</div>';
+        }
+
+        function renderTitlebar(plan) {
+          var tabs = visibleTabs();
+          var body;
+          if (tabs.length === 0) {
+            body = '<span class="tabs-empty">没有已打开的会话</span>';
+          } else if (plan === 'd') {
+            body = renderGroups(tabs);
+          } else {
+            body = tabs
+              .map(function (tab) {
+                return renderTab(tab, plan);
+              })
+              .join('');
+          }
+
+          return (
+            '<div class="titlebar" role="group" aria-label="工作台顶部栏">' +
+            '<div class="titlebar__leading">' +
+            '<span class="titlebar__home" aria-hidden="true">' +
+            ICONS.home +
+            '</span>' +
+            '<span class="titlebar__project" data-tip="' +
+            esc(wsTipHTML(WORKSPACES.openawork)) +
+            '">OpenAWork</span>' +
+            '</div>' +
+            '<span class="titlebar__divider" aria-hidden="true"></span>' +
+            '<div class="titlebar__tabs" role="tablist" aria-label="Chat 会话标签">' +
+            body +
+            '</div>' +
+            '<button type="button" class="titlebar__overflow" aria-label="全部标签" data-tip="全部标签（溢出时收纳）" hidden>' +
+            ICONS.more +
+            '</button>' +
+            '<span class="titlebar__divider" aria-hidden="true"></span>' +
+            '<div class="titlebar__actions" aria-hidden="true">' +
+            '<span class="titlebar__action">' +
+            ICONS.sliders +
+            '</span>' +
+            '<span class="titlebar__action">' +
+            ICONS.sun +
+            '</span>' +
+            '</div>' +
+            '</div>'
+          );
+        }
+
+        function ensureActiveExists() {
+          var tabs = visibleTabs();
+          var hasActive = tabs.some(function (tab) {
+            return tab.id === state.activeTabId;
+          });
+          if (!hasActive) {
+            state.activeTabId = tabs.length > 0 ? tabs[0].id : null;
+          }
+        }
+
+        function hideTip() {
+          tipFor = null;
+          tooltip.classList.remove('is-on');
+        }
+
+        function measureOverflow() {
+          document.querySelectorAll('.titlebar').forEach(function (bar) {
+            var list = bar.querySelector('.titlebar__tabs');
+            var btn = bar.querySelector('.titlebar__overflow');
+            if (!list || !btn) return;
+            btn.hidden = list.scrollWidth <= list.clientWidth + 1;
+          });
+        }
+
+        function renderPreviews() {
+          hideTip();
+          ensureActiveExists();
+
+          var narrow = state.scenario === 'narrow';
+          document.querySelectorAll('.preview__viewport').forEach(function (vp) {
+            vp.dataset.narrow = narrow ? 'true' : 'false';
+          });
+
+          PLAN_IDS.forEach(function (plan) {
+            var slot = document.querySelector('[data-preview="' + plan + '"]');
+            if (slot) {
+              slot.innerHTML = renderTitlebar(plan);
+            }
+          });
+
+          document.querySelectorAll('.plan-card').forEach(function (card) {
+            card.hidden = state.view !== 'all' && card.dataset.plan !== state.view;
+          });
+
+          requestAnimationFrame(measureOverflow);
+        }
+
+        function syncSeg(kind, value) {
+          var seg = document.querySelector('[data-seg="' + kind + '"]');
+          if (!seg) return;
+          seg.querySelectorAll('.seg__btn').forEach(function (btn) {
+            var on = btn.dataset.value === value;
+            btn.classList.toggle('is-on', on);
+            btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+          });
+        }
+
+        function positionTip(el) {
+          var rect = el.getBoundingClientRect();
+          var tw = tooltip.offsetWidth;
+          var th = tooltip.offsetHeight;
+          var left = rect.left + rect.width / 2 - tw / 2;
+          left = Math.max(8, Math.min(left, window.innerWidth - tw - 8));
+          var top = rect.bottom + 8;
+          if (top + th > window.innerHeight - 8) {
+            top = rect.top - th - 8;
+          }
+          tooltip.style.left = left + 'px';
+          tooltip.style.top = Math.max(8, top) + 'px';
+        }
+
+        document.addEventListener('click', function (event) {
+          var segBtn = event.target.closest('.seg__btn');
+          if (segBtn) {
+            var seg = segBtn.closest('[data-seg]');
+            if (!seg) return;
+            var kind = seg.dataset.seg;
+            var value = segBtn.dataset.value;
+            if (kind === 'view') {
+              state.view = value;
+            } else if (kind === 'scenario') {
+              state.scenario = value;
+              state.closed.clear();
+            } else if (kind === 'mode') {
+              document.documentElement.dataset.mode = value;
+            }
+            syncSeg(kind, value);
+            renderPreviews();
+            return;
+          }
+
+          var closeBtn = event.target.closest('[data-close]');
+          if (closeBtn) {
+            state.closed.add(closeBtn.dataset.close);
+            renderPreviews();
+            return;
+          }
+
+          var tab = event.target.closest('.tab');
+          if (tab) {
+            state.activeTabId = tab.dataset.tabId;
+            renderPreviews();
+          }
+        });
+
+        document.addEventListener('mouseover', function (event) {
+          var el = event.target.closest('[data-tip]');
+          if (!el || el === tipFor) return;
+          tipFor = el;
+          tooltip.innerHTML = el.dataset.tip;
+          tooltip.classList.add('is-on');
+          positionTip(el);
+        });
+
+        document.addEventListener('mouseout', function (event) {
+          var el = event.target.closest('[data-tip]');
+          if (!el || el !== tipFor) return;
+          if (event.relatedTarget && el.contains(event.relatedTarget)) return;
+          hideTip();
+        });
+
+        window.addEventListener('scroll', hideTip, true);
+        window.addEventListener('resize', hideTip);
+
+        renderPreviews();
+      })();
+    </script>
+  </body>
+</html>

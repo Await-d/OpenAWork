@@ -91,13 +91,13 @@
 
 ### 3.1 开关
 
-| 环境变量                            | 作用                                                                                                               |
-| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| `OPENAWORK_BROWSER_LIVE=1`          | 只启用浏览器实时预览（Web / 服务器部署推荐）                                                                       |
-| `DESKTOP_AUTOMATION=1`              | 兼容别名；桌面端 sidecar 一直注入它，同时会启用 Agent 的 `desktop_automation` 工具（Web / 服务器部署也可显式开启） |
-| `BROWSER_LIVE_IDLE_TTL_MS`          | 会话空闲回收毫秒数，默认 `120000`                                                                                  |
-| `BROWSER_LIVE_FRAME_ACK_TIMEOUT_MS` | 单帧 ack watchdog **上限**毫秒数，默认 `4000`（实测往返低时自动收紧）                                              |
-| `OPENAWORK_BROWSER_HEADED=1`        | 调试浏览器以有头（可见窗口）启动，默认无头；访问 Cloudflare 等风控站点时用于通过挑战页，需要桌面环境 / DISPLAY     |
+| 环境变量                            | 作用                                                                                                             |
+| ----------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| `OPENAWORK_BROWSER_LIVE=1`          | 只启用浏览器实时预览（可在 `DESKTOP_AUTOMATION=0` 时单独使用）                                                   |
+| `DESKTOP_AUTOMATION`                | 兼容别名，仅控制实时预览（默认开启；设为 `0` 可关闭）；`desktop_automation` 工具由插件开关与 Chromium 可用性控制 |
+| `BROWSER_LIVE_IDLE_TTL_MS`          | 会话空闲回收毫秒数，默认 `120000`                                                                                |
+| `BROWSER_LIVE_FRAME_ACK_TIMEOUT_MS` | 单帧 ack watchdog **上限**毫秒数，默认 `4000`（实测往返低时自动收紧）                                            |
+| `OPENAWORK_BROWSER_HEADED=1`        | 调试浏览器以有头（可见窗口）启动，默认无头；访问 Cloudflare 等风控站点时用于通过挑战页，需要桌面环境 / DISPLAY   |
 
 浏览器上下文状态（cookies / localStorage）按「用户 + 会话作用域」持久化到
 `<网关数据目录>/browser-live/profiles/<hash>.json`（0600）：关闭会话时原子写回，下次同作用域
@@ -106,9 +106,9 @@
 关闭时 `GET /browser-live/status` 返回 `available: false` + disabled-runtime reason，
 前端显示开关提示（见 §4），面板自动留在 iframe 回退。
 
-两个开关是**能力分级**而非等价关系：只开 `OPENAWORK_BROWSER_LIVE` 不会启用
-`desktop_automation`（写操作面：goto / click / type / evaluate），此时该工具**不会出现在
-工具面上**；反过来 `DESKTOP_AUTOMATION=1` 会连带启用实时预览。
+`desktop_automation` 工具已与实时预览开关解耦：是否注入工具只由设置 → 插件开关与运行
+机器上的 Chromium 可用性决定；`OPENAWORK_BROWSER_LIVE` / `DESKTOP_AUTOMATION` 仅控制
+浏览器实时预览。
 
 ### 3.2 浏览器解析顺序（只探测，不启动浏览器）
 
@@ -155,6 +155,14 @@ npx playwright install chromium
 `desktop_automation` 工具与实时预览共用**同一套浏览器底座**（同一个 `DesktopBrowserAutomation`、同一份 `probeLiveBrowserAvailability()` 探测），因此注入一次、两处同时生效——这与宿主是不是桌面端无关。
 以 `bun run --filter @openAwork/agent-gateway dev` 独立跑网关时不会注入，Playwright 按自身
 平台默认目录（如 `~/.cache/ms-playwright`）解析，也可以自己 export 该变量覆盖。
+
+网关启动早期（`gateway.browser-browsers-path`，必须先于任何 browser-automation / Playwright
+动态 import——Playwright 在模块首次求值时固定 registry 目录）会对已配置的
+`PLAYWRIGHT_BROWSERS_PATH` 做一次 500ms 有界可达性检查：若路径不可达（失效的
+autofs / NFS 挂载导致 `stat` 阻塞、设备错误、或指向文件而非目录），回退到
+`<gateway 数据目录>/browsers` 并写回环境变量，同时记一条 warn 日志。路径不存在
+（`ENOENT`）不算不可达，保留原值交给安装器创建。这样可避免失效挂载让状态接口一直落到
+`probe-failed`。
 
 ### 3.5 验证
 

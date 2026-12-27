@@ -143,7 +143,7 @@ GET /sessions/:sessionId/turns?limit=60&before=<cursor>
 - 台账的 `ordinal` 是**真实轮次号**，与输入框下方统计栏的「服务端完整轮数」同源；
   但台账摘要来自服务端 text part（压平 + 截断 280 字符），消息被就地编辑后条上文案
   要等下次台账刷新才更新。
-- 目前只在 chat 侧接入；team 会话未挂载（虽复用同一 hook）。
+- chat 与 team 均已接入（team 的轮次列表由本地 `messages` 中的 user 消息派生，暂无服务端轮次台账的分页能力）。
 
 ## 回归
 

@@ -54,8 +54,10 @@ iframeWindow.document.head.appendChild(script);
 
 3. 重启网关。前端会自动接线：`useBrowserLiveWiring` 把 CDP 下行的 `console` / `network` 信封映射成与控制台面板完全相同的 `ConsoleEntry` 模型，无需额外操作。
 
-> `OPENAWORK_BROWSER_LIVE` 与 `DESKTOP_AUTOMATION` 是两个独立开关（判定见 `isBrowserLiveEnabled`）：
-> 前者只开实时预览；后者是桌面端历史变量，会**同时**启用 Agent 的 `desktop_automation` 工具（`goto` / `click` / `type` / `screenshot` …）并跳过 `/docs` 交互式 API 文档。**只想要跨域控制台就用 `OPENAWORK_BROWSER_LIVE`**，不要为了控制台去开 `DESKTOP_AUTOMATION`。
+> `OPENAWORK_BROWSER_LIVE` 与 `DESKTOP_AUTOMATION` 只影响浏览器实时预览；`desktop_automation`
+> 工具（`goto` / `click` / `type` / `screenshot` …）已与它们解耦，只由设置 → 插件开关与
+> Chromium 可用性控制。**只想要跨域控制台就用 `OPENAWORK_BROWSER_LIVE`**，不需要开启
+> `DESKTOP_AUTOMATION`。
 
 ### 方案 2：本地开发直接用 localhost 访问
 

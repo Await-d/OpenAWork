@@ -46,7 +46,7 @@ OPENAWORK_WEB_DIST=/绝对路径/web-dist
 PLAYWRIGHT_BROWSERS_PATH=/home/你的用户名/.local/share/OpenAWork/native-gateway/browsers
 ```
 
-如果使用已安装的系统 Chromium，可设置 `OPENAWORK_BROWSER_PATH=/绝对路径/chromium`。开启实时预览只需 `OPENAWORK_BROWSER_LIVE=1`；`DESKTOP_AUTOMATION=1` 还会启用桌面自动化工具，不是实时预览的必要条件。
+如果使用已安装的系统 Chromium，可设置 `OPENAWORK_BROWSER_PATH=/绝对路径/chromium`。实时预览默认开启，也可用 `OPENAWORK_BROWSER_LIVE=1` 显式开启；`desktop_automation` 工具由设置 → 插件开关与 Chromium 可用性控制，不再受 `DESKTOP_AUTOMATION` 门控。
 
 主流程已完成构建和浏览器安装时，可执行：
 
