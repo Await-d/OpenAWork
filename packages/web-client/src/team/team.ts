@@ -535,6 +535,24 @@ export interface TeamRuntimeDiagnostics {
   };
 }
 
+export interface TeamRuntimePlanningProgressRecord {
+  handoffId: string;
+  fromSessionId: string;
+  sessionId: string;
+  layer: 'pm1' | 'pm2';
+  stage: string;
+  stageLabel: string;
+  status: 'calling' | 'retrying';
+  attempt: number;
+  stageStartedAt: number;
+  attemptStartedAt: number;
+  heartbeatAt: number;
+  retryAt?: number;
+  retryDelayMs?: number;
+  reason?: string;
+  updatedAt: number;
+}
+
 export interface TeamWorkspaceSnapshot {
   workspace: TeamWorkspaceDetail;
   sessions: TeamRuntimeSessionRecord[];
@@ -545,6 +563,7 @@ export interface TeamWorkspaceSnapshot {
   clarifications?: TeamRuntimeClarificationRecord[];
   diagnostics?: TeamRuntimeDiagnostics;
   handoffs?: HandoffRecord[];
+  planningProgress?: TeamRuntimePlanningProgressRecord[];
   members?: TeamMemberRecord[];
   messages?: TeamMessageRecord[];
   notifications?: TeamRuntimeNotificationRecord[];
@@ -561,6 +580,8 @@ export interface TeamRuntimeReadModel {
   members: TeamMemberRecord[];
   messages: TeamMessageRecord[];
   notifications: TeamRuntimeNotificationRecord[];
+  /** 正在执行的 PM1 / PM2 规划模型调用进度（可选，旧后端可能不返回）。 */
+  planningProgress?: TeamRuntimePlanningProgressRecord[];
   runtimeTaskGroups: TeamRuntimeTaskGroupRecord[];
   sessionShares: TeamSessionShareRecord[];
   sessions: TeamRuntimeSessionRecord[];

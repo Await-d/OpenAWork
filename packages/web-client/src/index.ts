@@ -159,6 +159,7 @@ export type {
   TeamRuntimePauseAllResult,
   TeamRuntimeResumeAllResult,
   TeamRuntimeRoleInstanceRecord,
+  TeamRuntimePlanningProgressRecord,
   TeamRuntimeTaskGroupRecord,
   TeamRuntimeSessionRecord,
   TeamToolCallRecord,
