@@ -55,6 +55,8 @@ export function UpdateActionPanel({ onClose, autoStartCheck = false }: UpdateAct
         margin: 0,
         width: '100vw',
         height: '100vh',
+        overflowY: 'auto',
+        overscrollBehavior: 'contain',
       }}
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
@@ -71,6 +73,11 @@ export function UpdateActionPanel({ onClose, autoStartCheck = false }: UpdateAct
           padding: '1.5rem',
           width: 380,
           maxWidth: 'calc(100vw - 24px)',
+          maxHeight: 'calc(100vh - 24px)',
+          overflowY: 'auto',
+          overscrollBehavior: 'contain',
+          marginTop: 'auto',
+          marginBottom: 'auto',
           display: 'flex',
           flexDirection: 'column',
           gap: '1rem',

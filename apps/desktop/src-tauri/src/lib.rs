@@ -1,6 +1,7 @@
 mod desktop_control_bridge;
 mod desktop_control_native;
 mod updater_commands;
+mod webview_media_permission;
 
 use argon2::password_hash::{
     rand_core::OsRng as ArgonRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString,
@@ -3254,6 +3255,13 @@ pub fn run() {
             let _ = handle
                 .global_shortcut()
                 .register_multiple(["Alt+Shift+O", "Alt+Shift+P", "Alt+Shift+I"]);
+
+            // 语音输入依赖的 WebView 麦克风权限：主窗口由宿主自动放行
+            // （WebKitGTK 默认拒绝 / WebView2 默认弹框），详见模块文档。
+            if let Some(main_window) = handle.get_webview_window("main") {
+                webview_media_permission::allow_microphone_for_window(&main_window);
+            }
+
             Ok(())
         })
         .on_window_event(|window, event| {

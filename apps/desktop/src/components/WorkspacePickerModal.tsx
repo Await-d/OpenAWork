@@ -75,6 +75,10 @@ export default function WorkspacePickerModal({
         alignItems: 'center',
         justifyContent: 'center',
         background: 'rgba(0,0,0,0.6)',
+        // 与 Web 端 ModalShell 同口径：内容高于视口时遮罩可整体滚动。
+        padding: 16,
+        overflowY: 'auto',
+        overscrollBehavior: 'contain',
       }}
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
@@ -89,7 +93,12 @@ export default function WorkspacePickerModal({
           border: '1px solid var(--border-default)',
           borderRadius: 12,
           padding: '24px 28px',
-          width: 360,
+          width: 'min(360px, 100%)',
+          maxHeight: 'calc(100vh - 32px)',
+          overflowY: 'auto',
+          overscrollBehavior: 'contain',
+          marginTop: 'auto',
+          marginBottom: 'auto',
           display: 'flex',
           flexDirection: 'column',
           gap: 16,

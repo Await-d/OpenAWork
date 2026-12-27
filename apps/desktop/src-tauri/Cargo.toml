@@ -49,3 +49,13 @@ argon2 = "0.5"
 reqwest = { version = "0.13.2", default-features = false, features = ["json", "rustls"] }
 # 列举本机所有网卡 IPv4 用于「桌面端 → Web 端访问 → 局域网共享」section 展示可访问 URL。
 local-ip-address = "0.6"
+
+# 麦克风权限宿主侧自动放行（见 src/webview_media_permission.rs）。
+# 版本与 tauri 2.11.5 依赖链中的版本对齐（Cargo.lock），避免引入重复 crate。
+[target.'cfg(windows)'.dependencies]
+webview2-com = "0.38"
+windows-core = "0.61"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# v2_8 提供 UserMediaPermissionRequest 的音频/视频设备判定。
+webkit2gtk = { version = "2.0.2", features = ["v2_8"] }

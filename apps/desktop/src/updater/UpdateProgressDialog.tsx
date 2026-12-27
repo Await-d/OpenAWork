@@ -339,7 +339,10 @@ export function UpdateProgressDialog({ autoCheck = false, onClose }: UpdateProgr
           flexDirection: 'column',
           gap: '0.875rem',
           boxShadow: '0 24px 80px hsl(220 40% 2% / 0.42)',
-          overflow: 'hidden',
+          // 矮视口下发布日志 + 进度 + 底部按钮可能超出 78vh：允许整体滚动，别把按钮裁掉。
+          overflowY: 'auto',
+          overflowX: 'hidden',
+          overscrollBehavior: 'contain',
         }}
       >
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>

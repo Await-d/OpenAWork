@@ -364,6 +364,18 @@ export default function NewScheduleScreen() {
             textAlignVertical="top"
           />
 
+          <Text style={styles.fieldLabel}>工作区（可选）</Text>
+          <TextInput
+            style={styles.input}
+            placeholder="/abs/path/to/workspace"
+            placeholderTextColor={colors.textSubtle}
+            value={draft.workingFolder}
+            onChangeText={(workingFolder) => updateDraft({ workingFolder })}
+            autoCapitalize="none"
+            autoCorrect={false}
+          />
+          <Text style={styles.hint}>任务将在该工作区中执行；留空使用网关默认工作区。</Text>
+
           <Text style={styles.fieldLabel}>结果投递</Text>
           {isChannelDelivery ? (
             <View style={styles.channelCard}>

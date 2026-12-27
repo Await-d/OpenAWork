@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- 语音输入（WebView getUserMedia）触发系统麦克风授权弹窗所需；缺失时 macOS 会直接终止进程。 -->
+  <key>NSMicrophoneUsageDescription</key>
+  <string>OpenAWork 需要使用麦克风，以便在输入框中录制语音并进行语音转文字。</string>
+</dict>
+</plist>

@@ -95,6 +95,7 @@ describe('buildCreateCronJobInput', () => {
       schedule_expr: '0 9 * * *',
       schedule_kind: 'cron',
       schedule_tz: 'Asia/Shanghai',
+      working_folder: null,
     });
   });
 
@@ -138,6 +139,23 @@ describe('buildCreateCronJobInput', () => {
         NOW,
       ),
     ).toMatchObject({ delivery_mode: 'session', delivery_target: 'session-1' });
+  });
+
+  it('工作区：创建携带 working_folder，编辑按变化写回，相对路径拒绝', () => {
+    expect(
+      buildCreateCronJobInput(draft({ workingFolder: ' /workspace/demo ' }), NOW).working_folder,
+    ).toBe('/workspace/demo');
+    expect(() => buildCreateCronJobInput(draft({ workingFolder: 'relative/path' }), NOW)).toThrow(
+      /绝对路径/,
+    );
+
+    const original = job({ working_folder: '/workspace/old' });
+    expect(
+      buildUpdateCronJobInput(draft({ workingFolder: '/workspace/old' }), original, NOW),
+    ).toEqual({});
+    expect(
+      buildUpdateCronJobInput(draft({ workingFolder: '/workspace/new' }), original, NOW),
+    ).toMatchObject({ working_folder: '/workspace/new' });
   });
 
   it('新建模式拒绝渠道投递', () => {

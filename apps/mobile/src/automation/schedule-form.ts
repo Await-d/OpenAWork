@@ -18,6 +18,7 @@ export interface MobileScheduleDraft {
   name: string;
   prompt: string;
   tz: string;
+  workingFolder: string;
 }
 
 export type MobileScheduleUpdateInput = Omit<ScheduledTaskUpdateInput, 'delivery_mode'> & {
@@ -53,6 +54,7 @@ export function emptyMobileScheduleDraft(): MobileScheduleDraft {
     name: '',
     prompt: '',
     tz: resolveLocalTimeZone(),
+    workingFolder: '',
   };
 }
 
@@ -128,6 +130,7 @@ export function scheduleDraftFromJob(job: CronJobRecord): MobileScheduleDraft {
     name: job.name,
     prompt: job.prompt,
     tz: job.schedule_tz || resolveLocalTimeZone(),
+    workingFolder: typeof job['working_folder'] === 'string' ? job['working_folder'].trim() : '',
   };
 }
 
@@ -160,6 +163,15 @@ function resolveEveryMs(draft: MobileScheduleDraft): number {
   return every;
 }
 
+function resolveWorkingFolder(draft: MobileScheduleDraft): string | null {
+  const workingFolder = draft.workingFolder.trim();
+  if (workingFolder.length === 0) return null;
+  if (!(workingFolder.startsWith('/') || /^[A-Za-z]:[\\/]/.test(workingFolder))) {
+    throw new Error('工作区路径必须是绝对路径（以 / 或盘符开头）。');
+  }
+  return workingFolder;
+}
+
 function resolveDeliveryTarget(draft: MobileScheduleDraft): string {
   const target = draft.deliveryTarget.trim();
   if (draft.deliveryMode === 'session' && target.length === 0) {
@@ -178,6 +190,7 @@ export function buildCreateCronJobInput(
     throw new Error('新建定时任务不支持直接选择渠道投递。');
   }
   const deliveryTarget = resolveDeliveryTarget(draft);
+  const workingFolder = resolveWorkingFolder(draft);
 
   const base = {
     delivery_mode: deliveryMode,
@@ -186,6 +199,7 @@ export function buildCreateCronJobInput(
     name,
     prompt,
     schedule_tz: tz,
+    working_folder: workingFolder,
   };
 
   if (draft.kind === 'cron') {
@@ -221,6 +235,15 @@ export function buildUpdateCronJobInput(
   if (name !== job.name) patch.name = name;
   if (prompt !== job.prompt) patch.prompt = prompt;
   if (tz !== job.schedule_tz) patch.schedule_tz = tz;
+  const rawWorkingFolder = draft.workingFolder.trim();
+  const originalWorkingFolder =
+    typeof job['working_folder'] === 'string' ? job['working_folder'].trim() || null : null;
+  const workingFolder = rawWorkingFolder.length > 0 ? rawWorkingFolder : null;
+  if (workingFolder !== originalWorkingFolder) {
+    // 只在工作区实际变化时校验：历史任务的旧值若不合规，不应阻塞改名/改调度。
+    resolveWorkingFolder(draft);
+    patch.working_folder = workingFolder;
+  }
 
   const kindChanged = draft.kind !== job.schedule_kind;
   if (kindChanged) patch.schedule_kind = draft.kind;
