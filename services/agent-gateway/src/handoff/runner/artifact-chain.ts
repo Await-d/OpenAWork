@@ -62,6 +62,8 @@ import { parseAllTasks } from '../capability/dispatch-package.js';
 import { logGatewayWarn } from '../../infra/gateway-logger.js';
 import { buildAgentdocsOrchestratorPlanSystemPrompt } from '../../team-phase-c-content/agentdocs-orchestrator-contract.js';
 import { resolveAgentdocsOrchestratorSkillContent } from '../../skill/agentdocs-orchestrator.js';
+import { sleepWithAbortSignal } from './planning-completion.js';
+import { createPlanningStageTracker, type PlanningStageTracker } from './planning-progress.js';
 import {
   PLAN_VALIDATION_RULES,
   SPEC_VALIDATION_RULES,
@@ -314,13 +316,34 @@ function applyPatches(content: string, rules: ValidationRule[]): string {
  *   3. 格式校验不通过 → 最多 3 轮 LLM 修正
  *   4. 3 轮后仍不通过 → PlanningFailure，等待用户介入
  */
+function createArtifactPlanningTracker(
+  input: ArtifactChainInput,
+  stage: string,
+  stageLabel: string,
+): PlanningStageTracker {
+  return createPlanningStageTracker({
+    userId: input.userId,
+    handoffId: input.handoff.id,
+    fromSessionId: input.handoff.fromSessionId,
+    sessionId: input.sessionId,
+    layer: 'pm1',
+    stage,
+    stageLabel,
+  });
+}
+
 async function callLlmWithRetry(
   callLlm: ArtifactChainInput['callLlm'],
   systemPrompt: string,
   userMessage: string,
   rules: ValidationRule[],
+  options: {
+    signal?: AbortSignal;
+    tracker: PlanningStageTracker;
+  },
 ): Promise<string> {
-  const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+  const { signal, tracker } = options;
+  let completed = false;
 
   // 复用项目的 classifyUpstreamError 做精确的错误分类
   let classifyFn: ((err: unknown) => { retryable: boolean }) | null = null;
@@ -332,6 +355,9 @@ async function callLlmWithRetry(
   }
 
   const isRetryableError = (err: unknown): boolean => {
+    // 规划层自身抛出的 PlanningFailure（校验失败 / 超时等）不是瞬时上游错误，
+    // 不再叠加重试，直接交给 watcher 终止并给出可操作原因。
+    if (err instanceof PlanningFailure) return false;
     if (classifyFn) {
       try {
         const classification = classifyFn(err);
@@ -353,6 +379,20 @@ async function callLlmWithRetry(
     );
   };
 
+  const invoke = async (system: string, message: string): Promise<string> => {
+    signal?.throwIfAborted();
+    tracker.beginAttempt();
+    return callLlm(system, message);
+  };
+
+  const waitForRetry = async (delayMs: number, reason: string): Promise<void> => {
+    signal?.throwIfAborted();
+    if (delayMs > 0) {
+      tracker.waitRetry({ delayMs, reason });
+    }
+    await sleepWithAbortSignal(delayMs, signal);
+  };
+
   // 通用指数退避重试：最多 4 次（首次立即，后续 10s/20s/30s/40s）
   // 注意：调用方在调 retryWithBackoff 前通常已等了 5 秒，所以首次重试是立即的
   const retryWithBackoff = async (fn: () => Promise<string>): Promise<string> => {
@@ -362,6 +402,7 @@ async function callLlmWithRetry(
       try {
         return await fn();
       } catch (err) {
+        if (signal?.aborted) throw err;
         lastErr = err;
         if (!isRetryableError(err)) {
           // 不可重试的错误直接抛出
@@ -373,100 +414,116 @@ async function callLlmWithRetry(
           logGatewayWarn(
             `[artifact-chain] LLM 调用失败（${reason}），${delay / 1000} 秒后重试（第 ${attempt + 1}/${delays.length} 次）…`,
           );
-          await sleep(delay);
+          await waitForRetry(delay, reason);
         }
       }
     }
     throw lastErr;
   };
 
-  let first: string;
   try {
-    first = await callLlm(systemPrompt, userMessage);
-  } catch (networkErr) {
-    const reason = networkErr instanceof Error ? networkErr.message : String(networkErr);
-
-    if (isRetryableError(networkErr)) {
-      // 可重试错误：先等 5 秒再开始指数退避重试（避免立即重试加剧限流）
-      logGatewayWarn(`[artifact-chain] LLM 服务暂时不可用（${reason}），5 秒后开始指数退避重试…`);
-      await sleep(5_000);
-      first = await retryWithBackoff(() => callLlm(systemPrompt, userMessage));
-    } else {
-      // 其他异常：不重试，直接抛出
-      throw networkErr;
-    }
-  }
-
-  // ─── 格式校验 + 多轮修正重试 ──────────────────────────────────────────
-  // LLM 偶尔会漏掉某些必填章节（如 SC-XXX 编号、## 架构守卫 等）。
-  // 这里做最多 3 轮格式修正：每轮追加更具体的缺失项提示，让 LLM 精确补全。
-  // 这样能在 PM1 层就拦截绝大多数格式问题，避免被 PM2 退回浪费往返时间。
-  const MAX_FORMAT_RETRIES = 3;
-  let currentContent = first;
-  for (let formatAttempt = 0; formatAttempt < MAX_FORMAT_RETRIES; formatAttempt++) {
-    const validation = validateOutput(currentContent, rules);
-    if (validation.ok) return currentContent;
-
-    // 构建越来越具体的修正提示
-    const missingItems = validation.failed.join('、');
-    const escalationPrefix =
-      formatAttempt === 0
-        ? '⚠️ 上一次输出格式不合格'
-        : formatAttempt === 1
-          ? '🔴 第二次输出仍格式不合格'
-          : '🔴🔴 最后一次修正机会，格式仍不合格';
-    const ruleHints: Record<string, string> = {
-      任务包含检查点:
-        '每个用户故事 / Phase 收尾必须单独写一行 `**检查点**：...`（粗体标签 + 中文冒号）',
-      任务包含验收与验证字段:
-        '任务清单里的**每一个** `- [ ] Txxx` 任务块都必须包含 `**验收**：...`、`**依赖**：...`、`**验证**：...` 三行（即使无依赖也要写 `**依赖**：无`）',
-      包含任务列表: '必须输出 `- [ ] T001 ...` 形式的任务列表（使用 `- [ ]` 复选框语法）',
-      任务包含文件路径格式:
-        '每个任务行必须形如 `- [ ] T001 [KIND:build] [SURFACE:cross-cutting] [路径] 动作 - 预期结果`',
-      任务包含文件清单:
-        '每个任务块必须带 `**文件**：` 清单，并用 `- Create/Modify/Test: `路径`` 列出全部文件',
-      '任务包含 KIND 标记': '每个任务行必须带 `[KIND:build|fix|refactor|review|verify|docs]`',
-      '任务包含 SURFACE 标记':
-        '每个任务行必须带 `[SURFACE:ui|backend|workflow|data|integration|cross-cutting]`',
-      任务正文完整:
-        '上一次输出在中途被截断（半句话 / 缺少收尾章节）；请从头完整输出整份 tasks.md，包含计划中的全部任务、检查点与结尾章节',
-    };
-    const concreteHints = validation.failed
-      .map((name) => ruleHints[name])
-      .filter((hint): hint is string => Boolean(hint));
-    const hintBlock =
-      concreteHints.length > 0
-        ? `\n\n具体修正要求：\n${concreteHints.map((hint, index) => `${index + 1}. ${hint}`).join('\n')}`
-        : '';
-    const retryHint = `\n\n${escalationPrefix}（缺少：${missingItems}）。${hintBlock}\n\n请严格按照模板结构重新输出完整内容，必须包含上述缺失的章节/标记。不要省略任何部分，不要说"见上文"，直接输出完整文档。`;
-
+    let first: string;
     try {
-      currentContent = await retryWithBackoff(() => callLlm(systemPrompt, userMessage + retryHint));
+      first = await invoke(systemPrompt, userMessage);
     } catch (networkErr) {
-      // 修正失败后停止，不伪造可验收内容。
+      if (signal?.aborted) throw networkErr;
+      const reason = networkErr instanceof Error ? networkErr.message : String(networkErr);
+
+      if (isRetryableError(networkErr)) {
+        // 可重试错误：先等 5 秒再开始指数退避重试（避免立即重试加剧限流）
+        logGatewayWarn(`[artifact-chain] LLM 服务暂时不可用（${reason}），5 秒后开始指数退避重试…`);
+        await waitForRetry(5_000, reason);
+        first = await retryWithBackoff(() => invoke(systemPrompt, userMessage));
+      } else {
+        // 其他异常：不重试，直接抛出
+        throw networkErr;
+      }
+    }
+
+    // ─── 格式校验 + 多轮修正重试 ──────────────────────────────────────────
+    // LLM 偶尔会漏掉某些必填章节（如 SC-XXX 编号、## 架构守卫 等）。
+    // 这里做最多 3 轮格式修正：每轮追加更具体的缺失项提示，让 LLM 精确补全。
+    // 这样能在 PM1 层就拦截绝大多数格式问题，避免被 PM2 退回浪费往返时间。
+    const MAX_FORMAT_RETRIES = 3;
+    let currentContent = first;
+    for (let formatAttempt = 0; formatAttempt < MAX_FORMAT_RETRIES; formatAttempt++) {
+      const validation = validateOutput(currentContent, rules);
+      if (validation.ok) {
+        completed = true;
+        return currentContent;
+      }
+
+      // 构建越来越具体的修正提示
+      const missingItems = validation.failed.join('、');
+      const escalationPrefix =
+        formatAttempt === 0
+          ? '⚠️ 上一次输出格式不合格'
+          : formatAttempt === 1
+            ? '🔴 第二次输出仍格式不合格'
+            : '🔴🔴 最后一次修正机会，格式仍不合格';
+      const ruleHints: Record<string, string> = {
+        任务包含检查点:
+          '每个用户故事 / Phase 收尾必须单独写一行 `**检查点**：...`（粗体标签 + 中文冒号）',
+        任务包含验收与验证字段:
+          '任务清单里的**每一个** `- [ ] Txxx` 任务块都必须包含 `**验收**：...`、`**依赖**：...`、`**验证**：...` 三行（即使无依赖也要写 `**依赖**：无`）',
+        包含任务列表: '必须输出 `- [ ] T001 ...` 形式的任务列表（使用 `- [ ]` 复选框语法）',
+        任务包含文件路径格式:
+          '每个任务行必须形如 `- [ ] T001 [KIND:build] [SURFACE:cross-cutting] [路径] 动作 - 预期结果`',
+        任务包含文件清单:
+          '每个任务块必须带 `**文件**：` 清单，并用 `- Create/Modify/Test: `路径`` 列出全部文件',
+        '任务包含 KIND 标记': '每个任务行必须带 `[KIND:build|fix|refactor|review|verify|docs]`',
+        '任务包含 SURFACE 标记':
+          '每个任务行必须带 `[SURFACE:ui|backend|workflow|data|integration|cross-cutting]`',
+        任务正文完整:
+          '上一次输出在中途被截断（半句话 / 缺少收尾章节）；请从头完整输出整份 tasks.md，包含计划中的全部任务、检查点与结尾章节',
+      };
+      const concreteHints = validation.failed
+        .map((name) => ruleHints[name])
+        .filter((hint): hint is string => Boolean(hint));
+      const hintBlock =
+        concreteHints.length > 0
+          ? `\n\n具体修正要求：\n${concreteHints.map((hint, index) => `${index + 1}. ${hint}`).join('\n')}`
+          : '';
+      const retryHint = `\n\n${escalationPrefix}（缺少：${missingItems}）。${hintBlock}\n\n请严格按照模板结构重新输出完整内容，必须包含上述缺失的章节/标记。不要省略任何部分，不要说"见上文"，直接输出完整文档。`;
+
+      try {
+        currentContent = await retryWithBackoff(() =>
+          invoke(systemPrompt, userMessage + retryHint),
+        );
+      } catch (networkErr) {
+        if (signal?.aborted) throw networkErr;
+        // 修正失败后停止，不伪造可验收内容。
+        logGatewayWarn(
+          `[artifact-chain] 格式重试 ${formatAttempt + 1} 失败：${networkErr instanceof Error ? networkErr.message : String(networkErr)}，停止自动规划。`,
+        );
+        return applyPatches(currentContent, rules);
+      }
+    }
+
+    // 修正预算耗尽后明确失败，watcher 不得使用历史产物继续派发。
+    const finalValidation = validateOutput(currentContent, rules);
+    if (!finalValidation.ok) {
+      console.warn(
+        `[artifact-chain] LLM 经 ${MAX_FORMAT_RETRIES} 轮格式修正后仍不通过校验（缺失：${finalValidation.failed.join('、')}），停止自动规划。`,
+      );
+      const preview =
+        currentContent.length > 4500
+          ? `${currentContent.slice(0, 3500)}\n...（中间省略）...\n${currentContent.slice(-1000)}`
+          : currentContent;
       logGatewayWarn(
-        `[artifact-chain] 格式重试 ${formatAttempt + 1} 失败：${networkErr instanceof Error ? networkErr.message : String(networkErr)}，停止自动规划。`,
+        `[artifact-chain] 校验失败输出预览（长度 ${currentContent.length}）：\n${preview}`,
       );
       return applyPatches(currentContent, rules);
     }
+    completed = true;
+    return currentContent;
+  } finally {
+    if (completed) {
+      tracker.complete();
+    } else {
+      tracker.fail();
+    }
   }
-
-  // 修正预算耗尽后明确失败，watcher 不得使用历史产物继续派发。
-  const finalValidation = validateOutput(currentContent, rules);
-  if (!finalValidation.ok) {
-    console.warn(
-      `[artifact-chain] LLM 经 ${MAX_FORMAT_RETRIES} 轮格式修正后仍不通过校验（缺失：${finalValidation.failed.join('、')}），停止自动规划。`,
-    );
-    const preview =
-      currentContent.length > 4500
-        ? `${currentContent.slice(0, 3500)}\n...（中间省略）...\n${currentContent.slice(-1000)}`
-        : currentContent;
-    logGatewayWarn(
-      `[artifact-chain] 校验失败输出预览（长度 ${currentContent.length}）：\n${preview}`,
-    );
-    return applyPatches(currentContent, rules);
-  }
-  return currentContent;
 }
 
 // ─── 主流程 ─────────────────────────────────────────────────────────────────
@@ -695,6 +752,10 @@ export async function runArtifactChain(input: ArtifactChainInput): Promise<Artif
     SPEC_TEMPLATE_SYSTEM_INSTRUCTION,
     specUserMessage,
     SPEC_VALIDATION_RULES,
+    {
+      signal: input.signal,
+      tracker: createArtifactPlanningTracker(input, 'spec', '生成规格 Spec'),
+    },
   );
 
   // 持久化 spec 步骤的 LLM 对话到 message_v2
@@ -898,6 +959,10 @@ export async function runArtifactChain(input: ArtifactChainInput): Promise<Artif
     PLAN_SYSTEM_INSTRUCTION,
     planUserMessage,
     PLAN_VALIDATION_RULES,
+    {
+      signal: input.signal,
+      tracker: createArtifactPlanningTracker(input, 'plan', '生成方案 Plan'),
+    },
   );
 
   // 持久化 plan 步骤的 LLM 对话到 message_v2
@@ -952,6 +1017,10 @@ export async function runArtifactChain(input: ArtifactChainInput): Promise<Artif
     TASKS_SYSTEM_INSTRUCTION,
     tasksUserMessage,
     TASKS_VALIDATION_RULES,
+    {
+      signal: input.signal,
+      tracker: createArtifactPlanningTracker(input, 'tasks', '拆解任务 Tasks'),
+    },
   );
 
   // 持久化 tasks 步骤的 LLM 对话到 message_v2
@@ -1003,6 +1072,10 @@ export async function runArtifactChain(input: ArtifactChainInput): Promise<Artif
         SPEC_TEMPLATE_SYSTEM_INSTRUCTION,
         specFixPrompt,
         SPEC_VALIDATION_RULES,
+        {
+          signal: input.signal,
+          tracker: createArtifactPlanningTracker(input, 'spec-repair', '修正规格 Spec'),
+        },
       );
       const reSpecValidation = validateSpecOutput(fixedSpec);
       if (reSpecValidation.ok) {
@@ -1032,6 +1105,7 @@ export async function runArtifactChain(input: ArtifactChainInput): Promise<Artif
       }
     }
   } catch (specReviewErr) {
+    if (input.signal?.aborted) throw specReviewErr;
     if (specReviewErr instanceof PlanningFailure) throw specReviewErr;
     logGatewayWarn(
       `[artifact-chain] PM1 spec 自审失败：${specReviewErr instanceof Error ? specReviewErr.message : String(specReviewErr)}`,
@@ -1072,6 +1146,10 @@ export async function runArtifactChain(input: ArtifactChainInput): Promise<Artif
         PLAN_SYSTEM_INSTRUCTION,
         planFixPrompt,
         PLAN_VALIDATION_RULES,
+        {
+          signal: input.signal,
+          tracker: createArtifactPlanningTracker(input, 'plan-repair', '修正方案 Plan'),
+        },
       );
       const rePlanValidation = validatePlanOutput(fixedPlan);
       if (rePlanValidation.ok) {
@@ -1100,6 +1178,7 @@ export async function runArtifactChain(input: ArtifactChainInput): Promise<Artif
       }
     }
   } catch (planReviewErr) {
+    if (input.signal?.aborted) throw planReviewErr;
     if (planReviewErr instanceof PlanningFailure) throw planReviewErr;
     logGatewayWarn(
       `[artifact-chain] PM1 plan 自审失败：${planReviewErr instanceof Error ? planReviewErr.message : String(planReviewErr)}`,
@@ -1137,6 +1216,10 @@ export async function runArtifactChain(input: ArtifactChainInput): Promise<Artif
         TASKS_SYSTEM_INSTRUCTION,
         fixPrompt,
         TASKS_VALIDATION_RULES,
+        {
+          signal: input.signal,
+          tracker: createArtifactPlanningTracker(input, 'tasks-repair', '修正任务 Tasks'),
+        },
       );
 
       // 再次校验修正后的 tasks
@@ -1162,6 +1245,7 @@ export async function runArtifactChain(input: ArtifactChainInput): Promise<Artif
       }
     }
   } catch (reviewErr) {
+    if (input.signal?.aborted) throw reviewErr;
     if (reviewErr instanceof PlanningFailure) throw reviewErr;
     // 自我复查失败不阻塞流程——PM2 会再做校验
     logGatewayWarn(

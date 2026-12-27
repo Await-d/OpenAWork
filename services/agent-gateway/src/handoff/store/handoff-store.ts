@@ -34,7 +34,9 @@
 
 import { randomUUID } from 'node:crypto';
 import { sqliteAll, sqliteGet, sqliteRun, sqliteRunWithChanges } from '../../infra/db.js';
+import { logGatewayWarn } from '../../infra/gateway-logger.js';
 import { buildSqlitePlaceholders } from '../../infra/sqlite-batch.js';
+import { getBackgroundTaskScheduler } from '../runner/scheduler.js';
 import { assertCanHandoffTo } from '../capability/layer-capabilities.js';
 import { isGatewayInternalRequestKey } from './gateway-internal-request-key.js';
 import {
@@ -803,6 +805,17 @@ export function cancelHandoff(input: { userId: string; handoffId: string }): boo
      WHERE id = ? AND user_id = ?`,
     [input.handoffId, input.userId],
   );
+  // 立即中止该 handoff 正在执行的 watcher 任务（PM1/PM2 的非流式规划调用通过
+  // taskRunner signal 中止上游请求；不再等 LLM 返回后才静默结束）。
+  try {
+    getBackgroundTaskScheduler().cancel(`handoff:${input.handoffId}`);
+  } catch (err) {
+    logGatewayWarn(
+      `[handoff-store] cancel 中止调度任务失败（${input.handoffId}）：${
+        err instanceof Error ? err.message : String(err)
+      }`,
+    );
+  }
   return true;
 }
 

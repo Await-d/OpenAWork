@@ -41,6 +41,7 @@ export type TeamEventType =
   | 'session.inbound.submitted'
   | 'session.init.changed'
   | 'session.messages.rolled_back'
+  | 'planning.progress'
   | 'scheduler.task-paused'
   | 'scheduler.task-resumed'
   | 'scheduler.all-paused'

@@ -12,6 +12,7 @@
 import type { HandoffTaskRunner } from './watcher.js';
 import { runArtifactChain } from './artifact-chain.js';
 import { requestPlanningCompletion } from './planning-completion.js';
+import { createPlanningStageTracker } from './planning-progress.js';
 import {
   collectPlanningProjectContext,
   formatPlanningProjectInvestigationFailure,
@@ -974,9 +975,7 @@ async function runPm1(input: Parameters<HandoffTaskRunner>[0]): Promise<void> {
     : null;
 
   const callLlm = async (systemPrompt: string, userMessage: string): Promise<string> => {
-    if (input.signal.aborted) {
-      throw new Error('aborted');
-    }
+    input.signal.throwIfAborted();
     let systemWithExtras = systemPrompt;
     if (rosterManifest) {
       systemWithExtras = `${systemWithExtras}\n\n${rosterManifest}`;
@@ -1043,6 +1042,16 @@ async function runPm1(input: Parameters<HandoffTaskRunner>[0]): Promise<void> {
         // PlanningFailure（如「调查证据不足」）仍按原语义向上抛，不在此降级：
         // 那是对**已有证据**的真实判定，吞掉它会让失败被掩盖。
         let collectedContext: string | null = null;
+        const investigationTracker = createPlanningStageTracker({
+          userId: input.handoff.userId,
+          handoffId: input.handoff.id,
+          fromSessionId: input.handoff.fromSessionId,
+          sessionId: input.toSessionId,
+          layer: 'pm1',
+          stage: 'investigation',
+          stageLabel: '调查项目',
+        });
+        let investigationCompleted = false;
         try {
           collectedContext = await collectPlanningProjectContext(workingDir);
           projectContext = await investigatePlanningProject({
@@ -1050,9 +1059,15 @@ async function runPm1(input: Parameters<HandoffTaskRunner>[0]): Promise<void> {
             intent: sourceIntent,
             initialContext: collectedContext,
             signal: input.signal,
-            callLlm,
+            callLlm: async (systemPrompt, userMessage) => {
+              input.signal.throwIfAborted();
+              investigationTracker.beginAttempt();
+              return callLlm(systemPrompt, userMessage);
+            },
           });
+          investigationCompleted = true;
         } catch (dirErr) {
+          if (input.signal.aborted) throw dirErr;
           if (dirErr instanceof PlanningFailure) throw dirErr;
           const dirMessage = dirErr instanceof Error ? dirErr.message : String(dirErr);
           logGatewayWarn(`[pm1-runner] 团队工作目录不可用/调查失败：${workingDir} — ${dirMessage}`);
@@ -1061,6 +1076,12 @@ async function runPm1(input: Parameters<HandoffTaskRunner>[0]): Promise<void> {
             errorMessage: dirMessage,
             workingDir,
           });
+        } finally {
+          if (investigationCompleted) {
+            investigationTracker.complete();
+          } else {
+            investigationTracker.fail();
+          }
         }
       }
     }

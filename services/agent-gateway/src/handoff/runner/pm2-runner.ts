@@ -53,6 +53,13 @@ import { writeTeamArtifactWorkspaceFile } from './artifact-workspace-files.js';
 import { syncWorkspacePlanningArtifacts } from './workspace-artifact-adoption.js';
 import { recordTeamRuntimeIncident } from '../../team/team-runtime-diagnostics-store.js';
 import { logGatewayWarn } from '../../infra/gateway-logger.js';
+import { WorkflowLlmTimeoutError } from '../../routes/workflow-llm-errors.js';
+import {
+  resolvePlanningLlmTimeoutMs,
+  sleepWithAbortSignal,
+  toPlanningTimeoutFailure,
+} from './planning-completion.js';
+import { createPlanningStageTracker } from './planning-progress.js';
 import {
   validatePlanOutput,
   validateSpecOutput,
@@ -643,47 +650,78 @@ export function createPm2Runner(): HandoffTaskRunner {
                   msg,
                 );
               };
+              const tracker = createPlanningStageTracker({
+                userId: input.handoff.userId,
+                handoffId: input.handoff.id,
+                fromSessionId: input.handoff.fromSessionId,
+                sessionId: input.toSessionId,
+                layer: 'pm2',
+                stage:
+                  system === PM2_PLAN_FIX_SYSTEM_PROMPT ? 'constitution-fix' : 'constitution-check',
+                stageLabel: system === PM2_PLAN_FIX_SYSTEM_PROMPT ? '按宪法修正 Plan' : '宪法检查',
+              });
+              let callSucceeded = false;
               const delays = [5_000, 10_000, 20_000];
-              for (let attempt = 0; ; attempt++) {
-                try {
-                  return await requestWorkflowLlmCompletion({
-                    apiBaseUrl: llmConfig.apiBaseUrl,
-                    apiKey: llmConfig.apiKey,
-                    model: llmConfig.model,
-                    ...(llmConfig.providerType ? { providerType: llmConfig.providerType } : {}),
-                    ...(llmConfig.upstreamProtocol
-                      ? { upstreamProtocol: llmConfig.upstreamProtocol }
-                      : {}),
-                    ...(llmConfig.openaiFastMode === true ? { openaiFastMode: true } : {}),
-                    prompt: `${systemWithKnowledge}\n\n---\n\n${user}`,
-                    temperature: 0.1,
-                    usageContext: {
-                      userId: input.handoff.userId,
-                      sessionId: input.toSessionId,
-                      layer: 'pm2',
-                      ...(typeof llmConfig.inputPricePerMillion === 'number'
-                        ? { inputPricePerMillion: llmConfig.inputPricePerMillion }
+              try {
+                for (let attempt = 0; ; attempt++) {
+                  input.signal.throwIfAborted();
+                  tracker.beginAttempt();
+                  try {
+                    const result = await requestWorkflowLlmCompletion({
+                      apiBaseUrl: llmConfig.apiBaseUrl,
+                      apiKey: llmConfig.apiKey,
+                      model: llmConfig.model,
+                      ...(llmConfig.providerType ? { providerType: llmConfig.providerType } : {}),
+                      ...(llmConfig.upstreamProtocol
+                        ? { upstreamProtocol: llmConfig.upstreamProtocol }
                         : {}),
-                      ...(typeof llmConfig.outputPricePerMillion === 'number'
-                        ? { outputPricePerMillion: llmConfig.outputPricePerMillion }
-                        : {}),
-                      ...(typeof llmConfig.cacheReadPricePerMillion === 'number'
-                        ? { cacheReadPricePerMillion: llmConfig.cacheReadPricePerMillion }
-                        : {}),
-                      ...(typeof llmConfig.cacheWritePricePerMillion === 'number'
-                        ? { cacheWritePricePerMillion: llmConfig.cacheWritePricePerMillion }
-                        : {}),
-                    },
-                  });
-                } catch (err) {
-                  if (!isRetryable(err) || attempt >= delays.length) throw err;
-                  const delay = delays[attempt];
-                  if (delay === undefined) throw err;
-                  const reason = err instanceof Error ? err.message : String(err);
-                  logGatewayWarn(
-                    `[pm2-runner] LLM 调用失败（${reason}），${delay / 1000} 秒后重试（第 ${attempt + 1}/${delays.length} 次）…`,
-                  );
-                  await new Promise<void>((resolve) => setTimeout(resolve, delay));
+                      ...(llmConfig.openaiFastMode === true ? { openaiFastMode: true } : {}),
+                      prompt: `${systemWithKnowledge}\n\n---\n\n${user}`,
+                      temperature: 0.1,
+                      signal: input.signal,
+                      timeoutMs: resolvePlanningLlmTimeoutMs(),
+                      usageContext: {
+                        userId: input.handoff.userId,
+                        sessionId: input.toSessionId,
+                        layer: 'pm2',
+                        ...(typeof llmConfig.inputPricePerMillion === 'number'
+                          ? { inputPricePerMillion: llmConfig.inputPricePerMillion }
+                          : {}),
+                        ...(typeof llmConfig.outputPricePerMillion === 'number'
+                          ? { outputPricePerMillion: llmConfig.outputPricePerMillion }
+                          : {}),
+                        ...(typeof llmConfig.cacheReadPricePerMillion === 'number'
+                          ? { cacheReadPricePerMillion: llmConfig.cacheReadPricePerMillion }
+                          : {}),
+                        ...(typeof llmConfig.cacheWritePricePerMillion === 'number'
+                          ? { cacheWritePricePerMillion: llmConfig.cacheWritePricePerMillion }
+                          : {}),
+                      },
+                    });
+                    callSucceeded = true;
+                    return result;
+                  } catch (err) {
+                    if (input.signal.aborted) throw err;
+                    if (err instanceof WorkflowLlmTimeoutError) {
+                      throw toPlanningTimeoutFailure(err);
+                    }
+                    if (err instanceof PlanningFailure) throw err;
+                    if (!isRetryable(err) || attempt >= delays.length) throw err;
+                    const delay = delays[attempt];
+                    if (delay === undefined) throw err;
+                    const reason = err instanceof Error ? err.message : String(err);
+                    tracker.waitRetry({ delayMs: delay, reason });
+                    logGatewayWarn(
+                      `[pm2-runner] LLM 调用失败（${reason}），${delay / 1000} 秒后重试（第 ${attempt + 1}/${delays.length} 次）…`,
+                    );
+                    await sleepWithAbortSignal(delay, input.signal);
+                  }
+                }
+              } finally {
+                if (callSucceeded) {
+                  tracker.complete();
+                } else {
+                  tracker.fail();
                 }
               }
             };
@@ -758,6 +796,7 @@ export function createPm2Runner(): HandoffTaskRunner {
                   return;
                 }
               } catch (fixErr) {
+                if (input.signal.aborted) throw fixErr;
                 // 修正过程本身出错 → 退回 PM1 重新规划
                 logGatewayWarn(
                   `[pm2-runner] Constitution Check 自动修正失败，退回 PM1：${fixErr instanceof Error ? fixErr.message : String(fixErr)}`,

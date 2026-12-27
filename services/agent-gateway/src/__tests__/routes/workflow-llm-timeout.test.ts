@@ -271,3 +271,66 @@ describe('requestWorkflowLlmCompletion — wall-clock timeout', () => {
     }
   });
 });
+
+describe('requestPlanningCompletion — per-call planning timeout', () => {
+  const originalEnv = process.env['OPENAWORK_TEAM_PLANNING_LLM_TIMEOUT_MS'];
+
+  beforeEach(() => {
+    mocks.runUpstreamGenerate.mockReset();
+    delete process.env['OPENAWORK_TEAM_PLANNING_LLM_TIMEOUT_MS'];
+  });
+
+  afterEach(() => {
+    if (originalEnv === undefined) {
+      delete process.env['OPENAWORK_TEAM_PLANNING_LLM_TIMEOUT_MS'];
+    } else {
+      process.env['OPENAWORK_TEAM_PLANNING_LLM_TIMEOUT_MS'] = originalEnv;
+    }
+    vi.useRealTimers();
+  });
+
+  it('默认单次规划调用超时为 8 分钟，环境变量可覆盖且非法值回落默认', async () => {
+    const { DEFAULT_PLANNING_LLM_TIMEOUT_MS, resolvePlanningLlmTimeoutMs } =
+      await import('../../handoff/runner/planning-completion.js');
+    expect(DEFAULT_PLANNING_LLM_TIMEOUT_MS).toBe(8 * 60 * 1000);
+    expect(resolvePlanningLlmTimeoutMs()).toBe(8 * 60 * 1000);
+    process.env['OPENAWORK_TEAM_PLANNING_LLM_TIMEOUT_MS'] = '123456';
+    expect(resolvePlanningLlmTimeoutMs()).toBe(123_456);
+    process.env['OPENAWORK_TEAM_PLANNING_LLM_TIMEOUT_MS'] = '0';
+    expect(resolvePlanningLlmTimeoutMs()).toBe(8 * 60 * 1000);
+    process.env['OPENAWORK_TEAM_PLANNING_LLM_TIMEOUT_MS'] = 'not-a-number';
+    expect(resolvePlanningLlmTimeoutMs()).toBe(8 * 60 * 1000);
+  });
+
+  it('规划调用超时抛出可重试的 PlanningFailure 且不叠加输出预算重试', async () => {
+    vi.useFakeTimers();
+    process.env['OPENAWORK_TEAM_PLANNING_LLM_TIMEOUT_MS'] = '1000';
+    mocks.runUpstreamGenerate.mockImplementation((arg: { signal?: AbortSignal }) =>
+      Effect.callback<never, Error>((resume) => {
+        const abort = () => resume(Effect.fail(new Error('aborted by signal')));
+        arg.signal?.addEventListener('abort', abort, { once: true });
+        return Effect.sync(() => arg.signal?.removeEventListener('abort', abort));
+      }),
+    );
+
+    const { requestPlanningCompletion } =
+      await import('../../handoff/runner/planning-completion.js');
+    const settled = requestPlanningCompletion(BASE_INPUT).then(
+      () => ({ ok: true as const }),
+      (err: unknown) => ({ ok: false as const, err }),
+    );
+
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    const result = await settled;
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.err).toBeInstanceOf(Error);
+      const message = (result.err as Error).message;
+      expect(message).toContain('planning-generation-failed: 规划模型调用超时');
+      expect(message).toContain('1 秒');
+      expect(message).toContain('已停止等待');
+    }
+    expect(mocks.runUpstreamGenerate).toHaveBeenCalledTimes(1);
+  });
+});

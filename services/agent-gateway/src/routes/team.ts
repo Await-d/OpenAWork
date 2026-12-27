@@ -61,6 +61,7 @@ import {
   type TeamRuntimeRemediationCode,
 } from '../team/team-runtime-remediation-policy.js';
 import { listPm2HandoffsPendingQualityReview } from '../handoff/runner/pm2-quality-review-reconciler.js';
+import { listPlanningProgressForScope } from '../handoff/runner/planning-progress.js';
 import { deriveTeamRuntimeAlerts, deriveTeamRuntimeHealth } from '../team/team-failure-policy.js';
 import {
   isTeamRuntimeTelemetryEnabled,
@@ -3068,6 +3069,10 @@ export async function teamRoutes(app: FastifyInstance): Promise<void> {
         clarifications,
         handoffs,
         notifications,
+        planningProgress: listPlanningProgressForScope({
+          sessionIds: scopedSessionIdList,
+          userId: user.sub,
+        }),
         runtimeTaskGroups,
         sessionShares: shareRows.map((row) => mapSessionShareRow(user.sub, row)),
         sessions: scopedSessionRows.map((row) => mapRuntimeSessionRow(user.sub, row)),
@@ -3337,6 +3342,10 @@ export async function teamRoutes(app: FastifyInstance): Promise<void> {
           timestamp: parseServerTimestamp(row.created_at) ?? Date.now(),
         })),
         notifications,
+        planningProgress: listPlanningProgressForScope({
+          sessionIds: scopedSessionRows.map((row) => row.id),
+          userId: user.sub,
+        }),
         sessionShares: shareRows.map((row) => mapSessionShareRow(user.sub, row)),
         sessions: scopedSessionRows.map((row) => mapRuntimeSessionRow(user.sub, row)),
         sharedSessions,

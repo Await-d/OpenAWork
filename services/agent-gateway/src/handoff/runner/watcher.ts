@@ -47,6 +47,7 @@ import {
 import { humanizePlanningFailureReason } from '../capability/planning-failure.js';
 import { getBackgroundTaskScheduler, type BackgroundTaskScheduler } from './scheduler.js';
 import { publishHandoffEvent, publishHallucinationEvent } from '../bus/team-events-bus.js';
+import { clearPlanningProgressForHandoff } from './planning-progress.js';
 import { recordTeamRuntimeIncident } from '../../team/team-runtime-diagnostics-store.js';
 import { findOrCreateTeamRoleSession } from '../bus/team-session-create.js';
 import {
@@ -1808,6 +1809,18 @@ export class HandoffWatcher {
           }
           throw err;
         } finally {
+          try {
+            clearPlanningProgressForHandoff({
+              userId: input.handoff.userId,
+              handoffId: input.handoff.id,
+            });
+          } catch (progressErr) {
+            logGatewayWarn(
+              `[watcher] 清理规划进度失败（${input.handoff.id}）：${
+                progressErr instanceof Error ? progressErr.message : String(progressErr)
+              }`,
+            );
+          }
           clearInterval(heartbeatPump);
         }
       },

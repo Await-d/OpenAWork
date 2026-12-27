@@ -20,6 +20,12 @@ import type * as AgentdocsSkillModule from '../../skill/agentdocs-orchestrator.j
 import type * as ContractModule from '../../team-phase-c-content/agentdocs-orchestrator-contract.js';
 import type * as PlanningValidationModule from '../../handoff/capability/planning-validation.js';
 import type * as PlanTemplateModule from '../../team-phase-c-content/plan-template.js';
+import {
+  __clearTeamEventsBusForTesting,
+  subscribeToTeamEvents,
+  type TeamEventEnvelope,
+} from '../../handoff/bus/team-events-bus.js';
+import { __resetPlanningProgressForTesting } from '../../handoff/runner/planning-progress.js';
 
 let dbModule: typeof DbModule;
 let store: typeof StoreModule;
@@ -297,6 +303,52 @@ describe('agentdocs-orchestrator 任务方案合同', () => {
     expect(planSystems[0]).toContain(SKILL_BODY_SENTINEL);
     expect(tasksSystems[0]).toContain(SKILL_BODY_SENTINEL);
     expect(specSystems.join('\n')).not.toContain(SKILL_BODY_SENTINEL);
+  });
+
+  it('runArtifactChain 为 spec / plan / tasks 发布 planning.progress 并在阶段结束清理', async () => {
+    const handoff = store.createHandoff({
+      userId: USER_ID,
+      fromSessionId: FROM_SESSION_ID,
+      fromRoleLayer: 'reception',
+      toRoleLayer: 'pm1',
+      payload: {},
+    });
+    const events: TeamEventEnvelope[] = [];
+    const unsubscribe = subscribeToTeamEvents((event) => {
+      if (event.type === 'planning.progress') events.push(event);
+    });
+    try {
+      await artifactChain.runArtifactChain({
+        userId: USER_ID,
+        sessionId: SESSION_ID,
+        handoff,
+        sourceIntent: '实现订单功能',
+        rewrittenIntent: '实现订单功能',
+        teamWorkspaceId: null,
+        callLlm: async (system) => {
+          if (system.includes('## 实施计划')) return validPlan();
+          if (system.includes('任务清单')) return validTasks();
+          return validSpec();
+        },
+      });
+    } finally {
+      unsubscribe();
+    }
+    const stageStarts = events
+      .filter((event) => event.payload['active'] === true)
+      .map((event) => event.payload['stage']);
+    expect(stageStarts).toEqual(expect.arrayContaining(['spec', 'plan', 'tasks']));
+    expect(
+      events.some(
+        (event) =>
+          event.payload['active'] === true &&
+          event.payload['status'] === 'calling' &&
+          event.payload['stageLabel'] === '生成规格 Spec',
+      ),
+    ).toBe(true);
+    expect(events.at(-1)?.payload['active']).toBe(false);
+    __resetPlanningProgressForTesting();
+    __clearTeamEventsBusForTesting();
   });
 
   it('agentdocs 章节标题允许带「（必填）」/ 冒号等后缀', () => {
