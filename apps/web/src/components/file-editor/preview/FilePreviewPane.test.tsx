@@ -319,3 +319,17 @@ describe('FilePreviewPane Markdown 表格', () => {
     expect(centerCell?.textContent).toBe('已完成');
   });
 });
+
+describe('FilePreviewPane Markdown 正文宽度', () => {
+  it('正文列按容器宽度自适应（与聊天内容列同口径），不再写死 720px', async () => {
+    render(<FilePreviewPane path="/workspace/demo/README.md" content={'# 标题\n\n正文段落'} />);
+
+    const column = await waitFor(() => {
+      const el = document.querySelector('.markdown-preview-content');
+      expect(el).toBeTruthy();
+      return el as HTMLElement;
+    });
+
+    expect(column.style.maxWidth).toBe('max(72%, 420px)');
+  });
+});

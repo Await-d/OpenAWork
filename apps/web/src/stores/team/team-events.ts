@@ -21,7 +21,7 @@ import {
 } from '@openAwork/shared';
 import { resolveDisplayHandoffLayer, resolveDisplayRoleLayer } from './team-layer-display.js';
 import { isHandledReviewDispositionPayload } from '@openAwork/web-client';
-import type { RollbackReceipt } from '@openAwork/web-client';
+import type { RollbackReceipt, TeamRuntimePlanningProgressRecord } from '@openAwork/web-client';
 import { useTeamUsageStore, useTeamToolCallStore } from './team-usage.js';
 import { applyRollbackReceipt } from './rollback-tombstones.js';
 import {
@@ -744,6 +744,124 @@ export const useClarificationStore = create<ClarificationStoreState>((set) => ({
   clear: () => set({ items: [], pendingCount: 0 }),
 }));
 
+// ─── Planning Progress Store ──────────────────────────────────────────────
+
+export interface TeamPlanningProgressEntry {
+  handoffId: string;
+  fromSessionId: string;
+  sessionId: string;
+  layer: TeamRoleLayer;
+  stage: string;
+  stageLabel: string;
+  status: 'calling' | 'retrying';
+  attempt: number;
+  stageStartedAt: number;
+  attemptStartedAt: number;
+  heartbeatAt: number;
+  retryAt?: number;
+  retryDelayMs?: number;
+  reason?: string;
+  updatedAt: number;
+}
+
+interface TeamPlanningProgressStoreState {
+  entries: Map<string, TeamPlanningProgressEntry>;
+  applyEvent: (event: HandoffEvent) => void;
+  replaceFromRuntime: (records: TeamRuntimePlanningProgressRecord[]) => void;
+  clear: () => void;
+}
+
+function readProgressString(value: unknown): string | null {
+  return typeof value === 'string' && value.trim().length > 0 ? value.trim() : null;
+}
+
+function readProgressNumber(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+function normalizePlanningProgressRecord(
+  payload: Record<string, unknown>,
+  fallback: { handoffId: string | null; sessionId: string | null; timestamp: number },
+): TeamPlanningProgressEntry | null {
+  const handoffId = readProgressString(payload['handoffId']) ?? fallback.handoffId;
+  const sessionId = readProgressString(payload['sessionId']) ?? fallback.sessionId;
+  if (!handoffId || !sessionId) return null;
+  const stage = readProgressString(payload['stage']) ?? 'planning';
+  const stageLabel = readProgressString(payload['stageLabel']) ?? stage;
+  const rawLayer = readProgressString(payload['layer']);
+  const layer: TeamRoleLayer = rawLayer === 'pm2' ? 'pm2' : 'pm1';
+  const status = payload['status'] === 'retrying' ? 'retrying' : 'calling';
+  const attemptRaw = readProgressNumber(payload['attempt']);
+  const attempt = attemptRaw !== null && attemptRaw >= 1 ? Math.floor(attemptRaw) : 1;
+  const attemptStartedAt = readProgressNumber(payload['attemptStartedAt']) ?? fallback.timestamp;
+  const stageStartedAt = readProgressNumber(payload['stageStartedAt']) ?? attemptStartedAt;
+  const heartbeatAt = readProgressNumber(payload['heartbeatAt']) ?? fallback.timestamp;
+  const updatedAt = readProgressNumber(payload['updatedAt']) ?? heartbeatAt;
+  const retryAt = readProgressNumber(payload['retryAt']);
+  const retryDelayMs = readProgressNumber(payload['retryDelayMs']);
+  const reason = readProgressString(payload['reason']);
+  return {
+    handoffId,
+    fromSessionId: readProgressString(payload['fromSessionId']) ?? '',
+    sessionId,
+    layer,
+    stage,
+    stageLabel,
+    status,
+    attempt,
+    stageStartedAt,
+    attemptStartedAt,
+    heartbeatAt,
+    ...(retryAt !== null ? { retryAt } : {}),
+    ...(retryDelayMs !== null ? { retryDelayMs } : {}),
+    ...(reason ? { reason } : {}),
+    updatedAt,
+  };
+}
+
+export const useTeamPlanningProgressStore = create<TeamPlanningProgressStoreState>((set) => ({
+  entries: new Map(),
+  applyEvent: (event) => {
+    const payload = event.payload ?? {};
+    if (payload['active'] === false) {
+      const handoffId =
+        readProgressString(payload['handoffId']) ?? readProgressString(event.taskId ?? null);
+      if (!handoffId) return;
+      set((state) => {
+        if (!state.entries.has(handoffId)) return state;
+        const entries = new Map(state.entries);
+        entries.delete(handoffId);
+        return { entries };
+      });
+      return;
+    }
+    const record = normalizePlanningProgressRecord(payload, {
+      handoffId: readProgressString(event.taskId ?? null),
+      sessionId: readProgressString(event.sessionId ?? null),
+      timestamp: event.timestamp,
+    });
+    if (!record) return;
+    set((state) => {
+      const existing = state.entries.get(record.handoffId);
+      if (existing && existing.updatedAt > record.updatedAt) return state;
+      const entries = new Map(state.entries);
+      entries.set(record.handoffId, record);
+      return { entries };
+    });
+  },
+  replaceFromRuntime: (records) =>
+    set(() => ({
+      entries: new Map(records.map((record) => [record.handoffId, { ...record }])),
+    })),
+  clear: () => set({ entries: new Map() }),
+}));
+
+export function hydrateTeamPlanningProgressStore(
+  records: TeamRuntimePlanningProgressRecord[] | undefined,
+): void {
+  useTeamPlanningProgressStore.getState().replaceFromRuntime(records ?? []);
+}
+
 // ─── Connection Store ──────────────────────────────────────────────────────
 
 interface TeamEventsConnectionStoreState {
@@ -821,6 +939,13 @@ export function dispatchTeamEvent(event: HandoffEvent): void {
     }
     push(event);
     useTeamNotificationStore.getState().markEventRead(getTeamNotificationEventKey(event));
+    return;
+  }
+
+  // 规划层 LLM 进度事件：只进专属进度 store，不进通知 / handoff store
+  //（15s 一次的阶段心跳不该产生未读角标或「待处理」噪声）。
+  if (event.type === 'planning.progress') {
+    useTeamPlanningProgressStore.getState().applyEvent(event);
     return;
   }
 

@@ -40,7 +40,7 @@ const EMPTY_HANDOFFS: readonly HandoffEntry[] = [];
 const EMPTY_LAYER_NODES: readonly LayerNode[] = [];
 const EMPTY_IDS: readonly string[] = [];
 const FALLBACK_GRAPH_WIDTH = 744;
-const FALLBACK_GRAPH_HEIGHT = 80;
+const FALLBACK_GRAPH_HEIGHT = 28;
 
 type TeamWorkflowRootStyle = CSSProperties & {
   '--team-wf-overlay-max-height'?: string;
@@ -157,21 +157,6 @@ function measureEdges(
   return edges;
 }
 
-function nodeStatusGlyph(status: WorkflowNodeStatus): string | null {
-  switch (status) {
-    case 'done':
-      return '✓';
-    case 'failed':
-      return '!';
-    case 'waiting':
-      return '◌';
-    case 'idle':
-      return '·';
-    default:
-      return null;
-  }
-}
-
 interface WorkflowNodeButtonProps {
   readonly node: WorkflowNodeModel;
   readonly selected: boolean;
@@ -201,13 +186,7 @@ function WorkflowNodeButton({ node, selected, onClick }: WorkflowNodeButtonProps
       onClick={onClick}
     >
       <span className="team-wf-node__top">
-        <span className="team-wf-node__icon" aria-hidden="true">
-          {node.status === 'running' ? (
-            <span className="team-wf-spinner" />
-          ) : (
-            nodeStatusGlyph(node.status)
-          )}
-        </span>
+        <span className="team-wf-node__icon" aria-hidden="true" />
         <span className="team-wf-node__name">{node.label}</span>
         {node.failureCount > 0 ? (
           <span className="team-wf-node__badge" aria-label={`${node.failureCount} 项失败`}>
@@ -216,7 +195,11 @@ function WorkflowNodeButton({ node, selected, onClick }: WorkflowNodeButtonProps
         ) : null}
       </span>
       <span className="team-wf-node__meta">
-        <span className="team-wf-node__meta-text">{node.statusText}</span>
+        {/* 单行节点里失败计数已由徽标呈现，可见状态只写「失败」，避免长文案挤压层名；
+            完整状态（阻塞 · N 项失败）仍保留在 aria-label 里供读屏 / 测试定位。 */}
+        <span className="team-wf-node__meta-text">
+          {node.status === 'failed' ? '失败' : node.statusText}
+        </span>
         {node.sessions.length > 0 ? (
           <span
             className="team-wf-node__devs"

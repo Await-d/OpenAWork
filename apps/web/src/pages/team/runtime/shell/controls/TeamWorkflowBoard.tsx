@@ -78,6 +78,8 @@ const EMPTY_IDS: readonly string[] = [];
 const FEED_HEIGHT_STORAGE_KEY = 'teamV2.workflowCanvas.feedHeight';
 const LAYOUT_STORAGE_KEY = 'teamV2.workflowCanvas.layout';
 const VIEW_STORAGE_KEY = 'teamV2.workflowCanvas.view';
+/** 卡片拖拽的安全坐标上限：不做视口 / 世界边界限制，仅防止异常数据 */
+const CARD_DRAG_LIMIT = 1_000_000;
 /** 详情浮层默认尺寸与可拖动 / 可调整大小的边界约束。 */
 const INSPECTOR_DEFAULT_WIDTH = 320;
 const INSPECTOR_MIN_WIDTH = 280;
@@ -150,7 +152,7 @@ function readStoredLayout(): BoardLayout {
     if (!parsed || typeof parsed !== 'object') {
       return fallback;
     }
-    const maxY = computeWorldHeight(FEED_MAX_HEIGHT) - 60;
+    const maxY = CARD_DRAG_LIMIT;
     const next: BoardLayout = { ...fallback };
     for (const id of Object.keys(fallback) as BoardCardId[]) {
       const item = parsed[id];
@@ -159,8 +161,9 @@ function readStoredLayout(): BoardLayout {
       if (Number.isFinite(x) && Number.isFinite(y)) {
         const nextY = id === 'feed' && LEGACY_FEED_Y_VALUES.has(Math.round(y)) ? FEED_Y : y;
         next[id] = {
-          x: Math.round(clamp(x, -80, WORLD_WIDTH - 60)),
-          y: Math.round(clamp(nextY, -40, maxY)),
+          // 卡片可拖到世界左上角之外，读取时不按世界边界回夹，只在极端脏数据时兜底
+          x: Math.round(clamp(x, -CARD_DRAG_LIMIT, CARD_DRAG_LIMIT)),
+          y: Math.round(clamp(nextY, -CARD_DRAG_LIMIT, maxY)),
         };
       }
     }
@@ -845,8 +848,9 @@ export function TeamWorkflowBoard({
         currentView.scale,
         feedHeightRef.current,
       );
-      const nextX = Math.round(clamp(proposedX + snap.dx, -80, WORLD_WIDTH - 60));
-      const nextY = Math.round(clamp(proposedY + snap.dy, -40, worldHeightRef.current - 60));
+      // 卡片拖拽不做世界 / 视口边界限制：任意方向（含左上角之外）都可移动，必要时平移画布找回
+      const nextX = Math.round(clamp(proposedX + snap.dx, -CARD_DRAG_LIMIT, CARD_DRAG_LIMIT));
+      const nextY = Math.round(clamp(proposedY + snap.dy, -CARD_DRAG_LIMIT, CARD_DRAG_LIMIT));
       setDragGuides({ x: snap.guideX, y: snap.guideY });
       setLayout((current) => ({ ...current, [id]: { x: nextX, y: nextY } }));
     };
@@ -1457,6 +1461,11 @@ export function TeamWorkflowBoard({
               const status = isPanel
                 ? 'idle'
                 : (model.layers.find((card) => card.layer === id)?.status ?? 'idle');
+              // 卡片可被拖到世界左上角之外，小地图里贴边显示，避免整块被裁掉
+              const blockWidth = Math.max(2, Math.min(100, (rect.w / WORLD_WIDTH) * 100));
+              const blockHeight = Math.max(2, Math.min(100, (rect.h / worldHeight) * 100));
+              const blockLeft = clamp((rect.x / WORLD_WIDTH) * 100, 0, 100 - blockWidth);
+              const blockTop = clamp((rect.y / worldHeight) * 100, 0, 100 - blockHeight);
               return (
                 <button
                   key={id}
@@ -1466,10 +1475,10 @@ export function TeamWorkflowBoard({
                   data-kind={isPanel ? 'panel' : 'node'}
                   data-status={status}
                   style={{
-                    left: `${(rect.x / WORLD_WIDTH) * 100}%`,
-                    top: `${(rect.y / worldHeight) * 100}%`,
-                    width: `${Math.max(2, (rect.w / WORLD_WIDTH) * 100)}%`,
-                    height: `${Math.max(2, (rect.h / worldHeight) * 100)}%`,
+                    left: `${blockLeft}%`,
+                    top: `${blockTop}%`,
+                    width: `${blockWidth}%`,
+                    height: `${blockHeight}%`,
                   }}
                   aria-label={isPanel ? '定位到团队动态' : `定位到${getWorkflowLayer(id).label}`}
                   onClick={(event) => {

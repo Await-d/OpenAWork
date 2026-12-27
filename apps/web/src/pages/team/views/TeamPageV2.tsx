@@ -55,6 +55,7 @@ import { useTeamSessionViewState } from '../hooks/use-team-session-view-state.js
 import { useTeamDeepLinkTab } from '../hooks/use-team-deep-link-tab.js';
 import { useTeamRouteSessionSync } from '../hooks/use-team-route-session-sync.js';
 import { useTeamMiddleArea } from '../hooks/use-team-middle-area.js';
+import { useTeamWorkspaceSuggestions } from '../hooks/use-team-workspace-suggestions.js';
 import { useTeamEditorOverlay } from '../hooks/use-team-editor-overlay.js';
 import { useTeamOfficeScene } from '../hooks/use-team-office-scene.js';
 import { TeamSessionViewStateProvider } from '../hooks/team-session-view-state-context.js';
@@ -1266,6 +1267,17 @@ export default function TeamPageV2() {
   });
   const { failedTaskCount, retryingFailed, handleRetryFailed, handleClassicFocusFail } = middleArea;
 
+  // 空闲态输入建议：按当前会话工作区的真实文件树 / package.json 推导，
+  // 只在建议气泡可见时取数（运行中 / 已关闭 / 移动端不发起请求）。
+  const workspaceSuggestions = useTeamWorkspaceSuggestions({
+    enabled: middleArea.showSmartSuggestion,
+    workspacePath: fileTreeWorkspacePath,
+    workspaceLabel: teamWorkspaceDisplayName,
+    gatewayUrl,
+    token: accessToken,
+    sessionId: selectedTeamId || null,
+  });
+
   const focusedHandoffEntry = useMemo(
     () => (focusedHandoffId ? (handoffs.get(focusedHandoffId) ?? null) : null),
     [focusedHandoffId, handoffs],
@@ -1372,6 +1384,9 @@ export default function TeamPageV2() {
               selectedTeam={selectedTeam}
               selectedTeamId={selectedTeamId}
               teamWorkspaceDisplayName={teamWorkspaceDisplayName}
+              workspaceSuggestions={workspaceSuggestions.suggestions}
+              workspaceSuggestionsGrounded={workspaceSuggestions.grounded}
+              workspaceSuggestionsLoading={workspaceSuggestions.loading}
               conversationViewMode={conversationViewMode}
               conversationMultiLayerMode={conversationMultiLayerMode}
               onConversationViewModeChange={handleConversationViewModeChange}

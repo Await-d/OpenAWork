@@ -102,4 +102,27 @@ describe('TeamConversationViewTopBar · compact 嵌入模式', () => {
     expect(screen.getByTestId('team-top-bar-actions-only')).toBeTruthy();
     expect(screen.getByRole('button', { name: '查看待处理交互' })).toBeTruthy();
   });
+
+  it('等待态自动压成单行（compact），隐藏原因 / 下一步 / 阶段进度，保留回答入口', () => {
+    renderTopBar({
+      roleLayer: 'reception',
+      currentState: {
+        tone: 'waiting',
+        headline: '等待你回答澄清',
+        note: '规划层需要你的补充信息',
+        reason: '「导出格式选哪个？」',
+        nextStep: '在输入框上方「需要你回答」面板选择答案即可，提交后团队会自动继续。',
+        stageIndex: 2,
+        stageCount: 6,
+        stages: [],
+        pendingClarificationCount: 1,
+      },
+    });
+
+    const card = screen.getByTestId('team-current-state-card');
+    expect(card.getAttribute('data-compact')).toBe('true');
+    expect(screen.queryByText('「导出格式选哪个？」')).toBeNull();
+    expect(screen.queryByText(/下一步：/)).toBeNull();
+    expect(screen.getByRole('button', { name: '回答澄清 1' })).toBeTruthy();
+  });
 });

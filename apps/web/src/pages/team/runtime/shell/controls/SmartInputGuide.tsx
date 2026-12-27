@@ -35,12 +35,14 @@ const BUBBLE_STYLE: CSSProperties = {
   flexWrap: 'nowrap',
   gap: 6,
   padding: '5px 8px',
-  margin: '0 0 4px',
-  // 渲染在对话流尾部（内容列内）：与 composer / 空态卡片共用同一条 860px
-  // 居中内容轴，超宽屏下不再出现引导条比输入框宽一截。
-  width: '100%',
+  // 渲染在滚动区之外、固定在输入框上方（fixedAfterMessages）：与工作流画布 /
+  // composer 共用同一条 860px 居中内容轴，并按与工作流画布一致的左右收边，
+  // 窄面板下不再贴边；消息再多也不会被滚走。
+  width: 'calc(100% - clamp(20px, 6vw, 64px))',
   maxWidth: TEAM_CONVERSATION_COLUMN_MAX_WIDTH,
   alignSelf: 'center',
+  boxSizing: 'border-box',
+  margin: '4px 0 0',
   borderRadius: 6,
   background: 'color-mix(in srgb, var(--aux) 12%, var(--bg-overlay))',
   color: 'var(--fg-default)',
@@ -205,6 +207,10 @@ const IDLE_SUGGESTIONS: SuggestionEntry[] = [
 export interface SmartSuggestionBubbleProps {
   context: SuggestionContext;
   failedCount?: number;
+  /** 空闲态覆盖建议（如按当前工作区内容生成）；缺省回退内置示例。 */
+  idleSuggestions?: readonly SuggestionEntry[];
+  /** 空闲建议是否来自真实工作区（用于提示文案）。 */
+  workspaceGrounded?: boolean;
   onSelectSuggestion?: (text: string) => void;
   onDismiss?: () => void;
 }
@@ -212,14 +218,20 @@ export interface SmartSuggestionBubbleProps {
 export function SmartSuggestionBubble({
   context,
   failedCount = 0,
+  idleSuggestions,
+  workspaceGrounded = false,
   onSelectSuggestion,
   onDismiss,
 }: SmartSuggestionBubbleProps) {
   const suggestions = useMemo<SuggestionEntry[]>(() => {
     if (context === 'failure') return FAILURE_SUGGESTIONS;
-    if (context === 'idle') return IDLE_SUGGESTIONS;
+    if (context === 'idle') {
+      return idleSuggestions && idleSuggestions.length > 0
+        ? [...idleSuggestions]
+        : IDLE_SUGGESTIONS;
+    }
     return [];
-  }, [context]);
+  }, [context, idleSuggestions]);
 
   if (suggestions.length === 0) return null;
 
@@ -227,7 +239,9 @@ export function SmartSuggestionBubble({
     context === 'failure'
       ? `${failedCount > 0 ? `${failedCount} 个任务失败，` : ''}可改写需求或拆分步骤`
       : context === 'idle'
-        ? '支持 / 命令与 @ 文件引用'
+        ? workspaceGrounded
+          ? '支持 / 命令与 @ 文件引用 · 已按当前工作区推荐'
+          : '支持 / 命令与 @ 文件引用'
         : '';
 
   return (

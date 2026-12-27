@@ -139,6 +139,10 @@ describe('TeamWorkflowCanvas · 节点与整体交互', () => {
     expect(screen.getByText('规划层阻塞 · 2 项失败')).toBeTruthy();
     expect(screen.getByText('规划层').className).toContain('team-wf-node__name');
     expect(screen.getByText('2', { selector: '.team-wf-node__badge' })).toBeTruthy();
+    const pm1Node = screen.getByRole('button', {
+      name: '规划层，阻塞 · 2 项失败，点击查看详情',
+    });
+    expect(within(pm1Node).getByText('失败')).toBeTruthy();
     expect(screen.getByText('已执行 reply_direct · 解析需求并派发规划层')).toBeTruthy();
     expect(document.querySelectorAll('.team-wf-edge')).toHaveLength(5);
   });

@@ -14,6 +14,8 @@
 
 import { useMemo, type CSSProperties, type ReactNode } from 'react';
 import { useTeamRunState, type TeamRunPhase } from '../../runtime/hooks/use-team-run-state.js';
+import { useTeamPlanningProgress } from '../../runtime/hooks/use-team-planning-progress.js';
+import { formatPlanningProgressSummary } from '../../runtime/data/planning-progress-display.js';
 import type { TeamRuntimeDiagnostics } from '@openAwork/web-client';
 
 export interface TeamRunStateBannerProps {
@@ -97,6 +99,7 @@ export function TeamRunStateBanner({
     pendingSessionId: sessionId,
     rootSessionId: sessionId,
   });
+  const { progress: planningProgress, now } = useTeamPlanningProgress({ sessionId });
 
   // reception 会话自身在跑（早期编排窗口），但还没有子 handoff → 也显示 working，
   // 避免「正在跑却显示 idle/不渲染」的空窗。
@@ -122,18 +125,29 @@ export function TeamRunStateBanner({
   const topAlert = diagnostics?.activeAlerts?.[0] ?? null;
   const latestIncident = diagnostics?.incidents?.[0] ?? null;
   const diagnosticsSummary = topAlert?.message?.trim() || latestIncident?.message?.trim() || null;
+  const planningProgressSummary = planningProgress
+    ? formatPlanningProgressSummary(planningProgress, now)
+    : null;
 
   let detail: string;
   switch (effectivePhase) {
     case 'working':
-      detail = [
-        run.activeCount > 0 ? `${run.activeCount} 个活跃任务` : '正在准备任务',
-        layerName ? `正在「${layerName}」层` : null,
-        ago ? `最后活动 ${ago}` : null,
-        diagnosticsSummary ? `关注：${diagnosticsSummary}` : null,
-      ]
-        .filter(Boolean)
-        .join(' · ');
+      detail = planningProgressSummary
+        ? [
+            planningProgressSummary,
+            run.activeCount > 0 ? `${run.activeCount} 个活跃任务` : null,
+            diagnosticsSummary ? `关注：${diagnosticsSummary}` : null,
+          ]
+            .filter(Boolean)
+            .join(' · ')
+        : [
+            run.activeCount > 0 ? `${run.activeCount} 个活跃任务` : '正在准备任务',
+            layerName ? `正在「${layerName}」层` : null,
+            ago ? `最后活动 ${ago}` : null,
+            diagnosticsSummary ? `关注：${diagnosticsSummary}` : null,
+          ]
+            .filter(Boolean)
+            .join(' · ');
       break;
     case 'paused':
       detail = `${run.pausedCount} 个任务已暂停，点击「恢复全部」继续${ago ? ` · 最后活动 ${ago}` : ''}`;

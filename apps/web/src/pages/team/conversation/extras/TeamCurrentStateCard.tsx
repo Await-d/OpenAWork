@@ -263,23 +263,34 @@ export function TeamCurrentStateCard({
   const [reasonExpanded, setReasonExpanded] = useState(false);
   const tone = TONE_META[state.tone];
   const color = tone.color;
+  const awaitingConfirmation =
+    state.tone === 'waiting' && state.pendingClarification?.awaitingConfirmation === true;
   const kicker =
-    state.tone === 'waiting' && state.pendingClarificationCount === 0 ? '当前状态' : tone.kicker;
+    state.tone === 'waiting' && state.pendingClarificationCount === 0
+      ? '当前状态'
+      : awaitingConfirmation
+        ? '等待你的确认'
+        : tone.kicker;
   const progressIndex = state.stageIndex ?? 0;
   const reason = state.reason ?? null;
   const reasonIsLong = Boolean(reason && (reason.length > 72 || reason.includes('\n')));
+  const inComposerFooter = placement === 'composerFooter';
 
   const cardStyle: CSSProperties = {
     ...CARD_STYLE,
     ...(compact ? { padding: '6px 12px' } : null),
-    ...(placement === 'composerFooter'
+    ...(inComposerFooter
       ? {
           ...CARD_FOOTER_STYLE,
           padding: compact ? '4px 10px' : '6px 10px',
         }
       : null),
-    background: `color-mix(in srgb, ${color} 8%, var(--bg-overlay))`,
-    borderColor: `color-mix(in srgb, ${color} 30%, transparent)`,
+    // composer footer 里的外层卡不描边、也不铺底色（保留 1px 透明边框占位，避免尺寸跳动）；
+    // 页面顶部的卡点卡仍保留按语气着色的边框与底色。
+    background: inComposerFooter
+      ? 'transparent'
+      : `color-mix(in srgb, ${color} 8%, var(--bg-overlay))`,
+    borderColor: inComposerFooter ? 'transparent' : `color-mix(in srgb, ${color} 30%, transparent)`,
   };
 
   return (
@@ -298,9 +309,13 @@ export function TeamCurrentStateCard({
             <span
               style={{
                 ...KICKER_STYLE,
+                ...(inComposerFooter
+                  ? { padding: 0, background: 'transparent', border: 'none' }
+                  : {
+                      background: `color-mix(in srgb, ${color} 14%, transparent)`,
+                      border: `1px solid color-mix(in srgb, ${color} 34%, transparent)`,
+                    }),
                 color,
-                background: `color-mix(in srgb, ${color} 14%, transparent)`,
-                border: `1px solid color-mix(in srgb, ${color} 34%, transparent)`,
               }}
             >
               {kicker}
@@ -351,7 +366,9 @@ export function TeamCurrentStateCard({
                   style={{
                     padding: '4px 8px',
                     borderRadius: 999,
-                    border: `1px solid color-mix(in srgb, ${color} 40%, transparent)`,
+                    ...(inComposerFooter
+                      ? { border: 'none' }
+                      : { border: `1px solid color-mix(in srgb, ${color} 40%, transparent)` }),
                     color,
                     fontSize: 11,
                     fontWeight: 700,
@@ -359,7 +376,7 @@ export function TeamCurrentStateCard({
                     whiteSpace: 'nowrap',
                   }}
                 >
-                  回答澄清 {state.pendingClarificationCount}
+                  {awaitingConfirmation ? '确认共识' : '回答澄清'} {state.pendingClarificationCount}
                 </button>
               ) : null}
 

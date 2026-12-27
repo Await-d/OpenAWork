@@ -4,6 +4,7 @@ import { useAuthStore } from '../../../stores/auth/auth.js';
 import {
   hydrateClarificationStore,
   hydrateNotificationStore,
+  hydrateTeamPlanningProgressStore,
   hydrateTeamRuntimeStores,
   useTeamEventsConnectionStore,
 } from '../../../stores/team/team-events.js';
@@ -138,6 +139,7 @@ export function useTeamWorkspaceSnapshotState(
         handoffs: result.snapshot.handoffs ?? [],
         sessions: result.snapshot.sessions,
       });
+      hydrateTeamPlanningProgressStore(result.snapshot.planningProgress);
       hydrateClarificationStore(
         (result.snapshot.clarifications ?? []).map((item) => ({
           context: item.context,

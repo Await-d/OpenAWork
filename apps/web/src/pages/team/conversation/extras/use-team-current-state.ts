@@ -3,6 +3,7 @@ import {
   useHandoffStore,
   useLayerStore,
   useTeamNotificationStore,
+  useTeamPlanningProgressStore,
 } from '../../../../stores/team/team-events.js';
 import {
   filterActiveAuditEntries,
@@ -14,6 +15,7 @@ import {
   buildTeamCurrentState,
   collectTeamScopedHandoffs,
   type TeamCurrentState,
+  type TeamPendingClarificationSummary,
 } from './team-current-state.js';
 
 export interface UseTeamCurrentStateInput {
@@ -22,6 +24,8 @@ export interface UseTeamCurrentStateInput {
   sessionStateStatus: 'idle' | 'running' | 'paused' | null | undefined;
   pendingPermissionCount: number;
   pendingQuestionCount: number;
+  /** 待回答澄清摘要（对话内联面板同源）；缺省时等待卡回落通用文案。 */
+  pendingClarification?: TeamPendingClarificationSummary | null;
 }
 
 const ACTIVE_HANDOFF_STATES = new Set(['pending', 'claimed', 'running']);
@@ -38,6 +42,7 @@ export function useTeamCurrentState(input: UseTeamCurrentStateInput): TeamCurren
   const handoffs = useHandoffStore((state) => state.handoffs);
   const layerNodes = useLayerStore((state) => state.nodes);
   const events = useTeamNotificationStore((state) => state.events);
+  const planningProgressEntries = useTeamPlanningProgressStore((state) => state.entries);
   const rollbackVoidWindows = useRollbackVoidWindows();
   const runState = useTeamRunState({
     pendingPermissionCount: input.pendingPermissionCount,
@@ -122,7 +127,16 @@ export function useTeamCurrentState(input: UseTeamCurrentStateInput): TeamCurren
       if (!scopeIds.has(node.sessionId)) return max;
       return typeof node.updatedAt === 'number' && node.updatedAt > max ? node.updatedAt : max;
     }, 0);
-    const latestActivity = Math.max(handoffLatest, eventLatest, nodeLatest);
+    const progressLatest = Array.from(planningProgressEntries.values()).reduce((max, entry) => {
+      if (
+        !scopeIds.has(entry.sessionId) &&
+        !(entry.fromSessionId.length > 0 && scopeIds.has(entry.fromSessionId))
+      ) {
+        return max;
+      }
+      return Math.max(max, entry.heartbeatAt);
+    }, 0);
+    const latestActivity = Math.max(handoffLatest, eventLatest, nodeLatest, progressLatest);
     const lastActivityAgoMs = latestActivity > 0 ? Math.max(0, Date.now() - latestActivity) : null;
 
     return buildTeamCurrentState({
@@ -131,6 +145,7 @@ export function useTeamCurrentState(input: UseTeamCurrentStateInput): TeamCurren
       handoffs: scopedHandoffs,
       lastActivityAgoMs,
       pendingClarificationCount: input.pendingQuestionCount,
+      pendingClarification: input.pendingClarification ?? null,
       pendingPermissionCount: input.pendingPermissionCount,
       phase,
       waitingAllowed: runState.waitingAllowed,
@@ -139,6 +154,7 @@ export function useTeamCurrentState(input: UseTeamCurrentStateInput): TeamCurren
     handoffs,
     layerNodes,
     events,
+    planningProgressEntries,
     rollbackVoidWindows,
     runState.phase,
     runState.waitingAllowed,
@@ -150,5 +166,6 @@ export function useTeamCurrentState(input: UseTeamCurrentStateInput): TeamCurren
     input.sessionStateStatus,
     input.pendingPermissionCount,
     input.pendingQuestionCount,
+    input.pendingClarification,
   ]);
 }

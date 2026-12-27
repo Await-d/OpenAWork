@@ -170,4 +170,49 @@ describe('useTeamCurrentState', () => {
 
     expect(result.current).toBeNull();
   });
+
+  it('等待澄清时把问题预览与发起层传给等待卡（pm1 提问不再误标接待层）', () => {
+    setHandoffs([
+      entry({
+        id: 'pm1-clarify',
+        fromSessionId: 'session-root',
+        toSessionId: 'session-pm1',
+        toRoleLayer: 'pm1',
+        state: 'running',
+        updatedAt: Date.now(),
+      }),
+    ]);
+    useLayerStore.setState({
+      nodes: new Map([
+        [
+          'session-pm1',
+          {
+            sessionId: 'session-pm1',
+            roleLayer: 'pm1',
+            parentSessionId: 'session-root',
+            state: 'running',
+            updatedAt: Date.now(),
+          },
+        ],
+      ]),
+    });
+
+    const { result } = renderHook(() =>
+      useTeamCurrentState({
+        ...input,
+        pendingQuestionCount: 1,
+        pendingClarification: {
+          question: '导出格式选哪个？',
+          sourceLayer: 'pm1',
+          awaitingConfirmation: false,
+        },
+      }),
+    );
+
+    expect(result.current?.tone).toBe('waiting');
+    expect(result.current?.headline).toBe('等待你回答澄清');
+    expect(result.current?.note).toBe('规划层需要你的补充信息');
+    expect(result.current?.reason).toBe('「导出格式选哪个？」');
+    expect(result.current?.stageIndex).toBe(2);
+  });
 });

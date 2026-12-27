@@ -92,6 +92,9 @@ export function TeamConversationViewTopBar({
   }
 
   const blockedState = isTeamCurrentStateBlocked(currentState) ? currentState! : null;
+  // 等待澄清 / 确认 / 审批属于过渡态，压成单行避免顶部卡占用过多高度；
+  // 失败与停滞仍保留完整原因 / 下一步 / 阶段进度。
+  const compactStateCard = compactCurrentState || blockedState?.tone === 'waiting';
 
   const hasPendingInteraction = activePendingPermissionCount > 0 || clarificationPendingCount > 0;
   const showToggle = !compact && showViewModeToggle;
@@ -127,7 +130,7 @@ export function TeamConversationViewTopBar({
             state={blockedState}
             rightSlot={rightSlot}
             onFocusPendingInteraction={onFocusPendingInteraction}
-            compact={compactCurrentState}
+            compact={compactStateCard}
           />
         );
       }
@@ -158,13 +161,14 @@ export function TeamConversationViewTopBar({
         roleLayer={roleLayer}
         substate={substate}
         stateStatus={sessionStateStatus}
+        sessionId={sessionId}
         rightSlot={rightSlot}
       />
       {blockedState && showCurrentStateCard ? (
         <TeamCurrentStateCard
           state={blockedState}
           onFocusPendingInteraction={onFocusPendingInteraction}
-          compact={compactCurrentState}
+          compact={compactStateCard}
         />
       ) : null}
     </>

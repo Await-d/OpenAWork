@@ -897,6 +897,8 @@ const panelStyles = `
   font-size: 13px;
   line-height: 1.5;
   color: var(--fg-strong);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .iqp-options {

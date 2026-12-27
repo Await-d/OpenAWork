@@ -633,6 +633,8 @@ const questionTextStyle: CSSProperties = {
   fontSize: 13,
   lineHeight: 1.6,
   color: 'var(--fg-strong)',
+  whiteSpace: 'pre-wrap',
+  overflowWrap: 'anywhere',
 };
 
 const optionGridStyle: CSSProperties = {

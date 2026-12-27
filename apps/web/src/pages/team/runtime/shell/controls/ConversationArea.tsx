@@ -117,7 +117,7 @@ export interface ConversationAreaProps {
   conversationAfterMessages?: ReactNode;
   /**
    * 注入到内嵌 TeamConversationView 的 fixedAfterMessages（滚动区外、固定在输入框
-   * 上方）槽位。工作流画布走这里，贴近 composer 展示，不随消息滚动。
+   * 上方）槽位。工作流画布与智能输入引导走这里，贴近 composer 展示，不随消息滚动。
    */
   conversationFixedAfterMessages?: ReactNode;
   /**

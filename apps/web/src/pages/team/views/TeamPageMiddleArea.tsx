@@ -17,7 +17,10 @@ import type { AgentTeamsSidebarTeam } from '../runtime/data/team-runtime-types.j
 import type { TeamRuntimeReferenceViewData } from '../runtime/data/team-runtime-reference-types.js';
 import type { TeamPageMode } from '../runtime/hooks/use-team-page-state.js';
 import { ConversationArea } from '../runtime/shell/controls/ConversationArea.js';
-import { SmartSuggestionBubble } from '../runtime/shell/controls/SmartInputGuide.js';
+import {
+  SmartSuggestionBubble,
+  type SuggestionEntry,
+} from '../runtime/shell/controls/SmartInputGuide.js';
 import { TeamWorkflowCanvasDock } from '../runtime/shell/controls/TeamWorkflowCanvasDock.js';
 import { WorkflowCanvasTab } from '../runtime/tabs/canvas/WorkflowCanvasTab.js';
 import type { StudioSharedState } from '../runtime/tabs/office/team-studio/shared-state.js';
@@ -102,6 +105,10 @@ export interface TeamPageMiddleAreaProps {
   /** 终端面板（QuickTerminalPanel）：叠在中栏底部，由 TeamPageV2 控制开关。 */
   readonly terminalPanel?: ReactNode;
   readonly topBar: ReactNode;
+  /** 空闲态输入建议：由当前工作区内容推导（缺省回退组件内置示例）。 */
+  readonly workspaceSuggestions?: readonly SuggestionEntry[];
+  readonly workspaceSuggestionsGrounded?: boolean;
+  readonly workspaceSuggestionsLoading?: boolean;
 }
 
 export function TeamPageMiddleArea({
@@ -156,6 +163,9 @@ export function TeamPageMiddleArea({
   onConversationMultiLayerModeChange,
   terminalPanel,
   topBar,
+  workspaceSuggestions,
+  workspaceSuggestionsGrounded = false,
+  workspaceSuggestionsLoading = false,
 }: TeamPageMiddleAreaProps) {
   const renderTeamMiddleTabPanel = (targetMiddleTab: MiddleTabKey) => (
     <div
@@ -282,36 +292,39 @@ export function TeamPageMiddleArea({
   );
 
   /**
-   * 智能输入引导气泡（非 classic）：失败态给出「改写需求 / 针对性修复 / 拆分任务」
-   * 等一键填入建议，空闲态提示 / 命令与 @ 引用。与错误诊断简报一样注入对话流尾部，
-   * 紧贴输入区上方（点击建议即填入 composer，越靠近输入框越顺手），
-   * 不再占用主面板顶部空间。
+   * 智能输入引导气泡（非 classic）：空闲态提示 / 命令与 @ 引用，建议优先使用
+   * 按当前工作区内容推导的结果；固定渲染在滚动区之外、输入框上方
+   * （fixedAfterMessages），消息再多也不会随对话流滚走或与输入框脱节。
    */
-  const smartSuggestionSlot = middleArea.showSmartSuggestion ? (
-    <SmartSuggestionBubble
-      context={middleArea.suggestionContext}
-      failedCount={middleArea.failedTaskCount}
-      // 点击建议应填入当前对话的 composer，而不是写成不会触发执行的团队留言。
-      // 复用既有 composer 插入事件桥，让 TeamConversationView 的输入框接管。
-      onSelectSuggestion={
-        data.canManageSessionEntries
-          ? (text) => {
-              insertTextIntoComposer(text, 'append');
-            }
-          : undefined
-      }
-      onDismiss={() => middleArea.setSuggestionDismissed(true)}
-    />
-  ) : null;
+  const smartSuggestionSlot =
+    middleArea.showSmartSuggestion && !workspaceSuggestionsLoading ? (
+      <SmartSuggestionBubble
+        context={middleArea.suggestionContext}
+        failedCount={middleArea.failedTaskCount}
+        idleSuggestions={workspaceSuggestions}
+        workspaceGrounded={workspaceSuggestionsGrounded}
+        // 点击建议应填入当前对话的 composer，而不是写成不会触发执行的团队留言。
+        // 复用既有 composer 插入事件桥，让 TeamConversationView 的输入框接管。
+        onSelectSuggestion={
+          data.canManageSessionEntries
+            ? (text) => {
+                insertTextIntoComposer(text, 'append');
+              }
+            : undefined
+        }
+        onDismiss={() => middleArea.setSuggestionDismissed(true)}
+      />
+    ) : null;
 
   /**
-   * 对话流尾部的运行反馈区：classic InlineOpsCard 与智能输入引导仍跟随消息流
-   * （afterMessages，渲染在滚动区内）；工作流画布走 fixedAfterMessages，
-   * 固定在滚动区外、输入框上方（贴近 composer），不再置顶到消息流顶部。
+   * 对话流尾部的运行反馈区：classic InlineOpsCard 仍跟随消息流
+   * （afterMessages，渲染在滚动区内）；工作流画布与智能输入引导走
+   * fixedAfterMessages，固定在滚动区外、输入框上方（贴近 composer）。
    */
-  const conversationTailCards = (
+  const conversationTailCards = classicInlineCards;
+  const conversationFixedTailCards = (
     <>
-      {classicInlineCards}
+      {workflowCanvasSlot}
       {smartSuggestionSlot}
     </>
   );
@@ -364,7 +377,7 @@ export function TeamPageMiddleArea({
         hideViewModeToggle={conversationViewMode !== undefined}
         beforeMessages={classicOpsChrome}
         afterMessages={conversationTailCards}
-        fixedAfterMessages={workflowCanvasSlot}
+        fixedAfterMessages={conversationFixedTailCards}
         onOpenSession={onOpenSession}
       />
     </div>
@@ -451,8 +464,8 @@ export function TeamPageMiddleArea({
         </button>
       ) : null}
 
-      {/* 智能输入引导气泡已迁至对话流尾部（afterMessages），紧贴输入区；
-        classic 由 ops/inline cards 替代，避免双套引导。 */}
+      {/* 智能输入引导气泡走 fixedAfterMessages（滚动区外、输入框上方），
+        不随消息流滚动；classic 由 ops/inline cards 替代，避免双套引导。 */}
 
       <div
         style={
@@ -532,7 +545,7 @@ export function TeamPageMiddleArea({
             }
             conversationFixedAfterMessages={
               selectedTeamId && selectedTeamId === middleArea.conversationReceptionSessionId
-                ? workflowCanvasSlot
+                ? conversationFixedTailCards
                 : undefined
             }
             topBar={topBar}

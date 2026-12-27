@@ -19,11 +19,15 @@
 import type { CSSProperties, ReactNode } from 'react';
 import { computeSubstateProgress, selectSubstateMeta } from '../../runtime/data/substates.js';
 import { getRoleLayerIdentity } from '../../runtime/data/role-layer-identity.js';
+import { useTeamPlanningProgress } from '../../runtime/hooks/use-team-planning-progress.js';
+import { formatPlanningProgressSummary } from '../../runtime/data/planning-progress-display.js';
 
 export interface TeamSubstateProgressBarProps {
   roleLayer?: string | null;
   substate?: string | null;
   stateStatus?: 'idle' | 'running' | 'paused' | null;
+  /** 当前会话 id：用于匹配该会话子树内正在执行的规划模型调用进度。 */
+  sessionId?: string | null;
   className?: string;
   rightSlot?: ReactNode;
 }
@@ -67,6 +71,16 @@ const STATE_LABEL_STYLE: CSSProperties = {
   flexShrink: 0,
   fontVariantNumeric: 'tabular-nums',
   fontSize: 10,
+};
+
+const PLANNING_PROGRESS_STYLE: CSSProperties = {
+  color: 'var(--accent)',
+  fontSize: 10,
+  minWidth: 0,
+  flex: '1 1 180px',
+  overflow: 'hidden',
+  textOverflow: 'ellipsis',
+  whiteSpace: 'nowrap',
 };
 
 function progressFillStyle(
@@ -120,10 +134,18 @@ export function TeamSubstateProgressBar({
   roleLayer,
   substate,
   stateStatus,
+  sessionId,
   className,
   rightSlot,
 }: TeamSubstateProgressBarProps) {
+  const { progress: planningProgress, now } = useTeamPlanningProgress({
+    sessionId: sessionId ?? null,
+  });
   if (!roleLayer) return null;
+
+  const planningProgressText = planningProgress
+    ? formatPlanningProgressSummary(planningProgress, now)
+    : null;
 
   const meta = selectSubstateMeta(roleLayer);
   const layerBadge = roleLayerBadgeText(roleLayer);
@@ -149,6 +171,11 @@ export function TeamSubstateProgressBar({
         <span style={STATE_LABEL_STYLE}>
           {label} · {percent}%
         </span>
+        {planningProgressText ? (
+          <span style={PLANNING_PROGRESS_STYLE} title={planningProgressText}>
+            {planningProgressText}
+          </span>
+        ) : null}
         {rightSlot && <div style={RIGHT_SLOT_STYLE}>{rightSlot}</div>}
       </div>
     );
@@ -171,6 +198,11 @@ export function TeamSubstateProgressBar({
           <div style={progressFillStyle(fallbackPercent, stateStatus, layerIdentity.color)} />
         </div>
         <span style={STATE_LABEL_STYLE}>{fallbackLabel}</span>
+        {planningProgressText ? (
+          <span style={PLANNING_PROGRESS_STYLE} title={planningProgressText}>
+            {planningProgressText}
+          </span>
+        ) : null}
         {rightSlot && <div style={RIGHT_SLOT_STYLE}>{rightSlot}</div>}
       </div>
     );
@@ -181,6 +213,11 @@ export function TeamSubstateProgressBar({
     <div className={className} style={CONTAINER_STYLE}>
       <span style={badgeStyle}>{layerBadge}</span>
       <span style={STATE_LABEL_STYLE}>—</span>
+      {planningProgressText ? (
+        <span style={PLANNING_PROGRESS_STYLE} title={planningProgressText}>
+          {planningProgressText}
+        </span>
+      ) : null}
       {rightSlot && <div style={RIGHT_SLOT_STYLE}>{rightSlot}</div>}
     </div>
   );

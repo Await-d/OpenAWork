@@ -23,6 +23,7 @@ import { useAuthStore } from '../../../stores/auth/auth.js';
 import {
   hydrateClarificationStore,
   hydrateNotificationStore,
+  hydrateTeamPlanningProgressStore,
   hydrateTeamRuntimeStores,
   useTeamNotificationStore,
   useTeamEventsConnectionStore,
@@ -352,6 +353,7 @@ export function useTeamCollaboration(
       members: sortMembers(runtime.members),
       messages: sortMessages(runtime.messages),
       notifications: runtime.notifications,
+      ...(runtime.planningProgress ? { planningProgress: runtime.planningProgress } : {}),
       runtimeTaskGroups: runtime.runtimeTaskGroups,
       sessionShares: sortSessionShares(runtime.sessionShares),
       sharedSessions: sortSharedSessions(runtime.sharedSessions),
@@ -393,6 +395,7 @@ export function useTeamCollaboration(
       setSessions(snapshot.sessions);
       hydrateNotificationStore(snapshot.notifications);
       hydrateClarificationStore(snapshot.clarifications);
+      hydrateTeamPlanningProgressStore(snapshot.planningProgress);
       hydrateTeamRuntimeStores({
         handoffs: snapshot.handoffs,
         sessions: snapshot.sessions,
@@ -433,6 +436,7 @@ export function useTeamCollaboration(
         setRuntimeTasks([]);
         useTeamNotificationStore.getState().clear();
         hydrateClarificationStore([]);
+        hydrateTeamPlanningProgressStore(undefined);
         hydrateTeamRuntimeStores({ handoffs: [], sessions: [] });
         // 完整清空用量 store（含 recent 调用日志）——登出 / 无会话时归零。
         useTeamUsageStore.getState().clear();
@@ -590,6 +594,7 @@ export function useTeamCollaboration(
     setSessions([]);
     setRuntimeTasks([]);
     hydrateClarificationStore([]);
+    hydrateTeamPlanningProgressStore(undefined);
     hydrateTeamRuntimeStores({ handoffs: [], sessions: [] });
     // 注意：不调用 useTeamUsageStore.clear()——用量数据是跨工作区累积的，
     // 清空会导致度量 tab 闪烁。也不清 members / tasks——它们会在 refresh

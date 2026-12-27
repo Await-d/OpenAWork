@@ -246,6 +246,19 @@ export function FilePreviewPane({
 // ---------------------------------------------------------------------------
 // Markdown Preview
 // ---------------------------------------------------------------------------
+
+/**
+ * Markdown 预览正文列宽度：与聊天内容列同口径（容器占比 + 固定下限，不设像素硬顶）。
+ *
+ * 此前写死 `maxWidth: 720`，宽预览面板（如文件编辑器主区域）里正文只占一半不到、
+ * 两侧大片留白，看起来像没铺开。改成按容器宽度自适应：窄面板（团队侧栏 / 分栏）
+ * 保底 420px 并随容器收缩，宽面板按 72% 放宽且保持居中可读行长。用百分比而不是
+ * `vw`：预览面板不一定等于视口宽度，百分比始终按真实可用宽度计算。
+ * 口径与 `pages/chat-page/layout/conversation-layout-state.ts` 的
+ * `resolveResponsiveContentMaxWidth()` 保持一致。
+ */
+const MARKDOWN_PREVIEW_CONTENT_MAX_WIDTH = 'max(72%, 420px)';
+
 function MarkdownPreview({ content }: { content: string }) {
   return (
     <div
@@ -261,7 +274,7 @@ function MarkdownPreview({ content }: { content: string }) {
       <div
         className="markdown-preview-content"
         style={{
-          maxWidth: 720,
+          maxWidth: MARKDOWN_PREVIEW_CONTENT_MAX_WIDTH,
           margin: '0 auto',
           fontSize: 14,
           lineHeight: 1.7,

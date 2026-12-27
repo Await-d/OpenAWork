@@ -479,6 +479,27 @@ describe('InlineQuestionPanel — 轮次上下文', () => {
 });
 
 /**
+ * 计划审批（ExitPlanMode）会把方案正文拼成带 `\n\n` 的多行文本塞进
+ * `question.question`。若面板不保留空白，所有换行会被折叠成空格，整份计划
+ * 糊成一大段文字（浏览器默认 white-space: normal）。
+ */
+describe('InlineQuestionPanel — 多行问题文本', () => {
+  it('保留换行与空行，不折叠成单段', () => {
+    const request = makePlainRequest();
+    request.questions = [
+      {
+        ...request.questions[0]!,
+        question: '是否批准当前计划并立即开始实现？\n\n目标：构建游戏\n- 步骤一\n- 步骤二',
+      },
+    ];
+    renderPanel(request);
+    const text = document.querySelector('.iqp-question-text') as HTMLElement;
+    expect(text.textContent).toContain('？\n\n目标：构建游戏\n- 步骤一\n- 步骤二');
+    expect(getComputedStyle(text).whiteSpace).toBe('pre-wrap');
+  });
+});
+
+/**
  * 输入法（IME）组合态回归。
  *
  * 中文 / 日文 / 韩文输入法在候选词上按 Enter 是「确认选词」，不是「确认答案」。

@@ -46,6 +46,16 @@ export interface TeamCurrentStateStage {
   status: TeamStateStageStatus;
 }
 
+/** 待回答澄清的摘要（与对话内联面板同源）：让等待卡直接讲清「问什么 / 谁在等 / 是否确认」。 */
+export interface TeamPendingClarificationSummary {
+  /** 首条待回答问题文案。 */
+  question: string;
+  /** 发起澄清的层（如 pm1）；未知时为 null，由调用方回落到当前阶段层。 */
+  sourceLayer: TeamStateStageLayer | null;
+  /** 是否只剩确认节点（确认共识后才进入执行）。 */
+  awaitingConfirmation: boolean;
+}
+
 export interface TeamCurrentState {
   tone: TeamCurrentStateTone;
   headline: string;
@@ -57,6 +67,8 @@ export interface TeamCurrentState {
   stageCount: number;
   stages: TeamCurrentStateStage[];
   pendingClarificationCount: number;
+  /** 等待澄清 / 确认时的摘要；仅当有可回答的待办时存在。 */
+  pendingClarification?: TeamPendingClarificationSummary | null;
 }
 
 /** 构造当前状态所需的 handoff 快照（`HandoffEntry` 的子集，便于单测）。 */
@@ -79,6 +91,8 @@ export interface BuildTeamCurrentStateInput {
   lastActivityAgoMs: number | null;
   pendingClarificationCount: number;
   pendingPermissionCount: number;
+  /** 待回答澄清摘要（问题预览 / 来源层 / 是否确认轮）；缺省时等待卡回落通用文案。 */
+  pendingClarification?: TeamPendingClarificationSummary | null;
   /** 团队整体运行态（`TeamRunPhase`）。 */
   phase: string;
   /** 当前等待是否为允许的等待态（澄清 / 等待下游等），避免误报停滞。 */
@@ -206,6 +220,9 @@ export function buildTeamCurrentState(input: BuildTeamCurrentStateInput): TeamCu
   const waitingForClarification = input.pendingClarificationCount > 0;
   const waitingForPermission = input.pendingPermissionCount > 0;
   const waitingForUser = waitingForClarification || waitingForPermission;
+  const pendingClarification = waitingForClarification
+    ? (input.pendingClarification ?? null)
+    : null;
   const activeLayer = input.activeLayer?.trim() || input.currentLayer?.trim() || 'reception';
   // 无任何 handoff 时保留调用方以 phase=failed 表达的会话级失败兜底；已有 handoff
   // 记录但无未处置失败（例如仅剩已确认处置的失败）时不得回退成卡点。
@@ -223,7 +240,20 @@ export function buildTeamCurrentState(input: BuildTeamCurrentStateInput): TeamCu
     return null;
   }
 
-  const currentStageLayer = failed ? (failedHandoff?.toRoleLayer ?? activeLayer) : activeLayer;
+  // 澄清等待层优先取发起澄清的层（pm1 提问时不应把接待层标成等待 / 阶段 1/6）；
+  // 拿不到来源时回落到活跃层，保持既有行为。
+  const waitingLayer = failed
+    ? waitingForUser
+      ? activeLayer
+      : null
+    : waitingForClarification
+      ? (pendingClarification?.sourceLayer ?? activeLayer)
+      : waitingForUser
+        ? activeLayer
+        : null;
+  const currentStageLayer = failed
+    ? (failedHandoff?.toRoleLayer ?? activeLayer)
+    : (waitingLayer ?? activeLayer);
   const stages: TeamCurrentStateStage[] = TEAM_STATE_STAGE_LAYERS.map((layer) => {
     const identity = getRoleLayerIdentity(layer);
     return {
@@ -233,7 +263,7 @@ export function buildTeamCurrentState(input: BuildTeamCurrentStateInput): TeamCu
       status: resolveStageStatus({
         layer,
         latestHandoff: latestByLayer.get(layer),
-        waitingLayer: waitingForUser ? activeLayer : null,
+        waitingLayer,
         activeLayer: currentStageLayer,
       }),
     };
@@ -269,16 +299,35 @@ export function buildTeamCurrentState(input: BuildTeamCurrentStateInput): TeamCu
 
   if (waitingForUser) {
     if (waitingForClarification) {
+      const awaitingConfirmation = pendingClarification?.awaitingConfirmation === true;
+      const question = pendingClarification?.question.trim() ?? '';
+      const sourceLabel = pendingClarification?.sourceLayer
+        ? getRoleLayerIdentity(pendingClarification.sourceLayer).label
+        : stageIdentity.label;
+      const questionSuffix =
+        input.pendingClarificationCount > 1 ? `等 ${input.pendingClarificationCount} 项待回答` : '';
+      const reason = question
+        ? awaitingConfirmation
+          ? `「${question}」`
+          : `「${question}」${questionSuffix}`
+        : awaitingConfirmation
+          ? '团队已给出共识方案，确认后才会进入执行。'
+          : '团队已提出问题，回答后会自动继续推进。';
       return {
         tone: 'waiting',
-        headline: '等待你回答澄清',
-        note: `${stageIdentity.label}需要你的补充信息`,
-        reason: '团队已提出问题，回答后会自动继续推进。',
-        nextStep: '在对话区回答澄清问题后，团队会自动继续。',
+        headline: awaitingConfirmation ? '等待你确认共识' : '等待你回答澄清',
+        note: awaitingConfirmation
+          ? `${sourceLabel}需要你的确认`
+          : `${sourceLabel}需要你的补充信息`,
+        reason,
+        nextStep: awaitingConfirmation
+          ? '在输入框上方「需要你确认」面板点击「确认」或「需修改」。'
+          : '在输入框上方「需要你回答」面板选择答案即可，提交后团队会自动继续。',
         stageIndex,
         stageCount: stages.length,
         stages,
         pendingClarificationCount: input.pendingClarificationCount,
+        pendingClarification,
       };
     }
     return {

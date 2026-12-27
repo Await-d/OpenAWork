@@ -83,6 +83,8 @@ team/
 
 **工作流画布位置**：`TeamWorkflowCanvasDock` 走 `TeamConversationView.fixedAfterMessages` → `TeamConversationLayout.afterMessages`，渲染在滚动区之外、固定在输入框上方（贴近 composer），不随消息流滚动；不要置顶到消息流顶部，也不要挂回随消息流滚动的 `afterMessagesInline` 槽位。浮层向上展开（`bottom: calc(100% + gap)`），高度按裁剪祖先顶边收敛。
 
+**智能输入引导位置**：`SmartSuggestionBubble` 与工作流画布同走 `fixedAfterMessages`（滚动区外、输入框上方），消息再多也不会随对话流滚走；空闲态建议由 `useTeamWorkspaceSuggestions` 读取当前工作区浅层文件树 / `package.json` 推导，缺省或读取失败才回退内置示例。
+
 **不放什么**：完整页面布局（属 header/）；弹窗（属 modals/）。
 
 ### modals/ — 弹窗组件

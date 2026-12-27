@@ -22,6 +22,7 @@ import {
   useLayerStore,
   useTeamEventsConnectionStore,
   useTeamNotificationStore,
+  useTeamPlanningProgressStore,
 } from '../../../../stores/team/team-events.js';
 import {
   filterActiveAuditEntries,
@@ -84,6 +85,7 @@ export function useTeamRunState(input?: {
   const clarifications = useClarificationStore((s) => s.items);
   const connectionState = useTeamEventsConnectionStore((s) => s.state);
   const events = useTeamNotificationStore((s) => s.events);
+  const planningProgressEntries = useTeamPlanningProgressStore((s) => s.entries);
   const rollbackVoidWindows = useRollbackVoidWindows();
   const pendingInteractionSnapshot = useSessionPendingInteractionSnapshot();
 
@@ -179,7 +181,19 @@ export function useTeamRunState(input?: {
       if (scope && !scope.has(node.sessionId)) return max;
       return typeof node.updatedAt === 'number' && node.updatedAt > max ? node.updatedAt : max;
     }, 0);
-    const latestActivity = Math.max(handoffLatest, eventLatest, nodeLatest);
+    // 规划模型调用的心跳：PM1 / PM2 走非流式请求，sessions.updated_at 不会推进；
+    // 把 planner progress 的 heartbeatAt 纳入活动时间，避免长调用被误判成停滞。
+    const progressLatest = Array.from(planningProgressEntries.values()).reduce((max, entry) => {
+      if (
+        scope &&
+        !scope.has(entry.sessionId) &&
+        !(entry.fromSessionId.length > 0 && scope.has(entry.fromSessionId))
+      ) {
+        return max;
+      }
+      return Math.max(max, entry.heartbeatAt);
+    }, 0);
+    const latestActivity = Math.max(handoffLatest, eventLatest, nodeLatest, progressLatest);
     let lastActivityAgoMs = latestActivity > 0 ? Math.max(0, Date.now() - latestActivity) : null;
 
     // 最近活跃 handoff 的目标层（用于「正在 X 层工作」提示）。
@@ -255,6 +269,7 @@ export function useTeamRunState(input?: {
     clarifications,
     connectionState,
     events,
+    planningProgressEntries,
     rollbackVoidWindows,
     pendingInteractionSnapshot,
     tick,

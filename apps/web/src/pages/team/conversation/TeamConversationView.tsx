@@ -70,6 +70,11 @@ import { TeamConversationLayerSidePanel } from './TeamConversationLayerSidePanel
 import { useTeamConversationState } from './use-team-conversation-state.js';
 import { useTeamRenderGroups } from './use-team-render-groups.js';
 import { useTeamCurrentState } from './extras/use-team-current-state.js';
+import {
+  TEAM_STATE_STAGE_LAYERS,
+  type TeamPendingClarificationSummary,
+  type TeamStateStageLayer,
+} from './extras/team-current-state.js';
 import { TeamCurrentStateCard } from './extras/TeamCurrentStateCard.js';
 import { isTeamCurrentStateBlocked } from './extras/team-current-state.js';
 import { buildTeamHandoffEventGroups } from './team-handoff-event-groups.js';
@@ -79,7 +84,12 @@ import {
   useHandoffStore,
   useLayerStore,
 } from '../../../stores/team/team-events.js';
-import { countActionablePendingClarifications } from '../../../stores/team/clarification-identity.js';
+import {
+  countActionablePendingClarifications,
+  GRILL_CONFIRM_NODE_ID,
+  resolveClarificationNodeId,
+  resolveSupersededClarificationIds,
+} from '../../../stores/team/clarification-identity.js';
 import { collectSessionScope } from '../runtime/data/team-runtime-session-scope.js';
 import {
   filterActiveAuditEntries,
@@ -313,16 +323,42 @@ export function TeamConversationView({
     return scope;
   }, [handoffs, layerNodes, sessionId]);
 
-  const clarificationPendingCount = useMemo(
+  const scopedClarificationItems = useMemo(
     () =>
-      countActionablePendingClarifications(
-        clarificationItems.filter(
-          (item) =>
-            clarificationScope.has(item.sessionId) || clarificationScope.has(item.fromSessionId),
-        ),
+      clarificationItems.filter(
+        (item) =>
+          clarificationScope.has(item.sessionId) || clarificationScope.has(item.fromSessionId),
       ),
     [clarificationItems, clarificationScope],
   );
+
+  const clarificationPendingCount = useMemo(
+    () => countActionablePendingClarifications(scopedClarificationItems),
+    [scopedClarificationItems],
+  );
+
+  // 等待卡摘要与内联面板同源：展示首条问题、发起层（pm1 而非误标接待层）与确认轮语义。
+  const pendingClarificationSummary = useMemo<TeamPendingClarificationSummary | null>(() => {
+    const supersededIds = resolveSupersededClarificationIds(scopedClarificationItems);
+    const pending = scopedClarificationItems.filter(
+      (item) => item.status === 'pending' && !supersededIds.has(item.id),
+    );
+    const first = pending[0];
+    if (!first) return null;
+    const sourceSessionId = first.fromSessionId || first.sessionId;
+    const rawLayer = layerNodes.get(sourceSessionId)?.roleLayer ?? null;
+    const sourceLayer =
+      rawLayer && (TEAM_STATE_STAGE_LAYERS as readonly string[]).includes(rawLayer)
+        ? (rawLayer as TeamStateStageLayer)
+        : null;
+    return {
+      question: first.question,
+      sourceLayer,
+      awaitingConfirmation: pending.every(
+        (item) => resolveClarificationNodeId(item) === GRILL_CONFIRM_NODE_ID,
+      ),
+    };
+  }, [layerNodes, scopedClarificationItems]);
 
   const [internalViewMode, setInternalViewMode] = useState<ViewMode>('single');
   const [internalMultiLayerMode, setInternalMultiLayerMode] = useState<MultiLayerViewMode>('cards');
@@ -482,6 +518,7 @@ export function TeamConversationView({
     sessionStateStatus: state.sessionStateStatus,
     pendingPermissionCount: activePendingPermissionCount,
     pendingQuestionCount: state.pendingQuestions.length + clarificationPendingCount,
+    pendingClarification: pendingClarificationSummary,
   });
   const blockedState = isTeamCurrentStateBlocked(currentState) ? currentState : null;
   // 主对话（composer 可用）把当前步骤 / 卡点卡放到 composer footer slot 右侧；
@@ -491,7 +528,9 @@ export function TeamConversationView({
     <TeamCurrentStateCard
       state={blockedState}
       onFocusPendingInteraction={handleFocusPendingInteraction}
-      compact={compactCurrentState}
+      // 等待澄清/确认时问题与操作已由输入框上方的内联面板承载，footer 卡压成单行，
+      // 避免多行文案把 composer 整体撑高。
+      compact={compactCurrentState || blockedState.tone === 'waiting'}
       placement="composerFooter"
     />
   ) : null;

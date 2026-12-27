@@ -109,6 +109,9 @@ export function clampView(
   };
 }
 
+/** 顶部 HUD 安全区高度（舞台像素）：卡片不被左上角状态栏压住。 */
+export const HUD_SAFE_TOP = 46;
+
 /**
  * 画布缩放下限：桌面端「适应画布」最低 30% 就够；手机窄屏（320–430px）需要把
  * 1380px 宽的世界整幅塞进视口，实际需要约 20–25%，下限必须低于桌面值，
@@ -342,7 +345,7 @@ export function canFocusCardVisible(
   return (
     left >= stageRect.left + 8 &&
     right <= stageRect.right - 8 &&
-    top >= stageRect.top + 46 &&
+    top >= stageRect.top + HUD_SAFE_TOP &&
     bottom <= stageRect.bottom - 8
   );
 }

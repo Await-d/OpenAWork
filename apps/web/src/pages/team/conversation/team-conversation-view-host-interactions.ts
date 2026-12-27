@@ -137,6 +137,11 @@ export function useTeamConversationViewInteractions(input: {
       );
       if (clarificationPanel) {
         clarificationPanel.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        // 主动聚焦首个可操作控件（选项按钮 / 自由输入框），少一步手动寻找。
+        const firstControl = clarificationPanel.querySelector<HTMLElement>(
+          'button:not(:disabled), textarea:not(:disabled)',
+        );
+        firstControl?.focus({ preventScroll: true });
         return;
       }
     }

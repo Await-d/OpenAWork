@@ -97,6 +97,17 @@ describe('useTeamMiddleArea', () => {
     expect(result.current.showSmartSuggestion).toBe(true);
   });
 
+  it('会话仍在生成中时即使无活跃 handoff 也不显示空闲建议气泡', () => {
+    const params = baseParams({
+      effectiveMode: 'idle',
+      selectedTeam: { id: 'root', status: 'running' },
+    });
+    const { result } = renderHook(() => useTeamMiddleArea(params as never));
+
+    expect(result.current.suggestionContext).toBe('running');
+    expect(result.current.showSmartSuggestion).toBe(false);
+  });
+
   it('可恢复失败的一键重试走 handoff-failure remediation，而不是 resume-all', async () => {
     const params = baseParams({
       scopedHandoffs: [failedHandoff({ recoverableFailure: true })],

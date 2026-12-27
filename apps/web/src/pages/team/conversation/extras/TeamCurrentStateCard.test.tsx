@@ -83,6 +83,31 @@ describe('TeamCurrentStateCard', () => {
     expect(screen.queryByRole('button')).toBeNull();
   });
 
+  it('确认轮等待态：kicker 与按钮切换为确认语义，并显示问题预览', () => {
+    render(
+      <TeamCurrentStateCard
+        state={makeState({
+          tone: 'waiting',
+          headline: '等待你确认共识',
+          note: '规划层需要你的确认',
+          reason: '「以上共识是否确认？确认后才进入执行。」',
+          nextStep: '在输入框上方「需要你确认」面板点击「确认」或「需修改」。',
+          pendingClarificationCount: 1,
+          pendingClarification: {
+            question: '以上共识是否确认？确认后才进入执行。',
+            sourceLayer: 'pm1',
+            awaitingConfirmation: true,
+          },
+        })}
+        onFocusPendingInteraction={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText('等待你的确认')).toBeTruthy();
+    expect(screen.getByRole('button', { name: '确认共识 1' })).toBeTruthy();
+    expect(screen.getByText('「以上共识是否确认？确认后才进入执行。」')).toBeTruthy();
+  });
+
   it('失败态的超长原因默认最多折两行，可展开查看全文', () => {
     const longReason =
       'T005 任务标题不符合「文件/模块路径」动作 · 预期结果"格式：[apps/web/src/app/articles/[slug]/page.tsx, apps/web/src/test/reading-pages.test.tsx] 新增独立文章阅读页 - 读者可通过文章地址阅读对应文章并查看基础页面信息';
@@ -146,6 +171,31 @@ describe('TeamCurrentStateCard', () => {
     expect(card.parentElement?.style.justifyContent).toBe('flex-end');
     expect(card.parentElement?.style.padding).toBe('0px');
     expect(card.style.borderRadius).toBe('10px');
+    expect(card.style.borderColor).toBe('transparent');
+    expect(card.style.background).toBe('transparent');
+  });
+
+  it('composerFooter 内的状态胶囊与回答按钮不再重复描边 / 铺底色', () => {
+    render(
+      <TeamCurrentStateCard
+        state={makeState({
+          tone: 'waiting',
+          headline: '等待你回答澄清',
+          pendingClarificationCount: 1,
+        })}
+        compact
+        placement="composerFooter"
+        onFocusPendingInteraction={vi.fn()}
+      />,
+    );
+
+    const kicker = screen.getByText('等待你的回复');
+    expect(kicker.style.background).toBe('transparent');
+    expect(kicker.style.borderStyle).toBe('none');
+    expect(kicker.style.padding).toBe('0px');
+    const button = screen.getByRole('button', { name: '回答澄清 1' });
+    expect(button.style.borderStyle).toBe('none');
+    expect(button.style.background).toBe('');
   });
 
   it('rightSlot 在窄屏下允许内部折行（避免与 chip / 视图切换组成 375px 溢出）', () => {

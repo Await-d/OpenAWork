@@ -840,6 +840,45 @@ describe('TeamWorkflowBoard · 拖拽与视图交互', () => {
     expect(saved.pm1?.x).toBe(270);
   });
 
+  it('左上角卡片可自由拖到画布左上角之外（无边界限制）', () => {
+    window.localStorage.setItem(
+      'teamV2.workflowCanvas.view',
+      JSON.stringify({ fitMode: false, panX: 100, panY: 80, scale: 0.5 }),
+    );
+    const { container } = render(<TeamWorkflowBoard model={emptyModel()} />);
+    const stage = container.querySelector('.team-wfb-stage') as HTMLElement;
+    Object.defineProperty(stage, 'clientWidth', { configurable: true, value: 1000 });
+    Object.defineProperty(stage, 'clientHeight', { configurable: true, value: 600 });
+    const card = container.querySelector('[data-layer="reception"]') as HTMLElement;
+    expect(card.style.left).toBe('40px');
+    expect(card.style.top).toBe('0px');
+
+    fireEvent.pointerDown(card, { button: 0, clientX: 300, clientY: 300 });
+    fireEvent.pointerMove(window, { clientX: 0, clientY: 0 });
+    fireEvent.pointerUp(window, { clientX: 0, clientY: 0 });
+
+    // 拖动 300px（scale 0.5 → 600 世界像素）：不再被世界 / 视口边界卡住
+    expect(card.style.left).toBe('-560px');
+    expect(card.style.top).toBe('-600px');
+    // 小地图里的卡片方块贴边显示，不被负坐标裁掉
+    const minimapBlock = container.querySelector(
+      '[data-wfb-minimap-id="reception"]',
+    ) as HTMLElement;
+    expect(minimapBlock.style.left).toBe('0%');
+    expect(minimapBlock.style.top).toBe('0%');
+  });
+
+  it('拖到世界左上角之外的卡片位置在重新挂载后保留', () => {
+    window.localStorage.setItem(
+      'teamV2.workflowCanvas.layout',
+      JSON.stringify({ reception: { x: -180, y: -120 } }),
+    );
+    const { container } = render(<TeamWorkflowBoard model={emptyModel()} />);
+    const card = container.querySelector('[data-layer="reception"]') as HTMLElement;
+    expect(card.style.left).toBe('-180px');
+    expect(card.style.top).toBe('-120px');
+  });
+
   it('拖拽后的卡片布局在重新挂载后恢复', () => {
     const first = render(<TeamWorkflowBoard model={emptyModel()} />);
     const card = first.container.querySelector('[data-layer="pm1"]') as HTMLElement;

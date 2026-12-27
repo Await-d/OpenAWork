@@ -278,6 +278,52 @@ describe('buildTeamCurrentState', () => {
     expect(state?.headline).toBe('等待你处理权限审批');
   });
 
+  it('等待澄清时展示问题预览 / 来源层 / 内联面板指引，并把等待阶段落到发起层', () => {
+    const state = buildTeamCurrentState(
+      baseInput({
+        phase: 'working',
+        currentLayer: 'reception',
+        pendingClarificationCount: 2,
+        pendingClarification: {
+          question: '导出格式选哪个？',
+          sourceLayer: 'pm1',
+          awaitingConfirmation: false,
+        },
+      }),
+    );
+
+    expect(state?.tone).toBe('waiting');
+    expect(state?.headline).toBe('等待你回答澄清');
+    expect(state?.note).toBe('规划层需要你的补充信息');
+    expect(state?.reason).toBe('「导出格式选哪个？」等 2 项待回答');
+    expect(state?.nextStep).toBe(
+      '在输入框上方「需要你回答」面板选择答案即可，提交后团队会自动继续。',
+    );
+    expect(state?.stageIndex).toBe(2);
+    expect(state?.stages.find((stage) => stage.layer === 'pm1')?.status).toBe('waiting');
+    expect(state?.stages.find((stage) => stage.layer === 'reception')?.status).toBe('pending');
+  });
+
+  it('确认轮等待卡切换为确认语义：标题 / 提示 / 下一步都指向确认面板', () => {
+    const state = buildTeamCurrentState(
+      baseInput({
+        phase: 'working',
+        pendingClarificationCount: 1,
+        pendingClarification: {
+          question: '以上共识是否确认？确认后才进入执行。',
+          sourceLayer: 'pm1',
+          awaitingConfirmation: true,
+        },
+      }),
+    );
+
+    expect(state?.headline).toBe('等待你确认共识');
+    expect(state?.note).toBe('规划层需要你的确认');
+    expect(state?.reason).toBe('「以上共识是否确认？确认后才进入执行。」');
+    expect(state?.nextStep).toBe('在输入框上方「需要你确认」面板点击「确认」或「需修改」。');
+    expect(state?.pendingClarification?.awaitingConfirmation).toBe(true);
+  });
+
   it('运行中长时间无活动判为停滞；低于阈值或允许等待时不判停滞', () => {
     const stalled = buildTeamCurrentState(
       baseInput({

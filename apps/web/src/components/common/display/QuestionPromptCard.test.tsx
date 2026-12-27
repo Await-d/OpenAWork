@@ -219,4 +219,24 @@ describe('QuestionPromptCard', () => {
 
     expect(screen.queryByLabelText('已选项预览')).toBeNull();
   });
+
+  it('多行问题文本保留换行（white-space: pre-wrap）', () => {
+    const request = makeRequest();
+    request.questions = [
+      { ...request.questions[0]!, question: '是否批准当前计划？\n\n目标：构建游戏\n- 步骤一' },
+    ];
+    render(
+      <QuestionPromptCard
+        answers={[[]]}
+        request={request}
+        onDismiss={vi.fn()}
+        onSubmit={vi.fn()}
+        onToggleOption={vi.fn()}
+      />,
+    );
+
+    const text = screen.getByText(/是否批准当前计划/);
+    expect(text.textContent).toContain('？\n\n目标：构建游戏\n- 步骤一');
+    expect(text.style.whiteSpace).toBe('pre-wrap');
+  });
 });

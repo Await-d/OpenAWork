@@ -136,15 +136,17 @@ export function useTeamMiddleArea({
   }, [rollbackVoidWindows, scopedHandoffs, selectedTeam?.taskFailed]);
 
   // 当前输入建议上下文
+  const selectedTeamStatus = selectedTeam?.status;
   const suggestionContext = useMemo<SuggestionContext>(() => {
     // 新一轮已经在跑时优先提示运行态：上一轮的失败记录还在，但用户刚重新发送
-    // 需求后不应继续顶着「失败建议」。
-    if (effectiveMode === 'running') return 'running';
-    if (effectiveMode === 'paused') return 'clarifying';
+    // 需求后不应继续顶着「失败建议」。会话自身在生成中（即使尚未产生 handoff）
+    // 同样不算空闲，避免流式回复下方继续顶着输入建议气泡。
+    if (effectiveMode === 'running' || selectedTeamStatus === 'running') return 'running';
+    if (effectiveMode === 'paused' || selectedTeamStatus === 'paused') return 'clarifying';
     if (failedTaskCount > 0) return 'failure';
     if (effectiveMode === 'idle') return 'idle';
     return 'default';
-  }, [effectiveMode, failedTaskCount]);
+  }, [effectiveMode, failedTaskCount, selectedTeamStatus]);
 
   const [suggestionDismissed, setSuggestionDismissed] = useState(false);
 
