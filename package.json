@@ -41,14 +41,14 @@
     "prepare": "husky"
   },
   "devDependencies": {
-    "@babel/core": "^7.29.20",
+    "@babel/core": "^7.29.21",
     "@babel/preset-react": "^7.29.17",
     "@babel/preset-typescript": "^7.29.17",
     "@commitlint/cli": "^19.8.1",
     "@commitlint/config-conventional": "^19.8.1",
     "@eslint/js": "^9.39.5",
-    "@typescript-eslint/eslint-plugin": "^8.76.0",
-    "@typescript-eslint/parser": "^8.76.0",
+    "@typescript-eslint/eslint-plugin": "^8.77.0",
+    "@typescript-eslint/parser": "^8.77.0",
     "eslint": "^9.39.5",
     "eslint-config-prettier": "^9.1.2",
     "eslint-plugin-import": "^2.32.0",

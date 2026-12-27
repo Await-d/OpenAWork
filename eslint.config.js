@@ -247,7 +247,11 @@ export default [
       '**/vitest.config.ts',
       '**/commitlint.config.js',
       '**/e2e/**',
+      // Web 聊天恢复 E2E（真实浏览器，独立 playwright.web.config.ts）：与 e2e 同属
+      // 不在工作区 tsconfig 内的 Playwright 夹具，项目未接类型感知 lint，沿用 e2e 口径。
+      '**/e2e-web/**',
       '**/playwright.config.*',
+      '**/playwright.web.config.*',
       '**/playwright-report/**',
       '**/test-results/**',
       'apps/web/**',
