@@ -276,7 +276,7 @@ const INTERNAL_SPECIALIST_RECORDS: readonly BuiltInPromptRecord[] = [
     'reception 路由分类器：从用户意图选择 direct/light/orchestrate/clarify/resume。',
     'handoff/runner/reception-router.ts#ROUTER_CLASSIFICATION_SYSTEM_PROMPT',
     ROUTER_CLASSIFICATION_SYSTEM_PROMPT,
-    '1.0.0',
+    '1.1.0',
   ),
   definePrompt(
     'internal.interaction-agent',
@@ -356,7 +356,7 @@ const INTERNAL_SPECIALIST_RECORDS: readonly BuiltInPromptRecord[] = [
     'PM1 根据 plan/spec 生成可派发、可追踪的 tasks 清单。',
     'team-phase-c-content/plan-template.ts#PM1_TASKS_ROLE_INSTRUCTION',
     PM1_TASKS_ROLE_INSTRUCTION,
-    '1.3.0',
+    '1.4.0',
   ),
   definePrompt(
     'internal.pm1-executor-protocol',
@@ -364,7 +364,7 @@ const INTERNAL_SPECIALIST_RECORDS: readonly BuiltInPromptRecord[] = [
     'handoff executor 的用户消息角色指令与执行证据协议。',
     'handoff/runner/role-instructions.ts#PM1_EXECUTOR_ROLE_INSTRUCTION',
     PM1_EXECUTOR_ROLE_INSTRUCTION,
-    '1.0.0',
+    '1.1.0',
   ),
   definePrompt(
     'internal.pm1-reviewer-protocol',
@@ -602,8 +602,8 @@ export const BUILT_IN_ROLE_PROMPT_BASELINES: Readonly<
     sha256: '7aed8e4d53e967cd95eb3e4a8befb141eb1c4b88419e737b339bbf161e45b7e6',
   },
   'internal.reception-router': {
-    version: '1.0.0',
-    sha256: '9d5444839b0e9386caded6aae8f1f8ba7aacecbfdf5939adf6930196eb5b3a4f',
+    version: '1.1.0',
+    sha256: 'f89526c9e933c303cefa9ae40b2f2406b4155f512ba291ccef364546c219cf66',
   },
   'internal.interaction-agent': {
     version: '1.0.0',
@@ -642,12 +642,12 @@ export const BUILT_IN_ROLE_PROMPT_BASELINES: Readonly<
     sha256: '07e9521c7ab9c0120ab56e5f6d0e99a2ec563fff3d139a5d9c3fc7426a7b923f',
   },
   'internal.pm1-tasks': {
-    version: '1.3.0',
-    sha256: 'aae1f1edb1896e1c134700ba7a88e8552e26f8f0ea31287dd3ef56f84751f241',
+    version: '1.4.0',
+    sha256: 'b13087e44cedc7efafd29f5589b85da11eaa8247cb7bd3ca2e0edf267885a0e8',
   },
   'internal.pm1-executor-protocol': {
-    version: '1.0.0',
-    sha256: '40af476d7931b63d60b0c072999a39eaac2fca9983828f991323c3e9e38c9b03',
+    version: '1.1.0',
+    sha256: '56e62f5601f186a00b57796e76d651c33b72acbbc704ff9961486dc75ad4c863',
   },
   'internal.pm1-reviewer-protocol': {
     version: '1.1.0',
