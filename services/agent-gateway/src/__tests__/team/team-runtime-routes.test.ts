@@ -150,6 +150,47 @@ afterAll(async () => {
 });
 
 describe('GET /team/runtime', () => {
+  it('最新一回合超过 200 条 handoff 时完整返回，不截断当前回合', async () => {
+    const clientRequestId = 'round-runtime-over-200';
+    try {
+      dbModule.sqliteRun(
+        `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 205)
+         INSERT INTO handoff_records (
+           id, user_id, from_session_id, from_role_layer, to_role_layer,
+           payload_json, state, client_request_id, created_at, updated_at
+         )
+         SELECT
+           printf('big-round-%03d', i), ?, ?, 'reception', 'pm1',
+           '{}', 'completed', ?, '2099-01-01 00:00:00', '2099-01-01 00:00:00'
+         FROM n`,
+        [USER_ID, SESSION_ACTIVE_ID, clientRequestId],
+      );
+
+      const app = await buildApp();
+      try {
+        const res = await app.inject({
+          method: 'GET',
+          url: '/team/runtime',
+          headers: { authorization: bearer(app) },
+        });
+        expect(res.statusCode).toBe(200);
+        const data = res.json() as {
+          handoffs?: Array<{ clientRequestId?: string | null; id: string }>;
+        };
+        const currentRound = (data.handoffs ?? []).filter(
+          (row) => row.clientRequestId === clientRequestId,
+        );
+        expect(currentRound).toHaveLength(205);
+      } finally {
+        await app.close();
+      }
+    } finally {
+      dbModule.sqliteRun('DELETE FROM handoff_records WHERE client_request_id = ?', [
+        clientRequestId,
+      ]);
+    }
+  });
+
   it('返回 runtime handoffs 与 sessions.roleLayer，供前端断线恢复对齐', async () => {
     const store = await import('../../handoff/store/handoff-store.js');
     dbModule.sqliteRun(`UPDATE sessions SET role_layer = 'reception' WHERE id = ?`, [
@@ -173,6 +214,7 @@ describe('GET /team/runtime', () => {
       fromSessionId: SESSION_ACTIVE_ID,
       fromRoleLayer: 'reception',
       toRoleLayer: 'pm1',
+      clientRequestId: 'round-runtime',
       payload: { sourceIntent: '恢复链路测试' },
     });
     store.claimHandoff({ handoffId: handoff.id, claimToken: 'tok-runtime-snapshot' });
@@ -211,6 +253,7 @@ describe('GET /team/runtime', () => {
       expect(res.statusCode).toBe(200);
       const data = res.json() as {
         handoffs?: Array<{
+          clientRequestId?: string | null;
           dismissableFailure?: boolean;
           fromRoleLayer: string;
           fromSessionId: string;
@@ -236,6 +279,7 @@ describe('GET /team/runtime', () => {
       expect(data.handoffs).toEqual(
         expect.arrayContaining([
           expect.objectContaining({
+            clientRequestId: 'round-runtime',
             fromRoleLayer: 'reception',
             fromSessionId: SESSION_ACTIVE_ID,
             id: handoff.id,

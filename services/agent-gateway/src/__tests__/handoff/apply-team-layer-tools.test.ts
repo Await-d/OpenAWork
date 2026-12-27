@@ -140,6 +140,45 @@ describe('applyTeamLayerToolGate', () => {
     expect(names).not.toContain('AskUserQuestion');
   });
 
+  it('reception 保留澄清提问与方案审批工具（讨论 → 批准 → 自动实施）', async () => {
+    const out = await applyTeamLayerToolGate({
+      roleLayer: 'reception',
+      metadataJson: META,
+      filteredTools: [
+        tool('read'),
+        tool('AskUserQuestion'),
+        tool('EnterPlanMode'),
+        tool('ExitPlanMode'),
+        tool('executor'),
+      ],
+    });
+    const names = out.map((t) => t.function.name);
+    expect(names).toContain('read');
+    expect(names).toContain('AskUserQuestion');
+    expect(names).toContain('EnterPlanMode');
+    expect(names).toContain('ExitPlanMode');
+    expect(names).not.toContain('executor');
+  });
+
+  it('后台执行层不保留针对用户的提问 / 方案审批工具', async () => {
+    for (const roleLayer of ['pm1', 'pm2', 'executor', 'reviewer'] as const) {
+      const out = await applyTeamLayerToolGate({
+        roleLayer,
+        metadataJson: META,
+        filteredTools: [
+          tool('read'),
+          tool('AskUserQuestion'),
+          tool('EnterPlanMode'),
+          tool('ExitPlanMode'),
+        ],
+      });
+      const names = out.map((t) => t.function.name);
+      expect(names).not.toContain('AskUserQuestion');
+      expect(names).not.toContain('EnterPlanMode');
+      expect(names).not.toContain('ExitPlanMode');
+    }
+  });
+
   it('reception 只读工具契约不暴露写入、shell 或任务委派工具', async () => {
     const out = await applyTeamLayerToolGate({
       roleLayer: 'reception',

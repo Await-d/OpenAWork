@@ -115,10 +115,11 @@ export async function readWorkspacePlanningArtifacts(workspaceRoot: string): Pro
 /**
  * 自动同步工作区 `.agentdocs` 最新规划产物到当前会话的 DB artifacts。
  *
- * 执行层会直接把任务勾选状态（`- [x] Txxx`）、修正后的真实仓库路径与补充说明
- * 回填到工作区 tasks.md；PM2 重派时若只用首次派发落库的旧 artifact，就会拿错误
- * 路径/已完成状态重新派发，形成「永远从第一层重跑」的假死循环。这里在工作区
- * 内容通过 Planning Contract 校验时自动回写 artifact，确保层级自动推进基于最新事实。
+ * 网关在 executor handoff 完成时自动勾选 `.agentdocs/tasks.md` 的 `[x]`（见
+ * `workspace-task-completion.ts`）；用户也可能手工修正真实仓库路径或补充说明。
+ * PM2 重派时若只用首次派发落库的旧 artifact，就会拿错误路径/已完成状态重新派发，
+ * 形成「永远从第一层重跑」的假死循环。这里在工作区内容通过 Planning Contract
+ * 校验时自动回写 artifact，确保层级自动推进基于最新事实。
  */
 export async function syncWorkspacePlanningArtifacts(input: {
   tasksArtifactId: string;

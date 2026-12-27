@@ -23,6 +23,14 @@ const TEAM_LAYERS = ['reception', 'pm1', 'pm2', 'executor', 'reviewer'] as const
 type TeamLayer = (typeof TEAM_LAYERS)[number];
 
 const READ_ONLY_FALLBACK = ['read'] as const;
+
+/** 仅 reception 层保留的交互工具（澄清提问 + 方案审批）；后台层仍由门控过滤。 */
+const TEAM_RECEPTION_INTERACTION_TOOL_NAMES: ReadonlySet<string> = new Set([
+  'question',
+  'AskUserQuestion',
+  'EnterPlanMode',
+  'ExitPlanMode',
+]);
 const SAFE_FALLBACK_NAMES = new Set([
   'read',
   'list',
@@ -94,6 +102,18 @@ export async function applyTeamLayerToolGate(input: {
       allowedSets.length > 0
         ? filterToolsByAllowedSets(filteredTools, allowedSets as never[])
         : filterToolsByAllowedSets(filteredTools, [...READ_ONLY_FALLBACK] as never[]);
+
+    // reception 是唯一直接面向用户交互的层：clarify 澄清提问（AskUserQuestion）
+    // 与方案审批（EnterPlanMode / ExitPlanMode）必须可达，否则「讨论完 → 批准 →
+    // 自动进入实施」无法触发。后台执行层（pm1/pm2/executor/reviewer）仍禁止。
+    if (roleLayer === 'reception') {
+      const gatedNames = new Set(gated.map((tool) => tool.function.name));
+      gated = filteredTools.filter(
+        (tool) =>
+          gatedNames.has(tool.function.name) ||
+          TEAM_RECEPTION_INTERACTION_TOOL_NAMES.has(tool.function.name),
+      );
+    }
 
     // 2. 注入该层内置指令。
     const layerInstructions = getInstructionsForLayer(roleLayer);

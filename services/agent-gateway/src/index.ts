@@ -1002,6 +1002,7 @@ try {
       bootLogger.succeed(step, undefined, {
         recovered: recoveryResult.recoveredCount,
         failed: recoveryResult.failedCount,
+        paused: recoveryResult.pausedCount,
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);

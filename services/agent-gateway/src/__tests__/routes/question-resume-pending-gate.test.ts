@@ -716,4 +716,18 @@ describe('resumeAnsweredQuestionRequest 的真实续跑交互门禁', () => {
       expect(readState()).toBe('idle');
     },
   );
+
+  it('skipModelRound=true 只落库答复并收敛 idle，不续跑模型', async () => {
+    await runtime.resumeAnsweredQuestionRequest({
+      payload: payload(),
+      answerOutput: ANSWER,
+      skipModelRound: true,
+      sessionId: SESSION_ID,
+      userId: USER_ID,
+    });
+
+    expectAnswerPersisted();
+    expect(mocks.modelRound).not.toHaveBeenCalled();
+    expect(readState()).toBe('idle');
+  });
 });

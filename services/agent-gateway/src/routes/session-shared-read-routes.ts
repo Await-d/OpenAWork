@@ -1050,9 +1050,7 @@ export async function registerSessionSharedReadRoutes(app: FastifyInstance): Pro
             });
           }
         }
-        const payload = teamPlanOrchestrated
-          ? null
-          : parseQuestionResumePayload(questionRequest.request_payload_json);
+        const payload = parseQuestionResumePayload(questionRequest.request_payload_json);
         if (payload) {
           const questions = JSON.parse(
             questionRequest.questions_json,
@@ -1067,6 +1065,7 @@ export async function registerSessionSharedReadRoutes(app: FastifyInstance): Pro
               toolName: questionRequest.tool_name,
             },
             answerOutput,
+            ...(teamPlanOrchestrated ? { skipModelRound: true } : {}),
             sessionId,
             userId: sharedAccess.ownerUserId,
           }).catch((error) => {

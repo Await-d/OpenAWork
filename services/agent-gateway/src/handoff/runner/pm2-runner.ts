@@ -466,9 +466,10 @@ export function createPm2Runner(): HandoffTaskRunner {
     }
 
     // 2.5 同步工作区 .agentdocs 的最新 spec/plan/tasks：
-    // 执行层会把真实仓库路径、任务完成勾选(`- [x]`)与补充说明回填到工作区 tasks.md；
-    // PM2 每次（含自动重派）启动时自动同步最新事实，后续派发即可按真实路径/勾选
-    // 自动跳过已完成并并行派发互不重叠的就绪任务，而不是重复旧 artifact。
+    // 任务完成时网关会自动回填工作区 tasks.md 的勾选（`- [x]`），用户/工具也可能
+    // 修正真实仓库路径与补充说明；PM2 每次（含自动重派）启动时自动同步最新事实，
+    // 后续派发即可按真实路径/勾选自动跳过已完成并并行派发互不重叠的就绪任务，
+    // 而不是重复旧 artifact。
     try {
       const pm2SessionRow = sqliteGet<{ metadata_json: string | null }>(
         `SELECT metadata_json FROM sessions WHERE id = ? AND user_id = ? LIMIT 1`,
@@ -1159,6 +1160,29 @@ export function createPm2Runner(): HandoffTaskRunner {
       dispatchedHandoffIds.push(handoff.id);
       taskIdToHandoffId.set(pkg.taskMarkers.taskId, handoff.id);
       publishHandoffEvent({ type: 'handoff.created', record: handoff });
+    }
+
+    // 语义质量评审退回重派：所有任务都会重新执行，把上一轮勾选的 `[x]`
+    // 重置回 `[ ]`（否则工作区任务清单仍显示已完成）；正常派发不触碰勾选状态。
+    if (qualityRedispatch) {
+      try {
+        const { resetTasksForRedispatch } = await import('./workspace-task-completion.js');
+        const reset = resetTasksForRedispatch({
+          userId: input.handoff.userId,
+          sessionId: input.toSessionId,
+          tasksArtifactId: effectiveTasksArtifactId,
+          taskIds: packages.map((pkg) => pkg.taskMarkers.taskId),
+        });
+        if (reset.changed && reset.content) {
+          tasksRow = { content: reset.content };
+        }
+      } catch (resetErr) {
+        logGatewayWarn(
+          `[pm2-runner] 重置质量重派任务勾选失败（不阻塞派发）：${
+            resetErr instanceof Error ? resetErr.message : String(resetErr)
+          }`,
+        );
+      }
     }
 
     setD(SUBSTATES_D.AWAITING_EG);

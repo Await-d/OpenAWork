@@ -262,6 +262,47 @@ describe('runExecutionLayer 失败语义（🔴#1）', () => {
     });
   });
 
+  it('user message 显式给出本任务 taskId，避免模型从恢复上下文抄 workspace: 前缀 ID', async () => {
+    // 2026-12-27 排障包：9 条 submit_execution_result / submit_review 被
+    // `taskId 不匹配` 打回（6 条是 workspace:T005 之类、2 条 T001-T008、1 条 UUID）。
+    // 根因是派发 user message 没有给出本任务 taskId，模型只能从团队恢复上下文里抄。
+    runSessionInBackgroundMock.mockResolvedValue({
+      stopReason: 'end_turn',
+      statusCode: 200,
+    });
+
+    const runner = pm1RunnerModule.createPhaseCAwareRunner();
+    const handoff = store.createHandoff({
+      userId: USER_ID,
+      fromSessionId: PM2_SESSION_ID,
+      fromRoleLayer: 'pm2',
+      toRoleLayer: 'executor',
+      payload: {
+        goal: '实现登录接口',
+        context: '需要 JWT',
+        taskProfile: {},
+        taskMarkers: { taskId: 'T005', parallel: false, priority: 'medium' },
+      },
+    });
+    const signal = new AbortController().signal;
+
+    const { appendSessionMessageV2 } = await import('../../message/message-v2-adapter.js');
+    appendSessionMessageV2({
+      sessionId: EXECUTOR_SESSION_ID,
+      userId: USER_ID,
+      role: 'assistant',
+      clientRequestId: `handoff:${handoff.id}`,
+      content: [{ type: 'text', text: '已完成登录接口实现，并补充 JWT 校验。' }],
+    });
+    attachExecutionEvidence(handoff.id);
+    await runner({ handoff, toSessionId: EXECUTOR_SESSION_ID, signal });
+
+    const firstCall = runSessionInBackgroundMock.mock.calls[0]?.[0] as
+      { requestData?: { message?: string } } | undefined;
+    expect(firstCall?.requestData?.message).toContain('**任务 ID**：T005');
+    expect(firstCall?.requestData?.message).toContain('submit_execution_result');
+  });
+
   it('dispatch package 只提供 goal 字段时也会把真实任务标题传给执行层', async () => {
     runSessionInBackgroundMock.mockResolvedValue({
       stopReason: 'end_turn',

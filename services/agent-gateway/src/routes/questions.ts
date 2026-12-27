@@ -322,14 +322,6 @@ export async function questionsRoutes(app: FastifyInstance): Promise<void> {
           });
           planApproved = decision.planApproved;
           if (planApproved) {
-            // 先同步落库，再续跑并返回新模式供 Chat 刷新。
-            const autoSwitch = switchSessionDialogueModeToCoding({
-              reason: 'plan_approved',
-              sessionId,
-            });
-            autoSwitchedDialogueMode = autoSwitch.dialogueMode;
-          }
-          if (planApproved) {
             teamPlanOrchestrated = maybeOrchestrateApprovedTeamPlan({
               sessionId,
               ownerUserId: questionRequest.user_id,
@@ -341,6 +333,16 @@ export async function questionsRoutes(app: FastifyInstance): Promise<void> {
               },
             });
           }
+          if (planApproved && !teamPlanOrchestrated) {
+            // 先同步落库，再续跑并返回新模式供 Chat 刷新。
+            // 团队接待层不走这一步：实施由 reception→pm1 handoff 接手，
+            // reception 保持 clarify 只读对话模式。
+            const autoSwitch = switchSessionDialogueModeToCoding({
+              reason: 'plan_approved',
+              sessionId,
+            });
+            autoSwitchedDialogueMode = autoSwitch.dialogueMode;
+          }
         }
         const answeredQuestions = JSON.parse(
           questionRequest.questions_json,
@@ -350,7 +352,7 @@ export async function questionsRoutes(app: FastifyInstance): Promise<void> {
           questions: answeredQuestions,
           sessionId,
         });
-        if (resumePayload && !teamPlanOrchestrated) {
+        if (resumePayload) {
           const answerOutput = formatAnsweredQuestionOutput({
             questions: answeredQuestions,
             answers: body.answers,
@@ -361,6 +363,7 @@ export async function questionsRoutes(app: FastifyInstance): Promise<void> {
               toolName: questionRequest.tool_name,
             },
             answerOutput,
+            ...(teamPlanOrchestrated ? { skipModelRound: true } : {}),
             ...(autoSwitchedDialogueMode
               ? { dialogueModeAfterApproval: autoSwitchedDialogueMode }
               : {}),
@@ -395,7 +398,8 @@ export async function questionsRoutes(app: FastifyInstance): Promise<void> {
       // 续跑分支刻意不调：`resumeAnsweredQuestionRequest` 是 void 启动的，此刻它的
       // in-flight 还没注册，drain 会把「就要继续跑」误判成「会话空闲」并抢先起一轮，
       // 与续跑撞成 SESSION_ALREADY_RUNNING（消息会被回填，但顺序被打乱）。
-      const willResumeAfterAnswer = body.status === 'answered' && resumePayload !== null;
+      const willResumeAfterAnswer =
+        body.status === 'answered' && (resumePayload !== null || teamPlanOrchestrated);
       if (!willResumeAfterAnswer) {
         scheduleComposerQueueAutoRun({ sessionId, userId: user.sub });
       }

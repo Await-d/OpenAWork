@@ -1113,6 +1113,7 @@ export function resumeHandoff(input: { userId: string; handoffId: string }): boo
                paused_at = NULL,
                paused_by_user_id = NULL,
                pause_reason = NULL,
+               crash_retry_count = 0,
                updated_at = datetime('now')
          WHERE id = ? AND user_id = ? AND paused = 1 AND state NOT IN ('completed', 'failed', 'cancelled')`,
     [input.handoffId, input.userId],
@@ -1165,6 +1166,7 @@ export function retryFailedHandoff(input: { userId: string; handoffId: string })
            payload_json = ?,
            available_at_ms = NULL,
            failed_retry_count = failed_retry_count + 1,
+           crash_retry_count = 0,
            updated_at = datetime('now')
      WHERE id = ? AND user_id = ? AND state = 'failed'`,
     [payloadJson, input.handoffId, input.userId],

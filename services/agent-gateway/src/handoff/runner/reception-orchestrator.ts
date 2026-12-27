@@ -57,6 +57,7 @@ import {
   type RouteResult,
   type RouteLlmContext,
 } from './reception-router.js';
+import { isBareConfirmationIntent } from '../capability/discussion-intent.js';
 import { buildReceptionConversationHistory } from './reception-conversation-history.js';
 import { resolveSessionWorkspacePath } from '../../session/session-workspace-resolution.js';
 import {
@@ -199,6 +200,11 @@ export interface OrchestrateReceptionInput {
   inputParts?: InputImageContent[];
   /** 可选上下文摘要 */
   context?: string | null;
+  /**
+   * 用户在方案审批中批准的方案正文。存在时强制走完整 PM1→PM2 编排（跳过 L1
+   * 快车道与工作区旧产物接管），并随 handoff 传给 PM1 作为权威实施依据。
+   */
+  approvedPlan?: string | null;
   /** team workspace id（可选，会注入 handoff payload 让 c 拿到 constitution） */
   teamWorkspaceId?: string | null;
   /**
@@ -442,7 +448,8 @@ async function runReceptionOrchestrationBody(
   const acknowledgeAlreadyRunning = (): OrchestrateReceptionResult =>
     respondWhileBackgroundRunning(FALLBACK_ACK_ALREADY_RUNNING, 'already-running');
 
-  const activeGrill = input.__skipGrill ? null : readReceptionGrill(input.receptionSessionId);
+  const activeGrill =
+    input.__skipGrill || input.approvedPlan ? null : readReceptionGrill(input.receptionSessionId);
   if (
     activeGrill &&
     activeGrill.intent.length > 0 &&
@@ -681,11 +688,21 @@ async function runReceptionOrchestrationBody(
   // LLM 同时看到用户输入和历史任务上下文，判断是 resume / orchestrate / direct / clarify。
   // grill 确认后跳过重复路由：确认后的 intent 仍可能命中 grill/clarify 等分支，导致
   // 反复回问或误判，故直接进入 orchestrate。
+  const approvedPlan =
+    typeof input.approvedPlan === 'string' && input.approvedPlan.trim().length > 0
+      ? input.approvedPlan.trim()
+      : null;
   let routeResult: RouteResult;
-  // 纯续接 / 重试指令（继续、接着、恢复、重试…）在路由前确定性走续接：
-  // 不依赖路由 LLM 的判断，避免「继续」被误判成 clarify（「我需要更多信息」），
-  // 也避免模型忘记本会话上一轮任务目标。没有可续接工作时继续走正常路由。
-  if (!input.__skipGrill && isResumeCommandIntent(input.userIntent)) {
+  // 用户已在方案审批（ExitPlanMode）中批准方案：确定性进入完整编排（≥L2），
+  // 不走 L1 快车道、不依赖路由模型重新猜测意图，也不重新 grill。
+  if (approvedPlan) {
+    routeResult = {
+      decision: 'orchestrate',
+      decisionSource: 'rule',
+      reason: '团队方案审批已通过，进入实施编排',
+      orchestrationDepth: 'L2',
+    };
+  } else if (!input.__skipGrill && isResumeCommandIntent(input.userIntent)) {
     if (activeHandoffExists()) {
       return acknowledgeAlreadyRunning();
     }
@@ -732,6 +749,15 @@ async function runReceptionOrchestrationBody(
       decision: 'orchestrate',
       decisionSource: 'rule',
       reason: 'grill 已确认，跳过重复路由',
+    };
+  } else if (isBareConfirmationIntent(input.userIntent)) {
+    // 方案讨论中的裸确认（「对」「可以」）不再直接创建实施 handoff：
+    // 真正的实施入口是 ExitPlanMode 方案审批；这里继续以 clarify 只读对话
+    // 承接，由模型结合上下文决定是继续讨论还是发起方案审批。
+    routeResult = {
+      decision: 'discuss',
+      decisionSource: 'rule',
+      reason: '讨论阶段短确认不直接进入实施，继续 clarify 对话',
     };
   } else if (input.userIntent.trim().length === 0 && input.inputParts?.length) {
     routeResult = {
@@ -1113,7 +1139,8 @@ async function runReceptionOrchestrationBody(
       if (initResult.ran) {
         const freshContext = buildInitContextFromState(initResult.state);
         if (freshContext) {
-          effectiveContext = freshContext;
+          effectiveContext =
+            approvedPlan && input.context ? `${input.context}\n\n${freshContext}` : freshContext;
         }
         if (initResult.failedSteps.length > 0) {
           console.warn(
@@ -1159,6 +1186,7 @@ async function runReceptionOrchestrationBody(
       receptionSessionId: input.receptionSessionId,
     });
     reuseWorkspaceArtifacts =
+      !approvedPlan &&
       shouldAdoptWorkspaceArtifactsForIntent(input.userIntent) &&
       workspacePlanningArtifactsReady(workspaceSnapshot);
     const workspaceTaskContext =
@@ -1258,6 +1286,9 @@ async function runReceptionOrchestrationBody(
       recommendedRole,
       recommendedNextStep,
       teamWorkspaceId: input.teamWorkspaceId ?? null,
+      // 方案审批通过后，把用户批准的方案原文一并交给 PM1，作为生成
+      // spec / plan / tasks 的权威依据（避免改写摘要丢失方案细节）。
+      ...(approvedPlan ? { approvedPlan } : {}),
       // T-18：本次编排深度随任务落库，任务面板与事后复盘都能看到「为什么走了完整流程」。
       ...(resolvedDepth ? { orchestrationDepth: resolvedDepth } : {}),
       ...(input.grillConfirmation ? { grillConfirmation: input.grillConfirmation } : {}),

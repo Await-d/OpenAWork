@@ -1046,6 +1046,8 @@ export function createIndependentReviewPackage(input: {
   const reviewContext = [
     input.context,
     '',
+    `**评审任务 ID**：${INDEPENDENT_REVIEW_TASK_ID}（submit_review 的 taskId 字段必须原样填写此值）`,
+    '',
     '【待独立评审的交付任务】',
     taskList,
     '',

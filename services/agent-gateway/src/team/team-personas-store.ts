@@ -149,13 +149,24 @@ export function resolveEffectiveSoul(input: {
   key?: string;
 }): { soulMd: string; isDefault: boolean } {
   const key = input.key ?? 'default';
-  const persona = getAgentPersona({
+  const existing = getAgentPersona({
     userId: input.userId,
     roleLayer: input.roleLayer,
     key,
   });
-  if (persona && persona.soulMd.length > 0) {
-    return { soulMd: persona.soulMd, isDefault: false };
+  if (existing) {
+    // 已有 persona 时惰性迁移默认版本：仅刷新「默认副本」（defaultVersion 落后）或
+    // 命中历史默认指纹的旧数据，不覆盖用户自定义内容。未落库的层直接回退当前内置
+    // 默认（即最新文案），不再为了读默认值而强行 seed 一行，保持 isDefault 语义。
+    ensureDefaultPersonasForUser(input.userId);
+    const persona = getAgentPersona({
+      userId: input.userId,
+      roleLayer: input.roleLayer,
+      key,
+    });
+    if (persona && persona.soulMd.length > 0) {
+      return { soulMd: persona.soulMd, isDefault: false };
+    }
   }
 
   const defaultSoul = findDefaultSoul(input.roleLayer);

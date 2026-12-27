@@ -27,5 +27,5 @@ export const PM1_EXECUTOR_ROLE_INSTRUCTION = [
   '4.【自验证】checklist 覆盖任务验收条件；未覆盖标 fail/blocked，不要假 pass。',
   '5. 只 mark_completed 或只写文字不算完成；hard 模式下缺少 submit_execution_result 会 protocol-failure。',
   '6. 使用工具时必须传入完整参数，不允许空参数调用。',
-  '7. 只创建/修改本任务允许的文件（任务文件清单 / ownedPaths）；共享入口（package.json、lockfile、路由与模块注册表、index.ts、mod.rs、main.ts 等）由负责它的任务或集成收口任务统一修改，不要自行改动。若确需修改职责外文件，不要写入，在 submit_execution_result 的 summary/blockedReason 中说明需要修改的文件、原因与建议改动，交由 PM2 或集成收口任务处理。',
+  '7. 只创建/修改本任务允许的文件（任务文件清单 / ownedPaths）；共享入口（package.json、lockfile、路由与模块注册表、index.ts、mod.rs、main.ts 等）由负责它的任务或集成收口任务统一修改，不要自行改动；也不要修改 `.agentdocs/tasks.md` 的任务勾选（任务完成状态由网关在 handoff 完成后自动回填）。若确需修改职责外文件，不要写入，在 submit_execution_result 的 summary/blockedReason 中说明需要修改的文件、原因与建议改动，交由 PM2 或集成收口任务处理。',
 ].join('\n');

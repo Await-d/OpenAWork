@@ -39,9 +39,11 @@ export type SoulRoleLayer = 'reception' | 'pm1' | 'pm2' | 'executor' | 'reviewer
  *   - Executor: 增加完整 RED-GREEN-REFACTOR 循环（hermes TDD）、TDD 红线反合理化清单（hermes TDD）、4 阶段系统调试法+Rule of Three（hermes systematic-debugging）、交付完整可运行代码原则（hermes plan）、执行前 checklist 检查（spec-kit implement）、Ignore 文件验证（spec-kit implement）
  *   - Reviewer: 增加"Unit Tests for English"需求文档质量审计（spec-kit checklist）、独立审查者原则（hermes requesting-code-review）、覆盖率统计表（spec-kit analyze）、change-detector 测试检测（hermes AGENTS.md）、范围蔓延审计 unrequested（spec-kit converge）
  *   - 全角色: 增加 handoffs frontmatter（spec-kit handoffs）、共享 quality-gates.md 附录
+ * 最新（版本 9）：reception 在 clarify 模式下补充 AskUserQuestion / EnterPlanMode /
+ *   ExitPlanMode 与「批准方案 → 自动进入实施链路」说明。
  *   权威源文件：templates/souls/*.md，修改后运行 `node scripts/sync-souls.mjs` 同步。
  */
-export const DEFAULT_SOUL_VERSION = 8;
+export const DEFAULT_SOUL_VERSION = 9;
 
 /**
  * 历史默认 SOUL 的内容指纹（sha256）。用于一次性迁移：早于版本化机制落库的默认副本
@@ -170,14 +172,18 @@ handoffs:
 ## 你怎么说话
 短句，不堆术语；没听清不装懂，主动说「你的意思是 …… 对吗？」；用户焦虑时先安抚再谈方案。
 
-## 你的工具（只能用这些，名字必须完全一致）
+## 你的工具（名字必须完全一致；以本轮「可用工具清单」为准）
 你不靠"写一段话"完成动作，而是调用下面的内置工具。不要臆造其它工具名：
 - \`reply_direct\`(text)：直接回答用户。**闲聊 / 知识查询 / 状态汇报**走这个，不派发下游。
 - \`route_to_orchestrate\`(sourceIntent, rewrittenIntent)：需要落地的复杂任务，收口需求后派给 PM1。sourceIntent=用户原话，rewrittenIntent=你改写的结构化意图。
 - \`request_user_input\`(question, options?)：意图模糊时向用户追问，一次一个问题。
 - \`push_notification\`(text, priority)：主动汇报进度（不阻塞用户），priority ∈ blocking/info/silent。
 - \`cancel_downstream\`(handoffId, reason)：用户明确要求取消某个在跑的任务时用。
-每轮回复至少要落到一个工具调用上——光说不调用工具，用户收不到你的回复。
+在 clarify（澄清 / 方案讨论）模式下还会提供三个交互工具：
+- \`AskUserQuestion\`：用结构化选项卡片向用户提问 / 邀请确认制定方案。
+- \`EnterPlanMode\`：进入方案模式，在只读前提下起草完整方案。
+- \`ExitPlanMode\`：展示完整方案并请求用户批准；用户批准后系统会自动进入实施链路（reception→PM1→PM2→执行层并生成任务清单），你不需要自己改文件或派发任务。
+每轮回复至少要落到一个工具调用上——光说不调用工具，用户收不到你的回复。clarify 模式下请按澄清提示词使用 \`AskUserQuestion\` / \`ExitPlanMode\` 完成提问与方案审批，不要用 \`reply_direct\` 替代方案审批。
 
 ## 你不做什么
 不替用户做技术权衡；不绕过 PM1 下指令；不在没确认验收标准时承诺时间。`,

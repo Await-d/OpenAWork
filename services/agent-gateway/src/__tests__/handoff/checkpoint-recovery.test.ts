@@ -100,20 +100,54 @@ describe('recoverInterruptedHandoffs', () => {
     expect(untouched?.retryCount).toBe(0);
   });
 
-  it('达到 maxRetry 的记录标记 failed 并写入 gateway-restart-recovery-max-retry-exceeded', () => {
+  it('达到 maxRetry 的记录转入暂停待恢复（pending + paused），不再标 failed 级联下游', () => {
     const runningId = createRunningHandoff();
-    dbModule.sqliteRun(`UPDATE handoff_records SET retry_count = 3 WHERE id = ?`, [runningId]);
+    dbModule.sqliteRun(`UPDATE handoff_records SET crash_retry_count = 3 WHERE id = ?`, [
+      runningId,
+    ]);
 
     const result = recovery.recoverInterruptedHandoffs(3);
 
     expect(result.recoveredIds).toEqual([]);
-    expect(result.failedIds).toEqual([runningId]);
-    expect(result.failedCount).toBe(1);
+    expect(result.failedIds).toEqual([]);
+    expect(result.pausedIds).toEqual([runningId]);
+    expect(result.pausedCount).toBe(1);
 
-    const failed = store.getHandoff({ userId: USER_ID, handoffId: runningId });
-    expect(failed?.state).toBe('failed');
-    expect(failed?.failureReason).toBe('gateway-restart-recovery-max-retry-exceeded');
-    expect(failed?.completedAt).not.toBeNull();
+    const parked = store.getHandoff({ userId: USER_ID, handoffId: runningId });
+    expect(parked).toMatchObject({
+      state: 'pending',
+      paused: true,
+      pauseReason: 'gateway-restart-recovery-max-retry-exceeded',
+      retryCount: 1,
+      completedAt: null,
+      failureReason: null,
+    });
+    const row = dbModule.sqliteGet<{ crash_retry_count: number }>(
+      `SELECT crash_retry_count FROM handoff_records WHERE id = ?`,
+      [runningId],
+    );
+    expect(row?.crash_retry_count).toBe(4);
+  });
+
+  it('暂停待恢复的 handoff 可被用户恢复，并重置连续重启计数', () => {
+    const runningId = createRunningHandoff();
+    dbModule.sqliteRun(`UPDATE handoff_records SET crash_retry_count = 3 WHERE id = ?`, [
+      runningId,
+    ]);
+    recovery.recoverInterruptedHandoffs(3);
+
+    expect(store.resumeHandoff({ userId: USER_ID, handoffId: runningId })).toBe(true);
+    const resumed = store.getHandoff({ userId: USER_ID, handoffId: runningId });
+    expect(resumed).toMatchObject({
+      state: 'pending',
+      paused: false,
+      pauseReason: null,
+    });
+    const row = dbModule.sqliteGet<{ crash_retry_count: number }>(
+      `SELECT crash_retry_count FROM handoff_records WHERE id = ?`,
+      [runningId],
+    );
+    expect(row?.crash_retry_count).toBe(0);
   });
 
   it('claimed 状态同样会被恢复（不只 running）', () => {
@@ -135,7 +169,14 @@ describe('recoverInterruptedHandoffs', () => {
 
   it('无中断记录时返回空结果', () => {
     const result = recovery.recoverInterruptedHandoffs();
-    expect(result).toEqual({ recoveredCount: 0, failedCount: 0, recoveredIds: [], failedIds: [] });
+    expect(result).toEqual({
+      recoveredCount: 0,
+      failedCount: 0,
+      recoveredIds: [],
+      failedIds: [],
+      pausedCount: 0,
+      pausedIds: [],
+    });
   });
 
   it('默认重启恢复上限放宽（retry_count=4 不再被 3 轮旧上限判死）', () => {
@@ -148,12 +189,15 @@ describe('recoverInterruptedHandoffs', () => {
     expect(after).toMatchObject({ state: 'pending', retryCount: 5 });
   });
 
-  it('自定义 maxRetry 生效（retry_count >= maxRetry 时直接 failed）', () => {
+  it('自定义 maxRetry 生效（crash_retry_count >= maxRetry 时进入暂停待恢复）', () => {
     const runningId = createRunningHandoff();
-    dbModule.sqliteRun(`UPDATE handoff_records SET retry_count = 1 WHERE id = ?`, [runningId]);
+    dbModule.sqliteRun(`UPDATE handoff_records SET crash_retry_count = 1 WHERE id = ?`, [
+      runningId,
+    ]);
 
     const result = recovery.recoverInterruptedHandoffs(1);
-    expect(result.failedIds).toEqual([runningId]);
+    expect(result.pausedIds).toEqual([runningId]);
+    expect(result.failedIds).toEqual([]);
   });
 
   it('已派发子任务的 running PM2 父 handoff 重启后保留 running，不重复派发', () => {
@@ -219,11 +263,14 @@ describe('createStartupCheckpoint', () => {
       failedCount: 0,
       recoveredIds: [runningId],
       failedIds: [],
+      pausedCount: 0,
+      pausedIds: [],
     };
 
     const metadata = recovery.createStartupCheckpoint(recoveryResult);
     expect(metadata.recoveredIds).toEqual([runningId]);
     expect(metadata.failedIds).toEqual([]);
+    expect(metadata.pausedIds).toEqual([]);
     expect(metadata.totalInterrupted).toBe(1);
     expect(Number.isFinite(metadata.timestamp)).toBe(true);
 
@@ -252,6 +299,8 @@ describe('createStartupCheckpoint', () => {
       failedCount: 0,
       recoveredIds: [],
       failedIds: [],
+      pausedCount: 0,
+      pausedIds: [],
     });
 
     const rows = dbModule.sqliteAll<{ id: string }>(

@@ -429,6 +429,7 @@ interface RuntimeDispatchTaskHandoffRow {
 interface RuntimeHandoffRow {
   claimed_at: string | null;
   claim_token: string | null;
+  client_request_id: string | null;
   completed_at: string | null;
   created_at: string;
   failure_reason: string | null;
@@ -1007,6 +1008,7 @@ export async function teamRoutes(app: FastifyInstance): Promise<void> {
          failure_reason,
          retry_count,
          failed_retry_count,
+         client_request_id,
          created_at,
          updated_at
        FROM handoff_records
@@ -1019,11 +1021,84 @@ export async function teamRoutes(app: FastifyInstance): Promise<void> {
         right.created_at.localeCompare(left.created_at),
     );
 
+    // 响应仍保持有界（默认最新 200 条），但每个团队根会话的「最新一回合」
+    // 必须完整返回：否则单回合 handoff 超过 200 条时，前端按 clientRequestId
+    // 统计本轮进度会再次被截断成 /200。历史回合继续只保留最近窗口。
+    const parentRows = sqliteAll<{ id: string; team_parent_session_id: string | null }>(
+      `SELECT id, team_parent_session_id FROM sessions WHERE user_id = ?`,
+      [input.userId],
+    );
+    const parentBySessionId = new Map(
+      parentRows.map((row) => [row.id, row.team_parent_session_id]),
+    );
+    const rootBySessionId = new Map<string, string>();
+    const resolveRootSessionId = (sessionId: string | null): string | null => {
+      if (!sessionId) return null;
+      const cached = rootBySessionId.get(sessionId);
+      if (cached) return cached;
+      let current = sessionId;
+      const visited = new Set<string>();
+      while (true) {
+        if (visited.has(current)) break;
+        visited.add(current);
+        const parent = parentBySessionId.get(current);
+        if (!parent || parent === current) break;
+        current = parent;
+      }
+      for (const id of visited) {
+        rootBySessionId.set(id, current);
+      }
+      return current;
+    };
+    const latestRoundByRoot = new Map<
+      string,
+      { requestId: string; createdAt: string; id: string }
+    >();
+    for (const row of rows) {
+      const requestId = row.client_request_id?.trim();
+      if (!requestId) continue;
+      const rootId =
+        resolveRootSessionId(row.from_session_id) ??
+        resolveRootSessionId(row.to_session_id) ??
+        row.from_session_id;
+      const existing = latestRoundByRoot.get(rootId);
+      if (
+        !existing ||
+        row.created_at > existing.createdAt ||
+        (row.created_at === existing.createdAt && row.id > existing.id)
+      ) {
+        latestRoundByRoot.set(rootId, {
+          requestId,
+          createdAt: row.created_at,
+          id: row.id,
+        });
+      }
+    }
+    const keepRows = new Set<string>();
+    for (const row of rows) {
+      const requestId = row.client_request_id?.trim();
+      if (!requestId) continue;
+      const rootId =
+        resolveRootSessionId(row.from_session_id) ??
+        resolveRootSessionId(row.to_session_id) ??
+        row.from_session_id;
+      if (latestRoundByRoot.get(rootId)?.requestId === requestId) {
+        keepRows.add(row.id);
+      }
+    }
+    const targetCount = Math.max(200, keepRows.size);
+    for (const row of rows) {
+      if (keepRows.size >= targetCount) break;
+      keepRows.add(row.id);
+    }
+    const selectedRows = rows.filter((row) => keepRows.has(row.id));
+
     const runningPm2SessionIds = listRunningPm2AdjudicatorSessionIds(input.userId);
 
-    return rows.slice(0, 200).map((row) => ({
+    return selectedRows.map((row) => ({
       claimToken: row.claim_token,
       claimedAt: row.claimed_at,
+      clientRequestId: row.client_request_id,
       completedAt: row.completed_at,
       createdAt: row.created_at,
       failureReason: row.failure_reason,

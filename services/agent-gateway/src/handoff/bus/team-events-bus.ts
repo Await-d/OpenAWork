@@ -263,6 +263,8 @@ export function publishHandoffEvent(input: {
       toSessionId: input.record.toSessionId,
       state: input.record.state,
       retryCount: input.record.retryCount,
+      clientRequestId: input.record.clientRequestId,
+      createdAt: input.record.createdAt,
       ...(input.record.failureReason ? { reason: input.record.failureReason } : {}),
       ...(recoverableFailure !== undefined ? { recoverableFailure } : {}),
       ...(assignedMember ? { assignedMember } : {}),

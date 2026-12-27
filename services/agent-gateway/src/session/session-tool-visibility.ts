@@ -349,7 +349,25 @@ export function isQuestionToolEnabledForSessionMetadata(
   //   1. metadata.teamWorkspaceId 存在（watcher 从父 session 继承）
   //   2. metadata.teamRoleInstance 存在（team-session-create.ts 创建时必定写入）
   // 即使 questionToolEnabled 被显式设为 true 也不放行。
-  if (typeof metadata['teamWorkspaceId'] === 'string' || isRecord(metadata['teamRoleInstance'])) {
+  //
+  // 唯一例外：reception 是直接面向用户的接待层，方案澄清与「批准后开始实施」
+  // 需要阻塞式提问 / 审批卡片；只有 reception 放行，其余后台团队层仍禁用。
+  const teamRoleInstance = metadata['teamRoleInstance'];
+  // 显式团队角色实例（teamRoleInstance）优先级最高：只要存在就按其 roleLayer 判定，
+  // 不能被 metadata.teamDefinition 之类的根会话兜底字段覆盖（否则残留了
+  // teamDefinition 的后台层会话也会被误判成 reception）。
+  const isTeamReception = isRecord(teamRoleInstance)
+    ? teamRoleInstance['roleLayer'] === 'reception'
+    : // 根 reception 会话由 routes/team.ts 走 createTeamSession({ roleLayer: 'reception' })
+      // 创建：带 teamWorkspaceId + teamDefinition，但历史上不写 teamRoleInstance
+      //（默认 dialogueMode='clarify'）。后台执行层子会话没有 teamDefinition，或带
+      //  自己的 teamRoleInstance（roleLayer 非 reception），不会被这里放行。
+      isRecord(metadata['teamDefinition']) ||
+      (typeof metadata['teamWorkspaceId'] === 'string' && metadata['dialogueMode'] === 'clarify');
+  if (
+    (typeof metadata['teamWorkspaceId'] === 'string' || isRecord(teamRoleInstance)) &&
+    !isTeamReception
+  ) {
     return false;
   }
 

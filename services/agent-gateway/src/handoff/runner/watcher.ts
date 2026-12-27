@@ -1123,6 +1123,29 @@ export class HandoffWatcher {
                   claimToken: input.claimToken,
                 });
           if (didComplete) {
+            // 任务完成事实回填到 .agentdocs/tasks.md（网关统一写入，避免 executor
+            // 在 ownedPaths 守卫下无法修改共享任务清单导致勾选永远停在 `[ ]`）。
+            if (
+              input.handoff.toRoleLayer === 'executor' ||
+              input.handoff.toRoleLayer === 'reviewer'
+            ) {
+              try {
+                const { markCompletedTaskInWorkspaceTasks } =
+                  await import('./workspace-task-completion.js');
+                markCompletedTaskInWorkspaceTasks({
+                  userId: input.handoff.userId,
+                  fromSessionId: input.handoff.fromSessionId,
+                  payload: input.handoff.payload,
+                });
+              } catch (taskSyncErr) {
+                logGatewayWarn(
+                  `[watcher] 回填任务完成状态失败（${input.handoff.id}）：${
+                    taskSyncErr instanceof Error ? taskSyncErr.message : String(taskSyncErr)
+                  }`,
+                );
+              }
+            }
+
             // 幻觉检测门禁 — handoff 完成后验证 agent 输出是否真实
             //（参考 hermes-agent v0.13.0）
             try {

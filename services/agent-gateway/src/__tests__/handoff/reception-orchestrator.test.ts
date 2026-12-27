@@ -546,6 +546,82 @@ describe('orchestrateReceptionInput', () => {
     expect(listHandoffsFor(SESSION_ID)).toHaveLength(0);
   });
 
+  it('讨论阶段裸确认（对 / 可以）不走实施派发，继续 clarify 对话', async () => {
+    const result = await orchestrator.orchestrateReceptionInput({
+      userId: USER_ID,
+      receptionSessionId: SESSION_ID,
+      userIntent: '可以',
+      persistUserMessage: false,
+      persistAckMessage: false,
+    });
+
+    expect(result).toMatchObject({ triggered: false, reason: 'discuss-answer' });
+    expect(runSessionInBackgroundMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sessionId: SESSION_ID,
+        userId: USER_ID,
+        requestData: expect.objectContaining({
+          dialogueMode: 'clarify',
+          message: '可以',
+        }),
+      }),
+    );
+    expect(listHandoffsFor(SESSION_ID)).toHaveLength(0);
+  });
+
+  it('方案审批通过时忽略残留 grill 状态，仍进入实施编排', async () => {
+    process.env['AI_API_BASE_URL'] = 'https://example.test/v1';
+    process.env['AI_API_KEY'] = 'sk-test';
+    process.env['AI_DEFAULT_MODEL'] = 'gpt-test';
+    await seedGrillAtConfirmation(SESSION_ID, '重构整个系统架构');
+
+    const result = await orchestrator.orchestrateReceptionInput({
+      userId: USER_ID,
+      receptionSessionId: SESSION_ID,
+      userIntent: '确认执行已批准方案并开始实施',
+      context: '用户已批准方案：\n## 登录方案\n- 新增登录接口',
+      approvedPlan: '## 登录方案\n- 新增登录接口',
+      autoRunInit: false,
+      persistUserMessage: false,
+      persistAckMessage: false,
+    });
+
+    expect(result.triggered).toBe(true);
+    expect(listHandoffsFor(SESSION_ID)).toHaveLength(1);
+  });
+
+  it('方案审批通过（approvedPlan）时强制走完整编排并写入 handoff payload', async () => {
+    process.env['AI_API_BASE_URL'] = 'https://example.test/v1';
+    process.env['AI_API_KEY'] = 'sk-test';
+    process.env['AI_DEFAULT_MODEL'] = 'gpt-test';
+    llmCompletion.mockClear();
+    runSessionInBackgroundMock.mockClear();
+
+    const result = await orchestrator.orchestrateReceptionInput({
+      userId: USER_ID,
+      receptionSessionId: SESSION_ID,
+      userIntent: '确认执行已批准方案并开始实施',
+      context: '用户已批准以下方案：\n## 登录方案\n- 新增登录接口\n- 补充单测',
+      approvedPlan: '## 登录方案\n- 新增登录接口\n- 补充单测',
+      autoRunInit: false,
+      persistUserMessage: false,
+      persistAckMessage: false,
+    });
+
+    expect(result.triggered).toBe(true);
+    expect(runSessionInBackgroundMock).not.toHaveBeenCalled();
+    expect(
+      llmCompletion.mock.calls.some(([config]) =>
+        String((config as { prompt?: string }).prompt ?? '').includes('新增登录接口'),
+      ),
+    ).toBe(true);
+    const handoffs = listHandoffsFor(SESSION_ID);
+    expect(handoffs).toHaveLength(1);
+    const payload = readHandoffPayload(handoffs[0]!.id);
+    expect(payload['approvedPlan']).toBe('## 登录方案\n- 新增登录接口\n- 补充单测');
+    expect(payload['sourceIntent']).toBe('确认执行已批准方案并开始实施');
+  });
+
   it('grill 决策走确定性澄清链条，不触发前台模型轮次（无 dialogueMode 覆盖）', async () => {
     const result = await orchestrator.orchestrateReceptionInput({
       userId: USER_ID,

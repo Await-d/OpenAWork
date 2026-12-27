@@ -7,10 +7,12 @@
  *   - 不再产生孤儿 shadow repo
  *
  * 本模块在 Gateway 启动时被调用一次，负责：
- *   1. 将所有 `claimed`/`running` 状态的 handoff 标记为 `interrupted`
- *      （通过 failure_reason 记录），然后回退到 `pending` 等待 watcher 重新 claim
- *   2. 记录恢复日志，便于审计
- *   3. 磁盘护栏：checkpoint 文件大小 + 数量上限，防止膨胀
+ *   1. 将所有 `claimed`/`running` 状态的 handoff 回退到 `pending` 等待 watcher 重新 claim；
+ *      当连续重启恢复次数（crash_retry_count）达到上限时，不判任务失败（否则会沿依赖链
+ *      blocked-by-dependency 级联污染下游），而是转为 `pending + paused` 的「暂停待恢复」，
+ *      由用户恢复或后续恢复策略接管；
+ *   2. 记录恢复日志，便于审计；
+ *   3. 磁盘护栏：checkpoint 文件大小 + 数量上限，防止膨胀。
  *
  * 与 `reclaimAbandonedHandoffs` 的区别：
  *   - reclaimAbandoned 是**运行时**周期性扫描心跳超时的 handoff
@@ -23,6 +25,7 @@ export interface InterruptedHandoffRow {
   id: string;
   state: string;
   retry_count: number;
+  crash_retry_count: number;
   to_session_id: string | null;
   to_role_layer: string;
   result_json: string | null;
@@ -53,12 +56,16 @@ function hasDispatchedChildHandoffs(resultJson: string | null | undefined): bool
 export interface RecoveryResult {
   /** 被回退到 pending 的 handoff 数量 */
   recoveredCount: number;
-  /** 因达到 maxRetry 被标记为 failed 的 handoff 数量 */
+  /** 因达到 maxRetry 被标记为 failed 的 handoff 数量（保留字段以兼容旧调用方） */
   failedCount: number;
   /** 被恢复的 handoff ID 列表（用于事件推送） */
   recoveredIds: string[];
-  /** 被标记为 failed 的 handoff ID 列表 */
+  /** 被标记为 failed 的 handoff ID 列表（保留字段以兼容旧调用方） */
   failedIds: string[];
+  /** 达到重启恢复上限后转入「暂停待恢复」的数量（不失败、不级联下游） */
+  pausedCount: number;
+  /** 进入暂停待恢复状态的 handoff ID 列表 */
+  pausedIds: string[];
 }
 
 const DEFAULT_MAX_RETRY = 30;
@@ -82,14 +89,14 @@ function resolveDefaultMaxRetry(): number {
  * Gateway 启动时调用：恢复所有中断的 handoff。
  *
  * 把所有 `claimed`/`running` 状态的 handoff 回退到 `pending`（retry_count+1），
- * 或者在 retry_count 已达上限时标记为 `failed`。
- *
- * 这确保 Gateway 崩溃/重启后，没有 handoff 卡在中间态。
+ * 或在连续重启恢复次数达到上限时转入 `pending + paused`（暂停待恢复，等待用户恢复）。
+ * 这确保 Gateway 崩溃/重启后，没有 handoff 卡在中间态，也不会把基础设施重启误判成
+ * 任务失败而级联取消整批下游任务。
  */
 export function recoverInterruptedHandoffs(maxRetry = resolveDefaultMaxRetry()): RecoveryResult {
   // 查找所有非终态的 handoff（claimed/running）
   const interrupted = sqliteAll<InterruptedHandoffRow>(
-    `SELECT id, state, retry_count, to_session_id, to_role_layer, result_json
+    `SELECT id, state, retry_count, crash_retry_count, to_session_id, to_role_layer, result_json
      FROM handoff_records
      WHERE state IN ('claimed', 'running')`,
     [],
@@ -97,6 +104,7 @@ export function recoverInterruptedHandoffs(maxRetry = resolveDefaultMaxRetry()):
 
   const recoveredIds: string[] = [];
   const failedIds: string[] = [];
+  const pausedIds: string[] = [];
   const preservedRunningPm2Ids: string[] = [];
 
   for (const row of interrupted) {
@@ -112,20 +120,34 @@ export function recoverInterruptedHandoffs(maxRetry = resolveDefaultMaxRetry()):
       preservedRunningPm2Ids.push(row.id);
       continue;
     }
-    if (row.retry_count >= maxRetry) {
-      // 超过最大重试次数 → 标记为 failed
+    if (row.crash_retry_count >= maxRetry) {
+      // 重启恢复次数达到上限：不再判 failed（否则一个上游失败会沿依赖链
+      // blocked-by-dependency 级联污染整批下游）。改为 pending + paused，
+      // 让任务停在「暂停待恢复」，等待用户点恢复或下一轮恢复策略接管；
+      // 依赖它的任务看到 pending 只会等待，不会被误判为失败或取消。
       sqliteRun(
         `UPDATE handoff_records
-           SET state = 'failed',
-               failure_reason = 'gateway-restart-recovery-max-retry-exceeded',
-               completed_at = datetime('now'),
+           SET state = 'pending',
+               claim_token = NULL,
+               claimed_at = NULL,
+               started_at = NULL,
+               completed_at = NULL,
+               failure_reason = NULL,
+               paused = 1,
+               paused_at = datetime('now'),
+               paused_by_user_id = NULL,
+               pause_reason = 'gateway-restart-recovery-max-retry-exceeded',
+               retry_count = retry_count + 1,
+               crash_retry_count = crash_retry_count + 1,
                updated_at = datetime('now')
          WHERE id = ? AND state IN ('claimed', 'running')`,
         [row.id],
       );
-      failedIds.push(row.id);
+      pausedIds.push(row.id);
     } else {
-      // 回退到 pending，等待 watcher 重新 claim
+      // 回退到 pending，等待 watcher 重新 claim。
+      // 保留 `retry_count` 递增（生成新的执行 attempt id，避免消息/工具结果 replay），
+      // 另用 `crash_retry_count` 统计连续重启恢复次数，避免消耗任务重试语义。
       sqliteRun(
         `UPDATE handoff_records
            SET state = 'pending',
@@ -133,6 +155,7 @@ export function recoverInterruptedHandoffs(maxRetry = resolveDefaultMaxRetry()):
                claimed_at = NULL,
                started_at = NULL,
                retry_count = retry_count + 1,
+               crash_retry_count = crash_retry_count + 1,
                updated_at = datetime('now')
          WHERE id = ? AND state IN ('claimed', 'running')`,
         [row.id],
@@ -146,11 +169,19 @@ export function recoverInterruptedHandoffs(maxRetry = resolveDefaultMaxRetry()):
     failedCount: failedIds.length,
     recoveredIds,
     failedIds,
+    pausedCount: pausedIds.length,
+    pausedIds,
   };
 
-  if (result.recoveredCount > 0 || result.failedCount > 0 || preservedRunningPm2Ids.length > 0) {
+  if (
+    result.recoveredCount > 0 ||
+    result.failedCount > 0 ||
+    result.pausedCount > 0 ||
+    preservedRunningPm2Ids.length > 0
+  ) {
     console.info(
       `[checkpoint-v2] Gateway 重启恢复：${result.recoveredCount} 个 handoff 回退到 pending，` +
+        `${result.pausedCount} 个因超过最大重启恢复次数转入暂停待恢复，` +
         `${result.failedCount} 个因超过最大重试被标记为 failed，` +
         `${preservedRunningPm2Ids.length} 个已派发的 PM2 父 handoff 保留 running 继续等待子任务`,
     );
@@ -173,6 +204,8 @@ export interface CheckpointMetadata {
   timestamp: number;
   recoveredIds: string[];
   failedIds: string[];
+  pausedIds?: string[];
+  pausedCount?: number;
   totalInterrupted: number;
 }
 
@@ -181,7 +214,9 @@ export function createStartupCheckpoint(result: RecoveryResult): CheckpointMetad
     timestamp: Date.now(),
     recoveredIds: result.recoveredIds,
     failedIds: result.failedIds,
-    totalInterrupted: result.recoveredCount + result.failedCount,
+    pausedIds: result.pausedIds,
+    pausedCount: result.pausedCount,
+    totalInterrupted: result.recoveredCount + result.failedCount + result.pausedCount,
   };
 
   // 持久化到 DB（handoff_checkpoints 表）

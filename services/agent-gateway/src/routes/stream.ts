@@ -1441,7 +1441,7 @@ export async function executeToolCalls(input: {
   pendingToolCallIds: string[];
   terminalInstructionExecuted: boolean;
 }> {
-  const sandbox = createDefaultSandbox([], { userId: input.userId });
+  const sandbox = createDefaultSandbox([], { userId: input.userId, sessionId: input.sessionId });
   const sessionMetadata = parseSessionMetadataJson(input.sessionContext.metadataJson);
   // 递归解析 workingDirectory：team 子 session 可能没有直接设置，
   // 需要通过父 session 链向上查找，确保工具拿到正确的工作区路径。

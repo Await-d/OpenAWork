@@ -282,6 +282,8 @@ async function waitForSessionStreamSlot(input: {
 async function continueFromApprovedToolResult(input: {
   replayCalls?: BlockedToolCallResumeEntry[];
   dialogueModeAfterApproval?: DialogueMode;
+  /** true：只落库已答复的工具结果并收敛会话状态，不继续拉起模型轮次。 */
+  skipModelRound?: boolean;
   initialToolResults: Array<{
     attachments?: InputImageContent[];
     isError: boolean;
@@ -723,7 +725,19 @@ async function continueFromApprovedToolResult(input: {
           userId: input.userId,
         })
       ) {
-        if (input.dialogueModeAfterApproval && replayCalls.length > 0) {
+        if (input.skipModelRound === true && replayCalls.length > 0) {
+          // 团队方案审批只批准方案，不执行审批前同批被阻塞的其它工具调用；
+          // 落错误结果保持 transcript 完整（避免留下无结果的 tool_call）。
+          for (const { toolCallId, toolName } of replayCalls) {
+            await persistResult({
+              isError: true,
+              output:
+                '方案审批仅批准方案，审批前同批的其它工具调用未执行；如需执行请由实施任务重新发起。',
+              toolCallId,
+              toolName,
+            });
+          }
+        } else if (input.dialogueModeAfterApproval && replayCalls.length > 0) {
           // 方案审批只批准方案。切换前的兄弟调用不得借新模式重放或转交另一项待决交互。
           const completedCallIds = new Set(
             listSessionMessages(input).flatMap((message) =>
@@ -753,6 +767,20 @@ async function continueFromApprovedToolResult(input: {
             signal: abortController.signal,
           });
         }
+      }
+
+      // 团队方案审批（ExitPlanMode 批准后自动进入实施编排）：只把已答复的
+      // 工具结果落库（清除历史里的 pending 标记、让界面显示批准结果），不再
+      // 续跑接待模型——真正的实施由 orchestrateReceptionInput 创建的 handoff 接手。
+      if (input.skipModelRound === true) {
+        const pendingInteraction = hasPendingSessionInteraction(input.sessionId);
+        setPersistedSessionStateStatus({
+          sessionId: input.sessionId,
+          status: pendingInteraction ? 'paused' : 'idle',
+          userId: input.userId,
+        });
+        wl.flush(ctx, 200);
+        return { pendingInteraction, statusCode: 200, skippedContinuation: true };
       }
 
       // 权限和提问共用续跑入口。只要还有 pending/deciding 交互，就先保存
@@ -1569,6 +1597,7 @@ export async function resumeAnsweredQuestionRequest(input: {
   payload: ApprovedPermissionResumePayload;
   answerOutput: string;
   dialogueModeAfterApproval?: DialogueMode;
+  skipModelRound?: boolean;
   sessionId: string;
   userId: string;
 }): Promise<void> {
@@ -1579,6 +1608,7 @@ async function resumeAnsweredQuestionRequestNow(input: {
   payload: ApprovedPermissionResumePayload;
   answerOutput: string;
   dialogueModeAfterApproval?: DialogueMode;
+  skipModelRound?: boolean;
   sessionId: string;
   userId: string;
 }): Promise<void> {
@@ -1613,6 +1643,7 @@ async function resumeAnsweredQuestionRequestNow(input: {
   try {
     // 回答替代提问锚点的执行结果；迟到回答只入库，不重放已经翻篇的兄弟调用。
     resumeResult = await continueFromApprovedToolResult({
+      ...(input.skipModelRound === true ? { skipModelRound: true } : {}),
       ...(input.dialogueModeAfterApproval
         ? { dialogueModeAfterApproval: input.dialogueModeAfterApproval }
         : {}),

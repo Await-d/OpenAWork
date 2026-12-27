@@ -87,3 +87,15 @@ export function classifyDiscussionIntent(rawIntent: string): DiscussionIntentCla
 export function isDiscussionOnlyIntent(rawIntent: string): boolean {
   return classifyDiscussionIntent(rawIntent).isDiscussion;
 }
+
+/**
+ * 裸确认（仅「对 / 可以 / 确认 / 同意」等，无任何具体动作词）。
+ *
+ * 在团队接待层里这类短句很容易出现在方案讨论过程中（例如同意某个澄清选项），
+ * 不能再按「确认执行」直接触发 orchestrate；实施必须经 ExitPlanMode 审批。
+ */
+export function isBareConfirmationIntent(rawIntent: string): boolean {
+  const text = rawIntent.trim();
+  if (text.length === 0) return false;
+  return /^(?:是|是的|对的?|对|可以|行|没问题|确认|同意)[!！。.?\s]*$/i.test(text);
+}

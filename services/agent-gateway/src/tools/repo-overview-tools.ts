@@ -155,7 +155,10 @@ interface ResolveTargetResult {
   repository?: string;
 }
 
-function resolveTargetPath(input: RepoOverviewInput): ResolveTargetResult {
+function resolveTargetPath(
+  input: RepoOverviewInput,
+  extraWorkspaceRoots: readonly string[] = [],
+): ResolveTargetResult {
   if (input.path) {
     if (!path.isAbsolute(input.path)) {
       throw new Error('repo_overview path must be absolute');
@@ -166,7 +169,9 @@ function resolveTargetPath(input: RepoOverviewInput): ResolveTargetResult {
     if (!allowAny) {
       const reposRootResolved = path.resolve(reposRoot);
       const insideReposCache = isPathWithinRoot(resolved, reposRootResolved);
-      const insideWorkspaceRoot = WORKSPACE_ROOTS.some((root) => isPathWithinRoot(resolved, root));
+      const insideWorkspaceRoot =
+        WORKSPACE_ROOTS.some((root) => isPathWithinRoot(resolved, root)) ||
+        extraWorkspaceRoots.some((root) => isPathWithinRoot(resolved, root));
       const inside = insideReposCache || insideWorkspaceRoot;
       if (!inside) {
         throw new Error(
@@ -284,6 +289,15 @@ function packageJsonEntrypoints(pkg: Record<string, unknown> | undefined): strin
 
 interface CreateRepoOverviewToolDeps {
   gitRun?: GitRunner;
+  /**
+   * 会话级工作区根（每次调用时实时解析）。
+   *
+   * `WORKSPACE_ROOTS` 是**进程级**配置（`WORKSPACE_ROOTS` 环境变量 / 进程 cwd 发现），
+   * 而团队会话的 workingDirectory 是**会话级**绑定。会话工作区不在进程根下时，
+   * `repo_overview(path=会话工作区)` 会被误拒（2026-12-27 排障包 #19），而 read /
+   * grep / glob 等工具都按会话工作区判定。沙箱带 sessionId 时注入这个解析器。
+   */
+  resolveSessionWorkspaceRoots?: () => readonly string[];
 }
 
 export function createRepoOverviewTool(
@@ -298,7 +312,8 @@ export function createRepoOverviewTool(
     inputSchema: repoOverviewInputSchema,
     outputSchema: repoOverviewOutputSchema,
     timeout: 60_000,
-    execute: async (input, signal) => executeRepoOverview(input, signal, gitRun),
+    execute: async (input, signal) =>
+      executeRepoOverview(input, signal, gitRun, deps.resolveSessionWorkspaceRoots?.() ?? []),
   };
 }
 
@@ -306,8 +321,9 @@ async function executeRepoOverview(
   input: RepoOverviewInput,
   signal: AbortSignal | undefined,
   gitRun: GitRunner,
+  extraWorkspaceRoots: readonly string[] = [],
 ): Promise<RepoOverviewOutput> {
-  const target = resolveTargetPath(input);
+  const target = resolveTargetPath(input, extraWorkspaceRoots);
   const depth = input.depth ?? DEFAULT_DEPTH;
 
   let stat: Stats;

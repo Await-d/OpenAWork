@@ -420,6 +420,21 @@ describe('buildIndependentReviewPackage', () => {
     expect(dispatchPackageSchema.parse(review)).toBeTruthy();
   });
 
+  it('独立评审包 context 显式给出评审任务 ID，避免 reviewer 填 T001-T008 或会话 UUID', () => {
+    // 2026-12-27 排障包：#10/#16 提交 taskId=T001-T008、#23 提交会话 UUID，
+    // 都被 `taskId 不匹配：期望 T-REVIEW` 打回——评审包 context 只列了被评审任务，
+    // 从没告诉 reviewer 自己的 taskId。
+    const review = buildIndependentReviewPackage({
+      packages: basePackages,
+      artifactRefs: { tasksId: 'tasks-1' },
+      assignedMemberRoster: DEFAULT_FIXED_TEAM_MEMBER_SLOTS,
+      context: '后端仓储与回归验证',
+    });
+
+    expect(review?.context).toContain(`**评审任务 ID**：${INDEPENDENT_REVIEW_TASK_ID}`);
+    expect(review?.context).toContain('submit_review');
+  });
+
   it('已有只读 reviewer 任务时不重复添加', () => {
     const withExplicitReviewer = buildDispatchPackages({
       tasks: [

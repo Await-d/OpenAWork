@@ -396,7 +396,7 @@ export async function replayBlockedToolCalls(input: {
     toolCallDefinitions,
   });
   if (calls.length === 0) return [];
-  const sandbox = createDefaultSandbox([], { userId: input.userId });
+  const sandbox = createDefaultSandbox([], { userId: input.userId, sessionId: input.sessionId });
   const executionContext = createStreamExecutionContext(
     input.payload.clientRequestId,
     input.payload.nextRound,

@@ -10,7 +10,8 @@ import { codesearchToolDefinition } from '../codesearch-tools.js';
 import { createEditTool } from '../edit-tools.js';
 import { interactiveBashToolDefinition } from '../interactive-bash-tools.js';
 import { repoCloneToolDefinition } from '../repo-clone-tools.js';
-import { repoOverviewToolDefinition } from '../repo-overview-tools.js';
+import { createRepoOverviewTool, repoOverviewToolDefinition } from '../repo-overview-tools.js';
+import { getSessionWorkspaceResolution } from '../../workspace/workspace-safety.js';
 import {
   lspCallHierarchyToolDefinition,
   lspFindReferencesToolDefinition,
@@ -44,6 +45,13 @@ export interface CreateDefaultSandboxOptions {
    * keep the legacy registration so behaviour is unchanged.
    */
   userId?: string;
+  /**
+   * 当前会话 id。传入后 `repo_overview` 额外把该会话的 workingDirectory 视为
+   * 允许根：`WORKSPACE_ROOTS` 只是进程级配置（env / 进程 cwd 发现），团队会话的
+   * workingDirectory 不在其下时 `repo_overview(path=会话工作区)` 会被误拒
+   * （2026-12-27 排障包 #19），而 read / grep / glob 都按会话工作区判定。
+   */
+  sessionId?: string;
 }
 
 export function createDefaultSandbox(
@@ -198,9 +206,21 @@ export function createDefaultSandbox(
     typeof repoCloneToolDefinition.inputSchema,
     typeof repoCloneToolDefinition.outputSchema
   >(repoCloneToolDefinition);
+  // 会话级 `repo_overview`：额外认会话工作目录为允许根（进程级 WORKSPACE_ROOTS 不含它时
+  // 会被误拒）。解析器每次调用时实时读取会话绑定，会话切换目录后无需重建沙箱。
+  const sessionId = options.sessionId;
+  const repoOverviewTool = sessionId
+    ? createRepoOverviewTool({
+        resolveSessionWorkspaceRoots: () => {
+          const resolution = getSessionWorkspaceResolution(sessionId);
+          // SSH 远端会话的 path 是远端主机路径，本地文件系统上没有对应目录，不能当允许根。
+          return resolution && !resolution.remote ? [resolution.path] : [];
+        },
+      })
+    : repoOverviewToolDefinition;
   sandbox.register<
     typeof repoOverviewToolDefinition.inputSchema,
     typeof repoOverviewToolDefinition.outputSchema
-  >(repoOverviewToolDefinition);
+  >(repoOverviewTool);
   return sandbox;
 }

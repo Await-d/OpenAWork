@@ -91,6 +91,27 @@ export function createPhaseCAwareRunner(): HandoffTaskRunner {
 //   3. 检查执行结果：抛异常或 stopReason==='error' → 抛出让 watcher failHandoff
 //   4. 成功才设置 substate='completed' 并写入 handoff result_json
 
+/**
+ * 从 dispatch_package payload 读取本任务自己的 taskId。
+ *
+ * `submit_execution_result` / `submit_review` 会把传入的 taskId 与 handoff payload
+ * 的 `taskMarkers.taskId` 做严格相等校验；但旧版 user message 只给了 goal / context，
+ * 没把 taskId 告诉模型——模型只能从注入的团队恢复上下文里抄（工作区兜底任务的 id
+ * 带 `workspace:` 前缀，见 team-resume-context.ts），于是反复触发 `taskId 不匹配`。
+ * 把 taskId 显式写进 user message，从源头消除猜测。
+ */
+function readDispatchTaskId(payload: Record<string, unknown> | null): string | null {
+  if (!payload) return null;
+  const markers = payload['taskMarkers'];
+  if (typeof markers === 'object' && markers !== null && !Array.isArray(markers)) {
+    const taskId = (markers as Record<string, unknown>)['taskId'];
+    if (typeof taskId === 'string' && taskId.trim().length > 0) return taskId.trim();
+  }
+  const taskId = payload['taskId'];
+  if (typeof taskId === 'string' && taskId.trim().length > 0) return taskId.trim();
+  return null;
+}
+
 async function runExecutionLayer(input: Parameters<HandoffTaskRunner>[0]): Promise<void> {
   if (input.handoff.toRoleLayer !== 'executor' && input.handoff.toRoleLayer !== 'reviewer') {
     throw new Error(`runExecutionLayer 收到非法层级：${input.handoff.toRoleLayer}`);
@@ -128,10 +149,19 @@ async function runExecutionLayer(input: Parameters<HandoffTaskRunner>[0]): Promi
   const roleInstruction =
     role === 'reviewer' ? PM1_REVIEWER_ROLE_INSTRUCTION : PM1_EXECUTOR_ROLE_INSTRUCTION;
 
+  // 必须显式给出本任务自己的 taskId：submit_* 会用它与 payload.taskMarkers.taskId
+  // 做严格相等校验，模型看不到就只能从团队恢复上下文里抄（可能是 `workspace:` 前缀
+  // 的兜底 ID）或自己拼一个，导致 `taskId 不匹配` 反复打回。
+  const taskId = readDispatchTaskId(payload);
+  const submitToolName = role === 'reviewer' ? 'submit_review' : 'submit_execution_result';
+
   const userMessage = [
     roleInstruction,
     buildTaskProfilePromptFragment(taskProfile),
     '',
+    ...(taskId
+      ? [`**任务 ID**：${taskId}（${submitToolName} 的 taskId 字段必须原样填写此值）`]
+      : []),
     `**任务**：${taskTitle}`,
     taskContext ? `\n**上下文**：\n${taskContext}` : '',
   ]
@@ -662,6 +692,10 @@ async function runPm1(input: Parameters<HandoffTaskRunner>[0]): Promise<void> {
   const escalationRound =
     typeof payload?.['escalationRound'] === 'number' ? payload['escalationRound'] : 0;
   const reuseWorkspaceArtifacts = payload?.['reuseWorkspaceArtifacts'] === true;
+  const approvedPlan =
+    typeof payload?.['approvedPlan'] === 'string' && payload['approvedPlan'].trim().length > 0
+      ? payload['approvedPlan'].trim()
+      : null;
 
   // 工作区已有完整 `.agentdocs/spec.md | plan.md | tasks.md` 且本次是「继续/完成任务」：
   // 直接接管为当前 PM1 会话的产物并跳过重新规划，交由 watcher auto-chain 到 PM2 派发执行。
@@ -1042,7 +1076,9 @@ async function runPm1(input: Parameters<HandoffTaskRunner>[0]): Promise<void> {
     sessionId: input.toSessionId,
     handoff: input.handoff,
     sourceIntent,
-    rewrittenIntent,
+    rewrittenIntent: approvedPlan
+      ? `${rewrittenIntent}\n\n【用户已批准的实施方案（必须按此落地）】\n${approvedPlan}`
+      : rewrittenIntent,
     teamWorkspaceId,
     callLlm,
     signal: input.signal,

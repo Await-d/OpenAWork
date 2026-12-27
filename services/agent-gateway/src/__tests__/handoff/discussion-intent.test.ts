@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { classifyDiscussionIntent } from '../../handoff/capability/discussion-intent.js';
+import {
+  classifyDiscussionIntent,
+  isBareConfirmationIntent,
+} from '../../handoff/capability/discussion-intent.js';
 
 describe('discussion-intent', () => {
   it('识别方案讨论、设计咨询、如何实现与先不实施', () => {
@@ -28,6 +31,15 @@ describe('discussion-intent', () => {
     expect(classifyDiscussionIntent('先不要实现，先讨论一下方案').isDiscussion).toBe(true);
     expect(classifyDiscussionIntent('只讨论，不要改代码').isDiscussion).toBe(true);
     expect(classifyDiscussionIntent('实现方案').isDiscussion).toBe(false);
+  });
+
+  it('裸确认识别：仅纯确认短句命中，带动作词不算', () => {
+    for (const intent of ['对', '可以', '没问题', '确认', '同意！']) {
+      expect(isBareConfirmationIntent(intent), intent).toBe(true);
+    }
+    for (const intent of ['确认执行', '开始实施', '对，帮我实现登录', '可以按这个方案开始']) {
+      expect(isBareConfirmationIntent(intent), intent).toBe(false);
+    }
   });
 
   it('明确实施指令不被误判为讨论', () => {

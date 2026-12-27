@@ -69,6 +69,7 @@ export interface ApprovedTeamPlanOrchestration {
     receptionSessionId: string;
     userIntent: string;
     context: string;
+    approvedPlan?: string;
     teamWorkspaceId: string | null;
     clientIdempotencyKey: string;
     persistUserMessage: false;
@@ -125,6 +126,7 @@ export function resolveApprovedTeamPlanOrchestration(input: {
       receptionSessionId: session.id,
       userIntent,
       context,
+      ...(planForContext ? { approvedPlan: planForContext } : {}),
       teamWorkspaceId:
         typeof metadata['teamWorkspaceId'] === 'string' ? metadata['teamWorkspaceId'] : null,
       clientIdempotencyKey: `team-plan-approved:${input.requestId}`,

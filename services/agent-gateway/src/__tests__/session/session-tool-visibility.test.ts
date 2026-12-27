@@ -4,6 +4,7 @@ import {
   filterEnabledGatewayToolsForDialogueMode,
   filterEnabledGatewayToolsForSession,
   isGatewayToolEnabledForSessionMetadata,
+  isQuestionToolEnabledForSessionMetadata,
   resolveChannelToolKey,
   shouldAutoApproveToolForSessionMetadata,
 } from '../../session/session-tool-visibility.js';
@@ -929,5 +930,86 @@ describe('run_code 会话级开关', () => {
     expect(isGatewayToolEnabledForSessionMetadata('bash', metadata)).toBe(true);
     expect(isGatewayToolEnabledForSessionMetadata('write', metadata)).toBe(true);
     expect(isGatewayToolEnabledForSessionMetadata('read', metadata)).toBe(true);
+  });
+});
+
+describe('团队 reception 的阻塞式提问 / 方案审批工具', () => {
+  it('reception 放行 AskUserQuestion，后台团队层仍然禁用', () => {
+    const receptionMeta = {
+      teamWorkspaceId: 'tw-1',
+      teamRoleInstance: { rootSessionId: 's-1', roleLayer: 'reception' },
+      dialogueMode: 'clarify',
+    };
+    expect(isQuestionToolEnabledForSessionMetadata(receptionMeta)).toBe(true);
+    expect(isGatewayToolEnabledForSessionMetadata('AskUserQuestion', receptionMeta)).toBe(true);
+
+    for (const roleLayer of ['pm1', 'pm2', 'executor', 'reviewer']) {
+      const backgroundMeta = {
+        teamWorkspaceId: 'tw-1',
+        teamRoleInstance: { rootSessionId: 's-1', roleLayer },
+        dialogueMode: 'clarify',
+      };
+      expect(isQuestionToolEnabledForSessionMetadata(backgroundMeta)).toBe(false);
+      expect(isGatewayToolEnabledForSessionMetadata('AskUserQuestion', backgroundMeta)).toBe(false);
+    }
+  });
+
+  it('reception 在 clarify 模式下可见 EnterPlanMode / ExitPlanMode', () => {
+    const receptionMeta = {
+      teamWorkspaceId: 'tw-1',
+      teamRoleInstance: { rootSessionId: 's-1', roleLayer: 'reception' },
+      dialogueMode: 'clarify',
+    };
+    expect(isGatewayToolEnabledForSessionMetadata('EnterPlanMode', receptionMeta)).toBe(true);
+    expect(isGatewayToolEnabledForSessionMetadata('ExitPlanMode', receptionMeta)).toBe(true);
+  });
+
+  it('routes/team.ts 创建的根 reception（无 teamRoleInstance）同样放行 AskUserQuestion', () => {
+    const rootReceptionMeta = {
+      teamWorkspaceId: 'tw-1',
+      teamDefinition: { version: 2, memberSlots: [] },
+      dialogueMode: 'clarify',
+    };
+    expect(isQuestionToolEnabledForSessionMetadata(rootReceptionMeta)).toBe(true);
+    expect(isGatewayToolEnabledForSessionMetadata('AskUserQuestion', rootReceptionMeta)).toBe(true);
+
+    // 带显式 teamRoleInstance（非 reception）时即使残留 teamDefinition 也不放行
+    expect(
+      isQuestionToolEnabledForSessionMetadata({
+        ...rootReceptionMeta,
+        teamRoleInstance: { rootSessionId: 'root', roleLayer: 'executor' },
+      }),
+    ).toBe(false);
+    const visibleForClarify = filterEnabledGatewayToolsForDialogueMode(
+      filterEnabledGatewayToolsForSession(
+        [
+          makeTool('AskUserQuestion'),
+          makeTool('EnterPlanMode'),
+          makeTool('ExitPlanMode'),
+          makeTool('write'),
+        ],
+        JSON.stringify(rootReceptionMeta),
+      ),
+      'clarify',
+    );
+    expect(visibleForClarify.map((tool) => tool.function.name)).toEqual(
+      expect.arrayContaining(['AskUserQuestion', 'EnterPlanMode', 'ExitPlanMode']),
+    );
+
+    // 只有 teamWorkspaceId + clarify 的旧根 reception 也同样放行
+    const legacyRootReceptionMeta = {
+      teamWorkspaceId: 'tw-1',
+      dialogueMode: 'clarify',
+    };
+    expect(isQuestionToolEnabledForSessionMetadata(legacyRootReceptionMeta)).toBe(true);
+
+    // 后台子会话（有 teamRoleInstance，roleLayer 非 reception）仍禁用
+    expect(
+      isQuestionToolEnabledForSessionMetadata({
+        teamWorkspaceId: 'tw-1',
+        teamRoleInstance: { rootSessionId: 'root', roleLayer: 'pm2' },
+        dialogueMode: 'coding',
+      }),
+    ).toBe(false);
   });
 });

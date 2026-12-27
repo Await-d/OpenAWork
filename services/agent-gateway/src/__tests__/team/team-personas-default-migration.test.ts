@@ -81,6 +81,27 @@ describe('ensureDefaultPersonasForUser · 默认版本化迁移', () => {
     expect(executor?.soulMd).not.toContain('旧版 executor 默认');
   });
 
+  it('resolveEffectiveSoul 惰性迁移旧版默认 persona（无需等待访问 /team/personas）', () => {
+    store.upsertAgentPersona({
+      userId: USER_ID,
+      roleLayer: 'reception',
+      key: 'default',
+      soulMd: '# 旧版 reception 默认（v8）',
+      defaultVersion: 8,
+    });
+
+    const resolved = store.resolveEffectiveSoul({
+      userId: USER_ID,
+      roleLayer: 'reception',
+    });
+    expect(resolved.soulMd).toContain('AskUserQuestion');
+    expect(resolved.soulMd).toContain('ExitPlanMode');
+    expect(
+      store.getAgentPersona({ userId: USER_ID, roleLayer: 'reception', key: 'default' })
+        ?.defaultVersion,
+    ).toBe(content.DEFAULT_SOUL_VERSION);
+  });
+
   it('情形3：用户自定义（version=null，非历史默认）→ 原样保留不覆盖', () => {
     const custom = '# 我的自定义 reviewer\n只看安全。';
     store.upsertAgentPersona({

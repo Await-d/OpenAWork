@@ -211,6 +211,45 @@ describe('repo_overview tool — path input', () => {
     }
   });
 
+  it('accepts an absolute path inside the session workspace root (会话级 workingDirectory)', async () => {
+    // 2026-12-27 排障包 #19：团队会话的 workingDirectory（/home/await/project/blog）
+    // 不在进程级 WORKSPACE_ROOTS 下，`repo_overview(path=会话工作区)` 被误拒。
+    // 沙箱带 sessionId 时注入的 resolveSessionWorkspaceRoots 必须让这条路径放行。
+    const sessionWorkspace = mkdtempSync(join(tmpdir(), 'openawork-repo-overview-session-'));
+    try {
+      writeFileSync(join(sessionWorkspace, 'Cargo.toml'), '[package]\nname = "demo"\n');
+      const tool = createRepoOverviewTool({
+        gitRun: fakeGit(),
+        resolveSessionWorkspaceRoots: () => [sessionWorkspace],
+      });
+      const result = await tool.execute(
+        { path: sessionWorkspace, depth: 1 } as RepoOverviewInput,
+        NO_SIGNAL,
+      );
+      expect(result.path).toBe(sessionWorkspace);
+      expect(result.ecosystems).toContain('Rust');
+    } finally {
+      rmSync(sessionWorkspace, { recursive: true, force: true });
+    }
+  });
+
+  it('does not accept paths outside the session workspace root returned by the resolver', async () => {
+    const sessionWorkspace = mkdtempSync(join(tmpdir(), 'openawork-repo-overview-session-'));
+    const outside = mkdtempSync(join(tmpdir(), 'openawork-repo-overview-outside-'));
+    try {
+      const tool = createRepoOverviewTool({
+        gitRun: fakeGit(),
+        resolveSessionWorkspaceRoots: () => [sessionWorkspace],
+      });
+      await expect(tool.execute({ path: outside } as RepoOverviewInput, NO_SIGNAL)).rejects.toThrow(
+        /repos cache/,
+      );
+    } finally {
+      rmSync(sessionWorkspace, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
   it('accepts an absolute path inside a configured workspace root', async () => {
     const tool = createRepoOverviewTool({ gitRun: fakeGit() });
     const result = await tool.execute(
