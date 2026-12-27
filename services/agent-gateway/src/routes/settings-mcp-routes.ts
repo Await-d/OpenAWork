@@ -3,7 +3,7 @@ import { z } from 'zod';
 import type { JwtPayload } from '../infra/auth.js';
 import { requireAuth } from '../infra/auth.js';
 import { parseBody, parseQuery } from '../infra/parse-request.js';
-import { sqliteGet, sqliteRun, WORKSPACE_ROOT } from '../infra/db.js';
+import { sqliteGet, sqliteRun, WORKSPACE_ROOT, WORKSPACE_ROOTS } from '../infra/db.js';
 import { startRequestWorkflow } from '../runtime/request-workflow.js';
 import {
   getMcpPoolKey,
@@ -15,7 +15,9 @@ import {
 } from '../mcp/mcp-runtime.js';
 import { BUILTIN_MCP_IDS } from '../mcp/builtin-mcps.js';
 import {
+  readMcpWorkspaceScopes,
   readWorkspaceMcpDefaults,
+  writeMcpWorkspaceScopes,
   writeWorkspaceMcpDefaults,
 } from '../mcp/workspace-mcp-defaults.js';
 import { resolveExplicitWorkspaceRoot } from '../workspace/workspace-safety.js';
@@ -282,6 +284,82 @@ export async function registerSettingsMcpRoutes(app: FastifyInstance): Promise<v
       const serverIds = readWorkspaceMcpDefaults(user.sub, resolvedRoot.root);
       step.succeed(undefined, { count: serverIds.length, workspaceRoot: resolvedRoot.root });
       return reply.send({ ok: true, serverIds, workspaceRoot: resolvedRoot.root });
+    },
+  );
+
+  // ── 每个 MCP server 的工作区可用范围 ────────────────────────────────────
+  //
+  // 语义是**限制层**：缺省 = 全局可用；有条目 = 仅列出的工作区可用。它只收窄
+  // 可见面，不改变服务器归属 / 凭据 / 连接池键，也不会放宽会话显式绑定或团队
+  // 最小授权。详见 `mcp/workspace-mcp-defaults.ts`。
+  //
+  // 工作区根统一返回 / 存储 `resolve` 后的规范路径：会话侧的工作目录解析结果
+  // 也是绝对路径，两边直接按字符串比对才不会因尾部斜杠或相对写法错位。
+  const canonicalWorkspaceRoots = Array.from(
+    new Set(
+      WORKSPACE_ROOTS.map((root) => {
+        const resolved = resolveExplicitWorkspaceRoot(root);
+        return resolved.ok ? resolved.root : root;
+      }),
+    ),
+  );
+
+  app.get(
+    '/settings/mcp-workspace-scopes',
+    { onRequest: [requireAuth] },
+    async (request: FastifyRequest, reply: FastifyReply) => {
+      const { step } = startRequestWorkflow(request, 'settings.mcp-workspace-scopes.get');
+      const user = request.user as JwtPayload;
+      const scopes = readMcpWorkspaceScopes(user.sub);
+      step.succeed(undefined, {
+        scopes: Object.keys(scopes).length,
+        workspaceRoots: canonicalWorkspaceRoots.length,
+      });
+      return reply.send({ scopes, workspaceRoots: canonicalWorkspaceRoots });
+    },
+  );
+
+  app.put(
+    '/settings/mcp-workspace-scopes',
+    { onRequest: [requireAuth] },
+    async (request: FastifyRequest, reply: FastifyReply) => {
+      const { step } = startRequestWorkflow(request, 'settings.mcp-workspace-scopes.update');
+      const user = request.user as JwtPayload;
+      const body = parseBody(
+        z.object({
+          scopes: z
+            .record(z.string(), z.array(z.string()).max(50))
+            .refine((value) => Object.keys(value).length <= 200, 'too many scope entries')
+            .default({}),
+        }),
+        request.body,
+      );
+
+      // 写错工作区根代价大（配到别的项目上），因此 PUT 必须精确命中
+      // `WORKSPACE_ROOTS`；与旧白名单 PUT 同口径。
+      const invalidRoots = new Set<string>();
+      const normalizedScopes: Record<string, string[]> = {};
+      for (const [serverId, roots] of Object.entries(body.scopes)) {
+        const normalizedRoots: string[] = [];
+        for (const root of roots) {
+          const resolved = resolveExplicitWorkspaceRoot(root);
+          if (!resolved.ok) {
+            invalidRoots.add(root);
+            continue;
+          }
+          if (!normalizedRoots.includes(resolved.root)) normalizedRoots.push(resolved.root);
+        }
+        if (normalizedRoots.length > 0) normalizedScopes[serverId] = normalizedRoots;
+      }
+      if (invalidRoots.size > 0) {
+        const message = `工作区根不在网关允许列表内：${[...invalidRoots].join(', ')}`;
+        step.fail(message);
+        return reply.status(400).send({ error: 'INVALID_WORKSPACE_ROOT', message });
+      }
+
+      const scopes = writeMcpWorkspaceScopes(user.sub, normalizedScopes);
+      step.succeed(undefined, { scopes: Object.keys(scopes).length });
+      return reply.send({ ok: true, scopes, workspaceRoots: canonicalWorkspaceRoots });
     },
   );
 }

@@ -66,6 +66,13 @@ export interface BuiltinInstruction<TArgs = unknown> {
   schema: z.ZodType<TArgs>;
   /** 实际处理函数 */
   handler: (ctx: InstructionContext, args: TArgs) => Promise<InstructionResult>;
+  /**
+   * 调用成功后本轮用户交互即完成（如 `reply_direct` / `request_user_input` /
+   * `route_to_orchestrate`）：执行成功后必须结束当前回合的轮次循环，不得再向模型
+   * 发起下一轮。否则模型在 tool_result 之后会被再次唤醒，并且（配合每轮注入的
+   * 团队状态快照）反复调用同一个终结指令，形成无限循环。
+   */
+  terminal?: boolean;
 }
 
 // ─── Registry ───────────────────────────────────────────────────────────────
@@ -130,6 +137,16 @@ export function getInstructionsForLayer(layer: HandoffRoleLayer): BuiltinInstruc
     }
   }
   return result;
+}
+
+/**
+ * 该层的这条指令是否是「调用成功即结束本回合」的终结指令。
+ *
+ * 轮次循环在工具执行成功后调用：命中即可直接收尾，避免模型被再次唤醒后
+ * 重复调用 `reply_direct` 等终结指令（reception 的接待回合必须一轮结束）。
+ */
+export function isTerminalBuiltinInstruction(name: string, layer: HandoffRoleLayer): boolean {
+  return REGISTRY.get(makeKey(name, layer))?.terminal === true;
 }
 
 /**

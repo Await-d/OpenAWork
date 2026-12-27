@@ -1,3 +1,6 @@
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
 import type * as DbModule from '../../infra/db.js';
@@ -39,6 +42,8 @@ describe('team-resume-context', () => {
           fromSessionId: 's-pm2',
           id: 'h-1',
           paused: true,
+          rewrittenIntent: null,
+          sourceIntent: null,
           state: 'running',
           toRoleLayer: 'executor',
           toSessionId: 's-exec',
@@ -129,6 +134,8 @@ describe('team-resume-context', () => {
           fromSessionId: 's-pm2',
           id: 'h-injected',
           paused: false,
+          rewrittenIntent: null,
+          sourceIntent: null,
           state: 'failed',
           toRoleLayer: 'executor',
           toSessionId: 's-exec',
@@ -242,6 +249,8 @@ describe('team-resume-context', () => {
           fromSessionId: 's-pm2',
           id: 'h-status-1',
           paused: false,
+          rewrittenIntent: null,
+          sourceIntent: null,
           state: 'running',
           toRoleLayer: 'executor',
           toSessionId: 's-exec',
@@ -513,6 +522,8 @@ describe('team-resume-context', () => {
       toRoleLayer: 'executor',
       payload: {
         goal: '继续执行未完成任务',
+        rewrittenIntent: '补齐任务树恢复逻辑并校验概览卡统计',
+        sourceIntent: '把团队恢复上下文里丢失的原任务目标带回来',
       },
     });
 
@@ -536,11 +547,16 @@ describe('team-resume-context', () => {
           id: handoff.id,
           fromSessionId: 's-resume-root',
           fromRoleLayer: 'pm2',
+          rewrittenIntent: '补齐任务树恢复逻辑并校验概览卡统计',
+          sourceIntent: '把团队恢复上下文里丢失的原任务目标带回来',
           state: 'pending',
           toRoleLayer: 'executor',
         }),
       ]),
     );
+    const prompt = teamResumeContext.buildTeamResumeSystemPromptFromContext(context!);
+    expect(prompt).toContain('sourceIntent="把团队恢复上下文里丢失的原任务目标带回来"');
+    expect(prompt).toContain('rewrittenIntent="补齐任务树恢复逻辑并校验概览卡统计"');
     expect(context?.artifacts).toEqual([
       expect.objectContaining({
         id: 'artifact-resume-plan',
@@ -633,5 +649,55 @@ describe('team-resume-context', () => {
 
     expect(context?.sessionCount).toBe(2);
     expect(context?.rootSessionId).toBe('s-cycle-root');
+  });
+
+  it('新会话无 DB 任务图时自动识别工作区 .agentdocs/tasks.md 与已有产物', async () => {
+    const workspace = mkdtempSync(join(tmpdir(), 'openawork-workspace-tasks-'));
+    try {
+      mkdirSync(join(workspace, '.agentdocs'), { recursive: true });
+      writeFileSync(
+        join(workspace, '.agentdocs', 'tasks.md'),
+        [
+          '# 任务清单',
+          '- [ ] T001 [KIND:build] [SURFACE:cross-cutting] [`package.json`] 初始化博客项目基础 - 项目可启动',
+          '- [x] T002 [KIND:build] [SURFACE:data] 已完成任务 - 已验证',
+          '- [ ] T003 [KIND:build] [SURFACE:ui] 实现首页 - 展示文章列表',
+        ].join('\n'),
+      );
+      writeFileSync(join(workspace, '.agentdocs', 'plan.md'), '# 实施计划');
+      dbModule.sqliteRun(`INSERT INTO users (id, email, password_hash) VALUES (?, ?, 'x')`, [
+        'u-workspace-tasks',
+        'workspace-tasks@example.com',
+      ]);
+      dbModule.sqliteRun(
+        `INSERT INTO sessions (id, user_id, title, metadata_json, role_layer)
+         VALUES (?, ?, ?, ?, 'reception')`,
+        [
+          's-workspace-tasks',
+          'u-workspace-tasks',
+          '新会话',
+          JSON.stringify({
+            teamWorkspaceId: 'team-workspace-tasks',
+            workingDirectory: workspace,
+          }),
+        ],
+      );
+
+      const context = await teamResumeContext.buildTeamResumeContext({
+        rootSessionId: 's-workspace-tasks',
+        userId: 'u-workspace-tasks',
+      });
+
+      expect(context?.completedTaskCount).toBe(1);
+      expect(context?.incompleteTasks.map((task) => task.id)).toEqual([
+        'workspace:T001',
+        'workspace:T003',
+      ]);
+      expect(context?.incompleteTasks[0]?.title).toContain('初始化博客项目基础');
+      expect(context?.artifacts.some((artifact) => artifact.phase === 'plan')).toBe(true);
+      expect(context?.artifacts.some((artifact) => artifact.phase === 'tasks')).toBe(true);
+    } finally {
+      rmSync(workspace, { force: true, recursive: true });
+    }
   });
 });

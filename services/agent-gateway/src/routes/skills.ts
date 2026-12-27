@@ -1197,7 +1197,7 @@ export async function resolveSpecialSkillInstall(input: {
         throw new Error('本地技能目录必须位于已配置的工作区范围内。');
       }
       if (message.includes('skill.yaml not found')) {
-        throw new Error('指定目录下未找到 skill.yaml。');
+        throw new Error('指定目录下未找到 skill.yaml 或 SKILL.md。');
       }
       throw error;
     }

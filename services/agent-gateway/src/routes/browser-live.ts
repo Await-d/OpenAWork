@@ -30,6 +30,7 @@ import { parseBody } from '../infra/parse-request.js';
 import { sqliteGet } from '../infra/db.js';
 import { isSqliteConstraintError } from '../infra/sqlite-error-utils.js';
 import { startRequestWorkflow } from '../runtime/request-workflow.js';
+import { isDesktopAutomationPluginEnabledForUser } from '../tools/plugin-tool-settings.js';
 import { createMediaArtifact } from '../media/media-artifact.js';
 import {
   BROWSER_LIVE_DISABLED_MESSAGE,
@@ -1123,7 +1124,9 @@ export async function browserLiveRoutes(app: FastifyInstance): Promise<void> {
     { onRequest: [requireAuth] },
     async (request: FastifyRequest, reply: FastifyReply) => {
       const { step } = startRequestWorkflow(request, 'browser-live.install-browser');
-      if (!isBrowserLiveRuntimeEnabled()) {
+      const user = request.user as JwtPayload;
+      const desktopAutomationEnabled = isDesktopAutomationPluginEnabledForUser(user.sub);
+      if (!isBrowserLiveRuntimeEnabled() && !desktopAutomationEnabled) {
         step.fail('browser_live_disabled');
         return reply.status(503).send({
           error: '当前运行环境未启用浏览器实时预览。',

@@ -17,6 +17,7 @@ import {
   FileWriteConflictError,
   recordFileBaseline,
 } from '../session/session-file-conflict-guard.js';
+import { assertExecutorWriteAllowed } from '../session/executor-write-scope-guard.js';
 import { assertSessionWorkspacePath } from '../workspace/workspace-safety.js';
 
 const applyPatchInputSchema = z.object({
@@ -156,18 +157,22 @@ async function preflightPlannedOperations(
 
   for (const operation of planned) {
     if (operation.type === 'add') {
+      assertExecutorWriteAllowed({ sessionId, filePath: operation.path });
       await assertExclusiveTarget(operation.path);
       pathStates.set(operation.path, 'exists');
       continue;
     }
 
     if (operation.type === 'delete') {
+      assertExecutorWriteAllowed({ sessionId, filePath: operation.path });
       await assertFileWriteBaseline({ sessionId, filePath: operation.path });
       pathStates.set(operation.path, 'absent');
       continue;
     }
 
     if (operation.type === 'move') {
+      assertExecutorWriteAllowed({ sessionId, filePath: operation.sourcePath });
+      assertExecutorWriteAllowed({ sessionId, filePath: operation.targetPath });
       await assertFileWriteBaseline({ sessionId, filePath: operation.sourcePath });
       await assertFileWriteBaseline({ sessionId, filePath: operation.targetPath });
       await assertExclusiveTarget(operation.targetPath);
@@ -176,6 +181,7 @@ async function preflightPlannedOperations(
       continue;
     }
 
+    assertExecutorWriteAllowed({ sessionId, filePath: operation.path });
     await assertFileWriteBaseline({ sessionId, filePath: operation.path });
     pathStates.set(operation.path, 'exists');
   }

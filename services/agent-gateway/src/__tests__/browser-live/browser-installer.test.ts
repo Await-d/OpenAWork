@@ -21,6 +21,7 @@ import {
   MANUAL_INSTALL_COMMAND,
   buildInstallUnavailableMessage,
   createBrowserInstaller,
+  normalizePlaywrightBrowsersPathEnv,
   resolveBrowsersPath,
   resolvePlaywrightCliPath,
   resolvePlaywrightCliPathFromAutomation,
@@ -129,6 +130,115 @@ describe('resolveBrowsersPath', () => {
     const resolved = resolveBrowsersPath({} as NodeJS.ProcessEnv, () => '/data/openawork');
 
     expect(resolved).toBe(join('/data/openawork', 'browsers'));
+  });
+});
+
+describe('normalizePlaywrightBrowsersPathEnv', () => {
+  it('配置目录可达时保持原值', async () => {
+    const env = { PLAYWRIGHT_BROWSERS_PATH: '/custom/pw' } as NodeJS.ProcessEnv;
+    vi.mocked(logGatewayWarn).mockClear();
+
+    const result = await normalizePlaywrightBrowsersPathEnv({
+      env,
+      resolveDataDir: () => '/data/openawork',
+      statPath: async () => ({ isDirectory: () => true }),
+    });
+
+    expect(result).toEqual({
+      configured: '/custom/pw',
+      effective: '/custom/pw',
+      fellBack: false,
+    });
+    expect(env.PLAYWRIGHT_BROWSERS_PATH).toBe('/custom/pw');
+    expect(logGatewayWarn).not.toHaveBeenCalled();
+  });
+
+  it('配置目录尚未创建（ENOENT）时保持原值，交给安装器创建', async () => {
+    const env = { PLAYWRIGHT_BROWSERS_PATH: '/custom/pw' } as NodeJS.ProcessEnv;
+
+    const result = await normalizePlaywrightBrowsersPathEnv({
+      env,
+      resolveDataDir: () => '/data/openawork',
+      statPath: async () => {
+        const error = Object.assign(new Error('missing'), { code: 'ENOENT' });
+        throw error;
+      },
+    });
+
+    expect(result.fellBack).toBe(false);
+    expect(result.effective).toBe('/custom/pw');
+    expect(env.PLAYWRIGHT_BROWSERS_PATH).toBe('/custom/pw');
+  });
+
+  it('配置路径是文件而非目录时回退到网关数据目录', async () => {
+    const env = { PLAYWRIGHT_BROWSERS_PATH: '/custom/pw' } as NodeJS.ProcessEnv;
+    vi.mocked(logGatewayWarn).mockClear();
+
+    const result = await normalizePlaywrightBrowsersPathEnv({
+      env,
+      resolveDataDir: () => '/data/openawork',
+      statPath: async () => ({ isDirectory: () => false }),
+    });
+
+    expect(result).toEqual({
+      configured: '/custom/pw',
+      effective: join('/data/openawork', 'browsers'),
+      fellBack: true,
+    });
+    expect(env.PLAYWRIGHT_BROWSERS_PATH).toBe(join('/data/openawork', 'browsers'));
+    expect(logGatewayWarn).toHaveBeenCalledWith(
+      expect.stringContaining('PLAYWRIGHT_BROWSERS_PATH'),
+      expect.objectContaining({
+        configured: '/custom/pw',
+        fallback: join('/data/openawork', 'browsers'),
+      }),
+    );
+  });
+
+  it('配置目录设备错误（ENODEV）时回退到网关数据目录', async () => {
+    const env = { PLAYWRIGHT_BROWSERS_PATH: '/dead/mount/pw' } as NodeJS.ProcessEnv;
+
+    const result = await normalizePlaywrightBrowsersPathEnv({
+      env,
+      resolveDataDir: () => '/data/openawork',
+      statPath: async () => {
+        const error = Object.assign(new Error('no such device'), { code: 'ENODEV' });
+        throw error;
+      },
+    });
+
+    expect(result.fellBack).toBe(true);
+    expect(env.PLAYWRIGHT_BROWSERS_PATH).toBe(join('/data/openawork', 'browsers'));
+  });
+
+  it('配置目录探测超时时按不可达处理并回退', async () => {
+    const env = { PLAYWRIGHT_BROWSERS_PATH: '/hung/mount/pw' } as NodeJS.ProcessEnv;
+
+    const result = await normalizePlaywrightBrowsersPathEnv({
+      env,
+      resolveDataDir: () => '/data/openawork',
+      statPath: () => new Promise(() => {}),
+      timeoutMs: 20,
+    });
+
+    expect(result.fellBack).toBe(true);
+    expect(env.PLAYWRIGHT_BROWSERS_PATH).toBe(join('/data/openawork', 'browsers'));
+  });
+
+  it('未配置时不动环境变量', async () => {
+    const env = {} as NodeJS.ProcessEnv;
+
+    const result = await normalizePlaywrightBrowsersPathEnv({
+      env,
+      resolveDataDir: () => '/data/openawork',
+    });
+
+    expect(result).toEqual({
+      configured: null,
+      effective: join('/data/openawork', 'browsers'),
+      fellBack: false,
+    });
+    expect(env.PLAYWRIGHT_BROWSERS_PATH).toBeUndefined();
   });
 });
 

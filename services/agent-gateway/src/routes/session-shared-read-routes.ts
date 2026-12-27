@@ -33,7 +33,19 @@ import {
   listSharedSessionsForRecipient,
 } from '../session/session-shared-access.js';
 import { buildSessionFileChangesProjection } from '../session/session-file-changes-projection.js';
-import { listSessionFileDiffs } from '../session/session-file-diff-store.js';
+import {
+  buildFileChangesSummaryWithReview,
+  buildReviewDecisionIndex,
+  fileChangesQuerySchema,
+  toPublicFileDiff,
+  toPublicSnapshot,
+  withFileReview,
+} from '../session/session-file-changes-view.js';
+import {
+  listSessionFileDiffs,
+  listSessionFileDiffsWithText,
+} from '../session/session-file-diff-store.js';
+import { listReviewDecisions } from '../session/session-file-review-decision-store.js';
 import { listSessionRunEvents } from '../session/session-run-events.js';
 import { listSessionSnapshots } from '../session/session-snapshot-store.js';
 import { reconcileSessionRuntime } from '../session/session-runtime-reconciler.js';
@@ -70,6 +82,13 @@ import {
   markPermissionNotificationsActedByRequestIds,
   markQuestionNotificationsActedByRequestIds,
 } from '../session/notification-store.js';
+import { maybeOrchestrateApprovedTeamPlan } from './team-plan-approval.js';
+import {
+  applySessionFileContentRevert,
+  applySessionFileReviewDecision,
+  fileChangeContentRevertSchema,
+  fileChangeReviewSchema,
+} from '../session/session-file-review-actions.js';
 
 interface SessionRow {
   created_at: string;
@@ -91,6 +110,8 @@ interface PermissionRequestRow {
   expires_at: number | null;
   id: string;
   preview_action: string | null;
+  /** 待执行内容原文（仅 `run_code` 填）；漏选会让弹窗丢掉代码块。 */
+  code_preview: string | null;
   reason: string;
   request_payload_json: string | null;
   risk_level: PermissionRiskLevel;
@@ -204,9 +225,9 @@ function updateSessionPlanModeForExitDecision(input: {
 
 function listSharedPendingPermissionRequests(input: { sessionId: string }) {
   return sqliteAll<PermissionRequestRow>(
-    `SELECT id, session_id, tool_name, scope, reason, risk_level, preview_action, status, decision, request_payload_json, expires_at, always_json, created_at
+    `SELECT id, session_id, tool_name, scope, reason, risk_level, preview_action, code_preview, status, decision, request_payload_json, expires_at, always_json, created_at
      FROM permission_requests
-     WHERE session_id = ? AND status = 'pending'
+     WHERE session_id = ? AND status IN ('pending', 'deciding')
      ORDER BY created_at ASC`,
     [input.sessionId],
   ).flatMap((row) => {
@@ -422,6 +443,179 @@ export async function registerSessionSharedReadRoutes(app: FastifyInstance): Pro
 
       step.succeed(undefined, { permission: sharedAccess.permission, sessionId });
       return reply.send(detail);
+    },
+  );
+
+  app.get(
+    '/sessions/shared-with-me/:sessionId/file-changes',
+    { onRequest: [requireAuth] },
+    async (request: FastifyRequest, reply: FastifyReply) => {
+      const user = request.user as JwtPayload;
+      const { sessionId } = request.params as { sessionId: string };
+      const query = parseQuery(
+        fileChangesQuerySchema,
+        (request as FastifyRequest & { query: unknown }).query,
+      );
+      const { step } = startRequestWorkflow(request, 'session.shared.file-changes.get', undefined, {
+        sessionId,
+      });
+
+      const sharedAccess = getSharedSessionForRecipient({ email: user.email, sessionId });
+      if (!sharedAccess) {
+        step.fail('not found');
+        return reply.status(404).send({ error: '目标共享会话不存在。' });
+      }
+
+      const ownerUserId = sharedAccess.ownerUserId;
+      const fileDiffs = query.includeText
+        ? await listSessionFileDiffsWithText({ sessionId, userId: ownerUserId })
+        : listSessionFileDiffs({ sessionId, userId: ownerUserId });
+      const reviewDecisions = listReviewDecisions({ sessionId, userId: ownerUserId });
+      const reviewIndex = buildReviewDecisionIndex(reviewDecisions);
+      const fileChanges = buildSessionFileChangesProjection({
+        fileDiffs,
+        snapshots: listSessionSnapshots({ sessionId, userId: ownerUserId }),
+      });
+
+      step.succeed(undefined, {
+        diffCount: fileChanges.summary.totalFileDiffs,
+        snapshotCount: fileChanges.summary.snapshotCount,
+      });
+      return reply.send({
+        permission: sharedAccess.permission,
+        fileChanges: {
+          ...fileChanges,
+          summary: buildFileChangesSummaryWithReview(fileChanges.summary, reviewDecisions),
+          fileDiffs: fileChanges.fileDiffs.map((diff) =>
+            withFileReview(toPublicFileDiff(diff, query.includeText), reviewIndex),
+          ),
+          snapshots: fileChanges.snapshots.map((snapshot) =>
+            toPublicSnapshot({ includeText: query.includeText, snapshot }),
+          ),
+        },
+      });
+    },
+  );
+
+  app.post(
+    '/sessions/shared-with-me/:sessionId/file-changes/review',
+    { onRequest: [requireAuth] },
+    async (request: FastifyRequest, reply: FastifyReply) => {
+      const user = request.user as JwtPayload;
+      const { sessionId } = request.params as { sessionId: string };
+      const { step } = startRequestWorkflow(
+        request,
+        'session.shared.file-changes.review',
+        undefined,
+        { sessionId },
+      );
+      const body = parseBody(fileChangeReviewSchema, request.body);
+
+      const sharedAccess = getSharedSessionForRecipient({ email: user.email, sessionId });
+      if (!sharedAccess) {
+        step.fail('not found');
+        return reply.status(404).send({ error: '目标共享会话不存在。' });
+      }
+      if (!canOperateSharedSession(sharedAccess.permission)) {
+        step.fail('forbidden');
+        return reply.status(403).send({ error: '当前共享权限不足，无法执行该操作。' });
+      }
+
+      // 数据归属是会话 owner：决策/回滚行必须落在 owner 名下，否则 owner 自己的
+      // 面板（按 owner 读）看不到协作者刚提交的决定。
+      const session = sqliteGet<{ id: string; metadata_json: string; state_status: string }>(
+        'SELECT id, metadata_json, state_status FROM sessions WHERE id = ? AND user_id = ? LIMIT 1',
+        [sessionId, sharedAccess.ownerUserId],
+      );
+      if (!session) {
+        step.fail('session not found');
+        return reply.status(404).send({ error: '目标共享会话不存在。' });
+      }
+
+      const outcome = await applySessionFileReviewDecision({
+        body,
+        session,
+        sessionId,
+        step,
+        userId: sharedAccess.ownerUserId,
+      });
+      if (outcome.status < 400) {
+        logTeamAudit({
+          action: 'shared_file_review_decided',
+          actorEmail: user.email,
+          actorUserId: user.sub,
+          detail: `会话：${sharedAccess.session.title ?? sessionId}；工作区：${
+            sharedAccess.session.workspacePath ?? '未绑定工作区'
+          }；文件：${body.filePath}；决策：${body.decision}`,
+          entityId: `${sessionId}:${body.requestId}:${body.filePath}`,
+          entityType: 'file_change',
+          sessionId,
+          summary: `${user.email} 对“${sharedAccess.session.title ?? sessionId}”中的文件变更提交了审查决定（${body.decision}）`,
+          userId: sharedAccess.ownerUserId,
+        });
+      }
+      return reply.status(outcome.status).send(outcome.body);
+    },
+  );
+
+  app.post(
+    '/sessions/shared-with-me/:sessionId/file-changes/revert-content',
+    // 与 owner 路由同一口径：`nextContent` 是整文件全文，默认 1 MiB bodyLimit 会把常见
+    // 的 1~3 MB 源文件直接 413，且错误文案不会说明是体积问题。
+    { bodyLimit: 40 * 1024 * 1024, onRequest: [requireAuth] },
+    async (request: FastifyRequest, reply: FastifyReply) => {
+      const user = request.user as JwtPayload;
+      const { sessionId } = request.params as { sessionId: string };
+      const { step } = startRequestWorkflow(
+        request,
+        'session.shared.file-changes.revert-content',
+        undefined,
+        { sessionId },
+      );
+      const body = parseBody(fileChangeContentRevertSchema, request.body);
+
+      const sharedAccess = getSharedSessionForRecipient({ email: user.email, sessionId });
+      if (!sharedAccess) {
+        step.fail('not found');
+        return reply.status(404).send({ error: '目标共享会话不存在。' });
+      }
+      if (!canOperateSharedSession(sharedAccess.permission)) {
+        step.fail('forbidden');
+        return reply.status(403).send({ error: '当前共享权限不足，无法执行该操作。' });
+      }
+
+      const session = sqliteGet<{ id: string; metadata_json: string; state_status: string }>(
+        'SELECT id, metadata_json, state_status FROM sessions WHERE id = ? AND user_id = ? LIMIT 1',
+        [sessionId, sharedAccess.ownerUserId],
+      );
+      if (!session) {
+        step.fail('session not found');
+        return reply.status(404).send({ error: '目标共享会话不存在。' });
+      }
+
+      const outcome = await applySessionFileContentRevert({
+        body,
+        session,
+        sessionId,
+        step,
+        userId: sharedAccess.ownerUserId,
+      });
+      if (outcome.status < 400) {
+        logTeamAudit({
+          action: 'shared_file_content_reverted',
+          actorEmail: user.email,
+          actorUserId: user.sub,
+          detail: `会话：${sharedAccess.session.title ?? sessionId}；工作区：${
+            sharedAccess.session.workspacePath ?? '未绑定工作区'
+          }；文件：${body.filePath}；块：${(body.blockIds ?? []).join(', ')}`,
+          entityId: `${sessionId}:${body.filePath}`,
+          entityType: 'file_change',
+          sessionId,
+          summary: `${user.email} 回滚了“${sharedAccess.session.title ?? sessionId}”中的一处文件变更块`,
+          userId: sharedAccess.ownerUserId,
+        });
+      }
+      return reply.status(outcome.status).send(outcome.body);
     },
   );
 
@@ -840,10 +1034,25 @@ export async function registerSessionSharedReadRoutes(app: FastifyInstance): Pro
       );
 
       if (body.status === 'answered') {
+        let teamPlanOrchestrated = false;
         if (questionRequest.tool_name === 'ExitPlanMode') {
           updateSessionPlanModeForExitDecision({ answers: body.answers, sessionId });
+          if (shouldExitPlanModeFromAnswers(body.answers)) {
+            teamPlanOrchestrated = maybeOrchestrateApprovedTeamPlan({
+              sessionId,
+              ownerUserId: questionRequest.user_id,
+              requestId: body.requestId,
+              question: {
+                request_payload_json: questionRequest.request_payload_json,
+                questions_json: questionRequest.questions_json,
+                answers: body.answers,
+              },
+            });
+          }
         }
-        const payload = parseQuestionResumePayload(questionRequest.request_payload_json);
+        const payload = teamPlanOrchestrated
+          ? null
+          : parseQuestionResumePayload(questionRequest.request_payload_json);
         if (payload) {
           const questions = JSON.parse(
             questionRequest.questions_json,

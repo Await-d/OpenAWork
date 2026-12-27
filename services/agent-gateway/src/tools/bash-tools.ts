@@ -52,6 +52,7 @@ import type { ToolDefinition } from '@openAwork/agent-core';
 import type { FileDiffContent, SessionTerminalKind } from '@openAwork/shared';
 import { z } from 'zod';
 import { bashCommandScope, splitShellStatements } from './bash-arity.js';
+import { assertExecutorShellCommandAllowed } from './shell-write-scope-guard.js';
 // 命令替换的执行期策略：能弹审批的会话交给权限阶梯逐次确认，其余场景在这里拒绝。
 // 具体判定与会话档位相关，因此单独成模块（本文件已接近单文件行数上限）。
 import { resolveBashDynamicEvaluationPolicy } from './bash-dynamic-evaluation-policy.js';
@@ -639,6 +640,12 @@ export async function resolveBashPreflight(
     dynamicEvaluation: resolveBashDynamicEvaluationPolicy(sessionId),
   });
   const cwd = await resolveBashWorkdir(input.workdir, sessionId);
+  assertExecutorShellCommandAllowed({
+    sessionId,
+    command: input.command,
+    workdir: cwd,
+    workspaceRoot: sessionId ? (getSessionWorkingDirectory(sessionId) ?? cwd) : cwd,
+  });
   return { cwd, shellChoice };
 }
 

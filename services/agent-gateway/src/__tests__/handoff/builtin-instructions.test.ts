@@ -117,6 +117,21 @@ describe('getInstructionsForLayer', () => {
   });
 });
 
+describe('isTerminalBuiltinInstruction：终结指令标记', () => {
+  it('reception 的 reply_direct / request_user_input / route_to_orchestrate 属于终结指令', () => {
+    expect(builtin.isTerminalBuiltinInstruction('reply_direct', 'reception')).toBe(true);
+    expect(builtin.isTerminalBuiltinInstruction('request_user_input', 'reception')).toBe(true);
+    expect(builtin.isTerminalBuiltinInstruction('route_to_orchestrate', 'reception')).toBe(true);
+  });
+
+  it('非终结指令与其它层返回 false', () => {
+    expect(builtin.isTerminalBuiltinInstruction('cancel_downstream', 'reception')).toBe(false);
+    expect(builtin.isTerminalBuiltinInstruction('push_notification', 'reception')).toBe(false);
+    // 同名跨层：reply_direct 只在 reception 注册
+    expect(builtin.isTerminalBuiltinInstruction('reply_direct', 'pm1')).toBe(false);
+  });
+});
+
 describe('invokeInstruction 软拒绝（Q2 决策）', () => {
   it('不存在的指令 → 返回 instruction-not-found 错误', async () => {
     const result = await builtin.invokeInstruction({
@@ -271,6 +286,60 @@ describe('invokeInstruction 合法路径', () => {
     expect(payload?.taskProfile?.kind).toBe('fix');
     expect(payload?.taskProfile?.surface).toBe('ui');
     expect(payload?.dependencyHandoffIds).toBeUndefined();
+  });
+
+  it('pm2 调 dispatch_package 时把子 handoff 记入运行中 PM2 handoff 的派发清单', async () => {
+    seedSession('pm2');
+    dbModule.sqliteRun(
+      `INSERT OR IGNORE INTO sessions (id, user_id, title, metadata_json, role_layer)
+       VALUES ('s-pm1-manual', ?, 'pm1', '{}', 'pm1')`,
+      [USER_ID],
+    );
+    dbModule.sqliteRun(
+      `INSERT INTO handoff_records
+         (id, user_id, from_session_id, from_role_layer, to_role_layer, payload_json,
+          state, result_json)
+       VALUES ('pm2-manual-track', ?, 's-pm1-manual', 'pm1', 'pm2', '{}', 'running', ?)`,
+      [
+        USER_ID,
+        JSON.stringify({ dispatchedHandoffIds: [], packageCount: 0, qualityReviewPending: true }),
+      ],
+    );
+    dbModule.sqliteRun(
+      `UPDATE handoff_records SET to_session_id = ? WHERE id = 'pm2-manual-track'`,
+      [SESSION_ID],
+    );
+
+    const result = await builtin.invokeInstruction({
+      ctx: { callerLayer: 'pm2', sessionId: SESSION_ID, userId: USER_ID },
+      instructionName: 'dispatch_package',
+      rawArgs: {
+        goal: '实现登录页面 - 可提交',
+        context: '',
+        role: 'executor',
+        toolsets: ['read', 'write'],
+        taskId: 'T001',
+        parallel: false,
+      },
+    });
+    expect(result.ok).toBe(true);
+    const childId = (result.data as { handoffId: string }).handoffId;
+    const pm2Row = dbModule.sqliteGet<{ result_json: string }>(
+      `SELECT result_json FROM handoff_records WHERE id = 'pm2-manual-track'`,
+    );
+    const tracked = JSON.parse(pm2Row?.result_json ?? '{}') as {
+      dispatchedHandoffIds?: string[];
+      dispatchedCount?: number;
+      packageCount?: number;
+      qualityReviewPending?: boolean;
+    };
+    expect(tracked.dispatchedHandoffIds).toEqual([childId]);
+    expect(tracked.dispatchedCount).toBe(1);
+    expect(tracked.packageCount).toBe(1);
+    expect(tracked.qualityReviewPending).toBe(true);
+    expect((tracked as { independentReviewRequired?: boolean }).independentReviewRequired).toBe(
+      true,
+    );
   });
 
   it('pm2 调 dispatch_package 传 dependsOn → 落成 payload.dependencyHandoffIds（去重）', async () => {

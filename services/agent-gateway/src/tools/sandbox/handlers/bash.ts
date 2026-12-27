@@ -22,6 +22,7 @@ import { dispatchRemoteRunBashInBackground } from '../../ssh-background-bash.js'
 import type { SandboxHandlerContext } from '../context.js';
 import { getSessionOwnerUserId } from '../session-context.js';
 import { formatValidationIssues } from '../task-background.js';
+import { assertExecutorInteractiveShellAllowed } from '../../shell-write-scope-guard.js';
 
 export async function handleBashTool(ctx: SandboxHandlerContext): Promise<ToolCallResult | null> {
   const { request, sessionId, rawInput, signal, executionContext } = ctx;
@@ -97,6 +98,17 @@ export async function handleInteractiveBashTool(
     };
   }
   const workingDirectory = assertSessionWorkingDirectory(sessionId);
+  try {
+    assertExecutorInteractiveShellAllowed({ sessionId });
+  } catch (error) {
+    return {
+      toolCallId: request.toolCallId,
+      toolName: request.toolName,
+      output: error instanceof Error ? error.message : String(error),
+      isError: true,
+      durationMs: 0,
+    };
+  }
   const ownerUserId = executionContext?.userId ?? getSessionOwnerUserId(sessionId) ?? undefined;
   const output = await runInteractiveBashCommand(parsedTmux.data.tmux_command, {
     sessionId,

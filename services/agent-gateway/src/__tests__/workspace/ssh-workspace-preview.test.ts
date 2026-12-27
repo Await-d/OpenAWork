@@ -261,11 +261,13 @@ describe('GET /workspace/file — SSH 远程预览', () => {
       });
 
       expect(response.statusCode).toBe(200);
-      expect(response.json()).toEqual({
+      const body = response.json();
+      expect(body).toMatchObject({
         path: filePath,
         content: 'local contents',
         truncated: false,
       });
+      expect(typeof body.etag).toBe('string');
       expect(readFileBytes).not.toHaveBeenCalled();
     } finally {
       await app.close();
@@ -537,11 +539,13 @@ describe('GET /workspace/file — SSH 远程预览', () => {
       });
 
       expect(response.statusCode).toBe(200);
-      expect(response.json()).toEqual({
+      const body = response.json();
+      expect(body).toMatchObject({
         path: filePath,
         content: 'local contents',
         truncated: false,
       });
+      expect(typeof body.etag).toBe('string');
     } finally {
       await app.close();
     }
@@ -639,11 +643,13 @@ describe('GET /workspace/file — SSH 远程预览', () => {
       });
 
       expect(response.statusCode).toBe(200);
-      expect(response.json()).toEqual({
+      const body = response.json();
+      expect(body).toMatchObject({
         path: filePath,
         content: 'local contents',
         truncated: false,
       });
+      expect(typeof body.etag).toBe('string');
     } finally {
       await app.close();
     }

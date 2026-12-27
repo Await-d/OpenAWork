@@ -1,20 +1,28 @@
 import { sqliteAll, sqliteGet, sqliteRun } from '../../infra/db.js';
 import { buildSqlitePlaceholders, chunkSqliteBindValues } from '../../infra/sqlite-batch.js';
 import type { ResolvedAuxiliaryLlmConfig } from '../../provider/auxiliary-llm-config.js';
+import { cleanUserFacingTaskTitle } from '@openAwork/shared';
 import { appendSessionMessageV2 } from '../../message/message-v2-adapter.js';
 import {
   buildAuxiliaryTeamInstructionPrefix,
   prependAuxiliaryTeamInstructionPrefix,
 } from '../../team/team-auxiliary-instruction-stack.js';
 import {
+  createIndependentReviewPackage,
   extractComparablePathsFromText,
   normalizeComparablePath,
 } from '../capability/dispatch-package.js';
+import {
+  getTeamWorkspaceDefaultRoster,
+  resolveSessionMemberSlots,
+} from '../../team/team-default-roster-store.js';
 import { getTeamConstitution } from '../../team/team-constitution-store.js';
 import { recordTeamRuntimeIncident } from '../../team/team-runtime-diagnostics-store.js';
 import {
+  autoDismissFailedHandoffs,
   computeAutoRetryAvailableAtMs,
   completeRunningHandoffById,
+  createHandoff,
   failRunningHandoffById,
   getHandoffById,
   mergeReviewDispositionIntoPayload,
@@ -423,6 +431,114 @@ function assessAutoRemediationOwnershipScope(input: {
   };
 }
 
+/**
+ * 独立评审兜底：若 PM2 已追踪的已完成子任务里完全没有 reviewer，自动补派一个
+ * reviewer handoff 并挂入 dispatchedHandoffIds，等它完成后再进入 PM2 质量评审。
+ * 覆盖「PM2 LLM 直接用 dispatch_package 工具派发」以及历史上未走 pm2-runner 的链路。
+ */
+function ensureIndependentReviewerForCompletedChildren(input: {
+  pm2HandoffId: string;
+  pm2SessionId: string;
+  userId: string;
+  payload: Record<string, unknown>;
+  resultJson: Record<string, unknown>;
+  children: readonly HandoffRecord[];
+}): boolean {
+  if (input.children.length === 0) return false;
+  if (input.resultJson['independentReviewRequired'] !== true) return false;
+  if (input.children.some((child) => child.toRoleLayer === 'reviewer')) return false;
+  if (!input.children.every((child) => child.state === 'completed')) return false;
+
+  const teamWorkspaceId =
+    typeof input.payload['teamWorkspaceId'] === 'string' ? input.payload['teamWorkspaceId'] : null;
+  const assignedMemberRoster =
+    resolveSessionMemberSlots(input.pm2SessionId) ??
+    (teamWorkspaceId
+      ? getTeamWorkspaceDefaultRoster({
+          userId: input.userId,
+          teamWorkspaceId,
+        })?.memberSlots
+      : undefined);
+  const payloadResultJson = isRecord(input.payload['resultJson'])
+    ? input.payload['resultJson']
+    : {};
+  const artifactRefs = {
+    ...(typeof payloadResultJson['specArtifactId'] === 'string'
+      ? { specId: payloadResultJson['specArtifactId'] }
+      : {}),
+    ...(typeof payloadResultJson['planArtifactId'] === 'string'
+      ? { planId: payloadResultJson['planArtifactId'] }
+      : {}),
+    ...(typeof payloadResultJson['tasksArtifactId'] === 'string'
+      ? { tasksId: payloadResultJson['tasksArtifactId'] }
+      : {}),
+  };
+  const taskSummaries = input.children.map((child) => {
+    const childPayload = isRecord(child.payload) ? child.payload : {};
+    const markers = isRecord(childPayload['taskMarkers']) ? childPayload['taskMarkers'] : {};
+    return {
+      taskId:
+        typeof markers['taskId'] === 'string' && markers['taskId'].trim().length > 0
+          ? markers['taskId']
+          : child.id.slice(0, 8),
+      goal:
+        typeof childPayload['goal'] === 'string' && childPayload['goal'].trim().length > 0
+          ? childPayload['goal']
+          : '评审交付任务',
+    };
+  });
+  const instructionContext =
+    (typeof input.payload['rewrittenIntent'] === 'string'
+      ? input.payload['rewrittenIntent']
+      : typeof input.payload['sourceIntent'] === 'string'
+        ? input.payload['sourceIntent']
+        : '') || '已完成任务链交付';
+  const reviewPackage = createIndependentReviewPackage({
+    tasks: taskSummaries,
+    artifactRefs,
+    context: instructionContext,
+    ...(assignedMemberRoster ? { assignedMemberRoster } : {}),
+  });
+  const reviewHandoff = createHandoff({
+    userId: input.userId,
+    fromSessionId: input.pm2SessionId,
+    fromRoleLayer: 'pm2',
+    toRoleLayer: 'reviewer',
+    payload: {
+      ...reviewPackage,
+      dependencyHandoffIds: input.children.map((child) => child.id),
+    },
+  });
+  const nextResult: Record<string, unknown> = {
+    ...input.resultJson,
+    dispatchedHandoffIds: [
+      ...(Array.isArray(input.resultJson['dispatchedHandoffIds'])
+        ? input.resultJson['dispatchedHandoffIds'].filter(
+            (value): value is string => typeof value === 'string',
+          )
+        : []),
+      reviewHandoff.id,
+    ],
+    dispatchedCount: 0,
+    qualityReviewPending: true,
+    independentReviewRequired: false,
+  };
+  const nextDispatched = nextResult['dispatchedHandoffIds'] as string[];
+  nextResult['dispatchedCount'] = nextDispatched.length;
+  nextResult['packageCount'] = Math.max(
+    typeof nextResult['packageCount'] === 'number' ? nextResult['packageCount'] : 0,
+    nextDispatched.length,
+  );
+  sqliteRun(
+    `UPDATE handoff_records
+        SET result_json = ?, updated_at = datetime('now')
+      WHERE id = ? AND state = 'running'`,
+    [JSON.stringify(nextResult), input.pm2HandoffId],
+  );
+  publishHandoffEvent({ type: 'handoff.created', record: reviewHandoff });
+  return true;
+}
+
 export async function reconcilePm2QualityReview(input: {
   force?: boolean;
   nowMs?: number;
@@ -486,6 +602,33 @@ export async function reconcilePm2QualityReview(input: {
     if (children.length === 0) {
       return { status: 'noop' };
     }
+
+    // 独立评审兜底：所有执行子任务都已完成但本轮尚无 reviewer 子任务时，先补派 reviewer，
+    // 并在写回 dispatchedHandoffIds 后等待它完成；下次触发再进入 PM2 质量评审。
+    try {
+      if (
+        ensureIndependentReviewerForCompletedChildren({
+          pm2HandoffId: row.id,
+          pm2SessionId: row.to_session_id,
+          userId: input.userId,
+          payload: parseJsonObject(row.payload_json) ?? {},
+          resultJson: parseJsonObject(row.result_json) ?? {},
+          children,
+        })
+      ) {
+        return { status: 'noop' };
+      }
+    } catch (reviewerErr) {
+      logGatewayWarn(
+        `[pm2-quality-review] 补派独立评审失败，继续原质量评审：${
+          reviewerErr instanceof Error ? reviewerErr.message : String(reviewerErr)
+        }`,
+      );
+    }
+
+    // 子任务以 `submit_execution_result status=blocked` 结束时，表示缺少外部前置条件
+    // （例如业务基线材料/凭证），重派同一任务只会循环失败；直接升级给用户补齐输入。
+    const blockedChildReason = resolveBlockedChildReason(children);
 
     markPm2QualityReviewAttempt(row.id, nowMs);
     const pm2SessionId = row.to_session_id;
@@ -629,7 +772,7 @@ export async function reconcilePm2QualityReview(input: {
                 content: [
                   {
                     type: 'text',
-                    text: '✅ 团队任务已全部完成！所有子任务均已通过质量评审。你可以查看各层级的对话记录和产出物。',
+                    text: '✅ 全部任务已完成并通过检查，可以查看各阶段的结果和产出物。',
                   },
                 ],
                 clientRequestId: `pm2:${row.id}:team-completed`,
@@ -659,43 +802,87 @@ export async function reconcilePm2QualityReview(input: {
       );
 
       const globalEscalationRound =
-        typeof payload?.['globalEscalationRound'] === 'number'
-          ? payload['globalEscalationRound']
+        typeof payload?.['globalEscalationRound'] === 'number' &&
+        Number.isFinite(payload['globalEscalationRound'])
+          ? Math.max(0, Math.floor(payload['globalEscalationRound']))
           : undefined;
+      const persistedQualityReviewRound = readQualityReviewRound(payload);
+      // 语义评审轮次独立于任务重派 retry_count：旧数据没有 qualityReviewRound 时，
+      // 用 globalEscalationRound（跨 PM2 handoff 的规划退回轮次）兜底，仍不能用
+      // retry_count —— 后者包含实现失败/基础设施故障造成的整链重派轮次。
+      const previousQualityReviewRound = persistedQualityReviewRound ?? globalEscalationRound ?? 0;
+      // 基础设施/进程重启导致的执行层失败（gateway restart 恢复耗尽）不应消耗
+      // 语义评审轮次，也不应因 retry_count>=4 直接升级用户；用独立恢复轮次进行
+      // 有限次自动重派，保留已完成任务、只重跑失败分支。
+      const hasChildFailure = children.some(
+        (child) => child.state === 'failed' || child.state === 'cancelled',
+      );
+      const redispatchScope = hasChildFailure ? 'partial' : 'quality';
+      const infraFailure =
+        !report.reviewLlmRan &&
+        children.some(
+          (child) =>
+            (child.state === 'failed' || child.state === 'cancelled') &&
+            /gateway-restart-recovery|gateway restart/i.test(child.failureReason ?? ''),
+        );
+      const previousInfraRecoveryRound = readInfraRecoveryRound(payload) ?? 0;
+      const nextInfraRecoveryRound = infraFailure ? previousInfraRecoveryRound + 1 : 0;
+      // 上方 `report.overallVerdict === 'pass'` 已提前 return；走到这里一定是未通过，
+      // 只有真正跑过语义审查（reviewLlmRan=true）的失败才计入独立的语义评审轮次。
+      const reviewLlmFailed = report.reviewLlmRan;
+      const nextQualityReviewRound = reviewLlmFailed
+        ? previousQualityReviewRound + 1
+        : previousQualityReviewRound;
       const disposition = determineFailureDisposition({
         escalationRound: row.retry_count ?? 0,
         ...(globalEscalationRound !== undefined ? { globalEscalationRound } : {}),
+        qualityReviewRound: previousQualityReviewRound,
         report,
       });
       const ownershipGuard =
         disposition.action === 'redispatch' || disposition.action === 'return-to-c'
           ? assessAutoRemediationOwnershipScope({ children, report })
           : { eligible: true };
-      // 硬限制：redispatch 路径的 retry_count 也需要断路器保护。
-      // globalEscalationRound 只追踪 return-to-c 路径，redispatch 在同一 PM2 handoff
-      // 内 retry_count 递增但 globalEscalationRound 不变。如果 LLM 每轮输出不同 ISSUE
-      // （稳定性检查不触发），需要 retry_count 兜底防止无限循环。
+      // 硬限制：实现失败/基础设施重派仍由 retry_count 兜底防止无限循环；
+      // 语义审查（Spec/Quality Review）失败使用独立的 qualityReviewRound 计数，
+      // 避免此前的任务重派把 Spec Review 的自动修正额度提前耗尽。
       const effectiveRetryCount = row.retry_count ?? 0;
-      const effectiveDisposition = !ownershipGuard.eligible
+      const effectiveDisposition = blockedChildReason
         ? {
             action: 'escalate-to-user' as const,
-            reason: ownershipGuard.reason ?? disposition.reason,
+            reason: `执行层报告 blocked（缺少外部前置条件，自动重派无法解决），需要用户介入：${blockedChildReason}`,
           }
-        : effectiveRetryCount >= 4
+        : !ownershipGuard.eligible
           ? {
               action: 'escalate-to-user' as const,
-              reason: `PM2 已重试 ${effectiveRetryCount} 轮仍未通过质量审查，需要用户介入：${disposition.reason}`,
+              reason: ownershipGuard.reason ?? disposition.reason,
             }
-          : stabilityEscalation
+          : reviewLlmFailed && previousQualityReviewRound >= 4
             ? {
                 action: 'escalate-to-user' as const,
-                reason: `连续两轮审查输出相同/相似的 ISSUE（稳定性检查触发），executor 无法自动修正：${disposition.reason}`,
+                reason: `PM2 已自动修正 ${previousQualityReviewRound} 轮质量审查仍未通过，需要用户介入：${disposition.reason}`,
               }
-            : disposition;
-      // 构建结构化反馈：让 executor 看到具体的审查结果，而非模糊的 reason 字符串
-      // 轮次取 globalEscalationRound（return-to-c 路径）和 retry_count（redispatch 路径）的较大值，
-      // 确保显示的轮次反映实际总循环次数。
-      const currentRound = Math.max(globalEscalationRound ?? 0, effectiveRetryCount) + 1;
+            : infraFailure && previousInfraRecoveryRound >= INFRA_REDISPATCH_LIMIT
+              ? {
+                  action: 'escalate-to-user' as const,
+                  reason: `PM2 已因基础设施中断自动恢复 ${previousInfraRecoveryRound} 轮仍未完成，需要用户介入：${disposition.reason}`,
+                }
+              : !reviewLlmFailed && !infraFailure && effectiveRetryCount >= 4
+                ? {
+                    action: 'escalate-to-user' as const,
+                    reason: `PM2 已重派 ${effectiveRetryCount} 轮仍未通过质量评审，需要用户介入：${disposition.reason}`,
+                  }
+                : stabilityEscalation
+                  ? {
+                      action: 'escalate-to-user' as const,
+                      reason: `连续两轮审查输出相同/相似的 ISSUE（稳定性检查触发），executor 无法自动修正：${disposition.reason}`,
+                    }
+                  : disposition;
+      // 构建结构化反馈：让 executor 看到具体的审查结果，而非模糊的 reason 字符串。
+      // 语义审查按独立的 qualityReviewRound 计轮；前置失败仍按重派轮次展示。
+      const currentRound = reviewLlmFailed
+        ? nextQualityReviewRound
+        : Math.max(globalEscalationRound ?? 0, effectiveRetryCount) + 1;
       // 从 qualityIssues 中尽量提取 failedItems 列表（结构化优先路径会写入“结构化 checklist 未通过：a；b”）
       const failedItemsFromIssues = report.qualityIssues
         .flatMap((issue) => {
@@ -739,6 +926,9 @@ export async function reconcilePm2QualityReview(input: {
       });
       // 将结构化反馈写入 payload，PM2 runner 会优先使用此字段注入 executor context
       payloadWithDisposition['reviewStructuredFeedback'] = structuredFeedback;
+      payloadWithDisposition['qualityReviewRound'] = nextQualityReviewRound;
+      payloadWithDisposition['infraRecoveryRound'] = nextInfraRecoveryRound;
+      payloadWithDisposition['redispatchScope'] = redispatchScope;
       if (failedItemsFromIssues.length > 0) {
         payloadWithDisposition['failedItems'] = failedItemsFromIssues;
       }
@@ -805,12 +995,12 @@ export async function reconcilePm2QualityReview(input: {
                   {
                     type: 'text',
                     text: [
-                      `🔄 执行层部分任务失败，PM2 正在自动重新派发（第 ${(row.retry_count ?? 0) + 1} 轮）…`,
+                      `🔄 有些任务还没有顺利完成，团队正在自动重试（第 ${(row.retry_count ?? 0) + 1} 轮）…`,
                       '',
-                      '**失败原因**：',
+                      '**遇到的情况**：',
                       effectiveDisposition.reason,
                       '',
-                      'PM2 将重新派发执行任务，让 executor/reviewer 重新执行。',
+                      '团队会调整后重新执行相关任务。',
                     ].join('\n'),
                   },
                 ],
@@ -824,6 +1014,7 @@ export async function reconcilePm2QualityReview(input: {
 
         const didRetryPm2 = retryRunningHandoffById(row.id);
         if (didRetryPm2) {
+          settleFailedChildren({ children, userId: input.userId });
           const updatedPm2 = getHandoffById(row.id);
           if (updatedPm2) {
             publishHandoffEvent({ type: 'handoff.reclaimed', record: updatedPm2 });
@@ -833,6 +1024,7 @@ export async function reconcilePm2QualityReview(input: {
       }
 
       if (effectiveDisposition.action === 'return-to-c') {
+        settleFailedChildren({ children, userId: input.userId });
         recordTeamRuntimeIncident({
           category: 'handoff_failure',
           code: 'handoff-quality-review-return-to-c',
@@ -854,23 +1046,27 @@ export async function reconcilePm2QualityReview(input: {
         });
 
         // 构建质量反馈摘要：把评审报告中的具体问题整理成 PM1 能理解的反馈
-        const returnToCRound = Math.max(globalEscalationRound ?? 0, row.retry_count ?? 0) + 1;
+        const returnToCRound = nextQualityReviewRound;
+        const cleanIssues = (issues: string[]) =>
+          issues.map((issue) => cleanUserFacingTaskTitle(issue, 120) || issue).filter(Boolean);
+        const specIssues = cleanIssues(report.specIssues);
+        const qualityIssues = cleanIssues(report.qualityIssues);
         const qualityFeedback = [
-          `## 质量评审反馈（第 ${returnToCRound} 轮）`,
+          `## 检查反馈（第 ${returnToCRound} 轮）`,
           '',
-          `**退回原因**：${effectiveDisposition.reason}`,
+          `**需要调整的原因**：${effectiveDisposition.reason}`,
           '',
-          `**Spec Review 问题**：`,
-          ...(report.specIssues.length > 0
-            ? report.specIssues.map((issue, idx) => `${idx + 1}. ${issue}`)
-            : ['- 无具体问题']),
+          `**需求核对中发现的问题**：`,
+          ...(specIssues.length > 0
+            ? specIssues.map((issue, idx) => `${idx + 1}. ${issue}`)
+            : ['- 没有额外问题']),
           '',
-          `**Quality Review 问题**：`,
-          ...(report.qualityIssues.length > 0
-            ? report.qualityIssues.map((issue, idx) => `${idx + 1}. ${issue}`)
-            : ['- 无具体问题']),
+          `**质量检查中发现的问题**：`,
+          ...(qualityIssues.length > 0
+            ? qualityIssues.map((issue, idx) => `${idx + 1}. ${issue}`)
+            : ['- 没有额外问题']),
           '',
-          `**PM1 需要根据以上反馈修正 spec/plan/tasks，重点解决评审中指出的问题。**`,
+          `**请根据以上反馈调整方案和任务清单。**`,
         ].join('\n');
 
         safeAppendPm2Message({
@@ -898,6 +1094,19 @@ export async function reconcilePm2QualityReview(input: {
           reason: effectiveDisposition.reason,
         });
         if (didFailPm2) {
+          // 系统已自动创建新的 PM1 重规划派发，这条失败已被处置（handled）：
+          // 写入 handled 标记，避免它继续作为未处理失败长期污染 runtime health。
+          writePm2PayloadJson(row.id, {
+            ...payloadWithDisposition,
+            reviewDisposition: {
+              action: 'return-to-c',
+              reason: effectiveDisposition.reason,
+              status: 'handled',
+              updatedAtMs: nowMs,
+            },
+            reviewDispositionHandledAction: 'return-to-c',
+            reviewDispositionHandledAt: nowMs,
+          });
           const updatedPm2 = getHandoffById(row.id);
           if (updatedPm2) {
             publishHandoffEvent({
@@ -949,7 +1158,7 @@ export async function reconcilePm2QualityReview(input: {
                 fromRoleLayer: 'reception',
                 toRoleLayer: 'pm1',
                 idempotencyKey: `quality-feedback:pm1-replan:${row.id}`,
-                notBeforeMs: computeAutoRetryAvailableAtMs((row.retry_count ?? 0) + 1),
+                notBeforeMs: computeAutoRetryAvailableAtMs(nextQualityReviewRound),
                 clientRequestId: row.client_request_id ?? null,
                 payload: {
                   sourceIntent,
@@ -961,7 +1170,8 @@ export async function reconcilePm2QualityReview(input: {
                   isQualityFeedback: true,
                   qualityFeedback,
                   previousPm2HandoffId: row.id,
-                  escalationRound: (globalEscalationRound ?? row.retry_count ?? 0) + 1,
+                  escalationRound: nextQualityReviewRound,
+                  qualityReviewRound: nextQualityReviewRound,
                 },
               });
               publishHandoffEvent({ type: 'handoff.created', record: newPm1Handoff });
@@ -977,12 +1187,10 @@ export async function reconcilePm2QualityReview(input: {
                     {
                       type: 'text',
                       text: [
-                        `🔄 质量评审发现规划问题，已自动退回 PM1 重新规划（第 ${returnToCRound} 轮）。`,
+                        `🔄 检查发现当前方案需要优化，团队正在自动调整（第 ${returnToCRound} 轮）。`,
                         '',
-                        '**评审反馈**：',
+                        '**需要调整的地方**：',
                         qualityFeedback,
-                        '',
-                        'PM1 将根据以上反馈修正方案后重新提交给 PM2 审查。',
                       ].join('\n'),
                     },
                   ],
@@ -1055,15 +1263,14 @@ export async function reconcilePm2QualityReview(input: {
                 {
                   type: 'text',
                   text: [
-                    `🔴 团队已自动修正 ${row.retry_count ?? 0} 轮仍未通过质量评审，需要你的帮助。`,
+                    `⚠️ 团队已自动调整 ${row.retry_count ?? 0} 轮，仍有问题需要你确认。`,
                     '',
-                    `**具体问题**：`,
-                    `**退回原因**：${effectiveDisposition.reason}`,
+                    `**原因**：${effectiveDisposition.reason}`,
                     report.specIssues.length > 0
-                      ? `**Spec 问题**：\n${report.specIssues.map((s, i) => `${i + 1}. ${s}`).join('\n')}`
+                      ? `**需求核对问题**：\n${report.specIssues.map((s, i) => `${i + 1}. ${cleanUserFacingTaskTitle(s, 120) || s}`).join('\n')}`
                       : '',
                     report.qualityIssues.length > 0
-                      ? `**质量问题**：\n${report.qualityIssues.map((s, i) => `${i + 1}. ${s}`).join('\n')}`
+                      ? `**质量检查问题**：\n${report.qualityIssues.map((s, i) => `${i + 1}. ${cleanUserFacingTaskTitle(s, 120) || s}`).join('\n')}`
                       : '',
                     '',
                     '你可以：调整需求描述后重新发起，或直接告诉团队如何修正这些问题。',
@@ -1154,6 +1361,41 @@ export async function reconcilePm2QualityReview(input: {
     });
 
     if (failed > 0) {
+      if (blockedChildReason) {
+        const reason = `执行层报告 blocked（缺少外部前置条件，自动重派无法解决），需要用户介入：${blockedChildReason}`;
+        writePm2PayloadJson(
+          row.id,
+          mergeReviewDispositionIntoPayload(payload, {
+            action: 'escalate-to-user',
+            reason,
+            status: 'pending',
+            updatedAtMs: nowMs,
+          }),
+        );
+        const didFailPm2 = failRunningHandoffById({ handoffId: row.id, reason });
+        if (didFailPm2) {
+          const updatedPm2 = getHandoffById(row.id);
+          if (updatedPm2) {
+            publishHandoffEvent({
+              type: 'handoff.failed',
+              record: updatedPm2,
+              payload: { reason },
+            });
+          }
+        }
+        safeSetPm2Substate({
+          sessionId: pm2SessionId,
+          substate: 'failed',
+          userId: input.userId,
+          roleLayer: 'pm2',
+        });
+        submitEscalationToReception({
+          payload: { pm2HandoffId: row.id, reason, source: 'quality-review-blocked' },
+          userId: input.userId,
+          pm2HandoffId: row.id,
+        });
+        return { status: 'failed' };
+      }
       const reason = `quality-review-degraded-summary-failed:${failed}`;
       writePm2PayloadJson(
         row.id,
@@ -1199,6 +1441,7 @@ export async function reconcilePm2QualityReview(input: {
       });
       const didRetryPm2 = retryRunningHandoffById(row.id);
       if (didRetryPm2) {
+        settleFailedChildren({ children, userId: input.userId });
         const updatedPm2 = getHandoffById(row.id);
         if (updatedPm2) {
           publishHandoffEvent({ type: 'handoff.reclaimed', record: updatedPm2 });
@@ -1252,6 +1495,34 @@ export async function reconcilePm2QualityReview(input: {
     return { status: 'retryable-error' };
   } finally {
     inFlightPm2QualityReviews.delete(input.pm2HandoffId);
+  }
+}
+
+/**
+ * PM2 质量评审判定 redispatch / return-to-c 后，本轮失败的子 handoff 已被系统接管：
+ * 把它们从 failed 收敛为 cancelled（保留 failure_reason），避免这批已处理失败继续
+ * 计入 handoff_failure 告警、或在后续「重试可恢复失败」中被重复重派。
+ */
+function settleFailedChildren(input: { children: HandoffRecord[]; userId: string }): void {
+  const failedIds = input.children
+    .filter((child) => child.state === 'failed')
+    .map((child) => child.id);
+  if (failedIds.length === 0) {
+    return;
+  }
+  const dismissedIds = autoDismissFailedHandoffs({
+    userId: input.userId,
+    handoffIds: failedIds,
+  });
+  for (const handoffId of dismissedIds) {
+    const record = getHandoffById(handoffId);
+    if (record) {
+      publishHandoffEvent({
+        type: 'handoff.cancelled',
+        record,
+        payload: { reason: 'handled-by-pm2-quality-review' },
+      });
+    }
   }
 }
 
@@ -1335,6 +1606,63 @@ function parseJsonObject(value: string | null | undefined): Record<string, unkno
   } catch {
     return null;
   }
+}
+
+const INFRA_REDISPATCH_LIMIT = 8;
+
+/** 读取 payload 中独立的质量评审失败轮次（缺失/非法返回 undefined）。 */
+function readQualityReviewRound(
+  payload: Record<string, unknown> | null | undefined,
+): number | undefined {
+  const value = payload?.['qualityReviewRound'];
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return undefined;
+  }
+  return Math.max(0, Math.floor(value));
+}
+
+/** 读取基础设施中断自动恢复轮次（缺失/非法返回 undefined）。 */
+function readInfraRecoveryRound(
+  payload: Record<string, unknown> | null | undefined,
+): number | undefined {
+  const value = payload?.['infraRecoveryRound'];
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return undefined;
+  }
+  return Math.max(0, Math.floor(value));
+}
+
+function resolveChildResultObject(resultJson: unknown): Record<string, unknown> | null {
+  if (typeof resultJson === 'string') {
+    return parseJsonObject(resultJson);
+  }
+  return isRecord(resultJson) ? resultJson : null;
+}
+
+/**
+ * 找出以「外部条件阻塞（blocked）」结束的失败子任务并返回可用于提示用户的原因。
+ * blocked 不是实现缺陷（如缺源项目材料、凭证或用户确认），自动重派同一个任务
+ * 无法改变外部条件，只会白耗轮次；应直接升级给用户。
+ */
+function resolveBlockedChildReason(children: HandoffRecord[]): string | null {
+  for (const child of children) {
+    if (child.state !== 'failed') continue;
+    const result = resolveChildResultObject(child.resultJson);
+    const status = typeof result?.['status'] === 'string' ? result['status'] : null;
+    const failureReason = child.failureReason ?? '';
+    const isBlocked = status === 'blocked' || /报告\s*blocked/i.test(failureReason);
+    if (!isBlocked) continue;
+    const blockedReason =
+      typeof result?.['blockedReason'] === 'string' && result['blockedReason'].trim().length > 0
+        ? result['blockedReason'].trim()
+        : null;
+    const summary =
+      typeof result?.['summary'] === 'string' && result['summary'].trim().length > 0
+        ? result['summary'].trim()
+        : null;
+    return blockedReason ?? summary ?? (failureReason || '执行层报告 blocked');
+  }
+  return null;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

@@ -9,6 +9,7 @@ import {
   assertFileWriteBaseline,
   recordFileBaseline,
 } from '../session/session-file-conflict-guard.js';
+import { assertExecutorWriteAllowed } from '../session/executor-write-scope-guard.js';
 import { isPathWithinRoot } from '../workspace/workspace-paths.js';
 
 export const AST_GREP_LANGUAGES = [
@@ -319,6 +320,11 @@ export async function executeAstGrepReplace(
     args.push('--json=stream');
     const preview = await runAstGrep(args, workspaceRoot ? { cwd: workspaceRoot } : undefined);
     return formatAstGrepReplaceResults(preview, true);
+  }
+  if (sessionId) {
+    for (const entry of normalizedPaths) {
+      assertExecutorWriteAllowed({ sessionId, filePath: entry, workspaceRoot });
+    }
   }
   // 写盘模式绝对不能带 --json：ast-grep 0.44 实测 --json 与 --update-all 同时出现时，
   // 命令只打印 JSON 并以退出码 0 结束，但不会改写任何文件（静默丢写）。

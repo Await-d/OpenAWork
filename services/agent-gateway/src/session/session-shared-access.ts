@@ -43,12 +43,12 @@ const BASE_SHARED_SESSION_SELECT = `SELECT
   sess.state_status AS session_state_status,
   sess.metadata_json AS session_metadata_json,
   sess.title AS session_title,
-  sess.created_at AS session_created_at,
-  sess.updated_at AS session_updated_at,
+  strftime('%Y-%m-%dT%H:%M:%SZ', sess.created_at) AS session_created_at,
+  strftime('%Y-%m-%dT%H:%M:%SZ', sess.updated_at) AS session_updated_at,
   ss.user_id AS owner_user_id,
   ss.permission AS permission,
-  ss.created_at AS share_created_at,
-  ss.updated_at AS share_updated_at,
+  strftime('%Y-%m-%dT%H:%M:%SZ', ss.created_at) AS share_created_at,
+  strftime('%Y-%m-%dT%H:%M:%SZ', ss.updated_at) AS share_updated_at,
   owner.email AS shared_by_email
 FROM session_shares ss
 JOIN team_members tm ON tm.id = ss.member_id

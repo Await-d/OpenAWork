@@ -87,6 +87,7 @@ export const DEFAULT_SUBAGENT_MODEL_POLICY: SubagentModelPolicy = { modelMode: '
 export const SUBAGENT_LIMITS_GUARDRAILS = {
   maxActivePerRoot: { min: 1, max: 16 },
   maxNestingDepth: { min: 1, max: 8 },
+  maxActiveTeamExecutors: { min: 1, max: 16 },
 } as const;
 
 export const subagentLimitsSchema = z.object({
@@ -100,12 +101,23 @@ export const subagentLimitsSchema = z.object({
     .int()
     .min(SUBAGENT_LIMITS_GUARDRAILS.maxNestingDepth.min)
     .max(SUBAGENT_LIMITS_GUARDRAILS.maxNestingDepth.max),
+  /**
+   * 团队执行层（executor/reviewer）独立并发上限；不影响 chat / task 子代理的
+   * `maxActivePerRoot`。旧客户端省略该字段时在保存路径保留已落库值。
+   */
+  maxActiveTeamExecutors: z
+    .number()
+    .int()
+    .min(SUBAGENT_LIMITS_GUARDRAILS.maxActiveTeamExecutors.min)
+    .max(SUBAGENT_LIMITS_GUARDRAILS.maxActiveTeamExecutors.max)
+    .default(8),
 });
 export type SubagentLimits = z.infer<typeof subagentLimitsSchema>;
 
 export const DEFAULT_SUBAGENT_LIMITS: SubagentLimits = {
   maxActivePerRoot: 4,
   maxNestingDepth: 1,
+  maxActiveTeamExecutors: 8,
 };
 
 const imageGenerationSizeSchema = z
@@ -299,13 +311,26 @@ export const activeSelectionSchema = z.object({
   compaction: providerModelSelectionSchema.optional(),
 });
 
+/**
+ * 请求体里的 subagentLimits 兼容旧客户端：`maxActiveTeamExecutors` 可省略，
+ * 省略时由保存路由保留已落库值，不能把默认 8 覆盖到用户自定义配置上。
+ */
+const subagentLimitsBodySchema = subagentLimitsSchema.extend({
+  maxActiveTeamExecutors: z
+    .number()
+    .int()
+    .min(SUBAGENT_LIMITS_GUARDRAILS.maxActiveTeamExecutors.min)
+    .max(SUBAGENT_LIMITS_GUARDRAILS.maxActiveTeamExecutors.max)
+    .optional(),
+});
+
 export const providerSettingsBodySchema = z.object({
   providers: z.array(aiProviderSchema),
   activeSelection: activeSelectionSchema.optional(),
   defaultThinking: defaultThinkingSettingsSchema.optional(),
   imageGenerationDefaults: imageGenerationDefaultsSchema.optional(),
   subagentModelPolicy: subagentModelPolicySchema.optional(),
-  subagentLimits: subagentLimitsSchema.optional(),
+  subagentLimits: subagentLimitsBodySchema.optional(),
   upstreamPrefixRules: upstreamPrefixRulesSchema.optional(),
 });
 
@@ -515,10 +540,16 @@ export const parseStoredSubagentLimits = (
   const maxNestingDepth =
     readLimitNumber(record?.['maxNestingDepth'], SUBAGENT_LIMITS_GUARDRAILS.maxNestingDepth) ??
     fallbackNestingDepth;
+  const maxActiveTeamExecutors =
+    readLimitNumber(
+      record?.['maxActiveTeamExecutors'],
+      SUBAGENT_LIMITS_GUARDRAILS.maxActiveTeamExecutors,
+    ) ?? DEFAULT_SUBAGENT_LIMITS.maxActiveTeamExecutors;
 
   return {
     maxActivePerRoot,
     maxNestingDepth,
+    maxActiveTeamExecutors,
   };
 };
 

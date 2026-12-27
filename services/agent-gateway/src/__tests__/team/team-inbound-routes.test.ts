@@ -781,4 +781,188 @@ describe('POST /team/sessions/:sessionId/inbound-messages', () => {
       await app.close();
     }
   });
+
+  it('clarification_answer 只回写当前会话的同 questionId escalation，不误改其它会话', async () => {
+    const PM1_A = 's-team-inbound-pm1-a';
+    const PM1_B = 's-team-inbound-pm1-b';
+    const RECEPTION_A = 's-team-inbound-reception-a';
+    const RECEPTION_B = 's-team-inbound-reception-b';
+    seedPm1Session(PM1_A, USER_ID);
+    seedPm1Session(PM1_B, USER_ID);
+    seedReceptionSession(RECEPTION_A, USER_ID);
+    seedReceptionSession(RECEPTION_B, USER_ID);
+    dbModule.sqliteRun(
+      `INSERT INTO session_inbound_messages
+        (id, user_id, to_session_id, from_role_layer, message_type, payload_json, state, created_at)
+       VALUES ('clarify-a', ?, ?, 'pm1', 'escalation_request', ?, 'pending', datetime('now', '-2 minutes'))`,
+      [
+        USER_ID,
+        RECEPTION_A,
+        JSON.stringify({
+          fromLayer: 'pm1',
+          fromSessionId: PM1_A,
+          reason: 'needs_clarification',
+          escalationRound: 0,
+          context: '会话 A 澄清',
+          questions: [{ id: 'shared-q', question: '认证方式？' }],
+        }),
+      ],
+    );
+    dbModule.sqliteRun(
+      `INSERT INTO session_inbound_messages
+        (id, user_id, to_session_id, from_role_layer, message_type, payload_json, state, created_at)
+       VALUES ('clarify-b', ?, ?, 'pm1', 'escalation_request', ?, 'pending', datetime('now'))`,
+      [
+        USER_ID,
+        RECEPTION_B,
+        JSON.stringify({
+          fromLayer: 'pm1',
+          fromSessionId: PM1_B,
+          reason: 'needs_clarification',
+          escalationRound: 0,
+          context: '会话 B 澄清',
+          questions: [{ id: 'shared-q', question: '认证方式？' }],
+        }),
+      ],
+    );
+
+    const app = await buildApp();
+    try {
+      const res = await app.inject({
+        method: 'POST',
+        url: `/team/sessions/${PM1_A}/inbound-messages`,
+        headers: { authorization: bearer(app) },
+        payload: {
+          messageType: 'clarification_answer',
+          payload: {
+            questionId: 'shared-q',
+            answer: 'OAuth-A',
+            answeredBy: 'user',
+            answeredAt: 1700000003333,
+          },
+        },
+      });
+      expect(res.statusCode).toBe(201);
+
+      const read = (id: string) =>
+        dbModule.sqliteGet<{ payload_json: string; state: string }>(
+          `SELECT payload_json, state FROM session_inbound_messages WHERE id = ? LIMIT 1`,
+          [id],
+        );
+      const rowA = read('clarify-a');
+      const rowB = read('clarify-b');
+      expect(rowA?.state).toBe('consumed');
+      expect(JSON.parse(rowA?.payload_json ?? '{}').questions[0]).toMatchObject({
+        id: 'shared-q',
+        answer: 'OAuth-A',
+        answeredAt: 1700000003333,
+        status: 'answered',
+      });
+      expect(rowB?.state).toBe('pending');
+      expect(JSON.parse(rowB?.payload_json ?? '{}').questions[0].answer).toBeUndefined();
+      expect(JSON.parse(rowB?.payload_json ?? '{}').questions[0].status).toBeUndefined();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('dismiss clarification 只忽略当前会话的 escalation，其它会话与错误会话作用域不受影响', async () => {
+    const PM1_A = 's-team-inbound-dismiss-a';
+    const PM1_B = 's-team-inbound-dismiss-b';
+    const PM1_C = 's-team-inbound-dismiss-c';
+    const RECEPTION_A = 's-team-inbound-dismiss-reception-a';
+    const RECEPTION_B = 's-team-inbound-dismiss-reception-b';
+    seedPm1Session(PM1_A, USER_ID);
+    seedPm1Session(PM1_B, USER_ID);
+    seedPm1Session(PM1_C, USER_ID);
+    seedReceptionSession(RECEPTION_A, USER_ID);
+    seedReceptionSession(RECEPTION_B, USER_ID);
+    dbModule.sqliteRun(
+      `INSERT INTO session_inbound_messages
+        (id, user_id, to_session_id, from_role_layer, message_type, payload_json, state, created_at)
+       VALUES ('dismiss-a', ?, ?, 'pm1', 'escalation_request', ?, 'pending', datetime('now', '-2 minutes'))`,
+      [
+        USER_ID,
+        RECEPTION_A,
+        JSON.stringify({
+          fromLayer: 'pm1',
+          fromSessionId: PM1_A,
+          reason: 'needs_clarification',
+          escalationRound: 0,
+          context: '会话 A 澄清',
+          questions: [{ id: 'dismiss-q', question: '部署方式？' }],
+        }),
+      ],
+    );
+    dbModule.sqliteRun(
+      `INSERT INTO session_inbound_messages
+        (id, user_id, to_session_id, from_role_layer, message_type, payload_json, state, created_at)
+       VALUES ('dismiss-b', ?, ?, 'pm1', 'escalation_request', ?, 'pending', datetime('now'))`,
+      [
+        USER_ID,
+        RECEPTION_B,
+        JSON.stringify({
+          fromLayer: 'pm1',
+          fromSessionId: PM1_B,
+          reason: 'needs_clarification',
+          escalationRound: 0,
+          context: '会话 B 澄清',
+          questions: [{ id: 'dismiss-q', question: '部署方式？' }],
+        }),
+      ],
+    );
+
+    const app = await buildApp();
+    try {
+      const mismatch = await app.inject({
+        method: 'POST',
+        url: `/team/sessions/${PM1_C}/clarifications/dismiss-q/dismiss`,
+        headers: { authorization: bearer(app) },
+        payload: { answeredAt: 1700000004444 },
+      });
+      expect(mismatch.statusCode).toBe(404);
+      expect(mismatch.json()).toMatchObject({ code: 'team_clarification_not_found' });
+
+      const dismissA = await app.inject({
+        method: 'POST',
+        url: `/team/sessions/${PM1_A}/clarifications/dismiss-q/dismiss`,
+        headers: { authorization: bearer(app) },
+        payload: { answeredAt: 1700000005555 },
+      });
+      expect(dismissA.statusCode).toBe(200);
+
+      const read = (id: string) =>
+        dbModule.sqliteGet<{ payload_json: string; state: string }>(
+          `SELECT payload_json, state FROM session_inbound_messages WHERE id = ? LIMIT 1`,
+          [id],
+        );
+      const rowA = read('dismiss-a');
+      const rowB = read('dismiss-b');
+      expect(rowA?.state).toBe('consumed');
+      expect(JSON.parse(rowA?.payload_json ?? '{}').questions[0]).toMatchObject({
+        id: 'dismiss-q',
+        answeredAt: 1700000005555,
+        status: 'dismissed',
+      });
+      expect(rowB?.state).toBe('pending');
+      expect(JSON.parse(rowB?.payload_json ?? '{}').questions[0].status).toBeUndefined();
+
+      const dismissB = await app.inject({
+        method: 'POST',
+        url: `/team/sessions/${PM1_B}/clarifications/dismiss-q/dismiss`,
+        headers: { authorization: bearer(app) },
+        payload: { answeredAt: 1700000006666 },
+      });
+      expect(dismissB.statusCode).toBe(200);
+      const rowBAfter = read('dismiss-b');
+      expect(rowBAfter?.state).toBe('consumed');
+      expect(JSON.parse(rowBAfter?.payload_json ?? '{}').questions[0]).toMatchObject({
+        id: 'dismiss-q',
+        answeredAt: 1700000006666,
+        status: 'dismissed',
+      });
+    } finally {
+      await app.close();
+    }
+  });
 });

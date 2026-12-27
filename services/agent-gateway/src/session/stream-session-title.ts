@@ -4,6 +4,7 @@ import {
 } from '../message/message-v2-adapter.js';
 import type { MessageContent } from '@openAwork/shared';
 import { resolveSessionInputImage } from '../message/input-image-resolver.js';
+import { materializeInputImageFiles } from '../message/input-image-files.js';
 import { maybeAutoTitle } from './session-title.js';
 import type { ModelRouteConfig } from '../provider/model-router.js';
 import { generateSessionTitleLlm, shouldRefreshSessionTitle } from './session-title-llm.js';
@@ -126,15 +127,26 @@ export function persistStreamUserMessage(input: PersistStreamUserMessageInput): 
   // 合并成一个事务后，这批写入只抢一次写锁。`sqliteTransaction` 支持嵌套（内部调用
   // 直接执行），所以包裹 `appendSessionMessage` 不会改变其内部逐 part 投影的语义。
   // 标题生成是 fire-and-forget，刻意留在事务外以免把上游调用纳入写事务。
-  // 用户长输入自动落盘：把超长正文写成工作区文件，模型视图只带文件索引。
+  // 渠道入站图片落盘：渠道图片只有内联 base64、没有 artifactId，模型虽然能看到
+  // 像素内容，却拿不到可读取 / 可复用的原图路径。落库前按内容寻址写到会话工作区
+  // `.openAwork/user-input/` 并在 part 上挂 `filePath`，模型消息桥接会附带路径提示。
   //
-  // 必须在 `sqliteTransaction` **之前**做（文件 I/O 不进写锁）；失败 / 未绑定工作区 /
-  // SSH 远端工作区时 `maybeOffloadUserInputContent` 原样返回，模型照旧看到全文。
+  // 文件 I/O 必须在 `sqliteTransaction` **之前**做（同步 `bun:sqlite` 抢锁期间
+  // 整个事件循环停摆）；SSH 远端工作区 / 写盘失败时原样返回，内联图片照旧进模型请求。
+  const materializedContent = materializeInputImageFiles({
+    sessionId: input.sessionId,
+    userId: input.userId,
+    content: input.content,
+  });
   const baseContent = resolvePersistedUserBaseContent({
     sessionId: input.sessionId,
-    content: input.content,
+    content: materializedContent,
     text,
   });
+  // 用户长输入自动落盘：把超长正文写成工作区文件，模型视图只带文件索引。
+  //
+  // 同样必须在 `sqliteTransaction` 之外做；失败 / SSH 远端工作区时
+  // `maybeOffloadUserInputContent` 原样返回，模型照旧看到全文。
   const offloadedContent = maybeOffloadUserInputContent({
     sessionId: input.sessionId,
     userId: input.userId,

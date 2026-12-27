@@ -76,6 +76,27 @@ describe('任务依赖与责任范围', () => {
     expect(packages[2]?.ownedPaths).toEqual(['src/integration.ts']);
   });
 
+  it.each(['无', 'N/A', 'none', '-'])(
+    '将无依赖占位写法 [DEPS:%s] 规范化为无依赖',
+    (placeholder) => {
+      const tasks = parseAllTasks(`
+- [ ] T001 [DEPS:${placeholder}] [src/one.ts] 新增入口 - 可启动
+- [ ] T002 [DEPS:T001] [src/two.ts] 新增实现 - 可运行
+`);
+      expect(tasks[0]?.deps).toBeUndefined();
+      expect(tasks[1]?.deps).toEqual(['T001']);
+      expect(validateParsedTasks(tasks)).toEqual([]);
+    },
+  );
+
+  it('允许 verify 任务以验证/对比开头，不误判为拆分过细', () => {
+    const tasks = parseAllTasks(`
+- [ ] T001 [DEPS:无] [src/one.ts] 新增入口 - 可启动
+- [ ] T002 [DEPS:T001] [KIND:verify] [SURFACE:cross-cutting] [tests/performance/] 验证性能基线并记录迁移结果 - 响应时间不超过迁移前基线
+`);
+    expect(validateParsedTasks(tasks)).toEqual([]);
+  });
+
   it.each([
     ['未知任务', '[DEPS:T999]'],
     ['自身依赖', '[DEPS:T002]'],
@@ -109,5 +130,20 @@ describe('任务依赖与责任范围', () => {
 - [ ] T003 [src/three.ts] 新增服务 - 可调用
 `);
     expect(packages.map((pkg) => pkg.dependsOn)).toEqual([[], [], ['T001']]);
+  });
+
+  it('显式 [DEPS:无] 的任务不再被旧版串行兜底强制依赖，路径重叠仍串行', () => {
+    const packages = dispatch(`
+- [ ] T001 [DEPS:无] [src/one.ts] 新增入口 - 可启动
+- [ ] T002 [DEPS:无] [src/two.ts] 新增实现 - 可运行
+- [ ] T003 [DEPS:无] [src/one.ts] 新增入口扩展 - 可扩展
+- [ ] T004 [src/four.ts] 新增后续 - 可联调
+`);
+    expect(packages[0]?.dependsOn).toEqual([]);
+    expect(packages[1]?.dependsOn).toEqual([]);
+    // 显式声明无依赖也仍受路径重叠护栏约束。
+    expect(packages[2]?.dependsOn).toEqual(['T001']);
+    // 完全没有依赖标记的旧格式任务继续沿用上一个非并行任务兜底。
+    expect(packages[3]?.dependsOn).toEqual(['T003']);
   });
 });

@@ -239,6 +239,184 @@ export function tokenizeCommand(command: string): string[] {
   return tokens;
 }
 
+const REDIRECT_OPERATOR_RE = /^(?:&>>|&>|<<<|<<-|<<|<>|<&|>&|>\||>>|>|<)/;
+
+/**
+ * 把一条单语句中的重定向从「命令词」里剥离，用于推导审批前缀。
+ *
+ * 与 opencode `shell/parse.ts` 的口径一致：重定向（含 `2>&1` 这类 fd 重定向）
+ * 只保留在资源原文里，不参与命令名 / 子命令 / 参数的前缀推导：
+ * - 末尾重定向整体去掉：`cat file 2>&1` → `cat file`（否则 `2` 会被当成末尾
+ *   参数弹掉，得出把文件名写死的 `cat file *`）；
+ * - 夹在命令词之间的重定向会截断命令词：`git 2>/dev/null status` → `git`
+ *   （重定向后的词不能拼进前缀，否则 `git status *` 匹配不到带重定向的原文）；
+ * - 前置重定向（`2>&1 echo hi`）没有可用的命令前缀，返回空串退回精确授权
+ *   （旧实现会把 fd `2` 当成命令名，产出 `2 *`）。
+ * 引号 / 转义 / 算术上下文内的 `>`、`<`、`&` 不当作重定向。
+ */
+function stripRedirectionsForPatterns(command: string): string {
+  let out = '';
+  let beforeFirstRedirect = '';
+  let seenRedirect = false;
+  let wordAfterFirstRedirect = false;
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  let atTokenStart = true;
+  let arithmeticDepth = 0;
+
+  const skipTarget = (start: number): number => {
+    let cursor = start;
+    while (cursor < command.length && (command[cursor] === ' ' || command[cursor] === '\t')) {
+      cursor += 1;
+    }
+    if (cursor >= command.length) return cursor;
+    let quote: string | undefined;
+    let escape = false;
+    let depth = 0;
+    for (; cursor < command.length; cursor += 1) {
+      const current = command[cursor]!;
+      if (escape) {
+        escape = false;
+        continue;
+      }
+      if (current === '\\' && quote !== "'") {
+        escape = true;
+        continue;
+      }
+      if (quote) {
+        if (current === quote) quote = undefined;
+        continue;
+      }
+      if (current === "'" || current === '"') {
+        quote = current;
+        continue;
+      }
+      if (current === '(') {
+        depth += 1;
+        continue;
+      }
+      if (current === ')') {
+        if (depth === 0) return cursor;
+        depth -= 1;
+        if (depth === 0) return cursor + 1;
+        continue;
+      }
+      if (depth > 0) continue;
+      if (current === ' ' || current === '\t' || current === '\n' || current === '\r') break;
+      if (
+        current === ';' ||
+        current === '|' ||
+        current === '&' ||
+        current === '<' ||
+        current === '>'
+      ) {
+        break;
+      }
+    }
+    return cursor;
+  };
+
+  for (let index = 0; index < command.length; index += 1) {
+    const ch = command[index]!;
+
+    if (arithmeticDepth > 0) {
+      if (ch === '(') arithmeticDepth += 1;
+      else if (ch === ')') arithmeticDepth -= 1;
+      out += ch;
+      if (seenRedirect && !/\s/.test(ch)) wordAfterFirstRedirect = true;
+      continue;
+    }
+
+    if (escaped) {
+      out += ch;
+      if (seenRedirect) wordAfterFirstRedirect = true;
+      escaped = false;
+      atTokenStart = false;
+      continue;
+    }
+    if (ch === '\\' && !inSingle) {
+      out += ch;
+      escaped = true;
+      continue;
+    }
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+      out += ch;
+      if (seenRedirect) wordAfterFirstRedirect = true;
+      atTokenStart = false;
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      out += ch;
+      if (seenRedirect) wordAfterFirstRedirect = true;
+      atTokenStart = false;
+      continue;
+    }
+    if (inSingle || inDouble) {
+      out += ch;
+      if (seenRedirect) wordAfterFirstRedirect = true;
+      continue;
+    }
+
+    if (ch === '$' && command[index + 1] === '(' && command[index + 2] === '(') {
+      arithmeticDepth = 2;
+      out += '$((';
+      index += 2;
+      if (seenRedirect) wordAfterFirstRedirect = true;
+      atTokenStart = false;
+      continue;
+    }
+    if (ch === '(' && command[index + 1] === '(') {
+      arithmeticDepth = 2;
+      out += '((';
+      index += 1;
+      if (seenRedirect) wordAfterFirstRedirect = true;
+      atTokenStart = false;
+      continue;
+    }
+
+    if (ch === ';' || ch === '\n' || ch === '\r' || ch === '|') break;
+    if (ch === '&' && command[index + 1] !== '>') break;
+
+    if (atTokenStart && /[0-9]/.test(ch)) {
+      let end = index;
+      while (end < command.length && /[0-9]/.test(command[end]!)) end += 1;
+      if (command[end] === '<' || command[end] === '>') {
+        index = end - 1;
+        continue;
+      }
+    }
+
+    if (ch === '<' || ch === '>' || (ch === '&' && command[index + 1] === '>')) {
+      const operator = REDIRECT_OPERATOR_RE.exec(command.slice(index))?.[0];
+      if (operator) {
+        if (!seenRedirect) {
+          beforeFirstRedirect = out;
+          seenRedirect = true;
+        }
+        index = skipTarget(index + operator.length) - 1;
+        atTokenStart = true;
+        continue;
+      }
+    }
+
+    if (/\s/.test(ch)) {
+      out += ch;
+      atTokenStart = true;
+      continue;
+    }
+
+    out += ch;
+    atTokenStart = false;
+    if (seenRedirect) wordAfterFirstRedirect = true;
+  }
+
+  if (seenRedirect && wordAfterFirstRedirect) return beforeFirstRedirect.trim();
+  return out.trim();
+}
+
 const SHELL_CONTROL_TOKENS = new Set(['|', '||', '&&', ';', '&', '>', '>>', '<', '<<']);
 const PARTIAL_SCOPE_SKIP_TOKENS = new Set(['--']);
 
@@ -281,6 +459,293 @@ export function containsCommandSubstitution(command: string): boolean {
 }
 
 /**
+ * heredoc 头部信息（`<<EOF` / `<<-EOF` / `<<'EOF'`）。
+ *
+ * 为什么必须单独解析：heredoc 正文在**下一个换行之后**才开始，正文里的换行不是
+ * shell 语句边界；而正文也不受引号保护（`<<'EOF'` 的正文是字面量，`<<EOF` 的正文
+ * 会展开 `$()` / 反引号）。不识别 heredoc 会把正文每一行都当成独立语句，进而触发
+ * 「多语句命令不给放宽候选」的安全策略——现场就是 `python3 - <<'PY' … PY` 的审批
+ * 弹窗后两档全部置灰并显示「多条语句 / 管道未能拆出可授权片段」。
+ */
+interface HeredocHeader {
+  delimiter: string;
+  stripTabs: boolean;
+  /** 分隔符被引号 / 反斜杠包裹：正文不做任何展开（shell 语义）。 */
+  quoted: boolean;
+  /** 头部在 command 中的结束下标（含闭合引号）。 */
+  endIndex: number;
+}
+
+/**
+ * 从 `<<`（`startIndex` 指向第一个 `<`）读取 heredoc 头部。
+ *
+ * `<<<` 是 here-string，不是 heredoc；`$(( 1 << 2 ))` 里的位移由调用方的算术上下文
+ * 判定兜住（本函数只解析字面形态）。
+ */
+function readHeredocHeader(command: string, startIndex: number): HeredocHeader | null {
+  let cursor = startIndex + 2;
+  let stripTabs = false;
+  if (command[cursor] === '-') {
+    stripTabs = true;
+    cursor += 1;
+  }
+  while (cursor < command.length && (command[cursor] === ' ' || command[cursor] === '\t')) {
+    cursor += 1;
+  }
+
+  const wordStart = cursor;
+  let delimiter = '';
+  let quoted = false;
+  while (cursor < command.length) {
+    const ch = command[cursor]!;
+    if (
+      ch === ' ' ||
+      ch === '\t' ||
+      ch === '\n' ||
+      ch === '\r' ||
+      ch === ';' ||
+      ch === '|' ||
+      ch === '&' ||
+      ch === '<' ||
+      ch === '>' ||
+      ch === '(' ||
+      ch === ')'
+    ) {
+      break;
+    }
+    if (ch === "'" || ch === '"') {
+      quoted = true;
+      const quote = ch;
+      cursor += 1;
+      while (cursor < command.length && command[cursor] !== quote) {
+        if (quote === '"' && command[cursor] === '\\' && cursor + 1 < command.length) {
+          delimiter += command[cursor + 1]!;
+          cursor += 2;
+          continue;
+        }
+        delimiter += command[cursor]!;
+        cursor += 1;
+      }
+      if (cursor >= command.length) return null;
+      cursor += 1;
+      continue;
+    }
+    if (ch === '\\' && cursor + 1 < command.length) {
+      quoted = true;
+      delimiter += command[cursor + 1]!;
+      cursor += 2;
+      continue;
+    }
+    delimiter += ch;
+    cursor += 1;
+  }
+
+  if (cursor === wordStart || delimiter.length === 0) return null;
+  return { delimiter, stripTabs, quoted, endIndex: cursor - 1 };
+}
+
+/**
+ * 从 heredoc 正文起点（`startIndex`，紧跟在触发正文的换行之后）逐行扫描，直到
+ * 命中去掉前导 Tab（仅 `<<-`）后与分隔符完全相同的行。
+ *
+ * 返回正文原文与分隔符行之后的下标；找不到分隔符时吞到命令末尾（畸形命令按
+ * 「正文一直持续到结尾」处理，宁可少拆语句也不把正文当命令）。
+ */
+function consumeHeredocBody(
+  command: string,
+  startIndex: number,
+  header: HeredocHeader,
+): { body: string; nextIndex: number } {
+  let cursor = startIndex;
+  while (cursor < command.length) {
+    const lineStart = cursor;
+    let lineEnd = cursor;
+    while (lineEnd < command.length && command[lineEnd] !== '\n' && command[lineEnd] !== '\r') {
+      lineEnd += 1;
+    }
+    const rawLine = command.slice(lineStart, lineEnd);
+    const compared = header.stripTabs ? rawLine.replace(/^\t+/, '') : rawLine;
+    let next = lineEnd;
+    if (next < command.length && command[next] === '\r') next += 1;
+    if (next < command.length && command[next] === '\n') next += 1;
+    if (compared === header.delimiter) {
+      return { body: command.slice(startIndex, lineStart), nextIndex: next };
+    }
+    cursor = next;
+  }
+  return { body: command.slice(startIndex), nextIndex: command.length };
+}
+
+/** 复合语句关键字 → 期望的结束关键字。 */
+const COMPOUND_STATEMENT_CLOSERS: Record<string, string> = {
+  for: 'done',
+  while: 'done',
+  until: 'done',
+  select: 'done',
+  if: 'fi',
+  case: 'esac',
+  function: '}',
+};
+
+/** 出现在复合语句内部、后面仍跟命令的关键字（`for ...; do <cmd>`）。 */
+const COMPOUND_STATEMENT_CONTINUATIONS = new Set(['do', 'then', 'else', 'elif']);
+
+function previousNonWhitespaceChar(command: string, startIndex: number): string {
+  for (let index = startIndex; index >= 0; index -= 1) {
+    const ch = command[index]!;
+    if (ch !== ' ' && ch !== '\t' && ch !== '\n' && ch !== '\r') return ch;
+  }
+  return '';
+}
+
+/**
+ * 命令是否包含 shell **复合语句**（`for` / `while` / `until` / `select` / `if` /
+ * `case` / `function` / `{ ... }` 分组）。
+ *
+ * 为什么单独判：复合语句整体是**一条命令**，但它的「前缀」不是单命令——`for *`
+ * 会覆盖任意循环体（`for x in a; do rm -rf ~; done`），等价于批准任意代码执行。
+ * 因此网关不为复合语句下发任何放宽候选（`collectApprovalPatternGroups` 返回
+ * `null`，走精确授权），前端也必须把后两档置灰并说明原因，而不是按 `;` 把
+ * `for ...` / `do ...` / `done` 拆成几条假「语句」。
+ *
+ * 判据与 `splitShellStatements` 共用同一套引号 / heredoc / 算术上下文处理；只看
+ * 命令位置（行首、控制符后、`do` / `then` / `else` / `elif` 后、`$(` / 反引号内）
+ * 的关键字，避免把 `echo for` 这类参数误判成复合语句。
+ */
+export function containsShellCompoundStatement(command: string): boolean {
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  let arithmeticDepth = 0;
+  let atCommandStart = true;
+  let inBacktick = false;
+  const pendingHeredocs: HeredocHeader[] = [];
+
+  for (let index = 0; index < command.length; index += 1) {
+    const ch = command[index]!;
+
+    if (arithmeticDepth > 0) {
+      if (ch === '(') arithmeticDepth += 1;
+      else if (ch === ')') arithmeticDepth -= 1;
+      continue;
+    }
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\' && !inSingle) {
+      escaped = true;
+      atCommandStart = false;
+      continue;
+    }
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+      atCommandStart = false;
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      atCommandStart = false;
+      continue;
+    }
+    if (inSingle || inDouble) continue;
+
+    if (ch === '$' && command[index + 1] === '(' && command[index + 2] === '(') {
+      arithmeticDepth = 2;
+      index += 2;
+      atCommandStart = false;
+      continue;
+    }
+    if (ch === '(' && command[index + 1] === '(') {
+      arithmeticDepth = 2;
+      index += 1;
+      atCommandStart = false;
+      continue;
+    }
+
+    if (ch === '<' && command[index + 1] === '<' && command[index + 2] !== '<') {
+      const header = readHeredocHeader(command, index);
+      if (header) {
+        pendingHeredocs.push(header);
+        index = header.endIndex;
+        atCommandStart = false;
+        continue;
+      }
+    }
+    if ((ch === '\n' || ch === '\r') && pendingHeredocs.length > 0) {
+      let cursor = index + 1;
+      if (ch === '\r' && command[cursor] === '\n') cursor += 1;
+      for (const header of pendingHeredocs) {
+        cursor = consumeHeredocBody(command, cursor, header).nextIndex;
+      }
+      pendingHeredocs.length = 0;
+      index = cursor - 1;
+      atCommandStart = true;
+      continue;
+    }
+
+    if (ch === '$' && command[index + 1] === '(') {
+      index += 1;
+      atCommandStart = true;
+      continue;
+    }
+    if (ch === '`') {
+      inBacktick = !inBacktick;
+      atCommandStart = inBacktick;
+      continue;
+    }
+
+    if (ch === ' ' || ch === '\t') continue;
+
+    if (atCommandStart) {
+      if (/[A-Za-z_]/.test(ch)) {
+        let wordEnd = index + 1;
+        while (wordEnd < command.length && /[A-Za-z0-9_./-]/.test(command[wordEnd]!)) {
+          wordEnd += 1;
+        }
+        const word = command.slice(index, wordEnd);
+        const after = command[wordEnd] ?? '';
+        if (!/[A-Za-z0-9_.=/-]/.test(after)) {
+          if (COMPOUND_STATEMENT_CLOSERS[word]) return true;
+          if (COMPOUND_STATEMENT_CONTINUATIONS.has(word)) {
+            index = wordEnd - 1;
+            atCommandStart = true;
+            continue;
+          }
+        }
+        index = wordEnd - 1;
+        atCommandStart = false;
+        continue;
+      }
+      if (ch === '{') {
+        const next = command[index + 1] ?? '';
+        if (next === ' ' || next === '\t' || next === '\n' || next === '\r') return true;
+      }
+      atCommandStart = false;
+      continue;
+    }
+
+    if (ch === ';' || ch === '|' || ch === '\n' || ch === '\r') {
+      atCommandStart = true;
+      continue;
+    }
+    if (ch === '&') {
+      const previous = command[index - 1];
+      const next = command[index + 1];
+      if (previous === '>' || previous === '<' || next === '>') continue;
+      atCommandStart = true;
+      continue;
+    }
+    if (ch === '{') {
+      const next = command[index + 1] ?? '';
+      const standalone = next === ' ' || next === '\t' || next === '\n' || next === '\r';
+      if (standalone && previousNonWhitespaceChar(command, index - 1) === ')') return true;
+    }
+  }
+  return false;
+}
+
+/**
  * 按**顶层** shell 控制符把命令切成语句（引号内的控制符不算边界）。
  *
  * 为什么必须存在：审批候选是**单条语句**粒度的前缀（`cd *`），而 `wildcardMatch`
@@ -288,10 +753,15 @@ export function containsCommandSubstitution(command: string): boolean {
  * 为 `true`。所以只要命令含顶层控制符，任何裸前缀候选都会变成「批准一个前缀 =
  * 批准任意后续语句」。分段之后才能既保留放宽能力，又把每一段限定在自己的语句内。
  *
- * 三个容易写错的边界：
+ * 五个容易写错的边界：
  * - `2>&1` / `<&` 里的 `&` 是**重定向**不是语句分隔符（`&` 前紧邻 `>` / `<`）；
  * - `&>file` 同理（`&` 后紧邻 `>`）；
- * - 重定向本身（`>` / `>>` / `<` / `<<`）不产生新语句。
+ * - 重定向本身（`>` / `>>` / `<` / `<<`）不产生新语句；
+ * - heredoc 的正文在下一个换行之后才开始，正文里的换行 / `;` / `|` / 引号都不是
+ *   当前语句的边界（正文只作为该 heredoc 的数据，归属触发它的那条语句）；
+ * - 复合语句（`for ...; do ...; done`、`if ...; then ...; fi`、`case ... esac`、
+ *   `{ ...; }`、函数定义）整体算**一条**命令：`for ...` / `do ...` / `done` 不是
+ *   可独立授权的语句，按 `;` 拆开只会产出 `for *` / `do *` / `done *` 这种假候选。
  */
 export function splitShellStatements(command: string): string[] {
   const statements: string[] = [];
@@ -299,6 +769,10 @@ export function splitShellStatements(command: string): string[] {
   let inSingle = false;
   let inDouble = false;
   let escaped = false;
+  let arithmeticDepth = 0;
+  let atCommandStart = true;
+  const pendingHeredocs: HeredocHeader[] = [];
+  const compoundClosers: string[] = [];
 
   const flush = () => {
     const trimmed = current.trim();
@@ -308,6 +782,16 @@ export function splitShellStatements(command: string): string[] {
 
   for (let index = 0; index < command.length; index += 1) {
     const ch = command[index]!;
+
+    // 算术展开 / 算术命令内部：`<<` 是位移不是 heredoc，`|` / `&` 是位运算也不是
+    // 语句边界。原样并入当前语句，只维护括号深度。
+    if (arithmeticDepth > 0) {
+      if (ch === '(') arithmeticDepth += 1;
+      else if (ch === ')') arithmeticDepth -= 1;
+      current += ch;
+      continue;
+    }
+
     if (escaped) {
       current += ch;
       escaped = false;
@@ -316,21 +800,128 @@ export function splitShellStatements(command: string): string[] {
     if (ch === '\\' && !inSingle) {
       current += ch;
       escaped = true;
+      atCommandStart = false;
       continue;
     }
     if (ch === "'" && !inDouble) {
       inSingle = !inSingle;
       current += ch;
+      atCommandStart = false;
       continue;
     }
     if (ch === '"' && !inSingle) {
       inDouble = !inDouble;
       current += ch;
+      atCommandStart = false;
       continue;
     }
     if (inSingle || inDouble) {
       current += ch;
       continue;
+    }
+
+    if (ch === '$' && command[index + 1] === '(' && command[index + 2] === '(') {
+      arithmeticDepth = 2;
+      current += command.slice(index, index + 3);
+      index += 2;
+      atCommandStart = false;
+      continue;
+    }
+    if (ch === '(' && command[index + 1] === '(') {
+      arithmeticDepth = 2;
+      current += '((';
+      index += 1;
+      atCommandStart = false;
+      continue;
+    }
+
+    if (ch === '<' && command[index + 1] === '<' && command[index + 2] !== '<') {
+      const header = readHeredocHeader(command, index);
+      if (header) {
+        pendingHeredocs.push(header);
+        current += command.slice(index, header.endIndex + 1);
+        index = header.endIndex;
+        atCommandStart = false;
+        continue;
+      }
+    }
+
+    if ((ch === '\n' || ch === '\r') && pendingHeredocs.length > 0) {
+      let cursor = index + 1;
+      if (ch === '\r' && command[cursor] === '\n') cursor += 1;
+      for (const header of pendingHeredocs) {
+        cursor = consumeHeredocBody(command, cursor, header).nextIndex;
+      }
+      pendingHeredocs.length = 0;
+      flush();
+      atCommandStart = true;
+      index = cursor - 1;
+      continue;
+    }
+
+    if (ch === ' ' || ch === '\t') {
+      current += ch;
+      continue;
+    }
+
+    if (atCommandStart) {
+      if (/[A-Za-z_]/.test(ch)) {
+        let wordEnd = index + 1;
+        while (wordEnd < command.length && /[A-Za-z0-9_./-]/.test(command[wordEnd]!)) {
+          wordEnd += 1;
+        }
+        const word = command.slice(index, wordEnd);
+        const after = command[wordEnd] ?? '';
+        if (!/[A-Za-z0-9_.=/-]/.test(after)) {
+          const closer = COMPOUND_STATEMENT_CLOSERS[word];
+          if (closer) {
+            compoundClosers.push(closer);
+            current += word;
+            index = wordEnd - 1;
+            atCommandStart = false;
+            continue;
+          }
+          if (COMPOUND_STATEMENT_CONTINUATIONS.has(word)) {
+            current += word;
+            index = wordEnd - 1;
+            atCommandStart = true;
+            continue;
+          }
+          if (compoundClosers[compoundClosers.length - 1] === word) {
+            compoundClosers.pop();
+            current += word;
+            index = wordEnd - 1;
+            atCommandStart = false;
+            continue;
+          }
+        }
+        atCommandStart = false;
+      } else if (ch === '{') {
+        const next = command[index + 1] ?? '';
+        if (next === ' ' || next === '\t' || next === '\n' || next === '\r') {
+          compoundClosers.push('}');
+          current += ch;
+          atCommandStart = false;
+          continue;
+        }
+        atCommandStart = false;
+      } else if (ch === '}') {
+        if (compoundClosers[compoundClosers.length - 1] === '}') compoundClosers.pop();
+        current += ch;
+        atCommandStart = false;
+        continue;
+      } else {
+        atCommandStart = false;
+      }
+    } else if (ch === '{') {
+      // `foo() { ...; }` 函数体
+      const next = command[index + 1] ?? '';
+      const standalone = next === ' ' || next === '\t' || next === '\n' || next === '\r';
+      if (standalone && previousNonWhitespaceChar(command, index - 1) === ')') {
+        compoundClosers.push('}');
+        current += ch;
+        continue;
+      }
     }
 
     if (ch !== ';' && ch !== '|' && ch !== '&' && ch !== '\n' && ch !== '\r') {
@@ -347,7 +938,15 @@ export function splitShellStatements(command: string): string[] {
       }
     }
 
+    if (compoundClosers.length > 0) {
+      // 复合语句内部的控制符不是语句边界（循环体 / 分支体整体算一条命令）。
+      current += ch;
+      atCommandStart = true;
+      continue;
+    }
+
     flush();
+    atCommandStart = true;
     // 吸收连续控制符（`&&` / `||` / `;;` / `|&`），只产生一个边界。
     let cursor = index + 1;
     while (cursor < command.length && /[&|;\r\n]/.test(command[cursor]!)) {
@@ -422,7 +1021,8 @@ function statementHasRealSubstitution(statement: string): boolean {
  */
 function deriveStatementPatterns(statement: string): { partial: string; base: string } | null {
   const trimmed = statement.trim();
-  const tokens = readPrimaryCommandTokens(tokenizeCommand(trimmed));
+  // 重定向只属于资源原文，不参与命令词推导（`2>&1` 的 fd 不能被当成参数 / 命令名）。
+  const tokens = readPrimaryCommandTokens(tokenizeCommand(stripRedirectionsForPatterns(trimmed)));
   const firstToken = tokens[0];
   if (!firstToken) return null;
 
@@ -515,12 +1115,20 @@ const MAX_SUBSTITUTION_DEPTH = 3;
  *
  * 返回 `null` 表示**结构无法可靠拆解**（括号 / 反引号未闭合），调用方必须退回
  * 只认完整命令的精确匹配。
+ *
+ * heredoc 按 shell 语义分开处理：
+ * - 分隔符被引号 / 反斜杠包裹（`<<'PY'`）时正文是**字面量**，不做任何展开，正文里的
+ *   反引号 / `$(` 只是数据（`python3 - <<'PY'` 写 TSX 时很常见），必须跳过，否则会被
+ *   当成未闭合的命令替换而作废整条命令的候选；
+ * - 分隔符未加引号（`<<EOF`）时正文会展开 `$()` / 反引号，按**引号无关**（正文里的
+ *   引号只是普通字符）扫描出内层命令，交给逐段校验。
  */
 export function extractCommandSubstitutionContents(command: string): string[] | null {
   const results: string[] = [];
   let inSingle = false;
   let inDouble = false;
   let escaped = false;
+  const pendingHeredocs: HeredocHeader[] = [];
 
   for (let index = 0; index < command.length; index += 1) {
     const ch = command[index]!;
@@ -542,6 +1150,32 @@ export function extractCommandSubstitutionContents(command: string): string[] | 
     }
     if (inSingle) continue;
 
+    if (!inDouble && ch === '<' && command[index + 1] === '<' && command[index + 2] !== '<') {
+      const header = readHeredocHeader(command, index);
+      if (header) {
+        pendingHeredocs.push(header);
+        index = header.endIndex;
+        continue;
+      }
+    }
+
+    if (!inDouble && (ch === '\n' || ch === '\r') && pendingHeredocs.length > 0) {
+      let cursor = index + 1;
+      if (ch === '\r' && command[cursor] === '\n') cursor += 1;
+      for (const header of pendingHeredocs) {
+        const consumed = consumeHeredocBody(command, cursor, header);
+        if (!header.quoted) {
+          const contents = extractUnquotedHeredocSubstitutions(consumed.body);
+          if (contents === null) return null;
+          results.push(...contents);
+        }
+        cursor = consumed.nextIndex;
+      }
+      pendingHeredocs.length = 0;
+      index = cursor - 1;
+      continue;
+    }
+
     if (ch === '`') {
       const end = command.indexOf('`', index + 1);
       if (end === -1) return null;
@@ -551,6 +1185,19 @@ export function extractCommandSubstitutionContents(command: string): string[] | 
     }
 
     if (ch === '$' && command[index + 1] === '(') {
+      if (command[index + 2] === '(') {
+        // 算术展开 `$((...))` 不是命令替换：它本身没有内层「命令」可校验，但内部
+        // 仍可能嵌套真正的 `$()` / 反引号（`$(( $(id) + 1 ))`），递归提取即可。
+        // 之前把它当命令替换会抽出 `(n+1)` 这种伪命令，既污染候选又会让弹窗误报
+        // 「命令替换（$() / 反引号）结构无法解析」。
+        const arithmetic = readBalancedParentheses(command, index + 1);
+        if (!arithmetic) return null;
+        const inner = extractCommandSubstitutionContents(arithmetic.content);
+        if (inner === null) return null;
+        results.push(...inner);
+        index = arithmetic.endIndex;
+        continue;
+      }
       const extracted = readBalancedParentheses(command, index + 1);
       if (!extracted) return null;
       results.push(extracted.content);
@@ -558,6 +1205,51 @@ export function extractCommandSubstitutionContents(command: string): string[] | 
     }
   }
 
+  return results;
+}
+
+/**
+ * 扫描**未加引号分隔符**的 heredoc 正文里会展开的命令替换。
+ *
+ * heredoc 正文里引号不是特殊字符（`'$(id)'` 仍会展开），所以判据是引号无关的；
+ * 只有 `\` 会阻止下一个 `$` / 反引号展开。`readBalancedParentheses` 负责 `$()`
+ * 内部（那是真正的 shell 命令文本，引号规则恢复生效）。
+ *
+ * 返回 `null` 表示结构无法拆解（未闭合），与顶层 `extractCommandSubstitutionContents`
+ * 同一语义：调用方必须退回「只认完整命令」。
+ */
+function extractUnquotedHeredocSubstitutions(body: string): string[] | null {
+  const results: string[] = [];
+  for (let index = 0; index < body.length; index += 1) {
+    const ch = body[index]!;
+    if (ch === '\\' && index + 1 < body.length) {
+      index += 1;
+      continue;
+    }
+    if (ch === '`') {
+      const end = body.indexOf('`', index + 1);
+      if (end === -1) return null;
+      results.push(body.slice(index + 1, end));
+      index = end;
+      continue;
+    }
+    if (ch === '$' && body[index + 1] === '(') {
+      if (body[index + 2] === '(') {
+        // 算术展开不是命令替换，只递归提取内部真正的 `$()` / 反引号。
+        const arithmetic = readBalancedParentheses(body, index + 1);
+        if (!arithmetic) return null;
+        const inner = extractUnquotedHeredocSubstitutions(arithmetic.content);
+        if (inner === null) return null;
+        results.push(...inner);
+        index = arithmetic.endIndex;
+        continue;
+      }
+      const extracted = readBalancedParentheses(body, index + 1);
+      if (!extracted) return null;
+      results.push(extracted.content);
+      index = extracted.endIndex;
+    }
+  }
   return results;
 }
 
@@ -628,6 +1320,12 @@ function collectApprovalPatternGroups(
   command: string,
   depth: number,
 ): BashApprovalPatternGroup[] | null {
+  // 复合语句（for / while / if / case / function）整体是**一条命令**，但没有
+  // 可拆分的单命令前缀：`for *` 会覆盖任意循环体。返回 null 让调用方退回精确授权
+  // （与「结构无法可靠拆解」同一语义），避免按 `;` 拆出 `do *` / `done *` 这种
+  // 假语句候选。
+  if (containsShellCompoundStatement(command)) return null;
+
   const groups: BashApprovalPatternGroup[] = [];
   const seen = new Set<string>();
 
@@ -782,7 +1480,9 @@ export function buildBashApprovalPatterns(command: string): string[] {
  * bashCommandScope("npm run dev")       // → "npm run dev *"
  */
 export function bashCommandScope(command: string): string {
-  const tokens = readPrimaryCommandTokens(tokenizeCommand(command.trim()));
+  const trimmed = command.trim();
+  const tokens = readPrimaryCommandTokens(tokenizeCommand(stripRedirectionsForPatterns(trimmed)));
+  if (tokens.length === 0) return trimmed ? `${trimmed} *` : '*';
   const prefix = bashArityPrefix(tokens);
   return prefix.join(' ') + ' *';
 }

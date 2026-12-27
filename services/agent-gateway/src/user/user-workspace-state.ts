@@ -6,7 +6,8 @@
  *   编辑器打开的文件、面板开关与宽度、标题栏会话标签等）；
  * - `bookmarks`：内置浏览器书签；
  * - `browserTabsByWorkspace`：每个工作区的浏览器标签与历史（原来只有一份全局记录，
- *   多工作区会互相覆盖）。
+ *   多工作区会互相覆盖）；
+ * - `teamState`：团队页本地现场（`teamV2.*` 打开状态 / 布局，按原始字符串透传）。
  *
  * 与浏览器标签接口的关键差别：**快照整体替换**。客户端提交的就是一份完整现场，
  * 逐字段合并反而会让「已经关掉的面板 / 移出列表的文件」在服务端残留。
@@ -85,6 +86,8 @@ const workspaceStateShapeSchema = z.object({
   uiState: z.record(z.unknown()),
   bookmarks: z.array(bookmarkSchema).max(WORKSPACE_STATE_MAX_BOOKMARKS),
   browserTabsByWorkspace: browserTabsByWorkspaceSchema,
+  /** 团队页本地现场（`teamV2.*`），按 localStorage 原始字符串整体透传。 */
+  teamState: z.record(z.string()).optional(),
 });
 
 /** 快照载荷：客户端 PUT 的完整现场。 */

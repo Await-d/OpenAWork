@@ -24,6 +24,8 @@
  *     父会话自动续跑 / 决策请求。**前两者已无生产者**（旧「伪造用户请求 + 定时重试」机制随单通道交付退役），
  *     保留在此仅为**存量数据的只读兼容**：历史会话里这些 clientRequestId 仍需被识别为网关内部键。
  *     `task-parent-decision:` 仍在生产（子代理中途停顿时由父代理决策）；
+ *   - `subagent-inject:` —— 向运行中 / 暂停中的子代理注入消息（steering）时使用的独立续跑请求键，
+ *     不能复用原子任务键（否则会覆盖首轮用户消息），同时仍需被识别为同一子任务的内部请求；
  *   - `command:` / `command-card:` / `compaction:` / `loop:` / `ulw-verify:` /
  *     `permission:` —— 斜杠命令运行、命令卡片、/compact 的压缩占用租约键、
  *     命令循环、ULW 验证与权限兜底键；
@@ -111,6 +113,11 @@ export const GATEWAY_INTERNAL_REQUEST_KEY_SHAPES: readonly GatewayInternalReques
     prefix: 'task-resume:',
     sample: `task-resume:${SAMPLE_UUID}:1`,
     source: 'task/task-job-recovery',
+  },
+  {
+    prefix: 'subagent-inject:',
+    sample: `subagent-inject:${SAMPLE_UUID}:${SAMPLE_UUID}`,
+    source: 'tools/sandbox/child-session',
   },
   {
     prefix: 'command:',

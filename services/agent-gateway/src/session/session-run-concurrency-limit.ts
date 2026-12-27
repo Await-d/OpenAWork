@@ -2,7 +2,9 @@ import { describeError, logGatewayWarn } from '../infra/gateway-logger.js';
 import { resolveSubagentLimitsForUser } from '../task/subagent-limits.js';
 import {
   DEFAULT_SESSION_RUN_CONCURRENCY,
+  DEFAULT_TEAM_RUN_CONCURRENCY,
   resolveSessionRunConcurrencyLimit,
+  resolveTeamRunConcurrencyLimit,
 } from './session-run-concurrency.js';
 
 /**
@@ -31,5 +33,27 @@ export function resolveSessionRunConcurrencyLimitForUser(
       ...describeError(error),
     });
     return DEFAULT_SESSION_RUN_CONCURRENCY;
+  }
+}
+
+/**
+ * 团队执行层（executor/reviewer）独立并发上限，与 chat/子代理的
+ * `maxActivePerRoot` 完全分开：读取 `subagent_limits.maxActiveTeamExecutors`。
+ * 团队任务链占用独立槽位池，不再挤占 chat / cron / 子代理唤醒的并发额度。
+ */
+export function resolveTeamRunConcurrencyLimitForUser(userId: string | null | undefined): number {
+  if (typeof userId !== 'string' || userId.trim().length === 0) {
+    return DEFAULT_TEAM_RUN_CONCURRENCY;
+  }
+
+  try {
+    const { maxActiveTeamExecutors } = resolveSubagentLimitsForUser(userId);
+    return resolveTeamRunConcurrencyLimit(maxActiveTeamExecutors);
+  } catch (error) {
+    logGatewayWarn('读取团队并发上限失败，回落到默认团队并发上限', {
+      userId,
+      ...describeError(error),
+    });
+    return DEFAULT_TEAM_RUN_CONCURRENCY;
   }
 }

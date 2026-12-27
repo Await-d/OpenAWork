@@ -11,6 +11,9 @@ import {
   isPolicyFilePath,
 } from '@openAwork/agent-core';
 import { invalidateWorkspaceFileIndex } from '../workspace/workspace-file-index.js';
+import { publishWorkspaceFilesDirty } from '../workspace/workspace-files-events-bus.js';
+import { logGatewayWarn } from '../infra/gateway-logger.js';
+import { resolveWorkspaceRootForPath } from '../workspace/workspace-safety.js';
 import type { SshPreviewResolution } from '../workspace/ssh-workspace-preview.js';
 import { SshPreviewError } from '../workspace/ssh-workspace-preview.js';
 import { isSamePath } from '../workspace/workspace-paths.js';
@@ -155,6 +158,7 @@ export async function workspaceBatchDeleteRoutes(
 
       const loopStep = child('delete-entries');
       const results: WorkspaceBatchDeleteEntryResult[] = [];
+      let deletedWorkspaceRoot = '';
 
       // 同一路径重复出现时只处理一次：第二次必然 stat 失败并报「目标路径不存在」，
       // 而用户看到的是「明明删成功了却还报一条错」。
@@ -215,6 +219,10 @@ export async function workspaceBatchDeleteRoutes(
         try {
           await fsp.rm(safePath, { recursive: true, force: false });
           invalidateWorkspaceFileIndex(safePath);
+          if (!deletedWorkspaceRoot) {
+            deletedWorkspaceRoot =
+              resolution.scopeRoot ?? parsed.workspaceRoot ?? resolveWorkspaceRootForPath(safePath);
+          }
           results.push({ path, ok: true });
         } catch {
           results.push({ path, ok: false, error: messages.deleteFailed });
@@ -223,6 +231,18 @@ export async function workspaceBatchDeleteRoutes(
 
       const failed = results.filter((entry) => !entry.ok).length;
       const deleted = results.length - failed;
+      if (deleted > 0 && deletedWorkspaceRoot) {
+        try {
+          publishWorkspaceFilesDirty({
+            reason: 'http_write',
+            sessionId: parsed.sessionId ?? null,
+            userId: user.sub,
+            workspaceRoot: deletedWorkspaceRoot,
+          });
+        } catch (error) {
+          logGatewayWarn('[workspace] 批量删除变更广播失败（不影响本次写入）：', String(error));
+        }
+      }
       if (failed === 0) loopStep.succeed();
       else loopStep.fail(`${failed} of ${results.length} failed`);
       step.succeed(undefined, { deleted, failed });

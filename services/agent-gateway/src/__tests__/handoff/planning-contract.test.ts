@@ -54,6 +54,59 @@ describe('planning contract validators', () => {
     expect(issues.some((issue) => issue.includes('未命名任务'))).toBe(true);
   });
 
+  it('接受检查点的常见 Markdown 写法（加粗/标题/冒号）', () => {
+    const base = `# 任务清单：点餐
+
+## Phase 1
+- [ ] T001 [KIND:build] [SURFACE:backend] [src/a.ts] 实现入口 - 服务启动
+**文件**：
+- Modify: \`src/a.ts\`
+**验收**：可启动
+**验证**：\`bun test\` 通过
+**依赖**：无
+
+`;
+    expect(validateTasksOutput(`${base}### 检查点\n用户故事 1 可用。`).ok).toBe(true);
+    expect(validateTasksOutput(`${base}检查点：用户故事 1 可用。`).ok).toBe(true);
+    expect(validateTasksOutput(base).failed).toContain('任务包含检查点');
+  });
+
+  it('接受验收/依赖/验证字段的常见同义写法', () => {
+    const variants = `# 任务清单：点餐
+
+## Phase 1
+- [ ] T001 [KIND:build] [SURFACE:backend] [src/a.ts] 实现入口 - 服务启动
+**文件**：
+- Modify: \`src/a.ts\`
+**验收标准**：可启动
+**验证方式**：\`bun test\` 通过
+- 依赖关系：无
+
+### 阶段检查点：用户故事 1 可用。`;
+
+    const result = validateTasksOutput(variants);
+    expect(result.failed).not.toContain('任务包含验收与验证字段');
+    expect(result.failed).not.toContain('任务包含检查点');
+  });
+
+  it('拒绝在半句话处截断的 tasks 响应', () => {
+    const truncated = `# 任务清单：迁移
+
+## Phase 1
+- [ ] T001 [KIND:docs] [SURFACE:cross-cutting] [DEPS:无] [docs/a.md] 建立基线 - 明确范围
+
+**文件**：
+- Create: \`docs/a.md\`
+**验收**：形成基线
+**依赖**：无
+**验证**：文档核对
+**检查点**：基线可审查；限制明确的初稿可以支持条件性调研，但不解除`;
+
+    const result = validateTasksOutput(truncated);
+    expect(result.ok).toBe(false);
+    expect(result.failed).toContain('任务正文完整');
+  });
+
   it('会拒绝缺少文件清单的 tasks', () => {
     const tasksContent = `# 任务清单：点餐
 

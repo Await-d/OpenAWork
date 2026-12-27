@@ -38,6 +38,11 @@ import { readToolPathInput } from '../tools/tool-path-aliases.js';
 import { resolveWorkspaceReviewFilePath } from '../tools/workspace-tools.js';
 import { CODE_RUN_READ_ONLY_TOOLS } from '../tools/code-tools.js';
 import { scanCodeSubCalls } from '../tools/sandbox/code-runtime/sub-call-scan.js';
+import {
+  formatCodeExecToolsetScope,
+  normalizeCodeExecTools,
+  withCodeExecToolset,
+} from './permission-approval-match.js';
 import { scanDestructiveCommands } from './destructive-command-scan.js';
 import {
   assertSessionWorkingDirectory,
@@ -765,6 +770,7 @@ const memoryManagePermissionDeriver: ToolPermissionDeriver = (_ctx) => {
  * `skill_manage` 的权限派生。
  *
  * - `list` 只读免审批；
+ * - `resync` 重新扫描本机系统技能目录，默认 ask（会启用新发现的技能）；
  * - 变更动作（install/uninstall/enable/disable）默认 ask，scope 精确到
  *   `action:skillId`，永久允许按动作隔离；预览展示 skillId 与来源。
  */
@@ -773,6 +779,15 @@ const skillManagePermissionDeriver: ToolPermissionDeriver = (ctx) => {
     typeof ctx.rawInput['action'] === 'string' ? ctx.rawInput['action'].trim().toLowerCase() : '';
   if (action === 'list') {
     return null;
+  }
+  if (action === 'resync') {
+    return {
+      scope: 'resync:system',
+      reason: '需要重新扫描本机系统技能目录并同步已安装技能',
+      riskLevel: 'medium',
+      previewAction: '重新扫描本机系统技能目录并同步已安装技能',
+      always: ['resync:*'],
+    };
   }
   const skillId = typeof ctx.rawInput['skillId'] === 'string' ? ctx.rawInput['skillId'].trim() : '';
   const sourceId =
@@ -1205,12 +1220,20 @@ function runCodePermissionDeriver(ctx: ToolPermissionDerivationContext): Permiss
         ? '执行 run_code（纯计算）'
         : '执行 run_code（只读子工具）';
 
+  // 本次脚本用到的工具集合（去重排序）。它是 PTC「中间档」的授权粒度：
+  // 批准中间档 = 后续脚本用到的工具**全部落在这组工具里**才自动放行。
+  // 空集合（纯计算脚本 / 动态调用）不下发中间档候选——空集不覆盖任何脚本。
+  const usedTools = normalizeCodeExecTools(scan.names);
+
   return {
     // PTC 专属作用域：用整段代码的 sha256 而不是源码前 120 字符。
     // 前缀截断有两个问题：① 两段开头相同的不同脚本会共享 scope（批准 A 等于
     // 批准 B）；② 源码里的 `;` / `|` / 反引号会被 `scopeCoveredByPatterns` 当成
     // shell 语句拆段，导致 `run_code:*` 授权对大多数脚本匹配失败。
-    scope: `run_code:${createHash('sha256').update(code).digest('hex')}`,
+    scope: withCodeExecToolset(
+      `run_code:${createHash('sha256').update(code).digest('hex')}`,
+      usedTools,
+    ),
     reason: reasonParts.join('；'),
     riskLevel: sideEffectNames.length > 0 ? 'high' : 'medium',
     previewAction,
@@ -1224,15 +1247,16 @@ function runCodePermissionDeriver(ctx: ToolPermissionDerivationContext): Permiss
               : code,
         }
       : {}),
-    // PTC 专属放宽档：固定 `run_code:*`（只覆盖 run_code，不是任意工具的 `*`）。
+    // PTC 放宽档，两档都是 `run_code` 专属（不是任意工具的 `*`）：
     //
-    // 之前这里返回 `always: []`，本意是避免把 `*` 当成「任意脚本」默认放行；但
-    // 前端 `resolveAlwaysPatterns` 在 `always` 为空时会回退到原始 scope，而 scope
-    // 是几乎不会逐字重复的代码指纹 —— 于是「本会话允许 / 永久允许」存进去的是一条
-    // 永不命中的授权，每段新脚本都会重新申请。现在由前端给 PTC 渲染专属档位
-    // （「仅本次代码」/「所有 PTC 调用」），`run_code:*` 让 session/permanent 真正
-    // 覆盖后续 PTC 脚本，同时不会把权限扩大到 `code_exec` 之外的类别。
-    always: ['run_code:*'],
+    //   - 中间档 `run_code:tools-a,b`：覆盖「后续脚本用到的工具全部落在这组工具里」；
+    //   - 最宽档 `run_code:*`：所有 PTC 调用。
+    //
+    // 之前只有 `run_code:*` 一档，弹窗里「同类脚本」只能置灰。现在按本次脚本静态
+    // 扫描到的工具集合下发中间档候选；纯计算 / 含动态调用的脚本扫不到工具集合，
+    // 保持只提供 `run_code:*`（宁可少一档，也不能把「没扫到」当成「任意工具」）。
+    always:
+      usedTools.length > 0 ? [formatCodeExecToolsetScope(usedTools), 'run_code:*'] : ['run_code:*'],
   };
 }
 

@@ -34,6 +34,7 @@ export {
   registerInstruction,
   getInstruction,
   getInstructionsForLayer,
+  isTerminalBuiltinInstruction,
   invokeInstruction,
   toToolDefinition,
   __clearRegistryForTesting,

@@ -1,7 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_UPSTREAM_STREAM_MAX_RETRIES,
+  extractUpstreamTextDelta,
   inlineFailureFromUpstreamEvent,
+  isTerminalUpstreamEvent,
+  isToolActivityUpstreamEvent,
+  isToolInputUpstreamEvent,
   isVisibleUpstreamEvent,
   MAX_UPSTREAM_STREAM_MAX_RETRIES,
   NO_VISIBLE_OUTPUT_EXTRA_RETRIES,
@@ -138,6 +142,70 @@ describe('inlineFailureFromUpstreamEvent', () => {
     expect(inlineFailureFromUpstreamEvent({ type: 'text-delta', text: 'hello' })).toBeUndefined();
     expect(inlineFailureFromUpstreamEvent(null)).toBeUndefined();
     expect(inlineFailureFromUpstreamEvent('provider-error')).toBeUndefined();
+  });
+});
+
+describe('isToolActivityUpstreamEvent', () => {
+  it('把工具调用相关事件判为不可续写（出现即不重试）', () => {
+    for (const type of [
+      'tool-input-start',
+      'tool-input-delta',
+      'tool-call',
+      'tool-result',
+      'tool-error',
+      'tool-input-error',
+    ]) {
+      expect(isToolActivityUpstreamEvent({ type })).toBe(true);
+    }
+  });
+
+  it('文本 / 思考增量与边界事件不算工具调用活动', () => {
+    for (const type of [
+      'text-delta',
+      'reasoning-delta',
+      'step-start',
+      'finish',
+      'provider-error',
+    ]) {
+      expect(isToolActivityUpstreamEvent({ type })).toBe(false);
+    }
+    expect(isToolActivityUpstreamEvent(null)).toBe(false);
+    expect(isToolActivityUpstreamEvent('tool-call')).toBe(false);
+  });
+});
+
+describe('isToolInputUpstreamEvent', () => {
+  it('把尚未定稿的工具入参事件（start / delta / end）判为可缓冲丢弃', () => {
+    for (const type of ['tool-input-start', 'tool-input-delta', 'tool-input-end']) {
+      expect(isToolInputUpstreamEvent({ type })).toBe(true);
+    }
+  });
+
+  it('已定稿的 tool-call 与其它事件不属于未定稿入参', () => {
+    for (const type of ['tool-call', 'tool-result', 'tool-error', 'text-delta', 'finish']) {
+      expect(isToolInputUpstreamEvent({ type })).toBe(false);
+    }
+    expect(isToolInputUpstreamEvent(null)).toBe(false);
+    expect(isToolInputUpstreamEvent('tool-input-delta')).toBe(false);
+  });
+});
+
+describe('extractUpstreamTextDelta', () => {
+  it('只取 text-delta 的文本（续写上下文只包含用户已看到的正文）', () => {
+    expect(extractUpstreamTextDelta({ type: 'text-delta', text: '前半段' })).toBe('前半段');
+    expect(extractUpstreamTextDelta({ type: 'reasoning-delta', text: '思考' })).toBeUndefined();
+    expect(extractUpstreamTextDelta({ type: 'tool-input-delta', text: '{"a"' })).toBeUndefined();
+    expect(extractUpstreamTextDelta({ type: 'text-delta' })).toBeUndefined();
+    expect(extractUpstreamTextDelta(null)).toBeUndefined();
+  });
+});
+
+describe('isTerminalUpstreamEvent', () => {
+  it('只有 finish 是终止事件（收到后不再重试）', () => {
+    expect(isTerminalUpstreamEvent({ type: 'finish' })).toBe(true);
+    expect(isTerminalUpstreamEvent({ type: 'step-finish' })).toBe(false);
+    expect(isTerminalUpstreamEvent({ type: 'text-delta', text: 'x' })).toBe(false);
+    expect(isTerminalUpstreamEvent(null)).toBe(false);
   });
 });
 

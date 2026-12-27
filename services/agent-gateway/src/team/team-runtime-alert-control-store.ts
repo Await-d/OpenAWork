@@ -21,9 +21,36 @@ export interface TeamRuntimeAlertControlRecord {
   userId: string;
 }
 
+// 表结构的主键只有 (user_id, alert_code)，没有作用域列；为避免迁移风险，带作用域的控制
+// 记录把作用域编码进 alert_code 列（不修改 DDL），全局记录沿用原始 alert_code 以兼容存量数据。
+const SCOPED_ALERT_CODE_PREFIX = 'scope:';
+
+function resolveScopePrefix(scopeKey: string): string {
+  return `${SCOPED_ALERT_CODE_PREFIX}${encodeURIComponent(scopeKey)}:`;
+}
+
+function encodeScopedAlertCode(scopeKey: string | undefined, alertCode: string): string {
+  if (!scopeKey) {
+    return alertCode;
+  }
+  return `${resolveScopePrefix(scopeKey)}${alertCode}`;
+}
+
+function decodeStoredAlertCode(storedAlertCode: string): string {
+  if (!storedAlertCode.startsWith(SCOPED_ALERT_CODE_PREFIX)) {
+    return storedAlertCode;
+  }
+  const rest = storedAlertCode.slice(SCOPED_ALERT_CODE_PREFIX.length);
+  const separatorIndex = rest.indexOf(':');
+  if (separatorIndex < 0) {
+    return storedAlertCode;
+  }
+  return rest.slice(separatorIndex + 1);
+}
+
 function mapRow(row: TeamRuntimeAlertControlRow): TeamRuntimeAlertControlRecord {
   return {
-    alertCode: row.alert_code,
+    alertCode: decodeStoredAlertCode(row.alert_code),
     note: row.note,
     state: row.state as TeamRuntimeAlertControlState,
     suppressedUntilMs: row.suppressed_until_ms,
@@ -52,6 +79,7 @@ function listRowsByAlertCodes<T>(input: {
 function clearExpiredSuppressedControls(input: {
   alertCodes?: string[];
   nowMs?: number;
+  scopeKey?: string;
   userId: string;
 }): void {
   const nowMs = input.nowMs ?? Date.now();
@@ -59,7 +87,10 @@ function clearExpiredSuppressedControls(input: {
     return;
   }
   if (input.alertCodes && input.alertCodes.length > 0) {
-    for (const batchCodes of chunkSqliteBindValues(input.alertCodes, 2)) {
+    const storedAlertCodes = input.alertCodes.map((alertCode) =>
+      encodeScopedAlertCode(input.scopeKey, alertCode),
+    );
+    for (const batchCodes of chunkSqliteBindValues(storedAlertCodes, 2)) {
       sqliteRun(
         `DELETE FROM team_runtime_alert_controls
           WHERE user_id = ?
@@ -72,19 +103,34 @@ function clearExpiredSuppressedControls(input: {
     }
     return;
   }
+  if (input.scopeKey) {
+    const prefix = resolveScopePrefix(input.scopeKey);
+    sqliteRun(
+      `DELETE FROM team_runtime_alert_controls
+        WHERE user_id = ?
+          AND substr(alert_code, 1, ?) = ?
+          AND state = 'suppressed'
+          AND suppressed_until_ms IS NOT NULL
+          AND suppressed_until_ms <= ?`,
+      [input.userId, prefix.length, prefix, nowMs],
+    );
+    return;
+  }
   sqliteRun(
     `DELETE FROM team_runtime_alert_controls
       WHERE user_id = ?
+        AND substr(alert_code, 1, ?) != ?
         AND state = 'suppressed'
         AND suppressed_until_ms IS NOT NULL
         AND suppressed_until_ms <= ?`,
-    [input.userId, nowMs],
+    [input.userId, SCOPED_ALERT_CODE_PREFIX.length, SCOPED_ALERT_CODE_PREFIX, nowMs],
   );
 }
 
 export function consumeExpiredSuppressedAlertControls(input: {
   alertCodes?: string[];
   nowMs?: number;
+  scopeKey?: string;
   userId: string;
 }): string[] {
   const nowMs = input.nowMs ?? Date.now();
@@ -94,7 +140,9 @@ export function consumeExpiredSuppressedAlertControls(input: {
   const rows =
     input.alertCodes && input.alertCodes.length > 0
       ? listRowsByAlertCodes<{ alert_code: string }>({
-          alertCodes: input.alertCodes,
+          alertCodes: input.alertCodes.map((alertCode) =>
+            encodeScopedAlertCode(input.scopeKey, alertCode),
+          ),
           fixedParams: [input.userId, nowMs],
           query: (placeholders) => `SELECT alert_code
              FROM team_runtime_alert_controls
@@ -104,15 +152,32 @@ export function consumeExpiredSuppressedAlertControls(input: {
               AND suppressed_until_ms <= ?
               AND alert_code IN (${placeholders})`,
         })
-      : sqliteAll<{ alert_code: string }>(
-          `SELECT alert_code
-             FROM team_runtime_alert_controls
-            WHERE user_id = ?
-              AND state = 'suppressed'
-              AND suppressed_until_ms IS NOT NULL
-              AND suppressed_until_ms <= ?`,
-          [input.userId, nowMs],
-        );
+      : input.scopeKey
+        ? sqliteAll<{ alert_code: string }>(
+            `SELECT alert_code
+               FROM team_runtime_alert_controls
+              WHERE user_id = ?
+                AND substr(alert_code, 1, ?) = ?
+                AND state = 'suppressed'
+                AND suppressed_until_ms IS NOT NULL
+                AND suppressed_until_ms <= ?`,
+            [
+              input.userId,
+              resolveScopePrefix(input.scopeKey).length,
+              resolveScopePrefix(input.scopeKey),
+              nowMs,
+            ],
+          )
+        : sqliteAll<{ alert_code: string }>(
+            `SELECT alert_code
+               FROM team_runtime_alert_controls
+              WHERE user_id = ?
+                AND substr(alert_code, 1, ?) != ?
+                AND state = 'suppressed'
+                AND suppressed_until_ms IS NOT NULL
+                AND suppressed_until_ms <= ?`,
+            [input.userId, SCOPED_ALERT_CODE_PREFIX.length, SCOPED_ALERT_CODE_PREFIX, nowMs],
+          );
 
   if (rows.length === 0) {
     return [];
@@ -121,14 +186,16 @@ export function consumeExpiredSuppressedAlertControls(input: {
   clearExpiredSuppressedControls({
     alertCodes: input.alertCodes,
     nowMs,
+    ...(input.scopeKey ? { scopeKey: input.scopeKey } : {}),
     userId: input.userId,
   });
-  return rows.map((row) => row.alert_code);
+  return rows.map((row) => decodeStoredAlertCode(row.alert_code));
 }
 
 export function listTeamRuntimeAlertControls(input: {
   alertCodes?: string[];
   nowMs?: number;
+  scopeKey?: string;
   userId: string;
 }): TeamRuntimeAlertControlRecord[] {
   clearExpiredSuppressedControls(input);
@@ -138,7 +205,9 @@ export function listTeamRuntimeAlertControls(input: {
   const rows =
     input.alertCodes && input.alertCodes.length > 0
       ? listRowsByAlertCodes<TeamRuntimeAlertControlRow>({
-          alertCodes: input.alertCodes,
+          alertCodes: input.alertCodes.map((alertCode) =>
+            encodeScopedAlertCode(input.scopeKey, alertCode),
+          ),
           fixedParams: [input.userId],
           query: (
             placeholders,
@@ -146,12 +215,25 @@ export function listTeamRuntimeAlertControls(input: {
              FROM team_runtime_alert_controls
             WHERE user_id = ? AND alert_code IN (${placeholders})`,
         })
-      : sqliteAll<TeamRuntimeAlertControlRow>(
-          `SELECT user_id, alert_code, state, note, suppressed_until_ms, updated_at
-             FROM team_runtime_alert_controls
-            WHERE user_id = ?`,
-          [input.userId],
-        );
+      : input.scopeKey
+        ? sqliteAll<TeamRuntimeAlertControlRow>(
+            `SELECT user_id, alert_code, state, note, suppressed_until_ms, updated_at
+               FROM team_runtime_alert_controls
+              WHERE user_id = ?
+                AND substr(alert_code, 1, ?) = ?`,
+            [
+              input.userId,
+              resolveScopePrefix(input.scopeKey).length,
+              resolveScopePrefix(input.scopeKey),
+            ],
+          )
+        : sqliteAll<TeamRuntimeAlertControlRow>(
+            `SELECT user_id, alert_code, state, note, suppressed_until_ms, updated_at
+               FROM team_runtime_alert_controls
+              WHERE user_id = ?
+                AND substr(alert_code, 1, ?) != ?`,
+            [input.userId, SCOPED_ALERT_CODE_PREFIX.length, SCOPED_ALERT_CODE_PREFIX],
+          );
 
   return rows.map(mapRow);
 }
@@ -159,11 +241,13 @@ export function listTeamRuntimeAlertControls(input: {
 export function getTeamRuntimeAlertControl(input: {
   alertCode: string;
   nowMs?: number;
+  scopeKey?: string;
   userId: string;
 }): TeamRuntimeAlertControlRecord | null {
   clearExpiredSuppressedControls({
     alertCodes: [input.alertCode],
     nowMs: input.nowMs,
+    ...(input.scopeKey ? { scopeKey: input.scopeKey } : {}),
     userId: input.userId,
   });
   const row = sqliteGet<TeamRuntimeAlertControlRow>(
@@ -171,7 +255,7 @@ export function getTeamRuntimeAlertControl(input: {
        FROM team_runtime_alert_controls
       WHERE user_id = ? AND alert_code = ?
       LIMIT 1`,
-    [input.userId, input.alertCode],
+    [input.userId, encodeScopedAlertCode(input.scopeKey, input.alertCode)],
   );
   return row ? mapRow(row) : null;
 }
@@ -179,6 +263,7 @@ export function getTeamRuntimeAlertControl(input: {
 export function upsertTeamRuntimeAlertControl(input: {
   alertCode: string;
   note?: string | null;
+  scopeKey?: string;
   state: TeamRuntimeAlertControlState;
   suppressedUntilMs?: number | null;
   userId: string;
@@ -194,7 +279,7 @@ export function upsertTeamRuntimeAlertControl(input: {
        updated_at = datetime('now')`,
     [
       input.userId,
-      input.alertCode,
+      encodeScopedAlertCode(input.scopeKey, input.alertCode),
       input.state,
       input.note ?? null,
       input.suppressedUntilMs ?? null,
@@ -204,6 +289,7 @@ export function upsertTeamRuntimeAlertControl(input: {
   const control = getTeamRuntimeAlertControl({
     userId: input.userId,
     alertCode: input.alertCode,
+    ...(input.scopeKey ? { scopeKey: input.scopeKey } : {}),
   });
   if (!control) {
     throw new Error('team runtime alert control write succeeded but read-back failed');
@@ -213,6 +299,7 @@ export function upsertTeamRuntimeAlertControl(input: {
 
 export function clearTeamRuntimeAlertControl(input: {
   alertCode: string;
+  scopeKey?: string;
   userId: string;
 }): boolean {
   const before = getTeamRuntimeAlertControl(input);
@@ -221,7 +308,7 @@ export function clearTeamRuntimeAlertControl(input: {
   }
   sqliteRun(`DELETE FROM team_runtime_alert_controls WHERE user_id = ? AND alert_code = ?`, [
     input.userId,
-    input.alertCode,
+    encodeScopedAlertCode(input.scopeKey, input.alertCode),
   ]);
   return true;
 }

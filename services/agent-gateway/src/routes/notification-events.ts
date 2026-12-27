@@ -67,6 +67,10 @@ import {
   subscribeToWorkspaceFilesEvents,
   type WorkspaceFilesChangedEvent,
 } from '../workspace/workspace-files-events-bus.js';
+import {
+  subscribeToSessionReviewEvents,
+  type SessionReviewChangedEvent,
+} from '../session/session-review-events-bus.js';
 
 const HEARTBEAT_INTERVAL_MS = 10_000;
 const IDLE_TIMEOUT_MS = 45_000;
@@ -247,12 +251,28 @@ export async function notificationEventsRoutes(app: FastifyInstance): Promise<vo
         },
       );
 
+      /**
+       * 文件审查状态变化（审查决定 / 块级回滚）：脏标记，客户端收到后重读 file-changes。
+       *
+       * 按 `userId` 定向（owner 与共享接收者各一帧，由总线扇出）。丢帧只退回 20s
+       * 兜底轮询，不关通道——与上面几条脏标记同一取舍。
+       */
+      const stopSessionReviewSubscribing = subscribeToSessionReviewEvents(
+        (event: SessionReviewChangedEvent) => {
+          if (event.userId !== userId) return;
+          if (!safeSend(socket, event)) {
+            logGatewayWarn(`[notification-events] 审查变更事件投递失败（user=${userId}）`);
+          }
+        },
+      );
+
       unsubscribe = () => {
         stopSubscribing();
         stopSessionStateSubscribing();
         stopSessionCheckpointSubscribing();
         stopComposerQueueSubscribing();
         stopWorkspaceFilesSubscribing();
+        stopSessionReviewSubscribing();
       };
 
       heartbeat = setInterval(() => {

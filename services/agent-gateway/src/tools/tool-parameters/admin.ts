@@ -195,13 +195,14 @@ export function buildAdminParameters(name: string): ToolParameters | undefined {
           query: { type: 'string', description: 'search 的技能检索关键词。' },
           action: {
             type: 'string',
-            enum: ['list', 'install', 'uninstall', 'enable', 'disable', 'search'],
-            description: '管理动作：list 列举；install 安装；uninstall 卸载；enable/disable 启停。',
+            enum: ['list', 'install', 'uninstall', 'enable', 'disable', 'search', 'resync'],
+            description:
+              '管理动作：list 列举；install 安装；uninstall 卸载；enable/disable 启停；resync 重新扫描本机系统技能目录并同步。',
           },
           skillId: {
             type: 'string',
             description:
-              '目标技能 id（list 之外必填）。install 支持已配置注册源技能、github: / claude-marketplace: 前缀技能与 local:<目录路径>。',
+              '目标技能 id（list/resync 之外必填）。install 支持已配置注册源技能、github: / claude-marketplace: 前缀技能与 local:<目录路径>（目录内需有 skill.yaml 或 SKILL.md）。',
           },
           sourceId: {
             type: 'string',
@@ -287,7 +288,11 @@ export function buildAdminParameters(name: string): ToolParameters | undefined {
               prompt: { type: 'string', description: '到点执行的任务提示词。' },
               agent_id: { type: ['string', 'null'] },
               model: { type: ['string', 'null'] },
-              working_folder: { type: ['string', 'null'] },
+              working_folder: {
+                type: ['string', 'null'],
+                description:
+                  '任务执行绑定的工作区绝对路径。add 省略该字段时默认绑定当前会话工作区；传 null 表示不绑定（使用网关默认工作区）。',
+              },
               session_id: { type: ['string', 'null'] },
               delivery_mode: { type: 'string', enum: ['desktop', 'session', 'none'] },
               delivery_target: { type: ['string', 'null'] },

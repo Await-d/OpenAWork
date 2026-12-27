@@ -27,6 +27,7 @@ export async function collectPlanningProjectContext(directory: string): Promise<
     'tsconfig.json',
     'bun.lock',
     'pnpm-workspace.yaml',
+    'Cargo.toml',
   ]) {
     try {
       const path = await realpath(join(root, name));
@@ -48,4 +49,23 @@ export async function collectPlanningProjectContext(directory: string): Promise<
     }
   }
   return evidence.join('\n');
+}
+
+/**
+ * 项目调查阶段失败时的规划输入。
+ *
+ * - 已经收集到目录/配置文件快照：保留真实证据，只说明调查阶段失败；
+ *   不能把它覆盖成「目录不可读」，否则规划模型会在没有项目依据的情况下
+ *   按错误技术栈臆造路径，进而被 PM2 串成串行依赖链。
+ * - 连目录快照都拿不到（目录不存在 / 无权限）：才如实标记目录不可读。
+ */
+export function formatPlanningProjectInvestigationFailure(input: {
+  collectedContext: string | null;
+  errorMessage: string;
+  workingDir: string;
+}): string {
+  if (input.collectedContext && input.collectedContext.trim().length > 0) {
+    return `${input.collectedContext}\n\n（项目调查阶段失败：${input.errorMessage}。以上是直接采集的目录与配置文件证据，请仅依据这些真实路径与技术栈规划，不要臆造未出现的路径。）`;
+  }
+  return `（团队工作目录 ${input.workingDir} 当前不可读：${input.errorMessage}。本次规划没有任何项目文件依据；若该目录本应有内容，请检查它是否已挂载进网关容器。）`;
 }

@@ -6,6 +6,7 @@ import {
   FIXED_TEAM_CORE_ROLE_BINDINGS,
   FIXED_TEAM_CORE_ROLE_ORDER,
   TEAM_RUNTIME_LAYER_ORDER,
+  parseServerTimestamp,
 } from '@openAwork/shared';
 import type { TeamMemberSpecialty } from '@openAwork/shared';
 import { listManagedAgentsForUser } from '../agent/agent-catalog.js';
@@ -204,7 +205,7 @@ const createTeamSessionSchema = z
       })
       .optional(),
     memberSlots: z.array(teamMemberSlotSchema).max(40).optional(),
-    optionalAgentIds: z.array(z.string().min(1)).default([]),
+    optionalAgentIds: z.array(z.string().min(1)).optional(),
     defaultProvider: z.string().nullable().optional(),
     workingDirectory: z.string().trim().min(1).nullable().optional(),
   })
@@ -571,8 +572,14 @@ export async function teamRoutes(app: FastifyInstance): Promise<void> {
     // 第 2、3 条是兜底：旧数据中子 session 的 metadata 可能没有 teamWorkspaceId
     // （watcher 修复前创建的），但只要它们有 role_layer 或 team_parent_session_id
     // 就应该出现在 team runtime 列表中。
+    // 时间列与 `/sessions` 列表同口径投影为带 `Z` 的 ISO 8601：库里的
+    // `datetime('now')` 是 UTC、空格分隔、无时区后缀，客户端 `new Date(str)`
+    // 会按本地时区解释（东八区下整体少 8 小时），团队会话时间就会和 chat 对不上。
     const baseColumns =
-      'id, user_id, messages_json, state_status, paused, metadata_json, title, created_at, updated_at, team_parent_session_id, role_layer';
+      `id, user_id, messages_json, state_status, paused, metadata_json, title, ` +
+      `strftime('%Y-%m-%dT%H:%M:%SZ', created_at) AS created_at, ` +
+      `strftime('%Y-%m-%dT%H:%M:%SZ', updated_at) AS updated_at, ` +
+      `team_parent_session_id, role_layer`;
     const hasTeamWorkspaceFilter =
       typeof input.teamWorkspaceId === 'string' && input.teamWorkspaceId.length > 0;
 
@@ -712,6 +719,29 @@ export async function teamRoutes(app: FastifyInstance): Promise<void> {
     };
   };
 
+  const resolveRuntimeAlertScopeKeys = (input: {
+    sessionId?: string;
+    teamWorkspaceId?: string;
+  }): { controlScopeKey?: string; stateScopeKey?: string } => {
+    // 控制记录以 workspace 优先（前端在选中会话时也会同时带 teamWorkspaceId，刷新轮询
+    // 通常只带 teamWorkspaceId，因此必须共享同一份控制作用域）；诊断状态桶按精确查询
+    // 作用域隔离，避免 session 子集 reconcile 删掉同 workspace 其它会话的告警状态。
+    const controlScopeKey = input.teamWorkspaceId
+      ? `workspace:${input.teamWorkspaceId}`
+      : input.sessionId
+        ? `session:${input.sessionId}`
+        : undefined;
+    const stateScopeKey = input.sessionId
+      ? `session:${input.sessionId}`
+      : input.teamWorkspaceId
+        ? `workspace:${input.teamWorkspaceId}`
+        : undefined;
+    return {
+      ...(controlScopeKey ? { controlScopeKey } : {}),
+      ...(stateScopeKey ? { stateScopeKey } : {}),
+    };
+  };
+
   const listTeamSessionShareRows = (input: {
     teamWorkspaceId?: string;
     userId: string;
@@ -844,7 +874,8 @@ export async function teamRoutes(app: FastifyInstance): Promise<void> {
           state_status: string | null;
           updated_at: string | null;
         }>(
-          `SELECT id, state_status, updated_at FROM sessions
+          `SELECT id, state_status, strftime('%Y-%m-%dT%H:%M:%SZ', updated_at) AS updated_at
+             FROM sessions
             WHERE user_id = ? AND id IN (${placeholders})`,
           [input.userId, ...batch],
         );
@@ -1188,12 +1219,11 @@ export async function teamRoutes(app: FastifyInstance): Promise<void> {
         typeof payload['goal'] === 'string' && payload['goal'].trim().length > 0
           ? payload['goal'].trim()
           : `执行任务 ${taskMarkerId}`;
-      const updatedAt = Date.parse(row.updated_at) || Date.parse(row.created_at) || Date.now();
-      const createdAt = Date.parse(row.created_at) || updatedAt;
-      const startedAt =
-        row.started_at && Date.parse(row.started_at) ? Date.parse(row.started_at) : undefined;
-      const completedAt =
-        row.completed_at && Date.parse(row.completed_at) ? Date.parse(row.completed_at) : undefined;
+      const updatedAt =
+        parseServerTimestamp(row.updated_at) ?? parseServerTimestamp(row.created_at) ?? Date.now();
+      const createdAt = parseServerTimestamp(row.created_at) ?? updatedAt;
+      const startedAt = parseServerTimestamp(row.started_at) ?? undefined;
+      const completedAt = parseServerTimestamp(row.completed_at) ?? undefined;
       const dependsOn = Array.isArray(payload['dependsOn'])
         ? payload['dependsOn'].filter(
             (dependency): dependency is string =>
@@ -1375,7 +1405,7 @@ export async function teamRoutes(app: FastifyInstance): Promise<void> {
           ...(typeof record['answer'] === 'string' ? { answer: record['answer'] } : {}),
           ...(typeof record['answeredAt'] === 'number' ? { answeredAt: record['answeredAt'] } : {}),
           context: typeof record['context'] === 'string' ? record['context'] : '',
-          createdAt: Date.parse(row.created_at) || Date.now(),
+          createdAt: parseServerTimestamp(row.created_at) ?? Date.now(),
           fromSessionId,
           id: record['id'],
           ...(options.length > 0 ? { options } : {}),
@@ -1461,7 +1491,7 @@ export async function teamRoutes(app: FastifyInstance): Promise<void> {
           },
           sessionId: fromSessionId,
           taskId: row.id,
-          timestamp: Date.parse(row.created_at) || Date.now(),
+          timestamp: parseServerTimestamp(row.created_at) ?? Date.now(),
           type: 'progress_report',
         });
         continue;
@@ -1489,7 +1519,7 @@ export async function teamRoutes(app: FastifyInstance): Promise<void> {
         },
         sessionId: fromSessionId,
         taskId: row.id,
-        timestamp: Date.parse(row.created_at) || Date.now(),
+        timestamp: parseServerTimestamp(row.created_at) ?? Date.now(),
         type: 'escalation_request',
       });
     }
@@ -1734,6 +1764,7 @@ export async function teamRoutes(app: FastifyInstance): Promise<void> {
       suppressedUntilMs?: number | null;
       controlUpdatedAt?: string;
     }>;
+    scopeKey?: string;
     userId: string;
   }) => {
     const nowMs = Date.now();
@@ -1742,6 +1773,7 @@ export async function teamRoutes(app: FastifyInstance): Promise<void> {
         userId: input.userId,
         alertCodes: input.alerts.map((alert) => alert.code),
         nowMs,
+        ...(input.scopeKey ? { scopeKey: input.scopeKey } : {}),
       }),
     );
     const controls = new Map(
@@ -1749,6 +1781,7 @@ export async function teamRoutes(app: FastifyInstance): Promise<void> {
         userId: input.userId,
         alertCodes: input.alerts.map((alert) => alert.code),
         nowMs,
+        ...(input.scopeKey ? { scopeKey: input.scopeKey } : {}),
       }).map((control) => [control.alertCode, control]),
     );
 
@@ -1865,6 +1898,7 @@ export async function teamRoutes(app: FastifyInstance): Promise<void> {
     return {
       ...result,
       runtime: buildRuntimePreview({
+        sessionId: input.sessionId,
         sessionIds,
         teamWorkspaceId: input.teamWorkspaceId,
         userId: input.actorUserId,
@@ -1874,7 +1908,9 @@ export async function teamRoutes(app: FastifyInstance): Promise<void> {
 
   const buildRuntimeDiagnostics = (input: {
     scopeMode?: 'session' | 'workspace';
+    sessionId?: string;
     sessionIds: string[];
+    teamWorkspaceId?: string;
     userId: string;
   }) => {
     const staleBeforeMs = Date.now() - SESSION_RUNTIME_THREAD_STALE_AFTER_MS;
@@ -2113,13 +2149,22 @@ export async function teamRoutes(app: FastifyInstance): Promise<void> {
       staleRuntimeThreadCount,
       userId: input.userId,
     });
+    const alertScopeKeys = resolveRuntimeAlertScopeKeys({
+      sessionId: input.sessionId,
+      teamWorkspaceId: input.teamWorkspaceId,
+    });
     const alertLifecycle = reconcileTeamRuntimeAlerts({
       alerts,
       capturedAtMs: Date.now(),
+      ...(alertScopeKeys.controlScopeKey
+        ? { controlScopeKey: alertScopeKeys.controlScopeKey }
+        : {}),
+      ...(alertScopeKeys.stateScopeKey ? { scopeKey: alertScopeKeys.stateScopeKey } : {}),
       userId: input.userId,
     });
     const activeAlerts = applyAlertControls({
       alerts: alertLifecycle.activeAlerts,
+      ...(alertScopeKeys.controlScopeKey ? { scopeKey: alertScopeKeys.controlScopeKey } : {}),
       userId: input.userId,
     });
 
@@ -2174,6 +2219,7 @@ export async function teamRoutes(app: FastifyInstance): Promise<void> {
   };
 
   const buildRuntimePreview = (input: {
+    sessionId?: string;
     sessionIds?: string[];
     teamWorkspaceId?: string;
     userId: string;
@@ -2187,7 +2233,9 @@ export async function teamRoutes(app: FastifyInstance): Promise<void> {
     return {
       diagnostics: buildRuntimeDiagnostics({
         scopeMode: input.sessionIds ? 'session' : 'workspace',
+        ...(input.sessionId ? { sessionId: input.sessionId } : {}),
         sessionIds,
+        ...(input.teamWorkspaceId ? { teamWorkspaceId: input.teamWorkspaceId } : {}),
         userId: input.userId,
       }),
       sessionCount: sessionIds.length,
@@ -2196,19 +2244,23 @@ export async function teamRoutes(app: FastifyInstance): Promise<void> {
   };
 
   const listCurrentActiveRuntimeAlertsForScope = (input: {
+    sessionId?: string;
     teamWorkspaceId?: string;
     userId: string;
   }) => {
     const scope = resolveRuntimeSessionScope({
       userId: input.userId,
-      teamWorkspaceId: input.teamWorkspaceId,
+      ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+      ...(input.teamWorkspaceId ? { teamWorkspaceId: input.teamWorkspaceId } : {}),
     });
     if (!scope) {
       return [];
     }
     return buildRuntimeDiagnostics({
-      scopeMode: 'workspace',
+      scopeMode: input.sessionId ? 'session' : 'workspace',
+      ...(input.sessionId ? { sessionId: input.sessionId } : {}),
       sessionIds: scope.sessionIds,
+      ...(input.teamWorkspaceId ? { teamWorkspaceId: input.teamWorkspaceId } : {}),
       userId: input.userId,
     }).activeAlerts;
   };
@@ -2424,7 +2476,7 @@ export async function teamRoutes(app: FastifyInstance): Promise<void> {
       const requiredAgentIds = new Set(requiredRoleBindings.map((binding) => binding.agentId));
       const optionalAgentIds = Array.from(
         new Set(
-          body.optionalAgentIds.length > 0
+          body.optionalAgentIds !== undefined
             ? body.optionalAgentIds
             : (templateLookup?.teamTemplate.optionalAgentIds ?? []),
         ),
@@ -2555,16 +2607,23 @@ export async function teamRoutes(app: FastifyInstance): Promise<void> {
         return reply.status(403).send(teamRouteErrorPayload('team_workspace_path_forbidden'));
       }
 
+      const existingTeamDefinition =
+        typeof normalizedMetadata.metadata['teamDefinition'] === 'object' &&
+        normalizedMetadata.metadata['teamDefinition'] !== null
+          ? (normalizedMetadata.metadata['teamDefinition'] as Record<string, unknown>)
+          : {};
+      const existingTeamDefinitionSource = existingTeamDefinition['source'];
       normalizedMetadata.metadata = {
         ...normalizedMetadata.metadata,
         teamDefinition: {
-          ...(typeof normalizedMetadata.metadata['teamDefinition'] === 'object' &&
-          normalizedMetadata.metadata['teamDefinition'] !== null
-            ? normalizedMetadata.metadata['teamDefinition']
-            : {}),
-          createdAt: new Date().toISOString(),
+          ...existingTeamDefinition,
+          createdAt: teamDefinition.createdAt,
           memberSlots,
-          source: { kind: 'blank' as const },
+          source:
+            typeof existingTeamDefinitionSource === 'object' &&
+            existingTeamDefinitionSource !== null
+              ? existingTeamDefinitionSource
+              : teamDefinition.source,
           version: 2,
         },
       };
@@ -3171,7 +3230,9 @@ export async function teamRoutes(app: FastifyInstance): Promise<void> {
         clarifications,
         diagnostics: buildRuntimeDiagnostics({
           scopeMode: query.sessionId ? 'session' : 'workspace',
+          ...(query.sessionId ? { sessionId: query.sessionId } : {}),
           sessionIds: scopedSessionRows.map((row) => row.id),
+          ...(query.teamWorkspaceId ? { teamWorkspaceId: query.teamWorkspaceId } : {}),
           userId: user.sub,
         }),
         handoffs,
@@ -3198,7 +3259,7 @@ export async function teamRoutes(app: FastifyInstance): Promise<void> {
             row.type === 'error'
               ? row.type
               : 'update',
-          timestamp: Date.parse(row.created_at) || Date.now(),
+          timestamp: parseServerTimestamp(row.created_at) ?? Date.now(),
         })),
         notifications,
         sessionShares: shareRows.map((row) => mapSessionShareRow(user.sub, row)),
@@ -3357,7 +3418,8 @@ export async function teamRoutes(app: FastifyInstance): Promise<void> {
 
       const activeAlert = listCurrentActiveRuntimeAlertsForScope({
         userId: user.sub,
-        teamWorkspaceId: query.teamWorkspaceId,
+        ...(query.teamWorkspaceId ? { teamWorkspaceId: query.teamWorkspaceId } : {}),
+        ...(query.sessionId ? { sessionId: query.sessionId } : {}),
       }).find((alert) => alert.code === alertCode);
       if (!activeAlert) {
         step.fail('alert not active');
@@ -3425,16 +3487,22 @@ export async function teamRoutes(app: FastifyInstance): Promise<void> {
 
       const active = listCurrentActiveRuntimeAlertsForScope({
         userId: user.sub,
-        teamWorkspaceId: query.teamWorkspaceId,
+        ...(query.teamWorkspaceId ? { teamWorkspaceId: query.teamWorkspaceId } : {}),
+        ...(query.sessionId ? { sessionId: query.sessionId } : {}),
       }).find((alert) => alert.code === alertCode);
       if (!active) {
         step.fail('alert not active');
         return reply.status(404).send(teamRouteErrorPayload('team_runtime_alert_not_active'));
       }
 
+      const alertScopeKeys = resolveRuntimeAlertScopeKeys({
+        sessionId: query.sessionId,
+        teamWorkspaceId: query.teamWorkspaceId,
+      });
       const control = upsertTeamRuntimeAlertControl({
         alertCode,
         note: body.note ?? null,
+        ...(alertScopeKeys.controlScopeKey ? { scopeKey: alertScopeKeys.controlScopeKey } : {}),
         state: 'acknowledged',
         userId: user.sub,
       });
@@ -3460,8 +3528,9 @@ export async function teamRoutes(app: FastifyInstance): Promise<void> {
           updatedAt: control.updatedAt,
         },
         runtime: buildRuntimePreview({
+          ...(query.sessionId ? { sessionId: query.sessionId } : {}),
           sessionIds: sessionScope.sessionIds,
-          teamWorkspaceId: query.teamWorkspaceId,
+          ...(query.teamWorkspaceId ? { teamWorkspaceId: query.teamWorkspaceId } : {}),
           userId: user.sub,
         }),
       });
@@ -3507,7 +3576,8 @@ export async function teamRoutes(app: FastifyInstance): Promise<void> {
 
       const active = listCurrentActiveRuntimeAlertsForScope({
         userId: user.sub,
-        teamWorkspaceId: query.teamWorkspaceId,
+        ...(query.teamWorkspaceId ? { teamWorkspaceId: query.teamWorkspaceId } : {}),
+        ...(query.sessionId ? { sessionId: query.sessionId } : {}),
       }).find((alert) => alert.code === alertCode);
       if (!active) {
         step.fail('alert not active');
@@ -3515,9 +3585,14 @@ export async function teamRoutes(app: FastifyInstance): Promise<void> {
       }
 
       const suppressedUntilMs = Date.now() + body.minutes * 60 * 1000;
+      const alertScopeKeys = resolveRuntimeAlertScopeKeys({
+        sessionId: query.sessionId,
+        teamWorkspaceId: query.teamWorkspaceId,
+      });
       const control = upsertTeamRuntimeAlertControl({
         alertCode,
         note: body.note ?? null,
+        ...(alertScopeKeys.controlScopeKey ? { scopeKey: alertScopeKeys.controlScopeKey } : {}),
         state: 'suppressed',
         suppressedUntilMs,
         userId: user.sub,
@@ -3545,8 +3620,9 @@ export async function teamRoutes(app: FastifyInstance): Promise<void> {
           updatedAt: control.updatedAt,
         },
         runtime: buildRuntimePreview({
+          ...(query.sessionId ? { sessionId: query.sessionId } : {}),
           sessionIds: sessionScope.sessionIds,
-          teamWorkspaceId: query.teamWorkspaceId,
+          ...(query.teamWorkspaceId ? { teamWorkspaceId: query.teamWorkspaceId } : {}),
           userId: user.sub,
         }),
       });
@@ -3587,8 +3663,13 @@ export async function teamRoutes(app: FastifyInstance): Promise<void> {
         return reply.status(404).send(teamRouteErrorPayload('team_session_not_found'));
       }
 
+      const alertScopeKeys = resolveRuntimeAlertScopeKeys({
+        sessionId: query.sessionId,
+        teamWorkspaceId: query.teamWorkspaceId,
+      });
       const cleared = clearTeamRuntimeAlertControl({
         alertCode,
+        ...(alertScopeKeys.controlScopeKey ? { scopeKey: alertScopeKeys.controlScopeKey } : {}),
         userId: user.sub,
       });
       if (!cleared) {
@@ -3613,8 +3694,9 @@ export async function teamRoutes(app: FastifyInstance): Promise<void> {
       return reply.send({
         cleared: true,
         runtime: buildRuntimePreview({
+          ...(query.sessionId ? { sessionId: query.sessionId } : {}),
           sessionIds: sessionScope.sessionIds,
-          teamWorkspaceId: query.teamWorkspaceId,
+          ...(query.teamWorkspaceId ? { teamWorkspaceId: query.teamWorkspaceId } : {}),
           userId: user.sub,
         }),
       });

@@ -21,7 +21,7 @@
 
 import { getSessionOwnerUserId } from '../infra/session-owner-cache.js';
 
-export type WorkspaceFilesChangeReason = 'git_write' | 'tool_write';
+export type WorkspaceFilesChangeReason = 'git_write' | 'tool_write' | 'http_write';
 
 export interface WorkspaceFilesChangedEvent {
   /** 变化原因（诊断 / 客户端日志用；客户端一律按脏标记处理，不做分支）。 */

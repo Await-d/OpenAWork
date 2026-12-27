@@ -201,10 +201,11 @@ function normalizePersistedSessionStateStatus(value: string): PersistedSessionSt
  * 回收「僵尸 deciding」：父代理已 claim 成 `deciding` 却中途崩掉（进程被杀、异常
  * 抛出、连接断开）的请求，超过 10 分钟没人推进就退回 `pending`。
  *
- * 这不是可选的清理，而是**用户可恢复性**的一部分：两个 pending 列表接口
- * （`GET /sessions/:id/permissions/pending`、`…/questions/pending`）的 SQL 都是
- * `status = 'pending'`，不包含 `deciding`。所以一条没被回收的僵尸记录会让会话被判为
- * paused、却让审批浮窗永远空着——用户既看不到待办也走不掉。
+ * 这不是可选的清理，而是**用户可恢复性**的一部分：权限 pending 列表接口与恢复读模型
+ * 现在都包含 `deciding`（展示为「正在裁决」），但一条没被回收的僵尸记录会让会话
+ * 被判为 paused、却一直停在「正在裁决」无法操作。所以超过 10 分钟仍要退回
+ * `pending` 交还用户处理。提问侧 pending 列表仍只认 `pending`，僵尸 `deciding`
+ * 不回收同样会让提问弹窗空着。
  *
  * 代价意识：它**只允许在写路径或按批量的低频路径调用**。历史上它被塞进
  * `hasPendingSessionInteraction`（而后者在 `/sessions` 列表里对每条会话各调一次），

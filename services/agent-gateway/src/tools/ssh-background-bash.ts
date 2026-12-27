@@ -50,6 +50,7 @@ import { detectRemoteShell, remoteDirectoryCommand } from '../session/ssh-termin
 import { attachSshTerminalProcess } from '../session/ssh-terminal-process.js';
 import { peekSshService } from '../ssh/ssh-service.js';
 import { resolveBashDynamicEvaluationPolicy } from './bash-dynamic-evaluation-policy.js';
+import { assertExecutorShellCommandAllowed } from './shell-write-scope-guard.js';
 import { assertSafeShellCommand, deriveBashDescription } from './bash-tools.js';
 import {
   DEFAULT_BACKGROUND_TIMEOUT_MS,
@@ -138,6 +139,17 @@ export async function dispatchRemoteRunBashInBackground(input: {
   }
 
   const workdir = resolveRemotePath(input.ssh, parsed.data.workdir ?? input.ssh.baseDir);
+  try {
+    assertExecutorShellCommandAllowed({
+      sessionId: input.context.sessionId,
+      command: parsed.data.command,
+      workdir,
+      workspaceRoot: input.ssh.baseDir,
+      canonicalize: false,
+    });
+  } catch (error) {
+    return { ok: false, error: `后台命令未启动：${errorMessage(error)}` };
+  }
 
   // workdir 存在性必须在**返回 terminalId 之前**校验：终端一旦登记、模型就拿到
   // id，随后 `bash_output` 只能读到一句 `cd: No such file or directory`，既误导

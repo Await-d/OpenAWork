@@ -20,7 +20,6 @@
  * through untouched.
  */
 
-import { isDesktopAutomationRuntimeEnabled } from '../tools/desktop-automation.js';
 import {
   isDesktopAutomationPluginEnabledForUser,
   isDesktopControlPluginEnabledForUser,
@@ -60,20 +59,14 @@ interface NamedTool {
 }
 
 /**
- * 运行环境层门：进程 env 里能力不可用时，工具直接不可见。
- *
- * 与用户级插件开关**正交**——插件开关管「用户是否允许」，这里管「这个进程有没有
- * 能力跑」。留一个环境关却仍出现在工具面的工具，模型只会拿到
- * `desktop-only automation is disabled in this runtime` 这种必败调用，属于
- * 「看得见、调不通」的噪声，因此在此处一并收紧。
+ * 运行环境层门：当前所有内置工具都只受用户级插件开关治理，运行能力
+ * （如 `desktop_automation` 依赖的浏览器）由工具自身与插件页检测按需检查。
+ * 保留该入口用于兼容既有调用方与未来需要进程级收紧的工具。
  */
 export function isBuiltinToolRuntimeAvailable(
-  toolName: string,
-  env: Readonly<Record<string, string | undefined>> = process.env,
+  _toolName: string,
+  _env: Readonly<Record<string, string | undefined>> = process.env,
 ): boolean {
-  if (toolName === 'desktop_automation') {
-    return isDesktopAutomationRuntimeEnabled(env);
-  }
   return true;
 }
 

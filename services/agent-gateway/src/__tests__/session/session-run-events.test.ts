@@ -372,4 +372,28 @@ describe('session run events', () => {
     // 下一轮事件中，先前新增的订阅者应已生效。
     expect(lateReceived.length).toBeGreaterThanOrEqual(1);
   });
+
+  it('会话已删除后的迟到事件被静默丢弃（不抛 FK 约束异常，也不落库）', () => {
+    dbModule.sqliteRun('DELETE FROM sessions WHERE id = ?', [SESSION_ID]);
+
+    const event: RunEvent = {
+      type: 'error',
+      code: 'LATE_EVENT_AFTER_DELETE',
+      message: '测试',
+      eventId: 'evt-late-after-delete',
+      occurredAt: Date.now(),
+    };
+
+    expect(() =>
+      sessionRunEvents.publishSessionRunEvent(SESSION_ID, event, {
+        clientRequestId: CLIENT_REQUEST_ID,
+      }),
+    ).not.toThrow();
+
+    const count = dbModule.sqliteGet<{ c: number }>(
+      'SELECT COUNT(*) AS c FROM session_run_events WHERE session_id = ?',
+      [SESSION_ID],
+    );
+    expect(count?.c ?? 0).toBe(0);
+  });
 });

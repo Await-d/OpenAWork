@@ -35,12 +35,14 @@ import {
   ackInboundMessage,
   consumePendingControlSignal,
   consumePendingInboundMessage,
+  discardPendingControlSignals,
   releaseInboundMessage,
   parseGrillClarificationAnswerPayload,
   submitInboundMessage,
 } from '../store/inbound-store.js';
 import type { InboundMessageRecord } from '../store/inbound-store.js';
 import { assertCanWriteArtifactPhase } from '../capability/layer-capabilities.js';
+import { writeTeamArtifactWorkspaceFile } from './artifact-workspace-files.js';
 import { shouldGrillIntent } from '../capability/grill-intent.js';
 import {
   applyPm1GrillAnswers,
@@ -56,8 +58,21 @@ import {
 import { readGrillConfirmation } from '../capability/grill-confirmation.js';
 import { computeFrontier, isGrillExhausted, needsConfirmation } from '@openAwork/agent-core';
 import { appendSessionMessageV2 } from '../../message/message-v2-adapter.js';
-import { extractComparablePathsFromText, parseAllTasks } from '../capability/dispatch-package.js';
+import { parseAllTasks } from '../capability/dispatch-package.js';
 import { logGatewayWarn } from '../../infra/gateway-logger.js';
+import { buildAgentdocsOrchestratorPlanSystemPrompt } from '../../team-phase-c-content/agentdocs-orchestrator-contract.js';
+import { resolveAgentdocsOrchestratorSkillContent } from '../../skill/agentdocs-orchestrator.js';
+import {
+  PLAN_VALIDATION_RULES,
+  SPEC_VALIDATION_RULES,
+  TASKS_VALIDATION_RULES,
+  validatePlanOutput,
+  validateSpecOutput,
+  validateTasksOutput,
+  type ValidationRule,
+} from '../capability/planning-validation.js';
+
+export { validatePlanOutput, validateSpecOutput, validateTasksOutput };
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
@@ -256,6 +271,13 @@ function createArtifact(input: {
       input.parentArtifactId,
     ],
   );
+  // 同步落一份到工作区 `.agentdocs/<phase>.md`：文件 tab / converge / 下游 read 工具
+  // 都以工作区文件为准，只写 artifacts 表它们看不见。
+  writeTeamArtifactWorkspaceFile({
+    sessionId: input.sessionId,
+    phase: input.phase,
+    content: input.content,
+  });
   return id;
 }
 
@@ -269,209 +291,6 @@ function writeHandoffResult(handoffId: string, result: unknown): void {
 }
 
 // ─── 输出校验 + 重试 + 程序化兜底 ─────────────────────────────────────────
-
-interface ValidationRule {
-  /** 人类可读的校验名 */
-  name: string;
-  /** 返回 true 表示通过 */
-  check: (content: string) => boolean;
-  /**
-   * 程序化兜底：当 LLM 多轮修正后仍不通过时，直接在内容末尾注入
-   * 一个符合正则的占位章节。返回修补后的完整内容。
-   * 如果不需要兜底（如"包含需求 FR-XXX"这种太简单的），设为 undefined。
-   */
-  patch?: (content: string) => string;
-}
-
-const SPEC_VALIDATION_RULES: ValidationRule[] = [
-  {
-    name: '包含用户故事',
-    check: (c) => /###\s*用户故事\s*\d+/i.test(c),
-    patch: (c) =>
-      c +
-      '\n\n### 用户故事 1 — [待补充]\n\n（LLM 未按格式输出用户故事，此为程序化兜底占位。请在后续评审中细化。）\n',
-  },
-  {
-    name: '包含验收场景',
-    check: (c) => /\*\*验收场景\*\*/.test(c) && /给定.+当.+则/s.test(c),
-    patch: (c) =>
-      c +
-      '\n\n**验收场景**：\n\n1. **给定** 系统处于初始状态，**当** 用户执行操作，**则** 系统返回预期结果\n',
-  },
-  {
-    name: '包含边界情况',
-    check: (c) => /###\s*边界情况/.test(c),
-    patch: (c) =>
-      c +
-      '\n\n### 边界情况\n\n- 当输入为空时，系统应给出友好提示\n- 当网络异常时，系统应降级处理\n',
-  },
-  {
-    name: '包含验收场景覆盖矩阵',
-    check: (c) => /##\s*验收场景覆盖矩阵/.test(c) && /\|\s*用户故事\s*\|\s*场景编号\s*\|/.test(c),
-    patch: (c) =>
-      c +
-      '\n\n## 验收场景覆盖矩阵\n\n| 用户故事 | 场景编号 | 场景摘要 | 对应需求 | 预期验证方式 | 预期证据 |\n|----------|----------|----------|----------|--------------|----------|\n| US1 | AC-1 | 主流程验证 | FR-001 | API 测试 | 响应断言 |\n',
-  },
-  {
-    name: '包含需求',
-    check: (c) => /FR-\d+/i.test(c),
-    patch: (c) => c + '\n\n## 需求\n\n- **FR-001**：系统必须支持核心功能\n',
-  },
-  {
-    name: '包含成功标准',
-    check: (c) => /SC-\d+/i.test(c),
-    patch: (c) =>
-      c +
-      '\n\n## 成功标准\n\n- **SC-001**：核心功能在 3 秒内返回响应\n- **SC-002**：错误率低于 1%\n',
-  },
-];
-
-const PLAN_VALIDATION_RULES: ValidationRule[] = [
-  {
-    name: '包含技术上下文',
-    check: (c) => /##\s*技术上下文/.test(c),
-    patch: (c) =>
-      c +
-      '\n\n## 技术上下文\n\n**语言/版本**：TypeScript（strict，NodeNext）\n**主要依赖**：见项目 package.json\n**存储**：SQLite\n**测试**：Vitest\n',
-  },
-  {
-    name: '包含宪法对齐',
-    check: (c) => /##\s*宪法对齐检查/.test(c) && /\|\s*宪法条目\s*\|/.test(c),
-    patch: (c) =>
-      c +
-      '\n\n## 宪法对齐检查\n\n| 宪法条目 | 本计划是否符合 | 备注 |\n|----------|---------------|------|\n| 无宪法（未设置） | ✅ | 当前团队工作区未配置 constitution_md |\n',
-  },
-  {
-    name: '包含项目结构',
-    check: (c) => /##\s*项目结构/.test(c) && /```text[\s\S]+```/.test(c),
-    patch: (c) => c + '\n\n## 项目结构\n\n```text\n[待补充——请在后续评审中细化文件路径]\n```\n',
-  },
-  {
-    name: '包含复杂度评估',
-    check: (c) => /##\s*复杂度评估/.test(c),
-    patch: (c) =>
-      c +
-      '\n\n## 复杂度评估\n\n| 维度 | 评估 |\n|------|------|\n| 影响文件数 | 待评估 |\n| 新增模块数 | 待评估 |\n| 是否涉及 DB schema | 待评估 |\n',
-  },
-  {
-    name: '包含风险与缓解',
-    check: (c) => /##\s*风险与缓解/.test(c) && /\|\s*风险\s*\|\s*缓解措施\s*\|/.test(c),
-    patch: (c) =>
-      c + '\n\n## 风险与缓解\n\n| 风险 | 缓解措施 |\n|------|----------|\n| 待评估 | 待补充 |\n',
-  },
-  {
-    name: '包含验收场景实施映射',
-    check: (c) =>
-      /##\s*验收场景实施映射/.test(c) && /\|\s*场景编号\s*\|\s*实现模块\/文件\s*\|/.test(c),
-    patch: (c) =>
-      c +
-      '\n\n## 验收场景实施映射\n\n| 场景编号 | 实现模块/文件 | 分层路径 | 验证方式 | 交付证据 |\n|----------|---------------|----------|----------|----------|\n| AC-1 | 待补充 | 待补充 | 测试 | 断言 |\n',
-  },
-  {
-    name: '包含架构守卫',
-    check: (c) => /##\s*架构守卫/.test(c),
-    patch: (c) =>
-      c +
-      '\n\n## 架构守卫\n\n- 数据访问只能通过 store/repository 层\n- 前端访问网关只能通过 @openAwork/web-client\n',
-  },
-];
-
-const TASKS_VALIDATION_RULES: ValidationRule[] = [
-  {
-    name: '包含任务列表',
-    check: (c) => /\[[ x]\]\s*T\d+|Phase \d|阶段/i.test(c),
-    patch: (c) =>
-      c +
-      '\n\n## Phase 1: 基础设施\n\n- [ ] T001 [KIND:build] [SURFACE:cross-cutting] [src/index.ts] 实现入口模块 - 系统可启动\n',
-  },
-  {
-    name: '任务包含文件路径格式',
-    check: (c) => /^-\s*\[[ x]\]\s*T\d+.*\[[^\]\n]+\]\s+.+\s+-\s+.+$/m.test(c),
-    patch: (c) =>
-      c +
-      '\n- [ ] T099 [KIND:build] [SURFACE:cross-cutting] [src/index.ts] 实现入口模块 - 系统可启动\n',
-  },
-  {
-    name: '任务包含文件清单',
-    check: (c) => {
-      const tasks = parseAllTasks(c);
-      return tasks.length > 0 && tasks.every((task) => task.fileEntries.length > 0);
-    },
-    patch: (c) => {
-      const lines = c.split('\n');
-      const patched: string[] = [];
-
-      const inferChecklistLines = (taskLine: string): string[] => {
-        const paths = extractComparablePathsFromText(taskLine);
-        if (paths.length === 0) {
-          return ['**文件**：', '- Modify: `src/index.ts`'];
-        }
-        return [
-          '**文件**：',
-          ...paths.map((path) =>
-            /\.test\.[A-Za-z0-9_-]+$/i.test(path) ? `- Test: \`${path}\`` : `- Modify: \`${path}\``,
-          ),
-        ];
-      };
-
-      for (let index = 0; index < lines.length; index += 1) {
-        const line = lines[index] ?? '';
-        patched.push(line);
-        if (!/^\s*-\s*\[[ x]\]\s*T\d+/i.test(line)) {
-          continue;
-        }
-
-        let probe = index + 1;
-        let hasChecklist = false;
-        while (probe < lines.length) {
-          const next = lines[probe] ?? '';
-          const trimmed = next.trim();
-          if (/^\s*-\s*\[[ x]\]\s*T\d+/i.test(next)) break;
-          if (/^##\s*Phase\b/i.test(trimmed)) break;
-          if (/^\*\*检查点\*\*/.test(trimmed)) break;
-          if (/^---$/.test(trimmed)) break;
-          if (/^\*\*文件\*\*/.test(trimmed) || /^-\s*(Create|Modify|Test):\s*`/.test(trimmed)) {
-            hasChecklist = true;
-          }
-          probe += 1;
-        }
-
-        if (!hasChecklist) {
-          patched.push(...inferChecklistLines(line));
-        }
-      }
-
-      return patched.join('\n');
-    },
-  },
-  {
-    name: '任务包含 KIND 标记',
-    check: (c) => /\[KIND:[^\]]+\]/.test(c),
-    patch: (c) => c + '\n\n<!-- 兜底 KIND 标记：[KIND:build] -->\n',
-  },
-  {
-    name: '任务包含 SURFACE 标记',
-    check: (c) => /\[SURFACE:[^\]]+\]/.test(c),
-    patch: (c) => c + '\n\n<!-- 兜底 SURFACE 标记：[SURFACE:cross-cutting] -->\n',
-  },
-  {
-    name: '任务包含检查点',
-    check: (c) => /\*\*检查点\*\*/.test(c),
-    patch: (c) => c + '\n\n**检查点**：所有任务可独立验证\n',
-  },
-];
-
-export function validateSpecOutput(content: string): { ok: boolean; failed: string[] } {
-  return validateOutput(content, SPEC_VALIDATION_RULES);
-}
-
-export function validatePlanOutput(content: string): { ok: boolean; failed: string[] } {
-  return validateOutput(content, PLAN_VALIDATION_RULES);
-}
-
-export function validateTasksOutput(content: string): { ok: boolean; failed: string[] } {
-  return validateOutput(content, TASKS_VALIDATION_RULES);
-}
 
 function validateOutput(
   content: string,
@@ -596,7 +415,30 @@ async function callLlmWithRetry(
         : formatAttempt === 1
           ? '🔴 第二次输出仍格式不合格'
           : '🔴🔴 最后一次修正机会，格式仍不合格';
-    const retryHint = `\n\n${escalationPrefix}（缺少：${missingItems}）。\n\n请严格按照模板结构重新输出完整内容，必须包含上述缺失的章节/标记。不要省略任何部分，不要说"见上文"，直接输出完整文档。`;
+    const ruleHints: Record<string, string> = {
+      任务包含检查点:
+        '每个用户故事 / Phase 收尾必须单独写一行 `**检查点**：...`（粗体标签 + 中文冒号）',
+      任务包含验收与验证字段:
+        '任务清单里的**每一个** `- [ ] Txxx` 任务块都必须包含 `**验收**：...`、`**依赖**：...`、`**验证**：...` 三行（即使无依赖也要写 `**依赖**：无`）',
+      包含任务列表: '必须输出 `- [ ] T001 ...` 形式的任务列表（使用 `- [ ]` 复选框语法）',
+      任务包含文件路径格式:
+        '每个任务行必须形如 `- [ ] T001 [KIND:build] [SURFACE:cross-cutting] [路径] 动作 - 预期结果`',
+      任务包含文件清单:
+        '每个任务块必须带 `**文件**：` 清单，并用 `- Create/Modify/Test: `路径`` 列出全部文件',
+      '任务包含 KIND 标记': '每个任务行必须带 `[KIND:build|fix|refactor|review|verify|docs]`',
+      '任务包含 SURFACE 标记':
+        '每个任务行必须带 `[SURFACE:ui|backend|workflow|data|integration|cross-cutting]`',
+      任务正文完整:
+        '上一次输出在中途被截断（半句话 / 缺少收尾章节）；请从头完整输出整份 tasks.md，包含计划中的全部任务、检查点与结尾章节',
+    };
+    const concreteHints = validation.failed
+      .map((name) => ruleHints[name])
+      .filter((hint): hint is string => Boolean(hint));
+    const hintBlock =
+      concreteHints.length > 0
+        ? `\n\n具体修正要求：\n${concreteHints.map((hint, index) => `${index + 1}. ${hint}`).join('\n')}`
+        : '';
+    const retryHint = `\n\n${escalationPrefix}（缺少：${missingItems}）。${hintBlock}\n\n请严格按照模板结构重新输出完整内容，必须包含上述缺失的章节/标记。不要省略任何部分，不要说"见上文"，直接输出完整文档。`;
 
     try {
       currentContent = await retryWithBackoff(() => callLlm(systemPrompt, userMessage + retryHint));
@@ -614,6 +456,13 @@ async function callLlmWithRetry(
   if (!finalValidation.ok) {
     console.warn(
       `[artifact-chain] LLM 经 ${MAX_FORMAT_RETRIES} 轮格式修正后仍不通过校验（缺失：${finalValidation.failed.join('、')}），停止自动规划。`,
+    );
+    const preview =
+      currentContent.length > 4500
+        ? `${currentContent.slice(0, 3500)}\n...（中间省略）...\n${currentContent.slice(-1000)}`
+        : currentContent;
+    logGatewayWarn(
+      `[artifact-chain] 校验失败输出预览（长度 ${currentContent.length}）：\n${preview}`,
     );
     return applyPatches(currentContent, rules);
   }
@@ -786,6 +635,27 @@ async function waitForClarificationAnswers(input: {
 }
 
 export async function runArtifactChain(input: ArtifactChainInput): Promise<ArtifactChainResult> {
+  // handoff 单飞入口：清掉上一个执行遗留的 pending 控制信号。cancel_signal 没有 TTL，
+  // 上次取消 / 级联取消留下的信号若不清掉，会在这里的澄清等待循环（以及后续任何
+  // 新执行）里立即触发 cancelled-by-inbound，导致 pm1 每次刚启动就被取消。
+  try {
+    const discarded = discardPendingControlSignals({
+      toSessionId: input.sessionId,
+      // 只清上一轮遗留；本轮开始前刚写入的取消信号仍要留给澄清等待循环处理。
+      beforeMs: Date.now() - 5_000,
+    });
+    if (discarded > 0) {
+      logGatewayWarn(
+        `[artifact-chain] 清理陈旧团队控制信号 ${discarded} 条（session=${input.sessionId}）`,
+      );
+    }
+  } catch (error) {
+    logGatewayWarn(
+      '[artifact-chain] 清理陈旧团队控制信号失败（不阻塞规划）：',
+      error instanceof Error ? error.message : String(error),
+    );
+  }
+
   const { SPEC_TEMPLATE_SYSTEM_INSTRUCTION } = await import('../../team-phase-c-content/index.js');
   const { PLAN_SYSTEM_INSTRUCTION, TASKS_SYSTEM_INSTRUCTION } =
     await import('../../team-phase-c-content/index.js');
@@ -798,6 +668,18 @@ export async function runArtifactChain(input: ArtifactChainInput): Promise<Artif
       roleLayer: 'pm1',
     });
   };
+
+  // 任务方案（plan / tasks）遵循内置 skill `agentdocs-orchestrator`：
+  // 静态合同已随 PM1 指令给出；这里再把会话 effective skill 中的技能正文追加进系统提示
+  // （技能缺失 / 禁用时仍按静态合同执行，不阻塞规划）。
+  const agentdocsOrchestratorSkillContent = resolveAgentdocsOrchestratorSkillContent(
+    input.sessionId,
+  );
+  const callPlanLlm: ArtifactChainInput['callLlm'] = (systemPrompt, userMessage) =>
+    input.callLlm(
+      buildAgentdocsOrchestratorPlanSystemPrompt(systemPrompt, agentdocsOrchestratorSkillContent),
+      userMessage,
+    );
 
   // ─── Step 1: 生成 spec ────────────────────────────────────────────────────
   setC(SUBSTATES_C.DRAFTING_SPEC);
@@ -839,13 +721,14 @@ export async function runArtifactChain(input: ArtifactChainInput): Promise<Artif
   setC(SUBSTATES_C.SPEC_READY);
 
   // ─── Step 2: grill 多轮澄清（frontier 引擎 + 确认门控，260914·T-12） ──────
-  // 触发：spec 标记了 [NEEDS CLARIFICATION]，或原始/改写意图命中高影响（R3）。
+  // 触发：spec 标记了 [NEEDS CLARIFICATION]，或**用户原始意图**命中高影响（R3）。
+  // 不再检测 rewrittenIntent：那是 interaction-agent 扩写后的长文本，常包含「架构/迁移/方案」
+  // 等词导致 R3 误判，把「换成 Rust」这类明确需求误送进 grill 并卡住用户。
   // 问题来源统一走 agent-core 决策树；网关侧不实现澄清算法（§5.1 SSOT 铁律）。
   const allClarifications = parseClarifications(specContent);
-  const grillTriggered =
-    allClarifications.length > 0 ||
-    shouldGrillIntent(input.sourceIntent) ||
-    shouldGrillIntent(input.rewrittenIntent);
+  const grillIntentText =
+    input.sourceIntent.trim().length > 0 ? input.sourceIntent : input.rewrittenIntent;
+  const grillTriggered = allClarifications.length > 0 || shouldGrillIntent(grillIntentText);
   // 质量评审退回的重规划沿用既有共识，不重复拷问用户。
   const isQualityRevision =
     typeof input.qualityFeedback === 'string' && input.qualityFeedback.trim().length > 0;
@@ -1011,7 +894,7 @@ export async function runArtifactChain(input: ArtifactChainInput): Promise<Artif
 
   const planUserMessage = `基于以下 spec 生成实施计划：\n\n${specContent}${constitutionBlock}${clarificationBlock}${projectContextBlock}`;
   const planContent = await callLlmWithRetry(
-    input.callLlm,
+    callPlanLlm,
     PLAN_SYSTEM_INSTRUCTION,
     planUserMessage,
     PLAN_VALIDATION_RULES,
@@ -1065,7 +948,7 @@ export async function runArtifactChain(input: ArtifactChainInput): Promise<Artif
     : '';
   const tasksUserMessage = `基于以下 plan 和 spec 生成任务清单：\n\nPlan:\n${planContent}\n\nSpec:\n${specContent}${taskStatusBlock}`;
   const tasksContent = await callLlmWithRetry(
-    input.callLlm,
+    callPlanLlm,
     TASKS_SYSTEM_INSTRUCTION,
     tasksUserMessage,
     TASKS_VALIDATION_RULES,
@@ -1177,13 +1060,15 @@ export async function runArtifactChain(input: ArtifactChainInput): Promise<Artif
         '- 如果缺少"包含风险与缓解"：必须添加"## 风险与缓解"表格（表头：风险|缓解措施）',
         '- 如果缺少"包含验收场景实施映射"：必须添加"## 验收场景实施映射"表格（表头：场景编号|实现模块/文件|分层路径|验证方式|交付证据）',
         '- 如果缺少"包含架构守卫"：必须添加"## 架构守卫"章节，列出架构约束条款',
+        '- 如果缺少"包含 agentdocs 工作流章节"：必须补齐"## 任务概览 / ## 现状分析 / ## 方案设计 / ## 实施计划 / ## 验证策略 / ## 非目标"章节',
+        '- 如果缺少"包含复杂度路由结论"：必须在"## 复杂度评估"中写明路由结论 (chosen_mode) 为 Direct / Lightweight / Full orchestration 之一与路由依据 (routing_rationale)',
         '',
         '原始 plan.md：',
         finalPlanContent,
       ].join('\n');
 
       const fixedPlan = await callLlmWithRetry(
-        input.callLlm,
+        callPlanLlm,
         PLAN_SYSTEM_INSTRUCTION,
         planFixPrompt,
         PLAN_VALIDATION_RULES,
@@ -1239,6 +1124,8 @@ export async function runArtifactChain(input: ArtifactChainInput): Promise<Artif
         '修正要求：',
         '- 每个任务标题必须使用"[文件/模块路径] 动作 - 预期结果"格式',
         '- 动作必须是可执行的动词+宾语（如"新增""修复""编写"），不能只是描述性文字',
+        '- 每个任务块必须包含 `**文件**`、`**验收**`、`**依赖**`、`**验证**` 字段；有前置依赖时同时写进任务行 `[DEPS:T001,T002]`，无前置依赖时写 `[DEPS:无]` 并保持 `**依赖**：无` 一致',
+        '- 共享文件（package.json / lockfile / tsconfig / 路由与模块注册表 / index 入口等）只能放进一个显式依赖全部相关并行任务的收口任务；[P] 并行任务的文件清单只写自己独占的业务文件',
         '- 示例：[apps/web/src/pages/login.tsx] 新增登录表单组件 - 用户可输入凭据并提交',
         '',
         '原始 tasks.md：',
@@ -1246,7 +1133,7 @@ export async function runArtifactChain(input: ArtifactChainInput): Promise<Artif
       ].join('\n');
 
       const fixedTasks = await callLlmWithRetry(
-        input.callLlm,
+        callPlanLlm,
         TASKS_SYSTEM_INSTRUCTION,
         fixPrompt,
         TASKS_VALIDATION_RULES,

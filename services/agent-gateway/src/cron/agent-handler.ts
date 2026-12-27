@@ -252,11 +252,27 @@ function buildCronChannelSessionKey(job: CronJobRecord): string {
  */
 function markCronChannelSession(sessionId: string, job: CronJobRecord): void {
   try {
+    const workingFolder = job.working_folder?.trim() ?? '';
+    const setClauses = ["'$.cronJobId', ?", "'$.isCronExecution', 1"];
+    const params: Array<string | number> = [job.id];
+    if (job.bot_id) {
+      setClauses.push("'$.botId', ?");
+      params.push(job.bot_id);
+    }
+    if (workingFolder.length > 0) {
+      setClauses.push("'$.workingDirectory', ?");
+      params.push(workingFolder);
+    }
+    // 复用同一条 cron 渠道会话时同步覆盖 / 清除绑定：任务改绑或解绑工作区后，
+    // 旧 workingDirectory 若残留会让工具继续按上一次的目录执行。
+    let metadataExpr = `json_set(metadata_json, ${setClauses.join(', ')})`;
+    if (workingFolder.length === 0) {
+      metadataExpr = `json_remove(${metadataExpr}, '$.workingDirectory')`;
+    }
+    params.push(sessionId, job.user_id);
     sqliteRun(
-      `UPDATE sessions
-          SET metadata_json = json_set(metadata_json, '$.cronJobId', ?, '$.isCronExecution', 1${job.bot_id ? ", '$.botId', ?" : ''})
-        WHERE id = ? AND user_id = ?`,
-      job.bot_id ? [job.id, job.bot_id, sessionId, job.user_id] : [job.id, sessionId, job.user_id],
+      `UPDATE sessions SET metadata_json = ${metadataExpr} WHERE id = ? AND user_id = ?`,
+      params,
     );
   } catch (error) {
     // 标记失败不影响执行（它只服务未来的清理策略与排查）。

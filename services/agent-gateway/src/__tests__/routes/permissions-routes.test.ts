@@ -211,6 +211,33 @@ describe('过期收敛（软约束）', () => {
   });
 });
 
+describe('待审批列表包含 deciding', () => {
+  it('GET /permissions/pending 返回 deciding 请求（前端展示「正在裁决」而非清掉弹窗）', async () => {
+    seedPendingPermissionRequest('perm-deciding');
+    dbModule.sqliteRun(
+      "UPDATE permission_requests SET status = 'deciding' WHERE id = 'perm-deciding'",
+      [],
+    );
+
+    const app = await buildApp();
+    try {
+      const response = await app.inject({
+        method: 'GET',
+        url: `/sessions/${SESSION_ID}/permissions/pending`,
+        headers: { authorization: bearer(app) },
+      });
+
+      expect(response.statusCode).toBe(200);
+      const requests = response.json().requests as Array<{ requestId: string; status: string }>;
+      expect(requests).toEqual([
+        expect.objectContaining({ requestId: 'perm-deciding', status: 'deciding' }),
+      ]);
+    } finally {
+      await app.close();
+    }
+  });
+});
+
 describe('permissions routes error contracts', () => {
   it('审计写入失败时不保留已批准状态，允许用户安全重试', async () => {
     seedPendingPermissionRequest('perm-audit-failure');

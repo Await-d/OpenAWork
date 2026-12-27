@@ -28,6 +28,7 @@ import { logGatewayWarn } from '../infra/gateway-logger.js';
 import { parseApprovedPermissionResumePayload } from '../permission/permission-contract.js';
 import { markQuestionNotificationsActedByRequestIds } from '../session/notification-store.js';
 import { scheduleComposerQueueAutoRun } from '../session/composer-queue-auto-run.js';
+import { maybeOrchestrateApprovedTeamPlan } from './team-plan-approval.js';
 
 const replyQuestionSchema = z.object({
   requestId: z.string().min(1),
@@ -311,12 +312,15 @@ export async function questionsRoutes(app: FastifyInstance): Promise<void> {
       });
 
       let autoSwitchedDialogueMode: DialogueMode | undefined;
+      let teamPlanOrchestrated = false;
       if (body.status === 'answered') {
+        let planApproved = false;
         if (questionRequest.tool_name === 'ExitPlanMode') {
-          const { planApproved } = updateSessionPlanModeForExitDecision({
+          const decision = updateSessionPlanModeForExitDecision({
             answers: body.answers,
             sessionId,
           });
+          planApproved = decision.planApproved;
           if (planApproved) {
             // 先同步落库，再续跑并返回新模式供 Chat 刷新。
             const autoSwitch = switchSessionDialogueModeToCoding({
@@ -324,6 +328,18 @@ export async function questionsRoutes(app: FastifyInstance): Promise<void> {
               sessionId,
             });
             autoSwitchedDialogueMode = autoSwitch.dialogueMode;
+          }
+          if (planApproved) {
+            teamPlanOrchestrated = maybeOrchestrateApprovedTeamPlan({
+              sessionId,
+              ownerUserId: questionRequest.user_id,
+              requestId: body.requestId,
+              question: {
+                request_payload_json: questionRequest.request_payload_json,
+                questions_json: questionRequest.questions_json,
+                answers: body.answers,
+              },
+            });
           }
         }
         const answeredQuestions = JSON.parse(
@@ -334,7 +350,7 @@ export async function questionsRoutes(app: FastifyInstance): Promise<void> {
           questions: answeredQuestions,
           sessionId,
         });
-        if (resumePayload) {
+        if (resumePayload && !teamPlanOrchestrated) {
           const answerOutput = formatAnsweredQuestionOutput({
             questions: answeredQuestions,
             answers: body.answers,

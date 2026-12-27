@@ -289,6 +289,58 @@ export async function readRemoteBinaryFile(
   return { data: result.data, contentType: contentTypeForPath(remotePath) };
 }
 
+export interface RemoteFileStat {
+  size: number;
+  mtimeMs: number;
+}
+
+/**
+ * 轻量读取远端文件指纹（size + mtime），供文件预览轮询判断是否需要重读。
+ *
+ * 只执行一次 `stat`（不读正文）；GNU/BSD 的 `stat` 参数不同，先试 `-c` 再试
+ * `-f`，都不可用时退回 `wc -c`（mtime 记为 0）。路径统一经 `shellQuoteForExec`
+ * 转义，禁止直接拼进远端 shell。
+ */
+export async function readRemoteFileStat(
+  context: SshRemoteExecutionContext,
+  remotePath: string,
+): Promise<RemoteFileStat> {
+  const quoted = shellQuoteForExec(remotePath);
+  const command = [
+    `if [ -d ${quoted} ]; then exit ${EXEC_EXIT_DIRECTORY}; fi`,
+    `if [ ! -e ${quoted} ]; then exit ${EXEC_EXIT_MISSING}; fi`,
+    `stat -c '%s %Y' ${quoted} 2>/dev/null || stat -f '%z %m' ${quoted} 2>/dev/null || { size=$(wc -c < ${quoted} | tr -d ' ') || exit 1; echo "$size 0"; }`,
+  ].join('; ');
+  const result = await context.proxy.execCommand(command, {
+    timeoutMs: 10_000,
+    maxOutputBytes: 4096,
+  });
+  if (result.timedOut) throw new SshPreviewError(504, SSH_EXEC_TIMEOUT_MESSAGE);
+  if (result.exitCode === EXEC_EXIT_DIRECTORY) {
+    throw new SshPreviewError(400, SSH_PATH_NOT_FILE_MESSAGE);
+  }
+  if (result.exitCode === EXEC_EXIT_MISSING) {
+    throw new SshPreviewError(404, SSH_FILE_NOT_FOUND_MESSAGE);
+  }
+  if (result.exitCode !== 0) {
+    throw new SshPreviewError(
+      500,
+      `远端命令读取文件元数据失败（exit ${result.exitCode}）：${result.stderr.trim() || 'unknown error'}`,
+    );
+  }
+  const firstLine = result.stdout.trim().split('\n')[0] ?? '';
+  const [sizeText, mtimeText] = firstLine.split(/\s+/);
+  const size = Number(sizeText);
+  const mtimeSeconds = Number(mtimeText ?? '0');
+  if (!Number.isFinite(size) || size < 0) {
+    throw new SshPreviewError(500, `远端文件元数据格式无法解析：${firstLine}`);
+  }
+  return {
+    size,
+    mtimeMs: Number.isFinite(mtimeSeconds) ? mtimeSeconds * 1000 : 0,
+  };
+}
+
 /**
  * 远端目录树节点。与 `routes/workspace.ts` 的 `FileTreeNode` 同构，
  * 使 SSH 分支与本地分支共用同一份响应契约（`{ nodes }`）。

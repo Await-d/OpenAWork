@@ -323,4 +323,83 @@ describe('settings MCP route contracts', () => {
       await app.close();
     }
   });
+
+  it('GET/PUT /settings/mcp-workspace-scopes 读写每个 MCP 的工作区可用范围', async () => {
+    const app = await buildApp();
+    try {
+      const initial = await app.inject({
+        method: 'GET',
+        url: '/settings/mcp-workspace-scopes',
+        headers: { authorization: bearer(app) },
+      });
+      expect(initial.statusCode).toBe(200);
+      const initialBody = initial.json<{
+        scopes: Record<string, string[]>;
+        workspaceRoots: string[];
+      }>();
+      expect(initialBody.scopes).toEqual({});
+      expect(initialBody.workspaceRoots.length).toBeGreaterThan(0);
+      const root = initialBody.workspaceRoots[0];
+
+      const put = await app.inject({
+        method: 'PUT',
+        url: '/settings/mcp-workspace-scopes',
+        headers: { authorization: bearer(app) },
+        payload: { scopes: { github: [root], filesystem: [] } },
+      });
+      expect(put.statusCode).toBe(200);
+      const putBody = put.json<{
+        ok: boolean;
+        scopes: Record<string, string[]>;
+        workspaceRoots: string[];
+      }>();
+      expect(putBody.ok).toBe(true);
+      // 空数组 = 全局可用，不落库
+      expect(putBody.scopes).toEqual({ github: [root] });
+      expect(putBody.workspaceRoots).toEqual(initialBody.workspaceRoots);
+
+      const after = await app.inject({
+        method: 'GET',
+        url: '/settings/mcp-workspace-scopes',
+        headers: { authorization: bearer(app) },
+      });
+      expect(after.json<{ scopes: Record<string, string[]> }>().scopes).toEqual({
+        github: [root],
+      });
+
+      const cleared = await app.inject({
+        method: 'PUT',
+        url: '/settings/mcp-workspace-scopes',
+        headers: { authorization: bearer(app) },
+        payload: { scopes: {} },
+      });
+      expect(cleared.statusCode).toBe(200);
+      expect(cleared.json<{ scopes: Record<string, string[]> }>().scopes).toEqual({});
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('PUT /settings/mcp-workspace-scopes 拒绝不在允许列表内的工作区根', async () => {
+    const app = await buildApp();
+    try {
+      const response = await app.inject({
+        method: 'PUT',
+        url: '/settings/mcp-workspace-scopes',
+        headers: { authorization: bearer(app) },
+        payload: { scopes: { github: ['/definitely/not/an/allowed/workspace'] } },
+      });
+      expect(response.statusCode).toBe(400);
+      expect(response.json<{ error: string }>().error).toBe('INVALID_WORKSPACE_ROOT');
+
+      const after = await app.inject({
+        method: 'GET',
+        url: '/settings/mcp-workspace-scopes',
+        headers: { authorization: bearer(app) },
+      });
+      expect(after.json<{ scopes: Record<string, string[]> }>().scopes).toEqual({});
+    } finally {
+      await app.close();
+    }
+  });
 });

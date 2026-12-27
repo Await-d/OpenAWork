@@ -138,12 +138,76 @@ describe('recoverInterruptedHandoffs', () => {
     expect(result).toEqual({ recoveredCount: 0, failedCount: 0, recoveredIds: [], failedIds: [] });
   });
 
+  it('默认重启恢复上限放宽（retry_count=4 不再被 3 轮旧上限判死）', () => {
+    const runningId = createRunningHandoff();
+    dbModule.sqliteRun(`UPDATE handoff_records SET retry_count = 4 WHERE id = ?`, [runningId]);
+    const result = recovery.recoverInterruptedHandoffs();
+    expect(result.recoveredIds).toEqual([runningId]);
+    expect(result.failedIds).toEqual([]);
+    const after = store.getHandoff({ userId: USER_ID, handoffId: runningId });
+    expect(after).toMatchObject({ state: 'pending', retryCount: 5 });
+  });
+
   it('自定义 maxRetry 生效（retry_count >= maxRetry 时直接 failed）', () => {
     const runningId = createRunningHandoff();
     dbModule.sqliteRun(`UPDATE handoff_records SET retry_count = 1 WHERE id = ?`, [runningId]);
 
     const result = recovery.recoverInterruptedHandoffs(1);
     expect(result.failedIds).toEqual([runningId]);
+  });
+
+  it('已派发子任务的 running PM2 父 handoff 重启后保留 running，不重复派发', () => {
+    const pm2 = store.createHandoff({
+      userId: USER_ID,
+      fromSessionId: FROM_SESSION_ID,
+      fromRoleLayer: 'pm1',
+      toRoleLayer: 'pm2',
+    });
+    store.claimHandoff({ handoffId: pm2.id, claimToken: 'tok-pm2-dispatched' });
+    store.startHandoff({
+      handoffId: pm2.id,
+      claimToken: 'tok-pm2-dispatched',
+      toSessionId: TO_SESSION_ID,
+    });
+    dbModule.sqliteRun(`UPDATE handoff_records SET result_json = ? WHERE id = ?`, [
+      JSON.stringify({
+        dispatchedHandoffIds: ['child-1', 'child-2'],
+        qualityReviewPending: true,
+      }),
+      pm2.id,
+    ]);
+
+    const result = recovery.recoverInterruptedHandoffs();
+
+    expect(result.recoveredIds).not.toContain(pm2.id);
+    expect(result.failedIds).not.toContain(pm2.id);
+    const after = store.getHandoff({ userId: USER_ID, handoffId: pm2.id });
+    expect(after).toMatchObject({
+      state: 'running',
+      retryCount: 0,
+      toSessionId: TO_SESSION_ID,
+    });
+  });
+
+  it('尚未派发子任务的 running PM2 handoff 仍回退 pending 重试', () => {
+    const pm2 = store.createHandoff({
+      userId: USER_ID,
+      fromSessionId: FROM_SESSION_ID,
+      fromRoleLayer: 'pm1',
+      toRoleLayer: 'pm2',
+    });
+    store.claimHandoff({ handoffId: pm2.id, claimToken: 'tok-pm2-undispatched' });
+    store.startHandoff({
+      handoffId: pm2.id,
+      claimToken: 'tok-pm2-undispatched',
+      toSessionId: TO_SESSION_ID,
+    });
+
+    const result = recovery.recoverInterruptedHandoffs();
+
+    expect(result.recoveredIds).toContain(pm2.id);
+    const after = store.getHandoff({ userId: USER_ID, handoffId: pm2.id });
+    expect(after).toMatchObject({ state: 'pending', retryCount: 1 });
   });
 });
 

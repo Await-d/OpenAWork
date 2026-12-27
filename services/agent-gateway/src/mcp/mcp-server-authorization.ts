@@ -10,6 +10,13 @@ export interface McpServerAuthorizationTarget {
 
 export interface McpSessionScope {
   readonly allowedServerIds?: readonly string[];
+  /**
+   * 工作区范围限制产生的排除项（只收窄、不放宽）。
+   *
+   * 与 `allowedServerIds` 不同，这里对系统内置 MCP 同样生效：用户显式把某个
+   * server 限定到其它工作区时，连内置项也应从本会话隐藏。
+   */
+  readonly deniedServerIds?: readonly string[];
 }
 
 export class McpServerScopeDeniedError extends Error {
@@ -41,6 +48,10 @@ export function assertMcpServerAllowedForScope(
   scope?: McpSessionScope,
   builtinIds: readonly string[] = BUILTIN_MCP_IDS,
 ): void {
+  if (scope?.deniedServerIds?.includes(server.id)) {
+    throw new McpServerScopeDeniedError(server.id);
+  }
+
   if (scope?.allowedServerIds === undefined) {
     return;
   }

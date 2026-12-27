@@ -24,6 +24,7 @@ import {
   inlineFailureFromUpstreamEvent,
   normalizeUpstreamStreamMaxRetries,
   withUpstreamStreamRetry,
+  type UpstreamStreamContinuation,
 } from './stream-retry-policy.js';
 import { withOpencodeSessionHeader } from './session-affinity.js';
 import { logGatewayWarn } from '../../infra/gateway-logger.js';
@@ -72,6 +73,11 @@ export interface RunUpstreamStreamInput {
   readonly thinking?: ThinkingConfig | ExtendedThinkingConfig;
   readonly litellmProxy?: boolean;
   readonly maxRetries?: number;
+  /**
+   * 固定重试间隔（毫秒）；缺省用 `UPSTREAM_STREAM_RETRY_INTERVAL_MS`。
+   * 仅供测试 / 内部调用覆盖（集成测试传 0 避免真实等待）。
+   */
+  readonly retryIntervalMs?: number;
   readonly onFailure?: (error: Error) => void;
   readonly onFinish?: (info: {
     readonly finishReason: string | undefined;
@@ -637,6 +643,31 @@ export function resolveGenerationFromChatParams(
   return Object.keys(fields).length === 0 ? undefined : OpenCodeLLM.GenerationOptions.make(fields);
 }
 
+/**
+ * 断流续写指令：上一段回复已经流给用户，但被网络中断截断。
+ *
+ * 重试请求会把已输出正文作为 assistant 消息补回（见 `buildUpstreamContinuationMessages`），
+ * 再附这条 user 指令，让模型从中断处接着写——而不是从零重跑导致用户看到两遍答案。
+ */
+export const UPSTREAM_STREAM_CONTINUATION_PROMPT = [
+  '[SYSTEM DIRECTIVE: OPENAWORK - STREAM INTERRUPTED]',
+  '',
+  'Your previous reply was interrupted mid-stream by a network error. The text above is what the user has already seen.',
+  'Continue directly from where it stopped. Do not repeat, restart, or summarise the text that was already sent.',
+  'If the reply was already complete, respond with a brief closing sentence only.',
+].join('\n');
+
+function buildUpstreamContinuationMessages(
+  messages: readonly Message[],
+  partialText: string,
+): Message[] {
+  return [
+    ...messages,
+    OpenCodeLLM.Message.assistant(sanitizeSurrogates(partialText)),
+    OpenCodeLLM.Message.user(UPSTREAM_STREAM_CONTINUATION_PROMPT),
+  ];
+}
+
 export function runUpstreamStream(input: RunUpstreamStreamInput): NativeUpstreamStream {
   const state: RunnerState = {
     ...(input.runId === undefined ? {} : { runId: input.runId }),
@@ -704,48 +735,61 @@ export function runUpstreamStream(input: RunUpstreamStreamInput): NativeUpstream
   const chatParamsOutput: ChatParamsOutput = { options: {} };
   seedChatParamsOutput(generation, chatParamsOutput);
   const cancelled = { value: false };
-  const source = Stream.unwrap(
-    Effect.promise(() =>
-      dispatchChatParams({ sessionID: input.sessionId ?? '', modelId }, chatParamsOutput),
-    ).pipe(
-      Effect.map(() => {
-        const resolvedGeneration = resolveGenerationFromChatParams(chatParamsOutput);
-        const body = input.requestOverrides?.body;
-        const headers = withOpencodeSessionHeader(input.requestOverrides?.headers, {
-          providerType: input.providerType,
-          baseUrl: input.baseURL,
-          sessionId: input.sessionId,
-        });
-        const chunkTimeout = input.httpChunkTimeoutMs;
-        const http =
-          body === undefined && headers === undefined && chunkTimeout === undefined
-            ? undefined
-            : {
-                ...(body === undefined ? {} : { body }),
-                ...(headers === undefined ? {} : { headers }),
-                ...(chunkTimeout === undefined ? {} : { chunkTimeout }),
-              };
-        const request = OpenCodeLLM.LLM.request({
-          model: input.model,
-          ...(system === undefined ? {} : { system }),
-          messages: transformedMessages,
-          tools: toolDeclarations,
-          ...(promptCacheKey === undefined ? {} : { promptCacheKey }),
-          ...(resolvedGeneration === undefined ? {} : { generation: resolvedGeneration }),
-          ...(providerOptions === undefined ? {} : { providerOptions }),
-          ...(input.compactionFullRequest
-            ? { cache: { tools: true, system: true, messages: { tail: 2 as const } } }
-            : {}),
-          ...(http === undefined ? {} : { http }),
-        });
-        return OpenCodeLLM.LLMClient.stream(request).pipe(Stream.provide(nativeStreamLayer));
-      }),
-    ),
-  );
+  /**
+   * 每次订阅（首次请求 / 自动重试）都重新构造请求。
+   *
+   * `continuation` 非空时表示「上一段回复已输出但被网络中断截断」：把已输出正文作为
+   * assistant 消息补回请求尾部，再附一条续写指令，模型从中断处接着写。
+   */
+  const makeSource = (continuation: UpstreamStreamContinuation | undefined) => {
+    const messages =
+      continuation === undefined
+        ? transformedMessages
+        : buildUpstreamContinuationMessages(transformedMessages, continuation.partialText);
+    return Stream.unwrap(
+      Effect.promise(() =>
+        dispatchChatParams({ sessionID: input.sessionId ?? '', modelId }, chatParamsOutput),
+      ).pipe(
+        Effect.map(() => {
+          const resolvedGeneration = resolveGenerationFromChatParams(chatParamsOutput);
+          const body = input.requestOverrides?.body;
+          const headers = withOpencodeSessionHeader(input.requestOverrides?.headers, {
+            providerType: input.providerType,
+            baseUrl: input.baseURL,
+            sessionId: input.sessionId,
+          });
+          const chunkTimeout = input.httpChunkTimeoutMs;
+          const http =
+            body === undefined && headers === undefined && chunkTimeout === undefined
+              ? undefined
+              : {
+                  ...(body === undefined ? {} : { body }),
+                  ...(headers === undefined ? {} : { headers }),
+                  ...(chunkTimeout === undefined ? {} : { chunkTimeout }),
+                };
+          const request = OpenCodeLLM.LLM.request({
+            model: input.model,
+            ...(system === undefined ? {} : { system }),
+            messages,
+            tools: toolDeclarations,
+            ...(promptCacheKey === undefined ? {} : { promptCacheKey }),
+            ...(resolvedGeneration === undefined ? {} : { generation: resolvedGeneration }),
+            ...(providerOptions === undefined ? {} : { providerOptions }),
+            ...(input.compactionFullRequest
+              ? { cache: { tools: true, system: true, messages: { tail: 2 as const } } }
+              : {}),
+            ...(http === undefined ? {} : { http }),
+          });
+          return OpenCodeLLM.LLMClient.stream(request).pipe(Stream.provide(nativeStreamLayer));
+        }),
+      ),
+    );
+  };
   const retriedSource = withUpstreamStreamRetry(
-    source,
+    makeSource,
     normalizeUpstreamStreamMaxRetries(input.maxRetries),
     inlineFailureFromUpstreamEvent,
+    input.retryIntervalMs,
   );
   let translated: NativeUpstreamStream = retriedSource.pipe(
     Stream.flatMap((event) => Stream.fromIterable(mapper(event))),

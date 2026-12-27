@@ -14,6 +14,7 @@ import {
   recordFileBaseline,
   refreshFileBaseline,
 } from '../session/session-file-conflict-guard.js';
+import { assertExecutorWriteAllowed } from '../session/executor-write-scope-guard.js';
 import {
   assertSessionWorkingDirectory,
   assertSessionWorkspacePath,
@@ -1419,6 +1420,7 @@ export async function executeWorkspaceWriteFile(
   },
 ): Promise<z.infer<typeof workspaceWriteFileOutputSchema>> {
   const safePath = assertWritableWorkspacePath(pickPathInput(input), 'file', options?.sessionId);
+  assertExecutorWriteAllowed({ sessionId: options?.sessionId, filePath: safePath });
   await ensureIgnoreRulesLoadedForPath(safePath);
   await assertFile(safePath, 'read');
   await assertFileWriteBaseline({
@@ -1527,6 +1529,7 @@ export async function executeWorkspaceCreateFile(
   sessionId?: string,
 ): Promise<z.infer<typeof workspaceCreateFileOutputSchema>> {
   const safePath = assertWritableWorkspacePath(input.path, 'file', sessionId);
+  assertExecutorWriteAllowed({ sessionId, filePath: safePath });
   await ensureIgnoreRulesLoadedForPath(safePath);
   const parentPath = resolve(join(safePath, '..'));
   await ensureParentDirectoryForCreate(parentPath);
@@ -1568,6 +1571,7 @@ export async function executeWorkspaceCreateDirectory(
   sessionId?: string,
 ): Promise<z.infer<typeof workspaceCreateDirectoryOutputSchema>> {
   const safePath = assertWritableWorkspacePath(input.path, 'directory', sessionId);
+  assertExecutorWriteAllowed({ sessionId, filePath: safePath, targetKind: 'directory' });
   await ensureIgnoreRulesLoadedForPath(safePath);
   const parentPath = resolve(join(safePath, '..'));
   await assertExistingParentDirectory(parentPath);
@@ -1630,6 +1634,7 @@ export async function executeWorkspaceReviewRevert(
   // `git restore` 回 HEAD，把用户收紧过的保护规则整段抹掉——与「持久化提权」同构。
   // 路由版同一动作（`POST /workspace/review/revert`）早已守卫，两条路径必须同口径。
   assertNotPolicyFilePath('file', absoluteFilePath);
+  assertExecutorWriteAllowed({ sessionId, filePath: absoluteFilePath });
 
   await assertFileWriteBaseline({
     sessionId,

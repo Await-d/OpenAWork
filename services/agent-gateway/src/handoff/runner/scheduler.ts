@@ -102,7 +102,16 @@ export class InProcessScheduler implements BackgroundTaskScheduler {
   schedule(input: ScheduledTaskInput): ScheduledTaskSnapshot {
     const existing = this.tasks.get(input.id);
     if (existing) {
-      return cloneSnapshot(existing.snapshot);
+      const status = existing.snapshot.status;
+      // 运行中 / 排队中 / 暂停中的同 id 任务：重复 schedule 仍是 noop（幂等）。
+      // 但已进入终态（completed / failed / cancelled）的记录必须允许同 id 重跑：
+      // 自动重试（retryRunningHandoffById）会把同一个 handoff 重新 claim 并再次
+      // 以 `handoff:<id>` 调度，旧实现直接返回终态快照导致 runner 永远不再启动，
+      // handoff 永久卡在 running（PM2 质量退回后的自动 redispatch 就走这条路径）。
+      if (status !== 'completed' && status !== 'failed' && status !== 'cancelled') {
+        return cloneSnapshot(existing.snapshot);
+      }
+      this.tasks.delete(input.id);
     }
 
     const snapshot: ScheduledTaskSnapshot = {

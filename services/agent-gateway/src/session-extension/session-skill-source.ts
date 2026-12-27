@@ -5,7 +5,7 @@
  *
  * 1. **支持已配置注册源、`github:` / `claude-marketplace:` 前缀与 `local:<目录路径>` 技能**
  *    （与 HTTP 安装同一条解析链 `resolveSpecialSkillInstall`）。本地目录仍受工作区路径
- *    边界校验：只能安装已配置工作区范围内的目录，且需存在合法的 `skill.yaml`。
+ *    边界校验：只能安装已配置工作区范围内的目录，且需存在合法的 `skill.yaml` 或 `SKILL.md`。
  * 2. **不承诺「脚本与依赖已部署」。** 现有安装链拿到的是 manifest（`SkillManifest`
  *    只有 capabilities / permissions / mcp / references），并不会把 skill 仓库里的
  *    文件解压到某个可执行目录。声明了 `references`（需要读本地文件）或内嵌 stdio

@@ -55,6 +55,32 @@ describe('permission grants store', () => {
     expect(grants.findMatchingPermissionGrant(USER_ID, 'bash', 'git status')).toBeNull();
   });
 
+  it('多语句命令按逐段 grant 合并覆盖（每段各命中一条）', () => {
+    grants.upsertPermissionGrant({
+      userId: USER_ID,
+      toolName: 'bash',
+      scope: 'journalctl --user *',
+    });
+    grants.upsertPermissionGrant({ userId: USER_ID, toolName: 'bash', scope: 'grep -E *' });
+    grants.upsertPermissionGrant({ userId: USER_ID, toolName: 'bash', scope: 'tail *' });
+
+    expect(
+      grants.findMatchingPermissionGrant(
+        USER_ID,
+        'bash',
+        "journalctl --user -u svc | grep -E 'Started' | tail -40",
+      ),
+    ).not.toBeNull();
+    // 缺一段的 pattern 时不覆盖。
+    expect(
+      grants.findMatchingPermissionGrant(
+        USER_ID,
+        'bash',
+        "journalctl --user -u svc | grep -E 'Started' | head -20",
+      ),
+    ).toBeNull();
+  });
+
   it('survives deletion of the granting session', () => {
     grants.upsertPermissionGrant({ userId: USER_ID, toolName: 'bash', scope: 'ls *' });
 

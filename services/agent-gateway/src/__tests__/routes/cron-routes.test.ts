@@ -78,6 +78,50 @@ describe('cron routes', () => {
     await app.close();
   });
 
+  it('working_folder 必须是绝对路径，可创建绑定并通过 PATCH 解绑', async () => {
+    const app = await buildApp();
+    const invalid = await app.inject({
+      method: 'POST',
+      url: '/cron/jobs',
+      headers: { authorization: bearer(app) },
+      payload: {
+        name: '坏工作区',
+        prompt: 'p',
+        schedule_kind: 'every',
+        schedule_every: 60000,
+        working_folder: 'relative/path',
+      },
+    });
+    expect(invalid.statusCode).toBe(400);
+    expect(invalid.json()).toMatchObject({ code: 'invalid_cron_job' });
+
+    const created = await app.inject({
+      method: 'POST',
+      url: '/cron/jobs',
+      headers: { authorization: bearer(app) },
+      payload: {
+        name: '绑定工作区',
+        prompt: 'p',
+        schedule_kind: 'every',
+        schedule_every: 60000,
+        working_folder: '/tmp/openawork-cron-workspace',
+      },
+    });
+    expect(created.statusCode).toBe(201);
+    const job = created.json().job as { id: string; working_folder: string | null };
+    expect(job.working_folder).toBe('/tmp/openawork-cron-workspace');
+
+    const cleared = await app.inject({
+      method: 'PATCH',
+      url: `/cron/jobs/${job.id}`,
+      headers: { authorization: bearer(app) },
+      payload: { working_folder: null },
+    });
+    expect(cleared.statusCode).toBe(200);
+    expect(cleared.json().job.working_folder).toBeNull();
+    await app.close();
+  });
+
   it('共享 PATCH 契约不补默认值并忽略不可写所有权字段', async () => {
     const { scheduledTaskCreateInputSchema, scheduledTaskUpdateInputSchema } =
       await import('@openAwork/shared');

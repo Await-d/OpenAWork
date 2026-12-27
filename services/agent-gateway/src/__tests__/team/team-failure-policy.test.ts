@@ -130,6 +130,39 @@ describe('deriveQualityReviewDisposition', () => {
       severity: 'error',
     });
   });
+
+  it('提供 qualityReviewRound 时独立计数：不再被 retry_count/globalEscalationRound 提前耗尽', () => {
+    expect(
+      deriveQualityReviewDisposition({
+        escalationRound: 4,
+        globalEscalationRound: 4,
+        qualityReviewRound: 0,
+        qualityIssues: [],
+        qualityReviewPassed: true,
+        specIssues: ['AC-6 未覆盖'],
+        specReviewPassed: false,
+      }),
+    ).toMatchObject({
+      action: 'return-to-c',
+      code: 'quality-review-return-to-c',
+    });
+  });
+
+  it('qualityReviewRound 达到 4 轮时升级给用户', () => {
+    expect(
+      deriveQualityReviewDisposition({
+        escalationRound: 0,
+        qualityReviewRound: 4,
+        qualityIssues: [],
+        qualityReviewPassed: true,
+        specIssues: ['AC-6 未覆盖'],
+        specReviewPassed: false,
+      }),
+    ).toMatchObject({
+      action: 'escalate-to-user',
+      code: 'quality-review-escalate-to-user',
+    });
+  });
 });
 
 describe('deriveTeamRuntimeHealth', () => {

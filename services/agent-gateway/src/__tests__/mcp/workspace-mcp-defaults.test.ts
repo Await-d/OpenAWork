@@ -34,10 +34,16 @@ vi.mock('../../infra/gateway-logger.js', () => ({
 // `session-workspace-resolution.js`，否则会把 `workspace-paths` 拉进所有 mock 了
 // `infra/db.js` 的既有测试）。这里用替身验证「显式声明时不调用」。
 import {
+  MCP_WORKSPACE_SCOPES_KEY,
+  readMcpWorkspaceScopes,
   readWorkspaceMcpDefaults,
   resolveSessionMcpAllowlist,
   resolveSessionMcpAllowlistForSession,
+  resolveSessionMcpPolicy,
+  resolveSessionMcpPolicyForSession,
+  resolveWorkspaceScopeDeniedServerIds,
   WORKSPACE_MCP_DEFAULTS_KEY,
+  writeMcpWorkspaceScopes,
   writeWorkspaceMcpDefaults,
 } from '../../mcp/workspace-mcp-defaults.js';
 
@@ -243,5 +249,126 @@ describe('workspace MCP defaults 读写', () => {
     settings.set(`${USER}::${WORKSPACE_MCP_DEFAULTS_KEY}`, '{not json');
     writeWorkspaceMcpDefaults(USER, ROOT, ['github']);
     expect(readWorkspaceMcpDefaults(USER, ROOT)).toEqual(['github']);
+  });
+});
+
+describe('MCP 工作区可用范围（scopes）', () => {
+  it('写入后可读回，空数组条目被剔除（等价全局）', () => {
+    writeMcpWorkspaceScopes(USER, {
+      github: ['/workspace/project-a', '/workspace/project-a/', ''],
+      filesystem: [],
+    });
+    expect(readMcpWorkspaceScopes(USER)).toEqual({
+      github: ['/workspace/project-a'],
+    });
+  });
+
+  it('没有配置时返回空对象（全部全局可用）', () => {
+    expect(readMcpWorkspaceScopes(USER)).toEqual({});
+  });
+
+  it('坏 JSON 降级为空对象而不是抛错', () => {
+    settings.set(`${USER}::${MCP_WORKSPACE_SCOPES_KEY}`, '{not json');
+    expect(readMcpWorkspaceScopes(USER)).toEqual({});
+  });
+
+  it('resolveWorkspaceScopeDeniedServerIds 按工作区过滤，未命中与空工作区都排除', () => {
+    const scopes = {
+      github: ['/workspace/project-a'],
+      xhs: ['/workspace/project-b'],
+    };
+    expect(resolveWorkspaceScopeDeniedServerIds(scopes, '/workspace/project-a')).toEqual(['xhs']);
+    expect(resolveWorkspaceScopeDeniedServerIds(scopes, '/workspace/project-b')).toEqual([
+      'github',
+    ]);
+    expect(resolveWorkspaceScopeDeniedServerIds(scopes, null)).toEqual(['github', 'xhs']);
+    expect(resolveWorkspaceScopeDeniedServerIds({}, '/workspace/project-a')).toEqual([]);
+  });
+
+  it('resolveSessionMcpPolicyForSession 在未声明时叠加范围限制', () => {
+    writeMcpWorkspaceScopes(USER, { github: ['/workspace/project-a'] });
+    const allowedWorkspace = resolveSessionMcpPolicyForSession({
+      explicit: undefined,
+      isTeamSession: false,
+      userId: USER,
+      resolveWorkspaceRoot: () => '/workspace/project-a',
+    });
+    expect(allowedWorkspace).toEqual({});
+
+    const deniedWorkspace = resolveSessionMcpPolicyForSession({
+      explicit: undefined,
+      isTeamSession: false,
+      userId: USER,
+      resolveWorkspaceRoot: () => '/workspace/project-b',
+    });
+    expect(deniedWorkspace).toEqual({ deniedServerIds: ['github'] });
+  });
+
+  it('会话显式声明时忽略工作区范围限制（显式绑定优先）', () => {
+    writeMcpWorkspaceScopes(USER, { github: ['/workspace/project-a'] });
+    expect(
+      resolveSessionMcpPolicyForSession({
+        explicit: ['github'],
+        isTeamSession: false,
+        userId: USER,
+        resolveWorkspaceRoot: () => '/workspace/project-b',
+      }),
+    ).toEqual({ allowedServerIds: ['github'] });
+  });
+
+  it('范围限制不会放宽团队最小授权', () => {
+    writeMcpWorkspaceScopes(USER, { github: ['/workspace/project-a'] });
+    expect(
+      resolveSessionMcpPolicyForSession({
+        explicit: undefined,
+        isTeamSession: true,
+        userId: USER,
+        resolveWorkspaceRoot: () => '/workspace/project-a',
+      }),
+    ).toEqual({ allowedServerIds: [] });
+  });
+
+  it('工作区解析不到时，被限定到具体工作区的 server 一律排除', () => {
+    writeMcpWorkspaceScopes(USER, { github: ['/workspace/project-a'] });
+    expect(
+      resolveSessionMcpPolicyForSession({
+        explicit: undefined,
+        isTeamSession: false,
+        userId: USER,
+        resolveWorkspaceRoot: () => null,
+      }),
+    ).toEqual({ deniedServerIds: ['github'] });
+  });
+
+  it('旧工作区白名单与范围限制可以叠加（限制只收窄）', () => {
+    writeWorkspaceMcpDefaults(USER, ROOT, ['github', 'filesystem']);
+    writeMcpWorkspaceScopes(USER, { github: ['/workspace/project-b'] });
+    expect(
+      resolveSessionMcpPolicyForSession({
+        explicit: undefined,
+        isTeamSession: false,
+        userId: USER,
+        resolveWorkspaceRoot: () => ROOT,
+      }),
+    ).toEqual({ allowedServerIds: ['github', 'filesystem'], deniedServerIds: ['github'] });
+  });
+
+  it('纯函数版本支持无 userId 的回退路径', () => {
+    expect(
+      resolveSessionMcpPolicy({
+        explicit: undefined,
+        workspaceDefaults: [],
+        deniedServerIds: [],
+        isTeamSession: true,
+      }),
+    ).toEqual({ allowedServerIds: [] });
+    expect(
+      resolveSessionMcpPolicy({
+        explicit: undefined,
+        workspaceDefaults: [],
+        deniedServerIds: [],
+        isTeamSession: false,
+      }),
+    ).toEqual({});
   });
 });

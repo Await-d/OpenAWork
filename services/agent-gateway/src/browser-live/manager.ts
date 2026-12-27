@@ -17,6 +17,41 @@ import { resolveGatewayDataDir } from '../infra/storage-paths.js';
 
 const DEFAULT_BROWSER_LIVE_IDLE_TTL_MS = 120_000;
 
+/**
+ * 状态接口等待可用性探测的墙钟上限（毫秒）。
+ *
+ * 探针内部已有单候选 / 整体超时；这里再兜一层，保证任何注入探针或动态 import 卡住
+ * 时 `/browser-live/status` 与 `/desktop-automation/status` 仍能及时返回（前端请求
+ * 20s 超时会把它折叠成「网络异常」）。
+ */
+const DEFAULT_AVAILABILITY_PROBE_TIMEOUT_MS = 3_000;
+
+class AvailabilityProbeTimeoutError extends Error {
+  constructor(timeoutMs: number) {
+    super(`browser availability probe timed out after ${timeoutMs}ms`);
+    this.name = 'AvailabilityProbeTimeoutError';
+  }
+}
+
+async function withAvailabilityTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    return await promise;
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new AvailabilityProbeTimeoutError(timeoutMs)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
+}
+
 /** 与路由层错误分类器共享的契约字符串（disabled runtime）。 */
 export const BROWSER_LIVE_DISABLED_MESSAGE = 'browser live view is disabled in this runtime';
 
@@ -312,6 +347,8 @@ export interface BrowserLiveProbeResultLike {
   expectedRevision: string | null;
   reason: BrowserLiveProbeReasonLike;
   installable: boolean;
+  /** `probe-failed` 时的原始错误消息（只写日志，不下发前端）。 */
+  detail?: string;
 }
 
 /** 只声明网关会主动注入的启动项（`LaunchOptions` 的子集）。 */
@@ -373,6 +410,8 @@ export interface BrowserLiveManagerOptions {
   createSession?: BrowserLiveSessionFactory;
   /** 测试注入用；缺省时惰性 import 真实的 Playwright 可用性探针。 */
   probeBrowserAvailability?: BrowserLiveProbeLike;
+  /** 可用性探测墙钟上限（毫秒）；`<= 0` 关闭超时。 */
+  availabilityTimeoutMs?: number;
 }
 
 interface BrowserLiveModule {
@@ -423,6 +462,7 @@ class BrowserLiveManagerImpl implements BrowserLiveManager {
   private readonly profileDir: string | null;
   private readonly createSession: BrowserLiveSessionFactory | null;
   private readonly probeBrowserAvailability: BrowserLiveProbeLike | null;
+  private readonly availabilityTimeoutMs: number;
   private readonly entries = new Map<string, LiveSessionEntry>();
   private readonly creating = new Map<string, Promise<LiveSessionEntry>>();
 
@@ -434,6 +474,8 @@ class BrowserLiveManagerImpl implements BrowserLiveManager {
     this.profileDir = options.profileDir?.trim() || null;
     this.createSession = options.createSession ?? null;
     this.probeBrowserAvailability = options.probeBrowserAvailability ?? null;
+    this.availabilityTimeoutMs =
+      options.availabilityTimeoutMs ?? DEFAULT_AVAILABILITY_PROBE_TIMEOUT_MS;
   }
 
   async availability(): Promise<BrowserLiveAvailability> {
@@ -446,8 +488,36 @@ class BrowserLiveManagerImpl implements BrowserLiveManager {
       };
     }
 
-    const probe = await this.probeBrowser();
+    let probe: BrowserLiveProbeResultLike;
+    try {
+      probe = await withAvailabilityTimeout(this.probeBrowser(), this.availabilityTimeoutMs);
+    } catch (error) {
+      // 探测失败（动态 import 失败 / 注入探针抛错 / 墙钟超时）不能把状态接口拖成 500
+      // 或无限挂起；返回结构化 probe-failed，前端按既有 reason 提示处理。
+      logGatewayWarn('[browser-live] availability probe failed', {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return {
+        available: false,
+        engine: null,
+        screencast: false,
+        reason: 'probe-failed',
+        installable: false,
+        source: null,
+        expectedRevision: null,
+        executablePath: null,
+      };
+    }
+
     if (!probe.available) {
+      if (probe.reason === 'probe-failed') {
+        logGatewayWarn('[browser-live] browser availability probe failed', {
+          reason: probe.reason,
+          source: probe.source,
+          executablePath: probe.executablePath,
+          detail: probe.detail ?? null,
+        });
+      }
       return {
         available: false,
         engine: probe.executablePath ? 'chromium' : null,
@@ -660,12 +730,18 @@ export function createBrowserLiveManager(options: BrowserLiveManagerOptions): Br
 /**
  * 实时预览是否启用。
  *
- * `OPENAWORK_BROWSER_LIVE` 是专用开关；`DESKTOP_AUTOMATION` 保留为兼容别名——
- * 桌面端 sidecar 一直用它注入，不能移除。两者分开后，Web / 服务器部署可以只开
- * 实时预览，而不顺带把 `desktop_automation` 工具暴露给 Agent。
+ * `DESKTOP_AUTOMATION` 默认开启（显式设置为 `0` 或非 `1` 值可关闭），并作为兼容别名
+ * 连带启用实时预览；`OPENAWORK_BROWSER_LIVE=1` 是专用开关，可在 `DESKTOP_AUTOMATION=0`
+ * 时只开启实时预览而不暴露 `desktop_automation` 工具。
  */
 export function isBrowserLiveEnabled(env: Readonly<Record<string, string | undefined>>): boolean {
-  return env['OPENAWORK_BROWSER_LIVE'] === '1' || env['DESKTOP_AUTOMATION'] === '1';
+  if (env['OPENAWORK_BROWSER_LIVE'] === '1') {
+    return true;
+  }
+  const desktopAutomation = env['DESKTOP_AUTOMATION'];
+  return (
+    desktopAutomation === undefined || desktopAutomation.trim() === '' || desktopAutomation === '1'
+  );
 }
 
 /** 当前进程是否启用了实时预览运行环境（单例 `browserLiveManager` 的 gate 入口）。 */

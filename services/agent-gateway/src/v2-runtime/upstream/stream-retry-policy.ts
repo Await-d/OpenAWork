@@ -1,4 +1,4 @@
-import { Duration, Effect, Schedule, Stream } from 'effect';
+import { Duration, Effect, Stream } from 'effect';
 import * as OpenCodeLLM from '@openAwork/opencode-llm';
 import { classifyUpstreamError } from '../../provider/retry-classify.js';
 import {
@@ -37,13 +37,36 @@ export const NO_VISIBLE_OUTPUT_EXTRA_RETRIES = 1;
  * **为什么必须区分**：旧实现把「收到任意上游事件」当成「已经产出」，于是
  * 「响应头 200 → 先发 `step-start` → 随即 504 / 断流」这种最典型的中转故障
  * 会被判成「已产出」，一个 token 都没显示却直接放弃重试（现场：`HTTP 504:
- * 网络波动请继续任务` 必须在用户面前弹出，而上游只是抖了一下）。边界事件置位
- * 不影响「真的吐过内容就不再重试」这条硬约束——重试仍会重复可见内容，那才是
- * 必须避免的。
+ * 网络波动请继续任务` 必须在用户面前弹出，而上游只是抖了一下）。
+ *
+ * 可见输出出现之后不再「原样重跑」：那会让用户看到两遍答案、工具被执行两次。
+ * 现在的做法见 `withUpstreamStreamRetry`：纯文本输出走**续写重试**；工具入参未定稿
+ * （`tool-input-*`）时缓冲丢弃后重试，已定稿的工具调用（`tool-call`）之后保持不重试。
  */
 const VISIBLE_UPSTREAM_EVENT_TYPES: ReadonlySet<string> = new Set([
   'text-delta',
   'reasoning-delta',
+  'tool-input-delta',
+  'tool-call',
+  'tool-result',
+  'tool-error',
+  'tool-input-error',
+]);
+
+/**
+ * 工具调用相关事件（**已提交给下游**之后不可续写）。
+ *
+ * 一旦这类事件已经流给下游，失败就不再重试：半截工具入参 JSON 无法让模型「接着
+ * 写」（重新生成会让同一个工具调用出现两次，工具可能被执行两次）；`tool-call` /
+ * `tool-result` 之后重跑同样会重复工具卡片。
+ *
+ * 注意：`tool-input-start` / `tool-input-delta` / `tool-input-end` 在 `tool-call`
+ * 定稿之前会被 `withUpstreamStreamRetry` **缓冲**，不算「已提交」——定稿前断流
+ * 可以把它们整段丢弃后重试（见 `isToolInputUpstreamEvent`）；只有冲刷给下游之后
+ * 才由本判据阻止重试。
+ */
+const TOOL_ACTIVITY_UPSTREAM_EVENT_TYPES: ReadonlySet<string> = new Set([
+  'tool-input-start',
   'tool-input-delta',
   'tool-call',
   'tool-result',
@@ -61,6 +84,52 @@ export function isVisibleUpstreamEvent(event: unknown): boolean {
   if (event === null || typeof event !== 'object') return false;
   const type = (event as { readonly type?: unknown }).type;
   return typeof type === 'string' && VISIBLE_UPSTREAM_EVENT_TYPES.has(type);
+}
+
+/** 该上游事件是否属于工具调用相关事件（已提交给下游后不可续写）。 */
+export function isToolActivityUpstreamEvent(event: unknown): boolean {
+  if (event === null || typeof event !== 'object') return false;
+  const type = (event as { readonly type?: unknown }).type;
+  return typeof type === 'string' && TOOL_ACTIVITY_UPSTREAM_EVENT_TYPES.has(type);
+}
+
+/**
+ * 工具入参「未定稿」事件：开始 / 增量 / 结束。
+ *
+ * 在 `tool-call`（入参 JSON 解析完成）到达之前，这些事件只缓冲在重试层内部，
+ * 不发给下游。上游在生成工具入参途中断流（现场：`504: 上游流式响应长时间无数据
+ * 返回，已终止本次请求` 就发生在 `tool-input-delta` 之后）时，重试可以把它们整段
+ * 丢弃——既不会留下半截入参的幽灵工具调用，也不会让重试后的工具调用出现两次。
+ */
+const TOOL_INPUT_UPSTREAM_EVENT_TYPES: ReadonlySet<string> = new Set([
+  'tool-input-start',
+  'tool-input-delta',
+  'tool-input-end',
+]);
+
+export function isToolInputUpstreamEvent(event: unknown): boolean {
+  if (event === null || typeof event !== 'object') return false;
+  const type = (event as { readonly type?: unknown }).type;
+  return typeof type === 'string' && TOOL_INPUT_UPSTREAM_EVENT_TYPES.has(type);
+}
+
+/**
+ * 取 `text-delta` 携带的文本增量（只有它构成续写用的「已输出正文」）。
+ *
+ * 思考（`reasoning-delta`）不参与续写上下文：思维链块带签名 / 加密元数据，不能
+ * 安全地作为 assistant 消息回灌；正文为空时按原请求重试即可。
+ */
+export function extractUpstreamTextDelta(event: unknown): string | undefined {
+  if (event === null || typeof event !== 'object') return undefined;
+  const record = event as { readonly type?: unknown; readonly text?: unknown };
+  if (record.type !== 'text-delta') return undefined;
+  return typeof record.text === 'string' ? record.text : undefined;
+}
+
+/** 终止事件（`finish`）之后流在语义上已完成，不再重试。 */
+export function isTerminalUpstreamEvent(event: unknown): boolean {
+  if (event === null || typeof event !== 'object') return false;
+  return (event as { readonly type?: unknown }).type === 'finish';
 }
 
 export function normalizeUpstreamStreamMaxRetries(value: number | undefined): number {
@@ -133,7 +202,9 @@ function isDeterministicProviderFailure(input: {
  * 放开策略：不再把协议层的 `retryable === false` 当成短路条件 —— 兼容网关 / 中转
  * 经常把 504、超时、断流这类瞬时失败默认标成 false。现在只有
  * `isDeterministicProviderFailure` 判定的确定性失败保持原路径，其余流内错误一律
- * 可重试。真正阻止重复输出的仍是上层 `hasVisibleOutput` 硬约束。
+ * 可重试。真正阻止重复输出的是上层 `withUpstreamStreamRetry` 的续写策略：
+ * 已定稿的工具调用（`tool-call`）之后不重试（未定稿的工具入参在重试时丢弃），
+ * 纯文本输出则带着已输出正文续写。
  */
 export function inlineFailureFromUpstreamEvent(event: unknown): OpenCodeLLM.LLMError | undefined {
   if (event === null || typeof event !== 'object') return undefined;
@@ -161,49 +232,154 @@ export function inlineFailureFromUpstreamEvent(event: unknown): OpenCodeLLM.LLME
 }
 
 /**
+ * 一次「可见输出之后」的续写重试所需的上下文。
+ *
+ * `partialText` 是已经流给用户的可见正文（只取 `text-delta`，按到达顺序拼接）。
+ * 重试时把它作为 assistant 消息补回请求，再附一条续写指令，让模型从中断处接着写，
+ * 而不是从零重新生成（从零重跑会让用户看到两遍答案，工具还可能被执行两次）。
+ */
+export interface UpstreamStreamContinuation {
+  readonly partialText: string;
+}
+
+/**
  * 把「上游流」包成「失败可重试」的流。
  *
- * 重试**只在两种条件同时成立**时发生：
- * 1. 错误可重试（5xx / 429 / 连接阶段传输失败 / 流内非确定性 `provider-error`）；
- * 2. 本次订阅还没有产出**可见内容**（`isVisibleUpstreamEvent`）。
+ * 重试在以下条件同时成立时发生：
+ * 1. 错误可重试（5xx / 429 / 连接与读流阶段传输失败 / 流内非确定性 `provider-error`）；
+ * 2. 还没有收到 `finish`（终止事件之后重试没有意义）；
+ * 3. 重试预算未用完：基础次数 `maxRetries`，从未产出可见输出时额外给
+ *    `NO_VISIBLE_OUTPUT_EXTRA_RETRIES` 次（见该常量注释）。
  *
- * 第 2 条是硬约束，不是优化：流一旦吐过正文 / 思考 / 工具调用，重跑会把同一段内容
- * 再输出一遍（用户看到两遍答案，且工具可能被执行两次）。所以「已产出」之后无论
- * 错误多可重试都直接收尾，交给用户点「重试」。
+ * 已经产出可见输出之后的处理（关键）：
+ * - **纯文本输出**（没有工具调用相关事件）：走「续写重试」——`makeSource` 收到
+ *   `{ partialText }`，把已输出的正文作为 assistant 消息 + 一条续写指令重新请求，
+ *   模型从中断处接着写；事件继续流进同一条流，客户端只会看到文字接上，不会看到
+ *   两遍答案。
+ * - **工具入参只流了一半**（`tool-input-start` / `tool-input-delta` / `tool-input-end`
+ *   之后、`tool-call` 之前失败）：这些事件在 `tool-call` 定稿前只缓冲在重试层内部、
+ *   不发给下游，失败时整段丢弃后照常重试（已输出正文走续写重试）——不会留下半截
+ *   入参的幽灵工具调用，也不会让工具被执行两次。
+ * - **已定稿的工具调用之后**（`tool-call` 已到达并冲刷给下游，或 `tool-result` /
+ *   `tool-error` / `tool-input-error` 已出现）：不重试。重跑会让同一个工具调用出现
+ *   两次（可能被执行两次）。
+ * - **只输出过思考**（`reasoning-delta`，还没有正文）：没有可续写的正文，按原请求重试。
  *
  * `maxRetries` 是设置项给出的**基础**次数；「零可见输出」时额外再给
  * `NO_VISIBLE_OUTPUT_EXTRA_RETRIES` 次（见该常量注释）。`maxRetries <= 0` 表示
  * 用户显式关掉了重试，此时连额外次数也不给——显式关闭优先于产品默认。
+ *
+ * `retryIntervalMs` 默认 `UPSTREAM_STREAM_RETRY_INTERVAL_MS`（固定间隔），仅供
+ * 测试 / 内部调用覆盖（集成测试用 0 避免真实等待）。
  */
 export function withUpstreamStreamRetry<A, E, R>(
-  source: Stream.Stream<A, E, R>,
+  makeSource: (continuation: UpstreamStreamContinuation | undefined) => Stream.Stream<A, E, R>,
   maxRetries: number,
   inlineFailureFrom?: (event: A) => E | undefined,
+  retryIntervalMs: number = UPSTREAM_STREAM_RETRY_INTERVAL_MS,
 ): Stream.Stream<A, E, R> {
-  if (maxRetries <= 0) return source;
+  if (maxRetries <= 0) return makeSource(undefined);
 
-  const hasVisibleOutput = { value: false };
-  const totalRetries = maxRetries + NO_VISIBLE_OUTPUT_EXTRA_RETRIES;
+  const state = {
+    /** 跨尝试累积的可见正文（续写请求里的 assistant 内容）。 */
+    accumulatedText: '',
+    /** 是否曾经产出过可见输出（跨尝试）。 */
+    everVisible: false,
+    /** 当前尝试是否已把工具调用相关事件提交给下游（提交后不可续写）。 */
+    attemptToolActivity: false,
+    /** 是否已经收到 `finish`：收到后流逻辑上已完成，不再重试。 */
+    sawFinish: false,
+    /** 已消耗的重试次数。 */
+    retriesUsed: 0,
+  };
 
-  const retrySchedule = Schedule.max([
-    Schedule.spaced(Duration.millis(UPSTREAM_STREAM_RETRY_INTERVAL_MS)),
-    Schedule.recurs(totalRetries),
-  ]).pipe(
-    Schedule.while(({ input }) => !hasVisibleOutput.value && isRetryableUpstreamStreamError(input)),
-  );
+  const retryBudget = (): number =>
+    maxRetries + (state.everVisible ? 0 : NO_VISIBLE_OUTPUT_EXTRA_RETRIES);
 
-  const tracked = source.pipe(
-    Stream.mapEffect((event) => {
-      // 流内 `provider-error` 必须转成 Effect 失败，否则它会作为「正常结束的流」
-      // 直接变成终态错误块，重试层完全看不到这次失败。
-      const inlineFailure = hasVisibleOutput.value ? undefined : inlineFailureFrom?.(event);
-      if (inlineFailure !== undefined) return Effect.fail(inlineFailure);
-      if (isVisibleUpstreamEvent(event)) {
-        hasVisibleOutput.value = true;
-      }
-      return Effect.succeed(event);
-    }),
-  );
+  const canRetry = (error: E): boolean => {
+    if (state.sawFinish) return false;
+    if (!isRetryableUpstreamStreamError(error)) return false;
+    // 工具调用相关事件出现过就不再重试（不论有没有正文输出）。
+    if (state.attemptToolActivity) return false;
+    return state.retriesUsed < retryBudget();
+  };
 
-  return tracked.pipe(Stream.retry(retrySchedule));
+  const intervalMs =
+    Number.isFinite(retryIntervalMs) && retryIntervalMs >= 0
+      ? retryIntervalMs
+      : UPSTREAM_STREAM_RETRY_INTERVAL_MS;
+
+  const attempt = (continuation: UpstreamStreamContinuation | undefined): Stream.Stream<A, E, R> =>
+    Stream.suspend(() => {
+      state.attemptToolActivity = false;
+      /**
+       * 本次尝试里「已开始、还没定稿」的工具入参事件（`tool-input-start` /
+       * `tool-input-delta` / `tool-input-end`）。
+       *
+       * 在 `tool-call` 到达（或流正常收尾 / 出现别的非工具事件）之前只留在缓冲里，
+       * 不发给下游。尝试因可重试错误失败时整段丢弃——重试后不会出现半截入参的
+       * 幽灵工具调用，也不会把同一次工具调用发给下游两次。
+       */
+      let pendingToolInput: A[] = [];
+
+      const commit = (event: A): void => {
+        if (isTerminalUpstreamEvent(event)) state.sawFinish = true;
+        if (isToolActivityUpstreamEvent(event)) state.attemptToolActivity = true;
+        if (isVisibleUpstreamEvent(event)) state.everVisible = true;
+        const text = extractUpstreamTextDelta(event);
+        if (text !== undefined && text.length > 0) state.accumulatedText += text;
+      };
+
+      const flushPendingToolInput = (): A[] => {
+        if (pendingToolInput.length === 0) return [];
+        const flushed = pendingToolInput;
+        pendingToolInput = [];
+        for (const event of flushed) commit(event);
+        return flushed;
+      };
+
+      const body = makeSource(continuation).pipe(
+        Stream.mapEffect((event): Effect.Effect<readonly A[], E> => {
+          // 流内 `provider-error` 必须转成 Effect 失败，否则它会作为「正常结束的流」
+          // 直接变成终态错误块，重试层完全看不到这次失败。
+          // 只有「这次失败确实还能重试」时才转：预算耗尽 / 已提交工具调用之后保持
+          // 原路径（事件继续流向 mapper，按原有 MODEL_ERROR 形态收尾）。
+          const inlineFailure = inlineFailureFrom?.(event);
+          if (inlineFailure !== undefined && canRetry(inlineFailure)) {
+            return Effect.fail(inlineFailure);
+          }
+          // 工具入参未定稿（`tool-call` 还没到）：先攒着，不发给下游。
+          if (isToolInputUpstreamEvent(event)) {
+            pendingToolInput.push(event);
+            return Effect.succeed<readonly A[]>([]);
+          }
+          // 其它事件到达说明这段入参已经不能再整段丢弃：先按到达顺序冲刷缓冲。
+          const flushed = flushPendingToolInput();
+          commit(event);
+          return Effect.succeed(flushed.length === 0 ? [event] : [...flushed, event]);
+        }),
+        Stream.flattenIterable,
+      );
+
+      // 流正常收尾（没失败、没等到 `tool-call`）时把缓冲原样冲刷给下游，
+      // 保持与「不缓冲」时相同的输出；失败路径不会走到这里（缓冲随之丢弃）。
+      const withTrailingFlush = Stream.concat(
+        body,
+        Stream.suspend(() => Stream.fromIterable(flushPendingToolInput())),
+      );
+
+      return withTrailingFlush.pipe(
+        Stream.catch((error) => {
+          if (!canRetry(error)) return Stream.fail(error);
+          state.retriesUsed += 1;
+          const next: UpstreamStreamContinuation | undefined =
+            state.accumulatedText.length > 0 ? { partialText: state.accumulatedText } : undefined;
+          return Stream.unwrap(
+            Effect.sleep(Duration.millis(intervalMs)).pipe(Effect.map(() => attempt(next))),
+          );
+        }),
+      );
+    });
+
+  return attempt(undefined);
 }

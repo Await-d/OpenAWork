@@ -78,6 +78,8 @@ export const PERMISSION_DECISION_REASONS = {
   PLUGIN_DENIED: 'plugin_denied',
   /** Channel session has no human approval channel → hard deny. */
   CHANNEL_NO_APPROVAL: 'channel_no_approval',
+  /** Background team session has no human approval channel → hard deny (e.g. dynamic shell evaluation). */
+  TEAM_BACKGROUND_NO_APPROVAL: 'team_background_no_approval',
   /**
    * 单脚本委派：外层 `run_code` 获批，本次执行内静态可见的子工具被一并覆盖。
    *

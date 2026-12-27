@@ -19,7 +19,7 @@
  *   4. 未加载工作区动态工具（`loadDynamicToolsForWorkspace`）；
  *   5. 思考档位没有「请求 → 会话 metadata → 用户默认」三级回退 → stable 段里的
  *      `thinkingLanguagePrompt` 槽位在审批前后翻转；
- *   6. `resolveSessionMcpAllowlistForSession` 返回 undefined 时，一条入口当「不过滤」
+ *   6. `resolveSessionMcpPolicyForSession` 返回 undefined 时，一条入口当「不过滤」
  *      用、另一条当「空白名单」用。
  *
  * 因此把这些组装收口到本模块，两条入口只负责提供会话事实。**新增执行入口时必须复用
@@ -38,7 +38,7 @@ import {
   filterDisabledBuiltinMcpGatewayTools,
   listMcpToolsForSession,
 } from '../mcp/mcp-runtime.js';
-import { resolveSessionMcpAllowlistForSession } from '../mcp/workspace-mcp-defaults.js';
+import { resolveSessionMcpPolicyForSession } from '../mcp/workspace-mcp-defaults.js';
 import { isFlatMcpToolsDisabled } from '../mcp/mcp-tool-naming.js';
 import {
   isChannelManagedSessionMetadata,
@@ -216,13 +216,13 @@ export async function assembleStreamToolSurface(
   if (flatMcpToolsEnabled) {
     try {
       const isTeamSession = isTeamRoleLayer(input.roleLayer);
-      // 未显式声明白名单时回落到「本工作区默认白名单」（工作区级只是白名单，不改变
-      // server 归属 / 凭据 / 连接池键，见 workspace-mcp-defaults.ts）。
+      // 未显式声明白名单时回落到「本工作区默认白名单」+「MCP 工作区可用范围」，
+      // 两者都只是可见面过滤，不改变 server 归属 / 凭据 / 连接池键。
       //
       // `undefined` 与 `[]` 语义**不同**：undefined = 不过滤（沿用会话已有 MCP），
       // `[]` = 只保留内置 MCP。两条入口曾分别按这两种语义实现，普通 chat 会话在
       // 审批续跑后就少掉全部用户 MCP 工具。
-      const allowedServerIds = resolveSessionMcpAllowlistForSession({
+      const mcpPolicy = resolveSessionMcpPolicyForSession({
         explicit: input.sessionMeta['requestedMcpServers'],
         isTeamSession,
         userId: input.userId,
@@ -233,7 +233,17 @@ export async function assembleStreamToolSurface(
             userId: input.userId,
           }),
       });
-      const mcpFilter = allowedServerIds === undefined ? undefined : { allowedServerIds };
+      const mcpFilter =
+        mcpPolicy.allowedServerIds === undefined && mcpPolicy.deniedServerIds === undefined
+          ? undefined
+          : {
+              ...(mcpPolicy.allowedServerIds !== undefined
+                ? { allowedServerIds: mcpPolicy.allowedServerIds }
+                : {}),
+              ...(mcpPolicy.deniedServerIds !== undefined
+                ? { deniedServerIds: mcpPolicy.deniedServerIds }
+                : {}),
+            };
       const catalogs = await listMcpToolsForSession(input.sessionId, mcpFilter);
       flatMcpDefs = buildFlatMcpToolDefinitions(catalogs).definitions;
     } catch (error) {

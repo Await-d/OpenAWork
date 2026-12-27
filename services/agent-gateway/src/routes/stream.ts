@@ -40,6 +40,7 @@ import {
   triggerOverflowCompaction,
 } from '../compaction/auto-compaction-trigger.js';
 import { persistStreamUserMessage } from '../session/stream-session-title.js';
+import { MAX_INPUT_IMAGE_URL_LENGTH } from '../message/input-image-content.js';
 import { validateInlineInputImages } from '../message/input-image-resolver.js';
 import {
   restoreConsumedSteeringMessage,
@@ -134,12 +135,17 @@ import {
 } from './stream-cancellation.js';
 import { listSessionTodos } from '../tools/todo-tools.js';
 import { isGatewayInternalRequestKey } from '../handoff/store/handoff-store.js';
+import { classifyDiscussionIntent } from '../handoff/capability/discussion-intent.js';
+import { discardPendingControlSignals } from '../handoff/store/inbound-store.js';
 import {
   acquireSessionRunSlot,
   readSessionRunConcurrencySnapshot,
   type SessionRunSlotLease,
 } from '../session/session-run-concurrency.js';
-import { resolveSessionRunConcurrencyLimitForUser } from '../session/session-run-concurrency-limit.js';
+import {
+  resolveSessionRunConcurrencyLimitForUser,
+  resolveTeamRunConcurrencyLimitForUser,
+} from '../session/session-run-concurrency-limit.js';
 import { resolveSessionRunPriority } from '../session/session-run-priority.js';
 import { noteManualSessionInteraction } from '../task/task-wake-budget.js';
 import {
@@ -243,6 +249,7 @@ import {
   appendTeamDynamicInstructionBlocks,
   resolveTeamSessionRoleLayer,
 } from '../handoff/capability/apply-team-layer-tools.js';
+import { isTerminalBuiltinInstruction } from '../handoff/capability/builtin-instructions.js';
 import {
   buildTeamResumeSystemPrompt,
   buildTeamUserFacingStatusPrompt,
@@ -668,35 +675,40 @@ const thinkingConfigSchema = z.union([
   z.object({ type: z.literal('disabled') }),
 ]);
 
-const inputImagePartSchema = z
-  .object({
-    type: z.literal('input_image'),
-    artifactId: z.string().trim().min(1).max(200).optional(),
-    detail: z.enum(['auto', 'high', 'low', 'original']).optional(),
-    fileId: z.string().trim().min(1).max(200).optional(),
-    fileName: z.string().trim().min(1).max(255).optional(),
-    imageUrl: z.string().trim().min(1).max(500_000).optional(),
-    mimeType: z.string().trim().min(1).max(255).optional(),
-  })
-  .superRefine((value, context) => {
-    if (!value.artifactId && !value.fileId && !value.imageUrl) {
-      context.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: STREAM_ERROR_MESSAGES.inputImageMissingSource,
-        path: ['artifactId'],
-      });
-    }
-  });
+/**
+ * 外部入口（WS / SSE）单张内联图片 `imageUrl` 的字符上限。
+ *
+ * 与前端 `apps/web/src/hooks/gateway/sanitize-input-image-parts.ts` 的
+ * `MAX_GATEWAY_IMAGE_URL_CHARS` 保持一致：超限图片由客户端剥离 / 重传为会话
+ * 产物（`artifactId`），避免把 MB 级 base64 塞进 WS 帧（见
+ * `infra/ws-payload-limit.ts`）。
+ */
+const EXTERNAL_INPUT_IMAGE_URL_MAX_CHARS = 500_000;
 
-export const streamRequestSchema = modelRequestSchema.omit({ model: true }).extend({
-  // `maxTokens` 继承自 `modelRequestSchema`：可选、无默认值。
-  // 未显式指定时不下发 `max_tokens`（见 `provider/model-router.ts` 的注释）。
-  agentId: z.string().trim().min(1).max(120).optional(),
-  // @bot 显式提及（前端选择 Bot 候选时随请求携带；与文本 @name 解析结果合并去重）。
-  mentionBotIds: z.array(z.string().trim().min(1).max(200)).max(20).optional(),
-  displayMessage: z.string().min(1).max(MESSAGE_HARD_MAX_CHARS).optional(),
-  dialogueMode: z.enum(['clarify', 'coding', 'programmer']).optional(),
-  inputParts: z
+function createInputImagePartSchema(maxImageUrlChars: number) {
+  return z
+    .object({
+      type: z.literal('input_image'),
+      artifactId: z.string().trim().min(1).max(200).optional(),
+      detail: z.enum(['auto', 'high', 'low', 'original']).optional(),
+      fileId: z.string().trim().min(1).max(200).optional(),
+      fileName: z.string().trim().min(1).max(255).optional(),
+      imageUrl: z.string().trim().min(1).max(maxImageUrlChars).optional(),
+      mimeType: z.string().trim().min(1).max(255).optional(),
+    })
+    .superRefine((value, context) => {
+      if (!value.artifactId && !value.fileId && !value.imageUrl) {
+        context.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: STREAM_ERROR_MESSAGES.inputImageMissingSource,
+          path: ['artifactId'],
+        });
+      }
+    });
+}
+
+function createInputPartsSchema<T extends z.ZodTypeAny>(partSchema: T) {
+  return z
     .preprocess((value) => {
       if (typeof value === 'string' && value.trim().length > 0) {
         try {
@@ -706,8 +718,31 @@ export const streamRequestSchema = modelRequestSchema.omit({ model: true }).exte
         }
       }
       return value;
-    }, z.array(inputImagePartSchema))
-    .optional(),
+    }, z.array(partSchema))
+    .optional();
+}
+
+/**
+ * 内部请求的 `input_image` 上限与持久化层 `inputImageContentSchema` 同口径
+ * （`MAX_INPUT_IMAGE_URL_LENGTH`）。
+ *
+ * 渠道入站图片（Telegram / Slack / WhatsApp 等 4–5 MB 上限）在 `auto-reply.ts`
+ * 的 `buildInputImageParts` 里转成 base64 data URL，长度轻松超过 500_000；
+ * `runSessionInBackground` 走的正是这份内部 schema。若沿用外部入口的 500_000
+ * 上限，用户往渠道发图会直接以 Zod `too_big`（path: `inputParts.0.imageUrl`）失败。
+ */
+const inputImagePartSchema = createInputImagePartSchema(MAX_INPUT_IMAGE_URL_LENGTH);
+const externalInputImagePartSchema = createInputImagePartSchema(EXTERNAL_INPUT_IMAGE_URL_MAX_CHARS);
+
+export const streamRequestSchema = modelRequestSchema.omit({ model: true }).extend({
+  // `maxTokens` 继承自 `modelRequestSchema`：可选、无默认值。
+  // 未显式指定时不下发 `max_tokens`（见 `provider/model-router.ts` 的注释）。
+  agentId: z.string().trim().min(1).max(120).optional(),
+  // @bot 显式提及（前端选择 Bot 候选时随请求携带；与文本 @name 解析结果合并去重）。
+  mentionBotIds: z.array(z.string().trim().min(1).max(200)).max(20).optional(),
+  displayMessage: z.string().min(1).max(MESSAGE_HARD_MAX_CHARS).optional(),
+  dialogueMode: z.enum(['clarify', 'coding', 'programmer']).optional(),
+  inputParts: createInputPartsSchema(inputImagePartSchema),
   message: z.string().max(MESSAGE_HARD_MAX_CHARS),
   model: z.string().min(1).max(200).optional(),
   providerId: z.string().min(1).max(200).optional(),
@@ -776,9 +811,17 @@ export const streamRequestSchema = modelRequestSchema.omit({ model: true }).exte
  * 由 `user-input-file-offload` 自动转成工作区文件索引（模型只看到索引）。
  * 只有硬上限（`MESSAGE_HARD_MAX_CHARS`）仍在这里拦截——它同时是请求体与
  * 落库体积的最后边界。
+ *
+ * `inputParts` 沿用外部 500_000 字符的内联图片上限：超限图片由客户端剥离 /
+ * 重传为会话产物（`artifactId`）；内部路径（渠道 / 团队入站 / 后台续跑）走
+ * `streamRequestSchema` 的 `MAX_INPUT_IMAGE_URL_LENGTH` 上限。
  */
+const externalStreamRequestSchema = streamRequestSchema.extend({
+  inputParts: createInputPartsSchema(externalInputImagePartSchema),
+});
+
 export function createExternalStreamRequestSchema() {
-  return streamRequestSchema;
+  return externalStreamRequestSchema;
 }
 
 export const stopStreamSchema = z.object({
@@ -809,6 +852,7 @@ export function buildStreamUserContent(input: {
       ...(part.detail ? { detail: part.detail } : {}),
       ...(part.fileId ? { fileId: part.fileId } : {}),
       ...(part.fileName ? { fileName: part.fileName } : {}),
+      ...(part.filePath ? { filePath: part.filePath } : {}),
       ...(part.imageUrl ? { imageUrl: part.imageUrl } : {}),
       ...(part.mimeType ? { mimeType: part.mimeType } : {}),
     })) as InputImageContent[]),
@@ -1145,6 +1189,69 @@ export function buildRouteOnlyUpstreamSummary(
   };
 }
 
+export interface FinishTerminalInstructionTurnInput {
+  clientRequestId: string;
+  eventSequence: { value: number };
+  flush: () => void;
+  /** 仅正常轮记录 turn outcome；审批续跑沿用原语义不写。 */
+  markCompletedOutcome: boolean;
+  metadataJson: string;
+  /** 日志上下文：stream（正常轮）/ resume（审批续跑）。 */
+  logContext: 'stream' | 'resume';
+  route: ModelRouteConfig;
+  runId: string;
+  sessionId: string;
+  /** 终态收敛为 idle（存在 pending 交互时由调用方传 false）。 */
+  setSessionIdle: boolean;
+  userId: string;
+  writeDone: (chunk: RunEvent) => void;
+}
+
+/**
+ * reception 终结指令（reply_direct / request_user_input / route_to_orchestrate）
+ * 成功执行后的统一收尾。正常轮（stream.ts）与审批续跑（stream-runtime.ts）共用，
+ * 避免两条入口的终态顺序 / 状态广播 / 记忆提取各写一份后漂移。
+ */
+export function finishTerminalInstructionTurn(input: FinishTerminalInstructionTurnInput): void {
+  input.writeDone({
+    type: 'done',
+    stopReason: 'end_turn',
+    requestId: input.clientRequestId,
+    upstreamSummary: buildRouteOnlyUpstreamSummary(input.route, 'end_turn'),
+    ...createRunEventMeta(input.runId, input.eventSequence),
+  });
+  input.flush();
+  console.log(
+    '[STREAM_DONE] session',
+    input.sessionId,
+    'stopReason: end_turn (terminal builtin instruction)',
+  );
+  if (input.markCompletedOutcome) {
+    markSessionTurnOutcome({
+      outcome: 'completed',
+      sessionId: input.sessionId,
+      userId: input.userId,
+    });
+  }
+  if (input.setSessionIdle) {
+    setPersistedSessionStateStatus({
+      sessionId: input.sessionId,
+      status: 'idle',
+      userId: input.userId,
+    });
+  }
+  try {
+    autoExtractMemoriesForRequest({
+      userId: input.userId,
+      sessionId: input.sessionId,
+      clientRequestId: input.clientRequestId,
+      metadataJson: input.metadataJson,
+    });
+  } catch (error: unknown) {
+    logGatewayWarn(`memory auto extraction failed after ${input.logContext} completion`, error);
+  }
+}
+
 function buildMissingToolArgumentsMessage(toolName: string, workingDirectory?: string): string {
   // 未绑定会话不要再示范 /absolute/...，否则模型重试仍会撞 POSIX 根路径。
   const examplePath = workingDirectory ?? resolveUnboundSessionWorkspaceFallback();
@@ -1224,6 +1331,32 @@ function isDialogueMode(value: unknown): value is DialogueMode {
   return value === 'clarify' || value === 'coding' || value === 'programmer';
 }
 
+/**
+ * 解析本轮落库 / 展示的用户可见消息。
+ *
+ * `teamResumeRootSessionId` 只表示「需要注入团队恢复上下文」，并不等于「这是一条
+ * 纯恢复请求」：
+ *   - 真正的后台恢复轮由 `buildTeamResumeBackgroundRequestData` 传入 message /
+ *     displayMessage = 「恢复团队会话」；
+ *   - 执行层 / 审查层 runner 也必须传 `teamResumeRootSessionId` 才能拿到团队上下文，
+ *     但它们的 `requestData.message` 是完整的任务派发提示词（角色协议 + 目标 + 上下文）。
+ *
+ * 旧实现只要带 `teamResumeRootSessionId` 就把用户消息一律改写成「恢复团队会话」，
+ * 把 executor / reviewer 的任务派发提示词整段丢弃 —— 模型只看到一句「恢复团队会话」，
+ * 既不知道被派了什么任务，也看不到验收/完成协议，最终以「缺 submit_execution_result」
+ * 失败（执行层任务连续 protocol-failure 的直接原因）。
+ */
+export function resolveStreamUserVisibleMessage(input: {
+  displayMessage?: string;
+  requestMessage: string;
+  teamResumeRootSessionId?: string;
+}): string {
+  if (!input.teamResumeRootSessionId) {
+    return input.requestMessage;
+  }
+  return input.displayMessage ?? input.requestMessage;
+}
+
 export function resolveStreamInteractionModes(input: {
   metadataJson: string;
   requestData: StreamRequest;
@@ -1255,9 +1388,30 @@ export function resolveStreamInteractionModes(input: {
     requestPermissionMode !== undefined
       ? requestPermissionMode === 'yolo'
       : (input.requestData.yoloMode ?? resolveSessionPermissionMode(metadata) === 'yolo');
+  const requestedDialogueMode = input.requestData.dialogueMode ?? metadataDialogueMode;
+
+  // 普通用户会话的新对话保护：默认 coding / programmer 模式下，如果用户本轮只是
+  // 讨论方案或咨询设计/实现思路，本轮自动以 clarify（只读工具白名单 + 方案澄清提示词）
+  // 执行，避免「我只是想聊聊方案」被模型顺手落盘实现。只影响本轮，不持久改会话模式；
+  // 团队会话 / 子代理 / 渠道 / 定时任务不走这条覆盖（团队由 reception-router 的 discuss
+  // 分支处理，子代理继承任务上下文，来源会话本来就没有对话模式）。
+  const isTeamOrDerivedSession =
+    typeof metadata['teamWorkspaceId'] === 'string' ||
+    metadata['teamDefinition'] !== undefined ||
+    metadata['teamRoleInstance'] !== undefined ||
+    typeof metadata['parentSessionId'] === 'string' ||
+    metadata['createdByTool'] === 'task' ||
+    (typeof metadata['clarificationIntent'] === 'string' &&
+      metadata['clarificationIntent'].trim().length > 0) ||
+    typeof input.requestData.teamTaskThreadId === 'string';
+  const autoDiscussionMode =
+    !isTeamOrDerivedSession &&
+    (requestedDialogueMode === 'coding' || requestedDialogueMode === 'programmer') &&
+    typeof input.requestData.message === 'string' &&
+    classifyDiscussionIntent(input.requestData.message).isDiscussion;
 
   return {
-    dialogueMode: input.requestData.dialogueMode ?? metadataDialogueMode,
+    dialogueMode: autoDiscussionMode ? 'clarify' : requestedDialogueMode,
     yoloMode,
   };
 }
@@ -1282,7 +1436,11 @@ export async function executeToolCalls(input: {
   userId: string;
   writeChunk: (chunk: RunEvent) => void;
   workspaceRoot?: string;
-}): Promise<{ hasPendingPermission: boolean; pendingToolCallIds: string[] }> {
+}): Promise<{
+  hasPendingPermission: boolean;
+  pendingToolCallIds: string[];
+  terminalInstructionExecuted: boolean;
+}> {
   const sandbox = createDefaultSandbox([], { userId: input.userId });
   const sessionMetadata = parseSessionMetadataJson(input.sessionContext.metadataJson);
   // 递归解析 workingDirectory：team 子 session 可能没有直接设置，
@@ -1323,6 +1481,12 @@ export async function executeToolCalls(input: {
   }
 
   let hasPendingPermission = false;
+  // 成功执行了「终结指令」（reception 的 reply_direct / request_user_input /
+  // route_to_orchestrate）：本轮用户交互已经完成，调用方必须结束轮次循环，不得
+  // 再向模型发起下一轮（否则模型在 tool_result 后会被再次唤醒反复调终结指令）。
+  let terminalInstructionExecuted = false;
+  // 角色层与终结指令判定按会话固定，循环内不重复解析。
+  const callerRoleLayer = resolveTeamSessionRoleLayer(input.sessionContext.roleLayer);
   // Calls blocked by the current pause, in `tool_use` order. `[0]` is the call
   // that owns the pending permission request; the rest are held-back siblings.
   const blockedToolCalls: Array<{
@@ -1579,6 +1743,17 @@ export async function executeToolCalls(input: {
       }
     }
 
+    // 终结指令（内置指令里标了 `terminal: true` 的那些）：成功即代表本轮回复/
+    // 派发/追问已完成，必须结束轮次循环。失败（schema 校验错 / doom loop 等）
+    // 不算终结，仍交给模型自纠。
+    if (
+      !result.isError &&
+      callerRoleLayer !== null &&
+      isTerminalBuiltinInstruction(canonicalToolName, callerRoleLayer)
+    ) {
+      terminalInstructionExecuted = true;
+    }
+
     const observability = buildStreamToolObservability({
       metadataJson: input.sessionContext.metadataJson,
       presentedToolName: toolCall.toolName,
@@ -1697,6 +1872,7 @@ export async function executeToolCalls(input: {
   return {
     hasPendingPermission,
     pendingToolCallIds: blockedToolCalls.map((call) => call.toolCallId),
+    terminalInstructionExecuted,
   };
 }
 
@@ -1767,11 +1943,14 @@ export async function handleStreamRequest(input: {
     // 那个写法会让「工具执行中的几分钟」在客户端完全静默（只有 10s 一次的心跳），
     // 界面停在「命令执行中」，用户只能整页刷新才能看到后续。接管语义见
     // `stream-takeover.ts` 的文件头说明。
-    clearStaleReplayRequestArtifacts({
-      clientRequestId: requestData.clientRequestId,
-      sessionId: input.sessionId,
-      userId: input.user.sub,
-    });
+    //
+    // **绝不能在这里清「陈旧重放工件」**（`clearStaleReplayRequestArtifacts`）：
+    // owner=false 说明这一轮还在跑，多轮工具调用中间态的最后一个 bookend 就是
+    // `done: tool_use` → `tool_handoff`（`replayable: false`），清一次会把本轮已
+    // 产出的 assistant/tool 消息、run events 一起删掉，模型下一轮直接丢掉工具结果
+    // 从头重做（现场：WS 在 82s 的 bash 期间断开 → SSE 接管 → 19 条消息被清空 →
+    // 复查从头再来一遍）。陈旧工件清理只属于 owner 路径：等这条 execution 结束、
+    // 下一次同 id 请求进来时再按「是否失败终态」判断。
     return await takeoverInFlightStream({
       afterSeq: requestData.afterSeq,
       clientRequestId: requestData.clientRequestId,
@@ -1846,14 +2025,23 @@ export async function handleStreamRequest(input: {
   // 后台之所以必须留闸门：它**会自己累积**（子代理完成唤醒父会话、父会话再派生子代理；
   // 定时任务到点齐发），没有上界，而 `bun:sqlite` 的写入是同步的，累积起来会把整个
   // 事件循环拖死——那一次卡顿影响的是**所有人**，包括正在打字的用户。
+  // 团队 executor/reviewer 回合（pm1-runner 显式带 teamTaskThreadId）走独立团队槽位池，
+  // 使用单独的 `maxActiveTeamExecutors` 上限，不与 chat/cron/子代理唤醒的
+  // `maxActivePerRoot` 通用后台池互相占位（当前配置只约束 chat/通用后台）。
+  const isTeamExecutionRun =
+    typeof requestData.teamTaskThreadId === 'string' &&
+    requestData.teamTaskThreadId.trim().length > 0;
   const resolveRunConcurrencyLimit = (): number =>
-    resolveSessionRunConcurrencyLimitForUser(input.user.sub);
+    isTeamExecutionRun
+      ? resolveTeamRunConcurrencyLimitForUser(input.user.sub)
+      : resolveSessionRunConcurrencyLimitForUser(input.user.sub);
   if (reservation.owner) {
     const acquiredRunSlot = await acquireSessionRunSlot({
       // 优先级判定唯一收口在 `resolveSessionRunPriority`：团队的
       // `team-inbound:user_input:` 虽是网关生成的内部键，但它是「用户正在打字」，
       // 必须按 interactive 放行，否则用户在主对话里点击发送也会被挂上「排队中」。
       priority: resolveSessionRunPriority(requestData.clientRequestId),
+      ...(isTeamExecutionRun ? { pool: 'team' as const } : {}),
       // 登记会话 id：排队期间 `/status` 靠它精确区分「在等槽位」与「刚启动」，
       // 否则前端只能显示「运行中但无输出」，用户无法分辨卡死还是排队。
       sessionId: input.sessionId,
@@ -1863,13 +2051,19 @@ export async function handleStreamRequest(input: {
     if (acquiredRunSlot === null) {
       // 队列满：不排队、直接拒绝。继续排队只会让内存与延迟无界增长，而用户
       // 至少能立刻知道「现在忙」而不是无限等待。
-      const concurrency = readSessionRunConcurrencySnapshot(resolveRunConcurrencyLimit());
-      const queued = concurrency.queuedInteractive + concurrency.queuedBackground;
+      const concurrency = readSessionRunConcurrencySnapshot(
+        resolveSessionRunConcurrencyLimitForUser(input.user.sub),
+        resolveTeamRunConcurrencyLimitForUser(input.user.sub),
+      );
+      const active = isTeamExecutionRun ? concurrency.teamActive : concurrency.active;
+      const limit = isTeamExecutionRun ? concurrency.teamLimit : concurrency.limit;
+      const queued =
+        concurrency.queuedInteractive + concurrency.queuedBackground + concurrency.queuedTeam;
       wl.flush(ctx, 429);
       input.writeChunk(
         createStreamErrorChunk(
           'SESSION_CONCURRENCY_QUEUE_FULL',
-          `当前并发已满（运行中 ${concurrency.active}/${concurrency.limit}，排队 ${queued}），请稍后重试。`,
+          `当前并发已满（运行中 ${active}/${limit}，排队 ${queued}），请稍后重试。`,
           runId,
         ),
       );
@@ -2068,9 +2262,11 @@ export async function handleStreamRequest(input: {
       }
     }
   }
-  const userVisibleMessage = input.teamResumeRootSessionId
-    ? (requestData.displayMessage ?? '恢复团队会话')
-    : requestData.message;
+  const userVisibleMessage = resolveStreamUserVisibleMessage({
+    displayMessage: requestData.displayMessage,
+    requestMessage: requestData.message,
+    teamResumeRootSessionId: input.teamResumeRootSessionId,
+  });
   const stepRoute = wl.start('stream.model-resolve');
   let route: Awaited<ReturnType<typeof resolveStreamModelRoute>> | undefined;
   try {
@@ -2405,6 +2601,29 @@ export async function handleStreamRequest(input: {
       statusCode: 409,
       errorSummary: '会话已有其他请求运行中（SESSION_ALREADY_RUNNING）',
     });
+  }
+
+  // 本轮已拿到单飞锁且确认无其他 in-flight 请求：清掉此前残留的 cancel/pause/resume
+  // 控制信号。它们属于**上一轮**执行（写入时该轮已结束或者从未真正开始），如果留到
+  // 本轮回合边界，`checkTeamControlSignals` 会在首个 round 就把这一轮取消（done
+  // cancelled），team 页面表现为「发消息后完全看不见流式输出」。
+  // 只在此处清理是安全的：同一会话此刻不存在别的执行体，用户对**本轮**发出的停止走
+  // stop-active / abort，而不是往库里写旧控制信号。
+  try {
+    const discarded = discardPendingControlSignals({
+      toSessionId: input.sessionId,
+      // 留 5 秒宽限：本轮刚发出前用户显式写入的取消 / 暂停仍应生效，只有更早的
+      // 残留控制信号才属于上一轮。
+      beforeMs: Date.now() - 5_000,
+    });
+    if (discarded > 0) {
+      logGatewayWarn(`[stream] 清理陈旧团队控制信号 ${discarded} 条（session=${input.sessionId}）`);
+    }
+  } catch (error) {
+    logGatewayWarn(
+      '[stream] 清理陈旧团队控制信号失败（不阻塞本轮执行）：',
+      error instanceof Error ? error.message : String(error),
+    );
   }
 
   const eventSequence = { value: 1 };
@@ -3268,7 +3487,8 @@ export async function handleStreamRequest(input: {
         // 本轮 tool_result 已全部落库，下一轮 `runModelRound` 尚未读历史。
         // 等待审批时**不插**——历史里挂着未回填的 tool_result，插入会破坏
         // `tool_use ↔ tool_result` 配对；条目留在队列，等续跑后的下一个边界。
-        if (!toolCallsResult.hasPendingPermission) {
+        // 终结指令马上结束本回合同理不插，留给回合收尾后的队列 auto-run。
+        if (!toolCallsResult.hasPendingPermission && !toolCallsResult.terminalInstructionExecuted) {
           applyComposerQueueSteeringInsertion({
             eventSequence,
             route,
@@ -3315,6 +3535,28 @@ export async function handleStreamRequest(input: {
           });
           wl.flush(ctx, 200);
           return { statusCode: 200, stopReason: 'tool_permission' as const };
+        }
+
+        if (toolCallsResult.terminalInstructionExecuted) {
+          // 终结指令（`reply_direct` / `request_user_input` / `route_to_orchestrate`）
+          // 执行成功 = 本回合的用户可见结果已经落库（消息已写 / 追问已写 /
+          // handoff 已建）。此刻立即收尾，不再向模型发起下一轮：否则模型在
+          // tool_result 后重新被唤醒，会反复调同一个终结指令（实测 329 轮无限循环）。
+          finishTerminalInstructionTurn({
+            clientRequestId: requestData.clientRequestId,
+            eventSequence,
+            flush: () => wl.flush(ctx, 200),
+            logContext: 'stream',
+            markCompletedOutcome: !shouldKeepPausedState,
+            metadataJson: input.sessionContext.metadataJson,
+            route,
+            runId,
+            sessionId: input.sessionId,
+            setSessionIdle: !shouldKeepPausedState,
+            userId: input.user.sub,
+            writeDone: emitChunk,
+          });
+          return { statusCode: 200, stopReason: 'end_turn' as const };
         }
       }
     } finally {

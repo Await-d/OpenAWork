@@ -56,9 +56,9 @@ export function buildNativeModel(input: NativeModelInput): OpenCodeLLM.Model {
     return openAI.responses(input.model);
   }
 
-  if (providerType === 'openai') {
-    // 原生 OpenAI 支持 `prompt_cache_key`（会话级缓存亲和）；协议侧只在
-    // compatibility 显式开启时下发，中转/兼容端点保持关闭。
+  if (providerType === 'openai' || providerType === 'azure') {
+    // OpenAI and Azure Chat endpoints support session prompt-cache affinity;
+    // other compatible relays remain gated unless they explicitly opt in.
     return OpenCodeLLM.Model.update(openAI.chat(input.model), {
       compatibility: { supportsPromptCacheKey: true },
     });

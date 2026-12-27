@@ -225,6 +225,36 @@ describe('submit_execution_result', () => {
     expect(String(result.message)).toContain('请求 PM 扩大 ownedPaths');
   });
 
+  it('ownedPaths 目录尾斜杠与反引号与写前守卫同口径，不误拒职责内文件', () => {
+    expect(
+      contract.findOutOfScopePaths({
+        changedFiles: ['src/auth/login.ts'],
+        ownedPaths: ['`src/auth/`'],
+      }),
+    ).toEqual([]);
+    expect(
+      contract.findOutOfScopePaths({
+        changedFiles: ['/repo/src/auth/login.ts'],
+        ownedPaths: ['src/auth'],
+        workspaceRoot: '/repo',
+      }),
+    ).toEqual([]);
+    expect(
+      contract.findOutOfScopePaths({
+        changedFiles: ['/other/src/auth/login.ts'],
+        ownedPaths: ['src/auth'],
+        workspaceRoot: '/repo',
+      }),
+    ).toEqual(['/other/src/auth/login.ts']);
+    expect(
+      contract.findOutOfScopePaths({
+        changedFiles: ['src/billing/invoice.ts'],
+        ownedPaths: ['/repo/src/auth'],
+        workspaceRoot: '/repo',
+      }),
+    ).toEqual(['src/billing/invoice.ts']);
+  });
+
   it('ownedPaths 不应因后缀碰撞误放行', async () => {
     seedRunningHandoff({
       id: 'h-exec-3',

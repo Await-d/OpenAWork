@@ -68,6 +68,12 @@ import {
 } from './edit-replacers.js';
 import { buildFileDiff } from './file-diff-format.js';
 import { multiEditInputSchema } from './multi-edit-tool.js';
+import {
+  assertExecutorWriteAllowed,
+  isOwnedPathsGuardDisabled,
+  readActiveExecutorWriteScope,
+} from '../session/executor-write-scope-guard.js';
+import { assertExecutorShellCommandAllowed } from './shell-write-scope-guard.js';
 import { pickToolPathInput, readToolPathInput } from './tool-path-aliases.js';
 import {
   IGNORED_NAMES,
@@ -415,6 +421,43 @@ function shellQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
+/**
+ * 远端路径软链接解析（尽力而为）：`write`/`edit`/`multi_edit` 的 ownedPaths 判定
+ * 需要按真实目标比较，防止在职责目录内通过软链接写到共享文件。
+ *
+ * 远端没有 SFTP realpath API，使用一次 `readlink -f || realpath -m`（两者都不可用
+ * 时回退原路径）。失败绝不阻断正常写入——路径归属仍按原路径判断。
+ */
+async function resolveRemoteCanonicalPaths(
+  context: SshRemoteExecutionContext,
+  paths: readonly string[],
+): Promise<string[]> {
+  if (paths.length === 0) return [];
+  try {
+    const probe = paths
+      .map(
+        (entry) =>
+          `printf '%s\\n' "$(readlink -f -- ${shellQuote(entry)} 2>/dev/null || realpath -m -- ${shellQuote(entry)} 2>/dev/null || printf '%s' ${shellQuote(entry)})"`,
+      )
+      .join('; ');
+    const result = await context.proxy.execCommand(probe, { timeoutMs: 3000 });
+    if (!result.timedOut && result.exitCode === 0) {
+      const lines = result.stdout
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0);
+      if (lines.length === paths.length) {
+        return lines.map((line, index) =>
+          line.startsWith('/') ? normalizeRemotePath(line) : (paths[index] ?? line),
+        );
+      }
+    }
+  } catch {
+    // best-effort：远端命令不可用时回退逻辑路径
+  }
+  return [...paths];
+}
+
 function decodeRemoteFilePreview(preview: SSHFilePreview): string {
   if (preview.encoding === 'base64') {
     return Buffer.from(preview.content, 'base64').toString('utf8');
@@ -542,7 +585,7 @@ async function dispatchRemoteTool(
     if (!parsed.success) {
       return { output: formatRemoteValidationIssues(toolName, parsed.error.issues), isError: true };
     }
-    return executeRemoteBash(context, parsed.data);
+    return executeRemoteBash(context, parsed.data, sessionId);
   }
 
   if (toolName === readTool.name) {
@@ -582,7 +625,7 @@ async function dispatchRemoteTool(
     if (!parsed.success) {
       return { output: formatRemoteValidationIssues(toolName, parsed.error.issues), isError: true };
     }
-    return executeRemoteWrite(context, parsed.data);
+    return executeRemoteWrite(context, parsed.data, sessionId);
   }
 
   if (toolName === 'edit') {
@@ -688,8 +731,16 @@ export function buildRemoteWorkdirMissingHint(input: {
 async function executeRemoteBash(
   context: SshRemoteExecutionContext,
   input: { command: string; timeout?: number; workdir?: string; description?: string },
+  sessionId: string,
 ): Promise<RemoteToolOutcome> {
   const workdir = resolveRemotePath(context, input.workdir ?? context.baseDir);
+  assertExecutorShellCommandAllowed({
+    sessionId,
+    command: input.command,
+    workdir,
+    workspaceRoot: context.baseDir,
+    canonicalize: false,
+  });
   const timeoutMs = Math.min(input.timeout ?? DEFAULT_BASH_TIMEOUT_MS, MAX_BASH_TIMEOUT_MS);
   const description = input.description ?? deriveBashDescription(input.command);
   const remoteCommand = `cd ${shellQuote(workdir)} && ${input.command}`;
@@ -1090,11 +1141,33 @@ async function executeRemoteGrep(
 
 // ─── write ──────────────────────────────────────────────────────────────────
 
+async function assertRemoteExecutorWriteAllowed(input: {
+  sessionId: string;
+  context: SshRemoteExecutionContext;
+  remotePath: string;
+}): Promise<void> {
+  if (isOwnedPathsGuardDisabled()) return;
+  const scope = readActiveExecutorWriteScope(input.sessionId);
+  if (!scope) return;
+  const [canonicalRoot, canonicalTarget] = await resolveRemoteCanonicalPaths(input.context, [
+    input.context.baseDir,
+    input.remotePath,
+  ]);
+  assertExecutorWriteAllowed({
+    sessionId: input.sessionId,
+    filePath: canonicalTarget ?? input.remotePath,
+    workspaceRoot: canonicalRoot ?? input.context.baseDir,
+    canonicalize: false,
+  });
+}
+
 async function executeRemoteWrite(
   context: SshRemoteExecutionContext,
   input: { path?: string; filePath?: string; content: string },
+  sessionId: string,
 ): Promise<RemoteToolOutcome> {
   const remotePath = resolveRemotePath(context, pickToolPathInput(input));
+  await assertRemoteExecutorWriteAllowed({ sessionId, context, remotePath });
 
   await assertRemoteRegularFileIfExists(context, remotePath);
 
@@ -1167,6 +1240,7 @@ async function executeRemoteEdit(
   input: { filePath: string; oldString: string; newString: string; replaceAll: boolean },
 ): Promise<RemoteToolOutcome> {
   const remotePath = resolveRemotePath(context, input.filePath);
+  await assertRemoteExecutorWriteAllowed({ sessionId, context, remotePath });
 
   if (input.oldString === input.newString) {
     throw new Error('newString must be different from oldString. ' + EDIT_ERROR_RECOVERY_SUFFIX);
@@ -1244,6 +1318,7 @@ async function executeRemoteMultiEdit(
   },
 ): Promise<RemoteToolOutcome> {
   const remotePath = resolveRemotePath(context, input.filePath);
+  await assertRemoteExecutorWriteAllowed({ sessionId, context, remotePath });
 
   if (input.edits.length === 0) {
     throw new Error('At least one edit is required.');

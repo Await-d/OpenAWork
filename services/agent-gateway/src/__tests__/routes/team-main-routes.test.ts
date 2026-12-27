@@ -338,6 +338,140 @@ describe('team main routes error contracts', () => {
     }
   });
 
+  it('POST /team/workspaces/:id/sessions 显式传空 optionalAgentIds 时 saved-template 创建零增援会话', async () => {
+    seedWorkspace(TEAM_WORKSPACE_ID, USER_ID);
+    seedWorkflowTemplate(
+      'wf-optional-template',
+      USER_ID,
+      JSON.stringify({
+        teamTemplate: {
+          optionalAgentIds: ['resource-code-reviewer'],
+        },
+      }),
+    );
+
+    const app = await buildApp();
+    try {
+      const response = await app.inject({
+        method: 'POST',
+        url: `/team/workspaces/${TEAM_WORKSPACE_ID}/sessions`,
+        headers: {
+          authorization: bearer(app),
+          'content-type': 'application/json',
+        },
+        payload: {
+          source: {
+            kind: 'saved-template',
+            templateId: 'wf-optional-template',
+          },
+          optionalAgentIds: [],
+        },
+      });
+
+      expect(response.statusCode).toBe(201);
+      const body = response.json() as { metadata_json: string };
+      const metadata = JSON.parse(body.metadata_json) as {
+        teamDefinition?: { optionalMembers?: unknown[] };
+      };
+      expect(metadata.teamDefinition?.optionalMembers).toEqual([]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('POST /team/workspaces/:id/sessions 未传 optionalAgentIds 时 saved-template 仍回退模板默认增援', async () => {
+    seedWorkspace(TEAM_WORKSPACE_ID, USER_ID);
+    seedWorkflowTemplate(
+      'wf-default-optional-template',
+      USER_ID,
+      JSON.stringify({
+        teamTemplate: {
+          optionalAgentIds: ['resource-code-reviewer'],
+          starterSuggestions: ['帮我梳理项目结构'],
+        },
+      }),
+    );
+
+    const app = await buildApp();
+    try {
+      const response = await app.inject({
+        method: 'POST',
+        url: `/team/workspaces/${TEAM_WORKSPACE_ID}/sessions`,
+        headers: {
+          authorization: bearer(app),
+          'content-type': 'application/json',
+        },
+        payload: {
+          source: {
+            kind: 'saved-template',
+            templateId: 'wf-default-optional-template',
+          },
+        },
+      });
+
+      expect(response.statusCode).toBe(201);
+      const body = response.json() as { metadata_json: string };
+      const metadata = JSON.parse(body.metadata_json) as {
+        teamDefinition?: {
+          optionalMembers?: Array<{ agentId: string }>;
+          starterSuggestions?: string[];
+        };
+      };
+      expect(metadata.teamDefinition?.optionalMembers?.map((member) => member.agentId)).toEqual([
+        'resource-code-reviewer',
+      ]);
+      expect(metadata.teamDefinition?.starterSuggestions).toEqual(['帮我梳理项目结构']);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('POST /team/workspaces/:id/sessions 保留 saved-template 的 teamDefinition.source 来源信息', async () => {
+    seedWorkspace(TEAM_WORKSPACE_ID, USER_ID);
+    seedWorkflowTemplate(
+      'wf-source-template',
+      USER_ID,
+      JSON.stringify({
+        teamTemplate: {
+          memberSlots: [TEMPLATE_MEMBER_SLOT],
+        },
+      }),
+    );
+
+    const app = await buildApp();
+    try {
+      const response = await app.inject({
+        method: 'POST',
+        url: `/team/workspaces/${TEAM_WORKSPACE_ID}/sessions`,
+        headers: {
+          authorization: bearer(app),
+          'content-type': 'application/json',
+        },
+        payload: {
+          source: {
+            kind: 'saved-template',
+            templateId: 'wf-source-template',
+          },
+        },
+      });
+
+      expect(response.statusCode).toBe(201);
+      const body = response.json() as { metadata_json: string };
+      const metadata = JSON.parse(body.metadata_json) as {
+        teamDefinition?: {
+          source?: { kind?: string; templateId?: string; templateName?: string };
+        };
+      };
+      expect(metadata.teamDefinition?.source).toEqual({
+        kind: 'saved-template',
+        templateId: 'wf-source-template',
+        templateName: '团队模板',
+      });
+    } finally {
+      await app.close();
+    }
+  });
+
   it('POST /team/workspaces/:id/threads 对不存在父会话返回结构化 404', async () => {
     seedWorkspace(TEAM_WORKSPACE_ID, USER_ID);
     const app = await buildApp();

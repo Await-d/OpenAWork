@@ -23,6 +23,8 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock('../../infra/db.js', () => ({
   WORKSPACE_ROOT: '/workspace',
+  WORKSPACE_ROOTS: ['/workspace'],
+  WORKSPACE_ACCESS_RESTRICTED: true,
   sqliteGet: () => undefined,
   sqliteAll: () => [],
   sqliteRun: () => undefined,
@@ -49,10 +51,44 @@ vi.mock('../../workspace/workspace-safety.js', () => ({
 }));
 
 vi.mock('../../tools/apply-patch-tools.js', () => ({
+  applyPatchToolDefinition: { name: 'apply_patch' },
   buildApplyPatchPermissionScope: (patchText: string) => `patch:${patchText.length}`,
 }));
 
+// permission-approval-match 引入了 permission-contract，后者会值导入 routes/stream.js，
+// 把整个 gateway 拉进本单测的模块图（tool-sandbox / whitelist / workspace-tools …）。
+// 这里只保留 permission-approval-match 实际用到的 always 解析，切断重依赖链。
+vi.mock('../../permission/permission-contract.js', () => ({
+  parsePermissionAlwaysJson: (raw: string | null): string[] => {
+    if (!raw) return [];
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        return parsed.filter(
+          (value): value is string => typeof value === 'string' && value.length > 0,
+        );
+      }
+      if (parsed !== null && typeof parsed === 'object') {
+        const flat: unknown = Reflect.get(parsed, 'flat');
+        if (Array.isArray(flat)) {
+          return flat.filter(
+            (value): value is string => typeof value === 'string' && value.length > 0,
+          );
+        }
+      }
+    } catch {
+      return [];
+    }
+    return [];
+  },
+}));
+
 vi.mock('../../tools/workspace-tools.js', () => ({
+  WORKSPACE_TOOL_NAMES: [],
+  listTool: { name: 'list' },
+  readTool: { name: 'read' },
+  globTool: { name: 'glob' },
+  grepTool: { name: 'grep' },
   resolveWorkspaceReviewFilePath: (_rootPath: string, filePath: string) => filePath,
 }));
 
@@ -353,6 +389,16 @@ describe('tool permission derivers · skill_manage', () => {
       buildToolPermissionRequestContext(ctx('skill_manage', { action: 'disable', skillId: 'demo' }))
         ?.previewAction,
     ).toContain('停用技能');
+  });
+
+  it('resync：默认 ask，scope 固定 resync:system，预览为系统目录扫描', () => {
+    const out = buildToolPermissionRequestContext(ctx('skill_manage', { action: 'resync' }));
+    expect(out).toMatchObject({
+      scope: 'resync:system',
+      riskLevel: 'medium',
+      always: ['resync:*'],
+    });
+    expect(out?.previewAction).toContain('重新扫描本机系统技能目录');
   });
 });
 
@@ -724,9 +770,8 @@ describe('tool permission derivers · run_code（PTC）', () => {
     // 只加文案：风险等级与 scope 不因此变化（不接进授权判定）。
     expect(context?.riskLevel).toBe('high');
     expect(context?.scope.startsWith('run_code:')).toBe(true);
-    // run_code 只下发专属的 `run_code:*` 放宽档（不是任意工具的 `*`），
-    // 让前端 PTC 专属档位里的「所有 PTC 调用」可以真正生效。
-    expect(context?.always).toEqual(['run_code:*']);
+    // run_code 下发专属放宽档：本次脚本扫描到的工具集中间档 + 最宽档 `run_code:*`。
+    expect(context?.always).toEqual(['run_code:tools-bash', 'run_code:*']);
   });
 
   it('scope 用整段代码指纹：前缀相同的不同脚本不会共享授权', () => {
@@ -749,7 +794,7 @@ describe('tool permission derivers · run_code（PTC）', () => {
     const code = "const files = await tools.glob({ pattern: '**/*.ts' });\nreturn files.length;";
     const context = buildToolPermissionRequestContext(ctx('run_code', { code }));
     expect(context?.reason).not.toContain('含破坏性操作');
-    // 无破坏性操作也拿不到「永久允许」：这条策略与扫描结果无关。
-    expect(context?.always).toEqual(['run_code:*']);
+    // 无破坏性操作也拿不到「永久允许」：只下发工具集中间档 + `run_code:*`。
+    expect(context?.always).toEqual(['run_code:tools-glob', 'run_code:*']);
   });
 });

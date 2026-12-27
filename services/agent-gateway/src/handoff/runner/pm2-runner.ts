@@ -14,6 +14,7 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto';
+import { cleanUserFacingTaskTitle } from '@openAwork/shared';
 import { nextPlanningRound } from '../capability/planning-failure.js';
 import type { HandoffTaskRunner } from './watcher.js';
 import {
@@ -38,11 +39,18 @@ import {
   buildTeamRosterManifest,
   resolveMemberModelForSessionLayer,
 } from '../bus/resolve-member-model.js';
-import { buildDispatchPackages, parseAllTasks } from '../capability/dispatch-package.js';
+import {
+  INDEPENDENT_REVIEW_TASK_ID,
+  buildDispatchPackages,
+  buildIndependentReviewPackage,
+  parseAllTasks,
+} from '../capability/dispatch-package.js';
 import { setSubstate, SUBSTATES_D } from '../store/substate-store.js';
 import { PlanningFailure } from '../capability/planning-failure.js';
 import { resolveSessionWorkspacePath } from '../../session/session-workspace-resolution.js';
 import { assertCanWriteArtifactPhase } from '../capability/layer-capabilities.js';
+import { writeTeamArtifactWorkspaceFile } from './artifact-workspace-files.js';
+import { syncWorkspacePlanningArtifacts } from './workspace-artifact-adoption.js';
 import { recordTeamRuntimeIncident } from '../../team/team-runtime-diagnostics-store.js';
 import { logGatewayWarn } from '../../infra/gateway-logger.js';
 import {
@@ -87,7 +95,7 @@ function persistPm2AssistantMessage(input: {
 // 单次 d 层派发最多创建多少个子 handoff（= 子 session）。
 // 默认不设上限：角色固定、数量由 PM2 按任务自动下发决定，同角色可并发多实例
 // （例如 20 个任务 → 20 个 executor 子代理）。真正约束并发的是调度层
-// （session_run_concurrency 的 maxActivePerRoot 闸门），而不是这里的硬截断。
+// （团队执行池的 maxActiveTeamExecutors 独立闸门），而不是这里的硬截断。
 // 仍保留 OPENAWORK_TEAM_MAX_DISPATCH_PACKAGES 作为运维可配的显式上限，
 // <=0 / 非法值表示不设上限。
 const DEFAULT_MAX_DISPATCH_PACKAGES = 0;
@@ -337,6 +345,10 @@ export function createPm2Runner(): HandoffTaskRunner {
     if (input.signal.aborted) return;
     if (input.handoff.toRoleLayer !== 'pm2') return;
 
+    // 进入 dispatch 前先关闭旧评审待触发标记并暂存上一轮派发清单，避免执行
+    // 期间恢复扫描按旧 result_json 再次触发质量评审导致重复派发。
+    parkPm2DispatchReviewState(input.handoff.id);
+
     const setD = (substate: (typeof SUBSTATES_D)[keyof typeof SUBSTATES_D]) => {
       setSubstate({
         sessionId: input.toSessionId,
@@ -360,12 +372,12 @@ export function createPm2Runner(): HandoffTaskRunner {
     const teamWorkspaceId = (payload?.['teamWorkspaceId'] as string) ?? null;
 
     // 提前查询 spec/plan 产物内容，供后续 fallback 逻辑与 readiness 校验共用
-    const specRow = specArtifactId
+    let specRow = specArtifactId
       ? sqliteGet<{ content: string }>(`SELECT content FROM artifacts WHERE id = ?`, [
           specArtifactId,
         ])
       : null;
-    const planRow = planArtifactId
+    let planRow = planArtifactId
       ? sqliteGet<{ content: string }>(`SELECT content FROM artifacts WHERE id = ?`, [
           planArtifactId,
         ])
@@ -430,6 +442,11 @@ export function createPm2Runner(): HandoffTaskRunner {
           ],
         );
         effectiveTasksArtifactId = fallbackArtifactId;
+        writeTeamArtifactWorkspaceFile({
+          sessionId: input.toSessionId,
+          phase: 'tasks',
+          content: fallbackTasksContent,
+        });
         persistPm2AssistantMessage({
           userId: input.handoff.userId,
           sessionId: input.toSessionId,
@@ -441,11 +458,58 @@ export function createPm2Runner(): HandoffTaskRunner {
     }
 
     // 2. 读取 tasks.md 内容
-    const tasksRow = sqliteGet<{ content: string }>(`SELECT content FROM artifacts WHERE id = ?`, [
+    let tasksRow = sqliteGet<{ content: string }>(`SELECT content FROM artifacts WHERE id = ?`, [
       effectiveTasksArtifactId,
     ]);
     if (!tasksRow) {
       throw new Error(`PM2 runner: tasks artifact ${effectiveTasksArtifactId} 不存在`);
+    }
+
+    // 2.5 同步工作区 .agentdocs 的最新 spec/plan/tasks：
+    // 执行层会把真实仓库路径、任务完成勾选(`- [x]`)与补充说明回填到工作区 tasks.md；
+    // PM2 每次（含自动重派）启动时自动同步最新事实，后续派发即可按真实路径/勾选
+    // 自动跳过已完成并并行派发互不重叠的就绪任务，而不是重复旧 artifact。
+    try {
+      const pm2SessionRow = sqliteGet<{ metadata_json: string | null }>(
+        `SELECT metadata_json FROM sessions WHERE id = ? AND user_id = ? LIMIT 1`,
+        [input.toSessionId, input.handoff.userId],
+      );
+      const pm2WorkspaceRoot = pm2SessionRow?.metadata_json
+        ? resolveSessionWorkspacePath({
+            metadataJson: pm2SessionRow.metadata_json,
+            sessionId: input.toSessionId,
+            userId: input.handoff.userId,
+          })
+        : null;
+      if (pm2WorkspaceRoot) {
+        const synced = await syncWorkspacePlanningArtifacts({
+          tasksArtifactId: effectiveTasksArtifactId,
+          specArtifactId: specArtifactId ?? null,
+          planArtifactId: planArtifactId ?? null,
+          userId: input.handoff.userId,
+          workspaceRoot: pm2WorkspaceRoot,
+        });
+        if (synced) {
+          tasksRow = { content: synced.tasksContent };
+          if (specRow) specRow.content = synced.specContent;
+          if (planRow) planRow.content = synced.planContent;
+          if (synced.changed) {
+            persistPm2AssistantMessage({
+              userId: input.handoff.userId,
+              sessionId: input.toSessionId,
+              handoffId: input.handoff.id,
+              step: 'workspace-artifacts-synced',
+              text: '♻️ 已同步最新的方案和任务清单。',
+            });
+          }
+        }
+      }
+    } catch (syncErr) {
+      logGatewayWarn(
+        `[pm2-runner] 同步工作区规划产物失败，沿用 DB artifact：${
+          syncErr instanceof Error ? syncErr.message : String(syncErr)
+        }`,
+      );
     }
 
     const readiness = validatePlanningReadiness({
@@ -491,6 +555,7 @@ export function createPm2Runner(): HandoffTaskRunner {
           taskId: 'fallback-0',
           title: tasksRow.content.slice(0, 100) || '综合执行任务',
           parallel: false,
+          completed: false,
           story: null,
           explicitProfile: { kind: 'build', surface: 'cross-cutting' },
           priority: 'medium',
@@ -499,6 +564,9 @@ export function createPm2Runner(): HandoffTaskRunner {
         },
       ];
     }
+    const completedTaskIds = new Set(
+      tasks.filter((task) => task.completed).map((task) => task.taskId),
+    );
 
     // 4. Constitution Check 硬门禁
     if (teamWorkspaceId) {
@@ -632,8 +700,8 @@ export function createPm2Runner(): HandoffTaskRunner {
               handoffId: input.handoff.id,
               step: 'constitution-check',
               text: checkResult.pass
-                ? '✅ Constitution Check 硬门禁已通过，计划符合宪法约束。'
-                : `⚠️ Constitution Check 未通过，正在尝试自动修正…\n违反项：\n${checkResult.violations.map((v) => `- ${v}`).join('\n')}`,
+                ? '✅ 规则检查已通过，方案符合团队约定。'
+                : `⚠️ 规则检查发现需要调整的地方，正在自动修正…\n${checkResult.violations.map((v) => `- ${v}`).join('\n')}`,
             });
 
             if (!checkResult.pass) {
@@ -655,7 +723,7 @@ export function createPm2Runner(): HandoffTaskRunner {
                     sessionId: input.toSessionId,
                     handoffId: input.handoff.id,
                     step: 'constitution-check-fixed',
-                    text: '✅ Constitution Check 自动修正成功，已通过二次检查。',
+                    text: '✅ 已自动调整方案并通过规则检查。',
                   });
                   // 更新 plan artifact 内容
                   if (planArtifactId) {
@@ -674,7 +742,7 @@ export function createPm2Runner(): HandoffTaskRunner {
                     sessionId: input.toSessionId,
                     handoffId: input.handoff.id,
                     step: 'constitution-check-failed',
-                    text: `⚠️ Constitution Check 修正后仍未通过，退回 PM1 重新规划。违反项：${checkResult.violations.join('；')}`,
+                    text: `⚠️ 调整后仍未通过规则检查，正在重新整理方案。${checkResult.violations.join('；')}`,
                   });
                   await createReturnToPm1Handoff({
                     userId: input.handoff.userId,
@@ -699,7 +767,7 @@ export function createPm2Runner(): HandoffTaskRunner {
                   sessionId: input.toSessionId,
                   handoffId: input.handoff.id,
                   step: 'constitution-check-fix-failed',
-                  text: `⚠️ Constitution Check 自动修正失败，退回 PM1 重新规划。`,
+                  text: `⚠️ 自动调整方案时遇到问题，正在重新整理方案。`,
                 });
                 await createReturnToPm1Handoff({
                   userId: input.handoff.userId,
@@ -806,7 +874,7 @@ export function createPm2Runner(): HandoffTaskRunner {
             sessionId: input.toSessionId,
             handoffId: input.handoff.id,
             step: 'architecture-review-failed',
-            text: `⚠️ Architecture Review 发现 ${architectureReviewResult.blockingCount} 个阻断问题，退回 PM1 重新规划。`,
+            text: `⚠️ 方案检查发现 ${architectureReviewResult.blockingCount} 个需要调整的问题，正在重新整理方案。`,
           });
           await createReturnToPm1Handoff({
             userId: input.handoff.userId,
@@ -826,7 +894,7 @@ export function createPm2Runner(): HandoffTaskRunner {
             sessionId: input.toSessionId,
             handoffId: input.handoff.id,
             step: 'architecture-review',
-            text: `✅ Architecture Review 已通过${architectureReviewResult.warningCount > 0 ? `（${architectureReviewResult.warningCount} 个警告）` : '，无警告'}。`,
+            text: `✅ 方案检查已通过${architectureReviewResult.warningCount > 0 ? `（有 ${architectureReviewResult.warningCount} 个提醒）` : ''}。`,
           });
         }
       }
@@ -923,7 +991,7 @@ export function createPm2Runner(): HandoffTaskRunner {
 
     // 任务数量不设硬上限：每个可交付任务都会被派发为一个独立的执行/评审子代理
     // （role 固定、同角色允许多个并发实例），不再按「任务过多」退回 PM1 合并。
-    // 数量控制交给调度层的并发闸门（session_run_concurrency / maxActivePerRoot）。
+    // 数量控制交给调度层的团队独立并发闸门（team pool / maxActiveTeamExecutors）。
 
     if (packages.length === 0 && tasks.length > 0) {
       // 获取具体的校验问题，让 PM1 知道哪里需要修正
@@ -998,17 +1066,84 @@ export function createPm2Runner(): HandoffTaskRunner {
       });
     }
 
+    // 评审层兜底：没有纯只读 reviewer 任务时自动补一个依赖全部执行任务的独立评审包，
+    // 避免 reviewer 编制常年无任务（质量评审只在 PM2 内部 LLM 跑，不等于 reviewer 层实际参与）。
+    const independentReview = buildIndependentReviewPackage({
+      packages,
+      artifactRefs: {
+        specId: specArtifactId ?? undefined,
+        planId: planArtifactId ?? undefined,
+        tasksId: tasksArtifactId,
+      },
+      context,
+      ...(assignedMemberRoster ? { assignedMemberRoster } : {}),
+    });
+    if (independentReview) {
+      packages.push(independentReview);
+    }
+
     const parallelExecutors = packages.filter(
       (p) => p.role === 'executor' && p.taskMarkers.parallel,
     );
+    const initialParallelCount = packages.filter(
+      (p) => p.role === 'executor' && p.dependsOn.length === 0,
+    ).length;
 
     // 7. 为每个 package 创建 handoff（d→e/f/g）
+    // 自动重派时区分两类：
+    //   - partial（有子任务失败/取消）：复用上一轮 completed 的 handoff，工作区
+    //     已勾选完成的未跟踪任务可跳过，只为失败/未完成任务新建；
+    //   - quality（所有子任务已完成但语义评审未通过）：必须按评审反馈重做，忽略
+    //     勾选与复用，避免 0 个新 handoff 空转循环。
+    const previousDispatchState = listPreviousDispatchState(input.handoff.id);
+    const redispatchScope =
+      payload?.['redispatchScope'] === 'partial' || payload?.['redispatchScope'] === 'quality'
+        ? payload['redispatchScope']
+        : null;
+    const previousAllCompleted =
+      previousDispatchState.hasAnyPrevious && !previousDispatchState.hasNonCompletedPrevious;
+    const qualityRedispatch =
+      redispatchScope === 'quality' || (redispatchScope === null && previousAllCompleted);
+    const preserveCompleted =
+      !qualityRedispatch &&
+      (redispatchScope === 'partial' ||
+        previousDispatchState.hasNonCompletedPrevious ||
+        !previousDispatchState.hasAnyPrevious);
+    const effectiveCompletedTaskIds = qualityRedispatch ? new Set<string>() : completedTaskIds;
     const createdHandoffs: HandoffRecord[] = [];
+    const dispatchedHandoffIds: string[] = [];
     const taskIdToHandoffId = new Map<string, string>();
+    let reusedCompletedCount = 0;
+    let completedSkippedCount = 0;
     for (const pkg of packages) {
+      const taskId = pkg.taskMarkers.taskId;
+      // 自动补的独立评审始终重新派发：部分重派可能改动了交付物，复用旧评审会漏掉变化。
+      const reusable =
+        preserveCompleted && taskId !== INDEPENDENT_REVIEW_TASK_ID
+          ? previousDispatchState.reusableByTaskId.get(taskId)
+          : undefined;
+      const reusableMatches = reusable && reusable.goal === pkg.goal;
+      if (effectiveCompletedTaskIds.has(taskId)) {
+        if (reusableMatches) {
+          taskIdToHandoffId.set(taskId, reusable.handoffId);
+          dispatchedHandoffIds.push(reusable.handoffId);
+          reusedCompletedCount += 1;
+          continue;
+        }
+        // 工作区 tasks.md 已勾选 `[x]`：执行层已声明该任务完成；若本轮不是语义质量
+        // 退回重做（qualityRedispatch），视为已完成直接跳过，不再重复派发。
+        completedSkippedCount += 1;
+        continue;
+      }
+      if (reusableMatches) {
+        taskIdToHandoffId.set(taskId, reusable.handoffId);
+        dispatchedHandoffIds.push(reusable.handoffId);
+        reusedCompletedCount += 1;
+        continue;
+      }
       const toRoleLayer = pkg.role === 'reviewer' ? ('reviewer' as const) : ('executor' as const);
       const dependencyHandoffIds = pkg.dependsOn
-        .map((taskId) => taskIdToHandoffId.get(taskId))
+        .map((depTaskId) => taskIdToHandoffId.get(depTaskId))
         .filter((handoffId): handoffId is string => typeof handoffId === 'string');
       const handoff = createHandoff({
         userId: input.handoff.userId,
@@ -1021,6 +1156,7 @@ export function createPm2Runner(): HandoffTaskRunner {
         },
       });
       createdHandoffs.push(handoff);
+      dispatchedHandoffIds.push(handoff.id);
       taskIdToHandoffId.set(pkg.taskMarkers.taskId, handoff.id);
       publishHandoffEvent({ type: 'handoff.created', record: handoff });
     }
@@ -1029,28 +1165,38 @@ export function createPm2Runner(): HandoffTaskRunner {
 
     // 持久化 dispatch 决策到 message_v2
     const dispatchSummary = packages
-      .map(
-        (pkg, idx) =>
-          `${idx + 1}. [${pkg.role}] ${pkg.goal}${pkg.taskMarkers.parallel ? ' (并行)' : ''}`,
-      )
+      .map((pkg) => {
+        const title = cleanUserFacingTaskTitle(pkg.goal) || '处理任务';
+        const suffix = pkg.role === 'reviewer' ? '（评审）' : '';
+        return `- [ ] ${title}${suffix}`;
+      })
       .join('\n');
+    const dispatchNotes = [
+      initialParallelCount > 1 ? `可同时启动 ${initialParallelCount} 项` : '',
+      reusedCompletedCount > 0 ? `复用已完成 ${reusedCompletedCount} 个` : '',
+      completedSkippedCount > 0 ? `工作区已完成跳过 ${completedSkippedCount} 个` : '',
+    ]
+      .filter((note) => note.length > 0)
+      .join('，');
     persistPm2AssistantMessage({
       userId: input.handoff.userId,
       sessionId: input.toSessionId,
       handoffId: input.handoff.id,
       step: 'dispatch',
-      text: `📋 已派发 ${packages.length} 个子任务：\n${dispatchSummary}\n\n_等待 executor/reviewer 完成后进行 Quality Review_`,
+      text: `📋 任务清单（共 ${packages.length} 项${dispatchNotes ? `，${dispatchNotes}` : ''}）：\n${dispatchSummary}\n\n_完成后会自动检查并汇总结果_`,
     });
 
     // 8. 写入 d 层 handoff 的 result_json（记录派发了哪些子 handoff）
     writeArchitectureReviewResult(input.handoff.id, {
-      dispatchedHandoffIds: createdHandoffs.map((h) => h.id),
+      dispatchedHandoffIds,
       packageCount: packages.length,
       parallelCount: parallelExecutors.length,
+      reusedCompletedCount,
+      completedSkippedCount,
       // T-18：成功路径也记录「解析数 / 派发数 / 上限」，否则事后无法核对
       // 计划里的任务是否被上限截断（只在超限时才写会丢掉正常情况的对照）。
       parsedCount: tasks.length,
-      dispatchedCount: packages.length,
+      dispatchedCount: dispatchedHandoffIds.length,
       cap: maxDispatchPackages,
       truncated: 0,
       architectureReview: architectureReviewResult,
@@ -1113,7 +1259,7 @@ function runArchitectureLint(
   // ─── 阶段 1：内置规则 ─────────────────────────────────────────────────
 
   // 规则 1：不允许直接操作数据库（应通过 store/repository 层）
-  if (/直接.*sql|raw.*query|直接操作.*数据库/i.test(lintTarget)) {
+  if (containsDirectSqlDirective(lintTarget)) {
     pushIssue({
       ruleId: 'builtin-no-direct-sql',
       severity: 'blocking',
@@ -1230,6 +1376,29 @@ function runArchitectureLint(
   };
 }
 
+/**
+ * 判断计划里是否存在「真的要直接写 SQL」的指令。
+ *
+ * 不能只对全文跑 `/直接.*sql/`：技术选型对比表（`ORM vs 直接 SQL`）和
+ * 负向约束（`禁止在 Handler 中直接写 SQL`）都会被误判成违规，进而让
+ * architecture review 无限退回 PM1。逐行判断，跳过否定句与对比/备选说明。
+ */
+function containsDirectSqlDirective(content: string): boolean {
+  const directSqlPattern = /直接.*sql|raw.*query|直接操作.*数据库/i;
+  const negatedPattern =
+    /(?:禁止|不得|不允许|严禁|避免|不要|不能|不可|杜绝|拒绝|不使用|不采用|不走|无需|无须)[^。；;\n]{0,40}(?:直接[^。；;\n]{0,20}(?:sql|数据库)|raw[^。；;\n]{0,20}query)/i;
+  const comparisonPattern =
+    /(?:vs\.?|对比|比较|替代|备选|方案|取舍)[^。；;\n]{0,24}(?:直接[^。；;\n]{0,20}sql|raw[^。；;\n]{0,20}query)|(?:直接[^。；;\n]{0,20}sql|raw[^。；;\n]{0,20}query)[^。；;\n]{0,24}(?:vs\.?|对比|比较|取舍)/i;
+
+  for (const line of content.split('\n')) {
+    if (!directSqlPattern.test(line)) continue;
+    if (negatedPattern.test(line)) continue;
+    if (comparisonPattern.test(line)) continue;
+    return true;
+  }
+  return false;
+}
+
 function stripArchitecturePolicySections(planContent: string): string {
   const lines = planContent.split('\n');
   const stripped: string[] = [];
@@ -1296,19 +1465,19 @@ function createReviewArtifact(input: {
   });
 
   const artifactId = randomUUID();
+  const content = buildArchitectureReviewMarkdown(input.result);
   sqliteRun(
     `INSERT INTO artifacts (
        id, session_id, user_id, type, title, content, version,
        phase, team_workspace_id, parent_artifact_id
      ) VALUES (?, ?, ?, 'markdown', 'Architecture Review', ?, 1, 'review_report', ?, NULL)`,
-    [
-      artifactId,
-      input.sessionId,
-      input.userId,
-      buildArchitectureReviewMarkdown(input.result),
-      input.teamWorkspaceId,
-    ],
+    [artifactId, input.sessionId, input.userId, content, input.teamWorkspaceId],
   );
+  writeTeamArtifactWorkspaceFile({
+    sessionId: input.sessionId,
+    phase: 'review_report',
+    content,
+  });
   return artifactId;
 }
 
@@ -1317,6 +1486,120 @@ function writeArchitectureReviewResult(handoffId: string, result: Record<string,
     `UPDATE handoff_records SET result_json = ?, updated_at = datetime('now') WHERE id = ?`,
     [JSON.stringify(result), handoffId],
   );
+}
+
+/** PM2 开始/恢复执行时暂存上一轮派发状态，防止恢复扫描基于旧清单重复触发评审。 */
+function parkPm2DispatchReviewState(pm2HandoffId: string): void {
+  const row = sqliteGet<{ result_json: string | null }>(
+    `SELECT result_json FROM handoff_records WHERE id = ? LIMIT 1`,
+    [pm2HandoffId],
+  );
+  if (!row?.result_json) return;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(row.result_json);
+  } catch {
+    return;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+  const record = { ...(parsed as Record<string, unknown>) };
+  const dispatched = record['dispatchedHandoffIds'];
+  if (Array.isArray(dispatched) && dispatched.length > 0) {
+    record['previousDispatchedHandoffIds'] = dispatched;
+  }
+  delete record['dispatchedHandoffIds'];
+  record['qualityReviewPending'] = false;
+  sqliteRun(
+    `UPDATE handoff_records SET result_json = ?, updated_at = datetime('now') WHERE id = ?`,
+    [JSON.stringify(record), pm2HandoffId],
+  );
+}
+
+interface ReusableCompletedChild {
+  goal: string | null;
+  handoffId: string;
+}
+
+interface PreviousDispatchState {
+  hasAnyPrevious: boolean;
+  hasNonCompletedPrevious: boolean;
+  previousTaskIds: Set<string>;
+  reusableByTaskId: Map<string, ReusableCompletedChild>;
+}
+
+/**
+ * 读取当前 PM2 handoff 上一轮派发的子 handoff 状态。
+ * - 用于自动重派时复用 completed 且交付结果完整的子任务；
+ * - 用于区分「部分失败重派」（保留已完成）与「全部完成但语义评审失败」（全部重做）。
+ */
+function listPreviousDispatchState(pm2HandoffId: string): PreviousDispatchState {
+  const state: PreviousDispatchState = {
+    hasAnyPrevious: false,
+    hasNonCompletedPrevious: false,
+    previousTaskIds: new Set<string>(),
+    reusableByTaskId: new Map<string, ReusableCompletedChild>(),
+  };
+  const resultRow = sqliteGet<{ result_json: string | null }>(
+    `SELECT result_json FROM handoff_records WHERE id = ? LIMIT 1`,
+    [pm2HandoffId],
+  );
+  if (!resultRow?.result_json) return state;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(resultRow.result_json);
+  } catch {
+    return state;
+  }
+  const dispatched =
+    typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+      ? ((parsed as Record<string, unknown>)['previousDispatchedHandoffIds'] ??
+        (parsed as Record<string, unknown>)['dispatchedHandoffIds'])
+      : null;
+  if (!Array.isArray(dispatched) || dispatched.length === 0) return state;
+  state.hasAnyPrevious = true;
+  for (const childId of dispatched) {
+    if (typeof childId !== 'string' || childId.length === 0) continue;
+    const child = sqliteGet<{
+      id: string;
+      state: string;
+      payload_json: string | null;
+      result_json: string | null;
+    }>(`SELECT id, state, payload_json, result_json FROM handoff_records WHERE id = ? LIMIT 1`, [
+      childId,
+    ]);
+    if (!child) {
+      state.hasNonCompletedPrevious = true;
+      continue;
+    }
+    let payload: Record<string, unknown> | null = null;
+    try {
+      const parsedPayload = child.payload_json ? JSON.parse(child.payload_json) : null;
+      if (parsedPayload && typeof parsedPayload === 'object' && !Array.isArray(parsedPayload)) {
+        payload = parsedPayload as Record<string, unknown>;
+      }
+    } catch {
+      payload = null;
+    }
+    const markers = payload?.['taskMarkers'];
+    const taskId =
+      markers && typeof markers === 'object' && !Array.isArray(markers)
+        ? (markers as Record<string, unknown>)['taskId']
+        : null;
+    if (typeof taskId === 'string' && taskId.length > 0) {
+      state.previousTaskIds.add(taskId);
+    }
+    if (child.state !== 'completed' || !child.result_json) {
+      state.hasNonCompletedPrevious = true;
+      continue;
+    }
+    if (typeof taskId !== 'string' || taskId.length === 0) continue;
+    if (state.reusableByTaskId.has(taskId)) continue;
+    state.reusableByTaskId.set(taskId, {
+      goal: typeof payload?.['goal'] === 'string' ? payload['goal'] : null,
+      handoffId: child.id,
+    });
+  }
+  return state;
 }
 
 function readHandoffResultJson(handoffId: string): Record<string, unknown> | null {

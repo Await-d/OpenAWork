@@ -1,6 +1,7 @@
 import { sqliteAll, sqliteRun } from '../infra/db.js';
 import {
   approvalCoversScope,
+  approvalRowsCoverScope,
   type ApprovalScopeMatchOptions,
 } from './permission-approval-match.js';
 
@@ -89,18 +90,21 @@ export function findMatchingPermissionGrant(
   scope: string,
   options: ApprovalScopeMatchOptions = {},
 ): PermissionGrantRow | null {
-  for (const grant of listPermissionGrantsForTool(userId, toolName)) {
-    if (
-      approvalCoversScope(
-        { id: grant.id, decision: 'permanent', scope: grant.scope, always_json: null },
-        scope,
-        options,
-      )
-    ) {
-      return grant;
-    }
-  }
-  return null;
+  const grants = listPermissionGrantsForTool(userId, toolName);
+  if (grants.length === 0) return null;
+  const toRow = (grant: PermissionGrantRow) => ({
+    id: grant.id,
+    decision: 'permanent' as const,
+    scope: grant.scope,
+    always_json: null,
+  });
+  // 多语句命令的每段各存一条 grant（`journalctl --user *` / `grep -E *` / `tail *`），
+  // 逐条判定时任何一条都覆盖不了整条命令 —— 必须合并起来按逐段口径判
+  // （见 approvalRowsCoverScope 注释）。
+  if (!approvalRowsCoverScope(grants.map(toRow), scope, options)) return null;
+  return (
+    grants.find((grant) => approvalCoversScope(toRow(grant), scope, options)) ?? grants[0] ?? null
+  );
 }
 
 /**

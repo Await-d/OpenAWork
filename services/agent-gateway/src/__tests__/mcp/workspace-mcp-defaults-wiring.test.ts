@@ -9,7 +9,7 @@
  *
  * 只改其中一部分时，工作区默认白名单会在另一部分**静默失效**：现场形态就是
  * 「flat 模式生效、legacy 部署完全看不到效果」，而两条路径都不会报错。这条测试
- * 用源码级断言钉住「三个入口必须共用 `resolveSessionMcpAllowlistForSession`」，
+ * 用源码级断言钉住「三个入口必须共用 `resolveSessionMcpPolicyForSession`」，
  * 将来新增第四条路径时它会失败，提醒改的人一起接上。
  *
  * 断言的是**结构**（谁调了谁）而不是行为——行为由 `workspace-mcp-defaults.test.ts`
@@ -38,8 +38,8 @@ const TOOL_SURFACE_CALLERS = ['routes/stream.ts', 'routes/stream-runtime.ts'] as
 
 describe('工作区 MCP 白名单的入口同源', () => {
   for (const file of ENTRY_FILES) {
-    it(`${file} 走 resolveSessionMcpAllowlistForSession`, () => {
-      expect(readSource(file)).toMatch(/resolveSessionMcpAllowlistForSession/);
+    it(`${file} 走 resolveSessionMcpPolicyForSession`, () => {
+      expect(readSource(file)).toMatch(/resolveSessionMcpPolicyForSession/);
     });
   }
 
@@ -48,7 +48,7 @@ describe('工作区 MCP 白名单的入口同源', () => {
       const source = readSource(file);
       expect(source).toMatch(/assembleStreamToolSurface\s*\(/);
       // 自己再算一遍白名单 = 又出现第二个实现，漂移会从这里重新长出来。
-      expect(source).not.toMatch(/resolveSessionMcpAllowlistForSession/);
+      expect(source).not.toMatch(/resolveSessionMcpPolicyForSession/);
     });
   }
 

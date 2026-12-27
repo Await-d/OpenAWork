@@ -85,6 +85,10 @@ const SAMPLE_STATE = {
       activeTabId: 'tab-1',
     },
   },
+  teamState: {
+    'teamV2.sessionViewState': '{"s-1":{"middleTab":"graph"}}',
+    'teamV2.leftSidebar.collapsed': '1',
+  },
 } as const;
 
 async function buildApp(): Promise<FastifyInstance> {
@@ -153,6 +157,7 @@ describe('settings workspace-state routes', () => {
       expect(body.state.browserTabsByWorkspace['/w/a']?.tabs[0]?.url).toBe(
         'https://example.test/app',
       );
+      expect(body.state.teamState).toEqual(SAMPLE_STATE.teamState);
       expect(typeof body.updatedAt).toBe('string');
 
       // 落库键名固定：后续清理 / 迁移都按它寻址。

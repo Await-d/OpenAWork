@@ -167,8 +167,17 @@ export async function registerSettingsProviderRoutes(app: FastifyInstance): Prom
         parseStoredJson(subagentPolicyRow?.value),
       );
       const subagentModelPolicy = parsed.subagentModelPolicy ?? storedSubagentPolicy;
-      // 子代理数量限制：字段缺省表示「未变更」，保持已落库值（与 subagentModelPolicy 同语义）。
-      const subagentLimits = parsed.subagentLimits ?? resolveSubagentLimitsForUser(user.sub);
+      // 子代理/团队数量限制：字段缺省表示「未变更」，保持已落库值（与 subagentModelPolicy 同语义）。
+      const storedSubagentLimits = resolveSubagentLimitsForUser(user.sub);
+      const subagentLimits = parsed.subagentLimits
+        ? {
+            ...storedSubagentLimits,
+            ...parsed.subagentLimits,
+            maxActiveTeamExecutors:
+              parsed.subagentLimits.maxActiveTeamExecutors ??
+              storedSubagentLimits.maxActiveTeamExecutors,
+          }
+        : storedSubagentLimits;
       const storedUpstreamPrefixRules = parseStoredGlobalUpstreamPrefixRules(
         parseStoredJson(upstreamPrefixRulesRow?.value),
       );

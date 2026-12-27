@@ -234,6 +234,105 @@ export function resolveBrowsersPath(
   return join(resolveDataDir(), 'browsers');
 }
 
+/**
+ * 浏览器目录可达性检查的墙钟上限（毫秒）。
+ *
+ * `PLAYWRIGHT_BROWSERS_PATH` 可能指向已失效的 autofs / NFS / FUSE 挂载：对这类路径的
+ * `stat` 会阻塞数十秒甚至更久，拖垮启动与状态接口。这里必须有界。
+ */
+export const BROWSERS_PATH_REACHABILITY_TIMEOUT_MS = 500;
+
+export interface NormalizePlaywrightBrowsersPathResult {
+  /** 原始环境变量值（未设置时为 null）。 */
+  configured: string | null;
+  /** 归一后实际生效的浏览器目录（不保证目录已存在）。 */
+  effective: string;
+  /** 是否因配置路径不可达而回退到网关数据目录。 */
+  fellBack: boolean;
+}
+
+export interface NormalizePlaywrightBrowsersPathOptions {
+  env?: NodeJS.ProcessEnv;
+  resolveDataDir?: () => string;
+  /** 测试注入点：检查路径状态；缺省用 `fs.stat`。 */
+  statPath?: (path: string) => Promise<{ isDirectory(): boolean }>;
+  /** 可达性检查墙钟上限（毫秒）；`<= 0` 关闭超时。 */
+  timeoutMs?: number;
+}
+
+type BrowsersPathState = 'usable' | 'missing' | 'unreachable';
+
+function isMissingPathError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  return code === 'ENOENT' || code === 'ENOTDIR';
+}
+
+async function inspectBrowsersPath(
+  path: string,
+  statPath: (path: string) => Promise<{ isDirectory(): boolean }>,
+  timeoutMs: number,
+): Promise<BrowsersPathState> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const check = statPath(path).then(
+      (stats): BrowsersPathState => (stats.isDirectory() ? 'usable' : 'unreachable'),
+      (error: unknown): BrowsersPathState =>
+        isMissingPathError(error) ? 'missing' : 'unreachable',
+    );
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+      return await check;
+    }
+    const timeout = new Promise<BrowsersPathState>((resolve) => {
+      timer = setTimeout(() => resolve('unreachable'), timeoutMs);
+      timer.unref?.();
+    });
+    return await Promise.race([check, timeout]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
+}
+
+/**
+ * 归一 `PLAYWRIGHT_BROWSERS_PATH`：配置目录不可达（超时 / 非目录 / 设备错误等）时，
+ * 回退到 `<gateway 数据目录>/browsers` 并写回环境变量。
+ *
+ * 为什么必须在网关启动早期（任何 browser-automation / Playwright 动态 import 之前）
+ * 调用：Playwright 的 `registryDirectory` 在模块首次求值时读取该环境变量并固定下来，
+ * 之后再改环境变量不会影响 `chromium.executablePath()`。探针、安装器与启动参数都依赖
+ * 这同一份解析结果，必须保持一致。
+ *
+ * 路径不存在（ENOENT）不算不可达：这是正常的「尚未安装」状态，保留原值让安装器创建。
+ */
+export async function normalizePlaywrightBrowsersPathEnv(
+  options: NormalizePlaywrightBrowsersPathOptions = {},
+): Promise<NormalizePlaywrightBrowsersPathResult> {
+  const env = options.env ?? process.env;
+  const resolveDataDir = options.resolveDataDir ?? resolveGatewayDataDir;
+  const configured = env[BROWSERS_PATH_ENV]?.trim() || null;
+  const fallback = join(resolveDataDir(), 'browsers');
+  if (!configured) {
+    return { configured: null, effective: fallback, fellBack: false };
+  }
+
+  const state = await inspectBrowsersPath(
+    configured,
+    options.statPath ?? ((target) => stat(target)),
+    options.timeoutMs ?? BROWSERS_PATH_REACHABILITY_TIMEOUT_MS,
+  );
+  if (state === 'usable' || state === 'missing') {
+    return { configured, effective: configured, fellBack: false };
+  }
+
+  env[BROWSERS_PATH_ENV] = fallback;
+  logGatewayWarn('[browser-installer] PLAYWRIGHT_BROWSERS_PATH 不可达，回退到网关数据目录', {
+    configured,
+    fallback,
+  });
+  return { configured, effective: fallback, fellBack: true };
+}
+
 interface InstallerState {
   state: BrowserInstallState;
   startedAt: number | null;

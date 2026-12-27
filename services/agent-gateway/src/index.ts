@@ -50,6 +50,7 @@ import {
   resolveCodegraphStartupAutoInstall,
   runCodegraphStartupPreflight,
 } from './codegraph/startup-preflight.js';
+import { normalizePlaywrightBrowsersPathEnv } from './browser-live/browser-installer.js';
 
 const ADMIN_EMAIL = globalThis.process?.env['ADMIN_EMAIL'] ?? 'admin@openAwork.local';
 const ADMIN_PASSWORD = globalThis.process?.env['ADMIN_PASSWORD'] ?? 'admin123456';
@@ -311,7 +312,7 @@ export const OPENAWORK_BASE_URL = (globalThis.process?.env['OPENAWORK_BASE_URL']
   '',
 );
 
-await app.register(cors, { origin: true });
+await app.register(cors, { origin: true, exposedHeaders: ['ETag'] });
 await app.register(compress, {
   threshold: 1024,
   // `br` 是**能力声明**，不是当前浏览器的实际收益——别把这一行当绩效手段。
@@ -651,6 +652,21 @@ try {
   } catch (error) {
     bootLogger.fail(step, error instanceof Error ? error.message : String(error));
     throw error;
+  }
+
+  // 浏览器目录归一必须早于任何 browser-automation / Playwright 动态 import：
+  // Playwright 在模块首次求值时读取 `PLAYWRIGHT_BROWSERS_PATH` 并固定 registry 目录，
+  // 之后再改环境变量不会生效。配置路径指向失效挂载时回退到网关数据目录，避免状态接口
+  // 一直落到 probe-failed。探测本身有界且失败不阻塞启动。
+  step = bootLogger.start('gateway.browser-browsers-path');
+  try {
+    const browsersPath = await normalizePlaywrightBrowsersPathEnv();
+    bootLogger.succeed(step, undefined, {
+      effective: browsersPath.effective,
+      fellBack: browsersPath.fellBack,
+    });
+  } catch (error) {
+    bootLogger.fail(step, error instanceof Error ? error.message : String(error));
   }
 
   step = bootLogger.start('gateway.connect-db');
@@ -1008,6 +1024,19 @@ try {
       const message = err instanceof Error ? err.message : String(err);
       bootLogger.fail(step, message);
     }
+  }
+
+  // 历史团队产物补写工作区文件：旧版本只写 artifacts 表，文件 tab / converge 读不到。
+  // 只补缺失的 `.agentdocs/<phase>.md`，不覆盖用户手改过的文档；失败不阻塞启动。
+  step = bootLogger.start('gateway.team-artifact-files');
+  try {
+    const { backfillTeamArtifactWorkspaceFiles } =
+      await import('./handoff/runner/artifact-workspace-files.js');
+    const summary = backfillTeamArtifactWorkspaceFiles();
+    bootLogger.succeed(step, undefined, summary);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    bootLogger.fail(step, message);
   }
 
   step = bootLogger.start('gateway.listen', undefined, { host, port });

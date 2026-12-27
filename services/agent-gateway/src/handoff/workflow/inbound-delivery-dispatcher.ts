@@ -2,6 +2,7 @@ import type { InputImageContent, TeamReasoningEffort } from '@openAwork/shared';
 import { randomUUID } from 'node:crypto';
 import { sqliteAll, sqliteGet, sqliteRun, sqliteTransaction } from '../../infra/db.js';
 import { appendSessionMessageV2 } from '../../message/message-v2-adapter.js';
+import { consumePendingControlSignal } from '../store/inbound-store.js';
 import { getAnyInFlightStreamRequestForSession } from '../../routes/stream-cancellation.js';
 import { logGatewayWarn } from '../../infra/gateway-logger.js';
 import { reconcileSessionStateStatus } from '../../session/session-runtime-state.js';
@@ -43,7 +44,11 @@ export async function dispatchInboundDeliveries(
     `SELECT DISTINCT s.id, s.user_id FROM team_inbound_outbox o
     JOIN session_inbound_messages i ON i.id = o.inbound_id JOIN sessions s ON s.id = i.to_session_id AND s.user_id = i.user_id
     WHERE s.role_layer = 'reception' AND s.state_status = 'running'
-      AND (o.state = 'pending' OR (o.state = 'processing' AND o.lease_until_ms <= ?))
+      AND (
+        o.state = 'pending'
+        OR o.state = 'deferred'
+        OR (o.state = 'processing' AND o.lease_until_ms <= ?)
+      )
       AND (? IS NULL OR s.id = ?) LIMIT 32`,
     [now, input.sessionId ?? null, input.sessionId ?? null],
   );
@@ -73,7 +78,7 @@ export async function dispatchInboundDeliveries(
       `SELECT o.inbound_id, i.user_id, i.to_session_id,
       CASE WHEN i.state = 'expired' OR (i.expires_at IS NOT NULL AND i.expires_at < datetime(? / 1000, 'unixepoch')) THEN 1 ELSE 0 END AS expired
       FROM team_inbound_outbox o JOIN session_inbound_messages i ON i.id = o.inbound_id
-      WHERE o.state IN ('pending','processing') AND (o.state = 'pending' OR o.lease_until_ms <= ?)
+      WHERE o.state IN ('pending','processing','deferred') AND (o.state IN ('pending','deferred') OR o.lease_until_ms <= ?)
         AND (i.state IN ('expired','dead') OR (i.expires_at IS NOT NULL AND i.expires_at < datetime(? / 1000, 'unixepoch')) OR (o.attempt_count >= ? AND o.outcome_json IS NULL)) LIMIT 64`,
       [now, now, now, MAX_ATTEMPTS],
     );
@@ -102,25 +107,92 @@ export async function dispatchInboundDeliveries(
       });
     }
   });
+  // 空闲 reception 会话里遗留的 pending 控制信号（cancel/pause/resume）必须在调度业务
+  // 输入之前被消费掉。控制信号只对「写入时正在执行的轮次」有意义，而 reception 的
+  // 调度 SQL 又用「无 pending control」挡住新输入；如果没人消费，一个残留在空闲会话上
+  // 的 cancel_signal（写入后会话恰好没在跑，或级联取消给每个后代都发了一份）就会永久
+  // 挡住此后所有用户输入（现场：team 页面发消息完全没有反应 / 看不到流式）。
+  // 语义保持「控制信号优先」：本 tick 消费到信号的会话不调度业务输入（跳过本轮），
+  // 下一个 tick 再正常投递 —— 既不会让新输入抢跑，也不会永久卡死。
+  // 仍在 running / paused 的会话不碰（控制信号由正在执行的流在 round 边界消费）。
+  const deferredSessionsByControl = new Set<string>();
+  const pendingControlSessions = sqliteAll<{
+    id: string;
+    user_id: string;
+    state_status: string | null;
+  }>(
+    `SELECT DISTINCT s.id, s.user_id, s.state_status
+       FROM session_inbound_messages i
+       JOIN sessions s ON s.id = i.to_session_id AND s.user_id = i.user_id
+      WHERE s.role_layer = 'reception'
+        AND i.state = 'pending'
+        AND i.message_type IN ('cancel_signal', 'pause_signal', 'resume_signal')
+      LIMIT 64`,
+  );
+  for (const session of pendingControlSessions) {
+    if (session.state_status === 'running' || session.state_status === 'paused') continue;
+    if (
+      getAnyInFlightStreamRequestForSession({
+        sessionId: session.id,
+        userId: session.user_id,
+      })
+    ) {
+      continue;
+    }
+    const processingDelivery = sqliteGet<{ inbound_id: string }>(
+      `SELECT o.inbound_id
+         FROM team_inbound_outbox o
+         JOIN session_inbound_messages i ON i.id = o.inbound_id
+        WHERE i.to_session_id = ?
+          AND o.state = 'processing'
+          AND o.lease_until_ms > ?
+        LIMIT 1`,
+      [session.id, now],
+    );
+    if (processingDelivery) continue;
+    let consumedAny = false;
+    for (let guard = 0; guard < 16; guard += 1) {
+      const consumed = consumePendingControlSignal({ toSessionId: session.id });
+      if (!consumed) break;
+      consumedAny = true;
+    }
+    if (consumedAny) {
+      deferredSessionsByControl.add(session.id);
+    }
+  }
+
   const rows = sqliteAll<DeliveryRow>(
     `SELECT o.*, i.user_id, i.to_session_id, i.payload_json, s.state_status, s.metadata_json
     FROM team_inbound_outbox o JOIN session_inbound_messages i ON i.id = o.inbound_id
     JOIN sessions s ON s.id = i.to_session_id AND s.user_id = i.user_id
-    WHERE s.role_layer = 'reception' AND (o.state = 'pending' OR (o.state = 'processing' AND o.lease_until_ms <= ?))
+    WHERE s.role_layer = 'reception'
+      AND (
+        o.state = 'pending'
+        OR (o.state = 'processing' AND o.lease_until_ms <= ?)
+        OR (o.state = 'deferred' AND o.available_at_ms <= ?)
+      )
       AND o.available_at_ms <= ? AND (? IS NULL OR i.to_session_id = ?)
       AND i.state NOT IN ('expired', 'dead')
       AND (o.outcome_json IS NOT NULL OR (COALESCE(s.state_status, '') NOT IN ('running','paused')
-        AND NOT EXISTS (SELECT 1 FROM session_inbound_messages control WHERE control.to_session_id = i.to_session_id AND control.state = 'pending' AND control.message_type IN ('cancel_signal','pause_signal','resume_signal'))
-        AND NOT EXISTS (SELECT 1 FROM handoff_records h WHERE h.from_session_id = i.to_session_id AND h.state IN ('pending','claimed','running'))))
+        AND NOT EXISTS (SELECT 1 FROM session_inbound_messages control WHERE control.to_session_id = i.to_session_id AND control.state = 'pending' AND control.message_type IN ('cancel_signal','pause_signal','resume_signal'))))
+      -- 主对话是同步前台：普通 pending 输入不受后台 handoff 阻塞，是否真的能
+      -- 分流由 reception-orchestrator 决定（只读问题即时回答；工作意图转 deferred）。
+      -- deferred 项只在当前 reception 已无活跃 handoff 时重新投递。
+      AND (o.state <> 'deferred' OR NOT EXISTS (
+        SELECT 1 FROM handoff_records h
+        WHERE h.from_session_id = i.to_session_id
+          AND h.state IN ('pending','claimed','running')
+      ))
       AND NOT EXISTS (SELECT 1 FROM team_inbound_outbox previous JOIN session_inbound_messages pi ON pi.id = previous.inbound_id
         WHERE pi.to_session_id = i.to_session_id AND previous.state IN ('pending','processing') AND pi.rowid < i.rowid)
     ORDER BY o.available_at_ms, i.rowid LIMIT 16`,
-    [now, now, input.sessionId ?? null, input.sessionId ?? null],
+    [now, now, now, input.sessionId ?? null, input.sessionId ?? null],
   );
   const started: Promise<void>[] = [];
   for (const row of rows) {
     if (inFlight.size >= 8) break;
     if (inFlight.has(row.to_session_id)) continue;
+    if (deferredSessionsByControl.has(row.to_session_id)) continue;
     if (
       !row.outcome_json &&
       (row.state_status === 'paused' ||
@@ -134,8 +206,12 @@ export async function dispatchInboundDeliveries(
     const token = randomUUID();
     const claimed = sqliteGet<{ inbound_id: string }>(
       `UPDATE team_inbound_outbox SET state = 'processing', lease_token = ?, lease_until_ms = ?, attempt_count = attempt_count + 1
-      WHERE inbound_id = ? AND (state = 'pending' OR (state = 'processing' AND lease_until_ms <= ?)) RETURNING inbound_id`,
-      [token, now + LEASE_MS, row.inbound_id, now],
+      WHERE inbound_id = ? AND (
+        state = 'pending'
+        OR (state = 'processing' AND lease_until_ms <= ?)
+        OR (state = 'deferred' AND available_at_ms <= ?)
+      ) RETURNING inbound_id`,
+      [token, now + LEASE_MS, row.inbound_id, now, now],
     );
     if (!claimed) continue;
     inFlight.add(row.to_session_id);
@@ -200,6 +276,15 @@ async function runDelivery(row: DeliveryRow, token: string): Promise<void> {
       });
     }
     if (leaseLost) return;
+    if (outcome.reason === 'deferred-until-handoff-free') {
+      // 工作意图已回执用户，但当前有后台 handoff 在执行：转入 deferred，等该
+      // reception 的活跃 handoff 全部结束后由调度自动重新投递（不阻塞后续只读提问）。
+      sqliteRun(
+        `UPDATE team_inbound_outbox SET state = 'deferred', attempt_count = attempt_count - 1, available_at_ms = 0, lease_token = NULL, lease_until_ms = NULL WHERE inbound_id = ? AND lease_token = ? AND lease_until_ms > ?`,
+        [row.inbound_id, token, Date.now()],
+      );
+      return;
+    }
     if (['handoff-active', 'orchestration-in-flight'].includes(outcome.reason ?? '')) {
       sqliteRun(
         `UPDATE team_inbound_outbox SET state = 'pending', attempt_count = attempt_count - 1, available_at_ms = ?, lease_token = NULL, lease_until_ms = NULL WHERE inbound_id = ? AND lease_token = ? AND lease_until_ms > ?`,
@@ -213,6 +298,7 @@ async function runDelivery(row: DeliveryRow, token: string): Promise<void> {
         'direct-answer',
         'light-answer',
         'clarify-needed',
+        'already-running',
         'grill-started',
         'grill-images-added',
         'grill-cancelled',
@@ -220,6 +306,10 @@ async function runDelivery(row: DeliveryRow, token: string): Promise<void> {
         'grill-awaiting-confirmation',
         'grill-none',
         'grill-exhausted',
+        'l1-fast-lane',
+        'too-many-images',
+        'too-many-image-sources',
+        'image-source-unavailable',
       ].includes(outcome.reason ?? '');
     if (!success) throw new Error(outcome.reason ?? 'delivery-outcome-unknown');
     sqliteTransaction(() => {

@@ -127,6 +127,7 @@ function toToolResultAttachments(
       ...(attachment.detail ? { detail: attachment.detail } : {}),
       ...(attachment.fileId ? { fileId: attachment.fileId } : {}),
       ...(attachment.filename ? { fileName: attachment.filename } : {}),
+      ...(attachment.filePath ? { filePath: attachment.filePath } : {}),
       ...(attachment.url ? { imageUrl: attachment.url } : {}),
       ...(attachment.mime ? { mimeType: attachment.mime } : {}),
     }));
@@ -154,6 +155,7 @@ function buildToolResultAttachmentParts(input: {
     ...(attachment.detail ? { detail: attachment.detail } : {}),
     ...(attachment.fileId ? { fileId: attachment.fileId } : {}),
     ...(attachment.fileName ? { filename: attachment.fileName } : {}),
+    ...(attachment.filePath ? { filePath: attachment.filePath } : {}),
     url: attachment.imageUrl ?? '',
   }));
 
@@ -288,6 +290,7 @@ export function v2ToV1Message(withParts: MessageWithParts): Message {
             ...(part.detail ? { detail: part.detail } : {}),
             ...(part.fileId ? { fileId: part.fileId } : {}),
             ...(part.filename ? { fileName: part.filename } : {}),
+            ...(part.filePath ? { filePath: part.filePath } : {}),
             ...(part.url ? { imageUrl: part.url } : {}),
             ...(part.mime ? { mimeType: part.mime } : {}),
           });
@@ -810,6 +813,7 @@ export function appendSessionMessageV2(input: {
             ...(c.detail ? { detail: c.detail } : {}),
             ...(c.fileId ? { fileId: c.fileId } : {}),
             ...(c.fileName ? { filename: c.fileName } : {}),
+            ...(c.filePath ? { filePath: c.filePath } : {}),
             url: c.imageUrl ?? '',
           },
         },

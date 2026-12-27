@@ -1,7 +1,7 @@
 /**
  * 对话模式提示词 ↔ Web 模式说明 同步契约
  *
- * 背景：`apps/web/src/pages/chat-page/mode/dialogue-mode.ts` 是模式提示词行为的
+ * 背景：`apps/web/src/utils/chat/dialogue-mode.ts` 是模式提示词行为的
  * UI 镜像（模式选择器文案与说明）。两侧此前靠人工同步，本契约在网关侧读取 Web
  * 源码做语义锚点断言：任一侧漂移（Web 不再声明某模式、或锚点短语被删）都会失败。
  *
@@ -16,7 +16,7 @@ import { describe, expect, it } from 'vitest';
 import { DIALOGUE_MODE_SYSTEM_PROMPTS } from '../../routes/stream-system-prompts.js';
 
 const WEB_MODE_DEFINITIONS_PATH = fileURLToPath(
-  new URL('../../../../../apps/web/src/pages/chat-page/mode/dialogue-mode.ts', import.meta.url),
+  new URL('../../../../../apps/web/src/utils/chat/dialogue-mode.ts', import.meta.url),
 );
 
 /** 每个模式在两侧都必须存在的语义锚点（须同时表达该模式的核心行为）。 */

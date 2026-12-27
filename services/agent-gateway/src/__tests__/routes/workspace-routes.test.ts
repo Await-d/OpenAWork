@@ -15,6 +15,8 @@ import type * as SshWorkspaceFileIndexModule from '../../workspace/ssh-workspace
 import type * as UserWorkspaceAllowlistModule from '../../workspace/user-workspace-allowlist.js';
 import type * as WorkspaceFileIndexModule from '../../workspace/workspace-file-index.js';
 import type * as WorkspaceSafetyModule from '../../workspace/workspace-safety.js';
+import type * as WorkspaceFilesEventsBusModule from '../../workspace/workspace-files-events-bus.js';
+import type { WorkspaceFilesChangedEvent } from '../../workspace/workspace-files-events-bus.js';
 
 const workspaceRoot = mkdtempSync(join(tmpdir(), 'openawork-workspace-routes-'));
 const outsideRoot = mkdtempSync(join(tmpdir(), 'openawork-workspace-outside-'));
@@ -43,6 +45,8 @@ let createSshConnection: typeof SshStoreModule.createSshConnection;
 let migrateSshTables: typeof SshStoreModule.migrateSshTables;
 let resetSshWorkspaceFileIndexCacheForTest: typeof SshWorkspaceFileIndexModule.resetSshWorkspaceFileIndexCacheForTest;
 let resolveUnboundSessionWorkspaceFallback: typeof WorkspaceSafetyModule.resolveUnboundSessionWorkspaceFallback;
+let __clearWorkspaceFilesEventsBusForTesting: typeof WorkspaceFilesEventsBusModule.__clearWorkspaceFilesEventsBusForTesting;
+let subscribeToWorkspaceFilesEvents: typeof WorkspaceFilesEventsBusModule.subscribeToWorkspaceFilesEvents;
 
 const USER_ID = 'u-workspace-routes';
 const SESSION_ID = 's-workspace-routes';
@@ -112,15 +116,24 @@ function seedSshSessionForUser(sessionId: string, userId: string): void {
 }
 
 /** 假 SSH 连接管理器：只提供路由解析与远端 find 所需的最小子集，不建立真实连接。 */
-function createFakeSshManager(status: SSHConnection['status']): {
+function createFakeSshManager(
+  status: SSHConnection['status'],
+  execCommandImpl?: (
+    connectionId: string,
+    command: string,
+  ) => Promise<{ stdout: string; stderr: string; exitCode: number }>,
+): {
   manager: SSHConnectionManager;
   execCommand: ReturnType<typeof vi.fn>;
 } {
-  const execCommand = vi.fn(async () => ({
-    stdout: './src/App.tsx\n./src/utils/format.ts\n',
-    stderr: '',
-    exitCode: 0,
-  }));
+  const execCommand = vi.fn(
+    execCommandImpl ??
+      (async () => ({
+        stdout: './src/App.tsx\n./src/utils/format.ts\n',
+        stderr: '',
+        exitCode: 0,
+      })),
+  );
   const connection: SSHConnection = {
     id: SSH_CONNECTION_ID,
     name: 'test',
@@ -161,8 +174,12 @@ function createFakeSshManager(status: SSHConnection['status']): {
 function registerSshService(
   status: SSHConnection['status'],
   sessionId: string = SSH_SESSION_ID,
+  execCommandImpl?: (
+    connectionId: string,
+    command: string,
+  ) => Promise<{ stdout: string; stderr: string; exitCode: number }>,
 ): ReturnType<typeof vi.fn> {
-  const { manager, execCommand } = createFakeSshManager(status);
+  const { manager, execCommand } = createFakeSshManager(status, execCommandImpl);
   const service = new SshServiceCtor({ manager });
   service.getBindings().bind(sessionId, SSH_CONNECTION_ID);
   setSshService(service);
@@ -199,6 +216,13 @@ beforeAll(async () => {
   ).resetSshWorkspaceFileIndexCacheForTest;
   resolveUnboundSessionWorkspaceFallback = (await import('../../workspace/workspace-safety.js'))
     .resolveUnboundSessionWorkspaceFallback;
+  // 必须动态导入：该模块的导入链会加载 db.ts，若静态导入会在测试文件顶部的
+  // 环境变量赋值之前求值，导致 WORKSPACE_ROOT / WORKSPACE_ACCESS_MODE 失效。
+  const workspaceFilesEventsBusModule =
+    await import('../../workspace/workspace-files-events-bus.js');
+  __clearWorkspaceFilesEventsBusForTesting =
+    workspaceFilesEventsBusModule.__clearWorkspaceFilesEventsBusForTesting;
+  subscribeToWorkspaceFilesEvents = workspaceFilesEventsBusModule.subscribeToWorkspaceFilesEvents;
 });
 
 beforeEach(() => {
@@ -352,6 +376,131 @@ describe('workspace routes', () => {
     }
   });
 
+  it('GET /workspace/file 带 allowOutsideWorkspace=1 时允许读取 workspaceRoot 之外的文件', async () => {
+    const filePath = join(projectRoot, 'notes.txt');
+    const nestedRoot = join(projectRoot, 'nested');
+    mkdirSync(nestedRoot, { recursive: true });
+    writeFileSync(filePath, 'hello', 'utf8');
+
+    const app = await buildApp();
+    try {
+      const response = await app.inject({
+        method: 'GET',
+        url:
+          `/workspace/file?path=${encodeURIComponent(filePath)}` +
+          `&workspaceRoot=${encodeURIComponent(nestedRoot)}&allowOutsideWorkspace=1`,
+        headers: { authorization: bearer(app) },
+      });
+
+      expect(response.statusCode).toBe(200);
+      expect(response.json()).toMatchObject({ path: filePath, content: 'hello' });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('GET /workspace/file/binary 带 allowOutsideWorkspace=1 时越界可读，缺省仍 403', async () => {
+    const filePath = join(projectRoot, 'notes.bin');
+    const nestedRoot = join(projectRoot, 'nested');
+    mkdirSync(nestedRoot, { recursive: true });
+    writeFileSync(filePath, 'binary-bytes', 'utf8');
+
+    const app = await buildApp();
+    try {
+      const denied = await app.inject({
+        method: 'GET',
+        url:
+          `/workspace/file/binary?path=${encodeURIComponent(filePath)}` +
+          `&workspaceRoot=${encodeURIComponent(nestedRoot)}`,
+        headers: { authorization: bearer(app) },
+      });
+      expect(denied.statusCode).toBe(403);
+
+      const allowed = await app.inject({
+        method: 'GET',
+        url:
+          `/workspace/file/binary?path=${encodeURIComponent(filePath)}` +
+          `&workspaceRoot=${encodeURIComponent(nestedRoot)}&allowOutsideWorkspace=1`,
+        headers: { authorization: bearer(app) },
+      });
+      expect(allowed.statusCode).toBe(200);
+      expect(allowed.body).toBe('binary-bytes');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('GET /workspace/file/stat 带 allowOutsideWorkspace=1 时越界可读，缺省仍 403', async () => {
+    const filePath = join(projectRoot, 'notes.txt');
+    const nestedRoot = join(projectRoot, 'nested');
+    mkdirSync(nestedRoot, { recursive: true });
+    writeFileSync(filePath, 'hello', 'utf8');
+
+    const app = await buildApp();
+    try {
+      const denied = await app.inject({
+        method: 'GET',
+        url:
+          `/workspace/file/stat?path=${encodeURIComponent(filePath)}` +
+          `&workspaceRoot=${encodeURIComponent(nestedRoot)}`,
+        headers: { authorization: bearer(app) },
+      });
+      expect(denied.statusCode).toBe(403);
+
+      const allowed = await app.inject({
+        method: 'GET',
+        url:
+          `/workspace/file/stat?path=${encodeURIComponent(filePath)}` +
+          `&workspaceRoot=${encodeURIComponent(nestedRoot)}&allowOutsideWorkspace=1`,
+        headers: { authorization: bearer(app) },
+      });
+      expect(allowed.statusCode).toBe(200);
+      expect(allowed.json()).toMatchObject({ path: filePath, exists: true, isFile: true });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('allowOutsideWorkspace=1 不绕过用户 allowlist 与忽略规则保护', async () => {
+    const nestedRoot = join(projectRoot, 'nested');
+    mkdirSync(nestedRoot, { recursive: true });
+    const otherProject = join(workspaceRoot, 'other-project');
+    mkdirSync(otherProject, { recursive: true });
+    const otherFile = join(otherProject, 'secret.txt');
+    writeFileSync(otherFile, 'secret', 'utf8');
+    const envFile = join(projectRoot, '.env');
+    writeFileSync(envFile, 'TOKEN=1', 'utf8');
+
+    const app = await buildApp();
+    try {
+      const allowlistDenied = await app.inject({
+        method: 'GET',
+        url:
+          `/workspace/file?path=${encodeURIComponent(otherFile)}` +
+          `&workspaceRoot=${encodeURIComponent(nestedRoot)}&allowOutsideWorkspace=1`,
+        headers: { authorization: bearer(app) },
+      });
+      expect(allowlistDenied.statusCode).toBe(403);
+      expect(allowlistDenied.json()).toMatchObject({
+        error: '当前账号无权访问该工作区路径。',
+      });
+
+      const ignoreDenied = await app.inject({
+        method: 'GET',
+        url:
+          `/workspace/file?path=${encodeURIComponent(envFile)}` +
+          `&workspaceRoot=${encodeURIComponent(nestedRoot)}&allowOutsideWorkspace=1`,
+        headers: { authorization: bearer(app) },
+      });
+      expect(ignoreDenied.statusCode).toBe(403);
+      expect(ignoreDenied.json()).toMatchObject({
+        error: '目标路径已被工作区忽略规则拦截。',
+      });
+    } finally {
+      await app.close();
+    }
+  });
+
   /** 未绑定工作区的普通 chat 会话：文件读取应回退到「未绑定会话默认工作区」。 */
   function seedUnboundSession(sessionId: string): void {
     dbModule.sqliteRun(
@@ -381,11 +530,14 @@ describe('workspace routes', () => {
       });
 
       expect(response.statusCode).toBe(200);
-      expect(response.json()).toEqual({
+      const body = response.json();
+      expect(body).toMatchObject({
         path: filePath,
         content: '# 默认工作区里的笔记\n',
         truncated: false,
       });
+      expect(typeof body.etag).toBe('string');
+      expect(body.etag.length).toBeGreaterThan(0);
     } finally {
       await app.close();
     }
@@ -1378,6 +1530,46 @@ describe('workspace routes', () => {
     }
   });
 
+  it('GET /workspace/files/search?refresh=1 忽略新鲜缓存并返回新建文件', async () => {
+    const firstFile = join(projectRoot, 'src', 'alpha.ts');
+    mkdirSync(dirname(firstFile), { recursive: true });
+    writeFileSync(firstFile, 'export {};\n', 'utf8');
+
+    const app = await buildApp();
+    try {
+      const searchUrl =
+        `/workspace/files/search?path=${encodeURIComponent(projectRoot)}` + '&q=alpha';
+
+      const first = await app.inject({
+        method: 'GET',
+        url: searchUrl,
+        headers: { authorization: bearer(app) },
+      });
+      expect(first.statusCode).toBe(200);
+      expect(first.json().files).toEqual(['src/alpha.ts']);
+
+      writeFileSync(join(projectRoot, 'src', 'alpha-extra.ts'), 'export {};\n', 'utf8');
+
+      const cached = await app.inject({
+        method: 'GET',
+        url: searchUrl,
+        headers: { authorization: bearer(app) },
+      });
+      expect(cached.statusCode).toBe(200);
+      expect(cached.json().files).not.toContain('src/alpha-extra.ts');
+
+      const refreshed = await app.inject({
+        method: 'GET',
+        url: `${searchUrl}&refresh=1`,
+        headers: { authorization: bearer(app) },
+      });
+      expect(refreshed.statusCode).toBe(200);
+      expect(refreshed.json().files).toContain('src/alpha-extra.ts');
+    } finally {
+      await app.close();
+    }
+  });
+
   it('GET /workspace/files/search 超出限流预算后返回中文 429 与 Retry-After', async () => {
     const filePath = join(projectRoot, 'src', 'index.ts');
     mkdirSync(dirname(filePath), { recursive: true });
@@ -1649,6 +1841,47 @@ describe('workspace routes — SSH 远程文件检索', () => {
     }
   });
 
+  it('SSH 会话的 refresh=1 忽略缓存并重新执行远端 find', async () => {
+    seedSshWorkspaceSession();
+    let findCount = 0;
+    const execCommand = registerSshService('connected', SSH_SESSION_ID, async () => {
+      findCount += 1;
+      return {
+        stdout: findCount === 1 ? './src/App.tsx\n' : './src/App.tsx\n./src/Fresh.tsx\n',
+        stderr: '',
+        exitCode: 0,
+      };
+    });
+
+    const app = await buildApp();
+    try {
+      const searchUrl =
+        `/workspace/files/search?path=${encodeURIComponent(SSH_REMOTE_ROOT)}` +
+        `&q=Fresh&sessionId=${encodeURIComponent(SSH_SESSION_ID)}`;
+      const headers = { authorization: bearer(app) };
+
+      const first = await app.inject({ method: 'GET', url: searchUrl, headers });
+      expect(first.statusCode).toBe(200);
+      expect(first.json().files).toEqual([]);
+
+      const cached = await app.inject({ method: 'GET', url: searchUrl, headers });
+      expect(cached.statusCode).toBe(200);
+      expect(cached.json().files).toEqual([]);
+      expect(execCommand).toHaveBeenCalledTimes(1);
+
+      const refreshed = await app.inject({
+        method: 'GET',
+        url: `${searchUrl}&refresh=1`,
+        headers,
+      });
+      expect(refreshed.statusCode).toBe(200);
+      expect(refreshed.json().files).toEqual(['src/Fresh.tsx']);
+      expect(execCommand).toHaveBeenCalledTimes(2);
+    } finally {
+      await app.close();
+    }
+  });
+
   it('草稿会话的 SSH 连接未连接时返回 409，而非空 200', async () => {
     const { manager } = createFakeSshManager('connected');
     setSshService(new SshServiceCtor({ manager }));
@@ -1889,6 +2122,138 @@ describe('POST /workspace/entries/delete', () => {
       expect(response.statusCode).toBe(400);
       expect(response.json()).toMatchObject({ code: 'batch_not_supported_for_ssh' });
     } finally {
+      await app.close();
+    }
+  });
+});
+
+describe('GET /workspace/file/stat 与写操作脏标记广播', () => {
+  beforeEach(() => {
+    __clearWorkspaceFilesEventsBusForTesting();
+  });
+
+  it('GET /workspace/file/stat 返回与读取一致的弱 ETag 且禁止缓存', async () => {
+    const filePath = join(projectRoot, 'stat-target.txt');
+    writeFileSync(filePath, 'hello stat', 'utf8');
+
+    const app = await buildApp();
+    try {
+      const headers = { authorization: bearer(app) };
+      const [fileResponse, statResponse] = await Promise.all([
+        app.inject({
+          method: 'GET',
+          url: `/workspace/file?path=${encodeURIComponent(filePath)}`,
+          headers,
+        }),
+        app.inject({
+          method: 'GET',
+          url: `/workspace/file/stat?path=${encodeURIComponent(filePath)}`,
+          headers,
+        }),
+      ]);
+
+      expect(fileResponse.statusCode).toBe(200);
+      expect(statResponse.statusCode).toBe(200);
+      expect(statResponse.headers['cache-control']).toBe('private, no-store');
+      const body = statResponse.json() as {
+        path: string;
+        exists: boolean;
+        isFile: boolean;
+        size: number;
+        mtimeMs: number;
+        etag: string;
+      };
+      expect(body).toMatchObject({ path: filePath, exists: true, isFile: true, size: 10 });
+      expect(typeof body.mtimeMs).toBe('number');
+      expect(body.etag).toBe(fileResponse.headers['etag']);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('GET /workspace/file/stat 文件不存在返回中文 404', async () => {
+    const missingPath = join(projectRoot, 'stat-missing.txt');
+    const app = await buildApp();
+    try {
+      const response = await app.inject({
+        method: 'GET',
+        url: `/workspace/file/stat?path=${encodeURIComponent(missingPath)}`,
+        headers: { authorization: bearer(app) },
+      });
+
+      expect(response.statusCode).toBe(404);
+      expect(response.json()).toMatchObject({ error: '目标文件不存在。' });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('GET /workspace/file/stat 在 SSH 绑定会话读取远端元数据', async () => {
+    seedSshWorkspaceSession();
+    registerSshService('connected', SSH_SESSION_ID, async (_connectionId, command) => {
+      if (command.includes('stat -c')) {
+        return { stdout: '42 1700000000\n', stderr: '', exitCode: 0 };
+      }
+      return { stdout: '', stderr: '', exitCode: 0 };
+    });
+
+    const app = await buildApp();
+    try {
+      const response = await app.inject({
+        method: 'GET',
+        url:
+          `/workspace/file/stat?path=${encodeURIComponent(join(SSH_REMOTE_ROOT, 'remote.ts'))}` +
+          `&sessionId=${encodeURIComponent(SSH_SESSION_ID)}`,
+        headers: { authorization: bearer(app) },
+      });
+
+      expect(response.statusCode).toBe(200);
+      expect(response.json()).toMatchObject({
+        path: join(SSH_REMOTE_ROOT, 'remote.ts'),
+        exists: true,
+        isFile: true,
+        size: 42,
+        mtimeMs: 1_700_000_000_000,
+        etag: 'W/"f-42-1700000000000000"',
+      });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('PUT /workspace/file 成功后返回新 ETag 并广播 http_write 脏标记', async () => {
+    const filePath = join(projectRoot, 'broadcast-write.md');
+    writeFileSync(filePath, 'old content', 'utf8');
+    const events: WorkspaceFilesChangedEvent[] = [];
+    const stop = subscribeToWorkspaceFilesEvents((event) => events.push(event));
+
+    const app = await buildApp();
+    try {
+      const response = await app.inject({
+        method: 'PUT',
+        url: '/workspace/file',
+        payload: {
+          path: filePath,
+          content: 'new content',
+          sessionId: SESSION_ID,
+        },
+        headers: { authorization: bearer(app) },
+      });
+
+      expect(response.statusCode).toBe(200);
+      const body = response.json() as { success: boolean; etag?: string };
+      expect(body.success).toBe(true);
+      expect(typeof body.etag).toBe('string');
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({
+        type: 'workspace.files.changed',
+        reason: 'http_write',
+        userId: USER_ID,
+        sessionId: SESSION_ID,
+        workspaceRoot: projectRoot,
+      });
+    } finally {
+      stop();
       await app.close();
     }
   });

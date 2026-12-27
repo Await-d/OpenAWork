@@ -91,6 +91,9 @@ const channelConversationsQuerySchema = z.object({
   limit: z.coerce.number().min(1).max(100).default(20),
   offset: z.coerce.number().min(0).default(0),
 });
+const channelConversationCreateBodySchema = z.object({
+  chatId: z.string().trim().min(1).max(200),
+});
 const channelRouteParamsSchema = z.object({
   id: z.string().min(1),
 });
@@ -833,6 +836,44 @@ export async function channelRoutes(app: FastifyInstance): Promise<void> {
       });
       step.succeed(undefined, { channelId: id, count: conversations.length });
       return reply.send({ conversations });
+    },
+  );
+
+  app.post(
+    '/channels/:id/conversations',
+    { onRequest: [requireAuth] },
+    async (request: FastifyRequest, reply: FastifyReply) => {
+      const parsedParams = channelRouteParamsSchema.safeParse(request.params);
+      if (!parsedParams.success) {
+        return reply.status(400).send({ error: 'Invalid channel id' });
+      }
+
+      const { id } = parsedParams.data;
+      const { step } = startRequestWorkflow(request, 'channel.create-conversation', undefined, {
+        channelId: id,
+      });
+      const parsedBody = channelConversationCreateBodySchema.safeParse(request.body);
+      if (!parsedBody.success) {
+        step.fail('invalid input');
+        return reply.status(400).send({ error: 'Invalid input', issues: parsedBody.error.issues });
+      }
+
+      const user = request.user as JwtPayload;
+      const instance = resolveUserChannels(user.sub).find((channel) => channel.id === id);
+      if (!instance) {
+        step.fail('channel not found');
+        return reply.status(404).send({ error: 'Channel not found' });
+      }
+
+      const { chatId } = parsedBody.data;
+      const sessionId = upsertChannelSession({
+        chatId,
+        channel: instance,
+        sessionKey: buildChannelSessionKey(instance.id, chatId),
+        userId: user.sub,
+      });
+      step.succeed(undefined, { channelId: id, sessionId });
+      return reply.send({ sessionId });
     },
   );
 

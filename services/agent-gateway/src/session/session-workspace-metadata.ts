@@ -82,6 +82,7 @@ const teamDefinitionSchema = z.object({
 const teamInitStepSchema = z.object({
   key: z.enum([
     'scan-shared-record',
+    'init-git-repo',
     'read-project-level1',
     'extract-project-memory',
     'understand-architecture',

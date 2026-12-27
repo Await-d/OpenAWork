@@ -247,6 +247,7 @@ export function findReusableTeamRoleSession(
         AND json_extract(${metadataExpression}, '$.teamRoleInstance.roleLayer') = ?
         AND ${parentSessionExpression} = ?
         ${personaPredicate}
+        AND COALESCE(s.substate, '') NOT IN ('failed', 'cancelled')
         AND NOT EXISTS (
           SELECT 1
             FROM handoff_records h
@@ -280,6 +281,7 @@ function findBoundTeamRoleSessionInstance(
         AND i.parent_session_id = ?
         AND i.role_layer = ?
         AND i.persona_key = ?
+        AND COALESCE(s.substate, '') NOT IN ('failed', 'cancelled')
         AND NOT EXISTS (
           SELECT 1
             FROM handoff_records h
@@ -415,6 +417,7 @@ function findLegacyReusableTeamRoleSession(input: TeamRoleSessionLookupInput): {
        AND h.to_session_id IS NOT NULL
        AND s.role_layer = ?
        AND ${parentSessionExpression} = ?
+       AND COALESCE(s.substate, '') NOT IN ('failed', 'cancelled')
         AND NOT EXISTS (
           SELECT 1
             FROM handoff_records active

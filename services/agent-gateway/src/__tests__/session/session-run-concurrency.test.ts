@@ -133,6 +133,31 @@ describe('默认放开：交互回合不进闸门（主对话不应看到「排�
     (await queued)?.release();
   });
 
+  it('团队执行池独立于通用后台/chat 池：通用池满不影响团队槽位', async () => {
+    const general = await acquireRunSlot({ priority: 'background', sessionId: 'chat-bg' });
+    expect(general).not.toBeNull();
+
+    const team = await acquireSessionRunSlot({
+      priority: 'background',
+      pool: 'team',
+      sessionId: 'team-exec',
+      resolveLimit: () => 2,
+    });
+    expect(team).not.toBeNull();
+    expect(currentSnapshot()).toMatchObject({
+      active: 1,
+      teamActive: 1,
+      queuedBackground: 0,
+      queuedTeam: 0,
+    });
+    expect(readSessionRunConcurrencySnapshot(resolvedLimit, 2).teamLimit).toBe(2);
+
+    general?.release();
+    expect(currentSnapshot()).toMatchObject({ active: 0, teamActive: 1 });
+    team?.release();
+    expect(currentSnapshot()).toMatchObject({ active: 0, teamActive: 0 });
+  });
+
   it('快照标注 interactiveGated=false（前端据此不把用户的会话报成排队）', () => {
     expect(currentSnapshot().interactiveGated).toBe(false);
   });

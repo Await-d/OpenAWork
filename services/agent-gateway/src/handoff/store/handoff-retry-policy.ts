@@ -10,6 +10,9 @@ export const UNRECOVERABLE_FAILED_HANDOFF_REASON_PREFIXES = [
   'Spec Review 未通过',
   'quality-review-degraded-summary-failed:',
   'heartbeat-timeout-max-retry-exceeded',
+  // 上游被取消导致的依赖阻塞：重试下游没有意义（上游已经不在），
+  // 旧数据也应归入不可恢复、可关闭，而不是反复进入可重试队列。
+  'blocked-by-dependency:dependency-cancelled:',
 ] as const;
 
 export const UNRECOVERABLE_FAILED_HANDOFF_REASON_SUBSTRINGS = ['需要用户介入'] as const;

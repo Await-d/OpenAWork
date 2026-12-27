@@ -290,7 +290,11 @@ export async function handleLspRenameTool(
     };
   }
 
-  const output = await executeLspRename(parsed.data, assertSessionWorkingDirectory(sessionId));
+  const output = await executeLspRename(
+    parsed.data,
+    assertSessionWorkingDirectory(sessionId),
+    sessionId,
+  );
   await markCodegraphFilesStaleBestEffort({
     sessionId,
     files: [parsed.data.filePath],

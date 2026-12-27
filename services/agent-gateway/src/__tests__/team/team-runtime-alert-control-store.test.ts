@@ -83,4 +83,83 @@ describe('team-runtime-alert-control-store', () => {
     expect(controls[0]?.alertCode).toBe(alertCodes[0]);
     expect(controls.at(-1)?.alertCode).toBe(alertCodes.at(-1));
   });
+
+  it('按 scopeKey 隔离控制记录：读写清除互不影响且全局查询不泄漏 scoped 记录', () => {
+    alertControlStore.upsertTeamRuntimeAlertControl({
+      alertCode: 'latency-violation',
+      note: 'scope A',
+      scopeKey: 'workspace:a',
+      state: 'acknowledged',
+      userId: USER_ID,
+    });
+    alertControlStore.upsertTeamRuntimeAlertControl({
+      alertCode: 'latency-violation',
+      note: 'scope B',
+      scopeKey: 'workspace:b',
+      state: 'suppressed',
+      suppressedUntilMs: Date.now() + 60_000,
+      userId: USER_ID,
+    });
+
+    expect(alertControlStore.listTeamRuntimeAlertControls({ userId: USER_ID })).toEqual([]);
+    expect(
+      alertControlStore.listTeamRuntimeAlertControls({
+        alertCodes: ['latency-violation'],
+        scopeKey: 'workspace:a',
+        userId: USER_ID,
+      }),
+    ).toEqual([
+      expect.objectContaining({
+        alertCode: 'latency-violation',
+        note: 'scope A',
+        state: 'acknowledged',
+      }),
+    ]);
+    expect(
+      alertControlStore.getTeamRuntimeAlertControl({
+        alertCode: 'latency-violation',
+        scopeKey: 'workspace:b',
+        userId: USER_ID,
+      }),
+    ).toMatchObject({ alertCode: 'latency-violation', note: 'scope B', state: 'suppressed' });
+
+    expect(
+      alertControlStore.clearTeamRuntimeAlertControl({
+        alertCode: 'latency-violation',
+        scopeKey: 'workspace:a',
+        userId: USER_ID,
+      }),
+    ).toBe(true);
+    expect(
+      alertControlStore.getTeamRuntimeAlertControl({
+        alertCode: 'latency-violation',
+        scopeKey: 'workspace:a',
+        userId: USER_ID,
+      }),
+    ).toBeNull();
+    expect(
+      alertControlStore.getTeamRuntimeAlertControl({
+        alertCode: 'latency-violation',
+        scopeKey: 'workspace:b',
+        userId: USER_ID,
+      }),
+    ).toMatchObject({ note: 'scope B', state: 'suppressed' });
+
+    alertControlStore.upsertTeamRuntimeAlertControl({
+      alertCode: 'latency-violation',
+      note: 'global',
+      state: 'acknowledged',
+      userId: USER_ID,
+    });
+    expect(alertControlStore.listTeamRuntimeAlertControls({ userId: USER_ID })).toEqual([
+      expect.objectContaining({ alertCode: 'latency-violation', note: 'global' }),
+    ]);
+    expect(
+      alertControlStore.getTeamRuntimeAlertControl({
+        alertCode: 'latency-violation',
+        scopeKey: 'workspace:b',
+        userId: USER_ID,
+      }),
+    ).toMatchObject({ note: 'scope B' });
+  });
 });

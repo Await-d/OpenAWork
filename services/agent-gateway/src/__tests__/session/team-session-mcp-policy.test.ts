@@ -291,6 +291,49 @@ describe('team/session MCP authorization policy', () => {
     expect(poolMock.withOperationRetryMock).toHaveBeenCalledTimes(1);
   });
 
+  it('deniedServerIds 只排除命中项（含系统内置），不影响其它 server', async () => {
+    setUserMcpServers([
+      {
+        id: 'fs',
+        name: 'filesystem',
+        type: 'stdio',
+        command: 'filesystem-mcp',
+        enabled: true,
+        source: 'user',
+      },
+    ]);
+
+    const ids = catalogServerIds(
+      await listMcpToolsForUser(USER_ID, { deniedServerIds: ['fs', 'grep_app'] }),
+    );
+    expect(ids).not.toContain('fs');
+    expect(ids).not.toContain('grep_app');
+    expect(ids).toContain('lsp');
+  });
+
+  it('deniedServerIds 在执行期硬拒（工作区范围限制）', async () => {
+    setUserMcpServers([
+      {
+        id: 'fs',
+        name: 'filesystem',
+        type: 'stdio',
+        command: 'filesystem-mcp',
+        enabled: true,
+        source: 'user',
+      },
+    ]);
+    poolMock.withOperationRetryMock.mockClear();
+
+    await expect(
+      callMcpToolForSession(
+        'session-t6',
+        { serverId: 'fs', toolName: 'read_file', arguments: { path: '/tmp/a' } },
+        { deniedServerIds: ['fs'] },
+      ),
+    ).rejects.toThrow(/not allowed|not permitted|not authorized/i);
+    expect(poolMock.withOperationRetryMock).not.toHaveBeenCalled();
+  });
+
   it('forwards per-server timeoutMs to the MCP adapter callTool', async () => {
     // Given: a server configured with a longer per-call timeout (e.g. xiaohongshu publish).
     setUserMcpServers([

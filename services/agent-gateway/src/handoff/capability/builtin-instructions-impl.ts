@@ -16,13 +16,20 @@ import {
   type InstructionContext,
   type InstructionResult,
 } from './builtin-instructions.js';
-import { createHandoff, resolveSessionTurnClientRequestId } from '../store/handoff-store.js';
+import {
+  cancelSupersededFailedHandoffs,
+  createHandoff,
+  getHandoff,
+  resolveSessionTurnClientRequestId,
+} from '../store/handoff-store.js';
 import { submitInboundMessage } from '../store/inbound-store.js';
 import { setSubstate } from '../store/substate-store.js';
 import { sqliteRun, sqliteGet } from '../../infra/db.js';
 import { randomUUID } from 'node:crypto';
 import { publishHandoffEvent, publishTeamEvent } from '../bus/team-events-bus.js';
 import { logGatewayWarn } from '../../infra/gateway-logger.js';
+import { writeTeamArtifactWorkspaceFile } from '../runner/artifact-workspace-files.js';
+import { getSessionWorkingDirectory } from '../../workspace/workspace-safety.js';
 import { verifyExecutionChecklist } from './execution-verification.js';
 import {
   extractComparablePathsFromText,
@@ -58,6 +65,7 @@ function resolveInstructionTurnClientRequestId(ctx: InstructionContext): string 
 registerInstruction({
   name: 'route_to_orchestrate',
   ownerLayer: 'reception',
+  terminal: true,
   description:
     '把用户的原始意图转交给 PM1 任务规划层（c）。用于复杂任务（开发/修复/重构等）。' +
     '调用前请确认用户意图清晰；模糊请求应先用 request_user_input 追问。',
@@ -68,12 +76,38 @@ registerInstruction({
     teamWorkspaceId: z.string().nullable().optional(),
   }),
   handler: async (ctx, args): Promise<InstructionResult> => {
+    const clientRequestId = resolveInstructionTurnClientRequestId(ctx);
+    // 新一轮 reception→pm1 派发前，作废旧回合遗留的 failed handoff（保留失败原因），
+    // 避免旧失败长期计入 runtime health 或被 remediation 按旧 payload 误重派。
+    try {
+      const supersededIds = cancelSupersededFailedHandoffs({
+        userId: ctx.userId,
+        rootSessionId: ctx.sessionId,
+        exceptClientRequestId: clientRequestId,
+      });
+      for (const supersededId of supersededIds) {
+        const record = getHandoff({ userId: ctx.userId, handoffId: supersededId });
+        if (record) {
+          publishHandoffEvent({
+            type: 'handoff.cancelled',
+            record,
+            payload: { reason: 'superseded-by-new-round' },
+          });
+        }
+      }
+    } catch (err) {
+      logGatewayWarn(
+        `[route_to_orchestrate] 清理上一轮 failed handoff 失败：${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+    }
     const handoff = createHandoff({
       userId: ctx.userId,
       fromSessionId: ctx.sessionId,
       fromRoleLayer: 'reception',
       toRoleLayer: 'pm1',
-      clientRequestId: resolveInstructionTurnClientRequestId(ctx),
+      clientRequestId,
       payload: {
         sourceIntent: args.sourceIntent,
         rewrittenIntent: args.rewrittenIntent,
@@ -100,6 +134,7 @@ registerInstruction({
 registerInstruction({
   name: 'reply_direct',
   ownerLayer: 'reception',
+  terminal: true,
   description: '直接回答用户的简单问题，不需要派发给团队下游。仅用于知识查询、闲聊、状态汇报。',
   schema: z.object({
     text: z.string().min(1).max(4000).describe('给用户的回答内容（Markdown）'),
@@ -127,6 +162,7 @@ registerInstruction({
 registerInstruction({
   name: 'request_user_input',
   ownerLayer: 'reception',
+  terminal: true,
   description: '当用户意图模糊时向用户追问。用具体问题缩小理解范围。',
   schema: z.object({
     question: z.string().min(1).max(2000).describe('需要用户回答的问题'),
@@ -342,6 +378,11 @@ registerInstruction({
         args.parentArtifactId ?? null,
       ],
     );
+    writeTeamArtifactWorkspaceFile({
+      sessionId: ctx.sessionId,
+      phase: args.phase,
+      content: args.content,
+    });
     return {
       ok: true,
       message: `已提交 ${args.phase} artifact (id=${id.slice(0, 8)})`,
@@ -392,6 +433,56 @@ registerInstruction({
 });
 
 // ─── d: pm2 层指令 ─────────────────────────────────────────────────────────
+
+/**
+ * PM2 LLM 直接通过 `dispatch_package` 工具派发时，把子 handoff 记入当前运行中的
+ * PM2 handoff result_json.dispatchedHandoffIds，确保质量评审 reconciler 能等待
+ * 全部子任务并触发评审（否则手工派发路径的 children 对 reconciler 不可见）。
+ */
+function trackPm2ManualDispatchChild(input: {
+  userId: string;
+  pm2SessionId: string;
+  childHandoffId: string;
+}): void {
+  const row = sqliteGet<{ id: string; result_json: string | null }>(
+    `SELECT id, result_json FROM handoff_records
+      WHERE user_id = ? AND to_session_id = ? AND to_role_layer = 'pm2' AND state = 'running'
+      ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+    [input.userId, input.pm2SessionId],
+  );
+  if (!row) return;
+  let parsed: Record<string, unknown> = {};
+  if (row.result_json) {
+    try {
+      const value = JSON.parse(row.result_json) as unknown;
+      if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
+        parsed = value as Record<string, unknown>;
+      }
+    } catch {
+      parsed = {};
+    }
+  }
+  const existing = Array.isArray(parsed['dispatchedHandoffIds'])
+    ? parsed['dispatchedHandoffIds'].filter((value): value is string => typeof value === 'string')
+    : [];
+  const dispatchedHandoffIds = existing.includes(input.childHandoffId)
+    ? existing
+    : [...existing, input.childHandoffId];
+  parsed['dispatchedHandoffIds'] = dispatchedHandoffIds;
+  parsed['dispatchedCount'] = dispatchedHandoffIds.length;
+  parsed['packageCount'] = Math.max(
+    typeof parsed['packageCount'] === 'number' ? parsed['packageCount'] : 0,
+    dispatchedHandoffIds.length,
+  );
+  parsed['qualityReviewPending'] = true;
+  // 标记该 PM2 链路来自手工 dispatch_package，质量评审前需要补派独立 reviewer 兜底。
+  parsed['independentReviewRequired'] = true;
+  sqliteRun(
+    `UPDATE handoff_records SET result_json = ?, updated_at = datetime('now')
+      WHERE id = ? AND state = 'running'`,
+    [JSON.stringify(parsed), row.id],
+  );
+}
 
 /**
  * dispatch_package: d 层为单个任务创建 d→executor / d→reviewer handoff。
@@ -452,6 +543,11 @@ registerInstruction({
         // 未知 ID 由 watcher 判 dependency-missing，这里不做存在性过滤（避免静默放行）。
         ...(dependencyHandoffIds.length > 0 ? { dependencyHandoffIds } : {}),
       },
+    });
+    trackPm2ManualDispatchChild({
+      userId: ctx.userId,
+      pm2SessionId: ctx.sessionId,
+      childHandoffId: handoff.id,
     });
     publishHandoffEvent({
       type: 'handoff.created',
@@ -775,9 +871,11 @@ registerInstruction({
       normalized.checklist,
     );
     const ownedPaths = readOwnedPathsFromPayload(payload);
+    const workspaceRoot = getSessionWorkingDirectory(ctx.sessionId);
     const outOfScope = findOutOfScopePaths({
       changedFiles,
       ownedPaths,
+      ...(workspaceRoot ? { workspaceRoot } : {}),
     });
     if (outOfScope.length > 0) {
       return {
@@ -995,6 +1093,11 @@ registerInstruction({
        ) VALUES (?, ?, ?, 'markdown', ?, ?, 1, 'review_report', ?, NULL)`,
       [artifactId, ctx.sessionId, ctx.userId, title, content, teamWorkspaceId],
     );
+    writeTeamArtifactWorkspaceFile({
+      sessionId: ctx.sessionId,
+      phase: 'review_report',
+      content,
+    });
 
     const resultJson = {
       protocol: SUBMIT_REVIEW_REPORT_PROTOCOL,

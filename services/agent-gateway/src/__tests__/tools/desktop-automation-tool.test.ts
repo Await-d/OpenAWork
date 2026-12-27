@@ -9,7 +9,6 @@ import {
   type DesktopAutomationNetworkInput,
   type DesktopAutomationNetworkRequest,
   type DesktopAutomationNetworkSnapshot,
-  isDesktopAutomationRuntimeEnabled,
   runDesktopAutomationTool,
 } from '../../tools/desktop-automation.js';
 
@@ -88,6 +87,21 @@ class FakeDesktopAutomationManager implements DesktopAutomationManager {
 }
 
 describe('runDesktopAutomationTool', () => {
+  it('status 只读取当前状态；started=false 不是不可用结论', async () => {
+    const manager = new FakeDesktopAutomationManager();
+    manager.status.mockResolvedValueOnce({ enabled: true, started: false });
+
+    await expect(runDesktopAutomationTool({ action: 'status' }, manager)).resolves.toBe(
+      JSON.stringify({ enabled: true, started: false }),
+    );
+
+    expect(manager.status).toHaveBeenCalledOnce();
+    expect(manager.start).not.toHaveBeenCalled();
+    expect(desktopAutomationToolDefinition.description).toContain(
+      'started=false 仅表示浏览器尚未启动，不能据此判断浏览器不可用',
+    );
+  });
+
   it('执行滚动、等待、按键和内容读取动作', async () => {
     const manager = new FakeDesktopAutomationManager();
 
@@ -345,15 +359,5 @@ describe('runDesktopAutomationTool', () => {
     const schema = desktopAutomationToolDefinition.inputSchema;
     expect(schema.safeParse({ action: 'network_get', requestId: '' }).success).toBe(false);
     expect(schema.safeParse({ action: 'network_get' }).success).toBe(false);
-  });
-});
-
-describe('isDesktopAutomationRuntimeEnabled', () => {
-  it('只认 DESKTOP_AUTOMATION，不把兄弟开关 OPENAWORK_BROWSER_LIVE 当作等价', () => {
-    expect(isDesktopAutomationRuntimeEnabled({})).toBe(false);
-    expect(isDesktopAutomationRuntimeEnabled({ DESKTOP_AUTOMATION: '0' })).toBe(false);
-    expect(isDesktopAutomationRuntimeEnabled({ DESKTOP_AUTOMATION: 'true' })).toBe(false);
-    expect(isDesktopAutomationRuntimeEnabled({ OPENAWORK_BROWSER_LIVE: '1' })).toBe(false);
-    expect(isDesktopAutomationRuntimeEnabled({ DESKTOP_AUTOMATION: '1' })).toBe(true);
   });
 });

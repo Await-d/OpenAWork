@@ -200,6 +200,8 @@ export interface GetWorkspaceFileIndexInput {
   /** 忽略规则所属的工作区根；缺省时回退到 `rootPath`。 */
   ignoreRoot?: string;
   now?: number;
+  /** 用户手动刷新索引：丢弃缓存并重建，确保返回刷新时刻之后的最新文件清单。 */
+  forceRefresh?: boolean;
 }
 
 const fileIndexCache = new Map<string, CachedWorkspaceFileIndex>();
@@ -526,13 +528,41 @@ function scheduleBackgroundWorkspaceFileIndexBuild(input: GetWorkspaceFileIndexI
  * `now` 可注入，测试据此验证命中 / 过期。缓存只在进程内存里，超过
  * `WORKSPACE_FILE_INDEX_CACHE_MAX_ENTRIES` 时淘汰 `builtAt` 最小的根目录。
  */
+/**
+ * 强制重建 `rootPath` 的索引（用户手动刷新）。
+ *
+ * 不能只调用 `invalidateWorkspaceFileIndex` 再检索：失效会把后台重建排进防抖队列，
+ * 与随后的检索重复扫描；而若当时已有构建在跑，检索会直接拿到那份旧构建的结果。
+ * 这里先推进失效序号并等待在途构建结束，再单飞启动新一轮构建，保证返回值反映
+ * 刷新时刻之后的目录状态。
+ */
+async function refreshWorkspaceFileIndex(
+  input: GetWorkspaceFileIndexInput,
+  cacheKey: string,
+  now: number,
+): Promise<CachedWorkspaceFileIndex> {
+  fileIndexCache.delete(cacheKey);
+  bumpInvalidationEpoch(cacheKey);
+  while (inFlightIndexBuilds.has(cacheKey)) {
+    const running = inFlightIndexBuilds.get(cacheKey);
+    if (running === undefined) break;
+    await running.catch(() => undefined);
+  }
+  fileIndexCache.delete(cacheKey);
+  return startWorkspaceFileIndexBuild(input, now);
+}
+
 export async function getWorkspaceFileIndex(
   input: GetWorkspaceFileIndexInput,
 ): Promise<CachedWorkspaceFileIndex> {
-  const { rootPath } = input;
+  const { rootPath, forceRefresh = false } = input;
   const now = input.now ?? Date.now();
   const cacheKey = normalizeCachePath(rootPath);
   markIndexInterest(cacheKey);
+
+  if (forceRefresh) {
+    return refreshWorkspaceFileIndex(input, cacheKey, now);
+  }
 
   const cached = fileIndexCache.get(cacheKey);
   if (cached !== undefined) {

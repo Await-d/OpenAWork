@@ -26,6 +26,50 @@ import {
  * 的续写判定使用——**数值保持 10 不变**，语义收敛为「续写轮次上限」。
  */
 export const MAX_CONTINUATION_ROUNDS = 10;
+
+/**
+ * 团队状态快照（`teamStatusPrompt`）只在**回合首轮**作为尾部合成 user 消息注入。
+ *
+ * 它此前每轮都挂在末尾：工具调用续轮里模型看到的是一条全新的 `role: 'user'`
+ * 消息（任务树进度/下一步），加上 reception SOUL 的「每轮回复至少要落到一个
+ * 工具调用上」，模型会每轮都把这条快照当成新的用户提问、再次调用 `reply_direct`
+ * 汇报进度 —— 实测同一回合循环 329 轮、40 分钟不停（Doom loop 检测只拦「完全
+ * 相同的参数连续 3 次」，模型改几个字就绕过了）。状态快照对「续接工具结果」的
+ * 轮次没有意义，只应服务用户发起提问的首轮。
+ */
+export function shouldInjectTeamStatusPrompt(round: number): boolean {
+  return round === 1;
+}
+
+/**
+ * 会话末尾的合成 user 消息：
+ *   - `teamStatusPrompt`（任务树快照）只注入回合首轮；
+ *   - `syntheticContinuationPrompt`（溢出恢复 / 续写指令）按需追加。
+ *
+ * 抽成纯函数便于行为级回归：工具调用续轮绝不能再出现团队状态快照，
+ * 否则模型会把它当成新的用户提问。
+ */
+export function buildTrailingSyntheticMessages(input: {
+  round: number;
+  syntheticContinuationPrompt?: string;
+  teamStatusPrompt?: string | null;
+}): UnifiedMessage[] {
+  return [
+    ...(input.teamStatusPrompt &&
+    shouldInjectTeamStatusPrompt(input.round) &&
+    input.teamStatusPrompt.trim().length > 0
+      ? [{ role: 'user' as const, content: input.teamStatusPrompt } satisfies UnifiedMessage]
+      : []),
+    ...(input.syntheticContinuationPrompt
+      ? [
+          {
+            role: 'user' as const,
+            content: input.syntheticContinuationPrompt,
+          } satisfies UnifiedMessage,
+        ]
+      : []),
+  ];
+}
 import {
   isCompactionThresholdReached,
   parsePercentageOverride,
@@ -1356,7 +1400,7 @@ export async function runModelRound(input: {
     .join('\n\n');
 
   /**
-   * 会话末尾的合成 user 消息（每轮重算的活状态）。
+   * 会话末尾的合成 user 消息（团队状态快照仅在回合首轮注入）。
    *
    * `teamStatusPrompt` 是任务树快照（完成数 / 完成率 / 活动交接 / 最近完成任务），
    * 团队运行时每推进一个任务就会变。它此前挂在 `system[1]`：system 段位于**所有**
@@ -1364,21 +1408,17 @@ export async function runModelRound(input: {
    *（Anthropic 上等于丢掉整个对话前缀；OpenAI Chat / Responses 上 `system` 会被
    * `joinText` 合并成单条，连 `system[0]` 的后半段一起失效）。
    *
-   * 挂到末尾则只影响这一条：尾部本来就是每轮重写的缓存断点，前缀完全不动。
+   * 挂到末尾则只影响这一条：尾部本来就是缓存断点，前缀完全不动。
+   *
+   * **且只注入回合首轮**（`shouldInjectTeamStatusPrompt`）：工具调用续轮里它仍是
+   * 一条新的 user 消息，会让模型误以为用户又发话了（reception 因而每轮都再调
+   * `reply_direct` 汇报进度 → 无限循环）。
    */
-  const trailingSyntheticMessages: UnifiedMessage[] = [
-    ...(input.teamStatusPrompt && input.teamStatusPrompt.trim().length > 0
-      ? [{ role: 'user' as const, content: input.teamStatusPrompt } satisfies UnifiedMessage]
-      : []),
-    ...(input.syntheticContinuationPrompt
-      ? [
-          {
-            role: 'user' as const,
-            content: input.syntheticContinuationPrompt,
-          } satisfies UnifiedMessage,
-        ]
-      : []),
-  ];
+  const trailingSyntheticMessages: UnifiedMessage[] = buildTrailingSyntheticMessages({
+    round: input.round,
+    syntheticContinuationPrompt: input.syntheticContinuationPrompt,
+    teamStatusPrompt: input.teamStatusPrompt,
+  });
 
   const v2Tools =
     input.enabledTools.length > 0
@@ -1457,7 +1497,8 @@ export async function runModelRound(input: {
       memoryBlockInjected: !!input.memoryBlock,
       syntheticContinuationInjected: !!input.syntheticContinuationPrompt,
       teamResumePromptInjected: !!input.teamResumePrompt,
-      teamStatusPromptInjected: !!input.teamStatusPrompt,
+      teamStatusPromptInjected:
+        shouldInjectTeamStatusPrompt(input.round) && !!input.teamStatusPrompt,
       thinkingConfigApplied: shouldApplyThinkingConfig,
       requestOverrideBodyKeys: Object.keys(input.route.requestOverrides.body ?? {}),
       omittedBodyKeys: input.route.requestOverrides.omitBodyKeys ?? [],

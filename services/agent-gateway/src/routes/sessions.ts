@@ -5,7 +5,6 @@ import { promises as fsp } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type {
-  FileBackupRef,
   FileChangeGuaranteeLevel,
   FileChangeSourceKind,
   FileDiffContent,
@@ -25,7 +24,10 @@ import {
   isSessionRunQueued,
   readSessionRunConcurrencySnapshot,
 } from '../session/session-run-concurrency.js';
-import { resolveSessionRunConcurrencyLimitForUser } from '../session/session-run-concurrency-limit.js';
+import {
+  resolveSessionRunConcurrencyLimitForUser,
+  resolveTeamRunConcurrencyLimitForUser,
+} from '../session/session-run-concurrency-limit.js';
 import {
   buildSessionListEtag,
   matchesIfNoneMatch,
@@ -35,6 +37,10 @@ import {
   decodeSessionListCursor,
   encodeSessionListCursor,
 } from '../session/session-list-cursor.js';
+import {
+  parsePermissionAlwaysGroups,
+  parsePermissionAlwaysJson,
+} from '../permission/permission-contract.js';
 import { filterVisibleSessionMessages } from '../session/session-message-store.js';
 import {
   collectDescendantSessionIds,
@@ -51,7 +57,6 @@ import {
   upsertSessionMessageRating,
 } from '../session/session-message-rating-store.js';
 import {
-  captureBeforeWriteBackup,
   getSessionFileBackup,
   readSessionFileBackupContent,
 } from '../session/session-file-backup-store.js';
@@ -138,8 +143,15 @@ import {
   deriveWeakestGuaranteeLevel,
 } from '../session/session-file-changes-projection.js';
 import {
+  buildFileChangesSummaryWithReview,
+  buildReviewDecisionIndex,
+  fileChangesQuerySchema,
+  toPublicFileDiff,
+  toPublicSnapshot,
+  withFileReview,
+} from '../session/session-file-changes-view.js';
+import {
   aggregateSessionFileDiffs,
-  deleteRequestFileDiffs,
   getSessionFileDiffDetails,
   listRequestFileDiffs,
   listRequestFileDiffsWithText,
@@ -147,13 +159,7 @@ import {
   listSessionFileDiffsWithText,
   persistSessionFileDiffs,
 } from '../session/session-file-diff-store.js';
-import {
-  getReviewDecision,
-  listReviewDecisions,
-  upsertReviewDecision,
-  type SessionFileReviewDecision,
-  type SessionFileReviewDecisionRecord,
-} from '../session/session-file-review-decision-store.js';
+import { listReviewDecisions } from '../session/session-file-review-decision-store.js';
 import {
   compareSessionSnapshots,
   createRequestSnapshotRef,
@@ -163,10 +169,7 @@ import {
   listSessionSnapshots,
   persistSessionSnapshot,
 } from '../session/session-snapshot-store.js';
-import {
-  getFreshSessionRuntimeThread,
-  hasFreshSessionRuntimeThread,
-} from '../session/session-runtime-thread-store.js';
+import { getFreshSessionRuntimeThread } from '../session/session-runtime-thread-store.js';
 import {
   clearSessionTurnFailure,
   releaseStaleDecidingSessionRecordsForUser,
@@ -190,6 +193,18 @@ import { logGatewayError, logGatewayWarn } from '../infra/gateway-logger.js';
 import { resolveCreatedSessionModelConfig } from '../session/created-session-model-config.js';
 // 用户级 hooks 的 `SessionStart`。fire-and-forget——建会话的按钮不该等一条脚本跑完。
 import { dispatchSessionStartHook } from '../hooks/lifecycle-hooks.js';
+import {
+  applyFileWriteOperation,
+  buildWorkspaceReviewSummary,
+  readWorkspaceContentForPreview,
+} from '../session/session-file-write-support.js';
+import {
+  applySessionFileContentRevert,
+  applySessionFileReviewDecision,
+  fileChangeContentRevertSchema,
+  fileChangeReviewSchema,
+} from '../session/session-file-review-actions.js';
+import { SESSION_ROUTE_ERROR_MESSAGES } from '../session/session-route-error-messages.js';
 
 const createSessionSchema = z.object({
   metadata: z.record(z.unknown()).optional().default({}),
@@ -255,11 +270,13 @@ interface RecoveryPermissionRequestRow {
   preview_action: string | null;
   /** 待执行内容原文（仅 `run_code` 填）；旧库 / 旧行可能为 null。 */
   code_preview: string | null;
+  /** bash 逐段候选（`{ flat, groups }`）与其它工具的扁平 always 数组。 */
+  always_json: string | null;
   reason: string;
   risk_level: 'low' | 'medium' | 'high';
   scope: string;
   session_id: string;
-  status: 'pending' | 'approved' | 'rejected' | 'consumed';
+  status: 'pending' | 'deciding' | 'approved' | 'rejected' | 'consumed';
   tool_name: string;
 }
 
@@ -276,21 +293,6 @@ interface RecoveryQuestionRequestRow {
 const snapshotCompareQuerySchema = z.object({
   from: z.string().min(1),
   to: z.string().min(1),
-  includeText: z
-    .preprocess((value) => {
-      if (value === undefined) return undefined;
-      if (typeof value === 'boolean') return value;
-      if (typeof value === 'string') {
-        const normalized = value.trim().toLowerCase();
-        if (normalized === 'true' || normalized === '1') return true;
-        if (normalized === 'false' || normalized === '0' || normalized === '') return false;
-      }
-      return value;
-    }, z.boolean().optional())
-    .default(false),
-});
-
-const fileChangesQuerySchema = z.object({
   includeText: z
     .preprocess((value) => {
       if (value === undefined) return undefined;
@@ -377,27 +379,6 @@ const restoreApplySchema = z
       });
     }
   });
-
-const fileChangeReviewSchema = z
-  .object({
-    decision: z.enum(['accepted', 'rejected']),
-    filePath: z.string().min(1),
-    forceConflicts: z.boolean().optional().default(false),
-    requestId: z.string().min(1),
-  })
-  .strict();
-
-const fileChangeContentRevertSchema = z
-  .object({
-    // 仅用于审计（前端记录本次命中了哪些变更块），服务端不解释它。
-    blockIds: z.array(z.string().min(1)).max(200).optional(),
-    filePath: z.string().min(1),
-    // 目标内容：客户端把选中的变更块换回 before 版本后的全文。
-    nextContent: z.string().max(16 * 1024 * 1024),
-    // 该文件当前最新一条 diff 记录的 request id，用于定位 workspace root 与归属。
-    requestId: z.string().min(1),
-  })
-  .strict();
 
 /**
  * 会话的文件变更摘要（/recovery 与 /status 都走它）。
@@ -675,109 +656,6 @@ function listActiveSessionRunEvents(input: { sessionId: string; userId: string }
   });
 }
 
-function toPublicFileDiff(
-  diff: ReturnType<typeof listSessionFileDiffs>[number],
-  includeText: boolean,
-) {
-  return includeText
-    ? diff
-    : {
-        file: diff.file,
-        additions: diff.additions,
-        deletions: diff.deletions,
-        ...(diff.status ? { status: diff.status } : {}),
-        ...(diff.clientRequestId ? { clientRequestId: diff.clientRequestId } : {}),
-        ...(diff.requestId ? { requestId: diff.requestId } : {}),
-        ...(diff.toolName ? { toolName: diff.toolName } : {}),
-        ...(diff.toolCallId ? { toolCallId: diff.toolCallId } : {}),
-        ...(diff.sourceKind ? { sourceKind: diff.sourceKind } : {}),
-        ...(diff.guaranteeLevel ? { guaranteeLevel: diff.guaranteeLevel } : {}),
-      };
-}
-
-function buildReviewDecisionIndex(
-  decisions: SessionFileReviewDecisionRecord[],
-): Map<string, SessionFileReviewDecisionRecord> {
-  const index = new Map<string, SessionFileReviewDecisionRecord>();
-  for (const decision of decisions) {
-    index.set(`${decision.requestId}\u0000${decision.filePath}`, decision);
-  }
-  return index;
-}
-
-function withFileReview<T extends { file: string; requestId?: string }>(
-  diff: T,
-  index: Map<string, SessionFileReviewDecisionRecord>,
-): T & { reviewStatus?: SessionFileReviewDecision; revertRequestId?: string | null } {
-  const review = diff.requestId ? index.get(`${diff.requestId}\u0000${diff.file}`) : undefined;
-  if (!review) {
-    return diff;
-  }
-  return {
-    ...diff,
-    reviewStatus: review.decision,
-    revertRequestId: review.revertRequestId,
-  };
-}
-
-function buildFileChangesSummaryWithReview(
-  summary: ReturnType<typeof buildSessionFileChangesProjection>['summary'],
-  decisions: SessionFileReviewDecisionRecord[],
-) {
-  if (decisions.length === 0) {
-    return summary;
-  }
-  return {
-    ...summary,
-    acceptedCount: decisions.filter((decision) => decision.decision === 'accepted').length,
-    rejectedCount: decisions.filter((decision) => decision.decision === 'rejected').length,
-  };
-}
-
-function toPublicSnapshot(input: {
-  includeText: boolean;
-  snapshot: {
-    clientRequestId?: string;
-    createdAt: string;
-    files?: ReturnType<typeof listSessionFileDiffs>;
-    scopeKind: 'request' | 'backup' | 'scope' | 'unknown';
-    snapshotRef: string;
-    summary: {
-      additions: number;
-      deletions: number;
-      files: number;
-      guaranteeLevel?: 'strong' | 'medium' | 'weak';
-      sourceKinds?: Array<
-        | 'structured_tool_diff'
-        | 'session_snapshot'
-        | 'restore_replay'
-        | 'workspace_reconcile'
-        | 'manual_revert'
-      >;
-    };
-  };
-}) {
-  return input.includeText
-    ? input.snapshot
-    : {
-        snapshotRef: input.snapshot.snapshotRef,
-        clientRequestId: input.snapshot.clientRequestId,
-        scopeKind: input.snapshot.scopeKind,
-        summary: {
-          files: input.snapshot.summary.files,
-          additions: input.snapshot.summary.additions,
-          deletions: input.snapshot.summary.deletions,
-          ...(input.snapshot.summary.guaranteeLevel
-            ? { guaranteeLevel: input.snapshot.summary.guaranteeLevel }
-            : {}),
-          ...(input.snapshot.summary.sourceKinds
-            ? { sourceKinds: input.snapshot.summary.sourceKinds }
-            : {}),
-        },
-        createdAt: input.snapshot.createdAt,
-      };
-}
-
 function toPublicBackup(input: {
   backup: ReturnType<typeof getSessionFileBackup> extends infer T ? Exclude<T, null> : never;
 }) {
@@ -822,207 +700,6 @@ async function buildHashValidationForPreview(input: {
     };
   } catch {
     return { available: false };
-  }
-}
-
-function toWorkspaceRelativeCandidate(rootPath: string, filePath: string): string {
-  const resolvedRoot = resolve(rootPath);
-  const resolvedPath = isAbsolute(filePath) ? resolve(filePath) : resolve(join(rootPath, filePath));
-  if (resolvedPath.startsWith(`${resolvedRoot}/`)) {
-    return resolvedPath.slice(resolvedRoot.length + 1);
-  }
-  return filePath.replace(/^\//, '');
-}
-
-async function buildWorkspaceReviewSummary(input: { filePaths: string[]; workspaceRoot: string }) {
-  const review = await listWorkspaceReviewChangesWithAvailability(input.workspaceRoot);
-  if (!review.available) {
-    return {
-      available: false,
-      reason: review.reason,
-      workspaceRoot: input.workspaceRoot,
-      dirtyCount: 0,
-      conflicts: [] as Array<Record<string, unknown>>,
-    };
-  }
-  const changePaths = new Map(
-    review.changes.flatMap((change) => {
-      const entries: Array<[string, typeof change]> = [[change.path, change]];
-      if (change.oldPath) {
-        entries.push([change.oldPath, change]);
-      }
-      return entries;
-    }),
-  );
-  const conflicts = input.filePaths.flatMap((filePath) => {
-    const change = changePaths.get(toWorkspaceRelativeCandidate(input.workspaceRoot, filePath));
-    return change ? [{ filePath, change }] : [];
-  });
-  return {
-    available: true,
-    workspaceRoot: input.workspaceRoot,
-    dirtyCount: review.changes.length,
-    conflicts,
-  };
-}
-
-function resolveRestoreTargetPath(input: {
-  filePath: string;
-  workspaceRoot: string;
-}): string | null {
-  // Anchor every restore/revert target to the session workspace root: absolute
-  // paths outside the root and `..` traversal both resolve to null here instead
-  // of being trusted verbatim (the non-restricted workspace mode used to return
-  // any absolute path).
-  return resolveWorkspaceEntryPath(input.filePath, input.workspaceRoot);
-}
-
-const FILE_REVERT_CLIENT_REQUEST_ID_PREFIX = 'file-revert-';
-
-function buildFileRevertClientRequestId(input: {
-  filePath: string;
-  requestId: string;
-  sessionId: string;
-}): string {
-  const digest = createHash('sha256')
-    .update(`${input.sessionId}\u0000${input.requestId}\u0000${input.filePath}`)
-    .digest('hex')
-    .slice(0, 32);
-  return `${FILE_REVERT_CLIENT_REQUEST_ID_PREFIX}${digest}`;
-}
-
-const FILE_CONTENT_REVERT_CLIENT_REQUEST_ID_PREFIX = 'file-block-revert-';
-
-/**
- * 块级回滚的确定性 id。
- *
- * 与整文件回滚不同，这里要按**目标内容**哈希：同一文件的不同块回滚会产生不同结果，
- * 而重复提交同一块（网络重试 / 双击）必须收敛到同一行，不能落两条 manual_revert。
- */
-function buildFileContentRevertClientRequestId(input: {
-  filePath: string;
-  nextContent: string;
-  sessionId: string;
-}): string {
-  const digest = createHash('sha256')
-    .update(`${input.sessionId}\u0000${input.filePath}\u0000${input.nextContent}`)
-    .digest('hex')
-    .slice(0, 32);
-  return `${FILE_CONTENT_REVERT_CLIENT_REQUEST_ID_PREFIX}${digest}`;
-}
-
-/**
- * L3: resolve the canonical (symlink-free) target for a workspace write.
- *
- * Walks up to the deepest existing ancestor, realpaths it, re-appends the
- * not-yet-existing tail, and returns null when the canonical target escapes the
- * workspace root. Callers MUST write to the returned path so the check and the
- * write cannot diverge, and SHOULD call this immediately before the write to
- * shrink the TOCTOU window.
- */
-async function resolveWorkspaceWritePath(input: {
-  safePath: string;
-  workspaceRoot: string;
-}): Promise<string | null> {
-  const realRoot = await fsp.realpath(input.workspaceRoot).catch(() => null);
-  if (!realRoot) {
-    return null;
-  }
-  let probe = input.safePath;
-  let missingTail = '';
-  for (;;) {
-    const real = await fsp.realpath(probe).catch(() => null);
-    if (real) {
-      const canonicalPath = missingTail ? join(real, missingTail) : real;
-      return isPathWithinRoot(canonicalPath, realRoot) ? canonicalPath : null;
-    }
-    const parent = dirname(probe);
-    if (!parent || parent === probe) {
-      return null;
-    }
-    const segment = basename(probe);
-    missingTail = missingTail ? join(segment, missingTail) : segment;
-    probe = parent;
-  }
-}
-
-async function isRealPathWithinWorkspaceRoot(input: {
-  safePath: string;
-  workspaceRoot: string;
-}): Promise<boolean> {
-  return (await resolveWorkspaceWritePath(input)) !== null;
-}
-
-async function rollbackRevertFileWrite(input: {
-  backupBeforeRef?: FileBackupRef;
-  clientRequestId: string;
-  currentContent: string;
-  currentExists: boolean;
-  deleteFile: boolean;
-  safePath: string;
-  sessionId: string;
-  userId: string;
-}): Promise<void> {
-  if (input.currentExists) {
-    const backupContent = input.backupBeforeRef
-      ? await readSessionFileBackupContent({
-          backupId: input.backupBeforeRef.backupId,
-          sessionId: input.sessionId,
-          userId: input.userId,
-        })
-      : null;
-    await fsp.mkdir(dirname(input.safePath), { recursive: true });
-    await fsp.writeFile(input.safePath, backupContent ?? input.currentContent, 'utf8');
-  } else if (!input.deleteFile) {
-    await fsp.rm(input.safePath, { force: true });
-  }
-  deleteRequestFileDiffs({
-    clientRequestId: input.clientRequestId,
-    sessionId: input.sessionId,
-    userId: input.userId,
-  });
-}
-
-async function readWorkspaceContentForPreview(input: {
-  filePath: string;
-  workspaceRoot: string;
-  // When true, a non-ENOENT read error (EACCES / EISDIR / EIO / ELOOP) degrades
-  // to "absent" + warn instead of throwing. Set ONLY on the read-only
-  // validate/preview path so one unreadable file can't reject the whole
-  // `Promise.all(snapshot.files.map(...))` and 500 the entire preview (§0.95
-  // class). The restore-APPLY path must leave this false (default): there the
-  // read feeds the before-write backup, so silently treating an
-  // unreadable-but-existing file as absent would overwrite it without a backup.
-  tolerateUnreadable?: boolean;
-}): Promise<{
-  content: string;
-  exists: boolean;
-  safePath?: string;
-  validPath: boolean;
-}> {
-  const safePath = resolveRestoreTargetPath(input);
-  if (!safePath) {
-    return { validPath: false, exists: false, content: '' };
-  }
-  try {
-    return {
-      validPath: true,
-      exists: true,
-      content: await fsp.readFile(safePath, 'utf8'),
-      safePath,
-    };
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT') {
-      return { validPath: true, exists: false, content: '', safePath };
-    }
-    if (input.tolerateUnreadable) {
-      logGatewayWarn(
-        `[sessions] 恢复预览读取工作区文件失败（${code ?? 'unknown'}），按缺失处理：${input.filePath}`,
-      );
-      return { validPath: true, exists: false, content: '', safePath };
-    }
-    throw error;
   }
 }
 
@@ -1140,62 +817,6 @@ async function buildSnapshotRestorePreviewState(input: {
       hashValidation: preview.hashValidation,
       diff: input.includeText ? preview.diff : toPublicFileDiff(preview.diff, false),
     })),
-  };
-}
-
-async function applyFileWriteOperation(input: {
-  clientRequestId: string;
-  currentContent: string;
-  currentExists: boolean;
-  deleteFile: boolean;
-  filePath: string;
-  requestId: string;
-  safePath?: string;
-  sessionId: string;
-  sourceKind: FileChangeSourceKind;
-  targetContent: string;
-  toolCallId: string;
-  toolName: string;
-  userId: string;
-  validPath: boolean;
-}): Promise<FileDiffContent> {
-  if (!input.validPath || !input.safePath) {
-    throw new Error(`Invalid restore path: ${input.filePath}`);
-  }
-
-  const backupBeforeRef = input.currentExists
-    ? await captureBeforeWriteBackup({
-        sessionId: input.sessionId,
-        userId: input.userId,
-        requestId: input.requestId,
-        toolCallId: input.toolCallId,
-        toolName: input.toolName,
-        filePath: input.filePath,
-        content: input.currentContent,
-        kind: 'before_write',
-      })
-    : undefined;
-
-  if (input.deleteFile) {
-    await fsp.rm(input.safePath, { force: true });
-  } else {
-    await fsp.mkdir(dirname(input.safePath), { recursive: true });
-    await fsp.writeFile(input.safePath, input.targetContent, 'utf8');
-  }
-
-  return {
-    ...buildFileDiff({
-      file: input.filePath,
-      before: input.currentContent,
-      after: input.targetContent,
-    }),
-    clientRequestId: input.clientRequestId,
-    requestId: input.requestId,
-    toolName: input.toolName,
-    toolCallId: input.toolCallId,
-    sourceKind: input.sourceKind,
-    guaranteeLevel: 'strong',
-    ...(backupBeforeRef ? { backupBeforeRef } : {}),
   };
 }
 
@@ -1712,26 +1333,6 @@ const childSessionQuerySchema = z.object({
 
 const taskManager = new AgentTaskManagerImpl();
 const SESSION_DELETE_STOP_TIMEOUT_MS = 1_500;
-const SESSION_ROUTE_ERROR_MESSAGES = {
-  backupNotFound: '目标备份不存在。',
-  deleteBlocked: '仅当相关会话全部处于空闲状态时才能删除。',
-  fileReviewBeforeUnavailable: '该文件变更缺少可恢复的原始内容，无法安全撤销。',
-  fileReviewContentChanged: '文件内容在校验后发生变化，已中止撤销，请刷新后重试。',
-  fileReviewDiffNotFound: '目标文件变更记录不存在。',
-  fileReviewSessionBusy: '会话正在运行中，无法撤销文件变更，请等待当前回合结束后重试。',
-  fileReviewUnsafePath: '目标文件路径不在允许范围内。',
-  fileReviewWeakGuarantee: '该文件变更可信度不足，无法安全撤销。',
-  fileReviewWorkspaceMismatch: '该文件变更属于其他工作区，无法在当前会话工作区中撤销。',
-  messageNotFound: '目标消息不存在。',
-  metadataInvalid: '会话元数据无效。',
-  parentNotFound: '目标父会话不存在。',
-  restoreBlocked: '当前工作区状态不满足恢复条件，暂不能应用恢复。',
-  selfParent: '会话不能将自己设为父会话。',
-  snapshotNotFound: '目标快照不存在。',
-  taskNotCancellable: '当前任务状态不支持取消。',
-  taskNotFound: '目标任务不存在。',
-  workspaceForbidden: '工作区路径不在允许范围内。',
-} as const;
 const SESSION_PARENT_IMMUTABLE_ERROR = '当前会话已绑定父会话，不能直接修改。';
 
 async function reconcileSessionRuntimeForResponse(
@@ -1843,6 +1444,11 @@ function loadSessionRowsByIds(sessionIds: readonly string[], userId: string): Se
 }
 
 function mapRecoveryPermissionRequestRow(row: RecoveryPermissionRequestRow) {
+  // 恢复快照（/status 每 3s 轮询、/recovery 重连）会覆盖前端由 live 事件构建的
+  // 待审批项。若这里漏掉 always / alwaysGroups，弹窗会退回「仅完整命令」并误报
+  // 「命令替换结构无法解析」——多语句 bash 命令的逐段候选全部丢失。
+  const always = parsePermissionAlwaysJson(row.always_json ?? null);
+  const alwaysGroups = parsePermissionAlwaysGroups(row.always_json ?? null);
   return {
     requestId: row.id,
     sessionId: row.session_id,
@@ -1852,6 +1458,8 @@ function mapRecoveryPermissionRequestRow(row: RecoveryPermissionRequestRow) {
     riskLevel: row.risk_level,
     previewAction: row.preview_action ?? undefined,
     ...(row.code_preview ? { codePreview: row.code_preview } : {}),
+    ...(always.length > 0 ? { always } : {}),
+    ...(alwaysGroups.length > 0 ? { alwaysGroups } : {}),
     status: row.status,
     decision: row.decision ?? undefined,
     createdAt: row.created_at,
@@ -1894,9 +1502,9 @@ function listRecoveryPermissionRequests(sessionIds: string[]) {
   const rows = chunkSqliteBindValues(sessionIds).flatMap((batchSessionIds) => {
     const placeholders = buildSqlitePlaceholders(batchSessionIds.length, ', ');
     return sqliteAll<RecoveryPermissionRequestRow>(
-      `SELECT id, session_id, tool_name, scope, reason, risk_level, preview_action, code_preview, status, decision, created_at
+      `SELECT id, session_id, tool_name, scope, reason, risk_level, preview_action, code_preview, always_json, status, decision, created_at
        FROM permission_requests
-       WHERE session_id IN (${placeholders}) AND status = 'pending'
+       WHERE session_id IN (${placeholders}) AND status IN ('pending', 'deciding')
        ORDER BY created_at ASC`,
       batchSessionIds,
     );
@@ -2018,7 +1626,10 @@ async function buildSessionStatusReadModel(input: { session: SessionRow; userId:
     // 只看它会把「排队」误认为「空闲」。
     runQueue: {
       selfQueued: isSessionRunQueued(sessionId),
-      ...readSessionRunConcurrencySnapshot(resolveSessionRunConcurrencyLimitForUser(input.userId)),
+      ...readSessionRunConcurrencySnapshot(
+        resolveSessionRunConcurrencyLimitForUser(input.userId),
+        resolveTeamRunConcurrencyLimitForUser(input.userId),
+      ),
     },
   };
 }
@@ -3115,347 +2726,14 @@ export async function sessionsRoutes(app: FastifyInstance): Promise<void> {
         throw ApiError.notFound('目标会话不存在。');
       }
 
-      const details = await getSessionFileDiffDetails({
+      const outcome = await applySessionFileReviewDecision({
+        body,
+        session,
         sessionId,
+        step,
         userId: user.sub,
-        requestId: body.requestId,
-        filePath: body.filePath,
       });
-      if (!details) {
-        step.fail('diff row not found');
-        throw ApiError.badRequest(SESSION_ROUTE_ERROR_MESSAGES.fileReviewDiffNotFound);
-      }
-
-      const existingDecision = getReviewDecision({
-        sessionId,
-        userId: user.sub,
-        requestId: body.requestId,
-        filePath: body.filePath,
-      });
-      if (
-        existingDecision &&
-        existingDecision.decision === body.decision &&
-        (body.decision === 'accepted' || existingDecision.revertRequestId !== null)
-      ) {
-        // Idempotent replay of the same review action: converge on the existing
-        // decision/revert row instead of re-running the mutation.
-        step.succeed(undefined, {
-          decision: existingDecision.decision,
-          filePath: existingDecision.filePath,
-          reverted: existingDecision.revertRequestId !== null,
-          idempotent: true,
-        });
-        return reply.send({
-          decision: {
-            requestId: existingDecision.requestId,
-            filePath: existingDecision.filePath,
-            decision: existingDecision.decision,
-            createdAt: existingDecision.createdAt,
-          },
-          revertClientRequestId: existingDecision.revertRequestId,
-        });
-      }
-
-      let revertClientRequestId: string | null = null;
-      let revertDiffForSnapshot: FileDiffContent | null = null;
-      let revertWorkspaceRoot: string | null = null;
-      let rollbackContext: {
-        backupBeforeRef?: FileBackupRef;
-        clientRequestId: string;
-        currentContent: string;
-        currentExists: boolean;
-        deleteFile: boolean;
-        safePath: string;
-      } | null = null;
-      let decisionPersisted = false;
-
-      if (body.decision === 'rejected') {
-        if (details.diff.guaranteeLevel === 'weak') {
-          step.fail('weak guarantee level');
-          throw ApiError.badRequest(SESSION_ROUTE_ERROR_MESSAGES.fileReviewWeakGuarantee);
-        }
-
-        const isAdded = details.diff.status === 'added';
-        if (!isAdded && (details.beforeBackupId === null || details.beforeBackupContent === null)) {
-          step.fail('before content unavailable');
-          throw ApiError.badRequest(SESSION_ROUTE_ERROR_MESSAGES.fileReviewBeforeUnavailable);
-        }
-
-        // C3(a): the revert mutates on-disk state, so never race an in-flight
-        // agent turn. Uses the codebase's authoritative run signals (persisted
-        // state_status + in-flight stream + fresh runtime thread), not a new one.
-        if (
-          session.state_status !== 'idle' ||
-          getAnyInFlightStreamRequestForSession({ sessionId, userId: user.sub }) ||
-          hasFreshSessionRuntimeThread({ sessionId, userId: user.sub })
-        ) {
-          step.fail('session busy');
-          throw ApiError.conflict(SESSION_ROUTE_ERROR_MESSAGES.fileReviewSessionBusy);
-        }
-
-        const currentSessionRoot =
-          extractSessionWorkingDirectory(parseSessionMetadataJson(session.metadata_json)) ??
-          WORKSPACE_ROOT;
-        // C2: a diff row is bound to the workspace root it was written under.
-        // Refuse a revert after a workspace warp instead of resolving the stored
-        // relative path against the NEW root. Legacy rows (NULL) fall back to the
-        // content-based conflict check below.
-        if (details.workspaceRoot && !isSamePath(details.workspaceRoot, currentSessionRoot)) {
-          step.fail('workspace root mismatch');
-          throw ApiError.badRequest(SESSION_ROUTE_ERROR_MESSAGES.fileReviewWorkspaceMismatch);
-        }
-        const workspaceRoot = details.workspaceRoot ?? currentSessionRoot;
-        // Bind the revert's diff row to the root just resolved, not to whatever
-        // metadata says at persist time (a workspace PATCH could race in between).
-        revertWorkspaceRoot = workspaceRoot;
-
-        const current = await readWorkspaceContentForPreview({
-          filePath: body.filePath,
-          workspaceRoot,
-        });
-        if (!current.validPath || !current.safePath) {
-          step.fail('unsafe path');
-          throw ApiError.badRequest(SESSION_ROUTE_ERROR_MESSAGES.fileReviewUnsafePath);
-        }
-        // L1: a symlink that lives inside the root can still redirect the write
-        // outside it — realpath the target (or its deepest existing ancestor).
-        if (
-          !(await isRealPathWithinWorkspaceRoot({
-            safePath: current.safePath,
-            workspaceRoot,
-          }))
-        ) {
-          step.fail('symlink escapes workspace root');
-          throw ApiError.badRequest(SESSION_ROUTE_ERROR_MESSAGES.fileReviewUnsafePath);
-        }
-
-        const deleteFile = isAdded;
-        const targetContent = isAdded ? '' : (details.beforeBackupContent ?? '');
-        const previewDiff = buildFileDiff({
-          file: body.filePath,
-          before: current.content,
-          after: targetContent,
-        });
-        // C1: conflict is purely content-based — current on-disk content vs the
-        // diff row's expected `after`. An unavailable `after` counts as a conflict
-        // so a stale row can never silently overwrite newer work (and this works
-        // with no git at all).
-        const expectedAfterAvailable =
-          details.afterBackupId !== null && details.afterBackupContent !== null;
-        const hasContentConflict =
-          !expectedAfterAvailable || current.content !== details.diff.after;
-        const gitReview = await buildWorkspaceReviewSummary({
-          workspaceRoot,
-          filePaths: [body.filePath],
-        });
-        // `workspaceReview.available` / `dirtyCount` stay informational git data;
-        // the conflict list shown here is the content gate's own output.
-        const workspaceReview = hasContentConflict
-          ? {
-              ...gitReview,
-              conflicts: [
-                {
-                  filePath: body.filePath,
-                  change: {
-                    path: toWorkspaceRelativeCandidate(workspaceRoot, body.filePath),
-                    status: 'modified' as const,
-                  },
-                },
-              ],
-            }
-          : gitReview;
-        if (hasContentConflict && !body.forceConflicts) {
-          step.fail('revert blocked', { hasContentConflict, expectedAfterAvailable });
-          return reply.status(409).send({
-            error: SESSION_ROUTE_ERROR_MESSAGES.restoreBlocked,
-            validateOnly: true,
-            mode: 'file-review',
-            target: {
-              requestId: body.requestId,
-              filePath: body.filePath,
-              decision: body.decision,
-            },
-            validation: {
-              canRestore: true,
-              currentExists: current.exists,
-              validPath: current.validPath,
-              beforeContentAvailable: isAdded ? false : details.beforeBackupContent !== null,
-            },
-            contentConflict: {
-              filePath: body.filePath,
-              expectedAfterAvailable,
-            },
-            workspaceReview,
-            preview: {
-              changed: previewDiff.before !== previewDiff.after,
-              currentExists: current.exists,
-              validPath: current.validPath,
-              diff: toPublicFileDiff(previewDiff, false),
-            },
-          });
-        }
-
-        // C3(b): re-read immediately before writing and abort if it no longer
-        // matches what was validated/conflict-checked.
-        const recheck = await readWorkspaceContentForPreview({
-          filePath: body.filePath,
-          workspaceRoot,
-        });
-        if (
-          !recheck.validPath ||
-          !recheck.safePath ||
-          recheck.exists !== current.exists ||
-          recheck.content !== current.content
-        ) {
-          step.fail('content changed before write');
-          throw ApiError.conflict(SESSION_ROUTE_ERROR_MESSAGES.fileReviewContentChanged);
-        }
-
-        // L3: recompute the canonical write target immediately before writing.
-        // The realpath check above is separated from the write by the git review
-        // and this re-read, so a path component swapped for an out-of-root
-        // symlink in that window must still be caught (and the write must use the
-        // canonical path so check and write cannot diverge).
-        const canonicalWritePath = await resolveWorkspaceWritePath({
-          safePath: current.safePath,
-          workspaceRoot,
-        });
-        if (!canonicalWritePath) {
-          step.fail('symlink escapes workspace root');
-          throw ApiError.badRequest(SESSION_ROUTE_ERROR_MESSAGES.fileReviewUnsafePath);
-        }
-
-        // M1: deterministic id so a double-submit converges on one diff row (and
-        // one decision) instead of appending orphan manual_revert rows. The diff
-        // row's request_id equals the client request id so the review decision can
-        // join it back (L2).
-        const clientRequestId = buildFileRevertClientRequestId({
-          sessionId,
-          requestId: body.requestId,
-          filePath: body.filePath,
-        });
-        const revertDiff = await applyFileWriteOperation({
-          clientRequestId,
-          currentContent: current.content,
-          currentExists: current.exists,
-          deleteFile,
-          filePath: body.filePath,
-          requestId: clientRequestId,
-          safePath: canonicalWritePath,
-          sessionId,
-          sourceKind: 'manual_revert',
-          targetContent,
-          toolCallId: 'file-review-revert',
-          toolName: 'file_review_revert',
-          userId: user.sub,
-          validPath: current.validPath,
-        });
-        rollbackContext = {
-          ...(revertDiff.backupBeforeRef ? { backupBeforeRef: revertDiff.backupBeforeRef } : {}),
-          clientRequestId,
-          currentContent: current.content,
-          currentExists: current.exists,
-          deleteFile,
-          safePath: canonicalWritePath,
-        };
-        revertDiffForSnapshot = revertDiff;
-        revertClientRequestId = clientRequestId;
-      }
-
-      try {
-        if (rollbackContext && revertDiffForSnapshot) {
-          await persistSessionFileDiffs({
-            sessionId,
-            userId: user.sub,
-            clientRequestId: rollbackContext.clientRequestId,
-            requestId: rollbackContext.clientRequestId,
-            toolName: 'file_review_revert',
-            toolCallId: 'file-review-revert',
-            sourceKind: 'manual_revert',
-            guaranteeLevel: 'strong',
-            diffs: [revertDiffForSnapshot],
-            ...(revertWorkspaceRoot ? { workspaceRoot: revertWorkspaceRoot } : {}),
-          });
-        }
-        upsertReviewDecision({
-          sessionId,
-          userId: user.sub,
-          requestId: body.requestId,
-          filePath: body.filePath,
-          decision: body.decision,
-          revertRequestId: revertClientRequestId,
-        });
-        // Decision is durable from here: a read-back failure must NOT roll the
-        // revert back, else a replay would falsely report "reverted".
-        decisionPersisted = true;
-        let decision: SessionFileReviewDecisionRecord | null = null;
-        try {
-          decision = getReviewDecision({
-            sessionId,
-            userId: user.sub,
-            requestId: body.requestId,
-            filePath: body.filePath,
-          });
-        } catch (readBackError) {
-          logGatewayError(
-            '[sessions] 文件评审决策回读失败（决策已持久化，不回滚文件）。',
-            readBackError,
-          );
-        }
-        if (!decision) {
-          decision = {
-            requestId: body.requestId,
-            filePath: body.filePath,
-            decision: body.decision,
-            revertRequestId: revertClientRequestId,
-            createdAt: new Date().toISOString(),
-          };
-        }
-
-        // M1 ordering: the decision is durable before the display-only snapshot;
-        // a snapshot failure therefore never rolls the revert back.
-        if (revertClientRequestId && revertDiffForSnapshot) {
-          persistSessionSnapshot({
-            sessionId,
-            userId: user.sub,
-            // M3: non-request scope so the panel's "current" scope does not flip
-            // to the revert row after a reject.
-            snapshotRef: `scope:${revertClientRequestId}`,
-            fileDiffs: [revertDiffForSnapshot],
-          });
-        }
-
-        step.succeed(undefined, {
-          decision: decision.decision,
-          filePath: decision.filePath,
-          reverted: revertClientRequestId !== null,
-        });
-        return reply.send({
-          decision: {
-            requestId: decision.requestId,
-            filePath: decision.filePath,
-            decision: decision.decision,
-            createdAt: decision.createdAt,
-          },
-          revertClientRequestId,
-        });
-      } catch (error) {
-        // M1: a post-write failure must not leave a reverted file without a
-        // durable decision — restore from the before-write backup and drop the
-        // orphan revert row. Only safe while the decision is not yet persisted.
-        if (rollbackContext && !decisionPersisted) {
-          try {
-            await rollbackRevertFileWrite({
-              ...rollbackContext,
-              sessionId,
-              userId: user.sub,
-            });
-          } catch (rollbackError) {
-            logGatewayError('[sessions] 撤销失败后的文件回滚未完成。', rollbackError);
-          }
-        }
-        throw error;
-      }
+      return reply.status(outcome.status).send(outcome.body);
     },
   );
 
@@ -3470,6 +2748,8 @@ export async function sessionsRoutes(app: FastifyInstance): Promise<void> {
    * 目标内容由客户端合成：变更块是展示层的产物（按顺序编号），只有渲染方知道用户
    * 点的是哪一块。服务端只负责两道门——归属/路径安全，以及「当前磁盘内容必须仍是
    * 我看到的那一版」，把并发漂移挡在写入之前。
+   *
+   * 实现在 `session/session-file-review-actions.ts`（与共享会话写路由共用）。
    */
   app.post(
     '/sessions/:sessionId/file-changes/revert-content',
@@ -3496,151 +2776,14 @@ export async function sessionsRoutes(app: FastifyInstance): Promise<void> {
         throw ApiError.notFound('目标会话不存在。');
       }
 
-      const details = await getSessionFileDiffDetails({
+      const outcome = await applySessionFileContentRevert({
+        body,
+        session,
         sessionId,
+        step,
         userId: user.sub,
-        requestId: body.requestId,
-        filePath: body.filePath,
       });
-      if (!details) {
-        step.fail('diff row not found');
-        throw ApiError.badRequest(SESSION_ROUTE_ERROR_MESSAGES.fileReviewDiffNotFound);
-      }
-
-      // 写盘不能与 agent 回合并发（与整文件回滚同一口径）。
-      if (
-        session.state_status !== 'idle' ||
-        getAnyInFlightStreamRequestForSession({ sessionId, userId: user.sub }) ||
-        hasFreshSessionRuntimeThread({ sessionId, userId: user.sub })
-      ) {
-        step.fail('session busy');
-        throw ApiError.conflict(SESSION_ROUTE_ERROR_MESSAGES.fileReviewSessionBusy);
-      }
-
-      const currentSessionRoot =
-        extractSessionWorkingDirectory(parseSessionMetadataJson(session.metadata_json)) ??
-        WORKSPACE_ROOT;
-      // 与整文件回滚一致：diff 行绑定在写入时的工作区根上，换过工作区就拒绝，
-      // 而不是拿存下的相对路径去新根下解析。
-      if (details.workspaceRoot && !isSamePath(details.workspaceRoot, currentSessionRoot)) {
-        step.fail('workspace root mismatch');
-        throw ApiError.badRequest(SESSION_ROUTE_ERROR_MESSAGES.fileReviewWorkspaceMismatch);
-      }
-      const workspaceRoot = details.workspaceRoot ?? currentSessionRoot;
-
-      const current = await readWorkspaceContentForPreview({
-        filePath: body.filePath,
-        workspaceRoot,
-      });
-      if (!current.validPath || !current.safePath) {
-        step.fail('unsafe path');
-        throw ApiError.badRequest(SESSION_ROUTE_ERROR_MESSAGES.fileReviewUnsafePath);
-      }
-      if (
-        !(await isRealPathWithinWorkspaceRoot({
-          safePath: current.safePath,
-          workspaceRoot,
-        }))
-      ) {
-        step.fail('symlink escapes workspace root');
-        throw ApiError.badRequest(SESSION_ROUTE_ERROR_MESSAGES.fileReviewUnsafePath);
-      }
-
-      // 内容门：磁盘当前内容必须等于这一行记录的 `after`（= 用户在面板上看到的那一版）。
-      // 不一致说明 agent / 编辑器已经改过，此时回滚会覆盖别人的改动。
-      const expectedAfterAvailable =
-        details.afterBackupId !== null && details.afterBackupContent !== null;
-      if (!expectedAfterAvailable || current.content !== details.diff.after) {
-        step.fail('content changed');
-        throw ApiError.conflict(SESSION_ROUTE_ERROR_MESSAGES.fileReviewContentChanged);
-      }
-
-      const canonicalWritePath = await resolveWorkspaceWritePath({
-        safePath: current.safePath,
-        workspaceRoot,
-      });
-      if (!canonicalWritePath) {
-        step.fail('symlink escapes workspace root');
-        throw ApiError.badRequest(SESSION_ROUTE_ERROR_MESSAGES.fileReviewUnsafePath);
-      }
-
-      // 幂等：目标内容与当前一致 ⇒ 不写盘、不落记录（重复点同一块不应产生第二行）。
-      if (body.nextContent === current.content) {
-        step.succeed(undefined, { filePath: body.filePath, noop: true });
-        return reply.send({
-          diff: toPublicFileDiff(details.diff, false),
-          filePath: body.filePath,
-          revertClientRequestId: null,
-        });
-      }
-
-      // 只有「原本不存在 + 回滚后为空」才删文件；原本存在而回滚后为空是「写成空文件」。
-      // 判定必须看「原本在不在」（`status === 'added'`，或 `beforeBackupId === null`），
-      // 不能看备份内容是否为空串——原本就是空文件时 `beforeBackupContent` 也是 `''`，
-      // 拿它判会把空文件直接删掉（git 上表现为一次删除，与「内容回滚成空」不是一回事）。
-      const deleteFile =
-        body.nextContent.length === 0 &&
-        (details.diff.status === 'added' || details.beforeBackupId === null);
-      const clientRequestId = buildFileContentRevertClientRequestId({
-        filePath: body.filePath,
-        nextContent: body.nextContent,
-        sessionId,
-      });
-      const revertDiff = await applyFileWriteOperation({
-        clientRequestId,
-        currentContent: current.content,
-        currentExists: current.exists,
-        deleteFile,
-        filePath: body.filePath,
-        requestId: clientRequestId,
-        safePath: canonicalWritePath,
-        sessionId,
-        sourceKind: 'manual_revert',
-        targetContent: body.nextContent,
-        toolCallId: 'file-content-revert',
-        toolName: 'file_content_revert',
-        userId: user.sub,
-        validPath: current.validPath,
-      });
-
-      let persisted = false;
-      try {
-        await persistSessionFileDiffs({
-          sessionId,
-          userId: user.sub,
-          clientRequestId,
-          requestId: clientRequestId,
-          toolName: 'file_content_revert',
-          toolCallId: 'file-content-revert',
-          sourceKind: 'manual_revert',
-          guaranteeLevel: 'strong',
-          diffs: [revertDiff],
-          workspaceRoot,
-        });
-        persisted = true;
-      } finally {
-        // 落库失败必须把文件恢复原状：否则磁盘已被改写、面板却看不到这次回滚，
-        // 下一次「整文件拒绝」的内容门会因为 after 对不上而永久 409。
-        if (!persisted) {
-          await rollbackRevertFileWrite({
-            clientRequestId,
-            currentContent: current.content,
-            currentExists: current.exists,
-            deleteFile,
-            safePath: canonicalWritePath,
-            sessionId,
-            userId: user.sub,
-            ...(revertDiff.backupBeforeRef ? { backupBeforeRef: revertDiff.backupBeforeRef } : {}),
-          });
-        }
-      }
-
-      step.succeed(undefined, { filePath: body.filePath });
-      return reply.send({
-        diff: toPublicFileDiff(revertDiff, false),
-        filePath: body.filePath,
-        revertClientRequestId: clientRequestId,
-      });
+      return reply.status(outcome.status).send(outcome.body);
     },
   );
 

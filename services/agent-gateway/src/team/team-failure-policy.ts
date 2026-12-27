@@ -9,6 +9,12 @@ export interface QualityReviewDispositionInput {
    */
   globalEscalationRound?: number;
   /**
+   * 独立的质量/Spec 语义审查失败轮次（此前已失败次数）。
+   * 任务实现失败造成的基础设施/执行层重派走 retry_count，不应消耗语义评审的
+   * 4 轮自动修正额度；传入时以它作为质量评审升级断路器的唯一依据。
+   */
+  qualityReviewRound?: number;
+  /**
    * 完整的评审判定结果，用于精确路由失败分流。
    * - `execution-protocol-failure`：交付协议未完成（completed 但缺 result_json）
    * - `implementation-failure`：执行层任务失败（failed/cancelled）或代码质量问题
@@ -46,14 +52,21 @@ export function deriveQualityReviewDisposition(
   input: QualityReviewDispositionInput,
 ): QualityReviewDisposition {
   // 1. 已重试 ≥ 4 轮 → 升级用户（无论失败类型）
-  // 优先使用 globalEscalationRound（跨 PM2 handoff 的全局计数），
-  // 避免 return-to-c 路径因每次新建 PM2 handoff（retry_count=0）而永远触发不了断路器。
-  const effectiveEscalationRound = input.globalEscalationRound ?? input.escalationRound;
+  // 优先使用独立的 qualityReviewRound（若调用方传入）；否则沿用 globalEscalationRound
+  // （跨 PM2 handoff）-> escalationRound（旧兼容，回退到 retry_count）。
+  const dedicatedQualityRound = input.qualityReviewRound;
+  const effectiveEscalationRound =
+    typeof dedicatedQualityRound === 'number' && Number.isFinite(dedicatedQualityRound)
+      ? Math.max(0, Math.floor(dedicatedQualityRound))
+      : (input.globalEscalationRound ?? input.escalationRound);
   if (effectiveEscalationRound >= 4) {
     return {
       action: 'escalate-to-user',
       code: 'quality-review-escalate-to-user',
-      reason: `已自动修正 ${effectiveEscalationRound} 轮仍未通过，需要用户介入`,
+      reason:
+        dedicatedQualityRound !== undefined
+          ? `PM2 已自动修正 ${effectiveEscalationRound} 轮质量审查仍未通过，需要用户介入`
+          : `已自动修正 ${effectiveEscalationRound} 轮仍未通过，需要用户介入`,
       severity: 'error',
     };
   }

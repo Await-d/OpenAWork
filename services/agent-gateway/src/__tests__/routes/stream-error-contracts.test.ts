@@ -21,6 +21,7 @@ vi.mock('../../provider/provider-catalog.js', () => providerCatalogMocks);
 let authPlugin: typeof AuthModule.default;
 let dbModule: typeof DbModule;
 let streamRequestSchema: typeof StreamRoutesModule.streamRequestSchema;
+let createExternalStreamRequestSchema: typeof StreamRoutesModule.createExternalStreamRequestSchema;
 let streamRoutes: typeof StreamRoutesPluginModule.streamRoutes;
 let STREAM_ERROR_MESSAGES: typeof StreamRoutesModule.STREAM_ERROR_MESSAGES;
 let STREAM_PLUGIN_ERROR_MESSAGES: typeof StreamRoutesPluginModule.STREAM_PLUGIN_ERROR_MESSAGES;
@@ -91,6 +92,7 @@ beforeAll(async () => {
   authPlugin = (await import('../../infra/auth.js')).default;
   const streamModule = await import('../../routes/stream.js');
   streamRequestSchema = streamModule.streamRequestSchema;
+  createExternalStreamRequestSchema = streamModule.createExternalStreamRequestSchema;
   STREAM_ERROR_MESSAGES = streamModule.STREAM_ERROR_MESSAGES;
   createStreamErrorChunk = streamModule.createStreamErrorChunk;
   createStreamUpstreamRouteChunk = streamModule.createStreamUpstreamRouteChunk;
@@ -128,6 +130,31 @@ describe('stream error contracts', () => {
       expect.arrayContaining([
         expect.objectContaining({
           message: STREAM_ERROR_MESSAGES.inputImageMissingSource,
+        }),
+      ]),
+    );
+  });
+
+  it('内部请求接受渠道入站级内联图片（> 500_000 字符），外部入口仍保持 500_000 上限', () => {
+    const largeImageUrl = `data:image/png;base64,${'A'.repeat(600_000)}`;
+    const payload = {
+      clientRequestId: 'req-channel-image',
+      inputParts: [{ type: 'input_image', imageUrl: largeImageUrl }],
+      message: '[User sent an image]',
+    };
+
+    // 渠道入站图片（4–5 MB 上限）转 base64 data URL 后远超 500_000 字符，
+    // runSessionInBackground 走内部 streamRequestSchema，不得以 too_big 拒绝。
+    expect(streamRequestSchema.safeParse(payload).success).toBe(true);
+
+    // 外部入口（WS / SSE）仍要求客户端剥离 / 重传超长内联图片。
+    const external = createExternalStreamRequestSchema().safeParse(payload);
+    expect(external.success).toBe(false);
+    expect(external.error?.issues).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          code: 'too_big',
+          path: ['inputParts', 0, 'imageUrl'],
         }),
       ]),
     );

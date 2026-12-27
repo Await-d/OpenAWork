@@ -31,6 +31,7 @@ const desktopAutomationMocks = vi.hoisted(() => ({
   forward: vi.fn(),
   goto: vi.fn(),
   press: vi.fn(),
+  probeBrowser: vi.fn(),
   reload: vi.fn(),
   screenshot: vi.fn(),
   scroll: vi.fn(),
@@ -43,6 +44,7 @@ const desktopAutomationMocks = vi.hoisted(() => ({
 
 vi.mock('../../tools/desktop-automation.js', () => ({
   desktopAutomationManager: desktopAutomationMocks,
+  probeDesktopAutomationBrowserAvailability: desktopAutomationMocks.probeBrowser,
 }));
 
 let authPlugin: typeof AuthModule.default;
@@ -86,6 +88,7 @@ beforeAll(async () => {
 beforeEach(() => {
   seedDesktopUser();
   desktopAutomationMocks.status.mockReset();
+  desktopAutomationMocks.probeBrowser.mockReset();
   desktopAutomationMocks.start.mockReset();
   desktopAutomationMocks.goto.mockReset();
   desktopAutomationMocks.back.mockReset();
@@ -101,6 +104,15 @@ beforeEach(() => {
   desktopAutomationMocks.screenshot.mockReset();
 
   desktopAutomationMocks.status.mockResolvedValue({ enabled: true, started: false });
+  desktopAutomationMocks.probeBrowser.mockResolvedValue({
+    available: false,
+    engine: null,
+    reason: 'browser-missing',
+    installable: true,
+    source: null,
+    expectedRevision: null,
+    executablePath: null,
+  });
   desktopAutomationMocks.start.mockResolvedValue(undefined);
   desktopAutomationMocks.goto.mockResolvedValue(undefined);
   desktopAutomationMocks.back.mockResolvedValue(undefined);
@@ -131,7 +143,12 @@ describe('desktop automation routes', () => {
     });
 
     expect(response.statusCode).toBe(200);
-    expect(response.json()).toMatchObject({ enabled: true, started: false });
+    expect(response.json()).toMatchObject({
+      enabled: true,
+      started: false,
+      pluginEnabled: false,
+      supported: false,
+    });
     expect(response.json().liveView).toMatchObject({
       available: false,
       engine: null,
@@ -139,6 +156,38 @@ describe('desktop automation routes', () => {
       reason: 'browser live view is disabled in this runtime',
     });
     await app.close();
+  });
+
+  it('GET /desktop-automation/status 读取当前用户的浏览器自动化插件开关', async () => {
+    const db = await import('../../infra/db.js');
+    db.sqliteRun(
+      `INSERT INTO user_settings (user_id, key, value) VALUES (?, 'plugin_settings', ?)
+       ON CONFLICT(user_id, key) DO UPDATE SET value = excluded.value`,
+      [DESKTOP_USER_ID, JSON.stringify({ desktopAutomation: { enabled: true } })],
+    );
+
+    const app = await buildApp();
+    try {
+      const response = await app.inject({
+        method: 'GET',
+        url: '/desktop-automation/status',
+        headers: { authorization: bearer(app) },
+      });
+
+      expect(response.statusCode).toBe(200);
+      expect(response.json()).toMatchObject({
+        enabled: true,
+        started: false,
+        pluginEnabled: true,
+        // 运行环境已启用且插件已开启，但本测试环境下浏览器不可用。
+        supported: false,
+      });
+    } finally {
+      db.sqliteRun("DELETE FROM user_settings WHERE user_id = ? AND key = 'plugin_settings'", [
+        DESKTOP_USER_ID,
+      ]);
+      await app.close();
+    }
   });
 
   it('POST /desktop-automation/start 在 disabled runtime 时返回 503 + 结构化错误', async () => {

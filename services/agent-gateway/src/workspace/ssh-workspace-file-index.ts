@@ -158,8 +158,19 @@ async function buildSshWorkspaceFileIndex(
 /** TTL 内复用缓存，过期或未命中则远端重建，并按 `builtAt` 淘汰最旧条目。 */
 async function getSshWorkspaceFileIndex(
   context: SshRemoteExecutionContext,
+  forceRefresh = false,
 ): Promise<CachedWorkspaceFileIndex | null> {
   const cacheKey = sshFileIndexCacheKey(context.connectionId, context.baseDir);
+  if (forceRefresh) {
+    sshFileIndexCache.delete(cacheKey);
+    // 等待在途构建结束再重建，避免刷新拿到失效前就已开始的旧 find 结果。
+    while (sshFileIndexInFlight.has(cacheKey)) {
+      const running = sshFileIndexInFlight.get(cacheKey);
+      if (running === undefined) break;
+      await running.catch(() => null);
+    }
+    sshFileIndexCache.delete(cacheKey);
+  }
   const now = Date.now();
   const cached = sshFileIndexCache.get(cacheKey);
   if (cached && now - cached.builtAt < WORKSPACE_FILE_INDEX_CACHE_TTL_MS) {
@@ -194,9 +205,11 @@ export async function searchSshWorkspaceFileIndex(input: {
   context: SshRemoteExecutionContext;
   query: string;
   limit: number;
+  /** 用户手动刷新：忽略 TTL 缓存并重新执行远端 find。 */
+  forceRefresh?: boolean;
 }): Promise<SshWorkspaceSearchResult> {
-  const { context, query, limit } = input;
-  const index = await getSshWorkspaceFileIndex(context);
+  const { context, query, limit, forceRefresh = false } = input;
+  const index = await getSshWorkspaceFileIndex(context, forceRefresh);
   if (!index) {
     return { root: context.baseDir, files: [], directories: [], truncated: false, count: 0 };
   }

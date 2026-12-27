@@ -1,4 +1,14 @@
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import {
+  existsSync,
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -133,7 +143,9 @@ describe('planTeamInit', () => {
     });
 
     expect(state.projectKind).toBe('empty');
-    expect(state.phase).toBe('completed');
+    // 空项目无目标时仍会提议初始化 Git 仓库（仅此一项待确认）。
+    expect(state.phase).toBe('proposed');
+    expect(state.steps.find((s) => s.key === 'init-git-repo')?.status).toBe('proposed');
     const scan = state.steps.find((s) => s.key === 'scan-shared-record');
     expect(scan?.status).toBe('done');
     expect(state.steps.find((s) => s.key === 'understand-architecture')?.status).toBe(
@@ -196,7 +208,86 @@ describe('planTeamInit', () => {
     expect(state.projectKind).toBe('existing');
     expect(state.steps.find((s) => s.key === 'understand-architecture')?.status).toBe('proposed');
     expect(state.steps.find((s) => s.key === 'scaffold-memory')?.status).toBe('not_applicable');
+    expect(state.steps.find((s) => s.key === 'init-git-repo')?.status).toBe('proposed');
+    expect(state.steps.find((s) => s.key === 'init-git-repo')?.usesLlm).toBe(false);
   });
+
+  it('工作目录已是 Git 仓库时 init-git-repo 标记 not_applicable 并记录仓库根', async () => {
+    const repoDir = join(workspaceRoots[0]!, 'existing-git-repo');
+    mkdirSync(join(repoDir, '.git'), { recursive: true });
+    writeFileSync(join(repoDir, '.git', 'HEAD'), 'ref: refs/heads/main\n', 'utf8');
+    writeFileSync(join(repoDir, 'package.json'), '{"name":"demo"}', 'utf8');
+
+    const state = await planner.planTeamInit({
+      workingRoot: repoDir,
+      teamWorkspaceId: TEAM_WORKSPACE_ID,
+      userId: USER_ID,
+    });
+
+    const step = state.steps.find((s) => s.key === 'init-git-repo');
+    expect(step?.status).toBe('not_applicable');
+    expect(step?.result?.['alreadyRepo']).toBe(true);
+    expect(step?.result?.['repoRoot']).toBe(realpathSync(repoDir));
+  });
+
+  it('空/损坏的 .git 目录不被视为已有仓库，仍提议初始化', async () => {
+    const brokenDir = join(workspaceRoots[0]!, 'broken-git-dir');
+    mkdirSync(join(brokenDir, '.git'), { recursive: true });
+    writeFileSync(join(brokenDir, 'package.json'), '{"name":"demo"}', 'utf8');
+
+    const state = await planner.planTeamInit({
+      workingRoot: brokenDir,
+      teamWorkspaceId: TEAM_WORKSPACE_ID,
+      userId: USER_ID,
+    });
+
+    expect(state.steps.find((s) => s.key === 'init-git-repo')?.status).toBe('proposed');
+  });
+
+  it('工作目录位于上级 Git 仓库内时不提议嵌套初始化', async () => {
+    const parentRepo = join(workspaceRoots[0]!, 'parent-git-repo');
+    const nestedDir = join(parentRepo, 'packages', 'app');
+    mkdirSync(join(parentRepo, '.git'), { recursive: true });
+    writeFileSync(join(parentRepo, '.git', 'HEAD'), 'ref: refs/heads/main\n', 'utf8');
+    mkdirSync(nestedDir, { recursive: true });
+    writeFileSync(join(nestedDir, 'package.json'), '{"name":"nested"}', 'utf8');
+
+    const state = await planner.planTeamInit({
+      workingRoot: nestedDir,
+      teamWorkspaceId: TEAM_WORKSPACE_ID,
+      userId: USER_ID,
+    });
+
+    const step = state.steps.find((s) => s.key === 'init-git-repo');
+    expect(step?.status).toBe('not_applicable');
+    expect(step?.result?.['alreadyRepo']).toBe(true);
+    expect(step?.result?.['repoRoot']).toBe(realpathSync(parentRepo));
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    '工作目录是指向已有仓库子目录的符号链接时按真实路径识别仓库',
+    async () => {
+      const parentRepo = join(workspaceRoots[0]!, 'symlink-planner-parent');
+      const realApp = join(parentRepo, 'packages', 'app');
+      mkdirSync(join(parentRepo, '.git'), { recursive: true });
+      writeFileSync(join(parentRepo, '.git', 'HEAD'), 'ref: refs/heads/main\n', 'utf8');
+      mkdirSync(realApp, { recursive: true });
+      writeFileSync(join(realApp, 'package.json'), '{"name":"app"}', 'utf8');
+      const linkPath = join(workspaceRoots[0]!, 'symlink-planner-link');
+      symlinkSync(realApp, linkPath, 'dir');
+
+      const state = await planner.planTeamInit({
+        workingRoot: linkPath,
+        teamWorkspaceId: TEAM_WORKSPACE_ID,
+        userId: USER_ID,
+      });
+
+      const step = state.steps.find((s) => s.key === 'init-git-repo');
+      expect(step?.status).toBe('not_applicable');
+      expect(step?.result?.['alreadyRepo']).toBe(true);
+      expect(step?.result?.['repoRoot']).toBe(realpathSync(parentRepo));
+    },
+  );
 });
 
 describe('team-init-store + runner', () => {
@@ -269,6 +360,151 @@ describe('team-init-store + runner', () => {
     expect(payload.priority).toBe(80);
     expect(payload.teamWorkspaceId).toBe(TEAM_WORKSPACE_ID);
     expect(payload.workspaceRoot).toBe(existingDir);
+  });
+
+  it('read-project-level1 落库精简证据，后续步骤复用证据避免重复扫描', async () => {
+    const existingDir = join(workspaceRoots[0]!, 'proj-evidence-reuse');
+    mkdirSync(join(existingDir, 'src'), { recursive: true });
+    writeFileSync(
+      join(existingDir, 'package.json'),
+      JSON.stringify({ name: 'demo', dependencies: { react: '^19.0.0' } }),
+      'utf8',
+    );
+    writeFileSync(join(existingDir, 'README.md'), '# Demo 项目\n这是一个演示项目。', 'utf8');
+    writeFileSync(join(existingDir, 'AGENTS.md'), '# 约定\n禁止使用 any。', 'utf8');
+    writeFileSync(join(existingDir, 'src', 'index.ts'), 'export const a = 1;', 'utf8');
+
+    const state = await planner.planTeamInit({
+      workingRoot: existingDir,
+      teamWorkspaceId: TEAM_WORKSPACE_ID,
+      userId: USER_ID,
+    });
+    seedSessionWithMetadata('s-init-evidence-reuse', {
+      teamWorkspaceId: TEAM_WORKSPACE_ID,
+      workingDirectory: existingDir,
+      teamInit: state,
+    });
+
+    const level1 = await runner.runTeamInitStep({
+      sessionId: 's-init-evidence-reuse',
+      userId: USER_ID,
+      stepKey: 'read-project-level1',
+    });
+    expect(level1.ok).toBe(true);
+    const level1Result =
+      level1.state?.steps.find((s) => s.key === 'read-project-level1')?.result ?? {};
+    // 既有字段保持兼容。
+    expect(level1Result['directories']).toContain('src');
+    expect(level1Result['files']).toContain('package.json');
+    expect(level1Result['detectedManifests']).toContain('package.json');
+    // 新增精简证据（控制体积）。
+    const manifests =
+      (level1Result['manifests'] as Array<{ label: string; excerpt: string }>) ?? [];
+    expect(manifests.some((m) => m.label === 'package.json' && m.excerpt.includes('react'))).toBe(
+      true,
+    );
+    expect(String(level1Result['readme'] ?? '')).toContain('Demo 项目');
+    const memorySources =
+      (level1Result['memorySources'] as Array<{ label: string; excerpt: string }>) ?? [];
+    expect(
+      memorySources.some((m) => m.label === 'AGENTS.md' && m.excerpt.includes('禁止使用 any')),
+    ).toBe(true);
+    expect(level1Result['totalFilesScanned']).toBeGreaterThan(0);
+
+    const nodeFs = await import('node:fs');
+    const readdirSpy = vi.spyOn(nodeFs.promises, 'readdir');
+    const readFileSpy = vi.spyOn(nodeFs.promises, 'readFile');
+    try {
+      const understand = await runner.runTeamInitStep({
+        sessionId: 's-init-evidence-reuse',
+        userId: USER_ID,
+        stepKey: 'understand-architecture',
+      });
+      expect(understand.ok).toBe(true);
+      const understandStep = understand.state?.steps.find(
+        (s) => s.key === 'understand-architecture',
+      );
+      expect(understandStep?.result?.['evidenceSource']).toBe('level1-result');
+      expect(String(understandStep?.result?.['summary'] ?? '')).toContain('package.json');
+      expect(readdirSpy).not.toHaveBeenCalled();
+      expect(readFileSpy).not.toHaveBeenCalled();
+
+      const memory = await runner.runTeamInitStep({
+        sessionId: 's-init-evidence-reuse',
+        userId: USER_ID,
+        stepKey: 'extract-project-memory',
+      });
+      expect(memory.ok).toBe(true);
+      const memoryStep = memory.state?.steps.find((s) => s.key === 'extract-project-memory');
+      expect(memoryStep?.result?.['evidenceSource']).toBe('level1-result');
+      const excerpts =
+        (memoryStep?.result?.['excerpts'] as Array<{ label: string; excerpt: string }>) ?? [];
+      expect(excerpts.some((e) => e.label === 'AGENTS.md')).toBe(true);
+      expect(readFileSpy).not.toHaveBeenCalled();
+      expect(memory.state?.bindings.projectMemoryDigest).toContain('禁止使用 any');
+    } finally {
+      readdirSpy.mockRestore();
+      readFileSpy.mockRestore();
+    }
+  });
+
+  it('scaffold-memory 在已有 level1 结果时复用目录与 README 证据', async () => {
+    const emptyDir = join(workspaceRoots[0]!, 'proj-scaffold-reuse');
+    mkdirSync(emptyDir, { recursive: true });
+    const planned = await planner.planTeamInit({
+      workingRoot: emptyDir,
+      teamWorkspaceId: TEAM_WORKSPACE_ID,
+      userId: USER_ID,
+      initialGoal: '创建一个 React 看板应用',
+    });
+    const stateWithLevel1 = {
+      ...planned,
+      phase: 'in_progress' as const,
+      steps: planned.steps.map((step) =>
+        step.key === 'read-project-level1'
+          ? {
+              ...step,
+              status: 'done' as const,
+              result: {
+                directories: ['src'],
+                files: ['README.md'],
+                readme: '# Seed README\n已有种子说明',
+                manifests: [],
+                memorySources: [],
+                subtree: [],
+                languageHistogram: [],
+                evidenceVersion: 1,
+                totalFilesScanned: 0,
+              },
+            }
+          : step,
+      ),
+    };
+    seedSessionWithMetadata('s-init-scaffold-reuse', {
+      teamWorkspaceId: TEAM_WORKSPACE_ID,
+      workingDirectory: emptyDir,
+      teamInit: stateWithLevel1,
+    });
+
+    const nodeFs = await import('node:fs');
+    const readdirSpy = vi.spyOn(nodeFs.promises, 'readdir');
+    const readFileSpy = vi.spyOn(nodeFs.promises, 'readFile');
+    try {
+      const result = await runner.runTeamInitStep({
+        sessionId: 's-init-scaffold-reuse',
+        userId: USER_ID,
+        stepKey: 'scaffold-memory',
+        taskGoal: '创建一个 React 看板应用',
+      });
+      expect(result.ok).toBe(true);
+      const step = result.state?.steps.find((s) => s.key === 'scaffold-memory');
+      expect(step?.result?.['evidenceSource']).toBe('level1-result');
+      expect(readdirSpy).not.toHaveBeenCalled();
+      expect(readFileSpy).not.toHaveBeenCalled();
+    } finally {
+      readdirSpy.mockRestore();
+      readFileSpy.mockRestore();
+    }
   });
 
   it('并发确认同一步骤时只执行一次（in-flight 守卫，防重复 LLM / 写入）', async () => {
@@ -453,10 +689,168 @@ describe('team-init-store + runner', () => {
     const result = validateSessionMetadataPatch({ teamInit: state });
     expect(result.success).toBe(true);
   });
+
+  it('init-git-repo 在非仓库项目上初始化仓库、生成 .gitignore 并创建基线提交', async () => {
+    const dir = join(workspaceRoots[0]!, 'proj-git-init');
+    mkdirSync(join(dir, 'src'), { recursive: true });
+    writeFileSync(join(dir, 'package.json'), '{"name":"demo"}', 'utf8');
+    const state = await planner.planTeamInit({
+      workingRoot: dir,
+      teamWorkspaceId: TEAM_WORKSPACE_ID,
+      userId: USER_ID,
+    });
+    seedSessionWithMetadata('s-init-git', {
+      teamWorkspaceId: TEAM_WORKSPACE_ID,
+      workingDirectory: dir,
+      teamInit: state,
+    });
+
+    const result = await runner.runTeamInitStep({
+      sessionId: 's-init-git',
+      userId: USER_ID,
+      stepKey: 'init-git-repo',
+    });
+
+    expect(result.ok).toBe(true);
+    const step = result.state?.steps.find((s) => s.key === 'init-git-repo');
+    expect(step?.status).toBe('done');
+    expect(step?.result?.['initialized']).toBe(true);
+    expect(step?.result?.['alreadyRepo']).toBe(false);
+    expect(step?.result?.['branch']).toBe('main');
+    expect(typeof step?.result?.['initialCommit']).toBe('string');
+    expect(step?.result?.['gitignoreCreated']).toBe(true);
+    expect(existsSync(join(dir, '.git'))).toBe(true);
+    expect(existsSync(join(dir, '.gitignore'))).toBe(true);
+    expect(readFileSync(join(dir, '.gitignore'), 'utf8')).toContain('node_modules/');
+  });
+
+  it('init-git-repo 重复执行时探测到已有仓库并跳过（不覆盖已有 .gitignore）', async () => {
+    const dir = join(workspaceRoots[0]!, 'proj-git-idempotent');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'README.md'), '# Demo\n', 'utf8');
+    writeFileSync(join(dir, '.gitignore'), 'custom-entry\n', 'utf8');
+    const state = await planner.planTeamInit({
+      workingRoot: dir,
+      teamWorkspaceId: TEAM_WORKSPACE_ID,
+      userId: USER_ID,
+    });
+    seedSessionWithMetadata('s-init-git-idempotent', {
+      teamWorkspaceId: TEAM_WORKSPACE_ID,
+      workingDirectory: dir,
+      teamInit: state,
+    });
+
+    const first = await runner.runTeamInitStep({
+      sessionId: 's-init-git-idempotent',
+      userId: USER_ID,
+      stepKey: 'init-git-repo',
+    });
+    expect(first.ok).toBe(true);
+    expect(
+      first.state?.steps.find((s) => s.key === 'init-git-repo')?.result?.['gitignoreCreated'],
+    ).toBe(false);
+    expect(readFileSync(join(dir, '.gitignore'), 'utf8')).toBe('custom-entry\n');
+
+    // 模拟另一会话仍持有 proposed 状态：执行期重新探测仓库，直接短路为 alreadyRepo。
+    store.updateTeamInitStep('s-init-git-idempotent', USER_ID, 'init-git-repo', (s) => ({
+      ...s,
+      status: 'proposed',
+      result: null,
+      completedAt: null,
+    }));
+    const second = await runner.runTeamInitStep({
+      sessionId: 's-init-git-idempotent',
+      userId: USER_ID,
+      stepKey: 'init-git-repo',
+    });
+    expect(second.ok).toBe(true);
+    const secondStep = second.state?.steps.find((s) => s.key === 'init-git-repo');
+    expect(secondStep?.status).toBe('done');
+    expect(secondStep?.result?.['alreadyRepo']).toBe(true);
+    expect(secondStep?.result?.['initialized']).toBe(false);
+    expect(readFileSync(join(dir, '.gitignore'), 'utf8')).toBe('custom-entry\n');
+  });
+
+  it('init-git-repo 在空目录上也创建允许空提交的基线（保证 worktree 可用）', async () => {
+    const dir = join(workspaceRoots[0]!, 'proj-git-empty');
+    mkdirSync(dir, { recursive: true });
+    const state = await planner.planTeamInit({
+      workingRoot: dir,
+      teamWorkspaceId: TEAM_WORKSPACE_ID,
+      userId: USER_ID,
+    });
+    seedSessionWithMetadata('s-init-git-empty', {
+      teamWorkspaceId: TEAM_WORKSPACE_ID,
+      workingDirectory: dir,
+      teamInit: state,
+    });
+
+    const result = await runner.runTeamInitStep({
+      sessionId: 's-init-git-empty',
+      userId: USER_ID,
+      stepKey: 'init-git-repo',
+    });
+
+    expect(result.ok).toBe(true);
+    const step = result.state?.steps.find((s) => s.key === 'init-git-repo');
+    expect(step?.result?.['initialized']).toBe(true);
+    expect(step?.result?.['branch']).toBe('main');
+    expect(typeof step?.result?.['initialCommit']).toBe('string');
+    expect(existsSync(join(dir, '.git'))).toBe(true);
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'init-git-repo 对指向已有仓库子目录的符号链接不创建嵌套仓库',
+    async () => {
+      const parentRepo = join(workspaceRoots[0]!, 'symlink-exec-parent');
+      const realApp = join(parentRepo, 'packages', 'app');
+      mkdirSync(parentRepo, { recursive: true });
+      execFileSync('git', ['init', '--quiet'], { cwd: parentRepo });
+      mkdirSync(realApp, { recursive: true });
+      writeFileSync(join(realApp, 'package.json'), '{"name":"app"}', 'utf8');
+      const linkPath = join(workspaceRoots[0]!, 'symlink-exec-link');
+      symlinkSync(realApp, linkPath, 'dir');
+
+      // 规划器已基于 realpath 识别为已有仓库；这里强制改回 proposed 以覆盖执行期兜底路径。
+      const planned = await planner.planTeamInit({
+        workingRoot: linkPath,
+        teamWorkspaceId: TEAM_WORKSPACE_ID,
+        userId: USER_ID,
+      });
+      const forcedState = {
+        ...planned,
+        steps: planned.steps.map((step) =>
+          step.key === 'init-git-repo'
+            ? { ...step, status: 'proposed' as const, result: null, completedAt: null }
+            : step,
+        ),
+      };
+      seedSessionWithMetadata('s-init-git-symlink', {
+        teamWorkspaceId: TEAM_WORKSPACE_ID,
+        workingDirectory: linkPath,
+        teamInit: forcedState,
+      });
+
+      const result = await runner.runTeamInitStep({
+        sessionId: 's-init-git-symlink',
+        userId: USER_ID,
+        stepKey: 'init-git-repo',
+      });
+
+      expect(result.ok).toBe(true);
+      const step = result.state?.steps.find((s) => s.key === 'init-git-repo');
+      expect(step?.status).toBe('done');
+      expect(step?.result?.['alreadyRepo']).toBe(true);
+      expect(step?.result?.['initialized']).toBe(false);
+      expect(step?.result?.['nestedInRepo']).toBe(true);
+      expect(existsSync(join(realApp, '.git'))).toBe(false);
+      expect(existsSync(join(linkPath, '.git'))).toBe(false);
+    },
+  );
 });
 
 describe('ensureTeamInitBeforeTask（任务前自动初始化）', () => {
-  it('未完成清单 → 自动跑完所有 proposed 步骤并推进 phase', async () => {
+  it('未完成清单 → 自动跑完可自动执行步骤；已有项目的 init-git-repo 需显式确认', async () => {
     const dir = join(workspaceRoots[0]!, 'autorun-existing');
     mkdirSync(join(dir, 'src'), { recursive: true });
     writeFileSync(join(dir, 'package.json'), '{"name":"demo"}', 'utf8');
@@ -477,14 +871,33 @@ describe('ensureTeamInitBeforeTask（任务前自动初始化）', () => {
     });
 
     expect(result.ran).toBe(true);
-    expect(result.executedSteps.length > 0).toBe(true);
-    // 跑完后不应再有 proposed 步骤，phase 推进到 completed。
+    expect(result.executedSteps).toContain('read-project-level1');
+    expect(result.executedSteps).not.toContain('init-git-repo');
+    expect(existsSync(join(dir, '.git'))).toBe(false);
     const after = store.loadTeamInitSessionContext('s-autorun-1', USER_ID);
-    expect(after?.teamInit?.steps.some((s) => s.status === 'proposed')).toBe(false);
-    expect(after?.teamInit?.phase).toBe('completed');
+    expect(after?.teamInit?.steps.find((s) => s.key === 'init-git-repo')?.status).toBe('proposed');
+    expect(after?.teamInit?.phase).toBe('in_progress');
+
+    // 再次触发 autorun 不会重复写 ack / 执行，返回 manual-confirm-required。
+    const second = await autorun.ensureTeamInitBeforeTask({
+      sessionId: 's-autorun-1',
+      userId: USER_ID,
+    });
+    expect(second.ran).toBe(false);
+    expect(second.reason).toBe('manual-confirm-required');
+
+    // 用户显式确认后才初始化仓库，并把 phase 推进到 completed。
+    const confirmed = await runner.runTeamInitStep({
+      sessionId: 's-autorun-1',
+      userId: USER_ID,
+      stepKey: 'init-git-repo',
+    });
+    expect(confirmed.ok).toBe(true);
+    expect(existsSync(join(dir, '.git'))).toBe(true);
+    expect(confirmed.state?.phase).toBe('completed');
   });
 
-  it('空项目无目标 → 不自动跑延迟初始化步骤', async () => {
+  it('空项目无目标 → 仅自动初始化 Git 仓库，不激活延迟初始化步骤', async () => {
     const dir = join(workspaceRoots[0]!, 'autorun-empty-no-goal');
     mkdirSync(dir, { recursive: true });
     const state = await planner.planTeamInit({
@@ -503,9 +916,12 @@ describe('ensureTeamInitBeforeTask（任务前自动初始化）', () => {
       userId: USER_ID,
     });
 
-    expect(result.ran).toBe(false);
-    expect(result.reason).toBe('completed');
+    expect(result.ran).toBe(true);
+    expect(result.executedSteps).toEqual(['init-git-repo']);
+    expect(existsSync(join(dir, '.git'))).toBe(true);
     const after = store.loadTeamInitSessionContext('s-autorun-empty-no-goal', USER_ID);
+    expect(after?.teamInit?.phase).toBe('completed');
+    expect(after?.teamInit?.steps.find((s) => s.key === 'init-git-repo')?.status).toBe('done');
     expect(after?.teamInit?.steps.find((s) => s.key === 'bind-tools-per-layer')?.status).toBe(
       'not_applicable',
     );

@@ -6,6 +6,82 @@ export interface ValidationRule {
   patch?: (content: string) => string;
 }
 
+const AGENTDOCS_REQUIRED_PLAN_SECTIONS = [
+  '任务概览',
+  '现状分析',
+  '方案设计',
+  '实施计划',
+  '验证策略',
+  '非目标',
+] as const;
+
+function hasMarkdownSection(content: string, title: string): boolean {
+  // 标题可能带「（必填）」「：」等后缀（团队既有 plan 模板就是这种写法），
+  // 只要求标题名后紧跟空白 / 冒号 / 括号 / 破折号或行尾。
+  return new RegExp(`^##\\s*${title}(?=$|[\\s：:（(—\\-])`, 'm').test(content);
+}
+
+/** plan 是否覆盖 agentdocs-orchestrator 工作流文档的必需语义章节。 */
+export function hasAgentdocsWorkflowSections(content: string): boolean {
+  return AGENTDOCS_REQUIRED_PLAN_SECTIONS.every((title) => hasMarkdownSection(content, title));
+}
+
+/** 复杂度评估是否给出 agentdocs-orchestrator 要求的模式路由结论与依据。 */
+export function hasAgentdocsComplexityRouting(content: string): boolean {
+  const section =
+    /^##\s*复杂度评估[^\n]*\n([\s\S]*?)(?=\n##\s|(?![\s\S]))/m.exec(content)?.[1] ?? '';
+  if (section.length === 0) return false;
+  // 模板占位（三个模式并列未替换）不算给出路由结论。
+  if (/Direct\s*\/\s*Lightweight\s*\/\s*Full orchestration/i.test(section)) return false;
+  const hasMode = /\b(?:Direct|Lightweight|Full orchestration)\b/i.test(section);
+  const hasModeLabel = /chosen_mode|路由结论/i.test(section);
+  const hasRationale = /routing_rationale|路由依据/i.test(section);
+  return hasMode && hasModeLabel && hasRationale;
+}
+
+/** tasks 的每个任务块是否包含 agentdocs Work Unit 的验收 / 依赖 / 验证字段。 */
+export function tasksHaveAgentdocsWorkUnitFields(content: string): boolean {
+  const lines = content.split('\n');
+  let foundTask = false;
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index] ?? '';
+    if (!/^-\s*\[[ x]\]\s*T\d+/i.test(line.trim())) continue;
+    foundTask = true;
+    const block: string[] = [line];
+    let probe = index + 1;
+    while (probe < lines.length) {
+      const next = lines[probe] ?? '';
+      const trimmed = next.trim();
+      if (/^-\s*\[[ x]\]\s*T\d+/i.test(trimmed)) break;
+      if (/^##\s/.test(trimmed)) break;
+      if (/^---$/.test(trimmed)) break;
+      if (/^\*\*检查点\*\*/.test(trimmed)) break;
+      block.push(next);
+      probe += 1;
+    }
+    const joined = block.join('\n');
+    // 模型常把标签写成「**验收标准**」「**验证方式**」或省略粗体直接 `验收：...`；
+    // 这些都是等价的 Work Unit 字段，不应因为措辞变体把完整任务清单判死。
+    const hasAcceptance =
+      /\*\*\s*验收(?:标准|条件|说明|方式)?\s*\*\*|(?:^|\n)\s*(?:[-*]\s*)?验收(?:标准|条件)?\s*[:：]/.test(
+        joined,
+      );
+    const hasVerification =
+      /\*\*\s*验证(?:方式|方法|策略|标准)?\s*\*\*|(?:^|\n)\s*(?:[-*]\s*)?验证(?:方式|方法|策略)?\s*[:：]/.test(
+        joined,
+      );
+    const hasDependency =
+      /\*\*\s*依赖(?:关系)?\s*\*\*|\[DEPS:[^\]]*\]|(?:^|\n)\s*(?:[-*]\s*)?依赖(?:关系)?\s*[:：]/.test(
+        joined,
+      );
+    if (!hasAcceptance || !hasVerification || !hasDependency) {
+      return false;
+    }
+    index = probe - 1;
+  }
+  return foundTask;
+}
+
 export const SPEC_VALIDATION_RULES: ValidationRule[] = [
   {
     name: '包含用户故事',
@@ -97,6 +173,20 @@ export const PLAN_VALIDATION_RULES: ValidationRule[] = [
       c +
       '\n\n## 架构守卫\n\n- 数据访问只能通过 store/repository 层\n- 前端访问网关只能通过 @openAwork/web-client\n',
   },
+  {
+    name: '包含 agentdocs 工作流章节',
+    check: hasAgentdocsWorkflowSections,
+    patch: (c) =>
+      c +
+      '\n\n## 任务概览\n\n[待补充]\n\n## 现状分析\n\n[待补充]\n\n## 方案设计\n\n[待补充]\n\n## 实施计划\n\n[待补充]\n\n## 验证策略\n\n[待补充]\n\n## 非目标\n\n- [待补充]\n',
+  },
+  {
+    name: '包含复杂度路由结论',
+    check: hasAgentdocsComplexityRouting,
+    patch: (c) =>
+      c +
+      '\n\n## 复杂度评估\n\n| 维度 | 评估 |\n|------|------|\n| 路由结论 (chosen_mode) | Lightweight |\n| 路由依据 (routing_rationale) | 待评估 |\n',
+  },
 ];
 
 export const TASKS_VALIDATION_RULES: ValidationRule[] = [
@@ -179,8 +269,25 @@ export const TASKS_VALIDATION_RULES: ValidationRule[] = [
   },
   {
     name: '任务包含检查点',
-    check: (c) => /\*\*检查点\*\*/.test(c),
+    // 模板要求「每个用户故事有独立检查点」，但模型常写成 `### 检查点`、`- **阶段检查点**：`
+    // 或 `检查点：` 而非固定 `**检查点**`；这里只要求文档确实写出了检查点，
+    // 不因 Markdown 标题层级 / 粗体修饰差异把完整 tasks 判死。
+    check: (c) => /检查点/.test(c),
     patch: (c) => c + '\n\n**检查点**：所有任务可独立验证\n',
+  },
+  {
+    name: '任务包含验收与验证字段',
+    check: tasksHaveAgentdocsWorkUnitFields,
+  },
+  {
+    name: '任务正文完整',
+    // 上游偶发返回中途截断的响应（finishReason 仍为 stop）：例如只输出到 T001 的
+    // 检查点句子中间就结束，任务后续章节/T002-T006 全部缺失。仅靠字段规则无法发现
+    // （截断文档里 T001 字段是齐的），因此要求正文以完整句末 / Markdown 收尾符号结束。
+    check: (c) => {
+      const trimmed = c.trimEnd();
+      return trimmed.length > 0 && /[。！？.!?`*_）)\]】|~》」』”’]$/.test(trimmed);
+    },
   },
 ];
 

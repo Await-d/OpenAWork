@@ -72,6 +72,12 @@ describe('filterToolsByAllowedSets', () => {
     expect(n).not.toContain('some_random_tool');
   });
 
+  it('skill 工具始终放行（团队五层可按需加载 effective skill）', () => {
+    const tools = [...ALL_TOOLS, tool('skill')];
+    expect(names(filterToolsByAllowedSets(tools, ['read']))).toContain('skill');
+    expect(isDynamicallyBoundTool('skill')).toBe(false);
+  });
+
   it('isDynamicallyBoundTool 仅识别 mcp__ 前缀', () => {
     expect(isDynamicallyBoundTool('mcp__github__x')).toBe(true);
     expect(isDynamicallyBoundTool('read')).toBe(false);

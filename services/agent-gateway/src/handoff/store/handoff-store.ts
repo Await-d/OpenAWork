@@ -592,9 +592,11 @@ export function claimHandoff(input: {
   claimToken: string;
   maxActiveExecutionHandoffs?: number;
 }): HandoffRecord | null {
-  const requestedLimit = input.maxActiveExecutionHandoffs ?? 8;
+  // 团队执行层的实际并发由独立团队池（`maxActiveTeamExecutors`）控制；
+  // 这里保留 16 作为跨用户的全局安全硬顶，避免异常调度绕开并发上限。
+  const requestedLimit = input.maxActiveExecutionHandoffs ?? 16;
   const executionLimit =
-    Number.isSafeInteger(requestedLimit) && requestedLimit > 0 ? requestedLimit : 8;
+    Number.isSafeInteger(requestedLimit) && requestedLimit > 0 ? requestedLimit : 16;
   sqliteRun(
     `UPDATE handoff_records
        SET state = 'claimed',
@@ -742,6 +744,23 @@ export function retryRunningHandoffById(handoffId: string): boolean {
   const payloadJson = JSON.stringify(
     scrubHandledReviewDispositionPayload(parsePayload(row.payload_json)),
   );
+  // 重派期间必须把上一轮派发清单移出当前 dispatchedHandoffIds 并关闭
+  // qualityReviewPending：否则 PM2 重新 running / 正在 dispatch 新子任务前，
+  // 恢复扫描会把 result_json 里上一轮的终态子任务当作「全部完成」再次触发
+  // 质量评审 → retryRunningHandoffById 二次重置 → 两个批次重复派发。
+  // 上一轮 ID 保留在 previousDispatchedHandoffIds 供 pm2-runner 复用已完成任务。
+  let nextResultJson = row.result_json;
+  const parsedResult = parsePayload(row.result_json);
+  if (isRecord(parsedResult)) {
+    const nextResult = { ...parsedResult };
+    const dispatched = nextResult['dispatchedHandoffIds'];
+    if (Array.isArray(dispatched) && dispatched.length > 0) {
+      nextResult['previousDispatchedHandoffIds'] = dispatched;
+    }
+    delete nextResult['dispatchedHandoffIds'];
+    nextResult['qualityReviewPending'] = false;
+    nextResultJson = JSON.stringify(nextResult);
+  }
   const availableAtMs = computeAutoRetryAvailableAtMs(row.retry_count + 1);
   sqliteRun(
     `UPDATE handoff_records
@@ -753,11 +772,12 @@ export function retryRunningHandoffById(handoffId: string): boolean {
            completed_at = NULL,
            to_session_id = NULL,
            payload_json = ?,
+           result_json = ?,
            available_at_ms = ?,
            retry_count = retry_count + 1,
            updated_at = datetime('now')
      WHERE id = ? AND state = 'running'`,
-    [payloadJson, availableAtMs, handoffId],
+    [payloadJson, nextResultJson, availableAtMs, handoffId],
   );
   return true;
 }
@@ -784,6 +804,164 @@ export function cancelHandoff(input: { userId: string; handoffId: string }): boo
     [input.handoffId, input.userId],
   );
   return true;
+}
+
+/**
+ * 新一轮用户输入开启新一轮规划时，自动关闭同一会话树中上一代遗留的 failed handoff。
+ *
+ * 失败记录保留用于诊断（failure_reason 不清空），但状态转为 cancelled 后：
+ *   - 不再计入 runtime health 的 handoff_failure（否则旧链路失败会让会话永久 critical）
+ *   - 不再被「重试可恢复失败」remediation 命中（否则会按旧 payload 复活已废弃任务）
+ *
+ * 仅清理与本次请求不同的 client_request_id（新回合的失败属于当前链路，留给正常诊断流程）。
+ * 返回实际被改为 cancelled 的 handoff id 列表。
+ */
+export function cancelSupersededFailedHandoffs(input: {
+  userId: string;
+  rootSessionId: string;
+  exceptClientRequestId?: string | null;
+}): string[] {
+  const exceptClientRequestId = input.exceptClientRequestId?.trim() || null;
+  const rows = sqliteAll<{ id: string; to_session_id: string | null }>(
+    `WITH RECURSIVE session_tree(id, depth, path) AS (
+       SELECT id, 0, char(31) || id || char(31)
+         FROM sessions
+        WHERE id = ? AND user_id = ?
+       UNION ALL
+       SELECT child.id, tree.depth + 1, tree.path || child.id || char(31)
+         FROM sessions child
+         JOIN session_tree tree ON child.team_parent_session_id = tree.id
+        WHERE child.user_id = ?
+          AND tree.depth < 16
+          AND instr(tree.path, char(31) || child.id || char(31)) = 0
+     )
+     SELECT id, to_session_id
+       FROM handoff_records
+      WHERE user_id = ?
+        AND state = 'failed'
+        AND (? IS NULL OR client_request_id IS NULL OR client_request_id <> ?)
+        AND (
+          from_session_id IN (SELECT id FROM session_tree)
+          OR to_session_id IN (SELECT id FROM session_tree)
+        )`,
+    [
+      input.rootSessionId,
+      input.userId,
+      input.userId,
+      input.userId,
+      exceptClientRequestId,
+      exceptClientRequestId,
+    ],
+  );
+  const cancelledIds: string[] = [];
+  const failedSessionIds = new Set<string>();
+  for (const row of rows) {
+    const changed = sqliteRunWithChanges(
+      `UPDATE handoff_records
+          SET state = 'cancelled',
+              updated_at = datetime('now')
+        WHERE id = ? AND user_id = ? AND state = 'failed'`,
+      [row.id, input.userId],
+    );
+    if (changed > 0) {
+      cancelledIds.push(row.id);
+      if (row.to_session_id) {
+        failedSessionIds.add(row.to_session_id);
+      }
+    }
+  }
+  for (const sessionId of failedSessionIds) {
+    sqliteRun(
+      `UPDATE sessions
+          SET substate = 'cancelled',
+              substate_updated_at = datetime('now')
+        WHERE id = ? AND user_id = ? AND substate = 'failed'`,
+      [sessionId, input.userId],
+    );
+  }
+  return cancelledIds;
+}
+
+/**
+ * 自动化流程已接管/替代的失败 handoff（如 PM2 质量评审判定 redispatch 后重派），
+ * 把失败的子 handoff 收敛为 cancelled —— 失败原因保留，但不再长期污染 runtime health。
+ */
+export function autoDismissFailedHandoffs(input: {
+  userId: string;
+  handoffIds: readonly string[];
+}): string[] {
+  const uniqueIds = Array.from(
+    new Set(input.handoffIds.filter((id) => typeof id === 'string' && id.length > 0)),
+  );
+  const cancelledIds: string[] = [];
+  for (const handoffId of uniqueIds) {
+    const row = sqliteGet<{ to_session_id: string | null; state: string }>(
+      `SELECT state, to_session_id FROM handoff_records WHERE id = ? AND user_id = ? LIMIT 1`,
+      [handoffId, input.userId],
+    );
+    if (!row || row.state !== 'failed') {
+      continue;
+    }
+    const changed = sqliteRunWithChanges(
+      `UPDATE handoff_records
+          SET state = 'cancelled',
+              updated_at = datetime('now')
+        WHERE id = ? AND user_id = ? AND state = 'failed'`,
+      [handoffId, input.userId],
+    );
+    if (changed > 0) {
+      cancelledIds.push(handoffId);
+      if (row.to_session_id) {
+        sqliteRun(
+          `UPDATE sessions
+              SET substate = 'cancelled',
+                  substate_updated_at = datetime('now')
+            WHERE id = ? AND user_id = ? AND substate = 'failed'`,
+          [row.to_session_id, input.userId],
+        );
+      }
+    }
+  }
+  return cancelledIds;
+}
+
+/**
+ * 历史遗留清理：旧版本把「上游被取消」导致的依赖阻塞记成 failed
+ * （`blocked-by-dependency:dependency-cancelled:*`），这类记录不再可重试，
+ * 但留在 failed 会持续计入 runtime health / 显示为未处理失败。由 watcher
+ * recovery tick 周期性收敛为 cancelled（保留 failure_reason）。
+ */
+export function dismissLegacyDependencyCancelledHandoffs(): number {
+  const rows = sqliteAll<{ id: string; to_session_id: string | null; user_id: string }>(
+    `SELECT id, to_session_id, user_id
+       FROM handoff_records
+      WHERE state = 'failed'
+        AND failure_reason LIKE 'blocked-by-dependency:dependency-cancelled:%'`,
+  );
+  let dismissed = 0;
+  for (const row of rows) {
+    const changed = sqliteRunWithChanges(
+      `UPDATE handoff_records
+          SET state = 'cancelled',
+              updated_at = datetime('now')
+        WHERE id = ? AND user_id = ? AND state = 'failed'`,
+      [row.id, row.user_id],
+    );
+    if (changed === 0) {
+      continue;
+    }
+    dismissed += 1;
+    if (row.to_session_id) {
+      sqliteRun(
+        `UPDATE sessions
+            SET substate = 'cancelled',
+                substate_updated_at = datetime('now')
+          WHERE id = ? AND user_id = ? AND substate = 'failed'`,
+        [row.to_session_id, row.user_id],
+      );
+    }
+  }
+  return dismissed;
 }
 
 /**
@@ -1060,6 +1238,27 @@ export interface ReclaimResult {
   failedIds: string[];
 }
 
+/**
+ * 已派发子任务、只是在等 e/f/g 完成的 PM2 父 handoff 不能被墙钟守卫强制失败。
+ * 它可能合法地等待子任务数小时（含网关重启/机器休眠后恢复的派发结果），
+ * 子任务自身有各自的心跳与墙钟守卫；父 handoff 的进度由质量评审 reconciler 驱动。
+ */
+function hasDispatchedChildHandoffs(resultJson: string | null | undefined): boolean {
+  if (!resultJson) {
+    return false;
+  }
+  try {
+    const parsed = JSON.parse(resultJson) as unknown;
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      return false;
+    }
+    const ids = (parsed as Record<string, unknown>)['dispatchedHandoffIds'];
+    return Array.isArray(ids) && ids.some((id) => typeof id === 'string' && id.length > 0);
+  } catch {
+    return false;
+  }
+}
+
 export function reclaimAbandonedHandoffs(input: {
   staleHeartbeatBeforeIso: string;
   maxRetry: number;
@@ -1143,8 +1342,11 @@ export function reclaimAbandonedHandoffs(input: {
       state: string;
       claim_token: string | null;
       to_session_id: string | null;
+      to_role_layer: string;
+      result_json: string | null;
     }>(
-      `SELECT id, state, claim_token, to_session_id FROM handoff_records
+      `SELECT id, state, claim_token, to_session_id, to_role_layer, result_json
+         FROM handoff_records
         WHERE state IN ('claimed','running')
           AND started_at IS NOT NULL
           AND started_at < ?`,
@@ -1152,6 +1354,12 @@ export function reclaimAbandonedHandoffs(input: {
     );
     for (const stuckRow of stuckRows) {
       if (failedIds.includes(stuckRow.id) || reclaimedIds.includes(stuckRow.id)) {
+        continue;
+      }
+      // 已派发子任务的 PM2 父 handoff 处于「等待下游」而非死循环：即使
+      // re-claim 后 started_at 很旧也不能按墙钟强杀（否则网关重启/休眠恢复后
+      // 会把仍在推进的整条任务链的父 handoff 误判为 doom-loop）。
+      if (stuckRow.to_role_layer === 'pm2' && hasDispatchedChildHandoffs(stuckRow.result_json)) {
         continue;
       }
       // 同心跳分支：WHERE 带读取时的 state/claim_token/to_session_id 快照，

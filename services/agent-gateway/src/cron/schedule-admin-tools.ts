@@ -24,7 +24,10 @@ import { assertValidSchedule, type ScheduleValidationInput } from './schedule-va
 import { SCHEDULE_MANAGE_TOOL_NAME } from './schedule-manage-tool-name.js';
 import type { CronScheduler } from './scheduler.js';
 import type { CronJobRecord } from './types.js';
-import { validateSessionWorkspacePath } from '../workspace/workspace-safety.js';
+import {
+  getSessionWorkingDirectoryForUser,
+  validateSessionWorkspacePath,
+} from '../workspace/workspace-safety.js';
 
 export { SCHEDULE_MANAGE_TOOL_NAME } from './schedule-manage-tool-name.js';
 
@@ -154,7 +157,8 @@ export const scheduleManageToolDefinition: ToolDefinition<
     '管理当前用户的定时任务。action=list 列举；add 新建；update 修改；remove 删除；enable/disable 启停；run 立即执行一次；history 查看执行历史。' +
     '变更类操作需要用户批准；任务定义与执行历史均持久化（网关重启后仍保留）。' +
     'cron 表达式使用 5 段格式（分 时 日 月 周）；时区默认 UTC，可用 schedule_tz 指定。' +
-    '在消息渠道会话中，只能管理本会话创建的定时任务，且结果自动投递回本会话。',
+    '在消息渠道会话中，只能管理本会话创建的定时任务，且结果自动投递回本会话。' +
+    'add 未显式提供 working_folder 时默认绑定当前会话工作区；执行时以该工作区为工作目录。',
   inputSchema: scheduleManageInputSchema,
   outputSchema: z.string(),
   timeout: 30000,
@@ -321,6 +325,7 @@ function toJobSummary(job: CronJobRecord): Record<string, unknown> {
         : job.prompt,
     agentId: job.agent_id,
     model: job.model,
+    workingFolder: job.working_folder,
     deliveryMode: job.delivery_mode,
     deliveryTarget: job.delivery_target,
     enabled: job.enabled,
@@ -440,6 +445,13 @@ async function addJobForTool(
       throw new Error('渠道会话只能为当前渠道创建定时任务。');
     }
   }
+  // 未显式指定 working_folder 时默认绑定当前会话工作区：否则任务落库为 null，
+  // 到点执行的 cron 会话会回落到网关默认工作区，用户在项目会话里建的任务却
+  // 跑在别的目录。显式传 null 仍表示不绑定（由调用方明确选择）。
+  const effectiveWorkingFolder =
+    draft.working_folder === undefined
+      ? getSessionWorkingDirectoryForUser(sessionId, userId)
+      : draft.working_folder;
   assertWorkingFolderAllowed(sessionId, draft.working_folder);
   const now = Date.now();
   const job: CronJobRecord = {
@@ -454,7 +466,7 @@ async function addJobForTool(
     prompt: draft.prompt,
     agent_id: draft.agent_id ?? null,
     model: draft.model ?? null,
-    working_folder: draft.working_folder ?? null,
+    working_folder: effectiveWorkingFolder ?? null,
     session_id: draft.session_id ?? null,
     // 渠道会话：投递由 `plugin_id` + `plugin_chat_id` 承载
     // （`prepareCronSession` 命中该分支即复用渠道会话并回发）。

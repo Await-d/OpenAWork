@@ -1,4 +1,5 @@
-import { join, resolve } from 'node:path';
+import { isAbsolute, join, relative, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
 import { createPlatformAdapter } from '@openAwork/platform-adapter';
 import { readBootstrapConfigCached } from './gateway-bootstrap-config.js';
 
@@ -129,19 +130,42 @@ export function isGatewayTestRuntime(env: NodeJS.ProcessEnv = process.env): bool
   return env['VITEST'] === 'true' || env['NODE_ENV'] === 'test';
 }
 
+function isPathInsideDirectory(directory: string, target: string): boolean {
+  const rel = relative(resolve(directory), resolve(target));
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+}
+
+function isGatewayTestInvocation(argv: readonly string[] = process.argv): boolean {
+  return argv.some(
+    (arg) =>
+      arg === 'test' ||
+      /(?:^|[\\/])(?:vitest|jest|mocha)(?:[\\/]|$)/.test(arg) ||
+      /(?:^|[\\/])(?:__tests__|src[\\/]verification)[\\/]/.test(arg) ||
+      /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(arg),
+  );
+}
+
 export function assertSafeGatewayDatabasePath(
   databasePath: string,
   env: NodeJS.ProcessEnv = process.env,
 ): void {
-  if (
-    isGatewayTestRuntime(env) &&
-    env[ALLOW_DEFAULT_TEST_DATABASE_ENV] !== '1' &&
-    isDefaultGatewayDatabasePath(databasePath)
-  ) {
-    throw new UnsafeGatewayDatabasePathError(
-      `Refusing to open the default gateway database in test runtime: ${databasePath}. ` +
-        `Set DATABASE_URL=:memory: or OPENAWORK_DATABASE_PATH to an isolated test database.`,
-    );
+  const testLikeRuntime = isGatewayTestRuntime(env) || isGatewayTestInvocation();
+  if (testLikeRuntime && env[ALLOW_DEFAULT_TEST_DATABASE_ENV] !== '1') {
+    if (isDefaultGatewayDatabasePath(databasePath)) {
+      throw new UnsafeGatewayDatabasePathError(
+        `Refusing to open the default gateway database in test runtime: ${databasePath}. ` +
+          `Set DATABASE_URL=:memory: or OPENAWORK_DATABASE_PATH to an isolated test database.`,
+      );
+    }
+    // Custom data dirs (e.g. a deployed gateway env inherited by a test shell) are just as
+    // dangerous as the platform default: `beforeEach` fixtures routinely DELETE FROM sessions/users.
+    // In test/verification runtime only in-memory or temp-dir databases may be opened.
+    if (databasePath !== ':memory:' && !isPathInsideDirectory(tmpdir(), databasePath)) {
+      throw new UnsafeGatewayDatabasePathError(
+        `Refusing to open non-temporary gateway database in test runtime: ${databasePath}. ` +
+          `Set DATABASE_URL=:memory: or OPENAWORK_DATABASE_PATH to a temp-dir database.`,
+      );
+    }
   }
 }
 

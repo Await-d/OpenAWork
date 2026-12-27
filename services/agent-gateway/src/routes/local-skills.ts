@@ -18,7 +18,7 @@ const LOCAL_SKILLS_ERROR_MESSAGES = {
   discoverFailed: '发现本地技能失败。',
   installBodyInvalid: '本地技能目录参数无效。',
   installFailed: '安装本地技能失败。',
-  manifestMissing: '指定目录下未找到 skill.yaml。',
+  manifestMissing: '指定目录下未找到 skill.yaml 或 SKILL.md。',
   pathOutsideWorkspaceRoots: '本地技能目录必须位于已配置的工作区范围内。',
 } as const;
 

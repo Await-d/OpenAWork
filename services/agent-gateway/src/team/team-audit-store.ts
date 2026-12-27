@@ -96,6 +96,8 @@ export type TeamAuditAction =
   | 'share_deleted'
   | 'share_permission_updated'
   | 'shared_comment_created'
+  | 'shared_file_content_reverted'
+  | 'shared_file_review_decided'
   | 'shared_permission_replied'
   | 'shared_question_replied'
   | 'task_created'
@@ -118,6 +120,7 @@ export type TeamAuditAction =
 
 export type TeamAuditEntityType =
   | 'artifact'
+  | 'file_change'
   | 'layer'
   | 'session_share'
   | 'shared_session_comment'

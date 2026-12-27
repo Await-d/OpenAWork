@@ -25,7 +25,11 @@ import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { StreamChunk } from '@openAwork/shared';
-import { buildClientChunk } from '../../routes/stream-model-round.js';
+import {
+  buildClientChunk,
+  buildTrailingSyntheticMessages,
+  shouldInjectTeamStatusPrompt,
+} from '../../routes/stream-model-round.js';
 
 const ROUTES_DIR = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'routes');
 
@@ -76,6 +80,50 @@ describe('buildClientChunk：正文 / 思考增量注入轮次号', () => {
     expect(withDetail.technicalDetail).toBe('502 Proxy error');
     // error 不是增量事件，不该带轮次号。
     expect(withoutDetail.round).toBeUndefined();
+  });
+});
+
+describe('团队状态快照只注入回合首轮', () => {
+  it('只有第 1 轮注入 teamStatusPrompt；工具续轮（2 轮起）不得再作为全新 user 消息注入', () => {
+    expect(shouldInjectTeamStatusPrompt(1)).toBe(true);
+    expect(shouldInjectTeamStatusPrompt(2)).toBe(false);
+    expect(shouldInjectTeamStatusPrompt(329)).toBe(false);
+  });
+
+  it('buildTrailingSyntheticMessages：首轮带快照，续轮为空，空白快照忽略', () => {
+    expect(
+      buildTrailingSyntheticMessages({
+        round: 1,
+        teamStatusPrompt: '[OPENAWORK TEAM STATUS SNAPSHOT]',
+      }),
+    ).toEqual([{ role: 'user', content: '[OPENAWORK TEAM STATUS SNAPSHOT]' }]);
+    expect(
+      buildTrailingSyntheticMessages({
+        round: 2,
+        teamStatusPrompt: '[OPENAWORK TEAM STATUS SNAPSHOT]',
+      }),
+    ).toEqual([]);
+    expect(
+      buildTrailingSyntheticMessages({
+        round: 1,
+        teamStatusPrompt: '   ',
+      }),
+    ).toEqual([]);
+  });
+
+  it('syntheticContinuationPrompt 不受首轮限制，仍按需追加', () => {
+    expect(
+      buildTrailingSyntheticMessages({
+        round: 3,
+        syntheticContinuationPrompt: '继续完成未完成任务',
+        teamStatusPrompt: '不应出现在第 3 轮',
+      }),
+    ).toEqual([{ role: 'user', content: '继续完成未完成任务' }]);
+  });
+
+  it('runModelRound 使用 buildTrailingSyntheticMessages 构造末尾合成消息', () => {
+    const source = readRoute('stream-model-round.ts');
+    expect(source).toMatch(/buildTrailingSyntheticMessages\(\{/);
   });
 });
 

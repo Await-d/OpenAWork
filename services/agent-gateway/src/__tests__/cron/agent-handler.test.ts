@@ -141,6 +141,58 @@ describe('cron agent channel delivery', () => {
     );
   });
 
+  it('渠道任务绑定工作区时写入执行会话 workingDirectory，改绑 / 解绑同步更新', async () => {
+    resolveAnyChannelMock.mockReturnValue(qqChannel());
+    const readMetadata = (sessionId: string): Record<string, unknown> =>
+      JSON.parse(
+        db.sqliteGet<{ metadata_json: string }>('SELECT metadata_json FROM sessions WHERE id = ?', [
+          sessionId,
+        ])?.metadata_json ?? '{}',
+      ) as Record<string, unknown>;
+
+    await handler.runCronAgentJob(
+      cronJob({
+        plugin_id: 'qq-1',
+        plugin_chat_id: 'c2c:open-id',
+        working_folder: '/workspace/alpha',
+      }),
+    );
+    const first = runSessionInBackgroundMock.mock.calls[0]?.[0] as { sessionId: string };
+    expect(readMetadata(first.sessionId)['workingDirectory']).toBe('/workspace/alpha');
+
+    await handler.runCronAgentJob(
+      cronJob({
+        plugin_id: 'qq-1',
+        plugin_chat_id: 'c2c:open-id',
+        working_folder: '/workspace/beta',
+      }),
+    );
+    const second = runSessionInBackgroundMock.mock.calls[1]?.[0] as { sessionId: string };
+    expect(second.sessionId).toBe(first.sessionId);
+    expect(readMetadata(first.sessionId)['workingDirectory']).toBe('/workspace/beta');
+
+    await handler.runCronAgentJob(
+      cronJob({
+        plugin_id: 'qq-1',
+        plugin_chat_id: 'c2c:open-id',
+        working_folder: null,
+      }),
+    );
+    expect(readMetadata(first.sessionId)['workingDirectory']).toBeUndefined();
+  });
+
+  it('普通任务绑定工作区时执行会话写入 workingDirectory', async () => {
+    await handler.runCronAgentJob(cronJob({ working_folder: '/workspace/alpha' }));
+
+    const called = runSessionInBackgroundMock.mock.calls[0]?.[0] as { sessionId: string };
+    const row = db.sqliteGet<{ metadata_json: string }>(
+      'SELECT metadata_json FROM sessions WHERE id = ?',
+      [called.sessionId],
+    );
+    const metadata = JSON.parse(row?.metadata_json ?? '{}') as Record<string, unknown>;
+    expect(metadata['workingDirectory']).toBe('/workspace/alpha');
+  });
+
   it('渠道任务带历史遗留的 session 投递配置时照常执行（不误判、不误报）', async () => {
     resolveAnyChannelMock.mockReturnValue(qqChannel());
     // 线上实测的坏配置：delivery_mode=session + delivery_target 被写成 chatId。

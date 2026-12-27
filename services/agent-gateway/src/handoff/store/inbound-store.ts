@@ -565,6 +565,44 @@ export function hasPendingCancelSignal(toSessionId: string): boolean {
 export type InboundControlSignalType = 'cancel_signal' | 'pause_signal' | 'resume_signal';
 
 /**
+ * 丢弃某个 session 当前所有 pending 的控制信号（标为 consumed）。
+ *
+ * 控制信号只对「写入时正在执行的那一轮」有意义；`cancel_signal` 又没有 TTL，一旦在
+ * 无活跃执行时写入（例如级联取消给每个后代 session 都发一份、或 `resume-all` 给无
+ * 执行的 handoff 发 `resume_signal`），它会永久留在表里：
+ *   - 后续新开的 stream 在首个 round 边界被 `checkTeamControlSignals` 读成 cancel → 立刻
+ *     `done(cancelled)`，界面完全看不到流式输出；
+ *   - reception 的 `dispatchInboundDeliveries` 调度 SQL 见到 pending control 就拒绝
+ *     调度新入站消息，新输入永远停在 pending。
+ *
+ * 调用方必须确认该 session **当前没有别的执行在跑**（否则会吞掉用户刚发出的取消 /
+ * 暂停信号）：stream 在拿到单飞锁并确认无其他 in-flight 请求之后、pm1 artifact chain
+ * 在 handoff 入口（单飞）、reception dispatcher 在会话 idle 且无 in-flight / processing
+ * outbox 时调用。
+ *
+ * `beforeMs` 是「陈旧截止时刻」：只清理**早于**它创建的控制信号（默认当前时刻）。
+ * 刚写入的取消仍必须生效 —— 调用方传 `Date.now() - 5_000` 之类的时间留出宽限窗口，
+ * 避免把「新一轮请求发出前一刻用户刚点的取消」当成陈旧信号吞掉（`artifact-chain` /
+ * `stream` 入口的回归测试覆盖了「刚写入的 cancel 仍能中止本次执行」）。
+ */
+export function discardPendingControlSignals(input: {
+  toSessionId: string;
+  beforeMs?: number;
+}): number {
+  const cutoffSeconds = Math.floor((input.beforeMs ?? Date.now()) / 1000);
+  return sqliteRunWithChanges(
+    `UPDATE session_inbound_messages
+        SET state = 'consumed',
+            consumed_at = datetime('now')
+      WHERE to_session_id = ?
+        AND state = 'pending'
+        AND message_type IN ('cancel_signal', 'pause_signal', 'resume_signal')
+        AND created_at <= datetime(?, 'unixepoch')`,
+    [input.toSessionId, cutoffSeconds],
+  );
+}
+
+/**
  * 消费一条 session 当前 pending 的**控制信号**（仅 cancel/pause/resume）。
  *
  * 与 {@link consumePendingInboundMessage} 的区别：本函数**只**消费三类控制信号，
@@ -627,17 +665,30 @@ export function resolveClarificationEscalationRequest(input: {
   answer?: string;
   answeredAt?: number;
   questionId: string;
+  /**
+   * 当前回答/忽略操作所属的团队会话。escalation_request 落在接待层（`to_session_id`）
+   * 的收件箱，而前端按发起澄清的下游会话（payload.fromSessionId）提交回答/忽略，
+   * 因此两者任一与会话 id 相同都视为同一会话作用域，避免同用户跨会话命中同 questionId。
+   */
+  sessionId: string;
   status: ClarificationResolutionStatus;
   userId: string;
 }): InboundMessageRecord | null {
   const rows = sqliteAll<InboundMessageRow>(
     `SELECT * FROM session_inbound_messages
      WHERE user_id = ?
+       AND (
+         to_session_id = ?
+         OR (
+           json_valid(payload_json)
+           AND json_extract(payload_json, '$.fromSessionId') = ?
+         )
+       )
        AND message_type = 'escalation_request'
        AND state IN ('pending', 'consumed')
        AND (expires_at IS NULL OR expires_at >= datetime('now'))
      ORDER BY created_at DESC`,
-    [input.userId],
+    [input.userId, input.sessionId, input.sessionId],
   );
 
   for (const row of rows) {
@@ -647,6 +698,13 @@ export function resolveClarificationEscalationRequest(input: {
     }
     const typedPayload = payload as ClarificationEscalationPayload;
     if (typedPayload.reason !== 'needs_clarification' || !Array.isArray(typedPayload.questions)) {
+      continue;
+    }
+    const matchesSession =
+      row.to_session_id === input.sessionId ||
+      (typeof typedPayload.fromSessionId === 'string' &&
+        typedPayload.fromSessionId === input.sessionId);
+    if (!matchesSession) {
       continue;
     }
 

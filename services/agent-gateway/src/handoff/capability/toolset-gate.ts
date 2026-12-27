@@ -98,6 +98,11 @@ const ALWAYS_ALLOWED_INTERNAL_TOOLS = new Set([
   'session_info',
   'permission_get',
   'session_checkpoint',
+  // 技能加载工具：只读按需加载当前会话 effective skill（内置 / 已安装技能），
+  // 实际权限由 createSkillTool 的 effective 集与用户启停状态决定。团队五层
+  // （reception / pm1 / pm2 / executor / reviewer）都可能需要按绑定技能或
+  // 用户消息里的 `/skill` 指令加载技能，不能被层 toolset 白名单静默过滤。
+  'skill',
   // Bot 间对话工具：仅 Bot 会话实际可用（handler 校验 metadata.botId），
   // 属于 Bot 内部协作工具，不应被团队层 toolset 白名单静默过滤。
   'bot_ask',

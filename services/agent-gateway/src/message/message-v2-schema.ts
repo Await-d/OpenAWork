@@ -144,6 +144,8 @@ export interface FilePart extends PartBase {
   inputType?: 'generic' | 'input_image';
   mime: string;
   filename?: string;
+  /** 内联图片落盘到会话工作区后的本地绝对路径（见 `input-image-files.ts`）。 */
+  filePath?: string;
   url: string;
   source?: {
     type: 'file' | 'symbol' | 'resource';

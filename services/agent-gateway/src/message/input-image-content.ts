@@ -11,6 +11,7 @@ export const inputImageContentSchema = z
     detail: z.enum(['auto', 'high', 'low', 'original']).optional(),
     fileId: z.string().trim().min(1).max(200).optional(),
     fileName: z.string().trim().min(1).max(255).optional(),
+    filePath: z.string().trim().min(1).max(4096).optional(),
     imageUrl: z.string().trim().min(1).max(MAX_INPUT_IMAGE_URL_LENGTH).optional(),
     mimeType: z.string().trim().min(1).max(255).optional(),
   })

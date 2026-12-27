@@ -24,6 +24,7 @@ import {
   assertFileWriteBaseline,
   recordFileBaseline,
 } from '../session/session-file-conflict-guard.js';
+import { assertExecutorWriteAllowed } from '../session/executor-write-scope-guard.js';
 import {
   assertRegularFileIfExists,
   assertSessionWorkspacePath,
@@ -105,6 +106,7 @@ export function createEditTool(
     timeout: 10000,
     execute: async (input) => {
       const safePath = assertEditableWorkspaceFilePath(sessionId, input.filePath);
+      assertExecutorWriteAllowed({ sessionId, filePath: safePath });
       if (input.oldString === input.newString) {
         throw new Error(
           'newString must be different from oldString. ' + EDIT_ERROR_RECOVERY_SUFFIX,

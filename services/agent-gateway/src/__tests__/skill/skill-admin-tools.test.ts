@@ -9,6 +9,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
 import type * as DbModule from '../../infra/db.js';
 import type * as SkillsRoutesModule from '../../routes/skills.js';
 import type * as AdminModule from '../../skill/skill-admin-tools.js';
+import type * as SystemSkillsModule from '../../skill/system-skills.js';
 
 process.env['DATABASE_URL'] = ':memory:';
 process.env['OPENAWORK_APP_VERSION'] = '0.0.0-test';
@@ -19,6 +20,9 @@ const registryMock = vi.hoisted(() => ({
   searchMock: vi.fn(),
 }));
 const builtInCatalogMock = vi.hoisted(() => vi.fn());
+const systemSkillsMock = vi.hoisted(() => ({
+  syncSystemSkillsForUserMock: vi.fn(),
+}));
 
 vi.mock('../../routes/skills.js', async (importOriginal) => {
   const actual = await importOriginal<typeof SkillsRoutesModule>();
@@ -29,6 +33,14 @@ vi.mock('../../routes/skills.js', async (importOriginal) => {
       search: registryMock.searchMock,
     }),
     searchBuiltInSkillCatalog: builtInCatalogMock,
+  };
+});
+
+vi.mock('../../skill/system-skills.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof SystemSkillsModule>();
+  return {
+    ...actual,
+    syncSystemSkillsForUser: systemSkillsMock.syncSystemSkillsForUserMock,
   };
 });
 
@@ -68,6 +80,13 @@ beforeEach(() => {
   registryMock.searchMock.mockResolvedValue([]);
   builtInCatalogMock.mockReset();
   builtInCatalogMock.mockResolvedValue([]);
+  systemSkillsMock.syncSystemSkillsForUserMock.mockReset();
+  systemSkillsMock.syncSystemSkillsForUserMock.mockResolvedValue({
+    added: 0,
+    updated: 0,
+    removed: 0,
+    total: 0,
+  });
   dbModule.sqliteRun('DELETE FROM installed_skills', []);
   dbModule.sqliteRun('DELETE FROM chat_workspace_skill_selections', []);
   dbModule.sqliteRun('DELETE FROM chat_session_skill_overrides', []);
@@ -134,8 +153,9 @@ describe('skill_manage · 契约', () => {
     expect(admin.skillManageToolDefinition.name).toBe(admin.SKILL_MANAGE_TOOL_NAME);
   });
 
-  it('输入 schema：list 免参；其余动作需要 skillId', () => {
+  it('输入 schema：list / resync 免参；其余动作需要 skillId', () => {
     expect(admin.skillManageInputSchema.safeParse({ action: 'list' }).success).toBe(true);
+    expect(admin.skillManageInputSchema.safeParse({ action: 'resync' }).success).toBe(true);
     expect(admin.skillManageInputSchema.safeParse({ action: 'install' }).success).toBe(false);
     expect(admin.skillManageInputSchema.safeParse({ action: 'uninstall' }).success).toBe(false);
     expect(
@@ -424,10 +444,104 @@ describe('skill_manage · search / local', () => {
     }
   });
 
+  it('install 支持 local:<目录路径> 的 SKILL.md-only 技能（无 skill.yaml）', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'openawork-local-skill-md-'));
+    try {
+      writeFileSync(
+        join(dir, 'SKILL.md'),
+        [
+          '---',
+          'name: local-md-demo',
+          'description: SKILL.md local demo',
+          'license: Apache-2.0',
+          '---',
+          '',
+          '# Local MD Demo',
+          '',
+          'Body instructions.',
+          '',
+        ].join('\n'),
+      );
+
+      const output = await run({ action: 'install', skillId: `local:${dir}` });
+      const parsed = JSON.parse(output) as {
+        ok: boolean;
+        skill: {
+          skillId: string;
+          sourceId: string;
+          enabled: boolean;
+          displayName: string;
+          description: string;
+        };
+      };
+      expect(parsed).toMatchObject({
+        ok: true,
+        skill: {
+          skillId: 'local-workspace:local-md-demo',
+          sourceId: 'local-workspace',
+          enabled: true,
+          displayName: 'local-md-demo',
+          description: 'SKILL.md local demo',
+        },
+      });
+      expect(registryMock.installMock).not.toHaveBeenCalled();
+      const row = dbModule.sqliteGet<{ source_id: string; manifest_json: string }>(
+        'SELECT source_id, manifest_json FROM installed_skills WHERE skill_id = ? AND user_id = ?',
+        ['local-workspace:local-md-demo', USER_ID],
+      );
+      expect(row?.source_id).toBe('local-workspace');
+      expect(JSON.parse(row?.manifest_json ?? '{}')).toMatchObject({
+        id: 'local-workspace:local-md-demo',
+        name: 'local-md-demo',
+        descriptionForModel: '# Local MD Demo\n\nBody instructions.',
+        references: [{ path: join(dir, 'SKILL.md'), loadAt: 'activation' }],
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('install 的 local: 缺少目录路径时报错', async () => {
     await expect(run({ action: 'install', skillId: 'local:' })).rejects.toThrow(
       /本地技能目录参数无效/,
     );
+  });
+
+  it('resync 立即同步本机系统技能目录并返回统计', async () => {
+    systemSkillsMock.syncSystemSkillsForUserMock.mockResolvedValue({
+      added: 2,
+      updated: 1,
+      removed: 0,
+      total: 3,
+    });
+
+    const parsed = JSON.parse(await run({ action: 'resync' })) as {
+      ok: boolean;
+      action: string;
+      added: number;
+      updated: number;
+      removed: number;
+      total: number;
+    };
+    expect(parsed).toMatchObject({
+      ok: true,
+      action: 'resync',
+      added: 2,
+      updated: 1,
+      removed: 0,
+      total: 3,
+    });
+    expect(systemSkillsMock.syncSystemSkillsForUserMock).toHaveBeenCalledWith(USER_ID);
+  });
+
+  it('scope=session 的 resync 返回明确不支持提示', async () => {
+    const parsed = JSON.parse(await run({ action: 'resync', scope: 'session' })) as {
+      ok: boolean;
+      error: string;
+    };
+    expect(parsed.ok).toBe(false);
+    expect(parsed.error).toContain('不支持 resync');
+    expect(systemSkillsMock.syncSystemSkillsForUserMock).not.toHaveBeenCalled();
   });
 });
 

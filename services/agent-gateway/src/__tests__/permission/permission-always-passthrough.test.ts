@@ -9,8 +9,10 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  encodePermissionAlwaysPayload,
   mapPermissionRequestRow,
   parseApprovedPermissionResumePayload,
+  parsePermissionAlwaysGroups,
   parsePermissionAlwaysJson,
   parsePermissionRequestClientRequestId,
 } from '../../permission/permission-contract.js';
@@ -93,6 +95,30 @@ describe('mapPermissionRequestRow always passthrough', () => {
   it('omits the field when always_json is malformed (no silent widening)', () => {
     const mapped = mapPermissionRequestRow({ ...baseRow, always_json: '{' });
     expect(mapped?.always).toBeUndefined();
+  });
+});
+
+describe('encodePermissionAlwaysPayload — 多语句分组不随空 flat 丢失', () => {
+  const groups = [
+    { statement: 'cd /a', partial: 'cd *', base: 'cd *' },
+    { statement: 'dotnet build b', partial: 'dotnet build *', base: 'dotnet *' },
+  ];
+
+  it('always 为空但 alwaysGroups 非空时仍保留分组（多语句 bash 命令）', () => {
+    const encoded = encodePermissionAlwaysPayload({ always: [], alwaysGroups: groups });
+
+    expect(encoded).not.toBeNull();
+    expect(parsePermissionAlwaysGroups(encoded)).toEqual(groups);
+    expect(parsePermissionAlwaysJson(encoded)).toEqual([]);
+  });
+
+  it('always 与 alwaysGroups 都为空时仍返回 null', () => {
+    expect(encodePermissionAlwaysPayload({ always: [] })).toBeNull();
+    expect(encodePermissionAlwaysPayload({ always: [], alwaysGroups: [] })).toBeNull();
+  });
+
+  it('旧格式（仅 always）行为不变', () => {
+    expect(encodePermissionAlwaysPayload({ always: ['ls *'] })).toBe(JSON.stringify(['ls *']));
   });
 });
 

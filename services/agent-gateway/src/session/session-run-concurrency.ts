@@ -45,6 +45,26 @@ export const DEFAULT_SESSION_RUN_CONCURRENCY = 4;
 /** 并发上限的硬天花板，防止误配置把机器压垮。 */
 export const MAX_SESSION_RUN_CONCURRENCY = 50;
 
+/**
+ * 团队执行层（executor / reviewer）独立并发上限默认值。
+ *
+ * 与通用后台/chat 的 `maxActivePerRoot` 完全分池：团队任务链使用单独计数与设置，
+ * 不会挤占 chat/cron/子代理唤醒的槽位；默认 8 与 handoff 领取层默认上限对齐。
+ */
+export const DEFAULT_TEAM_RUN_CONCURRENCY = 8;
+export const MAX_TEAM_RUN_CONCURRENCY = 16;
+
+export function resolveTeamRunConcurrencyLimit(raw?: number | null): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) {
+    return DEFAULT_TEAM_RUN_CONCURRENCY;
+  }
+  const normalized = Math.floor(raw);
+  if (normalized < 1) {
+    return DEFAULT_TEAM_RUN_CONCURRENCY;
+  }
+  return Math.min(normalized, MAX_TEAM_RUN_CONCURRENCY);
+}
+
 /** 默认排队长度上限（含两类队列）。 */
 export const DEFAULT_SESSION_RUN_QUEUE_LIMIT = 32;
 
@@ -75,11 +95,17 @@ export interface SessionRunConcurrencySnapshot {
   readonly queueLimit: number;
   readonly queuedInteractive: number;
   readonly queuedBackground: number;
+  /** 团队执行层独立槽位：正在占用槽位的 executor/reviewer 回合数。 */
+  readonly teamActive: number;
+  /** 团队执行层独立上限（来自 `subagent_limits.maxActiveTeamExecutors`）。 */
+  readonly teamLimit: number;
+  readonly queuedTeam: number;
   /** 交互回合是否也受闸门约束（false 时 `selfQueued` 恒为 false）。 */
   readonly interactiveGated: boolean;
 }
 
 interface SlotWaiter {
+  readonly pool: 'general' | 'team';
   readonly grant: (lease: SessionRunSlotLease) => void;
   /** 该等待者所属用户的并发上限来源（drain 时实时解析，页面改设置立即复查）。 */
   readonly resolveLimit: SessionRunLimitResolver;
@@ -87,6 +113,7 @@ interface SlotWaiter {
 
 const interactiveQueue: SlotWaiter[] = [];
 const backgroundQueue: SlotWaiter[] = [];
+const teamQueue: SlotWaiter[] = [];
 /**
  * 正在等槽位的会话。
  *
@@ -97,6 +124,7 @@ const backgroundQueue: SlotWaiter[] = [];
  */
 const queuedSessionIds = new Set<string>();
 let activeRuns = 0;
+let teamActiveRuns = 0;
 /**
  * 未取槽但在跑的回合数（只用于诊断快照 `activeUntracked`）。
  *
@@ -185,6 +213,7 @@ function shouldGatePriority(priority: SessionRunPriority): boolean {
  */
 export function readSessionRunConcurrencySnapshot(
   limit?: number | null,
+  teamLimit?: number | null,
 ): SessionRunConcurrencySnapshot {
   return {
     active: activeRuns,
@@ -193,6 +222,9 @@ export function readSessionRunConcurrencySnapshot(
     queueLimit: resolveSessionRunQueueLimit(),
     queuedInteractive: interactiveQueue.length,
     queuedBackground: backgroundQueue.length,
+    teamActive: teamActiveRuns,
+    teamLimit: resolveTeamRunConcurrencyLimit(teamLimit),
+    queuedTeam: teamQueue.length,
     interactiveGated: shouldLimitInteractiveSessionRuns(),
   };
 }
@@ -202,7 +234,7 @@ export function isSessionRunQueued(sessionId: string): boolean {
   return queuedSessionIds.has(sessionId);
 }
 
-function createLease(): SessionRunSlotLease {
+function createLease(pool: 'general' | 'team' = 'general'): SessionRunSlotLease {
   let released = false;
   return {
     release: (): void => {
@@ -210,7 +242,11 @@ function createLease(): SessionRunSlotLease {
         return;
       }
       released = true;
-      if (activeRuns > 0) {
+      if (pool === 'team') {
+        if (teamActiveRuns > 0) {
+          teamActiveRuns -= 1;
+        }
+      } else if (activeRuns > 0) {
         activeRuns -= 1;
       }
       drainQueues();
@@ -241,9 +277,16 @@ function createUntrackedLease(): SessionRunSlotLease {
   };
 }
 
-function takeGrantableWaiter(queue: SlotWaiter[]): SlotWaiter | undefined {
+function resolvePoolLimit(pool: 'general' | 'team', resolver: SessionRunLimitResolver): number {
+  const raw = resolver();
+  return pool === 'team'
+    ? resolveTeamRunConcurrencyLimit(raw)
+    : resolveSessionRunConcurrencyLimit(raw);
+}
+
+function takeGrantableWaiter(queue: SlotWaiter[], active: number): SlotWaiter | undefined {
   const index = queue.findIndex(
-    (waiter) => activeRuns < resolveSessionRunConcurrencyLimit(waiter.resolveLimit()),
+    (waiter) => active < resolvePoolLimit(waiter.pool, waiter.resolveLimit),
   );
   if (index === -1) {
     return undefined;
@@ -254,12 +297,20 @@ function takeGrantableWaiter(queue: SlotWaiter[]): SlotWaiter | undefined {
 
 function drainQueues(): void {
   for (;;) {
-    const waiter = takeGrantableWaiter(interactiveQueue) ?? takeGrantableWaiter(backgroundQueue);
-    if (waiter === undefined) {
+    const generalWaiter =
+      takeGrantableWaiter(interactiveQueue, activeRuns) ??
+      takeGrantableWaiter(backgroundQueue, activeRuns);
+    if (generalWaiter !== undefined) {
+      activeRuns += 1;
+      generalWaiter.grant(createLease('general'));
+      continue;
+    }
+    const teamWaiter = takeGrantableWaiter(teamQueue, teamActiveRuns);
+    if (teamWaiter === undefined) {
       return;
     }
-    activeRuns += 1;
-    waiter.grant(createLease());
+    teamActiveRuns += 1;
+    teamWaiter.grant(createLease('team'));
   }
 }
 
@@ -275,8 +326,13 @@ export async function acquireSessionRunSlot(input: {
   /** 可选：登记会话 id，供 `/status` 区分「在排队」与「刚启动」。 */
   sessionId?: string;
   /**
-   * 本次回合所属用户的并发上限来源（生产传 `resolveSessionRunConcurrencyLimitForUser`）。
-   * 缺省为默认上限，仅供单测。
+   * 池选择：`team` 仅用于团队 executor/reviewer 回合，使用独立计数与上限，
+   * 不与通用后台/chat 回合共享槽位；缺省 `general`。
+   */
+  pool?: 'general' | 'team';
+  /**
+   * 本次回合所属用户的并发上限来源（生产传 `resolveSessionRunConcurrencyLimitForUser`
+   * / 团队池传 `resolveTeamRunConcurrencyLimitForUser`）。缺省为默认上限，仅供单测。
    */
   resolveLimit?: SessionRunLimitResolver;
 }): Promise<SessionRunSlotLease | null> {
@@ -286,22 +342,34 @@ export async function acquireSessionRunSlot(input: {
     return createUntrackedLease();
   }
 
-  const resolveLimit = input.resolveLimit ?? (() => DEFAULT_SESSION_RUN_CONCURRENCY);
-  const limit = resolveSessionRunConcurrencyLimit(resolveLimit());
-  const queuesEmpty = interactiveQueue.length === 0 && backgroundQueue.length === 0;
-  if (activeRuns < limit && queuesEmpty) {
-    activeRuns += 1;
-    return createLease();
+  const pool = input.pool === 'team' ? 'team' : 'general';
+  const resolveLimit =
+    input.resolveLimit ??
+    (pool === 'team' ? () => DEFAULT_TEAM_RUN_CONCURRENCY : () => DEFAULT_SESSION_RUN_CONCURRENCY);
+  const limit = resolvePoolLimit(pool, resolveLimit);
+  if (pool === 'team') {
+    const queuesEmpty = teamQueue.length === 0;
+    if (teamActiveRuns < limit && queuesEmpty) {
+      teamActiveRuns += 1;
+      return createLease('team');
+    }
+  } else {
+    const queuesEmpty = interactiveQueue.length === 0 && backgroundQueue.length === 0;
+    if (activeRuns < limit && queuesEmpty) {
+      activeRuns += 1;
+      return createLease('general');
+    }
   }
 
   const queueLimit = resolveSessionRunQueueLimit();
-  if (interactiveQueue.length + backgroundQueue.length >= queueLimit) {
+  if (interactiveQueue.length + backgroundQueue.length + teamQueue.length >= queueLimit) {
     return null;
   }
 
   return new Promise<SessionRunSlotLease>((grant) => {
     const sessionId = input.sessionId;
     const waiter: SlotWaiter = {
+      pool,
       resolveLimit,
       grant: (lease): void => {
         // 先摘掉排队标记再交租约：不留这一拍的「已取到槽但仍报排队」窗口。
@@ -314,7 +382,9 @@ export async function acquireSessionRunSlot(input: {
     if (sessionId !== undefined) {
       queuedSessionIds.add(sessionId);
     }
-    if (input.priority === 'interactive') {
+    if (pool === 'team') {
+      teamQueue.push(waiter);
+    } else if (input.priority === 'interactive') {
       interactiveQueue.push(waiter);
     } else {
       backgroundQueue.push(waiter);
@@ -325,8 +395,10 @@ export async function acquireSessionRunSlot(input: {
 /** 仅供测试：重置计数与队列。 */
 export function __resetSessionRunConcurrencyForTesting(): void {
   activeRuns = 0;
+  teamActiveRuns = 0;
   untrackedRuns = 0;
   interactiveQueue.length = 0;
   backgroundQueue.length = 0;
+  teamQueue.length = 0;
   queuedSessionIds.clear();
 }

@@ -101,8 +101,16 @@ const userMessage = (message: UserMessageUnified): Message => {
   const parts: ContentPart[] = [];
   if (message.content.length > 0) parts.push({ type: 'text', text: message.content });
   for (const image of message.images ?? []) {
-    if (typeof image.imageUrl !== 'string' || !isInlineImageSource(image.imageUrl)) continue;
-    parts.push({ type: 'media', mediaType: mediaType(image.mimeType), data: image.imageUrl });
+    if (typeof image.imageUrl === 'string' && isInlineImageSource(image.imageUrl)) {
+      parts.push({ type: 'media', mediaType: mediaType(image.mimeType), data: image.imageUrl });
+    }
+    // 网关已把渠道入站内联图片落盘到会话工作区（见 `input-image-files.ts`）。
+    // 附上原图路径，模型才能用 read / 发送图片等工具复用原图，而不是只看到像素
+    // 却回答「本地没有图片路径」。
+    const filePath = image.filePath?.trim();
+    if (filePath) {
+      parts.push({ type: 'text', text: `[图片原文件已保存到工作区：${filePath}]` });
+    }
   }
   return Message.make({
     role: 'user',

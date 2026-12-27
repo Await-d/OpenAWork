@@ -157,6 +157,32 @@ describe('findOrCreateTeamRoleSession', () => {
     ).toMatchObject({ count: 1 });
   });
 
+  it('处于 failed/cancelled 的角色 session 不会被新 handoff 复用', () => {
+    const root = teamSessionCreate.createTeamSession({
+      userId: USER_ID,
+      roleLayer: 'reception',
+    });
+    const first = teamSessionCreate.findOrCreateTeamRoleSession({
+      userId: USER_ID,
+      roleLayer: 'executor',
+      teamParentSessionId: root.sessionId,
+      personaKey: 'executor:frontend',
+      displayName: '前端开发者',
+      handoffState: 'running',
+    });
+    dbModule.sqliteRun(`UPDATE sessions SET substate = 'failed' WHERE id = ?`, [first.sessionId]);
+
+    const second = teamSessionCreate.findOrCreateTeamRoleSession({
+      userId: USER_ID,
+      roleLayer: 'executor',
+      teamParentSessionId: root.sessionId,
+      personaKey: 'executor:frontend',
+      displayName: '前端开发者',
+      handoffState: 'running',
+    });
+    expect(second.sessionId).not.toBe(first.sessionId);
+  });
+
   it('同 personaKey 的角色 session 存在活跃 handoff 时会创建新的 session', () => {
     const root = teamSessionCreate.createTeamSession({
       userId: USER_ID,

@@ -115,6 +115,18 @@ describe('applyTeamLayerToolGate', () => {
     }
   });
 
+  it('五层门控均保留 skill 工具（可加载内置 / 已安装技能）', async () => {
+    for (const roleLayer of ['reception', 'pm1', 'pm2', 'executor', 'reviewer'] as const) {
+      const out = await applyTeamLayerToolGate({
+        roleLayer,
+        metadataJson: META,
+        filteredTools: [tool('read'), tool('skill')],
+      });
+      const names = out.map((t) => t.function.name);
+      expect(names, `${roleLayer} 层应放行 skill`).toContain('skill');
+    }
+  });
+
   it('reception 注入 reply_direct / route_to_orchestrate', async () => {
     const out = await applyTeamLayerToolGate({
       roleLayer: 'reception',

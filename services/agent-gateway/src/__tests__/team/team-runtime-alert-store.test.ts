@@ -130,4 +130,56 @@ describe('team-runtime-alert-store', () => {
       status: 'reopened',
     });
   });
+
+  it('不同 scopeKey 的告警状态与 resolved 记录互相隔离', () => {
+    reconcileTeamRuntimeAlerts({
+      alerts: [
+        {
+          code: 'latency-violation',
+          message: 'workspace A latency high',
+          severity: 'warning',
+          suggestedAction: 'check A',
+        },
+      ],
+      capturedAtMs: 100,
+      scopeKey: 'workspace:a',
+      userId: 'u-alert-scope',
+    });
+    reconcileTeamRuntimeAlerts({
+      alerts: [
+        {
+          code: 'handoff-failure',
+          message: 'workspace B handoff failed',
+          severity: 'critical',
+          suggestedAction: 'check B',
+        },
+      ],
+      capturedAtMs: 200,
+      scopeKey: 'workspace:b',
+      userId: 'u-alert-scope',
+    });
+
+    expect(
+      listActiveTeamRuntimeAlerts('u-alert-scope', 'workspace:a').map((alert) => alert.code),
+    ).toEqual(['latency-violation']);
+    expect(
+      listActiveTeamRuntimeAlerts('u-alert-scope', 'workspace:b').map((alert) => alert.code),
+    ).toEqual(['handoff-failure']);
+    expect(listActiveTeamRuntimeAlerts('u-alert-scope')).toEqual([]);
+
+    reconcileTeamRuntimeAlerts({
+      alerts: [],
+      capturedAtMs: 300,
+      scopeKey: 'workspace:a',
+      userId: 'u-alert-scope',
+    });
+    expect(listActiveTeamRuntimeAlerts('u-alert-scope', 'workspace:a')).toEqual([]);
+    expect(listActiveTeamRuntimeAlerts('u-alert-scope', 'workspace:b')).toHaveLength(1);
+    expect(listResolvedTeamRuntimeAlerts('u-alert-scope', 10, 'workspace:a')[0]).toMatchObject({
+      code: 'latency-violation',
+      status: 'resolved',
+    });
+    expect(listResolvedTeamRuntimeAlerts('u-alert-scope', 10, 'workspace:b')).toEqual([]);
+    expect(listResolvedTeamRuntimeAlerts('u-alert-scope', 10)).toEqual([]);
+  });
 });

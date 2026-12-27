@@ -522,6 +522,43 @@ describe('consumePendingControlSignal', () => {
   });
 });
 
+describe('discardPendingControlSignals', () => {
+  it('只丢弃 pending 控制信号，不碰业务消息', () => {
+    store.submitInboundMessage({
+      userId: USER_ID,
+      toSessionId: SESSION_ID,
+      fromRoleLayer: 'system',
+      messageType: 'cancel_signal',
+      payload: { reason: 'stale' },
+    });
+    store.submitInboundMessage({
+      userId: USER_ID,
+      toSessionId: SESSION_ID,
+      fromRoleLayer: 'system',
+      messageType: 'resume_signal',
+      payload: {},
+    });
+    store.submitInboundMessage({
+      userId: USER_ID,
+      toSessionId: SESSION_ID,
+      fromRoleLayer: 'reception',
+      messageType: 'user_input',
+      payload: { text: '还在' },
+    });
+    expect(
+      store.discardPendingControlSignals({
+        toSessionId: SESSION_ID,
+        beforeMs: Date.now() + 5_000,
+      }),
+    ).toBe(2);
+    expect(store.consumePendingControlSignal({ toSessionId: SESSION_ID })).toBeNull();
+    const pending = store.listPendingInboundMessages(SESSION_ID);
+    expect(pending).toHaveLength(1);
+    expect(pending[0]?.messageType).toBe('user_input');
+    expect(pending[0]?.state).toBe('pending');
+  });
+});
+
 describe('listPendingInboundMessages', () => {
   it('返回当前 pending（按 created_at 升序）', () => {
     store.submitInboundMessage({
@@ -572,6 +609,7 @@ describe('resolveClarificationEscalationRequest', () => {
       answer: 'OAuth',
       answeredAt: 123,
       questionId: 'q-1',
+      sessionId: SESSION_ID,
       status: 'answered',
       userId: USER_ID,
     });
@@ -588,6 +626,7 @@ describe('resolveClarificationEscalationRequest', () => {
     const second = store.resolveClarificationEscalationRequest({
       answeredAt: 456,
       questionId: 'q-2',
+      sessionId: SESSION_ID,
       status: 'dismissed',
       userId: USER_ID,
     });
@@ -605,6 +644,115 @@ describe('resolveClarificationEscalationRequest', () => {
       ['clarify-inbound-store'],
     );
     expect(row?.state).toBe('consumed');
+  });
+
+  it('同一 user 两个会话使用相同 questionId 时，只更新 sessionId 匹配的会话', () => {
+    const OTHER_SESSION_ID = 's-inbound-other';
+    seedSession(OTHER_SESSION_ID, USER_ID);
+    const payload = (fromSessionId: string) =>
+      JSON.stringify({
+        fromLayer: 'pm1',
+        fromSessionId,
+        reason: 'needs_clarification',
+        escalationRound: 0,
+        context: '需要确认',
+        questions: [{ id: 'q-1', question: '认证方式？', context: '登录模块' }],
+      });
+    dbModule.sqliteRun(
+      `INSERT INTO session_inbound_messages
+        (id, user_id, to_session_id, from_role_layer, message_type, payload_json, state, created_at)
+       VALUES ('clarify-scope-a', ?, ?, 'pm1', 'escalation_request', ?, 'pending', datetime('now', '-2 minutes'))`,
+      [USER_ID, SESSION_ID, payload('pm1-a')],
+    );
+    dbModule.sqliteRun(
+      `INSERT INTO session_inbound_messages
+        (id, user_id, to_session_id, from_role_layer, message_type, payload_json, state, created_at)
+       VALUES ('clarify-scope-b', ?, ?, 'pm1', 'escalation_request', ?, 'pending', datetime('now'))`,
+      [USER_ID, OTHER_SESSION_ID, payload('pm1-b')],
+    );
+
+    const resolved = store.resolveClarificationEscalationRequest({
+      answer: 'OAuth',
+      answeredAt: 789,
+      questionId: 'q-1',
+      sessionId: SESSION_ID,
+      status: 'answered',
+      userId: USER_ID,
+    });
+    expect(resolved?.id).toBe('clarify-scope-a');
+    expect(resolved?.state).toBe('consumed');
+
+    const queryState = (id: string) =>
+      dbModule.sqliteGet<{ payload_json: string; state: string }>(
+        `SELECT payload_json, state FROM session_inbound_messages WHERE id = ? LIMIT 1`,
+        [id],
+      );
+    const rowA = queryState('clarify-scope-a');
+    const rowB = queryState('clarify-scope-b');
+    expect(rowA?.state).toBe('consumed');
+    expect(JSON.parse(rowA?.payload_json ?? '{}').questions[0]).toMatchObject({
+      id: 'q-1',
+      answer: 'OAuth',
+      answeredAt: 789,
+      status: 'answered',
+    });
+    expect(rowB?.state).toBe('pending');
+    expect(JSON.parse(rowB?.payload_json ?? '{}').questions[0]).toMatchObject({
+      id: 'q-1',
+      question: '认证方式？',
+    });
+    expect(JSON.parse(rowB?.payload_json ?? '{}').questions[0].status).toBeUndefined();
+
+    expect(
+      store.resolveClarificationEscalationRequest({
+        answeredAt: 790,
+        questionId: 'q-1',
+        sessionId: 's-inbound-not-matching',
+        status: 'dismissed',
+        userId: USER_ID,
+      }),
+    ).toBeNull();
+    expect(queryState('clarify-scope-b')?.state).toBe('pending');
+  });
+
+  it('按 payload.fromSessionId 匹配当前澄清发起会话（兼容前端提交路径）', () => {
+    dbModule.sqliteRun(
+      `INSERT INTO session_inbound_messages
+        (id, user_id, to_session_id, from_role_layer, message_type, payload_json, state)
+       VALUES ('clarify-from-session', ?, ?, 'pm1', 'escalation_request', ?, 'pending')`,
+      [
+        USER_ID,
+        SESSION_ID,
+        JSON.stringify({
+          fromLayer: 'pm1',
+          fromSessionId: 'pm1-session-x',
+          reason: 'needs_clarification',
+          escalationRound: 0,
+          context: '需要确认',
+          questions: [{ id: 'q-from', question: '谁负责？' }],
+        }),
+      ],
+    );
+
+    expect(
+      store.resolveClarificationEscalationRequest({
+        answeredAt: 100,
+        questionId: 'q-from',
+        sessionId: 'pm1-other-session',
+        status: 'dismissed',
+        userId: USER_ID,
+      }),
+    ).toBeNull();
+
+    const resolved = store.resolveClarificationEscalationRequest({
+      answeredAt: 101,
+      questionId: 'q-from',
+      sessionId: 'pm1-session-x',
+      status: 'dismissed',
+      userId: USER_ID,
+    });
+    expect(resolved?.id).toBe('clarify-from-session');
+    expect(resolved?.state).toBe('consumed');
   });
 });
 

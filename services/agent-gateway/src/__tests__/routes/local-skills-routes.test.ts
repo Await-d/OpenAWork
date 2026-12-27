@@ -1,5 +1,5 @@
 import Fastify, { type FastifyInstance } from 'fastify';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
@@ -116,7 +116,7 @@ describe('local skills routes', () => {
     }
   });
 
-  it('POST /skills/local/install 对缺少 skill.yaml 的目录返回中文 400', async () => {
+  it('POST /skills/local/install 对缺少 skill.yaml 与 SKILL.md 的目录返回中文 400', async () => {
     const app = await buildApp();
     try {
       const response = await app.inject({
@@ -133,10 +133,60 @@ describe('local skills routes', () => {
 
       expect(response.statusCode).toBe(400);
       expect(response.json()).toMatchObject({
-        error: '指定目录下未找到 skill.yaml。',
+        error: '指定目录下未找到 skill.yaml 或 SKILL.md。',
       });
     } finally {
       await app.close();
+    }
+  });
+
+  it('POST /skills/local/install 支持 SKILL.md-only 目录', async () => {
+    const skillMdDir = join(workspaceRoot, 'skill-md-demo');
+    mkdirSync(skillMdDir, { recursive: true });
+    writeFileSync(
+      join(skillMdDir, 'SKILL.md'),
+      '---\nname: skill-md-demo\ndescription: Skill from markdown\n---\n\n# Demo\n\nUse it.\n',
+    );
+
+    const app = await buildApp();
+    try {
+      const response = await app.inject({
+        method: 'POST',
+        url: '/skills/local/install',
+        headers: {
+          authorization: bearer(app),
+          'content-type': 'application/json',
+        },
+        payload: {
+          dirPath: skillMdDir,
+        },
+      });
+
+      expect(response.statusCode).toBe(201);
+      const body = response.json() as {
+        skillId: string;
+        sourceId: string;
+        enabled: boolean;
+        manifest: { name: string; description: string; descriptionForModel?: string };
+      };
+      expect(body).toMatchObject({
+        skillId: 'local-workspace:skill-md-demo',
+        sourceId: 'local-workspace',
+        enabled: true,
+        manifest: {
+          name: 'skill-md-demo',
+          description: 'Skill from markdown',
+          descriptionForModel: '# Demo\n\nUse it.',
+        },
+      });
+      const row = dbModule.sqliteGet<{ skill_id: string }>(
+        'SELECT skill_id FROM installed_skills WHERE user_id = ? AND skill_id = ?',
+        [USER_ID, 'local-workspace:skill-md-demo'],
+      );
+      expect(row?.skill_id).toBe('local-workspace:skill-md-demo');
+    } finally {
+      await app.close();
+      rmSync(skillMdDir, { recursive: true, force: true });
     }
   });
 });

@@ -11,6 +11,8 @@ import type {
 
 interface RuntimeCommandBinding {
   readonly action: CommandAction;
+  /** 内部指令：不出现在 `/` 菜单候选中，但保留描述符供精确输入 / 内部流程执行。 */
+  readonly hidden?: boolean;
   readonly fallback: {
     readonly id: SystemBuiltinCommandId;
     readonly label: string;
@@ -126,6 +128,7 @@ const RUNTIME_COMMAND_BINDINGS: Readonly<Record<string, RuntimeCommandBinding>> 
   },
   'slash-ulw-verify': {
     action: { kind: 'verify_ulw_loop' },
+    hidden: true,
     fallback: {
       id: 'slash-ulw-verify',
       label: '/ulw-verify',
@@ -146,6 +149,7 @@ const RUNTIME_COMMAND_BINDINGS: Readonly<Record<string, RuntimeCommandBinding>> 
   },
   'slash-stop-continuation': {
     action: { kind: 'stop_continuation' },
+    hidden: true,
     fallback: {
       id: 'slash-stop-continuation',
       label: '/stop-continuation',
@@ -186,6 +190,7 @@ const RUNTIME_COMMAND_BINDINGS: Readonly<Record<string, RuntimeCommandBinding>> 
   },
   'slash-start-work-done': {
     action: { kind: 'submit_start_work_done_claim' },
+    hidden: true,
     fallback: {
       id: 'slash-start-work-done',
       label: '/start-work-done',
@@ -196,6 +201,7 @@ const RUNTIME_COMMAND_BINDINGS: Readonly<Record<string, RuntimeCommandBinding>> 
   },
   'slash-start-work-review': {
     action: { kind: 'review_start_work_done_claim' },
+    hidden: true,
     fallback: {
       id: 'slash-start-work-review',
       label: '/start-work-review',
@@ -221,6 +227,7 @@ export function buildCommandDescriptors(): CommandDescriptor[] {
         : [...binding.fallback.contexts],
       execution: metadata?.execution ?? binding.fallback.execution,
       ...(binding.fallback.shortcut ? { shortcut: binding.fallback.shortcut } : {}),
+      ...(binding.hidden ? { hidden: true } : {}),
       action: binding.action,
     };
   });

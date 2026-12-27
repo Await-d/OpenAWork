@@ -33,6 +33,7 @@ import {
   searchSessionScopeSkills,
 } from '../session-extension/session-extension-tools.js';
 import { searchSessionSkills } from '../session-extension/session-skill-source.js';
+import { syncSystemSkillsForUser } from './system-skills.js';
 
 export { SKILL_MANAGE_TOOL_NAME } from './skill-manage-tool-name.js';
 
@@ -42,7 +43,7 @@ export { SKILL_MANAGE_TOOL_NAME } from './skill-manage-tool-name.js';
 
 export const skillManageInputSchema = z
   .object({
-    action: z.enum(['list', 'install', 'uninstall', 'enable', 'disable', 'search']),
+    action: z.enum(['list', 'install', 'uninstall', 'enable', 'disable', 'search', 'resync']),
     /**
      * 生效范围。缺省 `user` = 历史行为（写用户级安装集合，影响该用户所有会话）。
      * `session` = 只装进**当前会话**，需要管理员确认，且不修改用户级配置。
@@ -56,7 +57,7 @@ export const skillManageInputSchema = z
   })
   .strict()
   .superRefine((value, ctx) => {
-    if (value.action === 'list' || value.action === 'search') {
+    if (value.action === 'list' || value.action === 'search' || value.action === 'resync') {
       return;
     }
     if (!value.skillId && !value.resourceRef) {
@@ -73,8 +74,9 @@ export const skillManageToolDefinition: ToolDefinition<typeof skillManageInputSc
     name: SKILL_MANAGE_TOOL_NAME,
     description:
       '渠道必须显式传 scope=session；会话级 install 只创建待管理员确认提案，尚未安装。search 用 query 检索技能。' +
-      '管理当前用户已安装的技能。action=list 列举（含启用态、声明权限与是否内嵌 MCP）；install 从已配置注册源安装；uninstall 卸载；enable/disable 启停。' +
-      '变更类操作需要用户批准。install 支持已配置注册源、github: / claude-marketplace: 前缀与 local:<目录路径> 技能。' +
+      '管理当前用户已安装的技能。action=list 列举（含启用态、声明权限与是否内嵌 MCP）；install 从已配置注册源安装；uninstall 卸载；enable/disable 启停；' +
+      'resync 重新扫描本机系统技能目录（~/.agents/skills、~/.claude/skills 等）并立即同步到已安装列表，适合手工放入 SKILL.md 目录后立刻生效。' +
+      '变更类操作需要用户批准。install 支持已配置注册源、github: / claude-marketplace: 前缀与 local:<目录路径> 技能（目录内需有 skill.yaml 或 SKILL.md）。' +
       '技能若内嵌 MCP（stdio 命令）或声明高危权限，安装结果会列出，请向用户说明。',
     inputSchema: skillManageInputSchema,
     outputSchema: z.string(),
@@ -264,6 +266,22 @@ function setSkillEnabledForTool(
   );
 }
 
+async function resyncSystemSkillsForTool(userId: string): Promise<string> {
+  const summary = await syncSystemSkillsForUser(userId);
+  return JSON.stringify(
+    {
+      ok: true,
+      action: 'resync',
+      added: summary.added,
+      updated: summary.updated,
+      removed: summary.removed,
+      total: summary.total,
+    },
+    null,
+    2,
+  );
+}
+
 // ---------------------------------------------------------------------------
 // 入口
 // ---------------------------------------------------------------------------
@@ -313,6 +331,8 @@ export async function runSkillManageTool(params: RunSkillManageInput): Promise<s
       return setSkillEnabledForTool(userId, input, true);
     case 'disable':
       return setSkillEnabledForTool(userId, input, false);
+    case 'resync':
+      return await resyncSystemSkillsForTool(userId);
     default: {
       const exhaustive: never = input.action;
       throw new Error(`不支持的 action: ${String(exhaustive)}`);
@@ -361,6 +381,17 @@ async function runSessionScopedSkillAction(params: RunSkillManageInput): Promise
         skillId: input.skillId,
         remove: false,
       });
+    case 'resync':
+      return JSON.stringify(
+        {
+          ok: false,
+          scope: 'session',
+          error:
+            '会话级技能不支持 resync：resync 只同步本机系统技能目录，请省略 scope 或使用 user 级。',
+        },
+        null,
+        2,
+      );
     default: {
       const exhaustive: never = input.action;
       throw new Error(`不支持的 action: ${String(exhaustive)}`);

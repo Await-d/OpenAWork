@@ -12,7 +12,11 @@
  */
 
 import { sqliteAll, sqliteRun } from '../infra/db.js';
-import { cancelHandoff } from '../handoff/store/handoff-store.js';
+import { cancelHandoff, getHandoff } from '../handoff/store/handoff-store.js';
+import { publishHandoffEvent } from '../handoff/bus/team-events-bus.js';
+import { submitInboundMessage } from '../handoff/store/inbound-store.js';
+import { setSubstate } from '../handoff/store/substate-store.js';
+import { getAnyInFlightStreamRequestForSession } from '../routes/stream-cancellation.js';
 import { findStaleHeartbeatCutoffIso, HEARTBEAT_STALE_AFTER_MS } from '../handoff/bus/heartbeat.js';
 import { buildSqlitePlaceholders, chunkSqliteBindValues } from '../infra/sqlite-batch.js';
 import { logGatewayWarn } from '../infra/gateway-logger.js';
@@ -58,6 +62,26 @@ interface HandoffRow {
   to_role_layer: string;
   paused: number;
   retry_count: number;
+  claimed_at: string | null;
+  created_at: string | null;
+  row_id: number;
+  started_at: string | null;
+}
+
+/**
+ * 按真实时间顺序比较 handoff 新旧：生命周期开始时间优先，同秒用 rowid 兜底。
+ * 不能用 UUID 字典序代替——UUID 是随机的，与创建顺序无关。
+ */
+function compareHandoffRecencyDesc(a: HandoffRow, b: HandoffRow): number {
+  const aTime = a.started_at ?? a.claimed_at ?? a.created_at ?? '';
+  const bTime = b.started_at ?? b.claimed_at ?? b.created_at ?? '';
+  if (aTime !== bTime) {
+    return bTime.localeCompare(aTime);
+  }
+  if (a.row_id !== b.row_id) {
+    return b.row_id - a.row_id;
+  }
+  return b.id.localeCompare(a.id);
 }
 
 /**
@@ -139,7 +163,8 @@ export function preResumeConsistencyCheck(input: {
     const placeholders = buildSqlitePlaceholders(batchSessionIds.length, ', ');
     const rows = sqliteAll<HandoffRow>(
       `SELECT id, state, from_session_id, to_session_id,
-            from_role_layer, to_role_layer, paused, retry_count
+            from_role_layer, to_role_layer, paused, retry_count,
+            claimed_at, created_at, started_at, rowid AS row_id
        FROM handoff_records
       WHERE user_id = ?
         AND (
@@ -202,8 +227,9 @@ export function preResumeConsistencyCheck(input: {
 
   for (const [, group] of groupedByKey) {
     if (group.length <= 1) continue;
-    // 按 id 降序排（假设越新的 id 越大——UUID 不保证但实际近似），保留第一条
-    group.sort((a, b) => b.id.localeCompare(a.id));
+    // 按真实生命周期时间倒序（COALESCE(started_at, claimed_at, created_at) + rowid），
+    // 保留最新一条，取消更早的冗余 handoff。
+    group.sort(compareHandoffRecencyDesc);
     for (let i = 1; i < group.length; i++) {
       const dup = group[i]!;
       try {
@@ -213,6 +239,81 @@ export function preResumeConsistencyCheck(input: {
             handoffId: dup.id,
           })
         ) {
+          dup.state = 'cancelled';
+          const after = getHandoff({ userId: input.userId, handoffId: dup.id });
+          if (after) {
+            if (after.toSessionId) {
+              try {
+                setSubstate({
+                  sessionId: after.toSessionId,
+                  substate: 'cancelled',
+                  userId: after.userId,
+                  roleLayer: after.toRoleLayer,
+                });
+              } catch (e) {
+                logGatewayWarn(
+                  `[resume-consistency] duplicate handoff setSubstate 失败（${dup.id}）：${
+                    e instanceof Error ? e.message : String(e)
+                  }`,
+                );
+              }
+              // 只在确实有在途流时注入 cancel_signal 并中止它。`cancel_signal` 没有
+              // TTL，若在该会话 idle 时写入，它不会被任何人消费，却会把之后的新一轮
+              // 对话在首个 round 边界就取消掉（team 页面表现为完全看不到流式输出）。
+              let inFlight: ReturnType<typeof getAnyInFlightStreamRequestForSession>;
+              try {
+                inFlight = getAnyInFlightStreamRequestForSession({
+                  sessionId: after.toSessionId,
+                  userId: after.userId,
+                });
+              } catch (e) {
+                logGatewayWarn(
+                  `[resume-consistency] duplicate handoff 查询在途流失败（${dup.id}）：${
+                    e instanceof Error ? e.message : String(e)
+                  }`,
+                );
+              }
+              if (inFlight) {
+                try {
+                  submitInboundMessage({
+                    userId: after.userId,
+                    toSessionId: after.toSessionId,
+                    fromRoleLayer: 'system',
+                    messageType: 'cancel_signal',
+                    payload: {
+                      reason: 'duplicate-handoff',
+                      handoffId: after.id,
+                      action: 'cancel',
+                    },
+                  });
+                } catch (e) {
+                  logGatewayWarn(
+                    `[resume-consistency] duplicate handoff cancel_signal 注入失败（${dup.id}）：${
+                      e instanceof Error ? e.message : String(e)
+                    }`,
+                  );
+                }
+                try {
+                  inFlight.abortController.abort();
+                } catch (e) {
+                  logGatewayWarn(
+                    `[resume-consistency] duplicate handoff 中止流失败（${dup.id}）：${
+                      e instanceof Error ? e.message : String(e)
+                    }`,
+                  );
+                }
+              }
+            }
+            try {
+              publishHandoffEvent({ type: 'handoff.cancelled', record: after });
+            } catch (e) {
+              logGatewayWarn(
+                `[resume-consistency] duplicate handoff 事件发布失败（${dup.id}）：${
+                  e instanceof Error ? e.message : String(e)
+                }`,
+              );
+            }
+          }
           fixes.push({
             type: 'duplicate_handoff_cancelled',
             handoffId: dup.id,
@@ -285,6 +386,16 @@ export function preResumeConsistencyCheck(input: {
     if (session.state_status !== 'running') continue;
     if (!session.role_layer) continue; // 只处理 team session
     if (activeToSessionIds.has(session.id)) continue; // 有活跃 handoff，合理
+    // reception direct/light 流、用户直聊子会话等可能没有 handoff，但仍有在途流；
+    // 它们正在真实执行，重置为 idle 会破坏前端忙态准入并让并发请求撞进来。
+    if (
+      getAnyInFlightStreamRequestForSession({
+        sessionId: session.id,
+        userId: input.userId,
+      })
+    ) {
+      continue;
+    }
 
     try {
       sqliteRun(

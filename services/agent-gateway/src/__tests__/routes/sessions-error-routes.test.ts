@@ -554,6 +554,86 @@ describe('sessions route error contracts', () => {
     }
   });
 
+  it('GET /sessions/:sessionId/recovery 与 /status 的待审批项透传 always/alwaysGroups', async () => {
+    seedSession();
+    const alwaysGroups = [
+      { statement: 'curl x', partial: 'curl -sS *', base: 'curl *' },
+      { statement: 'echo', partial: 'echo *', base: 'echo *' },
+    ];
+    dbModule.sqliteRun(
+      `INSERT INTO permission_requests
+        (id, session_id, tool_name, scope, reason, risk_level, preview_action, status, always_json)
+       VALUES ('perm-recovery-groups', ?, 'bash', 'curl x && echo', '需要执行工作区命令', 'high', '执行命令: curl x && echo', 'pending', ?)`,
+      [SESSION_ID, JSON.stringify({ flat: [], groups: alwaysGroups })],
+    );
+
+    const app = await buildApp();
+    try {
+      const recovery = await app.inject({
+        method: 'GET',
+        url: `/sessions/${SESSION_ID}/recovery`,
+        headers: { authorization: bearer(app) },
+      });
+      expect(recovery.statusCode).toBe(200);
+      expect(recovery.json().recovery.pendingPermissions).toEqual([
+        expect.objectContaining({
+          requestId: 'perm-recovery-groups',
+          alwaysGroups,
+        }),
+      ]);
+
+      const status = await app.inject({
+        method: 'GET',
+        url: `/sessions/${SESSION_ID}/status`,
+        headers: { authorization: bearer(app) },
+      });
+      expect(status.statusCode).toBe(200);
+      expect(status.json().status.pendingPermissions).toEqual([
+        expect.objectContaining({
+          requestId: 'perm-recovery-groups',
+          alwaysGroups,
+        }),
+      ]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('GET /sessions/:sessionId/recovery 与 /status 的待审批项包含 deciding（父代理裁决中）', async () => {
+    seedSession();
+    dbModule.sqliteRun(
+      `INSERT INTO permission_requests
+        (id, session_id, tool_name, scope, reason, risk_level, preview_action, status)
+       VALUES ('perm-deciding-recovery', ?, 'bash', 'ls -la', '需要执行工作区命令', 'medium', 'ls -la', 'deciding')`,
+      [SESSION_ID],
+    );
+
+    const app = await buildApp();
+    try {
+      const recovery = await app.inject({
+        method: 'GET',
+        url: `/sessions/${SESSION_ID}/recovery`,
+        headers: { authorization: bearer(app) },
+      });
+      expect(recovery.statusCode).toBe(200);
+      expect(recovery.json().recovery.pendingPermissions).toEqual([
+        expect.objectContaining({ requestId: 'perm-deciding-recovery', status: 'deciding' }),
+      ]);
+
+      const status = await app.inject({
+        method: 'GET',
+        url: `/sessions/${SESSION_ID}/status`,
+        headers: { authorization: bearer(app) },
+      });
+      expect(status.statusCode).toBe(200);
+      expect(status.json().status.pendingPermissions).toEqual([
+        expect.objectContaining({ requestId: 'perm-deciding-recovery', status: 'deciding' }),
+      ]);
+    } finally {
+      await app.close();
+    }
+  });
+
   it('GET /sessions/:sessionId/recovery 透传 role_layer（团队接待会话空态依赖此字段）', async () => {
     // 团队 reception 会话：前端空态卡片 + 初始化清单 gate 在 role_layer==='reception'。
     // 此前 recovery SELECT 不投影 role_layer，导致前端 roleLayer 永远为 null、空态不渲染。

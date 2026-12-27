@@ -226,11 +226,14 @@ export function isBackgroundAutoApprovedTeamSession(row: SessionRoleContextRow |
 const RECEPTION_READ_ONLY_TOOL_NAMES: ReadonlySet<string> = new Set([
   ...TOOLSET_TO_TOOL_NAMES.read,
   ...TOOLSET_TO_TOOL_NAMES.web,
+  // `skill` 只加载当前会话已启用技能的说明文本（不执行技能动作），属只读上下文
+  // 工具；接待层收到用户显式提及技能时可直接加载，避免在交互前台弹出无意义审批。
+  'skill',
 ]);
 
-// reception 只读白名单免审批：仅放行 read/web 类别工具，写入、Shell、LSP 改名等修改类
-// 工具仍走 ask；显式 deny 在本分支之前求值（权限阶梯不变量），白名单只能跳过 ask，
-// 永远无法放行被拒绝的调用。
+// reception 只读白名单免审批：仅放行 read/web 类别工具与只读的 skill 加载工具，
+// 写入、Shell、LSP 改名等修改类工具仍走 ask；显式 deny 在本分支之前求值（权限阶梯
+// 不变量），白名单只能跳过 ask，永远无法放行被拒绝的调用。
 export function isReceptionReadOnlyToolAutoApproved(
   row: SessionRoleContextRow | null,
   toolName: string,

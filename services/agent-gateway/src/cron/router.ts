@@ -28,6 +28,7 @@ import { collectScheduleIssues } from './schedule-validation.js';
 import { attachExecutionPreviews } from './delivery.js';
 import { toCronJobView, type CronJobView } from './schedule-display.js';
 import type { CronExecutionRecord, CronJobRecord } from './types.js';
+import { validateWorkspacePath } from '../workspace/workspace-paths.js';
 
 /**
  * 持久化钩子：任务定义与执行历史落 `cron_jobs` / `cron_job_executions`；
@@ -243,6 +244,32 @@ function invalidJobPayload(issues: readonly string[]): Record<string, unknown> {
   });
 }
 
+/**
+ * 归一化并校验 HTTP 写入的 `working_folder`。
+ *
+ * 与 Bot 的 `workspaceRoot` 同口径（`validateWorkspacePath`：绝对路径 + 受限模式下
+ * 必须在允许工作区白名单内）。空字符串不当作「不绑定」——那会让 UI 误以为已绑定
+ * 却在执行期落回默认工作区；不绑定请显式传 null。
+ */
+function normalizeWorkingFolderInput(
+  raw: unknown,
+): { ok: true; value: string | null | undefined } | { ok: false; message: string } {
+  if (raw === undefined) return { ok: true, value: undefined };
+  if (raw === null) return { ok: true, value: null };
+  if (typeof raw !== 'string') {
+    return { ok: false, message: 'working_folder 必须是字符串或 null。' };
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return { ok: false, message: 'working_folder 不能为空字符串；不绑定请传 null。' };
+  }
+  const safe = validateWorkspacePath(trimmed);
+  if (!safe) {
+    return { ok: false, message: 'working_folder 必须是允许的绝对路径。' };
+  }
+  return { ok: true, value: safe };
+}
+
 export async function cronRoutes(app: FastifyInstance): Promise<void> {
   app.get(
     '/cron/jobs',
@@ -282,9 +309,19 @@ export async function cronRoutes(app: FastifyInstance): Promise<void> {
       parseStep.succeed();
 
       const user = parseAuthUser(request);
+      const validateStep = child('validate');
+      const normalizedWorkingFolder = normalizeWorkingFolderInput(body.data.working_folder);
+      if (!normalizedWorkingFolder.ok) {
+        validateStep.fail('invalid working_folder');
+        step.fail('invalid working_folder');
+        return reply.status(400).send(invalidJobPayload([normalizedWorkingFolder.message]));
+      }
       const now = Date.now();
       const job: CronJobRecord = {
         ...body.data,
+        ...(normalizedWorkingFolder.value !== undefined
+          ? { working_folder: normalizedWorkingFolder.value }
+          : {}),
         id: crypto.randomUUID(),
         user_id: user.sub,
         // 历史列保留（表结构不变），但已从 API / 工具入参移除：执行链路没有
@@ -296,7 +333,6 @@ export async function cronRoutes(app: FastifyInstance): Promise<void> {
         updated_at: now,
       };
 
-      const validateStep = child('validate');
       const issues = collectJobIssues(job);
       if (issues.length > 0) {
         validateStep.fail('invalid config');
@@ -358,9 +394,19 @@ export async function cronRoutes(app: FastifyInstance): Promise<void> {
       }
       parseStep.succeed();
 
+      const normalizedWorkingFolder = normalizeWorkingFolderInput(body.data.working_folder);
+      if (!normalizedWorkingFolder.ok) {
+        parseStep.fail('invalid working_folder');
+        step.fail('invalid working_folder');
+        return reply.status(400).send(invalidJobPayload([normalizedWorkingFolder.message]));
+      }
+      const patchData =
+        normalizedWorkingFolder.value === undefined
+          ? body.data
+          : { ...body.data, working_folder: normalizedWorkingFolder.value };
       // 按「合并后的最终配置」校验：只改 kind / 只改投递方式，都可能把任务
       // 组合成永不触发或投递无门的状态（如 cron 任务被清空表达式）。
-      const merged: CronJobRecord = { ...job, ...body.data, id: job.id, user_id: job.user_id };
+      const merged: CronJobRecord = { ...job, ...patchData, id: job.id, user_id: job.user_id };
       const validateStep = child('validate', undefined, { jobId: id });
       // 只改名 / 只停用不应该被「这个 at 任务早就过期了」挡住；只要请求改了
       // kind 或触发时间，就必须按「未来时间」严格校验。
@@ -380,7 +426,7 @@ export async function cronRoutes(app: FastifyInstance): Promise<void> {
       validateStep.succeed();
 
       const applyStep = child('apply', undefined, { jobId: id });
-      cronScheduler.updateJob(id, body.data);
+      cronScheduler.updateJob(id, patchData);
       applyStep.succeed();
 
       // `updateJob` 返回即表示落库成功（失败会冒泡）。PATCH 是通用更新入口，

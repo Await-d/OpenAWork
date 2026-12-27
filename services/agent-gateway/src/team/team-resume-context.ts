@@ -4,7 +4,9 @@ import { sqliteAll, sqliteGet } from '../infra/db.js';
 import { buildSqlitePlaceholders } from '../infra/sqlite-batch.js';
 import { buildMergedSessionTaskProjection, type SessionRow } from '../routes/sessions.js';
 import type { SessionTaskResponse } from '../routes/session-task-projection.js';
+import { resolveSessionWorkspaceResolution } from '../session/session-workspace-resolution.js';
 import { parseSessionMetadataJson } from '../session/session-workspace-metadata.js';
+import { readWorkspaceTaskSnapshot, type WorkspaceTaskItem } from './workspace-task-snapshot.js';
 
 export const TEAM_RESUME_CLIENT_REQUEST_PREFIX = 'team-resume:';
 
@@ -70,6 +72,15 @@ export interface TeamResumeHandoff {
   fromSessionId: string;
   id: string;
   paused: boolean;
+  /**
+   * 该 handoff 的原始任务目标（payload.sourceIntent / payload.rewrittenIntent）。
+   *
+   * 规划层在生成任务图之前就失败时，任务投影与产物都为空；续接 handoff 若只带
+   * 用户的「继续」二字，PM1 就完全不知道本会话原来的任务是什么。续接上下文必须
+   * 从上一轮 handoff 的 payload 里把原目标带出来。
+   */
+  sourceIntent: string | null;
+  rewrittenIntent: string | null;
   state: string;
   toRoleLayer: string;
   toSessionId: string | null;
@@ -206,7 +217,7 @@ export async function buildTeamResumeContext(input: {
     mapProjectionTaskToResumeTask(task, sessionsById, input.rootSessionId),
   );
 
-  const incompleteTasks = projectedTasks
+  let incompleteTasks = projectedTasks
     .filter((task) => !TERMINAL_TASK_STATUSES.has(task.status))
     .sort((left, right) => {
       const leftRank = taskStatusRank(left.status);
@@ -215,20 +226,43 @@ export async function buildTeamResumeContext(input: {
       return right.updatedAt - left.updatedAt;
     });
 
-  const completedTasks = projectedTasks
+  let completedTasks = projectedTasks
     .filter((task) => task.status === 'completed')
     .sort((left, right) => right.updatedAt - left.updatedAt);
+  let completedTaskCount = projection.tasks.filter((task) => task.status === 'completed').length;
+  const activeHandoffs = listTeamResumeHandoffs({
+    sessionIds: Array.from(includedSessionIds),
+    userId: input.userId,
+  });
+  let artifacts = listTeamResumeArtifacts({
+    sessionIds: Array.from(includedSessionIds),
+    userId: input.userId,
+  });
+
+  // 新会话 / 重启后的会话在 DB 里没有任务图，但工作区 `.agentdocs/tasks.md`
+  // 可能已有上一轮留下的待办任务。自动识别工作区事实作为兜底，让路由、状态快照、
+  // 续接上下文都能看到这些任务，而不是误报「任务总数 0」；即使已有活跃 handoff
+  // （如规划刚派发、DB 任务图尚未生成）也继续保留工作区任务，避免进度快照回退为 0。
+  if (projectedTasks.length === 0) {
+    const workspaceFallback = await buildWorkspaceTaskResumeFallback({
+      metadataJson: sessionsById.get(input.rootSessionId)?.metadata_json ?? null,
+      rootSessionId: input.rootSessionId,
+      userId: input.userId,
+    });
+    if (workspaceFallback) {
+      incompleteTasks = workspaceFallback.incompleteTasks;
+      completedTasks = workspaceFallback.completedTasks;
+      completedTaskCount = workspaceFallback.completedTasks.length;
+      if (artifacts.length === 0) {
+        artifacts = workspaceFallback.artifacts;
+      }
+    }
+  }
 
   return {
-    activeHandoffs: listTeamResumeHandoffs({
-      sessionIds: Array.from(includedSessionIds),
-      userId: input.userId,
-    }),
-    artifacts: listTeamResumeArtifacts({
-      sessionIds: Array.from(includedSessionIds),
-      userId: input.userId,
-    }),
-    completedTaskCount: projection.tasks.filter((task) => task.status === 'completed').length,
+    activeHandoffs,
+    artifacts,
+    completedTaskCount,
     completedTasks,
     depthLimitReached: sessionScope.depthLimitReached,
     incompleteTasks,
@@ -239,6 +273,68 @@ export async function buildTeamResumeContext(input: {
     sessionLimit: sessionScope.sessionLimit,
     sessionMaxDepth: sessionScope.sessionMaxDepth,
     truncated: sessionScope.truncated,
+  };
+}
+
+const WORKSPACE_ARTIFACT_PHASE_BY_FILE: Readonly<Record<string, string>> = {
+  'plan.md': 'plan',
+  'review-report.md': 'review_report',
+  'review.md': 'review',
+  'spec.md': 'spec',
+  'tasks.md': 'tasks',
+};
+
+async function buildWorkspaceTaskResumeFallback(input: {
+  metadataJson: string | null;
+  rootSessionId: string;
+  userId: string;
+}): Promise<{
+  artifacts: TeamResumeArtifact[];
+  completedTasks: TeamResumeTask[];
+  incompleteTasks: TeamResumeTask[];
+} | null> {
+  if (!input.metadataJson) return null;
+  let resolution: ReturnType<typeof resolveSessionWorkspaceResolution>;
+  try {
+    resolution = resolveSessionWorkspaceResolution({
+      metadataJson: input.metadataJson,
+      sessionId: input.rootSessionId,
+      userId: input.userId,
+    });
+  } catch {
+    return null;
+  }
+  if (!resolution || resolution.remote) return null;
+  const snapshot = await readWorkspaceTaskSnapshot(resolution.path);
+  if (!snapshot) return null;
+
+  const mapTask = (task: WorkspaceTaskItem, status: string): TeamResumeTask => ({
+    blockedBy: [],
+    id: `workspace:${task.id}`,
+    priority: 'medium',
+    roleLayer: null,
+    sessionId: input.rootSessionId,
+    status,
+    substate: null,
+    title: task.title,
+    unmetDependencyCount: 0,
+    updatedAt: 0,
+  });
+  const artifacts: TeamResumeArtifact[] = snapshot.artifactFiles
+    .map((file) => ({ file, phase: WORKSPACE_ARTIFACT_PHASE_BY_FILE[file] }))
+    .filter((entry): entry is { file: string; phase: string } => entry.phase !== undefined)
+    .map(({ file, phase }) => ({
+      id: `workspace:${phase}`,
+      phase,
+      sessionId: input.rootSessionId,
+      title: `工作区 .agentdocs/${file}`,
+      updatedAt: new Date().toISOString(),
+    }));
+
+  return {
+    artifacts,
+    completedTasks: snapshot.completedTasks.map((task) => mapTask(task, 'completed')),
+    incompleteTasks: snapshot.pendingTasks.map((task) => mapTask(task, 'pending')),
   };
 }
 
@@ -282,7 +378,9 @@ export function buildTeamResumeSystemPromptFromContext(context: TeamResumeContex
       (handoff, index) =>
         `${index + 1}. ${handoff.fromRoleLayer} -> ${handoff.toRoleLayer} ` +
         `(${handoffStateLabel(handoff.state)}${handoff.paused ? '，已暂停' : ''} / ${handoff.id})` +
-        `${handoff.failureReason ? `，failureReason=${formatUntrustedData(handoff.failureReason, 120)}` : ''}`,
+        `${handoff.failureReason ? `，failureReason=${formatUntrustedData(handoff.failureReason, 120)}` : ''}` +
+        `${handoff.sourceIntent ? `，sourceIntent=${formatUntrustedData(handoff.sourceIntent, 300)}` : ''}` +
+        `${handoff.rewrittenIntent && handoff.rewrittenIntent !== handoff.sourceIntent ? `，rewrittenIntent=${formatUntrustedData(handoff.rewrittenIntent, 300)}` : ''}`,
     );
   const omittedHandoffCount = Math.max(0, context.activeHandoffs.length - RESUME_HANDOFF_LIMIT);
 
@@ -586,6 +684,36 @@ function listTeamResumeSessionScope(input: {
   };
 }
 
+interface TeamResumeHandoffRow {
+  failure_reason: string | null;
+  from_role_layer: string;
+  from_session_id: string;
+  id: string;
+  paused: number;
+  payload_json: string | null;
+  state: string;
+  to_role_layer: string;
+  to_session_id: string | null;
+  updated_at: string;
+}
+
+function mapTeamResumeHandoffRow(row: TeamResumeHandoffRow): TeamResumeHandoff {
+  const intents = extractHandoffIntents(row.payload_json);
+  return {
+    failureReason: row.failure_reason,
+    fromRoleLayer: row.from_role_layer,
+    fromSessionId: row.from_session_id,
+    id: row.id,
+    paused: row.paused === 1,
+    sourceIntent: intents.sourceIntent,
+    rewrittenIntent: intents.rewrittenIntent,
+    state: row.state,
+    toRoleLayer: row.to_role_layer,
+    toSessionId: row.to_session_id,
+    updatedAt: row.updated_at,
+  };
+}
+
 function listTeamResumeHandoffs(input: {
   sessionIds: string[];
   userId: string;
@@ -596,17 +724,7 @@ function listTeamResumeHandoffs(input: {
 
   const placeholders = buildSqlitePlaceholders(input.sessionIds.length, ', ');
   const terminalStatePlaceholders = buildSqlitePlaceholders(TERMINAL_HANDOFF_STATES.size, ', ');
-  const rows = sqliteAll<{
-    failure_reason: string | null;
-    from_role_layer: string;
-    from_session_id: string;
-    id: string;
-    paused: number;
-    state: string;
-    to_role_layer: string;
-    to_session_id: string | null;
-    updated_at: string;
-  }>(
+  const rows = sqliteAll<TeamResumeHandoffRow>(
     `SELECT id,
             from_session_id,
             from_role_layer,
@@ -615,6 +733,7 @@ function listTeamResumeHandoffs(input: {
             state,
             paused,
             failure_reason,
+            payload_json,
             updated_at
        FROM handoff_records
       WHERE user_id = ?
@@ -634,17 +753,86 @@ function listTeamResumeHandoffs(input: {
     ],
   );
 
-  return rows.map((row) => ({
-    failureReason: row.failure_reason,
-    fromRoleLayer: row.from_role_layer,
-    fromSessionId: row.from_session_id,
-    id: row.id,
-    paused: row.paused === 1,
-    state: row.state,
-    toRoleLayer: row.to_role_layer,
-    toSessionId: row.to_session_id,
-    updatedAt: row.updated_at,
-  }));
+  return rows.map(mapTeamResumeHandoffRow);
+}
+
+/**
+ * 回溯查询会话树内最近的 reception→pm1 handoff（含已终结状态）。
+ *
+ * 续接上下文只包含未终结 handoff；当当前活跃 handoff 只剩下游 executor/reviewer
+ * 派发（payload 只有子任务 goal）时，需要从历史 intake handoff 找回原始任务目标，
+ * 不能用某个子任务 goal 或续接命令字面量冒充原任务。按生命周期开始时间倒序返回，
+ * 由调用方过滤可用意图。
+ */
+export function listTeamResumeIntakeHandoffs(input: {
+  rootSessionId: string;
+  userId: string;
+  limit?: number;
+}): TeamResumeHandoff[] {
+  const sessionScope = listTeamResumeSessionScope({
+    rootSessionId: input.rootSessionId,
+    userId: input.userId,
+  });
+  const sessionIds = sessionScope.sessions.map((session) => session.id);
+  if (sessionIds.length === 0) {
+    return [];
+  }
+
+  const placeholders = buildSqlitePlaceholders(sessionIds.length, ', ');
+  const limit = Math.max(1, Math.min(100, input.limit ?? 50));
+  const rows = sqliteAll<TeamResumeHandoffRow>(
+    `SELECT id,
+            from_session_id,
+            from_role_layer,
+            to_role_layer,
+            to_session_id,
+            state,
+            paused,
+            failure_reason,
+            payload_json,
+            updated_at
+       FROM handoff_records
+      WHERE user_id = ?
+        AND from_role_layer = 'reception'
+        AND to_role_layer = 'pm1'
+        AND (
+          from_session_id IN (${placeholders})
+          OR to_session_id IN (${placeholders})
+        )
+      ORDER BY COALESCE(started_at, claimed_at, created_at) DESC, rowid DESC
+      LIMIT ?`,
+    [input.userId, ...sessionIds, ...sessionIds, limit],
+  );
+
+  return rows.map(mapTeamResumeHandoffRow);
+}
+
+function readNonEmptyString(value: unknown): string | null {
+  return typeof value === 'string' && value.trim().length > 0 ? value.trim() : null;
+}
+
+function extractHandoffIntents(payloadJson: string | null): {
+  rewrittenIntent: string | null;
+  sourceIntent: string | null;
+} {
+  if (!payloadJson) {
+    return { rewrittenIntent: null, sourceIntent: null };
+  }
+  try {
+    const parsed = JSON.parse(payloadJson) as unknown;
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      return { rewrittenIntent: null, sourceIntent: null };
+    }
+    const record = parsed as Record<string, unknown>;
+    const sourceIntent = readNonEmptyString(record['sourceIntent']);
+    const rewrittenIntent =
+      readNonEmptyString(record['rewrittenIntent']) ??
+      readNonEmptyString(record['goal']) ??
+      sourceIntent;
+    return { rewrittenIntent, sourceIntent };
+  } catch {
+    return { rewrittenIntent: null, sourceIntent: null };
+  }
 }
 
 function listTeamResumeArtifacts(input: {

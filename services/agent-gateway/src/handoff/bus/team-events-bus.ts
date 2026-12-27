@@ -22,6 +22,7 @@
  * 这里只做"发布订阅"，不持久化、不重放（重放走 DB 查询）。
  */
 
+import { formatTeamHandoffSummary } from '@openAwork/shared';
 import type { HandoffRecord } from '../store/handoff-store.js';
 import { isRecoverableFailedHandoff } from '../store/handoff-store.js';
 import { recordTeamRuntimeIncident } from '../../team/team-runtime-diagnostics-store.js';
@@ -179,7 +180,6 @@ function extractSummaryFromRecordPayload(payload: unknown): string | undefined {
   }
   return undefined;
 }
-
 function readBoundedString(value: unknown, maxLength: number): string | undefined {
   if (typeof value !== 'string') {
     return undefined;
@@ -244,7 +244,12 @@ export function publishHandoffEvent(input: {
   // 或 PM2 DispatchPackage 的 goal —— 这些是任务清单标题的唯一来源。
   // 如果不在每个事件中都带上，前端只能在 handoff.created 时获取到（且仅当 caller
   // 额外传了 input.payload 时），后续 claimed/started/completed 事件全丢失。
-  const summaryFromPayload = extractSummaryFromRecordPayload(input.record.payload);
+  const summaryFromPayload =
+    formatTeamHandoffSummary({
+      fromRoleLayer: input.record.fromRoleLayer,
+      toRoleLayer: input.record.toRoleLayer,
+      payload: input.record.payload,
+    }) ?? extractSummaryFromRecordPayload(input.record.payload);
   publishTeamEvent({
     type: input.type,
     taskId: input.record.id,

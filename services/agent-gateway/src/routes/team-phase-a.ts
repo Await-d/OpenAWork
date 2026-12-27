@@ -35,7 +35,10 @@ import {
   scanMemoryWriteContent,
   type MemoryWriteScanResult,
 } from '../memory/memory-security-scanner.js';
-import { listMemories, listMemoriesForTeamWorkspaceKnowledge } from '../memory/memory-store.js';
+import {
+  listEnabledMemoriesByTypeAndKey,
+  listMemoriesForTeamWorkspaceKnowledge,
+} from '../memory/memory-store.js';
 import { applyManualMemoryChange } from '../memory/governance/memory-commit-service.js';
 import { getTeamConstitution, updateTeamConstitution } from '../team/team-constitution-store.js';
 import {
@@ -63,6 +66,7 @@ import {
 } from '../team-phase-a-content/index.js';
 import { parseSessionMetadataJson } from '../session/session-workspace-metadata.js';
 import { resolveSessionWorkspacePath } from '../session/session-workspace-resolution.js';
+import { getTeamWorkspaceForUser } from '../team/team-workspace-store.js';
 
 const constitutionUpdateSchema = z.object({
   body: z.string().max(64 * 1024),
@@ -212,20 +216,42 @@ function getTeamWorkspaceKnowledgeScope(
 }
 
 /**
- * 查找该用户下同 type + key 的**任意**启用记忆（不限作用域）。
+ * 把同 type + key 的启用记忆按「当前工作区可复用 / 冲突 / 可独立共存」分类。
  *
- * 用于「全局同 key 冲突」判定：用户级（user scope）或其它工作区的同名记忆存在时，
- * 团队知识入库必须返回 409，绝不静默改绑。这里直接按 `(type,key)` 查，覆盖新模型
- * （带 scope_*）与旧版（无 scope_*）两类行。
+ * 记忆的唯一键按作用域划分：`(user_id, scope_type, scope_id, type, key)`。
+ * 因此其它**团队工作区**的同名记忆是另一个作用域里的独立条目 —— 写入当前工作区只是
+ * 新建一条 team 作用域记忆，不会改绑对方，不得判冲突（否则内置模板的固定 key
+ * `resource-agent-template:*` 只能在第一个工作区初始化，第二个工作区选同一模板就会在
+ * 「工作区已创建」之后报 409）。
+ *
+ * 真正需要 409 的是「用户级 / 旧版其它根目录」这类不属于任何团队工作区作用域的
+ * 同名记忆，绝不能静默改绑到当前团队工作区。当前工作区（或同根目录旧版条目）已有的
+ * 同名记忆则复用更新。
  */
-function findAnyEnabledMemoryByTypeAndKey(
-  userId: string,
-  type: MemoryEntry['type'],
-  key: string,
-): MemoryEntry | undefined {
-  return listMemories(userId, { enabled: true, limit: 1000 }).find(
-    (memory) => memory.type === type && memory.key === key,
+function resolveSameKeyMemoryForTeamUpsert(input: {
+  userId: string;
+  type: MemoryEntry['type'];
+  key: string;
+  teamWorkspaceId: string;
+  workspaceRoot: string | null;
+}): { updatable?: MemoryEntry; conflicting?: MemoryEntry } {
+  const sameKeyMemories = listEnabledMemoriesByTypeAndKey(input.userId, input.type, input.key);
+  const updatable = sameKeyMemories.find(
+    (memory) =>
+      memory.teamWorkspaceId === input.teamWorkspaceId ||
+      (memory.teamWorkspaceId === null &&
+        memory.workspaceRoot !== null &&
+        input.workspaceRoot !== null &&
+        memory.workspaceRoot === input.workspaceRoot),
   );
+  if (updatable) {
+    return { updatable };
+  }
+  const conflicting = sameKeyMemories.find(
+    (memory) =>
+      !(memory.teamWorkspaceId !== null && memory.teamWorkspaceId !== input.teamWorkspaceId),
+  );
+  return conflicting ? { conflicting } : {};
 }
 
 function toTeamWorkspaceKnowledgeRecord(memory: MemoryEntry): TeamWorkspaceKnowledgeRecord {
@@ -654,22 +680,23 @@ export async function teamPhaseARoutes(app: FastifyInstance): Promise<void> {
       // 人工保存路径：这是 JWT 鉴权后用户在团队界面里显式提交的表单，内容与范围
       // 已在界面完整展示，故**不二次追问**。
       // 作用域感知查找：`findEnabledMemoryByTypeAndKey` 已被固定为 user 作用域，团队
-      // 条目在此查不到，必须按「团队工作区 或 同工作区根目录旧版条目」定位。
-      const anySameKey = findAnyEnabledMemoryByTypeAndKey(user.sub, body.type, body.key);
-      const canUpdateExisting =
-        anySameKey?.teamWorkspaceId === teamWorkspaceId ||
-        (anySameKey?.teamWorkspaceId === null &&
-          anySameKey.workspaceRoot !== null &&
-          workspaceRoot !== null &&
-          anySameKey.workspaceRoot === workspaceRoot);
-      // 全局同 key（用户级 / 其它工作区）→ 409，绝不静默改绑到团队工作区。
-      if (anySameKey && !canUpdateExisting) {
+      // 条目在此查不到，必须按「当前团队工作区 或 同工作区根目录旧版条目」定位；
+      // 其它团队工作区的同名记忆属于独立作用域，不构成冲突（见函数注释）。
+      const sameKey = resolveSameKeyMemoryForTeamUpsert({
+        userId: user.sub,
+        type: body.type,
+        key: body.key,
+        teamWorkspaceId,
+        workspaceRoot,
+      });
+      if (sameKey.conflicting) {
         step.fail('knowledge-key-conflict');
         return reply.status(409).send({
           error: 'knowledge-key-conflict',
           message: TEAM_PHASE_A_ERROR_MESSAGES.knowledgeKeyConflict,
         });
       }
+      const updatableSameKey = sameKey.updatable;
 
       // `source` 是本路由的既有契约（团队知识 / 图谱界面按它做来源筛选与「自动/抽取」
       // 语义词检索），本次改造只加确认语义、绝不改来源标签：未显式指定时沿用旧的
@@ -677,12 +704,12 @@ export async function teamPhaseARoutes(app: FastifyInstance): Promise<void> {
       // 并负责安全扫描、写 `memory_revisions` 与推进 `change_seq`，因此这一入口同样具备
       // 审计与回滚能力。
       const scope = { type: 'team' as const, id: teamWorkspaceId };
-      if (anySameKey) {
+      if (updatableSameKey) {
         const updated = applyManualMemoryChange({
           userId: user.sub,
           actorId: user.sub,
           action: 'update',
-          memoryId: anySameKey.id,
+          memoryId: updatableSameKey.id,
           payload: {
             confidence: body.confidence,
             enabled: true,
@@ -855,15 +882,28 @@ export async function teamPhaseARoutes(app: FastifyInstance): Promise<void> {
       const user = request.user as JwtPayload;
       const sessionId = (request.params as { sessionId: string }).sessionId;
 
-      // 从 session 元数据中获取 teamWorkspaceId 和 workspaceRoot
-      const sessionRow = sqliteGet<{
-        team_workspace_id: string | null;
-        team_parent_session_id: string | null;
-        metadata_json: string | null;
-      }>(
-        `SELECT team_workspace_id, team_parent_session_id, metadata_json FROM sessions WHERE id = ? LIMIT 1`,
-        [sessionId],
-      );
+      // 从会话元数据中获取 teamWorkspaceId / workspaceRoot；session 必须归属当前用户。
+      let sessionRow:
+        | {
+            team_workspace_id?: string | null;
+            metadata_json: string | null;
+          }
+        | undefined;
+      try {
+        sessionRow = sqliteGet<{
+          team_workspace_id: string | null;
+          metadata_json: string | null;
+        }>(
+          `SELECT team_workspace_id, metadata_json FROM sessions WHERE id = ? AND user_id = ? LIMIT 1`,
+          [sessionId, user.sub],
+        );
+      } catch {
+        // 兼容尚未包含 sessions.team_workspace_id 列的库：回退为仅从 metadata 读取。
+        sessionRow = sqliteGet<{ metadata_json: string | null }>(
+          `SELECT metadata_json FROM sessions WHERE id = ? AND user_id = ? LIMIT 1`,
+          [sessionId, user.sub],
+        );
+      }
       if (!sessionRow) {
         step.fail('session not found');
         return reply.status(404).send({ error: 'Session not found' });
@@ -875,13 +915,24 @@ export async function teamPhaseARoutes(app: FastifyInstance): Promise<void> {
         sessionId,
         userId: user.sub,
       });
-      const teamWorkspaceId = sessionRow.team_workspace_id;
+      const metadata = parseSessionMetadataJson(sessionRow.metadata_json ?? '{}');
+      const metadataTeamWorkspaceId =
+        typeof metadata['teamWorkspaceId'] === 'string' && metadata['teamWorkspaceId'].length > 0
+          ? metadata['teamWorkspaceId']
+          : null;
+      const teamWorkspaceId = sessionRow.team_workspace_id ?? metadataTeamWorkspaceId;
 
       if (!teamWorkspaceId || !workspaceRoot) {
         step.fail('missing team context');
         return reply.status(400).send({
           error: 'Session is not associated with a team workspace or workspace root',
         });
+      }
+
+      // 团队工作区必须归属当前用户，避免借用他人会话读取对方工作区。
+      if (!getTeamWorkspaceForUser(user.sub, teamWorkspaceId)) {
+        step.fail('workspace not found');
+        return reply.status(404).send({ error: TEAM_PHASE_A_ERROR_MESSAGES.workspaceNotFound });
       }
 
       const { executeConverge, recordConvergeResult } = await import('../team/team-converge.js');

@@ -8,7 +8,9 @@ import { logGatewayWarn } from '../../infra/gateway-logger.js';
 
 /** One budget adjustment, shared by initial generation and document repair. */
 export async function requestPlanningCompletion(input: WorkflowLlmRequestConfig): Promise<string> {
-  for (const maxOutputTokens of [8192, 16384]) {
+  const budgets = [8192, 16384, 32768] as const;
+  for (let index = 0; index < budgets.length; index += 1) {
+    const maxOutputTokens = budgets[index]!;
     input.signal?.throwIfAborted();
     try {
       return await requestWorkflowLlmCompletion({
@@ -18,10 +20,11 @@ export async function requestPlanningCompletion(input: WorkflowLlmRequestConfig)
       });
     } catch (error) {
       if (!(error instanceof WorkflowOutputError)) throw error;
-      if (maxOutputTokens === 16384) {
+      if (index === budgets.length - 1) {
         throw new PlanningFailure(`${error.message}；模型未交付完整正文`, 'recoverable');
       }
-      logGatewayWarn(`[planning] ${error.message}；将输出预算提高到 16384 后重试一次`);
+      const nextBudget = budgets[index + 1]!;
+      logGatewayWarn(`[planning] ${error.message}；将输出预算提高到 ${nextBudget} 后重试一次`);
     }
   }
   throw new PlanningFailure('规划输出预算耗尽');

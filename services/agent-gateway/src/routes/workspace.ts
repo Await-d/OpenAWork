@@ -48,8 +48,13 @@ import {
   WORKSPACE_FILE_SEARCH_DEFAULT_LIMIT,
   WORKSPACE_FILE_SEARCH_MAX_LIMIT,
 } from '../workspace/workspace-file-search.js';
-import { evaluateFileConditionalRequest } from '../workspace/workspace-file-etag.js';
+import {
+  buildWorkspaceFileEtag,
+  evaluateFileConditionalRequest,
+} from '../workspace/workspace-file-etag.js';
+import { publishWorkspaceFilesDirty } from '../workspace/workspace-files-events-bus.js';
 import { readIfNoneMatchHeader } from '../infra/http-etag.js';
+import { logGatewayWarn } from '../infra/gateway-logger.js';
 import {
   resolveRemotePath,
   resolveSshRemoteExecutionContext,
@@ -62,6 +67,7 @@ import {
   contentTypeForPath,
   isRemotePathWithinRoot,
   readRemoteBinaryFile,
+  readRemoteFileStat,
   readRemoteTextFile,
   resolveSshPreviewContext,
   type SshPreviewResolution,
@@ -352,6 +358,8 @@ function resolveLocalFilePath(input: {
   path: string;
   workspaceRoot?: string | undefined;
   sessionId?: string | undefined;
+  /** 允许目标落在 `workspaceRoot` 之外（仅只读预览使用；仍受全局白名单与用户 allowlist 约束）。 */
+  allowOutsideWorkspace?: boolean | undefined;
   userId: string;
 }): LocalFilePathResolution {
   let safePath = validateWorkspacePathForRequest(input.path);
@@ -393,11 +401,95 @@ function resolveLocalFilePath(input: {
       return { kind: 'forbidden', message: WORKSPACE_ERROR_MESSAGES.forbiddenWorkspaceRoot };
     }
     if (!isPathWithinRoot(safePath, safeRoot)) {
-      return { kind: 'forbidden', message: describePathOutsideWorkspace(safePath, safeRoot) };
+      // 只读预览（工具卡缩略图 / 悬浮预览）的目标可能来自会话转录并落在另一个项目
+      // 的 temp/ 里；此时当前工作区根只是提示，不该把它收窄成 403。网关仍会执行
+      // 全局 WORKSPACE_ROOTS、用户 allowlist、ignore 规则与体积上限。
+      if (input.allowOutsideWorkspace !== true) {
+        return { kind: 'forbidden', message: describePathOutsideWorkspace(safePath, safeRoot) };
+      }
     }
   }
 
   return { kind: 'ok', safePath, usesDefaultWorkspace };
+}
+
+/**
+ * 解析一次写操作应广播给哪个工作区根。
+ *
+ * 优先使用调用方显式给出且通过校验的 `workspaceRoot`；未给出时按会话绑定根 /
+ * 未绑定会话默认根回退，最后才按目标路径推断。事件消费方（文件预览、源代码管理）
+ * 都按工作区根过滤，根算错会让广播变成无效帧。
+ */
+function resolveWorkspaceChangeRoot(input: {
+  path: string;
+  sessionId?: string | undefined;
+  userId: string;
+  workspaceRoot?: string | undefined;
+}): string {
+  if (input.workspaceRoot) {
+    const validated = validateWorkspacePathForRequest(input.workspaceRoot);
+    if (validated) return validated;
+    if (input.sessionId) {
+      const bound = getSessionWorkingDirectoryForUser(input.sessionId, input.userId);
+      if (bound && isSamePath(bound, input.workspaceRoot)) return bound;
+      const fallback = resolveUnboundSessionFallbackRoot({
+        sessionId: input.sessionId,
+        userId: input.userId,
+      });
+      if (fallback && isSamePath(fallback, input.workspaceRoot)) return fallback;
+    }
+  }
+  if (input.sessionId) {
+    const bound = getSessionWorkingDirectoryForUser(input.sessionId, input.userId);
+    if (bound) return bound;
+    const fallback = resolveUnboundSessionFallbackRoot({
+      sessionId: input.sessionId,
+      userId: input.userId,
+    });
+    if (fallback) return fallback;
+  }
+  return resolveWorkspaceRootForPath(input.path);
+}
+
+/**
+ * 写操作成功后广播一次「工作区文件变了」。
+ *
+ * 广播是增强能力：解析 / 发布失败只记 warn，绝不能把已经成功的写操作变成 500。
+ */
+function notifyWorkspaceFilesChanged(
+  request: FastifyRequest,
+  input: {
+    path: string;
+    sessionId?: string | undefined;
+    workspaceRoot?: string | undefined;
+  },
+): void {
+  try {
+    const userId = (request.user as JwtPayload | undefined)?.sub ?? '';
+    publishWorkspaceFilesDirty({
+      reason: 'http_write',
+      sessionId: input.sessionId ?? null,
+      userId,
+      workspaceRoot: resolveWorkspaceChangeRoot({
+        path: input.path,
+        userId,
+        ...(input.sessionId !== undefined ? { sessionId: input.sessionId } : {}),
+        ...(input.workspaceRoot !== undefined ? { workspaceRoot: input.workspaceRoot } : {}),
+      }),
+    });
+  } catch (error) {
+    logGatewayWarn('[workspace] 工作区变更广播失败（不影响本次写入）：', String(error));
+  }
+}
+
+/** 读取刚写完文件的指纹；stat 失败不影响写入成功。 */
+async function readLocalFileEtag(path: string): Promise<string | undefined> {
+  try {
+    const stat = await fsp.stat(path);
+    return buildWorkspaceFileEtag(stat);
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -735,12 +827,14 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
   );
 
   /**
-   * GET /workspace/files/search?path=&q=&limit=
+   * GET /workspace/files/search?path=&q=&limit=&refresh=
    *
    * 在缓存索引上做服务端检索，服务端分开返回 `files` 与 `directories`：
    * 浏览模式（`q` 为空或带 `/`）目录在前、再按片段排序；搜索模式按相关性
    * 排序（精确 > 前缀 > 子串 > 路径子串），同分时文件优先、浅层优先。
    * UI 负责先渲染目录行再渲染文件行。只返回相对路径。
+   *
+   * `refresh=1` 表示用户手动刷新索引：跳过 TTL 缓存重建一次后再检索。
    */
   app.get(
     '/workspace/files/search',
@@ -752,6 +846,7 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
         path: z.string(),
         q: z.string().max(200).optional(),
         limit: z.coerce.number().int().min(1).max(WORKSPACE_FILE_SEARCH_MAX_LIMIT).optional(),
+        refresh: z.enum(['0', '1']).optional(),
         sessionId: z.string().min(1).optional(),
         sshConnectionId: z.string().min(1).optional(),
       });
@@ -760,7 +855,8 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
       const parsed = parseQuery(schema, request.query);
       const query = parsed.q ?? '';
       const limit = parsed.limit ?? WORKSPACE_FILE_SEARCH_DEFAULT_LIMIT;
-      parseStep.succeed(undefined, { query, limit });
+      const forceRefresh = parsed.refresh === '1';
+      parseStep.succeed(undefined, { query, limit, forceRefresh });
 
       // SSH 绑定会话：在远端索引上检索，必须早于任何本地路径校验返回，否则
       // Windows 网关会把远端 POSIX 工作区误判为跨主机路径而抛错。
@@ -821,6 +917,7 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
             context: resolution.context,
             query,
             limit,
+            forceRefresh,
           });
           sshStep.succeed(undefined, {
             returnedFiles: result.files.length,
@@ -898,7 +995,12 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
           baseDir: remotePath,
           proxy: createSSHToolProxy(service.getManager(), parsed.sshConnectionId),
         };
-        const result = await searchSshWorkspaceFileIndex({ context, query, limit });
+        const result = await searchSshWorkspaceFileIndex({
+          context,
+          query,
+          limit,
+          forceRefresh,
+        });
         sshStep.succeed(undefined, {
           returnedFiles: result.files.length,
           returnedDirectories: result.directories.length,
@@ -1000,7 +1102,11 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
       // `.gitignore` 不参与 `@` 列表的可见性（那是「不进版本库」，不是「不可见」）。
       // 过滤只由索引内部完成：硬编码依赖 / VCS 目录 + 安全策略（`.agentignore` / 内置
       // 敏感模式），因此这里不再需要「显式 `dir/` 前缀临时绕开 gitignore」的旁路。
-      const index = await getWorkspaceFileIndex({ rootPath: safePath, ignoreRoot });
+      const index = await getWorkspaceFileIndex({
+        rootPath: safePath,
+        ignoreRoot,
+        forceRefresh,
+      });
       const { files, directories } = searchWorkspaceFileIndex({ index, query, limit });
       searchStep.succeed(undefined, {
         returnedFiles: files.length,
@@ -1091,6 +1197,11 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
         // 直接返回，避免 Windows 网关把远端 POSIX 路径误判为跨主机路径。
         sessionId: z.string().min(1).optional(),
         sshConnectionId: z.string().min(1).optional(),
+        // 只读预览（工具卡缩略图 / 悬浮预览）可显式声明目标允许落在
+        // `workspaceRoot` 之外：会话转录里的图片可能来自另一个项目目录。
+        // 仅跳过调用方根的收窄判定；全局 WORKSPACE_ROOTS、用户 allowlist、
+        // ignore 规则与 10MB 上限仍然生效。缺省维持严格收窄（403）。
+        allowOutsideWorkspace: z.enum(['0', '1']).optional(),
       });
 
       const parseStep = child('parse-query');
@@ -1177,6 +1288,7 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
         path: parsed.path,
         ...(parsed.workspaceRoot !== undefined ? { workspaceRoot: parsed.workspaceRoot } : {}),
         ...(parsed.sessionId !== undefined ? { sessionId: parsed.sessionId } : {}),
+        ...(parsed.allowOutsideWorkspace === '1' ? { allowOutsideWorkspace: true } : {}),
         userId: user.sub,
       });
       if (resolution.kind === 'forbidden') {
@@ -1264,11 +1376,139 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
         const content = buffer.toString('utf8');
         readStep.succeed(undefined, { bytesRead: buffer.length, gated: needsGate });
         step.succeed(undefined, { bytesRead: buffer.length });
-        return reply.send({ path: safePath, content, truncated: false });
+        return reply.send({ path: safePath, content, truncated: false, etag: conditional.etag });
       } finally {
         await fd.close();
         gateResult.release?.();
       }
+    },
+  );
+
+  /**
+   * GET /workspace/file/stat?path=&workspaceRoot=
+   *
+   * 轻量文件指纹：只做一次 `stat`（SSH 走一次远端 stat），返回 `size` /
+   * `mtimeMs` / `etag`。前端活动文件预览轮询它判断磁盘内容是否变化，变化后才
+   * 重读正文；避免每轮把整份文件重新传输一遍。
+   */
+  app.get(
+    '/workspace/file/stat',
+    { preHandler: requireAuth },
+    async (request: FastifyRequest, reply: FastifyReply) => {
+      const { step, child } = startRequestWorkflow(request, 'workspace.file.stat');
+      const user = request.user as JwtPayload;
+      const schema = z.object({
+        path: z.string(),
+        workspaceRoot: z.string().optional(),
+        sessionId: z.string().min(1).optional(),
+        sshConnectionId: z.string().min(1).optional(),
+        allowOutsideWorkspace: z.enum(['0', '1']).optional(),
+      });
+
+      const parsed = parseQuery(schema, request.query);
+      // 指纹必须始终反映磁盘当前状态，不能被浏览器 HTTP 缓存复用。
+      reply.header('cache-control', 'private, no-store');
+
+      if (parsed.sessionId !== undefined || parsed.sshConnectionId !== undefined) {
+        const sshStep = child('ssh-preview', undefined, {
+          hasSession: parsed.sessionId !== undefined,
+          hasConnection: parsed.sshConnectionId !== undefined,
+        });
+        let resolution: SshPreviewResolution;
+        try {
+          resolution = await resolveSshPreviewContext({
+            user: user.sub,
+            ...(parsed.sessionId !== undefined ? { sessionId: parsed.sessionId } : {}),
+            ...(parsed.sshConnectionId !== undefined
+              ? { sshConnectionId: parsed.sshConnectionId }
+              : {}),
+            ...(parsed.workspaceRoot !== undefined ? { workspaceRoot: parsed.workspaceRoot } : {}),
+            path: parsed.path,
+          });
+        } catch (error) {
+          const previewError = classifySshPreviewError(error);
+          sshStep.fail(previewError.message);
+          step.fail(previewError.message);
+          return reply.status(previewError.statusCode).send({ error: previewError.message });
+        }
+
+        if (resolution.kind === 'ready') {
+          const remotePath = resolveRemotePath(resolution.context, parsed.path);
+          if (!isRemotePathWithinRoot(remotePath, resolution.context.baseDir)) {
+            sshStep.fail('path outside remote workspace');
+            step.fail('path outside remote workspace');
+            return reply.status(403).send({ error: '目标路径超出当前工作区范围。' });
+          }
+          try {
+            const stat = await readRemoteFileStat(resolution.context, remotePath);
+            const etag = buildWorkspaceFileEtag(stat);
+            sshStep.succeed(undefined, { size: stat.size });
+            step.succeed(undefined, { size: stat.size });
+            return reply.send({
+              path: remotePath,
+              exists: true,
+              isFile: true,
+              size: stat.size,
+              mtimeMs: stat.mtimeMs,
+              etag,
+            });
+          } catch (error) {
+            const previewError = classifySshPreviewError(error);
+            sshStep.fail(previewError.message);
+            step.fail(previewError.message);
+            return reply.status(previewError.statusCode).send({ error: previewError.message });
+          }
+        }
+        // `local`：会话未绑定 SSH，继续走本地逻辑。
+      }
+
+      const pathStep = child('path-safety');
+      const resolution = resolveLocalFilePath({
+        path: parsed.path,
+        ...(parsed.workspaceRoot !== undefined ? { workspaceRoot: parsed.workspaceRoot } : {}),
+        ...(parsed.sessionId !== undefined ? { sessionId: parsed.sessionId } : {}),
+        ...(parsed.allowOutsideWorkspace === '1' ? { allowOutsideWorkspace: true } : {}),
+        userId: user.sub,
+      });
+      if (resolution.kind === 'forbidden') {
+        pathStep.fail(resolution.message);
+        step.fail(resolution.message);
+        return reply.status(403).send({ error: resolution.message });
+      }
+      const { safePath, usesDefaultWorkspace } = resolution;
+      pathStep.succeed(undefined, { usesDefaultWorkspace });
+      if (!usesDefaultWorkspace && !checkUserWorkspaceAccess(request, reply, safePath)) return;
+      await ensureIgnoreRulesLoadedForPath(safePath);
+      if (defaultIgnoreManager.shouldProtect(safePath)) {
+        step.fail('ignored path');
+        return reply.status(403).send({ error: WORKSPACE_ERROR_MESSAGES.forbiddenByIgnoreRules });
+      }
+
+      const statStep = child('stat');
+      let stat: Stats;
+      try {
+        stat = await fsp.stat(safePath);
+      } catch {
+        statStep.fail('file not found');
+        step.fail('file not found');
+        return reply.status(404).send({ error: WORKSPACE_ERROR_MESSAGES.fileNotFound });
+      }
+      if (!stat.isFile()) {
+        statStep.fail('not a file');
+        step.fail('not a file');
+        return reply.status(400).send({ error: WORKSPACE_ERROR_MESSAGES.pathNotFile });
+      }
+      statStep.succeed(undefined, { size: stat.size });
+      const etag = buildWorkspaceFileEtag(stat);
+      step.succeed(undefined, { size: stat.size });
+      return reply.send({
+        path: safePath,
+        exists: true,
+        isFile: true,
+        size: stat.size,
+        mtimeMs: stat.mtimeMs,
+        etag,
+      });
     },
   );
 
@@ -1295,6 +1535,7 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
         workspaceRoot: z.string().optional(),
         sessionId: z.string().min(1).optional(),
         sshConnectionId: z.string().min(1).optional(),
+        allowOutsideWorkspace: z.enum(['0', '1']).optional(),
       });
       const parsed = parseQuery(schema, request.query);
 
@@ -1372,6 +1613,7 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
         path: parsed.path,
         ...(parsed.workspaceRoot !== undefined ? { workspaceRoot: parsed.workspaceRoot } : {}),
         ...(parsed.sessionId !== undefined ? { sessionId: parsed.sessionId } : {}),
+        ...(parsed.allowOutsideWorkspace === '1' ? { allowOutsideWorkspace: true } : {}),
         userId: user.sub,
       });
       if (resolution.kind === 'forbidden') {
@@ -1540,9 +1782,15 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
           await recordFileBaseline(parsed.sessionId, safePath);
         }
         invalidateWorkspaceFileIndex(safePath);
+        const etag = await readLocalFileEtag(safePath);
+        notifyWorkspaceFilesChanged(request, {
+          path: safePath,
+          ...(parsed.workspaceRoot !== undefined ? { workspaceRoot: parsed.workspaceRoot } : {}),
+          ...(parsed.sessionId !== undefined ? { sessionId: parsed.sessionId } : {}),
+        });
         writeStep.succeed(undefined, { bytes: parsed.content.length });
         step.succeed(undefined, { bytes: parsed.content.length });
-        return reply.send({ success: true, path: safePath });
+        return reply.send({ success: true, path: safePath, ...(etag ? { etag } : {}) });
       } catch (err) {
         writeStep.fail(String(err));
         step.fail(String(err));
@@ -1641,9 +1889,15 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
           await handle.close();
         }
         invalidateWorkspaceFileIndex(safePath);
+        const etag = await readLocalFileEtag(safePath);
+        notifyWorkspaceFilesChanged(request, {
+          path: safePath,
+          ...(parsed.workspaceRoot !== undefined ? { workspaceRoot: parsed.workspaceRoot } : {}),
+          ...(parsed.sessionId !== undefined ? { sessionId: parsed.sessionId } : {}),
+        });
         writeStep.succeed(undefined, { bytes: parsed.content.length });
         step.succeed(undefined, { bytes: parsed.content.length });
-        return reply.send({ success: true, path: safePath });
+        return reply.send({ success: true, path: safePath, ...(etag ? { etag } : {}) });
       } catch (error) {
         if (error instanceof Error && 'code' in error) {
           const code = String(error.code);
@@ -1738,6 +1992,11 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
       try {
         await fsp.mkdir(safePath);
         invalidateWorkspaceFileIndex(safePath);
+        notifyWorkspaceFilesChanged(request, {
+          path: safePath,
+          ...(parsed.workspaceRoot !== undefined ? { workspaceRoot: parsed.workspaceRoot } : {}),
+          ...(parsed.sessionId !== undefined ? { sessionId: parsed.sessionId } : {}),
+        });
         mkdirStep.succeed();
         step.succeed();
         return reply.send({ success: true, path: safePath });
@@ -1854,6 +2113,15 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
       try {
         await fsp.rm(safePath, { recursive: true, force: false });
         invalidateWorkspaceFileIndex(safePath);
+        notifyWorkspaceFilesChanged(request, {
+          path: safePath,
+          ...(parsed.workspaceRoot !== undefined
+            ? { workspaceRoot: parsed.workspaceRoot }
+            : scopeRoot
+              ? { workspaceRoot: scopeRoot }
+              : {}),
+          ...(parsed.sessionId !== undefined ? { sessionId: parsed.sessionId } : {}),
+        });
         deleteStep.succeed();
         step.succeed(undefined, { path: safePath });
         return reply.send({ ok: true, path: safePath });
@@ -1988,6 +2256,15 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
         await fsp.rename(safeOldPath, safeNewPath);
         invalidateWorkspaceFileIndex(safeOldPath);
         invalidateWorkspaceFileIndex(safeNewPath);
+        notifyWorkspaceFilesChanged(request, {
+          path: safeNewPath,
+          ...(parsed.workspaceRoot !== undefined
+            ? { workspaceRoot: parsed.workspaceRoot }
+            : scopeRoot
+              ? { workspaceRoot: scopeRoot }
+              : {}),
+          ...(parsed.sessionId !== undefined ? { sessionId: parsed.sessionId } : {}),
+        });
         renameStep.succeed(undefined, { oldPath: safeOldPath, newPath: safeNewPath });
         step.succeed(undefined, { oldPath: safeOldPath, newPath: safeNewPath });
         return reply.send({ ok: true, oldPath: safeOldPath, newPath: safeNewPath });
@@ -2160,6 +2437,11 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
       }
       await refreshFileBaseline(parsed.sessionId, absoluteFilePath);
       invalidateWorkspaceFileIndex(absoluteFilePath);
+      notifyWorkspaceFilesChanged(request, {
+        path: absoluteFilePath,
+        workspaceRoot: safePath,
+        ...(parsed.sessionId !== undefined ? { sessionId: parsed.sessionId } : {}),
+      });
       revertStep.succeed(undefined, { filePath: relativeFilePath });
       step.succeed(undefined, { filePath: relativeFilePath });
       return reply.send({ ok: true });

@@ -72,6 +72,7 @@ const liveMocks = vi.hoisted(() => {
 
 const desktopMocks = vi.hoisted(() => ({
   status: vi.fn(),
+  probeBrowser: vi.fn(),
 }));
 
 const installMocks = vi.hoisted(() => ({
@@ -109,6 +110,7 @@ vi.mock('../../browser-live/browser-installer.js', () => ({
 
 vi.mock('../../tools/desktop-automation.js', () => ({
   desktopAutomationManager: desktopMocks,
+  probeDesktopAutomationBrowserAvailability: desktopMocks.probeBrowser,
 }));
 
 let authPlugin: typeof AuthModule.default;
@@ -278,6 +280,16 @@ beforeEach(() => {
 
   desktopMocks.status.mockReset();
   desktopMocks.status.mockResolvedValue({ enabled: true, started: false });
+  desktopMocks.probeBrowser.mockReset();
+  desktopMocks.probeBrowser.mockResolvedValue({
+    available: true,
+    engine: 'chromium',
+    reason: 'ready',
+    installable: false,
+    source: 'managed',
+    expectedRevision: '1208',
+    executablePath: '/usr/bin/fake-chromium',
+  });
 
   installMocks.runtimeEnabled = true;
   installMocks.install.mockReset();
@@ -487,6 +499,36 @@ describe('browser live routes', () => {
     }
   });
 
+  it('marks /desktop-automation/status supported when runtime, plugin and browser are all ready', async () => {
+    dbModule.sqliteRun(
+      `INSERT INTO user_settings (user_id, key, value) VALUES (?, 'plugin_settings', ?)
+       ON CONFLICT(user_id, key) DO UPDATE SET value = excluded.value`,
+      [USER_ID, JSON.stringify({ desktopAutomation: { enabled: true } })],
+    );
+    const app = await buildApp();
+    try {
+      const response = await app.inject({
+        method: 'GET',
+        url: '/desktop-automation/status',
+        headers: { authorization: bearer(app) },
+      });
+
+      expect(response.statusCode).toBe(200);
+      expect(response.json()).toMatchObject({
+        enabled: true,
+        started: false,
+        pluginEnabled: true,
+        supported: true,
+      });
+    } finally {
+      dbModule.sqliteRun(
+        "DELETE FROM user_settings WHERE user_id = ? AND key = 'plugin_settings'",
+        [USER_ID],
+      );
+      await app.close();
+    }
+  });
+
   it('surfaces an unavailable liveView with the probe reason on /desktop-automation/status', async () => {
     liveMocks.availability.mockResolvedValue({
       available: false,
@@ -517,6 +559,37 @@ describe('browser live routes', () => {
         source: null,
         expectedRevision: null,
         executablePath: null,
+      });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('keeps desktop automation status 200 with probe-failed liveView when availability rejects', async () => {
+    liveMocks.availability.mockRejectedValueOnce(new Error('availability boom'));
+
+    const app = await buildApp();
+    try {
+      const response = await app.inject({
+        method: 'GET',
+        url: '/desktop-automation/status',
+        headers: { authorization: bearer(app) },
+      });
+
+      expect(response.statusCode).toBe(200);
+      expect(response.json()).toMatchObject({
+        enabled: true,
+        started: false,
+        liveView: {
+          available: false,
+          engine: null,
+          screencast: false,
+          reason: 'probe-failed',
+          installable: false,
+          source: null,
+          expectedRevision: null,
+          executablePath: null,
+        },
       });
     } finally {
       await app.close();
@@ -1063,6 +1136,45 @@ describe('browser live routes', () => {
       expect(response.json()).toMatchObject({ code: 'browser_live_disabled' });
       expect(installMocks.install).not.toHaveBeenCalled();
     } finally {
+      await app.close();
+    }
+  });
+
+  it('allows browser install when desktop automation plugin is enabled even if live preview runtime is disabled', async () => {
+    installMocks.runtimeEnabled = false;
+    installMocks.install.mockResolvedValue({
+      started: true,
+      status: {
+        state: 'running',
+        startedAt: 1,
+        finishedAt: null,
+        tailLog: [],
+        error: null,
+        browsersPath: '/browsers',
+      },
+    });
+    dbModule.sqliteRun(
+      `INSERT INTO user_settings (user_id, key, value) VALUES (?, 'plugin_settings', ?)
+       ON CONFLICT(user_id, key) DO UPDATE SET value = excluded.value`,
+      [USER_ID, JSON.stringify({ desktopAutomation: { enabled: true } })],
+    );
+
+    const app = await buildApp();
+    try {
+      const response = await app.inject({
+        method: 'POST',
+        url: '/browser-live/install-browser',
+        headers: { authorization: bearer(app), 'content-type': 'application/json' },
+        payload: {},
+      });
+
+      expect(response.statusCode).toBe(202);
+      expect(installMocks.install).toHaveBeenCalled();
+    } finally {
+      dbModule.sqliteRun(
+        "DELETE FROM user_settings WHERE user_id = ? AND key = 'plugin_settings'",
+        [USER_ID],
+      );
       await app.close();
     }
   });

@@ -375,6 +375,24 @@ describe('getWorkspaceFileIndex 缓存', () => {
     expect(relativePaths(warm)).toEqual(['first.txt']);
   });
 
+  it('forceRefresh 忽略 TTL 内的新鲜缓存并返回最新文件清单', async () => {
+    const root = createFixtureRoot('cache-force-refresh');
+    writeFixtureFile(root, 'first.txt');
+    const first = await getWorkspaceFileIndex({ rootPath: root, now: 1_000 });
+    writeFixtureFile(root, 'second.txt');
+
+    const cached = await getWorkspaceFileIndex({ rootPath: root, now: 1_001 });
+    expect(cached).toBe(first);
+
+    const refreshed = await getWorkspaceFileIndex({
+      rootPath: root,
+      now: 1_002,
+      forceRefresh: true,
+    });
+    expect(refreshed).not.toBe(first);
+    expect(relativePaths(refreshed)).toEqual(['first.txt', 'second.txt']);
+  });
+
   it('invalidateWorkspaceFileIndex 的前缀比较不会误伤同前缀兄弟目录', async () => {
     const root = createFixtureRoot('cache-prefix');
     const sibling = createFixtureRoot('cache-prefix-suffix');

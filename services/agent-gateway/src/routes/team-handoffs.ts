@@ -114,6 +114,7 @@ type TeamHandoffRouteErrorCode =
   | 'team_handoff_review_requires_pm2'
   | 'team_handoff_cannot_redispatch'
   | 'team_handoff_cannot_return_to_pm1'
+  | 'team_handoff_cannot_escalate_to_user'
   | 'team_handoff_cannot_cancel'
   | 'team_handoff_cannot_dismiss'
   | 'team_handoff_cannot_pause'
@@ -128,6 +129,7 @@ const TEAM_HANDOFF_ROUTE_ERROR_MESSAGES: Record<TeamHandoffRouteErrorCode, strin
   team_handoff_review_requires_pm2: '只有 PM2 handoff 支持该评审动作。',
   team_handoff_cannot_redispatch: '当前 handoff 无法重派，可能已被其他流程接管。',
   team_handoff_cannot_return_to_pm1: '当前 handoff 无法退回 PM1，可能缺少可回放的上游规划。',
+  team_handoff_cannot_escalate_to_user: '当前 handoff 无法升级给用户，仅失败状态支持该操作。',
   team_handoff_cannot_cancel: '当前状态不允许取消该 handoff。',
   team_handoff_cannot_dismiss: '当前 handoff 不可关闭（仅支持关闭无自动恢复路径的失败派发）。',
   team_handoff_cannot_pause: '当前状态不允许暂停该 handoff。',
@@ -562,12 +564,46 @@ export async function teamHandoffsRoutes(app: FastifyInstance): Promise<void> {
       }
 
       if (action === 'return-to-c') {
+        if (record.state !== 'failed') {
+          step.fail(`cannot return to c from state ${record.state}`);
+          return reply.status(409).send(
+            teamHandoffRouteErrorPayload('team_handoff_cannot_return_to_pm1', {
+              state: record.state,
+            }),
+          );
+        }
+        const idempotencyKey = `review-return-to-c:${record.id}`;
+        if (isHandledReviewFailurePayload(record.payload)) {
+          const existingReplay = findHandoffByIdempotencyKey(user.sub, idempotencyKey);
+          if (existingReplay) {
+            step.succeed(undefined, {
+              action,
+              createdHandoffId: existingReplay.id,
+              handoffId,
+              idempotent: true,
+            });
+            return reply.send({
+              action,
+              createdHandoffId: existingReplay.id,
+              handoffId,
+              handoffs: [record, existingReplay],
+            });
+          }
+          step.fail('review disposition already handled');
+          return reply.status(409).send(
+            teamHandoffRouteErrorPayload('team_handoff_cannot_return_to_pm1', {
+              state: record.state,
+            }),
+          );
+        }
         const replay = replayPm1FromPm2Failure({ handoffId: record.id, userId: user.sub });
         if (!replay) {
           step.fail('cannot return to c');
-          return reply
-            .status(409)
-            .send(teamHandoffRouteErrorPayload('team_handoff_cannot_return_to_pm1'));
+          return reply.status(409).send(
+            teamHandoffRouteErrorPayload('team_handoff_cannot_return_to_pm1', {
+              state: record.state,
+            }),
+          );
         }
         markReviewDispositionHandled({
           action,
@@ -602,6 +638,15 @@ export async function teamHandoffsRoutes(app: FastifyInstance): Promise<void> {
           handoffId,
           handoffs: [updated, replay].filter((entry) => entry !== undefined),
         });
+      }
+
+      if (record.state !== 'failed' || isHandledReviewFailurePayload(record.payload)) {
+        step.fail(`cannot escalate from state ${record.state}`);
+        return reply.status(409).send(
+          teamHandoffRouteErrorPayload('team_handoff_cannot_escalate_to_user', {
+            state: record.state,
+          }),
+        );
       }
 
       markReviewDispositionHandled({
@@ -902,6 +947,7 @@ export async function teamHandoffsRoutes(app: FastifyInstance): Promise<void> {
         return reply.status(404).send(teamHandoffRouteErrorPayload('team_session_not_found'));
       }
 
+      const pauseSignalledSessionIds = new Set<string>();
       for (const handoffId of result.pausedHandoffIds) {
         // Per-handoff resilience: the tree state was already committed
         // atomically by pauseTeamRuntimeTree above; this loop only fans out
@@ -922,6 +968,7 @@ export async function teamHandoffsRoutes(app: FastifyInstance): Promise<void> {
             reason: body.reason ?? null,
             record: after,
           });
+          if (after.toSessionId) pauseSignalledSessionIds.add(after.toSessionId);
           publishSchedulerControlEvent({
             type: 'scheduler.task-paused',
             reason: body.reason ?? null,
@@ -930,6 +977,41 @@ export async function teamHandoffsRoutes(app: FastifyInstance): Promise<void> {
         } catch (err) {
           logGatewayWarn(
             `[team-handoffs] pause-all 派发 handoff ${handoffId} 控制信号失败，跳过继续：${
+              err instanceof Error ? err.message : String(err)
+            }`,
+          );
+        }
+      }
+
+      // 没有对应 handoff 但在途的会话（典型：reception 自己正在流式回答）也必须收到
+      // pause_signal，否则 `sessions.paused=1` 只是数据库标记，正在跑的 stream round
+      // 边界（checkTeamControlSignals）读不到信号会继续输出。只给确有在途流的会话
+      // 注入，避免给空闲会话留下无 TTL 的 pause_signal 挡住之后的对话。
+      for (const pausedSessionId of result.pausedSessionIds) {
+        if (pauseSignalledSessionIds.has(pausedSessionId)) continue;
+        if (
+          !getAnyInFlightStreamRequestForSession({
+            sessionId: pausedSessionId,
+            userId: user.sub,
+          })
+        ) {
+          continue;
+        }
+        try {
+          submitInboundMessage({
+            userId: user.sub,
+            toSessionId: pausedSessionId,
+            fromRoleLayer: 'system',
+            messageType: 'pause_signal',
+            payload: {
+              reason: body.reason ?? null,
+              action: 'pause',
+              rootSessionId: result.rootSessionId,
+            },
+          });
+        } catch (err) {
+          logGatewayWarn(
+            `[team-handoffs] pause-all 给在途会话注入 pause_signal 失败（${pausedSessionId}）：${
               err instanceof Error ? err.message : String(err)
             }`,
           );
@@ -1026,6 +1108,7 @@ export async function teamHandoffsRoutes(app: FastifyInstance): Promise<void> {
         return (layerOrder[layerA] ?? 99) - (layerOrder[layerB] ?? 99);
       });
 
+      const resumeSignalledSessionIds = new Set<string>();
       for (const handoffId of sortedHandoffIds) {
         // Per-handoff resilience: the resume tree state is already committed;
         // one handoff's control-signal fan-out throwing must not abort the
@@ -1041,6 +1124,7 @@ export async function teamHandoffsRoutes(app: FastifyInstance): Promise<void> {
             messageType: 'resume_signal',
             record: after,
           });
+          if (after.toSessionId) resumeSignalledSessionIds.add(after.toSessionId);
           publishSchedulerControlEvent({
             type: 'scheduler.task-resumed',
             record: after,
@@ -1048,6 +1132,42 @@ export async function teamHandoffsRoutes(app: FastifyInstance): Promise<void> {
         } catch (err) {
           logGatewayWarn(
             `[team-handoffs] resume-all 派发 handoff ${handoffId} 控制信号失败，跳过继续：${
+              err instanceof Error ? err.message : String(err)
+            }`,
+          );
+        }
+      }
+
+      // 被 pause-all 阻塞在 round 边界（checkTeamControlSignals 的 pause 轮询）的会话
+      // 若没有对应 handoff —— 典型是 reception 根会话自己正在流式回答 —— 不会在 3a
+      // 的 handoff 循环里收到 resume_signal。这里按有在途流补发一次，让它从暂停点
+      // 继续（否则「恢复全部」后该流会一直停到 30 分钟 pause 上限）。
+      // 终态但仍被暂停（skippedSessionIds）的会话若也有残留 in-flight 流同理唤醒收尾；
+      // 仍处于用户阻塞态的会话保持暂停，不注入 resume_signal。
+      for (const resumedSessionId of [...result.resumedSessionIds, ...result.skippedSessionIds]) {
+        if (resumeSignalledSessionIds.has(resumedSessionId)) continue;
+        if (
+          !getAnyInFlightStreamRequestForSession({
+            sessionId: resumedSessionId,
+            userId: user.sub,
+          })
+        ) {
+          continue;
+        }
+        try {
+          submitInboundMessage({
+            userId: user.sub,
+            toSessionId: resumedSessionId,
+            fromRoleLayer: 'system',
+            messageType: 'resume_signal',
+            payload: {
+              action: 'resume',
+              rootSessionId: result.rootSessionId,
+            },
+          });
+        } catch (err) {
+          logGatewayWarn(
+            `[team-handoffs] resume-all 给在途会话注入 resume_signal 失败（${resumedSessionId}）：${
               err instanceof Error ? err.message : String(err)
             }`,
           );
@@ -1330,6 +1450,19 @@ function forceRetryFailedPm2Handoff(input: { handoffId: string; userId: string }
   return true;
 }
 
+function findHandoffByIdempotencyKey(userId: string, idempotencyKey: string): HandoffRecord | null {
+  const row = sqliteGet<{ id: string }>(
+    `SELECT id FROM handoff_records
+      WHERE user_id = ? AND idempotency_key = ?
+      LIMIT 1`,
+    [userId, idempotencyKey],
+  );
+  if (!row) {
+    return null;
+  }
+  return getHandoff({ userId, handoffId: row.id }) ?? null;
+}
+
 function replayPm1FromPm2Failure(input: {
   handoffId: string;
   userId: string;
@@ -1340,7 +1473,7 @@ function replayPm1FromPm2Failure(input: {
   }>(
     `SELECT from_session_id, client_request_id
        FROM handoff_records
-      WHERE id = ? AND user_id = ? AND to_role_layer = 'pm2'
+      WHERE id = ? AND user_id = ? AND to_role_layer = 'pm2' AND state = 'failed'
       LIMIT 1`,
     [input.handoffId, input.userId],
   );
@@ -1381,6 +1514,7 @@ function replayPm1FromPm2Failure(input: {
     toRoleLayer: 'pm1',
     clientRequestId: pm2Row.client_request_id ?? null,
     payload,
+    idempotencyKey: `review-return-to-c:${input.handoffId}`,
   });
 }
 

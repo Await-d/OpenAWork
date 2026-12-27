@@ -153,10 +153,11 @@ export function resolveTeamRuntimeControlScope(input: {
     Math.max(0, rowsWithinDepth.length - includedRows.length) +
     rawTreeRows.filter((row) => row.depth > TEAM_RUNTIME_CONTROL_MAX_DEPTH).length;
   const treeSessionIds = includedRows.map((row) => row.id);
-  const controllableSessionIds =
-    root.role_layer === 'reception'
-      ? treeSessionIds.filter((sessionId) => sessionId !== input.rootSessionId)
-      : treeSessionIds;
+  // 根会话自身也纳入可控范围：reception 自己正在流式回答（direct / light / 编排前的
+  // 直答）时没有下游 handoff，若把根排除在 controllableSessionIds 之外，「暂停全部」
+  // 会返回 pausedHandoffCount=0 / pausedSessionCount=0、既不标记 paused 也不注入
+  // pause_signal —— 正在输出的接待流完全停不下来（现场反馈「暂停全部没有效果」）。
+  const controllableSessionIds = treeSessionIds;
 
   return {
     controllableSessionIds,

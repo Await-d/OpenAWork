@@ -23,8 +23,12 @@ import {
   type TeamInitState,
   type TeamInitStepKey,
 } from '@openAwork/shared';
-import { loadTeamInitSessionContext, writeTeamInitState } from './team-init-store.js';
-import { runTeamInitStep } from './team-init-runner.js';
+import {
+  loadTeamInitSessionContext,
+  withTeamInitSessionLock,
+  writeTeamInitState,
+} from './team-init-store.js';
+import { runTeamInitSteps } from './team-init-runner.js';
 import { publishTeamEvent } from '../../handoff/bus/team-events-bus.js';
 import { logGatewayWarn } from '../../infra/gateway-logger.js';
 
@@ -53,6 +57,22 @@ function normalizeTaskGoal(value: string | null | undefined): string | null {
   const normalized = value?.trim();
   if (!normalized) return null;
   return normalized.slice(0, MAX_TASK_GOAL_CHARS);
+}
+
+/**
+ * 任务前自动初始化允许自动执行的步骤 key（按 TEAM_INIT_STEP_ORDER 排序）。
+ *
+ * 仅 `proposed` 步骤参与；并且对**已有内容的项目**（projectKind='existing'）跳过
+ * `init-git-repo`：该步骤会执行 `git add -A` + 首个基线提交，可能把未忽略的敏感 /
+ * 大文件写入 git 历史，必须由用户在初始化清单里显式确认（或主动点「一键执行全部」），
+ * 不在任务派发前静默执行。空项目（<=2 个普通条目、无项目标识）仍自动初始化仓库。
+ */
+export function selectAutoRunnableInitStepKeys(state: TeamInitState): TeamInitStepKey[] {
+  const requiresManualConfirm = state.projectKind === 'existing';
+  return TEAM_INIT_STEP_ORDER.filter((stepKey) => {
+    if (requiresManualConfirm && stepKey === 'init-git-repo') return false;
+    return state.steps.find((s) => s.key === stepKey)?.status === 'proposed';
+  });
 }
 
 function activateDeferredEmptyProjectInit(input: {
@@ -111,6 +131,10 @@ function activateDeferredEmptyProjectInit(input: {
 /**
  * 在任务编排前确保初始化完成。
  *
+ * 通过 team-init-runner 的批量执行（DAG + 有限并发）一次性跑完所有 proposed
+ * 步骤，缩短首条任务的阻塞时间；整个「激活延迟步骤 + 执行」过程持有 session
+ * 锁，避免与手动 confirm / 批量接口并发导致状态丢失。
+ *
  * @returns EnsureTeamInitResult — 调用方据此决定是否把产物注入编排 context。
  */
 export async function ensureTeamInitBeforeTask(input: {
@@ -124,31 +148,16 @@ export async function ensureTeamInitBeforeTask(input: {
   }
 
   const taskGoal = normalizeTaskGoal(input.taskGoal);
-  const initialState = activateDeferredEmptyProjectInit({
-    sessionId: input.sessionId,
-    userId: input.userId,
-    state: ctx.teamInit,
-    taskGoal,
-  });
 
-  // 已结束（用户手动跑完 / 显式跳过）→ 不再自动跑，尊重用户选择。
-  if (initialState.phase === 'completed' || initialState.phase === 'skipped') {
-    return {
-      ran: false,
-      executedSteps: [],
-      failedSteps: [],
-      state: initialState,
-      reason: initialState.phase,
-    };
-  }
-
+  // 自动 run 的 session 级 in-flight guard（与手动执行共享 session 锁；这里额外
+  // 拦住同一会话重复触发 autorun 的请求）。
   const guardKey = autoInitKey(input.userId, input.sessionId);
   if (inFlightAutoInit.has(guardKey)) {
     return {
       ran: false,
       executedSteps: [],
       failedSteps: [],
-      state: initialState,
+      state: ctx.teamInit,
       reason: 'already-running',
     };
   }
@@ -156,33 +165,68 @@ export async function ensureTeamInitBeforeTask(input: {
 
   const executedSteps: TeamInitStepKey[] = [];
   const failedSteps: TeamInitStepKey[] = [];
-  let latestState: TeamInitState | null = initialState;
+  let latestState: TeamInitState | null = ctx.teamInit;
+  let skipReason: string | undefined;
 
   try {
-    // 按标准顺序执行所有 proposed 步骤。每轮都重新读最新状态，避免基于陈旧快照。
-    for (const stepKey of TEAM_INIT_STEP_ORDER) {
+    await withTeamInitSessionLock(input.userId, input.sessionId, async () => {
       const fresh = loadTeamInitSessionContext(input.sessionId, input.userId);
-      if (!fresh?.teamInit) break;
-      latestState = fresh.teamInit;
-      const step = fresh.teamInit.steps.find((s) => s.key === stepKey);
-      if (!step || step.status !== 'proposed') {
-        continue;
+      if (!fresh?.teamInit) {
+        latestState = null;
+        skipReason = 'no-plan';
+        return;
       }
-      const result = await runTeamInitStep({
+      const state = activateDeferredEmptyProjectInit({
         sessionId: input.sessionId,
         userId: input.userId,
-        stepKey,
+        state: fresh.teamInit,
         taskGoal,
       });
-      if (result.state) latestState = result.state;
-      executedSteps.push(stepKey);
-      if (!result.ok) {
-        failedSteps.push(stepKey);
-        // best-effort：失败不阻塞后续步骤与任务派发。
+      latestState = state;
+
+      // 已结束（用户手动跑完 / 显式跳过）→ 不再自动跑，尊重用户选择。
+      if (state.phase === 'completed' || state.phase === 'skipped') {
+        skipReason = state.phase;
+        return;
       }
-    }
+
+      // 仅跑仍处于 proposed 且允许自动执行的步骤：用户已手动 done / skipped 的
+      // 步骤保持原状；已有项目的 init-git-repo 需显式确认（见 selectAutoRunnableInitStepKeys）。
+      const proposedKeys = selectAutoRunnableInitStepKeys(state);
+      if (proposedKeys.length === 0) {
+        if (state.steps.some((s) => s.status === 'proposed')) {
+          skipReason = 'manual-confirm-required';
+        }
+        return;
+      }
+
+      const run = await runTeamInitSteps({
+        sessionId: input.sessionId,
+        userId: input.userId,
+        stepKeys: proposedKeys,
+        taskGoal,
+      });
+      if (run.state) latestState = run.state;
+      for (const outcome of run.results) {
+        executedSteps.push(outcome.stepKey);
+        if (!outcome.ok) {
+          failedSteps.push(outcome.stepKey);
+          // best-effort：失败不阻塞后续步骤与任务派发。
+        }
+      }
+    });
   } finally {
     inFlightAutoInit.delete(guardKey);
+  }
+
+  if (skipReason) {
+    return {
+      ran: false,
+      executedSteps: [],
+      failedSteps: [],
+      state: latestState,
+      reason: skipReason,
+    };
   }
 
   // 自动初始化跑过任意步骤后，通知前端刷新（弹窗 / 横幅据此更新进度 / 收起）。

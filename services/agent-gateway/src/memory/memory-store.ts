@@ -825,6 +825,25 @@ export function findActiveMemoryByTypeAndKey(
 }
 
 /**
+ * 某用户下同 type + key 的全部启用记忆（跨作用域）。
+ *
+ * 用于「同名冲突」判定：调用方必须能区分「同作用域（可更新）」与「冲突作用域」，
+ * 所以这里返回全部命中行，而不是像 `findEnabledMemoryByTypeAndKey` 那样只取 user 作用域的一条。
+ */
+export function listEnabledMemoriesByTypeAndKey(
+  userId: string,
+  type: MemoryEntry['type'],
+  key: string,
+): MemoryEntry[] {
+  return sqliteAll<MemoryRow>(
+    `SELECT * FROM memories
+      WHERE user_id = ? AND type = ? AND key = ? AND enabled = 1
+      ORDER BY priority DESC, confidence DESC, id ASC`,
+    [userId, type, key],
+  ).map(rowToMemoryEntry);
+}
+
+/**
  * 注入用：跨多个作用域取启用、active、置信度达标且在有效期内的记忆。
  *
  * `allowedScopes` 是注入白名单的来源（渠道会话据此把 owner 个人记忆挡在上下文外），

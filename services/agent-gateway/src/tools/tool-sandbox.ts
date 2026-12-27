@@ -1152,9 +1152,8 @@ export class ToolSandbox {
       }
     }
 
-    // desktop_automation 拥有独立于「系统桌面控制」的插件开关：即使运行环境
-    // 已注入该工具（DESKTOP_AUTOMATION=1），用户级开关关闭时也必须在这里拒绝，
-    // 避免直接调用 API 或历史会话绕过设置页配置。
+    // desktop_automation 拥有独立于「系统桌面控制」的插件开关：即使用户级开关
+    // 关闭，历史会话或直接调用 API 也必须在这里拒绝，避免绕过设置页配置。
     if (effectiveRequest.toolName === desktopAutomationToolDefinition.name) {
       const userId = getSessionOwnerUserId(sessionId);
       const output = userId
@@ -1370,8 +1369,8 @@ export class ToolSandbox {
 
     if (permissionState.kind === 'pending') {
       const pendingMessage = permissionState.created
-        ? `Tool "${request.toolName}" requires approval before it can run. Permission request ${permissionState.requestId} has been created. Ask the user to approve it, then retry.`
-        : `Tool "${request.toolName}" is waiting for approval. Permission request ${permissionState.requestId} is still pending. Ask the user to approve it, then retry.`;
+        ? `Tool "${request.toolName}" requires approval before it can run. Permission request ${permissionState.requestId} has been created. Wait for the user to approve it; do not call this tool again. The system will resume automatically after approval.`
+        : `Tool "${request.toolName}" is waiting for approval. Permission request ${permissionState.requestId} is still pending. Wait for the user to approve it; do not call this tool again. The system will resume automatically after approval.`;
       const result: ToolCallResult = {
         toolCallId: request.toolCallId,
         toolName: request.toolName,

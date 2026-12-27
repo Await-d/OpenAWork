@@ -21,6 +21,7 @@
  *   - decision_source: 'rule' | 'llm'
  */
 
+import { classifyDiscussionIntent } from '../capability/discussion-intent.js';
 import { shouldGrillIntent } from '../capability/grill-intent.js';
 import {
   assessOrchestrationDepthByRules,
@@ -30,7 +31,8 @@ import {
   type OrchestrationDepth,
 } from './orchestration-depth.js';
 
-export type RouteDecision = 'direct' | 'light' | 'orchestrate' | 'clarify' | 'resume' | 'grill';
+export type RouteDecision =
+  'direct' | 'light' | 'discuss' | 'orchestrate' | 'clarify' | 'resume' | 'grill';
 
 export interface RouteResult {
   decision: RouteDecision;
@@ -49,6 +51,13 @@ export interface RouteResult {
   clarifyKind?: 'empty' | 'too_short' | 'ambiguous';
   /** LLM 分类的原始输出（仅 decisionSource='llm' 时有值） */
   llmRawOutput?: string;
+  /**
+   * 路由 LLM 调用失败 / 输出不可解析时的原始错误（仅降级结果带值）。
+   *
+   * 调用方据此区分「用户意图确实不明确（clarify）」与「路由模型本身不可用」：
+   * 后者不应回一句「我需要更多信息」，而要明确告知路由调用失败。
+   */
+  llmError?: string;
 }
 
 // ─── 规则引擎（优先级高于 LLM） ─────────────────────────────────────────────
@@ -65,6 +74,12 @@ const DIRECT_ANSWER_PATTERNS: readonly RoutePattern[] = [
 ];
 
 type RoutePattern = readonly [RegExp, string];
+
+const TASK_EXECUTION_COMMAND_PATTERN =
+  /^(?:请|帮我|帮忙)?(?:进行|开始|执行|推进|落地)(?:做|完成|执行|推进)?(?:任务|工作|计划|清单)|^(?:请|帮我|帮忙)?把(?:这些|那些|任务|工作|计划|清单|它们).*(?:完成|做完|执行|推进|落地)/i;
+
+const PLAN_CHANGE_INTENT_PATTERN =
+  /(改成|改为|改用|换成|换为|不想使用|不要使用|不使用|重构|重写|重新设计|重新规划|新增|添加|删除|移除|迁移|升级|替换)/i;
 
 const EXPLICIT_ORCHESTRATE_PATTERNS: readonly RoutePattern[] = [
   [/(实现|开发|编写|创建|构建|build|implement|create|develop)/i, '开发任务'],
@@ -93,7 +108,32 @@ const EXPLICIT_ORCHESTRATE_PATTERNS: readonly RoutePattern[] = [
   ],
   [/(修改|更改|改动|编辑|改一下|edit|change|update)/i, '修改任务'],
   [/^(重新|再来|再试|重做|重新来|重新做|重新开始|redo|try again)/i, '重新执行指令'],
+  [TASK_EXECUTION_COMMAND_PATTERN, '任务推进/完成指令'],
+  [PLAN_CHANGE_INTENT_PATTERN, '方案/技术栈变更指令'],
 ];
+
+/** 是否明确的「继续执行/完成现有任务」指令（可复用工作区已有规划产物的前提）。 */
+export function isTaskExecutionCommandIntent(userIntent: string): boolean {
+  return TASK_EXECUTION_COMMAND_PATTERN.test(userIntent.trim());
+}
+
+/** 是否包含修改现有方案 / 换技术栈 / 新需求 的意图（此时不得直接接管旧规划）。 */
+export function hasPlanChangeIntent(userIntent: string): boolean {
+  return PLAN_CHANGE_INTENT_PATTERN.test(userIntent.trim());
+}
+
+/**
+ * 是否允许 PM1 直接接管工作区已有 spec/plan/tasks（跳过重新规划）。
+ * 只有明确执行现有任务或 resume 续接，且不含换技术栈 / 新需求语义时才允许；
+ * 否则（如「不想用 Next.js，改用 Rust」）必须重新规划。
+ */
+export function shouldAdoptWorkspaceArtifactsForIntent(
+  userIntent: string,
+  options: { resume?: boolean } = {},
+): boolean {
+  if (hasPlanChangeIntent(userIntent)) return false;
+  return options.resume === true ? true : isTaskExecutionCommandIntent(userIntent);
+}
 
 const LIGHT_PATTERNS: readonly RoutePattern[] = [
   [
@@ -198,6 +238,14 @@ function classifyByRules(userIntent: string): RouteResult | null {
   }
 
   if (trimmed.length < MIN_ORCHESTRATE_LENGTH) {
+    const discussion = classifyDiscussionIntent(trimmed);
+    if (discussion.isDiscussion) {
+      return {
+        decision: 'discuss',
+        decisionSource: 'rule',
+        reason: discussion.reason,
+      };
+    }
     const explicit = matchRoutePattern(EXPLICIT_ORCHESTRATE_PATTERNS, trimmed, 'orchestrate');
     if (explicit) return explicit;
     const light = matchRoutePattern(LIGHT_PATTERNS, trimmed, 'light');
@@ -224,6 +272,17 @@ function classifyByRules(userIntent: string): RouteResult | null {
       decisionSource: 'rule',
       reason: '架构级/跨系统/高风险意图，需先澄清拷问',
       clarifyKind: 'ambiguous',
+    };
+  }
+
+  // 方案讨论优先于实施关键词：避免「讨论方案 / 如何实现 / 评估设计」直接触发
+  // reception→pm1→executor 实施链路。明确实施指令在 classifier 内已排除。
+  const discussion = classifyDiscussionIntent(trimmed);
+  if (discussion.isDiscussion) {
+    return {
+      decision: 'discuss',
+      decisionSource: 'rule',
+      reason: discussion.reason,
     };
   }
 
@@ -261,28 +320,48 @@ export interface RouteLlmContext {
   previousTaskSummary: string | null;
   /** 未完成任务数量（0 表示没有可续接的任务） */
   incompleteTaskCount: number;
+  /**
+   * 当前主对话的活跃历史（由 `buildReceptionConversationHistory` 生成）。
+   *
+   * 路由 / 改写都是辅助 LLM 单次调用，不共享会话模型的流式上下文；不注入这段
+   * 历史时，「刚才那个改一下」「对，就这样」在 2~3 轮后就会失去指代对象。
+   * 历史口径与普通会话一致（经过压缩边界投影），不再额外截取「最近 N 轮」。
+   */
+  conversationHistory?: string | null;
 }
 
 function buildContextBlock(context: RouteLlmContext | null): string {
   if (!context) {
     return '（无历史任务上下文）';
   }
+  const sections: string[] = [];
   if (context.incompleteTaskCount === 0 || !context.previousTaskSummary) {
-    return '当前没有未完成的历史任务。';
+    sections.push('当前没有未完成的历史任务。');
+  } else {
+    sections.push(
+      `当前有 ${context.incompleteTaskCount} 个未完成任务：\n${context.previousTaskSummary}`,
+    );
   }
-  return `当前有 ${context.incompleteTaskCount} 个未完成任务：\n${context.previousTaskSummary}`;
+  const conversationHistory = context.conversationHistory?.trim();
+  if (conversationHistory) {
+    sections.push(conversationHistory);
+  }
+  return sections.join('\n\n');
 }
 
 export const ROUTER_CLASSIFICATION_SYSTEM_PROMPT = `你是一个意图路由分类器。你需要根据用户输入**以及历史任务上下文**判断应该走哪条路径。
 
 分类规则：
+- DISCUSS：用户在讨论方案、评估设计、征询思路/建议/可行性，或单纯询问「如何实现/怎么设计/方案是否可行」，尚未要求立即动手改动。此时只做只读了解与方案讨论，不要触发实施或创建执行链；即使出现「方案/设计/实现」字样，只要没有明确实施指令也选 DISCUSS。
 - RESUME：用户想继续、接着、恢复上次未完成的任务。判断依据不只是"继续"等关键词，而是结合用户输入和历史任务上下文综合判断。例如：历史有未完成任务 + 用户说"上次的那个弄完它"、"还有没搞定的继续吧"、"接着来" → RESUME。但如果历史有未完成任务 + 用户提出了一个全新的、与上次任务无关的需求 → ORCHESTRATE。如果用户输入明确指向"继续做上次的事"但历史没有未完成任务 → ORCHESTRATE（当作新需求处理）。
 - DIRECT：只限问候、致谢、极简确认、简短进度确认。这类消息由接待层前台承接即可。
 - LIGHT：简单了解、解释、查看、只读检索或对比，留在 reception 轻量回答，不创建完整 handoff。明确修改、执行、部署或其他高风险意图不能选 LIGHT。
-- ORCHESTRATE：需要修改、执行、部署、开发、修 bug、重构、设计方案或其他高风险操作时交给团队下游层处理。新需求即使用户说了"继续"也走这里（因为与上次任务无关）。
+- ORCHESTRATE：用户**明确要求实施/修改/执行/部署/开发/修复**，或已确认开始动手时交给团队下游层处理。不要把「讨论/评估/如何实现/设计一个方案」判成 ORCHESTRATE。新需求即使用户说了"继续"也走这里（因为与上次任务无关）。
 - CLARIFY：核心目标缺失、自相矛盾、缺少用户专属输入，或无法确认是只读了解还是修改/执行任务时使用；可安全推断的细节仍由下游补全
 
 判断原则：
+- 出现「讨论 / 方案评估 / 可行性 / 建议 / 如何实现 / 怎么设计 / 先不实施」等表达且没有明确实施指令 → DISCUSS（不得创建实施 handoff）
+- 只有明确的实施指令（如「帮我实现 / 修复这个 bug / 开始实施 / 按这个方案落地 / 确认执行」）才选 ORCHESTRATE
 - 优先看历史上下文：有未完成任务 + 用户意图指向延续上次工作 → RESUME
 - 用户输入与上次任务明显无关（即使包含"继续"等词）→ ORCHESTRATE
 - 没有未完成任务时，即使匹配"继续"关键词 → ORCHESTRATE
@@ -290,7 +369,7 @@ export const ROUTER_CLASSIFICATION_SYSTEM_PROMPT = `你是一个意图路由分�
 - 明确修改/执行意图优先于 LIGHT；无法确认只读或修改意图时选 CLARIFY，不要猜测
 
 严格按以下格式输出：
-DECISION: RESUME|DIRECT|LIGHT|ORCHESTRATE|CLARIFY
+DECISION: DISCUSS|RESUME|DIRECT|LIGHT|ORCHESTRATE|CLARIFY
 REASON: <一句话理由>
 
 判定为 ORCHESTRATE 时追加一行：
@@ -298,6 +377,7 @@ ${DEPTH_OUTPUT_INSTRUCTION}`;
 
 function parseRouteDecision(raw: string): RouteDecision | null {
   const normalized = raw.toUpperCase();
+  if (normalized === 'DISCUSS') return 'discuss';
   if (normalized === 'RESUME') return 'resume';
   if (normalized === 'DIRECT') return 'direct';
   if (normalized === 'LIGHT') return 'light';
@@ -314,22 +394,63 @@ function hasExplicitLightIntent(userIntent: string): boolean {
   return LIGHT_PATTERNS.some(([pattern]) => pattern.test(userIntent.trim()));
 }
 
+/**
+ * 路由 LLM 不可用时的续接兜底：只认短续接指令（继续 / 接着 / 往下 / 恢复 / 重试…），
+ * 不接管带具体内容的新需求。命中后走 resume 路径：有可续接工作就创建续接
+ * handoff，没有则由 `tryResumePreviousWork` 回落为普通编排。
+ *
+ * orchestrator 也会用它在路由前做确定性续接，避免「继续」被 LLM 误判为 clarify。
+ */
+const RESUME_COMMAND_PATTERN =
+  /^(?:请)?(?:继续|接着|往下|恢复|重试|再试|重新试|重新来|重做|重新执行|重新开始)(?:吧|一下|执行|做|来|推进|完成|上次|刚才|之前|未完成|任务|工作|对话|会话|这个|那个|下去|当前|进度|的|一次|[!！。.…\s])*$/i;
+
+/**
+ * 续接信号（允许出现在长句里）：仅当历史存在可恢复工作且路由 LLM 不可用时，
+ * 用来避免把「上次那个弄完它」这类明确指向上一轮的输入误判成 clarify。
+ */
+const RESUME_CUE_PATTERN =
+  /(继续|接着|往下|恢复|重试|再试|重新试|重新来|重做|重新开始|刚才|上次|之前|未完成|做完|弄完|搞完)/i;
+
+export function isResumeCommandIntent(userIntent: string): boolean {
+  return RESUME_COMMAND_PATTERN.test(userIntent.trim());
+}
+
+function hasResumeCue(userIntent: string): boolean {
+  return RESUME_CUE_PATTERN.test(userIntent);
+}
+
 function buildLlmFallbackResult(
   userIntent: string,
   reason: string,
   llmRawOutput?: string,
+  llmError?: string,
+  context?: RouteLlmContext | null,
 ): RouteResult {
-  const decision = hasExplicitOrchestrateIntent(userIntent)
-    ? 'orchestrate'
-    : hasExplicitLightIntent(userIntent)
-      ? 'light'
-      : 'clarify';
+  const hasRecoverableWork = Boolean(
+    context && context.incompleteTaskCount > 0 && context.previousTaskSummary,
+  );
+  const discussion = classifyDiscussionIntent(userIntent);
+  const decision = discussion.isDiscussion
+    ? 'discuss'
+    : hasExplicitOrchestrateIntent(userIntent)
+      ? 'orchestrate'
+      : hasExplicitLightIntent(userIntent)
+        ? 'light'
+        : isResumeCommandIntent(userIntent)
+          ? 'resume'
+          : hasRecoverableWork && hasResumeCue(userIntent)
+            ? 'resume'
+            : 'clarify';
   const fallbackReason =
-    decision === 'orchestrate'
-      ? '检测到明确修改/执行或高风险意图，降级走编排'
-      : decision === 'light'
-        ? '检测到明确只读意图，降级走轻量回答'
-        : '未检测到明确只读或修改意图，要求补充目标';
+    decision === 'discuss'
+      ? '检测到方案讨论/咨询意图，降级留在只读讨论'
+      : decision === 'orchestrate'
+        ? '检测到明确修改/执行或高风险意图，降级走编排'
+        : decision === 'light'
+          ? '检测到明确只读意图，降级走轻量回答'
+          : decision === 'resume'
+            ? '检测到续接意图，降级走续接'
+            : '未检测到明确只读或修改意图，要求补充目标';
   // 降级路径没有可靠的模型深度输出，但只读决策仍恒为 L0；
   // orchestrate 回退到改动面规则，规则不确定时保持待定由编排层兜底。
   const orchestrationDepth = resolveLlmPathDepth(decision, userIntent, llmRawOutput ?? '');
@@ -339,6 +460,7 @@ function buildLlmFallbackResult(
     reason: `${reason}，${fallbackReason}`,
     ...(decision === 'clarify' ? { clarifyKind: 'ambiguous' as const } : {}),
     ...(llmRawOutput === undefined ? {} : { llmRawOutput }),
+    ...(llmError === undefined ? {} : { llmError }),
     ...(orchestrationDepth ? { orchestrationDepth } : {}),
   };
 }
@@ -369,29 +491,48 @@ export async function routeByLlm(
       }),
     ]);
 
-    const decisionMatch = /DECISION:\s*(RESUME|DIRECT|LIGHT|ORCHESTRATE|CLARIFY)/i.exec(output);
+    const decisionMatch = /DECISION:\s*(DISCUSS|RESUME|DIRECT|LIGHT|ORCHESTRATE|CLARIFY)/i.exec(
+      output,
+    );
     const reasonMatch = /REASON:\s*(.+)/i.exec(output);
 
     if (decisionMatch) {
       const raw = decisionMatch[1];
       const decision = raw ? parseRouteDecision(raw) : null;
       if (decision) {
-        const orchestrationDepth = resolveLlmPathDepth(decision, userIntent, output);
+        // 讨论保护优先于模型误判：模型把「讨论方案 / 如何实现」判成 ORCHESTRATE 时，
+        // 仍降回 DISCUSS，避免直接启动实施链路；明确实施指令不会被 classifier 命中。
+        const forcedDiscussion =
+          decision === 'orchestrate' && classifyDiscussionIntent(userIntent).isDiscussion;
+        const finalDecision = forcedDiscussion ? 'discuss' : decision;
+        const orchestrationDepth = resolveLlmPathDepth(finalDecision, userIntent, output);
         return {
-          decision,
+          decision: finalDecision,
           decisionSource: 'llm',
-          reason: reasonMatch?.[1]?.trim() ?? 'LLM 分类',
+          reason: forcedDiscussion
+            ? `${reasonMatch?.[1]?.trim() ?? 'LLM 分类'}（讨论保护：降级为 discuss）`
+            : (reasonMatch?.[1]?.trim() ?? 'LLM 分类'),
           llmRawOutput: output,
           ...(orchestrationDepth ? { orchestrationDepth } : {}),
         };
       }
     }
 
-    return buildLlmFallbackResult(userIntent, 'LLM 输出格式不匹配', output);
-  } catch (err) {
     return buildLlmFallbackResult(
       userIntent,
-      `LLM 路由失败（${err instanceof Error ? err.message : 'unknown'}）`,
+      'LLM 输出格式不匹配',
+      output,
+      'LLM 输出格式不匹配',
+      context,
+    );
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'unknown';
+    return buildLlmFallbackResult(
+      userIntent,
+      `LLM 路由失败（${message}）`,
+      undefined,
+      message,
+      context,
     );
   } finally {
     clearTimeout(timeout);

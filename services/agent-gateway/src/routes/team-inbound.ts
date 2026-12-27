@@ -189,6 +189,7 @@ export async function teamInboundRoutes(app: FastifyInstance): Promise<void> {
                 answer,
                 answeredAt,
                 questionId,
+                sessionId,
                 status: 'answered',
                 userId: user.sub,
               });
@@ -311,6 +312,7 @@ export async function teamInboundRoutes(app: FastifyInstance): Promise<void> {
         const resolved = resolveClarificationEscalationRequest({
           answeredAt: body.answeredAt ?? Date.now(),
           questionId,
+          sessionId,
           status: 'dismissed',
           userId: user.sub,
         });

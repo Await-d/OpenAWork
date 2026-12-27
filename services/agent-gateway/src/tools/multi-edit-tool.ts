@@ -27,6 +27,7 @@ import {
   assertFileWriteBaseline,
   recordFileBaseline,
 } from '../session/session-file-conflict-guard.js';
+import { assertExecutorWriteAllowed } from '../session/executor-write-scope-guard.js';
 import { hasReadEvidenceForPath } from './edit-tools.js';
 import {
   formatReadEvidenceMissingMessage,
@@ -101,6 +102,7 @@ export function createMultiEditTool(
     timeout: 15000,
     execute: async (input) => {
       const safePath = assertEditableWorkspacePath(sessionId, input.filePath);
+      assertExecutorWriteAllowed({ sessionId, filePath: safePath });
 
       if (!input.edits || input.edits.length === 0) {
         throw new Error('At least one edit is required.');

@@ -1028,6 +1028,203 @@ describe('POST /team/handoffs/:handoffId/review-actions/:action', () => {
     }
   });
 
+  it('return-to-c 连续调用不会重复创建第二条 pm1 handoff', async () => {
+    const app = await buildApp();
+    try {
+      const PM1_SESSION_ID = 's-review-pm1-idem';
+      seedSession(PM1_SESSION_ID, USER_ID, {
+        roleLayer: 'pm1',
+        teamParentSessionId: FROM_SESSION_ID,
+      });
+      const PM2_SESSION_ID = 's-review-pm2-idem';
+      seedSession(PM2_SESSION_ID, USER_ID, {
+        roleLayer: 'pm2',
+        teamParentSessionId: PM1_SESSION_ID,
+      });
+
+      const upstream = store.createHandoff({
+        userId: USER_ID,
+        fromSessionId: FROM_SESSION_ID,
+        fromRoleLayer: 'reception',
+        toRoleLayer: 'pm1',
+        payload: { sourceIntent: '幂等需求' },
+      });
+      dbModule.sqliteRun(
+        `UPDATE handoff_records
+            SET to_session_id = ?, state = 'completed'
+          WHERE id = ?`,
+        [PM1_SESSION_ID, upstream.id],
+      );
+
+      const created = store.createHandoff({
+        userId: USER_ID,
+        fromSessionId: PM1_SESSION_ID,
+        fromRoleLayer: 'pm1',
+        toRoleLayer: 'pm2',
+      });
+      store.claimHandoff({ handoffId: created.id, claimToken: 'tok-review-idem' });
+      store.startHandoff({
+        handoffId: created.id,
+        claimToken: 'tok-review-idem',
+        toSessionId: PM2_SESSION_ID,
+      });
+      dbModule.sqliteRun(
+        `UPDATE handoff_records
+            SET state = 'failed', failure_reason = 'Spec Review 未通过'
+          WHERE id = ?`,
+        [created.id],
+      );
+
+      const first = await app.inject({
+        method: 'POST',
+        url: `/team/handoffs/${created.id}/review-actions/return-to-c`,
+        headers: { authorization: bearer(app) },
+      });
+      expect(first.statusCode).toBe(200);
+      const firstBody = first.json() as { createdHandoffId: string };
+      const replayCountAfterFirst = dbModule.sqliteGet<{ count: number }>(
+        `SELECT COUNT(*) AS count
+           FROM handoff_records
+          WHERE user_id = ?
+            AND idempotency_key = ?`,
+        [USER_ID, `review-return-to-c:${created.id}`],
+      );
+      expect(replayCountAfterFirst?.count).toBe(1);
+
+      const messagesAfterFirst = dbModule.sqliteGet<{ count: number }>(
+        'SELECT COUNT(*) AS count FROM message_v2 WHERE session_id = ?',
+        [PM2_SESSION_ID],
+      );
+
+      const second = await app.inject({
+        method: 'POST',
+        url: `/team/handoffs/${created.id}/review-actions/return-to-c`,
+        headers: { authorization: bearer(app) },
+      });
+      expect([200, 409]).toContain(second.statusCode);
+      if (second.statusCode === 200) {
+        expect((second.json() as { createdHandoffId: string }).createdHandoffId).toBe(
+          firstBody.createdHandoffId,
+        );
+      }
+
+      const replayCountAfterSecond = dbModule.sqliteGet<{ count: number }>(
+        `SELECT COUNT(*) AS count
+           FROM handoff_records
+          WHERE user_id = ?
+            AND idempotency_key = ?`,
+        [USER_ID, `review-return-to-c:${created.id}`],
+      );
+      expect(replayCountAfterSecond?.count).toBe(1);
+
+      const messagesAfterSecond = dbModule.sqliteGet<{ count: number }>(
+        'SELECT COUNT(*) AS count FROM message_v2 WHERE session_id = ?',
+        [PM2_SESSION_ID],
+      );
+      expect(messagesAfterSecond?.count).toBe(messagesAfterFirst?.count);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('非 failed 状态的 pm2 handoff 调用 return-to-c / escalate-to-user 返回 409 且无副作用', async () => {
+    const app = await buildApp();
+    try {
+      for (const state of ['running', 'completed'] as const) {
+        for (const action of ['return-to-c', 'escalate-to-user'] as const) {
+          const suffix = `${state}-${action}`;
+          const PM1_SESSION_ID = `s-review-pm1-${suffix}`;
+          seedSession(PM1_SESSION_ID, USER_ID, {
+            roleLayer: 'pm1',
+            teamParentSessionId: FROM_SESSION_ID,
+          });
+          const PM2_SESSION_ID = `s-review-pm2-${suffix}`;
+          seedSession(PM2_SESSION_ID, USER_ID, {
+            roleLayer: 'pm2',
+            teamParentSessionId: PM1_SESSION_ID,
+          });
+
+          const upstream = store.createHandoff({
+            userId: USER_ID,
+            fromSessionId: FROM_SESSION_ID,
+            fromRoleLayer: 'reception',
+            toRoleLayer: 'pm1',
+            payload: { sourceIntent: `for-${suffix}` },
+          });
+          dbModule.sqliteRun(
+            `UPDATE handoff_records
+                SET to_session_id = ?, state = 'completed'
+              WHERE id = ?`,
+            [PM1_SESSION_ID, upstream.id],
+          );
+
+          const created = store.createHandoff({
+            userId: USER_ID,
+            fromSessionId: PM1_SESSION_ID,
+            fromRoleLayer: 'pm1',
+            toRoleLayer: 'pm2',
+          });
+          store.claimHandoff({ handoffId: created.id, claimToken: `tok-${suffix}` });
+          store.startHandoff({
+            handoffId: created.id,
+            claimToken: `tok-${suffix}`,
+            toSessionId: PM2_SESSION_ID,
+          });
+          if (state === 'completed') {
+            dbModule.sqliteRun(`UPDATE handoff_records SET state = 'completed' WHERE id = ?`, [
+              created.id,
+            ]);
+          }
+
+          const beforePayload = dbModule.sqliteGet<{ payload_json: string }>(
+            'SELECT payload_json FROM handoff_records WHERE id = ?',
+            [created.id],
+          )?.payload_json;
+          const beforeMessageCount = dbModule.sqliteGet<{ count: number }>(
+            'SELECT COUNT(*) AS count FROM message_v2 WHERE session_id = ?',
+            [PM2_SESSION_ID],
+          )?.count;
+          const beforeHandoffCount = dbModule.sqliteGet<{ count: number }>(
+            'SELECT COUNT(*) AS count FROM handoff_records WHERE user_id = ?',
+            [USER_ID],
+          )?.count;
+
+          const res = await app.inject({
+            method: 'POST',
+            url: `/team/handoffs/${created.id}/review-actions/${action}`,
+            headers: { authorization: bearer(app) },
+          });
+
+          expect(res.statusCode).toBe(409);
+          expect(res.json()).toMatchObject({
+            code:
+              action === 'return-to-c'
+                ? 'team_handoff_cannot_return_to_pm1'
+                : 'team_handoff_cannot_escalate_to_user',
+          });
+
+          const afterPayload = dbModule.sqliteGet<{ payload_json: string }>(
+            'SELECT payload_json FROM handoff_records WHERE id = ?',
+            [created.id],
+          )?.payload_json;
+          expect(afterPayload).toBe(beforePayload);
+          const afterMessageCount = dbModule.sqliteGet<{ count: number }>(
+            'SELECT COUNT(*) AS count FROM message_v2 WHERE session_id = ?',
+            [PM2_SESSION_ID],
+          )?.count;
+          expect(afterMessageCount).toBe(beforeMessageCount);
+          const afterHandoffCount = dbModule.sqliteGet<{ count: number }>(
+            'SELECT COUNT(*) AS count FROM handoff_records WHERE user_id = ?',
+            [USER_ID],
+          )?.count;
+          expect(afterHandoffCount).toBe(beforeHandoffCount);
+        }
+      }
+    } finally {
+      await app.close();
+    }
+  });
+
   it('escalate-to-user 会返回已标记 handled 的 pm2 handoff preview', async () => {
     const app = await buildApp();
     try {
@@ -1141,17 +1338,21 @@ describe('POST /team/sessions/:sessionId/pause-all', () => {
         limitReached: false,
         omittedSessionCount: 0,
         pausedHandoffCount: 2,
-        pausedSessionCount: 1,
+        pausedSessionCount: 2,
         sessionLimit: 200,
         sessionMaxDepth: 16,
         sessionId: FROM_SESSION_ID,
         truncated: false,
       });
 
-      const rootRow = dbModule.sqliteGet<{ paused: number; paused_at: string | null }>(
-        `SELECT paused, paused_at FROM sessions WHERE id = ?`,
-        [FROM_SESSION_ID],
-      );
+      const rootRow = dbModule.sqliteGet<{
+        paused: number;
+        paused_at: string | null;
+        paused_by_user_id: string | null;
+        pause_reason: string | null;
+      }>(`SELECT paused, paused_at, paused_by_user_id, pause_reason FROM sessions WHERE id = ?`, [
+        FROM_SESSION_ID,
+      ]);
       const childRow = dbModule.sqliteGet<{
         paused: number;
         paused_at: string | null;
@@ -1164,9 +1365,11 @@ describe('POST /team/sessions/:sessionId/pause-all', () => {
         [PM1_SESSION_ID],
       );
       expect(rootRow).toMatchObject({
-        paused: 0,
-        paused_at: null,
+        paused: 1,
+        paused_by_user_id: USER_ID,
+        pause_reason: 'network-degraded',
       });
+      expect(typeof rootRow?.paused_at).toBe('string');
       expect(childRow).toMatchObject({
         paused: 1,
         paused_by_user_id: USER_ID,
@@ -1255,6 +1458,76 @@ describe('POST /team/sessions/:sessionId/pause-all', () => {
     }
   });
 
+  it('reception 根会话自己在流式回答时：暂停全部标 paused 并注入 pause_signal，恢复全部唤醒续跑', async () => {
+    const app = await buildApp();
+    const cancellation = await import('../../routes/stream-cancellation.js');
+    const rootReservation = cancellation.reserveInFlightStreamRequest({
+      clientRequestId: 'pause-all-root-stream',
+      sessionId: FROM_SESSION_ID,
+      userId: USER_ID,
+    });
+    try {
+      const pauseRes = await app.inject({
+        method: 'POST',
+        url: `/team/sessions/${FROM_SESSION_ID}/pause-all`,
+        headers: { authorization: bearer(app) },
+        payload: { reason: 'root-stream-running' },
+      });
+      expect(pauseRes.statusCode).toBe(200);
+      expect(pauseRes.json()).toMatchObject({
+        pausedHandoffCount: 0,
+        pausedSessionCount: 1,
+      });
+      const rootRow = dbModule.sqliteGet<{ paused: number }>(
+        `SELECT paused FROM sessions WHERE id = ?`,
+        [FROM_SESSION_ID],
+      );
+      expect(rootRow?.paused).toBe(1);
+      const pauseInbound = dbModule.sqliteGet<{ message_type: string; payload_json: string }>(
+        `SELECT message_type, payload_json FROM session_inbound_messages
+          WHERE to_session_id = ?
+          ORDER BY rowid DESC
+          LIMIT 1`,
+        [FROM_SESSION_ID],
+      );
+      expect(pauseInbound?.message_type).toBe('pause_signal');
+      expect(JSON.parse(pauseInbound?.payload_json ?? '{}')).toMatchObject({
+        action: 'pause',
+        reason: 'root-stream-running',
+      });
+
+      const resumeRes = await app.inject({
+        method: 'POST',
+        url: `/team/sessions/${FROM_SESSION_ID}/resume-all`,
+        headers: { authorization: bearer(app) },
+      });
+      expect(resumeRes.statusCode).toBe(200);
+      const resumedRow = dbModule.sqliteGet<{ paused: number }>(
+        `SELECT paused FROM sessions WHERE id = ?`,
+        [FROM_SESSION_ID],
+      );
+      expect(resumedRow?.paused).toBe(0);
+      const resumeInbound = dbModule.sqliteGet<{ message_type: string; payload_json: string }>(
+        `SELECT message_type, payload_json FROM session_inbound_messages
+          WHERE to_session_id = ?
+          ORDER BY rowid DESC
+          LIMIT 1`,
+        [FROM_SESSION_ID],
+      );
+      expect(resumeInbound?.message_type).toBe('resume_signal');
+      expect(JSON.parse(resumeInbound?.payload_json ?? '{}')).toMatchObject({
+        action: 'resume',
+      });
+    } finally {
+      cancellation.clearInFlightStreamRequest({
+        clientRequestId: 'pause-all-root-stream',
+        execution: rootReservation.execution,
+        sessionId: FROM_SESSION_ID,
+      });
+      await app.close();
+    }
+  });
+
   it('会在暂停范围超过会话数量限制时显式返回截断状态', async () => {
     const app = await buildApp();
     try {
@@ -1277,7 +1550,7 @@ describe('POST /team/sessions/:sessionId/pause-all', () => {
         depthLimitReached: false,
         limitReached: true,
         omittedSessionCount: 1,
-        pausedSessionCount: 199,
+        pausedSessionCount: 200,
         sessionLimit: 200,
         sessionMaxDepth: 16,
         truncated: true,

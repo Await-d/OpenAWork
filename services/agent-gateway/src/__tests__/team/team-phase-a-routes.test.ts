@@ -73,6 +73,7 @@ beforeAll(async () => {
 
 beforeEach(() => {
   // 清理表（ON DELETE CASCADE 会带走 personas / force-apply 事件 / 工作区）
+  dbModule.sqliteRun('DELETE FROM team_converge_results', []);
   dbModule.sqliteRun('DELETE FROM users', []);
   seedUser(USER_ID, 'team-a@example.com');
   seedTeamWorkspace(TEAM_WORKSPACE_ID, USER_ID);
@@ -965,6 +966,63 @@ describe('GET/POST /team/workspaces/:id/knowledge', () => {
     }
   });
 
+  it('POST 遇到其它团队工作区的同 key 记忆时允许在当前工作区新建（模板固定 key 可在多个工作区初始化）', async () => {
+    const app = await buildApp();
+    try {
+      seedTeamWorkspace('tw-002', USER_ID);
+      dbModule.sqliteRun(
+        `INSERT INTO memories
+          (id, user_id, type, key, value, source, confidence, priority, workspace_root, team_workspace_id, enabled, created_at, updated_at, scope_type, scope_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 1, datetime('now'), datetime('now'), 'team', ?)`,
+        [
+          'other-workspace-memory-1',
+          USER_ID,
+          'project_context',
+          'resource-agent-template:agents',
+          '其它工作区已初始化的 AGENTS 模板。',
+          'api',
+          1,
+          70,
+          'tw-002',
+          'tw-002',
+        ],
+      );
+
+      const res = await app.inject({
+        method: 'POST',
+        url: `/team/workspaces/${TEAM_WORKSPACE_ID}/knowledge`,
+        headers: { authorization: bearer(app) },
+        payload: {
+          key: 'resource-agent-template:agents',
+          type: 'project_context',
+          source: 'api',
+          confidence: 1,
+          priority: 70,
+          roleLayers: null,
+          value: '新工作区的 AGENTS 模板。',
+        },
+      });
+
+      expect(res.statusCode).toBe(201);
+      const body = res.json() as {
+        created: boolean;
+        knowledge: { teamWorkspaceId: string; key: string };
+      };
+      expect(body.created).toBe(true);
+      expect(body.knowledge.teamWorkspaceId).toBe(TEAM_WORKSPACE_ID);
+
+      // 另一个工作区的同名记忆不受影响（不是改绑，而是在当前作用域新建）。
+      const other = dbModule.sqliteGet<{ team_workspace_id: string | null; value: string }>(
+        'SELECT team_workspace_id, value FROM memories WHERE id = ?',
+        ['other-workspace-memory-1'],
+      );
+      expect(other?.team_workspace_id).toBe('tw-002');
+      expect(other?.value).toContain('其它工作区');
+    } finally {
+      await app.close();
+    }
+  });
+
   it('POST 工作区知识命中安全扫描时返回结构化 400', async () => {
     const app = await buildApp();
     try {
@@ -1390,6 +1448,133 @@ describe('GET /team/constitution-templates / soul-defaults', () => {
       ]);
     } finally {
       await app.close();
+    }
+  });
+});
+
+describe('POST /team/sessions/:sessionId/converge', () => {
+  function seedConvergeSession(input: {
+    sessionId: string;
+    userId: string;
+    teamWorkspaceId: string;
+    workspaceRoot: string;
+  }): void {
+    dbModule.sqliteRun(
+      `INSERT INTO sessions (id, user_id, title, metadata_json)
+       VALUES (?, ?, '团队会话', ?)`,
+      [
+        input.sessionId,
+        input.userId,
+        JSON.stringify({
+          teamWorkspaceId: input.teamWorkspaceId,
+          workingDirectory: input.workspaceRoot,
+        }),
+      ],
+    );
+  }
+
+  it('其它用户不能对他人会话执行 converge，且不新增评估结果', async () => {
+    const app = await buildApp();
+    const workspaceRoot = mkdtempSync(join(tmpdir(), 'openawork-converge-owner-'));
+    try {
+      mkdirSync(join(workspaceRoot, '.agentdocs'), { recursive: true });
+      writeFileSync(join(workspaceRoot, '.agentdocs', 'spec.md'), '# Spec\n', 'utf8');
+      const sessionId = 's-converge-owner';
+      seedConvergeSession({
+        sessionId,
+        userId: USER_ID,
+        teamWorkspaceId: TEAM_WORKSPACE_ID,
+        workspaceRoot,
+      });
+      const otherUserId = 'u-team-converge-b';
+      seedUser(otherUserId, 'team-converge-b@example.com');
+
+      const res = await app.inject({
+        method: 'POST',
+        url: `/team/sessions/${sessionId}/converge`,
+        headers: { authorization: bearer(app, otherUserId) },
+      });
+
+      expect(res.statusCode).toBe(404);
+      const count = dbModule.sqliteGet<{ count: number }>(
+        'SELECT COUNT(*) AS count FROM team_converge_results WHERE session_id = ?',
+        [sessionId],
+      );
+      expect(count?.count).toBe(0);
+    } finally {
+      await app.close();
+      rmSync(workspaceRoot, { force: true, recursive: true });
+    }
+  });
+
+  it('会话关联的团队工作区不属于当前用户时拒绝 converge 且不写评估结果', async () => {
+    const app = await buildApp();
+    const workspaceRoot = mkdtempSync(join(tmpdir(), 'openawork-converge-ws-'));
+    try {
+      const otherWorkspaceId = 'tw-converge-other-owner';
+      const otherUserId = 'u-team-converge-ws-owner';
+      seedUser(otherUserId, 'team-converge-ws@example.com');
+      seedTeamWorkspace(otherWorkspaceId, otherUserId);
+      const sessionId = 's-converge-foreign-workspace';
+      seedConvergeSession({
+        sessionId,
+        userId: USER_ID,
+        teamWorkspaceId: otherWorkspaceId,
+        workspaceRoot,
+      });
+
+      const res = await app.inject({
+        method: 'POST',
+        url: `/team/sessions/${sessionId}/converge`,
+        headers: { authorization: bearer(app) },
+      });
+
+      expect(res.statusCode).toBe(404);
+      const count = dbModule.sqliteGet<{ count: number }>(
+        'SELECT COUNT(*) AS count FROM team_converge_results WHERE session_id = ?',
+        [sessionId],
+      );
+      expect(count?.count).toBe(0);
+    } finally {
+      await app.close();
+      rmSync(workspaceRoot, { force: true, recursive: true });
+    }
+  });
+
+  it('会话所有者可以执行 converge 并记录评估结果', async () => {
+    const app = await buildApp();
+    const workspaceRoot = mkdtempSync(join(tmpdir(), 'openawork-converge-ok-'));
+    try {
+      mkdirSync(join(workspaceRoot, '.agentdocs'), { recursive: true });
+      writeFileSync(join(workspaceRoot, '.agentdocs', 'spec.md'), '# Spec\n', 'utf8');
+      const sessionId = 's-converge-owner-ok';
+      seedConvergeSession({
+        sessionId,
+        userId: USER_ID,
+        teamWorkspaceId: TEAM_WORKSPACE_ID,
+        workspaceRoot,
+      });
+
+      const res = await app.inject({
+        method: 'POST',
+        url: `/team/sessions/${sessionId}/converge`,
+        headers: { authorization: bearer(app) },
+      });
+
+      expect(res.statusCode).toBe(200);
+      const body = res.json() as { evaluatedArtifacts: string[] };
+      expect(body.evaluatedArtifacts).toContain('.agentdocs/spec.md');
+      const row = dbModule.sqliteGet<{ team_workspace_id: string; session_id: string }>(
+        'SELECT team_workspace_id, session_id FROM team_converge_results WHERE session_id = ?',
+        [sessionId],
+      );
+      expect(row).toMatchObject({
+        team_workspace_id: TEAM_WORKSPACE_ID,
+        session_id: sessionId,
+      });
+    } finally {
+      await app.close();
+      rmSync(workspaceRoot, { force: true, recursive: true });
     }
   });
 });

@@ -24,6 +24,7 @@ import { posix } from 'node:path';
 import { z } from 'zod';
 import { DEFAULT_FIXED_TEAM_MEMBER_SLOTS, TEAM_RUNTIME_LAYER_ORDER } from '@openAwork/shared';
 import type { FixedTeamMemberSlot, TeamMemberSpecialty, TeamRuntimeLayer } from '@openAwork/shared';
+import { findSharedWorkspacePaths } from './shared-workspace-files.js';
 
 export const TASK_KINDS = ['build', 'fix', 'refactor', 'review', 'verify', 'docs'] as const;
 export type TaskKind = (typeof TASK_KINDS)[number];
@@ -113,12 +114,21 @@ export interface ParsedTaskFileEntry {
 export interface ParsedTaskLine {
   taskId: string;
   parallel: boolean;
+  /** 任务行勾选状态：`- [x] T001` 视为工作区已声明完成，PM2 重派时可跳过/复用。 */
+  completed?: boolean;
   story: string | null;
   explicitProfile: TaskProfile | null;
   title: string;
   priority: 'high' | 'medium' | 'low';
   fileEntries: ParsedTaskFileEntry[];
   deps?: string[];
+  /**
+   * 任务行是否显式声明过依赖（`[DEPS:T001]`，以及表示「无依赖」的 `[DEPS:无]`）。
+   *
+   * 旧版任务没有该标记时依赖 `lastNonParallelHandoffId` 兜底串行；显式写
+   * `[DEPS:无]` 表示规划层确认该任务无前置依赖，不应再被旧版兜底串行化。
+   */
+  depsExplicit?: boolean;
   /**
    * 当前任务明确负责的文件 / 模块路径。
    * 优先来自任务块的 `Create/Modify/Test` 清单；标题里的 bracket 路径作兜底。
@@ -232,10 +242,27 @@ function cloneAssignedMember(slot: FixedTeamMemberSlot): AssignedMember {
   };
 }
 
+/**
+ * 去掉任务文本里的文件路径（含 `[a/b.ts, ...]` 文件清单）再参与专长关键词匹配。
+ *
+ * 任务 goal 通常以路径清单开头，其中 `/tests/`、`docs/verification/`、`migrations/`
+ * 会让每个任务同时命中 qa / docs / data；不剥离就会盖过显式 `[KIND]` / `[SURFACE]`，
+ * 把所有任务吸给同一个成员（历史上全部落到 DevOps / QA）。
+ */
+function stripFilePathsForSpecialtyText(text: string): string {
+  return text
+    .replace(/\[[^\]\n]*\]/g, (segment) => {
+      return extractComparablePathsFromText(segment).length > 0 ? ' ' : segment;
+    })
+    .replace(/(?:[A-Za-z0-9._-]+\/)+[A-Za-z0-9._-]+\.[A-Za-z0-9._-]+/g, ' ');
+}
+
 function collectTextSpecialtyPreferences(
   parts: Array<string | null | undefined>,
 ): TeamMemberSpecialty[] {
-  const texts = normalizeTaskText(parts);
+  const texts = normalizeTaskText(
+    parts.map((part) => (typeof part === 'string' ? stripFilePathsForSpecialtyText(part) : part)),
+  );
   const preferences: TeamMemberSpecialty[] = [];
   for (const [specialty, patterns] of TEXT_SPECIALTY_KEYWORDS) {
     if (texts.some((part) => patterns.some((pattern) => pattern.test(part.text)))) {
@@ -245,46 +272,47 @@ function collectTextSpecialtyPreferences(
   return preferences;
 }
 
-function dedupeSpecialties(values: readonly TeamMemberSpecialty[]): TeamMemberSpecialty[] {
-  const seen = new Set<TeamMemberSpecialty>();
-  const result: TeamMemberSpecialty[] = [];
-  for (const value of values) {
-    if (seen.has(value)) continue;
-    seen.add(value);
-    result.push(value);
-  }
-  return result;
-}
-
-function buildSpecialtyPreferences(input: {
+function buildSpecialtyScores(input: {
   context?: string | null;
   goal: string;
   profile: TaskProfile;
   story?: string | null;
-}): TeamMemberSpecialty[] {
-  return dedupeSpecialties([
-    ...collectTextSpecialtyPreferences([input.goal, input.story ?? null, input.context ?? null]),
-    ...KIND_SPECIALTY_PREFERENCES[input.profile.kind],
-    ...SURFACE_SPECIALTY_PREFERENCES[input.profile.surface],
-  ]);
+}): Map<TeamMemberSpecialty, number> {
+  const scores = new Map<TeamMemberSpecialty, number>();
+  const addList = (values: readonly TeamMemberSpecialty[], weight: number): void => {
+    values.forEach((value, index) => {
+      scores.set(value, Math.max(scores.get(value) ?? 0, weight - index));
+    });
+  };
+  // 显式 `[KIND]` / `[SURFACE]` 是第一判据；任务描述里的专长关键词只作为次级修正，
+  // 避免「实现后端接口并补测试」这类正常描述把任务抢给 QA。
+  // `context` 是整份 spec/plan 共享文本，对所有任务都相同，不参与匹配。
+  // review 的预置专项（code-review / quality）只是兜底：任务文本明确指向「安全 / 性能」
+  // 这类专项审查时应由专项成员接手，所以它的基准权重低于文本命中分。
+  addList(
+    KIND_SPECIALTY_PREFERENCES[input.profile.kind],
+    input.profile.kind === 'review' ? 10 : 50,
+  );
+  addList(SURFACE_SPECIALTY_PREFERENCES[input.profile.surface], 40);
+  for (const specialty of collectTextSpecialtyPreferences([input.goal, input.story ?? null])) {
+    scores.set(specialty, (scores.get(specialty) ?? 0) + 15);
+  }
+  return scores;
 }
 
 function scoreMemberSlot(input: {
   slot: FixedTeamMemberSlot;
-  preferredSpecialties: readonly TeamMemberSpecialty[];
+  specialtyScores: ReadonlyMap<TeamMemberSpecialty, number>;
   targetLayer: TeamRuntimeLayer;
-  /** 已小写化的任务文本（goal / story / context），用于成员自定义路由关键词匹配。 */
+  /** 已剥离路径并小写化的任务文本（goal / story），用于成员自定义路由关键词匹配。 */
   taskTexts: readonly string[];
 }): number {
   let score = input.slot.layer === input.targetLayer ? 100 : 0;
-  const specialtyIndex = input.preferredSpecialties.indexOf(input.slot.specialty);
-  if (specialtyIndex >= 0) {
-    score += 60 - specialtyIndex;
-  }
+  score += input.specialtyScores.get(input.slot.specialty) ?? 0;
   // 动态识别：成员自填的 routingKeywords 命中任务文本时加分。让自定义角色
   // （specialty='custom' 不在预置关键词表里）也能被「上游」按专长动态匹配到。
   // 用户显式声明的关键词是强信号：每命中一个 +40（封顶 +120），命中 2 个即可
-  // 盖过预置 specialty 匹配（最高 +60），从而把"明确擅长此事"的角色排到最前。
+  // 盖过预置 specialty 匹配（最高 +50），从而把"明确擅长此事"的角色排到最前。
   const keywords = input.slot.routingKeywords;
   if (keywords && keywords.length > 0 && input.taskTexts.length > 0) {
     let hits = 0;
@@ -307,27 +335,44 @@ export function resolveAssignedMember(input: {
   role: DispatchPackage['role'];
   roster?: FixedTeamMemberSlot[];
   story?: string | null;
+  /**
+   * 本轮已分配次数（按 personaKey 计数）。仅用于同等条件下的负载均衡，
+   * 不覆盖专长 / 优先级 / required 等更强信号，避免并行任务全部压在同一成员。
+   */
+  assignedCounts?: ReadonlyMap<string, number>;
 }): AssignedMember | undefined {
   const roster = input.roster?.filter((slot) => slot.layer === roleToTargetLayer(input.role)) ?? [];
   if (roster.length === 0) return undefined;
 
-  const preferredSpecialties = buildSpecialtyPreferences(input);
-  const taskTexts = [input.goal, input.story ?? null, input.context ?? null]
+  const specialtyScores = buildSpecialtyScores(input);
+  // 自定义成员的 routingKeywords 也只匹配任务目标本身（且剥离路径），避免整份 spec/plan
+  // 共享文本或文件路径里的通用词让某个自定义成员截胡所有任务。
+  const taskTexts = [input.goal, input.story ?? null]
     .filter((part): part is string => typeof part === 'string' && part.trim().length > 0)
-    .map((part) => part.toLowerCase());
+    .map((part) => stripFilePathsForSpecialtyText(part).toLowerCase())
+    .filter((part) => part.trim().length > 0);
   const [best] = roster
-    .map((slot, index) => ({
-      index,
-      score: scoreMemberSlot({
+    .map((slot, index) => {
+      const score = scoreMemberSlot({
         slot,
-        preferredSpecialties,
+        specialtyScores,
         targetLayer: roleToTargetLayer(input.role),
         taskTexts,
-      }),
-      slot,
-    }))
+      });
+      const load = input.assignedCounts?.get(slot.personaKey) ?? 0;
+      return {
+        index,
+        score,
+        // 小额度负载均衡：只压过 1~4 分的相近候选（如 surface 列表顺序差异），
+        // 不覆盖专长关键词（≥15）等强信号。封顶避免长期饿死高分成员。
+        adjustedScore: score - Math.min(load, 2) * 2,
+        slot,
+      };
+    })
     .sort((left, right) => {
-      if (right.score !== left.score) return right.score - left.score;
+      if (right.adjustedScore !== left.adjustedScore) {
+        return right.adjustedScore - left.adjustedScore;
+      }
       // 同分时按派发优先级（high > normal > low）排序。
       const pr = (s: FixedTeamMemberSlot): number =>
         s.dispatchPriority === 'high' ? 2 : s.dispatchPriority === 'low' ? 0 : 1;
@@ -335,6 +380,10 @@ export function resolveAssignedMember(input: {
       if (Number(right.slot.required) !== Number(left.slot.required)) {
         return Number(right.slot.required) - Number(left.slot.required);
       }
+      const loadOf = (slot: FixedTeamMemberSlot): number =>
+        input.assignedCounts?.get(slot.personaKey) ?? 0;
+      const loadDiff = loadOf(left.slot) - loadOf(right.slot);
+      if (loadDiff !== 0) return loadDiff;
       return left.index - right.index;
     });
 
@@ -604,11 +653,12 @@ export function buildTaskProfilePromptFragment(profile: TaskProfile): string {
 export function parseTaskLine(line: string): ParsedTaskLine | null {
   const trimmed = line.trim();
   // 匹配 `- [ ] T001` 或 `- [x] T001`
-  const taskMatch = /^-\s*\[[ x]\]\s*(T\d+)\s*(.*)$/i.exec(trimmed);
+  const taskMatch = /^-\s*\[([ xX])\]\s*(T\d+)\s*(.*)$/i.exec(trimmed);
   if (!taskMatch) return null;
 
-  const taskId = (taskMatch[1] ?? '').toUpperCase();
-  const rest = taskMatch[2] ?? '';
+  const completed = (taskMatch[1] ?? '').trim().toLowerCase() === 'x';
+  const taskId = (taskMatch[2] ?? '').toUpperCase();
+  const rest = taskMatch[3] ?? '';
 
   const parallel = /\[P\]/i.test(rest);
   const storyMatch = /\[(US\d+)\]/i.exec(rest);
@@ -617,9 +667,13 @@ export function parseTaskLine(line: string): ParsedTaskLine | null {
   const surfaceMatch = /\[SURFACE:([A-Z-]+)\]/i.exec(rest);
   const explicitProfile = parseExplicitTaskProfile(kindMatch?.[1], surfaceMatch?.[1]);
   const dependencyMarkers = [...rest.matchAll(/\[DEPS:([^\]]*)\]/gi)];
-  const deps = dependencyMarkers.flatMap((match) =>
+  const emptyDepsPlaceholders = new Set(['无', '无依赖', 'NONE', 'N/A', 'NA', 'NIL', '-', '—']);
+  const rawDeps = dependencyMarkers.flatMap((match) =>
     (match[1] ?? '').split(',').map((value) => value.trim().toUpperCase()),
   );
+  // `[DEPS:无]` / `[DEPS:N/A]` 是模型表达「无前置依赖」的自然写法；等价于不写依赖。
+  // 但 `[DEPS:]`（空串）仍保留给校验器拒绝，避免静默吞掉无效依赖标记。
+  const deps = rawDeps.filter((value) => !emptyDepsPlaceholders.has(value));
 
   // 移除标记后剩余的就是标题
   const title = rest
@@ -638,11 +692,13 @@ export function parseTaskLine(line: string): ParsedTaskLine | null {
   return {
     taskId,
     parallel,
+    completed,
     story,
     explicitProfile,
     title,
     priority,
-    ...(dependencyMarkers.length > 0 ? { deps: [...new Set(deps)] } : {}),
+    ...(dependencyMarkers.length > 0 ? { depsExplicit: true } : {}),
+    ...(dependencyMarkers.length > 0 && deps.length > 0 ? { deps: [...new Set(deps)] } : {}),
     fileEntries: [],
     ownedPaths: extractComparablePathsFromText(title),
   };
@@ -723,9 +779,10 @@ export function validateParsedTasks(tasks: ParsedTaskLine[]): string[] {
     issues.push('tasks.md 中未找到任何任务');
     return issues;
   }
-  // 检测步骤性任务标题——这些词开头通常意味着把一个交付物拆成了多个子步骤
-  const stepVerbPattern =
-    /^(确认|调研|验证|检查|分析|对比|评估|梳理|整理|规划|设计.*规范|定义.*格式)/;
+  // 检测步骤性任务标题——这些词开头通常意味着把一个交付物拆成了多个子步骤。
+  // 「验证 / 对比」本身可以是独立可交付的 verify 任务（例如性能对比、回归验证），
+  // 不在此列；显式 KIND:verify / review 任务也不受该启发式限制。
+  const stepVerbPattern = /^(确认|调研|检查|分析|评估|梳理|整理|规划|设计.*规范|定义.*格式)/;
   for (const task of tasks) {
     if (!isStructuredTaskTitle(task.title)) {
       issues.push(
@@ -735,10 +792,12 @@ export function validateParsedTasks(tasks: ParsedTaskLine[]): string[] {
     if (/^(未命名任务|待补充|todo|tbd|无标题|暂无)$/i.test(task.title.trim())) {
       issues.push(`${task.taskId} 任务标题过于模糊：${task.title}`);
     }
-    // 检测步骤性任务（如"确认文档格式""调研方案""验证报告"）
-    // 这些通常是拆分过细的信号——应合并到主任务中
+    // 检测步骤性任务（如"确认文档格式""调研方案"）
+    // 这些通常是拆分过细的信号——应合并到主任务
     const titleAfterPath = task.title.replace(/^\[[^\]]+\]\s*/, '');
-    if (stepVerbPattern.test(titleAfterPath)) {
+    const isVerificationTask =
+      task.explicitProfile?.kind === 'verify' || task.explicitProfile?.kind === 'review';
+    if (!isVerificationTask && stepVerbPattern.test(titleAfterPath)) {
       issues.push(
         `${task.taskId} 任务疑似拆分过细的子步骤（"${titleAfterPath}"）——应与主任务合并为一个完整可交付任务`,
       );
@@ -780,6 +839,7 @@ export function buildDispatchPackages(input: {
     return [];
   }
   const packages: DispatchPackage[] = [];
+  const assignmentCounts = new Map<string, number>();
   let lastNonParallelHandoffId: string | null = null;
 
   const cappedTasks =
@@ -795,7 +855,14 @@ export function buildDispatchPackages(input: {
         context: input.context,
         story: task.story,
       });
-    const role: DispatchPackage['role'] = taskProfile.kind === 'review' ? 'reviewer' : 'executor';
+    const taskWritesFiles = task.fileEntries.some(
+      (entry) => entry.kind === 'create' || entry.kind === 'modify',
+    );
+    // `KIND:review` 只有在纯只读审查时才派给 reviewer；如果任务声明了 Create/Modify
+    // 文件（典型是「盘点/形成基线文档」这类审计任务），reviewer 没有写工具，必须按
+    // executor 派发，否则 reviewer 会回报「无法评审（产物缺失）」并卡死下游依赖。
+    const role: DispatchPackage['role'] =
+      taskProfile.kind === 'review' && !taskWritesFiles ? 'reviewer' : 'executor';
     const toolsets: ToolsetCategory[] =
       role === 'reviewer'
         ? (input.reviewerToolsets ?? ['read', 'lsp', 'review'])
@@ -804,7 +871,12 @@ export function buildDispatchPackages(input: {
     const ownedPaths =
       task.ownedPaths.length > 0 ? task.ownedPaths : extractComparablePathsFromText(task.title);
     const dependsOn = new Set(task.deps ?? []);
-    if (task.deps === undefined && !task.parallel && lastNonParallelHandoffId) {
+    if (
+      task.deps === undefined &&
+      !task.parallel &&
+      !task.depsExplicit &&
+      lastNonParallelHandoffId
+    ) {
       dependsOn.add(lastNonParallelHandoffId);
     }
     for (const prev of packages) {
@@ -830,7 +902,14 @@ export function buildDispatchPackages(input: {
       role,
       roster: input.assignedMemberRoster,
       story: task.story,
+      assignedCounts: assignmentCounts,
     });
+    if (assignedMember) {
+      assignmentCounts.set(
+        assignedMember.personaKey,
+        (assignmentCounts.get(assignedMember.personaKey) ?? 0) + 1,
+      );
+    }
 
     const pkg: DispatchPackage = {
       goal: task.title,
@@ -857,5 +936,160 @@ export function buildDispatchPackages(input: {
     }
   }
 
+  appendParallelPeerContext(packages);
   return packages;
+}
+
+const MAX_DISPATCH_CONTEXT_CHARS = 8000;
+const MAX_PEER_CONTEXT_ENTRIES = 8;
+
+/**
+ * 给多个并行 executor 注入「同伴任务与文件边界」提示。
+ *
+ * 多代理并行时，每个成员只知道自己的任务，容易顺手改动共享配置 / 公共入口，
+ * 触发写冲突守卫导致返工。这里把同批其它执行任务的负责人、范围与依赖关系
+ * 压成一段短协作约定，让代理在动手前就知道哪些文件属于别人。
+ */
+function appendParallelPeerContext(packages: DispatchPackage[]): void {
+  const executorPackages = packages.filter((pkg) => pkg.role === 'executor');
+  if (executorPackages.length < 2) return;
+  for (const current of executorPackages) {
+    const currentTaskId = current.taskMarkers.taskId;
+    const peers = executorPackages.filter((pkg) => pkg.taskMarkers.taskId !== currentTaskId);
+    if (peers.length === 0) continue;
+    const remaining = MAX_DISPATCH_CONTEXT_CHARS - current.context.length;
+    if (remaining < 120) continue;
+    const lines = peers.slice(0, MAX_PEER_CONTEXT_ENTRIES).map((peer) => {
+      const owner = peer.assignedMember?.displayName?.trim() || '待分配成员';
+      const title = peer.goal.replace(/\s+/g, ' ').trim().slice(0, 90);
+      const relation = peer.dependsOn.includes(currentTaskId)
+        ? '依赖你的产出'
+        : current.dependsOn.includes(peer.taskMarkers.taskId)
+          ? '你需要等待它完成'
+          : '可并行';
+      const sharedPaths = findSharedWorkspacePaths(peer.ownedPaths);
+      const scope =
+        peer.ownedPaths.length > 0
+          ? `；负责：${peer.ownedPaths.slice(0, 4).join('、')}${
+              peer.ownedPaths.length > 4 ? ` 等 ${peer.ownedPaths.length} 项` : ''
+            }${
+              sharedPaths.length > 0 ? `（含共享文件：${sharedPaths.slice(0, 3).join('、')}）` : ''
+            }`
+          : '';
+      return `- ${peer.taskMarkers.taskId}（${owner}）：${title}（${relation}${scope}）`;
+    });
+    if (peers.length > MAX_PEER_CONTEXT_ENTRIES) {
+      lines.push(`- 另有 ${peers.length - MAX_PEER_CONTEXT_ENTRIES} 个执行任务`);
+    }
+    const ownShared = findSharedWorkspacePaths(current.ownedPaths);
+    const ownSharedLine =
+      ownShared.length > 0
+        ? `你负责的共享文件：${ownShared.slice(0, 4).join('、')}（请确保与其它任务的接线完整；其它并行任务不会修改这些文件）`
+        : null;
+    const peerBlock = [
+      '',
+      '',
+      `【并行协作约定】本轮共有 ${executorPackages.length} 个执行任务，请只修改自己负责的范围，避免覆盖同伴改动：`,
+      ...(ownSharedLine ? [ownSharedLine] : []),
+      ...lines,
+      '约束：写文件前先读取当前内容；若工具提示文件已被其他会话修改（file_changed_since_read），请重新读取后再修改，不要强行覆盖；只修改自己负责的文件。共享文件（package.json / lockfile / tsconfig / 路由与模块注册表 / index 入口等）由负责它的任务或最终集成收口任务统一修改，不得越界写入；确需修改职责外文件时，请在 submit_execution_result 的 summary/blockedReason 中说明原因并请求协调。',
+    ].join('\n');
+    const appended = peerBlock.slice(0, remaining);
+    current.context = `${current.context}${appended}`;
+  }
+}
+
+/**
+ * 自动补一个独立的只读评审任务（reviewer 层）。
+ *
+ * 规划层不一定产出纯只读 `KIND:review` 任务（verify / docs 任务需要写文件，只能由
+ * executor 承担），导致 reviewer 层虽然编制齐全却从未收到 handoff。这里在 PM2 派发
+ * 阶段兜底：只要本轮存在执行任务且没有 reviewer 任务，就追加一条依赖全部执行任务的
+ * 只读评审包，让 reviewer 层在所有 executor 完成后实际参与独立评审，随后再由 PM2
+ * 进行最终质量评审。
+ */
+export const INDEPENDENT_REVIEW_TASK_ID = 'T-REVIEW';
+
+export interface IndependentReviewTaskSummary {
+  taskId: string;
+  goal: string;
+}
+
+/** 直接根据已完成/待评审任务摘要构造独立评审包（供 PM2 runner 与质量评审兜底共用）。 */
+export function createIndependentReviewPackage(input: {
+  tasks: readonly IndependentReviewTaskSummary[];
+  artifactRefs: DispatchPackage['artifactRefs'];
+  context: string;
+  assignedMemberRoster?: FixedTeamMemberSlot[];
+  reviewerToolsets?: ToolsetCategory[];
+}): DispatchPackage {
+  const profile: TaskProfile = { kind: 'review', surface: 'cross-cutting' };
+  const goal = '独立评审全部任务交付物 - 依据验收标准检查实现、测试与风险并输出评审结论';
+  const reviewerRoster = input.assignedMemberRoster?.filter((slot) => slot.layer === 'reviewer');
+  const preferredQuality =
+    reviewerRoster?.find((slot) => slot.specialty === 'quality') ??
+    reviewerRoster?.find((slot) => slot.id === 'reviewer-quality');
+  const assignedMember = preferredQuality
+    ? cloneAssignedMember(preferredQuality)
+    : resolveAssignedMember({
+        context: input.context,
+        goal,
+        profile,
+        role: 'reviewer',
+        roster: input.assignedMemberRoster,
+        story: null,
+      });
+
+  const taskList = input.tasks
+    .map((task) => `- ${task.taskId}: ${task.goal.slice(0, 160)}`)
+    .join('\n');
+  const reviewContext = [
+    input.context,
+    '',
+    '【待独立评审的交付任务】',
+    taskList,
+    '',
+    '请只读检查上述任务的实际交付物与验证证据，输出问题清单、风险和改进建议；不要修改文件。',
+  ]
+    .join('\n')
+    .slice(0, 8000);
+
+  return {
+    goal,
+    context: reviewContext,
+    toolsets: input.reviewerToolsets ?? ['read', 'lsp', 'review'],
+    role: 'reviewer',
+    artifactRefs: input.artifactRefs,
+    ownedPaths: [],
+    taskProfile: profile,
+    taskMarkers: {
+      taskId: INDEPENDENT_REVIEW_TASK_ID,
+      parallel: false,
+      priority: 'high',
+    },
+    ...(assignedMember ? { assignedMember } : {}),
+    dependencyHandoffIds: [],
+    dependsOn: Array.from(new Set(input.tasks.map((task) => task.taskId))),
+  };
+}
+
+export function buildIndependentReviewPackage(input: {
+  packages: readonly DispatchPackage[];
+  artifactRefs: DispatchPackage['artifactRefs'];
+  context: string;
+  assignedMemberRoster?: FixedTeamMemberSlot[];
+  reviewerToolsets?: ToolsetCategory[];
+}): DispatchPackage | null {
+  if (input.packages.length === 0) return null;
+  if (input.packages.some((pkg) => pkg.role === 'reviewer')) return null;
+  return createIndependentReviewPackage({
+    tasks: input.packages.map((pkg) => ({
+      taskId: pkg.taskMarkers.taskId,
+      goal: pkg.goal,
+    })),
+    artifactRefs: input.artifactRefs,
+    context: input.context,
+    ...(input.assignedMemberRoster ? { assignedMemberRoster: input.assignedMemberRoster } : {}),
+    ...(input.reviewerToolsets ? { reviewerToolsets: input.reviewerToolsets } : {}),
+  });
 }

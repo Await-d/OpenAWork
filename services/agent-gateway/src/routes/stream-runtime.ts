@@ -60,6 +60,7 @@ import {
   createTaskRuntimeGuardContext,
   createToolResultRequestId,
   executeToolCalls,
+  finishTerminalInstructionTurn,
   getEnabledTools,
   handleStreamRequest,
   isWebSearchEnabled,
@@ -1079,6 +1080,27 @@ async function continueFromApprovedToolResult(input: {
           });
           wl.flush(ctx, 200);
           return { pendingInteraction: true, statusCode: 200 };
+        }
+
+        if (toolCallsResult.terminalInstructionExecuted) {
+          // 终结指令执行成功 = 本轮用户可见结果已落库：直接收尾，不再发起下一轮
+          // 模型请求（与 `stream.ts` 正常轮同一实现；漏了这条，审批续跑仍可能陷入
+          // 「reply_direct → 再唤醒」的无限循环）。
+          finishTerminalInstructionTurn({
+            clientRequestId: input.payload.clientRequestId,
+            eventSequence,
+            flush: () => wl.flush(ctx, 200),
+            logContext: 'resume',
+            markCompletedOutcome: false,
+            metadataJson: sessionContext.metadataJson,
+            route,
+            runId,
+            sessionId: input.sessionId,
+            setSessionIdle: !shouldKeepPausedState,
+            userId: input.userId,
+            writeDone: writeChunk,
+          });
+          return { pendingInteraction: shouldKeepPausedState, statusCode: 200 };
         }
       }
     } finally {

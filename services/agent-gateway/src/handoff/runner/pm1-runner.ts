@@ -12,7 +12,10 @@
 import type { HandoffTaskRunner } from './watcher.js';
 import { runArtifactChain } from './artifact-chain.js';
 import { requestPlanningCompletion } from './planning-completion.js';
-import { collectPlanningProjectContext } from './planning-project-context.js';
+import {
+  collectPlanningProjectContext,
+  formatPlanningProjectInvestigationFailure,
+} from './planning-project-context.js';
 import { investigatePlanningProject } from './planning-investigation.js';
 import { PlanningFailure } from '../capability/planning-failure.js';
 import { resolveAuxiliaryLlmConfig } from '../../provider/auxiliary-llm-config.js';
@@ -38,6 +41,8 @@ import {
 import { inferExecutionSummaryVerdict } from '../workflow/execution-output-normalization.js';
 import { listSessionMessagesV2 } from '../../message/message-v2-adapter.js';
 import { extractLatestChildSessionSummary } from '../../task/task-result-extraction.js';
+import { resolveSessionWorkspacePath } from '../../session/session-workspace-resolution.js';
+import { adoptWorkspacePlanningArtifacts } from './workspace-artifact-adoption.js';
 import { sqliteGet } from '../../infra/db.js';
 import { logGatewayWarn } from '../../infra/gateway-logger.js';
 import {
@@ -656,6 +661,65 @@ async function runPm1(input: Parameters<HandoffTaskRunner>[0]): Promise<void> {
   const isQualityFeedback = payload?.['isQualityFeedback'] === true;
   const escalationRound =
     typeof payload?.['escalationRound'] === 'number' ? payload['escalationRound'] : 0;
+  const reuseWorkspaceArtifacts = payload?.['reuseWorkspaceArtifacts'] === true;
+
+  // 工作区已有完整 `.agentdocs/spec.md | plan.md | tasks.md` 且本次是「继续/完成任务」：
+  // 直接接管为当前 PM1 会话的产物并跳过重新规划，交由 watcher auto-chain 到 PM2 派发执行。
+  // 这是「自动识别工作区任务」的执行侧闭环——只识别不接管仍会让 PM1 重写一遍规划。
+  if (reuseWorkspaceArtifacts && !isQualityFeedback) {
+    try {
+      const sessionMetaRow = sqliteGet<{ metadata_json: string | null }>(
+        `SELECT metadata_json FROM sessions WHERE id = ? LIMIT 1`,
+        [input.toSessionId],
+      );
+      const workspaceRoot = sessionMetaRow?.metadata_json
+        ? resolveSessionWorkspacePath({
+            metadataJson: sessionMetaRow.metadata_json,
+            sessionId: input.toSessionId,
+            userId: input.handoff.userId,
+          })
+        : null;
+      if (workspaceRoot) {
+        const adopted = await adoptWorkspacePlanningArtifacts({
+          handoffId: input.handoff.id,
+          rewrittenIntent,
+          sessionId: input.toSessionId,
+          teamWorkspaceId,
+          userId: input.handoff.userId,
+          workspaceRoot,
+        });
+        if (adopted) {
+          try {
+            const { appendSessionMessageV2 } = await import('../../message/message-v2-adapter.js');
+            appendSessionMessageV2({
+              sessionId: input.toSessionId,
+              userId: input.handoff.userId,
+              role: 'assistant',
+              agentId: 'pm1',
+              content: [
+                {
+                  type: 'text',
+                  text: '♻️ 已接管工作区 .agentdocs 下的现有 spec / plan / tasks，跳过重新规划并转交 PM2 执行。',
+                },
+              ],
+              clientRequestId: `handoff:${input.handoff.id}:workspace-adopted`,
+            });
+          } catch (msgErr) {
+            logGatewayWarn(
+              `[pm1-runner] 写工作区产物接管消息失败：${msgErr instanceof Error ? msgErr.message : String(msgErr)}`,
+            );
+          }
+          return;
+        }
+      }
+    } catch (adoptErr) {
+      logGatewayWarn(
+        `[pm1-runner] 接管工作区规划产物失败，回退正常规划：${
+          adoptErr instanceof Error ? adoptErr.message : String(adoptErr)
+        }`,
+      );
+    }
+  }
 
   // 最多执行两次自动返工；无进展指纹可提前触发此终止入口。
   if (isQualityFeedback && escalationRound > 2) {
@@ -678,7 +742,7 @@ async function runPm1(input: Parameters<HandoffTaskRunner>[0]): Promise<void> {
           content: [
             {
               type: 'text',
-              text: `🔴 PM1 已根据反馈重新规划 ${escalationRound} 轮仍未通过 PM2 检查，需要你的帮助。请检查 PM2 的反馈信息并调整需求或手动修正规划产物。\n\n**最新反馈**：\n${qualityFeedback ?? '无'}`,
+              text: `⚠️ 团队已尝试调整方案 ${escalationRound} 轮，但仍有问题需要你确认。\n\n**最新情况**：\n${qualityFeedback ?? '无'}`,
             },
           ],
           clientRequestId: `pm1:${input.handoff.id}:escalation-limit`,
@@ -749,12 +813,12 @@ async function runPm1(input: Parameters<HandoffTaskRunner>[0]): Promise<void> {
             {
               type: 'text',
               text: [
-                `🔄 PM1 规划层正在根据 PM2 的反馈重新规划（第 ${escalationRound} 轮）…`,
+                `🔄 团队正在根据检查反馈优化方案（第 ${escalationRound} 轮）…`,
                 '',
-                '**PM2 反馈的问题**：',
+                '**需要调整的地方**：',
                 qualityFeedback,
                 '',
-                'PM1 将针对以上问题修正 spec/plan/tasks，完成后重新提交给 PM2 审查。',
+                '方案调整完成后会继续安排执行。',
               ].join('\n'),
             },
           ],
@@ -940,22 +1004,29 @@ async function runPm1(input: Parameters<HandoffTaskRunner>[0]): Promise<void> {
         // 工作目录不可读（不存在 / 无权限）不该让整条 handoff 失败，但也不能静默
         // 降级 —— 那会让规划模型以为没有项目就是事实，凭空臆造项目结构。这里把
         // 「目录不可用」明确写进规划输入，把不确定性交给下游。
+        // 调查阶段（LLM 取证）失败时仍保留 `collectPlanningProjectContext` 已经
+        // 采集到的目录/配置快照，不能谎报「目录不可读」把真实证据丢掉。
         // PlanningFailure（如「调查证据不足」）仍按原语义向上抛，不在此降级：
         // 那是对**已有证据**的真实判定，吞掉它会让失败被掩盖。
+        let collectedContext: string | null = null;
         try {
-          projectContext = await collectPlanningProjectContext(workingDir);
+          collectedContext = await collectPlanningProjectContext(workingDir);
           projectContext = await investigatePlanningProject({
             directory: workingDir,
             intent: sourceIntent,
-            initialContext: projectContext,
+            initialContext: collectedContext,
             signal: input.signal,
             callLlm,
           });
         } catch (dirErr) {
           if (dirErr instanceof PlanningFailure) throw dirErr;
           const dirMessage = dirErr instanceof Error ? dirErr.message : String(dirErr);
-          logGatewayWarn(`[pm1-runner] 团队工作目录不可用：${workingDir} — ${dirMessage}`);
-          projectContext = `（团队工作目录 ${workingDir} 当前不可读：${dirMessage}。本次规划没有任何项目文件依据；若该目录本应有内容，请检查它是否已挂载进网关容器。）`;
+          logGatewayWarn(`[pm1-runner] 团队工作目录不可用/调查失败：${workingDir} — ${dirMessage}`);
+          projectContext = formatPlanningProjectInvestigationFailure({
+            collectedContext,
+            errorMessage: dirMessage,
+            workingDir,
+          });
         }
       }
     }

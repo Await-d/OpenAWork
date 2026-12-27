@@ -20,6 +20,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   approvalCoversScope,
+  approvalRowsCoverScope,
   type PermissionApprovalCandidateRow,
 } from '../../permission/permission-approval-match.js';
 
@@ -115,6 +116,41 @@ describe('approvalCoversScope', () => {
     expect(approvalCoversScope(ptc, 'ls -la')).toBe(false);
   });
 
+  it('PTC 中间档 run_code:tools-a,b 只覆盖工具集为子集的脚本', () => {
+    // 只放中间档（不含 run_code:*），才能验证中间档单独的集合包含语义。
+    const toolset = row({
+      decision: 'session',
+      scope: 'run_code:tools-grep,read',
+      always_json: '["run_code:tools-grep,read"]',
+    });
+    // 脚本 scope 携带工具集合后缀（deriver 写入）；全部工具都落在已批准集合里 → 覆盖。
+    expect(approvalCoversScope(toolset, 'run_code:abc|tools-read')).toBe(true);
+    expect(approvalCoversScope(toolset, 'run_code:abc|tools-grep,read')).toBe(true);
+    // 出现集合外的新工具 → 不覆盖（必须重新询问）。
+    expect(approvalCoversScope(toolset, 'run_code:abc|tools-read,write')).toBe(false);
+    expect(approvalCoversScope(toolset, 'run_code:abc|tools-bash')).toBe(false);
+    // 没有工具集合信息的（旧）精确 scope 不能被中间档覆盖。
+    expect(approvalCoversScope(toolset, 'run_code:abc')).toBe(false);
+    // 空工具集合的中间档不覆盖任何脚本。
+    const empty = row({ decision: 'session', scope: 'run_code:tools-', always_json: null });
+    expect(approvalCoversScope(empty, 'run_code:abc|tools-read')).toBe(false);
+  });
+
+  it('精确指纹档的 row.scope 也覆盖带工具后缀的同一脚本（同一次批准不丢）', () => {
+    const exact = row({ decision: 'session', scope: 'run_code:abc' });
+    expect(approvalCoversScope(exact, 'run_code:abc|tools-read')).toBe(true);
+    expect(approvalCoversScope(exact, 'run_code:abc')).toBe(true);
+  });
+
+  it('PTC 中间档与最宽档并存：中间档不命中时最宽档仍可用', () => {
+    const full = row({
+      decision: 'session',
+      scope: 'run_code:tools-read',
+      always_json: '["run_code:tools-read","run_code:*"]',
+    });
+    expect(approvalCoversScope(full, 'run_code:abc|tools-write')).toBe(true);
+  });
+
   it('does NOT silently widen on null/malformed always_json', () => {
     // Legacy rows persisted before the always_json column was added have
     // null. Earlier the parser returned ['*'] which made any stored row
@@ -127,5 +163,69 @@ describe('approvalCoversScope', () => {
 
     const corrupted = row({ decision: 'session', scope: 'ls -la', always_json: '{' });
     expect(approvalCoversScope(corrupted, 'cat foo')).toBe(false);
+  });
+});
+
+describe('approvalRowsCoverScope（多条批准行合并覆盖）', () => {
+  const multi = "journalctl --user -u svc | grep -E 'Started' | tail -40";
+
+  it('多语句命令按「每段各命中某条已批准行」合并覆盖', () => {
+    const rows = [
+      row({ id: 'a', decision: 'permanent', scope: 'journalctl --user *' }),
+      row({ id: 'b', decision: 'permanent', scope: 'grep -E *' }),
+      row({ id: 'c', decision: 'permanent', scope: 'tail *' }),
+    ];
+    // 逐行判定任何一行都覆盖不了整条命令……
+    expect(approvalCoversScope(rows[0]!, multi)).toBe(false);
+    // ……但合并起来按逐段口径应当命中（否则批准过的多语句命令每次都重新申请）。
+    expect(approvalRowsCoverScope(rows, multi)).toBe(true);
+  });
+
+  it('缺一段的 pattern 时不覆盖', () => {
+    const rows = [
+      row({ id: 'a', decision: 'permanent', scope: 'journalctl --user *' }),
+      row({ id: 'b', decision: 'permanent', scope: 'grep -E *' }),
+    ];
+    expect(approvalRowsCoverScope(rows, multi)).toBe(false);
+  });
+
+  it('once 行不参与合并放宽', () => {
+    const rows = [
+      row({ id: 'a', decision: 'once', scope: 'journalctl --user *' }),
+      row({ id: 'b', decision: 'once', scope: 'grep -E *' }),
+      row({ id: 'c', decision: 'once', scope: 'tail *' }),
+    ];
+    expect(approvalRowsCoverScope(rows, multi)).toBe(false);
+  });
+
+  it('exactOnly 下不做合并（无法拆解的命令替换只认逐字相等）', () => {
+    const rows = [
+      row({ id: 'a', decision: 'session', scope: 'echo *' }),
+      row({ id: 'b', decision: 'session', scope: 'id' }),
+    ];
+    expect(approvalRowsCoverScope(rows, 'echo $(id)', { exactOnly: true })).toBe(false);
+    expect(approvalRowsCoverScope(rows, 'echo hi', { exactOnly: true })).toBe(false);
+  });
+
+  it('denyWildcardForDynamicEvaluation 下合并跳过 * 逃生门', () => {
+    const rows = [
+      row({ id: 'a', decision: 'permanent', scope: '*' }),
+      row({ id: 'b', decision: 'permanent', scope: 'rm *' }),
+    ];
+    expect(
+      approvalRowsCoverScope(rows, 'echo $(rm -rf /tmp/x)', {
+        denyWildcardForDynamicEvaluation: true,
+      }),
+    ).toBe(false);
+    // 普通命令仍可被 * 覆盖。
+    expect(
+      approvalRowsCoverScope(rows, 'echo hi', { denyWildcardForDynamicEvaluation: true }),
+    ).toBe(true);
+  });
+
+  it('单语句 scope 与逐行判定等价（不额外放宽）', () => {
+    const rows = [row({ id: 'a', decision: 'session', scope: 'ls *' })];
+    expect(approvalRowsCoverScope(rows, 'ls -la')).toBe(true);
+    expect(approvalRowsCoverScope(rows, 'cat foo')).toBe(false);
   });
 });

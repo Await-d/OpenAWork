@@ -27,6 +27,7 @@ import type {} from '../../mcp/mcp-server-authorization.js';
 import { parseFlatMcpToolName } from '../../mcp/mcp-tool-naming.js';
 import {
   approvalCoversScope,
+  approvalRowsCoverScope,
   type ApprovalScopeMatchOptions,
   type PermissionApprovalCandidateRow,
 } from '../../permission/permission-approval-match.js';
@@ -34,7 +35,7 @@ import {
   encodePermissionAlwaysPayload,
   resolvePermissionRequestTimeoutMs,
 } from '../../permission/permission-contract.js';
-import { findMatchingPermissionGrant } from '../../permission/permission-grants-store.js';
+import { listPermissionGrantsForTool } from '../../permission/permission-grants-store.js';
 import {
   evaluatePermissionRules,
   wildcardMatch,
@@ -93,15 +94,22 @@ function findApprovedPermission(
   options: ApprovalScopeMatchOptions = {},
 ): PermissionApprovalRow | null {
   const userId = getSessionOwnerUserId(sessionId);
-  // User-scoped durable permanent grants first: these survive the granting
-  // session (unlike the session-owned `permission_requests` rows below), so a
+  // User-scoped durable permanent grants: these survive the granting session
+  // (unlike the session-owned `permission_requests` rows below), so a
   // brand-new session of the same user is still auto-approved.
-  if (userId) {
-    const grant = findMatchingPermissionGrant(userId, toolName, scope, options);
-    if (grant) {
-      return { id: grant.id, decision: 'permanent' };
-    }
-  }
+  //
+  // 转成与 `permission_requests` 批准行同形状的候选行，**和下面的 candidates 合并**
+  // 做一次逐段覆盖判定：多语句命令的每段 pattern 可能分散在两个来源里（例：
+  // `systemctl *` 是历史 permanent 批准行，`head *` / `echo *` / `ls *` 是
+  // `permission_grants` 里的 grant）。分开判时各自都凑不齐全部段 → 批准过还问。
+  const grantRows: PermissionApprovalCandidateRow[] = userId
+    ? listPermissionGrantsForTool(userId, toolName).map((grant) => ({
+        id: grant.id,
+        decision: 'permanent' as const,
+        scope: grant.scope,
+        always_json: null,
+      }))
+    : [];
   // Pull every still-approved row for this category visible to this session.
   // `findApprovedPermission` runs once per tool call; the per-session row
   // count is bounded by user prompts so a full scan + JS-side wildcard
@@ -119,9 +127,20 @@ function findApprovedPermission(
      ORDER BY pr.updated_at DESC, pr.created_at DESC`,
     [toolName, sessionId, userId],
   );
-  for (const row of candidates) {
-    if (approvalCoversScope(row, scope, options)) {
-      return { id: row.id, decision: row.decision };
+  // 逐行判定之外还要做**合并**判定：多语句命令的放宽档是「每段各一条 pattern」，
+  // 分散在多行（session 合成行 / 永久 grant / 历史 permanent 批准行）里；逐行看
+  // 每一行都覆盖不了整条命令，会导致批准过的多语句命令下次仍然重新申请
+  // （见 approvalRowsCoverScope 注释）。
+  //
+  // grant 与批准行必须在**同一次**判定里合并：分开判时，两个来源各覆盖一部分段
+  // 也凑不齐整条（实际案例：`systemctl ... | head ...; echo ...; ls ...` 的四段
+  // 分别来自 permanent 批准行与 grant，结果又弹了一次）。
+  const approvalRows = [...grantRows, ...candidates];
+  if (approvalRowsCoverScope(approvalRows, scope, options)) {
+    const covered =
+      approvalRows.find((row) => approvalCoversScope(row, scope, options)) ?? approvalRows[0];
+    if (covered) {
+      return { id: covered.id, decision: covered.decision };
     }
   }
 
@@ -157,9 +176,12 @@ function findApprovedPermission(
        ORDER BY pr.updated_at DESC, pr.created_at DESC`,
       [toolName, parentSessionId],
     );
-    for (const row of parentCandidates) {
-      if (approvalCoversScope(row, scope, options)) {
-        return { id: row.id, decision: row.decision };
+    if (approvalRowsCoverScope(parentCandidates, scope, options)) {
+      const covered =
+        parentCandidates.find((row) => approvalCoversScope(row, scope, options)) ??
+        parentCandidates[0];
+      if (covered) {
+        return { id: covered.id, decision: covered.decision };
       }
     }
   }
@@ -855,6 +877,24 @@ export async function ensurePermissionForTool(
   });
   if (veto) {
     return finish(veto, PERMISSION_DECISION_REASONS.PLUGIN_DENIED, context.scope);
+  }
+
+  // 后台团队会话（pm1/pm2/executor/reviewer）同样没有可交互的人工审批通道：
+  // 常规工具已由上方 team 后台免审批分支放行；只有 `requiresFreshHumanApproval`
+  // （命令替换 `$()` / 反引号）会落到这里。对应会话无法等待 Web 端批准——落
+  // pending 会把 executor 钉在 paused 且 runner 当场以「缺少 submit 契约」失败。
+  // 直接拒绝并给出可操作的改写提示，让模型在同一轮内改写命令或如实报告阻塞。
+  if (isBackgroundAutoApprovedTeamSession(sessionRoleContext)) {
+    return finish(
+      {
+        kind: 'denied',
+        reason:
+          '后台团队会话无法请求人工审批该命令（通常是命令中包含 $() 或反引号等 shell 动态求值）。' +
+          '请改写命令以避免动态求值（例如去掉反引号、改用不含命令替换的检查方式）后重试。',
+      },
+      PERMISSION_DECISION_REASONS.TEAM_BACKGROUND_NO_APPROVAL,
+      context.scope,
+    );
   }
 
   // 渠道会话没有人工审批通道：审批入口只在 Web 端、且限会话所有者，群成员无从回复；

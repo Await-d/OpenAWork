@@ -64,6 +64,17 @@ describe('storage paths', () => {
     ).toThrow(/Refusing to open the default gateway database/);
   });
 
+  it('rejects a custom deployed database path in test runtime', () => {
+    expect(() =>
+      assertSafeGatewayDatabasePath(
+        '/home/await/.local/share/OpenAWork/native-gateway/data/openAwork.db',
+        {
+          VITEST: 'true',
+        } as NodeJS.ProcessEnv,
+      ),
+    ).toThrow(/Refusing to open non-temporary gateway database/);
+  });
+
   it('allows isolated databases in test runtime', () => {
     expect(() =>
       assertSafeGatewayDatabasePath(':memory:', {

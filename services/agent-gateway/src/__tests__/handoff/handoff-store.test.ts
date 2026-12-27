@@ -1215,6 +1215,49 @@ describe('reclaimAbandonedHandoffs（崩溃恢复）', () => {
     expect(re?.state).toBe('running');
   });
 
+  it('#8 doom-loop：已派发子任务的 PM2 父 handoff 即使 started_at 超墙钟也不被强杀', () => {
+    const created = store.createHandoff({
+      userId: USER_ID,
+      fromSessionId: FROM_SESSION_ID,
+      fromRoleLayer: 'pm1',
+      toRoleLayer: 'pm2',
+    });
+    store.claimHandoff({ handoffId: created.id, claimToken: 'tok-parent' });
+    store.startHandoff({
+      handoffId: created.id,
+      claimToken: 'tok-parent',
+      toSessionId: PM2_SESSION_ID,
+    });
+    // 父 handoff 已派发子任务，正在等待 e/f/g 完成。
+    dbModule.sqliteRun(`UPDATE handoff_records SET result_json = ? WHERE id = ?`, [
+      JSON.stringify({
+        dispatchedHandoffIds: ['child-handoff-1'],
+        qualityReviewPending: true,
+      }),
+      created.id,
+    ]);
+    // 心跳新鲜，但 started_at 极旧（模拟重启后保留 running 的父 handoff）。
+    dbModule.sqliteRun(`UPDATE sessions SET last_heartbeat = datetime('now') WHERE id = ?`, [
+      PM2_SESSION_ID,
+    ]);
+    dbModule.sqliteRun(
+      `UPDATE handoff_records SET started_at = '2000-01-01 00:00:00' WHERE id = ?`,
+      [created.id],
+    );
+
+    const recovered = store.reclaimAbandonedHandoffs({
+      staleHeartbeatBeforeIso: '1900-01-01 00:00:00',
+      maxRetry: 3,
+      runningStartedBeforeIso: '2099-01-01 00:00:00',
+    });
+    expect(recovered.reclaimedIds).toEqual([]);
+    expect(recovered.failedIds).toEqual([]);
+
+    const re = store.getHandoff({ userId: USER_ID, handoffId: created.id });
+    expect(re?.state).toBe('running');
+    expect(re?.failureReason).toBeNull();
+  });
+
   it('#8 doom-loop：runningStartedBeforeIso 不传则关闭守卫（向后兼容）', () => {
     const created = store.createHandoff({
       userId: USER_ID,
@@ -1340,5 +1383,154 @@ describe('reclaimAbandonedHandoffs（崩溃恢复）', () => {
     expect(re?.state).toBe('pending');
     expect(re?.claimToken).toBeNull();
     expect(re?.retryCount).toBe(1);
+  });
+});
+
+describe('cancelSupersededFailedHandoffs / autoDismissFailedHandoffs', () => {
+  function seedTreeChild(sessionId: string, parentSessionId: string): void {
+    dbModule.sqliteRun(
+      `INSERT OR REPLACE INTO sessions (id, user_id, title, metadata_json, team_parent_session_id, substate)
+       VALUES (?, ?, 'child', '{}', ?, 'failed')`,
+      [sessionId, USER_ID, parentSessionId],
+    );
+  }
+
+  function createFailedHandoff(input: {
+    clientRequestId?: string | null;
+    fromSessionId?: string;
+    fromRole?: string;
+    toRole?: string;
+    toSessionId?: string | null;
+  }): string {
+    const created = store.createHandoff({
+      userId: USER_ID,
+      fromSessionId: input.fromSessionId ?? FROM_SESSION_ID,
+      fromRoleLayer: (input.fromRole ?? 'pm2') as 'pm2',
+      toRoleLayer: (input.toRole ?? 'executor') as 'executor',
+      clientRequestId: input.clientRequestId ?? null,
+      payload: { goal: 'old failed task' },
+    });
+    store.claimHandoff({ handoffId: created.id, claimToken: `tok-${created.id}` });
+    const childSessionId = input.toSessionId ?? PM2_SESSION_ID;
+    store.startHandoff({
+      handoffId: created.id,
+      claimToken: `tok-${created.id}`,
+      toSessionId: childSessionId,
+    });
+    store.failHandoff({
+      handoffId: created.id,
+      claimToken: `tok-${created.id}`,
+      reason: 'runner-fail',
+    });
+    return created.id;
+  }
+
+  it('新一轮规划时自动关闭会话树中旧回合的 failed handoff，保留失败原因且不影响当前回合/其它树', () => {
+    seedTreeChild('s-child-old', FROM_SESSION_ID);
+    dbModule.sqliteRun(
+      `INSERT OR REPLACE INTO sessions (id, user_id, title, metadata_json)
+       VALUES ('s-other-root', ?, 'other', '{}')`,
+      [USER_ID],
+    );
+    const oldFailed = createFailedHandoff({
+      clientRequestId: 'old-req',
+      fromSessionId: 's-child-old',
+      toSessionId: 's-child-old',
+    });
+    const sameRequestFailed = createFailedHandoff({
+      clientRequestId: 'new-req',
+      fromSessionId: FROM_SESSION_ID,
+      toSessionId: TO_SESSION_ID,
+    });
+    const otherTreeFailed = createFailedHandoff({
+      clientRequestId: 'old-req',
+      fromSessionId: 's-other-root',
+      toSessionId: 's-other-root',
+    });
+
+    const cancelled = store.cancelSupersededFailedHandoffs({
+      userId: USER_ID,
+      rootSessionId: FROM_SESSION_ID,
+      exceptClientRequestId: 'new-req',
+    });
+
+    expect(cancelled).toEqual([oldFailed]);
+    const oldRecord = store.getHandoff({ userId: USER_ID, handoffId: oldFailed });
+    expect(oldRecord?.state).toBe('cancelled');
+    expect(oldRecord?.failureReason).toBe('runner-fail');
+    expect(store.getHandoff({ userId: USER_ID, handoffId: sameRequestFailed })?.state).toBe(
+      'failed',
+    );
+    expect(store.getHandoff({ userId: USER_ID, handoffId: otherTreeFailed })?.state).toBe('failed');
+    const oldSession = dbModule.sqliteGet<{ substate: string }>(
+      `SELECT substate FROM sessions WHERE id = ?`,
+      ['s-child-old'],
+    );
+    expect(oldSession?.substate).toBe('cancelled');
+  });
+
+  it('autoDismissFailedHandoffs 仅收敛 failed → cancelled，幂等且不碰非 failed', () => {
+    const failedId = createFailedHandoff({
+      fromSessionId: FROM_SESSION_ID,
+      toSessionId: TO_SESSION_ID,
+    });
+    const pending = store.createHandoff({
+      userId: USER_ID,
+      fromSessionId: FROM_SESSION_ID,
+      fromRoleLayer: 'pm2',
+      toRoleLayer: 'executor',
+    });
+
+    const first = store.autoDismissFailedHandoffs({
+      userId: USER_ID,
+      handoffIds: [failedId, pending.id],
+    });
+    expect(first).toEqual([failedId]);
+    expect(store.getHandoff({ userId: USER_ID, handoffId: failedId })?.state).toBe('cancelled');
+    expect(store.getHandoff({ userId: USER_ID, handoffId: pending.id })?.state).toBe('pending');
+    expect(store.autoDismissFailedHandoffs({ userId: USER_ID, handoffIds: [failedId] })).toEqual(
+      [],
+    );
+  });
+
+  it('dependency-cancelled 失败归类为不可恢复、不可重试且可关闭', () => {
+    const reason = 'blocked-by-dependency:dependency-cancelled:upstream-id';
+    expect(store.isRecoverableFailedHandoffReason(reason)).toBe(false);
+
+    const handoffId = createFailedHandoff({
+      fromSessionId: PM2_SESSION_ID,
+      toSessionId: TO_SESSION_ID,
+    });
+    dbModule.sqliteRun(`UPDATE handoff_records SET failure_reason = ? WHERE id = ?`, [
+      reason,
+      handoffId,
+    ]);
+    expect(store.retryFailedHandoff({ userId: USER_ID, handoffId })).toBe(false);
+    expect(store.dismissFailedHandoff({ userId: USER_ID, handoffId })).toBe(true);
+    expect(store.getHandoff({ userId: USER_ID, handoffId })?.state).toBe('cancelled');
+  });
+});
+
+describe('dismissLegacyDependencyCancelledHandoffs', () => {
+  it('把历史 dependency-cancelled 失败收敛为 cancelled（保留失败原因）', () => {
+    dbModule.sqliteRun(
+      `DELETE FROM handoff_records WHERE failure_reason LIKE 'blocked-by-dependency:dependency-cancelled:%'`,
+    );
+    const created = store.createHandoff({
+      userId: USER_ID,
+      fromSessionId: FROM_SESSION_ID,
+      fromRoleLayer: 'pm2',
+      toRoleLayer: 'executor',
+    });
+    const reason = 'blocked-by-dependency:dependency-cancelled:upstream-id';
+    dbModule.sqliteRun(
+      `UPDATE handoff_records SET state = 'failed', failure_reason = ?, completed_at = datetime('now') WHERE id = ?`,
+      [reason, created.id],
+    );
+
+    expect(store.dismissLegacyDependencyCancelledHandoffs()).toBe(1);
+    const after = store.getHandoff({ userId: USER_ID, handoffId: created.id });
+    expect(after?.state).toBe('cancelled');
+    expect(after?.failureReason).toBe(reason);
   });
 });

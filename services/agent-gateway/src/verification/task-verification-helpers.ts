@@ -189,17 +189,62 @@ function isAnthropicMessagesRequest(input: RequestInfo | URL): boolean {
   }
 }
 
-export function createProtocolAwareStream(input: RequestInfo | URL, text: string): Response {
-  if (!isAnthropicMessagesRequest(input)) {
-    return createChatCompletionsStream(text);
+function isOpenAIResponsesRequest(input: RequestInfo | URL): boolean {
+  const rawUrl = input instanceof Request ? input.url : input instanceof URL ? input.href : input;
+  try {
+    return new URL(rawUrl).pathname.replace(/\/+$/, '').endsWith('/responses');
+  } catch {
+    return false;
   }
+}
 
+function createOpenAIResponsesSseFrames(text: string): string[] {
+  const event = (type: string, body: Readonly<Record<string, unknown>>): string[] => [
+    `event: ${type}`,
+    `data: ${JSON.stringify({ type, ...body })}`,
+    '',
+  ];
+  return [
+    ...event('response.output_item.added', {
+      output_index: 0,
+      item: { id: 'message-fixture', type: 'message', role: 'assistant', status: 'in_progress' },
+    }),
+    ...event('response.content_part.added', {
+      item_id: 'message-fixture',
+      output_index: 0,
+      content_index: 0,
+      part: { type: 'output_text', text: '', annotations: [] },
+    }),
+    ...event('response.output_text.delta', {
+      item_id: 'message-fixture',
+      output_index: 0,
+      content_index: 0,
+      delta: text,
+    }),
+    ...event('response.completed', {
+      response: {
+        id: 'response-fixture',
+        status: 'completed',
+        output: [],
+        usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+      },
+    }),
+  ];
+}
+
+export function createProtocolAwareStream(input: RequestInfo | URL, text: string): Response {
+  const frames = isAnthropicMessagesRequest(input)
+    ? createAnthropicMessagesSseFrames(text)
+    : isOpenAIResponsesRequest(input)
+      ? createOpenAIResponsesSseFrames(text)
+      : createChatCompletionsSseFrames(text);
   const encoder = new TextEncoder();
-  const frames = createAnthropicMessagesSseFrames(text);
   return new Response(
     new ReadableStream({
       start(controller) {
-        controller.enqueue(encoder.encode(frames.join('\n')));
+        // SSE 事件必须以空行收尾；否则最后一个终态帧（如 `response.completed`）
+        // 会被留在未刷出的缓冲里，流结束被误判为 incomplete-stream。
+        controller.enqueue(encoder.encode(`${frames.join('\n')}\n`));
         controller.close();
       },
     }),

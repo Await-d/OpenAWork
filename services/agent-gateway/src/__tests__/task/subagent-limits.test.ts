@@ -68,6 +68,7 @@ describe('resolveSubagentLimitsForUser', () => {
     expect(limitsModule.resolveSubagentLimitsForUser(USER_ID)).toEqual({
       maxActivePerRoot: 4,
       maxNestingDepth: 1,
+      maxActiveTeamExecutors: 8,
     });
   });
 
@@ -80,6 +81,21 @@ describe('resolveSubagentLimitsForUser', () => {
     expect(limitsModule.resolveSubagentLimitsForUser(USER_ID)).toEqual({
       maxActivePerRoot: 6,
       maxNestingDepth: 2,
+      maxActiveTeamExecutors: 8,
+    });
+  });
+
+  it('团队执行并发上限独立读取：maxActiveTeamExecutors 不影响 maxActivePerRoot', () => {
+    writeUserSetting('subagent_limits', {
+      maxActivePerRoot: 4,
+      maxNestingDepth: 1,
+      maxActiveTeamExecutors: 12,
+    });
+
+    expect(limitsModule.resolveSubagentLimitsForUser(USER_ID)).toEqual({
+      maxActivePerRoot: 4,
+      maxNestingDepth: 1,
+      maxActiveTeamExecutors: 12,
     });
   });
 
@@ -89,6 +105,7 @@ describe('resolveSubagentLimitsForUser', () => {
     expect(limitsModule.resolveSubagentLimitsForUser(USER_ID)).toEqual({
       maxActivePerRoot: 8,
       maxNestingDepth: 1,
+      maxActiveTeamExecutors: 8,
     });
   });
 
@@ -98,6 +115,7 @@ describe('resolveSubagentLimitsForUser', () => {
     expect(limitsModule.resolveSubagentLimitsForUser(USER_ID)).toEqual({
       maxActivePerRoot: 8,
       maxNestingDepth: 1,
+      maxActiveTeamExecutors: 8,
     });
   });
 
@@ -113,6 +131,7 @@ describe('resolveSubagentLimitsForUser', () => {
     expect(limitsModule.resolveSubagentLimitsForUser(USER_ID)).toEqual({
       maxActivePerRoot: 4,
       maxNestingDepth: 3,
+      maxActiveTeamExecutors: 8,
     });
   });
 
@@ -135,6 +154,7 @@ describe('resolveSubagentLimitsForUser', () => {
     expect(limitsModule.resolveSubagentLimitsForUser(USER_ID)).toEqual({
       maxActivePerRoot: 16,
       maxNestingDepth: 8,
+      maxActiveTeamExecutors: 8,
     });
   });
 
@@ -147,6 +167,7 @@ describe('resolveSubagentLimitsForUser', () => {
     expect(limitsModule.resolveSubagentLimitsForUser(USER_ID)).toEqual({
       maxActivePerRoot: 4,
       maxNestingDepth: 1,
+      maxActiveTeamExecutors: 8,
     });
   });
 });

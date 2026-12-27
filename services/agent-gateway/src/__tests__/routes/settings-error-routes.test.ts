@@ -139,7 +139,7 @@ describe('settings routes error contracts', () => {
           tool: 'bash',
           isError: true,
           output:
-            'Tool "bash" requires approval before it can run. Permission request abc-123 has been created. Ask the user to approve it, then retry.',
+            'Tool "bash" requires approval before it can run. Permission request abc-123 has been created. Wait for the user to approve it; do not call this tool again. The system will resume automatically after approval.',
         },
       ],
       total: 2,
@@ -156,7 +156,7 @@ describe('settings routes error contracts', () => {
           tool: 'bash',
           isError: true,
           output:
-            'Tool "bash" is waiting for approval. Permission request abc-123 is still pending. Ask the user to approve it, then retry.',
+            'Tool "bash" is waiting for approval. Permission request abc-123 is still pending. Wait for the user to approve it; do not call this tool again. The system will resume automatically after approval.',
         },
       ],
       total: 2,

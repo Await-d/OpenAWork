@@ -32,6 +32,7 @@ import {
 import { normalizeReviewOutput } from './review-output-normalization.js';
 import { logGatewayWarn } from '../../infra/gateway-logger.js';
 import { executionVerificationCoverage } from '../capability/execution-verification.js';
+import { writeTeamArtifactWorkspaceFile } from '../runner/artifact-workspace-files.js';
 
 export interface ReviewInput {
   userId: string;
@@ -100,6 +101,14 @@ export interface ReviewReport {
     'pass' | 'implementation-failure' | 'planning-failure' | 'execution-protocol-failure';
   reportMarkdown: string;
   verificationCoverage?: { verified: number; total: number };
+  /**
+   * 本次判定是否真正跑过 Spec/Quality 语义 LLM 审查。
+   * - false：前置检查/结构化 checklist 已判定失败（没有经过语义审查）；
+   * - true：至少执行了 Spec/Quality Review 语义审查。
+   * 质量评审的自动修正轮次只统计 true 的失败，避免实现层重派/运行恢复重试
+   * 消耗规划评审的升级额度。
+   */
+  reviewLlmRan: boolean;
 }
 
 interface ReviewReadinessResult {
@@ -187,11 +196,20 @@ export function determineFailureDisposition(input: {
   report: ReviewReport;
   escalationRound: number;
   globalEscalationRound?: number;
+  /**
+   * 独立的质量评审语义失败轮次（此前已失败次数）。传入时覆盖
+   * escalationRound / globalEscalationRound，避免 retry_count 的任务重派轮次
+   * 混入质量评审升级额度。
+   */
+  qualityReviewRound?: number;
 }): FailureDisposition {
   const disposition = deriveQualityReviewDisposition({
     escalationRound: input.escalationRound,
     ...(input.globalEscalationRound !== undefined
       ? { globalEscalationRound: input.globalEscalationRound }
+      : {}),
+    ...(input.qualityReviewRound !== undefined
+      ? { qualityReviewRound: input.qualityReviewRound }
       : {}),
     overallVerdict: input.report.overallVerdict,
     qualityIssues: input.report.qualityIssues,
@@ -229,6 +247,7 @@ export async function runReviewAggregation(input: ReviewInput): Promise<ReviewRe
           : '评审前置条件未满足，已阻止空跑 Quality Review',
       ],
       overallVerdict,
+      reviewLlmRan: false,
     };
     const reportMarkdown = generateReportMarkdown(reportData);
     const report: ReviewReport = { ...reportData, reportMarkdown };
@@ -256,6 +275,7 @@ export async function runReviewAggregation(input: ReviewInput): Promise<ReviewRe
         ),
       ],
       overallVerdict: 'implementation-failure',
+      reviewLlmRan: false,
     };
     const reportMarkdown = generateReportMarkdown(reportData);
     const report: ReviewReport = { ...reportData, reportMarkdown };
@@ -307,6 +327,7 @@ export async function runReviewAggregation(input: ReviewInput): Promise<ReviewRe
     specIssues: specResult.issues,
     qualityIssues,
     overallVerdict,
+    reviewLlmRan: true,
   };
 
   const reportMarkdown = generateReportMarkdown(reportData);
@@ -334,11 +355,32 @@ function persistReviewReport(input: {
      VALUES (?, ?, ?, 'markdown', 'Review Report', ?, 1, 'review')`,
     [reportArtifactId, input.pm2SessionId, input.userId, input.report.reportMarkdown],
   );
+  writeTeamArtifactWorkspaceFile({
+    sessionId: input.pm2SessionId,
+    phase: 'review',
+    content: input.report.reportMarkdown,
+  });
 
+  // 保留既有 result_json 字段（特别是 dispatchedHandoffIds）：PM2 自动重派
+  // 依赖上一轮派发清单复用已完成子任务，评审结果写入不能把它覆盖掉。
+  let existingResult: Record<string, unknown> = {};
+  try {
+    const current = sqliteGet<{ result_json: string | null }>(
+      `SELECT result_json FROM handoff_records WHERE id = ? LIMIT 1`,
+      [input.pm2HandoffId],
+    )?.result_json;
+    const parsedExisting = current ? JSON.parse(current) : null;
+    if (parsedExisting && typeof parsedExisting === 'object' && !Array.isArray(parsedExisting)) {
+      existingResult = parsedExisting as Record<string, unknown>;
+    }
+  } catch {
+    existingResult = {};
+  }
   sqliteRun(
     `UPDATE handoff_records SET result_json = ?, updated_at = datetime('now') WHERE id = ?`,
     [
       JSON.stringify({
+        ...existingResult,
         reviewReportArtifactId: reportArtifactId,
         overallVerdict: input.report.overallVerdict,
         specReviewPassed: input.report.specReviewPassed,

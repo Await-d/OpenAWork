@@ -63,6 +63,26 @@ describe('resolveSessionRunConcurrencyLimitForUser（数据库用户设置）', 
     expect(limitModule.resolveSessionRunConcurrencyLimitForUser(USER_ID)).toBe(10);
   });
 
+  it('团队执行上限独立读取 maxActiveTeamExecutors，不占用 maxActivePerRoot', () => {
+    dbModule.sqliteRun(
+      `INSERT INTO user_settings (user_id, key, value) VALUES (?, 'subagent_limits', ?)
+       ON CONFLICT(user_id, key) DO UPDATE SET value = excluded.value`,
+      [
+        USER_ID,
+        JSON.stringify({
+          maxActivePerRoot: 4,
+          maxNestingDepth: 1,
+          maxActiveTeamExecutors: 12,
+        }),
+      ],
+    );
+    expect(limitModule.resolveSessionRunConcurrencyLimitForUser(USER_ID)).toBe(4);
+    expect(limitModule.resolveTeamRunConcurrencyLimitForUser(USER_ID)).toBe(12);
+    expect(limitModule.resolveTeamRunConcurrencyLimitForUser(OTHER_USER_ID)).toBe(
+      concurrencyModule.DEFAULT_TEAM_RUN_CONCURRENCY,
+    );
+  });
+
   it('每次读取数据库：改设置后下一次调用立即生效（不需要重启）', () => {
     writeSubagentLimits(USER_ID, 10);
     expect(limitModule.resolveSessionRunConcurrencyLimitForUser(USER_ID)).toBe(10);

@@ -166,6 +166,7 @@ export async function callLspVirtualMcp(sessionId: string, input: MCPCallInput):
       return executeLspRename(
         scopeFileInput(lspRenameToolDefinition.inputSchema.parse(args), sessionId, 'write'),
         assertSessionWorkingDirectory(sessionId),
+        sessionId,
       );
     case 'hover':
       return lspHoverToolDefinition.execute(

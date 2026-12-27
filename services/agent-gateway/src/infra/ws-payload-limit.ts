@@ -10,12 +10,13 @@
  * authenticated client could push 100 MiB frames straight into those parsers
  * and amplify gateway memory pressure.
  *
- * The largest *legitimate* frame is a `/stream` message carrying `inputParts`
- * images (each `imageUrl` ≤ 500_000 chars) plus a ≤ 32768-char message, so a
- * few MiB is normal. The default below leaves generous headroom for multi-image
- * prompts while cutting the abuse ceiling by ~6x. ws rejects an over-limit frame
- * by closing the socket with code 1009 (receiver enforces it only when
- * `maxPayload > 0`).
+ * The largest *legitimate* external frame is a `/stream` message carrying
+ * `inputParts` images (external entry caps each `imageUrl` at 500_000 chars;
+ * see `routes/stream.ts` `EXTERNAL_INPUT_IMAGE_URL_MAX_CHARS`) plus a
+ * ≤ 32768-char message, so a few MiB is normal. The default below leaves
+ * generous headroom for multi-image prompts while cutting the abuse ceiling
+ * by ~6x. ws rejects an over-limit frame by closing the socket with code 1009
+ * (receiver enforces it only when `maxPayload > 0`).
  *
  * Override via `OPENAWORK_WS_MAX_PAYLOAD_BYTES`; `<= 0` / NaN restores ws's
  * uncapped default (disables the ceiling), matching the shared

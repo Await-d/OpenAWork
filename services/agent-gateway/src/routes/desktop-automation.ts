@@ -1,10 +1,16 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import type { JwtPayload } from '../infra/auth.js';
 import { z } from 'zod';
 import { requireAuth } from '../infra/auth.js';
 import { parseBody } from '../infra/parse-request.js';
 import { startRequestWorkflow } from '../runtime/request-workflow.js';
-import { desktopAutomationManager } from '../tools/desktop-automation.js';
+import {
+  desktopAutomationManager,
+  probeDesktopAutomationBrowserAvailability,
+} from '../tools/desktop-automation.js';
+import { isDesktopAutomationPluginEnabledForUser } from '../tools/plugin-tool-settings.js';
 import { browserLiveManager } from '../browser-live/manager.js';
+import type { BrowserLiveAvailability } from '../browser-live/manager.js';
 
 function classifyDesktopAutomationError(
   error: unknown,
@@ -54,13 +60,36 @@ export async function desktopAutomationRoutes(app: FastifyInstance): Promise<voi
     async (request: FastifyRequest, reply: FastifyReply) => {
       const { step } = startRequestWorkflow(request, 'desktop-automation.status');
       try {
+        const user = request.user as JwtPayload;
         const status = await desktopAutomationManager.status();
-        const liveView = await browserLiveManager.availability();
+        const pluginEnabled = isDesktopAutomationPluginEnabledForUser(user.sub);
+        const browser = await probeDesktopAutomationBrowserAvailability();
+        let liveView: BrowserLiveAvailability;
+        try {
+          liveView = await browserLiveManager.availability();
+        } catch (error) {
+          // liveView 只是附加能力块：浏览器探测失败不能把桌面自动化状态本身变成 500。
+          request.log.warn({ err: error }, 'failed to read browser live availability');
+          liveView = {
+            available: false,
+            engine: null,
+            screencast: false,
+            reason: 'probe-failed',
+            installable: false,
+            source: null,
+            expectedRevision: null,
+            executablePath: null,
+          };
+        }
+        const supported = pluginEnabled && browser.available;
         step.succeed(undefined, {
           enabled: status.enabled,
           started: status.started,
+          pluginEnabled,
+          browserAvailable: browser.available,
+          supported,
         });
-        return reply.send({ ...status, liveView });
+        return reply.send({ ...status, pluginEnabled, supported, browser, liveView });
       } catch (error) {
         return failDesktopAutomationRoute(request, reply, step, '读取桌面自动化状态', error);
       }

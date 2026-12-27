@@ -22,13 +22,17 @@
 
 import { randomUUID } from 'node:crypto';
 import { resolveSessionPermissionMode } from '@openAwork/agent-core';
+import { cleanUserFacingResultSummary, cleanUserFacingTaskTitle } from '@openAwork/shared';
 import { sqliteAll, sqliteGet, sqliteRun } from '../../infra/db.js';
 import { resolveInheritedRunCodeDisabled } from '../../session/session-runtime-policy.js';
 import { buildSqlitePlaceholders, chunkSqliteBindValues } from '../../infra/sqlite-batch.js';
 import {
+  autoDismissFailedHandoffs,
   claimHandoff,
   computeAutoRetryAvailableAtMs,
+  dismissLegacyDependencyCancelledHandoffs,
   failHandoff,
+  getHandoff,
   isRecoverableFailedHandoff,
   listPendingHandoffs,
   reclaimAbandonedHandoffs,
@@ -63,13 +67,75 @@ const DEFAULT_WATCHER_INTERVAL_MS = 100;
 const PENDING_SCAN_BATCH = 50;
 const DEFAULT_RECOVERY_INTERVAL_MS = 5_000;
 const DEFAULT_HEARTBEAT_STALE_MS = HEARTBEAT_STALE_AFTER_MS;
-const DEFAULT_MAX_RETRY = 3;
+/**
+ * 心跳超时回收的最大重试次数。
+ *
+ * 默认从 3 放宽到 30，与启动恢复（checkpoint-recovery）的 30 次保持一致：
+ * 开发环境热重载 / 短暂重启会打断正在跑的 executor，若仍按 3 次判死，
+ * 一次连续热重载就会把正常推进中的任务标成 `heartbeat-timeout-max-retry-exceeded`。
+ * 崩溃恢复仍应有限次重试，超过 30 次才收敛为终态。
+ */
+const DEFAULT_MAX_RETRY = 30;
 /**
  * #8 doom-loop wall-clock cutoff：handoff 进入 running/claimed 后超过这个时长
- * 仍未结束的，即使心跳新鲜也强制 failed。30 分钟基本覆盖人类可耐心等待的极限，
- * 又远高于实际任务上限（reception/pm1/pm2 < 1min，executor 一般 < 10min）。
+ * 仍未结束的，即使心跳新鲜也强制 failed。
+ *
+ * 多任务 Rust 项目的 executor 单任务就可能 20–40 分钟，pm2 父 handoff 要等
+ * 全部子任务完成后才收口，30 分钟上限会把正常推进中的链路误杀为
+ * `doom-loop-wallclock-timeout`。默认放宽到 6 小时，并支持
+ * `OPENAWORK_HANDOFF_RUNNING_TOO_LONG_MS` 覆盖（0 表示关闭该守卫）。
  */
-const DEFAULT_RUNNING_TOO_LONG_MS = 30 * 60 * 1000;
+const DEFAULT_RUNNING_TOO_LONG_MS = 6 * 60 * 60 * 1000;
+
+function resolveRunningTooLongMs(): number {
+  const raw = globalThis.process?.env['OPENAWORK_HANDOFF_RUNNING_TOO_LONG_MS'];
+  if (raw === undefined || raw.trim().length === 0) return DEFAULT_RUNNING_TOO_LONG_MS;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : DEFAULT_RUNNING_TOO_LONG_MS;
+}
+
+function readHandoffTaskTitle(payload: unknown): string {
+  if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) return '任务';
+  const record = payload as Record<string, unknown>;
+  for (const key of ['goal', 'taskTitle', 'title', 'rewrittenIntent', 'sourceIntent', 'summary']) {
+    const value = record[key];
+    if (typeof value === 'string') {
+      const title = cleanUserFacingTaskTitle(value);
+      if (title) return title;
+    }
+  }
+  return '任务';
+}
+
+function readCompletedHandoffSummary(handoffId: string): string | null {
+  const row = sqliteGet<{ result_json: string | null }>(
+    `SELECT result_json FROM handoff_records WHERE id = ? LIMIT 1`,
+    [handoffId],
+  );
+  if (!row?.result_json) return null;
+  try {
+    const parsed = JSON.parse(row.result_json) as unknown;
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return null;
+    const summary = (parsed as Record<string, unknown>)['summary'];
+    return cleanUserFacingResultSummary(summary);
+  } catch {
+    return null;
+  }
+}
+
+function formatCompletedMessage(input: {
+  handoffId: string;
+  toRoleLayer: string;
+  payload: unknown;
+}): string {
+  const title = readHandoffTaskTitle(input.payload);
+  const result = readCompletedHandoffSummary(input.handoffId);
+  const prefix = input.toRoleLayer === 'reviewer' ? '评审已完成' : '已完成';
+  if (result && result !== title && !title.includes(result)) {
+    return `✅ ${prefix}：${title}\n${result}`;
+  }
+  return `✅ ${prefix}：${title}`;
+}
 
 interface AssignedMemberSessionSummary {
   id?: string;
@@ -79,7 +145,7 @@ interface AssignedMemberSessionSummary {
 
 interface PendingHandoffDependencyState {
   reason?: string;
-  status: 'failed' | 'ready' | 'waiting';
+  status: 'cancelled' | 'failed' | 'ready' | 'waiting';
 }
 
 function readAssignedMemberSessionSummary(payload: unknown): AssignedMemberSessionSummary | null {
@@ -160,10 +226,18 @@ function evaluatePendingHandoffDependencies(record: HandoffRecord): PendingHando
     if (row.state === 'completed') {
       continue;
     }
-    if (row.state === 'failed' || row.state === 'cancelled') {
+    if (row.state === 'cancelled') {
+      return {
+        status: 'cancelled',
+        reason: `dependency-cancelled:${dependencyHandoffId}${
+          row.failure_reason ? `:${row.failure_reason}` : ''
+        }`,
+      };
+    }
+    if (row.state === 'failed') {
       return {
         status: 'failed',
-        reason: `dependency-${row.state}:${dependencyHandoffId}${
+        reason: `dependency-failed:${dependencyHandoffId}${
           row.failure_reason ? `:${row.failure_reason}` : ''
         }`,
       };
@@ -189,6 +263,27 @@ function failPendingHandoffDueToDependency(record: HandoffRecord, reason: string
     [record.id],
   );
   return updated?.state === 'failed';
+}
+
+/**
+ * 上游 handoff 被主动取消时，后继 pending 也应随链接取消（而不是记为 failed）：
+ * 「依赖被取消」不是执行失败，记 failed 会让旧链路失败持续污染 health / 可重试队列。
+ */
+function cancelPendingHandoffDueToDependency(record: HandoffRecord, reason: string): boolean {
+  sqliteRun(
+    `UPDATE handoff_records
+        SET state = 'cancelled',
+            failure_reason = ?,
+            completed_at = datetime('now'),
+            updated_at = datetime('now')
+      WHERE id = ? AND state = 'pending' AND paused = 0`,
+    [reason, record.id],
+  );
+  const updated = sqliteGet<{ state: string }>(
+    `SELECT state FROM handoff_records WHERE id = ? LIMIT 1`,
+    [record.id],
+  );
+  return updated?.state === 'cancelled';
 }
 
 /**
@@ -254,7 +349,7 @@ export class HandoffWatcher {
       recoveryIntervalMs: options.recoveryIntervalMs ?? DEFAULT_RECOVERY_INTERVAL_MS,
       heartbeatStaleAfterMs: options.heartbeatStaleAfterMs ?? DEFAULT_HEARTBEAT_STALE_MS,
       maxRetry: options.maxRetry ?? DEFAULT_MAX_RETRY,
-      runningTooLongMs: options.runningTooLongMs ?? DEFAULT_RUNNING_TOO_LONG_MS,
+      runningTooLongMs: options.runningTooLongMs ?? resolveRunningTooLongMs(),
       taskRunner: options.taskRunner ?? defaultStubRunner,
       scheduler: options.scheduler ?? getBackgroundTaskScheduler(),
     };
@@ -356,6 +451,25 @@ export class HandoffWatcher {
         try {
           const dependencyState = evaluatePendingHandoffDependencies(record);
           if (dependencyState.status === 'waiting') {
+            skipped += 1;
+            continue;
+          }
+          if (dependencyState.status === 'cancelled') {
+            if (
+              cancelPendingHandoffDueToDependency(
+                record,
+                `blocked-by-dependency:${dependencyState.reason ?? 'unknown'}`,
+              )
+            ) {
+              const cancelledRecord = getHandoff({ userId: record.userId, handoffId: record.id });
+              if (cancelledRecord) {
+                publishHandoffEvent({
+                  type: 'handoff.cancelled',
+                  record: cancelledRecord,
+                  payload: { reason: cancelledRecord.failureReason ?? 'blocked-by-dependency' },
+                });
+              }
+            }
             skipped += 1;
             continue;
           }
@@ -600,6 +714,20 @@ export class HandoffWatcher {
    * 让前端实时感知崩溃恢复结果。
    */
   async recoveryTick(): Promise<{ recovered: number; failed: number }> {
+    try {
+      const legacyDismissed = dismissLegacyDependencyCancelledHandoffs();
+      if (legacyDismissed > 0) {
+        logGatewayWarn(
+          `[watcher] recovery 自动收敛历史 dependency-cancelled 失败 ${legacyDismissed} 条为 cancelled`,
+        );
+      }
+    } catch (e) {
+      logGatewayWarn(
+        `[watcher] recovery 收敛历史 dependency-cancelled 失败失败：${
+          e instanceof Error ? e.message : String(e)
+        }`,
+      );
+    }
     const cutoff = findStaleHeartbeatCutoffIso(this.options.heartbeatStaleAfterMs);
     // #8 doom-loop 墙钟阈值：started_at 早于此截止值的 running/claimed handoff
     // 即使心跳还在也强制 failed。复用 findStaleHeartbeatCutoffIso 的格式
@@ -1057,7 +1185,6 @@ export class HandoffWatcher {
             try {
               const { appendSessionMessageV2 } =
                 await import('../../message/message-v2-adapter.js');
-              const layerLabel = input.handoff.toRoleLayer;
               appendSessionMessageV2({
                 sessionId: input.toSessionId,
                 userId: input.handoff.userId,
@@ -1066,7 +1193,11 @@ export class HandoffWatcher {
                 content: [
                   {
                     type: 'text',
-                    text: `✅ ${layerLabel} 层任务已完成。`,
+                    text: formatCompletedMessage({
+                      handoffId: input.handoff.id,
+                      toRoleLayer: input.handoff.toRoleLayer,
+                      payload: input.handoff.payload,
+                    }),
                   },
                 ],
                 clientRequestId: `handoff:${input.handoff.id}:completed`,
@@ -1146,6 +1277,9 @@ export class HandoffWatcher {
                   ...(typeof originalPayload?.['escalationRound'] === 'number'
                     ? { globalEscalationRound: originalPayload['escalationRound'] }
                     : {}),
+                  ...(typeof originalPayload?.['qualityReviewRound'] === 'number'
+                    ? { qualityReviewRound: originalPayload['qualityReviewRound'] }
+                    : {}),
                 },
               });
               publishHandoffEvent({ type: 'handoff.created', record: nextHandoff });
@@ -1162,7 +1296,7 @@ export class HandoffWatcher {
                   content: [
                     {
                       type: 'text',
-                      text: '📋 spec/plan/tasks 已生成，已转交 PM2（开发管控层）进行架构审查和任务派发。',
+                      text: '📋 方案和任务清单已整理完成，接下来会自动安排执行。',
                     },
                   ],
                   clientRequestId: `handoff:${input.handoff.id}:auto-chain-pm2`,
@@ -1187,7 +1321,7 @@ export class HandoffWatcher {
                       content: [
                         {
                           type: 'text',
-                          text: '✅ PM1 已根据质量评审反馈完成重新规划，修正后的 spec/plan/tasks 已提交给 PM2 管控层。PM2 将重新进行架构审查和任务派发。',
+                          text: '✅ 已根据反馈更新方案，接下来会重新整理任务并继续执行。',
                         },
                       ],
                       clientRequestId: `handoff:${input.handoff.id}:replan-submitted`,
@@ -1231,7 +1365,7 @@ export class HandoffWatcher {
                   content: [
                     {
                       type: 'text',
-                      text: '团队规划已完成，但向开发管控层（pm2）的自动派发失败。spec/plan/tasks 已生成，请稍后重试或手动调整。',
+                      text: '团队已完成方案整理，但启动执行时出现异常，请稍后重试或调整需求。',
                     },
                   ],
                   clientRequestId: null,
@@ -1265,7 +1399,11 @@ export class HandoffWatcher {
                 content: [
                   {
                     type: 'text',
-                    text: `📦 ${input.handoff.toRoleLayer} 子任务已完成（handoff: ${input.handoff.id.slice(0, 8)}）。`,
+                    text: formatCompletedMessage({
+                      handoffId: input.handoff.id,
+                      toRoleLayer: input.handoff.toRoleLayer,
+                      payload: input.handoff.payload,
+                    }),
                   },
                 ],
                 clientRequestId: `handoff:${input.handoff.id}:executor-completed`,
@@ -1321,6 +1459,7 @@ export class HandoffWatcher {
             claimToken: input.claimToken,
             reason,
           });
+          let degradedToPm2 = false;
 
           // PM1 部分失败降级：如果 PM1 的 artifact-chain 在 spec/plan 生成后、
           // tasks 生成前失败（LLM 网络错误、校验失败等），spec/plan 产物已经
@@ -1409,11 +1548,15 @@ export class HandoffWatcher {
                     escalationRound,
                     // 传递全局升级轮次到 PM2 payload，确保 return-to-c 路径的断路器生效
                     globalEscalationRound: escalationRound,
+                    ...(typeof originalPayload?.['qualityReviewRound'] === 'number'
+                      ? { qualityReviewRound: originalPayload['qualityReviewRound'] }
+                      : {}),
                     degraded: true,
                     degradationReason: reason,
                   },
                 });
                 publishHandoffEvent({ type: 'handoff.created', record: nextHandoff });
+                degradedToPm2 = true;
                 console.warn(
                   `[watcher] PM1 失败但已有 ${artifactCount} 个产物，降级创建 pm1→pm2 handoff ${nextHandoff.id}（原因：${reason}）`,
                 );
@@ -1547,6 +1690,15 @@ export class HandoffWatcher {
               );
             }
 
+            // PM1 已失败但降级转交 PM2 继续推进：这条失败已被处置，
+            // 不再作为 failed 长期留在 health / 补救重试队列中。
+            if (degradedToPm2) {
+              autoDismissFailedHandoffs({
+                userId: input.handoff.userId,
+                handoffIds: [input.handoff.id],
+              });
+            }
+
             // executor/reviewer 失败后主动触发 PM2 quality review 检查：
             // 子任务虽然失败了（不是 completed），但已进入终态，PM2 应该能感知到
             // 并决定重试、改派或回退。不等 reconcilePendingPm2QualityReviews 被动扫描。
@@ -1577,16 +1729,31 @@ export class HandoffWatcher {
               }
             }
 
-            publishHandoffEvent({
-              type: 'handoff.failed',
-              record: {
-                ...input.handoff,
-                toSessionId: input.toSessionId,
-                state: 'failed' as const,
-                failureReason: reason,
-              },
-              payload: { reason },
+            // 上面的 quality review / 降级清理可能已把本条失败收敛为 cancelled
+            // （settleFailedChildren / autoDismissFailedHandoffs），这里必须以
+            // 最新状态发事件，避免迟到的 handoff.failed 把 cancelled 覆盖回失败。
+            const currentRecord = getHandoff({
+              userId: input.handoff.userId,
+              handoffId: input.handoff.id,
             });
+            if (currentRecord?.state === 'cancelled') {
+              publishHandoffEvent({
+                type: 'handoff.cancelled',
+                record: currentRecord,
+                payload: { reason: currentRecord.failureReason ?? reason },
+              });
+            } else {
+              publishHandoffEvent({
+                type: 'handoff.failed',
+                record: {
+                  ...input.handoff,
+                  toSessionId: input.toSessionId,
+                  state: 'failed' as const,
+                  failureReason: reason,
+                },
+                payload: { reason },
+              });
+            }
 
             // 在 toSession 写入失败消息，让前端 recovery 能拉取到失败原因，
             // 而不是只能看到 substate=failed 却不知道为什么。

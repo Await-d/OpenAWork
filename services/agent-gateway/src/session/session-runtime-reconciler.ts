@@ -57,7 +57,7 @@ export async function reconcileAllSessionRuntimes(): Promise<SessionRuntimeBatch
     `SELECT DISTINCT s.id, s.user_id
      FROM sessions s
      LEFT JOIN session_runtime_threads threads ON threads.session_id = s.id
-     LEFT JOIN permission_requests permissions ON permissions.session_id = s.id AND permissions.status = 'pending'
+     LEFT JOIN permission_requests permissions ON permissions.session_id = s.id AND permissions.status IN ('pending', 'deciding')
      LEFT JOIN question_requests questions ON questions.session_id = s.id AND questions.status = 'pending'
      WHERE s.state_status != 'idle'
         OR threads.session_id IS NOT NULL

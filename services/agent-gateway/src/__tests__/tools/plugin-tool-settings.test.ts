@@ -37,8 +37,8 @@ function tool(name: string): GatewayToolDefinition {
 }
 
 describe('plugin tool settings', () => {
-  // 本文件聚焦「用户级插件开关」语义；desktop_automation 另有一层运行环境门
-  // （DESKTOP_AUTOMATION=1），因此在这里把它固定为开，运行环境门的用例单独 stub。
+  // 本文件聚焦「用户级插件开关」语义；desktop_automation 已不再受
+  // DESKTOP_AUTOMATION 运行环境门控，是否注入只由插件开关决定。
   beforeAll(() => {
     vi.stubEnv('DESKTOP_AUTOMATION', '1');
   });
@@ -170,7 +170,7 @@ describe('plugin tool settings', () => {
     expect(isDesktopAutomationPluginEnabledForUser('user-1')).toBe(true);
   });
 
-  it('Given the runtime layer is off When the plugin is enabled Then desktop_automation is still hidden', () => {
+  it('Given DESKTOP_AUTOMATION=0 When the plugin is enabled Then desktop_automation stays visible', () => {
     mocks.sqliteGet.mockReturnValue({
       value: JSON.stringify({ desktopAutomation: { enabled: true } }),
     });
@@ -181,25 +181,18 @@ describe('plugin tool settings', () => {
         'user-1',
       );
 
-      // 环境关时不留「看得见、调不通」的死工具。
-      expect(filtered.map((entry) => entry.function.name)).toEqual(['read']);
+      // 运行环境变量不再作为桌面自动化的硬门：界面插件开关即可控制工具面。
+      expect(filtered.map((entry) => entry.function.name)).toEqual(['read', 'desktop_automation']);
     } finally {
       vi.stubEnv('DESKTOP_AUTOMATION', '1');
     }
   });
 
-  it('Given an env record When checking the runtime layer Then only DESKTOP_AUTOMATION counts', () => {
-    expect(isBuiltinToolRuntimeAvailable('desktop_automation', {})).toBe(false);
+  it('Given an env record When checking the runtime layer Then built-in tools stay available', () => {
+    expect(isBuiltinToolRuntimeAvailable('desktop_automation', {})).toBe(true);
     expect(isBuiltinToolRuntimeAvailable('desktop_automation', { DESKTOP_AUTOMATION: '0' })).toBe(
-      false,
-    );
-    expect(
-      isBuiltinToolRuntimeAvailable('desktop_automation', { OPENAWORK_BROWSER_LIVE: '1' }),
-    ).toBe(false);
-    expect(isBuiltinToolRuntimeAvailable('desktop_automation', { DESKTOP_AUTOMATION: '1' })).toBe(
       true,
     );
-    // 未被运行环境门治理的工具一律放行（门只能收紧，不能新增限制）。
     expect(isBuiltinToolRuntimeAvailable('read', {})).toBe(true);
   });
 });

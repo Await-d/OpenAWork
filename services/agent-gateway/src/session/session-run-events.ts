@@ -497,6 +497,14 @@ export function hasPersistedRunEvent(event: RunEvent): boolean {
   return Boolean((event as unknown as Record<PropertyKey, unknown>)[PERSISTED_RUN_EVENT]);
 }
 
+function isForeignKeyConstraintError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false;
+  const code = 'code' in error ? (error as { code?: unknown }).code : undefined;
+  if (code === 'SQLITE_CONSTRAINT_FOREIGNKEY') return true;
+  const message = 'message' in error ? (error as { message?: unknown }).message : undefined;
+  return typeof message === 'string' && message.includes('FOREIGN KEY constraint failed');
+}
+
 function persistRunEventRow(
   sessionId: string,
   event: RunEvent,
@@ -523,17 +531,30 @@ function persistRunEventRow(
   // `run_id` 四列只写不读，删列后必须从 INSERT 里省掉，否则报 no column named。
   // 见 session-run-event-columns.ts（一次性探测 + 缓存）。
   const columnPresence = resolveSessionRunEventColumnPresence();
-  const rowId = sqliteRunWithRowId(buildSessionRunEventInsertStatement(columnPresence), [
-    sessionId,
-    ...(columnPresence.user_id ? [userId] : []),
-    meta?.clientRequestId ?? null,
-    seq,
-    event.type,
-    ...(columnPresence.event_id ? [event.eventId ?? null] : []),
-    ...(columnPresence.run_id ? [runId] : []),
-    occurredAt,
-    JSON.stringify(event),
-  ]);
+  let rowId: number;
+  try {
+    rowId = sqliteRunWithRowId(buildSessionRunEventInsertStatement(columnPresence), [
+      sessionId,
+      ...(columnPresence.user_id ? [userId] : []),
+      meta?.clientRequestId ?? null,
+      seq,
+      event.type,
+      ...(columnPresence.event_id ? [event.eventId ?? null] : []),
+      ...(columnPresence.run_id ? [runId] : []),
+      occurredAt,
+      JSON.stringify(event),
+    ]);
+  } catch (error) {
+    if (isForeignKeyConstraintError(error)) {
+      // 会话或用户记录已被删除（例如流式执行途中删除会话 / 用户记录被重建）：
+      // 这是迟到事件，父行已不在，没有回放价值。与 `appendSessionEvent`
+      // （session-entry-store.ts）对已删会话迟到事件的契约保持一致：静默丢弃，
+      // 不写 mirror / 通知 / session_entry（它们同样会撞 FK），也不让异常冒泡——
+      // bash 实时输出等调用方没有 catch，异常会变成 unhandledRejection。
+      return { seq, rowId: null };
+    }
+    throw error;
+  }
   // Feed the in-memory scope recency index (see scope-recency-index.ts): pruning
   // then evicts by scope id instead of re-scanning the whole session.
   noteScopeWrite(sessionId, meta?.clientRequestId);

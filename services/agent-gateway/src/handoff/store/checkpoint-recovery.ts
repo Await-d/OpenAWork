@@ -24,6 +24,30 @@ export interface InterruptedHandoffRow {
   state: string;
   retry_count: number;
   to_session_id: string | null;
+  to_role_layer: string;
+  result_json: string | null;
+}
+
+/**
+ * PM2 handoff 已经完成 d→e/f/g 派发后长期保持 running（等子任务完成再评审）。
+ * 重启恢复不能再把它回退成 pending 重新跑 pm2-runner —— 那会重新全量派发一套
+ * 重复的子任务并覆盖 result_json 里的 dispatchedHandoffIds。保留 running，
+ * 交给 watcher 的 `reconcilePendingPm2QualityReviews` 继续等子任务 / 触发评审。
+ */
+function hasDispatchedChildHandoffs(resultJson: string | null | undefined): boolean {
+  if (!resultJson) {
+    return false;
+  }
+  try {
+    const parsed = JSON.parse(resultJson) as unknown;
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      return false;
+    }
+    const ids = (parsed as Record<string, unknown>)['dispatchedHandoffIds'];
+    return Array.isArray(ids) && ids.some((id) => typeof id === 'string' && id.length > 0);
+  } catch {
+    return false;
+  }
 }
 
 export interface RecoveryResult {
@@ -37,7 +61,22 @@ export interface RecoveryResult {
   failedIds: string[];
 }
 
-const DEFAULT_MAX_RETRY = 3;
+const DEFAULT_MAX_RETRY = 30;
+
+/**
+ * Gateway 重启恢复的重试上限。
+ *
+ * 默认放宽到 30：开发环境的热重载 / 进程短暂重启不属于 executor 执行失败，
+ * 不应在 3 次后把整个 handoff 判死并触发 PM2 重派；每次恢复都会沿用原会话
+ * 继续推进。部署方可按需通过 `OPENAWORK_GATEWAY_RESTART_MAX_RETRY` 收紧。
+ */
+function resolveDefaultMaxRetry(): number {
+  const raw = process.env['OPENAWORK_GATEWAY_RESTART_MAX_RETRY'];
+  if (!raw) return DEFAULT_MAX_RETRY;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed) || parsed < 1) return DEFAULT_MAX_RETRY;
+  return parsed;
+}
 
 /**
  * Gateway 启动时调用：恢复所有中断的 handoff。
@@ -47,10 +86,10 @@ const DEFAULT_MAX_RETRY = 3;
  *
  * 这确保 Gateway 崩溃/重启后，没有 handoff 卡在中间态。
  */
-export function recoverInterruptedHandoffs(maxRetry = DEFAULT_MAX_RETRY): RecoveryResult {
+export function recoverInterruptedHandoffs(maxRetry = resolveDefaultMaxRetry()): RecoveryResult {
   // 查找所有非终态的 handoff（claimed/running）
   const interrupted = sqliteAll<InterruptedHandoffRow>(
-    `SELECT id, state, retry_count, to_session_id
+    `SELECT id, state, retry_count, to_session_id, to_role_layer, result_json
      FROM handoff_records
      WHERE state IN ('claimed', 'running')`,
     [],
@@ -58,8 +97,21 @@ export function recoverInterruptedHandoffs(maxRetry = DEFAULT_MAX_RETRY): Recove
 
   const recoveredIds: string[] = [];
   const failedIds: string[] = [];
+  const preservedRunningPm2Ids: string[] = [];
 
   for (const row of interrupted) {
+    if (
+      row.state === 'running' &&
+      row.to_role_layer === 'pm2' &&
+      row.to_session_id !== null &&
+      hasDispatchedChildHandoffs(row.result_json)
+    ) {
+      // 已经派发过子任务、只是在等 e/f/g 完成的 PM2 父 handoff：保留 running，
+      // 避免重启后重复全量派发。子任务完成事件 / tickOnce 的
+      // reconcilePendingPm2QualityReviews 会继续驱动质量评审。
+      preservedRunningPm2Ids.push(row.id);
+      continue;
+    }
     if (row.retry_count >= maxRetry) {
       // 超过最大重试次数 → 标记为 failed
       sqliteRun(
@@ -96,10 +148,11 @@ export function recoverInterruptedHandoffs(maxRetry = DEFAULT_MAX_RETRY): Recove
     failedIds,
   };
 
-  if (result.recoveredCount > 0 || result.failedCount > 0) {
+  if (result.recoveredCount > 0 || result.failedCount > 0 || preservedRunningPm2Ids.length > 0) {
     console.info(
       `[checkpoint-v2] Gateway 重启恢复：${result.recoveredCount} 个 handoff 回退到 pending，` +
-        `${result.failedCount} 个因超过最大重试被标记为 failed`,
+        `${result.failedCount} 个因超过最大重试被标记为 failed，` +
+        `${preservedRunningPm2Ids.length} 个已派发的 PM2 父 handoff 保留 running 继续等待子任务`,
     );
   }
 

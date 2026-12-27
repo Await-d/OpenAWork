@@ -135,11 +135,103 @@ async function seedExhaustedGrill(sessionId: string, intent: string): Promise<vo
   grill.persistReceptionGrill(sessionId, exhausted, intent);
 }
 
+async function seedGrillAtConfirmation(
+  sessionId: string,
+  intent: string,
+  sourceRequestIds?: string[],
+): Promise<void> {
+  const grill = await import('../../handoff/runner/reception-grill-runner.js');
+  const awaiting = grill.advanceReceptionGrill({
+    state: grill.startReceptionGrill(intent),
+    reply: '1. 改单文件；2. 无约束；3. 代码变更；4. 测试通过',
+  }).state;
+  grill.persistReceptionGrill(sessionId, awaiting, intent, sourceRequestIds);
+}
+
+async function submitReceptionInbound(key: string, payload: Record<string, unknown>) {
+  const { submitInboundWithHistory } = await import('../../handoff/store/inbound-delivery.js');
+  return submitInboundWithHistory({
+    userId: USER_ID,
+    toSessionId: SESSION_ID,
+    roleLayer: 'reception',
+    fromRoleLayer: 'user',
+    messageType: 'user_input',
+    payload,
+    clientIdempotencyKey: key,
+    requestId: key,
+  });
+}
+
 function listHandoffsFor(sessionId: string): Array<{ id: string }> {
   return dbModule.sqliteAll<{ id: string }>(
     `SELECT id FROM handoff_records WHERE from_session_id = ?`,
     [sessionId],
   );
+}
+
+function readHandoffPayload(handoffId: string): Record<string, unknown> {
+  const row = dbModule.sqliteGet<{ payload_json: string }>(
+    `SELECT payload_json FROM handoff_records WHERE id = ?`,
+    [handoffId],
+  );
+  expect(row).toBeTruthy();
+  return JSON.parse(row!.payload_json) as Record<string, unknown>;
+}
+
+function seedResumeChildSessions(prefix: string): { exec: string; pm1: string; pm2: string } {
+  const pm1 = `${prefix}-pm1`;
+  const pm2 = `${prefix}-pm2`;
+  const exec = `${prefix}-exec`;
+  dbModule.sqliteRun(
+    `INSERT INTO sessions (id, user_id, title, metadata_json, role_layer, team_parent_session_id)
+     VALUES (?, ?, 'pm1', '{}', 'pm1', ?),
+            (?, ?, 'pm2', '{}', 'pm2', ?),
+            (?, ?, 'exec', '{}', 'executor', ?)`,
+    [pm1, USER_ID, SESSION_ID, pm2, USER_ID, SESSION_ID, exec, USER_ID, SESSION_ID],
+  );
+  return { exec, pm1, pm2 };
+}
+
+function createCompletedReceptionHandoff(input: {
+  payload: Record<string, unknown>;
+  toSessionId: string;
+}): string {
+  const handoff = handoffStore.createHandoff({
+    userId: USER_ID,
+    fromSessionId: SESSION_ID,
+    fromRoleLayer: 'reception',
+    toRoleLayer: 'pm1',
+    payload: input.payload,
+  });
+  handoffStore.claimHandoff({ handoffId: handoff.id, claimToken: `tok-init-${handoff.id}` });
+  handoffStore.startHandoff({
+    handoffId: handoff.id,
+    claimToken: `tok-init-${handoff.id}`,
+    toSessionId: input.toSessionId,
+  });
+  handoffStore.completeHandoff({ handoffId: handoff.id, claimToken: `tok-init-${handoff.id}` });
+  return handoff.id;
+}
+
+function createRunningExecutorHandoff(input: {
+  fromSessionId: string;
+  goal: string;
+  toSessionId: string;
+}): string {
+  const handoff = handoffStore.createHandoff({
+    userId: USER_ID,
+    fromSessionId: input.fromSessionId,
+    fromRoleLayer: 'pm2',
+    toRoleLayer: 'executor',
+    payload: { goal: input.goal },
+  });
+  handoffStore.claimHandoff({ handoffId: handoff.id, claimToken: `tok-exec-${handoff.id}` });
+  handoffStore.startHandoff({
+    handoffId: handoff.id,
+    claimToken: `tok-exec-${handoff.id}`,
+    toSessionId: input.toSessionId,
+  });
+  return handoff.id;
 }
 
 beforeAll(async () => {
@@ -259,7 +351,7 @@ describe('orchestrateReceptionInput', () => {
     },
   );
 
-  it('reception 会话已有活跃 handoff → triggered=false（避免并行链路）', async () => {
+  it('reception 会话已有活跃 handoff 时，只读提问仍即时回答且不创建新 handoff', async () => {
     handoffStore.createHandoff({
       userId: USER_ID,
       fromSessionId: SESSION_ID,
@@ -270,10 +362,75 @@ describe('orchestrateReceptionInput', () => {
     const result = await orchestrator.orchestrateReceptionInput({
       userId: USER_ID,
       receptionSessionId: SESSION_ID,
-      userIntent: '又来了',
+      userIntent: '这个项目用了什么技术栈',
+      persistUserMessage: false,
+      persistAckMessage: false,
     });
-    expect(result.triggered).toBe(false);
-    expect(result.reason).toBe('handoff-active');
+    expect(result).toMatchObject({ triggered: false, reason: 'light-answer' });
+    expect(runSessionInBackgroundMock).toHaveBeenCalledTimes(1);
+    expect(listHandoffsFor(SESSION_ID)).toHaveLength(1);
+    const substateStore = await import('../../handoff/store/substate-store.js');
+    expect(substateStore.getSubstate(SESSION_ID)?.substate).toBe('awaiting_downstream');
+  });
+
+  it('reception 会话已有活跃 handoff 时，新工作意图回执并转 deferred，不并行建链', async () => {
+    handoffStore.createHandoff({
+      userId: USER_ID,
+      fromSessionId: SESSION_ID,
+      fromRoleLayer: 'reception',
+      toRoleLayer: 'pm1',
+      payload: { sourceIntent: 'pre-existing' },
+    });
+    const result = await orchestrator.orchestrateReceptionInput({
+      userId: USER_ID,
+      receptionSessionId: SESSION_ID,
+      userIntent: '帮我实现一个登录页面',
+      persistUserMessage: false,
+      persistAckMessage: true,
+    });
+    expect(result).toMatchObject({ triggered: false, reason: 'deferred-until-handoff-free' });
+    expect(listHandoffsFor(SESSION_ID)).toHaveLength(1);
+    expect(listSessionTextParts(SESSION_ID).join('\n')).toContain('当前已有任务在后台执行中');
+  });
+
+  it('reception 会话已有活跃 handoff 时，「继续」回执 already-running 不重复续接', async () => {
+    handoffStore.createHandoff({
+      userId: USER_ID,
+      fromSessionId: SESSION_ID,
+      fromRoleLayer: 'reception',
+      toRoleLayer: 'pm1',
+      payload: { sourceIntent: 'pre-existing' },
+    });
+    const result = await orchestrator.orchestrateReceptionInput({
+      userId: USER_ID,
+      receptionSessionId: SESSION_ID,
+      userIntent: '继续',
+      persistUserMessage: false,
+      persistAckMessage: true,
+    });
+    expect(result).toMatchObject({ triggered: false, reason: 'already-running' });
+    expect(listHandoffsFor(SESSION_ID)).toHaveLength(1);
+    expect(listSessionTextParts(SESSION_ID).join('\n')).toContain('已经在后台运行中');
+  });
+
+  it('reception 会话已有活跃 handoff 时，「升级为完整流程」回执并转 deferred 不并行建链', async () => {
+    handoffStore.createHandoff({
+      userId: USER_ID,
+      fromSessionId: SESSION_ID,
+      fromRoleLayer: 'reception',
+      toRoleLayer: 'pm1',
+      payload: { sourceIntent: 'pre-existing' },
+    });
+    const result = await orchestrator.orchestrateReceptionInput({
+      userId: USER_ID,
+      receptionSessionId: SESSION_ID,
+      userIntent: '升级为完整流程',
+      persistUserMessage: false,
+      persistAckMessage: true,
+    });
+    expect(result).toMatchObject({ triggered: false, reason: 'deferred-until-handoff-free' });
+    expect(listHandoffsFor(SESSION_ID)).toHaveLength(1);
+    expect(listSessionTextParts(SESSION_ID).join('\n')).toContain('当前已有任务在后台执行中');
   });
 
   it('无 LLM 配置 → triggered=false（reason=no-llm-config）', async () => {
@@ -364,6 +521,31 @@ describe('orchestrateReceptionInput', () => {
     expect(handoffs).toHaveLength(0);
   });
 
+  it('discuss 路径用 clarify 只读模式回答，不创建 handoff 或调用改写 LLM', async () => {
+    const result = await orchestrator.orchestrateReceptionInput({
+      userId: USER_ID,
+      receptionSessionId: SESSION_ID,
+      userIntent: '我们讨论一下这个方案',
+      persistUserMessage: false,
+      persistAckMessage: false,
+    });
+
+    expect(result).toMatchObject({ triggered: false, reason: 'discuss-answer' });
+    expect(runSessionInBackgroundMock).toHaveBeenCalledTimes(1);
+    expect(runSessionInBackgroundMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sessionId: SESSION_ID,
+        userId: USER_ID,
+        requestData: expect.objectContaining({
+          dialogueMode: 'clarify',
+          message: '我们讨论一下这个方案',
+        }),
+      }),
+    );
+    expect(llmCompletion).not.toHaveBeenCalled();
+    expect(listHandoffsFor(SESSION_ID)).toHaveLength(0);
+  });
+
   it('grill 决策走确定性澄清链条，不触发前台模型轮次（无 dialogueMode 覆盖）', async () => {
     const result = await orchestrator.orchestrateReceptionInput({
       userId: USER_ID,
@@ -421,13 +603,15 @@ describe('orchestrateReceptionInput', () => {
         userId: USER_ID,
         receptionSessionId: SESSION_ID,
         userIntent: '帮我重构这个后端模块',
-        persistMessages: false,
+        persistUserMessage: false,
+        persistAckMessage: true,
       }),
       orchestrator.orchestrateReceptionInput({
         userId: USER_ID,
         receptionSessionId: SESSION_ID,
         userIntent: '帮我重构这个后端模块',
-        persistMessages: false,
+        persistUserMessage: false,
+        persistAckMessage: true,
       }),
     ]);
 
@@ -439,6 +623,10 @@ describe('orchestrateReceptionInput', () => {
     // 两者都没真正创建 handoff（无 LLM 配置），但关键不变量是：第二个被守卫确定性挡下，
     // 绝不会与第一个并行越过 active-handoff 检查去 createHandoff。
     expect([first, second].some((r) => r.triggered)).toBe(false);
+    // 守卫分支必须写入 ack（persistAck 默认 true 时不能再引用已删除的旧常量）。
+    expect(
+      listSessionTextParts(SESSION_ID).some((text) => text.includes('稍后会自动继续处理')),
+    ).toBe(true);
   }, 10_000);
 
   it('空项目首次真实任务前写入初始化状态提示，并继续派发 handoff', async () => {
@@ -494,7 +682,305 @@ describe('orchestrateReceptionInput', () => {
     const texts = listSessionTextParts(SESSION_ID);
     expect(texts.some((text) => text.includes('输入的内容太少了'))).toBe(true);
     expect(texts.some((text) => text.includes('帮我解释 XX'))).toBe(true);
-    expect(texts.some((text) => text.includes('输入过短'))).toBe(true);
+    expect(texts.some((text) => text.includes('路由判断'))).toBe(false);
+  });
+
+  it('路由 LLM 失败时写入结构化失败提示，而不是要求用户补充信息', async () => {
+    process.env['AI_API_BASE_URL'] = 'https://example.test/v1';
+    process.env['AI_API_KEY'] = 'sk-test';
+    process.env['AI_DEFAULT_MODEL'] = 'gpt-test';
+    llmCompletion.mockRejectedValueOnce(new Error('upstream 503'));
+
+    const result = await orchestrator.orchestrateReceptionInput({
+      userId: USER_ID,
+      receptionSessionId: SESSION_ID,
+      userIntent: '这个请求',
+      persistUserMessage: false,
+      persistAckMessage: true,
+    });
+
+    expect(result.triggered).toBe(false);
+    expect(result.reason).toBe('clarify-needed');
+    const texts = listSessionTextParts(SESSION_ID);
+    const ack = texts.find((text) => text.includes('意图路由调用失败'));
+    expect(ack).toBeTruthy();
+    expect(ack).toContain('**原因**');
+    expect(ack).toContain('**下一步**');
+    expect(ack).toContain('_技术详情：upstream 503_');
+    expect(ack).not.toContain('我需要更多信息才能帮你');
+  });
+
+  it('「继续」在路由前确定性续接，并把上一轮原任务目标带回规划层', async () => {
+    dbModule.sqliteRun(`UPDATE sessions SET metadata_json = ? WHERE id = ?`, [
+      JSON.stringify({ teamWorkspaceId: TEAM_WORKSPACE_ID }),
+      SESSION_ID,
+    ]);
+    const failedHandoff = handoffStore.createHandoff({
+      userId: USER_ID,
+      fromSessionId: SESSION_ID,
+      fromRoleLayer: 'reception',
+      toRoleLayer: 'pm1',
+      payload: {
+        sourceIntent: '给登录页加验证码',
+        rewrittenIntent: '给登录页增加图形验证码并补测试',
+      },
+    });
+    handoffStore.claimHandoff({ handoffId: failedHandoff.id, claimToken: 'tok-resume-test' });
+    handoffStore.startHandoff({
+      handoffId: failedHandoff.id,
+      claimToken: 'tok-resume-test',
+      toSessionId: SESSION_ID,
+    });
+    handoffStore.failHandoff({
+      handoffId: failedHandoff.id,
+      claimToken: 'tok-resume-test',
+      reason: 'planning-generation-failed: T005 标题格式错误；需要用户介入',
+    });
+
+    const result = await orchestrator.orchestrateReceptionInput({
+      userId: USER_ID,
+      receptionSessionId: SESSION_ID,
+      userIntent: '继续',
+      persistUserMessage: false,
+      persistAckMessage: true,
+    });
+
+    expect(result.triggered).toBe(true);
+    expect(listHandoffsFor(SESSION_ID)).toHaveLength(2);
+    expect(handoffStore.getHandoff({ userId: USER_ID, handoffId: failedHandoff.id })?.state).toBe(
+      'cancelled',
+    );
+    const createdRows = dbModule.sqliteAll<{ payload_json: string }>(
+      `SELECT payload_json FROM handoff_records WHERE from_session_id = ? AND id != ?`,
+      [SESSION_ID, failedHandoff.id],
+    );
+    expect(createdRows).toHaveLength(1);
+    const payload = JSON.parse(createdRows[0]!.payload_json) as Record<string, unknown>;
+    expect(payload['isResume']).toBe(true);
+    expect(payload['sourceIntent']).toBe('给登录页加验证码');
+    expect(String(payload['rewrittenIntent'])).toContain(
+      '原任务目标：给登录页增加图形验证码并补测试',
+    );
+    expect(payload['resumeGoal']).toBe('给登录页增加图形验证码并补测试');
+    const texts = listSessionTextParts(SESSION_ID);
+    expect(texts.some((text) => text.includes('续接上次未完成'))).toBe(true);
+    expect(texts.some((text) => text.includes('原任务目标'))).toBe(true);
+    expect(texts.some((text) => text.includes('我需要更多信息才能帮你'))).toBe(false);
+  });
+
+  it('仅 executor handoff 活跃时，续接回溯历史 intake 而非取子任务 goal', async () => {
+    dbModule.sqliteRun(`UPDATE sessions SET metadata_json = ? WHERE id = ?`, [
+      JSON.stringify({ teamWorkspaceId: TEAM_WORKSPACE_ID }),
+      SESSION_ID,
+    ]);
+    const children = seedResumeChildSessions('s-orch-history');
+    createCompletedReceptionHandoff({
+      payload: {
+        sourceIntent: '实现订单支付功能',
+        rewrittenIntent: '实现订单支付功能并补齐测试',
+      },
+      toSessionId: children.pm1,
+    });
+    createRunningExecutorHandoff({
+      fromSessionId: children.pm2,
+      goal: '子任务：给支付按钮加 loading',
+      toSessionId: children.exec,
+    });
+
+    const result = await orchestrator.orchestrateReceptionInput({
+      userId: USER_ID,
+      receptionSessionId: SESSION_ID,
+      userIntent: '继续',
+      persistUserMessage: false,
+      persistAckMessage: true,
+    });
+
+    expect(result.triggered).toBe(true);
+    const payload = readHandoffPayload(result.handoffId!);
+    expect(payload['isResume']).toBe(true);
+    expect(payload['sourceIntent']).toBe('实现订单支付功能');
+    expect(payload['resumeGoal']).toBe('实现订单支付功能并补齐测试');
+    expect(payload['resumeGoal']).not.toBe('子任务：给支付按钮加 loading');
+    expect(String(payload['rewrittenIntent'])).toContain('原任务目标：实现订单支付功能并补齐测试');
+    expect(String(payload['rewrittenIntent'])).not.toContain('子任务：给支付按钮加 loading');
+  });
+
+  it('连续两次「继续」续接后原任务目标仍保留，不会退化成续接命令字面量', async () => {
+    dbModule.sqliteRun(`UPDATE sessions SET metadata_json = ? WHERE id = ?`, [
+      JSON.stringify({ teamWorkspaceId: TEAM_WORKSPACE_ID }),
+      SESSION_ID,
+    ]);
+    const children = seedResumeChildSessions('s-orch-resume-twice');
+    createCompletedReceptionHandoff({
+      payload: { sourceIntent: '实现 X', rewrittenIntent: '实现 X' },
+      toSessionId: children.pm1,
+    });
+    createRunningExecutorHandoff({
+      fromSessionId: children.pm2,
+      goal: '子任务：修一个按钮样式',
+      toSessionId: children.exec,
+    });
+
+    const first = await orchestrator.orchestrateReceptionInput({
+      userId: USER_ID,
+      receptionSessionId: SESSION_ID,
+      userIntent: '继续',
+      persistUserMessage: false,
+      persistAckMessage: false,
+    });
+    expect(first.triggered).toBe(true);
+    const firstPayload = readHandoffPayload(first.handoffId!);
+    expect(firstPayload['sourceIntent']).toBe('实现 X');
+    expect(firstPayload['resumeGoal']).toBe('实现 X');
+
+    // 让第一次续接 handoff 结束，允许发起第二次续接。
+    dbModule.sqliteRun(
+      `UPDATE handoff_records
+          SET state = 'completed', completed_at = datetime('now'), updated_at = datetime('now')
+        WHERE id = ?`,
+      [first.handoffId!],
+    );
+
+    const second = await orchestrator.orchestrateReceptionInput({
+      userId: USER_ID,
+      receptionSessionId: SESSION_ID,
+      userIntent: '继续',
+      persistUserMessage: false,
+      persistAckMessage: false,
+    });
+    expect(second.triggered).toBe(true);
+    const secondPayload = readHandoffPayload(second.handoffId!);
+    expect(secondPayload['isResume']).toBe(true);
+    expect(secondPayload['sourceIntent']).toBe('实现 X');
+    expect(secondPayload['resumeGoal']).toBe('实现 X');
+    expect(secondPayload['sourceIntent']).not.toBe('继续');
+    expect(secondPayload['resumeGoal']).not.toBe('继续');
+  });
+
+  it('无可用历史意图时不以「继续」覆盖 sourceIntent，重复续接也不产生命令字面量目标', async () => {
+    dbModule.sqliteRun(`UPDATE sessions SET metadata_json = ? WHERE id = ?`, [
+      JSON.stringify({ teamWorkspaceId: TEAM_WORKSPACE_ID }),
+      SESSION_ID,
+    ]);
+    const legacy = handoffStore.createHandoff({
+      userId: USER_ID,
+      fromSessionId: SESSION_ID,
+      fromRoleLayer: 'reception',
+      toRoleLayer: 'pm1',
+      payload: {},
+    });
+    handoffStore.claimHandoff({ handoffId: legacy.id, claimToken: 'tok-empty-intent' });
+    handoffStore.startHandoff({
+      handoffId: legacy.id,
+      claimToken: 'tok-empty-intent',
+      toSessionId: SESSION_ID,
+    });
+    handoffStore.failHandoff({
+      handoffId: legacy.id,
+      claimToken: 'tok-empty-intent',
+      reason: 'payload-missing',
+    });
+
+    const first = await orchestrator.orchestrateReceptionInput({
+      userId: USER_ID,
+      receptionSessionId: SESSION_ID,
+      userIntent: '继续',
+      persistUserMessage: false,
+      persistAckMessage: false,
+    });
+    expect(first.triggered).toBe(true);
+    const firstPayload = readHandoffPayload(first.handoffId!);
+    expect(firstPayload['sourceIntent']).not.toBe('继续');
+    expect(firstPayload['resumeGoal']).not.toBe('继续');
+
+    dbModule.sqliteRun(
+      `UPDATE handoff_records
+          SET state = 'failed', failure_reason = 'no-target', updated_at = datetime('now')
+        WHERE id = ?`,
+      [first.handoffId!],
+    );
+    const second = await orchestrator.orchestrateReceptionInput({
+      userId: USER_ID,
+      receptionSessionId: SESSION_ID,
+      userIntent: '重试',
+      persistUserMessage: false,
+      persistAckMessage: false,
+    });
+    expect(second.triggered).toBe(true);
+    const secondPayload = readHandoffPayload(second.handoffId!);
+    expect(secondPayload['sourceIntent']).not.toBe('重试');
+    expect(secondPayload['resumeGoal']).not.toBe('重试');
+  });
+
+  it('纯新会话的「继续」没有可恢复工作时不会伪造续接 handoff', async () => {
+    dbModule.sqliteRun(`UPDATE sessions SET metadata_json = ? WHERE id = ?`, [
+      JSON.stringify({ teamWorkspaceId: TEAM_WORKSPACE_ID }),
+      SESSION_ID,
+    ]);
+    delete process.env['OPENAI_API_KEY'];
+    delete process.env['OPENAI_API_BASE_URL'];
+    delete process.env['ANTHROPIC_API_KEY'];
+    delete process.env['LLM_API_KEY'];
+    delete process.env['LLM_API_BASE_URL'];
+    delete process.env['AUXILIARY_LLM_API_KEY'];
+    delete process.env['AUXILIARY_LLM_API_BASE_URL'];
+
+    const result = await orchestrator.orchestrateReceptionInput({
+      userId: USER_ID,
+      receptionSessionId: SESSION_ID,
+      userIntent: '继续',
+      persistUserMessage: false,
+      persistAckMessage: false,
+    });
+
+    expect(result.triggered).toBe(false);
+    expect(listHandoffsFor(SESSION_ID)).toHaveLength(0);
+  });
+
+  it('路由 LLM 失败时，有可恢复工作且输入指向上次任务会降级续接', async () => {
+    process.env['AI_API_BASE_URL'] = 'https://example.test/v1';
+    process.env['AI_API_KEY'] = 'sk-test';
+    process.env['AI_DEFAULT_MODEL'] = 'gpt-test';
+    dbModule.sqliteRun(`UPDATE sessions SET metadata_json = ? WHERE id = ?`, [
+      JSON.stringify({ teamWorkspaceId: TEAM_WORKSPACE_ID }),
+      SESSION_ID,
+    ]);
+    const failedHandoff = handoffStore.createHandoff({
+      userId: USER_ID,
+      fromSessionId: SESSION_ID,
+      fromRoleLayer: 'reception',
+      toRoleLayer: 'pm1',
+      payload: {
+        sourceIntent: '给登录页加验证码',
+        rewrittenIntent: '给登录页增加图形验证码并补测试',
+      },
+    });
+    handoffStore.claimHandoff({ handoffId: failedHandoff.id, claimToken: 'tok-resume-cue' });
+    handoffStore.startHandoff({
+      handoffId: failedHandoff.id,
+      claimToken: 'tok-resume-cue',
+      toSessionId: SESSION_ID,
+    });
+    handoffStore.failHandoff({
+      handoffId: failedHandoff.id,
+      claimToken: 'tok-resume-cue',
+      reason: 'planning-generation-failed: 生成超时；需要用户介入',
+    });
+    llmCompletion.mockRejectedValueOnce(new Error('router LLM timeout (8s)'));
+
+    const result = await orchestrator.orchestrateReceptionInput({
+      userId: USER_ID,
+      receptionSessionId: SESSION_ID,
+      userIntent: '上次那个弄完它',
+      persistUserMessage: false,
+      persistAckMessage: true,
+    });
+
+    expect(result.triggered).toBe(true);
+    expect(listHandoffsFor(SESSION_ID)).toHaveLength(2);
+    const texts = listSessionTextParts(SESSION_ID);
+    expect(texts.some((text) => text.includes('续接上次未完成'))).toBe(true);
+    expect(texts.some((text) => text.includes('我需要更多信息才能帮你'))).toBe(false);
   });
 
   it('意图改写辅助 LLM prompt 注入 reception 可读工作区知识', async () => {
@@ -539,6 +1025,165 @@ describe('orchestrateReceptionInput', () => {
     expect(rewritePrompt).toContain('workspace-knowledge:reception');
     expect(rewritePrompt).toContain('接待层改写模型必须使用的工作区知识。');
     expect(rewritePrompt).not.toContain('PM1 专用知识不应进入接待层改写模型。');
+  }, 10_000);
+
+  it('意图改写 prompt 注入主对话历史，并排除本轮输入', async () => {
+    process.env['AI_API_BASE_URL'] = 'https://example.test/v1';
+    process.env['AI_API_KEY'] = 'sk-test';
+    process.env['AI_DEFAULT_MODEL'] = 'gpt-test';
+    const { appendSessionMessageV2 } = await import('../../message/message-v2-adapter.js');
+    const baseTime = Date.now() - 10_000;
+    appendSessionMessageV2({
+      sessionId: SESSION_ID,
+      userId: USER_ID,
+      role: 'user',
+      content: [{ type: 'text', text: '我想给登录页加一个图形验证码' }],
+      clientRequestId: 'history-turn-1',
+      createdAt: baseTime,
+    });
+    appendSessionMessageV2({
+      sessionId: SESSION_ID,
+      userId: USER_ID,
+      role: 'assistant',
+      agentId: 'interaction-agent',
+      content: [{ type: 'text', text: '好的，我先看看登录页的现有实现。' }],
+      clientRequestId: 'history-turn-1',
+      createdAt: baseTime + 1000,
+    });
+    appendSessionMessageV2({
+      sessionId: SESSION_ID,
+      userId: USER_ID,
+      role: 'user',
+      content: [{ type: 'text', text: '顺便把按钮样式改成深色主题' }],
+      clientRequestId: 'history-turn-2',
+      createdAt: baseTime + 2000,
+    });
+
+    const result = await orchestrator.orchestrateReceptionInput({
+      userId: USER_ID,
+      receptionSessionId: SESSION_ID,
+      userIntent: '帮我实现这个登录页面',
+      streamClientRequestId: 'history-current-turn',
+      persistAckMessage: false,
+      autoRunInit: false,
+    });
+
+    expect(result.triggered).toBe(true);
+    const prompts = llmCompletion.mock.calls.map((call) => call[0].prompt);
+    const rewritePrompt = prompts.find((prompt) => prompt.includes('团队协作交互代理'));
+    expect(rewritePrompt).toBeTruthy();
+    expect(rewritePrompt).toContain('对话历史');
+    expect(rewritePrompt).toContain('我想给登录页加一个图形验证码');
+    expect(rewritePrompt).toContain('好的，我先看看登录页的现有实现。');
+    expect(rewritePrompt).toContain('顺便把按钮样式改成深色主题');
+    const historyStart = rewritePrompt!.indexOf('对话历史（与普通会话使用同一份活跃历史');
+    expect(historyStart).toBeGreaterThanOrEqual(0);
+    const historySection = rewritePrompt!.slice(
+      historyStart,
+      rewritePrompt!.indexOf('请按以下格式输出'),
+    );
+    expect(historySection).not.toContain('帮我实现这个登录页面');
+  }, 10_000);
+
+  it('路由与改写复用同一轮历史快照，不把路由期间到达的后续消息混入本轮', async () => {
+    process.env['AI_API_BASE_URL'] = 'https://example.test/v1';
+    process.env['AI_API_KEY'] = 'sk-test';
+    process.env['AI_DEFAULT_MODEL'] = 'gpt-test';
+    const { appendSessionMessageV2 } = await import('../../message/message-v2-adapter.js');
+    const baseTime = Date.now() - 10_000;
+    appendSessionMessageV2({
+      sessionId: SESSION_ID,
+      userId: USER_ID,
+      role: 'user',
+      content: [{ type: 'text', text: '之前确认要加图形验证码' }],
+      clientRequestId: 'snapshot-history-1',
+      createdAt: baseTime,
+    });
+
+    let routePrompt = '';
+    let rewritePrompt = '';
+    llmCompletion.mockImplementationOnce(async (config: { prompt: string }) => {
+      routePrompt = config.prompt;
+      appendSessionMessageV2({
+        sessionId: SESSION_ID,
+        userId: USER_ID,
+        role: 'user',
+        content: [{ type: 'text', text: '并发到达的后续消息不应进入本轮' }],
+        clientRequestId: 'snapshot-concurrent-turn',
+        createdAt: Date.now(),
+      });
+      return 'DECISION: ORCHESTRATE\nREASON: 测试快照\nDEPTH: L2';
+    });
+    llmCompletion.mockImplementationOnce(async (config: { prompt: string }) => {
+      rewritePrompt = config.prompt;
+      return '【改写结果】实现登录页\n【推荐角色】planner\n【下一步】派发执行';
+    });
+
+    const result = await orchestrator.orchestrateReceptionInput({
+      userId: USER_ID,
+      receptionSessionId: SESSION_ID,
+      userIntent: '这个请求',
+      streamClientRequestId: 'snapshot-current-turn',
+      persistAckMessage: false,
+      autoRunInit: false,
+    });
+
+    expect(result.triggered).toBe(true);
+    expect(routePrompt).toContain('之前确认要加图形验证码');
+    expect(routePrompt).not.toContain('并发到达的后续消息不应进入本轮');
+    expect(rewritePrompt).toContain('之前确认要加图形验证码');
+    expect(rewritePrompt).not.toContain('并发到达的后续消息不应进入本轮');
+  }, 10_000);
+
+  it('路由 LLM prompt 在没有未完成任务时也包含主对话历史', async () => {
+    process.env['AI_API_BASE_URL'] = 'https://example.test/v1';
+    process.env['AI_API_KEY'] = 'sk-test';
+    process.env['AI_DEFAULT_MODEL'] = 'gpt-test';
+    const { appendSessionMessageV2 } = await import('../../message/message-v2-adapter.js');
+    const baseTime = Date.now() - 10_000;
+    appendSessionMessageV2({
+      sessionId: SESSION_ID,
+      userId: USER_ID,
+      role: 'user',
+      content: [{ type: 'text', text: '我们刚聊到登录页的验证码' }],
+      clientRequestId: 'route-history-1',
+      createdAt: baseTime,
+    });
+    appendSessionMessageV2({
+      sessionId: SESSION_ID,
+      userId: USER_ID,
+      role: 'assistant',
+      agentId: 'interaction-agent',
+      content: [{ type: 'text', text: '是的，之前确认用图形验证码。' }],
+      clientRequestId: 'route-history-1',
+      createdAt: baseTime + 1000,
+    });
+
+    let routePrompt = '';
+    llmCompletion.mockImplementationOnce(async (config: { prompt: string }) => {
+      routePrompt = config.prompt;
+      return 'DECISION: CLARIFY\nREASON: 测试用澄清';
+    });
+
+    const result = await orchestrator.orchestrateReceptionInput({
+      userId: USER_ID,
+      receptionSessionId: SESSION_ID,
+      userIntent: '这个请求',
+      streamClientRequestId: 'route-current-turn',
+      persistAckMessage: false,
+      autoRunInit: false,
+    });
+
+    expect(result.reason).toBe('clarify-needed');
+    expect(routePrompt).toContain('历史任务上下文');
+    expect(routePrompt).toContain('当前没有未完成的历史任务。');
+    expect(routePrompt).toContain('对话历史');
+    expect(routePrompt).toContain('我们刚聊到登录页的验证码');
+    expect(routePrompt).toContain('是的，之前确认用图形验证码。');
+    const routeHistoryStart = routePrompt.indexOf('历史任务上下文：\n');
+    expect(routeHistoryStart).toBeGreaterThanOrEqual(0);
+    const historySection = routePrompt.slice(routeHistoryStart, routePrompt.indexOf('用户输入：'));
+    expect(historySection).not.toContain('这个请求');
   }, 10_000);
 
   it('意图改写失败时 ack 透出上游真实原因、模型与上游地址，而非只提示重试', async () => {
@@ -819,6 +1464,151 @@ describe('orchestrateReceptionInput', () => {
   }, 10_000);
 });
 
+// ─── 入站确定性业务拒绝收口 ────────────────────────────────────────────────
+describe('入站确定性业务拒绝收口', () => {
+  async function readOutcome(inboundId: string): Promise<Record<string, unknown>> {
+    const row = dbModule.sqliteGet<{ outcome_json: string | null }>(
+      'SELECT outcome_json FROM team_inbound_outbox WHERE inbound_id = ?',
+      [inboundId],
+    );
+    expect(row?.outcome_json).toBeTruthy();
+    return JSON.parse(row!.outcome_json!) as Record<string, unknown>;
+  }
+
+  it('grill 确认时图片超过 20 张：记录确定性结果，重放不再写 ack', async () => {
+    await seedGrillAtConfirmation(SESSION_ID, '把需求图拼成海报');
+    const inputParts = Array.from({ length: 21 }, (_, index) => ({
+      type: 'input_image' as const,
+      imageUrl: `https://example.test/poster-${index}.png`,
+    }));
+    const submitted = await submitReceptionInbound('grill-too-many-images', {
+      text: '可以',
+      inputParts,
+    });
+
+    const first = await orchestrator.orchestrateReceptionInput({
+      userId: USER_ID,
+      receptionSessionId: SESSION_ID,
+      userIntent: '可以',
+      inputParts,
+      streamClientRequestId: 'grill-too-many-images',
+      persistUserMessage: false,
+      persistAckMessage: true,
+    });
+    expect(first).toMatchObject({ triggered: false, reason: 'too-many-images' });
+    expect(await readOutcome(submitted.record.id)).toMatchObject({
+      triggered: false,
+      reason: 'too-many-images',
+    });
+
+    const replay = await orchestrator.orchestrateReceptionInput({
+      userId: USER_ID,
+      receptionSessionId: SESSION_ID,
+      userIntent: '可以',
+      inputParts,
+      streamClientRequestId: 'grill-too-many-images',
+      persistUserMessage: false,
+      persistAckMessage: true,
+    });
+    expect(replay).toMatchObject({ triggered: false, reason: 'too-many-images' });
+    expect(
+      listSessionTextParts(SESSION_ID).filter((text) => text.includes('本次需求图片超过20张')),
+    ).toHaveLength(1);
+  });
+
+  it('原始图片消息不可用：记录确定性结果，重放不再写 ack', async () => {
+    await seedGrillAtConfirmation(SESSION_ID, '按图实现页面', ['missing-image-source']);
+    const submitted = await submitReceptionInbound('grill-image-missing', { text: '可以' });
+
+    const first = await orchestrator.orchestrateReceptionInput({
+      userId: USER_ID,
+      receptionSessionId: SESSION_ID,
+      userIntent: '可以',
+      streamClientRequestId: 'grill-image-missing',
+      persistUserMessage: false,
+      persistAckMessage: true,
+    });
+    expect(first).toMatchObject({ triggered: false, reason: 'image-source-unavailable' });
+    expect(await readOutcome(submitted.record.id)).toMatchObject({
+      triggered: false,
+      reason: 'image-source-unavailable',
+    });
+
+    const replay = await orchestrator.orchestrateReceptionInput({
+      userId: USER_ID,
+      receptionSessionId: SESSION_ID,
+      userIntent: '可以',
+      streamClientRequestId: 'grill-image-missing',
+      persistUserMessage: false,
+      persistAckMessage: true,
+    });
+    expect(replay).toMatchObject({ triggered: false, reason: 'image-source-unavailable' });
+    expect(
+      listSessionTextParts(SESSION_ID).filter((text) => text.includes('原始图片消息已不可用')),
+    ).toHaveLength(1);
+  });
+
+  it.each([
+    {
+      name: '补充图片轮次超过 20 次（图片-only 输入）',
+      requestId: 'grill-image-only-too-many-sources',
+      userIntent: '',
+      payloadText: undefined,
+    },
+    {
+      name: '补充图片轮次超过 20 次（回答澄清时带回图片）',
+      requestId: 'grill-reply-too-many-sources',
+      userIntent: '1. 改单文件；2. 无约束；3. 代码变更；4. 测试通过',
+      payloadText: '1. 改单文件；2. 无约束；3. 代码变更；4. 测试通过',
+    },
+  ])('$name：记录确定性结果，重放不再写 ack', async (scenario) => {
+    const grill = await import('../../handoff/runner/reception-grill-runner.js');
+    const sources = Array.from({ length: 20 }, (_, index) => `grill-source-${index}`);
+    grill.persistReceptionGrill(
+      SESSION_ID,
+      grill.startReceptionGrill('补充图片任务'),
+      '补充图片任务',
+      sources,
+    );
+    const inputParts = [
+      { type: 'input_image' as const, imageUrl: 'https://example.test/extra.png' },
+    ];
+    const submitted = await submitReceptionInbound(scenario.requestId, {
+      ...(scenario.payloadText !== undefined ? { text: scenario.payloadText } : {}),
+      inputParts,
+    });
+
+    const first = await orchestrator.orchestrateReceptionInput({
+      userId: USER_ID,
+      receptionSessionId: SESSION_ID,
+      userIntent: scenario.userIntent,
+      inputParts,
+      streamClientRequestId: scenario.requestId,
+      persistUserMessage: false,
+      persistAckMessage: true,
+    });
+    expect(first).toMatchObject({ triggered: false, reason: 'too-many-image-sources' });
+    expect(await readOutcome(submitted.record.id)).toMatchObject({
+      triggered: false,
+      reason: 'too-many-image-sources',
+    });
+
+    const replay = await orchestrator.orchestrateReceptionInput({
+      userId: USER_ID,
+      receptionSessionId: SESSION_ID,
+      userIntent: scenario.userIntent,
+      inputParts,
+      streamClientRequestId: scenario.requestId,
+      persistUserMessage: false,
+      persistAckMessage: true,
+    });
+    expect(replay).toMatchObject({ triggered: false, reason: 'too-many-image-sources' });
+    expect(
+      listSessionTextParts(SESSION_ID).filter((text) => text.includes('图片补充轮次超过20次')),
+    ).toHaveLength(1);
+  });
+});
+
 // ─── T-17 深度可见与升级入口 ────────────────────────────────────────────────
 describe('T-17 编排深度可见与升级', () => {
   beforeEach(() => {
@@ -974,4 +1764,253 @@ describe('T-17 编排深度可见与升级', () => {
     expect(ack).not.toContain('用户要求升级');
     expect(result.reason).not.toBe('l1-fast-lane');
   }, 10_000);
+});
+
+describe('buildReceptionConversationHistory', () => {
+  it('只保留可读的 user/assistant 文本，排除本轮请求族、synthetic、错误消息、内部事件与工具输出', async () => {
+    const { appendSessionMessageV2 } = await import('../../message/message-v2-adapter.js');
+    const { buildReceptionConversationHistory } =
+      await import('../../handoff/runner/reception-conversation-history.js');
+    const baseTime = Date.now() - 20_000;
+    appendSessionMessageV2({
+      sessionId: SESSION_ID,
+      userId: USER_ID,
+      role: 'user',
+      content: [{ type: 'text', text: '第一轮问题' }],
+      clientRequestId: 'history-filter-1',
+      createdAt: baseTime,
+    });
+    appendSessionMessageV2({
+      sessionId: SESSION_ID,
+      userId: USER_ID,
+      role: 'assistant',
+      agentId: 'interaction-agent',
+      content: [{ type: 'text', text: '第一轮回答' }],
+      clientRequestId: 'history-filter-1',
+      createdAt: baseTime + 100,
+    });
+    appendSessionMessageV2({
+      sessionId: SESSION_ID,
+      userId: USER_ID,
+      role: 'user',
+      content: [{ type: 'text', text: '合成上下文不应出现', synthetic: true }],
+      clientRequestId: 'history-filter-synthetic',
+      createdAt: baseTime + 200,
+    });
+    appendSessionMessageV2({
+      sessionId: SESSION_ID,
+      userId: USER_ID,
+      role: 'assistant',
+      agentId: 'interaction-agent',
+      content: [{ type: 'text', text: '错误消息不应出现' }],
+      clientRequestId: 'history-filter-error',
+      createdAt: baseTime + 300,
+      status: 'error',
+    });
+    appendSessionMessageV2({
+      sessionId: SESSION_ID,
+      userId: USER_ID,
+      role: 'assistant',
+      agentId: 'interaction-agent',
+      content: [{ type: 'text', text: '内部事件不应出现' }],
+      clientRequestId: 'assistant_event:filter-1',
+      createdAt: baseTime + 400,
+    });
+    appendSessionMessageV2({
+      sessionId: SESSION_ID,
+      userId: USER_ID,
+      role: 'user',
+      content: [{ type: 'text', text: '本轮输入不应出现' }],
+      clientRequestId: 'history-filter-current',
+      createdAt: baseTime + 500,
+    });
+    appendSessionMessageV2({
+      sessionId: SESSION_ID,
+      userId: USER_ID,
+      role: 'assistant',
+      agentId: 'interaction-agent',
+      content: [{ type: 'text', text: '本轮派生 ack 不应出现' }],
+      clientRequestId: 'history-filter-current:ack',
+      createdAt: baseTime + 600,
+    });
+    appendSessionMessageV2({
+      sessionId: SESSION_ID,
+      userId: USER_ID,
+      role: 'assistant',
+      agentId: 'interaction-agent',
+      content: [{ type: 'text', text: '本轮派生中间输出不应出现' }],
+      clientRequestId: 'history-filter-current:assistant:0',
+      createdAt: baseTime + 700,
+    });
+    appendSessionMessageV2({
+      sessionId: SESSION_ID,
+      userId: USER_ID,
+      role: 'assistant',
+      agentId: 'interaction-agent',
+      content: [
+        { type: 'text', text: '我先读一下登录页文件。' },
+        {
+          type: 'tool_call',
+          toolCallId: 'history-filter-tool',
+          toolName: 'read',
+          input: { path: 'login.tsx' },
+        },
+        {
+          type: 'tool_result',
+          toolCallId: 'history-filter-tool',
+          toolName: 'read',
+          output: '工具结果不应出现',
+          isError: false,
+        },
+      ],
+      clientRequestId: 'history-filter-tool-turn',
+      createdAt: baseTime + 450,
+    });
+    const history = buildReceptionConversationHistory({
+      sessionId: SESSION_ID,
+      userId: USER_ID,
+      excludeClientRequestId: 'history-filter-current',
+    });
+
+    expect(history).toContain('用户：第一轮问题');
+    expect(history).toContain('助手：第一轮回答');
+    expect(history).toContain('助手：我先读一下登录页文件。');
+    expect(history).not.toContain('合成上下文不应出现');
+    expect(history).not.toContain('错误消息不应出现');
+    expect(history).not.toContain('内部事件不应出现');
+    expect(history).not.toContain('本轮输入不应出现');
+    expect(history).not.toContain('本轮派生 ack 不应出现');
+    expect(history).not.toContain('本轮派生中间输出不应出现');
+    expect(history).not.toContain('工具结果不应出现');
+  });
+
+  it('定位不到本轮消息时，仍按请求族排除本轮派生输出', async () => {
+    const { appendSessionMessageV2 } = await import('../../message/message-v2-adapter.js');
+    const { buildReceptionConversationHistory } =
+      await import('../../handoff/runner/reception-conversation-history.js');
+    const baseTime = Date.now() - 10_000;
+    appendSessionMessageV2({
+      sessionId: SESSION_ID,
+      userId: USER_ID,
+      role: 'user',
+      content: [{ type: 'text', text: '上一轮保留的对话' }],
+      clientRequestId: 'history-fallback-prior',
+      createdAt: baseTime,
+    });
+    appendSessionMessageV2({
+      sessionId: SESSION_ID,
+      userId: USER_ID,
+      role: 'assistant',
+      agentId: 'interaction-agent',
+      content: [{ type: 'text', text: '本轮派生输出不应出现' }],
+      clientRequestId: 'history-fallback-current:ack',
+      createdAt: baseTime + 100,
+    });
+
+    const history = buildReceptionConversationHistory({
+      sessionId: SESSION_ID,
+      userId: USER_ID,
+      excludeClientRequestId: 'history-fallback-current',
+    });
+
+    expect(history).toContain('用户：上一轮保留的对话');
+    expect(history).not.toContain('本轮派生输出不应出现');
+  });
+
+  it('不按轮数截断：超过 8 轮的更早对话仍完整进入历史', async () => {
+    const { appendSessionMessageV2 } = await import('../../message/message-v2-adapter.js');
+    const { buildReceptionConversationHistory } =
+      await import('../../handoff/runner/reception-conversation-history.js');
+    const baseTime = Date.now() - 30_000;
+    for (let turn = 1; turn <= 10; turn += 1) {
+      appendSessionMessageV2({
+        sessionId: SESSION_ID,
+        userId: USER_ID,
+        role: 'user',
+        content: [{ type: 'text', text: `第 ${turn} 轮问题` }],
+        clientRequestId: `history-turn-${turn}`,
+        createdAt: baseTime + turn * 100,
+      });
+      appendSessionMessageV2({
+        sessionId: SESSION_ID,
+        userId: USER_ID,
+        role: 'assistant',
+        agentId: 'interaction-agent',
+        content: [{ type: 'text', text: `第 ${turn} 轮回答` }],
+        clientRequestId: `history-turn-${turn}`,
+        createdAt: baseTime + turn * 100 + 50,
+      });
+    }
+
+    const history = buildReceptionConversationHistory({
+      sessionId: SESSION_ID,
+      userId: USER_ID,
+    });
+
+    expect(history).toContain('用户：第 1 轮问题');
+    expect(history).toContain('助手：第 1 轮回答');
+    expect(history).toContain('用户：第 10 轮问题');
+    expect(history).toContain('助手：第 10 轮回答');
+  });
+
+  it('按普通会话的压缩边界投影：保留压缩摘要，丢弃压缩前的旧消息', async () => {
+    const { appendCompactionMarkerMessageV2, appendSessionMessageV2 } =
+      await import('../../message/message-v2-adapter.js');
+    const { buildReceptionConversationHistory } =
+      await import('../../handoff/runner/reception-conversation-history.js');
+    const baseTime = Date.now() - 10_000;
+    appendSessionMessageV2({
+      sessionId: SESSION_ID,
+      userId: USER_ID,
+      role: 'user',
+      content: [{ type: 'text', text: '压缩前的旧问题' }],
+      clientRequestId: 'history-before-compaction',
+      createdAt: baseTime,
+    });
+    appendSessionMessageV2({
+      sessionId: SESSION_ID,
+      userId: USER_ID,
+      role: 'assistant',
+      agentId: 'interaction-agent',
+      content: [{ type: 'text', text: '压缩前的旧回答' }],
+      clientRequestId: 'history-before-compaction',
+      createdAt: baseTime + 100,
+    });
+    appendCompactionMarkerMessageV2({
+      sessionId: SESSION_ID,
+      userId: USER_ID,
+      summary: '之前确认登录页使用图形验证码',
+      trigger: 'auto',
+      signature: 'history-compaction-sig',
+    });
+    const afterTime = Date.now() + 10_000;
+    appendSessionMessageV2({
+      sessionId: SESSION_ID,
+      userId: USER_ID,
+      role: 'user',
+      content: [{ type: 'text', text: '压缩后的问题' }],
+      clientRequestId: 'history-after-compaction',
+      createdAt: afterTime,
+    });
+    appendSessionMessageV2({
+      sessionId: SESSION_ID,
+      userId: USER_ID,
+      role: 'assistant',
+      agentId: 'interaction-agent',
+      content: [{ type: 'text', text: '压缩后的回答' }],
+      clientRequestId: 'history-after-compaction',
+      createdAt: afterTime + 100,
+    });
+
+    const history = buildReceptionConversationHistory({
+      sessionId: SESSION_ID,
+      userId: USER_ID,
+    });
+
+    expect(history).toContain('之前确认登录页使用图形验证码');
+    expect(history).toContain('压缩后的问题');
+    expect(history).toContain('压缩后的回答');
+    expect(history).not.toContain('压缩前的旧问题');
+    expect(history).not.toContain('压缩前的旧回答');
+  });
 });

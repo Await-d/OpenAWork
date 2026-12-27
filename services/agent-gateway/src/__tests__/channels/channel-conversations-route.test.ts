@@ -198,4 +198,106 @@ describe('channel conversations route', () => {
       await app.close();
     }
   });
+
+  it('POST /channels/:id/conversations 会按 chatId 创建渠道会话', async () => {
+    const app = await buildApp();
+    try {
+      const response = await app.inject({
+        method: 'POST',
+        url: `/channels/${CHANNEL_ID}/conversations`,
+        headers: { authorization: bearer(app) },
+        payload: { chatId: ' chat-new ' },
+      });
+
+      expect(response.statusCode).toBe(200);
+      const body = response.json() as { sessionId: string };
+      expect(body.sessionId).toEqual(expect.any(String));
+
+      const row = dbModule.sqliteGet<{ title: string; metadata_json: string }>(
+        'SELECT title, metadata_json FROM sessions WHERE id = ?',
+        [body.sessionId],
+      );
+      expect(row?.title).toBe(`channel:${CHANNEL_ID}:chat:chat-new`);
+      const metadata = JSON.parse(row?.metadata_json ?? '{}') as Record<string, unknown>;
+      expect(metadata['source']).toBe('channel');
+      expect(metadata['channelChatId']).toBe('chat-new');
+      expect(metadata['channel']).toMatchObject({ id: CHANNEL_ID, type: 'telegram' });
+
+      const listResponse = await app.inject({
+        method: 'GET',
+        url: `/channels/${CHANNEL_ID}/conversations`,
+        headers: { authorization: bearer(app) },
+      });
+      expect(listResponse.json()).toMatchObject({
+        conversations: [{ id: body.sessionId, chatId: 'chat-new' }],
+      });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('重复 POST 同一 chatId 会复用既有渠道会话', async () => {
+    const app = await buildApp();
+    try {
+      const first = await app.inject({
+        method: 'POST',
+        url: `/channels/${CHANNEL_ID}/conversations`,
+        headers: { authorization: bearer(app) },
+        payload: { chatId: 'chat-1' },
+      });
+      const second = await app.inject({
+        method: 'POST',
+        url: `/channels/${CHANNEL_ID}/conversations`,
+        headers: { authorization: bearer(app) },
+        payload: { chatId: 'chat-1' },
+      });
+
+      expect(first.statusCode).toBe(200);
+      expect(second.statusCode).toBe(200);
+      expect((second.json() as { sessionId: string }).sessionId).toBe(
+        (first.json() as { sessionId: string }).sessionId,
+      );
+      const rows = dbModule.sqliteAll<{ id: string }>('SELECT id FROM sessions WHERE title = ?', [
+        `channel:${CHANNEL_ID}:chat:chat-1`,
+      ]);
+      expect(rows).toHaveLength(1);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('POST 不能在其他用户的渠道下创建会话', async () => {
+    const app = await buildApp();
+    try {
+      const response = await app.inject({
+        method: 'POST',
+        url: `/channels/${CHANNEL_ID}/conversations`,
+        headers: { authorization: bearer(app, OTHER_USER_ID) },
+        payload: { chatId: 'chat-new' },
+      });
+
+      expect(response.statusCode).toBe(404);
+      expect(response.json()).toMatchObject({ error: 'Channel not found' });
+      const rows = dbModule.sqliteAll<{ id: string }>('SELECT id FROM sessions');
+      expect(rows).toHaveLength(0);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('POST 缺少 chatId 时返回 400', async () => {
+    const app = await buildApp();
+    try {
+      const response = await app.inject({
+        method: 'POST',
+        url: `/channels/${CHANNEL_ID}/conversations`,
+        headers: { authorization: bearer(app) },
+        payload: { chatId: '   ' },
+      });
+
+      expect(response.statusCode).toBe(400);
+    } finally {
+      await app.close();
+    }
+  });
 });

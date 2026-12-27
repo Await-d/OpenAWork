@@ -109,6 +109,29 @@ describe('searchSshWorkspaceFileIndex', () => {
     expect(second.files).toEqual(['src/App.tsx']);
   });
 
+  it('forceRefresh 忽略 TTL 内的缓存并重新执行远端 find', async () => {
+    const execCommand = createExecCommandMock()
+      .mockResolvedValueOnce(createExecResult('./src/App.tsx\n'))
+      .mockResolvedValueOnce(createExecResult('./src/App.tsx\n./src/Fresh.tsx\n'));
+    const { context } = createContext({ execCommand });
+
+    const first = await searchSshWorkspaceFileIndex({ context, query: 'src', limit: 20 });
+    expect(first.files).toEqual(['src/App.tsx']);
+
+    const cached = await searchSshWorkspaceFileIndex({ context, query: 'src', limit: 20 });
+    expect(execCommand).toHaveBeenCalledTimes(1);
+    expect(cached.files).toEqual(['src/App.tsx']);
+
+    const refreshed = await searchSshWorkspaceFileIndex({
+      context,
+      query: 'src',
+      limit: 20,
+      forceRefresh: true,
+    });
+    expect(execCommand).toHaveBeenCalledTimes(2);
+    expect(refreshed.files).toEqual(['src/App.tsx', 'src/Fresh.tsx']);
+  });
+
   it('超过 TTL 后重新构建远端索引', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(1_000_000);

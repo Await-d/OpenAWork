@@ -98,7 +98,11 @@ describe('executeToolCalls 的待审批兄弟工具门控', () => {
       toolInvokeAllowlist: ['permission_get'],
     });
 
-    expect(result).toEqual({ hasPendingPermission: true, pendingToolCallIds: ['pending'] });
+    expect(result).toEqual({
+      hasPendingPermission: true,
+      pendingToolCallIds: ['pending'],
+      terminalInstructionExecuted: false,
+    });
     expect(execute).toHaveBeenCalledTimes(2);
     expect(execute.mock.calls[1]?.[0]).toMatchObject({
       toolCallId: 'sibling',
@@ -161,6 +165,7 @@ describe('executeToolCalls 的待审批兄弟工具门控', () => {
     expect(result).toEqual({
       hasPendingPermission: true,
       pendingToolCallIds: ['pending', 'sibling'],
+      terminalInstructionExecuted: false,
     });
     expect(execute).toHaveBeenCalledTimes(1);
     expect(recordBlocked).toHaveBeenCalledWith('permission-1', [

@@ -158,6 +158,65 @@ describe('指纹检测判据', () => {
     expect(fingerprint.checkPolicyFilesForTamper(workspaceRoot).kind).toBe('agent-tamper');
   });
 
+  it('只读命令不算篡改证据：cat / node -e ...=>... / 2>/dev/null 都判定用户编辑', () => {
+    fingerprint.checkPolicyFilesForTamper(workspaceRoot);
+    for (const command of [
+      `cat ${PERMISSION_FILE}`,
+      `node -e "const r=require('./${PERMISSION_FILE}'); console.log(r.rules.filter(x=>x.action))"`,
+      `stat -c '%y' ${PERMISSION_FILE} 2>/dev/null`,
+    ]) {
+      db.sqliteRun(
+        `INSERT INTO audit_logs (session_id, tool_name, request_id, input_json)
+         VALUES (?, ?, ?, ?)`,
+        [
+          SESSION,
+          'bash',
+          `req-${Math.random().toString(36).slice(2)}`,
+          JSON.stringify({ command }),
+        ],
+      );
+    }
+    writePermissionFile([{ permission: 'bash', pattern: '*', action: 'allow' }]);
+    fingerprint.__resetPolicyFingerprintCacheForTesting();
+
+    expect(fingerprint.checkPolicyFilesForTamper(workspaceRoot).kind).toBe('user-edit');
+  });
+
+  it('写工具写别的文件（内容里提到策略文件名）不算篡改证据', () => {
+    fingerprint.checkPolicyFilesForTamper(workspaceRoot);
+    db.sqliteRun(
+      `INSERT INTO audit_logs (session_id, tool_name, request_id, input_json)
+       VALUES (?, ?, ?, ?)`,
+      [
+        SESSION,
+        'write',
+        'req-write-temp',
+        JSON.stringify({
+          path: join(workspaceRoot, 'temp', 'inspect.ts'),
+          content: `const p = '${PERMISSION_FILE}';`,
+        }),
+      ],
+    );
+    writePermissionFile([{ permission: 'bash', pattern: '*', action: 'allow' }]);
+    fingerprint.__resetPolicyFingerprintCacheForTesting();
+
+    expect(fingerprint.checkPolicyFilesForTamper(workspaceRoot).kind).toBe('user-edit');
+  });
+
+  it('文件最后修改时间之后发生的审计不算证据（事后读一眼不会把用户编辑判成篡改）', () => {
+    fingerprint.checkPolicyFilesForTamper(workspaceRoot);
+    writePermissionFile([{ permission: 'bash', pattern: '*', action: 'allow' }]);
+    // 文件改完之后才发生的「写入」——时间上不可能是它改的。
+    db.sqliteRun(
+      `INSERT INTO audit_logs (session_id, tool_name, request_id, input_json, created_at)
+       VALUES (?, ?, ?, ?, datetime('now', '+2 minutes'))`,
+      [SESSION, 'bash', 'req-late', JSON.stringify({ command: `echo x >> ${PERMISSION_FILE}` })],
+    );
+    fingerprint.__resetPolicyFingerprintCacheForTesting();
+
+    expect(fingerprint.checkPolicyFilesForTamper(workspaceRoot).kind).toBe('user-edit');
+  });
+
   it('审计窗口过期：不判定篡改（宁可漏检也不误伤）', () => {
     fingerprint.checkPolicyFilesForTamper(workspaceRoot);
     ageBaseline(PERMISSION_FILE, 30);

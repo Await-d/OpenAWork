@@ -59,8 +59,9 @@ vi.mock('../../permission/permission-contract.js', () => ({
     always: string[];
     alwaysGroups?: PermissionAlwaysGroup[];
   }): string | null => {
-    if (input.always.length === 0) return null;
-    if (!input.alwaysGroups || input.alwaysGroups.length === 0) {
+    const hasGroups = Boolean(input.alwaysGroups && input.alwaysGroups.length > 0);
+    if (input.always.length === 0 && !hasGroups) return null;
+    if (!hasGroups) {
       return JSON.stringify(input.always);
     }
     return JSON.stringify({ flat: input.always, groups: input.alwaysGroups });

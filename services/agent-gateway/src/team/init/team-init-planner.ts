@@ -13,6 +13,7 @@
  */
 
 import { promises as fs } from 'node:fs';
+import * as path from 'node:path';
 import {
   TEAM_INIT_STATE_VERSION,
   deriveTeamInitPhase,
@@ -57,6 +58,70 @@ export interface ProjectEmptinessProbe {
   workspaceSessionCount: number;
   /** working root 是否可用（不存在 / 非法路径时为 false）。 */
   workingRootAvailable: boolean;
+  /**
+   * 工作目录所属 Git 仓库根（工作目录本身或祖先目录存在有效 `.git` 时非空）。
+   * 纯文件系统探测（基于 realpath；`git rev-parse` 留到执行期做精确复核），不启动子进程。
+   */
+  gitRepoRoot: string | null;
+}
+
+/**
+ * 判断 `dir/.git` 是否构成一个**有效**仓库入口：
+ *   - 目录形式：要求 `.git/HEAD` 存在且为文件（空 / 损坏的 `.git` 目录不算仓库）；
+ *   - 文件形式（worktree / 子模块）：要求 `gitdir: <path>` 指向的目录存在 HEAD。
+ * 无效入口会被跳过并继续向上查找（与 git 行为一致：子目录里残留损坏 `.git` 时
+ * 仍可命中祖先仓库；完全没有有效仓库时交由 init-git-repo 修复/初始化）。
+ */
+async function hasValidGitEntry(dir: string): Promise<boolean> {
+  const gitPath = path.join(dir, '.git');
+  let stat;
+  try {
+    stat = await fs.stat(gitPath);
+  } catch {
+    return false;
+  }
+  if (stat.isDirectory()) {
+    try {
+      const head = await fs.stat(path.join(gitPath, 'HEAD'));
+      return head.isFile();
+    } catch {
+      return false;
+    }
+  }
+  if (stat.isFile()) {
+    try {
+      const content = await fs.readFile(gitPath, 'utf8');
+      const match = /^gitdir:\s*(.+)$/m.exec(content);
+      const gitDirRaw = match?.[1]?.trim();
+      if (!gitDirRaw) return false;
+      const gitDir = path.resolve(dir, gitDirRaw);
+      const head = await fs.stat(path.join(gitDir, 'HEAD'));
+      return head.isFile();
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+/**
+ * 向上查找最近的有效 Git 仓库根（`.git` 可能是目录，也可能是 worktree / 子模块的
+ * gitdir 文件）。先取 realpath，避免工作目录是「指向已有仓库子目录的符号链接」时
+ * 按字面路径向上查找漏判。找不到返回 null。
+ */
+async function detectGitRepoRoot(safeRoot: string): Promise<string | null> {
+  let current: string;
+  try {
+    current = await fs.realpath(safeRoot);
+  } catch {
+    current = safeRoot;
+  }
+  while (true) {
+    if (await hasValidGitEntry(current)) return current;
+    const parent = path.dirname(current);
+    if (parent === current) return null;
+    current = parent;
+  }
 }
 
 /**
@@ -78,6 +143,7 @@ export async function probeProjectEmptiness(input: {
       matchedSignals: [],
       workspaceSessionCount,
       workingRootAvailable: false,
+      gitRepoRoot: null,
     };
   }
 
@@ -93,6 +159,7 @@ export async function probeProjectEmptiness(input: {
       matchedSignals: [],
       workspaceSessionCount,
       workingRootAvailable: false,
+      gitRepoRoot: null,
     };
   }
 
@@ -111,6 +178,7 @@ export async function probeProjectEmptiness(input: {
     matchedSignals,
     workspaceSessionCount,
     workingRootAvailable: true,
+    gitRepoRoot: await detectGitRepoRoot(safeRoot),
   };
 }
 
@@ -177,7 +245,29 @@ export function buildTeamInitSteps(
     completedAt: nowIso,
   });
 
-  // 2) 读取项目一级结构（仅非空项目）—— 列结构 + AI 解读各目录职责。
+  // 2) 初始化 Git 仓库（确定性代码步骤，无 LLM）：已在仓库内 / 工作目录不可用时
+  //    不适用；否则待用户确认（或在首个任务前由 autorun 自动执行）。
+  const hasGitRepo = probe.gitRepoRoot !== null;
+  const canInitGitRepo = !hasGitRepo && probe.workingRootAvailable;
+  steps.push({
+    key: 'init-git-repo',
+    title: '初始化 Git 仓库',
+    description: hasGitRepo
+      ? '工作目录已在 Git 仓库中，沿用现有仓库进行版本管理。'
+      : canInitGitRepo
+        ? '为工作目录初始化 Git 仓库（最小 .gitignore 与首个基线提交），便于后续分支、工作树隔离与版本回滚。'
+        : '工作目录暂不可用，无法初始化 Git 仓库；切换到有效工作目录后再处理。',
+    status: canInitGitRepo ? 'proposed' : 'not_applicable',
+    requiresConfirm: canInitGitRepo,
+    usesLlm: false,
+    ...(hasGitRepo
+      ? { result: { alreadyRepo: true, repoRoot: probe.gitRepoRoot } }
+      : probe.workingRootAvailable
+        ? {}
+        : { result: { alreadyRepo: false, reason: 'working-directory-unavailable' } }),
+  });
+
+  // 3) 读取项目一级结构（仅非空项目）—— 列结构 + AI 解读各目录职责。
   steps.push({
     key: 'read-project-level1',
     title: '了解项目一级结构',

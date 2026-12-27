@@ -11,6 +11,7 @@
  *   hard：缺 protocol → execution-protocol-failure
  */
 
+import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import { normalizeComparablePath } from './dispatch-package.js';
 export { normalizeExecutionResult } from './execution-result-normalization.js';
@@ -226,16 +227,50 @@ export function inferReviewVerdictFromText(text: string): 'pass' | 'fail' | null
 /**
  * ownedPaths 校验：changedFiles 必须落在 ownedPaths 内（ownedPaths 为空则跳过）。
  * 返回越界路径列表。
+ *
+ * 路径归一与写前守卫（executor-write-scope-guard）保持同口径：去掉模型常写的
+ * 反引号/引号与目录尾斜杠；`ownedPaths` 为 `.` 视为整个工作区。
  */
+function normalizeOwnedPathForScope(raw: string, workspaceRoot?: string | null): string {
+  const cleaned = raw
+    .trim()
+    .replace(/^[`"']+|[`"']+$/g, '')
+    .trim();
+  let value = cleaned;
+  if (workspaceRoot && isAbsolute(value)) {
+    const rel = relative(resolve(workspaceRoot), resolve(value));
+    if (rel === '') {
+      value = '.';
+    } else if (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)) {
+      value = rel.split(sep).join('/');
+    }
+  }
+  const normalized = normalizeComparablePath(value);
+  if (normalized === '' || normalized === '.' || normalized === './') return '';
+  return normalized.replace(/\/+$/, '');
+}
+
 export function findOutOfScopePaths(input: {
   changedFiles: string[];
   ownedPaths: string[];
+  workspaceRoot?: string | null;
 }): string[] {
   if (input.ownedPaths.length === 0) return [];
-  const owned = new Set(input.ownedPaths.map((p) => normalizeComparablePath(p)));
+  const workspaceRoot = input.workspaceRoot ?? null;
+  const owned = new Set<string>();
+  let allowAll = false;
+  for (const raw of input.ownedPaths) {
+    const normalized = normalizeOwnedPathForScope(raw, workspaceRoot);
+    if (!normalized) {
+      allowAll = true;
+      continue;
+    }
+    owned.add(normalized);
+  }
+  if (allowAll) return [];
   const out: string[] = [];
   for (const file of input.changedFiles) {
-    const normalized = normalizeComparablePath(file);
+    const normalized = normalizeOwnedPathForScope(file, workspaceRoot);
     if (!normalized) continue;
     let ok = false;
     for (const base of owned) {

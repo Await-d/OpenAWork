@@ -18,6 +18,7 @@ let sessionsRoutes: typeof SessionsRoutesModule.sessionsRoutes;
 
 const OWNER_ID = 'u-shared-owner';
 const VIEWER_ID = 'u-shared-viewer';
+const OUTSIDER_ID = 'u-shared-outsider';
 const MEMBER_ID = 'tm-shared-viewer';
 const SESSION_ID = 'sess-shared-1';
 
@@ -79,12 +80,16 @@ beforeEach(() => {
   dbModule.sqliteRun('DELETE FROM shared_session_comments', []);
   dbModule.sqliteRun('DELETE FROM permission_requests', []);
   dbModule.sqliteRun('DELETE FROM question_requests', []);
+  dbModule.sqliteRun('DELETE FROM session_file_diffs', []);
+  dbModule.sqliteRun('DELETE FROM session_file_review_decisions', []);
+  dbModule.sqliteRun('DELETE FROM session_snapshots', []);
   dbModule.sqliteRun('DELETE FROM session_shares', []);
   dbModule.sqliteRun('DELETE FROM team_members', []);
   dbModule.sqliteRun('DELETE FROM sessions', []);
   dbModule.sqliteRun('DELETE FROM users', []);
   seedUser(OWNER_ID);
   seedUser(VIEWER_ID);
+  seedUser(OUTSIDER_ID);
   seedSharedSession('operate');
 });
 
@@ -320,6 +325,94 @@ describe('shared session action routes', () => {
       expect(res.statusCode).toBe(404);
       expect(res.json()).toMatchObject({
         error: '目标提问请求不存在。',
+      });
+    } finally {
+      await app.close();
+    }
+  });
+});
+
+describe('GET /sessions/shared-with-me/:sessionId/file-changes', () => {
+  it('非共享接收者返回 404 且不泄漏会话存在性', async () => {
+    const app = await buildApp();
+    try {
+      const res = await app.inject({
+        method: 'GET',
+        url: `/sessions/shared-with-me/${SESSION_ID}/file-changes`,
+        headers: { authorization: bearer(app, OUTSIDER_ID) },
+      });
+
+      expect(res.statusCode).toBe(404);
+      expect(res.json()).toMatchObject({ error: '目标共享会话不存在。' });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('view 权限的共享接收者可以读取文件变更', async () => {
+    dbModule.sqliteRun("UPDATE session_shares SET permission = 'view' WHERE id = 'share-1'", []);
+    const app = await buildApp();
+    try {
+      const res = await app.inject({
+        method: 'GET',
+        url: `/sessions/shared-with-me/${SESSION_ID}/file-changes`,
+        headers: { authorization: bearer(app) },
+      });
+
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).toMatchObject({
+        permission: 'view',
+        fileChanges: {
+          fileDiffs: [],
+          snapshots: [],
+          summary: { totalFileDiffs: 0, snapshotCount: 0 },
+        },
+      });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('按 ownerUserId 读取共享会话的文件 diff（而不是接收者自身）', async () => {
+    dbModule.sqliteRun(
+      `INSERT INTO session_file_diffs
+        (session_id, user_id, client_request_id, request_id, tool_name, file_path, additions, deletions, status, source_kind, guarantee_level)
+       VALUES (?, ?, 'req-1', 'req-1', 'edit', 'src/owner.ts', 3, 1, 'modified', 'structured_tool_diff', 'medium')`,
+      [SESSION_ID, OWNER_ID],
+    );
+    dbModule.sqliteRun(
+      `INSERT INTO session_file_diffs
+        (session_id, user_id, client_request_id, request_id, tool_name, file_path, additions, deletions, status, source_kind, guarantee_level)
+       VALUES (?, ?, 'req-2', 'req-2', 'edit', 'src/viewer.ts', 9, 9, 'modified', 'structured_tool_diff', 'medium')`,
+      [SESSION_ID, VIEWER_ID],
+    );
+
+    const app = await buildApp();
+    try {
+      const res = await app.inject({
+        method: 'GET',
+        url: `/sessions/shared-with-me/${SESSION_ID}/file-changes`,
+        headers: { authorization: bearer(app) },
+      });
+
+      expect(res.statusCode).toBe(200);
+      const body = res.json() as {
+        permission: string;
+        fileChanges: {
+          fileDiffs: Array<{ file: string; additions: number; deletions: number }>;
+          summary: { totalFileDiffs: number; totalAdditions: number };
+        };
+      };
+      expect(body.permission).toBe('operate');
+      expect(body.fileChanges.fileDiffs.map((diff) => diff.file)).toEqual(['src/owner.ts']);
+      expect(body.fileChanges.fileDiffs[0]).toMatchObject({
+        file: 'src/owner.ts',
+        additions: 3,
+        deletions: 1,
+      });
+      expect(body.fileChanges.summary).toMatchObject({
+        totalFileDiffs: 1,
+        totalAdditions: 3,
       });
     } finally {
       await app.close();

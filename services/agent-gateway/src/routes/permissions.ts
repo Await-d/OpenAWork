@@ -90,6 +90,8 @@ interface PermissionRequestRow {
   reason: string;
   risk_level: PermissionRiskLevel;
   preview_action: string | null;
+  /** 待执行内容原文（仅 `run_code` 填）。SELECT 漏选会让弹窗丢掉代码块。 */
+  code_preview: string | null;
   status: PermissionRequestStatus | 'consumed';
   decision: PermissionDecision | null;
   request_payload_json: string | null;
@@ -239,19 +241,18 @@ export async function permissionsRoutes(app: FastifyInstance): Promise<void> {
         return reply.status(404).send({ error: '目标会话不存在。' });
       }
 
-      // 这里**刻意不**回收僵尸 `deciding`（父代理 claim 后崩掉的那些），尽管本接口的
-      // SQL 只认 `status = 'pending'`、不回收就看不到它们。原因是调用频率：
-      // `use-sub-session-detail` 以 2.5s 轮询本接口（N 个子会话面板 = N 倍），在这里
-      // 写库等于把写事务挂到高频轮询上。
-      //
-      // 覆盖由三处低频入口承担，缺一不可但都远比 2.5s 轮询稀疏：
+      // 待审批列表包含 `deciding`：父代理自动裁决期间请求仍然存活，对用户侧要
+      // 显示为「正在裁决」而不是从列表里消失（否则弹窗会在裁决期间一闪而过）。
+      // 这里**刻意不**回收僵尸 `deciding`（父代理 claim 后崩掉的那些）：本接口被
+      // `use-sub-session-detail` 以 2.5s 轮询（N 个子会话面板 = N 倍），在这里
+      // 写库等于把写事务挂到高频轮询上；僵尸由下列低频入口释放：
       //   - `GET /sessions/:sessionId` 内部的 reconcile（同一轮面板刷新里已经跑）
       //   - `GET /sessions` 列表 / `GET /status` 入口的按用户批量释放
       //   - 删除、启动对账、remediation 路径的 `reconcileSessionStateStatus`
       const requests = sqliteAll<PermissionRequestRow>(
-        `SELECT id, session_id, tool_name, scope, reason, risk_level, preview_action, status, decision, request_payload_json, expires_at, always_json, created_at
+        `SELECT id, session_id, tool_name, scope, reason, risk_level, preview_action, code_preview, status, decision, request_payload_json, expires_at, always_json, created_at
          FROM permission_requests
-         WHERE session_id = ? AND status = 'pending'
+         WHERE session_id = ? AND status IN ('pending', 'deciding')
          ORDER BY created_at ASC`,
         [sessionId],
       ).flatMap((row) => {
@@ -354,7 +355,7 @@ export async function permissionsRoutes(app: FastifyInstance): Promise<void> {
       );
 
       const createdRequest = sqliteGet<PermissionRequestRow>(
-        `SELECT id, session_id, tool_name, scope, reason, risk_level, preview_action, status, decision, request_payload_json, expires_at, always_json, created_at
+        `SELECT id, session_id, tool_name, scope, reason, risk_level, preview_action, code_preview, status, decision, request_payload_json, expires_at, always_json, created_at
          FROM permission_requests
          WHERE id = ? AND session_id = ?
          LIMIT 1`,

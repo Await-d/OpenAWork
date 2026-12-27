@@ -393,6 +393,61 @@ describe('GET /team/runtime', () => {
     }
   });
 
+  it('sessions.updatedAt 投影为带 Z 的 ISO 8601（与 /sessions 列表同口径）', async () => {
+    dbModule.sqliteRun(`UPDATE sessions SET updated_at = '2026-12-27 04:00:00' WHERE id = ?`, [
+      SESSION_ACTIVE_ID,
+    ]);
+    dbModule.sqliteRun(`UPDATE sessions SET updated_at = '2026-12-27 05:30:00' WHERE id = ?`, [
+      SESSION_STALE_ID,
+    ]);
+
+    const app = await buildApp();
+    try {
+      const res = await app.inject({
+        method: 'GET',
+        url: '/team/runtime',
+        headers: { authorization: bearer(app) },
+      });
+      expect(res.statusCode).toBe(200);
+      const data = res.json() as {
+        sessions?: Array<{ id: string; updatedAt: string }>;
+      };
+      expect(data.sessions?.find((row) => row.id === SESSION_ACTIVE_ID)?.updatedAt).toBe(
+        '2026-12-27T04:00:00Z',
+      );
+      expect(data.sessions?.find((row) => row.id === SESSION_STALE_ID)?.updatedAt).toBe(
+        '2026-12-27T05:30:00Z',
+      );
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('对账改写会话状态后 updatedAt 仍是带 Z 的 ISO 8601', async () => {
+    dbModule.sqliteRun(
+      `UPDATE sessions SET state_status = 'running', updated_at = '2026-12-27 04:00:00' WHERE id = ?`,
+      [SESSION_ACTIVE_ID],
+    );
+
+    const app = await buildApp();
+    try {
+      const res = await app.inject({
+        method: 'GET',
+        url: '/team/runtime',
+        headers: { authorization: bearer(app) },
+      });
+      expect(res.statusCode).toBe(200);
+      const data = res.json() as {
+        sessions?: Array<{ id: string; stateStatus: string; updatedAt: string }>;
+      };
+      const session = data.sessions?.find((row) => row.id === SESSION_ACTIVE_ID);
+      expect(session?.stateStatus).toBe('idle');
+      expect(session?.updatedAt).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/);
+    } finally {
+      await app.close();
+    }
+  });
+
   it('可恢复失败的 dismissableFailure 随重试预算耗尽翻转', async () => {
     const store = await import('../../handoff/store/handoff-store.js');
     dbModule.sqliteRun(`UPDATE sessions SET role_layer = 'reception' WHERE id = ?`, [
@@ -1920,6 +1975,213 @@ describe('GET /team/runtime', () => {
         reopenedData.diagnostics?.activeAlerts.find((alert) => alert.code === 'latency-violation')
           ?.note ?? null,
       ).toBeNull();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('workspace scoped 告警诊断与控制记录互相隔离，且不破坏全局 reconcile', async () => {
+    const WORKSPACE_A = 'tw-team-runtime-a';
+    const WORKSPACE_B = 'tw-team-runtime-b';
+    const SESSION_A = 's-team-runtime-ws-a';
+    const SESSION_B = 's-team-runtime-ws-b';
+    dbModule.sqliteRun(`INSERT INTO team_workspaces (id, user_id, name) VALUES (?, ?, ?)`, [
+      WORKSPACE_A,
+      USER_ID,
+      'Workspace A',
+    ]);
+    dbModule.sqliteRun(`INSERT INTO team_workspaces (id, user_id, name) VALUES (?, ?, ?)`, [
+      WORKSPACE_B,
+      USER_ID,
+      'Workspace B',
+    ]);
+    dbModule.sqliteRun(
+      `INSERT INTO sessions (id, user_id, title, metadata_json, state_status)
+       VALUES (?, ?, 'team-session', ?, 'idle')`,
+      [SESSION_A, USER_ID, JSON.stringify({ teamWorkspaceId: WORKSPACE_A })],
+    );
+    dbModule.sqliteRun(
+      `INSERT INTO sessions (id, user_id, title, metadata_json, state_status)
+       VALUES (?, ?, 'team-session', ?, 'idle')`,
+      [SESSION_B, USER_ID, JSON.stringify({ teamWorkspaceId: WORKSPACE_B })],
+    );
+
+    const nowMs = Date.now();
+    dbModule.sqliteRun(
+      `INSERT INTO session_runtime_threads
+        (session_id, user_id, client_request_id, started_at_ms, heartbeat_at_ms, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, datetime('now'), datetime('now'))`,
+      [
+        SESSION_A,
+        USER_ID,
+        'req-scope-a',
+        nowMs - sessionRuntimeThreadStaleAfterMs - 30_000,
+        nowMs - sessionRuntimeThreadStaleAfterMs - 1_000,
+      ],
+    );
+    dbModule.sqliteRun(
+      `INSERT INTO session_runtime_threads
+        (session_id, user_id, client_request_id, started_at_ms, heartbeat_at_ms, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, datetime('now'), datetime('now'))`,
+      [
+        SESSION_B,
+        USER_ID,
+        'req-scope-b',
+        nowMs - sessionRuntimeThreadStaleAfterMs - 30_000,
+        nowMs - sessionRuntimeThreadStaleAfterMs - 1_000,
+      ],
+    );
+
+    const handoffStore = await import('../../handoff/store/handoff-store.js');
+    const failedHandoff = handoffStore.createHandoff({
+      userId: USER_ID,
+      fromSessionId: SESSION_B,
+      fromRoleLayer: 'pm2',
+      toRoleLayer: 'executor',
+    });
+    handoffStore.claimHandoff({ handoffId: failedHandoff.id, claimToken: 'tok-scope-b' });
+    handoffStore.startHandoff({
+      handoffId: failedHandoff.id,
+      claimToken: 'tok-scope-b',
+      toSessionId: SESSION_B,
+    });
+    handoffStore.failHandoff({
+      handoffId: failedHandoff.id,
+      claimToken: 'tok-scope-b',
+      reason: 'workspace B 失败',
+    });
+
+    type RuntimeAlertView = {
+      code: string;
+      note?: string | null;
+      status: string;
+    };
+    type RuntimeResponse = {
+      diagnostics?: {
+        activeAlerts: RuntimeAlertView[];
+        recentResolvedAlerts: RuntimeAlertView[];
+      };
+    };
+
+    const app = await buildApp();
+    try {
+      const getRuntime = async (suffix = ''): Promise<RuntimeResponse> => {
+        const res = await app.inject({
+          method: 'GET',
+          url: `/team/runtime${suffix}`,
+          headers: { authorization: bearer(app) },
+        });
+        expect(res.statusCode).toBe(200);
+        return res.json() as RuntimeResponse;
+      };
+      const findAlert = (data: RuntimeResponse, code: string) =>
+        data.diagnostics?.activeAlerts.find((alert) => alert.code === code);
+
+      const aInitial = await getRuntime(`?teamWorkspaceId=${encodeURIComponent(WORKSPACE_A)}`);
+      expect(findAlert(aInitial, 'stale-runtime-threads')).toMatchObject({
+        code: 'stale-runtime-threads',
+        status: 'open',
+      });
+      expect(findAlert(aInitial, 'handoff-failure')).toBeUndefined();
+
+      const bInitial = await getRuntime(`?teamWorkspaceId=${encodeURIComponent(WORKSPACE_B)}`);
+      expect(findAlert(bInitial, 'stale-runtime-threads')).toMatchObject({
+        code: 'stale-runtime-threads',
+        status: 'open',
+      });
+      expect(findAlert(bInitial, 'handoff-failure')).toMatchObject({
+        code: 'handoff-failure',
+        status: 'open',
+      });
+
+      const acknowledge = await app.inject({
+        method: 'POST',
+        url: `/team/runtime/alerts/stale-runtime-threads/acknowledge?teamWorkspaceId=${encodeURIComponent(
+          WORKSPACE_A,
+        )}`,
+        headers: { authorization: bearer(app) },
+        payload: { note: '只确认工作区 A' },
+      });
+      expect(acknowledge.statusCode).toBe(200);
+      expect(acknowledge.json()).toMatchObject({
+        control: { alertCode: 'stale-runtime-threads', state: 'acknowledged' },
+      });
+
+      const aAfterAck = await getRuntime(`?teamWorkspaceId=${encodeURIComponent(WORKSPACE_A)}`);
+      expect(findAlert(aAfterAck, 'stale-runtime-threads')).toMatchObject({
+        code: 'stale-runtime-threads',
+        note: '只确认工作区 A',
+        status: 'acknowledged',
+      });
+
+      const bAfterAck = await getRuntime(`?teamWorkspaceId=${encodeURIComponent(WORKSPACE_B)}`);
+      expect(findAlert(bAfterAck, 'stale-runtime-threads')?.status).not.toBe('acknowledged');
+      expect(findAlert(bAfterAck, 'stale-runtime-threads')?.note ?? null).toBeNull();
+      expect(findAlert(bAfterAck, 'handoff-failure')).toMatchObject({
+        code: 'handoff-failure',
+      });
+
+      const scopedControlCount = () =>
+        dbModule.sqliteGet<{ count: number }>(
+          `SELECT COUNT(*) AS count FROM team_runtime_alert_controls WHERE user_id = ?`,
+          [USER_ID],
+        )?.count ?? 0;
+      expect(scopedControlCount()).toBe(1);
+
+      const suppress = await app.inject({
+        method: 'POST',
+        url: `/team/runtime/alerts/stale-runtime-threads/suppress?teamWorkspaceId=${encodeURIComponent(
+          WORKSPACE_A,
+        )}`,
+        headers: { authorization: bearer(app) },
+        payload: { minutes: 30, note: '只静音工作区 A' },
+      });
+      expect(suppress.statusCode).toBe(200);
+      expect(suppress.json()).toMatchObject({
+        control: { alertCode: 'stale-runtime-threads', state: 'suppressed' },
+      });
+
+      const bAfterSuppress = await getRuntime(
+        `?teamWorkspaceId=${encodeURIComponent(WORKSPACE_B)}`,
+      );
+      expect(findAlert(bAfterSuppress, 'stale-runtime-threads')?.status).not.toBe('suppressed');
+      expect(findAlert(bAfterSuppress, 'stale-runtime-threads')?.status).not.toBe('acknowledged');
+
+      const aAfterSuppress = await getRuntime(
+        `?teamWorkspaceId=${encodeURIComponent(WORKSPACE_A)}`,
+      );
+      expect(findAlert(aAfterSuppress, 'stale-runtime-threads')).toMatchObject({
+        code: 'stale-runtime-threads',
+        note: '只静音工作区 A',
+        status: 'suppressed',
+      });
+      expect(scopedControlCount()).toBe(1);
+
+      // 非 scoped 全量请求仍保留原有全局 reconcile 语义。
+      const globalBefore = await getRuntime();
+      expect(findAlert(globalBefore, 'stale-runtime-threads')).toMatchObject({
+        code: 'stale-runtime-threads',
+      });
+      expect(findAlert(globalBefore, 'handoff-failure')).toMatchObject({
+        code: 'handoff-failure',
+      });
+
+      dbModule.sqliteRun(`DELETE FROM session_runtime_threads WHERE session_id IN (?, ?)`, [
+        SESSION_A,
+        SESSION_B,
+      ]);
+      dbModule.sqliteRun(`UPDATE handoff_records SET state = 'completed' WHERE id = ?`, [
+        failedHandoff.id,
+      ]);
+      const globalAfter = await getRuntime();
+      expect(findAlert(globalAfter, 'stale-runtime-threads')).toBeUndefined();
+      expect(
+        globalAfter.diagnostics?.recentResolvedAlerts.some(
+          (alert) => alert.code === 'stale-runtime-threads' && alert.status === 'resolved',
+        ),
+      ).toBe(true);
+      // 全局请求只清理全局控制记录，不删除任何 scoped 控制记录。
+      expect(scopedControlCount()).toBe(1);
     } finally {
       await app.close();
     }

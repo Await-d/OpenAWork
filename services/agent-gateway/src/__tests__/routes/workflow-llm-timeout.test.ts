@@ -110,6 +110,23 @@ describe('requestWorkflowLlmCompletion — wall-clock timeout', () => {
     expect(mocks.runUpstreamGenerate.mock.calls[0]?.[0].system).toBe('规划职责');
   });
 
+  it('超过 16384 预算时继续提升到 32768 重试', async () => {
+    const { requestPlanningCompletion } =
+      await import('../../handoff/runner/planning-completion.js');
+    mocks.runUpstreamGenerate
+      .mockReturnValueOnce(Effect.succeed({ text: '', finishReason: 'length', outputTokens: 8192 }))
+      .mockReturnValueOnce(
+        Effect.succeed({ text: '', finishReason: 'length', outputTokens: 16384 }),
+      )
+      .mockReturnValueOnce(
+        Effect.succeed({ text: '超长规划完整正文', finishReason: 'stop', outputTokens: 100 }),
+      );
+    await expect(requestPlanningCompletion(BASE_INPUT)).resolves.toBe('超长规划完整正文');
+    expect(mocks.runUpstreamGenerate.mock.calls.map(([arg]) => arg.maxOutputTokens)).toEqual([
+      8192, 16384, 32768,
+    ]);
+  });
+
   it('预算提升后仍无正文则终止，不无限重试', async () => {
     const { requestPlanningCompletion } =
       await import('../../handoff/runner/planning-completion.js');
@@ -119,7 +136,7 @@ describe('requestWorkflowLlmCompletion — wall-clock timeout', () => {
     await expect(requestPlanningCompletion(BASE_INPUT)).rejects.toThrow(
       'planning-generation-failed:',
     );
-    expect(mocks.runUpstreamGenerate).toHaveBeenCalledTimes(2);
+    expect(mocks.runUpstreamGenerate).toHaveBeenCalledTimes(3);
   });
   beforeEach(() => {
     mocks.runUpstreamGenerate.mockReset();

@@ -243,6 +243,42 @@ describe('createBrowserLiveManager', () => {
     });
   });
 
+  it('probe 超时或抛错时返回结构化 probe-failed，而不是挂起或拒绝', async () => {
+    vi.useFakeTimers();
+    const hanging = createBrowserLiveManager({
+      enabled: true,
+      availabilityTimeoutMs: 100,
+      probeBrowserAvailability: () => new Promise<BrowserLiveProbeResultLike>(() => {}),
+    });
+    const pending = hanging.availability();
+    await vi.advanceTimersByTimeAsync(100);
+
+    await expect(pending).resolves.toEqual({
+      available: false,
+      engine: null,
+      screencast: false,
+      reason: 'probe-failed',
+      installable: false,
+      source: null,
+      expectedRevision: null,
+      executablePath: null,
+    });
+
+    const rejecting = createBrowserLiveManager({
+      enabled: true,
+      probeBrowserAvailability: vi.fn(async () => {
+        throw new Error('probe boom');
+      }),
+    });
+    await expect(rejecting.availability()).resolves.toMatchObject({
+      available: false,
+      engine: null,
+      screencast: false,
+      reason: 'probe-failed',
+      installable: false,
+    });
+  });
+
   it('passes the system-chrome executablePath into the session launch options', async () => {
     const createSession = vi.fn(() => createFakeSession().session);
     const manager = createBrowserLiveManager({
@@ -446,14 +482,18 @@ describe('createBrowserLiveManager', () => {
 });
 
 describe('isBrowserLiveEnabled', () => {
-  it('stays disabled when no switch is set', () => {
-    expect(isBrowserLiveEnabled({})).toBe(false);
+  it('defaults on via DESKTOP_AUTOMATION unless explicitly disabled', () => {
+    expect(isBrowserLiveEnabled({})).toBe(true);
     expect(isBrowserLiveEnabled({ DESKTOP_AUTOMATION: '0' })).toBe(false);
-    expect(isBrowserLiveEnabled({ OPENAWORK_BROWSER_LIVE: 'true' })).toBe(false);
+    expect(isBrowserLiveEnabled({ DESKTOP_AUTOMATION: '0', OPENAWORK_BROWSER_LIVE: 'true' })).toBe(
+      false,
+    );
   });
 
   it('turns on via the dedicated switch without enabling desktop automation', () => {
-    expect(isBrowserLiveEnabled({ OPENAWORK_BROWSER_LIVE: '1' })).toBe(true);
+    expect(isBrowserLiveEnabled({ DESKTOP_AUTOMATION: '0', OPENAWORK_BROWSER_LIVE: '1' })).toBe(
+      true,
+    );
   });
 
   it('keeps DESKTOP_AUTOMATION working as the legacy alias', () => {

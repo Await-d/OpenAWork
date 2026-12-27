@@ -16,6 +16,7 @@ import {
 } from '@openAwork/agent-core';
 import { z } from 'zod';
 import { lspManager } from '../lsp/router.js';
+import { assertExecutorWriteAllowed } from '../session/executor-write-scope-guard.js';
 import { isPathWithinRoot } from '../workspace/workspace-paths.js';
 
 type Position = { line: number; character: number };
@@ -128,14 +129,19 @@ export async function getPostWriteDiagnostics(filePaths: string[]): Promise<Post
  * Failures are silently ignored — do not roll back successful file modifications.
  */
 async function postWriteTouch(filePaths: string[]): Promise<PostWriteDiagnostic[]> {
-  try {
-    for (const filePath of filePaths) {
+  for (const filePath of filePaths) {
+    try {
       await lspManager.touchFile(filePath, true);
+    } catch {
+      // 单个路径（例如 rename/delete 后的旧路径）不存在或同步失败不影响其余文件。
     }
-  } catch {
-    // Post-write LSP sync is best-effort; do not fail the rename operation
   }
-  return getPostWriteDiagnostics(filePaths);
+  try {
+    return await getPostWriteDiagnostics(filePaths);
+  } catch {
+    // Diagnostics retrieval is best-effort; never block the caller
+    return [];
+  }
 }
 
 function collectWorkspaceEditFiles(edit: WorkspaceEdit | null): string[] {
@@ -150,8 +156,10 @@ function collectWorkspaceEditFiles(edit: WorkspaceEdit | null): string[] {
     for (const change of edit.documentChanges) {
       if ('kind' in change) {
         if (change.kind === 'rename') {
+          // 改名同时修改源路径（删除旧文件）与目标路径（新建/重写），两端都要过守卫。
+          files.push(uriToPath(change.oldUri));
           files.push(uriToPath(change.newUri));
-        } else if (change.kind === 'create') {
+        } else if (change.kind === 'create' || change.kind === 'delete') {
           files.push(uriToPath(change.uri));
         }
       } else {
@@ -303,11 +311,17 @@ function assertWorkspacePathWithinRoot(filePath: string, workspaceRoot: string):
 export async function executeLspRename(
   input: z.infer<typeof renameInputSchema>,
   workspaceRoot?: string,
+  sessionId?: string,
 ): Promise<z.infer<typeof renameOutputSchema>> {
   await preTouchForQuery(input.filePath);
   if (workspaceRoot) {
     assertWorkspacePathWithinRoot(input.filePath, workspaceRoot);
   }
+  assertExecutorWriteAllowed({
+    sessionId,
+    filePath: input.filePath,
+    ...(workspaceRoot ? { workspaceRoot } : {}),
+  });
   const workspaceEdit = (await lspManager.rename({
     file: input.filePath,
     line: input.line - 1,
@@ -319,6 +333,13 @@ export async function executeLspRename(
     for (const filePath of modifiedFiles) {
       assertWorkspacePathWithinRoot(filePath, workspaceRoot);
     }
+  }
+  for (const filePath of modifiedFiles) {
+    assertExecutorWriteAllowed({
+      sessionId,
+      filePath,
+      ...(workspaceRoot ? { workspaceRoot } : {}),
+    });
   }
   const result = await applyWorkspaceEdit(workspaceEdit);
   const diagnostics = await postWriteTouch(modifiedFiles);

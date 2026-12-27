@@ -58,6 +58,29 @@ describe('schedule + getStatus', () => {
     // 只产生一个 enqueued 事件
     expect(events.filter((e) => e.type === 'enqueued')).toHaveLength(1);
   });
+
+  it('终态任务允许用同一 id 重新调度（自动重试 handoff 路径）', async () => {
+    let runCount = 0;
+    scheduler.schedule({
+      id: 'handoff:retry',
+      run: async () => {
+        runCount += 1;
+      },
+    });
+    await flushMicrotasks();
+    expect(scheduler.getStatus('handoff:retry')?.status).toBe('completed');
+
+    scheduler.schedule({
+      id: 'handoff:retry',
+      run: async () => {
+        runCount += 1;
+      },
+    });
+    await flushMicrotasks();
+    expect(runCount).toBe(2);
+    expect(scheduler.getStatus('handoff:retry')?.status).toBe('completed');
+    expect(events.filter((e) => e.type === 'enqueued')).toHaveLength(2);
+  });
 });
 
 describe('cancel', () => {

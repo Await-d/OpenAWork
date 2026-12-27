@@ -11,8 +11,8 @@ import { isTeamRoleLayer } from '../../handoff/capability/apply-team-layer-tools
 import { resolveSessionTurnClientRequestId } from '../../handoff/store/handoff-store.js';
 import type { McpSessionScope } from '../../mcp/mcp-server-authorization.js';
 import {
-  resolveSessionMcpAllowlist,
-  resolveSessionMcpAllowlistForSession,
+  resolveSessionMcpPolicy,
+  resolveSessionMcpPolicyForSession,
 } from '../../mcp/workspace-mcp-defaults.js';
 import { buildDelegatedChildClientRequestId } from '../../task/delegated-child-request-id.js';
 import { resolveDelegatedTaskReasoningEffort } from '../../task/task-thinking-effort.js';
@@ -126,9 +126,9 @@ export function buildDelegatedChildRequestData(input: {
  *
  * 用于 `mcp_list_tools` / `mcp_call` / 扁平工具路径的按需过滤（flat 模式下包装工具
  * 通常隐藏，但 flat 关闭时仍需尊重白名单）。**这里不再自己判定白名单**——三级回落
- * （会话显式 > 工作区默认 > 不过滤）统一走 `resolveSessionMcpAllowlistForSession`，
- * 否则 legacy 路径会与 `stream.ts` 的扁平工具注入漂移：同一会话在两种模式下拿到
- * 不同的可见面。
+ * （会话显式 > 工作区默认 > 不过滤）与工作区范围限制统一走
+ * `resolveSessionMcpPolicyForSession`，否则 legacy 路径会与 `stream.ts` 的扁平工具
+ * 注入漂移：同一会话在两种模式下拿到不同的可见面。
  */
 function readSessionMcpScope(sessionId: string): {
   readonly isTeamSession: boolean;
@@ -179,8 +179,8 @@ export function buildSessionMcpExecutionScope(sessionId: string): McpSessionScop
   // 取舍：这里只读会话自己的 `workingDirectory`，不递归父链。team 子会话因此拿不到
   // 工作区默认（回落为「无默认」），而 flat 路径（`stream.ts`）用的是完整递归解析
   // ——工作区默认是可见面优化、不是安全边界，拿不到时退回既有行为是安全的。
-  const allowedServerIds = userId
-    ? resolveSessionMcpAllowlistForSession({
+  const policy = userId
+    ? resolveSessionMcpPolicyForSession({
         explicit: mcpScope.rawRequestedMcpServers,
         isTeamSession: mcpScope.isTeamSession,
         userId,
@@ -189,12 +189,15 @@ export function buildSessionMcpExecutionScope(sessionId: string): McpSessionScop
           return typeof meta['workingDirectory'] === 'string' ? meta['workingDirectory'] : null;
         },
       })
-    : resolveSessionMcpAllowlist({
+    : resolveSessionMcpPolicy({
         explicit: mcpScope.rawRequestedMcpServers,
         isTeamSession: mcpScope.isTeamSession,
         workspaceDefaults: [],
+        deniedServerIds: [],
       });
-  return allowedServerIds === undefined ? undefined : { allowedServerIds };
+  return policy.allowedServerIds === undefined && policy.deniedServerIds === undefined
+    ? undefined
+    : policy;
 }
 
 export function readTaskCategory(metadata: Record<string, unknown>): string | undefined {

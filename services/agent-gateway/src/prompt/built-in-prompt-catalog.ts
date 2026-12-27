@@ -348,7 +348,7 @@ const INTERNAL_SPECIALIST_RECORDS: readonly BuiltInPromptRecord[] = [
     'PM1 将 spec 转成有映射、守卫和验收证据的 plan。',
     'team-phase-c-content/plan-template.ts#PM1_PLAN_ROLE_INSTRUCTION',
     PM1_PLAN_ROLE_INSTRUCTION,
-    '1.0.0',
+    '1.1.0',
   ),
   definePrompt(
     'internal.pm1-tasks',
@@ -356,7 +356,7 @@ const INTERNAL_SPECIALIST_RECORDS: readonly BuiltInPromptRecord[] = [
     'PM1 根据 plan/spec 生成可派发、可追踪的 tasks 清单。',
     'team-phase-c-content/plan-template.ts#PM1_TASKS_ROLE_INSTRUCTION',
     PM1_TASKS_ROLE_INSTRUCTION,
-    '1.0.0',
+    '1.3.0',
   ),
   definePrompt(
     'internal.pm1-executor-protocol',
@@ -638,12 +638,12 @@ export const BUILT_IN_ROLE_PROMPT_BASELINES: Readonly<
     sha256: 'ea7c9d835b14a541f42ebea3bd2ac536cb860c12a63bd780affacd5f2cf64cbe',
   },
   'internal.pm1-plan': {
-    version: '1.0.0',
-    sha256: '374f82bba8a7f5219efda3691d91362e5835ac1820528602c1b6b18900758a8e',
+    version: '1.1.0',
+    sha256: '07e9521c7ab9c0120ab56e5f6d0e99a2ec563fff3d139a5d9c3fc7426a7b923f',
   },
   'internal.pm1-tasks': {
-    version: '1.0.0',
-    sha256: 'f03789ac955603520d3e98f1b465ee7933acbc84dcd34c8be0a2b44dea636ade',
+    version: '1.3.0',
+    sha256: 'aae1f1edb1896e1c134700ba7a88e8552e26f8f0ea31287dd3ef56f84751f241',
   },
   'internal.pm1-executor-protocol': {
     version: '1.0.0',

@@ -152,6 +152,66 @@ afterAll(async () => {
 });
 
 describe('reconcilePm2QualityReview', () => {
+  it('所有执行子任务完成但没有 reviewer 时，先补派独立评审并等待其完成', async () => {
+    mocks.resolveAuxiliaryLlmConfigCandidates.mockResolvedValue([]);
+    mocks.resolveAuxiliaryLlmConfig.mockResolvedValue(null);
+    const pm2 = store.createHandoff({
+      userId: USER_ID,
+      fromSessionId: PM1_SESSION_ID,
+      fromRoleLayer: 'pm1',
+      toRoleLayer: 'pm2',
+      payload: { teamWorkspaceId: TEAM_WORKSPACE_ID },
+    });
+    store.claimHandoff({ handoffId: pm2.id, claimToken: 'tok-pm2-fallback' });
+    store.startHandoff({
+      handoffId: pm2.id,
+      claimToken: 'tok-pm2-fallback',
+      toSessionId: PM2_SESSION_ID,
+    });
+    const executor = seedCompletedChild({
+      childSessionId: 'fallback-executor',
+      fromSessionId: PM2_SESSION_ID,
+      roleLayer: 'executor',
+      token: 'tok-fallback-executor',
+    });
+    dbModule.sqliteRun('UPDATE handoff_records SET result_json = ? WHERE id = ?', [
+      JSON.stringify({
+        dispatchedHandoffIds: [executor.id],
+        qualityReviewPending: true,
+        independentReviewRequired: true,
+      }),
+      pm2.id,
+    ]);
+
+    const result = await reconciler.reconcilePm2QualityReview({
+      pm2HandoffId: pm2.id,
+      userId: USER_ID,
+    });
+    expect(result.status).toBe('noop');
+    expect(mocks.requestWorkflowLlmCompletion).not.toHaveBeenCalled();
+    const children = store.listHandoffsBySession({
+      sessionId: PM2_SESSION_ID,
+      userId: USER_ID,
+    });
+    const reviewer = children.find((child) => child.toRoleLayer === 'reviewer');
+    expect(reviewer).toBeTruthy();
+    expect(reviewer?.state).toBe('pending');
+    expect(reviewer?.payload).toMatchObject({
+      role: 'reviewer',
+      taskMarkers: { taskId: 'T-REVIEW' },
+      dependencyHandoffIds: [executor.id],
+    });
+    const after = store.getHandoffById(pm2.id)?.resultJson as {
+      dispatchedHandoffIds?: string[];
+      qualityReviewPending?: boolean;
+      independentReviewRequired?: boolean;
+    };
+    expect(after.dispatchedHandoffIds).toEqual([executor.id, reviewer!.id]);
+    expect(after.qualityReviewPending).toBe(true);
+    expect(after.independentReviewRequired).toBe(false);
+    expect(store.getHandoffById(pm2.id)?.state).toBe('running');
+  });
+
   it('无辅助模型时也不得把零凭证的completed子任务汇总为成功', async () => {
     mocks.resolveAuxiliaryLlmConfigCandidates.mockResolvedValue([]);
     mocks.resolveAuxiliaryLlmConfig.mockResolvedValue(null);
@@ -526,5 +586,295 @@ describe('reconcilePm2QualityReview', () => {
         ? (payload['reviewDisposition'] as Record<string, unknown>)
         : null;
     expect(reviewDisposition?.['action']).toBe('escalate-to-user');
+  });
+
+  it('子任务执行层报告 blocked 时直接升级给用户，不再自动 redispatch', async () => {
+    mocks.resolveAuxiliaryLlmConfigCandidates.mockResolvedValue([
+      {
+        apiBaseUrl: 'https://healthy.example.com/v1',
+        apiKey: 'healthy-key',
+        model: 'healthy-model',
+        providerType: 'openai',
+      },
+    ]);
+    mocks.requestWorkflowLlmCompletion.mockResolvedValue('PASS');
+
+    const pm2 = store.createHandoff({
+      userId: USER_ID,
+      fromSessionId: PM1_SESSION_ID,
+      fromRoleLayer: 'pm1',
+      toRoleLayer: 'pm2',
+    });
+    store.claimHandoff({ handoffId: pm2.id, claimToken: 'tok-pm2-blocked' });
+    store.startHandoff({
+      handoffId: pm2.id,
+      claimToken: 'tok-pm2-blocked',
+      toSessionId: PM2_SESSION_ID,
+    });
+
+    seedSession('s-blocked-executor', 'executor');
+    const child = store.createHandoff({
+      userId: USER_ID,
+      fromSessionId: PM2_SESSION_ID,
+      fromRoleLayer: 'pm2',
+      toRoleLayer: 'executor',
+      payload: {
+        goal: '[docs/migration/baseline.md] 编写项目迁移基线 - 建立可核对范围',
+        taskMarkers: { taskId: 'T001' },
+      },
+    });
+    store.claimHandoff({ handoffId: child.id, claimToken: 'tok-child-blocked' });
+    store.startHandoff({
+      handoffId: child.id,
+      claimToken: 'tok-child-blocked',
+      toSessionId: 's-blocked-executor',
+    });
+    dbModule.sqliteRun(`UPDATE handoff_records SET result_json = ? WHERE id = ?`, [
+      JSON.stringify({
+        protocol: 'submit_execution_result',
+        role: 'executor',
+        taskId: 'T001',
+        status: 'blocked',
+        summary: '缺少源项目与业务基线材料',
+        blockedReason: '工作区为空，无法确认原有入口与操作基线',
+      }),
+      child.id,
+    ]);
+    expect(
+      store.failHandoff({
+        handoffId: child.id,
+        claimToken: 'tok-child-blocked',
+        reason: 'executor 层通过 submit_execution_result 报告 blocked：缺少源项目与业务基线材料',
+      }),
+    ).toBe(true);
+    dbModule.sqliteRun(`UPDATE handoff_records SET result_json = ? WHERE id = ?`, [
+      JSON.stringify({
+        dispatchedHandoffIds: [child.id],
+        qualityReviewPending: true,
+      }),
+      pm2.id,
+    ]);
+
+    const result = await reconciler.reconcilePm2QualityReview({
+      pm2HandoffId: pm2.id,
+      userId: USER_ID,
+    });
+
+    expect(result.status).toBe('failed');
+    const after = store.getHandoff({ userId: USER_ID, handoffId: pm2.id });
+    expect(after?.state).toBe('failed');
+    expect(after?.failureReason).toContain('需要用户介入');
+    expect(after?.failureReason).toContain('工作区为空');
+    const payload =
+      after?.payload && typeof after.payload === 'object' && !Array.isArray(after.payload)
+        ? (after.payload as Record<string, unknown>)
+        : null;
+    const reviewDisposition =
+      payload?.['reviewDisposition'] &&
+      typeof payload['reviewDisposition'] === 'object' &&
+      payload['reviewDisposition'] !== null &&
+      !Array.isArray(payload['reviewDisposition'])
+        ? (payload['reviewDisposition'] as Record<string, unknown>)
+        : null;
+    expect(reviewDisposition?.['action']).toBe('escalate-to-user');
+  });
+
+  it('redispatch 接管已失败的子 handoff 时，自动将其收敛为 cancelled（不再长期计入 failed）', async () => {
+    mocks.resolveAuxiliaryLlmConfigCandidates.mockResolvedValue([
+      {
+        apiBaseUrl: 'https://healthy.example.com/v1',
+        apiKey: 'healthy-key',
+        model: 'healthy-model',
+        providerType: 'openai',
+      },
+    ]);
+    mocks.requestWorkflowLlmCompletion.mockImplementation(
+      async (input: WorkflowLlmModule.WorkflowLlmRequestConfig) => {
+        if (input.prompt.includes('Spec Review 审查员')) {
+          return 'PASS';
+        }
+        return 'ISSUE: [apps/web/src/current-form.tsx] 当前任务文件测试失败';
+      },
+    );
+
+    const pm2 = store.createHandoff({
+      userId: USER_ID,
+      fromSessionId: PM1_SESSION_ID,
+      fromRoleLayer: 'pm1',
+      toRoleLayer: 'pm2',
+      payload: { teamWorkspaceId: TEAM_WORKSPACE_ID },
+    });
+    store.claimHandoff({ handoffId: pm2.id, claimToken: 'tok-pm2-auto-dismiss' });
+    store.startHandoff({
+      handoffId: pm2.id,
+      claimToken: 'tok-pm2-auto-dismiss',
+      toSessionId: PM2_SESSION_ID,
+    });
+    const completed = seedCompletedChild({
+      childSessionId: 's-pm2-auto-dismiss-completed',
+      fromSessionId: PM2_SESSION_ID,
+      goal: '[apps/web/src/current-form.tsx] 实现当前表单 - 可提交并校验',
+      ownedPaths: ['apps/web/src/current-form.tsx'],
+      roleLayer: 'executor',
+      taskId: 'T-current-form',
+      token: 'tok-completed-child',
+    });
+    seedSession('s-pm2-auto-dismiss-failed', 'executor');
+    const failedChild = store.createHandoff({
+      userId: USER_ID,
+      fromSessionId: PM2_SESSION_ID,
+      fromRoleLayer: 'pm2',
+      toRoleLayer: 'executor',
+      payload: {
+        goal: '[apps/web/src/current-form.tsx] 实现当前表单 - 可提交并校验',
+        ownedPaths: ['apps/web/src/current-form.tsx'],
+        taskMarkers: { taskId: 'T-current-form-failed' },
+      },
+    });
+    store.claimHandoff({ handoffId: failedChild.id, claimToken: 'tok-failed-child' });
+    store.startHandoff({
+      handoffId: failedChild.id,
+      claimToken: 'tok-failed-child',
+      toSessionId: 's-pm2-auto-dismiss-failed',
+    });
+    store.failHandoff({
+      handoffId: failedChild.id,
+      claimToken: 'tok-failed-child',
+      reason: 'gateway-restart-recovery-max-retry-exceeded',
+    });
+    dbModule.sqliteRun(`UPDATE handoff_records SET retry_count = 4 WHERE id = ?`, [pm2.id]);
+    dbModule.sqliteRun(`UPDATE handoff_records SET result_json = ? WHERE id = ?`, [
+      JSON.stringify({
+        dispatchedHandoffIds: [completed.id, failedChild.id],
+        qualityReviewPending: true,
+      }),
+      pm2.id,
+    ]);
+
+    const result = await reconciler.reconcilePm2QualityReview({
+      pm2HandoffId: pm2.id,
+      userId: USER_ID,
+    });
+
+    expect(result.status).toBe('reclaimed');
+    const afterFailed = store.getHandoff({ userId: USER_ID, handoffId: failedChild.id });
+    expect(afterFailed?.state).toBe('cancelled');
+    expect(afterFailed?.failureReason).toBe('gateway-restart-recovery-max-retry-exceeded');
+    const afterPm2 = store.getHandoff({ userId: USER_ID, handoffId: pm2.id });
+    expect(afterPm2?.state).toBe('pending');
+    // 基础设施中断不计入语义评审轮次，也不被 retry_count=4 提前升级；独立恢复轮次+1。
+    const afterPayload =
+      afterPm2?.payload && typeof afterPm2.payload === 'object' && !Array.isArray(afterPm2.payload)
+        ? (afterPm2.payload as Record<string, unknown>)
+        : null;
+    expect(afterPayload?.['redispatchScope']).toBe('partial');
+    expect(afterPayload?.['infraRecoveryRound']).toBe(1);
+    // 评审报告与 retry 重置都要保留上一轮派发清单（移入 previousDispatchedHandoffIds），
+    // 既供自动重派复用已完成任务，又避免恢复扫描按旧清单重复触发评审。
+    const afterResult = afterPm2?.resultJson as Record<string, unknown> | null;
+    expect(afterResult?.['previousDispatchedHandoffIds']).toEqual([completed.id, failedChild.id]);
+    expect(afterResult?.['dispatchedHandoffIds']).toBeUndefined();
+    expect(afterResult?.['qualityReviewPending']).toBe(false);
+  });
+
+  it('Spec Review 首次失败不被实现重派 retry_count=4 影响，自动退回 PM1 并独立计数 qualityReviewRound', async () => {
+    mocks.resolveAuxiliaryLlmConfigCandidates.mockResolvedValue([
+      {
+        apiBaseUrl: 'https://healthy.example.com/v1',
+        apiKey: 'healthy-key',
+        model: 'healthy-model',
+        providerType: 'openai',
+      },
+    ]);
+    mocks.requestWorkflowLlmCompletion.mockImplementation(
+      async (input: WorkflowLlmModule.WorkflowLlmRequestConfig) => {
+        if (input.prompt.includes('Spec Review 审查员')) {
+          return 'ISSUE: [AC-6] 缺少旧地址重定向到新地址的验收证据';
+        }
+        return 'PASS';
+      },
+    );
+
+    seedSession('s-pm2-quality-replan-reception', 'reception');
+    const receptionToPm1 = store.createHandoff({
+      userId: USER_ID,
+      fromSessionId: 's-pm2-quality-replan-reception',
+      fromRoleLayer: 'reception',
+      toRoleLayer: 'pm1',
+      payload: { sourceIntent: '博客系统', teamWorkspaceId: TEAM_WORKSPACE_ID },
+    });
+    store.claimHandoff({
+      handoffId: receptionToPm1.id,
+      claimToken: 'tok-origin-pm1-replan',
+    });
+    store.startHandoff({
+      handoffId: receptionToPm1.id,
+      claimToken: 'tok-origin-pm1-replan',
+      toSessionId: PM1_SESSION_ID,
+    });
+
+    const pm2 = store.createHandoff({
+      userId: USER_ID,
+      fromSessionId: PM1_SESSION_ID,
+      fromRoleLayer: 'pm1',
+      toRoleLayer: 'pm2',
+      payload: { teamWorkspaceId: TEAM_WORKSPACE_ID },
+    });
+    store.claimHandoff({ handoffId: pm2.id, claimToken: 'tok-pm2-spec-replan' });
+    store.startHandoff({
+      handoffId: pm2.id,
+      claimToken: 'tok-pm2-spec-replan',
+      toSessionId: PM2_SESSION_ID,
+    });
+    // 模拟此前实现层重派已经累计 4 轮；质量评审独立轮次仍应为 0。
+    dbModule.sqliteRun(`UPDATE handoff_records SET retry_count = 4 WHERE id = ?`, [pm2.id]);
+
+    const executor = seedCompletedChild({
+      childSessionId: 's-pm2-spec-replan-executor',
+      fromSessionId: PM2_SESSION_ID,
+      goal: '[crates/blog-server/src/web/routes_public.rs] 实现公开文章路由',
+      ownedPaths: ['crates/blog-server/src/web/routes_public.rs'],
+      roleLayer: 'executor',
+      taskId: 'T-spec-1',
+      token: 'tok-child-spec-replan',
+    });
+    dbModule.sqliteRun(`UPDATE handoff_records SET result_json = ? WHERE id = ?`, [
+      JSON.stringify({
+        dispatchedHandoffIds: [executor.id],
+        qualityReviewPending: true,
+      }),
+      pm2.id,
+    ]);
+
+    const result = await reconciler.reconcilePm2QualityReview({
+      pm2HandoffId: pm2.id,
+      userId: USER_ID,
+    });
+
+    expect(result.status).toBe('failed');
+    const oldAfter = store.getHandoff({ userId: USER_ID, handoffId: pm2.id });
+    expect(oldAfter?.state).toBe('failed');
+    const oldPayload =
+      oldAfter?.payload && typeof oldAfter.payload === 'object' && !Array.isArray(oldAfter.payload)
+        ? (oldAfter.payload as Record<string, unknown>)
+        : null;
+    expect(oldPayload?.['qualityReviewRound']).toBe(1);
+    const oldDisposition =
+      oldPayload?.['reviewDisposition'] &&
+      typeof oldPayload['reviewDisposition'] === 'object' &&
+      !Array.isArray(oldPayload['reviewDisposition'])
+        ? (oldPayload['reviewDisposition'] as Record<string, unknown>)
+        : null;
+    expect(oldDisposition?.['action']).toBe('return-to-c');
+
+    const newPm1 = dbModule.sqliteGet<{ id: string; payload_json: string }>(
+      `SELECT id, payload_json FROM handoff_records WHERE idempotency_key = ?`,
+      [`quality-feedback:pm1-replan:${pm2.id}`],
+    );
+    expect(newPm1).toBeDefined();
+    expect(newPm1?.id).not.toBe(receptionToPm1.id);
+    const newPayload = JSON.parse(newPm1?.payload_json ?? '{}') as Record<string, unknown>;
+    expect(newPayload['qualityReviewRound']).toBe(1);
+    expect(newPayload['escalationRound']).toBe(1);
   });
 });

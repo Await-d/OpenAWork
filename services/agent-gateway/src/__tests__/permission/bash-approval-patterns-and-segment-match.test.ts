@@ -12,6 +12,10 @@ import { describe, expect, it } from 'vitest';
 import {
   buildBashApprovalPatternGroups,
   buildBashApprovalPatterns,
+  containsShellCompoundStatement,
+  extractCommandSubstitutionContents,
+  hasDecomposableApprovalScope,
+  splitShellStatements,
 } from '../../tools/bash-arity.js';
 import {
   approvalCoversScope,
@@ -274,5 +278,215 @@ describe('approvalCoversScope — 逐段校验接入后仍保持原有阶梯', (
         'git status -sb',
       ),
     ).toBe(true);
+  });
+});
+
+describe('heredoc — 正文不是独立语句', () => {
+  const pythonHeredoc = [
+    "python3 - <<'PY'",
+    'from pathlib import Path',
+    "p = Path('frontend/src/routes/_index/home/-components/item.tsx')",
+    "p.write_text('hello')",
+    'PY',
+  ].join('\n');
+
+  it('heredoc 整条命令按单条语句产出候选（python3 *）', () => {
+    expect(buildBashApprovalPatternGroups(pythonHeredoc)).toEqual([
+      { statement: "python3 - <<'PY'", partial: 'python3 *', base: 'python3 *' },
+    ]);
+    expect(buildBashApprovalPatterns(pythonHeredoc)).toEqual(['python3 *']);
+  });
+
+  it('正文里的分号 / && / 引号 / 反引号都不被当成语句边界', () => {
+    const command = [
+      "python3 - <<'PY'",
+      'a = "x; y && z | w"',
+      'b = `id`',
+      "c = '''unbalanced ' quote'''",
+      'PY',
+    ].join('\n');
+
+    expect(buildBashApprovalPatternGroups(command)).toHaveLength(1);
+    // 单引号分隔符的 heredoc 正文不展开：正文里的反引号不是命令替换，不应阻断候选。
+    expect(buildBashApprovalPatterns(command)).toEqual(['python3 *']);
+  });
+
+  it('heredoc 之后的下一行仍是独立语句', () => {
+    const command = `${pythonHeredoc}\nrm -rf ~`;
+    const groups = buildBashApprovalPatternGroups(command);
+
+    expect(groups).toHaveLength(2);
+    expect(groups[1]).toEqual({ statement: 'rm -rf ~', partial: 'rm -rf *', base: 'rm *' });
+    // 只批准 python3 * 不能覆盖后面新插入的 rm 段。
+    expect(scopeCoveredByPatterns(command, ['python3 *'])).toBe(false);
+    expect(scopeCoveredByPatterns(command, ['python3 *', 'rm *'])).toBe(true);
+  });
+
+  it('同一行多个 heredoc 按顺序跳过正文', () => {
+    const command = ['cat <<A <<B', 'body-a', 'A', 'body-b', 'B'].join('\n');
+    expect(buildBashApprovalPatternGroups(command)).toEqual([
+      { statement: 'cat <<A <<B', partial: 'cat *', base: 'cat *' },
+    ]);
+  });
+
+  it('<<- 会忽略正文与分隔符行的前导 Tab', () => {
+    const command = ['cat <<-EOF', '\tbody', '\tEOF'].join('\n');
+    expect(buildBashApprovalPatternGroups(command)).toEqual([
+      { statement: 'cat <<-EOF', partial: 'cat *', base: 'cat *' },
+    ]);
+  });
+
+  it('未加引号的分隔符：正文里的 $() 仍会展开，内层命令必须单独成段', () => {
+    const command = ['bash <<EOF', '$(rm -rf ~)', 'EOF'].join('\n');
+    const statements = buildBashApprovalPatternGroups(command).map((group) => group.statement);
+
+    expect(statements).toContain('bash <<EOF');
+    expect(statements).toContain('rm -rf ~');
+    expect(scopeCoveredByPatterns(command, ['bash *'])).toBe(false);
+    expect(scopeCoveredByPatterns(command, ['bash *', 'rm *'])).toBe(true);
+  });
+
+  it('heredoc 头部的管道仍拆成多段，正文只归属其分隔符', () => {
+    const command = ["cat <<'EOF' | grep x", 'body', 'EOF'].join('\n');
+    expect(buildBashApprovalPatternGroups(command).map((group) => group.statement)).toEqual([
+      "cat <<'EOF'",
+      'grep x',
+    ]);
+  });
+
+  it('算术位移 $(( 1 << 2 )) 不被误判为 heredoc', () => {
+    const command = 'echo $((1 << 2))\nrm -rf ~';
+    expect(splitShellStatements(command)).toEqual(['echo $((1 << 2))', 'rm -rf ~']);
+  });
+});
+
+describe('算术展开与复合语句', () => {
+  const screenshotLoop =
+    'for n in 63 82 583; do echo "---$n---"; sed -n "$((n+1))p" rattle/src/server/services.rt; done';
+
+  it('for 循环整体是一条复合语句：不产出假语句候选，走精确授权', () => {
+    expect(containsShellCompoundStatement(screenshotLoop)).toBe(true);
+    expect(splitShellStatements(screenshotLoop)).toEqual([screenshotLoop]);
+    expect(buildBashApprovalPatternGroups(screenshotLoop)).toEqual([]);
+    expect(buildBashApprovalPatterns(screenshotLoop)).toEqual([]);
+    expect(hasDecomposableApprovalScope(screenshotLoop)).toBe(false);
+  });
+
+  it('算术展开 $((n+1)) 不被当成命令替换内容（现场回归）', () => {
+    expect(extractCommandSubstitutionContents('sed -n "$((n+1))p" file')).toEqual([]);
+    expect(buildBashApprovalPatternGroups('sed -n "$((n+1))p" file')).toEqual([
+      {
+        statement: 'sed -n "$((n+1))p" file',
+        partial: 'sed -n *',
+        base: 'sed *',
+      },
+    ]);
+  });
+
+  it('纯算术展开仍是单条普通语句，给出候选', () => {
+    expect(buildBashApprovalPatterns('echo $((1+2))')).toEqual(['echo *']);
+    expect(hasDecomposableApprovalScope('echo $((1+2))')).toBe(true);
+  });
+
+  it('算术展开内部嵌套的真正 $() 仍被提取出来单独成段', () => {
+    expect(extractCommandSubstitutionContents('echo $(( $(id) + 1 ))')).toEqual(['id']);
+    const groups = buildBashApprovalPatternGroups('echo $(( $(id) + 1 ))');
+    expect(groups.map((group) => group.statement)).toEqual(['echo $(( $(id) + 1 ))', 'id']);
+  });
+
+  it('if / while / case / 函数 / 花括号分组都按复合语句整体处理', () => {
+    const commands = [
+      'if true; then echo a; fi',
+      'while true; do sleep 1; done',
+      'case $x in a) echo a;; b) echo b;; esac',
+      'foo() { echo hi; }',
+      '{ echo a; echo b; }',
+      'for i in 1 2; do if [ $i = 1 ]; then echo one; fi; done',
+    ];
+    for (const command of commands) {
+      expect(containsShellCompoundStatement(command)).toBe(true);
+      expect(splitShellStatements(command)).toEqual([command]);
+      expect(buildBashApprovalPatternGroups(command)).toEqual([]);
+      expect(hasDecomposableApprovalScope(command)).toBe(false);
+    }
+  });
+
+  it('复合语句之后的顶层语句仍正常分割', () => {
+    const command = 'if [ -f a ]; then echo a; else echo b; fi && ls -la';
+    expect(splitShellStatements(command)).toEqual([
+      'if [ -f a ]; then echo a; else echo b; fi',
+      'ls -la',
+    ]);
+  });
+
+  it('命令替换里嵌套复合语句同样无法放宽', () => {
+    const command = 'echo "$(for i in 1 2; do echo $i; done)"';
+    expect(containsShellCompoundStatement(command)).toBe(false);
+    expect(extractCommandSubstitutionContents(command)).toEqual(['for i in 1 2; do echo $i; done']);
+    expect(buildBashApprovalPatternGroups(command)).toEqual([]);
+    expect(hasDecomposableApprovalScope(command)).toBe(false);
+  });
+
+  it('普通参数里的关键字不误判为复合语句', () => {
+    expect(containsShellCompoundStatement('echo for while done')).toBe(false);
+    expect(buildBashApprovalPatterns('echo for while done')).toEqual(['echo for *', 'echo *']);
+  });
+});
+
+describe('重定向不参与命令词前缀推导（对齐 opencode words 口径）', () => {
+  it('现场命令：2>&1 保留在原文但不污染 tsc / tail 的前缀', () => {
+    const command = './node_modules/.bin/tsc -p tsconfig.app.json --noEmit 2>&1 | tail -20';
+
+    expect(buildBashApprovalPatternGroups(command)).toEqual([
+      {
+        statement: './node_modules/.bin/tsc -p tsconfig.app.json --noEmit 2>&1',
+        partial: './node_modules/.bin/tsc -p *',
+        base: './node_modules/.bin/tsc *',
+      },
+      { statement: 'tail -20', partial: 'tail *', base: 'tail *' },
+    ]);
+  });
+
+  it('末尾重定向去掉后不再把 fd 当末尾参数：cat file 2>&1 与 cat file 同档', () => {
+    expect(buildBashApprovalPatternGroups('cat file 2>&1')).toEqual([
+      { statement: 'cat file 2>&1', partial: 'cat *', base: 'cat *' },
+    ]);
+    expect(buildBashApprovalPatternGroups('cat file')).toEqual([
+      { statement: 'cat file', partial: 'cat *', base: 'cat *' },
+    ]);
+    expect(scopeCoveredByPatterns('cat file 2>&1', ['cat *'])).toBe(true);
+  });
+
+  it('夹在命令词之间的重定向截断前缀，不产出匹配不到原文的 git status *', () => {
+    expect(buildBashApprovalPatternGroups('git 2>/dev/null status')).toEqual([
+      { statement: 'git 2>/dev/null status', partial: 'git *', base: 'git *' },
+    ]);
+    expect(scopeCoveredByPatterns('git 2>/dev/null status', ['git *'])).toBe(true);
+    expect(scopeCoveredByPatterns('git 2>/dev/null status', ['git status *'])).toBe(false);
+  });
+
+  it('前置重定向没有可用命令前缀：退回精确授权而不是把 fd 2 当命令名', () => {
+    expect(buildBashApprovalPatternGroups('2>&1 echo hi')).toEqual([]);
+    expect(buildBashApprovalPatterns('2>&1 echo hi')).toEqual([]);
+    expect(buildBashApprovalPatternGroups('>out echo hi')).toEqual([]);
+  });
+
+  it('引号 / 进程替换 / heredoc 里的尖括号不误判为重定向', () => {
+    expect(buildBashApprovalPatternGroups('echo "a > b"')).toEqual([
+      { statement: 'echo "a > b"', partial: 'echo *', base: 'echo *' },
+    ]);
+    expect(buildBashApprovalPatternGroups('diff <(a) <(b)')).toEqual([
+      { statement: 'diff <(a) <(b)', partial: 'diff *', base: 'diff *' },
+    ]);
+    expect(buildBashApprovalPatternGroups("python3 - <<'PY'\nprint(1)\nPY")).toEqual([
+      { statement: "python3 - <<'PY'", partial: 'python3 *', base: 'python3 *' },
+    ]);
+  });
+
+  it('管道内 2>&1 不影响各段候选', () => {
+    expect(buildBashApprovalPatternGroups('echo hi 2>&1 | cat')).toEqual([
+      { statement: 'echo hi 2>&1', partial: 'echo *', base: 'echo *' },
+      { statement: 'cat', partial: 'cat *', base: 'cat *' },
+    ]);
   });
 });

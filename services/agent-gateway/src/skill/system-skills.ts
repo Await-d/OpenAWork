@@ -60,7 +60,7 @@ interface UserRow {
   id: string;
 }
 
-interface SystemSkillFrontmatter {
+export interface SystemSkillFrontmatter {
   name?: string;
   description?: string;
   license?: string;
@@ -68,10 +68,12 @@ interface SystemSkillFrontmatter {
   version?: string;
 }
 
-function parseSystemSkillFrontmatter(text: string): {
+export interface ParsedSkillMarkdown {
   frontmatter: SystemSkillFrontmatter;
   body: string;
-} {
+}
+
+export function parseSkillMarkdown(text: string): ParsedSkillMarkdown {
   const fmMatch = text.match(/^---\n([\s\S]*?)\n---\n?/);
   const fmRaw = fmMatch?.[1] ?? '';
   const body = fmMatch ? text.slice(fmMatch[0].length).trim() : text.trim();
@@ -118,7 +120,7 @@ function buildSkillName(dirPath: string, frontmatterName: string | undefined): s
 }
 
 function buildManifest(dirPath: string, manifestPath: string, text: string): SkillManifest | null {
-  const { frontmatter, body } = parseSystemSkillFrontmatter(text);
+  const { frontmatter, body } = parseSkillMarkdown(text);
   const name = buildSkillName(dirPath, frontmatter.name);
   if (!name) return null;
 

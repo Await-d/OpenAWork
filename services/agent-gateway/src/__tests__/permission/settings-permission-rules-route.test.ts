@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { Readable } from 'node:stream';
 import Fastify from 'fastify';
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -36,9 +37,11 @@ vi.mock('../../infra/db.js', () => ({
   sqliteAll: vi.fn(() => [] as unknown[]),
   sqliteGet: vi.fn(() => null),
   sqliteRun: vi.fn(),
+  sqliteRunWithChanges: vi.fn(() => 1),
 }));
 
 vi.mock('../../infra/auth.js', () => ({
+  acceptEmptyJsonBody: async () => Readable.from(['null']),
   requireAuth: async (request: { user?: unknown }) => {
     request.user = { sub: 'test-user', email: 'test@openAwork.local' };
   },

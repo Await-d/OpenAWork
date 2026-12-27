@@ -683,7 +683,11 @@ function scheduleBackgroundCatalogRefresh(
 
 export async function listMcpToolsForUser(
   userId: string,
-  filter?: { serverId?: string; allowedServerIds?: readonly string[] },
+  filter?: {
+    serverId?: string;
+    allowedServerIds?: readonly string[];
+    deniedServerIds?: readonly string[];
+  },
 ): Promise<MCPServerToolCatalog[]> {
   return listMcpToolsForConfiguredServers(userId, loadConfiguredMcpServersForUser(userId), filter);
 }
@@ -691,11 +695,21 @@ export async function listMcpToolsForUser(
 async function listMcpToolsForConfiguredServers(
   userId: string,
   configuredServers: ConfiguredMCPServer[],
-  filter?: { serverId?: string; allowedServerIds?: readonly string[] },
+  filter?: {
+    serverId?: string;
+    allowedServerIds?: readonly string[];
+    deniedServerIds?: readonly string[];
+  },
 ): Promise<MCPServerToolCatalog[]> {
   let selectedServers = filter?.serverId
     ? configuredServers.filter((server) => server.id === filter.serverId)
     : configuredServers;
+  // 工作区范围限制：被限定到其它工作区的 server 直接排除（含系统内置——
+  // 这是用户显式配置的限制层，优先于「内置始终保留」的默认白名单豁免）。
+  if (filter?.deniedServerIds && filter.deniedServerIds.length > 0) {
+    const deny = new Set(filter.deniedServerIds);
+    selectedServers = selectedServers.filter((server) => !deny.has(server.id));
+  }
   // 模板初始绑定：当 session 指定了 MCP 白名单（requestedMcpServers）时，
   // 只暴露白名单内的 server（内置 MCP 不受限，始终可用）。
   //
@@ -803,7 +817,11 @@ async function listMcpToolsForConfiguredServers(
 
 export async function listMcpToolsForSession(
   sessionId: string,
-  filter?: { serverId?: string; allowedServerIds?: readonly string[] },
+  filter?: {
+    serverId?: string;
+    allowedServerIds?: readonly string[];
+    deniedServerIds?: readonly string[];
+  },
 ): Promise<MCPServerToolCatalog[]> {
   return listMcpToolsForConfiguredServers(
     getUserIdForSession(sessionId),

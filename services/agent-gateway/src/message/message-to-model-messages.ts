@@ -76,6 +76,7 @@ export interface UserMessageUnified {
     detail?: 'auto' | 'high' | 'low' | 'original';
     fileId?: string;
     fileName?: string;
+    filePath?: string;
     imageUrl?: string;
     mimeType?: string;
   }>;
@@ -932,6 +933,7 @@ function collectAttachmentImages(attachments: FilePart[] | undefined): UnifiedIm
       ...(att.detail ? { detail: att.detail } : {}),
       ...(att.fileId ? { fileId: att.fileId } : {}),
       ...(att.filename ? { fileName: att.filename } : {}),
+      ...(att.filePath ? { filePath: att.filePath } : {}),
       ...(att.url ? { imageUrl: att.url } : {}),
       ...(att.mime ? { mimeType: att.mime } : {}),
     });
@@ -957,6 +959,7 @@ function buildUserInput(parts: MessagePart[]): {
     detail?: 'auto' | 'high' | 'low' | 'original';
     fileId?: string;
     fileName?: string;
+    filePath?: string;
     imageUrl?: string;
     mimeType?: string;
   }>;
@@ -972,6 +975,7 @@ function buildUserInput(parts: MessagePart[]): {
     detail?: 'auto' | 'high' | 'low' | 'original';
     fileId?: string;
     fileName?: string;
+    filePath?: string;
     imageUrl?: string;
     mimeType?: string;
   }> = [];
@@ -984,6 +988,7 @@ function buildUserInput(parts: MessagePart[]): {
         ...(p.detail ? { detail: p.detail } : {}),
         ...(p.fileId ? { fileId: p.fileId } : {}),
         ...(p.filename ? { fileName: p.filename } : {}),
+        ...(p.filePath ? { filePath: p.filePath } : {}),
         ...(p.url ? { imageUrl: p.url } : {}),
         ...(p.mime ? { mimeType: p.mime } : {}),
       });

@@ -134,8 +134,13 @@ export function encodePermissionAlwaysPayload(input: {
   always: string[];
   alwaysGroups?: PermissionAlwaysGroup[];
 }): string | null {
-  if (input.always.length === 0) return null;
-  if (!input.alwaysGroups || input.alwaysGroups.length === 0) {
+  const hasGroups = Boolean(input.alwaysGroups && input.alwaysGroups.length > 0);
+  // 多语句命令的扁平 `always` 恒为空（`buildBashApprovalPatterns` 只给单语句下发），
+  // 候选全在 `alwaysGroups` 里。若在这里按 `always.length === 0` 直接返回 null，
+  // 分组会被一起丢掉：待审批列表 / 会话重放从 `always_json` 重建请求时就只剩
+  // 「仅本次指令」一档，弹窗还会误报「多条语句 / 管道未能拆出可授权片段」。
+  if (input.always.length === 0 && !hasGroups) return null;
+  if (!hasGroups) {
     return JSON.stringify(input.always);
   }
   return JSON.stringify({ flat: input.always, groups: input.alwaysGroups });
@@ -158,7 +163,12 @@ export function resolvePermissionRequestTimeoutMs(): number | undefined {
 export function mapPermissionRequestRow(
   row: PermissionRequestRowLike,
 ): PendingPermissionRequest | null {
-  if (row.status !== 'pending' && row.status !== 'approved' && row.status !== 'rejected') {
+  if (
+    row.status !== 'pending' &&
+    row.status !== 'deciding' &&
+    row.status !== 'approved' &&
+    row.status !== 'rejected'
+  ) {
     return null;
   }
 

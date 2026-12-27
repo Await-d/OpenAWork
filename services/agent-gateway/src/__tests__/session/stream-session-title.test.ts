@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ModelRouteConfig } from '../../provider/model-router.js';
@@ -398,5 +398,40 @@ describe('persistStreamUserMessage', () => {
     });
 
     expect(mocks.generateSessionTitleLlm).not.toHaveBeenCalled();
+  });
+
+  it('渠道内联图片在落库前自动写入会话工作区并透传 filePath', () => {
+    mocks.getSessionMessageByRequestId.mockReturnValue(null);
+    const workspaceRoot = mkdtempSync(join(tmpdir(), 'openawork-persist-inline-image-'));
+    try {
+      mocks.sqliteGet.mockReturnValue({
+        metadata_json: JSON.stringify({ workingDirectory: workspaceRoot }),
+      });
+
+      persistStreamUserMessage({
+        clientRequestId: 'request-inline-image',
+        message: '[User sent an image]',
+        sessionId: 'session-inline-image',
+        userId: 'user-1',
+        content: [
+          { type: 'text', text: '[User sent an image]' },
+          {
+            type: 'input_image',
+            imageUrl: `data:image/png;base64,${PNG_MAGIC_BASE64}`,
+            mimeType: 'image/png',
+          },
+        ],
+      });
+
+      const imagePart = firstImagePart();
+      const filePath = imagePart?.['filePath'];
+      expect(typeof filePath).toBe('string');
+      expect(filePath).toContain(join(workspaceRoot, '.openAwork', 'user-input'));
+      expect(existsSync(filePath as string)).toBe(true);
+      expect(readFileSync(filePath as string)).toEqual(PNG_MAGIC);
+    } finally {
+      mocks.sqliteGet.mockReturnValue({ metadata_json: '{}' });
+      rmSync(workspaceRoot, { recursive: true, force: true });
+    }
   });
 });

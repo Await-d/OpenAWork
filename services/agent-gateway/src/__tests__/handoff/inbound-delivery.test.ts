@@ -67,6 +67,50 @@ describe('持久入站投递', () => {
     expect(read(item.record.id)).toMatchObject({ state: 'delivered', attempt_count: 1 });
   });
 
+  it('确定性业务拒绝直接 delivered，不重试且不追加死信文案', async () => {
+    for (const reason of [
+      'too-many-images',
+      'too-many-image-sources',
+      'image-source-unavailable',
+      'l1-fast-lane',
+    ]) {
+      db.sqliteRun('DELETE FROM sessions WHERE id = ?', [sessionId]);
+      db.sqliteRun('DELETE FROM users WHERE id = ?', [userId]);
+      db.sqliteRun(
+        "INSERT INTO users(id,email,password_hash) VALUES (?,'delivery@example.test','x')",
+        [userId],
+      );
+      seedSession();
+      mocks.orchestrate.mockReset().mockResolvedValueOnce({ triggered: false, reason });
+      const item = submit(sessionId, `deterministic-${reason}`);
+      await delivery.dispatchInboundDeliveries();
+      expect(read(item.record.id)).toMatchObject({
+        state: 'delivered',
+        attempt_count: 1,
+        last_error: null,
+      });
+      await delivery.dispatchInboundDeliveries();
+      expect(mocks.orchestrate).toHaveBeenCalledTimes(1);
+      expect(read(item.record.id)).toMatchObject({ state: 'delivered', attempt_count: 1 });
+      const { listSessionMessagesV2 } = await import('../../message/message-v2-adapter.js');
+      const assistantTexts = listSessionMessagesV2({ sessionId, userId })
+        .filter((message) => message.role === 'assistant')
+        .flatMap((message) =>
+          message.content
+            .filter((part): part is { type: 'text'; text: string } => part.type === 'text')
+            .map((part) => part.text),
+        );
+      expect(assistantTexts.some((text) => text.includes('多次投递'))).toBe(false);
+    }
+  });
+
+  it('瞬时失败原因仍保留投递责任并允许重试', async () => {
+    const item = submit();
+    mocks.orchestrate.mockResolvedValueOnce({ triggered: false, reason: 'llm-failed' });
+    await delivery.dispatchInboundDeliveries();
+    expect(read(item.record.id)).toMatchObject({ state: 'pending', attempt_count: 1 });
+  });
+
   it('业务失败保留投递责任，重试后不重复用户历史', async () => {
     const item = submit();
     mocks.orchestrate.mockRejectedValueOnce(new Error('temporary'));
@@ -106,6 +150,56 @@ describe('持久入站投递', () => {
     expect(read(item.record.id)?.state).toBe('delivered');
   });
 
+  it('reception 有活跃 handoff 时普通输入仍即时投递，不被后台链长期阻塞', async () => {
+    const { createHandoff } = await import('../../handoff/store/handoff-store.js');
+    createHandoff({
+      userId,
+      fromSessionId: sessionId,
+      fromRoleLayer: 'reception',
+      toRoleLayer: 'pm1',
+      payload: { sourceIntent: '后台任务' },
+    });
+    const item = submit(sessionId, 'question-during-handoff');
+    mocks.orchestrate.mockResolvedValueOnce({ triggered: false, reason: 'light-answer' });
+    await delivery.dispatchInboundDeliveries();
+    expect(mocks.orchestrate).toHaveBeenCalledTimes(1);
+    expect(read(item.record.id)).toMatchObject({ state: 'delivered', attempt_count: 1 });
+  });
+
+  it('deferred 工作意图等活跃 handoff 结束后自动重投，且不阻塞后续提问', async () => {
+    const { createHandoff } = await import('../../handoff/store/handoff-store.js');
+    const active = createHandoff({
+      userId,
+      fromSessionId: sessionId,
+      fromRoleLayer: 'reception',
+      toRoleLayer: 'pm1',
+      payload: { sourceIntent: '后台任务' },
+    });
+    const deferredItem = submit(sessionId, 'deferred-work');
+    mocks.orchestrate.mockResolvedValueOnce({
+      triggered: false,
+      reason: 'deferred-until-handoff-free',
+    });
+    await delivery.dispatchInboundDeliveries();
+    expect(read(deferredItem.record.id)?.state).toBe('deferred');
+    expect(mocks.orchestrate).toHaveBeenCalledTimes(1);
+
+    // 后续只读提问仍能在后台 handoff 运行期间即时交付
+    const questionItem = submit(sessionId, 'question-after-deferred');
+    mocks.orchestrate.mockResolvedValueOnce({ triggered: false, reason: 'direct-answer' });
+    await delivery.dispatchInboundDeliveries();
+    expect(mocks.orchestrate).toHaveBeenCalledTimes(2);
+    expect(read(questionItem.record.id)?.state).toBe('delivered');
+    expect(read(deferredItem.record.id)?.state).toBe('deferred');
+
+    // handoff 结束后调度器自动重新投递 deferred 项，无需用户重发
+    db.sqliteRun("UPDATE handoff_records SET state = 'completed' WHERE id = ?", [active.id]);
+    mocks.orchestrate.mockResolvedValueOnce({ triggered: false, reason: 'direct-answer' });
+    await delivery.dispatchInboundDeliveries();
+    expect(mocks.orchestrate).toHaveBeenCalledTimes(3);
+    expect(read(deferredItem.record.id)?.state).toBe('delivered');
+  });
+
   it('快重启旧心跳过期后，pending输入不需访问前端即可恢复', async () => {
     const item = submit();
     const { upsertSessionRuntimeThread } =
@@ -136,6 +230,18 @@ describe('持久入站投递', () => {
       "UPDATE team_inbound_outbox SET state='processing', lease_token='crashed', lease_until_ms=1, attempt_count=1",
     );
     await delivery.dispatchInboundDeliveries();
+    expect(read(item.record.id)?.state).toBe('delivered');
+  });
+
+  it('崩溃遗留 running 且入站已 deferred 时也能恢复投递', async () => {
+    const item = submit();
+    db.sqliteRun("UPDATE sessions SET state_status='running' WHERE id=?", [sessionId]);
+    db.sqliteRun(
+      "UPDATE team_inbound_outbox SET state='deferred', attempt_count=0, available_at_ms=0, lease_token=NULL, lease_until_ms=NULL WHERE inbound_id=?",
+      [item.record.id],
+    );
+    await delivery.dispatchInboundDeliveries();
+    expect(mocks.orchestrate).toHaveBeenCalledTimes(1);
     expect(read(item.record.id)?.state).toBe('delivered');
   });
 
@@ -200,6 +306,26 @@ describe('持久入站投递', () => {
     await delivery.dispatchInboundDeliveries();
     expect(mocks.orchestrate).not.toHaveBeenCalled();
     expect(read(item.record.id)?.state).toBe('pending');
+  });
+
+  it('空闲会话的取消信号被消费后，下一轮仍会投递业务输入（不永久卡死）', async () => {
+    const item = submit();
+    const { submitInboundMessage } = await import('../../handoff/store/inbound-store.js');
+    submitInboundMessage({
+      userId,
+      toSessionId: sessionId,
+      fromRoleLayer: 'system',
+      messageType: 'cancel_signal',
+      payload: { reason: 'cascade-cancel' },
+    });
+    // 第一轮：控制信号优先被消费，业务输入本轮不抢跑。
+    await delivery.dispatchInboundDeliveries();
+    expect(mocks.orchestrate).not.toHaveBeenCalled();
+    expect(read(item.record.id)?.state).toBe('pending');
+    // 第二轮：pending control 已清空，业务输入正常投递（此前的实现会永久停在这里）。
+    await delivery.dispatchInboundDeliveries();
+    expect(mocks.orchestrate).toHaveBeenCalledTimes(1);
+    expect(read(item.record.id)?.state).toBe('delivered');
   });
 
   it('心跳写库异常不逃逸，旧worker不确认已失去的租约', async () => {

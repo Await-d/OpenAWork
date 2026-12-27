@@ -119,6 +119,18 @@ function buildValidSpec(title = '订单功能'): string {
 function buildValidPlan(extraLines = ''): string {
   return `# 实施计划：订单功能
 
+## 任务概览
+
+测试任务概览
+
+## 现状分析
+
+测试现状
+
+## 方案设计
+
+测试方案
+
 ## 技术上下文
 
 TypeScript
@@ -138,9 +150,23 @@ services/agent-gateway/src/modules/order-store.ts
 
 ## 复杂度评估
 
+路由结论 (chosen_mode)：Lightweight；路由依据 (routing_rationale)：测试样本
+
 | 维度 | 评估 |
 |------|------|
 | 影响文件数 | 2 |
+
+## 实施计划
+
+测试实施计划
+
+## 验证策略
+
+测试验证策略
+
+## 非目标
+
+- 测试非目标
 
 ## 风险与缓解
 
@@ -177,7 +203,14 @@ function buildValidTasks(lines: string[]): string {
             /\.test\.[A-Za-z0-9_-]+$/i.test(path) ? `- Test: \`${path}\`` : `- Modify: \`${path}\``,
           )
         : ['- Modify: `src/index.ts`'];
-    return [line, '**文件**：', ...checklistLines];
+    return [
+      line,
+      '**文件**：',
+      ...checklistLines,
+      '**验收**：fixture 可检查条件',
+      '**依赖**：无',
+      '**验证**：fixture 命令通过',
+    ];
   };
 
   return [
@@ -187,7 +220,7 @@ function buildValidTasks(lines: string[]): string {
     '',
     ...lines.flatMap((line) => enrichTaskLine(line)),
     '',
-    '**检查点**：用户故事 1 独立可用',
+    '**检查点**：用户故事 1 独立可用。',
     '',
   ].join('\n');
 }
@@ -216,11 +249,11 @@ afterAll(async () => {
 });
 
 describe('HandoffWatcher.tickOnce', () => {
-  it('执行层默认最多领取八项，满额不阻挡规划层，终态后可继续领取', async () => {
+  it('执行层默认最多领取十六项，满额不阻挡规划层，终态后可继续领取', async () => {
     const scheduler = new InProcessScheduler();
     scheduler.pauseAll();
     const watcher = new watcherModule.HandoffWatcher({ scheduler });
-    const jobs = Array.from({ length: 9 }, (_, index) =>
+    const jobs = Array.from({ length: 17 }, (_, index) =>
       store.createHandoff({
         userId: USER_ID,
         fromSessionId: FROM_SESSION_ID,
@@ -232,7 +265,7 @@ describe('HandoffWatcher.tickOnce', () => {
     const records = jobs.map((job) => store.getHandoffById(job.id));
     const active = records.filter((record) => record?.state === 'running');
     const pending = records.find((record) => record?.state === 'pending');
-    expect(active).toHaveLength(8);
+    expect(active).toHaveLength(16);
     expect(pending?.toSessionId).toBeNull();
 
     const planner = store.createHandoff({
@@ -370,7 +403,7 @@ describe('HandoffWatcher.tickOnce', () => {
     }
   });
 
-  it('失败 handoff 重试后继续复用原角色 session', async () => {
+  it('失败 handoff 重试后不复用已失败的角色 session（新建角色 session）', async () => {
     const payload = {
       goal: '修复前端缺陷',
       assignedMember: {
@@ -416,7 +449,8 @@ describe('HandoffWatcher.tickOnce', () => {
 
     const retriedRunning = store.getHandoff({ userId: USER_ID, handoffId: created.id });
     expect(retriedRunning?.state).toBe('running');
-    expect(retriedRunning?.toSessionId).toBe(firstSessionId);
+    expect(retriedRunning?.toSessionId).toBeTruthy();
+    expect(retriedRunning?.toSessionId).not.toBe(firstSessionId);
   });
 
   it('单条 handoff 派发抛错时不中断整轮扫描，其余照常 claim', async () => {
@@ -1206,5 +1240,76 @@ describe('start/stop 生命周期', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe('依赖取消与失败区分', () => {
+  it('依赖被取消时，后继 pending handoff 收敛为 cancelled 而不是 failed', async () => {
+    let runCount = 0;
+    const watcher = new watcherModule.HandoffWatcher({
+      scheduler: new InProcessScheduler(),
+      taskRunner: async () => {
+        runCount += 1;
+      },
+    });
+    const dependency = store.createHandoff({
+      userId: USER_ID,
+      fromSessionId: FROM_SESSION_ID,
+      fromRoleLayer: 'pm2',
+      toRoleLayer: 'executor',
+      payload: { goal: '上游任务' },
+    });
+    const dependent = store.createHandoff({
+      userId: USER_ID,
+      fromSessionId: FROM_SESSION_ID,
+      fromRoleLayer: 'pm2',
+      toRoleLayer: 'executor',
+      payload: { goal: '依赖上游的下游任务', dependencyHandoffIds: [dependency.id] },
+    });
+    expect(store.cancelHandoff({ userId: USER_ID, handoffId: dependency.id })).toBe(true);
+
+    const tick = await watcher.tickOnce();
+    expect(tick.claimed).toBe(0);
+    expect(runCount).toBe(0);
+    const after = store.getHandoff({ userId: USER_ID, handoffId: dependent.id });
+    expect(after?.state).toBe('cancelled');
+    expect(after?.failureReason).toContain('blocked-by-dependency:dependency-cancelled');
+  });
+});
+
+describe('已处置失败的自动收敛', () => {
+  it('PM1 部分失败降级转交 PM2 后，失败的 PM1 handoff 自动收敛为 cancelled', async () => {
+    const watcher = new watcherModule.HandoffWatcher({
+      scheduler: new InProcessScheduler(),
+      taskRunner: async ({ handoff, toSessionId }) => {
+        dbModule.sqliteRun(
+          `INSERT INTO artifacts (id, session_id, user_id, type, title, content, version, phase)
+           VALUES (?, ?, ?, 'markdown', 'spec', 'spec content', 1, 'spec')`,
+          [`art-degraded-${handoff.id}`, toSessionId, USER_ID],
+        );
+        throw new Error('pm1 网络中断');
+      },
+    });
+    const created = store.createHandoff({
+      userId: USER_ID,
+      fromSessionId: FROM_SESSION_ID,
+      fromRoleLayer: 'reception',
+      toRoleLayer: 'pm1',
+      payload: { goal: '降级测试' },
+    });
+
+    await watcher.tickOnce();
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+
+    const after = store.getHandoff({ userId: USER_ID, handoffId: created.id });
+    expect(after?.state).toBe('cancelled');
+    expect(after?.failureReason).toBe('pm1 网络中断');
+    const degraded = dbModule.sqliteAll<{ id: string }>(
+      `SELECT id FROM handoff_records WHERE from_session_id = ? AND to_role_layer = 'pm2'`,
+      [after?.toSessionId],
+    );
+    expect(degraded).toHaveLength(1);
   });
 });

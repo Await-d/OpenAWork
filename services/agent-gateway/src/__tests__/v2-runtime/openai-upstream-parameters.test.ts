@@ -85,9 +85,9 @@ const expectedPath = (protocol: UpstreamProtocolKind): string =>
 describe('OpenAI Chat 上游断流恢复', () => {
   it.each([
     { reasoningStarted: false, expectedAttempts: 2 },
-    { reasoningStarted: true, expectedAttempts: 1 },
+    { reasoningStarted: true, expectedAttempts: 2 },
   ])(
-    '收到中断错误帧后仅在没有可见输出时重试（已输出思考：$reasoningStarted）',
+    '收到中断错误帧后自动重试（已输出思考：$reasoningStarted）',
     async ({ reasoningStarted, expectedAttempts }) => {
       let attempts = 0;
       const server = createServer((request, response) => {
@@ -127,20 +127,15 @@ describe('OpenAI Chat 上游断流恢复', () => {
             model,
             messages: [OpenCodeLLM.Message.user('ping')],
             maxRetries: 1,
-          }).pipe(Stream.runCollect, Effect.timeout('4 seconds')),
+            retryIntervalMs: 0,
+          }).pipe(Stream.runCollect, Effect.timeout('10 seconds')),
         );
         expect(attempts).toBe(expectedAttempts);
-        if (reasoningStarted) {
-          expect(chunks.filter((chunk) => chunk.type === 'thinking_delta')).toHaveLength(1);
-          expect(chunks.at(-1)).toMatchObject({
-            type: 'error',
-            code: 'MODEL_ERROR',
-            message: 'upstream_error: Upstream response stream was interrupted',
-          });
-        } else {
-          expect(chunks.some((chunk) => chunk.type === 'error')).toBe(false);
-          expect(chunks.at(-1)).toMatchObject({ type: 'done', stopReason: 'end_turn' });
-        }
+        expect(chunks.filter((chunk) => chunk.type === 'thinking_delta')).toHaveLength(
+          reasoningStarted ? 1 : 0,
+        );
+        expect(chunks.some((chunk) => chunk.type === 'error')).toBe(false);
+        expect(chunks.at(-1)).toMatchObject({ type: 'done', stopReason: 'end_turn' });
       } finally {
         const closed = once(server, 'close');
         server.close();
@@ -149,12 +144,86 @@ describe('OpenAI Chat 上游断流恢复', () => {
       }
     },
   );
+
+  it('流内 504 错误帧发生在工具入参流到一半时：丢弃半截入参并自动重试', async () => {
+    let attempts = 0;
+    const server = createServer((request, response) => {
+      request.resume();
+      if (++attempts > 1) {
+        writeChatCompletionsStream(response);
+        return;
+      }
+      response.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      // 现场形态：工具入参流到一半（`tool-input-delta` 之后）中转超时，
+      // 流内 error 帧报 504。半截入参不能流给下游，重试时整段丢弃。
+      response.write(
+        `data: ${JSON.stringify({
+          choices: [
+            {
+              index: 0,
+              delta: {
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: 'call-1',
+                    type: 'function',
+                    function: { name: 'bash', arguments: '{"cmd":' },
+                  },
+                ],
+              },
+            },
+          ],
+        })}\n\n`,
+      );
+      response.write(
+        `data: ${JSON.stringify({
+          error: { code: 504, message: '上游流式响应长时间无数据返回，已终止本次请求' },
+        })}\n\n`,
+      );
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    try {
+      const address = server.address();
+      if (address === null || typeof address === 'string') {
+        throw new Error('local upstream fixture did not expose a TCP port');
+      }
+      const model = buildNativeModel({
+        providerType: 'custom',
+        upstreamProtocol: 'chat_completions',
+        apiKey: 'fixture-key',
+        baseURL: `http://127.0.0.1:${address.port}/v1`,
+        allowInsecureLocalhost: true,
+        model: 'gpt-5.4',
+      });
+      const chunks = await Effect.runPromise(
+        runUpstreamStream({
+          model,
+          messages: [OpenCodeLLM.Message.user('ping')],
+          maxRetries: 1,
+          retryIntervalMs: 0,
+        }).pipe(Stream.runCollect, Effect.timeout('10 seconds')),
+      );
+      expect(attempts).toBe(2);
+      expect(chunks.some((chunk) => chunk.type === 'error')).toBe(false);
+      expect(
+        chunks.some((chunk) => chunk.type === 'tool_call_delta' && chunk.toolCallId === 'call-1'),
+      ).toBe(false);
+      expect(chunks.at(-1)).toMatchObject({ type: 'done', stopReason: 'end_turn' });
+    } finally {
+      const closed = once(server, 'close');
+      server.close();
+      server.closeAllConnections();
+      await closed;
+    }
+  });
 });
 
 describe('OpenAI upstream parameter forwarding', () => {
   it.each([
     { providerType: 'openai', upstreamProtocol: 'responses' },
     { providerType: 'openai', upstreamProtocol: 'chat_completions' },
+    { providerType: 'azure', upstreamProtocol: 'chat_completions' },
     { providerType: 'custom', upstreamProtocol: 'responses' },
     { providerType: 'custom', upstreamProtocol: 'chat_completions' },
   ] as const)(
@@ -233,10 +302,13 @@ describe('OpenAI upstream parameter forwarding', () => {
         });
         expect(JSON.parse(requestBody ?? 'null')).not.toHaveProperty('openaiFastMode');
         expect(JSON.parse(requestBody ?? 'null')).not.toHaveProperty('fast');
-        // 原生 OpenAI 支持 prompt_cache_key（会话级缓存亲和）——chat 走协议侧
-        // compatibility 开关 + request.promptCacheKey，responses 走既有的
-        // providerOptions 生产者；custom 中转保持关闭。
-        if (providerType === 'openai') {
+        // Responses uses request-level affinity; Chat enables it only for
+        // providers whose endpoint compatibility explicitly supports the field.
+        if (
+          upstreamProtocol === 'responses' ||
+          providerType === 'openai' ||
+          providerType === 'azure'
+        ) {
           expect(JSON.parse(requestBody ?? 'null')).toMatchObject({
             prompt_cache_key: 'session-cache-fixture',
           });

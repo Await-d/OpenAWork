@@ -76,9 +76,8 @@ export async function handleDesktopAutomationTool(
     };
   }
 
-  // 运行环境层（`DESKTOP_AUTOMATION=1`）关闭时，manager 的 `assertEnabled()`
-  // 会抛错；此处必须捕获并以结构化工具错误返回，否则异常会穿透沙箱分派
-  // 打断整个工具回合（与 computer_use 分支的处理保持一致）。
+  // manager 处于 disabled 状态时会抛错；此处必须捕获并以结构化工具错误返回，
+  // 否则异常会穿透沙箱分派打断整个工具回合（与 computer_use 分支的处理保持一致）。
   try {
     return {
       toolCallId: request.toolCallId,

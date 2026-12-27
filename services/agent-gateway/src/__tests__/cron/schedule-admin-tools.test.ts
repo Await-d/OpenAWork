@@ -299,6 +299,30 @@ describe('schedule_manage · add / list / update / remove', () => {
     expect(cronScheduler.getJob(created.job.id)?.schedule_tz).toBe('UTC');
   });
 
+  it('add 省略 working_folder 时默认绑定当前会话工作区', async () => {
+    const output = JSON.parse(await addEveryJob()) as {
+      job: { id: string; workingFolder: string | null };
+    };
+    expect(output.job.workingFolder).toBe(WORKSPACE_DIR);
+    expect(cronScheduler.getJob(output.job.id)?.working_folder).toBe(WORKSPACE_DIR);
+  });
+
+  it('add 显式 working_folder: null 表示不绑定（保留调用方意图）', async () => {
+    const output = JSON.parse(
+      await run({
+        action: 'add',
+        job: {
+          name: 'unbound',
+          schedule_kind: 'every',
+          schedule_every: 3_600_000,
+          prompt: 'p',
+          working_folder: null,
+        },
+      }),
+    ) as { job: { id: string } };
+    expect(cronScheduler.getJob(output.job.id)?.working_folder).toBeNull();
+  });
+
   it('working_folder 必须在当前会话工作区内', async () => {
     const inside = JSON.parse(
       await run({

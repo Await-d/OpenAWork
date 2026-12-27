@@ -1,3 +1,6 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type * as DbModule from '../../infra/db.js';
 import type * as HandoffStoreModule from '../../handoff/store/handoff-store.js';
@@ -134,6 +137,18 @@ function buildValidSpec(title = '订单功能'): string {
 function buildValidPlan(extraLines = '', implementationNotes = ''): string {
   return `# 实施计划：订单功能
 
+## 任务概览
+
+测试任务概览
+
+## 现状分析
+
+测试现状
+
+## 方案设计
+
+测试方案
+
 ## 技术上下文
 
 TypeScript
@@ -153,9 +168,23 @@ services/agent-gateway/src/modules/order-store.ts
 
 ## 复杂度评估
 
+路由结论 (chosen_mode)：Lightweight；路由依据 (routing_rationale)：测试样本
+
 | 维度 | 评估 |
 |------|------|
 | 影响文件数 | 2 |
+
+## 实施计划
+
+测试实施计划
+
+## 验证策略
+
+测试验证策略
+
+## 非目标
+
+- 测试非目标
 
 ## 风险与缓解
 
@@ -194,7 +223,14 @@ function buildValidTasks(lines: string[]): string {
             /\.test\.[A-Za-z0-9_-]+$/i.test(path) ? `- Test: \`${path}\`` : `- Modify: \`${path}\``,
           )
         : ['- Modify: `src/index.ts`'];
-    return [line, '**文件**：', ...checklistLines];
+    return [
+      line,
+      '**文件**：',
+      ...checklistLines,
+      '**验收**：fixture 可检查条件',
+      '**依赖**：无',
+      '**验证**：fixture 命令通过',
+    ];
   };
 
   return [
@@ -204,7 +240,7 @@ function buildValidTasks(lines: string[]): string {
     '',
     ...lines.flatMap((line) => enrichTaskLine(line)),
     '',
-    '**检查点**：用户故事 1 独立可用',
+    '**检查点**：用户故事 1 独立可用。',
     '',
   ].join('\n');
 }
@@ -290,6 +326,284 @@ describe('createPm2Runner', () => {
       ownedPaths: ['src/orders.ts'],
     });
     expect(children.filter((child) => child.toRoleLayer === 'pm1')).toEqual([]);
+  });
+
+  it('自动重派（部分失败）时复用已完成子任务 handoff，只为失败/未完成任务新建', async () => {
+    for (const [phase, content] of [
+      ['spec', buildValidSpec()],
+      ['plan', buildValidPlan()],
+      [
+        'tasks',
+        buildValidTasks([
+          '- [ ] T001 [KIND:build] [SURFACE:backend] [src/orders.ts] 新增订单校验 - 拒绝无效订单',
+          '- [ ] T002 [KIND:build] [SURFACE:backend] [src/orders.ts] 新增错误展示 - 展示失败原因',
+        ]),
+      ],
+    ]) {
+      seedArtifact({
+        artifactId: `resume-${phase}`,
+        sessionId: PM1_SESSION_ID,
+        userId: USER_ID,
+        title: phase!,
+        content: content!,
+        phase: phase!,
+      });
+    }
+
+    // 上一轮 T001 已完成；T002 因中断/失败仍需重派。
+    const oldCompleted = store.createHandoff({
+      userId: USER_ID,
+      fromSessionId: PM2_SESSION_ID,
+      fromRoleLayer: 'pm2',
+      toRoleLayer: 'executor',
+      payload: {
+        goal: '[src/orders.ts] 新增订单校验 - 拒绝无效订单',
+        taskMarkers: { taskId: 'T001', parallel: false, priority: 'medium' },
+      },
+    });
+    dbModule.sqliteRun(
+      "UPDATE handoff_records SET state = 'completed', result_json = '{}' WHERE id = ?",
+      [oldCompleted.id],
+    );
+    const oldFailed = store.createHandoff({
+      userId: USER_ID,
+      fromSessionId: PM2_SESSION_ID,
+      fromRoleLayer: 'pm2',
+      toRoleLayer: 'executor',
+      payload: {
+        goal: '[src/orders.ts] 新增错误展示 - 展示失败原因',
+        taskMarkers: { taskId: 'T002', parallel: false, priority: 'medium' },
+      },
+    });
+    dbModule.sqliteRun("UPDATE handoff_records SET state = 'failed' WHERE id = ?", [oldFailed.id]);
+
+    const handoff = store.createHandoff({
+      userId: USER_ID,
+      fromSessionId: PM1_SESSION_ID,
+      fromRoleLayer: 'pm1',
+      toRoleLayer: 'pm2',
+      payload: {
+        resultJson: {
+          specArtifactId: 'resume-spec',
+          planArtifactId: 'resume-plan',
+          tasksArtifactId: 'resume-tasks',
+        },
+      },
+    });
+    // 模拟上一轮 dispatch 记录（重派时 result_json 会保留上一轮 dispatchedHandoffIds）。
+    dbModule.sqliteRun('UPDATE handoff_records SET result_json = ? WHERE id = ?', [
+      JSON.stringify({ dispatchedHandoffIds: [oldCompleted.id, oldFailed.id] }),
+      handoff.id,
+    ]);
+
+    await pm2RunnerModule.createPm2Runner()({
+      handoff,
+      toSessionId: PM2_SESSION_ID,
+      signal: new AbortController().signal,
+    });
+
+    const children = store
+      .listHandoffsBySession({ sessionId: PM2_SESSION_ID, userId: USER_ID })
+      .filter((child) => child.fromSessionId === PM2_SESSION_ID);
+    const t001Children = children.filter(
+      (child) =>
+        (child.payload as { taskMarkers?: { taskId?: string } })?.taskMarkers?.taskId === 'T001',
+    );
+    expect(t001Children.map((child) => child.id)).toEqual([oldCompleted.id]);
+    const t002Children = children.filter(
+      (child) =>
+        (child.payload as { taskMarkers?: { taskId?: string } })?.taskMarkers?.taskId === 'T002',
+    );
+    const newT002 = t002Children.find((child) => child.id !== oldFailed.id);
+    expect(newT002).toBeTruthy();
+    expect(newT002?.payload).toMatchObject({ dependencyHandoffIds: [oldCompleted.id] });
+    const reviewChild = children.find(
+      (child) =>
+        (child.payload as { taskMarkers?: { taskId?: string } })?.taskMarkers?.taskId ===
+        'T-REVIEW',
+    );
+    expect(reviewChild).toBeTruthy();
+    expect(reviewChild?.toRoleLayer).toBe('reviewer');
+    expect(reviewChild?.payload).toMatchObject({
+      role: 'reviewer',
+      dependencyHandoffIds: [oldCompleted.id, newT002!.id],
+    });
+    const resultJson = store.getHandoffById(handoff.id)?.resultJson as {
+      dispatchedHandoffIds?: string[];
+    };
+    expect(resultJson.dispatchedHandoffIds).toEqual([
+      oldCompleted.id,
+      newT002!.id,
+      reviewChild!.id,
+    ]);
+  });
+
+  it('语义评审失败重派（上一轮全部 completed）时忽略复用与勾选，重新派发全部任务', async () => {
+    for (const [phase, content] of [
+      ['spec', buildValidSpec()],
+      ['plan', buildValidPlan()],
+      [
+        'tasks',
+        buildValidTasks([
+          '- [x] T001 [KIND:build] [SURFACE:backend] [src/orders.ts] 新增订单校验 - 拒绝无效订单',
+        ]),
+      ],
+    ]) {
+      seedArtifact({
+        artifactId: `quality-${phase}`,
+        sessionId: PM1_SESSION_ID,
+        userId: USER_ID,
+        title: phase!,
+        content: content!,
+        phase: phase!,
+      });
+    }
+    const oldCompleted = store.createHandoff({
+      userId: USER_ID,
+      fromSessionId: PM2_SESSION_ID,
+      fromRoleLayer: 'pm2',
+      toRoleLayer: 'executor',
+      payload: {
+        goal: '[src/orders.ts] 新增订单校验 - 拒绝无效订单',
+        taskMarkers: { taskId: 'T001', parallel: false, priority: 'medium' },
+      },
+    });
+    dbModule.sqliteRun(
+      "UPDATE handoff_records SET state = 'completed', result_json = '{}' WHERE id = ?",
+      [oldCompleted.id],
+    );
+    const handoff = store.createHandoff({
+      userId: USER_ID,
+      fromSessionId: PM1_SESSION_ID,
+      fromRoleLayer: 'pm1',
+      toRoleLayer: 'pm2',
+      payload: {
+        redispatchScope: 'quality',
+        resultJson: {
+          specArtifactId: 'quality-spec',
+          planArtifactId: 'quality-plan',
+          tasksArtifactId: 'quality-tasks',
+        },
+      },
+    });
+    dbModule.sqliteRun('UPDATE handoff_records SET result_json = ? WHERE id = ?', [
+      JSON.stringify({ dispatchedHandoffIds: [oldCompleted.id] }),
+      handoff.id,
+    ]);
+
+    await pm2RunnerModule.createPm2Runner()({
+      handoff,
+      toSessionId: PM2_SESSION_ID,
+      signal: new AbortController().signal,
+    });
+
+    const resultJson = store.getHandoffById(handoff.id)?.resultJson as {
+      dispatchedHandoffIds?: string[];
+    };
+    // 质量重派：执行任务全部重做，并重新派发一个独立评审（不复用旧评审）。
+    expect(resultJson.dispatchedHandoffIds).toHaveLength(2);
+    expect(resultJson.dispatchedHandoffIds?.[0]).not.toBe(oldCompleted.id);
+    const children = store
+      .listHandoffsBySession({ sessionId: PM2_SESSION_ID, userId: USER_ID })
+      .filter((child) => child.fromSessionId === PM2_SESSION_ID);
+    const reviewChild = children.find(
+      (child) =>
+        (child.payload as { taskMarkers?: { taskId?: string } })?.taskMarkers?.taskId ===
+        'T-REVIEW',
+    );
+    expect(reviewChild?.toRoleLayer).toBe('reviewer');
+    expect(resultJson.dispatchedHandoffIds?.[1]).toBe(reviewChild?.id);
+  });
+
+  it('自动同步工作区 tasks.md 的真实路径与完成勾选，跳过 [x] 任务只派发未完成项', async () => {
+    const workspaceRoot = mkdtempSync(join(tmpdir(), 'pm2-workspace-sync-'));
+    try {
+      mkdirSync(join(workspaceRoot, '.agentdocs'), { recursive: true });
+      const workspaceSpec = buildValidSpec();
+      const workspacePlan = buildValidPlan();
+      const workspaceTasks = buildValidTasks([
+        '- [x] T001 [KIND:build] [SURFACE:backend] [crates/blog-server/src/db/post_repo.rs] 新增订单校验 - 拒绝无效订单',
+        '- [ ] T002 [KIND:build] [SURFACE:backend] [DEPS:T001] [crates/blog-server/src/db/post_repo.rs] 新增错误展示 - 展示失败原因',
+      ]);
+      writeFileSync(join(workspaceRoot, '.agentdocs', 'spec.md'), workspaceSpec);
+      writeFileSync(join(workspaceRoot, '.agentdocs', 'plan.md'), workspacePlan);
+      writeFileSync(join(workspaceRoot, '.agentdocs', 'tasks.md'), workspaceTasks);
+      dbModule.sqliteRun('UPDATE sessions SET metadata_json = ? WHERE id = ?', [
+        JSON.stringify({ workingDirectory: workspaceRoot }),
+        PM2_SESSION_ID,
+      ]);
+
+      // DB artifact 是旧的 TypeScript 路径旧版本。
+      for (const [phase, content] of [
+        ['spec', buildValidSpec()],
+        ['plan', buildValidPlan()],
+        [
+          'tasks',
+          buildValidTasks([
+            '- [ ] T001 [KIND:build] [SURFACE:backend] [services/agent-gateway/src/old.ts] 旧路径任务 - 无法执行',
+            '- [ ] T002 [KIND:build] [SURFACE:backend] [services/agent-gateway/src/old2.ts] 旧路径任务2 - 无法执行',
+          ]),
+        ],
+      ]) {
+        seedArtifact({
+          artifactId: `ws-sync-${phase}`,
+          sessionId: PM1_SESSION_ID,
+          userId: USER_ID,
+          title: phase!,
+          content: content!,
+          phase: phase!,
+        });
+      }
+      const handoff = store.createHandoff({
+        userId: USER_ID,
+        fromSessionId: PM1_SESSION_ID,
+        fromRoleLayer: 'pm1',
+        toRoleLayer: 'pm2',
+        payload: {
+          resultJson: {
+            specArtifactId: 'ws-sync-spec',
+            planArtifactId: 'ws-sync-plan',
+            tasksArtifactId: 'ws-sync-tasks',
+          },
+        },
+      });
+
+      await pm2RunnerModule.createPm2Runner()({
+        handoff,
+        toSessionId: PM2_SESSION_ID,
+        signal: new AbortController().signal,
+      });
+
+      const updatedTasks = dbModule.sqliteGet<{ content: string }>(
+        `SELECT content FROM artifacts WHERE id = 'ws-sync-tasks'`,
+      );
+      expect(updatedTasks?.content).toContain('crates/blog-server/src/db/post_repo.rs');
+      const children = store
+        .listHandoffsBySession({ sessionId: PM2_SESSION_ID, userId: USER_ID })
+        .filter((child) => child.fromSessionId === PM2_SESSION_ID);
+      expect(children).toHaveLength(2);
+      const t002 = children.find(
+        (child) =>
+          (child.payload as { taskMarkers?: { taskId?: string } })?.taskMarkers?.taskId === 'T002',
+      );
+      expect(t002?.payload).toMatchObject({
+        taskMarkers: { taskId: 'T002' },
+        ownedPaths: ['crates/blog-server/src/db/post_repo.rs'],
+      });
+      const reviewChild = children.find(
+        (child) =>
+          (child.payload as { taskMarkers?: { taskId?: string } })?.taskMarkers?.taskId ===
+          'T-REVIEW',
+      );
+      expect(reviewChild?.toRoleLayer).toBe('reviewer');
+      expect(reviewChild?.payload).toMatchObject({
+        role: 'reviewer',
+        taskMarkers: { taskId: 'T-REVIEW' },
+        dependencyHandoffIds: [t002!.id],
+      });
+    } finally {
+      rmSync(workspaceRoot, { recursive: true, force: true });
+    }
   });
 
   it.each([['3', 4]])(
@@ -493,6 +807,84 @@ describe('createPm2Runner', () => {
     const prompt = mocks.requestPrompts[0] ?? '';
     expect(prompt).toContain('workspace-knowledge:pm2');
     expect(prompt).toContain('PM2 宪法检查辅助模型必须使用的工作区知识。');
+  });
+
+  it('architecture review 不把技术对比表/禁止性说明误判为直接 SQL 违规', async () => {
+    seedReceptionToPm1Handoff('实现方案对比');
+    seedArtifact({
+      artifactId: 'spec-sql-comparison',
+      sessionId: PM1_SESSION_ID,
+      userId: USER_ID,
+      title: 'spec',
+      content: buildValidSpec('方案对比'),
+      phase: 'spec',
+    });
+    seedArtifact({
+      artifactId: 'plan-sql-comparison',
+      sessionId: PM1_SESSION_ID,
+      userId: USER_ID,
+      title: 'plan',
+      content: buildValidPlan(
+        '',
+        [
+          '## 技术选型对比',
+          '',
+          '| 方案 | 理由 | 风险 |',
+          '|------|------|------|',
+          '| ORM vs 直接 SQL | sqlx 编译期校验 SQL | 需手写 SQL |',
+          '',
+          '- 禁止在 Handler、模板或服务中直接写 SQL。',
+        ].join('\n'),
+      ),
+      phase: 'plan',
+    });
+    seedArtifact({
+      artifactId: 'tasks-sql-comparison',
+      sessionId: PM1_SESSION_ID,
+      userId: USER_ID,
+      title: 'tasks',
+      content: buildValidTasks([
+        '- [ ] T001 [US1] [KIND:build] [SURFACE:backend] [services/agent-gateway/src/routes/orders.ts] 实现订单接口 - 返回订单详情',
+      ]),
+      phase: 'tasks',
+    });
+
+    const handoff = store.createHandoff({
+      userId: USER_ID,
+      fromSessionId: PM1_SESSION_ID,
+      fromRoleLayer: 'pm1',
+      toRoleLayer: 'pm2',
+      payload: {
+        resultJson: {
+          specArtifactId: 'spec-sql-comparison',
+          planArtifactId: 'plan-sql-comparison',
+          tasksArtifactId: 'tasks-sql-comparison',
+        },
+      },
+    });
+
+    const runner = pm2RunnerModule.createPm2Runner();
+    await runner({
+      handoff,
+      toSessionId: PM2_SESSION_ID,
+      signal: new AbortController().signal,
+    });
+
+    const resultRow = dbModule.sqliteGet<{ result_json: string | null }>(
+      `SELECT result_json FROM handoff_records WHERE id = ?`,
+      [handoff.id],
+    );
+    const resultJson = JSON.parse(resultRow?.result_json ?? '{}') as Record<string, unknown>;
+    const review = resultJson['architectureReview'] as Record<string, unknown>;
+    expect(review['passed']).toBe(true);
+    expect(review['blockingCount']).toBe(0);
+    const downstreamCount = dbModule.sqliteGet<{ c: number }>(
+      `SELECT COUNT(*) AS c
+         FROM handoff_records
+        WHERE from_session_id = ? AND to_role_layer IN ('executor', 'reviewer')`,
+      [PM2_SESSION_ID],
+    );
+    expect((downstreamCount?.c ?? 0) > 0).toBe(true);
   });
 
   it('architecture review 遇到阻断问题时写入 review artifact 并阻止派发', async () => {

@@ -392,6 +392,23 @@ describe('权限阶梯出口枚举——每出口恰好一条审计', () => {
     expect(lastDecision()).toEqual({ decision: 'denied', reason: 'plugin_denied' });
   });
 
+  it('出口9b: 后台 team 会话的强制人工审批命令直接拒绝（不落 pending）', async () => {
+    mocks.requireBoundWorkspace = true;
+    mocks.roleLayer = 'executor';
+    mocks.teamParentSessionId = 'team-root';
+    mocks.handoffState = 'running';
+    mocks.metadataJson = JSON.stringify({ workingDirectory: TEST_WORKSPACE });
+
+    const state = await run('exit-team-bg-dynamic', 'bash', {
+      command: 'printf `date`',
+      description: 'd',
+    });
+
+    expect(state.kind).toBe('denied');
+    expect(decisionLogInserts()).toHaveLength(1);
+    expect(lastDecision()).toEqual({ decision: 'denied', reason: 'team_background_no_approval' });
+  });
+
   it('出口16: 渠道无审批通道 → channel_no_approval（恰好一条）', async () => {
     mocks.metadataJson = JSON.stringify({
       source: 'channel',
